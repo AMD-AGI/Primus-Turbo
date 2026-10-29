@@ -4,6 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import hashlib
+import json
 import os
 import shlex
 import shutil
@@ -545,6 +547,102 @@ def _filter_compile_arch_args(compile_args: list[str], arch: str) -> list[str]:
     return new_compile_args, exists
 
 
+def _link_library_files(libraries, library_dirs, extra_postargs) -> list[str]:
+    """Library files a link reads that can be found from its arguments: file paths given as
+    arguments, ``-l:<file>`` and ``-l<name>`` / ``libraries`` resolved in ``-L`` / ``library_dirs``."""
+    args = list(extra_postargs or [])
+    dirs = list(library_dirs or []) + [a[2:] for a in args if a.startswith("-L") and len(a) > 2]
+    names = []
+    for lib in list(libraries or []) + [a[2:] for a in args if a.startswith("-l") and len(a) > 2]:
+        names += [lib[1:]] if lib.startswith(":") else [f"lib{lib}.so", f"lib{lib}.a"]
+    files = [a for a in args if not a.startswith("-") and os.path.isfile(a)]
+    for name in names:
+        for d in dirs:
+            path = os.path.join(d, name)
+            if os.path.isfile(path):
+                files.append(path)
+                break
+    return files
+
+
+def _skip_up_to_date_links(compiler) -> None:
+    """Make ``compiler.link`` a no-op when its output is up to date.
+
+    Up to date means: the output exists, the link command (linker and every argument) is the one
+    recorded by the previous link of that output (in ``build_temp``), and no input (object or
+    library file found by :func:`_link_library_files`) is newer than the output. This is the
+    check ninja makes for each object; any doubt relinks.
+    """
+    link = compiler.link
+
+    def link_if_needed(
+        target_desc,
+        objects,
+        output_filename,
+        output_dir=None,
+        libraries=None,
+        library_dirs=None,
+        runtime_library_dirs=None,
+        export_symbols=None,
+        debug=0,
+        extra_preargs=None,
+        extra_postargs=None,
+        build_temp=None,
+        target_lang=None,
+    ):
+        output = output_filename if output_dir is None else os.path.join(output_dir, output_filename)
+        command = json.dumps(
+            [
+                list(getattr(compiler, "linker_so", None) or []),
+                target_desc,
+                list(objects),
+                output,
+                list(libraries or []),
+                list(library_dirs or []),
+                list(runtime_library_dirs or []),
+                list(export_symbols or []),
+                debug,
+                list(extra_preargs or []),
+                list(extra_postargs or []),
+                target_lang,
+            ]
+        )
+        # Kept with the objects, not next to the output: build_lib is what gets installed.
+        stamp = os.path.join(
+            build_temp or os.path.dirname(output),
+            f"{os.path.basename(output)}.{hashlib.sha1(output.encode()).hexdigest()[:12]}.link-cmd",
+        )
+        if os.path.isfile(output) and os.path.isfile(stamp):
+            with open(stamp) as f:
+                same_command = f.read() == command
+            inputs = list(objects) + _link_library_files(libraries, library_dirs, extra_postargs)
+            output_mtime = os.path.getmtime(output)
+            if same_command and all(os.path.getmtime(p) <= output_mtime for p in inputs):
+                print(f"[Primus-Turbo] {output} is up to date, not relinking")
+                return
+        if os.path.exists(stamp):
+            os.remove(stamp)
+        link(
+            target_desc,
+            objects,
+            output_filename,
+            output_dir=output_dir,
+            libraries=libraries,
+            library_dirs=library_dirs,
+            runtime_library_dirs=runtime_library_dirs,
+            export_symbols=export_symbols,
+            debug=debug,
+            extra_preargs=extra_preargs,
+            extra_postargs=extra_postargs,
+            build_temp=build_temp,
+            target_lang=target_lang,
+        )
+        with open(stamp, "w") as f:
+            f.write(command)
+
+    compiler.link = link_if_needed
+
+
 # *****************************************
 # *****************************************
 
@@ -578,6 +676,10 @@ class TurboBuildExt(BaseBuildExtension):
         # ninja is required to compile the extensions; fail loudly instead of
         # silently falling back to the (miscompiling) distutils backend.
         verify_ninja_availability()
+        # `force` stays on (PyTorch sets it for ninja builds), so ninja is always run and decides
+        # what to recompile from its depfiles and recorded command lines. Only the link, which
+        # `force` would otherwise always redo, is skipped when it is up to date.
+        _skip_up_to_date_links(self.compiler)
         super().build_extensions()
 
     def get_ext_filename(self, ext_name: str) -> str:
