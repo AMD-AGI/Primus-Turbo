@@ -107,19 +107,33 @@ MXFP4_PADDING_ALIGN_SIZE = 128
 MXFP8_BLOCK_SIZE = 32
 # Padding align size for MXFP8
 MXFP8_PADDING_ALIGN_SIZE = 128
+# Block size for MXFP6
+MXFP6_BLOCK_SIZE = 32
 # Block size for BLOCKWISE scaling
 DEFAULT_BLOCK_SIZE = 128
+
+# Geometry of AITER's "mxfp6_c0c1_256_padk2" packed operand, which its A6W6 GEMM consumes
+# and the MXFP6 packer produces. Fixed by the GEMM, not tunable: 256-row by 128-K tiles of
+# 6-bit codes (24 bytes per 32-value group, split over two planes), one E8M0 scale tile per
+# operand tile, and two trailing guard K tiles per row of tiles whose contents are never read
+# but whose space sets the row-tile stride.
+MXFP6_TILE_SIZE = 256
+MXFP6_K_TILE_SIZE = 128
+MXFP6_GUARD_K_TILES = 2
+MXFP6_PACKED_TILE_BYTES = 24576
+MXFP6_SCALE_TILE_BYTES = 1024
 
 
 class Format(Enum):
     """
-    Supported FP8/FP4 formats.
+    Supported FP8/FP6/FP4 formats.
     """
 
     E4M3 = auto()
     E5M2 = auto()
     E2M1_X2 = auto()
     HYBRID = auto()
+    E2M3 = auto()
 
 
 class ScaleDtype(Enum):
@@ -299,10 +313,51 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
         return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0
 
 
+@dataclass(unsafe_hash=True)  # hashable so it can be an opaque custom-op argument
+class Float6QuantConfig(metaclass=_OpaqueMeta):
+    """MXFP6 (OCP MX E2M3) quantization config.
+
+    Narrower than :class:`Float4QuantConfig` on purpose: the 32-point Hadamard rotation is
+    part of the A6W6 operand contract (both operands must carry it for it to cancel) and is
+    always applied by the packer, scaling is per 1x32 block along the contraction axis with
+    E8M0 scales, and AITER's packed tile layout is the only layout its A6W6 GEMM reads. So
+    there is no rotation, shuffle or stochastic-rounding switch to select between.
+    """
+
+    format: Format = Format.E2M3
+    granularity: ScalingGranularity = ScalingGranularity.MX_BLOCKWISE
+    strategy: ScalingStrategy = ScalingStrategy.DYNAMIC
+    scale_dtype: ScaleDtype = ScaleDtype.E8M0
+    block_size: int = MXFP6_BLOCK_SIZE
+
+    def __fx_repr__(self) -> Tuple[str, dict]:
+        return _quant_config_fx_repr(self)
+
+    def __post_init__(self):
+        # Typed exceptions rather than asserts: a bad config must not survive ``python -O``.
+        if self.format != Format.E2M3:
+            raise ValueError(f"Float6QuantConfig format must be E2M3, got {self.format}")
+        if self.granularity != ScalingGranularity.MX_BLOCKWISE:
+            raise ValueError(
+                f"Float6QuantConfig only supports MX_BLOCKWISE granularity, got {self.granularity}"
+            )
+        if self.strategy != ScalingStrategy.DYNAMIC:
+            raise ValueError(f"Float6QuantConfig only supports DYNAMIC scaling, got {self.strategy}")
+        if self.scale_dtype != ScaleDtype.E8M0:
+            raise ValueError(f"Float6QuantConfig scale_dtype must be E8M0, got {self.scale_dtype}")
+        if self.block_size != MXFP6_BLOCK_SIZE:
+            raise ValueError(
+                f"Float6QuantConfig block_size must be {MXFP6_BLOCK_SIZE}, got {self.block_size}"
+            )
+
+    def mxfp6_scaling(self) -> bool:
+        return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0
+
+
 # Lets a config travel through a torch.library custom op as a single argument rather
 # than being flattened into scalars. A "value" type is specialized into the compiled
 # graph and guarded on equality, which is what a static recipe wants. Note the schema
 # admits these only as required parameters: neither a default nor an Optional of an
 # opaque type is inferrable.
-for _opaque_cls in (Float8QuantConfig, Float4QuantConfig, ScalingRecipe):
+for _opaque_cls in (Float8QuantConfig, Float4QuantConfig, Float6QuantConfig, ScalingRecipe):
     register_opaque_type(_opaque_cls, typ="value")

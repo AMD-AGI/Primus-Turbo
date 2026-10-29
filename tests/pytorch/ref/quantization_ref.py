@@ -66,3 +66,188 @@ def dequantize_fp8_ref(
 ):
     y = x.to(torch.float32) * scale_inv.to(torch.float32)
     return y.to(out_dtype)
+
+
+# ---------------------------------------------------------------------------
+# MXFP6 (E2M3) reference packer for AITER's A6W6 operand layout.
+#
+# Written from the format and the layout, not from the kernel: per 32-value group along the
+# contraction axis, the +-1 Walsh-Hadamard butterfly (stages h = 1, 2, 4, 8, 16) in fp32, one
+# fp32 multiply by the normalisation, an E8M0 scale of floor(log2(amax)) - 2, round-to-nearest-
+# even onto the E2M3 level set (saturating at 7.5), and the codes scattered into 256-row by
+# 128-K tiles as a little-endian 6-bit stream whose first 16 bytes go to the C0 plane and last
+# 8 to the C1 plane. fp32 additions round identically on CPU and GPU, so this is bit-exact
+# with a packer that performs the same operations in the same order.
+# ---------------------------------------------------------------------------
+
+MXFP6_HADAMARD32_NORM_FP32 = float(torch.tensor(1.0 / 32**0.5, dtype=torch.float32))
+# 1/sqrt(32) rounded to bf16, which AITER's packers used before they switched to fp32.
+MXFP6_HADAMARD32_NORM_BF16 = 0.1767578125
+
+_MXFP6_TILE_ROWS = 256
+_MXFP6_K_TILE = 128
+_MXFP6_GUARD_K_TILES = 2
+_MXFP6_PACKED_TILE_BYTES = 24576
+_MXFP6_SCALE_TILE_BYTES = 1024
+_MXFP6_HADAMARD_SAFETY_SHIFT = 3
+
+
+def _hadamard32_butterfly(groups: torch.Tensor) -> torch.Tensor:
+    """Unnormalised +-1 butterfly over the last axis (32), stages h = 1, 2, 4, 8, 16, in fp32."""
+    v = groups
+    lead = v.shape[:-1]
+    for h in (1, 2, 4, 8, 16):
+        v = v.reshape(*lead, 32 // (2 * h), 2, h)
+        lo, hi = v[..., 0, :], v[..., 1, :]
+        v = torch.stack((lo + hi, lo - hi), dim=-2).reshape(*lead, 32)
+    return v
+
+
+def _e8m0_unbiased(amax: torch.Tensor) -> torch.Tensor:
+    """floor(log2(amax)) - 2 from the fp32 exponent field, clamped to [-127, 127]."""
+    exponent = (amax.view(torch.int32) >> 23) & 0xFF
+    scale = torch.where(exponent == 0, torch.full_like(exponent, -127), exponent - 129)
+    scale = torch.where(exponent == 0xFF, torch.full_like(exponent, 127), scale)
+    return scale.clamp(-127, 127)
+
+
+def _round_to_e2m3_codes(ratio: torch.Tensor) -> torch.Tensor:
+    """Round-to-nearest-even onto E2M3 (1 sign, 2 exponent bits with bias 1, 3 mantissa bits),
+    saturating at 7.5. ``ratio`` is float64 and exact. Returns int64 codes."""
+    a = ratio.abs()
+    step = torch.where(a < 2.0, 0.125, torch.where(a < 4.0, 0.25, 0.5)).to(torch.float64)
+    q = torch.minimum(torch.round(a / step) * step, torch.full_like(a, 7.5))
+    exp_field = torch.where(q < 1.0, 0, torch.where(q < 2.0, 1, torch.where(q < 4.0, 2, 3)))
+    binade = torch.where(exp_field == 0, 1.0, 2.0 ** (exp_field - 1).to(torch.float64))
+    mantissa = torch.where(exp_field == 0, q * 8.0, (q / binade - 1.0) * 8.0).round().to(torch.int64)
+    sign = torch.signbit(ratio).to(torch.int64)
+    return (sign << 5) | (exp_field.to(torch.int64) << 3) | mantissa
+
+
+def quantize_mxfp6_ref(
+    x: torch.Tensor, hadamard_norm: float = MXFP6_HADAMARD32_NORM_FP32
+) -> "tuple[torch.Tensor, torch.Tensor]":
+    """Reference MXFP6 pack of ``x[R, K]`` contracting K, as AITER's ``quant_mxfp6_gemm`` lays it out.
+
+    Returns ``(packed, scale)`` uint8 blobs on ``x.device`` with the full blob size, guard
+    tiles zeroed. fp16 inputs are rounded through bf16 first, as the packers do. Groups whose
+    rotated amax is not finite take the overflow-safe path of the packer that uses
+    ``hadamard_norm`` (prescale 2^-8 then 32 * norm for fp32, prescale norm / 8 for bf16).
+    """
+    assert x.ndim == 2 and x.shape[0] % 32 == 0 and x.shape[1] % 32 == 0
+    rows, k = x.shape
+    pad_rows = -(-rows // _MXFP6_TILE_ROWS) * _MXFP6_TILE_ROWS
+    pad_k = -(-k // _MXFP6_K_TILE) * _MXFP6_K_TILE
+    xf = torch.zeros((pad_rows, pad_k), dtype=torch.float32, device=x.device)
+    xf[:rows, :k] = x.to(torch.bfloat16).float()
+    groups = xf.reshape(pad_rows, pad_k // 32, 32)
+
+    norm = torch.tensor(hadamard_norm, dtype=torch.float32)
+    rotated = _hadamard32_butterfly(groups) * norm
+    amax = rotated.abs().amax(dim=-1)
+    scale = torch.where(amax == 0, torch.zeros_like(amax, dtype=torch.int32), _e8m0_unbiased(amax))
+    conversion = scale.clone()
+
+    extreme = ~torch.isfinite(amax)
+    if extreme.any():
+        if hadamard_norm == MXFP6_HADAMARD32_NORM_BF16:
+            pre, post = norm * 0.125, torch.tensor(1.0, dtype=torch.float32)
+        else:
+            pre = torch.tensor(1.0 / (32 << _MXFP6_HADAMARD_SAFETY_SHIFT), dtype=torch.float32)
+            post = norm * 32.0
+        safe = _hadamard32_butterfly(groups[extreme] * pre) * post
+        safe_scale = (_e8m0_unbiased(safe.abs().amax(dim=-1)) + _MXFP6_HADAMARD_SAFETY_SHIFT).clamp(-127, 127)
+        rotated[extreme] = safe
+        scale[extreme] = safe_scale
+        conversion[extreme] = safe_scale - _MXFP6_HADAMARD_SAFETY_SHIFT
+
+    # The conversion divides by 2^conversion; every factor is a power of two, so float64 is exact.
+    ratio = rotated.double() / torch.exp2(conversion.double()).unsqueeze(-1)
+    codes = torch.where(
+        (amax == 0).unsqueeze(-1), torch.zeros_like(ratio, dtype=torch.int64), _round_to_e2m3_codes(ratio)
+    )
+
+    # 32 six-bit codes -> 24 bytes, little-endian bit stream.
+    c = codes.reshape(pad_rows, pad_k // 32, 8, 4)
+    stream = torch.stack(
+        (
+            (c[..., 0] | (c[..., 1] << 6)) & 0xFF,
+            ((c[..., 1] >> 2) | (c[..., 2] << 4)) & 0xFF,
+            ((c[..., 2] >> 4) | (c[..., 3] << 2)) & 0xFF,
+        ),
+        dim=-1,
+    ).reshape(pad_rows, pad_k // 32, 24)
+
+    nk_pad = pad_k // _MXFP6_K_TILE + _MXFP6_GUARD_K_TILES
+    n_row_tiles = pad_rows // _MXFP6_TILE_ROWS
+    packed = torch.zeros(n_row_tiles * nk_pad * _MXFP6_PACKED_TILE_BYTES, dtype=torch.int64, device=x.device)
+    scale_blob = torch.zeros(
+        n_row_tiles * nk_pad * _MXFP6_SCALE_TILE_BYTES, dtype=torch.int64, device=x.device
+    )
+
+    r = torch.arange(pad_rows, device=x.device).view(-1, 1)
+    g = torch.arange(pad_k // 32, device=x.device).view(1, -1)
+    tile_row, rem = r // _MXFP6_TILE_ROWS, r % _MXFP6_TILE_ROWS
+    step, k_group = g // 4, g % 4
+    block = (rem // 16) * 64 + k_group * 16 + rem % 16
+    tile_base = (tile_row * nk_pad + step) * _MXFP6_PACKED_TILE_BYTES
+    c0 = (tile_base + block * 16).unsqueeze(-1) + torch.arange(16, device=x.device)
+    c1 = (tile_base + 16384 + block * 8).unsqueeze(-1) + torch.arange(8, device=x.device)
+    packed[c0.reshape(-1)] = stream[..., :16].reshape(-1)
+    packed[c1.reshape(-1)] = stream[..., 16:].reshape(-1)
+    scale_addr = (
+        (tile_row * nk_pad + step) * _MXFP6_SCALE_TILE_BYTES
+        + (rem // 128) * 512
+        + k_group * 128
+        + (rem % 16) * 8
+        + (rem % 128) // 16
+    )
+    scale_blob[scale_addr.reshape(-1)] = (scale + 127).to(torch.int64).reshape(-1)
+    return packed.to(torch.uint8), scale_blob.to(torch.uint8)
+
+
+def dequantize_mxfp6_ref(packed: torch.Tensor, scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
+    """Decode a packed MXFP6 operand back to the *rotated* fp32 values ``[rows, k]``.
+
+    The values stay in the Hadamard domain: a GEMM of two such operands equals the GEMM of
+    the un-rotated ones because the rotation is orthonormal. So ``dequant(a) @ dequant(b).T``
+    is what an exact A6W6 GEMM would return for those blobs.
+    """
+    pad_rows = -(-rows // _MXFP6_TILE_ROWS) * _MXFP6_TILE_ROWS
+    pad_k = -(-k // _MXFP6_K_TILE) * _MXFP6_K_TILE
+    nk_pad = pad_k // _MXFP6_K_TILE + _MXFP6_GUARD_K_TILES
+    device = packed.device
+    p = packed.to(torch.int64)
+    s = scale.to(torch.int64)
+
+    r = torch.arange(pad_rows, device=device).view(-1, 1)
+    g = torch.arange(pad_k // 32, device=device).view(1, -1)
+    tile_row, rem = r // _MXFP6_TILE_ROWS, r % _MXFP6_TILE_ROWS
+    step, k_group = g // 4, g % 4
+    block = (rem // 16) * 64 + k_group * 16 + rem % 16
+    tile_base = (tile_row * nk_pad + step) * _MXFP6_PACKED_TILE_BYTES
+    c0 = (tile_base + block * 16).unsqueeze(-1) + torch.arange(16, device=device)
+    c1 = (tile_base + 16384 + block * 8).unsqueeze(-1) + torch.arange(8, device=device)
+    stream = torch.cat((p[c0], p[c1]), dim=-1).reshape(pad_rows, pad_k // 32, 8, 3)
+    b0, b1, b2 = stream[..., 0], stream[..., 1], stream[..., 2]
+    codes = torch.stack(
+        (b0 & 0x3F, ((b0 >> 6) | (b1 << 2)) & 0x3F, ((b1 >> 4) | (b2 << 4)) & 0x3F, (b2 >> 2) & 0x3F),
+        dim=-1,
+    ).reshape(pad_rows, pad_k // 32, 32)
+
+    sign = torch.where((codes >> 5) & 1 == 1, -1.0, 1.0).double()
+    exp_field = (codes >> 3) & 3
+    mantissa = (codes & 7).double()
+    magnitude = torch.where(
+        exp_field == 0, mantissa / 8.0, (1.0 + mantissa / 8.0) * torch.exp2((exp_field - 1).double())
+    )
+    scale_addr = (
+        (tile_row * nk_pad + step) * _MXFP6_SCALE_TILE_BYTES
+        + (rem // 128) * 512
+        + k_group * 128
+        + (rem % 16) * 8
+        + (rem % 128) // 16
+    )
+    group_scale = torch.exp2((s[scale_addr] - 127).double()).unsqueeze(-1)
+    values = (sign * magnitude * group_scale).reshape(pad_rows, pad_k)
+    return values[:rows, :k].float()

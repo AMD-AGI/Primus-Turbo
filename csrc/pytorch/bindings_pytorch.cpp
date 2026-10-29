@@ -73,6 +73,15 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
           "ScalarType dest_dtype, int axis, "
           "bool use_2d_block, bool use_sr, bool use_rht, int scale_rounding_mode=0) -> Tensor[]");
 
+    // ********* MXFP6 Quantization (gfx950) *********
+    // Registered only where the *_gfx950.cu packer was built, i.e. where gfx950 is among the
+    // offload archs; check_mxfp6_support reports their absence. The outputs are AITER's packed
+    // A6W6 operand and scale blobs (1-D uint8).
+#ifdef BUILD_MXFP6_BACKEND
+    m.def("quantize_mxfp6(Tensor input, int axis) -> Tensor[]");
+    m.def("quantize_mxfp6_dual(Tensor input) -> Tensor[]");
+#endif // BUILD_MXFP6_BACKEND
+
     // ********* MXFP8 Quantization *********
     m.def("quantize_mxfp8_dual(Tensor input, ScalarType dest_dtype, "
           "int padding_align_size, "
@@ -206,6 +215,12 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, CUDA, m) {
     m.impl("grouped_quantize_mxfp4_dual", grouped_quantize_mxfp4_dual);
     m.impl("grouped_quantize_mxfp4", grouped_quantize_mxfp4);
 
+    // ********* MXFP6 Quantization *********
+#ifdef BUILD_MXFP6_BACKEND
+    m.impl("quantize_mxfp6", quantize_mxfp6);
+    m.impl("quantize_mxfp6_dual", quantize_mxfp6_dual);
+#endif // BUILD_MXFP6_BACKEND
+
     // ********* MXFP8 Quantization *********
     m.impl("quantize_mxfp8_dual", quantize_mxfp8_dual);
     m.impl("grouped_quantize_mxfp8_dual", grouped_quantize_mxfp8_dual);
@@ -272,6 +287,12 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, Meta, m) {
     m.impl("dequantize_mxfp4", dequantize_mxfp4_meta);
     m.impl("grouped_quantize_mxfp4_dual", grouped_quantize_mxfp4_dual_meta);
     m.impl("grouped_quantize_mxfp4", grouped_quantize_mxfp4_meta);
+
+    // ********* MXFP6 Quantization *********
+#ifdef BUILD_MXFP6_BACKEND
+    m.impl("quantize_mxfp6", quantize_mxfp6_meta);
+    m.impl("quantize_mxfp6_dual", quantize_mxfp6_dual_meta);
+#endif // BUILD_MXFP6_BACKEND
 
     // ********* MXFP8 Quantization *********
     m.impl("quantize_mxfp8_dual", quantize_mxfp8_dual_meta);

@@ -20,7 +20,7 @@ Note: JAX support is under active development. Optim support is planned but not 
 
 | Category | Operators |
 |---|---|
-| GEMM | `gemm` (BF16/FP16), `gemm_fp8` (tensorwise / rowwise / blockwise / MXFP8), `gemm_fp4` (MXFP4), `mlp_fp4` |
+| GEMM | `gemm` (BF16/FP16), `gemm_fp8` (tensorwise / rowwise / blockwise / MXFP8), `gemm_fp4` (MXFP4), `gemm_fp6` (MXFP6), `mlp_fp4` |
 | Grouped GEMM | `grouped_gemm`, `grouped_gemm_fp8`, `grouped_gemm_fp4`, `grouped_mlp_fp8`, `grouped_mlp_fp4` |
 | Attention | `flash_attn_func`, `flash_attn_varlen_func`, `flash_attn_fp8_func`, `flash_attn_*_usp_func` (context parallel), `flash_attn_agkv_func` (all-gather-KV context parallel), `ulysses_mega_attn` (Ulysses all-to-all + attention in one kernel), `sparse_mla_func` |
 | MoE | `fused_group_topk_routing_with_aux_score`, `moe_permute` / `moe_unpermute`, `moe_dispatch` / `moe_combine`, MegaMoE (BF16 / MXFP8) |
