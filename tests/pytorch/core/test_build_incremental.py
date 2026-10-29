@@ -4,10 +4,13 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Incremental-build helpers in tools/: the link skip and the hipify timestamp restore.
-Host-only."""
+"""Incremental-build helpers in tools/: the link skip, the hipify timestamp restore and the
+depfiles of the kernel compile rules. Host-only; the depfile test needs hipcc and ninja, but
+no GPU."""
 
 import os
+import shutil
+import subprocess
 import types
 
 import pytest
@@ -214,3 +217,58 @@ def test_hipify_timestamps_restored_only_for_unchanged_content(tmp_path):
     # Not a hipify output: left alone even though its content is unchanged.
     assert plain.stat().st_mtime_ns != old
     assert created.exists()
+
+
+# ------------------------------------------------------------------------------------------
+# depfiles of the kernel compile rules
+# ------------------------------------------------------------------------------------------
+_KERNEL = """\
+#include <hip/hip_runtime.h>
+#include "host_and_device.h"
+#if defined(__HIP_DEVICE_COMPILE__)
+#include "device_only.h"
+#endif
+#if defined(__gfx950__)
+#include "gfx950_only.h"
+#endif
+__global__ void k(float* x) { x[threadIdx.x] = VALUE; }
+"""
+
+
+@pytest.mark.skipif(
+    shutil.which("ninja") is None or not os.path.isfile(build_ext._join_rocm_home("bin", "hipcc")),
+    reason="needs ninja and hipcc",
+)
+@pytest.mark.parametrize("header", ["host_and_device.h", "device_only.h", "gfx950_only.h"])
+def test_kernel_object_rebuilt_when_a_header_changes(tmp_path, monkeypatch, header):
+    # The launcher's own depfile handling is not what is tested here.
+    monkeypatch.setattr(build_ext, "_get_compiler_launcher", lambda: None)
+    src = tmp_path / "k.hip"
+    src.write_text(_KERNEL)
+    (tmp_path / "host_and_device.h").write_text("#define VALUE 1.0f\n")
+    (tmp_path / "device_only.h").write_text("\n")
+    (tmp_path / "gfx950_only.h").write_text("\n")
+    obj = tmp_path / "k.o"
+    build_ext._write_ninja_file(
+        path=str(tmp_path / "build.ninja"),
+        cflags=[],
+        post_cflags=[],
+        cuda_cflags=[f"-I{tmp_path}"],
+        cuda_post_cflags=["-O1", "-fgpu-rdc", "--offload-arch=gfx942", "--offload-arch=gfx950"],
+        cuda_dlink_post_cflags=None,
+        sources=[str(src)],
+        objects=[str(obj)],
+        ldflags=None,
+        library_target=None,
+        with_cuda=True,
+    )
+
+    def ninja_plan():
+        return subprocess.run(
+            ["ninja", "-C", str(tmp_path), "-n"], check=True, capture_output=True, text=True
+        ).stdout
+
+    subprocess.run(["ninja", "-C", str(tmp_path)], check=True, capture_output=True)
+    assert "no work to do" in ninja_plan()
+    os.utime(tmp_path / header, ns=(obj.stat().st_mtime_ns + 10**9,) * 2)
+    assert "k.o" in ninja_plan()

@@ -431,8 +431,9 @@ def _write_ninja_file(
     compiler = get_cxx_compiler()
     launcher = _get_compiler_launcher()
 
-    # Version 1.3 is required for the `deps` directive.
-    config = ["ninja_required_version = 1.3"]
+    # Version 1.3 is required for the `deps` directive, 1.10 for depfiles that list the same
+    # output more than once (see _device_deps_commands).
+    config = ["ninja_required_version = 1.10"]
     if launcher:
         config.append(f"cxx = {launcher} {compiler}")
     else:
@@ -443,6 +444,8 @@ def _write_ninja_file(
             config.append(f"nvcc = {launcher} {nvcc}")
         else:
             config.append(f"nvcc = {nvcc}")
+        # Without the launcher: the device preprocess that completes the depfile is not cached.
+        config.append(f"hipcc = {nvcc}")
 
     post_cflags = COMMON_HIP_FLAGS + post_cflags
     flags = [f"cflags = {' '.join(cflags)}"]
@@ -469,20 +472,29 @@ def _write_ninja_file(
     if with_cuda:
         # Header dependencies for the kernel sources too, as for the C++ rule above: without them
         # an edit to a header that only kernel sources include leaves their objects stale.
-        nvcc_gendeps = "-MMD -MF $out.d"
-        nvcc_deps = ["  depfile = $out.d", "  deps = gcc"]
-        cuda_compile_rule = [
-            "rule cuda_compile",
-            f"  command = $nvcc {nvcc_gendeps} $cuda_cflags -c $in -o $out $cuda_post_cflags",
-        ] + nvcc_deps
-        cuda_compile_rule_gfx942 = [
-            "rule cuda_compile_gfx942",
-            f"  command = $nvcc {nvcc_gendeps} $cuda_cflags -c $in -o $out $cuda_post_cflags_gfx942",
-        ] + nvcc_deps
-        cuda_compile_rule_gfx950 = [
-            "rule cuda_compile_gfx950",
-            f"  command = $nvcc {nvcc_gendeps} $cuda_cflags -c $in -o $out $cuda_post_cflags_gfx950",
-        ] + nvcc_deps
+        # hipcc writes the depfile from the host compilation only, so headers reached only in
+        # device code (under __HIP_DEVICE_COMPILE__ or an arch macro such as __gfx950__) are
+        # missing from it. _device_deps_commands appends them, one device preprocess per arch.
+        cuda_post_cflags_by_rule = {
+            "cuda_compile": cuda_post_cflags,
+            "cuda_compile_gfx942": cuda_post_cflags_gfx942,
+            "cuda_compile_gfx950": cuda_post_cflags_gfx950,
+        }
+        cuda_compile_rules = {}
+        for rule_name, rule_post_cflags in cuda_post_cflags_by_rule.items():
+            post_cflags_var = rule_name.replace("cuda_compile", "cuda_post_cflags")
+            noarch_var = f"{post_cflags_var}_noarch"
+            flags.append(f"{noarch_var} = {' '.join(_strip_offload_archs(rule_post_cflags))}")
+            command = " && ".join(
+                [f"$nvcc -MMD -MF $out.d $cuda_cflags -c $in -o $out ${post_cflags_var}"]
+                + _device_deps_commands(_offload_archs(rule_post_cflags), "$cuda_cflags", f"${noarch_var}")
+            )
+            cuda_compile_rules[rule_name] = [
+                f"rule {rule_name}",
+                f"  command = {command}",
+                "  depfile = $out.d",
+                "  deps = gcc",
+            ]
 
     # Emit one build rule per source to enable incremental build.
     build = []
@@ -521,15 +533,45 @@ def _write_ninja_file(
     # 'Blocks' should be separated by newlines, for visual benefit.
     blocks = [config, flags, compile_rule]
     if with_cuda:
-        blocks.append(cuda_compile_rule)  # type: ignore[possibly-undefined]
-        blocks.append(cuda_compile_rule_gfx942)  # type: ignore[possibly-undefined]
-        blocks.append(cuda_compile_rule_gfx950)  # type: ignore[possibly-undefined]
+        blocks += list(cuda_compile_rules.values())  # type: ignore[possibly-undefined]
 
     blocks += [cuda_devlink_rule, link_rule, build, cuda_devlink, link, default]
     content = "\n\n".join("\n".join(b) for b in blocks)
     # Ninja requires a new lines at the end of the .ninja file
     content += "\n"
     _maybe_write(path, content)
+
+
+def _offload_archs(compile_args: list[str]) -> list[str]:
+    return [a.split("=", 1)[1] for a in compile_args if a.startswith("--offload-arch=")]
+
+
+def _strip_offload_archs(compile_args: list[str]) -> list[str]:
+    return [a for a in compile_args if not a.startswith("--offload-arch=")]
+
+
+def _device_deps_commands(archs: list[str], cflags: str, post_cflags: str) -> list[str]:
+    """Shell commands that append the device-side header dependencies to ``$out.d``.
+
+    hipcc (clang) writes the depfile of an offload compile from the host compilation only, so
+    a header included only in device code, or only for one arch, is not in it. These commands
+    preprocess the source once per offload arch with ``--offload-device-only`` (a fraction of a
+    second, against tens of seconds for the compile), write that pass's dependencies (system
+    headers excluded, as with -MMD) and append them to ``$out.d``. Ninja merges the repeated
+    ``$out:`` entries. The preprocess runs without the compiler launcher, so it also runs
+    when the compile itself was a cache hit.
+    """
+    commands = []
+    for arch in archs:
+        commands.append(
+            f"$hipcc -E --offload-device-only --offload-arch={arch} {cflags} $in -o /dev/null "
+            f"{post_cflags} -Wno-unused-command-line-argument "
+            "-Xclang -dependency-file -Xclang $out.d.dev -Xclang -MT -Xclang $out"
+        )
+        commands.append("cat $out.d.dev >> $out.d")
+    if commands:
+        commands.append("rm -f $out.d.dev")
+    return commands
 
 
 def _filter_compile_arch_args(compile_args: list[str], arch: str) -> list[str]:
