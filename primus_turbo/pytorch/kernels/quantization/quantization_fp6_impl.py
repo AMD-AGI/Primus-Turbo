@@ -25,6 +25,7 @@ AITER's own packer (``aiter.quant_mxfp6_gemm``) with the Hadamard normalised by 
 ``1/sqrt(32)``.
 """
 
+from enum import IntEnum
 from typing import Optional, Tuple
 
 import torch
@@ -47,7 +48,26 @@ __all__ = [
     "quantize_mxfp6_row",
     "quantize_mxfp6_col",
     "quantize_mxfp6_dual",
+    "MXFP6Prologue",
+    "mxfp6_col_sum_rows",
+    "quantize_mxfp6_fused_dual",
 ]
+
+
+class MXFP6Prologue(IntEnum):
+    """Elementwise function the fused packer applies while staging its input.
+
+    Values match ``enum class MXFP6Prologue`` in ``csrc/include/primus_turbo/quantization.h``.
+    """
+
+    IDENTITY = 0  # the input unchanged
+    BIAS_GELU = 1  # gelu_tanh(input + bias)
+    BIAS_GELU_BACKWARD = 2  # gelu_tanh'(input + bias) * aux, aux being the incoming gradient
+
+
+# M rows summed into each row of the fused packer's column-sum partials (its M tile). Must
+# match MXFP6_COL_SUM_TILE_M in quantization.h.
+MXFP6_COL_SUM_TILE_M = 64
 
 # The aiter entry points the MXFP6 path needs. All are in the aiter release Primus-Turbo pins.
 _A6W6_REQUIRED_ATTRS = ("gemm_a6w6", "gemm_a6w6_asm", "mxfp6_gemm_pack_size")
@@ -210,3 +230,99 @@ def quantize_mxfp6_col(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
 def quantize_mxfp6_dual(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack ``x`` in both directions at once: ``(row_packed, row_scale, col_packed, col_scale)``."""
     return quantize_mxfp6_dual_impl(x)
+
+
+def mxfp6_col_sum_rows(m: int) -> int:
+    """Rows of the column-sum partials for an ``[m, n]`` input: one per 64-row tile of ``m``
+    padded to whole 256-row tiles."""
+    return _ceil(m, MXFP6_TILE_SIZE) // MXFP6_COL_SUM_TILE_M
+
+
+def _check_fused_operands(
+    x: torch.Tensor, aux: Optional[torch.Tensor], bias: Optional[torch.Tensor], prologue: int
+) -> MXFP6Prologue:
+    try:
+        prologue = MXFP6Prologue(prologue)
+    except ValueError:
+        raise ValueError(
+            f"unknown MXFP6 prologue {prologue}; expected one of {list(MXFP6Prologue)}"
+        ) from None
+    if (prologue == MXFP6Prologue.BIAS_GELU_BACKWARD) != (aux is not None):
+        raise ValueError("aux (the incoming gradient) is required by BIAS_GELU_BACKWARD and unused otherwise")
+    if prologue == MXFP6Prologue.IDENTITY and bias is not None:
+        raise ValueError("the IDENTITY prologue takes no bias")
+    for name, operand, shape in (("aux", aux, tuple(x.shape)), ("bias", bias, (x.shape[1],))):
+        if operand is None:
+            continue
+        if operand.device != x.device:
+            raise ValueError(f"MXFP6 fused pack: x is on {x.device} but {name} is on {operand.device}")
+        if operand.dtype != x.dtype:
+            raise TypeError(f"MXFP6 fused pack: {name} must have x's dtype {x.dtype}, got {operand.dtype}")
+        if tuple(operand.shape) != shape:
+            raise ValueError(f"MXFP6 fused pack: {name} must have shape {shape}, got {tuple(operand.shape)}")
+    return prologue
+
+
+@torch.library.custom_op("primus_turbo::quantize_mxfp6_fused_dual_impl", mutates_args=(), device_types="cuda")
+def quantize_mxfp6_fused_dual_impl(
+    x: torch.Tensor,
+    aux: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    prologue: int,
+    want_col_sum: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dual pack of ``prologue(x, aux, bias)``; see :func:`quantize_mxfp6_fused_dual`."""
+    _check_input(x)
+    prologue = _check_fused_operands(x, aux, bias, prologue)
+    _require_supported(x.device)
+    blobs = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6_fused_dual(
+        x.contiguous(),
+        None if aux is None else aux.contiguous(),
+        None if bias is None else bias.contiguous(),
+        int(prologue),
+        want_col_sum,
+    )
+    return tuple(blobs)
+
+
+@quantize_mxfp6_fused_dual_impl.register_fake
+def _quantize_mxfp6_fused_dual_impl_fake(
+    x: torch.Tensor,
+    aux: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    prologue: int,
+    want_col_sum: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows, cols = x.shape
+    row_p, row_s, col_p, col_s = _quantize_mxfp6_dual_impl_fake(x)
+    col_sum_shape = (mxfp6_col_sum_rows(rows), cols) if want_col_sum else (0, 0)
+    return row_p, row_s, col_p, col_s, x.new_empty(col_sum_shape, dtype=torch.float32)
+
+
+def quantize_mxfp6_fused_dual(
+    x: torch.Tensor,
+    aux: Optional[torch.Tensor] = None,
+    bias: Optional[torch.Tensor] = None,
+    prologue: MXFP6Prologue = MXFP6Prologue.IDENTITY,
+    want_col_sum: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dual pack with an elementwise prologue applied while the input is staged.
+
+    For an MLP, ``BIAS_GELU`` packs ``gelu_tanh(fc1_out + bias)`` for fc2's forward and wgrad
+    without writing the activation to HBM, and ``BIAS_GELU_BACKWARD`` packs
+    ``gelu_tanh'(fc1_out + bias) * grad`` (``aux`` = the gradient reaching the activation) for
+    fc1's dgrad and wgrad. ``bias`` (``[N]``) is optional for both.
+
+    The blobs are those of ``quantize_mxfp6_dual`` applied to the prologue's output rounded to
+    ``x.dtype``, as a separate epilogue kernel would have stored it -- except that the kernel
+    evaluates ``1 + tanh(u)`` as ``2 / (1 + exp(-2u))``, a different rounding of the
+    activation than ATen's that changes a few packed codes per million by one step.
+
+    ``want_col_sum`` also returns per-column sums of the prologue's output as
+    ``[mxfp6_col_sum_rows(M), N]`` fp32 partials, to be finished with ``.sum(0)``: the bias
+    gradient of the layer, whose source tensor the fusion keeps out of HBM. It is a different
+    (fp32, tile-ordered) summation than an eager reduction. Otherwise the fifth output is empty.
+
+    Returns ``(row_packed, row_scale, col_packed, col_scale, col_sum)``.
+    """
+    return quantize_mxfp6_fused_dual_impl(x, aux, bias, int(prologue), want_col_sum)

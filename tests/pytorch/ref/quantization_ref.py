@@ -251,3 +251,21 @@ def dequantize_mxfp6_ref(packed: torch.Tensor, scale: torch.Tensor, rows: int, k
     group_scale = torch.exp2((s[scale_addr] - 127).double()).unsqueeze(-1)
     values = (sign * magnitude * group_scale).reshape(pad_rows, pad_k)
     return values[:rows, :k].float()
+
+
+def mxfp6_apply_prologue_ref(
+    x: torch.Tensor, aux: Optional[torch.Tensor], bias: Optional[torch.Tensor], prologue: int
+) -> torch.Tensor:
+    """What the fused MXFP6 packer's prologue stands in for, as eager ATen ops in x's dtype.
+
+    0: x; 1: gelu_tanh(x + bias); 2: gelu_tanh'(x + bias) * aux. ATen's own GELU, written
+    independently of the kernel's closed form.
+    """
+    if prologue == 0:
+        return x
+    pre = x if bias is None else x + bias
+    if prologue == 1:
+        return torch.nn.functional.gelu(pre, approximate="tanh")
+    if prologue == 2:
+        return torch.ops.aten.gelu_backward(aux, pre, approximate="tanh")
+    raise ValueError(f"unknown MXFP6 prologue {prologue}")

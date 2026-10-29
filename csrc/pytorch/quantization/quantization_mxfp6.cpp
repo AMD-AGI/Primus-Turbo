@@ -90,6 +90,69 @@ void launch(const at::Tensor &input, uint8_t *row_p, uint8_t *row_s, uint8_t *co
     }
 }
 
+MXFP6Prologue prologue_from_int(const int64_t prologue) {
+    PRIMUS_TURBO_CHECK(prologue >= 0 && prologue <= 2,
+                       "MXFP6 fused pack: prologue must be 0 (identity), 1 (bias + GELU) or 2 "
+                       "(bias + GELU backward), got ",
+                       prologue);
+    return static_cast<MXFP6Prologue>(prologue);
+}
+
+// aux and bias: same device and dtype as the input; aux has its shape, bias is [N].
+void check_fused_operands(const at::Tensor &input, const c10::optional<at::Tensor> &aux,
+                          const c10::optional<at::Tensor> &bias, const MXFP6Prologue prologue) {
+    PRIMUS_TURBO_CHECK((prologue == MXFP6Prologue::BiasGeluBackward) == aux.has_value(),
+                       "MXFP6 fused pack: aux is required by the backward prologue and unused "
+                       "otherwise");
+    if (aux.has_value()) {
+        PRIMUS_TURBO_CHECK(aux->device() == input.device() &&
+                               aux->scalar_type() == input.scalar_type() &&
+                               aux->sizes() == input.sizes() && aux->is_contiguous(),
+                           "MXFP6 fused pack: aux must be a contiguous tensor with the input's "
+                           "device, dtype and shape");
+        PRIMUS_TURBO_CHECK(reinterpret_cast<uintptr_t>(aux->data_ptr()) % 16 == 0,
+                           "MXFP6 fused pack: aux must be 16-byte aligned");
+    }
+    if (bias.has_value()) {
+        PRIMUS_TURBO_CHECK(prologue != MXFP6Prologue::Identity,
+                           "MXFP6 fused pack: the identity prologue takes no bias");
+        PRIMUS_TURBO_CHECK(bias->device() == input.device() &&
+                               bias->scalar_type() == input.scalar_type() && bias->is_contiguous(),
+                           "MXFP6 fused pack: bias must be a contiguous tensor with the input's "
+                           "device and dtype");
+        PRIMUS_TURBO_CHECK(bias->dim() == 1 && bias->size(0) == input.size(1),
+                           "MXFP6 fused pack: bias must have one element per column");
+        PRIMUS_TURBO_CHECK(reinterpret_cast<uintptr_t>(bias->data_ptr()) % 16 == 0,
+                           "MXFP6 fused pack: bias must be 16-byte aligned");
+    }
+}
+
+void launch_fused(const at::Tensor &input, const c10::optional<at::Tensor> &aux,
+                  const c10::optional<at::Tensor> &bias, uint8_t *row_p, uint8_t *row_s,
+                  uint8_t *col_p, uint8_t *col_s, float *col_sum, const MXFP6Prologue prologue) {
+    const int M      = static_cast<int>(input.size(0));
+    const int N      = static_cast<int>(input.size(1));
+    auto      stream = at::cuda::getCurrentCUDAStream();
+    auto      run    = [&](auto type_tag) {
+        using T = decltype(type_tag);
+        quantize_mxfp6_fused_impl<T>(
+            reinterpret_cast<const T *>(input.data_ptr()),
+            aux.has_value() ? reinterpret_cast<const T *>(aux->data_ptr()) : nullptr,
+            bias.has_value() ? reinterpret_cast<const T *>(bias->data_ptr()) : nullptr, row_p,
+            row_s, col_p, col_s, col_sum, M, N, prologue, stream);
+    };
+    if (input.scalar_type() == at::kBFloat16)
+        run(dtype::bfloat16{});
+    else
+        run(dtype::float16{});
+}
+
+std::vector<int64_t> col_sum_shape(const at::Tensor &input, const bool want_col_sum) {
+    if (!want_col_sum)
+        return {0, 0};
+    return {mxfp6_col_sum_rows(static_cast<int>(input.size(0))), input.size(1)};
+}
+
 } // namespace
 
 std::vector<at::Tensor> quantize_mxfp6(const at::Tensor input, const int64_t axis) {
@@ -122,6 +185,29 @@ std::vector<at::Tensor> quantize_mxfp6_dual(const at::Tensor input) {
     return {row_p, row_s, col_p, col_s};
 }
 
+std::vector<at::Tensor> quantize_mxfp6_fused_dual(const at::Tensor                input,
+                                                  const c10::optional<at::Tensor> aux,
+                                                  const c10::optional<at::Tensor> bias,
+                                                  const int64_t prologue, const bool want_col_sum) {
+    check_input(input);
+    const MXFP6Prologue p = prologue_from_int(prologue);
+    check_fused_operands(input, aux, bias, p);
+    const at::cuda::CUDAGuard guard(input.device());
+    const auto [rp_bytes, rs_bytes] = pack_sizes(input.size(0), input.size(1));
+    const auto [cp_bytes, cs_bytes] = pack_sizes(input.size(1), input.size(0));
+    at::Tensor row_p                = empty_blob(rp_bytes, input);
+    at::Tensor row_s                = empty_blob(rs_bytes, input);
+    at::Tensor col_p                = empty_blob(cp_bytes, input);
+    at::Tensor col_s                = empty_blob(cs_bytes, input);
+    // Always returned so the op has one output signature; empty unless requested.
+    at::Tensor col_sum =
+        at::empty(col_sum_shape(input, want_col_sum), input.options().dtype(at::kFloat));
+    launch_fused(input, aux, bias, row_p.data_ptr<uint8_t>(), row_s.data_ptr<uint8_t>(),
+                 col_p.data_ptr<uint8_t>(), col_s.data_ptr<uint8_t>(),
+                 want_col_sum ? col_sum.data_ptr<float>() : nullptr, p);
+    return {row_p, row_s, col_p, col_s, col_sum};
+}
+
 // Meta implementations: shapes are arithmetic on M and N alone.
 std::vector<at::Tensor> quantize_mxfp6_meta(const at::Tensor input, const int64_t axis) {
     const bool is_row             = direction_from_axis(axis) == MXFP6Direction::Row;
@@ -137,6 +223,16 @@ std::vector<at::Tensor> quantize_mxfp6_dual_meta(const at::Tensor input) {
     const auto opts                 = input.options().dtype(at::kByte);
     return {at::empty({rp_bytes}, opts), at::empty({rs_bytes}, opts), at::empty({cp_bytes}, opts),
             at::empty({cs_bytes}, opts)};
+}
+
+std::vector<at::Tensor> quantize_mxfp6_fused_dual_meta(const at::Tensor                input,
+                                                       const c10::optional<at::Tensor> aux,
+                                                       const c10::optional<at::Tensor> bias,
+                                                       const int64_t                   prologue,
+                                                       const bool want_col_sum) {
+    auto out = quantize_mxfp6_dual_meta(input);
+    out.push_back(at::empty(col_sum_shape(input, want_col_sum), input.options().dtype(at::kFloat)));
+    return out;
 }
 
 } // namespace primus_turbo::pytorch

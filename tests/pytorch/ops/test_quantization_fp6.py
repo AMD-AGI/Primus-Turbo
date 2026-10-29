@@ -21,17 +21,21 @@ from primus_turbo.pytorch.core.low_precision import (
 )
 from primus_turbo.pytorch.kernels.quantization import quantization_fp6_impl
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
+    MXFP6Prologue,
     check_mxfp6_support,
+    mxfp6_col_sum_rows,
     mxfp6_data_region,
     mxfp6_pack_sizes,
     quantize_mxfp6_col,
     quantize_mxfp6_dual,
+    quantize_mxfp6_fused_dual,
     quantize_mxfp6_row,
 )
 from tests.pytorch.ref.quantization_ref import (
     MXFP6_HADAMARD32_NORM_BF16,
     MXFP6_HADAMARD32_NORM_FP32,
     dequantize_mxfp6_ref,
+    mxfp6_apply_prologue_ref,
     quantize_mxfp6_ref,
 )
 
@@ -359,3 +363,241 @@ def test_reference_pack_overflow_safe_path():
     decoded = dequantize_mxfp6_ref(packed, scale, 32, 64)
     assert torch.isfinite(decoded).all()
     assert decoded[0, 0].item() == 5.5 * 2.0**124
+
+
+# ---------------------------------------------------------------------------
+# Fused prologues (bias + GELU, forward and backward)
+#
+# The reference is "apply the epilogue eagerly in the input dtype, then pack", which is the
+# path the fusion replaces. Everything is exact against it except the tanh, which the kernel
+# evaluates in closed form from one exp2; that changes a few codes per million by one step and
+# never the E8M0 scales, so the code bytes are bounded and the scales compared exactly. A wrong
+# epilogue (or a bias-add kept in fp32 instead of rounded to the input dtype) shows up as
+# several percent of bytes.
+# ---------------------------------------------------------------------------
+
+_PROLOGUE_CODE_TOLERANCE = 5e-5
+_GELU_PROLOGUES = [MXFP6Prologue.BIAS_GELU, MXFP6Prologue.BIAS_GELU_BACKWARD]
+_GELU_BETA = 0.7978845608028654
+_GELU_KAPPA = 0.044715
+_GELU_NEG_TWO_LOG2E = -2.0 * 1.4426950408889634
+_GELU_SATURATE = -9.02
+
+
+def _prologue_operands(rows, cols, prologue, dtype=torch.bfloat16, with_bias=True, device="cuda"):
+    x = torch.randn((rows, cols), dtype=dtype, device=device)
+    aux = (
+        torch.randn((rows, cols), dtype=dtype, device=device)
+        if prologue == MXFP6Prologue.BIAS_GELU_BACKWARD
+        else None
+    )
+    bias = torch.randn((cols,), dtype=dtype, device=device) if with_bias else None
+    return x, aux, bias
+
+
+def _assert_blobs_agree(got, ref, rows, cols, tolerance=_PROLOGUE_CODE_TOLERANCE):
+    for name, g, r, rr, kk in (("row", got[0], ref[0], rows, cols), ("col", got[2], ref[2], cols, rows)):
+        gd, rd = mxfp6_data_region(g, rr, kk), mxfp6_data_region(r, rr, kk)
+        differing = (gd != rd).sum().item() / gd.numel()
+        assert differing <= tolerance, f"{name}: {differing:.6%} of code bytes differ"
+    assert _same(got[1], ref[1], rows, cols, is_scale=True), "row scales differ"
+    assert _same(got[3], ref[3], cols, rows, is_scale=True), "col scales differ"
+
+
+def _closed_form_prologue(x, aux, bias, prologue):
+    """The kernel's own formula in torch (fp32, rounded to x's dtype), for the accuracy check."""
+    xa = x.float() if bias is None else (x.float() + bias.float()).to(x.dtype).float()
+    inner = _GELU_BETA * (xa + _GELU_KAPPA * (xa * xa * xa))
+    e = torch.exp2(inner * _GELU_NEG_TWO_LOG2E)
+    d = 1.0 / (1.0 + e)
+    if prologue == MXFP6Prologue.BIAS_GELU:
+        out = xa * d
+    else:
+        out = aux.float() * (d + xa * e * d * d * 2.0 * _GELU_BETA * (1.0 + 3.0 * _GELU_KAPPA * xa * xa))
+    return torch.where(inner < _GELU_SATURATE, torch.zeros_like(out), out).to(x.dtype)
+
+
+@pytest.mark.parametrize("rows,cols", [(256, 256), (512, 1024), (4096, 14336)])
+@pytest.mark.parametrize("prologue", _GELU_PROLOGUES)
+@pytest.mark.parametrize("with_bias", [True, False])
+def test_fused_prologue_matches_eager_epilogue(rows, cols, prologue, with_bias):
+    _skip_if_unsupported()
+    x, aux, bias = _prologue_operands(rows, cols, prologue, with_bias=with_bias)
+    got = quantize_mxfp6_fused_dual(x, aux, bias, prologue)
+    ref = quantize_mxfp6_dual(mxfp6_apply_prologue_ref(x, aux, bias, prologue))
+    _assert_blobs_agree(got, ref, rows, cols)
+
+
+@pytest.mark.parametrize("prologue", _GELU_PROLOGUES)
+def test_fused_prologue_fp16_matches_eager_epilogue(prologue):
+    """fp16 resolves 1-ulp fp32 differences between two GELU implementations more often than
+    bf16 does, so the bound is looser; still two orders below a wrong epilogue."""
+    _skip_if_unsupported()
+    x, aux, bias = _prologue_operands(512, 1024, prologue, dtype=torch.float16)
+    got = quantize_mxfp6_fused_dual(x, aux, bias, prologue)
+    ref = quantize_mxfp6_dual(mxfp6_apply_prologue_ref(x, aux, bias, prologue))
+    _assert_blobs_agree(got, ref, 512, 1024, tolerance=5e-4)
+
+
+@pytest.mark.parametrize("rows,cols", [(288, 256), (256, 320), (288, 320)])
+@pytest.mark.parametrize("prologue", _GELU_PROLOGUES)
+def test_fused_prologue_pads_with_zeros(rows, cols, prologue):
+    """Padding must still encode zero with a prologue active: gelu(0 + bias) is not zero, and
+    a padded row or column lands on a contraction axis. Scales are compared exactly, so a
+    prologue leaking into padding (which moves the padded blocks' scales off zero) fails."""
+    _skip_if_unsupported()
+    x, aux, bias = _prologue_operands(rows, cols, prologue)
+    got = quantize_mxfp6_fused_dual(x, aux, bias, prologue)
+    ref = quantize_mxfp6_dual(mxfp6_apply_prologue_ref(x, aux, bias, prologue))
+    _assert_blobs_agree(got, ref, rows, cols)
+
+
+def test_fused_backward_overflow_safe_path():
+    """The backward packer's 64-wide tile gives its column groups their own waves; a group flagged
+    there is re-emitted by the thread that emitted it. At x = 8 the GELU derivative is exactly 1
+    in fp32, so the packed gradient must be the plain pack of the incoming one, byte for byte."""
+    _skip_if_unsupported()
+    x = torch.full((256, 256), 8.0, dtype=torch.bfloat16, device="cuda")
+    g = torch.randn((256, 256), dtype=torch.bfloat16, device="cuda")
+    g[0, :32] = 2.0**124  # a row group on the safe path; flags 32 column groups too
+    g[64:96, 100] = 2.0**124  # a column group on the safe path
+    g[130, 200] = -3.0e38  # overflows and clamps the stored scale
+    g[200, 160:192] = 2.0**121  # below the safe-path threshold, flagged by the plain path's check
+    row_p, row_s, col_p, col_s, _ = quantize_mxfp6_fused_dual(x, g, None, MXFP6Prologue.BIAS_GELU_BACKWARD)
+    _assert_pack_equal((row_p, row_s), quantize_mxfp6_ref(g), 256, 256)
+    _assert_pack_equal((col_p, col_s), quantize_mxfp6_ref(g.t().contiguous()), 256, 256)
+
+
+@pytest.mark.parametrize("prologue", _GELU_PROLOGUES)
+def test_fused_prologue_cutoff_matches_eager(prologue):
+    """Every bf16 input just below the kernel's saturation cutoff packs as eager's exact zero,
+    and the nearest one above it does not."""
+    _skip_if_unsupported()
+    lo, hi = -16.0, 0.0
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if _GELU_BETA * (mid + _GELU_KAPPA * mid**3) < _GELU_SATURATE else (lo, mid)
+    center = int(torch.tensor(lo, dtype=torch.bfloat16).view(torch.int16).item()) & 0xFFFF
+    values = (
+        torch.arange(center - 128, center + 128, dtype=torch.int32)
+        .to(torch.int16)
+        .view(torch.bfloat16)
+        .float()
+        .sort()
+        .values
+    )
+    inner = _GELU_BETA * (values + _GELU_KAPPA * values**3)
+    below, above = values[inner < _GELU_SATURATE], values[inner >= _GELU_SATURATE]
+    assert below.numel() and above.numel()
+
+    cols = 256
+    rows = -(-below.numel() // 32) * 32
+    x = torch.full((rows, cols), below[-1].item(), dtype=torch.bfloat16, device="cuda")
+    x[: below.numel()] = below[:, None].to(device="cuda", dtype=torch.bfloat16)
+    bias = torch.zeros(cols, dtype=torch.bfloat16, device="cuda")
+    aux = torch.ones_like(x) if prologue == MXFP6Prologue.BIAS_GELU_BACKWARD else None
+    assert not torch.count_nonzero(mxfp6_apply_prologue_ref(x, aux, bias, prologue))
+    got = quantize_mxfp6_fused_dual(x, aux, bias, prologue)
+    assert not torch.count_nonzero(mxfp6_data_region(got[0], rows, cols))
+
+    nearest = torch.full((32, cols), above[0].item(), dtype=torch.bfloat16, device="cuda")
+    nearest_aux = torch.ones_like(nearest) if aux is not None else None
+    got = quantize_mxfp6_fused_dual(nearest, nearest_aux, bias, prologue)
+    assert torch.count_nonzero(mxfp6_data_region(got[0], 32, cols))
+
+
+@pytest.mark.parametrize("rows,cols", [(256, 256), (288, 320), (4096, 14336)])
+@pytest.mark.parametrize("prologue", list(MXFP6Prologue))
+def test_fused_packer_col_sum_matches_eager_reduction(rows, cols, prologue):
+    _skip_if_unsupported()
+    with_bias = prologue != MXFP6Prologue.IDENTITY
+    x, aux, bias = _prologue_operands(rows, cols, prologue, with_bias=with_bias)
+    *_, partial = quantize_mxfp6_fused_dual(x, aux, bias, prologue, want_col_sum=True)
+    assert partial.shape == (mxfp6_col_sum_rows(rows), cols) and partial.dtype == torch.float32
+    ref = mxfp6_apply_prologue_ref(x, aux, bias, prologue).float().sum(0)
+    torch.testing.assert_close(partial.sum(0), ref, rtol=2e-3, atol=2e-3 * max(1.0, ref.abs().max().item()))
+
+
+def test_fused_identity_matches_plain_dual():
+    _skip_if_unsupported()
+    x = torch.randn((512, 1024), dtype=torch.bfloat16, device="cuda")
+    got = quantize_mxfp6_fused_dual(x)
+    assert got[4].numel() == 0
+    ref = quantize_mxfp6_dual(x)
+    _assert_pack_equal(got[:2], ref[:2], 512, 1024)
+    _assert_pack_equal(got[2:4], ref[2:], 1024, 512)
+
+
+@pytest.mark.parametrize("prologue", _GELU_PROLOGUES)
+@pytest.mark.parametrize("want_col_sum", [False, True])
+def test_fused_prologue_fake_matches_real(prologue, want_col_sum):
+    _skip_if_unsupported()
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    x, aux, bias = _prologue_operands(288, 512, prologue)
+    real = quantize_mxfp6_fused_dual(x, aux, bias, prologue, want_col_sum)
+    with FakeTensorMode() as mode:
+        fake = quantize_mxfp6_fused_dual(
+            mode.from_tensor(x),
+            None if aux is None else mode.from_tensor(aux),
+            mode.from_tensor(bias),
+            prologue,
+            want_col_sum,
+        )
+    assert [(t.shape, t.dtype) for t in fake] == [(t.shape, t.dtype) for t in real]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the packers are CUDA ops")
+def test_fused_prologue_rejects_inconsistent_arguments():
+    """Every check here runs before the gfx950 one, so this runs on any GPU."""
+    x, aux, bias = _prologue_operands(256, 512, MXFP6Prologue.BIAS_GELU_BACKWARD)
+    with pytest.raises(ValueError, match="aux"):
+        quantize_mxfp6_fused_dual(x, None, bias, MXFP6Prologue.BIAS_GELU_BACKWARD)
+    with pytest.raises(ValueError, match="aux"):
+        quantize_mxfp6_fused_dual(x, aux, bias, MXFP6Prologue.BIAS_GELU)
+    with pytest.raises(ValueError, match="shape"):
+        quantize_mxfp6_fused_dual(x, None, bias[:256], MXFP6Prologue.BIAS_GELU)
+    with pytest.raises(TypeError, match="dtype"):
+        quantize_mxfp6_fused_dual(x, None, bias.float(), MXFP6Prologue.BIAS_GELU)
+    with pytest.raises(ValueError, match="IDENTITY"):
+        quantize_mxfp6_fused_dual(x, None, bias, MXFP6Prologue.IDENTITY)
+    with pytest.raises(ValueError, match="unknown"):
+        quantize_mxfp6_fused_dual(x, None, bias, 7)
+
+
+@pytest.mark.parametrize("prologue", _GELU_PROLOGUES)
+def test_fused_prologue_fake_on_meta(prologue):
+    x = torch.empty((288, 512), dtype=torch.bfloat16, device="meta")
+    aux = torch.empty_like(x) if prologue == MXFP6Prologue.BIAS_GELU_BACKWARD else None
+    bias = torch.empty(512, dtype=torch.bfloat16, device="meta")
+    out = torch.ops.primus_turbo.quantize_mxfp6_fused_dual_impl(x, aux, bias, int(prologue), True)
+    assert [t.numel() for t in out[:4]] == [*mxfp6_pack_sizes(288, 512), *mxfp6_pack_sizes(512, 288)]
+    assert out[4].shape == (mxfp6_col_sum_rows(288), 512) and out[4].dtype == torch.float32
+
+
+@pytest.mark.parametrize("m,expected", [(32, 4), (256, 4), (288, 8), (4096, 64)])
+def test_mxfp6_col_sum_rows(m, expected):
+    assert mxfp6_col_sum_rows(m) == expected
+
+
+@pytest.mark.parametrize("prologue", _GELU_PROLOGUES)
+def test_closed_form_gelu_is_no_less_accurate_than_aten(prologue):
+    """The kernel's closed-form tanh (2 / (1 + exp(-2u))) is a different rounding of the same
+    activation, not a worse one: against an fp64 truth both land at bf16's own noise floor."""
+    torch.manual_seed(0)
+    x, aux, bias = _prologue_operands(1024, 2048, prologue, device="cpu")
+    xa = (x.double() + bias.double()).to(x.dtype).double()
+    tanh = torch.tanh(_GELU_BETA * (xa + _GELU_KAPPA * xa**3))
+    if prologue == MXFP6Prologue.BIAS_GELU:
+        truth = 0.5 * xa * (1.0 + tanh)
+    else:
+        du = _GELU_BETA * (1.0 + 3.0 * _GELU_KAPPA * xa * xa)
+        truth = aux.double() * (0.5 * (1.0 + tanh) + 0.5 * xa * (1.0 - tanh * tanh) * du)
+
+    def snr_db(candidate):
+        noise = ((candidate.double() - truth) ** 2).mean()
+        return float(10 * torch.log10((truth**2).mean() / noise))
+
+    aten = snr_db(mxfp6_apply_prologue_ref(x, aux, bias, prologue))
+    closed = snr_db(_closed_form_prologue(x, aux, bias, prologue))
+    assert closed > aten - 0.5, f"closed form {closed:.2f} dB vs ATen {aten:.2f} dB"

@@ -318,4 +318,32 @@ void quantize_mxfp6_impl(const DType *input, uint8_t *row_packed, uint8_t *row_s
                          uint8_t *col_packed, uint8_t *col_scale, const int M, const int N,
                          const MXFP6Direction direction, hipStream_t stream);
 
+// Elementwise function applied to the input while the packer stages it, so the tensor it
+// produces never reaches HBM. The result is rounded to the input dtype before packing.
+enum class MXFP6Prologue {
+    Identity,         // the input unchanged
+    BiasGelu,         // gelu_tanh(input + bias)
+    BiasGeluBackward, // gelu_tanh'(input + bias) * aux, aux being the incoming gradient
+};
+
+// M rows per row of the column-sum partial buffer: the packer's M tile.
+constexpr int MXFP6_COL_SUM_TILE_M = 64;
+
+// Rows of the column-sum partial buffer for an [M, N] input: one per M tile of the launch
+// grid, which covers M padded to whole 256-row tiles.
+constexpr int mxfp6_col_sum_rows(const int M) {
+    return (M + 255) / 256 * 256 / MXFP6_COL_SUM_TILE_M;
+}
+
+// Dual pack (as quantize_mxfp6_impl with Dual) of prologue(input). `bias` is broadcast along N
+// and may be null; `aux` is read by BiasGeluBackward only and must be null otherwise. Both have
+// the input's dtype, `aux` its shape. `col_sum` may be null; otherwise it receives the
+// per-column sums of the prologue's output as [mxfp6_col_sum_rows(M), N] fp32 partials, to be
+// summed over the first axis -- how a bias gradient survives the fusion.
+template <typename DType>
+void quantize_mxfp6_fused_impl(const DType *input, const DType *aux, const DType *bias,
+                               uint8_t *row_packed, uint8_t *row_scale, uint8_t *col_packed,
+                               uint8_t *col_scale, float *col_sum, const int M, const int N,
+                               const MXFP6Prologue prologue, hipStream_t stream);
+
 } // namespace primus_turbo
