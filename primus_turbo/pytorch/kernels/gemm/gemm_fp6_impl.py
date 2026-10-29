@@ -17,8 +17,14 @@ AITER's packed A6W6 layout (see ``quantization_fp6_impl``):
   ``A @ B.T``.
 
 AITER's ``gemm_a6w6`` is the only backend; hipBLASLt has no MXFP6 entry point.
+
+An optional ``bias[N]`` goes into AITER's store epilogue when the installed aiter has one (a
+``bias`` parameter on ``gemm_a6w6`` / ``gemm_a6w6_asm``) and is otherwise added by a separate
+elementwise pass. Callers pass a bias unconditionally and never branch on the aiter version.
 """
 
+import functools
+import inspect
 from typing import Optional
 
 import torch
@@ -40,7 +46,35 @@ from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     mxfp6_pack_sizes,
 )
 
-__all__ = ["GEMMFP6AITERBackend", "gemm_fp6_impl"]
+__all__ = ["GEMMFP6AITERBackend", "gemm_fp6_impl", "gemm_fp6_out_impl"]
+
+
+@functools.lru_cache(maxsize=None)
+def aiter_has_a6w6_bias_epilogue(entry_point: str = "gemm_a6w6") -> bool:
+    """Whether aiter's ``entry_point`` takes a ``bias`` for its store epilogue.
+
+    Probed by parameter rather than by symbol or version: the entry point exists either way,
+    only its signature changes. Cached (it cannot change within a process); tests that fake an
+    aiter must ``cache_clear()``. Never raises.
+    """
+    try:
+        fn = getattr(get_aiter(), entry_point, None)
+        return fn is not None and "bias" in inspect.signature(fn).parameters
+    except (ImportError, TypeError, ValueError):
+        return False
+
+
+def _check_bias(bias: Optional[torch.Tensor], n: int, device: torch.device) -> None:
+    if bias is None:
+        return
+    if bias.ndim != 1 or bias.numel() != n:
+        raise ValueError(f"MXFP6 GEMM bias must be a 1D tensor of length N={n}, got {tuple(bias.shape)}.")
+    if bias.dtype != torch.bfloat16:
+        raise TypeError(f"MXFP6 GEMM bias must be bf16 like the output, got {bias.dtype}.")
+    if bias.device != device:
+        raise ValueError(f"MXFP6 GEMM bias is on {bias.device}, operands on {device}.")
+    if not bias.is_contiguous():
+        raise ValueError("MXFP6 GEMM bias must be contiguous.")
 
 
 def _aiter_gemm_out(
@@ -50,6 +84,7 @@ def _aiter_gemm_out(
     b_scale: torch.Tensor,
     out: torch.Tensor,
     k: int,
+    bias: Optional[torch.Tensor],
     tuned_m: Optional[int] = None,
 ) -> None:
     """AITER into a caller-owned ``[M, N]`` buffer.
@@ -64,7 +99,12 @@ def _aiter_gemm_out(
     m = tuned_m if tuned_m is not None else m
     config = aiter.get_GEMM_A6W6_config(m, n, k) if hasattr(aiter, "get_GEMM_A6W6_config") else None
     kernel_name = str(config["kernelName"]) if config is not None else None
-    aiter.gemm_a6w6_asm(a, b, a_scale, b_scale, out, k, kernel_name)
+    if bias is not None and aiter_has_a6w6_bias_epilogue("gemm_a6w6_asm"):
+        aiter.gemm_a6w6_asm(a, b, a_scale, b_scale, out, k, kernel_name, bias=bias)
+    else:
+        aiter.gemm_a6w6_asm(a, b, a_scale, b_scale, out, k, kernel_name)
+        if bias is not None:
+            out.add_(bias)
 
 
 # AITER's A6W6 kernel addresses its output with 32-bit buffer offsets, so one launch writes less
@@ -163,14 +203,27 @@ class GEMMFP6AITERBackend(KernelBackend):
         k: int,
         out_dtype: torch.dtype,
         granularity: ScalingGranularity,
+        bias: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         if m > _chunk_rows(n):
-            out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+            if out is None:
+                out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
             for a_c, a_scale_c, m0, m1 in _row_chunks(a, a_scale, m, n, k):
-                _aiter_gemm_out(a_c, a_scale_c, b, b_scale, out[m0:m1], k, tuned_m=m)
+                _aiter_gemm_out(a_c, a_scale_c, b, b_scale, out[m0:m1], k, bias, tuned_m=m)
             return out
-        return get_aiter().gemm_a6w6(a, b, a_scale, b_scale, m, n, k)
+        if out is not None:
+            _aiter_gemm_out(a, a_scale, b, b_scale, out, k, bias)
+            return out
+        aiter = get_aiter()
+        if bias is None:
+            return aiter.gemm_a6w6(a, b, a_scale, b_scale, m, n, k)
+        if aiter_has_a6w6_bias_epilogue("gemm_a6w6"):
+            return aiter.gemm_a6w6(a, b, a_scale, b_scale, m, n, k, bias=bias)
+        # One extra pass over the output. Rounds twice (GEMM to bf16, then the add) where an
+        # epilogue rounds once, so the two differ by at most a last-bit step.
+        return aiter.gemm_a6w6(a, b, a_scale, b_scale, m, n, k) + bias
 
 
 _GEMM_FP6_BACKENDS = {BackendType.AITER: GEMMFP6AITERBackend}
@@ -260,10 +313,13 @@ def gemm_fp6_impl(
     k: int,
     out_dtype: torch.dtype,
     granularity: int,
+    bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    """``A[M, K] @ B[N, K].T (+ bias[N])`` on packed operands, into a new ``[M, N]`` tensor."""
     granularity_enum = ScalingGranularity(granularity)
     _validate_blobs(a, a_scale, b, b_scale, m, n, k)
     _check_shape_support(out_dtype, granularity_enum, m, n, k)
+    _check_bias(bias, n, a.device)
     if not is_gfx950_device(a.device):
         raise RuntimeError(f"MXFP6 GEMM requires gfx950, got {a.device}.")
     backend = _resolve_backend()
@@ -280,7 +336,8 @@ def gemm_fp6_impl(
     )
     if not backend.can_handle(**kwargs):  # pragma: no cover - the checks above cover can_handle
         raise ValueError(f"MXFP6 GEMM backend cannot handle M={m} N={n} K={k}.")
-    return backend.execute(**kwargs)
+    # bias is not part of the can_handle key: it does not change which shapes a backend takes.
+    return backend.execute(**kwargs, bias=bias)
 
 
 @gemm_fp6_impl.register_fake
@@ -294,6 +351,109 @@ def _gemm_fp6_impl_fake(
     k: int,
     out_dtype: torch.dtype,
     granularity: int,
+    bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     # Arithmetic only: must not reach into aiter, whose kernel selection reads tuning tables.
     return a.new_empty((m, n), dtype=out_dtype)
+
+
+def _gemm_fp6_out(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    out: torch.Tensor,
+    m: int,
+    n: int,
+    k: int,
+    granularity: int,
+    bias: Optional[torch.Tensor],
+    record_ownership: bool,
+) -> None:
+    """Body of ``gemm_fp6_out_impl``, kept as a plain function so it is testable off-GPU."""
+    granularity_enum = ScalingGranularity(granularity)
+    _validate_blobs(a, a_scale, b, b_scale, m, n, k)
+    _check_shape_support(torch.bfloat16, granularity_enum, m, n, k)
+    _check_bias(bias, n, a.device)
+    if out.dtype != torch.bfloat16:
+        raise TypeError(f"MXFP6 out-GEMM writes bf16 only, got an out of dtype {out.dtype}.")
+    if out.ndim != 2 or tuple(out.shape) != (m, n):
+        raise ValueError(f"MXFP6 out-GEMM expects a 2-D [{m}, {n}] out, got {tuple(out.shape)}.")
+    if not out.is_contiguous():
+        raise ValueError("MXFP6 out-GEMM needs a contiguous out: the GEMM stores into it directly.")
+    if out.device != a.device:
+        raise ValueError(f"MXFP6 out-GEMM out is on {out.device}, operands on {a.device}.")
+    if not is_gfx950_device(a.device):
+        raise RuntimeError(f"MXFP6 GEMM requires gfx950, got {a.device}.")
+    backend = _resolve_backend()
+    kwargs = dict(
+        a=a,
+        a_scale=a_scale,
+        b=b,
+        b_scale=b_scale,
+        m=m,
+        n=n,
+        k=k,
+        out_dtype=torch.bfloat16,
+        granularity=granularity_enum,
+    )
+    if not backend.can_handle(**kwargs):  # pragma: no cover - the checks above cover can_handle
+        raise ValueError(f"MXFP6 GEMM backend cannot handle M={m} N={n} K={k}.")
+    backend.execute(**kwargs, bias=bias, out=out)
+
+    # The GEMM stores with beta=0, i.e. it replaces every element of ``out``. Recorded so a
+    # training framework that tracks gradient-buffer ownership (Primus's selective
+    # ``main_grad`` clear) may skip zeroing this slice. Not under CUDA graph capture: the
+    # record is a Python side effect that a graph replay would not repeat.
+    if record_ownership and not torch.cuda.is_current_stream_capturing():
+        from primus_turbo.pytorch.core import grad_ownership
+
+        grad_ownership.record_overwrite(out)
+
+
+@torch.library.custom_op("primus_turbo::gemm_fp6_out_impl", mutates_args=("out",), device_types="cuda")
+def gemm_fp6_out_impl(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    out: torch.Tensor,
+    m: int,
+    n: int,
+    k: int,
+    granularity: int,
+    bias: Optional[torch.Tensor] = None,
+    record_ownership: bool = False,
+) -> None:
+    """``out[M, N] = A[M, K] @ B[N, K].T (+ bias[N])``, written into a caller-owned buffer.
+
+    The A6W6 GEMM stores with beta=0, so this **overwrites** ``out``; it does not accumulate.
+    Writing a weight gradient straight into ``main_grad`` with it is only correct when the
+    step has a single contribution to that buffer -- the caller decides that.
+
+    M and N must be multiples of 256 and K of 128, so the launch covers ``out`` exactly
+    (``gemm_a6w6`` otherwise allocates a padded output and slices it). ``bias`` goes into the
+    store epilogue when aiter has one and is added in place afterwards otherwise.
+
+    ``record_ownership=True`` reports ``out`` to ``primus_turbo.pytorch.core.grad_ownership``
+    as fully overwritten (except under CUDA graph capture). Pass it only when ``out`` is a
+    gradient buffer the framework may then skip clearing.
+    """
+    _gemm_fp6_out(a, a_scale, b, b_scale, out, m, n, k, granularity, bias, record_ownership)
+
+
+@gemm_fp6_out_impl.register_fake
+def _gemm_fp6_out_impl_fake(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    out: torch.Tensor,
+    m: int,
+    n: int,
+    k: int,
+    granularity: int,
+    bias: Optional[torch.Tensor] = None,
+    record_ownership: bool = False,
+) -> None:
+    return None
