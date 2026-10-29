@@ -47,6 +47,7 @@ from primus_turbo.flydsl.utils.attn_helper_stock import (
     _sched_barrier,
     _sched_barrier_pairs,
     _waitcnt_vm_n,
+    daz_denormal_fpenv,
     dtype_to_elem_type,
     host_job_order,
 )
@@ -1325,7 +1326,6 @@ def build_dualwave_swp_launcher(traits):
 
         passthrough_entries = (
             [
-                ["denormal-fp-math-f32", "preserve-sign,preserve-sign"],
                 ["no-nans-fp-math", "true"],
                 ["unsafe-fp-math", "true"],
             ]
@@ -1339,6 +1339,7 @@ def build_dualwave_swp_launcher(traits):
                 "rocdl.waves_per_eu": traits.WAVES_PER_EU,
                 "rocdl.flat_work_group_size": f"{traits.BLOCK_SIZE},{traits.BLOCK_SIZE}",
                 "llvm.passthrough": passthrough_entries,
+                "llvm.denormal_fpenv": daz_denormal_fpenv() if const_expr(traits.DAZ) else None,
             },
         ).launch(
             grid=grid,

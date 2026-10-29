@@ -122,6 +122,20 @@ def dtype_to_elem_type(dtype_str: str):
     raise ValueError(f"unsupported dtype: {dtype_str!r} (expected 'f32', 'f16', 'bf16', or 'fp8')")
 
 
+def daz_denormal_fpenv():
+    """FP32 denormals flushed on input and output, FP16/FP64 kept: ``.amdhsa_float_denorm_mode_32 0``.
+
+    Attach under ``value_attrs["llvm.denormal_fpenv"]``. The ``llvm.`` prefix is what carries a
+    ``gpu.func`` attribute through ``convert-gpu-to-rocdl``; under the bare key it is dropped. The
+    older ``"denormal-fp-math-f32"`` entry in ``llvm.passthrough`` still reaches the LLVM IR but no
+    longer sets the mode, so check the descriptor, not the IR.
+    """
+    return ir.Attribute.parse(
+        "#llvm.denormal_fpenv<default_output_mode = ieee, default_input_mode = ieee, "
+        "float_output_mode = preservesign, float_input_mode = preservesign>"
+    )
+
+
 # s_waitcnt bitfield encoding
 _VMCNT_LO_MASK = 0xF
 _LGKMCNT_EXPCNT_BASE = 0x3F70
