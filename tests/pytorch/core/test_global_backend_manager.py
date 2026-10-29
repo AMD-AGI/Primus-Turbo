@@ -48,6 +48,11 @@ class TestGlobalBackendManagerEnvVar:
         assert get_gemm(PrecisionType.FP4) == BackendChoice(BackendType.HIPBLASLT)
         assert get_gemm(PrecisionType.FP8) == BackendChoice(BackendType.CK)
 
+    def test_gemm_backend_fp6_alone(self, monkeypatch):
+        """A per-precision value naming only fp6 is parsed as format 2, not as a backend name."""
+        monkeypatch.setenv("PRIMUS_TURBO_GEMM_BACKEND", "fp6:flydsl")
+        assert GlobalBackendManager.get_gemm_backend(PrecisionType.FP6) == BackendChoice(BackendType.FLYDSL)
+
     def test_grouped_gemm_backend_env(self, monkeypatch):
         monkeypatch.setenv("PRIMUS_TURBO_GROUPED_GEMM_BACKEND", "hipblaslt")
         choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)

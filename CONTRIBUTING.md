@@ -68,12 +68,13 @@ levels** — do not "unify" them, the difference carries meaning:
   concrete format:
   * `fp8` → the fp8 family (tensorwise / rowwise / blockwise / **mx**-blockwise)
   * `fp4` → the fp4 family (currently mx; routed across hipBLASLt / AITER backends)
+  * `fp6` → the fp6 family (currently mx, E2M3; AITER backend)
   * So `gemm_fp8_impl.py` legitimately dispatches into **both** the plain-fp8 and
     the mxfp8 kernels — do **not** rename it to `mxfp8`.
 
 * **FlyDSL kernel layer** — `primus_turbo/flydsl/<op>/<op>_<format>_kernel.py`.
   Here `<dtype>` names **one concrete on-wire format**, because each file is a
-  single format-specific kernel: `bf16`, `fp16`, `fp8` (tensorwise), `mxfp8`, `mxfp4`.
+  single format-specific kernel: `bf16`, `fp16`, `fp8` (tensorwise), `mxfp8`, `mxfp6`, `mxfp4`.
 
 ### `<role>` vocabulary
 
