@@ -18,24 +18,52 @@ layout is then a matter of which of the two packs each GEMM reads:
     wgrad    grad_B    = A.T @ grad_out   contracts M
 
 Forward saves only the packs backward reads (the operands contracted along M and N).
+
+With ``fuse_bgrad_accum_pattern="megatron"`` the weight gradient goes to ``b.main_grad``
+instead of being returned. The A6W6 GEMM has no accumulate (beta=1) epilogue, so by default
+wgrad is computed and then added into ``main_grad``. With
+``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1`` -- the switch the grouped MXFP4 wgrad uses for the
+same contract -- and a bf16 ``main_grad``, wgrad is instead stored straight into ``main_grad``
+(beta=0, no separate add) and the slice is reported to ``core.grad_ownership`` as overwritten.
+That replaces whatever ``main_grad`` held, so enable it only when every optimizer step makes a
+single contribution to each weight's ``main_grad``.
 """
 
 from typing import Optional
 
 import torch
 
+import primus_turbo.common.envs as envs
 from primus_turbo.pytorch.core.low_precision import (
     MXFP6_TILE_SIZE,
     Float6QuantConfig,
     ScalingGranularity,
 )
-from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import gemm_fp6_impl
+from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
+    gemm_fp6_impl,
+    gemm_fp6_out_impl,
+)
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     check_mxfp6_support,
     quantize_mxfp6_dual,
 )
+from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
 __all__ = ["gemm_fp6"]
+
+
+def _wgrad_overwrite_enabled(main_grad: torch.Tensor) -> bool:
+    """Whether wgrad may be stored straight into ``main_grad`` (beta=0) rather than added.
+
+    Needs the opt-in, a buffer the bf16-only GEMM can write, and no CUDA graph capture (the
+    ownership record is a Python side effect a replay would not repeat).
+    """
+    return (
+        envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT
+        and main_grad.dtype == torch.bfloat16
+        and main_grad.is_contiguous()
+        and not torch.cuda.is_current_stream_capturing()
+    )
 
 
 class FP6GemmMXFunction(torch.autograd.Function):
@@ -48,10 +76,12 @@ class FP6GemmMXFunction(torch.autograd.Function):
         trans_b: bool,
         out_dtype: torch.dtype,
         config: Float6QuantConfig,
+        fuse_bgrad_accum_pattern: Optional[str],
     ):
         supported, reason = check_mxfp6_support(a.device)
         if not supported:
             raise RuntimeError(reason)
+        fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 
         m, k = (a.shape[1], a.shape[0]) if trans_a else (a.shape[0], a.shape[1])
         n = b.shape[0] if trans_b else b.shape[1]
@@ -72,6 +102,9 @@ class FP6GemmMXFunction(torch.autograd.Function):
         ctx.trans_b = trans_b
         ctx.out_dtype = out_dtype
         ctx.granularity = granularity
+        ctx.fuse_bgrad_accum = fuse_bgrad_accum
+        ctx.main_grad = main_grad
+        ctx.b_shape, ctx.b_dtype = b.shape, b.dtype
         return out
 
     @staticmethod
@@ -91,13 +124,24 @@ class FP6GemmMXFunction(torch.autograd.Function):
         else:
             grad_a = gemm_fp6_impl(g_n, g_n_s, b_n, b_n_s, m, k, n, out_dtype, granularity)
 
-        # wgrad contracts M: [N, K] = g^T @ A, or [K, N] by swapping operands.
-        if ctx.trans_b:
-            grad_b = gemm_fp6_impl(g_m, g_m_s, a_m, a_m_s, n, k, m, out_dtype, granularity)
+        # wgrad contracts M: [N, K] = g^T @ A, or [K, N] by swapping operands. Either way the
+        # result has b's own shape.
+        wgrad_operands = (g_m, g_m_s, a_m, a_m_s, n, k) if ctx.trans_b else (a_m, a_m_s, g_m, g_m_s, k, n)
+        if not ctx.fuse_bgrad_accum:
+            grad_b = gemm_fp6_impl(*wgrad_operands, m, out_dtype, granularity)
         else:
-            grad_b = gemm_fp6_impl(a_m, a_m_s, g_m, g_m_s, k, n, m, out_dtype, granularity)
+            main_grad = ctx.main_grad
+            if _wgrad_overwrite_enabled(main_grad):
+                gemm_fp6_out_impl(
+                    *wgrad_operands[:4], main_grad, *wgrad_operands[4:], m, granularity, record_ownership=True
+                )
+            else:
+                main_grad.add_(gemm_fp6_impl(*wgrad_operands, m, out_dtype, granularity))
+            # Megatron still expects a tensor here (its hooks stay on the main thread); the
+            # contents are never read.
+            grad_b = _get_dummy_wgrad(ctx.b_shape, ctx.b_dtype)
 
-        return grad_a, grad_b, None, None, None, None
+        return grad_a, grad_b, None, None, None, None, None
 
 
 def gemm_fp6(
@@ -123,7 +167,10 @@ def gemm_fp6(
         trans_b: Whether ``b`` is stored transposed (``True`` for a ``torch.nn.Linear`` weight).
         out_dtype: Output dtype; bf16 only (the A6W6 GEMM writes bf16). ``None`` means bf16.
         config: :class:`Float6QuantConfig`; ``None`` means the default.
-        fuse_bgrad_accum_pattern: Not supported yet; must be ``None``.
+        fuse_bgrad_accum_pattern: ``"megatron"`` sends the weight gradient to ``b.main_grad``
+            (``b`` must carry ``main_grad`` and ``grad_added_to_main_grad``) and returns a dummy
+            gradient for ``b``; see the module docstring for the overwrite mode. ``None`` (the
+            default) returns the weight gradient normally.
 
     M, N and K must each be a multiple of 256: each of them is an output dimension of one of
     the three GEMMs (dgrad writes ``[M, K]``, wgrad ``[N, K]``).
@@ -167,9 +214,9 @@ def gemm_fp6(
             f"{', '.join(f'{name}={dim}' for name, dim in misaligned.items())}. K is included "
             "because dgrad and wgrad write it as an output dimension."
         )
-    if fuse_bgrad_accum_pattern is not None:
-        raise NotImplementedError(
-            f"fuse_bgrad_accum_pattern is not supported by gemm_fp6 yet, got {fuse_bgrad_accum_pattern!r}."
+    if fuse_bgrad_accum_pattern not in (None, "megatron"):
+        raise ValueError(
+            f"fuse_bgrad_accum_pattern must be None or 'megatron', got {fuse_bgrad_accum_pattern!r}."
         )
 
     if out_dtype is None:
@@ -177,4 +224,4 @@ def gemm_fp6(
     if out_dtype != torch.bfloat16:
         raise ValueError(f"MXFP6 GEMM only supports a bf16 output, got {out_dtype}.")
 
-    return FP6GemmMXFunction.apply(a, b, trans_a, trans_b, out_dtype, config)
+    return FP6GemmMXFunction.apply(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)

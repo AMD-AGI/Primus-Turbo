@@ -277,7 +277,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ``is_v3_atomic_fp32`` explicitly.
     "PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32": lambda: os.getenv("PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32", "1") != "0",
     # "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite ``out`` with beta=0 instead of
-    # accumulating into it, when the caller allows it and no CUDA graph is being captured.
+    # accumulating into it, when the caller allows it and no CUDA graph is being captured. The
+    # dense MXFP6 wgrad (``gemm_fp6`` with a fused ``main_grad``) follows the same switch for a
+    # bf16 ``main_grad``.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),
