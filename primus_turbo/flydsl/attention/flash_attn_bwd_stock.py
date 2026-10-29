@@ -33,6 +33,7 @@ from flydsl.runtime.device import get_rocm_arch as get_hip_arch
 from flydsl.utils.smem_allocator import SmemAllocator, SmemPtr
 
 from primus_turbo.flydsl.utils import buffer_ops
+from primus_turbo.flydsl.utils.attn_helper import daz_denormal_fpenv
 from primus_turbo.flydsl.utils.gemm_helper import xcd_remap_pid
 
 _LOG2E = host_math.log2(host_math.e)
@@ -4974,7 +4975,6 @@ def build_flash_attn_bwd_dkdv_module(
 
         passthrough_entries = (
             [
-                ["denormal-fp-math-f32", "preserve-sign,preserve-sign"],
                 ["no-nans-fp-math", "true"],
                 ["unsafe-fp-math", "true"],
             ]
@@ -5009,6 +5009,7 @@ def build_flash_attn_bwd_dkdv_module(
                 "rocdl.waves_per_eu": _wpe_dkdv,
                 "rocdl.flat_work_group_size": f"{int(flat_work_group_size)},{int(flat_work_group_size)}",
                 "llvm.passthrough": passthrough_entries,
+                "llvm.denormal_fpenv": daz_denormal_fpenv(),
             },
         ).launch(
             grid=(grid_x, 1, 1),
