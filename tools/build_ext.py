@@ -569,9 +569,13 @@ def _skip_up_to_date_links(compiler) -> None:
     """Make ``compiler.link`` a no-op when its output is up to date.
 
     Up to date means: the output exists, the link command (linker and every argument) is the one
-    recorded by the previous link of that output (in ``build_temp``), and no input (object or
-    library file found by :func:`_link_library_files`) is newer than the output. This is the
-    check ninja makes for each object; any doubt relinks.
+    recorded by the previous link of that output (in ``build_temp``), and no input is newer than
+    the output. The inputs are the objects, the library files found by
+    :func:`_link_library_files` and the linker executable. This is the check ninja makes for each
+    object, with the same blind spot: files the toolchain reads on its own are not tracked, e.g.
+    the ROCm device libraries of the ``-fgpu-rdc`` device link or libraries found only on the
+    linker's default search path. After replacing those in place (a ROCm update at the same
+    path), delete the output or ``build_temp`` to force a relink.
     """
     link = compiler.link
 
@@ -616,8 +620,11 @@ def _skip_up_to_date_links(compiler) -> None:
             with open(stamp) as f:
                 same_command = f.read() == command
             inputs = list(objects) + _link_library_files(libraries, library_dirs, extra_postargs)
-            output_mtime = os.path.getmtime(output)
-            if same_command and all(os.path.getmtime(p) <= output_mtime for p in inputs):
+            linker = shutil.which(compiler.linker_so[0]) if getattr(compiler, "linker_so", None) else None
+            if linker:
+                inputs.append(linker)
+            output_mtime = os.stat(output).st_mtime_ns
+            if same_command and all(os.stat(p).st_mtime_ns <= output_mtime for p in inputs):
                 print(f"[Primus-Turbo] {output} is up to date, not relinking")
                 return
         if os.path.exists(stamp):
