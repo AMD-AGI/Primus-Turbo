@@ -1430,6 +1430,96 @@ def test_attention_16bit(
         )
 
 
+class _FilledEmptyTorch:
+    """Stands in for ``torch`` in a module under test: ``empty``/``empty_like`` come back filled."""
+
+    def __init__(self, fill):
+        self._fill = fill
+
+    def __getattr__(self, name):
+        return getattr(torch, name)
+
+    def _filled(self, x):
+        return x.fill_(self._fill) if x.is_floating_point() else x
+
+    def empty(self, *args, **kwargs):
+        return self._filled(torch.empty(*args, **kwargs))
+
+    def empty_like(self, *args, **kwargs):
+        return self._filled(torch.empty_like(*args, **kwargs))
+
+
+# (1024, 256) causal: the sink kernel writes no dq for the query tiles that see no key.
+@pytest.mark.parametrize("seqlen_q, seqlen_kv", [(512, 512), (256, 1024), (1024, 256)])
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("enable_sink", [False, True])
+@pytest.mark.parametrize("qkv_format", ["bshd", "sbhd", "bhsd"])
+@pytest.mark.parametrize("is_v3_atomic_fp32", [False, True])
+def test_attention_aiter_backward_reads_no_uninitialised_memory(
+    seqlen_q, seqlen_kv, causal, enable_sink, qkv_format, is_v3_atomic_fp32, monkeypatch
+):
+    """FlashAttnFunc allocates the aiter backward's gradients uninitialised.
+
+    Make every uninitialised allocation in flash_attn_interface come back NaN-filled: the
+    gradients must still match the reference and a run whose allocations started at zero.
+    """
+    from primus_turbo.pytorch.ops.attention import flash_attn_interface
+
+    if causal and seqlen_q > seqlen_kv and not enable_sink:
+        pytest.skip("the reference has no defined gradient for rows that see no key without a sink")
+
+    monkeypatch.setenv("PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32", "1" if is_v3_atomic_fp32 else "0")
+    batch, num_head, head_dim, dtype, device = 2, 8, 128, torch.bfloat16, "cuda"
+    torch.manual_seed(42)
+
+    layouts = {"bshd": (0, 1, 2, 3), "sbhd": (1, 0, 2, 3), "bhsd": (0, 2, 1, 3)}
+    perm = layouts[qkv_format]
+
+    def make(seqlen):
+        # Allocated in qkv_format's storage order, returned as the bshd view flash_attn_func takes.
+        shape = (batch, seqlen, num_head, head_dim)
+        x = torch.randn([shape[i] for i in perm], device=device, dtype=dtype)
+        return x.permute(*[perm.index(i) for i in range(4)])
+
+    q, k, v, grad_out = make(seqlen_q), make(seqlen_kv), make(seqlen_kv), make(seqlen_q)
+    sink = torch.randn((num_head,), device=device, dtype=torch.float32) if enable_sink else None
+    sm_scale = head_dim ** (-0.5)
+
+    q_ref, k_ref, v_ref = (x.detach().clone().requires_grad_() for x in (q, k, v))
+    o_ref = attention_with_sink_ref_impl(q_ref, k_ref, v_ref, sink, sm_scale, causal, qkv_format="bshd")
+    o_ref.backward(grad_out)
+
+    def run(fill):
+        q_, k_, v_ = (x.detach().clone().requires_grad_() for x in (q, k, v))
+        GlobalBackendManager.set_attn_backend(BackendType.AITER, PrecisionType.BF16_FP16_FP32)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(flash_attn_interface, "torch", _FilledEmptyTorch(fill))
+                o = flash_attn_func(q_, k_, v_, softmax_scale=sm_scale, causal=causal, sink=sink)
+                o.backward(grad_out)
+        finally:
+            GlobalBackendManager.set_attn_backend(None, PrecisionType.BF16_FP16_FP32)
+        return q_.grad, k_.grad, v_.grad
+
+    grads_zero = run(0.0)
+    grads_nan = run(float("nan"))
+
+    for name, g, g_zero, g_ref in zip(
+        ("dq", "dk", "dv"), grads_nan, grads_zero, (q_ref.grad, k_ref.grad, v_ref.grad)
+    ):
+        assert not g.isnan().any(), f"{name} picked up NaN from an uninitialised allocation"
+        snr = compute_snr(g_ref, g)
+        assert snr > 40, f"{name} snr too low: {snr}"
+        # Not bit for bit: the atomic paths accumulate dq in a different order run to run.
+        torch.testing.assert_close(
+            g,
+            g_zero,
+            atol=1e-2,
+            rtol=1e-2,
+            msg=lambda m, name=name: f"{name} depends on uninitialised memory\n{m}",
+        )
+
+
 @pytest.mark.parametrize("batch", [1, 2, 3, 4])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("config", test_cases)
