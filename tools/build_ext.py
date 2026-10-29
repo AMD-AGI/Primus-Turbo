@@ -465,19 +465,22 @@ def _write_ninja_file(
     compile_rule.append("  deps = gcc")
 
     if with_cuda:
-        nvcc_gendeps = ""
+        # Header dependencies for the kernel sources too, as for the C++ rule above: without them
+        # an edit to a header that only kernel sources include leaves their objects stale.
+        nvcc_gendeps = "-MMD -MF $out.d"
+        nvcc_deps = ["  depfile = $out.d", "  deps = gcc"]
         cuda_compile_rule = [
             "rule cuda_compile",
             f"  command = $nvcc {nvcc_gendeps} $cuda_cflags -c $in -o $out $cuda_post_cflags",
-        ]
+        ] + nvcc_deps
         cuda_compile_rule_gfx942 = [
             "rule cuda_compile_gfx942",
             f"  command = $nvcc {nvcc_gendeps} $cuda_cflags -c $in -o $out $cuda_post_cflags_gfx942",
-        ]
+        ] + nvcc_deps
         cuda_compile_rule_gfx950 = [
             "rule cuda_compile_gfx950",
             f"  command = $nvcc {nvcc_gendeps} $cuda_cflags -c $in -o $out $cuda_post_cflags_gfx950",
-        ]
+        ] + nvcc_deps
 
     # Emit one build rule per source to enable incremental build.
     build = []
