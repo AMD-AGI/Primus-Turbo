@@ -80,6 +80,8 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
 #ifdef BUILD_MXFP6_BACKEND
     m.def("quantize_mxfp6(Tensor input, int axis) -> Tensor[]");
     m.def("quantize_mxfp6_dual(Tensor input) -> Tensor[]");
+    m.def("quantize_mxfp6_fused_dual(Tensor input, Tensor? aux, Tensor? bias, int prologue, "
+          "bool want_col_sum) -> Tensor[]");
 #endif // BUILD_MXFP6_BACKEND
 
     // ********* MXFP8 Quantization *********
@@ -219,6 +221,7 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, CUDA, m) {
 #ifdef BUILD_MXFP6_BACKEND
     m.impl("quantize_mxfp6", quantize_mxfp6);
     m.impl("quantize_mxfp6_dual", quantize_mxfp6_dual);
+    m.impl("quantize_mxfp6_fused_dual", quantize_mxfp6_fused_dual);
 #endif // BUILD_MXFP6_BACKEND
 
     // ********* MXFP8 Quantization *********
@@ -292,6 +295,7 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, Meta, m) {
 #ifdef BUILD_MXFP6_BACKEND
     m.impl("quantize_mxfp6", quantize_mxfp6_meta);
     m.impl("quantize_mxfp6_dual", quantize_mxfp6_dual_meta);
+    m.impl("quantize_mxfp6_fused_dual", quantize_mxfp6_fused_dual_meta);
 #endif // BUILD_MXFP6_BACKEND
 
     // ********* MXFP8 Quantization *********
