@@ -4,6 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import contextlib
+import hashlib
 import importlib.metadata
 import importlib.util
 import os
@@ -168,6 +170,39 @@ def _join_rocm_home(*paths) -> str:
 HIP_HOME: Path = _join_rocm_home("hip")
 HIP_LIBRARY_PATH = os.path.join(HIP_HOME, "lib")
 HIP_INCLUDE_PATH = os.path.join(HIP_HOME, "include")
+
+
+def _hipify_outputs(roots) -> dict:
+    """(mtime_ns, content digest) of every hipify output (``*_hip.*``, ``*.hip``) under ``roots``."""
+    outputs = {}
+    for root in roots:
+        for dirpath, _, filenames in os.walk(root):
+            for filename in filenames:
+                stem, ext = os.path.splitext(filename)
+                if ext == ".hip" or stem.endswith("_hip"):
+                    path = os.path.join(dirpath, filename)
+                    with open(path, "rb") as f:
+                        digest = hashlib.sha1(f.read()).hexdigest()
+                    outputs[path] = (os.stat(path).st_mtime_ns, digest)
+    return outputs
+
+
+@contextlib.contextmanager
+def keep_timestamps_of_unchanged_hipify_outputs(*roots):
+    """Give back their old timestamp to hipify outputs that end up with their old content.
+
+    The kernels library is hipified with the vendored hipify and the PyTorch extension with the
+    copy bundled with torch. The two write a few shared headers (e.g. composable_kernel's) with
+    different content, so each build rewrites them twice and ends with the same content as the
+    build before -- but with a new timestamp, which makes ninja recompile every object that
+    includes them.
+    """
+    before = _hipify_outputs(roots)
+    yield
+    for path, (mtime_ns, digest) in _hipify_outputs(roots).items():
+        old = before.get(path)
+        if old is not None and old[1] == digest and old[0] != mtime_ns:
+            os.utime(path, ns=(os.stat(path).st_atime_ns, old[0]))
 
 
 def HIPExtension(name, sources, *args, **kwargs):

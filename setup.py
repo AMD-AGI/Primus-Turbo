@@ -27,6 +27,7 @@ from tools.build_utils import (
     find_rocshmem_library,
     get_gpu_arch,
     is_package_installed,
+    keep_timestamps_of_unchanged_hipify_outputs,
 )
 
 # -------- Framework Switches ---------
@@ -539,11 +540,11 @@ if __name__ == "__main__":
     # Build metadata
     write_build_info()
 
-    # Extensions
-    kernels_ext = build_kernels_extension()
-
-    torch_ext = build_torch_extension()
-    jax_ext = build_jax_extension()
+    # Extensions (hipified here; see keep_timestamps_of_unchanged_hipify_outputs)
+    with keep_timestamps_of_unchanged_hipify_outputs(PROJECT_ROOT / "csrc", PROJECT_ROOT / "3rdparty"):
+        kernels_ext = build_kernels_extension()
+        torch_ext = build_torch_extension()
+        jax_ext = build_jax_extension()
     ext_modules = [kernels_ext] + [e for e in (torch_ext, jax_ext) if e is not None]
 
     # Entry points and Install Requires
