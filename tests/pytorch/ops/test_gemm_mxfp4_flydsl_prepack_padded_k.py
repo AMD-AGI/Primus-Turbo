@@ -23,7 +23,7 @@ import torch
 
 pytest.importorskip("flydsl")
 
-from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel as G  # noqa: E402
+from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel_stock as G  # noqa: E402
 
 _VOCAB_K = 202048  # Llama-4 vocab: K % 128 == 64, scales padded 6314 -> 6316
 
@@ -115,6 +115,40 @@ def test_row_pitch_keys_the_preshuffle_jit_cache():
     assert len({key(0), key(6316), key(6320)}) == 3
 
 
+def test_tail_mask_keys_the_preshuffle_jit_cache():
+    """A padded row with a dword pitch takes dword loads with the pad bytes cleared (``tail_mask``);
+    that is a different kernel from the 2-byte one at the same pitch. Host-side only."""
+    jit_function = pytest.importorskip("flydsl.compiler.jit_function")
+
+    def key(unit, tail):
+        G._MXFP4_PRESHUF_LAUNCH_CACHE.clear()
+        launch = G._get_mxfp4_preshuffle_launch(
+            b_ilv=0, sc_row=6314, src_unit=unit, k128=1580, src_pitch=6316, tail_mask=tail
+        )
+        return jit_function._jit_function_cache_key(launch.func)
+
+    assert key(2, False) != key(4, True)
+
+
+@pytest.mark.parametrize("K", [_VOCAB_K, 2880, 1088])
+def test_padded_rows_take_dword_loads(K, monkeypatch):
+    """The quantisers' padded rows (pitch ceil(K/128)*4, a dword multiple) are read a dword at a
+    time; bare K/32 rows keep the width-limited loads. Host-side: the launch is captured, not run."""
+    seen = {}
+
+    def fake_launch(**kw):
+        seen.update(kw)
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr(G, "_get_mxfp4_preshuffle_launch", fake_launch)
+    pad = (K + 127) // 128 * 4
+    for cols, unit, tail in ((pad, 4, True), (K // 32, G._mxfp4_sc_unit(K // 32), False)):
+        seen.clear()
+        with pytest.raises(RuntimeError, match="captured"):
+            G.preshuffle_mxfp4_scales(_scales(256, cols), _scales(256, cols), 256, 256, K)
+        assert (seen["src_unit"], seen["tail_mask"]) == (unit, tail)
+
+
 # ----------------------------------------------------------------------------- gfx950
 
 
@@ -196,6 +230,12 @@ def test_prepacked_matches_repacked_on_padded_scales(M, N, K, quantiser, out_dty
     a_mix, b_mix = G.preshuffle_mxfp4_scales(a_s, b_bare, M, N, K, out_dtype=out_dtype)
     assert torch.equal(a_sp, a_ref) and torch.equal(b_sp, b_ref)
     assert torch.equal(a_mix, a_ref) and torch.equal(b_mix, b_ref)
+    # The dword loads of padded rows read the pad bytes; they must not reach the packed layout.
+    a_dirty, b_dirty = a_s.clone(), b_s.clone()
+    a_dirty.view(torch.uint8)[:, w:] = 0xFF
+    b_dirty.view(torch.uint8)[:, w:] = 0x7F
+    a_dp, b_dp = G.preshuffle_mxfp4_scales(a_dirty, b_dirty, M, N, K, out_dtype=out_dtype)
+    assert torch.equal(a_dp, a_ref) and torch.equal(b_dp, b_ref)
 
     # Canonical, contracting over the quantiser's pad (K from the scale columns) ...
     repacked = G.gemm_mxfp4_flydsl_kernel(a, a_s, b, b_s, out_dtype=out_dtype)
