@@ -1,0 +1,115 @@
+###############################################################################
+# Copyright (c) 2025, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Non-causal forward of the gfx950 FlyDSL dual-wave attention kernel.
+
+The dense drain used to gate the last two KV tiles' QK / P*V halves on the causal diagonal
+even in the non-causal build, so every row group but the last 32 rows of each sequence came
+out wrong (cosine ~0.92 against full attention). The checks are per row so a regression of
+that shape cannot hide inside a whole-tensor norm.
+"""
+
+import math
+
+import pytest
+import torch
+
+from primus_turbo.pytorch.core.utils import is_gfx950
+from primus_turbo.pytorch.kernels.attention.attention_flydsl_impl import (
+    flash_attn_sbhd_flydsl_forward_impl,
+    flash_attn_varlen_flydsl_forward_impl,
+)
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_gfx950(), reason="gfx950 FlyDSL attention"
+)
+
+
+def _ref_bshd(q, k, v, causal):
+    """fp32 reference on [B, S, H, D] inputs; returns (out [B, Sq, Hq, D], lse [B, Hq, Sq])."""
+    qf, kf, vf = (t.float().transpose(1, 2) for t in (q, k, v))
+    rep = qf.shape[1] // kf.shape[1]
+    kf, vf = kf.repeat_interleave(rep, 1), vf.repeat_interleave(rep, 1)
+    s = qf @ kf.transpose(-1, -2) / math.sqrt(q.shape[-1])
+    if causal:
+        sq, sk = s.shape[-2:]
+        keep = torch.ones(sq, sk, dtype=torch.bool, device=s.device).tril(sk - sq)
+        s = s.masked_fill(~keep, float("-inf"))
+    lse = torch.logsumexp(s, -1)
+    return (torch.softmax(s, -1) @ vf).transpose(1, 2), lse
+
+
+def _check_rows(out, ref, what):
+    """Per-row relative error and cosine; every row must pass, not just the tensor."""
+    o, r = out.float(), ref.float()
+    rel = (o - r).norm(dim=-1) / r.norm(dim=-1).clamp_min(1e-6)
+    cos = torch.nn.functional.cosine_similarity(o, r, dim=-1)
+    bad = (rel > 2e-2).nonzero()
+    assert bad.numel() == 0, (
+        f"{what}: {bad.shape[0]} bad rows, worst rel {rel.max().item():.3e}, min cos {cos.min().item():.5f}, "
+        f"first bad (b, s, h) {bad[:4].tolist()}"
+    )
+    tot = ((o - r).norm() / r.norm()).item()
+    assert tot < 1e-2, f"{what}: tensor rel {tot:.3e}"
+
+
+SHAPES = [
+    # (B, S_q, S_kv, Hq, Hkv, D)
+    (32, 512, 512, 24, 24, 128),  # Flux
+    (2, 384, 384, 8, 8, 128),  # the minimum dispatched length
+    (2, 640, 640, 8, 8, 128),  # odd KV-tile count (10 -> even, all live)
+    (2, 1000, 1000, 8, 8, 128),  # partial q block and partial last KV tile
+    (1, 4096, 4096, 8, 8, 128),
+    (2, 1024, 1024, 16, 2, 128),  # GQA
+    (2, 512, 512, 8, 8, 64),
+    (2, 1024, 1024, 64, 8, 64),  # GQA merge at D 64
+    (2, 256, 1024, 8, 8, 128),  # query chunk against a longer KV context
+]
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("causal", [False, True])
+def test_flydsl_sbhd_forward(shape, causal):
+    B, Sq, Skv, Hq, Hkv, D = shape
+    g = torch.Generator(device="cuda").manual_seed(0)
+    q = torch.randn(B, Sq, Hq, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    k = torch.randn(B, Skv, Hkv, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    v = torch.randn(B, Skv, Hkv, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    qs, ks, vs = (t.transpose(0, 1).contiguous() for t in (q, k, v))
+    out_s, lse = flash_attn_sbhd_flydsl_forward_impl(qs, ks, vs, causal=causal, return_lse=True)
+    out = out_s.transpose(0, 1)
+    ref, ref_lse = _ref_bshd(q, k, v, causal)
+    _check_rows(out, ref, f"sbhd causal={causal} {shape}")
+    # Kernel LSE is [B*Sq, Hq] batch-major, natural log.
+    lse = lse.view(B, Sq, Hq).permute(0, 2, 1)
+    # The causal path scores from the bf16-prescaled Q (it is shared with the all-gather-KV and Ulysses attentions): a
+    # row with one or two live keys carries that rounding undiluted into its LSE (up to ~6e-3). Non-causal scores come
+    # from the raw Q, scaled in fp32 (aiter's order): exact up to the bf16 rounding of P.
+    torch.testing.assert_close(lse, ref_lse, atol=8e-3 if causal else 2e-3, rtol=1e-4)
+
+
+@pytest.mark.parametrize("seqlens", [[512, 512, 512], [384, 1000, 640], [1024, 400]])
+def test_flydsl_varlen_forward_noncausal(seqlens):
+    Hq = Hkv = 8
+    D = 128
+    g = torch.Generator(device="cuda").manual_seed(1)
+    cu = torch.zeros(len(seqlens) + 1, dtype=torch.int32, device="cuda")
+    cu[1:] = torch.tensor(seqlens, device="cuda").cumsum(0)
+    total = sum(seqlens)
+    q = torch.randn(total, Hq, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    k = torch.randn(total, Hkv, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    v = torch.randn(total, Hkv, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    out = flash_attn_varlen_flydsl_forward_impl(q, k, v, cu, cu, max(seqlens), max(seqlens), causal=False)
+    for i, s in enumerate(seqlens):
+        a, b = int(cu[i]), int(cu[i + 1])
+        ref, _ = _ref_bshd(q[None, a:b], k[None, a:b], v[None, a:b], False)
+        _check_rows(out[None, a:b], ref, f"varlen seg {i} (S {s})")
+
+
+def test_flydsl_forward_noncausal_rejects_window():
+    q = torch.zeros(512, 1, 8, 128, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(AssertionError, match="non-causal takes no window"):
+        flash_attn_sbhd_flydsl_forward_impl(q, q, q, causal=False, window_size=(128, -1))

@@ -820,15 +820,23 @@ def emit_dualwave_swp_body(ctx, traits, next_job=None, q_raw=None):
             _, _live_hi_m1 = ctx.chunk_live(max_m1)
             v_o = _pv_hi_live(v_p_0, v_packs_s8, v_o, 0, _live_hi_m1)
         else:
-            # Dense causal drain: skip wave-uniform dead halves on the diagonal KV tiles.
+            # Dense drain. Causal: skip wave-uniform dead halves on the diagonal KV tiles.
+            # chunk_live measures the causal diagonal, so non-causal must not gate: there a
+            # skipped QK half keeps its seed scores (no mask follows) and a skipped P*V half
+            # drops live keys, corrupting every row group but the last.
             def _diag_live(k):
                 """chunk_live of the k-th last KV tile; None for a half no wave can find dead
                 (its start never passes wave 0's last row), which saves an always-true branch.
+                Non-causal: (None, None), the full QK and P*V.
                 The one-job-per-CTA kernels keep a 128-row band's checks at BLOCK_M 64 too: their
                 schedules are tuned with those branches in."""
                 band = traits.BLOCK_M if traits.BIND_JOB_LAST else max(traits.BLOCK_M, 2 * traits.BLOCK_N)
                 lo_start = band - k * traits.BLOCK_N
-                if const_expr(traits.ROW_INTERLEAVE or lo_start + traits.BLOCK_N // 2 < traits.ROWS_PER_WAVE):
+                if const_expr(
+                    not traits.CAUSAL
+                    or traits.ROW_INTERLEAVE
+                    or lo_start + traits.BLOCK_N // 2 < traits.ROWS_PER_WAVE
+                ):
                     return (None, None)
                 live_lo, live_hi = ctx.chunk_live(split_t_end - k)
                 return (live_lo if lo_start >= traits.ROWS_PER_WAVE else None, live_hi)
@@ -836,6 +844,8 @@ def emit_dualwave_swp_body(ctx, traits, next_job=None, q_raw=None):
             # ROW_INTERLEAVE: the k-th last KV tile is the block's diagonal tile 4 - k (every
             # band is full, `block_row0`), so the q tiles below it are dead on every wave.
             def _qk_diag(v_k, buf_id, live, k):
+                if const_expr(not traits.CAUSAL):
+                    return _qk(v_k, buf_id)
                 if const_expr(traits.ROW_INTERLEAVE):
                     return _qk(v_k, buf_id, qts=range(traits.Q_TILES - k, traits.Q_TILES))
                 if const_expr(live[1] is None):
@@ -843,6 +853,8 @@ def emit_dualwave_swp_body(ctx, traits, next_job=None, q_raw=None):
                 return _qk(v_k, buf_id, live=live)
 
             def _pv_diag(v_p, v_v, v_o, buf_id, live, k):
+                if const_expr(not traits.CAUSAL):
+                    return _pv(v_p, v_v, v_o, buf_id)
                 if const_expr(traits.ROW_INTERLEAVE):
                     return _pv(v_p, v_v, v_o, buf_id, qts=range(traits.Q_TILES - k, traits.Q_TILES))
                 if const_expr(live[1] is None):
