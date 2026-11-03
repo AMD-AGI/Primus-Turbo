@@ -27,6 +27,7 @@ from .flydsl_intranode import (
     SUPPORTED_NUM_RANKS,
     FlyDSLIntranodeV1Runtime,
     FlyDSLIntranodeV2Runtime,
+    FlyDSLIntranodeV2SdmaRuntime,
     get_intranode_backend,
     v2_heap_bytes,
 )
@@ -164,11 +165,13 @@ class Buffer:
             self.num_rdma_ranks = 1
             # like the C++ runtime's comm stream, a high-priority one from the pool
             self._comm_stream = torch.cuda.Stream(priority=-1)
-            runtime_cls = (
-                FlyDSLIntranodeV2Runtime
-                if self.intranode_backend == "flydsl_v2"
-                else FlyDSLIntranodeV1Runtime
-            )
+            if self.intranode_backend != "flydsl_v2":
+                runtime_cls = FlyDSLIntranodeV1Runtime
+            elif os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA", "0") == "1":
+                # exploration (mi455x/deepep/sdma): the combine's rows by the copy engines
+                runtime_cls = FlyDSLIntranodeV2SdmaRuntime
+            else:
+                runtime_cls = FlyDSLIntranodeV2Runtime
             self.intranode_runtime = runtime_cls(group, num_nvl_bytes, self._comm_stream)
             return
 

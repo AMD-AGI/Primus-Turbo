@@ -58,6 +58,7 @@ class HostRuntimeLayeringTestCase(unittest.TestCase):
     VERSION_OF = {
         "FlyDSLIntranodeV1Runtime": "intranode_v1_kernel",
         "FlyDSLIntranodeV2Runtime": "intranode_v2_kernel",
+        "FlyDSLIntranodeV2SdmaRuntime": "intranode_v2_kernel",
         "v2_heap_bytes": "intranode_v2_kernel",
     }
 
