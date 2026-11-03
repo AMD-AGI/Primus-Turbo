@@ -145,6 +145,14 @@ inline int mxfp4_scale_rounding_bias(const int64_t mode) {
 
 } // namespace detail
 
+// Seeds of the MXFP4 stochastic-rounding quantizer (sr_seed.cu). Each launch with SR on takes
+// sr_next_seed(): a hash of the base seed and the number of SR launches since the base was set.
+// The base defaults to the global rank from the environment, read at the first SR launch (0
+// when no launcher variable is set), so data-parallel ranks draw different bits;
+// sr_set_base_seed sets it and restarts the launch count.
+void     sr_set_base_seed(uint64_t base);
+uint32_t sr_next_seed();
+
 template <typename DType>
 void quantize_mxfp4_dual_impl(const DType *input, dtype::float4x2_e2m1 *rowwise_output,
                               uint8_t *rowwise_scale, dtype::float4x2_e2m1 *colwise_output,

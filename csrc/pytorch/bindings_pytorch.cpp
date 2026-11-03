@@ -50,6 +50,8 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
           "ScalarType dest_dtype) -> Tensor");
 
     // ********* MXFP4 Quantization *********
+    m.def("set_sr_seed(int seed) -> ()");
+    m.def("sr_next_seed() -> int");
     m.def("quantize_mxfp4_dual(Tensor input, ScalarType dest_dtype, "
           "int padding_align_size, "
           "bool rowwise_use_2d_block, bool rowwise_use_sr, bool rowwise_use_rht, "
@@ -371,6 +373,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     register_odc_rocshmem_host(m);
     register_odc_rocshmem_gda(m);
 #endif
+}
+
+// Seeds of the MXFP4 stochastic-rounding quantizers: host state, no tensors.
+TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, CompositeExplicitAutograd, m) {
+    m.impl("set_sr_seed", set_sr_seed);
+    m.impl("sr_next_seed", sr_next_seed);
 }
 
 // Shape-only HipKittens queries: no tensors, so they answer the same on any device and do not
