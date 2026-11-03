@@ -6,8 +6,8 @@
 
 """FlyDSL flash-attention forward/backward impls (THD varlen and SBHD), gfx950 / MI355X.
 
-Bottom-right causal, GQA, D in {64, 128}, bf16. The forward bakes softmax_scale to
-1/sqrt(D); the backward takes it explicitly. Mirrors the ``attention_aiter_impl`` /
+Bottom-right causal (the forward also non-causal), GQA, D in {64, 128}, bf16. The forward
+bakes softmax_scale to 1/sqrt(D); the backward takes it explicitly. Mirrors the ``attention_aiter_impl`` /
 ``attention_triton_impl`` layer -- dispatch and autograd wiring belong to the caller.
 """
 
@@ -98,7 +98,11 @@ def _check_bwd(q, k, v, softmax_scale, causal, window_size, sink, num_heads_q, h
 
 def _check_fwd(q, k, v, softmax_scale, causal, window_size, sink, num_heads_q, head_dim, sbhd=False):
     """Shared forward preconditions; returns the normalized left window."""
-    assert causal, "flydsl flash-attn forward is bottom-right causal only"
+    if not causal:
+        # The left window is a causal-path feature of the kernel; a non-causal build ignores it.
+        assert tuple(int(w) for w in window_size) == (-1, -1), (
+            f"flydsl flash-attn forward: non-causal takes no window, got {window_size}"
+        )
     assert q.dtype == torch.bfloat16, "flydsl flash-attn forward is bf16 only"
     if sbhd:
         assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous(), (
@@ -164,6 +168,7 @@ def _varlen_forward_op(
     window_left: int,
     return_lse: bool,
     sink: Optional[torch.Tensor],
+    causal: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     B = cu_seqlens_q.numel() - 1
     # Grid tiles by the max per-segment length; equal-length is max_seqlen == per-seg length.
@@ -172,7 +177,10 @@ def _varlen_forward_op(
     Hkv = k.shape[1]
     sink = sink.contiguous() if sink is not None else None
 
-    mod = _fwd_module(Hq, Hkv, D, True, Sq != Skv, bool(return_lse), window_left, has_sink=sink is not None)
+    # cross_seqlen only changes the causal build (the diagonal offset); keep one non-causal module.
+    mod = _fwd_module(
+        Hq, Hkv, D, causal, causal and Sq != Skv, bool(return_lse), window_left, has_sink=sink is not None
+    )
     out = torch.empty_like(q)
     stream = _current_stream()
     kw = dict(
@@ -194,7 +202,17 @@ def _varlen_forward_op(
 
 @_varlen_forward_op.register_fake
 def _varlen_forward_op_fake(
-    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, window_left, return_lse, sink
+    q,
+    k,
+    v,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    window_left,
+    return_lse,
+    sink,
+    causal=True,
 ):
     lse_shape = (q.shape[0], q.shape[1]) if return_lse else (0,)
     return torch.empty_like(q), q.new_empty(lse_shape, dtype=torch.float32)
@@ -215,9 +233,9 @@ def flash_attn_varlen_flydsl_forward_impl(
     sink=None,
 ):
     """THD forward: q [total_q,Hq,D], k/v [total_kv,Hkv,D] bf16. Ragged is native -- the
-    kernel reads each segment from cu_seqlens and applies bottom-right causal per segment;
-    uniform seqlens are the special case. ``sink`` ([Hq] fp32) folds into the softmax
-    denominator. Returns O (and a sink-inclusive LSE [total_q,Hq] fp32 if ``return_lse``)."""
+    kernel reads each segment from cu_seqlens and applies bottom-right causal per segment
+    (``causal=False``: full attention, no window); uniform seqlens are the special case.
+    ``sink`` ([Hq] fp32) folds into the softmax denominator. Returns O (and a sink-inclusive LSE [total_q,Hq] fp32 if ``return_lse``)."""
     Hq, D = q.shape[1], q.shape[2]
     assert cu_seqlens_q.numel() == cu_seqlens_k.numel(), "q/k batch mismatch"
     window_left = _check_fwd(q, k, v, softmax_scale, causal, window_size, sink, Hq, D)
@@ -232,6 +250,7 @@ def flash_attn_varlen_flydsl_forward_impl(
         window_left,
         bool(return_lse),
         sink,
+        bool(causal),
     )
     return (out, lse) if return_lse else out
 
@@ -434,13 +453,22 @@ def _sbhd_forward_op(
     window_left: int,
     return_lse: bool,
     sink: Optional[torch.Tensor],
+    causal: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     Sq, B, Hq, D = q.shape
     Skv, _, Hkv, _ = k.shape
     sink = sink.contiguous() if sink is not None else None
 
     mod = _fwd_module(
-        Hq, Hkv, D, True, Sq != Skv, bool(return_lse), window_left, sbhd=True, has_sink=sink is not None
+        Hq,
+        Hkv,
+        D,
+        causal,
+        causal and Sq != Skv,
+        bool(return_lse),
+        window_left,
+        sbhd=True,
+        has_sink=sink is not None,
     )
     out = torch.empty_like(q)
     stream = _current_stream()
@@ -462,7 +490,7 @@ def _sbhd_forward_op(
 
 
 @_sbhd_forward_op.register_fake
-def _sbhd_forward_op_fake(q, k, v, window_left, return_lse, sink):
+def _sbhd_forward_op_fake(q, k, v, window_left, return_lse, sink, causal=True):
     Sq, B, Hq, _ = q.shape
     lse_shape = (B * Sq, Hq) if return_lse else (0,)
     return torch.empty_like(q), q.new_empty(lse_shape, dtype=torch.float32)
@@ -483,7 +511,7 @@ def flash_attn_sbhd_flydsl_forward_impl(
     LSE [B*Sq,Hq] fp32 when ``return_lse``)."""
     Hq, D = q.shape[2], q.shape[3]
     window_left = _check_fwd(q, k, v, softmax_scale, causal, window_size, sink, Hq, D, sbhd=True)
-    out, lse = _sbhd_forward_op(q, k, v, window_left, bool(return_lse), sink)
+    out, lse = _sbhd_forward_op(q, k, v, window_left, bool(return_lse), sink, bool(causal))
     return (out, lse) if return_lse else out
 
 
