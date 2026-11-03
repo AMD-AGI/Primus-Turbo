@@ -76,6 +76,29 @@ class HIPRuntimeLibrary:
             hipError_t,
             [buffer_type, buffer_type, ctypes.c_size_t, hipMemcpyKind_t, hipStream_t],
         ),
+        # hipError_t hipMemcpy2DAsync(
+        #   void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
+        #   hipMemcpyKind kind, hipStream_t stream)
+        Function(
+            "hipMemcpy2DAsync",
+            hipError_t,
+            [
+                buffer_type,
+                ctypes.c_size_t,
+                buffer_type,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                hipMemcpyKind_t,
+                hipStream_t,
+            ],
+        ),
+        # hipError_t hipStreamWriteValue32(hipStream_t stream, void* ptr, uint32_t value, unsigned int flags)
+        Function(
+            "hipStreamWriteValue32",
+            hipError_t,
+            [hipStream_t, buffer_type, ctypes.c_uint32, ctypes.c_uint],
+        ),
         # hipError_t hipIpcGetMemHandle(hipIpcMemHandle_t* handle, void* dev_ptr)
         Function(
             "hipIpcGetMemHandle",
@@ -160,6 +183,42 @@ class HIPRuntimeLibrary:
                 kind,
                 _as_void_p(stream),
             )
+        )
+
+    def hipMemcpy2DAsync(
+        self,
+        dst: int | buffer_type,
+        dpitch: int,
+        src: int | buffer_type,
+        spitch: int,
+        width: int,
+        height: int,
+        kind: int,
+        stream: int | hipStream_t | None = None,
+    ) -> None:
+        """``height`` rows of ``width`` bytes, ``spitch`` apart in the source and ``dpitch`` in the
+        destination: one copy for a region whose rows are strided on one side (e.g. the V2 combine's
+        slots, which are wider than a row)."""
+        self.HIP_CHECK(
+            self._funcs["hipMemcpy2DAsync"](
+                _as_void_p(dst),
+                dpitch,
+                _as_void_p(src),
+                spitch,
+                width,
+                height,
+                kind,
+                _as_void_p(stream),
+            )
+        )
+
+    def hipStreamWriteValue32(
+        self, stream: int | hipStream_t | None, ptr: int | buffer_type, value: int, flags: int = 0
+    ) -> None:
+        """Write ``value`` to ``ptr`` in stream order, after the stream's earlier work: a signal that
+        needs no kernel launch."""
+        self.HIP_CHECK(
+            self._funcs["hipStreamWriteValue32"](_as_void_p(stream), _as_void_p(ptr), value, flags)
         )
 
     def hipIpcGetMemHandle(self, ptr: int | buffer_type) -> hipIpcMemHandle_t:

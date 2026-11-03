@@ -46,6 +46,10 @@ from primus_turbo.flydsl.deep_ep.intranode_v1_kernel import (
 # FlyDSLIntranodeV2Runtime and v2_heap_bytes only
 from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
     COMBINE_FLAGS_BYTES,
+    COMBINE_PUSH_ROWS_AND_WEIGHTS,
+    COMBINE_PUSH_WEIGHTS_ONLY,
+    COMBINE_REDUCE_ONLY,
+    COMBINE_SOURCE_DONE_OFFSET,
     DATA_OFFSET,
     MAX_EPOCH,
     META_BYTES,
@@ -61,6 +65,7 @@ from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
 from primus_turbo.flydsl.deep_ep.launch_cache import run_launcher
 from primus_turbo.flydsl.deep_ep.layout_kernel import get_dispatch_layout_flydsl
 from primus_turbo.flydsl.deep_ep.notify_kernel import launch_cached_notify_dispatch, launch_notify_dispatch
+from primus_turbo.pytorch.core.pyhip_runtime_wrapper import get_hip_runtime_lib
 from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
 
 from ._compat import NUM_MAX_NVL_PEERS, EventHandle
@@ -918,7 +923,9 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             launch_stream,
         )
 
-    def _launch_combine(self, args: _CombineArgs, launch_stream: torch.cuda.Stream) -> None:
+    def _combine_prologue(self, args: _CombineArgs, launch_stream: torch.cuda.Stream) -> int:
+        """The checks, the epoch, the reduce queue's base and the barrier a combine needs before its
+        kernels; returns the base of this combine's claims."""
         num_ranks, num_recv_tokens, num_channels = self.num_ranks, args.num_recv_tokens, args.num_channels
         _, capacity = combine_v2_layout(self.num_nvl_bytes, args.hidden_bytes, args.num_topk)
         # a token comes back from at most every rank
@@ -937,6 +944,16 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         if self.combine_needs_barrier:
             run_launcher(launch_barrier, self.barrier_ptrs, self.rank, num_ranks, launch_stream)
         self.combine_needs_barrier = True
+        return grab_base
+
+    def _launch_combine(self, args: _CombineArgs, launch_stream: torch.cuda.Stream) -> None:
+        grab_base = self._combine_prologue(args, launch_stream)
+        self._launch_combine_kernel(args, launch_stream, COMBINE_PUSH_ROWS_AND_WEIGHTS, grab_base)
+
+    def _launch_combine_kernel(
+        self, args: _CombineArgs, launch_stream: torch.cuda.Stream, push_mode: int, grab_base: int
+    ) -> None:
+        num_ranks, num_recv_tokens, num_channels = self.num_ranks, args.num_recv_tokens, args.num_channels
         dummy_f32 = args.rank_prefix_matrix.view(torch.float32)
         run_launcher(
             launch_combine_v2,
@@ -963,5 +980,126 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.bias_0 is not None,
             args.bias_1 is not None,
             self.num_nvl_bytes,
+            push_mode,
             launch_stream,
         )
+
+
+# how the top-k weights of a copy-engine combine reach the peer: "cu" a kernel stores them (one
+# partial cache line a row), "copy" a second strided copy beside the rows (32 bytes a row)
+_V2_SDMA_WEIGHTS = os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_WEIGHTS", "cu")
+# the memcpy kind of the row copies: hipMemcpyDeviceToDeviceNoCU (1024) asks the runtime for the copy
+# engines even where it would pick a kernel; peer copies take them either way (mi455x/deepep/SDMA.md)
+_V2_SDMA_MEMCPY_KIND = int(os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_MEMCPY_KIND", "3"))
+
+
+class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
+    """Prototype (mi455x/deepep/sdma): the combine's rows move by the copy engines instead of the CUs.
+
+    A rank's rows for one peer are contiguous on both sides -- in ``x`` they are the rows that peer
+    sent us (the receive order groups them by source), and in the peer's combine region they are one
+    run of slots -- so one strided copy a peer moves them, leaving the CUs to reduce only. The slot is
+    wider than a row (it ends with the top-k weights), hence the pitch; splitting the weights out of
+    the slot would make it a flat copy and is not done here.
+
+    The combine then takes two launches: the weights (``COMBINE_PUSH_WEIGHTS_ONLY``), then the reduce
+    (``COMBINE_REDUCE_ONLY``), with the copies in between on streams of their own. One kernel could
+    not do both: the copies are ordered after the weights, and the reduce waits for counters that the
+    copies' sender writes last, which the same launch would deadlock on. The reduce waits for one
+    counter a source (``COMBINE_SOURCE_DONE_OFFSET``) instead of a flag a row, so it starts only once a
+    source's whole batch has landed -- the push and the reduce no longer overlap, which is part of what
+    this prototype measures.
+
+    The host needs the rank prefix matrix to size the copies; it is read back once per dispatch, a
+    copy the following combines reuse.
+    """
+
+    def _init_state(self) -> None:
+        super()._init_state()
+        self.hip = get_hip_runtime_lib()
+        self.copy_streams = [torch.cuda.Stream() for _ in range(self.num_ranks)]
+        self.copy_done = [torch.cuda.Event() for _ in range(self.num_ranks)]
+        self.push_ready = torch.cuda.Event()
+        # the dispatch's rank prefix matrix on the host, for the combine's copy sizes
+        self.prefix_host = torch.empty((self.num_ranks, self.num_ranks), dtype=torch.int32, pin_memory=True)
+        self.prefix_ready = torch.cuda.Event()
+
+    def _launch_dispatch(self, args: _DispatchArgs, launch_stream: torch.cuda.Stream) -> None:
+        super()._launch_dispatch(args, launch_stream)
+        with torch.cuda.stream(launch_stream):
+            self.prefix_host.copy_(args.rank_prefix_matrix, non_blocking=True)
+        self.prefix_ready.record(launch_stream)
+
+    def _launch_combine(self, args: _CombineArgs, launch_stream: torch.cuda.Stream) -> None:
+        grab_base = self._combine_prologue(args, launch_stream)
+        weights_by_cu = _V2_SDMA_WEIGHTS == "cu" and args.topk_weights is not None and args.num_topk > 0
+        if weights_by_cu:
+            self._launch_combine_kernel(args, launch_stream, COMBINE_PUSH_WEIGHTS_ONLY, grab_base)
+        # the copies follow the barrier and the weights, both on the launch stream
+        self.push_ready.record(launch_stream)
+        self._push_by_copy_engine(args, weights_by_cu)
+        self._launch_combine_kernel(args, launch_stream, COMBINE_REDUCE_ONLY, grab_base)
+        for peer in range(self.num_ranks):
+            if peer != self.rank:
+                launch_stream.wait_event(self.copy_done[peer])
+
+    def _push_by_copy_engine(self, args: _CombineArgs, weights_by_cu: bool) -> None:
+        """One strided copy a peer (plus one for the weights when the CUs do not store them), then the
+        counter that tells the peer this source's batch has landed."""
+        num_ranks, rank = self.num_ranks, self.rank
+        layout, _ = combine_v2_layout(self.num_nvl_bytes, args.hidden_bytes, args.num_topk)
+        slot_bytes = combine_v2_slot_bytes(args.hidden_bytes, args.num_topk)
+        weights_bytes = args.num_topk * 4
+        self.prefix_ready.synchronize()
+        prefix = self.prefix_host.tolist()
+
+        def received_before(source: int) -> int:
+            """Rows of ``x`` before the ones ``source`` sent us."""
+            return prefix[source - 1][rank] if source > 0 else 0
+
+        for peer in range(num_ranks):
+            if peer == rank:
+                continue
+            row_begin = received_before(peer)
+            rows = prefix[peer][rank] - row_begin
+            # where our rows start in the peer's region: the tokens it sent to the ranks before us
+            slot_begin = sum(prefix[peer][r] - (prefix[peer - 1][r] if peer > 0 else 0) for r in range(rank))
+            stream = self.copy_streams[peer]
+            stream.wait_event(self.push_ready)
+            with torch.cuda.stream(stream):
+                args.x.record_stream(stream)
+                if args.topk_weights is not None:
+                    args.topk_weights.record_stream(stream)
+            raw = stream.cuda_stream
+            if rows > 0:
+                self.hip.hipMemcpy2DAsync(
+                    self.symm.buffer_ptrs[peer] + layout["x"] + slot_begin * slot_bytes,
+                    slot_bytes,
+                    args.x.data_ptr() + row_begin * args.hidden_bytes,
+                    args.hidden_bytes,
+                    args.hidden_bytes,
+                    rows,
+                    _V2_SDMA_MEMCPY_KIND,
+                    raw,
+                )
+                if not weights_by_cu and weights_bytes > 0:
+                    self.hip.hipMemcpy2DAsync(
+                        self.symm.buffer_ptrs[peer]
+                        + layout["x"]
+                        + args.hidden_bytes
+                        + slot_begin * slot_bytes,
+                        slot_bytes,
+                        args.topk_weights.data_ptr() + row_begin * weights_bytes,
+                        weights_bytes,
+                        weights_bytes,
+                        rows,
+                        _V2_SDMA_MEMCPY_KIND,
+                        raw,
+                    )
+            # in stream order after the copies: the peer's reduce waits for it
+            self.hip.hipStreamWriteValue32(
+                raw,
+                self.symm.buffer_ptrs[peer] + COMBINE_SOURCE_DONE_OFFSET + 4 * rank,
+                self.combine_epoch,
+            )
+            self.copy_done[peer].record(stream)

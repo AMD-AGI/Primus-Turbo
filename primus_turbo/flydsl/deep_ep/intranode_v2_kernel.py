@@ -117,9 +117,13 @@ COMBINE_FLAGS_BYTES = 4 << 20
 # combine flags: the epoch of the combine in which that warp's rows have all landed
 COMBINE_DONE_BYTES = 8 * 32768 * 4
 COMBINE_DONE_OFFSET = COMBINE_FLAGS_OFFSET + COMBINE_FLAGS_BYTES - COMBINE_DONE_BYTES
+# int32 [source rank]: the epoch of the combine whose rows that source has finished writing here, for a
+# push by the copy engines (COMBINE_PUSH_SDMA), where one signal stands for a source's whole batch
+COMBINE_SOURCE_DONE_OFFSET = 192 * 1024
 DATA_OFFSET = COMBINE_FLAGS_OFFSET + COMBINE_FLAGS_BYTES
 assert RECV_CHANNEL_OFFSET_OFFSET + 8 * MAX_CHANNELS * 4 <= TAILS_OFFSET
-assert TAILS_OFFSET + 8 * MAX_CHANNELS * 4 <= 192 * 1024
+assert TAILS_OFFSET + 8 * MAX_CHANNELS * 4 <= COMBINE_SOURCE_DONE_OFFSET
+assert COMBINE_SOURCE_DONE_OFFSET + 8 * 4 <= COMBINE_FLAGS_OFFSET
 
 # a warp loads at most this much of a row before storing it, which bounds the VGPRs of a copy
 FANOUT_PIECE_BYTES = 8 * 1024
@@ -1064,6 +1068,39 @@ def _wait_rows_or_done(flags, flag_idx, waits, epoch, rank, token, done, lane_r,
             value = arith.select(mark == epoch, epoch, value)
 
 
+# ``push_mode`` of the combine (mi455x/deepep/sdma): 0 the warps push the rows and their weights and
+# raise a flag a row (the default, main's behaviour); 1 they push only the weights and nothing reduces;
+# 2 nothing is pushed and every warp reduces, waiting for one counter a source instead of a flag a row.
+# 1 and 2 are the two launches of a combine whose rows the copy engines move, enqueued from the host:
+# the kernel cannot do both, since the copies are ordered after the weights launch and the counters are
+# written after the copies, which a reduce in the same launch would deadlock on.
+COMBINE_PUSH_ROWS_AND_WEIGHTS = 0
+COMBINE_PUSH_WEIGHTS_ONLY = 1
+COMBINE_REDUCE_ONLY = 2
+
+
+@ASTRewriter.transform
+def _wait_sources(done, num_ranks: int, rank, epoch):
+    """Spin until every source rank's counter reads ``epoch`` (COMBINE_REDUCE_ONLY); thread ``s`` waits
+    for source ``s``, so the caller must put a block barrier after it."""
+    thread_id = fx.thread_idx.x
+    if (thread_id < fx.Int32(num_ranks)) & (thread_id != rank):
+        spin_start = read_clock()
+        value = _ld_sys(done, thread_id)
+        while value != epoch:
+            if timed_out(spin_start):
+                fx.printf(
+                    "[DeepEP FlyDSL V2 combine] source timeout: rank={} source={} done={} epoch={}\n",
+                    rank,
+                    thread_id,
+                    value,
+                    epoch,
+                )
+                timeout_hit()
+                spin_start = read_clock()
+            value = _ld_sys(done, thread_id)
+
+
 def combine_v2_push_warps(num_channels):
     """Warps of each block that push before they reduce; the others reduce from the start. A grid
     of 96+ blocks saturates the links with about 2/3 of its warps pushing, and the rest overlap
@@ -1078,7 +1115,15 @@ def combine_v2_grabs(num_recv_tokens, num_channels):
 
 
 def _make_combine_v2(
-    num_ranks, num_channels, hidden, elem_bytes, num_topk, has_bias_0, has_bias_1, num_nvl_bytes
+    num_ranks,
+    num_channels,
+    hidden,
+    elem_bytes,
+    num_topk,
+    has_bias_0,
+    has_bias_1,
+    num_nvl_bytes,
+    push_mode=COMBINE_PUSH_ROWS_AND_WEIGHTS,
 ):
     assert num_ranks <= WARP_SIZE and num_topk <= WARP_SIZE
     hidden_bytes = hidden * elem_bytes
@@ -1088,13 +1133,17 @@ def _make_combine_v2(
     weights_offset = layout["x"] + hidden_bytes
     # the row and its weights, in whole 8-byte TDM elements
     push_bytes = _align(hidden_bytes + num_topk * 4, 8)
+    push_rows = push_mode == COMBINE_PUSH_ROWS_AND_WEIGHTS
+    push_weights = push_mode in (COMBINE_PUSH_ROWS_AND_WEIGHTS, COMBINE_PUSH_WEIGHTS_ONLY) and num_topk > 0
+    do_reduce = push_mode in (COMBINE_PUSH_ROWS_AND_WEIGHTS, COMBINE_REDUCE_ONLY)
+    wait_sources = push_mode == COMBINE_REDUCE_ONLY
     push_warps = combine_v2_push_warps(num_channels)
-    if USE_TDM:
+    if USE_TDM and push_rows:
         # each pusher holds a whole slot in LDS: the weights go with the row's store
         push_warps = min(push_warps, (MAX_LDS_BYTES - NUM_WARPS * 4) // slot_bytes)
     grid_push_warps = num_channels * push_warps
     assert grid_push_warps >= num_ranks and REDUCE_GRAB_TOKENS * num_ranks <= WARP_SIZE
-    push_done = (
+    push_done = push_rows and (
         grid_push_warps * 4 * 8 <= COMBINE_DONE_BYTES
         and combine_v2_layout(num_nvl_bytes, hidden_bytes, num_topk)[1] * 4
         <= COMBINE_FLAGS_BYTES - COMBINE_DONE_BYTES
@@ -1104,7 +1153,7 @@ def _make_combine_v2(
     num_steps = (num_vecs + WARP_SIZE - 1) // WARP_SIZE
     steps_per_pass = max(1, TRAITS.combine_loads_in_flight // (num_ranks + int(has_bias_0) + int(has_bias_1)))
     row_buffer_bytes = slot_bytes
-    lds_grab = (push_warps * row_buffer_bytes if USE_TDM else 0) // 4
+    lds_grab = (push_warps * row_buffer_bytes if USE_TDM and push_rows else 0) // 4
     smem_bytes = lds_grab * 4 + NUM_WARPS * 4
 
     @flyc.kernel(name="deep_ep_combine_v2_kernel", known_block_size=[NUM_THREADS, 1, 1])
@@ -1156,264 +1205,307 @@ def _make_combine_v2(
         # rows are grouped by source, so a warp sticks to one source: walking them in order would
         # have the whole GPU writing to one peer, over one link, at a time
         x_base = tensor_addr(X)
-        global_warp = block_id * fx.Int32(push_warps) + warp_id
-        num_peers = num_ranks - 1
-        warps_per_peer = grid_push_warps // num_peers
-        warp_source = global_warp % fx.Int32(num_peers)
-        warp_source = warp_source + arith.select(warp_source >= rank, fx.Int32(1), fx.Int32(0))
-        # the rows actually received, not num_rows: under a worst-case allocation x has
-        # num_worst_tokens rows, and pushing its tail would land on other ranks' slots
-        rows_received = _rank_prefix(rank_prefix_res, num_ranks, num_ranks - 1, rank)
-        peer = peers[0]
-        row_begin = row_begins[0]
-        row_end = row_begins[1] if num_ranks > 1 else rows_received
-        base = bases[0]
-        for s in range_constexpr(1, num_ranks):
-            is_s = warp_source == fx.Int32(s)
-            peer = arith.select(is_s, peers[s], peer)
-            row_begin = arith.select(is_s, row_begins[s], row_begin)
-            row_end = arith.select(is_s, row_begins[s + 1] if s + 1 < num_ranks else rows_received, row_end)
-            base = arith.select(is_s, bases[s], base)
-        row = row_begin + global_warp // fx.Int32(num_peers)
-        is_pusher = (warp_id < fx.Int32(push_warps)) & (global_warp < fx.Int32(warps_per_peer * num_peers))
-        row = arith.select(is_pusher, row, row_end)
-        peer_flags = peer + fx.Int64(COMBINE_FLAGS_OFFSET)
-        row_lds = None
-        if fx.const_expr(USE_TDM):
-            row_lds = lds + _readfirstlane_i32(warp_id) * fx.Int32(row_buffer_bytes)
-        pushed = fx.Int32(-1)
-        topk_weights_res = create_buffer_resource(TOPK_WEIGHTS, max_size=True)
-        push_args = (
-            row_lds,
-            x_base,
-            hidden_bytes,
-            num_topk,
-            topk_weights_res,
-            peer,
-            layout["x"],
-            slot_bytes,
-            push_bytes,
-        )
-        pushed_row = row
-        pushed_start = _shader_cycles() if USE_TDM else fx.Int64(0)
-        while row < row_end:
-            slot = row - row_begin + base
-            # the previous row has landed, and is done with the LDS buffer
-            if fx.const_expr(USE_TDM):
-                tdm_ops.tensor_wait(0)
-            else:
-                wait_mem_all()
-            if fx.const_expr(USE_TDM):
-                # before its flag goes up
-                _tdm_push_again(pushed, pushed_row, pushed_start, *push_args)
-                pushed_start = _shader_cycles()
-            weight = fx.Float32(0.0)
-            if fx.const_expr(num_topk > 0):
-                weight = buffer_load(
-                    topk_weights_res,
-                    row * fx.Int32(num_topk)
-                    + arith.select(lane_id < fx.Int32(num_topk), lane_id, fx.Int32(0)),
-                    vec_width=1,
-                    dtype=fx.T.f32,
+        if fx.const_expr(push_rows or push_weights):
+            global_warp = block_id * fx.Int32(push_warps) + warp_id
+            num_peers = num_ranks - 1
+            warps_per_peer = grid_push_warps // num_peers
+            warp_source = global_warp % fx.Int32(num_peers)
+            warp_source = warp_source + arith.select(warp_source >= rank, fx.Int32(1), fx.Int32(0))
+            # the rows actually received, not num_rows: under a worst-case allocation x has
+            # num_worst_tokens rows, and pushing its tail would land on other ranks' slots
+            rows_received = _rank_prefix(rank_prefix_res, num_ranks, num_ranks - 1, rank)
+            peer = peers[0]
+            row_begin = row_begins[0]
+            row_end = row_begins[1] if num_ranks > 1 else rows_received
+            base = bases[0]
+            for s in range_constexpr(1, num_ranks):
+                is_s = warp_source == fx.Int32(s)
+                peer = arith.select(is_s, peers[s], peer)
+                row_begin = arith.select(is_s, row_begins[s], row_begin)
+                row_end = arith.select(
+                    is_s, row_begins[s + 1] if s + 1 < num_ranks else rows_received, row_end
                 )
-            if fx.const_expr(USE_TDM):
-                _tdm_load(row_lds, _uniform_i64(_addr(x_base, 0, row, hidden_bytes)), hidden_bytes)
-                if fx.const_expr(num_topk > 0):
-                    if lane_id < fx.Int32(num_topk):
-                        st_lds(row_lds, fx.Int32(hidden_bytes // 4) + lane_id, weight)
-                    _wait_lds()
-                tdm_ops.tensor_wait(0)
-                _tdm_store(
+                base = arith.select(is_s, bases[s], base)
+            row = row_begin + global_warp // fx.Int32(num_peers)
+            is_pusher = (warp_id < fx.Int32(push_warps)) & (
+                global_warp < fx.Int32(warps_per_peer * num_peers)
+            )
+            row = arith.select(is_pusher, row, row_end)
+            peer_flags = peer + fx.Int64(COMBINE_FLAGS_OFFSET)
+            if fx.const_expr(push_rows):
+                row_lds = None
+                if fx.const_expr(USE_TDM):
+                    row_lds = lds + _readfirstlane_i32(warp_id) * fx.Int32(row_buffer_bytes)
+                pushed = fx.Int32(-1)
+                topk_weights_res = create_buffer_resource(TOPK_WEIGHTS, max_size=True)
+                push_args = (
                     row_lds,
-                    _uniform_i64(_addr(peer, layout["x"], slot, slot_bytes)),
-                    push_bytes,
-                    cache_policy=SYS_STORE,
-                )
-            else:
-                _copy_row(
-                    _addr(peer, layout["x"], slot, slot_bytes),
-                    _addr(x_base, 0, row, hidden_bytes),
+                    x_base,
                     hidden_bytes,
-                    FANOUT_PIECE_BYTES,
-                    store_cache_modifier=SYS_STORE,
+                    num_topk,
+                    topk_weights_res,
+                    peer,
+                    layout["x"],
+                    slot_bytes,
+                    push_bytes,
                 )
-                if fx.const_expr(num_topk > 0):
+                pushed_row = row
+                pushed_start = _shader_cycles() if USE_TDM else fx.Int64(0)
+                while row < row_end:
+                    slot = row - row_begin + base
+                    # the previous row has landed, and is done with the LDS buffer
+                    if fx.const_expr(USE_TDM):
+                        tdm_ops.tensor_wait(0)
+                    else:
+                        wait_mem_all()
+                    if fx.const_expr(USE_TDM):
+                        # before its flag goes up
+                        _tdm_push_again(pushed, pushed_row, pushed_start, *push_args)
+                        pushed_start = _shader_cycles()
+                    weight = fx.Float32(0.0)
+                    if fx.const_expr(num_topk > 0):
+                        weight = buffer_load(
+                            topk_weights_res,
+                            row * fx.Int32(num_topk)
+                            + arith.select(lane_id < fx.Int32(num_topk), lane_id, fx.Int32(0)),
+                            vec_width=1,
+                            dtype=fx.T.f32,
+                        )
+                    if fx.const_expr(USE_TDM):
+                        _tdm_load(row_lds, _uniform_i64(_addr(x_base, 0, row, hidden_bytes)), hidden_bytes)
+                        if fx.const_expr(num_topk > 0):
+                            if lane_id < fx.Int32(num_topk):
+                                st_lds(row_lds, fx.Int32(hidden_bytes // 4) + lane_id, weight)
+                            _wait_lds()
+                        tdm_ops.tensor_wait(0)
+                        _tdm_store(
+                            row_lds,
+                            _uniform_i64(_addr(peer, layout["x"], slot, slot_bytes)),
+                            push_bytes,
+                            cache_policy=SYS_STORE,
+                        )
+                    else:
+                        _copy_row(
+                            _addr(peer, layout["x"], slot, slot_bytes),
+                            _addr(x_base, 0, row, hidden_bytes),
+                            hidden_bytes,
+                            FANOUT_PIECE_BYTES,
+                            store_cache_modifier=SYS_STORE,
+                        )
+                        if fx.const_expr(num_topk > 0):
+                            if lane_id < fx.Int32(num_topk):
+                                _st_sys(_addr(peer, weights_offset, slot, slot_bytes), lane_id, weight)
+                    # raise the previous row's flag only now: the store waits to be sent before the warp
+                    # goes on, which this row's transfer hides
+                    if (pushed >= fx.Int32(0)) & (lane_id == fx.Int32(0)):
+                        _st_sys(peer_flags, pushed, epoch)
+                    pushed = slot
+                    pushed_row = row
+                    row = row + fx.Int32(warps_per_peer)
+                if fx.const_expr(USE_TDM):
+                    tdm_ops.tensor_wait(0)
+                else:
+                    wait_mem_all()
+                if fx.const_expr(USE_TDM):
+                    _tdm_push_again(pushed, pushed_row, pushed_start, *push_args)
+                if (pushed >= fx.Int32(0)) & (lane_id == fx.Int32(0)):
+                    _st_sys(peer_flags, pushed, epoch)
+                if fx.const_expr(push_done):
+                    # nothing of this warp is in flight any more: a reducer that waits too long for one of its
+                    # rows takes this mark for the row's flag
+                    if is_pusher & (lane_id == fx.Int32(0)):
+                        _st_sys(
+                            peer + fx.Int64(COMBINE_DONE_OFFSET),
+                            rank * fx.Int32(warps_per_peer) + global_warp // fx.Int32(num_peers),
+                            epoch,
+                        )
+            else:
+                # the copy engines move the rows (COMBINE_PUSH_WEIGHTS_ONLY): a warp only stores the weights
+                # of its rows, into the same slots, and the host signals both once the copies are done
+                topk_weights_res = create_buffer_resource(TOPK_WEIGHTS, max_size=True)
+                while row < row_end:
+                    slot = row - row_begin + base
+                    weight = buffer_load(
+                        topk_weights_res,
+                        row * fx.Int32(num_topk)
+                        + arith.select(lane_id < fx.Int32(num_topk), lane_id, fx.Int32(0)),
+                        vec_width=1,
+                        dtype=fx.T.f32,
+                    )
                     if lane_id < fx.Int32(num_topk):
                         _st_sys(_addr(peer, weights_offset, slot, slot_bytes), lane_id, weight)
-            # raise the previous row's flag only now: the store waits to be sent before the warp
-            # goes on, which this row's transfer hides
-            if (pushed >= fx.Int32(0)) & (lane_id == fx.Int32(0)):
-                _st_sys(peer_flags, pushed, epoch)
-            pushed = slot
-            pushed_row = row
-            row = row + fx.Int32(warps_per_peer)
-        if fx.const_expr(USE_TDM):
-            tdm_ops.tensor_wait(0)
-        else:
-            wait_mem_all()
-        if fx.const_expr(USE_TDM):
-            _tdm_push_again(pushed, pushed_row, pushed_start, *push_args)
-        if (pushed >= fx.Int32(0)) & (lane_id == fx.Int32(0)):
-            _st_sys(peer_flags, pushed, epoch)
-        if fx.const_expr(push_done):
-            # nothing of this warp is in flight any more: a reducer that waits too long for one of its
-            # rows takes this mark for the row's flag
-            if is_pusher & (lane_id == fx.Int32(0)):
-                _st_sys(
-                    peer + fx.Int64(COMBINE_DONE_OFFSET),
-                    rank * fx.Int32(warps_per_peer) + global_warp // fx.Int32(num_peers),
-                    epoch,
-                )
+                    row = row + fx.Int32(warps_per_peer)
+                # the kernel ends here: its stores must be out before the host's copies and signal follow
+                wait_mem_all()
 
-        # ---- reduce: each of our tokens over the ranks it went to, as soon as its rows are in;
-        # warps claim tokens in order from a queue, the pushers once they are done ----
-        # where rank r's rows start in our region: the tokens we sent to the ranks before r
-        own_bases = []
-        running = fx.Int32(0)
-        for r in range_constexpr(num_ranks):
-            own_bases.append(running)
-            own_prev = _uniform_load_i32(
-                rank_prefix_res,
-                arith.select(rank > fx.Int32(0), (rank - fx.Int32(1)) * fx.Int32(num_ranks), fx.Int32(0))
-                + fx.Int32(r),
-            )
-            own_prev = arith.select(rank > fx.Int32(0), own_prev, fx.Int32(0))
-            running = (
-                running
-                + _uniform_load_i32(rank_prefix_res, rank * fx.Int32(num_ranks) + fx.Int32(r))
-                - own_prev
-            )
-        # lane l looks after rank l % num_ranks of the claim's token l / num_ranks
-        lane_r = lane_id % fx.Int32(num_ranks)
-        lane_base = own_bases[0]
-        for r in range_constexpr(1, num_ranks):
-            lane_base = arith.select(lane_r == fx.Int32(r), own_bases[r], lane_base)
+        if fx.const_expr(wait_sources):
+            # every row of a source landed before its counter went up: no flag to wait for below
+            _wait_sources(local + fx.Int64(COMBINE_SOURCE_DONE_OFFSET), num_ranks, rank, epoch)
+            fx.gpu.barrier()
+        if fx.const_expr(do_reduce):
+            # ---- reduce: each of our tokens over the ranks it went to, as soon as its rows are in;
+            # warps claim tokens in order from a queue, the pushers once they are done ----
+            # where rank r's rows start in our region: the tokens we sent to the ranks before r
+            own_bases = []
+            running = fx.Int32(0)
+            for r in range_constexpr(num_ranks):
+                own_bases.append(running)
+                own_prev = _uniform_load_i32(
+                    rank_prefix_res,
+                    arith.select(rank > fx.Int32(0), (rank - fx.Int32(1)) * fx.Int32(num_ranks), fx.Int32(0))
+                    + fx.Int32(r),
+                )
+                own_prev = arith.select(rank > fx.Int32(0), own_prev, fx.Int32(0))
+                running = (
+                    running
+                    + _uniform_load_i32(rank_prefix_res, rank * fx.Int32(num_ranks) + fx.Int32(r))
+                    - own_prev
+                )
+            # lane l looks after rank l % num_ranks of the claim's token l / num_ranks
+            lane_r = lane_id % fx.Int32(num_ranks)
+            lane_base = own_bases[0]
+            for r in range_constexpr(1, num_ranks):
+                lane_base = arith.select(lane_r == fx.Int32(r), own_bases[r], lane_base)
 
-        send_head_res = create_buffer_resource(SEND_HEAD, max_size=True)
-        recv_x_base = tensor_addr(RECV_X)
-        local_flags = local + fx.Int64(COMBINE_FLAGS_OFFSET)
-        counter = tensor_addr(REDUCE_COUNTER)
-        lds_slot = fx.Int32(lds_grab) + warp_id
-        in_dtype = X.element_type
-        f32_vec = fx.T.vec(vec_elems, fx.T.f32)
-        in_vec = fx.T.vec(vec_elems, in_dtype.ir_type)
-        first = _grab_tokens(counter, lds, lds_slot, grab_base)
-        while first < num_recv_tokens:
-            token_end = arith.select(
-                first + fx.Int32(REDUCE_GRAB_TOKENS) < num_recv_tokens,
-                first + fx.Int32(REDUCE_GRAB_TOKENS),
-                num_recv_tokens,
-            )
-            # the claim's send_head entries in one load, and its rows' flags in one wait
-            in_claim = lane_id < (token_end - first) * fx.Int32(num_ranks)
-            index = load_i32(
-                send_head_res, arith.select(in_claim, first * fx.Int32(num_ranks) + lane_id, fx.Int32(0))
-            )
-            index = arith.select(in_claim, index, fx.Int32(-1))
-            waits = (lane_r != rank) & (index >= fx.Int32(0))
-            if fx.const_expr(push_done):
-                # source lane_r's warp index % warps_per_peer pushed the row
-                _wait_rows_or_done(
-                    local_flags,
-                    arith.select(waits, lane_base + index, fx.Int32(0)),
-                    waits,
-                    epoch,
-                    rank,
-                    first,
-                    local + fx.Int64(COMBINE_DONE_OFFSET),
-                    lane_r,
-                    index,
-                    warps_per_peer,
+            send_head_res = create_buffer_resource(SEND_HEAD, max_size=True)
+            recv_x_base = tensor_addr(RECV_X)
+            local_flags = local + fx.Int64(COMBINE_FLAGS_OFFSET)
+            counter = tensor_addr(REDUCE_COUNTER)
+            lds_slot = fx.Int32(lds_grab) + warp_id
+            in_dtype = X.element_type
+            f32_vec = fx.T.vec(vec_elems, fx.T.f32)
+            in_vec = fx.T.vec(vec_elems, in_dtype.ir_type)
+            first = _grab_tokens(counter, lds, lds_slot, grab_base)
+            while first < num_recv_tokens:
+                token_end = arith.select(
+                    first + fx.Int32(REDUCE_GRAB_TOKENS) < num_recv_tokens,
+                    first + fx.Int32(REDUCE_GRAB_TOKENS),
+                    num_recv_tokens,
                 )
-            else:
-                _wait_rows(
-                    local_flags,
-                    arith.select(waits, lane_base + index, fx.Int32(0)),
-                    waits,
-                    epoch,
-                    rank,
-                    first,
+                # the claim's send_head entries in one load, and its rows' flags in one wait
+                in_claim = lane_id < (token_end - first) * fx.Int32(num_ranks)
+                index = load_i32(
+                    send_head_res, arith.select(in_claim, first * fx.Int32(num_ranks) + lane_id, fx.Int32(0))
                 )
-            token = first
-            while token < token_end:
-                claim_lane = (token - first) * fx.Int32(num_ranks)
-                row_resources = []
-                is_routed = []
-                weight_addrs = []
-                for r in range_constexpr(num_ranks):
-                    index_r = _readlane_i32(index, claim_lane + fx.Int32(r))
-                    routed = index_r >= fx.Int32(0)
-                    index_r = arith.select(routed, index_r, fx.Int32(0))
-                    # our own rows were not pushed: they are in x
-                    is_own = rank == fx.Int32(r)
-                    slot = arith.select(is_own, row_begins[r], own_bases[r]) + index_r
-                    row_resources.append(
-                        create_buffer_resource_from_addr(
-                            _uniform_i64(
+                index = arith.select(in_claim, index, fx.Int32(-1))
+                waits = (lane_r != rank) & (index >= fx.Int32(0))
+                if fx.const_expr(wait_sources):
+                    pass
+                elif fx.const_expr(push_done):
+                    # source lane_r's warp index % warps_per_peer pushed the row
+                    _wait_rows_or_done(
+                        local_flags,
+                        arith.select(waits, lane_base + index, fx.Int32(0)),
+                        waits,
+                        epoch,
+                        rank,
+                        first,
+                        local + fx.Int64(COMBINE_DONE_OFFSET),
+                        lane_r,
+                        index,
+                        warps_per_peer,
+                    )
+                else:
+                    _wait_rows(
+                        local_flags,
+                        arith.select(waits, lane_base + index, fx.Int32(0)),
+                        waits,
+                        epoch,
+                        rank,
+                        first,
+                    )
+                token = first
+                while token < token_end:
+                    claim_lane = (token - first) * fx.Int32(num_ranks)
+                    row_resources = []
+                    is_routed = []
+                    weight_addrs = []
+                    for r in range_constexpr(num_ranks):
+                        index_r = _readlane_i32(index, claim_lane + fx.Int32(r))
+                        routed = index_r >= fx.Int32(0)
+                        index_r = arith.select(routed, index_r, fx.Int32(0))
+                        # our own rows were not pushed: they are in x
+                        is_own = rank == fx.Int32(r)
+                        slot = arith.select(is_own, row_begins[r], own_bases[r]) + index_r
+                        row_resources.append(
+                            create_buffer_resource_from_addr(
+                                _uniform_i64(
+                                    arith.select(
+                                        is_own,
+                                        _addr(x_base, 0, slot, hidden_bytes),
+                                        _addr(local, layout["x"], slot, slot_bytes),
+                                    )
+                                ),
+                                num_records_bytes=arith.select(routed, fx.Int32(hidden_bytes), fx.Int32(0)),
+                            )
+                        )
+                        # an unrouted rank's weight is masked out below: read it from our own region,
+                        # since x and its weights are empty on a rank that received no tokens
+                        weight_addrs.append(
+                            arith.select(
+                                routed,
                                 arith.select(
                                     is_own,
-                                    _addr(x_base, 0, slot, hidden_bytes),
-                                    _addr(local, layout["x"], slot, slot_bytes),
+                                    _addr(tensor_addr(TOPK_WEIGHTS), 0, slot, num_topk * 4),
+                                    _addr(local, weights_offset, slot, slot_bytes),
+                                ),
+                                _addr(local, weights_offset, fx.Int32(0), slot_bytes),
+                            )
+                        )
+                        is_routed.append(routed)
+                    bias_resources = []
+                    for has_bias, bias in ((has_bias_0, BIAS_0), (has_bias_1, BIAS_1)):
+                        if fx.const_expr(has_bias):
+                            bias_resources.append(
+                                create_buffer_resource_from_addr(
+                                    _addr(tensor_addr(bias), 0, token, hidden_bytes),
+                                    num_records_bytes=hidden_bytes,
                                 )
-                            ),
-                            num_records_bytes=arith.select(routed, fx.Int32(hidden_bytes), fx.Int32(0)),
-                        )
-                    )
-                    # an unrouted rank's weight is masked out below: read it from our own region,
-                    # since x and its weights are empty on a rank that received no tokens
-                    weight_addrs.append(
-                        arith.select(
-                            routed,
-                            arith.select(
-                                is_own,
-                                _addr(tensor_addr(TOPK_WEIGHTS), 0, slot, num_topk * 4),
-                                _addr(local, weights_offset, slot, slot_bytes),
-                            ),
-                            _addr(local, weights_offset, fx.Int32(0), slot_bytes),
-                        )
-                    )
-                    is_routed.append(routed)
-                bias_resources = []
-                for has_bias, bias in ((has_bias_0, BIAS_0), (has_bias_1, BIAS_1)):
-                    if fx.const_expr(has_bias):
-                        bias_resources.append(
-                            create_buffer_resource_from_addr(
-                                _addr(tensor_addr(bias), 0, token, hidden_bytes),
-                                num_records_bytes=hidden_bytes,
                             )
-                        )
-                out_res = create_buffer_resource_from_addr(
-                    _addr(recv_x_base, 0, token, hidden_bytes), num_records_bytes=hidden_bytes
-                )
-                for first_step in range_constexpr(0, num_steps, steps_per_pass):
-                    steps = range(first_step, min(first_step + steps_per_pass, num_steps))
-                    cols = [(lane_id + fx.Int32(step * WARP_SIZE)) * fx.Int32(vec_elems) for step in steps]
-                    sums = [None] * len(cols)
-                    sources = [(res, 0) for res in bias_resources]
-                    sources += [(row_resources[r], SYS_LOAD) for r in range(num_ranks)]
-                    for res, cache_modifier in sources:
-                        values = [
-                            buffer_load(
-                                res, col, vec_width=vec_elems, dtype=in_dtype, cache_modifier=cache_modifier
-                            )
-                            for col in cols
+                    out_res = create_buffer_resource_from_addr(
+                        _addr(recv_x_base, 0, token, hidden_bytes), num_records_bytes=hidden_bytes
+                    )
+                    for first_step in range_constexpr(0, num_steps, steps_per_pass):
+                        steps = range(first_step, min(first_step + steps_per_pass, num_steps))
+                        cols = [
+                            (lane_id + fx.Int32(step * WARP_SIZE)) * fx.Int32(vec_elems) for step in steps
                         ]
-                        for k, value in enumerate(values):
-                            term = value if fx.const_expr(elem_bytes == 4) else fx.arith.extf(f32_vec, value)
-                            sums[k] = term if sums[k] is None else fx.arith.addf(sums[k], term)
-                    for k, col in enumerate(cols):
-                        out = sums[k] if fx.const_expr(elem_bytes == 4) else fx.arith.trunc_f(in_vec, sums[k])
-                        buffer_store(out, out_res, col)
-                if fx.const_expr(num_topk > 0):
-                    if lane_id < fx.Int32(num_topk):
-                        weight = fx.Float32(0.0)
-                        for r in range_constexpr(num_ranks):
-                            value = _ld_sys(weight_addrs[r], lane_id, dtype=fx.T.f32)
-                            weight = weight + arith.select(is_routed[r], value, fx.Float32(0.0))
-                        recv_topk_weights_res = create_buffer_resource(RECV_TOPK_WEIGHTS, max_size=True)
-                        buffer_store(weight, recv_topk_weights_res, token * fx.Int32(num_topk) + lane_id)
-                token = token + fx.Int32(1)
-            first = _grab_tokens(counter, lds, lds_slot, grab_base)
+                        sums = [None] * len(cols)
+                        sources = [(res, 0) for res in bias_resources]
+                        sources += [(row_resources[r], SYS_LOAD) for r in range(num_ranks)]
+                        for res, cache_modifier in sources:
+                            values = [
+                                buffer_load(
+                                    res,
+                                    col,
+                                    vec_width=vec_elems,
+                                    dtype=in_dtype,
+                                    cache_modifier=cache_modifier,
+                                )
+                                for col in cols
+                            ]
+                            for k, value in enumerate(values):
+                                term = (
+                                    value if fx.const_expr(elem_bytes == 4) else fx.arith.extf(f32_vec, value)
+                                )
+                                sums[k] = term if sums[k] is None else fx.arith.addf(sums[k], term)
+                        for k, col in enumerate(cols):
+                            out = (
+                                sums[k]
+                                if fx.const_expr(elem_bytes == 4)
+                                else fx.arith.trunc_f(in_vec, sums[k])
+                            )
+                            buffer_store(out, out_res, col)
+                    if fx.const_expr(num_topk > 0):
+                        if lane_id < fx.Int32(num_topk):
+                            weight = fx.Float32(0.0)
+                            for r in range_constexpr(num_ranks):
+                                value = _ld_sys(weight_addrs[r], lane_id, dtype=fx.T.f32)
+                                weight = weight + arith.select(is_routed[r], value, fx.Float32(0.0))
+                            recv_topk_weights_res = create_buffer_resource(RECV_TOPK_WEIGHTS, max_size=True)
+                            buffer_store(weight, recv_topk_weights_res, token * fx.Int32(num_topk) + lane_id)
+                    token = token + fx.Int32(1)
+                first = _grab_tokens(counter, lds, lds_slot, grab_base)
 
     return combine_v2_kernel, smem_bytes
 
@@ -1443,10 +1535,19 @@ def launch_combine_v2(
     has_bias_0: fx.Constexpr[bool],
     has_bias_1: fx.Constexpr[bool],
     num_nvl_bytes: fx.Constexpr[int],
+    push_mode: fx.Constexpr[int],
     stream: fx.Stream,
 ):
     kernel, smem_bytes = _make_combine_v2(
-        num_ranks, num_channels, hidden, elem_bytes, num_topk, has_bias_0, has_bias_1, num_nvl_bytes
+        num_ranks,
+        num_channels,
+        hidden,
+        elem_bytes,
+        num_topk,
+        has_bias_0,
+        has_bias_1,
+        num_nvl_bytes,
+        push_mode,
     )
     kernel(
         recv_x,
