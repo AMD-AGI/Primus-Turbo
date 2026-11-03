@@ -614,6 +614,7 @@ class DualwaveSwpTraits:
             getattr(self, "K_HEAD", None),
             self.QK_MFMA16,
             self.PV_MFMA16,
+            self.RAW_Q_SCORES,
             self.ROWS_PER_WAVE,
             getattr(self, "FOLD_BARRIERS", None),
             getattr(self, "PERSISTENT", 0),
@@ -645,13 +646,18 @@ def _make_dualwave_swp_traits(
     pv_mfma16=False,
     rows_per_wave=32,
     xcd_q_order=False,
+    raw_q_scores=False,
 ):
     """Build gfx950 DUALWAVE_SWP compile-time layout traits.
 
     ``head_dim`` is the Q/K head dim (QK reduction); ``head_dim_v`` the V/O head dim
     (defaults to ``head_dim``). ``rows_per_wave`` 64 gives each wave four 16-row q tiles, so a
     K/V pack read from LDS feeds twice the MFMAs (16x16x32 QK and P*V only). ``xcd_q_order``
-    hands each XCD whole heads in the one-job-per-CTA grid (see `DualwaveKernelContext.block_item`)."""
+    hands each XCD whole heads in the one-job-per-CTA grid (see `DualwaveKernelContext.block_item`).
+    ``raw_q_scores`` feeds the raw bf16 Q to the score GEMM and applies sm*log2e to the fp32
+    scores (aiter's order) instead of the bf16-prescaled Q: a consumer whose backward recomputes
+    its scores from a prescaled Q (the all-gather-KV attention) must keep it False so its two
+    passes round the same way."""
     head_dim_v = head_dim if head_dim_v is None else head_dim_v
     assert rows_per_wave in (32, 64), f"rows_per_wave must be 32 or 64, got {rows_per_wave}"
     if rows_per_wave == 64:
@@ -725,6 +731,7 @@ def _make_dualwave_swp_traits(
     assert not pv_mfma16 or (qk_mfma16 and dualwave_swp_mfma_rowsum), (
         "PV_MFMA16 needs QK_MFMA16 and the MFMA row sum"
     )
+    assert not (raw_q_scores and qk_mfma16), "RAW_Q_SCORES is the 32x32x16 score path's"
     assert not pv_mfma16 or head_dim_v == 128, "PV_MFMA16 maps P*V steps onto two 64-wide V d blocks"
     assert rows_per_wave == 32 or pv_mfma16, "64 rows per wave needs the 16x16x32 QK and P*V"
 
@@ -757,6 +764,7 @@ def _make_dualwave_swp_traits(
         MFMA_LANE_K=8,
         QK_MFMA16=bool(qk_mfma16),
         PV_MFMA16=bool(pv_mfma16),
+        RAW_Q_SCORES=bool(raw_q_scores),
         NUM_HEADS_Q=num_heads,
         NUM_HEADS_KV=num_kv_heads,
         GQA_GROUP_SIZE=gqa_group_size,
@@ -1619,7 +1627,33 @@ class DualwaveKernelContext:
         return Vec(q_all, (n_packs * traits.MFMA_LANE_K,), self.elem_dtype)
 
     def scale_all(self, q_all_bf16):
+        """Q as the score GEMM's A operand.
+
+        RAW_Q_SCORES: the RAW bf16 Q, as aiter's forward takes it; sm*log2e is applied to the
+        fp32 scores instead (see _finish_scores). Rounding the scaled Q to bf16 (the prescale)
+        perturbs every score by up to 2^-8 relative per element -- ~2e-3 natural-log units at
+        D128 -- which the LSE of a row with few live keys (causal rows 0..3) carries undiluted,
+        and which P, O and the backward's P inherit. The scaled fp32 Q is still formed for the
+        score bound's |q|^2. Otherwise (the default) Q is scaled and rounded to bf16, which is what
+        a consumer that recomputes its scores from a prescaled Q needs."""
         traits = self.traits
+        if const_expr(traits.RAW_Q_SCORES):
+            if const_expr(self.use_score_bound):
+                n_half = q_all_bf16.numel
+                fm_fast_attr = ir.Attribute.parse("#llvm.fastmath<fast>")
+                v64f32_type = Vec.make_type(n_half, fx.Float32)
+                q_all_f32_op = llvm.FPExtOp(v64f32_type, as_mlir_value(q_all_bf16))
+                q_all_f32_op.operation.attributes["fastmathFlags"] = fm_fast_attr
+                scale_vec = Vec.from_elements([self.c_sm_scale_log2e], fx.Float32).broadcast_to(n_half)
+                q_all_scaled_f32 = arith.mulf(
+                    as_mlir_value(scale_vec),
+                    as_mlir_value(q_all_f32_op.result),
+                    fastmath=self.fm_fast,
+                )
+                sq = _fmul(Vec(q_all_scaled_f32), Vec(q_all_scaled_f32), self.fm_fast)
+                acc = _reduce_vec_tree(sq, n_half, _fadd, self.fm_fast)
+                self.q_norm_sq = _lane_pair_reduce(acc, _fadd, self.fm_fast)
+            return q_all_bf16
         n_elems = q_all_bf16.numel
         fm_fast_attr = ir.Attribute.parse("#llvm.fastmath<fast>")
         v64f32_type = Vec.make_type(n_elems, fx.Float32)
@@ -1699,7 +1733,8 @@ class DualwaveKernelContext:
         self.bound_over_ref = _wave_any(ArithValue(fx.Float32(bound) > fx.Float32(ref)))
 
     def score_acc_seed(self):
-        """QK accumulates into C, so seeding C with -seed_offset(reference) shifts the scores for free."""
+        """QK accumulates into C, so seeding C with -seed_offset(reference) shifts the scores for free.
+        (RAW_Q_SCORES: the QK accumulates from zero and `_finish_scores` adds this seed.)"""
         if self.ref_neg is None:
             return self.c_zero_o if self.traits.PV_MFMA16 else self.c_zero_v16f32
         if self.ref_seed_vec is None:
@@ -1827,13 +1862,36 @@ class DualwaveKernelContext:
         self.ref_neg = _fsub(self.c_zero_f, self.seed_offset(ref), self.fm_fast)
         self.ref_seed_vec = None
 
+    def _finish_scores(self, v_s):
+        """RAW_Q_SCORES: raw fp32 scores -> base-2 exponents against the reference: S*sm*log2e - ref.
+
+        One fma per score (aiter's v_fma_f32(S, scale*log2e, -m*scale*log2e)); the MFMA
+        accumulates the exact bf16 x bf16 dot product from zero. Called once per tile, after
+        the last D step, so a split (head/tail) QK and a skipped live half both see it once:
+        a skipped half is 0 here and leaves as -ref, the seed it used to keep."""
+        c_vec = Vec.from_elements([self.c_sm_scale_log2e], fx.Float32).broadcast_to(16)
+        seed_vec = None
+        if self.ref_neg is not None:
+            # The seed is a uniform broadcast; reading lane 0 and re-broadcasting lets the
+            # backend carry ONE register through the loop instead of the 16-wide vector.
+            seed = Vec(as_mlir_value(self.score_acc_seed()))[0]
+            seed_vec = Vec.from_elements([as_mlir_value(seed)], fx.Float32).broadcast_to(16)
+        out = []
+        for half in v_s:
+            scaled = _fmul(Vec(half), c_vec, self.fm_fast)
+            if seed_vec is not None:
+                scaled = _fadd(Vec(scaled), seed_vec, self.fm_fast)
+            out.append(scaled)
+        return tuple(out)
+
     def qk(self, v_k, q_all_scaled_bf16, v_s=None, ks_range=None, qts=None, after_mfma=None):
         """`qts` (16x16x32 only): the q tiles to compute; the others keep their accumulators.
-        `after_mfma(j)` (16x16x32 only) emits code right after the call's j-th MFMA."""
+        `after_mfma(j)` (16x16x32 only) emits code right after the call's j-th MFMA.
+        `q_all_scaled_bf16` is the raw bf16 Q under RAW_Q_SCORES (see `scale_all`)."""
         k_lo, k_hi = v_k
         ks_lo, ks_hi = (0, self.traits.K_STEPS_QK) if ks_range is None else ks_range
         if v_s is None:
-            v_s_lo = self.score_acc_seed()
+            v_s_lo = self.c_zero_v16f32 if self.traits.RAW_Q_SCORES else self.score_acc_seed()
             v_s_hi = v_s_lo
         else:
             v_s_lo, v_s_hi = v_s
@@ -1848,6 +1906,8 @@ class DualwaveKernelContext:
             q_pack = _q_vec.shuffle(_q_vec, [_base + i for i in range(self.traits.MFMA_LANE_K)]).ir_value()
             v_s_lo = _mfma_acc(k_lo[ks], q_pack, v_s_lo, self.mma_atom, self.mfma_acc_vec_type)
             v_s_hi = _mfma_acc(k_hi[ks], q_pack, v_s_hi, self.mma_atom, self.mfma_acc_vec_type)
+        if const_expr(self.traits.RAW_Q_SCORES and ks_hi == self.traits.K_STEPS_QK):
+            return self._finish_scores((v_s_lo, v_s_hi))
         return (v_s_lo, v_s_hi)
 
     # Skip a 32-col QK half that is wholly -inf for this wave (window/causal edge).
@@ -1871,7 +1931,7 @@ class DualwaveKernelContext:
         traits = self.traits
         ks_lo, ks_hi = (0, traits.K_STEPS_QK) if ks_range is None else ks_range
         if v_s is None:
-            s_lo_in = s_hi_in = self.score_acc_seed()
+            s_lo_in = s_hi_in = self.c_zero_v16f32 if traits.RAW_Q_SCORES else self.score_acc_seed()
         else:
             s_lo_in, s_hi_in = v_s
 
@@ -1904,6 +1964,8 @@ class DualwaveKernelContext:
             return v_s_hi
 
         v_s_hi = _qk_hi(s_hi_in, live_hi)
+        if const_expr(traits.RAW_Q_SCORES and ks_hi == traits.K_STEPS_QK):
+            return self._finish_scores((v_s_lo, v_s_hi))
         return (v_s_lo, v_s_hi)
 
     def pv_step_k(self, step, v_p, v_v, v_o, after_mfma=None, qts=None):

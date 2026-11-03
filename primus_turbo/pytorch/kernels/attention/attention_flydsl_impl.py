@@ -6,8 +6,9 @@
 
 """FlyDSL flash-attention forward/backward impls (THD varlen and SBHD), gfx950 / MI355X.
 
-Bottom-right causal (the forward also non-causal), GQA, D in {64, 128}, bf16. The forward
-bakes softmax_scale to 1/sqrt(D); the backward takes it explicitly. Mirrors the ``attention_aiter_impl`` /
+Bottom-right causal, GQA, D in {64, 128}, bf16; non-causal (full attention) too, the
+backward on dense square SBHD only. The forward bakes softmax_scale to 1/sqrt(D); the
+backward takes it explicitly. Mirrors the ``attention_aiter_impl`` /
 ``attention_triton_impl`` layer -- dispatch and autograd wiring belong to the caller.
 """
 
@@ -18,6 +19,7 @@ from typing import Optional, Tuple
 import torch
 
 from primus_turbo.flydsl.attention.flash_attn_bwd import (
+    _noncausal_unsupported,
     flydsl_varlen_backward,
 )
 from primus_turbo.flydsl.attention.flash_attn_fwd import (
@@ -81,7 +83,11 @@ def _current_stream():
 
 def _check_bwd(q, k, v, softmax_scale, causal, window_size, sink, num_heads_q, head_dim, sbhd=False):
     """Shared backward preconditions; returns (softmax_scale, normalized left window)."""
-    assert causal, "flydsl flash-attn backward is bottom-right causal only"
+    if not causal:
+        assert sbhd, "flydsl flash-attn backward: non-causal is SBHD only"
+        assert tuple(int(w) for w in window_size) == (-1, -1), (
+            f"flydsl flash-attn backward: non-causal takes no window, got {window_size}"
+        )
     if sbhd:
         assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous(), (
             "SBHD tensors must be contiguous"
@@ -94,6 +100,13 @@ def _check_bwd(q, k, v, softmax_scale, causal, window_size, sink, num_heads_q, h
     if sink is not None:
         assert sink.dtype == torch.float32 and sink.numel() == num_heads_q, "sink must be fp32 [Hq]"
     return softmax_scale, (wl if wl >= 0 else -1)
+
+
+def flydsl_noncausal_bwd_unsupported(q, k, deterministic=False):
+    """Why the non-causal backward cannot take these SBHD tensors ([S, B, H, D]), or None."""
+    Sq, B, Hq, D = q.shape
+    Skv, _, Hkv, _ = k.shape
+    return _noncausal_unsupported(B, Sq, Skv, Hq, Hkv, D, -1, True, bool(deterministic))
 
 
 def _check_fwd(q, k, v, softmax_scale, causal, window_size, sink, num_heads_q, head_dim, sbhd=False):
@@ -527,6 +540,7 @@ def _sbhd_backward_op(
     window_left: int,
     sink: Optional[torch.Tensor],
     deterministic: bool,
+    causal: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     Sq, B, Hq, D = q.shape
     Skv, _, Hkv, _ = k.shape
@@ -550,13 +564,16 @@ def _sbhd_backward_op(
         sbhd=True,
         sink=sink,
         deterministic=deterministic,
+        causal=causal,
     )
     dsink = grads[3] if len(grads) > 3 else lse.new_empty((0,))
     return grads[0], grads[1], grads[2], dsink
 
 
 @_sbhd_backward_op.register_fake
-def _sbhd_backward_op_fake(dout, q, k, v, out, lse, softmax_scale, window_left, sink, deterministic):
+def _sbhd_backward_op_fake(
+    dout, q, k, v, out, lse, softmax_scale, window_left, sink, deterministic, causal=True
+):
     dsink_shape = (q.shape[2],) if sink is not None else (0,)
     return (
         torch.empty_like(q),
@@ -581,12 +598,26 @@ def flash_attn_sbhd_flydsl_backward_impl(
 ):
     """SBHD 16x16x32 backward; ``lse`` is [B,Hq,Sq] fp32 natural-log. SBHD is addressed natively,
     with no permute or copy. ``deterministic`` puts dQ on the reproducible split-K path instead of
-    the atomic image. Returns dQ, dK/dV (and dsink [Hq] fp32 with a ``sink``)."""
+    the atomic image (causal only: ``causal=False`` always accumulates dQ by atomics, see
+    ``flydsl_noncausal_bwd_unsupported``). Returns dQ, dK/dV (and dsink [Hq] fp32 with a ``sink``)."""
     Hq, D = q.shape[2], q.shape[3]
     softmax_scale, window_left = _check_bwd(
         q, k, v, softmax_scale, causal, window_size, sink, Hq, D, sbhd=True
     )
+    if not causal:
+        why = flydsl_noncausal_bwd_unsupported(q, k, deterministic)
+        assert why is None, f"flydsl flash-attn backward, non-causal: {why}"
     dq, dk, dv, dsink = _sbhd_backward_op(
-        dout.contiguous(), q, k, v, out, lse, softmax_scale, window_left, sink, bool(deterministic)
+        dout.contiguous(),
+        q,
+        k,
+        v,
+        out,
+        lse,
+        softmax_scale,
+        window_left,
+        sink,
+        bool(deterministic),
+        bool(causal),
     )
     return (dq, dk, dv, dsink) if sink is not None else (dq, dk, dv)
