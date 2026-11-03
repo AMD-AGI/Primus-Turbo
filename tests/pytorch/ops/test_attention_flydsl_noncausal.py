@@ -4,12 +4,16 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Non-causal forward of the gfx950 FlyDSL dual-wave attention kernel.
+"""Non-causal (full) attention on the gfx950 FlyDSL kernels.
 
-The dense drain used to gate the last two KV tiles' QK / P*V halves on the causal diagonal
-even in the non-causal build, so every row group but the last 32 rows of each sequence came
-out wrong (cosine ~0.92 against full attention). The checks are per row so a regression of
+Forward: the dense drain used to gate the last two KV tiles' QK / P*V halves on the causal
+diagonal even in the non-causal build, so every row group but the last 32 rows of each sequence
+came out wrong (cosine ~0.92 against full attention). The checks are per row so a regression of
 that shape cannot hide inside a whole-tensor norm.
+
+Backward: the a16 body (dK, dV and dQ by bf16 atomics in one kernel) walking every q block of
+its band unmasked. Checked against an fp32 reference, and against aiter's error on the same
+inputs: FlyDSL's error may not exceed aiter's by more than a small factor.
 """
 
 import math
@@ -17,11 +21,20 @@ import math
 import pytest
 import torch
 
+from primus_turbo.pytorch.core.backend import (
+    BackendType,
+    GlobalBackendManager,
+    PrecisionType,
+)
 from primus_turbo.pytorch.core.utils import is_gfx950
+from primus_turbo.pytorch.kernels.attention import attention_impl
 from primus_turbo.pytorch.kernels.attention.attention_flydsl_impl import (
+    flash_attn_sbhd_flydsl_backward_impl,
     flash_attn_sbhd_flydsl_forward_impl,
     flash_attn_varlen_flydsl_forward_impl,
+    flydsl_noncausal_bwd_unsupported,
 )
+from primus_turbo.pytorch.ops import flash_attn_func
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_gfx950(), reason="gfx950 FlyDSL attention"
@@ -113,3 +126,93 @@ def test_flydsl_forward_noncausal_rejects_window():
     q = torch.zeros(512, 1, 8, 128, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(AssertionError, match="non-causal takes no window"):
         flash_attn_sbhd_flydsl_forward_impl(q, q, q, causal=False, window_size=(128, -1))
+
+
+BWD_SHAPES = [
+    # (B, S, Hq, Hkv, D)
+    (32, 512, 24, 24, 128),  # Flux
+    (2, 1024, 8, 8, 128),
+    (1, 4096, 8, 8, 128),
+    (2, 1024, 16, 2, 128),  # GQA
+    (4, 1024, 16, 16, 64),
+    (2, 512, 64, 8, 64),
+]
+
+
+def _grads_fp32(q, k, v, do):
+    """fp32 reference dq, dk, dv on [B, S, H, D] inputs (GQA folded back onto the kv heads)."""
+    qf, kf, vf = (t.detach().float().requires_grad_() for t in (q, k, v))
+    out, _ = _ref_bshd(qf, kf, vf, False)
+    out.backward(do.float())
+    return out.detach(), qf.grad, kf.grad, vf.grad
+
+
+def _rel(a, b):
+    return ((a.float() - b.float()).norm() / b.float().norm()).item()
+
+
+@pytest.mark.parametrize("shape", BWD_SHAPES)
+def test_flydsl_sbhd_backward_noncausal(shape):
+    B, S, Hq, Hkv, D = shape
+    g = torch.Generator(device="cuda").manual_seed(2)
+    q = torch.randn(B, S, Hq, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    k = torch.randn(B, S, Hkv, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    v = torch.randn(B, S, Hkv, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    do = torch.randn(B, S, Hq, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    qs, ks, vs, dos = (t.transpose(0, 1).contiguous() for t in (q, k, v, do))
+    assert flydsl_noncausal_bwd_unsupported(qs, ks) is None
+    out_s, lse = flash_attn_sbhd_flydsl_forward_impl(qs, ks, vs, causal=False, return_lse=True)
+    dq, dk, dv = flash_attn_sbhd_flydsl_backward_impl(
+        dos, qs, ks, vs, out_s, lse.view(B, S, Hq).permute(0, 2, 1), causal=False
+    )
+    _, rdq, rdk, rdv = _grads_fp32(q, k, v, do)
+    for name, got, ref in (("dq", dq, rdq), ("dk", dk, rdk), ("dv", dv, rdv)):
+        got = got.transpose(0, 1)
+        assert torch.isfinite(got).all(), f"{name}: non-finite"
+        e = _rel(got, ref)
+        assert e < 2e-2, f"{name}: rel {e:.3e} at {shape}"
+        # Per kv / q row too: a band or q block that was skipped shows up here, not in the norm.
+        rows = (got.float() - ref).norm(dim=-1) / ref.norm(dim=-1).clamp_min(1e-6)
+        assert rows.max().item() < 0.1, f"{name}: worst row rel {rows.max().item():.3e} at {shape}"
+
+
+def _run(backend, q, k, v, do):
+    GlobalBackendManager.set_attn_backend(backend, PrecisionType.BF16_FP16_FP32)
+    try:
+        qq, kk, vv = (t.detach().clone().requires_grad_() for t in (q, k, v))
+        out = flash_attn_func(qq, kk, vv, causal=False)
+        out.backward(do)
+    finally:
+        GlobalBackendManager.set_attn_backend(None, PrecisionType.BF16_FP16_FP32)
+    return out.detach(), qq.grad, kk.grad, vv.grad
+
+
+@pytest.mark.parametrize("shape", BWD_SHAPES[:2])
+def test_flydsl_noncausal_within_aiter_band(shape):
+    """Through the public op on sbhd storage: FlyDSL and aiter on the same inputs, both against fp32."""
+    B, S, Hq, Hkv, D = shape
+    g = torch.Generator(device="cuda").manual_seed(3)
+    # [S, B, H, D] storage, [B, S, H, D] views: the layout the gfx950 FlyDSL kernels take.
+    q, k, v, do = (
+        torch.randn(S, B, h, D, device="cuda", dtype=torch.bfloat16, generator=g).transpose(0, 1)
+        for h in (Hq, Hkv, Hkv, Hq)
+    )
+    # Unpinned, an eligible non-causal shape now resolves to FlyDSL (it used to fall to aiter).
+    resolved = attention_impl.resolve_flash_attn_backend(
+        varlen=False,
+        user_backend=None,
+        q=q,
+        k=k,
+        v=v,
+        causal=False,
+        qkv_format="sbhd",
+        needs_backward=True,
+    )
+    assert resolved == BackendType.FLYDSL, resolved
+    ref = _grads_fp32(q, k, v, do)
+    got_flydsl = _run(BackendType.FLYDSL, q, k, v, do)
+    ait = _run(BackendType.AITER, q, k, v, do)
+    for name, f, a, r in zip(("out", "dq", "dk", "dv"), got_flydsl, ait, ref):
+        ef, ea = _rel(f, r), _rel(a, r)
+        print(f"{shape} {name}: flydsl {ef:.3e} aiter {ea:.3e}")
+        assert ef <= 1.5 * ea + 1e-3, f"{name}: flydsl rel {ef:.3e} outside aiter's band ({ea:.3e})"

@@ -506,8 +506,8 @@ def build_flash_attn_bwd_odo_module(
     return _launch
 
 
-def build_flash_attn_bwd_lset_module(B, Sq, Hq, scale, block=256):
-    """OUT[b,h,s] = scale * IN[b,s,h], fp32 (the lse transpose-prescale).
+def build_flash_attn_bwd_lset_module(B, Sq, Hq, scale, block=256, bias=0.0):
+    """OUT[b,h,s] = scale * IN[b,s,h] + bias, fp32 (the lse transpose-prescale).
 
     A work-group moves a TS x TH tile through LDS so both the load (TH consecutive heads of
     one q) and the store (TS consecutive q of one head) are 128 B contiguous. Row stride is
@@ -564,6 +564,8 @@ def build_flash_attn_bwd_lset_module(B, Sq, Hq, scale, block=256):
             ],
             fx.Float32,
         ) * Vec.filled(VEC, scale, fx.Float32)
+        if const_expr(bias != 0.0):
+            _out = _out + Vec.filled(VEC, bias, fx.Float32)
         buffer_ops.buffer_store(
             _out.ir_value(),
             out_rsrc,
@@ -1448,20 +1450,44 @@ def build_flash_attn_bwd_dkdv_module(
     llvm_opts=(),
     # qdesc_csub: see QDESC_CSUB.
     qdesc_csub=False,
+    # band_lpt: hand out the kv tiles heaviest first (causal: tile 0 sees every q row, the
+    # last tile only the diagonal), longest-processing-time order, instead of interleaving
+    # them with the (batch, kv-head) axis. XCD decode only. The dense plan takes it for the causal
+    # a16 body at q_split 1.
+    band_lpt=False,
+    # ds_sm: the score GEMM's C-init carries ln(sm)/sm on top of -lse/sm, so every P the body
+    # forms is sm*P and so is every dS: dQ = dS'.K needs no scale at all (GEMM3 on raw K, the
+    # dQ reduce / un-permute multiply by 1.0), dK = dS'^T.Q is stored unscaled, and dV =
+    # P'^T.dO takes the 1/sm fold dK used to take. The host side is _prescale_lse(.., sm_scale,
+    # bias=dkdv_l.lse_bias). The stock host entry (``flydsl_varlen_backward``) takes it for non-causal calls: without it the
+    # a16 dQ (D128: raw K, bf16 atomics) is rounded once more in the un-permute (x sm), and the
+    # K_REG / native bodies contract K rounded to bf16 after a scale; with it, what is left of dQ's
+    # error is the bf16 atomics themselves. The fold moves from dK's store to dV's, and the K
+    # repack loses its multiply.
+    ds_sm=False,
 ):
     """Build the dK/dV KV-outer backward launcher (clean mirror of the forward).
 
     One work-group owns BLOCK_KV rows of one kv-head and loops the GQA group's
     q-heads and causal q-blocks, accumulating dK/dV in registers. q_split splits
     the q-loop deterministically: cyclic subsets, reduced afterwards.
+
+    ``causal=False`` (full attention) walks every q block of the band unmasked. It is
+    built for the a16 body only (dense square SBHD, no window): there dQ is accumulated
+    in place by atomics, so nothing downstream assumes which bands a q row reads.
     """
     gpu_arch = get_hip_arch()
     assert gpu_arch.startswith("gfx950"), "bwd dkdv kernel targets gfx950"
     assert dtype_str == "bf16", "bwd dkdv kernel targets bf16"
-    assert causal, "bwd dkdv kernel is causal-only for the GPT-OSS campaign"
+    CAUSAL = bool(causal)
+    assert CAUSAL or (
+        wsq_a16 and sbhd and square and not varlen and window_left < 0 and not band_span and not wsq_pair
+    ), "non-causal dkdv: dense square SBHD a16 body only (the split-K dQ reduce reads causal bands)"
 
     # Q arrives prescaled by sm*log2e (see _prescale_q) and -log2e*lse is folded into GEMM1a's
-    # MFMA C-init, so the accumulator already IS the base-2 softmax exponent. Not combinable with Schraudolph:
+    # MFMA C-init, so the accumulator already IS the base-2 softmax exponent; under ds_sm Q arrives
+    # raw and -lse/sm is folded in, so the accumulator is the exponent in raw-score units (scaled by
+    # sm*log2e per score, see c_sl2e_v4). Not combinable with Schraudolph:
     # its lse*2^23+bias addend loses the low mantissa bits through the f32 MFMA accumulator.
     # buffer_load_dwordx4 ... lds (16B DMA-to-LDS) needs gfx950+ (gfx94x has only
     # the 4B dword variant). DMA bypasses the VGPR staging of the Q/dO tile loads,
@@ -1478,6 +1504,7 @@ def build_flash_attn_bwd_dkdv_module(
     BLOCK_KV = block_kv
     Q_SPLIT = q_split
     assert q_split >= 1
+    BAND_LPT = bool(band_lpt)
     N_QSP = Q_SPLIT if n_qsp is None else n_qsp
     QSP_LO = qsp_lo
     BAT_LO = int(bat_lo)
@@ -1712,6 +1739,9 @@ def build_flash_attn_bwd_dkdv_module(
 
     if sm_scale is None:
         sm_scale = 1.0 / host_math.sqrt(head_dim)
+    DS_SM = bool(ds_sm)
+    assert not DS_SM or sm_scale > 0, "ds_sm folds ln(sm) into the lse C-init"
+    assert not DS_SM or not (MLA or k_pre), "ds_sm is the D64 / D128 raw-Q body; MLA scores through k_pre"
 
     NUM_HEADS_Q = num_heads
     NUM_HEADS_KV = num_kv_heads
@@ -1780,7 +1810,7 @@ def build_flash_attn_bwd_dkdv_module(
     PF_QB = Q_PREF and not FQ_PAIR
     # MASK_SKIP: let a wave sit out a diagonal q-block whose kv rows it cannot see. Its
     # P and dS are zero there, so this only removes work -- the output is bitwise equal.
-    MASK_SKIP = window_left < 0
+    MASK_SKIP = CAUSAL and window_left < 0
     # MASK_ALIGN: resolve the diagonal q-block's wave classes per wave instead of masking every
     # live wave's whole tile set. Every MFMA it drops had an exactly-zero B operand, so dK/dV/dQ
     # stay bitwise equal. Square-only: _kv_first_q's clamp, BAND_LIFT and FQ_PAIR re-base q.
@@ -2187,6 +2217,16 @@ def build_flash_attn_bwd_dkdv_module(
                 _rem = _slot - _gb * _nu
                 kv_tile_idx = _gb + _rem % _gr
                 _u = _rem // _gr
+            elif const_expr(BAND_LPT):
+                # Kv tile SLOWEST: an XCD hands out every (batch, kv-head) group's tile 0, then
+                # every tile 1, ... A causal band's q extent shrinks with its tile index, so
+                # this is longest-first list scheduling: at the Flux shape (2 bands of 16 / 8
+                # q trips, 192 work-groups on an XCD's 32 CUs) the makespan is the ideal 72
+                # trips against 80 for the interleaved order (aiter reaches the same balance by
+                # pairing tiles x and n-1-x inside one work-group).
+                _n_u = fx.Index(gpu.grid_dim.x) // fx.Index(NUM_XCD * N_QSP) // num_kv_tiles
+                kv_tile_idx = _slot // _n_u
+                _u = _slot % _n_u
             else:
                 kv_tile_idx = _slot % num_kv_tiles
                 _u = _slot // num_kv_tiles
@@ -2762,7 +2802,8 @@ def build_flash_attn_bwd_dkdv_module(
         # operands off the register file for the whole kernel, avoiding the spill
         # cliff. The sm*log2e fold lands HERE rather than on the shared k_b_packs, so the
         # score GEMM contracts against K exactly as the forward saw it (the scale rides in
-        # on Q instead -- see _prescale_q) -- but only while this tile is GEMM3's alone.
+        # on Q instead -- see _prescale_q; under DS_SM it is applied to the fp32 scores -- see
+        # c_sl2e_v4) -- but only while this tile is GEMM3's alone.
         # Without K_REG the score GEMM's B operand IS this tile, so it goes in raw and the
         # fold moves to the dQ reduce, which reads `dkdv_l.dq_scale` instead of assuming.
         if const_expr(K_PRE):
@@ -2774,7 +2815,10 @@ def build_flash_attn_bwd_dkdv_module(
                             (Vec(k_b_packs[h][nt][ks]).to(fx.Float32) * _kpre_v8).to(elem_dtype).ir_value()
                         )
 
-        if const_expr(not K_REG):
+        if const_expr(DS_SM):
+            # dS already carries sm (see ds_sm): GEMM3 contracts the raw K tile, no rounding.
+            _g3ks_v8 = None
+        elif const_expr(not K_REG):
             # Native dQ cannot land here: it only builds at D=64, whose band never pairs.
             assert not A16_NATIVE, "native dQ needs a scaled LDS K tile, which GEMM1a cannot share"
             _g3ks_v8 = None
@@ -2792,9 +2836,14 @@ def build_flash_attn_bwd_dkdv_module(
                 for ks in range_constexpr(K_STEPS_QK):
                     if const_expr(A16_NATIVE):
                         # Native dQ runs GEMM3's n index d EVEN-then-ODD, so the v8 splits.
-                        _kv8 = Vec(
-                            (Vec(k_b_packs[h][nt][ks]).to(fx.Float32) * _g3ks_v8).to(elem_dtype).ir_value()
-                        )
+                        if const_expr(_g3ks_v8 is None):
+                            _kv8 = Vec(k_b_packs[h][nt][ks])
+                        else:
+                            _kv8 = Vec(
+                                (Vec(k_b_packs[h][nt][ks]).to(fx.Float32) * _g3ks_v8)
+                                .to(elem_dtype)
+                                .ir_value()
+                            )
                         for hf in range_constexpr(2):
                             Vec(_kv8.shuffle(_kv8, [hf, hf + 2, hf + 4, hf + 6]).ir_value()).store(
                                 lds,
@@ -2855,6 +2904,13 @@ def build_flash_attn_bwd_dkdv_module(
         c_neg_inf = fx.Float32(float("-inf"))
         c_zero_f = fx.Float32(0.0)
         c_zero_v4f32 = Vec.filled(4, 0.0, fx.Float32)
+        # DS_SM: Q and K enter the score GEMM raw and its C-init is -lse/sm (see _prescale_lse), so a
+        # GEMM1a accumulator is S - lse/sm in raw-score units: P = exp2(sm*log2e * acc), one
+        # multiply per score (aiter: fma(S, sm*log2e, -lse*log2e)). Prescaling Q into bf16
+        # instead rounds every score by up to 2^-8 relative per element and puts that same
+        # rounded Q into dK's GEMM. The C-init also carries ln(sm)/sm, so this P is sm*P (and dS is
+        # sm*dS) at no extra instruction.
+        c_sl2e_v4 = Vec.filled(4, sm_scale * _LOG2E, fx.Float32)
 
         def _vexp_intrin(x):
             # Backend-visible 2^x: a compiler-visible read of the MFMA accumulator, so unlike
@@ -2932,7 +2988,9 @@ def build_flash_attn_bwd_dkdv_module(
             rather than across the whole kernel.
 
             A(Q) arrives already scaled by sm*log2e (see _prescale_q), so the score GEMM's
-            accumulator is the base-2 exponent with nothing left to apply per fragment."""
+            accumulator is the base-2 exponent with nothing left to apply per fragment. Under DS_SM
+            Q arrives raw and the C-init is -lse/sm, so the accumulator is the exponent in raw-score
+            units; _half_soft applies sm*log2e per score before exp2."""
             _mts = list(range_constexpr(MT)) if mts is None else list(mts)
             _nts = {mt: [nt for nt in range_constexpr(NT) if drop is None or not drop(mt, nt)] for mt in _mts}
             if const_expr(isinstance(b_packs, int)):
@@ -3488,7 +3546,10 @@ def build_flash_attn_bwd_dkdv_module(
 
         # Bottom-right causal: first query attending this kv-tile = max(0, kv_start-offset).
         # A band group's rows are square-causal against q = local row + lift (see _kv_lift).
-        if const_expr(BAND_LIFT):
+        if const_expr(not CAUSAL):
+            # Full attention: every q row sees the band, so the walk starts at q = 0.
+            _kv_first_q = fx.Index(0)
+        elif const_expr(BAND_LIFT):
             _kv_first_q = kv_start + _kv_lift
         else:
             _kv_first_q = ArithValue(kv_start >= causal_offset).select(kv_start - causal_offset, fx.Index(0))
@@ -3502,22 +3563,26 @@ def build_flash_attn_bwd_dkdv_module(
         _kv_end = kv_start + fx.Index(BLOCK_KV)
         _kv_end_c = ArithValue(_kv_end < seq_len_k_v).select(_kv_end, seq_len_k_v)
         _step = Q_SPLIT * BLOCK_Q
-        if const_expr(BAND_LIFT):
-            _masked_upper = _kv_end_c + _kv_lift
+        if const_expr(not CAUSAL):
+            # No diagonal: the masked walk is empty and is not emitted at all (see the q loops).
+            _unmask_start = _q_loop_start
         else:
-            _masked_upper = ArithValue(_kv_end_c >= causal_offset).select(
-                _kv_end_c - causal_offset, fx.Index(0)
+            if const_expr(BAND_LIFT):
+                _masked_upper = _kv_end_c + _kv_lift
+            else:
+                _masked_upper = ArithValue(_kv_end_c >= causal_offset).select(
+                    _kv_end_c - causal_offset, fx.Index(0)
+                )
+            # Masked q-blocks this split visits = ceil((_masked_upper - _q_loop_start)/_step): the
+            # masked band is BLOCK_KV wide, so for q_split=1 (_step=BLOCK_Q < band) it spans more
+            # than one q-block and a plain "+_step" would reprocess a diagonal block unmasked.
+            # for every q_split and reduces to the old value when the band is one block wide.
+            _masked_span = ArithValue(_masked_upper > _q_loop_start).select(
+                _masked_upper - _q_loop_start, fx.Index(0)
             )
-        # Masked q-blocks this split visits = ceil((_masked_upper - _q_loop_start)/_step): the
-        # masked band is BLOCK_KV wide, so for q_split=1 (_step=BLOCK_Q < band) it spans more
-        # than one q-block and a plain "+_step" would reprocess a diagonal block unmasked.
-        # for every q_split and reduces to the old value when the band is one block wide.
-        _masked_span = ArithValue(_masked_upper > _q_loop_start).select(
-            _masked_upper - _q_loop_start, fx.Index(0)
-        )
-        _unmask_start = _q_loop_start + ((_masked_span + fx.Index(_step - 1)) // fx.Index(_step)) * fx.Index(
-            _step
-        )
+            _unmask_start = _q_loop_start + (
+                (_masked_span + fx.Index(_step - 1)) // fx.Index(_step)
+            ) * fx.Index(_step)
         if const_expr(QDESC):
             _u_span = ArithValue(seq_len_q_v > _unmask_start).select(seq_len_q_v - _unmask_start, fx.Index(0))
             _u_trips = (_u_span + fx.Index(_step - 1)) // fx.Index(_step)
@@ -3528,6 +3593,14 @@ def build_flash_attn_bwd_dkdv_module(
                 _rot_m = _rot % _u_nb
                 _rot_m32 = fx.Int32(_rot_m)
                 _u_nb32 = fx.Int32(_u_nb)
+            elif const_expr(not MLA):
+                # (trip + rot) % nb without a per-trip division: rot is reduced mod nb once per
+                # work-group, and the walk only asks for trip in [0, nb] (the last trip's prefetch
+                # target is trip nb), so trip + rot < 2*nb and one conditional subtract wraps it.
+                # The runtime 64-bit `%` this replaces, twice per trip, was ~200 SALU of the
+                # non-causal trip's 238 (s_mul_hi_u32 / s_mul_i32 / carry chains).
+                _u_nb_i = fx.Int32(_u_nb)
+                _rot_i = fx.Int32(_rot % _u_nb)
 
             def _sop(v):
                 r = llvm.inline_asm(
@@ -3543,6 +3616,10 @@ def build_flash_attn_bwd_dkdv_module(
                     _i = fx.Int32(trip) + _rot_m32
                     _w = _if_wave(ArithValue(_i >= _u_nb32), [_i], lambda: [_sop(_i - _u_nb32)], lambda: None)
                     return _u_top - fx.Index(fx.Int32(_w[0])) * fx.Index(_step)
+                if const_expr(not MLA):
+                    x = fx.Int32(trip) + _rot_i
+                    x = fx.Int32(ArithValue(x >= _u_nb_i).select(x - _u_nb_i, x))
+                    return _u_top - fx.Index(x) * fx.Index(_step)
                 return _u_top - ((trip + _rot) % _u_nb) * fx.Index(_step)
 
         # The GQA head axis is unrolled INSIDE each q_start body so head h+1's GEMM1/exp2 is
@@ -4323,6 +4400,8 @@ def build_flash_attn_bwd_dkdv_module(
                         if const_expr(cls(mt, nt) == 2):
                             continue  # P == 0: no exp2, no dS, no pack (see MASK_ALIGN)
                         s_v = Vec(s_tiles[mt][nt])
+                        if const_expr(DS_SM):
+                            s_v = s_v * c_sl2e_v4
                         if const_expr(cls(mt, nt) == 1):
                             P[mt][nt] = [
                                 _vexp_intrin(_mask_lanes(mt, nt, t).select(c_neg_inf, fx.Float32(s_v[t])))
@@ -4774,7 +4853,9 @@ def build_flash_attn_bwd_dkdv_module(
             # unmasked loop: _unmask_start is exactly the last masked q_start + _step (and
             # _q_loop_start itself when the masked loop is empty), so the carry stays valid.
             _pf0 = _q_loop_start
-            if const_expr(QDESC):
+            if const_expr(QDESC and not CAUSAL):
+                _pf0 = _desc_q(fx.Index(0))
+            elif const_expr(QDESC):
                 _pf0 = fx.Index(
                     ArithValue(_q_loop_start < _masked_upper).select(_q_loop_start, _desc_q(fx.Index(0)))
                 )
@@ -4851,24 +4932,26 @@ def build_flash_attn_bwd_dkdv_module(
             for q_start, inner in range(_int_end, _qhi, _step, init=loop_results):
                 loop_results = yield _q_body(q_start, inner, True)
         elif const_expr(QDESC):
-            for q_start, inner in range(_q_loop_start, _masked_upper, _step, init=_carry):
-                _m_nxt = q_start + fx.Index(_step)
-                loop_results = yield _q_body(
-                    q_start,
-                    inner,
-                    True,
-                    nq=fx.Index(ArithValue(_m_nxt < _masked_upper).select(_m_nxt, _desc_q(fx.Index(0)))),
-                )
-            if const_expr(K_LDS > 0):
-                # The waitcnt pass merges the loop header's entry state with its back edge, so a
-                # load the entry leaves young turns the head-step's lse wait into a full drain.
-                rocdl.s_waitcnt(0)
+            if const_expr(CAUSAL):
+                for q_start, inner in range(_q_loop_start, _masked_upper, _step, init=_carry):
+                    _m_nxt = q_start + fx.Index(_step)
+                    loop_results = yield _q_body(
+                        q_start,
+                        inner,
+                        True,
+                        nq=fx.Index(ArithValue(_m_nxt < _masked_upper).select(_m_nxt, _desc_q(fx.Index(0)))),
+                    )
+                if const_expr(K_LDS > 0):
+                    # The waitcnt pass merges the loop header's entry state with its back edge, so a
+                    # load the entry leaves young turns the head-step's lse wait into a full drain.
+                    rocdl.s_waitcnt(0)
             for q_start, inner in range(_unmask_start, seq_len_q_v, _step, init=loop_results):
                 _t = (q_start - _unmask_start) // fx.Index(_step)
                 loop_results = yield _q_body(_desc_q(_t), inner, False, nq=_desc_q(_t + fx.Index(1)))
         else:
-            for q_start, inner in range(_q_loop_start, _masked_upper, _step, init=_carry):
-                loop_results = yield _q_body(q_start, inner, True)
+            if const_expr(CAUSAL):
+                for q_start, inner in range(_q_loop_start, _masked_upper, _step, init=_carry):
+                    loop_results = yield _q_body(q_start, inner, True)
             for q_start, inner in range(_unmask_start, seq_len_q_v, _step, init=loop_results):
                 loop_results = yield _q_body(q_start, inner, False)
         if const_expr(G3_QCARRY):
@@ -4890,13 +4973,14 @@ def build_flash_attn_bwd_dkdv_module(
         # ---- Store dV[kv,D], dK[kv,D]. The 16x16 C-layout gives each lane 4
         # CONTIGUOUS D values (D = dt*16 + kg*4 + t) at kv = nt*16 + lane16, so the
         # store is direct (no permlane32 transpose needed, unlike the 32x32 path). ----
-        # Q came in prescaled by sm*log2e (see _prescale_q), so dK's fold is 1/log2e.
-        dk_fold_v4 = Vec.from_elements(
-            [fx.Float32(sm_scale if K_PRE else 1.0 / _LOG2E)], fx.Float32
-        ).broadcast_to(4)
+        # DS_SM: Q comes in raw and dS carries sm, so P does too and dK needs no fold; the 1/sm fold
+        # moves to dV. Otherwise Q came in prescaled by sm*log2e (see _prescale_q), so dK's fold is
+        # 1/log2e (K_PRE: sm).
+        _fold = 1.0 / sm_scale if DS_SM else (sm_scale if K_PRE else 1.0 / _LOG2E)
+        dk_fold_v4 = Vec.from_elements([fx.Float32(_fold)], fx.Float32).broadcast_to(4)
 
-        def _store(accs, rsrc, scale):
-            _dt_n = DT if scale else DT_V
+        def _store(accs, rsrc, scale, is_dk):
+            _dt_n = DT if is_dk else DT_V
             for h in range_constexpr(KV_HALVES):
                 for dt in range_constexpr(_dt_n):
                     for nt in range_constexpr(NT):
@@ -4907,7 +4991,7 @@ def build_flash_attn_bwd_dkdv_module(
                         hi = rocdl.cvt_pk_bf16_f32(v[2], v[3])
                         o_pack = Vec.from_elements([fx.Int32(_raw(lo)), fx.Int32(_raw(hi))], fx.Int32)
                         d_col = fx.Index(dt * D_TILE) + kg * fx.Index(4)
-                        if const_expr(scale or not MLA):
+                        if const_expr(is_dk or not MLA):
                             g_idx = global_idx_kv(kv_row_of(nt, h), d_col)
                         else:
                             g_idx = global_idx_v(kv_row_of(nt, h), d_col)
@@ -4918,8 +5002,8 @@ def build_flash_attn_bwd_dkdv_module(
             rocdl.sched_barrier(0)
             rocdl.s_nop(15)
             rocdl.s_nop(15)
-        _store(dv_accs, dv_rsrc, False)
-        _store(dk_accs, dk_rsrc, True)
+        _store(dv_accs, dv_rsrc, DS_SM, False)
+        _store(dk_accs, dk_rsrc, not DS_SM, True)
 
     @flyc.kernel(
         name="flash_attn_bwd_mla_dkdv_kernel" if MLA else "flash_attn_bwd_dkdv_kernel",
@@ -5192,6 +5276,17 @@ _A16_END_BAT = 2
 # every one of them before the first body.
 _A16_ODO_AHEAD = 2
 _A16_EVENTS: dict = {}
+# q_split of the non-causal a16 body. Full attention gives every band the same q extent, so
+# there is no diagonal imbalance for a split to even out, and a single split stores dK/dV in
+# place: no slot workspace and no fold.
+_A16_NC_Q_SPLIT = 1
+# Causal a16 at D128: q_split 1 once the band dispatch alone is this many passes of the machine.
+# q_split 2 exists to spread a short dispatch and the diagonal's imbalance over more work-groups;
+# what it costs is a bf16 dK/dV slot per split (one more rounding of each partial) and the slot
+# fold that sums them, and the body runs slower than at q_split 1. Past a few passes the dispatch
+# is wide enough to balance by itself, given the heaviest bands go first (band_lpt, which the
+# dense plan takes at q_split 1).
+_A16_CAUSAL_QS1_PASSES = 4
 
 
 def _a16_bat_chunks(D, B, Skv, block_kv, Hkv, q_split):
@@ -5252,9 +5347,16 @@ def _a16_qsplit(Hq, Hkv, D, B, Skv):
     The cut is read off the launch plan rather than assumed: it is taken only while the dispatch
     still holds fewer work-groups than a couple of passes of the machine. Past that bar it only
     doubles the dK/dV slot workspace and the fold that reads it back (see _a16_bat_chunks -- at
-    D64 the two are one setting, and the cut only stops paying once the chunking is in)."""
+    D64 the two are one setting, and the cut only stops paying once the chunking is in).
+
+    D128 with a narrow group drops the split altogether once the band dispatch alone is
+    _A16_CAUSAL_QS1_PASSES passes of the machine: dK/dV are then stored in place (no bf16 slot
+    partials, no fold), and the heaviest-first band order (band_lpt) does the balancing
+    the split was there for."""
     q = _A16_Q_SPLIT
     wgs = (Skv // _A16_BLOCK_KV) * Hkv * B
+    if D == 128 and Hq // Hkv < 8 and wgs >= _A16_CAUSAL_QS1_PASSES * _NUM_CU:
+        return 1
     # What the fill cut buys scales with the GQA group -- that is how many concurrent bands the
     # group piles on one q block -- while the dK/dV slot fold it is paid for in is priced off the
     # kv axis alone and so costs the same either way. A narrow group declines the widening.
@@ -5983,7 +6085,11 @@ def _get_bwd(
     wsq_pair=0,
     band_span=0,
     a16=False,
+    causal=True,
+    band_lpt=False,
+    ds_sm=False,
 ):
+    ds_sm = bool(ds_sm and scale > 0)
     # batch_size stays in the key on every layout, because every body bakes it: SBHD into its
     # seq-step stride (RD_STRIDE_*), and THD into the fused dQ workspace -- the dense body's
     # band stride (one slab per batch) and the ragged body's reads of cu_seqlens[num_seg]
@@ -6007,13 +6113,16 @@ def _get_bwd(
         wsq_pair,
         band_span,
         a16,
+        causal,
+        band_lpt,
+        ds_sm,
     )
     launchers = _BWD_CACHE.get(key)
     if launchers is None:
         common = dict(
             num_heads=Hq,
             head_dim=D,
-            causal=True,
+            causal=causal,
             dtype_str="bf16",
             sm_scale=scale,
             num_kv_heads=Hkv,
@@ -6117,6 +6226,8 @@ def _get_bwd(
             g1_ks_outer=None,
             agpr=_DKDV_AGPR,
             wsq_a16=a16,
+            band_lpt=band_lpt,
+            ds_sm=ds_sm,
             **common,
         )
         dkdv_l = build_flash_attn_bwd_dkdv_module(**dkdv_kw)
@@ -6134,7 +6245,9 @@ def _get_bwd(
         # What the dQ partials still carry, published by the builder rather than assumed by
         # the reduce: a paired body shares its LDS K tile with the score GEMM, so that tile
         # stays raw and the sm fold lands here instead of being divided back out.
-        dkdv_l.dq_scale = scale if _pair else 1.0 / _LOG2E
+        dkdv_l.dq_scale = 1.0 if ds_sm else (scale if _pair else 1.0 / _LOG2E)
+        # The C-init's addend on top of -lse/sm (see ds_sm / _prescale_lse).
+        dkdv_l.lse_bias = host_math.log(scale) / scale if ds_sm else 0.0
         # DELTA has no other producer, so the standalone odo pass runs; ragged wants it
         # packed by token, the layout its LSE has.
         odo_kw = dict(
@@ -6180,20 +6293,26 @@ def _get_bwd(
 _PLAN_CACHE: dict = {}
 
 
-def _dense_plan(B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic):
+def _dense_plan(B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic, causal=True, raw_q=False):
     """Every dispatch decision the dense backward makes, as one memoised lookup.
 
     The backward is timed per call and none of this can be overlapped -- it all sits in
     front of the first kernel, where the queue is empty -- so the routing itself is exposed
     wall on every shape. It is a pure function of these arguments and ends in launchers
     that are cached anyway, so the whole block is taken once per shape.
+
+    ``raw_q`` builds the body that scores from raw Q (``ds_sm``); the default is the bf16-prescaled Q
+    (see ``_prescale_q``) that every causal caller feeds it, ``flydsl_varlen_backward`` and the fused
+    Ulysses backward alike. Non-causal plans are always raw-Q.
     """
-    key = (B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic)
+    key = (B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic, causal, raw_q)
     plan = _PLAN_CACHE.get(key)
     if plan is not None:
         return plan
     if len(_PLAN_CACHE) >= 64:
         _PLAN_CACHE.clear()
+    if not causal:
+        return _dense_plan_noncausal(key, B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic)
     # W >= Skv-1 makes the window's lower bound vacuous -- the shape is full causal, so
     # normalize to -1 and take the faster full-causal path instead of the windowed q-loop
     # (which pins q_split=1 and cannot fuse). Bit-identical: no key is ever outside.
@@ -6255,6 +6374,8 @@ def _dense_plan(B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic)
         wsq_pair=wsq_pair,
         band_span=band_span,
         a16=a16,
+        band_lpt=bool(a16 and q_split == 1 and Hkv % _NUM_XCD == 0),
+        ds_sm=raw_q,
     )
     # The pipeline overlaps each chunk's dQ reduce with the next chunk's compute; it only pays
     # when the chunk's own compute dwarfs the dispatch it costs (see _DQ_PIPE_AREA_FLOOR).
@@ -6297,6 +6418,80 @@ def _dense_plan(B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic)
     return plan
 
 
+def _noncausal_unsupported(B, Sq, Skv, Hq, Hkv, D, window_left, sbhd, deterministic, q_split=None):
+    """Why the non-causal backward cannot take this shape, or None. It runs the a16 body only:
+    dQ accumulated in place by bf16 atomics, which is also why it is never bitwise reproducible."""
+    q_split = _A16_NC_Q_SPLIT if q_split is None else q_split
+    if B <= 0 or Sq <= 0 or Hq <= 0:
+        return "empty batch, sequence or heads"
+    if window_left >= 0:
+        return "a window is a causal-path feature"
+    if deterministic:
+        return "dQ is accumulated by atomics (no split-K reduce for full attention)"
+    if not sbhd:
+        return "dense SBHD only"
+    if D not in (64, 128):
+        return f"head dim {D}"
+    if Sq != Skv:
+        return "square only (Sq == Skv)"
+    if Skv % _A16_BLOCK_KV:
+        return f"Skv must be a multiple of {_A16_BLOCK_KV} (the body has no key-tail mask)"
+    if Sq % (_a16_block_q(D) * q_split):
+        return f"Sq must be a multiple of {_a16_block_q(D) * q_split}"
+    if (B * (Sq // 16) * Hq) % (_A16_BLOCK // 64 * (4 if D == 64 else 1)):
+        return "the dQ image does not tile the un-permute work-group"
+    return None
+
+
+def _dense_plan_noncausal(key, B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic):
+    """The causal plan's a16 branch with the causal-only choices taken out: full attention
+    gives every band the whole q axis (no diagonal, no masked walk) and q_split is
+    _A16_NC_Q_SPLIT. Same 14-tuple as _dense_plan."""
+    q_split = _A16_NC_Q_SPLIT
+    why = _noncausal_unsupported(B, Sq, Skv, Hq, Hkv, D, window_left, sbhd, deterministic, q_split)
+    assert why is None, f"flydsl non-causal backward: {why}"
+    _assert_fusable(Hq, D)
+    block_kv = _A16_BLOCK_KV
+    n_bands = Skv // block_kv
+    dkdv_l, odo_l = _get_bwd(
+        Hq,
+        Hkv,
+        D,
+        scale,
+        -1,
+        q_split,
+        block_kv,
+        batch_size=B,
+        sbhd=True,
+        square=True,
+        wsq_ilv=1,
+        wsq_ring=1,
+        wsq_pair=0,
+        band_span=0,
+        a16=True,
+        causal=False,
+        ds_sm=True,
+    )
+    plan = (
+        -1,
+        q_split,
+        block_kv,
+        n_bands,
+        True,
+        D == 64,
+        1,
+        1,
+        0,
+        0,
+        False,
+        dkdv_l,
+        odo_l,
+        _a16_bat_plan(D, B, Skv, block_kv, Hkv, q_split),
+    )
+    _PLAN_CACHE[key] = plan
+    return plan
+
+
 _LSET_TILE = 32
 _LSET_CACHE: dict = {}
 
@@ -6315,8 +6510,13 @@ def _prescale_q(q, sm_scale):
     return torch.mul(q, sm_scale * _LOG2E).reshape(-1)
 
 
-def _prescale_lse(lse_bhsq, stream):
+def _prescale_lse(lse_bhsq, stream, sm_scale=None, bias=0.0):
     """Fold -log2e into lse host-side so the kernel's exp2 argument is a bare fma.
+
+    ``sm_scale`` given (the raw-Q body, ``ds_sm``): -lse/sm + bias instead, the score GEMM's
+    C-init: with Q and K raw its accumulator is then S - lse/sm (+ bias), which the body scales by
+    sm*log2e into the exp2 argument (one multiply per score). bias is the body's own `lse_bias`:
+    ln(sm)/sm under ds_sm, which makes every P the body forms sm*P (see ds_sm), else 0.
 
     The uniform path hands over a [B,Sq,Hq] -> [B,Hq,Sq] view, so this pass is a transpose
     as well as a scale. torch fuses the two but reduces the strided axis with 4 B accesses
@@ -6325,22 +6525,24 @@ def _prescale_lse(lse_bhsq, stream):
     the plain ``mul`` -- which must still write a fresh contiguous buffer, since ``mul``
     would otherwise propagate the input's stride order to its output.
     """
+    mul = -_LOG2E if sm_scale is None else -1.0 / sm_scale
     src = lse_bhsq.float()
     if src.dim() == 3:
         B, Hq, Sq = src.shape
         if src.stride() == (Sq * Hq, 1, Hq) and Sq % _LSET_TILE == 0 and Hq % _LSET_TILE == 0:
             out = torch.empty(B, Hq, Sq, device=src.device, dtype=src.dtype)
-            key = (B, Sq, Hq)
+            key = (B, Sq, Hq, mul, bias)
             launcher = _LSET_CACHE.get(key)
             if launcher is None:
                 if len(_LSET_CACHE) >= 32:
                     _LSET_CACHE.clear()
-                launcher = build_flash_attn_bwd_lset_module(B=B, Sq=Sq, Hq=Hq, scale=-_LOG2E)
+                launcher = build_flash_attn_bwd_lset_module(B=B, Sq=Sq, Hq=Hq, scale=mul, bias=bias)
                 _LSET_CACHE[key] = launcher
             # permute back to the contiguous [B,Sq,Hq] storage this view is built on
             launcher(src.permute(0, 2, 1).reshape(-1), out.reshape(-1), stream)
             return out
-    return torch.mul(src, -_LOG2E, out=torch.empty(src.shape, device=src.device, dtype=src.dtype))
+    out = torch.mul(src, mul, out=torch.empty(src.shape, device=src.device, dtype=src.dtype))
+    return out.add_(bias) if bias else out
 
 
 # ============================================================================
@@ -6484,6 +6686,7 @@ def flydsl_varlen_backward(
     max_seqlen_q=None,
     max_seqlen_kv=None,
     deterministic=False,
+    causal=True,
 ):
     """Run the 16x16x32 flydsl bwd.
     THD (sbhd=False): q,dout,dq,out:[B*Sq,Hq,D]; k,v,dk,dv:[B*Skv,Hkv,D].
@@ -6501,10 +6704,18 @@ def flydsl_varlen_backward(
     Ragged / block-causal (cu_seqlens_q given, THD only): q/k/v/dq/dk/dv and lse_bhsq
     all packed; each segment [cu[i],cu[i+1]) is an independent document (per-segment
     bottom-right causal + cross-segment masking). Grid tiles by max_seqlen_q/kv. D in
-    {64,128}; no learned sink on this path."""
+    {64,128}; no learned sink on this path.
+
+    ``causal=False``: full attention, dense SBHD only (see _noncausal_unsupported); dQ is
+    accumulated by bf16 atomics in the main kernel, so it is not bitwise reproducible."""
     varlen = cu_seqlens_q is not None
+    assert causal or not varlen, "non-causal backward is dense SBHD only"
     st = torch.cuda.current_stream()
-    qf, kf, vf, dof = _prescale_q(q, scale), k.reshape(-1), v.reshape(-1), dout.reshape(-1)
+    # Non-causal: Q goes in raw and the body applies sm*log2e to the fp32 scores (ds_sm, see c_sl2e_v4).
+    # Causal keeps the bf16-prescaled Q (see _prescale_q), as the forward and the callers that pair it do.
+    raw_q = not causal
+    qf = q.reshape(-1) if raw_q else _prescale_q(q, scale)
+    kf, vf, dof = k.reshape(-1), v.reshape(-1), dout.reshape(-1)
     o16 = out.to(q.dtype).reshape(-1)
 
     if varlen:
@@ -6634,7 +6845,7 @@ def flydsl_varlen_backward(
         dkdv_l,
         odo_l,
         _plan,
-    ) = _dense_plan(B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic)
+    ) = _dense_plan(B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic, causal, raw_q)
     # identity delta = -rowsum(O.dO); the body centers dP by it (exact).
     delta = torch.empty(B, Hq, Sq, device=q.device, dtype=torch.float32)
     # The odo pass is what zeroes the image, so the image has to exist before it. Only the
@@ -6662,7 +6873,7 @@ def flydsl_varlen_backward(
     # Only the body reads the scaled lse, so the fold is queued AFTER the delta pass: the
     # launcher's remaining host time then runs in that pass's shadow rather than in front of
     # an idle queue, which a per-call-timed backward pays for in full.
-    lsef = _prescale_lse(lse_bhsq, st).reshape(-1)
+    lsef = _prescale_lse(lse_bhsq, st, scale if raw_q else None, dkdv_l.lse_bias).reshape(-1)
     cu_ph = _cu_placeholder(q.device)
     ws_dq, ws_carry = (
         (None, None)

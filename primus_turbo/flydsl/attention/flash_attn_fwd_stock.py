@@ -1192,6 +1192,11 @@ def build_flash_attn_dualwave_swp_module(
         gqa_merge=gqa_merge,
         sbhd=sbhd,
         has_sink=has_sink,
+        # Non-causal: aiter's order, raw Q to the score GEMM and sm*log2e on the fp32 scores; the
+        # backward (flash_attn_bwd_stock.py) recomputes P the same way. Causal keeps the bf16-prescaled
+        # Q: the fused consumers that compare with this path bit for bit (Ulysses mega-attention) and
+        # the all-gather-KV attention score with it.
+        raw_q_scores=not causal,
     )
     return build_dualwave_swp_launcher(traits)
 

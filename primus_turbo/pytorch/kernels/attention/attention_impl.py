@@ -52,6 +52,7 @@ from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_mla_impl im
 from primus_turbo.pytorch.kernels.attention.attention_flydsl_impl import (
     flash_attn_sbhd_flydsl_forward_impl,
     flash_attn_varlen_flydsl_forward_impl,
+    flydsl_noncausal_bwd_unsupported,
 )
 from primus_turbo.pytorch.kernels.attention.attention_hipkittens_impl import (
     flash_attn_sbhd_hipkittens_forward_impl,
@@ -111,8 +112,11 @@ def _flydsl_common_ok(
     dropout_p: float,
     bias: Optional[torch.Tensor],
     alibi_slopes: Optional[torch.Tensor],
+    allow_noncausal: bool = False,
 ) -> bool:
     """Shared FlyDSL eligibility gate (gfx950, causal, D in {64,128}, bf16, ...).
+
+    ``allow_noncausal``: the caller has already checked the non-causal shape (dense only).
 
     ``sink`` and the GQA group are checked separately, where Hq is known. The arch test is an
     equality: gfx1250 compares greater than gfx950 and has its own kernels, gated by
@@ -121,7 +125,7 @@ def _flydsl_common_ok(
     head_dim = q.shape[-1]
     return (
         get_device_compute_capability() == _GFX950
-        and bool(causal)
+        and (bool(causal) or allow_noncausal)
         and q.dtype == torch.bfloat16
         and head_dim in (64, 128)
         and int(window_size[1]) in (0, -1)
@@ -322,7 +326,20 @@ class DenseAttnFwdFlydslBackend(KernelBackend):
             return False
         if not _gqa_group_ok(q.shape[2], k.shape[2], q.shape[3]) or not _sink_ok(sink, q.shape[2]):
             return False
-        return _flydsl_common_ok(q, causal, window_size, softmax_scale, dropout_p, bias, alibi_slopes)
+        if not causal:
+            # Full attention: the forward takes any shape the causal one does, but the backward
+            # only the a16 body's, so gate on that one -- a forward must never be handed out
+            # without the backward its autograd node will ask for.
+            if int(window_size[0]) >= 0 or int(window_size[1]) >= 0:
+                return False
+            why = flydsl_noncausal_bwd_unsupported(
+                q.permute(1, 0, 2, 3), k.permute(1, 0, 2, 3), kwargs.get("deterministic", False)
+            )
+            if why is not None:
+                return False
+        return _flydsl_common_ok(
+            q, causal, window_size, softmax_scale, dropout_p, bias, alibi_slopes, allow_noncausal=True
+        )
 
     @staticmethod
     def execute(q, k, v, softmax_scale, causal, window_size, return_lse=True, **kwargs):
