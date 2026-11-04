@@ -272,6 +272,21 @@ def combine_v2_layout(num_nvl_bytes, hidden_bytes, num_topk):
     return layout, capacity
 
 
+@functools.lru_cache(maxsize=None)
+def combine_v2_split_layout(num_nvl_bytes, hidden_bytes, num_topk):
+    """``({region: offset}, capacity in rows)`` of the combine receive region of the copy-engine combine
+    (COMBINE_REDUCE_ONLY): the rows back to back, ``hidden_bytes`` apart, and the top-k weights in a region
+    of their own, ``num_topk`` floats apart. A source's rows for a peer, and their weights, are then one
+    run on both sides, which a flat copy moves -- the copy engines take flat device-to-device copies only
+    (a strided one becomes a kernel on the CUs, mi455x/deepep/sdma/RESULTS.md section 6.1)."""
+    half = _half_bytes(num_nvl_bytes)
+    regions = (("x", hidden_bytes), ("weights", num_topk * 4))
+    capacity = max(0, (half - 16 * len(regions)) // sum(b for _, b in regions))
+    layout, end = _regions(DATA_OFFSET + half, capacity, regions)
+    assert end <= DATA_OFFSET + 2 * half
+    return layout, capacity
+
+
 # ── Wave helpers ─────────────────────────────────────────────────────────────
 
 
@@ -1072,13 +1087,10 @@ def _wait_rows_or_done(flags, flag_idx, waits, epoch, rank, token, done, lane_r,
 
 
 # ``push_mode`` of the combine (mi455x/deepep/sdma): 0 the warps push the rows and their weights and
-# raise a flag a row (the default, main's behaviour); 1 they push only the weights and nothing reduces;
-# 2 nothing is pushed and every warp reduces, waiting for a flag a segment of rows instead of a flag a row.
-# 1 and 2 are the two launches of a combine whose rows the copy engines move, enqueued from the host:
-# the kernel cannot do both, since the copies are ordered after the weights launch and the counters are
-# written after the copies, which a reduce in the same launch would deadlock on.
+# raise a flag a row (the default, main's behaviour); 2 nothing is pushed, the copy engines have moved the
+# rows and the weights into combine_v2_split_layout's regions, and every warp reduces, waiting for a flag a
+# segment of rows instead of a flag a row
 COMBINE_PUSH_ROWS_AND_WEIGHTS = 0
-COMBINE_PUSH_WEIGHTS_ONLY = 1
 COMBINE_REDUCE_ONLY = 2
 
 
@@ -1115,11 +1127,20 @@ def _make_combine_v2(
     weights_offset = layout["x"] + hidden_bytes
     # the row and its weights, in whole 8-byte TDM elements
     push_bytes = _align(hidden_bytes + num_topk * 4, 8)
+    assert push_mode in (COMBINE_PUSH_ROWS_AND_WEIGHTS, COMBINE_REDUCE_ONLY)
     push_rows = push_mode == COMBINE_PUSH_ROWS_AND_WEIGHTS
-    push_weights = push_mode in (COMBINE_PUSH_ROWS_AND_WEIGHTS, COMBINE_PUSH_WEIGHTS_ONLY) and num_topk > 0
-    do_reduce = push_mode in (COMBINE_PUSH_ROWS_AND_WEIGHTS, COMBINE_REDUCE_ONLY)
+    do_reduce = True
     wait_sources = push_mode == COMBINE_REDUCE_ONLY
     assert not wait_sources or segment_rows > 0
+    # where the reduce finds a peer's row and weights: in the slots (the CU push), or in the split regions
+    # (the copy engines)
+    if wait_sources:
+        split, _ = combine_v2_split_layout(num_nvl_bytes, hidden_bytes, num_topk)
+        row_region, row_stride = split["x"], hidden_bytes
+        weight_region, weight_stride = split["weights"], num_topk * 4
+    else:
+        row_region, row_stride = layout["x"], slot_bytes
+        weight_region, weight_stride = weights_offset, slot_bytes
     # a reduce-only grid claims one token at a time: a claim waits for all its tokens' rows, so one late
     # row holds up the whole claim (the CU combine keeps its claim size; one token a claim takes the
     # reduce tail after the last push from 34 to 12 us at EP2 / 160 CUs, roofline branch)
@@ -1192,7 +1213,7 @@ def _make_combine_v2(
         # rows are grouped by source, so a warp sticks to one source: walking them in order would
         # have the whole GPU writing to one peer, over one link, at a time
         x_base = tensor_addr(X)
-        if fx.const_expr(push_rows or push_weights):
+        if fx.const_expr(push_rows):
             global_warp = block_id * fx.Int32(push_warps) + warp_id
             num_peers = num_ranks - 1
             warps_per_peer = grid_push_warps // num_peers
@@ -1306,24 +1327,6 @@ def _make_combine_v2(
                             rank * fx.Int32(warps_per_peer) + global_warp // fx.Int32(num_peers),
                             epoch,
                         )
-            else:
-                # the copy engines move the rows (COMBINE_PUSH_WEIGHTS_ONLY): a warp only stores the weights
-                # of its rows, into the same slots, and the host signals both once the copies are done
-                topk_weights_res = create_buffer_resource(TOPK_WEIGHTS, max_size=True)
-                while row < row_end:
-                    slot = row - row_begin + base
-                    weight = buffer_load(
-                        topk_weights_res,
-                        row * fx.Int32(num_topk)
-                        + arith.select(lane_id < fx.Int32(num_topk), lane_id, fx.Int32(0)),
-                        vec_width=1,
-                        dtype=fx.T.f32,
-                    )
-                    if lane_id < fx.Int32(num_topk):
-                        _st_sys(_addr(peer, weights_offset, slot, slot_bytes), lane_id, weight)
-                    row = row + fx.Int32(warps_per_peer)
-                # the kernel ends here: its stores must be out before the host's copies and signal follow
-                wait_mem_all()
 
         if fx.const_expr(do_reduce):
             # ---- reduce: each of our tokens over the ranks it went to, as soon as its rows are in;
@@ -1429,7 +1432,7 @@ def _make_combine_v2(
                                     arith.select(
                                         is_own,
                                         _addr(x_base, 0, slot, hidden_bytes),
-                                        _addr(local, layout["x"], slot, slot_bytes),
+                                        _addr(local, row_region, slot, row_stride),
                                     )
                                 ),
                                 num_records_bytes=arith.select(routed, fx.Int32(hidden_bytes), fx.Int32(0)),
@@ -1443,9 +1446,9 @@ def _make_combine_v2(
                                 arith.select(
                                     is_own,
                                     _addr(tensor_addr(TOPK_WEIGHTS), 0, slot, num_topk * 4),
-                                    _addr(local, weights_offset, slot, slot_bytes),
+                                    _addr(local, weight_region, slot, weight_stride),
                                 ),
-                                _addr(local, weights_offset, fx.Int32(0), slot_bytes),
+                                _addr(local, weight_region, fx.Int32(0), weight_stride),
                             )
                         )
                         is_routed.append(routed)

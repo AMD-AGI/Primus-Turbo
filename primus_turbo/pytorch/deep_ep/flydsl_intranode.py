@@ -24,6 +24,7 @@ and return tuples, so ``Buffer`` can route to either, and owns its own uncached 
 """
 
 import contextlib
+import ctypes
 import os
 from typing import NamedTuple, Optional
 
@@ -47,7 +48,6 @@ from primus_turbo.flydsl.deep_ep.intranode_v1_kernel import (
 from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
     COMBINE_FLAGS_BYTES,
     COMBINE_PUSH_ROWS_AND_WEIGHTS,
-    COMBINE_PUSH_WEIGHTS_ONLY,
     COMBINE_REDUCE_ONLY,
     COMBINE_SEGMENT_FLAGS_OFFSET,
     DATA_OFFSET,
@@ -59,6 +59,7 @@ from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
     combine_v2_grabs,
     combine_v2_layout,
     combine_v2_slot_bytes,
+    combine_v2_split_layout,
     dispatch_v2_layout,
     launch_barrier,
     launch_combine_v2,
@@ -995,45 +996,38 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         )
 
 
-# how the top-k weights of a copy-engine combine reach the peer: "cu" a kernel stores them (one
-# partial cache line a row), "copy" a second strided copy beside the rows (32 bytes a row)
-_V2_SDMA_WEIGHTS = os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_WEIGHTS", "cu")
-# the memcpy kind of the row copies: hipMemcpyDeviceToDeviceNoCU (1024) asks the runtime for the copy
-# engines even where it would pick a kernel; peer copies take them either way (mi455x/deepep/SDMA.md)
-_V2_SDMA_MEMCPY_KIND = int(os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_MEMCPY_KIND", "3"))
 # rows a copy-engine segment moves: a source's rows for a peer go in segments, each followed by its flag,
 # so the reduce overlaps the copies (a smaller segment overlaps more, but each costs host calls)
-_V2_SDMA_SEGMENT_ROWS = int(os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_SEGMENT_ROWS", "1024"))
-# what the reduce launch waits for behind hipStreamWaitValue32 (the command processor waits, no CU is
-# taken): "all" every source's last segment (no overlap; no CU taken while the copies run), "first" every
-# source's first segment, "none" nothing (the reduce's blocks spin on the segment flags meanwhile)
-_V2_SDMA_STREAM_WAIT = os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_STREAM_WAIT", "first")
+_V2_SDMA_SEGMENT_ROWS = int(os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_SEGMENT_ROWS", "4096"))
+_HIP_MEMCPY_HOST_TO_DEVICE = 1
+_HIP_MEMCPY_DEVICE_TO_DEVICE = 3
 
 
 class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
     """Prototype (mi455x/deepep/sdma): the combine's rows move by the copy engines instead of the CUs.
 
-    A rank's rows for one peer are contiguous on both sides -- in ``x`` they are the rows that peer
-    sent us (the receive order groups them by source), and in the peer's combine region they are one
-    run of slots -- so one strided copy a peer moves them, leaving the CUs to reduce only. The slot is
-    wider than a row (it ends with the top-k weights), hence the pitch; splitting the weights out of
-    the slot would make it a flat copy and is not done here.
+    A rank's rows for one peer, and their top-k weights, are one run on both sides -- in ``x`` they are
+    the rows that peer sent us (the receive order groups them by source), and in the peer's combine region
+    of ``combine_v2_split_layout`` (rows back to back, weights in a region of their own) they are one run of
+    rows -- so flat device-to-device copies move them, which the copy engines take (a strided copy, or
+    hipStreamWriteValue32 / hipStreamWaitValue32, run as kernels on the CUs in this runtime). Everything
+    the host queues is a flat copy: per segment of ``_V2_SDMA_SEGMENT_ROWS`` rows one for the rows, one for
+    the weights, then the segment's flag, a 4-byte copy of the combine's epoch from pinned host memory
+    into the peer's ``COMBINE_SEGMENT_FLAGS_OFFSET`` (in stream order after the segment's data). The only
+    kernel is the reduce (``COMBINE_REDUCE_ONLY``): it launches right away and waits per claim for its
+    token's segment flag, so it starts on the first segments while the copy engines move the next ones.
+    It claims one token at a time.
 
-    The combine then takes two launches: the weights (``COMBINE_PUSH_WEIGHTS_ONLY``), then the reduce
-    (``COMBINE_REDUCE_ONLY``), with the copies in between on streams of their own. One kernel could
-    not do both: the copies are ordered after the weights, and the reduce waits for counters that the
-    copies' sender writes last, which the same launch would deadlock on. A source's rows move in segments
-    of ``_V2_SDMA_SEGMENT_ROWS`` rows, each followed by its flag (``COMBINE_SEGMENT_FLAGS_OFFSET``), and
-    the reduce waits for a token's segment instead of a flag a row, so it starts on the first segments
-    while the copy engines move the next ones. The reduce claims one token at a time.
-
-    The host needs the rank prefix matrix to size the copies; it is read back once per dispatch, a
-    copy the following combines reuse.
+    The host needs the rank prefix matrix to size the copies; it is read back once per dispatch, a copy the
+    following combines reuse.
     """
 
     # the host copies of the rank prefix matrices of the handles in use, keyed by the matrix tensor (a
     # reference is kept, so its id is not reused while cached); a training step has one per MoE layer
     _PREFIX_CACHE_SIZE = 256
+    # pinned host slots holding each combine's epoch, the source of its flag copies; one a combine, reused
+    # this many combines later, long after its copies ran
+    _EPOCH_RING = 4096
 
     def _init_state(self) -> None:
         super()._init_state()
@@ -1043,6 +1037,8 @@ class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
         self.push_ready = torch.cuda.Event()
         self.prefix_cache = {}
         self.combine_grab_tokens = 1
+        self.epoch_ring = torch.zeros(self._EPOCH_RING, dtype=torch.int32, pin_memory=True)
+        self.epoch_ring_next = 0
 
     def _launch_dispatch(self, args: _DispatchArgs, launch_stream: torch.cuda.Stream) -> None:
         super()._launch_dispatch(args, launch_stream)
@@ -1075,30 +1071,16 @@ class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
         return entry[3]
 
     def _launch_combine(self, args: _CombineArgs, launch_stream: torch.cuda.Stream) -> None:
+        split, capacity = combine_v2_split_layout(self.num_nvl_bytes, args.hidden_bytes, args.num_topk)
+        _check(
+            args.num_recv_tokens * self.num_ranks <= capacity,
+            f"V2 combine may receive {args.num_recv_tokens * self.num_ranks} rows > the heap's {capacity}",
+        )
         grab_base = self._combine_prologue(args, launch_stream)
-        weights_by_cu = _V2_SDMA_WEIGHTS == "cu" and args.topk_weights is not None and args.num_topk > 0
-        if weights_by_cu:
-            self._launch_combine_kernel(args, launch_stream, COMBINE_PUSH_WEIGHTS_ONLY, grab_base)
-        # the copies follow the barrier and the weights, both on the launch stream
-        self.push_ready.record(launch_stream)
         segment_rows = _V2_SDMA_SEGMENT_ROWS
-        self._push_by_copy_engine(args, weights_by_cu, segment_rows)
-        if _V2_SDMA_STREAM_WAIT in ("all", "first"):
-            # the command processor holds the reduce until each source's first (or last) segment is in;
-            # a source that sends us nothing raises no flag
-            prefix = self._host_prefix(args.rank_prefix_matrix)
-            for source in range(self.num_ranks):
-                if source == self.rank:
-                    continue
-                rows = prefix[self.rank][source] - (prefix[self.rank - 1][source] if self.rank > 0 else 0)
-                if rows == 0:
-                    continue
-                segment = (rows - 1) // segment_rows if _V2_SDMA_STREAM_WAIT == "all" else 0
-                self.hip.hipStreamWaitValue32(
-                    launch_stream.cuda_stream,
-                    self._segment_flag(self.rank, source, segment),
-                    self.combine_epoch,
-                )
+        # the copies follow the barrier on the launch stream
+        self.push_ready.record(launch_stream)
+        self._push_by_copy_engine(args, split, segment_rows)
         self._launch_combine_kernel(args, launch_stream, COMBINE_REDUCE_ONLY, grab_base, segment_rows)
         for peer in range(self.num_ranks):
             if peer != self.rank:
@@ -1109,14 +1091,17 @@ class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
         index = source * MAX_COMBINE_SEGMENTS + segment
         return self.symm.buffer_ptrs[owner] + COMBINE_SEGMENT_FLAGS_OFFSET + 4 * index
 
-    def _push_by_copy_engine(self, args: _CombineArgs, weights_by_cu: bool, segment_rows: int) -> None:
-        """A peer's rows in segments of ``segment_rows``: per segment one strided copy (plus one for the
-        weights when the CUs do not store them), then the flag that tells the peer it has landed."""
+    def _push_by_copy_engine(self, args: _CombineArgs, split: dict, segment_rows: int) -> None:
+        """A peer's rows in segments of ``segment_rows``: per segment a flat copy of the rows and one of their
+        weights into the peer's split regions, then the segment's flag, all on the peer's copy stream."""
         num_ranks, rank = self.num_ranks, self.rank
-        layout, _ = combine_v2_layout(self.num_nvl_bytes, args.hidden_bytes, args.num_topk)
-        slot_bytes = combine_v2_slot_bytes(args.hidden_bytes, args.num_topk)
         weights_bytes = args.num_topk * 4
         prefix = self._host_prefix(args.rank_prefix_matrix)
+        # this combine's epoch in pinned memory, the source of every flag copy it queues
+        slot = self.epoch_ring_next
+        self.epoch_ring_next = (slot + 1) % self._EPOCH_RING
+        epoch_src = self.epoch_ring.data_ptr() + 4 * slot
+        ctypes.c_int32.from_address(epoch_src).value = self.combine_epoch
 
         def received_before(source: int) -> int:
             """Rows of ``x`` before the ones ``source`` sent us."""
@@ -1140,32 +1125,30 @@ class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
                 rows <= MAX_COMBINE_SEGMENTS * segment_rows,
                 f"{rows} rows for one peer need more than {MAX_COMBINE_SEGMENTS} segments of {segment_rows}",
             )
+            peer_base = self.symm.buffer_ptrs[peer]
             for first in range(0, rows, segment_rows):
                 count = min(segment_rows, rows - first)
-                slot = slot_begin + first
-                self.hip.hipMemcpy2DAsync(
-                    self.symm.buffer_ptrs[peer] + layout["x"] + slot * slot_bytes,
-                    slot_bytes,
+                self.hip.hipMemcpyAsync(
+                    peer_base + split["x"] + (slot_begin + first) * args.hidden_bytes,
                     args.x.data_ptr() + (row_begin + first) * args.hidden_bytes,
-                    args.hidden_bytes,
-                    args.hidden_bytes,
-                    count,
-                    _V2_SDMA_MEMCPY_KIND,
+                    count * args.hidden_bytes,
+                    _HIP_MEMCPY_DEVICE_TO_DEVICE,
                     raw,
                 )
-                if not weights_by_cu and weights_bytes > 0:
-                    self.hip.hipMemcpy2DAsync(
-                        self.symm.buffer_ptrs[peer] + layout["x"] + args.hidden_bytes + slot * slot_bytes,
-                        slot_bytes,
+                if weights_bytes > 0 and args.topk_weights is not None:
+                    self.hip.hipMemcpyAsync(
+                        peer_base + split["weights"] + (slot_begin + first) * weights_bytes,
                         args.topk_weights.data_ptr() + (row_begin + first) * weights_bytes,
-                        weights_bytes,
-                        weights_bytes,
-                        count,
-                        _V2_SDMA_MEMCPY_KIND,
+                        count * weights_bytes,
+                        _HIP_MEMCPY_DEVICE_TO_DEVICE,
                         raw,
                     )
-                # in stream order after the segment's copies: the peer's reduce waits for it
-                self.hip.hipStreamWriteValue32(
-                    raw, self._segment_flag(peer, rank, first // segment_rows), self.combine_epoch
+                # in stream order after the segment's data: the peer's reduce waits for it
+                self.hip.hipMemcpyAsync(
+                    self._segment_flag(peer, rank, first // segment_rows),
+                    epoch_src,
+                    4,
+                    _HIP_MEMCPY_HOST_TO_DEVICE,
+                    raw,
                 )
             self.copy_done[peer].record(stream)
