@@ -8,16 +8,18 @@
 
 Training overlaps GEMMs with collectives (FSDP / ZeRO parameter all-gathers, gradient
 reduce-scatters), and a collective holds CUs while it runs. This times
-``gemm_mxfp4_flydsl_kernel`` per call for two launch shapes:
+``gemm_mxfp4_flydsl_kernel`` per call for three launch shapes:
 
 * ``default``: what the GEMM picks by default (one tile per workgroup);
+* ``contention``: ``allow_narrow_n_tile=False``, the contention-aware launch
+  (``Float4QuantConfig.use_contention_aware_launch``): also no 192-wide N tile;
 * ``legacy``: ``max_tiles_per_wg=4``, the launch before the one-tile default (multi-tile
   persistent workgroups, chosen on an idle GPU),
 
 each alone and with an all-gather looping on a side stream of every rank for the whole timed
 region, over the dense GEMMs of ``DenseModelConfigs`` and the expert GEMMs of
 ``MoEModelConfigs`` (run as dense GEMMs), each in its forward, dgrad and wgrad orientation.
-It also checks the two launch shapes give the same bits: the per-tile math is the same, only
+It also checks the launch shapes give the same bits: the per-tile math is the same, only
 the tile-to-workgroup mapping differs.
 
 Run on one node; the all-gather's CTA count is RCCL's channel count::
@@ -63,6 +65,7 @@ from primus_turbo.pytorch.ops.quantization import quantize_fp4
 
 ARMS = {
     "default": {},
+    "contention": {"allow_narrow_n_tile": False},
     "legacy": {"max_tiles_per_wg": G._MXFP4_TPW_MAX},
 }
 
@@ -320,7 +323,8 @@ def bench_shape(M, N, K, args, side):
     fns, outs = {}, {}
     for arm, kw in ARMS.items():
         if args.scales == "prepacked":
-            a_sp, b_sp = G.preshuffle_mxfp4_scales(a_s, b_s, M, N, K)
+            narrow = kw.get("allow_narrow_n_tile", True)
+            a_sp, b_sp = G.preshuffle_mxfp4_scales(a_s, b_s, M, N, K, allow_narrow_n_tile=narrow)
             fns[arm] = lambda kw=kw, a_sp=a_sp, b_sp=b_sp: G.gemm_mxfp4_flydsl_kernel(
                 a, a_sp, b, b_sp, scales_prepacked=True, k=K, **kw
             )
@@ -409,17 +413,21 @@ def main():
         row = {"set": set_name, "case": case, "pass": p, "M": M, "N": N, "K": K, "bit_identical": identical}
         for (arm, mode), us in med.items():
             row[f"{arm}_{mode}_us"] = round(us, 2)
-        for mode in ("alone", "contended"):
-            d, lg = med[("default", mode)], med[("legacy", mode)]
-            row[f"default_vs_legacy_{mode}_pct"] = round(100.0 * (d / lg - 1.0), 2) if lg == lg else ""
+        for arm in ("default", "contention"):
+            for mode in ("alone", "contended"):
+                d, lg = med[(arm, mode)], med[("legacy", mode)]
+                row[f"{arm}_vs_legacy_{mode}_pct"] = round(100.0 * (d / lg - 1.0), 2) if lg == lg else ""
         row["contend"] = contend
         rows.append(row)
         if rank == 0:
             print(
-                f"{set_name:10s} {case:40s} {p:5s} {M:6d}x{N:6d}x{K:6d} "
-                f"alone {row['default_vs_legacy_alone_pct']:+.2f}% "
-                + (f"contended {row['default_vs_legacy_contended_pct']:+.2f}% " if side else "")
-                + ("bit-identical" if identical else "DIFFERS"),
+                f"{set_name:10s} {case:40s} {p:5s} {M:6d}x{N:6d}x{K:6d} vs legacy: "
+                + " ".join(
+                    f"{arm} alone {row[f'{arm}_vs_legacy_alone_pct']:+.2f}%"
+                    + (f" contended {row[f'{arm}_vs_legacy_contended_pct']:+.2f}%" if side else "")
+                    for arm in ("default", "contention")
+                )
+                + (" bit-identical" if identical else " DIFFERS"),
                 flush=True,
             )
 
@@ -428,15 +436,16 @@ def main():
             sel = [r for r in rows if r["set"] == set_name]
             if not sel:
                 continue
-            for mode in ("alone", "contended") if side else ("alone",):
-                d = sum(r[f"default_{mode}_us"] for r in sel)
-                lg = sum(r[f"legacy_{mode}_us"] for r in sel)
-                worst = max(r[f"default_vs_legacy_{mode}_pct"] for r in sel)
-                print(
-                    f"[{set_name} {mode}] sum default {d / 1e3:.2f} ms vs legacy {lg / 1e3:.2f} ms "
-                    f"({100.0 * (d / lg - 1.0):+.2f}%), worst shape {worst:+.2f}%, "
-                    f"{sum(not r['bit_identical'] for r in sel)} differ in bits"
-                )
+            for arm in ("default", "contention"):
+                for mode in ("alone", "contended") if side else ("alone",):
+                    d = sum(r[f"{arm}_{mode}_us"] for r in sel)
+                    lg = sum(r[f"legacy_{mode}_us"] for r in sel)
+                    worst = max(r[f"{arm}_vs_legacy_{mode}_pct"] for r in sel)
+                    print(
+                        f"[{set_name} {mode}] sum {arm} {d / 1e3:.2f} ms vs legacy {lg / 1e3:.2f} ms "
+                        f"({100.0 * (d / lg - 1.0):+.2f}%), worst shape {worst:+.2f}%"
+                    )
+            print(f"[{set_name}] {sum(not r['bit_identical'] for r in sel)} differ in bits")
         if args.output and rows:
             with open(args.output, "w", newline="") as f:
                 w = csv.DictWriter(f, fieldnames=list(rows[0]))
