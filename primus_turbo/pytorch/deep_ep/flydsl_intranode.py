@@ -991,6 +991,9 @@ _V2_SDMA_WEIGHTS = os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_WEIGHTS", "cu")
 # the memcpy kind of the row copies: hipMemcpyDeviceToDeviceNoCU (1024) asks the runtime for the copy
 # engines even where it would pick a kernel; peer copies take them either way (mi455x/deepep/SDMA.md)
 _V2_SDMA_MEMCPY_KIND = int(os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_MEMCPY_KIND", "3"))
+# 1: the reduce launch waits behind hipStreamWaitValue32 on every source's counter, so it takes no CU
+# while the copies run; 0: it launches at once and its blocks spin on the counters (the first prototype)
+_V2_SDMA_STREAM_WAIT = os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_STREAM_WAIT", "1") == "1"
 
 
 class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
@@ -1014,21 +1017,47 @@ class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
     copy the following combines reuse.
     """
 
+    # the host copies of the rank prefix matrices of the handles in use, keyed by the matrix tensor (a
+    # reference is kept, so its id is not reused while cached); a training step has one per MoE layer
+    _PREFIX_CACHE_SIZE = 256
+
     def _init_state(self) -> None:
         super()._init_state()
         self.hip = get_hip_runtime_lib()
         self.copy_streams = [torch.cuda.Stream() for _ in range(self.num_ranks)]
         self.copy_done = [torch.cuda.Event() for _ in range(self.num_ranks)]
         self.push_ready = torch.cuda.Event()
-        # the dispatch's rank prefix matrix on the host, for the combine's copy sizes
-        self.prefix_host = torch.empty((self.num_ranks, self.num_ranks), dtype=torch.int32, pin_memory=True)
-        self.prefix_ready = torch.cuda.Event()
+        self.prefix_cache = {}
 
     def _launch_dispatch(self, args: _DispatchArgs, launch_stream: torch.cuda.Stream) -> None:
         super()._launch_dispatch(args, launch_stream)
+        matrix = args.rank_prefix_matrix
+        entry = self.prefix_cache.get(id(matrix))
+        if entry is not None and entry[0] is matrix:
+            # a cached dispatch reuses its handle's matrix: the host copy is already there
+            return
+        if len(self.prefix_cache) >= self._PREFIX_CACHE_SIZE:
+            self.prefix_cache.pop(next(iter(self.prefix_cache)))
+        host = torch.empty(matrix.shape, dtype=torch.int32, pin_memory=True)
         with torch.cuda.stream(launch_stream):
-            self.prefix_host.copy_(args.rank_prefix_matrix, non_blocking=True)
-        self.prefix_ready.record(launch_stream)
+            host.copy_(matrix, non_blocking=True)
+        ready = torch.cuda.Event()
+        ready.record(launch_stream)
+        self.prefix_cache[id(matrix)] = [matrix, host, ready, None]
+
+    def _host_prefix(self, matrix: torch.Tensor) -> list:
+        """The rank prefix matrix of ``matrix``'s handle as host lists, read back by its dispatch; waits
+        only the first time, for a copy that the experts between dispatch and combine have long hidden."""
+        entry = self.prefix_cache.get(id(matrix))
+        if entry is None or entry[0] is not matrix:
+            # a combine whose dispatch did not run on this runtime: read it now
+            entry = [matrix, matrix.cpu(), None, None]
+            self.prefix_cache[id(matrix)] = entry
+        if entry[3] is None:
+            if entry[2] is not None:
+                entry[2].synchronize()
+            entry[3] = entry[1].tolist()
+        return entry[3]
 
     def _launch_combine(self, args: _CombineArgs, launch_stream: torch.cuda.Stream) -> None:
         grab_base = self._combine_prologue(args, launch_stream)
@@ -1038,6 +1067,16 @@ class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
         # the copies follow the barrier and the weights, both on the launch stream
         self.push_ready.record(launch_stream)
         self._push_by_copy_engine(args, weights_by_cu)
+        if _V2_SDMA_STREAM_WAIT:
+            # the command processor holds the reduce until every source's batch is in, so its blocks
+            # take no CU while the copies run (the kernel still checks each counter once)
+            for source in range(self.num_ranks):
+                if source != self.rank:
+                    self.hip.hipStreamWaitValue32(
+                        launch_stream.cuda_stream,
+                        self.symm.buffer_ptrs[self.rank] + COMBINE_SOURCE_DONE_OFFSET + 4 * source,
+                        self.combine_epoch,
+                    )
         self._launch_combine_kernel(args, launch_stream, COMBINE_REDUCE_ONLY, grab_base)
         for peer in range(self.num_ranks):
             if peer != self.rank:
@@ -1050,8 +1089,7 @@ class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
         layout, _ = combine_v2_layout(self.num_nvl_bytes, args.hidden_bytes, args.num_topk)
         slot_bytes = combine_v2_slot_bytes(args.hidden_bytes, args.num_topk)
         weights_bytes = args.num_topk * 4
-        self.prefix_ready.synchronize()
-        prefix = self.prefix_host.tolist()
+        prefix = self._host_prefix(args.rank_prefix_matrix)
 
         def received_before(source: int) -> int:
             """Rows of ``x`` before the ones ``source`` sent us."""

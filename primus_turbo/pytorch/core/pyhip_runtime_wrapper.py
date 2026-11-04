@@ -18,6 +18,13 @@ hipMemcpyKind_t = ctypes.c_int
 buffer_type = ctypes.c_void_p
 
 
+class hipStreamWaitValueEnum:
+    hipStreamWaitValueGte = 0x0
+    hipStreamWaitValueEq = 0x1
+    hipStreamWaitValueAnd = 0x2
+    hipStreamWaitValueNor = 0x3
+
+
 class hipMemcpyKindEnum:
     hipMemcpyHostToHost = 0
     hipMemcpyHostToDevice = 1
@@ -98,6 +105,13 @@ class HIPRuntimeLibrary:
             "hipStreamWriteValue32",
             hipError_t,
             [hipStream_t, buffer_type, ctypes.c_uint32, ctypes.c_uint],
+        ),
+        # hipError_t hipStreamWaitValue32(
+        #   hipStream_t stream, void* ptr, uint32_t value, unsigned int flags, uint32_t mask)
+        Function(
+            "hipStreamWaitValue32",
+            hipError_t,
+            [hipStream_t, buffer_type, ctypes.c_uint32, ctypes.c_uint, ctypes.c_uint32],
         ),
         # hipError_t hipIpcGetMemHandle(hipIpcMemHandle_t* handle, void* dev_ptr)
         Function(
@@ -219,6 +233,20 @@ class HIPRuntimeLibrary:
         needs no kernel launch."""
         self.HIP_CHECK(
             self._funcs["hipStreamWriteValue32"](_as_void_p(stream), _as_void_p(ptr), value, flags)
+        )
+
+    def hipStreamWaitValue32(
+        self,
+        stream: int | hipStream_t | None,
+        ptr: int | buffer_type,
+        value: int,
+        flags: int = hipStreamWaitValueEnum.hipStreamWaitValueEq,
+        mask: int = 0xFFFFFFFF,
+    ) -> None:
+        """Hold the stream's later work until ``*ptr`` (masked) satisfies ``flags`` against ``value``:
+        the command processor waits, not a kernel, so no CU is taken while it does."""
+        self.HIP_CHECK(
+            self._funcs["hipStreamWaitValue32"](_as_void_p(stream), _as_void_p(ptr), value, flags, mask)
         )
 
     def hipIpcGetMemHandle(self, ptr: int | buffer_type) -> hipIpcMemHandle_t:
