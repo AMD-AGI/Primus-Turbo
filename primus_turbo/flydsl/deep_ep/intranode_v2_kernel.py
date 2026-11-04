@@ -117,13 +117,16 @@ COMBINE_FLAGS_BYTES = 4 << 20
 # combine flags: the epoch of the combine in which that warp's rows have all landed
 COMBINE_DONE_BYTES = 8 * 32768 * 4
 COMBINE_DONE_OFFSET = COMBINE_FLAGS_OFFSET + COMBINE_FLAGS_BYTES - COMBINE_DONE_BYTES
-# int32 [source rank]: the epoch of the combine whose rows that source has finished writing here, for a
-# push by the copy engines (COMBINE_PUSH_SDMA), where one signal stands for a source's whole batch
-COMBINE_SOURCE_DONE_OFFSET = 192 * 1024
+# int32 [source rank][segment]: the epoch of the combine whose segment of rows that source has finished
+# writing here, for a push by the copy engines (COMBINE_REDUCE_ONLY): a source's rows for us land in
+# segments of segment_rows rows, each followed by its flag, so the reduce can start on the first segments
+# while the copy engines move the next ones
+COMBINE_SEGMENT_FLAGS_OFFSET = 192 * 1024
+MAX_COMBINE_SEGMENTS = 64
 DATA_OFFSET = COMBINE_FLAGS_OFFSET + COMBINE_FLAGS_BYTES
 assert RECV_CHANNEL_OFFSET_OFFSET + 8 * MAX_CHANNELS * 4 <= TAILS_OFFSET
-assert TAILS_OFFSET + 8 * MAX_CHANNELS * 4 <= COMBINE_SOURCE_DONE_OFFSET
-assert COMBINE_SOURCE_DONE_OFFSET + 8 * 4 <= COMBINE_FLAGS_OFFSET
+assert TAILS_OFFSET + 8 * MAX_CHANNELS * 4 <= COMBINE_SEGMENT_FLAGS_OFFSET
+assert COMBINE_SEGMENT_FLAGS_OFFSET + 8 * MAX_COMBINE_SEGMENTS * 4 <= COMBINE_FLAGS_OFFSET
 
 # a warp loads at most this much of a row before storing it, which bounds the VGPRs of a copy
 FANOUT_PIECE_BYTES = 8 * 1024
@@ -999,12 +1002,12 @@ def _tdm_push_again(pushed, row, start, *push_args):
 
 
 @ASTRewriter.transform
-def _grab_tokens(counter, lds, lds_slot, base):
-    """First of the warp's next ``REDUCE_GRAB_TOKENS`` tokens from the reduce queue."""
+def _grab_tokens(counter, lds, lds_slot, base, grab_tokens: int = REDUCE_GRAB_TOKENS):
+    """First of the warp's next ``grab_tokens`` tokens from the reduce queue."""
     lane_id = fx.thread_idx.x % fx.Int32(WARP_SIZE)
     if lane_id == fx.Int32(0):
         st_lds(lds, lds_slot, atomic_add(counter, fx.Int32(0), fx.Int32(1)))
-    return (_readfirstlane_i32(ld_lds(lds, lds_slot)) - base) * fx.Int32(REDUCE_GRAB_TOKENS)
+    return (_readfirstlane_i32(ld_lds(lds, lds_slot)) - base) * fx.Int32(grab_tokens)
 
 
 @ASTRewriter.transform
@@ -1070,35 +1073,13 @@ def _wait_rows_or_done(flags, flag_idx, waits, epoch, rank, token, done, lane_r,
 
 # ``push_mode`` of the combine (mi455x/deepep/sdma): 0 the warps push the rows and their weights and
 # raise a flag a row (the default, main's behaviour); 1 they push only the weights and nothing reduces;
-# 2 nothing is pushed and every warp reduces, waiting for one counter a source instead of a flag a row.
+# 2 nothing is pushed and every warp reduces, waiting for a flag a segment of rows instead of a flag a row.
 # 1 and 2 are the two launches of a combine whose rows the copy engines move, enqueued from the host:
 # the kernel cannot do both, since the copies are ordered after the weights launch and the counters are
 # written after the copies, which a reduce in the same launch would deadlock on.
 COMBINE_PUSH_ROWS_AND_WEIGHTS = 0
 COMBINE_PUSH_WEIGHTS_ONLY = 1
 COMBINE_REDUCE_ONLY = 2
-
-
-@ASTRewriter.transform
-def _wait_sources(done, num_ranks: int, rank, epoch):
-    """Spin until every source rank's counter reads ``epoch`` (COMBINE_REDUCE_ONLY); thread ``s`` waits
-    for source ``s``, so the caller must put a block barrier after it."""
-    thread_id = fx.thread_idx.x
-    if (thread_id < fx.Int32(num_ranks)) & (thread_id != rank):
-        spin_start = read_clock()
-        value = _ld_sys(done, thread_id)
-        while value != epoch:
-            if timed_out(spin_start):
-                fx.printf(
-                    "[DeepEP FlyDSL V2 combine] source timeout: rank={} source={} done={} epoch={}\n",
-                    rank,
-                    thread_id,
-                    value,
-                    epoch,
-                )
-                timeout_hit()
-                spin_start = read_clock()
-            value = _ld_sys(done, thread_id)
 
 
 def combine_v2_push_warps(num_channels):
@@ -1108,10 +1089,10 @@ def combine_v2_push_warps(num_channels):
     return NUM_WARPS * 11 // 16 if num_channels >= 96 else NUM_WARPS
 
 
-def combine_v2_grabs(num_recv_tokens, num_channels):
+def combine_v2_grabs(num_recv_tokens, num_channels, grab_tokens=REDUCE_GRAB_TOKENS):
     """How far one combine advances the reduce queue counter: every claim of tokens, plus the one
     claim per warp that finds the queue empty."""
-    return (num_recv_tokens + REDUCE_GRAB_TOKENS - 1) // REDUCE_GRAB_TOKENS + num_channels * NUM_WARPS
+    return (num_recv_tokens + grab_tokens - 1) // grab_tokens + num_channels * NUM_WARPS
 
 
 def _make_combine_v2(
@@ -1124,6 +1105,7 @@ def _make_combine_v2(
     has_bias_1,
     num_nvl_bytes,
     push_mode=COMBINE_PUSH_ROWS_AND_WEIGHTS,
+    segment_rows=0,
 ):
     assert num_ranks <= WARP_SIZE and num_topk <= WARP_SIZE
     hidden_bytes = hidden * elem_bytes
@@ -1137,12 +1119,17 @@ def _make_combine_v2(
     push_weights = push_mode in (COMBINE_PUSH_ROWS_AND_WEIGHTS, COMBINE_PUSH_WEIGHTS_ONLY) and num_topk > 0
     do_reduce = push_mode in (COMBINE_PUSH_ROWS_AND_WEIGHTS, COMBINE_REDUCE_ONLY)
     wait_sources = push_mode == COMBINE_REDUCE_ONLY
+    assert not wait_sources or segment_rows > 0
+    # a reduce-only grid claims one token at a time: a claim waits for all its tokens' rows, so one late
+    # row holds up the whole claim (the CU combine keeps its claim size; one token a claim takes the
+    # reduce tail after the last push from 34 to 12 us at EP2 / 160 CUs, roofline branch)
+    grab_tokens = 1 if wait_sources else REDUCE_GRAB_TOKENS
     push_warps = combine_v2_push_warps(num_channels)
     if USE_TDM and push_rows:
         # each pusher holds a whole slot in LDS: the weights go with the row's store
         push_warps = min(push_warps, (MAX_LDS_BYTES - NUM_WARPS * 4) // slot_bytes)
     grid_push_warps = num_channels * push_warps
-    assert grid_push_warps >= num_ranks and REDUCE_GRAB_TOKENS * num_ranks <= WARP_SIZE
+    assert grid_push_warps >= num_ranks and grab_tokens * num_ranks <= WARP_SIZE
     push_done = push_rows and (
         grid_push_warps * 4 * 8 <= COMBINE_DONE_BYTES
         and combine_v2_layout(num_nvl_bytes, hidden_bytes, num_topk)[1] * 4
@@ -1338,10 +1325,6 @@ def _make_combine_v2(
                 # the kernel ends here: its stores must be out before the host's copies and signal follow
                 wait_mem_all()
 
-        if fx.const_expr(wait_sources):
-            # every row of a source landed before its counter went up: no flag to wait for below
-            _wait_sources(local + fx.Int64(COMBINE_SOURCE_DONE_OFFSET), num_ranks, rank, epoch)
-            fx.gpu.barrier()
         if fx.const_expr(do_reduce):
             # ---- reduce: each of our tokens over the ranks it went to, as soon as its rows are in;
             # warps claim tokens in order from a queue, the pushers once they are done ----
@@ -1375,11 +1358,11 @@ def _make_combine_v2(
             in_dtype = X.element_type
             f32_vec = fx.T.vec(vec_elems, fx.T.f32)
             in_vec = fx.T.vec(vec_elems, in_dtype.ir_type)
-            first = _grab_tokens(counter, lds, lds_slot, grab_base)
+            first = _grab_tokens(counter, lds, lds_slot, grab_base, grab_tokens)
             while first < num_recv_tokens:
                 token_end = arith.select(
-                    first + fx.Int32(REDUCE_GRAB_TOKENS) < num_recv_tokens,
-                    first + fx.Int32(REDUCE_GRAB_TOKENS),
+                    first + fx.Int32(grab_tokens) < num_recv_tokens,
+                    first + fx.Int32(grab_tokens),
                     num_recv_tokens,
                 )
                 # the claim's send_head entries in one load, and its rows' flags in one wait
@@ -1390,7 +1373,20 @@ def _make_combine_v2(
                 index = arith.select(in_claim, index, fx.Int32(-1))
                 waits = (lane_r != rank) & (index >= fx.Int32(0))
                 if fx.const_expr(wait_sources):
-                    pass
+                    # the copy engines raise one flag a segment of segment_rows rows of a source; a row's
+                    # index in our stream to that source is its index in the source's run of rows
+                    _wait_rows(
+                        local + fx.Int64(COMBINE_SEGMENT_FLAGS_OFFSET),
+                        arith.select(
+                            waits,
+                            lane_r * fx.Int32(MAX_COMBINE_SEGMENTS) + index // fx.Int32(segment_rows),
+                            fx.Int32(0),
+                        ),
+                        waits,
+                        epoch,
+                        rank,
+                        first,
+                    )
                 elif fx.const_expr(push_done):
                     # source lane_r's warp index % warps_per_peer pushed the row
                     _wait_rows_or_done(
@@ -1505,7 +1501,7 @@ def _make_combine_v2(
                             recv_topk_weights_res = create_buffer_resource(RECV_TOPK_WEIGHTS, max_size=True)
                             buffer_store(weight, recv_topk_weights_res, token * fx.Int32(num_topk) + lane_id)
                     token = token + fx.Int32(1)
-                first = _grab_tokens(counter, lds, lds_slot, grab_base)
+                first = _grab_tokens(counter, lds, lds_slot, grab_base, grab_tokens)
 
     return combine_v2_kernel, smem_bytes
 
@@ -1536,6 +1532,7 @@ def launch_combine_v2(
     has_bias_1: fx.Constexpr[bool],
     num_nvl_bytes: fx.Constexpr[int],
     push_mode: fx.Constexpr[int],
+    segment_rows: fx.Constexpr[int],
     stream: fx.Stream,
 ):
     kernel, smem_bytes = _make_combine_v2(
@@ -1548,6 +1545,7 @@ def launch_combine_v2(
         has_bias_1,
         num_nvl_bytes,
         push_mode,
+        segment_rows,
     )
     kernel(
         recv_x,
