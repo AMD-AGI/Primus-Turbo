@@ -4,8 +4,10 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Launch shape of the FlyDSL MXFP4 dense GEMM: one tile per workgroup by default, the persistent
-walk on request.
+"""Launch shape of the FlyDSL MXFP4 dense GEMM: one tile per workgroup by default (the persistent
+walk on request), and the N tile as before -- 192 where it fills the last dispatch round of an
+idle GPU -- unless the caller asks for the contention-aware launch (``allow_narrow_n_tile=False``,
+``Float4QuantConfig.use_contention_aware_launch``), which keeps the 256-wide tile everywhere.
 
 The policy tests need FlyDSL but no GPU (the CU count is pinned). The GEMM tests need gfx950:
 every launch shape must give the same bits, with canonical and with prepacked scales.
@@ -18,13 +20,17 @@ pytest.importorskip("flydsl")
 
 from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel as G  # noqa: E402
 from primus_turbo.pytorch.core.low_precision import (  # noqa: E402
+    Float4QuantConfig,
     ScalingGranularity,
     ScalingRecipe,
 )
+from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl as I  # noqa: E402
 from primus_turbo.pytorch.ops.quantization import quantize_fp4  # noqa: E402
 
-# The launch before the one-tile default: the persistent walk.
+# The launch before the one-tile default: the persistent walk (the N tile was already the default).
 _LEGACY = dict(max_tiles_per_wg=G._MXFP4_TPW_MAX)
+# The contention-aware launch: no 192-wide N tile.
+_CONTENTION = dict(allow_narrow_n_tile=False)
 
 
 @pytest.fixture
@@ -38,6 +44,41 @@ def ncu_256(monkeypatch):
 _NARROW_PICK = (8192, 3072, 12288)
 
 
+# (M, N, K) -> the N tile the picker chose before the contention-aware option existed (256 CUs). The
+# 192 rows are Flux backward A4W4 GEMMs and MoE expert GEMMs it narrows; the 256 rows are shapes
+# it declines (no dispatch round saved).
+_MAIN_PICK = {
+    (8192, 3072, 12288): 192,
+    (3072, 12288, 16384): 192,
+    (12288, 3072, 16384): 192,
+    (12288, 3072, 8192): 192,
+    (2048, 6144, 32768): 192,
+    (2048, 1920, 8192): 192,
+    (16384, 3072, 12288): 256,
+    (16384, 12288, 3072): 256,
+    (9216, 3072, 16384): 256,
+    (8192, 3072, 3072): 256,
+    (1024, 1024, 1024): 256,
+}
+
+
+@pytest.mark.parametrize("shape", list(_MAIN_PICK))
+def test_n_tile_default_is_mains_pick_and_contention_keeps_256(shape, ncu_256):
+    M, N, K = shape
+    # default: the pick before the option existed, 192 included
+    assert G._mxfp4_pick_block_n(M, N, K) == _MAIN_PICK[shape]
+    assert G.mxfp4_packed_scale_block_n(M, N, K) == _MAIN_PICK[shape]
+    # contention-aware: the 256-wide tile on every shape; the packed-layout helper follows the
+    # same option, so a direct packer stays in step
+    assert G._mxfp4_pick_block_n(M, N, K, allow_narrow=False) == 256
+    assert G.mxfp4_packed_scale_block_n(M, N, K, allow_narrow_n_tile=False) == 256
+
+
+def test_glu_never_narrows(ncu_256):
+    M, N, K = _NARROW_PICK
+    assert G._mxfp4_pick_block_n(M, N, K, glu=True) == 256
+
+
 def test_tiles_per_wg_cap(ncu_256):
     n_pids = (64, 16)  # 1024 tiles = 4 rounds of 256
     assert G._mxfp4_tiles_per_wg(n_pids, 3072, True) == G._MXFP4_TPW_MAX
@@ -46,9 +87,28 @@ def test_tiles_per_wg_cap(ncu_256):
     assert G._MXFP4_GEMM_TPW_DEFAULT == 1
 
 
-def test_cap_is_part_of_the_fused_launch_key():
+def test_launch_shape_is_part_of_the_launch_and_workspace_keys(monkeypatch):
     # The fused launch cache keys on every `_compile_mxfp4_fused` option, the cap included.
     assert dict(G._MXFP4_FUSED_OPTS)["tpw_max"] == G._MXFP4_TPW_MAX
+    # The packed-scale workspace is sized by the tile, so the tile keys it.
+    made = []
+
+    class _FakeTorch:
+        int32 = torch.int32
+
+        @staticmethod
+        def empty(n, dtype, device):
+            made.append(n)
+            return object()
+
+    monkeypatch.setattr(G, "torch", _FakeTorch)
+    monkeypatch.setattr(G, "_MXFP4_SCALE_WS", {})
+    G._get_mxfp4_scale_ws(8192, 3072, 12288, "cuda:0", 256, 256)
+    G._get_mxfp4_scale_ws(8192, 3072, 12288, "cuda:0", 192, 256)
+    G._get_mxfp4_scale_ws(8192, 3072, 12288, "cuda:0", 256, 256)
+    assert len(G._MXFP4_SCALE_WS) == 2
+    # [a_sp, b_sp] per miss: the narrow tile's B slab has more 256-dword regions (16 vs 12)
+    assert len(made) == 4 and made[3] > made[1]
 
 
 class _KeySeen(Exception):
@@ -57,13 +117,13 @@ class _KeySeen(Exception):
 
 @pytest.mark.parametrize(
     "kw",
-    [{}, {"max_tiles_per_wg": 2}, _LEGACY],
-    ids=["default", "tpw2", "legacy"],
+    [{}, _CONTENTION, {"max_tiles_per_wg": 2}, _LEGACY, {**_LEGACY, **_CONTENTION}],
+    ids=["default", "contention", "tpw2", "legacy", "legacy_contention"],
 )
 def test_engine_key_carries_the_launch_shape(kw, ncu_256, monkeypatch):
     """The engine caches one compiled launch per key, so the key must carry every launch-shape
-    input the shape does not imply: the tiles-per-WG cap. Host-side: the key is captured at the
-    engine, nothing is compiled or run."""
+    input: the N / M tile (`_bn`, `_bm`) and the tiles-per-WG cap. Host-side: the key is
+    captured at the engine, nothing is compiled or run."""
     seen = []
 
     class _Engine:
@@ -82,7 +142,45 @@ def test_engine_key_carries_the_launch_shape(kw, ncu_256, monkeypatch):
     b_s = torch.empty((N, K // 32), dtype=torch.uint8)
     with pytest.raises(_KeySeen):
         G.gemm_mxfp4_flydsl_kernel(a, a_s, b, b_s, **kw)
-    assert seen[0][-1] == kw.get("max_tiles_per_wg", G._MXFP4_GEMM_TPW_DEFAULT)
+    bn = 256 if kw.get("allow_narrow_n_tile", True) is False else G._MXFP4_BLOCK_N_ALT
+    tpw = kw.get("max_tiles_per_wg", G._MXFP4_GEMM_TPW_DEFAULT)
+    assert seen[0][-3:] == (bn, G._mxfp4_pick_block_m(M, N, K), tpw)
+
+
+def test_flydsl_backend_forwards_the_option_and_the_key_carries_it(monkeypatch):
+    """The GEMM dispatcher hands the option to FlyDSL and keys its backend choice on it (FlyDSL
+    runs a different kernel without the narrow tile, so the race can come out differently).
+    Host-side: the kernel call is captured, nothing runs."""
+    got = []
+    monkeypatch.setattr(I, "gemm_mxfp4_flydsl_kernel", lambda *a, **k: got.append(k))
+    a = torch.empty((256, 128), dtype=torch.uint8)
+    s = torch.empty((256, 8), dtype=torch.uint8)
+    kw = dict(
+        a=a,
+        a_scale_inv=s,
+        trans_a=False,
+        b=a,
+        b_scale_inv=s,
+        trans_b=True,
+        out_dtype=torch.bfloat16,
+        trans_c=False,
+        granularity=ScalingGranularity.MX_BLOCKWISE,
+    )
+    I.GEMMFP4FlyDSLBackend.execute(**kw)
+    I.GEMMFP4FlyDSLBackend.execute(**kw, allow_narrow_n_tile=False)
+    assert [k["allow_narrow_n_tile"] for k in got] == [True, False]
+    key = I.GEMMFP4KernelDispatcher.make_key
+    assert key(**kw) == key(**kw, allow_narrow_n_tile=True)
+    assert key(**kw) != key(**kw, allow_narrow_n_tile=False)
+
+
+def test_config_field_is_opt_in():
+    assert Float4QuantConfig().use_contention_aware_launch is False
+    on = Float4QuantConfig(use_contention_aware_launch=True)
+    assert on != Float4QuantConfig() and hash(on) != hash(Float4QuantConfig())
+    # torch.compile regenerates the config from its FX repr, the field included
+    src, globals_ = on.__fx_repr__()
+    assert eval(src, globals_) == on
 
 
 def _require_gfx950():
@@ -110,7 +208,7 @@ def _quant(x, two_d):
 # (M, N, K): the narrow-N shape, a grid the persistent walk takes four tiles per WG on
 # (64 x 16 = 1024 tiles), and a small one that takes neither.
 _SHAPES = [_NARROW_PICK, (16384, 4096, 3072), (1024, 1024, 1024)]
-_ARMS = ({}, _LEGACY)
+_ARMS = ({}, _LEGACY, _CONTENTION, {**_LEGACY, **_CONTENTION})
 
 
 @pytest.mark.parametrize("M,N,K", _SHAPES)
@@ -129,7 +227,10 @@ def test_every_launch_shape_is_bit_identical(M, N, K, out_dtype):
 
     # Prepacked scales must be packed for the launch shape they are read with.
     for kw in _ARMS:
-        a_sp, b_sp = G.preshuffle_mxfp4_scales(a_s, b_s, M, N, K, out_dtype=out_dtype)
+        narrow = kw.get("allow_narrow_n_tile", True)
+        a_sp, b_sp = G.preshuffle_mxfp4_scales(
+            a_s, b_s, M, N, K, out_dtype=out_dtype, allow_narrow_n_tile=narrow
+        )
         packed = G.gemm_mxfp4_flydsl_kernel(
             a, a_sp, b, b_sp, out_dtype=out_dtype, scales_prepacked=True, k=K, **kw
         )
@@ -143,3 +244,42 @@ def test_max_tiles_per_wg_is_validated(tpw):
     a_s = torch.zeros((256, 8), dtype=torch.uint8)
     with pytest.raises(AssertionError, match="max_tiles_per_wg"):
         G.gemm_mxfp4_flydsl_kernel(a, a_s, a, a_s, max_tiles_per_wg=tpw)
+
+
+def test_gemm_fp4_contention_aware_config_same_bits(monkeypatch):
+    """``gemm_fp4`` on the FlyDSL backend: the config field reaches all three GEMMs as
+    ``allow_narrow_n_tile=False`` and changes no bit of the output or either gradient. The fwd
+    shape is one the default launch narrows."""
+    _require_gfx950()
+    from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager
+    from primus_turbo.pytorch.ops.gemm_fp4 import gemm_fp4
+
+    seen = []
+    kernel = I.gemm_mxfp4_flydsl_kernel
+
+    def spy(*a, **k):
+        seen.append(k.get("allow_narrow_n_tile"))
+        return kernel(*a, **k)
+
+    monkeypatch.setattr(I, "gemm_mxfp4_flydsl_kernel", spy)
+    M, N, K = _NARROW_PICK
+    torch.manual_seed(1234)
+    a0 = torch.randn((M, K), dtype=torch.bfloat16, device="cuda")
+    b0 = torch.randn((N, K), dtype=torch.bfloat16, device="cuda")
+    g = torch.randn((M, N), dtype=torch.bfloat16, device="cuda")
+    res = {}
+    GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL)
+    GlobalBackendManager.set_auto_tune(False)
+    try:
+        for on in (False, True):
+            a, b = a0.clone().requires_grad_(), b0.clone().requires_grad_()
+            cfg = Float4QuantConfig(use_contention_aware_launch=on)
+            out = gemm_fp4(a, b, trans_b=True, out_dtype=torch.bfloat16, config=cfg)
+            out.backward(g)
+            res[on] = (out.detach(), a.grad, b.grad)
+    finally:
+        GlobalBackendManager.reset()
+    assert seen == [True] * 3 + [False] * 3
+    for x, y in zip(res[False], res[True]):
+        assert torch.isfinite(x.float()).all()
+        assert torch.equal(x, y)
