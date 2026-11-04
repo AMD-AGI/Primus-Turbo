@@ -2137,6 +2137,18 @@ def mxfp4_packed_scale_ilv(K, *, out_fp16=False, accum=False, k_real=None, block
     return _MXFP4_PACK_ILV if on else 0
 
 
+# Most tiles one persistent WG may walk.  The loop is a range_constexpr, so this is also how
+# many copies of prologue + head + k-loop + peel the module carries; _MXFP4_TPW_KBLK already
+# keeps the long-K rows (whose bodies are the big ones) out of the persistent path entirely.
+_MXFP4_TPW_MAX = 4
+_MXFP4_TPW_KBLK = 56  # K/256 above which the per-tile launch is already amortised
+# What the dense GEMM (`gemm_mxfp4_flydsl_kernel`) asks for by default: one tile per WG. A
+# persistent WG amortises its per-tile overhead only while it keeps its CU; when a collective
+# runs alongside and takes CUs, the WGs that walk several tiles become the tail of the launch.
+# Callers that measured the persistent walk on their own shapes pass ``max_tiles_per_wg``.
+_MXFP4_GEMM_TPW_DEFAULT = 1
+
+
 def _build_mxfp4_gemm_kernel(
     *,
     K: int,
@@ -2166,6 +2178,7 @@ def _build_mxfp4_gemm_kernel(
     epi_activation: str = "silu",
     epi_clamp_limit=None,
     persist: bool = False,  # let one WG walk several tiles (the caller divides the grid by _TPW)
+    tpw_max: int = _MXFP4_TPW_MAX,  # most tiles one persistent WG may walk (see _mxfp4_tiles_per_wg)
     block_n: int = 256,  # N tile width; 192 trades tile area for a whole dispatch round
     block_m: int = 256,  # M tile height; the same trade on the other axis
     # P0/B1b (ANALYZE r3): LoRA rank width folded into this GEMM's own epilogue. 0 = plain
@@ -2299,7 +2312,9 @@ def _build_mxfp4_gemm_kernel(
     # that "forcing _TPW=1 did not remove it" refers to: that was the *original* post-asm-load
     # hazard, fixed by relocating the loads before `_fill`/`_compute`, not this tile-boundary one).
     _TPW = (
-        1 if const_expr(rank_seed) else _mxfp4_tiles_per_wg(n_pids, K, persist and _PERSIST and ksplit == 1)
+        1
+        if const_expr(rank_seed)
+        else _mxfp4_tiles_per_wg(n_pids, K, persist and _PERSIST and ksplit == 1, tpw_max)
     )
     N_TILES_BH = LDS_BN_HALF // 32  # 4: wave_n covers 64 N-cols/slice
     assert not glu or (glu_i > 0 and not beta_is_one and ksplit == 1 and not coop and not taccw)
@@ -3405,21 +3420,14 @@ def _mxfp4_pick_block_m(M, N, K, glu=False):
     return 256
 
 
-# Tiles one persistent WG walks.  The loop is a range_constexpr, so this is also how many
-# copies of prologue + head + k-loop + peel the module carries; _MXFP4_TPW_KBLK already keeps
-# the long-K rows (whose bodies are the big ones) out of the persistent path entirely.
-_MXFP4_TPW_MAX = 4
-_MXFP4_TPW_KBLK = 56  # K/256 above which the per-tile launch is already amortised
-
-
-def _mxfp4_tiles_per_wg(n_pids, K, persist):
+def _mxfp4_tiles_per_wg(n_pids, K, persist, tpw_max=_MXFP4_TPW_MAX):
     """Tiles per WG for the persistent loop, or 1 to keep one WG per tile. The grid has to
     stay an exact multiple of the CU count so no dispatch round runs short, and the tile
     decode has to be host-known -- a runtime decode would re-derive the divides per tile."""
     if not persist or n_pids is None or K // 256 > _MXFP4_TPW_KBLK:
         return 1
     tiles, ncu = n_pids[0] * n_pids[1], _mxfp4_ncu()
-    for tpw in range(_MXFP4_TPW_MAX, 1, -1):
+    for tpw in range(tpw_max, 1, -1):
         if tiles % (ncu * tpw) == 0:
             return tpw
     return 1
@@ -3454,6 +3462,7 @@ def _compile_mxfp4_fused(
     block_n=256,  # N tile width (see _mxfp4_pick_block_n); sets B's packed scale group too
     block_m=256,  # M tile height (see _mxfp4_pick_block_m); sets A's packed scale group too
     rank_seed=0,  # P0/B1b: LoRA rank width folded into the GEMM epilogue; 0 = plain GEMM
+    tpw_max=_MXFP4_TPW_MAX,  # most tiles one persistent WG may walk (see _mxfp4_tiles_per_wg)
 ):
     """Fused @flyc.jit stub: ONE host dispatch enqueues the A scale
     preshuffle, the B scale preshuffle, then the NT GEMM on the same stream (no separate
@@ -3491,6 +3500,7 @@ def _compile_mxfp4_fused(
         epi_activation=epi_activation,
         epi_clamp_limit=epi_clamp_limit,
         persist=True,
+        tpw_max=tpw_max,
         block_n=block_n,
         block_m=block_m,
         rank_seed=rank_seed,
@@ -3987,14 +3997,28 @@ def _fp4_pitched(t):
 
 
 def _mxfp4_fused_launch(
-    cfg, M, N, K, k_real, row_bytes, out_fp16, prepacked, block_n, block_m, accum=False, ksplit=1, rank_seed=0
+    cfg,
+    M,
+    N,
+    K,
+    k_real,
+    row_bytes,
+    out_fp16,
+    prepacked,
+    block_n,
+    block_m,
+    tpw_max,
+    accum=False,
+    ksplit=1,
+    rank_seed=0,
 ):
     """The one-dispatch stub (scale preshuffle + GEMM) running ``cfg`` on one dense call; ``K`` is
     the padded loop extent, ``k_real`` the true K when it differs. ``accum`` accumulates into C.
     Both twins turn the folded C store off, which decides the packed B-scale layout: a caller
     holding packed scales would have them reinterpreted by a later re-tune picking a twin, so the
     packed path pins them off. A split keeps the tile body and only cuts the trip count, so the
-    beta=0 pick still holds for it; its twins stay off, unvalidated with a partial store."""
+    beta=0 pick still holds for it; its twins stay off, unvalidated with a partial store.
+    ``tpw_max`` caps the tiles one persistent WG walks (see `_mxfp4_tiles_per_wg`)."""
     gm, gn, xcd, wlv, elgk, taccw, coop = cfg
     if prepacked or ksplit > 1:
         taccw = coop = False
@@ -4020,6 +4044,7 @@ def _mxfp4_fused_launch(
         row_bytes=row_bytes,
         prepacked=prepacked,
         rank_seed=rank_seed,
+        tpw_max=tpw_max,
     )
 
 
@@ -4129,10 +4154,18 @@ def gemm_mxfp4_flydsl_kernel(
     # for bit. rank_a is [M, R] bf16, rank_b is [N, R] bf16 (same R on both; R must be 16).
     rank_a: "torch.Tensor | None" = None,
     rank_b: "torch.Tensor | None" = None,
+    max_tiles_per_wg: int = _MXFP4_GEMM_TPW_DEFAULT,
 ) -> torch.Tensor:
     """MXFP4 dense NT GEMM for gfx950: A [M, K] and B [N, K] fp4, C = a @ b^T, M/N/K on 64.
     The contraction comes from ``a_scale``/``b_scale`` (canonical E8M0, [dim, K/32]) and the
-    row stride from the fp4 tensors, so a caller may seat its rows on the line with no copy."""
+    row stride from the fp4 tensors, so a caller may seat its rows on the line with no copy.
+
+    ``max_tiles_per_wg`` (default 1) is the most output tiles one workgroup walks; results are
+    bit-identical for every value, only the time differs. Values up to ``_MXFP4_TPW_MAX`` (4) let
+    a large grid run as a persistent launch, which pays on an idle GPU; under a concurrent
+    collective one tile per workgroup is as fast or faster. ``max_tiles_per_wg=4`` is the launch
+    before this default.
+    """
     assert a.dim() == 2 and b.dim() == 2, "a, b must be 2D"
     assert out_dtype in (torch.bfloat16, torch.float16), "mxfp4 FlyDSL store emits bf16/fp16"
     out_fp16 = out_dtype == torch.float16
@@ -4171,6 +4204,10 @@ def gemm_mxfp4_flydsl_kernel(
     # A mid-tile M is already bounded by num_records and the store band; a mid-tile N needs n_tail's column drop.
     assert M % 64 == 0, f"M must be a multiple of 64, got {M}"
     assert N % 64 == 0, f"N must be a multiple of 64, got {N}"
+    tpw_max = int(max_tiles_per_wg)
+    assert 1 <= tpw_max <= _MXFP4_TPW_MAX, (
+        f"max_tiles_per_wg must be in [1, {_MXFP4_TPW_MAX}], got {max_tiles_per_wg}"
+    )
 
     # A packed-scale caller's fused stub has no ACT/PROBS slot at all (nothing to repack,
     # nothing to fuse) -- fail loudly rather than silently drop the rank term.
@@ -4231,11 +4268,25 @@ def gemm_mxfp4_flydsl_kernel(
 
     ops = (a8, b8, a_raw, b_raw, a_sp, b_sp, M, N, stream)
     # k_real: the twins are checked (MatchBase) on the true K, so a pick holds for that K only.
-    key = (M, N, Kw, _k_real, _row_b, out_fp16, scales_prepacked)
+    # The tiles-per-WG cap is part of the key: the same shape builds a different kernel under
+    # each, and the race ranks that kernel.
+    key = (M, N, Kw, _k_real, _row_b, out_fp16, scales_prepacked, tpw_max)
 
     def launch_of(cfg, accum=False, ksplit=1):
         return _mxfp4_fused_launch(
-            cfg, M, N, Kw, _k_real, _row_b, out_fp16, scales_prepacked, _bn, _bm, accum=accum, ksplit=ksplit
+            cfg,
+            M,
+            N,
+            Kw,
+            _k_real,
+            _row_b,
+            out_fp16,
+            scales_prepacked,
+            _bn,
+            _bm,
+            tpw_max,
+            accum=accum,
+            ksplit=ksplit,
         )
 
     entry = _GEMM_MXFP4.entry(
@@ -4270,6 +4321,7 @@ def gemm_mxfp4_flydsl_kernel(
                     scales_prepacked,
                     _bn,
                     _bm,
+                    tpw_max,
                     rank_seed=_rank_seed,
                 ),
                 tuned=e.tuned,
