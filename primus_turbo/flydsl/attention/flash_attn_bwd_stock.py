@@ -298,6 +298,9 @@ def build_flash_attn_bwd_odo_module(
     bat_all=None,
     o_strides=None,  # SBHD only: (seq, batch, head) element strides of a strided O view (None: contiguous)
     do_strides=None,  # same for dO
+    # lse_fold: (mul, add) -- the pass also reads the forward's natural-log LSE in place ([B * S, Hq], fp32) and
+    # writes the score GEMM's C-init, lse * mul + add, transposed to [B, Hq, S] (what _prescale_lse makes)
+    lse_fold=None,
 ):
     """Identity-delta ("odo") kernel: DELTA[b,hq,s] = -sum_d O[b,s,hq,d]*dO[b,s,hq,d].
 
@@ -355,15 +358,12 @@ def build_flash_attn_bwd_odo_module(
     # (seq, batch, head) of O and dO; a None one is contiguous [S, B, Hq, D] (batch from the launch)
     O_ST, DO_ST = (None if st is None else tuple(int(x) for x in st) for st in (o_strides, do_strides))
 
-    @flyc.kernel(name="flash_attn_bwd_odo_kernel", known_block_size=[BLOCK, 1, 1])
-    def flash_attn_bwd_odo_kernel(
-        O: fx.Tensor,
-        DO: fx.Tensor,
-        DELTA: fx.Tensor,
-        IMG: fx.Tensor,
-        batch_size: fx.Int32,
-        seq_len: fx.Int32,
-    ):
+    LSE_FOLD = None if lse_fold is None else (float(lse_fold[0]), float(lse_fold[1]))
+    assert LSE_FOLD is None or (
+        sbhd and not token_major and N_QSP == q_split and not BAT_LO and bat_all is None
+    ), "LSE fold: plain SBHD only"
+
+    def _odo_body(O, DO, DELTA, IMG, batch_size, seq_len, LSE=None, LSEO=None):
         elem_dtype_l = elem_dtype
         fm = fx.arith.FastMathFlags.fast
 
@@ -487,6 +487,57 @@ def build_flash_attn_bwd_odo_module(
             mask=in_range & ArithValue(chunk == fx.Index(0)),
             offset_is_bytes=True,
         )
+        if const_expr(LSE_FOLD is not None):
+            # the row's LSE from the forward's [B * S, Hq] buffer, its C-init stored next to DELTA's layout
+            lse_rsrc = buffer_ops.create_buffer_resource(
+                LSE, max_size=False, num_records_bytes=_raw(total * fx.Index(4))
+            )
+            lseo_rsrc = buffer_ops.create_buffer_resource(
+                LSEO, max_size=False, num_records_bytes=_raw(total * fx.Index(4))
+            )
+            lse_v = fx.Float32(
+                buffer_ops.buffer_load(
+                    lse_rsrc, (b * sl + s) * fx.Index(NUM_HEADS_Q) + hq, vec_width=1, dtype=fx.Float32
+                )
+            )
+            c_init = arith.addf(
+                arith.mulf(_raw(lse_v), _raw(fx.Float32(LSE_FOLD[0]))), _raw(fx.Float32(LSE_FOLD[1]))
+            )
+            buffer_ops.buffer_store(
+                fx.Float32(c_init),
+                lseo_rsrc,
+                delta_off * fx.Index(4),
+                mask=in_range & ArithValue(chunk == fx.Index(0)),
+                offset_is_bytes=True,
+            )
+
+    if LSE_FOLD is None:
+
+        @flyc.kernel(name="flash_attn_bwd_odo_kernel", known_block_size=[BLOCK, 1, 1])
+        def flash_attn_bwd_odo_kernel(
+            O: fx.Tensor,
+            DO: fx.Tensor,
+            DELTA: fx.Tensor,
+            IMG: fx.Tensor,
+            batch_size: fx.Int32,
+            seq_len: fx.Int32,
+        ):
+            _odo_body(O, DO, DELTA, IMG, batch_size, seq_len)
+
+    else:
+
+        @flyc.kernel(name="flash_attn_bwd_odo_lse_kernel", known_block_size=[BLOCK, 1, 1])
+        def flash_attn_bwd_odo_lse_kernel(
+            O: fx.Tensor,
+            DO: fx.Tensor,
+            DELTA: fx.Tensor,
+            IMG: fx.Tensor,
+            LSE: fx.Tensor,
+            LSEO: fx.Tensor,
+            batch_size: fx.Int32,
+            seq_len: fx.Int32,
+        ):
+            _odo_body(O, DO, DELTA, IMG, batch_size, seq_len, LSE, LSEO)
 
     @flyc.jit
     def launch_flash_attn_bwd_odo(
@@ -515,11 +566,45 @@ def build_flash_attn_bwd_odo_module(
             },
         ).launch(grid=(grid_x, 1, 1), block=(BLOCK, 1, 1), stream=stream)
 
+    @flyc.jit
+    def launch_flash_attn_bwd_odo_lse(
+        O: fx.Tensor,
+        DO: fx.Tensor,
+        DELTA: fx.Tensor,
+        IMG: fx.Tensor,
+        LSE: fx.Tensor,
+        LSEO: fx.Tensor,
+        batch_size: fx.Int32,
+        seq_len: fx.Int32,
+        stream: fx.Stream,
+    ):
+        n_stile = (fx.Index(seq_len) + fx.Index(SPW - 1)) // fx.Index(SPW)
+        grid_x = fx.Index(batch_size) * fx.Index(WG_PER_STILE) * n_stile
+        flash_attn_bwd_odo_lse_kernel(
+            O,
+            DO,
+            DELTA,
+            IMG,
+            LSE,
+            LSEO,
+            batch_size,
+            seq_len,
+            value_attrs={
+                "rocdl.waves_per_eu": waves_per_eu,
+                "rocdl.flat_work_group_size": f"{int(BLOCK)},{int(BLOCK)}",
+            },
+        ).launch(grid=(grid_x, 1, 1), block=(BLOCK, 1, 1), stream=stream)
+
     _compiled: dict = {}
 
-    def _launch(O, DO, DELTA, batch_size, seq_len, stream, img=None):
+    def _launch(O, DO, DELTA, batch_size, seq_len, stream, img=None, lse=None, lse_out=None):
         assert img is not None or not FILL_IMG, "fill_img build needs an img argument"
-        args = (O, DO, DELTA, DELTA if img is None else img, batch_size, seq_len, stream)
+        img = DELTA if img is None else img
+        if LSE_FOLD is not None:
+            assert lse is not None and lse_out is not None, "lse_fold build needs lse / lse_out"
+            args = (O, DO, DELTA, img, lse, lse_out, batch_size, seq_len, stream)
+            return _cached_launch(_compiled, launch_flash_attn_bwd_odo_lse, None, args, {})
+        args = (O, DO, DELTA, img, batch_size, seq_len, stream)
         return _cached_launch(_compiled, launch_flash_attn_bwd_odo, None, args, {})
 
     def _compile(*args):
@@ -6587,15 +6672,23 @@ def _dense_plan_noncausal(
 _ODO_STRIDED: dict = {}
 
 
-def _strided_odo(Hq, D, o_st, do_st):
-    """The a16 delta pass (zero-fills the dQ image too) reading O / dO through their own strides."""
-    key = (Hq, D, o_st, do_st)
+def _strided_odo(Hq, D, o_st, do_st, lse_fold=None):
+    """The a16 delta pass (zero-fills the dQ image too) reading O / dO through their own strides (None:
+    contiguous), and with ``lse_fold`` also folding the forward's LSE into the body's C-init (see the odo
+    builder)."""
+    key = (Hq, D, o_st, do_st, lse_fold)
     odo = _ODO_STRIDED.get(key)
     if odo is None:
         if len(_ODO_STRIDED) >= 16:
             _ODO_STRIDED.clear()
         odo = build_flash_attn_bwd_odo_module(
-            num_heads=Hq, head_dim=D, sbhd=True, fill_img=True, o_strides=o_st, do_strides=do_st
+            num_heads=Hq,
+            head_dim=D,
+            sbhd=True,
+            fill_img=True,
+            o_strides=o_st,
+            do_strides=do_st,
+            lse_fold=lse_fold,
         )
         _ODO_STRIDED[key] = odo
     return odo
@@ -6986,8 +7079,22 @@ def flydsl_varlen_backward(
     ) = _dense_plan(
         B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic, causal, raw_q, in_strides
     )
-    if odo_st is not None:
-        odo_l = _strided_odo(Hq, D, *odo_st)
+    # LSE in place (non-causal, one batch chunk): the op layer hands over the forward's [B * S, Hq] buffer as a
+    # [B, Hq, S] view; the delta pass reads it there and writes the body's C-init, which replaces the
+    # transposed, prescaled host copy (_prescale_lse).
+    lse_fold = None
+    if (
+        sbhd
+        and not causal
+        and not varlen
+        and len(_plan) == 1
+        and lse_bhsq.dtype == torch.float32
+        and tuple(lse_bhsq.shape) == (B, Hq, Sq)
+        and tuple(lse_bhsq.stride()) == (Sq * Hq, 1, Hq)
+    ):
+        lse_fold = (-1.0 / scale, dkdv_l.lse_bias)
+    if odo_st is not None or lse_fold is not None:
+        odo_l = _strided_odo(Hq, D, *(odo_st or (None, None)), lse_fold=lse_fold)
     # identity delta = -rowsum(O.dO); the body centers dP by it (exact).
     delta = torch.empty(B, Hq, Sq, device=q.device, dtype=torch.float32)
     # The odo pass is what zeroes the image, so the image has to exist before it. Only the
@@ -7000,7 +7107,11 @@ def flydsl_varlen_backward(
     # a16 walks the batch in chunks whose deltas fall due one at a time (see _a16_bat_plan),
     # but a single-chunk plan has nothing to stage. Queueing the delta pass here, ahead of the
     # workspace and the lse fold, puts the launcher's remaining host time in its shadow.
-    if not pipe and (not a16 or len(_plan) == 1):
+    lsef = None
+    if lse_fold is not None:
+        lsef = torch.empty(B * Hq * Sq, device=q.device, dtype=torch.float32)
+        odo_l(o16, dof16, df, B, Sq, st, img=img, lse=_ss.flat(lse_bhsq), lse_out=lsef)
+    elif not pipe and (not a16 or len(_plan) == 1):
         odo_l(o16, dof16, df, B, Sq, st, img=img)
     if dq is None:
         dq = torch.empty(q.shape, dtype=q.dtype, device=q.device)
@@ -7016,7 +7127,8 @@ def flydsl_varlen_backward(
     # Only the body reads the scaled lse, so the fold is queued AFTER the delta pass: the
     # launcher's remaining host time then runs in that pass's shadow rather than in front of
     # an idle queue, which a per-call-timed backward pays for in full.
-    lsef = _prescale_lse(lse_bhsq, st, scale if raw_q else None, dkdv_l.lse_bias).reshape(-1)
+    if lsef is None:
+        lsef = _prescale_lse(lse_bhsq, st, scale if raw_q else None, dkdv_l.lse_bias).reshape(-1)
     cu_ph = _cu_placeholder(q.device)
     ws_dq, ws_carry = (
         (None, None)
