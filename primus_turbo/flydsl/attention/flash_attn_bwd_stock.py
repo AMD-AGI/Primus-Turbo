@@ -1505,6 +1505,9 @@ def build_flash_attn_bwd_dkdv_module(
     q_pref=False,
     # g3_defer: run GEMM3 one head-step late off a second dS slot. See G3_DEFER.
     g3_defer=True,
+    # qdo_db: two Q/dO slots and two dS slots alternating by q-block parity, one barrier per q
+    # block. Non-causal MHA a16 body only. See QDO_DB.
+    qdo_db=False,
     g3_st_at=None,
     g3_st_n=None,
     # g3_st_hs: hand a head-step's dQ partial stores to the next head-step. See G3_ST_HS.
@@ -1970,8 +1973,27 @@ def build_flash_attn_bwd_dkdv_module(
     QDO_RING = False
     QDO_TAIL = QDO_RING  # the merged publish the second slots exist for
     QDO_PP = False
-    LDS_SLOTS = (2 * DMA_GRP) if PF_RING else DMA_GRP
-    assert GQA_GROUP_SIZE % LDS_SLOTS == 0
+    # QDO_DB: the q loop runs two q blocks per trip (parities 0 / 1) and every per-block LDS
+    # tile -- Q / dO, (-delta, lse) and dS -- has one slot per parity. Block i reads slot i % 2;
+    # block i+1's prefetched Q / dO and (-delta, lse) are committed into the other slot right
+    # after block i's top barrier, which is also what fences that slot's last reads (block i-1's
+    # GEMM1 / GEMM2) and publishes dS(i-1) for the deferred GEMM3. One barrier per q block
+    # instead of two, and no commit-to-read latency: block i's tile was published a whole block
+    # earlier. dS(i) lands in slot i % 2 while GEMM3 reads dS(i-1) from the other one, so the dQ
+    # pass may sit anywhere in block i (G3_AT). MHA only: a GQA head ring is the head-step
+    # structure the slots above alternate over instead.
+    QDO_DB = bool(qdo_db)
+    assert not QDO_DB or (
+        not CAUSAL
+        and GQA_GROUP_SIZE == 1
+        and DMA_GRP == 1
+        and not PF_RING
+        and g3_defer
+        and wsq_a16
+        and q_pref
+    ), "qdo_db: non-causal MHA a16 body (Q_PREF, deferred GEMM3) only"
+    LDS_SLOTS = 2 if QDO_DB else ((2 * DMA_GRP) if PF_RING else DMA_GRP)
+    assert QDO_DB or GQA_GROUP_SIZE % LDS_SLOTS == 0
     # Whole-window residency (the shape dq uses) does NOT port here: keeping a head's
     # Q/dO extent resident needs LDS this body doesn't have room for without dropping a
     # work-group per CU, so the occupancy loss outweighs the fence/code-size savings.
@@ -1998,6 +2020,7 @@ def build_flash_attn_bwd_dkdv_module(
     LD_HEAD_ELEMS = BLOCK_Q
     LD_ARR_ELEMS = GQA_GROUP_SIZE * LD_HEAD_ELEMS
     LD_ELEMS = 2 * LD_ARR_ELEMS
+    LD_SLOTS = 2 if QDO_DB else 1  # one (-delta, lse) staging slot per q-block parity
     LD_THREADS_PER_HEAD = min(BLOCK_SIZE // GQA_GROUP_SIZE, LD_HEAD_ELEMS)
     LD_VEC = LD_HEAD_ELEMS // LD_THREADS_PER_HEAD
     LD_ACTIVE = GQA_GROUP_SIZE * LD_THREADS_PER_HEAD
@@ -2144,7 +2167,7 @@ def build_flash_attn_bwd_dkdv_module(
     # wave's GEMM2 reads of the slot, so the WAR edge is discharged before this head-step
     # begins. Keeping the barrier anyway is then pure rendezvous cost plus a scheduling
     # wall between GEMM3's MFMAs and the ds_write pair that refills the slot.
-    HS_WAR_BAR = G3_DEFER and not QDO_TAIL and not QDO_PP
+    HS_WAR_BAR = G3_DEFER and not QDO_TAIL and not QDO_PP and not QDO_DB
     # Q_DMA: G3_SHADOW's blocker was the waitcnt pass, which relaxes the vmcnt(0) a pending
     # buffer_load ... lds forces on later LDS reads only for reads it can prove disjoint --
     # through alias.scope metadata, which the backend reads off each access (LowerModuleLDS
@@ -2214,7 +2237,7 @@ def build_flash_attn_bwd_dkdv_module(
     lds_off = allocator._align(allocator.ptr, 16)
     allocator.ptr = lds_off + LDS_VIEW_ELEMS * 2
     ld_off = allocator._align(allocator.ptr, 16)
-    allocator.ptr = ld_off + LD_ELEMS * 4
+    allocator.ptr = ld_off + LD_SLOTS * LD_ELEMS * 4
 
     @ASTRewriter.transform
     def _dkdv_body(
@@ -3239,7 +3262,7 @@ def build_flash_attn_bwd_dkdv_module(
         TR_PIN = True
         # See _pin_bases: hoist the pinned bases themselves out of the q-loop. Needs a
         # single Q/dO slot, so the base is not a function of the head.
-        HOIST_PIN = LDS_SLOTS == 1 or QDO_RING or QDO_PP
+        HOIST_PIN = LDS_SLOTS == 1 or QDO_RING or QDO_PP or QDO_DB
 
         def _tr_off(i, v=False):
             return i * ROW_BLK * (PBLK_V if v else PBLK)
@@ -3271,9 +3294,12 @@ def build_flash_attn_bwd_dkdv_module(
             Two ds_read_tr16 (4 q each): read0->s0..3 (q=pks*32+kg*4+j), read1->s4..7
             (q=pks*32+16+kg*4+j)."""
             if const_expr(base is not None):
+                # (base, element offset): a slot reached from another slot's pinned base through the
+                # offset immediate (QDO_DB), so the second slot costs no live address.
+                base, _so = base if const_expr(isinstance(base, tuple)) else (base, 0)
                 b_dt = base ^ fx.Index(dt * D_TILE)
-                v0 = ds_read_tr_v4f16(b_dt, _tr_off(2 * pks, v))
-                v1 = ds_read_tr_v4f16(b_dt, _tr_off(2 * pks + 1, v))
+                v0 = ds_read_tr_v4f16(b_dt, _tr_off(2 * pks, v) + _so)
+                v1 = ds_read_tr_v4f16(b_dt, _tr_off(2 * pks + 1, v) + _so)
                 return Vec(v0).shuffle(Vec(v1), [0, 1, 2, 3, 4, 5, 6, 7]).ir_value()
             _pb = PBLK_V if v else PBLK
             col = fx.Index(dt * D_TILE) + (lane % fx.Index(4)) * fx.Index(4)
@@ -3686,9 +3712,10 @@ def build_flash_attn_bwd_dkdv_module(
         def _pin_bases():
             # One base per Q/dO ring slot: the slot offset is a whole-tile stride, far
             # above the swizzle's bit field, so each slot is just another pinned base.
-            _pins["q"] = [_tr_base(fx.Index(s * LDS_TOTAL)) for s in range_constexpr(LDS_SLOTS)]
+            _np = 1 if const_expr(QDO_DB) else LDS_SLOTS  # QDO_DB: slot 1 rides slot 0's base
+            _pins["q"] = [_tr_base(fx.Index(s * LDS_TOTAL)) for s in range_constexpr(_np)]
             _pins["do"] = [
-                _tr_base(fx.Index(s * LDS_TOTAL + LDS_DO_BASE), v=True) for s in range_constexpr(LDS_SLOTS)
+                _tr_base(fx.Index(s * LDS_TOTAL + LDS_DO_BASE), v=True) for s in range_constexpr(_np)
             ]
             _g3d0, _g3q0 = _g3_wave_tiles()
             _pins["g3w"] = _g3s_wbase()
@@ -3797,10 +3824,18 @@ def build_flash_attn_bwd_dkdv_module(
                     return _u_top - fx.Index(x) * fx.Index(_step)
                 return _u_top - ((trip + _rot) % _u_nb) * fx.Index(_step)
 
+            def _desc_q2(trip):
+                """_desc_q for trip in [0, nb + 1]: QDO_DB prefetches two blocks ahead, so the last
+                trip's target can wrap twice. The wrapped blocks are fetched and never read."""
+                x = fx.Int32(trip) + _rot_i
+                x = fx.Int32(ArithValue(x >= _u_nb_i).select(x - _u_nb_i, x))
+                x = fx.Int32(ArithValue(x >= _u_nb_i).select(x - _u_nb_i, x))
+                return _u_top - fx.Index(x) * fx.Index(_step)
+
         # The GQA head axis is unrolled INSIDE each q_start body so head h+1's GEMM1/exp2 is
         # emitted in the same straight-line block as head h's GEMM2 and schedules into its
         # MFMA shadow; accumulating dv/dk across heads is a pure reassociation (det-neutral).
-        ld_lds = SmemPtr(base_ptr, ld_off, fx.Float32.ir_type, shape=(LD_ELEMS,)).get()
+        ld_lds = SmemPtr(base_ptr, ld_off, fx.Float32.ir_type, shape=(LD_SLOTS * LD_ELEMS,)).get()
         # Thread t owns LD_VEC consecutive q of one GQA head.
         _ld_tid = tid if const_expr(LD_ACTIVE == BLOCK_SIZE) else (tid % fx.Index(LD_ACTIVE))
         _ld_head = _ld_tid // fx.Index(LD_THREADS_PER_HEAD)
@@ -3849,20 +3884,22 @@ def build_flash_attn_bwd_dkdv_module(
                 _v = [Vec.from_elements([fx.Float32(x)], fx.Float32).ir_value() for x in _v]
             return _v
 
-        def _stage_ld_commit(vals):
+        def _stage_ld_commit(vals, slot=0):
             _lds_i = _ld_head * fx.Index(LD_HEAD_ELEMS) + _ld_q
             for arr in range_constexpr(2):
                 for i, (_o, _c) in enumerate(LD_CHUNKS):
                     Vec(vals[arr * len(LD_CHUNKS) + i]).store(
-                        ld_lds, [fx.Index(arr * LD_ARR_ELEMS + _o) + _lds_i]
+                        ld_lds, [fx.Index(slot * LD_ELEMS + arr * LD_ARR_ELEMS + _o) + _lds_i]
                     )
 
-        def _ld_read(head_local, mt, arr, qoff=None):
+        def _ld_read(head_local, mt, arr, qoff=None, slot=0):
             # v4f32 at q = head's q-block + mt*M_TILE + kg*4 (+t), matching the GEMM1
             # accumulator C layout; lane16 is absent -> a 16-way LDS broadcast.
             # arr=0 -> -delta (GEMM1b init), arr=1 -> prescaled lse (GEMM1a init/masked add).
             # qoff (FQ_PAIR half-step) selects the tile half this wave is running.
-            _i = fx.Index(arr * LD_ARR_ELEMS + head_local * LD_HEAD_ELEMS + mt * M_TILE) + kg * fx.Index(4)
+            _i = fx.Index(
+                slot * LD_ELEMS + arr * LD_ARR_ELEMS + head_local * LD_HEAD_ELEMS + mt * M_TILE
+            ) + kg * fx.Index(4)
             if const_expr(qoff is not None):
                 _i = _i + qoff
             return Vec.load(v4f32_type, ld_lds, [_i]).ir_value()
@@ -4047,6 +4084,7 @@ def build_flash_attn_bwd_dkdv_module(
             g3_prev=None,
             ds_bases=None,
             ring=None,
+            par=0,
         ):
             # The next head's Q/dO fetch: the earlier it is issued the more of this step
             # covers it, and the longer its 16 B per tensor stay live over the body's
@@ -4079,7 +4117,11 @@ def build_flash_attn_bwd_dkdv_module(
 
             q_start_i32 = fx.Int32(q_start)
             kg_off_i32 = fx.Int32(kg) * fx.Int32(4)
-            _slot_lds = fx.Index((head_local % LDS_SLOTS) * LDS_TOTAL)
+            # Q / dO, (-delta, lse) and dS slots: by q-block parity under QDO_DB, by head otherwise.
+            _qsl = const_expr(par if QDO_DB else head_local % LDS_SLOTS)
+            _dsl = const_expr(par if QDO_DB else head_local % G3S_SLOTS)
+            _ldsl = const_expr(par if QDO_DB else 0)
+            _slot_lds = fx.Index(_qsl * LDS_TOTAL)
             q_lds = _slot_lds
             # FQ_PAIR: the paired trip's second half-tile holds rows q_start + poff instead
             # of the contiguous q_start + BLOCK_Q/2, and each wave runs only its own half,
@@ -4097,7 +4139,7 @@ def build_flash_attn_bwd_dkdv_module(
                 do_lds = do_lds + fx.Index(ring[1])
 
             def _ld_rd(mt, arr):
-                return _ld_read(head_local, mt, arr, _hq)
+                return _ld_read(head_local, mt, arr, _hq, _ldsl)
 
             def _q_slot_i32(mt):
                 if const_expr(half):
@@ -4127,6 +4169,16 @@ def build_flash_attn_bwd_dkdv_module(
                     if const_expr(not Q_RING):
                         _qdo_dma_mla(q_start, head_local, (head_local % LDS_SLOTS) * LDS_TOTAL)
                     qdo = None
+                elif const_expr(QDO_DB):
+                    # This block's tiles were committed one block ago; the barrier publishes them
+                    # and dS(i-1), and fences the other slots, whose last readers (block i-1) are
+                    # behind it. qdo / ldv hold block i+1, which goes there now.
+                    rocdl.s_waitcnt(WAIT_LGKM)
+                    gpu.barrier()  # the q block's one rendezvous
+                    _qdo_commit(qdo, fx.Index((1 - par) * LDS_TOTAL))
+                    qdo = None
+                    _stage_ld_commit(_ldv, 1 - par)
+                    _qdo_pf(0)
                 elif const_expr(not QDO_TAIL or head_local == 0):
                     _qdo_commit(qdo, _slot_lds)
                     qdo = None
@@ -4226,7 +4278,7 @@ def build_flash_attn_bwd_dkdv_module(
                     lambda _q=_g3_q, _h=_g3_h: _gemm3(
                         _q,
                         _h,
-                        const_expr(_h % G3S_SLOTS),
+                        const_expr((1 - par) if QDO_DB else _h % G3S_SLOTS),
                         st_sink=_g3_pend if const_expr(G3_ST_AT >= 0) else None,
                         sbase=ds_bases[1] if const_expr(DS_PAR) else None,
                     )
@@ -4266,7 +4318,7 @@ def build_flash_attn_bwd_dkdv_module(
                 _g3wb = _g3s_wbase()
             # The dS write slot: an element offset folded into the ds_write offset field, or under
             # DS_PAR already in the loop-carried base.
-            _g3w_slot = (head_local % G3S_SLOTS) * G3S_GRP_ELEMS
+            _g3w_slot = _dsl * G3S_GRP_ELEMS
             if const_expr(DS_PAR):
                 _g3wb = ds_bases[0]
                 _g3w_slot = 0
@@ -4436,11 +4488,14 @@ def build_flash_attn_bwd_dkdv_module(
                 rocdl.s_setprio(0)
 
             if const_expr(HOIST_PIN):
-                _slot_pin = const_expr(head_local % LDS_SLOTS)
-                _q_trb, _do_trb = _pins["q"][_slot_pin], _pins["do"][_slot_pin]
-                if const_expr(Q_RING):
-                    _q_trb = _q_trb + fx.Index(ring[0])
-                    _do_trb = _do_trb + fx.Index(ring[1])
+                if const_expr(QDO_DB):
+                    _q_trb, _do_trb = (_pins["q"][0], _qsl * LDS_TOTAL), (_pins["do"][0], _qsl * LDS_TOTAL)
+                else:
+                    _slot_pin = const_expr(head_local % LDS_SLOTS)
+                    _q_trb, _do_trb = _pins["q"][_slot_pin], _pins["do"][_slot_pin]
+                    if const_expr(Q_RING):
+                        _q_trb = _q_trb + fx.Index(ring[0])
+                        _do_trb = _do_trb + fx.Index(ring[1])
                 if const_expr(half):
                     _q_trb = _q_trb + _hs * fx.Index(FQ_PAIR_HALF)
                     _do_trb = _do_trb + _hs * fx.Index(FQ_PAIR_HALF)
@@ -4881,7 +4936,7 @@ def build_flash_attn_bwd_dkdv_module(
                 assert not _g2_hs_q, "a handed-on GEMM2 d-tile was never emitted"
             return dv_cur, dk_cur, (_qdo_next if const_expr(Q_PREF) else [qdo, None])
 
-        def _q_body(q_start, inner, apply_mask, poff=None, half=False, hsel=None, nq=None):
+        def _q_body(q_start, inner, apply_mask, poff=None, half=False, hsel=None, nq=None, par=0):
             # inner (loop-carried) = [dv accs][dk accs] (+ [prev q under G3_QCARRY])
             # (+ [Q/dO][-delta, lse] under PF_QB).
             _dk_base = H_ACCS_V
@@ -4970,6 +5025,7 @@ def build_flash_attn_bwd_dkdv_module(
                     g3_prev=_g3_prev,
                     ds_bases=[fx.Index(_dsb[0]), fx.Index(_dsb[1])] if const_expr(DS_PAR) else None,
                     ring=[fx.Int32(v) for v in _rng] if const_expr(Q_RING) else None,
+                    par=par,
                 )
                 _qdo = _pf[0]
                 if const_expr(_pf[1] is not None):
@@ -5045,6 +5101,12 @@ def build_flash_attn_bwd_dkdv_module(
                 # The first trip's tile goes into slot 0; the first trip's drain waits for it.
                 _qdo_dma_mla(_pf0, 0, 0, ring=[fx.Int32(0), fx.Int32(0)])
                 _carry = _carry + [fx.Int32(0), fx.Int32(0)]
+            if const_expr(QDO_DB):
+                # Block 0's tiles go into slot 0 here; the carry holds block 1's fetch, which the
+                # first trip commits into slot 1 (see QDO_DB). The first trip's barrier publishes.
+                _qdo_commit(_qdo_issue(_pf0, 0), fx.Index(0))
+                _stage_ld_commit(_stage_ld_issue(_pf0), 0)
+                _pf0 = _desc_q2(fx.Index(1))
             _carry = _carry + _qdo_issue(_pf0, 0) + _stage_ld_issue(_pf0)
         loop_results = _carry
 
@@ -5125,9 +5187,19 @@ def build_flash_attn_bwd_dkdv_module(
                     # The waitcnt pass merges the loop header's entry state with its back edge, so a
                     # load the entry leaves young turns the head-step's lse wait into a full drain.
                     rocdl.s_waitcnt(0)
-            for q_start, inner in range(_unmask_start, seq_len_q_v, _step, init=loop_results):
-                _t = (q_start - _unmask_start) // fx.Index(_step)
-                loop_results = yield _q_body(_desc_q(_t), inner, False, nq=_desc_q(_t + fx.Index(1)))
+            if const_expr(QDO_DB):
+                # Two q blocks per trip, one per slot parity; a band's block count is even (the
+                # host requires Sq % (2 * BLOCK_Q) == 0). Each block prefetches the block after next.
+                for q_start, inner in range(_unmask_start, seq_len_q_v, 2 * _step, init=loop_results):
+                    _t = (q_start - _unmask_start) // fx.Index(_step)
+                    _mid = _q_body(_desc_q(_t), inner, False, nq=_desc_q2(_t + fx.Index(2)), par=0)
+                    loop_results = yield _q_body(
+                        _desc_q(_t + fx.Index(1)), _mid, False, nq=_desc_q2(_t + fx.Index(3)), par=1
+                    )
+            else:
+                for q_start, inner in range(_unmask_start, seq_len_q_v, _step, init=loop_results):
+                    _t = (q_start - _unmask_start) // fx.Index(_step)
+                    loop_results = yield _q_body(_desc_q(_t), inner, False, nq=_desc_q(_t + fx.Index(1)))
         else:
             if const_expr(CAUSAL):
                 for q_start, inner in range(_q_loop_start, _masked_upper, _step, init=_carry):
@@ -5142,7 +5214,8 @@ def build_flash_attn_bwd_dkdv_module(
             _gemm3(
                 loop_results[H_ACCS_V + H_ACCS],
                 GQA_GROUP_SIZE - 1,
-                (GQA_GROUP_SIZE - 1) % G3S_SLOTS,
+                # QDO_DB: the last block has parity 1 (an even block count)
+                1 if const_expr(QDO_DB) else (GQA_GROUP_SIZE - 1) % G3S_SLOTS,
                 # After the last trip's step the read base points at that trip's slot.
                 sbase=fx.Index(loop_results[H_ACCS_V + H_ACCS + 2]) if const_expr(DS_PAR) else None,
             )
@@ -5492,6 +5565,11 @@ _A16_EVENTS: dict = {}
 # there is no diagonal imbalance for a split to even out, and a single split stores dK/dV in
 # place: no slot workspace and no fold.
 _A16_NC_Q_SPLIT = 1
+# Shortest non-causal sequence the MHA D128 backward runs the double-buffered body for (QDO_DB). At S 512 a band
+# walks 16 q blocks and the second slot's prologue commit and the larger LDS footprint cost about what the saved
+# barriers buy (pair makespan +0.1 pp at Flux B32 / B64 in every run); from S 1024 the loop dominates (S 1024 -0.9 pp,
+# S 2048 -0.4 pp, S 4096 -1.5 pp).
+_QDO_DB_MIN_S = 1024
 # Causal a16 at D128: q_split 1 once the band dispatch alone is this many passes of the machine.
 # q_split 2 exists to spread a short dispatch and the diagonal's imbalance over more work-groups;
 # what it costs is a bf16 dK/dV slot per split (one more rounding of each partial) and the slot
@@ -6301,6 +6379,7 @@ def _get_bwd(
     band_lpt=False,
     ds_sm=False,
     in_strides=None,
+    qdo_db=False,
 ):
     ds_sm = bool(ds_sm and scale > 0)
     # batch_size stays in the key on every layout, because every body bakes it: SBHD into its
@@ -6330,6 +6409,7 @@ def _get_bwd(
         band_lpt,
         ds_sm,
         in_strides,
+        bool(qdo_db),
     )
     launchers = _BWD_CACHE.get(key)
     if launchers is None:
@@ -6382,6 +6462,9 @@ def _get_bwd(
             band_span=band_span,
             q_pref=(not _pair) or a16,
             g3_defer=_fuse_d128,
+            # Full attention walks every q block of the band, so on a long band the per-block rendezvous
+            # is the loop's to lose: two slots per tile and one barrier per block (see QDO_DB).
+            qdo_db=bool(qdo_db) and a16 and not causal and _fuse_d128 and Hq == Hkv,
             # Tie both GEMM2 chains to their own accumulators so the allocator stops routing
             # them through a scratch pool. A fused-half GEMM2 keeps two pack sets live, and
             # leaving either chain untied makes the allocator pay for that in accumulator moves.
@@ -6676,6 +6759,10 @@ def _dense_plan_noncausal(
     _assert_fusable(Hq, D)
     block_kv = _A16_BLOCK_KV
     n_bands = Skv // block_kv
+    # Long bands take the double-buffered body (QDO_DB); it walks two q blocks per loop trip, which
+    # Skv % _A16_BLOCK_KV covers.
+    qdo_db = Sq >= _QDO_DB_MIN_S
+    assert not qdo_db or Sq % (2 * _a16_block_q(D) * q_split) == 0
     dkdv_l, odo_l = _get_bwd(
         Hq,
         Hkv,
@@ -6695,6 +6782,7 @@ def _dense_plan_noncausal(
         causal=False,
         ds_sm=True,
         in_strides=in_strides,
+        qdo_db=qdo_db,
     )
     plan = (
         -1,
