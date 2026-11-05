@@ -216,3 +216,30 @@ def test_flydsl_noncausal_within_aiter_band(shape):
         ef, ea = _rel(f, r), _rel(a, r)
         print(f"{shape} {name}: flydsl {ef:.3e} aiter {ea:.3e}")
         assert ef <= 1.5 * ea + 1e-3, f"{name}: flydsl rel {ef:.3e} outside aiter's band ({ea:.3e})"
+
+
+def _fused_qkv_views(S, B, H, D, seed, pad=0):
+    """q / k / v as the strided [B, S, H, D] views of one fused [S, B, H, 3 D (+ pad)] projection (Flux single
+    blocks; ``pad`` makes the head stride odd, which no FlyDSL kernel can address)."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    qkv = torch.randn(S, B, H, 3 * D + pad, device="cuda", dtype=torch.bfloat16, generator=g)
+    return tuple(t.transpose(0, 1) for t in qkv[..., : 3 * D].split(D, dim=-1))
+
+
+def _resolve(q, k, v):
+    return attention_impl.resolve_flash_attn_backend(
+        varlen=False, user_backend=None, q=q, k=k, v=v, causal=False, qkv_format="sbhd", needs_backward=True
+    )
+
+
+def test_flydsl_gate_strided_sbhd():
+    """Strided sbhd the kernels cannot address (here: an odd head stride; the non-causal kernels take 16-byte aligned
+    strided views, test_attention_flydsl_strided.py) goes to aiter; aligned strided views and contiguous sbhd
+    go to FlyDSL."""
+    B, S, H, D = 2, 512, 8, 128
+    q, k, v = _fused_qkv_views(S, B, H, D, 4, pad=1)
+    assert not q.permute(1, 0, 2, 3).is_contiguous()
+    assert _resolve(q, k, v) != BackendType.FLYDSL
+    assert _resolve(*_fused_qkv_views(S, B, H, D, 4)) == BackendType.FLYDSL  # aligned: read in place
+    qc, kc, vc = (t.transpose(0, 1).contiguous().transpose(0, 1) for t in (q, k, v))
+    assert _resolve(qc, kc, vc) == BackendType.FLYDSL

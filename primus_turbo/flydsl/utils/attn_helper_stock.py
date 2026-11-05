@@ -620,6 +620,7 @@ class DualwaveSwpTraits:
             getattr(self, "PERSISTENT", 0),
             getattr(self, "SM_SCALE", None),
             self.XCD_Q_ORDER,
+            self.IN_STRIDES,
         )
 
 
@@ -647,6 +648,7 @@ def _make_dualwave_swp_traits(
     rows_per_wave=32,
     xcd_q_order=False,
     raw_q_scores=False,
+    in_strides=None,
 ):
     """Build gfx950 DUALWAVE_SWP compile-time layout traits.
 
@@ -657,7 +659,15 @@ def _make_dualwave_swp_traits(
     ``raw_q_scores`` feeds the raw bf16 Q to the score GEMM and applies sm*log2e to the fp32
     scores (aiter's order) instead of the bf16-prescaled Q: a consumer whose backward recomputes
     its scores from a prescaled Q (the all-gather-KV attention) must keep it False so its two
-    passes round the same way."""
+    passes round the same way.
+    ``in_strides`` (SBHD only): None for contiguous q / k / v, else their (seq, batch, head) element
+    strides as ((q), (k), (v)) -- strided views read in place (e.g. split from one fused QKV
+    projection). O stays contiguous."""
+    if in_strides is not None:
+        assert sbhd, "strided q / k / v: SBHD only"
+        assert head_dim_v is None or head_dim_v == head_dim, "strided q / k / v: equal head dims only"
+        in_strides = tuple(tuple(int(x) for x in st) for st in in_strides)
+        assert len(in_strides) == 3 and all(len(st) == 3 for st in in_strides)
     head_dim_v = head_dim if head_dim_v is None else head_dim_v
     assert rows_per_wave in (32, 64), f"rows_per_wave must be 32 or 64, got {rows_per_wave}"
     if rows_per_wave == 64:
@@ -783,6 +793,7 @@ def _make_dualwave_swp_traits(
         SBHD=bool(sbhd),
         HAS_SINK=bool(has_sink),
         XCD_Q_ORDER=bool(xcd_q_order),
+        IN_STRIDES=in_strides,
         # The CTA's lane state comes first and the job is bound after it (`bind_item`), so a
         # persistent or embedding kernel can bind its own jobs.
         BIND_JOB_LAST=False,
@@ -957,6 +968,18 @@ class DualwaveKernelContext:
         else:
             self.stride_o_n_v = self.stride_q_n_v // fx.Index(traits.HEAD_DIM) * fx.Index(traits.HEAD_DIM_V)
             self.stride_v_n_v = self.stride_kv_n_v // fx.Index(traits.HEAD_DIM) * fx.Index(traits.HEAD_DIM_V)
+        # Per-operand sequence strides. Contiguous: Q shares O's runtime row stride and K / V share
+        # theirs (one set of address terms, as always); strided views (traits.IN_STRIDES) take their
+        # own compile-time strides, O keeps the contiguous layout.
+        if const_expr(traits.IN_STRIDES is None):
+            self.q_seq_v = self.stride_q_n_v
+            self.k_seq_v = self.stride_kv_n_v
+            self.v_seq_v = self.stride_v_n_v
+        else:
+            (q_ss, _, _), (k_ss, _, _), (v_ss, _, _) = traits.IN_STRIDES
+            self.q_seq_v = fx.Index(q_ss)
+            self.k_seq_v = fx.Index(k_ss)
+            self.v_seq_v = self.k_seq_v if v_ss == k_ss else fx.Index(v_ss)
 
         if lds is None:
             lds = fx.SharedAllocator().allocate(shared_storage).peek()
@@ -1273,9 +1296,13 @@ class DualwaveKernelContext:
             self._dense_geometry()
 
         self.delta_i32 = fx.Int32(self.seqlen_kv_i32 - fx.Int32(self.seqlen_q_v))
-        self.q_gmem_elem_offset = self.q_start * self.stride_q_n_v + self.q_head_idx * traits.HEAD_DIM
-        self.kv_gmem_elem_offset = self.kv_head_idx * traits.HEAD_DIM
-        self.v_gmem_elem_offset = self.kv_head_idx * traits.HEAD_DIM_V
+        if const_expr(traits.IN_STRIDES is None):
+            q_hs, k_hs, v_hs = traits.HEAD_DIM, traits.HEAD_DIM, traits.HEAD_DIM_V
+        else:
+            (_, _, q_hs), (_, _, k_hs), (_, _, v_hs) = traits.IN_STRIDES
+        self.q_gmem_elem_offset = self.q_start * self.q_seq_v + self.q_head_idx * q_hs
+        self.kv_gmem_elem_offset = self.kv_head_idx * k_hs
+        self.v_gmem_elem_offset = self.kv_gmem_elem_offset if v_hs == k_hs else self.kv_head_idx * v_hs
 
         hq, hkv, d_qk, d_v = traits.NUM_HEADS_Q, traits.NUM_HEADS_KV, traits.HEAD_DIM, traits.HEAD_DIM_V
         b, q_tok, kv_tok = self.batch_idx, self.q_tok_base, self.kv_tok_base
@@ -1283,6 +1310,11 @@ class DualwaveKernelContext:
         self.o_div = self._batch_view(self.O, self.seqlen_q_v, self.stride_o_n_v, hq, d_v, b, q_tok)
         self.k_div = self._batch_view(self.K, self.seqlen_kv_v, self.stride_kv_n_v, hkv, d_qk, b, kv_tok)
         self.v_div = self._batch_view(self.V, self.seqlen_kv_v, self.stride_v_n_v, hkv, d_v, b, kv_tok)
+        if const_expr(traits.IN_STRIDES is not None):
+            q_st, k_st, v_st = traits.IN_STRIDES
+            self.q_div = self._strided_view(self.Q, self.seqlen_q_v, q_st, hq)
+            self.k_div = self._strided_view(self.K, self.seqlen_kv_v, k_st, hkv)
+            self.v_div = self._strided_view(self.V, self.seqlen_kv_v, v_st, hkv)
 
     def _bind_job_tiles(self):
         """The job's KV tile span and whether it has any work."""
@@ -1382,6 +1414,16 @@ class DualwaveKernelContext:
         else:
             off = tok_base * stride * fx.Index(traits.BF16_BYTES)
         return self._view(tensor, off, nrec_bytes, layout)
+
+    def _strided_view(self, tensor, seqlen, st, heads):
+        """A strided [S, B, H, D] view from its batch's first element: records end at the last
+        element the batch addresses ((S - 1) seq steps + the last head's row)."""
+        traits = self.traits
+        ss, bs, hs = st
+        extent = (seqlen - fx.Index(1)) * fx.Index(ss) + fx.Index((heads - 1) * hs + traits.HEAD_DIM)
+        layout = fx.make_layout(fx.Int32(extent), fx.Int32(1))
+        off = self.batch_idx * fx.Index(bs * traits.BF16_BYTES)
+        return self._view(tensor, off, extent * fx.Index(traits.BF16_BYTES), layout)
 
     def _grid_batch_index(self):
         return fx.Index(gpu.block_idx.z)
@@ -1594,12 +1636,12 @@ class DualwaveKernelContext:
                 qt, ks16 = ks // _qk16_k_steps(traits), ks % _qk16_k_steps(traits)
                 lane_d = paired_d if ks16 < QK16_PAIRED_STEPS else middle_d
                 elem_index = q_elem_offset + (
-                    (wave_q_offset + lane % 16 + traits.QT_ROW_STRIDE * qt) * self.stride_q_n_v
+                    (wave_q_offset + lane % 16 + traits.QT_ROW_STRIDE * qt) * self.q_seq_v
                     + (_qk16_step_d(ks16) + lane_d)
                 )
             else:
                 elem_index = q_elem_offset + (
-                    q_row_in_block * self.stride_q_n_v
+                    q_row_in_block * self.q_seq_v
                     + (ks * self.traits.K_STEP_QK + lane // 32 * self.traits.MFMA_LANE_K)
                 )
             q_i32_pack = fly.copy_atom_call_ssa(
@@ -2583,7 +2625,7 @@ class DualwaveKernelContext:
             self.k_div,
             self.NUM_DMA_K,
             self.kv_gmem_elem_offset,
-            self.stride_kv_n_v,
+            self.k_seq_v,
             chunk_fn=self._k_dma_chunk if self.traits.QK_MFMA16 else None,
             pieces=pieces,
         )
@@ -2629,7 +2671,7 @@ class DualwaveKernelContext:
             self.v_div,
             self.NUM_DMA_V,
             self.v_gmem_elem_offset,
-            self.stride_v_n_v,
+            self.v_seq_v,
             chunk_fn=(lambda d, line: self.v16_dma_d_bucket) if self.traits.PV_MFMA16 else None,
             pieces=pieces,
         )

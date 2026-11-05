@@ -53,6 +53,7 @@ from primus_turbo.pytorch.kernels.attention.attention_flydsl_impl import (
     flash_attn_sbhd_flydsl_forward_impl,
     flash_attn_varlen_flydsl_forward_impl,
     flydsl_noncausal_bwd_unsupported,
+    flydsl_sbhd_strided_unsupported,
 )
 from primus_turbo.pytorch.kernels.attention.attention_hipkittens_impl import (
     flash_attn_sbhd_hipkittens_forward_impl,
@@ -323,6 +324,20 @@ class DenseAttnFwdFlydslBackend(KernelBackend):
         # the [s,b,h,d] view of these [b,s,h,d]-shaped tensors with no copy. Everything else goes
         # to aiter.
         if not _sbhd_layout(q, qkv_format):
+            return False
+        # Contiguous sbhd q / k / v reach every kernel; strided sbhd views only where
+        # flydsl_sbhd_strided_unsupported says the kernels read them in place. Other strided sbhd goes to aiter.
+        if (
+            flydsl_sbhd_strided_unsupported(
+                *(t.permute(1, 0, 2, 3) for t in (q, k, v)),
+                causal,
+                window_size,
+                sink,
+                deterministic=kwargs.get("deterministic", False),
+                backward=kwargs.get("needs_backward", True),
+            )
+            is not None
+        ):
             return False
         if not _gqa_group_ok(q.shape[2], k.shape[2], q.shape[3]) or not _sink_ok(sink, q.shape[2]):
             return False
@@ -612,8 +627,14 @@ class FlashAttnDenseDispatcher(AutoKernelDispatcher):
             dropout_p != 0.0,
             bias is not None,
             alibi_slopes is not None,
-            # The gfx950 MLA kernels have no deterministic path.
+            # the strides decide eligibility too (FlyDSL gfx950, see flydsl_sbhd_strided_unsupported)
+            q.stride(),
+            k.stride(),
+            v.stride(),
+            # and so do these: FlyDSL's non-causal and strided gates depend on the backward that will follow,
+            # and the gfx950 MLA kernels have no deterministic path
             bool(kwargs.get("deterministic", False)),
+            bool(kwargs.get("needs_backward", True)),
         )
 
 

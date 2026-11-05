@@ -49,6 +49,7 @@ from primus_turbo.pytorch.kernels.attention.attention_flydsl_impl import (
     flash_attn_sbhd_flydsl_forward_impl,
     flash_attn_varlen_flydsl_backward_impl,
     flash_attn_varlen_flydsl_forward_impl,
+    flydsl_sbhd_strided_unsupported,
 )
 from primus_turbo.pytorch.kernels.attention.attention_gluon_impl import (
     flash_attn_gluon_forward_impl,
@@ -170,7 +171,7 @@ class FlashAttnFunc(torch.autograd.Function):
         if backend == BackendType.HIPKITTENS:
             # Same sbhd precondition as FlyDSL's gfx950 kernels below, and for the same reason.
             assert _sbhd_layout(q, qkv_format), f"hipkittens dense attention is sbhd only, got {qkv_format}"
-            q_s, k_s, v_s = (t.permute(1, 0, 2, 3) for t in (q, k, v))
+            q_s, k_s, v_s = (t.permute(1, 0, 2, 3).contiguous() for t in (q, k, v))  # no-op unless strided
             out_s, lse = flash_attn_sbhd_hipkittens_forward_impl(
                 q_s,
                 k_s,
@@ -275,6 +276,22 @@ class FlashAttnFunc(torch.autograd.Function):
                 q_s, k_s, v_s = (t.contiguous() for t in (q_s, k_s, v_s))
                 out_s, lse = flash_attn_flydsl_gfx950_mla_forward_impl(q_s, k_s, v_s, softmax_scale)
             else:
+                # strided sbhd the kernels take is read in place; any other is copied to contiguous
+                # sbhd (the dispatcher does not name FlyDSL for it; this covers a direct call)
+                if (
+                    flydsl_sbhd_strided_unsupported(
+                        q_s,
+                        k_s,
+                        v_s,
+                        causal,
+                        window_size,
+                        sink,
+                        deterministic=deterministic,
+                        backward=is_grad_enabled and _any_requires_grad(q, k, v, sink),
+                    )
+                    is not None
+                ):
+                    q_s, k_s, v_s = (t.contiguous() for t in (q_s, k_s, v_s))
                 out_s, lse = flash_attn_sbhd_flydsl_forward_impl(
                     q_s,
                     k_s,
