@@ -632,7 +632,8 @@ _MXFP4_MID_SYNC = 0
 _MXFP4_MBLK = (4, 8)
 
 # Leading share of a phase's free MFMA slots its g2s spread over: the phase barrier drains
-# every g2s, so the MFMAs after the last one hide that drain.
+# every g2s, so the MFMAs after the last one hide that drain. A body under the deferred B
+# drain (below) spreads them over every free slot: its barrier waits for the A g2s only.
 _MXFP4_G2S_SPAN = 0.7
 
 # The full-tile K-loop body's phase barrier drains only the A g2s; the B g2s (issued last, and
@@ -1336,7 +1337,8 @@ class MfmaScaleFp4:
                 _g0 = _pbar + 1 if _pre else 0
                 _free = [mi for mi in range(_g0, len(mlist)) if mi not in _rfslot]
                 _n = len(g2sl)
-                _free = _free[: max(_n, int(len(_free) * _MXFP4_G2S_SPAN))]
+                if not (_DEFB and not half):
+                    _free = _free[: max(_n, int(len(_free) * _MXFP4_G2S_SPAN))]
                 _fgap = max(len(_free) // max(_n, 1), 1)
                 for _k, _fi in enumerate(_free):
                     if (_k % _fgap == 0) and len(_gset) < _n:
