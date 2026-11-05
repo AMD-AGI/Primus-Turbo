@@ -43,6 +43,7 @@ from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import (
     gemm_mxfp4_dglu_quant_flydsl_kernel,
     gemm_mxfp4_flydsl_kernel,
     gemm_mxfp4_glu_quant_flydsl_kernel,
+    mxfp4_packed_scale_block_n,
 )
 from primus_turbo.pytorch.core.backend import (
     AutoKernelDispatcher,
@@ -375,15 +376,21 @@ class GEMMFP4FlyDSLBackend(KernelBackend):
         if kwargs.get("preshuffled"):
             return kwargs
         a, b = kwargs["a"], kwargs["b"]
-        k128 = (a.size(1) * 2) // 128
+        k = a.size(1) * 2
+        k128 = (k + 255) // 256 * 2
+        # The slab has the size the launch reads (its N tile, K on 256): the GEMM rejects packed
+        # scales of another size.
+        block_n = mxfp4_packed_scale_block_n(
+            a.size(0), b.size(0), k, allow_narrow_n_tile=kwargs.get("allow_narrow_n_tile", True)
+        )
 
-        def _slab(dim):
-            return torch.empty((dim + 255) // 256 * 256 * k128, dtype=torch.int32, device=a.device)
+        def _slab(dim, tile=256):
+            return torch.empty((dim + tile - 1) // tile * 256 * k128, dtype=torch.int32, device=a.device)
 
         return {
             **kwargs,
             "a_scale_inv": _slab(a.size(0)),
-            "b_scale_inv": _slab(b.size(0)),
+            "b_scale_inv": _slab(b.size(0), block_n),
             "preshuffled": True,
         }
 

@@ -18,13 +18,13 @@ import torch
 
 pytest.importorskip("flydsl")
 
-from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel as G  # noqa: E402
+from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel_stock as G  # noqa: E402
 from primus_turbo.pytorch.core.low_precision import (  # noqa: E402
     Float4QuantConfig,
     ScalingGranularity,
     ScalingRecipe,
 )
-from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl as I  # noqa: E402
+from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl_stock as I  # noqa: E402
 from primus_turbo.pytorch.ops.quantization import quantize_fp4  # noqa: E402
 
 # The launch before the one-tile default: the persistent walk (the N tile was already the default).
@@ -235,6 +235,12 @@ def test_every_launch_shape_is_bit_identical(M, N, K, out_dtype):
             a, a_sp, b, b_sp, out_dtype=out_dtype, scales_prepacked=True, k=K, **kw
         )
         assert torch.equal(out, packed), kw
+        # stating the tile they were packed for changes nothing where it is the launch's
+        bn = G.mxfp4_packed_scale_block_n(M, N, K, allow_narrow_n_tile=narrow)
+        stated = G.gemm_mxfp4_flydsl_kernel(
+            a, a_sp, b, b_sp, out_dtype=out_dtype, scales_prepacked=True, k=K, packed_scale_block_n=bn, **kw
+        )
+        assert torch.equal(out, stated), kw
 
 
 @pytest.mark.parametrize("tpw", [0, G._MXFP4_TPW_MAX + 1])
@@ -244,6 +250,70 @@ def test_max_tiles_per_wg_is_validated(tpw):
     a_s = torch.zeros((256, 8), dtype=torch.uint8)
     with pytest.raises(AssertionError, match="max_tiles_per_wg"):
         G.gemm_mxfp4_flydsl_kernel(a, a_s, a, a_s, max_tiles_per_wg=tpw)
+
+
+def _packed(dim, K, tile):
+    """A packed scale slab (int32 dwords) of the size a ``tile``-wide tile's layout has."""
+    return torch.zeros((dim + tile - 1) // tile * 256 * ((K + 255) // 256 * 2), dtype=torch.int32)
+
+
+def _prepacked_call(M, N, K, a_tile, b_tile, **kw):
+    """A prepacked call on CPU tensors: the tile checks run before anything touches a device."""
+    a = torch.zeros((M, K // 2), dtype=torch.uint8)
+    b = torch.zeros((N, K // 2), dtype=torch.uint8)
+    return G.gemm_mxfp4_flydsl_kernel(
+        a, _packed(M, K, a_tile), b, _packed(N, K, b_tile), scales_prepacked=True, k=K, **kw
+    )
+
+
+@pytest.mark.parametrize("narrow", [True, False])
+def test_prepacked_scales_of_the_other_tile_raise(narrow, ncu_256):
+    # The narrow-pick shape: 192-wide by default, 256-wide with the contention-aware option. Scales
+    # packed for the tile the launch does not pick used to be read as the wrong layout, silently.
+    M, N, K = _NARROW_PICK
+    picked = G.mxfp4_packed_scale_block_n(M, N, K, allow_narrow_n_tile=narrow)
+    other = 256 if picked == 192 else 192
+    assert picked == (192 if narrow else 256)
+    # the buffer size gives it away ...
+    with pytest.raises(ValueError, match=f"layout of a {picked}-wide tile"):
+        _prepacked_call(M, N, K, 256, other, allow_narrow_n_tile=narrow)
+    # ... and so does the stated tile, before the sizes are looked at
+    with pytest.raises(ValueError, match=f"packed for a {other}-wide N tile"):
+        _prepacked_call(M, N, K, 256, picked, allow_narrow_n_tile=narrow, packed_scale_block_n=other)
+
+
+def test_stated_tile_catches_what_the_size_cannot(ncu_256):
+    # N = 384: two 192-wide tiles or two 256-wide ones, so both layouts have the same size, and at
+    # K = 8192 the default launch picks the 192 tile. Only the stated tile can tell them apart.
+    M, N, K = 1024, 384, 8192
+    assert G.mxfp4_packed_scale_block_n(M, N, K) == 192
+    assert _packed(N, K, 192).numel() == _packed(N, K, 256).numel()
+    with pytest.raises(ValueError, match="packed for a 256-wide N tile"):
+        _prepacked_call(M, N, K, 256, 256, packed_scale_block_n=256)
+
+
+def test_prepacked_a_scale_of_the_wrong_shape_raises(ncu_256):
+    # A slab packed for twice the rows: the A tile never narrows, so only the size is wrong.
+    M, N, K = 1024, 1024, 1024
+    a = torch.zeros((M, K // 2), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="packed a_scale holds"):
+        G.gemm_mxfp4_flydsl_kernel(
+            a, _packed(2 * M, K, 256), a, _packed(N, K, 256), scales_prepacked=True, k=K
+        )
+
+
+def test_flydsl_tuning_slab_has_the_launch_tile_size(ncu_256):
+    # The autotune times FlyDSL on a packed slab; it must be the size the launch reads, or the
+    # tile check above would take FlyDSL out of the race on every shape the default narrows.
+    M, N, K = _NARROW_PICK
+    a = torch.zeros((M, K // 2), dtype=torch.uint8)
+    b = torch.zeros((N, K // 2), dtype=torch.uint8)
+    for narrow in (True, False):
+        kw = I.GEMMFP4FlyDSLBackend.tuning_kwargs(a=a, b=b, allow_narrow_n_tile=narrow)
+        bn = G.mxfp4_packed_scale_block_n(M, N, K, allow_narrow_n_tile=narrow)
+        assert kw["preshuffled"]
+        assert kw["a_scale_inv"].numel() == _packed(M, K, 256).numel()
+        assert kw["b_scale_inv"].numel() == _packed(N, K, bn).numel()
 
 
 def test_gemm_fp4_contention_aware_config_same_bits(monkeypatch):
