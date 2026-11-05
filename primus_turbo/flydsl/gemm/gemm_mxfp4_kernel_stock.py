@@ -4150,6 +4150,32 @@ def _mxfp4_args(ops, c, prepacked):
     return (a8, b8, c, a_raw, b_raw, a_sp, b_sp, M, N, c, c, stream)
 
 
+def _check_packed_scale_tile(a_sp, b_sp, M, N, K, block_m, block_n, packed_block_n, allow_narrow_n_tile):
+    """Raise ``ValueError`` where packed scales cannot be the layout this launch reads.
+
+    The layout is tiled for one (block_m, block_n), and the launch picks block_n from the shape and
+    ``allow_narrow_n_tile``; read with the other tile, the scales give a wrong result and no error.
+    A stated tile (``packed_block_n``) must equal the launch's. Each buffer must hold
+    ``ceil(dim / tile) * 256 * K128`` dwords: the 192 and 256 tiles differ in size on every N
+    except 192, 384 and 576, so this also catches most unstated mismatches."""
+    if packed_block_n is not None and packed_block_n != block_n:
+        raise ValueError(
+            f"MXFP4 scales were packed for a {packed_block_n}-wide N tile, but this launch "
+            f"(M={M}, N={N}, K={K}, allow_narrow_n_tile={allow_narrow_n_tile}) uses a {block_n}-wide one: "
+            "pack them with the allow_narrow_n_tile the call gets (mxfp4_packed_scale_block_n)"
+        )
+    k128 = (K + 255) // 256 * 2
+    for name, sp, dim, tile in (("a_scale", a_sp, M, block_m), ("b_scale", b_sp, N, block_n)):
+        want = ceildiv(dim, tile) * 256 * k128
+        got = sp.numel() * sp.element_size() // 4
+        if got != want:
+            raise ValueError(
+                f"packed {name} holds {got} dwords, but this launch (M={M}, N={N}, K={K}, "
+                f"allow_narrow_n_tile={allow_narrow_n_tile}) reads {want}: the layout of a {tile}-wide tile. "
+                "Scales packed for another tile or shape give wrong results"
+            )
+
+
 def gemm_mxfp4_flydsl_kernel(
     a: torch.Tensor,
     a_scale: torch.Tensor,
@@ -4171,6 +4197,7 @@ def gemm_mxfp4_flydsl_kernel(
     rank_b: "torch.Tensor | None" = None,
     max_tiles_per_wg: int = _MXFP4_GEMM_TPW_DEFAULT,
     allow_narrow_n_tile: bool = True,
+    packed_scale_block_n: "int | None" = None,
 ) -> torch.Tensor:
     """MXFP4 dense NT GEMM for gfx950: A [M, K] and B [N, K] fp4, C = a @ b^T, M/N/K on 64.
     The contraction comes from ``a_scale``/``b_scale`` (canonical E8M0, [dim, K/32]) and the
@@ -4188,6 +4215,12 @@ def gemm_mxfp4_flydsl_kernel(
       collective (``Float4QuantConfig.use_contention_aware_launch``). Scales packed for this
       call (``preshuffle_mxfp4_scales``, ``mxfp4_packed_scale_block_n``) must be packed with
       the same value.
+
+    Packed scales (``scales_prepacked=True``) are tiled for one N tile, and a flat buffer does not
+    say which. ``packed_scale_block_n``, when given, is the N tile they were packed for
+    (``mxfp4_packed_scale_block_n``); a launch that picks another tile raises ``ValueError``
+    instead of reading them wrong. Either way each packed buffer must hold exactly the packed
+    size of the launch's tile, or the call raises ``ValueError``.
     """
     assert a.dim() == 2 and b.dim() == 2, "a, b must be 2D"
     assert out_dtype in (torch.bfloat16, torch.float16), "mxfp4 FlyDSL store emits bf16/fp16"
@@ -4252,13 +4285,23 @@ def gemm_mxfp4_flydsl_kernel(
         assert K % 256 == 0, f"rank folding needs a 256-aligned K, got {K}"
         _rank_seed = rank_a.shape[1]
 
+    Kw = (K + 255) // 256 * 256  # loop + packed-scale extent
+    # Tile extents: functions of (M, N, K) and ``allow_narrow_n_tile``. The tile is not implied
+    # by the shape, so the engine key below and the workspace key carry ``_bn`` / ``_bm``, and
+    # `preshuffle_mxfp4_scales` derives the same ones from the same option.
+    _bn = _mxfp4_pick_block_n(M, N, Kw, allow_narrow=allow_narrow_n_tile)
+    _bm = _mxfp4_pick_block_m(M, N, Kw)
+    if scales_prepacked:
+        _check_packed_scale_tile(
+            a_scale, b_scale, M, N, K, _bm, _bn, packed_scale_block_n, allow_narrow_n_tile
+        )
+
     stream = torch.cuda.current_stream()
     # Fused path: a single @flyc.jit stub enqueues the A+B scale preshuffle
     # then the GEMM on this stream -- one host dispatch, no separate launch/sync. The preshuffle
     # repacks canonical E8M0 into the caller-owned packed workspace (a_sp/b_sp); the quant stays
     # generic. Workspace cached per shape (stable across graph replays); the timed autotune
     # includes the fixed preshuffle so the config ranking is preserved.
-    Kw = (K + 255) // 256 * 256  # loop + packed-scale extent
     _k_real = None if K == Kw else K  # None keeps the aligned shapes' launch key unchanged
     if Kb_a == K // 2 and Kb_b == K // 2:
         _row_b = None
@@ -4266,11 +4309,6 @@ def gemm_mxfp4_flydsl_kernel(
         _row_b = Kb_a
     else:
         _row_b = (Kb_a, Kb_b)
-    # Tile extents: functions of (M, N, K) and ``allow_narrow_n_tile``. The tile is not implied
-    # by the shape, so the engine key below and the workspace key carry ``_bn`` / ``_bm``, and
-    # `preshuffle_mxfp4_scales` derives the same ones from the same option.
-    _bn = _mxfp4_pick_block_n(M, N, Kw, allow_narrow=allow_narrow_n_tile)
-    _bm = _mxfp4_pick_block_m(M, N, Kw)
     if scales_prepacked:
         # The caller already holds the packed layout, so there is nothing to repack and no
         # workspace to own: the scale tensors go straight in as the GEMM's packed operands.
