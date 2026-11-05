@@ -1153,11 +1153,14 @@ def build_flash_attn_dualwave_swp_module(
     gqa_merge=None,
     sbhd=False,
     has_sink=False,
+    in_strides=None,
 ):
     """Build a DUALWAVE_SWP flash_attn launcher for D=64/128 bf16/f16 on gfx950.
 
     Supports dense (SBHD) and varlen packed QKV (THD) layouts. has_sink folds a learned
     per-q-head attention sink (SINK[Hq] fp32) into the online-softmax denominator.
+    ``in_strides`` (SBHD): strided q / k / v views, see ``_make_dualwave_swp_traits``; the
+    launch then takes each view from its first element (O stays contiguous SBHD).
     """
     gpu_arch = get_hip_arch()
 
@@ -1192,6 +1195,7 @@ def build_flash_attn_dualwave_swp_module(
         gqa_merge=gqa_merge,
         sbhd=sbhd,
         has_sink=has_sink,
+        in_strides=in_strides,
         # Non-causal: aiter's order, raw Q to the score GEMM and sm*log2e on the fp32 scores; the
         # backward (flash_attn_bwd_stock.py) recomputes P the same way. Causal keeps the bf16-prescaled
         # Q: the fused consumers that compare with this path bit for bit (Ulysses mega-attention) and

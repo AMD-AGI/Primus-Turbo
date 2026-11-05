@@ -32,6 +32,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 from flydsl.runtime.device import get_rocm_arch as get_hip_arch
 from flydsl.utils.smem_allocator import SmemAllocator, SmemPtr
 
+from primus_turbo.flydsl.attention import sbhd_strides as _ss
 from primus_turbo.flydsl.utils import buffer_ops
 from primus_turbo.flydsl.utils.attn_helper import daz_denormal_fpenv
 from primus_turbo.flydsl.utils.gemm_helper import xcd_remap_pid
@@ -295,6 +296,8 @@ def build_flash_attn_bwd_odo_module(
     fill_img=False,
     bat_lo=0,
     bat_all=None,
+    o_strides=None,  # SBHD only: (seq, batch, head) element strides of a strided O view (None: contiguous)
+    do_strides=None,  # same for dO
 ):
     """Identity-delta ("odo") kernel: DELTA[b,hq,s] = -sum_d O[b,s,hq,d]*dO[b,s,hq,d].
 
@@ -347,6 +350,10 @@ def build_flash_attn_bwd_odo_module(
     FILL_IMG = bool(fill_img)
     BAT_LO = int(bat_lo)
     assert bat_all is None or (sbhd and not token_major), "odo batch sub-range is SBHD-only"
+    STRIDED = o_strides is not None or do_strides is not None
+    assert not STRIDED or (sbhd and bat_all is None and not BAT_LO), "strided O / dO: plain SBHD only"
+    # (seq, batch, head) of O and dO; a None one is contiguous [S, B, Hq, D] (batch from the launch)
+    O_ST, DO_ST = (None if st is None else tuple(int(x) for x in st) for st in (o_strides, do_strides))
 
     @flyc.kernel(name="flash_attn_bwd_odo_kernel", known_block_size=[BLOCK, 1, 1])
     def flash_attn_bwd_odo_kernel(
@@ -421,8 +428,24 @@ def build_flash_attn_bwd_odo_module(
         # This lane's 16 B slice of the row; both loads are in flight before either is used.
         # Both streams non-temporal: O/dO is touched once and the set outruns LLC (same for dQ reduce).
         off = base + chunk * fx.Index(VEC)
-        ov = buffer_ops.buffer_load(o_rsrc, off, vec_width=VEC, dtype=elem_dtype_l, cache_modifier=2)
-        dv = buffer_ops.buffer_load(do_rsrc, off, vec_width=VEC, dtype=elem_dtype_l, cache_modifier=2)
+        o_off, do_off = off, off
+        if const_expr(STRIDED):  # O / dO through their own strides; DELTA / IMG keep the contiguous offset
+            if const_expr(O_ST is not None):
+                o_off = (
+                    s * fx.Index(O_ST[0])
+                    + b * fx.Index(O_ST[1])
+                    + hq * fx.Index(O_ST[2])
+                    + chunk * fx.Index(VEC)
+                )
+            if const_expr(DO_ST is not None):
+                do_off = (
+                    s * fx.Index(DO_ST[0])
+                    + b * fx.Index(DO_ST[1])
+                    + hq * fx.Index(DO_ST[2])
+                    + chunk * fx.Index(VEC)
+                )
+        ov = buffer_ops.buffer_load(o_rsrc, o_off, vec_width=VEC, dtype=elem_dtype_l, cache_modifier=2)
+        dv = buffer_ops.buffer_load(do_rsrc, do_off, vec_width=VEC, dtype=elem_dtype_l, cache_modifier=2)
         if const_expr(FILL_IMG):
             img_rsrc = buffer_ops.create_buffer_resource(
                 IMG, max_size=False, num_records_bytes=_raw(total * fx.Index(HEAD_DIM * 2))
@@ -1465,6 +1488,10 @@ def build_flash_attn_bwd_dkdv_module(
     # error is the bf16 atomics themselves. The fold moves from dK's store to dV's, and the K
     # repack loses its multiply.
     ds_sm=False,
+    # in_strides: strided SBHD q / k / v / dO views read in place, as (seq, batch, head) element strides per
+    # operand, ((q), (k), (v), (dO)); None = all contiguous. Non-causal a16 body only; dK / dV / dQ stay
+    # contiguous SBHD.
+    in_strides=None,
 ):
     """Build the dK/dV KV-outer backward launcher (clean mirror of the forward).
 
@@ -1770,6 +1797,18 @@ def build_flash_attn_bwd_dkdv_module(
     # LDS row of the Q and K tiles. 192 is padded to 256 so the (row&7)<<4 column XOR stays
     # inside the row; the pad columns are never read.
     QK_ROW = 256 if HEAD_DIM == 192 else HEAD_DIM
+    # Input strides (seq, batch, head) of Q / K / V / dO; the contiguous ones are the layout above.
+    IN_STRIDED = in_strides is not None
+    if IN_STRIDED:
+        assert sbhd and not CAUSAL and not varlen and not band_span and not MLA, (
+            "strided inputs: non-causal dense SBHD"
+        )
+        Q_ST, K_ST, V_ST, DO_ST = (tuple(int(x) for x in st) for st in in_strides)
+    else:
+        Q_ST = (RD_STRIDE_Q, STRIDE_TOKEN_Q, HEAD_DIM)
+        K_ST = (RD_STRIDE_KV, STRIDE_TOKEN_KV, HEAD_DIM)
+        V_ST = (RD_STRIDE_V, STRIDE_TOKEN_V, HD_V)
+        DO_ST = (RD_STRIDE_DO, STRIDE_TOKEN_DO, HD_V)
 
     Q_STRIDE = HEAD_DIM
     LDS_TILE = BLOCK_Q * (QK_ROW if MLA else Q_STRIDE)
@@ -1797,6 +1836,7 @@ def build_flash_attn_bwd_dkdv_module(
     # ring would retire the staging pair's WAR barrier too, but the register cost of a
     # second live slot outweighs that barrier's price on this body.
     Q_PREF = bool(q_pref) and ENABLE_DMA and not PF_RING and DMA_GRP == 1
+    assert not IN_STRIDED or ENABLE_DMA, "strided inputs: the DMA / prefetched Q / dO paths only"
     # gfx950 has one in-order vmcnt, so D128 issues this fetch at point 0 to keep the dQ partial
     # stores in flight. D64 issues it at the head-step top instead: the tile is waited on a whole
     # head-step later, three times the cover, and the extra live loads do not move the count.
@@ -2340,6 +2380,15 @@ def build_flash_attn_bwd_dkdv_module(
         def global_idx_v(token_idx, col):
             return token_idx * RD_STRIDE_V + kv_head_idx * HD_V + col
 
+        def _global_idx_in(st):
+            """Element index into a K / V input of strides ``st`` (the contiguous ones: global_idx_kv /
+            global_idx_v)."""
+            if const_expr(st == K_ST and not IN_STRIDED):
+                return global_idx_kv
+            if const_expr(st == V_ST and not IN_STRIDED):
+                return global_idx_v
+            return lambda token_idx, col: token_idx * st[0] + kv_head_idx * st[2] + col
+
         def kv_row_of(nt, h=0):
             return kv_row_wave + fx.Index(h * BKV_H + nt * N_TILE) + lane16
 
@@ -2482,6 +2531,20 @@ def build_flash_attn_bwd_dkdv_module(
         # ---- Per-batch descriptors (batch base folded into SRD base). ----
         _q_nrec_bytes = _raw(seq_len_q_v * fx.Index(RD_STRIDE_Q * 2))
         _q_batch_byte_off = _raw(_q_ptr_batch_off * fx.Index(2))
+
+        def _in_rsrc(T, st, heads, seq_len_v):
+            """Buffer resource over a strided input from this batch's first element to the last element the batch
+            addresses ((S - 1) seq steps + the last head's row)."""
+            _ext = (seq_len_v - fx.Index(1)) * fx.Index(st[0] * 2) + fx.Index(
+                ((heads - 1) * st[2] + HEAD_DIM) * 2
+            )
+            return buffer_ops.create_buffer_resource(
+                T,
+                max_size=False,
+                num_records_bytes=_raw(_ext),
+                base_byte_offset=_raw(batch_idx * fx.Index(st[1] * 2)),
+            )
+
         _kv_nrec_bytes = _raw(seq_len_k_v * fx.Index(RD_STRIDE_KV * 2))
         if const_expr(sbhd and BAND_LIFT):
             # The group enters K/V at its own first kv row; num_records then covers exactly
@@ -2505,23 +2568,27 @@ def build_flash_attn_bwd_dkdv_module(
                     )
                 )
             )
-        k_rsrc = buffer_ops.create_buffer_resource(
-            K, max_size=False, num_records_bytes=_kv_rd_nrec, base_byte_offset=_kv_batch_byte_off
-        )
-        if const_expr(MLA):
-            _v_nrec_bytes = _raw(seq_len_k_v * fx.Index(RD_STRIDE_V * 2))
-            v_rsrc = buffer_ops.create_buffer_resource(
-                V,
-                max_size=False,
-                num_records_bytes=_v_nrec_bytes,
-                base_byte_offset=_raw(
-                    (batch_idx if const_expr(sbhd) else kv_tok_base) * fx.Index(STRIDE_TOKEN_V * 2)
-                ),
-            )
+        if const_expr(IN_STRIDED):
+            k_rsrc = _in_rsrc(K, K_ST, NUM_HEADS_KV, seq_len_k_v)
+            v_rsrc = _in_rsrc(V, V_ST, NUM_HEADS_KV, seq_len_k_v)
         else:
-            v_rsrc = buffer_ops.create_buffer_resource(
-                V, max_size=False, num_records_bytes=_kv_rd_nrec, base_byte_offset=_kv_batch_byte_off
+            k_rsrc = buffer_ops.create_buffer_resource(
+                K, max_size=False, num_records_bytes=_kv_rd_nrec, base_byte_offset=_kv_batch_byte_off
             )
+            if const_expr(MLA):
+                _v_nrec_bytes = _raw(seq_len_k_v * fx.Index(RD_STRIDE_V * 2))
+                v_rsrc = buffer_ops.create_buffer_resource(
+                    V,
+                    max_size=False,
+                    num_records_bytes=_v_nrec_bytes,
+                    base_byte_offset=_raw(
+                        (batch_idx if const_expr(sbhd) else kv_tok_base) * fx.Index(STRIDE_TOKEN_V * 2)
+                    ),
+                )
+            else:
+                v_rsrc = buffer_ops.create_buffer_resource(
+                    V, max_size=False, num_records_bytes=_kv_rd_nrec, base_byte_offset=_kv_batch_byte_off
+                )
         # DK/DV point at this split's slot of the [B, q_split, S, Hkv, D] workspace
         # (slot index = batch*q_split + split_idx); one WG writes it exactly once.
         if const_expr(sbhd and BAND_LIFT):
@@ -2638,7 +2705,10 @@ def build_flash_attn_bwd_dkdv_module(
         # Q_STRIDE == head_dim, so the swizzled LDS layout matches the forward's K
         # DMA path verbatim (LDS[row][c] = Global[row][c ^ ((row&3)<<4)]); both the
         # normal read (_a_idx) and the transpose read (_read_tr) expect that layout.
-        if const_expr(ENABLE_DMA):
+        if const_expr(ENABLE_DMA and IN_STRIDED):
+            q_rsrc = _in_rsrc(Q, Q_ST, NUM_HEADS_Q, seq_len_q_v)
+            do_rsrc = _in_rsrc(DO, DO_ST, NUM_HEADS_Q, seq_len_q_v)
+        elif const_expr(ENABLE_DMA):
             q_rsrc = buffer_ops.create_buffer_resource(
                 Q, max_size=False, num_records_bytes=_q_nrec_bytes, base_byte_offset=_q_batch_byte_off
             )
@@ -2653,6 +2723,7 @@ def build_flash_attn_bwd_dkdv_module(
                 do_rsrc = buffer_ops.create_buffer_resource(
                     DO, max_size=False, num_records_bytes=_q_nrec_bytes, base_byte_offset=_q_batch_byte_off
                 )
+        if const_expr(ENABLE_DMA):
             lds_base_idx = buffer_ops.extract_base_index(lds, address_space=3)
             DMA_BYTES = 16
             DMA_BATCH_BYTES = BLOCK_SIZE * DMA_BYTES
@@ -2718,7 +2789,7 @@ def build_flash_attn_bwd_dkdv_module(
                 poff (FQ_PAIR) sources the tile's second half-tile poff rows further on
                 instead of BLOCK_Q/2, pairing two non-adjacent halves in one tile.
                 """
-                bases = []
+                bases, rows = [], []
                 for d in range_constexpr(NUM_DMA_Q):
                     block = tid // fx.Index(16) + fx.Index(d * ROWS_PER_DMA_BATCH)
                     lane_in_block = tid % fx.Index(16)
@@ -2738,7 +2809,11 @@ def build_flash_attn_bwd_dkdv_module(
                     _src_row = tile_start + row_in_tile
                     if const_expr(poff is not None and d >= NUM_DMA_Q // 2):
                         _src_row = _src_row + poff - fx.Index(BLOCK_Q // 2)
-                    bases.append(_src_row * fx.Index(RD_STRIDE_Q * 2) + col_byte)
+                    bases.append(_src_row * fx.Index(Q_ST[0] * 2) + col_byte)
+                    rows.append((_src_row, col_byte))
+                if const_expr(DO_ST[0] != Q_ST[0]):
+                    # dO's own row stride: its bases follow Q's in the list (see _dma_head)
+                    bases = bases + [_r * fx.Index(DO_ST[0] * 2) + _c for _r, _c in rows]
                 return bases
 
             if const_expr(not DMA_SHARED_PTR):
@@ -2751,7 +2826,7 @@ def build_flash_attn_bwd_dkdv_module(
                     for sl in range_constexpr(LDS_SLOTS)
                 ]
 
-            def coop_dma_tile(src_rsrc, lds_dst, bases, q_head):
+            def coop_dma_tile(src_rsrc, lds_dst, bases, q_head, head_stride=HEAD_DIM):
                 """DMA a BLOCK_Q x head_dim Q/dO tile into the swizzled LDS layout.
 
                 lds_dst is either the per-batch pointer list or, on the shared-pointer
@@ -2760,7 +2835,7 @@ def build_flash_attn_bwd_dkdv_module(
                 Address math is recomputed per tile on purpose: keeping the offsets live
                 across the k_tr peak pushes VGPRs past the occ-2 boundary.
                 """
-                _qoff = q_head * fx.Index(HEAD_DIM * 2)
+                _qoff = q_head * fx.Index(head_stride * 2)
                 for d in range_constexpr(NUM_DMA_Q):
                     if const_expr(DMA_SHARED_PTR):
                         _dst = buffer_ops.get_element_ptr(_dma_lds_base, lds_dst + d * DMA_BATCH_BYTES)
@@ -2786,12 +2861,12 @@ def build_flash_attn_bwd_dkdv_module(
                 for ks in range_constexpr(K_STEPS_QK):
                     kv_col = fx.Index(ks * K_STEP_QK) + kg * MFMA_LANE_K
                     k_b_packs[h][nt][ks] = buffer_ops.buffer_load(
-                        k_rsrc, global_idx_kv(_kvr, kv_col), vec_width=MFMA_LANE_K, dtype=elem_dtype
+                        k_rsrc, _global_idx_in(K_ST)(_kvr, kv_col), vec_width=MFMA_LANE_K, dtype=elem_dtype
                     )
                     if const_expr(ks < K_STEPS_V):
                         v_b_packs[h][nt][ks] = buffer_ops.buffer_load(
                             v_rsrc,
-                            global_idx_v(_kvr, kv_col) if const_expr(MLA) else global_idx_kv(_kvr, kv_col),
+                            _global_idx_in(V_ST)(_kvr, kv_col),
                             vec_width=MFMA_LANE_K,
                             dtype=elem_dtype,
                         )
@@ -3696,14 +3771,17 @@ def build_flash_attn_bwd_dkdv_module(
             """Issue (no wait) the Q/dO DMA for head_local into its LDS slot."""
             sl = head_local % LDS_SLOTS
             _qh = kv_head_idx * fx.Index(GQA_GROUP_SIZE) + fx.Index(head_local)
+            # strided inputs: Q / dO through their own head strides, and dO through its own row bases when its
+            # row stride differs from Q's (_dma_bases appends them)
+            q_bases, do_bases = bases[:NUM_DMA_Q], bases[NUM_DMA_Q:] or bases[:NUM_DMA_Q]
             if const_expr(DMA_SHARED_PTR):
-                coop_dma_tile(q_rsrc, sl * LDS_TOTAL * 2, bases, _qh)
-                coop_dma_tile(do_rsrc, (sl * LDS_TOTAL + LDS_DO_BASE) * 2, bases, _qh)
+                coop_dma_tile(q_rsrc, sl * LDS_TOTAL * 2, q_bases, _qh, Q_ST[2])
+                coop_dma_tile(do_rsrc, (sl * LDS_TOTAL + LDS_DO_BASE) * 2, do_bases, _qh, DO_ST[2])
             else:
-                coop_dma_tile(q_rsrc, q_lds_ptrs[sl], bases, _qh)
-                coop_dma_tile(do_rsrc, do_lds_ptrs[sl], bases, _qh)
+                coop_dma_tile(q_rsrc, q_lds_ptrs[sl], q_bases, _qh, Q_ST[2])
+                coop_dma_tile(do_rsrc, do_lds_ptrs[sl], do_bases, _qh, DO_ST[2])
 
-        def _qdo_src_elem(q_start, head_local, d, poff=None):
+        def _qdo_src_elem(q_start, head_local, d, poff=None, st=None):
             """Element index of this thread's 16 B slice of copy batch d, DMA lane mapping.
 
             Mirrors _dma_bases exactly, so the LDS image -- and therefore every reader and
@@ -3723,6 +3801,8 @@ def build_flash_attn_bwd_dkdv_module(
                 _row = _blk
             _col = ((tid % fx.Index(16)) * fx.Index(8)) ^ ((_row & fx.Index(7)) << fx.Index(4))
             _qh = kv_head_idx * fx.Index(GQA_GROUP_SIZE) + fx.Index(head_local)
+            if const_expr(st is not None and st != (RD_STRIDE_Q, STRIDE_TOKEN_Q, HEAD_DIM)):
+                return (q_start + _row) * fx.Index(st[0]) + _qh * fx.Index(st[2]) + _col
             return global_idx_q(q_start + _row, _col, _qh)
 
         def _qdo_issue(q_start, head_local, poff=None):
@@ -3733,10 +3813,10 @@ def build_flash_attn_bwd_dkdv_module(
                 return _qdo_issue_mla(q_start, head_local)
             return [
                 buffer_ops.buffer_load(
-                    rsrc, _qdo_src_elem(q_start, head_local, d, poff), vec_width=8, dtype=elem_dtype
+                    rsrc, _qdo_src_elem(q_start, head_local, d, poff, _st), vec_width=8, dtype=elem_dtype
                 )
                 for d in range_constexpr(NUM_DMA_Q)
-                for rsrc in (q_rsrc, do_rsrc)
+                for rsrc, _st in ((q_rsrc, Q_ST), (do_rsrc, DO_ST))
             ]
 
         def _qdo_issue_mla(q_start, head_local):
@@ -6088,6 +6168,7 @@ def _get_bwd(
     causal=True,
     band_lpt=False,
     ds_sm=False,
+    in_strides=None,
 ):
     ds_sm = bool(ds_sm and scale > 0)
     # batch_size stays in the key on every layout, because every body bakes it: SBHD into its
@@ -6116,6 +6197,7 @@ def _get_bwd(
         causal,
         band_lpt,
         ds_sm,
+        in_strides,
     )
     launchers = _BWD_CACHE.get(key)
     if launchers is None:
@@ -6230,6 +6312,8 @@ def _get_bwd(
             ds_sm=ds_sm,
             **common,
         )
+        if in_strides is not None:
+            dkdv_kw["in_strides"] = in_strides
         dkdv_l = build_flash_attn_bwd_dkdv_module(**dkdv_kw)
         _dkdv_subs: dict = {}
 
@@ -6293,7 +6377,9 @@ def _get_bwd(
 _PLAN_CACHE: dict = {}
 
 
-def _dense_plan(B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic, causal=True, raw_q=False):
+def _dense_plan(
+    B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic, causal=True, raw_q=False, in_strides=None
+):
     """Every dispatch decision the dense backward makes, as one memoised lookup.
 
     The backward is timed per call and none of this can be overlapped -- it all sits in
@@ -6305,14 +6391,17 @@ def _dense_plan(B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic,
     (see ``_prescale_q``) that every causal caller feeds it, ``flydsl_varlen_backward`` and the fused
     Ulysses backward alike. Non-causal plans are always raw-Q.
     """
-    key = (B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic, causal, raw_q)
+    key = (B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic, causal, raw_q, in_strides)
     plan = _PLAN_CACHE.get(key)
     if plan is not None:
         return plan
     if len(_PLAN_CACHE) >= 64:
         _PLAN_CACHE.clear()
     if not causal:
-        return _dense_plan_noncausal(key, B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic)
+        return _dense_plan_noncausal(
+            key, B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic, in_strides
+        )
+    assert in_strides is None, "strided inputs: non-causal only"
     # W >= Skv-1 makes the window's lower bound vacuous -- the shape is full causal, so
     # normalize to -1 and take the faster full-causal path instead of the windowed q-loop
     # (which pins q_split=1 and cannot fuse). Bit-identical: no key is ever outside.
@@ -6443,7 +6532,9 @@ def _noncausal_unsupported(B, Sq, Skv, Hq, Hkv, D, window_left, sbhd, determinis
     return None
 
 
-def _dense_plan_noncausal(key, B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic):
+def _dense_plan_noncausal(
+    key, B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic, in_strides=None
+):
     """The causal plan's a16 branch with the causal-only choices taken out: full attention
     gives every band the whole q axis (no diagonal, no masked walk) and q_split is
     _A16_NC_Q_SPLIT. Same 14-tuple as _dense_plan."""
@@ -6471,6 +6562,7 @@ def _dense_plan_noncausal(key, B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd,
         a16=True,
         causal=False,
         ds_sm=True,
+        in_strides=in_strides,
     )
     plan = (
         -1,
@@ -6490,6 +6582,23 @@ def _dense_plan_noncausal(key, B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd,
     )
     _PLAN_CACHE[key] = plan
     return plan
+
+
+_ODO_STRIDED: dict = {}
+
+
+def _strided_odo(Hq, D, o_st, do_st):
+    """The a16 delta pass (zero-fills the dQ image too) reading O / dO through their own strides."""
+    key = (Hq, D, o_st, do_st)
+    odo = _ODO_STRIDED.get(key)
+    if odo is None:
+        if len(_ODO_STRIDED) >= 16:
+            _ODO_STRIDED.clear()
+        odo = build_flash_attn_bwd_odo_module(
+            num_heads=Hq, head_dim=D, sbhd=True, fill_img=True, o_strides=o_st, do_strides=do_st
+        )
+        _ODO_STRIDED[key] = odo
+    return odo
 
 
 _LSET_TILE = 32
@@ -6714,9 +6823,38 @@ def flydsl_varlen_backward(
     # Non-causal: Q goes in raw and the body applies sm*log2e to the fp32 scores (ds_sm, see c_sl2e_v4).
     # Causal keeps the bf16-prescaled Q (see _prescale_q), as the forward and the callers that pair it do.
     raw_q = not causal
-    qf = q.reshape(-1) if raw_q else _prescale_q(q, scale)
-    kf, vf, dof = k.reshape(-1), v.reshape(-1), dout.reshape(-1)
-    o16 = out.to(q.dtype).reshape(-1)
+    # Strided SBHD q / k / v / dO (non-causal): read in place through their own strides (a view the kernels
+    # cannot address is copied first); dQ / dK / dV are contiguous SBHD.
+    in_strides = odo_st = None
+    if sbhd and not causal and not varlen:
+        if dout.dtype != q.dtype:
+            dout = dout.to(q.dtype)
+        if out.dtype != q.dtype:
+            out = out.to(q.dtype)
+        q, k, v, dout, out = (_ss.in_place(t) for t in (q, k, v, dout, out))
+        if len(_a16_bat_plan(D, B, Skv, _A16_BLOCK_KV, Hkv, _A16_NC_Q_SPLIT)) > 1:
+            dout, out = (
+                dout.contiguous(),
+                out.contiguous(),
+            )  # the batch-chunked delta pass reads contiguous O / dO
+        sts = tuple(_ss.strides_of(t) for t in (q, k, v, dout, out))
+        if any(x is not None for x in sts[:4]):
+            conts = (
+                _ss.contiguous_strides(B, Hq, D),
+                _ss.contiguous_strides(B, Hkv, D),
+                _ss.contiguous_strides(B, Hkv, D),
+                _ss.contiguous_strides(B, Hq, D),
+            )
+            in_strides = tuple(c if x is None else x for x, c in zip(sts[:4], conts))
+        if sts[3] is not None or sts[4] is not None:
+            odo_st = (sts[4], sts[3])
+    if in_strides is not None or odo_st is not None:
+        qf, kf, vf, dof = (_ss.flat(t) for t in (q, k, v, dout))
+        o16 = _ss.flat(out)
+    else:
+        qf = q.reshape(-1) if raw_q else _prescale_q(q, scale)
+        kf, vf, dof = k.reshape(-1), v.reshape(-1), dout.reshape(-1)
+        o16 = out.to(q.dtype).reshape(-1)
 
     if varlen:
         assert not sbhd, "ragged / block-causal backward is THD only"
@@ -6845,12 +6983,17 @@ def flydsl_varlen_backward(
         dkdv_l,
         odo_l,
         _plan,
-    ) = _dense_plan(B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic, causal, raw_q)
+    ) = _dense_plan(
+        B, Sq, Skv, Hq, Hkv, D, scale, window_left, sbhd, deterministic, causal, raw_q, in_strides
+    )
+    if odo_st is not None:
+        odo_l = _strided_odo(Hq, D, *odo_st)
     # identity delta = -rowsum(O.dO); the body centers dP by it (exact).
     delta = torch.empty(B, Hq, Sq, device=q.device, dtype=torch.float32)
     # The odo pass is what zeroes the image, so the image has to exist before it. Only the
     # native image IS dQ; every other shape allocates dQ behind the pass (see below).
-    dq = torch.empty_like(q) if a16_nat else None
+    # contiguous whatever q's strides (empty_like keeps a dense view's stride order, e.g. bshd storage)
+    dq = torch.empty(q.shape, dtype=q.dtype, device=q.device) if a16_nat else None
     img = (dq.view(-1) if a16_nat else _a16_image(B, Sq, Hq, D, q.device, q.dtype)) if a16 else None
     dof16 = dof if dout.dtype == q.dtype else dout.to(q.dtype).reshape(-1)
     df = delta.reshape(-1)
@@ -6860,7 +7003,7 @@ def flydsl_varlen_backward(
     if not pipe and (not a16 or len(_plan) == 1):
         odo_l(o16, dof16, df, B, Sq, st, img=img)
     if dq is None:
-        dq = torch.empty_like(q)
+        dq = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     # SBHD workspace [q_split,Skv,B,Hkv,D]: summing the leading q_split axis yields
     # [Skv,B,Hkv,D] contiguous == native SBHD dk/dv (no permute). THD keeps
     # [B,q_split,Skv,Hkv,D] -> sum(dim=1) -> [B*Skv,Hkv,D].

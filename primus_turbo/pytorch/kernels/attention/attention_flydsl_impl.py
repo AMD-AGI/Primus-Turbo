@@ -25,6 +25,13 @@ from primus_turbo.flydsl.attention.flash_attn_bwd import (
 from primus_turbo.flydsl.attention.flash_attn_fwd import (
     build_flash_attn_dualwave_swp_module,
 )
+from primus_turbo.flydsl.attention.sbhd_strides import (
+    contiguous_strides,
+    flat,
+    in_place,
+    strided_unsupported,
+    strides_of,
+)
 from primus_turbo.flydsl.utils.attn_helper import (
     SCORE_BOUND_HEAD_DIM_MAX,
     SCORE_BOUND_KV_CHUNKS,
@@ -81,7 +88,9 @@ def _current_stream():
     return stream
 
 
-def _check_bwd(q, k, v, softmax_scale, causal, window_size, sink, num_heads_q, head_dim, sbhd=False):
+def _check_bwd(
+    q, k, v, softmax_scale, causal, window_size, sink, num_heads_q, head_dim, sbhd=False, deterministic=False
+):
     """Shared backward preconditions; returns (softmax_scale, normalized left window)."""
     if not causal:
         assert sbhd, "flydsl flash-attn backward: non-causal is SBHD only"
@@ -89,8 +98,11 @@ def _check_bwd(q, k, v, softmax_scale, causal, window_size, sink, num_heads_q, h
             f"flydsl flash-attn backward: non-causal takes no window, got {window_size}"
         )
     if sbhd:
-        assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous(), (
-            "SBHD tensors must be contiguous"
+        why = flydsl_sbhd_strided_unsupported(
+            q, k, v, causal, window_size, sink, deterministic, backward=True
+        )
+        assert why is None, (
+            f"SBHD tensors must be contiguous, or strided views the non-causal kernels read in place: {why}"
         )
     assert head_dim in (64, 128), f"flydsl flash-attn backward supports D in (64,128), got {head_dim}"
     if softmax_scale is None:
@@ -100,6 +112,27 @@ def _check_bwd(q, k, v, softmax_scale, causal, window_size, sink, num_heads_q, h
     if sink is not None:
         assert sink.dtype == torch.float32 and sink.numel() == num_heads_q, "sink must be fp32 [Hq]"
     return softmax_scale, (wl if wl >= 0 else -1)
+
+
+def flydsl_sbhd_strided_unsupported(
+    q, k, v, causal, window_size=(-1, -1), sink=None, deterministic=False, backward=True
+):
+    """Why the gfx950 kernels cannot take these SBHD q / k / v ([S, B, H, D]) in place (None: they can).
+
+    Contiguous SBHD: always (every kernel). A strided view (unit-stride head dim, e.g. q / k / v split from one fused
+    QKV projection): the non-causal forward and backward read it through its strides, so the call must be
+    non-causal and each view must satisfy ``sbhd_strides.strided_unsupported`` (the base's alignment is checked
+    again inside the ops, which copy a misaligned view). The causal kernels bake contiguous SBHD."""
+    if q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
+        return None
+    if causal:
+        return "strided SBHD: non-causal only"
+    for name, t in (("q", q), ("k", k), ("v", v)):
+        # base alignment: the ops (eager) check it; this gate also runs while torch.compile traces the op
+        why = strided_unsupported(tuple(t.shape), t.stride(), None)
+        if why is not None:
+            return f"{name}: {why}"
+    return None
 
 
 def flydsl_noncausal_bwd_unsupported(q, k, deterministic=False):
@@ -118,8 +151,9 @@ def _check_fwd(q, k, v, softmax_scale, causal, window_size, sink, num_heads_q, h
         )
     assert q.dtype == torch.bfloat16, "flydsl flash-attn forward is bf16 only"
     if sbhd:
-        assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous(), (
-            "SBHD tensors must be contiguous"
+        why = flydsl_sbhd_strided_unsupported(q, k, v, causal, window_size, sink, backward=False)
+        assert why is None, (
+            f"SBHD tensors must be contiguous, or strided views the non-causal kernels read in place: {why}"
         )
     assert head_dim in (64, 128), f"flydsl flash-attn forward supports D in (64,128), got {head_dim}"
     if softmax_scale is not None:
@@ -147,7 +181,9 @@ def _uniform_shape(cu_seqlens: "torch.Tensor", max_seqlen, total):
 
 
 @functools.lru_cache(maxsize=64)
-def _fwd_module(Hq, Hkv, D, causal, cross_seqlen, emit_lse, window_left, sbhd=False, has_sink=False):
+def _fwd_module(
+    Hq, Hkv, D, causal, cross_seqlen, emit_lse, window_left, sbhd=False, has_sink=False, in_strides=None
+):
     # D in (64,128): stagger-off lifts MFMA utilization, and the raw 8-wave build default
     # halves occupancy. Other head dims keep the build defaults.
     cfg = {}
@@ -165,6 +201,7 @@ def _fwd_module(Hq, Hkv, D, causal, cross_seqlen, emit_lse, window_left, sbhd=Fa
         window_left=window_left,
         sbhd=sbhd,
         has_sink=has_sink,
+        in_strides=in_strides,
         **cfg,
     )
 
@@ -471,6 +508,21 @@ def _sbhd_forward_op(
     Sq, B, Hq, D = q.shape
     Skv, _, Hkv, _ = k.shape
     sink = sink.contiguous() if sink is not None else None
+    # strided q / k / v (non-causal): read in place through their strides; a view the kernel cannot address
+    # (e.g. a misaligned base, which the dispatch gate cannot see) is copied
+    in_strides = None
+    if causal:
+        q, k, v = (t.contiguous() for t in (q, k, v))
+    else:
+        q, k, v = (in_place(t) for t in (q, k, v))
+    score_bound = _score_bound(k, D)  # from the [S, B, H, D] view (D 64 only; copies a strided K)
+    if not causal:
+        sts = tuple(strides_of(t) for t in (q, k, v))
+        if any(x is not None for x in sts):
+            in_strides = tuple(
+                x if x is not None else contiguous_strides(B, h, D) for x, h in zip(sts, (Hq, Hkv, Hkv))
+            )
+            q, k, v = (flat(t) for t in (q, k, v))
 
     mod = _fwd_module(
         Hq,
@@ -482,17 +534,18 @@ def _sbhd_forward_op(
         window_left,
         sbhd=True,
         has_sink=sink is not None,
+        in_strides=in_strides,
     )
-    out = torch.empty_like(q)
+    out = torch.empty((Sq, B, Hq, D), dtype=q.dtype, device=q.device)  # contiguous SBHD whatever q's strides
     stream = _current_stream()
     # SBHD seq-step strides live in the runtime stride args; the SBHD trait fixes the
-    # per-batch base to H*D.
+    # per-batch base to H*D (strided q / k / v: their strides are the build's, O keeps these).
     kw = dict(
         seq_len_kv=Skv,
         stride_q_n=B * Hq * D,
         stride_kv_n=B * Hkv * D,
         sink=sink,
-        score_bound=_score_bound(k, D),
+        score_bound=score_bound,
         stream=stream,
     )
     lse = torch.empty((B * Sq, Hq) if return_lse else (0,), device=q.device, dtype=torch.float32)
@@ -506,7 +559,8 @@ def _sbhd_forward_op(
 def _sbhd_forward_op_fake(q, k, v, window_left, return_lse, sink, causal=True):
     Sq, B, Hq, _ = q.shape
     lse_shape = (B * Sq, Hq) if return_lse else (0,)
-    return torch.empty_like(q), q.new_empty(lse_shape, dtype=torch.float32)
+    # contiguous SBHD whatever q's strides (a strided view's empty_like need not be)
+    return q.new_empty(q.shape), q.new_empty(lse_shape, dtype=torch.float32)
 
 
 def flash_attn_sbhd_flydsl_forward_impl(
@@ -576,9 +630,9 @@ def _sbhd_backward_op_fake(
 ):
     dsink_shape = (q.shape[2],) if sink is not None else (0,)
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
+        q.new_empty(q.shape),
+        k.new_empty(k.shape),
+        v.new_empty(v.shape),
         lse.new_empty(dsink_shape, dtype=torch.float32),
     )
 
@@ -599,16 +653,19 @@ def flash_attn_sbhd_flydsl_backward_impl(
     """SBHD 16x16x32 backward; ``lse`` is [B,Hq,Sq] fp32 natural-log. SBHD is addressed natively,
     with no permute or copy. ``deterministic`` puts dQ on the reproducible split-K path instead of
     the atomic image (causal only: ``causal=False`` always accumulates dQ by atomics, see
-    ``flydsl_noncausal_bwd_unsupported``). Returns dQ, dK/dV (and dsink [Hq] fp32 with a ``sink``)."""
+    ``flydsl_noncausal_bwd_unsupported``). Returns dQ, dK/dV (and dsink [Hq] fp32 with a ``sink``).
+
+    Non-causal: q / k / v / dout may be strided [S, B, H, D] views (``flydsl_sbhd_strided_unsupported``), read in
+    place; dQ / dK / dV are contiguous SBHD."""
     Hq, D = q.shape[2], q.shape[3]
     softmax_scale, window_left = _check_bwd(
-        q, k, v, softmax_scale, causal, window_size, sink, Hq, D, sbhd=True
+        q, k, v, softmax_scale, causal, window_size, sink, Hq, D, sbhd=True, deterministic=deterministic
     )
     if not causal:
         why = flydsl_noncausal_bwd_unsupported(q, k, deterministic)
         assert why is None, f"flydsl flash-attn backward, non-causal: {why}"
     dq, dk, dv, dsink = _sbhd_backward_op(
-        dout.contiguous(),
+        dout if not causal else dout.contiguous(),  # the non-causal backward reads a strided dO in place
         q,
         k,
         v,
