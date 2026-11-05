@@ -5193,9 +5193,9 @@ def build_flash_attn_bwd_dkdv_module(
                         v = Vec(accs[(h * DT + dt) * NT + nt])
                         if const_expr(scale):
                             v = v * dk_fold_v4
-                        lo = rocdl.cvt_pk_bf16_f32(v[0], v[1])
-                        hi = rocdl.cvt_pk_bf16_f32(v[2], v[3])
-                        o_pack = Vec.from_elements([fx.Int32(_raw(lo)), fx.Int32(_raw(hi))], fx.Int32)
+                        # the scored fptrunc: the same v_cvt_pk_bf16_f32 pairs (same bits) as the inline-asm
+                        # intrinsic, visible to the hazard recognizer
+                        o_pack = bf16_trunc_scored_v4(v)
                         _rl = fx.Index(h * ROWS_PER_WAVE_KV + nt * N_TILE) + lane16
                         _i = _epi_base + _rl * fx.Index(EPI_ROW) + fx.Index(dt * D_TILE) + kg * fx.Index(4)
                         o_pack.bitcast(elem_dtype).store(lds, [_i])
