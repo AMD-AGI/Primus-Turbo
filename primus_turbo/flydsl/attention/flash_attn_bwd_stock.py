@@ -2195,6 +2195,21 @@ def build_flash_attn_bwd_dkdv_module(
         assert not (G2_WEAVE or G2_HS or DV_PIN or G2_KVFUSE or G1_PF or V_LDS or FQ_PAIR or A16_NATIVE)
         assert Q_PREF and ENABLE_DMA and not G3_SPLIT
 
+    # EPI_LDS: the non-causal body stores dK / dV through LDS (the loop's tiles are dead by then): each wave
+    # stages its rows row-major and writes whole 256 B rows, 16 B per lane (see _store_lds). EPI_ROW pads a row by
+    # 16 B so both the 8 B C-layout writes and the 16 B row reads are bank-conflict free.
+    EPI_ROW = HEAD_DIM + 8
+    EPI_ROWS = KV_HALVES * ROWS_PER_WAVE_KV
+    EPI_LPR = HEAD_DIM // 8  # lanes per row on the read side
+    EPI_RPI = WARP_SIZE // EPI_LPR  # rows per store instruction
+    EPI_LDS = (
+        not CAUSAL
+        and N_TILE == 16
+        and EPI_ROWS % EPI_RPI == 0
+        and ROWS_PER_WAVE_KV % EPI_RPI == 0
+        and LDS_VIEW_ELEMS >= NUM_WAVES * EPI_ROWS * EPI_ROW
+    )
+
     allocator = SmemAllocator(None, arch=gpu_arch, global_sym_name="flash_attn_bwd_smem_dkdv")
     lds_off = allocator._align(allocator.ptr, 16)
     allocator.ptr = lds_off + LDS_VIEW_ELEMS * 2
@@ -5167,8 +5182,40 @@ def build_flash_attn_bwd_dkdv_module(
             rocdl.sched_barrier(0)
             rocdl.s_nop(15)
             rocdl.s_nop(15)
-        _store(dv_accs, dv_rsrc, DS_SM, False)
-        _store(dk_accs, dk_rsrc, not DS_SM, True)
+
+        def _store_lds(accs, rsrc, scale):
+            """dK / dV through the wave's LDS rows: the C-layout 8 B packs are staged row-major (EPI_ROW pitch), then
+            read back and stored 16 B per lane over whole rows -- 4 rows of 256 B per store instead of 16 partial
+            32 B row pieces, half the store instructions."""
+            for h in range_constexpr(KV_HALVES):
+                for dt in range_constexpr(DT):
+                    for nt in range_constexpr(NT):
+                        v = Vec(accs[(h * DT + dt) * NT + nt])
+                        if const_expr(scale):
+                            v = v * dk_fold_v4
+                        lo = rocdl.cvt_pk_bf16_f32(v[0], v[1])
+                        hi = rocdl.cvt_pk_bf16_f32(v[2], v[3])
+                        o_pack = Vec.from_elements([fx.Int32(_raw(lo)), fx.Int32(_raw(hi))], fx.Int32)
+                        _rl = fx.Index(h * ROWS_PER_WAVE_KV + nt * N_TILE) + lane16
+                        _i = _epi_base + _rl * fx.Index(EPI_ROW) + fx.Index(dt * D_TILE) + kg * fx.Index(4)
+                        o_pack.bitcast(elem_dtype).store(lds, [_i])
+            rocdl.s_waitcnt(WAIT_LGKM)  # the wave's own rows: its writes land before its reads
+            for g in range_constexpr(EPI_ROWS // EPI_RPI):
+                _rl = fx.Index(g * EPI_RPI) + lane // fx.Index(EPI_LPR)
+                _c = (lane % fx.Index(EPI_LPR)) * fx.Index(8)
+                val = Vec.load(Vec.make_type(8, elem_dtype), lds, [_epi_base + _rl * fx.Index(EPI_ROW) + _c])
+                _h, _r = g * EPI_RPI // ROWS_PER_WAVE_KV, _rl % fx.Index(ROWS_PER_WAVE_KV)
+                g_idx = global_idx_kv(kv_row_wave + fx.Index(_h * BKV_H) + _r, _c)
+                buffer_ops.buffer_store(val, rsrc, g_idx * fx.Index(2), offset_is_bytes=True)
+
+        if const_expr(EPI_LDS):
+            gpu.barrier()  # every wave is past its last LDS read of the loop's tiles
+            _epi_base = wave_id * fx.Index(EPI_ROWS * EPI_ROW)
+            _store_lds(dv_accs, dv_rsrc, DS_SM)
+            _store_lds(dk_accs, dk_rsrc, not DS_SM)
+        else:
+            _store(dv_accs, dv_rsrc, DS_SM, False)
+            _store(dk_accs, dk_rsrc, not DS_SM, True)
 
     @flyc.kernel(
         name="flash_attn_bwd_mla_dkdv_kernel" if MLA else "flash_attn_bwd_dkdv_kernel",
