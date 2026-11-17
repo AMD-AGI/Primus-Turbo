@@ -121,7 +121,12 @@ COMBINE_FLAGS_BYTES = 4 << 20
 # combine flags: the epoch of the combine in which that warp's rows have all landed
 COMBINE_DONE_BYTES = 8 * 32768 * 4
 COMBINE_DONE_OFFSET = COMBINE_FLAGS_OFFSET + COMBINE_FLAGS_BYTES - COMBINE_DONE_BYTES
-DATA_OFFSET = COMBINE_FLAGS_OFFSET + COMBINE_FLAGS_BYTES
+# int32 per received dispatch row, without TDM only (ROW_FLAGS): the epoch of the dispatch whose row and
+# metadata slot have landed there, 0 once the row is copied out; a word that only ever holds these, since the
+# slots move with every call's row stride and their bytes may hold anything
+DISPATCH_FLAGS_OFFSET = COMBINE_FLAGS_OFFSET + COMBINE_FLAGS_BYTES
+DISPATCH_FLAGS_BYTES = 0 if IS_GFX1250 else 4 << 20
+DATA_OFFSET = DISPATCH_FLAGS_OFFSET + DISPATCH_FLAGS_BYTES
 assert RECV_CHANNEL_OFFSET_OFFSET + 8 * MAX_CHANNELS * 4 <= TAILS_OFFSET
 assert TAILS_OFFSET + 8 * MAX_CHANNELS * 4 <= 192 * 1024
 
@@ -317,6 +322,8 @@ def dispatch_v2_layout(num_nvl_bytes, hidden_bytes, num_topk, topk_idx_bytes, nu
     stride = hidden_bytes + dispatch_v2_meta_bytes(num_topk, topk_idx_bytes, num_scales)
     regions = (("x", stride),)
     capacity = max(0, (half - 16 * len(regions)) // stride)
+    if DISPATCH_FLAGS_BYTES:
+        capacity = min(capacity, DISPATCH_FLAGS_BYTES // 4)
     layout, end = _regions(DATA_OFFSET, capacity, regions)
     assert end <= DATA_OFFSET + half
     layout.update(meta=layout["x"] + hidden_bytes, stride=stride)
@@ -417,6 +424,14 @@ TAIL_EPOCH_SHIFT = 20
 TAIL_DONE_BIT = 1 << 19
 TAIL_ROWS_MASK = TAIL_DONE_BIT - 1
 MAX_EPOCH = (1 << 11) - 1
+# Without TDM, a channel of one tile copies its received rows out of the heap as each row lands: the
+# dispatch raises a peer row's flag (DISPATCH_FLAGS_OFFSET) to the call's epoch once the row and its
+# metadata slot have landed, and every warp of the block, done sending, claims rows from per-source
+# counters in LDS (_drain_received). A receiver clears each flag it consumes, so every flag is 0 when a
+# dispatch starts. The channel start offsets carry the epoch above FLAG_VALUE_MASK, so that a block knows
+# each source's rows before any tail. A channel of more tiles waits for the tails instead.
+ROW_FLAGS = not USE_TDM
+FLAG_VALUE_MASK = (1 << TAIL_EPOCH_SHIFT) - 1
 
 
 @ASTRewriter.transform
@@ -600,6 +615,8 @@ def _poll_tails(
         if (value >> fx.Int32(TAIL_EPOCH_SHIFT)) == epoch:
             if ld_lds(lds, fx.Int32(lds_recv + 3 * num_ranks) + thread_id) < fx.Int32(0):
                 offset = _ld_sys(local + fx.Int64(RECV_CHANNEL_OFFSET_OFFSET), idx)
+                if fx.const_expr(ROW_FLAGS):
+                    offset = offset & fx.Int32(FLAG_VALUE_MASK)
                 prev = load_i32(
                     rank_prefix_res,
                     arith.select(thread_id > fx.Int32(0), thread_id - fx.Int32(1), fx.Int32(0))
@@ -615,6 +632,67 @@ def _poll_tails(
                 fx.Int32(lds_recv + 2 * num_ranks) + thread_id,
                 arith.select((value & fx.Int32(TAIL_DONE_BIT)) != fx.Int32(0), fx.Int32(1), fx.Int32(0)),
             )
+
+
+@ASTRewriter.transform
+def _meta_to_outputs(
+    meta,
+    row,
+    outputs,
+    num_topk: int,
+    num_scales: int,
+    idx_bytes: int,
+    expert_begin,
+    num_experts_per_rank: int,
+):
+    """Received row ``row``'s metadata slot ``meta``, a word a lane, into the outputs: of the global expert
+    indices only ours stay, the others read -1 and weigh 0."""
+    lane_id = fx.thread_idx.x % fx.Int32(WARP_SIZE)
+    idx_words = idx_bytes // 4
+    meta_bytes = dispatch_v2_meta_bytes(num_topk, idx_bytes, num_scales)
+    idx_w, weight_w, scale_w = _meta_words(num_topk, idx_bytes)
+    for u in range_constexpr(meta_bytes // (4 * WARP_SIZE)):
+        w = lane_id + fx.Int32(u * WARP_SIZE)
+        if w < fx.Int32(scale_w + num_scales):
+            value = _ld_sys(meta, w)
+            if w == fx.Int32(0):
+                _st_sys(outputs["src_idx"], row, value)
+            if fx.const_expr(num_topk > 0 and u * WARP_SIZE < scale_w):
+                in_idx = (w >= fx.Int32(idx_w)) & (w < fx.Int32(weight_w))
+                in_weight = (w >= fx.Int32(weight_w)) & (w < fx.Int32(scale_w))
+                if in_idx | in_weight:
+                    k = arith.select(
+                        in_idx, (w - fx.Int32(idx_w)) // fx.Int32(idx_words), w - fx.Int32(weight_w)
+                    )
+                    expert = _ld_sys(meta, fx.Int32(idx_w) + k * fx.Int32(idx_words))
+                    is_local = (expert >= expert_begin) & (
+                        expert < expert_begin + fx.Int32(num_experts_per_rank)
+                    )
+                    local_expert = arith.select(is_local, expert - expert_begin, fx.Int32(-1))
+                    if in_idx:
+                        word = local_expert
+                        if fx.const_expr(idx_words == 2):
+                            # an int64 index: its high word is the sign of the low one
+                            high = (w - fx.Int32(idx_w)) % fx.Int32(2) == fx.Int32(1)
+                            word = arith.select(
+                                high,
+                                arith.select(local_expert < fx.Int32(0), fx.Int32(-1), fx.Int32(0)),
+                                word,
+                            )
+                        _st_sys(
+                            outputs["topk_idx"],
+                            row * fx.Int32(weight_w - idx_w) + w - fx.Int32(idx_w),
+                            word,
+                        )
+                    if in_weight:
+                        _st_sys(
+                            outputs["topk_weights"],
+                            row * fx.Int32(num_topk) + k,
+                            arith.select(is_local, value, fx.Int32(0)),
+                        )
+            if fx.const_expr(num_scales > 0 and (u + 1) * WARP_SIZE > scale_w):
+                if w >= fx.Int32(scale_w):
+                    _st_sys(outputs["x_scales"], row * fx.Int32(num_scales) + w - fx.Int32(scale_w), value)
 
 
 @ASTRewriter.transform
@@ -641,12 +719,8 @@ def _copy_received(
     """The block copies the rows that have arrived and it has not copied yet, with their metadata,
     from the heap into the outputs."""
     thread_id = fx.thread_idx.x
-    lane_id = thread_id % fx.Int32(WARP_SIZE)
     warp_id = thread_id // fx.Int32(WARP_SIZE)
     idx_bytes = idx_dtype.width // 8
-    idx_words = idx_bytes // 4
-    meta_bytes = dispatch_v2_meta_bytes(num_topk, idx_bytes, num_scales)
-    idx_w, weight_w, scale_w = _meta_words(num_topk, idx_bytes)
     expert_begin = rank * fx.Int32(num_experts_per_rank)
     cums = []
     pendings = []
@@ -688,53 +762,19 @@ def _copy_received(
                 RECV_COPY_PIECE_BYTES,
                 load_cache_modifier=SYS_LOAD,
             )
-        # the metadata slot, a word a lane, into the outputs: of the global expert indices only ours stay,
-        # the others read -1 and weigh 0
-        meta = _addr(local, layout["meta"], row, layout["stride"])
-        for u in range_constexpr(meta_bytes // (4 * WARP_SIZE)):
-            w = lane_id + fx.Int32(u * WARP_SIZE)
-            if w < fx.Int32(scale_w + num_scales):
-                value = _ld_sys(meta, w)
-                if w == fx.Int32(0):
-                    _st_sys(outputs["src_idx"], row, value)
-                if fx.const_expr(num_topk > 0 and u * WARP_SIZE < scale_w):
-                    in_idx = (w >= fx.Int32(idx_w)) & (w < fx.Int32(weight_w))
-                    in_weight = (w >= fx.Int32(weight_w)) & (w < fx.Int32(scale_w))
-                    if in_idx | in_weight:
-                        k = arith.select(
-                            in_idx, (w - fx.Int32(idx_w)) // fx.Int32(idx_words), w - fx.Int32(weight_w)
-                        )
-                        expert = _ld_sys(meta, fx.Int32(idx_w) + k * fx.Int32(idx_words))
-                        is_local = (expert >= expert_begin) & (
-                            expert < expert_begin + fx.Int32(num_experts_per_rank)
-                        )
-                        local_expert = arith.select(is_local, expert - expert_begin, fx.Int32(-1))
-                        if in_idx:
-                            word = local_expert
-                            if fx.const_expr(idx_words == 2):
-                                # an int64 index: its high word is the sign of the low one
-                                high = (w - fx.Int32(idx_w)) % fx.Int32(2) == fx.Int32(1)
-                                word = arith.select(
-                                    high,
-                                    arith.select(local_expert < fx.Int32(0), fx.Int32(-1), fx.Int32(0)),
-                                    word,
-                                )
-                            _st_sys(
-                                outputs["topk_idx"],
-                                row * fx.Int32(weight_w - idx_w) + w - fx.Int32(idx_w),
-                                word,
-                            )
-                        if in_weight:
-                            _st_sys(
-                                outputs["topk_weights"],
-                                row * fx.Int32(num_topk) + k,
-                                arith.select(is_local, value, fx.Int32(0)),
-                            )
-                if fx.const_expr(num_scales > 0 and (u + 1) * WARP_SIZE > scale_w):
-                    if w >= fx.Int32(scale_w):
-                        _st_sys(
-                            outputs["x_scales"], row * fx.Int32(num_scales) + w - fx.Int32(scale_w), value
-                        )
+        _meta_to_outputs(
+            _addr(local, layout["meta"], row, layout["stride"]),
+            row,
+            outputs,
+            num_topk,
+            num_scales,
+            idx_bytes,
+            expert_begin,
+            num_experts_per_rank,
+        )
+        if fx.const_expr(ROW_FLAGS):
+            if fx.thread_idx.x % fx.Int32(WARP_SIZE) == fx.Int32(0):
+                _st_sys(local + fx.Int64(DISPATCH_FLAGS_OFFSET), row, fx.Int32(0))
         j = j + fx.Int32(NUM_WARPS)
     fx.gpu.barrier()
     if thread_id < fx.Int32(num_ranks):
@@ -743,6 +783,124 @@ def _copy_received(
             arrived = arith.select(thread_id == fx.Int32(s), pendings[s] + copieds[s], arrived)
         st_lds(lds, fx.Int32(lds_recv) + thread_id, arrived)
     fx.gpu.barrier()
+
+
+@ASTRewriter.transform
+def _wait_tagged(addr, idx, epoch, rank, channel):
+    """Spin until the word at ``addr[idx]`` carries ``epoch``; its value below the epoch."""
+    spin_start = read_clock()
+    value = _readfirstlane_i32(_ld_sys(addr, idx))
+    while (value >> fx.Int32(TAIL_EPOCH_SHIFT)) != epoch:
+        if timed_out(spin_start):
+            watchdog_report(
+                "[DeepEP FlyDSL V2 dispatch] channel offset timeout: rank={} channel={} value={} epoch={}\n",
+                rank,
+                channel,
+                value,
+                epoch,
+            )
+            spin_start = read_clock()
+        value = _readfirstlane_i32(_ld_sys(addr, idx))
+    return value & fx.Int32(FLAG_VALUE_MASK)
+
+
+@ASTRewriter.transform
+def _claim_row(lds, counter_idx, slot_idx):
+    """The next row index from the LDS counter ``counter_idx``, claimed by the warp's lane 0."""
+    lane_id = fx.thread_idx.x % fx.Int32(WARP_SIZE)
+    if lane_id == fx.Int32(0):
+        st_lds(lds, slot_idx, atomic_add(lds, counter_idx, fx.Int32(1), scope="workgroup", space=3))
+    return _readfirstlane_i32(ld_lds(lds, slot_idx))
+
+
+@ASTRewriter.transform
+def _drain_received(
+    first_source,
+    lds,
+    lds_claim: int,
+    lds_grab: int,
+    num_ranks: int,
+    num_channels: int,
+    local,
+    layout,
+    outputs,
+    rank_prefix_res,
+    recv_channel_offset_res,
+    rank,
+    epoch,
+    channel,
+    hidden_bytes: int,
+    num_topk: int,
+    num_scales: int,
+    idx_bytes: int,
+    num_experts_per_rank: int,
+):
+    """The rows the other ranks send through this channel, copied from the heap into the outputs as
+    their flags come up (ROW_FLAGS). Every warp of the block calls it once it is done sending and claims
+    rows one at a time from per-source counters in LDS, starting with the ``first_source``-th other rank.
+    A source's rows run from this channel's start offset to the next channel's (to its last row for the
+    last channel), which the senders publish before any row."""
+    thread_id = fx.thread_idx.x
+    lane_id = thread_id % fx.Int32(WARP_SIZE)
+    warp_id = thread_id // fx.Int32(WARP_SIZE)
+    offsets = local + fx.Int64(RECV_CHANNEL_OFFSET_OFFSET)
+    flags = local + fx.Int64(DISPATCH_FLAGS_OFFSET)
+    expert_begin = rank * fx.Int32(num_experts_per_rank)
+    slot_idx = fx.Int32(lds_grab) + warp_id
+    j = fx.Int32(0)
+    while j < fx.Int32(num_ranks - 1):
+        k = (first_source + j) % fx.Int32(num_ranks - 1)
+        s = k + arith.select(k >= rank, fx.Int32(1), fx.Int32(0))
+        idx = s * fx.Int32(num_channels) + channel
+        # the load runs for s == 0 too: keep its index in range
+        prev_row = arith.select(s > fx.Int32(0), s - fx.Int32(1), fx.Int32(0))
+        src_begin = arith.select(
+            s > fx.Int32(0),
+            _uniform_load_i32(rank_prefix_res, prev_row * fx.Int32(num_ranks) + rank),
+            fx.Int32(0),
+        )
+        src_end = _uniform_load_i32(rank_prefix_res, s * fx.Int32(num_ranks) + rank)
+        offset = _wait_tagged(offsets, idx, epoch, rank, channel)
+        start = src_begin + offset
+        has_next = channel + fx.Int32(1) < fx.Int32(num_channels)
+        next_offset = _wait_tagged(
+            offsets, arith.select(has_next, idx + fx.Int32(1), idx), epoch, rank, channel
+        )
+        end = arith.select(has_next, src_begin + next_offset, src_end)
+        if lane_id == fx.Int32(0):
+            buffer_store(offset, recv_channel_offset_res, idx)
+        row = start + _claim_row(lds, fx.Int32(lds_claim) + s, slot_idx)
+        spin_start = read_clock()
+        while row < end:
+            meta = _addr(local, layout["meta"], row, layout["stride"])
+            flag = _readfirstlane_i32(_ld_sys(flags, row))
+            if flag == epoch:
+                _copy_row(
+                    _addr(outputs["x"], 0, row, hidden_bytes),
+                    _addr(local, layout["x"], row, layout["stride"]),
+                    hidden_bytes,
+                    RECV_COPY_PIECE_BYTES,
+                    load_cache_modifier=SYS_LOAD,
+                )
+                _meta_to_outputs(
+                    meta, row, outputs, num_topk, num_scales, idx_bytes, expert_begin, num_experts_per_rank
+                )
+                if lane_id == fx.Int32(0):
+                    _st_sys(flags, row, fx.Int32(0))
+                row = start + _claim_row(lds, fx.Int32(lds_claim) + s, slot_idx)
+                spin_start = read_clock()
+            else:
+                if timed_out(spin_start):
+                    watchdog_report(
+                        "[DeepEP FlyDSL V2 dispatch] row timeout: rank={} channel={} row={} flag={} epoch={}\n",
+                        rank,
+                        channel,
+                        row,
+                        flag,
+                        epoch,
+                    )
+                    spin_start = read_clock()
+        j = j + fx.Int32(1)
 
 
 def _make_dispatch_v2(
@@ -772,6 +930,12 @@ def _make_dispatch_v2(
     lds_slot = lds_warp + NUM_WARPS * num_ranks
     lds_recv = lds_slot + tile * num_ranks
     lds_words = lds_recv + 4 * num_ranks
+    # ROW_FLAGS: [num_ranks] rows claimed so far of each source's stream, [NUM_WARPS] a warp's claim
+    drain = ROW_FLAGS and num_ranks > 1
+    lds_claim = lds_words
+    lds_grab = lds_claim + num_ranks
+    if drain:
+        lds_words = lds_grab + NUM_WARPS
     # with TDM, a row buffer per warp, room for the row and its metadata slot; a row that does not fit moves
     # through it in pieces
     lds_rows = _align(lds_words * 4, 128)
@@ -844,9 +1008,11 @@ def _make_dispatch_v2(
                 _st_sys(
                     _load_lane_ptr(buffer_ptrs_res, thread_id) + fx.Int64(RECV_CHANNEL_OFFSET_OFFSET),
                     idx,
-                    start,
+                    ((epoch << fx.Int32(TAIL_EPOCH_SHIFT)) | start) if ROW_FLAGS else start,
                 )
             st_lds(lds, fx.Int32(lds_recv) + thread_id, fx.Int32(0))
+            if fx.const_expr(drain):
+                st_lds(lds, fx.Int32(lds_claim) + thread_id, fx.Int32(0))
             st_lds(lds, fx.Int32(lds_recv + num_ranks) + thread_id, fx.Int32(0))
             st_lds(
                 lds,
@@ -860,6 +1026,7 @@ def _make_dispatch_v2(
         # its heap, or for our own rank the output tensors themselves
         rank_offsets = []
         dst_x = []
+        dst_flags = []
         is_peer = []
         is_own = []
         outputs = {
@@ -872,6 +1039,7 @@ def _make_dispatch_v2(
         for d in range_constexpr(num_ranks):
             peer = _load_ptr(buffer_ptrs_res, fx.Int32(d))
             dst_x.append(arith.select(rank == fx.Int32(d), outputs["x"], peer + fx.Int64(layout["x"])))
+            dst_flags.append(peer + fx.Int64(DISPATCH_FLAGS_OFFSET))
             is_peer.append(rank != fx.Int32(d))
             is_own.append(rank == fx.Int32(d))
             offset = _uniform_load_i32(
@@ -1063,9 +1231,41 @@ def _make_dispatch_v2(
                                         rows[d] * fx.Int32(num_scales) + scale_idx,
                                         value,
                                     )
+                if fx.const_expr(ROW_FLAGS):
+                    # a peer's row and its metadata slot have landed before its flag goes up
+                    wait_mem_all()
+                    for d in range_constexpr(num_ranks):
+                        if routed[d] & is_peer[d]:
+                            if lane_id == fx.Int32(0):
+                                _st_sys(dst_flags[d], rows[d], epoch)
                 i = i + fx.Int32(NUM_WARPS)
             tile_start = tile_start + fx.Int32(tile)
 
+        # one tile a channel: copy what the other ranks send here as it lands, every warp once done sending
+        one_tile = (token_end - token_start) <= fx.Int32(tile)
+        if fx.const_expr(drain):
+            if one_tile:
+                _drain_received(
+                    warp_id % fx.Int32(num_ranks - 1),
+                    lds,
+                    lds_claim,
+                    lds_grab,
+                    num_ranks,
+                    num_channels,
+                    local,
+                    layout,
+                    outputs,
+                    rank_prefix_res,
+                    recv_channel_offset_res,
+                    rank,
+                    epoch,
+                    channel,
+                    hidden_bytes,
+                    num_topk,
+                    num_scales,
+                    topk_idx_bytes,
+                    num_experts_per_rank,
+                )
         # every warp's rows are visible: our streams are done
         if fx.const_expr(USE_TDM):
             tdm_ops.tensor_wait(0)
@@ -1080,7 +1280,7 @@ def _make_dispatch_v2(
 
         # ---- the rest of what this channel receives ----
         spin_start = read_clock()
-        remaining = fx.Int32(1)
+        remaining = arith.select(one_tile, fx.Int32(0), fx.Int32(1)) if drain else fx.Int32(1)
         while remaining > fx.Int32(0):
             _poll_tails(
                 lds,

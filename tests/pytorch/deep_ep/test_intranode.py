@@ -258,6 +258,19 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         dist.barrier()
 
     @skip_if_lt_x_gpu(2)
+    def test_v2_channels_of_many_tiles(self):
+        """A channel of more tokens than one tile of the v2 dispatch waits for the tails before it copies
+        its received rows; a channel of one tile (the other tests) copies each row as it lands, without TDM."""
+        buffer = self._init_process("v2")
+        num_sms = pt.deep_ep.Buffer.num_sms
+        pt.deep_ep.Buffer.set_num_sms(2)
+        try:
+            self._check_round_trip(buffer, num_tokens=4096)
+        finally:
+            pt.deep_ep.Buffer.set_num_sms(num_sms)
+        dist.barrier()
+
+    @skip_if_lt_x_gpu(2)
     def test_v2_refuses_graph_capture(self):
         """A replay would rerun a call's host-side epochs: v2 dispatch and combine raise under
         capture before touching any state, and the buffer keeps working."""
@@ -280,9 +293,7 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         if not IS_GFX1250:
             # the moe ops take this GPU's default version, v1 on gfx942 / gfx950
             for module in (flydsl_intranode, deep_ep_buffer):
-                self.enterContext(
-                    mock.patch.object(module, "default_intranode_backend", return_value="v2")
-                )
+                self.enterContext(mock.patch.object(module, "default_intranode_backend", return_value="v2"))
         torch.cuda.set_device(self.device)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(backend="nccl", world_size=self.world_size, rank=self.rank, store=store)
@@ -320,9 +331,7 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         if not IS_GFX1250:
             # the moe ops take this GPU's default version, v1 on gfx942 / gfx950
             for module in (flydsl_intranode, deep_ep_buffer):
-                self.enterContext(
-                    mock.patch.object(module, "default_intranode_backend", return_value="v2")
-                )
+                self.enterContext(mock.patch.object(module, "default_intranode_backend", return_value="v2"))
         torch.cuda.set_device(self.device)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(backend="nccl", world_size=self.world_size, rank=self.rank, store=store)
