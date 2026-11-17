@@ -44,9 +44,9 @@ from tests.pytorch.ref.deep_ep_ref import (
 )
 
 # gfx1250 runs v2 and, for the tests, the FlyDSL port of v1 (the C++ DeepEP is not loaded there);
-# every other GPU runs the C++ v1
+# every other GPU runs the C++ v1, and v2 when asked for (a VGPR copy instead of TDM)
 GFX1250_VERSIONS = ["v1", "v2"]
-VERSIONS = GFX1250_VERSIONS if IS_GFX1250 else ["v1"]
+VERSIONS = GFX1250_VERSIONS if IS_GFX1250 else ["v1", "v2"]
 
 
 @instantiate_parametrized_tests
@@ -257,7 +257,6 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         self._check_round_trip(buffer)
         dist.barrier()
 
-    @unittest.skipUnless(IS_GFX1250, "v2 runs on gfx1250 only")
     @skip_if_lt_x_gpu(2)
     def test_v2_refuses_graph_capture(self):
         """A replay would rerun a call's host-side epochs: v2 dispatch and combine raise under
@@ -274,11 +273,16 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         self._check_round_trip(buffer)
         dist.barrier()
 
-    @unittest.skipUnless(IS_GFX1250, "v2 runs on gfx1250 only")
     @skip_if_lt_x_gpu(2)
     def test_moe_ops_size_the_v2_buffer(self):
         """moe_dispatch / moe_combine on v2 through init_buffer: the buffer is sized from the
         dispatched tokens and grows for a larger dispatch."""
+        if not IS_GFX1250:
+            # the moe ops take this GPU's default version, v1 on gfx942 / gfx950
+            for module in (flydsl_intranode, deep_ep_buffer):
+                self.enterContext(
+                    mock.patch.object(module, "default_intranode_backend", return_value="v2")
+                )
         torch.cuda.set_device(self.device)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(backend="nccl", world_size=self.world_size, rank=self.rank, store=store)
@@ -309,11 +313,16 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         assert sizes[1] > sizes[0], sizes
         dist.barrier()
 
-    @unittest.skipUnless(IS_GFX1250, "v2 runs on gfx1250 only")
     @skip_if_lt_x_gpu(2)
     def test_moe_ops_v2_buffer_with_uneven_tokens(self):
         """moe_dispatch / moe_combine on v2 with a different number of tokens on every rank: the
         buffers are sized from the group's largest dispatch, so later dispatches up to it do not grow them."""
+        if not IS_GFX1250:
+            # the moe ops take this GPU's default version, v1 on gfx942 / gfx950
+            for module in (flydsl_intranode, deep_ep_buffer):
+                self.enterContext(
+                    mock.patch.object(module, "default_intranode_backend", return_value="v2")
+                )
         torch.cuda.set_device(self.device)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(backend="nccl", world_size=self.world_size, rank=self.rank, store=store)
@@ -387,14 +396,15 @@ class IntranodeBackendSelectionTestCase(TestCase):
             with self.assertRaisesRegex(ValueError, "Unknown DeepEP intranode backend"):
                 self._resolve("gfx1250", old_name)
 
-    def test_v2_on_gfx9_names_the_default(self):
+    def test_v2_on_gfx9_warns_and_names_the_default(self):
         with (
             mock.patch.object(flydsl_arch, "get_rocm_arch", return_value="gfx950"),
-            self.assertRaisesRegex(
-                RuntimeError, "does not run on gfx942 / gfx950; leave intranode_backend unset.*'v1'"
-            ),
+            mock.patch.object(flydsl_intranode.FlyDSLIntranodeRuntime, "__init__", return_value=None),
+            mock.patch.object(flydsl_intranode.logger, "warning") as warning,
         ):
             flydsl_intranode.FlyDSLIntranodeV2Runtime(None, 0, None)
+        warning.assert_called_once()
+        self.assertRegex(warning.call_args.args[0], "experimental.*'v1'")
 
 
 class ArchDependentHostTestCase(TestCase):

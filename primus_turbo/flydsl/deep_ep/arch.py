@@ -73,6 +73,8 @@ class ArchTraits(NamedTuple):
     cpol_sys_store: int
     # bytes of a row one copy_warp call loads before it stores them, by (op, num_channels)
     copy_piece_table: tuple
+    # bytes of a row a V2 warp loads before it stores them, when it copies through VGPRs (no TDM)
+    v2_copy_piece_bytes: int
     # 16-byte row loads a combine reducer lane keeps in flight over all of a pass's sources; each
     # also holds a partial sum, so it bounds the reducer's VGPRs
     combine_loads_in_flight: int
@@ -105,6 +107,9 @@ _GFX9 = dict(
     cpol_sys_load=0x13,
     cpol_sys_store=0,
     copy_piece_table=_GFX9_COPY_PIECES,
+    # Measured on MI355X, 8 ranks, DSv3 shape, 64 and 128 SMs, 1 / 2 / 4 / 8 KiB: one wave64 step (1 KiB)
+    # was fastest for both the dispatch and the combine's push, 8-9% faster than 8 KiB at 128 SMs
+    v2_copy_piece_bytes=1024,
     combine_loads_in_flight=32,
     spin_timeout_cycles=3_000_000_000,
     trap_on_timeout=False,
@@ -125,6 +130,8 @@ _TRAITS = {
         # wave32 steps, 64 VGPRs. Fastest of the MI355X table and 2 / 4 / 8 KiB at 32-160 SMs on
         # MI455X (DSv3 shape, 2 and 4 ranks)
         copy_piece_table=(("dispatch", ((_INF, 8 * 1024),)), ("combine", ((_INF, 8 * 1024),))),
+        # V2 moves rows with TDM here; the VGPR copy is not used
+        v2_copy_piece_bytes=8 * 1024,
         combine_loads_in_flight=32,
         # 300 s and a trap, as the C++ DeepEP's NUM_TIMEOUT_CYCLES: a slow peer is not an error. A
         # deadlocked queue still spinning when it is torn down has left MES unrecoverable on MI455X,

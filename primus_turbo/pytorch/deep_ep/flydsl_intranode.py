@@ -30,6 +30,7 @@ import torch
 import torch.distributed as dist
 
 import primus_turbo.common.envs as envs
+from primus_turbo.common.logger import logger
 from primus_turbo.flydsl.deep_ep.arch import CPP_DEEPEP_ARCHS, default_intranode_backend
 
 # FlyDSLIntranodeV1Runtime only
@@ -826,12 +827,13 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
     FULL_RANK_MATRIX = True
 
     def __init__(self, group: dist.ProcessGroup, num_nvl_bytes: int, comm_stream: torch.cuda.Stream) -> None:
-        # V2 moves rows with TDM, which gfx942 / gfx950 lack; its non-TDM path has never run there
-        _check(
-            default_intranode_backend() != "v1",
-            f"DeepEP v2 does not run on {' / '.join(CPP_DEEPEP_ARCHS)}; "
-            f"leave intranode_backend unset, which takes this GPU's '{default_intranode_backend()}'",
-        )
+        # gfx942 / gfx950 have no TDM: V2 copies rows through VGPRs there (USE_TDM in intranode_v2_kernel)
+        if default_intranode_backend() == "v1":
+            logger.warning(
+                f"DeepEP v2 on {' / '.join(CPP_DEEPEP_ARCHS)} is experimental (register copy, no TDM); "
+                f"this GPU's default is '{default_intranode_backend()}'",
+                once=True,
+            )
         super().__init__(group, num_nvl_bytes, comm_stream)
 
     def _init_state(self) -> None:
