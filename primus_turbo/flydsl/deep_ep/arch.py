@@ -73,7 +73,7 @@ class ArchTraits(NamedTuple):
     cpol_sys_store: int
     # bytes of a row one copy_warp call loads before it stores them, by (op, num_channels)
     copy_piece_table: tuple
-    # bytes of a row a V2 warp loads before it stores them, when it copies through VGPRs (no TDM)
+    # bytes of a row a V2 warp loads before it stores them into a peer's heap, when it copies through VGPRs (no TDM)
     v2_copy_piece_bytes: int
     # 16-byte row loads a combine reducer lane keeps in flight over all of a pass's sources; each
     # also holds a partial sum, so it bounds the reducer's VGPRs

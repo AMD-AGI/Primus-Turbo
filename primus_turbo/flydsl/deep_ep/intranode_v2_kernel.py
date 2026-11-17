@@ -125,8 +125,11 @@ DATA_OFFSET = COMBINE_FLAGS_OFFSET + COMBINE_FLAGS_BYTES
 assert RECV_CHANNEL_OFFSET_OFFSET + 8 * MAX_CHANNELS * 4 <= TAILS_OFFSET
 assert TAILS_OFFSET + 8 * MAX_CHANNELS * 4 <= 192 * 1024
 
-# a warp loads at most this much of a row before storing it, which bounds the VGPRs of a copy
+# a warp loads at most this much of a row before storing it, which bounds the VGPRs of a copy: into a
+# peer's heap (ArchTraits.v2_copy_piece_bytes), and from our own heap into the outputs, where a warp only
+# waits for local stores and a larger piece keeps more of its loads in flight
 FANOUT_PIECE_BYTES = TRAITS.v2_copy_piece_bytes
+RECV_COPY_PIECE_BYTES = 8 * 1024
 # rows move global -> LDS -> global through the Tensor Data Mover: a warp copy of the row
 # through VGPRs caps how much each CU keeps in flight, and with it the bandwidth per CU
 USE_TDM = IS_GFX1250
@@ -682,7 +685,7 @@ def _copy_received(
                 _addr(outputs["x"], 0, row, hidden_bytes),
                 _addr(local, layout["x"], row, layout["stride"]),
                 hidden_bytes,
-                FANOUT_PIECE_BYTES,
+                RECV_COPY_PIECE_BYTES,
                 load_cache_modifier=SYS_LOAD,
             )
         # the metadata slot, a word a lane, into the outputs: of the global expert indices only ours stay,
