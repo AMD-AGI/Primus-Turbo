@@ -1066,3 +1066,28 @@ def test_gfx942_variable_k_both_tile_layouts_agree_bitwise(monkeypatch, kind, be
     if beta:
         ref += prior.float()
     assert compute_snr(ref, default_tile.float()) > 45.0
+
+
+@pytest.mark.parametrize("beta", [0.0, 1.0])
+def test_gfx942_variable_k_both_tile_layouts_with_output_segments(monkeypatch, beta):
+    # The output in 3 segments goes through the same device-side tile choice; both layouts must write
+    # every segment exactly as the single-tensor output.
+    _vk_gfx942_only()
+    G, OUT_M, OUT_N = 16, 2048, 768
+    lens = torch.tensor(_fc2_lens("pair", rows=16384), dtype=torch.int64, device="cuda")
+    offs = torch.zeros(G + 1, dtype=torch.int64, device="cuda")
+    offs[1:] = lens.cumsum(0)
+    total = int(offs[-1])
+    gen = make_generator(11)
+    lhs = randn((total, OUT_M), torch.bfloat16, gen)
+    rhs = randn((total, OUT_N), torch.bfloat16, gen)
+    prior = randn((G, OUT_M, OUT_N), torch.bfloat16, gen)
+    monkeypatch.setattr(gg_kernel, "_VK_ALT_MIN_US", 0)
+
+    for pct in (0, 10**6):
+        monkeypatch.setattr(gg_kernel, "_VK_ALT_MAX_PCT", pct)
+        whole = prior.clone() if beta else torch.empty_like(prior)
+        grouped_gemm_variable_k_triton_kernel(lhs, rhs, offs, beta=beta, out=whole)
+        segs = [s.clone() for s in prior.split([5, 7, 4])]
+        grouped_gemm_variable_k_triton_kernel(lhs, rhs, offs, beta=beta, out=segs)
+        assert torch.equal(torch.cat(segs), whole)
