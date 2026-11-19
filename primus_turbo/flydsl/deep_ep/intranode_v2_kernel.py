@@ -306,6 +306,12 @@ def dispatch_v2_meta_bytes(num_topk, topk_idx_bytes, num_scales):
     return _align(4 + num_topk * (topk_idx_bytes + 4) + num_scales * 4, 128)
 
 
+def _meta_steps(meta_bytes):
+    """Warp-wide passes over a metadata slot, a word a lane: one on wave32, where a slot is whole 128-byte
+    lines; on wave64 a pass covers 256 bytes, so the last one may run past the slot."""
+    return -(-meta_bytes // (4 * WARP_SIZE))
+
+
 def _meta_words(num_topk, topk_idx_bytes):
     """First i32 words of the top-k indices, the top-k weights and the scales in a metadata slot (word 0 is
     the source index)."""
@@ -651,7 +657,7 @@ def _meta_to_outputs(
     idx_words = idx_bytes // 4
     meta_bytes = dispatch_v2_meta_bytes(num_topk, idx_bytes, num_scales)
     idx_w, weight_w, scale_w = _meta_words(num_topk, idx_bytes)
-    for u in range_constexpr(meta_bytes // (4 * WARP_SIZE)):
+    for u in range_constexpr(_meta_steps(meta_bytes)):
         w = lane_id + fx.Int32(u * WARP_SIZE)
         if w < fx.Int32(scale_w + num_scales):
             value = _ld_sys(meta, w)
@@ -1111,7 +1117,7 @@ def _make_dispatch_v2(
                 # the token's metadata slot as every peer gets it, a word a lane (_meta_words): its global
                 # expert indices and every weight, of which each receiver keeps its own experts'
                 meta_values = []
-                for u in range_constexpr(meta_bytes // (4 * WARP_SIZE)):
+                for u in range_constexpr(_meta_steps(meta_bytes)):
                     w = lane_id + fx.Int32(u * WARP_SIZE)
                     value = arith.select(w == fx.Int32(0), t, fx.Int32(0))
                     if fx.const_expr(num_topk > 0 and u * WARP_SIZE < scale_w):
@@ -1187,8 +1193,12 @@ def _make_dispatch_v2(
                         if routed[d] & is_peer[d]:
                             meta = _addr(dst_x[d], hidden_bytes, rows[d], layout["stride"])
                             for u in range_constexpr(len(meta_values)):
-                                # every lane stores: whole lines
-                                _st_sys(meta, lane_id + fx.Int32(u * WARP_SIZE), meta_values[u])
+                                # every lane stores: whole lines; on wave64 the last pass stops at the slot
+                                if fx.const_expr((u + 1) * WARP_SIZE * 4 > meta_bytes):
+                                    if lane_id < fx.Int32(meta_bytes // 4 - u * WARP_SIZE):
+                                        _st_sys(meta, lane_id + fx.Int32(u * WARP_SIZE), meta_values[u])
+                                else:
+                                    _st_sys(meta, lane_id + fx.Int32(u * WARP_SIZE), meta_values[u])
 
                 for d in range_constexpr(num_ranks):
                     # our own rows: their metadata straight into the outputs
