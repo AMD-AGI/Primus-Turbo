@@ -175,4 +175,5 @@ In these cases use the all-to-all (RCCL) token dispatcher; in Primus, `use_turbo
 ## Further reading
 
 - Design of V2: [DeepEP V2 on MI455X](../design/deep_ep_v2_mi455.md)
+- V2 on gfx950, without TDM: [DeepEP V2 on MI355X](../design/deep_ep_v2_mi355.md)
 - Tests: `tests/pytorch/deep_ep/`
