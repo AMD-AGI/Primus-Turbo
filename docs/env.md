@@ -58,6 +58,10 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 |---|---|---|---|
 | `PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM` | `bool` | `False` | A non-zero integer runs the EP dispatch/combine kernels on the caller's current stream instead of the Buffer's comm stream. Parsed as C++ does (`is_ep_force_current_stream` in deep_ep/configs.h, which caches it once per process): unset is off, and an empty or non-integer value is an error (ValueError here, std::stoi throws in C++). On gfx1250 the intranode runtime reads it when it is constructed. `DeepEPTokenDispatcher` writes "1" with `set_env()` when a dispatcher asks for `deepep_use_comm_stream=False`. |
 | `PRIMUS_TURBO_JAX_DEEPEP_MODE` | `str \| None` | unset | JAX DeepEP launch mode: "inproc" (the default when unset) or "per_process"; case and "-"/"_" are normalized by `LaunchMode.from_str`. `auto_detect_mode` and `setup(mode=...)` write it with `set_env()`, `reset_runtime()` clears it, and the mode locks at the first DeepEP call. |
+| `PRIMUS_TURBO_DEEPEP_V2_SDMA` | `bool` | `False` | A non-zero integer makes the DeepEP v2 combine on gfx950 (where v2 runs only for the tests and benchmarks) push its rows with the SDMA engines instead of the CUs: the kernel drives one KFD SDMA queue per peer, made once per process (experimental; read once per runtime). |
+| `PRIMUS_TURBO_DEEPEP_V2_SDMA_CHUNK_ROWS` | `int` | `1024` | Rows per SDMA copy (and per completion fence) of that combine. Each fence costs the engine some microseconds; 1024 was the fastest at EP8, 8192 tokens a rank, hidden 7168. |
+| `PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH` | `bool` | `False` | With PRIMUS_TURBO_DEEPEP_V2_SDMA, a non-zero integer also makes the DeepEP v2 dispatch send its rows to the other ranks through the same SDMA queues, one copy a row (experimental; read once per runtime). |
+| `PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH_CHUNK_ROWS` | `int` | `512` | Rows of that dispatch per completion fence, the granularity at which a receiver sees them; 512 was the fastest at EP8, 8192 tokens a rank, hidden 7168. |
 
 ### Mega MoE (FlyDSL FP8 combine)
 

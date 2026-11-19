@@ -25,6 +25,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
 )
 
+import primus_turbo.common.envs as envs
 import primus_turbo.flydsl.deep_ep.arch as flydsl_arch
 import primus_turbo.pytorch as pt
 import primus_turbo.pytorch.deep_ep._compat as deep_ep_compat
@@ -284,6 +285,204 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
             with self.assertRaisesRegex(RuntimeError, "CUDA graph"):
                 buffer.combine(recv_x, handle, topk_weights=recv_topk_weights)
         self._check_round_trip(buffer)
+        dist.barrier()
+
+    @unittest.skipIf(IS_GFX1250, "the SDMA combine writes gfx9 SDMA packets")
+    @skip_if_lt_x_gpu(2)
+    @parametrize("chunk_rows", [1, 64, 1024])
+    def test_v2_sdma_combine_matches_the_cu_push(self, chunk_rows: int):
+        """PRIMUS_TURBO_DEEPEP_V2_SDMA: the combine pushes its rows through the SDMA engines, and its outputs
+        are bit-identical to the CU push's, over batches of several sizes, a rank that receives nothing and
+        a worst-case tail of NaN rows."""
+        buffer = self._init_process("v2")
+        envs.set_env("PRIMUS_TURBO_DEEPEP_V2_SDMA", "1")
+        envs.set_env("PRIMUS_TURBO_DEEPEP_V2_SDMA_CHUNK_ROWS", str(chunk_rows))
+        try:
+            sdma_buffer = pt.deep_ep.Buffer(dist.group.WORLD, int(1e9), intranode_backend="v2")
+        finally:
+            envs.set_env("PRIMUS_TURBO_DEEPEP_V2_SDMA", None)
+            envs.set_env("PRIMUS_TURBO_DEEPEP_V2_SDMA_CHUNK_ROWS", None)
+        assert sdma_buffer.intranode_runtime.sdma_chunk_rows == chunk_rows
+        assert buffer.intranode_runtime.sdma_chunk_rows == 0
+        num_ranks = dist.group.WORLD.size()
+        hidden, num_topk, num_experts = 7168, 8, 256
+        torch.manual_seed(42 + self.rank)
+        # (tokens, routing): "skip0" sends nothing to rank 0, "worst" adds a NaN worst-case tail
+        cases = [(4096, "random"), (1, "random"), (777, "random"), (3000, "skip0"), (1024, "worst")] * 2
+        for num_tokens, routing in cases:
+            x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+            scores = torch.rand((num_tokens, num_experts), device="cuda")
+            if routing == "skip0":
+                scores[:, : num_experts // num_ranks] = -1
+            topk_idx = torch.topk(scores, num_topk, dim=-1)[1]
+            topk_weights = torch.rand((num_tokens, num_topk), dtype=torch.float32, device="cuda")
+            outputs = []
+            for b in (buffer, sdma_buffer):
+                num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank, _ = b.get_dispatch_layout(
+                    topk_idx, num_experts
+                )
+                worst = {"num_worst_tokens": num_tokens * num_ranks} if routing == "worst" else {}
+                recv_x, recv_topk_idx, recv_topk_weights, _, handle, _ = b.dispatch(
+                    x,
+                    num_tokens_per_rank=num_tokens_per_rank,
+                    is_token_in_rank=is_token_in_rank,
+                    num_tokens_per_expert=num_tokens_per_expert,
+                    topk_idx=topk_idx,
+                    topk_weights=topk_weights,
+                    **worst,
+                )
+                if routing == "worst":
+                    received = int((recv_topk_idx >= 0).any(dim=1).sum())
+                    recv_x[received:] = float("nan")
+                    recv_topk_weights[received:] = float("nan")
+                # what each rank sends back differs from what it received, so the sum is not trivial
+                recv_x = recv_x * (self.rank + 1)
+                outputs.append(b.combine(recv_x, handle, topk_weights=recv_topk_weights)[:2])
+            torch.cuda.synchronize()
+            (cu_x, cu_w), (sdma_x, sdma_w) = outputs
+            case = (num_tokens, routing, chunk_rows)
+            assert torch.isfinite(sdma_x).all(), case
+            assert torch.equal(cu_x, sdma_x), case
+            assert torch.equal(cu_w, sdma_w), case
+        dist.barrier()
+
+    @unittest.skipIf(IS_GFX1250, "the SDMA dispatch writes gfx9 SDMA packets")
+    @skip_if_lt_x_gpu(2)
+    @parametrize("chunk_rows", [1, 64, 1024])
+    def test_v2_sdma_dispatch_matches_the_cu_push(self, chunk_rows: int):
+        """PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH: the dispatch sends its rows to the other ranks through the
+        SDMA engines, and every output, the handle's included, is bit-identical to the CU dispatch's: bf16 and
+        fp8 rows, a fresh and a cached dispatch, a rank that receives nothing, a worst-case allocation and
+        channels of more than one tile."""
+        buffer = self._init_process("v2")
+        env = {
+            "PRIMUS_TURBO_DEEPEP_V2_SDMA": "1",
+            "PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH": "1",
+            "PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH_CHUNK_ROWS": str(chunk_rows),
+        }
+        for name, value in env.items():
+            envs.set_env(name, value)
+        try:
+            sdma_buffer = pt.deep_ep.Buffer(dist.group.WORLD, int(1e9), intranode_backend="v2")
+        finally:
+            for name in env:
+                envs.set_env(name, None)
+        assert sdma_buffer.intranode_runtime.sdma_dispatch_chunk_rows == chunk_rows
+        assert buffer.intranode_runtime.sdma_dispatch_chunk_rows == 0
+        num_ranks = dist.group.WORLD.size()
+        hidden, num_topk, num_experts = 7168, 8, 256
+        num_sms = pt.deep_ep.Buffer.num_sms
+        torch.manual_seed(42 + self.rank)
+        # (tokens, routing, row type, SMs): "skip0" sends nothing to rank 0, "worst" a worst-case allocation;
+        # 2 SMs make channels of several tiles
+        cases = [
+            (4096, "random", "bf16", num_sms),
+            (1, "random", "bf16", num_sms),
+            (777, "random", "fp8", num_sms),
+            (3000, "skip0", "bf16", num_sms),
+            (1024, "worst", "bf16", num_sms),
+            (4096, "random", "fp8", 2),
+        ] * 2
+
+        def as_bytes(t):
+            return t.view(torch.uint8) if t.element_size() == 1 else t
+
+        try:
+            for num_tokens, routing, row_type, sms in cases:
+                pt.deep_ep.Buffer.set_num_sms(sms)
+                if row_type == "fp8":
+                    x = torch.randint(0, 256, (num_tokens, hidden), dtype=torch.uint8, device="cuda")
+                    x = (x.view(torch.float8_e4m3fn), torch.rand((num_tokens, hidden // 128), device="cuda"))
+                else:
+                    x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+                scores = torch.rand((num_tokens, num_experts), device="cuda")
+                if routing == "skip0":
+                    scores[:, : num_experts // num_ranks] = -1
+                topk_idx = torch.topk(scores, num_topk, dim=-1)[1]
+                topk_weights = torch.rand((num_tokens, num_topk), dtype=torch.float32, device="cuda")
+                outputs = []
+                for b in (buffer, sdma_buffer):
+                    num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank, _ = (
+                        b.get_dispatch_layout(topk_idx, num_experts)
+                    )
+                    worst = {"num_worst_tokens": num_tokens * num_ranks} if routing == "worst" else {}
+                    recv_x, recv_topk_idx, recv_topk_weights, _, handle, _ = b.dispatch(
+                        x,
+                        num_tokens_per_rank=num_tokens_per_rank,
+                        is_token_in_rank=is_token_in_rank,
+                        num_tokens_per_expert=num_tokens_per_expert,
+                        topk_idx=topk_idx,
+                        topk_weights=topk_weights,
+                        **worst,
+                    )
+                    cached_x = b.dispatch(x, handle=handle)[0]
+                    # a worst-case allocation leaves the rows past the received ones unwritten, but for
+                    # their top-k indices (-1)
+                    received = handle[0][-1, self.rank].item()
+                    rows = [recv_x, cached_x] if isinstance(recv_x, torch.Tensor) else [*recv_x, *cached_x]
+                    rows += [recv_topk_weights, handle[3]]
+                    tensors = [as_bytes(t[:received]) for t in rows] + [recv_topk_idx]
+                    tensors += [h for i, h in enumerate(handle) if i != 3]
+                    outputs.append(tensors)
+                torch.cuda.synchronize()
+                case = (num_tokens, routing, row_type, sms, chunk_rows)
+                for i, (cu, sdma) in enumerate(zip(*outputs)):
+                    assert torch.equal(cu, sdma), (case, i)
+        finally:
+            pt.deep_ep.Buffer.set_num_sms(num_sms)
+        dist.barrier()
+
+    @unittest.skipIf(IS_GFX1250, "the SDMA queues carry gfx9 SDMA packets")
+    @skip_if_lt_x_gpu(2)
+    def test_v2_sdma_buffers_share_queues(self):
+        """Two SDMA buffers of a process share one set of SDMA queues; a combine of one and a cached dispatch
+        of the other, on their own streams at once, write into the same queues, and both outputs are
+        bit-identical to the CU path's."""
+        buffer = self._init_process("v2")
+        env = {"PRIMUS_TURBO_DEEPEP_V2_SDMA": "1", "PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH": "1"}
+        for name, value in env.items():
+            envs.set_env(name, value)
+        try:
+            a, b = (pt.deep_ep.Buffer(dist.group.WORLD, int(1e9), intranode_backend="v2") for _ in range(2))
+        finally:
+            for name in env:
+                envs.set_env(name, None)
+        assert a.intranode_runtime.sdma_queues is b.intranode_runtime.sdma_queues
+        num_tokens, hidden, num_topk, num_experts = 4096, 7168, 8, 256
+        torch.manual_seed(42 + self.rank)
+        for _ in range(4):
+            x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+            topk_idx = torch.topk(torch.rand((num_tokens, num_experts), device="cuda"), num_topk, dim=-1)[1]
+            topk_weights = torch.rand((num_tokens, num_topk), dtype=torch.float32, device="cuda")
+            dispatched = {}
+            for name, bb in (("cu", buffer), ("a", a), ("b", b)):
+                num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank, _ = bb.get_dispatch_layout(
+                    topk_idx, num_experts
+                )
+                recv_x, _, recv_topk_weights, _, handle, _ = bb.dispatch(
+                    x,
+                    num_tokens_per_rank=num_tokens_per_rank,
+                    is_token_in_rank=is_token_in_rank,
+                    num_tokens_per_expert=num_tokens_per_expert,
+                    topk_idx=topk_idx,
+                    topk_weights=topk_weights,
+                )
+                # what each rank sends back differs from what it received, so the sum is not trivial
+                dispatched[name] = (recv_x * (self.rank + 1), recv_topk_weights, handle)
+            x2 = x * 2
+            cu_x, cu_w, cu_handle = dispatched["cu"]
+            ref_combined = buffer.combine(cu_x, cu_handle, topk_weights=cu_w)[:2]
+            ref_dispatched = buffer.dispatch(x2, handle=cu_handle)[0]
+            torch.cuda.synchronize()
+            a_x, a_w, a_handle = dispatched["a"]
+            combined = a.combine(a_x, a_handle, topk_weights=a_w, async_finish=True)
+            redispatched = b.dispatch(x2, handle=dispatched["b"][2], async_finish=True)
+            combined[2].current_stream_wait()
+            redispatched[-1].current_stream_wait()
+            torch.cuda.synchronize()
+            assert torch.equal(combined[0], ref_combined[0])
+            assert torch.equal(combined[1], ref_combined[1])
+            assert torch.equal(redispatched[0], ref_dispatched)
         dist.barrier()
 
     @skip_if_lt_x_gpu(2)

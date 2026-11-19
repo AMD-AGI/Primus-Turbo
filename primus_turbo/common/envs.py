@@ -57,6 +57,10 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
     PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM: bool = False
     PRIMUS_TURBO_JAX_DEEPEP_MODE: str | None = None
+    PRIMUS_TURBO_DEEPEP_V2_SDMA: bool = False
+    PRIMUS_TURBO_DEEPEP_V2_SDMA_CHUNK_ROWS: int = 1024
+    PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH: bool = False
+    PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH_CHUNK_ROWS: int = 512
     PT_MEGA_FP8_COMBINE_AUTOTUNE: bool = True
     PT_MEGA_FP8_COMBINE_AUTOTUNE_VERBOSE: bool = True
     PT_MEGA_FP8_COMBINE_CU_CANDIDATES: tuple[int, ...] = (16, 32, 48, 64, 80, 96, 128)
@@ -272,6 +276,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it with ``set_env()``, ``reset_runtime()`` clears it, and the mode locks at the first DeepEP
     # call.
     "PRIMUS_TURBO_JAX_DEEPEP_MODE": lambda: os.getenv("PRIMUS_TURBO_JAX_DEEPEP_MODE"),
+    # A non-zero integer makes the DeepEP v2 combine on gfx950 (where v2 runs only for the tests and
+    # benchmarks) push its rows with the SDMA engines instead of the CUs: the kernel drives one KFD SDMA
+    # queue per peer, made once per process (experimental; read once per runtime).
+    "PRIMUS_TURBO_DEEPEP_V2_SDMA": lambda: int(os.getenv("PRIMUS_TURBO_DEEPEP_V2_SDMA") or "0") != 0,
+    # Rows per SDMA copy (and per completion fence) of that combine. Each fence costs the engine some
+    # microseconds; 1024 was the fastest at EP8, 8192 tokens a rank, hidden 7168.
+    "PRIMUS_TURBO_DEEPEP_V2_SDMA_CHUNK_ROWS": env_positive_int(
+        "PRIMUS_TURBO_DEEPEP_V2_SDMA_CHUNK_ROWS", 1024
+    ),
+    # With PRIMUS_TURBO_DEEPEP_V2_SDMA, a non-zero integer also makes the DeepEP v2 dispatch send its
+    # rows to the other ranks through the same SDMA queues, one copy a row (experimental; read once
+    # per runtime).
+    "PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH": lambda: (
+        int(os.getenv("PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH") or "0") != 0
+    ),
+    # Rows of that dispatch per completion fence, the granularity at which a receiver sees them;
+    # 512 was the fastest at EP8, 8192 tokens a rank, hidden 7168.
+    "PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH_CHUNK_ROWS": env_positive_int(
+        "PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH_CHUNK_ROWS", 512
+    ),
     # ================== Mega MoE (FlyDSL FP8 combine) ==================
     # Online tuning of the FP8 combine's CU split. On unless set to "0", "false" or "False".
     # Read once, when ``primus_turbo.flydsl.mega.fp8.combine_autotune`` is imported.

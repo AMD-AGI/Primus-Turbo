@@ -324,6 +324,57 @@ def find_rocshmem_library() -> Library:
     return rocshmem_library
 
 
+def _needed_sonames(path: Path) -> List[str]:
+    try:
+        out = subprocess.run(["readelf", "-d", str(path)], capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    return re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", out)
+
+
+def find_hsakmt_library() -> Optional[Library]:
+    """The KFD thunk for DeepEP's kernel-driven SDMA queues (csrc/pytorch/deep_ep/sdma_queue.cpp).
+
+    ROCm ships it only as a static library, and it calls libdrm and libnuma. Those are linked by the sonames
+    ROCr (libhsa-runtime64) itself needs -- TheRock renames them, e.g. librocm_sysdeps_drm.so.2 -- so the
+    copies ROCr has loaded serve both and no rpath is needed. Its symbols stay out of the extension's exports:
+    ROCr carries its own copy."""
+    rocm_home = find_rocm_home()
+    if rocm_home is None:
+        return None
+    lib_dir = Path(rocm_home) / "lib"
+    if (
+        not (lib_dir / "libhsakmt.a").exists()
+        or not (Path(rocm_home) / "include" / "hsakmt" / "hsakmt.h").exists()
+    ):
+        warnings.warn(
+            f"libhsakmt.a or hsakmt/hsakmt.h is not found under {rocm_home}, the SDMA queues of DeepEP "
+            "(PRIMUS_TURBO_DEEPEP_V2_SDMA) will be disabled."
+        )
+        return None
+    hsa_runtime = next(iter(sorted(lib_dir.glob("libhsa-runtime64.so*"))), None)
+    needed = _needed_sonames(hsa_runtime.resolve()) if hsa_runtime is not None else []
+    search_dirs = [str(lib_dir), str(lib_dir / "rocm_sysdeps" / "lib"), *_default_library_search_dirs()]
+    extra_link_args = [f"-L{lib_dir}", "-l:libhsakmt.a", "-Wl,--exclude-libs,libhsakmt.a"]
+    for dep in ("drm", "numa"):
+        soname = next((n for n in needed if re.fullmatch(rf"lib(rocm_sysdeps_)?{dep}\.so(\.\d+)*", n)), None)
+        found = next((Path(d) / soname for d in search_dirs if soname and (Path(d) / soname).exists()), None)
+        if found is None:
+            warnings.warn(
+                f"the lib{dep} that ROCr links ({soname or 'not in its NEEDED list'}) is not found, the SDMA "
+                "queues of DeepEP (PRIMUS_TURBO_DEEPEP_V2_SDMA) will be disabled."
+            )
+            return None
+        extra_link_args += [f"-L{found.parent}", f"-l:{soname}"]
+    return Library(
+        name="hsakmt",
+        libraries=[],
+        library_dirs=[],
+        include_dirs=[],
+        extra_link_args=extra_link_args,
+    )
+
+
 def get_gpu_arch(gpu_id: int = 0) -> str:
     GPU_ARCH_PATTERN = re.compile(r"Name:\s*(gfx\d+\w*)")
     try:

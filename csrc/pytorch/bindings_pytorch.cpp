@@ -361,6 +361,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("get_next_low_latency_combine_buffer",
              &deep_ep::Buffer::get_next_low_latency_combine_buffer);
 
+#ifndef DISABLE_SDMA_QUEUES
+    pybind11::class_<deep_ep::SdmaQueues>(deep_ep_module, "SdmaQueues")
+        .def(pybind11::init<int, const std::vector<int> &>())
+        .def_static("kfd_node", &deep_ep::SdmaQueues::kfd_node)
+        .def("handles", &deep_ep::SdmaQueues::handles)
+        .def("cursors", &deep_ep::SdmaQueues::cursors)
+        .def("engine_ids", &deep_ep::SdmaQueues::engine_ids)
+        .def("ring_bytes", &deep_ep::SdmaQueues::ring_bytes)
+        .def("destroy", &deep_ep::SdmaQueues::destroy);
+#endif
+
     // ********* Runtime *********
     auto runtime_module = m.def_submodule("runtime", "Runtime utilities");
     runtime_module.def("create_stream_with_cu_masks", &create_stream_with_cu_masks);

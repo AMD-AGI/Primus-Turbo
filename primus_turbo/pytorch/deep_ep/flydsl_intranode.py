@@ -49,9 +49,11 @@ from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
     DATA_OFFSET,
     MAX_EPOCH,
     META_BYTES,
+    SDMA_SENT_OFFSET,
     TAIL_DONE_BIT,
     combine_v2_grabs,
     combine_v2_layout,
+    combine_v2_sdma_table_words,
     combine_v2_slot_bytes,
     dispatch_v2_layout,
     dispatch_v2_meta_bytes,
@@ -64,7 +66,7 @@ from primus_turbo.flydsl.deep_ep.layout_kernel import get_dispatch_layout_flydsl
 from primus_turbo.flydsl.deep_ep.notify_kernel import launch_cached_notify_dispatch, launch_notify_dispatch
 from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
 
-from ._compat import NUM_MAX_NVL_PEERS, EventHandle
+from ._compat import NUM_MAX_NVL_PEERS, EventHandle, deep_ep_cpp
 
 NUM_MAX_LOCAL_EXPERTS = 1024
 SUPPORTED_NUM_RANKS = (2, 4, 8)
@@ -819,6 +821,42 @@ def v2_heap_bytes(num_max_tokens_per_rank: int, num_ranks: int, hidden_bytes: in
     return num_bytes
 
 
+# the archs the SDMA queues are validated on: gfx942 parts differ in their engines (MI308X folds its
+# xGMI engines onto 0 / 2 / 4 / 6 and fits 3 queues a pair, see rocSHMEM's anvil and MORI)
+_SDMA_ARCHS = ("gfx950",)
+
+
+class _SharedSdmaQueues:
+    """The SDMA queues of one device to its peers, shared by every buffer of the process (as rocSHMEM's
+    anvil and MORI hold them): KFD gives each engine a few user queues for all processes. Producers
+    reserve and commit through the two cursors of each queue (``sdma.reserve`` / ``sdma.commit``), so
+    kernels on any stream may share them."""
+
+    _live = {}
+
+    def __init__(self, device: int, peer_nodes: tuple) -> None:
+        self.key = (device, peer_nodes)
+        self.queues = deep_ep_cpp.SdmaQueues(device, list(peer_nodes))
+        self.handles = self.queues.handles()
+        self.cursors = self.queues.cursors()
+        self.users = 0
+
+    @classmethod
+    def acquire(cls, device: int, peer_nodes: tuple) -> "_SharedSdmaQueues":
+        shared = cls._live.get((device, peer_nodes))
+        if shared is None:
+            shared = cls._live[(device, peer_nodes)] = cls(device, peer_nodes)
+        shared.users += 1
+        return shared
+
+    def release(self) -> None:
+        self.users -= 1
+        if self.users == 0:
+            torch.cuda.synchronize()
+            self.queues.destroy()
+            del self._live[self.key]
+
+
 class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
     """``v2``: the V2 kernels of ``intranode_v2_kernel``, direct writes into fixed slots
     instead of channel rings. Its outputs match V1's; its handles are its own (``send_head`` holds
@@ -851,6 +889,59 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         # a combine may push into a peer's combine region only once that peer is done reducing
         # the previous combine: the notify of a dispatch in between is a barrier that ensures it
         self.combine_needs_barrier = False
+        self._init_sdma()
+
+    def _init_sdma(self) -> None:
+        """The SDMA combine (PRIMUS_TURBO_DEEPEP_V2_SDMA): a KFD SDMA queue to every peer (_SharedSdmaQueues),
+        and the table the kernel finds them in (combine_v2_sdma_table_words). Collective."""
+        self.sdma_queues = None
+        self.sdma_chunk_rows = 0
+        self.sdma_dispatch_chunk_rows = 0
+        if not envs.PRIMUS_TURBO_DEEPEP_V2_SDMA:
+            return
+        device = torch.cuda.current_device()
+        arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+        _check(
+            arch in _SDMA_ARCHS,
+            f"PRIMUS_TURBO_DEEPEP_V2_SDMA is validated on {' / '.join(_SDMA_ARCHS)} only, not {arch}",
+        )
+        _check(
+            deep_ep_cpp is not None and hasattr(deep_ep_cpp, "SdmaQueues"),
+            "PRIMUS_TURBO_DEEPEP_V2_SDMA needs Turbo's C++ extension built with SdmaQueues: a gfx942 / gfx950 "
+            "build on a ROCm that has libhsakmt.a and include/hsakmt/hsakmt.h",
+        )
+        nodes = [None] * self.num_ranks
+        dist.all_gather_object(nodes, deep_ep_cpp.SdmaQueues.kfd_node(device), group=self.group)
+        self.sdma_queues = _SharedSdmaQueues.acquire(
+            device, tuple(-1 if r == self.rank else nodes[r] for r in range(self.num_ranks))
+        )
+        r = self.num_ranks
+        table = torch.zeros(combine_v2_sdma_table_words(r), dtype=torch.int64)
+        table[:r] = self.buffer_ptrs.cpu()[:r]
+        table[r : 5 * r] = self.sdma_queues.handles.flatten()
+        table[5 * r] = self.sdma_queues.cursors
+        table[5 * r + 1] = int(table[self.rank]) + SDMA_SENT_OFFSET
+        self.sdma_table = table.cuda()
+        self.sdma_chunk_rows = envs.PRIMUS_TURBO_DEEPEP_V2_SDMA_CHUNK_ROWS
+        if envs.PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH:
+            self.sdma_dispatch_chunk_rows = envs.PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH_CHUNK_ROWS
+        logger.info(
+            f"DeepEP v2 combine pushes through SDMA: engines {self.sdma_queues.queues.engine_ids()}, "
+            f"{self.sdma_chunk_rows} rows a copy; dispatch "
+            + (
+                f"too, {self.sdma_dispatch_chunk_rows} rows a fence"
+                if self.sdma_dispatch_chunk_rows
+                else "not"
+            ),
+            once=True,
+        )
+
+    def destroy(self) -> None:
+        if getattr(self, "sdma_queues", None) is not None:
+            torch.cuda.synchronize()
+            self.sdma_queues.release()
+            self.sdma_queues = None
+        super().destroy()
 
     @staticmethod
     def _check_not_capturing() -> None:
@@ -902,7 +993,7 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.is_token_in_rank_u8,
             args.channel_prefix_matrix,
             args.rank_prefix_matrix,
-            self.buffer_ptrs,
+            self.sdma_table if self.sdma_dispatch_chunk_rows else self.buffer_ptrs,
             args.num_tokens,
             args.num_worst_tokens,
             args.scale_token_stride,
@@ -917,12 +1008,14 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.num_scales,
             args.topk_idx_bytes,
             self.num_nvl_bytes,
+            self.sdma_dispatch_chunk_rows,
             launch_stream,
         )
 
     def _launch_combine(self, args: _CombineArgs, launch_stream: torch.cuda.Stream) -> None:
         num_ranks, num_recv_tokens, num_channels = self.num_ranks, args.num_recv_tokens, args.num_channels
-        _, capacity = combine_v2_layout(self.num_nvl_bytes, args.hidden_bytes, args.num_topk)
+        sdma = self.sdma_chunk_rows > 0
+        _, capacity = combine_v2_layout(self.num_nvl_bytes, args.hidden_bytes, args.num_topk, sdma)
         # a token comes back from at most every rank
         _check(
             num_recv_tokens * num_ranks <= capacity,
@@ -950,7 +1043,7 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.bias_1 if args.bias_1 is not None else args.x,
             args.rank_prefix_matrix,
             args.send_head,
-            self.buffer_ptrs,
+            self.sdma_table if sdma else self.buffer_ptrs,
             self.reduce_counter,
             args.num_tokens,
             num_recv_tokens,
@@ -965,5 +1058,6 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.bias_0 is not None,
             args.bias_1 is not None,
             self.num_nvl_bytes,
+            self.sdma_chunk_rows,
             launch_stream,
         )

@@ -63,6 +63,7 @@ from flydsl.expr import arith, range_constexpr, rocdl
 from flydsl.expr.rocdl import tdm_ops
 
 import primus_turbo.common.envs as envs
+from primus_turbo.flydsl.deep_ep import sdma
 from primus_turbo.flydsl.deep_ep.arch import TRAITS
 from primus_turbo.flydsl.deep_ep.common import (
     IS_GFX1250,
@@ -92,6 +93,12 @@ from primus_turbo.flydsl.deep_ep.common import (
     watchdog_report,
 )
 from primus_turbo.flydsl.deep_ep.notify_kernel import NOTIFY_THREADS
+from primus_turbo.flydsl.deep_ep.sdma import (
+    SDMA_COPY_BYTES,
+    SDMA_FENCE_BYTES,
+    SDMA_HANDLE_WORDS,
+    SDMA_POLL_SLEEP,
+)
 from primus_turbo.flydsl.utils.buffer_ops import (
     buffer_load,
     buffer_store,
@@ -127,8 +134,16 @@ COMBINE_DONE_OFFSET = COMBINE_FLAGS_OFFSET + COMBINE_FLAGS_BYTES - COMBINE_DONE_
 DISPATCH_FLAGS_OFFSET = COMBINE_FLAGS_OFFSET + COMBINE_FLAGS_BYTES
 DISPATCH_FLAGS_BYTES = 0 if IS_GFX1250 else 4 << 20
 DATA_OFFSET = DISPATCH_FLAGS_OFFSET + DISPATCH_FLAGS_BYTES
+# int32 [num_ranks]: the SDMA dispatch's rows of each source that have landed here, as
+# ``epoch << TAIL_EPOCH_SHIFT | rows`` (written by the engine's fences, in the source's token order)
+DISPATCH_LANDED_OFFSET = 192 * 1024
+# int32 [2 * num_ranks]: the SDMA sent marks of our own queues, the combine's then the dispatch's (the epoch
+# whose rows the engine has read); in the uncached heap, as the engine writes them and a kernel polls them
+SDMA_SENT_OFFSET = DISPATCH_LANDED_OFFSET + 256
 assert RECV_CHANNEL_OFFSET_OFFSET + 8 * MAX_CHANNELS * 4 <= TAILS_OFFSET
-assert TAILS_OFFSET + 8 * MAX_CHANNELS * 4 <= 192 * 1024
+assert TAILS_OFFSET + 8 * MAX_CHANNELS * 4 <= DISPATCH_LANDED_OFFSET
+assert DISPATCH_LANDED_OFFSET + 8 * 4 <= SDMA_SENT_OFFSET
+assert SDMA_SENT_OFFSET + 2 * 8 * 4 <= COMBINE_FLAGS_OFFSET
 
 # a warp loads at most this much of a row before storing it, which bounds the VGPRs of a copy: into a
 # peer's heap (ArchTraits.v2_copy_piece_bytes), and from our own heap into the outputs, where a warp only
@@ -343,10 +358,15 @@ def combine_v2_slot_bytes(hidden_bytes, num_topk):
 
 
 @functools.lru_cache(maxsize=None)
-def combine_v2_layout(num_nvl_bytes, hidden_bytes, num_topk):
-    """``({region: offset}, capacity in rows)`` of the combine receive region."""
+def combine_v2_layout(num_nvl_bytes, hidden_bytes, num_topk, sdma=False):
+    """``({region: offset}, capacity in rows)`` of the combine receive region. Under ``sdma`` the rows and
+    their top-k weights are two regions (``x`` of row stride ``hidden_bytes``, ``topk_weights``), so the rows
+    one rank sends another, consecutive in both, move in one linear copy each."""
     half = _half_bytes(num_nvl_bytes)
-    regions = (("x", combine_v2_slot_bytes(hidden_bytes, num_topk)),)
+    if sdma:
+        regions = (("x", hidden_bytes), ("topk_weights", num_topk * 4))
+    else:
+        regions = (("x", combine_v2_slot_bytes(hidden_bytes, num_topk)),)
     capacity = max(0, (half - 16 * len(regions)) // sum(b for _, b in regions))
     layout, end = _regions(DATA_OFFSET + half, capacity, regions)
     assert end <= DATA_OFFSET + 2 * half
@@ -820,6 +840,16 @@ def _claim_row(lds, counter_idx, slot_idx):
 
 
 @ASTRewriter.transform
+def _landed_rows(landed, source, epoch):
+    """How many of ``source``'s rows of this dispatch have landed (DISPATCH_LANDED_OFFSET); 0 before its
+    first fence of this epoch."""
+    value = _readfirstlane_i32(_ld_sys(landed, source))
+    return arith.select(
+        (value >> fx.Int32(TAIL_EPOCH_SHIFT)) == epoch, value & fx.Int32(TAIL_ROWS_MASK), fx.Int32(0)
+    )
+
+
+@ASTRewriter.transform
 def _drain_received(
     first_source,
     lds,
@@ -840,12 +870,14 @@ def _drain_received(
     num_scales: int,
     idx_bytes: int,
     num_experts_per_rank: int,
+    landed=None,
 ):
     """The rows the other ranks send through this channel, copied from the heap into the outputs as
     their flags come up (ROW_FLAGS). Every warp of the block calls it once it is done sending and claims
     rows one at a time from per-source counters in LDS, starting with the ``first_source``-th other rank.
     A source's rows run from this channel's start offset to the next channel's (to its last row for the
-    last channel), which the senders publish before any row."""
+    last channel), which the senders publish before any row. With ``landed`` (the SDMA dispatch), a row
+    is there once its source's landed count passes it, instead of by its flag."""
     thread_id = fx.thread_idx.x
     lane_id = thread_id % fx.Int32(WARP_SIZE)
     warp_id = thread_id // fx.Int32(WARP_SIZE)
@@ -877,35 +909,86 @@ def _drain_received(
             buffer_store(offset, recv_channel_offset_res, idx)
         row = start + _claim_row(lds, fx.Int32(lds_claim) + s, slot_idx)
         spin_start = read_clock()
-        while row < end:
-            meta = _addr(local, layout["meta"], row, layout["stride"])
-            flag = _readfirstlane_i32(_ld_sys(flags, row))
-            if flag == epoch:
-                _copy_row(
-                    _addr(outputs["x"], 0, row, hidden_bytes),
-                    _addr(local, layout["x"], row, layout["stride"]),
-                    hidden_bytes,
-                    RECV_COPY_PIECE_BYTES,
-                    load_cache_modifier=SYS_LOAD,
-                )
-                _meta_to_outputs(
-                    meta, row, outputs, num_topk, num_scales, idx_bytes, expert_begin, num_experts_per_rank
-                )
-                if lane_id == fx.Int32(0):
-                    _st_sys(flags, row, fx.Int32(0))
-                row = start + _claim_row(lds, fx.Int32(lds_claim) + s, slot_idx)
-                spin_start = read_clock()
-            else:
-                if timed_out(spin_start):
-                    watchdog_report(
-                        "[DeepEP FlyDSL V2 dispatch] row timeout: rank={} channel={} row={} flag={} epoch={}\n",
-                        rank,
-                        channel,
-                        row,
-                        flag,
-                        epoch,
+        if fx.const_expr(landed is not None):
+            have = fx.Int32(0)
+            while row < end:
+                if row - src_begin >= have:
+                    have = _landed_rows(landed, s, epoch)
+                # the row (the engine's count) and its metadata slot (the flag the CUs raise) have both landed
+                meta = _addr(local, layout["meta"], row, layout["stride"])
+                flag = _readfirstlane_i32(_ld_sys(flags, row))
+                if (row - src_begin < have) & (flag == epoch):
+                    _copy_row(
+                        _addr(outputs["x"], 0, row, hidden_bytes),
+                        _addr(local, layout["x"], row, layout["stride"]),
+                        hidden_bytes,
+                        RECV_COPY_PIECE_BYTES,
+                        load_cache_modifier=SYS_LOAD,
                     )
+                    _meta_to_outputs(
+                        meta,
+                        row,
+                        outputs,
+                        num_topk,
+                        num_scales,
+                        idx_bytes,
+                        expert_begin,
+                        num_experts_per_rank,
+                    )
+                    if lane_id == fx.Int32(0):
+                        _st_sys(flags, row, fx.Int32(0))
+                    row = start + _claim_row(lds, fx.Int32(lds_claim) + s, slot_idx)
                     spin_start = read_clock()
+                else:
+                    if timed_out(spin_start):
+                        watchdog_report(
+                            "[DeepEP FlyDSL V2 SDMA dispatch] row timeout: rank={} channel={} row={} "
+                            "source={} landed={} flag={}\n",
+                            rank,
+                            channel,
+                            row,
+                            s,
+                            have,
+                            flag,
+                        )
+                        spin_start = read_clock()
+        else:
+            while row < end:
+                meta = _addr(local, layout["meta"], row, layout["stride"])
+                flag = _readfirstlane_i32(_ld_sys(flags, row))
+                if flag == epoch:
+                    _copy_row(
+                        _addr(outputs["x"], 0, row, hidden_bytes),
+                        _addr(local, layout["x"], row, layout["stride"]),
+                        hidden_bytes,
+                        RECV_COPY_PIECE_BYTES,
+                        load_cache_modifier=SYS_LOAD,
+                    )
+                    _meta_to_outputs(
+                        meta,
+                        row,
+                        outputs,
+                        num_topk,
+                        num_scales,
+                        idx_bytes,
+                        expert_begin,
+                        num_experts_per_rank,
+                    )
+                    if lane_id == fx.Int32(0):
+                        _st_sys(flags, row, fx.Int32(0))
+                    row = start + _claim_row(lds, fx.Int32(lds_claim) + s, slot_idx)
+                    spin_start = read_clock()
+                else:
+                    if timed_out(spin_start):
+                        watchdog_report(
+                            "[DeepEP FlyDSL V2 dispatch] row timeout: rank={} channel={} row={} flag={} epoch={}\n",
+                            rank,
+                            channel,
+                            row,
+                            flag,
+                            epoch,
+                        )
+                        spin_start = read_clock()
         j = j + fx.Int32(1)
 
 
@@ -918,9 +1001,16 @@ def _make_dispatch_v2(
     num_scales,
     topk_idx_bytes,
     num_nvl_bytes,
+    sdma_chunk_rows=0,
 ):
     assert num_ranks <= WARP_SIZE and num_topk <= WARP_SIZE and num_channels <= MAX_CHANNELS
     assert WARP_SIZE % NUM_WARPS == 0
+    # SDMA push (sdma_chunk_rows > 0): BUFFER_PTRS is the table of combine_v2_sdma_table_words; warp p of
+    # block 0 drives the queue to the p-th peer before the block starts its channel, and the blocks send
+    # only our own rank's rows
+    use_sdma = sdma_chunk_rows > 0
+    assert not (use_sdma and USE_TDM), "the SDMA dispatch writes gfx9 packets"
+    assert not use_sdma or 1 < num_ranks <= NUM_WARPS + 1
     num_experts_per_rank = num_experts // num_ranks if num_topk > 0 else 0
     layout, _ = dispatch_v2_layout(num_nvl_bytes, hidden_bytes, num_topk, topk_idx_bytes, num_scales)
     meta_bytes = dispatch_v2_meta_bytes(num_topk, topk_idx_bytes, num_scales)
@@ -997,6 +1087,34 @@ def _make_dispatch_v2(
         recv_channel_offset_res = create_buffer_resource(RECV_CHANNEL_OFFSET, max_size=True)
         x_base = tensor_addr(X)
         token_start, token_end = _channel_task_range(num_tokens, num_channels, channel)
+
+        sdma_issuer = None
+        sdma_dest = None
+        if fx.const_expr(use_sdma):
+            sdma_issuer = (channel == fx.Int32(0)) & (warp_id < fx.Int32(num_ranks - 1))
+            sdma_dest = warp_id + arith.select(warp_id >= rank, fx.Int32(1), fx.Int32(0))
+            if sdma_issuer:
+                first_row = _uniform_load_i32(
+                    rank_prefix_res,
+                    arith.select(rank > fx.Int32(0), (rank - fx.Int32(1)) * fx.Int32(num_ranks), fx.Int32(0))
+                    + sdma_dest,
+                )
+                _sdma_dispatch_push(
+                    buffer_ptrs_res,
+                    num_ranks,
+                    sdma_dest,
+                    rank,
+                    epoch,
+                    num_tokens,
+                    in_rank_res,
+                    x_base,
+                    _load_ptr(buffer_ptrs_res, sdma_dest),
+                    arith.select(rank > fx.Int32(0), first_row, fx.Int32(0)),
+                    layout["x"],
+                    layout["stride"],
+                    hidden_bytes,
+                    sdma_chunk_rows,
+                )
 
         # the channel's first index in our stream to each rank, published to that rank before any
         # of its rows; and nothing received yet (our own rows go to the outputs directly)
@@ -1151,6 +1269,11 @@ def _make_dispatch_v2(
                         value = arith.select(in_scale, scale, value)
                     meta_values.append(value)
 
+                # the rows of x the CUs store: with SDMA the engines carry them to the other ranks, and the
+                # CUs only store our own rows, send the metadata slots and raise the rows' flags
+                x_routed = routed
+                if fx.const_expr(use_sdma):
+                    x_routed = [routed[d] & is_own[d] for d in range(num_ranks)]
                 if fx.const_expr(USE_TDM):
                     _send_x_row(
                         row_lds,
@@ -1181,14 +1304,21 @@ def _make_dispatch_v2(
                                     _addr(dst_x[d], 0, rows[d], layout["stride"]),
                                 )
                             ),
-                            num_records_bytes=arith.select(routed[d], fx.Int32(hidden_bytes), fx.Int32(0)),
+                            num_records_bytes=arith.select(x_routed[d], fx.Int32(hidden_bytes), fx.Int32(0)),
                         )
                         for d in range(num_ranks)
                     ]
                     src_res = create_buffer_resource_from_addr(
                         _uniform_i64(_addr(x_base, 0, t, hidden_bytes)), num_records_bytes=hidden_bytes
                     )
-                    _fanout_row(dst_resources, src_res, hidden_bytes)
+                    if fx.const_expr(use_sdma):
+                        to_own = x_routed[0]
+                        for d in range_constexpr(1, num_ranks):
+                            to_own = to_own | x_routed[d]
+                        if to_own:
+                            _fanout_row(dst_resources, src_res, hidden_bytes)
+                    else:
+                        _fanout_row(dst_resources, src_res, hidden_bytes)
                     for d in range_constexpr(num_ranks):
                         if routed[d] & is_peer[d]:
                             meta = _addr(dst_x[d], hidden_bytes, rows[d], layout["stride"])
@@ -1253,29 +1383,54 @@ def _make_dispatch_v2(
 
         # one tile a channel: copy what the other ranks send here as it lands, every warp once done sending
         one_tile = (token_end - token_start) <= fx.Int32(tile)
-        if fx.const_expr(drain):
-            if one_tile:
-                _drain_received(
-                    warp_id % fx.Int32(num_ranks - 1),
-                    lds,
-                    lds_claim,
-                    lds_grab,
-                    num_ranks,
-                    num_channels,
-                    local,
-                    layout,
-                    outputs,
-                    rank_prefix_res,
-                    recv_channel_offset_res,
-                    rank,
-                    epoch,
-                    channel,
-                    hidden_bytes,
-                    num_topk,
-                    num_scales,
-                    topk_idx_bytes,
-                    num_experts_per_rank,
-                )
+        if fx.const_expr(use_sdma):
+            # the rows land a chunk at a time, whatever the channel's tiles: no tails to wait for
+            _drain_received(
+                warp_id % fx.Int32(num_ranks - 1),
+                lds,
+                lds_claim,
+                lds_grab,
+                num_ranks,
+                num_channels,
+                local,
+                layout,
+                outputs,
+                rank_prefix_res,
+                recv_channel_offset_res,
+                rank,
+                epoch,
+                channel,
+                hidden_bytes,
+                num_topk,
+                num_scales,
+                topk_idx_bytes,
+                num_experts_per_rank,
+                landed=local + fx.Int64(DISPATCH_LANDED_OFFSET),
+            )
+        else:
+            if fx.const_expr(drain):
+                if one_tile:
+                    _drain_received(
+                        warp_id % fx.Int32(num_ranks - 1),
+                        lds,
+                        lds_claim,
+                        lds_grab,
+                        num_ranks,
+                        num_channels,
+                        local,
+                        layout,
+                        outputs,
+                        rank_prefix_res,
+                        recv_channel_offset_res,
+                        rank,
+                        epoch,
+                        channel,
+                        hidden_bytes,
+                        num_topk,
+                        num_scales,
+                        topk_idx_bytes,
+                        num_experts_per_rank,
+                    )
         # every warp's rows are visible: our streams are done
         if fx.const_expr(USE_TDM):
             tdm_ops.tensor_wait(0)
@@ -1290,7 +1445,12 @@ def _make_dispatch_v2(
 
         # ---- the rest of what this channel receives ----
         spin_start = read_clock()
-        remaining = arith.select(one_tile, fx.Int32(0), fx.Int32(1)) if drain else fx.Int32(1)
+        # one plain assignment: FlyDSL carries a variable through the loop only if it is assigned before it
+        remaining = (
+            fx.Int32(0)
+            if use_sdma
+            else (arith.select(one_tile, fx.Int32(0), fx.Int32(1)) if drain else fx.Int32(1))
+        )
         while remaining > fx.Int32(0):
             _poll_tails(
                 lds,
@@ -1362,6 +1522,17 @@ def _make_dispatch_v2(
                         buffer_store(fx.Int32(-1), recv_topk_idx_res, i)
                     i = i + fx.Int32(grid_threads)
 
+        if fx.const_expr(use_sdma):
+            # x may be reused once the kernel ends: wait for the engine to have read it
+            if sdma_issuer & (lane_id == fx.Int32(0)):
+                sdma.wait_value(
+                    _sdma_sent(buffer_ptrs_res, num_ranks),
+                    fx.Int32(num_ranks) + sdma_dest,
+                    epoch,
+                    rank,
+                    sdma_dest,
+                )
+
     return dispatch_v2_kernel, lds_words
 
 
@@ -1396,6 +1567,7 @@ def launch_dispatch_v2(
     num_scales: fx.Constexpr[int],
     topk_idx_bytes: fx.Constexpr[int],
     num_nvl_bytes: fx.Constexpr[int],
+    sdma_chunk_rows: fx.Constexpr[int],
     stream: fx.Stream,
 ):
     kernel, lds_words = _make_dispatch_v2(
@@ -1407,6 +1579,7 @@ def launch_dispatch_v2(
         num_scales,
         topk_idx_bytes,
         num_nvl_bytes,
+        sdma_chunk_rows,
     )
     kernel(
         recv_x,
@@ -1534,11 +1707,14 @@ def _grab_tokens(counter, lds, lds_slot, base):
 
 
 @ASTRewriter.transform
-def _wait_rows(flags, flag_idx, waits, epoch, rank, token):
-    """Spin until every lane in ``waits`` reads ``epoch`` from its row's flag."""
+def _wait_rows(flags, flag_idx, waits, epoch, rank, token, sleep: bool = False):
+    """Spin until every lane in ``waits`` reads ``epoch`` from its row's flag; ``sleep``: ``s_sleep`` between
+    polls, for the SDMA combine, whose flags come a whole block of rows at a time."""
     spin_start = read_clock()
     value = _ld_sys(flags, flag_idx)
     while _popc(_ballot(waits & (value != epoch))) > fx.Int32(0):
+        if fx.const_expr(sleep):
+            rocdl.s_sleep(SDMA_POLL_SLEEP)
         if timed_out(spin_start):
             watchdog_report(
                 "[DeepEP FlyDSL V2 combine] row timeout: rank={} token={} flag={} epoch={}\n",
@@ -1592,6 +1768,209 @@ def _wait_rows_or_done(flags, flag_idx, waits, epoch, rank, token, done, lane_r,
             value = arith.select(mark == epoch, epoch, value)
 
 
+# ── SDMA push (sdma.py) ──────────────────────────────────────────────────────
+
+
+def combine_v2_sdma_table_words(num_ranks):
+    """int64 words of the SDMA BUFFER_PTRS table: the heap of each rank, then SDMA_HANDLE_WORDS per rank (its
+    queue, a zero row for our own), then the address of the queues' reserve and committed cursors (int64
+    [2 * num_ranks], shared by every buffer of the process) and of the sent marks (SDMA_SENT_OFFSET of our
+    heap)."""
+    return num_ranks * (1 + SDMA_HANDLE_WORDS) + 2
+
+
+def _sdma_sent(table, num_ranks: int):
+    return buffer_load(table, fx.Int32(num_ranks * (1 + SDMA_HANDLE_WORDS) + 1), vec_width=1, dtype=fx.T.i64)
+
+
+def _sdma_queue(table, num_ranks: int, dest):
+    """The queue to rank ``dest`` from the SDMA table: ring, rptr / wptr / doorbell addresses, and the
+    addresses of its reserve and committed cursors (int64 [2 * num_ranks], shared by every producer)."""
+    entry = fx.Int32(num_ranks) + dest * fx.Int32(SDMA_HANDLE_WORDS)
+    ring = buffer_load(table, entry, vec_width=1, dtype=fx.T.i64)
+    rptr = buffer_load(table, entry + fx.Int32(1), vec_width=1, dtype=fx.T.i64)
+    wptr = buffer_load(table, entry + fx.Int32(2), vec_width=1, dtype=fx.T.i64)
+    doorbell = buffer_load(table, entry + fx.Int32(3), vec_width=1, dtype=fx.T.i64)
+    cursors = buffer_load(table, fx.Int32(num_ranks * (1 + SDMA_HANDLE_WORDS)), vec_width=1, dtype=fx.T.i64)
+    return (
+        ring,
+        rptr,
+        wptr,
+        doorbell,
+        _addr(cursors, 0, dest, 8),
+        _addr(cursors, 0, fx.Int32(num_ranks) + dest, 8),
+    )
+
+
+# blocks of the SDMA combine one reservation holds, after the first block's own
+SDMA_GROUP_BLOCKS = 64
+
+
+@ASTRewriter.transform
+def _sdma_push(
+    table,
+    num_ranks: int,
+    dest,
+    x_base,
+    topk_weights_base,
+    row_begin,
+    row_end,
+    peer,
+    base,
+    epoch,
+    hidden_bytes: int,
+    num_topk: int,
+    x_offset: int,
+    weights_offset: int,
+    chunk_rows: int,
+):
+    """One lane: rows ``row_begin..row_end`` of x and their weights into slots ``base..`` of ``peer`` through
+    the queue to rank ``dest``, a block of ``chunk_rows`` rows at a time, each followed by a fence that raises
+    the flag of the block's first slot to ``epoch``; then a fence of the sent mark. The first block is a
+    reservation of its own, so the engine starts at once; the rest go SDMA_GROUP_BLOCKS to a reservation."""
+    ring, rptr, wptr, doorbell, reserved, committed = _sdma_queue(table, num_ranks, dest)
+    copies = 2 if num_topk > 0 else 1
+    block_bytes = copies * SDMA_COPY_BYTES + SDMA_FENCE_BYTES
+    first = row_begin
+    group = fx.Int32(1)
+    while first < row_end:
+        left = (row_end - first + fx.Int32(chunk_rows - 1)) // fx.Int32(chunk_rows)
+        blocks = arith.select(left < group, left, group)
+        start, at = sdma.reserve(ring, reserved, rptr, _i64(blocks * fx.Int32(block_bytes)))
+        k = fx.Int32(0)
+        while k < blocks:
+            rows = arith.select(row_end - first < fx.Int32(chunk_rows), row_end - first, fx.Int32(chunk_rows))
+            slot = base + (first - row_begin)
+            sdma.write_words(
+                ring,
+                at,
+                sdma.copy_packet(
+                    _addr(x_base, 0, first, hidden_bytes),
+                    _addr(peer, x_offset, slot, hidden_bytes),
+                    rows * fx.Int32(hidden_bytes),
+                ),
+                7,
+            )
+            at = at + fx.Int64(SDMA_COPY_BYTES)
+            if fx.const_expr(num_topk > 0):
+                sdma.write_words(
+                    ring,
+                    at,
+                    sdma.copy_packet(
+                        _addr(topk_weights_base, 0, first, num_topk * 4),
+                        _addr(peer, weights_offset, slot, num_topk * 4),
+                        rows * fx.Int32(num_topk * 4),
+                    ),
+                    7,
+                )
+                at = at + fx.Int64(SDMA_COPY_BYTES)
+            sdma.write_words(
+                ring, at, sdma.fence_packet(_addr(peer, COMBINE_FLAGS_OFFSET, slot, 4), epoch), 4
+            )
+            at = at + fx.Int64(SDMA_FENCE_BYTES)
+            first = first + fx.Int32(chunk_rows)
+            k = k + fx.Int32(1)
+        sdma.commit(wptr, doorbell, committed, start, at, reserved, fx.Int32(0x100) + dest)
+        group = fx.Int32(SDMA_GROUP_BLOCKS)
+    start, at = sdma.reserve(ring, reserved, rptr, fx.Int64(SDMA_FENCE_BYTES))
+    sdma.write_words(ring, at, sdma.fence_packet(_addr(_sdma_sent(table, num_ranks), 0, dest, 4), epoch), 4)
+    sdma.commit(
+        wptr, doorbell, committed, start, at + fx.Int64(SDMA_FENCE_BYTES), reserved, fx.Int32(0x300) + dest
+    )
+
+
+@ASTRewriter.transform
+def _sdma_dispatch_push(
+    table,
+    num_ranks: int,
+    dest,
+    rank,
+    epoch,
+    num_tokens,
+    in_rank_res,
+    x_base,
+    peer,
+    first_row,
+    x_offset: int,
+    row_stride: int,
+    hidden_bytes: int,
+    chunk_rows: int,
+):
+    """The whole warp: the row of x of every token routed to ``dest``, in token order, into rows
+    ``first_row..`` of ``peer``'s dispatch region through the queue to ``dest`` -- the rows the dispatch's
+    slots give them; the blocks send the rows' metadata and raise their flags as without SDMA. WARP_SIZE
+    tokens at a time, one reservation each (lane 0 takes it), each routed lane writes its row's COPY_LINEAR
+    into it; every ``chunk_rows`` rows, and after the last, a fence raises our rank's landed count on
+    ``peer`` (DISPATCH_LANDED_OFFSET). A fence makes the engine wait for the copies before it, which costs
+    microseconds, so the rows are not counted one at a time. A fence of our sent mark of ``dest`` ends."""
+    lane_id = fx.thread_idx.x % fx.Int32(WARP_SIZE)
+    ring, rptr, wptr, doorbell, reserved, committed = _sdma_queue(table, num_ranks, dest)
+    landed = _addr(peer, DISPATCH_LANDED_OFFSET, rank, 4)
+    tag = epoch << fx.Int32(TAIL_EPOCH_SHIFT)
+    rows = fx.Int32(0)
+    fenced = fx.Int32(0)
+    batch = fx.Int32(0)
+    while batch < num_tokens:
+        t = batch + lane_id
+        is_valid = t < num_tokens
+        safe_t = arith.select(is_valid, t, fx.Int32(0))
+        routed = is_valid & (_load_u8(in_rank_res, safe_t * fx.Int32(num_ranks) + dest) != fx.Int32(0))
+        mask = _ballot(routed)
+        count = _popc(mask)
+        index = _lanes_below(mask)
+        row = first_row + rows + index
+        rows = rows + count
+        batch = batch + fx.Int32(WARP_SIZE)
+        fence = (rows - fenced >= fx.Int32(chunk_rows)) | (batch >= num_tokens)
+        copy_bytes = count * fx.Int32(SDMA_COPY_BYTES)
+        num_bytes = copy_bytes + arith.select(fence, fx.Int32(SDMA_FENCE_BYTES), fx.Int32(0))
+        if num_bytes > fx.Int32(0):
+            start = fx.Int64(0)
+            at = fx.Int64(0)
+            if lane_id == fx.Int32(0):
+                taken = sdma.reserve(ring, reserved, rptr, _i64(num_bytes))
+                start = taken[0]
+                at = taken[1]
+            start = sdma.readfirstlane_i64(start)
+            at = sdma.readfirstlane_i64(at)
+            if routed:
+                sdma.write_words(
+                    ring,
+                    at + _i64(index * fx.Int32(SDMA_COPY_BYTES)),
+                    sdma.copy_packet(
+                        _addr(x_base, 0, t, hidden_bytes),
+                        _addr(peer, x_offset, row, row_stride),
+                        fx.Int32(hidden_bytes),
+                    ),
+                    7,
+                )
+            if lane_id == fx.Int32(0):
+                if fence:
+                    sdma.write_words(ring, at + _i64(copy_bytes), sdma.fence_packet(landed, tag | rows), 4)
+                sdma.commit(
+                    wptr, doorbell, committed, start, at + _i64(num_bytes), reserved, fx.Int32(0x200) + dest
+                )
+        if fence:
+            fenced = rows
+    if lane_id == fx.Int32(0):
+        start, at = sdma.reserve(ring, reserved, rptr, fx.Int64(SDMA_FENCE_BYTES))
+        sdma.write_words(
+            ring,
+            at,
+            sdma.fence_packet(_addr(_sdma_sent(table, num_ranks), 0, fx.Int32(num_ranks) + dest, 4), epoch),
+            4,
+        )
+        sdma.commit(
+            wptr,
+            doorbell,
+            committed,
+            start,
+            at + fx.Int64(SDMA_FENCE_BYTES),
+            reserved,
+            fx.Int32(0x400) + dest,
+        )
+
+
 def combine_v2_push_warps(num_channels):
     """Warps of each block that push before they reduce; the others reduce from the start. A grid
     of 96+ blocks saturates the links with about 2/3 of its warps pushing, and the rest overlap
@@ -1606,27 +1985,47 @@ def combine_v2_grabs(num_recv_tokens, num_channels):
 
 
 def _make_combine_v2(
-    num_ranks, num_channels, hidden, elem_bytes, num_topk, has_bias_0, has_bias_1, num_nvl_bytes
+    num_ranks,
+    num_channels,
+    hidden,
+    elem_bytes,
+    num_topk,
+    has_bias_0,
+    has_bias_1,
+    num_nvl_bytes,
+    sdma_chunk_rows=0,
 ):
     assert num_ranks <= WARP_SIZE and num_topk <= WARP_SIZE
     hidden_bytes = hidden * elem_bytes
     assert hidden_bytes % 16 == 0
-    layout, _ = combine_v2_layout(num_nvl_bytes, hidden_bytes, num_topk)
+    # SDMA push (sdma_chunk_rows > 0): BUFFER_PTRS is the longer table of combine_v2_sdma_table
+    use_sdma = sdma_chunk_rows > 0
+    assert not (use_sdma and USE_TDM), "the SDMA combine writes gfx9 packets"
+    layout, _ = combine_v2_layout(num_nvl_bytes, hidden_bytes, num_topk, use_sdma)
     slot_bytes = combine_v2_slot_bytes(hidden_bytes, num_topk)
-    weights_offset = layout["x"] + hidden_bytes
+    if use_sdma:
+        row_stride = hidden_bytes
+        weights_offset = layout["topk_weights"]
+        weight_stride = num_topk * 4
+    else:
+        row_stride = slot_bytes
+        weights_offset = layout["x"] + hidden_bytes
+        weight_stride = slot_bytes
     # the whole slot, its padding included: a TDM store writes memory in 128-byte blocks, and one that ends
     # inside a block merges into it with a read-modify-write, which over XGMI costs far more than storing
     # the padding (hidden 7168 bf16 and top-8 end 32 bytes into the slot's last block). The padding comes
     # from the warp's LDS buffer and is never read
     push_bytes = slot_bytes
-    push_warps = combine_v2_push_warps(num_channels)
+    push_warps = 0 if use_sdma else combine_v2_push_warps(num_channels)
     if USE_TDM:
         # each pusher holds a whole slot in LDS: the weights go with the row's store
         push_warps = min(push_warps, (MAX_LDS_BYTES - NUM_WARPS * 4) // slot_bytes)
     grid_push_warps = num_channels * push_warps
-    assert grid_push_warps >= num_ranks and REDUCE_GRAB_TOKENS * num_ranks <= WARP_SIZE
+    assert (use_sdma or grid_push_warps >= num_ranks) and REDUCE_GRAB_TOKENS * num_ranks <= WARP_SIZE
+    assert not use_sdma or num_ranks - 1 <= NUM_WARPS
     push_done = (
-        grid_push_warps * 4 * 8 <= COMBINE_DONE_BYTES
+        not use_sdma
+        and grid_push_warps * 4 * 8 <= COMBINE_DONE_BYTES
         and combine_v2_layout(num_nvl_bytes, hidden_bytes, num_topk)[1] * 4
         <= COMBINE_FLAGS_BYTES - COMBINE_DONE_BYTES
     )
@@ -1688,126 +2087,173 @@ def _make_combine_v2(
                 base = base + arith.select(fx.Int32(r) < rank, count, fx.Int32(0))
             bases.append(base)
 
-        # ---- push (the first push_warps warps of each block): each row of x back to its source
-        # rank, but for our own rows, which the reduce reads from x; a row's flag goes up once
-        # the row is visible ----
-        # rows are grouped by source, so a warp sticks to one source: walking them in order would
-        # have the whole GPU writing to one peer, over one link, at a time
-        x_base = tensor_addr(X)
-        global_warp = block_id * fx.Int32(push_warps) + warp_id
-        num_peers = num_ranks - 1
-        warps_per_peer = grid_push_warps // num_peers
-        warp_source = global_warp % fx.Int32(num_peers)
-        warp_source = warp_source + arith.select(warp_source >= rank, fx.Int32(1), fx.Int32(0))
-        # the rows actually received, not num_rows: under a worst-case allocation x has
-        # num_worst_tokens rows, and pushing its tail would land on other ranks' slots
-        rows_received = _rank_prefix(rank_prefix_res, num_ranks, num_ranks - 1, rank)
-        peer = peers[0]
-        row_begin = row_begins[0]
-        row_end = row_begins[1] if num_ranks > 1 else rows_received
-        base = bases[0]
-        for s in range_constexpr(1, num_ranks):
-            is_s = warp_source == fx.Int32(s)
-            peer = arith.select(is_s, peers[s], peer)
-            row_begin = arith.select(is_s, row_begins[s], row_begin)
-            row_end = arith.select(is_s, row_begins[s + 1] if s + 1 < num_ranks else rows_received, row_end)
-            base = arith.select(is_s, bases[s], base)
-        row = row_begin + global_warp // fx.Int32(num_peers)
-        is_pusher = (warp_id < fx.Int32(push_warps)) & (global_warp < fx.Int32(warps_per_peer * num_peers))
-        row = arith.select(is_pusher, row, row_end)
-        peer_flags = peer + fx.Int64(COMBINE_FLAGS_OFFSET)
-        row_lds = None
-        if fx.const_expr(USE_TDM):
-            row_lds = lds + _readfirstlane_i32(warp_id) * fx.Int32(row_buffer_bytes)
-        pushed = fx.Int32(-1)
-        topk_weights_res = create_buffer_resource(TOPK_WEIGHTS, max_size=True)
-        push_args = (
-            row_lds,
-            x_base,
-            hidden_bytes,
-            num_topk,
-            topk_weights_res,
-            peer,
-            layout["x"],
-            slot_bytes,
-            push_bytes,
-            load_check,
-        )
-        pushed_row = row
-        pushed_start = read_clock() if USE_TDM else fx.Int64(0)
-        while row < row_end:
-            slot = row - row_begin + base
-            # the previous row has landed, and is done with the LDS buffer
+        sdma_issuer = None
+        sdma_dest = None
+        if fx.const_expr(use_sdma):
+            # ---- SDMA push: the rows of x for source rank s are consecutive, and so are their slots on s,
+            # so warp p of block 0 drives the queue to the p-th peer, a linear copy of the rows, one of their
+            # weights and a fence raising the block's first flag per sdma_chunk_rows rows; then every warp
+            # reduces ----
+            x_base = tensor_addr(X)
+            topk_weights_res = create_buffer_resource(TOPK_WEIGHTS, max_size=True)
+            rows_received = _rank_prefix(rank_prefix_res, num_ranks, num_ranks - 1, rank)
+            sdma_issuer = (block_id == fx.Int32(0)) & (warp_id < fx.Int32(num_ranks - 1))
+            sdma_dest = warp_id + arith.select(warp_id >= rank, fx.Int32(1), fx.Int32(0))
+            dest_peer = peers[0]
+            dest_begin = row_begins[0]
+            dest_end = row_begins[1] if num_ranks > 1 else rows_received
+            dest_base = bases[0]
+            for s in range_constexpr(1, num_ranks):
+                is_s = sdma_dest == fx.Int32(s)
+                dest_peer = arith.select(is_s, peers[s], dest_peer)
+                dest_begin = arith.select(is_s, row_begins[s], dest_begin)
+                dest_end = arith.select(
+                    is_s, row_begins[s + 1] if s + 1 < num_ranks else rows_received, dest_end
+                )
+                dest_base = arith.select(is_s, bases[s], dest_base)
+            if sdma_issuer & (lane_id == fx.Int32(0)):
+                _sdma_push(
+                    buffer_ptrs_res,
+                    num_ranks,
+                    sdma_dest,
+                    x_base,
+                    tensor_addr(TOPK_WEIGHTS),
+                    dest_begin,
+                    dest_end,
+                    dest_peer,
+                    dest_base,
+                    epoch,
+                    hidden_bytes,
+                    num_topk,
+                    layout["x"],
+                    weights_offset,
+                    sdma_chunk_rows,
+                )
+        else:
+            # ---- push (the first push_warps warps of each block): each row of x back to its source
+            # rank, but for our own rows, which the reduce reads from x; a row's flag goes up once
+            # the row is visible ----
+            # rows are grouped by source, so a warp sticks to one source: walking them in order would
+            # have the whole GPU writing to one peer, over one link, at a time
+            x_base = tensor_addr(X)
+            global_warp = block_id * fx.Int32(push_warps) + warp_id
+            num_peers = num_ranks - 1
+            warps_per_peer = grid_push_warps // num_peers
+            warp_source = global_warp % fx.Int32(num_peers)
+            warp_source = warp_source + arith.select(warp_source >= rank, fx.Int32(1), fx.Int32(0))
+            # the rows actually received, not num_rows: under a worst-case allocation x has
+            # num_worst_tokens rows, and pushing its tail would land on other ranks' slots
+            rows_received = _rank_prefix(rank_prefix_res, num_ranks, num_ranks - 1, rank)
+            peer = peers[0]
+            row_begin = row_begins[0]
+            row_end = row_begins[1] if num_ranks > 1 else rows_received
+            base = bases[0]
+            for s in range_constexpr(1, num_ranks):
+                is_s = warp_source == fx.Int32(s)
+                peer = arith.select(is_s, peers[s], peer)
+                row_begin = arith.select(is_s, row_begins[s], row_begin)
+                row_end = arith.select(
+                    is_s, row_begins[s + 1] if s + 1 < num_ranks else rows_received, row_end
+                )
+                base = arith.select(is_s, bases[s], base)
+            row = row_begin + global_warp // fx.Int32(num_peers)
+            is_pusher = (warp_id < fx.Int32(push_warps)) & (
+                global_warp < fx.Int32(warps_per_peer * num_peers)
+            )
+            row = arith.select(is_pusher, row, row_end)
+            peer_flags = peer + fx.Int64(COMBINE_FLAGS_OFFSET)
+            row_lds = None
+            if fx.const_expr(USE_TDM):
+                row_lds = lds + _readfirstlane_i32(warp_id) * fx.Int32(row_buffer_bytes)
+            pushed = fx.Int32(-1)
+            topk_weights_res = create_buffer_resource(TOPK_WEIGHTS, max_size=True)
+            push_args = (
+                row_lds,
+                x_base,
+                hidden_bytes,
+                num_topk,
+                topk_weights_res,
+                peer,
+                layout["x"],
+                slot_bytes,
+                push_bytes,
+                load_check,
+            )
+            pushed_row = row
+            pushed_start = read_clock() if USE_TDM else fx.Int64(0)
+            while row < row_end:
+                slot = row - row_begin + base
+                # the previous row has landed, and is done with the LDS buffer
+                if fx.const_expr(USE_TDM):
+                    tdm_ops.tensor_wait(0)
+                else:
+                    wait_mem_all()
+                if fx.const_expr(USE_TDM):
+                    # before its flag goes up
+                    _tdm_push_again(pushed, pushed_row, pushed_start, redo_ticks, redo_max, redo, *push_args)
+                    pushed_start = read_clock()
+                weight = fx.Float32(0.0)
+                if fx.const_expr(num_topk > 0):
+                    weight = buffer_load(
+                        topk_weights_res,
+                        row * fx.Int32(num_topk)
+                        + arith.select(lane_id < fx.Int32(num_topk), lane_id, fx.Int32(0)),
+                        vec_width=1,
+                        dtype=fx.T.f32,
+                    )
+                if fx.const_expr(USE_TDM):
+                    _tdm_load_checked(
+                        row_lds,
+                        _uniform_i64(_addr(x_base, 0, row, hidden_bytes)),
+                        hidden_bytes,
+                        False,
+                        load_check,
+                    )
+                    if fx.const_expr(num_topk > 0):
+                        if lane_id < fx.Int32(num_topk):
+                            st_lds(row_lds, fx.Int32(hidden_bytes // 4) + lane_id, weight)
+                        _wait_lds()
+                    _tdm_store(
+                        row_lds,
+                        _uniform_i64(_addr(peer, layout["x"], slot, slot_bytes)),
+                        push_bytes,
+                        cache_policy=SYS_STORE,
+                    )
+                else:
+                    _copy_row(
+                        _addr(peer, layout["x"], slot, slot_bytes),
+                        _addr(x_base, 0, row, hidden_bytes),
+                        hidden_bytes,
+                        FANOUT_PIECE_BYTES,
+                        store_cache_modifier=SYS_STORE,
+                    )
+                    if fx.const_expr(num_topk > 0):
+                        if lane_id < fx.Int32(num_topk):
+                            _st_sys(_addr(peer, weights_offset, slot, slot_bytes), lane_id, weight)
+                # raise the previous row's flag only now: the store waits to be sent before the warp
+                # goes on, which this row's transfer hides
+                if (pushed >= fx.Int32(0)) & (lane_id == fx.Int32(0)):
+                    _st_sys(peer_flags, pushed, epoch)
+                pushed = slot
+                pushed_row = row
+                row = row + fx.Int32(warps_per_peer)
             if fx.const_expr(USE_TDM):
                 tdm_ops.tensor_wait(0)
             else:
                 wait_mem_all()
             if fx.const_expr(USE_TDM):
-                # before its flag goes up
                 _tdm_push_again(pushed, pushed_row, pushed_start, redo_ticks, redo_max, redo, *push_args)
-                pushed_start = read_clock()
-            weight = fx.Float32(0.0)
-            if fx.const_expr(num_topk > 0):
-                weight = buffer_load(
-                    topk_weights_res,
-                    row * fx.Int32(num_topk)
-                    + arith.select(lane_id < fx.Int32(num_topk), lane_id, fx.Int32(0)),
-                    vec_width=1,
-                    dtype=fx.T.f32,
-                )
-            if fx.const_expr(USE_TDM):
-                _tdm_load_checked(
-                    row_lds,
-                    _uniform_i64(_addr(x_base, 0, row, hidden_bytes)),
-                    hidden_bytes,
-                    False,
-                    load_check,
-                )
-                if fx.const_expr(num_topk > 0):
-                    if lane_id < fx.Int32(num_topk):
-                        st_lds(row_lds, fx.Int32(hidden_bytes // 4) + lane_id, weight)
-                    _wait_lds()
-                _tdm_store(
-                    row_lds,
-                    _uniform_i64(_addr(peer, layout["x"], slot, slot_bytes)),
-                    push_bytes,
-                    cache_policy=SYS_STORE,
-                )
-            else:
-                _copy_row(
-                    _addr(peer, layout["x"], slot, slot_bytes),
-                    _addr(x_base, 0, row, hidden_bytes),
-                    hidden_bytes,
-                    FANOUT_PIECE_BYTES,
-                    store_cache_modifier=SYS_STORE,
-                )
-                if fx.const_expr(num_topk > 0):
-                    if lane_id < fx.Int32(num_topk):
-                        _st_sys(_addr(peer, weights_offset, slot, slot_bytes), lane_id, weight)
-            # raise the previous row's flag only now: the store waits to be sent before the warp
-            # goes on, which this row's transfer hides
             if (pushed >= fx.Int32(0)) & (lane_id == fx.Int32(0)):
                 _st_sys(peer_flags, pushed, epoch)
-            pushed = slot
-            pushed_row = row
-            row = row + fx.Int32(warps_per_peer)
-        if fx.const_expr(USE_TDM):
-            tdm_ops.tensor_wait(0)
-        else:
-            wait_mem_all()
-        if fx.const_expr(USE_TDM):
-            _tdm_push_again(pushed, pushed_row, pushed_start, redo_ticks, redo_max, redo, *push_args)
-        if (pushed >= fx.Int32(0)) & (lane_id == fx.Int32(0)):
-            _st_sys(peer_flags, pushed, epoch)
-        if fx.const_expr(push_done):
-            # nothing of this warp is in flight any more: a reducer that waits too long for one of its
-            # rows takes this mark for the row's flag
-            if is_pusher & (lane_id == fx.Int32(0)):
-                _st_sys(
-                    peer + fx.Int64(COMBINE_DONE_OFFSET),
-                    rank * fx.Int32(warps_per_peer) + global_warp // fx.Int32(num_peers),
-                    epoch,
-                )
+            if fx.const_expr(push_done):
+                # nothing of this warp is in flight any more: a reducer that waits too long for one of its
+                # rows takes this mark for the row's flag
+                if is_pusher & (lane_id == fx.Int32(0)):
+                    _st_sys(
+                        peer + fx.Int64(COMBINE_DONE_OFFSET),
+                        rank * fx.Int32(warps_per_peer) + global_warp // fx.Int32(num_peers),
+                        epoch,
+                    )
 
         # ---- reduce: each of our tokens over the ranks it went to, as soon as its rows are in;
         # warps claim tokens in order from a queue, the pushers once they are done ----
@@ -1855,7 +2301,22 @@ def _make_combine_v2(
             )
             index = arith.select(in_claim, index, fx.Int32(-1))
             waits = (lane_r != rank) & (index >= fx.Int32(0))
-            if fx.const_expr(push_done):
+            if fx.const_expr(use_sdma):
+                # the fence of the row's block raised the block's first flag
+                _wait_rows(
+                    local_flags,
+                    arith.select(
+                        waits,
+                        lane_base + index // fx.Int32(sdma_chunk_rows) * fx.Int32(sdma_chunk_rows),
+                        fx.Int32(0),
+                    ),
+                    waits,
+                    epoch,
+                    rank,
+                    first,
+                    True,
+                )
+            elif fx.const_expr(push_done):
                 # source lane_r's warp index % warps_per_peer pushed the row
                 _wait_rows_or_done(
                     local_flags,
@@ -1897,7 +2358,7 @@ def _make_combine_v2(
                                 arith.select(
                                     is_own,
                                     _addr(x_base, 0, slot, hidden_bytes),
-                                    _addr(local, layout["x"], slot, slot_bytes),
+                                    _addr(local, layout["x"], slot, row_stride),
                                 )
                             ),
                             num_records_bytes=arith.select(routed, fx.Int32(hidden_bytes), fx.Int32(0)),
@@ -1911,9 +2372,9 @@ def _make_combine_v2(
                             arith.select(
                                 is_own,
                                 _addr(tensor_addr(TOPK_WEIGHTS), 0, slot, num_topk * 4),
-                                _addr(local, weights_offset, slot, slot_bytes),
+                                _addr(local, weights_offset, slot, weight_stride),
                             ),
-                            _addr(local, weights_offset, fx.Int32(0), slot_bytes),
+                            _addr(local, weights_offset, fx.Int32(0), weight_stride),
                         )
                     )
                     is_routed.append(routed)
@@ -1959,6 +2420,11 @@ def _make_combine_v2(
                 token = token + fx.Int32(1)
             first = _grab_tokens(counter, lds, lds_slot, grab_base)
 
+        if fx.const_expr(use_sdma):
+            # x and the weights may be reused once the kernel ends: wait for the engine to have read them
+            if sdma_issuer & (lane_id == fx.Int32(0)):
+                sdma.wait_value(_sdma_sent(buffer_ptrs_res, num_ranks), sdma_dest, epoch, rank, sdma_dest)
+
     return combine_v2_kernel, smem_bytes
 
 
@@ -1987,10 +2453,19 @@ def launch_combine_v2(
     has_bias_0: fx.Constexpr[bool],
     has_bias_1: fx.Constexpr[bool],
     num_nvl_bytes: fx.Constexpr[int],
+    sdma_chunk_rows: fx.Constexpr[int],
     stream: fx.Stream,
 ):
     kernel, smem_bytes = _make_combine_v2(
-        num_ranks, num_channels, hidden, elem_bytes, num_topk, has_bias_0, has_bias_1, num_nvl_bytes
+        num_ranks,
+        num_channels,
+        hidden,
+        elem_bytes,
+        num_topk,
+        has_bias_0,
+        has_bias_1,
+        num_nvl_bytes,
+        sdma_chunk_rows,
     )
     kernel(
         recv_x,

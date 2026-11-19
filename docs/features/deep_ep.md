@@ -101,6 +101,10 @@ See [Environment variables](../env.md):
 - `PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM`: run the kernels on the caller's stream.
 - `PRIMUS_TURBO_DEEPEP_DISABLE_CHEAP_FENCE`: use the full memory fence in the intranode channels.
 - `PRIMUS_TURBO_JAX_DEEPEP_MODE`: JAX launch mode.
+- `PRIMUS_TURBO_DEEPEP_V2_SDMA`, `PRIMUS_TURBO_DEEPEP_V2_SDMA_DISPATCH`: V2 on gfx950 (tests and benchmarks
+  only) moves the combine's, and also the dispatch's, rows with the SDMA engines (default off); rows per
+  completion fence: `PRIMUS_TURBO_DEEPEP_V2_SDMA_CHUNK_ROWS` (1024), `..._DISPATCH_CHUNK_ROWS` (512). See
+  [DeepEP V2 on MI355X § SDMA](../design/deep_ep_v2_mi355.md#4-sdma-opt-in-gfx950).
 
 ## Performance
 
@@ -169,6 +173,10 @@ training-step gain not recorded yet.
 - V2 (MI455X), token counts that change per step without a known maximum (packed THD sequences,
   dynamic context parallelism): the buffer holds whole batches, and a larger dispatch grows it only
   once every rank of the group grows it.
+
+- The SDMA path (above) is experimental and gfx950 only. It needs `_C` built on a ROCm that has
+  `libhsakmt.a`; KFD gives each SDMA engine only a few user queues across all processes, and a process
+  that cannot get one raises when its first `Buffer` is created.
 
 In these cases use the all-to-all (RCCL) token dispatcher; in Primus, `use_turbo_deepep: false`.
 

@@ -176,6 +176,30 @@ def atomic_add(
     return fx.arith.ArithValue(res, signed=True)
 
 
+def atomic_cas(
+    base: Union[int, ArithValue],
+    offset: Union[int, ArithValue],
+    cmp: Union[int, ArithValue],
+    val: Union[int, ArithValue],
+    scope: str = "agent",
+    space: Union[int, str] = "global",
+    order: str = "relaxed",
+) -> Tuple[ArithValue, ArithValue]:
+    """Compare-and-swap of ``base[offset]``: store ``val`` if it holds ``cmp``. Returns the value it held
+    and whether the store happened (i1)."""
+    cmp = _as_value(cmp)
+    val = _as_value(val)
+    elem_bytes = val.type.width // 8
+    ptr = elem_ptr(base, offset, space, elem_bytes)
+    ordering = _unwrap_order(order)
+    res = llvm.cmpxchg(
+        ptr, cmp, val, ordering, ordering, syncscope=_unwrap_scope(scope), alignment=elem_bytes
+    )
+    old = llvm.extractvalue(val.type, res, [0])
+    swapped = llvm.extractvalue(ir.IntegerType.get_signless(1), res, [1])
+    return fx.arith.ArithValue(old, signed=True), fx.arith.ArithValue(swapped, signed=False)
+
+
 def ld(
     base: Union[int, ArithValue],
     offset: Union[int, ArithValue],
