@@ -313,6 +313,11 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
         return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0
 
 
+# Float6QuantConfig.operand_layout values: ``"aiter"`` is AITER's packed A6W6 blob, the layout every MXFP6 GEMM
+# backend reads; ``"auto"`` lets Turbo plan the layout per GEMM, which is ``"aiter"`` for as long as it is the only one.
+MXFP6_OPERAND_LAYOUTS = ("auto", "aiter")
+
+
 @dataclass(unsafe_hash=True)  # hashable so it can be an opaque custom-op argument
 class Float6QuantConfig(metaclass=_OpaqueMeta):
     """MXFP6 (OCP MX E2M3) quantization config.
@@ -320,8 +325,17 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     Narrower than :class:`Float4QuantConfig` on purpose: the 32-point Hadamard rotation is
     part of the A6W6 operand contract (both operands must carry it for it to cancel) and is
     always applied by the packer, scaling is per 1x32 block along the contraction axis with
-    E8M0 scales, and AITER's packed tile layout is the only layout its A6W6 GEMM reads. So
-    there is no rotation, shuffle or stochastic-rounding switch to select between.
+    E8M0 scales. So there is no rotation, shuffle or stochastic-rounding switch to select between.
+
+    ``operand_layout``: the byte layout the packers write for each MXFP6 GEMM, and so which kernels can read it
+    (``MXFP6_OPERAND_LAYOUTS``). ``"aiter"`` is AITER's A6W6 blob, which every backend reads; ``"auto"`` (default)
+    lets Turbo plan it per GEMM. The layout changes no bits.
+
+    ``default_backend`` (opt-in, ``None`` keeps the built-in default, FLYDSL): the backend ``gemm_fp6`` tries
+    first for every GEMM it runs, forward and backward. It is a default, not a pin: a backend set with
+    ``set_gemm_backend()`` / ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still takes precedence, and a
+    shape the backend cannot run falls back to another one as any default does (an error under
+    ``PRIMUS_TURBO_STRICT_DISPATCH=1``).
     """
 
     format: Format = Format.E2M3
@@ -329,6 +343,8 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     strategy: ScalingStrategy = ScalingStrategy.DYNAMIC
     scale_dtype: ScaleDtype = ScaleDtype.E8M0
     block_size: int = MXFP6_BLOCK_SIZE
+    operand_layout: str = "auto"
+    default_backend: Optional[BackendType] = None
 
     def __fx_repr__(self) -> Tuple[str, dict]:
         return _quant_config_fx_repr(self)
@@ -349,6 +365,12 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
             raise ValueError(
                 f"Float6QuantConfig block_size must be {MXFP6_BLOCK_SIZE}, got {self.block_size}"
             )
+        if self.operand_layout not in MXFP6_OPERAND_LAYOUTS:
+            raise ValueError(
+                f"Float6QuantConfig operand_layout must be one of {MXFP6_OPERAND_LAYOUTS}, got {self.operand_layout!r}"
+            )
+        if self.default_backend is not None and not isinstance(self.default_backend, BackendType):
+            raise ValueError(f"default_backend must be a BackendType or None, got {self.default_backend!r}")
 
     def mxfp6_scaling(self) -> bool:
         return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0
