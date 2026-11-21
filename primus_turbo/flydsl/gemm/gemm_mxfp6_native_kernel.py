@@ -80,6 +80,7 @@ from flydsl.expr.arith import _to_raw as _raw
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from primus_turbo.common.logger import logger
 from primus_turbo.flydsl.autotune.policies import robust_time
 from primus_turbo.flydsl.utils import buffer_ops
 
@@ -648,6 +649,7 @@ def _autotune(M, N, K_ITERS, col_safe, args, has_bias):
     scratch = torch.empty_like(args[2])
     targs = args[:2] + (scratch,) + args[3:]
     best_us, best = float("inf"), None
+    failed = []
     cands = [(gm, xcd, 0) for gm, xcd in _MXFP6_CANDIDATES]
     for gm, xcd, gn in cands + [(_MXFP6_CANDIDATES[0][0], _MXFP6_CANDIDATES[0][1], g) for g in _gn_cands(N)]:
         try:
@@ -658,12 +660,21 @@ def _autotune(M, N, K_ITERS, col_safe, args, has_bias):
                 reps=3,
                 iters=20,
             )
-        except Exception:  # a candidate that fails to build is skipped, not fatal
+        except Exception as exc:  # noqa: BLE001 -- a candidate that fails to build is skipped, and reported below
+            failed.append(f"(walk, xcd, gn) = {(gm, xcd, gn)}: {type(exc).__name__}: {exc}")
             continue
         if us < best_us:
             best_us, best = us, (gm, xcd, gn)
+    if (
+        failed
+    ):  # never silent: a broken candidate is a build problem, and a GPU fault fails every later one too
+        logger.warning(
+            f"mxfp6 native autotune: {len(failed)} candidate(s) skipped for M={M} N={N} K128={K_ITERS}; first: {failed[0]}"
+        )
     if best is None:
-        raise RuntimeError(f"mxfp6 native: every candidate failed for M={M} N={N} K128={K_ITERS}")
+        raise RuntimeError(
+            f"mxfp6 native: every candidate failed for M={M} N={N} K128={K_ITERS}; first: {failed[0]}"
+        )
     _MXFP6_AUTOTUNE_CACHE[key] = best
     return best
 
@@ -689,7 +700,9 @@ def gemm_mxfp6_native_flydsl_kernel(
     and N; K a multiple of 32 (the packer pads K to 128 with zero codes). ``bias`` (optional) is a
     contiguous bf16 ``[N]`` tensor, added in fp32 with one rounding. ``out`` (optional) is a
     contiguous ``[M, N]`` bf16 tensor the GEMM overwrites (beta = 0). The first call of a shape
-    autotunes the tile walk.
+    autotunes the tile walk: it builds and times every candidate walk (``_MXFP6_CANDIDATES`` and the ``_gn_cands`` of N) on a
+    scratch copy of ``out`` (the size of the output again: 2 GiB at the largest row chunk), so run each shape once
+    before a CUDA graph capture, where an untuned shape takes the default walk.
     """
     if out_dtype != torch.bfloat16:
         raise ValueError("the native MXFP6 GEMM stores bf16")

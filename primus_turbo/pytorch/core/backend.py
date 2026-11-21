@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, Dict, Hashable, List, Optional, Tuple, Type
+from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple, Type, Union
 
 import torch
 
@@ -541,8 +541,13 @@ _dispatch_atexit_registered = False
 
 
 def _record_dispatch(
-    dispatcher: Type["AutoKernelDispatcher"], backend: BackendType, source: DispatchSource, kwargs: dict
+    dispatcher: Type["AutoKernelDispatcher"],
+    backend: BackendType,
+    source: DispatchSource,
+    kwargs: Union[dict, Callable[[], dict]],
 ) -> None:
+    # ``kwargs`` may be a zero-argument callable: it is only called when the by-shape report is on, so a caller's own
+    # fast path does not build a dict per call for a report nobody asked for.
     # Same reason as _on_fallback: nothing host-side should be traced into the graph.
     if torch.compiler.is_compiling():
         return
@@ -554,7 +559,7 @@ def _record_dispatch(
         return
     _register_dispatch_atexit()
     try:
-        shape = dispatcher.make_key(**kwargs)
+        shape = dispatcher.make_key(**(kwargs() if callable(kwargs) else kwargs))
     except Exception:  # noqa: BLE001 -- a diagnostic must never fail the op it describes
         shape = None
     shape_key = (dispatcher, shape, backend_name, source_name)
@@ -805,6 +810,16 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         raise ValueError(
             f"No compatible backend found for {cls.__name__} with inputs: {_format_kwargs(kwargs)}"
         )
+
+    @classmethod
+    def record_pick(
+        cls, backend: BackendType, source: DispatchSource, kwargs: Union[dict, Callable[[], dict]]
+    ) -> None:
+        """Record a pick that a caller made without going through ``dispatch`` (an op's own fast path for the
+        default backend), as ``dispatch`` would: the same counters and by-shape report. ``kwargs`` is what ``dispatch``
+        would have received (or a zero-argument callable returning it: only called when the by-shape report is on).
+        The caller must only do this for a pick ``dispatch`` itself would make."""
+        _record_dispatch(cls, backend, source, kwargs)
 
     @classmethod
     def _enum_for_impl(cls, impl: Type[KernelBackend]) -> Optional[BackendType]:

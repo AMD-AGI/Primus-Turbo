@@ -316,6 +316,9 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
 # Float6QuantConfig.operand_layout values: ``"aiter"`` is AITER's packed A6W6 blob, the layout every MXFP6 GEMM
 # backend reads; ``"auto"`` lets Turbo plan the layout per GEMM, which is ``"aiter"`` for as long as it is the only one.
 MXFP6_OPERAND_LAYOUTS = ("auto", "aiter")
+# The backends ``gemm_fp6`` registers: ``Float6QuantConfig.default_backend`` is one of them (another backend would plan
+# a layout and then always take the warned fallback).
+MXFP6_DEFAULT_BACKENDS = (BackendType.FLYDSL, BackendType.AITER)
 
 
 @dataclass(unsafe_hash=True)  # hashable so it can be an opaque custom-op argument
@@ -379,6 +382,11 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
             )
         if self.default_backend is not None and not isinstance(self.default_backend, BackendType):
             raise ValueError(f"default_backend must be a BackendType or None, got {self.default_backend!r}")
+        if self.default_backend is not None and self.default_backend not in MXFP6_DEFAULT_BACKENDS:
+            raise ValueError(
+                f"Float6QuantConfig default_backend must be None or one of "
+                f"{[b.name for b in MXFP6_DEFAULT_BACKENDS]}, got {self.default_backend!r}"
+            )
 
     def mxfp6_scaling(self) -> bool:
         return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0

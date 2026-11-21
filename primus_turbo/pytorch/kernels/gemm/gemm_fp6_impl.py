@@ -20,7 +20,8 @@ Backends (hipBLASLt has no MXFP6 entry point), in the dispatcher's usual order (
 default, then a warned fallback; an error under ``PRIMUS_TURBO_STRICT_DISPATCH``):
 
 - ``FLYDSL`` (default): Turbo's native FlyDSL A6W6 GEMM (``gemm_mxfp6_native_kernel``; no inline assembly). It
-  compiles once per new (M, N, K): run each shape once eagerly before capturing a CUDA graph.
+  compiles once per new (M, N, K) and, on its first call of a shape, builds and times every candidate tile walk
+  (on a scratch copy of the output): run each shape once eagerly before capturing a CUDA graph.
 - ``AITER``: AITER's ``gemm_a6w6`` / ``gemm_a6w6_asm``.
 
 Both read AITER's blobs and return the same bits for the same codes and scales without a bias. AITER is registered
@@ -56,7 +57,6 @@ from primus_turbo.pytorch.core.backend import (
     KernelBackend,
     PrecisionType,
     TuneCache,
-    _record_dispatch,
 )
 from primus_turbo.pytorch.core.low_precision import (
     MXFP6_K_TILE_SIZE,
@@ -384,10 +384,26 @@ class GEMMFP6KernelDispatcher(AutoKernelDispatcher):
     _cache = TuneCache(1024)
 
     @classmethod
-    def make_key(cls, m, n, k, out_dtype, granularity, bias=None, out=None, **kwargs):
+    def make_key(
+        cls,
+        m,
+        n,
+        k,
+        out_dtype,
+        granularity,
+        bias=None,
+        out=None,
+        a=None,
+        a_scale=None,
+        b=None,
+        b_scale=None,
+        **kwargs,
+    ):
         # The blobs carry no shape, so the key is the explicit M, N, K. A choice tuned for the allocating GEMM is
-        # not reused for the out-variant or the bias epilogue (a cache hit skips can_handle).
-        return (m, n, k, out_dtype, granularity, bias is not None, out is not None)
+        # not reused for the out-variant or the bias epilogue, nor for buffers of another alignment (a cache hit
+        # skips can_handle, and FLYDSL needs every buffer 16-byte aligned where AITER does not).
+        aligned = tuple(t.data_ptr() % 16 == 0 for t in (a, a_scale, b, b_scale, bias, out) if t is not None)
+        return (m, n, k, out_dtype, granularity, bias is not None, out is not None, aligned)
 
 
 def _dispatch(a, a_scale, b, b_scale, m, n, k, bias, out, default_backend) -> torch.Tensor:
@@ -399,8 +415,14 @@ def _dispatch(a, a_scale, b, b_scale, m, n, k, bias, out, default_backend) -> to
         _DEFAULT_BACKEND if default_backend is None else BackendChoice(backend=BackendType(default_backend))
     )
     choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP6)
-    kwargs = dict(a=a, a_scale=a_scale, b=b, b_scale=b_scale, m=m, n=n, k=k, out_dtype=torch.bfloat16)
-    kwargs.update(granularity=ScalingGranularity.MX_BLOCKWISE, bias=bias, out=out)
+
+    def kwargs() -> (
+        dict
+    ):  # built where the dispatcher needs it or the by-shape report is on, not on the fast path
+        kw = dict(a=a, a_scale=a_scale, b=b, b_scale=b_scale, m=m, n=n, k=k, out_dtype=torch.bfloat16)
+        kw.update(granularity=ScalingGranularity.MX_BLOCKWISE, bias=bias, out=out)
+        return kw
+
     if (
         choice is None
         and default.backend == BackendType.FLYDSL
@@ -409,9 +431,9 @@ def _dispatch(a, a_scale, b, b_scale, m, n, k, bias, out, default_backend) -> to
         # The common case, without the dispatcher's keyword plumbing: FLYDSL wherever it takes the GEMM (the
         # operands passed the blob contract, so only FLYDSL's own constraints are left).
         if _chunk_rows(n) > 0 and _flydsl_takes(a, a_scale, b, b_scale, bias, out):
-            _record_dispatch(GEMMFP6KernelDispatcher, BackendType.FLYDSL, DispatchSource.DEFAULT, kwargs)
+            GEMMFP6KernelDispatcher.record_pick(BackendType.FLYDSL, DispatchSource.DEFAULT, kwargs)
             return _flydsl_run(a, a_scale, b, b_scale, m, n, k, bias, out)
-    return GEMMFP6KernelDispatcher.dispatch(default, choice, **kwargs)
+    return GEMMFP6KernelDispatcher.dispatch(default, choice, **kwargs())
 
 
 def _validate_blobs(
