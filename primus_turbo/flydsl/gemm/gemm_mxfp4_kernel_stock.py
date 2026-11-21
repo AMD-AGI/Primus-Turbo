@@ -2971,7 +2971,8 @@ def _build_mxfp4_gemm_kernel(
                 acc_dead=bool(_CSTORE) and not glu,
                 # This builder's watermarks were set with the k=1 fill left in flight.
                 k1_watermark=True,
-                defer_b_drain=True,
+                # The dense GEMM only: the fused GLU / dGLU builds (mlp_fp4) read another B pool and keep the full drain.
+                defer_b_drain=not (glu or dglu),
             )
 
         def _cbase(o, _split=None):
