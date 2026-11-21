@@ -15,6 +15,11 @@ import torch
 
 import primus_turbo.common.envs as envs
 from primus_turbo.pytorch.core import grad_ownership
+from primus_turbo.pytorch.core.backend import (
+    BackendType,
+    GlobalBackendManager,
+    PrecisionType,
+)
 from primus_turbo.pytorch.core.low_precision import (
     Float6QuantConfig,
     Format,
@@ -312,24 +317,6 @@ def test_gemm_fp6_impl_fake_on_meta():
     assert out.shape == (m, n) and out.dtype == torch.bfloat16 and out.device.type == "meta"
 
 
-def test_gemm_fp6_backend_selection(monkeypatch):
-    from primus_turbo.pytorch.core.backend import (
-        BackendType,
-        GlobalBackendManager,
-        PrecisionType,
-    )
-    from primus_turbo.pytorch.kernels.gemm import gemm_fp6_impl as impl_module
-
-    try:
-        GlobalBackendManager.set_gemm_backend(BackendType.AITER, PrecisionType.FP6)
-        assert impl_module._resolve_backend() is impl_module.GEMMFP6AITERBackend
-        GlobalBackendManager.set_gemm_backend(BackendType.HIPBLASLT, PrecisionType.FP6)
-        with pytest.raises(ValueError, match="no MXFP6 GEMM"):
-            impl_module._resolve_backend()
-    finally:
-        GlobalBackendManager.reset()
-
-
 # ---------------------------------------------------------------------------
 # Caller-owned output and bias (gemm_fp6_out_impl, gemm_fp6_impl(bias=...))
 # ---------------------------------------------------------------------------
@@ -484,6 +471,7 @@ def test_gemm_fp6_out_body_off_gpu(monkeypatch, with_bias_epilogue, record):
     recorded = []
     monkeypatch.setattr(grad_ownership, "record_overwrite", recorded.append)
     impl_module.aiter_has_a6w6_bias_epilogue.cache_clear()
+    GlobalBackendManager.set_gemm_backend(BackendType.AITER, PrecisionType.FP6)  # this test fakes aiter
     try:
         m, n, k = 256, 512, 256
         a = torch.empty(mxfp6_pack_sizes(m, k)[0], dtype=torch.uint8)
@@ -497,6 +485,7 @@ def test_gemm_fp6_out_body_off_gpu(monkeypatch, with_bias_epilogue, record):
         assert torch.equal(out, (1.0 + bias).expand(m, n))
         assert recorded == ([out] if record else [])
     finally:
+        GlobalBackendManager.reset()
         impl_module.aiter_has_a6w6_bias_epilogue.cache_clear()
 
 

@@ -6,7 +6,8 @@
 
 """MXFP6 (E2M3) GEMM with autograd.
 
-Forward, dgrad and wgrad all run A6W6 on AITER's ``gemm_a6w6``. Each operand is packed once
+Forward, dgrad and wgrad all run A6W6 on one backend of the dispatcher: Turbo's native FlyDSL GEMM by default, AITER's
+``gemm_a6w6`` as the other (``Float6QuantConfig.default_backend``, ``set_gemm_backend``). Each operand is packed once
 per pass by the dual packer, which returns it packed along both of its axes; any operand
 layout is then a matter of which of the two packs each GEMM reads:
 
@@ -52,6 +53,11 @@ from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_a
 __all__ = ["gemm_fp6"]
 
 
+def _default_backend(config: Float6QuantConfig) -> Optional[int]:
+    """``config.default_backend`` as the ``BackendType`` value the GEMM ops take (``None``: FLYDSL)."""
+    return None if config.default_backend is None else config.default_backend.value
+
+
 def _wgrad_overwrite_enabled(main_grad: torch.Tensor) -> bool:
     """Whether wgrad may be stored straight into ``main_grad`` (beta=0) rather than added.
 
@@ -94,7 +100,8 @@ class FP6GemmMXFunction(torch.autograd.Function):
         a_k, a_m = ((a_col, a_col_s), (a_row, a_row_s)) if trans_a else ((a_row, a_row_s), (a_col, a_col_s))
         b_k, b_n = ((b_row, b_row_s), (b_col, b_col_s)) if trans_b else ((b_col, b_col_s), (b_row, b_row_s))
 
-        out = gemm_fp6_impl(*a_k, *b_k, m, n, k, out_dtype, granularity)
+        default_backend = _default_backend(config)
+        out = gemm_fp6_impl(*a_k, *b_k, m, n, k, out_dtype, granularity, default_backend=default_backend)
 
         ctx.save_for_backward(*a_m, *b_n)
         ctx.mnk = (m, n, k)  # the blobs carry no shape
@@ -102,6 +109,7 @@ class FP6GemmMXFunction(torch.autograd.Function):
         ctx.trans_b = trans_b
         ctx.out_dtype = out_dtype
         ctx.granularity = granularity
+        ctx.default_backend = default_backend
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
         ctx.b_shape, ctx.b_dtype = b.shape, b.dtype
@@ -111,7 +119,7 @@ class FP6GemmMXFunction(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         a_m, a_m_s, b_n, b_n_s = ctx.saved_tensors
         m, n, k = ctx.mnk
-        out_dtype, granularity = ctx.out_dtype, ctx.granularity
+        out_dtype, granularity, default_backend = ctx.out_dtype, ctx.granularity, ctx.default_backend
 
         if grad_out.dtype not in (torch.bfloat16, torch.float16):
             grad_out = grad_out.to(out_dtype)
@@ -120,23 +128,37 @@ class FP6GemmMXFunction(torch.autograd.Function):
 
         # dgrad contracts N: [M, K] = g @ B^T, or its transpose [K, M] by swapping operands.
         if ctx.trans_a:
-            grad_a = gemm_fp6_impl(b_n, b_n_s, g_n, g_n_s, k, m, n, out_dtype, granularity)
+            grad_a = gemm_fp6_impl(
+                b_n, b_n_s, g_n, g_n_s, k, m, n, out_dtype, granularity, default_backend=default_backend
+            )
         else:
-            grad_a = gemm_fp6_impl(g_n, g_n_s, b_n, b_n_s, m, k, n, out_dtype, granularity)
+            grad_a = gemm_fp6_impl(
+                g_n, g_n_s, b_n, b_n_s, m, k, n, out_dtype, granularity, default_backend=default_backend
+            )
 
         # wgrad contracts M: [N, K] = g^T @ A, or [K, N] by swapping operands. Either way the
         # result has b's own shape.
         wgrad_operands = (g_m, g_m_s, a_m, a_m_s, n, k) if ctx.trans_b else (a_m, a_m_s, g_m, g_m_s, k, n)
         if not ctx.fuse_bgrad_accum:
-            grad_b = gemm_fp6_impl(*wgrad_operands, m, out_dtype, granularity)
+            grad_b = gemm_fp6_impl(
+                *wgrad_operands, m, out_dtype, granularity, default_backend=default_backend
+            )
         else:
             main_grad = ctx.main_grad
             if _wgrad_overwrite_enabled(main_grad):
                 gemm_fp6_out_impl(
-                    *wgrad_operands[:4], main_grad, *wgrad_operands[4:], m, granularity, record_ownership=True
+                    *wgrad_operands[:4],
+                    main_grad,
+                    *wgrad_operands[4:],
+                    m,
+                    granularity,
+                    record_ownership=True,
+                    default_backend=default_backend,
                 )
             else:
-                main_grad.add_(gemm_fp6_impl(*wgrad_operands, m, out_dtype, granularity))
+                main_grad.add_(
+                    gemm_fp6_impl(*wgrad_operands, m, out_dtype, granularity, default_backend=default_backend)
+                )
             # Megatron still expects a tensor here (its hooks stay on the main thread); the
             # contents are never read.
             grad_b = _get_dummy_wgrad(ctx.b_shape, ctx.b_dtype)
@@ -158,7 +180,7 @@ def gemm_fp6(
     Computes ``op(a) @ op(b)`` with ``op(x) = x.T`` when the matching ``trans_*`` is set.
     Both operands, and ``grad_out`` in backward, are quantized to MXFP6 with per-1x32 E8M0
     scales and a 32-point Hadamard rotation along each GEMM's contraction axis; forward,
-    dgrad and wgrad all run AITER's A6W6 GEMM. gfx950 only.
+    dgrad and wgrad all run the A6W6 GEMM of one backend (FLYDSL by default, or AITER). gfx950 only.
 
     Args:
         a: Activation, 2D, ``[M, K]`` (or ``[K, M]`` with ``trans_a``). bf16 or fp16.
