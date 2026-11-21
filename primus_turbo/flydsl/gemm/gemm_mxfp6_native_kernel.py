@@ -64,8 +64,8 @@ changes:
 Each output element is one MFMA chain over K in K128 order from zero, so the result is expected
 to be bitwise equal to AITER's A6W6 kernels on the same codes (the benchmark checks it).
 
-With a ``bias[N]`` (bf16) the store computes ``fp32(acc) + fp32(bias)`` and rounds once (RNE) to bf16, as
-AITER's and Turbo's asm epilogues do, so every MXFP6 GEMM backend returns the same bits with a bias too.
+With a ``bias[N]`` (bf16) the store computes ``fp32(acc) + fp32(bias)`` and rounds once (RNE) to bf16 (never
+twice, as an add after a bf16 store would).
 
 Not carried over from MXFP8 (yet): split-K tail arm, beta = 1 accumulate, fp16 output, the B
 column-pair permutation. NT only: ``C[M, N] = A[M, K] @ B[N, K]^T (+ bias)``, bf16 out. Any ``(gm, num_xcd,
@@ -82,7 +82,9 @@ from flydsl.expr.typing import Vector as Vec
 
 from primus_turbo.flydsl.autotune.policies import robust_time
 from primus_turbo.flydsl.utils import buffer_ops
-from primus_turbo.flydsl.utils.gemm_helper import (
+
+# The stock helper, not the selector: FLUX_* settings must not swap a Flux fork under this kernel.
+from primus_turbo.flydsl.utils.gemm_helper_stock import (
     G2SLoader,
     StoreCPerTensor,
     block_mn,
