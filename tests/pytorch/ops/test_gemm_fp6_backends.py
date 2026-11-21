@@ -7,8 +7,9 @@
 """The MXFP6 GEMM backends agree bit for bit (gfx950).
 
 Every backend reads AITER's blobs and accumulates one fp32 chain over K in K128 order, so the native FlyDSL GEMM
-(FLYDSL) must return AITER's bits, with and without the out buffer; with a bias, to AITER's bias epilogue where this
-aiter has one (the second-pass bias of an aiter without it rounds twice and is not expected to agree). The operands
+(FLYDSL) must return AITER's bits, with and without the out buffer; with a bias, AITER's bits where this aiter has a
+bias epilogue (it rounds once, as FLYDSL does), else the exact contract each of the two keeps (the second-pass bias
+of an aiter without an epilogue rounds twice, so the bits differ by design). The operands
 are the packers' own output for random bf16 inputs, at the shapes of the MXFP6 proposal's set: Flux-class and
 AutoModel-class forward, dgrad and wgrad GEMMs, and the K sizes that are not a multiple of 512.
 """
@@ -97,15 +98,41 @@ def test_flydsl_is_bit_identical_to_aiter(m, n, k):
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
 
 
+def _bf16_half_ulp(x):
+    """Half the bf16 spacing at each element of ``x`` (float64), i.e. the most round-to-nearest into bf16 can move a
+    value that lands on ``x``; at zero, half the smallest subnormal."""
+    exponent = torch.frexp(x)[1].to(torch.float64)  # |x| in [2^(e-1), 2^e)
+    return torch.where(x == 0, 2.0**-134, torch.exp2(torch.clamp(exponent - 9, min=-134)))
+
+
 @pytest.mark.parametrize("m,n,k", SHAPES[:4] + SHAPES[-2:])
-def test_flydsl_bias_epilogue_is_bit_identical_to_aiter_where_aiter_has_one(m, n, k):
+@pytest.mark.parametrize("into_out", [False, True], ids=["alloc", "out"])
+def test_flydsl_bias_matches_aiters_contract(m, n, k, into_out):
+    """With a bias FLYDSL adds it in its store epilogue: ``bf16(acc + bias)``, one rounding. Where this aiter has a
+    bias epilogue it rounds once too and the two agree bit for bit. An aiter without one makes the AITER backend add
+    the bias in a second pass, ``bf16(bf16(acc) + bias)``: those differ wherever the first rounding moves the sum
+    across a bf16 boundary (and, where the bias cancels the product, by many steps of a small result). So against
+    that aiter each backend is held to its own exact contract in terms of the bias-free output ``plain`` (bit-identical
+    across backends, checked first): AITER returns exactly ``bf16(plain + bias)``, and FLYDSL lies within half a bf16
+    step of ``plain`` plus half a step of its own result of ``plain + bias``."""
     _skip_if_unsupported()
     blobs, bias = _blobs(m, n, k)
-    if not aiter_has_a6w6_bias_epilogue("gemm_a6w6"):
-        pytest.skip("this aiter has no A6W6 bias epilogue: its bias is a second pass that rounds twice")
-    expected = _run(BackendType.AITER, blobs, m, n, k, bias)
-    got = _run(BackendType.FLYDSL, blobs, m, n, k, bias)
-    assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
+    entry = "gemm_a6w6_asm" if into_out else "gemm_a6w6"
+
+    def run(backend, b):
+        out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device="cuda") if into_out else None
+        return _run(backend, blobs, m, n, k, b, out)
+
+    plain = run(BackendType.FLYDSL, None)
+    assert torch.equal(plain.view(torch.int16), run(BackendType.AITER, None).view(torch.int16))
+    ref, got = run(BackendType.AITER, bias), run(BackendType.FLYDSL, bias)
+    if aiter_has_a6w6_bias_epilogue(entry):
+        assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
+        return
+    assert torch.equal(ref, (plain.float() + bias.float()).to(torch.bfloat16))
+    exact = plain.double() + bias.double()
+    bound = _bf16_half_ulp(plain.double()) + _bf16_half_ulp(got.double())
+    assert ((got.double() - exact).abs() - bound).max().item() <= 0
 
 
 def test_autotune_race_gives_the_untuned_bits(monkeypatch):
