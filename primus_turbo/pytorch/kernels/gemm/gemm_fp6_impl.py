@@ -23,15 +23,17 @@ default, then a warned fallback; an error under ``PRIMUS_TURBO_STRICT_DISPATCH``
   compiles once per new (M, N, K): run each shape once eagerly before capturing a CUDA graph.
 - ``AITER``: AITER's ``gemm_a6w6`` / ``gemm_a6w6_asm``.
 
-Both read AITER's blobs and return the same bits for the same codes and scales. Autotune
-(``PRIMUS_TURBO_AUTO_TUNE=1`` or ``fp6:autotune``) races them; with a bias, a candidate that would round twice (an
-AITER without a bias epilogue) is not raced, so the tuned result has the same bits as the untuned one.
+Both read AITER's blobs and return the same bits for the same codes and scales without a bias. AITER is registered
+with ``autotune=False`` (as the MXFP4 GEMM does): ``PRIMUS_TURBO_AUTO_TUNE=1`` / ``fp6:autotune`` only tunes the native
+kernel's own tile walk, so the tuned result has the same bits as the untuned one; AITER runs when it is chosen
+explicitly or as the warned fallback.
 ``Float6QuantConfig.default_backend`` makes ``gemm_fp6`` try another backend first (as ``Float8QuantConfig`` does).
 
 An optional ``bias[N]`` goes into the store epilogue: FlyDSL's always, AITER's when the installed aiter has one (a
 ``bias`` parameter on ``gemm_a6w6`` / ``gemm_a6w6_asm``) and otherwise as a separate elementwise pass. Callers pass
-a bias unconditionally and never branch on the aiter version. With an epilogue every backend rounds once and agrees
-bit for bit; the separate pass rounds twice and may differ from the epilogue by one bf16 step.
+a bias unconditionally and never branch on the aiter version. FlyDSL's epilogue adds in fp32 and rounds once; the
+separate pass rounds twice and may differ from it by one bf16 step. That an aiter's own bias epilogue equals FlyDSL's
+bit for bit has not been checked (the pinned images have none), so only the bias-free results are promised equal.
 """
 
 import functools
@@ -248,13 +250,8 @@ class GEMMFP6AITERBackend(KernelBackend):
         granularity: ScalingGranularity,
         bias: Optional[torch.Tensor] = None,
         out: Optional[torch.Tensor] = None,
-        racing: bool = False,
         **kwargs,
     ) -> bool:
-        # Racing with a bias: not where this aiter adds it in a second pass, which rounds twice where FlyDSL's
-        # epilogue rounds once, so a tuned run would not have the untuned bits.
-        if racing and bias is not None and not _aiter_rounds_bias_once(m, n, out is not None):
-            return False
         if not _blob_contract_ok(a, a_scale, b, b_scale, m, n, k, out_dtype, granularity):
             return False
         if not _bias_out_ok(bias, out, m, n, a.device):
@@ -295,13 +292,6 @@ class GEMMFP6AITERBackend(KernelBackend):
         # One extra pass over the output. Rounds twice (GEMM to bf16, then the add) where an
         # epilogue rounds once, so the two differ by at most a last-bit step.
         return aiter.gemm_a6w6(a, b, a_scale, b_scale, m, n, k) + bias
-
-
-def _aiter_rounds_bias_once(m: int, n: int, into_out: bool) -> bool:
-    """Whether the AITER backend puts a bias into its store epilogue for this call (the entry point it takes has
-    one), rather than adding it in a second pass."""
-    entry = "gemm_a6w6_asm" if into_out or m > _chunk_rows(n) else "gemm_a6w6"
-    return aiter_has_a6w6_bias_epilogue(entry)
 
 
 def _flydsl_takes(a, a_scale, b, b_scale, bias, out) -> bool:
@@ -383,7 +373,7 @@ class GEMMFP6FlydslBackend(KernelBackend):
 # take a GEMM (an unaligned buffer).
 _GEMM_FP6_BACKENDS = {
     BackendType.FLYDSL: BackendEntry(GEMMFP6FlydslBackend),
-    BackendType.AITER: BackendEntry(GEMMFP6AITERBackend),
+    BackendType.AITER: BackendEntry(GEMMFP6AITERBackend, autotune=False),
 }
 
 _DEFAULT_BACKEND = BackendChoice(backend=BackendType.FLYDSL)
@@ -421,9 +411,7 @@ def _dispatch(a, a_scale, b, b_scale, m, n, k, bias, out, default_backend) -> to
         if _chunk_rows(n) > 0 and _flydsl_takes(a, a_scale, b, b_scale, bias, out):
             _record_dispatch(GEMMFP6KernelDispatcher, BackendType.FLYDSL, DispatchSource.DEFAULT, kwargs)
             return _flydsl_run(a, a_scale, b, b_scale, m, n, k, bias, out)
-    # A biased race leaves out a backend that would round the bias twice (see GEMMFP6AITERBackend.can_handle).
-    tuning = {**kwargs, "racing": True} if bias is not None else None
-    return GEMMFP6KernelDispatcher.dispatch(default, choice, tuning_kwargs=tuning, **kwargs)
+    return GEMMFP6KernelDispatcher.dispatch(default, choice, **kwargs)
 
 
 def _validate_blobs(
@@ -484,6 +472,13 @@ def _check_shape_support(out_dtype: torch.dtype, granularity: ScalingGranularity
         )
 
 
+def _check_layout(layout: str) -> None:
+    # ``layout`` names the byte layout of the packed operands (``Float6QuantConfig.operand_layout``); AITER's blob is
+    # the only one here.
+    if layout != "aiter":
+        raise ValueError(f"MXFP6 GEMM operand layout must be 'aiter', got {layout!r}.")
+
+
 def _gemm_fp6(
     a: torch.Tensor,
     a_scale: torch.Tensor,
@@ -496,8 +491,10 @@ def _gemm_fp6(
     bias: Optional[torch.Tensor],
     default_backend: Optional[int],
     out_dtype: torch.dtype = torch.bfloat16,
+    layout: str = "aiter",
 ) -> torch.Tensor:
     """Body of ``gemm_fp6_impl``, kept as a plain function so it is testable off-GPU."""
+    _check_layout(layout)
     granularity_enum = ScalingGranularity(granularity)
     _validate_blobs(a, a_scale, b, b_scale, m, n, k)
     _check_shape_support(out_dtype, granularity_enum, m, n, k)
@@ -519,13 +516,15 @@ def gemm_fp6_impl(
     out_dtype: torch.dtype,
     granularity: int,
     bias: Optional[torch.Tensor] = None,
+    layout: str = "aiter",
     default_backend: Optional[int] = None,
 ) -> torch.Tensor:
     """``A[M, K] @ B[N, K].T (+ bias[N])`` on packed operands, into a new ``[M, N]`` tensor.
 
+    ``layout``: the byte layout of the packed operands; ``"aiter"`` (AITER's A6W6 blob) is the only one here.
     ``default_backend``: a ``BackendType`` value the dispatcher tries first (``Float6QuantConfig.default_backend``);
     ``None`` is FLYDSL. An explicit backend choice and autotune still take precedence."""
-    return _gemm_fp6(a, a_scale, b, b_scale, m, n, k, granularity, bias, default_backend, out_dtype)
+    return _gemm_fp6(a, a_scale, b, b_scale, m, n, k, granularity, bias, default_backend, out_dtype, layout)
 
 
 @gemm_fp6_impl.register_fake
@@ -540,6 +539,7 @@ def _gemm_fp6_impl_fake(
     out_dtype: torch.dtype,
     granularity: int,
     bias: Optional[torch.Tensor] = None,
+    layout: str = "aiter",
     default_backend: Optional[int] = None,
 ) -> torch.Tensor:
     # Arithmetic only: must not reach into aiter, whose kernel selection reads tuning tables.
@@ -559,8 +559,10 @@ def _gemm_fp6_out(
     bias: Optional[torch.Tensor],
     record_ownership: bool,
     default_backend: Optional[int] = None,
+    layout: str = "aiter",
 ) -> None:
     """Body of ``gemm_fp6_out_impl``, kept as a plain function so it is testable off-GPU."""
+    _check_layout(layout)
     granularity_enum = ScalingGranularity(granularity)
     _validate_blobs(a, a_scale, b, b_scale, m, n, k)
     _check_shape_support(torch.bfloat16, granularity_enum, m, n, k)
@@ -600,6 +602,7 @@ def gemm_fp6_out_impl(
     granularity: int,
     bias: Optional[torch.Tensor] = None,
     record_ownership: bool = False,
+    layout: str = "aiter",
     default_backend: Optional[int] = None,
 ) -> None:
     """``out[M, N] = A[M, K] @ B[N, K].T (+ bias[N])``, written into a caller-owned buffer.
@@ -616,7 +619,9 @@ def gemm_fp6_out_impl(
     as fully overwritten (except under CUDA graph capture). Pass it only when ``out`` is a
     gradient buffer the framework may then skip clearing.
     """
-    _gemm_fp6_out(a, a_scale, b, b_scale, out, m, n, k, granularity, bias, record_ownership, default_backend)
+    _gemm_fp6_out(
+        a, a_scale, b, b_scale, out, m, n, k, granularity, bias, record_ownership, default_backend, layout
+    )
 
 
 @gemm_fp6_out_impl.register_fake
@@ -632,6 +637,7 @@ def _gemm_fp6_out_impl_fake(
     granularity: int,
     bias: Optional[torch.Tensor] = None,
     record_ownership: bool = False,
+    layout: str = "aiter",
     default_backend: Optional[int] = None,
 ) -> None:
     return None

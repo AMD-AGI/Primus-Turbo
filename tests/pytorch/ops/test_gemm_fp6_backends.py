@@ -8,9 +8,9 @@
 
 Every backend reads AITER's blobs and accumulates one fp32 chain over K in K128 order, so the native FlyDSL GEMM
 (FLYDSL) must return AITER's bits, with and without the out buffer; with a bias, AITER's bits where this aiter has a
-bias epilogue (it rounds once, as FLYDSL does), else the exact contract each of the two keeps (the second-pass bias
+bias epilogue (not yet observed on a real aiter; rounding once is assumed there), else the exact contract each of the two keeps (the second-pass bias
 of an aiter without an epilogue rounds twice, so the bits differ by design). The operands
-are the packers' own output for random bf16 inputs, at the shapes of the MXFP6 proposal's set: Flux-class and
+are the packers' own output for random bf16 inputs, at a set of transformer-layer shapes: Flux-class and
 AutoModel-class forward, dgrad and wgrad GEMMs, and the K sizes that are not a multiple of 512.
 """
 
@@ -136,7 +136,8 @@ def test_flydsl_bias_matches_aiters_contract(m, n, k, into_out):
 
 
 def test_autotune_race_gives_the_untuned_bits(monkeypatch):
-    """FLYDSL and AITER are both raced; with or without a bias the tuned result equals the untuned one."""
+    """Autotune races the native kernel's own tile walks only (AITER is ``autotune=False``); with or without a bias
+    the tuned result equals the untuned one."""
     _skip_if_unsupported()
     m, n, k = 2048, 3072, 3072
     blobs, bias = _blobs(m, n, k)
