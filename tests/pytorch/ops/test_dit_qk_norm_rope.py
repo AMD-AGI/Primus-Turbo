@@ -490,6 +490,94 @@ def test_torch_compile():
         assert torch.equal(a, b)
 
 
+def _rstd_ref(srcs, H, D, eps, biases=None, round_normed=False):
+    """fp64 rstd_q, rstd_k [tokens * H]: streams one after the other (text first), rows in each source's token
+    order, flat index row * H + head; with a bias, of the biased row (rounded to the source dtype as the kernel does
+    with ``round_normed``)."""
+    outs = []
+    for j in range(2):
+        parts = []
+        for i, x in enumerate(srcs):
+            if biases is not None:
+                xb = x.float() + biases[i].view(x.shape[2:]).float()
+                x = xb.to(x.dtype) if round_normed else xb
+            q = _split(x, H, D)[j].double()
+            parts.append(torch.rsqrt(q.pow(2).mean(-1) + eps).reshape(-1))
+        outs.append(torch.cat(parts))
+    return outs
+
+
+@requires_gpu
+@pytest.mark.parametrize("layout,form,dual", [("sbhd", 4, False), ("sbhd", 4, True), ("bshd", 3, False),
+                                              ("bshd", 3, True), ("sbhd", 3, True)])  # fmt: skip
+@pytest.mark.parametrize("rope,round_normed", [("interleaved", True), ("interleaved", False), ("half", True)])
+@pytest.mark.parametrize("v_out", ["copy", "none"])
+@pytest.mark.parametrize("bias", [False, True])
+def test_return_rstd(layout, form, dual, rope, round_normed, v_out, bias):
+    """return_rstd adds two fp32 outputs and changes nothing else: q, k, v and every gradient are bit-identical to
+    the call without it; the rstd are the norm's inverse RMS, in the layout of the QKV rows."""
+    if dual and v_out == "none":
+        pytest.skip("v_out='none' with a text stream needs the joint buffer (test_return_rstd_joint_buffer)")
+    if bias and v_out == "none":
+        pytest.skip("v_out='none' has no bias")
+    H, D, eps = 16, 128, 1e-6
+    srcs, ws, angs, _ = _make(layout, form, dual, H=H, D=D, per_batch=True)
+    cos, sin = _tables(angs, rope, srcs[0].dtype)
+    base = _run(srcs, ws, cos, sin, eps, layout, rope, round_normed, bias, v_out=v_out)
+
+    leaves = [_clone_strided(x).requires_grad_() for x in srcs]
+    wl = [tuple(w.detach().clone().requires_grad_() for w in p) for p in ws]
+    bl = [b.clone().requires_grad_() for b in _biases(srcs)] if bias else [None] * len(srcs)
+    kw = dict(layout=layout, rope=rope, round_normed=round_normed, v_out=v_out, return_rstd=True)
+    if dual:
+        kw.update(txt_qkv=leaves[0], w_txt_q=wl[0][0], w_txt_k=wl[0][1], txt_bias=bl[0])
+    q, k, v, rq, rk = dit_qk_norm_rope(leaves[-1], wl[-1][0], wl[-1][1], cos, sin, eps, bias=bl[-1], **kw)
+    assert not rq.requires_grad and not rk.requires_grad
+    assert rq.dtype == rk.dtype == torch.float32 and rq.is_contiguous() and rk.is_contiguous()
+    for name, a, b in (("q", base["q"], q), ("k", base["k"], k), ("v", base["v"], v)):
+        assert torch.equal(a, b), name
+    torch.autograd.backward((q, k, v), base["grads"])
+    assert all(torch.equal(a, x.grad) for a, x in zip(base["d_src"], leaves))
+    assert all(torch.equal(a[j], b[j].grad) for a, b in zip(base["dw"], wl) for j in range(2))
+    assert all(torch.equal(a, b.grad) for a, b in zip(base["db"], bl) if a is not None)
+
+    ref_q, ref_k = _rstd_ref(srcs, H, D, eps, _biases(srcs) if bias else None, round_normed)
+    assert rq.shape == ref_q.shape and rk.shape == ref_k.shape
+    assert _rel(rq, ref_q) < 1e-5 and _rel(rk, ref_k) < 1e-5, (_rel(rq, ref_q), _rel(rk, ref_k))
+
+
+@requires_gpu
+def test_return_rstd_joint_buffer():
+    """Both streams in one buffer (txt_seq_len): the same rstd as the two-tensor call, rows in the joint order; the
+    default op keeps its three outputs."""
+    H, D, eps = 16, 128, 1e-6
+    buf = _joint_buffer(4, H, D)
+    ws, cos, sin = _joint_inputs(D)
+    kw = dict(w_txt_q=ws[0][0], w_txt_k=ws[0][1])
+    joint = dit_qk_norm_rope(buf, *ws[1], cos, sin, eps, txt_seq_len=128, return_rstd=True, **kw)
+    split = dit_qk_norm_rope(buf[128:], *ws[1], cos, sin, eps, txt_qkv=buf[:128], return_rstd=True, **kw)
+    assert len(joint) == 5 and len(dit_qk_norm_rope(buf, *ws[1], cos, sin, eps, txt_seq_len=128, **kw)) == 3
+    assert all(torch.equal(a, b) for a, b in zip(joint, split))
+    ref_q, ref_k = _rstd_ref([buf], H, D, eps)
+    assert _rel(joint[3], ref_q) < 1e-5 and _rel(joint[4], ref_k) < 1e-5
+
+
+@requires_gpu
+def test_return_rstd_torch_compile():
+    """The op compiles with the option (fullgraph) and equals eager bit for bit."""
+    H, D, eps = 16, 128, 1e-6
+    srcs, ws, angs, _ = _make("sbhd", 4, True, H=H, D=D)
+    cos, sin = _tables(angs, "interleaved", srcs[0].dtype)
+
+    def f(x_txt, x, wq0, wk0, wq1, wk1):
+        return dit_qk_norm_rope(x, wq1, wk1, cos, sin, eps, txt_qkv=x_txt, w_txt_q=wq0, w_txt_k=wk0,
+                                return_rstd=True)  # fmt: skip
+
+    args = (srcs[0], srcs[1], *ws[0], *ws[1])
+    for a, b in zip(f(*args), torch.compile(f, fullgraph=True)(*args)):
+        assert torch.equal(a, b)
+
+
 @requires_gpu
 @pytest.mark.parametrize("joint", [False, True])
 def test_fake_tensors(joint):
@@ -521,6 +609,43 @@ def test_fake_tensors(joint):
 
 
 # --------------------------------------------------------------------------------------------------- CPU tests
+def test_return_rstd_fake_tensors():
+    """The fake of ``dit_qk_norm_rope_rstd`` returns the rstd shapes, the default op keeps three outputs."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    D, H, S, B = 128, 4, 8, 2
+    with FakeTensorMode():
+        x = torch.empty(S, B, H, 3 * D, dtype=torch.bfloat16)
+        t = torch.empty(4, B, H, 3 * D, dtype=torch.bfloat16)
+        w = torch.empty(D, dtype=torch.bfloat16)
+        cos = torch.empty(S + 4, D, dtype=torch.bfloat16)
+        args = (x, w, w, cos, cos, t, w, w, None, None, 1e-6, "sbhd", "interleaved", True, True, 0)
+        q, k, v, rq, rk = torch.ops.primus_turbo.dit_qk_norm_rope_rstd(*args)
+        assert q.shape == (S + 4, B, H, D) and v.shape == q.shape
+        assert rq.shape == rk.shape == ((S + 4) * B * H,) and rq.dtype == rk.dtype == torch.float32
+        assert len(torch.ops.primus_turbo.dit_qk_norm_rope(*args)) == 3
+        args = (
+            x,
+            w,
+            w,
+            cos[:S],
+            cos[:S],
+            None,
+            None,
+            None,
+            None,
+            None,
+            1e-6,
+            "sbhd",
+            "interleaved",
+            True,
+            False,
+            0,
+        )
+        q, k, v, rq, rk = torch.ops.primus_turbo.dit_qk_norm_rope_rstd(*args)
+        assert v.shape == (0,) and rq.shape == (S * B * H,)
+
+
 def test_validation():
     D, H = 128, 4
     x = torch.zeros(8, 2, H, 3 * D, dtype=torch.bfloat16)
