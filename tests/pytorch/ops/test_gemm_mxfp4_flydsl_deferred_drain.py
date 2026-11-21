@@ -15,6 +15,9 @@ wait is checked against the loads the kernel issues:
   ``vmcnt(18)`` + ``s_barrier`` after all of the phase's 18 loads and the ``vmcnt(8)`` + ``s_barrier`` that leaves
   the phase's youngest 8 loads (the B g2s, one buffer resource) in flight, no ``vmcnt(0)`` inside the loop, and one
   ``vmcnt(0)`` + ``s_barrier`` at the loop exit. With the flag off every phase barrier is the full drain.
+* ``test_grouped_kernels_keep_the_full_drain`` (compile only): the grouped kernels share the K loop but not the
+  deferred drain, which only the dense GEMM's call asks for (``defer_b_drain``): with the flag on, the built ISA of
+  the grouped NT and variable-K wgrad kernels is identical to the flag-off build, so they keep the full drain.
 * ``test_deferred_drain_bitwise`` (gfx950): the deferred drain's output equals the full drain's bit for bit, and
   both are repeatable. Each arm runs in its own process, since the flag is read when the kernel is built and
   neither the launch cache nor FlyDSL's disk cache keys on it.
@@ -63,7 +66,45 @@ _BUILD = textwrap.dedent(
 )
 
 
-def _isa(tmp_path, defer, shape):
+# Compile-only builds of the grouped kernels (G = 8, bf16): the NT forward / dgrad and the variable-K wgrad.
+_BUILD_GROUPED = textwrap.dedent(
+    """
+    import sys
+    import flydsl.compiler as flyc
+    import torch
+    import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock as G
+    import primus_turbo.flydsl.grouped_gemm.grouped_gemm_mxfp4_kernel as GK
+
+    class _Stream:
+        cuda_stream = 0
+
+    G._MXFP4_DEFER_B_DRAIN = sys.argv[1] == "1"
+    i8 = lambda *s: torch.zeros(*s, dtype=torch.int8)
+    i32 = lambda *s: torch.zeros(*s, dtype=torch.int32)
+    E, N, K, M = 8, 3072, 3072, 4096
+    if sys.argv[2] == "nt":
+        gm, xcd, gn, span, ntf = GK._GMXFP4_NT_CFG
+        launch, _ = GK._compile_grouped_mxfp4_nt_fused(
+            K, E, N, gm, xcd, gn, 10, 9, False, k_real=K, span=span, cst_nt=ntf
+        )
+        flyc.compile(
+            launch, i8(M, K // 2), i8(E, N, K // 2), torch.zeros(M, N, dtype=torch.bfloat16),
+            i32(M * K // 128), i32(E * N * K // 128), i32(1024), i32(1024), i32(2 * E + 2), M, N, 4096, 1, 1,
+            _Stream(),
+        )
+    else:
+        gm, xcd, gn, ntf, wgt = GK._GMXFP4_WGRAD_CFG
+        launch, _ = GK._compile_grouped_mxfp4_wgrad_fused(N, N, E, gm, xcd, gn, ntf, wgt, 10, 0, False, False)
+        Mt = 8192
+        flyc.compile(
+            launch, i8(N, Mt // 2), i8(N, Mt // 2), torch.zeros(E, N, N, dtype=torch.bfloat16),
+            i32(N * Mt // 32 // 4), i32(N * Mt // 32 // 4), i32(1024), i32(1024), i32(2 * E + 2), Mt, _Stream(),
+        )
+    """
+)
+
+
+def _isa(tmp_path, defer, shape, build=_BUILD, args=()):
     tmp_path.mkdir()
     env = dict(os.environ)
     env.update(
@@ -77,7 +118,10 @@ def _isa(tmp_path, defer, shape):
         FLYDSL_RUNTIME_ENABLE_CACHE="0",
     )
     subprocess.run(
-        [sys.executable, "-c", _BUILD, str(int(defer)), *map(str, shape)], env=env, check=True, cwd=tmp_path
+        [sys.executable, "-c", build, str(int(defer)), *args, *map(str, shape)],
+        env=env,
+        check=True,
+        cwd=tmp_path,
     )
     found = [os.path.join(d, f) for d, _, fs in os.walk(tmp_path) for f in fs if f == "22_final_isa.s"]
     assert len(found) == 1, found
@@ -150,6 +194,16 @@ def test_full_drain_isa(tmp_path, shape):
     assert len(phases) == 2
     for ph in phases:
         assert [x for x in ph if not isinstance(x, str)] == [(0, True)], ph
+
+
+@pytest.mark.parametrize("kernel", ["nt", "wgrad"])
+def test_grouped_kernels_keep_the_full_drain(tmp_path, kernel):
+    """The grouped kernels share the dense K loop, but only the dense GEMM's call defers the B drain."""
+    on = _isa(tmp_path / "on", True, (), _BUILD_GROUPED, (kernel,))
+    off = _isa(tmp_path / "off", False, (), _BUILD_GROUPED, (kernel,))
+    assert on == off, "the flag changed a grouped kernel"
+    # the deferred drain's wait before a phase's first B refill (vmcnt(18)) is not in a grouped kernel
+    assert "s_waitcnt vmcnt(18)" not in on
 
 
 _WORKER = textwrap.dedent(
