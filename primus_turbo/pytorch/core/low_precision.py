@@ -327,6 +327,9 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     always applied by the packer, scaling is per 1x32 block along the contraction axis with
     E8M0 scales. So there is no rotation, shuffle or stochastic-rounding switch to select between.
 
+    ``dgrad_format`` / ``wgrad_format``: the precision of the two backward GEMMs. MXFP6 (``E2M3``) is the only
+    value so far; the fields exist so that the config's field order does not change when another one is added.
+
     ``operand_layout``: the byte layout the packers write for each MXFP6 GEMM, and so which kernels can read it
     (``MXFP6_OPERAND_LAYOUTS``). ``"aiter"`` is AITER's A6W6 blob, which every backend reads; ``"auto"`` (default)
     lets Turbo plan it per GEMM. The layout changes no bits.
@@ -343,6 +346,8 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     strategy: ScalingStrategy = ScalingStrategy.DYNAMIC
     scale_dtype: ScaleDtype = ScaleDtype.E8M0
     block_size: int = MXFP6_BLOCK_SIZE
+    dgrad_format: Format = Format.E2M3
+    wgrad_format: Format = Format.E2M3
     operand_layout: str = "auto"
     default_backend: Optional[BackendType] = None
 
@@ -365,6 +370,9 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
             raise ValueError(
                 f"Float6QuantConfig block_size must be {MXFP6_BLOCK_SIZE}, got {self.block_size}"
             )
+        for name in ("dgrad_format", "wgrad_format"):
+            if getattr(self, name) != Format.E2M3:
+                raise ValueError(f"Float6QuantConfig {name} must be E2M3, got {getattr(self, name)}")
         if self.operand_layout not in MXFP6_OPERAND_LAYOUTS:
             raise ValueError(
                 f"Float6QuantConfig operand_layout must be one of {MXFP6_OPERAND_LAYOUTS}, got {self.operand_layout!r}"

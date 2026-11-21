@@ -23,6 +23,7 @@ from primus_turbo.pytorch.core.backend import (
 from primus_turbo.pytorch.core.low_precision import (
     MXFP6_OPERAND_LAYOUTS,
     Float6QuantConfig,
+    Format,
     ScalingGranularity,
 )
 from primus_turbo.pytorch.kernels.gemm import gemm_fp6_impl as impl_module
@@ -108,7 +109,8 @@ def test_backends_registered_in_fallback_order():
     entries = GEMMFP6KernelDispatcher._backends
     assert entries[BackendType.FLYDSL].impl is GEMMFP6FlydslBackend
     assert entries[BackendType.AITER].impl is GEMMFP6AITERBackend
-    assert all(e.autotune for e in entries.values())
+    # AITER is only chosen explicitly or as the warned fallback, as in the MXFP4 GEMM: autotune races no AITER kernel.
+    assert entries[BackendType.FLYDSL].autotune and not entries[BackendType.AITER].autotune
 
 
 def test_default_is_flydsl_and_is_recorded(stubs):
@@ -204,33 +206,49 @@ def test_row_chunks_past_2gib_on_the_native_backend(stubs, monkeypatch):
     assert [out[r, 0].item() for r in (0, 511, 512, 1023, 1024, 1279)] == [1, 1, 2, 2, 3, 3]
 
 
-@pytest.mark.parametrize("epilogue", [False, True])
-def test_aiter_is_not_raced_with_a_bias_it_would_round_twice(monkeypatch, epilogue):
-    class Aiter:
-        if epilogue:
-
-            @staticmethod
-            def gemm_a6w6(A, B, A_scale, B_scale, M, N, K, dtype=None, alpha=1.0, kernelName=None, bias=None):
-                pass
-
-        else:
-
-            @staticmethod
-            def gemm_a6w6(A, B, A_scale, B_scale, M, N, K, dtype=None, alpha=1.0, kernelName=None):
-                pass
-
-    monkeypatch.setattr(impl_module, "get_aiter", lambda: Aiter)
+def test_autotune_candidates_are_the_native_kernel_only(monkeypatch):
+    """With a bias or without, the dispatcher's autotune candidates are FLYDSL alone: no AITER kernel is raced, so the
+    tuned bits are the untuned ones whatever the installed aiter does with a bias."""
     monkeypatch.setattr(impl_module, "is_gfx950_device", lambda device: True)
-    impl_module.aiter_has_a6w6_bias_epilogue.cache_clear()
-    try:
-        bias = torch.zeros(N, dtype=torch.bfloat16)
+    bias = torch.zeros(N, dtype=torch.bfloat16)
+    for b in (None, bias):
         kwargs = dict(
-            m=M, n=N, k=K, out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE, bias=bias
+            m=M, n=N, k=K, out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE, bias=b
         )
-        assert GEMMFP6AITERBackend.can_handle(*_blobs(), **kwargs, racing=True) is epilogue
-        assert GEMMFP6AITERBackend.can_handle(*_blobs(), **kwargs)  # a plain (unraced) call runs either way
-    finally:
-        impl_module.aiter_has_a6w6_bias_epilogue.cache_clear()
+        candidates = [
+            t
+            for t, entry in GEMMFP6KernelDispatcher._backends.items()
+            if entry.autotune and entry.impl.can_handle(*_blobs(), **kwargs)
+        ]
+        assert candidates == [BackendType.FLYDSL]
+        assert GEMMFP6AITERBackend.can_handle(
+            *_blobs(), **kwargs
+        )  # still runs when chosen or as the fallback
+
+
+def test_gemm_fp6_signatures_are_final():
+    """``layout`` precedes ``default_backend`` in both custom ops, and the config's fields are in their final order."""
+    import dataclasses
+    import inspect
+
+    for op in (impl_module.gemm_fp6_impl, impl_module.gemm_fp6_out_impl):
+        names = list(inspect.signature(op._init_fn).parameters)
+        assert names[-2:] == ["layout", "default_backend"], names
+    assert [f.name for f in dataclasses.fields(Float6QuantConfig)] == [
+        "format",
+        "granularity",
+        "strategy",
+        "scale_dtype",
+        "block_size",
+        "dgrad_format",
+        "wgrad_format",
+        "operand_layout",
+        "default_backend",
+    ]
+    with pytest.raises(ValueError, match="operand layout must be 'aiter'"):
+        _gemm_fp6(*_blobs(), M, N, K, MX, None, None, layout="tilescale")
+    with pytest.raises(ValueError, match="dgrad_format must be E2M3"):
+        Float6QuantConfig(dgrad_format=Format.E2M1_X2)
 
 
 def test_float6_quant_config_default_backend_and_layout():
