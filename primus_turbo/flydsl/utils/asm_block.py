@@ -246,8 +246,9 @@ class WaitStates:
     SrcA / B: ``passes + xdl_read`` (+ 1 on gfx950 unless 2 passes); VALU write -> MFMA operand:
     ``valu_mfma``; VALU SGPR write (``v_readfirstlane``, ``v_cmp_e64``) -> VMEM reading that SGPR:
     ``valu_sgpr_vmem``; VALU transcendental -> VALU read: ``trans``. Passes per MFMA from ``passes`` (first
-    matching substring). These are LLVM's (conservative) rules: hand-scheduled kernels are known to run
-    correctly 1 - 2 wait states below them at some sites, so a violation is a bug only in generated code."""
+    matching substring). These are LLVM's rules for the instruction pairs they cover (the f8f6f4 MFMA pass counts
+    were measured against LLVM's output, see ``mfma_passes``; the bf16 / f16 entries follow the FLOP rates and
+    were not re-measured), and a pair they do not cover is not checked."""
 
     xdl_read: int = 3
     gfx950: bool = True

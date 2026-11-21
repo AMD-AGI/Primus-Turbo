@@ -7,12 +7,23 @@
 """CPU tests of the hybrid-kernel helpers: ``asm_block`` (register interface, clobbers, wait states,
 placement, cache keys, check hook) and ``asm_check`` (the interpreter base and its mutation helpers)."""
 
+import os
 import re
+import subprocess
+import sys
+import textwrap
 
 import pytest
 
 from primus_turbo.flydsl.utils import asm_block as AB
 from primus_turbo.flydsl.utils import asm_check as AC
+
+try:
+    import torch  # noqa: F401
+
+    _HAVE_TORCH = True
+except ImportError:
+    _HAVE_TORCH = False
 
 # ---- registers in text ---------------------------------------------------------------------------------
 
@@ -350,34 +361,63 @@ def test_block_is_a_tuple_of_str_and_keys_differ():
     assert re.fullmatch(r"[0-9a-f]{16}", b1.key)
 
 
-def test_flydsl_closure_key_sees_the_block():
-    """FlyDSL keys a kernel on its closure values of type str / tuple / scalar: two kernels closing
-    over different blocks get different keys; the same kernel closing over the BlockInfo (a dataclass) would
-    not."""
-    jf = pytest.importorskip("flydsl.compiler.jit_function")
-    collect = getattr(jf, "_collect_closure_scalar_vals", None)
-    if collect is None:
-        pytest.skip("this FlyDSL keys its cache on the generated IR, not on closure values")
-    o = AB.Operands()
-    (y,) = o.inp("v")
-    blocks = [AB.operand_block([f"ds_write_b32 ${y}, ${y} offset:{k}"], o) for k in (0, 64)]
+_TOY_KERNEL = textwrap.dedent(
+    """
+    import os, sys
+    out = sys.argv[1]
+    os.environ["COMPILE_ONLY"] = os.environ["FLYDSL_COMPILE_COMPILE_ONLY"] = "1"
+    os.environ.setdefault("FLYDSL_GPU_ARCH", "gfx950")
+    os.environ["FLYDSL_DUMP_IR"] = "1"
+    os.environ["FLYDSL_RUNTIME_ENABLE_CACHE"] = "0"
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    import torch
+    from primus_turbo.flydsl.utils import asm_block as AB
 
-    def factory(blk):
-        def kernel():
-            return blk
+    class _Stream:
+        cuda_stream = 0
 
-        return kernel
+    def build(text):
+        blk, _ = AB.operand_block([text], AB.Operands())
 
-    def factory_info(info):
-        def kernel():
-            return info
+        @flyc.kernel(known_block_size=[64, 1, 1])
+        def k(X: fx.Tensor):
+            AB.emit(blk, [])
 
-        return kernel
+        @flyc.jit
+        def launch(X: fx.Tensor, stream: fx.Stream):
+            k(X).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
 
-    keys = [tuple(collect(factory(b))) for b, _ in blocks]
-    assert keys[0] != keys[1]
-    keys_info = [tuple(collect(factory_info(i))) for _, i in blocks]
-    assert keys_info[0] == keys_info[1]  # the hazard the NamedTuple avoids
+        return launch
+
+    for i, text in enumerate(sys.argv[2:]):
+        os.environ["FLYDSL_DUMP_DIR"] = os.path.join(out, str(i))
+        flyc.compile(build(text), torch.zeros(64), _Stream())
+    """
+)
+
+
+@pytest.mark.skipif(not _HAVE_TORCH, reason="the toy kernel is compiled with torch operands")
+def test_a_kernel_closing_over_a_changed_block_is_a_different_build(tmp_path):
+    """Behavioural, on any supported FlyDSL (compile-only, no GPU): two kernels that differ only in the text of the
+    block they emit give two different ISAs, each with its own text, in one process (so no cache hands the first
+    kernel's binary to the second) -- the property the block's ``NamedTuple`` form exists for."""
+    pytest.importorskip("flydsl.compiler")
+    script = tmp_path / "toy.py"
+    script.write_text(_TOY_KERNEL)
+    texts = ("s_nop 0", "s_nop 1", "s_nop 0")
+    proc = subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "out"), *texts],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env={**os.environ, "HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": ""},
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    isas = [next((tmp_path / "out" / str(i)).rglob("22_final_isa.s")).read_text() for i in range(3)]
+    for isa, text in zip(isas, texts):
+        assert re.search(rf"^\s*{text}\s*$", isa, re.M), text
+    assert isas[0] == isas[2] and isas[0] != isas[1]
 
 
 # ---- the check hook ------------------------------------------------------------------------------------
