@@ -642,6 +642,8 @@ _MXFP4_G2S_SPAN = 0.7
 # first B refill. Both waits are exact: every vmem this K loop issues is a buffer load (MUBUF, the
 # LDS-DMA ``lds`` form included; no sampler / typed-buffer image loads), and vmcnt retires one
 # VMEM type in issue order (CDNA4 ISA 4.4), so vmcnt(N) leaves exactly the N youngest in flight.
+# Only the dense GEMM's call asks for it (``defer_b_drain``): the grouped kernels share this K
+# loop and keep the full drain.
 _MXFP4_DEFER_B_DRAIN = True
 
 # Parity-split LDS staging for a fp4 row pitch of 64 (mod 128), where every odd row starts
@@ -730,6 +732,7 @@ class MfmaScaleFp4:
         kstep_val=0,  # value of ``kstep`` (compile-time), so buf1's +1 block can ride that immediate
         acc_dead=False,  # caller never reads the returned accumulators, so the fused store may recycle them
         k1_watermark=False,  # caller's watermark covers the k=1 fill; only a peeled head defers that read
+        defer_b_drain=False,  # full-tile body only: the dense GEMM's deferred B drain (_MXFP4_DEFER_B_DRAIN)
     ):
         """WHOLE-LOOP bare-asm K-loop: one inline-asm hw-loop, unroll-2 ping-pong with
         VGPR-direct or COOP scales. half_n/half_k/split/cst/half_g2s select boundary/odd-K/
@@ -1426,7 +1429,7 @@ class MfmaScaleFp4:
 
         # Deferred B drain: only for the full-tile body whose g2s list is (A, BL, BR) and whose
         # next phase defers its B refills behind its own wait (emit_inplace's ``defer``).
-        _DEFB = _MXFP4_DEFER_B_DRAIN and not _SPLIT and not _ROT and not _COOP
+        _DEFB = defer_b_drain and _MXFP4_DEFER_B_DRAIN and not _SPLIT and not _ROT and not _COOP
         _ipend_d = f"s_waitcnt vmcnt({2 * nsb}) lgkmcnt({_ELGK})\ns_barrier\ns_nop 0"
 
         def _ip(half):
@@ -2968,6 +2971,7 @@ def _build_mxfp4_gemm_kernel(
                 acc_dead=bool(_CSTORE) and not glu,
                 # This builder's watermarks were set with the k=1 fill left in flight.
                 k1_watermark=True,
+                defer_b_drain=True,
             )
 
         def _cbase(o, _split=None):
