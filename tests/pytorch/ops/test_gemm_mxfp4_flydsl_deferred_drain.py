@@ -18,6 +18,8 @@ wait is checked against the loads the kernel issues:
 * ``test_grouped_kernels_keep_the_full_drain`` (compile only): the grouped kernels share the K loop but not the
   deferred drain, which only the dense GEMM's call asks for (``defer_b_drain``): with the flag on, the built ISA of
   the grouped NT and variable-K wgrad kernels is identical to the flag-off build, so they keep the full drain.
+* ``test_dense_glu_kernels_keep_the_full_drain`` (compile only): the same for the dense fused GLU / dGLU kernels of
+  ``mlp_fp4``, which are built by the same builder and also leave ``defer_b_drain`` off.
 * ``test_deferred_drain_bitwise`` (gfx950): the deferred drain's output equals the full drain's bit for bit, and
   both are repeatable. Each arm runs in its own process, since the flag is read when the kernel is built and
   neither the launch cache nor FlyDSL's disk cache keys on it.
@@ -104,7 +106,7 @@ _BUILD_GROUPED = textwrap.dedent(
 )
 
 
-def _isa(tmp_path, defer, shape, build=_BUILD, args=()):
+def _isa(tmp_path, defer, shape, build=_BUILD, args=(), all_modules=False):
     tmp_path.mkdir()
     env = dict(os.environ)
     env.update(
@@ -123,7 +125,10 @@ def _isa(tmp_path, defer, shape, build=_BUILD, args=()):
         check=True,
         cwd=tmp_path,
     )
-    found = [os.path.join(d, f) for d, _, fs in os.walk(tmp_path) for f in fs if f == "22_final_isa.s"]
+    found = sorted(os.path.join(d, f) for d, _, fs in os.walk(tmp_path) for f in fs if f == "22_final_isa.s")
+    if all_modules:  # the scale preshuffle and the GEMM are separate modules
+        assert found, found
+        return "\n".join(open(p).read() for p in found)
     assert len(found) == 1, found
     with open(found[0]) as f:
         return f.read()
@@ -204,6 +209,49 @@ def test_grouped_kernels_keep_the_full_drain(tmp_path, kernel):
     assert on == off, "the flag changed a grouped kernel"
     # the deferred drain's wait before a phase's first B refill (vmcnt(18)) is not in a grouped kernel
     assert "s_waitcnt vmcnt(18)" not in on
+
+
+# Compile-only builds of the dense fused GLU (forward) and dGLU (backward) kernels of ``mlp_fp4``
+# (``_glu_quant_entry``): both are built by the dense builder.
+_BUILD_GLU = textwrap.dedent(
+    """
+    import sys
+    import flydsl.compiler as flyc
+    import torch
+    import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock as G
+
+    class _Stream:
+        cuda_stream = 0
+
+    G._mxfp4_ncu = lambda: 256  # MI355X; no GPU here
+    G._MXFP4_DEFER_B_DRAIN = sys.argv[1] == "1"
+    glu = sys.argv[2] == "glu"
+    M, I, K = 4096, 1536, 3072
+    gm, xcd, gn = G._mxfp4_nt_config(M, I, K)
+    launch = G._compile_mxfp4_fused(
+        K, gm, xcd, gn, 10, 9, n_tail=0 if glu else I % 256, mn=(M, I), glu=glu, glu_i=I, glu_act_quant=glu,
+        dglu=not glu, dglu_act_quant=not glu,
+    )
+    i8 = lambda *s: torch.zeros(*s, dtype=torch.int8)
+    i32 = lambda *s: torch.zeros(*s, dtype=torch.int32)
+    bn = 2 * I if glu else I
+    f32 = torch.zeros(M, dtype=torch.float32)
+    args = [i8(M, K // 2), i8(bn, K // 2), torch.zeros(M, 2 * I if glu else I, dtype=torch.bfloat16), i8(M * K // 32),
+            i8(bn * K // 32), i32(M * K // 128), i32(bn * K // 128), M, I, f32]
+    if not glu:
+        args.append(f32)
+    args += [i32(M * I // 4), i8(M * I // 32), i32(M * I // 4), i8(M * I // 32), M, 0, 0, _Stream()]
+    flyc.compile(launch, *args)
+    """
+)
+
+
+@pytest.mark.parametrize("kernel", ["glu", "dglu"])
+def test_dense_glu_kernels_keep_the_full_drain(tmp_path, kernel):
+    """The dense GLU / dGLU kernels of ``mlp_fp4`` come from the dense builder; they keep the full drain."""
+    on = _isa(tmp_path / "on", True, (), _BUILD_GLU, (kernel,), all_modules=True)
+    off = _isa(tmp_path / "off", False, (), _BUILD_GLU, (kernel,), all_modules=True)
+    assert on == off, "the flag changed a dense GLU kernel"
 
 
 _WORKER = textwrap.dedent(
