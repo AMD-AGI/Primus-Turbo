@@ -221,7 +221,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_LOG_LEVEL": lambda: os.getenv("PRIMUS_TURBO_LOG_LEVEL", "WARNING").upper(),
     # ================== Backend selection ==================
     # GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a
-    # per-precision list: "FP4:HIPBLASLT,FP8:AITER", with "other:<backend>" for the rest. Any slot
+    # per-precision list: "FP4:HIPBLASLT,FP6:FLYDSL,FP8:AITER", with "other:<backend>" for the rest. Any slot
     # also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT".
     # Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no
     # code-level setting (``GlobalBackendManager.set_gemm_backend``); the five backend variables

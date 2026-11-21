@@ -265,3 +265,47 @@ def test_float6_quant_config_default_backend_and_layout():
     with pytest.raises(ValueError, match="operand_layout"):
         Float6QuantConfig(operand_layout="tilescale-typo")
     assert MXFP6_OPERAND_LAYOUTS == ("auto", "aiter")
+
+
+def test_default_backend_is_one_of_the_fp6_backends():
+    for ok in (BackendType.FLYDSL, BackendType.AITER):
+        assert Float6QuantConfig(default_backend=ok).default_backend is ok
+    with pytest.raises(ValueError, match="one of"):
+        Float6QuantConfig(
+            default_backend=BackendType.HIPBLASLT
+        )  # no MXFP6 kernel: always the warned fallback
+
+
+def test_tune_key_carries_the_alignment_of_every_buffer(stubs):
+    """A cache hit skips ``can_handle``, and FLYDSL needs 16-byte buffers where AITER does not: the key differs for an
+    unaligned buffer, so a FLYDSL winner tuned on aligned operands is not replayed on unaligned ones."""
+
+    def key(blobs, **kw):
+        a, a_s, b, b_s = blobs
+        return GEMMFP6KernelDispatcher.make_key(
+            m=M, n=N, k=K, out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE,
+            a=a, a_scale=a_s, b=b, b_scale=b_s, **kw,
+        )  # fmt: skip
+
+    aligned, misaligned = key(_blobs()), key(_blobs(misalign_a=True))
+    assert aligned != misaligned and hash(aligned) is not None
+    out = torch.zeros(M * N + 16, dtype=torch.bfloat16)
+    assert key(_blobs(), out=out[:-8].view(-1)[: M * N].view(M, N)) != key(
+        _blobs(), out=out[1 : 1 + M * N].view(M, N)
+    )
+
+
+def test_the_by_shape_report_builds_the_dispatch_arguments_lazily(stubs, monkeypatch, tmp_path):
+    """The default pick's fast path records the pick without building the dispatcher's argument dict unless the
+    by-shape report is on."""
+    _run(_blobs())
+    assert _choices() == {("FLYDSL", "default"): 1}
+    assert dispatch_report(by_shape=True) == []
+    monkeypatch.setenv("PRIMUS_TURBO_DISPATCH_REPORT", str(tmp_path / "unused.json"))
+    envs.reset_cache("PRIMUS_TURBO_DISPATCH_REPORT")
+    try:
+        _run(_blobs())
+        rows = dispatch_report(by_shape=True)
+        assert len(rows) == 1 and rows[0]["backend"] == "FLYDSL" and rows[0]["calls"] == 1
+    finally:
+        envs.reset_cache("PRIMUS_TURBO_DISPATCH_REPORT")
