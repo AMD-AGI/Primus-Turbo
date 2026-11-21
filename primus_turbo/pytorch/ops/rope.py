@@ -24,6 +24,7 @@ from primus_turbo.pytorch.kernels.rope.dit_qk_norm_rope_impl import (
     check_operands,
     dit_qk_norm_rope_backward_op,
     dit_qk_norm_rope_op,
+    dit_qk_norm_rope_rstd_op,
     source_layout,
     split_streams,
 )
@@ -191,21 +192,26 @@ def _v_view(qkv: torch.Tensor, D: int, layout: str) -> torch.Tensor:
 class _DitQkNormRope(torch.autograd.Function):
     @staticmethod
     def forward(ctx, qkv, w_q, w_k, cos, sin, txt_qkv, w_txt_q, w_txt_k, bias, txt_bias, eps, layout, rope,
-                round_normed, v_out, txt_seq_len):  # fmt: skip
+                round_normed, v_out, txt_seq_len, return_rstd):  # fmt: skip
         v_copy = v_out == "copy"
-        q, k, v = dit_qk_norm_rope_op(
+        op = dit_qk_norm_rope_rstd_op if return_rstd else dit_qk_norm_rope_op
+        outs = op(
             qkv, w_q, w_k, cos, sin, txt_qkv, w_txt_q, w_txt_k, bias, txt_bias, eps, layout, rope, round_normed,
             v_copy, txt_seq_len,
         )  # fmt: skip
+        q, k, v = outs[:3]
         if not v_copy:  # one stream, or both in one joint buffer: v is a view of qkv's v columns
             v = _v_view(qkv, w_q.shape[0], layout)
         ctx.two_streams = txt_qkv is not None or txt_seq_len > 0
         ctx.args = (eps, layout, rope, round_normed, txt_seq_len)
         ctx.save_for_backward(qkv, w_q, w_k, cos, sin, txt_qkv, w_txt_q, w_txt_k, bias, txt_bias)
+        if return_rstd:
+            ctx.mark_non_differentiable(outs[3], outs[4])
+            return q, k, v, outs[3], outs[4]
         return q, k, v
 
     @staticmethod
-    def backward(ctx, dq, dk, dv):
+    def backward(ctx, dq, dk, dv, *_rstd_grads):
         qkv, w_q, w_k, cos, sin, txt_qkv, w_txt_q, w_txt_k, bias, txt_bias = ctx.saved_tensors
         eps, layout, rope, round_normed, txt_seq_len = ctx.args
         dq, dk, dv = (
@@ -241,6 +247,7 @@ class _DitQkNormRope(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -262,7 +269,8 @@ def dit_qk_norm_rope(
     v_out: str = "copy",
     bias: Optional[torch.Tensor] = None,
     txt_bias: Optional[torch.Tensor] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_rstd: bool = False,
+) -> Tuple[torch.Tensor, ...]:
     """q, k, v from the QKV GEMM output(s): q and k RMS-normalised over head_dim and rotated, v copied.
 
     Diffusion transformers (Flux, SD3 / MMDiT) RMS-normalise q and k per head with learned weights, rotate them,
@@ -308,9 +316,16 @@ def dit_qk_norm_rope(
         bias, txt_bias: the QKV GEMMs' biases, ``[3*H*D]`` in the source's column order, qkv's dtype; the GEMMs
             then run without them. The op adds them to q, k and v and returns their gradients (the column sums
             of d(qkv)), summed in the same pass. With a text stream, both or neither.
+        return_rstd: also return the per-row inverse RMS the norm used (see Returns). The forward computes it
+            anyway; this only stores it. q, k and v are bitwise what they are without it. The backward still
+            recomputes it, so the option does not change any gradient.
 
     Returns:
         q, k, v: ``[S_out, B, H, D]`` (``"sbhd"``) or ``[B, S_out, H, D]`` (``"bshd"``).
+        With ``return_rstd``: ``q, k, v, rstd_q, rstd_k``, the last two ``[tokens * H]`` float32 (whatever qkv's
+        dtype), non-differentiable. Flat index ``row * H + head`` with ``row`` the token's row in its stream's
+        ``qkv`` (``s * B + b`` for ``"sbhd"``, ``b * S + s`` for ``"bshd"``), i.e. the rows of the QKV GEMM
+        output as ``[tokens, H * 3 * D]``; with a text stream, its rows come first, then the image stream's.
 
     The backward returns d(qkv) in qkv's layout (dv in its v columns), dw_q / dw_k per stream and, with
     ``bias``, the bias gradients. The weight and bias gradients are fp32 partial sums reduced in a fixed order:
@@ -333,5 +348,5 @@ def dit_qk_norm_rope(
     check_operands(img, w_q, w_k, cos, sin, txt, w_txt_q, w_txt_k, layout, rope, bias, txt_bias)
     return _DitQkNormRope.apply(
         qkv, w_q, w_k, cos, sin, txt_qkv, w_txt_q, w_txt_k, bias, txt_bias, float(eps), layout, rope,
-        bool(round_normed), v_out, txt_seq_len,
+        bool(round_normed), v_out, txt_seq_len, bool(return_rstd),
     )  # fmt: skip
