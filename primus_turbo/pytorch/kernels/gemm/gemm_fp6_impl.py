@@ -24,6 +24,11 @@ default, then a warned fallback; an error under ``PRIMUS_TURBO_STRICT_DISPATCH``
   (on a scratch copy of the output): run each shape once eagerly before capturing a CUDA graph.
 - ``AITER``: AITER's ``gemm_a6w6`` / ``gemm_a6w6_asm``.
 
+A blob does not encode its layout, so the packers record it on the blobs they return (``quantization_fp6_impl.
+tag_mxfp6_pack``, like ``QuantizedTensor.k_blocked``) and every backend's ``can_handle`` checks it (``_pack_tags_ok``):
+operands packed for another layout make dispatch raise (an explicit choice) or skip the backend, never misread the
+bytes. A blob with no tag (built by a caller, or through a compiled region) is judged by its size alone.
+
 Both read AITER's blobs and return the same bits for the same codes and scales without a bias. AITER is registered
 with ``autotune=False`` (as the MXFP4 GEMM does): ``PRIMUS_TURBO_AUTO_TUNE=1`` / ``fp6:autotune`` only tunes the native
 kernel's own tile walk, so the tuned result has the same bits as the untuned one; AITER runs when it is chosen
@@ -65,6 +70,7 @@ from primus_turbo.pytorch.core.low_precision import (
 )
 from primus_turbo.pytorch.core.utils import is_gfx950_device
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
+    mxfp6_pack_layout,
     mxfp6_pack_sizes,
 )
 
@@ -75,6 +81,36 @@ __all__ = [
     "gemm_fp6_impl",
     "gemm_fp6_out_impl",
 ]
+
+
+# Operand layouts gemm_fp6_impl takes, and the pack layout of (a, b) for each (the tag the packers record on a blob,
+# ``quantization_fp6_impl.tag_mxfp6_pack``).
+MXFP6_GEMM_LAYOUTS = {"aiter": ("aiter", "aiter")}
+
+
+def _pack_tags_mismatch(a, a_scale, b, b_scale, layout: str) -> Optional[str]:
+    """What is wrong with the pack tags of a GEMM's operands in ``layout``, or None. A blob a packer tagged must carry
+    the pack layout its role (A or B) has in ``layout``; a blob with no tag (built by a caller, or through a compiled
+    region) is judged by its size alone."""
+    roles = MXFP6_GEMM_LAYOUTS.get(layout)
+    if roles is None:
+        return f"layout {layout!r} is not one of {sorted(MXFP6_GEMM_LAYOUTS)}"
+    for name, blob, role in (
+        ("a", a, roles[0]),
+        ("a_scale", a_scale, roles[0]),
+        ("b", b, roles[1]),
+        ("b_scale", b_scale, roles[1]),
+    ):
+        tag = mxfp6_pack_layout(blob)
+        if tag is not None and tag != role:
+            return f"operand {name} is packed as {tag!r}, but layout {layout!r} reads {role!r} there"
+    return None
+
+
+def _pack_tags_ok(a, a_scale, b, b_scale, layout: str) -> bool:
+    """``_pack_tags_mismatch`` is None: the check every MXFP6 backend's ``can_handle`` makes first, so operands packed
+    for another layout make the dispatcher raise (a pin) or skip the backend instead of misreading them."""
+    return _pack_tags_mismatch(a, a_scale, b, b_scale, layout) is None
 
 
 @functools.lru_cache(maxsize=None)
@@ -250,8 +286,11 @@ class GEMMFP6AITERBackend(KernelBackend):
         granularity: ScalingGranularity,
         bias: Optional[torch.Tensor] = None,
         out: Optional[torch.Tensor] = None,
+        layout: str = "aiter",
         **kwargs,
     ) -> bool:
+        if layout != "aiter" or not _pack_tags_ok(a, a_scale, b, b_scale, layout):
+            return False
         if not _blob_contract_ok(a, a_scale, b, b_scale, m, n, k, out_dtype, granularity):
             return False
         if not _bias_out_ok(bias, out, m, n, a.device):
@@ -341,8 +380,11 @@ class GEMMFP6FlydslBackend(KernelBackend):
         granularity: ScalingGranularity,
         bias: Optional[torch.Tensor] = None,
         out: Optional[torch.Tensor] = None,
+        layout: str = "aiter",
         **kwargs,
     ) -> bool:
+        if layout != "aiter" or not _pack_tags_ok(a, a_scale, b, b_scale, layout):
+            return False
         if not _blob_contract_ok(a, a_scale, b, b_scale, m, n, k, out_dtype, granularity):
             return False
         if not _bias_out_ok(bias, out, m, n, a.device):
@@ -393,6 +435,7 @@ class GEMMFP6KernelDispatcher(AutoKernelDispatcher):
         granularity,
         bias=None,
         out=None,
+        layout="aiter",
         a=None,
         a_scale=None,
         b=None,
@@ -401,12 +444,12 @@ class GEMMFP6KernelDispatcher(AutoKernelDispatcher):
     ):
         # The blobs carry no shape, so the key is the explicit M, N, K. A choice tuned for the allocating GEMM is
         # not reused for the out-variant or the bias epilogue, nor for buffers of another alignment (a cache hit
-        # skips can_handle, and FLYDSL needs every buffer 16-byte aligned where AITER does not).
+        # skips can_handle, and FLYDSL needs every buffer 16-byte aligned where AITER does not), nor across layouts.
         aligned = tuple(t.data_ptr() % 16 == 0 for t in (a, a_scale, b, b_scale, bias, out) if t is not None)
-        return (m, n, k, out_dtype, granularity, bias is not None, out is not None, aligned)
+        return (m, n, k, out_dtype, granularity, bias is not None, out is not None, layout, aligned)
 
 
-def _dispatch(a, a_scale, b, b_scale, m, n, k, bias, out, default_backend) -> torch.Tensor:
+def _dispatch(a, a_scale, b, b_scale, m, n, k, bias, out, default_backend, layout="aiter") -> torch.Tensor:
     """Run on the configured MXFP6 backend, for operands that passed ``_validate_blobs``: an explicit choice (env or
     code) must be able to take the GEMM and raises otherwise; then autotune when on; then the default
     (``default_backend``, a ``BackendType`` value, or FLYDSL); then a warned fallback (an error under strict
@@ -420,7 +463,7 @@ def _dispatch(a, a_scale, b, b_scale, m, n, k, bias, out, default_backend) -> to
         dict
     ):  # built where the dispatcher needs it or the by-shape report is on, not on the fast path
         kw = dict(a=a, a_scale=a_scale, b=b, b_scale=b_scale, m=m, n=n, k=k, out_dtype=torch.bfloat16)
-        kw.update(granularity=ScalingGranularity.MX_BLOCKWISE, bias=bias, out=out)
+        kw.update(granularity=ScalingGranularity.MX_BLOCKWISE, bias=bias, out=out, layout=layout)
         return kw
 
     if (
@@ -444,6 +487,7 @@ def _validate_blobs(
     m: int,
     n: int,
     k: int,
+    layout: str = "aiter",
 ) -> None:
     """Reject malformed packed operands with a specific error before they reach AITER.
 
@@ -461,6 +505,9 @@ def _validate_blobs(
     devices = {blob.device for blob in (a, a_scale, b, b_scale)}
     if len(devices) != 1:
         raise ValueError(f"MXFP6 GEMM operands must share one device, got {sorted(str(d) for d in devices)}.")
+    mismatch = _pack_tags_mismatch(a, a_scale, b, b_scale, layout)
+    if mismatch is not None:
+        raise ValueError(f"MXFP6 GEMM: {mismatch}.")
     for name, dim in (("M", m), ("N", n), ("K", k)):
         if dim <= 0:
             raise ValueError(f"MXFP6 GEMM needs positive dimensions, got {name}={dim}.")
@@ -518,12 +565,12 @@ def _gemm_fp6(
     """Body of ``gemm_fp6_impl``, kept as a plain function so it is testable off-GPU."""
     _check_layout(layout)
     granularity_enum = ScalingGranularity(granularity)
-    _validate_blobs(a, a_scale, b, b_scale, m, n, k)
+    _validate_blobs(a, a_scale, b, b_scale, m, n, k, layout)
     _check_shape_support(out_dtype, granularity_enum, m, n, k)
     _check_bias(bias, n, a.device)
     if not is_gfx950_device(a.device):
         raise RuntimeError(f"MXFP6 GEMM requires gfx950, got {a.device}.")
-    return _dispatch(a, a_scale, b, b_scale, m, n, k, bias, None, default_backend)
+    return _dispatch(a, a_scale, b, b_scale, m, n, k, bias, None, default_backend, layout)
 
 
 @torch.library.custom_op("primus_turbo::gemm_fp6_impl", mutates_args=(), device_types="cuda")
@@ -586,7 +633,7 @@ def _gemm_fp6_out(
     """Body of ``gemm_fp6_out_impl``, kept as a plain function so it is testable off-GPU."""
     _check_layout(layout)
     granularity_enum = ScalingGranularity(granularity)
-    _validate_blobs(a, a_scale, b, b_scale, m, n, k)
+    _validate_blobs(a, a_scale, b, b_scale, m, n, k, layout)
     _check_shape_support(torch.bfloat16, granularity_enum, m, n, k)
     _check_bias(bias, n, a.device)
     if out.dtype != torch.bfloat16:
@@ -599,7 +646,7 @@ def _gemm_fp6_out(
         raise ValueError(f"MXFP6 out-GEMM out is on {out.device}, operands on {a.device}.")
     if not is_gfx950_device(a.device):
         raise RuntimeError(f"MXFP6 GEMM requires gfx950, got {a.device}.")
-    _dispatch(a, a_scale, b, b_scale, m, n, k, bias, out, default_backend)
+    _dispatch(a, a_scale, b, b_scale, m, n, k, bias, out, default_backend, layout)
 
     # The GEMM stores with beta=0, i.e. it replaces every element of ``out``. Recorded so a
     # training framework that tracks gradient-buffer ownership (Primus's selective
