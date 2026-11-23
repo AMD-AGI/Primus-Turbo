@@ -338,10 +338,11 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     lets Turbo plan it per GEMM. The layout changes no bits.
 
     ``default_backend`` (opt-in, ``None`` keeps the built-in default, FLYDSL): the backend ``gemm_fp6`` tries
-    first for every GEMM it runs, forward and backward. It is a default, not a pin: a backend set with
-    ``set_gemm_backend()`` / ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still takes precedence, and a
-    shape the backend cannot run falls back to another one as any default does (an error under
-    ``PRIMUS_TURBO_STRICT_DISPATCH=1``).
+    first for every GEMM it runs, forward and backward, as ``Float8QuantConfig.default_backend`` does. It is the soft
+    way to choose a backend: a default, not a pin. A backend set with ``set_gemm_backend()`` /
+    ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still takes precedence, and a shape the backend cannot run
+    falls back to another one through the dispatcher (a warning, a FALLBACK row in ``dispatch_report()``, an error under
+    ``PRIMUS_TURBO_STRICT_DISPATCH=1``), where a pin raises.
     """
 
     format: Format = Format.E2M3

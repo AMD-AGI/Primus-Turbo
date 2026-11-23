@@ -35,7 +35,9 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     _gemm_fp6_out,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
+    mxfp6_pack_layout,
     mxfp6_pack_sizes,
+    tag_mxfp6_pack,
 )
 
 MX = ScalingGranularity.MX_BLOCKWISE.value
@@ -309,3 +311,63 @@ def test_the_by_shape_report_builds_the_dispatch_arguments_lazily(stubs, monkeyp
         assert len(rows) == 1 and rows[0]["backend"] == "FLYDSL" and rows[0]["calls"] == 1
     finally:
         envs.reset_cache("PRIMUS_TURBO_DISPATCH_REPORT")
+
+
+# ── the pack-layout tag ─────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _can_handle(backend, blobs, **extra):
+    a, a_s, b, b_s = blobs
+    return backend.can_handle(
+        a, a_s, b, b_s, M, N, K, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE, layout="aiter", **extra
+    )
+
+
+def test_untagged_and_aiter_tagged_blobs_are_accepted(stubs):
+    blobs = _blobs()
+    assert _can_handle(GEMMFP6FlydslBackend, blobs) and _can_handle(GEMMFP6AITERBackend, blobs)
+    tag_mxfp6_pack("aiter", *blobs)
+    assert [mxfp6_pack_layout(t) for t in blobs] == ["aiter"] * 4
+    assert _can_handle(GEMMFP6FlydslBackend, blobs) and _can_handle(GEMMFP6AITERBackend, blobs)
+
+
+@pytest.mark.parametrize("which", [0, 1, 2, 3])
+def test_every_backend_rejects_a_blob_tagged_for_another_layout(stubs, which):
+    blobs = _blobs()
+    tag_mxfp6_pack("aiter", *blobs)
+    tag_mxfp6_pack("ts_a", blobs[which])
+    assert not _can_handle(GEMMFP6FlydslBackend, blobs)
+    assert not _can_handle(GEMMFP6AITERBackend, blobs)
+
+
+def test_a_mismatched_tag_makes_dispatch_raise_instead_of_misreading(stubs):
+    blobs = _blobs()
+    tag_mxfp6_pack("ts_b", blobs[2])  # B packed for a tilescale GEMM, read as AITER's
+    with pytest.raises(ValueError, match="packed as 'ts_b'"):
+        _run(blobs)
+    out = torch.zeros((M, N), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="packed as 'ts_b'"):
+        _gemm_fp6_out(*blobs, out, M, N, K, MX, None, False)
+    assert stubs.calls == []  # no kernel saw the data
+
+
+def test_a_pinned_backend_raises_on_a_mismatched_tag_through_the_dispatcher(stubs):
+    blobs = _blobs()
+    tag_mxfp6_pack("ts_a", blobs[0])
+    for backend in (BackendType.FLYDSL, BackendType.AITER):
+        GlobalBackendManager.set_gemm_backend(backend, PrecisionType.FP6)
+        with pytest.raises(ValueError, match="cannot handle"):
+            GEMMFP6KernelDispatcher.dispatch(
+                impl_module._DEFAULT_BACKEND,
+                GlobalBackendManager.get_gemm_backend(PrecisionType.FP6),
+                a=blobs[0], a_scale=blobs[1], b=blobs[2], b_scale=blobs[3], m=M, n=N, k=K,
+                out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE, layout="aiter",
+            )  # fmt: skip
+    assert stubs.calls == []
+
+
+def test_the_tag_does_not_travel_while_compiling(monkeypatch):
+    blob = torch.zeros(4, dtype=torch.uint8)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    tag_mxfp6_pack("aiter", blob)
+    assert mxfp6_pack_layout(blob) is None

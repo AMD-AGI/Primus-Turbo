@@ -32,7 +32,12 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     check_mxfp6_support,
+    mxfp6_pack_layout,
+    quantize_mxfp6_col,
+    quantize_mxfp6_dual,
+    quantize_mxfp6_fused_dual,
     quantize_mxfp6_row,
+    tag_mxfp6_pack,
 )
 
 MX = ScalingGranularity.MX_BLOCKWISE.value
@@ -150,3 +155,25 @@ def test_autotune_race_gives_the_untuned_bits(monkeypatch):
         finally:
             GlobalBackendManager.set_auto_tune(False)
         assert torch.equal(tuned.view(torch.int16), untuned.view(torch.int16))
+
+
+def test_packers_tag_their_blobs_and_the_tag_reaches_the_gemm_custom_op():
+    """Every packer records the pack layout on the blobs it returns; the record survives the ``gemm_fp6_impl`` custom
+    op boundary in eager mode, so a blob packed for another layout raises there instead of being misread."""
+    _skip_if_unsupported()
+    x = torch.randn((256, 256), dtype=torch.bfloat16, device="cuda")
+    row, row_s, col, col_s = quantize_mxfp6_dual(x)
+    packs = (
+        *quantize_mxfp6_row(x),
+        *quantize_mxfp6_col(x),
+        row,
+        row_s,
+        col,
+        col_s,
+        *quantize_mxfp6_fused_dual(x)[:4],
+    )
+    assert all(mxfp6_pack_layout(t) == "aiter" for t in packs)
+    gemm_fp6_impl(row, row_s, row, row_s, 256, 256, 256, torch.bfloat16, MX)  # an aiter-tagged pair runs
+    tag_mxfp6_pack("ts_a", row)
+    with pytest.raises(ValueError, match="packed as 'ts_a'"):
+        gemm_fp6_impl(row, row_s, row, row_s, 256, 256, 256, torch.bfloat16, MX)

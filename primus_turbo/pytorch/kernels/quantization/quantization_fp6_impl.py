@@ -43,7 +43,9 @@ from primus_turbo.pytorch.core.utils import is_gfx950_device
 
 __all__ = [
     "check_mxfp6_support",
+    "mxfp6_pack_layout",
     "mxfp6_pack_sizes",
+    "tag_mxfp6_pack",
     "mxfp6_data_region",
     "quantize_mxfp6_row",
     "quantize_mxfp6_col",
@@ -148,6 +150,28 @@ def mxfp6_data_region(blob: torch.Tensor, rows: int, k: int, *, is_scale: bool =
     return blob.view(n_row_tiles, n_k_tiles + MXFP6_GUARD_K_TILES, tile_bytes)[:, :n_k_tiles, :]
 
 
+# The pack layout a packer wrote, carried on the blob like ``QuantizedTensor.k_blocked`` is on its tensor: a blob does not
+# encode its layout, and a GEMM that reads it in another one returns garbage without an error. Every MXFP6 GEMM
+# backend's ``can_handle`` checks it (``gemm_fp6_impl._pack_tags_ok``), so a mismatch makes dispatch raise.
+_PACK_LAYOUT_ATTR = "_mxfp6_pack_layout"
+
+
+def tag_mxfp6_pack(layout: str, *blobs: torch.Tensor) -> None:
+    """Record on each blob the pack layout (``"aiter"``) it is written in. A Python attribute of the tensor object:
+    it follows the blob through the GEMM custom ops and ``save_for_backward`` in eager mode, and is not set while
+    torch.compile traces (the checks then rely on the blob sizes alone)."""
+    if torch.compiler.is_compiling():
+        return
+    for blob in blobs:
+        setattr(blob, _PACK_LAYOUT_ATTR, layout)
+
+
+def mxfp6_pack_layout(blob: torch.Tensor) -> Optional[str]:
+    """The pack layout a packer recorded on ``blob``, or ``None`` for a blob with no record (one a caller built,
+    or one that went through a compiled region): such a blob is judged by its size alone."""
+    return getattr(blob, _PACK_LAYOUT_ATTR, None)
+
+
 def _check_input(x: torch.Tensor) -> None:
     if x.ndim != 2:
         raise ValueError(f"MXFP6 quantization expects a 2D tensor, got {x.ndim}D")
@@ -218,18 +242,24 @@ def _quantize_mxfp6_dual_impl_fake(
 
 
 def quantize_mxfp6_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Pack ``x[R, C]`` contracting C. Returns ``(packed, scale)``."""
-    return quantize_mxfp6_impl(x, 1)
+    """Pack ``x[R, C]`` contracting C. Returns ``(packed, scale)``, tagged ``"aiter"`` (``tag_mxfp6_pack``)."""
+    packs = quantize_mxfp6_impl(x, 1)
+    tag_mxfp6_pack("aiter", *packs)
+    return packs
 
 
 def quantize_mxfp6_col(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Pack ``x[R, C]`` contracting R: ``quantize_mxfp6_row(x.T)`` without materialising ``x.T``."""
-    return quantize_mxfp6_impl(x, 0)
+    packs = quantize_mxfp6_impl(x, 0)
+    tag_mxfp6_pack("aiter", *packs)
+    return packs
 
 
 def quantize_mxfp6_dual(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack ``x`` in both directions at once: ``(row_packed, row_scale, col_packed, col_scale)``."""
-    return quantize_mxfp6_dual_impl(x)
+    """Pack ``x`` in both directions at once: ``(row_packed, row_scale, col_packed, col_scale)``, tagged ``"aiter"``."""
+    packs = quantize_mxfp6_dual_impl(x)
+    tag_mxfp6_pack("aiter", *packs)
+    return packs
 
 
 def mxfp6_col_sum_rows(m: int) -> int:
@@ -323,6 +353,8 @@ def quantize_mxfp6_fused_dual(
     gradient of the layer, whose source tensor the fusion keeps out of HBM. It is a different
     (fp32, tile-ordered) summation than an eager reduction. Otherwise the fifth output is empty.
 
-    Returns ``(row_packed, row_scale, col_packed, col_scale, col_sum)``.
+    Returns ``(row_packed, row_scale, col_packed, col_scale, col_sum)``; the four blobs are tagged ``"aiter"``.
     """
-    return quantize_mxfp6_fused_dual_impl(x, aux, bias, int(prologue), want_col_sum)
+    out = quantize_mxfp6_fused_dual_impl(x, aux, bias, int(prologue), want_col_sum)
+    tag_mxfp6_pack("aiter", *out[:4])
+    return out
