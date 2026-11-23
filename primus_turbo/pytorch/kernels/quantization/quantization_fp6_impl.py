@@ -150,9 +150,12 @@ def mxfp6_data_region(blob: torch.Tensor, rows: int, k: int, *, is_scale: bool =
     return blob.view(n_row_tiles, n_k_tiles + MXFP6_GUARD_K_TILES, tile_bytes)[:, :n_k_tiles, :]
 
 
-# The pack layout a packer wrote, carried on the blob like ``QuantizedTensor.k_blocked`` is on its tensor: a blob does not
-# encode its layout, and a GEMM that reads it in another one returns garbage without an error. Every MXFP6 GEMM
-# backend's ``can_handle`` checks it (``gemm_fp6_impl._pack_tags_ok``), so a mismatch makes dispatch raise.
+# The pack layout a packer wrote, recorded on the blob as an extra, eager-only check. MXFP6 packs are raw uint8 byte
+# buffers, not ``QuantizedTensor`` s, so the counterpart of #536's ``b_k_blocked`` kwarg is the explicit ``layout=``
+# argument of every MXFP6 impl op: it is in the tune key and every backend's ``can_handle`` checks it. This attribute
+# adds a check on top (``gemm_fp6_impl._pack_tags_ok``) for what ``layout=`` and the blob sizes cannot tell apart (an A/B
+# role swap when M == N, a ``layout`` string that does not match the packs). It fails open: it is lost on a view, a
+# slice, a clone or a copy, and never exists under torch.compile; a blob without it is judged by its size as before.
 _PACK_LAYOUT_ATTR = "_mxfp6_pack_layout"
 
 
