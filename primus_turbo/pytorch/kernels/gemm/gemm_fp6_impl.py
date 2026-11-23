@@ -24,10 +24,12 @@ default, then a warned fallback; an error under ``PRIMUS_TURBO_STRICT_DISPATCH``
   (on a scratch copy of the output): run each shape once eagerly before capturing a CUDA graph.
 - ``AITER``: AITER's ``gemm_a6w6`` / ``gemm_a6w6_asm``.
 
-A blob does not encode its layout, so the packers record it on the blobs they return (``quantization_fp6_impl.
-tag_mxfp6_pack``, like ``QuantizedTensor.k_blocked``) and every backend's ``can_handle`` checks it (``_pack_tags_ok``):
-operands packed for another layout make dispatch raise (an explicit choice) or skip the backend, never misread the
-bytes. A blob with no tag (built by a caller, or through a compiled region) is judged by its size alone.
+A blob does not encode its layout, so the layout is an explicit argument (``layout=``): it is in the tune key and every
+backend's ``can_handle`` checks it, as #536's ``b_k_blocked`` kwarg is checked at the op level. The packers also record the
+pack layout as a Python attribute of each blob they return (``quantization_fp6_impl.tag_mxfp6_pack``; MXFP6 packs are raw
+byte buffers, not ``QuantizedTensor`` s) and ``can_handle`` checks that too (``_pack_tags_ok``), which catches an A/B role
+swap or a ``layout`` that does not match the packs. The attribute is an eager-only extra that fails open: it is lost on a
+view, slice, clone or copy and never exists under torch.compile, and a blob without it is judged by its size alone.
 
 Both read AITER's blobs and return the same bits for the same codes and scales without a bias. AITER is registered
 with ``autotune=False`` (as the MXFP4 GEMM does): ``PRIMUS_TURBO_AUTO_TUNE=1`` / ``fp6:autotune`` only tunes the native
