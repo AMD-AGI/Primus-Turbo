@@ -24,6 +24,7 @@ from tools.build_ext import TurboBuildExt, _join_rocm_home
 from tools.build_utils import (
     HIPExtension,
     build_ck_backend,
+    find_hsakmt_library,
     find_rocshmem_library,
     get_gpu_arch,
     is_package_installed,
@@ -503,6 +504,16 @@ def build_torch_extension():
     if ROCSHMEM_LIBRARY is None:
         extra_flags["extra_compile_args"]["nvcc"].append("-DDISABLE_ROCSHMEM")
         extra_flags["extra_compile_args"]["cxx"].append("-DDISABLE_ROCSHMEM")
+
+    # the kernel-driven SDMA queues write gfx9 packets: only for a build with gfx942 / gfx950
+    nvcc_flags = extra_flags["extra_compile_args"]["nvcc"]
+    has_gfx9 = any(f"--offload-arch={arch}" in nvcc_flags for arch in ("gfx942", "gfx950"))
+    hsakmt_library = find_hsakmt_library() if has_gfx9 else None
+    if hsakmt_library is None:
+        extra_flags["extra_compile_args"]["nvcc"].append("-DDISABLE_SDMA_QUEUES")
+        extra_flags["extra_compile_args"]["cxx"].append("-DDISABLE_SDMA_QUEUES")
+    else:
+        extra_flags["extra_link_args"].extend(hsakmt_library.extra_link_args)
 
     # CPP
     pytorch_csrc_source_files = Path(PROJECT_ROOT / "csrc" / "pytorch")

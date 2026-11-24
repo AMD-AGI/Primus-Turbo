@@ -20,6 +20,7 @@
 
 #include "deep_ep/deep_ep.hpp"
 #include "primus_turbo/common.h"
+#include "runtime/sdma_queue.hpp"
 
 namespace primus_turbo::pytorch {
 

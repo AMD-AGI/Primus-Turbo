@@ -389,6 +389,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     auto runtime_module = m.def_submodule("runtime", "Runtime utilities");
     runtime_module.def("create_stream_with_cu_masks", &create_stream_with_cu_masks);
     runtime_module.def("destroy_stream", &destroy_stream);
+#ifndef DISABLE_SDMA_QUEUES
+    pybind11::class_<SdmaQueues>(runtime_module, "SdmaQueues")
+        .def(pybind11::init<int, const std::vector<int> &>())
+        .def_static("kfd_node", &SdmaQueues::kfd_node)
+        .def("handles", &SdmaQueues::handles)
+        .def("cursors", &SdmaQueues::cursors)
+        .def("engine_ids", &SdmaQueues::engine_ids)
+        .def("ring_bytes", &SdmaQueues::ring_bytes)
+        .def("destroy", &SdmaQueues::destroy);
+#endif
 
     // ********* ODC rocSHMEM distributed backends *********
 #ifndef DISABLE_ROCSHMEM
