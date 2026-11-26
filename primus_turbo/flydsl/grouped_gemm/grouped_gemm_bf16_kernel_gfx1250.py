@@ -7502,14 +7502,16 @@ def _keyed_kwargs(kind: str, key: tuple, G: int, n_pos: int, kw: dict) -> dict:
         keyed = _KWARGS_KEYS[kind][row]
         if _key_fits(kind, key, row, G, keyed, kw):
             if kind == "vk_accum" and keyed.get("persist", 0) > 0:
-                # The accumulate's persistent walk takes a 16-bit out and a grid that cuts the call's tiles into
-                # whole rounds of two or more (another G at the same avg_m, e.g. EP8's fc2, does not); elsewhere
-                # its k-loop knobs run without the walk members (persist, vk_ovl, vk_seam, vk_stagger).
+                # The accumulate's persistent walk takes a 16-bit out, through LDS (accum_impl "auto" / "tdm",
+                # not the register path), and a grid that cuts the call's tiles into whole rounds of two or more
+                # (another G at the same avg_m, e.g. EP8's fc2, does not); elsewhere its k-loop knobs run without
+                # the walk members (persist, vk_ovl, vk_seam, vk_stagger).
                 tm, tn = keyed.get("BLOCK_M") or 256, keyed.get("BLOCK_N") or 256
                 tiles = G * (-(-key[0] // tm)) * (-(-key[1] // tn))
                 walk_ok = not (tiles % keyed["persist"] or tiles // keyed["persist"] < 2)
                 out = kw.get("out")
-                if not (walk_ok and out is not None and out.dtype in _F16):
+                tdm = kw.get("accum_impl", "auto") in ("auto", "tdm")
+                if not (walk_ok and tdm and out is not None and out.dtype in _F16):
                     return {k: v for k, v in keyed.items() if k not in _VK_ACCUM_WALK}
             return dict(keyed)
     return {}
