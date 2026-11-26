@@ -273,6 +273,48 @@ def _worker_dispatch_combine_bwd_bf16(rank, world_size):
     assert bwd_diff < 5e-6, f"Rank {rank}: backward diff={bwd_diff}"
 
 
+def _worker_dispatch_fp8_matches_bf16(rank, world_size):
+    """``moe_dispatch_fp8``: forward within FP8 error of ``moe_dispatch``, gradients (x, topk weights) equal.
+
+    The FP8 path only changes how the tokens travel (e4m3, 1x128-block scales); its backward is the same
+    bfloat16 combine, so the cotangents must match the bfloat16 dispatch exactly.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    _init_per_process()
+    _setup_deepep_for_worker()
+    from primus_turbo.jax.lax.moe import moe_combine, moe_dispatch, moe_dispatch_fp8
+
+    _, topk_idx, _, num_experts = _generate(rank, world_size)
+    kx, kw = jax.random.split(jax.random.PRNGKey(100 + rank))
+    x = jax.random.normal(kx, (_NUM_TOKENS, _HIDDEN), jnp.float32).astype(jnp.bfloat16)
+    topk_weights = jax.random.uniform(kw, (_NUM_TOKENS, _NUM_TOPK), jnp.float32)
+
+    def make(dispatch):
+        def fwd(x, w):
+            recv_x, _, recv_w, handle = dispatch(x, topk_idx, w, num_experts)
+            # scale each received token by its weight sum so the router weights get a gradient
+            y = (recv_x.astype(jnp.float32) * jnp.sum(recv_w, axis=1, keepdims=True)).astype(jnp.bfloat16)
+            return moe_combine(y, handle)
+
+        return fwd
+
+    out_bf16, vjp_bf16 = jax.vjp(make(moe_dispatch), x, topk_weights)
+    out_fp8, vjp_fp8 = jax.vjp(make(moe_dispatch_fp8), x, topk_weights)
+    fwd_diff = _calc_diff(out_fp8, out_bf16)
+    assert fwd_diff < 1e-3, f"Rank {rank}: fp8 forward diff={fwd_diff}"
+
+    cot = out_bf16
+    gx_bf16, gw_bf16 = vjp_bf16(cot)
+    gx_fp8, gw_fp8 = vjp_fp8(cot)
+    gx_diff = _calc_diff(gx_fp8, gx_bf16)
+    assert gx_diff < 5e-6, f"Rank {rank}: fp8 grad_x diff={gx_diff}"
+    # d(weights) uses the received fp8-rounded tokens, so it carries the forward's FP8 error
+    gw_diff = _calc_diff(gw_fp8, gw_bf16)
+    assert gw_diff < 1e-3, f"Rank {rank}: fp8 grad_topk_weights diff={gw_diff}"
+
+
 def _worker_eval_shape_after_setup(rank, world_size):
     """Verify ``jax.eval_shape`` traces dispatch/combine without crashing.
 
@@ -339,6 +381,12 @@ class TestPerProcessDispatchCombine(JaxMultiProcessTestCase):
         """BF16 backward: jax.vjp round-trip gradient check."""
         self._skip_if_insufficient_gpus()
         self.run_multiprocess(_worker_dispatch_combine_bwd_bf16)
+
+    @pytest.mark.multigpu
+    def test_dispatch_fp8_matches_bf16(self):
+        """``moe_dispatch_fp8``: FP8 forward close to BF16, gradients equal to the BF16 dispatch."""
+        self._skip_if_insufficient_gpus()
+        self.run_multiprocess(_worker_dispatch_fp8_matches_bf16)
 
     @pytest.mark.multigpu
     def test_eval_shape_after_setup(self):

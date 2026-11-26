@@ -75,6 +75,7 @@ __all__ = [
     "is_internode",
     "moe_combine",
     "moe_dispatch",
+    "moe_dispatch_fp8",
     "reset_runtime",
     "set_ep_group",
     "setup",
@@ -811,6 +812,82 @@ def _moe_dispatch_bwd(num_experts, expert_alignment, config, ctx, grad_output):
 
 
 _moe_dispatch.defvjp(_moe_dispatch_fwd, _moe_dispatch_bwd)
+
+
+# ---------------------------------------------------------------------------
+#  moe_dispatch_fp8
+# ---------------------------------------------------------------------------
+
+_FP8_BLOCK = 128
+
+
+def _quantize_fp8_1x128(x: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """``[n, h]`` -> (FP8 E4M3 ``[n, h]``, float32 scales ``[n, h // 128]``), one scale per 128-element block."""
+    from primus_turbo.jax.core.low_precision import float8_e4m3
+
+    n, h = x.shape
+    blocks = x.astype(jnp.float32).reshape(n, h // _FP8_BLOCK, _FP8_BLOCK)
+    amax = jnp.max(jnp.abs(blocks), axis=-1)
+    scales = jnp.maximum(amax / jnp.finfo(float8_e4m3).max.astype(jnp.float32), jnp.finfo(jnp.float32).tiny)
+    x_fp8 = (blocks / scales[..., None]).reshape(n, h).astype(float8_e4m3)
+    return x_fp8, scales
+
+
+def _dequantize_fp8_1x128(x_fp8: jnp.ndarray, scales: jnp.ndarray, dtype) -> jnp.ndarray:
+    n, h = x_fp8.shape
+    blocks = x_fp8.astype(jnp.float32).reshape(n, h // _FP8_BLOCK, _FP8_BLOCK)
+    return (blocks * scales[..., None]).reshape(n, h).astype(dtype)
+
+
+def moe_dispatch_fp8(
+    x: jnp.ndarray,
+    topk_idx: jnp.ndarray,
+    topk_weights: jnp.ndarray,
+    num_experts: int,
+    expert_alignment: int = 1,
+    config: Optional[Config] = None,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, Tuple]:
+    """:func:`moe_dispatch` of bfloat16 tokens sent as FP8 E4M3 with per-token 1x128-block scales.
+
+    Halves the dispatch traffic. The received tokens come back dequantized to ``x.dtype``; the backward pass is
+    the regular bfloat16 combine of the gradient (the quantization is treated as the identity, straight-through),
+    so gradients keep full precision. ``hidden`` must be a multiple of 128.
+
+    Returns the same ``(recv_x, recv_topk_idx, recv_topk_weights, handle)`` as :func:`moe_dispatch`.
+    """
+    if x.shape[-1] % _FP8_BLOCK:
+        raise ValueError(f"moe_dispatch_fp8 needs hidden % {_FP8_BLOCK} == 0, got hidden={x.shape[-1]}.")
+    return _moe_dispatch_fp8(x, topk_idx, topk_weights, num_experts, expert_alignment, config)
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5))
+def _moe_dispatch_fp8(x, topk_idx, topk_weights, num_experts, expert_alignment=1, config=None):
+    return _moe_dispatch_fp8_fwd(x, topk_idx, topk_weights, num_experts, expert_alignment, config)[0]
+
+
+def _moe_dispatch_fp8_fwd(x, topk_idx, topk_weights, num_experts, expert_alignment=1, config=None):
+    (recv_q, recv_scales), recv_topk_idx, recv_topk_weights, handle = _moe_dispatch_impl(
+        _quantize_fp8_1x128(x),
+        topk_idx=topk_idx,
+        topk_weights=topk_weights,
+        num_experts=num_experts,
+        expert_alignment=expert_alignment,
+        config=config,
+    )
+    recv_x = _dequantize_fp8_1x128(recv_q, recv_scales, x.dtype)
+    return (recv_x, recv_topk_idx, recv_topk_weights, handle), (handle,)
+
+
+def _moe_dispatch_fp8_bwd(num_experts, expert_alignment, config, ctx, grad_output):
+    (handle,) = ctx
+    grad_x, _, grad_topk_weights, _ = grad_output
+    grad_x, grad_topk_weights = _moe_combine_impl(
+        grad_x, handle, topk_weights=grad_topk_weights, config=config
+    )
+    return grad_x, None, grad_topk_weights
+
+
+_moe_dispatch_fp8.defvjp(_moe_dispatch_fp8_fwd, _moe_dispatch_fp8_bwd)
 
 
 # ---------------------------------------------------------------------------

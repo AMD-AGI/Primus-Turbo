@@ -6,11 +6,13 @@
 
 """User-facing DeepEP MoE API.
 
-Public surface (8 symbols) — everything else is internal:
+Public surface (9 symbols) — everything else is internal:
 
   setup            One-call DeepEP bootstrap, required before first
                    moe_dispatch / moe_combine.
   moe_dispatch     All-to-all token dispatch to selected experts.
+  moe_dispatch_fp8 moe_dispatch sending FP8 (1x128-block scaled) tokens,
+                   bfloat16 gradient.
   moe_combine      All-to-all expert-output combine (inverse of dispatch).
   Config           Tuning knobs (num_sms, chunked send/recv tokens).
   set_ep_group     Pin EP group without a ``jax.sharding.Mesh`` (advanced).
@@ -30,6 +32,7 @@ from .moe_dispatch_combine import (
     is_internode,
     moe_combine,
     moe_dispatch,
+    moe_dispatch_fp8,
     reset_runtime,
     set_ep_group,
     setup,
@@ -41,6 +44,7 @@ __all__ = [
     "is_internode",
     "moe_combine",
     "moe_dispatch",
+    "moe_dispatch_fp8",
     "reset_runtime",
     "set_ep_group",
     "setup",
