@@ -5,13 +5,15 @@
 ###############################################################################
 
 """Normalization ops: Triton-backed RMSNorm (standard + fused residual variant) and the DiT adaLN
-modulation (FlyDSL on gfx950, eager PyTorch elsewhere).
+modulation (FlyDSL on gfx950, eager PyTorch elsewhere), and the LayerNorm + modulate of one ``[S, B, H]``
+tensor (Triton, every arch).
 
 Public API:
     - ``rmsnorm(x, gamma, eps=1e-6, zero_centered=False) -> y``
     - ``rmsnorm_residual(x, residual, gamma, eps=1e-6) -> (y, x_plus_r)``
     - ``rmsnorm_residual_fp4(...) -> (y, x_plus_r, QuantizedTensorPair)``
     - ``adaln_modulate(x_txt, x_img, scale, shift, eps) -> (r_txt, r_img, y)``
+    - ``ln_modulate(x, scale, shift, eps=1e-6, *, strided_mod=True, single_pass_bwd=True, transparent=False) -> y``
     - ``gated_residual_adaln(x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, eps)
       -> (x1_img, y_img, x1_txt, y_txt)``
 """
@@ -45,6 +47,13 @@ from primus_turbo.pytorch.kernels.normalization.gated_residual_adaln_impl import
     gated_residual_adaln_fwd_impl,
     gated_residual_adaln_shape_error,
 )
+from primus_turbo.pytorch.kernels.normalization.ln_modulate_impl import (
+    LN_MODULATE_SINGLE_PASS,
+    LN_MODULATE_STRIDED,
+    check_opts,
+    ln_modulate_op,
+    ln_modulate_transparent_op,
+)
 from primus_turbo.pytorch.kernels.normalization.rmsnorm_impl import (
     rmsnorm_bwd_impl,
     rmsnorm_bwd_residual_impl,
@@ -58,6 +67,9 @@ __all__ = [
     "rmsnorm_residual_fp4",
     "adaln_modulate",
     "gated_residual_adaln",
+    "ln_modulate",
+    "LN_MODULATE_SINGLE_PASS",
+    "LN_MODULATE_STRIDED",
 ]
 
 
@@ -464,3 +476,48 @@ def gated_residual_adaln(
     return _GatedResidualAdaLNFunction.apply(
         x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, float(eps)
     )
+
+
+def ln_modulate(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    strided_mod: bool = True,
+    single_pass_bwd: bool = True,
+    transparent: bool = False,
+) -> torch.Tensor:
+    """``layer_norm(x, eps) * (1 + scale) + shift`` of one ``[S, B, H]`` tensor (token-major, as Megatron lays
+    out activations) in one kernel, LayerNorm without affine parameters; differentiable in ``x``, ``scale`` and
+    ``shift``. The sibling of :func:`adaln_modulate` and :func:`gated_residual_adaln` for the layout and the
+    one-tensor form they do not take: a FLUX block's adaLN in Megatron, where the text and image streams (or
+    the concatenated single stream) are ``[S, B, H]`` and the modulation vectors are chunks of one GEMM output.
+
+    Args:
+        x: ``[S, B, H]`` in BF16, FP16 or FP32.
+        scale, shift: ``[B, H]`` (expand a broadcast ``[1, H]`` first), same dtype as ``x`` for the kernel
+            backward (another dtype takes an eager backward).
+        strided_mod: read scale and shift at their row stride (chunks of one modulation output) when both have a
+            unit last stride and the same row stride, instead of copying them contiguous. Same values.
+        single_pass_bwd: the backward as one pass over the gradient and x, with dscale and dshift from fixed-order
+            partial sums over 16 sequence slices, instead of two kernels that each read both. dx and dshift are
+            bit-identical to the two-kernel path in BF16. Rows wider than 4096 take the two-kernel path.
+        transparent: register the kernels as a ``triton_op`` that Inductor can see through instead of the opaque
+            custom op (which keeps eager-identical numerics under ``torch.compile``).
+
+    Arithmetic: statistics and ``1 + scale`` in FP32, one rounding of the output; ``strided_mod=False,
+    single_pass_bwd=False`` is the plain two-kernel path. Deterministic. Runs on every arch (Triton); rows wider
+    than 8192, a non-3-D ``x`` or a non-2-D ``scale`` take the eager formula. Raises ``ValueError`` for
+    mismatched operands.
+
+    The torch ops behind it, ``primus_turbo::ln_modulate`` / ``ln_modulate_backward`` /
+    ``ln_modulate_backward2`` (``_v2`` suffix for the ``triton_op`` pair), take the same choices as the int
+    ``opts`` (``LN_MODULATE_STRIDED | LN_MODULATE_SINGLE_PASS``); ``ln_modulate_backward2(a, b, ...)`` is
+    ``ln_modulate_backward(a + b, ...)`` with the sum done while loading, for a graph pass. Both options are on
+    by default (the faster paths, same values); switching them off exists for A/B measurements and tests.
+    """
+    opts = (LN_MODULATE_STRIDED if strided_mod else 0) | (LN_MODULATE_SINGLE_PASS if single_pass_bwd else 0)
+    check_opts(opts)
+    fn = ln_modulate_transparent_op if transparent else ln_modulate_op
+    return fn(x, scale, shift, float(eps), opts)[0]
