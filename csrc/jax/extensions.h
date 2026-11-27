@@ -78,4 +78,9 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEPermutePreprocessHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEPermuteHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEUnpermuteHandler);
 
+//==================================================================
+//  Rows past a device-side count
+//==================================================================
+XLA_FFI_DECLARE_HANDLER_SYMBOL(ZeroRowsFromHandler);
+
 } // namespace primus_turbo::jax

@@ -55,6 +55,7 @@ pybind11::dict Registrations() {
     REGISTER_FFI_HANDLER(dict, ck_grouped_gemm, CKGroupedGemmHandler);
     REGISTER_FFI_HANDLER(dict, ck_grouped_gemm_variable_k, CKGroupedGemmVariableKHandler);
     REGISTER_FFI_HANDLER(dict, compute_group_offs, ComputeGroupOffsHandler);
+    REGISTER_FFI_HANDLER(dict, zero_rows_from, ZeroRowsFromHandler);
     REGISTER_FFI_HANDLER(dict, hipblaslt_grouped_gemm, HipblasltGroupedGemmHandler);
     REGISTER_FFI_HANDLER(dict, hipblaslt_grouped_gemm_fp8, HipblasltGroupedGemmFp8Handler);
 

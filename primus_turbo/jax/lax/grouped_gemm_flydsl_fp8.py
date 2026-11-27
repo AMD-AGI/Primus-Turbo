@@ -16,6 +16,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 import primus_turbo.common.envs as envs
 
@@ -182,24 +183,37 @@ def _go(group_lens):
     return F._i64_of(F._offsets(group_lens))
 
 
-def f8_nn(aq, bq, sa, sb, group_lens, **kw):
+def _zero_rows_from(out, group_lens):
+    """out with the rows from sum(group_lens) on zeroed in place (HIP; the count stays on the device)."""
+    offs = F._offsets(group_lens)
+    return jax.ffi.ffi_call(
+        "zero_rows_from", jax.ShapeDtypeStruct(out.shape, out.dtype), input_output_aliases={0: 0}
+    )(out, offs, offset_index=np.int64(offs.shape[0] - 1))
+
+
+def f8_nn(aq, bq, sa, sb, group_lens, tail_zero=False, **kw):
+    """tail_zero: zero only the rows past sum(group_lens) after the GEMM, not the whole output before it."""
     M, K = aq.shape
     G, _, N = bq.shape
     k = _nn8(M, N, K, G, **kw)
     (out,) = k.call(
-        (aq, bq, sa, sb, _go(group_lens)), [jax.ShapeDtypeStruct((M, N), jnp.bfloat16)], zero_ret=1
+        (aq, bq, sa, sb, _go(group_lens)),
+        [jax.ShapeDtypeStruct((M, N), jnp.bfloat16)],
+        zero_ret=0 if tail_zero else 1,
     )
-    return out
+    return _zero_rows_from(out, group_lens) if tail_zero else out
 
 
-def f8_nt(aq, bq, sa, sb, group_lens, **kw):
+def f8_nt(aq, bq, sa, sb, group_lens, tail_zero=False, **kw):
     M, K = aq.shape
     G, N, _ = bq.shape
     k = _nt8(M, N, K, G, **kw)
     (out,) = k.call(
-        (aq, bq, sa, sb, _go(group_lens)), [jax.ShapeDtypeStruct((M, N), jnp.bfloat16)], zero_ret=1
+        (aq, bq, sa, sb, _go(group_lens)),
+        [jax.ShapeDtypeStruct((M, N), jnp.bfloat16)],
+        zero_ret=0 if tail_zero else 1,
     )
-    return out
+    return _zero_rows_from(out, group_lens) if tail_zero else out
 
 
 WG_MAX_G = 64
@@ -258,7 +272,8 @@ def grouped_gemm_fp8_flydsl(a, b, group_lens):
 # PRIMUS_FP8_BWD: all (default: dA and dW in fp8) | dgrad (dA fp8, dW bf16) | bf16 (backward in bf16, only the forward in fp8)
 _BWD = envs.PRIMUS_FP8_BWD
 # PRIMUS_FP8_ROW_QUANT: quantize a (fwd) and dy (bwd) with the HIP kernel that reads only rows < sum(group_lens)
-# (default), or with the masked XLA path below over the whole buffer; bit-identical results.
+# and zero only the output rows past it (default), or quantize with the masked XLA path below over the whole buffer
+# and memset the whole output; bit-identical results.
 _ROW_QUANT = envs.PRIMUS_FP8_ROW_QUANT
 
 
@@ -291,18 +306,22 @@ def _make_gg8(bwd, row_quant):
             res = (aq, sa, bq, sb, group_lens)
         else:  # the bf16 wgrad / dgrad read a: keep it masked
             res = (aq, sa, bq, sb, group_lens, _mask_rows(a, group_lens), b)
-        return f8_nn(aq, bq, sa, sb, group_lens), res
+        return f8_nn(aq, bq, sa, sb, group_lens, tail_zero=row_quant), res
 
     def bwd_fn(res, dy):
         aq, sa, bq, sb, group_lens = res[:5]
         if bwd == "all":
             dyq, sdy = _quantize_rows(dy, group_lens, row_quant)
-            return f8_nt(dyq, bq, sdy, sb, group_lens), f8_wgrad(aq, dyq, sa, sdy, group_lens), None
+            return (
+                f8_nt(dyq, bq, sdy, sb, group_lens, tail_zero=row_quant),
+                f8_wgrad(aq, dyq, sa, sdy, group_lens),
+                None,
+            )
         a, b = res[5], res[6]
         if bwd == "dgrad":
             dyq, sdy = _quantize_rows(dy, group_lens, row_quant)
             dw = F.gg_wgrad(a, _mask_rows(dy, group_lens), group_lens)
-            return f8_nt(dyq, bq, sdy, sb, group_lens), dw, None
+            return f8_nt(dyq, bq, sdy, sb, group_lens, tail_zero=row_quant), dw, None
         dy = _mask_rows(dy, group_lens)
         return F.gg_nt(dy, b, group_lens, zero_pad=True), F.gg_wgrad(a, dy, group_lens), None
 
