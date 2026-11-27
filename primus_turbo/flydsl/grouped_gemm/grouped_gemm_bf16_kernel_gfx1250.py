@@ -3455,7 +3455,8 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
             f"out must have the operands' dtype {a.dtype} (got {out.dtype}); fp32 needs accumulate=1"
         )
 
-    _avg_m = max(1, M_total // max(G, 1))
+    # Nearest tuned tier for DeepSeek-V3 (config/knob selection only; the reduction length stays M_total).
+    _avg_m = _dsv3_key_avg_m(OUT_M, OUT_N, max(1, M_total // max(G, 1)))
     _keyed = not (BLOCK_M or BLOCK_N)
     # The group as the call left it; anything but -1 in here turns the whole lookup off.
     _passed = (
@@ -5817,6 +5818,9 @@ _FWD_TDM_DEAL_KEYS = frozenset({(4096, 7168)})
 # the output stays bit-identical to the default path.
 _DSV3_NK = frozenset({(4096, 7168), (7168, 2048), (7168, 4096), (2048, 7168)})
 _DSV3_MORE_AVG_M = (1024, 4096)
+# The tuned tiers a DeepSeek-V3 launch may key its config/knobs on; a nearby avg_m snaps to the
+# closest of these (see `_dsv3_key_avg_m`). 2048 is the original tuned point, 1024 and 4096 the mirror.
+_DSV3_TUNED_AVG_M = (1024, 2048, 4096)
 
 
 def _dsv3_is_seed(n: int, k: int, m: int) -> bool:
@@ -5835,6 +5839,22 @@ def _dsv3_mirror_map(table: dict) -> None:
         if _dsv3_is_seed(n, k, m):
             for am in _DSV3_MORE_AVG_M:
                 table.setdefault((n, k, am), v)
+
+
+def _dsv3_key_avg_m(a: int, b: int, avg_m: int) -> int:
+    """The avg_m a DeepSeek-V3 (N, K) / (OUT_M, OUT_N) launch keys its config and knob lookups on:
+    ``avg_m`` snapped to the nearest tuned tier (1024 / 2048 / 4096), so a row count between or near the
+    tuned points borrows that point's set instead of the untuned default. Returns ``avg_m`` unchanged off
+    the DeepSeek-V3 pairs, on an exact tier, out of reach (< ~256 or > ~16384 rows), or under
+    ``PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS``. Shares the `_nearest_avg_m` helper (log-ratio distance, tie ->
+    smaller, reach `_AVG_M_REACH` = 4 = the DeepSeek-V3 reach) and that env flag with `_kwargs_key`, so one
+    rule serves both. Only the config / knob SELECTION reads this; the grid, the m-tile map and the
+    reduction length stay on the real row count, so every address, extent and accumulation order is exactly
+    what the real avg_m would give -- the nearest tier only changes which measured schedule is borrowed."""
+    if (a, b) not in _DSV3_NK:
+        return avg_m
+    near = _nearest_avg_m(avg_m, _DSV3_TUNED_AVG_M)
+    return near if near is not None else avg_m
 
 
 _VK_DEEP_RING_KEYS = _dsv3_mirror_set(_VK_DEEP_RING_KEYS)
@@ -6029,12 +6049,20 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
     _require_gfx1250(a.device)
     _reject_cap_cu(cap_cu)
 
-    avg_m = max(1, TOTAL_M // max(G, 1))
+    # Nearest tuned tier for DeepSeek-V3 (config/knob selection only; the grid and m-tile map below
+    # use the real TOTAL_M, so the result is unchanged). avg_m is unchanged for every other shape.
+    avg_m = _dsv3_key_avg_m(N, K, max(1, TOTAL_M // max(G, 1)))
     cfg = _pick_config(N, K, avg_m, G, allow_ragged_k=allow_ragged_k != 0, a_ld=a_ld, b_ld=b_ld)
     _keyed = not (BLOCK_M or BLOCK_N)
     if (GROUP_M, num_xcd, xcd_band) == (16, 1, 32):
         GROUP_M, num_xcd, xcd_band = _TILE_ORDER_NT.get((N, K, avg_m), (GROUP_M, num_xcd, xcd_band))
-    if _keyed and tdm_balance == 0 and tdm_assign == 0 and (N, K) in _FWD_TDM_DEAL_KEYS and avg_m in (1024, 2048, 4096):
+    if (
+        _keyed
+        and tdm_balance == 0
+        and tdm_assign == 0
+        and (N, K) in _FWD_TDM_DEAL_KEYS
+        and avg_m in (1024, 2048, 4096)
+    ):
         tdm_balance, tdm_assign = 1, 1
     if issue_first < 0:
         issue_first = _pick_issue_first("nt", N, K, avg_m) if _keyed else 0
@@ -6574,7 +6602,8 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
         _require_gfx1250(a.device)
         _reject_cap_cu(cap_cu)
         TOTAL_M = a.shape[0]
-        avg_m = max(1, TOTAL_M // max(G, 1))
+        # Nearest tuned tier for DeepSeek-V3 (config/knob selection only; the grid uses the real TOTAL_M).
+        avg_m = _dsv3_key_avg_m(N, Kb, max(1, TOTAL_M // max(G, 1)))
         cfg = _pick_config_nn(N, Kb, avg_m, G, allow_ragged_k=allow_ragged_k != 0)
         cfg = (
             BLOCK_M or cfg[0],
