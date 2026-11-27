@@ -69,4 +69,11 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEInternodeDispatchPerProcessHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEInternodeCachedDispatchPerProcessHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEInternodeCombinePerProcessHandler);
 
+//==================================================================
+//  MoE permute / unpermute
+//==================================================================
+XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEPermutePreprocessHandler);
+XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEPermuteHandler);
+XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEUnpermuteHandler);
+
 } // namespace primus_turbo::jax

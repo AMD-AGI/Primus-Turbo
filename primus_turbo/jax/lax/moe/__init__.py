@@ -6,7 +6,7 @@
 
 """User-facing DeepEP MoE API.
 
-Public surface (9 symbols) — everything else is internal:
+Public surface (12 symbols) — everything else is internal:
 
   setup            One-call DeepEP bootstrap, required before first
                    moe_dispatch / moe_combine.
@@ -21,6 +21,12 @@ Public surface (9 symbols) — everything else is internal:
                    (frozen at ``setup()`` time; used by handle-interpretation
                    branches in framework code).
   reset_runtime    Reset all DeepEP state (tests / multi-config jobs).
+  permute_preprocess  Expert-sorted layout of local top-k ids (row map,
+                   group sizes, capacity overflow flag).
+  permute          Gather tokens (and routing weights) into expert-sorted
+                   rows for a grouped GEMM.
+  unpermute        Weighted per-token sum of expert-sorted rows (inverse
+                   of permute).
 
 See ``setup`` docstring for the full bootstrap contract; see
 ``moe_dispatch`` for the in-graph API.
@@ -37,6 +43,7 @@ from .moe_dispatch_combine import (
     set_ep_group,
     setup,
 )
+from .moe_permute import permute, permute_preprocess, unpermute
 
 __all__ = [
     "Config",
@@ -45,7 +52,10 @@ __all__ = [
     "moe_combine",
     "moe_dispatch",
     "moe_dispatch_fp8",
+    "permute",
+    "permute_preprocess",
     "reset_runtime",
     "set_ep_group",
     "setup",
+    "unpermute",
 ]

@@ -46,6 +46,11 @@ pybind11::dict Registrations() {
     REGISTER_FFI_HANDLER(dict, moe_internode_combine_per_process,
                          MoEInternodeCombinePerProcessHandler);
 
+    // MoE permute / unpermute
+    REGISTER_FFI_HANDLER(dict, moe_permute_preprocess, MoEPermutePreprocessHandler);
+    REGISTER_FFI_HANDLER(dict, moe_permute, MoEPermuteHandler);
+    REGISTER_FFI_HANDLER(dict, moe_unpermute, MoEUnpermuteHandler);
+
     // Grouped GEMM
     REGISTER_FFI_HANDLER(dict, ck_grouped_gemm, CKGroupedGemmHandler);
     REGISTER_FFI_HANDLER(dict, ck_grouped_gemm_variable_k, CKGroupedGemmVariableKHandler);
