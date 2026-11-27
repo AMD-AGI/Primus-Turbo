@@ -185,7 +185,7 @@ __global__ void __launch_bounds__(kNumThreads, 1)
              const bool *is_token_in_rank, const int *channel_prefix_matrix, int num_tokens,
              int num_worst_tokens, int hidden_int4, int num_topk, int num_experts, int num_scales,
              int scale_token_stride, int scale_hidden_stride, void **buffer_ptrs, int rank,
-             int num_max_send_tokens, int num_recv_buffer_tokens) {
+             int num_max_send_tokens, int num_recv_buffer_tokens, bool clean_recv_payload) {
     constexpr bool kCheapFence = kUseCheapFence and kHasCheapFence;
 
     const auto num_sms = static_cast<int>(gridDim.x), sm_id = static_cast<int>(blockIdx.x);
@@ -522,6 +522,25 @@ __global__ void __launch_bounds__(kNumThreads, 1)
 #pragma unroll 2
         for (int i = clean_start + thread_id; i < clean_end; i += clean_stride)
             recv_topk_idx[i] = -1;
+
+        // Zero the payload of the rows past the received tokens (`num_worst_tokens` = buffer rows), so the
+        // outputs hold no uninitialized memory: JAX arrays must be fully defined (XLA may read every element)
+        if (clean_recv_payload) {
+            const auto first  = static_cast<int64_t>(num_recv_tokens);
+            const auto stride = static_cast<int64_t>(clean_stride);
+            const auto tid    = static_cast<int64_t>(sm_id) * kNumThreads + thread_id;
+            for (int64_t i = first * hidden_int4 + tid; i < static_cast<int64_t>(num_worst_tokens) * hidden_int4;
+                 i += stride)
+                recv_x[i] = make_int4(0, 0, 0, 0);
+            if (recv_topk_weights != nullptr)
+                for (int64_t i = first * num_topk + tid; i < static_cast<int64_t>(num_worst_tokens) * num_topk;
+                     i += stride)
+                    recv_topk_weights[i] = 0.0f;
+            if (recv_x_scales != nullptr)
+                for (int64_t i = first * num_scales + tid; i < static_cast<int64_t>(num_worst_tokens) * num_scales;
+                     i += stride)
+                    recv_x_scales[i] = 0.0f;
+        }
     }
 }
 
@@ -533,7 +552,7 @@ void dispatch(void *recv_x, float *recv_x_scales, int *recv_src_idx, topk_idx_t 
               int num_worst_tokens, int hidden_int4, int num_topk, int num_experts, int num_scales,
               int scale_token_stride, int scale_hidden_stride, void **buffer_ptrs, int rank,
               int num_ranks, hipStream_t stream, int num_sms, int num_max_send_tokens,
-              int num_recv_buffer_tokens) {
+              int num_recv_buffer_tokens, bool clean_recv_payload) {
     constexpr int kNumThreads         = 1024;
     constexpr int kNumTMABytesPerWarp = 8192;
 
@@ -556,7 +575,7 @@ void dispatch(void *recv_x, float *recv_x_scales, int *recv_src_idx, topk_idx_t 
             reinterpret_cast<const int4 *>(x), x_scales, topk_idx, topk_weights, is_token_in_rank, \
             channel_prefix_matrix, num_tokens, num_worst_tokens, hidden_int4, num_topk,            \
             num_experts, num_scales, scale_token_stride, scale_hidden_stride, buffer_ptrs, rank,   \
-            num_max_send_tokens, num_recv_buffer_tokens);                                          \
+            num_max_send_tokens, num_recv_buffer_tokens, clean_recv_payload);                      \
     }                                                                                              \
     break
 
@@ -1017,7 +1036,7 @@ void combine(hipDataType type, void *recv_x, float *recv_topk_weights, const voi
     template void dispatch<topk_idx_t>(                                                            \
         void *, float *, int *, topk_idx_t *, float *, int *, int *, const void *, const float *,  \
         const topk_idx_t *, const float *, const bool *, const int *, int, int, int, int, int,     \
-        int, int, int, void **, int, int, hipStream_t, int, int, int);
+        int, int, int, void **, int, int, hipStream_t, int, int, int, bool);
 INSTANTIATE_INTRANODE_DISPATCH(int32_t)
 INSTANTIATE_INTRANODE_DISPATCH(int64_t)
 #undef INSTANTIATE_INTRANODE_DISPATCH

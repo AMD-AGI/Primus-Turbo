@@ -156,19 +156,19 @@ def _check_dispatch(cx, cw, rpm, rank, world_size, num_experts):
 
     recv_size = int(rpm[world_size - 1][rank])
 
-    assert np.allclose(np.amin(cx[:recv_size], axis=1), np.amax(cx[:recv_size], axis=1)), (
-        f"Rank {rank}: received tokens should be constant per row"
-    )
+    assert np.allclose(
+        np.amin(cx[:recv_size], axis=1), np.amax(cx[:recv_size], axis=1)
+    ), f"Rank {rank}: received tokens should be constant per row"
 
     start = 0
     for src in range(world_size):
         end = int(rpm[src][rank])
-        assert (cx[start:end, :].astype(np.int32) - src).sum() == 0, (
-            f"Rank {rank}: tokens from src={src} should carry value {src}"
-        )
-        assert (cw[start:end, :].astype(np.int32) - src).sum() == 0, (
-            f"Rank {rank}: weights from src={src} should carry value {src}"
-        )
+        assert (
+            cx[start:end, :].astype(np.int32) - src
+        ).sum() == 0, f"Rank {rank}: tokens from src={src} should carry value {src}"
+        assert (
+            cw[start:end, :].astype(np.int32) - src
+        ).sum() == 0, f"Rank {rank}: weights from src={src} should carry value {src}"
         start = end
 
 
@@ -315,6 +315,72 @@ def _worker_dispatch_fp8_matches_bf16(rank, world_size):
     assert gw_diff < 1e-3, f"Rank {rank}: fp8 grad_topk_weights diff={gw_diff}"
 
 
+def _worker_recv_padding_rows_zero(rank, world_size):
+    """Receive-buffer rows past the received tokens are zero (dispatch, and the cached dispatch of combine's
+    backward), not uninitialized memory: XLA may read every element of a buffer. The allocator is first filled
+    with NaN, so stale bytes would show."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    _init_per_process()
+    _setup_deepep_for_worker()
+    from primus_turbo.jax.lax.moe import moe_combine, moe_dispatch
+
+    x, topk_idx, topk_weights, num_experts = _generate(rank, world_size)
+    for _ in range(2):
+        junk = jnp.full((256 * 2**20,), jnp.nan, jnp.bfloat16).block_until_ready()
+        del junk
+        recv_x, _, recv_w, handle = moe_dispatch(x, topk_idx, topk_weights, num_experts)
+        n = int(np.array(handle[0])[world_size - 1, rank])
+        assert n < recv_x.shape[0], f"Rank {rank}: no padding rows to check"
+        assert (np.array(recv_x)[n:].view(np.uint16) == 0).all(), f"Rank {rank}: recv_x padding rows not zero"
+        assert (np.array(recv_w)[n:] == 0).all(), f"Rank {rank}: recv_topk_weights padding rows not zero"
+
+        _, vjp_fn = jax.vjp(lambda y: moe_combine(y, handle), recv_x)
+        junk = jnp.full((256 * 2**20,), jnp.nan, jnp.bfloat16).block_until_ready()
+        del junk
+        (g,) = vjp_fn(jnp.ones((x.shape[0], x.shape[1]), x.dtype))
+        g = np.array(g)
+        assert (g[n:].view(np.uint16) == 0).all(), f"Rank {rank}: cached-dispatch padding rows not zero"
+        assert np.isfinite(g[:n].astype(np.float32)).all(), f"Rank {rank}: cached-dispatch rows not finite"
+
+
+def _worker_dispatch_num_worst_tokens(rank, world_size):
+    """``num_worst_tokens`` smaller than ``num_tokens * ep_size``: same received tokens, zero padding rows, and the
+    combine round trip (forward and backward) still works."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    _init_per_process()
+    _setup_deepep_for_worker()
+    from primus_turbo.jax.lax.moe import moe_combine, moe_dispatch
+
+    x, topk_idx, topk_weights, num_experts = _generate(rank, world_size)
+    x = x + jax.random.normal(jax.random.PRNGKey(7 + rank), x.shape, jnp.float32).astype(x.dtype)
+    full_x, _, full_w, handle = moe_dispatch(x, topk_idx, topk_weights, num_experts)
+    counts = np.array(handle[0])[world_size - 1]  # tokens received by every rank
+    cap = int(counts.max()) + 1
+    assert cap < _NUM_TOKENS * world_size, "routing too dense for a smaller buffer"
+    recv_x, _, recv_w, handle_c = moe_dispatch(x, topk_idx, topk_weights, num_experts, num_worst_tokens=cap)
+    n = int(counts[rank])
+    assert recv_x.shape[0] == cap
+    assert (np.array(recv_x)[:n] == np.array(full_x)[:n]).all(), f"Rank {rank}: received tokens differ"
+    assert (np.array(recv_w)[:n] == np.array(full_w)[:n]).all(), f"Rank {rank}: received weights differ"
+    assert (np.array(recv_x)[n:].view(np.uint16) == 0).all(), f"Rank {rank}: padding rows not zero"
+
+    def roundtrip(x):
+        rx, _, _, h = moe_dispatch(x, topk_idx, topk_weights, num_experts, num_worst_tokens=cap)
+        scale = jnp.expand_dims(h[4].sum(axis=1), axis=1)
+        return (moe_combine(rx, h).astype(jnp.float32) / scale).astype(x.dtype)
+
+    out, vjp_fn = jax.vjp(roundtrip, x)
+    (g,) = vjp_fn(out)
+    assert _calc_diff(out, x) < 5e-6, f"Rank {rank}: forward diff={_calc_diff(out, x)}"
+    assert _calc_diff(g, x) < 5e-6, f"Rank {rank}: backward diff={_calc_diff(g, x)}"
+
+
 def _worker_eval_shape_after_setup(rank, world_size):
     """Verify ``jax.eval_shape`` traces dispatch/combine without crashing.
 
@@ -345,9 +411,9 @@ def _worker_eval_shape_after_setup(rank, world_size):
     weights_shape = jax_mod.ShapeDtypeStruct((_NUM_TOKENS, _NUM_TOPK), jnp.float32)
 
     out_shape = jax_mod.eval_shape(model_fn, x_shape, idx_shape, weights_shape)
-    assert out_shape.shape[1] == _HIDDEN, (
-        f"Rank {rank}: expected hidden dim {_HIDDEN}, got {out_shape.shape[1]}"
-    )
+    assert (
+        out_shape.shape[1] == _HIDDEN
+    ), f"Rank {rank}: expected hidden dim {_HIDDEN}, got {out_shape.shape[1]}"
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +453,18 @@ class TestPerProcessDispatchCombine(JaxMultiProcessTestCase):
         """``moe_dispatch_fp8``: FP8 forward close to BF16, gradients equal to the BF16 dispatch."""
         self._skip_if_insufficient_gpus()
         self.run_multiprocess(_worker_dispatch_fp8_matches_bf16)
+
+    @pytest.mark.multigpu
+    def test_recv_padding_rows_zero(self):
+        """Rows past the received tokens of the dispatch / cached-dispatch outputs are zero."""
+        self._skip_if_insufficient_gpus()
+        self.run_multiprocess(_worker_recv_padding_rows_zero)
+
+    @pytest.mark.multigpu
+    def test_dispatch_num_worst_tokens(self):
+        """A receive buffer smaller than ``num_tokens * ep_size`` (``num_worst_tokens``)."""
+        self._skip_if_insufficient_gpus()
+        self.run_multiprocess(_worker_dispatch_num_worst_tokens)
 
     @pytest.mark.multigpu
     def test_eval_shape_after_setup(self):
