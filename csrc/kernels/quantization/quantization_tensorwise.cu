@@ -415,6 +415,184 @@ void tensorwise_scale_from_partials_impl(const float *partials, const int32_t co
                                         AMAX_SCALE_EPS);
 }
 
+// Row-bounded tensorwise quant: x [M, K] whose rows >= n = clamp(sum(group_lens), 0, M) are
+// padding (MoE grouped-GEMM buffers). The valid rows are the contiguous prefix of n * K
+// elements, so only that prefix is read (the padding may hold anything, NaN included) and y
+// rows >= n are written as zeros. n is computed on device, no host sync. Equals
+//   xm = where(row < n, x, 0); amax = max(|xm|); scale = q_max / max(amax, eps)
+//   y = convert(xm * scale) (RNE), scale_inv = 1 / scale
+// bit for bit. The amax is accumulated as the f32 bit pattern of |x|: for non-negative floats an
+// unsigned max is an exact max, and a NaN pattern exceeds +inf's, so a NaN in the valid rows
+// reaches the scale (and every valid element; padding rows stay zero, where the masked XLA form
+// would give 0 * NaN) as with XLA's NaN-propagating max. No clamp
+// before the convert: |x * scale| <= q_max up to two f32 roundings, which round back to q_max.
+constexpr int32_t ROWS_PROLOGUE_BLOCK_SIZE = 256;
+constexpr int32_t ROWS_AMAX_BLOCK_SIZE     = 1024;
+constexpr int32_t ROWS_AMAX_UNROLL         = 2; // 16-byte loads in flight per thread
+constexpr int32_t ROWS_AMAX_MAX_BLOCKS     = 2048;
+constexpr int32_t ROWS_QUANT_BLOCK_SIZE    = 512;
+
+struct TensorwiseRowsWorkspace {
+    int64_t  valid_elems; // n * K
+    uint32_t amax_bits;   // f32 bit pattern of max |x| over the valid rows
+    uint32_t reserved;
+};
+static_assert(sizeof(TensorwiseRowsWorkspace) == 16, "workspace layout");
+
+int64_t quantize_tensorwise_rows_workspace_bytes() {
+    return static_cast<int64_t>(sizeof(TensorwiseRowsWorkspace));
+}
+
+// One block: n from group_lens (int64 sum, clamped to [0, M]) and the amax slot cleared.
+template <int BLOCK>
+__launch_bounds__(BLOCK) __global__
+    void tensorwise_rows_prologue_kernel(const int32_t *__restrict__ group_lens,
+                                         const int64_t num_groups, const int64_t M,
+                                         const int64_t K, TensorwiseRowsWorkspace *ws) {
+    __shared__ unsigned long long s_total;
+    if (threadIdx.x == 0) {
+        s_total = 0ull;
+    }
+    __syncthreads();
+    int64_t acc = 0;
+    for (int64_t g = threadIdx.x; g < num_groups; g += BLOCK) {
+        acc += static_cast<int64_t>(group_lens[g]);
+    }
+    // Two's complement: the unsigned sum wraps back to the signed one.
+    atomicAdd(&s_total, static_cast<unsigned long long>(acc));
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int64_t total = static_cast<int64_t>(s_total);
+        const int64_t n     = total < 0 ? 0 : (total > M ? M : total);
+        ws->valid_elems     = n * K;
+        ws->amax_bits       = 0u;
+    }
+}
+
+// Pass 1: abs-max over the valid prefix (16-byte chunks; valid_elems is a multiple of a chunk
+// since K % 8 == 0), one atomicMax per block on the f32 bit pattern.
+template <int BLOCK, int UNROLL, typename FType>
+__launch_bounds__(BLOCK) __global__
+    void tensorwise_rows_amax_kernel(const FType *__restrict__ x,
+                                     TensorwiseRowsWorkspace *__restrict__ ws) {
+    static_assert(sizeof(FType) == 2, "16-bit input only");
+    constexpr int VEC    = 16 / sizeof(FType);
+    const int64_t nvec   = ws->valid_elems / VEC;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * BLOCK;
+    const auto   *xv     = reinterpret_cast<const quant_u32x4 *>(x);
+    // Two sign-cleared 16-bit patterns: monotone in |x| for bf16 / fp16, NaN above inf.
+    uint32_t pacc = 0u;
+
+    for (int64_t base = static_cast<int64_t>(blockIdx.x) * BLOCK * UNROLL + threadIdx.x;
+         base < nvec; base += stride * UNROLL) {
+#pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int64_t idx = base + static_cast<int64_t>(u) * BLOCK;
+            if (idx < nvec) {
+                const quant_u32x4 v = __builtin_nontemporal_load(xv + idx);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    pacc = quant_pk_max_u16(pacc, v[i] & 0x7fff7fffu);
+                }
+            }
+        }
+    }
+    const uint32_t lo =
+        __float_as_uint(quant_amax_of_pattern<FType>(static_cast<uint16_t>(pacc))) & 0x7fffffffu;
+    const uint32_t hi =
+        __float_as_uint(quant_amax_of_pattern<FType>(static_cast<uint16_t>(pacc >> 16))) &
+        0x7fffffffu;
+    const uint32_t ret = BlockReduce<MaxOp, uint32_t>(lo > hi ? lo : hi);
+    if (threadIdx.x == 0 && ret != 0u) {
+        atomicMax(&ws->amax_bits, ret);
+    }
+}
+
+// Pass 2: one PACK-element pack per thread. Packs inside the valid prefix are quantized, the
+// rest written as zeros (valid_elems is a multiple of PACK since K % PACK == 0).
+template <int BLOCK, int PACK, typename FType, typename QType>
+__launch_bounds__(BLOCK) __global__
+    void quantize_tensorwise_rows_kernel(const FType *__restrict__ x, QType *__restrict__ y,
+                                         float *__restrict__ scale_inv,
+                                         const TensorwiseRowsWorkspace *__restrict__ ws,
+                                         const float q_max, const int64_t npack) {
+    static_assert(PACK % 4 == 0 && (PACK * sizeof(FType)) % 16 == 0, "pack");
+    constexpr int CHUNK = 16 / sizeof(FType);
+    const float   amax  = __uint_as_float(ws->amax_bits);
+    // fmaxf would drop a NaN amax; XLA's max keeps it.
+    const float   scale = (amax != amax) ? amax : q_max / fmaxf(amax, AMAX_SCALE_EPS);
+    const int64_t tid   = static_cast<int64_t>(blockIdx.x) * BLOCK + threadIdx.x;
+    if (tid == 0) {
+        scale_inv[0] = 1.0f / scale;
+    }
+    if (tid >= npack) {
+        return;
+    }
+    QType *yp = y + tid * PACK;
+    if (tid >= ws->valid_elems / PACK) {
+        store_zero_pack<PACK, QType>(yp);
+        return;
+    }
+    FType ld[PACK];
+#pragma unroll
+    for (int c = 0; c < PACK; c += CHUNK) {
+        load_data_nt<FType, CHUNK>(x + tid * PACK + c, ld + c);
+    }
+    uint32_t w[PACK / 4];
+#pragma unroll
+    for (int i = 0; i < PACK / 4; ++i) {
+        const uint32_t lo = quant_cvt_pk<QType, false>(static_cast<float>(ld[4 * i + 0]) * scale,
+                                                       static_cast<float>(ld[4 * i + 1]) * scale,
+                                                       0u);
+        w[i] = quant_cvt_pk<QType, true>(static_cast<float>(ld[4 * i + 2]) * scale,
+                                         static_cast<float>(ld[4 * i + 3]) * scale, lo);
+    }
+    store_words<PACK / 4>(reinterpret_cast<uint32_t *>(yp), w);
+}
+
+template <int PACK, typename FType, typename QType>
+static void launch_quantize_tensorwise_rows(const FType *x, QType *y, float *scale_inv,
+                                            const TensorwiseRowsWorkspace *ws, const float q_max,
+                                            const int64_t n, hipStream_t stream) {
+    const int64_t npack = n / PACK;
+    const int64_t grid  = std::max<int64_t>(1, DIVUP<int64_t>(npack, ROWS_QUANT_BLOCK_SIZE));
+    quantize_tensorwise_rows_kernel<ROWS_QUANT_BLOCK_SIZE, PACK, FType, QType>
+        <<<static_cast<uint32_t>(grid), ROWS_QUANT_BLOCK_SIZE, 0, stream>>>(x, y, scale_inv, ws,
+                                                                            q_max, npack);
+}
+
+template <typename FType, typename QType>
+void quantize_tensorwise_rows_impl(const FType *x, const int32_t *group_lens,
+                                   const int64_t num_groups, const int64_t M, const int64_t K,
+                                   const float q_max, QType *y, float *scale_inv, void *workspace,
+                                   hipStream_t stream) {
+    static_assert(sizeof(FType) == 2 && sizeof(QType) == 1, "bf16/fp16 -> fp8 only");
+    PRIMUS_TURBO_CHECK(M >= 0 && K >= 0 && K % 8 == 0, "K must be a multiple of 8");
+    PRIMUS_TURBO_CHECK(reinterpret_cast<uintptr_t>(x) % 16 == 0 &&
+                           reinterpret_cast<uintptr_t>(y) % 16 == 0 &&
+                           reinterpret_cast<uintptr_t>(workspace) % 8 == 0,
+                       "x / y must be 16-byte aligned, workspace 8-byte aligned");
+    auto *ws = reinterpret_cast<TensorwiseRowsWorkspace *>(workspace);
+
+    tensorwise_rows_prologue_kernel<ROWS_PROLOGUE_BLOCK_SIZE>
+        <<<1, ROWS_PROLOGUE_BLOCK_SIZE, 0, stream>>>(group_lens, num_groups, M, K, ws);
+
+    constexpr int32_t VEC  = 16 / sizeof(FType);
+    constexpr int32_t TILE = ROWS_AMAX_BLOCK_SIZE * ROWS_AMAX_UNROLL;
+    const int64_t     n    = M * K;
+    // Sized for the whole buffer: blocks past the valid prefix exit at once.
+    const int64_t grid = std::min<int64_t>(ROWS_AMAX_MAX_BLOCKS,
+                                           std::max<int64_t>(1, DIVUP<int64_t>(n / VEC, TILE)));
+    tensorwise_rows_amax_kernel<ROWS_AMAX_BLOCK_SIZE, ROWS_AMAX_UNROLL, FType>
+        <<<static_cast<uint32_t>(grid), ROWS_AMAX_BLOCK_SIZE, 0, stream>>>(x, ws);
+
+    if (K % 16 == 0) {
+        launch_quantize_tensorwise_rows<16, FType, QType>(x, y, scale_inv, ws, q_max, n, stream);
+    } else {
+        launch_quantize_tensorwise_rows<8, FType, QType>(x, y, scale_inv, ws, q_max, n, stream);
+    }
+}
+
 // Tensorwise quantize + K-pad
 constexpr int32_t PAD_ROW_BLOCK_SIZE = 256;
 constexpr int64_t PAD_MAX_BLOCKS     = 1 << 20;
@@ -809,5 +987,18 @@ DECL_QUANT_AND_DEQUANT_TENSORWISE_INSTANCE(dtype::float32, dtype::float8_e4m3)
 DECL_QUANT_AND_DEQUANT_TENSORWISE_INSTANCE(dtype::float32, dtype::float8_e5m2)
 
 #undef DECL_QUANT_AND_DEQUANT_TENSORWISE_INSTANCE
+
+#define DECL_QUANT_TENSORWISE_ROWS_INSTANCE(FType, QType)                                          \
+    template void quantize_tensorwise_rows_impl<FType, QType>(                                     \
+        const FType *x, const int32_t *group_lens, const int64_t num_groups, const int64_t M,      \
+        const int64_t K, const float q_max, QType *y, float *scale_inv, void *workspace,           \
+        hipStream_t stream);
+
+DECL_QUANT_TENSORWISE_ROWS_INSTANCE(dtype::float16, dtype::float8_e4m3)
+DECL_QUANT_TENSORWISE_ROWS_INSTANCE(dtype::float16, dtype::float8_e5m2)
+DECL_QUANT_TENSORWISE_ROWS_INSTANCE(dtype::bfloat16, dtype::float8_e4m3)
+DECL_QUANT_TENSORWISE_ROWS_INSTANCE(dtype::bfloat16, dtype::float8_e5m2)
+
+#undef DECL_QUANT_TENSORWISE_ROWS_INSTANCE
 
 } // namespace primus_turbo

@@ -163,6 +163,75 @@ ffi::Error QuantizeFP8TensorwiseFFI(hipStream_t stream, ffi::AnyBuffer input,
     return ffi::Error::Success();
 }
 
+// Row-bounded tensorwise Quantize FP8 FFI: input [M, K] bf16/fp16 whose rows >= sum(group_lens)
+// are padding (never read; output rows written as zeros). workspace: >= 16 bytes, internal.
+ffi::Error QuantizeFP8TensorwiseRowsFFI(hipStream_t stream, ffi::AnyBuffer input,
+                                        ffi::Buffer<ffi::DataType::S32>              group_lens,
+                                        ffi::Result<ffi::AnyBuffer>                  output,
+                                        ffi::Result<ffi::Buffer<ffi::DataType::F32>> scale_inv_out,
+                                        ffi::Result<ffi::AnyBuffer>                  workspace) {
+    const auto in_dims     = input.dimensions();
+    const auto input_dtype = input.element_type();
+    if (in_dims.size() != 2 ||
+        (input_dtype != ffi::DataType::BF16 && input_dtype != ffi::DataType::F16))
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "quantize_fp8_tensorwise_rows: input must be bf16/fp16 [M, K]");
+    const int64_t M = in_dims[0], K = in_dims[1];
+    if (K % 8 != 0)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "quantize_fp8_tensorwise_rows: K must be a multiple of 8");
+    const auto out_dims     = output->dimensions();
+    const auto output_dtype = output->element_type();
+    const bool is_fp8 = output_dtype == ffi::F8E4M3FN || output_dtype == ffi::F8E4M3FNUZ ||
+                        output_dtype == ffi::F8E5M2 || output_dtype == ffi::F8E5M2FNUZ;
+    if (out_dims.size() != 2 || out_dims[0] != M || out_dims[1] != K || !is_fp8)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "quantize_fp8_tensorwise_rows: output must be fp8 [M, K]");
+    if (group_lens.dimensions().size() != 1)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "quantize_fp8_tensorwise_rows: group_lens must be 1D int32");
+    if (scale_inv_out->element_count() != 1)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "quantize_fp8_tensorwise_rows: scale_inv must be [1]");
+    const int64_t ws_bytes = static_cast<int64_t>(workspace->element_count()) *
+                             static_cast<int64_t>(ffi::ByteWidth(workspace->element_type()));
+    if (ws_bytes < quantize_tensorwise_rows_workspace_bytes())
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "quantize_fp8_tensorwise_rows: workspace too small");
+
+    if (reinterpret_cast<uintptr_t>(input.untyped_data()) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(output->untyped_data()) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(workspace->untyped_data()) % 8 != 0)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "quantize_fp8_tensorwise_rows: input / output must be 16-byte aligned");
+
+    const int64_t num_groups = static_cast<int64_t>(group_lens.element_count());
+    const float   fp8_max    = get_float8_max(output_dtype);
+    void         *ws_ptr     = workspace->untyped_data();
+    float        *scale_inv  = scale_inv_out->typed_data();
+
+    if (input_dtype == ffi::DataType::BF16) {
+        FFI_TYPE_SWITCH_FP8(output_dtype, QType, {
+            quantize_tensorwise_rows_impl<bfloat16, QType>(
+                reinterpret_cast<const bfloat16 *>(input.untyped_data()), group_lens.typed_data(),
+                num_groups, M, K, fp8_max, reinterpret_cast<QType *>(output->untyped_data()),
+                scale_inv, ws_ptr, stream);
+        });
+    } else {
+        FFI_TYPE_SWITCH_FP8(output_dtype, QType, {
+            quantize_tensorwise_rows_impl<float16, QType>(
+                reinterpret_cast<const float16 *>(input.untyped_data()), group_lens.typed_data(),
+                num_groups, M, K, fp8_max, reinterpret_cast<QType *>(output->untyped_data()),
+                scale_inv, ws_ptr, stream);
+        });
+    }
+    return ffi::Error::Success();
+}
+
+int64_t GetQuantizeFP8TensorwiseRowsWorkspaceSize() {
+    return quantize_tensorwise_rows_workspace_bytes();
+}
+
 // Tensorwise Dequantize FP8 FFI
 ffi::Error DequantizeFP8TensorwiseFFI(hipStream_t stream, ffi::AnyBuffer input,
                                       ffi::Buffer<ffi::DataType::F32> scale_inv,
@@ -303,6 +372,16 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(QuantizeFP8TensorwiseHandler, QuantizeFP8Tensorwis
                                   .Ctx<ffi::PlatformStream<hipStream_t>>() // stream
                                   .Arg<ffi::AnyBuffer>()                   // input (F32/F16/BF16)
                                   .Arg<ffi::Buffer<ffi::DataType::F32>>()  // scale_opt
+                                  .Ret<ffi::AnyBuffer>()                   // output (fp8)
+                                  .Ret<ffi::Buffer<ffi::DataType::F32>>()  // scale_inv
+                                  .Ret<ffi::AnyBuffer>()                   // workspace
+);
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(QuantizeFP8TensorwiseRowsHandler, QuantizeFP8TensorwiseRowsFFI,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<hipStream_t>>() // stream
+                                  .Arg<ffi::AnyBuffer>()                   // input (F16/BF16)
+                                  .Arg<ffi::Buffer<ffi::DataType::S32>>()  // group_lens
                                   .Ret<ffi::AnyBuffer>()                   // output (fp8)
                                   .Ret<ffi::Buffer<ffi::DataType::F32>>()  // scale_inv
                                   .Ret<ffi::AnyBuffer>()                   // workspace

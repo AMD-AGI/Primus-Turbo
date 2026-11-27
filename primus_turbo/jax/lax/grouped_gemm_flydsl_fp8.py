@@ -255,36 +255,60 @@ def grouped_gemm_fp8_flydsl(a, b, group_lens):
     return F.grouped_gemm_flydsl(a, b, group_lens)
 
 
-@jax.custom_vjp
-def _gg8(a, b, group_lens):
-    return _fwd(a, b, group_lens)[0]
-
-
 # PRIMUS_FP8_BWD: all (default: dA and dW in fp8) | dgrad (dA fp8, dW bf16) | bf16 (backward in bf16, only the forward in fp8)
 _BWD = envs.PRIMUS_FP8_BWD
+# PRIMUS_FP8_ROW_QUANT: quantize a (fwd) and dy (bwd) with the HIP kernel that reads only rows < sum(group_lens)
+# (default), or with the masked XLA path below over the whole buffer; bit-identical results.
+_ROW_QUANT = envs.PRIMUS_FP8_ROW_QUANT
 
 
-def _fwd(a, b, group_lens):
-    rows = jax.lax.broadcasted_iota(jnp.int32, (a.shape[0], 1), 0)
-    a = jnp.where(rows < jnp.sum(group_lens.astype(jnp.int32)), a, jnp.zeros_like(a))
-    aq, sa = quantize(a)
-    bq, sb = quantize(b)
-    res = (aq, sa, bq, sb, group_lens) if _BWD == "all" else (aq, sa, bq, sb, group_lens, a, b)
-    return f8_nn(aq, bq, sa, sb, group_lens), res
+def _mask_rows(x, group_lens):
+    rows = jax.lax.broadcasted_iota(jnp.int32, (x.shape[0], 1), 0)
+    return jnp.where(rows < jnp.sum(group_lens.astype(jnp.int32)), x, jnp.zeros_like(x))
 
 
-def _bwd(res, dy):
-    aq, sa, bq, sb, group_lens = res[:5]
-    rows = jax.lax.broadcasted_iota(jnp.int32, (dy.shape[0], 1), 0)
-    dy = jnp.where(rows < jnp.sum(group_lens.astype(jnp.int32)), dy, jnp.zeros_like(dy))
-    if _BWD == "all":
-        dyq, sdy = quantize(dy)
-        return f8_nt(dyq, bq, sdy, sb, group_lens), f8_wgrad(aq, dyq, sa, sdy, group_lens), None
-    a, b = res[5], res[6]
-    if _BWD == "dgrad":
-        dyq, sdy = quantize(dy)
-        return f8_nt(dyq, bq, sdy, sb, group_lens), F.gg_wgrad(a, dy, group_lens), None
-    return F.gg_nt(dy, b, group_lens, zero_pad=True), F.gg_wgrad(a, dy, group_lens), None
+def _quantize_rows(x, group_lens, row_quant):
+    """quantize(_mask_rows(x, group_lens)); with row_quant the rows past sum(group_lens) are not read."""
+    if row_quant:
+        from primus_turbo.jax.lax.quantization import quantize_fp8_tensorwise_rows
+
+        return quantize_fp8_tensorwise_rows(x, group_lens, FP8)
+    return quantize(_mask_rows(x, group_lens))
 
 
-_gg8.defvjp(_fwd, _bwd)
+@functools.lru_cache(maxsize=None)
+def _make_gg8(bwd, row_quant):
+    """The differentiable fp8 grouped GEMM for one PRIMUS_FP8_BWD / PRIMUS_FP8_ROW_QUANT setting."""
+
+    @jax.custom_vjp
+    def gg8(a, b, group_lens):
+        return fwd(a, b, group_lens)[0]
+
+    def fwd(a, b, group_lens):
+        aq, sa = _quantize_rows(a, group_lens, row_quant)
+        bq, sb = quantize(b)
+        if bwd == "all":
+            res = (aq, sa, bq, sb, group_lens)
+        else:  # the bf16 wgrad / dgrad read a: keep it masked
+            res = (aq, sa, bq, sb, group_lens, _mask_rows(a, group_lens), b)
+        return f8_nn(aq, bq, sa, sb, group_lens), res
+
+    def bwd_fn(res, dy):
+        aq, sa, bq, sb, group_lens = res[:5]
+        if bwd == "all":
+            dyq, sdy = _quantize_rows(dy, group_lens, row_quant)
+            return f8_nt(dyq, bq, sdy, sb, group_lens), f8_wgrad(aq, dyq, sa, sdy, group_lens), None
+        a, b = res[5], res[6]
+        if bwd == "dgrad":
+            dyq, sdy = _quantize_rows(dy, group_lens, row_quant)
+            dw = F.gg_wgrad(a, _mask_rows(dy, group_lens), group_lens)
+            return f8_nt(dyq, bq, sdy, sb, group_lens), dw, None
+        dy = _mask_rows(dy, group_lens)
+        return F.gg_nt(dy, b, group_lens, zero_pad=True), F.gg_wgrad(a, dy, group_lens), None
+
+    gg8.defvjp(fwd, bwd_fn)
+    return gg8
+
+
+def _gg8(a, b, group_lens):
+    return _make_gg8(_BWD, _ROW_QUANT)(a, b, group_lens)

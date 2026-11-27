@@ -66,6 +66,7 @@ pybind11::dict Registrations() {
     REGISTER_FFI_HANDLER(dict, quantize_fp8_tensorwise, QuantizeFP8TensorwiseHandler);
     REGISTER_FFI_HANDLER(dict, dequantize_fp8_tensorwise, DequantizeFP8TensorwiseHandler);
     REGISTER_FFI_HANDLER(dict, quantize_fp8_rowwise, QuantizeFP8RowwiseHandler);
+    REGISTER_FFI_HANDLER(dict, quantize_fp8_tensorwise_rows, QuantizeFP8TensorwiseRowsHandler);
 
     return dict;
 }
@@ -124,6 +125,8 @@ PYBIND11_MODULE(_C, m) {
 
     m.def("get_quantize_fp8_tensorwise_workspace_size", &GetQuantizeFP8TensorwiseWorkspaceSize);
     m.def("get_quantize_fp8_rowwise_workspace_size", &GetQuantizeFP8RowwiseWorkspaceSize);
+    m.def("get_quantize_fp8_tensorwise_rows_workspace_size",
+          &GetQuantizeFP8TensorwiseRowsWorkspaceSize);
 
     m.def("get_device_compute_capability", [](int32_t device_id) -> std::pair<int, int> {
         hipDeviceProp_t prop;
