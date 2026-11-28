@@ -29,7 +29,10 @@ box, so everything it would normally get right for its own code has to be stated
 * **wait states**: LLVM's hazard recognizer does not look inside the block, so the block pads its own head
   and tail (``pad_before`` / ``pad_after``: an ``int`` or ``"auto"`` = what :func:`required_pads` computes
   for a worst-case producer / consumer outside the block), and :func:`hazards` lists the wait-state
-  violations inside it (MFMA result -> VALU / memory read, VALU -> MFMA operand, VALU SGPR -> VMEM, ...);
+  violations inside it, for the rules of LLVM's gfx950 hazard recognizer that :class:`WaitStates` lists with
+  their LLVM functions and counts (MFMA result -> VALU / memory read / MFMA operand, VALU -> MFMA operand,
+  VALU SGPR -> VMEM, SALU write of M0 -> LDS-DMA, DPP, permlane, readlane, wide-store data) and the ones it
+  does not model;
 * **placement** (:func:`place`): put a label at a fixed byte offset of a 256-byte line (loop placement can
   matter by >10%);
 * **cache keys**: :class:`AsmBlock` is a ``NamedTuple`` of ``str`` (text, constraints, result type, key), so a
@@ -60,6 +63,7 @@ __all__ = [
     "emit",
     "extract",
     "hazards",
+    "hazards_by_rule",
     "nops",
     "operand_block",
     "place",
@@ -92,6 +96,16 @@ _MODIFIERS = (
     "sc0",
     "sc1",
     "quad_perm",
+    "row_mirror",
+    "row_half_mirror",
+    "row_share",
+    "row_xmask",
+    "row_bcast",
+    "wave_shl",
+    "wave_shr",
+    "wave_rol",
+    "wave_ror",
+    "dpp8",
     "row_mask",
     "bank_mask",
     "row_shl",
@@ -177,6 +191,13 @@ _SCC_R = re.compile(r"^s_(cselect|cbranch_scc|addc|subb|cmov)")
 _TRANS = re.compile(r"^v_(exp|log|rcp|rsq|sqrt|sin|cos)_")
 
 
+def _is_lds_dma(mn: str, line: str) -> bool:
+    """A load whose destination is LDS (LLVM's ``isLDSDMA``): ``buffer_load_* ... lds`` and ``global_load_lds_*``."""
+    return mn.startswith(("buffer_load", "global_load", "flat_load")) and (
+        re.search(r"\slds\b", line) is not None or "_lds_" in mn
+    )
+
+
 def reads_writes(line: str):
     """(registers read, registers written) of one instruction line (see :func:`regs_in` for the register
     form). Implicit special registers are included (SCC of SALU arithmetic and compares, VCC of VOPC / carry
@@ -189,7 +210,7 @@ def reads_writes(line: str):
     if mn.startswith("v_cmp_") and not mn.endswith("_e64"):  # VOPC: VCC (explicit or not)
         src = ops[1:] if ops and ops[0] in ("vcc", "vcc_lo") else ops
         return regs_in(" ".join(src)), [("x", "vcc")]
-    lds_dma = mn.startswith("buffer_load") and re.search(r"\slds\b", line) is not None
+    lds_dma = _is_lds_dma(mn, line)
     if mn.startswith(_NO_DST) or lds_dma:
         r = regs_in(" ".join(ops))
         if lds_dma:
@@ -231,7 +252,7 @@ def _writes_memory(line: str) -> bool:
         return True
     if "atomic" in mn or mn.startswith("ds_add"):
         return True
-    return mn.startswith("buffer_load") and re.search(r"\slds\b", line) is not None
+    return _is_lds_dma(mn, line)
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -241,20 +262,77 @@ def _writes_memory(line: str) -> bool:
 
 @dataclass(frozen=True)
 class WaitStates:
-    """Software wait-state rules for code LLVM cannot see, after LLVM's ``GCNHazardRecognizer`` for gfx940 /
-    gfx950 (``checkMAIVALUHazards``): XDL (MFMA) result -> VALU / VMEM / LDS / accvgpr read or another MFMA's
-    SrcA / B: ``passes + xdl_read`` (+ 1 on gfx950 unless 2 passes); VALU write -> MFMA operand:
-    ``valu_mfma``; VALU SGPR write (``v_readfirstlane``, ``v_cmp_e64``) -> VMEM reading that SGPR:
-    ``valu_sgpr_vmem``; VALU transcendental -> VALU read: ``trans``. Passes per MFMA from ``passes`` (first
-    matching substring). These are LLVM's rules for the instruction pairs they cover (the f8f6f4 MFMA pass counts
-    were measured against LLVM's output, see ``mfma_passes``; the bf16 / f16 entries follow the FLOP rates and
-    were not re-measured), and a pair they do not cover is not checked."""
+    """Software wait-state rules for code LLVM cannot see, as LLVM's ``GCNHazardRecognizer`` has them for gfx950
+    (the GFX9 generation, ``FeatureGFX940Insts`` + ``FeatureGFX950Insts``). Sources: ``GCNHazardRecognizer.cpp``,
+    ``GCNSubtarget.h``, ``SISchedule.td`` of ROCm/llvm-project at bdc35841c97f (the compiler of the ``rocm/primus:v26.9``
+    image, AMD clang 24.0.0git; the numbers are the same in llvm-project ``main`` of 2026-11-25). Wait states are
+    counted like LLVM does: ``s_nop k`` = k + 1, any other instruction = 1, labels and directives 0.
+
+    Modeled (the field is the count; the LLVM function and its condition in brackets):
+
+    * ``xdl`` / ``xdl_read`` [``checkMAIVALUHazards``, ``GFX940_XDL_N_PassWriteVgprVALUMemExpReadWaitStates``;
+      ``checkMAIHazards90A``, ``GFX940_XDL_N_PassWritesVGPROverlappedSrcABWaitStates``]: XDL (MFMA / SMFMAC) result
+      -> read by a VALU, VMEM, DS or accvgpr read, or as SrcA / SrcB of another MFMA: ``passes + 3 + (gfx950 and
+      passes != 2)``. Result -> SrcC of another MFMA that overlaps but is not the same tuple
+      [``GFX940_XDL_N_PassWritesVGPROverlappedXDLOrSMFMASrcCWaitStates``]: ``passes + 1 + gfx950``; the same tuple:
+      0 (2 for a 2-pass MFMA, ``GFX940_SMFMA4x4WritesVGPRFullSrcCWaitStates``).
+    * ``valu_mfma`` = 2 [``checkMAIHazards90A``, ``LegacyVALUNotDotWritesVGPRWaitStates``]: VALU write of a VGPR -> MFMA operand;
+      ``mfma_exec`` = 4 [``VALUWritesExecWaitStates``]: VALU write of EXEC (``v_cmpx``) -> MFMA.
+    * ``valu_sgpr_vmem`` = 5 [``checkVMEMHazards``, ``VmemSgprWaitStates``; ``hasVMEMReadSGPRVALUDefHazard``]: VALU write
+      of an SGPR (``v_readfirstlane``, ``v_cmp_e64``) -> VMEM that reads that SGPR.
+    * ``trans`` = 1 [``checkVALUHazards``, ``TransDefWaitstates``; ``hasTransForwardingHazard``]: transcendental VALU
+      -> a non-transcendental VALU that reads the result.
+    * ``salu_m0_read`` = 1 [``checkReadM0Hazards``, ``ReadM0WaitStates``; ``hasReadM0LdsDmaHazard`` and
+      ``hasReadM0SendMsgHazard`` / ``hasReadM0MovRelInterpHazard`` / ``hasReadM0LdsDirectHazard`` are all true for the
+      GFX9 generation]: a SALU write of M0 -> an LDS-DMA load (``buffer_load ... lds``, ``global_load_lds_*``), also
+      ``s_sendmsg`` / ``s_ttracedata`` / GDS, ``s_movrel*``, ``v_interp*``, ``ds_*_addtid_b32``, ``lds_direct``.
+    * ``permlane_vgpr`` = 2, ``permlane_exec`` = 4 [``checkPermlaneHazards``, ``VALUWritesVDstWaitStates``,
+      ``VCmpXWritesExecWaitStates``; ``hasGFX950Insts``]: VALU write of a VGPR operand (or ``v_cmpx`` write of EXEC) ->
+      ``v_permlane16_swap_b32`` / ``v_permlane32_swap_b32`` (the whole ``isPermlane`` family).
+    * ``dpp_vgpr`` = 2, ``dpp_exec`` = 5 [``checkDPPHazards``, ``DppVgprWaitStates``, ``DppExecWaitStates``]: a write of a
+      VGPR by any instruction (VALU, load, MFMA) -> a DPP instruction that reads it; VALU write of EXEC -> DPP.
+    * ``rwlane_select`` = 4 [``checkRWLaneHazards``, ``RWLaneWaitStates``]: VALU write of the SGPR that selects the lane
+      of ``v_readlane_b32`` / ``v_writelane_b32``. ``rwlane_exec`` = 4 and ``readlane_vgpr`` = 1
+      [``checkVALUHazards``, ``VALUWriteEXECRWLane``, ``VALUWriteVGPRReadlaneRead``; ``hasVDecCoExecHazard`` =
+      ``FeatureGFX940Insts``]: VALU write of EXEC -> readlane / readfirstlane / writelane, and VALU write of the VGPR
+      -> ``v_readlane_b32`` / ``v_readfirstlane_b32``. ``valu_sgpr_valu`` = 2 [same function,
+      ``VALUWriteSGPRVALUReadWaitstates``]: VALU write of an SGPR or VCC -> a VALU that reads it.
+    * ``store_data`` = 2, ``store_data_sgpr_soffset`` = 1 [``checkVALUHazardsHelper`` ->
+      ``checkSOFFSETWindowVALUHazardsHelper``, ``createsVALUHazard``; ``hasVDecCoExecHazard``]: a VALU write of a VGPR
+      that is the data of a store of more than 64 bits (``dwordx3`` / ``dwordx4``, ``format_xyz`` / ``xyzw``) issued
+      less than that many wait states earlier: 1 for a MUBUF / MTBUF store with an SGPR ``soffset``, 2 for a MUBUF
+      store with a literal ``soffset`` and for FLAT / global / scratch stores.
+
+    Passes per MFMA from ``passes`` (first matching substring). They are LLVM's scheduling-model counts
+    (``SIDPGFX950FullSpeedModel`` in ``SISchedule.td``): 4x4 = 2; 16x16x{8,16,32,64} = 4; 16x16x4 / x1 = 8; 32x32x{8,16,32}
+    = 8; 32x32x{1,2,4} = 16; ``f8f6f4``: 16x16x128 = 4 and 32x32x64 = 8 when neither operand is 8-bit, twice that otherwise
+    (see ``mfma_passes``). Shapes not listed take the conservative 32x32 / 16x16 counts.
+
+    Not modeled (a pair these rules do not cover is not checked): MFMA -> VALU write of the same VGPR (write-after-write)
+    and VALU write of an MFMA's SrcC (write-after-read) [``checkMAIVALUHazards``]; DGEMM and dot rules; the dest-select
+    forwarding rule (1 wait state after a VALU with SDWA ``dst_sel`` or a high-half ``op_sel`` destination, FP8 / FP4
+    conversions with ``op_sel``) [``getDstSelForwardingOperand``]; the soft-clause rule under XNACK
+    [``checkSoftClauseHazards``]; MFMA padding (``-amdgpu-mfma-padding-ratio``, off by default). There is no LLVM rule for
+    a VALU write of a VGPR that a following VMEM reads as address or data (gfx9 interlocks it) or for a permlane result
+    read by a store: a ``s_nop`` placed there by hand is not checked."""
 
     xdl_read: int = 3
     gfx950: bool = True
     valu_mfma: int = 2
+    mfma_exec: int = 4
     valu_sgpr_vmem: int = 5
     trans: int = 1
+    salu_m0_read: int = 1
+    permlane_vgpr: int = 2
+    permlane_exec: int = 4
+    dpp_vgpr: int = 2
+    dpp_exec: int = 5
+    rwlane_select: int = 4
+    rwlane_exec: int = 4
+    readlane_vgpr: int = 1
+    valu_sgpr_valu: int = 2
+    store_data: int = 2
+    store_data_sgpr_soffset: int = 1
     passes: Tuple[Tuple[str, int], ...] = (
         ("32x32x16_bf16", 8),  # gfx950
         ("32x32x16_f16", 8),
@@ -265,6 +343,12 @@ class WaitStates:
             8,
         ),  # an 8-bit operand (cbsz / blgp 0, 1); fp6 / fp4 x fp6 / fp4: see mfma_passes
         ("32x32x64_f8f6f4", 16),
+        ("16x16x16", 4),  # SISchedule.td, SIDPGFX950FullSpeedModel
+        ("16x16x32", 4),
+        ("16x16x64", 4),
+        ("32x32x8", 8),
+        ("32x32x16", 8),
+        ("32x32x32", 8),
         ("32x32", 16),
         ("16x16", 8),
         ("4x4", 2),
@@ -274,10 +358,10 @@ class WaitStates:
     def mfma_passes(self, mn: str, line: Optional[str] = None) -> int:
         """Passes of an MFMA. For the ``f8f6f4`` shapes the count depends on the operand formats, which the
         instruction's ``cbsz`` (A) and ``blgp`` (B) modifiers give (0 / 1 = fp8 / bf8, 2 / 3 = fp6 / bf6, 4 = fp4):
-        when both operands are 6 or 4 bit the MFMA takes half the passes of the 8-bit case (4 instead of 8 for
-        ``16x16x128``, 8 instead of 16 for ``32x32x64``: LLVM inserts 8 / 12 wait states, not 12 / 20). With
-        ``line`` unset, the 8-bit (conservative) count is returned. A 6-bit A with an 8-bit B is counted as
-        8-bit as well (LLVM gives one wait state fewer for ``16x16x128``)."""
+        LLVM's ``PredIsF8_MFMA_SCALE`` is "either format is 8-bit" (a missing modifier is format 0); when it is not,
+        the MFMA takes half the passes of the 8-bit case (4 instead of 8 for ``16x16x128``, 8 instead of 16 for
+        ``32x32x64``: LLVM inserts 8 / 12 wait states, not 12 / 20). With ``line`` unset, the 8-bit (conservative)
+        count is returned."""
         for shape, p in self.passes:
             if shape in mn:
                 if "f8f6f4" in shape and line is not None and self._narrow_operands(line):
@@ -293,6 +377,10 @@ class WaitStates:
 
     def xdl(self, passes: int) -> int:
         return passes + self.xdl_read + int(self.gfx950 and passes != 2)
+
+    def xdl_srcc(self, passes: int) -> int:
+        """Result of an XDL MFMA -> SrcC of an XDL MFMA that overlaps it without being the same tuple."""
+        return passes + 1 + int(self.gfx950)
 
     @property
     def max_window(self) -> int:
@@ -333,9 +421,26 @@ def _is_vmem(mn):
     return mn.startswith(("buffer_", "global_", "flat_", "scratch_"))
 
 
+def _is_dpp(mn):
+    return mn.startswith("v_") and "_dpp" in mn
+
+
+def _reads_m0_hazard(mn, line):
+    """Instructions LLVM checks with ``checkReadM0Hazards`` (all GFX9): LDS-DMA, SendMsg / trace data / GDS, s_movrel,
+    VINTRP, ds_*_addtid, lds_direct."""
+    return (
+        _is_lds_dma(mn, line)
+        or mn.startswith(("s_sendmsg", "s_ttracedata", "s_movrel", "v_interp"))
+        or (mn.startswith("ds_") and ("_addtid_" in mn or re.search(r"\bgds\b", line) is not None))
+        or "lds_direct" in line
+    )
+
+
 def _consumer_reads(line, kinds=None):
-    """[(register, category)] of a line's reads: 'mfma_ab', 'mfma_c', 'valu', 'vmem_v', 'vmem_s', 'ds_v',
-    'other'."""
+    """[(register, category)] of a line's reads: 'mfma_ab', 'mfma_c', 'valu' ('valu_t' for a transcendental),
+    'vmem_v', 'vmem_s', 'ds_v', 'other', plus the categories of the rules that name a consumer: 'valu_s' (a VALU
+    reads an SGPR / VCC), 'dpp_v' / 'dpp_x', 'perm_v' / 'perm_x', 'rw_v' / 'rw_lane' / 'rw_x', 'mfma_x', 'm0'. A
+    register can appear under several categories."""
     mn, ops = _split(line)
     if mn is None:
         return []
@@ -344,44 +449,109 @@ def _consumer_reads(line, kinds=None):
         if len(ops) > 3:
             out += [(x, "mfma_c") for x in regs_in(ops[3])]
         out += [(x, "mfma_ab") for x in regs_in(" ".join(ops[4:]))]  # scale VGPRs
+        out.append((("x", "exec"), "mfma_x"))
         return out
     r, _ = reads_writes(line)
     out = []
+    dpp_src = set(regs_in(" ".join(ops[1:]))) if _is_dpp(mn) else set()
+    valu = _is_valu(mn)
     for x in r:
         if x[0] == "x":
+            if x[1] == "m0" and _reads_m0_hazard(mn, line):
+                out.append((x, "m0"))
+            elif x[1] == "vcc" and valu:
+                out.append((x, "valu_s"))
             continue
-        if _is_valu(mn):
-            out.append((x, "valu"))
+        k = _kind(x, kinds)
+        if valu:
+            out.append((x, "valu_t" if _TRANS.match(mn) else "valu"))
+            if k == "s":
+                out.append((x, "valu_s"))
+            if x in dpp_src and k in "va":
+                out.append((x, "dpp_v"))
+            if mn.startswith("v_permlane") and k in "va":
+                out.append((x, "perm_v"))
         elif _is_vmem(mn):
-            out.append((x, "vmem_s" if _kind(x, kinds) == "s" else "vmem_v"))
+            out.append((x, "vmem_s" if k == "s" else "vmem_v"))
         elif mn.startswith("ds_"):
             out.append((x, "ds_v"))
         else:
             out.append((x, "other"))
+    if valu:
+        if _is_dpp(mn):
+            out.append((("x", "exec"), "dpp_x"))
+        if mn.startswith("v_permlane"):
+            out.append((("x", "exec"), "perm_x"))
+        if mn.startswith(("v_readlane", "v_readfirstlane", "v_writelane")):
+            out.append((("x", "exec"), "rw_x"))
+        if mn.startswith(("v_readlane", "v_readfirstlane")) and len(ops) > 1:
+            out += [(x, "rw_v") for x in regs_in(ops[1]) if _kind(x, kinds) in "va"]
+        if mn.startswith(("v_readlane", "v_writelane")) and len(ops) > 2:
+            out += [(x, "rw_lane") for x in regs_in(ops[2]) if _kind(x, kinds) == "s"]
+    if _reads_m0_hazard(mn, line) and ("x", "m0") not in r:
+        out.append((("x", "m0"), "m0"))
     return out
 
 
 def _producer(line, ws: WaitStates):
-    """(kind, written regs, passes) of a line: kind 'xdl', 'valu', 'trans' or None (not a hazard source)."""
+    """(kind, written regs, passes) of a line: kind 'xdl', 'valu', 'trans', 'salu_m0' (a SALU write of M0) or
+    'other' (any other instruction that writes a register: loads, ...; a source only for the DPP rule), else None.
+    The written registers include M0 / EXEC / VCC where they are hazard sources."""
     mn, _ = _split(line)
     if mn is None:
         return None, [], 0
     _, w = reads_writes(line)
+    wx = [x for x in w if x[0] == "x" and x[1] in ("m0", "exec", "vcc")]
     w = [x for x in w if x[0] != "x"]
     if _is_xdl(mn):
         return "xdl", w, ws.mfma_passes(mn, line)
     if _is_valu(mn):
-        return ("trans" if _TRANS.match(mn) else "valu"), w, 0
-    return None, w, 0
+        return ("trans" if _TRANS.match(mn) else "valu"), w + wx, 0
+    if mn.startswith("s_") and ("x", "m0") in wx:
+        return "salu_m0", [("x", "m0")], 0
+    return ("other" if w else None), w, 0
+
+
+_RULE = {
+    "mfma_ab": "mfma_result",
+    "mfma_c": "mfma_result",
+    "valu": "mfma_result",
+    "valu_t": "mfma_result",
+    "vmem_v": "mfma_result",
+    "ds_v": "mfma_result",
+    "vmem_s": "valu_sgpr_vmem",
+    "valu_s": "valu_sgpr_valu",
+    "dpp_v": "dpp_vgpr",
+    "dpp_x": "dpp_exec",
+    "perm_v": "permlane_vgpr",
+    "perm_x": "permlane_exec",
+    "rw_v": "readlane_vgpr",
+    "rw_lane": "rwlane_select",
+    "rw_x": "rwlane_exec",
+    "mfma_x": "mfma_exec",
+    "m0": "salu_m0_read",
+}
+
+
+def _rule_name(pkind, cat):
+    if pkind == "xdl":
+        return "mfma_result"
+    if pkind == "trans" and cat == "valu":
+        return "trans_valu"
+    if cat in ("mfma_ab", "mfma_c") and pkind in ("valu", "trans"):
+        return "valu_mfma"
+    return _RULE.get(cat, cat)
 
 
 def _need(pkind, passes, kind, cat, same_tuple, ws: WaitStates):
-    """Wait states a ``pkind`` producer of a register of ``kind`` ('v' / 's' / 'a') needs before a read of
-    category ``cat``."""
+    """Wait states a ``pkind`` producer of a register of ``kind`` ('v' / 's' / 'a' / 'x') needs before a read of
+    category ``cat`` (see :class:`WaitStates` for the LLVM rule behind each count)."""
     if pkind == "xdl":
-        if cat == "mfma_c" and same_tuple:
-            return 0  # dependent accumulation into the same tuple: interlocked
-        if cat in ("mfma_ab", "mfma_c", "valu", "vmem_v", "ds_v"):
+        if cat == "mfma_c":
+            if same_tuple:
+                return 2 if passes == 2 else 0  # dependent accumulation into the same tuple: interlocked
+            return ws.xdl_srcc(passes)
+        if cat in ("mfma_ab", "valu", "valu_t", "vmem_v", "ds_v"):
             return ws.xdl(passes)
         return 0
     if pkind in ("valu", "trans"):
@@ -391,6 +561,21 @@ def _need(pkind, passes, kind, cat, same_tuple, ws: WaitStates):
             return ws.valu_sgpr_vmem
         if pkind == "trans" and cat == "valu":
             return ws.trans
+        return {
+            "dpp_v": ws.dpp_vgpr,
+            "dpp_x": ws.dpp_exec,
+            "perm_v": ws.permlane_vgpr,
+            "perm_x": ws.permlane_exec,
+            "rw_v": ws.readlane_vgpr,
+            "rw_lane": ws.rwlane_select,
+            "rw_x": ws.rwlane_exec,
+            "mfma_x": ws.mfma_exec,
+            "valu_s": ws.valu_sgpr_valu,
+        }.get(cat, 0)
+    if pkind == "other" and cat == "dpp_v":
+        return ws.dpp_vgpr
+    if pkind == "salu_m0" and cat == "m0":
+        return ws.salu_m0_read
     return 0
 
 
@@ -466,10 +651,39 @@ def _kind(reg, kinds):
     return kinds.get(reg, reg[0]) if kinds else reg[0]
 
 
-def hazards(lines: Sequence[str], ws: WaitStates = GFX950, kinds: Optional[dict] = None, limit: int = 50):
-    """Wait-state violations inside a block (a register written and then read inside it): sorted
-    ``[(consumer line, register, needed, got, producer line)]``, at most ``limit``. ``kinds`` maps ``('$', n)``
-    operands to their register kind ('v' / 's' / 'a')."""
+_WIDE_STORE = re.compile(r"_dwordx[34]$|_format_xyzw?$")
+_LITERAL = re.compile(r"-?(0x[0-9a-fA-F]+|\d+)")
+
+
+def _wide_store(line, ws: WaitStates):
+    """``(data registers, wait states a VALU write of them must be that far from the store)`` for a store of more
+    than 64 bits (LLVM ``createsVALUHazard``), else None. MUBUF / MTBUF: ``ws.store_data_sgpr_soffset`` when
+    ``soffset`` is a register, ``ws.store_data`` when it is a literal; FLAT / global / scratch: ``ws.store_data``."""
+    mn, ops = _split(line)
+    if mn is None or "d16" in mn or not _WIDE_STORE.search(mn):
+        return None
+    if mn.startswith(("buffer_store", "tbuffer_store")):
+        if not ops:
+            return None
+        so = ops[3] if len(ops) > 3 else None
+        window = (
+            ws.store_data
+            if so is None or _LITERAL.fullmatch(so) or so == "off"
+            else ws.store_data_sgpr_soffset
+        )
+        return set(regs_in(ops[0])), window
+    if mn.startswith(("global_store", "flat_store", "scratch_store")) and len(ops) > 1:
+        return set(regs_in(ops[1])), ws.store_data
+    return None
+
+
+def hazards_by_rule(
+    lines: Sequence[str], ws: WaitStates = GFX950, kinds: Optional[dict] = None, limit: int = 50
+):
+    """Like :func:`hazards`, with the rule's name first: sorted ``[(rule, consumer line, register, needed, got,
+    producer line)]``. Rules: ``mfma_result``, ``valu_mfma``, ``mfma_exec``, ``valu_sgpr_vmem``, ``trans_valu``,
+    ``salu_m0_read``, ``permlane_vgpr``, ``permlane_exec``, ``dpp_vgpr``, ``dpp_exec``, ``rwlane_select``,
+    ``rwlane_exec``, ``readlane_vgpr``, ``valu_sgpr_valu``, ``wide_store_data`` (see :class:`WaitStates`)."""
     lines = list(lines)
     preds = _preds(lines)
     out = set()
@@ -490,10 +704,32 @@ def hazards(lines: Sequence[str], ws: WaitStates = GFX950, kinds: Optional[dict]
                     continue
                 need = _need(pkind, passes, _kind(reg, kinds), cat, same_src == set(pw), ws)
                 if n < need:
-                    out.add((i, reg, need, n, j))
+                    out.add((_rule_name(pkind, cat), i, reg, need, n, j))
                     if len(out) >= limit:
                         return sorted(out)
-    return sorted(out)
+    stores = [_wide_store(ln, ws) for ln in lines]
+    if any(stores):
+        for i, ln in enumerate(lines):
+            mn, _ = _split(ln)
+            if mn is None or not mn.startswith("v_"):  # a VALU write (LLVM: any VALU def, MFMA included)
+                continue
+            written = {x for x in reads_writes(ln)[1] if x[0] in "va"}
+            for j, n in _walk_back(lines, preds, i, 2):
+                if j < 0 or stores[j] is None:
+                    continue
+                data, window = stores[j]
+                if n < window:
+                    for reg in sorted(written & data):
+                        out.add(("wide_store_data", i, reg, window, n, j))
+    return sorted(out)[:limit]
+
+
+def hazards(lines: Sequence[str], ws: WaitStates = GFX950, kinds: Optional[dict] = None, limit: int = 50):
+    """Wait-state violations inside a block (a register written and then read inside it; for ``wide_store_data``
+    written while a wide store still reads it): sorted ``[(consumer line, register, needed, got, producer line)]``,
+    at most ``limit``. ``kinds`` maps ``('$', n)`` operands to their register kind ('v' / 's' / 'a'). See
+    :func:`hazards_by_rule` for the rule of each entry and :class:`WaitStates` for the rules and their LLVM source."""
+    return [h[1:] for h in hazards_by_rule(lines, ws, kinds, limit)]
 
 
 def required_pads(
@@ -698,10 +934,11 @@ def _finish(
     info.lines, info.pad_before, info.pad_after = lines, pb, pa
     info.required_before, info.required_after = rb, ra
     if check_hazards:
-        info.hazards = hazards(lines, ws, kinds)
-        for i, reg, need, got, j in info.hazards:
+        by_rule = hazards_by_rule(lines, ws, kinds)
+        info.hazards = [h[1:] for h in by_rule]
+        for rule, i, reg, need, got, j in by_rule:
             info.errors.append(
-                f"hazard: {lines[i].strip()!r} reads {reg} {got} wait states after {lines[j].strip()!r} "
+                f"hazard ({rule}): {lines[i].strip()!r} uses {reg} {got} wait states after {lines[j].strip()!r} "
                 f"(needs {need})"
             )
     text = "\n".join(lines)
@@ -797,7 +1034,12 @@ def operand_block(
     outs = [("$", o) for o in range(ops.n_out)]
     ins = [("$", k) for k in range(ops.n_out, nops_)]
     cons = list(ops.cons) + [f"~{{{k}{n}}}" for k, n in clob] + [f"~{{{s}}}" for s in sp]
-    kinds = {("$", k): (_pinned_regs(c) or [(c.lstrip("=&")[:1],)])[0][0] for k, c in enumerate(ops.cons)}
+    kinds = {}
+    for k, c in enumerate(ops.cons):
+        if c.isdigit() and ("$", int(c)) in kinds:  # tied to an earlier operand: same register kind
+            kinds[("$", k)] = kinds[("$", int(c))]
+        else:
+            kinds[("$", k)] = (_pinned_regs(c) or [(c.lstrip("=&")[:1],)])[0][0]
     return _finish(
         info,
         body,

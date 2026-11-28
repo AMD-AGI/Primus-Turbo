@@ -109,11 +109,14 @@ def test_operand_block_derives_clobbers_and_types():
 def test_operand_block_splits_multi_line_elements():
     o = AB.Operands()
     vo, mb, rs, so = o.inp("v"), o.inp("s"), o.inp("s"), o.inp("s")
-    pair = f"s_add_u32 m0, ${mb[0]}, 4096\nbuffer_load_dwordx4 ${vo[0]}, ${rs[0]}, ${so[0]} offen lds"
+    # one wait state between the write of M0 and the DMA (see test_m0_write_before_lds_dma)
+    pair = (
+        f"s_add_u32 m0, ${mb[0]}, 4096\ns_nop 0\nbuffer_load_dwordx4 ${vo[0]}, ${rs[0]}, ${so[0]} offen lds"
+    )
     blk, info = AB.operand_block([pair], o)
-    assert info.specials == ("m0", "scc", "memory")  # the DMA (second line) writes LDS
-    assert info.required_before == 3  # VALU SGPR -> VMEM 5, less the drain and the s_add
-    assert blk.text.split("\n")[1:2] == AB.nops(3) and pair in blk.text
+    assert info.specials == ("m0", "scc", "memory")  # the DMA (third line) writes LDS
+    assert info.required_before == 2  # VALU SGPR -> VMEM 5, less the drain, the s_add and the s_nop
+    assert blk.text.split("\n")[1:2] == AB.nops(2) and pair in blk.text
 
 
 def test_operand_block_result_types():
@@ -330,6 +333,233 @@ def test_same_tuple_accumulation_is_not_a_hazard():
         "v_mfma_f32_16x16x32_bf16 v[16:19], v[8:11], v[12:15], 0",
     ]
     assert AB.hazards(lines)  # result as SrcA
+
+
+# ---- the LLVM rules beyond the MFMA table (GCNHazardRecognizer, gfx950) -------------------------------------
+
+
+def _rules(lines):
+    return {h[0] for h in AB.hazards_by_rule(lines)}
+
+
+_DMA = "buffer_load_dwordx4 v1, s[8:11], 0 offen lds"
+_DPP = "v_add_f32_dpp v6, v5, v6 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"
+_EXEC = "v_cmpx_gt_u32 v0, v1"
+# (rule, the instruction that writes, the instruction that reads, wait states LLVM requires between them)
+_RULE_CASES = [
+    # checkReadM0Hazards: a SALU write of M0 -> an LDS-DMA load, 1 wait state
+    ("salu_m0_read", "s_mov_b32 m0, s4", _DMA, 1),
+    ("salu_m0_read", "s_add_u32 m0, s4, 4096", _DMA, 1),
+    ("salu_m0_read", "s_mov_b32 m0, s4", "global_load_lds_dwordx4 v1, s[2:3] offset:0", 1),
+    ("salu_m0_read", "s_mov_b32 m0, s4", "s_sendmsg sendmsg(MSG_INTERRUPT)", 1),
+    # checkPermlaneHazards: a VALU write of a permlane operand 2, v_cmpx -> permlane 4
+    ("permlane_vgpr", "v_cvt_pk_bf16_f32 v3, v0, v1", "v_permlane16_swap_b32 v3, v4", 2),
+    ("permlane_vgpr", "v_cvt_pk_bf16_f32 v4, v0, v1", "v_permlane32_swap_b32 v3, v4", 2),
+    ("permlane_exec", _EXEC, "v_permlane16_swap_b32 v3, v4", 4),
+    # checkDPPHazards: any write of the VGPR 2, a VALU write of EXEC 5
+    ("dpp_vgpr", "v_add_f32 v5, v1, v2", _DPP, 2),
+    ("dpp_vgpr", "ds_read_b32 v5, v7", _DPP, 2),
+    ("dpp_exec", _EXEC, _DPP, 5),
+    # checkRWLaneHazards (lane select 4), checkVALUHazards under hasVDecCoExecHazard (EXEC 4, VGPR 1, SGPR / VCC 2)
+    ("rwlane_select", "v_readfirstlane_b32 s6, v1", "v_readlane_b32 s7, v2, s6", 4),
+    ("rwlane_select", "v_readfirstlane_b32 s6, v1", "v_writelane_b32 v2, s5, s6", 4),
+    ("rwlane_exec", _EXEC, "v_readfirstlane_b32 s7, v2", 4),
+    ("rwlane_exec", _EXEC, "v_writelane_b32 v2, s5, s6", 4),
+    ("readlane_vgpr", "v_add_f32 v2, v0, v1", "v_readfirstlane_b32 s7, v2", 1),
+    ("readlane_vgpr", "v_add_f32 v2, v0, v1", "v_readlane_b32 s7, v2, s8", 1),
+    ("valu_sgpr_valu", "v_readfirstlane_b32 s6, v1", "v_add_u32 v3, s6, v4", 2),
+    ("valu_sgpr_valu", "v_cmp_lt_u32 vcc, v0, v1", "v_cndmask_b32 v2, v3, v4, vcc", 2),
+    ("mfma_exec", _EXEC, "v_mfma_f32_16x16x32_bf16 v[8:11], v[12:15], v[16:19], 0", 4),
+    # the existing VALU SGPR -> VMEM rule, 5
+    ("valu_sgpr_vmem", "v_readfirstlane_b32 s6, v1", "buffer_load_dword v8, v2, s[4:7], s6 offen", 5),
+]
+
+
+@pytest.mark.parametrize(
+    "rule,prod,cons,need", _RULE_CASES, ids=[f"{c[0]}-{i}" for i, c in enumerate(_RULE_CASES)]
+)
+def test_llvm_rule_positive_negative_and_boundary(rule, prod, cons, need):
+    assert rule in _rules([prod, cons])  # positive: back to back
+    assert _rules([prod, *AB.nops(need), cons]) == set()  # negative: exactly the required wait states
+    short = [prod, *AB.nops(need - 1), cons]  # boundary: one wait state short
+    assert rule in _rules(short)
+    hz = [h for h in AB.hazards_by_rule(short) if h[0] == rule]
+    assert hz and all(h[3] == need and h[4] == need - 1 for h in hz)
+    # the same through the build-time check of a block (physical registers read before written are other errors)
+    _, info = AB.operand_block([prod, cons], AB.Operands(), strict=False)
+    assert any(f"hazard ({rule})" in e for e in info.errors)
+
+
+def test_m0_write_before_lds_dma():
+    # every instruction between the write and the DMA is a wait state, an s_nop k is k + 1
+    pad = "s_mov_b32 s5, 1"
+    assert _rules(["s_mov_b32 m0, s4", pad, _DMA]) == set()
+    assert _rules(["s_mov_b32 m0, s4", "s_nop 0", _DMA]) == set()
+    assert _rules(["s_mov_b32 m0, s4", "s_waitcnt lgkmcnt(0)", _DMA]) == set()
+    # only a SALU write counts: a VALU write of M0 has no rule; a read of M0 by a scalar op is no consumer
+    assert _rules(["v_readfirstlane_b32 m0, v1", _DMA]) == set()
+    assert _rules(["s_mov_b32 m0, s4", "s_mov_b32 s5, m0"]) == set()
+    # paths: the branch on the back edge is the one wait state between the write at the bottom and the DMA at the top
+    assert _rules(["1:", _DMA, "s_mov_b32 m0, s4", "s_cbranch_scc1 1b"]) == set()
+    assert "salu_m0_read" in _rules(
+        ["s_mov_b32 m0, s4", "1:", _DMA, "s_cbranch_scc1 1b"]
+    )  # fall-through into it
+    assert "salu_m0_read" in _rules(
+        ["s_cbranch_scc1 1f", "s_mov_b32 m0, s4", "1:", _DMA]
+    )  # the join after the write
+    # an LDS-DMA that is not preceded by a write in the block is not a violation (M0 set before the block)
+    assert _rules([_DMA, _DMA]) == set()
+    # global_load_lds_* is an LDS-DMA: it reads M0 and writes no register
+    r, w = AB.reads_writes("global_load_lds_dwordx4 v1, s[2:3] offset:0")
+    assert w == [] and ("x", "m0") in r
+    assert AB._specials(["global_load_lds_dwordx4 v1, s[2:3] offset:0"]) == ("memory",)
+
+
+def test_m0_rule_in_the_build_check():
+    o = AB.Operands()
+    vo, mb, rs, so = o.inp("v"), o.inp("s"), o.inp("s"), o.inp("s")
+    dma = f"buffer_load_dwordx4 ${vo[0]}, ${rs[0]}, ${so[0]} offen lds"
+    with pytest.raises(ValueError, match=r"hazard \(salu_m0_read\).*needs 1"):
+        AB.operand_block([f"s_add_u32 m0, ${mb[0]}, 4096", dma], o)
+    blk, info = AB.operand_block([f"s_add_u32 m0, ${mb[0]}, 4096", "s_nop 0", dma], o)
+    assert not info.hazards
+    blk, info = AB.operand_block([f"s_add_u32 m0, ${mb[0]}, 4096", dma], o, strict=False)
+    assert [h[0] for h in AB.hazards_by_rule(info.lines)] == ["salu_m0_read"]
+    assert any("salu_m0_read" in e for e in info.errors)
+
+
+@pytest.mark.parametrize(
+    "store,write,window",
+    [
+        ("buffer_store_dwordx4 v[4:7], v8, s[0:3], 0 offen", "v_mov_b32 v5, 0", 2),  # literal soffset
+        ("buffer_store_dwordx3 v[4:6], v8, s[0:3], 0 offen offset:16", "v_mov_b32 v6, 0", 2),
+        ("buffer_store_dwordx4 v[4:7], v8, s[0:3], s12 offen", "v_mov_b32 v7, 0", 1),  # SGPR soffset
+        ("global_store_dwordx4 v[8:9], v[4:7], off", "v_add_u32 v4, v1, v2", 2),  # FLAT: always 2
+        ("flat_store_dwordx4 v[8:9], v[4:7]", "v_add_u32 v4, v1, v2", 2),
+        ("buffer_store_format_xyzw v[4:7], v8, s[0:3], 0 offen", "v_mov_b32 v4, 0", 2),
+    ],
+)
+def test_wide_store_data_is_not_overwritten_early(store, write, window):
+    rule = "wide_store_data"
+    assert rule in _rules([store, write])
+    assert _rules([store, *AB.nops(window), write]) == set()
+    assert (rule in _rules([store, *AB.nops(window - 1), write])) == (window - 1 < window)
+    hz = [h for h in AB.hazards_by_rule([store, write]) if h[0] == rule]
+    assert hz and hz[0][3] == window and hz[0][4] == 0
+
+
+def test_wide_store_data_rule_is_selective():
+    st4 = "buffer_store_dwordx4 v[4:7], v8, s[0:3], 0 offen"
+    assert _rules([st4, "v_mov_b32 v8, 0"]) == set()  # the address VGPR is not store data
+    assert _rules([st4, "v_mov_b32 v9, 0"]) == set()
+    assert (
+        _rules(["buffer_store_dwordx2 v[4:5], v8, s[0:3], 0 offen", "v_mov_b32 v4, 0"]) == set()
+    )  # <= 64 bit
+    assert _rules(["buffer_store_dword v4, v8, s[0:3], 0 offen", "v_mov_b32 v4, 0"]) == set()
+    assert _rules(["global_store_dwordx2 v[8:9], v[4:5], off", "v_mov_b32 v4, 0"]) == set()
+    assert _rules([st4, "s_mov_b32 s4, 0"]) == set()  # not a VALU write
+    # a VALU that is not a write of the data (it only reads it) is not flagged
+    assert _rules([st4, "v_add_u32 v10, v4, v5"]) == set()
+    # an MFMA writes through the same rule
+    mf = "v_mfma_f32_16x16x32_bf16 v[4:7], v[12:15], v[16:19], 0"
+    assert "wide_store_data" in _rules([st4, mf])
+    # no LLVM rule for a VALU write of the address or data VGPR of a VMEM issued after it (gfx9 interlocks it)
+    for write in ("v_mov_b32 v8, 0", "v_mov_b32 v4, 0"):
+        assert _rules([write, st4]) == set()
+        assert (
+            _rules(
+                ["v_add_u32 v8, v1, v2", "v_add_u32 v9, v1, v2", "buffer_load_dword v3, v8, s[0:3], 0 offen"]
+            )
+            == set()
+        )
+
+
+def test_dpp_and_permlane_rules_in_the_block_head():
+    # an input VGPR is assumed written by a VALU right before the block: the DPP / permlane reads need the pad
+    o = AB.Operands()
+    (a,) = o.inp("v")
+    blk, info = AB.operand_block(
+        [f"v_mov_b32_dpp v8, ${a} quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"], o
+    )
+    assert info.required_before == 2 - 1  # DPP 2, less the drain
+    assert blk.text.split("\n")[:2] == [AB.DRAIN, "s_nop 0"]
+    with pytest.raises(ValueError, match="pad_before 0 <"):
+        AB.operand_block(
+            [f"v_mov_b32_dpp v8, ${a} quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"], o, pad_before=0
+        )
+    o = AB.Operands()
+    (a,) = o.inp("v")
+    body = [f"v_mov_b32 v9, ${a}", "v_permlane16_swap_b32 v9, v10"]
+    with pytest.raises(ValueError, match="permlane_vgpr"):
+        AB.operand_block(body, o, scratch=[("v", 9, 10)])
+
+
+def test_trans_forwarding_excludes_a_transcendental_consumer():
+    # LLVM checkVALUHazards: !isTRANS(VALU): a transcendental reading a transcendental result needs nothing
+    assert _rules(["v_exp_f32 v1, v0", "v_rcp_f32 v2, v1"]) == set()
+    assert "trans_valu" in _rules(["v_exp_f32 v1, v0", "v_add_f32 v2, v1, v1"])
+    assert _rules(["v_exp_f32 v1, v0", "s_nop 0", "v_add_f32 v2, v1, v1"]) == set()
+
+
+def test_mfma_srcc_overlap_needs_passes_plus_two():
+    ws = AB.GFX950
+    assert ws.xdl_srcc(4) == 6 and ws.xdl_srcc(8) == 10 and ws.xdl_srcc(16) == 18  # + 1 + gfx950
+    first = "v_mfma_f32_16x16x32_bf16 v[8:11], v[16:19], v[20:23], 0"
+    second = "v_mfma_f32_16x16x32_bf16 v[24:27], v[16:19], v[20:23], v[8:15]"  # overlaps, not the same tuple
+    assert AB.hazards([first, *AB.nops(ws.xdl_srcc(4)), second]) == []
+    hz = AB.hazards([first, *AB.nops(ws.xdl_srcc(4) - 1), second])
+    assert hz and hz[0][2:4] == (ws.xdl_srcc(4), ws.xdl_srcc(4) - 1)
+    # as SrcA / SrcB the full count applies
+    third = "v_mfma_f32_16x16x32_bf16 v[24:27], v[8:11], v[20:23], 0"
+    assert AB.hazards([first, *AB.nops(ws.xdl(4)), third]) == []
+    assert AB.hazards([first, *AB.nops(ws.xdl(4) - 1), third])
+
+
+def test_mfma_pass_counts_follow_the_gfx950_scheduling_model():
+    ws = AB.GFX950
+    for mn, passes in [
+        ("v_mfma_f32_4x4x4_16b_f16", 2),
+        ("v_mfma_f32_16x16x16_f16", 4),
+        ("v_mfma_f32_16x16x32_bf16", 4),
+        ("v_mfma_f32_16x16x32_fp8_fp8", 4),
+        ("v_mfma_i32_16x16x64_i8", 4),
+        ("v_smfmac_f32_16x16x32_f16", 4),
+        ("v_smfmac_i32_16x16x64_i8", 4),
+        ("v_mfma_f32_16x16x4_f32", 8),
+        ("v_mfma_f32_32x32x8_f16", 8),
+        ("v_mfma_f32_32x32x16_bf16", 8),
+        ("v_mfma_f32_32x32x16_fp8_fp8", 8),
+        ("v_mfma_i32_32x32x32_i8", 8),
+        ("v_smfmac_f32_32x32x16_f16", 8),
+        ("v_mfma_f32_32x32x4_2b_f32", 16),
+        ("v_mfma_scale_f32_16x16x128_f8f6f4", 8),  # no formats given: the 8-bit count
+        ("v_mfma_scale_f32_32x32x64_f8f6f4", 16),
+    ]:
+        assert ws.mfma_passes(mn) == passes, mn
+        assert ws.xdl(passes) == passes + 3 + int(passes != 2)
+
+
+def test_rules_that_llvm_does_not_have_stay_unchecked():
+    # "no rule: not modeled": a hand-placed s_nop here is neither required nor flagged
+    cvt = "v_cvt_pk_bf16_f32 v3, v0, v1"
+    assert _rules([cvt, "buffer_store_dword v3, v8, s[0:3], 0 offen"]) == set()  # VALU -> store data
+    assert _rules([cvt, "buffer_store_dword v1, v3, s[0:3], 0 offen"]) == set()  # VALU -> store address
+    assert _rules(["v_permlane16_swap_b32 v3, v4", "buffer_store_dword v3, v8, s[0:3], 0 offen"]) == set()
+    assert (
+        _rules(["v_add_u32 v8, v1, v2", "v_add_u32 v9, v8, v2", "buffer_load_dword v3, v8, s[0:3], 0 offen"])
+        == set()
+    )
+
+
+def test_tied_operands_take_the_kind_of_their_output():
+    # an input tied to an output ("0") is a register of the output's kind: the VALU SGPR -> VMEM pad of the first
+    # read applies to it
+    o = AB.Operands()
+    o.out("=s", "i32")
+    (t,) = o.inp("0")
+    (vo,) = o.inp("v")
+    blk, info = AB.operand_block([f"buffer_load_dword v8, ${vo}, ${t}, 0 offen"], o)
+    assert info.required_before == 5 - 1  # VALU SGPR -> VMEM, less the drain
 
 
 # ---- placement -----------------------------------------------------------------------------------------
