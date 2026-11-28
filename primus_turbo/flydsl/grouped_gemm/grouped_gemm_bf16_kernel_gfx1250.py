@@ -6978,23 +6978,6 @@ _KIMI_NN_FC2 = {
     "wmma_b2b": 1,
     "xcd_band": 32,
 }
-# avg_m = 293: 160-row tiles, no cluster, the decode carried across the tile seam (nt_seam bit 2).
-_KIMI_T160 = {
-    "BLOCK_K": 128,
-    "BLOCK_M": 160,
-    "BLOCK_N": 256,
-    "issue_first": 1,
-    "lds_cosched": 3,
-    "mc_m": 1,
-    "mc_n": 1,
-    "mv_dec": 1,
-    "nt_ovl": 1,
-    "nt_seam": 5,
-    "ntp_flags": 3,
-    "num_xcd": 8,
-    "persist": 256,
-    "xcd_band": 32,
-}
 _KIMI_VK_FC1 = {
     "BLOCK_K": 64,
     "epi_chunk": 4,
@@ -7186,13 +7169,12 @@ _KWARGS_KEYS = {
             "vec_dec": 1,
             "xcd_band": 32,
         },
-        # Kimi K3.1 fwd fc1 and fc2 at 293 / 585 / 1170 rows per expert
-        (6144, 3584, 293): dict(
-            _KIMI_T160, BLOCK_N=384, GROUP_M=4, head_pipe=26, hp_epi=0, tdm_assign=1, tdm_balance=1
-        ),
+        # Kimi K3.1 fwd fc1 and fc2 at 585 / 1170 rows per expert. The 293 (160-row-tile) forward sets are
+        # dropped, so _nearest_avg_m serves MBS 1's avg_m 293 (65536 // 224) from the 585 set below (the 1170
+        # set plus nt_half, a 256-row tile): the E2E then measured +11.45% over the Triton grouped GEMM where
+        # the 293 set was -5.93% (runs/kimi_mbs1_b585). The wgrad 293 keys further down are kept.
         (6144, 3584, 585): dict(_KIMI_NT_FC1, nt_half=1),
         (6144, 3584, 1170): _KIMI_NT_FC1,
-        (3584, 3072, 293): dict(_KIMI_T160, GROUP_M=4, epi_chunk=1, head_pipe=14, tdm_balance=1),
         (3584, 3072, 585): dict(_KIMI_NT_FC2, nt_half=1),
         (3584, 3072, 1170): _KIMI_NT_FC2,
     },
@@ -7336,11 +7318,11 @@ _KWARGS_KEYS = {
             "tt_dec": 1,
             "xcd_band": 32,
         },
-        # Kimi K3.1 dgrad fc1 (output 3584, reduction 6144) and fc2 (3072, 3584) at 293 / 585 / 1170 rows
-        (3584, 6144, 293): dict(_KIMI_T160, GROUP_M=8, head_pipe=14, tdm_assign=1, tdm_nn=1),
+        # Kimi K3.1 dgrad fc1 (output 3584, reduction 6144) and fc2 (3072, 3584) at 585 / 1170 rows. The 293
+        # (160-row-tile) dgrad sets are dropped so _nearest_avg_m serves avg_m 293 from the 585 set, as for the
+        # forward above; the wgrad 293 keys are kept.
         (3584, 6144, 585): dict(_KIMI_NN_FC1, nt_half=1),
         (3584, 6144, 1170): _KIMI_NN_FC1,
-        (3072, 3584, 293): dict(_KIMI_T160, GROUP_M=8, head_pipe=14, tdm_nn=1, wmma_b2b=1),
         (3072, 3584, 585): dict(_KIMI_NN_FC2, nt_half=1),
         (3072, 3584, 1170): _KIMI_NN_FC2,
     },

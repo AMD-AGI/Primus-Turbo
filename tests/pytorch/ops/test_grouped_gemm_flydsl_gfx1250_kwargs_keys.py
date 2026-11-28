@@ -326,10 +326,13 @@ def test_a_key_declines_the_few_expert_tile(kind, n, k):
             elif gg._kwargs_key(kind, (n, k, avg_m)) is not None:
                 assert pick(n, k, avg_m, G)[:2] == (128, 128), (G, avg_m)
     assert not gg._keyed_kwargs(kind, (n, k, 512), 4, 0, {})
-    assert gg._kwargs_key(kind, (n, k, 128)) is not None, "128 rows are in reach of the 512 key"
-    assert pick(n, k, 128, MEASURED_G)[0] == 128 and not gg._keyed_kwargs(
-        kind, (n, k, 128), MEASURED_G, 0, {}
-    )
+    # 128 rows take a key only where a family reaches that low: the MiniMax-M3 / Muse Spark ones key at 512, which
+    # reaches 128 (512 / _AVG_M_REACH); the Kimi forward / dgrad ones key at 585 / 1170 now (the 293 set was
+    # dropped), whose reach floor is 147, so 128 rows take no key there -- and so cannot hit the 128-row tile.
+    if gg._kwargs_key(kind, (n, k, 128)) is not None:
+        assert pick(n, k, 128, MEASURED_G)[0] == 128 and not gg._keyed_kwargs(
+            kind, (n, k, 128), MEASURED_G, 0, {}
+        )
 
 
 @pytest.mark.parametrize("kind, name, n, k", SHAPES, ids=_IDS)
