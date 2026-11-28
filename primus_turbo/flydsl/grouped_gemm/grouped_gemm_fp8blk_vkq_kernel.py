@@ -952,6 +952,9 @@ _VKW_BETA1 = os.environ.get("PRIMUS_TURBO_VKW_BETA1", "1") != "0"
 # "b1" (default): beta-1 calls only (MBS4 EP4 pools: dW1 1058 -> 983 us, dW2 558 -> 534 us; beta 0 is flat);
 # "1": every vkw call; "0": the previous loop.
 _VKW_EAR = os.environ.get("PRIMUS_TURBO_VKW_EAR", "b1").strip().lower()
+# PRIMUS_TURBO_VKW_EAR_MIN_P: "b1" applies only to pools of at least this many token columns (lhsP.shape[1]);
+# the MBS4 EP4 pool (409600) gains, the MBS1 pool (~1/4 of it) was 1.6 ms/step slower with it.
+_VKW_EAR_MIN_P = int(os.environ.get("PRIMUS_TURBO_VKW_EAR_MIN_P", "262144"))
 
 
 def flyvkqblk_fp8(
@@ -1036,7 +1039,7 @@ def flyvkqblk_fp8(
         assert sumsq_out.numel() >= nwg * m_warp * n_warp * 32, (sumsq_out.numel(), nwg)
         sq = 1
     if vkw and (not bo or _VKW_BETA1):
-        ear = int(_VKW_EAR in ("1", "true", "yes") or (_VKW_EAR == "b1" and bo == 1))
+        ear = int(_VKW_EAR in ("1", "true", "yes") or (_VKW_EAR == "b1" and bo == 1 and lhsP.shape[1] >= _VKW_EAR_MIN_P))
         args = (
             _ptr(out),
             _ptr(lhsP),
