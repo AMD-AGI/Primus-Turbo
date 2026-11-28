@@ -480,6 +480,7 @@ def launch_vkw_fp8_gfx1250(
     lpt: Constexpr[int] = 0,
     sumsq: Constexpr[int] = 0,
     beta_one: Constexpr[int] = 0,
+    ear: Constexpr[int] = 0,
 ):
     """ "vkw": the vkq wgrad contract with a 4-wave main loop (beta 0, and beta 1 with ``beta_one``).
     * 4 waves (2x2) of 128x128 per 256x256 tile, 256-token k-tiles (two WMMA k-steps each, in k order), 2-stage TDM
@@ -491,6 +492,8 @@ def launch_vkw_fp8_gfx1250(
     * bit-identical to vkq: the same WMMAs per output fragment in the same k order, the same tiles -> workgroups, and
       the sumsq partial of every vkq thread (8-wave 2x4 map, 128x64 per wave) is one of two accumulators of the vkw
       thread that holds its fragments, summed in the same (tile, mi, ni) order and stored at the vkq index.
+    * ear: k-tile j + 2 (or the next tile's k-tile 0 / beta 1: the old C) is issued into k-tile j's stage at a barrier
+      after its last fragment reads (before the last two WMMA blocks) instead of at the next k-tile's start.
     Requires every window a multiple of 256 tokens (>= 256), <= kwin_max; OUT_M, OUT_N multiples of 256."""
     a_cls, b_cls = _A_ID[a_id], _A_ID[b_id]
     tile_m = tile_n = 256
@@ -522,6 +525,7 @@ def launch_vkw_fp8_gfx1250(
         + ("_lpt" if lpt else "")
         + ("_sq" if sumsq else "")
         + ("_b1" if beta_one else "")
+        + ("_ear" if ear else "")
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -709,7 +713,7 @@ def launch_vkw_fp8_gfx1250(
                         mma_atom, c_frags[idx], bf[j], af[i], c_frags[idx], scale_a=sb[ni], scale_b=sa[mi]
                     )
 
-        def compute(s, kx0, pset):
+        def compute(s, kx0, pset, mid=None):
             base = lds_base + s * PITCH
             load_raw(kx0, pset)
             for ks in range_constexpr(KS):
@@ -725,6 +729,11 @@ def launch_vkw_fp8_gfx1250(
                 br = [frag(base + STAGE_A, wnb + (H + ni) * WMMA_N + lane16, ks) for ni in range_constexpr(H)]
                 rocdl.sched_barrier(0)
                 block_mma(list(range(H, m_reps)), list(range(H)), ab, bl, sb, sa)
+                if const_expr(mid is not None and ks == KS - 1):
+                    # every fragment of this stage is in registers (after this wave's LDS reads land): the stage
+                    # can take a new k-tile while the last 2 WMMA blocks run
+                    rocdl.sched_barrier(0)
+                    mid()
                 rocdl.sched_barrier(0)
                 block_mma(list(range(H)), list(range(H, n_reps)), at, br, sb, sa)
                 rocdl.sched_barrier(0)
@@ -822,7 +831,47 @@ def launch_vkw_fp8_gfx1250(
             ksh = (kb // 128) % 4
             n2 = kt_n // KS
             gk = gk_reg.load()[0]
-            for j in range(n2):
+            if const_expr(ear):
+                for j in range(n2):
+                    if j == 0:
+                        tdm_ops.tensor_wait(0)
+                        rocdl.s_wait_asynccnt(0)  # this tile's planes
+                    else:
+                        if const_expr(beta_one):
+                            if j + 1 == n2:
+                                tdm_ops.tensor_wait(1)  # the old C (1 op) may stay in flight
+                            else:
+                                tdm_ops.tensor_wait(2)  # k-tile j+1 (2 ops) may stay in flight
+                        else:
+                            tdm_ops.tensor_wait(2)
+                    fx.barrier()
+                    if j == 0:
+                        issue_planes(1 - pset, nbm, nbn, nkb, nktn)
+                        if n2 >= 2:
+                            oa0, ob0 = offs_of(blk_m, blk_n, kb, 1)
+                            issue((gk + 1) % 2, oa0, ob0)
+                        else:
+                            oa1, ob1 = offs_of(nbm, nbn, nkb, 0)
+                            issue((gk + 1) % 2, oa1, ob1)
+
+                    def mid(j=j, gk=gk):
+                        # stage (gk + j) % 2 is free once every wave's fragment reads landed: k-tile j + 2 (or the
+                        # next tile's k-tile 0 / beta 1: this tile's old C) goes there, 1.25 k-tiles ahead
+                        if j + 2 <= n2:
+                            rocdl.s_wait_dscnt(0)
+                            fx.barrier()
+                            if j + 2 < n2:
+                                oa2, ob2 = offs_of(blk_m, blk_n, kb, j + 2)
+                                issue((gk + j) % 2, oa2, ob2)
+                            else:
+                                if const_expr(beta_one):
+                                    issue_oldc((gk + j) % 2, g, blk_m, blk_n)
+                                else:
+                                    oa3, ob3 = offs_of(nbm, nbn, nkb, 0)
+                                    issue((gk + j) % 2, oa3, ob3)
+
+                    compute((gk + j) % 2, j * KS + ksh, pset, mid)
+            for j in range(0 if ear else n2):
                 tdm_ops.tensor_wait(0)
                 if j == 0:
                     rocdl.s_wait_asynccnt(0)  # this tile's planes
@@ -897,6 +946,12 @@ _COMPILED: dict = {}
 # PRIMUS_TURBO_VKW_BETA1 (default 1): beta-1 (accumulating) calls with vkw=True run vkw too (old C TDM-loaded into the
 # stage freed at the last k-tile, same bits as vkq); 0 keeps vkq for them.
 _VKW_BETA1 = os.environ.get("PRIMUS_TURBO_VKW_BETA1", "1") != "0"
+# PRIMUS_TURBO_VKW_EAR: a mid-k-tile barrier (after the last k-step's last fragment reads) hands the k-tile's stage to
+# k-tile j + 2 / the next tile's k-tile 0 / the beta-1 old C, 1.25 k-tiles ahead of its use instead of 1 (the old C is
+# hidden behind 1.25 k-tiles instead of 1 k-step). Same WMMAs in the same k order: same C and sumsq bits.
+# "b1" (default): beta-1 calls only (MBS4 EP4 pools: dW1 1058 -> 983 us, dW2 558 -> 534 us; beta 0 is flat);
+# "1": every vkw call; "0": the previous loop.
+_VKW_EAR = os.environ.get("PRIMUS_TURBO_VKW_EAR", "b1").strip().lower()
 
 
 def flyvkqblk_fp8(
@@ -981,6 +1036,7 @@ def flyvkqblk_fp8(
         assert sumsq_out.numel() >= nwg * m_warp * n_warp * 32, (sumsq_out.numel(), nwg)
         sq = 1
     if vkw and (not bo or _VKW_BETA1):
+        ear = int(_VKW_EAR in ("1", "true", "yes") or (_VKW_EAR == "b1" and bo == 1))
         args = (
             _ptr(out),
             _ptr(lhsP),
@@ -1004,8 +1060,9 @@ def flyvkqblk_fp8(
             lpt,
             sq,
             bo,
+            ear,
         )
-        key = ("vkw", a_id, b_id, group_m, kwin_max, lpt, sq, bo)
+        key = ("vkw", a_id, b_id, group_m, kwin_max, lpt, sq, bo, ear)
         c = _COMPILED.get(key)
         if c is None:
             _COMPILED[key] = flyc.compile(launch_vkw_fp8_gfx1250, *args)
