@@ -443,7 +443,7 @@ def test_wide_store_data_is_not_overwritten_early(store, write, window):
     rule = "wide_store_data"
     assert rule in _rules([store, write])
     assert _rules([store, *AB.nops(window), write]) == set()
-    assert (rule in _rules([store, *AB.nops(window - 1), write])) == (window - 1 < window)
+    assert rule in _rules([store, *AB.nops(window - 1), write])  # one wait state short is still a violation
     hz = [h for h in AB.hazards_by_rule([store, write]) if h[0] == rule]
     assert hz and hz[0][3] == window and hz[0][4] == 0
 
@@ -897,3 +897,139 @@ def test_exit_drain_is_a_build_time_check_of_blocks_that_do_not_drain():
     _, info = AB.operand_block(body, o, scratch=[("v", 4, 11)], drain_after=False, strict=False)
     assert any("s_waitcnt lgkmcnt(0)" in e for e in info.errors)
     assert AC.exit_drained(None, info) and AC.exit_drained(None, AB.BlockInfo(lines=body + [AB.DRAIN])) == []
+
+
+# ---- fill_hazards: the smallest padding the rules need, inserted before the consumer --------------------------
+
+
+def _mfma(dst="a[0:3]", src="0"):
+    return (
+        f"v_mfma_scale_f32_16x16x128_f8f6f4 {dst}, v[8:13], v[14:19], {src}, v1, v2 "
+        "op_sel:[0,0,0] op_sel_hi:[0,0,0] cbsz:2 blgp:2"
+    )
+
+
+def test_fill_hazards_leaves_clean_text_alone():
+    text = ["s_mov_b32 s0, 1", "v_add_u32 v0, v1, v2", "s_nop 1", "v_mul_lo_u32 v3, v0, v0"]
+    assert AB.fill_hazards(text) == text
+    assert AB.fill_hazards([]) == []
+
+
+def test_fill_hazards_pads_the_mfma_result_read_to_the_rule():
+    # a 4-pass fp6 MFMA -> accvgpr_read of its result needs 8 wait states; 3 instructions in between leave 3
+    text = [_mfma(), "s_nop 0", "s_nop 0", "s_nop 0", "v_accvgpr_read_b32 v20, a0"]
+    assert AB.hazards(text)
+    out = AB.fill_hazards(text)
+    assert AB.hazards(out) == []
+    assert out[:4] == text[:4] and AB.nops(5) == out[4:-1] and out[-1] == text[-1]
+
+
+def test_fill_hazards_is_minimal_and_shared_between_consumers():
+    # three reads of the same MFMA result one after another: the pad before the first (8 wait states: it follows the
+    # MFMA directly) covers the next two, which are not padded again
+    reads = [f"v_accvgpr_read_b32 v{20 + e}, a{e}" for e in range(3)]
+    text = [_mfma(), *reads]
+    out = AB.fill_hazards(text)
+    assert AB.hazards(out) == []
+    assert out == [text[0], "s_nop 7", *reads]
+    # one wait state less is a violation: no more padding than the rule needs
+    assert AB.hazards([text[0], "s_nop 6", *reads])
+
+
+def test_fill_hazards_covers_the_m0_rule():
+    text = ["s_add_u32 m0, s4, 4096", "buffer_load_dwordx4 v1, s[8:11], s5 offen lds"]
+    assert [h[0] for h in AB.hazards_by_rule(text)] == ["salu_m0_read"]
+    assert AB.fill_hazards(text) == [text[0], "s_nop 0", text[1]]
+    spaced = [text[0], "s_mov_b32 s9, 1", text[1]]
+    assert AB.fill_hazards(spaced) == spaced
+
+
+def test_fill_hazards_dpp_and_permlane_rules():
+    text = [
+        "v_cvt_pk_bf16_f32 v10, v1, v2",
+        "v_cvt_pk_bf16_f32 v11, v3, v4",
+        "v_permlane16_swap_b32 v10, v11",
+        "v_mov_b32_dpp v12, v10 row_ror:8 row_mask:0xf bank_mask:0xc",
+    ]
+    out = AB.fill_hazards(text)
+    assert AB.hazards(out) == []
+    # the permlane reads v11, written by the VALU right before it: 2 wait states (v10 has one more); the DPP read of
+    # v10, written by the permlane right before it: 2
+    assert out == [text[0], text[1], "s_nop 1", text[2], "s_nop 1", text[3]]
+
+
+def _loop(*, entry_write):
+    """A hardware-loop shape: the permlane at the top of the body reads v7, which the VALU at the bottom of the body
+    writes right before the back edge. With ``entry_write`` the entry path also writes v7, right before the label."""
+    head = ["s_mov_b32 s10, 4"] + (["v_mov_b32 v7, 0"] if entry_write else [])
+    body = [
+        "2:",
+        "v_permlane16_swap_b32 v0, v7",
+        "s_sub_u32 s10, s10, 1",
+        "s_cmp_lg_u32 s10, 0",
+        "v_add_u32 v7, v1, v2",
+        "s_cbranch_scc1 2b",
+    ]
+    return head + body
+
+
+def test_fill_hazards_loop_carried_hazard_crosses_the_back_edge():
+    # only the back edge is short: the producer is below its consumer in line order, one branch from it
+    text = _loop(entry_write=False)
+    found = AB.hazards_by_rule(text)
+    assert [(r, i, j) for r, i, _reg, _need, _got, j in found] == [("permlane_vgpr", 2, 5)]
+    assert found[0][3] - found[0][4] == 1  # 2 needed, 1 present (the branch)
+    out = AB.fill_hazards(text)
+    assert AB.hazards(out) == []
+    # the one wait state goes between the label and the permlane: every path into the label runs it
+    assert out == text[:2] + ["s_nop 0"] + text[2:]
+    # and a pad placed before the label would leave the back edge short
+    assert AB.hazards(text[:1] + ["s_nop 0"] + text[1:])
+
+
+def test_fill_hazards_loop_entry_and_back_edge_take_the_larger_pad():
+    # the entry path (producer right before the label: 2 needed, 0 present) and the back edge (1 short) both reach the
+    # permlane; the single pad after the label is the larger of the two and the entry path is clean as well
+    text = _loop(entry_write=True)
+    found = AB.hazards_by_rule(text)
+    assert sorted((j, need - got) for _r, _i, _reg, need, got, j in found) == [(1, 2), (6, 1)]
+    out = AB.fill_hazards(text)
+    assert AB.hazards(out) == []
+    assert out == text[:3] + ["s_nop 1"] + text[3:]
+
+
+def test_fill_hazards_forward_branch_does_not_trust_a_pad_the_path_skips():
+    # the pad before the first DPP read lies between the producer and the second one in line order, but the
+    # forward branch skips it; the second round of the fill finds the short path and pads it
+    dpp = "v_mov_b32_dpp v{d}, v0 row_ror:8 row_mask:0xf bank_mask:0xf"
+    text = [
+        "v_add_u32 v0, v1, v2",
+        "s_cbranch_scc1 3f",
+        dpp.format(d=4),
+        "3:",
+        dpp.format(d=6),
+        "s_endpgm",
+    ]
+    assert [(r, i) for r, i, *_ in AB.hazards_by_rule(text)] == [("dpp_vgpr", 2), ("dpp_vgpr", 4)]
+    out = AB.fill_hazards(text)
+    assert AB.hazards(out) == []
+    assert out[out.index("3:") + 1] != text[4]  # a pad follows the label: the branch path needed one
+    # the first round alone cannot do it
+    with pytest.raises(ValueError):
+        AB.fill_hazards(text, max_rounds=1)
+
+
+def test_fill_hazards_raises_if_it_cannot_satisfy_a_rule():
+    text = [_mfma(), "v_accvgpr_read_b32 v20, a0"]
+    with pytest.raises(ValueError):
+        AB.fill_hazards(text, max_rounds=0)
+
+
+def test_operand_kinds_reads_constraints_and_ties():
+    assert AB.operand_kinds("=&s,=v,v,s,0,~{v8},~{scc}") == {
+        ("$", 0): "s",
+        ("$", 1): "v",
+        ("$", 2): "v",
+        ("$", 3): "s",
+        ("$", 4): "s",
+    }

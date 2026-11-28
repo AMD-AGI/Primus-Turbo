@@ -32,7 +32,8 @@ box, so everything it would normally get right for its own code has to be stated
   violations inside it, for the rules of LLVM's gfx950 hazard recognizer that :class:`WaitStates` lists with
   their LLVM functions and counts (MFMA result -> VALU / memory read / MFMA operand, VALU -> MFMA operand,
   VALU SGPR -> VMEM, SALU write of M0 -> LDS-DMA, DPP, permlane, readlane, wide-store data) and the ones it
-  does not model;
+  does not model; a generator that schedules without counting wait states lets :func:`fill_hazards` insert
+  the padding the rules need (and :func:`operand_kinds` gives it the register kinds of ``$n`` operands);
 * **placement** (:func:`place`): put a label at a fixed byte offset of a 256-byte line (loop placement can
   matter by >10%);
 * **cache keys**: :class:`AsmBlock` is a ``NamedTuple`` of ``str`` (text, constraints, result type, key), so a
@@ -62,10 +63,12 @@ __all__ = [
     "DRAIN",
     "emit",
     "extract",
+    "fill_hazards",
     "hazards",
     "hazards_by_rule",
     "nops",
     "operand_block",
+    "operand_kinds",
     "place",
     "reads_writes",
     "regs_in",
@@ -314,7 +317,14 @@ class WaitStates:
     conversions with ``op_sel``) [``getDstSelForwardingOperand``]; the soft-clause rule under XNACK
     [``checkSoftClauseHazards``]; MFMA padding (``-amdgpu-mfma-padding-ratio``, off by default). There is no LLVM rule for
     a VALU write of a VGPR that a following VMEM reads as address or data (gfx9 interlocks it) or for a permlane result
-    read by a store: a ``s_nop`` placed there by hand is not checked."""
+    read by a store: a ``s_nop`` placed there by hand is not checked. A write of the data of a wide store by something
+    other than a VALU is not modeled either (the CDNA4 ISA guide asks 1 wait state for any write; LLVM does not model it),
+    and the guide asks 0 wait states for an SGPR-``soffset`` buffer store where LLVM, and so this model, asks 1.
+
+    One difference from LLVM's search: a path of the walk back from a consumer ends at the most recent write of the
+    register by any instruction, while LLVM keeps looking past writes that are not of the hazard's class (a VALU write,
+    then a load writing the same VGPR, then a permlane reading it: LLVM still pads for the VALU). Such a sequence is
+    a write after write, which is physically harmless (the later write wins), so the model is less strict only there."""
 
     xdl_read: int = 3
     gfx950: bool = True
@@ -773,6 +783,63 @@ def required_pads(
                 for cat in consumer_after:
                     after = max(after, _need(pkind, passes, _kind(reg, kinds), cat, False, ws) - n)
     return before, after
+
+
+def operand_kinds(constraints: str) -> dict:
+    """``{('$', n): 'v' | 's' | 'a'}`` for the operands of an LLVM constraint string, for ``kinds=`` of :func:`hazards` /
+    :func:`fill_hazards` (clobbers ``~{..}`` are not operands; a digit ties an input to that operand's kind). A pinned
+    register constraint such as ``{v0}`` is not supported (its kind would be read as ``{``)."""
+    kinds, n = {}, 0
+    for c in constraints.split(","):
+        if c.startswith("~"):
+            continue
+        c = c.lstrip("=&+")
+        kinds[("$", n)] = kinds[("$", int(c))] if c.isdigit() else c[0]
+        n += 1
+    return kinds
+
+
+def fill_hazards(
+    lines: Sequence[str],
+    ws: WaitStates = GFX950,
+    kinds: Optional[dict] = None,
+    max_rounds: int = 4,
+):
+    """``lines`` with the ``s_nop`` padding :func:`hazards` finds missing inserted right before each consumer, the
+    smallest padding that satisfies every rule of :class:`WaitStates` for the instruction order given (a generator
+    schedules, this pads; smallest in the straight-line code, while across a loop edge a pad goes before the consumer
+    even if only the entry path needs it). Violations are processed in order of the consumer line; a pad already inserted between a
+    producer and a later consumer counts for that consumer (one ``s_nop 2`` before the first of three
+    accumulator reads covers the next two), a producer after its consumer (a loop-carried hazard) gets no such credit,
+    so the padding is never short, and at worst a few wait states long. The result is checked again (up to
+    ``max_rounds`` passes) and :class:`ValueError` is raised if a rule is still violated. Branch targets and labels
+    keep their lines: a pad goes between a label and its first instruction, which every path into the label runs."""
+    lines = list(lines)
+    for _ in range(max_rounds):
+        found = hazards_by_rule(lines, ws, kinds, limit=1 << 30)
+        if not found:
+            return lines
+        by_consumer = {}
+        for _rule, i, _reg, need, got, j in found:
+            by_consumer.setdefault(i, []).append((need - got, j))
+        pad = {}
+        for i in sorted(by_consumer):
+            deficit = 0
+            for d, j in by_consumer[i]:
+                credit = sum(pad.get(k, 0) for k in range(j + 1, i + 1)) if 0 <= j < i else 0
+                deficit = max(deficit, d - credit)
+            if deficit > 0:
+                pad[i] = deficit
+        out = []
+        for i, ln in enumerate(lines):
+            if i in pad:
+                out += nops(pad[i])
+            out.append(ln)
+        lines = out
+    left = hazards_by_rule(lines, ws, kinds, limit=5)
+    if left:
+        raise ValueError(f"fill_hazards: {len(left)}+ violations left after {max_rounds} rounds: {left}")
+    return lines
 
 
 # ---------------------------------------------------------------------------------------------------------
