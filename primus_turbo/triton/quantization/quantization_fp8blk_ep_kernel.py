@@ -835,6 +835,21 @@ def _gather_tile():
     return int(v[0]), int(v[1]), int(v[2]) if len(v) > 2 else 8
 
 
+def _gather_t_gluon(xq, P, C, sl, preal, rowmap, m) -> bool:
+    """PRIMUS_TURBO_GATHER_T8 (default 1): the "s" / "t" parts without the row copy (store_q=False, x4 scale layout)
+    on the Gluon register-transpose kernel (gluon/quantization/gather_t_fp8_kernel.py; byte-identical outputs,
+    MBS4 EP4 pool ~193 -> ~152 us per call)."""
+    if os.environ.get("PRIMUS_TURBO_GATHER_T8", "1") == "0" or m & 1 or not m & 6 or preal is None or sl != 0:
+        return False
+    if xq.dtype != torch.float8_e4m3fn or xq.shape[0] * C >= 2**31 or C * P >= 2**31:
+        return False
+    if not (rowmap.is_contiguous() and preal.dtype == torch.int32):
+        return False
+    from primus_turbo.gluon.gate import gluon_ok
+
+    return gluon_ok()
+
+
 def gather_dual_fp8(
     xq: torch.Tensor,
     xs: torch.Tensor,
@@ -875,6 +890,11 @@ def gather_dual_fp8(
     dummy = next(t for t in (q, s, qT, sT) if t is not None)
     qa = q if q is not None else dummy
     s_, qT_, sT_ = (t if t is not None else dummy for t in (s, qT, sT))
+    if _gather_t_gluon(xq, P, C, sl, preal, rowmap, m):
+        from primus_turbo.gluon.quantization.gather_t_fp8_kernel import gather_t_fp8
+
+        gather_t_fp8(xq, xs, P, rowmap, preal, s, qT, sT, compact_t, m)
+        return q, s, qT, sT
     rb, cb, tnw = _gather_tile()
     # wide tiles for the x4 / byte scale layouts (validated); the packed layout keeps the 128 x 128 kernel
     if (rb, cb) != (1, 1) and sl in (0, 1) and P % (rb * 128) == 0 and C % (cb * 128) == 0:
