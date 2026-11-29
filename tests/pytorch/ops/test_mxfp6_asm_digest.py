@@ -45,6 +45,11 @@ def _generic(kcls, bias):
     return _sha(b.text, b.constraints, b.result_type)
 
 
+def _cat(m, n, k, k2, g):
+    b = T.ts_gemm_cat_asm(T.TsCat(k // 128, k2 // 128, m, n, g))
+    return _sha(b.text, b.constraints, b.result_type)
+
+
 # the variants of test_mxfp6_isa_budget._VARIANTS (the same arguments), name -> builder
 _BUILDERS = {
     "aiter": lambda: _entry("aiter", False, 4096, 4096, 3072),
@@ -57,6 +62,8 @@ _BUILDERS = {
     "tilescale_kc4_bias": lambda: _generic(4, True),
     "tilescale_kc8": lambda: _generic(8, False),
     "tilescale_kc8_bias": lambda: _generic(8, True),
+    "cat_flux_g32": lambda: _cat(16384, 3072, 3072, 12288, 32),
+    "cat_flux_g64": lambda: _cat(16384, 3072, 3072, 12288, 64),
 }
 
 _DIGESTS = {
@@ -70,10 +77,24 @@ _DIGESTS = {
     "tilescale_kc4_bias": "70dec1f4f292fc0de5fa7a3a3c8b8c6fd0016f53ae3c95c021c85a46aa040ac4",
     "tilescale_kc8": "11339be5fb4f7ae4d23931c52271477835ebb78ab7d210861b80d338337dfa47",
     "tilescale_kc8_bias": "42ff735e527a22ba0def07879da86d78055fbf47bf74e5d1b32baf6e09d9a63b",
+    "cat_flux_g32": "8edab777c9bc01d67563d7702a8427cb0d6c53039b6d9bbe39b79d7b2e65ebd8",
+    "cat_flux_g64": "aa63a05b6c9c3ff43f203e8838c4d8c1265b597ed35a4099bb56d3ba643c3bf8",
 }
 
 # One digest over the whole matrix the hazard test walks: every (layout, bias, K128 steps) of the entry generator and the generic block of each K-loop class it serves.
 _ENTRY_NB = (2, 4, 6, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 60, 96, 128)
+# the eight two-segment shapes of the hazard test (both segments' K steps, the segment switch, per-unit gate rows)
+_CAT_SHAPES = (
+    (16384, 3072, 3072, 12288, 32),
+    (16384, 3072, 3072, 12288, 64),
+    (2048, 3072, 3072, 12288, 256),
+    (16384, 3072, 3072, 12288, 1),
+    (1024, 512, 4096, 1024, 32),
+    (512, 256, 2048, 2048, 256),
+    (16384, 6144, 6144, 18432, 8),
+    (16384, 3584, 3584, 14336, 16),
+)
+_CAT_MATRIX_DIGEST = "b6d864e2ebfc6a86931f71104f781a29b4617a79b826bc5f1f97a1b5dfeae2d1"
 _MATRIX_DIGEST = "0c0e294bfc83ff661ec6a374e2791632ccea1547429bdbb62c994b11eef4c400"
 
 
@@ -107,3 +128,9 @@ def test_matrix_digest():
     got = _matrix()
     _print("matrix", got)
     assert got == _MATRIX_DIGEST, f"the generated text of the variant matrix changed ({got})"
+
+
+def test_cat_matrix_digest():
+    got = _sha(*(_cat(*shp) for shp in _CAT_SHAPES))
+    _print("cat_matrix", got)
+    assert got == _CAT_MATRIX_DIGEST, f"the generated text of the two-segment matrix changed ({got})"

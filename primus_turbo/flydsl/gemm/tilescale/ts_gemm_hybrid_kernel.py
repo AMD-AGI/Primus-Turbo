@@ -18,14 +18,17 @@ Each kernel is FlyDSL code that sets up one 256 x 256 output tile -- LDS stages,
 tile order -- and then runs the tile in one inline-asm block written by ``ts_gemm_hybrid_asm``. Kernels are compiled on
 first use through FlyDSL (and its on-disk cache) and kept per device.
 
-``ts_gemm_a6_generic``: A and B FP6 (A6W6), optional bias; one compiled kernel per (K-loop class, bias) serves every
-M, N multiple of 256 and every K of its class (a multiple of 512, K/128 = class mod 12, at least ``generic_kmin``).
-Its symbol is ``generic_kernel_name(kcls, bias)``, the name ``gemm_tilescale_utils.TILESCALE_KERNELS`` lists.
+* ``ts_gemm_a6_generic``: A and B FP6 (A6W6), optional bias; one compiled kernel per (K-loop class, bias) serves
+  every M, N multiple of 256 and every K of its class (a multiple of 512, K/128 = class mod 12, at least
+  ``generic_kmin``). Its symbol is ``generic_kernel_name(kcls, bias)``, the name
+  ``gemm_tilescale_utils.TILESCALE_KERNELS`` lists.
+* ``ts_gemm_a6w6_cat``: the two-segment A6W6 GEMM with the gated-residual epilogue, one kernel per shape (M, N, both
+  K and the gate-row count; any shape of ``ts_gemm_hybrid_asm.cat_shape_ok``).
 
 Operand buffers are the tilescale packs as bytes (``primus_turbo.pytorch.core.tilescale``): an FP6 operand is its C0
 plane ([rows, K/2]) followed by its C1 plane ([rows, K/4]); scale slabs are the packed per-tile slabs
-(``rows * K / 128`` dwords). The callers (``ts_gemm_hybrid_op``) validate shapes, sizes, alignment and devices; the functions
-here assume valid operands.
+(``rows * K / 128`` dwords). The callers (``ts_gemm_hybrid_op``, ``gemm_tilescale_impl``) validate shapes, sizes,
+alignment and devices; the functions here assume valid operands.
 """
 
 import functools
@@ -61,12 +64,20 @@ from primus_turbo.flydsl.gemm.gemm_mxfp6_hybrid_common import (
     c1_g2s_src,
     c1_read_off,
 )
-from primus_turbo.flydsl.gemm.tilescale.ts_gemm_hybrid_asm import generic_ref_nb, ts_gemm_asm
+from primus_turbo.flydsl.gemm.tilescale.ts_gemm_hybrid_asm import (
+    CAT_PRELOAD_GATE_ROWS,
+    TsCat,
+    cat_gate_rows_ok,
+    cat_shape_ok,
+    generic_ref_nb,
+    ts_gemm_asm,
+    ts_gemm_cat_asm,
+)
 from primus_turbo.flydsl.utils import buffer_ops
 from primus_turbo.flydsl.utils.gemm_helper_stock import address_kernel, current_stream, ir_value
 from primus_turbo.flydsl.utils.prims import udiv, umod
 
-__all__ = ["generic_kernel_name", "ts_gemm_a6_generic"]
+__all__ = ["cat_kernel_name", "generic_kernel_name", "ts_gemm_a6_generic", "ts_gemm_a6w6_cat"]
 
 # One workgroup per tile, one wave per SIMD.
 _ATTRS = {
@@ -168,6 +179,9 @@ _kernel = address_kernel
 
 _GENERIC_OPERANDS = [("A0", 2), ("A1", 2), ("B0", 2), ("B1", 2), ("C", 2), ("A_scale", 1), ("B_scale", 1),
                      ("c_m", 0), ("c_n", 0), ("c_k", 0)]  # fmt: skip
+_CAT_OPERANDS = _GENERIC_OPERANDS[:9] + [
+    ("A2", 1), ("B20", 1), ("B21", 1), ("SA2", 1), ("SB2", 1), ("X", 1), ("G", 1), ("Bias", 1), ("H", 1), ("ldg", 0),
+]  # fmt: skip
 
 
 def _run_block(blk, ins):
@@ -259,6 +273,104 @@ def _generic_launch(kcls: int, bias: bool):
     return launch
 
 
+# ── two-segment A6W6 with the gated-residual epilogue ──────────────────────────────────────────────────────────────
+
+# Tile order of the two-segment kernel: groups of 4 tile rows and 4 tile columns over the 8 XCDs (the MXFP4 GEMM's
+# pick for the same shape).
+_CAT_GROUP_N = 4
+
+
+def cat_kernel_name(m: int, n: int, k: int, k2: int, batch: int) -> str:
+    """Symbol of the two-segment kernel of one shape and gate-table row count."""
+    return f"ts_gemm_a6w6_cat_{m}x{n}x{k}x{k2}_b{batch}"
+
+
+def _cat_gate_row(ln, batch: int):
+    """``row % batch`` for this lane's row in its wave's first m-fragment (``wave_m * 128 + lane16``; a tile starts
+    at a multiple of 256 rows, so the tile-relative row decides). The block reaches the other fragments' rows from
+    it: + 16 rows for odd fragments when ``batch`` is 32, the same row when it is smaller (the 16-row step operand is
+    0), + ``(16 ii) % batch`` rows per store unit when it is larger."""
+    if 16 <= batch <= 128:
+        return ln.lane16  # wave_m * 128 is a multiple of batch
+    if batch > 128:
+        return ln.wave_m * fx.Int32(128) + ln.lane16
+    return umod(ln.lane16, batch)
+
+
+@functools.lru_cache(maxsize=None)
+def _cat_launch(m: int, n: int, k: int, k2: int, batch: int):
+    if not cat_shape_ok(m, n, k, k2, batch):
+        raise ValueError(f"no two-segment tilescale kernel for {m}x{n}x({k}+{k2}) with {batch} gate rows")
+    k2_0, k2_1, k128 = k // 2, k // 4, k // 128
+    attrs = dict(_ATTRS)  # a launch reads no mutable global (see _generic_launch)
+    blk = ts_gemm_cat_asm(TsCat(k128, k2 // 128, m, n, batch))
+    Lds = _lds_storage()
+    n_pids = (m // BM, n // BN)
+
+    def body(A0, A1, B0, B1, C, A_scale, B_scale, c_m, c_n, A2, B20, B21, SA2, SB2, X, G, Bias, H, ldg):
+        ln = _Lanes(fx.SharedAllocator().allocate(Lds).peek())
+        rd = ln.read_bases()
+        mb = ln.dma_bases()
+        vo = ln.dma_voffsets(k2_0, k2_1)
+        rs = [_srd(A0, m * k2_0), _srd(A1, m * k2_1), _srd(B0, n * k2_0), _srd(B1, n * k2_1)]
+        sa_rsrc = _srd(A_scale, m * k128 * 4)  # packed scales: (rows / 64) * (K / 128) * 256 bytes
+        sb_rsrc = _srd(B_scale, n * k128 * 4)
+        scv = ln.lane_id * fx.Int32(16)
+        wA = rocdl.readfirstlane(T.i32, ln.wave_m * fx.Int32(k128 * 512))
+        wB = rocdl.readfirstlane(T.i32, ln.wave_n * fx.Int32(k128 * 512))
+        srC = _srd(C, m * n * 2)
+        col0 = ln.store_cols()
+        vc = ln.store_voffsets(fx.Int32(n * 2), col0)
+        bm, bn = grouped_xcd_pid(
+            fx.block_idx.x, c_m, c_n, BM, BN, group_m=_GROUP_M, num_xcds=_NUM_XCDS, group_n=_CAT_GROUP_N,
+            n_pids=n_pids,
+        )  # fmt: skip
+        slot = rocdl.readfirstlane(T.i32, bm + bn * fx.Int32(65536))
+        # L2-prefetch voffsets: the block takes them and reads none (no L2 prefetch); dropping them changes the code.
+        lane, wave = ln.lane_id, ln.wave_id
+        l8 = umod(lane, 8) * fx.Int32(128)
+        q = udiv(lane, 8)
+        unused_l2pf = [
+            (umod(q, 4) * fx.Int32(4) + wave) * fx.Int32(16 * k2_0) + l8,
+            (umod(q, 2) * fx.Int32(4) + wave) * fx.Int32(32 * k2_1) + l8,
+            udiv(umod(q, 4), 2) * fx.Int32(128 * k2_0)
+            + (umod(q, 2) * fx.Int32(4) + wave) * fx.Int32(16 * k2_0)
+            + l8,
+            umod(q, 2) * fx.Int32(128 * k2_1) + wave * fx.Int32(32 * k2_1) + l8,
+        ]
+        ins = rd + mb + vo + rs + [sa_rsrc, sb_rsrc, scv, wA, wB, srC] + vc + [slot, slot] + unused_l2pf
+        # epilogue: x, the gate table (batch rows at row stride ldg from the gate column of row 0), bias, h
+        ins = ins + [_srd(X, m * n * 2), _srd(G, (fx.Int32(batch - 1) * ldg + fx.Int32(n)) * fx.Int32(2)),
+                     _srd(Bias, n * 2), _srd(H, m * n * 2)]  # fmt: skip
+        ins = ins + [_cat_gate_row(ln, batch) * (ldg * fx.Int32(2)) + col0 * fx.Int32(2), col0 * fx.Int32(2)]
+        # segment 1: A2 (C0 then C1), B2's planes, the scale slabs; the wave id; 16 gate rows in bytes
+        ins = ins + [
+            _srd(A2, m * k2 * 3 // 4), _srd(B20, n * k2 // 2), _srd(B21, n * k2 // 4), _srd(SA2, m * k2 // 32),
+            _srd(SB2, n * k2 // 32), rocdl.readfirstlane(T.i32, ln.wave_id),
+            rocdl.readfirstlane(T.i32, ldg * fx.Int32(32) if batch >= CAT_PRELOAD_GATE_ROWS else fx.Int32(0)),
+        ]  # fmt: skip
+        ins = ins + ln.full_line_deltas(fx.Int32(n * 2))
+        _run_block(blk, ins)
+
+    ts_gemm_a6w6_cat = _kernel(cat_kernel_name(m, n, k, k2, batch), _CAT_OPERANDS, body)
+
+    grid = n_pids[0] * n_pids[1]
+
+    @flyc.jit
+    def launch(
+        A0: fx.Int64, A1: fx.Int64, B0: fx.Int64, B1: fx.Int64, C: fx.Int64, A_scale: fx.Int64,
+        B_scale: fx.Int64, c_m: fx.Int32, c_n: fx.Int32, A2: fx.Int64, B20: fx.Int64, B21: fx.Int64,
+        SA2: fx.Int64, SB2: fx.Int64, X: fx.Int64, G: fx.Int64, Bias: fx.Int64, H: fx.Int64, ldg: fx.Int32,
+        stream: fx.Stream,
+    ):  # fmt: skip
+        ts_gemm_a6w6_cat(
+            A0, A1, B0, B1, C, A_scale, B_scale, c_m, c_n, A2, B20, B21, SA2, SB2, X, G, Bias, H, ldg,
+            value_attrs=attrs,
+        ).launch(grid=(grid, 1, 1), block=(256, 1, 1), stream=stream)  # fmt: skip
+
+    return launch
+
+
 # ── host entries ───────────────────────────────────────────────────────────────────────────────────────────────────
 # The kernels take every operand as its device address (Int64) and the plane bases are computed here, so a call
 # builds no tensor views and FlyDSL packs plain integers: data_ptr() and integer arithmetic, then one launch.
@@ -295,6 +407,20 @@ def generic_args(a, a_scale, b, b_scale, out, k: int, bias=None) -> tuple:
     return args + ((m // BM) * (n // BN),)
 
 
+def cat_args(
+    a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gate, out, h, k: int, k2: int
+) -> tuple:
+    """Launch arguments of ``ts_gemm_a6w6_cat`` (without the stream); the gate from its row 0, rows at its row
+    stride ``gate.stride(0)``."""
+    m, n = out.shape
+    pa, pb, pb2 = a.data_ptr(), b.data_ptr(), b2.data_ptr()
+    return (
+        pa, pa + m * k // 2, pb, pb + n * k // 2, out.data_ptr(), a_scale.data_ptr(), b_scale.data_ptr(), m, n,
+        a2.data_ptr(), pb2, pb2 + n * k2 // 2, a2_scale.data_ptr(), b2_scale.data_ptr(), x.data_ptr(),
+        gate.data_ptr(), bias.data_ptr(), h.data_ptr(), gate.stride(0),
+    )  # fmt: skip
+
+
 def ts_gemm_a6_generic(
     a: torch.Tensor,
     a_scale: torch.Tensor,
@@ -312,3 +438,39 @@ def ts_gemm_a6_generic(
     has_bias = bias is not None
     args = generic_args(a, a_scale, b, b_scale, out, k, bias) + (current_stream(dev),)
     _run((dev.index, "generic", kcls, has_bias), lambda: _generic_launch(kcls, has_bias), args)
+
+
+def ts_gemm_a6w6_cat(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    a2: torch.Tensor,
+    a2_scale: torch.Tensor,
+    b2: torch.Tensor,
+    b2_scale: torch.Tensor,
+    bias: torch.Tensor,
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    out: torch.Tensor,
+    h: torch.Tensor,
+    k: int,
+    k2: int,
+) -> None:
+    """The two-segment GEMM (run by the FLYDSL_HYBRID entry of ``gemm_fp6_cat_out_impl``): segment 0 over ``k``, segment 1 over ``k2``, both
+    A6W6 tilescale buffers; ``gate`` [batch, N] (``ts_gemm_hybrid_asm.cat_gate_rows_ok``) at row stride ``gate.stride(0)``;
+    M, N from ``out``."""
+    dev = out.device
+    m, n = out.shape
+    batch = gate.shape[0]
+    if not cat_gate_rows_ok(batch):
+        raise ValueError(
+            f"the two-segment tilescale kernel reads a power-of-two gate table of at most 256 rows, got {batch} "
+            "gate rows"
+        )
+    args = cat_args(a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gate, out, h, k, k2)
+    _run(
+        (dev.index, "cat", m, n, k, k2, batch),
+        lambda: _cat_launch(m, n, k, k2, batch),
+        args + (current_stream(dev),),
+    )
