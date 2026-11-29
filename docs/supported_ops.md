@@ -51,7 +51,8 @@ notes; the kernel backend behind each cell is in
 | | FP8 blockwise | ✅ | ✅ | ✅ | |
 | | MXFP8 | — | ✅ | ✅ | gfx1250: E4M3, BF16 inputs and output, weight dims multiples of 16 |
 | `gemm_fp4` | MXFP4 | — | ✅ | — | See [MXFP4 training](./features/mxfp4.md) |
-| `gemm_fp6` | MXFP6 (E2M3) | — | ✅ | — | M, N, K multiples of 256 |
+| `gemm_fp6` | MXFP6 (E2M3) | — | ✅ | — | M, N, K multiples of 256; `Float6QuantConfig.operand_layout` (`auto` / `aiter` / `tilescale`) picks the packed layout, `auto` plans it per GEMM |
+| `gemm_fp6_cat_out_impl` (kernel level, `primus_turbo.pytorch.kernels.gemm.gemm_fp6_cat_impl`) | MXFP6 (E2M3) | — | ✅ | — | Two-segment GEMM with a gated-residual epilogue: `out = x + gate[row % G] · (A @ Bᵀ + A2 @ B2ᵀ + bias)`, `h` stored for the gate's gradient. Its own dispatcher with three entries, none raced by autotune (they round differently): the default `FLYDSL` entry runs two native `gemm_fp6` calls plus a torch epilogue on AITER's layout, `AITER` two AITER ones; the opt-in `FLYDSL_HYBRID` entry runs the two-segment tilescale kernel on tilescale operands (shapes of `tilescale_cat_shape_ok`, gate table of a power-of-two row count up to 256; `mxfp6_cat_supported` answers for the shapes measured faster than two GEMMs, and answers False where autotune would decide the layout by timing) and has no fallback of its own: where it cannot take a call its `can_handle` is False and the dispatcher falls back to the `FLYDSL` entry (warned, a FALLBACK row, an error under `PRIMUS_TURBO_STRICT_DISPATCH`); a tilescale call the kernel refuses raises. The kernel op itself is private to that entry |
 | `mlp_fp4` | MXFP4 | — | ✅ | — | Dense GLU MLP with fused activation. See [MXFP4 training](./features/mxfp4.md) |
 
 ### 2.2 Grouped GEMM (MoE experts)
@@ -119,7 +120,9 @@ These are fwd-only utilities; the `_with_trans` variants also emit the transpose
 | | MXFP8 | — | ✅ | ✅ | |
 | `grouped_quantize_fp8` / `_with_trans`, `grouped_dequantize_fp8` | MXFP8 | — | ✅ | ✅ | Per-expert; on gfx1250 `_with_trans` fuses the MoE gather. See [MoE gather quantization](./moe_gather_quantization.md) |
 | `quantize_fp4`, `quantize_fp4_with_trans`, `dequantize_fp4` | MXFP4 | — | ✅ | ✅ | |
-| `quantize_mxfp6_row` / `_col` / `_dual`, `quantize_mxfp6_fused_dual` (kernel level, `primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl`) | MXFP6 (E2M3) | — | ✅ | — | Pack into `gemm_fp6_impl`'s operand layout; `gemm_fp6` calls them itself. Not in `turbo.ops` |
+| `quantize_mxfp6_row` / `_col` / `_dual`, `quantize_mxfp6_fused_dual` (kernel level, `primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl`) | MXFP6 (E2M3) | — | ✅ | — | Pack into `gemm_fp6_impl`'s operand layouts (AITER's blob, tilescale); `gemm_fp6` calls them itself. Not in `turbo.ops` |
+| `quantize_mxfp6_qk_norm_rope_bwd` (kernel level, same module) | MXFP6 (E2M3) | — | ✅ | — | Packer prologue: the q / k RMSNorm + RoPE backward (interleaved or half-split RoPE, head_dim 128 or 64) of d(mixed_qkv), then the dual pack; also returns the norm weights' fp32 partials and the QKV bias gradient. Takes the norm's per-row inverse RMS from `dit_qk_norm_rope(..., return_rstd=True)`. Not in `turbo.ops` |
+| `quantize_mxfp6_gate_mul` (kernel level, same module) | MXFP6 (E2M3) | — | ✅ | — | Packer prologue: the dual pack of `x * gate[row]` for a `[B, N]` gate (sbhd or bshd rows, optional column sums), the product never reaches HBM. Not in `turbo.ops` |
 | `grouped_quantize_fp4` / `_with_trans`, `grouped_dequantize_fp4` | MXFP4 | — | ✅ | ✅ | Fuses MoE gather. See [MoE gather quantization](./moe_gather_quantization.md) |
 | `weight_deosc_update`, `weight_deosc_close` | MXFP4 | ✅ | ✅ | — | Suppresses low-precision weight oscillation during training. See [MXFP4 training](./features/mxfp4.md#weight-de-oscillation) |
 | `weight_deosc_qdq` | MXFP4 | — | ✅ | — | Fused MXFP4 QDQ + tracking |
@@ -172,6 +175,7 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `gemm_fp8` | TURBO (MXFP8, gfx950), HIPBLASLT (tensorwise; MXFP8 on gfx950 only), CK (tensorwise / rowwise / blockwise; not gfx1250), TRITON (tensorwise / rowwise / blockwise), FLYDSL (tensorwise / MXFP8 on gfx950; MXFP8 on gfx1250) |
 | `gemm_fp4` | AITER (gfx950, NT layout), HIPBLASLT (not gfx942), FLYDSL (gfx950) |
 | `gemm_fp6` | FLYDSL (default, native kernel; gfx950), FLYDSL_HYBRID (opt-in: FlyDSL kernels with a generated asm hot loop, selected by a pin, `Float6QuantConfig.default_backend` or autotune; gfx950), AITER (gfx950) |
+| `gemm_fp6_cat_out_impl` | FLYDSL (default, two native GEMMs on AITER's layout; gfx950), AITER (two AITER GEMMs), FLYDSL_HYBRID (opt-in: the two-segment tilescale kernel; gfx950); no entry is autotuned |
 | `mlp_fp4` | FLYDSL (fused GLU + MXFP4 quantization, forward and backward; required, gfx950), HIPBLASLT (remaining GEMMs, default) |
 | `grouped_gemm` | CK (not gfx1250), HIPBLASLT, TRITON, FLYDSL (gfx950, gfx1250) |
 | `grouped_gemm_fp8` | CK (tensorwise / rowwise; not gfx1250), HIPBLASLT (tensorwise), TRITON (all formats; MXFP8 not on gfx942), FLYDSL (tensorwise / MXFP8 on gfx950; MXFP8 on gfx1250) |

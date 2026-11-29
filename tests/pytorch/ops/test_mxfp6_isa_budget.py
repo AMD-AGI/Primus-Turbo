@@ -15,13 +15,16 @@ depend on the FlyDSL version, and neither does the asm block: it is the generato
 as it is, so a changed generator shows as a changed count and the pin is exact. The kernel's total includes the shell
 FlyDSL compiles; the version of the CI image is not known and ``setup.py`` admits ``>=0.3.4.1,!=0.4.*,<0.6``, so the
 total is a band (``_COUNT_BAND``): it catches a kernel that grows or shrinks by more than that, not a one-instruction
-drift of the shell. The recorded counts were measured on FlyDSL 0.3.4.1 and 0.5.0 (identical on both). A change that
-moves a count deliberately updates the table below with its commit message saying why (the counts are those of the
-computed wait states: the asm block carries only the padding ``asm_block.fill_hazards`` computes). The test needs FlyDSL and the ROCm LLVM only: it compiles, it never
-launches, so it runs on any runner (the gfx950 GEMM tests skip on a gfx942 runner, this one does not).
+drift of the shell. The recorded counts were measured on FlyDSL 0.3.4.1 and 0.5.0 (identical on both, the two cat
+variants included). A change that moves a count deliberately updates the table below with its commit message saying why
+(the counts are those of the computed wait states: the asm block carries only the padding ``asm_block.fill_hazards``
+computes). The test needs FlyDSL and the ROCm LLVM only: it compiles, it never launches, so it runs on any runner (the
+gfx950 GEMM tests skip on a gfx942 runner, this one does not).
 
-Variants: the aiter-layout / kblk entry (``gemm_mxfp6_hybrid_kernel``: with and without a bias, short and deep K) and the tilescale generic kernels (``ts_gemm_hybrid_kernel``: K-loop classes 0, 4 and 8, each with and without a
-bias).
+Variants: the aiter-layout / kblk entry (``gemm_mxfp6_hybrid_kernel``: with and without a bias, short and deep K), the
+tilescale generic kernels (``ts_gemm_hybrid_kernel``: K-loop classes 0, 4 and 8, each with and without a bias) and the
+two-segment (cat) kernel at Flux 12B's single block (a gate table of 32 rows, preloaded, and of 64, one gate row loaded
+per store unit).
 """
 
 import os
@@ -40,9 +43,10 @@ pytest.importorskip("flydsl")
 _COUNT_BAND = 0.05
 
 # name -> (builder arguments, instructions in the kernel, instructions in its asm block) on FlyDSL 0.3.4.1 / 0.5.0
-# (the same on both).
+# (the same on both, the cat variants included).
 _ENTRY = "entry"
 _TS = "ts"
+_CAT = "cat"
 _VARIANTS = {
     "aiter": ((_ENTRY, "aiter", False, 4096, 4096, 3072), 3856, 3777),
     "aiter_bias": ((_ENTRY, "aiter", True, 4096, 4096, 3072), 4030, 3945),
@@ -54,6 +58,10 @@ _VARIANTS = {
     "tilescale_kc4_bias": ((_TS, 4, True), 3326, 3115),
     "tilescale_kc8": ((_TS, 8, False), 3153, 2947),
     "tilescale_kc8_bias": ((_TS, 8, True), 3327, 3116),
+    # the two-segment kernel of the cat dispatcher's FLYDSL_HYBRID entry: (M, N, K, K2, gate rows); a table of at most
+    # 32 rows is preloaded, a larger one loads a gate row per store unit
+    "cat_flux_g32": ((_CAT, 16384, 3072, 3072, 12288, 32), 9253, 9064),
+    "cat_flux_g64": ((_CAT, 16384, 3072, 3072, 12288, 64), 9325, 9136),
 }
 
 # one compile-only build in a fresh process, final ISA dumped to the directory given
@@ -75,6 +83,12 @@ _BUILD = textwrap.dedent(
             K=K, mn=(M, N), group_m=gm, num_xcds=xcd, group_n=gn, bias=bias, layout=layout
         )
         args = (base,) * 7 + (M, N) + ((base,) if bias else ()) + (_Stream(),)
+    elif kind == "cat":
+        M, N, k, k2, batch = a
+        from primus_turbo.flydsl.gemm.tilescale import ts_gemm_hybrid_kernel as K
+        launch = K._cat_launch(M, N, k, k2, batch)
+        # A0 A1 B0 B1 C A_scale B_scale c_m c_n A2 B20 B21 SA2 SB2 X G Bias H ldg stream
+        args = (base,) * 7 + (M, N) + (base,) * 9 + (N, 0)
     else:
         kcls, bias = a
         from primus_turbo.flydsl.gemm.tilescale import ts_gemm_hybrid_kernel as K
@@ -168,7 +182,10 @@ def test_isa_budget(tmp_path, name):
     assert meta["private_segment_fixed_size"] == 0, meta
     assert meta["vgpr_spill_count"] == 0 and meta["sgpr_spill_count"] == 0, meta
     # registers and LDS: the 256-thread, one-workgroup-per-CU budget of these kernels (512 VGPRs shared with AGPRs, 144 KiB)
-    assert meta["agpr_count"] <= 256 and meta["vgpr_count"] <= 480, meta
+    # (the two-segment kernel's epilogue holds the gate rows and the packed-fma temporaries on top of the accumulators:
+    # it uses the whole 512-register file, no spill, so its cap is the hardware's)
+    vgpr_cap = 512 if builder[0] == _CAT else 480
+    assert meta["agpr_count"] <= 256 and meta["vgpr_count"] <= vgpr_cap, meta
     assert meta["group_segment_fixed_size"] == 147456, meta
     # nothing runs after the block: the block writes M0 (LLVM reserves it and refuses it as a clobber), which is safe
     # only while no code of the compiler's follows it. A FlyDSL that starts emitting an epilogue after the block (a

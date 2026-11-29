@@ -604,6 +604,19 @@ def test_pack_roles_and_shared_packs():
     assert impl.mxfp6_shared_pack_layout(["tilescale", "fp4"], True) is None
 
 
+def test_cat_supported():
+    ts = ("tilescale", "tilescale")
+    assert impl.mxfp6_cat_supported(16384, 3072, 3072, 12288, 32, ts)
+    assert not impl.mxfp6_cat_supported(16384, 3072, 3072, 12288, 32, ("tilescale", "fp4"))
+    assert not impl.mxfp6_cat_supported(16384, 3072, 3072, 12288, 32, ("aiter", "tilescale"))
+    assert impl.mxfp6_cat_supported(8192, 3072, 3072, 12288, 32, ts)
+    assert impl.mxfp6_cat_supported(32768, 3072, 3072, 12288, 64, ts)  # 64 sequences
+    assert not impl.mxfp6_cat_supported(16384, 3072, 3072, 12288, 24, ts)  # gate rows not a power of two
+    assert not impl.mxfp6_cat_supported(16384 + 128, 3072, 3072, 12288, 32, ts)  # outside the rule
+    lo = impl.TILESCALE_CAT_ENVELOPE.m[0]
+    assert not impl.mxfp6_cat_supported(lo - 256, 3072, 3072, 12288, 32, ts)  # outside the measured envelope
+
+
 # ── the dispatcher (stubbed kernels) ─────────────────────────────────────────────────────────────────────────
 
 

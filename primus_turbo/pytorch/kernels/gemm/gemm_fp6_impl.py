@@ -142,7 +142,10 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl_stock import (
     GEMMFP4FlyDSLBackend,
     GEMMFP4KernelDispatcher,
 )
-from primus_turbo.pytorch.kernels.gemm.gemm_tilescale_utils import tilescale_kernel_for
+from primus_turbo.pytorch.kernels.gemm.gemm_tilescale_utils import (
+    TILESCALE_CAT_ENVELOPE,
+    tilescale_kernel_for,
+)
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     mxfp6_pack_layout,
     mxfp6_pack_sizes,
@@ -158,6 +161,7 @@ __all__ = [
     "Mxfp6Plan",
     "gemm_fp6_impl",
     "gemm_fp6_out_impl",
+    "mxfp6_cat_supported",
     "mxfp6_hybrid_reads_tilescale",
     "mxfp6_fp4_gemm_supported",
     "mxfp6_gemm_layout",
@@ -540,6 +544,35 @@ def mxfp6_shared_pack_layout(gemm_layouts: Sequence[str], is_a: bool) -> Optiona
     None when the GEMMs' layouts give it different ones (the pack cannot be shared)."""
     roles = {mxfp6_pack_role(g, is_a) for g in gemm_layouts}
     return roles.pop() if len(roles) == 1 else None
+
+
+def mxfp6_cat_supported(m: int, n: int, k: int, k2: int, batch: int, gemm_layouts: Sequence[str]) -> bool:
+    """Whether two MXFP6 GEMMs into one ``[m, n]`` output -- ``A @ B^T`` over ``k`` and ``A2 @ B2^T`` over ``k2``,
+    planned on ``gemm_layouts`` (their ``mxfp6_gemm_layout``) -- should run as the two-segment GEMM with the
+    gated-residual epilogue (``gemm_fp6_cat_out_impl``, the FLYDSL_HYBRID entry) for a gate table of ``batch`` rows:
+    both on the tilescale layout and the shape inside ``TILESCALE_CAT_ENVELOPE``, where the two-segment GEMM was
+    measured at least as fast as the separate GEMMs. A GEMM is planned on the tilescale layout only where
+    FLYDSL_HYBRID is the backend the dispatcher resolves for it, so a True answer means the cat op's hybrid entry
+    takes the shape (the envelope lies within the kernel's rule); the call's remaining checks (dtypes, gate stride,
+    overlaps, alignment) are the kernel's own, and a refused tilescale call raises: it has no fallback, the
+    two-GEMM entries read AITER's layout only. The two-segment GEMM is its own op (one fp32 accumulator, one rounding),
+    not a backend of the separate GEMMs: a caller opts in and asks this; everything else answers False and keeps
+    the separate GEMMs (or the cat op on AITER's layout, its FLYDSL entry). Does not check the device (the op is
+    gfx950-only and raises elsewhere).
+
+    False while autotune decides the layouts by timing (an op or global autotune request and no backend pinned: the
+    plan then races the hybrid on tilescale against native on AITER's layout, ``_hybrid_on_tilescale_wins``). The cat op
+    rounds once where two GEMMs round twice, and each rank races alone, so whether a block runs the cat op must not
+    depend on a measurement: under autotune the separate GEMMs run (their bits are the same on either layout). With a
+    backend pinned, a ``default_backend`` and no autotune, the answer is the same on every rank. The settings are read
+    here (plain Python, so ``torch.compile`` guards them), as ``mxfp6_gemm_layout`` reads them."""
+    if any(layout != "tilescale" for layout in gemm_layouts):
+        return False
+    choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP6)
+    pinned = choice is not None and choice.backend is not None
+    if not pinned and ((choice is not None and choice.auto_tune) or GlobalBackendManager.auto_tune_enabled()):
+        return False
+    return TILESCALE_CAT_ENVELOPE.contains(m, n, k, k2, batch)
 
 
 class Mxfp6Plan(NamedTuple):
