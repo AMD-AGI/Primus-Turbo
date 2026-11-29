@@ -57,9 +57,10 @@ def _emit_lds_repack(
     # 1 emits sc0, 16 emits sc1, 2 emits nt. Host-side preshuffle callers
     # (build_preshuffle_ab_kernel, the grouped mxfp8 kernels) keep the defaults: producer and
     # consumer are in one kernel, so a barrier is enough. A fused-kernel preshuffle role, whose
-    # producer is a peer rank and whose consumer may sit on another XCD, passes rd_cm=1 (sc0
-    # acquire) + st_cm=16 (sc1 write-through release) so the transpose itself carries the fence --
-    # no whole-L2 buffer_inv before it and no device-wide buffer_wbl2 after it.
+    # producer is a peer rank and whose consumer may sit on another XCD, passes rd_cm=1 (sc0) +
+    # st_cm=16 (sc1 write-through release), so no device-wide buffer_wbl2 is needed after it. sc0
+    # is group scope and does not bypass the CU's vector L1, so that role still issues one lane's
+    # buffer_inv sc1 after its flag poll, before the transpose.
     rd_cm=0,
     st_cm=0,
 ):
