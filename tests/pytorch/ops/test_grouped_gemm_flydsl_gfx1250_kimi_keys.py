@@ -149,7 +149,9 @@ def test_keys_serve_every_row_count_in_reach(kind, name, n, k):
     lo = math.ceil(keys[0] / gg._AVG_M_REACH)
     hi = math.floor(keys[-1] * gg._AVG_M_REACH)
 
-    def want(avg_m):  # the nearest key on a log scale, a tie to the smaller -- exactly as _nearest_avg_m picks it
+    def want(
+        avg_m,
+    ):  # the nearest key on a log scale, a tie to the smaller -- exactly as _nearest_avg_m picks it
         return min((max(m, avg_m) / min(m, avg_m), m) for m in keys)[1]
 
     for avg_m in range(lo - 20, hi + 20):
