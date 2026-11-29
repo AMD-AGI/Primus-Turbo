@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl
@@ -31,8 +30,8 @@ from flydsl.expr.typing import Constexpr, T
 from flydsl.expr.typing import Vector as Vec
 
 from ._consts import *  # noqa: F401,F403
-from ._device_helpers import *  # noqa: F401,F403
 from ._decoders import *  # noqa: F401,F403
+from ._device_helpers import *  # noqa: F401,F403
 
 
 @flyc.jit

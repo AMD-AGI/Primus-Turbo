@@ -16,19 +16,11 @@ the kernels for FlyDSL's same-directory dependency hashing. Split out in W3 Phas
 
 from __future__ import annotations
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
-import torch
-from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm
-from flydsl._mlir.dialects import rocdl as _rocdl
-from flydsl._mlir.dialects import vector as _vector
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.arith import _to_raw as _raw
-from flydsl.expr.rocdl import cluster as _cluster
-from flydsl.expr.rocdl import tdm_ops
-from flydsl.expr.typing import Constexpr, T
-from flydsl.expr.typing import Vector as Vec
+from flydsl.expr.typing import T
 
 from ._consts import *  # noqa: F401,F403
 from ._device_helpers import *  # noqa: F401,F403

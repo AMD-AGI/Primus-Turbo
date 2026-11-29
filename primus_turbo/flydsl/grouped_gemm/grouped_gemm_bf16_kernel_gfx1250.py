@@ -42,22 +42,10 @@ from __future__ import annotations
 import functools
 import warnings
 import weakref
-from collections.abc import Mapping
-from types import MappingProxyType
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm as _llvm
-from flydsl._mlir.dialects import rocdl as _rocdl
-from flydsl._mlir.dialects import vector as _vector
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.arith import _to_raw as _raw
-from flydsl.expr.rocdl import cluster as _cluster
-from flydsl.expr.rocdl import tdm_ops
-from flydsl.expr.typing import Constexpr, T
-from flydsl.expr.typing import Vector as Vec
 
 import primus_turbo.common.envs as envs
 
@@ -67,11 +55,11 @@ import primus_turbo.common.envs as envs
 # stays the public re-export shim: the host integration layer (entries, builders, launch wrappers, pickers,
 # nearest-matching, supported, arch gate) and every __all__ / internal name are unchanged.
 from .gfx1250._consts import *  # noqa: F401,F403,E402
-from .gfx1250._device_helpers import *  # noqa: F401,F403,E402
 from .gfx1250._decoders import *  # noqa: F401,F403,E402
-from .gfx1250._table_kernels import _launch_expert_table, _launch_m_tile_tables  # noqa: F401,E402
-from .gfx1250._kernel_vk import _launch_grouped_bf16_variable_k  # noqa: F401,E402
+from .gfx1250._device_helpers import *  # noqa: F401,F403,E402
 from .gfx1250._kernel_nt import _launch_grouped_gemm_bf16_nt  # noqa: F401,E402
+from .gfx1250._kernel_vk import _launch_grouped_bf16_variable_k  # noqa: F401,E402
+from .gfx1250._table_kernels import _launch_expert_table, _launch_m_tile_tables  # noqa: F401,E402
 
 
 @functools.lru_cache(maxsize=16)

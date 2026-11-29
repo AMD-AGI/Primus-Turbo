@@ -21,7 +21,6 @@ from types import MappingProxyType
 
 import torch
 
-
 _F16 = (torch.bfloat16, torch.float16)
 
 
