@@ -47,6 +47,7 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     xcd_remap_pid_u,
 )
 from primus_turbo.flydsl.autotune import Compile, Op, Race, Reference, Refine
+from primus_turbo.flydsl.autotune import runtime as autotune_runtime
 from primus_turbo.flydsl.autotune.engine import Entry
 from primus_turbo.flydsl.autotune.policies import NoArgs, Point, Synthetic
 from primus_turbo.flydsl.autotune.race import staged
@@ -4230,6 +4231,33 @@ def _check_packed_scale_tile(a_sp, b_sp, M, N, K, block_m, block_n, packed_block
             )
 
 
+# The launch a ``gemm_mxfp4_flydsl_kernel`` call ran with prepacked scales, beta = 0, no ``trans_c``, operand rows
+# of exactly K/2 bytes, K a multiple of 256 and the default tiles-per-WG cap: (M, N, K, out dtype,
+# allow_narrow_n_tile) -> (pick key, entry). The same call again runs the same entry as long as the op still holds it
+# for that key, which is all ``gemm_mxfp4_prepacked_out`` checks before replaying it.
+_MXFP4_PREPACKED_LAUNCH: dict = {}
+# ``runtime.clear()`` drops the records with the picks, so no retired entry is kept alive by them.
+autotune_runtime.register(clear_hook=_MXFP4_PREPACKED_LAUNCH.clear)
+
+
+def gemm_mxfp4_prepacked_out(a8, a_sp, b8, b_sp, out, M, N, K, *, allow_narrow_n_tile: bool = True) -> bool:
+    """Replay the launch ``gemm_mxfp4_flydsl_kernel(a, a_sp, b, b_sp, out=out, scales_prepacked=True, k=K,
+    allow_narrow_n_tile=allow_narrow_n_tile)`` made for this shape (``_MXFP4_PREPACKED_LAUNCH``): its compiled launch
+    called with the arguments that call builds --
+    ``a8`` / ``b8`` the contiguous int8 ``[M, K/2]`` / ``[N, K/2]`` codes, ``a_sp`` / ``b_sp`` the flat int32 packed
+    scales, ``out`` the contiguous ``[M, N]`` output -- on the current stream. Returns False, launching nothing,
+    where that call has not run yet, its entry was re-picked or dropped since, or a CUDA graph is being captured;
+    the caller then makes the full call. The caller has checked the operands as the entry would."""
+    rec = _MXFP4_PREPACKED_LAUNCH.get((M, N, K, out.dtype, allow_narrow_n_tile))
+    if rec is None or torch.cuda.is_current_stream_capturing():
+        return False
+    key, entry = rec
+    if entry.compiled is None or _GEMM_MXFP4.hit(key) is not entry:
+        return False
+    entry.compiled(a8, b8, out, a_sp, b_sp, M, N, torch.cuda.current_stream())
+    return True
+
+
 def gemm_mxfp4_flydsl_kernel(
     a: torch.Tensor,
     a_scale: torch.Tensor,
@@ -4446,6 +4474,18 @@ def gemm_mxfp4_flydsl_kernel(
         _GEMM_MXFP4.launch(entry, (a8, b8, out, a_raw, b_raw, a_sp, b_sp, M, N, rank_a, rank_b, stream))
         return out.t().contiguous() if trans_c else out
     _GEMM_MXFP4.launch(entry, _mxfp4_args(ops, out, scales_prepacked))
+    if (
+        scales_prepacked
+        and not beta_is_one
+        and not trans_c
+        and _row_b is None
+        and _k_real is None
+        and tpw_max == _MXFP4_GEMM_TPW_DEFAULT
+    ):
+        _MXFP4_PREPACKED_LAUNCH[(M, N, K, out_dtype, allow_narrow_n_tile)] = (
+            key,
+            entry,
+        )  # see gemm_mxfp4_prepacked_out
     return out.t().contiguous() if trans_c else out
 
 
@@ -4538,6 +4578,31 @@ def _get_mxfp4_preshuffle_launch(
     return launch_mxfp4_preshuffle
 
 
+def mxfp4_packed_scale_tile(
+    M: int,
+    N: int,
+    K: int,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+    accum: bool = False,
+    allow_narrow_n_tile: bool = True,
+):
+    """``(block_m, block_n, b_ilv)`` of the packed scale layout ``scales_prepacked=True`` reads for this GEMM shape
+    and ``allow_narrow_n_tile``: the tile ``preshuffle_mxfp4_scales`` packs for. A producer that writes the packed
+    layout itself for one tile (e.g. a quantiser) checks its tile against this before it passes
+    ``scales_prepacked``, with the option the GEMM call will get."""
+    Kw = (K + 255) // 256 * 256
+    k_real = None if K == Kw else K
+    block_n = _mxfp4_pick_block_n(M, N, Kw, allow_narrow=allow_narrow_n_tile)
+    block_m = _mxfp4_pick_block_m(M, N, Kw)
+    out_fp16 = out_dtype == torch.float16
+    return (
+        block_m,
+        block_n,
+        mxfp4_packed_scale_ilv(Kw, out_fp16=out_fp16, accum=accum, k_real=k_real, block_n=block_n),
+    )
+
+
 def preshuffle_mxfp4_scales(
     a_scale: torch.Tensor,
     b_scale: torch.Tensor,
@@ -4623,6 +4688,53 @@ def preshuffle_mxfp4_scales(
         a_scale.view(torch.int8),
         a_sp,
         b_scale.view(torch.int8),
+        b_sp,
+        M,
+        N,
+        torch.cuda.current_stream(),
+    )
+    return a_sp, b_sp
+
+
+def preshuffle_mxfp4_scales_for_tile(
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
+    *,
+    block_m: int,
+    block_n: int,
+    b_ilv: int,
+) -> "tuple[torch.Tensor, torch.Tensor]":
+    """``preshuffle_mxfp4_scales`` for an explicit tile and B interleave instead of this GEMM's pick.
+
+    For a kernel that reads this packed scale layout with a tile of its own (the MXFP6 ``kblk`` GEMM: the 256 tile,
+    B interleave off), so no default of this file's GEMM reaches its layout. Canonical E8M0 ``[M, K/32]`` /
+    ``[N, K/32]`` in; flat int32 ``ceil(M / block_m) * 256 * K128`` / ``ceil(N / block_n) * 256 * K128`` out, with
+    K128 the 128-blocks of K rounded up to 256."""
+    assert a_scale.shape[1] * 32 == K and b_scale.shape[1] * 32 == K, (
+        f"scale K mismatch: a {a_scale.shape}, b {b_scale.shape} for K={K}"
+    )
+    k128 = (K + 255) // 256 * 2
+    sc_row = K // 32
+    launch = _get_mxfp4_preshuffle_launch(
+        b_ilv=b_ilv,
+        sc_row=sc_row,
+        src_unit=_mxfp4_sc_unit(sc_row),
+        k128=k128,
+        block_n=block_n,
+        block_m=block_m,
+    )
+    a_sp = torch.empty(ceildiv(M, block_m) * 256 * k128, dtype=torch.int32, device=a_scale.device)
+    b_sp = torch.empty(ceildiv(N, block_n) * 256 * k128, dtype=torch.int32, device=b_scale.device)
+    run_compiled(
+        _MXFP4_PRESHUF_COMPILED,
+        (b_ilv, sc_row, k128, block_n, block_m, M, N),
+        launch,
+        a_scale.contiguous().view(torch.int8),
+        a_sp,
+        b_scale.contiguous().view(torch.int8),
         b_sp,
         M,
         N,

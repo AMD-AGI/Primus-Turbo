@@ -23,6 +23,21 @@ The dual packer reads the input once and emits both directions from one staged t
 column direction never materialises ``x.t().contiguous()``. Its arithmetic is that of
 AITER's own packer (``aiter.quant_mxfp6_gemm``) with the Hadamard normalised by fp32
 ``1/sqrt(32)``.
+
+Each direction can instead be packed into the tilescale layout (``primus_turbo.pytorch.core.tilescale``) that
+the tilescale GEMMs read, named per direction: ``"aiter"`` (the blob, the default), ``"ts_a"`` (tilescale, the
+operand is the GEMM's A) or ``"ts_b"`` (tilescale, the GEMM's B). The codes and scales are the same either way;
+only where the bytes go differs. A tilescale direction needs its contraction extent a multiple of 256. The
+allocating packers (plain and fused prologue) take a layout per direction.
+
+**Per-direction precision.** ``"fp4_a"`` / ``"fp4_b"`` pack a direction as MXFP4 (E2M1) instead, in the tilescale
+layout of an A4W4 GEMM's A / B operand: codes row-major ``[rows, K/2]`` (rows padded to 256) and the scale slab of
+that role, role B at the interleave ``tilescale.ts_b_ilv(K)``. That is the operand layout of the A4W4 GEMMs of
+``gemm_fp6_impl(layout="fp4")``. So one read of a tensor gives MXFP6 rows for the forward and MXFP4 columns for a
+backward GEMM (or MXFP4 both ways, a gradient for an A4W4 dgrad and wgrad). The MXFP4 quantization is AITER's
+MXFP4 packer's -- the 32-point Hadamard along the contraction axis normalised *before* the butterfly, the rotated
+values rounded to bf16, an RCEIL E8M0 scale (``ceil_pow2(amax / 6)``), round to nearest -- not the MXFP6 one with
+fewer bits, so both operands of an A4W4 GEMM must come from these packers (or carry the same rotation).
 """
 
 from enum import IntEnum
@@ -42,6 +57,8 @@ from primus_turbo.pytorch.core.low_precision import (
 from primus_turbo.pytorch.core.utils import is_gfx950_device
 
 __all__ = [
+    "MXFP4_LAYOUTS",
+    "MXFP6_LAYOUTS",
     "check_mxfp6_support",
     "mxfp6_pack_layout",
     "mxfp6_pack_sizes",
@@ -123,13 +140,35 @@ def _require_supported(device: torch.device) -> None:
         raise RuntimeError(reason)
 
 
-def mxfp6_pack_sizes(rows: int, k: int) -> Tuple[int, int]:
+# Packed operand layouts by name, and the code the packer kernel takes for each. "fp4_*" directions are MXFP4.
+MXFP6_LAYOUTS = {"aiter": 0, "ts_a": 1, "ts_b": 2, "fp4_a": 3, "fp4_b": 4}
+MXFP4_LAYOUTS = ("fp4_a", "fp4_b")
+
+
+def _layout_code(layout: str, k: int) -> int:
+    if layout not in MXFP6_LAYOUTS:
+        raise ValueError(f"MXFP6 pack layout must be one of {sorted(MXFP6_LAYOUTS)}, got {layout!r}")
+    if layout != "aiter" and k % MXFP6_TILE_SIZE:
+        raise ValueError(
+            f"the tilescale layout needs the contraction extent a multiple of {MXFP6_TILE_SIZE}, got {k}"
+        )
+    return MXFP6_LAYOUTS[layout]
+
+
+def mxfp6_pack_sizes(rows: int, k: int, layout: str = "aiter") -> Tuple[int, int]:
     """Byte sizes of the (operand, scale) blobs for a ``[rows, k]`` operand contracting ``k``.
 
-    Both include the ``MXFP6_GUARD_K_TILES`` trailing tiles per row of tiles: never read by the
-    GEMM, but it derives its row-tile stride from ``ceil(k / 128) + 2``. Pure integer
-    arithmetic, so it also works on SymInts inside a fake kernel.
+    AITER's blob (``layout="aiter"``) includes the ``MXFP6_GUARD_K_TILES`` trailing tiles per row
+    of tiles: never read by the GEMM, but it derives its row-tile stride from
+    ``ceil(k / 128) + 2``. A tilescale pack ("ts_a" / "ts_b") has rows padded to 256 and no
+    guard tiles; an MXFP4 one ("fp4_a" / "fp4_b") likewise, at half a byte per code. Pure
+    integer arithmetic, so it also works on SymInts inside a fake kernel.
     """
+    if layout != "aiter":
+        _layout_code(layout, k)
+        rows_padded = _ceil(rows, MXFP6_TILE_SIZE)
+        code_bytes = rows_padded * k // 2 if layout in MXFP4_LAYOUTS else rows_padded * k * 3 // 4
+        return code_bytes, rows_padded * k // MXFP6_BLOCK_SIZE
     n_row_tiles = _ceil(rows, MXFP6_TILE_SIZE) // MXFP6_TILE_SIZE
     n_k_tiles = _ceil(k, MXFP6_K_TILE_SIZE) // MXFP6_K_TILE_SIZE + MXFP6_GUARD_K_TILES
     return (
@@ -160,9 +199,9 @@ _PACK_LAYOUT_ATTR = "_mxfp6_pack_layout"
 
 
 def tag_mxfp6_pack(layout: str, *blobs: torch.Tensor) -> None:
-    """Record on each blob the pack layout (``"aiter"``) it is written in. A Python attribute of the tensor object:
-    it follows the blob through the GEMM custom ops and ``save_for_backward`` in eager mode, and is not set while
-    torch.compile traces (the checks then rely on the blob sizes alone)."""
+    """Record on each blob the pack layout (a key of ``MXFP6_LAYOUTS``) it is written in. A Python attribute of the
+    tensor object: it follows the blob through the GEMM custom ops and ``save_for_backward`` in eager mode, and is not
+    set while torch.compile traces (the checks then rely on the blob sizes alone)."""
     if torch.compiler.is_compiling():
         return
     for blob in blobs:
@@ -195,23 +234,30 @@ def _normalize_axis(axis: int) -> int:
 
 
 @torch.library.custom_op("primus_turbo::quantize_mxfp6_impl", mutates_args=(), device_types="cuda")
-def quantize_mxfp6_impl(x: torch.Tensor, axis: int) -> Tuple[torch.Tensor, torch.Tensor]:
+def quantize_mxfp6_impl(
+    x: torch.Tensor, axis: int, layout: str = "aiter"
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """Pack ``x[R, C]`` contracting ``axis`` (1/-1: C, the row direction; 0/-2: R, the column one).
 
-    Returns ``(packed, scale)`` 1-D uint8 blobs sized by ``mxfp6_pack_sizes``.
+    Returns ``(packed, scale)`` 1-D uint8 blobs in ``layout``, sized by ``mxfp6_pack_sizes``.
     """
-    _normalize_axis(axis)
+    is_row = _normalize_axis(axis) == 1
     _check_input(x)
+    code = _layout_code(layout, x.shape[1] if is_row else x.shape[0])
     _require_supported(x.device)
-    packed, scale = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6(x.contiguous(), axis)
+    packed, scale = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6(x.contiguous(), axis, code)
     return packed, scale
 
 
 @quantize_mxfp6_impl.register_fake
-def _quantize_mxfp6_impl_fake(x: torch.Tensor, axis: int) -> Tuple[torch.Tensor, torch.Tensor]:
+def _quantize_mxfp6_impl_fake(
+    x: torch.Tensor, axis: int, layout: str = "aiter"
+) -> Tuple[torch.Tensor, torch.Tensor]:
     rows, cols = x.shape
     packed_bytes, scale_bytes = (
-        mxfp6_pack_sizes(rows, cols) if _normalize_axis(axis) == 1 else mxfp6_pack_sizes(cols, rows)
+        mxfp6_pack_sizes(rows, cols, layout)
+        if _normalize_axis(axis) == 1
+        else mxfp6_pack_sizes(cols, rows, layout)
     )
     return (
         x.new_empty((packed_bytes,), dtype=torch.uint8),
@@ -222,47 +268,60 @@ def _quantize_mxfp6_impl_fake(x: torch.Tensor, axis: int) -> Tuple[torch.Tensor,
 @torch.library.custom_op("primus_turbo::quantize_mxfp6_dual_impl", mutates_args=(), device_types="cuda")
 def quantize_mxfp6_dual_impl(
     x: torch.Tensor,
+    row_layout: str = "aiter",
+    col_layout: str = "aiter",
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack ``x[M, N]`` in both directions from one read.
 
     Returns ``(row_packed, row_scale, col_packed, col_scale)``: the row pair contracts N
-    (sized ``mxfp6_pack_sizes(M, N)``), the column pair contracts M (``mxfp6_pack_sizes(N, M)``).
+    (sized ``mxfp6_pack_sizes(M, N, row_layout)``), the column pair contracts M
+    (``mxfp6_pack_sizes(N, M, col_layout)``).
     """
     _check_input(x)
+    row_code = _layout_code(row_layout, x.shape[1])
+    col_code = _layout_code(col_layout, x.shape[0])
     _require_supported(x.device)
-    row_p, row_s, col_p, col_s = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6_dual(x.contiguous())
+    row_p, row_s, col_p, col_s = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6_dual(
+        x.contiguous(), row_code, col_code
+    )
     return row_p, row_s, col_p, col_s
 
 
 @quantize_mxfp6_dual_impl.register_fake
 def _quantize_mxfp6_dual_impl_fake(
     x: torch.Tensor,
+    row_layout: str = "aiter",
+    col_layout: str = "aiter",
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     rows, cols = x.shape
-    row_p, row_s = mxfp6_pack_sizes(rows, cols)
-    col_p, col_s = mxfp6_pack_sizes(cols, rows)
+    row_p, row_s = mxfp6_pack_sizes(rows, cols, row_layout)
+    col_p, col_s = mxfp6_pack_sizes(cols, rows, col_layout)
     return tuple(x.new_empty((size,), dtype=torch.uint8) for size in (row_p, row_s, col_p, col_s))
 
 
-def quantize_mxfp6_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Pack ``x[R, C]`` contracting C. Returns ``(packed, scale)``, tagged ``"aiter"`` (``tag_mxfp6_pack``)."""
-    packs = quantize_mxfp6_impl(x, 1)
-    tag_mxfp6_pack("aiter", *packs)
+def quantize_mxfp6_row(x: torch.Tensor, layout: str = "aiter") -> Tuple[torch.Tensor, torch.Tensor]:
+    """Pack ``x[R, C]`` contracting C. Returns ``(packed, scale)``, tagged with ``layout`` (``tag_mxfp6_pack``)."""
+    packs = quantize_mxfp6_impl(x, 1, layout)
+    tag_mxfp6_pack(layout, *packs)
     return packs
 
 
-def quantize_mxfp6_col(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def quantize_mxfp6_col(x: torch.Tensor, layout: str = "aiter") -> Tuple[torch.Tensor, torch.Tensor]:
     """Pack ``x[R, C]`` contracting R: ``quantize_mxfp6_row(x.T)`` without materialising ``x.T``."""
-    packs = quantize_mxfp6_impl(x, 0)
-    tag_mxfp6_pack("aiter", *packs)
+    packs = quantize_mxfp6_impl(x, 0, layout)
+    tag_mxfp6_pack(layout, *packs)
     return packs
 
 
-def quantize_mxfp6_dual(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack ``x`` in both directions at once: ``(row_packed, row_scale, col_packed, col_scale)``, tagged ``"aiter"``."""
-    packs = quantize_mxfp6_dual_impl(x)
-    tag_mxfp6_pack("aiter", *packs)
-    return packs
+def quantize_mxfp6_dual(
+    x: torch.Tensor, row_layout: str = "aiter", col_layout: str = "aiter"
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack ``x`` in both directions at once: ``(row_packed, row_scale, col_packed, col_scale)``,
+    each direction in its own layout (``MXFP6_LAYOUTS``), tagged with it (``tag_mxfp6_pack``)."""
+    row_p, row_s, col_p, col_s = quantize_mxfp6_dual_impl(x, row_layout, col_layout)
+    tag_mxfp6_pack(row_layout, row_p, row_s)
+    tag_mxfp6_pack(col_layout, col_p, col_s)
+    return row_p, row_s, col_p, col_s
 
 
 def mxfp6_col_sum_rows(m: int) -> int:
@@ -303,10 +362,14 @@ def quantize_mxfp6_fused_dual_impl(
     bias: Optional[torch.Tensor],
     prologue: int,
     want_col_sum: bool,
+    row_layout: str = "aiter",
+    col_layout: str = "aiter",
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Dual pack of ``prologue(x, aux, bias)``; see :func:`quantize_mxfp6_fused_dual`."""
     _check_input(x)
     prologue = _check_fused_operands(x, aux, bias, prologue)
+    row_code = _layout_code(row_layout, x.shape[1])
+    col_code = _layout_code(col_layout, x.shape[0])
     _require_supported(x.device)
     blobs = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6_fused_dual(
         x.contiguous(),
@@ -314,6 +377,8 @@ def quantize_mxfp6_fused_dual_impl(
         None if bias is None else bias.contiguous(),
         int(prologue),
         want_col_sum,
+        row_code,
+        col_code,
     )
     return tuple(blobs)
 
@@ -325,9 +390,11 @@ def _quantize_mxfp6_fused_dual_impl_fake(
     bias: Optional[torch.Tensor],
     prologue: int,
     want_col_sum: bool,
+    row_layout: str = "aiter",
+    col_layout: str = "aiter",
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     rows, cols = x.shape
-    row_p, row_s, col_p, col_s = _quantize_mxfp6_dual_impl_fake(x)
+    row_p, row_s, col_p, col_s = _quantize_mxfp6_dual_impl_fake(x, row_layout, col_layout)
     col_sum_shape = (mxfp6_col_sum_rows(rows), cols) if want_col_sum else (0, 0)
     return row_p, row_s, col_p, col_s, x.new_empty(col_sum_shape, dtype=torch.float32)
 
@@ -338,6 +405,8 @@ def quantize_mxfp6_fused_dual(
     bias: Optional[torch.Tensor] = None,
     prologue: MXFP6Prologue = MXFP6Prologue.IDENTITY,
     want_col_sum: bool = False,
+    row_layout: str = "aiter",
+    col_layout: str = "aiter",
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Dual pack with an elementwise prologue applied while the input is staged.
 
@@ -356,8 +425,12 @@ def quantize_mxfp6_fused_dual(
     gradient of the layer, whose source tensor the fusion keeps out of HBM. It is a different
     (fp32, tile-ordered) summation than an eager reduction. Otherwise the fifth output is empty.
 
-    Returns ``(row_packed, row_scale, col_packed, col_scale, col_sum)``; the four blobs are tagged ``"aiter"``.
+    ``row_layout`` / ``col_layout``: each direction's layout (``MXFP6_LAYOUTS``), as for
+    ``quantize_mxfp6_dual``; the column sums do not depend on them.
+
+    Returns ``(row_packed, row_scale, col_packed, col_scale, col_sum)``; the four blobs are tagged with their layouts.
     """
-    out = quantize_mxfp6_fused_dual_impl(x, aux, bias, int(prologue), want_col_sum)
-    tag_mxfp6_pack("aiter", *out[:4])
+    out = quantize_mxfp6_fused_dual_impl(x, aux, bias, int(prologue), want_col_sum, row_layout, col_layout)
+    tag_mxfp6_pack(row_layout, out[0], out[1])
+    tag_mxfp6_pack(col_layout, out[2], out[3])
     return out
