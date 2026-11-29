@@ -606,6 +606,7 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
                     config.granularity,
                     axis=-2,
                     block_size=config.block_size,
+                    scaling_recipe=x_t_rec,
                     group_lens=group_lens,
                 )
             else:

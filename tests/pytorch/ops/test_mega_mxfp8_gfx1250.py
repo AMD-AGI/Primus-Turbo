@@ -129,8 +129,12 @@ def check_stages(group, T, H, I, E, topk, seed, skew=False):
     )
     from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import DispatchHandle
     from primus_turbo.flydsl.quantization import mxfp8_quant_gfx1250 as Q
+    from primus_turbo.pytorch.kernels.fused_mega_moe import advance_weight_generation
     from primus_turbo.pytorch.kernels.fused_mega_moe import fused_mega_moe_gfx1250_fp8_impl as MX
 
+    # a step of its own: the MX weight cache is keyed by address and shape, which this call's fresh weights may
+    # share with an earlier call's
+    advance_weight_generation()
     world = group.size()
     x, topk_idx, topk_w, w1, w2, dy = _inputs(T, H, I, E, topk, seed + 101 * group.rank(), skew, E // world)
     l1, dw, handle, x_col, _ = MX.stage1_forward(x, w1, group, topk_idx, topk_w)
@@ -244,6 +248,38 @@ def _op_step(group, x, topk_idx, topk_w, w1, w2, dy, activation=SWIGLU, fuse=Fal
 
     advance_weight_generation()
     return _op_grads(*_op_forward(group, x, topk_idx, topk_w, w1, w2, activation, fuse), dy, fuse)
+
+
+def test_unaligned_main_grad_keeps_ordinary_wgrad_ep1(ep1_group):
+    """A bf16 ``main_grad`` that is not 16-byte aligned (a view into a gradient bucket at an odd offset) is not an
+    accumulation target: the MX wgrad GEMMs write 16-byte aligned outputs only. The stages then return the ordinary
+    gradients, bit-equal to the run without the pattern, and leave the weights unmarked."""
+    from primus_turbo.pytorch.kernels.fused_mega_moe import advance_weight_generation
+    from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8 import (
+        fused_mega_moe_fp8_stage1,
+        fused_mega_moe_fp8_stage2,
+    )
+
+    x, topk_idx, topk_w, w1, w2, dy = _inputs(1024, 7168, 2048, 32, 8, 11)
+    want = _op_step(ep1_group, x, topk_idx, topk_w, w1, w2, dy)
+    advance_weight_generation()
+    leaves = [t.clone().requires_grad_() for t in (x, topk_w, w1, w2)]
+    for w in leaves[2:]:
+        bucket = torch.zeros(w.numel() + 8, dtype=w.dtype, device=w.device)
+        w.main_grad = bucket[1 : 1 + w.numel()].view_as(w)  # 2 bytes into the bucket
+        assert w.main_grad.is_contiguous() and w.main_grad.data_ptr() % 16
+        w.grad_added_to_main_grad = False
+    stage1 = fused_mega_moe_fp8_stage1(
+        leaves[0], topk_idx, leaves[1], leaves[2], ep1_group, "megatron", activation=SWIGLU
+    )
+    y = fused_mega_moe_fp8_stage2(
+        *stage1, topk_idx, leaves[1], leaves[3], ep1_group, SWIGLU, fuse_wgrad_accum_pattern="megatron"
+    )
+    y.backward(dy)
+    for name, w, ref in zip(("dW1", "dW2"), leaves[2:], want[3:]):
+        assert not w.grad_added_to_main_grad, f"{name}: marked as accumulated"
+        assert not w.main_grad.any(), f"{name}: main_grad was written"
+        assert torch.equal(w.grad, ref), f"{name} differs from the run without the pattern"
 
 
 @pytest.mark.parametrize("fuse", [False, True])

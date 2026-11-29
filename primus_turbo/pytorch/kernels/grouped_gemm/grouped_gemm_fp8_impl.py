@@ -498,6 +498,13 @@ class GroupedGEMMFP8TritonBackend(KernelBackend):
         )
 
 
+def _scale_layout(a_scales, b_scales) -> tuple:
+    """The scales' ranks, for the tune caches' keys: equal shapes and dtypes come in two MX layouts on gfx1250 (raw
+    scales, and the packed rank-4 ones its FlyDSL kernels alone read), and a cached choice runs without
+    ``can_handle``."""
+    return getattr(a_scales, "ndim", None), getattr(b_scales, "ndim", None)
+
+
 def _mx1250_grouped_ok(a, a_scales, b, b_scales, group_offs, out_dtype, kwargs) -> bool:
     """Whether gfx1250's ``grouped_gemm_mxfp8_gfx1250`` takes this fwd / dgrad: ``a [M, K]`` read under
     ``group_offs``, ``b [G, N, K]``, both in gfx1250's MX GEMM layout (N % 32 == 0 for b's packed scales), a bf16
@@ -667,8 +674,9 @@ class GroupedGEMMFP8KernelDispatcher(BaseGroupedGEMMKernelDispatcher):
         n = b.shape[-2] if trans_b else b.shape[-1]
         k = a.shape[0] if trans_a else a.shape[1]
         b_k_blocked = kwargs.get("b_k_blocked", False)
-        # bs, m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity, b layout
-        return (bs, m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, False, granularity, b_k_blocked)
+        # bs, m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity, b layout, scale layout
+        key = (bs, m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, False, granularity, b_k_blocked)
+        return (*key, _scale_layout(a_scales, b_scales))
 
 
 class GroupedGEMMFP8VariableKTritonBackend(KernelBackend):
@@ -990,7 +998,8 @@ class GroupedGEMMFP8VariableKKernelDispatcher(BaseGroupedGEMMVariableKKernelDisp
         k = a.shape[0] if trans_a else a.shape[1]
         if trans_c:
             m, n = n, m
-        return (bs, m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity)
+        key = (bs, m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity)
+        return (*key, _scale_layout(a_scales, b_scales))
 
 
 _torch_custom_op_wrapper = torch.library.custom_op

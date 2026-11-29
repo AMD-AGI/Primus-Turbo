@@ -81,6 +81,13 @@ def _slice_cols(t: torch.Tensor, cols: int) -> torch.Tensor:
     return t if t.shape[-1] == cols else t[:, :cols].contiguous()
 
 
+def _mx_wgrad_accum_supported(w: torch.Tensor) -> bool:
+    """Whether gfx1250's MX wgrad GEMM can add into ``w.main_grad``: it writes 16-byte aligned outputs only.
+    ``_wgrad_accum_target`` has checked the rest (a contiguous bf16 buffer of ``w``'s shape on its device). A
+    ``main_grad`` that is a view into a gradient bucket at another offset keeps the ordinary gradient."""
+    return w.main_grad.data_ptr() % 16 == 0
+
+
 class _GatheredExpertBiasFunction(torch.autograd.Function):
     """``y + sum_k p_k * bias[topk_idx_k]`` on the token's own rank, the fc2-bias term of the experts.
 
@@ -238,7 +245,10 @@ class FusedMegaMoEFP8Stage1Function(torch.autograd.Function):
                 ctx.num_topk = topk_idx.shape[-1]
                 ctx.hidden, ctx.inter = hidden, inter
                 ctx.w1_main_grad = _wgrad_accum_target(
-                    w1, state.w1_wgrad_accum_pattern, ctx.needs_input_grad[3], supported=lambda _: True
+                    w1,
+                    state.w1_wgrad_accum_pattern,
+                    ctx.needs_input_grad[3],
+                    supported=_mx_wgrad_accum_supported,
                 )
                 ctx.save_for_backward(w1)
             # handle tensors are non-differentiable index/table tensors
@@ -352,7 +362,10 @@ class FusedMegaMoEFP8Stage2Function(torch.autograd.Function):
                 ctx.handle = handle
                 ctx.hidden, ctx.inter = hidden, inter
                 ctx.w2_main_grad = _wgrad_accum_target(
-                    w2, state.w2_wgrad_accum_pattern, ctx.needs_input_grad[4], supported=lambda _: True
+                    w2,
+                    state.w2_wgrad_accum_pattern,
+                    ctx.needs_input_grad[4],
+                    supported=_mx_wgrad_accum_supported,
                 )
                 # dispatch_weights scales the activation (gfx1250) or is saved only as its gradient's scale
                 ctx.save_for_backward(l1, dispatch_weights, w2, fc1_bias_run)

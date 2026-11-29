@@ -638,6 +638,7 @@ def test_gfx1250_backends_take_mx(arch):
     the Triton grouped kernels, as on main, and no dense backend."""
     arch("gfx1250")
     mx, offs = ScalingGranularity.MX_BLOCKWISE, torch.tensor([0, 32, 64])
+    keys = {}  # dispatcher -> its tune-cache key per layout
     # raw operands in this process's E4M3 dtype (the Triton kernels'), the layout's in gfx1250's
     for packed, dtype, want in (
         (False, float8_e4m3, [set(), {"TRITON"}, {"TRITON"}]),
@@ -660,6 +661,13 @@ def test_gfx1250_backends_take_mx(arch):
             kwargs.update(out_dtype=BF16, granularity=mx)
             got = {t.name for t, e in dispatcher._backends.items() if e.impl.can_handle(**kwargs)}
             assert got == takes, (packed, dispatcher.__name__, got)
+            if dispatcher is not gemm_impl.GEMMFP8KernelDispatcher:
+                same = {n: kwargs[n].to(torch.float8_e4m3fn) for n in ("a", "b")}  # the layouts in one dtype
+                keys.setdefault(dispatcher.__name__, []).append(dispatcher.make_key(**{**kwargs, **same}))
+    # the grouped tune caches keep the layouts apart (a cached choice runs without can_handle): the keys of equal
+    # shapes and dtypes differ by the scales' rank alone
+    for name, (raw, layout) in keys.items():
+        assert raw != layout and raw[:-1] == layout[:-1], (name, raw, layout)
 
 
 def test_direct_path_bumps_version(arch, monkeypatch):
