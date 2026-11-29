@@ -318,12 +318,11 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
         return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0
 
 
-# Float6QuantConfig.operand_layout values: ``"aiter"`` is AITER's packed A6W6 blob, the layout every MXFP6 GEMM
-# backend reads; ``"auto"`` lets Turbo plan the layout per GEMM, which is ``"aiter"`` for as long as it is the only one.
-MXFP6_OPERAND_LAYOUTS = ("auto", "aiter")
+# Float6QuantConfig.operand_layout values.
+MXFP6_OPERAND_LAYOUTS = ("auto", "aiter", "tilescale")
 # The backends ``gemm_fp6`` registers: ``Float6QuantConfig.default_backend`` is one of them (another backend would plan
 # a layout and then always take the warned fallback).
-MXFP6_DEFAULT_BACKENDS = (BackendType.FLYDSL, BackendType.AITER)
+MXFP6_DEFAULT_BACKENDS = (BackendType.FLYDSL, BackendType.AITER, BackendType.FLYDSL_HYBRID)
 
 
 @dataclass(unsafe_hash=True)  # hashable so it can be an opaque custom-op argument
@@ -333,21 +332,33 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     Narrower than :class:`Float4QuantConfig` on purpose: the 32-point Hadamard rotation is
     part of the A6W6 operand contract (both operands must carry it for it to cancel) and is
     always applied by the packer, scaling is per 1x32 block along the contraction axis with
-    E8M0 scales. So there is no rotation, shuffle or stochastic-rounding switch to select between.
+    E8M0 scales, and the packed layout follows from the GEMM that reads it (``operand_layout``
+    below). So there is no rotation, shuffle or stochastic-rounding switch to select between.
 
-    ``dgrad_format`` / ``wgrad_format``: the precision of the two backward GEMMs. MXFP6 (``E2M3``) is the only
-    value so far; the fields exist so that the config's field order does not change when another one is added.
+    ``dgrad_format`` / ``wgrad_format``: the precision of the two backward GEMMs, MXFP6 (``E2M3``, the default) or
+    MXFP4 (``E2M1_X2``). An MXFP4 backward GEMM reads MXFP4 directions that the same dual packers write next to the
+    MXFP6 forward ones (the 32-point Hadamard along its contraction axis, AITER's MXFP4 quantization) and runs A4W4;
+    the forward stays MXFP6. A backward GEMM whose shape the FlyDSL MXFP4 GEMM tiles narrower than 256 x 256 runs in
+    MXFP6 instead, with a one-time warning. Only the FLYDSL MXFP4 GEMM reads those directions: with the MXFP4 GEMM
+    backend set explicitly to another backend (e.g. ``PRIMUS_TURBO_GEMM_BACKEND=fp4:hipblaslt``), ``E2M1_X2`` raises.
 
     ``operand_layout``: the byte layout the packers write for each MXFP6 GEMM, and so which kernels can read it
-    (``MXFP6_OPERAND_LAYOUTS``). ``"aiter"`` is AITER's A6W6 blob, which every backend reads; ``"auto"`` (default)
-    lets Turbo plan it per GEMM. The layout changes no bits.
+    (``MXFP6_OPERAND_LAYOUTS``). ``"aiter"``: AITER's A6W6 blob, read by every backend. ``"tilescale"``: the
+    tilescale layout, read by the FLYDSL_HYBRID backend only; it raises where that backend is not the one the
+    dispatcher resolves for the GEMM, or does not take the shape. ``"auto"`` (default): Turbo resolves the dispatcher's
+    backend for each GEMM first (``resolve``: a pinned backend, autotune, ``default_backend``, the built-in default,
+    the warned fallback) and plans the layout from it (``mxfp6_gemm_layout`` in ``gemm_fp6_impl``): tilescale where
+    FLYDSL_HYBRID is the resolved backend and takes the shape, AITER's blob elsewhere, so by default (the native
+    FLYDSL backend) AITER's. The layout changes no bits: every kernel on either layout computes the same fp32 sums from
+    the same codes and scales.
 
-    ``default_backend`` (opt-in, ``None`` keeps the built-in default, FLYDSL): the backend ``gemm_fp6`` tries
-    first for every GEMM it runs, forward and backward, as ``Float8QuantConfig.default_backend`` does. It is the soft
-    way to choose a backend: a default, not a pin. A backend set with ``set_gemm_backend()`` /
+    ``default_backend`` (opt-in, ``None`` keeps the built-in default, the native FLYDSL backend): the backend
+    ``gemm_fp6`` tries first for every GEMM it runs, forward and backward, as ``Float8QuantConfig.default_backend``
+    does; ``BackendType.FLYDSL_HYBRID`` opts into the hybrid kernels (and, through the layout plan, the tilescale
+    layout). It is the soft way to choose a backend: a default, not a pin. A backend set with ``set_gemm_backend()`` /
     ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still takes precedence, and a shape the backend cannot run
-    falls back to another one through the dispatcher (a warning, a FALLBACK row in ``dispatch_report()``, an error under
-    ``PRIMUS_TURBO_STRICT_DISPATCH=1``), where a pin raises.
+    falls back to another one through the dispatcher (a warning, a FALLBACK row in ``dispatch_report()``, an error
+    under ``PRIMUS_TURBO_STRICT_DISPATCH=1``), where a pin raises.
     """
 
     format: Format = Format.E2M3
@@ -380,8 +391,10 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
                 f"Float6QuantConfig block_size must be {MXFP6_BLOCK_SIZE}, got {self.block_size}"
             )
         for name in ("dgrad_format", "wgrad_format"):
-            if getattr(self, name) != Format.E2M3:
-                raise ValueError(f"Float6QuantConfig {name} must be E2M3, got {getattr(self, name)}")
+            if getattr(self, name) not in (Format.E2M3, Format.E2M1_X2):
+                raise ValueError(
+                    f"Float6QuantConfig {name} must be E2M3 or E2M1_X2, got {getattr(self, name)}"
+                )
         if self.operand_layout not in MXFP6_OPERAND_LAYOUTS:
             raise ValueError(
                 f"Float6QuantConfig operand_layout must be one of {MXFP6_OPERAND_LAYOUTS}, got {self.operand_layout!r}"

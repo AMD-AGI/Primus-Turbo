@@ -49,3 +49,41 @@ def test_native_mxfp6_kernel_uses_the_stock_helper(state):
         [sys.executable, "-c", "import sys\n" + _CODE, state], env=env, capture_output=True, text=True
     )
     assert out.returncode == 0 and "ok" in out.stdout, out.stdout + out.stderr
+
+
+_CODE_HYBRID = """
+import primus_turbo.common.flux as flux
+import primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl as impl
+import primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl_stock as fp4_stock
+import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock as k_stock
+import primus_turbo.flydsl.gemm.gemm_mxfp6_hybrid_kernel as hybrid
+import primus_turbo.flydsl.gemm.tilescale.ts_gemm_hybrid_kernel as ts
+import primus_turbo.flydsl.utils.gemm_helper_stock as h_stock
+
+want = sys.argv[1] == "flux"
+assert flux.p3_enabled() == want and flux.fp8_bias_enabled() == want, "the Flux selection is not in the state this case wants"
+# The MXFP4 backward direction: the stock dispatcher, its FLYDSL backend, and the stock launch replay.
+assert impl.GEMMFP4KernelDispatcher is fp4_stock.GEMMFP4KernelDispatcher
+assert impl.GEMMFP4FlyDSLBackend is fp4_stock.GEMMFP4FlyDSLBackend
+assert impl.gemm_mxfp4_prepacked_out is k_stock.gemm_mxfp4_prepacked_out
+assert impl.mxfp4_packed_scale_tile is k_stock.mxfp4_packed_scale_tile
+# The hybrid kernels' MXFP4 / helper imports.
+assert hybrid.preshuffle_mxfp4_scales_for_tile is k_stock.preshuffle_mxfp4_scales_for_tile
+assert hybrid.address_kernel is h_stock.address_kernel and ts.address_kernel is h_stock.address_kernel
+assert ts.grouped_xcd_pid is k_stock.grouped_xcd_pid
+print("ok")
+"""
+
+
+@pytest.mark.parametrize("state", ["off", "flux"])
+def test_hybrid_and_fp4_backward_paths_use_the_stock_modules(state):
+    """With the Flux settings that select the P3 MXFP4 backend and the Flux helper forks, the MXFP4 backward
+    direction and the hybrid kernels still run the stock modules, as without them."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FLUX_")}
+    if state == "flux":
+        env.update(_FLUX_ENV)
+    env.setdefault("HIP_VISIBLE_DEVICES", "")
+    out = subprocess.run(
+        [sys.executable, "-c", "import sys\n" + _CODE_HYBRID, state], env=env, capture_output=True, text=True
+    )
+    assert out.returncode == 0 and "ok" in out.stdout, out.stdout + out.stderr

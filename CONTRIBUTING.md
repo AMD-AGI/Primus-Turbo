@@ -68,7 +68,7 @@ levels** — do not "unify" them, the difference carries meaning:
   concrete format:
   * `fp8` → the fp8 family (tensorwise / rowwise / blockwise / **mx**-blockwise)
   * `fp4` → the fp4 family (currently mx; routed across hipBLASLt / AITER backends)
-  * `fp6` → the fp6 family (currently mx, E2M3; FlyDSL and AITER backends)
+  * `fp6` → the fp6 family (currently mx, E2M3; FlyDSL-hybrid, FlyDSL and AITER backends)
   * So `gemm_fp8_impl.py` legitimately dispatches into **both** the plain-fp8 and
     the mxfp8 kernels — do **not** rename it to `mxfp8`.
 
