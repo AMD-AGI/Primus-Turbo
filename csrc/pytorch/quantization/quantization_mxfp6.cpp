@@ -29,12 +29,36 @@ int64_t cdiv(const int64_t x, const int64_t m) {
     return (x + m - 1) / m;
 }
 
-// Byte sizes of the (operand, scale) blobs for a [rows, k] operand contracting k. Both include
-// the guard tiles: never read, but the GEMM derives its row-tile stride from ceil(k/128) + 2.
-std::pair<int64_t, int64_t> pack_sizes(const int64_t rows, const int64_t k) {
+bool is_fp4(const MXFP6PackLayout layout) {
+    return layout == MXFP6PackLayout::Fp4TilescaleA || layout == MXFP6PackLayout::Fp4TilescaleB;
+}
+
+// Byte sizes of the (operand, scale) blobs for a [rows, k] operand contracting k. AITER's blob
+// includes the guard tiles: never read, but the GEMM derives its row-tile stride from
+// ceil(k/128) + 2. The tilescale layout has none: rows padded to 256, 3/4 byte per code (1/2 for
+// an MXFP4 direction), one scale byte per 32 values.
+std::pair<int64_t, int64_t> pack_sizes(const int64_t rows, const int64_t k,
+                                       const MXFP6PackLayout layout = MXFP6PackLayout::Aiter) {
     const int64_t row_tiles = cdiv(rows, kTileRows);
-    const int64_t k_tiles   = cdiv(k, kKTile) + MXFP6_GUARD_K_TILES;
+    if (is_fp4(layout))
+        return {row_tiles * kTileRows * k / 2, row_tiles * kTileRows * k / kBlockSize};
+    if (layout != MXFP6PackLayout::Aiter)
+        return {row_tiles * kTileRows * k * 3 / 4, row_tiles * kTileRows * k / kBlockSize};
+    const int64_t k_tiles = cdiv(k, kKTile) + MXFP6_GUARD_K_TILES;
     return {row_tiles * k_tiles * kPackedTileBytes, row_tiles * k_tiles * kScaleTileBytes};
+}
+
+MXFP6PackLayout layout_from_int(const int64_t layout, const int64_t k) {
+    PRIMUS_TURBO_CHECK(layout >= 0 && layout <= 4,
+                       "MXFP6 pack: layout must be 0 (AITER blob), 1 (tilescale, role A), 2 "
+                       "(tilescale, role B), 3 (MXFP4 tilescale, role A) or 4 (MXFP4 tilescale, "
+                       "role B), got ",
+                       layout);
+    PRIMUS_TURBO_CHECK(layout == 0 || k % kTileRows == 0,
+                       "MXFP6 pack: the tilescale layout needs the contraction extent a multiple "
+                       "of ",
+                       kTileRows, ", got ", k);
+    return static_cast<MXFP6PackLayout>(layout);
 }
 
 void check_input(const at::Tensor &input) {
@@ -75,18 +99,20 @@ MXFP6Direction direction_from_axis(const int64_t axis) {
 }
 
 void launch(const at::Tensor &input, uint8_t *row_p, uint8_t *row_s, uint8_t *col_p, uint8_t *col_s,
-            const MXFP6Direction direction) {
+            const MXFP6Direction  direction,
+            const MXFP6PackLayout row_layout = MXFP6PackLayout::Aiter,
+            const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter) {
     const int M      = static_cast<int>(input.size(0));
     const int N      = static_cast<int>(input.size(1));
     auto      stream = at::cuda::getCurrentCUDAStream();
     if (input.scalar_type() == at::kBFloat16) {
         quantize_mxfp6_impl<dtype::bfloat16>(
             reinterpret_cast<const dtype::bfloat16 *>(input.data_ptr()), row_p, row_s, col_p, col_s,
-            M, N, direction, stream);
+            M, N, direction, stream, row_layout, col_layout);
     } else {
         quantize_mxfp6_impl<dtype::float16>(
             reinterpret_cast<const dtype::float16 *>(input.data_ptr()), row_p, row_s, col_p, col_s,
-            M, N, direction, stream);
+            M, N, direction, stream, row_layout, col_layout);
     }
 }
 
@@ -129,7 +155,9 @@ void check_fused_operands(const at::Tensor &input, const c10::optional<at::Tenso
 
 void launch_fused(const at::Tensor &input, const c10::optional<at::Tensor> &aux,
                   const c10::optional<at::Tensor> &bias, uint8_t *row_p, uint8_t *row_s,
-                  uint8_t *col_p, uint8_t *col_s, float *col_sum, const MXFP6Prologue prologue) {
+                  uint8_t *col_p, uint8_t *col_s, float *col_sum, const MXFP6Prologue prologue,
+                  const MXFP6PackLayout row_layout = MXFP6PackLayout::Aiter,
+                  const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter) {
     const int M      = static_cast<int>(input.size(0));
     const int N      = static_cast<int>(input.size(1));
     auto      stream = at::cuda::getCurrentCUDAStream();
@@ -139,7 +167,7 @@ void launch_fused(const at::Tensor &input, const c10::optional<at::Tensor> &aux,
             reinterpret_cast<const T *>(input.data_ptr()),
             aux.has_value() ? reinterpret_cast<const T *>(aux->data_ptr()) : nullptr,
             bias.has_value() ? reinterpret_cast<const T *>(bias->data_ptr()) : nullptr, row_p,
-            row_s, col_p, col_s, col_sum, M, N, prologue, stream);
+            row_s, col_p, col_s, col_sum, M, N, prologue, stream, row_layout, col_layout);
     };
     if (input.scalar_type() == at::kBFloat16)
         run(dtype::bfloat16{});
@@ -155,82 +183,99 @@ std::vector<int64_t> col_sum_shape(const at::Tensor &input, const bool want_col_
 
 } // namespace
 
-std::vector<at::Tensor> quantize_mxfp6(const at::Tensor input, const int64_t axis) {
+std::vector<at::Tensor> quantize_mxfp6(const at::Tensor input, const int64_t axis,
+                                       const int64_t layout) {
     check_input(input);
     const at::cuda::CUDAGuard guard(input.device());
     const MXFP6Direction      direction = direction_from_axis(axis);
     const bool                is_row    = direction == MXFP6Direction::Row;
-    const auto [p_bytes, s_bytes]       = is_row ? pack_sizes(input.size(0), input.size(1))
-                                                 : pack_sizes(input.size(1), input.size(0));
+    const int64_t             rows      = is_row ? input.size(0) : input.size(1);
+    const int64_t             k         = is_row ? input.size(1) : input.size(0);
+    const MXFP6PackLayout     lay       = layout_from_int(layout, k);
+    const auto [p_bytes, s_bytes]       = pack_sizes(rows, k, lay);
     at::Tensor packed                   = empty_blob(p_bytes, input);
     at::Tensor scale                    = empty_blob(s_bytes, input);
     uint8_t   *p                        = packed.data_ptr<uint8_t>();
     uint8_t   *s                        = scale.data_ptr<uint8_t>();
     launch(input, is_row ? p : nullptr, is_row ? s : nullptr, is_row ? nullptr : p,
-           is_row ? nullptr : s, direction);
+           is_row ? nullptr : s, direction, lay, lay);
     return {packed, scale};
 }
 
-std::vector<at::Tensor> quantize_mxfp6_dual(const at::Tensor input) {
+std::vector<at::Tensor> quantize_mxfp6_dual(const at::Tensor input, const int64_t row_layout,
+                                            const int64_t col_layout) {
     check_input(input);
     const at::cuda::CUDAGuard guard(input.device());
-    const auto [rp_bytes, rs_bytes] = pack_sizes(input.size(0), input.size(1)); // contract N
-    const auto [cp_bytes, cs_bytes] = pack_sizes(input.size(1), input.size(0)); // contract M
-    at::Tensor row_p                = empty_blob(rp_bytes, input);
-    at::Tensor row_s                = empty_blob(rs_bytes, input);
-    at::Tensor col_p                = empty_blob(cp_bytes, input);
-    at::Tensor col_s                = empty_blob(cs_bytes, input);
+    const MXFP6PackLayout     row_lay = layout_from_int(row_layout, input.size(1));
+    const MXFP6PackLayout     col_lay = layout_from_int(col_layout, input.size(0));
+    const auto [rp_bytes, rs_bytes] =
+        pack_sizes(input.size(0), input.size(1), row_lay); // contract N
+    const auto [cp_bytes, cs_bytes] =
+        pack_sizes(input.size(1), input.size(0), col_lay); // contract M
+    at::Tensor row_p = empty_blob(rp_bytes, input);
+    at::Tensor row_s = empty_blob(rs_bytes, input);
+    at::Tensor col_p = empty_blob(cp_bytes, input);
+    at::Tensor col_s = empty_blob(cs_bytes, input);
     launch(input, row_p.data_ptr<uint8_t>(), row_s.data_ptr<uint8_t>(), col_p.data_ptr<uint8_t>(),
-           col_s.data_ptr<uint8_t>(), MXFP6Direction::Dual);
+           col_s.data_ptr<uint8_t>(), MXFP6Direction::Dual, row_lay, col_lay);
     return {row_p, row_s, col_p, col_s};
 }
 
 std::vector<at::Tensor> quantize_mxfp6_fused_dual(const at::Tensor                input,
                                                   const c10::optional<at::Tensor> aux,
                                                   const c10::optional<at::Tensor> bias,
-                                                  const int64_t prologue, const bool want_col_sum) {
+                                                  const int64_t prologue, const bool want_col_sum,
+                                                  const int64_t row_layout,
+                                                  const int64_t col_layout) {
     check_input(input);
     const MXFP6Prologue p = prologue_from_int(prologue);
     check_fused_operands(input, aux, bias, p);
     const at::cuda::CUDAGuard guard(input.device());
-    const auto [rp_bytes, rs_bytes] = pack_sizes(input.size(0), input.size(1));
-    const auto [cp_bytes, cs_bytes] = pack_sizes(input.size(1), input.size(0));
-    at::Tensor row_p                = empty_blob(rp_bytes, input);
-    at::Tensor row_s                = empty_blob(rs_bytes, input);
-    at::Tensor col_p                = empty_blob(cp_bytes, input);
-    at::Tensor col_s                = empty_blob(cs_bytes, input);
+    const MXFP6PackLayout     row_lay = layout_from_int(row_layout, input.size(1));
+    const MXFP6PackLayout     col_lay = layout_from_int(col_layout, input.size(0));
+    const auto [rp_bytes, rs_bytes]   = pack_sizes(input.size(0), input.size(1), row_lay);
+    const auto [cp_bytes, cs_bytes]   = pack_sizes(input.size(1), input.size(0), col_lay);
+    at::Tensor row_p                  = empty_blob(rp_bytes, input);
+    at::Tensor row_s                  = empty_blob(rs_bytes, input);
+    at::Tensor col_p                  = empty_blob(cp_bytes, input);
+    at::Tensor col_s                  = empty_blob(cs_bytes, input);
     // Always returned so the op has one output signature; empty unless requested.
     at::Tensor col_sum =
         at::empty(col_sum_shape(input, want_col_sum), input.options().dtype(at::kFloat));
     launch_fused(input, aux, bias, row_p.data_ptr<uint8_t>(), row_s.data_ptr<uint8_t>(),
                  col_p.data_ptr<uint8_t>(), col_s.data_ptr<uint8_t>(),
-                 want_col_sum ? col_sum.data_ptr<float>() : nullptr, p);
+                 want_col_sum ? col_sum.data_ptr<float>() : nullptr, p, row_lay, col_lay);
     return {row_p, row_s, col_p, col_s, col_sum};
 }
 
 // Meta implementations: shapes are arithmetic on M and N alone.
-std::vector<at::Tensor> quantize_mxfp6_meta(const at::Tensor input, const int64_t axis) {
-    const bool is_row             = direction_from_axis(axis) == MXFP6Direction::Row;
-    const auto [p_bytes, s_bytes] = is_row ? pack_sizes(input.size(0), input.size(1))
-                                           : pack_sizes(input.size(1), input.size(0));
+std::vector<at::Tensor> quantize_mxfp6_meta(const at::Tensor input, const int64_t axis,
+                                            const int64_t layout) {
+    const bool    is_row          = direction_from_axis(axis) == MXFP6Direction::Row;
+    const int64_t rows            = is_row ? input.size(0) : input.size(1);
+    const int64_t k               = is_row ? input.size(1) : input.size(0);
+    const auto [p_bytes, s_bytes] = pack_sizes(rows, k, layout_from_int(layout, k));
     const auto opts               = input.options().dtype(at::kByte);
     return {at::empty({p_bytes}, opts), at::empty({s_bytes}, opts)};
 }
 
-std::vector<at::Tensor> quantize_mxfp6_dual_meta(const at::Tensor input) {
-    const auto [rp_bytes, rs_bytes] = pack_sizes(input.size(0), input.size(1));
-    const auto [cp_bytes, cs_bytes] = pack_sizes(input.size(1), input.size(0));
-    const auto opts                 = input.options().dtype(at::kByte);
+std::vector<at::Tensor> quantize_mxfp6_dual_meta(const at::Tensor input, const int64_t row_layout,
+                                                 const int64_t col_layout) {
+    const auto [rp_bytes, rs_bytes] =
+        pack_sizes(input.size(0), input.size(1), layout_from_int(row_layout, input.size(1)));
+    const auto [cp_bytes, cs_bytes] =
+        pack_sizes(input.size(1), input.size(0), layout_from_int(col_layout, input.size(0)));
+    const auto opts = input.options().dtype(at::kByte);
     return {at::empty({rp_bytes}, opts), at::empty({rs_bytes}, opts), at::empty({cp_bytes}, opts),
             at::empty({cs_bytes}, opts)};
 }
 
-std::vector<at::Tensor> quantize_mxfp6_fused_dual_meta(const at::Tensor                input,
-                                                       const c10::optional<at::Tensor> aux,
-                                                       const c10::optional<at::Tensor> bias,
-                                                       const int64_t                   prologue,
-                                                       const bool want_col_sum) {
-    auto out = quantize_mxfp6_dual_meta(input);
+std::vector<at::Tensor>
+quantize_mxfp6_fused_dual_meta(const at::Tensor input, const c10::optional<at::Tensor> aux,
+                               const c10::optional<at::Tensor> bias, const int64_t prologue,
+                               const bool want_col_sum, const int64_t row_layout,
+                               const int64_t col_layout) {
+    auto out = quantize_mxfp6_dual_meta(input, row_layout, col_layout);
     out.push_back(at::empty(col_sum_shape(input, want_col_sum), input.options().dtype(at::kFloat)));
     return out;
 }
