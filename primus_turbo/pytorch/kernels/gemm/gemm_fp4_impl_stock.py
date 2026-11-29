@@ -38,7 +38,7 @@ def _register_fake(op, short):
 
 
 from primus_turbo.common.aiter_utils import get_aiter
-from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import (
+from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock import (
     dense_dglu_epi_quant_supported,
     dense_glu_epi_quant_supported,
     gemm_mxfp4_dglu_quant_flydsl_kernel,

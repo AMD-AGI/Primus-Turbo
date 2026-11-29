@@ -4,9 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""How ``gemm_fp6`` picks its backend: the dispatcher's order, the fallback, strict mode, the dispatch report and
-``Float6QuantConfig.default_backend``. Hardware-independent: both kernels are stubs, the operands are empty blobs, and
-the GPU check is faked.
+"""How ``gemm_fp6`` picks its backend: the dispatcher's order (FLYDSL_HYBRID, FLYDSL, AITER), the fallbacks, strict
+mode, the dispatch report, ``Float6QuantConfig.default_backend`` and the layout plan keyed on the backend that will
+run the GEMMs. Hardware-independent: the kernels are stubs, the operands empty blobs, the GPU check faked.
 """
 
 import pytest
@@ -30,6 +30,7 @@ from primus_turbo.pytorch.kernels.gemm import gemm_fp6_impl as impl_module
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     GEMMFP6AITERBackend,
     GEMMFP6FlydslBackend,
+    GEMMFP6FlydslHybridBackend,
     GEMMFP6KernelDispatcher,
     _gemm_fp6,
     _gemm_fp6_out,
@@ -41,31 +42,42 @@ from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
 )
 
 MX = ScalingGranularity.MX_BLOCKWISE.value
-M, N, K = 256, 512, 256
+M, N, K = 256, 512, 512
+HYBRID, NATIVE, AITER = BackendType.FLYDSL_HYBRID, BackendType.FLYDSL, BackendType.AITER
 
 
 class _Stubs:
-    """Records the kernels each backend runs; fills ``out`` with 1 (FlyDSL) or 2 (AITER)."""
+    """Records the kernels each backend runs; fills ``out`` with 1 (hybrid), 2 (native) or 3 (AITER)."""
 
     def __init__(self):
         self.calls = []
 
-    def native(self, a, a_scale, b, b_scale, m, n, k, *, bias=None, out=None, **kwargs):
+    def hybrid(self, a, a_scale, b, b_scale, *, m, n, k, bias=None, out=None):
+        self.calls.append(("hybrid", m, n, k, bias is not None, out))
+        return (out if out is not None else torch.empty((m, n), dtype=torch.bfloat16)).fill_(1.0)
+
+    def hybrid_launch(self, a, a_scale, b, b_scale, out, m, n, k, bias, device):
+        self.calls.append(("hybrid", m, n, k, bias is not None, None))
+        self.launch_out = out
+
+    def native(self, a, a_scale, b, b_scale, m, n, k, *, bias=None, out=None):
         self.calls.append(("flydsl", m, n, k, bias is not None, out))
-        return out.fill_(1.0)
+        return out.fill_(2.0)
 
     def aiter_asm(self, a, b, a_scale, b_scale, out, k, kernel_name=None):
         self.calls.append(("aiter", out.shape[0], out.shape[1], k, False, out))
-        out.fill_(2.0)
+        out.fill_(3.0)
 
     def aiter(self, a, b, a_scale, b_scale, m, n, k):
         self.calls.append(("aiter", m, n, k, False, None))
-        return torch.full((m, n), 2.0, dtype=torch.bfloat16)
+        return torch.full((m, n), 3.0, dtype=torch.bfloat16)
 
 
 @pytest.fixture
 def stubs(monkeypatch):
     st = _Stubs()
+    monkeypatch.setattr(impl_module, "gemm_mxfp6_hybrid_flydsl_kernel", st.hybrid)
+    monkeypatch.setattr(impl_module, "gemm_mxfp6_aiter_launch", st.hybrid_launch)
     monkeypatch.setattr(impl_module, "gemm_mxfp6_native_flydsl_kernel", st.native)
     monkeypatch.setattr(impl_module, "is_gfx950_device", lambda device: True)
     monkeypatch.setattr(
@@ -85,13 +97,13 @@ def stubs(monkeypatch):
     reset_dispatch_report()
 
 
-def _blobs(m=M, n=N, k=K, misalign_a=False):
-    a_sizes, b_sizes = mxfp6_pack_sizes(m, k), mxfp6_pack_sizes(n, k)
-    a, a_s = (torch.zeros(size + 64, dtype=torch.uint8)[:size] for size in a_sizes)
-    if misalign_a:  # a 1-byte offset into a bigger buffer: contiguous, 1-D, but not 16-byte aligned
-        a = torch.zeros(a_sizes[0] + 64, dtype=torch.uint8)[1 : 1 + a_sizes[0]]
-    b, b_s = (torch.zeros(size, dtype=torch.uint8) for size in b_sizes)
-    return a, a_s, b, b_s
+def _blobs(m=M, n=N, k=K, offset=0):
+    """Blobs of the AITER layout; with ``offset`` each starts that many bytes into a larger buffer, i.e. contiguous
+    but not 16-byte aligned."""
+    return tuple(
+        torch.zeros(size + offset + 64, dtype=torch.uint8)[offset : offset + size]
+        for size in (*mxfp6_pack_sizes(m, k), *mxfp6_pack_sizes(n, k))
+    )
 
 
 def _choices():
@@ -102,45 +114,84 @@ def _choices():
     }
 
 
-def _run(blobs, default_backend=None, bias=None):
-    return _gemm_fp6(*blobs, M, N, K, MX, bias, default_backend)
+def _run(blobs, default_backend=None, bias=None, m=M, n=N, k=K):
+    return _gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, bias, "aiter", default_backend)
 
 
 def test_backends_registered_in_fallback_order():
-    assert list(GEMMFP6KernelDispatcher._backends) == [BackendType.FLYDSL, BackendType.AITER]
+    assert list(GEMMFP6KernelDispatcher._backends) == [NATIVE, AITER, HYBRID]
     entries = GEMMFP6KernelDispatcher._backends
-    assert entries[BackendType.FLYDSL].impl is GEMMFP6FlydslBackend
-    assert entries[BackendType.AITER].impl is GEMMFP6AITERBackend
+    assert entries[HYBRID].impl is GEMMFP6FlydslHybridBackend
+    assert entries[NATIVE].impl is GEMMFP6FlydslBackend
+    assert entries[AITER].impl is GEMMFP6AITERBackend
     # AITER is only chosen explicitly or as the warned fallback, as in the MXFP4 GEMM: autotune races no AITER kernel.
-    assert entries[BackendType.FLYDSL].autotune and not entries[BackendType.AITER].autotune
+    assert entries[HYBRID].autotune and entries[NATIVE].autotune and not entries[AITER].autotune
+    # opt-in: the native kernel is the default, the hybrid last in the fallback order
+    assert impl_module._DEFAULT_BACKEND.backend == NATIVE
 
 
-def test_default_is_flydsl_and_is_recorded(stubs):
+def test_default_is_the_native_backend_and_is_recorded(stubs):
     out = _run(_blobs())
-    assert stubs.calls[0][0] == "flydsl" and out.dtype == torch.bfloat16 and bool((out == 1).all())
+    assert stubs.calls[0][0] == "flydsl" and out.dtype == torch.bfloat16
     assert _choices() == {("FLYDSL", "default"): 1}
+
+
+def test_the_hybrid_is_opt_in_and_a_default_that_cannot_take_the_call_falls_back(stubs):
+    """``default_backend=FLYDSL_HYBRID`` (``Float6QuantConfig.default_backend``) runs it, recorded as the default; a
+    pin runs it as a USER pick."""
+    _run(_blobs(), default_backend=HYBRID.value)
+    assert stubs.calls[-1][0] == "hybrid" and _choices() == {("FLYDSL_HYBRID", "default"): 1}
+    reset_dispatch_report()
+    GlobalBackendManager.set_gemm_backend(HYBRID, PrecisionType.FP6)
+    _run(_blobs())
+    assert stubs.calls[-1][0] == "hybrid" and _choices() == {("FLYDSL_HYBRID", "user"): 1}
+
+
+def test_shortcut_records_its_pick(stubs, monkeypatch):
+    """With every argument check passed (``_args_ok`` faked: the common case on a GPU) the shortcut runs the default
+    backend without the dispatcher, and the dispatch report still has the pick."""
+    monkeypatch.setattr(impl_module, "_args_ok", lambda *a, **k: True)
+    _run(_blobs(), default_backend=HYBRID.value)
+    assert stubs.calls[-1][:2] == ("hybrid", M) and _choices() == {("FLYDSL_HYBRID", "default"): 1}
+    reset_dispatch_report()
+    _run(_blobs())
+    assert stubs.calls[-1][0] == "flydsl" and _choices() == {("FLYDSL", "default"): 1}
 
 
 def test_out_variant_goes_through_the_same_dispatch(stubs):
     out = torch.zeros((M, N), dtype=torch.bfloat16)
     _gemm_fp6_out(*_blobs(), out, M, N, K, MX, None, False)
-    assert stubs.calls == [("flydsl", M, N, K, False, out)] and bool((out == 1).all())
+    assert stubs.calls == [("flydsl", M, N, K, False, out)] and bool((out == 2).all())
     assert _choices() == {("FLYDSL", "default"): 1}
 
 
-def test_bias_reaches_the_native_epilogue(stubs):
+def test_bias_reaches_the_epilogues(stubs):
     bias = torch.zeros(N, dtype=torch.bfloat16)
+    _run(_blobs(), bias=bias, default_backend=HYBRID.value)
+    assert stubs.calls[-1][:5] == ("hybrid", M, N, K, True)
     _run(_blobs(), bias=bias)
-    assert stubs.calls[0][:5] == ("flydsl", M, N, K, True)
+    assert stubs.calls[-1][:5] == ("flydsl", M, N, K, True)
 
 
-def test_unaligned_operand_falls_back_to_aiter_with_a_warning(stubs, caplog):
-    blobs = _blobs(misalign_a=True)
-    assert not GEMMFP6FlydslBackend.can_handle(
-        *blobs, m=M, n=N, k=K, out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE
-    )
+def test_k_the_hybrid_entry_cannot_take_falls_back_to_the_native_kernel(stubs):
+    """K = 384: the hybrid aiter entry needs K padded to 128 a multiple of 256; the native FLYDSL GEMM takes it (the
+    same op, the same bits), as the default, or as the warned fallback of a hybrid default."""
+    out = _run(_blobs(k=384), k=384)
+    assert stubs.calls[0][0] == "flydsl" and bool((out == 2).all())
+    assert _choices() == {("FLYDSL", "default"): 1}
+    reset_dispatch_report()
+    out = _run(_blobs(k=384), default_backend=HYBRID.value, k=384)
+    assert stubs.calls[-1][0] == "flydsl" and _choices() == {("FLYDSL", "fallback"): 1}
+
+
+def test_unaligned_operand_falls_back_to_aiter(stubs):
+    blobs = _blobs(offset=8)
+    for backend in (GEMMFP6FlydslHybridBackend, GEMMFP6FlydslBackend):
+        assert not backend.can_handle(
+            *blobs, m=M, n=N, k=K, out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE
+        )
     out = _run(blobs)
-    assert stubs.calls[0][0] == "aiter" and bool((out == 2).all())
+    assert stubs.calls[0][0] == "aiter" and bool((out == 3).all())
     assert _choices() == {("AITER", "fallback"): 1}
 
 
@@ -148,34 +199,49 @@ def test_strict_dispatch_forbids_the_fallback(stubs, monkeypatch):
     monkeypatch.setenv("PRIMUS_TURBO_STRICT_DISPATCH", "1")
     envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
     with pytest.raises(RuntimeError, match="STRICT_DISPATCH"):
-        _run(_blobs(misalign_a=True))
+        _run(_blobs(offset=8))
+    with pytest.raises(RuntimeError, match="STRICT_DISPATCH"):
+        _run(_blobs(k=384), default_backend=HYBRID.value, k=384)
     assert not stubs.calls
 
 
 def test_user_choice_wins_and_must_be_able_to_run(stubs):
-    GlobalBackendManager.set_gemm_backend(BackendType.AITER, PrecisionType.FP6)
-    _run(_blobs())
-    assert stubs.calls[0][0] == "aiter" and _choices() == {("AITER", "user"): 1}
-    GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, PrecisionType.FP6)
+    for backend, tag in ((AITER, "aiter"), (NATIVE, "flydsl"), (HYBRID, "hybrid")):
+        GlobalBackendManager.set_gemm_backend(backend, PrecisionType.FP6)
+        _run(_blobs())
+        assert stubs.calls[-1][0] == tag and _choices()[(backend.name, "user")] == 1
+    GlobalBackendManager.set_gemm_backend(HYBRID, PrecisionType.FP6)
     with pytest.raises(ValueError, match="cannot handle"):
-        _run(_blobs(misalign_a=True))
+        _run(_blobs(k=384), k=384)
     GlobalBackendManager.set_gemm_backend(BackendType.HIPBLASLT, PrecisionType.FP6)
     with pytest.raises(ValueError, match="not registered"):
         _run(_blobs())
 
 
+def test_names_parse_wherever_a_backend_is_named(monkeypatch):
+    monkeypatch.setenv("PRIMUS_TURBO_GEMM_BACKEND", "fp6:flydsl_hybrid,fp8:turbo")
+    GlobalBackendManager.reset()
+    try:
+        assert GlobalBackendManager.get_gemm_backend(PrecisionType.FP6).backend == HYBRID
+        monkeypatch.setenv("PRIMUS_TURBO_GEMM_BACKEND", "fp6:flydsl")
+        GlobalBackendManager.reset()
+        assert GlobalBackendManager.get_gemm_backend(PrecisionType.FP6).backend == NATIVE
+    finally:
+        GlobalBackendManager.reset()
+
+
 def test_config_default_backend_is_a_default_not_a_pin(stubs):
-    _run(_blobs(), default_backend=BackendType.AITER.value)
+    _run(_blobs(), default_backend=AITER.value)
     assert stubs.calls[-1][0] == "aiter" and _choices() == {("AITER", "default"): 1}
     # an explicit choice beats the config's default
-    GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, PrecisionType.FP6)
-    _run(_blobs(), default_backend=BackendType.AITER.value)
+    GlobalBackendManager.set_gemm_backend(NATIVE, PrecisionType.FP6)
+    _run(_blobs(), default_backend=AITER.value)
     assert stubs.calls[-1][0] == "flydsl" and _choices()[("FLYDSL", "user")] == 1
     # a default that cannot take the GEMM falls back, in the registered order
     GlobalBackendManager.reset()
     reset_dispatch_report()
-    _run(_blobs(misalign_a=True), default_backend=BackendType.FLYDSL.value)
-    assert _choices() == {("AITER", "fallback"): 1}
+    _run(_blobs(k=384), default_backend=HYBRID.value, k=384)
+    assert _choices() == {("FLYDSL", "fallback"): 1}
 
 
 def test_row_chunks_past_2gib_on_the_native_backend(stubs, monkeypatch):
@@ -199,7 +265,7 @@ def test_row_chunks_past_2gib_on_the_native_backend(stubs, monkeypatch):
         return out.fill_(len(seen))
 
     monkeypatch.setattr(impl_module, "gemm_mxfp6_native_flydsl_kernel", native)
-    out = _gemm_fp6(*blobs, m, n, k, MX, None, None)
+    out = _run(blobs, default_backend=NATIVE.value, m=m, n=n, k=k)
     assert seen == [
         (0, 2 * tile, 0, 512, 512),
         (2 * tile, 2 * tile, 2 * tile_s, 512, 512),
@@ -208,10 +274,9 @@ def test_row_chunks_past_2gib_on_the_native_backend(stubs, monkeypatch):
     assert [out[r, 0].item() for r in (0, 511, 512, 1023, 1024, 1279)] == [1, 1, 2, 2, 3, 3]
 
 
-def test_autotune_candidates_are_the_native_kernel_only(monkeypatch):
-    """With a bias or without, the dispatcher's autotune candidates are FLYDSL alone: no AITER kernel is raced, so the
-    tuned bits are the untuned ones whatever the installed aiter does with a bias."""
-    monkeypatch.setattr(impl_module, "is_gfx950_device", lambda device: True)
+def test_autotune_candidates_never_include_aiter(stubs):
+    """With a bias or without, the dispatcher's autotune candidates are the FlyDSL backends only, so the tuned bits
+    are the untuned ones whatever the installed aiter does with a bias."""
     bias = torch.zeros(N, dtype=torch.bfloat16)
     for b in (None, bias):
         kwargs = dict(
@@ -222,10 +287,26 @@ def test_autotune_candidates_are_the_native_kernel_only(monkeypatch):
             for t, entry in GEMMFP6KernelDispatcher._backends.items()
             if entry.autotune and entry.impl.can_handle(*_blobs(), **kwargs)
         ]
-        assert candidates == [BackendType.FLYDSL]
+        assert candidates and AITER not in candidates, candidates
         assert GEMMFP6AITERBackend.can_handle(
             *_blobs(), **kwargs
         )  # still runs when chosen or as the fallback
+
+
+def test_flydsl_hybrid_is_appended_to_backend_type():
+    """``BackendType.value`` travels as an int through ``default_backend``: a new member must not shift the others."""
+    assert [(b.name, b.value) for b in BackendType][:9] == [
+        ("CK", 1),
+        ("HIPBLASLT", 2),
+        ("AITER", 3),
+        ("TRITON", 4),
+        ("DEEP_EP", 5),
+        ("TURBO", 6),
+        ("FLYDSL", 7),
+        ("HIPKITTENS", 8),
+        ("GLUON", 9),
+    ]
+    assert BackendType.FLYDSL_HYBRID.value == 10
 
 
 def test_gemm_fp6_signatures_are_final():
@@ -247,30 +328,40 @@ def test_gemm_fp6_signatures_are_final():
         "operand_layout",
         "default_backend",
     ]
-    with pytest.raises(ValueError, match="operand layout must be 'aiter'"):
-        _gemm_fp6(*_blobs(), M, N, K, MX, None, None, layout="tilescale")
-    with pytest.raises(ValueError, match="dgrad_format must be E2M3"):
-        Float6QuantConfig(dgrad_format=Format.E2M1_X2)
+    assert (
+        Float6QuantConfig(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2).dgrad_format
+        is Format.E2M1_X2
+    )
+    with pytest.raises(ValueError, match="dgrad_format must be E2M3 or E2M1_X2"):
+        Float6QuantConfig(dgrad_format=Format.E4M3)
+
+
+def test_native_reads_only_aiters_layout(stubs):
+    """The tilescale layout has one reader, FLYDSL_HYBRID: the native backend refuses it, which is why the plan
+    packs AITER's layout unless the hybrid is the backend the dispatcher resolves for the GEMM (``mxfp6_gemm_layout``)."""
+    kwargs = dict(m=M, n=N, k=K, out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE)
+    assert GEMMFP6FlydslBackend.can_handle(*_blobs(), **kwargs)
+    assert not GEMMFP6FlydslBackend.can_handle(*_blobs(), layout="tilescale", **kwargs)
+    assert not GEMMFP6FlydslBackend.can_handle(*_blobs(), layout="fp4", **kwargs)
 
 
 def test_float6_quant_config_default_backend_and_layout():
-    config = Float6QuantConfig(default_backend=BackendType.AITER, operand_layout="aiter")
-    assert config.default_backend is BackendType.AITER and hash(config) == hash(
-        Float6QuantConfig(default_backend=BackendType.AITER, operand_layout="aiter")
-    )
+    config = Float6QuantConfig(default_backend=AITER, operand_layout="aiter")
+    assert config.default_backend is AITER
+    assert hash(config) == hash(Float6QuantConfig(default_backend=AITER, operand_layout="aiter"))
     assert Float6QuantConfig().default_backend is None and Float6QuantConfig().operand_layout == "auto"
-    for cfg in (Float6QuantConfig(), config):
+    for cfg in (Float6QuantConfig(), config, Float6QuantConfig(default_backend=HYBRID)):
         text, env = cfg.__fx_repr__()
         assert eval(text, env) == cfg
     with pytest.raises(ValueError, match="default_backend must be a BackendType"):
         Float6QuantConfig(default_backend="flydsl")
     with pytest.raises(ValueError, match="operand_layout"):
-        Float6QuantConfig(operand_layout="tilescale-typo")
-    assert MXFP6_OPERAND_LAYOUTS == ("auto", "aiter")
+        Float6QuantConfig(operand_layout="kblk")
+    assert MXFP6_OPERAND_LAYOUTS == ("auto", "aiter", "tilescale")
 
 
 def test_default_backend_is_one_of_the_fp6_backends():
-    for ok in (BackendType.FLYDSL, BackendType.AITER):
+    for ok in (HYBRID, NATIVE, AITER):
         assert Float6QuantConfig(default_backend=ok).default_backend is ok
     with pytest.raises(ValueError, match="one of"):
         Float6QuantConfig(
@@ -289,7 +380,7 @@ def test_tune_key_carries_the_alignment_of_every_buffer(stubs):
             a=a, a_scale=a_s, b=b, b_scale=b_s, **kw,
         )  # fmt: skip
 
-    aligned, misaligned = key(_blobs()), key(_blobs(misalign_a=True))
+    aligned, misaligned = key(_blobs()), key(_blobs(offset=8))
     assert aligned != misaligned and hash(aligned) is not None
     out = torch.zeros(M * N + 16, dtype=torch.bfloat16)
     assert key(_blobs(), out=out[:-8].view(-1)[: M * N].view(M, N)) != key(
