@@ -4,7 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-from typing import Tuple
+import functools
+from typing import Optional, Tuple
 
 import torch
 
@@ -45,6 +46,7 @@ from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import (
     gemm_mxfp4_glu_quant_flydsl_kernel,
     mxfp4_packed_scale_block_m,
     mxfp4_packed_scale_block_n,
+    mxfp4_packed_scale_tile,
 )
 from primus_turbo.pytorch.core.backend import (
     AutoKernelDispatcher,
@@ -119,6 +121,9 @@ class GEMMFP4HipBLASLtBackend(KernelBackend):
         # csrc/kernels/gemm/hipblaslt_gemm.cu) and would silently produce
         # garbage on AITER-preshuffled inputs. Refuse the layout cleanly.
         if preshuffled:
+            return False
+        # It returns a new tensor unless it accumulates: no plain store into a caller's buffer.
+        if out is not None and not inplace_add_to_out:
             return False
 
         supported = True
@@ -215,8 +220,13 @@ class GEMMFP4AITERBackend(KernelBackend):
         granularity: ScalingGranularity,
         preshuffled: bool = False,
         inplace_add_to_out: bool = False,
+        out: torch.Tensor | None = None,
+        packed_scale_tile: Optional[Tuple[int, int, int]] = None,
         **kwargs,
     ) -> bool:
+        # Neither a store into a caller's buffer nor another backend's packed scale slab.
+        if out is not None or packed_scale_tile is not None:
+            return False
         # A pre-shuffled scale tensor is self-identifying: AITER's is the canonical shape in
         # uint8, another backend's packed layout is neither. Checking the tensor rather than
         # taking the caller's word also means a mislabelled one is refused, not misread.
@@ -321,6 +331,7 @@ class GEMMFP4FlyDSLBackend(KernelBackend):
         preshuffled: bool = False,
         inplace_add_to_out: bool = False,
         out: torch.Tensor | None = None,
+        packed_scale_tile: Optional[Tuple[int, int, int]] = None,
         **kwargs,
     ) -> bool:
 
@@ -336,6 +347,9 @@ class GEMMFP4FlyDSLBackend(KernelBackend):
             supported &= out is not None and out.dtype == out_dtype
             supported &= out_dtype in (torch.bfloat16, torch.float16)
             supported &= not trans_c
+        elif out is not None:
+            # a beta=0 store into the caller's buffer
+            supported &= out.dtype == out_dtype and out.is_contiguous() and not trans_c
         # gfx950 (CDNA4) only: mfma_scale_f32_16x16x128_f8f6f4 is absent below.
         supported &= is_gfx950()
         supported &= granularity in GEMMFP4FlyDSLBackend.SUPPORTED_GRANULARITIES
@@ -365,7 +379,18 @@ class GEMMFP4FlyDSLBackend(KernelBackend):
             supported &= _packed_ok(a_scale_inv, m, mxfp4_packed_scale_block_m(m, n, k)) and _packed_ok(
                 b_scale_inv, n, mxfp4_packed_scale_block_n(m, n, k, allow_narrow_n_tile=allow_narrow)
             )
+            if supported and packed_scale_tile is not None:
+                # Slabs packed for one tile (e.g. the MXFP6 packers' tilescale MXFP4 directions): this GEMM
+                # reads them only where it tiles the shape the same way.
+                accum = bool(inplace_add_to_out)
+                narrow = kwargs.get("allow_narrow_n_tile", True)
+                supported &= (
+                    _flydsl_packed_tile(m, n, k, out_dtype == torch.float16, accum, narrow)
+                    == packed_scale_tile
+                )
             return supported
+        if packed_scale_tile is not None:
+            return False
 
         # Raw E8M0 block scales, 1 byte/elem, [DIM, K//32] (the GEMM wrapper preshuffles
         # them into its lane-contiguous layout).
@@ -432,11 +457,27 @@ class GEMMFP4FlyDSLBackend(KernelBackend):
             out_dtype=out_dtype,
             trans_c=trans_c,
             beta=1.0 if inplace_add_to_out else 0.0,
-            out=out if inplace_add_to_out else None,
+            out=out,
             scales_prepacked=preshuffled,
             k=(a.size(1) * 2) if preshuffled else None,
             allow_narrow_n_tile=kwargs.get("allow_narrow_n_tile", True),
         )
+
+
+@functools.lru_cache(maxsize=4096)
+def _flydsl_packed_tile(
+    m: int, n: int, k: int, out_fp16: bool, accum: bool, allow_narrow_n_tile: bool = True
+) -> Tuple[int, int, int]:
+    """(block_m, block_n, B interleave) of the packed scale layout FlyDSL's MXFP4 GEMM reads for this shape and
+    N-tile option."""
+    return mxfp4_packed_scale_tile(
+        m,
+        n,
+        k,
+        out_dtype=torch.float16 if out_fp16 else torch.bfloat16,
+        accum=accum,
+        allow_narrow_n_tile=allow_narrow_n_tile,
+    )
 
 
 # Both race on raw E8M0, where they take the same operands and each converts them its own way.
@@ -466,6 +507,8 @@ class GEMMFP4KernelDispatcher(AutoKernelDispatcher):
         preshuffled=False,
         inplace_add_to_out=False,
         allow_narrow_n_tile=True,
+        out=None,
+        packed_scale_tile=None,
         **kwargs,
     ):
         m, n, k = get_gemm_logical_shape(a, b, trans_a, trans_b)
@@ -491,6 +534,9 @@ class GEMMFP4KernelDispatcher(AutoKernelDispatcher):
             preshuffled,
             inplace_add_to_out,
             allow_narrow_n_tile,
+            # A plain store into a caller's buffer is FlyDSL's alone, as is a slab packed for one tile.
+            out is not None and not inplace_add_to_out,
+            packed_scale_tile,
             a.stride(0),
             b.stride(0),
         )
