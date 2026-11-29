@@ -332,7 +332,84 @@ enum class MXFP6Prologue {
     Identity,         // the input unchanged
     BiasGelu,         // gelu_tanh(input + bias)
     BiasGeluBackward, // gelu_tanh'(input + bias) * aux, aux being the incoming gradient
+    // The QK-RMSNorm + interleaved-RoPE backward of an attention's QKV projection output, for
+    // that projection's dgrad and wgrad. Not elementwise on `input`: the tensor packed is
+    // d(mixed_qkv), computed from the operands in MXFP6QkNormRopeArgs, and its q / k part needs
+    // a reduction over head_dim. Its own entry point (quantize_mxfp6_qk_norm_rope_bwd_impl).
+    QkNormRopeBackward,
+    // A per-batch gate on the incoming gradient: input * gate[m & batch_mask, n], the product in
+    // fp32 rounded once to the input dtype. For the gradient a DiT block's gated residual
+    // (out = x + gate * h) hands the projections that produced h: the packer forms gate * dy while
+    // staging, so it never reaches HBM. Rows are sbhd (m = s * B + b) and B is a power of two.
+    // Operands in MXFP6GateMulArgs; its own entry point (quantize_mxfp6_gate_mul_impl).
+    GateMul,
+    // GateMul for any gate row count and either row order: the gate row of packer row m is
+    // m % B (sbhd, m = s * B + b) or m / S (bshd, m = b * S + s), the quotient taken with a
+    // multiply-high by a host-computed magic number. Operands in MXFP6GateRowsArgs; reached
+    // through quantize_mxfp6_gate_mul_impl when GateMul does not serve the gate (B not a power of
+    // two, or bshd rows).
+    GateMulRows,
+    // QkNormRopeBackward with a half-split (rotate_half) RoPE: column i pairs with i + D / 2.
+    // Same operands; reached through quantize_mxfp6_qk_norm_rope_bwd_impl(rotary_interleaved =
+    // false).
+    QkNormRopeHalfBackward,
 };
+
+// Operands of MXFP6Prologue::QkNormRopeBackward, all contiguous. `input` (the packer's [M, N])
+// is the forward's mixed_qkv, N = num_heads * 3 * head_dim with each head's q, k, v adjacent:
+//   dq, dk, dv     [M, num_heads * head_dim]  the gradients reaching the rotated q, k and v
+//   cos, sin       [M, head_dim]              the RoPE table, one row per packer row
+//   wq, wk         [head_dim]                 the QK-norm weights
+//   rstd_q, rstd_k [M * num_heads] fp32       the norm's saved reciprocal RMS, (row, head) order
+//   dw_q, dw_k     [mxfp6_col_sum_rows(M), num_heads, head_dim] fp32  out: the norm weights'
+//                  gradient partials, to be summed over the first two axes
+// q and k:  dn = rope_backward(g), u = x * rstd, dx = rstd * (dn * w - u * mean_d(dn * w * u));
+// v:        dx = dv. The rotation pairs 2i with 2i + 1 (rotary_interleaved; QkNormRopeBackward)
+// or i with i + head_dim / 2 (half-split; QkNormRopeHalfBackward). head_dim is 128 or 64.
+template <typename DType> struct MXFP6QkNormRopeArgs {
+    const DType *dq, *dk, *dv;
+    const DType *cos, *sin;
+    const DType *wq, *wk;
+    const float *rstd_q, *rstd_k;
+    float       *dw_q, *dw_k;
+    int32_t      num_heads;
+    int32_t      head_dim;
+};
+
+// Operands of MXFP6Prologue::GateMul: `gate` [B, N] contiguous, in the input's dtype; row m of
+// the packer's [M, N] input multiplies by gate row m & batch_mask, batch_mask = B - 1 with B a
+// power of two (a modulo would cost the inner loop an integer divide; the host checks B).
+template <typename DType> struct MXFP6GateMulArgs {
+    const DType *gate;
+    int32_t      batch_mask;
+};
+
+// Operands of MXFP6Prologue::GateMulRows: `gate` [B, N] contiguous, in the input's dtype. Row m
+// of the packer's [M, N] input takes gate row m % divisor (sbhd: divisor = B) or m / divisor
+// (bshd: divisor = S, the sequence length), with m / divisor = (m * magic) >> shift exact for
+// every m < 2^31 (mxfp6_gate_rows_args computes magic and shift).
+template <typename DType> struct MXFP6GateRowsArgs {
+    const DType *gate;
+    uint32_t     magic;
+    int32_t      shift;
+    int32_t      divisor;
+    int32_t      bshd; // 1: gate row m / divisor; 0: m % divisor
+};
+
+// The GateMulRows operands for `divisor` (B for sbhd rows, S for bshd rows): the round-up
+// multiplier of Granlund and Montgomery for 31-bit dividends, l = ceil(log2(divisor)),
+// shift = 31 + l, magic = ceil(2^shift / divisor) (< 2^32).
+template <typename DType>
+MXFP6GateRowsArgs<DType> mxfp6_gate_rows_args(const DType *gate, const int32_t divisor,
+                                              const bool bshd) {
+    int32_t l = 0;
+    while ((int64_t{1} << l) < divisor)
+        ++l;
+    const int32_t  shift = 31 + l;
+    const uint64_t magic = ((uint64_t{1} << shift) + static_cast<uint64_t>(divisor) - 1) /
+                           static_cast<uint64_t>(divisor);
+    return {gate, static_cast<uint32_t>(magic), shift, divisor, bshd ? 1 : 0};
+}
 
 // M rows per row of the column-sum partial buffer: the packer's M tile.
 constexpr int MXFP6_COL_SUM_TILE_M = 64;
@@ -356,5 +433,43 @@ void quantize_mxfp6_fused_impl(const DType *input, const DType *aux, const DType
                                const MXFP6Prologue prologue, hipStream_t stream,
                                const MXFP6PackLayout row_layout = MXFP6PackLayout::Aiter,
                                const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter);
+
+// Dual pack of d(mixed_qkv) as MXFP6Prologue::QkNormRopeBackward computes it while staging, for
+// an [M, N] mixed_qkv `input`; d(mixed_qkv) never reaches HBM. `col_sum` as for
+// quantize_mxfp6_fused_impl (the QKV bias gradient), and args.dw_q / dw_k receive the norm
+// weights' gradient partials. head_dim 128 with N a multiple of 256 (an even head count), or
+// head_dim 64 with N a multiple of 768 (a head count that is a multiple of 4): the launch must
+// have no padded column tile. rotary_interleaved: the RoPE pairs 2i with 2i + 1 (true) or i with
+// i + head_dim / 2 (false, half-split).
+template <typename DType>
+void quantize_mxfp6_qk_norm_rope_bwd_impl(const DType                      *input,
+                                          const MXFP6QkNormRopeArgs<DType> &args,
+                                          uint8_t *row_packed, uint8_t *row_scale,
+                                          uint8_t *col_packed, uint8_t *col_scale, float *col_sum,
+                                          const int M, const int N, hipStream_t stream,
+                                          const MXFP6PackLayout row_layout = MXFP6PackLayout::Aiter,
+                                          const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter,
+                                          const bool            rotary_interleaved = true);
+
+// Dual pack of input * gate[m & batch_mask] (MXFP6Prologue::GateMul) for an [M, N] `input`, the
+// product formed while staging. `col_sum` as for quantize_mxfp6_fused_impl: the column sums of the
+// product (a bias gradient taken from the gated gradient). Each direction in its own layout.
+template <typename DType>
+void quantize_mxfp6_gate_mul_impl(const DType *input, const MXFP6GateMulArgs<DType> &args,
+                                  uint8_t *row_packed, uint8_t *row_scale, uint8_t *col_packed,
+                                  uint8_t *col_scale, float *col_sum, const int M, const int N,
+                                  hipStream_t           stream,
+                                  const MXFP6PackLayout row_layout = MXFP6PackLayout::Aiter,
+                                  const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter);
+
+// The same for a gate GateMul does not serve (MXFP6Prologue::GateMulRows): any B, sbhd or bshd
+// rows (see MXFP6GateRowsArgs).
+template <typename DType>
+void quantize_mxfp6_gate_mul_impl(const DType *input, const MXFP6GateRowsArgs<DType> &args,
+                                  uint8_t *row_packed, uint8_t *row_scale, uint8_t *col_packed,
+                                  uint8_t *col_scale, float *col_sum, const int M, const int N,
+                                  hipStream_t           stream,
+                                  const MXFP6PackLayout row_layout = MXFP6PackLayout::Aiter,
+                                  const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter);
 
 } // namespace primus_turbo

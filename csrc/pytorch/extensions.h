@@ -157,6 +157,34 @@ quantize_mxfp6_fused_dual_meta(const at::Tensor input, const c10::optional<at::T
                                const c10::optional<at::Tensor> bias, const int64_t prologue,
                                const bool want_col_sum, const int64_t row_layout,
                                const int64_t col_layout);
+// Dual pack of d(mixed_qkv) for an [M, N] QKV projection output `input` (N = heads * 3 * 128),
+// computed while staging from dq / dk / dv [M, heads * D], cos / sin [M, D], wq / wk [D] (D =
+// head_dim, 128 or 64) and rstd_q / rstd_k [M * heads] fp32 (the QK-norm + RoPE backward; the
+// RoPE interleaved, or half-split when !rotary_interleaved). Returns the four blobs (layouts as
+// for quantize_mxfp6_dual), the column-sum partials (empty unless want_col_sum) and the norm
+// weights' gradient partials [mxfp6_col_sum_rows(M), heads, D] x 2.
+std::vector<at::Tensor> quantize_mxfp6_qk_norm_rope_bwd(
+    const at::Tensor input, const at::Tensor dq, const at::Tensor dk, const at::Tensor dv,
+    const at::Tensor cos, const at::Tensor sin, const at::Tensor wq, const at::Tensor wk,
+    const at::Tensor rstd_q, const at::Tensor rstd_k, const bool want_col_sum,
+    const int64_t row_layout, const int64_t col_layout, const bool rotary_interleaved);
+// Dual pack of input * gate[g(m)] for an [M, N] `input` and a [B, N] gate, the product formed
+// while staging: g(m) = m % B for sbhd rows (m = s * B + b), m / (M / B) for bshd rows
+// (m = b * S + s); M a multiple of B. Returns the four blobs
+// (layouts as for quantize_mxfp6_dual) and the column-sum partials of the product (empty unless
+// want_col_sum).
+std::vector<at::Tensor> quantize_mxfp6_gate_mul(const at::Tensor input, const at::Tensor gate,
+                                                const bool want_col_sum, const int64_t row_layout,
+                                                const int64_t col_layout, const bool bshd);
+std::vector<at::Tensor> quantize_mxfp6_gate_mul_meta(const at::Tensor input, const at::Tensor gate,
+                                                     const bool    want_col_sum,
+                                                     const int64_t row_layout,
+                                                     const int64_t col_layout, const bool bshd);
+std::vector<at::Tensor> quantize_mxfp6_qk_norm_rope_bwd_meta(
+    const at::Tensor input, const at::Tensor dq, const at::Tensor dk, const at::Tensor dv,
+    const at::Tensor cos, const at::Tensor sin, const at::Tensor wq, const at::Tensor wk,
+    const at::Tensor rstd_q, const at::Tensor rstd_k, const bool want_col_sum,
+    const int64_t row_layout, const int64_t col_layout, const bool rotary_interleaved);
 #endif // BUILD_MXFP6_BACKEND
 
 std::vector<at::Tensor> quantize_mxfp4(const at::Tensor input, const at::ScalarType dest_dtype,
