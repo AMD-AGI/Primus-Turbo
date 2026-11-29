@@ -11,6 +11,8 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
+import inspect
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
@@ -1694,6 +1696,51 @@ def xcd_remap_pid_u(pid, total_pids, num_xcd):
         rem = total_pids - per_xcd * num_xcd
     offset = xcd * per_xcd + ArithValue(arith.minui(_u32(xcd), _u32(rem)))
     return offset + local
+
+
+# ── operands as device addresses ─────────────────────────────────────────────────────────────────────────────────
+# A kernel can take each operand as its device address (Int64): the host then passes data_ptr() integers, which FlyDSL
+# packs without reading any tensor metadata (a tensor argument costs a view per plane plus a pointer, shape and stride
+# read per launch). The kernarg layout stays that of a layout-dynamic tensor argument -- FlyDSL lowers one to its
+# pointer and a by-value block of its dynamic shape and strides, 16 bytes for a 2-D operand, 4 for a 1-D one -- by
+# following each address with a zero block of that size, filled in by the launch, not by the host. A kernel that
+# never reads the shape / stride block (its buffer resources carry explicit byte ranges) then compiles to the
+# tensor-argument build's code, byte for byte.
+ADDRESS_PADS = {2: (fx.Int64, fx.Int64), 1: (fx.Int32,), 0: ()}
+
+
+def address_kernel(name: str, operands, body):
+    """FlyDSL kernel ``name`` (its symbol: unique per variant) running ``body`` on ``operands`` [(name, rank)]: rank 2 / 1 the address of a 2-D / 1-D
+    operand (followed by its zero block), rank 0 an Int32 scalar. Returns ``call(*values, **kw)``, which takes the
+    operands' values only and adds the zero blocks."""
+    kind = inspect.Parameter.POSITIONAL_OR_KEYWORD
+    params = []
+    for nm, rank in operands:
+        params.append(inspect.Parameter(nm, kind, annotation=fx.Int32 if rank == 0 else fx.Int64))
+        params += [
+            inspect.Parameter(f"{nm}_pad{i}", kind, annotation=t) for i, t in enumerate(ADDRESS_PADS[rank])
+        ]
+    names = [nm for nm, _ in operands]
+
+    def _body(**kw):
+        body(*[kw[nm] for nm in names])
+
+    _body.__signature__ = inspect.Signature(params)
+    _body.__name__ = _body.__qualname__ = name
+    kernel = flyc.kernel(name=name, known_block_size=[256, 1, 1])(_body)
+    pads = [ADDRESS_PADS[rank] for _, rank in operands]
+
+    def call(*values, **kw):
+        return kernel(*[x for v, p in zip(values, pads) for x in (v, *[t(0) for t in p])], **kw)
+
+    return call
+
+
+def ir_value(v):
+    """The MLIR value behind a FlyDSL value (an ``ir.Value`` passes through), e.g. for an inline-asm operand."""
+    if not isinstance(v, ir.Value) and hasattr(v, "ir_value"):
+        return v.ir_value()
+    return v
 
 
 _cuda_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)

@@ -78,12 +78,13 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
     // ********* MXFP6 Quantization (gfx950) *********
     // Registered only where the *_gfx950.cu packer was built, i.e. where gfx950 is among the
     // offload archs; check_mxfp6_support reports their absence. The outputs are AITER's packed
-    // A6W6 operand and scale blobs (1-D uint8).
+    // A6W6 operand and scale blobs (1-D uint8), or tilescale packs per direction (layout 1: GEMM
+    // role A, 2: role B) from the allocating packers.
 #ifdef BUILD_MXFP6_BACKEND
-    m.def("quantize_mxfp6(Tensor input, int axis) -> Tensor[]");
-    m.def("quantize_mxfp6_dual(Tensor input) -> Tensor[]");
+    m.def("quantize_mxfp6(Tensor input, int axis, int layout=0) -> Tensor[]");
+    m.def("quantize_mxfp6_dual(Tensor input, int row_layout=0, int col_layout=0) -> Tensor[]");
     m.def("quantize_mxfp6_fused_dual(Tensor input, Tensor? aux, Tensor? bias, int prologue, "
-          "bool want_col_sum) -> Tensor[]");
+          "bool want_col_sum, int row_layout=0, int col_layout=0) -> Tensor[]");
 #endif // BUILD_MXFP6_BACKEND
 
     // ********* MXFP8 Quantization *********

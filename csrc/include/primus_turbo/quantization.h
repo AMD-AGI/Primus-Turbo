@@ -300,13 +300,31 @@ enum class MXFP6Direction {
     Dual, // both, from a single read of the input
 };
 
+// The operand layout one direction is packed into.
+enum class MXFP6PackLayout {
+    Aiter,      // AITER's mxfp6_c0c1_256_padk2 blob (gemm_a6w6)
+    TilescaleA, // the tilescale layout (primus_turbo/pytorch/core/tilescale.py), GEMM role A
+    TilescaleB, // the tilescale layout, GEMM role B (scale interleave 0)
+    // MXFP4 (E2M1) instead of MXFP6, in the tilescale layout: codes row-major [rows, K/2] ("row"),
+    // the scale slab of role A, or of role B at the interleave the K-folding kernels read
+    // (tilescale.py: ts_b_ilv(K)). This is also the operand layout of the FlyDSL MXFP4 GEMM with
+    // prepacked scales. The FP4 quantization is AITER's MXFP4 packer's: the 32-point Hadamard
+    // normalised before the butterfly, rounded through bf16, RCEIL E8M0 scale, round to nearest.
+    Fp4TilescaleA,
+    Fp4TilescaleB,
+};
+
 // Writes (row_packed, row_scale) and/or (col_packed, col_scale) for a [M, N] input according
 // to `direction`. Pointers for a direction that is not requested are unused and may be null.
+// Each direction goes to its own layout; a tilescale direction needs its contraction extent (N
+// for the row direction, M for the column one) a multiple of 256.
 // Blob sizes: see mxfp6_pack_sizes on the Python side (or pack_sizes in the torch binding).
 template <typename DType>
 void quantize_mxfp6_impl(const DType *input, uint8_t *row_packed, uint8_t *row_scale,
                          uint8_t *col_packed, uint8_t *col_scale, const int M, const int N,
-                         const MXFP6Direction direction, hipStream_t stream);
+                         const MXFP6Direction direction, hipStream_t stream,
+                         const MXFP6PackLayout row_layout = MXFP6PackLayout::Aiter,
+                         const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter);
 
 // Elementwise function applied to the input while the packer stages it, so the tensor it
 // produces never reaches HBM. The result is rounded to the input dtype before packing.
@@ -329,11 +347,14 @@ constexpr int mxfp6_col_sum_rows(const int M) {
 // and may be null; `aux` is read by BiasGeluBackward only and must be null otherwise. Both have
 // the input's dtype, `aux` its shape. `col_sum` may be null; otherwise it receives the
 // per-column sums of the prologue's output as [mxfp6_col_sum_rows(M), N] fp32 partials, to be
-// summed over the first axis -- how a bias gradient survives the fusion.
+// summed over the first axis -- how a bias gradient survives the fusion. Each direction goes to
+// its own layout, as for quantize_mxfp6_impl; the column sums do not depend on it.
 template <typename DType>
 void quantize_mxfp6_fused_impl(const DType *input, const DType *aux, const DType *bias,
                                uint8_t *row_packed, uint8_t *row_scale, uint8_t *col_packed,
                                uint8_t *col_scale, float *col_sum, const int M, const int N,
-                               const MXFP6Prologue prologue, hipStream_t stream);
+                               const MXFP6Prologue prologue, hipStream_t stream,
+                               const MXFP6PackLayout row_layout = MXFP6PackLayout::Aiter,
+                               const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter);
 
 } // namespace primus_turbo
