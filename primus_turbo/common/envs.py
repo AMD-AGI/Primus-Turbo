@@ -225,7 +225,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Grouped GEMM backend. Same format as PRIMUS_TURBO_GEMM_BACKEND.
     "PRIMUS_TURBO_GROUPED_GEMM_BACKEND": backend_spec("PRIMUS_TURBO_GROUPED_GEMM_BACKEND"),
     # Flash-attention backend (dense and varlen share it). Same per-precision format as
-    # PRIMUS_TURBO_GEMM_BACKEND. Unset auto-selects: FLYDSL when eligible, else the op's fallback.
+    # PRIMUS_TURBO_GEMM_BACKEND. Unset auto-selects: FLYDSL when eligible, else the op's fallback
+    # (dense non-causal attention on gfx950 stays on AITER unless FLYDSL is selected).
     # GLUON is explicit and forward-only, never auto-selected; it is dense-only, so selecting it
     # makes varlen dispatch fail before launch. Flash and sparse attention keep separate keys
     # because their backend sets differ (only flash has AITER, only sparse has TRITON).

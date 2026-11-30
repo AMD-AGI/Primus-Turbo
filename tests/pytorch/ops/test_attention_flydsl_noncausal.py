@@ -197,18 +197,9 @@ def test_flydsl_noncausal_within_aiter_band(shape):
         torch.randn(S, B, h, D, device="cuda", dtype=torch.bfloat16, generator=g).transpose(0, 1)
         for h in (Hq, Hkv, Hkv, Hq)
     )
-    # Unpinned, an eligible non-causal shape now resolves to FlyDSL (it used to fall to aiter).
-    resolved = attention_impl.resolve_flash_attn_backend(
-        varlen=False,
-        user_backend=None,
-        q=q,
-        k=k,
-        v=v,
-        causal=False,
-        qkv_format="sbhd",
-        needs_backward=True,
-    )
-    assert resolved == BackendType.FLYDSL, resolved
+    # Dense non-causal FlyDSL is opt-in: unpinned the call stays on aiter, and a pinned FLYDSL takes the shape.
+    assert _resolve(q, k, v) == BackendType.AITER
+    assert _resolve(q, k, v, user_backend=BackendType.FLYDSL) == BackendType.FLYDSL
     ref = _grads_fp32(q, k, v, do)
     got_flydsl = _run(BackendType.FLYDSL, q, k, v, do)
     ait = _run(BackendType.AITER, q, k, v, do)
@@ -226,20 +217,34 @@ def _fused_qkv_views(S, B, H, D, seed, pad=0):
     return tuple(t.transpose(0, 1) for t in qkv[..., : 3 * D].split(D, dim=-1))
 
 
-def _resolve(q, k, v):
+def _resolve(q, k, v, user_backend=None):
     return attention_impl.resolve_flash_attn_backend(
-        varlen=False, user_backend=None, q=q, k=k, v=v, causal=False, qkv_format="sbhd", needs_backward=True
+        varlen=False,
+        user_backend=user_backend,
+        q=q,
+        k=k,
+        v=v,
+        causal=False,
+        qkv_format="sbhd",
+        needs_backward=True,
+    )
+
+
+def _flydsl_takes(q, k, v):
+    """Whether the FlyDSL gate accepts these views (what a pinned FLYDSL needs; an unpinned call stays on aiter)."""
+    return attention_impl.DenseAttnFwdFlydslBackend.can_handle(
+        q=q, k=k, v=v, causal=False, qkv_format="sbhd", needs_backward=True
     )
 
 
 def test_flydsl_gate_strided_sbhd():
     """Strided sbhd the kernels cannot address (here: an odd head stride; the non-causal kernels take 16-byte aligned
     strided views, test_attention_flydsl_strided.py) goes to aiter; aligned strided views and contiguous sbhd
-    go to FlyDSL."""
+    are taken by FlyDSL when it is selected."""
     B, S, H, D = 2, 512, 8, 128
     q, k, v = _fused_qkv_views(S, B, H, D, 4, pad=1)
     assert not q.permute(1, 0, 2, 3).is_contiguous()
-    assert _resolve(q, k, v) != BackendType.FLYDSL
-    assert _resolve(*_fused_qkv_views(S, B, H, D, 4)) == BackendType.FLYDSL  # aligned: read in place
+    assert not _flydsl_takes(q, k, v)
+    assert _flydsl_takes(*_fused_qkv_views(S, B, H, D, 4))  # aligned: read in place
     qc, kc, vc = (t.transpose(0, 1).contiguous().transpose(0, 1) for t in (q, k, v))
-    assert _resolve(qc, kc, vc) == BackendType.FLYDSL
+    assert _flydsl_takes(qc, kc, vc)

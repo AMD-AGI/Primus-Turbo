@@ -789,7 +789,16 @@ class FlashAttnVarlenDispatcher(AutoKernelDispatcher):
 # =============================================================================
 
 
+# Dense non-causal attention on gfx950 is opt-in for FlyDSL: it never wins the default. The FlyDSL backward's dQ is
+# accumulated with bf16 atomics, and its dV (and on some layers dK) rounds sm * P and sm * dS to bf16 and takes the LSE
+# from a bf16-rounded P, so under sharp attention the gradients are further from fp64 than aiter's (on real Flux 12B
+# activations dV is 10-39 % above aiter's in 19 of 57 layers). A caller that accepts that, for the speed, selects
+# FLYDSL (PRIMUS_TURBO_ATTN_BACKEND, GlobalBackendManager.set_attn_backend or the autotuner).
 def resolve_flash_attn_backend(varlen: bool, user_backend: Optional[BackendType], **kwargs) -> BackendType:
-    """Resolve the dense/varlen flash-attn backend enum (default FLYDSL, else AITER)."""
+    """Resolve the dense/varlen flash-attn backend enum (default FLYDSL, else AITER; dense non-causal attention
+    defaults to AITER on every device but gfx1250, FlyDSL taking it only when selected)."""
     dispatcher = FlashAttnVarlenDispatcher if varlen else FlashAttnDenseDispatcher
-    return dispatcher.resolve(BackendType.FLYDSL, user_backend, **kwargs)
+    default = BackendType.FLYDSL
+    if not varlen and not kwargs.get("causal", True) and not is_gfx1250():
+        default = BackendType.AITER
+    return dispatcher.resolve(default, user_backend, **kwargs)
