@@ -126,16 +126,19 @@ def test_delivery_shapes_hit_the_stack_keys(kind, name, a, b, tile):
 
 
 @pytest.mark.parametrize("kind, name, a, b, tile", DELIVERY, ids=_IDS)
-def test_only_avg_m_2048_is_keyed(kind, name, a, b, tile):
-    """The table is a point lookup on ``avg_m``; every other row count takes the fallback.
+def test_only_the_tuned_tiers_are_rows(kind, name, a, b, tile):
+    """The table is a point lookup on ``avg_m`` with exactly three rows: 1024, 2048 and 4096.
 
-    Stated as a test because it is the main limitation of this revision: 512, 1024 and 4096 rows
-    per expert resolve the whole group off and run exactly what the untuned path runs. Measured
-    separately, the same knobs are worth +5.8% to +34.8% at those row counts, so the table is
-    known to be leaving that on the floor -- but reaching it needs more than new rows here
-    (see the variable-K window test below).
+    2048 was tuned first; 1024 and 4096 are the mirror of it, each measured at its own row count
+    before it shipped. A row count that is not one of the three is never a row of its own -- every
+    gate and both cluster checks would have to be re-derived for it. It reaches these knobs only
+    through ``_dsv3_key_avg_m``, which snaps it onto the nearest tier (the next test).
     """
-    for avg_m in (64, 128, 256, 512, 1024, 4096):
+    for avg_m in gg._DSV3_TUNED_AVG_M:
+        assert (a, b, avg_m) in gg._STACK_KEYS[kind], (
+            f"{kind} {name}: the tuned tier avg_m={avg_m} is missing from the table"
+        )
+    for avg_m in (64, 128, 256, 512, 1449, 2896, 8192):
         assert (a, b, avg_m) not in gg._STACK_KEYS[kind], (
             f"{kind} {name}: a key appeared at avg_m={avg_m}; every gate and both cluster "
             f"checks have to be re-derived for a new row count, not just the tile"
@@ -348,21 +351,21 @@ def test_variable_k_group_resolves_the_schedule_head_pipe_needs(name):
     assert _keyed_group("vk", out_m, out_n)["head_pipe"], f"{name}: the table names no head_pipe chain"
 
 
-def test_a_variable_k_key_at_512_rows_would_be_a_dead_row():
-    """Not every row count the knobs help at can be reached by adding a key, and 512 is one.
+def test_512_rows_reach_the_group_by_borrowing_1024_not_by_a_row_of_their_own():
+    """Why the tiers are rows and 512 is not, even though the knobs are worth +34.8% at 512 too.
 
-    The variable-K lookup requires ``split_bar == 1``, and ``split_bar`` resolves from the number
-    of steady k windows an expert's rows give the ring: ``_VK_SPLIT_BAR_MIN_WINDOWS`` of them. A
-    new key brings the deep ring with it (the ring depth is keyed on the same shape), and on the
-    deep ring 512 rows leave 5 windows, below the threshold -- so the group would be refused with
-    no diagnostic and the row would read as tuned while resolving to the untuned path forever,
-    which is worse than no row at all. 1024 leaves 13 and clears it.
+    The variable-K lookup requires ``split_bar == 1``, and ``split_bar`` resolves from the number of steady k
+    windows an expert's rows give the ring: ``_VK_SPLIT_BAR_MIN_WINDOWS`` of them. A key brings the deep ring
+    with it (the ring depth is keyed on the same shape), and on the deep ring 512 rows leave 5 windows, below
+    the threshold, while 1024 leaves 13. So a row *at 512* would have been a dead row: the group would be
+    refused with no diagnostic and the row would read as tuned while resolving to the untuned path forever.
 
-    That is why the measured +34.5% at 1024 rows is reachable by a key and the measured +34.8% at
-    512 rows is not: reaching the latter needs the threshold or a keyed ``split_bar``, not a row.
+    The snap avoids that because every lookup in the entry point reads the snapped tier, not the real row
+    count -- the tile, the ring depth and ``split_bar`` all come from 1024 as one measured set. 512 rows
+    therefore do run the group; what they do not get is a schedule resolved from their own window count.
     """
     deep = gg._pick_variable_k_config(*VK_SHAPES["wgrad_fc1"], KEYED_AVG_M, True)
-    assert deep[5] == 4, "this case is about the ring a new key would bring with it"
+    assert deep[5] == 4, "this case is about the ring the key brings with it"
     for name, (out_m, out_n) in VK_SHAPES.items():
         for avg_m, wanted in ((512, 0), (1024, 1), (KEYED_AVG_M, 1), (4096, 1)):
             got = gg._vk_auto_split_bar(deep, out_m, out_n, avg_m)
@@ -371,14 +374,21 @@ def test_a_variable_k_key_at_512_rows_would_be_a_dead_row():
                 f"{wanted} from {gg._vk_windows(deep, avg_m)} windows against a threshold of "
                 f"{gg._VK_SPLIT_BAR_MIN_WINDOWS}"
             )
-    # And today no other row count is on the deep ring at all, so the fallback is the shallow tile.
     for name, (out_m, out_n) in VK_SHAPES.items():
-        for avg_m in (512, 1024, 4096):
-            assert (out_m, out_n, avg_m) not in gg._VK_DEEP_RING_KEYS
-            assert gg._pick_variable_k_config(out_m, out_n, avg_m, True) == (256, 256, 128, 2, 2, 2), (
-                f"{name} avg_m={avg_m}: the fallback tile changed; its window count, and so the "
-                f"split_bar the untuned path resolves, changes with it"
-            )
+        # The tiers are on the deep ring; 512 is not a row, so its own lookup still answers the shallow tile.
+        for avg_m in gg._DSV3_TUNED_AVG_M:
+            assert (out_m, out_n, avg_m) in gg._VK_DEEP_RING_KEYS
+            assert gg._pick_variable_k_config(out_m, out_n, avg_m, True) == (256, 256, 64, 2, 2, 4)
+        assert (out_m, out_n, 512) not in gg._VK_DEEP_RING_KEYS
+        assert gg._pick_variable_k_config(out_m, out_n, 512, True) == (256, 256, 128, 2, 2, 2), (
+            f"{name}: the fallback tile changed; its window count, and so the split_bar the untuned path "
+            f"resolves, changes with it"
+        )
+        # What the entry point actually asks for at 512 rows: the 1024 tier's set, split_bar included.
+        snapped = gg._dsv3_key_avg_m(out_m, out_n, 512)
+        assert snapped == 1024
+        assert gg._pick_variable_k_config(out_m, out_n, snapped, True) == deep
+        assert gg._vk_auto_split_bar(deep, out_m, out_n, snapped) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -489,22 +499,62 @@ def _launched(kind: str, a: int, b: int, avg_m: int, G: int, monkeypatch) -> tup
 
 
 @pytest.mark.parametrize("kind, name, a, b, tile", DELIVERY, ids=_IDS)
-def test_off_the_key_the_tables_stay_exact(kind, name, a, b, tile, monkeypatch):
-    """No other row count reads these tables, near the key or not.
+def test_a_row_count_in_reach_borrows_its_tier(kind, name, a, b, tile, monkeypatch):
+    """Between and around the three tiers, a call borrows the nearest one; outside, nothing changes.
 
-    The whole-argument keys serve the avg_m near them (see test_grouped_gemm_flydsl_gfx1250_kwargs_keys.py); these
-    tables wait until other DeepSeek-V3 row counts are tuned, and Kimi-K2 shares their shapes. So the exact-keys
-    switch must change nothing here: recorded with the launch replaced, every call from 512 to 8192 rows but 2048
-    launches the same kernel with and without it, and none of them the keyed one.
+    ``_dsv3_key_avg_m`` snaps the row count onto the nearest tier on a log scale when it is within a factor
+    ``_AVG_M_REACH``, so the reach is 1024 / 4 = 256 rows up to 4096 x 4 = 16384. Only the schedule is borrowed:
+    the grid, the m-tile map and the reduction length stay on the real row count.
+
+    ``PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS`` is the switch that turns the snap off, which makes it the sharpest
+    way to state the contract -- recorded with the launch replaced, the switch has to change the launch at every
+    borrowed row count and at no other:
+
+    * an exact tier is a hit either way, so the switch is invisible there;
+    * a row count out of reach was never borrowing, so the switch is invisible there too;
+    * a row count in reach that is not a tier launches the tier's schedule by default and the untuned one
+      under the switch.
     """
+    assert gg._AVG_M_REACH == 4 and gg._DSV3_TUNED_AVG_M == (1024, 2048, 4096), (
+        "the reach or the tiers moved; the row counts below were chosen against the old ones"
+    )
+    # Kept small on purpose: _launched builds real CPU tensors of G x avg_m rows. The upper edge of the reach
+    # (16384 in, 16385 out) is asserted on the lookup itself rather than through a 1.9 GB allocation.
+    out_of_reach, borrowed = (64, 128, 255), (256, 512, 1449, 2896)
+    rows = out_of_reach + borrowed + gg._DSV3_TUNED_AVG_M
     G = NUMERIC_G
-    off = {
-        m: _launched(kind, a, b, m, G, monkeypatch) for m in (512, 1024, 1449, 2047, 2049, 2896, 4096, 8192)
-    }
-    assert _launched(kind, a, b, KEYED_AVG_M, G, monkeypatch) not in off.values()
-    monkeypatch.setenv("PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS", "1")
-    envs.reset_cache()
-    assert {m: _launched(kind, a, b, m, G, monkeypatch) for m in off} == off
+
+    # Which tier each row count reads, including both edges of the reach.
+    for m in gg._DSV3_TUNED_AVG_M + out_of_reach:
+        assert gg._dsv3_key_avg_m(a, b, m) == m, f"{kind} {name}: avg_m={m} should read its own row count"
+    for m in borrowed:
+        want = gg._nearest_avg_m(m, gg._DSV3_TUNED_AVG_M)
+        assert gg._dsv3_key_avg_m(a, b, m) == want, f"{kind} {name}: avg_m={m} should borrow {want}"
+    assert gg._dsv3_key_avg_m(a, b, 16384) == 4096, "the top of the reach is 4096 x _AVG_M_REACH"
+    assert gg._dsv3_key_avg_m(a, b, 16385) == 16385, "one row past the reach there is no tier to borrow"
+
+    # And that the borrowing is what the exact-keys switch turns off, at every borrowed row count and no other.
+    try:
+        snapped = {m: _launched(kind, a, b, m, G, monkeypatch) for m in rows}
+        monkeypatch.setenv("PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS", "1")
+        envs.reset_cache()
+        exact = {m: _launched(kind, a, b, m, G, monkeypatch) for m in rows}
+        for m in gg._DSV3_TUNED_AVG_M:
+            assert exact[m] == snapped[m], f"{kind} {name}: avg_m={m} is a tier, the switch must not reach it"
+        for m in out_of_reach:
+            assert exact[m] == snapped[m], (
+                f"{kind} {name}: avg_m={m} is further than a factor {gg._AVG_M_REACH} from every tier, so "
+                f"there is no borrowing for the switch to turn off"
+            )
+        for m in borrowed:
+            assert exact[m] != snapped[m], (
+                f"{kind} {name}: avg_m={m} is in reach of "
+                f"{gg._nearest_avg_m(m, gg._DSV3_TUNED_AVG_M)} but the switch changed nothing, so the "
+                f"schedule it runs is not the tier's"
+            )
+    finally:
+        monkeypatch.setenv("PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS", "0")
+        envs.reset_cache()
 
 
 # ---------------------------------------------------------------------------
