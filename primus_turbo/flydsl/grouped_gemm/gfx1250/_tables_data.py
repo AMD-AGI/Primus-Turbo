@@ -696,7 +696,6 @@ _KWARGS_PASSTHROUGH = {
 # lone key serves a factor 4 either side (512 serves 128-2048). The MiniMax-M3 sets measured 7% to 43% faster
 # than the untuned path a factor 2 from their key and 15% to 28% a factor 4 away; Muse Spark's outer sets
 # measured about even at 256 rows and 4% to 14% faster at 16384, a factor 2 past their keys.
-# PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS=1 keeps the exact match only, for A/B runs.
 _AVG_M_REACH = 4
 
 

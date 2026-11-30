@@ -47,8 +47,6 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
-import primus_turbo.common.envs as envs
-
 # The device core -- both @flyc.jit kernels, the shared device helpers (incl. the three trace-time
 # predicates), the NT m-tile decoders, the two table kernels and the device-read constants -- lives in the
 # flat gfx1250/ subpackage. Flat, because FlyDSL hashes a kernel's same-directory sources into its cache key
@@ -1419,12 +1417,12 @@ def _dsv3_key_avg_m(a: int, b: int, avg_m: int) -> int:
     """The avg_m a DeepSeek-V3 (N, K) / (OUT_M, OUT_N) launch keys its config and knob lookups on:
     ``avg_m`` snapped to the nearest tuned tier (1024 / 2048 / 4096), so a row count between or near the
     tuned points borrows that point's set instead of the untuned default. Returns ``avg_m`` unchanged off
-    the DeepSeek-V3 pairs, on an exact tier, out of reach (< ~256 or > ~16384 rows), or under
-    ``PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS``. Shares the `_nearest_avg_m` helper (log-ratio distance, tie ->
-    smaller, reach `_AVG_M_REACH` = 4 = the DeepSeek-V3 reach) and that env flag with `_kwargs_key`, so one
-    rule serves both. Only the config / knob SELECTION reads this; the grid, the m-tile map and the
-    reduction length stay on the real row count, so every address, extent and accumulation order is exactly
-    what the real avg_m would give -- the nearest tier only changes which measured schedule is borrowed."""
+    the DeepSeek-V3 pairs, on an exact tier, or out of reach (< ~256 or > ~16384 rows). Shares the
+    `_nearest_avg_m` helper (log-ratio distance, tie -> smaller, reach `_AVG_M_REACH` = 4) with
+    `_kwargs_key`, so one rule serves both. Only the config / knob SELECTION reads this; the grid, the
+    m-tile map and the reduction length stay on the real row count, so every address, extent and
+    accumulation order is exactly what the real avg_m would give -- the nearest tier only changes which
+    measured schedule is borrowed."""
     if (a, b) not in _DSV3_NK:
         return avg_m
     near = _nearest_avg_m(avg_m, _DSV3_TUNED_AVG_M)
@@ -2401,7 +2399,7 @@ def _nearest_avg_m(avg_m: int, keyed) -> int | None:
     on a log scale if it is within a factor ``_AVG_M_REACH`` (a tie goes to the smaller), else None."""
     if avg_m in keyed:
         return avg_m
-    if not keyed or envs.PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS:
+    if not keyed:
         return None
     ratio, near = min((max(m, avg_m) / min(m, avg_m), m) for m in keyed)
     return near if ratio <= _AVG_M_REACH else None
