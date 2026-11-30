@@ -10,7 +10,7 @@ The non-causal forward and backward read an [S, B, H, D] view through its own (s
 split from one fused QKV projection (Flux: [S, B, 3 H, D] or [S, B, H, 3 D]; or v alone, when only v is a view of the
 projection's output) reach them without a copy. Host checks: which views the kernels take. GPU checks: every
 supported layout gives the contiguous path's bits (O, LSE, dK, dV; dQ within its own atomic run-to-run spread), the
-public op routes strided non-causal attention to FlyDSL with the same bits, and a misaligned base is copied.
+public op, with FLYDSL selected (non-causal FlyDSL is opt-in), takes strided non-causal attention with the same bits, and a misaligned base is copied.
 """
 
 import math
@@ -165,13 +165,22 @@ def test_strided_causal_falls_back():
     assert flydsl_sbhd_strided_unsupported(q, k, v, True) is not None
     with pytest.raises(AssertionError, match="contiguous"):
         flash_attn_sbhd_flydsl_forward_impl(q, k, v, causal=True)
-    kw = dict(varlen=False, user_backend=None, qkv_format="sbhd", needs_backward=True)
+    kw = dict(varlen=False, qkv_format="sbhd", needs_backward=True)
     qb, kb, vb = (t.transpose(0, 1) for t in (q, k, v))
+    # non-causal FlyDSL is opt-in: the unpinned call stays on aiter, a pinned FLYDSL takes the strided views
     assert (
-        attention_impl.resolve_flash_attn_backend(q=qb, k=kb, v=vb, causal=False, **kw) == BackendType.FLYDSL
+        attention_impl.resolve_flash_attn_backend(user_backend=None, q=qb, k=kb, v=vb, causal=False, **kw)
+        == BackendType.AITER
     )
     assert (
-        attention_impl.resolve_flash_attn_backend(q=qb, k=kb, v=vb, causal=True, **kw) != BackendType.FLYDSL
+        attention_impl.resolve_flash_attn_backend(
+            user_backend=BackendType.FLYDSL, q=qb, k=kb, v=vb, causal=False, **kw
+        )
+        == BackendType.FLYDSL
+    )
+    assert (
+        attention_impl.resolve_flash_attn_backend(user_backend=None, q=qb, k=kb, v=vb, causal=True, **kw)
+        != BackendType.FLYDSL
     )
 
 
@@ -194,7 +203,7 @@ def _op(q, k, v, do, backend=None):
 @gpu
 @pytest.mark.parametrize("shape", [(32, 512, 24, 128), (2, 1024, 8, 128)])
 def test_public_op_fused_qkv(shape):
-    """Through flash_attn_func: q / k / v split from a fused [S, B, 3 H, D] leaf resolve to FlyDSL, O and d(qkv) equal
+    """Through flash_attn_func: q / k / v split from a fused [S, B, 3 H, D] leaf resolve to FlyDSL when it is selected, O and d(qkv) equal
     the contiguous inputs' (dQ within its spread), and aiter on the same strided views is no closer to fp32."""
     from primus_turbo.pytorch.core.backend import BackendType
     from primus_turbo.pytorch.kernels.attention import attention_impl
@@ -213,13 +222,22 @@ def test_public_op_fused_qkv(shape):
         return leaves, [t.transpose(0, 1) for t in leaves]
 
     leaf, qkv = fused()
-    kw = dict(varlen=False, user_backend=None, qkv_format="sbhd", needs_backward=True, causal=False)
-    assert attention_impl.resolve_flash_attn_backend(q=qkv[0], k=qkv[1], v=qkv[2], **kw) == BackendType.FLYDSL
-    out_s = _op(*qkv, do)
+    kw = dict(varlen=False, qkv_format="sbhd", needs_backward=True, causal=False)
+    assert (
+        attention_impl.resolve_flash_attn_backend(user_backend=None, q=qkv[0], k=qkv[1], v=qkv[2], **kw)
+        == BackendType.AITER
+    )
+    assert (
+        attention_impl.resolve_flash_attn_backend(
+            user_backend=BackendType.FLYDSL, q=qkv[0], k=qkv[1], v=qkv[2], **kw
+        )
+        == BackendType.FLYDSL
+    )
+    out_s = _op(*qkv, do, backend=BackendType.FLYDSL)
     leaves, qkv_c = contiguous()
-    out_c = _op(*qkv_c, do)
+    out_c = _op(*qkv_c, do, backend=BackendType.FLYDSL)
     leaves2, qkv_c2 = contiguous()
-    _op(*qkv_c2, do)
+    _op(*qkv_c2, do, backend=BackendType.FLYDSL)
     assert torch.equal(out_s, out_c)
     gs = leaf.grad.split(H, dim=2)
     assert torch.equal(gs[1], leaves[1].grad) and torch.equal(gs[2], leaves[2].grad)
@@ -247,6 +265,7 @@ def test_public_op_fused_qkv(shape):
 def test_public_op_fused_qkv_compiled():
     """Under torch.compile the gate runs on fake tensors (no data pointer); the compiled op on fused-QKV views equals
     the eager one bit for bit (dQ within its spread)."""
+    from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
     from primus_turbo.pytorch.ops import flash_attn_func
 
     B, S, H, D = 2, 512, 8, 128
@@ -259,11 +278,16 @@ def test_public_op_fused_qkv_compiled():
         return flash_attn_func(q, k, v, causal=False)
 
     runs = []
-    for fn in (f, f, torch.compile(f, fullgraph=True)):
-        leaf = base.clone().requires_grad_()
-        out = fn(leaf)
-        out.backward(do)
-        runs.append((out.detach(), leaf.grad.split(D, dim=-1)))
+    # non-causal FlyDSL is opt-in: pin it for the eager and the compiled runs
+    GlobalBackendManager.set_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
+    try:
+        for fn in (f, f, torch.compile(f, fullgraph=True)):
+            leaf = base.clone().requires_grad_()
+            out = fn(leaf)
+            out.backward(do)
+            runs.append((out.detach(), leaf.grad.split(D, dim=-1)))
+    finally:
+        GlobalBackendManager.set_attn_backend(None, PrecisionType.BF16_FP16_FP32)
     (o0, g0), (_, g1), (oc, gc) = runs
     assert torch.equal(oc, o0)
     assert torch.equal(gc[1], g0[1]) and torch.equal(gc[2], g0[2])

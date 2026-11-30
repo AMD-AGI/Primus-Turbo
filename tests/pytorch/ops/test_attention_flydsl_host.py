@@ -12,11 +12,14 @@ import torch
 
 pytest.importorskip("flydsl")
 
+from primus_turbo.pytorch.core.backend import BackendType  # noqa: E402
+from primus_turbo.pytorch.kernels.attention import attention_impl  # noqa: E402
 from primus_turbo.pytorch.kernels.attention.attention_flydsl_impl import (  # noqa: E402
     flydsl_noncausal_bwd_unsupported,
 )
 from primus_turbo.pytorch.kernels.attention.attention_impl import (  # noqa: E402
     FlashAttnDenseDispatcher,
+    resolve_flash_attn_backend,
 )
 
 
@@ -42,3 +45,47 @@ def test_dense_tune_key_carries_backward_inputs():
         for nb in (False, True)
     }
     assert len(keys) == 4
+
+
+def _default_chosen(monkeypatch, shape, causal, user_backend=None, gfx1250=False):
+    """The default backend resolve_flash_attn_backend hands the dispatcher (no GPU: the dispatcher is stubbed)."""
+    seen = {}
+
+    def fake_resolve(default, user, **kwargs):
+        seen["default"], seen["user"] = default, user
+        return user if user is not None else default
+
+    monkeypatch.setattr(FlashAttnDenseDispatcher, "resolve", staticmethod(fake_resolve))
+    monkeypatch.setattr(attention_impl, "is_gfx1250", lambda: gfx1250)
+    q = torch.empty(shape, dtype=torch.bfloat16, device="meta")  # [B, S, H, D] view
+    got = resolve_flash_attn_backend(
+        varlen=False, user_backend=user_backend, q=q, k=q, v=q, causal=causal, qkv_format="sbhd"
+    )
+    return got, seen
+
+
+@pytest.mark.parametrize(
+    "shape", [(2, 256, 8, 128), (2, 512, 8, 128), (2, 256, 8, 64), (2, 512, 8, 64), (2, 1024, 8, 128)]
+)
+def test_noncausal_default_is_aiter(monkeypatch, shape):
+    """Dense non-causal FlyDSL is opt-in: no shape defaults to it (D 128 S 256 / 512, D 64, S 1024 included)."""
+    got, seen = _default_chosen(monkeypatch, shape, causal=False)
+    assert got == seen["default"] == BackendType.AITER
+
+
+@pytest.mark.parametrize("shape", [(2, 512, 8, 128), (2, 512, 8, 64), (2, 1024, 8, 128)])
+def test_user_pin_overrides_noncausal_default(monkeypatch, shape):
+    for pin in (BackendType.FLYDSL, BackendType.AITER):
+        got, seen = _default_chosen(monkeypatch, shape, causal=False, user_backend=pin)
+        assert got == seen["user"] == pin
+
+
+@pytest.mark.parametrize("D", [64, 128])
+def test_causal_default_unchanged(monkeypatch, D):
+    got, seen = _default_chosen(monkeypatch, (2, 4096, 8, D), causal=True)
+    assert got == seen["default"] == BackendType.FLYDSL
+
+
+def test_noncausal_default_unchanged_on_gfx1250(monkeypatch):
+    got, seen = _default_chosen(monkeypatch, (2, 4096, 8, 128), causal=False, gfx1250=True)
+    assert got == seen["default"] == BackendType.FLYDSL
