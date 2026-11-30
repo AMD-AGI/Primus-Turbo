@@ -276,10 +276,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),
-    # "1" makes the gfx1250 FlyDSL bf16 grouped GEMM apply a whole-argument key (`_KWARGS_KEYS`) only
-    # at the exact avg_m (rows // experts) it was measured at, for A/B runs against the default,
-    # where a call whose avg_m is within a factor 4 of a key takes the nearest key on a log scale.
-    # The per-shape tables are always exact. Read at every call that can take a key.
+    # "1" makes the gfx1250 FlyDSL bf16 grouped GEMM read a tuning table only at the exact avg_m
+    # (rows // experts) it was measured at, for A/B runs against the default, where a call whose
+    # avg_m is within a factor 4 of a tuned one takes the nearest on a log scale. It gates both
+    # forms: the whole-argument keys (`_KWARGS_KEYS`) and the per-shape DeepSeek-V3 tables, whose
+    # avg_m is snapped onto the nearest tuned tier by the same `_nearest_avg_m` rule. An avg_m that
+    # is itself tuned is keyed either way. Read at every call that can take a key.
     "PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS": lambda: (
         os.getenv("PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS", "0") == "1"
     ),
