@@ -5803,9 +5803,9 @@ _FWD_TDM_DEAL_KEYS = frozenset({(4096, 7168)})
 # ---------------------------------------------------------------------------------------------
 # fc1 = gate+up (N, K) = (4096, 7168); fc2 = down (7168, 2048); dgrad is NN on (7168, 4096) /
 # (2048, 7168); wgrad is variable-K over (OUT_M, OUT_N) = (4096, 7168) / (7168, 2048).  The
-# avg_m = 2048 sets above reach 85-92 % WMMA busy per operator on gfx1250
-# (results/b0_dsv3_2048_20261030/ATT_S18.md).  Every knob in those sets -- the persistent-cluster
-# stack, the tile, the k-loop schedule, the TDM dealing and the cluster geometry -- is a function
+# avg_m = 2048 sets above reach 85-92 % WMMA busy per operator on gfx1250.  Every knob in them --
+# the persistent-cluster stack, the tile, the k-loop schedule, the TDM dealing and the cluster
+# geometry -- is a function
 # of the TILE and the per-call (N, mc) geometry, never of avg_m: at G = 32 the per-expert row
 # count only sets how many whole 256-row tiles the persistent grid walks, and every gate the stack
 # must pass (`_head_pipe_ok`, `_nt_stack_cluster_ok`, `_vk_stack_cluster_ok`) is computed from the
