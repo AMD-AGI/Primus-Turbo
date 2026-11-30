@@ -214,6 +214,34 @@ def test_muse_keys_serve_every_row_count_in_range(kind, n, k):
         assert gg._kwargs_key(kind, (n, k, avg_m)) == (n, k, avg_m)
 
 
+# Muse Spark's eight training shapes: 256 experts top-8 over EP, seq 4096, so G = 256 / EP and
+# avg_m = 128 x EP x MBS. Each avg_m above 512 is reached at two expert counts.
+MUSE_SHAPES = [
+    (4, 1, 64, 512),
+    (4, 2, 64, 1024),
+    (8, 1, 32, 1024),
+    (8, 2, 32, 2048),
+    (16, 1, 16, 2048),
+    (16, 2, 16, 4096),
+    (32, 1, 8, 4096),
+    (32, 2, 8, 8192),
+]
+
+
+@pytest.mark.parametrize(
+    "ep, mbs, g, avg_m", MUSE_SHAPES, ids=[f"EP{e}-MBS{m}" for e, m, _g, _a in MUSE_SHAPES]
+)
+def test_muse_keys_fire_at_every_expert_count(ep, mbs, g, avg_m):
+    """A key that the gate declines ships as a no-op, and only a benchmark would notice.
+
+    The forward and dgrad keys decode through tt_dec, so none of them hits the vec_dec limit of 32
+    experts; the wgrad keys are non-persistent. Assert every Muse row is actually handed out at the
+    expert count its (EP, MBS) gives.
+    """
+    for kind, n, k in MUSE_TOLERANT:
+        assert gg._keyed_kwargs(kind, (n, k, avg_m), g, 0, {}), (kind, n, k, g, avg_m)
+
+
 @pytest.mark.parametrize("kind, name, n, k", SHAPES, ids=_IDS)
 def test_other_models_keys_stay_exact(kind, name, n, k):
     """Only the Muse Spark shapes take a nearby avg_m; the MiniMax-M3 keys match their row count exactly."""

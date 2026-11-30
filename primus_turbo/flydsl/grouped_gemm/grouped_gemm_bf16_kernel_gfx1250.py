@@ -6027,25 +6027,73 @@ _MUSE_NN = {
 _MUSE_COSCHED = {"lds_cosched": 3, "issue_first": 1}
 _MUSE_NN_MC44 = dict(_MUSE_NN, mc_m=4, mc_n=4)
 
+# The MiniMax-M3 fwd fc2 and dgrad fc2 sets with the table decode (tt_dec) in place of vec_dec, which the
+# launcher drops above 32 experts. _MUSE_NT / _MUSE_NN are their fc1 counterparts.
+_MUSE_NT_FC2 = {
+    "GROUP_M": 4,
+    "epi_chunk": 1,
+    "head_pipe": 32,
+    "issue_first": 1,
+    "lds_cosched": 3,
+    "mc_m": 2,
+    "mc_n": 4,
+    "nt_c1": 4,
+    "nt_deal": 1,
+    "nt_ovl": 1,
+    "nt_seam": 13,
+    "ntp_flags": 3,
+    "num_xcd": 8,
+    "persist": 256,
+    "tdm_balance": 1,
+    "tt_dec": 1,
+    "xcd_band": 32,
+}
+_MUSE_NN_FC2 = {
+    "GROUP_M": 8,
+    "head_pipe": 32,
+    "issue_first": 1,
+    "lds_cosched": 3,
+    "mc_m": 2,
+    "mc_n": 4,
+    "mc_tile_sync": 1,
+    "nt_c1": 2,
+    "nt_deal": 1,
+    "nt_ovl": 1,
+    "nt_seam": 13,
+    "ntp_flags": 3,
+    "num_xcd": 8,
+    "persist": 256,
+    "tdm_nn": 1,
+    "tt_dec": 1,
+    "wmma_b2b": 1,
+    "xcd_band": 32,
+}
+# One expert fills mc_m m-tiles, so the cluster widens from 2 to 4 once avg_m reaches 1024 rows; above 2048
+# rows the fwd grouping doubles as well.
+_MUSE_NT_MC44 = dict(_MUSE_NT, mc_m=4)
+_MUSE_NT_MC44_G8 = dict(_MUSE_NT, mc_m=4, GROUP_M=8)
+_MUSE_NT_FC2_MC44 = dict(_MUSE_NT_FC2, mc_m=4)
+_MUSE_NT_FC2_MC44_G8 = dict(_MUSE_NT_FC2, mc_m=4, GROUP_M=8)
+_MUSE_NN_FC2_MC44 = dict(_MUSE_NN_FC2, mc_m=4)
+
 _KWARGS_KEYS = {
     "nt": {
-        # Muse Spark (EP4 / EP8, MBS 1 / 2) fwd fc1 at 512 / 1024 / 2048 rows and fwd fc2 at 512 / 1024: the
-        # non-persistent path with the LDS co-scheduled fragment reads and the next stage issued first (fc1 +2.5%
-        # to +5.4% on the op, at both G = 64 and G = 32; the persistent sets lose at MBS 1 and trail it at MBS 2).
-        (8192, 4096, 512): _MUSE_COSCHED,
-        (8192, 4096, 1024): _MUSE_COSCHED,
-        (8192, 4096, 2048): _MUSE_COSCHED,
-        (8192, 4096, 4096): _MUSE_COSCHED,
-        (4096, 4096, 512): _MUSE_COSCHED,
-        (4096, 4096, 1024): _MUSE_COSCHED,
-        # EP16 / EP32 (G = 16 / 8): fwd fc2 at 4096 / 8192 rows (+5.8% to +6.2%), fwd fc1 at 8192 the persistent set
-        # (+5.1%; at 4096 the co-scheduled one above wins at both G).
-        (4096, 4096, 4096): _MUSE_COSCHED,
-        (4096, 4096, 8192): _MUSE_COSCHED,
-        (8192, 4096, 8192): _MUSE_NT,
-        # fwd fc2 at 2048: the MiniMax-M3 fc1 set with the table decode (tt_dec) in place of vec_dec, which the
-        # launcher drops above 32 experts.
-        (4096, 4096, 2048): _MUSE_NT,
+        # Muse Spark (EP 4 / 8 / 16 / 32, MBS 1 / 2) fwd fc1 (8192, 4096) and fwd fc2 (4096, 4096) at 512 to
+        # 8192 rows per expert: the persistent MiniMax-M3 sets with the table decode, the cluster widening
+        # with avg_m. Against the keys they replace, at 512 / 1024 / 2048 / 4096 / 8192 rows per expert:
+        #   fc1  +18.2% / +18.6% / +13.9% / +10.4% / +4.1%
+        #   fc2  +14.8% / +14.7% /  +1.2% /  +9.0% / +7.9%
+        # (2.5 s window, median of three rounds, every round ahead). Bit for bit against the untuned path.
+        (8192, 4096, 512): _MUSE_NT,
+        (8192, 4096, 1024): _MUSE_NT_MC44,
+        (8192, 4096, 2048): _MUSE_NT_MC44_G8,
+        (8192, 4096, 4096): _MUSE_NT_MC44_G8,
+        (8192, 4096, 8192): _MUSE_NT_MC44_G8,
+        (4096, 4096, 512): _MUSE_NT_FC2,
+        (4096, 4096, 1024): _MUSE_NT_FC2_MC44,
+        (4096, 4096, 2048): _MUSE_NT_FC2_MC44_G8,
+        (4096, 4096, 4096): _MUSE_NT_FC2_MC44,
+        (4096, 4096, 8192): _MUSE_NT_FC2_MC44,
         # MiniMax-M3 fwd fc2, avg_m = 512
         (6144, 3072, 512): {
             "GROUP_M": 4,
@@ -6096,15 +6144,17 @@ _KWARGS_KEYS = {
         (4096, 8192, 2048): _MUSE_NN,
         (4096, 4096, 1024): _MUSE_NN,
         (4096, 4096, 2048): _MUSE_NN,
-        # Muse dgrad fc1 / fc2 at 512 rows: as fwd fc2 at 512 (+4.0% to +5.5% on fc1, +0.8% to +4.7% on fc2).
-        (4096, 8192, 512): _MUSE_COSCHED,
-        (4096, 4096, 512): _MUSE_COSCHED,
+        # Muse dgrad fc1 / fc2 at 512 rows (EP4 MBS1, G = 64): the persistent sets, which at this size beat
+        # the co-scheduled keys they replace by +15.6% on fc1 and +15.0% on fc2.
+        (4096, 8192, 512): _MUSE_NN,
+        (4096, 4096, 512): _MUSE_NN_FC2,
         # EP16 / EP32 (G = 16 / 8) at 4096 / 8192 rows: dgrad fc1 the dgrad set with a 4 x 4 cluster (+6.5% to
-        # +12.7%), dgrad fc2 the co-scheduled set (+3.7% to +6.3%; the MiniMax-M3 fc2 set loses 10% at G = 8).
+        # +12.7%), dgrad fc2 the fc2 set on the same cluster (+9.2% / +8.6% over the co-scheduled keys it
+        # replaces). At 1024 / 2048 rows the widened cluster is within +1% of the keys above, so those stay.
         (4096, 8192, 4096): _MUSE_NN_MC44,
         (4096, 8192, 8192): _MUSE_NN_MC44,
-        (4096, 4096, 4096): _MUSE_COSCHED,
-        (4096, 4096, 8192): _MUSE_COSCHED,
+        (4096, 4096, 4096): _MUSE_NN_FC2_MC44,
+        (4096, 4096, 8192): _MUSE_NN_FC2_MC44,
         # MiniMax-M3 dgrad fc2, avg_m = 512
         (3072, 6144, 512): {
             "GROUP_M": 8,
