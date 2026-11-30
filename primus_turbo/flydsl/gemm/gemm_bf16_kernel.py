@@ -190,12 +190,14 @@ def dense_mma_pipeline_bf16(
         b0_frag = b_s2r.load(b_cur0)
         a0_frag = a_s2r.load(a_cur0)
         a_g2s.load(a_next1, A1_gl_offset + (k + 1) * a_k_step)
-        # When the prologue barrier is wave_hi 1's alone (non-persistent and "staggered"), wave_hi 0 runs one
-        # barrier ahead and refills b_cur0 right after its next barrier, which pairs with this one; s_barrier
-        # waits on no counter, so wave_hi 1's b0 reads must retire (lgkmcnt(0)) before it. With
-        # persistent=True every wave runs that barrier and the wait is not needed; it is kept unconditional
-        # there, as in #706 and #713.
-        _lds_barrier()
+        # When the prologue barrier is wave_hi 1's alone (non-persistent), wave_hi 0 runs one barrier ahead
+        # and refills b_cur0 right after its next barrier, which pairs with this one; s_barrier waits on no
+        # counter, so wave_hi 1's b0 reads must retire (lgkmcnt(0)) before it. Persistent, every wave runs
+        # that barrier and no group runs ahead.
+        if const_expr(persistent):
+            rocdl.s_barrier()
+        else:
+            _lds_barrier()
 
         rocdl.sched_barrier(0)
         c00_frag = _mma(0, c00_frag, a0_frag, b0_frag)
