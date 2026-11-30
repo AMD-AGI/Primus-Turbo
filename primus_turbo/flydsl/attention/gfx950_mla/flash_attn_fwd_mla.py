@@ -388,9 +388,14 @@ def make_mla_tile(traits):
             if const_expr(split_rebase):
                 init_args.append(ctx.no_rescale())
 
-            # The compute-cluster rendezvous sits this many k-slots before the QK's end: the K
-            # reads are all issued by then, and the V head read after it lands under the rest.
-            QK_SYNC_TAIL = 2
+            # The compute-cluster rendezvous sits this many k-slots before the QK's end, and the V head
+            # read after it lands under the rest. Every K read of this QK must be issued before it:
+            # with fold_pv_barriers it is the only rendezvous between this QK and the next P*V
+            # cluster's DMAs, which overwrite the K buffer this QK reads, so a K read left after it
+            # races another wave's overwrite. Slot ks reads K step ks + K_HEAD, so at most K_HEAD slots
+            # may follow the rendezvous (K_HEAD 1, the callers' setting, with a tail of 2 read the last
+            # K step after it: intermittent stale K rows on one wave when the waves run skewed).
+            QK_SYNC_TAIL = min(2, K_HEAD)
             # (MFMA, exp2) pairs in each SOLO_WAVE QK k-slot: one `finish_p_pieces` piece.
             QK_SLOT_EXPS = 4
 
