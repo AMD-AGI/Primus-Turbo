@@ -31,8 +31,6 @@ import itertools
 import pytest
 import torch
 
-import primus_turbo.common.envs as envs
-
 pytest.importorskip("flydsl", reason="the FlyDSL gfx1250 grouped GEMM lives behind flydsl")
 
 from primus_turbo.flydsl.grouped_gemm import grouped_gemm_bf16_kernel_gfx1250 as gg  # noqa: E402
@@ -506,14 +504,14 @@ def test_a_row_count_in_reach_borrows_its_tier(kind, name, a, b, tile, monkeypat
     ``_AVG_M_REACH``, so the reach is 1024 / 4 = 256 rows up to 4096 x 4 = 16384. Only the schedule is borrowed:
     the grid, the m-tile map and the reduction length stay on the real row count.
 
-    ``PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS`` is the switch that turns the snap off, which makes it the sharpest
-    way to state the contract -- recorded with the launch replaced, the switch has to change the launch at every
-    borrowed row count and at no other:
+    Setting ``_AVG_M_REACH`` to 1 turns the borrowing off (the early return for an exact member runs before
+    the reach is read), which is the sharpest way to state the contract -- recorded with the launch replaced,
+    that has to change the launch at every borrowed row count and at no other:
 
-    * an exact tier is a hit either way, so the switch is invisible there;
-    * a row count out of reach was never borrowing, so the switch is invisible there too;
-    * a row count in reach that is not a tier launches the tier's schedule by default and the untuned one
-      under the switch.
+    * an exact tier is a hit either way, so it is invisible there;
+    * a row count out of reach was never borrowing, so it is invisible there too;
+    * a row count in reach that is not a tier launches the tier's schedule at reach 4 and the untuned one
+      at reach 1.
     """
     assert gg._AVG_M_REACH == 4 and gg._DSV3_TUNED_AVG_M == (1024, 2048, 4096), (
         "the reach or the tiers moved; the row counts below were chosen against the old ones"
@@ -533,28 +531,24 @@ def test_a_row_count_in_reach_borrows_its_tier(kind, name, a, b, tile, monkeypat
     assert gg._dsv3_key_avg_m(a, b, 16384) == 4096, "the top of the reach is 4096 x _AVG_M_REACH"
     assert gg._dsv3_key_avg_m(a, b, 16385) == 16385, "one row past the reach there is no tier to borrow"
 
-    # And that the borrowing is what the exact-keys switch turns off, at every borrowed row count and no other.
-    try:
-        snapped = {m: _launched(kind, a, b, m, G, monkeypatch) for m in rows}
-        monkeypatch.setenv("PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS", "1")
-        envs.reset_cache()
-        exact = {m: _launched(kind, a, b, m, G, monkeypatch) for m in rows}
-        for m in gg._DSV3_TUNED_AVG_M:
-            assert exact[m] == snapped[m], f"{kind} {name}: avg_m={m} is a tier, the switch must not reach it"
-        for m in out_of_reach:
-            assert exact[m] == snapped[m], (
-                f"{kind} {name}: avg_m={m} is further than a factor {gg._AVG_M_REACH} from every tier, so "
-                f"there is no borrowing for the switch to turn off"
-            )
-        for m in borrowed:
-            assert exact[m] != snapped[m], (
-                f"{kind} {name}: avg_m={m} is in reach of "
-                f"{gg._nearest_avg_m(m, gg._DSV3_TUNED_AVG_M)} but the switch changed nothing, so the "
-                f"schedule it runs is not the tier's"
-            )
-    finally:
-        monkeypatch.setenv("PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS", "0")
-        envs.reset_cache()
+    # And that the borrowing is what carries the tier's schedule into the launch, at every borrowed row
+    # count and no other.
+    snapped = {m: _launched(kind, a, b, m, G, monkeypatch) for m in rows}
+    nearest = {m: gg._nearest_avg_m(m, gg._DSV3_TUNED_AVG_M) for m in borrowed}
+    monkeypatch.setattr(gg, "_AVG_M_REACH", 1)
+    exact = {m: _launched(kind, a, b, m, G, monkeypatch) for m in rows}
+    for m in gg._DSV3_TUNED_AVG_M:
+        assert exact[m] == snapped[m], f"{kind} {name}: avg_m={m} is a tier, the reach must not reach it"
+    for m in out_of_reach:
+        assert exact[m] == snapped[m], (
+            f"{kind} {name}: avg_m={m} was already further than a factor 4 from every tier, so "
+            f"narrowing the reach has nothing to turn off"
+        )
+    for m in borrowed:
+        assert exact[m] != snapped[m], (
+            f"{kind} {name}: avg_m={m} is in reach of {nearest[m]} but narrowing the reach changed "
+            f"nothing, so the schedule it runs is not the tier's"
+        )
 
 
 # ---------------------------------------------------------------------------

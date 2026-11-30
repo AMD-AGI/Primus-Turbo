@@ -15,7 +15,7 @@ the explicit path still applies. Primus-Turbo's own FlyDSL backend is such a cal
 Two groups:
 
 * Host-only (needs flydsl, no GPU): which shapes are keyed, which row counts each key serves (the
-  nearest key on a log scale, or the exact one under PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS=1), that any
+  nearest key on a log scale, within a factor ``_AVG_M_REACH``), that any
   tuning argument switches the key off, that the key names only real arguments, the tile, whole-round
   and expert-count preconditions, and that the wrappers keep the entry points' signatures.
 * Numeric, on a gfx1250 card: the six shapes at every keyed avg_m (512, 1024, 2048) and at a row count
@@ -297,16 +297,18 @@ def test_the_nearest_key_rule():
     assert [near(avg_m, {2048}) for avg_m in (511, 512, 8192, 8193)] == [None, 2048, 2048, None]
 
 
-def test_the_nearest_key_rule_exact_keys_switch(monkeypatch):
-    monkeypatch.setenv("PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS", "1")
+def test_the_nearest_key_rule_collapses_to_exact_at_reach_one(monkeypatch):
+    """``_AVG_M_REACH`` is the whole rule: at 1 only an exact row count is keyed, because the early
+    return for an exact member runs before the reach is consulted."""
+    monkeypatch.setattr(gg, "_AVG_M_REACH", 1)
     got = [gg._nearest_avg_m(avg_m, {512, 1024}) for avg_m in (511, 512, 724, 1024)]
     assert got == [None, 512, None, 1024]
 
 
 @pytest.mark.parametrize("kind, n, k", FAMILIES, ids=[f"{kd}-{n}x{k}" for kd, n, k in FAMILIES])
-def test_exact_keys_switch(kind, n, k, monkeypatch):
-    """PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS=1: only the keyed row counts themselves take a key."""
-    monkeypatch.setenv("PRIMUS_TURBO_GROUPED_GEMM_EXACT_KEYS", "1")
+def test_at_reach_one_only_the_keyed_row_counts_take_a_key(kind, n, k, monkeypatch):
+    """Every row count a shape serves comes from ``_AVG_M_REACH``: at 1 the table is a point lookup."""
+    monkeypatch.setattr(gg, "_AVG_M_REACH", 1)
     for avg_m in _keyed_avg_m(kind, n, k):
         assert gg._kwargs_key(kind, (n, k, avg_m)) == (n, k, avg_m)
         assert gg._kwargs_key(kind, (n, k, avg_m - 1)) is None
