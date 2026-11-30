@@ -13,8 +13,9 @@
 
 """gfx1250 grouped-GEMM shared device helpers + the three trace-time predicates
 (_nt_lds_cosched_ok / _vk_lds_cosched_ok / _head_pipe_fits, called inside the kernels' bodies) and
-the _get_arch/_check_smem fallback. In the same gfx1250/ directory as the four @flyc.jit kernels so
-FlyDSL collects their source into each kernel's cache key (G1). Split out in W3 Phase 2, Stage 2."""
+the _get_arch/_check_smem fallback. Must stay in the same directory as the @flyc.jit kernels:
+FlyDSL hashes a kernel's same-directory helper sources into its cache key, and from a subdirectory
+an edit here would go unnoticed and serve stale machine code."""
 
 from __future__ import annotations
 

@@ -11,8 +11,8 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""gfx1250 grouped-GEMM NT forward / NN dgrad kernel (@flyc.jit _launch_grouped_gemm_bf16_nt, one file
-one kernel). Split out of grouped_gemm_bf16_kernel_gfx1250.py in W3 Phase 2, Stage 2."""
+"""gfx1250 grouped-GEMM NT forward / NN dgrad kernel: @flyc.jit _launch_grouped_gemm_bf16_nt.
+One kernel per file, so an edit here changes only this kernel's FlyDSL cache key."""
 
 from __future__ import annotations
 

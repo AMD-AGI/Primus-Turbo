@@ -11,11 +11,10 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""Keyed-kwargs tuning data for the gfx1250 bf16 grouped GEMM (cluster #2 in notes/REFACTOR_PLAN.md): the
-Muse Spark / MiniMax-M3 / Kimi K3.1 key sets and the ``_KWARGS_KEYS`` whole-argument table, plus
-``_KWARGS_PASSTHROUGH``, ``_VK_ACCUM_WALK`` and ``_AVG_M_REACH``. Pure host data: read only by the host
-nearest-matching group in the kernel module, never by a ``@flyc.jit``, so it is not in any kernel's FlyDSL
-cache key (manager_key byte-identical before / after the move)."""
+"""Keyed-kwargs tuning data for the gfx1250 bf16 grouped GEMM: the Muse Spark / MiniMax-M3 /
+Kimi K3.1 key sets and the ``_KWARGS_KEYS`` whole-argument table, plus ``_KWARGS_PASSTHROUGH``,
+``_VK_ACCUM_WALK`` and ``_AVG_M_REACH``. Pure host data, read only by the nearest-matching group in
+the kernel module and never by a ``@flyc.jit``, so it is in no kernel's FlyDSL cache key."""
 
 # Shapes tuned as a whole set of entry-point arguments rather than through `_STACK_KEYS`: per (N, K, avg_m),
 # keyed like `_STACK_KEYS` (avg_m = TOTAL_M // G; NN by its output N and reduction K, variable-K by

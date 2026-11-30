@@ -11,9 +11,9 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""gfx1250 grouped-GEMM constants: the scalars and read-only MappingProxy tables the kernels read
-(and the host layer shares). Split out of grouped_gemm_bf16_kernel_gfx1250.py (W3 Phase 2, Stage 2).
-The TDM policy tables stay MappingProxyType -- a launch must not read a mutable global."""
+"""gfx1250 grouped-GEMM constants: the scalars and read-only tables the kernels read and the host
+layer shares. The TDM policy tables are MappingProxyType -- a launch must not read a mutable
+global."""
 
 from __future__ import annotations
 

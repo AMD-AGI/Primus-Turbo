@@ -11,8 +11,8 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""gfx1250 grouped-GEMM one-launch table kernels (@flyc.jit _launch_m_tile_tables /
-_launch_expert_table). Split out of grouped_gemm_bf16_kernel_gfx1250.py in W3 Phase 2, Stage 2."""
+"""gfx1250 grouped-GEMM one-launch table kernels: @flyc.jit _launch_m_tile_tables and
+_launch_expert_table."""
 
 from __future__ import annotations
 

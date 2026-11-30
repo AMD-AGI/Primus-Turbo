@@ -49,11 +49,12 @@ import torch
 
 import primus_turbo.common.envs as envs
 
-# W3 Phase 2 (notes/REFACTOR_PLAN.md): the device core -- both @flyc.jit kernels, the shared device helpers
-# (incl. the three trace-time predicates), the NT m-tile decoders, the two table kernels and the device-read
-# constants -- was moved to the flat gfx1250/ subpackage (one directory = FlyDSL's G1 invariant). This module
-# stays the public re-export shim: the host integration layer (entries, builders, launch wrappers, pickers,
-# nearest-matching, supported, arch gate) and every __all__ / internal name are unchanged.
+# The device core -- both @flyc.jit kernels, the shared device helpers (incl. the three trace-time
+# predicates), the NT m-tile decoders, the two table kernels and the device-read constants -- lives in the
+# flat gfx1250/ subpackage. Flat, because FlyDSL hashes a kernel's same-directory sources into its cache key
+# and would not see an edit made one directory down. This module is the public surface: the host integration
+# layer (entries, builders, launch wrappers, pickers, nearest-matching, supported, arch gate) plus a
+# re-export of everything above, so no caller depends on the layout.
 from .gfx1250._consts import *  # noqa: F401,F403,E402
 from .gfx1250._decoders import *  # noqa: F401,F403,E402
 from .gfx1250._device_helpers import *  # noqa: F401,F403,E402
@@ -2388,10 +2389,10 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
     )
 
 
-# The keyed-kwargs tuning data (Muse / MiniMax / Kimi sets and the _KWARGS_KEYS whole-argument table) lives in
-# the gfx1250 package now (W3 split, Stage 1; notes/REFACTOR_PLAN.md cluster #2). It is pure host data read
-# only by the nearest-matching group below, not by any @flyc.jit, so moving it leaves every kernel's FlyDSL
-# manager_key byte-identical. The names (incl. underscore ones) come back through _tables_data.__all__.
+# The keyed-kwargs tuning data (Muse / MiniMax / Kimi sets and the _KWARGS_KEYS whole-argument table) lives
+# in the gfx1250 package. It is pure host data, read only by the nearest-matching group below and by no
+# @flyc.jit, so it is in no kernel's FlyDSL cache key. The underscore names come back through
+# _tables_data.__all__.
 from .gfx1250._tables_data import *  # noqa: F401,F403
 
 

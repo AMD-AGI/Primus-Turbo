@@ -11,8 +11,8 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""gfx1250 grouped-GEMM NT m-tile decoder cluster (used only by the NT kernel). Same directory as
-the kernels for FlyDSL's same-directory dependency hashing. Split out in W3 Phase 2, Stage 2."""
+"""gfx1250 grouped-GEMM NT m-tile decoders (used only by the NT kernel). Must stay in the same
+directory as the kernels -- see the cache-key note in _device_helpers.py."""
 
 from __future__ import annotations
 

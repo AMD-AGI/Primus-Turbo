@@ -11,6 +11,6 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""gfx1250 bf16 grouped-GEMM package: the modules the single-file kernel was split into (W3 Phase 2,
-``notes/REFACTOR_PLAN.md``). The public surface stays on ``grouped_gemm_bf16_kernel_gfx1250`` (a re-export
-shim), so every import path and ``__all__`` name is unchanged."""
+"""gfx1250 bf16 grouped-GEMM internals. The public surface stays on
+``grouped_gemm_bf16_kernel_gfx1250``, which re-exports everything here, so no import path or
+``__all__`` name depends on this layout."""
