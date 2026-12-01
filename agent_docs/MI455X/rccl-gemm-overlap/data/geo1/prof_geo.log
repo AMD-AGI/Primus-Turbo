@@ -1,0 +1,114 @@
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796141022.716923     777 tool.cpp:5034] [PPID=776][PID=777][TID=777][rocprofv3] rocprofv3_main(25, '/opt/venv/bin/python3 /opt/venv/bin/torchrun --nproc_per_node 4 --master_port 29741 /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10', ...)
+W1201 16:03:42.732692     777 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.000885 sec
+W1201 16:03:42.732766     777 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 /opt/venv/bin/torchrun --nproc_per_node 4 --master_port 29741 /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10' ::     0.000000 sec
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:03:43.594000 777 torch/distributed/run.py:982] 
+W1201 16:03:43.594000 777 torch/distributed/run.py:982] *****************************************
+W1201 16:03:43.594000 777 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:03:43.594000 777 torch/distributed/run.py:982] *****************************************
+W1201 16:03:43.633644     777 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796141023.738846     948 tool.cpp:5034] [PPID=777][PID=948][TID=948][rocprofv3] rocprofv3_main(21, '/opt/venv/bin/python3 -u /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10', ...)
+I0000 00:00:1796141023.738846     951 tool.cpp:5034] [PPID=777][PID=951][TID=951][rocprofv3] rocprofv3_main(21, '/opt/venv/bin/python3 -u /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10', ...)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796141023.742539     950 tool.cpp:5034] [PPID=777][PID=950][TID=950][rocprofv3] rocprofv3_main(21, '/opt/venv/bin/python3 -u /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10', ...)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796141023.742614     949 tool.cpp:5034] [PPID=777][PID=949][TID=949][rocprofv3] rocprofv3_main(21, '/opt/venv/bin/python3 -u /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10', ...)
+W1201 16:03:43.755366     948 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001094 sec
+W1201 16:03:43.755371     951 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001097 sec
+W1201 16:03:43.755440     948 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10' ::     0.000000 sec
+W1201 16:03:43.755444     951 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10' ::     0.000000 sec
+W1201 16:03:43.759383     950 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.000965 sec
+W1201 16:03:43.759473     950 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10' ::     0.000000 sec
+W1201 16:03:43.759749     949 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001056 sec
+W1201 16:03:43.759815     949 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10' ::     0.000000 sec
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:03:44.641882     948 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+W1201 16:03:44.647647     949 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+W1201 16:03:44.678355     951 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+W1201 16:03:44.679931     950 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== geometry  (us, max over ranks, 4 ranks)
+name                                                      variant     geometry               gemm      comm    offset        ov   gemm@ov   comm@ov     ideal    hidden   speedup
+AllGather 256MB (M=2688)                                  default     together-x0.5         171.8     325.3       0.0     470.2     266.6     470.2     325.3       16%     1.06x
+AllGather 256MB (M=5760)                                  default     together-x1           328.9     315.9       0.0     635.7     497.9     635.5     328.9        3%     1.01x
+AllGather 256MB (M=11520)                                 default     together-x2           658.0     306.5       0.0    1087.5    1038.7    1087.1     658.0      -40%     0.89x
+AllGather 256MB (M=2688)                                  default     comm-holds-gemm       171.9     288.7      71.8     368.2     206.0     368.2     288.7       54%     1.25x
+AllGather 256MB (M=5760)                                  default     comm-then-gemm        329.4     286.2     143.6     607.3     365.6     590.2     473.0        6%     1.01x
+AllGather 256MB (M=11520)                                 default     gemm-holds-comm       660.2     294.1     165.4     929.9     660.8     764.2     660.2        8%     1.03x
+AllGather 256MB (M=5760)                                  default     gemm-then-comm        329.3     276.6     164.2     628.9     330.1     465.5     440.9      -14%     0.96x
+AllGather 256MB (M=1792)                                  ce          together-x0.5         103.7     240.9       0.0     347.6     157.8     347.6     240.9       -3%     0.99x
+AllGather 256MB (M=4224)                                  ce          together-x1           257.2     245.4       0.0     514.7     337.3     514.5     257.2       -5%     0.98x
+AllGather 256MB (M=7168)                                  ce          together-x2           410.6     219.4       0.0     740.3     641.5     740.1     410.6      -50%     0.85x
+AllGather 256MB (M=1792)                                  ce          comm-holds-gemm       104.4     234.3      58.5     229.9     137.2     229.9     234.3      104%     1.47x
+AllGather 256MB (M=4224)                                  ce          comm-then-gemm        258.1     210.0     105.1     408.3     291.5     408.3     363.1       57%     1.15x
+AllGather 256MB (M=7168)                                  ce          gemm-holds-comm       410.1     233.4     102.7     616.4     410.4     513.8     410.1       12%     1.04x
+AllGather 256MB (M=4224)                                  ce          gemm-then-comm        259.5     236.2     129.7     510.5     258.1     380.4     365.9      -11%     0.97x
+AllToAll 256MB (M=2432)                                   default     together-x0.5         159.0     300.6       0.0     475.8     254.2     475.8     300.6      -10%     0.97x
+AllToAll 256MB (M=5376)                                   default     together-x1           306.7     280.8       0.0     626.3     477.2     626.2     306.7      -14%     0.94x
+AllToAll 256MB (M=10752)                                  default     together-x2           618.1     299.7       0.0    1073.0     923.3    1073.0     618.1      -52%     0.86x
+AllToAll 256MB (M=2432)                                   default     comm-holds-gemm       159.9     314.7      78.7     358.6     191.9     358.6     314.7       73%     1.32x
+AllToAll 256MB (M=5376)                                   default     comm-then-gemm        307.2     287.1     143.8     573.4     396.5     570.3     451.0       15%     1.04x
+AllToAll 256MB (M=10752)                                  default     gemm-holds-comm       616.3     321.5     154.4     883.5     621.6     729.0     616.3       17%     1.06x
+AllToAll 256MB (M=5376)                                   default     gemm-then-comm        309.0     317.1     154.7     605.8     308.2     451.3     471.8       13%     1.03x
+AllToAll 256MB (M=1920)                                   ce          together-x0.5         110.0     240.3       0.0     323.8     168.9     323.6     240.3       24%     1.08x
+AllToAll 256MB (M=3840)                                   ce          together-x1           218.8     230.5       0.0     443.1     334.5     443.1     230.5        3%     1.01x
+AllToAll 256MB (M=7552)                                   ce          together-x2           437.8     213.6       0.0     717.9     653.1     717.8     437.8      -31%     0.91x
+AllToAll 256MB (M=1920)                                   ce          comm-holds-gemm       109.3     241.0      59.9     243.9     146.6     243.9     241.0       97%     1.44x
+AllToAll 256MB (M=3840)                                   ce          comm-then-gemm        219.3     207.9     104.3     361.5     250.4     361.5     323.6       63%     1.18x
+AllToAll 256MB (M=7552)                                   ce          gemm-holds-comm       438.3     213.3     109.4     638.7     439.5     529.5     438.3        6%     1.02x
+AllToAll 256MB (M=3840)                                   ce          gemm-then-comm        219.9     198.4     109.7     443.6     219.3     333.3     308.1      -23%     0.94x
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+W1201 16:03:50.541382     950 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10' ::     6.781908 sec
+W1201 16:03:50.555098     949 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10' ::     6.795281 sec
+W1201 16:03:50.555450     951 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10' ::     6.800006 sec
+E1201 16:03:50.557538     950 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/950_kernel_trace.csv
+W1201 16:03:50.558905     948 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo1/bench.py --jsonl /runs/geo1/ov.jsonl --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10' ::     6.803464 sec
+E1201 16:03:50.570462     951 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/951_kernel_trace.csv
+E1201 16:03:50.570719     949 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/949_kernel_trace.csv
+E1201 16:03:50.573675     948 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/948_kernel_trace.csv
+E1201 16:03:50.578564     950 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/950_memory_copy_trace.csv
+E1201 16:03:50.584466     950 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/950_agent_info.csv
+W1201 16:03:50.585959     950 simple_timer.cpp:55] [rocprofv3] output generation ::     0.035489 sec
+W1201 16:03:50.586818     950 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.036385 sec
+W1201 16:03:50.587241     972 tool.cpp:4676] [PPID=777][PID=950][TID=972][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+E1201 16:03:50.592135     949 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/949_memory_copy_trace.csv
+E1201 16:03:50.595403     948 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/948_memory_copy_trace.csv
+E1201 16:03:50.596270     951 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/951_memory_copy_trace.csv
+E1201 16:03:50.598247     949 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/949_agent_info.csv
+W1201 16:03:50.599882     949 simple_timer.cpp:55] [rocprofv3] output generation ::     0.036210 sec
+W1201 16:03:50.600852     949 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.037231 sec
+E1201 16:03:50.601189     948 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/948_agent_info.csv
+W1201 16:03:50.601366     975 tool.cpp:4676] [PPID=777][PID=949][TID=975][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+E1201 16:03:50.602292     951 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/951_agent_info.csv
+W1201 16:03:50.602678     948 simple_timer.cpp:55] [rocprofv3] output generation ::     0.035595 sec
+W1201 16:03:50.603607     948 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.036594 sec
+W1201 16:03:50.604035     951 simple_timer.cpp:55] [rocprofv3] output generation ::     0.040553 sec
+W1201 16:03:50.604134     962 tool.cpp:4676] [PPID=777][PID=948][TID=962][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+W1201 16:03:50.604915     951 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.041496 sec
+W1201 16:03:50.605419     963 tool.cpp:4676] [PPID=777][PID=951][TID=963][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+E1201 16:03:51.262882     777 output_stream.cpp:110] Opened result file: /runs/geo1/prof_geo/777_agent_info.csv
+W1201 16:03:51.263269     777 simple_timer.cpp:55] [rocprofv3] output generation ::     0.009955 sec
+W1201 16:03:51.263319     777 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.013721 sec
+W1201 16:03:51.263501     783 tool.cpp:4676] [PPID=776][PID=777][TID=783][signal_finalization_worker] rocprofv3 finalizing after signal 0...

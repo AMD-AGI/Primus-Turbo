@@ -1,0 +1,93 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:03:25.545000 522 torch/distributed/run.py:982] 
+W1201 16:03:25.545000 522 torch/distributed/run.py:982] *****************************************
+W1201 16:03:25.545000 522 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:03:25.545000 522 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: RCCL_CE_ALLREDUCE=1 TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== geometry  (us, max over ranks, 4 ranks)
+name                                                      variant     geometry               gemm      comm    offset        ov   gemm@ov   comm@ov     ideal    hidden   speedup
+AllGather 256MB (M=1920)                                  default     together-x0.5         108.9     248.0       0.0     351.5     166.8     351.3     248.0        5%     1.02x
+AllGather 256MB (M=4480)                                  default     together-x1           272.9     250.2       0.0     510.5     282.6     510.4     272.9        5%     1.02x
+AllGather 256MB (M=8832)                                  default     together-x2           508.9     248.7       0.0     749.4     516.6     735.5     508.9        3%     1.01x
+AllGather 256MB (M=1920)                                  default     comm-holds-gemm       110.4     248.4      62.8     266.3     116.4     266.3     248.4       84%     1.35x
+AllGather 256MB (M=4480)                                  default     comm-then-gemm        275.2     249.8     125.7     490.0     276.4     490.0     400.9       28%     1.07x
+AllGather 256MB (M=8832)                                  default     gemm-holds-comm       513.2     249.7     130.4     743.7     583.5     613.3     513.2        8%     1.03x
+AllGather 256MB (M=4480)                                  default     gemm-then-comm        275.8     248.5     140.4     517.3     359.4     377.5     389.0        5%     1.01x
+AllGather 256MB (M=1536)                                  ce          together-x0.5          94.2     169.7       0.0     256.7     149.4     256.5     169.7        8%     1.03x
+AllGather 256MB (M=3072)                                  ce          together-x1           186.3     169.0       0.0     343.1     297.0     343.1     186.3        7%     1.04x
+AllGather 256MB (M=6144)                                  ce          together-x2           351.7     168.3       0.0     557.1     556.9     501.6     351.7      -22%     0.93x
+AllGather 256MB (M=1536)                                  ce          comm-holds-gemm        94.3     168.8      42.9     178.8     105.6     178.8     168.8       89%     1.47x
+AllGather 256MB (M=3072)                                  ce          comm-then-gemm        185.7     167.8      84.7     281.9     189.4     281.9     270.5       86%     1.25x
+AllGather 256MB (M=6144)                                  ce          gemm-holds-comm       351.3     168.8      89.4     507.4     411.2     418.3     351.3        8%     1.03x
+AllGather 256MB (M=3072)                                  ce          gemm-then-comm        186.1     169.3      94.5     345.1     242.3     250.8     263.9       11%     1.03x
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+ReduceScatter 256MB (M=1920)                              default     together-x0.5         109.2     216.5       0.0     415.9     404.9     360.8     216.5      -83%     0.78x
+ReduceScatter 256MB (M=3840)                              default     together-x1           217.3     216.3       0.0     605.3     605.1     515.7     217.3      -79%     0.72x
+ReduceScatter 256MB (M=7680)                              default     together-x2           439.1     215.6       0.0    1027.4    1027.3     636.9     439.1     -173%     0.64x
+ReduceScatter 256MB (M=1920)                              default     comm-holds-gemm       108.8     215.8      55.2     319.5     263.9     237.3     215.8        5%     1.02x
+ReduceScatter 256MB (M=3840)                              default     comm-then-gemm        217.3     216.1     109.0     454.9     346.0     280.6     326.4      -20%     0.95x
+ReduceScatter 256MB (M=7680)                              default     gemm-holds-comm       439.7     216.6     111.3     687.9     532.3     577.2     439.7      -15%     0.95x
+ReduceScatter 256MB (M=3840)                              default     gemm-then-comm        218.2     216.1     110.1     487.5     332.4     377.0     326.2      -49%     0.89x
+ReduceScatter 256MB (M=5376)                              ce          together-x0.5         309.5     607.4       0.0    1732.2     462.4    1732.2     607.4     -263%     0.53x
+ReduceScatter 256MB (M=10752)                             ce          together-x1           622.1     609.0       0.0    2018.7     913.4    2018.5     622.1     -129%     0.61x
+ReduceScatter 256MB (M=21504)                             ce          together-x2          1263.0     607.5       0.0    1652.0    1392.1    1652.0    1263.0       36%     1.13x
+ReduceScatter 256MB (M=5376)                              ce          comm-holds-gemm       310.8     607.9     152.9     636.1     471.3     636.1     607.9       91%     1.44x
+ReduceScatter 256MB (M=10752)                             ce          comm-then-gemm        625.8     608.0     304.8    1102.0     796.9     639.9     930.6       43%     1.12x
+ReduceScatter 256MB (M=21504)                             ce          gemm-holds-comm      1268.8     608.1     318.8    1882.9    1344.9    1564.0    1268.8       -1%     1.00x
+ReduceScatter 256MB (M=10752)                             ce          gemm-then-comm        625.9     609.2     315.7    2046.1     792.8    1731.8     924.8     -261%     0.60x
+AllReduce 256MB (M=3456)                                  default     together-x0.5         205.2     390.8       0.0     765.3     747.4     694.1     390.8      -82%     0.78x
+AllReduce 256MB (M=5504)                                  default     together-x1           322.1     390.6       0.0     787.9     787.9     714.8     390.6      -23%     0.90x
+AllReduce 256MB (M=13824)                                 default     together-x2           805.3     389.9       0.0    1287.8    1287.5     743.2     805.3      -24%     0.93x
+AllReduce 256MB (M=3456)                                  default     comm-holds-gemm       205.5     390.4      98.5     606.0     507.0     438.3     390.4       -5%     0.98x
+AllReduce 256MB (M=5504)                                  default     comm-then-gemm        324.3     391.0     196.4     687.8     491.4     522.3     520.8       14%     1.04x
+AllReduce 256MB (M=13824)                                 default     gemm-holds-comm       803.1     390.8     204.4    1075.8    1075.8     659.5     803.1       30%     1.11x
+AllReduce 256MB (M=5504)                                  default     gemm-then-comm        324.8     391.3     165.6     819.3     627.7     654.8     556.9      -65%     0.87x
+AllReduce 256MB (M=7168)                                  ce          together-x0.5         418.4     955.9       0.0    1338.8     415.1    1338.8     955.9        9%     1.03x
+AllReduce 256MB (M=16768)                                 ce          together-x1           965.0     951.8       0.0    1398.5    1042.6    1398.5     965.0       54%     1.37x
+AllReduce 256MB (M=33536)                                 ce          together-x2          1944.1     953.0       0.0    2074.1    2073.7    1674.5    1944.1       86%     1.40x
+AllReduce 256MB (M=7168)                                  ce          comm-holds-gemm       420.1     951.9     239.2    1027.0     633.0    1027.0     951.9       82%     1.34x
+AllReduce 256MB (M=16768)                                 ce          comm-then-gemm        970.1     954.8     478.6    1514.9    1036.2    1126.6    1448.7       86%     1.27x
+AllReduce 256MB (M=33536)                                 ce          gemm-holds-comm      1953.9     951.9     489.7    2078.4    2064.3    1588.7    1953.9       87%     1.40x
+AllReduce 256MB (M=16768)                                 ce          gemm-then-comm        973.6     953.7     488.3    1679.9    1042.9    1192.1    1442.0       51%     1.15x
+AllToAll 256MB (M=1792)                                   default     together-x0.5         104.8     246.9       0.0     341.5     157.8     341.5     246.9       10%     1.03x
+AllToAll 256MB (M=3456)                                   default     together-x1           204.8     248.0       0.0     433.9     323.9     433.9     248.0        9%     1.04x
+AllToAll 256MB (M=7168)                                   default     together-x2           413.6     248.2       0.0     662.9     662.8     632.4     413.6       -0%     1.00x
+AllToAll 256MB (M=1792)                                   default     comm-holds-gemm       104.9     246.6      62.5     260.4     115.2     260.4     246.6       87%     1.35x
+AllToAll 256MB (M=3456)                                   default     comm-then-gemm        205.1     245.2     123.3     408.4     205.5     408.4     328.4       34%     1.10x
+AllToAll 256MB (M=7168)                                   default     gemm-holds-comm       414.1     245.3     105.8     642.2     473.0     537.3     414.1        7%     1.03x
+AllToAll 256MB (M=3456)                                   default     gemm-then-comm        205.0     247.7     104.1     439.0     266.0     335.0     351.7       14%     1.03x
+AllToAll 256MB (M=1408)                                   ce          together-x0.5          88.4     168.7       0.0     250.0     139.7     250.0     168.7        8%     1.03x
+AllToAll 256MB (M=3072)                                   ce          together-x1           185.2     169.7       0.0     344.9     298.8     344.7     185.2        6%     1.03x
+AllToAll 256MB (M=6016)                                   ce          together-x2           351.2     169.6       0.0     556.6     556.2     500.4     351.2      -21%     0.94x
+AllToAll 256MB (M=1408)                                   ce          comm-holds-gemm        87.9     170.1      43.2     180.2      98.7     180.2     170.1       89%     1.43x
+AllToAll 256MB (M=3072)                                   ce          comm-then-gemm        186.2     170.4      86.0     282.8     188.8     282.8     272.2       87%     1.26x
+AllToAll 256MB (M=6016)                                   ce          gemm-holds-comm       351.6     170.8      89.4     510.3     409.1     421.4     351.6        7%     1.02x
+AllToAll 256MB (M=3072)                                   ce          gemm-then-comm        186.8     169.6      95.0     348.1     246.0     253.3     264.6        9%     1.02x
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

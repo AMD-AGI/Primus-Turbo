@@ -1,0 +1,13 @@
+[gpulock 16:02:50] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-ovbench-geo1 --ipc host --network host --privileged --group-add video --cap-add SYS_PTRA
+=== 16:02:50 host_ag_a2a [-] --cases geometry --colls ag a2a --sizes-mb 64 256 --variants default ce --delay host
+=== 16:03:07 host_ag_a2a exit 0
+=== 16:03:07 host_rs_ar [RCCL_CE_ALLREDUCE=1] --cases geometry --colls rs ar --sizes-mb 64 256 --variants default ce --delay host
+=== 16:03:24 host_rs_ar exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 16:03:24 gpu_all [RCCL_CE_ALLREDUCE=1] --cases geometry --colls ag rs ar a2a --sizes-mb 256 --variants default ce --delay gpu
+=== 16:03:42 gpu_all exit 0
+=== 16:03:42 prof_geo [-] --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10
+=== 16:03:51 prof_geo exit 0
+[gpulock 16:03:51] done: exit 0, lock wait 0s, ran 1m; no other process on the locked GPUs

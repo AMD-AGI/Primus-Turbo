@@ -4,3 +4,8 @@
 === 16:01:31 gpu [-] --cases geometry --colls ag --sizes-mb 64 --variants default --delay gpu --warmup 3 --iters 8
 === 16:01:37 gpu exit 0
 [gpulock 16:01:37] done: exit 0, lock wait 0s, ran 13s; no other process on the locked GPUs
+remote: 
+remote: GitHub found 4 vulnerabilities on AMD-AGI/Primus-Turbo's default branch (2 high, 1 moderate, 1 low). To find out more, visit:        
+remote:      https://github.com/AMD-AGI/Primus-Turbo/security/dependabot        
+remote: 
+863e6c6d bench(training): MI455X RCCL + GEMM overlap results: geo_smoke

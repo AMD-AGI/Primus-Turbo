@@ -1,0 +1,85 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:02:51.773000 11 torch/distributed/run.py:982] 
+W1201 16:02:51.773000 11 torch/distributed/run.py:982] *****************************************
+W1201 16:02:51.773000 11 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:02:51.773000 11 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== geometry  (us, max over ranks, 4 ranks)
+name                                                      variant     geometry               gemm      comm    offset        ov   gemm@ov   comm@ov     ideal    hidden   speedup
+AllGather 64MB (M=384)                                    default     together-x0.5          56.8      69.3       0.0     213.0     120.3     212.9      69.3     -153%     0.59x
+AllGather 64MB (M=1024)                                   default     together-x1            83.6      69.2       0.0     247.8     142.3     246.4      83.6     -137%     0.62x
+AllGather 64MB (M=2304)                                   default     together-x2           152.5      68.9       0.0     317.5     254.4     311.2     152.5     -139%     0.70x
+AllGather 64MB (M=384)                                    default     comm-holds-gemm        59.0      69.3      17.1     111.6      94.5      78.8      76.1       32%     1.15x
+AllGather 64MB (M=1024)                                   default     comm-then-gemm         83.6      68.9      34.4     140.0     105.6      76.2     118.0       36%     1.09x
+AllGather 64MB (M=2304)                                   default     gemm-holds-comm       153.5      69.0      38.4     313.1     154.6     274.9     153.5     -131%     0.71x
+AllGather 64MB (M=1024)                                   default     gemm-then-comm         83.5      68.8      41.8     247.7      87.0     205.8     110.5     -229%     0.61x
+AllGather 64MB (M=384)                                    ce          together-x0.5          60.1      68.6       0.0     212.0     155.9     211.9      68.6     -139%     0.61x
+AllGather 64MB (M=1024)                                   ce          together-x1            83.8      68.5       0.0     246.5     202.9     245.8      83.8     -137%     0.62x
+AllGather 64MB (M=2176)                                   ce          together-x2           151.6      69.0       0.0     346.9     346.8     312.9     151.6     -183%     0.64x
+AllGather 64MB (M=384)                                    ce          comm-holds-gemm        61.3      68.7      17.2     111.9      94.7      78.6      78.6       35%     1.16x
+AllGather 64MB (M=1024)                                   ce          comm-then-gemm         83.4      68.7      34.5     141.4     106.9      75.2     117.8       31%     1.08x
+AllGather 64MB (M=2176)                                   ce          gemm-holds-comm       150.8      69.1      37.7     313.2     152.6     275.7     150.8     -135%     0.70x
+AllGather 64MB (M=1024)                                   ce          gemm-then-comm         83.5      69.2      41.9     247.8      87.0     206.1     111.1     -228%     0.62x
+AllGather 256MB (M=1920)                                  default     together-x0.5         109.6     246.5       0.0     350.3     169.6     350.3     246.5        5%     1.02x
+AllGather 256MB (M=3456)                                  default     together-x1           202.8     248.7       0.0     438.9     307.6     438.8     248.7        6%     1.03x
+AllGather 256MB (M=7296)                                  default     together-x2           423.0     249.8       0.0     531.6     512.8     531.5     423.0       57%     1.27x
+AllGather 256MB (M=1920)                                  default     comm-holds-gemm       108.6     248.6      62.1     286.2     135.3     286.2     248.6       65%     1.25x
+AllGather 256MB (M=3456)                                  default     comm-then-gemm        202.8     249.0     124.7     476.6     352.1     443.0     327.5      -20%     0.95x
+AllGather 256MB (M=7296)                                  default     gemm-holds-comm       424.7     249.5     106.0     539.6     468.6     433.0     424.7       54%     1.25x
+AllGather 256MB (M=3456)                                  default     gemm-then-comm        203.4     250.0     101.7     442.1     200.5     340.4     351.6       11%     1.03x
+AllGather 256MB (M=1536)                                  ce          together-x0.5          94.4     173.0       0.0     258.9     148.8     258.9     173.0        9%     1.03x
+AllGather 256MB (M=3072)                                  ce          together-x1           185.1     173.0       0.0     351.6     283.8     351.6     185.1        4%     1.02x
+AllGather 256MB (M=6144)                                  ce          together-x2           350.5     172.8       0.0     535.5     535.4     511.7     350.5       -7%     0.98x
+AllGather 256MB (M=1536)                                  ce          comm-holds-gemm        94.6     172.3      42.9     183.7     125.6     183.7     172.3       88%     1.45x
+AllGather 256MB (M=3072)                                  ce          comm-then-gemm        185.9     172.7      86.5     314.6     212.1     314.5     272.4       51%     1.14x
+AllGather 256MB (M=6144)                                  ce          gemm-holds-comm       351.3     172.2      87.7     516.6     350.4     428.6     351.3        4%     1.01x
+AllGather 256MB (M=3072)                                  ce          gemm-then-comm        184.6     173.4      92.2     352.2     186.3     260.3     265.6        6%     1.02x
+AllToAll 64MB (M=512)                                     default     together-x0.5          79.9      98.5       0.0     175.7     103.7     175.5      98.5        3%     1.02x
+AllToAll 64MB (M=1792)                                    default     together-x1           104.0      99.0       0.0     193.8     153.6     193.8     104.0        9%     1.05x
+AllToAll 64MB (M=3584)                                    default     together-x2           204.0      98.2       0.0     311.4     311.2     289.1     204.0       -9%     0.97x
+AllToAll 64MB (M=512)                                     default     comm-holds-gemm        77.6      98.9      24.8     155.5     107.6     154.7     102.4       28%     1.14x
+AllToAll 64MB (M=1792)                                    default     comm-then-gemm        102.3      98.1      49.1     189.2     140.1     103.9     151.4       23%     1.06x
+AllToAll 64MB (M=3584)                                    default     gemm-holds-comm       203.1      98.9      50.6     292.4     204.9     242.0     203.1       10%     1.03x
+AllToAll 64MB (M=1792)                                    default     gemm-then-comm        104.2      98.5      52.0     193.6     104.8     141.5     150.5       18%     1.05x
+AllToAll 64MB (M=256)                                     ce          together-x0.5          58.9      78.7       0.0     124.5      78.7     124.5      78.7       22%     1.11x
+AllToAll 64MB (M=1280)                                    ce          together-x1            86.6      77.9       0.0     154.7     127.4     154.7      86.6       13%     1.06x
+AllToAll 64MB (M=2560)                                    ce          together-x2           161.0      77.7       0.0     242.4     242.0     227.1     161.0       -5%     0.98x
+AllToAll 64MB (M=256)                                     ce          comm-holds-gemm        59.1      78.4      19.7     109.6      86.3     108.9      78.8       48%     1.26x
+AllToAll 64MB (M=1280)                                    ce          comm-then-gemm         86.5      79.3      39.6     184.3     132.6     117.6     126.1      -47%     0.90x
+AllToAll 64MB (M=2560)                                    ce          gemm-holds-comm       160.8      77.6      40.0     232.9     161.9     192.6     160.8        7%     1.02x
+AllToAll 64MB (M=1280)                                    ce          gemm-then-comm         86.3      77.7      43.0     154.2      87.0     111.4     120.7       23%     1.06x
+AllToAll 256MB (M=1920)                                   default     together-x0.5         107.0     249.2       0.0     351.5     165.9     351.5     249.2        4%     1.01x
+AllToAll 256MB (M=4480)                                   default     together-x1           274.3     251.0       0.0     517.7     427.3     517.7     274.3        3%     1.01x
+AllToAll 256MB (M=8832)                                   default     together-x2           510.4     249.8       0.0     799.0     798.8     736.8     510.4      -16%     0.95x
+AllToAll 256MB (M=1920)                                   default     comm-holds-gemm       108.0     249.3      62.2     289.1     137.3     289.1     249.3       63%     1.24x
+AllToAll 256MB (M=4480)                                   default     comm-then-gemm        275.4     249.9     124.9     513.1     306.7     513.1     400.2       10%     1.02x
+AllToAll 256MB (M=8832)                                   default     gemm-holds-comm       514.0     250.3     128.7     743.6     515.1     615.2     514.0        8%     1.03x
+AllToAll 256MB (M=4480)                                   default     gemm-then-comm        276.6     249.7     138.0     514.4     274.2     376.8     387.7        9%     1.02x
+AllToAll 256MB (M=1536)                                   ce          together-x0.5          94.4     170.7       0.0     257.5      98.4     257.4     170.7        8%     1.03x
+AllToAll 256MB (M=3072)                                   ce          together-x1           185.3     171.6       0.0     350.0     233.8     350.0     185.3        4%     1.02x
+AllToAll 256MB (M=6144)                                   ce          together-x2           352.2     170.6       0.0     546.3     546.2     509.7     352.2      -14%     0.96x
+AllToAll 256MB (M=1536)                                   ce          comm-holds-gemm        93.8     171.9      43.1     185.5     127.9     185.5     171.9       86%     1.43x
+AllToAll 256MB (M=3072)                                   ce          comm-then-gemm        186.1     172.0      86.0     309.9     211.6     309.9     272.1       56%     1.16x
+AllToAll 256MB (M=6144)                                   ce          gemm-holds-comm       352.4     171.0      88.0     516.3     351.7     428.3     352.4        4%     1.01x
+AllToAll 256MB (M=3072)                                   ce          gemm-then-comm        185.5     173.0      92.4     350.7     186.1     258.4     265.4        8%     1.02x
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

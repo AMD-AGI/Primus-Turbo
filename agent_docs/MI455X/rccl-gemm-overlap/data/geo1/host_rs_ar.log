@@ -1,0 +1,141 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:03:08.313000 266 torch/distributed/run.py:982] 
+W1201 16:03:08.313000 266 torch/distributed/run.py:982] *****************************************
+W1201 16:03:08.313000 266 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:03:08.313000 266 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: RCCL_CE_ALLREDUCE=1 TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+
+== geometry  (us, max over ranks, 4 ranks)
+name                                                      variant     geometry               gemm      comm    offset        ov   gemm@ov   comm@ov     ideal    hidden   speedup
+ReduceScatter 64MB (M=768)                                default     together-x0.5         190.2     108.7       0.0     337.4     337.1     197.4     190.2      -35%     0.89x
+ReduceScatter 64MB (M=2048)                               default     together-x1           116.1     109.2       0.0     303.0     251.0     273.3     116.1      -71%     0.74x
+ReduceScatter 64MB (M=3968)                               default     together-x2           229.7     109.5       0.0     531.8     531.8     401.6     229.7     -176%     0.64x
+ReduceScatter 64MB (M=768)                                default     comm-holds-gemm       186.6     108.4      27.2     285.3     259.0     116.7     213.8       12%     1.03x
+ReduceScatter 64MB (M=2048)                               default     comm-then-gemm        115.9     108.9      54.6     220.4     166.2     118.8     170.5        8%     1.02x
+ReduceScatter 64MB (M=3968)                               default     gemm-holds-comm       230.0     108.6      57.3     347.0     246.6     289.4     230.0       -8%     0.98x
+ReduceScatter 64MB (M=2048)                               default     gemm-then-comm        115.9     109.8      57.9     228.8     123.1     170.9     167.7       -5%     0.99x
+ReduceScatter 64MB (M=1664)                               ce          together-x0.5          99.5     183.4       0.0     493.1     154.3     493.1     183.4     -211%     0.57x
+ReduceScatter 64MB (M=3328)                               ce          together-x1           193.9     183.0       0.0     587.2     294.9     587.2     193.9     -115%     0.64x
+ReduceScatter 64MB (M=6528)                               ce          together-x2           384.9     183.0       0.0     771.5     570.5     771.2     384.9     -111%     0.74x
+ReduceScatter 64MB (M=1664)                               ce          comm-holds-gemm        99.0     183.4      45.8     225.5     180.1     196.6     183.4       57%     1.25x
+ReduceScatter 64MB (M=3328)                               ce          comm-then-gemm        193.8     183.7      91.6     346.8     255.4     198.4     285.4       33%     1.09x
+ReduceScatter 64MB (M=6528)                               ce          gemm-holds-comm       384.3     184.2      96.3     777.7     386.1     681.8     384.3     -114%     0.73x
+ReduceScatter 64MB (M=3328)                               ce          gemm-then-comm        193.3     183.0      96.8     594.0     196.8     496.3     279.9     -225%     0.63x
+ReduceScatter 256MB (M=1920)                              default     together-x0.5         107.8     213.1       0.0     417.7     380.8     369.3     213.1      -90%     0.77x
+ReduceScatter 256MB (M=3840)                              default     together-x1           217.4     216.2       0.0     595.8     595.6     457.8     217.4      -75%     0.73x
+ReduceScatter 256MB (M=7552)                              default     together-x2           434.4     215.7       0.0     906.9     906.8     723.1     434.4     -119%     0.72x
+ReduceScatter 256MB (M=1920)                              default     comm-holds-gemm       107.4     216.1      54.2     312.2     257.5     221.5     216.1       11%     1.04x
+ReduceScatter 256MB (M=3840)                              default     comm-then-gemm        217.6     215.6     108.0     419.5     311.6     223.1     325.7       13%     1.03x
+ReduceScatter 256MB (M=7552)                              default     gemm-holds-comm       435.5     214.9     108.8     638.1     452.8     529.5     435.5        6%     1.02x
+ReduceScatter 256MB (M=3840)                              default     gemm-then-comm        217.8     216.0     109.0     431.9     226.4     323.0     325.0        2%     1.00x
+ReduceScatter 256MB (M=5376)                              ce          together-x0.5         309.6     613.0       0.0    1744.4     455.5    1744.4     613.0     -265%     0.53x
+ReduceScatter 256MB (M=10752)                             ce          together-x1           621.0     611.2       0.0    2040.2     899.0    2040.2     621.0     -132%     0.60x
+ReduceScatter 256MB (M=21504)                             ce          together-x2          1265.2     610.1       0.0    1663.2    1366.0    1663.1    1265.2       35%     1.13x
+ReduceScatter 256MB (M=5376)                              ce          comm-holds-gemm       309.9     612.0     152.9     642.6     489.0     639.8     612.0       90%     1.43x
+ReduceScatter 256MB (M=10752)                             ce          comm-then-gemm        621.9     608.9     304.4    1111.1     806.8     641.7     926.3       39%     1.11x
+ReduceScatter 256MB (M=21504)                             ce          gemm-holds-comm      1272.1     608.7     318.0    1975.2    1286.5    1657.4    1272.1      -16%     0.95x
+ReduceScatter 256MB (M=10752)                             ce          gemm-then-comm        626.8     609.5     313.6    2054.3     624.7    1740.0     923.2     -261%     0.60x
+AllReduce 64MB (M=1536)                                   default     together-x0.5          96.4     174.9       0.0     348.6     338.1     295.3     174.9      -80%     0.78x
+AllReduce 64MB (M=3072)                                   default     together-x1           187.2     175.6       0.0     518.2     518.0     454.3     187.2      -88%     0.70x
+AllReduce 64MB (M=6144)                                   default     together-x2           352.3     174.5       0.0     810.5     810.5     644.8     352.3     -163%     0.65x
+AllReduce 64MB (M=1536)                                   default     comm-holds-gemm        94.2     174.8      44.0     265.1     221.8     184.8     174.8        4%     1.01x
+AllReduce 64MB (M=3072)                                   default     comm-then-gemm        184.8     175.1      87.4     354.7     267.8     183.4     272.2        6%     1.01x
+AllReduce 64MB (M=6144)                                   default     gemm-holds-comm       353.2     175.0      88.2     528.9     362.1     440.1     353.2       -0%     1.00x
+AllReduce 64MB (M=3072)                                   default     gemm-then-comm        186.5     175.1      93.3     363.0     195.3     270.1     268.4       -2%     1.00x
+AllReduce 64MB (M=2432)                                   ce          together-x0.5         158.3     291.9       0.0     437.6     158.5     437.6     291.9        8%     1.03x
+AllReduce 64MB (M=5248)                                   ce          together-x1           305.0     291.6       0.0     577.0     305.3     577.0     305.0        7%     1.03x
+AllReduce 64MB (M=10368)                                  ce          together-x2           598.7     290.7       0.0     657.0     656.4     625.3     598.7       80%     1.35x
+AllReduce 64MB (M=2432)                                   ce          comm-holds-gemm       158.2     290.1      72.6     355.0     282.5     334.0     290.1       59%     1.26x
+AllReduce 64MB (M=5248)                                   ce          comm-then-gemm        306.2     292.3     146.3     511.6     365.1     497.3     452.6       60%     1.17x
+AllReduce 64MB (M=10368)                                  ce          gemm-holds-comm       597.8     291.7     149.3     698.3     660.4     549.4     597.8       66%     1.27x
+AllReduce 64MB (M=5248)                                   ce          gemm-then-comm        306.1     289.8     152.9     578.9     308.1     426.3     442.7       11%     1.03x
+AllReduce 256MB (M=3456)                                  default     together-x0.5         204.6     390.0       0.0     746.3     740.2     593.7     390.0      -74%     0.80x
+AllReduce 256MB (M=5504)                                  default     together-x1           324.9     390.5       0.0     771.9     771.8     715.4     390.5      -17%     0.93x
+AllReduce 256MB (M=13824)                                 default     together-x2           803.2     389.9       0.0    1232.0    1231.9     740.1     803.2      -10%     0.97x
+AllReduce 256MB (M=3456)                                  default     comm-holds-gemm       204.0     392.1      98.0     576.9     479.2     400.6     392.1        9%     1.03x
+AllReduce 256MB (M=5504)                                  default     comm-then-gemm        326.6     390.7     195.6     683.5     488.3     398.9     522.2       17%     1.05x
+AllReduce 256MB (M=13824)                                 default     gemm-holds-comm       804.5     391.5     201.7    1163.6    1163.6     765.6     804.5        8%     1.03x
+AllReduce 256MB (M=5504)                                  default     gemm-then-comm        326.9     391.6     163.5     815.3     630.2     652.2     555.1      -59%     0.88x
+AllReduce 256MB (M=7936)                                  ce          together-x0.5         459.3     904.5       0.0    1198.0     537.9    1198.0     904.5       36%     1.14x
+AllReduce 256MB (M=15872)                                 ce          together-x1           924.2     902.0       0.0    1377.4    1013.1    1377.4     924.2       50%     1.33x
+AllReduce 256MB (M=31744)                                 ce          together-x2          1828.6     903.7       0.0    1959.6    1959.3    1673.9    1828.6       86%     1.39x
+AllReduce 256MB (M=7936)                                  ce          comm-holds-gemm       464.2     904.1     226.1    1024.7     557.0    1024.7     904.1       74%     1.34x
+AllReduce 256MB (M=15872)                                 ce          comm-then-gemm        926.6     905.0     452.8    1503.5    1050.5    1093.3    1379.5       73%     1.22x
+AllReduce 256MB (M=31744)                                 ce          gemm-holds-comm      1846.1     905.7     461.6    2037.8    1959.6    1576.8    1846.1       79%     1.35x
+AllReduce 256MB (M=15872)                                 ce          gemm-then-comm        934.2     904.4     467.4    1663.2     942.4    1196.7    1371.8       38%     1.11x
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+W1201 16:03:24.082000 266 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 433 closing signal SIGTERM
+W1201 16:03:24.082000 266 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 434 closing signal SIGTERM
+W1201 16:03:24.082000 266 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 435 closing signal SIGTERM
+E1201 16:03:24.396000 266 torch/distributed/elastic/multiprocessing/api.py:1002] failed (exitcode: -11) local_rank: 0 (pid: 432) of binary: /opt/venv/bin/python3
+Traceback (most recent call last):
+  File "/opt/venv/bin/torchrun", line 10, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 380, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1138, in main
+    run(args)
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1129, in run
+    elastic_launch(
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 197, in __call__
+    return launch_agent(
+           ^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 386, in launch_agent
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=====================================================
+/runs/geo1/bench.py FAILED
+-----------------------------------------------------
+Failures:
+[1]:
+  time      : 2026-12-01_16:03:24
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 1 (local_rank: 1)
+  exitcode  : -15 (pid: 433)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 433
+[2]:
+  time      : 2026-12-01_16:03:24
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 2 (local_rank: 2)
+  exitcode  : -15 (pid: 434)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 434
+[3]:
+  time      : 2026-12-01_16:03:24
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 3 (local_rank: 3)
+  exitcode  : -15 (pid: 435)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 435
+-----------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  time      : 2026-12-01_16:03:24
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 0 (local_rank: 0)
+  exitcode  : -11 (pid: 432)  (SIGSEGV)
+  error_file: <N/A>
+  traceback : Signal 11 (SIGSEGV) received by PID 432
+=====================================================

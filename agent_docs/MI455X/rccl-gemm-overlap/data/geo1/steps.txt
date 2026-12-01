@@ -1,0 +1,7 @@
+# the four overlap shapes (comm-holds-gemm, comm-then-gemm, gemm-holds-comm, gemm-then-comm) and both
+# released together at the same ratios, per collective / size / variant; the held side launched by the
+# host (nothing on the device meanwhile), then the GPU-sleep hold for comparison, then one traced pass
+host_ag_a2a 600 - --cases geometry --colls ag a2a --sizes-mb 64 256 --variants default ce --delay host
+host_rs_ar  600 RCCL_CE_ALLREDUCE=1 --cases geometry --colls rs ar --sizes-mb 64 256 --variants default ce --delay host
+gpu_all     900 RCCL_CE_ALLREDUCE=1 --cases geometry --colls ag rs ar a2a --sizes-mb 256 --variants default ce --delay gpu
+prof_geo    600 - --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --delay host --warmup 2 --iters 10
