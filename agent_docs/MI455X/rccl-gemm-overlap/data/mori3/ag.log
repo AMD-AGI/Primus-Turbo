@@ -1,0 +1,87 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:38:44.193000 27 torch/distributed/run.py:982] 
+W1201 16:38:44.193000 27 torch/distributed/run.py:982] *****************************************
+W1201 16:38:44.193000 27 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:38:44.193000 27 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+[2026-12-01 16:38:46.854] [193] [application] [info] CPU affinity: GPU 0 takes slot 0/2 of numa node 1 (32 cores)
+[2026-12-01 16:38:46.854] [193] [application] [info] thread bound to 64 CPUs local to GPU 0 (numa node 1)
+[2026-12-01 16:38:46.854] [193] [shmem] [info] MORI_SHMEM_MODE not set, defaulting to static heap mode
+[2026-12-01 16:38:46.887] [196] [application] [info] CPU affinity: GPU 3 takes slot 1/2 of numa node 0 (32 cores)
+[2026-12-01 16:38:46.887] [196] [application] [info] thread bound to 64 CPUs local to GPU 3 (numa node 0)
+[2026-12-01 16:38:46.887] [196] [shmem] [info] MORI_SHMEM_MODE not set, defaulting to static heap mode
+[2026-12-01 16:38:46.888] [195] [application] [info] CPU affinity: GPU 2 takes slot 0/2 of numa node 0 (32 cores)
+[2026-12-01 16:38:46.888] [195] [application] [info] thread bound to 64 CPUs local to GPU 2 (numa node 0)
+[2026-12-01 16:38:46.888] [195] [shmem] [info] MORI_SHMEM_MODE not set, defaulting to static heap mode
+[2026-12-01 16:38:46.890] [194] [application] [info] CPU affinity: GPU 1 takes slot 1/2 of numa node 1 (32 cores)
+[2026-12-01 16:38:46.890] [194] [application] [info] thread bound to 64 CPUs local to GPU 1 (numa node 1)
+[2026-12-01 16:38:46.890] [194] [shmem] [info] MORI_SHMEM_MODE not set, defaulting to static heap mode
+[2026-12-01 16:38:46.891] [193] [application] [info] rank 0 RDMA devices: None
+[ROCm-SMI] dlopen(librocm_smi64) failed: /opt/rocm/lib/librocm_smi64.so.1: cannot open shared object file: No such file or directory
+[ROCm-SMI] dlopen(librocm_smi64) failed: /opt/rocm/lib/librocm_smi64.so.1: cannot open shared object file: No such file or directory
+[ROCm-SMI] dlopen(librocm_smi64) failed: /opt/rocm/lib/librocm_smi64.so.1: cannot open shared object file: No such file or directory
+[ROCm-SMI] dlopen(librocm_smi64) failed: /opt/rocm/lib/librocm_smi64.so.1: cannot open shared object file: No such file or directory
+W1201 16:38:47.250000 27 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 193 closing signal SIGTERM
+W1201 16:38:47.250000 27 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 194 closing signal SIGTERM
+W1201 16:38:47.251000 27 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 196 closing signal SIGTERM
+E1201 16:38:47.364000 27 torch/distributed/elastic/multiprocessing/api.py:1002] failed (exitcode: -6) local_rank: 2 (pid: 195) of binary: /opt/venv/bin/python3
+Traceback (most recent call last):
+  File "/opt/venv/bin/torchrun", line 10, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 380, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1138, in main
+    run(args)
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1129, in run
+    elastic_launch(
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 197, in __call__
+    return launch_agent(
+           ^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 386, in launch_agent
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+====================================================
+/runs/mori3/mori_smoke.py FAILED
+----------------------------------------------------
+Failures:
+[1]:
+  time      : 2026-12-01_16:38:47
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 0 (local_rank: 0)
+  exitcode  : -6 (pid: 193)  (SIGABRT)
+  error_file: <N/A>
+  traceback : Signal 6 (SIGABRT) received by PID 193
+[2]:
+  time      : 2026-12-01_16:38:47
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 1 (local_rank: 1)
+  exitcode  : -6 (pid: 194)  (SIGABRT)
+  error_file: <N/A>
+  traceback : Signal 6 (SIGABRT) received by PID 194
+[3]:
+  time      : 2026-12-01_16:38:47
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 3 (local_rank: 3)
+  exitcode  : -6 (pid: 196)  (SIGABRT)
+  error_file: <N/A>
+  traceback : Signal 6 (SIGABRT) received by PID 196
+----------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  time      : 2026-12-01_16:38:47
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 2 (local_rank: 2)
+  exitcode  : -6 (pid: 195)  (SIGABRT)
+  error_file: <N/A>
+  traceback : Signal 6 (SIGABRT) received by PID 195
+====================================================
