@@ -274,6 +274,11 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
     # Reference: Jianlin Yu et al., "MXAttention", arXiv:2607.24377.
     # https://arxiv.org/abs/2607.24377
     scale_rounding_mode: int = 0
+    # Launch the FlyDSL MXFP4 dense GEMMs for running alongside a collective (an FSDP / ZeRO
+    # all-gather, a gradient reduce-scatter) rather than for an idle GPU: the 256-wide N tile on
+    # every shape, never the 192-wide one that fills the last dispatch round of an idle GPU.
+    # Same bits either way; the other backends ignore it.
+    use_contention_aware_launch: bool = False
 
     def __fx_repr__(self) -> Tuple[str, dict]:
         return _quant_config_fx_repr(self)

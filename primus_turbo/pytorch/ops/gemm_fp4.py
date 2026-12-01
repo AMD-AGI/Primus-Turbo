@@ -45,6 +45,7 @@ def _bgrad_gemm_fp4_impl_wrapper(
     preshuffled: bool = False,
     inplace_add_to_out: bool = False,
     out: Optional[torch.Tensor] = None,
+    allow_narrow_n_tile: bool = True,
 ) -> torch.Tensor:
     """Run the wgrad GEMM, accumulating into ``out`` when asked to.
 
@@ -62,6 +63,7 @@ def _bgrad_gemm_fp4_impl_wrapper(
         granularity=granularity,
         default_backend=default_backend,
         preshuffled=preshuffled,
+        allow_narrow_n_tile=allow_narrow_n_tile,
     )
 
     if not inplace_add_to_out:
@@ -204,6 +206,7 @@ class FP4GemmMXFunction(torch.autograd.Function):
             granularity=config.granularity.value,
             default_backend=(BackendType.AITER if preshuffle else BackendType.HIPBLASLT).value,
             preshuffled=preshuffle,
+            allow_narrow_n_tile=not config.use_contention_aware_launch,
         )
 
         ctx.save_for_backward(a_col, a_col_scale, b_col, b_col_scale)
@@ -267,6 +270,7 @@ class FP4GemmMXFunction(torch.autograd.Function):
             granularity=ctx.config.granularity.value,
             default_backend=default_backend,
             preshuffled=preshuffle,
+            allow_narrow_n_tile=not ctx.config.use_contention_aware_launch,
         )
 
         # NOTE: convert TN layout to NT layout because MXFP4 only supports NT layout on hipblaslt.
@@ -284,6 +288,7 @@ class FP4GemmMXFunction(torch.autograd.Function):
             preshuffled=preshuffle,
             inplace_add_to_out=ctx.fuse_bgrad_accum,
             out=ctx.main_grad,
+            allow_narrow_n_tile=not ctx.config.use_contention_aware_launch,
         )
 
         return (
