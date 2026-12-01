@@ -572,12 +572,15 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
 
     """
 
-    # A real measured boundary on gfx950 (clean through G=65, wrong at G=80 and G=96),
-    # but only a convention on gfx1250, which was measured correct up to G=160. The cap
-    # is kept at 64 on both anyway: raising it for one arch would make the supported
-    # expert count arch-dependent for no measured shape, and no MoE configuration in
-    # the benchmark table exceeds G=32.
+    # A real measured boundary on gfx950 (clean through G=65, wrong at G=80 and G=96). On
+    # gfx1250 the kernel has no expert-count limit of its own: the expert table is read
+    # from memory per tile, and every offset that scales with the expert index is 64-bit.
+    # There the cap is the largest count measured, G=224 -- Kimi K3.1 at EP4 (896 experts),
+    # the overwrite and the accumulate epilogue against an fp32 reference under even,
+    # adversarial and lognormal routing -- since a smaller one makes a pinned FlyDSL backend
+    # raise on that model's wgrad.
     MAX_G = 64
+    MAX_G_GFX1250 = 224
 
     @staticmethod
     def can_handle(
@@ -598,15 +601,22 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
         # gfx950 (CDNA4) builds the body on mfma_f32_16x16x32_bf16; gfx1250 on
         # v_wmma_f32_16x16x32_bf16 with the transpose done by ds_load_tr16_b128 in LDS.
         supported &= gfx950 or gfx1250
-        # beta=1 exists on gfx1250 only, into an fp32 out (a weight's main_grad).
+        # beta=1 exists on gfx1250 only, into an fp32 or an operand-dtype out (a weight's main_grad).
         out = kwargs.get("out")
         if inplace_add_to_out:
-            supported &= gfx1250 and out is not None and out.dtype == torch.float32 and out.is_contiguous()
+            supported &= gfx1250 and out is not None and out.is_contiguous()
+            supported &= (
+                out is not None and out.dtype in (torch.float32, a.dtype) and out.data_ptr() % 16 == 0
+            )
         supported &= schedule in _NON_WS_SUPPORTED_SCHEDULES
         supported &= a.dim() == 2 and b.dim() == 2 and a.shape[0] == b.shape[0]
         supported &= a.dtype in (torch.bfloat16, torch.float16) and b.dtype == a.dtype
         supported &= trans_a and not trans_b
-        supported &= group_lens.numel() <= GroupedGEMMVariableKFlyDSLBackend.MAX_G
+        supported &= group_lens.numel() <= (
+            GroupedGEMMVariableKFlyDSLBackend.MAX_G_GFX1250
+            if gfx1250
+            else GroupedGEMMVariableKFlyDSLBackend.MAX_G
+        )
         if supported and gfx1250:
             from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
                 grouped_gemm_bf16_variable_k_supported,
@@ -624,7 +634,9 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
                     grouped_gemm_bf16_variable_k_accum_supported,
                 )
 
-                supported &= grouped_gemm_bf16_variable_k_accum_supported(lhs.shape[1], rhs.shape[1], avg_m)
+                supported &= grouped_gemm_bf16_variable_k_accum_supported(
+                    lhs.shape[1], rhs.shape[1], avg_m, out.dtype
+                )
                 supported &= tuple(out.shape) == (group_lens.numel(), lhs.shape[1], rhs.shape[1])
         return supported
 
@@ -736,8 +748,9 @@ class GroupedGEMMVariableKKernelDispatcher(BaseGroupedGEMMVariableKKernelDispatc
         k = a.shape[0] if trans_a else a.shape[1]
         if trans_c:
             m, n = n, m
-        # CK cannot accumulate and FlyDSL only on gfx1250 into an fp32 out, while Triton and hipBLASLt
-        # can. A cache hit skips can_handle, so overwrite and beta=1 calls must never share a backend choice.
+        # CK cannot accumulate and FlyDSL only on gfx1250 into an fp32 or an operand-dtype out, while Triton
+        # and hipBLASLt can. A cache hit skips can_handle, so overwrite and beta=1 calls must never share a
+        # backend choice, nor beta=1 calls into outs of different dtypes.
         return (
             bs,
             m,
@@ -751,6 +764,7 @@ class GroupedGEMMVariableKKernelDispatcher(BaseGroupedGEMMVariableKKernelDispatc
             trans_c,
             maybe_pre_sync,
             inplace_add_to_out,
+            getattr(kwargs.get("out"), "dtype", None) if inplace_add_to_out else None,
         )
 
 

@@ -45,6 +45,8 @@ _GFX1250_ENABLED_TESTS = (
     # from the suite above because most of it is host-only: it checks that the published
     # shape gates and the entry points cannot disagree, which needs no GPU.
     "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_shapes.py",
+    # The one-launch m-tile and expert tables of the same kernel, word for word against the PyTorch builders.
+    "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_tile_tables.py",
     # The shape key table of the same kernel: which shapes get the tuned persistent-cluster
     # stack, what the cluster and head_pipe gates refuse, and what a caller who switches the
     # stack off is left with. Mostly host-only as well; its numeric cases are the DeepSeek-V3
@@ -53,6 +55,8 @@ _GFX1250_ENABLED_TESTS = (
     # The kwargs-mode shape keys of the same kernel (the MiniMax-M3 shapes): which calls get a key's
     # whole argument set, and that the keyed result is bit-identical to the untuned one.
     "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_kwargs_keys.py",
+    # The Kimi K3.1 kwargs keys: three row counts per shape, the nearest-key rule, 224 / 112 experts.
+    "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_kimi_keys.py",
     # beta = 1 on the same kernel's variable-K wgrad, into an fp32 main_grad (Muse Spark expert shapes).
     "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_variable_k_accum.py",
     # FlyDSL attention at the DeepSeek-V3 MLA head dims (primus_turbo/flydsl/attention/gfx1250_mla).
@@ -63,8 +67,24 @@ _GFX1250_ENABLED_TESTS = (
     "tests/pytorch/ops/test_attention_flydsl_gfx1250_mla_codegen.py",
     # HipKittens kernels of its backward (csrc/kernels/attention/hipkittens/gfx1250_mla).
     "tests/pytorch/ops/test_attention_hipkittens_gfx1250_mla.py",
-    # Dense FlyDSL attention (primus_turbo/flydsl/attention/gfx1250), bf16 head_dim 128.
+    # Dense FlyDSL attention (primus_turbo/flydsl/attention/gfx1250), bf16 head_dim 64 / 128, with the
+    # causal sliding window.
     "tests/pytorch/ops/test_attention_flydsl_gfx1250.py",
+    # fused_qkv_rmsnorm_rope on its Triton backend (primus_turbo/triton/rope/qk_rmsnorm_rope_kernel.py).
+    "tests/pytorch/ops/test_qk_rmsnorm_rope.py",
+    # MXFP8 quantization (primus_turbo/flydsl/quantization/mxfp8_quant_gfx1250.py), bitwise vs the reference.
+    "tests/pytorch/ops/test_quant_mxfp8_gfx1250.py",
+    # The MXFP8 GEMM kernel (primus_turbo/flydsl/gemm/gemm_mxfp8_kernel_gfx1250.py).
+    "tests/pytorch/ops/test_gemm_mxfp8_gfx1250.py",
+    # MXFP8 through the op layer on those kernels: gemm_fp8, grouped_gemm_fp8, grouped_mlp_fp8.
+    "tests/pytorch/ops/test_mxfp8_ops_gfx1250.py",
+    # The MoE gather handoffs' host-side contract (primus_turbo/pytorch/ops/moe_gather.py).
+    "tests/pytorch/ops/test_moe_gather_handoff.py",
+    # The MXFP8 quantization ops with their raw recipes, which HIP's quantizer runs on gfx1250 as on main: a
+    # regression guard for the edited quantize_mxfp8_impl / dequantize_mxfp8_impl. Not
+    # test_quantize_mxfp8_shuffle: on gfx1250 the shuffle flags mean the gfx1250 GEMM layouts, not HIP's.
+    "tests/pytorch/ops/test_quantization.py::test_quantize_mxfp8[",
+    "tests/pytorch/ops/test_quantization.py::test_quantize_mxfp8_with_trans",
     # Sparse MLA (primus_turbo/flydsl/attention/gfx1250_sparse_mla); every backend it can pick
     # runs here.
     "tests/pytorch/ops/test_attention.py::test_sparse_mla_op",
@@ -83,6 +103,10 @@ _GFX1250_ENABLED_TESTS = (
     "tests/pytorch/ops/test_mega_bf16_gfx1250_fused_moe.py",
     # The same op across every visible GPU (EP2+).
     "tests/pytorch/ops/test_mega_bf16_gfx1250_fused_moe_ep.py",
+    # MegaMoE in MXFP8 (fused_mega_moe_gfx1250_fp8_impl), single GPU (EP1).
+    "tests/pytorch/ops/test_mega_mxfp8_gfx1250.py",
+    # The same across every visible GPU (EP2+).
+    "tests/pytorch/ops/test_mega_mxfp8_gfx1250_ep.py",
     # Host-only: a subprocess imports every primus_turbo.flydsl module and holds each launch
     # declared at module level to the no-mutable-global rule. The rest of that file stays skipped here.
     "tests/pytorch/ops/test_flydsl_autotune.py::test_no_module_level_launch_reads_a_mutable_global",
