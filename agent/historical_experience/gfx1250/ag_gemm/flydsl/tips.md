@@ -74,3 +74,11 @@
   ~1.4 TB/s egress; one push workgroup per CU (256) hung (GEMM workgroups could not fit next to it on
   some CUs). Gate the GEMM on the side kernel's start (start counter + hipStreamWaitValue64) or the
   GEMM's waiting tiles can starve it.
+- (2026-12-01) AG + GEMM over SDMA: keep the GROUP_M super-tiles inside each arrival segment (own rows,
+  then each chunk of all peers). When a chunk segment is not a multiple of GROUP_M (16k: 24 m-blocks
+  per chunk), a global swizzle puts the next chunk's tiles in the same group, m-fastest: they take CUs
+  and spin while the ready chunk's tiles queue (llama3-70b qkv 16k: 360 → 313 µs, equal to the GEMM
+  alone). Leave the short tail group short: evenly sized 12-wide groups cost 3.5-4% on every big-N
+  shape, an 8-wide tail ~1.5% on two. To tell late copies from late waits, record a timing event after
+  each SDMA batch on the copy stream next to per-tile stamps: the longest waits belong to the first
+  wave's tiles, which start before their chunk exists.

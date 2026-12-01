@@ -78,6 +78,18 @@ def _check_arena(tile_m, tile_n, tile_k):
     return arena_bytes
 
 
+def _tile_mn(pid, m_blocks: int, n_blocks: int, group_m: int):
+    """(m-block, n-block) of tile ``pid``: GROUP_M super-tiles over the m-blocks in launch order."""
+    num_pid_in_group = fx.Int32(group_m * n_blocks)
+    first_m = (pid // num_pid_in_group) * fx.Int32(group_m)
+    rest_m = fx.Int32(m_blocks) - first_m
+    group_size_m = (rest_m < fx.Int32(group_m)).select(rest_m, fx.Int32(group_m))
+    pid_in_group = pid % num_pid_in_group
+    lm = rocdl.readfirstlane(T.i32, first_m + pid_in_group % group_size_m)
+    nb = rocdl.readfirstlane(T.i32, pid_in_group // group_size_m)
+    return lm, nb
+
+
 @ASTRewriter.transform
 def _ag_tile(
     arena_base,
@@ -105,23 +117,32 @@ def _ag_tile(
     issue_first: int,
     lds_cosched: int,
     tag: str,
+    seg_swizzle: int = 0,
 ):
     """Tile ``pid`` of the gathered GEMM. A peer's rows wait for flags ``(src * CHUNKS + chunk) * SPLIT +
     [0, SPLIT)`` to reach ``i64_epoch`` (``CHUNKS`` pieces of ``M / CHUNKS`` rows per rank, each
-    published in ``SPLIT`` parts), then come from ``i64_bank``."""
+    published in ``SPLIT`` parts), then come from ``i64_bank``. ``seg_swizzle`` keeps the GROUP_M
+    super-tiles inside each arrival segment (the own rows, then each chunk of every peer): a group
+    spanning two chunks holds compute units waiting for the later one while the earlier one's tiles
+    queue."""
     mb_local = M // tile_m
     mb_chunk = mb_local // CHUNKS
     m_blocks = NUM_RANKS * mb_local
     n_blocks = (N + tile_n - 1) // tile_n
 
     # GROUP_M super-tiles over the m-blocks in arrival order
-    num_pid_in_group = fx.Int32(group_m * n_blocks)
-    first_m = (pid // num_pid_in_group) * fx.Int32(group_m)
-    rest_m = fx.Int32(m_blocks) - first_m
-    group_size_m = (rest_m < fx.Int32(group_m)).select(rest_m, fx.Int32(group_m))
-    pid_in_group = pid % num_pid_in_group
-    lm = rocdl.readfirstlane(T.i32, first_m + pid_in_group % group_size_m)
-    block_n = rocdl.readfirstlane(T.i32, pid_in_group // group_size_m)
+    if const_expr(seg_swizzle):
+        own_tiles = fx.Int32(mb_local * n_blocks)
+        seg_blocks = (NUM_RANKS - 1) * mb_chunk
+        in_own = pid < own_tiles
+        r = in_own.select(fx.Int32(0), pid - own_tiles)
+        lo, nbo = _tile_mn(pid, mb_local, n_blocks, group_m)
+        lq, nbq = _tile_mn(r % fx.Int32(seg_blocks * n_blocks), seg_blocks, n_blocks, group_m)
+        seg_m = fx.Int32(mb_local) + r // fx.Int32(seg_blocks * n_blocks) * fx.Int32(seg_blocks) + lq
+        lm = in_own.select(lo, seg_m)
+        block_n = in_own.select(nbo, nbq)
+    else:
+        lm, block_n = _tile_mn(pid, m_blocks, n_blocks, group_m)
 
     # arrival order: own m-blocks, then chunk c of peers rank + 1, rank + 2, ... for c = 0, 1, ...
     own = lm < fx.Int32(mb_local)
@@ -245,6 +266,7 @@ def _launch_ag_gemm_sdma(
             issue_first,
             lds_cosched,
             "ag_gemm_sdma",
+            seg_swizzle=1,
         )
 
     ag_gemm_sdma(arg_c, arg_a, arg_b, i64_bank, i64_flags, i64_epoch).launch(

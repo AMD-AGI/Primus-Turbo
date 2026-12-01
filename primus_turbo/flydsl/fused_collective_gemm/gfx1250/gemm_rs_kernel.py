@@ -44,6 +44,7 @@ from primus_turbo.flydsl.fused_collective_gemm.gfx1250.ag_gemm_kernel import (
     _addr,
     _check_arena,
     _launch,
+    _tile_mn,
 )
 from primus_turbo.flydsl.fused_collective_gemm.gfx1250.sdma import (
     NUM_COUNTERS,
@@ -77,18 +78,6 @@ from primus_turbo.flydsl.mega.gfx1250.prims import (
 )
 
 RS_FLAG_REGION = 1
-
-
-def _tile_mn(pid, m_blocks: int, n_blocks: int, group_m: int):
-    """(m-block, n-block) of tile ``pid``: GROUP_M super-tiles over the m-blocks in launch order."""
-    num_pid_in_group = fx.Int32(group_m * n_blocks)
-    first_m = (pid // num_pid_in_group) * fx.Int32(group_m)
-    rest_m = fx.Int32(m_blocks) - first_m
-    group_size_m = (rest_m < fx.Int32(group_m)).select(rest_m, fx.Int32(group_m))
-    pid_in_group = pid % num_pid_in_group
-    lm = rocdl.readfirstlane(T.i32, first_m + pid_in_group % group_size_m)
-    nb = rocdl.readfirstlane(T.i32, pid_in_group // group_size_m)
-    return lm, nb
 
 
 def _tile(
