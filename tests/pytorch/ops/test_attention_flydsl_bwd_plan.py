@@ -45,18 +45,11 @@ def test_prescale_lse_without_sm_scale_is_the_prescaled_q_form():
     torch.testing.assert_close(FB._prescale_lse(lse, None), -lse * FB._LOG2E)
 
 
-def test_prescale_lse_bias():
-    """Under ds_sm the C-init carries ln(sm)/sm on top of -lse/sm (see ds_sm)."""
-    sm = 1.0 / math.sqrt(128)
-    lse = torch.randn(2, 4, 48, dtype=torch.float32)
-    bias = math.log(sm) / sm
-    torch.testing.assert_close(FB._prescale_lse(lse, None, sm, bias), -lse / sm + bias)
-
-
 @pytest.mark.parametrize("causal", [True, False])
-def test_ds_sm_c_init_gives_sm_p(causal):
-    """The body's P is exp2(sm*log2e * (S + C)) on the raw score S = q.k; with C = (ln(sm) - lse)/sm
-    that is sm * softmax(sm*S), so dS = P (dP - D) carries sm and dQ = dS.K needs no scale."""
+def test_ds_sm_c_init_gives_p(causal):
+    """The body's P is exp2(sm*log2e * (S + C)) on the raw score S = q.k; with C = -lse/sm
+    that is softmax(sm*S) itself, so P and dS = P (dP - D) are the true values (rounded to bf16 as such);
+    sm is applied in fp32 to dK at its store and to the dQ partial before its bf16 rounding."""
     D, S = 128, 64
     sm = 1.0 / math.sqrt(D)
     g = torch.Generator().manual_seed(0)
@@ -65,9 +58,9 @@ def test_ds_sm_c_init_gives_sm_p(causal):
     if causal:
         s = s.masked_fill(~torch.ones(S, S, dtype=torch.bool).tril(), -float("inf"))
     lse = torch.logsumexp(sm * s, -1, keepdim=True)
-    c_init = FB._prescale_lse(lse.squeeze(-1), None, sm, math.log(sm) / sm).unsqueeze(-1)
+    c_init = FB._prescale_lse(lse.squeeze(-1), None, sm).unsqueeze(-1)
     p = torch.exp2(sm * FB._LOG2E * (s + c_init))
-    torch.testing.assert_close(p, sm * torch.softmax(sm * s, -1))
+    torch.testing.assert_close(p, torch.softmax(sm * s, -1))
 
 
 def _a16_walk(S, kv_tile, split, q_split, block_q, block_kv, causal, rot_r):
