@@ -92,9 +92,24 @@ def _weighted_glu(fc1_out, weights, activation=None):
 
 
 def generate_inputs(
-    rank, world, *, num_tokens, hidden, inter, num_experts, num_topk, device="cuda", seed=1234, l1_gain=1.0
+    rank,
+    world,
+    *,
+    num_tokens,
+    hidden,
+    inter,
+    num_experts,
+    num_topk,
+    device="cuda",
+    seed=1234,
+    l1_gain=1.0,
+    routing="random",
 ):
     """One rank's local MoE inputs: x, this rank's L1/L2 expert shard, random top-k routing.
+
+    ``routing``: "random"; "hot_expert", the first expert of every rank takes most routes (a rank's
+    fold rows concentrate in a few large combine segments); "empty_experts", every fourth expert gets
+    no route (empty segments).
 
     The generator is seeded here and does NOT read the ambient RNG, so two calls with the same
     ``seed`` return identical tensors however the caller seeded torch in between. Callers that want
@@ -114,6 +129,12 @@ def generate_inputs(
     l2_weight *= 2.0 / math.sqrt(inter)
 
     logits = torch.randn(num_tokens, num_experts, generator=g, device=device, dtype=torch.float32)
+    if routing == "hot_expert":
+        logits[:, ::epr] += 4.0
+    elif routing == "empty_experts":
+        logits[:, ::4] = float("-inf")
+    else:
+        assert routing == "random", f"unknown routing {routing!r}"
     topk_weight, topk_idx = torch.topk(logits.softmax(-1), num_topk, dim=-1)
     return x, l1_weight, l2_weight, topk_idx.to(torch.int64), topk_weight.to(torch.float32)
 
@@ -282,7 +303,7 @@ class FusedMegaMoETestBase(MultiProcContinuousTest):
         torch.cuda.set_device(self.device)
         torch.manual_seed(42 + self.rank)
 
-    def _inputs(self, num_tokens, hidden, inter, num_experts, num_topk, l1_gain=1.0):
+    def _inputs(self, num_tokens, hidden, inter, num_experts, num_topk, l1_gain=1.0, routing="random"):
         return generate_inputs(
             self.rank,
             self.world_size,
@@ -293,6 +314,7 @@ class FusedMegaMoETestBase(MultiProcContinuousTest):
             num_topk=num_topk,
             device=self.device,
             l1_gain=l1_gain,
+            routing=routing,
         )
 
     def _symm(self, group, num_tokens, hidden, inter, num_experts, num_topk):
@@ -362,6 +384,33 @@ class FusedMegaMoETestBase(MultiProcContinuousTest):
         )
         for tag, actual, ref in results:
             self._assert_snr(actual, ref, tag=tag)
+
+    # ── skewed routing: large and empty combine segments (the combine's chunk scheduling) ──
+    @skip_unless_gfx950
+    @skip_if_lt_x_gpu(8)
+    @parametrize("routing", ["hot_expert", "empty_experts"])
+    def test_forward_backward_skewed_routing(self, routing):
+        self._setup_device()
+        hidden, inter, num_experts, num_topk, num_tokens = 7168, 2048, 256, 8, 8192
+        group = dist.group.WORLD
+        x, l1_weight, l2_weight, topk_idx, topk_weight = self._inputs(
+            num_tokens, hidden, inter, num_experts, num_topk, routing=routing
+        )
+        symm = self._symm(group, num_tokens, hidden, inter, num_experts, num_topk)
+        results = _test_forward_backward_impl(
+            group,
+            symm,
+            x,
+            l1_weight,
+            l2_weight,
+            topk_idx,
+            topk_weight,
+            num_experts=num_experts,
+            num_topk=num_topk,
+            enable_torch_compile=False,
+        )
+        for tag, actual, ref in results:
+            self._assert_snr(actual, ref, tag=f"{routing} {tag}")
 
     # ── MiniMax-M3's swigluoai: the same comparison with the activation threaded through ──
     # l1_gain 2.5 widens the L1 output to std ~5, so ~8% of gates land above +7, ~8% below -7 and
