@@ -18,6 +18,9 @@ median of iterations, max over ranks):
     fused     ``ag_gemm_sdma``: the all-gather on the copy engines, inside one GEMM launch
     speedup   serial / fused
 
+With ``--breakdown`` also ``fgemm``, the fused launch with no tile waiting and no pushes, and ``fcomm``,
+the pushes alone.
+
     torchrun --nproc_per_node 4 benchmark/ops/training/bench_ag_gemm_gfx1250.py
 """
 
@@ -29,9 +32,7 @@ import statistics
 import torch
 import torch.distributed as dist
 
-from primus_turbo.flydsl.fused_collective_gemm.gfx1250.ag_gemm_kernel import (
-    ag_gemm_sdma,
-)
+from primus_turbo.flydsl.fused_collective_gemm.gfx1250.ag_gemm_kernel import ag_gemm_sdma
 
 # (name, hidden, column-parallel output features before the TP split)
 LAYERS = {
@@ -48,9 +49,7 @@ def timeit(fn, group, warmup=5, iters=30):
     for it in range(warmup + iters):
         torch.cuda.synchronize()
         dist.barrier(group=group, device_ids=[torch.cuda.current_device()])
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
-            enable_timing=True
-        )
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         torch.cuda._sleep(2_000_000)
         start.record()
         fn()
@@ -63,78 +62,64 @@ def timeit(fn, group, warmup=5, iters=30):
     return t.item()
 
 
+def bench_shape(M, N, K, group, chunks, breakdown):
+    n = group.size()
+    a = (torch.randn(M, K, device="cuda") * 0.02).bfloat16()
+    w = (torch.randn(N, K, device="cuda") * 0.02).bfloat16()
+    gathered = torch.empty(n * M, K, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty(n * M, N, dtype=torch.bfloat16, device="cuda")
+
+    def serial():
+        dist.all_gather_into_tensor(gathered, a, group=group)
+        torch.matmul(gathered, w.t(), out=out)
+
+    def fused(parts="all"):
+        ag_gemm_sdma(a, w, group, out=out, chunks=chunks, parts=parts)
+
+    t = dict(
+        gemm=timeit(lambda: torch.matmul(gathered, w.t(), out=out), group),
+        ag=timeit(lambda: dist.all_gather_into_tensor(gathered, a, group=group), group),
+    )
+    t["sum"] = t["gemm"] + t["ag"]
+    t["serial"] = timeit(serial, group)
+    t["fused"] = timeit(fused, group)
+    t["speedup"] = t["serial"] / t["fused"]
+    if breakdown:
+        t["fgemm"] = timeit(lambda: fused("gemm"), group)
+        t["fcomm"] = timeit(lambda: fused("comm"), group)
+    return t
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
+    parser.add_argument("--layers", nargs="+", default=list(LAYERS), choices=list(LAYERS))
     parser.add_argument(
-        "--layers", nargs="+", default=list(LAYERS), choices=list(LAYERS)
-    )
-    parser.add_argument(
-        "--seq",
-        nargs="+",
-        type=int,
-        default=[16384, 32768],
-        help="tokens of the whole sequence",
+        "--seq", nargs="+", type=int, default=[16384, 32768], help="tokens of the whole sequence"
     )
     parser.add_argument("--chunks", type=int, default=4)
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="also print one JSON line per shape (rank 0)",
-    )
+    parser.add_argument("--json", action="store_true", help="also print one JSON line per shape (rank 0)")
+    parser.add_argument("--breakdown", action="store_true", help="also time the fused GEMM and pushes alone")
     args = parser.parse_args()
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
     dist.init_process_group("nccl")
     group = dist.group.WORLD
     n, rank = group.size(), group.rank()
+    cols = COLS + (("fgemm", "fcomm") if args.breakdown else ())
     if rank == 0:
-        print(
-            f"{'layer':<22}{'seq':>7}{'M':>6}{'N':>7}{'K':>6}"
-            + "".join(f"{c:>9}" for c in COLS)
-        )
+        print(f"{'layer':<22}{'seq':>7}{'M':>6}{'N':>7}{'K':>6}" + "".join(f"{c:>9}" for c in cols))
     for layer in args.layers:
         K, n_total = LAYERS[layer]
         N = n_total // n
         for seq in args.seq:
             M = seq // n
-            a = (torch.randn(M, K, device="cuda") * 0.02).bfloat16()
-            w = (torch.randn(N, K, device="cuda") * 0.02).bfloat16()
-            gathered = torch.empty(n * M, K, dtype=torch.bfloat16, device="cuda")
-            out = torch.empty(n * M, N, dtype=torch.bfloat16, device="cuda")
-
-            def serial():
-                dist.all_gather_into_tensor(gathered, a, group=group)
-                torch.matmul(gathered, w.t(), out=out)
-
-            t = dict(
-                gemm=timeit(lambda: torch.matmul(gathered, w.t(), out=out), group),
-                ag=timeit(
-                    lambda: dist.all_gather_into_tensor(gathered, a, group=group), group
-                ),
-            )
-            t["sum"] = t["gemm"] + t["ag"]
-            t["serial"] = timeit(serial, group)
-            t["fused"] = timeit(
-                lambda: ag_gemm_sdma(a, w, group, out=out, chunks=args.chunks), group
-            )
-            t["speedup"] = t["serial"] / t["fused"]
+            t = bench_shape(M, N, K, group, args.chunks, args.breakdown)
             if rank == 0:
-                print(
-                    f"{layer:<22}{seq:>7}{M:>6}{N:>7}{K:>6}"
-                    + "".join(
-                        f"{t[c]:>9.1f}" if c != "speedup" else f"{t[c]:>9.3f}"
-                        for c in COLS
-                    )
-                )
+                row = "".join(f"{t[c]:>9.3f}" if c == "speedup" else f"{t[c]:>9.1f}" for c in cols)
+                print(f"{layer:<22}{seq:>7}{M:>6}{N:>7}{K:>6}" + row)
                 if args.json:
-                    print(
-                        "JSON "
-                        + json.dumps(
-                            dict(layer=layer, seq=seq, n=n, M=M, N=N, K=K, **t)
-                        )
-                    )
-            del a, w, gathered, out
+                    print("JSON " + json.dumps(dict(layer=layer, seq=seq, n=n, M=M, N=N, K=K, **t)))
             torch.cuda.empty_cache()
     dist.destroy_process_group()
 

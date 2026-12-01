@@ -59,9 +59,7 @@ def _poison_banks(group):
     torch.cuda.synchronize()
     dist.barrier(group=group)
     for ws in _WORKSPACES.values():
-        banks = ws.symm_mem.get_buffer(
-            ws.rank, (ws.bank_bytes,), torch.int16, storage_offset=FLAG_BYTES // 2
-        )
+        banks = ws.symm_mem.get_buffer(ws.rank, (ws.bank_bytes,), torch.int16, storage_offset=FLAG_BYTES // 2)
         banks.fill_(0x7FC0)
     torch.cuda.synchronize()
     dist.barrier(group=group)
@@ -82,9 +80,7 @@ def check_ag_gemm(group, failures, M, N, K, repeats=3, poison=False, seed=0, **k
         out = torch.full((n * M, N), float("nan"), dtype=torch.bfloat16, device="cuda")
         ag_gemm_sdma(rows[rank], b, group, out=out, **kw)
         torch.cuda.synchronize()
-        _close(
-            out, torch.cat(rows).float() @ b.float().t(), failures, f"{tag} call {it}"
-        )
+        _close(out, torch.cat(rows).float() @ b.float().t(), failures, f"{tag} call {it}")
 
 
 def run_suite(quick):
@@ -112,9 +108,7 @@ def run_suite(quick):
         M, N, K = 1024, 1024, 1024
         b = _randn(N, K, seed=5, scale=K**-0.5)
         n, rank = group.size(), group.rank()
-        calls = [
-            [_randn(M, K, seed=1000 + 10 * it + r) for r in range(n)] for it in range(8)
-        ]
+        calls = [[_randn(M, K, seed=1000 + 10 * it + r) for r in range(n)] for it in range(8)]
         outs = [ag_gemm_sdma(rows[rank], b, group) for rows in calls]
         torch.cuda.synchronize()
         for it, (rows, out) in enumerate(zip(calls, outs)):
@@ -158,9 +152,7 @@ def main():
 def test_ag_gemm_gfx1250(world_size):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"needs {world_size} GPUs")
-    repo_root = os.path.dirname(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    )
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     cmd = [
         sys.executable,
         "-m",
@@ -168,9 +160,7 @@ def test_ag_gemm_gfx1250(world_size):
         f"--nproc_per_node={world_size}",
         __file__,
     ]
-    result = subprocess.run(
-        cmd, cwd=repo_root, env={**os.environ, "PYTHONPATH": repo_root}, timeout=1800
-    )
+    result = subprocess.run(cmd, cwd=repo_root, env={**os.environ, "PYTHONPATH": repo_root}, timeout=1800)
     assert result.returncode == 0
 
 

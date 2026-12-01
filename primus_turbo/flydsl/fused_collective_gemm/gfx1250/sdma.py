@@ -1,7 +1,14 @@
 ###############################################################################
-# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
-# See LICENSE for license information.
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 FlyDSL Project Contributors
+#
+# Adapted from FlyDSL (https://github.com/ROCm/FlyDSL)
+# Modified by the Primus-Turbo team.
+#
+# This file is distributed under the Apache License 2.0 (see LICENSE-APACHE),
+# not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
 """Host-issued SDMA pushes into the peers' symmetric workspace, for the gfx1250 fused collective GEMMs.
@@ -43,9 +50,7 @@ class SdmaPusher:
         self.heaps = list(ws.symm_mem.buffer_ptrs)
         self.epoch = 0
         self.epochs = torch.arange(EPOCH_RING, dtype=torch.int64, device="cuda")
-        self.peers = [
-            (self.rank + i) % self.num_ranks for i in range(1, self.num_ranks)
-        ]
+        self.peers = [(self.rank + i) % self.num_ranks for i in range(1, self.num_ranks)]
         self.streams = {p: torch.cuda.Stream() for p in self.peers}
         self.start = torch.cuda.Event()
         self.done = {p: torch.cuda.Event() for p in self.peers}
@@ -62,9 +67,7 @@ class SdmaPusher:
         self.epoch += 1
         slot = self.epoch % EPOCH_RING
         if slot == 0:
-            self.epochs.copy_(
-                torch.arange(self.epoch, self.epoch + EPOCH_RING, dtype=torch.int64)
-            )
+            self.epochs.copy_(torch.arange(self.epoch, self.epoch + EPOCH_RING, dtype=torch.int64))
         self.start.record()
         for s in self.streams.values():
             s.wait_event(self.start)

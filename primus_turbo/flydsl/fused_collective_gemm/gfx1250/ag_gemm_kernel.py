@@ -1,7 +1,14 @@
 ###############################################################################
-# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
-# See LICENSE for license information.
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 FlyDSL Project Contributors
+#
+# Adapted from FlyDSL (https://github.com/ROCm/FlyDSL)
+# Modified by the Primus-Turbo team.
+#
+# This file is distributed under the Apache License 2.0 (see LICENSE-APACHE),
+# not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
 """All-gather + GEMM for gfx1250 with SDMA pushes: ``out = all_gather(a) @ b.T``.
@@ -20,7 +27,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 import torch.distributed as dist
-from flydsl.expr import const_expr, rocdl
+from flydsl.expr import rocdl
 from flydsl.expr.typing import Constexpr, T
 
 from primus_turbo.flydsl.fused_collective_gemm.gfx1250.sdma import get_sdma_pusher
@@ -130,9 +137,7 @@ def _launch_ag_gemm_sdma(
             i64_bank - _addr(arg_a) + fx.Int64(m_row) * row_bytes,
         )
         blk_n = block_n * fx.Int32(tile_n)
-        c_addr = _addr(arg_c) + (
-            fx.Int64(m_row) * fx.Int64(N) + fx.Int64(blk_n)
-        ) * fx.Int64(EB)
+        c_addr = _addr(arg_c) + (fx.Int64(m_row) * fx.Int64(N) + fx.Int64(blk_n)) * fx.Int64(EB)
         nt_gemm_tile(
             arena.base_ptr,
             gA_base=fx.recast_iter(fx.Int8, arg_a),
@@ -167,9 +172,7 @@ def _launch_ag_gemm_sdma(
     )
 
 
-_launch_ag_gemm_sdma.compile_hints["llvm_options"] = {
-    "amdgpu-expert-scheduling-mode": True
-}
+_launch_ag_gemm_sdma.compile_hints["llvm_options"] = {"amdgpu-expert-scheduling-mode": True}
 
 _COMPILED: dict = {}
 _CONSTEXPR0 = 7
@@ -194,10 +197,15 @@ def ag_gemm_sdma(
     group_m: int = 16,
     issue_first: int = 0,
     lds_cosched: int = 0,
+    parts: str = "all",
 ) -> torch.Tensor:
     """``all_gather(a) @ b.T`` over ``group``: ``a`` ``[M, K]`` per rank, ``b`` ``[N, K]``, the result
     ``[R * M, N]`` in rank-major row order. ``chunks`` pieces per peer push; ``M`` must be a
-    multiple of ``chunks * tile_m``. ``tile_k`` 0 is 128 when it divides K, else 64."""
+    multiple of ``chunks * tile_m``. ``tile_k`` 0 is 128 when it divides K, else 64.
+
+    ``parts`` splits the op for benchmarks: ``"gemm"`` runs the launch alone with no tile waiting
+    (peer rows are whatever the bank holds), ``"comm"`` only the pushes; either leaves ``out`` wrong."""
+    assert parts in ("all", "gemm", "comm")
     _require_gfx1250(a.device)
     M, K = a.shape
     N = b.shape[0]
@@ -205,19 +213,15 @@ def ag_gemm_sdma(
     tile_k = tile_k or (128 if K % 128 == 0 else 64)
     assert a.dtype == b.dtype == torch.bfloat16 and b.shape[1] == K
     assert a.is_contiguous() and b.is_contiguous()
-    assert (
-        M % (chunks * tile_m) == 0
-    ), f"M={M} must be a multiple of chunks * tile_m = {chunks * tile_m}"
-    assert (
-        K % tile_k == 0 and K // tile_k >= NUM_BUFFERS
-    ), "K must be a whole number of >= 2 k-tiles"
+    assert M % (chunks * tile_m) == 0, f"M={M} must be a multiple of chunks * tile_m = {chunks * tile_m}"
+    assert K % tile_k == 0 and K // tile_k >= NUM_BUFFERS, "K must be a whole number of >= 2 k-tiles"
     assert R * chunks <= 1 << 15
     if out is None:
         out = torch.empty(R * M, N, dtype=a.dtype, device=a.device)
     assert out.shape == (R * M, N) and out.is_contiguous() and out.dtype == a.dtype
 
     pusher = get_sdma_pusher(group, ag_gemm_sdma_bank_bytes(M, K, R))
-    epoch = pusher.begin()
+    epoch = pusher.begin() if parts != "gemm" else pusher.epoch
     args = (
         _as_ptr(out),
         _as_ptr(a),
@@ -225,7 +229,7 @@ def ag_gemm_sdma(
         torch.cuda.current_stream(),
         pusher.bank_addr(rank, epoch),
         pusher.flag_addr(rank, AG_FLAG_REGION),
-        epoch,
+        epoch if parts == "all" else 0,
         M,
         N,
         K,
@@ -246,7 +250,10 @@ def ag_gemm_sdma(
     if fn is None:
         fn = flyc.compile(_launch_ag_gemm_sdma, *args)
         _COMPILED[key] = fn
-    fn(*args)
+    if parts != "comm":
+        fn(*args)
+    if parts == "gemm":
+        return out
 
     chunk_bytes = M // chunks * K * EB
     for c in range(chunks):
