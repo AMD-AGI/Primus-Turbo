@@ -1,0 +1,43 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:01:25.173000 10 torch/distributed/run.py:982] 
+W1201 16:01:25.173000 10 torch/distributed/run.py:982] *****************************************
+W1201 16:01:25.173000 10 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:01:25.173000 10 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== geometry  (us, max over ranks, 4 ranks)
+name                                                      variant     geometry               gemm      comm    offset        ov   gemm@ov   comm@ov     ideal    hidden   speedup
+AllGather 64MB (M=384)                                    default     together-x0.5          57.6      69.3       0.0     214.2      91.9     214.1      69.3     -151%     0.59x
+AllGather 64MB (M=1152)                                   default     together-x1            79.8      69.7       0.0     243.9     113.3     243.2      79.8     -135%     0.61x
+AllGather 64MB (M=2304)                                   default     together-x2           152.6      70.1       0.0     319.1     200.4     315.3     152.6     -137%     0.70x
+AllGather 64MB (M=384)                                    default     comm-holds-gemm        57.7      69.7      16.7     111.9      95.4      78.8      74.5       29%     1.14x
+AllGather 64MB (M=1152)                                   default     comm-then-gemm         79.1      69.3      34.7     138.6     103.5      76.3     113.8       28%     1.07x
+AllGather 64MB (M=2304)                                   default     gemm-holds-comm       154.7      69.2      38.6     317.0     153.3     278.3     154.7     -134%     0.71x
+AllGather 64MB (M=1152)                                   default     gemm-then-comm         80.4      69.1      40.2     245.0      83.3     204.9     109.4     -238%     0.61x
+AllGather 64MB (M=384)                                    ce          together-x0.5          58.5      69.4       0.0     208.8     145.3     208.7      69.4     -138%     0.61x
+AllGather 64MB (M=1152)                                   ce          together-x1            79.9      69.3       0.0     240.6     158.0     237.3      79.9     -132%     0.62x
+AllGather 64MB (M=2304)                                   ce          together-x2           153.0      69.2       0.0     330.5     319.1     311.7     153.0     -156%     0.67x
+AllGather 64MB (M=384)                                    ce          comm-holds-gemm        59.2      69.2      17.3     114.6      97.9      80.1      76.5       27%     1.12x
+AllGather 64MB (M=1152)                                   ce          comm-then-gemm         79.4      68.2      34.3     139.3     104.9      77.1     113.7       24%     1.06x
+AllGather 64MB (M=2304)                                   ce          gemm-holds-comm       153.8      68.7      38.4     314.2     156.3     275.0     153.8     -134%     0.71x
+AllGather 64MB (M=1152)                                   ce          gemm-then-comm         79.6      68.8      39.5     244.9      83.0     206.2     108.3     -240%     0.61x
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

@@ -1,0 +1,6 @@
+[gpulock 16:01:24] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-ovbench-geo_smoke --ipc host --network host --privileged --group-add video --cap-add SYS
+=== 16:01:24 host [-] --cases geometry --colls ag --sizes-mb 64 --variants default ce --delay host --warmup 3 --iters 8
+=== 16:01:31 host exit 0
+=== 16:01:31 gpu [-] --cases geometry --colls ag --sizes-mb 64 --variants default --delay gpu --warmup 3 --iters 8
+=== 16:01:37 gpu exit 0
+[gpulock 16:01:37] done: exit 0, lock wait 0s, ran 13s; no other process on the locked GPUs

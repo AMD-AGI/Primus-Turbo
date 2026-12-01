@@ -37,7 +37,8 @@ Variants (join with ``+``, e.g. ``cta16+cu32``):
 
 Leads: ``none`` releases both together; ``gemm`` holds the communication back by --lead-frac of the
 GEMM time, so it launches into a device the GEMM already fills (the usual order in training);
-``comm`` is the reverse.
+``comm`` is the reverse. --delay gpu holds the side back behind a GPU sleep on its stream (a
+one-workgroup kernel running next to the lead), --delay host by launching it from the host later.
 
 Cases:
 
@@ -46,6 +47,12 @@ Cases:
     synthetic  collective x size x GEMM/comm time ratio x variant x lead; the GEMM is
                [M, --gemm-nk] x [--gemm-nk, --gemm-nk] with M fitted to the ratio
     knobs      every --knob-variants on one size per collective at ratio 1
+    geometry   collective x size x variant in four overlap shapes, with GEMMs and delays sized to the
+               variant's communication time: comm-holds-gemm (the GEMM, half as long, starts a
+               quarter into the communication), comm-then-gemm (the communication's second half
+               over the GEMM's first), gemm-holds-comm and gemm-then-comm (the same with the sides
+               swapped); also both released together at each ratio. Scored against both sides alone
+               on the variant, with ``offset`` the measured start of the held side
     tp         Megatron TP + sequence parallel on one --dense-model layer: forward AG->GEMM and
                GEMM->RS serial, chunked over two streams, and the async-TP fused op; backward of the
                column-parallel linears with Transformer Engine's bulk overlap (AG || dgrad, RS || wgrad)
@@ -72,6 +79,7 @@ import json
 import math
 import os
 import statistics
+import time
 from types import SimpleNamespace
 
 import torch
@@ -104,7 +112,28 @@ PAIR_COLS = (
     "check",
 )
 MLA_COLS = ("name", "gemm", "comm", "floor", "unfused", "fused", "fused/floor")
-WIDTH = {"name": 58, "variant": 12, "lead": 6}
+GEO_COLS = (
+    "name",
+    "variant",
+    "geometry",
+    "gemm",
+    "comm",
+    "offset",
+    "ov",
+    "gemm@ov",
+    "comm@ov",
+    "ideal",
+    "hidden",
+    "speedup",
+)
+# (shape, GEMM / comm time, lead, the held side's delay as a share of the lead's own time)
+GEOMETRIES = (
+    ("comm-holds-gemm", 0.5, "comm", 0.25),
+    ("comm-then-gemm", 1.0, "comm", 0.5),
+    ("gemm-holds-comm", 2.0, "gemm", 0.25),
+    ("gemm-then-comm", 1.0, "gemm", 0.5),
+)
+WIDTH = {"name": 58, "variant": 12, "lead": 6, "geometry": 17}
 RATIO_COLS = ("speedup", "best/floor", "fused/floor")
 
 
@@ -339,51 +368,75 @@ class Env:
 def measure(env, gemm=None, comm=None, gstream=None, lead="none", delay_us=0.0, warmup=None, iters=None):
     """Time ``gemm`` on ``gstream`` and ``comm`` on the comm stream, both released by one event (the
     side ``lead`` names first, the other ``delay_us`` later). The host issues the GEMM side first, so a
-    communication that blocks the host (DeepEP's notify) cannot hold the GEMM back. Returns each side's
-    own start-to-end (``g``, ``c``) and the span from the first start to the last end (``span``), in us,
+    communication that blocks the host (DeepEP's notify) cannot hold the GEMM back. With --delay gpu
+    the held side waits behind a GPU sleep on its stream, a one-workgroup kernel spinning next to the
+    lead; with --delay host the lead is issued first and the host launches the held side once the event
+    has fired and the delay has passed, less the launch latency measured in the iterations so far.
+    Returns each side's own start-to-end (``g``, ``c``), the span from the first start to the last end
+    (``span``) and, when a side leads, the held side's start after the lead's (``offset``), in us,
     median over iterations, max over ranks."""
     args = env.args
     warmup = args.warmup if warmup is None else warmup
     iters = args.iters if iters is None else iters
     main = torch.cuda.current_stream()
     sides = [
-        (fn, stream, held)
-        for fn, stream, held in (
-            (gemm, gstream if gstream is not None else env.gemm_stream(), lead == "comm"),
-            (comm, env.comm_stream, lead == "gemm"),
+        (key, fn, stream, held)
+        for key, fn, stream, held in (
+            ("g", gemm, gstream if gstream is not None else env.gemm_stream(), lead == "comm"),
+            ("c", comm, env.comm_stream, lead == "gemm"),
         )
         if fn is not None
     ]
+    host = args.delay == "host" and lead != "none" and delay_us > 0
+    if host:
+        sides.sort(key=lambda side: side[3])
     delay = int(delay_us * env.cycles_per_us)
-    samples = []
+    keys = [key for key, *_ in sides]
+    staggered = lead != "none" and len(sides) == 2
+    samples, latency = [], []
     for it in range(warmup + iters):
         torch.cuda.synchronize()
         dist.barrier(group=env.world, device_ids=[torch.cuda.current_device()])
         start = torch.cuda.Event(enable_timing=True)
-        marks = []
+        marks, wait = [], 0.0
         torch.cuda._sleep(env.launch_sleep)
         start.record(main)
-        for fn, stream, held in sides:
+        for _, fn, stream, held in sides:
             t0, t1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            if held and host:
+                wait = max(0.0, delay_us - (statistics.median(latency) if latency else 0.0))
+                while not start.query():
+                    pass
+                until = time.perf_counter() + wait * 1e-6
+                while time.perf_counter() < until:
+                    pass
             stream.wait_event(start)
             with torch.cuda.stream(stream):
-                if held and delay:
+                if held and delay and not host:
                     torch.cuda._sleep(delay)
                 t0.record(stream)
                 fn()
                 t1.record(stream)
             main.wait_stream(stream)
-            marks.append((t0, t1))
+            marks.append((t0, t1, held))
         torch.cuda.synchronize()
+        spans = [(start.elapsed_time(t0) * 1e3, start.elapsed_time(t1) * 1e3, held) for t0, t1, held in marks]
+        offset = None
+        if staggered:
+            offset = next(a for a, _, h in spans if h) - next(a for a, _, h in spans if not h)
+            if host:
+                latency.append(offset - wait)
         if it >= warmup:
-            spans = [(start.elapsed_time(t0) * 1e3, start.elapsed_time(t1) * 1e3) for t0, t1 in marks]
-            durations = [t1 - t0 for t0, t1 in spans]
-            samples.append([*durations, max(t1 for _, t1 in spans) - min(t0 for t0, _ in spans)])
+            durations = [b - a for a, b, _ in spans]
+            span = max(b for _, b, _ in spans) - min(a for a, _, _ in spans)
+            samples.append([*durations, span] + ([offset] if staggered else []))
     med = torch.tensor([statistics.median(col) for col in zip(*samples)], device="cuda")
     dist.all_reduce(med, op=dist.ReduceOp.MAX, group=env.world)
     vals = med.tolist()
-    keys = [k for k, fn in (("g", gemm), ("c", comm)) if fn is not None]
-    return {**dict(zip(keys, vals)), "span": vals[-1]}
+    out = {**dict(zip(keys, vals)), "span": vals[len(keys)]}
+    if staggered:
+        out["offset"] = vals[-1]
+    return out
 
 
 def overlap(env, gemm, comm, gstream, lead, tg, tc):
@@ -1001,6 +1054,63 @@ def case_knobs(env, rep):
     sweep(env, rep, "knobs", [args.knob_size_mb], [1.0], _variants(args.knob_variants), args.scenario_leads)
 
 
+def case_geometry(env, rep):
+    """Every --colls collective at each size, per variant, in the four overlap shapes of GEOMETRIES
+    and released together at each of their time ratios. The GEMMs and delays are sized to the
+    variant's own communication time, and each point is scored against both sides alone, measured on
+    the variant just before it; ``ideal`` counts the measured offset."""
+    args, rate = env.args, env.gemm_rate()
+    ratios = sorted({ratio for _, ratio, _, _ in GEOMETRIES})
+    shapes = [(f"together-x{r:g}", r, "none", 0.0) for r in ratios] + list(GEOMETRIES)
+    for kind in args.colls:
+        for mb in args.sizes_mb:
+            coll = Coll(env, kind, mb * MB)
+            for v in _variants(args.variants):
+                comm, gs = coll.fn(env.group(v)), env.gemm_stream(v)
+                tc0 = measure(env, comm=comm)["c"]
+                gemms = {r: fit_gemm(env, r * tc0, rate)[0] for r in ratios}
+                for shape, ratio, lead, frac in shapes:
+                    gemm = gemms[ratio]
+                    tg = measure(env, gemm=gemm, gstream=gs)["g"]
+                    tc = measure(env, comm=comm)["c"]
+                    first, second = (tg, tc) if lead == "gemm" else (tc, tg)
+                    m = measure(env, gemm=gemm, comm=comm, gstream=gs, lead=lead, delay_us=frac * first)
+                    offset = m.get("offset", 0.0)
+                    ideal = max(tg, tc) if lead == "none" else max(first, offset + second)
+                    serial = tg + tc
+                    row = {
+                        "name": f"{COLL_NAMES[kind]} {mb}MB (M={gemm.M})",
+                        "variant": v.spec,
+                        "geometry": shape,
+                        "gemm": tg,
+                        "comm": tc,
+                        "offset": offset,
+                        "ov": m["span"],
+                        "gemm@ov": m["g"],
+                        "comm@ov": m["c"],
+                        "ideal": ideal,
+                        "hidden": (serial - m["span"]) / (serial - ideal) if serial > ideal else float("nan"),
+                        "speedup": serial / m["span"],
+                    }
+                    extra = {
+                        "coll": kind,
+                        "size_mb": mb,
+                        "ratio_target": ratio,
+                        "lead": lead,
+                        "lead_frac": frac,
+                        "delay": args.delay,
+                        "M": gemm.M,
+                        "N": gemm.N,
+                        "K": gemm.K,
+                    }
+                    rep.emit("geometry", GEO_COLS, {**row, **extra})
+                del gemms
+                torch.cuda.empty_cache()
+            coll.release()
+            del coll
+            torch.cuda.empty_cache()
+
+
 def _async_tp_ops(rep):
     try:
         from primus_turbo.pytorch.ops import (
@@ -1278,6 +1388,7 @@ CASES = {
     "baseline": case_baseline,
     "synthetic": case_synthetic,
     "knobs": case_knobs,
+    "geometry": case_geometry,
     "tp": case_tp,
     "fsdp": case_fsdp,
     "ddp": case_ddp,
@@ -1302,6 +1413,9 @@ def main():
         "--scenario-leads", nargs="+", default=["none", "gemm"], choices=["none", "gemm", "comm"]
     )
     parser.add_argument("--lead-frac", type=float, default=0.25)
+    parser.add_argument(
+        "--delay", default="gpu", choices=["gpu", "host"], help="how the held side waits (see measure())"
+    )
     parser.add_argument("--knob-size-mb", type=int, default=256)
     parser.add_argument(
         "--knob-variants",

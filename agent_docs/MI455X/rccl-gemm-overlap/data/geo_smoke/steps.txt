@@ -1,0 +1,4 @@
+# the geometry case on one small collective, both delay modes, few iterations: does it run, and does the
+# host-timed delay land the held side where it was asked to
+host 240 - --cases geometry --colls ag --sizes-mb 64 --variants default ce --delay host --warmup 3 --iters 8
+gpu  240 - --cases geometry --colls ag --sizes-mb 64 --variants default --delay gpu --warmup 3 --iters 8
