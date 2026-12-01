@@ -21,6 +21,7 @@ import math
 import pytest
 import torch
 
+from primus_turbo.common.flux import enabled as _flux_enabled
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -120,6 +121,52 @@ def _run(backend, q, k, v, do, causal):
     return out.detach(), qq.grad, kk.grad, vv.grad
 
 
+# Per-tensor bounds of the peaky case: FlyDSL's error over aiter a16's. Measured (out / dq / dk / dv): 1.04x / 1.08x /
+# 1.02x / 1.00x, with ~3 % of room for another toolchain. dq's gap is the bf16-band accumulation, out's the bf16 row
+# sum that normalises it. Reverting the unscaled P / dS rounding (fp32 LSE sum kept) gives dv 1.10x, which the 1.03x
+# bound catches; reverting the fp32 LSE sum fails the LSE bound first (rms 1.27e-3 against 1e-4).
+_PEAKY_BOUNDS = {"out": 1.08, "dq": 1.12, "dk": 1.05, "dv": 1.03}
+
+
+@pytest.mark.skipif(
+    _flux_enabled("FLUX_ATTN_FLYDSL"), reason="FLUX_ATTN_FLYDSL=1 selects the fork, not these kernels"
+)
+def test_flydsl_peaky_inputs_within_aiter_band():
+    """Peaky softmax (q, k scaled x3, logit std 9, one key takes most of a row's attention), non-causal D128:
+    the LSE (forward) and dV / dK / dQ (backward) against fp64, FlyDSL vs aiter's a16 backward.
+    Before the fp32 row sum and the unscaled P / dS rounding the LSE was off by ~1.3e-3 (aiter 1e-6) and dV
+    was 1.27x aiter's error (2.69e-3 vs 2.13e-3); dV / dK / dQ / O now follow aiter's within _PEAKY_BOUNDS."""
+    B, S, H, D = 4, 512, 24, 128
+    g = torch.Generator(device="cuda").manual_seed(1)
+    q, k, v, do = (
+        (torch.randn(S, B, H, D, device="cuda", generator=g) * sc).to(torch.bfloat16).transpose(0, 1)
+        for sc in (3.0, 3.0, 1.0, 1.0)
+    )
+    q64, k64, v64 = (t.detach().double().transpose(1, 2).requires_grad_() for t in (q, k, v))
+    s = q64 @ k64.transpose(-1, -2) / math.sqrt(D)
+    o64 = torch.softmax(s, -1) @ v64
+    o64.backward(do.double().transpose(1, 2))
+    lse64 = torch.logsumexp(s.detach(), -1)  # [B, H, S]
+    ref = (
+        o64.detach().transpose(1, 2),
+        q64.grad.transpose(1, 2),
+        k64.grad.transpose(1, 2),
+        v64.grad.transpose(1, 2),
+    )
+    qs, ks, vs, dos = (t.transpose(0, 1).contiguous() for t in (q, k, v, do))
+    _, lse = flash_attn_sbhd_flydsl_forward_impl(qs, ks, vs, causal=False, return_lse=True)
+    lse_err = (lse.view(B, S, H).permute(0, 2, 1).double() - lse64).pow(2).mean().sqrt().item()
+    assert lse_err < 1e-4, f"flydsl LSE rms error {lse_err:.3e} (bf16-rounded row sum gave ~1.3e-3)"
+    got = _run(BackendType.FLYDSL, q, k, v, do, False)
+    ait = _run(BackendType.AITER, q, k, v, do, False)
+    for name, f, a, r in zip(("out", "dq", "dk", "dv"), got, ait, ref):
+        ef, ea = _rel(f, r), _rel(a, r)
+        print(f"peaky {name}: flydsl {ef:.3e} aiter {ea:.3e} ({ef / ea:.2f}x)")
+        assert ef <= _PEAKY_BOUNDS[name] * ea, (
+            f"{name}: flydsl rel {ef:.3e} outside {_PEAKY_BOUNDS[name]}x aiter's ({ea:.3e})"
+        )
+
+
 @pytest.mark.parametrize("causal", [False])
 def test_flydsl_flux_within_aiter_band(causal):
     """Public op on sbhd storage at the Flux shape (non-causal: the raw-Q path): FlyDSL vs aiter on the same
@@ -128,7 +175,8 @@ def test_flydsl_flux_within_aiter_band(causal):
     a32 kernel (fp32 dQ atomics, one bf16 rounding), FlyDSL's a16 adds bf16 partials by packed-bf16
     atomics. Measured: dq 3.415e-3 vs 2.375e-3 (1.44x) non-causal, which a CPU model matches
     to 0.3% once the un-permute's x sm rounding is counted; with that rounding gone (ds_sm)
-    the model gives 1.26x."""
+    the model gives 1.26x. dV / dK also match aiter's on peaky softmax inputs only when P / dS are rounded
+    unscaled and the LSE is the fp32 row sum (see test_flydsl_peaky_inputs_within_aiter_band)."""
     B, S, H, D = 32, 512, 24, 128
     g = torch.Generator(device="cuda").manual_seed(3)
     q, k, v, do = (
