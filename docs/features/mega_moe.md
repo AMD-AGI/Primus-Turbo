@@ -136,6 +136,25 @@ overlap efficiency is max(T_comm, T_gemm) / T_measured.
 - Reproduce: `python benchmark/ops/training/bench_mega_moe.py --mode dispatch_grouped_gemm --models DeepSeek-V3 --num-processes 8`,
   and the same with `--mode grouped_gemm_combine`.
 
+### MI355X: the combine under skewed routing
+
+With a few hot experts, a rank's combine rows sit in a few large segments. The BF16 combine spreads
+their push over its workgroups and over the links to the source ranks
+([design § 4](../design/mega_moe.md#4-spreading-the-combine-push-over-its-cus-bf16-gfx950)).
+
+8 × MI355X (EP8), DeepSeek-V3 expert shape as above, 8192 tokens per rank, BF16; `rocm/primus:v26.9`
+(PyTorch 2.16.0a0+rocm10.2, FlyDSL 0.3.4.1). `grouped_gemm_combine` fused time, max over ranks, mean of
+30 iterations, median of 3 interleaved rounds; Primus-Turbo `b7898205` with this scheduling, against
+the same commit with the static split it replaced (two parts per segment, handed to the combine
+workgroups in turn).
+
+| Routing | Forward (ms) | Dgrad (ms) | Static split, forward / dgrad (ms) |
+|---|---|---|---|
+| random (load-balanced) | 2.31 | 3.66 | 2.26 / 3.68 |
+| Zipf: expert popularity ~ 1 / order^0.9 | 3.57 | 5.33 | 4.11 / 6.34 |
+
+- Reproduce: `python benchmark/ops/training/bench_mega_moe.py --mode grouped_gemm_combine --models DeepSeek-V3 --num-processes 8 --routing zipf`.
+
 ### MI455X: one MoE layer against the all-to-all path
 
 4 × MI455X (EP4). Hidden 7168, intermediate 2048, 32 experts per rank, top-8, BF16. The baseline

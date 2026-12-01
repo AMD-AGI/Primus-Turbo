@@ -47,6 +47,8 @@ python benchmark/ops/training/bench_mega_moe.py --mode dispatch_grouped_gemm --m
 python benchmark/ops/training/bench_mega_moe.py --mode grouped_gemm_combine --models DeepSeek-V3 --num-processes 8
 ```
 
+`--routing zipf` replaces the load-balanced routing with a skewed one (a few hot experts, popularity ~ 1 / order^0.9), for the combine under skewed routing ([MegaMoE § Performance](../docs/features/mega_moe.md#mi355x-the-combine-under-skewed-routing)).
+
 ### 2. gfx1250 (MI455X)
 
 Times the six GEMM stages of one forward + backward step, then the whole step through `fused_mega_moe`.

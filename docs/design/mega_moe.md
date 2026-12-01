@@ -23,6 +23,9 @@ MXFP8, and on MI455X (`gfx1250`) in BF16 and MXFP8 with its own kernels (see
 - **Activation recompute (BF16)** — forward saves only the original `x`; backward re-dispatches it.
 - **Buffers sized to the routing** — one host sync per layer reads back how many rows were
   dispatched to this rank, and every per-layer buffer is sized to them (not CUDA Graph capturable).
+- **Combine push balanced over CUs and links** — the BF16 gfx950 combine workgroups take chunks of
+  fold rows from a counter, interleaved over the source ranks, so skewed routing does not leave the
+  push to a few workgroups or one XGMI link.
 - **Python API** — the autograd op `fused_mega_moe`, and the staged pair `fused_mega_moe_stage1` /
   `fused_mega_moe_stage2` (MXFP8: `fused_mega_moe_fp8_stage1` / `_stage2`), split at the FC1
   output so each owns one weight; all take external routing (`topk_idx` / `topk_weights`).
@@ -74,6 +77,31 @@ actually received. Only the symmetric receive pool and combine buffer, shared by
 sized ahead of time: the pool holds the worst-case routing, and every row-indexed tensor is
 addressed in 64-bit, so a rank can receive all of it however far past 2 / 4 GiB that takes its
 tensors. The MXFP8 op is not CUDA-graph capturable in any case.
+
+### 4. Spreading the combine push over its CUs (BF16, gfx950)
+
+`grouped_gemm_combine` gives the push to a fixed set of combine workgroups (64 when the L2 GEMM's K
+is at most 2048, else 32) next to the GEMM ones. On a destination rank, the rows to push back are
+grouped in segments, one per (local expert, source rank): a token's outputs from the experts it
+routed to on this rank are summed into one fold row, kept in the segment of its highest local
+expert. With real routing (8-group top-4 for DeepSeek-V3) a token often hits several experts on a
+rank, so a few segments hold most of the fold rows; a hot expert does the same.
+
+The combine workgroups therefore take their work from a counter instead of a fixed share:
+
+- A work item is a chunk of a segment's fold rows: a sixteenth of the segment, clamped to 32 to 128
+  rows (32 = 4 rows for each of the 8 waves; the cap keeps the last chunk short), so up to 16 chunks
+  for a segment of up to 2048 rows and 128-row chunks beyond.
+- Items are numbered expert by expert, and within an expert as (chunk, source rank), so
+  consecutive items push to different ranks: MI355X has one XGMI link per peer, and items in pool
+  order would put all the workgroups on one segment, and so one link, at a time. A number past
+  its segment's chunks is skipped.
+- Before pushing an item, a workgroup still waits for every GEMM tile up to the item's last row.
+- The combine's epoch bump kernel rearms the counter before every launch.
+
+Each fold row is still summed by one wave in a fixed order, so the outputs are bitwise those of a
+static split. gfx1250 takes 16-row chunks in pool order from a counter the same way
+(`gemm_combine_kernel.py`).
 
 ## Pipeline
 
