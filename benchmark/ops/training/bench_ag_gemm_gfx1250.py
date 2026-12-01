@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import statistics
+import sys
 
 import torch
 import torch.distributed as dist
@@ -140,7 +141,11 @@ def main():
                 if args.json:
                     print("JSON " + json.dumps(dict(layer=layer, seq=seq, n=n, M=M, N=N, K=K, **t)))
             torch.cuda.empty_cache()
-    dist.destroy_process_group()
+    dist.barrier()
+    torch.cuda.synchronize()
+    sys.stdout.flush()
+    # destroy_process_group can segfault in this image's RCCL; skip the teardown
+    os._exit(0)
 
 
 COLS = ("gemm", "ag", "sum", "serial", "fused", "speedup")

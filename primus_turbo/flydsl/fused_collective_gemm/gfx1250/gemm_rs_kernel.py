@@ -22,7 +22,9 @@ bf16 partials summed in fp32):
     ``gemm_rs_sdma``  ``chunks`` launches compute the peers' rows chunk by chunk (row chunk ``c`` of
                       every peer) into a staging buffer; after each, the copy engines move every
                       peer's chunk into that peer's bank (``sdma.py``) and raise its flag
-                      ``(src, chunk)``. A last launch computes the own rows. No compute unit copies.
+                      ``(src, chunk)``. A last launch computes the own rows; an own tile waits for
+                      its flags only after its main loop, which runs while the last chunk's copies
+                      are still landing. No compute unit copies.
     ``gemm_rs_cu``    one launch, the peers' m-blocks interleaved, then the own ones; a peer tile
                       stores its result straight into the peer's bank over XGMI and raises the
                       flag ``(src, tile)`` its own tile waits for.
@@ -105,8 +107,10 @@ def _tile(
     c_cache_modifier: int = 0,
     adds=(),
     add_rows=None,
+    add_wait=None,
 ):
-    """``tile_m x tile_n`` block ``(a_row, blk_n)`` of ``a @ b.T`` (plus ``adds``, see ``nt_gemm_tile``) to ``c_addr``."""
+    """``tile_m x tile_n`` block ``(a_row, blk_n)`` of ``a @ b.T`` (plus ``adds``, read after ``add_wait``,
+    see ``nt_gemm_tile``) to ``c_addr``."""
     nt_gemm_tile(
         arena_base,
         gA_base=fx.recast_iter(fx.Int8, arg_a),
@@ -137,6 +141,7 @@ def _tile(
         c_add_addrs=adds,
         c_add_rows=add_rows,
         c_add_cache_modifier=CPOL_SYSTEM,
+        c_add_wait=add_wait,
     )
 
 
@@ -252,17 +257,20 @@ def _launch_rs_sdma_own(
         arena.allocate(arena_bytes)
         mb, nb = _tile_mn(fx.Int32(fx.block_idx.x), mb_local, n_blocks, group_m)
         tid = fx.Int32(fx.thread_idx.x)
-        if tid < fx.Int32(NUM_RANKS - 1):
-            src = (fx.Int32(RANK + 1) + tid) % fx.Int32(NUM_RANKS)
-            spin_until_flag_reaches(
-                i64_flags,
-                src * fx.Int32(CHUNKS) + mb // fx.Int32(mb_chunk),
-                i64_epoch,
-                "sys",
-                RANK,
-                "gemm_rs_sdma",
-            )
-        fx.gpu.barrier()
+
+        def wait_parts():
+            if tid < fx.Int32(NUM_RANKS - 1):
+                src = (fx.Int32(RANK + 1) + tid) % fx.Int32(NUM_RANKS)
+                spin_until_flag_reaches(
+                    i64_flags,
+                    src * fx.Int32(CHUNKS) + mb // fx.Int32(mb_chunk),
+                    i64_epoch,
+                    "sys",
+                    RANK,
+                    "gemm_rs_sdma",
+                )
+            fx.gpu.barrier()
+
         row = mb * fx.Int32(tile_m)
         blk_n = nb * fx.Int32(tile_n)
         _tile(
@@ -286,6 +294,7 @@ def _launch_rs_sdma_own(
             lds_cosched,
             adds=[_part_addr(i64_bank, fx.Int32(src * M) + row, blk_n, N) for src in srcs],
             add_rows=fx.Int32(tile_m),
+            add_wait=wait_parts,
         )
 
     gemm_rs_sdma_own(arg_out, arg_a, arg_b, i64_bank, i64_flags, i64_epoch).launch(
@@ -352,6 +361,8 @@ def _launch_rs_cu(
         if const_expr(COMM):
             heap = rocdl.readfirstlane(T.i64, ld(i64_heaps, dst, dtype=fx.T.i64))
             peer_c = _part_addr(heap + i64_bank_off, fx.Int32(RANK * M) + row, blk_n, N)
+            # before the main loop: waiting before the adds, as the SDMA own launch does, is slower
+            # here, where own tiles share the launch with peer tiles still storing
             if (tid < fx.Int32(peers)) & own:
                 src = (fx.Int32(RANK + 1) + tid) % fx.Int32(NUM_RANKS)
                 spin_until_flag_reaches(

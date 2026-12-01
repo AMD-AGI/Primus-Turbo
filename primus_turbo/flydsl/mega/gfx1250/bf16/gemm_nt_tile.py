@@ -177,6 +177,7 @@ def nt_gemm_tile(
     c_add_addrs=(),
     c_add_rows=None,
     c_add_cache_modifier: int = 0,
+    c_add_wait=None,
 ):
     """One ``tile_m x tile_n`` block; must be called by all ``m_warp * n_warp`` waves.
 
@@ -201,7 +202,9 @@ def nt_gemm_tile(
     ``c_add_addrs`` (i64 byte addresses, each laid out like ``c_addr`` with row stride ``ldc``) are
     added to the tile before its store: the tile's bf16 result plus each source's bf16, summed in
     fp32. Their first ``c_add_rows`` rows are read (0: nothing, the add is a no-op), with cache policy
-    ``c_add_cache_modifier``.
+    ``c_add_cache_modifier``. ``c_add_wait`` (called by every wave, no TDM traffic in flight) runs
+    after the main loop and before the first add read, and must end with a workgroup barrier: the
+    tile's sources may still be arriving during its main loop.
     """
     KB = tile_k * EB
     KSB = WMMA_K * EB
@@ -527,6 +530,8 @@ def nt_gemm_tile(
             h = accs[wm * wmma_n_rep + wn].to(fx.BFloat16)
             fx.ptr_store(h.bitcast(fx.Int8), base_ptr + (row_rel * tile_n + col_rel) * EB)
     _workgroup_barrier()
+    if const_expr(c_add_wait is not None):
+        c_add_wait()
     chunks_per_row = tile_n * EB // 16
     c_res = create_buffer_resource_from_addr(c_addr, num_records_bytes=m_ext * fx.Int32(ldc * EB))
     dropped = m_ext * fx.Int32(ldc // 2)  # first word past num_records: the store is dropped
