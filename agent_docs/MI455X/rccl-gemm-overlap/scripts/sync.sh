@@ -11,7 +11,7 @@ msg=${1:-"bench(training): sync RCCL + GEMM overlap results on MI455X"}
 cd "$repo"
 [[ $(git rev-parse --abbrev-ref HEAD) == "$branch" ]] || { echo "sync: not on $branch" >&2; exit 1; }
 mkdir -p "$dst/data" "$dst/scripts"
-cp "$runs/ovrun.sh" "$runs/inner.sh" "$runs/sync.sh" "$runs/prof_summary.py" "$dst/scripts/"
+cp "$runs/ovrun.sh" "$runs/inner.sh" "$runs/sync.sh" "$runs/prof_summary.py" "$runs/make_report.py" "$dst/scripts/"
 for run in "$runs"/*/; do
     run=$(basename "$run")
     [[ -f "$runs/$run/steps.txt" ]] || continue
