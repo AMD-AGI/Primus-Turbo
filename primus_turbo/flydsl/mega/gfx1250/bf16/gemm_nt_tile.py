@@ -48,6 +48,7 @@ gathered A's prologue loads sit behind a uniform ``live`` branch, the one branch
 from __future__ import annotations
 
 import functools
+import math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -178,6 +179,7 @@ def nt_gemm_tile(
     c_add_rows=None,
     c_add_cache_modifier: int = 0,
     c_add_wait=None,
+    c_add_batch: int = 8,
 ):
     """One ``tile_m x tile_n`` block; must be called by all ``m_warp * n_warp`` waves.
 
@@ -204,7 +206,8 @@ def nt_gemm_tile(
     fp32. Their first ``c_add_rows`` rows are read (0: nothing, the add is a no-op), with cache policy
     ``c_add_cache_modifier``. ``c_add_wait`` (called by every wave, no TDM traffic in flight) runs
     after the main loop and before the first add read, and must end with a workgroup barrier: the
-    tile's sources may still be arriving during its main loop.
+    tile's sources may still be arriving during its main loop. The add reads of ``c_add_batch``
+    consecutive store chunks are issued together, ahead of their adds and stores.
     """
     KB = tile_k * EB
     KSB = WMMA_K * EB
@@ -540,20 +543,33 @@ def nt_gemm_tile(
         create_buffer_resource_from_addr(addr, num_records_bytes=c_add_rows * fx.Int32(ldc * EB))
         for addr in c_add_addrs
     ]
-    for i in range_constexpr(tile_m * chunks_per_row // block):
-        chunk = tid + fx.Int32(i * block)
-        row = chunk // fx.Int32(chunks_per_row)
-        c16 = chunk % fx.Int32(chunks_per_row)
-        v = lds_load_b128(lds_c, row * fx.Int32(tile_n * EB) + c16 * fx.Int32(16))
-        word = row * fx.Int32(ldc // 2) + c16 * fx.Int32(4)
-        word = (c16 * fx.Int32(8) < n_ext).select(word, dropped)
-        if const_expr(add_res):
-            acc = Vec(v).bitcast(fx.BFloat16).to(fx.Float32)
-            for res in add_res:
-                part = buffer_load(res, word, vec_width=4, dtype=T.i32, cache_modifier=c_add_cache_modifier)
-                acc = acc + Vec(part).bitcast(fx.BFloat16).to(fx.Float32)
-            v = _raw(acc.to(fx.BFloat16).bitcast(fx.Int32))
-        buffer_store(v, c_res, word, cache_modifier=c_cache_modifier)
+    n_chunks = tile_m * chunks_per_row // block
+    batch = math.gcd(n_chunks, c_add_batch) if add_res else 1
+    for g in range_constexpr(n_chunks // batch):
+        rows, c16s, words, parts = [], [], [], []
+        for j in range_constexpr(batch):
+            chunk = tid + fx.Int32((g * batch + j) * block)
+            row = chunk // fx.Int32(chunks_per_row)
+            c16 = chunk % fx.Int32(chunks_per_row)
+            word = row * fx.Int32(ldc // 2) + c16 * fx.Int32(4)
+            word = (c16 * fx.Int32(8) < n_ext).select(word, dropped)
+            rows.append(row)
+            c16s.append(c16)
+            words.append(word)
+            parts.append(
+                [
+                    buffer_load(res, word, vec_width=4, dtype=T.i32, cache_modifier=c_add_cache_modifier)
+                    for res in add_res
+                ]
+            )
+        for j in range_constexpr(batch):
+            v = lds_load_b128(lds_c, rows[j] * fx.Int32(tile_n * EB) + c16s[j] * fx.Int32(16))
+            if const_expr(add_res):
+                acc = Vec(v).bitcast(fx.BFloat16).to(fx.Float32)
+                for part in parts[j]:
+                    acc = acc + Vec(part).bitcast(fx.BFloat16).to(fx.Float32)
+                v = _raw(acc.to(fx.BFloat16).bitcast(fx.Int32))
+            buffer_store(v, c_res, words[j], cache_modifier=c_cache_modifier)
 
 
 # ── standalone launcher: one tile per (pool block, N block) ──────────────────

@@ -59,3 +59,10 @@
   +2.5% geomean, -10% on 70b o_proj 16k. Per-tile `s_memrealtime` stamps (start, main-loop end, after
   wait, end) written to a debug buffer found this in one run; a GEMM-only launch next to independent
   copies was only ~3% slower, so copy contention was not the cause.
+- (2026-12-01) A fully unrolled epilogue that loads, adds and stores one 16 B chunk per iteration
+  (32 per thread for a 256x256 tile) runs as a chain of load latencies: the buffer store in between
+  keeps LLVM from hoisting the next chunk's loads. Issuing the loads of 8 chunks first, then their
+  adds and stores, took the 3-partial add epilogue from 19 to 9 µs per tile (GEMM + RS +3.9%
+  geomean; batch 4 ~ 8 > 16). Copy side, RS over SDMA (distinct source per peer): ~1.19 TB/s egress
+  max whatever the batch layout; ~12 µs fixed per data batch plus ~10 µs per flag batch.
+  hipStreamWriteValue64 flags, flags folded into the next batch, or a separate flag stream are slower.
