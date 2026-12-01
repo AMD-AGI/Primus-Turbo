@@ -19,12 +19,14 @@ partial products' rows ``r * M ..``. A rank computes the peers' rows first and i
 own tile adds the peers' partials of the same tile, received into its bank, before its store (the
 bf16 partials summed in fp32):
 
-    ``gemm_rs_sdma``  ``chunks`` launches compute the peers' rows chunk by chunk (row chunk ``c`` of
-                      every peer) into a staging buffer; after each, the copy engines move every
-                      peer's chunk into that peer's bank (``sdma.py``) and raise its flag
-                      ``(src, chunk)``. A last launch computes the own rows; an own tile waits for
-                      its flags only after its main loop, which runs while the last chunk's copies
-                      are still landing. No compute unit copies.
+    ``gemm_rs_sdma``  one launch computes the peers' rows chunk by chunk (row chunk ``c`` of every
+                      peer) into a staging buffer, then the own rows. A finished peer tile bumps its
+                      chunk's counter; the copy stream, waiting on the counters in the command
+                      processor, moves each completed chunk into the peers' banks with the copy
+                      engines (``sdma.py``) while the launch goes on, and raises the flag
+                      ``(src, chunk)``. An own tile waits for its flags only after its main loop,
+                      which runs while the last chunks' copies are still landing. No compute unit
+                      copies.
     ``gemm_rs_cu``    one launch, the peers' m-blocks interleaved, then the own ones; a peer tile
                       stores its result straight into the peer's bank over XGMI and raises the
                       flag ``(src, tile)`` its own tile waits for.
@@ -41,9 +43,12 @@ from primus_turbo.flydsl.fused_collective_gemm.gfx1250 import ag_gemm_kernel as 
 from primus_turbo.flydsl.fused_collective_gemm.gfx1250.ag_gemm_kernel import (
     _addr,
     _check_arena,
-    _compiled,
+    _launch,
 )
-from primus_turbo.flydsl.fused_collective_gemm.gfx1250.sdma import get_sdma_pusher
+from primus_turbo.flydsl.fused_collective_gemm.gfx1250.sdma import (
+    NUM_COUNTERS,
+    get_sdma_pusher,
+)
 from primus_turbo.flydsl.fused_collective_gemm.workspace import (
     FLAG_BYTES,
     FLAG_REGION_BYTES,
@@ -65,6 +70,7 @@ from primus_turbo.flydsl.mega.gfx1250.ep_intranode import spin_until_flag_reache
 from primus_turbo.flydsl.mega.gfx1250.prims import (
     CPOL_SYSTEM,
     CPOL_SYSTEM_STREAM,
+    atomic_add,
     ld,
     st,
     wait_mem_all,
@@ -150,77 +156,15 @@ def _part_addr(base, row, blk_n, N: int):
 
 
 @flyc.jit
-def _launch_rs_sdma_peers(
-    arg_stage: fx.Pointer,
-    arg_a: fx.Pointer,
-    arg_b: fx.Pointer,
-    stream: fx.Stream,
-    i32_chunk: fx.Int32,
-    M: Constexpr[int],
-    N: Constexpr[int],
-    K: Constexpr[int],
-    NUM_RANKS: Constexpr[int],
-    RANK: Constexpr[int],
-    CHUNKS: Constexpr[int],
-    tile_m: Constexpr[int],
-    tile_n: Constexpr[int],
-    tile_k: Constexpr[int],
-    m_warp: Constexpr[int],
-    n_warp: Constexpr[int],
-    group_m: Constexpr[int],
-    issue_first: Constexpr[int],
-    lds_cosched: Constexpr[int],
-):
-    block = m_warp * n_warp * WAVE
-    arena_bytes = _check_arena(tile_m, tile_n, tile_k)
-    mb_chunk = M // tile_m // CHUNKS
-    n_blocks = (N + tile_n - 1) // tile_n
-    peers = NUM_RANKS - 1
-
-    @flyc.kernel(name="gemm_rs_sdma_peers_gfx1250", known_block_size=[block, 1, 1])
-    def gemm_rs_sdma_peers(arg_stage: fx.Pointer, arg_a: fx.Pointer, arg_b: fx.Pointer, i32_chunk: fx.Int32):
-        arena = fx.SharedAllocator(static=False)
-        arena.allocate(arena_bytes)
-        lm, nb = _tile_mn(fx.Int32(fx.block_idx.x), peers * mb_chunk, n_blocks, group_m)
-        # staging slot s holds peer rank + 1 + s's M rows
-        s = lm // fx.Int32(mb_chunk)
-        row = i32_chunk * fx.Int32(mb_chunk * tile_m) + (lm % fx.Int32(mb_chunk)) * fx.Int32(tile_m)
-        dst = (fx.Int32(RANK + 1) + s) % fx.Int32(NUM_RANKS)
-        blk_n = nb * fx.Int32(tile_n)
-        _tile(
-            arena.base_ptr,
-            fx.Int32(fx.block_idx.x) >= fx.Int32(0),
-            arg_a,
-            arg_b,
-            dst * fx.Int32(M) + row,
-            blk_n,
-            _part_addr(_addr(arg_stage), s * fx.Int32(M) + row, blk_n, N),
-            M,
-            N,
-            K,
-            NUM_RANKS,
-            tile_m,
-            tile_n,
-            tile_k,
-            m_warp,
-            n_warp,
-            issue_first,
-            lds_cosched,
-        )
-
-    gemm_rs_sdma_peers(arg_stage, arg_a, arg_b, i32_chunk).launch(
-        grid=(peers * mb_chunk * n_blocks, 1, 1), block=(block, 1, 1), stream=stream
-    )
-
-
-@flyc.jit
-def _launch_rs_sdma_own(
+def _launch_rs_sdma(
     arg_out: fx.Pointer,
+    arg_stage: fx.Pointer,
     arg_a: fx.Pointer,
     arg_b: fx.Pointer,
     stream: fx.Stream,
     i64_bank: fx.Int64,
     i64_flags: fx.Int64,
+    i64_counters: fx.Int64,
     i64_epoch: fx.Int64,
     M: Constexpr[int],
     N: Constexpr[int],
@@ -228,6 +172,7 @@ def _launch_rs_sdma_own(
     NUM_RANKS: Constexpr[int],
     RANK: Constexpr[int],
     CHUNKS: Constexpr[int],
+    COMM: Constexpr[int],
     tile_m: Constexpr[int],
     tile_n: Constexpr[int],
     tile_k: Constexpr[int],
@@ -242,45 +187,60 @@ def _launch_rs_sdma_own(
     mb_local = M // tile_m
     mb_chunk = mb_local // CHUNKS
     n_blocks = (N + tile_n - 1) // tile_n
-    srcs = [(RANK + 1 + i) % NUM_RANKS for i in range(NUM_RANKS - 1)]
+    peers = NUM_RANKS - 1
+    srcs = [(RANK + 1 + i) % NUM_RANKS for i in range(peers)]
 
-    @flyc.kernel(name="gemm_rs_sdma_own_gfx1250", known_block_size=[block, 1, 1])
-    def gemm_rs_sdma_own(
+    @flyc.kernel(name="gemm_rs_sdma_gfx1250", known_block_size=[block, 1, 1])
+    def gemm_rs_sdma(
         arg_out: fx.Pointer,
+        arg_stage: fx.Pointer,
         arg_a: fx.Pointer,
         arg_b: fx.Pointer,
         i64_bank: fx.Int64,
         i64_flags: fx.Int64,
+        i64_counters: fx.Int64,
         i64_epoch: fx.Int64,
     ):
         arena = fx.SharedAllocator(static=False)
         arena.allocate(arena_bytes)
-        mb, nb = _tile_mn(fx.Int32(fx.block_idx.x), mb_local, n_blocks, group_m)
+        # tiles: chunk c of peer rank + 1, rank + 2, ... for c = 0, 1, ..., then the own m-blocks, with
+        # GROUP_M super-tiles inside each chunk so a chunk's tiles finish before the next chunk's
+        pid = fx.Int32(fx.block_idx.x)
+        peer_tiles = fx.Int32(peers * mb_local * n_blocks)
+        own = pid >= peer_tiles
+        peer = pid < peer_tiles
+        seg_tiles = fx.Int32(peers * mb_chunk * n_blocks)
+        lp, nbp = _tile_mn(pid % seg_tiles, peers * mb_chunk, n_blocks, group_m)
+        lo, nbo = _tile_mn(pid - peer_tiles, mb_local, n_blocks, group_m)
+        nb = own.select(nbo, nbp)
+        s = lp // fx.Int32(mb_chunk)  # staging slot s holds peer rank + 1 + s's M rows
+        chunk = own.select(lo // fx.Int32(mb_chunk), pid // seg_tiles)
+        mb = own.select(lo, chunk * fx.Int32(mb_chunk) + lp % fx.Int32(mb_chunk))
+        dst = own.select(fx.Int32(RANK), (fx.Int32(RANK + 1) + s) % fx.Int32(NUM_RANKS))
+        row = mb * fx.Int32(tile_m)
+        blk_n = nb * fx.Int32(tile_n)
         tid = fx.Int32(fx.thread_idx.x)
 
         def wait_parts():
-            if tid < fx.Int32(NUM_RANKS - 1):
-                src = (fx.Int32(RANK + 1) + tid) % fx.Int32(NUM_RANKS)
-                spin_until_flag_reaches(
-                    i64_flags,
-                    src * fx.Int32(CHUNKS) + mb // fx.Int32(mb_chunk),
-                    i64_epoch,
-                    "sys",
-                    RANK,
-                    "gemm_rs_sdma",
-                )
-            fx.gpu.barrier()
+            if const_expr(COMM):
+                if (tid < fx.Int32(peers)) & own:
+                    src = (fx.Int32(RANK + 1) + tid) % fx.Int32(NUM_RANKS)
+                    spin_until_flag_reaches(
+                        i64_flags, src * fx.Int32(CHUNKS) + chunk, i64_epoch, "sys", RANK, "gemm_rs_sdma"
+                    )
+                fx.gpu.barrier()
 
-        row = mb * fx.Int32(tile_m)
-        blk_n = nb * fx.Int32(tile_n)
         _tile(
             arena.base_ptr,
             fx.Int32(fx.block_idx.x) >= fx.Int32(0),
             arg_a,
             arg_b,
-            fx.Int32(RANK * M) + row,
+            dst * fx.Int32(M) + row,
             blk_n,
-            _part_addr(_addr(arg_out), row, blk_n, N),
+            own.select(
+                _part_addr(_addr(arg_out), row, blk_n, N),
+                _part_addr(_addr(arg_stage), s * fx.Int32(M) + row, blk_n, N),
+            ),
             M,
             N,
             K,
@@ -292,13 +252,19 @@ def _launch_rs_sdma_own(
             n_warp,
             issue_first,
             lds_cosched,
+            c_cache_modifier=CPOL_SYSTEM_STREAM,
             adds=[_part_addr(i64_bank, fx.Int32(src * M) + row, blk_n, N) for src in srcs],
-            add_rows=fx.Int32(tile_m),
+            add_rows=own.select(fx.Int32(tile_m), fx.Int32(0)),
             add_wait=wait_parts,
         )
+        # the stores are system scope; once retired in every wave the copy engines may read the tile
+        wait_mem_all()
+        fx.gpu.barrier()
+        if (tid == fx.Int32(0)) & peer:
+            atomic_add(i64_counters, chunk, fx.Int64(1), scope="sys")
 
-    gemm_rs_sdma_own(arg_out, arg_a, arg_b, i64_bank, i64_flags, i64_epoch).launch(
-        grid=(mb_local * n_blocks, 1, 1), block=(block, 1, 1), stream=stream
+    gemm_rs_sdma(arg_out, arg_stage, arg_a, arg_b, i64_bank, i64_flags, i64_counters, i64_epoch).launch(
+        grid=(NUM_RANKS * mb_local * n_blocks, 1, 1), block=(block, 1, 1), stream=stream
     )
 
 
@@ -416,7 +382,7 @@ def _launch_rs_cu(
     )
 
 
-for _launcher in (_launch_rs_sdma_peers, _launch_rs_sdma_own, _launch_rs_cu):
+for _launcher in (_launch_rs_sdma, _launch_rs_cu):
     _launcher.compile_hints["llvm_options"] = {"amdgpu-expert-scheduling-mode": True}
 
 
@@ -473,31 +439,49 @@ def gemm_rs_sdma(
     parts: str = "all",
 ) -> torch.Tensor:
     """``reduce_scatter(a @ b.T)`` over ``group``: ``a`` ``[R * M, K]``, ``b`` ``[N, K]``, the result this
-    rank's ``[M, N]`` rows of the sum. ``chunks`` launches and copies per peer; ``M`` must be a multiple
-    of ``chunks * tile_m``. ``tile_k`` 0 is 128 when it divides K, else 64.
+    rank's ``[M, N]`` rows of the sum. One launch; ``chunks`` copies per peer, each started by the
+    copy stream as soon as the launch has finished that row chunk of every peer; ``M`` must be a
+    multiple of ``chunks * tile_m``. ``tile_k`` 0 is 128 when it divides K, else 64.
 
-    ``parts`` splits the op for benchmarks: ``"gemm"`` runs the launches alone with no waiting (the
+    ``parts`` splits the op for benchmarks: ``"gemm"`` runs the launch alone with no waiting (the
     received partials are whatever the bank holds), ``"comm"`` only the copies; either leaves ``out``
     wrong."""
     assert parts in ("all", "gemm", "comm")
     M, N, K, tile_k, out = _check_args(a, b, out, group, tile_m, tile_k)
     R, rank = group.size(), group.rank()
     assert M % (chunks * tile_m) == 0, f"M={M} must be a multiple of chunks * tile_m = {chunks * tile_m}"
-    assert R * chunks <= FLAGS_PER_REGION
+    assert R * chunks <= FLAGS_PER_REGION and chunks <= NUM_COUNTERS
 
     pusher = get_sdma_pusher(group, gemm_rs_bank_bytes(M, N, R))
     epoch = pusher.begin() if parts != "gemm" else pusher.epoch
     tiles = _tile_constexprs(tile_m, tile_n, tile_k, m_warp, n_warp, group_m, issue_first, lds_cosched)
     stage = torch.empty((R - 1) * M, N, dtype=a.dtype, device=a.device)
-    stream = torch.cuda.current_stream()
-    chunk_rows = M // chunks
-    peers_args = (_as_ptr(stage), _as_ptr(a), _as_ptr(b), stream, 0, M, N, K, R, rank, chunks) + tiles
-    peers_fn = _compiled(_launch_rs_sdma_peers, peers_args, 6 + len(tiles))
-    for c in range(chunks):
-        if parts != "comm":
-            peers_fn(*peers_args[:4], c, *peers_args[5:])
-        if parts != "gemm":
-            pusher.after_current()
+    if parts != "comm":
+        args = (
+            _as_ptr(out),
+            _as_ptr(stage),
+            _as_ptr(a),
+            _as_ptr(b),
+            torch.cuda.current_stream(),
+            pusher.bank_addr(rank, epoch),
+            pusher.flag_addr(rank, RS_FLAG_REGION),
+            pusher.counters.data_ptr(),
+            epoch,
+            M,
+            N,
+            K,
+            R,
+            rank,
+            chunks,
+            int(parts == "all"),
+        ) + tiles
+        _launch(_launch_rs_sdma, args, 7 + len(tiles))
+        pusher.add_counts([(R - 1) * (M // tile_m // chunks) * ((N + tile_n - 1) // tile_n)] * chunks)
+    if parts != "gemm":
+        chunk_rows = M // chunks
+        for c in range(chunks):
+            if parts == "all":
+                pusher.after_counter(c)
             off = (rank * M + c * chunk_rows) * N * EB
             pusher.push(
                 [pusher.bank_addr(p, epoch) + off for p in pusher.peers],
@@ -505,24 +489,6 @@ def gemm_rs_sdma(
                 chunk_rows * N * EB,
                 [pusher.flag_addr(p, RS_FLAG_REGION) + (rank * chunks + c) * 8 for p in pusher.peers],
             )
-    if parts != "comm":
-        own_args = (
-            _as_ptr(out),
-            _as_ptr(a),
-            _as_ptr(b),
-            stream,
-            pusher.bank_addr(rank, epoch),
-            pusher.flag_addr(rank, RS_FLAG_REGION),
-            epoch if parts == "all" else 0,
-            M,
-            N,
-            K,
-            R,
-            rank,
-            chunks,
-        ) + tiles
-        _compiled(_launch_rs_sdma_own, own_args, 6 + len(tiles))(*own_args)
-    if parts != "gemm":
         pusher.join()
     return out
 
@@ -580,5 +546,5 @@ def gemm_rs_cu(
         rank,
         int(parts == "all"),
     ) + tiles
-    _compiled(_launch_rs_cu, args, 6 + len(tiles))(*args)
+    _launch(_launch_rs_cu, args, 6 + len(tiles))
     return out

@@ -27,7 +27,10 @@ The epoch is a host counter (one per workspace, so every call on the workspace m
 as ``workspace.py`` requires); a flag copy reads the value from a device ring of consecutive epochs.
 A call's copies start after everything queued before it on the current stream and the current stream
 waits for them at the end of the call (``SdmaPusher.join``): the caller may reuse its input afterwards.
-Host-side epochs make these ops unsafe to capture in a CUDA graph.
+A kernel of the call can release copies while it runs: it bumps a device counter, and the copy
+stream waits for the counter's expected total with ``hipStreamWaitValue64`` (``after_counter``),
+which the command processor resolves within ~1 us, with every CU busy. Host-side epochs and counter
+totals make these ops unsafe to capture in a CUDA graph.
 """
 
 import ctypes
@@ -45,6 +48,8 @@ from primus_turbo.pytorch.core.pyhip_runtime_wrapper import get_hip_runtime_lib
 
 EPOCH_RING = 4096
 WORKSPACE_NAME = "gfx1250_sdma"
+NUM_COUNTERS = 64
+_STREAM_WAIT_VALUE_GTE = 0
 
 
 class _MemLocation(ctypes.Structure):
@@ -82,6 +87,9 @@ def _memcpy_batch_async():
         ctypes.POINTER(sz),
         p,
     ]
+    wait = lib.lib.hipStreamWaitValue64
+    wait.restype = ctypes.c_int
+    wait.argtypes = [p, p, ctypes.c_uint64, ctypes.c_uint, ctypes.c_uint64]
     return lib, fn
 
 
@@ -97,6 +105,10 @@ class SdmaPusher:
         self.start = torch.cuda.Event()
         self.done = torch.cuda.Event()
         self.lib, self._batch_fn = _memcpy_batch_async()
+        # tile counters a kernel bumps and the copy stream waits on, with the host's running total of
+        # every increment queued so far (they only grow, so no call resets them)
+        self.counters = torch.zeros(NUM_COUNTERS, dtype=torch.int64, device="cuda")
+        self.counts = [0] * NUM_COUNTERS
         self._attrs = _MemcpyAttributes(
             _SRC_ACCESS_ORDER_STREAM,
             _MemLocation(_MEM_LOCATION_DEVICE, torch.cuda.current_device()),
@@ -143,11 +155,25 @@ class SdmaPusher:
         self._batch(dsts, src if isinstance(src, list) else [src] * len(dsts), nbytes)
         self._batch(flags, [self.epochs.data_ptr() + (self.epoch % EPOCH_RING) * 8] * len(flags), 8)
 
-    def after_current(self) -> None:
-        """Order the copies queued from now on after the work queued so far on the current stream."""
-        event = torch.cuda.Event()
-        event.record()
-        self.stream.wait_event(event)
+    def add_counts(self, increments: list[int]) -> None:
+        """Record that the kernel just queued bumps counter ``i`` by ``increments[i]``."""
+        for i, n in enumerate(increments):
+            self.counts[i] += n
+
+    def after_counter(self, i: int) -> None:
+        """Order the copies queued from now on after counter ``i`` reaches the total queued so far.
+
+        The copy engines start while the kernel bumping it still runs (the stream waits in the
+        command processor, on no compute unit). The kernel must make what the copies read visible
+        at system scope before each bump."""
+        rc = self.lib.lib.hipStreamWaitValue64(
+            ctypes.c_void_p(self.stream.cuda_stream),
+            ctypes.c_void_p(self.counters.data_ptr() + i * 8),
+            self.counts[i],
+            _STREAM_WAIT_VALUE_GTE,
+            0xFFFFFFFFFFFFFFFF,
+        )
+        self.lib.HIP_CHECK(rc)
 
     def join(self) -> None:
         """The current stream waits for every copy of the call."""

@@ -37,3 +37,18 @@
   peers (3 stores in flight per wave) gives the same per-CU egress as one store per load. Fewer
   pushing workgroups per byte is not reachable this way; balance units over ~48 workgroups instead
   (AG+GEMM 4 ranks: split=4, num_push=48 beat split=1, num_push=32 by 6% geomean).
+- (2026-12-01) A running kernel can start SDMA copies: queue `hipStreamWaitValue64(copy_stream, ptr,
+  target, GTE)` before the copies; the kernel raises `*ptr` (system-scope store or atomic). Works on
+  plain hipMalloc / torch memory (the header's "hipMallocSignalMemory" requirement is not needed on
+  tas-20261201), is resolved by the command processor ~1 µs after the store even with every CU held
+  by 272 KB-LDS workgroups, and does not need a free CU. Make the data the copies read visible first
+  (system-scope stores, `s_wait_storecnt 0` in every wave, barrier, then the counter bump). This
+  replaces chunked launches (and their tails) with one launch for GEMM + RS over SDMA.
+- (2026-12-01) GEMM + RS over SDMA: own tiles (which add the received partials) should wait for the
+  copies' flags after their main loop, not before the tile: +4.4% geomean with 2 chunk launches. In a
+  one-launch CU-driven RS (peer tiles storing straight to the peers) the same change is -0.9%.
+- (2026-12-01) CU-driven RS on MI455X (peer tiles store their bf16 results into the peers' banks): the
+  overhead over the same launch without remote stores (~200+ µs on 70b o_proj 32k, 384 MB sent per
+  rank) tracks total egress time, not per-CU store rate; a TDM store epilogue (vs 16 B buffer stores)
+  gives +0.5% (noise). Tiles of a wave finish together and all drain through the shared ~1.4 TB/s
+  egress at once, each holding its CU.

@@ -458,13 +458,15 @@ def _check_args(a, b, out, group, tile_m, tile_k):
     return M, N, K, tile_k, out
 
 
-def _compiled(launcher, args, num_constexpr):
+def _launch(launcher, args, num_constexpr):
+    """``launcher(*args)``, compiled on first use; ``flyc.compile`` runs the launch itself, so the first
+    call must not run it again (a kernel that bumps counters is not idempotent)."""
     key = (launcher,) + args[-num_constexpr:]
     fn = _COMPILED.get(key)
     if fn is None:
-        fn = flyc.compile(launcher, *args)
-        _COMPILED[key] = fn
-    return fn
+        _COMPILED[key] = flyc.compile(launcher, *args)
+    else:
+        fn(*args)
 
 
 def ag_gemm_sdma(
@@ -524,9 +526,8 @@ def ag_gemm_sdma(
         pusher.flag_addr(rank, AG_FLAG_REGION),
         epoch if parts == "all" else 0,
     ) + constexprs
-    fn = _compiled(_launch_ag_gemm_sdma, args, len(constexprs))
     if parts != "comm":
-        fn(*args)
+        _launch(_launch_ag_gemm_sdma, args, len(constexprs))
     if parts == "gemm":
         return out
 
@@ -620,5 +621,5 @@ def ag_gemm_cu(
         heap + AG_FLAG_REGION * FLAG_REGION_BYTES,
         epoch if parts != "gemm" else 0,
     ) + constexprs
-    _compiled(_launch_ag_gemm_cu, args, len(constexprs))(*args)
+    _launch(_launch_ag_gemm_cu, args, len(constexprs))
     return out
