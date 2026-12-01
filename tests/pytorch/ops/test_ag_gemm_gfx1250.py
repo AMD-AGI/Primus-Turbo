@@ -114,7 +114,7 @@ def run_suite(quick):
     check("cu", M=1024, N=1000, K=1024)
     check("cu", M=512, N=768, K=576, num_push=1)
     check("cu", M=2048, N=512, K=2048, num_push=5)
-    check("cu", M=1024, N=1000, K=1024, split=4, num_push=48)
+    check("cu", M=1024, N=1000, K=1024, split=1, num_push=32)
     check("cu", M=512, N=768, K=576, split=4, num_push=5)
     if not quick:
         for op in ("sdma", "cu"):

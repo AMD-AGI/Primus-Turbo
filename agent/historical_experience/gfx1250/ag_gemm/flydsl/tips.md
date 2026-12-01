@@ -27,3 +27,13 @@
   system-scope tensor store to the peer, ~32-38 KB per wave) gives ~30-38 GB/s per workgroup; egress
   saturates at ~1.3-1.6 TB/s with ~48-64 workgroups. Emit `s_wait_xcnt 0` after each TDM op and store
   the ready flag only after `tensor_wait(0)` + barrier.
+- (2026-12-01) FlyDSL's disk cache (FLYDSL_RUNTIME_CACHE_DIR) keys a `@flyc.jit` launcher on its own
+  source plus same-directory globals it names directly. Edits to helpers called only from the nested
+  `@flyc.kernel` (e.g. an `@ASTRewriter.transform` push loop) or living in another directory
+  (`mega/gfx1250/prims.py`, `gemm_nt_tile.py`) do NOT invalidate it: tests and benches silently run
+  the old binary. Use a cache dir keyed on a hash of all sources (or a fresh dir) for every run;
+  symptom: a "changed" kernel reproducing the previous round's numbers to the µs.
+- (2026-12-01) A CU's remote egress is capped at ~35-37 GB/s with TDM: storing one LDS buffer to 3
+  peers (3 stores in flight per wave) gives the same per-CU egress as one store per load. Fewer
+  pushing workgroups per byte is not reachable this way; balance units over ~48 workgroups instead
+  (AG+GEMM 4 ranks: split=4, num_push=48 beat split=1, num_push=32 by 6% geomean).
