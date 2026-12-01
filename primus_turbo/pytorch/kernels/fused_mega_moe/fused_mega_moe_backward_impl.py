@@ -67,6 +67,7 @@ class FusedMegaMoEBackwardFlyDSLBackend(KernelBackend):
         num_tokens: int,
         num_topk: int,
         activation: Optional[List[float]] = None,
+        dispatched_x: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         handle = DispatchHandle(*handle)
@@ -116,15 +117,26 @@ class FusedMegaMoEBackwardFlyDSLBackend(KernelBackend):
             layout="nn",
         )
 
-        # dW1 = pool(x)^T @ grad_l1 (variable-K tn wgrad; re-dispatch saved x)
-        dW1, _, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(
-            saved_x,
-            grad_l1,
-            group,
-            handle=handle,
-            layout="tn",
-            trans_c=True,
-        )
+        if dispatched_x is not None and dispatched_x.shape[0] > 0:
+            # dW1 = grad_l1^T @ pool(x), the pool gathered from the rows the forward received
+            dW1 = grouped_gemm_bf16_variable_k_flydsl_kernel(
+                grad_l1,
+                dispatched_x,
+                handle.num_tokens_per_expert_prefix,
+                masked_k=handle.num_tokens_per_expert,
+                trans_c=False,
+                b_row_idx=handle.pool_row_to_recv_token,
+            )
+        else:
+            # dW1 = pool(x)^T @ grad_l1 (variable-K tn wgrad; re-dispatch saved x)
+            dW1, _, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(
+                saved_x,
+                grad_l1,
+                group,
+                handle=handle,
+                layout="tn",
+                trans_c=True,
+            )
 
         # reshape the combine-reduce gate output to [num_tokens, num_topk]
         grad_topk_weights = grad_topk_weights_flat.view(num_tokens, num_topk)
@@ -186,6 +198,7 @@ def _fused_mega_moe_backward(
     num_topk: int,
     default_backend: int,
     activation: Optional[List[float]] = None,
+    dispatched_x: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     group = _resolve_process_group(group_name)
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
@@ -203,6 +216,7 @@ def _fused_mega_moe_backward(
         num_tokens=num_tokens,
         num_topk=num_topk,
         activation=activation,
+        dispatched_x=dispatched_x,
     )
     return FusedMegaMoEBackwardKernelDispatcher.dispatch(default_backend_choice, None, **kwargs)
 
@@ -222,6 +236,7 @@ def _fused_mega_moe_backward_meta(
     num_topk: int,
     default_backend: int,
     activation: Optional[List[float]] = None,
+    dispatched_x: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # eager-only path (EP rendezvous can't be traced); approximate meta for completeness.
     hidden = grad_y.shape[1]
@@ -246,10 +261,12 @@ def fused_mega_moe_backward_impl(
     num_topk: int,
     default_backend: int,
     activation: Optional[GLUActivation] = None,
+    dispatched_x: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused MoE backward (conjugate of forward via Dispatch<->Combine duality).
 
-    Returns (dx, grad_topk_weights, dW1, dW2).
+    Returns (dx, grad_topk_weights, dW1, dW2). ``dispatched_x`` is the forward's copy of the received
+    x rows; without it (None or no rows) x is dispatched again for dW1.
     """
     return _fused_mega_moe_backward(
         grad_y,
@@ -265,4 +282,5 @@ def fused_mega_moe_backward_impl(
         num_topk,
         default_backend,
         None if activation is None else list(activation_constexpr(activation)),
+        dispatched_x,
     )

@@ -70,6 +70,7 @@ class FusedMegaMoEForwardFlyDSLBackend(KernelBackend):
         topk_weights: torch.Tensor,
         layout: str,
         activation: Optional[List[float]] = None,
+        save_dispatched_x: bool = False,
         **kwargs,
     ):
 
@@ -80,9 +81,14 @@ class FusedMegaMoEForwardFlyDSLBackend(KernelBackend):
 
             l1_out, dispatch_weights, handle = gfx1250.stage1_forward(x, w1, group, topk_idx, topk_weights)
             y = gfx1250.stage2_forward(l1_out, w2, handle, topk_idx, dispatch_weights, activation)
-            return y, l1_out, dispatch_weights, list(handle)
+            return y, l1_out, dispatch_weights, list(handle), x.new_empty((0, x.shape[1]))
         handle, dispatch_weights = run_dispatch_prologue(x, w1, group, topk_idx, topk_weights)
-        l1_out, _, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(x, w1, group, handle=handle, layout=layout)
+        l1_out, token_buffer, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(
+            x, w1, group, handle=handle, layout=layout
+        )
+        # the shared token buffer is overwritten by the next dispatch (any layer's), so the rows the
+        # backward's dW1 reads are copied out here; an empty tensor tells it to dispatch x again
+        dispatched_x = token_buffer.clone() if save_dispatched_x else x.new_empty((0, x.shape[1]))
 
         # routing weight is applied to act here: sum_k w_k * W2(a_k) == sum_k W2(w_k * a_k)
         act = swiglu_flydsl_kernel(
@@ -93,7 +99,7 @@ class FusedMegaMoEForwardFlyDSLBackend(KernelBackend):
         y, _ = grouped_gemm_combine_bf16_flydsl_kernel(
             act, w2, handle, topk_indices=topk_idx.contiguous().view(-1), layout=layout
         )
-        return y, l1_out, dispatch_weights, list(handle)
+        return y, l1_out, dispatch_weights, list(handle), dispatched_x
 
 
 _FUSED_MEGA_MOE_FORWARD_BACKENDS = {
@@ -139,7 +145,8 @@ def _fused_mega_moe_forward(
     topk_weights: torch.Tensor,
     layout: str,
     activation: Optional[List[float]] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[torch.Tensor]]:
+    save_dispatched_x: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[torch.Tensor], torch.Tensor]:
     group = _resolve_process_group(group_name)
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
 
@@ -152,6 +159,7 @@ def _fused_mega_moe_forward(
         topk_weights=topk_weights,
         layout=layout,
         activation=activation,
+        save_dispatched_x=save_dispatched_x,
     )
     return FusedMegaMoEForwardKernelDispatcher.dispatch(default_backend_choice, None, **kwargs)
 
@@ -167,7 +175,8 @@ def _fused_mega_moe_forward_meta(
     topk_weights: torch.Tensor,
     layout: str,
     activation: Optional[List[float]] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[torch.Tensor]]:
+    save_dispatched_x: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[torch.Tensor], torch.Tensor]:
     # Pool and routing-table lengths depend on the routing, so they are unbacked sizes; inductor
     # checks every real output against these shapes.
     ctx = torch.library.get_ctx()
@@ -188,7 +197,9 @@ def _fused_mega_moe_forward_meta(
             (ctx.new_dynamic_size(), topk_idx.shape[-1]), dtype=DISPATCH_HANDLE_DTYPES.recv_token_to_pool_rows
         ),
     )
-    return y, l1_out, dispatch_weights, list(handle)
+    # all received rows when kept, no row otherwise
+    dispatched_x = x.new_empty((ctx.new_dynamic_size(), x.shape[1]), dtype=torch.bfloat16)
+    return y, l1_out, dispatch_weights, list(handle), dispatched_x
 
 
 def fused_mega_moe_forward_impl(
@@ -201,9 +212,13 @@ def fused_mega_moe_forward_impl(
     layout: str,
     default_backend: int,
     activation: Optional[GLUActivation] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, DispatchHandle]:
-    """Fused MoE forward; returns ``(y, l1_out, dispatch_weights, handle)``."""
-    y, l1_out, dispatch_weights, handle = _fused_mega_moe_forward(
+    save_dispatched_x: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, DispatchHandle, torch.Tensor]:
+    """Fused MoE forward; returns ``(y, l1_out, dispatch_weights, handle, dispatched_x)``.
+
+    ``dispatched_x`` is a copy of the x rows this rank received when ``save_dispatched_x`` is set (the
+    backward computes dW1 from it), and has no rows otherwise (the backward dispatches x again)."""
+    y, l1_out, dispatch_weights, handle, dispatched_x = _fused_mega_moe_forward(
         x,
         w1,
         w2,
@@ -213,5 +228,6 @@ def fused_mega_moe_forward_impl(
         topk_weights,
         layout,
         None if activation is None else list(activation_constexpr(activation)),
+        save_dispatched_x,
     )
-    return y, l1_out, dispatch_weights, DispatchHandle(*handle)
+    return y, l1_out, dispatch_weights, DispatchHandle(*handle), dispatched_x
