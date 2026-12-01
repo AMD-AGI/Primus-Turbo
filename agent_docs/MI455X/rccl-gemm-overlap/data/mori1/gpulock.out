@@ -12,3 +12,8 @@ Traceback (most recent call last):
     raise ChildFailedError(
 torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
 [gpulock 16:36:55] done: exit 0, lock wait 0s, ran 15s; no other process on the locked GPUs
+remote: 
+remote: GitHub found 4 vulnerabilities on AMD-AGI/Primus-Turbo's default branch (2 high, 1 moderate, 1 low). To find out more, visit:        
+remote:      https://github.com/AMD-AGI/Primus-Turbo/security/dependabot        
+remote: 
+ccbdf207 bench(training): MI455X mori smoke test: mori1

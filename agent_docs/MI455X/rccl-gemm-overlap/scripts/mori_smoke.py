@@ -9,6 +9,7 @@ Needs MORI_ENABLE_SDMA=1. Each stage prints one JSON line per result on rank 0; 
 """
 
 import argparse
+import faulthandler
 import json
 import os
 import statistics
@@ -16,6 +17,8 @@ import traceback
 
 import torch
 import torch.distributed as dist
+
+faulthandler.enable()
 
 p = argparse.ArgumentParser()
 p.add_argument("stage", choices=("env", "ag", "gemm_ag"))
@@ -91,8 +94,11 @@ def stage_env():
     for mod in ("mori.ccl", "mori.cco", "mori.shmem"):
         guarded(f"import {mod}", lambda mod=mod: (__import__(mod), log(what=f"import {mod}", ok=True)))
     import mori.ccl
+    from mori import cpp
 
     log(what="mori.ccl exports", names=sorted(getattr(mori.ccl, "__all__", [])))
+    log(what="mori.cpp collective bindings", names=sorted(n for n in dir(cpp) if "Sdma" in n or "AllGather" in n))
+    guarded("import mori.ccl.collective", lambda: (__import__("mori.ccl.collective"), log(what="import mori.ccl.collective", ok=True)))
 
 
 def stage_ag():
