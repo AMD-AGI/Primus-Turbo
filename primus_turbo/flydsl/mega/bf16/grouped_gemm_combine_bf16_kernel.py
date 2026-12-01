@@ -45,9 +45,12 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     make_value_attrs,
 )
 from primus_turbo.flydsl.utils.prims import (
+    _readfirstlane_i32,
     atomic_add,
     cast,
     ceildiv,
+    ld,
+    st,
 )
 
 _WARP = 64
@@ -63,8 +66,13 @@ _LAYOUT_CODES = {name: code for code, name in enumerate(_LAYOUTS)}
 _SHORT_GEMM_MAX_K = 2048
 _NUM_COMBINE_CU_SHORT_GEMM = 64
 _NUM_COMBINE_CU_LONG_GEMM = 32
-# parts of one segment go to consecutive blocks, spreading its push over more CUs
-_PARTS_PER_SEGMENT = 2
+# fold rows per combine work item: a segment's rows / _FOLD_CHUNKS_PER_SEGMENT, clamped to
+# [_FOLD_CHUNK_MIN_ROWS (4 rows for each of the 8 waves, combine_bf16_tile's row unroll),
+# _FOLD_CHUNK_MAX_ROWS]: larger chunks spread a large segment's fixed per-chunk cost, the cap keeps the
+# last chunk's tail short. Compile-time arguments of the kernel.
+_FOLD_CHUNK_MIN_ROWS = 32
+_FOLD_CHUNK_MAX_ROWS = 128
+_FOLD_CHUNKS_PER_SEGMENT = 16
 # share of the real GEMM tiles dispatched before the combine blocks, so those do not idle on CUs from t=0
 _LEAD_GEMM_PERCENT = 25
 # reduce blocks; more warps shorten the reduce that trails the GEMM
@@ -99,9 +107,20 @@ def _make_grouped_gemm_combine(
     layout="nt",
     has_grad_gate=False,
     has_bias=False,
+    fold_chunk_min_rows=_FOLD_CHUNK_MIN_ROWS,
+    fold_chunk_max_rows=_FOLD_CHUNK_MAX_ROWS,
+    fold_chunks_per_segment=_FOLD_CHUNKS_PER_SEGMENT,
 ):
     K = hidden_size
+    num_local_experts = num_experts // num_ranks
     gemm_tile = functools.partial(gemm_bf16_tile, layout, pair_n=not out_fp16)
+
+    def chunk_rows(fold_count):
+        """Rows per chunk of a segment of ``fold_count`` fold rows."""
+        rows = (fold_count + fx.Int32(fold_chunks_per_segment - 1)) // fx.Int32(fold_chunks_per_segment)
+        rows = arith.select(rows < fx.Int32(fold_chunk_min_rows), fx.Int32(fold_chunk_min_rows), rows)
+        return arith.select(rows > fx.Int32(fold_chunk_max_rows), fx.Int32(fold_chunk_max_rows), rows)
+
     # the tile takes a 64- or 128-column tail (n_tail below); other remainders have no feed variant
     assert out_features % BLOCK_N in (0, 64, 128), (
         f"out_features % BLOCK_N must be 0, 64 or 128, got {out_features % BLOCK_N}"
@@ -140,6 +159,7 @@ def _make_grouped_gemm_combine(
         COMBINE_PARITY: fx.Tensor,
         COMBINE_EXPECTED: fx.Tensor,
         REDUCE_EXPECTED: fx.Tensor,
+        CHUNK_COUNTER: fx.Tensor,  # i32 [1], rearmed by the epoch bump kernel
     ):
         thread_index = fx.thread_idx.x
         block_index, _b, _c = fx.block_idx
@@ -210,34 +230,76 @@ def _make_grouped_gemm_combine(
         )
 
         num_lead_gemm_blocks = num_tiles_m * fx.Int32(num_tiles_n * _LEAD_GEMM_PERCENT // 100)
-        is_combine, is_reduce, gemm_block_idx, combine_block_idx, reduce_block_idx = _block_role(
+        is_combine, is_reduce, gemm_block_idx, _, reduce_block_idx = _block_role(
             block_index, num_lead_gemm_blocks, num_combine_cu, num_gemm_blocks
         )
         if is_combine:
-            # combine role: push the fold rows of every num_combine_cu-th segment part to their source ranks
-            num_segment_parts = num_experts * _PARTS_PER_SEGMENT
-            num_local_segment_parts = (
-                fx.Int32(num_segment_parts) - combine_block_idx + fx.Int32(num_combine_cu - 1)
-            ) // fx.Int32(num_combine_cu)
-            # every tile below next_tile_m is already confirmed, so each tile is polled once
+            # combine role: work items are chunks of the fold rows (chunk_rows), taken from one
+            # counter. A segment (local expert e, source rank s) can hold most of a rank's fold rows (a
+            # token's fold row sits in its highest local expert's segment), so a static share per block
+            # leaves a few blocks with most of the push. Item numbers interleave the source ranks within
+            # an expert, (e, chunk j, s) -> base_e + j * num_ranks + s, so consecutive items push over
+            # different links; an item past its segment's chunks is skipped. The GEMM's LDS is free here:
+            # [0] the first item, [1] the next one, [2 + e] expert e's first item, [2 + L] the count.
+            lds_base = fx.Int32(fx.ptrtoint(lds.A_lds_cur_0.ptr))
+            chunk_counter_ptr = extract_base_index(CHUNK_COUNTER, address_space=1)
+            expert = fx.Int32(thread_index)
+            while expert < fx.Int32(num_local_experts):
+                max_chunks = fx.Int32(0)
+                for source_rank in fx.range_constexpr(num_ranks):
+                    seg_fold_count = buffer_load(
+                        recv_fold_count_res,
+                        expert * fx.Int32(num_ranks) + fx.Int32(source_rank),
+                        vec_width=1,
+                        dtype=fx.T.i32,
+                    )
+                    seg_rows = chunk_rows(seg_fold_count)
+                    seg_chunks = (seg_fold_count + seg_rows - fx.Int32(1)) // seg_rows
+                    max_chunks = arith.select(seg_chunks > max_chunks, seg_chunks, max_chunks)
+                expert_items = max_chunks * fx.Int32(num_ranks)
+                st(lds_base, fx.Int32(2) + expert, expert_items, scope="workgroup", space=3)
+                expert = expert + fx.Int32(_BLOCK_THREADS)
+            fx.gpu.barrier()
+            if thread_index == fx.Int32(0):
+                running = fx.Int32(0)
+                for e_idx in range(fx.Int32(num_local_experts)):
+                    expert_items = ld(lds_base, fx.Int32(2) + e_idx, scope="workgroup", space=3)
+                    st(lds_base, fx.Int32(2) + e_idx, running, scope="workgroup", space=3)
+                    running = running + expert_items
+                st(lds_base, fx.Int32(2 + num_local_experts), running, scope="workgroup", space=3)
+                taken = atomic_add(chunk_counter_ptr, fx.Int32(0), fx.Int32(1))
+                st(lds_base, fx.Int32(0), taken, scope="workgroup", space=3)
+            fx.gpu.barrier()
+            total_items = _readfirstlane_i32(
+                ld(lds_base, fx.Int32(2 + num_local_experts), scope="workgroup", space=3)
+            )
+            item = _readfirstlane_i32(ld(lds_base, fx.Int32(0), scope="workgroup", space=3))
+            # every tile below next_tile_m is already confirmed, so each tile is polled once; a block's
+            # items are not in pool order, but a lower item needs no poll past next_tile_m
             next_tile_m = fx.Int32(0)
-            for segment_part_iter in range(num_local_segment_parts):
-                segment_part_idx = combine_block_idx + segment_part_iter * fx.Int32(num_combine_cu)
-                segment_idx = segment_part_idx // fx.Int32(_PARTS_PER_SEGMENT)
-                part_idx = segment_part_idx % fx.Int32(_PARTS_PER_SEGMENT)
-                start_row = buffer_load(recv_start_row_res, segment_idx, vec_width=1, dtype=fx.T.i32)
-                fold_count = buffer_load(recv_fold_count_res, segment_idx, vec_width=1, dtype=fx.T.i32)
-                rows_per_part = (fold_count + fx.Int32(_PARTS_PER_SEGMENT - 1)) // fx.Int32(
-                    _PARTS_PER_SEGMENT
+            expert_idx = fx.Int32(0)
+            while item < total_items:
+                # a block's items only grow, so the expert cursor only moves forward
+                while ld(lds_base, fx.Int32(3) + expert_idx, scope="workgroup", space=3) <= item:
+                    expert_idx = expert_idx + fx.Int32(1)
+                expert_idx = _readfirstlane_i32(expert_idx)
+                in_expert = item - ld(lds_base, fx.Int32(2) + expert_idx, scope="workgroup", space=3)
+                segment_idx = _readfirstlane_i32(
+                    expert_idx * fx.Int32(num_ranks) + in_expert % fx.Int32(num_ranks)
                 )
-                part_offset = part_idx * rows_per_part
-                num_part_rows = arith.select(
-                    fold_count - part_offset < rows_per_part, fold_count - part_offset, rows_per_part
+                start_row = _readfirstlane_i32(
+                    buffer_load(recv_start_row_res, segment_idx, vec_width=1, dtype=fx.T.i32)
                 )
-                if num_part_rows > fx.Int32(0):
-                    # a fold row's other pool rows lie in lower tiles, so wait for the whole prefix
-                    last_tile_m = (start_row + part_offset + num_part_rows - fx.Int32(1)) // fx.Int32(BLOCK_M)
-                    if thread_index == fx.Int32(0):
+                fold_count = _readfirstlane_i32(
+                    buffer_load(recv_fold_count_res, segment_idx, vec_width=1, dtype=fx.T.i32)
+                )
+                rows = chunk_rows(fold_count)
+                part_offset = (in_expert // fx.Int32(num_ranks)) * rows
+                num_part_rows = arith.select(fold_count - part_offset < rows, fold_count - part_offset, rows)
+                # a fold row's other pool rows lie in lower tiles, so wait for the whole prefix
+                last_tile_m = (start_row + part_offset + num_part_rows - fx.Int32(1)) // fx.Int32(BLOCK_M)
+                if thread_index == fx.Int32(0):
+                    if num_part_rows > fx.Int32(0):
                         polled_tile_m = next_tile_m
                         while polled_tile_m <= last_tile_m:
                             spin_until_flag_reaches(
@@ -249,11 +311,16 @@ def _make_grouped_gemm_combine(
                                 "combine",
                             )
                             polled_tile_m = polled_tile_m + fx.Int32(1)
+                    # take the next item now, so its counter round trip overlaps this one's push
+                    taken = atomic_add(chunk_counter_ptr, fx.Int32(0), fx.Int32(1))
+                    st(lds_base, fx.Int32(1), taken, scope="workgroup", space=3)
+                if num_part_rows > fx.Int32(0):
                     next_tile_m = arith.select(
                         last_tile_m < next_tile_m, next_tile_m, last_tile_m + fx.Int32(1)
                     )
-                    fx.rocdl.s_waitcnt(0)
-                    fx.gpu.barrier()
+                fx.rocdl.s_waitcnt(0)
+                fx.gpu.barrier()
+                if num_part_rows > fx.Int32(0):
                     combine_bf16_tile(
                         sym_buffer,
                         workspace,
@@ -272,6 +339,8 @@ def _make_grouped_gemm_combine(
                         has_grad_gate=has_grad_gate,
                         bias=bias,
                     )
+                item = _readfirstlane_i32(ld(lds_base, fx.Int32(1), scope="workgroup", space=3))
+                fx.gpu.barrier()  # every wave has the item before thread 0 takes the next one
         elif is_reduce:
             # reduce role: align empty tile_m flags to the never-reset expected, then sum primary routes
             num_empty_tiles_m = fx.Int32(worst_case_tiles) - num_tiles_m
@@ -353,11 +422,14 @@ def _make_grouped_gemm_combine(
 
 @functools.lru_cache(maxsize=4)
 def _make_epoch_bump(add_combine, add_reduce):
-    """Single-block kernel: flip parity, bump combine and reduce expected."""
+    """Single-block kernel: flip parity, bump combine and reduce expected, rearm the chunk counter."""
 
     @flyc.kernel(name="mega_bf16_combine_epoch_bump_kernel", known_block_size=[_BLOCK_THREADS, 1, 1])
-    def epoch_bump_kernel(PARITY: fx.Tensor, COMBINE_EXP: fx.Tensor, REDUCE_EXP: fx.Tensor):
+    def epoch_bump_kernel(
+        PARITY: fx.Tensor, COMBINE_EXP: fx.Tensor, REDUCE_EXP: fx.Tensor, CHUNK_COUNTER: fx.Tensor
+    ):
         if fx.thread_idx.x == fx.Int32(0):
+            buffer_store(fx.Int32(0), create_buffer_resource(CHUNK_COUNTER, max_size=True), fx.Int32(0))
             parity_res = create_buffer_resource(PARITY, max_size=True)
             combine_res = create_buffer_resource(COMBINE_EXP, max_size=True)
             reduce_res = create_buffer_resource(REDUCE_EXP, max_size=True)
@@ -397,6 +469,7 @@ def _compiled_grouped_gemm_combine(
     COMBINE_PARITY,
     COMBINE_EXPECTED,
     REDUCE_EXPECTED,
+    CHUNK_COUNTER,
     out_features: fx.Constexpr[int],
     hidden_size: fx.Constexpr[int],
     num_max_pool_tokens: fx.Constexpr[int],
@@ -416,6 +489,9 @@ def _compiled_grouped_gemm_combine(
     agpr_alloc: fx.Constexpr[int] = 0,
     waves: fx.Constexpr[int] = 2,
     has_bias: fx.Constexpr[bool] = False,
+    fold_chunk_min_rows: fx.Constexpr[int] = _FOLD_CHUNK_MIN_ROWS,
+    fold_chunk_max_rows: fx.Constexpr[int] = _FOLD_CHUNK_MAX_ROWS,
+    fold_chunks_per_segment: fx.Constexpr[int] = _FOLD_CHUNKS_PER_SEGMENT,
 ):
     num_tiles_n = ceildiv(out_features, BLOCK_N)
     num_gemm_blocks = (num_max_pool_tokens // BLOCK_M) * num_tiles_n
@@ -440,13 +516,16 @@ def _compiled_grouped_gemm_combine(
         _LAYOUTS[layout_code],
         has_grad_gate,
         has_bias,
+        fold_chunk_min_rows,
+        fold_chunk_max_rows,
+        fold_chunks_per_segment,
     )
     # reduce blocks come last, so they are dispatched only after every GEMM and combine block
     grid_size = num_gemm_blocks + num_combine_cu + _NUM_REDUCE_CU
     # bump epoch on device (combine += num_tiles_n, reduce += 1) before the GEMM; same-stream visible
-    _make_epoch_bump(int(num_tiles_n), 1)(COMBINE_PARITY, COMBINE_EXPECTED, REDUCE_EXPECTED).launch(
-        grid=(1, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream
-    )
+    _make_epoch_bump(int(num_tiles_n), 1)(
+        COMBINE_PARITY, COMBINE_EXPECTED, REDUCE_EXPECTED, CHUNK_COUNTER
+    ).launch(grid=(1, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream)
     kernel(
         ACT,
         WEIGHTS,
@@ -471,6 +550,7 @@ def _compiled_grouped_gemm_combine(
         COMBINE_PARITY,
         COMBINE_EXPECTED,
         REDUCE_EXPECTED,
+        CHUNK_COUNTER,
         value_attrs=make_value_attrs(waves, agpr_alloc, "512,512"),
     ).launch(grid=(grid_size, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream)
 
@@ -564,6 +644,7 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         COMBINE_PARITY=symm._combine_parity,
         COMBINE_EXPECTED=symm._combine_expected,
         REDUCE_EXPECTED=symm._reduce_expected,
+        CHUNK_COUNTER=symm._combine_chunk_counter,
         out_features=out_features,
         hidden_size=hidden_size,
         num_max_pool_tokens=num_max_pool_tokens,
@@ -580,5 +661,8 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         out_fp16=False,
         stream=torch.cuda.current_stream(),
         has_bias=has_bias,
+        fold_chunk_min_rows=_FOLD_CHUNK_MIN_ROWS,
+        fold_chunk_max_rows=_FOLD_CHUNK_MAX_ROWS,
+        fold_chunks_per_segment=_FOLD_CHUNKS_PER_SEGMENT,
     )
     return output, grad_topk_weights
