@@ -1,0 +1,4 @@
+# ce (registered-window) collectives that go through SDMA, against the fitted GEMM at ratios 0.5 / 1 / 2,
+# under rocprofv3: which CU kernels the CE path runs next to the GEMM and when its SDMA copies land
+prof_ce_agar 420 RCCL_CE_ALLREDUCE=1 --cases synthetic --colls ag ar --sizes-mb 256 --variants ce --leads none --no-check --warmup 2 --iters 10
+prof_ce_a2a  420 RCCL_CE_ALLREDUCE=1 --cases synthetic --colls a2a --sizes-mb 4 256 --variants ce --leads none --no-check --warmup 2 --iters 10

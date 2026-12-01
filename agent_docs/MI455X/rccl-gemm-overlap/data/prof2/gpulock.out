@@ -1,0 +1,6 @@
+[gpulock 15:28:12] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-ovbench-prof2 --ipc host --network host --privileged --group-add video --cap-add SYS_PTR
+=== 15:28:12 prof_ce_agar [RCCL_CE_ALLREDUCE=1] --cases synthetic --colls ag ar --sizes-mb 256 --variants ce --leads none --no-check --warmup 2 --iters 10
+=== 15:28:19 prof_ce_agar exit 0
+=== 15:28:19 prof_ce_a2a [RCCL_CE_ALLREDUCE=1] --cases synthetic --colls a2a --sizes-mb 4 256 --variants ce --leads none --no-check --warmup 2 --iters 10
+=== 15:28:27 prof_ce_a2a exit 0
+[gpulock 15:28:27] done: exit 0, lock wait 0s, ran 14s; no other process on the locked GPUs
