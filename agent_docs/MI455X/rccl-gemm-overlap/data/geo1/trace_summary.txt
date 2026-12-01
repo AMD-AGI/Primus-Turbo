@@ -1,0 +1,545 @@
+# python3 prof_gemm.py geo1/prof_geo --labels 'AllGather 256MB (M=2688) default together-x0.5' 'AllGather 256MB (M=5760) default together-x1' 'AllGather 256MB (M=11520) default together-x2' 'AllGather 256MB (M=2688) default comm-holds-gemm' 'AllGather 256MB (M=5760) default comm-then-gemm' 'AllGather 256MB (M=11520) default gemm-holds-comm' 'AllGather 256MB (M=5760) default gemm-then-comm' 'AllGather 256MB (M=1792) ce together-x0.5' 'AllGather 256MB (M=4224) ce together-x1' 'AllGather 256MB (M=7168) ce together-x2' 'AllGather 256MB (M=1792) ce comm-holds-gemm' 'AllGather 256MB (M=4224) ce comm-then-gemm' 'AllGather 256MB (M=7168) ce gemm-holds-comm' 'AllGather 256MB (M=4224) ce gemm-then-comm' 'AllToAll 256MB (M=2432) default together-x0.5' 'AllToAll 256MB (M=5376) default together-x1' 'AllToAll 256MB (M=10752) default together-x2' 'AllToAll 256MB (M=2432) default comm-holds-gemm' 'AllToAll 256MB (M=5376) default comm-then-gemm' 'AllToAll 256MB (M=10752) default gemm-holds-comm' 'AllToAll 256MB (M=5376) default gemm-then-comm' 'AllToAll 256MB (M=1920) ce together-x0.5' 'AllToAll 256MB (M=3840) ce together-x1' 'AllToAll 256MB (M=7552) ce together-x2' 'AllToAll 256MB (M=1920) ce comm-holds-gemm' 'AllToAll 256MB (M=3840) ce comm-then-gemm' 'AllToAll 256MB (M=7552) ce gemm-holds-comm' 'AllToAll 256MB (M=3840) ce gemm-then-comm' --json geo1/trace_gemm.json
+# rocprofv3 kernel + memory-copy traces of steps.txt, unpacked from traces.tar.zst
+
+######## geo1/prof_geo: 4 ranks traced, 336 overlapped iterations each
+
+  AllGather 256MB (M=2688) default together-x0.5
+    gemm kernel (256 wg): alone 164 us, overlapped 183 us (+12%, max 277, 40% of iterations over 1.25x), starts 11 us after the release
+    comm span: alone 314 us, overlapped 458 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    sdma d2h                         3.0        -       137     137        206
+    batchMemOp                       2.0        1         9      49        135
+    copyBufferBatch                  1.0      256        22      21         42
+    copyBuffer                       1.0      256        76      77          0
+    share of the gemm kernel's window with an SDMA copy running 32%, with a comm CU kernel running 94%
+    normal  24 iterations: gemm 1.02x alone; first comm CU kernel (batchMemOp) starts +0.3 us after the gemm kernel, ends at 1.00x alone, gemm ends 0.00x alone later
+    slow    16 iterations: gemm 1.63x alone; first comm CU kernel (batchMemOp) starts +0.7 us after the gemm kernel, ends at 1.01x alone, gemm ends 0.61x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+          10.0    193.2  q1       256 wg  gemm
+          11.0     19.9  q2         1 wg  batchMemOp
+          29.3    214.0  q2       256 wg  copyBufferBatch
+          29.8    183.4  qsdma            sdma d2h
+          29.8    183.4  qsdma            sdma d2h
+          29.8    183.4  qsdma            sdma d2h
+         264.6    269.8  q2         1 wg  batchMemOp
+         271.2    347.6  q2       256 wg  copyBuffer
+
+  AllGather 256MB (M=5760) default together-x1
+    gemm kernel (256 wg): alone 309 us, overlapped 328 us (+6%, max 528, 45% of iterations over 1.25x), starts 11 us after the release
+    comm span: alone 300 us, overlapped 625 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         7      68        286
+    sdma d2h                         3.0        -       138     137        235
+    copyBufferBatch                  1.0      256        22      21         40
+    copyBuffer                       1.0      256        76      77          1
+    share of the gemm kernel's window with an SDMA copy running 26%, with a comm CU kernel running 97%
+    normal  22 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +0.0 us after the gemm kernel, ends at 0.99x alone, gemm ends 0.01x alone later
+    slow    18 iterations: gemm 1.64x alone; first comm CU kernel (batchMemOp) starts +0.6 us after the gemm kernel, ends at 1.03x alone, gemm ends 0.62x alone later
+    median iteration (rank 2, us after the release, ops starting before the gemm kernel ends and 4 more):
+          11.8    346.8  q2         1 wg  batchMemOp
+          11.8    339.7  q1       256 wg  gemm
+         354.4    376.2  q2       256 wg  copyBufferBatch
+         355.4    492.1  qsdma            sdma d2h
+         355.4    492.1  qsdma            sdma d2h
+         355.4    492.1  qsdma            sdma d2h
+      ... 2 more ops, the last ending at 649.4
+
+  AllGather 256MB (M=11520) default together-x2
+    gemm kernel (256 wg): alone 628 us, overlapped 656 us (+5%, max 1045, 42% of iterations over 1.25x), starts 11 us after the release
+    comm span: alone 295 us, overlapped 1069 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         7     188        566
+    sdma d2h                         3.0        -       137     137        229
+    copyBufferBatch                  1.0      256        22      22         75
+    copyBuffer                       1.0      256        76      77         12
+    share of the gemm kernel's window with an SDMA copy running 13%, with a comm CU kernel running 98%
+    normal  23 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +0.0 us after the gemm kernel, ends at 0.98x alone, gemm ends 0.02x alone later
+    slow    17 iterations: gemm 1.62x alone; first comm CU kernel (batchMemOp) starts +0.6 us after the gemm kernel, ends at 0.98x alone, gemm ends 0.64x alone later
+    median iteration (rank 2, us after the release, ops starting before the gemm kernel ends and 4 more):
+          11.8    668.5  q3       256 wg  gemm
+          11.8    652.3  q1         1 wg  batchMemOp
+         659.5    680.6  q1       256 wg  copyBufferBatch
+         660.3    797.0  qsdma            sdma d2h
+         660.3    797.0  qsdma            sdma d2h
+         660.3    797.0  qsdma            sdma d2h
+         922.5    993.7  q1         1 wg  batchMemOp
+         995.0   1072.4  q1       256 wg  copyBuffer
+
+  AllGather 256MB (M=2688) default comm-holds-gemm
+    gemm kernel (256 wg): alone 164 us, overlapped 166 us (+1%, max 176, 0% of iterations over 1.25x), starts 113 us after the release
+    comm span: alone 274 us, overlapped 354 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    sdma d2h                         3.0        -       137     137        154
+    batchMemOp                       2.0        1         7      27         66
+    copyBuffer                       1.0      256        76      75          0
+    copyBufferBatch                  1.0      256        22      22          0
+    share of the gemm kernel's window with an SDMA copy running 30%, with a comm CU kernel running 39%
+    normal  40 iterations: gemm 1.01x alone; first comm CU kernel (batchMemOp) starts -102.3 us after the gemm kernel, ends at -0.58x alone, gemm ends 1.59x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+          10.1     19.9  q1         1 wg  batchMemOp
+          26.6     48.5  q1       256 wg  copyBufferBatch
+          27.7    165.0  qsdma            sdma d2h
+          27.7    165.0  qsdma            sdma d2h
+          27.7    165.0  qsdma            sdma d2h
+         115.2    281.4  q3       256 wg  gemm
+         198.5    289.5  q1         1 wg  batchMemOp
+         290.7    365.7  q1       256 wg  copyBuffer
+
+  AllGather 256MB (M=5760) default comm-then-gemm
+    gemm kernel (256 wg): alone 313 us, overlapped 317 us (+1%, max 522, 25% of iterations over 1.25x), starts 187 us after the release
+    comm span: alone 274 us, overlapped 578 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         8      34        283
+    copyBuffer                       1.0      256        76      77         20
+    sdma d2h                         3.0        -       137     137          1
+    copyBufferBatch                  1.0      256        22      22          0
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 86%
+    normal  30 iterations: gemm 1.01x alone; first comm CU kernel (batchMemOp) starts -176.4 us after the gemm kernel, ends at -0.54x alone, gemm ends 1.54x alone later
+    slow    10 iterations: gemm 1.62x alone; first comm CU kernel (batchMemOp) starts -176.2 us after the gemm kernel, ends at -0.54x alone, gemm ends 2.18x alone later
+    median iteration (rank 0, us after the release, ops starting before the gemm kernel ends and 4 more):
+           9.7     14.8  q4         1 wg  batchMemOp
+          21.9     43.9  q4       256 wg  copyBufferBatch
+          22.0    158.9  qsdma            sdma d2h
+          22.0    158.9  qsdma            sdma d2h
+          22.0    158.9  qsdma            sdma d2h
+         187.3    504.9  q3       256 wg  gemm
+         191.0    502.4  q4         1 wg  batchMemOp
+         503.7    581.6  q4       256 wg  copyBuffer
+
+  AllGather 256MB (M=11520) default gemm-holds-comm
+    gemm kernel (256 wg): alone 627 us, overlapped 629 us (+0%, max 669, 0% of iterations over 1.25x), starts 11 us after the release
+    comm span: alone 284 us, overlapped 732 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         7     249        438
+    sdma d2h                         3.0        -       137     137         12
+    copyBufferBatch                  1.0      256        22      21          4
+    copyBuffer                       1.0      256        76      77          0
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 70%
+    normal  40 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +186.7 us after the gemm kernel, ends at 1.02x alone, gemm ends -0.02x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+           9.7    640.6  q1       256 wg  gemm
+         195.3    654.9  q3         1 wg  batchMemOp
+         661.6    682.5  q3       256 wg  copyBufferBatch
+         662.1    798.1  qsdma            sdma d2h
+         662.1    798.1  qsdma            sdma d2h
+         662.1    798.1  qsdma            sdma d2h
+      ... 2 more ops, the last ending at 924.7
+
+  AllGather 256MB (M=5760) default gemm-then-comm
+    gemm kernel (256 wg): alone 313 us, overlapped 313 us (+0%, max 329, 0% of iterations over 1.25x), starts 9 us after the release
+    comm span: alone 266 us, overlapped 430 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         8     106        126
+    copyBufferBatch                  1.0      256        22      21          0
+    sdma d2h                         3.0        -       137     137          0
+    copyBuffer                       1.0      256        76      77          0
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 40%
+    normal  40 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +186.0 us after the gemm kernel, ends at 1.03x alone, gemm ends -0.03x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+           7.8    320.7  q2       256 wg  gemm
+         193.6    326.1  q3         1 wg  batchMemOp
+         333.3    354.3  q3       256 wg  copyBufferBatch
+         334.4    470.0  qsdma            sdma d2h
+         334.4    470.0  qsdma            sdma d2h
+         334.4    470.0  qsdma            sdma d2h
+      ... 2 more ops, the last ending at 609.5
+
+  AllGather 256MB (M=1792) ce together-x0.5
+    gemm kernel (256 wg): alone 100 us, overlapped 125 us (+26%, max 172, 50% of iterations over 1.25x), starts 11 us after the release
+    comm span: alone 226 us, overlapped 333 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         8      89        101
+    sdma d2h                         3.0        -       137     136         66
+    copyBufferBatch                  1.0      256        12      21         10
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 97%
+    normal  20 iterations: gemm 1.01x alone; first comm CU kernel (batchMemOp) starts +0.2 us after the gemm kernel, ends at 1.01x alone, gemm ends 0.00x alone later
+    slow    20 iterations: gemm 1.58x alone; first comm CU kernel (batchMemOp) starts +0.9 us after the gemm kernel, ends at 1.03x alone, gemm ends 0.56x alone later
+    median iteration (rank 3, us after the release, ops starting before the gemm kernel ends and 4 more):
+          16.7    306.9  q1         1 wg  batchMemOp
+          16.9    165.1  q2       256 wg  gemm
+         314.3    336.6  q1       256 wg  copyBufferBatch
+         315.1    451.6  qsdma            sdma d2h
+         315.1    451.6  qsdma            sdma d2h
+         315.1    451.6  qsdma            sdma d2h
+      ... 1 more ops, the last ending at 526.2
+
+  AllGather 256MB (M=4224) ce together-x1
+    gemm kernel (256 wg): alone 247 us, overlapped 259 us (+5%, max 424, 38% of iterations over 1.25x), starts 11 us after the release
+    comm span: alone 228 us, overlapped 501 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         9      77        227
+    sdma d2h                         3.0        -       137     137        201
+    copyBufferBatch                  1.0      256        12      21         33
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 99%
+    normal  25 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +0.1 us after the gemm kernel, ends at 1.01x alone, gemm ends -0.00x alone later
+    slow    15 iterations: gemm 1.66x alone; first comm CU kernel (batchMemOp) starts +1.0 us after the gemm kernel, ends at 1.05x alone, gemm ends 0.61x alone later
+    median iteration (rank 2, us after the release, ops starting before the gemm kernel ends and 4 more):
+          12.0    271.2  q1       256 wg  gemm
+          12.1    269.5  q2         1 wg  batchMemOp
+         276.0    296.5  q2       256 wg  copyBufferBatch
+         276.9    412.7  qsdma            sdma d2h
+         276.9    412.7  qsdma            sdma d2h
+         276.9    412.7  qsdma            sdma d2h
+      ... 1 more ops, the last ending at 489.5
+
+  AllGather 256MB (M=7168) ce together-x2
+    gemm kernel (256 wg): alone 389 us, overlapped 396 us (+2%, max 646, 35% of iterations over 1.25x), starts 12 us after the release
+    comm span: alone 205 us, overlapped 727 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         7     285        390
+    sdma d2h                         3.0        -       137     136        145
+    copyBufferBatch                  1.0      256        12      21          8
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 98%
+    normal  26 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +0.1 us after the gemm kernel, ends at 1.01x alone, gemm ends -0.00x alone later
+    slow    14 iterations: gemm 1.60x alone; first comm CU kernel (batchMemOp) starts -0.2 us after the gemm kernel, ends at 1.01x alone, gemm ends 0.60x alone later
+    median iteration (rank 0, us after the release, ops starting before the gemm kernel ends and 4 more):
+          11.2    408.5  q3       256 wg  gemm
+          11.3    401.9  q1         1 wg  batchMemOp
+         408.7    429.3  q1       256 wg  copyBufferBatch
+         409.2    545.3  qsdma            sdma d2h
+         409.2    545.3  qsdma            sdma d2h
+         409.2    545.3  qsdma            sdma d2h
+      ... 1 more ops, the last ending at 757.5
+
+  AllGather 256MB (M=1792) ce comm-holds-gemm
+    gemm kernel (256 wg): alone 99 us, overlapped 102 us (+3%, max 108, 0% of iterations over 1.25x), starts 99 us after the release
+    comm span: alone 217 us, overlapped 218 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    sdma d2h                         3.0        -       137     138        198
+    batchMemOp                       2.0        1         8      10          9
+    copyBufferBatch                  1.0      256        12      22          0
+    share of the gemm kernel's window with an SDMA copy running 66%, with a comm CU kernel running 3%
+    normal  40 iterations: gemm 1.03x alone; first comm CU kernel (batchMemOp) starts -88.1 us after the gemm kernel, ends at -0.81x alone, gemm ends 1.84x alone later
+    median iteration (rank 2, us after the release, ops starting before the gemm kernel ends and 4 more):
+          10.9     20.4  q3         1 wg  batchMemOp
+          27.7     49.8  q3       256 wg  copyBufferBatch
+          28.2    165.1  qsdma            sdma d2h
+          28.2    165.1  qsdma            sdma d2h
+          28.2    165.1  qsdma            sdma d2h
+          98.1    199.9  q1       256 wg  gemm
+         208.2    213.7  q3         1 wg  batchMemOp
+
+  AllGather 256MB (M=4224) ce comm-then-gemm
+    gemm kernel (256 wg): alone 248 us, overlapped 249 us (+0%, max 268, 0% of iterations over 1.25x), starts 147 us after the release
+    comm span: alone 198 us, overlapped 395 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         7      85        189
+    sdma d2h                         3.0        -       137     137         52
+    copyBufferBatch                  1.0      256        12      22          0
+    share of the gemm kernel's window with an SDMA copy running 7%, with a comm CU kernel running 75%
+    normal  40 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts -136.6 us after the gemm kernel, ends at -0.51x alone, gemm ends 1.53x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+           9.2     18.7  q2         1 wg  batchMemOp
+          25.6     46.8  q2       256 wg  copyBufferBatch
+          26.6    164.2  qsdma            sdma d2h
+          26.6    164.2  qsdma            sdma d2h
+          26.6    164.2  qsdma            sdma d2h
+         143.5    393.1  q1       256 wg  gemm
+         178.6    396.7  q2         1 wg  batchMemOp
+
+  AllGather 256MB (M=7168) ce gemm-holds-comm
+    gemm kernel (256 wg): alone 392 us, overlapped 394 us (+0%, max 411, 0% of iterations over 1.25x), starts 10 us after the release
+    comm span: alone 218 us, overlapped 479 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         8     148        265
+    sdma d2h                         3.0        -       137     136          3
+    copyBufferBatch                  1.0      256        12      21          1
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 68%
+    normal  40 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +125.3 us after the gemm kernel, ends at 1.01x alone, gemm ends -0.01x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+           9.6    403.2  q2       256 wg  gemm
+         135.4    408.0  q3         1 wg  batchMemOp
+         414.7    435.5  q3       256 wg  copyBufferBatch
+         415.6    552.3  qsdma            sdma d2h
+         415.6    552.3  qsdma            sdma d2h
+         415.6    552.3  qsdma            sdma d2h
+      ... 1 more ops, the last ending at 604.6
+
+  AllGather 256MB (M=4224) ce gemm-then-comm
+    gemm kernel (256 wg): alone 248 us, overlapped 249 us (+0%, max 265, 0% of iterations over 1.25x), starts 9 us after the release
+    comm span: alone 223 us, overlapped 344 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         8      91         96
+    copyBufferBatch                  1.0      256        12      21          0
+    sdma d2h                         3.0        -       137     137          0
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 39%
+    normal  40 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +151.6 us after the gemm kernel, ends at 1.04x alone, gemm ends -0.03x alone later
+    median iteration (rank 0, us after the release, ops starting before the gemm kernel ends and 4 more):
+           8.2    257.2  q2       256 wg  gemm
+         161.7    266.0  q1         1 wg  batchMemOp
+         276.1    297.2  q1       256 wg  copyBufferBatch
+         276.7    413.6  qsdma            sdma d2h
+         276.7    413.6  qsdma            sdma d2h
+         276.7    413.6  qsdma            sdma d2h
+      ... 1 more ops, the last ending at 509.2
+
+  AllToAll 256MB (M=2432) default together-x0.5
+    gemm kernel (256 wg): alone 152 us, overlapped 243 us (+60%, max 260, 52% of iterations over 1.25x), starts 11 us after the release
+    comm span: alone 288 us, overlapped 463 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         7     115        154
+    sdma d2h                         3.0        -       137     137        136
+    copyBufferBatch                  1.0      256        22      21         11
+    copyBuffer                       1.0      256        76      77          0
+    share of the gemm kernel's window with an SDMA copy running 30%, with a comm CU kernel running 76%
+    normal  19 iterations: gemm 0.99x alone; first comm CU kernel (batchMemOp) starts +0.1 us after the gemm kernel, ends at 1.02x alone, gemm ends -0.01x alone later
+    slow    21 iterations: gemm 1.64x alone; first comm CU kernel (batchMemOp) starts +0.8 us after the gemm kernel, ends at 1.03x alone, gemm ends 0.63x alone later
+    median iteration (rank 3, us after the release, ops starting before the gemm kernel ends and 4 more):
+          11.3    256.3  q2       256 wg  gemm
+          11.7    167.8  q3         1 wg  batchMemOp
+         174.8    195.9  q3       256 wg  copyBufferBatch
+         175.5    314.2  qsdma            sdma d2h
+         175.5    314.2  qsdma            sdma d2h
+         175.5    314.2  qsdma            sdma d2h
+         387.4    415.2  q3         1 wg  batchMemOp
+         416.9    493.8  q3       256 wg  copyBuffer
+
+  AllToAll 256MB (M=5376) default together-x1
+    gemm kernel (256 wg): alone 293 us, overlapped 402 us (+38%, max 503, 50% of iterations over 1.25x), starts 11 us after the release
+    comm span: alone 267 us, overlapped 612 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         7     107        266
+    sdma d2h                         3.0        -       137     137        264
+    copyBufferBatch                  1.0      256        22      21         39
+    copyBuffer                       1.0      256        76      77          0
+    share of the gemm kernel's window with an SDMA copy running 29%, with a comm CU kernel running 83%
+    normal  20 iterations: gemm 1.01x alone; first comm CU kernel (batchMemOp) starts +0.0 us after the gemm kernel, ends at 0.99x alone, gemm ends 0.01x alone later
+    slow    20 iterations: gemm 1.61x alone; first comm CU kernel (batchMemOp) starts +1.0 us after the gemm kernel, ends at 1.00x alone, gemm ends 0.61x alone later
+    median iteration (rank 3, us after the release, ops starting before the gemm kernel ends and 4 more):
+          11.1    466.7  q3       256 wg  gemm
+          11.9    307.2  q2         1 wg  batchMemOp
+         314.4    335.8  q2       256 wg  copyBufferBatch
+         314.8    458.6  qsdma            sdma d2h
+         314.8    458.6  qsdma            sdma d2h
+         314.8    458.6  qsdma            sdma d2h
+         506.2   6129.8  q2         1 wg  batchMemOp
+        6131.7   6213.2  q2       256 wg  copyBuffer
+
+  AllToAll 256MB (M=10752) default together-x2
+    gemm kernel (256 wg): alone 588 us, overlapped 606 us (+3%, max 974, 38% of iterations over 1.25x), starts 12 us after the release
+    comm span: alone 288 us, overlapped 1058 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         6     418        609
+    sdma d2h                         3.0        -       138     136        157
+    copyBufferBatch                  1.0      256        22      21         10
+    copyBuffer                       1.0      256        76      77          1
+    share of the gemm kernel's window with an SDMA copy running 1%, with a comm CU kernel running 99%
+    normal  25 iterations: gemm 1.01x alone; first comm CU kernel (batchMemOp) starts +0.1 us after the gemm kernel, ends at 1.00x alone, gemm ends 0.01x alone later
+    slow    15 iterations: gemm 1.61x alone; first comm CU kernel (batchMemOp) starts -0.2 us after the gemm kernel, ends at 1.04x alone, gemm ends 0.59x alone later
+    median iteration (rank 2, us after the release, ops starting before the gemm kernel ends and 4 more):
+          11.6    624.6  q2       256 wg  gemm
+          11.7    611.2  q3         1 wg  batchMemOp
+         618.8    639.5  q3       256 wg  copyBufferBatch
+         620.3    756.0  qsdma            sdma d2h
+         620.3    756.0  qsdma            sdma d2h
+         620.3    756.0  qsdma            sdma d2h
+         824.6    995.6  q3         1 wg  batchMemOp
+         997.3   1074.5  q3       256 wg  copyBuffer
+
+  AllToAll 256MB (M=2432) default comm-holds-gemm
+    gemm kernel (256 wg): alone 155 us, overlapped 154 us (-0%, max 166, 0% of iterations over 1.25x), starts 118 us after the release
+    comm span: alone 303 us, overlapped 347 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    sdma d2h                         3.0        -       137     138        139
+    batchMemOp                       2.0        1         9      28         67
+    copyBufferBatch                  1.0      256        22      22          0
+    copyBuffer                       1.0      256        76      75          0
+    share of the gemm kernel's window with an SDMA copy running 30%, with a comm CU kernel running 43%
+    normal  40 iterations: gemm 0.99x alone; first comm CU kernel (batchMemOp) starts -107.5 us after the gemm kernel, ends at -0.64x alone, gemm ends 1.64x alone later
+    median iteration (rank 0, us after the release, ops starting before the gemm kernel ends and 4 more):
+           9.7     17.3  q3         1 wg  batchMemOp
+          24.4     46.0  q3       256 wg  copyBufferBatch
+          25.2    163.6  qsdma            sdma d2h
+          25.2    163.6  qsdma            sdma d2h
+          25.2    163.6  qsdma            sdma d2h
+         119.4    273.9  q1       256 wg  gemm
+         188.2    276.7  q3         1 wg  batchMemOp
+         278.2    352.3  q3       256 wg  copyBuffer
+
+  AllToAll 256MB (M=5376) default comm-then-gemm
+    gemm kernel (256 wg): alone 292 us, overlapped 303 us (+4%, max 489, 25% of iterations over 1.25x), starts 187 us after the release
+    comm span: alone 273 us, overlapped 558 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         8      12        160
+    copyBuffer                       1.0      256        76     100        130
+    copyBufferBatch                  1.0      256        22      22          0
+    sdma d2h                         3.0        -       137     137          0
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 88%
+    normal  30 iterations: gemm 1.02x alone; first comm CU kernel (batchMemOp) starts -176.9 us after the gemm kernel, ends at -0.57x alone, gemm ends 1.60x alone later
+    slow    10 iterations: gemm 1.64x alone; first comm CU kernel (batchMemOp) starts -176.5 us after the gemm kernel, ends at -0.57x alone, gemm ends 2.22x alone later
+    median iteration (rank 2, us after the release, ops starting before the gemm kernel ends and 4 more):
+          11.0     15.9  q2         1 wg  batchMemOp
+          23.3     44.9  q2       256 wg  copyBufferBatch
+          24.1    160.6  qsdma            sdma d2h
+          24.1    160.6  qsdma            sdma d2h
+          24.1    160.6  qsdma            sdma d2h
+         187.8    491.1  q1       256 wg  gemm
+         224.3    485.2  q2         1 wg  batchMemOp
+         486.7    563.2  q2       256 wg  copyBuffer
+
+  AllToAll 256MB (M=10752) default gemm-holds-comm
+    gemm kernel (256 wg): alone 595 us, overlapped 590 us (-1%, max 623, 0% of iterations over 1.25x), starts 10 us after the release
+    comm span: alone 305 us, overlapped 693 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         8     208        410
+    sdma d2h                         3.0        -       137     137          8
+    copyBufferBatch                  1.0      256        22      21          3
+    copyBuffer                       1.0      256        76      77          0
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 70%
+    normal  40 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +175.5 us after the gemm kernel, ends at 1.01x alone, gemm ends -0.02x alone later
+    median iteration (rank 0, us after the release, ops starting before the gemm kernel ends and 4 more):
+          10.0    599.9  q1       256 wg  gemm
+         183.0    611.7  q2         1 wg  batchMemOp
+         618.6    644.7  q2       256 wg  copyBufferBatch
+         619.3    758.8  qsdma            sdma d2h
+         619.3    758.8  qsdma            sdma d2h
+         619.3    758.8  qsdma            sdma d2h
+      ... 2 more ops, the last ending at 895.2
+
+  AllToAll 256MB (M=5376) default gemm-then-comm
+    gemm kernel (256 wg): alone 295 us, overlapped 293 us (-1%, max 311, 0% of iterations over 1.25x), starts 9 us after the release
+    comm span: alone 306 us, overlapped 417 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         8      82        115
+    copyBufferBatch                  1.0      256        22      21          0
+    sdma d2h                         3.0        -       137     136          0
+    copyBuffer                       1.0      256        76      77          0
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 40%
+    normal  40 iterations: gemm 0.99x alone; first comm CU kernel (batchMemOp) starts +177.3 us after the gemm kernel, ends at 1.02x alone, gemm ends -0.03x alone later
+    median iteration (rank 0, us after the release, ops starting before the gemm kernel ends and 4 more):
+           9.7    303.1  q1       256 wg  gemm
+         184.2    309.5  q3         1 wg  batchMemOp
+         316.2    337.0  q3       256 wg  copyBufferBatch
+         317.0    453.0  qsdma            sdma d2h
+         317.0    453.0  qsdma            sdma d2h
+         317.0    453.0  qsdma            sdma d2h
+      ... 2 more ops, the last ending at 592.5
+
+  AllToAll 256MB (M=1920) ce together-x0.5
+    gemm kernel (256 wg): alone 105 us, overlapped 109 us (+4%, max 169, 45% of iterations over 1.25x), starts 11 us after the release
+    comm span: alone 226 us, overlapped 308 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         7      66        103
+    sdma d2h                         3.0        -       137     136         71
+    copyBufferBatch                  1.0      256        12      21         11
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 98%
+    normal  22 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +0.1 us after the gemm kernel, ends at 1.02x alone, gemm ends -0.01x alone later
+    slow    18 iterations: gemm 1.57x alone; first comm CU kernel (batchMemOp) starts +0.8 us after the gemm kernel, ends at 1.00x alone, gemm ends 0.57x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+          11.1    119.1  q3         1 wg  batchMemOp
+          11.1    120.2  q2       256 wg  gemm
+         128.1    148.5  q3       256 wg  copyBufferBatch
+         128.3    264.2  qsdma            sdma d2h
+         128.3    264.2  qsdma            sdma d2h
+         128.3    264.2  qsdma            sdma d2h
+      ... 1 more ops, the last ending at 324.9
+
+  AllToAll 256MB (M=3840) ce together-x1
+    gemm kernel (256 wg): alone 208 us, overlapped 217 us (+4%, max 350, 45% of iterations over 1.25x), starts 11 us after the release
+    comm span: alone 218 us, overlapped 429 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         7     176        209
+    sdma d2h                         3.0        -       137     137        160
+    copyBufferBatch                  1.0      256        12      21         10
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 98%
+    normal  22 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +0.1 us after the gemm kernel, ends at 1.01x alone, gemm ends -0.00x alone later
+    slow    18 iterations: gemm 1.63x alone; first comm CU kernel (batchMemOp) starts +0.9 us after the gemm kernel, ends at 1.02x alone, gemm ends 0.62x alone later
+    median iteration (rank 2, us after the release, ops starting before the gemm kernel ends and 4 more):
+          11.7    228.9  q2       256 wg  gemm
+          11.7    231.5  q1         1 wg  batchMemOp
+         238.3    258.9  q1       256 wg  copyBufferBatch
+         239.0    376.0  qsdma            sdma d2h
+         239.0    376.0  qsdma            sdma d2h
+         239.0    376.0  qsdma            sdma d2h
+      ... 1 more ops, the last ending at 420.3
+
+  AllToAll 256MB (M=7552) ce together-x2
+    gemm kernel (256 wg): alone 417 us, overlapped 425 us (+2%, max 692, 30% of iterations over 1.25x), starts 12 us after the release
+    comm span: alone 201 us, overlapped 703 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         7     126        378
+    sdma d2h                         3.0        -       137     138        174
+    copyBufferBatch                  1.0      256        12      21         48
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 98%
+    normal  28 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +0.2 us after the gemm kernel, ends at 1.01x alone, gemm ends 0.00x alone later
+    slow    12 iterations: gemm 1.63x alone; first comm CU kernel (batchMemOp) starts -0.2 us after the gemm kernel, ends at 1.04x alone, gemm ends 0.60x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+          15.4    440.7  q2       256 wg  gemm
+          15.5    435.3  q1         1 wg  batchMemOp
+         442.2    463.0  q1       256 wg  copyBufferBatch
+         442.5    580.2  qsdma            sdma d2h
+         442.5    580.2  qsdma            sdma d2h
+         442.5    580.2  qsdma            sdma d2h
+      ... 1 more ops, the last ending at 695.2
+
+  AllToAll 256MB (M=1920) ce comm-holds-gemm
+    gemm kernel (256 wg): alone 105 us, overlapped 108 us (+3%, max 115, 0% of iterations over 1.25x), starts 101 us after the release
+    comm span: alone 230 us, overlapped 226 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    sdma d2h                         3.0        -       137     140        199
+    batchMemOp                       2.0        1         8      10          7
+    copyBufferBatch                  1.0      256        12      22          0
+    share of the gemm kernel's window with an SDMA copy running 60%, with a comm CU kernel running 0%
+    normal  40 iterations: gemm 1.03x alone; first comm CU kernel (batchMemOp) starts -90.9 us after the gemm kernel, ends at -0.80x alone, gemm ends 1.83x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+          10.0     16.1  q3         1 wg  batchMemOp
+          25.0     46.5  q3       256 wg  copyBufferBatch
+          26.0    166.1  qsdma            sdma d2h
+          26.0    166.1  qsdma            sdma d2h
+          26.0    166.1  qsdma            sdma d2h
+         101.2    208.8  q2       256 wg  gemm
+         239.5    244.2  q3         1 wg  batchMemOp
+
+  AllToAll 256MB (M=3840) ce comm-then-gemm
+    gemm kernel (256 wg): alone 207 us, overlapped 209 us (+1%, max 221, 0% of iterations over 1.25x), starts 145 us after the release
+    comm span: alone 192 us, overlapped 349 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         7      55        156
+    sdma d2h                         3.0        -       137     138         51
+    copyBufferBatch                  1.0      256        12      22          0
+    share of the gemm kernel's window with an SDMA copy running 9%, with a comm CU kernel running 78%
+    normal  40 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts -135.1 us after the gemm kernel, ends at -0.62x alone, gemm ends 1.62x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+          10.2     20.6  q1         1 wg  batchMemOp
+          26.9     53.7  q1       256 wg  copyBufferBatch
+          27.6    168.6  qsdma            sdma d2h
+          27.6    168.6  qsdma            sdma d2h
+          27.6    168.6  qsdma            sdma d2h
+         148.9    357.7  q2       256 wg  gemm
+         198.6    360.8  q1         1 wg  batchMemOp
+
+  AllToAll 256MB (M=7552) ce gemm-holds-comm
+    gemm kernel (256 wg): alone 415 us, overlapped 417 us (+0%, max 440, 0% of iterations over 1.25x), starts 11 us after the release
+    comm span: alone 200 us, overlapped 492 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         7     184        283
+    sdma d2h                         3.0        -       137     137          2
+    copyBufferBatch                  1.0      256        12      21          1
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 68%
+    normal  40 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +132.4 us after the gemm kernel, ends at 1.03x alone, gemm ends -0.02x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+          10.1    427.5  q1       256 wg  gemm
+         143.0    438.6  q3         1 wg  batchMemOp
+         444.3    465.5  q3       256 wg  copyBufferBatch
+         446.1    582.5  qsdma            sdma d2h
+         446.1    582.5  qsdma            sdma d2h
+         446.1    582.5  qsdma            sdma d2h
+      ... 1 more ops, the last ending at 658.4
+
+  AllToAll 256MB (M=3840) ce gemm-then-comm
+    gemm kernel (256 wg): alone 207 us, overlapped 207 us (-0%, max 221, 0% of iterations over 1.25x), starts 9 us after the release
+    comm span: alone 185 us, overlapped 299 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    batchMemOp                       2.0        1         8      71         74
+    copyBufferBatch                  1.0      256        12      21          0
+    sdma d2h                         3.0        -       137     137          0
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 35%
+    normal  40 iterations: gemm 1.00x alone; first comm CU kernel (batchMemOp) starts +133.9 us after the gemm kernel, ends at 1.03x alone, gemm ends -0.03x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+           7.4    214.8  q2       256 wg  gemm
+         142.0    224.6  q1         1 wg  batchMemOp
+         234.6    255.6  q1       256 wg  copyBufferBatch
+         235.0    371.7  qsdma            sdma d2h
+         235.0    371.7  qsdma            sdma d2h
+         235.0    371.7  qsdma            sdma d2h
+      ... 1 more ops, the last ending at 441.0

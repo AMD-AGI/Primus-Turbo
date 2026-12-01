@@ -1,0 +1,7 @@
+[gpulock 16:16:25] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-ovbench-grid_smoke --ipc host --network host --privileged --group-add video --cap-add SY
+=== 16:16:25 host [-] --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --warmup 3 --iters 8
+=== 16:16:34 host exit 1
+[rank2]: Traceback (most recent call last):
+[rank2]: ImportError: cannot import name 'gemm_triton_kernel' from partially initialized module 'primus_turbo.triton.gemm.gemm_kernel' (most likely due to a circular import) (/opt/venv/lib/python3.12/site-packages/primus_turbo/triton/gemm/gemm_kernel.py)
+[rank1]: Traceback (most recent call last):
+[gpulock 16:16:34] done: exit 0, lock wait 0s, ran 9s; no other process on the locked GPUs

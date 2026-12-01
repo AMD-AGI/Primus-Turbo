@@ -52,7 +52,9 @@ Cases:
                quarter into the communication), comm-then-gemm (the communication's second half
                over the GEMM's first), gemm-holds-comm and gemm-then-comm (the same with the sides
                swapped); also both released together at each ratio. Scored against both sides alone
-               on the variant, with ``offset`` the measured start of the held side
+               on the variant, with ``offset`` the measured start of the held side. --gemm-grids
+               repeats it on the persistent Triton GEMM pinned to fewer workgroups than CUs, which
+               leaves the rest of the CUs to the communication
     tp         Megatron TP + sequence parallel on one --dense-model layer: forward AG->GEMM and
                GEMM->RS serial, chunked over two streams, and the async-TP fused op; backward of the
                column-parallel linears with Transformer Engine's bulk overlap (AG || dgrad, RS || wgrad)
@@ -115,6 +117,7 @@ MLA_COLS = ("name", "gemm", "comm", "floor", "unfused", "fused", "fused/floor")
 GEO_COLS = (
     "name",
     "variant",
+    "kernel",
     "geometry",
     "gemm",
     "comm",
@@ -125,6 +128,7 @@ GEO_COLS = (
     "ideal",
     "hidden",
     "speedup",
+    "check",
 )
 # (shape, GEMM / comm time, lead, the held side's delay as a share of the lead's own time)
 GEOMETRIES = (
@@ -133,7 +137,7 @@ GEOMETRIES = (
     ("gemm-holds-comm", 2.0, "gemm", 0.25),
     ("gemm-then-comm", 1.0, "gemm", 0.5),
 )
-WIDTH = {"name": 58, "variant": 12, "lead": 6, "geometry": 17}
+WIDTH = {"name": 58, "variant": 12, "lead": 6, "geometry": 17, "kernel": 12}
 RATIO_COLS = ("speedup", "best/floor", "fused/floor")
 
 
@@ -561,17 +565,42 @@ class Coll:
         return self.nbytes * factor / (us * 1e3)
 
 
+def triton_gemm(grid):
+    """C = A @ B^T on Primus-Turbo's persistent Triton BF16 kernel, pinned to ``grid`` workgroups in
+    place of the grid its heuristic picks."""
+    import primus_turbo.triton.gemm.gemm_kernel as tk
+
+    select = tk.offline_select_bf16
+
+    def pinned(*args):
+        bm, bn, bk, gm, _, _, ca, cb = select(*args)
+        return bm, bn, bk, gm, grid, min(32, max(1, grid // tk.NUM_XCDS)), ca, cb
+
+    def fn(a, b, out):
+        tk.offline_select_bf16 = pinned
+        try:
+            tk.gemm_triton_kernel(a, b, trans_b=True, out=out)
+        finally:
+            tk.offline_select_bf16 = select
+
+    return fn
+
+
 class Gemm:
     """C = A @ B^T on [M, K] x [N, K], cycling over ``rotate`` copies of A and C so back-to-back calls
-    do not find their operands in cache. fp8 is Primus-Turbo tensorwise E4M3, quantization included."""
+    do not find their operands in cache. fp8 is Primus-Turbo tensorwise E4M3, quantization included.
+    ``grid`` > 0 runs bf16 on the persistent Triton kernel with that many workgroups (triton_gemm)."""
 
-    def __init__(self, M, N, K, dtype="bf16", rotate=1):
-        self.M, self.N, self.K, self.dtype = M, N, K, dtype
+    def __init__(self, M, N, K, dtype="bf16", rotate=1, grid=0):
+        self.M, self.N, self.K, self.dtype, self.grid = M, N, K, dtype, grid
         self.flops = 2 * M * N * K
         self.a = [rnd(M, K) for _ in range(rotate)]
         self.b = rnd(N, K)
         self.c = [empty(M, N) for _ in range(rotate)]
         self.calls = 0
+        if grid:
+            assert dtype == "bf16", "the Triton grid override is bf16 only"
+            self._triton = triton_gemm(grid)
         if dtype == "fp8":
             from primus_turbo.pytorch.core.low_precision import (
                 Float8QuantConfig,
@@ -588,6 +617,8 @@ class Gemm:
         self.calls += 1
         if self.dtype == "fp8":
             self.c[j] = self._fp8(self.a[j])
+        elif self.grid:
+            self._triton(self.a[j], self.b, self.c[j])
         else:
             torch.matmul(self.a[j], self.b.t(), out=self.c[j])
 
@@ -598,14 +629,14 @@ class Gemm:
         return out, (self._fp8(self.a[j]) if self.dtype == "fp8" else self.a[j] @ self.b.t())
 
 
-def fit_gemm(env, target_us, rate):
-    """A [M, nk] x [nk, nk] GEMM with M fitted to run about ``target_us``, refined once on its
-    measured time (the measured time is the max over ranks, so every rank picks the same M)."""
+def fit_gemm(env, target_us, rate, grid=0):
+    """A [M, nk] x [nk, nk] GEMM (``grid``: see Gemm) with M fitted to run about ``target_us``, refined
+    once on its measured time (the measured time is the max over ranks, so every rank picks the same M)."""
     args, nk = env.args, env.args.gemm_nk
 
     def build(m):
         m = min(max(GEMM_M_ALIGN, math.ceil(m / GEMM_M_ALIGN) * GEMM_M_ALIGN), GEMM_M_MAX)
-        g = Gemm(m, nk, nk, args.gemm_dtype, args.rotate)
+        g = Gemm(m, nk, nk, args.gemm_dtype, args.rotate, grid)
         return g, measure(env, gemm=g)["g"]
 
     gemm, t = build(target_us * rate / (2 * nk * nk))
@@ -1055,10 +1086,10 @@ def case_knobs(env, rep):
 
 
 def case_geometry(env, rep):
-    """Every --colls collective at each size, per variant, in the four overlap shapes of GEOMETRIES
-    and released together at each of their time ratios. The GEMMs and delays are sized to the
-    variant's own communication time, and each point is scored against both sides alone, measured on
-    the variant just before it; ``ideal`` counts the measured offset."""
+    """Every --colls collective at each size, per variant and --gemm-grids GEMM kernel, in the four
+    overlap shapes of GEOMETRIES and released together at each of their time ratios. The GEMMs and
+    delays are sized to the variant's own communication time, and each point is scored against both
+    sides alone, measured on the variant just before it; ``ideal`` counts the measured offset."""
     args, rate = env.args, env.gemm_rate()
     ratios = sorted({ratio for _, ratio, _, _ in GEOMETRIES})
     shapes = [(f"together-x{r:g}", r, "none", 0.0) for r in ratios] + list(GEOMETRIES)
@@ -1068,44 +1099,49 @@ def case_geometry(env, rep):
             for v in _variants(args.variants):
                 comm, gs = coll.fn(env.group(v)), env.gemm_stream(v)
                 tc0 = measure(env, comm=comm)["c"]
-                gemms = {r: fit_gemm(env, r * tc0, rate)[0] for r in ratios}
-                for shape, ratio, lead, frac in shapes:
-                    gemm = gemms[ratio]
-                    tg = measure(env, gemm=gemm, gstream=gs)["g"]
-                    tc = measure(env, comm=comm)["c"]
-                    first, second = (tg, tc) if lead == "gemm" else (tc, tg)
-                    m = measure(env, gemm=gemm, comm=comm, gstream=gs, lead=lead, delay_us=frac * first)
-                    offset = m.get("offset", 0.0)
-                    ideal = max(tg, tc) if lead == "none" else max(first, offset + second)
-                    serial = tg + tc
-                    row = {
-                        "name": f"{COLL_NAMES[kind]} {mb}MB (M={gemm.M})",
-                        "variant": v.spec,
-                        "geometry": shape,
-                        "gemm": tg,
-                        "comm": tc,
-                        "offset": offset,
-                        "ov": m["span"],
-                        "gemm@ov": m["g"],
-                        "comm@ov": m["c"],
-                        "ideal": ideal,
-                        "hidden": (serial - m["span"]) / (serial - ideal) if serial > ideal else float("nan"),
-                        "speedup": serial / m["span"],
-                    }
-                    extra = {
-                        "coll": kind,
-                        "size_mb": mb,
-                        "ratio_target": ratio,
-                        "lead": lead,
-                        "lead_frac": frac,
-                        "delay": args.delay,
-                        "M": gemm.M,
-                        "N": gemm.N,
-                        "K": gemm.K,
-                    }
-                    rep.emit("geometry", GEO_COLS, {**row, **extra})
-                del gemms
-                torch.cuda.empty_cache()
+                for grid in args.gemm_grids:
+                    gemms = {r: fit_gemm(env, r * tc0, rate, grid)[0] for r in ratios}
+                    checks = {r: check_pair(env, g, comm, gs) for r, g in gemms.items()} if args.check else {}
+                    for shape, ratio, lead, frac in shapes:
+                        gemm = gemms[ratio]
+                        tg = measure(env, gemm=gemm, gstream=gs)["g"]
+                        tc = measure(env, comm=comm)["c"]
+                        first, second = (tg, tc) if lead == "gemm" else (tc, tg)
+                        m = measure(env, gemm=gemm, comm=comm, gstream=gs, lead=lead, delay_us=frac * first)
+                        offset = m.get("offset", 0.0)
+                        ideal = max(tg, tc) if lead == "none" else max(first, offset + second)
+                        serial = tg + tc
+                        row = {
+                            "name": f"{COLL_NAMES[kind]} {mb}MB (M={gemm.M})",
+                            "variant": v.spec,
+                            "kernel": f"triton-{grid}" if grid else "hipblaslt",
+                            "geometry": shape,
+                            "gemm": tg,
+                            "comm": tc,
+                            "offset": offset,
+                            "ov": m["span"],
+                            "gemm@ov": m["g"],
+                            "comm@ov": m["c"],
+                            "ideal": ideal,
+                            "hidden": (serial - m["span"]) / (serial - ideal) if serial > ideal else math.nan,
+                            "speedup": serial / m["span"],
+                            "check": checks.get(ratio),
+                        }
+                        extra = {
+                            "coll": kind,
+                            "size_mb": mb,
+                            "ratio_target": ratio,
+                            "lead": lead,
+                            "lead_frac": frac,
+                            "delay": args.delay,
+                            "gemm_grid": grid,
+                            "M": gemm.M,
+                            "N": gemm.N,
+                            "K": gemm.K,
+                        }
+                        rep.emit("geometry", GEO_COLS, {**row, **extra})
+                    del gemms
+                    torch.cuda.empty_cache()
             coll.release()
             del coll
             torch.cuda.empty_cache()
@@ -1438,6 +1474,13 @@ def main():
     parser.add_argument("--baseline-gemm", nargs="+", type=int, default=[4096, 8192, 16384])
     parser.add_argument("--gemm-nk", type=int, default=8192)
     parser.add_argument("--gemm-dtype", default="bf16", choices=["bf16", "fp8"])
+    parser.add_argument(
+        "--gemm-grids",
+        nargs="+",
+        type=int,
+        default=[0],
+        help="geometry: 0 = torch.matmul (hipBLASLt), N = the persistent Triton GEMM on N workgroups",
+    )
     parser.add_argument("--rotate", type=int, default=2, help="copies of the synthetic GEMM's A and C")
     parser.add_argument("--check", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--dense-model", default="Llama-2-70B", choices=sorted(DenseModelConfigs))

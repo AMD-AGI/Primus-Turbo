@@ -1,0 +1,261 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:16:26.078000 11 torch/distributed/run.py:982] 
+W1201 16:16:26.078000 11 torch/distributed/run.py:982] *****************************************
+W1201 16:16:26.078000 11 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:16:26.078000 11 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== geometry  (us, max over ranks, 4 ranks)
+name                                                      variant     kernel      geometry               gemm      comm    offset        ov   gemm@ov   comm@ov     ideal    hidden   speedup     check
+AllGather 256MB (M=5120)                                  ce          hipblaslt   together-x0.5          87.8     171.5       0.0     250.2     139.7     250.2     171.5       10%     1.04x      PASS
+AllGather 256MB (M=7424)                                  ce          hipblaslt   together-x1           129.2     172.6       0.0     237.1     140.1     237.1     172.6       50%     1.27x      PASS
+AllGather 256MB (M=22912)                                 ce          hipblaslt   together-x2           348.2     173.3       0.0     586.9     586.8     505.9     348.2      -38%     0.89x      PASS
+AllGather 256MB (M=5120)                                  ce          hipblaslt   comm-holds-gemm        88.4     170.4      42.2     175.8     122.9     175.8     170.4       94%     1.47x      PASS
+AllGather 256MB (M=7424)                                  ce          hipblaslt   comm-then-gemm        129.8     171.4      85.8     245.2     159.5     199.5     215.6       65%     1.23x      PASS
+AllGather 256MB (M=22912)                                 ce          hipblaslt   gemm-holds-comm       349.4     170.5      88.1     508.4     350.0     421.6     349.4        7%     1.02x      PASS
+AllGather 256MB (M=7424)                                  ce          hipblaslt   gemm-then-comm        130.9     171.4      65.3     263.6     134.4     198.6     236.8       59%     1.15x      PASS
+[rank2]:W1201 16:16:30.803000 179 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank2]:W1201 16:16:30.805000 179 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:16:30.805000 179 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 16:16:30.805000 179 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:16:30.805000 179 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 16:16:30.805000 179 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:16:30.805000 179 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:16:30.816000 178 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank0]:W1201 16:16:30.816000 177 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank1]:W1201 16:16:30.817000 178 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:16:30.817000 178 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:16:30.817000 178 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:16:30.817000 178 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:16:30.817000 178 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:16:30.817000 178 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:16:30.817000 177 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:16:30.817000 177 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:16:30.818000 177 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:16:30.818000 177 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:16:30.818000 177 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:16:30.818000 177 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:16:30.831000 180 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank3]:W1201 16:16:30.832000 180 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:16:30.833000 180 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:16:30.833000 180 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:16:30.833000 180 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:16:30.833000 180 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:16:30.833000 180 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+[rank2]: Traceback (most recent call last):
+[rank2]:   File "/runs/grid_smoke/bench.py", line 1526, in <module>
+[rank2]:     main()
+[rank2]:   File "/runs/grid_smoke/bench.py", line 1519, in main
+[rank2]:     CASES[case](env, rep)
+[rank2]:   File "/runs/grid_smoke/bench.py", line 1103, in case_geometry
+[rank2]:     gemms = {r: fit_gemm(env, r * tc0, rate, grid)[0] for r in ratios}
+[rank2]:                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank2]:   File "/runs/grid_smoke/bench.py", line 642, in fit_gemm
+[rank2]:     gemm, t = build(target_us * rate / (2 * nk * nk))
+[rank2]:               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank2]:   File "/runs/grid_smoke/bench.py", line 639, in build
+[rank2]:     g = Gemm(m, nk, nk, args.gemm_dtype, args.rotate, grid)
+[rank2]:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank2]:   File "/runs/grid_smoke/bench.py", line 603, in __init__
+[rank2]:     self._triton = triton_gemm(grid)
+[rank2]:                    ^^^^^^^^^^^^^^^^^
+[rank2]:   File "/runs/grid_smoke/bench.py", line 571, in triton_gemm
+[rank2]:     import primus_turbo.triton.gemm.gemm_kernel as tk
+[rank2]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/triton/gemm/gemm_kernel.py", line 32, in <module>
+[rank2]:     from primus_turbo.pytorch.core.utils import is_gfx950
+[rank2]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/__init__.py", line 11, in <module>
+[rank2]:     import primus_turbo.pytorch.modules
+[rank2]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/modules/__init__.py", line 7, in <module>
+[rank2]:     from .attention import *
+[rank2]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/modules/attention.py", line 12, in <module>
+[rank2]:     from primus_turbo.pytorch.ops.attention import (
+[rank2]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/ops/__init__.py", line 22, in <module>
+[rank2]:     from .gemm import *
+[rank2]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/ops/gemm.py", line 12, in <module>
+[rank2]:     from primus_turbo.pytorch.kernels.gemm.gemm_impl import gemm_accum_impl, gemm_impl
+[rank2]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/kernels/gemm/gemm_impl.py", line 21, in <module>
+[rank2]:     from primus_turbo.triton.gemm.gemm_kernel import gemm_triton_kernel
+[rank2]: ImportError: cannot import name 'gemm_triton_kernel' from partially initialized module 'primus_turbo.triton.gemm.gemm_kernel' (most likely due to a circular import) (/opt/venv/lib/python3.12/site-packages/primus_turbo/triton/gemm/gemm_kernel.py)
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+[rank1]: Traceback (most recent call last):
+[rank1]:   File "/runs/grid_smoke/bench.py", line 1526, in <module>
+[rank1]:     main()
+[rank1]:   File "/runs/grid_smoke/bench.py", line 1519, in main
+[rank1]:     CASES[case](env, rep)
+[rank1]:   File "/runs/grid_smoke/bench.py", line 1103, in case_geometry
+[rank1]:     gemms = {r: fit_gemm(env, r * tc0, rate, grid)[0] for r in ratios}
+[rank1]:                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank1]:   File "/runs/grid_smoke/bench.py", line 642, in fit_gemm
+[rank1]:     gemm, t = build(target_us * rate / (2 * nk * nk))
+[rank1]:               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank1]:   File "/runs/grid_smoke/bench.py", line 639, in build
+[rank1]:     g = Gemm(m, nk, nk, args.gemm_dtype, args.rotate, grid)
+[rank1]:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank1]:   File "/runs/grid_smoke/bench.py", line 603, in __init__
+[rank1]:     self._triton = triton_gemm(grid)
+[rank1]:                    ^^^^^^^^^^^^^^^^^
+[rank1]:   File "/runs/grid_smoke/bench.py", line 571, in triton_gemm
+[rank1]:     import primus_turbo.triton.gemm.gemm_kernel as tk
+[rank1]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/triton/gemm/gemm_kernel.py", line 32, in <module>
+[rank1]:     from primus_turbo.pytorch.core.utils import is_gfx950
+[rank1]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/__init__.py", line 11, in <module>
+[rank1]:     import primus_turbo.pytorch.modules
+[rank1]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/modules/__init__.py", line 7, in <module>
+[rank1]:     from .attention import *
+[rank1]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/modules/attention.py", line 12, in <module>
+[rank1]:     from primus_turbo.pytorch.ops.attention import (
+[rank1]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/ops/__init__.py", line 22, in <module>
+[rank1]:     from .gemm import *
+[rank1]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/ops/gemm.py", line 12, in <module>
+[rank1]:     from primus_turbo.pytorch.kernels.gemm.gemm_impl import gemm_accum_impl, gemm_impl
+[rank1]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/kernels/gemm/gemm_impl.py", line 21, in <module>
+[rank1]:     from primus_turbo.triton.gemm.gemm_kernel import gemm_triton_kernel
+[rank1]: ImportError: cannot import name 'gemm_triton_kernel' from partially initialized module 'primus_turbo.triton.gemm.gemm_kernel' (most likely due to a circular import) (/opt/venv/lib/python3.12/site-packages/primus_turbo/triton/gemm/gemm_kernel.py)
+[rank0]: Traceback (most recent call last):
+[rank0]:   File "/runs/grid_smoke/bench.py", line 1526, in <module>
+[rank0]:     main()
+[rank0]:   File "/runs/grid_smoke/bench.py", line 1519, in main
+[rank0]:     CASES[case](env, rep)
+[rank0]:   File "/runs/grid_smoke/bench.py", line 1103, in case_geometry
+[rank0]:     gemms = {r: fit_gemm(env, r * tc0, rate, grid)[0] for r in ratios}
+[rank0]:                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank0]:   File "/runs/grid_smoke/bench.py", line 642, in fit_gemm
+[rank0]:     gemm, t = build(target_us * rate / (2 * nk * nk))
+[rank0]:               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank0]:   File "/runs/grid_smoke/bench.py", line 639, in build
+[rank0]:     g = Gemm(m, nk, nk, args.gemm_dtype, args.rotate, grid)
+[rank0]:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank0]:   File "/runs/grid_smoke/bench.py", line 603, in __init__
+[rank0]:     self._triton = triton_gemm(grid)
+[rank0]:                    ^^^^^^^^^^^^^^^^^
+[rank0]:   File "/runs/grid_smoke/bench.py", line 571, in triton_gemm
+[rank0]:     import primus_turbo.triton.gemm.gemm_kernel as tk
+[rank0]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/triton/gemm/gemm_kernel.py", line 32, in <module>
+[rank0]:     from primus_turbo.pytorch.core.utils import is_gfx950
+[rank0]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/__init__.py", line 11, in <module>
+[rank0]:     import primus_turbo.pytorch.modules
+[rank0]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/modules/__init__.py", line 7, in <module>
+[rank0]:     from .attention import *
+[rank0]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/modules/attention.py", line 12, in <module>
+[rank0]:     from primus_turbo.pytorch.ops.attention import (
+[rank0]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/ops/__init__.py", line 22, in <module>
+[rank0]:     from .gemm import *
+[rank0]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/ops/gemm.py", line 12, in <module>
+[rank0]:     from primus_turbo.pytorch.kernels.gemm.gemm_impl import gemm_accum_impl, gemm_impl
+[rank0]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/kernels/gemm/gemm_impl.py", line 21, in <module>
+[rank0]:     from primus_turbo.triton.gemm.gemm_kernel import gemm_triton_kernel
+[rank0]: ImportError: cannot import name 'gemm_triton_kernel' from partially initialized module 'primus_turbo.triton.gemm.gemm_kernel' (most likely due to a circular import) (/opt/venv/lib/python3.12/site-packages/primus_turbo/triton/gemm/gemm_kernel.py)
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+[rank3]: Traceback (most recent call last):
+[rank3]:   File "/runs/grid_smoke/bench.py", line 1526, in <module>
+[rank3]:     main()
+[rank3]:   File "/runs/grid_smoke/bench.py", line 1519, in main
+[rank3]:     CASES[case](env, rep)
+[rank3]:   File "/runs/grid_smoke/bench.py", line 1103, in case_geometry
+[rank3]:     gemms = {r: fit_gemm(env, r * tc0, rate, grid)[0] for r in ratios}
+[rank3]:                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank3]:   File "/runs/grid_smoke/bench.py", line 642, in fit_gemm
+[rank3]:     gemm, t = build(target_us * rate / (2 * nk * nk))
+[rank3]:               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank3]:   File "/runs/grid_smoke/bench.py", line 639, in build
+[rank3]:     g = Gemm(m, nk, nk, args.gemm_dtype, args.rotate, grid)
+[rank3]:         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank3]:   File "/runs/grid_smoke/bench.py", line 603, in __init__
+[rank3]:     self._triton = triton_gemm(grid)
+[rank3]:                    ^^^^^^^^^^^^^^^^^
+[rank3]:   File "/runs/grid_smoke/bench.py", line 571, in triton_gemm
+[rank3]:     import primus_turbo.triton.gemm.gemm_kernel as tk
+[rank3]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/triton/gemm/gemm_kernel.py", line 32, in <module>
+[rank3]:     from primus_turbo.pytorch.core.utils import is_gfx950
+[rank3]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/__init__.py", line 11, in <module>
+[rank3]:     import primus_turbo.pytorch.modules
+[rank3]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/modules/__init__.py", line 7, in <module>
+[rank3]:     from .attention import *
+[rank3]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/modules/attention.py", line 12, in <module>
+[rank3]:     from primus_turbo.pytorch.ops.attention import (
+[rank3]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/ops/__init__.py", line 22, in <module>
+[rank3]:     from .gemm import *
+[rank3]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/ops/gemm.py", line 12, in <module>
+[rank3]:     from primus_turbo.pytorch.kernels.gemm.gemm_impl import gemm_accum_impl, gemm_impl
+[rank3]:   File "/opt/venv/lib/python3.12/site-packages/primus_turbo/pytorch/kernels/gemm/gemm_impl.py", line 21, in <module>
+[rank3]:     from primus_turbo.triton.gemm.gemm_kernel import gemm_triton_kernel
+[rank3]: ImportError: cannot import name 'gemm_triton_kernel' from partially initialized module 'primus_turbo.triton.gemm.gemm_kernel' (most likely due to a circular import) (/opt/venv/lib/python3.12/site-packages/primus_turbo/triton/gemm/gemm_kernel.py)
+W1201 16:16:33.640000 11 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 179 closing signal SIGTERM
+W1201 16:16:33.640000 11 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 180 closing signal SIGTERM
+E1201 16:16:33.817000 11 torch/distributed/elastic/multiprocessing/api.py:1002] failed (exitcode: 1) local_rank: 0 (pid: 177) of binary: /opt/venv/bin/python3
+Traceback (most recent call last):
+  File "/opt/venv/bin/torchrun", line 10, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 380, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1138, in main
+    run(args)
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1129, in run
+    elastic_launch(
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 197, in __call__
+    return launch_agent(
+           ^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 386, in launch_agent
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+============================================================
+/runs/grid_smoke/bench.py FAILED
+------------------------------------------------------------
+Failures:
+[1]:
+  time      : 2026-12-01_16:16:33
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 1 (local_rank: 1)
+  exitcode  : 1 (pid: 178) 
+  error_file: <N/A>
+  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html
+[2]:
+  time      : 2026-12-01_16:16:33
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 2 (local_rank: 2)
+  exitcode  : 1 (pid: 179) 
+  error_file: <N/A>
+  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html
+[3]:
+  time      : 2026-12-01_16:16:33
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 3 (local_rank: 3)
+  exitcode  : -15 (pid: 180)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 180
+------------------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  time      : 2026-12-01_16:16:33
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 0 (local_rank: 0)
+  exitcode  : 1 (pid: 177) 
+  error_file: <N/A>
+  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html
+============================================================

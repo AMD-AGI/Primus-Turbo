@@ -1,0 +1,6562 @@
+[
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=2688) default together-x0.5",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 164.176,
+  "gemm_ov": 183.0745,
+  "gemm_ov_max": 276.694,
+  "slow_share": 0.4,
+  "gemm_wake": 11.11,
+  "comm_alone": 314.431,
+  "comm_ov": 458.2545,
+  "sdma_share": 0.32076155711864296,
+  "cu_share": 0.9410098590081984,
+  "ops": [
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.406,
+    "ov": 136.625,
+    "in_gemm": 205.94377500000002
+   },
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 8.913,
+    "ov": 49.0135,
+    "in_gemm": 134.57755
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 21.913,
+    "ov": 21.1115,
+    "in_gemm": 41.69255
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 75.8335,
+    "ov": 76.775,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 24,
+    "gemm": 1.0225135601706354,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.261,
+    "first_end": 0.9956508125798758,
+    "tail": 0.0011870943031430325
+   },
+   "slow": {
+    "n": 16,
+    "gemm": 1.6273458689948734,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.6635,
+    "first_end": 1.013100254678168,
+    "tail": 0.6126891595322167
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 183.2,
+    "ops": [
+     {
+      "t0": 10.0,
+      "t1": 193.2,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.0,
+      "t1": 19.9,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 29.3,
+      "t1": 214.0,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 29.8,
+      "t1": 183.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 29.8,
+      "t1": 183.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 29.8,
+      "t1": 183.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 264.6,
+      "t1": 269.8,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 271.2,
+      "t1": 347.6,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 2,
+    "gemm_us": 167.7,
+    "ops": [
+     {
+      "t0": 11.6,
+      "t1": 178.9,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 11.7,
+      "t1": 179.4,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 186.1,
+      "t1": 207.7,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 186.6,
+      "t1": 322.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 186.6,
+      "t1": 322.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 186.6,
+      "t1": 322.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 381.3,
+      "t1": 386.4,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 388.0,
+      "t1": 465.1,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 2,
+    "gemm_us": 270.8,
+    "ops": [
+     {
+      "t0": 15.8,
+      "t1": 286.6,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 16.5,
+      "t1": 176.1,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 183.4,
+      "t1": 206.1,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 184.4,
+      "t1": 321.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 184.4,
+      "t1": 321.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 184.4,
+      "t1": 321.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 372.6,
+      "t1": 383.0,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 384.7,
+      "t1": 465.9,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=5760) default together-x1",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 309.46375,
+  "gemm_ov": 327.8705,
+  "gemm_ov_max": 528.151,
+  "slow_share": 0.45,
+  "gemm_wake": 11.317,
+  "comm_alone": 299.688,
+  "comm_ov": 624.9065,
+  "sdma_share": 0.2648431959529516,
+  "cu_share": 0.9686121225445767,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.251,
+    "ov": 67.561,
+    "in_gemm": 286.14335
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.9065,
+    "ov": 136.70499999999998,
+    "in_gemm": 234.85905000000002
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 22.033,
+    "ov": 21.351999999999997,
+    "in_gemm": 40.407525
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 76.1945,
+    "ov": 76.9555,
+    "in_gemm": 0.9980249999999999
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 22,
+    "gemm": 1.0027565084226646,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.02,
+    "first_end": 0.9911520666960574,
+    "tail": 0.005367191461302956
+   },
+   "slow": {
+    "n": 18,
+    "gemm": 1.643720030664549,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.649,
+    "first_end": 1.0342667321886172,
+    "tail": 0.6180676731321354
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 2,
+    "gemm_us": 327.9,
+    "ops": [
+     {
+      "t0": 11.8,
+      "t1": 346.8,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 11.8,
+      "t1": 339.7,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 354.4,
+      "t1": 376.2,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 355.4,
+      "t1": 492.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 355.4,
+      "t1": 492.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 355.4,
+      "t1": 492.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 564.8,
+      "t1": 570.3,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 572.3,
+      "t1": 649.4,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 312.9,
+    "ops": [
+     {
+      "t0": 10.9,
+      "t1": 323.8,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.0,
+      "t1": 332.5,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 339.1,
+      "t1": 360.0,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 340.1,
+      "t1": 476.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 340.1,
+      "t1": 476.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 340.1,
+      "t1": 476.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 496.9,
+      "t1": 568.4,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 569.4,
+      "t1": 648.4,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 0,
+    "gemm_us": 503.6,
+    "ops": [
+     {
+      "t0": 15.3,
+      "t1": 518.8,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 15.9,
+      "t1": 314.1,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 321.0,
+      "t1": 342.2,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 321.6,
+      "t1": 457.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 321.6,
+      "t1": 457.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 321.6,
+      "t1": 457.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 498.6,
+      "t1": 504.2,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 505.7,
+      "t1": 582.2,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=11520) default together-x2",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 627.5805,
+  "gemm_ov": 655.8415,
+  "gemm_ov_max": 1045.044,
+  "slow_share": 0.425,
+  "gemm_wake": 11.357,
+  "comm_alone": 295.451,
+  "comm_ov": 1069.301,
+  "sdma_share": 0.1311055241867849,
+  "cu_share": 0.9844417421324743,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.351,
+    "ov": 188.44299999999998,
+    "in_gemm": 566.41455
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.1655,
+    "ov": 136.78449999999998,
+    "in_gemm": 228.87675
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 21.9125,
+    "ov": 21.592,
+    "in_gemm": 75.46922500000001
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 76.4345,
+    "ov": 76.9555,
+    "in_gemm": 12.1783
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 23,
+    "gemm": 1.0035499251199609,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.04,
+    "first_end": 0.9828513642470885,
+    "tail": 0.01549077933621489
+   },
+   "slow": {
+    "n": 17,
+    "gemm": 1.6240035319326211,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.597,
+    "first_end": 0.9786639066795171,
+    "tail": 0.6356413704575323
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 2,
+    "gemm_us": 656.7,
+    "ops": [
+     {
+      "t0": 11.8,
+      "t1": 668.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.8,
+      "t1": 652.3,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 659.5,
+      "t1": 680.6,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 660.3,
+      "t1": 797.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 660.3,
+      "t1": 797.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 660.3,
+      "t1": 797.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 922.5,
+      "t1": 993.7,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 995.0,
+      "t1": 1072.4,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 628.8,
+    "ops": [
+     {
+      "t0": 11.2,
+      "t1": 640.0,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.4,
+      "t1": 650.8,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 660.0,
+      "t1": 680.7,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 660.9,
+      "t1": 796.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 660.9,
+      "t1": 796.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 660.9,
+      "t1": 796.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 850.1,
+      "t1": 1018.1,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1019.2,
+      "t1": 1095.7,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 1,
+    "gemm_us": 1026.5,
+    "ops": [
+     {
+      "t0": 9.4,
+      "t1": 1035.9,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 10.7,
+      "t1": 624.6,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 631.5,
+      "t1": 656.1,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 631.9,
+      "t1": 768.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 631.9,
+      "t1": 768.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 631.9,
+      "t1": 768.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1007.3,
+      "t1": 1012.2,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1013.1,
+      "t1": 1091.5,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=2688) default comm-holds-gemm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 163.72525000000002,
+  "gemm_ov": 166.129,
+  "gemm_ov_max": 175.663,
+  "slow_share": 0.0,
+  "gemm_wake": 113.107,
+  "comm_alone": 273.508,
+  "comm_ov": 353.872,
+  "sdma_share": 0.30121828267163686,
+  "cu_share": 0.38889657404516775,
+  "ops": [
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.1655,
+    "ov": 137.406,
+    "in_gemm": 154.48725
+   },
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.171,
+    "ov": 27.421,
+    "in_gemm": 65.94097500000001
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 75.874,
+    "ov": 75.032,
+    "in_gemm": 0.008
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 21.952,
+    "ov": 21.933,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.011106184361528,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -102.32050000000001,
+    "first_end": -0.5758017154896797,
+    "tail": 1.5936185072025795
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 166.2,
+    "ops": [
+     {
+      "t0": 10.1,
+      "t1": 19.9,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 26.6,
+      "t1": 48.5,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 27.7,
+      "t1": 165.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 27.7,
+      "t1": 165.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 27.7,
+      "t1": 165.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 115.2,
+      "t1": 281.4,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 198.5,
+      "t1": 289.5,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 290.7,
+      "t1": 365.7,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 166.2,
+    "ops": [
+     {
+      "t0": 10.1,
+      "t1": 19.9,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 26.6,
+      "t1": 48.5,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 27.7,
+      "t1": 165.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 27.7,
+      "t1": 165.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 27.7,
+      "t1": 165.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 115.2,
+      "t1": 281.4,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 198.5,
+      "t1": 289.5,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 290.7,
+      "t1": 365.7,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=5760) default comm-then-gemm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 312.63874999999996,
+  "gemm_ov": 317.1755,
+  "gemm_ov_max": 522.022,
+  "slow_share": 0.25,
+  "gemm_wake": 187.221,
+  "comm_alone": 274.177,
+  "comm_ov": 578.17,
+  "sdma_share": 0.0,
+  "cu_share": 0.8610669651807739,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 8.0725,
+    "ov": 33.8905,
+    "in_gemm": 282.57977500000004
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 76.1945,
+    "ov": 77.156,
+    "in_gemm": 20.245825
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.145,
+    "ov": 137.0855,
+    "in_gemm": 0.606975
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 22.033,
+    "ov": 21.993,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 30,
+    "gemm": 1.0063989962127025,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -176.4445,
+    "first_end": -0.5359170504720607,
+    "tail": 1.5380546211265531
+   },
+   "slow": {
+    "n": 10,
+    "gemm": 1.6249275955077276,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -176.2215,
+    "first_end": -0.5387724040618633,
+    "tail": 2.175506853294272
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 0,
+    "gemm_us": 317.6,
+    "ops": [
+     {
+      "t0": 9.7,
+      "t1": 14.8,
+      "queue": "4",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 21.9,
+      "t1": 43.9,
+      "queue": "4",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 22.0,
+      "t1": 158.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 22.0,
+      "t1": 158.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 22.0,
+      "t1": 158.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 187.3,
+      "t1": 504.9,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 191.0,
+      "t1": 502.4,
+      "queue": "4",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 503.7,
+      "t1": 581.6,
+      "queue": "4",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 312.7,
+    "ops": [
+     {
+      "t0": 10.6,
+      "t1": 21.0,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 27.4,
+      "t1": 49.1,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 29.0,
+      "t1": 169.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 29.0,
+      "t1": 169.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 29.0,
+      "t1": 169.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 189.4,
+      "t1": 502.2,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 239.8,
+      "t1": 515.6,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 516.3,
+      "t1": 592.4,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 1,
+    "gemm_us": 513.2,
+    "ops": [
+     {
+      "t0": 9.7,
+      "t1": 18.9,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 25.5,
+      "t1": 47.9,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 26.6,
+      "t1": 162.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 26.6,
+      "t1": 162.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 26.6,
+      "t1": 162.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 169.7,
+      "t1": 508.1,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 186.1,
+      "t1": 699.2,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 508.9,
+      "t1": 587.6,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=11520) default gemm-holds-comm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 627.1097500000001,
+  "gemm_ov": 629.1835,
+  "gemm_ov_max": 669.001,
+  "slow_share": 0.0,
+  "gemm_wake": 10.616,
+  "comm_alone": 284.161,
+  "comm_ov": 731.527,
+  "sdma_share": 0.0,
+  "cu_share": 0.6996564268261853,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 6.9305,
+    "ov": 248.833,
+    "in_gemm": 437.82615
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.226,
+    "ov": 136.905,
+    "in_gemm": 11.927775
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 21.9125,
+    "ov": 21.292,
+    "in_gemm": 4.1682749999999995
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 75.773,
+    "ov": 77.0355,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.004507235110791,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 186.74,
+    "first_end": 1.017631418062582,
+    "tail": -0.016454046461656168
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 630.9,
+    "ops": [
+     {
+      "t0": 9.7,
+      "t1": 640.6,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 195.3,
+      "t1": 654.9,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 661.6,
+      "t1": 682.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 662.1,
+      "t1": 798.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 662.1,
+      "t1": 798.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 662.1,
+      "t1": 798.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 841.7,
+      "t1": 846.5,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 848.0,
+      "t1": 924.7,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 630.9,
+    "ops": [
+     {
+      "t0": 9.7,
+      "t1": 640.6,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 195.3,
+      "t1": 654.9,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 661.6,
+      "t1": 682.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 662.1,
+      "t1": 798.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 662.1,
+      "t1": 798.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 662.1,
+      "t1": 798.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 841.7,
+      "t1": 846.5,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 848.0,
+      "t1": 924.7,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=5760) default gemm-then-comm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 312.56825000000003,
+  "gemm_ov": 312.669,
+  "gemm_ov_max": 329.454,
+  "slow_share": 0.0,
+  "gemm_wake": 9.4115,
+  "comm_alone": 265.9095,
+  "comm_ov": 429.56100000000004,
+  "sdma_share": 0.0,
+  "cu_share": 0.4020005619989576,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.6114999999999995,
+    "ov": 106.37899999999999,
+    "in_gemm": 125.60697499999999
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 21.953,
+    "ov": 21.0715,
+    "in_gemm": 0.0188
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 136.965,
+    "ov": 136.745,
+    "in_gemm": 0.0
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 75.874,
+    "ov": 77.096,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 0.9982202868700927,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 185.96699999999998,
+    "first_end": 1.029614645461633,
+    "tail": -0.03145642280494944
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 312.8,
+    "ops": [
+     {
+      "t0": 7.8,
+      "t1": 320.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 193.6,
+      "t1": 326.1,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 333.3,
+      "t1": 354.3,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 334.4,
+      "t1": 470.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 334.4,
+      "t1": 470.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 334.4,
+      "t1": 470.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 524.3,
+      "t1": 529.1,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 530.5,
+      "t1": 609.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 312.8,
+    "ops": [
+     {
+      "t0": 7.8,
+      "t1": 320.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 193.6,
+      "t1": 326.1,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 333.3,
+      "t1": 354.3,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 334.4,
+      "t1": 470.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 334.4,
+      "t1": 470.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 334.4,
+      "t1": 470.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 524.3,
+      "t1": 529.1,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 530.5,
+      "t1": 609.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=1792) ce together-x0.5",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 99.63900000000001,
+  "gemm_ov": 125.2675,
+  "gemm_ov_max": 172.298,
+  "slow_share": 0.5,
+  "gemm_wake": 11.032,
+  "comm_alone": 225.839,
+  "comm_ov": 332.716,
+  "sdma_share": 0.0,
+  "cu_share": 0.9700409462065647,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 8.472999999999999,
+    "ov": 89.374,
+    "in_gemm": 101.43690000000001
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 136.825,
+    "ov": 136.30450000000002,
+    "in_gemm": 65.87174999999999
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 12.058,
+    "ov": 20.911,
+    "in_gemm": 10.31745
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 20,
+    "gemm": 1.0059885223368399,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.18,
+    "first_end": 1.0133697466863758,
+    "tail": 0.003419739075415039
+   },
+   "slow": {
+    "n": 20,
+    "gemm": 1.577956524586953,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.8845000000000001,
+    "first_end": 1.0304987513664763,
+    "tail": 0.5587833562655042
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 3,
+    "gemm_us": 148.3,
+    "ops": [
+     {
+      "t0": 16.7,
+      "t1": 306.9,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 16.9,
+      "t1": 165.1,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 314.3,
+      "t1": 336.6,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 315.1,
+      "t1": 451.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 315.1,
+      "t1": 451.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 315.1,
+      "t1": 451.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 509.7,
+      "t1": 526.2,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 0,
+    "gemm_us": 99.5,
+    "ops": [
+     {
+      "t0": 11.1,
+      "t1": 110.6,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.4,
+      "t1": 109.9,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 112.8,
+      "t1": 133.9,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 117.5,
+      "t1": 254.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 117.5,
+      "t1": 254.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 117.5,
+      "t1": 254.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 348.1,
+      "t1": 353.2,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 1,
+    "gemm_us": 157.2,
+    "ops": [
+     {
+      "t0": 14.3,
+      "t1": 171.5,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 15.2,
+      "t1": 111.4,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 118.2,
+      "t1": 139.1,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 119.0,
+      "t1": 254.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 119.0,
+      "t1": 254.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 119.0,
+      "t1": 254.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 291.1,
+      "t1": 296.9,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=4224) ce together-x1",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 247.27075000000002,
+  "gemm_ov": 259.08799999999997,
+  "gemm_ov_max": 424.195,
+  "slow_share": 0.375,
+  "gemm_wake": 11.2635,
+  "comm_alone": 228.0375,
+  "comm_ov": 500.61699999999996,
+  "sdma_share": 0.0,
+  "cu_share": 0.9880105011840092,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 9.253499999999999,
+    "ov": 76.655,
+    "in_gemm": 226.64865
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 136.845,
+    "ov": 136.66500000000002,
+    "in_gemm": 201.2676
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 11.937999999999999,
+    "ov": 20.791,
+    "in_gemm": 33.02145
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 25,
+    "gemm": 1.0039499644858338,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.08,
+    "first_end": 1.0125823031476766,
+    "tail": -0.004423060414426862
+   },
+   "slow": {
+    "n": 15,
+    "gemm": 1.6603604671602072,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.977,
+    "first_end": 1.0501735262691438,
+    "tail": 0.6143658215371363
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 2,
+    "gemm_us": 259.2,
+    "ops": [
+     {
+      "t0": 12.0,
+      "t1": 271.2,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 12.1,
+      "t1": 269.5,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 276.0,
+      "t1": 296.5,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 276.9,
+      "t1": 412.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 276.9,
+      "t1": 412.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 276.9,
+      "t1": 412.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 458.5,
+      "t1": 489.5,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 2,
+    "gemm_us": 251.6,
+    "ops": [
+     {
+      "t0": 11.7,
+      "t1": 263.3,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.9,
+      "t1": 262.0,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 269.2,
+      "t1": 289.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 269.4,
+      "t1": 406.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 269.4,
+      "t1": 406.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 269.4,
+      "t1": 406.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 417.8,
+      "t1": 545.4,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 0,
+    "gemm_us": 410.5,
+    "ops": [
+     {
+      "t0": 10.3,
+      "t1": 420.8,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.2,
+      "t1": 263.9,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 270.4,
+      "t1": 291.1,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 271.4,
+      "t1": 409.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 271.4,
+      "t1": 409.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 271.4,
+      "t1": 409.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 480.4,
+      "t1": 547.7,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=7168) ce together-x2",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 388.672,
+  "gemm_ov": 396.13300000000004,
+  "gemm_ov_max": 645.566,
+  "slow_share": 0.35,
+  "gemm_wake": 11.6375,
+  "comm_alone": 204.9655,
+  "comm_ov": 726.6279999999999,
+  "sdma_share": 0.0,
+  "cu_share": 0.9842338496981586,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.231,
+    "ov": 284.98699999999997,
+    "in_gemm": 389.67025
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 136.845,
+    "ov": 136.144,
+    "in_gemm": 144.68775
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 11.958,
+    "ov": 21.0515,
+    "in_gemm": 8.072424999999999
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 26,
+    "gemm": 1.0038697309240319,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.08,
+    "first_end": 1.0125717708021404,
+    "tail": -0.0025385341735402107
+   },
+   "slow": {
+    "n": 14,
+    "gemm": 1.5994612378562403,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -0.1505,
+    "first_end": 1.0077147007946259,
+    "tail": 0.604283420661608
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 0,
+    "gemm_us": 397.4,
+    "ops": [
+     {
+      "t0": 11.2,
+      "t1": 408.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.3,
+      "t1": 401.9,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 408.7,
+      "t1": 429.3,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 409.2,
+      "t1": 545.3,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 409.2,
+      "t1": 545.3,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 409.2,
+      "t1": 545.3,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 572.6,
+      "t1": 757.5,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 392.2,
+    "ops": [
+     {
+      "t0": 16.6,
+      "t1": 408.9,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 16.7,
+      "t1": 401.8,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 409.1,
+      "t1": 429.6,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 409.6,
+      "t1": 545.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 409.6,
+      "t1": 545.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 409.6,
+      "t1": 545.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 598.3,
+      "t1": 718.3,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 0,
+    "gemm_us": 631.2,
+    "ops": [
+     {
+      "t0": 11.0,
+      "t1": 400.1,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 11.1,
+      "t1": 642.3,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 406.9,
+      "t1": 428.1,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 407.8,
+      "t1": 543.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 407.8,
+      "t1": 543.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 407.8,
+      "t1": 543.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 733.0,
+      "t1": 738.0,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=1792) ce comm-holds-gemm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 98.9985,
+  "gemm_ov": 101.732,
+  "gemm_ov_max": 107.882,
+  "slow_share": 0.0,
+  "gemm_wake": 98.85300000000001,
+  "comm_alone": 216.67649999999998,
+  "comm_ov": 218.167,
+  "sdma_share": 0.658276850869945,
+  "cu_share": 0.029100689694104592,
+  "ops": [
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 136.845,
+    "ov": 137.867,
+    "in_gemm": 198.407925
+   },
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 8.353,
+    "ov": 9.574000000000002,
+    "in_gemm": 8.7747
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 11.958,
+    "ov": 21.832,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.0320880483645947,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -88.1335,
+    "first_end": -0.8090349520986859,
+    "tail": 1.835763823514945
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 2,
+    "gemm_us": 101.8,
+    "ops": [
+     {
+      "t0": 10.9,
+      "t1": 20.4,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 27.7,
+      "t1": 49.8,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 28.2,
+      "t1": 165.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 28.2,
+      "t1": 165.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 28.2,
+      "t1": 165.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 98.1,
+      "t1": 199.9,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 208.2,
+      "t1": 213.7,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 2,
+    "gemm_us": 101.8,
+    "ops": [
+     {
+      "t0": 10.9,
+      "t1": 20.4,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 27.7,
+      "t1": 49.8,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 28.2,
+      "t1": 165.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 28.2,
+      "t1": 165.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 28.2,
+      "t1": 165.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 98.1,
+      "t1": 199.9,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 208.2,
+      "t1": 213.7,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=4224) ce comm-then-gemm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 248.22199999999998,
+  "gemm_ov": 249.2735,
+  "gemm_ov_max": 267.761,
+  "slow_share": 0.0,
+  "gemm_wake": 146.539,
+  "comm_alone": 197.977,
+  "comm_ov": 394.91200000000003,
+  "sdma_share": 0.07172987757150728,
+  "cu_share": 0.7519325156602616,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.4715,
+    "ov": 85.2475,
+    "in_gemm": 188.81885
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 136.925,
+    "ov": 137.406,
+    "in_gemm": 52.09935
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 11.958,
+    "ov": 21.6725,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.0044770421334337,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -136.58499999999998,
+    "first_end": -0.5148481795255498,
+    "tail": 1.5269116490876975
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 249.6,
+    "ops": [
+     {
+      "t0": 9.2,
+      "t1": 18.7,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 25.6,
+      "t1": 46.8,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 26.6,
+      "t1": 164.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 26.6,
+      "t1": 164.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 26.6,
+      "t1": 164.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 143.5,
+      "t1": 393.1,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 178.6,
+      "t1": 396.7,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 249.6,
+    "ops": [
+     {
+      "t0": 9.2,
+      "t1": 18.7,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 25.6,
+      "t1": 46.8,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 26.6,
+      "t1": 164.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 26.6,
+      "t1": 164.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 26.6,
+      "t1": 164.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 143.5,
+      "t1": 393.1,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 178.6,
+      "t1": 396.7,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=7168) ce gemm-holds-comm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 392.1575,
+  "gemm_ov": 393.65,
+  "gemm_ov_max": 410.896,
+  "slow_share": 0.0,
+  "gemm_wake": 10.4555,
+  "comm_alone": 218.0135,
+  "comm_ov": 478.817,
+  "sdma_share": 0.0,
+  "cu_share": 0.6755960952849249,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.8315,
+    "ov": 147.581,
+    "in_gemm": 264.742825
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 136.925,
+    "ov": 136.224,
+    "in_gemm": 2.53275
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 11.898,
+    "ov": 20.932000000000002,
+    "in_gemm": 1.011875
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.0010660220695404,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 125.2875,
+    "first_end": 1.010803675106068,
+    "tail": -0.012053688108422422
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 393.7,
+    "ops": [
+     {
+      "t0": 9.6,
+      "t1": 403.2,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 135.4,
+      "t1": 408.0,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 414.7,
+      "t1": 435.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 415.6,
+      "t1": 552.3,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 415.6,
+      "t1": 552.3,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 415.6,
+      "t1": 552.3,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 599.6,
+      "t1": 604.6,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 393.7,
+    "ops": [
+     {
+      "t0": 9.6,
+      "t1": 403.2,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 135.4,
+      "t1": 408.0,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 414.7,
+      "t1": 435.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 415.6,
+      "t1": 552.3,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 415.6,
+      "t1": 552.3,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 415.6,
+      "t1": 552.3,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 599.6,
+      "t1": 604.6,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllGather 256MB (M=4224) ce gemm-then-comm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 247.73149999999998,
+  "gemm_ov": 248.893,
+  "gemm_ov_max": 264.917,
+  "slow_share": 0.0,
+  "gemm_wake": 9.2095,
+  "comm_alone": 222.54250000000002,
+  "comm_ov": 344.09,
+  "sdma_share": 0.0,
+  "cu_share": 0.3877945655664977,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.8115000000000006,
+    "ov": 90.876,
+    "in_gemm": 95.724625
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 12.038,
+    "ov": 20.851,
+    "in_gemm": 0.0
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.10500000000002,
+    "ov": 137.3055,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 0.9954109752235369,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 151.6375,
+    "first_end": 1.0385684524594585,
+    "tail": -0.03225267313179226
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 0,
+    "gemm_us": 248.9,
+    "ops": [
+     {
+      "t0": 8.2,
+      "t1": 257.2,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 161.7,
+      "t1": 266.0,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 276.1,
+      "t1": 297.2,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 276.7,
+      "t1": 413.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 276.7,
+      "t1": 413.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 276.7,
+      "t1": 413.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 503.2,
+      "t1": 509.2,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 0,
+    "gemm_us": 248.9,
+    "ops": [
+     {
+      "t0": 8.2,
+      "t1": 257.2,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 161.7,
+      "t1": 266.0,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 276.1,
+      "t1": 297.2,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 276.7,
+      "t1": 413.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 276.7,
+      "t1": 413.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 276.7,
+      "t1": 413.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 503.2,
+      "t1": 509.2,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=2432) default together-x0.5",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 152.188,
+  "gemm_ov": 242.88400000000001,
+  "gemm_ov_max": 260.35,
+  "slow_share": 0.525,
+  "gemm_wake": 11.1435,
+  "comm_alone": 288.2235,
+  "comm_ov": 462.89099999999996,
+  "sdma_share": 0.2987072653043362,
+  "cu_share": 0.7554394044680819,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.211,
+    "ov": 114.652,
+    "in_gemm": 154.003675
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.38600000000002,
+    "ov": 137.3055,
+    "in_gemm": 136.273575
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 21.933,
+    "ov": 20.951500000000003,
+    "in_gemm": 11.4021
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 75.95349999999999,
+    "ov": 77.156,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 19,
+    "gemm": 0.9929096714653667,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.121,
+    "first_end": 1.0213002040856765,
+    "tail": -0.011535301492322347
+   },
+   "slow": {
+    "n": 21,
+    "gemm": 1.6433388152463229,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.767,
+    "first_end": 1.033994465249295,
+    "tail": 0.6261199320703699
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 3,
+    "gemm_us": 245.0,
+    "ops": [
+     {
+      "t0": 11.3,
+      "t1": 256.3,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.7,
+      "t1": 167.8,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 174.8,
+      "t1": 195.9,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 175.5,
+      "t1": 314.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 175.5,
+      "t1": 314.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 175.5,
+      "t1": 314.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 387.4,
+      "t1": 415.2,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 416.9,
+      "t1": 493.8,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 152.5,
+    "ops": [
+     {
+      "t0": 11.1,
+      "t1": 163.6,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.3,
+      "t1": 172.0,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 178.5,
+      "t1": 199.2,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 179.5,
+      "t1": 317.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 179.5,
+      "t1": 317.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 179.5,
+      "t1": 317.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 338.1,
+      "t1": 343.0,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 344.4,
+      "t1": 424.0,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 0,
+    "gemm_us": 250.9,
+    "ops": [
+     {
+      "t0": 9.9,
+      "t1": 260.8,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.1,
+      "t1": 167.4,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 177.4,
+      "t1": 198.4,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 177.5,
+      "t1": 313.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 177.5,
+      "t1": 313.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 177.5,
+      "t1": 313.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 389.7,
+      "t1": 394.4,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 396.0,
+      "t1": 472.3,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=5376) default together-x1",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 292.5185,
+  "gemm_ov": 402.323,
+  "gemm_ov_max": 503.395,
+  "slow_share": 0.5,
+  "gemm_wake": 11.07,
+  "comm_alone": 266.78150000000005,
+  "comm_ov": 611.6765,
+  "sdma_share": 0.28577936922577374,
+  "cu_share": 0.8309565352836115,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 6.65,
+    "ov": 106.6395,
+    "in_gemm": 266.304075
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.2455,
+    "ov": 136.865,
+    "in_gemm": 264.190875
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 21.953,
+    "ov": 21.112,
+    "in_gemm": 39.0445
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 76.114,
+    "ov": 77.0355,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 20,
+    "gemm": 1.0082552394343016,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.04,
+    "first_end": 0.9900701186137324,
+    "tail": 0.0055426101126686
+   },
+   "slow": {
+    "n": 20,
+    "gemm": 1.6146904829679072,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 1.0415,
+    "first_end": 0.9973220796875082,
+    "tail": 0.6124943517585613
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 3,
+    "gemm_us": 455.6,
+    "ops": [
+     {
+      "t0": 11.1,
+      "t1": 466.7,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.9,
+      "t1": 307.2,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 314.4,
+      "t1": 335.8,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 314.8,
+      "t1": 458.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 314.8,
+      "t1": 458.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 314.8,
+      "t1": 458.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 506.2,
+      "t1": 6129.8,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 6131.7,
+      "t1": 6213.2,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 293.0,
+    "ops": [
+     {
+      "t0": 10.7,
+      "t1": 303.7,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.2,
+      "t1": 301.4,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 308.1,
+      "t1": 329.0,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 309.2,
+      "t1": 454.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 309.2,
+      "t1": 454.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 309.2,
+      "t1": 454.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 540.5,
+      "t1": 6121.9,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 6123.1,
+      "t1": 6202.2,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 2,
+    "gemm_us": 473.5,
+    "ops": [
+     {
+      "t0": 15.3,
+      "t1": 488.8,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 16.5,
+      "t1": 307.3,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 314.2,
+      "t1": 335.4,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 314.9,
+      "t1": 451.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 314.9,
+      "t1": 451.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 314.9,
+      "t1": 451.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 502.0,
+      "t1": 517.5,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 519.0,
+      "t1": 596.0,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=10752) default together-x2",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 587.5205000000001,
+  "gemm_ov": 605.8675000000001,
+  "gemm_ov_max": 974.498,
+  "slow_share": 0.375,
+  "gemm_wake": 11.658,
+  "comm_alone": 287.8685,
+  "comm_ov": 1058.1025,
+  "sdma_share": 0.00741487575593262,
+  "cu_share": 0.9867298781301098,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 6.329,
+    "ov": 417.7455,
+    "in_gemm": 608.75905
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.586,
+    "ov": 136.164,
+    "in_gemm": 157.04827500000002
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 21.872500000000002,
+    "ov": 21.372,
+    "in_gemm": 10.31475
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 76.094,
+    "ov": 76.8955,
+    "in_gemm": 1.249275
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 25,
+    "gemm": 1.0059011164274323,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.12,
+    "first_end": 1.0002750691111142,
+    "tail": 0.0073684138139707605
+   },
+   "slow": {
+    "n": 15,
+    "gemm": 1.6139501854238447,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -0.24,
+    "first_end": 1.0385681277420953,
+    "tail": 0.5850548075203895
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 2,
+    "gemm_us": 613.0,
+    "ops": [
+     {
+      "t0": 11.6,
+      "t1": 624.6,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.7,
+      "t1": 611.2,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 618.8,
+      "t1": 639.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 620.3,
+      "t1": 756.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 620.3,
+      "t1": 756.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 620.3,
+      "t1": 756.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 824.6,
+      "t1": 995.6,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 997.3,
+      "t1": 1074.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 0,
+    "gemm_us": 592.4,
+    "ops": [
+     {
+      "t0": 15.9,
+      "t1": 608.3,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 16.3,
+      "t1": 602.1,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 611.1,
+      "t1": 632.2,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 612.4,
+      "t1": 747.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 612.4,
+      "t1": 747.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 612.4,
+      "t1": 747.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 800.2,
+      "t1": 1004.4,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1006.0,
+      "t1": 1083.1,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 0,
+    "gemm_us": 944.4,
+    "ops": [
+     {
+      "t0": 15.5,
+      "t1": 619.9,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 15.8,
+      "t1": 960.2,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 626.7,
+      "t1": 648.3,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 627.5,
+      "t1": 763.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 627.5,
+      "t1": 763.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 627.5,
+      "t1": 763.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1020.4,
+      "t1": 1025.2,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1026.4,
+      "t1": 1102.5,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=2432) default comm-holds-gemm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 155.0115,
+  "gemm_ov": 154.25150000000002,
+  "gemm_ov_max": 165.969,
+  "slow_share": 0.0,
+  "gemm_wake": 118.0445,
+  "comm_alone": 303.0025,
+  "comm_ov": 347.02599999999995,
+  "sdma_share": 0.29992638087767304,
+  "cu_share": 0.43471099234832905,
+  "ops": [
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.386,
+    "ov": 137.926,
+    "in_gemm": 138.55125
+   },
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 9.314,
+    "ov": 28.162,
+    "in_gemm": 66.614825
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 21.993,
+    "ov": 22.033,
+    "in_gemm": 0.0
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 76.0745,
+    "ov": 75.172,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 0.9936636816961675,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -107.533,
+    "first_end": -0.6428476114663876,
+    "tail": 1.639732242301867
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 0,
+    "gemm_us": 154.5,
+    "ops": [
+     {
+      "t0": 9.7,
+      "t1": 17.3,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 24.4,
+      "t1": 46.0,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 25.2,
+      "t1": 163.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 25.2,
+      "t1": 163.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 25.2,
+      "t1": 163.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 119.4,
+      "t1": 273.9,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 188.2,
+      "t1": 276.7,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 278.2,
+      "t1": 352.3,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 0,
+    "gemm_us": 154.5,
+    "ops": [
+     {
+      "t0": 9.7,
+      "t1": 17.3,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 24.4,
+      "t1": 46.0,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 25.2,
+      "t1": 163.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 25.2,
+      "t1": 163.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 25.2,
+      "t1": 163.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 119.4,
+      "t1": 273.9,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 188.2,
+      "t1": 276.7,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 278.2,
+      "t1": 352.3,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=5376) default comm-then-gemm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 292.19775000000004,
+  "gemm_ov": 303.294,
+  "gemm_ov_max": 489.253,
+  "slow_share": 0.25,
+  "gemm_wake": 187.301,
+  "comm_alone": 272.64599999999996,
+  "comm_ov": 557.6600000000001,
+  "sdma_share": 0.0,
+  "cu_share": 0.8762107480984729,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.732,
+    "ov": 11.817499999999999,
+    "in_gemm": 160.36692499999998
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 76.01400000000001,
+    "ov": 99.93,
+    "in_gemm": 130.38232499999998
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 21.9525,
+    "ov": 21.933,
+    "in_gemm": 0.0
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.1055,
+    "ov": 136.7045,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 30,
+    "gemm": 1.0150817193681108,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -176.865,
+    "first_end": -0.5708514102332494,
+    "tail": 1.5952337874843683
+   },
+   "slow": {
+    "n": 10,
+    "gemm": 1.6440747907756035,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -176.4535,
+    "first_end": -0.5734814940131091,
+    "tail": 2.219521309979235
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 2,
+    "gemm_us": 303.3,
+    "ops": [
+     {
+      "t0": 11.0,
+      "t1": 15.9,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 23.3,
+      "t1": 44.9,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 24.1,
+      "t1": 160.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 24.1,
+      "t1": 160.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 24.1,
+      "t1": 160.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 187.8,
+      "t1": 491.1,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 224.3,
+      "t1": 485.2,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 486.7,
+      "t1": 563.2,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 0,
+    "gemm_us": 297.6,
+    "ops": [
+     {
+      "t0": 10.2,
+      "t1": 22.5,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 29.4,
+      "t1": 51.1,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 30.1,
+      "t1": 166.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 30.1,
+      "t1": 166.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 30.1,
+      "t1": 166.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 173.0,
+      "t1": 195.2,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 188.1,
+      "t1": 485.6,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 198.8,
+      "t1": 569.9,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 1,
+    "gemm_us": 484.1,
+    "ops": [
+     {
+      "t0": 10.2,
+      "t1": 18.7,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 25.5,
+      "t1": 47.3,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 26.2,
+      "t1": 164.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 26.2,
+      "t1": 164.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 26.2,
+      "t1": 164.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 176.5,
+      "t1": 473.7,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 184.2,
+      "t1": 668.3,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 474.3,
+      "t1": 568.1,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=10752) default gemm-holds-comm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 595.45225,
+  "gemm_ov": 589.7840000000001,
+  "gemm_ov_max": 622.652,
+  "slow_share": 0.0,
+  "gemm_wake": 10.0955,
+  "comm_alone": 305.008,
+  "comm_ov": 692.952,
+  "sdma_share": 0.0,
+  "cu_share": 0.7015670969774925,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 8.4925,
+    "ov": 208.09199999999998,
+    "in_gemm": 410.2046
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.4655,
+    "ov": 136.5645,
+    "in_gemm": 8.252775
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 22.093,
+    "ov": 21.2315,
+    "in_gemm": 2.962125
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 76.455,
+    "ov": 76.895,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.003465824053325,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 175.463,
+    "first_end": 1.0079079155273352,
+    "tail": -0.01732940300086749
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 0,
+    "gemm_us": 590.0,
+    "ops": [
+     {
+      "t0": 10.0,
+      "t1": 599.9,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 183.0,
+      "t1": 611.7,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 618.6,
+      "t1": 644.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 619.3,
+      "t1": 758.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 619.3,
+      "t1": 758.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 619.3,
+      "t1": 758.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 769.8,
+      "t1": 816.5,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 818.5,
+      "t1": 895.2,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 0,
+    "gemm_us": 590.0,
+    "ops": [
+     {
+      "t0": 10.0,
+      "t1": 599.9,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 183.0,
+      "t1": 611.7,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 618.6,
+      "t1": 644.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 619.3,
+      "t1": 758.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 619.3,
+      "t1": 758.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 619.3,
+      "t1": 758.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 769.8,
+      "t1": 816.5,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 818.5,
+      "t1": 895.2,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=5376) default gemm-then-comm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 295.17225,
+  "gemm_ov": 293.2195,
+  "gemm_ov_max": 310.625,
+  "slow_share": 0.0,
+  "gemm_wake": 9.2235,
+  "comm_alone": 305.70799999999997,
+  "comm_ov": 417.49850000000004,
+  "sdma_share": 0.0,
+  "cu_share": 0.39517619474054244,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.952,
+    "ov": 81.9825,
+    "in_gemm": 114.64984999999999
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 21.913,
+    "ov": 21.071,
+    "in_gemm": 0.0
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 136.885,
+    "ov": 136.3845,
+    "in_gemm": 0.0
+   },
+   {
+    "name": "copyBuffer",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 76.3545,
+    "ov": 77.136,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 0.9919540348681496,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 177.3295,
+    "first_end": 1.0172816151153787,
+    "tail": -0.029472258665199542
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 0,
+    "gemm_us": 293.4,
+    "ops": [
+     {
+      "t0": 9.7,
+      "t1": 303.1,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 184.2,
+      "t1": 309.5,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 316.2,
+      "t1": 337.0,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 317.0,
+      "t1": 453.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 317.0,
+      "t1": 453.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 317.0,
+      "t1": 453.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 499.3,
+      "t1": 512.3,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 513.9,
+      "t1": 592.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 0,
+    "gemm_us": 293.4,
+    "ops": [
+     {
+      "t0": 9.7,
+      "t1": 303.1,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 184.2,
+      "t1": 309.5,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 316.2,
+      "t1": 337.0,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 317.0,
+      "t1": 453.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 317.0,
+      "t1": 453.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 317.0,
+      "t1": 453.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 499.3,
+      "t1": 512.3,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 513.9,
+      "t1": 592.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBuffer",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=1920) ce together-x0.5",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 104.88725,
+  "gemm_ov": 108.88300000000001,
+  "gemm_ov_max": 169.013,
+  "slow_share": 0.45,
+  "gemm_wake": 11.373999999999999,
+  "comm_alone": 225.92000000000002,
+  "comm_ov": 307.6605,
+  "sdma_share": 0.0,
+  "cu_share": 0.9837148863706808,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.431,
+    "ov": 65.5175,
+    "in_gemm": 103.41890000000001
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 136.965,
+    "ov": 136.324,
+    "in_gemm": 71.4387
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 11.938,
+    "ov": 20.871000000000002,
+    "in_gemm": 11.23085
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 22,
+    "gemm": 1.0019884116665145,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.1205,
+    "first_end": 1.0232163402855305,
+    "tail": -0.009304128251696285
+   },
+   "slow": {
+    "n": 18,
+    "gemm": 1.5694167663318168,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.8445,
+    "first_end": 1.002494652652169,
+    "tail": 0.5688421152884593
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 109.1,
+    "ops": [
+     {
+      "t0": 11.1,
+      "t1": 119.1,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 11.1,
+      "t1": 120.2,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 128.1,
+      "t1": 148.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 128.3,
+      "t1": 264.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 128.3,
+      "t1": 264.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 128.3,
+      "t1": 264.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 303.3,
+      "t1": 324.9,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 105.5,
+    "ops": [
+     {
+      "t0": 10.9,
+      "t1": 116.6,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 10.9,
+      "t1": 116.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 123.0,
+      "t1": 143.8,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 124.2,
+      "t1": 260.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 124.2,
+      "t1": 260.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 124.2,
+      "t1": 260.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 285.5,
+      "t1": 290.3,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 3,
+    "gemm_us": 165.2,
+    "ops": [
+     {
+      "t0": 11.1,
+      "t1": 176.3,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.4,
+      "t1": 110.8,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 118.5,
+      "t1": 139.9,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 118.6,
+      "t1": 255.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 118.6,
+      "t1": 255.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 118.6,
+      "t1": 255.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 268.9,
+      "t1": 285.5,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=3840) ce together-x1",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 207.93175000000002,
+  "gemm_ov": 216.6445,
+  "gemm_ov_max": 350.284,
+  "slow_share": 0.45,
+  "gemm_wake": 11.096499999999999,
+  "comm_alone": 218.0595,
+  "comm_ov": 428.632,
+  "sdma_share": 0.0,
+  "cu_share": 0.9847647768733352,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 6.949999999999999,
+    "ov": 175.86399999999998,
+    "in_gemm": 209.16244999999998
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.1255,
+    "ov": 136.50400000000002,
+    "in_gemm": 160.26195
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 11.918,
+    "ov": 21.152,
+    "in_gemm": 10.138225
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 22,
+    "gemm": 1.004062210435254,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.08,
+    "first_end": 1.0125261849312555,
+    "tail": -0.0034649282483555626
+   },
+   "slow": {
+    "n": 18,
+    "gemm": 1.6346622417211378,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.903,
+    "first_end": 1.0217790090177543,
+    "tail": 0.6162856645446126
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 2,
+    "gemm_us": 217.2,
+    "ops": [
+     {
+      "t0": 11.7,
+      "t1": 228.9,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.7,
+      "t1": 231.5,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 238.3,
+      "t1": 258.9,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 239.0,
+      "t1": 376.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 239.0,
+      "t1": 376.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 239.0,
+      "t1": 376.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 410.7,
+      "t1": 420.3,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 209.8,
+    "ops": [
+     {
+      "t0": 10.6,
+      "t1": 220.4,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 10.9,
+      "t1": 221.6,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 228.7,
+      "t1": 249.8,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 228.7,
+      "t1": 365.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 228.7,
+      "t1": 365.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 228.7,
+      "t1": 365.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 419.1,
+      "t1": 431.0,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 3,
+    "gemm_us": 335.7,
+    "ops": [
+     {
+      "t0": 11.0,
+      "t1": 346.7,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.9,
+      "t1": 216.6,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 223.9,
+      "t1": 245.0,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 224.7,
+      "t1": 361.3,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 224.7,
+      "t1": 361.3,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 224.7,
+      "t1": 361.3,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 394.8,
+      "t1": 408.6,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=7552) ce together-x2",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 417.16499999999996,
+  "gemm_ov": 425.0375,
+  "gemm_ov_max": 691.835,
+  "slow_share": 0.3,
+  "gemm_wake": 11.698,
+  "comm_alone": 200.8615,
+  "comm_ov": 703.153,
+  "sdma_share": 0.0,
+  "cu_share": 0.9842029422774821,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.0905000000000005,
+    "ov": 126.34949999999999,
+    "in_gemm": 377.639775
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.1455,
+    "ov": 137.546,
+    "in_gemm": 173.9424
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 12.0785,
+    "ov": 21.292,
+    "in_gemm": 47.9716
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 28,
+    "gemm": 1.003283018634917,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.16,
+    "first_end": 1.0058449708737482,
+    "tail": 0.0015466202249150558
+   },
+   "slow": {
+    "n": 12,
+    "gemm": 1.6280652908679323,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -0.24050000000000002,
+    "first_end": 1.0437107687291105,
+    "tail": 0.5955564791155928
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 425.4,
+    "ops": [
+     {
+      "t0": 15.4,
+      "t1": 440.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 15.5,
+      "t1": 435.3,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 442.2,
+      "t1": 463.0,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 442.5,
+      "t1": 580.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 442.5,
+      "t1": 580.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 442.5,
+      "t1": 580.2,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 650.0,
+      "t1": 695.2,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 0,
+    "gemm_us": 420.3,
+    "ops": [
+     {
+      "t0": 10.9,
+      "t1": 431.2,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 10.9,
+      "t1": 447.7,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 454.6,
+      "t1": 475.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 455.4,
+      "t1": 591.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 455.4,
+      "t1": 591.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 455.4,
+      "t1": 591.9,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 619.1,
+      "t1": 691.3,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 0,
+    "gemm_us": 670.0,
+    "ops": [
+     {
+      "t0": 10.9,
+      "t1": 436.5,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 11.1,
+      "t1": 681.1,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 443.5,
+      "t1": 465.1,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 444.0,
+      "t1": 580.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 444.0,
+      "t1": 580.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 444.0,
+      "t1": 580.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 711.5,
+      "t1": 716.8,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=1920) ce comm-holds-gemm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 104.76724999999999,
+  "gemm_ov": 107.561,
+  "gemm_ov_max": 115.333,
+  "slow_share": 0.0,
+  "gemm_wake": 101.1585,
+  "comm_alone": 229.7645,
+  "comm_ov": 226.159,
+  "sdma_share": 0.602127596800508,
+  "cu_share": 0.0,
+  "ops": [
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.1255,
+    "ov": 139.749,
+    "in_gemm": 199.1103
+   },
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.572,
+    "ov": 9.815000000000001,
+    "in_gemm": 6.925324999999999
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 12.098,
+    "ov": 21.8125,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.0280168072198093,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -90.94,
+    "first_end": -0.7958767786820691,
+    "tail": 1.8315904189095153
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 107.6,
+    "ops": [
+     {
+      "t0": 10.0,
+      "t1": 16.1,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 25.0,
+      "t1": 46.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 26.0,
+      "t1": 166.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 26.0,
+      "t1": 166.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 26.0,
+      "t1": 166.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 101.2,
+      "t1": 208.8,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 239.5,
+      "t1": 244.2,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 107.6,
+    "ops": [
+     {
+      "t0": 10.0,
+      "t1": 16.1,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 25.0,
+      "t1": 46.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 26.0,
+      "t1": 166.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 26.0,
+      "t1": 166.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 26.0,
+      "t1": 166.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 101.2,
+      "t1": 208.8,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 239.5,
+      "t1": 244.2,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=3840) ce comm-then-gemm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 207.2305,
+  "gemm_ov": 208.73250000000002,
+  "gemm_ov_max": 221.411,
+  "slow_share": 0.0,
+  "gemm_wake": 144.917,
+  "comm_alone": 191.834,
+  "comm_ov": 348.7425,
+  "sdma_share": 0.08524432709220597,
+  "cu_share": 0.782616272210266,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.0305,
+    "ov": 54.582499999999996,
+    "in_gemm": 156.14585
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.1255,
+    "ov": 137.68650000000002,
+    "in_gemm": 51.129525
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 12.058,
+    "ov": 21.953,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.0039876310744538,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -135.083,
+    "first_end": -0.6159906231385586,
+    "tail": 1.6208180133171635
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 208.8,
+    "ops": [
+     {
+      "t0": 10.2,
+      "t1": 20.6,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 26.9,
+      "t1": 53.7,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 27.6,
+      "t1": 168.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 27.6,
+      "t1": 168.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 27.6,
+      "t1": 168.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 148.9,
+      "t1": 357.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 198.6,
+      "t1": 360.8,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 208.8,
+    "ops": [
+     {
+      "t0": 10.2,
+      "t1": 20.6,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 26.9,
+      "t1": 53.7,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 27.6,
+      "t1": 168.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 27.6,
+      "t1": 168.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 27.6,
+      "t1": 168.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 148.9,
+      "t1": 357.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 198.6,
+      "t1": 360.8,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=7552) ce gemm-holds-comm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 415.3225,
+  "gemm_ov": 417.2655,
+  "gemm_ov_max": 439.538,
+  "slow_share": 0.0,
+  "gemm_wake": 10.5955,
+  "comm_alone": 200.3435,
+  "comm_ov": 491.568,
+  "sdma_share": 0.0,
+  "cu_share": 0.6812083562917218,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 7.0705,
+    "ov": 184.15550000000002,
+    "in_gemm": 283.29845
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.0655,
+    "ov": 136.865,
+    "in_gemm": 2.490825
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 11.998000000000001,
+    "ov": 21.1515,
+    "in_gemm": 0.97775
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.003988589704733,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 132.39800000000002,
+    "first_end": 1.0290814433233149,
+    "tail": -0.023718131179772815
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 417.4,
+    "ops": [
+     {
+      "t0": 10.1,
+      "t1": 427.5,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 143.0,
+      "t1": 438.6,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 444.3,
+      "t1": 465.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 446.1,
+      "t1": 582.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 446.1,
+      "t1": 582.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 446.1,
+      "t1": 582.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 627.8,
+      "t1": 658.4,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 417.4,
+    "ops": [
+     {
+      "t0": 10.1,
+      "t1": 427.5,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 143.0,
+      "t1": 438.6,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 444.3,
+      "t1": 465.5,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 446.1,
+      "t1": 582.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 446.1,
+      "t1": 582.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 446.1,
+      "t1": 582.5,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 627.8,
+      "t1": 658.4,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_geo",
+  "label": "AllToAll 256MB (M=3840) ce gemm-then-comm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 207.431,
+  "gemm_ov": 207.39049999999997,
+  "gemm_ov_max": 221.491,
+  "slow_share": 0.0,
+  "gemm_wake": 8.97,
+  "comm_alone": 184.6925,
+  "comm_ov": 298.603,
+  "sdma_share": 0.0,
+  "cu_share": 0.3541574371718554,
+  "ops": [
+   {
+    "name": "batchMemOp",
+    "n": 2.0,
+    "wg": [
+     1
+    ],
+    "alone": 8.052,
+    "ov": 71.267,
+    "in_gemm": 73.96235
+   },
+   {
+    "name": "copyBufferBatch",
+    "n": 1.0,
+    "wg": [
+     256
+    ],
+    "alone": 12.018,
+    "ov": 20.911,
+    "in_gemm": 0.0
+   },
+   {
+    "name": "sdma d2h",
+    "n": 3.0,
+    "wg": [
+     0
+    ],
+    "alone": 137.08499999999998,
+    "ov": 136.66500000000002,
+    "in_gemm": 0.0
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 0.998194847635874,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 133.8865,
+    "first_end": 1.0304009787360917,
+    "tail": -0.02993144570398693
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 207.4,
+    "ops": [
+     {
+      "t0": 7.4,
+      "t1": 214.8,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 142.0,
+      "t1": 224.6,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 234.6,
+      "t1": 255.6,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 235.0,
+      "t1": 371.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 235.0,
+      "t1": 371.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 235.0,
+      "t1": 371.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 436.2,
+      "t1": 441.0,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 207.4,
+    "ops": [
+     {
+      "t0": 7.4,
+      "t1": 214.8,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 142.0,
+      "t1": 224.6,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 234.6,
+      "t1": 255.6,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 235.0,
+      "t1": 371.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 235.0,
+      "t1": 371.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 235.0,
+      "t1": 371.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 436.2,
+      "t1": 441.0,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ }
+]

@@ -1,0 +1,4 @@
+# the geometry case on the persistent Triton GEMM pinned to 256 / 224 workgroups next to hipBLASLt, few
+# iterations: does the grid override run and match torch; N = K = 4096 so the M fitted to the shortest
+# shape still gives more 256x256 tiles than workgroups
+host 300 - --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --warmup 3 --iters 8
