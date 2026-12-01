@@ -52,3 +52,10 @@
   rank) tracks total egress time, not per-CU store rate; a TDM store epilogue (vs 16 B buffer stores)
   gives +0.5% (noise). Tiles of a wave finish together and all drain through the shared ~1.4 TB/s
   egress at once, each holding its CU.
+- (2026-12-01) One-launch GEMM + RS over SDMA: dispatch the own tiles (which wait for received
+  partials) chunk by chunk like the peer tiles, not over all own m-blocks. With GROUP_M spanning the
+  chunks, every own wave mixes early-chunk tiles with last-chunk tiles; the latter hold their CUs on
+  the flags (43..85 µs on 70b o_proj 16k) and the next own wave queues behind them. Chunk order:
+  +2.5% geomean, -10% on 70b o_proj 16k. Per-tile `s_memrealtime` stamps (start, main-loop end, after
+  wait, end) written to a debug buffer found this in one run; a GEMM-only launch next to independent
+  copies was only ~3% slower, so copy contention was not the cause.

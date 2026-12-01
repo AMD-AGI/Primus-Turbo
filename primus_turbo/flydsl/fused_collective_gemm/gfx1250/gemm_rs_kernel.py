@@ -203,19 +203,23 @@ def _launch_rs_sdma(
     ):
         arena = fx.SharedAllocator(static=False)
         arena.allocate(arena_bytes)
-        # tiles: chunk c of peer rank + 1, rank + 2, ... for c = 0, 1, ..., then the own m-blocks, with
-        # GROUP_M super-tiles inside each chunk so a chunk's tiles finish before the next chunk's
+        # tiles: chunk c of peer rank + 1, rank + 2, ... for c = 0, 1, ..., then the own chunks in the same
+        # order, with GROUP_M super-tiles inside each chunk so a chunk's tiles finish before the next
+        # chunk's (an own tile waiting for a late chunk would otherwise hold its compute unit while
+        # earlier chunks' own tiles queue behind it)
         pid = fx.Int32(fx.block_idx.x)
         peer_tiles = fx.Int32(peers * mb_local * n_blocks)
         own = pid >= peer_tiles
         peer = pid < peer_tiles
         seg_tiles = fx.Int32(peers * mb_chunk * n_blocks)
+        own_seg_tiles = fx.Int32(mb_chunk * n_blocks)
+        q = pid - peer_tiles
         lp, nbp = _tile_mn(pid % seg_tiles, peers * mb_chunk, n_blocks, group_m)
-        lo, nbo = _tile_mn(pid - peer_tiles, mb_local, n_blocks, group_m)
+        lo, nbo = _tile_mn(q % own_seg_tiles, mb_chunk, n_blocks, group_m)
         nb = own.select(nbo, nbp)
         s = lp // fx.Int32(mb_chunk)  # staging slot s holds peer rank + 1 + s's M rows
-        chunk = own.select(lo // fx.Int32(mb_chunk), pid // seg_tiles)
-        mb = own.select(lo, chunk * fx.Int32(mb_chunk) + lp % fx.Int32(mb_chunk))
+        chunk = own.select(q // own_seg_tiles, pid // seg_tiles)
+        mb = chunk * fx.Int32(mb_chunk) + own.select(lo, lp % fx.Int32(mb_chunk))
         dst = own.select(fx.Int32(RANK), (fx.Int32(RANK + 1) + s) % fx.Int32(NUM_RANKS))
         row = mb * fx.Int32(tile_m)
         blk_n = nb * fx.Int32(tile_n)
