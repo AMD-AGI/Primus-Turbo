@@ -115,6 +115,16 @@ def m_tile_upper_bound(total_m: int, block_m: int, groups: int) -> int:
     return (total_m + block_m - 1) // block_m + groups
 
 
+def m_tile_bucket(m_upper: int) -> int:
+    """``m_upper`` rounded up to a multiple of 1/8 to 1/16 of its leading power of two (at most 12.5% more).
+
+    The M tile count is a compile-time constant of the NT / NN launches, and routed row counts change on
+    every call, so the exact bound compiles a new kernel almost every step. The extra tiles decode as dead
+    (m_rows = 0), the same as the up to ``groups`` dead tiles the bound already carries."""
+    step = 1 << max(0, m_upper.bit_length() - 4)
+    return -(-m_upper // step) * step
+
+
 _PROV = "_flydsl_prov"
 
 
@@ -1753,7 +1763,7 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
     )
     if out is None:
         out = torch.empty(TOTAL_M, N, device=a.device, dtype=out_dtype)
-    m_upper = m_tile_upper_bound(TOTAL_M, tile_m, G)
+    m_upper = m_tile_bucket(m_tile_upper_bound(TOTAL_M, tile_m, G))
     # A cluster spans whole M tiles; the padding tiles decode as dead (m_rows = 0).
     m_upper += -m_upper % mc_m
     if wave_grid < 0:
@@ -1996,7 +2006,7 @@ def _nn_native_launch(
         head_pipe = hp_opaque = hp_epi = 0
     if G > 32 or inkernel_scan:
         vec_dec = 0
-    m_upper = m_tile_upper_bound(TOTAL_M, tile_m, G)
+    m_upper = m_tile_bucket(m_tile_upper_bound(TOTAL_M, tile_m, G))
     m_upper += -m_upper % mc_m
     if inkernel_scan:
         tt_dec = 0
