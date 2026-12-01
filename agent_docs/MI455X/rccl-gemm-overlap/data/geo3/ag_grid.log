@@ -1,0 +1,143 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:46:21.422000 317 torch/distributed/run.py:982] 
+W1201 16:46:21.422000 317 torch/distributed/run.py:982] *****************************************
+W1201 16:46:21.422000 317 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:46:21.422000 317 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== geometry  (us, max over ranks, 4 ranks)
+name                                                      variant     kernel      geometry               gemm      comm    offset        ov   gemm@ov   comm@ov     ideal    hidden   speedup     check
+AllGather 256MB (M=5120)                                  ce          hipblaslt   together-x0.5          87.6     172.8       0.0     251.1     135.9     251.1     172.8       11%     1.04x      PASS
+AllGather 256MB (M=7424)                                  ce          hipblaslt   together-x1           126.5     173.0       0.0     239.8     135.0     239.6     173.0       47%     1.25x      PASS
+AllGather 256MB (M=23168)                                 ce          hipblaslt   together-x2           362.7     172.2       0.0     390.4     390.3     282.0     362.7       84%     1.37x      PASS
+AllGather 256MB (M=5120)                                  ce          hipblaslt   comm-holds-gemm        87.8     173.7      43.3     175.7     118.4     175.7     173.7       98%     1.49x      PASS
+AllGather 256MB (M=7424)                                  ce          hipblaslt   comm-then-gemm        128.7     173.6      86.9     243.3     156.6     197.5     215.5       68%     1.24x      PASS
+AllGather 256MB (M=23168)                                 ce          hipblaslt   gemm-holds-comm       365.1     173.2      91.0     388.2     388.2     250.7     365.1       87%     1.39x      PASS
+AllGather 256MB (M=7424)                                  ce          hipblaslt   gemm-then-comm        128.2     174.4      63.9     255.9     133.6     191.8     238.4       73%     1.18x      PASS
+[rank0]:W1201 16:46:26.726000 483 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank0]:W1201 16:46:26.727000 483 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:46:26.727000 483 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:46:26.727000 483 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:46:26.727000 483 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:46:26.727000 483 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:46:26.727000 483 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 16:46:26.732000 485 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank2]:W1201 16:46:26.733000 485 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:46:26.733000 485 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 16:46:26.733000 485 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:46:26.733000 485 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 16:46:26.733000 485 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:46:26.733000 485 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:46:26.740000 484 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank1]:W1201 16:46:26.742000 484 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:46:26.742000 484 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:46:26.742000 484 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:46:26.742000 484 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:46:26.742000 484 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:46:26.742000 484 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:46:26.752000 486 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank3]:W1201 16:46:26.754000 486 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:46:26.754000 486 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:46:26.754000 486 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:46:26.754000 486 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:46:26.754000 486 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:46:26.754000 486 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+AllGather 256MB (M=2560)                                  ce          triton-256  together-x0.5          94.7     172.6       0.0     174.8     100.3     174.8     172.6       98%     1.53x      PASS
+AllGather 256MB (M=6656)                                  ce          triton-256  together-x1           179.9     173.0       0.0     224.8     187.8     224.7     179.9       74%     1.57x      PASS
+AllGather 256MB (M=15872)                                 ce          triton-256  together-x2           353.4     173.6       0.0     392.1     359.3     392.1     353.4       78%     1.34x      PASS
+AllGather 256MB (M=2560)                                  ce          triton-256  comm-holds-gemm        94.7     173.6      43.3     182.8     139.0     172.4     173.6       90%     1.47x      PASS
+AllGather 256MB (M=6656)                                  ce          triton-256  comm-then-gemm        181.4     172.0      86.1     307.2     221.3     174.0     267.5       54%     1.15x      PASS
+AllGather 256MB (M=15872)                                 ce          triton-256  gemm-holds-comm       354.0     170.9      88.4     388.2     360.4     299.8     354.0       80%     1.35x      PASS
+AllGather 256MB (M=6656)                                  ce          triton-256  gemm-then-comm        181.7     171.8      90.7     279.4     186.2     188.8     262.5       81%     1.27x      PASS
+AllGather 256MB (M=2560)                                  ce          triton-224  together-x0.5          92.7     173.1       0.0     176.0      99.6     175.9     173.1       97%     1.51x      PASS
+AllGather 256MB (M=6784)                                  ce          triton-224  together-x1           180.1     172.6       0.0     185.1     185.0     180.9     180.1       97%     1.91x      PASS
+AllGather 256MB (M=13696)                                 ce          triton-224  together-x2           346.8     173.6       0.0     353.6     353.1     181.9     346.8       96%     1.47x      PASS
+AllGather 256MB (M=2560)                                  ce          triton-224  comm-holds-gemm        92.4     174.6      43.7     179.9     136.3     173.8     174.6       94%     1.48x      PASS
+AllGather 256MB (M=6784)                                  ce          triton-224  comm-then-gemm        179.1     174.9      87.4     308.4     221.1     178.4     266.5       52%     1.15x      PASS
+AllGather 256MB (M=13696)                                 ce          triton-224  gemm-holds-comm       347.2     174.5      86.8     352.3     352.3     196.1     347.2       97%     1.48x      PASS
+AllGather 256MB (M=6784)                                  ce          triton-224  gemm-then-comm        178.7     173.7      89.3     280.7     183.8     191.5     262.9       80%     1.26x      PASS
+MORI Topology detection is disabled, use static matching
+MORI Topology detection is disabled, use static matching
+MORI Topology detection is disabled, use static matching
+MORI Topology detection is disabled, use static matching
+AllgatherSdma initialized: PE 2 of 4
+  Flags allocated: 32 bytes at 0x7bee6c800400
+  Generation counter at 0x7bee6c800500
+  Input transit buffer: 64.00 MB at 0x7bee6c800600
+  Output transit buffer: 256.00 MB at 0x7bee70800600
+AllgatherSdma initialized: PE 0 of 4
+  Flags allocated: 32 bytes at 0x72d208400400
+  Generation counter at 0x72d208400500
+  Input transit buffer: 64.00 MB at 0x72d208400600
+  Output transit buffer: 256.00 MB at 0x72d20c400600
+AllgatherSdma initialized: PE 3 of 4
+  Flags allocated: 32 bytes at 0x714ec5000400
+  Generation counter at 0x714ec5000500
+  Input transit buffer: 64.00 MB at 0x714ec5000600
+  Output transit buffer: 256.00 MB at 0x714ec9000600
+AllgatherSdma initialized: PE 1 of 4
+  Flags allocated: 32 bytes at 0x717371400400
+  Generation counter at 0x717371400500
+  Input transit buffer: 64.00 MB at 0x717371400600
+  Output transit buffer: 256.00 MB at 0x717375400600
+AllGather 256MB (M=5504)                                  mori        hipblaslt   together-x0.5          95.8     180.9       0.0     266.9     154.9     266.9     180.9       10%     1.04x      PASS
+AllGather 256MB (M=11008)                                 mori        hipblaslt   together-x1           187.7     180.3       0.0     250.7     222.8     250.7     187.7       65%     1.47x      PASS
+AllGather 256MB (M=21888)                                 mori        hipblaslt   together-x2           346.8     181.5       0.0     364.5     364.4     261.9     346.8       90%     1.45x      PASS
+AllGather 256MB (M=5504)                                  mori        hipblaslt   comm-holds-gemm        95.4     180.7      45.0     220.6     175.3     188.0     180.7       58%     1.25x      PASS
+AllGather 256MB (M=11008)                                 mori        hipblaslt   comm-then-gemm        189.8     180.6      90.2     299.6     209.5     185.2     280.0       78%     1.24x      PASS
+AllGather 256MB (M=21888)                                 mori        hipblaslt   gemm-holds-comm       347.0     181.1      86.7     372.6     372.6     248.3     347.0       86%     1.42x      PASS
+AllGather 256MB (M=11008)                                 mori        hipblaslt   gemm-then-comm        185.5     181.5      92.8     304.4     190.1     211.4     274.3       68%     1.21x      PASS
+AllGather 256MB (M=2816)                                  mori        triton-256  together-x0.5          95.6     180.0       0.0     264.2      95.0     264.1     180.0       12%     1.04x      PASS
+AllGather 256MB (M=7552)                                  mori        triton-256  together-x1           183.6     180.3       0.0     349.5     302.5     349.5     183.6        8%     1.04x      PASS
+AllGather 256MB (M=15360)                                 mori        triton-256  together-x2           353.0     179.8       0.0     520.8     470.4     516.1     353.0        7%     1.02x      PASS
+AllGather 256MB (M=2816)                                  mori        triton-256  comm-holds-gemm        95.2     180.3      45.1     209.9     134.2     183.2     180.3       69%     1.31x      PASS
+AllGather 256MB (M=7552)                                  mori        triton-256  comm-then-gemm        181.8     181.0      90.5     333.1     242.7     184.9     272.3       33%     1.09x      PASS
+AllGather 256MB (M=15360)                                 mori        triton-256  gemm-holds-comm       353.3     180.8      88.4     519.8     352.0     431.9     353.3        8%     1.03x      PASS
+AllGather 256MB (M=7552)                                  mori        triton-256  gemm-then-comm        183.1     180.2      91.6     353.9     182.0     262.3     271.8       10%     1.03x      PASS
+AllGather 256MB (M=2816)                                  mori        triton-224  together-x0.5          93.4     181.3       0.0     182.2      95.0     182.0     181.3       99%     1.51x      PASS
+AllGather 256MB (M=6144)                                  mori        triton-224  together-x1           177.7     180.1       0.0     184.2     180.6     184.1     180.1       98%     1.94x      PASS
+AllGather 256MB (M=13568)                                 mori        triton-224  together-x2           346.1     179.9       0.0     346.3     346.1     187.0     346.1      100%     1.52x      PASS
+AllGather 256MB (M=2816)                                  mori        triton-224  comm-holds-gemm        93.5     180.2      45.1     181.9     132.9     181.9     180.2       98%     1.50x      PASS
+AllGather 256MB (M=6144)                                  mori        triton-224  comm-then-gemm        178.1     179.6      89.8     303.8     214.2     186.7     267.9       60%     1.18x      PASS
+AllGather 256MB (M=13568)                                 mori        triton-224  gemm-holds-comm       345.2     180.2      86.4     348.5     348.5     197.2     345.2       98%     1.51x      PASS
+AllGather 256MB (M=6144)                                  mori        triton-224  gemm-then-comm        177.4     180.7      88.7     282.4     178.0     193.8     269.4       85%     1.27x      PASS
+AllgatherSdma destroyed: PE 2
+AllgatherSdma destroyed: PE 3
+AllgatherSdma destroyed: PE 1
+AllgatherSdma destroyed: PE 0
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

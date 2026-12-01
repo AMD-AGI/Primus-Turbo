@@ -1,0 +1,6 @@
+# mori's AllgatherSdma (amd_mori 1.2.5 wheel as shipped) as a geometry variant next to default and ce in the
+# same session: hipBLASLt at the default N = K, then the Triton GEMM pinned to 256 / 224 workgroups at
+# N = K = 4096 (as geo2), then one traced pass of the mori variant (no check, as geo2)
+ag_hip    900 MORI_ENABLE_SDMA=1,MORI_DISABLE_TOPO=1,MORI_RDMA_DEVICES=none,MORI_JIT_CACHE_DIR=/runs/.mori_jit --cases geometry --colls ag --sizes-mb 64 256 --variants default ce mori --delay host
+ag_grid   900 MORI_ENABLE_SDMA=1,MORI_DISABLE_TOPO=1,MORI_RDMA_DEVICES=none,MORI_JIT_CACHE_DIR=/runs/.mori_jit --cases geometry --colls ag --sizes-mb 256 --variants ce mori --gemm-nk 4096 --gemm-grids 0 256 224 --delay host
+prof_mori 600 MORI_ENABLE_SDMA=1,MORI_DISABLE_TOPO=1,MORI_RDMA_DEVICES=none,MORI_JIT_CACHE_DIR=/runs/.mori_jit --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10

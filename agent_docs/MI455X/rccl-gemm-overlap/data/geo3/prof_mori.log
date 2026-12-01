@@ -1,0 +1,113 @@
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796143600.395318     632 tool.cpp:5034] [PPID=631][PID=632][TID=632][rocprofv3] rocprofv3_main(24, '/opt/venv/bin/python3 /opt/venv/bin/torchrun --nproc_per_node 4 --master_port 29741 /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10', ...)
+W1201 16:46:40.411704     632 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.000949 sec
+W1201 16:46:40.411781     632 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 /opt/venv/bin/torchrun --nproc_per_node 4 --master_port 29741 /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10' ::     0.000000 sec
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:46:41.300000 632 torch/distributed/run.py:982] 
+W1201 16:46:41.300000 632 torch/distributed/run.py:982] *****************************************
+W1201 16:46:41.300000 632 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:46:41.300000 632 torch/distributed/run.py:982] *****************************************
+W1201 16:46:41.339649     632 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796143601.445353     806 tool.cpp:5034] [PPID=632][PID=806][TID=806][rocprofv3] rocprofv3_main(20, '/opt/venv/bin/python3 -u /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10', ...)
+I0000 00:00:1796143601.445352     803 tool.cpp:5034] [PPID=632][PID=803][TID=803][rocprofv3] rocprofv3_main(20, '/opt/venv/bin/python3 -u /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10', ...)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796143601.448393     805 tool.cpp:5034] [PPID=632][PID=805][TID=805][rocprofv3] rocprofv3_main(20, '/opt/venv/bin/python3 -u /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10', ...)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796143601.448412     804 tool.cpp:5034] [PPID=632][PID=804][TID=804][rocprofv3] rocprofv3_main(20, '/opt/venv/bin/python3 -u /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10', ...)
+W1201 16:46:41.461783     803 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001094 sec
+W1201 16:46:41.461785     806 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001029 sec
+W1201 16:46:41.461853     806 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10' ::     0.000000 sec
+W1201 16:46:41.461854     803 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10' ::     0.000000 sec
+W1201 16:46:41.465269     805 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001110 sec
+W1201 16:46:41.465296     804 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001038 sec
+W1201 16:46:41.465346     805 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10' ::     0.000000 sec
+W1201 16:46:41.465366     804 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10' ::     0.000000 sec
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:46:42.392056     806 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+W1201 16:46:42.392253     803 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+W1201 16:46:42.396389     804 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+W1201 16:46:42.396678     805 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+MORI Topology detection is disabled, use static matching
+MORI Topology detection is disabled, use static matchingMORI Topology detection is disabled, use static matchingMORI Topology detection is disabled, use static matching
+
+
+AllgatherSdma initialized: PE 0 of 4
+  Flags allocated: 32 bytes at 0x7601fee00400
+  Generation counter at 0x7601fee00500
+  Input transit buffer: 64.00 MB at 0x7601fee00600
+  Output transit buffer: 256.00 MB at 0x760202e00600
+AllgatherSdma initialized: PE 3 of 4
+  Flags allocated: 32 bytes at 0x77f902e00400
+  Generation counter at 0x77f902e00500
+  Input transit buffer: 64.00 MB at 0x77f902e00600
+  Output transit buffer: 256.00 MB at 0x77f906e00600
+AllgatherSdma initialized: PE 1 of 4
+  Flags allocated: 32 bytes at 0x74bf42e00400
+  Generation counter at 0x74bf42e00500
+  Input transit buffer: 64.00 MB at 0x74bf42e00600
+  Output transit buffer: 256.00 MB at 0x74bf46e00600
+AllgatherSdma initialized: PE 2 of 4
+  Flags allocated: 32 bytes at 0x72e696e00400
+  Generation counter at 0x72e696e00500
+  Input transit buffer: 64.00 MB at 0x72e696e00600
+  Output transit buffer: 256.00 MB at 0x72e69ae00600
+
+== geometry  (us, max over ranks, 4 ranks)
+name                                                      variant     kernel      geometry               gemm      comm    offset        ov   gemm@ov   comm@ov     ideal    hidden   speedup     check
+AllGather 256MB (M=1536)                                  mori        hipblaslt   together-x0.5          95.0     183.1       0.0     270.7     150.1     270.6     183.1        8%     1.03x         -
+AllGather 256MB (M=3328)                                  mori        hipblaslt   together-x1           196.3     183.9       0.0     371.3     312.1     371.3     196.3        5%     1.02x         -
+AllGather 256MB (M=6528)                                  mori        hipblaslt   together-x2           386.0     183.8       0.0     597.3     597.2     548.3     386.0      -15%     0.95x         -
+AllGather 256MB (M=1536)                                  mori        hipblaslt   comm-holds-gemm        96.9     183.7      45.7     224.7     178.7     189.6     183.7       58%     1.25x         -
+AllGather 256MB (M=3328)                                  mori        hipblaslt   comm-then-gemm        194.5     183.6      92.0     348.1     256.4     191.5     286.5       33%     1.09x         -
+AllGather 256MB (M=6528)                                  mori        hipblaslt   gemm-holds-comm       386.7     184.6      97.2     556.1     386.2     459.2     386.7        8%     1.03x         -
+AllGather 256MB (M=3328)                                  mori        hipblaslt   gemm-then-comm        194.8     184.9      97.1     370.5     195.0     273.6     282.0        9%     1.02x         -
+AllgatherSdma destroyed: PE 2
+AllgatherSdma destroyed: PE 1
+AllgatherSdma destroyed: PE 3
+AllgatherSdma destroyed: PE 0
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+W1201 16:46:46.050170     804 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10' ::     4.584804 sec
+E1201 16:46:46.066168     804 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/804_kernel_trace.csv
+E1201 16:46:46.081978     804 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/804_memory_copy_trace.csv
+E1201 16:46:46.086388     804 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/804_agent_info.csv
+W1201 16:46:46.087740     804 simple_timer.cpp:55] [rocprofv3] output generation ::     0.030194 sec
+W1201 16:46:46.088641     804 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.031173 sec
+W1201 16:46:46.089143     830 tool.cpp:4676] [PPID=632][PID=804][TID=830][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+W1201 16:46:46.788623     805 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10' ::     5.323277 sec
+E1201 16:46:46.803127     805 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/805_kernel_trace.csv
+W1201 16:46:46.805707     803 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10' ::     5.343853 sec
+E1201 16:46:46.814519     805 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/805_memory_copy_trace.csv
+E1201 16:46:46.818977     805 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/805_agent_info.csv
+W1201 16:46:46.820378     805 simple_timer.cpp:55] [rocprofv3] output generation ::     0.024483 sec
+E1201 16:46:46.820568     803 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/803_kernel_trace.csv
+W1201 16:46:46.821196     805 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.025356 sec
+W1201 16:46:46.821673     829 tool.cpp:4676] [PPID=632][PID=805][TID=829][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+E1201 16:46:46.832124     803 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/803_memory_copy_trace.csv
+E1201 16:46:46.836467     803 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/803_agent_info.csv
+W1201 16:46:46.836476     806 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo3/bench.py --jsonl /runs/geo3/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10' ::     5.374622 sec
+W1201 16:46:46.837892     803 simple_timer.cpp:55] [rocprofv3] output generation ::     0.025205 sec
+W1201 16:46:46.838765     803 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.026137 sec
+W1201 16:46:46.839292     817 tool.cpp:4676] [PPID=632][PID=803][TID=817][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+E1201 16:46:46.850532     806 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/806_kernel_trace.csv
+E1201 16:46:46.862392     806 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/806_memory_copy_trace.csv
+E1201 16:46:46.866794     806 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/806_agent_info.csv
+W1201 16:46:46.868182     806 simple_timer.cpp:55] [rocprofv3] output generation ::     0.025493 sec
+W1201 16:46:46.869225     806 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.026574 sec
+W1201 16:46:46.869798     818 tool.cpp:4676] [PPID=632][PID=806][TID=818][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+E1201 16:46:47.666308     632 output_stream.cpp:110] Opened result file: /runs/geo3/prof_mori/632_agent_info.csv
+W1201 16:46:47.666708     632 simple_timer.cpp:55] [rocprofv3] output generation ::     0.009693 sec
+W1201 16:46:47.666751     632 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.013469 sec
+W1201 16:46:47.666937     638 tool.cpp:4676] [PPID=631][PID=632][TID=638][signal_finalization_worker] rocprofv3 finalizing after signal 0...

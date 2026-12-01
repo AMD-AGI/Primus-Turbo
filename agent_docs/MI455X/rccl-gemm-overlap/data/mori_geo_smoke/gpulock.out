@@ -2,3 +2,8 @@
 === 16:44:30 smoke [MORI_ENABLE_SDMA=1,MORI_DISABLE_TOPO=1,MORI_RDMA_DEVICES=none,MORI_JIT_CACHE_DIR=/runs/.mori_jit] --cases geometry --colls ag --sizes-mb 64 --variants mori --delay host --warmup 2 --iters 5
 === 16:44:37 smoke exit 0
 [gpulock 16:44:37] done: exit 0, lock wait 0s, ran 7s; no other process on the locked GPUs
+remote: 
+remote: GitHub found 4 vulnerabilities on AMD-AGI/Primus-Turbo's default branch (2 high, 1 moderate, 1 low). To find out more, visit:        
+remote:      https://github.com/AMD-AGI/Primus-Turbo/security/dependabot        
+remote: 
+03f1fa8c bench(training): MI455X RCCL + GEMM overlap results: mori_geo_smoke

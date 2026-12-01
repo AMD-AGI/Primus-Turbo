@@ -1,0 +1,8 @@
+[gpulock 16:46:04] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-ovbench-geo3 --ipc host --network host --privileged --group-add video --cap-add SYS_PTRA
+=== 16:46:04 ag_hip [MORI_ENABLE_SDMA=1,MORI_DISABLE_TOPO=1,MORI_RDMA_DEVICES=none,MORI_JIT_CACHE_DIR=/runs/.mori_jit] --cases geometry --colls ag --sizes-mb 64 256 --variants default ce mori --delay host
+=== 16:46:20 ag_hip exit 0
+=== 16:46:20 ag_grid [MORI_ENABLE_SDMA=1,MORI_DISABLE_TOPO=1,MORI_RDMA_DEVICES=none,MORI_JIT_CACHE_DIR=/runs/.mori_jit] --cases geometry --colls ag --sizes-mb 256 --variants ce mori --gemm-nk 4096 --gemm-grids 0 256 224 --delay host
+=== 16:46:40 ag_grid exit 0
+=== 16:46:40 prof_mori [MORI_ENABLE_SDMA=1,MORI_DISABLE_TOPO=1,MORI_RDMA_DEVICES=none,MORI_JIT_CACHE_DIR=/runs/.mori_jit] --cases geometry --colls ag --sizes-mb 256 --variants mori --delay host --no-check --warmup 2 --iters 10
+=== 16:46:47 prof_mori exit 0
+[gpulock 16:46:47] done: exit 0, lock wait 0s, ran 43s; no other process on the locked GPUs
