@@ -497,9 +497,26 @@ def dispatch_only(
 # --------------------------------------------------------------------------- #
 # Routing + weights
 # --------------------------------------------------------------------------- #
+# --routing: "random" (load-balanced) or "zipf" (skewed, see generate_routing)
+_ROUTING = "random"
+
+
 def generate_routing(num_tokens, num_topk, num_experts, *, device="cuda"):
-    """(topk_idx[T,K] int64, topk_weight[T,K] f32), load-balanced routing.
-    Draws from the global RNG so the caller controls reproducibility (pressure loop re-seeds)."""
+    """(topk_idx[T,K] int64, topk_weight[T,K] f32), load-balanced routing. With _ROUTING "zipf" every token
+    draws num_topk distinct experts with probability ~ 1 / order ** 0.9, the order a fixed permutation of the
+    experts (the same on every rank): a few hot experts, so a rank's combine fold rows sit in a few large
+    segments. Draws from the global RNG so the caller controls reproducibility (pressure loop re-seeds)."""
+    if _ROUTING == "zipf":
+        cpu_gen = torch.Generator(device="cpu").manual_seed(0)
+        perm = torch.randperm(num_experts, generator=cpu_gen, device="cpu")
+        order = torch.empty(num_experts, device="cpu")
+        order[perm] = torch.arange(num_experts, dtype=torch.float32, device="cpu")
+        logits = (-0.9 * torch.log(order + 1)).to(device)
+        gumbel = -torch.log(-torch.log(torch.rand(num_tokens, num_experts, device=device).clamp_(min=1e-20)))
+        _, topk_idx = torch.topk(logits + gumbel, num_topk, dim=-1)
+        topk_weight = torch.rand(num_tokens, num_topk, device=device) + 0.5
+        topk_weight = topk_weight / topk_weight.sum(dim=-1, keepdim=True)
+        return topk_idx.to(torch.int64), topk_weight.to(torch.float32)
     scores = torch.rand(num_tokens, num_experts, device=device).abs() + 1
     topk_weight, topk_idx = torch.topk(scores.softmax(-1), num_topk, dim=-1)
     return topk_idx.to(torch.int64), topk_weight.to(torch.float32)
@@ -1940,6 +1957,8 @@ def _init_dist(local_rank, world, default_port):
 
 def _benchmark(local_rank, world, args):
     """One spawn sweeps every MoE model for args.mode; unsupported / failing cases are skipped."""
+    global _ROUTING
+    _ROUTING = args.routing
     if args.mode == "activation":
         group = _init_dist(local_rank, world, _ACTIVATION_PORT)
         try:
@@ -2055,6 +2074,8 @@ def _build_parser():
     parser.add_argument("--models", nargs="+", default=None)
     # pressure test: 0 = normal bench; 1 = assert bit-exact reproducibility per seed
     parser.add_argument("--pressure-test-mode", type=int, default=0, choices=(0, 1))
+    # zipf: a few hot experts (large combine segments), see generate_routing
+    parser.add_argument("--routing", default="random", choices=("random", "zipf"))
     return parser
 
 
