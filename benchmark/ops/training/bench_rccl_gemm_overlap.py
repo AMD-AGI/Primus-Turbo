@@ -568,6 +568,7 @@ class Coll:
 def triton_gemm(grid):
     """C = A @ B^T on Primus-Turbo's persistent Triton BF16 kernel, pinned to ``grid`` workgroups in
     place of the grid its heuristic picks."""
+    import primus_turbo.pytorch  # noqa: F401  (gemm_kernel imported first is a circular import)
     import primus_turbo.triton.gemm.gemm_kernel as tk
 
     select = tk.offline_select_bf16
