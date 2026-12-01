@@ -89,18 +89,18 @@ def _imin(a, b):
 # ---- Stochastic rounding (gradient SR) ----------------------------------------
 # SR can't be bit-exact vs the C++ dual (different thread<->element tiling), and it
 # is random by design; the goal is an unbiased, decorrelated rounding. Each launch
-# gets a distinct seed (host counter, mirroring the C++ atomic counter) and each
-# micro-block a grid-unique id (col salted apart from row).
+# takes the next seed of the C++ quantizer's stream (per-rank / per-step base seed,
+# see ``set_sr_seed``) and each micro-block a grid-unique id (col salted apart from row).
 _SR_COL_SALT = 0x5BD1E995  # decorrelate the col-wise operand from the row-wise one
-_SR_COUNTER = [0]
 
 
 def _next_sr_seed():
-    """Per-launch u32 seed: distinct each launch, reproducible within a process for
-    a fixed call order (matches the C++ ``global_sr_counter`` semantics)."""
-    s = _SR_COUNTER[0] & 0xFFFFFFFF
-    _SR_COUNTER[0] = (_SR_COUNTER[0] + 1) & 0xFFFFFFFF
-    return s
+    """Per-launch seed, shared with the HIP MXFP4 quantizer (``sr_next_seed``): a hash of
+    the base seed and the SR launch count, as a signed i32 for the ``fx.Int32`` argument."""
+    import torch
+
+    s = int(torch.ops.primus_turbo_cpp_extension.sr_next_seed()) & 0xFFFFFFFF
+    return s - (1 << 32) if s >= 1 << 31 else s
 
 
 def _sr_hash(seed):
