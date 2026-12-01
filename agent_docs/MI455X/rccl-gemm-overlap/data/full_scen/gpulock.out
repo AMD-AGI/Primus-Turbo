@@ -1,0 +1,15 @@
+[gpulock 13:26:14] gpu0 is busy: xiaompen pid 392241 since 13:26:11 (3s) [exclusive, held 2s]: "rccl+gemm overlap bench: full_micro" docker run --rm --name xiaompen-ovbench-full_micro --ipc host --network ; 1 job(s) ahead -- waiting (`gpulock status` shows the queue)
+[gpulock 13:27:54] gpu0 acquired after 1m39s
+[gpulock 13:27:54] REMINDER you are in exclusive mode on gpu0,1,2,3 since 13:20 (6m54s), planned for 1h; 2 job(s) of other users wait. End it as soon as you are done: gpulock exclusive --end
+[gpulock 13:27:54] gpu0,1,2,3 locked after 1m39s; running: docker run --rm --name xiaompen-ovbench-full_scen --ipc host --network host --privileged --group-add video --cap-add SYS
+=== 13:27:54 tp [-] --cases tp --variants default cu32
+=== 13:28:09 tp exit 0
+=== 13:28:09 fsdp [-] --cases fsdp --variants default cu32
+=== 13:28:20 fsdp exit 0
+=== 13:28:20 ddp [-] --cases ddp --variants default cu32
+=== 13:28:28 ddp exit 0
+=== 13:28:28 moe [-] --cases moe --variants default cu32
+=== 13:29:03 moe exit 0
+=== 13:29:03 mla [-] --cases mla --variants default cu32 --skip-fused
+=== 13:29:16 mla exit 0
+[gpulock 13:29:16] done: exit 0, lock wait 1m39s, ran 1m22s; no other process on the locked GPUs

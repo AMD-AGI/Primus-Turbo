@@ -1,0 +1,3 @@
+# which path each collective takes on the ce communicator (registered windows); then with RCCL_FORCE_CE=1
+plain 180 NCCL_DEBUG=INFO,NCCL_DEBUG_SUBSYS=ALL --cases baseline --colls ag rs a2a --sizes-mb 16 256 --variants default ce --cta-sweep 8 --baseline-gemm 1024 --warmup 1 --iters 2
+force 180 RCCL_FORCE_CE=1,NCCL_DEBUG=INFO,NCCL_DEBUG_SUBSYS=ALL --cases baseline --colls ag a2a --sizes-mb 16 256 --variants default ce --cta-sweep 8 --baseline-gemm 1024 --warmup 1 --iters 2

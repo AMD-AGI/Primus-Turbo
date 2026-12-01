@@ -1,0 +1,326 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 13:26:13.728000 11 torch/distributed/run.py:982] 
+W1201 13:26:13.728000 11 torch/distributed/run.py:982] *****************************************
+W1201 13:26:13.728000 11 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 13:26:13.728000 11 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+
+== baseline  (us, max over ranks, 4 ranks)
+name                                                              us    TFLOPS
+GEMM bf16 4096^3                                                69.4      1980
+GEMM bf16 8192^3                                               465.4      2362
+GEMM bf16 16384^3                                             3643.0      2415
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== baseline  (us, max over ranks, 4 ranks)
+name                                                      variant             us     busbw
+AllGather 4MB                                             default           24.1       130
+AllGather 4MB                                             cta4              23.9       131
+AllGather 4MB                                             cta8              22.3       141
+AllGather 4MB                                             cta16             23.1       136
+AllGather 4MB                                             cta32             24.9       126
+AllGather 16MB                                            default           35.5       355
+AllGather 16MB                                            cta4              35.2       358
+AllGather 16MB                                            cta8              34.4       366
+AllGather 16MB                                            cta16             36.0       350
+AllGather 16MB                                            cta32             33.6       375
+AllGather 64MB                                            default           69.4       725
+AllGather 64MB                                            cta4              69.0       729
+AllGather 64MB                                            cta8              68.7       733
+AllGather 64MB                                            cta16             68.8       732
+AllGather 64MB                                            cta32             68.6       734
+AllGather 256MB                                           default          251.7       800
+AllGather 256MB                                           cta4             249.8       806
+AllGather 256MB                                           cta8             249.5       807
+AllGather 256MB                                           cta16            246.8       816
+AllGather 256MB                                           cta32            248.6       810
+AllGather 1024MB                                          default          658.5      1223
+AllGather 1024MB                                          cta4           26584.2        30
+AllGather 1024MB                                          cta8           13514.4        60
+AllGather 1024MB                                          cta16           7148.0       113
+AllGather 1024MB                                          cta32           3702.5       218
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+ReduceScatter 4MB                                         default           26.2       120
+ReduceScatter 4MB                                         cta4              25.8       122
+ReduceScatter 4MB                                         cta8              25.5       123
+ReduceScatter 4MB                                         cta16             25.6       123
+ReduceScatter 4MB                                         cta32             24.9       126
+ReduceScatter 16MB                                        default           60.1       209
+ReduceScatter 16MB                                        cta4             507.9        25
+ReduceScatter 16MB                                        cta8             283.5        44
+ReduceScatter 16MB                                        cta16            162.3        78
+ReduceScatter 16MB                                        cta32            102.2       123
+ReduceScatter 64MB                                        default          109.9       458
+ReduceScatter 64MB                                        cta4            1324.7        38
+ReduceScatter 64MB                                        cta8             687.9        73
+ReduceScatter 64MB                                        cta16            398.5       126
+ReduceScatter 64MB                                        cta32            247.9       203
+ReduceScatter 256MB                                       default          216.5       930
+ReduceScatter 256MB                                       cta4            5667.0        36
+ReduceScatter 256MB                                       cta8            2883.0        70
+ReduceScatter 256MB                                       cta16           1492.0       135
+ReduceScatter 256MB                                       cta32            772.6       261
+ReduceScatter 1024MB                                      default          646.1      1246
+ReduceScatter 1024MB                                      cta4           22647.4        36
+ReduceScatter 1024MB                                      cta8           11451.7        70
+ReduceScatter 1024MB                                      cta16           5871.5       137
+ReduceScatter 1024MB                                      cta32           2998.0       269
+AllReduce 4MB                                             default           38.8       162
+AllReduce 4MB                                             cta4              39.5       159
+AllReduce 4MB                                             cta8              38.8       162
+AllReduce 4MB                                             cta16             38.8       162
+AllReduce 4MB                                             cta32             38.2       165
+AllReduce 16MB                                            default           55.8       451
+AllReduce 16MB                                            cta4              59.3       424
+AllReduce 16MB                                            cta8              59.4       424
+AllReduce 16MB                                            cta16             60.3       417
+AllReduce 16MB                                            cta32             60.0       419
+AllReduce 64MB                                            default          176.0       572
+AllReduce 64MB                                            cta4            2927.8        34
+AllReduce 64MB                                            cta8            1496.1        67
+AllReduce 64MB                                            cta16            862.1       117
+AllReduce 64MB                                            cta32            516.7       195
+AllReduce 256MB                                           default          397.5      1013
+AllReduce 256MB                                           cta4           11578.8        35
+AllReduce 256MB                                           cta8            5881.4        68
+AllReduce 256MB                                           cta16           3052.3       132
+AllReduce 256MB                                           cta32           1577.4       255
+AllReduce 1024MB                                          default         1193.9      1349
+AllReduce 1024MB                                          cta4           46209.3        35
+AllReduce 1024MB                                          cta8           23427.3        69
+AllReduce 1024MB                                          cta16          11990.9       134
+AllReduce 1024MB                                          cta32           6134.4       263
+AllToAll 4MB                                              default           43.3        73
+AllToAll 4MB                                              cta4              42.8        73
+AllToAll 4MB                                              cta8              42.9        73
+AllToAll 4MB                                              cta16             42.8        73
+AllToAll 4MB                                              cta32             41.1        76
+AllToAll 16MB                                             default           60.3       209
+AllToAll 16MB                                             cta4              59.3       212
+AllToAll 16MB                                             cta8              59.7       211
+AllToAll 16MB                                             cta16             59.7       211
+AllToAll 16MB                                             cta32             59.7       211
+AllToAll 64MB                                             default          100.7       500
+AllToAll 64MB                                             cta4             100.5       501
+AllToAll 64MB                                             cta8              99.4       506
+AllToAll 64MB                                             cta16             98.8       509
+AllToAll 64MB                                             cta32             98.9       509
+AllToAll 256MB                                            default          250.0       805
+AllToAll 256MB                                            cta4             249.2       808
+AllToAll 256MB                                            cta8             250.0       805
+AllToAll 256MB                                            cta16            249.1       808
+AllToAll 256MB                                            cta32            249.9       806
+AllToAll 1024MB                                           default         1075.3       749
+AllToAll 1024MB                                           cta4           14605.5        55
+AllToAll 1024MB                                           cta8           14588.0        55
+AllToAll 1024MB                                           cta16           7447.5       108
+AllToAll 1024MB                                           cta32           3821.9       211
+
+== synthetic  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+AllGather 4MB x0.5 (M=128)                                default     none        34.2      25.6      34.2      25.6      67.7      53.5      67.5      -31%     0.88x      PASS
+AllGather 4MB x0.5 (M=128)                                default     gemm        34.2      25.6      34.2      25.6      69.4      51.1      59.1      -37%     0.86x      PASS
+AllGather 4MB x0.5 (M=128)                                default     comm        34.2      25.6      34.2      25.6      50.3      42.9      31.1       50%     1.19x      PASS
+AllGather 4MB x1 (M=256)                                  default     none        57.7      25.6      57.7      25.6      84.8      82.8      80.5       -6%     0.98x      PASS
+AllGather 4MB x1 (M=256)                                  default     gemm        57.7      25.6      57.7      25.6      86.2      67.0      67.8      -11%     0.97x      PASS
+AllGather 4MB x1 (M=256)                                  default     comm        57.7      25.6      57.7      25.6      70.3      63.3      34.3       68%     1.18x      PASS
+AllGather 4MB x2 (M=640)                                  default     none        81.4      25.6      81.4      25.6     129.5      85.2     117.5      -88%     0.83x      PASS
+AllGather 4MB x2 (M=640)                                  default     gemm        81.4      25.6      81.4      25.6     121.4      81.6     100.5      -56%     0.88x      PASS
+AllGather 4MB x2 (M=640)                                  default     comm        81.4      25.6      81.4      25.6      93.2      86.0      33.7       72%     1.15x      PASS
+AllGather 16MB x0.5 (M=128)                               default     none        34.0      36.0      34.0      36.0      87.1      63.7      86.1      -50%     0.80x      PASS
+AllGather 16MB x0.5 (M=128)                               default     gemm        34.0      36.0      34.0      36.0      87.7      51.7      77.1      -69%     0.80x      PASS
+AllGather 16MB x0.5 (M=128)                               default     comm        34.0      36.0      34.0      36.0      57.1      47.0      38.3       48%     1.23x      PASS
+AllGather 16MB x1 (M=384)                                 default     none        60.4      36.0      60.4      36.0     104.4      69.3     103.3      -22%     0.92x      PASS
+AllGather 16MB x1 (M=384)                                 default     gemm        60.4      36.0      60.4      36.0     106.7      68.1      87.3      -29%     0.90x      PASS
+AllGather 16MB x1 (M=384)                                 default     comm        60.4      36.0      60.4      36.0      80.4      70.6      45.2       59%     1.20x      PASS
+AllGather 16MB x2 (M=1152)                                default     none        80.4      36.0      80.4      36.0     134.6      85.6     131.8      -50%     0.86x      PASS
+AllGather 16MB x2 (M=1152)                                default     gemm        80.4      36.0      80.4      36.0     135.9      83.7     113.7      -54%     0.86x      PASS
+AllGather 16MB x2 (M=1152)                                default     comm        80.4      36.0      80.4      36.0     102.8      92.7      42.7       51%     1.13x      PASS
+AllGather 64MB x0.5 (M=384)                               default     none        59.6      69.0      59.6      69.0     211.7      86.9     211.5     -139%     0.61x      PASS
+AllGather 64MB x0.5 (M=384)                               default     gemm        59.6      69.0      59.6      69.0     213.6      70.8     194.1     -190%     0.60x      PASS
+AllGather 64MB x0.5 (M=384)                               default     comm        59.6      69.0      59.6      69.0     114.1      95.6      79.0       28%     1.13x      PASS
+AllGather 64MB x1 (M=1152)                                default     none        80.6      69.0      80.6      69.0     244.4      86.9     244.1     -137%     0.61x      PASS
+AllGather 64MB x1 (M=1152)                                default     gemm        80.6      69.0      80.6      69.0     245.6      82.6     223.6     -159%     0.61x      PASS
+AllGather 64MB x1 (M=1152)                                default     comm        80.6      69.0      80.6      69.0     134.5     115.7      77.3       29%     1.11x      PASS
+AllGather 64MB x2 (M=2176)                                default     none       151.5      69.0     151.5      69.0     316.7     159.6     309.6     -140%     0.70x      PASS
+AllGather 64MB x2 (M=2176)                                default     gemm       151.5      69.0     151.5      69.0     314.5     158.5     274.7     -136%     0.70x      PASS
+AllGather 64MB x2 (M=2176)                                default     comm       151.5      69.0     151.5      69.0     204.7     186.1      77.0       31%     1.08x      PASS
+AllGather 256MB x0.5 (M=1920)                             default     none       109.6     249.6     109.6     249.6     349.0     109.2     348.7        9%     1.03x      PASS
+AllGather 256MB x0.5 (M=1920)                             default     gemm       109.6     249.6     109.6     249.6     349.5     118.1     320.4       12%     1.03x      PASS
+AllGather 256MB x0.5 (M=1920)                             default     comm       109.6     249.6     109.6     249.6     267.3     118.0     267.3       84%     1.34x      PASS
+AllGather 256MB x1 (M=4480)                               default     none       273.7     249.6     273.7     249.6     512.7     278.7     512.7        4%     1.02x      PASS
+AllGather 256MB x1 (M=4480)                               default     gemm       273.7     249.6     273.7     249.6     514.9     323.1     445.1        4%     1.02x      PASS
+AllGather 256MB x1 (M=4480)                               default     comm       273.7     249.6     273.7     249.6     432.4     281.4     432.4       49%     1.21x      PASS
+AllGather 256MB x2 (M=8832)                               default     none       510.4     249.6     510.4     249.6     737.1     516.4     733.5        9%     1.03x      PASS
+AllGather 256MB x2 (M=8832)                               default     gemm       510.4     249.6     510.4     249.6     736.9     579.8     607.2        9%     1.03x      PASS
+AllGather 256MB x2 (M=8832)                               default     comm       510.4     249.6     510.4     249.6     655.9     521.5     655.9       56%     1.16x      PASS
+AllGather 1024MB x0.5 (M=5888)                            default     none       335.9     657.4     335.9     657.4    1081.8     892.5    1081.1      -26%     0.92x      PASS
+AllGather 1024MB x0.5 (M=5888)                            default     gemm       335.9     657.4     335.9     657.4    1100.4     890.0    1014.6      -42%     0.90x      PASS
+AllGather 1024MB x0.5 (M=5888)                            default     comm       335.9     657.4     335.9     657.4     952.6     787.2     741.1       12%     1.04x      PASS
+AllGather 1024MB x1 (M=11648)                             default     none       690.4     657.4     690.4     657.4    1238.1    1238.1    1114.9       17%     1.09x      PASS
+AllGather 1024MB x1 (M=11648)                             default     gemm       690.4     657.4     690.4     657.4    1224.2    1217.5    1048.8       24%     1.10x      PASS
+AllGather 1024MB x1 (M=11648)                             default     comm       690.4     657.4     690.4     657.4    1300.0    1134.2     748.2       10%     1.04x      PASS
+AllGather 1024MB x2 (M=23168)                             default     none      1392.4     657.4    1392.4     657.4    1884.1    1884.0    1124.7       25%     1.09x      PASS
+AllGather 1024MB x2 (M=23168)                             default     gemm      1392.4     657.4    1392.4     657.4    1961.9    1961.9    1120.1       13%     1.04x      PASS
+AllGather 1024MB x2 (M=23168)                             default     comm      1392.4     657.4    1392.4     657.4    2004.8    1839.5     745.1        9%     1.02x      PASS
+ReduceScatter 4MB x0.5 (M=128)                            default     none        34.4      25.6      34.4      25.6      82.2      68.2      79.6      -87%     0.73x      PASS
+ReduceScatter 4MB x0.5 (M=128)                            default     gemm        34.4      25.6      34.4      25.6      80.2      57.1      69.5      -79%     0.75x      PASS
+ReduceScatter 4MB x0.5 (M=128)                            default     comm        34.4      25.6      34.4      25.6      49.3      41.8      28.4       56%     1.22x      PASS
+ReduceScatter 4MB x1 (M=256)                              default     none        58.9      25.6      58.9      25.6      98.0      77.0      95.7      -53%     0.86x      PASS
+ReduceScatter 4MB x1 (M=256)                              default     gemm        58.9      25.6      58.9      25.6      97.2      76.5      77.7      -50%     0.87x      PASS
+ReduceScatter 4MB x1 (M=256)                              default     comm        58.9      25.6      58.9      25.6      73.4      66.2      31.4       58%     1.15x      PASS
+ReduceScatter 4MB x2 (M=640)                              default     none        81.9      25.6      81.9      25.6     132.2      84.5     131.8      -97%     0.81x      PASS
+ReduceScatter 4MB x2 (M=640)                              default     gemm        81.9      25.6      81.9      25.6     131.0      83.0     109.0      -92%     0.82x      PASS
+ReduceScatter 4MB x2 (M=640)                              default     comm        81.9      25.6      81.9      25.6      94.1      86.4      29.5       70%     1.14x      PASS
+ReduceScatter 16MB x0.5 (M=256)                           default     none        58.9      59.6      58.9      59.6     132.1     107.8     122.1      -23%     0.90x      PASS
+ReduceScatter 16MB x0.5 (M=256)                           default     gemm        58.9      59.6      58.9      59.6     107.8     104.9      90.8       24%     1.10x      PASS
+ReduceScatter 16MB x0.5 (M=256)                           default     comm        58.9      59.6      58.9      59.6     114.2      98.2      70.9       10%     1.04x      PASS
+ReduceScatter 16MB x1 (M=896)                             default     none        92.2      59.6      92.2      59.6     184.9      98.3     177.1      -56%     0.82x      PASS
+ReduceScatter 16MB x1 (M=896)                             default     gemm        92.2      59.6      92.2      59.6     151.4      96.9     127.5        1%     1.00x      PASS
+ReduceScatter 16MB x1 (M=896)                             default     comm        92.2      59.6      92.2      59.6     141.1     125.4      69.4       24%     1.08x      PASS
+ReduceScatter 16MB x2 (M=1792)                            default     none       103.5      59.6     103.5      59.6     196.4     108.5     175.8      -56%     0.83x      PASS
+ReduceScatter 16MB x2 (M=1792)                            default     gemm       103.5      59.6     103.5      59.6     166.5     116.1     138.5       -6%     0.98x      PASS
+ReduceScatter 16MB x2 (M=1792)                            default     comm       103.5      59.6     103.5      59.6     155.5     139.9      69.2       17%     1.05x      PASS
+ReduceScatter 64MB x0.5 (M=768)                           default     none       188.1     109.3     188.1     109.3     241.5     200.2     196.3       51%     1.23x      PASS
+ReduceScatter 64MB x0.5 (M=768)                           default     gemm       188.1     109.3     188.1     109.3     239.4     196.6     190.7       53%     1.24x      PASS
+ReduceScatter 64MB x0.5 (M=768)                           default     comm       188.1     109.3     188.1     109.3     286.6     258.3     129.8       13%     1.04x      PASS
+ReduceScatter 64MB x1 (M=2048)                            default     none       116.0     109.3     116.0     109.3     295.2     208.4     279.9      -64%     0.76x      PASS
+ReduceScatter 64MB x1 (M=2048)                            default     gemm       116.0     109.3     116.0     109.3     233.2     132.1     202.0       -9%     0.97x      PASS
+ReduceScatter 64MB x1 (M=2048)                            default     comm       116.0     109.3     116.0     109.3     226.4     197.9     132.5       -1%     1.00x      PASS
+ReduceScatter 64MB x2 (M=3968)                            default     none       231.7     109.3     231.7     109.3     409.7     248.3     371.2      -63%     0.83x      PASS
+ReduceScatter 64MB x2 (M=3968)                            default     gemm       231.7     109.3     231.7     109.3     364.7     270.1     305.2      -22%     0.93x      PASS
+ReduceScatter 64MB x2 (M=3968)                            default     comm       231.7     109.3     231.7     109.3     342.8     314.7     131.7       -2%     0.99x      PASS
+ReduceScatter 256MB x0.5 (M=1920)                         default     none       109.7     215.9     109.7     215.9     394.7     306.0     331.1      -63%     0.82x      PASS
+ReduceScatter 256MB x0.5 (M=1920)                         default     gemm       109.7     215.9     109.7     215.9     326.5     132.4     297.5       -1%     1.00x      PASS
+ReduceScatter 256MB x0.5 (M=1920)                         default     comm       109.7     215.9     109.7     215.9     319.4     264.2     237.3        6%     1.02x      PASS
+ReduceScatter 256MB x1 (M=3840)                           default     none       217.9     215.9     217.9     215.9     519.5     227.8     485.6      -40%     0.83x      PASS
+ReduceScatter 256MB x1 (M=3840)                           default     gemm       217.9     215.9     217.9     215.9     447.3     273.3     391.1       -8%     0.97x      PASS
+ReduceScatter 256MB x1 (M=3840)                           default     comm       217.9     215.9     217.9     215.9     424.9     369.4     236.7        5%     1.02x      PASS
+ReduceScatter 256MB x2 (M=7680)                           default     none       439.8     215.9     439.8     215.9     740.8     452.6     724.2      -39%     0.89x      PASS
+ReduceScatter 256MB x2 (M=7680)                           default     gemm       439.8     215.9     439.8     215.9     703.7     546.4     592.6      -22%     0.93x      PASS
+ReduceScatter 256MB x2 (M=7680)                           default     comm       439.8     215.9     439.8     215.9     643.6     587.6     236.2        7%     1.02x      PASS
+ReduceScatter 1024MB x0.5 (M=5760)                        default     none       328.3     641.4     328.3     641.4    1207.0     888.9    1023.8      -72%     0.80x      PASS
+ReduceScatter 1024MB x0.5 (M=5760)                        default     gemm       328.3     641.4     328.3     641.4     975.9     401.5     892.1       -2%     0.99x      PASS
+ReduceScatter 1024MB x0.5 (M=5760)                        default     comm       328.3     641.4     328.3     641.4    1002.2     840.3     722.6      -10%     0.97x      PASS
+ReduceScatter 1024MB x1 (M=11392)                         default     none       661.8     641.4     661.8     641.4    1485.5     679.9    1464.6      -28%     0.88x      PASS
+ReduceScatter 1024MB x1 (M=11392)                         default     gemm       661.8     641.4     661.8     641.4    1330.0     788.7    1162.6       -5%     0.98x      PASS
+ReduceScatter 1024MB x1 (M=11392)                         default     comm       661.8     641.4     661.8     641.4    1329.3    1166.8     728.2       -5%     0.98x      PASS
+ReduceScatter 1024MB x2 (M=22656)                         default     none      1302.5     641.4    1302.5     641.4    1804.2    1804.2    1004.4       22%     1.08x      PASS
+ReduceScatter 1024MB x2 (M=22656)                         default     gemm      1302.5     641.4    1302.5     641.4    1801.2    1801.2     999.8       22%     1.08x      PASS
+ReduceScatter 1024MB x2 (M=22656)                         default     comm      1302.5     641.4    1302.5     641.4    1936.0    1772.3     725.6        2%     1.00x      PASS
+AllReduce 4MB x0.5 (M=128)                                default     none        34.3      36.0      34.3      36.0      73.7      62.3      71.1      -10%     0.95x      PASS
+AllReduce 4MB x0.5 (M=128)                                default     gemm        34.3      36.0      34.3      36.0      74.5      60.0      64.0      -16%     0.94x      PASS
+AllReduce 4MB x0.5 (M=128)                                default     comm        34.3      36.0      34.3      36.0      58.7      48.8      39.6       43%     1.20x      PASS
+AllReduce 4MB x1 (M=384)                                  default     none        60.3      36.0      60.3      36.0      96.5      90.1      88.7       -0%     1.00x      PASS
+AllReduce 4MB x1 (M=384)                                  default     gemm        60.3      36.0      60.3      36.0      94.8      77.9      75.1        4%     1.02x      PASS
+AllReduce 4MB x1 (M=384)                                  default     comm        60.3      36.0      60.3      36.0      78.5      68.4      43.1       66%     1.23x      PASS
+AllReduce 4MB x2 (M=1152)                                 default     none        80.8      36.0      80.8      36.0     120.1      83.9     117.0       -9%     0.97x      PASS
+AllReduce 4MB x2 (M=1152)                                 default     gemm        80.8      36.0      80.8      36.0     121.3      84.5      99.2      -13%     0.96x      PASS
+AllReduce 4MB x2 (M=1152)                                 default     comm        80.8      36.0      80.8      36.0     100.5      90.6      40.5       60%     1.16x      PASS
+AllReduce 16MB x0.5 (M=256)                               default     none        59.3      59.6      59.3      59.6     131.3     121.1     131.2      -21%     0.91x      PASS
+AllReduce 16MB x0.5 (M=256)                               default     gemm        59.3      59.6      59.3      59.6     131.8      78.6     112.8      -29%     0.90x      PASS
+AllReduce 16MB x0.5 (M=256)                               default     comm        59.3      59.6      59.3      59.6      96.9      81.0      64.5       49%     1.23x      PASS
+AllReduce 16MB x1 (M=896)                                 default     none        91.7      59.6      91.7      59.6     179.9     161.8     169.1      -48%     0.84x      PASS
+AllReduce 16MB x1 (M=896)                                 default     gemm        91.7      59.6      91.7      59.6     172.8      95.7     148.0      -36%     0.87x      PASS
+AllReduce 16MB x1 (M=896)                                 default     comm        91.7      59.6      91.7      59.6     128.2     111.8      64.4       52%     1.18x      PASS
+AllReduce 16MB x2 (M=1792)                                default     none       103.1      59.6     103.1      59.6     178.9     108.2     176.9      -27%     0.91x      PASS
+AllReduce 16MB x2 (M=1792)                                default     gemm       103.1      59.6     103.1      59.6     181.9     110.4     154.1      -32%     0.89x      PASS
+AllReduce 16MB x2 (M=1792)                                default     comm       103.1      59.6     103.1      59.6     139.0     123.2      65.2       53%     1.17x      PASS
+AllReduce 64MB x0.5 (M=1536)                              default     none        94.0     175.1      94.0     175.1     350.0     102.0     279.2      -86%     0.77x      PASS
+AllReduce 64MB x0.5 (M=1536)                              default     gemm        94.0     175.1      94.0     175.1     279.3     110.2     254.4      -14%     0.96x      PASS
+AllReduce 64MB x0.5 (M=1536)                              default     comm        94.0     175.1      94.0     175.1     277.1     232.4     211.9       -8%     0.97x      PASS
+AllReduce 64MB x1 (M=2944)                                default     none       184.3     175.1     184.3     175.1     487.8     196.0     465.0      -73%     0.74x      PASS
+AllReduce 64MB x1 (M=2944)                                default     gemm       184.3     175.1     184.3     175.1     374.4     215.9     326.4      -11%     0.96x      PASS
+AllReduce 64MB x1 (M=2944)                                default     comm       184.3     175.1     184.3     175.1     364.9     320.1     211.8       -4%     0.98x      PASS
+AllReduce 64MB x2 (M=6272)                                default     none       376.9     175.1     376.9     175.1     518.7     518.7     422.4       19%     1.06x      PASS
+AllReduce 64MB x2 (M=6272)                                default     gemm       376.9     175.1     376.9     175.1     534.1     534.1     406.9       10%     1.03x      PASS
+AllReduce 64MB x2 (M=6272)                                default     comm       376.9     175.1     376.9     175.1     551.9     506.8     211.3        0%     1.00x      PASS
+AllReduce 256MB x0.5 (M=3456)                             default     none       204.0     392.4     204.0     392.4     747.9     227.6     594.4      -74%     0.80x      PASS
+AllReduce 256MB x0.5 (M=3456)                             default     gemm       204.0     392.4     204.0     392.4     588.1     243.1     535.3        5%     1.01x      PASS
+AllReduce 256MB x0.5 (M=3456)                             default     comm       204.0     392.4     204.0     392.4     600.2     501.2     441.6       -2%     0.99x      PASS
+AllReduce 256MB x1 (M=5632)                               default     none       326.3     392.4     326.3     392.4     922.4     440.1     718.7      -62%     0.78x      PASS
+AllReduce 256MB x1 (M=5632)                               default     gemm       326.3     392.4     326.3     392.4     724.9     400.6     641.5       -3%     0.99x      PASS
+AllReduce 256MB x1 (M=5632)                               default     comm       326.3     392.4     326.3     392.4     716.1     615.2     439.6        1%     1.00x      PASS
+AllReduce 256MB x2 (M=13824)                              default     none       801.9     392.4     801.9     392.4    1079.3    1079.3     740.9       29%     1.11x      PASS
+AllReduce 256MB x2 (M=13824)                              default     gemm       801.9     392.4     801.9     392.4    1080.3    1080.3     658.6       29%     1.11x      PASS
+AllReduce 256MB x2 (M=13824)                              default     comm       801.9     392.4     801.9     392.4    1167.3    1068.4     437.7        9%     1.02x      PASS
+AllReduce 1024MB x0.5 (M=9088)                            default     none       532.3    1192.7     532.3    1192.7    1581.3    1581.3    1520.7       27%     1.09x      PASS
+AllReduce 1024MB x0.5 (M=9088)                            default     gemm       532.3    1192.7     532.3    1192.7    1615.7    1568.7    1479.1       27%     1.07x      PASS
+AllReduce 1024MB x0.5 (M=9088)                            default     comm       532.3    1192.7     532.3    1192.7    1681.7    1382.7    1357.6        8%     1.03x      PASS
+AllReduce 1024MB x1 (M=20992)                             default     none      1229.6    1192.7    1229.6    1192.7    2885.2    1247.8    2772.5      -39%     0.84x      PASS
+AllReduce 1024MB x1 (M=20992)                             default     gemm      1229.6    1192.7    1229.6    1192.7    2481.5    1428.7    2171.3       -6%     0.98x      PASS
+AllReduce 1024MB x1 (M=20992)                             default     comm      1229.6    1192.7    1229.6    1192.7    2489.9    2190.9    1354.7       -8%     0.97x      PASS
+AllReduce 1024MB x2 (M=41984)                             default     none      2441.6    1192.7    2441.6    1192.7    3415.3    3415.3    1591.3       18%     1.06x      PASS
+AllReduce 1024MB x2 (M=41984)                             default     gemm      2441.6    1192.7    2441.6    1192.7    3410.0    3410.0    1529.8       19%     1.07x      PASS
+AllReduce 1024MB x2 (M=41984)                             default     comm      2441.6    1192.7    2441.6    1192.7    3553.8    3254.4    1363.4        9%     1.02x      PASS
+AllToAll 4MB x0.5 (M=128)                                 default     none        34.4      43.7      34.4      43.7      69.3      35.3      69.2       26%     1.13x      PASS
+AllToAll 4MB x0.5 (M=128)                                 default     gemm        34.4      43.7      34.4      43.7      68.1      35.9      57.7       39%     1.15x      PASS
+AllToAll 4MB x0.5 (M=128)                                 default     comm        34.4      43.7      34.4      43.7      68.0      41.4      68.0       31%     1.15x      PASS
+AllToAll 4MB x1 (M=512)                                   default     none        90.6      43.7      90.6      43.7     135.5     116.5     135.2       -3%     0.99x      PASS
+AllToAll 4MB x1 (M=512)                                   default     gemm        90.6      43.7      90.6      43.7     138.4     114.4     113.4       -9%     0.97x      PASS
+AllToAll 4MB x1 (M=512)                                   default     comm        90.6      43.7      90.6      43.7     108.3      93.1     108.3       80%     1.24x      PASS
+AllToAll 4MB x2 (M=1536)                                  default     none        93.6      43.7      93.6      43.7     137.1     119.1     130.2        1%     1.00x      PASS
+AllToAll 4MB x2 (M=1536)                                  default     gemm        93.6      43.7      93.6      43.7     132.0     101.0     107.0       12%     1.04x      PASS
+AllToAll 4MB x2 (M=1536)                                  default     comm        93.6      43.7      93.6      43.7     132.3     100.2     132.3       15%     1.04x      PASS
+AllToAll 16MB x0.5 (M=256)                                default     none        60.0      61.6      60.0      61.6     108.4      78.8     108.2       22%     1.12x      PASS
+AllToAll 16MB x0.5 (M=256)                                default     gemm        60.0      61.6      60.0      61.6     108.7      67.8      90.1       29%     1.12x      PASS
+AllToAll 16MB x0.5 (M=256)                                default     comm        60.0      61.6      60.0      61.6      88.9      59.9      88.9       71%     1.37x      PASS
+AllToAll 16MB x1 (M=896)                                  default     none        91.8      61.6      91.8      61.6     137.7      95.5     137.2       25%     1.11x      PASS
+AllToAll 16MB x1 (M=896)                                  default     gemm        91.8      61.6      91.8      61.6     137.0      92.6     112.1       27%     1.12x      PASS
+AllToAll 16MB x1 (M=896)                                  default     comm        91.8      61.6      91.8      61.6     129.0      91.8     129.0       53%     1.19x      PASS
+AllToAll 16MB x2 (M=1792)                                 default     none       104.2      61.6     104.2      61.6     154.9     106.4     154.4       18%     1.07x      PASS
+AllToAll 16MB x2 (M=1792)                                 default     gemm       104.2      61.6     104.2      61.6     155.2     109.1     127.6       17%     1.07x      PASS
+AllToAll 16MB x2 (M=1792)                                 default     comm       104.2      61.6     104.2      61.6     140.2     105.4     140.2       55%     1.18x      PASS
+AllToAll 64MB x0.5 (M=512)                                default     none        85.9     100.0      85.9     100.0     194.0     102.5     194.0       -9%     0.96x      PASS
+AllToAll 64MB x0.5 (M=512)                                default     gemm        85.9     100.0      85.9     100.0     187.3     113.8     163.9       -2%     0.99x      PASS
+AllToAll 64MB x0.5 (M=512)                                default     comm        85.9     100.0      85.9     100.0     128.4      77.8     128.4       77%     1.45x      PASS
+AllToAll 64MB x1 (M=1792)                                 default     none       103.1     100.0     103.1     100.0     194.1     107.3     193.8        9%     1.05x      PASS
+AllToAll 64MB x1 (M=1792)                                 default     gemm       103.1     100.0     103.1     100.0     194.8     109.2     167.3       11%     1.04x      PASS
+AllToAll 64MB x1 (M=1792)                                 default     comm       103.1     100.0     103.1     100.0     162.6     105.9     162.6       54%     1.25x      PASS
+AllToAll 64MB x2 (M=3584)                                 default     none       204.4     100.0     204.4     100.0     296.9     206.4     291.7        8%     1.03x      PASS
+AllToAll 64MB x2 (M=3584)                                 default     gemm       204.4     100.0     204.4     100.0     296.4     226.2     243.6        8%     1.03x      PASS
+AllToAll 64MB x2 (M=3584)                                 default     comm       204.4     100.0     204.4     100.0     262.8     206.2     262.8       56%     1.16x      PASS
+AllToAll 256MB x0.5 (M=1920)                              default     none       108.9     252.8     108.9     252.8     351.9     165.6     351.9        9%     1.03x      PASS
+AllToAll 256MB x0.5 (M=1920)                              default     gemm       108.9     252.8     108.9     252.8     352.3     116.8     322.9       11%     1.03x      PASS
+AllToAll 256MB x0.5 (M=1920)                              default     comm       108.9     252.8     108.9     252.8     271.7     117.4     271.7       83%     1.33x      PASS
+AllToAll 256MB x1 (M=4480)                                default     none       275.8     252.8     275.8     252.8     516.8     277.1     516.5        5%     1.02x      PASS
+AllToAll 256MB x1 (M=4480)                                default     gemm       275.8     252.8     275.8     252.8     517.5     325.3     447.2        5%     1.02x      PASS
+AllToAll 256MB x1 (M=4480)                                default     comm       275.8     252.8     275.8     252.8     437.4     283.7     437.4       48%     1.21x      PASS
+AllToAll 256MB x2 (M=8960)                                default     none       513.4     252.8     513.4     252.8     744.7     519.8     739.1        8%     1.03x      PASS
+AllToAll 256MB x2 (M=8960)                                default     gemm       513.4     252.8     513.4     252.8     746.5     585.3     616.3        8%     1.03x      PASS
+AllToAll 256MB x2 (M=8960)                                default     comm       513.4     252.8     513.4     252.8     668.4     528.7     668.4       52%     1.15x      PASS
+AllToAll 1024MB x0.5 (M=9472)                             default     none       548.4    1077.0     548.4    1077.0    1592.9     557.7    1592.6        6%     1.02x      PASS
+AllToAll 1024MB x0.5 (M=9472)                             default     gemm       548.4    1077.0     548.4    1077.0    1602.4     678.7    1462.9        6%     1.01x      PASS
+AllToAll 1024MB x0.5 (M=9472)                             default     comm       548.4    1077.0     548.4    1077.0    1281.5     755.3    1281.5       63%     1.27x      PASS
+AllToAll 1024MB x1 (M=18944)                              default     none      1087.2    1077.0    1087.2    1077.0    1441.4    1441.4    1412.3       67%     1.50x      PASS
+AllToAll 1024MB x1 (M=18944)                              default     gemm      1087.2    1077.0    1087.2    1077.0    1607.5    1422.6    1332.5       68%     1.35x      PASS
+AllToAll 1024MB x1 (M=18944)                              default     comm      1087.2    1077.0    1087.2    1077.0    1571.4    1300.2    1232.0       73%     1.38x      PASS
+AllToAll 1024MB x2 (M=37888)                              default     none      2179.0    1077.0    2179.0    1077.0    2686.7    2686.6    1488.1       53%     1.21x      PASS
+AllToAll 1024MB x2 (M=37888)                              default     gemm      2179.0    1077.0    2179.0    1077.0    2753.9    2753.9    1430.7       47%     1.18x      PASS
+AllToAll 1024MB x2 (M=37888)                              default     comm      2179.0    1077.0    2179.0    1077.0    2750.4    2478.8    1194.9       63%     1.18x      PASS
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

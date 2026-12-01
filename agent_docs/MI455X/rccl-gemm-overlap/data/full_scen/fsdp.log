@@ -1,0 +1,45 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 13:28:09.936000 277 torch/distributed/run.py:982] 
+W1201 13:28:09.936000 277 torch/distributed/run.py:982] *****************************************
+W1201 13:28:09.936000 277 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 13:28:09.936000 277 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== fsdp  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+Llama-2-70B fsdp=4 tokens=8192 fwd: param AG || GEMMs     default     none      6219.2     969.4    6219.2     969.4    7208.0    7207.8    1598.1       -2%     1.00x         -
+Llama-2-70B fsdp=4 tokens=8192 fwd: param AG || GEMMs     default     gemm      6219.2     969.4    6219.2     969.4    7508.6    7508.6    1161.3      -33%     0.96x         -
+Llama-2-70B fsdp=4 tokens=8192 fwd: param AG || GEMMs     cu32        none      6219.2     969.4    6358.6     969.4    8027.0    7710.0    2402.2      -86%     0.90x         -
+Llama-2-70B fsdp=4 tokens=8192 fwd: param AG || GEMMs     cu32        gemm      6219.2     969.4    6358.6     969.4    8306.3    8306.3    1660.6     -115%     0.87x         -
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+Llama-2-70B fsdp=4 tokens=8192 bwd: grad RS || GEMMs      default     none     13165.1     980.4   13165.1     980.4   14209.8   14209.6    1637.7       -7%     1.00x         -
+Llama-2-70B fsdp=4 tokens=8192 bwd: grad RS || GEMMs      default     gemm     13165.1     980.4   13165.1     980.4   14829.1   14829.1    1316.3      -70%     0.95x         -
+Llama-2-70B fsdp=4 tokens=8192 bwd: grad RS || GEMMs      cu32        none     13165.1     980.4   13291.7     980.4   14367.0   13744.2    1746.5      -23%     0.98x         -
+Llama-2-70B fsdp=4 tokens=8192 bwd: grad RS || GEMMs      cu32        gemm     13165.1     980.4   13291.7     980.4   14853.2   14853.2    1360.6      -72%     0.95x         -
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

@@ -1,0 +1,86 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 13:34:29.114000 1798 torch/distributed/run.py:982] 
+W1201 13:34:29.114000 1798 torch/distributed/run.py:982] *****************************************
+W1201 13:34:29.114000 1798 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 13:34:29.114000 1798 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+
+== synthetic  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+AllToAll 64MB x0.5 (M=512)                                ce          none        72.5      99.1      72.5      79.3     152.5      98.1     152.5       26%     1.13x      PASS
+AllToAll 64MB x0.5 (M=512)                                ce          gemm        72.5      99.1      72.5      79.3     151.6      86.5     130.7       37%     1.13x      PASS
+AllToAll 64MB x0.5 (M=512)                                ce          comm        72.5      99.1      72.5      79.3     108.0      77.4     107.8       88%     1.59x      PASS
+AllToAll 64MB x1 (M=1792)                                 ce          none       102.8      99.1     102.8      77.5     169.3     153.2     169.3       33%     1.19x      PASS
+AllToAll 64MB x1 (M=1792)                                 ce          gemm       102.8      99.1     102.8      77.5     172.4     110.0     145.1       38%     1.17x      PASS
+AllToAll 64MB x1 (M=1792)                                 ce          comm       102.8      99.1     102.8      77.5     143.4     103.3     143.4       79%     1.41x      PASS
+AllToAll 64MB x2 (M=3584)                                 ce          none       201.9      99.1     201.9      77.9     305.2     305.0     264.0       -4%     0.99x      PASS
+AllToAll 64MB x2 (M=3584)                                 ce          gemm       201.9      99.1     201.9      77.9     272.3     224.3     220.2       29%     1.11x      PASS
+AllToAll 64MB x2 (M=3584)                                 ce          comm       201.9      99.1     201.9      77.9     240.8     203.1     240.8       81%     1.25x      PASS
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+W1201 13:34:33.973000 1798 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 1965 closing signal SIGTERM
+W1201 13:34:33.973000 1798 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 1966 closing signal SIGTERM
+W1201 13:34:33.973000 1798 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 1967 closing signal SIGTERM
+E1201 13:34:34.287000 1798 torch/distributed/elastic/multiprocessing/api.py:1002] failed (exitcode: -11) local_rank: 0 (pid: 1964) of binary: /opt/venv/bin/python3
+Traceback (most recent call last):
+  File "/opt/venv/bin/torchrun", line 10, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 380, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1138, in main
+    run(args)
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1129, in run
+    elastic_launch(
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 197, in __call__
+    return launch_agent(
+           ^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 386, in launch_agent
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+======================================================
+/runs/ce2/bench.py FAILED
+------------------------------------------------------
+Failures:
+[1]:
+  time      : 2026-12-01_13:34:34
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 1 (local_rank: 1)
+  exitcode  : -15 (pid: 1965)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 1965
+[2]:
+  time      : 2026-12-01_13:34:34
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 2 (local_rank: 2)
+  exitcode  : -15 (pid: 1966)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 1966
+[3]:
+  time      : 2026-12-01_13:34:34
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 3 (local_rank: 3)
+  exitcode  : -15 (pid: 1967)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 1967
+------------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  time      : 2026-12-01_13:34:33
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 0 (local_rank: 0)
+  exitcode  : -11 (pid: 1964)  (SIGSEGV)
+  error_file: <N/A>
+  traceback : Signal 11 (SIGSEGV) received by PID 1964
+======================================================

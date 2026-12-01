@@ -1,0 +1,21 @@
+#!/bin/bash
+# Runs inside the container. inner.sh STEPS: one "name timeout_s env|- bench-args..." per line, where
+# env is "-" or comma-separated VAR=value. Each step is logged to <dir of STEPS>/<name>.log and appends
+# to ov.jsonl there; a failing step does not stop the next one.
+set -u
+cd /w
+export PYTHONDONTWRITEBYTECODE=1 TRITON_CACHE_DIR=/runs/.triton PYTHONPATH=/w/benchmark/ops/training
+out=$(dirname "$1")
+while read -r name tmo envs args; do
+    [[ -z "$name" || "$name" == \#* ]] && continue
+    [[ "$envs" == "-" ]] && envs=""
+    echo "=== $(date +%T) $name [${envs:--}] $args"
+    timeout -k 30 "$tmo" env ${envs//,/ } torchrun --nproc_per_node 4 --master_port 29741 \
+        "$out/bench.py" --jsonl "$out/ov.jsonl" $args \
+        > "$out/$name.log" 2>&1 < /dev/null
+    rc=$?
+    echo "=== $(date +%T) $name exit $rc"
+    [[ $rc -ne 0 ]] && grep -m 3 -E "Error|error:|Traceback" "$out/$name.log"
+done < "$1"
+chown -R "$HOST_UID:$HOST_GID" "$out" /runs/.triton 2>/dev/null
+exit 0

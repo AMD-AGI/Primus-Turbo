@@ -1,0 +1,19 @@
+    148 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+    112 Skipping CE AllReduce: count (1) is not divisible by nRanks (4)
+     36 Skipping CE AllReduce: count (2) is not divisible by nRanks (4)
+     28 AllReduce: 4 Bytes -> Algo RING proto LL channel{Lo..Hi}={0..0} cgaClusterSize 0
+     24 Taking CE collective path for AlltoAll via DDA scratch, count=N
+     24 RS DDA disqualified: totalBytes=67108864 > entryThreshold=16777216
+     24 AllGather: taking DDA fabric LL128 path: nRanks=4 nNodes=1 sendcount=N datatype=9 totalBytes=67108864
+     24 AR DDA disqualified: msgBytes=67108864 > entryThreshold=33554432
+     24 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=1 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+     24 A2A DDA disqualified: totalBytes=67108864 > entryThreshold=1048576
+     24 A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+      9 AllReduce: 8 Bytes -> Algo RING proto LL channel{Lo..Hi}={0..0} cgaClusterSize 0
+      6 AlltoAll impl selected: algo CE-Scratch
+      6 AlltoAll [Copy Engine]: 16777216 Bytes -> hipMemcpy
+      6 AllGather impl selected: algo DDA
+      3 ReduceScatter: 16777216 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..7} cgaClusterSize 0
+      3 ReduceScatter: 16777216 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..255} cgaClusterSize 0
+      3 AllReduce: 67108864 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..7} cgaClusterSize 0
+      3 AllReduce: 67108864 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..255} cgaClusterSize 0

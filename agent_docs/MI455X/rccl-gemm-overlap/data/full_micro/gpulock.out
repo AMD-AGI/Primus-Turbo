@@ -1,0 +1,11 @@
+[gpulock 13:26:12] REMINDER you are in exclusive mode on gpu0,1,2,3 since 13:20 (5m13s), planned for 1h; 2 job(s) of other users wait. End it as soon as you are done: gpulock exclusive --end
+[gpulock 13:26:12] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-ovbench-full_micro --ipc host --network host --privileged --group-add video --cap-add SY
+=== 13:26:12 baseline_synthetic [-] --cases baseline synthetic --variants default
+=== 13:26:51 baseline_synthetic exit 0
+=== 13:26:51 knobs_q4 [GPU_MAX_HW_QUEUES=4] --cases knobs --knob-variants default cta4 cta8 cta16 cta32 hiprio cu16 cu32 cu64 cta16+cu32
+=== 13:27:12 knobs_q4 exit 0
+=== 13:27:12 knobs_q2 [GPU_MAX_HW_QUEUES=2] --cases knobs --knob-variants default cta4 cta8 cta16 cta32 hiprio cu16 cu32 cu64 cta16+cu32
+=== 13:27:31 knobs_q2 exit 0
+=== 13:27:31 knobs_q8 [GPU_MAX_HW_QUEUES=8] --cases knobs --knob-variants default cta4 cta8 cta16 cta32 hiprio cu16 cu32 cu64 cta16+cu32
+=== 13:27:54 knobs_q8 exit 0
+[gpulock 13:27:54] done: exit 0, lock wait 0s, ran 1m41s; no other process on the locked GPUs

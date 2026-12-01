@@ -1,0 +1,11 @@
+[gpulock 13:32:28] REMINDER you are in exclusive mode on gpu0,1,2,3 since 13:20 (11m28s), planned for 1h; 2 job(s) of other users wait. End it as soon as you are done: gpulock exclusive --end
+[gpulock 13:32:28] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-ovbench-cepath2 --ipc host --network host --privileged --group-add video --cap-add SYS_P
+=== 13:32:28 plain [NCCL_DEBUG=INFO,NCCL_DEBUG_SUBSYS=ALL] --cases baseline --colls ag rs a2a --sizes-mb 16 256 --variants default ce --cta-sweep 8 --baseline-gemm 1024 --warmup 1 --iters 2
+=== 13:32:36 plain exit 1
+[rank0]: Traceback (most recent call last):
+[rank0]:     raise RuntimeError(f"{what} returned ncclResult {err}")
+[rank0]: RuntimeError: ncclCommWindowRegister returned ncclResult 1
+=== 13:32:36 force [RCCL_FORCE_CE=1,NCCL_DEBUG=INFO,NCCL_DEBUG_SUBSYS=ALL] --cases baseline --colls ag a2a --sizes-mb 16 256 --variants default ce --cta-sweep 8 --baseline-gemm 1024 --warmup 1 --iters 2
+=== 13:32:46 force exit 0
+[gpulock 13:32:47] done: exit 0, lock wait 0s, ran 18s; no other process on the locked GPUs
+[gpulock 13:32:47] REMINDER exclusive mode is still on and you have no further job queued. Other users go on after 5m without a job of yours, and the mode ends by itself after 15m. If you are done, end it now: gpulock exclusive --end

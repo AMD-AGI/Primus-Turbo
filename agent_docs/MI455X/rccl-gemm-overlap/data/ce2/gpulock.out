@@ -1,0 +1,66 @@
+[gpulock 13:33:38] REMINDER you are in exclusive mode on gpu0,1,2,3 since 13:20 (12m38s), planned for 1h; 2 job(s) of other users wait. End it as soon as you are done: gpulock exclusive --end
+[gpulock 13:33:38] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-ovbench-ce2 --ipc host --network host --privileged --group-add video --cap-add SYS_PTRAC
+=== 13:33:38 ce_ag_4 [-] --cases synthetic --colls ag --sizes-mb 4 --variants ce
+=== 13:33:45 ce_ag_4 exit 0
+=== 13:33:45 ce_ag_16 [-] --cases synthetic --colls ag --sizes-mb 16 --variants ce
+=== 13:33:53 ce_ag_16 exit 0
+=== 13:33:53 ce_ag_64 [-] --cases synthetic --colls ag --sizes-mb 64 --variants ce
+=== 13:34:00 ce_ag_64 exit 0
+=== 13:34:00 ce_ag_256 [-] --cases synthetic --colls ag --sizes-mb 256 --variants ce
+=== 13:34:08 ce_ag_256 exit 0
+=== 13:34:08 ce_ag_1024 [-] --cases synthetic --colls ag --sizes-mb 1024 --variants ce
+=== 13:34:15 ce_ag_1024 exit 0
+=== 13:34:15 ce_a2a_4 [-] --cases synthetic --colls a2a --sizes-mb 4 --variants ce
+=== 13:34:21 ce_a2a_4 exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 13:34:21 ce_a2a_16 [-] --cases synthetic --colls a2a --sizes-mb 16 --variants ce
+=== 13:34:28 ce_a2a_16 exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 13:34:28 ce_a2a_64 [-] --cases synthetic --colls a2a --sizes-mb 64 --variants ce
+=== 13:34:34 ce_a2a_64 exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 13:34:34 ce_a2a_256 [-] --cases synthetic --colls a2a --sizes-mb 256 --variants ce
+=== 13:34:41 ce_a2a_256 exit 0
+=== 13:34:41 ce_a2a_1024 [-] --cases synthetic --colls a2a --sizes-mb 1024 --variants ce
+=== 13:34:49 ce_a2a_1024 exit 0
+=== 13:34:49 ce_ar_4 [RCCL_CE_ALLREDUCE=1] --cases synthetic --colls ar --sizes-mb 4 --variants ce
+=== 13:34:56 ce_ar_4 exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 13:34:56 ce_ar_16 [RCCL_CE_ALLREDUCE=1] --cases synthetic --colls ar --sizes-mb 16 --variants ce
+=== 13:35:03 ce_ar_16 exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 13:35:03 ce_ar_64 [RCCL_CE_ALLREDUCE=1] --cases synthetic --colls ar --sizes-mb 64 --variants ce
+=== 13:35:10 ce_ar_64 exit 0
+=== 13:35:10 ce_ar_256 [RCCL_CE_ALLREDUCE=1] --cases synthetic --colls ar --sizes-mb 256 --variants ce
+=== 13:35:18 ce_ar_256 exit 0
+=== 13:35:18 ce_ar_1024 [RCCL_CE_ALLREDUCE=1] --cases synthetic --colls ar --sizes-mb 1024 --variants ce
+=== 13:35:26 ce_ar_1024 exit 0
+=== 13:35:26 ce_tp [-] --cases tp --variants ce --skip-fused
+=== 13:35:33 ce_tp exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 13:35:33 ce_moe [-] --cases moe --variants ce --deepep-cus
+=== 13:35:43 ce_moe exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 13:35:43 ce_fsdp [-] --cases fsdp --variants ce
+=== 13:35:52 ce_fsdp exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 13:35:52 ce_ddp [RCCL_CE_ALLREDUCE=1] --cases ddp --variants ce
+=== 13:36:00 ce_ddp exit 0
+[gpulock 13:36:00] done: exit 0, lock wait 0s, ran 2m22s; no other process on the locked GPUs
+[gpulock 13:36:00] REMINDER exclusive mode is still on and you have no further job queued. Other users go on after 5m without a job of yours, and the mode ends by itself after 15m. If you are done, end it now: gpulock exclusive --end

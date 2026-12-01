@@ -1,0 +1,108 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 13:27:55.216000 11 torch/distributed/run.py:982] 
+W1201 13:27:55.216000 11 torch/distributed/run.py:982] *****************************************
+W1201 13:27:55.216000 11 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 13:27:55.216000 11 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+[rank2]:W1201 13:27:56.936000 179 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank2]:W1201 13:27:56.937000 179 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 13:27:56.938000 179 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 13:27:56.938000 179 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 13:27:56.938000 179 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 13:27:56.938000 179 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 13:27:56.938000 179 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 13:27:56.992000 178 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank1]:W1201 13:27:56.994000 178 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 13:27:56.994000 178 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 13:27:56.994000 178 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 13:27:56.994000 178 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 13:27:56.994000 178 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 13:27:56.994000 178 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 13:27:57.022000 177 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank3]:W1201 13:27:57.023000 180 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank0]:W1201 13:27:57.023000 177 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 13:27:57.023000 177 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 13:27:57.023000 177 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 13:27:57.023000 177 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 13:27:57.023000 177 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 13:27:57.023000 177 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 13:27:57.024000 180 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 13:27:57.025000 180 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 13:27:57.025000 180 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 13:27:57.025000 180 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 13:27:57.025000 180 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 13:27:57.025000 180 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== tp  (us, max over ranks, 4 ranks)
+name                                                      variant           gemm      comm     floor    serial     pipe2     pipe4    fused2    fused4  best/floor
+Llama-2-70B tp=4 seq=8192 fwd qkv AG->GEMM                default          142.3     148.0     148.0     302.9     295.6     369.2     453.5     567.5       2.00x
+Llama-2-70B tp=4 seq=8192 fwd qkv AG->GEMM                cu32             142.3     148.0     148.0     339.2     338.8     542.9         -         -       2.29x
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+Llama-2-70B tp=4 seq=8192 fwd out GEMM->RS                default          155.6     145.3     155.6     309.8     397.6     503.0     387.5     446.0       1.99x
+Llama-2-70B tp=4 seq=8192 fwd out GEMM->RS                cu32             155.6     145.3     155.6     332.7     498.5     700.1         -         -       2.14x
+Llama-2-70B tp=4 seq=8192 fwd gate_up AG->GEMM            default          819.2     150.8     819.2     965.4     966.8     999.4    1340.0    1457.9       1.18x
+Llama-2-70B tp=4 seq=8192 fwd gate_up AG->GEMM            cu32             819.2     150.8     819.2    1003.9    1012.6    1054.8         -         -       1.23x
+Llama-2-70B tp=4 seq=8192 fwd down GEMM->RS               default          419.5     144.7     419.5     571.0     649.5     755.1     608.8     594.5       1.36x
+Llama-2-70B tp=4 seq=8192 fwd down GEMM->RS               cu32             419.5     144.7     419.5     597.0     682.6    1125.2         -         -       1.42x
+
+== tp  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+Llama-2-70B tp=4 seq=8192 bwd qkv AG(x) || dgrad          default     none       174.5     150.6     174.5     150.6     312.1     276.9     312.1        9%     1.04x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv AG(x) || dgrad          default     gemm       174.5     150.6     174.5     150.6     315.5     195.1     270.9        7%     1.03x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv AG(x) || dgrad          cu32        none       174.5     150.6     180.6     150.6    1682.8     277.8    1682.8     -901%     0.19x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv AG(x) || dgrad          cu32        gemm       174.5     150.6     180.6     150.6    1451.2     191.5    1433.6     -860%     0.22x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv RS(dx) || wgrad         default     none       177.1     145.0     177.1     145.0     411.2     404.8     315.5      -61%     0.78x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv RS(dx) || wgrad         default     gemm       177.1     145.0     177.1     145.0     314.4     191.5     268.2        6%     1.02x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv RS(dx) || wgrad         cu32        none       177.1     145.0     183.7     145.0    1617.0    1087.4    1466.1     -893%     0.20x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv RS(dx) || wgrad         cu32        gemm       177.1     145.0     183.7     145.0     318.0     203.2     282.9        3%     1.01x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up AG(x) || dgrad      default     none       784.1     149.6     784.1     149.6     927.8     795.8     901.0        4%     1.01x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up AG(x) || dgrad      default     gemm       784.1     149.6     784.1     149.6     927.8     917.4     728.8        4%     1.01x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up AG(x) || dgrad      cu32        none       784.1     149.6     795.6     149.6     863.3     808.5     863.3       47%     1.08x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up AG(x) || dgrad      cu32        gemm       784.1     149.6     795.6     149.6    2592.3    1614.4    2592.3    -1109%     0.36x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up RS(dx) || wgrad     default     none       822.9     144.3     822.9     144.3    1118.8    1035.6     970.9     -105%     0.86x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up RS(dx) || wgrad     default     gemm       822.9     144.3     822.9     144.3    1012.9     955.5     805.6      -32%     0.95x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up RS(dx) || wgrad     cu32        none       822.9     144.3     827.9     144.3    1545.9    1298.9     809.7     -401%     0.63x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up RS(dx) || wgrad     cu32        gemm       822.9     144.3     827.9     144.3    1017.7     947.5     821.3      -35%     0.95x         -
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

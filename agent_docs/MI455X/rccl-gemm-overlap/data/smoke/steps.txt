@@ -1,0 +1,9 @@
+# smoke: every case once on small settings, default RCCL only (no copy-engine)
+baseline  180 - --cases baseline --colls ag rs ar a2a --sizes-mb 64 --variants default --cta-sweep 8 --baseline-gemm 8192 --warmup 2 --iters 5
+synthetic 240 - --cases synthetic --colls ag rs ar a2a --sizes-mb 64 --ratios 1 --variants default cta8 --leads none gemm comm --warmup 2 --iters 5
+knobs     180 - --cases knobs --colls ag rs --knob-size-mb 64 --knob-variants default cta8 hiprio cu32 cta16+cu32 --scenario-leads none gemm --warmup 2 --iters 5
+tp        240 - --cases tp --variants default --chunks 2 --scenario-leads none gemm --warmup 2 --iters 5
+fsdp      180 - --cases fsdp --variants default --scenario-leads none --warmup 2 --iters 5
+ddp       180 - --cases ddp --variants default --ddp-buckets-mb 25 --scenario-leads none --warmup 2 --iters 5
+moe       300 - --cases moe --variants default --moe-models DeepSeek-V3 --deepep-cus 64 --scenario-leads none --warmup 2 --iters 5
+mla       300 - --cases mla --variants default --mla-models deepseek-v3 --scenario-leads none --warmup 2 --iters 5

@@ -1,0 +1,61 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 13:14:53.161000 266 torch/distributed/run.py:982] 
+W1201 13:14:53.161000 266 torch/distributed/run.py:982] *****************************************
+W1201 13:14:53.161000 266 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 13:14:53.161000 266 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== synthetic  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+AllGather 64MB x1 (M=1024)                                default     none        84.8      69.3      84.8      69.3     247.7     156.8     246.8     -135%     0.62x      PASS
+AllGather 64MB x1 (M=1024)                                default     gemm        84.8      69.3      84.8      69.3     250.7      90.1     227.7     -152%     0.61x      PASS
+AllGather 64MB x1 (M=1024)                                default     comm        84.8      69.3      84.8      69.3     138.4     119.3      76.4       30%     1.11x      PASS
+AllGather 64MB x1 (M=1024)                                cta8        none        84.8      69.3      84.8      68.5     248.3     197.1     248.0     -136%     0.62x      PASS
+AllGather 64MB x1 (M=1024)                                cta8        gemm        84.8      69.3      84.8      68.5     249.3      87.1     226.5     -150%     0.62x      PASS
+AllGather 64MB x1 (M=1024)                                cta8        comm        84.8      69.3      84.8      68.5     139.6     121.5      77.5       28%     1.10x      PASS
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+ReduceScatter 64MB x1 (M=1920)                            default     none       109.6     108.5     109.6     108.5     308.1     308.1     221.5      -83%     0.71x      PASS
+ReduceScatter 64MB x1 (M=1920)                            default     gemm       109.6     108.5     109.6     108.5     224.9     126.7     195.0       -8%     0.97x      PASS
+ReduceScatter 64MB x1 (M=1920)                            default     comm       109.6     108.5     109.6     108.5     218.3     190.4     132.1       -0%     1.00x      PASS
+ReduceScatter 64MB x1 (M=1920)                            cta8        none       109.6     108.5     109.6     690.4     827.4     165.9     827.1     -561%     0.26x      PASS
+ReduceScatter 64MB x1 (M=1920)                            cta8        gemm       109.6     108.5     109.6     690.4     839.1     117.9     809.3     -755%     0.26x      PASS
+ReduceScatter 64MB x1 (M=1920)                            cta8        comm       109.6     108.5     109.6     690.4     747.0     176.8     747.0     -650%     0.29x      PASS
+AllReduce 64MB x1 (M=3072)                                default     none       185.2     174.5     185.2     174.5     518.0     517.9     444.8      -91%     0.69x      PASS
+AllReduce 64MB x1 (M=3072)                                default     gemm       185.2     174.5     185.2     174.5     378.0     216.0     329.7      -13%     0.95x      PASS
+AllReduce 64MB x1 (M=3072)                                default     comm       185.2     174.5     185.2     174.5     370.8     324.3     213.9       -8%     0.97x      PASS
+AllReduce 64MB x1 (M=3072)                                cta8        none       185.2     174.5     185.2    1512.9    1671.0     286.6    1670.8     -752%     0.22x      PASS
+AllReduce 64MB x1 (M=3072)                                cta8        gemm       185.2     174.5     185.2    1512.9    1673.3     210.8    1625.1     -946%     0.21x      PASS
+AllReduce 64MB x1 (M=3072)                                cta8        comm       185.2     174.5     185.2    1512.9    1511.5     303.2    1511.5     -880%     0.24x      PASS
+AllToAll 64MB x1 (M=1792)                                 default     none       104.6      99.2     104.6      99.2     189.9     155.0     189.8       14%     1.07x      PASS
+AllToAll 64MB x1 (M=1792)                                 default     gemm       104.6      99.2     104.6      99.2     196.8     109.4     168.8        9%     1.04x      PASS
+AllToAll 64MB x1 (M=1792)                                 default     comm       104.6      99.2     104.6      99.2     158.5     106.1     158.5       61%     1.29x      PASS
+AllToAll 64MB x1 (M=1792)                                 cta8        none       104.6      99.2     104.6      98.7     189.7     155.4     189.3       14%     1.07x      PASS
+AllToAll 64MB x1 (M=1792)                                 cta8        gemm       104.6      99.2     104.6      98.7     197.3     109.7     169.8        8%     1.03x      PASS
+AllToAll 64MB x1 (M=1792)                                 cta8        comm       104.6      99.2     104.6      98.7     159.2     104.4     159.2       60%     1.28x      PASS
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

@@ -1,0 +1,30 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 13:35:19.671000 3586 torch/distributed/run.py:982] 
+W1201 13:35:19.671000 3586 torch/distributed/run.py:982] *****************************************
+W1201 13:35:19.671000 3586 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 13:35:19.671000 3586 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: RCCL_CE_ALLREDUCE=1 TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+
+== synthetic  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+AllReduce 1024MB x0.5 (M=9088)                            ce          none       528.0    1184.1     528.0    1186.7    1726.6    1726.4    1511.4       -3%     0.99x      PASS
+AllReduce 1024MB x0.5 (M=9088)                            ce          gemm       528.0    1184.1     528.0    1186.7    1605.3    1565.7    1471.6       27%     1.07x      PASS
+AllReduce 1024MB x0.5 (M=9088)                            ce          comm       528.0    1184.1     528.0    1186.7    1654.4    1356.1    1348.4       11%     1.03x      PASS
+AllReduce 1024MB x1 (M=20864)                             ce          none      1186.6    1184.1    1186.6    1185.4    2432.4    2432.2    1520.3       -5%     0.97x      PASS
+AllReduce 1024MB x1 (M=20864)                             ce          gemm      1186.6    1184.1    1186.6    1185.4    2224.6    2224.6    1450.2       16%     1.07x      PASS
+AllReduce 1024MB x1 (M=20864)                             ce          comm      1186.6    1184.1    1186.6    1185.4    2340.3    2042.4    1342.9        3%     1.01x      PASS
+AllReduce 1024MB x2 (M=41728)                             ce          none      2388.3    1184.1    2388.3    1187.5    3542.4    3542.3    1556.4        3%     1.01x      PASS
+AllReduce 1024MB x2 (M=41728)                             ce          gemm      2388.3    1184.1    2388.3    1187.5    3365.7    3365.7    1540.9       17%     1.06x      PASS
+AllReduce 1024MB x2 (M=41728)                             ce          comm      2388.3    1184.1    2388.3    1187.5    3493.5    3194.7    1349.5        9%     1.02x      PASS
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

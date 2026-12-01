@@ -1,0 +1,5 @@
+# default RCCL (no copy-engine): baseline, full synthetic matrix, knob sweep per GPU_MAX_HW_QUEUES
+baseline_synthetic 720 - --cases baseline synthetic --variants default
+knobs_q4 300 GPU_MAX_HW_QUEUES=4 --cases knobs --knob-variants default cta4 cta8 cta16 cta32 hiprio cu16 cu32 cu64 cta16+cu32
+knobs_q2 300 GPU_MAX_HW_QUEUES=2 --cases knobs --knob-variants default cta4 cta8 cta16 cta32 hiprio cu16 cu32 cu64 cta16+cu32
+knobs_q8 300 GPU_MAX_HW_QUEUES=8 --cases knobs --knob-variants default cta4 cta8 cta16 cta32 hiprio cu16 cu32 cu64 cta16+cu32

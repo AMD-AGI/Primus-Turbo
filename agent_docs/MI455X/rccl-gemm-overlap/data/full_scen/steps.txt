@@ -1,0 +1,6 @@
+# real-model scenarios, default RCCL and the GEMM masked off 32 CUs (no copy-engine)
+tp   420 - --cases tp --variants default cu32
+fsdp 240 - --cases fsdp --variants default cu32
+ddp  240 - --cases ddp --variants default cu32
+moe  420 - --cases moe --variants default cu32
+mla  300 - --cases mla --variants default cu32 --skip-fused

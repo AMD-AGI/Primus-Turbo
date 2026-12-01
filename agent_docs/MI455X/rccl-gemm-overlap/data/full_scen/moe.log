@@ -1,0 +1,105 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 13:28:29.564000 745 torch/distributed/run.py:982] 
+W1201 13:28:29.564000 745 torch/distributed/run.py:982] *****************************************
+W1201 13:28:29.564000 745 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 13:28:29.564000 745 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+[rank2]:W1201 13:28:31.241000 913 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank2]:W1201 13:28:31.242000 913 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 13:28:31.243000 913 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 13:28:31.243000 913 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 13:28:31.243000 913 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 13:28:31.243000 913 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 13:28:31.243000 913 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 13:28:31.333000 912 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank1]:W1201 13:28:31.334000 912 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 13:28:31.334000 912 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 13:28:31.334000 912 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 13:28:31.334000 912 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 13:28:31.334000 912 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 13:28:31.335000 912 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 13:28:31.368000 911 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank0]:W1201 13:28:31.369000 911 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 13:28:31.369000 911 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 13:28:31.370000 911 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 13:28:31.370000 911 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 13:28:31.370000 911 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 13:28:31.370000 911 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 13:28:31.369000 914 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank3]:W1201 13:28:31.371000 914 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 13:28:31.371000 914 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 13:28:31.371000 914 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 13:28:31.371000 914 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 13:28:31.371000 914 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 13:28:31.371000 914 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+
+== moe  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+DeepSeek-V3 ep=4 tokens=4096 fwd: dispatch A2A || experts default     none      1996.9     506.4    1996.9     506.4    2965.4    2965.3    2248.3      -91%     0.84x         -
+DeepSeek-V3 ep=4 tokens=4096 fwd: dispatch A2A || experts default     gemm      1996.9     506.4    1996.9     506.4    2270.5    2240.6    1770.4       46%     1.10x         -
+DeepSeek-V3 ep=4 tokens=4096 fwd: dispatch A2A || experts cu32        none      1996.9     506.4    2038.9     506.4    2287.4    2273.6    1575.9       43%     1.09x         -
+DeepSeek-V3 ep=4 tokens=4096 fwd: dispatch A2A || experts cu32        gemm      1996.9     506.4    2038.9     506.4    4109.6    3100.1    3604.4     -317%     0.61x         -
+DeepSeek-V3 ep=4 tokens=4096 bwd: A2A || experts dgrad+wgraddefault     none      6396.9     505.7    6396.9     505.7    7067.9    7067.8    4750.9      -33%     0.98x         -
+DeepSeek-V3 ep=4 tokens=4096 bwd: A2A || experts dgrad+wgraddefault     gemm      6396.9     505.7    6396.9     505.7    6704.5    6704.5    3807.4       39%     1.03x         -
+DeepSeek-V3 ep=4 tokens=4096 bwd: A2A || experts dgrad+wgradcu32        none      6396.9     505.7    6472.0     505.7    6669.8    6657.6    1635.2       46%     1.03x         -
+DeepSeek-V3 ep=4 tokens=4096 bwd: A2A || experts dgrad+wgradcu32        gemm      6396.9     505.7    6472.0     505.7    9008.9    9008.9    3965.8     -416%     0.77x         -
+DeepSeek-V3 ep=4 tokens=4096 fwd: DeepEP dispatch 32CU || expertsdefault     none      2009.6     361.0    2009.6     361.0    2293.8    2003.2    2293.8       21%     1.03x         -
+DeepSeek-V3 ep=4 tokens=4096 fwd: DeepEP dispatch 32CU || expertsdefault     gemm      2009.6     361.0    2009.6     361.0    2305.4    2015.2    1802.2       18%     1.03x         -
+DeepSeek-V3 ep=4 tokens=4096 fwd: DeepEP dispatch 32CU || expertscu32        none      2009.6     361.0    2036.6     361.0    2379.9    2038.4    2379.9       -3%     1.00x         -
+DeepSeek-V3 ep=4 tokens=4096 fwd: DeepEP dispatch 32CU || expertscu32        gemm      2009.6     361.0    2036.6     361.0    4029.8    2044.5    3537.7     -460%     0.59x         -
+DeepSeek-V3 ep=4 tokens=4096 bwd: DeepEP combine 32CU || expertsdefault     none      6428.3     302.1    6428.3     302.1    6581.1    6580.8    1590.5       49%     1.02x         -
+DeepSeek-V3 ep=4 tokens=4096 bwd: DeepEP combine 32CU || expertsdefault     gemm      6428.3     302.1    6428.3     302.1    6525.0    6525.0    3014.7       68%     1.03x         -
+DeepSeek-V3 ep=4 tokens=4096 bwd: DeepEP combine 32CU || expertscu32        none      6428.3     302.1    6441.1     302.1    8726.7    8695.3    5823.0     -661%     0.77x         -
+DeepSeek-V3 ep=4 tokens=4096 bwd: DeepEP combine 32CU || expertscu32        gemm      6428.3     302.1    6441.1     302.1    6934.7    6934.7    4219.3      -68%     0.97x         -
+DeepSeek-V3 ep=4 tokens=4096 fwd: DeepEP dispatch 64CU || expertsdefault     none      2030.3     283.8    2030.3     283.8    2213.7    2007.5    2213.7       35%     1.05x         -
+DeepSeek-V3 ep=4 tokens=4096 fwd: DeepEP dispatch 64CU || expertsdefault     gemm      2030.3     283.8    2030.3     283.8    2219.4    2018.2    1711.0       33%     1.04x         -
+DeepSeek-V3 ep=4 tokens=4096 fwd: DeepEP dispatch 64CU || expertscu64        none      2030.3     283.8    2039.2     283.8    2400.8    2075.9    2195.7      -31%     0.96x         -
+DeepSeek-V3 ep=4 tokens=4096 fwd: DeepEP dispatch 64CU || expertscu64        gemm      2030.3     283.8    2039.2     283.8    2645.7    2047.9    2644.5     -117%     0.87x         -
+DeepSeek-V3 ep=4 tokens=4096 bwd: DeepEP combine 64CU || expertsdefault     none      6402.8     192.9    6402.8     192.9    6485.0    6484.8    1462.2       57%     1.02x         -
+DeepSeek-V3 ep=4 tokens=4096 bwd: DeepEP combine 64CU || expertsdefault     gemm      6402.8     192.9    6402.8     192.9    6479.7    6479.7    2938.9       60%     1.02x         -
+DeepSeek-V3 ep=4 tokens=4096 bwd: DeepEP combine 64CU || expertscu64        none      6402.8     192.9    6500.3     192.9    7045.0    7031.9    4475.2     -233%     0.94x         -
+DeepSeek-V3 ep=4 tokens=4096 bwd: DeepEP combine 64CU || expertscu64        gemm      6402.8     192.9    6500.3     192.9    6457.5    6457.5    2926.4       72%     1.02x         -
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+Kimi-K2 ep=4 tokens=4096 fwd: dispatch A2A || experts     default     none      3170.8     505.4    3170.8     505.4    4604.2    4604.0    3264.7     -184%     0.80x         -
+Kimi-K2 ep=4 tokens=4096 fwd: dispatch A2A || experts     default     gemm      3170.8     505.4    3170.8     505.4    3405.9    3373.2    2611.9       53%     1.08x         -
+Kimi-K2 ep=4 tokens=4096 fwd: dispatch A2A || experts     cu32        none      3170.8     505.4    3164.3     505.4    3420.6    3408.3    2288.8       51%     1.07x         -
+Kimi-K2 ep=4 tokens=4096 fwd: dispatch A2A || experts     cu32        gemm      3170.8     505.4    3164.3     505.4    4856.5    4421.4    3122.0     -234%     0.76x         -
+Kimi-K2 ep=4 tokens=4096 bwd: A2A || experts dgrad+wgrad  default     none      8478.4     503.9    8478.4     503.9    8767.7    8767.6    6153.1       43%     1.02x         -
+Kimi-K2 ep=4 tokens=4096 bwd: A2A || experts dgrad+wgrad  default     gemm      8478.4     503.9    8478.4     503.9    8846.1    8846.1    5125.6       27%     1.02x         -
+Kimi-K2 ep=4 tokens=4096 bwd: A2A || experts dgrad+wgrad  cu32        none      8478.4     503.9    8662.4     503.9    8981.2    8967.8    2380.2        0%     1.00x         -
+Kimi-K2 ep=4 tokens=4096 bwd: A2A || experts dgrad+wgrad  cu32        gemm      8478.4     503.9    8662.4     503.9   12058.1   12058.1    8003.1     -610%     0.74x         -
+Kimi-K2 ep=4 tokens=4096 fwd: DeepEP dispatch 32CU || expertsdefault     none      3147.6     366.9    3147.6     366.9    3309.6    3003.0    3303.0       56%     1.06x         -
+Kimi-K2 ep=4 tokens=4096 fwd: DeepEP dispatch 32CU || expertsdefault     gemm      3147.6     366.9    3147.6     366.9    3346.8    3056.8    2559.1       46%     1.05x         -
+Kimi-K2 ep=4 tokens=4096 fwd: DeepEP dispatch 32CU || expertscu32        none      3147.6     366.9    3134.8     366.9    3330.7    3121.1    3327.9       50%     1.06x         -
+Kimi-K2 ep=4 tokens=4096 fwd: DeepEP dispatch 32CU || expertscu32        gemm      3147.6     366.9    3134.8     366.9    4996.1    3042.0    4215.8     -404%     0.70x         -
+Kimi-K2 ep=4 tokens=4096 bwd: DeepEP combine 32CU || expertsdefault     none      8588.3     305.8    8588.3     305.8    8848.2    8604.4    8813.0       15%     1.01x         -
+Kimi-K2 ep=4 tokens=4096 bwd: DeepEP combine 32CU || expertsdefault     gemm      8588.3     305.8    8588.3     305.8   10811.5    8521.3    3949.1     -627%     0.82x         -
+Kimi-K2 ep=4 tokens=4096 bwd: DeepEP combine 32CU || expertscu32        none      8588.3     305.8    8695.6     305.8   10088.9   10076.9    2252.5     -391%     0.88x         -
+Kimi-K2 ep=4 tokens=4096 bwd: DeepEP combine 32CU || expertscu32        gemm      8588.3     305.8    8695.6     305.8    8694.7    8694.7    3991.4       65%     1.02x         -
+Kimi-K2 ep=4 tokens=4096 fwd: DeepEP dispatch 64CU || expertsdefault     none      3182.1     290.3    3182.1     290.3    3259.3    3007.1    3229.6       73%     1.07x         -
+Kimi-K2 ep=4 tokens=4096 fwd: DeepEP dispatch 64CU || expertsdefault     gemm      3182.1     290.3    3182.1     290.3    3277.9    3081.2    2481.6       67%     1.06x         -
+Kimi-K2 ep=4 tokens=4096 fwd: DeepEP dispatch 64CU || expertscu64        none      3182.1     290.3    3141.8     290.3    3339.2    3102.2    3339.2       46%     1.04x         -
+Kimi-K2 ep=4 tokens=4096 fwd: DeepEP dispatch 64CU || expertscu64        gemm      3182.1     290.3    3141.8     290.3    3349.5    3043.2    2564.2       42%     1.04x         -
+Kimi-K2 ep=4 tokens=4096 bwd: DeepEP combine 64CU || expertsdefault     none      8629.6     191.1    8629.6     191.1    8770.2    8632.8    2187.4       26%     1.01x         -
+Kimi-K2 ep=4 tokens=4096 bwd: DeepEP combine 64CU || expertsdefault     gemm      8629.6     191.1    8629.6     191.1   10731.9    8502.8    3834.3    -1000%     0.82x         -
+Kimi-K2 ep=4 tokens=4096 bwd: DeepEP combine 64CU || expertscu64        none      8629.6     191.1    8695.4     191.1    8651.5    8639.1    2147.9       89%     1.02x         -
+Kimi-K2 ep=4 tokens=4096 bwd: DeepEP combine 64CU || expertscu64        gemm      8629.6     191.1    8695.4     191.1    8593.8    8593.8    4441.4      119%     1.03x         -

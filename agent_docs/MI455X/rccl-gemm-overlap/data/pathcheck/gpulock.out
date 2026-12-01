@@ -1,0 +1,6 @@
+[gpulock 13:16:54] gpu0 is busy: lihuzhan pid 320862 since 13:05:15 (11m39s) [fair, held 56s]: "v7 val: ep_each_b" docker run --rm --name lhz_v7val_ep_each_b --ipc host --network host --privileged --group-; 1 job(s) ahead -- waiting (`gpulock status` shows the queue)
+[gpulock 13:22:34] gpu0 acquired after 5m40s
+[gpulock 13:22:34] gpu0,1,2,3 locked after 5m40s; running: docker run --rm --name xiaompen-ovbench-pathcheck --ipc host --network host --privileged --group-add video --cap-add SYS
+=== 13:22:34 path [NCCL_DEBUG=INFO,NCCL_DEBUG_SUBSYS=ALL] --cases baseline --colls ag rs ar a2a --sizes-mb 64 --variants default --cta-sweep 8 --baseline-gemm 1024 --warmup 1 --iters 2
+=== 13:22:42 path exit 0
+[gpulock 13:22:42] done: exit 0, lock wait 5m40s, ran 8s; no other process on the locked GPUs

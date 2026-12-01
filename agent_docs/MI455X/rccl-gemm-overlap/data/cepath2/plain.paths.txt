@@ -1,0 +1,40 @@
+    272 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+    248 Skipping CE AllReduce: count (1) is not divisible by nRanks (4)
+     68 Skipping CE AllReduce: count (2) is not divisible by nRanks (4)
+     62 AllReduce: 4 Bytes -> Algo RING proto LL channel{Lo..Hi}={0..0} cgaClusterSize 0
+     44 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=2 force=1
+     36 Taking CE collective path for AlltoAll via DDA scratch, count=N
+     36 AllGather: taking DDA fabric LL128 path: nRanks=4 nNodes=1 sendcount=N datatype=9 totalBytes=16777216
+     36 AG DDA disqualified: totalBytes=268435456 > entryThreshold=67108864
+     36 A2A DDA disqualified: totalBytes=16777216 > entryThreshold=1048576
+     36 A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+     24 Taking CE collective path for AllGather via DDA scratch, count=N
+     24 RS DDA disqualified: totalBytes=268435456 > entryThreshold=16777216
+     24 RS DDA disqualified: symk eligible
+     17 AllReduce: 8 Bytes -> Algo RING proto LL channel{Lo..Hi}={0..0} cgaClusterSize 0
+     12 Taking CE collective path for AlltoAll via registered windows
+     12 Taking CE collective path for AllGather via registered windows
+     12 AG symk disqualified: totalBytes=268435456 > agSymMaxR2=2097152
+     12 AG symk disqualified: totalBytes=16777216 > agSymMaxR2=2097152
+     12 AG CE-scratch disqualified: ceScratch=0 hasSysmem=0 ddaScratch=P totalBytes=268435456 ddaScratchBytes=268435456 forceCe=1 agCeNonRegWindow=0
+     12 A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+      9 AlltoAll impl selected: algo CE-Scratch
+      9 AlltoAll [Copy Engine]: 4194304 Bytes -> hipMemcpy
+      9 AllGather impl selected: algo DDA
+      9 AllGather [Copy Engine]: 67108864 Bytes -> hipMemcpy
+      9 /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/dev_runtime.cc:838 HIP failure 'invalid argument'
+      7 HIP failure 'invalid argument' at /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/include/alloc.h:809
+      7 HIP failure 'invalid argument' at /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/include/alloc.h:789
+      7 /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/dev_runtime.cc:837 HIP failure 'named symbol not found'
+      6 ReduceScatter impl selected: algo SYM
+      6 AllGather impl selected: algo CE-Scratch
+      3 ReduceScatter: 67108864 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..7} cgaClusterSize 0
+      3 ReduceScatter: 67108864 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..255} cgaClusterSize 0
+      3 ReduceScatter: 4194304 Bytes -> Algo RING proto LL128 channel{Lo..Hi}={0..7} cgaClusterSize 0
+      3 ReduceScatter: 4194304 Bytes -> Algo RING proto LL128 channel{Lo..Hi}={0..255} cgaClusterSize 0
+      3 ReduceScatter [Symmetric]: 67108864 Bytes -> Kernel ReduceScatter_LD nchannels 62 nthreads 256 nWorks 1
+      3 ReduceScatter [Symmetric]: 4194304 Bytes -> Kernel ReduceScatter_LD nchannels 60 nthreads 256 nWorks 1
+      3 AlltoAll impl selected: algo CE
+      3 AlltoAll [Copy Engine]: 67108864 Bytes -> hipMemcpy
+      3 AllGather impl selected: algo CE
+      2 HIP failure 'out of memory' at /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/dev_runtime.cc:442

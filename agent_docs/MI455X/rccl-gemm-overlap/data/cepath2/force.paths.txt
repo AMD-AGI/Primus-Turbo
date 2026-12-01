@@ -1,0 +1,30 @@
+    212 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+    192 Skipping CE AllReduce: count (1) is not divisible by nRanks (4)
+     52 Skipping CE AllReduce: count (2) is not divisible by nRanks (4)
+     48 Taking CE collective path for AlltoAll via DDA scratch, count=N
+     48 AllReduce: 4 Bytes -> Algo RING proto LL channel{Lo..Hi}={0..0} cgaClusterSize 0
+     48 A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+     36 AllGather: taking DDA fabric LL128 path: nRanks=4 nNodes=1 sendcount=N datatype=9 totalBytes=16777216
+     36 AG DDA disqualified: totalBytes=268435456 > entryThreshold=67108864
+     36 A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+     36 A2A DDA disqualified: totalBytes=16777216 > entryThreshold=1048576
+     32 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=2 force=1
+     24 Taking CE collective path for AlltoAll via registered windows
+     24 Taking CE collective path for AllGather via DDA scratch, count=N
+     13 AllReduce: 8 Bytes -> Algo RING proto LL channel{Lo..Hi}={0..0} cgaClusterSize 0
+     12 Taking CE collective path for AllGather via registered windows
+     12 AlltoAll impl selected: algo CE-Scratch
+     12 AG symk disqualified: totalBytes=268435456 > agSymMaxR2=2097152
+     12 AG symk disqualified: totalBytes=16777216 > agSymMaxR2=2097152
+     12 AG CE-scratch disqualified: ceScratch=0 hasSysmem=0 ddaScratch=P totalBytes=268435456 ddaScratchBytes=268435456 forceCe=1 agCeNonRegWindow=0
+      9 HIP failure 'invalid argument' at /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/include/alloc.h:809
+      9 HIP failure 'invalid argument' at /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/include/alloc.h:789
+      9 AlltoAll [Copy Engine]: 67108864 Bytes -> hipMemcpy
+      9 AlltoAll [Copy Engine]: 4194304 Bytes -> hipMemcpy
+      9 AllGather impl selected: algo DDA
+      9 AllGather [Copy Engine]: 67108864 Bytes -> hipMemcpy
+      6 AlltoAll impl selected: algo CE
+      6 AllGather impl selected: algo CE-Scratch
+      5 /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/dev_runtime.cc:838 HIP failure 'invalid argument'
+      3 AllGather impl selected: algo CE
+      1 HIP failure 'unknown error' at /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/dev_runtime.cc:367

@@ -1,0 +1,117 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 13:27:32.535000 1007 torch/distributed/run.py:982] 
+W1201 13:27:32.535000 1007 torch/distributed/run.py:982] *****************************************
+W1201 13:27:32.535000 1007 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 13:27:32.535000 1007 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: GPU_MAX_HW_QUEUES=8 TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== knobs  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+AllGather 256MB x1 (M=4096)                               default     none       232.7     249.9     232.7     249.9     927.9     673.8     927.9     -191%     0.52x      PASS
+AllGather 256MB x1 (M=4096)                               default     gemm       232.7     249.9     232.7     249.9    1212.2     966.0     720.8     -418%     0.40x      PASS
+AllGather 256MB x1 (M=4096)                               cta4        none       232.7     249.9     232.7     255.1     916.4     366.8     914.5     -186%     0.53x      PASS
+AllGather 256MB x1 (M=4096)                               cta4        gemm       232.7     249.9     232.7     255.1    2074.9     263.6    2016.8     -913%     0.23x      PASS
+AllGather 256MB x1 (M=4096)                               cta8        none       232.7     249.9     232.7     251.9    1579.0     371.8    1361.3     -471%     0.31x      PASS
+AllGather 256MB x1 (M=4096)                               cta8        gemm       232.7     249.9     232.7     251.9    1215.0     264.0     737.1     -420%     0.40x      PASS
+AllGather 256MB x1 (M=4096)                               cta16       none       232.7     249.9     232.7     249.9     918.1     366.8     916.7     -187%     0.53x      PASS
+AllGather 256MB x1 (M=4096)                               cta16       gemm       232.7     249.9     232.7     249.9    2089.4     262.9    2033.4     -921%     0.23x      PASS
+AllGather 256MB x1 (M=4096)                               cta32       none       232.7     249.9     232.7     251.9     917.9     368.1     916.6     -187%     0.53x      PASS
+AllGather 256MB x1 (M=4096)                               cta32       gemm       232.7     249.9     232.7     251.9    1212.7     264.2     723.8     -418%     0.40x      PASS
+AllGather 256MB x1 (M=4096)                               hiprio      none       232.7     249.9     232.7     251.1    1806.1     370.5    1805.5     -569%     0.27x      PASS
+AllGather 256MB x1 (M=4096)                               hiprio      gemm       232.7     249.9     232.7     251.1    2079.8     264.9    1911.3     -915%     0.23x      PASS
+AllGather 256MB x1 (M=4096)                               cu16        none       232.7     249.9     371.8     249.9    1971.7     372.0    1971.7     -640%     0.24x      PASS
+AllGather 256MB x1 (M=4096)                               cu16        gemm       232.7     249.9     371.8     249.9     492.6     384.7     439.5       -6%     0.98x      PASS
+AllGather 256MB x1 (M=4096)                               cu32        none       232.7     249.9     239.1     249.9     948.1     239.7     948.1     -200%     0.51x      PASS
+AllGather 256MB x1 (M=4096)                               cu32        gemm       232.7     249.9     239.1     249.9    2275.2     258.4    2221.6    -1027%     0.21x      PASS
+AllGather 256MB x1 (M=4096)                               cu64        none       232.7     249.9     240.7     249.9    1820.1     367.4    1820.1     -575%     0.27x      PASS
+AllGather 256MB x1 (M=4096)                               cu64        gemm       232.7     249.9     240.7     249.9     970.5     245.6     970.5     -280%     0.50x      PASS
+AllGather 256MB x1 (M=4096)                               cta16+cu32  none       232.7     249.9     239.1     249.9    1834.5     367.7    1834.5     -581%     0.26x      PASS
+AllGather 256MB x1 (M=4096)                               cta16+cu32  gemm       232.7     249.9     239.1     249.9     486.4     260.0     432.3       -2%     0.99x      PASS
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+ReduceScatter 256MB x1 (M=3840)                           default     none       217.9     216.7     217.9     216.7    1708.2    1704.4    1539.7     -588%     0.25x      PASS
+ReduceScatter 256MB x1 (M=3840)                           default     gemm       217.9     216.7     217.9     216.7    1149.4     257.5     664.3     -437%     0.38x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cta4        none       217.9     216.7     217.9    5702.9    5732.5     341.6    5732.5    -2444%     0.08x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cta4        gemm       217.9     216.7     217.9    5702.9    6559.9     233.6    6069.3    -3748%     0.07x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cta8        none       217.9     216.7     217.9    2881.6    2930.0     342.2    2930.0    -1151%     0.15x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cta8        gemm       217.9     216.7     217.9    2881.6    3816.1     235.0    3322.5    -2069%     0.11x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cta16       none       217.9     216.7     217.9    1480.6    1512.2     340.3    1512.2     -497%     0.29x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cta16       gemm       217.9     216.7     217.9    1480.6    1687.0     234.3    1634.5     -766%     0.26x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cta32       none       217.9     216.7     217.9     777.1    1261.3     337.3    1261.3     -381%     0.34x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cta32       gemm       217.9     216.7     217.9     777.1    1721.7     238.7    1233.9     -787%     0.25x      PASS
+ReduceScatter 256MB x1 (M=3840)                           hiprio      none       217.9     216.7     217.9     215.8    1338.8    1331.8    1253.7     -417%     0.32x      PASS
+ReduceScatter 256MB x1 (M=3840)                           hiprio      gemm       217.9     216.7     217.9     215.8    1996.3     256.1    1943.7     -955%     0.22x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cu16        none       217.9     216.7     354.4     216.7     558.7     551.0     221.8      -57%     0.78x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cu16        gemm       217.9     216.7     354.4     216.7     612.4     612.4     496.3     -109%     0.71x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cu32        none       217.9     216.7     226.1     216.7     423.3     415.4     221.6        5%     1.03x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cu32        gemm       217.9     216.7     226.1     216.7     439.1     277.4     389.8       -3%     0.99x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cu64        none       217.9     216.7     225.5     216.7     426.5     416.6     224.1        4%     1.02x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cu64        gemm       217.9     216.7     225.5     216.7     438.0     273.6     387.6       -2%     0.99x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cta16+cu32  none       217.9     216.7     226.1    1480.6    1502.4     360.8    1502.4     -493%     0.29x      PASS
+ReduceScatter 256MB x1 (M=3840)                           cta16+cu32  gemm       217.9     216.7     226.1    1480.6    1683.5     250.5    1634.4     -764%     0.26x      PASS
+AllReduce 256MB x1 (M=5504)                               default     none       321.4     385.7     321.4     385.7    1928.7    1926.1    1728.5     -380%     0.37x      PASS
+AllReduce 256MB x1 (M=5504)                               default     gemm       321.4     385.7     321.4     385.7    1350.3    1003.1     843.6     -267%     0.52x      PASS
+AllReduce 256MB x1 (M=5504)                               cta4        none       321.4     385.7     321.4   11528.6   11890.5     373.3   11890.5    -3480%     0.06x      PASS
+AllReduce 256MB x1 (M=5504)                               cta4        gemm       321.4     385.7     321.4   11528.6   12417.8     325.8   11904.1    -4859%     0.06x      PASS
+AllReduce 256MB x1 (M=5504)                               cta8        none       321.4     385.7     321.4    5883.5    5961.2     378.4    5961.2    -1635%     0.12x      PASS
+AllReduce 256MB x1 (M=5504)                               cta8        gemm       321.4     385.7     321.4    5883.5    6441.3     331.9    6145.5    -2379%     0.11x      PASS
+AllReduce 256MB x1 (M=5504)                               cta16       none       321.4     385.7     321.4    3018.9    3092.9     378.3    3092.9     -742%     0.23x      PASS
+AllReduce 256MB x1 (M=5504)                               cta16       gemm       321.4     385.7     321.4    3018.9    3984.6     350.5    3481.8    -1360%     0.18x      PASS
+AllReduce 256MB x1 (M=5504)                               cta32       none       321.4     385.7     321.4    1565.6    1602.2     389.8    1602.2     -279%     0.44x      PASS
+AllReduce 256MB x1 (M=5504)                               cta32       gemm       321.4     385.7     321.4    1565.6    1693.9     374.7    1615.6     -409%     0.42x      PASS
+AllReduce 256MB x1 (M=5504)                               hiprio      none       321.4     385.7     321.4     389.6    1957.1    1953.7    1729.5     -389%     0.36x      PASS
+AllReduce 256MB x1 (M=5504)                               hiprio      gemm       321.4     385.7     321.4     389.6    2265.9    2265.9    2108.2     -647%     0.31x      PASS
+AllReduce 256MB x1 (M=5504)                               cu16        none       321.4     385.7     520.8     385.7     891.2     884.7     397.9      -57%     0.79x      PASS
+AllReduce 256MB x1 (M=5504)                               cu16        gemm       321.4     385.7     520.8     385.7     838.8     838.8     641.6      -55%     0.84x      PASS
+AllReduce 256MB x1 (M=5504)                               cu32        none       321.4     385.7     330.9     385.7     697.2     686.2     403.0        3%     1.01x      PASS
+AllReduce 256MB x1 (M=5504)                               cu32        gemm       321.4     385.7     330.9     385.7     723.4     631.2     646.6       -7%     0.98x      PASS
+AllReduce 256MB x1 (M=5504)                               cu64        none       321.4     385.7     330.0     385.7     697.1     686.5     400.4        3%     1.01x      PASS
+AllReduce 256MB x1 (M=5504)                               cu64        gemm       321.4     385.7     330.0     385.7     721.6     628.9     646.2       -6%     0.98x      PASS
+AllReduce 256MB x1 (M=5504)                               cta16+cu32  none       321.4     385.7     330.9    3018.9    3056.8     401.1    3056.8     -731%     0.23x      PASS
+AllReduce 256MB x1 (M=5504)                               cta16+cu32  gemm       321.4     385.7     330.9    3018.9    4737.9    1901.1    4661.3    -1672%     0.15x      PASS
+AllToAll 256MB x1 (M=4480)                                default     none       275.9     252.3     275.9     252.3     967.4     424.0     967.4     -174%     0.55x      PASS
+AllToAll 256MB x1 (M=4480)                                default     gemm       275.9     252.3     275.9     252.3    2095.7     313.1    2028.9     -757%     0.25x      PASS
+AllToAll 256MB x1 (M=4480)                                cta4        none       275.9     252.3     275.9     251.4     977.0     425.5     976.1     -178%     0.54x      PASS
+AllToAll 256MB x1 (M=4480)                                cta4        gemm       275.9     252.3     275.9     251.4    1665.8     313.1    1385.6     -550%     0.32x      PASS
+AllToAll 256MB x1 (M=4480)                                cta8        none       275.9     252.3     275.9     250.9     964.8     424.9     964.8     -173%     0.55x      PASS
+AllToAll 256MB x1 (M=4480)                                cta8        gemm       275.9     252.3     275.9     250.9    1879.1     317.8    1379.3     -653%     0.28x      PASS
+AllToAll 256MB x1 (M=4480)                                cta16       none       275.9     252.3     275.9     252.5     969.4     425.3     967.4     -175%     0.54x      PASS
+AllToAll 256MB x1 (M=4480)                                cta16       gemm       275.9     252.3     275.9     252.5    1226.3     316.2     726.7     -337%     0.43x      PASS
+AllToAll 256MB x1 (M=4480)                                cta32       none       275.9     252.3     275.9     251.3     968.0     423.8     967.1     -174%     0.55x      PASS
+AllToAll 256MB x1 (M=4480)                                cta32       gemm       275.9     252.3     275.9     251.3    1661.0     314.9    1385.5     -547%     0.32x      PASS
+AllToAll 256MB x1 (M=4480)                                hiprio      none       275.9     252.3     275.9     251.7     964.9     426.6     964.9     -173%     0.55x      PASS
+AllToAll 256MB x1 (M=4480)                                hiprio      gemm       275.9     252.3     275.9     251.7    1224.7     315.9     722.9     -337%     0.43x      PASS
+AllToAll 256MB x1 (M=4480)                                cu16        none       275.9     252.3     454.6     252.3    1174.8     455.9    1174.8     -256%     0.45x      PASS
+AllToAll 256MB x1 (M=4480)                                cu16        gemm       275.9     252.3     454.6     252.3    2498.4     461.4    2435.7     -952%     0.21x      PASS
+AllToAll 256MB x1 (M=4480)                                cu32        none       275.9     252.3     282.6     252.3    1867.4     434.6    1867.4     -531%     0.28x      PASS
+AllToAll 256MB x1 (M=4480)                                cu32        gemm       275.9     252.3     282.6     252.3    2304.0     314.5    2242.1     -858%     0.23x      PASS
+AllToAll 256MB x1 (M=4480)                                cu64        none       275.9     252.3     281.0     252.3     989.6     281.7     989.6     -183%     0.53x      PASS
+AllToAll 256MB x1 (M=4480)                                cu64        gemm       275.9     252.3     281.0     252.3     521.6     321.5     454.9        3%     1.01x      PASS
+AllToAll 256MB x1 (M=4480)                                cta16+cu32  none       275.9     252.3     282.6     252.5    1875.7     442.8    1875.7     -534%     0.28x      PASS
+AllToAll 256MB x1 (M=4480)                                cta16+cu32  gemm       275.9     252.3     282.6     252.5    2315.9     317.5    2251.2     -864%     0.23x      PASS
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

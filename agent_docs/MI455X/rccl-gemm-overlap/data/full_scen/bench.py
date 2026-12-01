@@ -1,0 +1,1296 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""RCCL collectives overlapped with GEMMs on separate streams: how much of the shorter side is hidden,
+and how much each side slows the other down.
+
+Every point runs the GEMM work and the communication alone and together (ranks aligned by a barrier,
+the launch queued behind a GPU sleep so host time is hidden, median of iterations, max over ranks):
+
+    gemm      the GEMM work alone on a plain stream (us)
+    comm      the communication alone on the default communicator (us)
+    gemm_v    the GEMM work alone under the variant (its CU-masked stream)
+    comm_v    the communication alone under the variant (its communicator)
+    ov        both on two streams: the span from the first start to the last end
+    gemm@ov   the GEMM work's own start-to-end inside ``ov``; gemm@ov / gemm is its slowdown
+    comm@ov   the communication's own start-to-end inside ``ov``; comm@ov / comm is its slowdown
+    hidden    (gemm + comm - ov) / (gemm + comm - ideal): the share of the hideable time hidden, where
+              ideal is the span without interference (max(gemm, comm) when neither leads)
+    speedup   (gemm + comm) / ov
+    check     both outputs of an overlapped run match the same work run alone (synthetic, knobs)
+
+``gemm`` and ``comm`` are the default setup run alone, so every variant is scored against the same
+serial baseline and pays for whatever it slows down.
+
+Variants (join with ``+``, e.g. ``cta16+cu32``):
+
+    default   the WORLD communicator, the GEMM on a plain stream
+    ctaN      a communicator pinned to N CTAs (``ncclConfig`` minCTAs = maxCTAs = N)
+    ce        a communicator with ``NCCL_CTA_POLICY_ZERO`` and its buffers registered as its symmetric
+              window: AllGather and AllToAll on the copy engines, AllReduce too with
+              RCCL_CE_ALLREDUCE=1; ReduceScatter stays on CUs. Left out of tp's forward chains
+    hiprio    a communicator on a high-priority stream
+    cuN       the GEMM on a stream masked off N CUs (``hipExtStreamCreateWithCUMask``), left to RCCL
+
+Leads: ``none`` releases both together; ``gemm`` holds the communication back by --lead-frac of the
+GEMM time, so it launches into a device the GEMM already fills (the usual order in training);
+``comm`` is the reverse.
+
+Cases:
+
+    baseline   GEMM TFLOPS on cubes; bus bandwidth of every collective and size per --variants
+               communicator and per --cta-sweep CTA count (how many CUs RCCL needs for full bandwidth)
+    synthetic  collective x size x GEMM/comm time ratio x variant x lead; the GEMM is
+               [M, --gemm-nk] x [--gemm-nk, --gemm-nk] with M fitted to the ratio
+    knobs      every --knob-variants on one size per collective at ratio 1
+    tp         Megatron TP + sequence parallel on one --dense-model layer: forward AG->GEMM and
+               GEMM->RS serial, chunked over two streams, and the async-TP fused op; backward of the
+               column-parallel linears with Transformer Engine's bulk overlap (AG || dgrad, RS || wgrad)
+    fsdp       one layer's parameter AG || its forward GEMMs; its gradient RS || its backward GEMMs
+    ddp        one --ddp-model layer's gradients all-reduced in buckets || its backward GEMMs
+    moe        the EP all-to-all (RCCL, and DeepEP at --deepep-cus) || the local experts' grouped GEMMs
+    mla        the MLA Ulysses latent AG-GEMM and GEMM-RS of bench_ag_gemm.py / bench_gemm_rs.py:
+               unfused, fused (FlyDSL) and stream overlap
+
+Knobs read at process start come from the shell and are recorded in every --jsonl row:
+GPU_MAX_HW_QUEUES (streams beyond it share hardware queues and serialize), RCCL_CE_ALLREDUCE.
+NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=CECOLL shows whether ``ce`` takes the copy-engine path. For clocks
+and power run ``amd-smi monitor -p -u -w 1 --csv --file clocks.csv`` alongside.
+
+    torchrun --nproc_per_node 4 benchmark/ops/training/bench_rccl_gemm_overlap.py --cases baseline synthetic --jsonl ov.jsonl
+    for q in 2 4 8; do
+        GPU_MAX_HW_QUEUES=$q torchrun --nproc_per_node 4 benchmark/ops/training/bench_rccl_gemm_overlap.py --cases knobs --jsonl ov.jsonl
+    done
+"""
+
+import argparse
+import ctypes
+import json
+import math
+import os
+import statistics
+from types import SimpleNamespace
+
+import torch
+import torch.distributed as dist
+from config import DenseModelConfigs, MoEModelConfigs
+
+MB = 1 << 20
+NCCL_CTA_POLICY_ZERO = 2
+GEMM_M_ALIGN, GEMM_M_MAX = 128, 1 << 18
+COLL_NAMES = {"ag": "AllGather", "rs": "ReduceScatter", "ar": "AllReduce", "a2a": "AllToAll"}
+GRAD_DTYPES = {"bf16": torch.bfloat16, "fp32": torch.float32}
+ENV_KNOB_PREFIXES = ("GPU_MAX_HW_QUEUES", "HIP_FORCE_DEV_KERNARG", "NCCL_", "RCCL_", "TORCH_NCCL_")
+DEFAULT_COMM = (None, False, False)
+COLUMN_PARALLEL = ("qkv", "gate_up")
+
+PAIR_COLS = (
+    "name",
+    "variant",
+    "lead",
+    "gemm",
+    "comm",
+    "gemm_v",
+    "comm_v",
+    "ov",
+    "gemm@ov",
+    "comm@ov",
+    "hidden",
+    "speedup",
+    "check",
+)
+MLA_COLS = ("name", "gemm", "comm", "floor", "unfused", "fused", "fused/floor")
+WIDTH = {"name": 58, "variant": 12, "lead": 6}
+RATIO_COLS = ("speedup", "best/floor", "fused/floor")
+
+
+def rnd(*shape, dtype=torch.bfloat16):
+    return (torch.randn(*shape, device="cuda") * 0.02).to(dtype)
+
+
+def empty(*shape, dtype=torch.bfloat16):
+    return torch.empty(*shape, dtype=dtype, device="cuda")
+
+
+###############################################################################
+# Variants, streams, communicators
+###############################################################################
+
+
+class Variant:
+    """One ``+``-joined variant spec (see the module docstring)."""
+
+    def __init__(self, spec):
+        self.spec, self.cta, self.ce, self.hiprio, self.cu = spec, None, False, False, 0
+        for tok in spec.split("+"):
+            if tok == "ce":
+                self.ce = True
+            elif tok == "hiprio":
+                self.hiprio = True
+            elif tok.startswith("cta") and tok[3:].isdigit():
+                self.cta = int(tok[3:])
+            elif tok.startswith("cu") and tok[2:].isdigit():
+                self.cu = int(tok[2:])
+            elif tok != "default":
+                raise ValueError(f"unknown variant {tok!r} in {spec!r}")
+
+    @property
+    def comm_key(self):
+        return (self.cta, self.ce, self.hiprio)
+
+
+def _libamdhip64():
+    """The HIP runtime torch already loaded (its file name differs between ROCm packagings)."""
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            if "libamdhip64" in line:
+                return ctypes.CDLL(line.split()[-1])
+    return ctypes.CDLL("libamdhip64.so")
+
+
+def cu_masked_stream(reserve, num_cus):
+    """A stream whose kernels stay off ``reserve`` CUs. The bit-to-CU mapping across XCDs and shader
+    engines belongs to the runtime, so the masked-off bits are spread evenly rather than contiguous."""
+    off = {int((j + 0.5) * num_cus / reserve) for j in range(reserve)}
+    words = [0] * ((num_cus + 31) // 32)
+    for cu in range(num_cus):
+        if cu not in off:
+            words[cu // 32] |= 1 << (cu % 32)
+    hip = _libamdhip64()
+    hip.hipExtStreamCreateWithCUMask.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    stream = ctypes.c_void_p()
+    err = hip.hipExtStreamCreateWithCUMask(
+        ctypes.byref(stream), len(words), (ctypes.c_uint32 * len(words))(*words)
+    )
+    if err:
+        raise RuntimeError(f"hipExtStreamCreateWithCUMask returned {err}")
+    return torch.cuda.ExternalStream(stream.value)
+
+
+def _sleep_cycles_per_us(cycles=10_000_000):
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    for _ in range(2):
+        start.record()
+        torch.cuda._sleep(cycles)
+        end.record()
+    torch.cuda.synchronize()
+    return cycles / (start.elapsed_time(end) * 1e3)
+
+
+class Env:
+    """Process-wide state: a communicator and a GEMM stream per variant, the comm stream, the sleep
+    calibration. Every rank asks for the same variants in the same order, as ``new_group`` needs."""
+
+    def __init__(self, args):
+        self.args = args
+        self.world = dist.group.WORLD
+        self.n, self.rank = self.world.size(), self.world.rank()
+        self.num_cus = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        self.comm_stream = torch.cuda.Stream()
+        self.streams = {0: torch.cuda.Stream()}
+        self.groups = {DEFAULT_COMM: self.world}
+        self.ce_groups = set()
+        self.cycles_per_us = _sleep_cycles_per_us()
+        self.launch_sleep = int(args.launch_sleep_us * self.cycles_per_us)
+        self._rate = None
+        self._async_tp_streams = None
+
+    def group(self, v):
+        if v.comm_key not in self.groups:
+            opts = dist.ProcessGroupNCCL.Options()
+            if v.cta:
+                opts.config.min_ctas = v.cta
+                opts.config.max_ctas = v.cta
+            if v.ce:
+                opts.config.cta_policy = NCCL_CTA_POLICY_ZERO
+            opts.is_high_priority_stream = v.hiprio
+            self.groups[v.comm_key] = dist.new_group(backend="nccl", pg_options=opts)
+            if v.ce:
+                self.ce_groups.add(self.groups[v.comm_key])
+        return self.groups[v.comm_key]
+
+    def gemm_stream(self, v=None):
+        cu = v.cu if v is not None else 0
+        if cu not in self.streams:
+            self.streams[cu] = cu_masked_stream(cu, self.num_cus)
+        return self.streams[cu]
+
+    def gemm_rate(self):
+        """FLOP/us of the --gemm-nk cube, the yardstick that sizes the synthetic GEMMs."""
+        if self._rate is None:
+            nk = self.args.gemm_nk
+            g = Gemm(nk, nk, nk, self.args.gemm_dtype, self.args.rotate)
+            self._rate = g.flops / measure(self, gemm=g)["g"]
+        return self._rate
+
+    def async_tp_streams(self):
+        if self._async_tp_streams is None:
+            self._async_tp_streams = SimpleNamespace(
+                ag_comm=[torch.cuda.Stream() for _ in range(self.n - 1)],
+                copy=[torch.cuda.Stream()],
+                rs_comm=[torch.cuda.Stream() for _ in range(self.n)],
+            )
+        return self._async_tp_streams
+
+
+###############################################################################
+# Timing
+###############################################################################
+
+
+def measure(env, gemm=None, comm=None, gstream=None, lead="none", delay_us=0.0, warmup=None, iters=None):
+    """Time ``gemm`` on ``gstream`` and ``comm`` on the comm stream, both released by one event (the
+    side ``lead`` names first, the other ``delay_us`` later). The host issues the GEMM side first, so a
+    communication that blocks the host (DeepEP's notify) cannot hold the GEMM back. Returns each side's
+    own start-to-end (``g``, ``c``) and the span from the first start to the last end (``span``), in us,
+    median over iterations, max over ranks."""
+    args = env.args
+    warmup = args.warmup if warmup is None else warmup
+    iters = args.iters if iters is None else iters
+    main = torch.cuda.current_stream()
+    sides = [
+        (fn, stream, held)
+        for fn, stream, held in (
+            (gemm, gstream if gstream is not None else env.gemm_stream(), lead == "comm"),
+            (comm, env.comm_stream, lead == "gemm"),
+        )
+        if fn is not None
+    ]
+    delay = int(delay_us * env.cycles_per_us)
+    samples = []
+    for it in range(warmup + iters):
+        torch.cuda.synchronize()
+        dist.barrier(group=env.world, device_ids=[torch.cuda.current_device()])
+        start = torch.cuda.Event(enable_timing=True)
+        marks = []
+        torch.cuda._sleep(env.launch_sleep)
+        start.record(main)
+        for fn, stream, held in sides:
+            t0, t1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            stream.wait_event(start)
+            with torch.cuda.stream(stream):
+                if held and delay:
+                    torch.cuda._sleep(delay)
+                t0.record(stream)
+                fn()
+                t1.record(stream)
+            main.wait_stream(stream)
+            marks.append((t0, t1))
+        torch.cuda.synchronize()
+        if it >= warmup:
+            spans = [(start.elapsed_time(t0) * 1e3, start.elapsed_time(t1) * 1e3) for t0, t1 in marks]
+            durations = [t1 - t0 for t0, t1 in spans]
+            samples.append([*durations, max(t1 for _, t1 in spans) - min(t0 for t0, _ in spans)])
+    med = torch.tensor([statistics.median(col) for col in zip(*samples)], device="cuda")
+    dist.all_reduce(med, op=dist.ReduceOp.MAX, group=env.world)
+    vals = med.tolist()
+    keys = [k for k, fn in (("g", gemm), ("c", comm)) if fn is not None]
+    return {**dict(zip(keys, vals)), "span": vals[-1]}
+
+
+def overlap(env, gemm, comm, gstream, lead, tg, tc):
+    """The overlapped columns of one pair against its alone times ``tg`` / ``tc``."""
+    delay = {"none": 0.0, "gemm": env.args.lead_frac * tg, "comm": env.args.lead_frac * tc}[lead]
+    m = measure(env, gemm=gemm, comm=comm, gstream=gstream, lead=lead, delay_us=delay)
+    serial = tg + tc
+    ideal = {"none": max(tg, tc), "gemm": max(tg, delay + tc), "comm": max(tc, delay + tg)}[lead]
+    return {
+        "ov": m["span"],
+        "gemm@ov": m["g"],
+        "comm@ov": m["c"],
+        "hidden": (serial - m["span"]) / (serial - ideal) if serial > ideal else float("nan"),
+        "speedup": serial / m["span"],
+        "lead_us": delay,
+    }
+
+
+def run_pairs(
+    env,
+    name,
+    gemm,
+    comm_of,
+    variants,
+    leads,
+    tg=None,
+    tc=None,
+    check=None,
+    flops=None,
+    busbw=None,
+    extra=None,
+):
+    """Rows of one GEMM workload against one communication workload: alone, then overlapped per
+    variant and lead. ``comm_of(group)`` returns the communication callable on that communicator."""
+    tg = measure(env, gemm=gemm)["g"] if tg is None else tg
+    tc = measure(env, comm=comm_of(env.world))["c"] if tc is None else tc
+    gemm_v, comm_v, rows = {0: tg}, {DEFAULT_COMM: tc}, []
+    for v in variants:
+        comm, gs = comm_of(env.group(v)), env.gemm_stream(v)
+        if v.comm_key not in comm_v:
+            comm_v[v.comm_key] = measure(env, comm=comm)["c"]
+        if v.cu not in gemm_v:
+            gemm_v[v.cu] = measure(env, gemm=gemm, gstream=gs)["g"]
+        ok = check(comm, gs) if check else None
+        for lead in leads:
+            row = {
+                "name": name,
+                "variant": v.spec,
+                "lead": lead,
+                "gemm": tg,
+                "comm": tc,
+                "gemm_v": gemm_v[v.cu],
+                "comm_v": comm_v[v.comm_key],
+                **overlap(env, gemm, comm, gs, lead, tg, tc),
+                "check": ok,
+            }
+            if flops:
+                row["TFLOPS@ov"] = flops / row["gemm@ov"] / 1e6
+            if busbw:
+                row["busbw@ov"] = busbw(row["comm@ov"])
+            rows.append({**row, **(extra or {})})
+    return rows
+
+
+def check_pair(env, gemm, comm, gstream):
+    """One overlapped run of the pair; both outputs compared with the same work run alone."""
+    measure(env, gemm=gemm, comm=comm, gstream=gstream, warmup=0, iters=1)
+    got = comm.out.clone()
+    out, ref = gemm.last()
+    comm()
+    torch.cuda.synchronize()
+    ok = torch.allclose(out, ref, rtol=1e-2, atol=1e-2) and torch.allclose(
+        got, comm.out, rtol=1e-2, atol=1e-2
+    )
+    flag = torch.tensor([float(ok)], device="cuda")
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=env.world)
+    return "PASS" if flag.item() else "FAIL"
+
+
+###############################################################################
+# Workloads
+###############################################################################
+
+
+class Coll:
+    """One collective on fixed buffers. ``nbytes`` is the AllGather output, the ReduceScatter input,
+    the AllReduce buffer or the per-rank AllToAll send buffer. A copy-engine communicator gets its own
+    copies of the buffers, registered as its symmetric window: RCCL takes the copy-engine path only
+    for registered buffers. ``release()`` deregisters them and must come before they are freed."""
+
+    def __init__(self, env, kind, nbytes, dtype=torch.bfloat16):
+        n = env.n
+        numel = max(nbytes // dtype.itemsize // n, 1) * n
+        self.env, self.kind, self.n, self.nbytes = env, kind, n, numel * dtype.itemsize
+        self._windows = {}
+        if kind == "ag":
+            self.inp, self.out = rnd(numel // n, dtype=dtype), empty(numel, dtype=dtype)
+        elif kind == "rs":
+            self.inp, self.out = rnd(numel, dtype=dtype), empty(numel // n, dtype=dtype)
+        elif kind == "ar":
+            # reduced in place: zeros stay finite however many times they are summed
+            self.inp = self.out = torch.zeros(numel, dtype=dtype, device="cuda")
+        else:
+            self.inp, self.out = rnd(numel, dtype=dtype), empty(numel, dtype=dtype)
+
+    def buffers(self, group):
+        if group not in self.env.ce_groups:
+            return self.inp, self.out
+        if group not in self._windows:
+            backend = group._get_backend(torch.device("cuda"))
+            pool = torch.cuda.MemPool(backend.mem_allocator)
+            with torch.cuda.use_mem_pool(pool):
+                inp = self.inp.clone()
+                out = inp if self.out is self.inp else torch.empty_like(self.out)
+            backend.register_mem_pool(pool, symm=True)
+            self._windows[group] = (backend, pool, inp, out)
+        return self._windows[group][2:]
+
+    def fn(self, group):
+        """The collective on ``group``; ``.out`` is the buffer it writes."""
+        inp, out = self.buffers(group)
+        call = {
+            "ag": lambda: dist.all_gather_into_tensor(out, inp, group=group),
+            "rs": lambda: dist.reduce_scatter_tensor(out, inp, group=group),
+            "ar": lambda: dist.all_reduce(out, group=group),
+            "a2a": lambda: dist.all_to_all_single(out, inp, group=group),
+        }[self.kind]
+        call.out = out
+        return call
+
+    def release(self):
+        torch.cuda.synchronize()
+        for backend, pool, *_ in self._windows.values():
+            backend.deregister_mem_pool(pool)
+        self._windows.clear()
+
+    def busbw(self, us):
+        """nccl-tests bus bandwidth, GB/s."""
+        factor = 2 * (self.n - 1) / self.n if self.kind == "ar" else (self.n - 1) / self.n
+        return self.nbytes * factor / (us * 1e3)
+
+
+class Gemm:
+    """C = A @ B^T on [M, K] x [N, K], cycling over ``rotate`` copies of A and C so back-to-back calls
+    do not find their operands in cache. fp8 is Primus-Turbo tensorwise E4M3, quantization included."""
+
+    def __init__(self, M, N, K, dtype="bf16", rotate=1):
+        self.M, self.N, self.K, self.dtype = M, N, K, dtype
+        self.flops = 2 * M * N * K
+        self.a = [rnd(M, K) for _ in range(rotate)]
+        self.b = rnd(N, K)
+        self.c = [empty(M, N) for _ in range(rotate)]
+        self.calls = 0
+        if dtype == "fp8":
+            from primus_turbo.pytorch.core.low_precision import (
+                Float8QuantConfig,
+                Format,
+                ScalingGranularity,
+            )
+            from primus_turbo.pytorch.ops import gemm_fp8
+
+            config = Float8QuantConfig(format=Format.E4M3, granularity=ScalingGranularity.TENSORWISE)
+            self._fp8 = lambda a: gemm_fp8(a, self.b, trans_b=True, config=config)
+
+    def __call__(self):
+        j = self.calls % len(self.a)
+        self.calls += 1
+        if self.dtype == "fp8":
+            self.c[j] = self._fp8(self.a[j])
+        else:
+            torch.matmul(self.a[j], self.b.t(), out=self.c[j])
+
+    def last(self):
+        """The last call's output and the same product recomputed now."""
+        j = (self.calls - 1) % len(self.a)
+        out = self.c[j].clone()
+        return out, (self._fp8(self.a[j]) if self.dtype == "fp8" else self.a[j] @ self.b.t())
+
+
+def fit_gemm(env, target_us, rate):
+    """A [M, nk] x [nk, nk] GEMM with M fitted to run about ``target_us``, refined once on its
+    measured time (the measured time is the max over ranks, so every rank picks the same M)."""
+    args, nk = env.args, env.args.gemm_nk
+
+    def build(m):
+        m = min(max(GEMM_M_ALIGN, math.ceil(m / GEMM_M_ALIGN) * GEMM_M_ALIGN), GEMM_M_MAX)
+        g = Gemm(m, nk, nk, args.gemm_dtype, args.rotate)
+        return g, measure(env, gemm=g)["g"]
+
+    gemm, t = build(target_us * rate / (2 * nk * nk))
+    if abs(t / target_us - 1) > 0.1:
+        m = gemm.M * target_us / t
+        gemm = None
+        torch.cuda.empty_cache()
+        gemm, t = build(m)
+    return gemm, t
+
+
+def dense_linears(cfg, tp):
+    """(K, N) of a layer's linears on one TP rank: QKV and gate+up column-parallel, out and down
+    row-parallel."""
+    h, d, ffn = cfg["hidden_size"], cfg["head_dim"], cfg["intermediate_size"]
+    hq, hkv = cfg["num_attention_heads"], cfg["num_key_value_heads"]
+    return {
+        "qkv": (h, (hq + 2 * hkv) * d // tp),
+        "out": (hq * d // tp, h),
+        "gate_up": (h, 2 * ffn // tp),
+        "down": (ffn // tp, h),
+    }
+
+
+class DenseLayer:
+    """A layer's linear GEMMs on T tokens (attention and activations left out): forward y = x W^T,
+    backward dx = dy W and dW = dy^T x."""
+
+    def __init__(self, linears, T):
+        self.ops = [
+            (rnd(T, K), rnd(N, K), empty(T, N), rnd(T, N), empty(T, K), empty(N, K))
+            for K, N in linears.values()
+        ]
+        self.params = sum(K * N for K, N in linears.values())
+        self.flops = 2 * T * self.params
+
+    def fwd(self):
+        for x, w, y, *_ in self.ops:
+            torch.matmul(x, w.t(), out=y)
+
+    def bwd(self):
+        for x, w, _, dy, dx, dw in self.ops:
+            torch.matmul(dy, w, out=dx)
+            torch.matmul(dy.t(), x, out=dw)
+
+
+class AgGemm:
+    """Forward of a column-parallel linear under sequence parallelism: all-gather the [T/n, K] input,
+    then [T, K] x [K, N]."""
+
+    label = "AG->GEMM"
+
+    def __init__(self, env, T_l, K, N, chunks):
+        n = env.n
+        self.env, self.x, self.w = env, rnd(T_l, K), rnd(N, K)
+        self.full, self.y = empty(n * T_l, K), empty(n * T_l, N)
+        self.chunks = {}
+        for k in chunks:
+            c = T_l // k
+            self.chunks[k] = [
+                (self.x[j * c : (j + 1) * c], empty(n * c, K), empty(n * c, N), torch.cuda.Event())
+                for j in range(k)
+            ]
+
+    def gemm(self):
+        torch.matmul(self.full, self.w.t(), out=self.y)
+
+    def comm(self, group):
+        return lambda: dist.all_gather_into_tensor(self.full, self.x, group=group)
+
+    def serial(self, group):
+        ag = self.comm(group)
+
+        def fn():
+            ag()
+            self.gemm()
+
+        return fn
+
+    def pipelined(self, group, k):
+        """k row chunks: the all-gathers on the comm stream, each chunk's GEMM once its rows land."""
+        chunks, cs, w = self.chunks[k], self.env.comm_stream, self.w
+
+        def fn():
+            cur = torch.cuda.current_stream()
+            cs.wait_stream(cur)
+            with torch.cuda.stream(cs):
+                for x, g, _, ev in chunks:
+                    dist.all_gather_into_tensor(g, x, group=group)
+                    ev.record(cs)
+            for _, g, y, ev in chunks:
+                cur.wait_event(ev)
+                torch.matmul(g, w.t(), out=y)
+
+        return fn
+
+    def fused(self, ops, k):
+        x, w_kn = self.x, self.w.t().contiguous()
+        streams, name = self.env.async_tp_streams(), self.env.world.group_name
+
+        def fn():
+            ops.ag(
+                x,
+                [w_kn],
+                ["NN"],
+                0,
+                name,
+                [torch.cuda.current_stream()],
+                streams.ag_comm,
+                streams.copy,
+                comm_method="pipeline",
+                num_splits=k,
+            )
+
+        return fn
+
+
+class GemmRs:
+    """Forward of a row-parallel linear under sequence parallelism: [T, K] x [K, N] partials, then
+    their reduce-scatter to [T/n, N]."""
+
+    label = "GEMM->RS"
+
+    def __init__(self, env, T, K, N, chunks):
+        n = env.n
+        self.env, self.a, self.w = env, rnd(T, K), rnd(N, K)
+        self.part, self.out = empty(T, N), empty(T // n, N)
+        self.chunks = {}
+        for k in chunks:
+            c = T // k
+            self.chunks[k] = [
+                (
+                    self.a[j * c : (j + 1) * c],
+                    self.part[j * c : (j + 1) * c],
+                    self.out[j * c // n : (j + 1) * c // n],
+                    torch.cuda.Event(),
+                )
+                for j in range(k)
+            ]
+
+    def gemm(self):
+        torch.matmul(self.a, self.w.t(), out=self.part)
+
+    def comm(self, group):
+        return lambda: dist.reduce_scatter_tensor(self.out, self.part, group=group)
+
+    def serial(self, group):
+        rs = self.comm(group)
+
+        def fn():
+            self.gemm()
+            rs()
+
+        return fn
+
+    def pipelined(self, group, k):
+        """k row chunks, rows relabelled so chunk j holds slice j of every rank's output block: each
+        chunk's reduce-scatter on the comm stream under the next chunk's GEMM."""
+        chunks, cs, w = self.chunks[k], self.env.comm_stream, self.w
+
+        def fn():
+            cur = torch.cuda.current_stream()
+            for a, p, o, ev in chunks:
+                torch.matmul(a, w.t(), out=p)
+                ev.record(cur)
+                cs.wait_event(ev)
+                with torch.cuda.stream(cs):
+                    dist.reduce_scatter_tensor(o, p, group=group)
+            cur.wait_stream(cs)
+
+        return fn
+
+    def fused(self, ops, k):
+        a, out, w_kn = self.a, self.out, self.w.t().contiguous()
+        streams, name = self.env.async_tp_streams(), self.env.world.group_name
+
+        def fn():
+            ops.rs(
+                a,
+                w_kn,
+                "NN",
+                "sum",
+                0,
+                name,
+                [torch.cuda.current_stream()],
+                streams.rs_comm,
+                comm_method="pipeline",
+                num_splits=k,
+                rs_out=out,
+            )
+
+        return fn
+
+
+class TpBulk:
+    """Backward of a column-parallel linear as Transformer Engine's bulk overlap runs it under sequence
+    parallelism: the input's all-gather under dgrad = dy W, then dgrad's reduce-scatter under
+    wgrad = dy^T x."""
+
+    def __init__(self, T, K, N):
+        self.x, self.w, self.dy = rnd(T, K), rnd(N, K), rnd(T, N)
+        self.dx, self.dw = empty(T, K), empty(N, K)
+
+    def dgrad(self):
+        torch.matmul(self.dy, self.w, out=self.dx)
+
+    def wgrad(self):
+        torch.matmul(self.dy.t(), self.x, out=self.dw)
+
+
+class Experts:
+    """The local experts' grouped GEMMs on balanced routing, activation left out: gate+up
+    [rows, h] x [G, 2*inter, h]^T, then down [rows, inter] x [G, h, inter]^T. Backward is the dgrad and
+    the variable-K wgrad of both, called directly so they run on the caller's stream (autograd would
+    run them on the forward's)."""
+
+    def __init__(self, G, rows, h, inter):
+        from primus_turbo.pytorch.core.backend import BackendType
+        from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
+            grouped_gemm_impl,
+            grouped_gemm_variable_k_impl,
+        )
+        from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
+            group_offs_from_lens,
+        )
+        from primus_turbo.pytorch.ops import grouped_gemm
+
+        lens = torch.full((G,), rows // G, dtype=torch.int64, device="cuda")
+        offs = group_offs_from_lens(lens)
+        backend = BackendType.TRITON.value
+        self.layers = [
+            (rnd(rows, h), rnd(G, 2 * inter, h), rnd(rows, 2 * inter)),
+            (rnd(rows, inter), rnd(G, h, inter), rnd(rows, h)),
+        ]
+        self.flops = 2 * rows * h * 2 * inter + 2 * rows * inter * h
+        self._fwd = lambda a, b: grouped_gemm(a, b, lens, offs, trans_b=True)
+        self._dgrad = lambda dy, b: grouped_gemm_impl(
+            dy, b, lens, offs, trans_a=False, trans_b=False, num_cu=None, default_backend=backend
+        )
+        self._wgrad = lambda a, dy: grouped_gemm_variable_k_impl(
+            a, dy, lens, offs, trans_a=True, trans_b=False, trans_c=True, num_cu=None, default_backend=backend
+        )
+
+    def fwd(self):
+        for a, b, _ in self.layers:
+            self._fwd(a, b)
+
+    def bwd(self):
+        for a, b, dy in self.layers:
+            self._dgrad(dy, b)
+            self._wgrad(a, dy)
+
+
+class DeepEP:
+    """Primus-Turbo intranode DeepEP as training calls it: layout and dispatch without a cached handle,
+    and combine, on uniform random top-k routing."""
+
+    def __init__(self, env, T, h, E, topk, max_cus):
+        from primus_turbo.pytorch.deep_ep import Buffer
+
+        n, hidden_bytes = env.n, h * 2
+        Buffer.set_num_sms(max_cus)
+        nvl = max(
+            cfg.get_nvl_buffer_size_hint(hidden_bytes, n)
+            for cfg in (Buffer.get_dispatch_config(n), Buffer.get_combine_config(n))
+        )
+        nvl = max(Buffer.get_token_buffer_size_hint(T, hidden_bytes, n, topk), nvl)
+        self.Buffer, self.n, self.E = Buffer, n, E
+        self.buffer = Buffer(env.world, nvl, 0, explicitly_destroy=True)
+        self.x = rnd(T, h)
+        self.topk_idx = torch.rand(T, E, device="cuda").topk(topk, dim=-1).indices
+        self.topk_weights = torch.full((T, topk), 1.0 / topk, device="cuda")
+        self.state = {}
+
+    def dispatch(self, cus):
+        def fn():
+            self.Buffer.set_num_sms(cus)
+            per_rank, _, per_expert, in_rank, _ = self.buffer.get_dispatch_layout(self.topk_idx, self.E)
+            recv_x, _, recv_weights, _, handle, _ = self.buffer.dispatch(
+                self.x,
+                topk_idx=self.topk_idx,
+                topk_weights=self.topk_weights,
+                num_tokens_per_rank=per_rank,
+                is_token_in_rank=in_rank,
+                num_tokens_per_expert=per_expert,
+                config=self.Buffer.get_dispatch_config(self.n),
+            )
+            self.state.update(recv_x=recv_x, recv_weights=recv_weights, handle=handle)
+
+        return fn
+
+    def combine(self, cus):
+        self.dispatch(cus)()
+        torch.cuda.synchronize()
+
+        def fn():
+            self.Buffer.set_num_sms(cus)
+            self.buffer.combine(
+                self.state["recv_x"],
+                self.state["handle"],
+                topk_weights=self.state["recv_weights"],
+                config=self.Buffer.get_combine_config(self.n),
+            )
+
+        return fn
+
+    def destroy(self):
+        self.buffer.destroy()
+
+
+###############################################################################
+# Report
+###############################################################################
+
+
+def _cell(col, v):
+    if v is None or (isinstance(v, float) and not math.isfinite(v)):
+        s = "-"
+    elif isinstance(v, str):
+        s = v
+    elif col == "hidden":
+        s = f"{v:.0%}"
+    elif col in RATIO_COLS:
+        s = f"{v:.2f}x"
+    elif col in ("TFLOPS", "busbw"):
+        s = f"{v:.0f}"
+    else:
+        s = f"{v:.1f}"
+    w = WIDTH.get(col, max(10, len(col) + 2))
+    return f"{s:<{w}}" if col in WIDTH else f"{s:>{w}}"
+
+
+class Report:
+    """Prints rows on rank 0, with a header whenever the table changes, and appends them to --jsonl."""
+
+    def __init__(self, env):
+        self.env, self.table = env, None
+        self.knobs = {k: v for k, v in sorted(os.environ.items()) if k.startswith(ENV_KNOB_PREFIXES)}
+        self.file = open(env.args.jsonl, "a") if env.args.jsonl and env.rank == 0 else None
+
+    def emit(self, case, cols, row):
+        if self.env.rank != 0:
+            return
+        if (case, cols) != self.table:
+            self.table = (case, cols)
+            print(f"\n== {case}  (us, max over ranks, {self.env.n} ranks)")
+            print("".join(_cell(c, c) for c in cols))
+        print("".join(_cell(c, row.get(c)) for c in cols), flush=True)
+        if self.file:
+            self.file.write(json.dumps({"case": case, "ranks": self.env.n, **row, "env": self.knobs}) + "\n")
+            self.file.flush()
+
+    def note(self, msg):
+        if self.env.rank == 0:
+            print(msg, flush=True)
+
+
+###############################################################################
+# Cases
+###############################################################################
+
+
+def _variants(specs):
+    return [Variant(s) for s in specs]
+
+
+def case_baseline(env, rep):
+    args = env.args
+    for nk in args.baseline_gemm:
+        g = Gemm(nk, nk, nk, args.gemm_dtype, args.rotate)
+        t = measure(env, gemm=g)["g"]
+        row = {"name": f"GEMM {args.gemm_dtype} {nk}^3", "us": t, "TFLOPS": g.flops / t / 1e6, "M": nk}
+        rep.emit("baseline", ("name", "us", "TFLOPS"), row)
+        del g
+    variants = _variants(dict.fromkeys(["default", *args.variants, *(f"cta{c}" for c in args.cta_sweep)]))
+    for kind in args.colls:
+        for mb in args.sizes_mb:
+            coll = Coll(env, kind, mb * MB)
+            for v in variants:
+                t = measure(env, comm=coll.fn(env.group(v)))["c"]
+                row = {
+                    "name": f"{COLL_NAMES[kind]} {mb}MB",
+                    "variant": v.spec,
+                    "us": t,
+                    "busbw": coll.busbw(t),
+                }
+                rep.emit("baseline", ("name", "variant", "us", "busbw"), {**row, "coll": kind, "size_mb": mb})
+            coll.release()
+            del coll
+            torch.cuda.empty_cache()
+
+
+def sweep(env, rep, case, sizes_mb, ratios, variants, leads):
+    """Every --colls collective at each size against a GEMM fitted to each GEMM/comm time ratio."""
+    args, rate = env.args, env.gemm_rate()
+    for kind in args.colls:
+        for mb in sizes_mb:
+            coll = Coll(env, kind, mb * MB)
+            tc = measure(env, comm=coll.fn(env.world))["c"]
+            for ratio in ratios:
+                gemm, tg = fit_gemm(env, ratio * tc, rate)
+                extra = {
+                    "coll": kind,
+                    "size_mb": mb,
+                    "ratio_target": ratio,
+                    "ratio": tg / tc,
+                    "M": gemm.M,
+                    "N": gemm.N,
+                    "K": gemm.K,
+                    "gemm_dtype": gemm.dtype,
+                    "TFLOPS": gemm.flops / tg / 1e6,
+                    "busbw": coll.busbw(tc),
+                }
+
+                def check(comm, gs, gemm=gemm):
+                    return check_pair(env, gemm, comm, gs)
+
+                name = f"{COLL_NAMES[kind]} {mb}MB x{ratio:g} (M={gemm.M})"
+                rows = run_pairs(
+                    env,
+                    name,
+                    gemm,
+                    coll.fn,
+                    variants,
+                    leads,
+                    tg=tg,
+                    tc=tc,
+                    check=check if args.check else None,
+                    flops=gemm.flops,
+                    busbw=coll.busbw,
+                    extra=extra,
+                )
+                for row in rows:
+                    rep.emit(case, PAIR_COLS, row)
+                del gemm
+                torch.cuda.empty_cache()
+            coll.release()
+            del coll
+
+
+def case_synthetic(env, rep):
+    args = env.args
+    sweep(env, rep, "synthetic", args.sizes_mb, args.ratios, _variants(args.variants), args.leads)
+
+
+def case_knobs(env, rep):
+    args = env.args
+    sweep(env, rep, "knobs", [args.knob_size_mb], [1.0], _variants(args.knob_variants), args.scenario_leads)
+
+
+def _async_tp_ops(rep):
+    try:
+        from primus_turbo.pytorch.ops import (
+            fused_all_gather_matmul,
+            fused_matmul_reduce_scatter,
+        )
+    except ImportError as e:
+        rep.note(f"async-TP fused ops unavailable ({e}), skipped")
+        return None
+    return SimpleNamespace(ag=fused_all_gather_matmul, rs=fused_matmul_reduce_scatter)
+
+
+def case_tp(env, rep):
+    args, n = env.args, env.n
+    T = args.dense_seq * args.mbs
+    if T % n:
+        rep.note(f"tp: {T} tokens do not divide by {n} ranks, skipped")
+        return
+    variants = _variants(args.variants)
+    chunks = [k for k in args.chunks if (T // n) % k == 0]
+    fused = None if args.skip_fused else _async_tp_ops(rep)
+    stages = ["serial", *(f"pipe{k}" for k in chunks), *(f"fused{k}" for k in chunks if fused)]
+    cols = ("name", "variant", "gemm", "comm", "floor", *stages, "best/floor")
+    linears = dense_linears(DenseModelConfigs[args.dense_model], n)
+    tag = f"{args.dense_model} tp={n} seq={args.dense_seq}"
+    chain_variants = [v for v in variants if not v.ce]
+    if len(chain_variants) < len(variants):
+        rep.note(
+            "tp: the forward chains' buffers are not registered windows, so ce is left to the bulk pairs"
+        )
+    for name, (K, N) in linears.items():
+        op = AgGemm(env, T // n, K, N, chunks) if name in COLUMN_PARALLEL else GemmRs(env, T, K, N, chunks)
+        tg = measure(env, gemm=op.gemm)["g"]
+        tc = measure(env, comm=op.comm(env.world))["c"]
+        for v in chain_variants:
+            group, gs = env.group(v), env.gemm_stream(v)
+            row = {"name": f"{tag} fwd {name} {op.label}", "variant": v.spec, "gemm": tg, "comm": tc}
+            row.update(floor=max(tg, tc), M=T, N=N, K=K)
+            row["serial"] = measure(env, gemm=op.serial(group), gstream=gs)["g"]
+            for k in chunks:
+                row[f"pipe{k}"] = measure(env, gemm=op.pipelined(group, k), gstream=gs)["g"]
+                if fused and v.spec == "default":
+                    try:
+                        row[f"fused{k}"] = measure(env, gemm=op.fused(fused, k))["g"]
+                    except Exception as e:
+                        rep.note(f"tp: async-TP fused {name} num_splits={k} failed ({e}), skipped")
+            row["best/floor"] = min(row[s] for s in stages if row.get(s) is not None) / row["floor"]
+            rep.emit("tp", cols, row)
+        del op
+        torch.cuda.empty_cache()
+    for name in COLUMN_PARALLEL:
+        K, N = linears[name]
+        bulk = TpBulk(T, K, N)
+        for label, gemm, kind in (
+            ("AG(x) || dgrad", bulk.dgrad, "ag"),
+            ("RS(dx) || wgrad", bulk.wgrad, "rs"),
+        ):
+            coll = Coll(env, kind, T * K * 2)
+            rows = run_pairs(
+                env,
+                f"{tag} bwd {name} {label}",
+                gemm,
+                coll.fn,
+                variants,
+                args.scenario_leads,
+                flops=2 * T * K * N,
+                busbw=coll.busbw,
+            )
+            for row in rows:
+                rep.emit("tp", PAIR_COLS, row)
+            coll.release()
+            del coll
+        del bulk
+        torch.cuda.empty_cache()
+
+
+def case_fsdp(env, rep):
+    args, n = env.args, env.n
+    T = args.dense_seq * args.mbs
+    layer = DenseLayer(dense_linears(DenseModelConfigs[args.dense_model], 1), T)
+    gd = GRAD_DTYPES[args.grad_dtype]
+    ag, rs = Coll(env, "ag", layer.params * 2), Coll(env, "rs", layer.params * gd.itemsize, gd)
+    tag = f"{args.dense_model} fsdp={n} tokens={T}"
+    for label, gemm, flops, coll in (
+        ("fwd: param AG || GEMMs", layer.fwd, layer.flops, ag),
+        ("bwd: grad RS || GEMMs", layer.bwd, 2 * layer.flops, rs),
+    ):
+        rows = run_pairs(
+            env,
+            f"{tag} {label}",
+            gemm,
+            coll.fn,
+            _variants(args.variants),
+            args.scenario_leads,
+            flops=flops,
+            busbw=coll.busbw,
+            extra={"params": layer.params, "tokens": T},
+        )
+        for row in rows:
+            rep.emit("fsdp", PAIR_COLS, row)
+    ag.release()
+    rs.release()
+    del layer, ag, rs
+    torch.cuda.empty_cache()
+
+
+def case_ddp(env, rep):
+    args, n = env.args, env.n
+    cfg = DenseModelConfigs[args.ddp_model]
+    T = cfg["seqlen"] * args.mbs
+    layer = DenseLayer(dense_linears(cfg, 1), T)
+    gd = GRAD_DTYPES[args.grad_dtype]
+    grads = Coll(env, "ar", layer.params * gd.itemsize, gd)
+
+    for mb in args.ddp_buckets_mb:
+        count = math.ceil(grads.nbytes / (mb * MB))
+
+        def comm_of(group, mb=mb, grads=grads):
+            buckets = grads.buffers(group)[1].split(mb * MB // gd.itemsize)
+
+            def fn():
+                for b in buckets:
+                    dist.all_reduce(b, group=group)
+
+            return fn
+
+        name = f"{args.ddp_model} ddp={n} tokens={T} bwd: {count}x{mb}MB AR || GEMMs"
+        rows = run_pairs(
+            env,
+            name,
+            layer.bwd,
+            comm_of,
+            _variants(args.variants),
+            args.scenario_leads,
+            flops=2 * layer.flops,
+            busbw=grads.busbw,
+            extra={"params": layer.params, "bucket_mb": mb},
+        )
+        for row in rows:
+            rep.emit("ddp", PAIR_COLS, row)
+    grads.release()
+    del layer, grads
+    torch.cuda.empty_cache()
+
+
+def case_moe(env, rep):
+    args, n = env.args, env.n
+    for model in args.moe_models:
+        cfg = MoEModelConfigs[model]
+        E, topk = cfg["n_routed_experts"], cfg["num_topk"]
+        h, inter = cfg["hidden_size"], cfg["moe_intermediate_size"]
+        if E % n:
+            rep.note(f"moe: {model} has {E} experts, which do not divide by {n} ranks, skipped")
+            continue
+        G = E // n
+        rows = args.moe_tokens * topk // G * G
+        experts = Experts(G, rows, h, inter)
+        a2a = Coll(env, "a2a", rows * h * 2)
+        tag = f"{model} ep={n} tokens={args.moe_tokens}"
+        extra = {"experts_per_rank": G, "rows": rows}
+        stages = (
+            ("fwd: dispatch A2A || experts", experts.fwd, experts.flops),
+            ("bwd: A2A || experts dgrad+wgrad", experts.bwd, 2 * experts.flops),
+        )
+        for label, gemm, flops in stages:
+            pairs = run_pairs(
+                env,
+                f"{tag} {label}",
+                gemm,
+                a2a.fn,
+                _variants(args.variants),
+                args.scenario_leads,
+                flops=flops,
+                busbw=a2a.busbw,
+                extra=extra,
+            )
+            for row in pairs:
+                rep.emit("moe", PAIR_COLS, row)
+        a2a.release()
+        del a2a
+        if args.deepep_cus:
+            try:
+                deepep = DeepEP(env, args.moe_tokens, h, E, topk, max(args.deepep_cus))
+            except ImportError as e:
+                rep.note(f"moe: DeepEP unavailable ({e}), skipped")
+                deepep = None
+            for cus in args.deepep_cus if deepep else ():
+                stages = (
+                    (f"fwd: DeepEP dispatch {cus}CU || experts", experts.fwd, experts.flops, deepep.dispatch),
+                    (
+                        f"bwd: DeepEP combine {cus}CU || experts",
+                        experts.bwd,
+                        2 * experts.flops,
+                        deepep.combine,
+                    ),
+                )
+                for label, gemm, flops, make in stages:
+                    pairs = run_pairs(
+                        env,
+                        f"{tag} {label}",
+                        gemm,
+                        lambda group, make=make, cus=cus: make(cus),
+                        _variants(["default", f"cu{cus}"]),
+                        args.scenario_leads,
+                        flops=flops,
+                        extra={**extra, "deepep_cus": cus},
+                    )
+                    for row in pairs:
+                        rep.emit("moe", PAIR_COLS, row)
+            if deepep:
+                deepep.destroy()
+        del experts
+        torch.cuda.empty_cache()
+
+
+def case_mla(env, rep):
+    import bench_ag_gemm
+    import bench_gemm_rs
+
+    args, n, mbs = env.args, env.n, env.args.mbs
+    pairs = []
+    for model in args.mla_models:
+        cfg = bench_ag_gemm.MODELS[model]
+        width = cfg["cq"] + cfg["ckv"] + cfg["dr"]
+        for seq in args.mla_seq:
+            if seq % n or cfg["heads"] % n:
+                rep.note(f"mla: {model} seq={seq}: heads or seq do not divide by {n} ranks, skipped")
+                continue
+            tag = f"{model} ulysses={n} seq={seq}"
+            builds = [
+                ("fwd AG-GEMM", "ag", lambda cfg=cfg, seq=seq: bench_ag_gemm.build(cfg, seq, mbs, env.world))
+            ]
+            builds += [
+                (
+                    op,
+                    "rs",
+                    lambda cfg=cfg, seq=seq, wgrad=op != bench_gemm_rs.OPS[0]: bench_gemm_rs.build(
+                        cfg, seq, mbs, env.world, wgrad
+                    ),
+                )
+                for op in bench_gemm_rs.OPS
+            ]
+            for label, kind, build in builds:
+                gemm, _, unfused, fused = build()
+                coll = Coll(env, kind, seq * mbs * width * 2)
+                tg = measure(env, gemm=gemm)["g"]
+                tc = measure(env, comm=coll.fn(env.world))["c"]
+                row = {"name": f"{tag} {label}", "gemm": tg, "comm": tc, "floor": max(tg, tc)}
+                row["unfused"] = measure(env, gemm=unfused)["g"]
+                if not args.skip_fused:
+                    row["fused"] = measure(env, gemm=fused)["g"]
+                    row["fused/floor"] = row["fused"] / row["floor"]
+                rep.emit("mla", MLA_COLS, row)
+                pairs += run_pairs(
+                    env,
+                    f"{tag} {label}",
+                    gemm,
+                    coll.fn,
+                    _variants(args.variants),
+                    args.scenario_leads,
+                    tg=tg,
+                    tc=tc,
+                    busbw=coll.busbw,
+                )
+                coll.release()
+                del gemm, unfused, fused, coll
+                torch.cuda.empty_cache()
+    for row in pairs:
+        rep.emit("mla", PAIR_COLS, row)
+
+
+CASES = {
+    "baseline": case_baseline,
+    "synthetic": case_synthetic,
+    "knobs": case_knobs,
+    "tp": case_tp,
+    "fsdp": case_fsdp,
+    "ddp": case_ddp,
+    "moe": case_moe,
+    "mla": case_mla,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--cases", nargs="+", default=list(CASES), choices=list(CASES))
+    parser.add_argument("--colls", nargs="+", default=list(COLL_NAMES), choices=list(COLL_NAMES))
+    parser.add_argument("--sizes-mb", nargs="+", type=int, default=[4, 16, 64, 256, 1024])
+    parser.add_argument("--ratios", nargs="+", type=float, default=[0.5, 1.0, 2.0], help="GEMM / comm time")
+    parser.add_argument("--variants", nargs="+", default=["default", "ce"], help="all cases but knobs")
+    parser.add_argument(
+        "--leads", nargs="+", default=["none", "gemm", "comm"], choices=["none", "gemm", "comm"]
+    )
+    parser.add_argument(
+        "--scenario-leads", nargs="+", default=["none", "gemm"], choices=["none", "gemm", "comm"]
+    )
+    parser.add_argument("--lead-frac", type=float, default=0.25)
+    parser.add_argument("--knob-size-mb", type=int, default=256)
+    parser.add_argument(
+        "--knob-variants",
+        nargs="+",
+        default=[
+            "default",
+            "cta4",
+            "cta8",
+            "cta16",
+            "cta32",
+            "ce",
+            "hiprio",
+            "cu16",
+            "cu32",
+            "cu64",
+            "cta16+cu32",
+        ],
+    )
+    parser.add_argument("--cta-sweep", nargs="+", type=int, default=[4, 8, 16, 32])
+    parser.add_argument("--baseline-gemm", nargs="+", type=int, default=[4096, 8192, 16384])
+    parser.add_argument("--gemm-nk", type=int, default=8192)
+    parser.add_argument("--gemm-dtype", default="bf16", choices=["bf16", "fp8"])
+    parser.add_argument("--rotate", type=int, default=2, help="copies of the synthetic GEMM's A and C")
+    parser.add_argument("--check", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--dense-model", default="Llama-2-70B", choices=sorted(DenseModelConfigs))
+    parser.add_argument("--dense-seq", type=int, default=8192)
+    parser.add_argument("--ddp-model", default="Llama-3.1-8B", choices=sorted(DenseModelConfigs))
+    parser.add_argument("--mbs", type=int, default=1)
+    parser.add_argument("--chunks", nargs="+", type=int, default=[2, 4])
+    parser.add_argument("--ddp-buckets-mb", nargs="+", type=int, default=[25, 100])
+    parser.add_argument("--grad-dtype", default="bf16", choices=sorted(GRAD_DTYPES))
+    parser.add_argument(
+        "--moe-models", nargs="+", default=["DeepSeek-V3", "Kimi-K2"], choices=sorted(MoEModelConfigs)
+    )
+    parser.add_argument("--moe-tokens", type=int, default=4096, help="tokens per rank")
+    parser.add_argument("--deepep-cus", nargs="*", type=int, default=[32, 64], help="none to skip DeepEP")
+    parser.add_argument("--mla-models", nargs="+", default=["deepseek-v3", "kimi-k2"])
+    parser.add_argument("--mla-seq", nargs="+", type=int, default=[32768])
+    parser.add_argument("--skip-fused", action="store_true", help="skip the async-TP and FlyDSL fused ops")
+    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--iters", type=int, default=30)
+    parser.add_argument("--launch-sleep-us", type=float, default=1000.0)
+    parser.add_argument("--jsonl", help="append one JSON row per printed row (rank 0)")
+    args = parser.parse_args()
+    for spec in (*args.variants, *args.knob_variants):
+        Variant(spec)
+
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
+    dist.init_process_group("nccl")
+    env = Env(args)
+    rep = Report(env)
+    rccl = ".".join(map(str, torch.cuda.nccl.version()))
+    rep.note(
+        f"{torch.cuda.get_device_name()} x{env.n}, {env.num_cus} CUs, torch {torch.__version__}, RCCL {rccl}"
+    )
+    rep.note("env: " + (" ".join(f"{k}={v}" for k, v in rep.knobs.items()) or "-"))
+    for case in args.cases:
+        CASES[case](env, rep)
+        torch.cuda.empty_cache()
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

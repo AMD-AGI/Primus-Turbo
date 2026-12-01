@@ -1,0 +1,2 @@
+# which path RCCL takes for each collective at 64MB, default communicator only (no copy-engine)
+path 150 NCCL_DEBUG=INFO,NCCL_DEBUG_SUBSYS=ALL --cases baseline --colls ag rs ar a2a --sizes-mb 64 --variants default --cta-sweep 8 --baseline-gemm 1024 --warmup 1 --iters 2

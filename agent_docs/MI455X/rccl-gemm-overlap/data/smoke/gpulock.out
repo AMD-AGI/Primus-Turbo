@@ -1,0 +1,23 @@
+[gpulock 13:12:35] gpu0 is busy: lihuzhan pid 312927 since 13:03:15 (9m20s) [fair, held 3m15s]: "v7 val: turbo_mxfp8_r3" docker run --rm --name v7val-turbo_mxfp8_r3 --ipc host --network host --privileged --; 1 job(s) ahead -- waiting (`gpulock status` shows the queue)
+[gpulock 13:14:46] gpu0 acquired after 2m10s
+[gpulock 13:14:46] gpu0,1,2,3 locked after 2m10s; running: docker run --rm --name xiaompen-ovbench-smoke --ipc host --network host --privileged --group-add video --cap-add SYS_PTR
+=== 13:14:46 baseline [-] --cases baseline --colls ag rs ar a2a --sizes-mb 64 --variants default --cta-sweep 8 --baseline-gemm 8192 --warmup 2 --iters 5
+=== 13:14:52 baseline exit 0
+=== 13:14:52 synthetic [-] --cases synthetic --colls ag rs ar a2a --sizes-mb 64 --ratios 1 --variants default cta8 --leads none gemm comm --warmup 2 --iters 5
+=== 13:14:58 synthetic exit 0
+=== 13:14:58 knobs [-] --cases knobs --colls ag rs --knob-size-mb 64 --knob-variants default cta8 hiprio cu32 cta16+cu32 --scenario-leads none gemm --warmup 2 --iters 5
+=== 13:15:05 knobs exit 0
+=== 13:15:05 tp [-] --cases tp --variants default --chunks 2 --scenario-leads none gemm --warmup 2 --iters 5
+=== 13:15:16 tp exit 0
+=== 13:15:16 fsdp [-] --cases fsdp --variants default --scenario-leads none --warmup 2 --iters 5
+=== 13:15:22 fsdp exit 0
+=== 13:15:22 ddp [-] --cases ddp --variants default --ddp-buckets-mb 25 --scenario-leads none --warmup 2 --iters 5
+=== 13:15:28 ddp exit 0
+=== 13:15:28 moe [-] --cases moe --variants default --moe-models DeepSeek-V3 --deepep-cus 64 --scenario-leads none --warmup 2 --iters 5
+=== 13:15:43 moe exit 0
+=== 13:15:43 mla [-] --cases mla --variants default --mla-models deepseek-v3 --scenario-leads none --warmup 2 --iters 5
+=== 13:15:58 mla exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+[gpulock 13:15:58] done: exit 0, lock wait 2m10s, ran 1m11s; no other process on the locked GPUs

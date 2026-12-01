@@ -1,0 +1,20 @@
+# ce variant (registered symmetric windows), one process per collective and size: RCCL 2.32 does not give the memory of a freed window back
+ce_ag_4 240 - --cases synthetic --colls ag --sizes-mb 4 --variants ce
+ce_ag_16 240 - --cases synthetic --colls ag --sizes-mb 16 --variants ce
+ce_ag_64 240 - --cases synthetic --colls ag --sizes-mb 64 --variants ce
+ce_ag_256 240 - --cases synthetic --colls ag --sizes-mb 256 --variants ce
+ce_ag_1024 240 - --cases synthetic --colls ag --sizes-mb 1024 --variants ce
+ce_a2a_4 240 - --cases synthetic --colls a2a --sizes-mb 4 --variants ce
+ce_a2a_16 240 - --cases synthetic --colls a2a --sizes-mb 16 --variants ce
+ce_a2a_64 240 - --cases synthetic --colls a2a --sizes-mb 64 --variants ce
+ce_a2a_256 240 - --cases synthetic --colls a2a --sizes-mb 256 --variants ce
+ce_a2a_1024 240 - --cases synthetic --colls a2a --sizes-mb 1024 --variants ce
+ce_ar_4 240 RCCL_CE_ALLREDUCE=1 --cases synthetic --colls ar --sizes-mb 4 --variants ce
+ce_ar_16 240 RCCL_CE_ALLREDUCE=1 --cases synthetic --colls ar --sizes-mb 16 --variants ce
+ce_ar_64 240 RCCL_CE_ALLREDUCE=1 --cases synthetic --colls ar --sizes-mb 64 --variants ce
+ce_ar_256 240 RCCL_CE_ALLREDUCE=1 --cases synthetic --colls ar --sizes-mb 256 --variants ce
+ce_ar_1024 240 RCCL_CE_ALLREDUCE=1 --cases synthetic --colls ar --sizes-mb 1024 --variants ce
+ce_tp   300 - --cases tp --variants ce --skip-fused
+ce_moe  300 - --cases moe --variants ce --deepep-cus
+ce_fsdp 240 - --cases fsdp --variants ce
+ce_ddp  240 RCCL_CE_ALLREDUCE=1 --cases ddp --variants ce
