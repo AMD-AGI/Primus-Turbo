@@ -21,3 +21,9 @@
   rerun / compare against an RCCL-only process before chasing it.
 - Benches with a `--knob` flag: default it to None and forward only when given, or a changed op default
   is silently not measured.
+- (2026-12-01) CU-driven P2P on MI455X is capped per CU, not by the links: a workgroup copying to a peer
+  through VGPRs gets ~8-13 GB/s whatever the cache policy or loads in flight (pull ~8.7 GB/s, local
+  copy ~70 GB/s), so 32 pushing workgroups reach only ~0.36 TB/s. TDM (tensor load to LDS, then
+  system-scope tensor store to the peer, ~32-38 KB per wave) gives ~30-38 GB/s per workgroup; egress
+  saturates at ~1.3-1.6 TB/s with ~48-64 workgroups. Emit `s_wait_xcnt 0` after each TDM op and store
+  the ready flag only after `tensor_wait(0)` + barrier.

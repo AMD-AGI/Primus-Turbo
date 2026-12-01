@@ -19,8 +19,9 @@ flag ``(src, piece)`` raised to the call's epoch:
 
     ``ag_gemm_sdma``  the copy engines push ``CHUNKS`` pieces per peer (``sdma.py``); no compute
                       unit takes part in the all-gather.
-    ``ag_gemm_cu``    the launch's first ``num_push`` workgroups store the rows into the peers' banks
-                      over XGMI, one ``tile_m``-row piece per peer at a time, in row order.
+    ``ag_gemm_cu``    the launch's first ``num_push`` workgroups move the rows into the peers' banks
+                      over XGMI with the Tensor Data Mover, ``tile_m / split`` rows to one peer at a
+                      time, in row order.
 
 One launch of the GEMM, one ``tile_m x tile_n`` tile per workgroup (``nt_gemm_tile``), in the order
 the rows become available: this rank's own rows first, read straight from ``a``, then piece by piece
@@ -32,7 +33,8 @@ import flydsl.expr as fx
 import torch
 import torch.distributed as dist
 from flydsl.compiler.ast_rewriter import ASTRewriter
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import const_expr, rocdl
+from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import Constexpr, T
 
 from primus_turbo.flydsl.fused_collective_gemm.gfx1250.sdma import get_sdma_pusher
@@ -59,18 +61,10 @@ from primus_turbo.flydsl.mega.gfx1250.prims import (
     CPOL_SYSTEM_STREAM,
     ld,
     st,
-    wait_mem_all,
-)
-from primus_turbo.flydsl.utils.buffer_ops import (
-    buffer_load,
-    buffer_store,
-    create_buffer_resource_from_addr,
+    tdm_move_bytes,
 )
 
 AG_FLAG_REGION = 0
-# 16 B loads in flight per thread of a pushing workgroup
-PUSH_BATCH = 8
-_VEC_BYTES = 16
 
 
 def _addr(p):
@@ -101,6 +95,7 @@ def _ag_tile(
     NUM_RANKS: int,
     RANK: int,
     CHUNKS: int,
+    SPLIT: int,
     tile_m: int,
     tile_n: int,
     tile_k: int,
@@ -111,8 +106,9 @@ def _ag_tile(
     lds_cosched: int,
     tag: str,
 ):
-    """Tile ``pid`` of the gathered GEMM. A peer's rows wait for flag ``src * CHUNKS + chunk`` to reach
-    ``i64_epoch`` (``CHUNKS`` pieces of ``M / CHUNKS`` rows per rank), then come from ``i64_bank``."""
+    """Tile ``pid`` of the gathered GEMM. A peer's rows wait for flags ``(src * CHUNKS + chunk) * SPLIT +
+    [0, SPLIT)`` to reach ``i64_epoch`` (``CHUNKS`` pieces of ``M / CHUNKS`` rows per rank, each
+    published in ``SPLIT`` parts), then come from ``i64_bank``."""
     mb_local = M // tile_m
     mb_chunk = mb_local // CHUNKS
     m_blocks = NUM_RANKS * mb_local
@@ -138,8 +134,11 @@ def _ag_tile(
     mb_src = own.select(lm, chunk * fx.Int32(mb_chunk) + q % fx.Int32(mb_chunk))
     m_row = src * fx.Int32(M) + mb_src * fx.Int32(tile_m)
 
-    if (fx.Int32(fx.thread_idx.x) == fx.Int32(0)) & (lm >= fx.Int32(mb_local)):
-        spin_until_flag_reaches(i64_flags, src * fx.Int32(CHUNKS) + chunk, i64_epoch, "sys", RANK, tag)
+    tid = fx.Int32(fx.thread_idx.x)
+    if (tid < fx.Int32(SPLIT)) & (lm >= fx.Int32(mb_local)):
+        spin_until_flag_reaches(
+            i64_flags, (src * fx.Int32(CHUNKS) + chunk) * fx.Int32(SPLIT) + tid, i64_epoch, "sys", RANK, tag
+        )
     fx.gpu.barrier()
 
     # own rows come from ``a``, the peers' from the bank: one base, a signed byte offset
@@ -236,6 +235,7 @@ def _launch_ag_gemm_sdma(
             NUM_RANKS,
             RANK,
             CHUNKS,
+            1,
             tile_m,
             tile_n,
             tile_k,
@@ -259,6 +259,7 @@ _launch_ag_gemm_sdma.compile_hints["llvm_options"] = {"amdgpu-expert-scheduling-
 def _push_rows(
     tid,
     bid,
+    lds_base,
     arg_a,
     i64_heaps,
     i64_bank_off,
@@ -268,55 +269,61 @@ def _push_rows(
     NUM_RANKS: int,
     RANK: int,
     NUM_PUSH: int,
+    SPLIT: int,
+    OP_ROWS: int,
     tile_m: int,
-    threads: int,
+    waves: int,
 ):
-    """Workgroup ``bid`` of ``NUM_PUSH``: pieces ``bid, bid + NUM_PUSH, ...`` of this rank's rows, piece
-    ``u`` = m-block ``u // (R - 1)`` to peer ``rank + 1 + u % (R - 1)``; each piece's flag goes out once
-    its stores have retired."""
+    """Workgroup ``bid`` of ``NUM_PUSH``: units ``bid, bid + NUM_PUSH, ...`` of this rank's rows. Unit ``u``
+    is part ``u % SPLIT`` (``tile_m / SPLIT`` rows) of piece ``p = u // SPLIT``: m-block ``p // (R - 1)``
+    to peer ``rank + 1 + p % (R - 1)``. Each wave moves ``OP_ROWS`` rows at a time through its own LDS
+    buffer with the Tensor Data Mover: a copy through VGPRs keeps too little in flight for the latency
+    to a peer (~8 GB/s per CU). A part's flag goes out once all its stores are done."""
     mb_local = M // tile_m
     peers = NUM_RANKS - 1
-    piece_bytes = tile_m * K * EB
-    step_words = threads * PUSH_BATCH * _VEC_BYTES // 4
-    steps = piece_bytes // (threads * PUSH_BATCH * _VEC_BYTES)
-    lane_word = tid * fx.Int32(_VEC_BYTES // 4)
+    row_bytes = K * EB
+    part_rows = tile_m // SPLIT
+    op_bytes = OP_ROWS * row_bytes
+    wave = rocdl.readfirstlane(T.i32, tid // fx.Int32(WAVE))
+    buf = lds_base + wave * fx.Int32(op_bytes)
     u = bid
-    while u < fx.Int32(mb_local * peers):
-        mb = u // fx.Int32(peers)
-        dst = (fx.Int32(RANK + 1) + u % fx.Int32(peers)) % fx.Int32(NUM_RANKS)
+    while u < fx.Int32(mb_local * peers * SPLIT):
+        piece = u // fx.Int32(SPLIT)
+        part = u % fx.Int32(SPLIT)
+        mb = piece // fx.Int32(peers)
+        dst = (fx.Int32(RANK + 1) + piece % fx.Int32(peers)) % fx.Int32(NUM_RANKS)
         heap = rocdl.readfirstlane(T.i64, ld(i64_heaps, dst, dtype=fx.T.i64))
-        piece_off = fx.Int64(mb) * fx.Int64(piece_bytes)
-        src_res = create_buffer_resource_from_addr(_addr(arg_a) + piece_off, num_records_bytes=piece_bytes)
-        dst_res = create_buffer_resource_from_addr(
-            heap + i64_bank_off + fx.Int64(RANK * M * K * EB) + piece_off, num_records_bytes=piece_bytes
-        )
-        for s in range(fx.Int32(steps)):
-            word = s * fx.Int32(step_words) + lane_word
-            vals = [
-                buffer_load(
-                    src_res, word, vec_width=4, dtype=fx.T.i32, soffset_bytes=b * threads * _VEC_BYTES
-                )
-                for b in range_constexpr(PUSH_BATCH)
-            ]
-            for b in range_constexpr(PUSH_BATCH):
-                buffer_store(
-                    vals[b],
-                    dst_res,
-                    word,
-                    soffset_bytes=b * threads * _VEC_BYTES,
-                    cache_modifier=CPOL_SYSTEM_STREAM,
-                )
-        wait_mem_all()
+        row0 = fx.Int64(mb * fx.Int32(tile_m) + part * fx.Int32(part_rows))
+        src_addr = _addr(arg_a) + row0 * fx.Int64(row_bytes)
+        dst_addr = heap + i64_bank_off + (fx.Int64(RANK * M) + row0) * fx.Int64(row_bytes)
+        op = wave
+        while op < fx.Int32(part_rows // OP_ROWS):
+            off = fx.Int64(op) * fx.Int64(op_bytes)
+            tdm_move_bytes(False, buf, src_addr + off, op_bytes)
+            tdm_ops.tensor_wait(0)
+            tdm_move_bytes(True, buf, dst_addr + off, op_bytes, CPOL_SYSTEM_STREAM)
+            tdm_ops.tensor_wait(0)
+            op = op + fx.Int32(waves)
         fx.gpu.barrier()
         if tid == fx.Int32(0):
-            # no release: the bank stores are system scope and retired above
+            # every wave's stores are done (tensor_wait) and system scope
             st(
                 heap + fx.Int64(AG_FLAG_REGION * FLAG_REGION_BYTES),
-                fx.Int32(RANK * mb_local) + mb,
+                (fx.Int32(RANK * mb_local) + mb) * fx.Int32(SPLIT) + part,
                 i64_epoch,
                 scope="sys",
             )
         u = u + fx.Int32(NUM_PUSH)
+
+
+def _push_op_rows(part_rows: int, row_bytes: int, lds_per_wave: int) -> int:
+    """Rows a wave moves per TDM op: the largest power of two dividing ``part_rows`` that fits its LDS."""
+    if row_bytes > lds_per_wave:
+        raise ValueError(f"a {row_bytes} B row does not fit a wave's {lds_per_wave} B of LDS")
+    rows = 1
+    while part_rows % (2 * rows) == 0 and 2 * rows * row_bytes <= lds_per_wave:
+        rows *= 2
+    return rows
 
 
 @flyc.jit
@@ -336,6 +343,7 @@ def _launch_ag_gemm_cu(
     NUM_RANKS: Constexpr[int],
     RANK: Constexpr[int],
     NUM_PUSH: Constexpr[int],
+    SPLIT: Constexpr[int],
     GEMM: Constexpr[int],
     tile_m: Constexpr[int],
     tile_n: Constexpr[int],
@@ -348,9 +356,7 @@ def _launch_ag_gemm_cu(
 ):
     block = m_warp * n_warp * WAVE
     arena_bytes = _check_arena(tile_m, tile_n, tile_k)
-    piece_bytes = tile_m * K * EB
-    if piece_bytes % (block * PUSH_BATCH * _VEC_BYTES):
-        raise ValueError(f"a {piece_bytes} B piece is not a whole number of {block}-thread push steps")
+    op_rows = _push_op_rows(tile_m // SPLIT, K * EB, arena_bytes // (block // WAVE))
     tiles = NUM_RANKS * (M // tile_m) * ((N + tile_n - 1) // tile_n) if GEMM else 0
 
     @flyc.kernel(name="ag_gemm_cu_gfx1250", known_block_size=[block, 1, 1])
@@ -366,11 +372,15 @@ def _launch_ag_gemm_cu(
     ):
         tid = fx.Int32(fx.thread_idx.x)
         bid = fx.Int32(fx.block_idx.x)
+        # the GEMM tile's arena, the pushing workgroups' TDM buffers before that
+        arena = fx.SharedAllocator(static=False)
+        arena.allocate(arena_bytes)
         if const_expr(NUM_PUSH > 0):
             if bid < fx.Int32(NUM_PUSH):
                 _push_rows(
                     tid,
                     bid,
+                    fx.Int32(_addr(arena.base_ptr)),
                     arg_a,
                     i64_heaps,
                     i64_bank_off,
@@ -380,14 +390,14 @@ def _launch_ag_gemm_cu(
                     NUM_RANKS,
                     RANK,
                     NUM_PUSH,
+                    SPLIT,
+                    op_rows,
                     tile_m,
-                    block,
+                    block // WAVE,
                 )
         if const_expr(GEMM):
             # the pushing workgroups run a dead tile: the tile stays straight-line code (a dynamic
             # branch over its TDM pipeline is what faults intermittently, see dispatch_gemm_kernel)
-            arena = fx.SharedAllocator(static=False)
-            arena.allocate(arena_bytes)
             pid = bid - fx.Int32(NUM_PUSH)
             live = pid >= fx.Int32(0)
             _ag_tile(
@@ -406,6 +416,7 @@ def _launch_ag_gemm_cu(
                 NUM_RANKS,
                 RANK,
                 M // tile_m,
+                SPLIT,
                 tile_m,
                 tile_n,
                 tile_k,
@@ -550,6 +561,7 @@ def ag_gemm_cu(
     *,
     out: torch.Tensor | None = None,
     num_push: int = 32,
+    split: int = 1,
     tile_m: int = 256,
     tile_n: int = 256,
     tile_k: int = 0,
@@ -560,14 +572,15 @@ def ag_gemm_cu(
     lds_cosched: int = -1,
     parts: str = "all",
 ) -> torch.Tensor:
-    """``ag_gemm_sdma`` with the all-gather on ``num_push`` compute units of the GEMM's launch.
+    """``ag_gemm_sdma`` with the all-gather on ``num_push`` compute units of the GEMM's launch, each
+    ``tile_m``-row piece to a peer in ``split`` parts (``split`` divides ``tile_m``) on different workgroups.
 
     ``parts``: ``"gemm"`` launches the tiles alone with no waiting, ``"comm"`` the pushing workgroups
     alone; either leaves ``out`` wrong."""
     assert parts in ("all", "gemm", "comm")
     M, N, K, tile_k, out = _check_args(a, b, out, group, tile_m, tile_k)
     R, rank = group.size(), group.rank()
-    assert R * (M // tile_m) <= 1 << 15
+    assert tile_m % split == 0 and R * (M // tile_m) * split <= 1 << 15
 
     ws = get_collective_gemm_workspace(group, ag_gemm_sdma_bank_bytes(M, K, R), name="gfx1250_cu")
     state = _CU_EPOCHS.get(group.group_name)
@@ -585,6 +598,7 @@ def ag_gemm_cu(
         R,
         rank,
         num_push if parts != "gemm" else 0,
+        split,
         int(parts != "comm"),
         tile_m,
         tile_n,

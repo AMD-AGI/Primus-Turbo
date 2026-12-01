@@ -109,10 +109,13 @@ def run_suite(quick):
     check("sdma", M=512, N=768, K=576, chunks=2)
     check("sdma", M=2048, N=512, K=2048, chunks=8)
     check("sdma", M=1024, N=2048, K=1024, chunks=1)
-    # more pushing workgroups than pieces, one, and a count that does not divide the pieces
+    # more pushing workgroups than pieces, one, and a count that does not divide the pieces; pieces in
+    # parts (K=576: 1152 B rows, k-tiles of 64, so a smaller arena to push through)
     check("cu", M=1024, N=1000, K=1024)
     check("cu", M=512, N=768, K=576, num_push=1)
     check("cu", M=2048, N=512, K=2048, num_push=5)
+    check("cu", M=1024, N=1000, K=1024, split=4, num_push=48)
+    check("cu", M=512, N=768, K=576, split=4, num_push=5)
     if not quick:
         for op in ("sdma", "cu"):
             # the workspace regrows between shapes; a large call; banks poisoned before every call
@@ -120,6 +123,7 @@ def run_suite(quick):
             check(op, M=1024, N=1536, K=2048, poison=True, repeats=4)
         check("sdma", M=2048, N=3072, K=1024, chunks=8, poison=True, repeats=4)
         check("cu", M=2048, N=3072, K=1024, num_push=7, poison=True, repeats=4)
+        check("cu", M=2048, N=3072, K=1024, split=8, num_push=100, poison=True, repeats=4)
         for op in ("sdma", "cu"):
             check_back_to_back(group, failures, op)
 
@@ -143,8 +147,11 @@ def main():
     dist.init_process_group("nccl", timeout=timedelta(minutes=5))
     ok = run_suite(args.quick)
     dist.barrier()
-    dist.destroy_process_group()
-    sys.exit(0 if ok else 1)
+    torch.cuda.synchronize()
+    sys.stdout.flush()
+    # destroy_process_group can segfault in this image's RCCL (it does with RCCL alone, 2 in 6 runs);
+    # skip the teardown so the exit code is the suite's
+    os._exit(0 if ok else 1)
 
 
 @pytest.mark.multigpu
