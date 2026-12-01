@@ -195,13 +195,14 @@ def ag_gemm_sdma(
     m_warp: int = 4,
     n_warp: int = 2,
     group_m: int = 16,
-    issue_first: int = 0,
-    lds_cosched: int = 0,
+    issue_first: int = 1,
+    lds_cosched: int = -1,
     parts: str = "all",
 ) -> torch.Tensor:
     """``all_gather(a) @ b.T`` over ``group``: ``a`` ``[M, K]`` per rank, ``b`` ``[N, K]``, the result
     ``[R * M, N]`` in rank-major row order. ``chunks`` pieces per peer push; ``M`` must be a
-    multiple of ``chunks * tile_m``. ``tile_k`` 0 is 128 when it divides K, else 64.
+    multiple of ``chunks * tile_m``. ``tile_k`` 0 is 128 when it divides K, else 64. ``issue_first`` and
+    ``lds_cosched`` are ``nt_gemm_tile``'s (``lds_cosched`` -1: wherever the tile allows it).
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the launch alone with no tile waiting
     (peer rows are whatever the bank holds), ``"comm"`` only the pushes; either leaves ``out`` wrong."""
