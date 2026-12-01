@@ -1,11 +1,11 @@
 [
  {
   "step": "prof_ce_agar",
-  "label": "AG 256MB x0.5",
+  "label": "AllGather 256MB x0.5 (M=2688)",
   "gemm_wg": [
    256
   ],
-  "gemm_alone": 161.5225,
+  "gemm_alone": 160.62099999999998,
   "gemm_ov": 165.10700000000003,
   "gemm_ov_max": 283.786,
   "slow_share": 0.275,
@@ -46,69 +46,25 @@
     "in_gemm": 6.1131
    }
   ],
-  "timelines": {
-   "fastest": {
-    "rank": 3,
-    "gemm_us": 158.0,
-    "ops": [
-     {
-      "t0": 11.3,
-      "t1": 169.3,
-      "queue": "3",
-      "wg": 256,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 11.5,
-      "t1": 177.0,
-      "queue": "2",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 183.8,
-      "t1": 204.6,
-      "queue": "2",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 184.8,
-      "t1": 322.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 184.8,
-      "t1": 322.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 184.8,
-      "t1": 322.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 414.2,
-      "t1": 422.4,
-      "queue": "2",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     }
-    ]
+  "modes": {
+   "normal": {
+    "n": 29,
+    "gemm": 1.0112459095148818,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.24,
+    "first_end": 1.0559862241507856,
+    "tail": -0.04774130352725378
    },
+   "slow": {
+    "n": 11,
+    "gemm": 1.645164110619029,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 1.007,
+    "first_end": 1.0468167010296434,
+    "tail": 0.6508589628806998
+   }
+  },
+  "timelines": {
    "median": {
     "rank": 2,
     "gemm_us": 165.2,
@@ -171,62 +127,124 @@
      }
     ]
    },
-   "slowest": {
-    "rank": 3,
-    "gemm_us": 283.8,
+   "normal": {
+    "rank": 0,
+    "gemm_us": 162.8,
     "ops": [
      {
-      "t0": 14.7,
-      "t1": 298.5,
-      "queue": "3",
+      "t0": 10.8,
+      "t1": 173.7,
+      "queue": "1",
       "wg": 256,
       "name": "gemm",
       "kind": "k"
      },
      {
-      "t0": 15.7,
-      "t1": 189.8,
-      "queue": "1",
+      "t0": 11.1,
+      "t1": 184.9,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 196.6,
-      "t1": 221.6,
-      "queue": "1",
+      "t0": 191.8,
+      "t1": 216.9,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 197.2,
-      "t1": 334.7,
+      "t0": 193.5,
+      "t1": 331.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 197.2,
-      "t1": 334.7,
+      "t0": 193.5,
+      "t1": 331.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 197.2,
-      "t1": 334.7,
+      "t0": 193.5,
+      "t1": 331.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 408.0,
-      "t1": 412.8,
-      "queue": "1",
+      "t0": 352.3,
+      "t1": 364.6,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 1,
+    "gemm_us": 269.6,
+    "ops": [
+     {
+      "t0": 10.7,
+      "t1": 280.3,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 12.1,
+      "t1": 194.0,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 201.2,
+      "t1": 222.6,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 202.0,
+      "t1": 337.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 202.0,
+      "t1": 337.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 202.0,
+      "t1": 337.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 381.8,
+      "t1": 414.5,
+      "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
@@ -237,11 +255,11 @@
  },
  {
   "step": "prof_ce_agar",
-  "label": "AG 256MB x1",
+  "label": "AllGather 256MB x1 (M=5888)",
   "gemm_wg": [
    736
   ],
-  "gemm_alone": 322.4135,
+  "gemm_alone": 322.09299999999996,
   "gemm_ov": 366.72950000000003,
   "gemm_ov_max": 378.487,
   "slow_share": 0.0,
@@ -282,69 +300,17 @@
     "in_gemm": 127.4742
    }
   ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.1336626347663499,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 1.4475,
+    "first_end": 0.37191377719532115,
+    "tail": 0.7715632666128036
+   }
+  },
   "timelines": {
-   "fastest": {
-    "rank": 3,
-    "gemm_us": 356.5,
-    "ops": [
-     {
-      "t0": 10.1,
-      "t1": 366.6,
-      "queue": "1",
-      "wg": 736,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 11.8,
-      "t1": 124.7,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 136.1,
-      "t1": 279.6,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 136.4,
-      "t1": 306.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 136.4,
-      "t1": 306.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 136.4,
-      "t1": 306.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 379.1,
-      "t1": 384.1,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     }
-    ]
-   },
    "median": {
     "rank": 1,
     "gemm_us": 366.8,
@@ -407,62 +373,62 @@
      }
     ]
    },
-   "slowest": {
-    "rank": 2,
-    "gemm_us": 378.5,
+   "normal": {
+    "rank": 1,
+    "gemm_us": 366.8,
     "ops": [
      {
-      "t0": 10.7,
-      "t1": 389.2,
-      "queue": "2",
+      "t0": 10.8,
+      "t1": 377.5,
+      "queue": "3",
       "wg": 736,
       "name": "gemm",
       "kind": "k"
      },
      {
-      "t0": 12.1,
-      "t1": 130.2,
-      "queue": "3",
+      "t0": 12.3,
+      "t1": 126.5,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 141.8,
-      "t1": 294.8,
-      "queue": "3",
+      "t0": 137.8,
+      "t1": 288.7,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 142.5,
-      "t1": 316.0,
+      "t0": 138.8,
+      "t1": 311.8,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 142.5,
-      "t1": 316.0,
+      "t0": 138.8,
+      "t1": 311.8,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 142.5,
-      "t1": 316.0,
+      "t0": 138.8,
+      "t1": 311.8,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 359.1,
-      "t1": 365.3,
-      "queue": "3",
+      "t0": 357.8,
+      "t1": 369.2,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
@@ -473,11 +439,11 @@
  },
  {
   "step": "prof_ce_agar",
-  "label": "AG 256MB x2",
+  "label": "AllGather 256MB x2 (M=11776)",
   "gemm_wg": [
    1472
   ],
-  "gemm_alone": 651.14625,
+  "gemm_alone": 651.0060000000001,
   "gemm_ov": 677.9565,
   "gemm_ov_max": 709.984,
   "slow_share": 0.0,
@@ -518,69 +484,17 @@
     "in_gemm": 142.6338
    }
   ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.0433774043416157,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.2835,
+    "first_end": 0.1870212615125198,
+    "tail": 0.8577708453671542
+   }
+  },
   "timelines": {
-   "fastest": {
-    "rank": 3,
-    "gemm_us": 652.2,
-    "ops": [
-     {
-      "t0": 15.3,
-      "t1": 667.5,
-      "queue": "3",
-      "wg": 1472,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 16.7,
-      "t1": 131.6,
-      "queue": "1",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 144.1,
-      "t1": 281.1,
-      "queue": "1",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 144.5,
-      "t1": 312.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 144.5,
-      "t1": 312.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 144.5,
-      "t1": 312.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 404.9,
-      "t1": 466.6,
-      "queue": "1",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     }
-    ]
-   },
    "median": {
     "rank": 1,
     "gemm_us": 678.4,
@@ -643,61 +557,61 @@
      }
     ]
    },
-   "slowest": {
-    "rank": 2,
-    "gemm_us": 710.0,
+   "normal": {
+    "rank": 1,
+    "gemm_us": 678.4,
     "ops": [
      {
-      "t0": 12.6,
-      "t1": 125.7,
+      "t0": 12.8,
+      "t1": 136.0,
       "queue": "1",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 12.7,
-      "t1": 722.7,
-      "queue": "3",
+      "t0": 13.2,
+      "t1": 691.6,
+      "queue": "2",
       "wg": 1472,
       "name": "gemm",
       "kind": "k"
      },
      {
-      "t0": 135.5,
-      "t1": 295.1,
+      "t0": 147.2,
+      "t1": 288.9,
       "queue": "1",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 137.6,
-      "t1": 316.8,
+      "t0": 147.3,
+      "t1": 322.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 137.6,
-      "t1": 316.8,
+      "t0": 147.3,
+      "t1": 322.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 137.6,
-      "t1": 316.8,
+      "t0": 147.3,
+      "t1": 322.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 397.9,
-      "t1": 474.4,
+      "t0": 371.7,
+      "t1": 469.9,
       "queue": "1",
       "wg": 1,
       "name": "batchMemOp",
@@ -709,7 +623,7 @@
  },
  {
   "step": "prof_ce_agar",
-  "label": "AR 256MB x0.5",
+  "label": "AllReduce 256MB x0.5 (M=3456)",
   "gemm_wg": [
    256
   ],
@@ -764,837 +678,17 @@
     "in_gemm": 0.080125
    }
   ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.008044087540247,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 7.151,
+    "first_end": 1.0533832527133813,
+    "tail": -0.04478596195531134
+   }
+  },
   "timelines": {
-   "fastest": {
-    "rank": 3,
-    "gemm_us": 184.4,
-    "ops": [
-     {
-      "t0": 11.3,
-      "t1": 195.7,
-      "queue": "4",
-      "wg": 256,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 18.5,
-      "t1": 214.8,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 191.8,
-      "t1": 1535.1,
-      "queue": "1",
-      "wg": 46,
-      "name": "ncclCeLocalReduceKernelVec<hip_bfloat16, 0, 4>",
-      "kind": "k"
-     },
-     {
-      "t0": 221.9,
-      "t1": 224.9,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 223.0,
-      "t1": 240.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 223.0,
-      "t1": 240.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 223.0,
-      "t1": 240.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 307.4,
-      "t1": 312.2,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 319.2,
-      "t1": 336.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 319.2,
-      "t1": 336.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 319.2,
-      "t1": 336.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 319.8,
-      "t1": 322.8,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 384.2,
-      "t1": 389.8,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 392.3,
-      "t1": 403.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 410.9,
-      "t1": 429.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 410.9,
-      "t1": 429.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 410.9,
-      "t1": 429.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 411.4,
-      "t1": 414.5,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 460.2,
-      "t1": 465.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 467.7,
-      "t1": 479.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 486.2,
-      "t1": 504.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 486.2,
-      "t1": 504.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 486.2,
-      "t1": 504.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 486.6,
-      "t1": 489.7,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 535.7,
-      "t1": 540.4,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 542.9,
-      "t1": 554.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 561.4,
-      "t1": 579.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 561.4,
-      "t1": 579.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 561.4,
-      "t1": 579.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 562.3,
-      "t1": 565.4,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 611.3,
-      "t1": 616.1,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 619.0,
-      "t1": 630.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 637.3,
-      "t1": 654.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 637.3,
-      "t1": 654.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 637.3,
-      "t1": 654.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 637.8,
-      "t1": 640.9,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 687.0,
-      "t1": 691.7,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 694.2,
-      "t1": 705.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 712.3,
-      "t1": 729.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 712.3,
-      "t1": 729.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 712.3,
-      "t1": 729.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 712.8,
-      "t1": 716.0,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 762.5,
-      "t1": 767.2,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 769.8,
-      "t1": 781.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 788.0,
-      "t1": 804.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 788.0,
-      "t1": 804.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 788.0,
-      "t1": 804.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 789.1,
-      "t1": 792.0,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 839.8,
-      "t1": 844.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 847.0,
-      "t1": 858.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 864.8,
-      "t1": 882.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 864.8,
-      "t1": 882.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 864.8,
-      "t1": 882.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 865.7,
-      "t1": 869.1,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 917.0,
-      "t1": 921.7,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 924.6,
-      "t1": 936.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 942.8,
-      "t1": 959.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 942.8,
-      "t1": 959.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 942.8,
-      "t1": 959.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 943.6,
-      "t1": 947.0,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 993.1,
-      "t1": 997.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1000.4,
-      "t1": 1012.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1019.0,
-      "t1": 1035.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1019.0,
-      "t1": 1035.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1019.0,
-      "t1": 1035.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1019.5,
-      "t1": 1022.6,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1068.7,
-      "t1": 1073.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1076.5,
-      "t1": 1087.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1095.0,
-      "t1": 1112.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1095.0,
-      "t1": 1112.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1095.0,
-      "t1": 1112.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1095.4,
-      "t1": 1098.9,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1145.2,
-      "t1": 1150.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1152.7,
-      "t1": 1165.1,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1171.6,
-      "t1": 1189.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1171.6,
-      "t1": 1189.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1171.6,
-      "t1": 1189.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1172.2,
-      "t1": 1175.5,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1222.0,
-      "t1": 1227.2,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1230.0,
-      "t1": 1241.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1248.5,
-      "t1": 1267.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1248.5,
-      "t1": 1267.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1248.5,
-      "t1": 1267.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1249.1,
-      "t1": 1252.4,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1344.3,
-      "t1": 1348.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1351.1,
-      "t1": 1362.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1369.6,
-      "t1": 1386.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1369.6,
-      "t1": 1386.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1369.6,
-      "t1": 1386.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1370.5,
-      "t1": 1373.5,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1419.5,
-      "t1": 1424.2,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1426.9,
-      "t1": 1438.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1445.6,
-      "t1": 1462.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1445.6,
-      "t1": 1462.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1445.6,
-      "t1": 1462.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1445.9,
-      "t1": 1449.1,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1494.8,
-      "t1": 1499.8,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1502.4,
-      "t1": 1514.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1516.2,
-      "t1": 1549.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1555.8,
-      "t1": 1691.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1555.8,
-      "t1": 1691.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1555.8,
-      "t1": 1691.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1793.0,
-      "t1": 1797.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     }
-    ]
-   },
    "median": {
     "rank": 0,
     "gemm_us": 195.9,
@@ -2425,13 +1519,13 @@
      }
     ]
    },
-   "slowest": {
+   "normal": {
     "rank": 0,
-    "gemm_us": 207.7,
+    "gemm_us": 195.9,
     "ops": [
      {
-      "t0": 11.9,
-      "t1": 219.6,
+      "t0": 12.1,
+      "t1": 207.9,
       "queue": "3",
       "wg": 256,
       "name": "gemm",
@@ -2439,816 +1533,816 @@
      },
      {
       "t0": 18.9,
-      "t1": 207.5,
-      "queue": "1",
+      "t1": 216.2,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 204.1,
-      "t1": 1582.2,
+      "t0": 195.2,
+      "t1": 1527.6,
       "queue": "2",
       "wg": 46,
       "name": "ncclCeLocalReduceKernelVec<hip_bfloat16, 0, 4>",
       "kind": "k"
      },
      {
-      "t0": 215.2,
-      "t1": 218.4,
-      "queue": "1",
+      "t0": 223.8,
+      "t1": 226.8,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 215.8,
-      "t1": 232.9,
+      "t0": 224.1,
+      "t1": 241.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 215.8,
-      "t1": 232.9,
+      "t0": 224.1,
+      "t1": 241.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 215.8,
-      "t1": 232.9,
+      "t0": 224.1,
+      "t1": 241.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 290.3,
-      "t1": 295.2,
-      "queue": "1",
+      "t0": 252.1,
+      "t1": 256.9,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 302.2,
-      "t1": 318.6,
+      "t0": 264.5,
+      "t1": 281.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 302.2,
-      "t1": 318.6,
+      "t0": 264.5,
+      "t1": 281.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 302.2,
-      "t1": 318.6,
+      "t0": 264.5,
+      "t1": 281.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 302.8,
-      "t1": 305.7,
-      "queue": "1",
+      "t0": 265.4,
+      "t1": 268.4,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 363.5,
-      "t1": 368.4,
-      "queue": "1",
+      "t0": 316.7,
+      "t1": 321.8,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 370.6,
-      "t1": 396.6,
-      "queue": "1",
+      "t0": 324.4,
+      "t1": 382.6,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 403.7,
-      "t1": 420.5,
+      "t0": 389.7,
+      "t1": 406.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 403.7,
-      "t1": 420.5,
+      "t0": 389.7,
+      "t1": 406.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 403.7,
-      "t1": 420.5,
+      "t0": 389.7,
+      "t1": 406.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 404.3,
-      "t1": 407.3,
-      "queue": "1",
+      "t0": 390.2,
+      "t1": 393.0,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 435.9,
-      "t1": 441.1,
-      "queue": "1",
+      "t0": 482.1,
+      "t1": 487.5,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 443.5,
-      "t1": 467.9,
-      "queue": "1",
+      "t0": 489.9,
+      "t1": 501.9,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 475.1,
-      "t1": 491.9,
+      "t0": 508.5,
+      "t1": 525.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 475.1,
-      "t1": 491.9,
+      "t0": 508.5,
+      "t1": 525.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 475.1,
-      "t1": 491.9,
+      "t0": 508.5,
+      "t1": 525.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 475.8,
-      "t1": 478.9,
-      "queue": "1",
+      "t0": 509.7,
+      "t1": 512.5,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 508.2,
-      "t1": 513.2,
-      "queue": "1",
+      "t0": 554.3,
+      "t1": 559.6,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 516.1,
-      "t1": 542.6,
-      "queue": "1",
+      "t0": 562.1,
+      "t1": 573.4,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 550.1,
-      "t1": 566.7,
+      "t0": 580.3,
+      "t1": 599.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 550.1,
-      "t1": 566.7,
+      "t0": 580.3,
+      "t1": 599.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 550.1,
-      "t1": 566.7,
+      "t0": 580.3,
+      "t1": 599.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
-     },
-     {
-      "t0": 550.5,
-      "t1": 553.4,
-      "queue": "1",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
      },
      {
       "t0": 581.6,
-      "t1": 586.6,
-      "queue": "1",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 589.2,
-      "t1": 619.0,
-      "queue": "1",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 626.2,
-      "t1": 642.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 626.2,
-      "t1": 642.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 626.2,
-      "t1": 642.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 626.8,
-      "t1": 629.7,
-      "queue": "1",
+      "t1": 584.7,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 654.2,
-      "t1": 659.2,
-      "queue": "1",
+      "t0": 627.2,
+      "t1": 632.1,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 661.8,
-      "t1": 697.7,
-      "queue": "1",
+      "t0": 634.7,
+      "t1": 646.0,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 705.0,
-      "t1": 724.1,
+      "t0": 653.9,
+      "t1": 670.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 705.0,
-      "t1": 724.1,
+      "t0": 653.9,
+      "t1": 670.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 705.0,
-      "t1": 724.1,
+      "t0": 653.9,
+      "t1": 670.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 705.5,
-      "t1": 708.4,
-      "queue": "1",
+      "t0": 654.4,
+      "t1": 657.9,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 818.4,
-      "t1": 823.9,
-      "queue": "1",
+      "t0": 700.1,
+      "t1": 705.2,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 826.0,
-      "t1": 837.5,
-      "queue": "1",
+      "t0": 707.7,
+      "t1": 718.8,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 844.9,
-      "t1": 861.9,
+      "t0": 726.4,
+      "t1": 743.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 844.9,
-      "t1": 861.9,
+      "t0": 726.4,
+      "t1": 743.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 844.9,
-      "t1": 861.9,
+      "t0": 726.4,
+      "t1": 743.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 845.2,
-      "t1": 848.4,
-      "queue": "1",
+      "t0": 726.7,
+      "t1": 729.7,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 891.5,
-      "t1": 896.6,
-      "queue": "1",
+      "t0": 772.6,
+      "t1": 777.4,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 899.0,
-      "t1": 910.9,
-      "queue": "1",
+      "t0": 779.6,
+      "t1": 790.7,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 918.0,
-      "t1": 934.6,
+      "t0": 797.4,
+      "t1": 814.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 918.0,
-      "t1": 934.6,
+      "t0": 797.4,
+      "t1": 814.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 918.0,
-      "t1": 934.6,
+      "t0": 797.4,
+      "t1": 814.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 918.1,
-      "t1": 921.3,
-      "queue": "1",
+      "t0": 798.3,
+      "t1": 801.4,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 964.8,
-      "t1": 970.4,
-      "queue": "1",
+      "t0": 845.5,
+      "t1": 850.5,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 972.5,
-      "t1": 984.4,
-      "queue": "1",
+      "t0": 852.8,
+      "t1": 864.2,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 991.6,
-      "t1": 1008.2,
+      "t0": 872.0,
+      "t1": 889.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 991.6,
-      "t1": 1008.2,
+      "t0": 872.0,
+      "t1": 889.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 991.6,
-      "t1": 1008.2,
+      "t0": 872.0,
+      "t1": 889.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 991.8,
-      "t1": 994.6,
-      "queue": "1",
+      "t0": 872.3,
+      "t1": 875.5,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1037.3,
-      "t1": 1042.3,
-      "queue": "1",
+      "t0": 918.9,
+      "t1": 923.8,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1044.7,
-      "t1": 1056.4,
-      "queue": "1",
+      "t0": 926.1,
+      "t1": 937.3,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1063.4,
-      "t1": 1080.3,
+      "t0": 944.8,
+      "t1": 964.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1063.4,
-      "t1": 1080.3,
+      "t0": 944.8,
+      "t1": 964.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1063.4,
-      "t1": 1080.3,
+      "t0": 944.8,
+      "t1": 964.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1064.0,
-      "t1": 1067.5,
-      "queue": "1",
+      "t0": 945.1,
+      "t1": 948.3,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1109.9,
-      "t1": 1115.0,
-      "queue": "1",
+      "t0": 991.3,
+      "t1": 996.2,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1117.6,
-      "t1": 1129.1,
-      "queue": "1",
+      "t0": 998.7,
+      "t1": 1009.9,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1136.3,
-      "t1": 1152.9,
+      "t0": 1017.8,
+      "t1": 1035.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1136.3,
-      "t1": 1152.9,
+      "t0": 1017.8,
+      "t1": 1035.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1136.3,
-      "t1": 1152.9,
+      "t0": 1017.8,
+      "t1": 1035.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1136.7,
-      "t1": 1139.9,
-      "queue": "1",
+      "t0": 1018.4,
+      "t1": 1021.2,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1182.7,
-      "t1": 1187.7,
-      "queue": "1",
+      "t0": 1063.6,
+      "t1": 1068.5,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1190.3,
-      "t1": 1204.5,
-      "queue": "1",
+      "t0": 1071.0,
+      "t1": 1082.2,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1211.7,
-      "t1": 1228.5,
+      "t0": 1089.6,
+      "t1": 1107.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1211.7,
-      "t1": 1228.5,
+      "t0": 1089.6,
+      "t1": 1107.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1211.7,
-      "t1": 1228.5,
+      "t0": 1089.6,
+      "t1": 1107.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1211.8,
-      "t1": 1215.2,
-      "queue": "1",
+      "t0": 1089.9,
+      "t1": 1092.8,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1311.8,
-      "t1": 1316.8,
-      "queue": "1",
+      "t0": 1137.2,
+      "t1": 1142.1,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1319.2,
-      "t1": 1330.7,
-      "queue": "1",
+      "t0": 1144.5,
+      "t1": 1155.8,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1337.9,
-      "t1": 1354.9,
+      "t0": 1162.3,
+      "t1": 1179.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1337.9,
-      "t1": 1354.9,
+      "t0": 1162.3,
+      "t1": 1179.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1337.9,
-      "t1": 1354.9,
+      "t0": 1162.3,
+      "t1": 1179.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1338.6,
-      "t1": 1342.2,
-      "queue": "1",
+      "t0": 1162.9,
+      "t1": 1165.8,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1384.7,
-      "t1": 1389.9,
-      "queue": "1",
+      "t0": 1209.6,
+      "t1": 1214.4,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1392.3,
-      "t1": 1403.9,
-      "queue": "1",
+      "t0": 1216.9,
+      "t1": 1228.3,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1410.9,
-      "t1": 1427.8,
+      "t0": 1235.8,
+      "t1": 1253.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1410.9,
-      "t1": 1427.8,
+      "t0": 1235.8,
+      "t1": 1253.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1410.9,
-      "t1": 1427.8,
+      "t0": 1235.8,
+      "t1": 1253.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1411.7,
-      "t1": 1414.8,
-      "queue": "1",
+      "t0": 1236.1,
+      "t1": 1239.2,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1456.4,
-      "t1": 1461.5,
-      "queue": "1",
+      "t0": 1282.6,
+      "t1": 1287.5,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1464.5,
-      "t1": 1475.8,
-      "queue": "1",
+      "t0": 1290.2,
+      "t1": 1301.5,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1483.8,
-      "t1": 1500.7,
+      "t0": 1309.2,
+      "t1": 1326.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1483.8,
-      "t1": 1500.7,
+      "t0": 1309.2,
+      "t1": 1326.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1483.8,
-      "t1": 1500.7,
+      "t0": 1309.2,
+      "t1": 1326.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1484.1,
-      "t1": 1487.0,
-      "queue": "1",
+      "t0": 1309.5,
+      "t1": 1312.6,
+      "queue": "4",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1529.1,
-      "t1": 1534.0,
-      "queue": "1",
+      "t0": 1407.9,
+      "t1": 1413.0,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1536.5,
-      "t1": 1548.1,
-      "queue": "1",
+      "t0": 1415.7,
+      "t1": 1427.6,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1550.4,
-      "t1": 1613.8,
-      "queue": "1",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1620.3,
-      "t1": 1756.6,
+      "t0": 1435.3,
+      "t1": 1452.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1620.3,
-      "t1": 1756.6,
+      "t0": 1435.3,
+      "t1": 1452.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1620.3,
-      "t1": 1756.6,
+      "t0": 1435.3,
+      "t1": 1452.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1823.7,
-      "t1": 1842.1,
-      "queue": "1",
+      "t0": 1435.3,
+      "t1": 1438.0,
+      "queue": "4",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 1480.6,
+      "t1": 1485.5,
+      "queue": "4",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1488.1,
+      "t1": 1499.5,
+      "queue": "4",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1502.0,
+      "t1": 1538.2,
+      "queue": "4",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1544.5,
+      "t1": 1680.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1544.5,
+      "t1": 1680.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1544.5,
+      "t1": 1680.8,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1774.6,
+      "t1": 1784.2,
+      "queue": "4",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
@@ -3259,11 +2353,11 @@
  },
  {
   "step": "prof_ce_agar",
-  "label": "AR 256MB x1",
+  "label": "AllReduce 256MB x1 (M=5632)",
   "gemm_wg": [
    256
   ],
-  "gemm_alone": 308.11175000000003,
+  "gemm_alone": 307.721,
   "gemm_ov": 307.50149999999996,
   "gemm_ov_max": 325.768,
   "slow_share": 0.0,
@@ -3314,837 +2408,17 @@
     "in_gemm": 0.0621
    }
   ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 0.9977223977499516,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 7.311,
+    "first_end": 1.0528058975157397,
+    "tail": -0.05008997116173807
+   }
+  },
   "timelines": {
-   "fastest": {
-    "rank": 3,
-    "gemm_us": 296.5,
-    "ops": [
-     {
-      "t0": 11.5,
-      "t1": 308.0,
-      "queue": "2",
-      "wg": 256,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 19.2,
-      "t1": 342.2,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 304.0,
-      "t1": 1773.3,
-      "queue": "4",
-      "wg": 46,
-      "name": "ncclCeLocalReduceKernelVec<hip_bfloat16, 0, 4>",
-      "kind": "k"
-     },
-     {
-      "t0": 349.4,
-      "t1": 352.4,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 350.8,
-      "t1": 369.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 350.8,
-      "t1": 369.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 350.8,
-      "t1": 369.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 413.0,
-      "t1": 417.7,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 425.3,
-      "t1": 442.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 425.3,
-      "t1": 442.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 425.3,
-      "t1": 442.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 426.1,
-      "t1": 428.8,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 489.7,
-      "t1": 494.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 497.2,
-      "t1": 608.8,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 616.0,
-      "t1": 633.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 616.0,
-      "t1": 633.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 616.0,
-      "t1": 633.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 616.5,
-      "t1": 619.4,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 656.8,
-      "t1": 661.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 664.3,
-      "t1": 681.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 688.8,
-      "t1": 706.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 688.8,
-      "t1": 706.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 688.8,
-      "t1": 706.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 689.3,
-      "t1": 692.5,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 732.7,
-      "t1": 737.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 740.2,
-      "t1": 754.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 761.6,
-      "t1": 778.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 761.6,
-      "t1": 778.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 761.6,
-      "t1": 778.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 762.1,
-      "t1": 764.9,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 807.9,
-      "t1": 812.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 815.3,
-      "t1": 829.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 836.2,
-      "t1": 853.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 836.2,
-      "t1": 853.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 836.2,
-      "t1": 853.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 837.1,
-      "t1": 840.3,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 883.6,
-      "t1": 888.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 891.0,
-      "t1": 905.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 912.5,
-      "t1": 929.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 912.5,
-      "t1": 929.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 912.5,
-      "t1": 929.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 913.0,
-      "t1": 916.1,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 958.8,
-      "t1": 963.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 966.2,
-      "t1": 980.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 987.3,
-      "t1": 1004.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 987.3,
-      "t1": 1004.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 987.3,
-      "t1": 1004.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 988.0,
-      "t1": 990.9,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1033.8,
-      "t1": 1038.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1041.7,
-      "t1": 1056.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1063.5,
-      "t1": 1081.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1063.5,
-      "t1": 1081.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1063.5,
-      "t1": 1081.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1064.0,
-      "t1": 1067.2,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1109.9,
-      "t1": 1114.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1117.2,
-      "t1": 1128.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1135.8,
-      "t1": 1152.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1135.8,
-      "t1": 1152.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1135.8,
-      "t1": 1152.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1136.2,
-      "t1": 1139.7,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1185.5,
-      "t1": 1190.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1193.1,
-      "t1": 1204.4,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1211.5,
-      "t1": 1228.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1211.5,
-      "t1": 1228.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1211.5,
-      "t1": 1228.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1212.0,
-      "t1": 1215.3,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1261.2,
-      "t1": 1265.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1268.7,
-      "t1": 1280.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1287.4,
-      "t1": 1304.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1287.4,
-      "t1": 1304.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1287.4,
-      "t1": 1304.3,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1287.9,
-      "t1": 1291.1,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1338.0,
-      "t1": 1342.8,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1345.7,
-      "t1": 1356.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1364.2,
-      "t1": 1381.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1364.2,
-      "t1": 1381.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1364.2,
-      "t1": 1381.5,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1364.7,
-      "t1": 1368.3,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1415.0,
-      "t1": 1419.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1422.4,
-      "t1": 1483.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1490.4,
-      "t1": 1507.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1490.4,
-      "t1": 1507.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1490.4,
-      "t1": 1507.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1490.8,
-      "t1": 1494.2,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1581.8,
-      "t1": 1586.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1589.6,
-      "t1": 1601.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1608.8,
-      "t1": 1625.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1608.8,
-      "t1": 1625.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1608.8,
-      "t1": 1625.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1609.3,
-      "t1": 1612.8,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1656.9,
-      "t1": 1662.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1664.9,
-      "t1": 1676.4,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1682.9,
-      "t1": 1700.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1682.9,
-      "t1": 1700.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1682.9,
-      "t1": 1700.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1684.0,
-      "t1": 1686.9,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1732.2,
-      "t1": 1737.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1739.8,
-      "t1": 1751.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1754.4,
-      "t1": 1787.2,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1793.6,
-      "t1": 1929.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1793.6,
-      "t1": 1929.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1793.6,
-      "t1": 1929.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 2030.4,
-      "t1": 2034.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     }
-    ]
-   },
    "median": {
     "rank": 1,
     "gemm_us": 308.1,
@@ -4975,830 +3249,830 @@
      }
     ]
    },
-   "slowest": {
-    "rank": 2,
-    "gemm_us": 325.8,
+   "normal": {
+    "rank": 1,
+    "gemm_us": 308.1,
     "ops": [
      {
-      "t0": 15.9,
-      "t1": 341.7,
-      "queue": "2",
+      "t0": 12.9,
+      "t1": 321.0,
+      "queue": "1",
       "wg": 256,
       "name": "gemm",
       "kind": "k"
      },
      {
-      "t0": 22.9,
-      "t1": 334.0,
-      "queue": "3",
+      "t0": 19.9,
+      "t1": 345.5,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 329.4,
-      "t1": 1581.4,
-      "queue": "1",
+      "t0": 314.0,
+      "t1": 1809.2,
+      "queue": "3",
       "wg": 46,
       "name": "ncclCeLocalReduceKernelVec<hip_bfloat16, 0, 4>",
       "kind": "k"
      },
      {
-      "t0": 341.3,
-      "t1": 344.3,
-      "queue": "3",
+      "t0": 353.1,
+      "t1": 356.1,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 341.7,
-      "t1": 359.8,
+      "t0": 353.7,
+      "t1": 371.8,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 341.7,
-      "t1": 359.8,
+      "t0": 353.7,
+      "t1": 371.8,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 341.7,
-      "t1": 359.8,
+      "t0": 353.7,
+      "t1": 371.8,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 368.3,
-      "t1": 373.4,
-      "queue": "3",
+      "t0": 467.4,
+      "t1": 472.3,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 380.4,
-      "t1": 397.2,
+      "t0": 479.5,
+      "t1": 496.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 380.4,
-      "t1": 397.2,
+      "t0": 479.5,
+      "t1": 496.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 380.4,
-      "t1": 397.2,
+      "t0": 479.5,
+      "t1": 496.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 380.9,
-      "t1": 383.8,
-      "queue": "3",
+      "t0": 480.1,
+      "t1": 483.0,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 442.8,
-      "t1": 447.9,
-      "queue": "3",
+      "t0": 540.5,
+      "t1": 545.4,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 450.8,
-      "t1": 462.8,
-      "queue": "3",
+      "t0": 547.9,
+      "t1": 612.0,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 469.9,
-      "t1": 487.5,
+      "t0": 619.3,
+      "t1": 636.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 469.9,
-      "t1": 487.5,
+      "t0": 619.3,
+      "t1": 636.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 469.9,
-      "t1": 487.5,
+      "t0": 619.3,
+      "t1": 636.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 470.3,
-      "t1": 473.1,
-      "queue": "3",
+      "t0": 619.9,
+      "t1": 622.8,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 516.3,
-      "t1": 521.4,
-      "queue": "3",
+      "t0": 704.3,
+      "t1": 709.3,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 523.9,
-      "t1": 535.7,
-      "queue": "3",
+      "t0": 711.7,
+      "t1": 723.1,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 542.1,
-      "t1": 560.0,
+      "t0": 730.1,
+      "t1": 747.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 542.1,
-      "t1": 560.0,
+      "t0": 730.1,
+      "t1": 747.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 542.1,
-      "t1": 560.0,
+      "t0": 730.1,
+      "t1": 747.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 542.7,
-      "t1": 545.8,
-      "queue": "3",
+      "t0": 730.7,
+      "t1": 733.7,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 592.5,
-      "t1": 597.6,
-      "queue": "3",
+      "t0": 777.1,
+      "t1": 782.0,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 600.3,
-      "t1": 611.9,
-      "queue": "3",
+      "t0": 784.4,
+      "t1": 811.7,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 618.8,
-      "t1": 635.9,
+      "t0": 819.3,
+      "t1": 836.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 618.8,
-      "t1": 635.9,
+      "t0": 819.3,
+      "t1": 836.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 618.8,
-      "t1": 635.9,
+      "t0": 819.3,
+      "t1": 836.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 619.8,
-      "t1": 622.7,
-      "queue": "3",
+      "t0": 819.8,
+      "t1": 823.0,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 667.4,
-      "t1": 672.5,
-      "queue": "3",
+      "t0": 849.9,
+      "t1": 855.1,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 675.1,
-      "t1": 686.7,
-      "queue": "3",
+      "t0": 857.4,
+      "t1": 884.5,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 693.7,
-      "t1": 710.8,
+      "t0": 890.9,
+      "t1": 908.5,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 693.7,
-      "t1": 710.8,
+      "t0": 890.9,
+      "t1": 908.5,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 693.7,
-      "t1": 710.8,
+      "t0": 890.9,
+      "t1": 908.5,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 694.2,
-      "t1": 697.3,
-      "queue": "3",
+      "t0": 891.7,
+      "t1": 894.5,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 741.9,
-      "t1": 747.1,
-      "queue": "3",
+      "t0": 922.8,
+      "t1": 927.9,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 749.8,
-      "t1": 761.3,
-      "queue": "3",
+      "t0": 930.2,
+      "t1": 963.4,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 768.4,
-      "t1": 785.3,
+      "t0": 970.0,
+      "t1": 987.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 768.4,
-      "t1": 785.3,
+      "t0": 970.0,
+      "t1": 987.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 768.4,
-      "t1": 785.3,
+      "t0": 970.0,
+      "t1": 987.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 768.9,
-      "t1": 772.4,
-      "queue": "3",
+      "t0": 971.0,
+      "t1": 974.3,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 817.1,
-      "t1": 822.2,
-      "queue": "3",
+      "t0": 995.6,
+      "t1": 1000.7,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 824.8,
-      "t1": 836.5,
-      "queue": "3",
+      "t0": 1003.0,
+      "t1": 1036.0,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 843.5,
-      "t1": 860.1,
+      "t0": 1043.4,
+      "t1": 1060.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 843.5,
-      "t1": 860.1,
+      "t0": 1043.4,
+      "t1": 1060.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 843.5,
-      "t1": 860.1,
+      "t0": 1043.4,
+      "t1": 1060.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 843.9,
-      "t1": 847.0,
-      "queue": "3",
+      "t0": 1043.9,
+      "t1": 1047.0,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 891.3,
-      "t1": 896.4,
-      "queue": "3",
+      "t0": 1068.3,
+      "t1": 1073.3,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 899.3,
-      "t1": 910.8,
-      "queue": "3",
+      "t0": 1075.9,
+      "t1": 1111.9,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 917.8,
-      "t1": 934.5,
+      "t0": 1118.7,
+      "t1": 1135.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 917.8,
-      "t1": 934.5,
+      "t0": 1118.7,
+      "t1": 1135.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 917.8,
-      "t1": 934.5,
+      "t0": 1118.7,
+      "t1": 1135.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 918.4,
-      "t1": 921.6,
-      "queue": "3",
+      "t0": 1120.2,
+      "t1": 1123.0,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 967.4,
-      "t1": 972.6,
-      "queue": "3",
+      "t0": 1141.3,
+      "t1": 1146.4,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 975.1,
-      "t1": 986.6,
-      "queue": "3",
+      "t0": 1148.4,
+      "t1": 1187.5,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 993.4,
-      "t1": 1010.7,
+      "t0": 1194.3,
+      "t1": 1211.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 993.4,
-      "t1": 1010.7,
+      "t0": 1194.3,
+      "t1": 1211.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 993.4,
-      "t1": 1010.7,
+      "t0": 1194.3,
+      "t1": 1211.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 993.9,
-      "t1": 997.1,
-      "queue": "3",
+      "t0": 1195.2,
+      "t1": 1197.8,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1041.7,
-      "t1": 1047.3,
-      "queue": "3",
+      "t0": 1305.9,
+      "t1": 1310.9,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1050.0,
-      "t1": 1061.5,
-      "queue": "3",
+      "t0": 1313.6,
+      "t1": 1325.2,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1069.1,
-      "t1": 1086.2,
+      "t0": 1332.4,
+      "t1": 1349.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1069.1,
-      "t1": 1086.2,
+      "t0": 1332.4,
+      "t1": 1349.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1069.1,
-      "t1": 1086.2,
+      "t0": 1332.4,
+      "t1": 1349.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1069.6,
-      "t1": 1072.9,
-      "queue": "3",
+      "t0": 1332.9,
+      "t1": 1335.9,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1115.9,
-      "t1": 1120.9,
-      "queue": "3",
+      "t0": 1375.9,
+      "t1": 1381.1,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1123.4,
-      "t1": 1135.6,
-      "queue": "3",
+      "t0": 1383.6,
+      "t1": 1395.3,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1142.7,
-      "t1": 1159.8,
+      "t0": 1402.7,
+      "t1": 1419.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1142.7,
-      "t1": 1159.8,
+      "t0": 1402.7,
+      "t1": 1419.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1142.7,
-      "t1": 1159.8,
+      "t0": 1402.7,
+      "t1": 1419.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1143.2,
-      "t1": 1146.1,
-      "queue": "3",
+      "t0": 1403.2,
+      "t1": 1406.4,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1189.5,
-      "t1": 1194.7,
-      "queue": "3",
+      "t0": 1449.1,
+      "t1": 1454.1,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1197.4,
-      "t1": 1209.0,
-      "queue": "3",
+      "t0": 1456.5,
+      "t1": 1468.0,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1215.5,
-      "t1": 1232.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1215.5,
-      "t1": 1232.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1215.5,
-      "t1": 1232.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1216.4,
-      "t1": 1219.8,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1263.8,
-      "t1": 1269.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1271.6,
-      "t1": 1286.1,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1292.5,
-      "t1": 1309.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1292.5,
-      "t1": 1309.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1292.5,
-      "t1": 1309.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1293.3,
-      "t1": 1296.6,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1338.0,
-      "t1": 1343.2,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1346.0,
-      "t1": 1363.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1371.0,
-      "t1": 1388.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1371.0,
-      "t1": 1388.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1371.0,
-      "t1": 1388.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1371.5,
-      "t1": 1374.5,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1412.9,
-      "t1": 1418.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1421.2,
-      "t1": 1442.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1449.7,
-      "t1": 1466.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1449.7,
-      "t1": 1466.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1449.7,
-      "t1": 1466.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1450.6,
-      "t1": 1453.7,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1486.8,
+      "t0": 1475.0,
       "t1": 1491.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1494.6,
-      "t1": 1516.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1519.0,
-      "t1": 1591.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1597.7,
-      "t1": 1734.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1597.7,
-      "t1": 1734.3,
+      "t0": 1475.0,
+      "t1": 1491.9,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1597.7,
-      "t1": 1734.3,
+      "t0": 1475.0,
+      "t1": 1491.9,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1763.4,
-      "t1": 1841.8,
-      "queue": "3",
+      "t0": 1475.6,
+      "t1": 1478.5,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 1522.0,
+      "t1": 1527.1,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1529.5,
+      "t1": 1541.3,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1548.9,
+      "t1": 1565.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1548.9,
+      "t1": 1565.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1548.9,
+      "t1": 1565.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1549.4,
+      "t1": 1552.3,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 1594.8,
+      "t1": 1599.9,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1602.4,
+      "t1": 1613.9,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1621.5,
+      "t1": 1638.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1621.5,
+      "t1": 1638.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1621.5,
+      "t1": 1638.1,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1621.9,
+      "t1": 1625.1,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 1667.6,
+      "t1": 1672.6,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1675.0,
+      "t1": 1686.8,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1694.5,
+      "t1": 1714.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1694.5,
+      "t1": 1714.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1694.5,
+      "t1": 1714.6,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1695.0,
+      "t1": 1701.4,
+      "queue": "2",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 1740.4,
+      "t1": 1745.4,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1748.1,
+      "t1": 1760.0,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1762.6,
+      "t1": 1816.8,
+      "queue": "2",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 1823.4,
+      "t1": 1958.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1823.4,
+      "t1": 1958.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 1823.4,
+      "t1": 1958.7,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 2034.6,
+      "t1": 2062.0,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
@@ -5809,11 +4083,11 @@
  },
  {
   "step": "prof_ce_agar",
-  "label": "AR 256MB x2",
+  "label": "AllReduce 256MB x2 (M=13824)",
   "gemm_wg": [
    1728
   ],
-  "gemm_alone": 769.3230000000001,
+  "gemm_alone": 770.3045,
   "gemm_ov": 835.8935,
   "gemm_ov_max": 881.68,
   "slow_share": 0.0,
@@ -5864,837 +4138,17 @@
     "in_gemm": 218.06239999999997
    }
   ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.0927190929275987,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 7.917,
+    "first_end": 0.1652014775921803,
+    "tail": 0.9310217229358364
+   }
+  },
   "timelines": {
-   "fastest": {
-    "rank": 3,
-    "gemm_us": 800.9,
-    "ops": [
-     {
-      "t0": 10.4,
-      "t1": 811.3,
-      "queue": "1",
-      "wg": 1728,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 19.6,
-      "t1": 136.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 121.5,
-      "t1": 1526.0,
-      "queue": "2",
-      "wg": 46,
-      "name": "ncclCeLocalReduceKernelVec<hip_bfloat16, 0, 4>",
-      "kind": "k"
-     },
-     {
-      "t0": 146.1,
-      "t1": 230.7,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 146.5,
-      "t1": 168.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 146.5,
-      "t1": 168.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 146.5,
-      "t1": 168.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 260.6,
-      "t1": 267.4,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 275.4,
-      "t1": 293.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 275.4,
-      "t1": 293.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 275.4,
-      "t1": 293.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 276.7,
-      "t1": 296.5,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 337.1,
-      "t1": 346.2,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 349.5,
-      "t1": 363.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 371.7,
-      "t1": 391.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 371.7,
-      "t1": 391.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 371.7,
-      "t1": 391.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 372.3,
-      "t1": 392.0,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 412.7,
-      "t1": 419.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 421.8,
-      "t1": 439.2,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 447.2,
-      "t1": 465.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 447.2,
-      "t1": 465.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 447.2,
-      "t1": 465.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 448.6,
-      "t1": 476.7,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 487.4,
-      "t1": 494.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 497.3,
-      "t1": 564.8,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 573.2,
-      "t1": 590.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 573.2,
-      "t1": 590.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 573.2,
-      "t1": 590.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 574.1,
-      "t1": 592.4,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 656.2,
-      "t1": 662.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 665.7,
-      "t1": 680.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 687.8,
-      "t1": 705.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 687.8,
-      "t1": 705.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 687.8,
-      "t1": 705.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 689.0,
-      "t1": 707.2,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 732.1,
-      "t1": 737.1,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 740.0,
-      "t1": 751.7,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 758.9,
-      "t1": 776.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 758.9,
-      "t1": 776.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 758.9,
-      "t1": 776.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 760.0,
-      "t1": 763.4,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 806.7,
-      "t1": 811.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 814.2,
-      "t1": 825.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 832.2,
-      "t1": 849.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 832.2,
-      "t1": 849.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 832.2,
-      "t1": 849.7,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 832.6,
-      "t1": 835.9,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 885.8,
-      "t1": 890.8,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 893.5,
-      "t1": 904.8,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 911.6,
-      "t1": 929.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 911.6,
-      "t1": 929.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 911.6,
-      "t1": 929.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 912.5,
-      "t1": 915.7,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 961.9,
-      "t1": 966.8,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 969.5,
-      "t1": 980.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 987.7,
-      "t1": 1005.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 987.7,
-      "t1": 1005.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 987.7,
-      "t1": 1005.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 988.2,
-      "t1": 991.2,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1037.9,
-      "t1": 1043.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1045.7,
-      "t1": 1057.1,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1064.2,
-      "t1": 1082.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1064.2,
-      "t1": 1082.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1064.2,
-      "t1": 1082.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1064.7,
-      "t1": 1068.2,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1110.4,
-      "t1": 1115.2,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1118.0,
-      "t1": 1129.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1136.2,
-      "t1": 1153.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1136.2,
-      "t1": 1153.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1136.2,
-      "t1": 1153.4,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1137.1,
-      "t1": 1140.3,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1184.7,
-      "t1": 1189.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1192.3,
-      "t1": 1203.8,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1210.7,
-      "t1": 1228.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1210.7,
-      "t1": 1228.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1210.7,
-      "t1": 1228.6,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1211.5,
-      "t1": 1214.6,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1259.2,
-      "t1": 1264.0,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1266.8,
-      "t1": 1278.2,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1284.9,
-      "t1": 1302.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1284.9,
-      "t1": 1302.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1284.9,
-      "t1": 1302.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1285.8,
-      "t1": 1289.3,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1334.6,
-      "t1": 1339.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1342.3,
-      "t1": 1353.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1360.5,
-      "t1": 1378.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1360.5,
-      "t1": 1378.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1360.5,
-      "t1": 1378.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1361.4,
-      "t1": 1364.8,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1409.1,
-      "t1": 1413.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1416.7,
-      "t1": 1428.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1435.9,
-      "t1": 1452.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1435.9,
-      "t1": 1452.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1435.9,
-      "t1": 1452.8,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1436.2,
-      "t1": 1439.0,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 1484.6,
-      "t1": 1489.5,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1492.1,
-      "t1": 1503.6,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1506.3,
-      "t1": 1536.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 1542.9,
-      "t1": 1678.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1542.9,
-      "t1": 1678.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1542.9,
-      "t1": 1678.2,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 1783.2,
-      "t1": 1788.1,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     }
-    ]
-   },
    "median": {
     "rank": 0,
     "gemm_us": 836.1,
@@ -7525,829 +4979,829 @@
      }
     ]
    },
-   "slowest": {
-    "rank": 2,
-    "gemm_us": 881.7,
+   "normal": {
+    "rank": 0,
+    "gemm_us": 836.1,
     "ops": [
      {
-      "t0": 10.6,
-      "t1": 892.3,
-      "queue": "1",
+      "t0": 11.0,
+      "t1": 847.1,
+      "queue": "4",
       "wg": 1728,
       "name": "gemm",
       "kind": "k"
      },
      {
-      "t0": 20.8,
-      "t1": 136.1,
+      "t0": 18.7,
+      "t1": 143.1,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 127.6,
-      "t1": 1643.0,
-      "queue": "2",
+      "t0": 119.7,
+      "t1": 1548.3,
+      "queue": "1",
       "wg": 46,
       "name": "ncclCeLocalReduceKernelVec<hip_bfloat16, 0, 4>",
       "kind": "k"
      },
      {
-      "t0": 146.1,
-      "t1": 250.7,
+      "t0": 154.0,
+      "t1": 235.6,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 146.4,
-      "t1": 169.7,
+      "t0": 156.5,
+      "t1": 175.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 146.4,
-      "t1": 169.7,
+      "t0": 156.5,
+      "t1": 175.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 146.4,
-      "t1": 169.7,
+      "t0": 156.5,
+      "t1": 175.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 260.1,
-      "t1": 268.0,
+      "t0": 242.4,
+      "t1": 253.2,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 277.4,
-      "t1": 294.6,
+      "t0": 261.6,
+      "t1": 280.8,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 277.4,
-      "t1": 294.6,
+      "t0": 261.6,
+      "t1": 280.8,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 277.4,
-      "t1": 294.6,
+      "t0": 261.6,
+      "t1": 280.8,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 278.3,
-      "t1": 301.2,
+      "t0": 262.3,
+      "t1": 287.3,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 389.1,
-      "t1": 397.0,
+      "t0": 377.6,
+      "t1": 384.7,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 400.2,
-      "t1": 415.4,
+      "t0": 388.0,
+      "t1": 402.5,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 425.8,
-      "t1": 444.6,
+      "t0": 411.6,
+      "t1": 431.4,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 425.8,
-      "t1": 444.6,
+      "t0": 411.6,
+      "t1": 431.4,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 425.8,
-      "t1": 444.6,
+      "t0": 411.6,
+      "t1": 431.4,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 426.7,
-      "t1": 451.4,
+      "t0": 413.1,
+      "t1": 435.4,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 460.4,
-      "t1": 467.1,
+      "t0": 450.6,
+      "t1": 456.4,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 470.1,
-      "t1": 482.6,
+      "t0": 460.1,
+      "t1": 477.9,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 492.0,
-      "t1": 514.3,
+      "t0": 487.7,
+      "t1": 506.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 492.0,
-      "t1": 514.3,
+      "t0": 487.7,
+      "t1": 506.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 492.0,
-      "t1": 514.3,
+      "t0": 487.7,
+      "t1": 506.7,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 493.0,
-      "t1": 516.5,
+      "t0": 488.8,
+      "t1": 511.2,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 537.6,
-      "t1": 544.1,
+      "t0": 524.1,
+      "t1": 530.4,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 547.3,
-      "t1": 562.8,
+      "t0": 533.5,
+      "t1": 547.1,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 569.8,
-      "t1": 587.3,
+      "t0": 553.7,
+      "t1": 572.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 569.8,
-      "t1": 587.3,
+      "t0": 553.7,
+      "t1": 572.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 569.8,
-      "t1": 587.3,
+      "t0": 553.7,
+      "t1": 572.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 570.3,
-      "t1": 587.2,
+      "t0": 554.5,
+      "t1": 576.0,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 613.1,
-      "t1": 620.2,
+      "t0": 596.9,
+      "t1": 605.3,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 624.1,
-      "t1": 642.8,
+      "t0": 608.4,
+      "t1": 623.1,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 650.8,
-      "t1": 671.3,
+      "t0": 631.0,
+      "t1": 649.4,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 650.8,
-      "t1": 671.3,
+      "t0": 631.0,
+      "t1": 649.4,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 650.8,
-      "t1": 671.3,
+      "t0": 631.0,
+      "t1": 649.4,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 653.2,
-      "t1": 679.9,
+      "t0": 632.3,
+      "t1": 655.5,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 686.1,
-      "t1": 691.6,
+      "t0": 669.4,
+      "t1": 676.8,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 694.7,
-      "t1": 711.5,
+      "t0": 680.1,
+      "t1": 758.8,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 721.9,
-      "t1": 741.1,
+      "t0": 766.6,
+      "t1": 784.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 721.9,
-      "t1": 741.1,
+      "t0": 766.6,
+      "t1": 784.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 721.9,
-      "t1": 741.1,
+      "t0": 766.6,
+      "t1": 784.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 722.6,
-      "t1": 748.6,
+      "t0": 767.4,
+      "t1": 779.8,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 758.8,
-      "t1": 766.4,
+      "t0": 833.1,
+      "t1": 838.2,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 769.7,
-      "t1": 838.0,
+      "t0": 840.7,
+      "t1": 852.0,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 845.7,
+      "t0": 859.4,
+      "t1": 877.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 859.4,
+      "t1": 877.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 859.4,
+      "t1": 877.0,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 860.0,
       "t1": 862.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 845.7,
-      "t1": 862.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 845.7,
-      "t1": 862.9,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 846.1,
-      "t1": 849.6,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 928.2,
-      "t1": 933.1,
+      "t0": 906.9,
+      "t1": 911.8,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 935.8,
-      "t1": 947.5,
+      "t0": 914.4,
+      "t1": 925.7,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 954.4,
-      "t1": 971.6,
+      "t0": 933.4,
+      "t1": 950.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 954.4,
-      "t1": 971.6,
+      "t0": 933.4,
+      "t1": 950.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 954.4,
-      "t1": 971.6,
+      "t0": 933.4,
+      "t1": 950.1,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 954.9,
-      "t1": 957.8,
+      "t0": 933.7,
+      "t1": 936.8,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1003.5,
-      "t1": 1008.3,
+      "t0": 979.9,
+      "t1": 984.8,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1010.9,
-      "t1": 1022.5,
+      "t0": 987.2,
+      "t1": 998.4,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1029.3,
-      "t1": 1046.6,
+      "t0": 1006.0,
+      "t1": 1023.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1029.3,
-      "t1": 1046.6,
+      "t0": 1006.0,
+      "t1": 1023.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1029.3,
-      "t1": 1046.6,
+      "t0": 1006.0,
+      "t1": 1023.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1029.7,
-      "t1": 1032.9,
+      "t0": 1006.6,
+      "t1": 1009.7,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1056.8,
-      "t1": 1061.7,
+      "t0": 1052.9,
+      "t1": 1057.8,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1064.6,
-      "t1": 1075.8,
+      "t0": 1060.3,
+      "t1": 1071.7,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1082.1,
-      "t1": 1099.2,
+      "t0": 1078.5,
+      "t1": 1095.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1082.1,
-      "t1": 1099.2,
+      "t0": 1078.5,
+      "t1": 1095.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1082.1,
-      "t1": 1099.2,
+      "t0": 1078.5,
+      "t1": 1095.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1083.1,
-      "t1": 1086.1,
+      "t0": 1079.1,
+      "t1": 1082.3,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1132.1,
-      "t1": 1137.0,
+      "t0": 1124.9,
+      "t1": 1129.9,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1139.5,
-      "t1": 1203.4,
+      "t0": 1132.5,
+      "t1": 1143.6,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1210.4,
-      "t1": 1227.3,
+      "t0": 1150.5,
+      "t1": 1167.5,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1210.4,
-      "t1": 1227.3,
+      "t0": 1150.5,
+      "t1": 1167.5,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1210.4,
-      "t1": 1227.3,
+      "t0": 1150.5,
+      "t1": 1167.5,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1210.9,
-      "t1": 1213.9,
+      "t0": 1151.2,
+      "t1": 1154.4,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1297.8,
-      "t1": 1302.9,
+      "t0": 1198.2,
+      "t1": 1203.1,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1305.6,
-      "t1": 1316.9,
+      "t0": 1205.5,
+      "t1": 1217.0,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1323.7,
-      "t1": 1341.2,
+      "t0": 1224.7,
+      "t1": 1241.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1323.7,
-      "t1": 1341.2,
+      "t0": 1224.7,
+      "t1": 1241.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1323.7,
-      "t1": 1341.2,
+      "t0": 1224.7,
+      "t1": 1241.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1324.5,
-      "t1": 1328.0,
+      "t0": 1224.9,
+      "t1": 1227.8,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1371.9,
-      "t1": 1376.7,
+      "t0": 1271.1,
+      "t1": 1277.1,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1379.4,
-      "t1": 1390.7,
+      "t0": 1279.0,
+      "t1": 1290.4,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1397.7,
-      "t1": 1414.6,
+      "t0": 1297.5,
+      "t1": 1314.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1397.7,
-      "t1": 1414.6,
+      "t0": 1297.5,
+      "t1": 1314.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1397.7,
-      "t1": 1414.6,
+      "t0": 1297.5,
+      "t1": 1314.6,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1398.2,
-      "t1": 1401.4,
+      "t0": 1298.5,
+      "t1": 1301.6,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1446.0,
-      "t1": 1450.8,
+      "t0": 1345.1,
+      "t1": 1350.6,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1453.7,
-      "t1": 1464.9,
+      "t0": 1353.4,
+      "t1": 1364.9,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1472.2,
-      "t1": 1489.1,
+      "t0": 1372.6,
+      "t1": 1389.5,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1472.2,
-      "t1": 1489.1,
+      "t0": 1372.6,
+      "t1": 1389.5,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1472.2,
-      "t1": 1489.1,
+      "t0": 1372.6,
+      "t1": 1389.5,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1472.7,
-      "t1": 1475.7,
+      "t0": 1372.9,
+      "t1": 1376.1,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1520.2,
-      "t1": 1525.1,
+      "t0": 1417.2,
+      "t1": 1422.0,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1527.6,
-      "t1": 1538.7,
+      "t0": 1424.4,
+      "t1": 1435.6,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1545.1,
-      "t1": 1562.8,
+      "t0": 1443.0,
+      "t1": 1460.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1545.1,
-      "t1": 1562.8,
+      "t0": 1443.0,
+      "t1": 1460.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1545.1,
-      "t1": 1562.8,
+      "t0": 1443.0,
+      "t1": 1460.3,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1546.1,
-      "t1": 1549.1,
+      "t0": 1443.2,
+      "t1": 1446.1,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 1593.0,
-      "t1": 1598.0,
+      "t0": 1489.7,
+      "t1": 1494.6,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1600.7,
-      "t1": 1611.9,
+      "t0": 1497.1,
+      "t1": 1508.2,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1614.7,
-      "t1": 1653.4,
+      "t0": 1510.7,
+      "t1": 1558.7,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 1659.8,
-      "t1": 1795.2,
+      "t0": 1565.2,
+      "t1": 1701.4,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1659.8,
-      "t1": 1795.2,
+      "t0": 1565.2,
+      "t1": 1701.4,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1659.8,
-      "t1": 1795.2,
+      "t0": 1565.2,
+      "t1": 1701.4,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 1888.7,
-      "t1": 1899.8,
+      "t0": 1784.5,
+      "t1": 1804.1,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
@@ -8359,15 +5813,15 @@
  },
  {
   "step": "prof_ce_a2a",
-  "label": "A2A 4MB x0.5",
+  "label": "AllToAll 4MB x0.5 (M=256)",
   "gemm_wg": [
    256,
    2048
   ],
-  "gemm_alone": 55.36325,
+  "gemm_alone": 54.992000000000004,
   "gemm_ov": 62.53399999999999,
   "gemm_ov_max": 79.959,
-  "slow_share": 0.4,
+  "slow_share": 0.425,
   "gemm_wake": 11.8575,
   "comm_alone": 30.125500000000002,
   "comm_ov": 77.48400000000001,
@@ -8395,53 +5849,25 @@
     "in_gemm": 5.378625
    }
   ],
-  "timelines": {
-   "fastest": {
-    "rank": 3,
-    "gemm_us": 52.6,
-    "ops": [
-     {
-      "t0": 12.4,
-      "t1": 56.3,
-      "queue": "2",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 12.5,
-      "t1": 54.8,
-      "queue": "3",
-      "wg": 256,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 55.8,
-      "t1": 66.1,
-      "queue": "3",
-      "wg": 2048,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 65.5,
-      "t1": 74.6,
-      "queue": "2",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 75.5,
-      "t1": 80.8,
-      "queue": "2",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     }
-    ]
+  "modes": {
+   "normal": {
+    "n": 23,
+    "gemm": 1.016316721477359,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.0,
+    "first_end": 0.9158972426355129,
+    "tail": 0.09823944950770469
    },
+   "slow": {
+    "n": 17,
+    "gemm": 1.3824687968271914,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": -0.241,
+    "first_end": 0.8108414772519308,
+    "tail": 0.5486015774314248
+   }
+  },
+  "timelines": {
    "median": {
     "rank": 1,
     "gemm_us": 64.1,
@@ -8488,45 +5914,91 @@
      }
     ]
    },
-   "slowest": {
-    "rank": 0,
-    "gemm_us": 80.0,
+   "normal": {
+    "rank": 2,
+    "gemm_us": 56.2,
     "ops": [
      {
-      "t0": 11.0,
-      "t1": 60.0,
+      "t0": 11.5,
+      "t1": 68.2,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 11.6,
+      "t1": 54.9,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 55.7,
+      "t1": 68.6,
+      "queue": "1",
+      "wg": 2048,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 74.7,
+      "t1": 84.6,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 85.4,
+      "t1": 93.7,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 2,
+    "gemm_us": 76.2,
+    "ops": [
+     {
+      "t0": 11.5,
+      "t1": 50.5,
       "queue": "1",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 11.2,
-      "t1": 80.1,
+      "t0": 11.7,
+      "t1": 76.0,
       "queue": "3",
       "wg": 256,
       "name": "gemm",
       "kind": "k"
      },
      {
-      "t0": 66.7,
-      "t1": 76.2,
+      "t0": 57.5,
+      "t1": 66.8,
       "queue": "1",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 77.0,
-      "t1": 91.9,
+      "t0": 67.8,
+      "t1": 75.0,
       "queue": "1",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 79.3,
-      "t1": 90.4,
+      "t0": 76.7,
+      "t1": 88.6,
       "queue": "3",
       "wg": 2048,
       "name": "gemm",
@@ -8538,11 +6010,11 @@
  },
  {
   "step": "prof_ce_a2a",
-  "label": "A2A 4MB x1",
+  "label": "AllToAll 4MB x1 (M=768)",
   "gemm_wg": [
    222
   ],
-  "gemm_alone": 184.39625,
+  "gemm_alone": 184.917,
   "gemm_ov": 185.498,
   "gemm_ov_max": 193.448,
   "slow_share": 0.0,
@@ -8573,45 +6045,17 @@
     "in_gemm": 17.906775
    }
   ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.0034652031027629,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 1.3505,
+    "first_end": 0.06801879550697965,
+    "tail": 0.9241645334592081
+   }
+  },
   "timelines": {
-   "fastest": {
-    "rank": 0,
-    "gemm_us": 174.8,
-    "ops": [
-     {
-      "t0": 14.9,
-      "t1": 189.7,
-      "queue": "3",
-      "wg": 222,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 16.5,
-      "t1": 32.9,
-      "queue": "2",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 41.1,
-      "t1": 62.6,
-      "queue": "2",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 64.9,
-      "t1": 70.3,
-      "queue": "2",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     }
-    ]
-   },
    "median": {
     "rank": 2,
     "gemm_us": 185.5,
@@ -8650,38 +6094,38 @@
      }
     ]
    },
-   "slowest": {
+   "normal": {
     "rank": 2,
-    "gemm_us": 193.4,
+    "gemm_us": 185.5,
     "ops": [
      {
-      "t0": 15.7,
-      "t1": 209.1,
-      "queue": "2",
+      "t0": 14.5,
+      "t1": 200.0,
+      "queue": "3",
       "wg": 222,
       "name": "gemm",
       "kind": "k"
      },
      {
-      "t0": 16.7,
-      "t1": 21.8,
-      "queue": "1",
+      "t0": 15.1,
+      "t1": 20.0,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 30.8,
-      "t1": 52.9,
-      "queue": "1",
+      "t0": 28.9,
+      "t1": 51.0,
+      "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 53.9,
-      "t1": 59.4,
-      "queue": "1",
+      "t0": 52.0,
+      "t1": 57.5,
+      "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
@@ -8692,14 +6136,14 @@
  },
  {
   "step": "prof_ce_a2a",
-  "label": "A2A 4MB x2",
+  "label": "AllToAll 4MB x2 (M=2048)",
   "gemm_wg": [
    256
   ],
-  "gemm_alone": 84.87675,
+  "gemm_alone": 112.12774999999999,
   "gemm_ov": 116.795,
   "gemm_ov_max": 184.677,
-  "slow_share": 1.0,
+  "slow_share": 0.475,
   "gemm_wake": 10.9255,
   "comm_alone": 32.269000000000005,
   "comm_ov": 139.902,
@@ -8727,45 +6171,25 @@
     "in_gemm": 4.6198500000000005
    }
   ],
-  "timelines": {
-   "fastest": {
-    "rank": 0,
-    "gemm_us": 110.2,
-    "ops": [
-     {
-      "t0": 11.0,
-      "t1": 135.7,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 11.1,
-      "t1": 121.2,
-      "queue": "1",
-      "wg": 256,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 141.9,
-      "t1": 151.8,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 152.6,
-      "t1": 157.3,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     }
-    ]
+  "modes": {
+   "normal": {
+    "n": 21,
+    "gemm": 1.0052160485514468,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.16,
+    "first_end": 1.0297144024478522,
+    "tail": -0.02277319619676965
    },
+   "slow": {
+    "n": 19,
+    "gemm": 1.583153483123931,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 1.201,
+    "first_end": 1.061299792614937,
+    "tail": 0.5257596245981355
+   }
+  },
+  "timelines": {
    "median": {
     "rank": 2,
     "gemm_us": 118.1,
@@ -8804,37 +6228,75 @@
      }
     ]
    },
-   "slowest": {
-    "rank": 1,
-    "gemm_us": 184.7,
+   "normal": {
+    "rank": 2,
+    "gemm_us": 113.0,
     "ops": [
      {
-      "t0": 8.1,
-      "t1": 192.8,
+      "t0": 11.0,
+      "t1": 124.1,
       "queue": "1",
       "wg": 256,
       "name": "gemm",
       "kind": "k"
      },
      {
-      "t0": 10.9,
-      "t1": 124.5,
+      "t0": 11.1,
+      "t1": 124.0,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 130.7,
-      "t1": 140.6,
+      "t0": 130.6,
+      "t1": 140.2,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 140.4,
-      "t1": 145.5,
+      "t0": 141.0,
+      "t1": 145.9,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 0,
+    "gemm_us": 177.6,
+    "ops": [
+     {
+      "t0": 10.5,
+      "t1": 188.1,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.9,
+      "t1": 131.4,
+      "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 140.5,
+      "t1": 149.8,
+      "queue": "3",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 150.5,
+      "t1": 155.4,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
@@ -8846,7 +6308,7 @@
  },
  {
   "step": "prof_ce_a2a",
-  "label": "A2A 256MB x0.5",
+  "label": "AllToAll 256MB x0.5 (M=2560)",
   "gemm_wg": [
    256
   ],
@@ -8891,69 +6353,25 @@
     "in_gemm": 12.121725000000001
    }
   ],
-  "timelines": {
-   "fastest": {
-    "rank": 3,
-    "gemm_us": 150.6,
-    "ops": [
-     {
-      "t0": 11.7,
-      "t1": 162.4,
-      "queue": "1",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 11.8,
-      "t1": 162.4,
-      "queue": "2",
-      "wg": 256,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 169.2,
-      "t1": 189.5,
-      "queue": "1",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 170.2,
-      "t1": 307.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 170.2,
-      "t1": 307.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 170.2,
-      "t1": 307.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 396.4,
-      "t1": 401.2,
-      "queue": "1",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     }
-    ]
+  "modes": {
+   "normal": {
+    "n": 23,
+    "gemm": 0.9957126128508291,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.16,
+    "first_end": 1.0424254946843028,
+    "tail": -0.02844689299708102
    },
+   "slow": {
+    "n": 17,
+    "gemm": 1.6501844646747,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 0.998,
+    "first_end": 1.0651347475292763,
+    "tail": 0.5886940205072504
+   }
+  },
+  "timelines": {
    "median": {
     "rank": 2,
     "gemm_us": 160.8,
@@ -9016,13 +6434,13 @@
      }
     ]
    },
-   "slowest": {
-    "rank": 3,
-    "gemm_us": 263.1,
+   "normal": {
+    "rank": 0,
+    "gemm_us": 155.5,
     "ops": [
      {
-      "t0": 10.8,
-      "t1": 273.8,
+      "t0": 11.2,
+      "t1": 166.7,
       "queue": "2",
       "wg": 256,
       "name": "gemm",
@@ -9030,48 +6448,110 @@
      },
      {
       "t0": 11.4,
-      "t1": 169.9,
+      "t1": 167.7,
       "queue": "3",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 177.2,
-      "t1": 198.3,
+      "t0": 177.0,
+      "t1": 197.2,
       "queue": "3",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 177.8,
-      "t1": 318.1,
+      "t0": 178.0,
+      "t1": 315.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 177.8,
-      "t1": 318.1,
+      "t0": 178.0,
+      "t1": 315.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 177.8,
-      "t1": 318.1,
+      "t0": 178.0,
+      "t1": 315.2,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 377.9,
-      "t1": 389.4,
+      "t0": 325.0,
+      "t1": 356.4,
       "queue": "3",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 1,
+    "gemm_us": 252.2,
+    "ops": [
+     {
+      "t0": 10.0,
+      "t1": 262.2,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.0,
+      "t1": 188.6,
+      "queue": "1",
+      "wg": 1,
+      "name": "batchMemOp",
+      "kind": "k"
+     },
+     {
+      "t0": 195.5,
+      "t1": 216.8,
+      "queue": "1",
+      "wg": 256,
+      "name": "copyBufferBatch",
+      "kind": "k"
+     },
+     {
+      "t0": 195.9,
+      "t1": 332.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 195.9,
+      "t1": 332.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 195.9,
+      "t1": 332.4,
+      "queue": "sdma",
+      "wg": 0,
+      "name": "sdma d2h",
+      "kind": "c"
+     },
+     {
+      "t0": 354.6,
+      "t1": 379.0,
+      "queue": "1",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
@@ -9082,7 +6562,7 @@
  },
  {
   "step": "prof_ce_a2a",
-  "label": "A2A 256MB x1",
+  "label": "AllToAll 256MB x1 (M=5504)",
   "gemm_wg": [
    736
   ],
@@ -9127,69 +6607,17 @@
     "in_gemm": 117.99555000000001
    }
   ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.1148000155155868,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 1.2735,
+    "first_end": 0.35296379929680044,
+    "tail": 0.7631276114850102
+   }
+  },
   "timelines": {
-   "fastest": {
-    "rank": 0,
-    "gemm_us": 330.2,
-    "ops": [
-     {
-      "t0": 9.8,
-      "t1": 339.9,
-      "queue": "2",
-      "wg": 736,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 11.8,
-      "t1": 129.7,
-      "queue": "1",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 138.3,
-      "t1": 260.0,
-      "queue": "1",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 139.1,
-      "t1": 309.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 139.1,
-      "t1": 309.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 139.1,
-      "t1": 309.1,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 374.4,
-      "t1": 379.2,
-      "queue": "1",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     }
-    ]
-   },
    "median": {
     "rank": 3,
     "gemm_us": 345.6,
@@ -9252,62 +6680,62 @@
      }
     ]
    },
-   "slowest": {
-    "rank": 2,
-    "gemm_us": 361.9,
+   "normal": {
+    "rank": 3,
+    "gemm_us": 345.6,
     "ops": [
      {
-      "t0": 10.7,
-      "t1": 372.5,
-      "queue": "2",
+      "t0": 10.8,
+      "t1": 356.3,
+      "queue": "3",
       "wg": 736,
       "name": "gemm",
       "kind": "k"
      },
      {
-      "t0": 11.5,
-      "t1": 115.5,
-      "queue": "3",
+      "t0": 12.3,
+      "t1": 120.0,
+      "queue": "1",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 126.7,
-      "t1": 271.7,
-      "queue": "3",
+      "t0": 131.7,
+      "t1": 263.8,
+      "queue": "1",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 127.2,
-      "t1": 304.3,
+      "t0": 131.8,
+      "t1": 308.9,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 127.2,
-      "t1": 304.3,
+      "t0": 131.8,
+      "t1": 308.9,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 127.2,
-      "t1": 304.3,
+      "t0": 131.8,
+      "t1": 308.9,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 356.6,
-      "t1": 362.7,
-      "queue": "3",
+      "t0": 384.3,
+      "t1": 414.6,
+      "queue": "1",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
@@ -9318,11 +6746,11 @@
  },
  {
   "step": "prof_ce_a2a",
-  "label": "A2A 256MB x2",
+  "label": "AllToAll 256MB x2 (M=9728)",
   "gemm_wg": [
    1216
   ],
-  "gemm_alone": 541.9725,
+  "gemm_alone": 541.60175,
   "gemm_ov": 572.4375,
   "gemm_ov_max": 592.367,
   "slow_share": 0.0,
@@ -9363,69 +6791,17 @@
     "in_gemm": 146.70675
    }
   ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.057659380081717,
+    "first_cu_kernel": "batchMemOp",
+    "gap_us": 1.3915,
+    "first_end": 0.22026884632736765,
+    "tail": 0.8381398050324216
+   }
+  },
   "timelines": {
-   "fastest": {
-    "rank": 3,
-    "gemm_us": 552.6,
-    "ops": [
-     {
-      "t0": 11.0,
-      "t1": 563.6,
-      "queue": "2",
-      "wg": 1216,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 12.4,
-      "t1": 124.4,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     },
-     {
-      "t0": 137.2,
-      "t1": 280.0,
-      "queue": "3",
-      "wg": 256,
-      "name": "copyBufferBatch",
-      "kind": "k"
-     },
-     {
-      "t0": 137.5,
-      "t1": 305.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 137.5,
-      "t1": 305.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 137.5,
-      "t1": 305.0,
-      "queue": "sdma",
-      "wg": 0,
-      "name": "sdma d2h",
-      "kind": "c"
-     },
-     {
-      "t0": 369.7,
-      "t1": 390.9,
-      "queue": "3",
-      "wg": 1,
-      "name": "batchMemOp",
-      "kind": "k"
-     }
-    ]
-   },
    "median": {
     "rank": 1,
     "gemm_us": 572.5,
@@ -9488,61 +6864,61 @@
      }
     ]
    },
-   "slowest": {
-    "rank": 2,
-    "gemm_us": 592.4,
+   "normal": {
+    "rank": 1,
+    "gemm_us": 572.5,
     "ops": [
      {
-      "t0": 16.3,
-      "t1": 120.9,
+      "t0": 9.5,
+      "t1": 582.0,
+      "queue": "3",
+      "wg": 1216,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 10.9,
+      "t1": 138.5,
       "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
       "kind": "k"
      },
      {
-      "t0": 16.4,
-      "t1": 608.8,
-      "queue": "1",
-      "wg": 1216,
-      "name": "gemm",
-      "kind": "k"
-     },
-     {
-      "t0": 128.6,
-      "t1": 293.6,
+      "t0": 147.4,
+      "t1": 280.9,
       "queue": "2",
       "wg": 256,
       "name": "copyBufferBatch",
       "kind": "k"
      },
      {
-      "t0": 129.2,
-      "t1": 303.8,
+      "t0": 148.3,
+      "t1": 321.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 129.2,
-      "t1": 303.8,
+      "t0": 148.3,
+      "t1": 321.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 129.2,
-      "t1": 303.8,
+      "t0": 148.3,
+      "t1": 321.0,
       "queue": "sdma",
       "wg": 0,
       "name": "sdma d2h",
       "kind": "c"
      },
      {
-      "t0": 372.6,
-      "t1": 395.3,
+      "t0": 338.1,
+      "t1": 402.6,
       "queue": "2",
       "wg": 1,
       "name": "batchMemOp",
