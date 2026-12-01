@@ -15,6 +15,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingRecipe,
     float4_e2m1fn_x2,
 )
+from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
     dequant_fp8_blockwise_for_weight_impl,
     dequant_fp8_blockwise_impl,
@@ -62,6 +63,7 @@ def quantize_fp8(
     pad_align_last: int = 0,
     pad_align_penultimate: int = 0,
     scale: Optional[torch.Tensor] = None,
+    amax_out: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     FP8 Quantize
@@ -82,6 +84,15 @@ def quantize_fp8(
         ``scale`` (TENSORWISE only, default None): a one-element float32 tensor on ``x``'s
         device to cast with, instead of measuring ``x``'s amax; the returned ``scale_inv`` is
         its reciprocal. For callers that keep scales across steps (delayed scaling).
+
+        ``amax_out`` (TENSORWISE with ``scale`` only, default None): a one-element float32 tensor
+        on ``x``'s device that the cast raises to the abs-max of ``x`` (before scaling), in the
+        same read, so a delayed-scaling caller gets its next amax without another pass. It is a
+        running max, never lowered, so several casts may share one buffer; whoever owns it resets
+        it to +0 (e.g. ``amax_out.zero_()``). Do not initialise it to ``-inf`` or any other value
+        with the sign bit set: the max compares float bit patterns as unsigned, so such a buffer
+        is never raised and the amax silently stays negative. A NaN or Inf in ``x`` shows up in
+        it. The FP8 output is bit-identical with or without it.
     """
     if scale is not None:
         if granularity != ScalingGranularity.TENSORWISE:
@@ -91,6 +102,14 @@ def quantize_fp8(
                 "scale must be a one-element float32 tensor on the input's device, got "
                 f"shape={tuple(scale.shape)}, dtype={scale.dtype}, device={scale.device}"
             )
+    if amax_out is not None:
+        if granularity != ScalingGranularity.TENSORWISE or scale is None:
+            raise ValueError("amax_out is only supported for TENSORWISE quantization with a given scale")
+        if amax_out.numel() != 1 or amax_out.dtype != torch.float32 or amax_out.device != x.device:
+            raise ValueError(
+                "amax_out must be a one-element float32 tensor on the input's device, got "
+                f"shape={tuple(amax_out.shape)}, dtype={amax_out.dtype}, device={amax_out.device}"
+            )
     if granularity == ScalingGranularity.TENSORWISE:
         # (k_align=1, pad_n=False) matches the legacy cast byte-for-byte; only padded callers widen K/N.
         return quantize_fp8_tensorwise_pad_impl(
@@ -99,6 +118,7 @@ def quantize_fp8(
             pad_n=(pad_align_penultimate > 0),
             k_align=(pad_align_last or 1),
             scale=scale,
+            amax_out=amax_out,
         )
 
     elif granularity == ScalingGranularity.ROWWISE:
@@ -149,6 +169,9 @@ def quantize_fp8_with_trans(
                ``axis`` argument is taken (it is implied by the dual direction).
             3. The block size must be 32.
             4. The return value is x_rowwise, x_scale_inv_rowwise, x_colwise and x_scale_inv_colwise.
+            5. gfx1250: the shuffle flags of ``scaling_recipe`` (row copy) and ``scaling_recipe_for_trans``
+               (column copy) ask for its MX GEMM layout (``quantization_impl._gfx1250_mxfp8``);
+               ``dequantize_fp8`` with the same recipe undoes it.
     """
     if granularity == ScalingGranularity.MX_BLOCKWISE:
         assert block_size == MXFP8_BLOCK_SIZE, (
@@ -217,6 +240,9 @@ def grouped_quantize_fp8_with_trans(
     block_size: Optional[int] = None,
     scaling_recipe: Optional[ScalingRecipe] = None,
     scaling_recipe_for_trans: Optional[ScalingRecipe] = None,
+    dest2src: Optional[torch.Tensor] = None,
+    permuted_probs: Optional[torch.Tensor] = None,
+    total_m: Optional[int] = None,
 ) -> Tuple[
     torch.Tensor,
     torch.Tensor,
@@ -229,7 +255,19 @@ def grouped_quantize_fp8_with_trans(
 ]:
     """
     FP8 Grouped Quantize with trans
+
+    ``dest2src`` / ``permuted_probs`` / ``total_m``: the routing/permute -> MXFP8 fusion
+    handoff, with the same contract as :func:`grouped_quantize_fp4_with_trans` (``x`` is
+    then the pre-permutation source); the side table is looked up on gfx1250 only, where
+    the MXFP8 consumer of the handoff runs.
+    Returns (q_row, s_row, q_col, s_col, lens_row, offs_row, lens_col, offs_col): rows padded
+    to 32 per group, columns to 128; gfx1250's layout as in :func:`quantize_fp8_with_trans`.
     """
+    if dest2src is None and granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
+        _seam = lookup_permuted_activation_seam(x)
+        if _seam is not None:
+            total_m = int(x.shape[0])
+            x, dest2src, permuted_probs = _seam
     if granularity == ScalingGranularity.MX_BLOCKWISE:
         assert block_size == MXFP8_BLOCK_SIZE, (
             f"The block size must be {MXFP8_BLOCK_SIZE} for MXFP8 quantization"
@@ -245,6 +283,9 @@ def grouped_quantize_fp8_with_trans(
             True,
             scaling_recipe,
             scaling_recipe_for_trans,
+            dest2src=dest2src,
+            permuted_probs=permuted_probs,
+            total_m=total_m,
         )
     else:
         raise NotImplementedError(f"Unknown granularity {granularity}")
@@ -271,6 +312,7 @@ def dequantize_fp8(
             1. The x must be 2D tensor.
             2. The axis means direction of de-quantization. The 0 means along column direction and 1 means along row direction.
             3. The block size must be 32.
+            4. ``scaling_recipe``: the one ``x`` was quantized with (gfx1250's MX GEMM layout is undone first).
     """
     if granularity == ScalingGranularity.TENSORWISE:
         return dequantize_fp8_tensorwise_impl(x, out_dtype, scale_inv)
@@ -292,7 +334,7 @@ def dequantize_fp8(
             f"The block size must be {MXFP8_BLOCK_SIZE} for MXFP8 quantization"
         )
 
-        return dequantize_mxfp8_impl(x, out_dtype, axis, block_size, scale_inv)
+        return dequantize_mxfp8_impl(x, out_dtype, axis, block_size, scale_inv, scaling_recipe)
     else:
         raise NotImplementedError(f"Unknown granularity {granularity}")
 
@@ -318,7 +360,7 @@ def grouped_dequantize_fp8(
             f"The block size must be {MXFP8_BLOCK_SIZE} for MXFP8 quantization"
         )
         return grouped_dequantize_mxfp8_impl(
-            x, out_dtype, axis, block_size, scale_inv, group_offs, group_offs_padded, total_M
+            x, out_dtype, axis, block_size, scale_inv, group_offs, group_offs_padded, total_M, scaling_recipe
         )
     else:
         raise NotImplementedError(f"Unknown granularity {granularity}")
