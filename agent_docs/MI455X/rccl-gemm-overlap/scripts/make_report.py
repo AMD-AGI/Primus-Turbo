@@ -53,6 +53,10 @@ def pct(v):
     return "—" if v is None else f"{round(v * 100)}%"
 
 
+def signed(v):
+    return "—" if v is None else f"{round(v, 2) + 0.0:+.0%}"
+
+
 def x2(v):
     return "—" if v is None else f"{v:.2f}"
 
@@ -753,6 +757,285 @@ def trace_facts():
 
 
 ###############################################################################
+# Overlap shapes (geometry case) and the persistent GEMM's grid
+###############################################################################
+
+GEO_RUNS = ("geo1", "geo2")
+GEO_SHAPES = (
+    ("together-x1", "同时启动<br>（1:1）"),
+    ("comm-holds-gemm", "① 通信<br>包含 GEMM"),
+    ("comm-then-gemm", "② 通信后半段<br>叠 GEMM 前半段"),
+    ("gemm-holds-comm", "③ GEMM<br>包含通信"),
+    ("gemm-then-comm", "④ GEMM 后半段<br>叠通信前半段"),
+)
+GRID_KERNELS = (
+    ("hipblaslt", "hipBLASLt"),
+    ("triton-256", "Triton 256"),
+    ("triton-240", "Triton 240"),
+    ("triton-224", "Triton 224"),
+    ("triton-192", "Triton 192"),
+)
+VARIANT_NAMES = {"default": "默认", "ce": "ce"}
+
+
+def geo_index(run):
+    """The geometry rows of a run by (delay, coll, size, variant, kernel, shape); the first row wins, so
+    the traced pass at the end of each run does not replace the plain one."""
+    out = {}
+    for r in load(run):
+        if r["case"] == "geometry":
+            key = (r["delay"], r["coll"], r["size_mb"], r["variant"], r.get("kernel", "hipblaslt"), r["geometry"])
+            out.setdefault(key, r)
+    return out
+
+
+GEO = {run: geo_index(run) for run in GEO_RUNS}
+GEO_TRACE = [b for run in GEO_RUNS for b in load_trace(run)]
+
+
+def geo_row(run, coll, size, variant, shape, kernel="hipblaslt", delay="host"):
+    return GEO[run].get((delay, coll, size, variant, kernel, shape))
+
+
+def keep(r):
+    return r["gemm"] / r["gemm@ov"]
+
+
+def slow(r):
+    return r["comm@ov"] / r["comm"]
+
+
+def geo_trace(run, coll, variant, shape, kernel=None):
+    for b in GEO_TRACE:
+        words = b["label"].split()
+        if b["run"] == run and words[0] == coll and words[-1] == shape and variant in words and (kernel is None or kernel in words):
+            return b
+    return None
+
+
+def geo_tip(r):
+    return (
+        f"加速比 {r['speedup']:.2f}，重叠 {r['ov']:,.0f} µs，GEMM 单独 {r['gemm']:,.0f} µs（M={r['M']}），"
+        f"通信单独 {r['comm']:,.0f} µs，后发一侧实际晚 {r['offset']:.0f} µs，"
+        f"GEMM 保留 {keep(r) * 100:.0f}%，通信变慢 {slow(r):.2f}×"
+    )
+
+
+def geo_schematic():
+    """The four shapes and the together reference, in units of the communication's own time."""
+    shapes = [
+        ("同时启动（1:1）", (0, 1), (0, 1)),
+        ("① 通信包含 GEMM", (0.25, 0.75), (0, 1)),
+        ("② 通信后半段叠 GEMM 前半段", (0.5, 1.5), (0, 1)),
+        ("③ GEMM 包含通信", (0, 2), (0.5, 1.5)),
+        ("④ GEMM 后半段叠通信前半段", (0, 1), (0.5, 1.5)),
+    ]
+    label_w, lane, gap, row, top = 200, 13, 3, 40, 6
+    H = top + len(shapes) * row + 30
+    x0, x1, xmax = label_w, W - 18, 2.0
+    sx = lambda v: x0 + v / xmax * (x1 - x0)
+    out = [f'<div class="cw"><svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-label="四种重叠形态示意">']
+    for i, (name, g, c) in enumerate(shapes):
+        y = top + i * row
+        out.append(f'<text x="{x0 - 10}" y="{y + lane + 1}" dy="0.35em" text-anchor="end">{esc(name)}</text>')
+        for k, ((a, b), cls, text) in enumerate(((g, "alone", "GEMM"), (c, "ce", "通信"))):
+            yy = y + k * (lane + gap)
+            out.append(f'<rect class="tl {cls}" x="{sx(a):.1f}" y="{yy}" width="{sx(b) - sx(a):.1f}" height="{lane}"/>')
+            out.append(f'<text class="tl-txt" x="{(sx(a) + sx(b)) / 2:.1f}" y="{yy + lane / 2}" dy="0.35em" text-anchor="middle">{text}</text>')
+    yb = top + len(shapes) * row
+    for v in (0, 0.5, 1, 1.5, 2):
+        out.append(f'<line class="grid" x1="{sx(v):.1f}" x2="{sx(v):.1f}" y1="{top - 2}" y2="{yb - 6}"/>')
+        out.append(f'<text class="tick" x="{sx(v):.1f}" y="{yb + 6}" text-anchor="middle">{v:g}</text>')
+    out.append(f'<text class="tick" x="{(x0 + x1) / 2:.1f}" y="{H - 4}" text-anchor="middle">以通信单独耗时为单位</text>')
+    out.append("</svg></div>")
+    return "".join(out)
+
+
+def geo_table(sizes=(256, 64)):
+    head = ["用例", "通信单独<br>µs"] + [name for _, name in GEO_SHAPES]
+    body = []
+    for size in sizes:
+        body.append(f'<tr class="grp"><td colspan="{len(head)}">{size_name(size)}（hipBLASLt GEMM，N = K = 8192）</td></tr>')
+        for coll, cname in COLLS.items():
+            for variant, vname in VARIANT_NAMES.items():
+                rs = [geo_row("geo1", coll, size, variant, shape) for shape, _ in GEO_SHAPES]
+                if not all(rs):
+                    continue
+                cells = "".join(f'<td title="{esc(geo_tip(r))}"{heat(r["speedup"] - 1, 0.5)}>{x2(r["speedup"])}</td>' for r in rs)
+                body.append(f"<tr><td>{cname} {vname}</td><td>{us(rs[0]['comm'])}</td>{cells}</tr>")
+    return table(head, body, "heat")
+
+
+def geo_keep_table(size=256):
+    head = ["用例（256MB）"] + [name for _, name in GEO_SHAPES]
+    body = []
+    for coll, cname in COLLS.items():
+        for variant, vname in VARIANT_NAMES.items():
+            rs = [geo_row("geo1", coll, size, variant, shape) for shape, _ in GEO_SHAPES]
+            if not all(rs):
+                continue
+            cells = "".join(
+                f'<td><span{heat(keep(r) - 1, 0.4)}>{pct(keep(r))}</span> · <span{heat(1 - slow(r), 1.5)}>{xf(slow(r))}</span></td>' for r in rs
+            )
+            body.append(f"<tr><td>{cname} {vname}</td>{cells}</tr>")
+    return table(head, body, "heat")
+
+
+def geo_timelines():
+    picks = [
+        ("comm-holds-gemm", "① 通信包含 GEMM", "握手和 blit 在 GEMM 下发前就跑完，GEMM 只和 SDMA 拷贝重叠"),
+        ("comm-then-gemm", "② 通信后半段叠 GEMM 前半段", "收尾握手落在 GEMM 运行期间，等 GEMM 结束才完成"),
+        ("gemm-holds-comm", "③ GEMM 包含通信", "握手在 GEMM 中途下发，GEMM 结束才完成；blit 和 SDMA 全排在后面"),
+        ("gemm-then-comm", "④ GEMM 后半段叠通信前半段", "同 ③：通信整段排在 GEMM 后面"),
+    ]
+    panels = []
+    for shape, name, what in picks:
+        b = geo_trace("geo1", "AllToAll", "ce", shape)
+        if b is None:
+            continue
+        t = b["timelines"]["median"]
+        m = re.search(r"M=(\d+)", b["label"]).group(1)
+        sub = f"{what}；GEMM {signed(t['gemm_us'] / b['gemm_alone'] - 1)}，通信 {us(b['comm_alone'])} → {us(b['comm_ov'])} µs"
+        panels.append((f"{name}：ce AllToAll 256MB，M={m}，rank {t['rank']}", sub, t, b["gemm_alone"]))
+    return timeline_svg(panels, 800, "四种形态各一次迭代的时间线") if panels else ""
+
+
+def grid_rows(coll, variant, shape):
+    """The geo2 rows of one collective and shape per GEMM kernel, with the hipBLASLt rate that turns each
+    GEMM's work into the time hipBLASLt would take for it."""
+    rows = {k: geo_row("geo2", coll, 256, variant, shape, kernel=k) for k, _ in GRID_KERNELS}
+    hip = rows.get("hipblaslt")
+    rate = 2 * hip["M"] * hip["N"] * hip["K"] / hip["gemm"] if hip else None
+    return rows, rate
+
+
+def vs_hip(r, rate):
+    """(hipBLASLt alone on the same GEMM work + the communication alone) / the overlapped span."""
+    return (2 * r["M"] * r["N"] * r["K"] / rate + r["comm"]) / r["ov"]
+
+
+def grid_table():
+    head = [
+        "用例（256MB）",
+        "GEMM kernel",
+        "GEMM 单独<br>TFLOPS",
+        "③ 通信变慢",
+        "③ 加速比<br>对本 kernel 串行",
+        "③ 加速比<br>对 hipBLASLt 串行",
+        "同时启动 1:1<br>对本 kernel 串行",
+        "同时启动 1:1<br>对 hipBLASLt 串行",
+    ]
+    body = []
+    for coll, variant in (("ag", "ce"), ("ag", "default"), ("rs", "default"), ("ar", "default")):
+        g3, rate3 = grid_rows(coll, variant, "gemm-holds-comm")
+        t1, rate1 = grid_rows(coll, variant, "together-x1")
+        if not rate3 or not rate1:
+            continue
+        body.append(f'<tr class="grp"><td colspan="{len(head)}">{COLLS[coll]} {VARIANT_NAMES[variant]}（通信单独约 {us(g3["hipblaslt"]["comm"])} µs）</td></tr>')
+        for k, kname in GRID_KERNELS:
+            a, b = g3.get(k), t1.get(k)
+            if not a or not b:
+                continue
+            tf = 2 * a["M"] * a["N"] * a["K"] / a["gemm"] / 1e6
+            body.append(
+                f"<tr><td></td><td>{kname}</td><td>{us(tf)}</td>"
+                f'<td title="{esc(geo_tip(a))}"><span{heat(1 - slow(a), 1.5)}>{xf(slow(a))}</span></td>'
+                f'<td{heat(a["speedup"] - 1, 0.5)}>{x2(a["speedup"])}</td><td{heat(vs_hip(a, rate3) - 1, 0.5)}>{x2(vs_hip(a, rate3))}</td>'
+                f'<td title="{esc(geo_tip(b))}"{heat(b["speedup"] - 1, 0.5)}>{x2(b["speedup"])}</td><td{heat(vs_hip(b, rate1) - 1, 0.5)}>{x2(vs_hip(b, rate1))}</td></tr>'
+            )
+    return table(head, body, "heat")
+
+
+def grid_timelines():
+    picks = [("hipblaslt", "hipBLASLt"), ("triton-256", "Triton 常驻 GEMM，256 个 workgroup"), ("triton-224", "Triton 常驻 GEMM，224 个 workgroup")]
+    panels = []
+    for k, name in picks:
+        b = geo_trace("geo2", "AllGather", "ce", "gemm-holds-comm", kernel=k)
+        if b is None:
+            continue
+        t = b["timelines"]["median"]
+        blit = trace_op(b, "copyBufferBatch")
+        wg = "/".join(map(str, b["gemm_wg"]))
+        sub = f"GEMM {wg} 个 workgroup，{signed(t['gemm_us'] / b['gemm_alone'] - 1)}；blit {us(blit['alone'])} → {us(blit['ov'])} µs；通信 {us(b['comm_alone'])} → {us(b['comm_ov'])} µs"
+        panels.append((f"③ GEMM 包含通信：{name}，ce AllGather 256MB，rank {t['rank']}", sub, t, b["gemm_alone"]))
+    return timeline_svg(panels, 600, "GEMM 包含通信时，不同 GEMM kernel 的一次迭代") if panels else ""
+
+
+def geo_facts():
+    """Numbers the geometry section's prose quotes."""
+    host = [r for (d, *_), r in GEO["geo1"].items() if d == "host" and r["lead"] != "none"]
+    target = lambda r: r["lead_frac"] * (r["gemm"] if r["lead"] == "gemm" else r["comm"])
+    pairs = [(c, v) for c in COLLS for v in VARIANT_NAMES if geo_row("geo1", c, 256, v, "gemm-holds-comm")]
+    sdma = [(c, v) for c, v in pairs if c in ("ag", "a2a")]
+    sp = lambda shape, ps: [geo_row("geo1", c, 256, v, shape)["speedup"] for c, v in ps]
+    lead_keep = lambda delay: [
+        keep(geo_row("geo1", c, 256, v, s, delay=delay)) for c, v in sdma for s in ("gemm-holds-comm", "gemm-then-comm") if geo_row("geo1", c, 256, v, s, delay=delay)
+    ]
+    first = [geo_trace("geo1", "AllToAll", "ce", s) for s in ("gemm-holds-comm", "gemm-then-comm")] + [geo_trace("geo1", "AllGather", "ce", s) for s in ("gemm-holds-comm", "gemm-then-comm")]
+    first = [b for b in first if b]
+    c1 = [geo_trace("geo1", c, "ce", "comm-holds-gemm") for c in ("AllGather", "AllToAll")]
+    g = {k: geo_trace("geo2", "AllGather", "ce", "gemm-holds-comm", kernel=k) for k, _ in GRID_KERNELS}
+    s3 = lambda k, v="ce", c="ag": geo_row("geo2", c, 256, v, "gemm-holds-comm", kernel=k)
+    tf3 = lambda kernels: [
+        2 * r["M"] * r["N"] * r["K"] / r["gemm"] / 1e6 for (_, _, _, _, k, s), r in GEO["geo2"].items() if k in kernels and s == "gemm-holds-comm"
+    ]
+    hip_tf, tri_tf = tf3(("hipblaslt",)), tf3(("triton-256", "triton-240", "triton-224"))
+    rsar = [slow(s3(k, "default", c)) for c in ("rs", "ar") for k in ("triton-224", "triton-192") if s3(k, "default", c)]
+    span = lambda vals: (min(vals), max(vals)) if vals else (None, None)
+    t1_tri, t1_hip, g3_hip, g3_tri = [], [], [], []
+    for c in ("ag", "a2a"):
+        t1, r1 = grid_rows(c, "ce", "together-x1")
+        if r1:
+            t1_tri += [vs_hip(t1[k], r1) for k in ("triton-240", "triton-224") if t1.get(k)]
+            t1_hip.append(t1["hipblaslt"]["speedup"])
+        for v in VARIANT_NAMES:
+            g3, r3 = grid_rows(c, v, "gemm-holds-comm")
+            if r3:
+                g3_hip.append(g3["hipblaslt"]["speedup"])
+                if v == "ce" and g3.get("triton-224"):
+                    g3_tri.append(vs_hip(g3["triton-224"], r3))
+    ar_ce = {s: geo_row("geo1", "ar", 256, "ce", s) for s, _ in GEO_SHAPES}
+    ar_def = geo_row("geo1", "ar", 256, "default", "together-x1")
+    exposed = {s: (r["ov"] - r["gemm"]) / ar_def["comm"] for s, r in ar_ce.items() if r} if ar_def else {}
+    tog = lambda colls, variants: [geo_row("geo1", c, 256, v, "together-x1")["speedup"] for c in colls for v in variants if geo_row("geo1", c, 256, v, "together-x1")]
+    return dict(
+        t1_tri=span(t1_tri),
+        t1_hip=span(t1_hip),
+        g3_hip=span(g3_hip),
+        g3_tri=span(g3_tri),
+        g3_8192=span([geo_row("geo1", c, 256, "ce", "gemm-holds-comm")["speedup"] for c in ("ag", "a2a")]),
+        ar_exposed=exposed.get("gemm-holds-comm"),
+        ar_exposed_other=span([v for s, v in exposed.items() if s != "gemm-holds-comm"]),
+        ar_ce_gemm=ar_ce["gemm-holds-comm"]["gemm"] if ar_ce.get("gemm-holds-comm") else None,
+        tog_sdma=span(tog(("ag", "a2a"), VARIANT_NAMES)),
+        tog_cu=span(tog(("rs", "ar"), ("default",))),
+        off_err=max(abs(r["offset"] - target(r)) for r in host) if host else None,
+        c1=(min(sp("comm-holds-gemm", [p for p in sdma if p[1] == "ce"])), max(sp("comm-holds-gemm", [p for p in sdma if p[1] == "ce"]))),
+        c1_default=(min(sp("comm-holds-gemm", [p for p in sdma if p[1] == "default"])), max(sp("comm-holds-gemm", [p for p in sdma if p[1] == "default"]))),
+        c2=(min(sp("comm-then-gemm", [p for p in sdma if p[1] == "ce"])), max(sp("comm-then-gemm", [p for p in sdma if p[1] == "ce"]))),
+        lead=[
+            (f"{COLLS[c]} {VARIANT_NAMES[v]} {'③' if s == 'gemm-holds-comm' else '④'}", geo_row("geo1", c, 256, v, s)["speedup"])
+            for c, v in pairs
+            if not (v == "ce" and c in ("rs", "ar"))
+            for s in ("gemm-holds-comm", "gemm-then-comm")
+        ],
+        keep_gpu=(min(lead_keep("gpu")), max(lead_keep("gpu"))) if lead_keep("gpu") else (None, None),
+        keep_host=(min(lead_keep("host")), max(lead_keep("host"))) if lead_keep("host") else (None, None),
+        hs_gap=(min(b["modes"]["normal"]["gap_us"] for b in first), max(b["modes"]["normal"]["gap_us"] for b in first)) if first else (None, None),
+        hs_end=(min(b["modes"]["normal"]["first_end"] for b in first), max(b["modes"]["normal"]["first_end"] for b in first)) if first else (None, None),
+        c1_comm=[(b["comm_alone"], b["comm_ov"]) for b in c1 if b],
+        blit=(trace_op(g["triton-256"], "copyBufferBatch"), trace_op(g["triton-224"], "copyBufferBatch")) if g["triton-256"] and g["triton-224"] else (None, None),
+        hip_mw=g["hipblaslt"],
+        slow3={k: slow(s3(k)) for k, _ in GRID_KERNELS if s3(k)},
+        sp3={k: s3(k)["speedup"] for k, _ in GRID_KERNELS if s3(k)},
+        slow3_default={k: slow(s3(k, "default")) for k, _ in GRID_KERNELS if s3(k, "default")},
+        hip_tf=med(hip_tf),
+        tri_tf=(min(tri_tf), max(tri_tf)) if tri_tf else (None, None),
+        rsar=(min(rsar), max(rsar)) if rsar else (None, None),
+    )
+
+
+###############################################################################
 # Page
 ###############################################################################
 
@@ -870,6 +1153,14 @@ def page():
             f"归约 kernel 和 GEMM 同时跑，GEMM 多花 {pct(ar_long['gemm_ov'] / ar_long['gemm_alone'] - 1)}。</p>"
         )
     plain_text = "、".join(f"{COLLS[c]} M={M} 保留 {pct(k)}" for c, M, k in f["plain_keep"])
+    gf = geo_facts()
+    near = [v for _, v in gf["lead"] if 0.95 <= v <= 1.06]
+    odd = "、".join(f"{n} {x2(v)}" for n, v in gf["lead"] if not 0.95 <= v <= 1.06)
+    b256, b224 = gf["blit"]
+    mw = gf["hip_mw"]
+    tf_share = (gf["tri_tf"][0] / gf["hip_tf"], gf["tri_tf"][1] / gf["hip_tf"]) if gf["hip_tf"] else (None, None)
+    c1_comm = "、".join(f"{us(a)} → {us(b)} µs" for a, b in gf["c1_comm"])
+    slow_default = " / ".join(xf(gf["slow3_default"].get(k)) for k, _ in GRID_KERNELS[1:])
 
     css = """
 :root{--bg:#fff;--fg:#1f2328;--muted:#59636e;--line:#d1d9e0;--soft:rgba(127,127,127,.08);--alone:#8c959f;--default:#e8590c;--ce:#1971c2}
@@ -944,7 +1235,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 <main>
 <h1>MI455X：RCCL 通信与 GEMM 重叠分析</h1>
 <p class="sub">4 × MI455X（gfx1250，256 CU），RCCL 2.32.6，PyTorch 2.14 + ROCm，bf16。数据来自 <code>agent_docs/MI455X/rccl-gemm-overlap/data</code>，脚本 <code>benchmark/ops/training/bench_rccl_gemm_overlap.py</code>，报告生成于 {today}。</p>
-<nav><a href="#tldr">结论</a><a href="#defs">指标</a><a href="#scen">真实模型场景</a><a href="#syn">合成测试</a><a href="#tp">TP 前向链</a><a href="#knobs">调参</a><a href="#path">RCCL 路径</a><a href="#sdma">SDMA 为什么还拖慢 GEMM</a><a href="#notes">机制与注意事项</a></nav>
+<nav><a href="#tldr">结论</a><a href="#defs">指标</a><a href="#scen">真实模型场景</a><a href="#syn">合成测试</a><a href="#tp">TP 前向链</a><a href="#knobs">调参</a><a href="#path">RCCL 路径</a><a href="#sdma">SDMA 为什么还拖慢 GEMM</a><a href="#geo">四种重叠形态与留 CU</a><a href="#notes">机制与注意事项</a></nav>
 
 <h2 id="tldr">结论</h2>
 <ul>
@@ -952,7 +1243,9 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 <li><b>原因是 GEMM 和通信抢 CU。</b>同时跑时通信中位数变慢 {x2(syn_slow_med)} 倍，GEMM 只剩 {pct(syn_keep_med)} 的吞吐（合成测试）；真实场景里 GEMM 保留中位数 {pct(keep_default)}，最差是 {esc(keep_worst[0])}，只剩 {pct(keep_worst[1]['keep'])}。</li>
 <li><b>AllGather 和 AllToAll 用 ce（SDMA 注册 window）后接近理想。</b>FSDP 前向加速比 {x2(fsdp_fwd[1]['speedup'])} → {x2(fsdp_fwd[2]['speedup'])}（理想 {x2(fsdp_fwd[1]['ideal'])}），MoE DeepSeek-V3 前向 {x2(moe_fwd[1]['speedup'])} → {x2(moe_fwd[2]['speedup'])}（理想 {x2(moe_fwd[1]['ideal'])}）；MoE 场景里 GEMM 保留 {pct(min(a2a_ce))}–{pct(max(a2a_ce))}。</li>
 <li><b>ce 也会拖慢 GEMM，主要原因不是 SDMA 带宽。</b>ce 路径每次通信先在 CU 上跑一个 1-workgroup 的握手 kernel。M 在 {f['m_lo']}–{f['m_hi']} 的 GEMM 固定用 256 个 workgroup（每 CU 一个），握手 kernel 如果恰好在 GEMM 下发 workgroup 的时候落地，GEMM 就慢到 {rng((f['slow_lo'], f['slow_hi']), x2)} 倍（每个 rank {rng((f['share_lo'], f['share_hi']), pct)} 的迭代）。AllGather / AllToAll 256MB 同时启动时 {f['n_pairs']} 组里有 {f['n_low']} 组 GEMM 只保留 {rng(f['keep_low'], pct)}，让通信先发 63 µs 后是 {rng(f['keep_comm'], pct)}。见<a href="#sdma">第 6 节</a>。</li>
-<li><b>ReduceScatter 和 AllReduce 用 ce 更差。</b>ReduceScatter 没有 CE 路径，落到 SYM kernel；CE AllReduce 单独跑就慢约 2 倍。这两类保持默认 communicator，并尽量让通信比 GEMM 先发。</li>
+<li><b>谁先发比用哪种通信更关键。</b>只有通信先发、GEMM 落在通信的 SDMA 段里才有真重叠（ce AllGather / AllToAll 256MB 加速比 {rng(gf['c1'], x2)}）。GEMM 先发时，256-workgroup 的常驻 GEMM 不结束，通信连 1 个 workgroup 的握手都排不上，等于串行。见<a href="#geo">第 7 节</a>。</li>
+<li><b>常驻 GEMM 要给通信留 CU。</b>Triton 常驻 GEMM 留出 32 个 CU 后，GEMM 先发也能藏住 ce 通信（通信变慢 {xf(gf['slow3'].get('triton-256'))} → {xf(gf['slow3'].get('triton-224'))}）。但这个 Triton kernel 在 gfx1250 上只有 hipBLASLt {rng(tf_share, pct)} 的吞吐，扣掉后多数情况不划算，需要一个 grid 可控、和 hipBLASLt 一样快的 GEMM。</li>
+<li><b>ReduceScatter 和 AllReduce 用 ce 更差，用默认怎么错开也基本是串行。</b>ReduceScatter 没有 CE 路径，落到 SYM kernel；CE AllReduce 单独跑就慢约 2 倍。默认的 RCCL kernel 和 GEMM 抢 CU，4 种形态都在 1.0 附近，留 64 个 CU 也不够。</li>
 <li><b>TP 前向链串行最好。</b>分块流水线和 fused 都不比串行快；ce 只让 AllGather 本身变快（qkv、gate_up）。</li>
 <li><b>CU 掩码和 GPU_MAX_HW_QUEUES=8 不稳定。</b>有的 stream 在 event 释放后要过 0.9–2.7 ms 才执行，加速比掉到 0.2–0.4。保持 GPU_MAX_HW_QUEUES=4，不要用 CU 掩码 stream。</li>
 </ul>
@@ -992,7 +1285,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 <p class="note">鼠标悬停看加速比、耗时、GEMM 保留和通信变慢倍数。小尺寸下 GEMM 的 M 有下限，实际时间比会偏离目标值。</p>
 {synthetic_heat_table()}
 <h3>谁先发</h3>
-<p class="note">“GEMM 先发”：通信晚 25% 的 GEMM 时间放行；“通信先发”：GEMM 晚 25% 的通信时间放行。三个时间比、五个大小的中位数。</p>
+<p class="note">“GEMM 先发”：通信晚 25% 的 GEMM 时间放行；“通信先发”：GEMM 晚 25% 的通信时间放行。三个时间比、五个大小的中位数。推迟用的是 GPU sleep，GEMM 先发时会低估 GEMM 保留，见<a href="#geo">第 7 节</a>。</p>
 {lead_table()}
 <h3>小尺寸关掉 DDA 走 SDMA（RCCL_DDA_ENABLE=0 + ce）</h3>
 <p class="note">ce 下 ≤64MB 的 AllGather 默认仍走 DDA（CU kernel）。关掉 DDA 后走 SDMA；加速比都以“GEMM + DDA 通信单独时间”为串行基线。</p>
@@ -1027,9 +1320,44 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 {ce_lead_table()}
 <h3>CE AllReduce</h3>
 {ar_text}
-<p class="note">rocprofv3 会让 ce 通信本身变慢（AllGather / AllToAll 256MB 单独 {us(f['comm_plain'])} → {us(f['comm_traced'])} µs，CE AllReduce 256MB {us(f['ar_plain'])} → {us(f['ar_traced'])} µs）。GEMM 的 M 按通信时间配，所以 trace 里的 M 和不带 profiler 的运行不同；data/prof3 里不带 profiler 的复测：{plain_text}。握手为什么要等到 GEMM 结束（或第一波结束）才完成，也就是对端哪一步需要 CU，还没查清。数据在 <code>data/prof2</code>、<code>data/prof3</code> 的 trace_summary.txt 和 trace_gemm.json，脚本 <code>scripts/prof_gemm.py</code>。</p>
+<p class="note">rocprofv3 会让 ce 通信本身变慢（AllGather / AllToAll 256MB 单独 {us(f['comm_plain'])} → {us(f['comm_traced'])} µs，CE AllReduce 256MB {us(f['ar_plain'])} → {us(f['ar_traced'])} µs）。GEMM 的 M 按通信时间配，所以 trace 里的 M 和不带 profiler 的运行不同；data/prof3 里不带 profiler 的复测：{plain_text}。握手为什么要等到 GEMM 结束（或第一波结束）才完成，见<a href="#geo">第 7 节</a>：常驻 GEMM 占满 CU 时，握手 kernel 自己就排不上。数据在 <code>data/prof2</code>、<code>data/prof3</code> 的 trace_summary.txt 和 trace_gemm.json，脚本 <code>scripts/prof_gemm.py</code>。</p>
 
-<h2 id="notes">7. 机制与注意事项</h2>
+<h2 id="geo">7. 谁先发、错开多少：四种重叠形态，以及给通信留 CU</h2>
+<p>第 2 节的“谁先发”只把一侧推迟 25%。这里固定下图 4 种形态，GEMM 的长度和推迟量都按该变体自己的通信时间配。每个点之前现量 GEMM 和通信各自单独的耗时，加速比 = 这两个时间之和 ÷ 重叠后总时间，所以每个变体只和自己的串行比（第 2 节以默认通信为基线）。后发的一侧由主机计时后再下发，GPU 上不跑空转 kernel；实测推迟量与目标最多差 {one(gf['off_err'])} µs。</p>
+{geo_schematic()}
+<h3>加速比</h3>
+<p class="note">鼠标悬停看耗时、GEMM 保留、通信变慢和实测推迟量。64MB 的 AllGather 在默认和 ce 下都走 DDA（CU kernel）；ReduceScatter ce 落到 SYM kernel，单独就慢约 3 倍；CE AllReduce 单独慢约 2.3 倍。</p>
+{geo_table()}
+<ul>
+<li><b>只有通信先发才有真重叠。</b>① 通信包含 GEMM：ce AllGather / AllToAll 256MB {rng(gf['c1'], x2)}，默认 {rng(gf['c1_default'], x2)}；② 降到 {rng(gf['c2'], x2)}（ce）。</li>
+<li><b>GEMM 先发等于串行。</b>③ 和 ④ 的 {len(gf['lead'])} 个点里（不含 ReduceScatter / AllReduce 的 ce），{len(near)} 个在 {x2(min(near))}–{x2(max(near))}；例外是 {odd}。AllGather 默认 ③ 的 1.25 只出现在这一次，GPU sleep 方式和 trace 里都是 1.03。</li>
+<li><b>同时启动也藏不住。</b>AllGather / AllToAll 256MB {rng(gf['tog_sdma'], x2)}，ReduceScatter / AllReduce 默认 {rng(gf['tog_cu'], x2)}，比串行还慢。</li>
+<li><b>CE AllReduce 只在 ③ 划算。</b>GEMM 长到约 {us(gf['ar_ce_gemm'])} µs 时，它暴露出来的时间（重叠总时间 − GEMM 单独）只有默认 AllReduce 单独耗时的 {xf(gf['ar_exposed'])}；其他形态是 {rng(gf['ar_exposed_other'], xf)}，比默认串行还差。</li>
+</ul>
+<h3>GEMM 保留 · 通信变慢（256MB）</h3>
+<p class="note">GEMM 先发时 GEMM 基本不受影响，通信要等 GEMM 结束才走，所以变慢很多；通信先发时反过来被拖慢的是 GEMM（这里的 GEMM 保留含主机下发延迟，偏低，见下文）。</p>
+{geo_keep_table()}
+<h3>trace：通信的 CU kernel 排不上</h3>
+<div class="legend"><span><i class="sw alone"></i>GEMM kernel</span><span><i class="sw default"></i>通信的 CU kernel（握手、blit）</span><span><i class="sw ce"></i>SDMA 拷贝</span><span><i class="dash"></i>GEMM 单独跑时的结束位置</span></div>
+{geo_timelines()}
+<p>rocprofv3 trace 里（ce AllGather / AllToAll 256MB），GEMM 先发时，通信的第一个 kernel（1 个 workgroup 的握手）在 GEMM 开始后 {rng(gf['hs_gap'], us)} µs 下发，却到 {rng(gf['hs_end'], xf)} GEMM 单独时间、也就是 GEMM 结束时才完成；blit 和 SDMA 拷贝全排在 GEMM 之后，GEMM 自己没有一次迭代变慢。这些 GEMM 是 256 个 workgroup 的常驻 kernel，每个占满一个 CU（230–266 KB LDS、512 VGPR），GEMM 不结束就没有空 CU，最可能连一个 wave 都放不下；握手又要所有 rank 都到，只要一个 rank 的握手被挡住，大家都等。① 里握手和 blit 在 GEMM 下发前就跑完，通信几乎不受影响（{c1_comm}）；② 里收尾握手落在 GEMM 运行期间，也被卡到 GEMM 结束，所以只省下 SDMA 那一段。</p>
+<h3>两种推迟方式</h3>
+<p>第 2、6 节用的推迟方式是在后发一侧的 stream 上放一个 GPU sleep（1 个 workgroup 的空转 kernel）。GEMM 先发时这个 kernel 和 GEMM 同时起跑，像握手一样会挤掉 GEMM 的一个 workgroup：256MB 的 ③ ④ 里 GEMM 保留 {rng(gf['keep_gpu'], pct)}，主机方式下是 {rng(gf['keep_host'], pct)}。所以前面“GEMM 先发”的 GEMM 降速有一部分来自测量方式。主机方式也有偏差：后发一侧的计时包含主机下发延迟（trace 里约 20–30 µs，带 profiler），所以通信先发时 GEMM 保留偏低。两种方式的加速比结论一致，数据都在 <code>data/geo1</code>。</p>
+<h3>给通信留 CU：固定常驻 GEMM 的 grid</h3>
+<p>hipBLASLt 的 grid 无法从外部指定，这里改用 Primus-Turbo 的 Triton 常驻 GEMM（<code>primus_turbo/triton/gemm/gemm_kernel.py</code>，256×256×64 tile），把 grid 固定成 256、240、224、192 个 workgroup，其余 CU 留给通信，hipBLASLt 作对照（bench 的 <code>--gemm-grids</code>）。N = K = 4096，让最短形态的 M 也有多于 256 个 tile。所有点的正确性检查都通过。</p>
+{grid_table()}
+<p class="note">“对本 kernel 串行”= 同一个 GEMM 单独 + 通信单独；“对 hipBLASLt 串行”= hipBLASLt 做同样计算量的时间 + 通信单独，扣掉了 Triton kernel 本身比 hipBLASLt 慢的代价。AllToAll 和 AllGather 几乎相同，未列出。鼠标悬停看明细。</p>
+{grid_timelines()}
+<ul>
+<li><b>留 CU 有效。</b>同一个 Triton kernel，grid 从 256 降到 224，ce AllGather 在 ③ 里的通信变慢 {xf(gf['slow3'].get('triton-256'))} → {xf(gf['slow3'].get('triton-224'))}，加速比 {x2(gf['sp3'].get('triton-256'))} → {x2(gf['sp3'].get('triton-224'))}。trace 里 256 个 workgroup 时握手已经能插进去（Triton kernel 每个 CU 占的资源比 hipBLASLt 少），但 256-workgroup 的 blit 从 {us(b256 and b256['alone'])} µs 拖到 {us(b256 and b256['ov'])} µs，一直等到 GEMM 结束；224 个时 blit 跑在空出来的 32 个 CU 上，只要 {us(b224 and b224['ov'])} µs，通信在 GEMM 里面就做完了。</li>
+<li><b>默认 AllGather（CE-Scratch，多一次 256-workgroup 的拷出）要留得更多</b>：grid 256 / 240 / 224 / 192 时通信变慢依次是 {slow_default}。</li>
+<li><b>ReduceScatter / AllReduce 的 RCCL kernel 留 64 个 CU 也不够</b>，③ 里通信仍慢 {rng(gf['rsar'], xf)}。它们要的 CU 比这多（第 4 节限制 RCCL 的 CTA 数时 ReduceScatter 带宽也会崩）。</li>
+<li><b>但这个 Triton kernel 在 gfx1250 上只有 {rng(gf['tri_tf'], us)} TFLOPS，同样形状的 hipBLASLt 约 {us(gf['hip_tf'])}（③ 的 GEMM，grid 256–224）。</b>扣掉这部分后，只有 ce 同时启动 1:1 留出 16–32 个 CU 时（{rng(gf['t1_tri'], x2)}）比 hipBLASLt（{rng(gf['t1_hip'], x2)}）还快；③ 只有 {rng(gf['g3_tri'], x2)}，不如 hipBLASLt。要把留 CU 的思路用起来，需要一个和 hipBLASLt 一样快、grid 可控的常驻 GEMM，例如先在 gfx1250 上调好 Triton kernel 的配置。</li>
+<li><b>hipBLASLt 自己会随形状换 kernel。</b>N = K = 4096、M 很大时它选 {'/'.join(map(str, mw['gemm_wg'])) if mw else '—'} 个 workgroup 的多波 kernel，握手在第一波结束时（{xf(mw and mw['modes']['normal']['first_end'])} GEMM 单独时间）就完成，GEMM 慢 {pct(mw and mw['gemm_ov'] / mw['gemm_alone'] - 1)}，③ 达到 {rng(gf['g3_hip'], x2)}；N = K = 8192 时 ③ 的 GEMM 是 256 个 workgroup 的常驻 kernel，只有 {rng(gf['g3_8192'], x2)}。</li>
+</ul>
+<p class="note">数据在 <code>data/geo1</code>（四种形态，hipBLASLt，主机和 GPU sleep 两种推迟）和 <code>data/geo2</code>（Triton grid），trace 的 trace_summary.txt / trace_gemm.json 在同一目录，脚本 <code>scripts/prof_gemm.py</code>。</p>
+
+<h2 id="notes">8. 机制与注意事项</h2>
 <ul>
 <li><b>抢 CU。</b>trace 里的 GEMM（256MB 调参用例，M=4480）每个 CU 放一个 workgroup（260 KB LDS、512 VGPR），256 个 CU 从头占到尾。RCCL 的 CU kernel 挤进来后两边都变慢。</li>
 <li><b>默认 AllGather 256MB 虽然走 SDMA，实际仍是串行。</b>rocprofv3 trace 显示，CE-Scratch 路径的 SDMA 拷贝要等 GEMM 结束（约 338 µs）才开始，因为它前面的 rocclr blit / 同步 kernel 需要 CU。GEMM 让出 32 个 CU 后，拷贝在 42 µs 就开始。</li>
