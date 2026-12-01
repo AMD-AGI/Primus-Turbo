@@ -603,6 +603,7 @@ class DualwaveSwpTraits:
             self.WAVES_PER_EU,
             self.DAZ,
             self.DUALWAVE_SWP_MFMA_ROWSUM,
+            self.LSE_FP32_SUM,
             self.DUALWAVE_SWP_SETPRIO,
             self.DUALWAVE_SWP_ENABLE_STAGGER,
             self.EMIT_LSE,
@@ -744,6 +745,15 @@ def _make_dualwave_swp_traits(
     assert not (raw_q_scores and qk_mfma16), "RAW_Q_SCORES is the 32x32x16 score path's"
     assert not pv_mfma16 or head_dim_v == 128, "PV_MFMA16 maps P*V steps onto two 64-wide V d blocks"
     assert rows_per_wave == 32 or pv_mfma16, "64 rows per wave needs the 16x16x32 QK and P*V"
+    # Non-causal calls that write an LSE (emit_lse: the training forward) also keep an fp32 row sum of the unrounded P
+    # next to it, for the LSE they hand to the backward; a forward that records no LSE keeps the plain MFMA sum.
+    # The MFMA sum is of the bf16-rounded P, and O is normalised by it (numerator and denominator see the same
+    # values: O stays as accurate as a flat row's). For the LSE that rounding does not average out on a peaky row
+    # (the largest P of a row sits against a running reference, not the row max, so it carries a full bf16 rounding
+    # error), and the backward's P = exp(s - lse) is then off by the same factor. The sum is formed from the two
+    # 16-element halves of the 32x32 score layout, so it is keyed on that layout (not QK_MFMA16 / PV_MFMA16, whose
+    # per-lane layout differs) rather than on a head dim.
+    lse_fp32_sum = (not causal) and bool(emit_lse) and not qk_mfma16 and not pv_mfma16
 
     return DualwaveSwpTraits(
         BLOCK_M=block_m,
@@ -783,6 +793,7 @@ def _make_dualwave_swp_traits(
         WAVES_PER_EU=waves_per_eu,
         DAZ=bool(daz),
         DUALWAVE_SWP_MFMA_ROWSUM=dualwave_swp_mfma_rowsum,
+        LSE_FP32_SUM=lse_fp32_sum,
         # With one wave per SIMD there is no partner to arbitrate against.
         DUALWAVE_SWP_SETPRIO=bool(dualwave_swp_setprio) and rows_per_wave != 64,
         DUALWAVE_SWP_ENABLE_STAGGER=bool(dualwave_swp_enable_stagger),
@@ -928,7 +939,7 @@ class DualwaveKernelContext:
         self.mfma_acc_vec_type = Vec.make_type(16, fx.Float32)
         self.rowsum_acc_vec_type = Vec.make_type(4, fx.Float32)
         self.c_zero_v4f32 = Vec.filled(4, 0.0, fx.Float32)
-        self.c_zero_v8f32 = Vec.filled(8, 0.0, fx.Float32)
+        self.c_zero_v5f32 = Vec.filled(5, 0.0, fx.Float32)
 
         self.c_neg_inf = fx.Float32(float("-inf"))
         self.c_neg_floor = fx.Float32(-3.0e38)
@@ -2160,6 +2171,24 @@ class DualwaveKernelContext:
         Each 16-kv pack is one 16x16x32 MFMA against the ones A operand, which also folds the
         half-wave partner, so no permlane pair reduce is left; the fence keeps the packs from
         being hoisted and the scored fptrunc supplies the wait states."""
+        if const_expr(self.traits.LSE_FP32_SUM):
+            # element 4 of the 5-wide row sum (elements 0-3 are the MFMA accumulator): this lane's running fp32 sum of
+            # the unrounded P, one packed-add tree per tile (lane partners are folded once, in finish_lse_sum). It is a
+            # separate lane of the vector so the row-sum MFMA chain does not wait on these adds.
+            _halves = [
+                Vec.from_elements([as_mlir_value(x) for x in h], fx.Float32)
+                if isinstance(h, list)
+                else Vec(h)
+                for h in v_p
+            ]
+            lse_sum = _fadd(
+                Vec(l_row)[4],
+                _reduce_vec_tree(
+                    _fadd(_halves[0], _halves[1], self.fm_fast), _halves[0].numel, _fadd, self.fm_fast
+                ),
+                self.fm_fast,
+            )
+            l_row = Vec(l_row).shuffle(Vec(l_row), [0, 1, 2, 3]).ir_value()
         v_p = self.cast_p(v_p)
         p_lo_packs, p_hi_packs = v_p
         if const_expr(fence):
@@ -2187,6 +2216,9 @@ class DualwaveKernelContext:
                     self.rowsum_mma_atom,
                     self.rowsum_acc_vec_type,
                 )
+        if const_expr(self.traits.LSE_FP32_SUM):
+            lv = Vec(l_row)
+            l_row = Vec.from_elements([lv[0], lv[1], lv[2], lv[3], lse_sum], fx.Float32).ir_value()
         return v_p, l_row
 
     def finish_row_sum(self, l_row):
@@ -2204,6 +2236,11 @@ class DualwaveKernelContext:
                 out = ArithValue(fx.Index(self.pv16_owned_qt) == fx.Index(qt)).select(Vec(l_row)[4 * qt], out)
             return out
         return Vec(l_row)[0]
+
+    def finish_lse_sum(self, l_row):
+        """The fp32 row sum of the unrounded P (LSE_FP32_SUM): this lane's partial plus its half-wave partner's."""
+        lv = Vec(l_row)
+        return _lane_pair_reduce(lv[4], _fadd, self.fm_fast)
 
     def cast_p(self, v_p):
         traits = self.traits
@@ -2253,7 +2290,7 @@ class DualwaveKernelContext:
         )
         return fx.Float32(buffer_ops.buffer_load(_sink_rsrc, self.q_head_idx, vec_width=1, dtype=fx.Float32))
 
-    def finalize_o_scale(self, m_row, l_row):
+    def finalize_o_scale(self, m_row, l_row, l_lse=None):
         """Return (o_scale, m_out, l_out): the normalizing scale applied to the unnormalized O
         and the (max, denom) pair to store as LSE. m_row/l_row are in the log2 domain
         (l_row = sum_j 2^(s_j - m_row)).
@@ -2262,7 +2299,11 @@ class DualwaveKernelContext:
         value=0) into the denominator, mirroring sparse_mla_fwd._epi_scalars:
             mf = max(m_row, sink_log2);  af = 2^(m_row-mf);  st = 2^(sink_log2-mf)
             l_out = l_row*af + st;  O *= af/l_out  (sink's value=0 -> no O contribution)
-        Without HAS_SINK, af==1 and mf==m_row, so this is byte-identical to the plain 1/l path."""
+        Without HAS_SINK, af==1 and mf==m_row, so this is byte-identical to the plain 1/l path.
+
+        ``l_lse`` (LSE_FP32_SUM): the fp32 sum of the unrounded P, in the same log2 domain as l_row. It replaces
+        l_row only in the returned LSE denominator (rescaled by af and joined by the sink's st like l_row);
+        o_scale is always built from l_row, the sum the bf16 P and the MFMA numerator share."""
         if const_expr(self.traits.HAS_SINK):
             fm = self.fm_fast
             sink_log2 = _fmul(self.load_sink_h(), fx.Float32(LOG2E), fm)
@@ -2271,8 +2312,10 @@ class DualwaveKernelContext:
             st = fx.Float32(rocdl.exp2(T.f32, _fsub(sink_log2, mf, fm)))
             l_out = fx.Float32(_fadd(_fmul(l_row, af, fm), st, fm))
             o_scale = fx.Float32(_fmul(af, self.safe_l_inv(l_out), fm))
+            if l_lse is not None:
+                l_out = fx.Float32(_fadd(_fmul(l_lse, af, fm), st, fm))
             return o_scale, mf, l_out
-        return self.safe_l_inv(l_row), m_row, l_row
+        return self.safe_l_inv(l_row), m_row, (l_row if l_lse is None else l_lse)
 
     def scale_o(self, v_o, scale_scalar):
         if const_expr(self.traits.PV_AGPR):
