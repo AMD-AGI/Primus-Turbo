@@ -31,7 +31,7 @@ Variants (join with ``+``, e.g. ``cta16+cu32``):
     ctaN      a communicator pinned to N CTAs (``ncclConfig`` minCTAs = maxCTAs = N)
     ce        a communicator with ``NCCL_CTA_POLICY_ZERO`` and its buffers registered as its symmetric
               window: AllGather and AllToAll on the copy engines, AllReduce too with
-              RCCL_CE_ALLREDUCE=1; ReduceScatter stays on CUs. Left out of tp's forward chains
+              RCCL_CE_ALLREDUCE=1; ReduceScatter stays on CUs
     hiprio    a communicator on a high-priority stream
     cuN       the GEMM on a stream masked off N CUs (``hipExtStreamCreateWithCUMask``), left to RCCL
 
@@ -53,7 +53,7 @@ Cases:
     ddp        one --ddp-model layer's gradients all-reduced in buckets || its backward GEMMs
     moe        the EP all-to-all (RCCL, and DeepEP at --deepep-cus) || the local experts' grouped GEMMs
     mla        the MLA Ulysses latent AG-GEMM and GEMM-RS of bench_ag_gemm.py / bench_gemm_rs.py:
-               unfused, fused (FlyDSL) and stream overlap
+               unfused, fused (FlyDSL, MFMA only: not on gfx1250) and stream overlap
 
 Knobs read at process start come from the shell and are recorded in every --jsonl row:
 GPU_MAX_HW_QUEUES (streams beyond it share hardware queues and serialize), RCCL_CE_ALLREDUCE.
@@ -160,39 +160,86 @@ def _librccl():
     return lib
 
 
-class Window:
-    """A tensor like ``like`` (and holding its values) in ``ncclMemAlloc`` memory registered as a
-    symmetric window of ``group``'s communicator. torch's ``register_mem_pool(symm=True)`` does the
-    same, but its NCCL allocator is not built for RCCL. Registering is collective: every rank creates
-    the same sizes in the same order."""
+def _nccl_check(err, what):
+    if err:
+        raise RuntimeError(f"{what} returned ncclResult {err}")
 
-    def __init__(self, group, like):
-        self.lib = _librccl()
+
+class Window:
+    """``nbytes`` of ``ncclMemAlloc`` memory registered as a symmetric window of ``group``'s
+    communicator, as the byte tensor ``raw``. torch's ``register_mem_pool(symm=True)`` does the same,
+    but its NCCL allocator is not built for RCCL. Registering is collective: every rank registers the
+    same sizes in the same order."""
+
+    def __init__(self, group, nbytes):
+        lib = _librccl()
         dist.barrier(group=group, device_ids=[torch.cuda.current_device()])  # creates the communicator
-        self.comm = ctypes.c_void_p(group._get_backend(torch.device("cuda"))._comm_ptr())
-        nbytes = like.numel() * like.element_size()
-        self.ptr, self.win = ctypes.c_void_p(), ctypes.c_void_p()
-        self._check(self.lib.ncclMemAlloc(ctypes.byref(self.ptr), nbytes), "ncclMemAlloc")
-        self._check(
-            self.lib.ncclCommWindowRegister(
-                self.comm, self.ptr, nbytes, ctypes.byref(self.win), NCCL_WIN_COLL_SYMMETRIC
+        comm = ctypes.c_void_p(group._get_backend(torch.device("cuda"))._comm_ptr())
+        self.nbytes, self.ptr, self.win = nbytes, ctypes.c_void_p(), ctypes.c_void_p()
+        _nccl_check(lib.ncclMemAlloc(ctypes.byref(self.ptr), nbytes), "ncclMemAlloc")
+        _nccl_check(
+            lib.ncclCommWindowRegister(
+                comm, self.ptr, nbytes, ctypes.byref(self.win), NCCL_WIN_COLL_SYMMETRIC
             ),
             "ncclCommWindowRegister",
         )
         cai = {"shape": (nbytes,), "typestr": "|u1", "data": (self.ptr.value, False), "version": 3}
-        raw = torch.as_tensor(SimpleNamespace(__cuda_array_interface__=cai), device="cuda")
-        self.tensor = raw.view(like.dtype).view(like.shape)
-        self.tensor.copy_(like)
+        self.raw = torch.as_tensor(SimpleNamespace(__cuda_array_interface__=cai), device="cuda")
 
-    @staticmethod
-    def _check(err, what):
-        if err:
-            raise RuntimeError(f"{what} returned ncclResult {err}")
 
-    def free(self):
-        # On RCCL 2.32 ncclMemFree fails after ncclCommWindowDeregister (ncclUnhandledCudaError) and the
-        # process then aborts on a corrupted heap, so the window stays registered until the process exits
-        self.tensor = None
+class WindowPool:
+    """The windows of one communicator, leased out as tensors and given back. On RCCL 2.32
+    ncclMemFree fails after ncclCommWindowDeregister (ncclUnhandledCudaError) and the process then
+    aborts on a corrupted heap, so windows are never freed: a later lease reuses the smallest free
+    window that fits, and a process registers about as much as it ever holds at once."""
+
+    def __init__(self, group):
+        self.group, self.free, self.leased = group, [], {}
+
+    def lease(self, like):
+        """A tensor like ``like``, holding its values, at the start of a window."""
+        nbytes = like.numel() * like.element_size()
+        fits = [w for w in self.free if w.nbytes >= nbytes]
+        if fits:
+            win = min(fits, key=lambda w: w.nbytes)
+            self.free.remove(win)
+        else:
+            win = Window(self.group, nbytes)
+        t = win.raw[:nbytes].view(like.dtype).view(like.shape)
+        t.copy_(like)
+        self.leased[t.data_ptr()] = win
+        return t
+
+    def give_back(self, t):
+        self.free.append(self.leased.pop(t.data_ptr()))
+
+
+class CommBuffers:
+    """The named tensors a collective reads or writes. ``on(group)`` returns them, or on a copy-engine
+    communicator leased copies of them in its windows (RCCL takes the copy-engine path only for
+    registered buffers); a tensor named twice is leased once. ``release()`` gives the leases back."""
+
+    def __init__(self, env, **tensors):
+        self.env, self.own, self._leases = env, tensors, {}
+
+    def on(self, group):
+        pool = self.env.pools.get(group)
+        if pool is None:
+            return SimpleNamespace(**self.own)
+        if group not in self._leases:
+            leased = {}
+            for t in self.own.values():
+                if id(t) not in leased:
+                    leased[id(t)] = pool.lease(t)
+            self._leases[group] = {name: leased[id(t)] for name, t in self.own.items()}
+        return SimpleNamespace(**self._leases[group])
+
+    def release(self):
+        torch.cuda.synchronize()
+        for group, leased in self._leases.items():
+            for t in dict.fromkeys(leased.values()):
+                self.env.pools[group].give_back(t)
+        self._leases.clear()
 
 
 def cu_masked_stream(reserve, num_cus):
@@ -240,7 +287,7 @@ class Env:
         self.comm_stream = torch.cuda.Stream()
         self.streams = {0: torch.cuda.Stream()}
         self.groups = {DEFAULT_COMM: self.world}
-        self.ce_groups = set()
+        self.pools = {}
         self.cycles_per_us = _sleep_cycles_per_us()
         self.launch_sleep = int(args.launch_sleep_us * self.cycles_per_us)
         self._rate = None
@@ -257,7 +304,7 @@ class Env:
             opts.is_high_priority_stream = v.hiprio
             self.groups[v.comm_key] = dist.new_group(backend="nccl", pg_options=opts)
             if v.ce:
-                self.ce_groups.add(self.groups[v.comm_key])
+                self.pools[self.groups[v.comm_key]] = WindowPool(self.groups[v.comm_key])
         return self.groups[v.comm_key]
 
     def gemm_stream(self, v=None):
@@ -422,52 +469,38 @@ def check_pair(env, gemm, comm, gstream):
 
 
 class Coll:
-    """One collective on fixed buffers. ``nbytes`` is the AllGather output, the ReduceScatter input,
-    the AllReduce buffer or the per-rank AllToAll send buffer. A copy-engine communicator gets its own
-    copies of the buffers, registered as its symmetric window: RCCL takes the copy-engine path only
-    for registered buffers. ``release()`` drops them."""
+    """One collective on fixed buffers (``bufs``: ``inp`` and ``out``). ``nbytes`` is the AllGather
+    output, the ReduceScatter input, the AllReduce buffer or the per-rank AllToAll send buffer."""
 
     def __init__(self, env, kind, nbytes, dtype=torch.bfloat16):
         n = env.n
         numel = max(nbytes // dtype.itemsize // n, 1) * n
         self.env, self.kind, self.n, self.nbytes = env, kind, n, numel * dtype.itemsize
-        self._windows = {}
         if kind == "ag":
-            self.inp, self.out = rnd(numel // n, dtype=dtype), empty(numel, dtype=dtype)
+            inp, out = rnd(numel // n, dtype=dtype), empty(numel, dtype=dtype)
         elif kind == "rs":
-            self.inp, self.out = rnd(numel, dtype=dtype), empty(numel // n, dtype=dtype)
+            inp, out = rnd(numel, dtype=dtype), empty(numel // n, dtype=dtype)
         elif kind == "ar":
             # reduced in place: zeros stay finite however many times they are summed
-            self.inp = self.out = torch.zeros(numel, dtype=dtype, device="cuda")
+            inp = out = torch.zeros(numel, dtype=dtype, device="cuda")
         else:
-            self.inp, self.out = rnd(numel, dtype=dtype), empty(numel, dtype=dtype)
-
-    def buffers(self, group):
-        if group not in self.env.ce_groups:
-            return self.inp, self.out
-        if group not in self._windows:
-            inp = Window(group, self.inp)
-            self._windows[group] = (inp, inp if self.out is self.inp else Window(group, self.out))
-        return tuple(w.tensor for w in self._windows[group])
+            inp, out = rnd(numel, dtype=dtype), empty(numel, dtype=dtype)
+        self.bufs = CommBuffers(env, inp=inp, out=out)
 
     def fn(self, group):
         """The collective on ``group``; ``.out`` is the buffer it writes."""
-        inp, out = self.buffers(group)
+        b = self.bufs.on(group)
         call = {
-            "ag": lambda: dist.all_gather_into_tensor(out, inp, group=group),
-            "rs": lambda: dist.reduce_scatter_tensor(out, inp, group=group),
-            "ar": lambda: dist.all_reduce(out, group=group),
-            "a2a": lambda: dist.all_to_all_single(out, inp, group=group),
+            "ag": lambda: dist.all_gather_into_tensor(b.out, b.inp, group=group),
+            "rs": lambda: dist.reduce_scatter_tensor(b.out, b.inp, group=group),
+            "ar": lambda: dist.all_reduce(b.out, group=group),
+            "a2a": lambda: dist.all_to_all_single(b.out, b.inp, group=group),
         }[self.kind]
-        call.out = out
+        call.out = b.out
         return call
 
     def release(self):
-        torch.cuda.synchronize()
-        for windows in self._windows.values():
-            for w in dict.fromkeys(windows):
-                w.free()
-        self._windows.clear()
+        self.bufs.release()
 
     def busbw(self, us):
         """nccl-tests bus bandwidth, GB/s."""
@@ -574,50 +607,48 @@ class AgGemm:
 
     def __init__(self, env, T_l, K, N, chunks):
         n = env.n
-        self.env, self.x, self.w = env, rnd(T_l, K), rnd(N, K)
-        self.full, self.y = empty(n * T_l, K), empty(n * T_l, N)
-        self.chunks = {}
-        for k in chunks:
-            c = T_l // k
-            self.chunks[k] = [
-                (self.x[j * c : (j + 1) * c], empty(n * c, K), empty(n * c, N), torch.cuda.Event())
-                for j in range(k)
-            ]
+        self.env, self.w, self.y = env, rnd(N, K), empty(n * T_l, N)
+        gathered = {f"g{k}": empty(k, n * T_l // k, K) for k in chunks}
+        self.bufs = CommBuffers(env, x=rnd(T_l, K), full=empty(n * T_l, K), **gathered)
+        self.ys = {k: empty(k, n * T_l // k, N) for k in chunks}
+        self.events = {k: [torch.cuda.Event() for _ in range(k)] for k in chunks}
 
     def gemm(self):
-        torch.matmul(self.full, self.w.t(), out=self.y)
+        torch.matmul(self.bufs.own["full"], self.w.t(), out=self.y)
 
     def comm(self, group):
-        return lambda: dist.all_gather_into_tensor(self.full, self.x, group=group)
+        b = self.bufs.on(group)
+        return lambda: dist.all_gather_into_tensor(b.full, b.x, group=group)
 
     def serial(self, group):
-        ag = self.comm(group)
+        b, ag = self.bufs.on(group), self.comm(group)
 
         def fn():
             ag()
-            self.gemm()
+            torch.matmul(b.full, self.w.t(), out=self.y)
 
         return fn
 
     def pipelined(self, group, k):
         """k row chunks: the all-gathers on the comm stream, each chunk's GEMM once its rows land."""
-        chunks, cs, w = self.chunks[k], self.env.comm_stream, self.w
+        b, cs, w = self.bufs.on(group), self.env.comm_stream, self.w
+        xs, gs, ys, events = b.x.view(k, -1, b.x.shape[-1]), getattr(b, f"g{k}"), self.ys[k], self.events[k]
 
         def fn():
             cur = torch.cuda.current_stream()
             cs.wait_stream(cur)
             with torch.cuda.stream(cs):
-                for x, g, _, ev in chunks:
-                    dist.all_gather_into_tensor(g, x, group=group)
-                    ev.record(cs)
-            for _, g, y, ev in chunks:
-                cur.wait_event(ev)
-                torch.matmul(g, w.t(), out=y)
+                for j in range(k):
+                    dist.all_gather_into_tensor(gs[j], xs[j], group=group)
+                    events[j].record(cs)
+            for j in range(k):
+                cur.wait_event(events[j])
+                torch.matmul(gs[j], w.t(), out=ys[j])
 
         return fn
 
     def fused(self, ops, k):
-        x, w_kn = self.x, self.w.t().contiguous()
+        x, w_kn = self.bufs.own["x"], self.w.t().contiguous()
         streams, name = self.env.async_tp_streams(), self.env.world.group_name
 
         def fn():
@@ -645,32 +676,22 @@ class GemmRs:
 
     def __init__(self, env, T, K, N, chunks):
         n = env.n
-        self.env, self.a, self.w = env, rnd(T, K), rnd(N, K)
-        self.part, self.out = empty(T, N), empty(T // n, N)
-        self.chunks = {}
-        for k in chunks:
-            c = T // k
-            self.chunks[k] = [
-                (
-                    self.a[j * c : (j + 1) * c],
-                    self.part[j * c : (j + 1) * c],
-                    self.out[j * c // n : (j + 1) * c // n],
-                    torch.cuda.Event(),
-                )
-                for j in range(k)
-            ]
+        self.env, self.n, self.a, self.w = env, n, rnd(T, K), rnd(N, K)
+        self.bufs = CommBuffers(env, part=empty(T, N), out=empty(T // n, N))
+        self.events = {k: [torch.cuda.Event() for _ in range(k)] for k in chunks}
 
     def gemm(self):
-        torch.matmul(self.a, self.w.t(), out=self.part)
+        torch.matmul(self.a, self.w.t(), out=self.bufs.own["part"])
 
     def comm(self, group):
-        return lambda: dist.reduce_scatter_tensor(self.out, self.part, group=group)
+        b = self.bufs.on(group)
+        return lambda: dist.reduce_scatter_tensor(b.out, b.part, group=group)
 
     def serial(self, group):
-        rs = self.comm(group)
+        b, rs = self.bufs.on(group), self.comm(group)
 
         def fn():
-            self.gemm()
+            torch.matmul(self.a, self.w.t(), out=b.part)
             rs()
 
         return fn
@@ -678,7 +699,17 @@ class GemmRs:
     def pipelined(self, group, k):
         """k row chunks, rows relabelled so chunk j holds slice j of every rank's output block: each
         chunk's reduce-scatter on the comm stream under the next chunk's GEMM."""
-        chunks, cs, w = self.chunks[k], self.env.comm_stream, self.w
+        b, cs, w, n = self.bufs.on(group), self.env.comm_stream, self.w, self.n
+        c = self.a.shape[0] // k
+        chunks = [
+            (
+                self.a[j * c : (j + 1) * c],
+                b.part[j * c : (j + 1) * c],
+                b.out[j * c // n : (j + 1) * c // n],
+                ev,
+            )
+            for j, ev in enumerate(self.events[k])
+        ]
 
         def fn():
             cur = torch.cuda.current_stream()
@@ -693,7 +724,7 @@ class GemmRs:
         return fn
 
     def fused(self, ops, k):
-        a, out, w_kn = self.a, self.out, self.w.t().contiguous()
+        a, out, w_kn = self.a, self.bufs.own["out"], self.w.t().contiguous()
         streams, name = self.env.async_tp_streams(), self.env.world.group_name
 
         def fn():
@@ -995,16 +1026,11 @@ def case_tp(env, rep):
     cols = ("name", "variant", "gemm", "comm", "floor", *stages, "best/floor")
     linears = dense_linears(DenseModelConfigs[args.dense_model], n)
     tag = f"{args.dense_model} tp={n} seq={args.dense_seq}"
-    chain_variants = [v for v in variants if not v.ce]
-    if len(chain_variants) < len(variants):
-        rep.note(
-            "tp: the forward chains' buffers are not registered windows, so ce is left to the bulk pairs"
-        )
     for name, (K, N) in linears.items():
         op = AgGemm(env, T // n, K, N, chunks) if name in COLUMN_PARALLEL else GemmRs(env, T, K, N, chunks)
         tg = measure(env, gemm=op.gemm)["g"]
         tc = measure(env, comm=op.comm(env.world))["c"]
-        for v in chain_variants:
+        for v in variants:
             group, gs = env.group(v), env.gemm_stream(v)
             row = {"name": f"{tag} fwd {name} {op.label}", "variant": v.spec, "gemm": tg, "comm": tc}
             row.update(floor=max(tg, tc), M=T, N=N, K=K)
@@ -1018,6 +1044,7 @@ def case_tp(env, rep):
                         rep.note(f"tp: async-TP fused {name} num_splits={k} failed ({e}), skipped")
             row["best/floor"] = min(row[s] for s in stages if row.get(s) is not None) / row["floor"]
             rep.emit("tp", cols, row)
+        op.bufs.release()
         del op
         torch.cuda.empty_cache()
     for name in COLUMN_PARALLEL:
@@ -1088,7 +1115,7 @@ def case_ddp(env, rep):
         count = math.ceil(grads.nbytes / (mb * MB))
 
         def comm_of(group, mb=mb, grads=grads):
-            buckets = grads.buffers(group)[1].split(mb * MB // gd.itemsize)
+            buckets = grads.bufs.on(group).out.split(mb * MB // gd.itemsize)
 
             def fn():
                 for b in buckets:
@@ -1189,7 +1216,13 @@ def case_mla(env, rep):
     import bench_ag_gemm
     import bench_gemm_rs
 
+    from primus_turbo.pytorch.core.utils import is_gfx1250
+
     args, n, mbs = env.args, env.n, env.args.mbs
+    skip_fused = args.skip_fused
+    if not skip_fused and is_gfx1250():
+        rep.note("mla: the FlyDSL fused kernels are built on MFMA (gfx942/gfx950), skipped on gfx1250")
+        skip_fused = True
     pairs = []
     for model in args.mla_models:
         cfg = bench_ag_gemm.MODELS[model]
@@ -1219,7 +1252,7 @@ def case_mla(env, rep):
                 tc = measure(env, comm=coll.fn(env.world))["c"]
                 row = {"name": f"{tag} {label}", "gemm": tg, "comm": tc, "floor": max(tg, tc)}
                 row["unfused"] = measure(env, gemm=unfused)["g"]
-                if not args.skip_fused:
+                if not skip_fused:
                     row["fused"] = measure(env, gemm=fused)["g"]
                     row["fused/floor"] = row["fused"] / row["floor"]
                 rep.emit("mla", MLA_COLS, row)
@@ -1287,7 +1320,7 @@ def main():
             "cta16+cu32",
         ],
     )
-    parser.add_argument("--cta-sweep", nargs="+", type=int, default=[4, 8, 16, 32])
+    parser.add_argument("--cta-sweep", nargs="*", type=int, default=[4, 8, 16, 32])
     parser.add_argument("--baseline-gemm", nargs="+", type=int, default=[4096, 8192, 16384])
     parser.add_argument("--gemm-nk", type=int, default=8192)
     parser.add_argument("--gemm-dtype", default="bf16", choices=["bf16", "fp8"])

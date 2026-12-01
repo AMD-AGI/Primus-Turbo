@@ -6,3 +6,8 @@
 === 13:38:55 knobs_q8_rep exit 0
 [gpulock 13:38:55] done: exit 0, lock wait 0s, ran 28s; no other process on the locked GPUs
 [gpulock 13:38:55] REMINDER exclusive mode is still on and you have no further job queued. Other users go on after 5m without a job of yours, and the mode ends by itself after 15m. If you are done, end it now: gpulock exclusive --end
+remote: 
+remote: GitHub found 4 vulnerabilities on AMD-AGI/Primus-Turbo's default branch (2 high, 1 moderate, 1 low). To find out more, visit:        
+remote:      https://github.com/AMD-AGI/Primus-Turbo/security/dependabot        
+remote: 
+9aa8f5d4 bench(training): MI455X RCCL + GEMM overlap results: knobs_rep

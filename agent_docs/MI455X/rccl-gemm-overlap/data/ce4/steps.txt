@@ -1,0 +1,9 @@
+# ce windows from a per-communicator pool (every size in one process); RCCL_DDA_ENABLE=0 to take
+# AllGather <= 64 MB off the DDA kernel; tp's forward chains and mla on the ce communicator
+path_ce    300 RCCL_CE_ALLREDUCE=1,NCCL_DEBUG=INFO,NCCL_DEBUG_SUBSYS=ALL --cases baseline --colls ag ar a2a --sizes-mb 4 16 64 256 1024 --variants default ce --cta-sweep --baseline-gemm 1024 --warmup 1 --iters 2
+path_nodda 300 RCCL_DDA_ENABLE=0,RCCL_CE_ALLREDUCE=1,NCCL_DEBUG=INFO,NCCL_DEBUG_SUBSYS=ALL --cases baseline --colls ag ar a2a --sizes-mb 4 16 64 --variants default ce --cta-sweep --baseline-gemm 1024 --warmup 1 --iters 2
+pool_syn   600 RCCL_CE_ALLREDUCE=1 --cases synthetic --colls ag a2a ar --variants ce
+syn_nodda  420 RCCL_DDA_ENABLE=0,RCCL_CE_ALLREDUCE=1 --cases synthetic --colls ag ar --sizes-mb 4 16 64 --variants default ce
+tp         420 - --cases tp --variants default ce --skip-fused
+tp_nodda   420 RCCL_DDA_ENABLE=0 --cases tp --variants default ce --skip-fused
+mla        420 - --cases mla --variants default ce

@@ -1,0 +1,120 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 14:06:32.195000 1032 torch/distributed/run.py:982] 
+W1201 14:06:32.195000 1032 torch/distributed/run.py:982] *****************************************
+W1201 14:06:32.195000 1032 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 14:06:32.195000 1032 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== tp  (us, max over ranks, 4 ranks)
+name                                                      variant           gemm      comm     floor    serial     pipe2     pipe4  best/floor
+Llama-2-70B tp=4 seq=8192 fwd qkv AG->GEMM                default          142.7     151.1     151.1     302.1     294.9     370.0       1.95x
+Llama-2-70B tp=4 seq=8192 fwd qkv AG->GEMM                ce               142.7     151.1     151.1     264.5     293.6     368.4       1.75x
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+Llama-2-70B tp=4 seq=8192 fwd out GEMM->RS                default          156.2     143.4     156.2     312.7     396.2     515.3       2.00x
+Llama-2-70B tp=4 seq=8192 fwd out GEMM->RS                ce               156.2     143.4     156.2     503.4     761.6     748.7       3.22x
+Llama-2-70B tp=4 seq=8192 fwd gate_up AG->GEMM            default          817.8     149.8     817.8     964.7     969.7    1000.0       1.18x
+Llama-2-70B tp=4 seq=8192 fwd gate_up AG->GEMM            ce               817.8     149.8     817.8     934.0     973.6    1005.8       1.14x
+Llama-2-70B tp=4 seq=8192 fwd down GEMM->RS               default          421.5     143.7     421.5     569.1     654.4     760.6       1.35x
+Llama-2-70B tp=4 seq=8192 fwd down GEMM->RS               ce               421.5     143.7     421.5     767.8    1019.1    1004.3       1.82x
+
+== tp  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+Llama-2-70B tp=4 seq=8192 bwd qkv AG(x) || dgrad          default     none       176.6     151.2     176.6     151.2     311.8     226.3     311.8       11%     1.05x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv AG(x) || dgrad          default     gemm       176.6     151.2     176.6     151.2     315.9     194.4     271.5        9%     1.04x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv AG(x) || dgrad          ce          none       176.6     151.2     176.6     109.3     274.4     226.6     270.7       35%     1.19x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv AG(x) || dgrad          ce          gemm       176.6     151.2     176.6     109.3     273.7     194.2     228.9       41%     1.20x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv RS(dx) || wgrad         default     none       177.5     147.6     177.5     147.6     384.1     192.8     377.4      -40%     0.85x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv RS(dx) || wgrad         default     gemm       177.5     147.6     177.5     147.6     316.0     195.1     270.0        7%     1.03x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv RS(dx) || wgrad         ce          none       177.5     147.6     177.5     341.9     935.1     265.8     935.1     -413%     0.35x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv RS(dx) || wgrad         ce          gemm       177.5     147.6     177.5     341.9     942.4     186.6     896.3     -464%     0.34x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up AG(x) || dgrad      default     none       780.4     149.9     780.4     149.9     923.7     792.2     909.3        4%     1.01x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up AG(x) || dgrad      default     gemm       780.4     149.9     780.4     149.9     927.7     914.1     730.8        2%     1.00x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up AG(x) || dgrad      ce          none       780.4     149.9     780.4     109.3     891.9     795.1     875.6       26%     1.04x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up AG(x) || dgrad      ce          gemm       780.4     149.9     780.4     109.3     904.5     904.5     692.1       17%     1.03x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up RS(dx) || wgrad     default     none       820.2     144.1     820.2     144.1    1404.6    1380.4     931.9     -305%     0.69x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up RS(dx) || wgrad     default     gemm       820.2     144.1     820.2     144.1    1011.1     953.7     804.4      -32%     0.95x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up RS(dx) || wgrad     ce          none       820.2     144.1     820.2     342.0    1537.6    1197.6    1537.5     -398%     0.63x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up RS(dx) || wgrad     ce          gemm       820.2     144.1     820.2     342.0    1564.5     917.6    1356.9     -416%     0.62x         -
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+W1201 14:06:40.357000 1032 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 1199 closing signal SIGTERM
+W1201 14:06:40.357000 1032 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 1200 closing signal SIGTERM
+W1201 14:06:40.357000 1032 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 1201 closing signal SIGTERM
+E1201 14:06:40.671000 1032 torch/distributed/elastic/multiprocessing/api.py:1002] failed (exitcode: -11) local_rank: 0 (pid: 1198) of binary: /opt/venv/bin/python3
+Traceback (most recent call last):
+  File "/opt/venv/bin/torchrun", line 10, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 380, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1138, in main
+    run(args)
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1129, in run
+    elastic_launch(
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 197, in __call__
+    return launch_agent(
+           ^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 386, in launch_agent
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+======================================================
+/runs/ce4/bench.py FAILED
+------------------------------------------------------
+Failures:
+[1]:
+  time      : 2026-12-01_14:06:40
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 1 (local_rank: 1)
+  exitcode  : -15 (pid: 1199)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 1199
+[2]:
+  time      : 2026-12-01_14:06:40
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 2 (local_rank: 2)
+  exitcode  : -15 (pid: 1200)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 1200
+[3]:
+  time      : 2026-12-01_14:06:40
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 3 (local_rank: 3)
+  exitcode  : -15 (pid: 1201)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 1201
+------------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  time      : 2026-12-01_14:06:40
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 0 (local_rank: 0)
+  exitcode  : -11 (pid: 1198)  (SIGSEGV)
+  error_file: <N/A>
+  traceback : Signal 11 (SIGSEGV) received by PID 1198
+======================================================

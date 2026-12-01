@@ -1,0 +1,50 @@
+    376 AR DDA disqualified: RCCL_DDA_ENABLE=0
+    308 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+    252 Skipping CE AllReduce: count (1) is not divisible by nRanks (4)
+     76 Skipping CE AllReduce: count (2) is not divisible by nRanks (4)
+     72 AG DDA disqualified: RCCL_DDA_ENABLE=0 launchOrderImplicit=-2147483648 ncclGroupDepth=0
+     72 A2A DDA disqualified: RCCL_DDA_ENABLE=0 launchOrderImplicit=-2147483648 ncclGroupDepth=0
+     63 AllReduce: 4 Bytes -> Algo RING proto LL channel{Lo..Hi}={0..0} cgaClusterSize 0
+     36 Taking CE collective path for AlltoAll via registered windows
+     36 Taking CE collective path for AllReduce
+     36 Taking CE collective path for AllGather via registered windows
+     36 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=1 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+     36 AG CE-registered disqualified: ceAvailable=0 hasSysmem=0 symEligible=0 ceRegWindow=0
+     36 A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+     24 AR DDA disqualified: symk eligible
+     20 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=2 force=1
+     19 AllReduce: 8 Bytes -> Algo RING proto LL channel{Lo..Hi}={0..0} cgaClusterSize 0
+     12 AR symk disqualified: msgBytes=67108864 > symMaxR2=0
+     12 AR symk disqualified: msgBytes=4194304 > symMaxR2=0
+     12 AR symk disqualified: msgBytes=4194304 < symMinR2=8388608
+     12 AR symk disqualified: msgBytes=16777216 > symMaxR2=0
+     12 AG symk disqualified: totalBytes=67108864 > agSymMaxR2=2097152
+     12 AG symk disqualified: totalBytes=4194304 > agSymMaxR2=2097152
+     12 AG symk disqualified: totalBytes=16777216 > agSymMaxR2=2097152
+     12 AG CE-scratch disqualified: ceScratch=1 hasSysmem=0 ddaScratch=(nil) totalBytes=67108864 ddaScratchBytes=0 forceCe=1 agCeNonRegWindow=0
+     12 AG CE-scratch disqualified: ceScratch=1 hasSysmem=0 ddaScratch=(nil) totalBytes=4194304 ddaScratchBytes=0 forceCe=1 agCeNonRegWindow=0
+     12 AG CE-scratch disqualified: ceScratch=1 hasSysmem=0 ddaScratch=(nil) totalBytes=16777216 ddaScratchBytes=0 forceCe=1 agCeNonRegWindow=0
+     12 AG CE-scratch disqualified: ceScratch=0 hasSysmem=0 ddaScratch=(nil) totalBytes=67108864 ddaScratchBytes=0 forceCe=1 agCeNonRegWindow=0
+     12 AG CE-scratch disqualified: ceScratch=0 hasSysmem=0 ddaScratch=(nil) totalBytes=4194304 ddaScratchBytes=0 forceCe=1 agCeNonRegWindow=0
+     12 AG CE-scratch disqualified: ceScratch=0 hasSysmem=0 ddaScratch=(nil) totalBytes=16777216 ddaScratchBytes=0 forceCe=1 agCeNonRegWindow=0
+      9 AlltoAll impl selected: algo Direct
+      9 AlltoAll impl selected: algo CE
+      9 AllReduce impl selected: algo CE
+      9 AllGather impl selected: algo CE
+      3 HIP failure 'invalid argument' at /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/include/alloc.h:809
+      3 HIP failure 'invalid argument' at /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/include/alloc.h:789
+      3 AlltoAll [Copy Engine]: 4194304 Bytes -> hipMemcpy
+      3 AlltoAll [Copy Engine]: 16777216 Bytes -> hipMemcpy
+      3 AlltoAll [Copy Engine]: 1048576 Bytes -> hipMemcpy
+      3 AllReduce: 67108864 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..255} cgaClusterSize 0
+      3 AllReduce: 4194304 Bytes -> Algo RING proto LL128 channel{Lo..Hi}={0..255} cgaClusterSize 0
+      3 AllReduce: 16777216 Bytes -> Algo RING proto LL128 channel{Lo..Hi}={0..255} cgaClusterSize 0
+      3 AllReduce [Copy Engine]: 67108864 Bytes -> hipMemcpy
+      3 AllReduce [Copy Engine]: 4194304 Bytes -> hipMemcpy
+      3 AllReduce [Copy Engine]: 16777216 Bytes -> hipMemcpy
+      3 AllGather: 4194304 Bytes -> Algo RING proto LL128 channel{Lo..Hi}={0..255} cgaClusterSize 0
+      3 AllGather: 16777216 Bytes -> Algo RING proto LL128 channel{Lo..Hi}={0..255} cgaClusterSize 0
+      3 AllGather: 1048576 Bytes -> Algo RING proto LL channel{Lo..Hi}={0..255} cgaClusterSize 0
+      3 AllGather [Copy Engine]: 4194304 Bytes -> hipMemcpy
+      3 AllGather [Copy Engine]: 16777216 Bytes -> hipMemcpy
+      3 AllGather [Copy Engine]: 1048576 Bytes -> hipMemcpy

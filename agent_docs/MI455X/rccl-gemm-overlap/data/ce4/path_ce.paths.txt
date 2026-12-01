@@ -1,0 +1,74 @@
+    500 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+    404 Skipping CE AllReduce: count (1) is not divisible by nRanks (4)
+    124 Skipping CE AllReduce: count (2) is not divisible by nRanks (4)
+    101 AllReduce: 4 Bytes -> Algo RING proto LL channel{Lo..Hi}={0..0} cgaClusterSize 0
+     60 Taking CE collective path for AlltoAll via registered windows
+     60 A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+     48 Taking CE collective path for AlltoAll via DDA scratch, count=N
+     48 AR DDA disqualified: symk eligible
+     36 Taking CE collective path for AllReduce
+     31 AllReduce: 8 Bytes -> Algo RING proto LL channel{Lo..Hi}={0..0} cgaClusterSize 0
+     28 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=2 force=1
+     24 Taking CE collective path for AllGather via registered windows
+     24 AllReduce: taking DDA fabric LL128 path: nRanks=4 nNodes=1 count=N datatype=9 bytes=4194304
+     24 AllReduce: taking DDA fabric LL128 one-shot path: nRanks=4 nNodes=1 count=N datatype=9 bytes=4194304
+     24 AllGather: taking DDA fabric LL128 path: nRanks=4 nNodes=1 sendcount=N datatype=9 totalBytes=67108864
+     24 AllGather: taking DDA fabric LL128 path: nRanks=4 nNodes=1 sendcount=N datatype=9 totalBytes=4194304
+     24 AllGather: taking DDA fabric LL128 path: nRanks=4 nNodes=1 sendcount=N datatype=9 totalBytes=16777216
+     24 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=1 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+     24 AG DDA disqualified: totalBytes=268435456 > entryThreshold=67108864
+     24 AG DDA disqualified: totalBytes=1073741824 > entryThreshold=67108864
+     24 A2A DDA disqualified: totalBytes=67108864 > entryThreshold=1048576
+     24 A2A DDA disqualified: totalBytes=4194304 > entryThreshold=1048576
+     24 A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+     24 A2A DDA disqualified: totalBytes=16777216 > entryThreshold=1048576
+     24 A2A DDA disqualified: totalBytes=1073741824 > entryThreshold=1048576
+     18 AllGather impl selected: algo DDA
+     15 AlltoAll impl selected: algo CE
+     12 Taking CE collective path for AllGather via DDA scratch, count=N
+     12 AlltoAll impl selected: algo CE-Scratch
+     12 AllReduce: taking DDA fabric LL128 two-shot path: nRanks=4 nNodes=1 count=N datatype=9 bytes=16777216
+     12 AllReduce: taking DDA fabric LL128 path: nRanks=4 nNodes=1 count=N datatype=9 bytes=16777216
+     12 AR symk disqualified: msgBytes=67108864 > symMaxR2=0
+     12 AR symk disqualified: msgBytes=4194304 > symMaxR2=0
+     12 AR symk disqualified: msgBytes=4194304 < symMinR2=8388608
+     12 AR symk disqualified: msgBytes=268435456 > symMaxR2=0
+     12 AR symk disqualified: msgBytes=16777216 > symMaxR2=0
+     12 AR symk disqualified: msgBytes=1073741824 > symMaxR2=0
+     12 AR DDA disqualified: msgBytes=67108864 > entryThreshold=33554432
+     12 AR DDA disqualified: msgBytes=268435456 > entryThreshold=33554432
+     12 AR DDA disqualified: msgBytes=1073741824 > entryThreshold=33554432
+     12 AR CE-registered disqualified: ceAvailable=1(graphAllowed=1 bufOk=1 opOk=1 countDiv=1 archEnabled=1) ceRegInWindow=0 hasSysmem=0 CTAPolicy=2 force=1
+     12 AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=1 archEnabled=1) ceRegInWindow=0 hasSysmem=0 CTAPolicy=0 force=1
+     12 AG symk disqualified: totalBytes=67108864 > agSymMaxR2=2097152
+     12 AG symk disqualified: totalBytes=4194304 > agSymMaxR2=2097152
+     12 AG symk disqualified: totalBytes=268435456 > agSymMaxR2=2097152
+     12 AG symk disqualified: totalBytes=16777216 > agSymMaxR2=2097152
+     12 AG symk disqualified: totalBytes=1073741824 > agSymMaxR2=2097152
+     12 AG CE-scratch disqualified: ceScratch=1 hasSysmem=0 ddaScratch=P totalBytes=1073741824 ddaScratchBytes=268435456 forceCe=1 agCeNonRegWindow=0
+     12 AG CE-scratch disqualified: ceScratch=0 hasSysmem=0 ddaScratch=P totalBytes=268435456 ddaScratchBytes=268435456 forceCe=1 agCeNonRegWindow=0
+     12 AG CE-scratch disqualified: ceScratch=0 hasSysmem=0 ddaScratch=P totalBytes=1073741824 ddaScratchBytes=268435456 forceCe=1 agCeNonRegWindow=0
+     12 AG CE-registered disqualified: ceAvailable=0 hasSysmem=0 symEligible=0 ceRegWindow=0
+      9 AllReduce impl selected: algo DDA
+      9 AllReduce impl selected: algo CE
+      6 AlltoAll [Copy Engine]: 67108864 Bytes -> hipMemcpy
+      6 AlltoAll [Copy Engine]: 4194304 Bytes -> hipMemcpy
+      6 AlltoAll [Copy Engine]: 16777216 Bytes -> hipMemcpy
+      6 AlltoAll [Copy Engine]: 1048576 Bytes -> hipMemcpy
+      6 AllReduce: 1073741824 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..255} cgaClusterSize 0
+      6 AllGather impl selected: algo CE
+      6 AllGather [Copy Engine]: 67108864 Bytes -> hipMemcpy
+      3 AlltoAll impl selected: algo Direct
+      3 AlltoAll [Copy Engine]: 268435456 Bytes -> hipMemcpy
+      3 AllReduce: 67108864 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..255} cgaClusterSize 0
+      3 AllReduce: 268435456 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..255} cgaClusterSize 0
+      3 AllReduce [Copy Engine]: 67108864 Bytes -> hipMemcpy
+      3 AllReduce [Copy Engine]: 268435456 Bytes -> hipMemcpy
+      3 AllReduce [Copy Engine]: 16777216 Bytes -> hipMemcpy
+      3 AllGather: 268435456 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..255} cgaClusterSize 0
+      3 AllGather impl selected: algo CE-Scratch
+      3 AllGather [Copy Engine]: 268435456 Bytes -> hipMemcpy
+      2 HIP failure 'invalid argument' at /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/include/alloc.h:809
+      2 HIP failure 'invalid argument' at /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/include/alloc.h:789
+      1 HIP failure 'unknown error' at /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/dev_runtime.cc:367
+      1 /__w/rockrel/rockrel/build/comm-libs/rccl/build/hipify/src/dev_runtime.cc:838 HIP failure 'invalid argument'

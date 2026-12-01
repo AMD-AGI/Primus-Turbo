@@ -1,0 +1,164 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 14:06:52.288000 1543 torch/distributed/run.py:982] 
+W1201 14:06:52.288000 1543 torch/distributed/run.py:982] *****************************************
+W1201 14:06:52.288000 1543 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 14:06:52.288000 1543 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+[rank0]:W1201 14:06:54.078000 1709 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank0]:W1201 14:06:54.079000 1709 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 14:06:54.080000 1709 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 14:06:54.080000 1709 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 14:06:54.080000 1709 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 14:06:54.080000 1709 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 14:06:54.080000 1709 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 14:06:54.142000 1710 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank1]:W1201 14:06:54.143000 1710 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 14:06:54.143000 1710 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 14:06:54.143000 1710 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 14:06:54.143000 1710 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 14:06:54.143000 1710 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 14:06:54.143000 1710 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 14:06:54.158000 1711 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank2]:W1201 14:06:54.160000 1711 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 14:06:54.160000 1711 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 14:06:54.160000 1711 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 14:06:54.160000 1711 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 14:06:54.160000 1711 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 14:06:54.160000 1711 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 14:06:54.163000 1712 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank3]:W1201 14:06:54.164000 1712 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 14:06:54.165000 1712 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 14:06:54.165000 1712 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 14:06:54.165000 1712 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 14:06:54.165000 1712 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 14:06:54.165000 1712 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+mla: the FlyDSL fused kernels are built on MFMA (gfx942/gfx950), skipped on gfx1250
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== mla  (us, max over ranks, 4 ranks)
+name                                                            gemm      comm     floor   unfused     fused  fused/floor
+deepseek-v3 ulysses=4 seq=32768 fwd AG-GEMM                    752.8     157.6     752.8    1234.1         -            -
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+deepseek-v3 ulysses=4 seq=32768 bwd dgrad                      395.7     144.9     395.7    1191.0         -            -
+deepseek-v3 ulysses=4 seq=32768 bwd dgrad + wgrad              871.7     143.1     871.7    1611.4         -            -
+kimi-k2 ulysses=4 seq=32768 fwd AG-GEMM                        367.4     149.7     367.4     694.3         -            -
+kimi-k2 ulysses=4 seq=32768 bwd dgrad                          226.1     142.9     226.1     715.4         -            -
+kimi-k2 ulysses=4 seq=32768 bwd dgrad + wgrad                  557.0     144.4     557.0     990.0         -            -
+
+== mla  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+deepseek-v3 ulysses=4 seq=32768 fwd AG-GEMM               default     none       752.8     157.6     752.8     157.6    1024.9    1021.1     576.9      -73%     0.89x         -
+deepseek-v3 ulysses=4 seq=32768 fwd AG-GEMM               default     gemm       752.8     157.6     752.8     157.6     912.2     910.6     353.6       -1%     1.00x         -
+deepseek-v3 ulysses=4 seq=32768 fwd AG-GEMM               ce          none       752.8     157.6     752.8     110.5    1010.0    1009.7     502.8      -63%     0.90x         -
+deepseek-v3 ulysses=4 seq=32768 fwd AG-GEMM               ce          gemm       752.8     157.6     752.8     110.5     898.1     898.1     307.3        8%     1.01x         -
+deepseek-v3 ulysses=4 seq=32768 bwd dgrad                 default     none       395.7     144.9     395.7     144.9     576.0     576.0     436.3      -24%     0.94x         -
+deepseek-v3 ulysses=4 seq=32768 bwd dgrad                 default     gemm       395.7     144.9     395.7     144.9     555.8     555.8     360.2      -10%     0.97x         -
+deepseek-v3 ulysses=4 seq=32768 bwd dgrad                 ce          none       395.7     144.9     395.7     327.7    1034.9     597.2    1034.9     -341%     0.52x         -
+deepseek-v3 ulysses=4 seq=32768 bwd dgrad                 ce          gemm       395.7     144.9     395.7     327.7    1039.3     507.3     936.4     -344%     0.52x         -
+deepseek-v3 ulysses=4 seq=32768 bwd dgrad + wgrad         default     none       871.7     143.1     871.7     143.1    1061.7    1061.7     495.9      -33%     0.96x         -
+deepseek-v3 ulysses=4 seq=32768 bwd dgrad + wgrad         default     gemm       871.7     143.1     871.7     143.1    1090.7    1090.7     304.2      -53%     0.93x         -
+deepseek-v3 ulysses=4 seq=32768 bwd dgrad + wgrad         ce          none       871.7     143.1     871.7     328.6    1261.2    1261.1    1078.5     -172%     0.80x         -
+deepseek-v3 ulysses=4 seq=32768 bwd dgrad + wgrad         ce          gemm       871.7     143.1     871.7     328.6    1299.1    1299.1     853.9     -199%     0.78x         -
+kimi-k2 ulysses=4 seq=32768 fwd AG-GEMM                   default     none       367.4     149.7     367.4     149.7     439.8     377.4     439.5       52%     1.18x         -
+kimi-k2 ulysses=4 seq=32768 fwd AG-GEMM                   default     gemm       367.4     149.7     367.4     149.7     474.0     424.0     381.0       29%     1.09x         -
+kimi-k2 ulysses=4 seq=32768 fwd AG-GEMM                   ce          none       367.4     149.7     367.4     108.5     445.4     434.2     386.1       48%     1.16x         -
+kimi-k2 ulysses=4 seq=32768 fwd AG-GEMM                   ce          gemm       367.4     149.7     367.4     108.5     422.1     418.5     328.8       63%     1.23x         -
+kimi-k2 ulysses=4 seq=32768 bwd dgrad                     default     none       226.1     142.9     226.1     142.9     472.9     472.6     295.9      -73%     0.78x         -
+kimi-k2 ulysses=4 seq=32768 bwd dgrad                     default     gemm       226.1     142.9     226.1     142.9     366.1     366.1     258.4        2%     1.01x         -
+kimi-k2 ulysses=4 seq=32768 bwd dgrad                     ce          none       226.1     142.9     226.1     329.0     921.5     348.9     921.3     -387%     0.40x         -
+kimi-k2 ulysses=4 seq=32768 bwd dgrad                     ce          gemm       226.1     142.9     226.1     329.0     924.7     286.9     866.6     -389%     0.40x         -
+kimi-k2 ulysses=4 seq=32768 bwd dgrad + wgrad             default     none       557.0     144.4     557.0     144.4     834.7     834.5     377.8      -92%     0.84x         -
+kimi-k2 ulysses=4 seq=32768 bwd dgrad + wgrad             default     gemm       557.0     144.4     557.0     144.4     719.5     719.5     262.6      -13%     0.97x         -
+kimi-k2 ulysses=4 seq=32768 bwd dgrad + wgrad             ce          none       557.0     144.4     557.0     327.6     944.4     787.0     944.4     -168%     0.74x         -
+kimi-k2 ulysses=4 seq=32768 bwd dgrad + wgrad             ce          gemm       557.0     144.4     557.0     327.6     953.1     820.8     812.3     -174%     0.74x         -
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+corrupted double-linked list
+W1201 14:07:02.950000 1543 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 1710 closing signal SIGTERM
+W1201 14:07:02.951000 1543 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 1711 closing signal SIGTERM
+W1201 14:07:02.951000 1543 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 1712 closing signal SIGTERM
+E1201 14:07:03.165000 1543 torch/distributed/elastic/multiprocessing/api.py:1002] failed (exitcode: -11) local_rank: 0 (pid: 1709) of binary: /opt/venv/bin/python3
+Traceback (most recent call last):
+  File "/opt/venv/bin/torchrun", line 10, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 380, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1138, in main
+    run(args)
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1129, in run
+    elastic_launch(
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 197, in __call__
+    return launch_agent(
+           ^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 386, in launch_agent
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+======================================================
+/runs/ce4/bench.py FAILED
+------------------------------------------------------
+Failures:
+[1]:
+  time      : 2026-12-01_14:07:03
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 1 (local_rank: 1)
+  exitcode  : -15 (pid: 1710)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 1710
+[2]:
+  time      : 2026-12-01_14:07:03
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 2 (local_rank: 2)
+  exitcode  : -6 (pid: 1711)  (SIGABRT)
+  error_file: <N/A>
+  traceback : Signal 6 (SIGABRT) received by PID 1711
+[3]:
+  time      : 2026-12-01_14:07:03
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 3 (local_rank: 3)
+  exitcode  : -15 (pid: 1712)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 1712
+------------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  time      : 2026-12-01_14:07:02
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 0 (local_rank: 0)
+  exitcode  : -11 (pid: 1709)  (SIGSEGV)
+  error_file: <N/A>
+  traceback : Signal 11 (SIGSEGV) received by PID 1709
+======================================================

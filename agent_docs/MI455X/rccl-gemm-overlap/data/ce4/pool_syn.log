@@ -1,0 +1,164 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 14:05:57.363000 521 torch/distributed/run.py:982] 
+W1201 14:05:57.363000 521 torch/distributed/run.py:982] *****************************************
+W1201 14:05:57.363000 521 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 14:05:57.363000 521 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: RCCL_CE_ALLREDUCE=1 TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== synthetic  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+AllGather 4MB x0.5 (M=128)                                ce          none        34.2      27.1      34.2      24.0      66.0      62.1      64.1      -17%     0.93x      PASS
+AllGather 4MB x0.5 (M=128)                                ce          gemm        34.2      27.1      34.2      24.0      68.1      51.3      57.5      -26%     0.90x      PASS
+AllGather 4MB x0.5 (M=128)                                ce          comm        34.2      27.1      34.2      24.0      51.6      44.0      32.5       48%     1.19x      PASS
+AllGather 4MB x1 (M=256)                                  ce          none        57.9      27.1      57.9      25.3      86.1      86.1      78.7       -4%     0.99x      PASS
+AllGather 4MB x1 (M=256)                                  ce          gemm        57.9      27.1      57.9      25.3      86.1      66.2      67.4       -4%     0.99x      PASS
+AllGather 4MB x1 (M=256)                                  ce          comm        57.9      27.1      57.9      25.3      71.3      63.3      34.4       67%     1.19x      PASS
+AllGather 4MB x2 (M=768)                                  ce          none       189.5      27.1     189.5      25.9     195.8     195.6      45.3       77%     1.11x      PASS
+AllGather 4MB x2 (M=768)                                  ce          gemm       189.5      27.1     189.5      25.9     188.7     188.7      47.8      103%     1.15x      PASS
+AllGather 4MB x2 (M=768)                                  ce          comm       189.5      27.1     189.5      25.9     199.7     192.0      35.2       83%     1.08x      PASS
+AllGather 16MB x0.5 (M=128)                               ce          none        34.2      38.5      34.2      37.8      86.9      69.7      86.5      -42%     0.84x      PASS
+AllGather 16MB x0.5 (M=128)                               ce          gemm        34.2      38.5      34.2      37.8      89.3      51.8      78.6      -65%     0.81x      PASS
+AllGather 16MB x0.5 (M=128)                               ce          comm        34.2      38.5      34.2      37.8      60.7      49.9      41.0       41%     1.20x      PASS
+AllGather 16MB x1 (M=256)                                 ce          none        58.1      38.5      58.1      38.7     105.5      97.2     100.3      -23%     0.92x      PASS
+AllGather 16MB x1 (M=256)                                 ce          gemm        58.1      38.5      58.1      38.7     106.3      69.4      87.6      -25%     0.91x      PASS
+AllGather 16MB x1 (M=256)                                 ce          comm        58.1      38.5      58.1      38.7      80.6      69.9      44.6       55%     1.20x      PASS
+AllGather 16MB x2 (M=1280)                                ce          none        88.1      38.5      88.1      38.3     149.1     148.9     135.7      -58%     0.85x      PASS
+AllGather 16MB x2 (M=1280)                                ce          gemm        88.1      38.5      88.1      38.3     140.2      87.2     116.2      -35%     0.90x      PASS
+AllGather 16MB x2 (M=1280)                                ce          comm        88.1      38.5      88.1      38.3     108.1      97.5      45.7       64%     1.17x      PASS
+AllGather 64MB x0.5 (M=384)                               ce          none        62.1      69.8      62.1      69.3     212.5      93.6     212.2     -130%     0.62x      PASS
+AllGather 64MB x0.5 (M=384)                               ce          gemm        62.1      69.8      62.1      69.3     214.6      72.1     194.9     -177%     0.61x      PASS
+AllGather 64MB x0.5 (M=384)                               ce          comm        62.1      69.8      62.1      69.3     113.2      94.2      78.5       36%     1.17x      PASS
+AllGather 64MB x1 (M=1152)                                ce          none        80.3      69.8      80.3      69.0     240.3     169.1     239.7     -129%     0.62x      PASS
+AllGather 64MB x1 (M=1152)                                ce          gemm        80.3      69.8      80.3      69.0     245.3      82.6     223.3     -158%     0.61x      PASS
+AllGather 64MB x1 (M=1152)                                ce          comm        80.3      69.8      80.3      69.0     133.9     115.5      77.1       31%     1.12x      PASS
+AllGather 64MB x2 (M=2304)                                ce          none       152.5      69.8     152.5      69.2     314.5     266.6     310.6     -132%     0.71x      PASS
+AllGather 64MB x2 (M=2304)                                ce          gemm       152.5      69.8     152.5      69.2     316.8     159.8     276.9     -135%     0.70x      PASS
+AllGather 64MB x2 (M=2304)                                ce          comm       152.5      69.8     152.5      69.2     207.6     188.7      77.0       28%     1.07x      PASS
+AllGather 256MB x0.5 (M=1920)                             ce          none       109.9     252.2     109.9     174.2     270.2     163.0     270.2       84%     1.34x      PASS
+AllGather 256MB x0.5 (M=1920)                             ce          gemm       109.9     252.2     109.9     174.2     275.4     117.9     246.4      105%     1.31x      PASS
+AllGather 256MB x0.5 (M=1920)                             ce          comm       109.9     252.2     109.9     174.2     195.5     117.2     195.5      152%     1.85x      PASS
+AllGather 256MB x1 (M=4480)                               ce          none       274.8     252.2     274.8     174.6     436.9     290.1     433.6       36%     1.21x      PASS
+AllGather 256MB x1 (M=4480)                               ce          gemm       274.8     252.2     274.8     174.6     441.4     323.7     371.3       42%     1.19x      PASS
+AllGather 256MB x1 (M=4480)                               ce          comm       274.8     252.2     274.8     174.6     360.0     281.2     360.0       88%     1.46x      PASS
+AllGather 256MB x2 (M=8960)                               ce          none       510.2     252.2     510.2     174.3     768.5     768.4     661.9       -2%     0.99x      PASS
+AllGather 256MB x2 (M=8960)                               ce          gemm       510.2     252.2     510.2     174.3     667.9     580.2     538.4       37%     1.14x      PASS
+AllGather 256MB x2 (M=8960)                               ce          comm       510.2     252.2     510.2     174.3     586.9     520.5     586.9       93%     1.30x      PASS
+AllGather 1024MB x0.5 (M=5888)                            ce          none       335.7     656.5     335.7     553.0     719.1     458.5     719.1       81%     1.38x      PASS
+AllGather 1024MB x0.5 (M=5888)                            ce          gemm       335.7     656.5     335.7     553.0     722.2     458.5     636.7      107%     1.37x      PASS
+AllGather 1024MB x0.5 (M=5888)                            ce          comm       335.7     656.5     335.7     553.0     620.1     384.0     620.1      111%     1.60x      PASS
+AllGather 1024MB x1 (M=11648)                             ce          none       685.2     656.5     685.2     554.7     811.5     811.3     792.6       81%     1.65x      PASS
+AllGather 1024MB x1 (M=11648)                             ce          gemm       685.2     656.5     685.2     554.7     891.2     824.7     718.4       88%     1.51x      PASS
+AllGather 1024MB x1 (M=11648)                             ce          comm       685.2     656.5     685.2     554.7     902.4     737.1     706.6       89%     1.49x      PASS
+AllGather 1024MB x2 (M=23168)                             ce          none      1382.1     656.5    1382.1     554.3    1479.3    1479.2     894.9       85%     1.38x      PASS
+AllGather 1024MB x2 (M=23168)                             ce          gemm      1382.1     656.5    1382.1     554.3    1441.5    1441.5     885.8       91%     1.41x      PASS
+AllGather 1024MB x2 (M=23168)                             ce          comm      1382.1     656.5    1382.1     554.3    1578.8    1413.7     700.2       93%     1.29x      PASS
+AllToAll 4MB x0.5 (M=256)                                 ce          none        57.4      44.8      57.4      41.3      84.3      77.2      84.3       40%     1.21x      PASS
+AllToAll 4MB x0.5 (M=256)                                 ce          gemm        57.4      44.8      57.4      41.3      89.3      64.9      72.2       30%     1.15x      PASS
+AllToAll 4MB x0.5 (M=256)                                 ce          comm        57.4      44.8      57.4      41.3      81.6      63.4      81.6       62%     1.25x      PASS
+AllToAll 4MB x1 (M=512)                                   ce          none        77.3      44.8      77.3      41.5     104.6      97.4     103.2       39%     1.17x      PASS
+AllToAll 4MB x1 (M=512)                                   ce          gemm        77.3      44.8      77.3      41.5     112.4      86.0      90.5       22%     1.09x      PASS
+AllToAll 4MB x1 (M=512)                                   ce          comm        77.3      44.8      77.3      41.5      96.2      78.4      96.2       77%     1.27x      PASS
+AllToAll 4MB x2 (M=1536)                                  ce          none        95.6      44.8      95.6      42.2     137.3     137.2     123.7        7%     1.02x      PASS
+AllToAll 4MB x2 (M=1536)                                  ce          gemm        95.6      44.8      95.6      42.2     129.7     100.2     103.9       24%     1.08x      PASS
+AllToAll 4MB x2 (M=1536)                                  ce          comm        95.6      44.8      95.6      42.2     129.1     102.1     129.1       34%     1.09x      PASS
+AllToAll 16MB x0.5 (M=256)                                ce          none        58.1      62.3      58.1      55.6      95.5      78.6      95.4       43%     1.26x      PASS
+AllToAll 16MB x0.5 (M=256)                                ce          gemm        58.1      62.3      58.1      55.6      99.7      64.7      82.9       47%     1.21x      PASS
+AllToAll 16MB x0.5 (M=256)                                ce          comm        58.1      62.3      58.1      55.6      83.8      60.4      83.8       78%     1.44x      PASS
+AllToAll 16MB x1 (M=896)                                  ce          none        91.6      62.3      91.6      56.0     127.1     121.5     126.7       43%     1.21x      PASS
+AllToAll 16MB x1 (M=896)                                  ce          gemm        91.6      62.3      91.6      56.0     134.0      91.5     109.2       32%     1.15x      PASS
+AllToAll 16MB x1 (M=896)                                  ce          comm        91.6      62.3      91.6      56.0     124.1      92.3     124.1       64%     1.24x      PASS
+AllToAll 16MB x2 (M=1920)                                 ce          none       108.3      62.3     108.3      55.9     159.0     115.6     154.3       19%     1.07x      PASS
+AllToAll 16MB x2 (M=1920)                                 ce          gemm       108.3      62.3     108.3      55.9     156.8     117.1     127.5       22%     1.09x      PASS
+AllToAll 16MB x2 (M=1920)                                 ce          comm       108.3      62.3     108.3      55.9     141.6     109.2     141.6       62%     1.20x      PASS
+AllToAll 64MB x0.5 (M=640)                                ce          none        81.5     102.2      81.5      79.9     141.6     108.3     141.6       52%     1.30x      PASS
+AllToAll 64MB x0.5 (M=640)                                ce          gemm        81.5     102.2      81.5      79.9     145.2      82.0     123.4       63%     1.27x      PASS
+AllToAll 64MB x0.5 (M=640)                                ce          comm        81.5     102.2      81.5      79.9     117.8      82.0     117.8       86%     1.56x      PASS
+AllToAll 64MB x1 (M=1920)                                 ce          none       107.8     102.2     107.8      78.2     176.5     161.9     176.5       33%     1.19x      PASS
+AllToAll 64MB x1 (M=1920)                                 ce          gemm       107.8     102.2     107.8      78.2     179.2     116.5     150.6       38%     1.17x      PASS
+AllToAll 64MB x1 (M=1920)                                 ce          comm       107.8     102.2     107.8      78.2     147.2     110.5     147.2       82%     1.43x      PASS
+AllToAll 64MB x2 (M=3712)                                 ce          none       217.6     102.2     217.6      79.5     328.9     328.7     271.5       -9%     0.97x      PASS
+AllToAll 64MB x2 (M=3712)                                 ce          gemm       217.6     102.2     217.6      79.5     283.6     238.8     228.0       35%     1.13x      PASS
+AllToAll 64MB x2 (M=3712)                                 ce          comm       217.6     102.2     217.6      79.5     254.7     217.8     254.7       85%     1.26x      PASS
+AllToAll 256MB x0.5 (M=1920)                              ce          none       108.5     251.8     108.5     172.9     270.6     166.8     270.3       83%     1.33x      PASS
+AllToAll 256MB x0.5 (M=1920)                              ce          gemm       108.5     251.8     108.5     172.9     272.6     116.8     243.4      108%     1.32x      PASS
+AllToAll 256MB x0.5 (M=1920)                              ce          comm       108.5     251.8     108.5     172.9     194.6     118.1     194.6      153%     1.85x      PASS
+AllToAll 256MB x1 (M=4480)                                ce          none       276.2     251.8     276.2     173.5     439.0     428.7     436.0       35%     1.20x      PASS
+AllToAll 256MB x1 (M=4480)                                ce          gemm       276.2     251.8     276.2     173.5     441.6     325.6     371.0       42%     1.20x      PASS
+AllToAll 256MB x1 (M=4480)                                ce          comm       276.2     251.8     276.2     173.5     356.4     282.1     356.4       91%     1.48x      PASS
+AllToAll 256MB x2 (M=8960)                                ce          none       510.8     251.8     510.8     173.9     789.1     788.9     656.2      -11%     0.97x      PASS
+AllToAll 256MB x2 (M=8960)                                ce          gemm       510.8     251.8     510.8     173.9     665.8     580.2     535.8       38%     1.15x      PASS
+AllToAll 256MB x2 (M=8960)                                ce          comm       510.8     251.8     510.8     173.9     588.2     521.9     588.2       92%     1.30x      PASS
+AllToAll 1024MB x0.5 (M=9472)                             ce          none       548.1    1074.8     548.1     553.2    1074.2     855.9    1074.2      100%     1.51x      PASS
+AllToAll 1024MB x0.5 (M=9472)                             ce          gemm       548.1    1074.8     548.1     553.2    1073.7     629.7     935.3      134%     1.51x      PASS
+AllToAll 1024MB x0.5 (M=9472)                             ce          comm       548.1    1074.8     548.1     553.2     850.7     575.9     850.7      141%     1.91x      PASS
+AllToAll 1024MB x1 (M=18944)                              ce          none      1088.0    1074.8    1088.0     555.3    1245.3    1245.1     870.6       85%     1.74x      PASS
+AllToAll 1024MB x1 (M=18944)                              ce          gemm      1088.0    1074.8    1088.0     555.3    1247.0    1247.0     812.2      112%     1.73x      PASS
+AllToAll 1024MB x1 (M=18944)                              ce          comm      1088.0    1074.8    1088.0     555.3    1393.7    1124.6     653.4       95%     1.55x      PASS
+AllToAll 1024MB x2 (M=37888)                              ce          none      2143.4    1074.8    2143.4     554.8    2291.4    2291.2     830.2       86%     1.40x      PASS
+AllToAll 1024MB x2 (M=37888)                              ce          gemm      2143.4    1074.8    2143.4     554.8    2284.5    2284.5     642.2       87%     1.41x      PASS
+AllToAll 1024MB x2 (M=37888)                              ce          comm      2143.4    1074.8    2143.4     554.8    2398.7    2129.5     646.3      102%     1.34x      PASS
+AllReduce 4MB x0.5 (M=128)                                ce          none        34.5      36.1      34.5      36.4      71.2      67.4      68.8       -2%     0.99x      PASS
+AllReduce 4MB x0.5 (M=128)                                ce          gemm        34.5      36.1      34.5      36.4      74.8      59.8      64.3      -16%     0.94x      PASS
+AllReduce 4MB x0.5 (M=128)                                ce          comm        34.5      36.1      34.5      36.4      61.9      51.3      41.8       32%     1.14x      PASS
+AllReduce 4MB x1 (M=384)                                  ce          none        62.6      36.1      62.6      36.4     101.8     101.2      88.3       -9%     0.97x      PASS
+AllReduce 4MB x1 (M=384)                                  ce          gemm        62.6      36.1      62.6      36.4      95.1      78.0      75.1       10%     1.04x      PASS
+AllReduce 4MB x1 (M=384)                                  ce          comm        62.6      36.1      62.6      36.4      82.1      72.2      44.1       61%     1.20x      PASS
+AllReduce 4MB x2 (M=1152)                                 ce          none        80.4      36.1      80.4      36.6     151.2     151.1     115.3      -96%     0.77x      PASS
+AllReduce 4MB x2 (M=1152)                                 ce          gemm        80.4      36.1      80.4      36.6     119.5      81.8      97.4       -8%     0.97x      PASS
+AllReduce 4MB x2 (M=1152)                                 ce          comm        80.4      36.1      80.4      36.6     101.4      91.6      42.0       56%     1.15x      PASS
+AllReduce 16MB x0.5 (M=256)                               ce          none        57.5      60.0      57.5     119.7     159.3      68.9     159.2      -73%     0.74x      PASS
+AllReduce 16MB x0.5 (M=256)                               ce          gemm        57.5      60.0      57.5     119.7     161.0      62.1     143.4     -101%     0.73x      PASS
+AllReduce 16MB x0.5 (M=256)                               ce          comm        57.5      60.0      57.5     119.7     147.1      58.6     147.1      -66%     0.80x      PASS
+AllReduce 16MB x1 (M=896)                                 ce          none        92.0      60.0      92.0     118.6     190.0     107.6     189.8      -63%     0.80x      PASS
+AllReduce 16MB x1 (M=896)                                 ce          gemm        92.0      60.0      92.0     118.6     190.9      91.6     166.6      -65%     0.80x      PASS
+AllReduce 16MB x1 (M=896)                                 ce          comm        92.0      60.0      92.0     118.6     185.7      91.5     185.7      -75%     0.82x      PASS
+AllReduce 16MB x2 (M=1792)                                ce          none       103.8      60.0     103.8     119.1     205.8     152.3     205.7      -70%     0.80x      PASS
+AllReduce 16MB x2 (M=1792)                                ce          gemm       103.8      60.0     103.8     119.1     211.5     109.9     183.7      -79%     0.77x      PASS
+AllReduce 16MB x2 (M=1792)                                ce          comm       103.8      60.0     103.8     119.1     192.5     105.4     192.5      -64%     0.85x      PASS
+AllReduce 64MB x0.5 (M=1536)                              ce          none        94.4     174.4      94.4     291.5     369.6      95.0     369.6     -107%     0.73x      PASS
+AllReduce 64MB x0.5 (M=1536)                              ce          gemm        94.4     174.4      94.4     291.5     368.6      99.8     343.7     -141%     0.73x      PASS
+AllReduce 64MB x0.5 (M=1536)                              ce          comm        94.4     174.4      94.4     291.5     314.3     153.8     314.3      -48%     0.86x      PASS
+AllReduce 64MB x1 (M=3072)                                ce          none       186.2     174.4     186.2     290.9     458.5     186.2     458.5      -56%     0.79x      PASS
+AllReduce 64MB x1 (M=3072)                                ce          gemm       186.2     174.4     186.2     290.9     460.2     209.1     412.6      -71%     0.78x      PASS
+AllReduce 64MB x1 (M=3072)                                ce          comm       186.2     174.4     186.2     290.9     339.3     291.8     339.3       16%     1.06x      PASS
+AllReduce 64MB x2 (M=6144)                                ce          none       351.3     174.4     351.3     290.1     624.3     350.5     624.3      -56%     0.84x      PASS
+AllReduce 64MB x2 (M=6144)                                ce          gemm       351.3     174.4     351.3     290.1     624.2     407.4     535.2      -56%     0.84x      PASS
+AllReduce 64MB x2 (M=6144)                                ce          comm       351.3     174.4     351.3     290.1     549.1     504.3     401.8      -18%     0.96x      PASS
+AllReduce 256MB x0.5 (M=3456)                             ce          none       202.2     392.0     202.2     907.9    1091.7     204.6    1091.7     -246%     0.54x      PASS
+AllReduce 256MB x0.5 (M=3456)                             ce          gemm       202.2     392.0     202.2     907.9    1092.2     222.2    1040.4     -328%     0.54x      PASS
+AllReduce 256MB x0.5 (M=3456)                             ce          comm       202.2     392.0     202.2     907.9     950.5     311.4     950.5     -176%     0.63x      PASS
+AllReduce 256MB x1 (M=5632)                               ce          none       327.1     392.0     327.1     906.5    1213.8     327.4    1213.8     -151%     0.59x      PASS
+AllReduce 256MB x1 (M=5632)                               ce          gemm       327.1     392.0     327.1     906.5    1212.7     365.4    1130.1     -201%     0.59x      PASS
+AllReduce 256MB x1 (M=5632)                               ce          comm       327.1     392.0     327.1     906.5     980.0     501.6     980.0      -89%     0.73x      PASS
+AllReduce 256MB x2 (M=13824)                              ce          none       800.4     392.0     800.4     912.4    1328.9     886.1    1328.9      -35%     0.90x      PASS
+AllReduce 256MB x2 (M=13824)                              ce          gemm       800.4     392.0     800.4     912.4    1398.9     879.3    1197.1      -53%     0.85x      PASS
+AllReduce 256MB x2 (M=13824)                              ce          comm       800.4     392.0     800.4     912.4    1117.1     917.2    1117.1       26%     1.07x      PASS
+AllReduce 1024MB x0.5 (M=8960)                            ce          none       516.7    1184.5     516.7    1184.8    2160.9    1749.6    1893.2      -89%     0.79x      PASS
+AllReduce 1024MB x0.5 (M=8960)                            ce          gemm       516.7    1184.5     516.7    1184.8    1727.7     631.0    1596.6       -7%     0.98x      PASS
+AllReduce 1024MB x0.5 (M=8960)                            ce          comm       516.7    1184.5     516.7    1184.8    1767.5    1470.6    1343.1      -13%     0.96x      PASS
+AllReduce 1024MB x1 (M=20864)                             ce          none      1196.1    1184.5    1196.1    1182.2    2306.7    2306.4    1522.0        6%     1.03x      PASS
+AllReduce 1024MB x1 (M=20864)                             ce          gemm      1196.1    1184.5    1196.1    1182.2    2226.9    2226.9    1454.1       17%     1.07x      PASS
+AllReduce 1024MB x1 (M=20864)                             ce          comm      1196.1    1184.5    1196.1    1182.2    2354.0    2054.6    1355.8        3%     1.01x      PASS
+AllReduce 1024MB x2 (M=41728)                             ce          none      2433.2    1184.5    2433.2    1184.9    3494.6    3494.6    1561.7       10%     1.04x      PASS
+AllReduce 1024MB x2 (M=41728)                             ce          gemm      2433.2    1184.5    2433.2    1184.9    3387.8    3387.8    1541.8       19%     1.07x      PASS
+AllReduce 1024MB x2 (M=41728)                             ce          comm      2433.2    1184.5    2433.2    1184.9    3500.8    3203.3    1355.9       13%     1.03x      PASS
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
