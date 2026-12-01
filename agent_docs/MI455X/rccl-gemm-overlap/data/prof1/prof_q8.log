@@ -1,0 +1,156 @@
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796134738.900691      11 tool.cpp:5034] [PPID=10][PID=11][TID=11][rocprofv3] rocprofv3_main(22, '/opt/venv/bin/python3 /opt/venv/bin/torchrun --nproc_per_node 4 --master_port 29741 /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10', ...)
+W1201 14:18:58.917846      11 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001088 sec
+W1201 14:18:58.917924      11 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 /opt/venv/bin/torchrun --nproc_per_node 4 --master_port 29741 /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10' ::     0.000000 sec
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 14:18:59.791000 11 torch/distributed/run.py:982] 
+W1201 14:18:59.791000 11 torch/distributed/run.py:982] *****************************************
+W1201 14:18:59.791000 11 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 14:18:59.791000 11 torch/distributed/run.py:982] *****************************************
+W1201 14:18:59.830874      11 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796134739.947806     182 tool.cpp:5034] [PPID=11][PID=182][TID=182][rocprofv3] rocprofv3_main(18, '/opt/venv/bin/python3 -u /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10', ...)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796134739.955142     183 tool.cpp:5034] [PPID=11][PID=183][TID=183][rocprofv3] rocprofv3_main(18, '/opt/venv/bin/python3 -u /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10', ...)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796134739.955365     185 tool.cpp:5034] [PPID=11][PID=185][TID=185][rocprofv3] rocprofv3_main(18, '/opt/venv/bin/python3 -u /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10', ...)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796134739.955387     184 tool.cpp:5034] [PPID=11][PID=184][TID=184][rocprofv3] rocprofv3_main(18, '/opt/venv/bin/python3 -u /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10', ...)
+W1201 14:18:59.964231     182 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.000950 sec
+W1201 14:18:59.964300     182 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10' ::     0.000000 sec
+W1201 14:18:59.972212     183 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001043 sec
+W1201 14:18:59.972283     183 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10' ::     0.000000 sec
+W1201 14:18:59.972861     184 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001058 sec
+W1201 14:18:59.972948     184 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10' ::     0.000000 sec
+W1201 14:18:59.973369     185 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001502 sec
+W1201 14:18:59.973445     185 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10' ::     0.000000 sec
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 14:19:00.834798     182 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+W1201 14:19:00.864458     184 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+W1201 14:19:00.893260     185 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+W1201 14:19:00.896130     183 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: GPU_MAX_HW_QUEUES=8 TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== knobs  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+AllGather 256MB x1 (M=5760)                               default     none       327.5     323.7     327.5     323.7    1103.2     769.2    1101.2     -140%     0.59x         -
+AllGather 256MB x1 (M=5760)                               default     gemm       327.5     323.7     327.5     323.7    1310.5     990.0     803.3     -268%     0.50x         -
+AllGather 256MB x1 (M=5760)                               cu32        none       327.5     323.7     336.8     323.7     474.0     355.7     474.0       55%     1.37x         -
+AllGather 256MB x1 (M=5760)                               cu32        gemm       327.5     323.7     336.8     323.7     658.1     365.0     580.2       -3%     0.99x         -
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+ReduceScatter 256MB x1 (M=3968)                           default     none       231.0     217.9     231.0     217.9    1224.7    1214.8    1222.2     -356%     0.37x         -
+ReduceScatter 256MB x1 (M=3968)                           default     gemm       231.0     217.9     231.0     217.9    1149.8     967.0     661.7     -405%     0.39x         -
+ReduceScatter 256MB x1 (M=3968)                           cu32        none       231.0     217.9     243.3     217.9     440.5     432.3     229.7        4%     1.02x         -
+ReduceScatter 256MB x1 (M=3968)                           cu32        gemm       231.0     217.9     243.3     217.9     451.7     290.7     398.3       -2%     0.99x         -
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+*** SIGSEGV received at time=1796134744 on cpu 64 ***
+PC: @     0x7830b3ef4f38  (unknown)  (unknown)
+W1201 14:19:04.288718     182 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10' ::     4.324417 sec
+W1201 14:19:04.290228     185 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10' ::     4.316782 sec
+E1201 14:19:04.302230     182 output_stream.cpp:110] Opened result file: /runs/prof1/prof_q8/182_kernel_trace.csv
+E1201 14:19:04.306128     185 output_stream.cpp:110] Opened result file: /runs/prof1/prof_q8/185_kernel_trace.csv
+E1201 14:19:04.313468     182 output_stream.cpp:110] Opened result file: /runs/prof1/prof_q8/182_memory_copy_trace.csv
+E1201 14:19:04.318120     185 output_stream.cpp:110] Opened result file: /runs/prof1/prof_q8/185_memory_copy_trace.csv
+E1201 14:19:04.318177     182 output_stream.cpp:110] Opened result file: /runs/prof1/prof_q8/182_agent_info.csv
+W1201 14:19:04.318342     184 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10' ::     4.345393 sec
+W1201 14:19:04.319588     182 simple_timer.cpp:55] [rocprofv3] output generation ::     0.024141 sec
+W1201 14:19:04.320454     182 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.025045 sec
+W1201 14:19:04.320878     191 tool.cpp:4676] [PPID=11][PID=182][TID=191][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+E1201 14:19:04.322727     185 output_stream.cpp:110] Opened result file: /runs/prof1/prof_q8/185_agent_info.csv
+W1201 14:19:04.324253     185 simple_timer.cpp:55] [rocprofv3] output generation ::     0.025368 sec
+W1201 14:19:04.325176     185 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.026368 sec
+W1201 14:19:04.325735     209 tool.cpp:4676] [PPID=11][PID=185][TID=209][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+E1201 14:19:04.333154     184 output_stream.cpp:110] Opened result file: /runs/prof1/prof_q8/184_kernel_trace.csv
+E1201 14:19:04.344929     184 output_stream.cpp:110] Opened result file: /runs/prof1/prof_q8/184_memory_copy_trace.csv
+E1201 14:19:04.349569     184 output_stream.cpp:110] Opened result file: /runs/prof1/prof_q8/184_agent_info.csv
+W1201 14:19:04.351101     184 simple_timer.cpp:55] [rocprofv3] output generation ::     0.025014 sec
+W1201 14:19:04.352218     184 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.026174 sec
+W1201 14:19:04.352774     206 tool.cpp:4676] [PPID=11][PID=184][TID=206][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+W1201 14:19:04.357000 11 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 182 closing signal SIGTERM
+W1201 14:19:04.357000 11 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 184 closing signal SIGTERM
+W1201 14:19:04.357000 11 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 185 closing signal SIGTERM
+*** SIGTERM received at time=1796134744 on cpu 0 ***
+PC: @     0x797481cd1c0c  (unknown)  pthread_kill
+E1201 14:19:04.771000 11 torch/distributed/elastic/multiprocessing/api.py:1002] failed (exitcode: -11) local_rank: 1 (pid: 183) of binary: /opt/venv/bin/python3
+Traceback (most recent call last):
+  File "/opt/venv/bin/torchrun", line 10, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 380, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1138, in main
+    run(args)
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1129, in run
+    elastic_launch(
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 197, in __call__
+    return launch_agent(
+           ^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 386, in launch_agent
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=====================================================
+/runs/prof1/bench.py FAILED
+-----------------------------------------------------
+Failures:
+[1]:
+  time      : 2026-12-01_14:19:04
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 0 (local_rank: 0)
+  exitcode  : -15 (pid: 182)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 182
+[2]:
+  time      : 2026-12-01_14:19:04
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 2 (local_rank: 2)
+  exitcode  : -15 (pid: 184)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 184
+[3]:
+  time      : 2026-12-01_14:19:04
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 3 (local_rank: 3)
+  exitcode  : -15 (pid: 185)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 185
+-----------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  time      : 2026-12-01_14:19:04
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 1 (local_rank: 1)
+  exitcode  : -11 (pid: 183)  (SIGSEGV)
+  error_file: <N/A>
+  traceback : Signal 11 (SIGSEGV) received by PID 183
+=====================================================
+W1201 14:19:04.865596      11 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 /opt/venv/bin/torchrun --nproc_per_node 4 --master_port 29741 /runs/prof1/bench.py --jsonl /runs/prof1/ov.jsonl --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10' ::     5.947671 sec
+E1201 14:19:04.870098      11 output_stream.cpp:110] Opened result file: /runs/prof1/prof_q8/11_agent_info.csv
+W1201 14:19:04.870558      11 simple_timer.cpp:55] [rocprofv3] output generation ::     0.004169 sec
+W1201 14:19:04.870602      11 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.004707 sec
+W1201 14:19:04.870765      17 tool.cpp:4676] [PPID=10][PID=11][TID=17][signal_finalization_worker] rocprofv3 finalizing after signal 0...

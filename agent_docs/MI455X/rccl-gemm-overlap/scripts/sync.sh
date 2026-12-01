@@ -1,6 +1,7 @@
 #!/bin/bash
 # sync.sh [MESSAGE]: copy the runs' data into the repo, commit and push the branch. Logs over 5 MB
-# (NCCL_DEBUG=INFO) are reduced to the RCCL path decisions they contain, counted.
+# (NCCL_DEBUG=INFO) are reduced to the RCCL path decisions they contain, counted. Directories (rocprofv3
+# traces) are not copied.
 set -eu
 repo=$HOME/Turbo
 runs=$HOME/ov_runs
@@ -17,6 +18,8 @@ for run in "$runs"/*/; do
     mkdir -p "$dst/data/$run"
     for f in "$runs/$run"/*; do
         name=$(basename "$f")
+        # raw rocprofv3 trace directories stay local; their summaries are files next to them
+        [[ -d "$f" ]] && continue
         if [[ $(stat -c %s "$f") -gt 5000000 ]]; then
             grep -aE "impl selected|Taking CE|taking DDA|disqualified|Bytes -> (Algo|Kernel|hipMemcpy)|\[Copy Engine\]|\[Symmetric\]|Skipping CE|HIP failure" "$f" \
                 | sed -E 's/^.*NCCL (INFO|WARN) //; s/0x[0-9a-f]+/P/g; s/(count|sendcount|recvcount)=[0-9]+/\1=N/g' \

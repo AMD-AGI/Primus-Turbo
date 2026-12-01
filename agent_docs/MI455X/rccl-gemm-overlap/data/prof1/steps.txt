@@ -1,0 +1,4 @@
+# the bimodal GPU_MAX_HW_QUEUES=8 and CU-masked GEMM stream (cu32) pairs under rocprofv3: kernel,
+# memory-copy and KFD queue traces; q=4 default is the healthy reference
+prof_q8 300 GPU_MAX_HW_QUEUES=8 --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10
+prof_q4 300 GPU_MAX_HW_QUEUES=4 --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10

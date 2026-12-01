@@ -1,0 +1,15 @@
+[gpulock 14:09:20] gpu0 is busy: lihuzhan pid 520019 since 14:05:48 (3m32s) [fair, placed by gpulock, held 2m16s]: "v7 val: primus_ut_s0of4_r1" docker run --rm --name lhz_v7val_primus_ut_s0of4_r1 --ipc host --network bridge -; 1 job(s) ahead -- waiting (`gpulock status` shows the queue)
+[gpulock 14:15:00] gpu0 acquired after 5m39s
+[gpulock 14:15:00] gpu1 is busy: lihuzhan pid 520162 since 14:05:50 (9m09s) [fair, placed by gpulock, held 7m54s]: "v7 val: primus_ut_s1of4_r1" docker run --rm --name lhz_v7val_primus_ut_s1of4_r1 --ipc host --network bridge -; 1 job(s) ahead -- waiting (`gpulock status` shows the queue)
+[gpulock 14:18:02] gpu1 acquired after 3m02s
+[gpulock 14:18:02] gpu3 is busy: lihuzhan pid 520304 since 14:05:54 (12m08s) [fair, placed by gpulock, held 10m56s]: "v7 val: primus_ut_s3of4_r1" docker run --rm --name lhz_v7val_primus_ut_s3of4_r1 --ipc host --network bridge -; 1 job(s) ahead -- waiting (`gpulock status` shows the queue)
+[gpulock 14:18:58] gpu3 acquired after 56s
+[gpulock 14:18:58] gpu0,1,2,3 locked after 9m38s; running: docker run --rm --name xiaompen-ovbench-prof1 --ipc host --network host --privileged --group-add video --cap-add SYS_PTR
+=== 14:18:58 prof_q8 [GPU_MAX_HW_QUEUES=8] --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10
+=== 14:19:05 prof_q8 exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 14:19:05 prof_q4 [GPU_MAX_HW_QUEUES=4] --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10
+=== 14:19:11 prof_q4 exit 0
+[gpulock 14:19:11] done: exit 0, lock wait 9m38s, ran 12s; no other process on the locked GPUs

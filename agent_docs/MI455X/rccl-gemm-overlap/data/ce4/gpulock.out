@@ -26,3 +26,8 @@ Traceback (most recent call last):
 torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
 /runs/inner.sh: line 27: unexpected EOF while looking for matching `"'
 [gpulock 14:07:03] done: exit 2, lock wait 11s, ran 1m23s; no other process on the locked GPUs
+remote: 
+remote: GitHub found 4 vulnerabilities on AMD-AGI/Primus-Turbo's default branch (2 high, 1 moderate, 1 low). To find out more, visit:        
+remote:      https://github.com/AMD-AGI/Primus-Turbo/security/dependabot        
+remote: 
+5d588224 bench(training): MI455X RCCL + GEMM overlap results: ce4
