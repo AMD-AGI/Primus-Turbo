@@ -4,3 +4,8 @@
 === 15:28:19 prof_ce_a2a [RCCL_CE_ALLREDUCE=1] --cases synthetic --colls a2a --sizes-mb 4 256 --variants ce --leads none --no-check --warmup 2 --iters 10
 === 15:28:27 prof_ce_a2a exit 0
 [gpulock 15:28:27] done: exit 0, lock wait 0s, ran 14s; no other process on the locked GPUs
+remote: 
+remote: GitHub found 4 vulnerabilities on AMD-AGI/Primus-Turbo's default branch (2 high, 1 moderate, 1 low). To find out more, visit:        
+remote:      https://github.com/AMD-AGI/Primus-Turbo/security/dependabot        
+remote: 
+271f556a bench(training): MI455X RCCL + GEMM overlap results: prof2

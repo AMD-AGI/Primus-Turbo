@@ -1,0 +1,9 @@
+[gpulock 15:34:17] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-ovbench-prof3 --ipc host --network host --privileged --group-add video --cap-add SYS_PTR
+=== 15:34:18 plain_ce [RCCL_CE_ALLREDUCE=1] --cases synthetic --colls ag a2a --sizes-mb 256 --variants ce --leads none --no-check
+=== 15:34:24 plain_ce exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 15:34:24 prof_ce_m [RCCL_CE_ALLREDUCE=1] --cases synthetic --colls ag a2a --sizes-mb 256 --ratios 0.33 0.76 1.52 --variants ce --leads none --no-check --warmup 2 --iters 10
+=== 15:34:32 prof_ce_m exit 0
+[gpulock 15:34:32] done: exit 0, lock wait 0s, ran 14s; no other process on the locked GPUs
