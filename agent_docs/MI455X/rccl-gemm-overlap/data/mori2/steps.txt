@@ -1,3 +1,0 @@
-env 300 -
-ag 600 MORI_GLOBAL_LOG_LEVEL=debug,MORI_APP_LOG_LEVEL=debug --mb 64
-gemm_ag 600 MORI_GLOBAL_LOG_LEVEL=debug,MORI_APP_LOG_LEVEL=debug

@@ -1,7 +1,0 @@
-{"stage": "env", "mori": "1.2.5", "torch": "2.14.0+rocm10.3.0a20261124", "hip": "7.18.26470", "arch": "gfx1250", "agents": ["gfx1250"], "cus": 256}
-{"stage": "env", "what": "import mori.ccl", "ok": true}
-{"stage": "env", "what": "import mori.cco", "ok": true}
-{"stage": "env", "what": "import mori.shmem", "ok": true}
-{"stage": "env", "what": "mori.ccl exports", "names": ["HostProxyHierAllGather", "hier_allgather_reference", "inter_node_ring_reference"]}
-{"stage": "env", "what": "mori.cpp collective bindings", "names": ["All2allSdmaHandle", "AllgatherSdmaHandle", "AllreduceSdmaHandle", "AllreduceSdmaHandleBf16", "AllreduceSdmaHandleFp16", "AllreduceSdmaHandleFp32", "AllreduceSdmaHandleInt32", "IntraNodeSubGroupAllgatherSdmaHandle", "IntraNodeSubGroupBroadcastSdmaHandle"]}
-{"stage": "env", "what": "import mori.ccl.collective", "ok": true}

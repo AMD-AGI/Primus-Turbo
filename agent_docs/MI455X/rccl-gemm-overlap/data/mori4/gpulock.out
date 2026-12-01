@@ -9,3 +9,8 @@ Fatal Python error: Aborted
 Fatal Python error: Aborted
 Fatal Python error: Aborted
 [gpulock 16:49:40] done: exit 0, lock wait 0s, ran 22s; no other process on the locked GPUs
+remote: 
+remote: GitHub found 4 vulnerabilities on AMD-AGI/Primus-Turbo's default branch (2 high, 1 moderate, 1 low). To find out more, visit:        
+remote:      https://github.com/AMD-AGI/Primus-Turbo/security/dependabot        
+remote: 
+7281df9b bench(training): MI455X mori smoke test: mori4

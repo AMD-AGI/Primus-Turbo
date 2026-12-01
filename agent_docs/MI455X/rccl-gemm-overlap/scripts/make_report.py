@@ -1227,6 +1227,9 @@ def page():
     tf_share = (gf["tri_tf"][0] / gf["hip_tf"], gf["tri_tf"][1] / gf["hip_tf"]) if gf["hip_tf"] else (None, None)
     c1_comm = "、".join(f"{us(a)} → {us(b)} µs" for a, b in gf["c1_comm"])
     slow_default = " / ".join(xf(gf["slow3_default"].get(k)) for k, _ in GRID_KERNELS[1:])
+    mf = mori_facts()
+    m224 = lambda v: " / ".join(x2(mf["sp"][(v, "triton-224")][i]) for i in (1, 3, 0))
+    sp34 = rng([mf["sp"][("mori", k)][i] for k in ("hipblaslt", "triton-256") for i in (3, 4)], x2)
 
     css = """
 :root{--bg:#fff;--fg:#1f2328;--muted:#59636e;--line:#d1d9e0;--soft:rgba(127,127,127,.08);--alone:#8c959f;--default:#e8590c;--ce:#1971c2}
@@ -1311,6 +1314,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 <li><b>ce 也会拖慢 GEMM，主要原因不是 SDMA 带宽。</b>ce 路径每次通信先在 CU 上跑一个 1-workgroup 的握手 kernel。M 在 {f['m_lo']}–{f['m_hi']} 的 GEMM 固定用 256 个 workgroup（每 CU 一个），握手 kernel 如果恰好在 GEMM 下发 workgroup 的时候落地，GEMM 就慢到 {rng((f['slow_lo'], f['slow_hi']), x2)} 倍（每个 rank {rng((f['share_lo'], f['share_hi']), pct)} 的迭代）。AllGather / AllToAll 256MB 同时启动时 {f['n_pairs']} 组里有 {f['n_low']} 组 GEMM 只保留 {rng(f['keep_low'], pct)}，让通信先发 63 µs 后是 {rng(f['keep_comm'], pct)}。见<a href="#sdma">第 6 节</a>。</li>
 <li><b>谁先发比用哪种通信更关键。</b>只有通信先发、GEMM 落在通信的 SDMA 段里才有真重叠（ce AllGather / AllToAll 256MB 加速比 {rng(gf['c1'], x2)}）。GEMM 先发时，256-workgroup 的常驻 GEMM 不结束，通信连 1 个 workgroup 的握手都排不上，等于串行。见<a href="#geo">第 7 节</a>。</li>
 <li><b>常驻 GEMM 要给通信留 CU。</b>Triton 常驻 GEMM 留出 32 个 CU 后，GEMM 先发也能藏住 ce 通信（通信变慢 {xf(gf['slow3'].get('triton-256'))} → {xf(gf['slow3'].get('triton-224'))}）。但这个 Triton kernel 在 gfx1250 上只有 hipBLASLt {rng(tf_share, pct)} 的吞吐，扣掉后多数情况不划算，需要一个 grid 可控、和 hipBLASLt 一样快的 GEMM。</li>
+<li><b>mori 的 SDMA AllGather 能在 MI455X 上跑，但不比 RCCL ce 好。</b>256MB 单独 {us(mf['alone']['mori'])} µs（ce {us(mf['alone']['ce'])}，默认 {us(mf['alone']['default'])}）；它是 1 个常驻 workgroup，碰到占满 CU 的 GEMM 一样排不上，通信先发时还占掉 GEMM 一个 CU。mori 的 GEMM 融合算子在 gfx1250 上编译不过。见<a href="#mori">第 7 节末</a>。</li>
 <li><b>ReduceScatter 和 AllReduce 用 ce 更差，用默认怎么错开也基本是串行。</b>ReduceScatter 没有 CE 路径，落到 SYM kernel；CE AllReduce 单独跑就慢约 2 倍。默认的 RCCL kernel 和 GEMM 抢 CU，4 种形态都在 1.0 附近，留 64 个 CU 也不够。</li>
 <li><b>TP 前向链串行最好。</b>分块流水线和 fused 都不比串行快；ce 只让 AllGather 本身变快（qkv、gate_up）。</li>
 <li><b>CU 掩码和 GPU_MAX_HW_QUEUES=8 不稳定。</b>有的 stream 在 event 释放后要过 0.9–2.7 ms 才执行，加速比掉到 0.2–0.4。保持 GPU_MAX_HW_QUEUES=4，不要用 CU 掩码 stream。</li>
@@ -1422,6 +1426,22 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 <li><b>hipBLASLt 自己会随形状换 kernel。</b>N = K = 4096、M 很大时它选 {'/'.join(map(str, mw['gemm_wg'])) if mw else '—'} 个 workgroup 的多波 kernel，握手在第一波结束时（{xf(mw and mw['modes']['normal']['first_end'])} GEMM 单独时间）就完成，GEMM 慢 {pct(mw and mw['gemm_ov'] / mw['gemm_alone'] - 1)}，③ 达到 {rng(gf['g3_hip'], x2)}；N = K = 8192 时 ③ 的 GEMM 是 256 个 workgroup 的常驻 kernel，只有 {rng(gf['g3_8192'], x2)}。</li>
 </ul>
 <p class="note">数据在 <code>data/geo1</code>（四种形态，hipBLASLt，主机和 GPU sleep 两种推迟）和 <code>data/geo2</code>（Triton grid），trace 的 trace_summary.txt / trace_gemm.json 在同一目录，脚本 <code>scripts/prof_gemm.py</code>。</p>
+<h3 id="mori">mori 的 SDMA AllGather</h3>
+<p><a href="https://github.com/ROCm/mori">mori</a> 有一套 SDMA 集合通信（<code>mori.ccl</code>）和把通信融进 GEMM 的算子（MORI-FUSED）。这里用 PyPI 上的 amd_mori 1.2.5 wheel，不改代码，在 MI455X 上试：</p>
+<ul>
+<li><b>AllgatherSdma 能用</b>，结果和 RCCL 逐位一致。容器里要三处环境处理：镜像没有 /opt/rocm，mori 找不到 librocm_smi64，拓扑探测里直接 exit，要设 MORI_DISABLE_TOPO=1；单机不需要 RDMA，设 MORI_RDMA_DEVICES=none；wheel 的 <code>mori.ccl</code> 初始化引用了缺失的 AllGatherIntoTensor，于是所有集合通信都被隐藏，要从 <code>mori.ccl.collective</code> 直接导入。bench 里的 mori 变体用它的单 kernel 接口（不做主机同步），结果留在 mori 的对称缓冲区里，不拷出。</li>
+<li><b>融合 GEMM 算子不支持 gfx1250。</b>GemmAgOp 的 SDMA 传输自检通过（每个 peer 4 个 SDMA 队列），但它的 FlyDSL bf16 GEMM 在 gfx1250 上编译失败（LLVM ERROR: Do not know how to expand this operator's operand!），这些 GEMM 是按 MI355X 写的。没有为它做移植。</li>
+</ul>
+{mori_table()}
+<p class="note">同一次运行里测的 RCCL 默认、ce 和 mori，鼠标悬停看明细。hipBLASLt 一组的 N = K = 8192，Triton 两组和第 7 节留 CU 的实验一样是 N = K = 4096。</p>
+<div class="legend"><span><i class="sw alone"></i>GEMM kernel</span><span><i class="sw default"></i>mori 的 kernel（SDMA 拷贝由它在设备端直接提交，trace 里看不到）</span><span><i class="dash"></i>GEMM 单独跑时的结束位置</span></div>
+{mori_timelines()}
+<ul>
+<li><b>和 RCCL ce 是同一个问题。</b>AllgatherSdma 是 1 个 workgroup 的 kernel，从开始到所有 peer 的数据到齐，一直驻留在一个 CU 上。GEMM 先发时，它在 GEMM 开始后 {us(mf['gap3'])} µs 下发，到 {xf(mf['end3'])} GEMM 单独时间才结束，也就是 GEMM 跑完后才开始传。hipBLASLt 和 Triton 256 下 ③ ④ 都等于串行（{sp34}）。</li>
+<li><b>通信先发时比 ce 差。</b>它驻留的那个 CU 上，GEMM 的 workgroup 只能等：trace 里 ① 的 {mf['slow1_n']}/{mf['slow1_all']} 次迭代 GEMM 都慢到 {xf(mf['slow1_gemm'])}，GEMM 只保留 {pct(mf['keep1']['mori'])}（ce {pct(mf['keep1']['ce'])}），① 加速比 {x2(mf['sp'][('mori', 'hipblaslt')][1])}，ce 是 {x2(mf['sp'][('ce', 'hipblaslt')][1])}。ce 的握手和 blit 在 GEMM 下发前就结束了，不和 GEMM 抢 CU。</li>
+<li><b>给通信留 CU 后两者持平。</b>Triton GEMM 固定 224 个 workgroup 时，① / ③ / 同时启动 1:1 的加速比 mori 是 {m224('mori')}，ce 是 {m224('ce')}。</li>
+</ul>
+<p class="note">数据在 <code>data/geo3</code>（bench 的 mori 变体，trace 在 trace_summary.txt / trace_gemm.json）和 <code>data/mori4</code>（mori 冒烟测试：版本、AllgatherSdma 对 RCCL、GemmAgOp 自检和编译失败的日志），脚本 <code>scripts/mori_smoke.py</code>。</p>
 
 <h2 id="notes">8. 机制与注意事项</h2>
 <ul>
