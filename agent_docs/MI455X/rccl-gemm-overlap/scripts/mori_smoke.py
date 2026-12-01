@@ -24,6 +24,7 @@ p = argparse.ArgumentParser()
 p.add_argument("stage", choices=("env", "ag", "gemm_ag"))
 p.add_argument("--mb", type=int, nargs="+", default=[64, 256], help="AllGather output size")
 p.add_argument("--iters", type=int, default=20)
+p.add_argument("--bootstrap", choices=("gloo", "nccl"), default="gloo", help="process group mori's bootstrap rides on")
 p.add_argument("--jsonl")
 args = p.parse_args()
 
@@ -31,6 +32,7 @@ rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
 torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
 dev = torch.device("cuda", torch.cuda.current_device())
 dist.init_process_group("nccl", device_id=dev)
+boot = dist.new_group(backend="gloo") if args.bootstrap == "gloo" else dist.group.WORLD
 
 
 def log(**kw):
@@ -104,10 +106,11 @@ def stage_env():
 def stage_ag():
     from mori import shmem
 
-    torch._C._distributed_c10d._register_process_group("default", dist.group.WORLD)
-    shmem.shmem_torch_process_group_init("default")
-    log(what="shmem init", ok=True)
-    from mori.ccl import AllgatherSdma
+    torch._C._distributed_c10d._register_process_group("mori", boot)
+    shmem.shmem_torch_process_group_init("mori")
+    log(what="shmem init", ok=True, bootstrap=args.bootstrap)
+    # mori.ccl's __init__ also re-exports AllGatherIntoTensor, which this wheel lacks, and then hides everything
+    from mori.ccl.collective import AllgatherSdma
 
     stream = torch.cuda.current_stream()
     for mb in args.mb:
@@ -139,9 +142,9 @@ def stage_gemm_ag():
     from mori.cco import Communicator, UniqueId
 
     uid = [bytes(Communicator.get_unique_id()) if rank == 0 else None]
-    dist.broadcast_object_list(uid, src=0)
+    dist.broadcast_object_list(uid, src=0, group=boot)
     comm = Communicator.init(world, rank, UniqueId.from_bytes(uid[0]))
-    log(what="cco communicator", ok=True)
+    log(what="cco communicator", ok=True, bootstrap=args.bootstrap)
     from mori.ops.gemm_ag import GemmAgOp
 
     n = k = 4096

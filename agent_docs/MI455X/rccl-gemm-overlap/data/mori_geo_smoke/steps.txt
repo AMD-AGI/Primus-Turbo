@@ -1,0 +1,2 @@
+# mori AllgatherSdma as a geometry variant, short: does it run, check PASS, and not block the host
+smoke 420 MORI_ENABLE_SDMA=1,MORI_DISABLE_TOPO=1,MORI_RDMA_DEVICES=none,MORI_JIT_CACHE_DIR=/runs/.mori_jit --cases geometry --colls ag --sizes-mb 64 --variants mori --delay host --warmup 2 --iters 5

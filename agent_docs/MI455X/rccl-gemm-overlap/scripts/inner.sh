@@ -7,6 +7,10 @@ set -u
 cd /w
 export PYTHONDONTWRITEBYTECODE=1 TRITON_CACHE_DIR=/runs/.triton PYTHONPATH=/w/benchmark/ops/training
 out=$(dirname "$1")
+# the mori variant needs the amd_mori wheel, which the image lacks
+if grep -v "^#" "$1" | grep -q mori; then
+    pip install -q --no-deps /runs/mori_whl/amd_mori-*.whl > "$out/pip_mori.log" 2>&1 || echo "mori wheel install failed"
+fi
 while read -r name tmo envs args; do
     [[ -z "$name" || "$name" == \#* ]] && continue
     [[ "$envs" == "-" ]] && envs=""

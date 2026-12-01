@@ -34,6 +34,10 @@ Variants (join with ``+``, e.g. ``cta16+cu32``):
               RCCL_CE_ALLREDUCE=1; ReduceScatter stays on CUs
     hiprio    a communicator on a high-priority stream
     cuN       the GEMM on a stream masked off N CUs (``hipExtStreamCreateWithCUMask``), left to RCCL
+    mori      AllGather only: mori's ``AllgatherSdma`` (the amd_mori wheel), one workgroup that posts
+              the copies to the SDMA engines and waits for the peers' flags; the result stays in
+              mori's symmetric transit buffer. Needs MORI_ENABLE_SDMA=1; in a container without
+              /opt/rocm also MORI_DISABLE_TOPO=1 and MORI_RDMA_DEVICES=none
 
 Leads: ``none`` releases both together; ``gemm`` holds the communication back by --lead-frac of the
 GEMM time, so it launches into a device the GEMM already fills (the usual order in training);
@@ -96,6 +100,7 @@ COLL_NAMES = {"ag": "AllGather", "rs": "ReduceScatter", "ar": "AllReduce", "a2a"
 GRAD_DTYPES = {"bf16": torch.bfloat16, "fp32": torch.float32}
 ENV_KNOB_PREFIXES = ("GPU_MAX_HW_QUEUES", "HIP_FORCE_DEV_KERNARG", "NCCL_", "RCCL_", "TORCH_NCCL_")
 DEFAULT_COMM = (None, False, False)
+MORI = "mori"
 COLUMN_PARALLEL = ("qkv", "gate_up")
 
 PAIR_COLS = (
@@ -158,10 +163,12 @@ class Variant:
     """One ``+``-joined variant spec (see the module docstring)."""
 
     def __init__(self, spec):
-        self.spec, self.cta, self.ce, self.hiprio, self.cu = spec, None, False, False, 0
+        self.spec, self.cta, self.ce, self.hiprio, self.cu, self.mori = spec, None, False, False, 0, False
         for tok in spec.split("+"):
             if tok == "ce":
                 self.ce = True
+            elif tok == "mori":
+                self.mori = True
             elif tok == "hiprio":
                 self.hiprio = True
             elif tok.startswith("cta") and tok[3:].isdigit():
@@ -173,7 +180,7 @@ class Variant:
 
     @property
     def comm_key(self):
-        return (self.cta, self.ce, self.hiprio)
+        return MORI if self.mori else (self.cta, self.ce, self.hiprio)
 
 
 def _loaded_lib(stem):
@@ -327,6 +334,14 @@ class Env:
         self._async_tp_streams = None
 
     def group(self, v):
+        """The communicator of ``v``; for ``mori`` the MORI marker, once mori's shmem is up."""
+        if v.mori and MORI not in self.groups:
+            from mori import shmem
+
+            boot = dist.new_group(backend="gloo")
+            torch._C._distributed_c10d._register_process_group(MORI, boot)
+            shmem.shmem_torch_process_group_init(MORI)
+            self.groups[MORI] = MORI
         if v.comm_key not in self.groups:
             opts = dist.ProcessGroupNCCL.Options()
             if v.cta:
@@ -546,6 +561,8 @@ class Coll:
 
     def fn(self, group):
         """The collective on ``group``; ``.out`` is the buffer it writes."""
+        if group == MORI:
+            return self._mori()
         b = self.bufs.on(group)
         call = {
             "ag": lambda: dist.all_gather_into_tensor(b.out, b.inp, group=group),
@@ -556,8 +573,35 @@ class Coll:
         call.out = b.out
         return call
 
+    def _mori(self):
+        if self.kind != "ag":
+            raise ValueError(f"variant mori runs AllGather only, not {COLL_NAMES[self.kind]}")
+        if getattr(self, "_mori_op", None) is None:
+            # mori.ccl's __init__ also re-exports AllGatherIntoTensor, missing from the 1.2.5 wheel, and then
+            # hides every collective
+            from mori.ccl.collective import AllgatherSdma
+
+            inp = self.bufs.own["inp"]
+            nbytes = inp.numel() * inp.element_size()
+            self._mori_op = AllgatherSdma(
+                self.env.rank,
+                self.n,
+                input_buffer_size=nbytes,
+                output_buffer_size=nbytes * self.n,
+                copy_output_to_user=False,
+            )
+        op, inp = self._mori_op, self.bufs.own["inp"]
+        out = op.get_output_transit_buffer(inp.dtype)[: inp.numel() * self.n]
+
+        def call():
+            op(inp, out, inp.numel(), stream=torch.cuda.current_stream(), capturing=True)
+
+        call.out = out
+        return call
+
     def release(self):
         self.bufs.release()
+        self._mori_op = None
 
     def busbw(self, us):
         """nccl-tests bus bandwidth, GB/s."""

@@ -1,0 +1,4 @@
+[gpulock 16:44:29] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-ovbench-mori_geo_smoke --ipc host --network host --privileged --group-add video --cap-ad
+=== 16:44:30 smoke [MORI_ENABLE_SDMA=1,MORI_DISABLE_TOPO=1,MORI_RDMA_DEVICES=none,MORI_JIT_CACHE_DIR=/runs/.mori_jit] --cases geometry --colls ag --sizes-mb 64 --variants mori --delay host --warmup 2 --iters 5
+=== 16:44:37 smoke exit 0
+[gpulock 16:44:37] done: exit 0, lock wait 0s, ran 7s; no other process on the locked GPUs

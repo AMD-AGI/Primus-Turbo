@@ -1,0 +1,56 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:44:31.669000 30 torch/distributed/run.py:982] 
+W1201 16:44:31.669000 30 torch/distributed/run.py:982] *****************************************
+W1201 16:44:31.669000 30 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:44:31.669000 30 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+MORI Topology detection is disabled, use static matching
+MORI Topology detection is disabled, use static matchingMORI Topology detection is disabled, use static matchingMORI Topology detection is disabled, use static matching
+
+
+AllgatherSdma initialized: PE 2 of 4
+  Flags allocated: 32 bytes at 0x7c572ae00400
+  Generation counter at 0x7c572ae00500
+  Input transit buffer: 16.00 MB at 0x7c572ae00600
+  Output transit buffer: 64.00 MB at 0x7c572be00600
+AllgatherSdma initialized: PE 0 of 4
+  Flags allocated: 32 bytes at 0x706726e00400
+  Generation counter at 0x706726e00500
+  Input transit buffer: 16.00 MB at 0x706726e00600
+  Output transit buffer: 64.00 MB at 0x706727e00600
+AllgatherSdma initialized: PE 3 of 4
+  Flags allocated: 32 bytes at 0x7adcd2e00400
+  Generation counter at 0x7adcd2e00500
+  Input transit buffer: 16.00 MB at 0x7adcd2e00600
+  Output transit buffer: 64.00 MB at 0x7adcd3e00600
+AllgatherSdma initialized: PE 1 of 4
+  Flags allocated: 32 bytes at 0x71a766e00400
+  Generation counter at 0x71a766e00500
+  Input transit buffer: 16.00 MB at 0x71a766e00600
+  Output transit buffer: 64.00 MB at 0x71a767e00600
+
+== geometry  (us, max over ranks, 4 ranks)
+name                                                      variant     kernel      geometry               gemm      comm    offset        ov   gemm@ov   comm@ov     ideal    hidden   speedup     check
+AllGather 64MB (M=384)                                    mori        hipblaslt   together-x0.5          65.9      70.1       0.0     122.6      79.7     122.6      70.1       20%     1.11x      PASS
+AllGather 64MB (M=1024)                                   mori        hipblaslt   together-x1            85.8      69.9       0.0     143.9     131.3     143.9      85.8       17%     1.08x      PASS
+AllGather 64MB (M=2304)                                   mori        hipblaslt   together-x2           152.0      70.6       0.0     240.2     240.1     208.0     152.0      -25%     0.93x      PASS
+AllGather 64MB (M=384)                                    mori        hipblaslt   comm-holds-gemm        57.3      68.5      16.9     119.7     103.5      77.7      74.2       12%     1.05x      PASS
+AllGather 64MB (M=1024)                                   mori        hipblaslt   comm-then-gemm         84.4      68.3      33.9     142.3     108.6      75.1     118.3       30%     1.07x      PASS
+AllGather 64MB (M=2304)                                   mori        hipblaslt   gemm-holds-comm       154.2      69.9      38.4     214.7     150.7     175.7     154.2       13%     1.04x      PASS
+AllGather 64MB (M=1024)                                   mori        hipblaslt   gemm-then-comm         83.4      69.8      41.0     148.2      83.6     106.2     110.8       12%     1.03x      PASS
+AllgatherSdma destroyed: PE 1
+AllgatherSdma destroyed: PE 3
+AllgatherSdma destroyed: PE 0
+AllgatherSdma destroyed: PE 2
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
