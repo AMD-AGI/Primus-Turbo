@@ -1,0 +1,213 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:24:18.222000 11 torch/distributed/run.py:982] 
+W1201 16:24:18.222000 11 torch/distributed/run.py:982] *****************************************
+W1201 16:24:18.222000 11 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:24:18.222000 11 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== geometry  (us, max over ranks, 4 ranks)
+name                                                      variant     kernel      geometry               gemm      comm    offset        ov   gemm@ov   comm@ov     ideal    hidden   speedup     check
+AllGather 256MB (M=7552)                                  default     hipblaslt   together-x0.5         123.7     248.2       0.0     362.3     129.4     362.3     248.2        8%     1.03x      PASS
+AllGather 256MB (M=14976)                                 default     hipblaslt   together-x1           242.2     248.7       0.0     351.3     279.2     351.3     248.7       58%     1.40x      PASS
+AllGather 256MB (M=29824)                                 default     hipblaslt   together-x2           461.2     248.8       0.0     520.1     520.0     424.9     461.2       76%     1.37x      PASS
+AllGather 256MB (M=7552)                                  default     hipblaslt   comm-holds-gemm       124.3     248.5      62.1     303.0     155.1     303.0     248.5       56%     1.23x      PASS
+AllGather 256MB (M=14976)                                 default     hipblaslt   comm-then-gemm        241.7     249.3     124.9     440.7     315.8     399.0     366.6       40%     1.11x      PASS
+AllGather 256MB (M=29824)                                 default     hipblaslt   gemm-holds-comm       459.6     249.4     114.7     524.6     522.4     407.4     459.6       74%     1.35x      PASS
+AllGather 256MB (M=14976)                                 default     hipblaslt   gemm-then-comm        240.2     249.2     119.8     431.5     250.5     311.8     369.0       48%     1.13x      PASS
+[rank2]:W1201 16:24:23.279000 179 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank2]:W1201 16:24:23.281000 179 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:24:23.281000 179 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 16:24:23.281000 179 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:24:23.281000 179 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 16:24:23.281000 179 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:24:23.281000 179 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:24:23.286000 178 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank0]:W1201 16:24:23.287000 177 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank1]:W1201 16:24:23.287000 178 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:24:23.288000 178 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:24:23.288000 178 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:24:23.288000 178 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:24:23.288000 178 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:24:23.288000 178 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:24:23.289000 177 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:24:23.289000 177 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:24:23.289000 177 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:24:23.289000 177 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:24:23.289000 177 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:24:23.289000 177 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:24:23.293000 180 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank3]:W1201 16:24:23.295000 180 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:24:23.295000 180 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:24:23.295000 180 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:24:23.295000 180 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:24:23.295000 180 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:24:23.295000 180 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+AllGather 256MB (M=5248)                                  default     triton-256  together-x0.5         178.3     247.8       0.0     294.1     186.2     294.1     247.8       74%     1.45x      PASS
+AllGather 256MB (M=10624)                                 default     triton-256  together-x1           267.3     247.8       0.0     382.7     276.8     382.6     267.3       53%     1.35x      PASS
+AllGather 256MB (M=21504)                                 default     triton-256  together-x2           517.0     248.0       0.0     630.3     527.4     630.2     517.0       54%     1.21x      PASS
+AllGather 256MB (M=5248)                                  default     triton-256  comm-holds-gemm       177.9     249.8      62.5     364.0     232.7     364.0     249.8       36%     1.17x      PASS
+AllGather 256MB (M=10624)                                 default     triton-256  comm-then-gemm        268.0     248.6     124.6     498.5     372.9     254.6     392.6       15%     1.04x      PASS
+AllGather 256MB (M=21504)                                 default     triton-256  gemm-holds-comm       516.2     247.3     129.0     628.5     528.0     499.4     516.2       55%     1.21x      PASS
+AllGather 256MB (M=10624)                                 default     triton-256  gemm-then-comm        266.0     249.2     133.2     404.4     274.2     271.6     382.4       83%     1.27x      PASS
+AllGather 256MB (M=5248)                                  default     triton-240  together-x0.5         178.3     247.8       0.0     275.5     193.0     275.5     247.8       84%     1.55x      PASS
+AllGather 256MB (M=10624)                                 default     triton-240  together-x1           265.6     248.3       0.0     356.4     282.6     356.4     265.6       63%     1.44x      PASS
+AllGather 256MB (M=21632)                                 default     triton-240  together-x2           521.5     247.7       0.0     540.9     540.8     518.4     521.5       92%     1.42x      PASS
+AllGather 256MB (M=5248)                                  default     triton-240  comm-holds-gemm       178.7     248.4      62.2     362.4     231.9     362.4     248.4       36%     1.18x      PASS
+AllGather 256MB (M=10624)                                 default     triton-240  comm-then-gemm        265.3     247.4     123.9     497.6     373.5     253.0     389.2       12%     1.03x      PASS
+AllGather 256MB (M=21632)                                 default     triton-240  gemm-holds-comm       520.7     248.5     130.2     602.5     539.8     472.4     520.7       67%     1.28x      PASS
+AllGather 256MB (M=10624)                                 default     triton-240  gemm-then-comm        265.3     248.2     132.6     401.3     272.2     268.4     380.8       85%     1.28x      PASS
+AllGather 256MB (M=3840)                                  default     triton-224  together-x0.5         164.9     248.7       0.0     254.0     178.5     254.0     248.7       97%     1.63x      PASS
+AllGather 256MB (M=8960)                                  default     triton-224  together-x1           260.9     249.7       0.0     350.3     279.4     350.1     260.9       64%     1.46x      PASS
+AllGather 256MB (M=19584)                                 default     triton-224  together-x2           514.1     248.7       0.0     535.5     535.1     371.0     514.1       91%     1.42x      PASS
+AllGather 256MB (M=3840)                                  default     triton-224  comm-holds-gemm       164.7     247.7      61.9     293.7     228.1     293.6     247.7       72%     1.40x      PASS
+AllGather 256MB (M=8960)                                  default     triton-224  comm-then-gemm        261.7     247.5     123.8     491.0     367.1     254.8     385.5       15%     1.04x      PASS
+AllGather 256MB (M=19584)                                 default     triton-224  gemm-holds-comm       514.7     246.6     128.8     532.7     531.9     387.8     514.7       93%     1.43x      PASS
+AllGather 256MB (M=8960)                                  default     triton-224  gemm-then-comm        262.6     248.0     131.5     403.3     269.4     272.0     379.5       82%     1.27x      PASS
+AllGather 256MB (M=3712)                                  default     triton-192  together-x0.5         168.6     249.5       0.0     271.9     183.4     271.8     249.5       87%     1.54x      PASS
+AllGather 256MB (M=8960)                                  default     triton-192  together-x1           256.2     246.7       0.0     283.3     279.6     283.3     256.2       89%     1.78x      PASS
+AllGather 256MB (M=17920)                                 default     triton-192  together-x2           500.5     248.1       0.0     523.7     523.6     287.4     500.5       91%     1.43x      PASS
+AllGather 256MB (M=3712)                                  default     triton-192  comm-holds-gemm       168.9     248.3      61.9     290.7     229.0     283.1     248.3       75%     1.44x      PASS
+AllGather 256MB (M=8960)                                  default     triton-192  comm-then-gemm        256.7     249.0     124.9     487.9     363.6     254.7     381.6       14%     1.04x      PASS
+AllGather 256MB (M=17920)                                 default     triton-192  gemm-holds-comm       502.4     249.9     125.4     525.1     525.1     307.1     502.4       91%     1.43x      PASS
+AllGather 256MB (M=8960)                                  default     triton-192  gemm-then-comm        257.0     249.1     128.6     396.3     268.5     267.8     377.6       86%     1.28x      PASS
+AllGather 256MB (M=5248)                                  ce          hipblaslt   together-x0.5          95.9     173.2       0.0     221.9     102.5     221.9     173.2       49%     1.21x      PASS
+AllGather 256MB (M=10368)                                 ce          hipblaslt   together-x1           171.0     171.8       0.0     240.3     195.8     240.2     171.8       60%     1.43x      PASS
+AllGather 256MB (M=20736)                                 ce          hipblaslt   together-x2           317.2     171.7       0.0     343.3     343.3     266.5     317.2       85%     1.42x      PASS
+AllGather 256MB (M=5248)                                  ce          hipblaslt   comm-holds-gemm        97.9     173.0      43.4     175.9     131.5     174.1     173.0       97%     1.54x      PASS
+AllGather 256MB (M=10368)                                 ce          hipblaslt   comm-then-gemm        173.0     171.4      85.7     279.9     194.9     187.2     258.8       75%     1.23x      PASS
+AllGather 256MB (M=20736)                                 ce          hipblaslt   gemm-holds-comm       319.1     174.1      79.7     349.3     349.3     244.6     319.1       83%     1.41x      PASS
+AllGather 256MB (M=10368)                                 ce          hipblaslt   gemm-then-comm        167.0     174.1      83.2     288.0     175.1     205.0     257.4       63%     1.18x      PASS
+AllGather 256MB (M=2560)                                  ce          triton-256  together-x0.5          96.2     172.4       0.0     174.0     101.4     174.0     172.4       98%     1.54x      PASS
+AllGather 256MB (M=6784)                                  ce          triton-256  together-x1           182.2     172.4       0.0     220.6     188.4     220.5     182.2       78%     1.61x      PASS
+AllGather 256MB (M=14336)                                 ce          triton-256  together-x2           353.3     173.0       0.0     388.7     360.4     388.6     353.3       80%     1.35x      PASS
+AllGather 256MB (M=2560)                                  ce          triton-256  comm-holds-gemm        95.7     171.4      42.8     181.3     138.5     174.1     171.4       90%     1.47x      PASS
+AllGather 256MB (M=6784)                                  ce          triton-256  comm-then-gemm        182.3     172.7      86.5     308.6     221.9     178.5     268.8       54%     1.15x      PASS
+AllGather 256MB (M=14336)                                 ce          triton-256  gemm-holds-comm       354.1     172.4      88.3     388.1     360.6     300.0     354.1       80%     1.36x      PASS
+AllGather 256MB (M=6784)                                  ce          triton-256  gemm-then-comm        181.3     171.6      90.6     281.1     183.9     190.5     262.3       79%     1.26x      PASS
+AllGather 256MB (M=2560)                                  ce          triton-240  together-x0.5          94.2     177.9       0.0     181.8      99.6     181.8     177.9       96%     1.50x      PASS
+AllGather 256MB (M=6784)                                  ce          triton-240  together-x1           180.4     173.2       0.0     186.6     186.6     180.1     180.4       96%     1.89x      PASS
+AllGather 256MB (M=14080)                                 ce          triton-240  together-x2           349.1     172.4       0.0     354.0     353.9     181.7     349.1       97%     1.47x      PASS
+AllGather 256MB (M=2560)                                  ce          triton-240  comm-holds-gemm        93.0     172.4      43.1     180.7     137.1     176.2     172.4       91%     1.47x      PASS
+AllGather 256MB (M=6784)                                  ce          triton-240  comm-then-gemm        180.5     173.3      86.7     307.7     221.1     177.5     267.2       53%     1.15x      PASS
+AllGather 256MB (M=14080)                                 ce          triton-240  gemm-holds-comm       349.3     172.3      87.3     357.4     357.4     199.0     349.3       95%     1.46x      PASS
+AllGather 256MB (M=6784)                                  ce          triton-240  gemm-then-comm        180.1     173.7      90.0     279.7     182.0     189.9     263.7       82%     1.27x      PASS
+AllGather 256MB (M=2560)                                  ce          triton-224  together-x0.5          92.1     172.3       0.0     177.7      98.9     177.6     172.3       94%     1.49x      PASS
+AllGather 256MB (M=6912)                                  ce          triton-224  together-x1           179.3     172.0       0.0     186.7     186.6     179.9     179.3       96%     1.88x      PASS
+AllGather 256MB (M=14080)                                 ce          triton-224  together-x2           346.8     173.7       0.0     354.9     354.8     183.0     346.8       95%     1.47x      PASS
+AllGather 256MB (M=2560)                                  ce          triton-224  comm-holds-gemm        93.7     174.6      43.6     180.9     137.2     174.8     174.6       93%     1.48x      PASS
+AllGather 256MB (M=6912)                                  ce          triton-224  comm-then-gemm        180.1     173.2      86.6     307.3     220.6     177.8     266.7       53%     1.15x      PASS
+AllGather 256MB (M=14080)                                 ce          triton-224  gemm-holds-comm       347.0     173.7      86.8     351.3     351.3     195.0     347.0       97%     1.48x      PASS
+AllGather 256MB (M=6912)                                  ce          triton-224  gemm-then-comm        179.8     173.6      89.9     280.1     184.6     190.0     263.5       82%     1.26x      PASS
+AllGather 256MB (M=2688)                                  ce          triton-192  together-x0.5          92.0     171.8       0.0     173.1      97.2     173.0     171.8       99%     1.52x      PASS
+AllGather 256MB (M=5376)                                  ce          triton-192  together-x1           174.3     173.1       0.0     180.7     180.6     178.2     174.3       96%     1.92x      PASS
+AllGather 256MB (M=12416)                                 ce          triton-192  together-x2           403.7     173.6       0.0     409.6     409.6     184.7     403.7       97%     1.41x      PASS
+AllGather 256MB (M=2688)                                  ce          triton-192  comm-holds-gemm        92.0     173.2      43.4     179.1     135.1     175.5     173.2       94%     1.48x      PASS
+AllGather 256MB (M=5376)                                  ce          triton-192  comm-then-gemm        173.7     173.6      86.9     301.7     215.1     177.2     260.6       53%     1.15x      PASS
+AllGather 256MB (M=12416)                                 ce          triton-192  gemm-holds-comm       401.5     173.9     100.4     410.6     410.6     197.4     401.5       95%     1.40x      PASS
+AllGather 256MB (M=5376)                                  ce          triton-192  gemm-then-comm        173.5     173.3      86.7     277.7     179.2     191.1     260.0       80%     1.25x      PASS
+AllToAll 256MB (M=7552)                                   default     hipblaslt   together-x0.5         123.6     251.3       0.0     366.3     126.9     366.2     251.3        7%     1.02x      PASS
+AllToAll 256MB (M=15104)                                  default     hipblaslt   together-x1           242.6     250.7       0.0     351.4     282.6     351.3     250.7       58%     1.40x      PASS
+AllToAll 256MB (M=30080)                                  default     hipblaslt   together-x2           460.9     250.2       0.0     524.4     524.4     424.4     460.9       75%     1.36x      PASS
+AllToAll 256MB (M=7552)                                   default     hipblaslt   comm-holds-gemm       124.0     250.6      62.8     301.3     152.7     301.3     250.6       59%     1.24x      PASS
+AllToAll 256MB (M=15104)                                  default     hipblaslt   comm-then-gemm        242.5     251.6     125.9     442.7     316.7     398.9     368.4       41%     1.12x      PASS
+AllToAll 256MB (M=30080)                                  default     hipblaslt   gemm-holds-comm       460.3     250.7     114.9     525.0     524.5     408.4     460.3       74%     1.35x      PASS
+AllToAll 256MB (M=15104)                                  default     hipblaslt   gemm-then-comm        241.5     250.3     120.5     434.4     252.7     313.7     370.9       48%     1.13x      PASS
+AllToAll 256MB (M=5248)                                   default     triton-256  together-x0.5         177.5     250.9       0.0     297.7     187.1     297.6     250.9       74%     1.44x      PASS
+AllToAll 256MB (M=10752)                                  default     triton-256  together-x1           267.9     250.8       0.0     388.3     277.7     388.3     267.9       52%     1.34x      PASS
+AllToAll 256MB (M=21888)                                  default     triton-256  together-x2           522.0     251.3       0.0     638.4     532.9     638.4     522.0       54%     1.21x      PASS
+AllToAll 256MB (M=5248)                                   default     triton-256  comm-holds-gemm       178.0     251.0      62.9     364.0     230.5     364.0     251.0       37%     1.18x      PASS
+AllToAll 256MB (M=10752)                                  default     triton-256  comm-then-gemm        267.2     250.5     125.4     510.5     372.3     510.5     392.6        6%     1.01x      PASS
+AllToAll 256MB (M=21888)                                  default     triton-256  gemm-holds-comm       521.6     251.5     130.3     633.6     530.7     503.3     521.6       55%     1.22x      PASS
+AllToAll 256MB (M=10752)                                  default     triton-256  gemm-then-comm        268.9     249.3     134.5     405.5     275.6     270.7     383.8       84%     1.28x      PASS
+AllToAll 256MB (M=5248)                                   default     triton-240  together-x0.5         178.0     251.0       0.0     271.1     191.3     271.1     251.0       89%     1.58x      PASS
+AllToAll 256MB (M=10752)                                  default     triton-240  together-x1           266.2     249.8       0.0     355.3     281.9     355.0     266.2       64%     1.45x      PASS
+AllToAll 256MB (M=21888)                                  default     triton-240  together-x2           520.6     249.3       0.0     539.1     539.0     523.9     520.6       93%     1.43x      PASS
+AllToAll 256MB (M=5248)                                   default     triton-240  comm-holds-gemm       178.3     249.8      62.4     361.4     232.0     361.4     249.8       37%     1.18x      PASS
+AllToAll 256MB (M=10752)                                  default     triton-240  comm-then-gemm        267.4     250.2     125.2     500.9     370.4     256.6     392.6       13%     1.03x      PASS
+AllToAll 256MB (M=21888)                                  default     triton-240  gemm-holds-comm       521.4     249.6     130.2     600.1     539.8     470.0     521.4       68%     1.28x      PASS
+AllToAll 256MB (M=10752)                                  default     triton-240  gemm-then-comm        266.5     250.9     133.3     401.0     274.2     268.2     384.2       87%     1.29x      PASS
+AllToAll 256MB (M=3840)                                   default     triton-224  together-x0.5         165.1     250.8       0.0     256.4     180.9     256.4     250.8       97%     1.62x      PASS
+AllToAll 256MB (M=8960)                                   default     triton-224  together-x1           263.0     250.3       0.0     348.2     281.0     347.9     263.0       66%     1.47x      PASS
+AllToAll 256MB (M=19840)                                  default     triton-224  together-x2           515.4     251.9       0.0     534.0     533.8     379.3     515.4       93%     1.44x      PASS
+AllToAll 256MB (M=3840)                                   default     triton-224  comm-holds-gemm       164.7     249.6      62.4     291.1     226.1     291.0     249.6       75%     1.42x      PASS
+AllToAll 256MB (M=8960)                                   default     triton-224  comm-then-gemm        262.1     250.5     125.4     491.5     366.3     373.1     387.5       17%     1.04x      PASS
+AllToAll 256MB (M=19840)                                  default     triton-224  gemm-holds-comm       514.8     250.7     128.7     535.6     535.4     387.4     514.8       92%     1.43x      PASS
+AllToAll 256MB (M=8960)                                   default     triton-224  gemm-then-comm        263.0     251.0     131.6     400.9     271.0     269.2     382.7       86%     1.28x      PASS
+AllToAll 256MB (M=3712)                                   default     triton-192  together-x0.5         169.4     251.1       0.0     269.6     187.2     269.5     251.1       89%     1.56x      PASS
+AllToAll 256MB (M=9088)                                   default     triton-192  together-x1           259.1     251.5       0.0     289.3     281.3     289.1     259.1       88%     1.77x      PASS
+AllToAll 256MB (M=18304)                                  default     triton-192  together-x2           503.6     250.2       0.0     526.1     526.1     301.4     503.6       91%     1.43x      PASS
+AllToAll 256MB (M=3712)                                   default     triton-192  comm-holds-gemm       169.2     249.9      62.4     294.1     231.1     286.2     249.9       74%     1.43x      PASS
+AllToAll 256MB (M=9088)                                   default     triton-192  comm-then-gemm        258.2     252.7     126.3     489.9     363.5     291.8     384.6       17%     1.04x      PASS
+AllToAll 256MB (M=18304)                                  default     triton-192  gemm-holds-comm       505.0     251.1     126.1     524.6     524.6     309.9     505.0       92%     1.44x      PASS
+AllToAll 256MB (M=9088)                                   default     triton-192  gemm-then-comm        260.2     251.3     130.1     400.5     270.1     270.0     381.5       85%     1.28x      PASS
+AllToAll 256MB (M=5248)                                   ce          hipblaslt   together-x0.5          95.6     174.3       0.0     222.7     102.7     222.6     174.3       49%     1.21x      PASS
+AllToAll 256MB (M=10496)                                  ce          hipblaslt   together-x1           170.7     175.6       0.0     241.2     196.2     241.1     175.6       62%     1.44x      PASS
+AllToAll 256MB (M=20864)                                  ce          hipblaslt   together-x2           318.6     174.9       0.0     346.6     346.6     271.4     318.6       84%     1.42x      PASS
+AllToAll 256MB (M=5248)                                   ce          hipblaslt   comm-holds-gemm        97.9     174.6      43.6     175.7     128.2     175.4     174.6       99%     1.55x      PASS
+AllToAll 256MB (M=10496)                                  ce          hipblaslt   comm-then-gemm        174.1     173.7      86.9     282.8     196.2     192.5     261.0       75%     1.23x      PASS
+AllToAll 256MB (M=20864)                                  ce          hipblaslt   gemm-holds-comm       318.8     174.1      79.7     352.0     352.0     247.0     318.8       81%     1.40x      PASS
+AllToAll 256MB (M=10496)                                  ce          hipblaslt   gemm-then-comm        167.4     172.9      83.6     286.7     178.2     203.4     256.5       64%     1.19x      PASS
+AllToAll 256MB (M=2688)                                   ce          triton-256  together-x0.5          95.8     173.1       0.0     173.8     101.4     173.6     173.1       99%     1.55x      PASS
+AllToAll 256MB (M=6912)                                   ce          triton-256  together-x1           182.5     172.7       0.0     220.5     187.5     220.4     182.5       78%     1.61x      PASS
+AllToAll 256MB (M=14336)                                  ce          triton-256  together-x2           352.7     173.5       0.0     390.8     361.1     390.7     352.7       78%     1.35x      PASS
+AllToAll 256MB (M=2688)                                   ce          triton-256  comm-holds-gemm        95.6     173.2      43.3     181.5     138.3     175.2     173.2       91%     1.48x      PASS
+AllToAll 256MB (M=6912)                                   ce          triton-256  comm-then-gemm        182.2     173.3      86.8     308.5     221.7     176.5     269.0       54%     1.15x      PASS
+AllToAll 256MB (M=14336)                                  ce          triton-256  gemm-holds-comm       351.4     173.6      88.0     387.1     359.1     299.5     351.4       79%     1.36x      PASS
+AllToAll 256MB (M=6912)                                   ce          triton-256  gemm-then-comm        181.8     173.4      90.8     282.5     187.8     191.3     264.3       80%     1.26x      PASS
+AllToAll 256MB (M=2560)                                   ce          triton-240  together-x0.5          94.6     172.3       0.0     174.4     100.0     174.4     172.3       98%     1.53x      PASS
+AllToAll 256MB (M=6912)                                   ce          triton-240  together-x1           179.4     172.9       0.0     187.0     187.0     179.0     179.4       96%     1.88x      PASS
+AllToAll 256MB (M=14080)                                  ce          triton-240  together-x2           350.1     173.1       0.0     357.8     357.7     181.8     350.1       96%     1.46x      PASS
+AllToAll 256MB (M=2560)                                   ce          triton-240  comm-holds-gemm        94.4     173.9      43.5     180.2     136.6     174.9     173.9       93%     1.49x      PASS
+AllToAll 256MB (M=6912)                                   ce          triton-240  comm-then-gemm        179.6     172.4      86.3     307.1     221.1     177.1     265.9       52%     1.15x      PASS
+AllToAll 256MB (M=14080)                                  ce          triton-240  gemm-holds-comm       348.1     171.9      87.1     357.3     357.3     199.5     348.1       95%     1.46x      PASS
+AllToAll 256MB (M=6912)                                   ce          triton-240  gemm-then-comm        179.8     172.7      89.8     279.3     182.7     189.6     262.5       81%     1.26x      PASS
+AllToAll 256MB (M=2688)                                   ce          triton-224  together-x0.5          93.3     172.8       0.0     175.5      99.8     175.5     172.8       97%     1.52x      PASS
+AllToAll 256MB (M=7040)                                   ce          triton-224  together-x1           180.2     171.4       0.0     186.9     186.9     180.4     180.2       96%     1.88x      PASS
+AllToAll 256MB (M=14208)                                  ce          triton-224  together-x2           348.9     173.0       0.0     356.4     356.2     181.6     348.9       96%     1.46x      PASS
+AllToAll 256MB (M=2688)                                   ce          triton-224  comm-holds-gemm        92.4     173.4      43.2     180.4     137.1     173.6     173.4       92%     1.47x      PASS
+AllToAll 256MB (M=7040)                                   ce          triton-224  comm-then-gemm        180.8     173.4      86.7     310.4     223.4     175.5     267.5       50%     1.14x      PASS
+AllToAll 256MB (M=14208)                                  ce          triton-224  gemm-holds-comm       348.3     172.5      87.0     355.1     355.1     199.1     348.3       96%     1.47x      PASS
+AllToAll 256MB (M=7040)                                   ce          triton-224  gemm-then-comm        180.8     172.7      90.3     281.3     185.9     191.2     263.0       80%     1.26x      PASS
+AllToAll 256MB (M=2688)                                   ce          triton-192  together-x0.5          91.3     174.1       0.0     175.2      98.1     175.1     174.1       99%     1.52x      PASS
+AllToAll 256MB (M=5504)                                   ce          triton-192  together-x1           173.6     173.2       0.0     181.1     180.3     180.5     173.6       96%     1.92x      PASS
+AllToAll 256MB (M=12416)                                  ce          triton-192  together-x2           404.8     173.6       0.0     411.6     411.4     183.1     404.8       96%     1.41x      PASS
+AllToAll 256MB (M=2688)                                   ce          triton-192  comm-holds-gemm        91.7     172.3      43.0     179.1     136.0     173.2     172.3       93%     1.47x      PASS
+AllToAll 256MB (M=5504)                                   ce          triton-192  comm-then-gemm        173.8     173.0      86.5     302.8     216.4     175.5     260.3       51%     1.15x      PASS
+AllToAll 256MB (M=12416)                                  ce          triton-192  gemm-holds-comm       403.5     172.3     100.8     410.7     410.7     196.7     403.5       96%     1.40x      PASS
+AllToAll 256MB (M=5504)                                   ce          triton-192  gemm-then-comm        175.2     172.7      87.6     277.6     178.2     190.0     260.3       80%     1.25x      PASS
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

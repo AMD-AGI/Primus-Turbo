@@ -1,0 +1,7 @@
+# the four overlap shapes on the persistent Triton GEMM pinned to 256 / 240 / 224 / 192 workgroups next to
+# hipBLASLt: does leaving CUs free let the communication in? N = K = 4096 so the M fitted to the shortest
+# shape still gives more 256x256 tiles than workgroups; then one traced pass (no check: its extra
+# overlapped iteration would break the trace blocks)
+ag_a2a    900 - --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --gemm-nk 4096 --gemm-grids 0 256 240 224 192 --delay host
+rs_ar     900 - --cases geometry --colls rs ar --sizes-mb 256 --variants default --gemm-nk 4096 --gemm-grids 0 256 240 224 192 --delay host
+prof_grid 600 - --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10

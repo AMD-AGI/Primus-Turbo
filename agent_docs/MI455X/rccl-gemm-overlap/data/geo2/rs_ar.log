@@ -1,0 +1,143 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:24:58.967000 294 torch/distributed/run.py:982] 
+W1201 16:24:58.967000 294 torch/distributed/run.py:982] *****************************************
+W1201 16:24:58.967000 294 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:24:58.967000 294 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+
+== geometry  (us, max over ranks, 4 ranks)
+name                                                      variant     kernel      geometry               gemm      comm    offset        ov   gemm@ov   comm@ov     ideal    hidden   speedup     check
+ReduceScatter 256MB (M=6528)                              default     hipblaslt   together-x0.5         111.5     215.5       0.0     409.2     165.3     346.5     215.5      -74%     0.80x      PASS
+ReduceScatter 256MB (M=12928)                             default     hipblaslt   together-x1           213.4     215.8       0.0     386.5     384.6     380.7     215.8       20%     1.11x      PASS
+ReduceScatter 256MB (M=25856)                             default     hipblaslt   together-x2           407.5     217.0       0.0     570.9     570.9     392.6     407.5       25%     1.09x      PASS
+ReduceScatter 256MB (M=6528)                              default     hipblaslt   comm-holds-gemm       110.5     215.9      54.3     318.6     264.9     223.7     215.9        7%     1.02x      PASS
+ReduceScatter 256MB (M=12928)                             default     hipblaslt   comm-then-gemm        214.4     215.4     107.6     420.6     313.2     222.9     322.0        9%     1.02x      PASS
+ReduceScatter 256MB (M=25856)                             default     hipblaslt   gemm-holds-comm       409.5     216.8     102.4     570.1     570.1     399.6     409.5       26%     1.10x      PASS
+ReduceScatter 256MB (M=12928)                             default     hipblaslt   gemm-then-comm        216.7     216.3     108.3     476.6     382.7     368.2     324.6      -40%     0.91x      PASS
+[rank0]:W1201 16:25:04.009000 460 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank0]:W1201 16:25:04.010000 460 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:25:04.010000 460 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:25:04.011000 460 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:25:04.011000 460 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:25:04.011000 460 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:25:04.011000 460 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 16:25:04.015000 462 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank2]:W1201 16:25:04.016000 462 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:25:04.017000 462 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 16:25:04.017000 462 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:25:04.017000 462 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 16:25:04.017000 462 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:25:04.017000 462 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:25:04.023000 461 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank1]:W1201 16:25:04.025000 461 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:25:04.025000 461 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:25:04.025000 461 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:25:04.025000 461 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:25:04.025000 461 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:25:04.025000 461 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:25:04.034000 463 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank3]:W1201 16:25:04.035000 463 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:25:04.036000 463 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:25:04.036000 463 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:25:04.036000 463 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:25:04.036000 463 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:25:04.036000 463 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+ReduceScatter 256MB (M=3968)                              default     triton-256  together-x0.5          96.5     215.4       0.0     346.6     102.1     305.3     215.4      -36%     0.90x      PASS
+ReduceScatter 256MB (M=8192)                              default     triton-256  together-x1           183.6     214.8       0.0     504.1     341.3     482.8     214.8      -58%     0.79x      PASS
+ReduceScatter 256MB (M=18560)                             default     triton-256  together-x2           438.8     215.4       0.0     705.2     447.6     619.9     438.8      -24%     0.93x      PASS
+ReduceScatter 256MB (M=3968)                              default     triton-256  comm-holds-gemm        96.3     215.0      54.6     298.2     243.7     220.3     215.0       14%     1.04x      PASS
+ReduceScatter 256MB (M=8192)                              default     triton-256  comm-then-gemm        182.6     214.2     107.9     381.3     273.7     221.3     290.5       15%     1.04x      PASS
+ReduceScatter 256MB (M=18560)                             default     triton-256  gemm-holds-comm       438.9     216.3     109.6     609.0     445.1     499.7     438.9       21%     1.08x      PASS
+ReduceScatter 256MB (M=8192)                              default     triton-256  gemm-then-comm        183.2     215.1      91.7     384.6     188.6     293.2     306.9       15%     1.04x      PASS
+ReduceScatter 256MB (M=3968)                              default     triton-240  together-x0.5         163.8     215.7       0.0     358.5     183.6     346.9     215.7       13%     1.06x      PASS
+ReduceScatter 256MB (M=8064)                              default     triton-240  together-x1           254.6     215.4       0.0     471.0     272.2     467.3     254.6       -0%     1.00x      PASS
+ReduceScatter 256MB (M=18560)                             default     triton-240  together-x2           435.2     216.0       0.0     706.7     444.0     605.8     435.2      -26%     0.92x      PASS
+ReduceScatter 256MB (M=3968)                              default     triton-240  comm-holds-gemm       162.6     215.4      54.5     356.8     301.2     218.7     217.1       13%     1.06x      PASS
+ReduceScatter 256MB (M=8064)                              default     triton-240  comm-then-gemm        253.9     214.7     107.7     446.5     339.2     219.9     361.6       21%     1.05x      PASS
+ReduceScatter 256MB (M=18560)                             default     triton-240  gemm-holds-comm       435.3     214.5     109.0     612.4     443.7     503.6     435.3       17%     1.06x      PASS
+ReduceScatter 256MB (M=8064)                              default     triton-240  gemm-then-comm        253.6     217.0     126.8     428.8     266.5     302.1     343.9       33%     1.10x      PASS
+ReduceScatter 256MB (M=3968)                              default     triton-224  together-x0.5         166.5     214.8       0.0     339.5     184.3     337.6     214.8       25%     1.12x      PASS
+ReduceScatter 256MB (M=8064)                              default     triton-224  together-x1           255.4     214.7       0.0     465.5     266.7     423.4     255.4        2%     1.01x      PASS
+ReduceScatter 256MB (M=16640)                             default     triton-224  together-x2           429.9     215.0       0.0     592.7     440.0     588.5     429.9       24%     1.09x      PASS
+ReduceScatter 256MB (M=3968)                              default     triton-224  comm-holds-gemm       167.0     215.1      54.1     359.6     305.7     218.9     221.1       14%     1.06x      PASS
+ReduceScatter 256MB (M=8064)                              default     triton-224  comm-then-gemm        256.3     215.3     107.9     448.9     341.4     220.0     364.3       21%     1.05x      PASS
+ReduceScatter 256MB (M=16640)                             default     triton-224  gemm-holds-comm       428.6     216.0     107.2     593.2     440.0     485.8     428.6       24%     1.09x      PASS
+ReduceScatter 256MB (M=8064)                              default     triton-224  gemm-then-comm        256.2     214.3     128.0     426.0     263.1     298.5     342.3       35%     1.10x      PASS
+ReduceScatter 256MB (M=2944)                              default     triton-192  together-x0.5          92.8     215.7       0.0     309.1     102.0     285.0     215.7       -1%     1.00x      PASS
+ReduceScatter 256MB (M=6784)                              default     triton-192  together-x1           251.1     215.2       0.0     422.1     266.8     415.5     251.1       21%     1.10x      PASS
+ReduceScatter 256MB (M=14976)                             default     triton-192  together-x2           421.9     214.7       0.0     578.4     439.5     576.3     421.9       27%     1.10x      PASS
+ReduceScatter 256MB (M=2944)                              default     triton-192  comm-holds-gemm        92.5     215.1      54.3     291.7     237.0     218.6     215.1       17%     1.05x      PASS
+ReduceScatter 256MB (M=6784)                              default     triton-192  comm-then-gemm        250.0     214.1     106.9     442.6     336.2     218.8     356.9       20%     1.05x      PASS
+ReduceScatter 256MB (M=14976)                             default     triton-192  gemm-holds-comm       421.8     214.8     105.4     584.0     434.8     478.7     421.8       24%     1.09x      PASS
+ReduceScatter 256MB (M=6784)                              default     triton-192  gemm-then-comm        250.4     214.6     125.3     420.1     260.9     294.9     339.9       36%     1.11x      PASS
+AllReduce 256MB (M=11776)                                 default     hipblaslt   together-x0.5         183.5     390.3       0.0     609.9     517.7     607.9     390.3      -20%     0.94x      PASS
+AllReduce 256MB (M=23424)                                 default     hipblaslt   together-x1           363.0     389.2       0.0     709.7     709.7     622.5     389.2       12%     1.06x      PASS
+AllReduce 256MB (M=46720)                                 default     hipblaslt   together-x2           703.2     392.0       0.0    1054.0    1054.0     620.1     703.2       11%     1.04x      PASS
+AllReduce 256MB (M=11776)                                 default     hipblaslt   comm-holds-gemm       183.3     390.9      97.6     563.0     465.3     399.4     390.9        6%     1.02x      PASS
+AllReduce 256MB (M=23424)                                 default     hipblaslt   comm-then-gemm        362.3     389.5     194.7     750.3     556.7     398.5     557.0        1%     1.00x      PASS
+AllReduce 256MB (M=46720)                                 default     hipblaslt   gemm-holds-comm       706.1     389.9     176.4    1041.9    1041.9     622.4     706.1       14%     1.05x      PASS
+AllReduce 256MB (M=23424)                                 default     hipblaslt   gemm-then-comm        362.1     390.1     180.9     783.1     688.4     602.4     571.0      -17%     0.96x      PASS
+AllReduce 256MB (M=8576)                                  default     triton-256  together-x0.5         254.9     390.3       0.0     693.1     266.4     606.8     390.3      -19%     0.93x      PASS
+AllReduce 256MB (M=17408)                                 default     triton-256  together-x1           434.6     390.2       0.0     958.7     439.5     781.3     434.6      -34%     0.86x      PASS
+AllReduce 256MB (M=34816)                                 default     triton-256  together-x2           782.6     388.9       0.0    1227.9     787.2    1119.5     782.6      -15%     0.95x      PASS
+AllReduce 256MB (M=8576)                                  default     triton-256  comm-holds-gemm       254.7     390.5      97.4     614.0     516.8     397.5     390.5       12%     1.05x      PASS
+AllReduce 256MB (M=17408)                                 default     triton-256  comm-then-gemm        432.0     388.9     194.6     789.5     595.3     395.9     626.7       16%     1.04x      PASS
+AllReduce 256MB (M=34816)                                 default     triton-256  gemm-holds-comm       781.1     389.2     195.1    1115.9     785.2     920.9     781.1       14%     1.05x      PASS
+AllReduce 256MB (M=17408)                                 default     triton-256  gemm-then-comm        431.8     390.2     216.0     769.3     438.2     553.6     606.3       24%     1.07x      PASS
+AllReduce 256MB (M=6912)                                  default     triton-240  together-x0.5         181.1     390.7       0.0     655.4     186.6     631.6     390.7      -46%     0.87x      PASS
+AllReduce 256MB (M=15488)                                 default     triton-240  together-x1           413.5     390.4       0.0     928.6     436.5     902.2     413.5      -32%     0.87x      PASS
+AllReduce 256MB (M=32896)                                 default     triton-240  together-x2           776.1     389.9       0.0    1324.3     783.9    1099.5     776.1      -41%     0.88x      PASS
+AllReduce 256MB (M=6912)                                  default     triton-240  comm-holds-gemm       180.7     389.5      97.3     546.3     448.8     395.7     389.5       13%     1.04x      PASS
+AllReduce 256MB (M=15488)                                 default     triton-240  comm-then-gemm        413.3     390.0     195.0     765.9     570.7     395.8     608.3       19%     1.05x      PASS
+AllReduce 256MB (M=32896)                                 default     triton-240  gemm-holds-comm       774.0     389.3     193.7    1096.5     781.1     903.1     774.0       17%     1.06x      PASS
+AllReduce 256MB (M=15488)                                 default     triton-240  gemm-then-comm        417.3     389.8     208.6     758.0     430.7     549.3     598.4       24%     1.06x      PASS
+AllReduce 256MB (M=6784)                                  default     triton-224  together-x0.5         179.7     389.8       0.0     633.0     187.5     596.0     389.8      -35%     0.90x      PASS
+AllReduce 256MB (M=15232)                                 default     triton-224  together-x1           423.5     389.9       0.0     894.7     552.0     801.7     423.5      -21%     0.91x      PASS
+AllReduce 256MB (M=31360)                                 default     triton-224  together-x2           772.6     389.7       0.0    1086.6     779.9    1083.1     772.6       19%     1.07x      PASS
+AllReduce 256MB (M=6784)                                  default     triton-224  comm-holds-gemm       180.0     390.2      97.6     546.7     449.6     396.4     390.2       13%     1.04x      PASS
+AllReduce 256MB (M=15232)                                 default     triton-224  comm-then-gemm        424.9     390.2     195.3     778.2     583.1     394.2     620.2       19%     1.05x      PASS
+AllReduce 256MB (M=31360)                                 default     triton-224  gemm-holds-comm       765.3     390.0     191.4    1090.4     781.6     899.0     765.3       17%     1.06x      PASS
+AllReduce 256MB (M=15232)                                 default     triton-224  gemm-then-comm        424.5     389.4     212.4     754.8     432.2     542.8     601.8       28%     1.08x      PASS
+AllReduce 256MB (M=6784)                                  default     triton-192  together-x0.5         251.8     390.7       0.0     606.9     262.9     583.8     390.7       14%     1.06x      PASS
+AllReduce 256MB (M=13696)                                 default     triton-192  together-x1           420.3     390.1       0.0     743.5     436.4     740.0     420.3       17%     1.09x      PASS
+AllReduce 256MB (M=27520)                                 default     triton-192  together-x2           751.0     389.8       0.0    1061.3     771.0    1057.2     751.0       20%     1.07x      PASS
+AllReduce 256MB (M=6784)                                  default     triton-192  comm-holds-gemm       250.9     389.6      97.4     605.4     508.2     393.8     389.6       14%     1.06x      PASS
+AllReduce 256MB (M=13696)                                 default     triton-192  comm-then-gemm        420.9     391.4     196.2     770.4     575.3     395.2     617.0       21%     1.05x      PASS
+AllReduce 256MB (M=27520)                                 default     triton-192  gemm-holds-comm       751.0     389.7     187.9    1066.0     765.4     878.2     751.0       19%     1.07x      PASS
+AllReduce 256MB (M=13696)                                 default     triton-192  gemm-then-comm        422.0     391.2     211.2     750.5     428.2     539.7     602.4       30%     1.08x      PASS
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

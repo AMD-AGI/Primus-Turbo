@@ -1,0 +1,8 @@
+[gpulock 16:24:17] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-ovbench-geo2 --ipc host --network host --privileged --group-add video --cap-add SYS_PTRA
+=== 16:24:17 ag_a2a [-] --cases geometry --colls ag a2a --sizes-mb 256 --variants default ce --gemm-nk 4096 --gemm-grids 0 256 240 224 192 --delay host
+=== 16:24:58 ag_a2a exit 0
+=== 16:24:58 rs_ar [-] --cases geometry --colls rs ar --sizes-mb 256 --variants default --gemm-nk 4096 --gemm-grids 0 256 240 224 192 --delay host
+=== 16:25:22 rs_ar exit 0
+=== 16:25:22 prof_grid [-] --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10
+=== 16:25:34 prof_grid exit 0
+[gpulock 16:25:34] done: exit 0, lock wait 0s, ran 1m17s; no other process on the locked GPUs

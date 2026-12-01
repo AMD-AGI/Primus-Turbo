@@ -1,0 +1,167 @@
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796142322.346091     556 tool.cpp:5034] [PPID=555][PID=556][TID=556][rocprofv3] rocprofv3_main(30, '/opt/venv/bin/python3 /opt/venv/bin/torchrun --nproc_per_node 4 --master_port 29741 /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10', ...)
+W1201 16:25:22.362236     556 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.000981 sec
+W1201 16:25:22.362310     556 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 /opt/venv/bin/torchrun --nproc_per_node 4 --master_port 29741 /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10' ::     0.000000 sec
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:25:23.247000 556 torch/distributed/run.py:982] 
+W1201 16:25:23.247000 556 torch/distributed/run.py:982] *****************************************
+W1201 16:25:23.247000 556 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 16:25:23.247000 556 torch/distributed/run.py:982] *****************************************
+W1201 16:25:23.287344     556 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796142323.396232     728 tool.cpp:5034] [PPID=556][PID=728][TID=728][rocprofv3] rocprofv3_main(26, '/opt/venv/bin/python3 -u /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10', ...)
+I0000 00:00:1796142323.396230     730 tool.cpp:5034] [PPID=556][PID=730][TID=730][rocprofv3] rocprofv3_main(26, '/opt/venv/bin/python3 -u /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10', ...)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796142323.397838     727 tool.cpp:5034] [PPID=556][PID=727][TID=727][rocprofv3] rocprofv3_main(26, '/opt/venv/bin/python3 -u /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10', ...)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796142323.398460     729 tool.cpp:5034] [PPID=556][PID=729][TID=729][rocprofv3] rocprofv3_main(26, '/opt/venv/bin/python3 -u /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10', ...)
+W1201 16:25:23.412850     730 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001060 sec
+W1201 16:25:23.412856     728 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.000977 sec
+W1201 16:25:23.412919     728 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10' ::     0.000000 sec
+W1201 16:25:23.412920     730 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10' ::     0.000000 sec
+W1201 16:25:23.414532     727 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.000989 sec
+W1201 16:25:23.414600     727 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10' ::     0.000000 sec
+W1201 16:25:23.415728     729 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001012 sec
+W1201 16:25:23.415800     729 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10' ::     0.000000 sec
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 16:25:24.278984     727 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+W1201 16:25:24.323341     729 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+W1201 16:25:24.332150     728 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+W1201 16:25:24.332313     730 tool.cpp:3770] HSA version 1.21.0 initialized (instance=0)
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+
+== geometry  (us, max over ranks, 4 ranks)
+name                                                      variant     kernel      geometry               gemm      comm    offset        ov   gemm@ov   comm@ov     ideal    hidden   speedup     check
+AllGather 256MB (M=7168)                                  ce          hipblaslt   together-x0.5         113.0     243.7       0.0     337.7     180.8     337.7     243.7       17%     1.06x         -
+AllGather 256MB (M=14208)                                 ce          hipblaslt   together-x1           217.3     228.6       0.0     460.2     356.1     460.2     228.6       -7%     0.97x         -
+AllGather 256MB (M=32000)                                 ce          hipblaslt   together-x2           474.9     239.0       0.0     521.5     521.5     340.5     474.9       80%     1.37x         -
+AllGather 256MB (M=7168)                                  ce          hipblaslt   comm-holds-gemm       112.7     242.3      60.4     218.8     150.4     218.8     242.3      121%     1.62x         -
+AllGather 256MB (M=14208)                                 ce          hipblaslt   comm-then-gemm        216.8     219.8     110.1     366.8     250.1     366.8     326.9       64%     1.19x         -
+AllGather 256MB (M=32000)                                 ce          hipblaslt   gemm-holds-comm       474.5     230.1     118.5     518.6     517.9     335.3     474.5       81%     1.36x         -
+AllGather 256MB (M=14208)                                 ce          hipblaslt   gemm-then-comm        217.5     242.5     108.5     437.4     218.4     329.8     351.0       21%     1.05x         -
+[rank2]:W1201 16:25:28.151000 729 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank2]:W1201 16:25:28.153000 729 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:25:28.153000 729 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 16:25:28.153000 729 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:25:28.153000 729 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1201 16:25:28.153000 729 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1201 16:25:28.153000 729 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:25:28.170000 730 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank3]:W1201 16:25:28.172000 730 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:25:28.172000 730 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:25:28.172000 730 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:25:28.172000 730 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1201 16:25:28.172000 730 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1201 16:25:28.172000 730 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:25:28.174000 727 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank1]:W1201 16:25:28.175000 728 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank0]:W1201 16:25:28.176000 727 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:25:28.176000 727 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:25:28.176000 727 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:25:28.176000 727 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1201 16:25:28.176000 727 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1201 16:25:28.176000 727 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:25:28.176000 728 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:25:28.176000 728 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:25:28.176000 728 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:25:28.176000 728 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1201 16:25:28.176000 728 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1201 16:25:28.176000 728 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796142330.891060     936 tool.cpp:5034] [PPID=730][PID=936][TID=936][rocprofv3] rocprofv3_main(3, '/bin/sh /sbin/ldconfig -p', ...)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796142330.891134     933 tool.cpp:5034] [PPID=728][PID=933][TID=933][rocprofv3] rocprofv3_main(3, '/bin/sh /sbin/ldconfig -p', ...)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796142330.891183     935 tool.cpp:5034] [PPID=729][PID=935][TID=935][rocprofv3] rocprofv3_main(3, '/bin/sh /sbin/ldconfig -p', ...)
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796142330.891360     934 tool.cpp:5034] [PPID=727][PID=934][TID=934][rocprofv3] rocprofv3_main(3, '/bin/sh /sbin/ldconfig -p', ...)
+W1201 16:25:30.907523     933 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001179 sec
+W1201 16:25:30.907523     935 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001031 sec
+W1201 16:25:30.907536     936 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001047 sec
+W1201 16:25:30.907594     935 simple_timer.cpp:55] [rocprofv3] '/bin/sh /sbin/ldconfig -p' ::     0.000000 sec
+W1201 16:25:30.907599     933 simple_timer.cpp:55] [rocprofv3] '/bin/sh /sbin/ldconfig -p' ::     0.000000 sec
+W1201 16:25:30.907609     936 simple_timer.cpp:55] [rocprofv3] '/bin/sh /sbin/ldconfig -p' ::     0.000000 sec
+W1201 16:25:30.908170     934 simple_timer.cpp:55] [rocprofv3] tool initialization ::     0.001299 sec
+W1201 16:25:30.908620     934 simple_timer.cpp:55] [rocprofv3] '/bin/sh /sbin/ldconfig -p' ::     0.000000 sec
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+AllGather 256MB (M=4864)                                  ce          triton-256  together-x0.5         172.5     226.9       0.0     243.5     181.5     243.5     226.9       90%     1.64x         -
+AllGather 256MB (M=9600)                                  ce          triton-256  together-x1           266.5     238.0       0.0     306.0     273.3     306.0     266.5       83%     1.65x         -
+AllGather 256MB (M=22144)                                 ce          triton-256  together-x2           525.8     227.3       0.0     561.9     531.0     561.9     525.8       84%     1.34x         -
+AllGather 256MB (M=4864)                                  ce          triton-256  comm-holds-gemm       173.8     218.2      55.0     276.7     222.2     222.7     228.8       71%     1.42x         -
+AllGather 256MB (M=9600)                                  ce          triton-256  comm-then-gemm        266.7     203.5     102.4     415.4     314.0     218.5     369.1       54%     1.13x         -
+AllGather 256MB (M=22144)                                 ce          triton-256  gemm-holds-comm       522.4     237.0     130.3     558.0     529.4     427.6     522.4       85%     1.36x         -
+AllGather 256MB (M=9600)                                  ce          triton-256  gemm-then-comm        266.1     210.8     132.9     400.7     269.5     268.9     343.7       57%     1.19x         -
+AllGather 256MB (M=4864)                                  ce          triton-224  together-x0.5         174.3     243.4       0.0     246.1     182.4     245.9     243.4       98%     1.70x         -
+AllGather 256MB (M=9728)                                  ce          triton-224  together-x1           263.4     206.6       0.0     268.9     266.3     257.0     263.4       97%     1.75x         -
+AllGather 256MB (M=19968)                                 ce          triton-224  together-x2           513.8     242.1       0.0     520.7     520.5     253.1     513.8       97%     1.45x         -
+AllGather 256MB (M=4864)                                  ce          triton-224  comm-holds-gemm       175.3     230.5      57.7     281.8     224.3     228.3     233.0       72%     1.44x         -
+AllGather 256MB (M=9728)                                  ce          triton-224  comm-then-gemm        262.8     233.7     117.1     424.9     308.0     227.7     379.9       61%     1.17x         -
+AllGather 256MB (M=19968)                                 ce          triton-224  gemm-holds-comm       512.7     255.0     128.0     516.9     516.9     265.9     512.7       98%     1.49x         -
+AllGather 256MB (M=9728)                                  ce          triton-224  gemm-then-comm        262.2     251.4     131.4     395.2     266.8     264.0     382.8       91%     1.30x         -
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+W1201 16:25:33.211656     729 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10' ::     9.795855 sec
+W1201 16:25:33.211918     727 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10' ::     9.797317 sec
+E1201 16:25:33.226861     729 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/729_kernel_trace.csv
+E1201 16:25:33.227942     727 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/727_kernel_trace.csv
+E1201 16:25:33.245493     729 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/729_memory_copy_trace.csv
+E1201 16:25:33.247228     727 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/727_memory_copy_trace.csv
+E1201 16:25:33.250903     729 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/729_agent_info.csv
+W1201 16:25:33.252445     729 simple_timer.cpp:55] [rocprofv3] output generation ::     0.032588 sec
+E1201 16:25:33.252897     727 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/727_agent_info.csv
+W1201 16:25:33.253287     729 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.033488 sec
+W1201 16:25:33.253781     754 tool.cpp:4676] [PPID=556][PID=729][TID=754][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+W1201 16:25:33.254377     727 simple_timer.cpp:55] [rocprofv3] output generation ::     0.033724 sec
+W1201 16:25:33.255219     727 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.034639 sec
+W1201 16:25:33.255749     748 tool.cpp:4676] [PPID=556][PID=727][TID=748][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+W1201 16:25:33.835321     728 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10' ::    10.422401 sec
+W1201 16:25:33.850757     730 simple_timer.cpp:55] [rocprofv3] '/opt/venv/bin/python3 -u /runs/geo2/bench.py --jsonl /runs/geo2/ov.jsonl --cases geometry --colls ag --sizes-mb 256 --variants ce --gemm-nk 4096 --gemm-grids 0 256 224 --delay host --no-check --warmup 2 --iters 10' ::    10.437836 sec
+E1201 16:25:33.852143     728 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/728_kernel_trace.csv
+E1201 16:25:33.867632     730 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/730_kernel_trace.csv
+E1201 16:25:33.871279     728 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/728_memory_copy_trace.csv
+E1201 16:25:33.876695     728 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/728_agent_info.csv
+W1201 16:25:33.878147     728 simple_timer.cpp:55] [rocprofv3] output generation ::     0.034074 sec
+W1201 16:25:33.879034     728 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.035026 sec
+W1201 16:25:33.879475     742 tool.cpp:4676] [PPID=556][PID=728][TID=742][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+E1201 16:25:33.886634     730 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/730_memory_copy_trace.csv
+E1201 16:25:33.892158     730 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/730_agent_info.csv
+W1201 16:25:33.893610     730 simple_timer.cpp:55] [rocprofv3] output generation ::     0.033347 sec
+W1201 16:25:33.894741     730 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.034551 sec
+W1201 16:25:33.895222     741 tool.cpp:4676] [PPID=556][PID=730][TID=741][signal_finalization_worker] rocprofv3 finalizing after signal 0...
+E1201 16:25:34.516481     556 output_stream.cpp:110] Opened result file: /runs/geo2/prof_grid/556_agent_info.csv
+W1201 16:25:34.516900     556 simple_timer.cpp:55] [rocprofv3] output generation ::     0.009802 sec
+W1201 16:25:34.516955     556 simple_timer.cpp:55] [rocprofv3] tool finalization ::     0.013318 sec
+W1201 16:25:34.517212     562 tool.cpp:4676] [PPID=555][PID=556][TID=562][signal_finalization_worker] rocprofv3 finalizing after signal 0...
