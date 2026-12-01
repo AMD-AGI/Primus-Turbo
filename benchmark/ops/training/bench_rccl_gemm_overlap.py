@@ -425,7 +425,7 @@ class Coll:
     """One collective on fixed buffers. ``nbytes`` is the AllGather output, the ReduceScatter input,
     the AllReduce buffer or the per-rank AllToAll send buffer. A copy-engine communicator gets its own
     copies of the buffers, registered as its symmetric window: RCCL takes the copy-engine path only
-    for registered buffers. ``release()`` deregisters them and must come before they are freed."""
+    for registered buffers. ``release()`` drops them."""
 
     def __init__(self, env, kind, nbytes, dtype=torch.bfloat16):
         n = env.n

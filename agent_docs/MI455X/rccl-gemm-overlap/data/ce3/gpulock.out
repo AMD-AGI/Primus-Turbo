@@ -9,3 +9,8 @@ torch.distributed.elastic.multiprocessing.errors.ChildFailedError:
 === 13:37:58 ce_moe_kimi exit 0
 [gpulock 13:37:58] done: exit 0, lock wait 0s, ran 19s; no other process on the locked GPUs
 [gpulock 13:37:58] REMINDER exclusive mode is still on and you have no further job queued. Other users go on after 5m without a job of yours, and the mode ends by itself after 15m. If you are done, end it now: gpulock exclusive --end
+remote: 
+remote: GitHub found 4 vulnerabilities on AMD-AGI/Primus-Turbo's default branch (2 high, 1 moderate, 1 low). To find out more, visit:        
+remote:      https://github.com/AMD-AGI/Primus-Turbo/security/dependabot        
+remote: 
+ef38c519 bench(training): MI455X RCCL + GEMM overlap results: ce3
