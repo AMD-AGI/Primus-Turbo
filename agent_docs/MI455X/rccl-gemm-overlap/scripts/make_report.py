@@ -39,7 +39,7 @@ def med(values):
 
 
 def pct(v):
-    return "—" if v is None else f"{v * 100:.0f}%"
+    return "—" if v is None else f"{round(v * 100)}%"
 
 
 def x2(v):
@@ -210,7 +210,7 @@ def hbars(rows, series, *, lo, hi, ticks, fmt, label, axis, label_w=190, bar=11,
     x0, x1 = label_w, W - 64
     sx = lambda v: x0 + (clamp(v, lo, hi) - lo) / (hi - lo) * (x1 - x0)
     zero = sx(0 if lo <= 0 <= hi else lo)
-    out = [f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-label="{esc(label)}">']
+    out = [f'<div class="cw"><svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-label="{esc(label)}">']
     for t in ticks:
         X = sx(t)
         cls = "grid zero" if t == 0 else "grid"
@@ -240,7 +240,7 @@ def hbars(rows, series, *, lo, hi, ticks, fmt, label, axis, label_w=190, bar=11,
                 f'<text class="val" x="{tx:.1f}" y="{by + bar / 2:.1f}" dy="0.35em" text-anchor="{anchor}">{esc(txt)}</text>'
             )
         out.append("</g>")
-    out.append("</svg>")
+    out.append("</svg></div>")
     return "".join(out)
 
 
@@ -249,7 +249,7 @@ def vpanels(panels, series, *, lo, hi, ticks, fmt, label, cols=2, ph=230):
     pw = W / cols
     H = -(-len(panels) // cols) * ph
     n = len(series)
-    out = [f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-label="{esc(label)}">']
+    out = [f'<div class="cw"><svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-label="{esc(label)}">']
     for i, (title, cats, vals, tips) in enumerate(panels):
         ox, oy = (i % cols) * pw, (i // cols) * ph
         left, right, top, bottom = ox + 48, ox + pw - 14, oy + 30, oy + ph - 38
@@ -277,7 +277,7 @@ def vpanels(panels, series, *, lo, hi, ticks, fmt, label, cols=2, ph=230):
                 out.append(f'<rect class="bar {cls}" x="{x:.1f}" y="{y1:.1f}" width="{bar:.1f}" height="{max(y2 - y1, 1.5):.1f}"/>')
             out.append("</g>")
             out.append(f'<text class="tick" x="{cx:.1f}" y="{bottom + 16}" text-anchor="middle">{esc(size_name(cat))}</text>')
-    out.append("</svg>")
+    out.append("</svg></div>")
     return "".join(out)
 
 
@@ -649,12 +649,13 @@ nav a{color:var(--ce);text-decoration:none}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:12px 0}
 .card{border:1px solid var(--line);border-radius:8px;padding:10px 14px}
 .card b{display:block;font-weight:600}
-.card code{font-size:12.5px}
+.card code{font-family:inherit;font-size:13px}
 .card span{color:var(--muted);font-size:13px}
 .legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;color:var(--muted);margin:6px 0 4px}
 .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
 .sw.alone{background:var(--alone)}.sw.default{background:var(--default)}.sw.ce{background:var(--ce)}
-svg.chart{width:100%;height:auto;display:block;margin:4px 0 6px}
+.cw{overflow-x:auto;margin:4px 0 6px}
+svg.chart{width:100%;min-width:640px;height:auto;display:block}
 svg text{fill:var(--fg);font-size:12px}
 svg .tick{fill:var(--muted);font-size:11px}
 svg .val{fill:var(--muted);font-size:10.5px}
@@ -672,7 +673,7 @@ th{font-weight:600;color:var(--muted);vertical-align:bottom}
 tr.grp td{font-weight:600;padding-top:12px;text-align:left;border-bottom:none}
 td span{padding:1px 4px;border-radius:3px}
 table.heat td{text-align:center}table.heat td:first-child,table.heat td:nth-child(2){text-align:left}
-table.path td{white-space:normal;text-align:left}
+table.path td,table.path th{white-space:normal;text-align:left}
 b{font-weight:600}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
 """
@@ -734,6 +735,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 <h3>重叠率</h3>
 {legend(SERIES2)}
 {syn_hidden}
+<p class="note">低于 −100% 的柱子截断在 −100%，具体数值见下面的明细表。</p>
 <h3>对 GEMM 的影响：保留的吞吐</h3>
 {legend(SERIES2)}
 {syn_keep}
