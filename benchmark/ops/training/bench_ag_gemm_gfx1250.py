@@ -11,7 +11,7 @@ rank's weight rows (the column-parallel QKV / gate-up projections).
 Columns (us, ranks aligned by a barrier, the launch queued behind a GPU sleep so host time is hidden,
 median of iterations, max over ranks):
 
-    gemm      the GEMM over the gathered rows alone (hipBLASLt)
+    gemm      the GEMM over the gathered rows alone (hipBLASLt, on the gathered data)
     ag        RCCL ``all_gather_into_tensor`` alone (default algorithm)
     sum       gemm + ag
     serial    RCCL all-gather, then the GEMM
@@ -68,6 +68,9 @@ def bench_shape(M, N, K, group, chunks, breakdown):
     w = (torch.randn(N, K, device="cuda") * 0.02).bfloat16()
     gathered = torch.empty(n * M, K, dtype=torch.bfloat16, device="cuda")
     out = torch.empty(n * M, N, dtype=torch.bfloat16, device="cuda")
+    # the GEMM's speed depends on its data (a GEMM over zeros draws less power and runs up to 25% faster
+    # on MI455X), so time it on the gathered rows, as in training
+    dist.all_gather_into_tensor(gathered, a, group=group)
 
     def serial():
         dist.all_gather_into_tensor(gathered, a, group=group)
