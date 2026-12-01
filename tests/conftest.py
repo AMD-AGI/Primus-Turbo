@@ -45,6 +45,8 @@ _GFX1250_ENABLED_TESTS = (
     # from the suite above because most of it is host-only: it checks that the published
     # shape gates and the entry points cannot disagree, which needs no GPU.
     "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_shapes.py",
+    # The one-launch m-tile and expert tables of the same kernel, word for word against the PyTorch builders.
+    "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_tile_tables.py",
     # The shape key table of the same kernel: which shapes get the tuned persistent-cluster
     # stack, what the cluster and head_pipe gates refuse, and what a caller who switches the
     # stack off is left with. Mostly host-only as well; its numeric cases are the DeepSeek-V3
@@ -53,6 +55,8 @@ _GFX1250_ENABLED_TESTS = (
     # The kwargs-mode shape keys of the same kernel (the MiniMax-M3 shapes): which calls get a key's
     # whole argument set, and that the keyed result is bit-identical to the untuned one.
     "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_kwargs_keys.py",
+    # The Kimi K3.1 kwargs keys: three row counts per shape, the nearest-key rule, 224 / 112 experts.
+    "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_kimi_keys.py",
     # beta = 1 on the same kernel's variable-K wgrad, into an fp32 main_grad (Muse Spark expert shapes).
     "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_variable_k_accum.py",
     # FlyDSL attention at the DeepSeek-V3 MLA head dims (primus_turbo/flydsl/attention/gfx1250_mla).

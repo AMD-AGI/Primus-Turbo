@@ -360,6 +360,227 @@ def _m_tile_tt_for(m_tiles, group_offs, block_m: int, upper: int) -> torch.Tenso
     return tt
 
 
+# Device-side index tables: what the builders above return, written by one kernel launch. A launcher that is passed
+# no table builds it here; the PyTorch builders stay the reference, the CPU path and the `m_tiles=` /
+# `expert_table=` contract.
+
+_TBL_BLOCK = 256
+# The kernel unrolls its loops over the experts, (2 G + 1) / 256 iterations at the most.
+_TBL_MAX_G = 8192
+
+
+@flyc.jit
+def _launch_m_tile_tables(
+    arg_out: fx.Pointer,
+    arg_offs: fx.Pointer,
+    stream: fx.Stream,
+    i32_upper: fx.Int32,
+    i32_grid: fx.Int32,
+    n_groups: Constexpr[int],
+    block_m: Constexpr[int],
+    offs_words: Constexpr[int],
+    tt: Constexpr[int],
+):
+    """``build_m_tile_map`` and, with ``tt``, ``build_m_tile_tt`` of it for ``i32_upper`` m-tiles. Every workgroup
+    stages the offsets and the inclusive scan of the per-expert tile counts in LDS; workgroup 0 writes the map (and
+    the zero pad up to ``_tt_off``), and thread t of the grid the record of m-tile t. ``offs_words`` is 2 for int64
+    offsets, of which the kernel reads the low word."""
+    G = n_groups
+    BLK = _TBL_BLOCK
+    CH = -(-G // BLK)
+    ROUNDS = (-(-G // CH) - 1).bit_length()
+    HEAD = _tt_off(G) if tt else 2 * G + 1
+    # LDS words: offs[G + 1] | incl[G] | two buffers of per-thread partial sums | a sink for the idle threads
+    S_INCL, S_PART = G + 1, 2 * G + 1
+    S_SINK = S_PART + 2 * BLK
+
+    @flyc.kernel(name="kernel_grouped_bf16_m_tile_tables_gfx1250", known_block_size=[BLK, 1, 1])
+    def kernel_m_tile_tables(arg_out: fx.Pointer, arg_offs: fx.Pointer, i32_upper: fx.Int32):
+        tid = fx.Int32(fx.thread_idx.x)
+        pid = fx.Int32(fx.block_idx.x)
+        zero = tid * fx.Int32(0)
+        out = _i32_table(arg_out)
+        offs = _i32_table(arg_offs)
+        arena = fx.SharedAllocator(static=False)
+        arena.allocate(4 * (S_SINK + 1))
+        lds = fx.recast_iter(fx.Int32, arena.base_ptr)
+
+        for r in range_constexpr(-(-(G + 1) // BLK)):
+            i = tid + fx.Int32(r * BLK)
+            i = (i < fx.Int32(G)).select(i, fx.Int32(G))
+            lds[i] = offs[i * fx.Int32(offs_words)]
+        gpu.barrier()
+
+        # Thread i owns experts [i * CH, i * CH + CH): their tile counts, scanned in registers, then the per-thread
+        # totals scanned across the workgroup (Hillis-Steele, one LDS buffer read and the other written per round).
+        run = []
+        acc = zero
+        for j in range_constexpr(CH):
+            e = tid * fx.Int32(CH) + fx.Int32(j)
+            live = e < fx.Int32(G)
+            e = live.select(e, fx.Int32(G - 1))
+            n = lds[e + fx.Int32(1)] - lds[e]
+            acc = acc + live.select((n + fx.Int32(block_m - 1)) // fx.Int32(block_m), zero)
+            run.append(acc)
+        lds[fx.Int32(S_PART) + tid] = acc
+        gpu.barrier()
+        incl = acc
+        for r in range_constexpr(ROUNDS):
+            far = tid >= fx.Int32(1 << r)
+            prev = lds[fx.Int32(S_PART + (r % 2) * BLK) + far.select(tid - fx.Int32(1 << r), zero)]
+            incl = far.select(incl + prev, incl)
+            lds[fx.Int32(S_PART + (r + 1) % 2 * BLK) + tid] = incl
+            gpu.barrier()
+        for j in range_constexpr(CH):
+            e = tid * fx.Int32(CH) + fx.Int32(j)
+            lds[(e < fx.Int32(G)).select(fx.Int32(S_INCL) + e, fx.Int32(S_SINK))] = incl - acc + run[j]
+        gpu.barrier()
+
+        for r in range_constexpr(-(-HEAD // BLK)):
+            w = tid + fx.Int32(r * BLK)
+            in_map = w < fx.Int32(2 * G + 1)
+            slot = (w < fx.Int32(G)).select(fx.Int32(S_INCL) + w, in_map.select(w - fx.Int32(G), zero))
+            v = in_map.select(lds[slot], zero)
+            if (pid == zero) & (w < fx.Int32(HEAD)):
+                out[w] = v
+
+        if const_expr(tt):
+            # torch.searchsorted(incl, t, right=True), clamped to G - 1, then `build_m_tile_tt`'s record.
+            t = pid * fx.Int32(BLK) + tid
+            lo, hi = zero, zero + fx.Int32(G)
+            for _ in range_constexpr(G.bit_length()):
+                mid = (lo + hi) // fx.Int32(2)
+                v = lds[fx.Int32(S_INCL) + (mid < fx.Int32(G - 1)).select(mid, fx.Int32(G - 1))]
+                open_ = lo < hi
+                lo, hi = (open_ & (v <= t)).select(mid + fx.Int32(1), lo), (open_ & (v > t)).select(mid, hi)
+            g = (lo < fx.Int32(G - 1)).select(lo, fx.Int32(G - 1))
+            end = lds[fx.Int32(S_INCL) + g]
+            row_beg = lds[g]
+            n = lds[g + fx.Int32(1)] - row_beg
+            first = end - (n + fx.Int32(block_m - 1)) // fx.Int32(block_m)
+            local = t - first
+            raw = n - local * fx.Int32(block_m)
+            rows = (raw < fx.Int32(block_m)).select(raw, fx.Int32(block_m))
+            rows = (rows > zero).select(rows, zero)
+            m_row = (rows > zero).select(row_beg + local * fx.Int32(block_m), zero)
+            rec = (g, m_row, rows, first, end, zero, zero, zero)
+            b = fx.Int32(HEAD) + t * fx.Int32(8)
+            if t < i32_upper:
+                for j in range_constexpr(8):
+                    out[b + fx.Int32(j)] = rec[j]
+
+    kernel_m_tile_tables(arg_out, arg_offs, i32_upper).launch(
+        grid=(i32_grid, 1, 1), block=(BLK, 1, 1), stream=stream
+    )
+
+
+@flyc.jit
+def _launch_expert_table(
+    arg_out: fx.Pointer,
+    arg_offs: fx.Pointer,
+    arg_len: fx.Pointer,
+    stream: fx.Stream,
+    i32_grid: fx.Int32,
+    n_groups: Constexpr[int],
+    offs_words: Constexpr[int],
+    len_words: Constexpr[int],
+):
+    """``build_expert_table``: (offs[g], masked_k[g]) per expert, offs[g + 1] - offs[g] for ``len_words`` = 0; one
+    thread per expert. A word count of 2 reads the low word of an int64."""
+    G = n_groups
+    BLK = _TBL_BLOCK
+
+    @flyc.kernel(name="kernel_grouped_bf16_expert_table_gfx1250", known_block_size=[BLK, 1, 1])
+    def kernel_expert_table(arg_out: fx.Pointer, arg_offs: fx.Pointer, arg_len: fx.Pointer):
+        e = fx.Int32(fx.block_idx.x) * fx.Int32(BLK) + fx.Int32(fx.thread_idx.x)
+        live = e < fx.Int32(G)
+        e = live.select(e, fx.Int32(G - 1))
+        out = _i32_table(arg_out)
+        offs = _i32_table(arg_offs)
+        start = offs[e * fx.Int32(offs_words)]
+        if const_expr(len_words):
+            length = _i32_table(arg_len)[e * fx.Int32(len_words)]
+        else:
+            length = offs[(e + fx.Int32(1)) * fx.Int32(offs_words)] - start
+        if live:
+            out[e * fx.Int32(2)] = start
+            out[e * fx.Int32(2) + fx.Int32(1)] = length
+
+    kernel_expert_table(arg_out, arg_offs, arg_len).launch(
+        grid=(i32_grid, 1, 1), block=(BLK, 1, 1), stream=stream
+    )
+
+
+_TBL_COMPILED: dict = {}
+_ETAB_COMPILED: dict = {}
+
+
+def _tbl_ok(t: torch.Tensor, G: int) -> bool:
+    return 1 <= G <= _TBL_MAX_G and t.dtype in (torch.int32, torch.int64) and t.is_contiguous() and t.is_cuda
+
+
+def _tbl_ptr(t: torch.Tensor):
+    # Index tensors are only element-aligned (a view can start anywhere).
+    return flyc.from_c_void_p(fx.Int8, t.data_ptr(), assumed_align=t.element_size())
+
+
+def _m_tile_tables(group_offs, block_m: int, upper: int) -> torch.Tensor:
+    """``build_m_tile_map(group_offs, block_m)`` for ``upper == 0``, else ``build_m_tile_tt`` of it for ``upper``
+    m-tiles: the same int32 words, from one launch on the current stream."""
+    G = group_offs.numel() - 1
+    if not _tbl_ok(group_offs, G):
+        m_map = build_m_tile_map(group_offs, block_m)
+        return build_m_tile_tt(m_map, group_offs, block_m, upper) if upper else m_map
+    out = torch.empty(
+        _tt_off(G) + 8 * upper if upper else 2 * G + 1, dtype=torch.int32, device=group_offs.device
+    )
+    _cached_launch(
+        _launch_m_tile_tables,
+        _TBL_COMPILED,
+        5,
+        (
+            _as_ptr(out),
+            _tbl_ptr(group_offs),
+            torch.cuda.current_stream(),
+            upper,
+            max(1, -(-upper // _TBL_BLOCK)),  # i32_upper, i32_grid
+            G,
+            block_m,
+            group_offs.element_size() // 4,
+            1 if upper else 0,
+        ),
+    )
+    return out
+
+
+def _expert_table(group_offs, masked_k=None) -> torch.Tensor:
+    """``build_expert_table(group_offs, masked_k).reshape(-1)``: the same int32 words, from one launch."""
+    G = group_offs.numel() - 1
+    if not (
+        _tbl_ok(group_offs, G)
+        and (masked_k is None or (_tbl_ok(masked_k, G) and masked_k.device == group_offs.device))
+    ):
+        return build_expert_table(group_offs, masked_k).reshape(-1)
+    out = torch.empty(2 * G, dtype=torch.int32, device=group_offs.device)
+    lens = group_offs if masked_k is None else masked_k
+    _cached_launch(
+        _launch_expert_table,
+        _ETAB_COMPILED,
+        5,
+        (
+            _as_ptr(out),
+            _tbl_ptr(group_offs),
+            _tbl_ptr(lens),
+            torch.cuda.current_stream(),
+            -(-G // _TBL_BLOCK),  # i32_grid
+            G,
+            group_offs.element_size() // 4,
+            0 if masked_k is None else masked_k.element_size() // 4,
+        ),
+    )
+    return out
+
+
 def _decode_m_tile_tt(mt, blk_m_idx, n_groups: int, m_tiles: int):
     """`_decode_m_tile_span` read from the per-tile records (`build_m_tile_tt`): one round of independent loads
     instead of a chain of dependent ones. The tile index is clamped to the table."""
@@ -569,6 +790,58 @@ def _decode_m_tile_span_vec(mt, blk_m_idx, n_groups: int, block_m: int, lane):
     )
 
 
+def _decode_m_tile_span_mvec_issue(mt, blk_m_idx, n_groups: int, lane):
+    """The per-lane loads of `_decode_m_tile_span_mvec_finish`, for any n_groups: entry e of the map's two
+    halves sits in slot e // 32 of lane e % 32. One round of independent loads: ceil(G / 32) end tiles and
+    ceil((G + 1) / 32) group offsets per lane, indices clamped to the map."""
+    G = n_groups
+    t = rocdl.readfirstlane(T.i32, blk_m_idx)
+    ends = []
+    for j in range((G + 31) // 32):
+        e = lane + fx.Int32(32 * j)
+        ends.append(mt[(e < fx.Int32(G - 1)).select(e, fx.Int32(G - 1))])
+    offs = []
+    for j in range((G + 32) // 32):
+        e = lane + fx.Int32(32 * j)
+        offs.append(mt[fx.Int32(G) + (e < fx.Int32(G)).select(e, fx.Int32(G))])
+    return t, ends, offs
+
+
+def _decode_m_tile_span_mvec_finish(issued, n_groups: int, block_m: int, lane):
+    """`_decode_m_tile_span` from `_decode_m_tile_span_mvec_issue`'s slots: one ballot per slot counts the
+    experts ending at or before the tile, and the expert's entries come back by a uniform slot select and a
+    readlane. Same results for every non-decreasing table."""
+    G = n_groups
+    t, ends, offs = issued
+    zero = t * fx.Int32(0)
+    cnt = zero
+    for j in range(len(ends)):
+        le = ends[j] <= t
+        if G < 32 * (j + 1):
+            le = (lane < fx.Int32(G - 32 * j)).select(le, lane < zero)
+        mask = fx.Int32(rocdl.ballot(T.i32, le))
+        cnt = cnt + fx.Int32(_llvm.intr_ctpop(_raw(mask)))
+    g_idx = rocdl.readfirstlane(T.i32, (cnt < fx.Int32(G)).select(cnt, fx.Int32(G - 1)))
+
+    def _entry(slots, i):
+        hi = i >> fx.Int32(5)
+        v = slots[0]
+        for j in range(1, len(slots)):
+            v = (hi == fx.Int32(j)).select(slots[j], v)
+        return fx.Int32(rocdl.readlane(T.i32, v, i & fx.Int32(31)))
+
+    end_g = _entry(ends, g_idx)
+    row_beg = _entry(offs, g_idx)
+    len_g = _entry(offs, g_idx + fx.Int32(1)) - row_beg
+    first_g = end_g - (len_g + fx.Int32(block_m - 1)) // fx.Int32(block_m)
+    return (
+        g_idx,
+        *_m_tile_rows(t, zero, row_beg, len_g, first_g, block_m),
+        rocdl.readfirstlane(T.i32, first_g),
+        rocdl.readfirstlane(T.i32, end_g),
+    )
+
+
 @flyc.jit
 def _launch_grouped_bf16_variable_k(
     arg_c: fx.Pointer,
@@ -721,6 +994,22 @@ def _launch_grouped_bf16_variable_k(
     # bit 12 (needs mc_tile_sync and a cluster): the per-tile cluster barrier is split: each workgroup signals
     #        it at its epilogue fence (all its waves are past the k-loop) when a next tile follows, and the next
     #        tile only waits for it, so a peer that is up to an epilogue behind no longer stalls the others.
+    # bit 20 (needs bit 4): every next-tile k-tile goes out at the first k-tile head at which its ring slot is free,
+    #        whatever K_TILES % 4. With bit 7 the ring runs on across the seam: the heads of the last three k-tiles
+    #        issue the next tile's k-tiles (K_TILES + j) % 4, j = 0, 1, 2, the epilogue the fourth, and the next
+    #        tile waits for all four at its prologue fence. Without bit 7 the next tile's k-tile 0 goes out at the
+    #        head of k-tile K_TILES - 4 + (-K_TILES) % 4 + 1 and its k-tile 1 one k-tile later (the epilogue when
+    #        that is past the last k-tile); K_TILES % 4 == 1, where k-tile 1's slot frees first, keeps both in the
+    #        epilogue so that k-tile 0 still retires first.
+    # bit 21 (needs bits 7 and 20, tdm_deal = 3): the next-tile k-tile that a drain head (and the epilogue) issues
+    #        is selected without a branch -- its index (K_TILES + j) % 4 and its ring slot are scalars -- and the
+    #        issue is dealt between the matrix ops of the k-tile's first run, like a steady k-tile's (tdm_deal
+    #        bit 1), so neither the issue nor the next tile's decode that feeds it runs ahead of the k-tile's
+    #        matrix work. Same loads, same slots, same descriptors as bit 20 alone.
+    # bits 22-23 (field f = (vk_seam >> 22) & 3; need bit 11): a fragment's staging write follows its conversion
+    #        by (2, 3, 4, 6)[f] epilogue slots instead of 2, so fewer staging writes wait for every VALU write in
+    #        flight (matrix ops included). Same staging writes, read-backs and stores.
+    # Bits 20 - 23 were built and measured without bits 8 - 10 and 14 - 18, and refuse them.
     vk_seam: Constexpr[int] = 0,
     # > 0 (needs persist): phase groups of tile walks (clusters, or workgroups without one) start their first
     # tile later, so that the groups reach their tile seams -- and their C write-back bursts -- out of phase.
@@ -734,6 +1023,11 @@ def _launch_grouped_bf16_variable_k(
     # does not read), the sum staged in place over them and TDM-stored. 2 = every lane reads its fragments of
     # the old C from global memory into registers and writes the sums back, no LDS.
     accum: Constexpr[int] = 0,
+    # `arg_c` under `accum`. 0 = fp32, as above. 1 = the operand dtype (e.g. a bf16 main_grad): the old C is added
+    # to the fp32 accumulators and the sum rounded once; with `accum` 1 a tile that fits one ring buffer comes in
+    # whole during the last k-tile. 2 = the operand dtype, the accumulators rounded to it before the add, which
+    # reproduces a separate dW and `out.add_(dW)` bit for bit (the entry's `_round_first` test hook).
+    accum_c16: Constexpr[int] = 0,
 ):
     WMMA_M = WMMA_N = 16
     WMMA_K = 32
@@ -867,10 +1161,16 @@ def _launch_grouped_bf16_variable_k(
         )
     if (vk_ovl & 2) and (not head_pipe or num_buffers != 4 or C_PITCHES != 2 or MC > 1 and mc_sync):
         raise ValueError("vk_ovl bit 1 needs head_pipe, num_buffers=4, C_PITCHES=2 and mc_sync=0")
-    if vk_seam < 0 or vk_seam & ~(
-        31 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288
-    ):
-        raise ValueError(f"vk_seam must be a bitfield of 1, 2, 4, 8, 16 and 128 .. 524288, got {vk_seam}")
+    if vk_seam < 0 or vk_seam & ~(31 | 0xFFFF80):
+        raise ValueError(f"vk_seam must be a bitfield of 1, 2, 4, 8, 16 and 128 .. 8388608, got {vk_seam}")
+    if (vk_seam & 0xF00000) and (vk_seam & 0x7C700):
+        raise ValueError("vk_seam bits 20 - 23 exclude bits 8, 9, 10 and 14 - 18")
+    if (vk_seam & 12582912) and not (vk_seam & 2048):
+        raise ValueError("vk_seam bits 22 / 23 need bit 11")
+    if (vk_seam & 1048576) and not (vk_seam & 16):
+        raise ValueError("vk_seam bit 20 needs bit 4")
+    if (vk_seam & 2097152) and ((vk_seam & (128 | 1048576)) != (128 | 1048576) or tdm_deal != 3):
+        raise ValueError("vk_seam bit 21 needs bits 7 and 20 and tdm_deal=3")
     if (vk_seam & 131072) and not (vk_seam & 2048):
         raise ValueError("vk_seam bit 17 needs bit 11")
     if (vk_seam & 262144) and not (vk_seam & 2048):
@@ -932,31 +1232,47 @@ def _launch_grouped_bf16_variable_k(
         EPI_OPS //= 2
     if accum not in (0, 1, 2):
         raise ValueError(f"accum must be 0, 1 or 2, got {accum}")
-    if accum and (
-        persist
-        or MC > 1
-        or vk_seam
-        or head_pipe
-        or out_ldc
-        or epi_chunk != 1
-        or tdm_deal
-        or vk_ovl
-        or issue_first
-    ):
+    # The k-loop knobs (head_pipe, tdm_deal, the cluster) leave the old C alone: its early load is issued at the
+    # last k-tile's head, past the last in-loop fence, by a plain TDM load. Under `persist` a 16-bit C through LDS
+    # sits in the C staging slots, clear of the next tile's prefetch (C_PERSIST below), and its TDM stores read them
+    # as the overwrite's do, so vk_ovl's seam carries over; vk_seam bits 0, 4 and 7 up and the chunked epilogue are
+    # not built for it.
+    if accum and (out_ldc or epi_chunk != 1 or issue_first or (vk_seam & ~14)):
         raise ValueError(
-            "accum needs persist=0, no cluster, vk_seam=0, head_pipe=0, out_ldc=0, epi_chunk=1, tdm_deal=0, "
-            "vk_ovl=0 and issue_first=0"
+            "accum needs out_ldc=0, epi_chunk=1, issue_first=0 and vk_seam within bits 1, 2 and 3"
         )
-    CEB = 4  # fp32 C under `accum`
+    if accum_c16 not in (0, 1, 2) or (accum_c16 and not accum):
+        raise ValueError(f"accum_c16 must be 0, or 1 or 2 with accum, got {accum_c16}")
+    if accum and persist and not (accum == 1 and accum_c16):
+        raise ValueError("persist with accum needs a 16-bit C through LDS (accum 1, accum_c16)")
+    CEB = EB if accum_c16 else 4  # bytes per element of C under `accum`
     # accum 1: a half is C_HALF rows of the old C, padded like the stage rows; each fits one ring buffer, and
     # the two warp rows split the tile along the same line, so a wave reads, adds and stages within one half.
     C_LDS_ROW = tile_n * CEB + LDS_PAD
     C_HALF = tile_m // 2
-    if accum == 1 and (m_warp != 2 or C_HALF * C_LDS_ROW > PITCH):
+    C_WHOLE = bool(accum_c16) and tile_m * C_LDS_ROW <= PITCH
+    C_ROWS = tile_m if C_WHOLE else C_HALF  # rows of the old C per TDM load and store
+    # A 16-bit C in two halves with three buffers or more: past the fence ahead of the last k-tile two buffers are
+    # free, so both halves come in during that k-tile, and none is left to load after the k-loop.
+    C_BOTH_EARLY = bool(accum_c16) and accum == 1 and not C_WHOLE and num_buffers >= 3 and not persist
+    if accum == 1 and not C_WHOLE and (m_warp != 2 or C_HALF * C_LDS_ROW > PITCH):
         raise ValueError(
-            f"accum=1 needs m_warp=2 and half the fp32 C tile ({C_HALF * C_LDS_ROW} B) within one ring buffer "
+            f"accum=1 needs m_warp=2 and half the C tile ({C_HALF * C_LDS_ROW} B) within one ring buffer "
             f"({PITCH} B)"
         )
+    # Under `persist` part p of the old C (the whole tile, or half p) sits in ring slot p, inside the C staging
+    # region that BUF_SHIFT keeps clear of the next tile's prefetch. A part comes in at the last k-tile's head
+    # unless that k-tile reads its slot (K_TILES % num_buffers decides, uniform per tile), else past the entry
+    # fence, ahead of the prefetch.
+    C_PERSIST = bool(accum == 1 and persist)
+    C_NS = 1 if C_WHOLE else 2
+    if C_PERSIST and (C_NS > C_PITCHES or not PREFETCH_OK):
+        raise ValueError(
+            f"persist with accum needs the old C's {C_NS} ring slot(s) within the C staging ({C_PITCHES}) and a "
+            f"slot past it for the next tile's prefetch ({num_buffers} buffers)"
+        )
+    if C_PERSIST:
+        EPI_OPS = C_NS  # a TDM store per part of the old C, one op on every wave
 
     @flyc.kernel(name="kernel_grouped_bf16_variable_k_gfx1250", known_block_size=[block, 1, 1])
     def kernel_grouped_variable_k(
@@ -1172,6 +1488,14 @@ def _launch_grouped_bf16_variable_k(
             gB_base = fx.recast_iter(fx.Int8, arg_b)
             gC_base = fx.recast_iter(fx.PointerType.get(elem_cls.ir_type, arg_c.address_space), arg_c)
 
+            def _c_sum(acc, old):
+                # What `accum` stores for a fragment: the fp32 sum, or (`accum_c16`) the sum rounded once.
+                if const_expr(not accum_c16):
+                    return acc + old
+                if const_expr(accum_c16 == 2):
+                    acc = acc.to(elem_cls).to(fx.Float32)
+                return (acc + old.to(fx.Float32)).to(elem_cls)
+
             if const_expr(accum == 1):
                 gC8_base = fx.recast_iter(fx.Int8, arg_c)
                 ldc_b4 = ldc64 * CEB
@@ -1184,20 +1508,30 @@ def _launch_grouped_bf16_variable_k(
                     ) * fx.Int64(CEB)
 
                 def _c_load(dst, hh):
-                    # Rows hh * C_HALF .. (hh + 1) * C_HALF of this tile's old C into LDS at `dst`, rows
+                    # Rows hh * C_HALF .. hh * C_HALF + C_ROWS of this tile's old C into LDS at `dst`, rows
                     # C_LDS_ROW apart. Whole tiles only (checked by the entry point), so the window lies inside
-                    # the allocation. The last wave issues it: it issues no operand loads, so its TENSORcnt
-                    # holds these alone.
+                    # the allocation. The last wave issues it past the last fence that counts operand loads, so
+                    # its TENSORcnt holds these alone.
                     if wave == num_waves - 1:
-                        gt = _gv(gC8_base, _c_half_off(hh), (C_HALF, tile_n * CEB), (ldc_b4, 1))
-                        atom = _tdm(gt, fx.Int32(C_HALF), fx.Int32(tile_n * CEB), ldc_b4, tile_n * CEB)
-                        fx.copy(atom, gt, _lv(dst, (C_HALF, tile_n * CEB), (C_LDS_ROW, 1)))
+                        gt = _gv(gC8_base, _c_half_off(hh), (C_ROWS, tile_n * CEB), (ldc_b4, 1))
+                        atom = _tdm(gt, fx.Int32(C_ROWS), fx.Int32(tile_n * CEB), ldc_b4, tile_n * CEB)
+                        fx.copy(atom, gt, _lv(dst, (C_ROWS, tile_n * CEB), (C_LDS_ROW, 1)))
 
                 def _c_early(kt):
                     # During the last k-tile `kt`, into the buffer it does not read: k-tile kt - 1 is consumed by
-                    # the fence ahead of it, and nothing is prefetched past the steady loop.
+                    # the fence ahead of it, and nothing is prefetched past the steady loop. With C_BOTH_EARLY the
+                    # second half too, into the buffer of k-tile kt - 2 (three buffers) or kt - 3 (four).
+                    # C_PERSIST: every part whose slot k-tile kt does not read.
                     def _go():
-                        _c_load(_buf_ptr(_slot(kt + 1)), 0)
+                        if const_expr(C_PERSIST):
+                            c_last = _slot(kt)
+                            for p in range_constexpr(C_NS):
+                                if c_last != fx.Int32(p):
+                                    _c_load(_buf_ptr(p), p)
+                        else:
+                            _c_load(_buf_ptr(_slot(kt + 1)), 0)
+                            if const_expr(C_BOTH_EARLY):
+                                _c_load(_buf_ptr(_slot(kt + 2)), 1)
 
                     return _go
 
@@ -1474,8 +1808,10 @@ def _launch_grouped_bf16_variable_k(
             n_steady = (K_TILES - NB1) if const_expr(k_tiles_const) else (K_TILES - fx.Int32(NB1))
 
             if const_expr(vk_seam & 128):
-                # In flight: k-tiles 0..3 and nothing behind them; in-order retirement.
-                _fence(outstanding=TDM_PW * NB1)
+                # In flight: k-tiles 0..3 and nothing behind them; in-order retirement. With bit 20 they were
+                # issued in the order the previous tile's slots freed, so k-tile 0 may not be the first: wait for
+                # all four.
+                _fence(outstanding=0 if const_expr(vk_seam & 1048576) else TDM_PW * NB1)
             elif const_expr(vk_seam & 512):
                 # In flight on TENSORcnt: k-tiles 0 and 1 only (the stores count on ASYNCcnt).
                 if const_expr(vk_seam & 1024):
@@ -1540,7 +1876,7 @@ def _launch_grouped_bf16_variable_k(
                     _llvm.inline_asm(i32, [_raw(v)], "v_mov_b32 $0, $1", "=v,v", has_side_effects=True)
                 )
 
-            def _hp_run_issue(addrs, ring, prefetch_kt):
+            def _hp_run_issue(addrs, ring, prefetch_kt, issue_fn=None):
                 # Sub-step 0 with the TDM issue inside its run: sub-step 1's reads ride the first KS_DS
                 # matrix ops as usual, then the issue block's scalar ops are dealt DL_SALU per matrix op.
                 # The issue follows the reads in program order, so its LDS write cannot hold them back.
@@ -1552,7 +1888,10 @@ def _launch_grouped_bf16_variable_k(
                     rocdl.sched_dsrd(1)
                     rocdl.sched_mfma(1)
                 rocdl.sched_barrier(0)
-                issue(_slot(prefetch_kt), prefetch_kt)
+                if const_expr(issue_fn is not None):
+                    issue_fn()
+                else:
+                    issue(_slot(prefetch_kt), prefetch_kt)
                 _mma_ks_range(ring[0], KS_DS, n_acc)
                 for _j in range_constexpr(DL_ILV):
                     rocdl.sched_mfma(1)
@@ -1561,23 +1900,31 @@ def _launch_grouped_bf16_variable_k(
                 _hold_live(ring[0])
                 rocdl.sched_barrier(0)
 
-            def _hp_ktile(addrs, prefetch_kt, head, prev_tail=None, first=False):
+            def _hp_ktile(addrs, prefetch_kt, head, prev_tail=None, first=False, issue_fn=None, c_load=None):
                 # `head` holds this k-tile's sub-step 0, read in the previous barrier window.
                 # `prev_tail` (the previous k-tile's deferred sub-step, whose matrix ops may still be
                 # in flight) is held live across this run so the reads here cannot reuse its registers.
                 # `first`: the head was read just ahead of this run, so its matrix ops wait for their
                 # own fragments instead of the whole head.
+                # `issue_fn` (vk_seam bit 21, with prefetch_kt None): an issue dealt into the first run instead.
+                # `c_load` (`accum` 1, last k-tile): the early load of the old C, issued at sub-step 0.
                 ring = [head, None]
                 for ks in range_constexpr(K_WS):
                     load_ks = ks + 1
                     if const_expr(not (first and ks == 0)):
                         rocdl.s_wait_dscnt(0)
-                    if const_expr(ks == 0 and prefetch_kt is not None and (tdm_deal & 2)):
+                    if const_expr(ks == 0 and issue_fn is not None):
+                        _hp_run_issue(addrs, ring, None, issue_fn)
+                    elif const_expr(ks == 0 and prefetch_kt is not None and (tdm_deal & 2)):
                         _hp_run_issue(addrs, ring, prefetch_kt)
                     else:
                         if const_expr(ks == 0 and prefetch_kt is not None):
                             rocdl.sched_barrier(0)
                             issue(_slot(prefetch_kt), prefetch_kt)
+                            rocdl.sched_barrier(0)
+                        if const_expr(ks == 0 and c_load is not None):
+                            rocdl.sched_barrier(0)
+                            c_load()
                             rocdl.sched_barrier(0)
                         if const_expr(load_ks < K_WS):
                             ring[load_ks % 2] = _load_ks(addrs, load_ks)
@@ -1609,6 +1956,11 @@ def _launch_grouped_bf16_variable_k(
                         tdm_ops.tensor_wait(outstanding[1])
                     if outstanding[2]:
                         tdm_ops.tensor_wait(outstanding[3])
+                elif const_expr(isinstance(outstanding, list)):
+                    # [(cond, count), ...], the conditions uniform, exclusive and exhaustive.
+                    for q in range_constexpr(len(outstanding)):
+                        if outstanding[q][0]:
+                            tdm_ops.tensor_wait(outstanding[q][1])
                 else:
                     tdm_ops.tensor_wait(outstanding)
                 rocdl.sched_barrier(0)
@@ -1771,18 +2123,92 @@ def _launch_grouped_bf16_variable_k(
                     for pk in range_constexpr(PRE_KT):
                         issue(_slot(pk), pk, dec=dec2[:4])
 
+                if const_expr(vk_seam & 1048576):
+                    K4S = [k4 == fx.Int32(c) for c in range_constexpr(4)]
+
+                    def _issue_next(i):
+                        issue(_slot(i), i, dec=dec2[:4])
+
+                    def _issue_rot(r):
+                        # The next tile's k-tile (K_TILES + r) % 4, one uniform branch per residue so that its
+                        # slot and row offset stay constants.
+                        for c in range_constexpr(4):
+                            if K4S[c]:
+                                _issue_next((c + r) % 4)
+
+                    if const_expr(vk_seam & 2097152):
+                        col2 = rocdl.readfirstlane(T.i32, dec2[2] + dl_b * (dec2[3] - dec2[2]))
+
+                        def _issue_rt(r):
+                            # _issue_rot(r) without the branches: k-tile (K_TILES + r) % 4 into its slot.
+                            i_rt = (k4 + fx.Int32(r)) & fx.Int32(3)
+                            s_rt = (i_rt + fx.Int32(BUF_SHIFT)) & fx.Int32(num_buffers - 1)
+                            _issue_dealt(
+                                fx.add_offset(base_ptr, s_rt * fx.Int32(PITCH)),
+                                i_rt,
+                                dec2[0],
+                                dec2[1],
+                                dec2[2],
+                                dec2[3],
+                                col2,
+                            )
+
             for j in range_constexpr(NB1):
                 kt = n_steady + j
                 buf = _bidx(_buf_ptr(_slot(kt)))
                 if const_expr(head_pipe):
-                    if const_expr((vk_seam & 16) and j == NB1 - 2):
-                        if pre_a:
-                            _pre_issue()
-                    if const_expr((vk_seam & 16) and j == NB1 - 1):
-                        if pre_b:
-                            _pre_issue()
-                    tail = _hp_ktile(_addrs(kt), None, HEAD)
-                    if const_expr((vk_seam & 16) and j == NB1 - 2):
+                    if const_expr(vk_seam & 2097152):
+                        pass
+                    elif const_expr((vk_seam & 1048576) and NB1 == 3):
+                        # Drain head j: the slot of k-tile K_TILES - 4 + j is free (read before the previous fence).
+                        rocdl.sched_barrier(0)
+                        if const_expr(vk_seam & 128):
+                            _issue_rot(j)
+                        else:
+                            # Slot 2 (next k-tile 0) holds k-tile K_TILES - 4 + (-K_TILES) % 4, slot 3 (next
+                            # k-tile 1) the one after it.
+                            if const_expr(j == 0):
+                                if K4S[0]:
+                                    _issue_next(0)
+                            if const_expr(j == 1):
+                                if K4S[0]:
+                                    _issue_next(1)
+                                if K4S[3]:
+                                    _issue_next(0)
+                            if const_expr(j == 2):
+                                if K4S[3]:
+                                    _issue_next(1)
+                                if K4S[2]:
+                                    _issue_next(0)
+                        rocdl.sched_barrier(0)
+                    else:
+                        if const_expr((vk_seam & 16) and j == NB1 - 2):
+                            if pre_a:
+                                _pre_issue()
+                        if const_expr((vk_seam & 16) and j == NB1 - 1):
+                            if pre_b:
+                                _pre_issue()
+                    if const_expr(vk_seam & 2097152):
+                        tail = _hp_ktile(_addrs(kt), None, HEAD, issue_fn=lambda j=j: _issue_rt(j))
+                    else:
+                        c_load = _c_early(kt) if const_expr(accum == 1 and j == NB1 - 1) else None
+                        tail = _hp_ktile(_addrs(kt), None, HEAD, c_load=c_load)
+                    if const_expr((vk_seam & 1048576) and NB1 == 3 and j < 2):
+                        # In flight: this tile's k-tiles behind this one, then the next tile's issued so far.
+                        if const_expr(vk_seam & 128):
+                            _hp_fence(tail, TDM_PW * 2, _addrs(kt + 1), HEAD)
+                        elif const_expr(j == 0):
+                            _hp_fence(
+                                tail, (K4S[0], TDM_PW * 2, k4 != fx.Int32(0), TDM_PW), _addrs(kt + 1), HEAD
+                            )
+                        else:
+                            _hp_fence(
+                                tail,
+                                [(K4S[0], TDM_PW * 2), (K4S[3], TDM_PW), (pre_epi, 0)],
+                                _addrs(kt + 1),
+                                HEAD,
+                            )
+                    elif const_expr((vk_seam & 16) and j == NB1 - 2):
                         _hp_fence(tail, (pre_a, TDM_PW * PRE_KT, pre_not_a, 0), _addrs(kt + 1), HEAD)
                     elif const_expr(j < num_buffers - 2):
                         _hp_fence(tail, TDM_PW * (num_buffers - 3 - j), _addrs(kt + 1), HEAD)
@@ -1811,9 +2237,23 @@ def _launch_grouped_bf16_variable_k(
             else:
                 accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]
             # vk_seam bit 4: the next tile's k-tiles 0 and 1 may be in flight; they are not in the staging.
-            _fence(outstanding=(TDM_PW * PRE_KT) if const_expr(vk_seam & 16) else 0)
+            # Bit 20 with bit 7: the three issued at the drain heads.
+            _fence(
+                outstanding=(
+                    TDM_PW * (3 if const_expr((vk_seam & (128 | 1048576)) == (128 | 1048576)) else PRE_KT)
+                )
+                if const_expr(vk_seam & 16)
+                else 0
+            )
             if const_expr(MC > 1 and mc_epi_sync):
                 _cluster.cluster_barrier()
+            if const_expr(C_PERSIST):
+                # The part of the old C in the slot the last k-tile read, ahead of the next tile's prefetch so that
+                # the last wave's TENSORcnt retires it first.
+                c_last = _slot(K_TILES - 1)
+                for p in range_constexpr(C_NS):
+                    if c_last == fx.Int32(p):
+                        _c_load(_buf_ptr(p), p)
             if const_expr(vk_seam & 4096):
                 # The fence's barrier put every wave past the k-loop; the next tile waits for this signal.
                 if tile_raw + fx.Int32(C_STEP) < fx.Int32(C_TOTAL):
@@ -1822,14 +2262,21 @@ def _launch_grouped_bf16_variable_k(
                 # Every wave is past its last ring read, so all four slots may be refilled: the next tile's
                 # k-tiles 2 and 3 go out behind its k-tiles 0 and 1, riding the first two blocks' matrix ops.
                 rocdl.sched_barrier(0)
-                if pre_epi:
-                    _pre_issue()
+                if const_expr(not (vk_seam & 1048576)):
+                    if pre_epi:
+                        _pre_issue()
                 rocdl.sched_barrier(0)
                 VB_BLK = 1 if const_expr(vk_seam & 2048) else 2
                 VB_MMA = VB_BLK * wmma_n_rep
                 _mma_ks_range(last_tail, 0, VB_MMA)
-                for pk in range_constexpr(PRE_KT, num_buffers):
-                    issue(_slot(pk), pk, dec=dec2[:4])
+                if const_expr(vk_seam & 2097152):
+                    _issue_rt(3)
+                elif const_expr(vk_seam & 1048576):
+                    # The last k-tile's slot: the fourth of the next tile's k-tiles.
+                    _issue_rot(3)
+                else:
+                    for pk in range_constexpr(PRE_KT, num_buffers):
+                        issue(_slot(pk), pk, dec=dec2[:4])
                 if const_expr(carry is not None):
                     carry.store(
                         Vec.from_elements([dec2[4], dec2[5], dec2[6], dec2[0], dec2[1], 0, 0, 0], fx.Int32)
@@ -1899,6 +2346,8 @@ def _launch_grouped_bf16_variable_k(
                     NB_ = wmma_m_rep
                     FPB = wmma_n_rep
                     NAS = WS_NSUB if const_expr(vk_seam & 8192) else 0
+                    # vk_seam bits 22-23 (field f): the staging write follows its conversion by (2, 3, 4, 6)[f] slots.
+                    EPI_LAG_B = (2, 3, 4, 6)[(vk_seam >> 22) & 3]
                     cvt = {}
                     rdv = {}
                     if const_expr(vk_seam & 65536):
@@ -1950,7 +2399,7 @@ def _launch_grouped_bf16_variable_k(
                             if const_expr(s < NB_):
                                 wm, wn = MMA_ORDER[s * FPB + k]
                                 cvt[s * FPB + k] = c_frags[wm * wmma_n_rep + wn].load().to(elem_cls)
-                            fs = s * FPB + k - 2
+                            fs = s * FPB + k - EPI_LAG_B
                             if const_expr(0 <= fs < NF and not ((vk_seam & 262144) and k < 2)):
                                 wm, wn = MMA_ORDER[fs]
                                 _stage(cvt.pop(fs), wm, wn)
@@ -1988,7 +2437,7 @@ def _launch_grouped_bf16_variable_k(
                                     (FPB if 0 <= bl - 1 < NB_ - NAS else 0) + (FPB if bl + 1 < NB_ else 0)
                                 )
                             else:
-                                rocdl.s_wait_dscnt(max(0, min(FPB - 2, NF - (bl + 1) * FPB)))
+                                rocdl.s_wait_dscnt(max(0, min(FPB - EPI_LAG_B, NF - (bl + 1) * FPB)))
                             _llvm.fence(_llvm.AtomicOrdering.acq_rel, syncscope="wavefront")
                             for k in range_constexpr(FPB):
                                 j = bl * FPB + k
@@ -2051,7 +2500,13 @@ def _launch_grouped_bf16_variable_k(
                     dec2 = (rocdl.readfirstlane(T.i32, dec2[0]), rocdl.readfirstlane(T.i32, dec2[1])) + tuple(
                         dec2[2:]
                     )
-            if const_expr(vk_seam & 16):
+            if const_expr(vk_seam & 1048576):
+                # K_TILES % 4 == 2: k-tile 1's slot was the last k-tile's; == 1: both, k-tile 0 first.
+                if K4S[2]:
+                    _issue_next(1)
+                if K4S[1]:
+                    _pre_issue()
+            elif const_expr(vk_seam & 16):
                 if pre_epi:
                     _pre_issue()
             elif PREFETCH_OK:
@@ -2215,17 +2670,39 @@ def _launch_grouped_bf16_variable_k(
                 if const_expr(vk_seam & 512):
                     _async_chunk(epi_chunk - 1, 0)
             elif const_expr(accum == 1):
-                # Half 0 landed during the last k-tile and the entry fence drained it. Half 1 goes into the last
-                # k-tile's buffer, free past that fence, while the waves of half 0 add theirs. Each lane overwrites
-                # the 32 B it read, so the sums are staged in place.
-                p_h0 = _buf_ptr(_slot(K_TILES))
-                p_h1 = _buf_ptr(_slot(K_TILES - 1))
-                _c_load(p_h1, 1)
-                # Half 1's base is backed off by its first row, so a wave's row offsets stay the tile's.
-                c_base = (wave_m == fx.Int32(0)).select(
-                    fx.Int32(_bidx(p_h0)), fx.Int32(_bidx(p_h1)) - fx.Int32(C_HALF * C_LDS_ROW)
-                )
-                vec8f = ir.VectorType.get([8], ir.F32Type.get())
+                if const_expr(C_PERSIST):
+                    # Part p in slot p; the one in the last k-tile's slot, if any, was issued past the entry fence.
+                    p_h0 = _buf_ptr(0)
+                    if const_expr(C_WHOLE):
+                        c_base = fx.Int32(_bidx(p_h0))
+                    else:
+                        p_h1 = _buf_ptr(1)
+                        c_base = (wave_m == fx.Int32(0)).select(
+                            fx.Int32(_bidx(p_h0)), fx.Int32(_bidx(p_h1)) - fx.Int32(C_HALF * C_LDS_ROW)
+                        )
+                elif const_expr(C_WHOLE):
+                    # The whole old C landed during the last k-tile and the entry fence drained it.
+                    p_h0 = _buf_ptr(_slot(K_TILES))
+                    c_base = fx.Int32(_bidx(p_h0))
+                elif const_expr(C_BOTH_EARLY):
+                    # Both halves landed during the last k-tile and the entry fence drained them.
+                    p_h0 = _buf_ptr(_slot(K_TILES))
+                    p_h1 = _buf_ptr(_slot(K_TILES + 1))
+                    c_base = (wave_m == fx.Int32(0)).select(
+                        fx.Int32(_bidx(p_h0)), fx.Int32(_bidx(p_h1)) - fx.Int32(C_HALF * C_LDS_ROW)
+                    )
+                else:
+                    # Half 0 landed during the last k-tile and the entry fence drained it. Half 1 goes into the
+                    # last k-tile's buffer, free past that fence, while the waves of half 0 add theirs.
+                    p_h0 = _buf_ptr(_slot(K_TILES))
+                    p_h1 = _buf_ptr(_slot(K_TILES - 1))
+                    _c_load(p_h1, 1)
+                    # Half 1's base is backed off by its first row, so a wave's row offsets stay the tile's.
+                    c_base = (wave_m == fx.Int32(0)).select(
+                        fx.Int32(_bidx(p_h0)), fx.Int32(_bidx(p_h1)) - fx.Int32(C_HALF * C_LDS_ROW)
+                    )
+                # Each lane overwrites the bytes it read, so the sums are staged in place.
+                vec_c = vec8 if const_expr(accum_c16) else ir.VectorType.get([8], ir.F32Type.get())
 
                 def _c_lds(wm, wn):
                     row_rel = wmb + wm * WMMA_M + lane16
@@ -2234,7 +2711,7 @@ def _launch_grouped_bf16_variable_k(
 
                 def _old_c(wm):
                     return [
-                        Vec(_llvm.load(vec8f, _c_lds(wm, wn), alignment=16))
+                        Vec(_llvm.load(vec_c, _c_lds(wm, wn), alignment=16))
                         for wn in range_constexpr(wmma_n_rep)
                     ]
 
@@ -2244,7 +2721,7 @@ def _launch_grouped_bf16_variable_k(
                     for wm in range_constexpr(wmma_m_rep):
                         nxt = _old_c(wm + 1) if const_expr(wm + 1 < wmma_m_rep) else None
                         for wn in range_constexpr(wmma_n_rep):
-                            s = accs[wm * wmma_n_rep + wn] + olds[wn]
+                            s = _c_sum(accs[wm * wmma_n_rep + wn], olds[wn])
                             _llvm.store(s.ir_value(), _c_lds(wm, wn), alignment=16)
                         olds = nxt
                         rocdl.sched_barrier(0)
@@ -2252,7 +2729,7 @@ def _launch_grouped_bf16_variable_k(
                 def _store_half(hh, src):
                     # A TDM store does not de-pad, so the padded rows go out as global rows of C_LDS_ROW bytes
                     # whose dim-1 extent stops at tile_n * CEB: the pad bytes fall outside it and are dropped.
-                    gt_h = _gv(gC8_base, _c_half_off(hh), (C_HALF, C_LDS_ROW), (ldc_b4, 1))
+                    gt_h = _gv(gC8_base, _c_half_off(hh), (C_ROWS, C_LDS_ROW), (ldc_b4, 1))
                     atom_h = fx.rocdl.make_tdm_atom(
                         gt_h,
                         [n_valid - fx.Int32(hh * C_HALF), fx.Int32(tile_n * CEB)],
@@ -2261,22 +2738,61 @@ def _launch_grouped_bf16_variable_k(
                         cache_modifier=tdm_store_cache,
                         early_timeout=False,
                     )
-                    fx.copy(atom_h, _lv(src, (C_HALF, C_LDS_ROW), (C_LDS_ROW, 1)), gt_h)
+                    fx.copy(atom_h, _lv(src, (C_ROWS, C_LDS_ROW), (C_LDS_ROW, 1)), gt_h)
 
-                if wave_m == fx.Int32(0):
+                if const_expr(C_PERSIST):
+                    # In flight on the last wave behind a late part: its own share of the next tile's prefetch.
+                    PF_OPS = TDM_PW * PRE_KT if const_expr(tdm_deal or num_waves <= 2) else 0
+                    c_last = _slot(K_TILES - 1)
+                    if const_expr(C_WHOLE):
+                        if c_last == fx.Int32(0):
+                            tdm_ops.tensor_wait(PF_OPS)
+                            gpu.barrier()
+                        _add_stage()
+                        gpu.barrier()
+                        _store_half(0, p_h0)
+                    else:
+                        if c_last < fx.Int32(2):
+                            # One half is late: the waves of the other one add theirs while it lands.
+                            first = (c_last == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+                            if wave_m == first:
+                                _add_stage()
+                            tdm_ops.tensor_wait(PF_OPS)
+                            gpu.barrier()
+                            _store_half(first, _buf_ptr(first))
+                            if wave_m != first:
+                                _add_stage()
+                            gpu.barrier()
+                            _store_half(fx.Int32(1) - first, _buf_ptr(fx.Int32(1) - first))
+                        else:
+                            _add_stage()
+                            gpu.barrier()
+                            _store_half(0, p_h0)
+                            _store_half(1, p_h1)
+                elif const_expr(C_WHOLE):
                     _add_stage()
-                tdm_ops.tensor_wait(0)
-                gpu.barrier()
-                # Half 0 leaves while the waves of half 1 add theirs.
-                _store_half(0, p_h0)
-                if wave_m != fx.Int32(0):
+                    gpu.barrier()
+                    _store_half(0, p_h0)
+                elif const_expr(C_BOTH_EARLY):
                     _add_stage()
-                gpu.barrier()
-                _store_half(1, p_h1)
+                    gpu.barrier()
+                    _store_half(0, p_h0)
+                    _store_half(1, p_h1)
+                else:
+                    if wave_m == fx.Int32(0):
+                        _add_stage()
+                    tdm_ops.tensor_wait(0)
+                    gpu.barrier()
+                    # Half 0 leaves while the waves of half 1 add theirs.
+                    _store_half(0, p_h0)
+                    if wave_m != fx.Int32(0):
+                        _add_stage()
+                    gpu.barrier()
+                    _store_half(1, p_h1)
             elif const_expr(accum == 2):
-                # Each lane's fragment row is 8 contiguous fp32 of one C row: read, add, write back in place.
+                # Each lane's fragment row is 8 contiguous elements of one C row: read, add, write back in place.
                 _PTR1 = ir.Type.parse("!llvm.ptr<1>")
-                vec8f = ir.VectorType.get([8], ir.F32Type.get())
+                vec_c = vec8 if const_expr(accum_c16) else ir.VectorType.get([8], ir.F32Type.get())
                 c_lane = fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, arg_c))) + (
                     fx.Int64(g_idx) * fx.Int64(C_GRP_ELEMS)
                     + fx.Int64(blk_n + wmb + lane16) * ldc64
@@ -2291,7 +2807,7 @@ def _launch_grouped_bf16_variable_k(
 
                 def _old_c_glb(wm):
                     return [
-                        Vec(_llvm.load(vec8f, _c_glb(wm, wn), alignment=16))
+                        Vec(_llvm.load(vec_c, _c_glb(wm, wn), alignment=16))
                         for wn in range_constexpr(wmma_n_rep)
                     ]
 
@@ -2300,7 +2816,7 @@ def _launch_grouped_bf16_variable_k(
                 for wm in range_constexpr(wmma_m_rep):
                     nxt = _old_c_glb(wm + 1) if const_expr(wm + 1 < wmma_m_rep) else None
                     for wn in range_constexpr(wmma_n_rep):
-                        s = accs[wm * wmma_n_rep + wn] + olds[wn]
+                        s = _c_sum(accs[wm * wmma_n_rep + wn], olds[wn])
                         _llvm.store(s.ir_value(), _c_glb(wm, wn), alignment=16)
                     olds = nxt
                     rocdl.sched_barrier(0)
@@ -2768,18 +3284,29 @@ wgrad_tn_ok = grouped_gemm_bf16_variable_k_supported
 _VK_ACCUM_IMPLS = {"tdm": 1, "reg": 2}
 
 
-def _vk_accum_tdm_fits(tile_m: int, tile_n: int, tile_k: int, m_warp: int, lds_pad: int) -> bool:
-    """The launcher's `accum` 1 precondition: two warp rows, half the padded fp32 tile within one PITCH."""
+def _vk_accum_tdm_fits(
+    tile_m: int, tile_n: int, tile_k: int, m_warp: int, lds_pad: int, c_eb: int = 4
+) -> bool:
+    """The launcher's `accum` 1 precondition for a C of `c_eb`-byte elements: two warp rows and half the padded
+    tile within one PITCH, or (16-bit C) the whole padded tile within one PITCH."""
 
     def stage(cols):
         return (tile_k * (cols * 2 + lds_pad) + 15) // 16 * 16
 
     pitch = (stage(tile_m) + stage(tile_n) + 1023) // 1024 * 1024
-    return m_warp == 2 and (tile_m // 2) * (tile_n * 4 + lds_pad) <= pitch
+    c_row = tile_n * c_eb + lds_pad
+    if c_eb < 4 and tile_m * c_row <= pitch:
+        return True
+    return m_warp == 2 and (tile_m // 2) * c_row <= pitch
 
 
-def grouped_gemm_bf16_variable_k_accum_supported(OUT_M: int, OUT_N: int, avg_m: int = 0) -> bool:
-    """Whether ``accumulate=1`` can serve this shape: whole output tiles of the tile it picks."""
+def grouped_gemm_bf16_variable_k_accum_supported(
+    OUT_M: int, OUT_N: int, avg_m: int = 0, out_dtype: torch.dtype = torch.float32
+) -> bool:
+    """Whether ``accumulate=1`` can serve this shape into an ``out`` of ``out_dtype``: whole output tiles of the
+    tile it picks, into fp32 or a 16-bit float (the operands' dtype)."""
+    if out_dtype not in (torch.float32, *_F16):
+        return False
     tile_m, tile_n = _pick_variable_k_config(OUT_M, OUT_N, avg_m)[:2]
     return OUT_M >= tile_m and OUT_N >= tile_n and OUT_M % tile_m == 0 and OUT_N % tile_n == 0
 
@@ -2843,13 +3370,18 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
     # Epilogue / tile-decode seam; see the launcher's `vk_seam`. Not a `_STACK_KEYS` member: 0 = off.
     vk_seam: int = 0,
     vk_stagger: int = 0,
-    # 1 = accumulate: ``out[g] += a[rows_g].T @ b[rows_g]`` into an fp32 ``out`` (e.g. a weight's main_grad),
-    # the old ``out`` added to the fp32 accumulators with no rounding to the operand dtype. Whole output tiles
-    # only (``grouped_gemm_bf16_variable_k_accum_supported``); runs the plain, non-persistent epilogue.
+    # 1 = accumulate: ``out[g] += a[rows_g].T @ b[rows_g]`` into ``out`` (e.g. a weight's main_grad), fp32 or the
+    # operands' dtype. The old ``out`` is added to the fp32 accumulators: an fp32 ``out`` with no rounding to the
+    # operand dtype, a 16-bit one rounded once. Whole output tiles only
+    # (``grouped_gemm_bf16_variable_k_accum_supported``); runs the plain epilogue, a 16-bit out also under
+    # ``persist`` (with vk_ovl, vk_seam bits 1 to 3 and vk_stagger).
     accumulate: int = 0,
     # How the old ``out`` reaches the accumulators: "tdm" through LDS (TDM loads and stores), "reg" straight
-    # from global memory into registers, "auto" = "tdm" where half the fp32 tile fits one ring buffer.
+    # from global memory into registers, "auto" = "tdm" where the launcher's LDS staging of it fits.
     accum_impl: str = "auto",
+    # Test hook for ``accumulate`` into an ``out`` of the operands' dtype: round the accumulators to it before
+    # adding the old ``out``, which matches a separate ``out.add_(dW)`` bit for bit.
+    _round_first: bool = False,
 ) -> torch.Tensor:
     """Variable-K grouped wgrad: ``out[g] = a[rows_g].T @ b[rows_g]`` (``+=`` with ``accumulate``)."""
     assert a.dim() == 2 and b.dim() == 2, f"a must be [M,OUT_M] and b [M,OUT_N], got {a.dim()}/{b.dim()}"
@@ -2883,32 +3415,46 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
             f"ones, on any input whose per-expert row counts disagree with it. Pass "
             f"i_am_running_an_experiment=True if that is genuinely what you want."
         )
-    accum = 0
+    accum = accum_c16 = 0
     if accumulate:
         if accumulate != 1:
             raise ValueError(f"accumulate must be 0 or 1, got {accumulate}")
-        if out is None or out.dtype != torch.float32:
-            raise ValueError("accumulate adds into out=, an fp32 tensor (e.g. a weight's main_grad)")
+        if out is None or out.dtype not in (torch.float32, a.dtype):
+            raise ValueError(
+                f"accumulate adds into out=, an fp32 or {a.dtype} tensor (e.g. a weight's main_grad), "
+                f"got {None if out is None else out.dtype}"
+            )
+        if out.dtype == a.dtype:
+            accum_c16 = 2 if _round_first else 1
+        elif _round_first:
+            raise ValueError(f"_round_first needs an out of the operands' dtype {a.dtype}, got {out.dtype}")
         if accum_impl != "auto" and accum_impl not in _VK_ACCUM_IMPLS:
             raise ValueError(
                 f"accum_impl must be 'auto' or one of {sorted(_VK_ACCUM_IMPLS)}, got {accum_impl!r}"
             )
-        # The persistent stack and the chunked epilogue are not built for it; an explicit 0 turns the lookup off.
+        # The persistent stack is never looked up for it (an explicit 0 turns the lookup off), and the chunked
+        # epilogue is not built for it. A 16-bit out takes the persistent seam's tile walk when the call sets it.
         if persist < 0:
             persist = 0
         if epi_chunk < 0:
             epi_chunk = 1
-        if persist or out_ldc or vk_seam or vk_stagger or epi_chunk != 1 or issue_first:
+        if out_ldc or epi_chunk != 1 or issue_first:
+            raise ValueError("accumulate needs out_ldc=0, epi_chunk=1 and issue_first=0")
+        if (persist or vk_seam or vk_stagger) and not accum_c16:
             raise ValueError(
-                "accumulate needs persist=0, out_ldc=0, vk_seam=0, vk_stagger=0, epi_chunk=1 and issue_first=0"
+                "accumulate into an fp32 out needs persist=0, vk_seam=0 and vk_stagger=0; persist is for an out of "
+                "the operands' dtype"
             )
+    elif _round_first:
+        raise ValueError("_round_first needs accumulate=1")
     elif out is not None and out.dtype != a.dtype:
         # The overwrite epilogue stores the operand dtype; anything else would be reinterpreted bits.
         raise ValueError(
             f"out must have the operands' dtype {a.dtype} (got {out.dtype}); fp32 needs accumulate=1"
         )
 
-    _avg_m = max(1, M_total // max(G, 1))
+    # Nearest tuned tier for DeepSeek-V3 (config/knob selection only; the reduction length stays M_total).
+    _avg_m = _dsv3_key_avg_m(OUT_M, OUT_N, max(1, M_total // max(G, 1)))
     _keyed = not (BLOCK_M or BLOCK_N)
     # The group as the call left it; anything but -1 in here turns the whole lookup off.
     _passed = (
@@ -2971,14 +3517,17 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
                 f"accumulate needs a contiguous out of shape {(G, OUT_M, OUT_N)}, got {tuple(out.shape)} "
                 f"contiguous={out.is_contiguous()}"
             )
+        # The launch assumes 16-byte-aligned buffers (`_as_ptr`); a main_grad is a view into a gradient bucket.
+        if out.data_ptr() % 16:
+            raise ValueError(f"accumulate needs a 16-byte-aligned out, got data_ptr {out.data_ptr():#x}")
     lds_pad = lds_pad or _vk_lds_pad(tile_m, tile_n, 2)
     if accumulate:
-        tdm_fits = _vk_accum_tdm_fits(tile_m, tile_n, tile_k, m_warp, lds_pad)
+        tdm_fits = _vk_accum_tdm_fits(tile_m, tile_n, tile_k, m_warp, lds_pad, 2 if accum_c16 else 4)
         if accum_impl == "auto":
             accum_impl = "tdm" if tdm_fits else "reg"
         elif accum_impl == "tdm" and not tdm_fits:
             raise ValueError(
-                f"accum_impl='tdm' needs half the fp32 tile within one ring buffer, which the tile "
+                f"accum_impl='tdm' needs the {out.dtype} old C staged within one ring buffer, which the tile "
                 f"({tile_m}, {tile_n}, {tile_k}) does not give; use 'reg' or 'auto'"
             )
         accum = _VK_ACCUM_IMPLS[accum_impl]
@@ -3071,7 +3620,7 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         check_prebuilt(expert_table, group_k_offsets, 0, G, 2 * G, "expert_table", masked_k=masked_k)
         etab = expert_table.reshape(-1)
     else:
-        etab = build_expert_table(group_k_offsets, masked_k).reshape(-1)
+        etab = _expert_table(group_k_offsets, masked_k)
 
     # Positional, in `_launch_grouped_bf16_variable_k` order; a trailing comment names the
     # parameter wherever the expression does not.
@@ -3127,6 +3676,7 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         + ((vk_seam,) if (vk_seam or vk_stagger or accum) else ())
         + ((vk_stagger,) if (vk_stagger or accum) else ())
         + ((accum,) if accum else ())
+        + ((accum_c16,) if accum_c16 else ())
     )
     return out[:, :, :OUT_N] if out_ldc else out
 
@@ -3275,6 +3825,16 @@ def _launch_grouped_gemm_bf16_nt(
     # overwrites what its own store read, so it is issued as soon as that store has drained, with no barrier:
     # 1 = at the next tile's first fence, 2 + s = ahead of sub-step s of the next tile's k-tile 0. Bit-identical to 0.
     nt_c1: Constexpr[int] = 0,
+    # 1: the m-tile decode reads the map with ceil(G / 32) slots per lane in one round of independent loads and one
+    # ballot per slot (see `_decode_m_tile_span_mvec_finish`) -- `vec_dec` for any n_groups, no per-tile table.
+    # Needs inkernel_scan=0; tt_dec takes precedence. Bit-identical to 0.
+    mv_dec: Constexpr[int] = 0,
+    # 1 (needs persist, nt_ovl, head_pipe, epi_chunk=1 and an even wmma_m_rep): a live tile with m_rows <= tile_m / 2
+    # runs a half-height wave grid -- every wave takes half its rows of the tile's first tile_m / 2 rows, all of its
+    # columns -- so the matrix work of the rows past tile_m / 2 is skipped instead of run on zero-filled A rows.
+    # Loads, waits, barriers and the C store are those of the full tile; each output element still accumulates the
+    # same k sub-steps in the same order, so it is bit-identical to 0.
+    nt_half: Constexpr[int] = 0,
 ):
     WMMA_M = WMMA_N = 16
     WMMA_K = 32
@@ -3369,6 +3929,9 @@ def _launch_grouped_gemm_bf16_nt(
     EPI_OPS = (epi_chunk * m_warp) if epi_chunk > 1 else 1
     if tt_dec not in (0, 1) or (tt_dec and inkernel_scan):
         raise ValueError(f"tt_dec={tt_dec} must be 0 or 1 and needs inkernel_scan=0")
+    if mv_dec not in (0, 1) or (mv_dec and inkernel_scan):
+        raise ValueError(f"mv_dec={mv_dec} must be 0 or 1 and needs inkernel_scan=0")
+    MV = bool(mv_dec and not tt_dec)
     MC_SPAN_OK = mc_m * mc_n > 1 and mc_m >= 2 and not inkernel_scan
     MC = mc_m * mc_n
     if nt_seam < 0 or nt_seam > 15 or (nt_seam & 2):
@@ -3376,10 +3939,14 @@ def _launch_grouped_gemm_bf16_nt(
     if (nt_seam & 8) and not (nt_seam & 4):
         raise ValueError("nt_seam bit 3 needs bit 2")
     if (nt_seam & 4) and not (
-        (nt_seam & 1) and head_pipe and (tt_dec or vec_dec) and not inkernel_scan and (MC == 1 or MC_SPAN_OK)
+        (nt_seam & 1)
+        and head_pipe
+        and (tt_dec or vec_dec or mv_dec)
+        and not inkernel_scan
+        and (MC == 1 or MC_SPAN_OK)
     ):
         raise ValueError(
-            "nt_seam bit 2 needs bit 0, head_pipe, tt_dec or vec_dec, and the span decode under a cluster"
+            "nt_seam bit 2 needs bit 0, head_pipe, tt_dec, vec_dec or mv_dec, and the span decode under a cluster"
         )
     if nt_deal not in (0, 1):
         raise ValueError(f"nt_deal must be 0 or 1, got {nt_deal}")
@@ -3490,6 +4057,23 @@ def _launch_grouped_gemm_bf16_nt(
         raise ValueError(
             "nt_c1 needs persist, nt_ovl, head_pipe, epi_chunk=1, 4 waves, num_buffers=2, seg_split=0, equal A / B "
             "k-tile job regions that each hold one block of C rows, and one job per issuing wave"
+        )
+    if nt_half not in (0, 1) or (
+        nt_half
+        and not all(
+            [
+                persist > 0,
+                nt_ovl == 1,
+                head_pipe > 0,
+                epi_chunk == 1,
+                wmma_m_rep % 2 == 0,
+                2 * (wmma_m_rep // 2 + wmma_n_rep) < (wmma_m_rep // 2) * wmma_n_rep,
+            ]
+        )
+    ):
+        raise ValueError(
+            f"nt_half={nt_half} must be 0 or 1 and needs persist, nt_ovl, head_pipe, epi_chunk=1, an even "
+            f"wmma_m_rep and fewer fragment reads than matrix ops on the half-height wave grid"
         )
     XCD_SPAN = (
         xcd_band * num_xcd if (num_xcd > 1 and xcd_band > 0 and TOTAL_TILES >= xcd_band * num_xcd) else 0
@@ -3642,6 +4226,15 @@ def _launch_grouped_gemm_bf16_nt(
                     out = _decode_m_tile_tt(_i32_table(arg_mtiles), bm, N_GROUPS, M_TILES)
                     if const_expr(not MC_SPAN):
                         out = out[:3] + (None, None)
+                elif const_expr(MV):
+                    out = _decode_m_tile_span_mvec_finish(
+                        _decode_m_tile_span_mvec_issue(_i32_table(arg_mtiles), bm, N_GROUPS, lane),
+                        N_GROUPS,
+                        tile_m,
+                        lane,
+                    )
+                    if const_expr(not MC_SPAN):
+                        out = out[:3] + (None, None)
                 elif const_expr(vec_dec):
                     out = _decode_m_tile_span_vec(_i32_table(arg_mtiles), bm, N_GROUPS, tile_m, lane)
                     if const_expr(not MC_SPAN):
@@ -3728,11 +4321,15 @@ def _launch_grouped_gemm_bf16_nt(
             def _dec_span_issue(bm):
                 if const_expr(tt_dec):
                     return _decode_m_tile_tt_issue(_i32_table(arg_mtiles), bm, N_GROUPS, M_TILES)
+                if const_expr(MV):
+                    return _decode_m_tile_span_mvec_issue(_i32_table(arg_mtiles), bm, N_GROUPS, lane)
                 return _decode_m_tile_span_vec_issue(_i32_table(arg_mtiles), bm, N_GROUPS, lane)
 
             def _dec_span_finish(issued):
                 if const_expr(tt_dec):
                     out = _decode_m_tile_tt_finish(issued)
+                elif const_expr(MV):
+                    out = _decode_m_tile_span_mvec_finish(issued, N_GROUPS, tile_m, lane)
                 else:
                     out = _decode_m_tile_span_vec_finish(issued, N_GROUPS, tile_m, lane)
                 return out if const_expr(MC_SPAN) else out[:3] + (None, None)
@@ -4191,7 +4788,7 @@ def _launch_grouped_gemm_bf16_nt(
 
             def _mma_ks(state):
                 act, wt = state
-                for wm in range_constexpr(wmma_m_rep):
+                for wm in range_constexpr(len(act)):
                     for wn_raw in range_constexpr(wmma_n_rep):
                         wn = (wmma_n_rep - 1 - wn_raw) if (wm % 2 == 1) else wn_raw
                         idx = wm * wmma_n_rep + wn
@@ -4321,6 +4918,27 @@ def _launch_grouped_gemm_bf16_nt(
                     for wm in range_constexpr(wmma_m_rep)
                     for wn_raw in range_constexpr(wmma_n_rep)
                 ]
+            HL = None
+            if const_expr(nt_half):
+                # nt_half: (m reps, reads per sub-step, matrix ops per sub-step, head_pipe, op order, A lane offset,
+                # first row) of the half-height wave grid; its accumulators are c_frags[: matrix ops].
+                H_MREP = wmma_m_rep // 2
+                H_KSDS = H_MREP * DS_A + wmma_n_rep * DS_B
+                H_NACC = H_MREP * wmma_n_rep
+                H_WMB = wave_m * (warp_tile_m // 2)
+                HL = (
+                    H_MREP,
+                    H_KSDS,
+                    H_NACC,
+                    min(head_pipe, H_NACC - H_KSDS),
+                    [
+                        (wm, (wmma_n_rep - 1 - wn_raw) if (wm % 2 == 1) else wn_raw)
+                        for wm in range_constexpr(H_MREP)
+                        for wn_raw in range_constexpr(wmma_n_rep)
+                    ],
+                    (H_WMB + lane16) * fx.Int32(LDS_ROW) + kgrp * fx.Int32(16),
+                    H_WMB,
+                )
 
             def _opaque(v):
                 # An asm result cannot be rematerialized, so the allocator keeps the address live
@@ -4330,9 +4948,9 @@ def _launch_grouped_gemm_bf16_nt(
                     _llvm.inline_asm(i32, [_raw(v)], "v_mov_b32 $0, $1", "=v,v", has_side_effects=True)
                 )
 
-            def _hp_addrs(s, pin=True):
+            def _hp_addrs(s, pin=True, L=None):
                 buf = fx.Int32(_bidx(_buf_ptr(s)))
-                a_addr, b_addr = buf + hp_a_lane, buf + hp_b_lane
+                a_addr, b_addr = buf + (hp_a_lane if const_expr(L is None) else L[5]), buf + hp_b_lane
                 return (_opaque(a_addr), _opaque(b_addr)) if const_expr(pin) else (a_addr, b_addr)
 
             def _hp_a(a_addr, wm, ks):
@@ -4343,29 +4961,33 @@ def _launch_grouped_gemm_bf16_nt(
                     return load_b(b_addr, wn, ks)
                 return _frag(b_addr, wn * WMMA_N * LDS_ROW + ks * KSB)
 
-            def _hp_load(addrs, ks):
-                act = [_rmem(8, _hp_a(addrs[0], wm, ks)) for wm in range_constexpr(wmma_m_rep)]
+            def _hp_load(addrs, ks, L=None):
+                m_rep = wmma_m_rep if const_expr(L is None) else L[0]
+                act = [_rmem(8, _hp_a(addrs[0], wm, ks)) for wm in range_constexpr(m_rep)]
                 wt = [_rmem(8, _hp_b(addrs[1], wn, ks)) for wn in range_constexpr(wmma_n_rep)]
                 return act, wt
 
             def _hp_load_into(addrs, ks, dst):
                 act, wt = dst
-                for wm in range_constexpr(wmma_m_rep):
+                for wm in range_constexpr(len(act)):
                     act[wm].store(_hp_a(addrs[0], wm, ks))
                 for wn in range_constexpr(wmma_n_rep):
                     wt[wn].store(_hp_b(addrs[1], wn, ks))
 
-            def _mma_range(state, lo, hi):
+            def _mma_range(state, lo, hi, L=None):
                 act, wt = state
-                for wm, wn in MMA_ORDER[lo:hi]:
+                for wm, wn in (MMA_ORDER if const_expr(L is None) else L[4])[lo:hi]:
                     idx = wm * wmma_n_rep + wn
                     fx.gemm(wmma_atom, c_frags[idx], wt[wn], act[wm], c_frags[idx])
 
-            def _hp_ktile(addrs, head, prefetch_kt=None, prefetch_slot=0, ovl=False):
+            def _hp_ktile(addrs, head, prefetch_kt=None, prefetch_slot=0, ovl=False, L=None):
                 # `head` holds this k-tile's sub-step 0, read in the previous barrier window.
                 # `ovl` replaces the prefetch at the head with one before sub-step K_WS // 2, behind a
                 # wait-all (this wave's share of the previous tile's store) and a barrier (every wave's).
                 # With nt_c1 it comes before sub-step nt_c1 - 2, behind this wave's wait-all only.
+                # `L`: the half-height wave grid (nt_half), None for the full one.
+                ks_ds = KS_DS if const_expr(L is None) else L[1]
+                nacc = n_acc if const_expr(L is None) else L[2]
                 if const_expr(prefetch_kt is not None):
                     rocdl.sched_barrier(0)
                     issue(prefetch_slot, prefetch_kt)
@@ -4387,48 +5009,54 @@ def _launch_grouped_gemm_bf16_nt(
                         rocdl.sched_barrier(0)
                     rocdl.s_wait_dscnt(0)
                     if const_expr(load_ks < K_WS):
-                        ring[load_ks % 2] = _hp_load(addrs, load_ks)
+                        ring[load_ks % 2] = _hp_load(addrs, load_ks, L)
                     if const_expr(i < K_WS - 1):
                         _mma_ks(ring[i % 2])
                         if const_expr(load_ks < K_WS):
-                            for _j in range_constexpr(KS_DS):
+                            for _j in range_constexpr(ks_ds):
                                 rocdl.sched_dsrd(1)
                                 rocdl.sched_mfma(1)
-                            rocdl.sched_mfma(n_acc - KS_DS)
+                            rocdl.sched_mfma(nacc - ks_ds)
                             _hold_live(ring[i % 2])
                         else:
-                            rocdl.sched_mfma(n_acc)
+                            rocdl.sched_mfma(nacc)
                     elif const_expr(load_ks < K_WS):
-                        rocdl.sched_dsrd(KS_DS)
+                        rocdl.sched_dsrd(ks_ds)
                     rocdl.sched_barrier(0)
                 return ring[(K_WS - 1) % 2]
 
-            def _hp_fence(tail, nxt_addrs, head):
+            def _hp_fence(tail, nxt_addrs, head, L=None):
+                ks_ds = KS_DS if const_expr(L is None) else L[1]
+                nacc = n_acc if const_expr(L is None) else L[2]
+                hp = head_pipe if const_expr(L is None) else L[3]
                 tdm_ops.tensor_wait(TDM_PW * (num_buffers - 2))
                 rocdl.sched_barrier(0)
                 rocdl.s_barrier_signal(_WG_BARRIER)
                 rocdl.sched_barrier(0)
-                _mma_range(tail, 0, head_pipe)
-                rocdl.sched_mfma(head_pipe)
+                _mma_range(tail, 0, hp, L)
+                rocdl.sched_mfma(hp)
                 rocdl.sched_barrier(0)
                 rocdl.s_barrier_wait(_WG_BARRIER)
                 rocdl.sched_barrier(0)
                 _hp_load_into(nxt_addrs, 0, head)
-                _mma_range(tail, head_pipe, n_acc)
-                for _j in range_constexpr(KS_DS):
+                _mma_range(tail, hp, nacc, L)
+                for _j in range_constexpr(ks_ds):
                     rocdl.sched_dsrd(1)
                     rocdl.sched_mfma(1)
-                rocdl.sched_mfma(n_acc - head_pipe - KS_DS)
+                rocdl.sched_mfma(nacc - hp - ks_ds)
                 _hold_live(tail)
                 rocdl.sched_barrier(0)
 
-            def _hp_kloop(n_loop, n_steady, kt_even=None):
+            def _hp_kloop(n_loop, n_steady, kt_even=None, L=None):
                 # Runs after the tile's first fence: k-tile 0 is in buffer 0.
                 head = (
-                    [fx.make_rmem_tensor(8, fx.Int32) for _ in range_constexpr(wmma_m_rep)],
+                    [
+                        fx.make_rmem_tensor(8, fx.Int32)
+                        for _ in range_constexpr(wmma_m_rep if const_expr(L is None) else L[0])
+                    ],
                     [fx.make_rmem_tensor(8, fx.Int32) for _ in range_constexpr(wmma_n_rep)],
                 )
-                slots = [_hp_addrs(s) for s in range_constexpr(num_buffers)]
+                slots = [_hp_addrs(s, L=L) for s in range_constexpr(num_buffers)]
                 _hp_load_into(slots[0], 0, head)
                 if const_expr((nt_seam & 8) and nt_c1):
                     # nt_seam bit 3: past the tile's last barrier with a memory fence (whose wait would take these
@@ -4437,12 +5065,12 @@ def _launch_grouped_gemm_bf16_nt(
                 rocdl.sched_barrier(0)
                 if const_expr(nt_ovl):
                     # n_loop >= 1 (a dead tile runs one steady k-tile under nt_ovl). k-tile kt sits in slot kt % 2.
-                    tail0 = _hp_ktile(slots[0], head, ovl=True)
+                    tail0 = _hp_ktile(slots[0], head, ovl=True, L=L)
                     if const_expr((nt_seam & 8) and not nt_c1):
                         rocdl.sched_barrier(0)
                         _decode_next_issue()
                         rocdl.sched_barrier(0)
-                    _hp_fence(tail0, slots[1], head)
+                    _hp_fence(tail0, slots[1], head, L)
                     n_loop1 = n_loop - fx.Int32(1)
                     n_rot1 = n_loop1 // fx.Int32(2)
                     for it in range(n_rot1):
@@ -4451,13 +5079,13 @@ def _launch_grouped_gemm_bf16_nt(
                             pf_r = it * fx.Int32(2) + fx.Int32(r + 2)
                             if const_expr(hp_opaque):
                                 pf_r = rocdl.readfirstlane(T.i32, fx.Int32(pf_r))
-                            tail_r = _hp_ktile(slots[rr], head, pf_r, r)
-                            _hp_fence(tail_r, slots[r], head)
+                            tail_r = _hp_ktile(slots[rr], head, pf_r, r, L=L)
+                            _hp_fence(tail_r, slots[r], head, L)
                     # At most one steady k-tile is left, at an odd index: slot 1.
                     n_done1 = n_rot1 * fx.Int32(2)
                     for kr in range(n_loop1 - n_done1):
-                        tail_k = _hp_ktile(slots[1], head, n_done1 + kr + fx.Int32(2), 0)
-                        _hp_fence(tail_k, slots[0], head)
+                        tail_k = _hp_ktile(slots[1], head, n_done1 + kr + fx.Int32(2), 0, L=L)
+                        _hp_fence(tail_k, slots[0], head, L)
                 n_rot = n_loop // fx.Int32(num_buffers)
                 if const_expr(nt_ovl):
                     n_rot = n_rot * fx.Int32(0)
@@ -4483,7 +5111,7 @@ def _launch_grouped_gemm_bf16_nt(
                     if kt_even:
                         _issue_next(*(nxt_hold[0] if const_expr(nt_seam & 4) else nxt_dec))
                     rocdl.sched_barrier(0)
-                tail_d = _hp_ktile(_hp_addrs(n_steady % fx.Int32(num_buffers), pin=False), head)
+                tail_d = _hp_ktile(_hp_addrs(n_steady % fx.Int32(num_buffers), pin=False, L=L), head, L=L)
                 _mma_ks(tail_d)
 
             def _tile_tail():
@@ -4514,6 +5142,48 @@ def _launch_grouped_gemm_bf16_nt(
                     kt_par = (n_steady + fx.Int32(num_buffers - 1)) % fx.Int32(2)
                     kt_even = kt_par == fx.Int32(0)
                     kt_odd = kt_par != fx.Int32(0)
+
+                def _epi_front(L):
+                    # nt_half: the epilogue up to and including the C staging, for the wave grid L (None = full
+                    # height).
+                    m_rep = wmma_m_rep if const_expr(L is None) else L[0]
+                    wmb_ = wmb if const_expr(L is None) else L[6]
+                    accs_ = [c_frags[idx].load() for idx in range_constexpr(m_rep * wmma_n_rep)]
+                    if const_expr(nt_seam & 1):
+                        if kt_even:
+                            tdm_ops.tensor_wait(TDM_PW)
+                        if kt_odd:
+                            tdm_ops.tensor_wait(0)
+                        gpu.barrier()
+                        if kt_odd:
+                            _issue_next(*(nxt_hold[0] if const_expr(nt_seam & 4) else nxt_dec))
+                    else:
+                        _pipeline_fence(outstanding=0)
+                        _issue_next(*(nxt_dec if const_expr(ntp_flags & 1) else _decode_next()))
+                    el16 = _opaque(lane16) if const_expr(hp_epi) else lane16
+                    ekg = _opaque(kgrp) if const_expr(hp_epi) else kgrp
+                    for wmg in range_constexpr(m_rep):
+                        row_rel = wmb_ + wmg * WMMA_M + el16
+                        if const_expr(nt_c1):
+                            c1_off = (wmb_ + fx.Int32(wmg * WMMA_M)) // fx.Int32(C1_RB) * fx.Int32(C1_SLACK)
+                        for wn in range_constexpr(wmma_n_rep):
+                            col_rel = wnb + wn * WMMA_N + ekg * 8
+                            h = accs_[wmg * wmma_n_rep + wn].to(elem_cls)
+                            if const_expr(nt_c1):
+                                fx.ptr_store(
+                                    h.bitcast(fx.Int8),
+                                    base_ptr + ((row_rel * C_ROW_E + col_rel) * EB + c1_off + PITCH),
+                                )
+                            elif const_expr(C_OFF):
+                                fx.ptr_store(
+                                    h.bitcast(fx.Int8),
+                                    base_ptr + ((row_rel * C_ROW_E + col_rel) * EB + C_OFF),
+                                )
+                            else:
+                                fx.ptr_store(
+                                    h.bitcast(fx.Int8), base_ptr + (row_rel * C_ROW_E + col_rel) * EB
+                                )
+
                 if const_expr(head_pipe and nt_ovl):
                     # In flight: k-tile 0, then (past the first tile) this wave's EPI_OPS store ops of the previous
                     # tile. The first tile issued its k-tile 0 just above, with nothing behind it.
@@ -4527,7 +5197,18 @@ def _launch_grouped_gemm_bf16_nt(
                         _workgroup_barrier()
                     else:
                         _pipeline_fence(outstanding=EPI_OPS)
-                    _hp_kloop(n_loop, n_steady, kt_even)
+                    if const_expr(nt_half):
+                        # Workgroup-uniform (m_rows comes back readfirstlane'd); dead tiles keep the full grid.
+                        hv = (m_rows <= fx.Int32(tile_m // 2)).select(fx.Int32(1), fx.Int32(0))
+                        hv = (m_rows > fx.Int32(0)).select(hv, fx.Int32(0))
+                        if hv > fx.Int32(0):
+                            _hp_kloop(n_loop, n_steady, kt_even, HL)
+                            _epi_front(HL)
+                        else:
+                            _hp_kloop(n_loop, n_steady, kt_even)
+                            _epi_front(None)
+                    else:
+                        _hp_kloop(n_loop, n_steady, kt_even)
                 elif const_expr(head_pipe):
                     _pipeline_fence(outstanding=TDM_PW * (num_buffers - 2))
                     _hp_kloop(n_loop, n_steady)
@@ -4572,30 +5253,33 @@ def _launch_grouped_gemm_bf16_nt(
                         _pipeline_fence(outstanding=TDM_PW * (num_buffers - 2 - j))
                         compute_ktile(buf, None, ks_lo=KS_SKIP if const_expr(j == num_buffers - 2) else 0)
 
-                # epilogue: accumulators -> LDS -> TDM store, clamped twice
-                accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]
-                if const_expr(nt_seam & 1):
-                    # The next tile's k-tile 0 (one TDM op per issuing wave) is the only load that may be in flight.
-                    if kt_even:
-                        tdm_ops.tensor_wait(TDM_PW)
-                    if kt_odd:
-                        tdm_ops.tensor_wait(0)
-                    gpu.barrier()
-                    if kt_odd:
-                        _issue_next(*(nxt_hold[0] if const_expr(nt_seam & 4) else nxt_dec))
-                elif const_expr(epi_fence >= 2):
-                    _pipeline_fence(outstanding=0)
-                elif const_expr(epi_fence == 1):
-                    _workgroup_barrier()
-                if const_expr(persist and not (nt_seam & 1)):
-                    # Every wave is past its last LDS read and every load has landed, so buffer 0
-                    # is free.
-                    _issue_next(*(nxt_dec if const_expr(ntp_flags & 1) else _decode_next()))
+                # epilogue: accumulators -> LDS -> TDM store, clamped twice (under nt_half `_epi_front` has
+                # staged C on the wave grid the tile ran)
+                if const_expr(not nt_half):
+                    accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]
+                    if const_expr(nt_seam & 1):
+                        # The next tile's k-tile 0 (one TDM op per issuing wave) is the only load that may be in
+                        # flight.
+                        if kt_even:
+                            tdm_ops.tensor_wait(TDM_PW)
+                        if kt_odd:
+                            tdm_ops.tensor_wait(0)
+                        gpu.barrier()
+                        if kt_odd:
+                            _issue_next(*(nxt_hold[0] if const_expr(nt_seam & 4) else nxt_dec))
+                    elif const_expr(epi_fence >= 2):
+                        _pipeline_fence(outstanding=0)
+                    elif const_expr(epi_fence == 1):
+                        _workgroup_barrier()
+                    if const_expr(persist and not (nt_seam & 1)):
+                        # Every wave is past its last LDS read and every load has landed, so buffer 0
+                        # is free.
+                        _issue_next(*(nxt_dec if const_expr(ntp_flags & 1) else _decode_next()))
 
-                # hp_epi: per-tile opaque lane indices, so the staging addresses cannot be hoisted
-                # out of the persistent loop and held live across the k-loop.
-                e_lane16 = _opaque(lane16) if const_expr(hp_epi) else lane16
-                e_kgrp = _opaque(kgrp) if const_expr(hp_epi) else kgrp
+                    # hp_epi: per-tile opaque lane indices, so the staging addresses cannot be hoisted
+                    # out of the persistent loop and held live across the k-loop.
+                    e_lane16 = _opaque(lane16) if const_expr(hp_epi) else lane16
+                    e_kgrp = _opaque(kgrp) if const_expr(hp_epi) else kgrp
 
                 def _epi_stage(wm_lo, wm_hi):
                     for wm in range_constexpr(wm_hi - wm_lo):
@@ -4673,7 +5357,13 @@ def _launch_grouped_gemm_bf16_nt(
                             src = fx.recast_iter(elem_cls, fx.add_offset(base_ptr, PITCH + r * C1_REG))
                             fx.copy(atom, _lv(src, (C1_RB, C_ROW_E), (C_ROW_E, 1)), gts)
 
-                if const_expr(epi_chunk > 1):
+                if const_expr(nt_half):
+                    _workgroup_barrier()
+                    if const_expr(nt_c1):
+                        _epi_c1()
+                    else:
+                        _epi_store(0, tile_m)
+                elif const_expr(epi_chunk > 1):
                     EPI_REP = wmma_m_rep // epi_chunk
                     EPI_ROWS = EPI_REP * WMMA_M
                     for ch in range_constexpr(epi_chunk):
@@ -4710,6 +5400,13 @@ def _launch_grouped_gemm_bf16_nt(
             if const_expr(tt_dec):
                 d0 = _decode_m_tile_tt_finish(
                     _decode_m_tile_tt_issue(_i32_table(arg_mtiles), bm0, N_GROUPS, M_TILES)
+                )
+            elif const_expr(MV):
+                d0 = _decode_m_tile_span_mvec_finish(
+                    _decode_m_tile_span_mvec_issue(_i32_table(arg_mtiles), bm0, N_GROUPS, lane),
+                    N_GROUPS,
+                    tile_m,
+                    lane,
                 )
             else:
                 d0 = _decode_m_tile_span_vec_finish(
@@ -4814,6 +5511,48 @@ _NT_COMPILED: dict = {}
 
 def _nt_launch(args: tuple):
     return _cached_launch(_launch_grouped_gemm_bf16_nt, _NT_COMPILED, 10, args)
+
+
+def _nt_tail(
+    mc_m,
+    mc_n,
+    mc_early,
+    mc_tile_sync,
+    head_pipe,
+    hp_opaque,
+    hp_epi,
+    vec_dec,
+    nt_ovl,
+    tt_dec,
+    nt_seam,
+    nt_deal,
+    nt_c1,
+    mv_dec=0,
+    nt_half=0,
+):
+    """The NT launcher's trailing Constexprs, each group passed only when it or a later one is set, so that every
+    setting that leaves the later knobs at 0 keeps the argument tuple -- the compile key -- it had without them."""
+    later = nt_c1 or mv_dec or nt_half
+    return (
+        (
+            (mc_m, mc_n, mc_early, mc_tile_sync)
+            if (mc_m * mc_n > 1 or head_pipe or vec_dec or nt_ovl or tt_dec or nt_seam or nt_deal or later)
+            else ()
+        )
+        + (
+            (head_pipe, hp_opaque, hp_epi)
+            if (head_pipe or vec_dec or nt_ovl or tt_dec or nt_seam or nt_deal or later)
+            else ()
+        )
+        + ((vec_dec,) if (vec_dec or nt_ovl or tt_dec or nt_seam or nt_deal or later) else ())
+        + ((nt_ovl,) if (nt_ovl or tt_dec or nt_seam or nt_deal or later) else ())
+        + ((tt_dec,) if (tt_dec or nt_seam or nt_deal or later) else ())
+        + ((nt_seam,) if (nt_seam or nt_deal or later) else ())
+        + ((nt_deal,) if (nt_deal or later) else ())
+        + ((nt_c1,) if later else ())
+        + ((mv_dec,) if (mv_dec or nt_half) else ())
+        + ((nt_half,) if nt_half else ())
+    )
 
 
 # Tile-shape selection
@@ -5057,10 +5796,102 @@ _TILE_ORDER_NN = {(7168, 4096, 2048): (8, 8, 32), (2048, 7168, 2048): (8, 8, 32)
 _FWD_TDM_DEAL_KEYS = frozenset({(4096, 7168)})
 
 
+# ---------------------------------------------------------------------------------------------
+# DeepSeek-V3 (G = 32) routed-expert GEMM: serve avg_m 1024 and 4096 as well as the original 2048.
+# ---------------------------------------------------------------------------------------------
+# fc1 = gate+up (N, K) = (4096, 7168); fc2 = down (7168, 2048); dgrad is NN on (7168, 4096) /
+# (2048, 7168); wgrad is variable-K over (OUT_M, OUT_N) = (4096, 7168) / (7168, 2048).  The
+# avg_m = 2048 sets above reach 85-92 % WMMA busy per operator on gfx1250.  Every knob in them --
+# the persistent-cluster stack, the tile, the k-loop schedule, the TDM dealing and the cluster
+# geometry -- is a function
+# of the TILE and the per-call (N, mc) geometry, never of avg_m: at G = 32 the per-expert row
+# count only sets how many whole 256-row tiles the persistent grid walks, and every gate the stack
+# must pass (`_head_pipe_ok`, `_nt_stack_cluster_ok`, `_vk_stack_cluster_ok`) is computed from the
+# tile and mc alone, so it gives the same answer at every avg_m here.  The one exception is the
+# super-block size GROUP_M in `_TILE_ORDER_NT/NN`: one super-block is one expert =
+# rows-per-expert / 256 m-tiles, i.e. 4 at 1024 and 16 at 4096 (8 at 2048, unchanged).  So each
+# avg_m = 2048 DeepSeek-V3 key is mirrored value-for-value at 1024 and 4096, GROUP_M alone
+# following avg_m.  The mirror ADDS keys only (2048 is left byte-for-byte unchanged) and is guarded
+# to the DeepSeek-V3 (N, K) pairs, so MiniMax / Kimi / Muse and every other shape are untouched;
+# the output stays bit-identical to the default path.
+_DSV3_NK = frozenset({(4096, 7168), (7168, 2048), (7168, 4096), (2048, 7168)})
+_DSV3_MORE_AVG_M = (1024, 4096)
+# The tuned tiers a DeepSeek-V3 launch may key its config/knobs on; a nearby avg_m snaps to the
+# closest of these (see `_dsv3_key_avg_m`). 2048 is the original tuned point, 1024 and 4096 the mirror.
+_DSV3_TUNED_AVG_M = (1024, 2048, 4096)
+
+
+def _dsv3_is_seed(n: int, k: int, m: int) -> bool:
+    """Whether ``(n, k, m)`` is a DeepSeek-V3 avg_m = 2048 key to mirror onto 1024 and 4096."""
+    return m == 2048 and (n, k) in _DSV3_NK
+
+
+def _dsv3_mirror_set(keys: frozenset) -> frozenset:
+    return keys | frozenset(
+        (n, k, am) for (n, k, m) in keys if _dsv3_is_seed(n, k, m) for am in _DSV3_MORE_AVG_M
+    )
+
+
+def _dsv3_mirror_map(table: dict) -> None:
+    for (n, k, m), v in list(table.items()):
+        if _dsv3_is_seed(n, k, m):
+            for am in _DSV3_MORE_AVG_M:
+                table.setdefault((n, k, am), v)
+
+
+def _dsv3_key_avg_m(a: int, b: int, avg_m: int) -> int:
+    """The avg_m a DeepSeek-V3 (N, K) / (OUT_M, OUT_N) launch keys its config and knob lookups on:
+    ``avg_m`` snapped to the nearest tuned tier (1024 / 2048 / 4096), so a row count between or near the
+    tuned points borrows that point's set instead of the untuned default. Returns ``avg_m`` unchanged off
+    the DeepSeek-V3 pairs, on an exact tier, or out of reach (< ~256 or > ~16384 rows). Shares the
+    `_nearest_avg_m` helper (log-ratio distance, tie -> smaller, reach `_AVG_M_REACH` = 4) with
+    `_kwargs_key`, so one rule serves both. Only the config / knob SELECTION reads this; the grid, the
+    m-tile map and the reduction length stay on the real row count, so every address, extent and
+    accumulation order is exactly what the real avg_m would give -- the nearest tier only changes which
+    measured schedule is borrowed."""
+    if (a, b) not in _DSV3_NK:
+        return avg_m
+    near = _nearest_avg_m(avg_m, _DSV3_TUNED_AVG_M)
+    return near if near is not None else avg_m
+
+
+_VK_DEEP_RING_KEYS = _dsv3_mirror_set(_VK_DEEP_RING_KEYS)
+_TDM_NN_KEYS = _dsv3_mirror_set(_TDM_NN_KEYS)
+_TDM_ASSIGN_NN_KEYS = _dsv3_mirror_set(_TDM_ASSIGN_NN_KEYS)
+for _kind in _ISSUE_FIRST_KEYS:
+    _ISSUE_FIRST_KEYS[_kind] = _dsv3_mirror_set(_ISSUE_FIRST_KEYS[_kind])
+for _kind in _WMMA_B2B_KEYS:
+    _WMMA_B2B_KEYS[_kind] = _dsv3_mirror_set(_WMMA_B2B_KEYS[_kind])
+for _kind in _EPI_CHUNK_KEYS:
+    _dsv3_mirror_map(_EPI_CHUNK_KEYS[_kind])
+for _kind in _STACK_EPI_CHUNK:
+    _dsv3_mirror_map(_STACK_EPI_CHUNK[_kind])
+for _kind in _LDS_COSCHED_KEYS:
+    _dsv3_mirror_map(_LDS_COSCHED_KEYS[_kind])
+for _kind in _STACK_LDS_COSCHED:
+    _dsv3_mirror_map(_STACK_LDS_COSCHED[_kind])
+for _kind in _STACK_KEYS:
+    for (_n, _k, _m), _set in list(_STACK_KEYS[_kind].items()):
+        if _dsv3_is_seed(_n, _k, _m):
+            for _am in _DSV3_MORE_AVG_M:
+                _STACK_KEYS[_kind].setdefault((_n, _k, _am), dict(_set))
+# GROUP_M is the super-block (consecutive m-tiles sharing an XCD band) and is tuned together with
+# xcd_band = 32 at GROUP_M = 8. At and above avg_m 2048 one super-block is one expert (avg_m // 256
+# m-tiles): 8 at 2048, 16 at 4096. Below 2048, keeping GROUP_M = 8 rather than the one-expert
+# avg_m // 256 = 4 preserves that band pairing and measured ~+0.6 pp (fwd_fc2 / dgrad_fc1) to
+# +3.1 pp (dgrad_fc2) WMMA busy at avg_m 1024 (ATT, 2 SIMD). So GROUP_M = max(avg_m, 2048) // 256.
+for _order in (_TILE_ORDER_NT, _TILE_ORDER_NN):
+    for (_n, _k, _m), (_gm, _xcd, _band) in list(_order.items()):
+        if _dsv3_is_seed(_n, _k, _m):
+            for _am in _DSV3_MORE_AVG_M:
+                _order.setdefault((_n, _k, _am), (max(_am, 2048) // 256, _xcd, _band))
+
+
 def _pick_config_shape(N: int, K: int, avg_m: int, n_groups: int = 0, b_lds_transpose: int = 0):
     # Exact key only. 448 divides this N, so both dispatch rounds are full and the ragged-N
     # read-back path is never taken. On an N it does not divide, the NT read path would address
-    # past the allocation, and on NN `pad_interval = tile_n * 2` would be unencodable.
+    # past the allocation, and on NN `pad_interval = tile_n * 2` would be unencodable. Served from
+    # nearby, the 128-row tiles here and in `_pick_config_nn` measured -13% to -20% at 160 rows.
     if not b_lds_transpose:
         if (N, K, avg_m) == (7168, 2048, 128):
             return (128, 448, 64, 2, 2, 3)
@@ -5081,7 +5912,7 @@ def _pick_config_shape(N: int, K: int, avg_m: int, n_groups: int = 0, b_lds_tran
         # clamped by B's dim-0 extent on the load and C's dim-1 extent on the store. NT ONLY --
         # the transposed B stage of NN needs a power-of-two `pad_interval` (`tile_n * 2`), which
         # 320 is not.
-        if not b_lds_transpose and avg_m == 2048 and (N, K) in _FWD_WIDE_N_KEYS:
+        if not b_lds_transpose and avg_m in (1024, 2048, 4096) and (N, K) in _FWD_WIDE_N_KEYS:
             return (256, 320, 128, 2, 2, 2)
         return (256, 256, 128, 2, 2, 2)
     if avg_m >= 1536 and N % 192 == 0:
@@ -5198,6 +6029,10 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
     nt_deal: int = 0,
     # C staging in the k-tile 1 job regions; see the launcher's `nt_c1`. 0 = off.
     nt_c1: int = 0,
+    # Multi-slot ballot m-tile decode for any expert count; see the launcher's `mv_dec`. 0 = off.
+    mv_dec: int = 0,
+    # Half-height wave grid on tiles of at most tile_m / 2 rows; see the launcher's `nt_half`. 0 = off.
+    nt_half: int = 0,
 ) -> torch.Tensor:
     """Grouped NT forward: ``out[rows] = a[rows] @ b[g].T`` for the expert owning each run."""
     assert a.dim() == 2 and b.dim() == 3, f"a must be 2-D and b 3-D, got {a.dim()}/{b.dim()}"
@@ -5212,12 +6047,20 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
     _require_gfx1250(a.device)
     _reject_cap_cu(cap_cu)
 
-    avg_m = max(1, TOTAL_M // max(G, 1))
+    # Nearest tuned tier for DeepSeek-V3 (config/knob selection only; the grid and m-tile map below
+    # use the real TOTAL_M, so the result is unchanged). avg_m is unchanged for every other shape.
+    avg_m = _dsv3_key_avg_m(N, K, max(1, TOTAL_M // max(G, 1)))
     cfg = _pick_config(N, K, avg_m, G, allow_ragged_k=allow_ragged_k != 0, a_ld=a_ld, b_ld=b_ld)
     _keyed = not (BLOCK_M or BLOCK_N)
     if (GROUP_M, num_xcd, xcd_band) == (16, 1, 32):
         GROUP_M, num_xcd, xcd_band = _TILE_ORDER_NT.get((N, K, avg_m), (GROUP_M, num_xcd, xcd_band))
-    if _keyed and tdm_balance == 0 and tdm_assign == 0 and (N, K) in _FWD_TDM_DEAL_KEYS and avg_m == 2048:
+    if (
+        _keyed
+        and tdm_balance == 0
+        and tdm_assign == 0
+        and (N, K) in _FWD_TDM_DEAL_KEYS
+        and avg_m in (1024, 2048, 4096)
+    ):
         tdm_balance, tdm_assign = 1, 1
     if issue_first < 0:
         issue_first = _pick_issue_first("nt", N, K, avg_m) if _keyed else 0
@@ -5338,18 +6181,16 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
     m_upper += -m_upper % mc_m
     if wave_grid < 0:
         wave_grid = 0
-    if m_tiles is not None:
-        check_prebuilt(m_tiles, group_offs, tile_m, G, G + 1 if inkernel_scan else 2 * G + 1, "m_tiles")
-    else:
-        m_tiles = (
-            build_m_tile_map_offs_only(group_offs, tile_m)
-            if inkernel_scan
-            else build_m_tile_map(group_offs, tile_m)
-        )
     if inkernel_scan:
         tt_dec = 0
-    if tt_dec:
-        m_tiles = _m_tile_tt_for(m_tiles, group_offs, tile_m, m_upper)
+    if m_tiles is not None:
+        check_prebuilt(m_tiles, group_offs, tile_m, G, G + 1 if inkernel_scan else 2 * G + 1, "m_tiles")
+        if tt_dec:
+            m_tiles = _m_tile_tt_for(m_tiles, group_offs, tile_m, m_upper)
+    elif inkernel_scan:
+        m_tiles = build_m_tile_map_offs_only(group_offs, tile_m)
+    else:
+        m_tiles = _m_tile_tables(group_offs, tile_m, m_upper if tt_dec else 0)
 
     # Positional, in `_launch_grouped_gemm_bf16_nt` order; a trailing comment names the parameter
     # wherever the expression does not.
@@ -5408,22 +6249,23 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
             persist,
             ntp_flags,
         )
-        + (
-            (mc_m, mc_n, mc_early, mc_tile_sync)
-            if (mc_m * mc_n > 1 or head_pipe or vec_dec or nt_ovl or tt_dec or nt_seam or nt_deal or nt_c1)
-            else ()
+        + _nt_tail(
+            mc_m,
+            mc_n,
+            mc_early,
+            mc_tile_sync,
+            head_pipe,
+            hp_opaque,
+            hp_epi,
+            vec_dec,
+            nt_ovl,
+            tt_dec,
+            nt_seam,
+            nt_deal,
+            nt_c1,
+            mv_dec,
+            nt_half,
         )
-        + (
-            (head_pipe, hp_opaque, hp_epi)
-            if (head_pipe or vec_dec or nt_ovl or tt_dec or nt_seam or nt_deal or nt_c1)
-            else ()
-        )
-        + ((vec_dec,) if (vec_dec or nt_ovl or tt_dec or nt_seam or nt_deal or nt_c1) else ())
-        + ((nt_ovl,) if (nt_ovl or tt_dec or nt_seam or nt_deal or nt_c1) else ())
-        + ((tt_dec,) if (tt_dec or nt_seam or nt_deal or nt_c1) else ())
-        + ((nt_seam,) if (nt_seam or nt_deal or nt_c1) else ())
-        + ((nt_deal,) if (nt_deal or nt_c1) else ())
-        + ((nt_c1,) if nt_c1 else ())
     )
     return out[:, :N] if out_ldc else out
 
@@ -5448,6 +6290,7 @@ _NN_FALLBACK_WARNED: set = set()
 @functools.lru_cache(maxsize=64)
 def _pick_config_nn(N: int, K: int, avg_m: int, n_groups: int = 0, allow_ragged_k: bool = True):
     if allow_ragged_k:
+        # Exact keys only, like the 128-row NT tile in `_pick_config_shape`.
         if (N, K, avg_m) == (7168, 4096, 128):
             return _clamp_num_buffers((128, 512, 64, 2, 2, 3), K)
         if (N, K, avg_m) == (2048, 7168, 128):
@@ -5557,6 +6400,8 @@ def _nn_native_launch(
     nt_seam=0,
     nt_deal=0,
     nt_c1=0,
+    mv_dec=0,
+    nt_half=0,
 ):
     tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers = cfg
     if wave_grid < 0:
@@ -5576,18 +6421,18 @@ def _nn_native_launch(
         vec_dec = 0
     m_upper = m_tile_upper_bound(TOTAL_M, tile_m, G)
     m_upper += -m_upper % mc_m
+    if inkernel_scan:
+        tt_dec = 0
     if m_tiles is None:
         m_tiles = (
             build_m_tile_map_offs_only(group_offs, tile_m)
             if inkernel_scan
-            else build_m_tile_map(group_offs, tile_m)
+            else _m_tile_tables(group_offs, tile_m, m_upper if tt_dec else 0)
         )
     else:
         check_prebuilt(m_tiles, group_offs, tile_m, G, G + 1 if inkernel_scan else 2 * G + 1, "m_tiles")
-    if inkernel_scan:
-        tt_dec = 0
-    if tt_dec:
-        m_tiles = _m_tile_tt_for(m_tiles, group_offs, tile_m, m_upper)
+        if tt_dec:
+            m_tiles = _m_tile_tt_for(m_tiles, group_offs, tile_m, m_upper)
     # Positional, in `_launch_grouped_gemm_bf16_nt` order; a trailing comment names the parameter
     # wherever the expression does not. The native NN path pins the knobs it does not support.
     _nt_launch(
@@ -5645,22 +6490,23 @@ def _nn_native_launch(
             persist,
             ntp_flags,
         )
-        + (
-            (mc_m, mc_n, mc_early, mc_tile_sync)
-            if (mc_m * mc_n > 1 or head_pipe or vec_dec or nt_ovl or tt_dec or nt_seam or nt_deal or nt_c1)
-            else ()
+        + _nt_tail(
+            mc_m,
+            mc_n,
+            mc_early,
+            mc_tile_sync,
+            head_pipe,
+            hp_opaque,
+            hp_epi,
+            vec_dec,
+            nt_ovl,
+            tt_dec,
+            nt_seam,
+            nt_deal,
+            nt_c1,
+            mv_dec,
+            nt_half,
         )
-        + (
-            (head_pipe, hp_opaque, hp_epi)
-            if (head_pipe or vec_dec or nt_ovl or tt_dec or nt_seam or nt_deal or nt_c1)
-            else ()
-        )
-        + ((vec_dec,) if (vec_dec or nt_ovl or tt_dec or nt_seam or nt_deal or nt_c1) else ())
-        + ((nt_ovl,) if (nt_ovl or tt_dec or nt_seam or nt_deal or nt_c1) else ())
-        + ((tt_dec,) if (tt_dec or nt_seam or nt_deal or nt_c1) else ())
-        + ((nt_seam,) if (nt_seam or nt_deal or nt_c1) else ())
-        + ((nt_deal,) if (nt_deal or nt_c1) else ())
-        + ((nt_c1,) if nt_c1 else ())
     )
     return out
 
@@ -5735,6 +6581,10 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
     nt_deal: int = 0,
     # Native NN path only: C staging in the k-tile 1 job regions; see the launcher's `nt_c1`. 0 = off.
     nt_c1: int = 0,
+    # Native NN path only: multi-slot ballot m-tile decode; see the launcher's `mv_dec`. 0 = off.
+    mv_dec: int = 0,
+    # Native NN path only: half-height wave grid on short tiles; see the launcher's `nt_half`. 0 = off.
+    nt_half: int = 0,
     **kw,
 ) -> torch.Tensor:
     """Grouped NN: ``out[rows] = a[rows] @ b[g]`` for the expert g owning each row run."""
@@ -5750,7 +6600,8 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
         _require_gfx1250(a.device)
         _reject_cap_cu(cap_cu)
         TOTAL_M = a.shape[0]
-        avg_m = max(1, TOTAL_M // max(G, 1))
+        # Nearest tuned tier for DeepSeek-V3 (config/knob selection only; the grid uses the real TOTAL_M).
+        avg_m = _dsv3_key_avg_m(N, Kb, max(1, TOTAL_M // max(G, 1)))
         cfg = _pick_config_nn(N, Kb, avg_m, G, allow_ragged_k=allow_ragged_k != 0)
         cfg = (
             BLOCK_M or cfg[0],
@@ -5882,6 +6733,8 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
                 nt_seam=nt_seam,
                 nt_deal=nt_deal,
                 nt_c1=nt_c1,
+                mv_dec=mv_dec,
+                nt_half=nt_half,
             )
             return out[:, :N] if out_ldc else out
         if out_ldc:
@@ -5981,6 +6834,11 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
 #
 # MiniMax-M3 MoE: hidden 6144, gated expert FFN 3072 (fc1 N = 6144), 128 experts, top-4. At EP4 and
 # sequence 4096 each GPU holds G = 32 experts and receives M = 16384 rows, avg_m = 512.
+# MiniMax-M3.1-Flash has the same expert shapes with top-16 routing: at EP4 (G = 32) and sequence 4096,
+# micro-batch 1 / 2 / 4 gives avg_m = 512 / 1024 / 2048. Its 512 sets are the MiniMax-M3 ones. At 1024 and
+# 2048 rows the forward and dgrad sets widen the multicast cluster to 4 rows (mc_m 4, +0.75% to +1.9% on the
+# op over the 512 set), the forward at 2048 also takes GROUP_M 8, and the wgrad sets stay as at 512. Against
+# the untuned path: +14% to +18% on forward and dgrad, +28% to +39% on wgrad.
 # Muse Spark key sets, shared by several (N, K, avg_m) rows below.
 _MUSE_NT = {
     "GROUP_M": 4,
@@ -6027,6 +6885,143 @@ _MUSE_NN = {
 _MUSE_COSCHED = {"lds_cosched": 3, "issue_first": 1}
 _MUSE_NN_MC44 = dict(_MUSE_NN, mc_m=4, mc_n=4)
 
+# Kimi K3.1 Pro MoE: the routed experts run in the latent dim 3584 (hidden 7168 / 2), gated expert FFN 3072,
+# so fc1 is (N, K) = (6144, 3584) and fc2 (3584, 3072); 896 experts, top-16. At EP4 each GPU holds G = 224
+# experts and receives 65536 rows per sequence of the micro-batch: avg_m = 292 / 585 / 1170 at MBS 1 / 2 / 4
+# (measured at 293 / 585 / 1170 with M = 224 x avg_m, even routing; at EP8, G = 112, MBS 1 / 2 land on the
+# 585 / 1170 keys). One fwd / dgrad set per operator at 585 and 1170, with the half-height grid at 585 only:
+# an expert's last m-tile holds 73 rows there and 146 at 1170. At 293 the 160-row tile puts an expert in two
+# m-tiles of 160 + 133 rows instead of 256 + 37, with the multi-slot decode (tt_dec is not built for a tile
+# with tile_m != tile_n). wgrad is the MiniMax-M3 seam plus vk_seam bits 20 and 21, and bits 22-23 with no
+# stagger at 293. Gain over the untuned path on the op (10 s, G = 224): fwd fc1 / fc2, dgrad fc1 / fc2, wgrad
+# fc1 / fc2 +43.6 / +29.8 / +28.0 / +28.9 / +55.1 / +56.2% at 293, +20.9 / +17.8 / +20.0 / +21.5 / +37.9 /
+# +39.3% at 585, +18.1 / +16.6 / +17.7 / +17.6 / +40.9 / +41.9% at 1170.
+_KIMI_NT_FC1 = {
+    "GROUP_M": 4,
+    "head_pipe": 32,
+    "hp_epi": 0,
+    "issue_first": 1,
+    "lds_cosched": 3,
+    "mc_m": 2,
+    "mc_n": 4,
+    "mc_tile_sync": 1,
+    "nt_c1": 4,
+    "nt_deal": 1,
+    "nt_ovl": 1,
+    "nt_seam": 13,
+    "ntp_flags": 3,
+    "num_xcd": 8,
+    "persist": 256,
+    "tdm_assign": 1,
+    "tdm_balance": 1,
+    "tt_dec": 1,
+    "xcd_band": 32,
+}
+_KIMI_NT_FC2 = {
+    "GROUP_M": 4,
+    "epi_chunk": 1,
+    "head_pipe": 32,
+    "issue_first": 1,
+    "lds_cosched": 3,
+    "mc_m": 2,
+    "mc_n": 2,
+    "nt_c1": 4,
+    "nt_deal": 1,
+    "nt_ovl": 1,
+    "nt_seam": 13,
+    "ntp_flags": 3,
+    "num_xcd": 8,
+    "persist": 256,
+    "tdm_balance": 1,
+    "tt_dec": 1,
+    "xcd_band": 32,
+}
+_KIMI_NN_FC1 = {
+    "GROUP_M": 8,
+    "head_pipe": 32,
+    "issue_first": 1,
+    "lds_cosched": 3,
+    "mc_m": 2,
+    "mc_n": 2,
+    "mc_tile_sync": 1,
+    "nt_c1": 3,
+    "nt_deal": 1,
+    "nt_ovl": 1,
+    "nt_seam": 13,
+    "ntp_flags": 3,
+    "num_xcd": 8,
+    "persist": 256,
+    "tdm_assign": 1,
+    "tdm_nn": 1,
+    "tt_dec": 1,
+    "xcd_band": 32,
+}
+_KIMI_NN_FC2 = {
+    "GROUP_M": 8,
+    "head_pipe": 32,
+    "issue_first": 1,
+    "lds_cosched": 3,
+    "mc_m": 2,
+    "mc_n": 4,
+    "mc_tile_sync": 1,
+    "nt_c1": 2,
+    "nt_deal": 1,
+    "nt_ovl": 1,
+    "nt_seam": 13,
+    "ntp_flags": 3,
+    "num_xcd": 8,
+    "persist": 256,
+    "tdm_nn": 1,
+    "tt_dec": 1,
+    "wmma_b2b": 1,
+    "xcd_band": 32,
+}
+_KIMI_VK_FC1 = {
+    "BLOCK_K": 64,
+    "epi_chunk": 4,
+    "head_pipe": 8,
+    "lds_cosched": 2,
+    "mc_early": 0,
+    "mc_m": 4,
+    "mc_n": 2,
+    "mc_tile_sync": 1,
+    "num_buffers": 4,
+    "num_xcd": 8,
+    "persist": 256,
+    "split_bar": 1,
+    "tdm_deal": 3,
+    "vk_ovl": 7,
+    "vk_seam": 3684511,
+    "vk_stagger": 127,
+    "wmma_b2b": 1,
+    "xcd_band": 256,
+}
+_KIMI_VK_FC2 = dict(_KIMI_VK_FC1, mc_m=2, mc_n=4, xcd_band=128)
+# vk_seam bits 22-23 at f = 3 (staging-write lag 6) and no stagger.
+_KIMI_VK_293 = {"vk_seam": 16267423, "vk_stagger": 0}
+# Kimi K3.1 Pro's wgrad with accumulate=1 into its bf16 main_grad: the k-loop knobs of its overwrite sets -- the deep
+# ring with the split barrier and co-scheduled fragment reads, head_pipe, the branch-free TDM issue, and the cluster --
+# and the persistent walk with the seam's prefetch (vk_ovl 7), not the rest of their seam. G 224 (EP4), per call,
+# against Triton's fused wgrad (Primus-Turbo's default) and against the tuned overwrite + main_grad.add_ (fusion off):
+# 293 rows fc1 / fc2 2.33 / 1.15 ms (Triton 6.25 / 3.11, overwrite + add 3.52 / 1.76), 585 rows 3.40 / 1.68 ms
+# (8.59 / 4.15, 4.60 / 2.29), 1170 rows with vk_seam 14 5.46 / 2.74 ms (13.24 / 6.29, 6.57 / 3.31).
+_KIMI_VK_ACCUM = {
+    "BLOCK_K": 64,
+    "head_pipe": 8,
+    "lds_cosched": 2,
+    "mc_early": 0,
+    "mc_tile_sync": 1,
+    "num_buffers": 4,
+    "num_xcd": 8,
+    "split_bar": 1,
+    "tdm_deal": 3,
+    "wmma_b2b": 1,
+}
+_KIMI_VK_ACCUM_FC1 = dict(_KIMI_VK_ACCUM, mc_m=4, mc_n=2, persist=256, vk_ovl=7, xcd_band=256)
+_KIMI_VK_ACCUM_FC2 = dict(_KIMI_VK_ACCUM, mc_m=2, mc_n=4, persist=256, vk_ovl=7, xcd_band=128)
+# The persistent walk's members of a `vk_accum` set: dropped where the walk cannot run (`_keyed_kwargs`).
+_VK_ACCUM_WALK = frozenset({"persist", "vk_ovl", "vk_seam", "vk_stagger"})
+
 _KWARGS_KEYS = {
     "nt": {
         # Muse Spark (EP4 / EP8, MBS 1 / 2) fwd fc1 at 512 / 1024 / 2048 rows and fwd fc2 at 512 / 1024: the
@@ -6066,6 +7061,46 @@ _KWARGS_KEYS = {
             "vec_dec": 1,
             "xcd_band": 32,
         },
+        # MiniMax-M3.1 fwd fc2, avg_m = 1024: the 512 set with mc_m 4
+        (6144, 3072, 1024): {
+            "GROUP_M": 4,
+            "epi_chunk": 1,
+            "head_pipe": 32,
+            "issue_first": 1,
+            "lds_cosched": 3,
+            "mc_m": 4,
+            "mc_n": 4,
+            "nt_c1": 4,
+            "nt_deal": 1,
+            "nt_ovl": 1,
+            "nt_seam": 13,
+            "ntp_flags": 3,
+            "num_xcd": 8,
+            "persist": 256,
+            "tdm_balance": 1,
+            "vec_dec": 1,
+            "xcd_band": 32,
+        },
+        # MiniMax-M3.1 fwd fc2, avg_m = 2048: the 512 set with mc_m 4 and GROUP_M 8
+        (6144, 3072, 2048): {
+            "GROUP_M": 8,
+            "epi_chunk": 1,
+            "head_pipe": 32,
+            "issue_first": 1,
+            "lds_cosched": 3,
+            "mc_m": 4,
+            "mc_n": 4,
+            "nt_c1": 4,
+            "nt_deal": 1,
+            "nt_ovl": 1,
+            "nt_seam": 13,
+            "ntp_flags": 3,
+            "num_xcd": 8,
+            "persist": 256,
+            "tdm_balance": 1,
+            "vec_dec": 1,
+            "xcd_band": 32,
+        },
         # MiniMax-M3 fwd fc1, avg_m = 512
         (6144, 6144, 512): {
             "GROUP_M": 4,
@@ -6088,6 +7123,58 @@ _KWARGS_KEYS = {
             "vec_dec": 1,
             "xcd_band": 32,
         },
+        # MiniMax-M3.1 fwd fc1, avg_m = 1024: the 512 set with mc_m 4
+        (6144, 6144, 1024): {
+            "GROUP_M": 4,
+            "head_pipe": 32,
+            "hp_epi": 0,
+            "issue_first": 1,
+            "lds_cosched": 3,
+            "mc_m": 4,
+            "mc_n": 4,
+            "mc_tile_sync": 1,
+            "nt_c1": 4,
+            "nt_deal": 1,
+            "nt_ovl": 1,
+            "nt_seam": 13,
+            "ntp_flags": 3,
+            "num_xcd": 8,
+            "persist": 256,
+            "tdm_assign": 1,
+            "tdm_balance": 1,
+            "vec_dec": 1,
+            "xcd_band": 32,
+        },
+        # MiniMax-M3.1 fwd fc1, avg_m = 2048: the 512 set with mc_m 4 and GROUP_M 8
+        (6144, 6144, 2048): {
+            "GROUP_M": 8,
+            "head_pipe": 32,
+            "hp_epi": 0,
+            "issue_first": 1,
+            "lds_cosched": 3,
+            "mc_m": 4,
+            "mc_n": 4,
+            "mc_tile_sync": 1,
+            "nt_c1": 4,
+            "nt_deal": 1,
+            "nt_ovl": 1,
+            "nt_seam": 13,
+            "ntp_flags": 3,
+            "num_xcd": 8,
+            "persist": 256,
+            "tdm_assign": 1,
+            "tdm_balance": 1,
+            "vec_dec": 1,
+            "xcd_band": 32,
+        },
+        # Kimi K3.1 fwd fc1 and fc2 at 585 / 1170 rows per expert. The 293 (160-row-tile) forward sets are
+        # dropped, so _nearest_avg_m serves MBS 1's avg_m 293 (65536 // 224) from the 585 set below (the 1170
+        # set plus nt_half, a 256-row tile): the E2E then measured +11.45% over the Triton grouped GEMM where
+        # the 293 set was -5.93% (runs/kimi_mbs1_b585). The wgrad 293 keys further down are kept.
+        (6144, 3584, 585): dict(_KIMI_NT_FC1, nt_half=1),
+        (6144, 3584, 1170): _KIMI_NT_FC1,
+        (3584, 3072, 585): dict(_KIMI_NT_FC2, nt_half=1),
+        (3584, 3072, 1170): _KIMI_NT_FC2,
     },
     "nn": {
         # Muse Spark: the MiniMax-M3 dgrad fc1 set. dgrad fc1 and fc2 at 1024 / 2048 rows per expert (at 512 it
@@ -6126,6 +7213,47 @@ _KWARGS_KEYS = {
             "wmma_b2b": 1,
             "xcd_band": 32,
         },
+        # MiniMax-M3.1 dgrad fc2, avg_m = 1024 and 2048: the 512 set with mc_m 4
+        (3072, 6144, 1024): {
+            "GROUP_M": 8,
+            "head_pipe": 32,
+            "issue_first": 1,
+            "lds_cosched": 3,
+            "mc_m": 4,
+            "mc_n": 4,
+            "mc_tile_sync": 1,
+            "nt_c1": 2,
+            "nt_deal": 1,
+            "nt_ovl": 1,
+            "nt_seam": 13,
+            "ntp_flags": 3,
+            "num_xcd": 8,
+            "persist": 256,
+            "tdm_nn": 1,
+            "tt_dec": 1,
+            "wmma_b2b": 1,
+            "xcd_band": 32,
+        },
+        (3072, 6144, 2048): {
+            "GROUP_M": 8,
+            "head_pipe": 32,
+            "issue_first": 1,
+            "lds_cosched": 3,
+            "mc_m": 4,
+            "mc_n": 4,
+            "mc_tile_sync": 1,
+            "nt_c1": 2,
+            "nt_deal": 1,
+            "nt_ovl": 1,
+            "nt_seam": 13,
+            "ntp_flags": 3,
+            "num_xcd": 8,
+            "persist": 256,
+            "tdm_nn": 1,
+            "tt_dec": 1,
+            "wmma_b2b": 1,
+            "xcd_band": 32,
+        },
         # MiniMax-M3 dgrad fc1, avg_m = 512
         (6144, 6144, 512): {
             "GROUP_M": 8,
@@ -6147,10 +7275,99 @@ _KWARGS_KEYS = {
             "tt_dec": 1,
             "xcd_band": 32,
         },
+        # MiniMax-M3.1 dgrad fc1, avg_m = 1024 and 2048: the 512 set with mc_m 4
+        (6144, 6144, 1024): {
+            "GROUP_M": 8,
+            "head_pipe": 32,
+            "issue_first": 1,
+            "lds_cosched": 3,
+            "mc_m": 4,
+            "mc_n": 4,
+            "mc_tile_sync": 1,
+            "nt_c1": 3,
+            "nt_deal": 1,
+            "nt_ovl": 1,
+            "nt_seam": 13,
+            "ntp_flags": 3,
+            "num_xcd": 8,
+            "persist": 256,
+            "tdm_assign": 1,
+            "tdm_nn": 1,
+            "tt_dec": 1,
+            "xcd_band": 32,
+        },
+        (6144, 6144, 2048): {
+            "GROUP_M": 8,
+            "head_pipe": 32,
+            "issue_first": 1,
+            "lds_cosched": 3,
+            "mc_m": 4,
+            "mc_n": 4,
+            "mc_tile_sync": 1,
+            "nt_c1": 3,
+            "nt_deal": 1,
+            "nt_ovl": 1,
+            "nt_seam": 13,
+            "ntp_flags": 3,
+            "num_xcd": 8,
+            "persist": 256,
+            "tdm_assign": 1,
+            "tdm_nn": 1,
+            "tt_dec": 1,
+            "xcd_band": 32,
+        },
+        # Kimi K3.1 dgrad fc1 (output 3584, reduction 6144) and fc2 (3072, 3584) at 585 / 1170 rows. The 293
+        # (160-row-tile) dgrad sets are dropped so _nearest_avg_m serves avg_m 293 from the 585 set, as for the
+        # forward above; the wgrad 293 keys are kept.
+        (3584, 6144, 585): dict(_KIMI_NN_FC1, nt_half=1),
+        (3584, 6144, 1170): _KIMI_NN_FC1,
+        (3072, 3584, 585): dict(_KIMI_NN_FC2, nt_half=1),
+        (3072, 3584, 1170): _KIMI_NN_FC2,
     },
     "vk": {
         # MiniMax-M3 wgrad fc2, avg_m = 512
         (6144, 3072, 512): {
+            "BLOCK_K": 64,
+            "epi_chunk": 4,
+            "head_pipe": 8,
+            "lds_cosched": 2,
+            "mc_early": 0,
+            "mc_m": 4,
+            "mc_n": 4,
+            "mc_tile_sync": 1,
+            "num_buffers": 4,
+            "num_xcd": 8,
+            "persist": 256,
+            "split_bar": 1,
+            "tdm_deal": 3,
+            "vk_ovl": 7,
+            "vk_seam": 538783,
+            "vk_stagger": 127,
+            "wmma_b2b": 1,
+            "xcd_band": 128,
+        },
+        # MiniMax-M3.1 wgrad fc2, avg_m = 1024 and 2048: the 512 set
+        (6144, 3072, 1024): {
+            "BLOCK_K": 64,
+            "epi_chunk": 4,
+            "head_pipe": 8,
+            "lds_cosched": 2,
+            "mc_early": 0,
+            "mc_m": 4,
+            "mc_n": 4,
+            "mc_tile_sync": 1,
+            "num_buffers": 4,
+            "num_xcd": 8,
+            "persist": 256,
+            "split_bar": 1,
+            "tdm_deal": 3,
+            "vk_ovl": 7,
+            "vk_seam": 538783,
+            "vk_stagger": 127,
+            "wmma_b2b": 1,
+            "xcd_band": 128,
+        },
+        (6144, 3072, 2048): {
             "BLOCK_K": 64,
             "epi_chunk": 4,
             "head_pipe": 8,
@@ -6191,9 +7408,57 @@ _KWARGS_KEYS = {
             "wmma_b2b": 1,
             "xcd_band": 256,
         },
+        # MiniMax-M3.1 wgrad fc1, avg_m = 1024 and 2048: the 512 set
+        (6144, 6144, 1024): {
+            "BLOCK_K": 64,
+            "epi_chunk": 4,
+            "head_pipe": 8,
+            "lds_cosched": 2,
+            "mc_early": 0,
+            "mc_m": 4,
+            "mc_n": 4,
+            "mc_tile_sync": 1,
+            "num_buffers": 4,
+            "num_xcd": 8,
+            "persist": 256,
+            "split_bar": 1,
+            "tdm_deal": 3,
+            "vk_ovl": 7,
+            "vk_seam": 538783,
+            "vk_stagger": 127,
+            "wmma_b2b": 1,
+            "xcd_band": 256,
+        },
+        (6144, 6144, 2048): {
+            "BLOCK_K": 64,
+            "epi_chunk": 4,
+            "head_pipe": 8,
+            "lds_cosched": 2,
+            "mc_early": 0,
+            "mc_m": 4,
+            "mc_n": 4,
+            "mc_tile_sync": 1,
+            "num_buffers": 4,
+            "num_xcd": 8,
+            "persist": 256,
+            "split_bar": 1,
+            "tdm_deal": 3,
+            "vk_ovl": 7,
+            "vk_seam": 538783,
+            "vk_stagger": 127,
+            "wmma_b2b": 1,
+            "xcd_band": 256,
+        },
+        # Kimi K3.1 wgrad fc1 (OUT 6144 x 3584) and fc2 (OUT 3584 x 3072) at 293 / 585 / 1170 rows per expert
+        (6144, 3584, 293): dict(_KIMI_VK_FC1, **_KIMI_VK_293),
+        (6144, 3584, 585): _KIMI_VK_FC1,
+        (6144, 3584, 1170): _KIMI_VK_FC1,
+        (3584, 3072, 293): dict(_KIMI_VK_FC2, **_KIMI_VK_293),
+        (3584, 3072, 585): _KIMI_VK_FC2,
+        (3584, 3072, 1170): _KIMI_VK_FC2,
     },
-    # The variable-K wgrad with accumulate=1 (fp32 main_grad). It runs the plain non-persistent epilogue,
-    # so only knobs that leave that path are keyed here. Bit-identical.
+    # The variable-K wgrad with accumulate=1 (an fp32 or bf16 main_grad): the k-loop knobs it takes, and for a
+    # 16-bit out the persistent walk, which `_keyed_kwargs` drops where it cannot run. Bit-identical.
     "vk_accum": {
         # Muse Spark wgrad fc1 (OUT 8192 x 4096) and fc2 (OUT 4096 x 4096) at 512 / 1024 / 2048 rows per expert
         # (EP4 / EP8, MBS 1 / 2): the fragment reads co-scheduled with the matrix ops (+4% to +15% on the op).
@@ -6207,70 +7472,129 @@ _KWARGS_KEYS = {
         (4096, 4096, 2048): {"lds_cosched": 2},
         (4096, 4096, 4096): {"lds_cosched": 2},
         (4096, 4096, 8192): {"lds_cosched": 2},
+        # Kimi K3.1 Pro wgrad fc1 (OUT 6144 x 3584) and fc2 (OUT 3584 x 3072), into its bf16 main_grad, at the row
+        # counts its overwrite sets were tuned at.
+        (6144, 3584, 293): _KIMI_VK_ACCUM_FC1,
+        (6144, 3584, 585): _KIMI_VK_ACCUM_FC1,
+        (6144, 3584, 1170): dict(_KIMI_VK_ACCUM_FC1, vk_seam=14),
+        (3584, 3072, 293): _KIMI_VK_ACCUM_FC2,
+        (3584, 3072, 585): _KIMI_VK_ACCUM_FC2,
+        (3584, 3072, 1170): dict(_KIMI_VK_ACCUM_FC2, vk_seam=14),
     },
 }
 _KWARGS_PASSTHROUGH = {
     "nt": frozenset({"out", "out_dtype", "m_tiles"}),
     "nn": frozenset({"out", "out_dtype", "m_tiles"}),
     "vk": frozenset({"out", "out_dtype", "masked_k", "expert_table"}),
-    "vk_accum": frozenset({"out", "out_dtype", "masked_k", "expert_table", "accumulate", "accum_impl"}),
+    "vk_accum": frozenset(
+        {"out", "out_dtype", "masked_k", "expert_table", "accumulate", "accum_impl", "_round_first"}
+    ),
 }
 
 
-# (N, K) pairs whose keys serve every avg_m, not only the keyed one. Under expert parallelism the rows a GPU
-# receives vary from step to step (dropless routing), so avg_m lands near, not on, a keyed value. Such an
-# avg_m takes the keyed avg_m nearest to it on a log scale (512 serves about 362-724 next to a 1024 key), up to
-# a factor _AVG_M_REACH past the smallest and the largest key, so a set is never used far from the row counts
-# it was measured at. Muse Spark only: other models' keys stay exact.
-_AVG_M_REACH = 2**0.5
-_AVG_M_TOLERANT = MappingProxyType(
-    {
-        "nt": frozenset({(8192, 4096), (4096, 4096)}),
-        "nn": frozenset({(4096, 8192), (4096, 4096)}),
-        "vk_accum": frozenset({(8192, 4096), (4096, 4096)}),
-    }
-)
+# Keys serve every avg_m near them, not only the keyed one. Under expert parallelism the rows a GPU receives
+# vary from step to step (dropless routing), so avg_m lands near, not on, a keyed value. Such an avg_m takes
+# the keyed avg_m of its (N, K) nearest to it on a log scale, within a factor _AVG_M_REACH, so a set is never
+# used far from the row counts it was measured at: keys a factor 2 apart serve every avg_m between them, and a
+# lone key serves a factor 4 either side (512 serves 128-2048). The MiniMax-M3 sets measured 7% to 43% faster
+# than the untuned path a factor 2 from their key and 15% to 28% a factor 4 away; Muse Spark's outer sets
+# measured about even at 256 rows and 4% to 14% faster at 16384, a factor 2 past their keys.
+_AVG_M_REACH = 4
+
+
+def _nearest_avg_m(avg_m: int, keyed) -> int | None:
+    """The keyed avg_m serving a call at ``avg_m`` (>= 1): ``avg_m`` itself if keyed, else the keyed one nearest
+    on a log scale if it is within a factor ``_AVG_M_REACH`` (a tie goes to the smaller), else None."""
+    if avg_m in keyed:
+        return avg_m
+    if not keyed:
+        return None
+    ratio, near = min((max(m, avg_m) / min(m, avg_m), m) for m in keyed)
+    return near if ratio <= _AVG_M_REACH else None
+
+
+def _kwargs_rows(kind: str, key: tuple) -> list:
+    """The ``_KWARGS_KEYS[kind]`` rows that may serve ``key`` = (N, K, avg_m), in the order they are tried: the keyed
+    avg_m of its (N, K) that `_nearest_avg_m` picks, then each one it picks with those before it left out."""
+    n, k, avg_m = key
+    keyed = {row[2] for row in _KWARGS_KEYS[kind] if row[:2] == (n, k)}
+    rows = []
+    while True:
+        key_m = _nearest_avg_m(avg_m, keyed)
+        if key_m is None:
+            return rows
+        rows.append((n, k, key_m))
+        keyed.discard(key_m)
 
 
 def _kwargs_key(kind: str, key: tuple):
-    """The ``_KWARGS_KEYS[kind]`` row for ``key``: the exact one, else for a tolerant (N, K) the keyed avg_m
-    nearest to ``key``'s on a log scale, within ``_AVG_M_REACH`` of the keyed range; None without one."""
-    table = _KWARGS_KEYS[kind]
-    if key in table:
-        return key
-    n, k, avg_m = key
-    if (n, k) not in _AVG_M_TOLERANT.get(kind, ()):
-        return None
-    rows = [row for row in table if row[:2] == (n, k)]
-    if (
-        not rows
-        or not min(r[2] for r in rows) / _AVG_M_REACH <= avg_m <= max(r[2] for r in rows) * _AVG_M_REACH
-    ):
-        return None
-    # ratio distance; a tie (the geometric midpoint) goes to the smaller key
-    return min(rows, key=lambda row: (max(row[2], avg_m) / min(row[2], avg_m), row[2]))
+    """The ``_KWARGS_KEYS[kind]`` row nearest to ``key`` (the first `_kwargs_rows` tries); None without one."""
+    rows = _kwargs_rows(kind, key)
+    return rows[0] if rows else None
 
 
-def _keyed_kwargs(kind: str, key: tuple, G: int, n_pos: int, kw: dict) -> dict:
-    """The key's kwargs for this call, or {} when the call tunes anything or the shape is not a key."""
-    # The positional extras the entry points take: out_dtype (NT / NN), masked_k and out_dtype (variable-K).
-    if n_pos > (2 if kind in ("vk", "vk_accum") else 1) or not set(kw) <= _KWARGS_PASSTHROUGH[kind]:
-        return {}
-    row = _kwargs_key(kind, key)
-    if row is None:
-        return {}
-    keyed = _KWARGS_KEYS[kind][row]
+def _key_fits(kind: str, key: tuple, row: tuple, G: int, keyed: dict, kw: dict) -> bool:
+    """Whether the set ``keyed`` of ``row`` can serve a call at ``key`` on G experts with the pass-through ``kw``."""
     if kind == "vk" and keyed.get("persist", 0) > 0:
         # The variable-K launcher refuses a persistent grid that does not divide the call's tile count into
         # two or more tiles per workgroup, which another G at the same avg_m can give.
         tm, tn = keyed.get("BLOCK_M") or 256, keyed.get("BLOCK_N") or 256
         tiles = G * (-(-key[0] // tm)) * (-(-key[1] // tn))
-        if tiles % keyed["persist"] or tiles // keyed["persist"] < 2:
-            return {}
-    if kind in ("nt", "nn") and keyed.get("vec_dec") and G > 32:
+        return not (tiles % keyed["persist"] or tiles // keyed["persist"] < 2)
+    if kind not in ("nt", "nn"):
+        return True
+    if keyed.get("vec_dec") and G > 32:
         # The NT and NN launchers drop vec_dec above 32 experts, and nt_seam bit 2 then refuses the set.
+        return False
+    # A set is measured on the tile its row count gets at many experts, and declines any other. At 128 rows
+    # or fewer `_pick_config_shape` hands out a 128-row tile; when the experts hold 8 or fewer 256-row tiles
+    # in all, 128 x 128, whose 4 x 4 warp tile has as many fragment reads per sub-step as matrix ops, and the
+    # launchers refuse lds_cosched >= 2 there.
+    pick = _pick_config if kind == "nt" else _pick_config_nn
+    base = pick(key[0], key[1], key[2], G)
+    if base != pick(*row):
+        return False
+    # A set that pins its own tile height is borrowed only where, at the call's row count, it pads each expert's
+    # rows to no more than the default tile does (ceil(avg_m / BLOCK_M) * BLOCK_M against ceil(avg_m / base) *
+    # base), and by no smaller a margin than at its key. The rows past an expert's last row are matrix work on
+    # zero-filled A. The 293 key's 160-row tile pads 293 rows to 320 where the default 256 pads them to 512; at 250
+    # rows it pads to 320 against 256 (measured 9-17% slower than the default path on the forward and dgrad), at 414
+    # to 480 against 512, where the 585 key's set measured +19% to +23% against the 160-row set's +1% to +13%.
+    tile_m = keyed.get("BLOCK_M") or base[0]
+    (pad, pad_base), (pad_key, pad_base_key) = (
+        (-(-m // tile_m) * tile_m, -(-m // base[0]) * base[0]) for m in (key[2], row[2])
+    )
+    if pad > pad_base or pad * pad_base_key > pad_key * pad_base:
+        return False
+    # A prebuilt m_tiles is checked against the tile height it was built for (`check_prebuilt`).
+    prov = getattr(kw.get("m_tiles"), _PROV, None)
+    return prov is None or prov[3] == tile_m
+
+
+def _keyed_kwargs(kind: str, key: tuple, G: int, n_pos: int, kw: dict) -> dict:
+    """The kwargs of the key serving this call, or {} when the call tunes anything or no key serves it: the first
+    of `_kwargs_rows` whose set fits the call (`_key_fits`), so a key that cannot serve it gives way to the next
+    nearest one within reach."""
+    # The positional extras the entry points take: out_dtype (NT / NN), masked_k and out_dtype (variable-K).
+    if n_pos > (2 if kind in ("vk", "vk_accum") else 1) or not set(kw) <= _KWARGS_PASSTHROUGH[kind]:
         return {}
-    return dict(keyed)
+    for row in _kwargs_rows(kind, key):
+        keyed = _KWARGS_KEYS[kind][row]
+        if _key_fits(kind, key, row, G, keyed, kw):
+            if kind == "vk_accum" and keyed.get("persist", 0) > 0:
+                # The accumulate's persistent walk takes a 16-bit out, through LDS (accum_impl "auto" / "tdm",
+                # not the register path), and a grid that cuts the call's tiles into whole rounds of two or more
+                # (another G at the same avg_m, e.g. EP8's fc2, does not); elsewhere its k-loop knobs run without
+                # the walk members (persist, vk_ovl, vk_seam, vk_stagger).
+                tm, tn = keyed.get("BLOCK_M") or 256, keyed.get("BLOCK_N") or 256
+                tiles = G * (-(-key[0] // tm)) * (-(-key[1] // tn))
+                walk_ok = not (tiles % keyed["persist"] or tiles // keyed["persist"] < 2)
+                out = kw.get("out")
+                tdm = kw.get("accum_impl", "auto") in ("auto", "tdm")
+                if not (walk_ok and tdm and out is not None and out.dtype in _F16):
+                    return {k: v for k, v in keyed.items() if k not in _VK_ACCUM_WALK}
+            return dict(keyed)
+    return {}
 
 
 @functools.wraps(_grouped_gemm_bf16_nt_flydsl_kernel_entry, assigned=("__doc__",), updated=())
