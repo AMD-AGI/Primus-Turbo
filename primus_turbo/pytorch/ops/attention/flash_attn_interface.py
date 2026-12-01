@@ -308,16 +308,20 @@ class FlashAttnFunc(torch.autograd.Function):
                     is not None
                 ):
                     q_s, k_s, v_s = (t.contiguous() for t in (q_s, k_s, v_s))
-                out_s, lse = flash_attn_sbhd_flydsl_forward_impl(
+                # The LSE is only for the backward (or a caller that asked for it): a forward that records none
+                # builds the kernel without its fp32 LSE row sum (LSE_FP32_SUM), as it has no use for the output.
+                need_lse = bool(return_lse) or (is_grad_enabled and _any_requires_grad(q, k, v, sink))
+                res = flash_attn_sbhd_flydsl_forward_impl(
                     q_s,
                     k_s,
                     v_s,
                     softmax_scale=softmax_scale,
                     causal=causal,
                     window_size=window_size,
-                    return_lse=True,
+                    return_lse=need_lse,
                     sink=sink,
                 )
+                out_s, lse = res if need_lse else (res, None)
             B, Sq, Hq = q.shape[0], q.shape[1], q.shape[2]
             if is_grad_enabled and _any_requires_grad(q, k, v, sink):
                 ctx.save_for_backward(q_s, k_s, v_s, out_s, lse)
