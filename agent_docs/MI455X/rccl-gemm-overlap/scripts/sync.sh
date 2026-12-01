@@ -11,14 +11,14 @@ msg=${1:-"bench(training): sync RCCL + GEMM overlap results on MI455X"}
 cd "$repo"
 [[ $(git rev-parse --abbrev-ref HEAD) == "$branch" ]] || { echo "sync: not on $branch" >&2; exit 1; }
 mkdir -p "$dst/data" "$dst/scripts"
-cp "$runs/ovrun.sh" "$runs/inner.sh" "$runs/sync.sh" "$dst/scripts/"
+cp "$runs/ovrun.sh" "$runs/inner.sh" "$runs/sync.sh" "$runs/prof_summary.py" "$dst/scripts/"
 for run in "$runs"/*/; do
     run=$(basename "$run")
     [[ -f "$runs/$run/steps.txt" ]] || continue
     mkdir -p "$dst/data/$run"
     for f in "$runs/$run"/*; do
         name=$(basename "$f")
-        # raw rocprofv3 trace directories stay local; their summaries are files next to them
+        # rocprofv3 trace directories are synced as the summary and tarball next to them
         [[ -d "$f" ]] && continue
         if [[ $(stat -c %s "$f") -gt 5000000 ]]; then
             grep -aE "impl selected|Taking CE|taking DDA|disqualified|Bytes -> (Algo|Kernel|hipMemcpy)|\[Copy Engine\]|\[Symmetric\]|Skipping CE|HIP failure" "$f" \

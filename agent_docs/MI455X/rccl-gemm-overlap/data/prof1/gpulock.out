@@ -13,3 +13,8 @@ torch.distributed.elastic.multiprocessing.errors.ChildFailedError:
 === 14:19:05 prof_q4 [GPU_MAX_HW_QUEUES=4] --cases knobs --colls ag rs --knob-variants default cu32 --no-check --warmup 2 --iters 10
 === 14:19:11 prof_q4 exit 0
 [gpulock 14:19:11] done: exit 0, lock wait 9m38s, ran 12s; no other process on the locked GPUs
+remote: 
+remote: GitHub found 4 vulnerabilities on AMD-AGI/Primus-Turbo's default branch (2 high, 1 moderate, 1 low). To find out more, visit:        
+remote:      https://github.com/AMD-AGI/Primus-Turbo/security/dependabot        
+remote: 
+737735b1 bench(training): MI455X RCCL + GEMM overlap results: prof1
