@@ -1,0 +1,51 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""``FLUX_*`` settings do not reach the MXFP6 GEMM code (CPU, no device).
+
+``primus_turbo.common.flux`` makes some modules (``flydsl.utils.gemm_helper``, ...) resolve to a Flux fork at import
+time when ``FLUX_*`` variables are set. The native MXFP6 FlyDSL kernel imports the stock helper by name, so its
+epilogue and loaders are the same with or without them. The variables are read once at import, so each case runs in
+a fresh interpreter.
+"""
+
+import os
+import subprocess
+import sys
+
+import pytest
+
+pytest.importorskip("flydsl")
+
+_FLUX_ENV = {
+    "FLUX_FP4_PASSES": "full",
+    "FLUX_FP8_FUSE_BIAS_EPILOGUE": "1",
+    "FLUX_FP4_DISPATCH": "fusion",
+}
+
+_CODE = """
+import primus_turbo.common.flux as flux
+import primus_turbo.flydsl.gemm.gemm_mxfp6_native_kernel as native
+import primus_turbo.flydsl.utils.gemm_helper_stock as stock
+
+assert flux.fp8_bias_enabled() == (sys.argv[1] == "flux"), "the Flux selection is not in the state this case wants"
+for name in ("G2SLoader", "StoreCPerTensor", "xcd_remap_pid", "make_row_band_resource"):
+    obj = getattr(native, name)
+    assert obj is getattr(stock, name), f"{name} is not the stock helper's"
+print("ok")
+"""
+
+
+@pytest.mark.parametrize("state", ["off", "flux"])
+def test_native_mxfp6_kernel_uses_the_stock_helper(state):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FLUX_")}
+    if state == "flux":
+        env.update(_FLUX_ENV)
+    env.setdefault("HIP_VISIBLE_DEVICES", "")
+    out = subprocess.run(
+        [sys.executable, "-c", "import sys\n" + _CODE, state], env=env, capture_output=True, text=True
+    )
+    assert out.returncode == 0 and "ok" in out.stdout, out.stdout + out.stderr

@@ -24,7 +24,7 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PRIMUS_TURBO_GEMM_BACKEND` | `str \| None` | unset | GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a per-precision list: "FP4:HIPBLASLT,FP8:AITER", with "other:&lt;backend&gt;" for the rest. Any slot also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT". Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no code-level setting (`GlobalBackendManager.set_gemm_backend`); the five backend variables and PRIMUS_TURBO_AUTO_TUNE are read again after `GlobalBackendManager.reset()`. |
+| `PRIMUS_TURBO_GEMM_BACKEND` | `str \| None` | unset | GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a per-precision list: "FP4:HIPBLASLT,FP6:FLYDSL,FP8:AITER", with "other:&lt;backend&gt;" for the rest. Any slot also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT". Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no code-level setting (`GlobalBackendManager.set_gemm_backend`); the five backend variables and PRIMUS_TURBO_AUTO_TUNE are read again after `GlobalBackendManager.reset()`. |
 | `PRIMUS_TURBO_GROUPED_GEMM_BACKEND` | `str \| None` | unset | Grouped GEMM backend. Same format as PRIMUS_TURBO_GEMM_BACKEND. |
 | `PRIMUS_TURBO_ATTN_BACKEND` | `str \| None` | unset | Flash-attention backend (dense and varlen share it). Same per-precision format as PRIMUS_TURBO_GEMM_BACKEND. Unset auto-selects: FLYDSL when eligible, else the op's fallback. GLUON is explicit and forward-only, never auto-selected; it is dense-only, so selecting it makes varlen dispatch fail before launch. Flash and sparse attention keep separate keys because their backend sets differ (only flash has AITER, only sparse has TRITON). |
 | `PRIMUS_TURBO_SPARSE_ATTN_BACKEND` | `str \| None` | unset | Sparse-attention (DeepSeek-V4 sparse-MLA) backend, e.g. FLYDSL, TRITON, or "autotune". |
@@ -50,7 +50,7 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32` | `bool` | `True` | Whether the attention V3 (CK) backward accumulates with FP32 atomics. Only "0" disables it; unset, "1" and any other value keep it on. Read at the first forward that does not pass `is_v3_atomic_fp32` explicitly. |
-| `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT` | `bool` | `False` | "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite `out` with beta=0 instead of accumulating into it, when the caller allows it and no CUDA graph is being captured. |
+| `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT` | `bool` | `False` | "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite `out` with beta=0 instead of accumulating into it, when the caller allows it and no CUDA graph is being captured. The dense MXFP6 wgrad (`gemm_fp6` with a fused `main_grad`) follows the same switch for a bf16 `main_grad`. |
 
 ### Expert parallel
 
