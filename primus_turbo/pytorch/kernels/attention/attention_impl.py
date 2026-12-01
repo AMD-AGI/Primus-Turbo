@@ -505,7 +505,10 @@ class DenseAttnFwdGluonBackend(KernelBackend):
             return False
         if q.dtype not in (torch.float16, torch.bfloat16) or q.dtype != k.dtype or q.dtype != v.dtype:
             return False
-        if k.shape != v.shape or q.shape[0] != k.shape[0] or q.shape[-1] != k.shape[-1]:
+        if q.shape[0] != k.shape[0] or q.shape[-1] != k.shape[-1]:
+            return False
+        # V may be narrower than Q/K (it rides zero-padded to their head dim), not wider.
+        if k.shape[:-1] != v.shape[:-1] or not 0 < v.shape[-1] <= k.shape[-1]:
             return False
 
         batch, seqlen_q, num_heads_q, head_dim = q.shape
