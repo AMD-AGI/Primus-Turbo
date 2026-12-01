@@ -1504,6 +1504,9 @@ class MfmaScaleFp4:
             L.append("s_barrier")
             L += emit_sc_coop_ds(0, 0)
             L.append("s_waitcnt lgkmcnt(0)")
+            # The loop's first phase refills buf 0 and SC_lds[0], which every wave just read: the
+            # barrier puts those reads before any wave's refill.
+            L.append("s_barrier")
         else:
             # VGPR-direct scale prologue: set A = phase-A iter0 scales.
             L += emit_sc_vgpr(0) + _scv_adv()
@@ -3275,12 +3278,15 @@ def _mxfp4_swizzle_candidates(M, N, K):
     return cands + charged, len(cands)
 
 
-# Every candidate is kept at its min over short round-robin windows. Deeper whole-loop pipes and
-# speculative swizzles are charged a margin, so they have to win by more than the noise: the swizzle margin is smaller on purpose,
+# Every candidate is kept at its min over short round-robin windows. Speculative swizzles are charged a
+# margin, so they have to win by more than the noise: the margin is small on purpose,
 # since the candidate *ordering* is stable well inside this band even while the absolute times
 # drift, so it is what the timing can actually resolve between two swizzles.
-_MXFP4_WL_MARGIN = 1.02
 _MXFP4_SWZ_MARGIN = 1.005
+# The dense GEMM's phase barrier drains every LDS read (lgkmcnt(0)). A non-zero value leaves the phase's
+# last refill reads in flight past the barrier. The next phase's MFMAs read those registers about 9 MFMAs
+# later with no wait, and the next phase's LDS-DMA rewrites the bytes they read, so only latency orders them.
+_MXFP4_DENSE_ELGK = 0
 _GEMM_MXFP4 = Op("gemm_mxfp4", compile=_ONCE)
 # (taccw, coop) epilogue twins raced against the plain winner. Their wins are small but real and
 # stack -- stable mechanism swaps, unlike the pipe depth -- so the reps go up for a tight min and
@@ -3292,7 +3298,7 @@ _MXFP4_TWIN_RACE = Race.interleaved(16, 20, warmup=5, palindrome=False, margin=0
 def _pick_mxfp4(key, M, N, K, prepacked, launch_of, ops, out, beta_is_one):
     """The beta=0 Entry for this call, ``launch_of(cfg)`` building a config's launch. Its config
     (group_m, group_n, num_xcds, wlv, elgk, taccw, coop): a quick timed sweep over
-    ``_mxfp4_swizzle_candidates`` x whole-loop depth on the real operands, then the epilogue twins
+    ``_mxfp4_swizzle_candidates`` on the real operands, then the epilogue twins
     against its winner. Untuned it is the static heuristic at the default pipe depth, twins off.
 
     The swizzle only remaps which workgroup computes which output tile, so every candidate is
@@ -3300,16 +3306,14 @@ def _pick_mxfp4(key, M, N, K, prepacked, launch_of, ops, out, beta_is_one):
     twins: the launch pins them off, since they would change the packed B-scale layout. Tuning
     launches dozens of times, which a beta=1 build would fold into the caller's buffer, so under
     beta=1 the race runs this beta=0 build into a zeroed scratch instead of ``out``."""
-    base = (*_mxfp4_nt_config(M, N, K), 10, 9, False, False)
+    base = (*_mxfp4_nt_config(M, N, K), 10, _MXFP4_DENSE_ELGK, False, False)
 
-    _wl_opts = ((10, 9), (16, 15)) if K >= 8192 else ((10, 9),)
     _swz, _n_free = _mxfp4_swizzle_candidates(M, N, K)
     _free_swz = set(_swz[:_n_free])
-    cands = [(gm, gn, xcd, wlv, elgk, False, False) for wlv, elgk in _wl_opts for gm, gn, xcd in _swz]
+    cands = [(gm, gn, xcd, 10, _MXFP4_DENSE_ELGK, False, False) for gm, gn, xcd in _swz]
 
     def charge(cfg):
-        c = _MXFP4_WL_MARGIN if cfg[3:5] != (10, 9) else 1.0
-        return c * _MXFP4_SWZ_MARGIN if cfg[:3] not in _free_swz else c
+        return _MXFP4_SWZ_MARGIN if cfg[:3] not in _free_swz else 1.0
 
     def build(cfg):
         return _ONCE.scratch(launch_of(cfg), args[0])
