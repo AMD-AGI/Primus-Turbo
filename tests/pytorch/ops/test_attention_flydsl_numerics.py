@@ -167,6 +167,29 @@ def test_flydsl_peaky_inputs_within_aiter_band():
         )
 
 
+@pytest.mark.skipif(
+    _flux_enabled("FLUX_ATTN_FLYDSL"), reason="FLUX_ATTN_FLYDSL=1 selects the fork, not these kernels"
+)
+@pytest.mark.parametrize("shape", [(2, 512, 8, 128), (2, 512, 8, 64)])
+def test_flydsl_forward_without_lse_equals_forward_with_lse(shape):
+    """A forward that nobody differentiates (no grad, no return_lse) is built without the fp32 LSE row sum
+    (LSE_FP32_SUM needs emit_lse); O is normalised by the MFMA sum either way, so it must be bitwise the same."""
+    B, S, H, D = shape
+    # sbhd storage viewed as [B, S, H, D] (what the gfx950 FlyDSL kernels take)
+    q, k, v = (t.transpose(0, 1).contiguous().transpose(0, 1) for t in _inputs(B, S, H, H, D, seed=5)[:3])
+    GlobalBackendManager.set_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
+    try:
+        with torch.no_grad():
+            o_plain = flash_attn_func(q, k, v, causal=False)
+        o_grad = flash_attn_func(*(t.detach().clone().requires_grad_() for t in (q, k, v)), causal=False)
+        with torch.no_grad():
+            o_lse, lse = flash_attn_func(q, k, v, causal=False, return_lse=True)
+    finally:
+        GlobalBackendManager.set_attn_backend(None, PrecisionType.BF16_FP16_FP32)
+    assert torch.equal(o_plain, o_grad.detach()) and torch.equal(o_plain, o_lse)
+    assert torch.isfinite(lse).all()
+
+
 @pytest.mark.parametrize("causal", [False])
 def test_flydsl_flux_within_aiter_band(causal):
     """Public op on sbhd storage at the Flux shape (non-causal: the raw-Q path): FlyDSL vs aiter on the same
