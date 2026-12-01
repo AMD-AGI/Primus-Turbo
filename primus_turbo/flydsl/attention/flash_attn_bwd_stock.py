@@ -298,8 +298,8 @@ def build_flash_attn_bwd_odo_module(
     bat_all=None,
     o_strides=None,  # SBHD only: (seq, batch, head) element strides of a strided O view (None: contiguous)
     do_strides=None,  # same for dO
-    # lse_fold: (mul, add) -- the pass also reads the forward's natural-log LSE in place ([B * S, Hq], fp32) and
-    # writes the score GEMM's C-init, lse * mul + add, transposed to [B, Hq, S] (what _prescale_lse makes)
+    # lse_fold: mul -- the pass also reads the forward's natural-log LSE in place ([B * S, Hq], fp32) and
+    # writes the score GEMM's C-init, lse * mul, transposed to [B, Hq, S] (what _prescale_lse makes)
     lse_fold=None,
 ):
     """Identity-delta ("odo") kernel: DELTA[b,hq,s] = -sum_d O[b,s,hq,d]*dO[b,s,hq,d].
@@ -358,7 +358,7 @@ def build_flash_attn_bwd_odo_module(
     # (seq, batch, head) of O and dO; a None one is contiguous [S, B, Hq, D] (batch from the launch)
     O_ST, DO_ST = (None if st is None else tuple(int(x) for x in st) for st in (o_strides, do_strides))
 
-    LSE_FOLD = None if lse_fold is None else (float(lse_fold[0]), float(lse_fold[1]))
+    LSE_FOLD = None if lse_fold is None else float(lse_fold)
     assert LSE_FOLD is None or (
         sbhd and not token_major and N_QSP == q_split and not BAT_LO and bat_all is None
     ), "LSE fold: plain SBHD only"
@@ -500,9 +500,7 @@ def build_flash_attn_bwd_odo_module(
                     lse_rsrc, (b * sl + s) * fx.Index(NUM_HEADS_Q) + hq, vec_width=1, dtype=fx.Float32
                 )
             )
-            c_init = arith.addf(
-                arith.mulf(_raw(lse_v), _raw(fx.Float32(LSE_FOLD[0]))), _raw(fx.Float32(LSE_FOLD[1]))
-            )
+            c_init = arith.mulf(_raw(lse_v), _raw(fx.Float32(LSE_FOLD)))
             buffer_ops.buffer_store(
                 fx.Float32(c_init),
                 lseo_rsrc,
@@ -614,8 +612,8 @@ def build_flash_attn_bwd_odo_module(
     return _launch
 
 
-def build_flash_attn_bwd_lset_module(B, Sq, Hq, scale, block=256, bias=0.0):
-    """OUT[b,h,s] = scale * IN[b,s,h] + bias, fp32 (the lse transpose-prescale).
+def build_flash_attn_bwd_lset_module(B, Sq, Hq, scale, block=256):
+    """OUT[b,h,s] = scale * IN[b,s,h], fp32 (the lse transpose-prescale).
 
     A work-group moves a TS x TH tile through LDS so both the load (TH consecutive heads of
     one q) and the store (TS consecutive q of one head) are 128 B contiguous. Row stride is
@@ -672,8 +670,6 @@ def build_flash_attn_bwd_lset_module(B, Sq, Hq, scale, block=256, bias=0.0):
             ],
             fx.Float32,
         ) * Vec.filled(VEC, scale, fx.Float32)
-        if const_expr(bias != 0.0):
-            _out = _out + Vec.filled(VEC, bias, fx.Float32)
         buffer_ops.buffer_store(
             _out.ir_value(),
             out_rsrc,
@@ -1566,15 +1562,16 @@ def build_flash_attn_bwd_dkdv_module(
     # them with the (batch, kv-head) axis. XCD decode only. The dense plan takes it for the causal
     # a16 body at q_split 1.
     band_lpt=False,
-    # ds_sm: the score GEMM's C-init carries ln(sm)/sm on top of -lse/sm, so every P the body
-    # forms is sm*P and so is every dS: dQ = dS'.K needs no scale at all (GEMM3 on raw K, the
-    # dQ reduce / un-permute multiply by 1.0), dK = dS'^T.Q is stored unscaled, and dV =
-    # P'^T.dO takes the 1/sm fold dK used to take. The host side is _prescale_lse(.., sm_scale,
-    # bias=dkdv_l.lse_bias). The stock host entry (``flydsl_varlen_backward``) takes it for non-causal calls: without it the
-    # a16 dQ (D128: raw K, bf16 atomics) is rounded once more in the un-permute (x sm), and the
-    # K_REG / native bodies contract K rounded to bf16 after a scale; with it, what is left of dQ's
-    # error is the bf16 atomics themselves. The fold moves from dK's store to dV's, and the K
-    # repack loses its multiply.
+    # ds_sm: the raw-Q body. Q and K enter the score GEMM unscaled, its C-init is -lse/sm, and the body
+    # applies sm*log2e to the fp32 scores, so P and dS are the true values and are rounded to bf16 as
+    # themselves (aiter's choice). Folding sm = 1/sqrt(D) into P / dS instead rounds sm*P and sm*dS, a
+    # worse rounding point whenever sm is not a power of two (D128), which shows for a peaky softmax. sm is
+    # applied in fp32 where it costs no rounding: dK at its store, dQ on its fp32 partial right before the
+    # partial's one bf16 rounding (GEMM3 on raw K, the dQ reduce / un-permute multiply by 1.0), dV needs
+    # none. The host side is _prescale_lse(.., sm_scale). The stock host entry
+    # (``flydsl_varlen_backward``) takes it for non-causal calls: without it the a16 dQ (D128: raw K, bf16
+    # atomics) is rounded once more in the un-permute (x sm), and the K_REG / native bodies contract K
+    # rounded to bf16 after a scale.
     ds_sm=False,
     # in_strides: strided SBHD q / k / v / dO views read in place, as (seq, batch, head) element strides per
     # operand, ((q), (k), (v), (dO)); None = all contiguous. Non-causal a16 body only; dK / dV / dQ stay
@@ -1855,7 +1852,7 @@ def build_flash_attn_bwd_dkdv_module(
     if sm_scale is None:
         sm_scale = 1.0 / host_math.sqrt(head_dim)
     DS_SM = bool(ds_sm)
-    assert not DS_SM or sm_scale > 0, "ds_sm folds ln(sm) into the lse C-init"
+    assert not DS_SM or sm_scale > 0, "ds_sm scales the scores by sm * log2e in the exp2 argument"
     assert not DS_SM or not (MLA or k_pre), "ds_sm is the D64 / D128 raw-Q body; MLA scores through k_pre"
 
     NUM_HEADS_Q = num_heads
@@ -3014,7 +3011,7 @@ def build_flash_attn_bwd_dkdv_module(
                         )
 
         if const_expr(DS_SM):
-            # dS already carries sm (see ds_sm): GEMM3 contracts the raw K tile, no rounding.
+            # GEMM3 contracts the raw K tile (the sm of dQ = sm * dS.K is applied to the fp32 partial, see ds_sm), no rounding.
             _g3ks_v8 = None
         elif const_expr(not K_REG):
             # Native dQ cannot land here: it only builds at D=64, whose band never pairs.
@@ -3106,8 +3103,7 @@ def build_flash_attn_bwd_dkdv_module(
         # GEMM1a accumulator is S - lse/sm in raw-score units: P = exp2(sm*log2e * acc), one
         # multiply per score (aiter: fma(S, sm*log2e, -lse*log2e)). Prescaling Q into bf16
         # instead rounds every score by up to 2^-8 relative per element and puts that same
-        # rounded Q into dK's GEMM. The C-init also carries ln(sm)/sm, so this P is sm*P (and dS is
-        # sm*dS) at no extra instruction.
+        # rounded Q into dK's GEMM. P and dS stay the true (unscaled) values.
         c_sl2e_v4 = Vec.filled(4, sm_scale * _LOG2E, fx.Float32)
 
         def _vexp_intrin(x):
@@ -3546,6 +3542,13 @@ def build_flash_attn_bwd_dkdv_module(
                     _g3qrow = _g3qrow * fx.Index(WSQ_ILV) + kv_tile_idx % fx.Index(WSQ_ILV)
                 return _g3qrow * fx.Index(HEAD_DIM) + _g3col
 
+            # DS_SM: dS is the unscaled, bf16-rounded dS (see ds_sm), so the softmax scale is applied to the fp32
+            # dQ partial right before its one bf16 rounding -- no extra rounding, unlike a multiply after the atomics.
+            _g3_sm_v4 = Vec.filled(4, sm_scale, fx.Float32) if const_expr(DS_SM) else None
+
+            def _g3_acc(acc):
+                return acc if const_expr(not DS_SM) else Vec(acc) * _g3_sm_v4
+
             def _g3_store(_g3p, i, j):
                 buffer_ops.buffer_store(
                     _g3p.ir_value(),
@@ -3655,7 +3658,7 @@ def build_flash_attn_bwd_dkdv_module(
                 if const_expr(G3_SD):
                     for i in range_constexpr(len(_dg)):
                         for jj in range_constexpr(len(_qs)):
-                            _g3p1 = bf16_trunc_scored_v4(_g3[i][jj])
+                            _g3p1 = bf16_trunc_scored_v4(_g3_acc(_g3[i][jj]))
                             if const_expr(st_sink is None):
                                 _g3_a16_one(_g3p1, _dg[i], _qs[jj])
                             elif const_expr(G3_ST_W == 1):
@@ -3674,7 +3677,7 @@ def build_flash_attn_bwd_dkdv_module(
                         _gd0 = _dg[i]
                         if const_expr(A16_NATIVE):
                             # The pair holds the even and the odd d of one q row's 32-d group.
-                            _ev, _od = Vec(_g3[i][jj]), Vec(_g3[i + 1][jj])
+                            _ev, _od = Vec(_g3_acc(_g3[i][jj])), Vec(_g3_acc(_g3[i + 1][jj]))
                             _tv = Vec(
                                 bf16_trunc_pack_v8(
                                     [
@@ -3693,8 +3696,8 @@ def build_flash_attn_bwd_dkdv_module(
                             else:
                                 st_sink.append(lambda p=_tv, _i=_gd0, _j=j: _g3_nat(p, _i, _j))
                             continue
-                        _g3p = bf16_trunc_scored_v4(_g3[i][jj]).shuffle(
-                            bf16_trunc_scored_v4(_g3[i + 1][jj]), [0, 1, 2, 3]
+                        _g3p = bf16_trunc_scored_v4(_g3_acc(_g3[i][jj])).shuffle(
+                            bf16_trunc_scored_v4(_g3_acc(_g3[i + 1][jj])), [0, 1, 2, 3]
                         )
                         # Bound as a default below so a deferred store keeps its own emitter.
                         _st_fn = _g3_a16 if const_expr(WSQ_A16) else _g3_store
@@ -5226,10 +5229,10 @@ def build_flash_attn_bwd_dkdv_module(
         # ---- Store dV[kv,D], dK[kv,D]. The 16x16 C-layout gives each lane 4
         # CONTIGUOUS D values (D = dt*16 + kg*4 + t) at kv = nt*16 + lane16, so the
         # store is direct (no permlane32 transpose needed, unlike the 32x32 path). ----
-        # DS_SM: Q comes in raw and dS carries sm, so P does too and dK needs no fold; the 1/sm fold
-        # moves to dV. Otherwise Q came in prescaled by sm*log2e (see _prescale_q), so dK's fold is
-        # 1/log2e (K_PRE: sm).
-        _fold = 1.0 / sm_scale if DS_SM else (sm_scale if K_PRE else 1.0 / _LOG2E)
+        # DS_SM: Q comes in raw, P and dS are the true (unscaled) values rounded to bf16, so dV needs no
+        # fold and dK takes sm in fp32 here (dQ takes it on its fp32 partial, see _g3_acc). Otherwise Q
+        # came in prescaled by sm*log2e (see _prescale_q), so dK's fold is 1/log2e (K_PRE: sm).
+        _fold = sm_scale if (DS_SM or K_PRE) else 1.0 / _LOG2E
         dk_fold_v4 = Vec.from_elements([fx.Float32(_fold)], fx.Float32).broadcast_to(4)
 
         def _store(accs, rsrc, scale, is_dk):
@@ -5284,11 +5287,11 @@ def build_flash_attn_bwd_dkdv_module(
         if const_expr(EPI_LDS):
             gpu.barrier()  # every wave is past its last LDS read of the loop's tiles
             _epi_base = wave_id * fx.Index(EPI_ROWS * EPI_ROW)
-            _store_lds(dv_accs, dv_rsrc, DS_SM)
-            _store_lds(dk_accs, dk_rsrc, not DS_SM)
+            _store_lds(dv_accs, dv_rsrc, False)
+            _store_lds(dk_accs, dk_rsrc, True)
         else:
-            _store(dv_accs, dv_rsrc, DS_SM, False)
-            _store(dk_accs, dk_rsrc, not DS_SM, True)
+            _store(dv_accs, dv_rsrc, False, False)
+            _store(dk_accs, dk_rsrc, True, True)
 
     @flyc.kernel(
         name="flash_attn_bwd_mla_dkdv_kernel" if MLA else "flash_attn_bwd_dkdv_kernel",
@@ -6545,8 +6548,6 @@ def _get_bwd(
         # the reduce: a paired body shares its LDS K tile with the score GEMM, so that tile
         # stays raw and the sm fold lands here instead of being divided back out.
         dkdv_l.dq_scale = 1.0 if ds_sm else (scale if _pair else 1.0 / _LOG2E)
-        # The C-init's addend on top of -lse/sm (see ds_sm / _prescale_lse).
-        dkdv_l.lse_bias = host_math.log(scale) / scale if ds_sm else 0.0
         # DELTA has no other producer, so the standalone odo pass runs; ragged wants it
         # packed by token, the layout its LSE has.
         odo_kw = dict(
@@ -6847,13 +6848,12 @@ def _prescale_q(q, sm_scale):
     return torch.mul(q, sm_scale * _LOG2E).reshape(-1)
 
 
-def _prescale_lse(lse_bhsq, stream, sm_scale=None, bias=0.0):
+def _prescale_lse(lse_bhsq, stream, sm_scale=None):
     """Fold -log2e into lse host-side so the kernel's exp2 argument is a bare fma.
 
-    ``sm_scale`` given (the raw-Q body, ``ds_sm``): -lse/sm + bias instead, the score GEMM's
-    C-init: with Q and K raw its accumulator is then S - lse/sm (+ bias), which the body scales by
-    sm*log2e into the exp2 argument (one multiply per score). bias is the body's own `lse_bias`:
-    ln(sm)/sm under ds_sm, which makes every P the body forms sm*P (see ds_sm), else 0.
+    ``sm_scale`` given (the raw-Q body, ``ds_sm``): -lse/sm instead, the score GEMM's C-init: with
+    Q and K raw its accumulator is then S - lse/sm, which the body scales by sm*log2e into the exp2
+    argument (one multiply per score), so every P the body forms is the true P (see ds_sm).
 
     The uniform path hands over a [B,Sq,Hq] -> [B,Hq,Sq] view, so this pass is a transpose
     as well as a scale. torch fuses the two but reduces the strided axis with 4 B accesses
@@ -6868,18 +6868,18 @@ def _prescale_lse(lse_bhsq, stream, sm_scale=None, bias=0.0):
         B, Hq, Sq = src.shape
         if src.stride() == (Sq * Hq, 1, Hq) and Sq % _LSET_TILE == 0 and Hq % _LSET_TILE == 0:
             out = torch.empty(B, Hq, Sq, device=src.device, dtype=src.dtype)
-            key = (B, Sq, Hq, mul, bias)
+            key = (B, Sq, Hq, mul)
             launcher = _LSET_CACHE.get(key)
             if launcher is None:
                 if len(_LSET_CACHE) >= 32:
                     _LSET_CACHE.clear()
-                launcher = build_flash_attn_bwd_lset_module(B=B, Sq=Sq, Hq=Hq, scale=mul, bias=bias)
+                launcher = build_flash_attn_bwd_lset_module(B=B, Sq=Sq, Hq=Hq, scale=mul)
                 _LSET_CACHE[key] = launcher
             # permute back to the contiguous [B,Sq,Hq] storage this view is built on
             launcher(src.permute(0, 2, 1).reshape(-1), out.reshape(-1), stream)
             return out
     out = torch.mul(src, mul, out=torch.empty(src.shape, device=src.device, dtype=src.dtype))
-    return out.add_(bias) if bias else out
+    return out
 
 
 # ============================================================================
@@ -7227,7 +7227,7 @@ def flydsl_varlen_backward(
         and tuple(lse_bhsq.shape) == (B, Hq, Sq)
         and tuple(lse_bhsq.stride()) == (Sq * Hq, 1, Hq)
     ):
-        lse_fold = (-1.0 / scale, dkdv_l.lse_bias)
+        lse_fold = -1.0 / scale
     if odo_st is not None or lse_fold is not None:
         odo_l = _strided_odo(Hq, D, *(odo_st or (None, None)), lse_fold=lse_fold)
     # identity delta = -rowsum(O.dO); the body centers dP by it (exact).
@@ -7263,7 +7263,7 @@ def flydsl_varlen_backward(
     # launcher's remaining host time then runs in that pass's shadow rather than in front of
     # an idle queue, which a per-call-timed backward pays for in full.
     if lsef is None:
-        lsef = _prescale_lse(lse_bhsq, st, scale if raw_q else None, dkdv_l.lse_bias).reshape(-1)
+        lsef = _prescale_lse(lse_bhsq, st, scale if raw_q else None).reshape(-1)
     cu_ph = _cu_placeholder(q.device)
     ws_dq, ws_carry = (
         (None, None)
