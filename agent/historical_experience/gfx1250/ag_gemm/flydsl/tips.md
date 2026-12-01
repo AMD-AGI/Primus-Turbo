@@ -89,3 +89,7 @@
   More chunks do not fix a late first chunk on GEMM-bound shapes: with 4 chunks no tile waited, but
   tile bodies ran 8-12% slower next to copies spread over most of the GEMM. Polling flags at system
   scope with s_sleep 1 vs 64 between loads made no difference.
+- (2026-12-01) MI455X, 4 ranks: a GPU's egress to its 3 peers caps at ~1.45 TB/s however it is driven:
+  SDMA broadcast alone 1.17-1.37 TB/s, a CU TDM push with 48-64 workgroups 1.29-1.41, both at once on
+  separate buffers 1.33-1.48. Splitting a push between copy engines and CUs adds no bandwidth. One
+  CU pushes 27-34 GB/s, so the CU-time a CU-driven push costs is set by its bytes, not by num_push.
