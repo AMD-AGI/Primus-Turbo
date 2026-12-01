@@ -1,0 +1,11 @@
+[gpulock 16:49:17] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-mori-mori4 --ipc host --network host --privileged --group-add video --cap-add SYS_PTRACE
+=== 16:49:18 env [-] 
+=== 16:49:23 env exit 0
+=== 16:49:23 ag [-] --mb 64 256
+=== 16:49:29 ag exit 0
+=== 16:49:29 gemm_ag [-] 
+=== 16:49:40 gemm_ag exit 1
+Fatal Python error: Aborted
+Fatal Python error: Aborted
+Fatal Python error: Aborted
+[gpulock 16:49:40] done: exit 0, lock wait 0s, ran 22s; no other process on the locked GPUs

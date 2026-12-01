@@ -1,0 +1,5 @@
+# mori (amd_mori 1.2.5 wheel, unmodified) on gfx1250: versions and imports, AllgatherSdma against RCCL,
+# then the fused GemmAgOp (cco SDMA self_test, then one call: its FlyDSL GEMM)
+env     300 -
+ag      600 - --mb 64 256
+gemm_ag 600 -

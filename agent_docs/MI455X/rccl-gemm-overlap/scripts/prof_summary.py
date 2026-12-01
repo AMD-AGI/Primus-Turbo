@@ -62,11 +62,13 @@ def classify(o):
         return "gemm"
     if "nccl" in n or "rccl" in n.lower() or n.startswith(("__amd_rocclr_copyBuffer", "__amd_rocclr_batchMemOp")):
         return "comm"
+    if "SdmaKernel" in n:  # mori: one workgroup driving the SDMA engines from the device
+        return "comm"
     return "other"
 
 
 def is_data(o):
-    return o["kind"] == "c" or "ncclDevKernel" in o["name"]
+    return o["kind"] == "c" or "ncclDevKernel" in o["name"] or "SdmaKernel" in o["name"]
 
 
 def is_end(o, blit_ns=10_000):

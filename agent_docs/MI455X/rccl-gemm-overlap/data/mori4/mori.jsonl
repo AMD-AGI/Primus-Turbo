@@ -1,0 +1,13 @@
+{"stage": "env", "mori": "1.2.5", "torch": "2.14.0+rocm10.3.0a20261124", "hip": "7.18.26470", "arch": "gfx1250", "agents": ["gfx1250"], "cus": 256}
+{"stage": "env", "what": "import mori.ccl", "ok": true}
+{"stage": "env", "what": "import mori.cco", "ok": true}
+{"stage": "env", "what": "import mori.shmem", "ok": true}
+{"stage": "env", "what": "mori.ccl exports", "names": ["HostProxyHierAllGather", "hier_allgather_reference", "inter_node_ring_reference"]}
+{"stage": "env", "what": "mori.cpp collective bindings", "names": ["All2allSdmaHandle", "AllgatherSdmaHandle", "AllreduceSdmaHandle", "AllreduceSdmaHandleBf16", "AllreduceSdmaHandleFp16", "AllreduceSdmaHandleFp32", "AllreduceSdmaHandleInt32", "IntraNodeSubGroupAllgatherSdmaHandle", "IntraNodeSubGroupBroadcastSdmaHandle"]}
+{"stage": "env", "what": "import mori.ccl.collective", "ok": true}
+{"stage": "ag", "what": "shmem init", "ok": true, "bootstrap": "gloo"}
+{"stage": "ag", "what": "AllgatherSdma", "size_mb": 64, "correct": true, "mori_sync_us": 113.22999954223633, "mori_async_us": 113.20950317382812, "rccl_us": 80.74149703979492, "async_correct": true}
+{"stage": "ag", "what": "AllgatherSdma", "size_mb": 256, "correct": true, "mori_sync_us": 285.7080078125, "mori_async_us": 285.78900146484375, "rccl_us": 410.1949920654297, "async_correct": true}
+{"stage": "gemm_ag", "what": "cco communicator", "ok": true, "bootstrap": "gloo"}
+{"stage": "gemm_ag", "what": "GemmAgOp init", "ok": true, "sdma_queues": 4}
+{"stage": "gemm_ag", "what": "GemmAgOp self_test", "ok": true}

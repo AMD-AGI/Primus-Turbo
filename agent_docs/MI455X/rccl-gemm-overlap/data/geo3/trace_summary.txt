@@ -1,0 +1,84 @@
+# python3 prof_gemm.py geo3/prof_mori --labels 'AllGather 256MB (M=1536) mori hipblaslt together-x0.5' 'AllGather 256MB (M=3328) mori hipblaslt together-x1' 'AllGather 256MB (M=6528) mori hipblaslt together-x2' 'AllGather 256MB (M=1536) mori hipblaslt comm-holds-gemm' 'AllGather 256MB (M=3328) mori hipblaslt comm-then-gemm' 'AllGather 256MB (M=6528) mori hipblaslt gemm-holds-comm' 'AllGather 256MB (M=3328) mori hipblaslt gemm-then-comm' --json geo3/trace_gemm.json
+# rocprofv3 kernel + memory-copy traces of steps.txt, unpacked from traces.tar.zst
+
+######## geo3/prof_mori: 4 ranks traced, 84 overlapped iterations each
+
+  AllGather 256MB (M=1536) mori hipblaslt together-x0.5
+    gemm kernel (256 wg): alone 91 us, overlapped 144 us (+58%, max 160, 70% of iterations over 1.25x), starts 12 us after the release
+    comm span: alone 177 us, overlapped 262 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    OneShotAllGatherSdmaKernel_u32   1.0        1       177     262        131
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 100%
+    normal  12 iterations: gemm 1.01x alone; first comm CU kernel (OneShotAllGatherSdmaKernel_u32) starts +0.2 us after the gemm kernel, ends at 2.92x alone, gemm ends -1.90x alone later
+    slow    28 iterations: gemm 1.60x alone; first comm CU kernel (OneShotAllGatherSdmaKernel_u32) starts -0.1 us after the gemm kernel, ends at 2.85x alone, gemm ends -1.17x alone later
+    median iteration (rank 0, us after the release, ops starting before the gemm kernel ends and 4 more):
+          16.4    160.0  q2       256 wg  gemm
+          16.4    198.0  q3         1 wg  OneShotAllGatherSdmaKernel_u32
+
+  AllGather 256MB (M=3328) mori hipblaslt together-x1
+    gemm kernel (256 wg): alone 187 us, overlapped 304 us (+63%, max 324, 65% of iterations over 1.25x), starts 12 us after the release
+    comm span: alone 177 us, overlapped 364 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    OneShotAllGatherSdmaKernel_u32   1.0        1       177     364        249
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 100%
+    normal  14 iterations: gemm 1.02x alone; first comm CU kernel (OneShotAllGatherSdmaKernel_u32) starts +0.2 us after the gemm kernel, ends at 1.94x alone, gemm ends -0.92x alone later
+    slow    26 iterations: gemm 1.67x alone; first comm CU kernel (OneShotAllGatherSdmaKernel_u32) starts -0.1 us after the gemm kernel, ends at 1.97x alone, gemm ends -0.29x alone later
+    median iteration (rank 0, us after the release, ops starting before the gemm kernel ends and 4 more):
+          11.3    315.8  q2       256 wg  gemm
+          11.3    380.2  q1         1 wg  OneShotAllGatherSdmaKernel_u32
+
+  AllGather 256MB (M=6528) mori hipblaslt together-x2
+    gemm kernel (256 wg): alone 367 us, overlapped 591 us (+61%, max 621, 55% of iterations over 1.25x), starts 12 us after the release
+    comm span: alone 177 us, overlapped 544 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    OneShotAllGatherSdmaKernel_u32   1.0        1       177     544        467
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 94%
+    normal  18 iterations: gemm 1.01x alone; first comm CU kernel (OneShotAllGatherSdmaKernel_u32) starts +0.2 us after the gemm kernel, ends at 1.48x alone, gemm ends -0.47x alone later
+    slow    22 iterations: gemm 1.65x alone; first comm CU kernel (OneShotAllGatherSdmaKernel_u32) starts -0.2 us after the gemm kernel, ends at 1.51x alone, gemm ends 0.16x alone later
+    median iteration (rank 3, us after the release, ops starting before the gemm kernel ends and 4 more):
+          11.9    553.1  q1         1 wg  OneShotAllGatherSdmaKernel_u32
+          12.2    603.7  q2       256 wg  gemm
+
+  AllGather 256MB (M=1536) mori hipblaslt comm-holds-gemm
+    gemm kernel (256 wg): alone 91 us, overlapped 144 us (+58%, max 159, 100% of iterations over 1.25x), starts 83 us after the release
+    comm span: alone 177 us, overlapped 185 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    OneShotAllGatherSdmaKernel_u32   1.0        1       177     185        108
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 76%
+    slow    40 iterations: gemm 1.58x alone; first comm CU kernel (OneShotAllGatherSdmaKernel_u32) starts -73.3 us after the gemm kernel, ends at 1.21x alone, gemm ends 0.38x alone later
+    median iteration (rank 3, us after the release, ops starting before the gemm kernel ends and 4 more):
+           9.4    194.4  q3         1 wg  OneShotAllGatherSdmaKernel_u32
+          78.8    222.7  q2       256 wg  gemm
+
+  AllGather 256MB (M=3328) mori hipblaslt comm-then-gemm
+    gemm kernel (256 wg): alone 186 us, overlapped 220 us (+19%, max 232, 0% of iterations over 1.25x), starts 129 us after the release
+    comm span: alone 177 us, overlapped 184 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    OneShotAllGatherSdmaKernel_u32   1.0        1       177     184         65
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 29%
+    normal  40 iterations: gemm 1.19x alone; first comm CU kernel (OneShotAllGatherSdmaKernel_u32) starts -118.9 us after the gemm kernel, ends at 0.35x alone, gemm ends 0.84x alone later
+    median iteration (rank 0, us after the release, ops starting before the gemm kernel ends and 4 more):
+           9.1    197.3  q1         1 wg  OneShotAllGatherSdmaKernel_u32
+         127.5    347.8  q3       256 wg  gemm
+
+  AllGather 256MB (M=6528) mori hipblaslt gemm-holds-comm
+    gemm kernel (256 wg): alone 368 us, overlapped 369 us (+0%, max 395, 0% of iterations over 1.25x), starts 10 us after the release
+    comm span: alone 177 us, overlapped 440 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    OneShotAllGatherSdmaKernel_u32   1.0        1       177     440        259
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 70%
+    normal  40 iterations: gemm 1.00x alone; first comm CU kernel (OneShotAllGatherSdmaKernel_u32) starts +110.4 us after the gemm kernel, ends at 1.50x alone, gemm ends -0.50x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+           9.5    379.0  q2       256 wg  gemm
+         120.2    561.3  q3         1 wg  OneShotAllGatherSdmaKernel_u32
+
+  AllGather 256MB (M=3328) mori hipblaslt gemm-then-comm
+    gemm kernel (256 wg): alone 186 us, overlapped 187 us (+0%, max 193, 0% of iterations over 1.25x), starts 9 us after the release
+    comm span: alone 178 us, overlapped 255 us
+    comm op                         n/it       wg  alone us   ov us in gemm us
+    OneShotAllGatherSdmaKernel_u32   1.0        1       178     255         75
+    share of the gemm kernel's window with an SDMA copy running 0%, with a comm CU kernel running 41%
+    normal  40 iterations: gemm 1.00x alone; first comm CU kernel (OneShotAllGatherSdmaKernel_u32) starts +110.1 us after the gemm kernel, ends at 1.97x alone, gemm ends -0.97x alone later
+    median iteration (rank 1, us after the release, ops starting before the gemm kernel ends and 4 more):
+           9.1    195.7  q2       256 wg  gemm
+         118.8    380.6  q3         1 wg  OneShotAllGatherSdmaKernel_u32

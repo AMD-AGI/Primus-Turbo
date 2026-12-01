@@ -760,7 +760,7 @@ def trace_facts():
 # Overlap shapes (geometry case) and the persistent GEMM's grid
 ###############################################################################
 
-GEO_RUNS = ("geo1", "geo2")
+GEO_RUNS = ("geo1", "geo2", "geo3")
 GEO_SHAPES = (
     ("together-x1", "同时启动<br>（1:1）"),
     ("comm-holds-gemm", "① 通信<br>包含 GEMM"),
@@ -959,6 +959,72 @@ def grid_timelines():
         sub = f"GEMM {wg} 个 workgroup，{signed(t['gemm_us'] / b['gemm_alone'] - 1)}；blit {us(blit['alone'])} → {us(blit['ov'])} µs；通信 {us(b['comm_alone'])} → {us(b['comm_ov'])} µs"
         panels.append((f"③ GEMM 包含通信：{name}，ce AllGather 256MB，rank {t['rank']}", sub, t, b["gemm_alone"]))
     return timeline_svg(panels, 600, "GEMM 包含通信时，不同 GEMM kernel 的一次迭代") if panels else ""
+
+
+MORI_KERNELS = (
+    ("hipblaslt", "hipBLASLt，N = K = 8192"),
+    ("triton-256", "Triton 常驻 GEMM 256 个 workgroup，N = K = 4096"),
+    ("triton-224", "Triton 常驻 GEMM 224 个 workgroup，N = K = 4096"),
+)
+MORI_VARIANTS = (("default", "RCCL 默认"), ("ce", "RCCL ce"), ("mori", "mori AllgatherSdma"))
+
+
+def mori_rows(variant, kernel):
+    rs = [geo_row("geo3", "ag", 256, variant, shape, kernel=kernel) for shape, _ in GEO_SHAPES]
+    return rs if all(rs) else None
+
+
+def mori_table():
+    head = ["GEMM kernel", "通信", "通信单独<br>µs", "① GEMM<br>保留"] + [name for _, name in GEO_SHAPES]
+    body = []
+    for k, kname in MORI_KERNELS:
+        body.append(f'<tr class="grp"><td colspan="{len(head)}">AllGather 256MB，{kname}</td></tr>')
+        for variant, vname in MORI_VARIANTS:
+            rs = mori_rows(variant, k)
+            if rs is None:
+                continue
+            c1 = rs[1]
+            cells = "".join(f'<td title="{esc(geo_tip(r))}"{heat(r["speedup"] - 1, 0.5)}>{x2(r["speedup"])}</td>' for r in rs)
+            body.append(
+                f'<tr><td></td><td>{vname}</td><td>{us(rs[0]["comm"])}</td>'
+                f'<td><span{heat(keep(c1) - 1, 0.4)}>{pct(keep(c1))}</span></td>{cells}</tr>'
+            )
+    return table(head, body, "heat")
+
+
+def mori_timelines():
+    picks = [("comm-holds-gemm", "① 通信包含 GEMM"), ("gemm-holds-comm", "③ GEMM 包含通信")]
+    panels = []
+    for shape, name in picks:
+        b = geo_trace("geo3", "AllGather", "mori", shape)
+        if b is None:
+            continue
+        t = b["timelines"]["median"]
+        op = trace_op(b, "OneShotAllGatherSdma")
+        m = re.search(r"M=(\d+)", b["label"]).group(1)
+        sub = f"GEMM {signed(t['gemm_us'] / b['gemm_alone'] - 1)}；mori kernel {us(op['alone'])} → {us(op['ov'])} µs"
+        panels.append((f"{name}：mori AllGather 256MB，hipBLASLt，M={m}，rank {t['rank']}", sub, t, b["gemm_alone"]))
+    return timeline_svg(panels, 600, "mori AllgatherSdma 的一次迭代") if panels else ""
+
+
+def mori_facts():
+    rows = {(v, k): mori_rows(v, k) for v, _ in MORI_VARIANTS for k, _ in MORI_KERNELS}
+    sp = lambda v, k, i: rows[(v, k)] and rows[(v, k)][i]["speedup"]
+    b1 = geo_trace("geo3", "AllGather", "mori", "comm-holds-gemm")
+    b3 = geo_trace("geo3", "AllGather", "mori", "gemm-holds-comm")
+    slow1 = b1 and b1["modes"].get("slow")
+    norm3 = b3 and b3["modes"].get("normal")
+    hip = lambda v: rows[(v, "hipblaslt")]
+    return dict(
+        alone={v: hip(v) and hip(v)[0]["comm"] for v, _ in MORI_VARIANTS},
+        keep1={v: hip(v) and keep(hip(v)[1]) for v, _ in MORI_VARIANTS},
+        sp={(v, k): [sp(v, k, i) for i in range(len(GEO_SHAPES))] for v, _ in MORI_VARIANTS for k, _ in MORI_KERNELS},
+        slow1_n=slow1 and slow1["n"],
+        slow1_all=b1 and sum(m["n"] for m in b1["modes"].values()),
+        slow1_gemm=slow1 and slow1["gemm"],
+        gap3=norm3 and norm3["gap_us"],
+        end3=norm3 and norm3["first_end"],
+    )
 
 
 def geo_facts():

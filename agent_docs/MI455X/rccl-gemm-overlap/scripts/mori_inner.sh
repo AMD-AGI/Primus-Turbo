@@ -5,7 +5,9 @@
 # a failing step does not stop the next.
 set -u
 out=$1
-export PYTHONDONTWRITEBYTECODE=1 MORI_ENABLE_SDMA=1 MORI_JIT_CACHE_DIR=/runs/.mori_jit
+# the image has no /opt/rocm: without librocm_smi64 mori's topology probe exits the process, so it is off; one
+# node needs no RDMA
+export PYTHONDONTWRITEBYTECODE=1 MORI_ENABLE_SDMA=1 MORI_JIT_CACHE_DIR=/runs/.mori_jit MORI_DISABLE_TOPO=1 MORI_RDMA_DEVICES=none
 pip install -q --no-deps /runs/mori_whl/amd_mori-*.whl > "$out/pip.log" 2>&1 || echo "pip install failed"
 while read -r stage tmo envs args; do
     [[ -z "$stage" || "$stage" == \#* ]] && continue

@@ -1,0 +1,680 @@
+[
+ {
+  "step": "prof_mori",
+  "label": "AllGather 256MB (M=1536) mori hipblaslt together-x0.5",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 90.626,
+  "gemm_ov": 143.515,
+  "gemm_ov_max": 159.919,
+  "slow_share": 0.7,
+  "gemm_wake": 12.158000000000001,
+  "comm_alone": 177.40550000000002,
+  "comm_ov": 262.4735,
+  "sdma_share": 0.0,
+  "cu_share": 1.0,
+  "ops": [
+   {
+    "name": "OneShotAllGatherSdmaKernel_u32",
+    "n": 1.0,
+    "wg": [
+     1
+    ],
+    "alone": 177.40550000000002,
+    "ov": 262.4735,
+    "in_gemm": 130.5827
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 12,
+    "gemm": 1.0106699884271388,
+    "first_cu_kernel": "OneShotAllGatherSdmaKernel_u32",
+    "gap_us": 0.2,
+    "first_end": 2.9238217167686438,
+    "tail": -1.8978773389226595
+   },
+   "slow": {
+    "n": 28,
+    "gemm": 1.6038818311826342,
+    "first_cu_kernel": "OneShotAllGatherSdmaKernel_u32",
+    "gap_us": -0.12,
+    "first_end": 2.8532503624939585,
+    "tail": -1.171508936502173
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 0,
+    "gemm_us": 143.5,
+    "ops": [
+     {
+      "t0": 16.4,
+      "t1": 160.0,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 16.4,
+      "t1": 198.0,
+      "queue": "3",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 2,
+    "gemm_us": 91.3,
+    "ops": [
+     {
+      "t0": 17.1,
+      "t1": 108.3,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 17.2,
+      "t1": 281.9,
+      "queue": "1",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 2,
+    "gemm_us": 144.7,
+    "ops": [
+     {
+      "t0": 11.9,
+      "t1": 156.6,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.9,
+      "t1": 271.8,
+      "queue": "3",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_mori",
+  "label": "AllGather 256MB (M=3328) mori hipblaslt together-x1",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 186.6095,
+  "gemm_ov": 304.376,
+  "gemm_ov_max": 323.805,
+  "slow_share": 0.65,
+  "gemm_wake": 11.817499999999999,
+  "comm_alone": 177.3255,
+  "comm_ov": 363.94500000000005,
+  "sdma_share": 0.0,
+  "cu_share": 0.9994789163101241,
+  "ops": [
+   {
+    "name": "OneShotAllGatherSdmaKernel_u32",
+    "n": 1.0,
+    "wg": [
+     1
+    ],
+    "alone": 177.3255,
+    "ov": 363.94500000000005,
+    "in_gemm": 248.7898
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 14,
+    "gemm": 1.0158331251773247,
+    "first_cu_kernel": "OneShotAllGatherSdmaKernel_u32",
+    "gap_us": 0.16,
+    "first_end": 1.936642924779738,
+    "tail": -0.9200397586391309
+   },
+   "slow": {
+    "n": 26,
+    "gemm": 1.6656176649773666,
+    "first_cu_kernel": "OneShotAllGatherSdmaKernel_u32",
+    "gap_us": -0.14100000000000001,
+    "first_end": 1.9697557708052016,
+    "tail": -0.2906125380899825
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 0,
+    "gemm_us": 304.5,
+    "ops": [
+     {
+      "t0": 11.3,
+      "t1": 315.8,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.3,
+      "t1": 380.2,
+      "queue": "1",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 0,
+    "gemm_us": 190.8,
+    "ops": [
+     {
+      "t0": 11.2,
+      "t1": 202.0,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.5,
+      "t1": 371.6,
+      "queue": "3",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 1,
+    "gemm_us": 308.9,
+    "ops": [
+     {
+      "t0": 10.9,
+      "t1": 378.0,
+      "queue": "3",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     },
+     {
+      "t0": 11.0,
+      "t1": 320.0,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_mori",
+  "label": "AllGather 256MB (M=6528) mori hipblaslt together-x2",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 366.6095,
+  "gemm_ov": 591.146,
+  "gemm_ov_max": 621.009,
+  "slow_share": 0.55,
+  "gemm_wake": 12.098,
+  "comm_alone": 177.3055,
+  "comm_ov": 544.015,
+  "sdma_share": 0.0,
+  "cu_share": 0.9351737960784339,
+  "ops": [
+   {
+    "name": "OneShotAllGatherSdmaKernel_u32",
+    "n": 1.0,
+    "wg": [
+     1
+    ],
+    "alone": 177.3055,
+    "ov": 544.015,
+    "in_gemm": 466.98547500000006
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 18,
+    "gemm": 1.0136233926770826,
+    "first_cu_kernel": "OneShotAllGatherSdmaKernel_u32",
+    "gap_us": 0.241,
+    "first_end": 1.4813187968243948,
+    "tail": -0.4667131477140889
+   },
+   "slow": {
+    "n": 22,
+    "gemm": 1.6492965743486216,
+    "first_cu_kernel": "OneShotAllGatherSdmaKernel_u32",
+    "gap_us": -0.2205,
+    "first_end": 1.5073027454774541,
+    "tail": 0.15597611716897458
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 3,
+    "gemm_us": 591.6,
+    "ops": [
+     {
+      "t0": 11.9,
+      "t1": 553.1,
+      "queue": "1",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     },
+     {
+      "t0": 12.2,
+      "t1": 603.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 374.2,
+    "ops": [
+     {
+      "t0": 10.9,
+      "t1": 385.1,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 11.1,
+      "t1": 569.9,
+      "queue": "3",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 3,
+    "gemm_us": 602.7,
+    "ops": [
+     {
+      "t0": 11.5,
+      "t1": 583.9,
+      "queue": "3",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     },
+     {
+      "t0": 11.8,
+      "t1": 614.5,
+      "queue": "1",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_mori",
+  "label": "AllGather 256MB (M=1536) mori hipblaslt comm-holds-gemm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 91.197,
+  "gemm_ov": 143.8555,
+  "gemm_ov_max": 158.757,
+  "slow_share": 1.0,
+  "gemm_wake": 82.78450000000001,
+  "comm_alone": 177.065,
+  "comm_ov": 184.5165,
+  "sdma_share": 0.0,
+  "cu_share": 0.7604574938144705,
+  "ops": [
+   {
+    "name": "OneShotAllGatherSdmaKernel_u32",
+    "n": 1.0,
+    "wg": [
+     1
+    ],
+    "alone": 177.065,
+    "ov": 184.5165,
+    "in_gemm": 107.930325
+   }
+  ],
+  "modes": {
+   "slow": {
+    "n": 40,
+    "gemm": 1.578727523140017,
+    "first_cu_kernel": "OneShotAllGatherSdmaKernel_u32",
+    "gap_us": -73.262,
+    "first_end": 1.2143528294890524,
+    "tail": 0.38349191280376893
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 3,
+    "gemm_us": 143.9,
+    "ops": [
+     {
+      "t0": 9.4,
+      "t1": 194.4,
+      "queue": "3",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     },
+     {
+      "t0": 78.8,
+      "t1": 222.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     }
+    ]
+   },
+   "slow": {
+    "rank": 3,
+    "gemm_us": 143.9,
+    "ops": [
+     {
+      "t0": 9.4,
+      "t1": 194.4,
+      "queue": "3",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     },
+     {
+      "t0": 78.8,
+      "t1": 222.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_mori",
+  "label": "AllGather 256MB (M=3328) mori hipblaslt comm-then-gemm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 185.528,
+  "gemm_ov": 220.19,
+  "gemm_ov_max": 231.747,
+  "slow_share": 0.0,
+  "gemm_wake": 128.546,
+  "comm_alone": 177.185,
+  "comm_ov": 183.95600000000002,
+  "sdma_share": 0.0,
+  "cu_share": 0.29067220824937484,
+  "ops": [
+   {
+    "name": "OneShotAllGatherSdmaKernel_u32",
+    "n": 1.0,
+    "wg": [
+     1
+    ],
+    "alone": 177.185,
+    "ov": 183.95600000000002,
+    "in_gemm": 64.66915
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.1916953067268454,
+    "first_cu_kernel": "OneShotAllGatherSdmaKernel_u32",
+    "gap_us": -118.9435,
+    "first_end": 0.3502087428320798,
+    "tail": 0.8358978056151909
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 0,
+    "gemm_us": 220.4,
+    "ops": [
+     {
+      "t0": 9.1,
+      "t1": 197.3,
+      "queue": "1",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     },
+     {
+      "t0": 127.5,
+      "t1": 347.8,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 0,
+    "gemm_us": 220.4,
+    "ops": [
+     {
+      "t0": 9.1,
+      "t1": 197.3,
+      "queue": "1",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     },
+     {
+      "t0": 127.5,
+      "t1": 347.8,
+      "queue": "3",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_mori",
+  "label": "AllGather 256MB (M=6528) mori hipblaslt gemm-holds-comm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 367.8515,
+  "gemm_ov": 368.89300000000003,
+  "gemm_ov_max": 395.031,
+  "slow_share": 0.0,
+  "gemm_wake": 10.495999999999999,
+  "comm_alone": 176.5445,
+  "comm_ov": 440.15999999999997,
+  "sdma_share": 0.0,
+  "cu_share": 0.7006032860596523,
+  "ops": [
+   {
+    "name": "OneShotAllGatherSdmaKernel_u32",
+    "n": 1.0,
+    "wg": [
+     1
+    ],
+    "alone": 176.5445,
+    "ov": 440.15999999999997,
+    "in_gemm": 259.12025
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.0021497531576538,
+    "first_cu_kernel": "OneShotAllGatherSdmaKernel_u32",
+    "gap_us": 110.44550000000001,
+    "first_end": 1.4969869761377257,
+    "tail": -0.5036209048200252
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 369.6,
+    "ops": [
+     {
+      "t0": 9.5,
+      "t1": 379.0,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 120.2,
+      "t1": 561.3,
+      "queue": "3",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 369.6,
+    "ops": [
+     {
+      "t0": 9.5,
+      "t1": 379.0,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 120.2,
+      "t1": 561.3,
+      "queue": "3",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "step": "prof_mori",
+  "label": "AllGather 256MB (M=3328) mori hipblaslt gemm-then-comm",
+  "gemm_wg": [
+   256
+  ],
+  "gemm_alone": 185.668,
+  "gemm_ov": 186.5795,
+  "gemm_ov_max": 193.33,
+  "slow_share": 0.0,
+  "gemm_wake": 9.3045,
+  "comm_alone": 178.0265,
+  "comm_ov": 254.602,
+  "sdma_share": 0.0,
+  "cu_share": 0.41052679670830916,
+  "ops": [
+   {
+    "name": "OneShotAllGatherSdmaKernel_u32",
+    "n": 1.0,
+    "wg": [
+     1
+    ],
+    "alone": 178.0265,
+    "ov": 254.602,
+    "in_gemm": 74.55635
+   }
+  ],
+  "modes": {
+   "normal": {
+    "n": 40,
+    "gemm": 1.0009415875689518,
+    "first_cu_kernel": "OneShotAllGatherSdmaKernel_u32",
+    "gap_us": 110.0865,
+    "first_end": 1.972889908402196,
+    "tail": -0.9664304310401869
+   }
+  },
+  "timelines": {
+   "median": {
+    "rank": 1,
+    "gemm_us": 186.6,
+    "ops": [
+     {
+      "t0": 9.1,
+      "t1": 195.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 118.8,
+      "t1": 380.6,
+      "queue": "3",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     }
+    ]
+   },
+   "normal": {
+    "rank": 1,
+    "gemm_us": 186.6,
+    "ops": [
+     {
+      "t0": 9.1,
+      "t1": 195.7,
+      "queue": "2",
+      "wg": 256,
+      "name": "gemm",
+      "kind": "k"
+     },
+     {
+      "t0": 118.8,
+      "t1": 380.6,
+      "queue": "3",
+      "wg": 1,
+      "name": "OneShotAllGatherSdmaKernel_u32",
+      "kind": "k"
+     }
+    ]
+   }
+  }
+ }
+]
