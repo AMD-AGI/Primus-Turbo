@@ -1,0 +1,103 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 13:37:39.921000 11 torch/distributed/run.py:982] 
+W1201 13:37:39.921000 11 torch/distributed/run.py:982] *****************************************
+W1201 13:37:39.921000 11 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 13:37:39.921000 11 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+env: TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+tp: the forward chains' buffers are not registered windows, so ce is left to the bulk pairs
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+
+== tp  (us, max over ranks, 4 ranks)
+name                                                      variant     lead        gemm      comm    gemm_v    comm_v        ov   gemm@ov   comm@ov    hidden   speedup     check
+Llama-2-70B tp=4 seq=8192 bwd qkv AG(x) || dgrad          ce          none       176.0     148.2     176.0     107.4     271.1     270.5     267.3       36%     1.20x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv AG(x) || dgrad          ce          gemm       176.0     148.2     176.0     107.4     271.5     194.4     226.4       40%     1.19x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv RS(dx) || wgrad         ce          none       176.2     145.6     176.2     341.3     940.0     263.9     940.0     -424%     0.34x         -
+Llama-2-70B tp=4 seq=8192 bwd qkv RS(dx) || wgrad         ce          gemm       176.2     145.6     176.2     341.3     949.3     184.9     903.9     -475%     0.34x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up AG(x) || dgrad      ce          none       774.7     147.9     774.7     109.8     874.3     777.9     869.8       33%     1.06x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up AG(x) || dgrad      ce          gemm       774.7     147.9     774.7     109.8     900.1     900.1     686.5       15%     1.02x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up RS(dx) || wgrad     ce          none       811.8     146.1     811.8     340.1    1544.2    1184.2    1544.1     -401%     0.62x         -
+Llama-2-70B tp=4 seq=8192 bwd gate_up RS(dx) || wgrad     ce          gemm       811.8     146.1     811.8     340.1    1552.5     911.9    1347.4     -407%     0.62x         -
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+corrupted double-linked list
+W1201 13:37:46.282000 11 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 178 closing signal SIGTERM
+W1201 13:37:46.283000 11 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 179 closing signal SIGTERM
+W1201 13:37:46.283000 11 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 180 closing signal SIGTERM
+E1201 13:37:46.547000 11 torch/distributed/elastic/multiprocessing/api.py:1002] failed (exitcode: -6) local_rank: 0 (pid: 177) of binary: /opt/venv/bin/python3
+Traceback (most recent call last):
+  File "/opt/venv/bin/torchrun", line 10, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 380, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1138, in main
+    run(args)
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1129, in run
+    elastic_launch(
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 197, in __call__
+    return launch_agent(
+           ^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 386, in launch_agent
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=====================================================
+/runs/ce3/bench.py FAILED
+-----------------------------------------------------
+Failures:
+[1]:
+  time      : 2026-12-01_13:37:46
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 1 (local_rank: 1)
+  exitcode  : -15 (pid: 178)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 178
+[2]:
+  time      : 2026-12-01_13:37:46
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 2 (local_rank: 2)
+  exitcode  : -15 (pid: 179)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 179
+[3]:
+  time      : 2026-12-01_13:37:46
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 3 (local_rank: 3)
+  exitcode  : -15 (pid: 180)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 180
+-----------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  time      : 2026-12-01_13:37:46
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 0 (local_rank: 0)
+  exitcode  : -6 (pid: 177)  (SIGABRT)
+  error_file: <N/A>
+  traceback : Signal 6 (SIGABRT) received by PID 177
+=====================================================

@@ -1,0 +1,11 @@
+[gpulock 13:37:38] REMINDER you are in exclusive mode on gpu0,1,2,3 since 13:20 (16m39s), planned for 1h; 2 job(s) of other users wait. End it as soon as you are done: gpulock exclusive --end
+[gpulock 13:37:38] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-ovbench-ce3 --ipc host --network host --privileged --group-add video --cap-add SYS_PTRAC
+=== 13:37:38 ce_tp [-] --cases tp --variants ce --skip-fused
+=== 13:37:46 ce_tp exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 13:37:46 ce_moe_kimi [-] --cases moe --variants ce --moe-models Kimi-K2 --deepep-cus
+=== 13:37:58 ce_moe_kimi exit 0
+[gpulock 13:37:58] done: exit 0, lock wait 0s, ran 19s; no other process on the locked GPUs
+[gpulock 13:37:58] REMINDER exclusive mode is still on and you have no further job queued. Other users go on after 5m without a job of yours, and the mode ends by itself after 15m. If you are done, end it now: gpulock exclusive --end

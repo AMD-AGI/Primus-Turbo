@@ -1,0 +1,3 @@
+# ce scenarios that ce2 lost to the window-free crash: windows now stay registered until exit
+ce_tp       300 - --cases tp --variants ce --skip-fused
+ce_moe_kimi 300 - --cases moe --variants ce --moe-models Kimi-K2 --deepep-cus

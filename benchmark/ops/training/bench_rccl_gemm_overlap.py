@@ -156,17 +156,15 @@ def _librccl():
     lib = _loaded_lib("librccl")
     vp, sz = ctypes.c_void_p, ctypes.c_size_t
     lib.ncclMemAlloc.argtypes = [ctypes.POINTER(vp), sz]
-    lib.ncclMemFree.argtypes = [vp]
     lib.ncclCommWindowRegister.argtypes = [vp, vp, sz, ctypes.POINTER(vp), ctypes.c_int]
-    lib.ncclCommWindowDeregister.argtypes = [vp, vp]
     return lib
 
 
 class Window:
     """A tensor like ``like`` (and holding its values) in ``ncclMemAlloc`` memory registered as a
     symmetric window of ``group``'s communicator. torch's ``register_mem_pool(symm=True)`` does the
-    same, but its NCCL allocator is not built for RCCL. Registering and ``free()`` are collective:
-    every rank calls them for the same sizes in the same order."""
+    same, but its NCCL allocator is not built for RCCL. Registering is collective: every rank creates
+    the same sizes in the same order."""
 
     def __init__(self, group, like):
         self.lib = _librccl()
@@ -192,10 +190,9 @@ class Window:
             raise RuntimeError(f"{what} returned ncclResult {err}")
 
     def free(self):
+        # On RCCL 2.32 ncclMemFree fails after ncclCommWindowDeregister (ncclUnhandledCudaError) and the
+        # process then aborts on a corrupted heap, so the window stays registered until the process exits
         self.tensor = None
-        self._check(self.lib.ncclCommWindowDeregister(self.comm, self.win), "ncclCommWindowDeregister")
-        # RCCL 2.32 fails ncclMemFree on a deregistered window (ncclUnhandledCudaError): the memory leaks
-        self.lib.ncclMemFree(self.ptr)
 
 
 def cu_masked_stream(reserve, num_cus):
