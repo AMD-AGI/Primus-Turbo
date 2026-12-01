@@ -161,6 +161,8 @@ def emit_dualwave_swp_body(ctx, traits, next_job=None, q_raw=None):
 
     if const_expr(traits.PV_MFMA16):
         l_row_init = ctx.c_zero_l16
+    elif const_expr(traits.DUALWAVE_SWP_MFMA_ROWSUM and traits.LSE_FP32_SUM):
+        l_row_init = ctx.c_zero_v5f32
     elif const_expr(traits.DUALWAVE_SWP_MFMA_ROWSUM):
         l_row_init = ctx.c_zero_v4f32
     else:
@@ -1034,8 +1036,9 @@ def emit_dualwave_swp_body(ctx, traits, next_job=None, q_raw=None):
         # finalize_o_scale folds the learned sink into the denominator when HAS_SINK
         # (else it is the plain 1/l path, byte-identical) and returns the (max, denom)
         # to record as LSE.
+        l_lse = ctx.finish_lse_sum(l_row) if const_expr(traits.LSE_FP32_SUM) else None
         l_row = ctx.finish_row_sum(l_row)
-        o_scale, m_lse, l_lse = ctx.finalize_o_scale(m_row, l_row)
+        o_scale, m_lse, l_lse = ctx.finalize_o_scale(m_row, l_row, l_lse)
         ctx.scale_o(v_o, o_scale)
 
         _s_barrier()
