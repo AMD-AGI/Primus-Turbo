@@ -172,6 +172,7 @@ def nt_gemm_tile(
     issue_first: bool = False,
     lds_cosched: bool = False,
     edge_a_cache_modifier: int = 0,
+    a_byte_off=None,
 ):
     """One ``tile_m x tile_n`` block; must be called by all ``m_warp * n_warp`` waves.
 
@@ -191,6 +192,8 @@ def nt_gemm_tile(
     sub-step, holding the running sub-step's fragments live to its end.
     ``edge_a_cache_modifier`` (gather only) is the cache policy of the first and the last k-tile's A
     loads, where a gathered row can share a cache line with its neighbour (see ``GATHER_LINE_BYTES``).
+    ``a_byte_off`` (dense only, i64) replaces ``a_row0 * lda`` as the tile's byte offset from
+    ``gA_base``; it may be negative, so a tile can read A from another allocation.
     """
     KB = tile_k * EB
     KSB = WMMA_K * EB
@@ -292,7 +295,11 @@ def nt_gemm_tile(
                 fallback = row
             a_off.append(row * fx.Int32(lda * EB) + c16 * fx.Int32(16) + fx.Int32(A_BIAS - i * RPI * LDS_ROW))
     else:
-        gt_a = _gv(gA_base, fx.Int64(a_row0) * lda_b, (tile_m, KB), (KB, 1))
+        if const_expr(a_byte_off is None):
+            a_off = fx.Int64(a_row0) * lda_b
+        else:
+            a_off = a_byte_off
+        gt_a = _gv(gA_base, a_off, (tile_m, KB), (KB, 1))
         atom_a = _tdm(gt_a, m_ext, lda_b)
 
     def issue(s, kt, prologue=False):

@@ -1,0 +1,145 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""gfx1250 tensor-parallel all-gather + GEMM (``fused_collective_gemm.gfx1250``) against its parts:
+``out = all_gather(a) @ w.T`` with ``a`` ``[M, K]`` per rank (sequence parallel), ``w`` ``[N, K]`` this
+rank's weight rows (the column-parallel QKV / gate-up projections).
+
+Columns (us, ranks aligned by a barrier, the launch queued behind a GPU sleep so host time is hidden,
+median of iterations, max over ranks):
+
+    gemm      the GEMM over the gathered rows alone (hipBLASLt)
+    ag        RCCL ``all_gather_into_tensor`` alone (default algorithm)
+    sum       gemm + ag
+    serial    RCCL all-gather, then the GEMM
+    fused     ``ag_gemm_sdma``: the all-gather on the copy engines, inside one GEMM launch
+    speedup   serial / fused
+
+    torchrun --nproc_per_node 4 benchmark/ops/training/bench_ag_gemm_gfx1250.py
+"""
+
+import argparse
+import json
+import os
+import statistics
+
+import torch
+import torch.distributed as dist
+
+from primus_turbo.flydsl.fused_collective_gemm.gfx1250.ag_gemm_kernel import (
+    ag_gemm_sdma,
+)
+
+# (name, hidden, column-parallel output features before the TP split)
+LAYERS = {
+    "llama3-70b qkv": (8192, (64 + 2 * 8) * 128),
+    "llama3-70b gate_up": (8192, 2 * 28672),
+    "llama3-8b qkv": (4096, (32 + 2 * 8) * 128),
+    "llama3-8b gate_up": (4096, 2 * 14336),
+    "qwen2.5-32b gate_up": (5120, 2 * 27648),
+}
+
+
+def timeit(fn, group, warmup=5, iters=30):
+    times = []
+    for it in range(warmup + iters):
+        torch.cuda.synchronize()
+        dist.barrier(group=group, device_ids=[torch.cuda.current_device()])
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
+            enable_timing=True
+        )
+        torch.cuda._sleep(2_000_000)
+        start.record()
+        fn()
+        end.record()
+        torch.cuda.synchronize()
+        if it >= warmup:
+            times.append(start.elapsed_time(end) * 1e3)
+    t = torch.tensor([statistics.median(times)], device="cuda")
+    dist.all_reduce(t, op=dist.ReduceOp.MAX, group=group)
+    return t.item()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--layers", nargs="+", default=list(LAYERS), choices=list(LAYERS)
+    )
+    parser.add_argument(
+        "--seq",
+        nargs="+",
+        type=int,
+        default=[16384, 32768],
+        help="tokens of the whole sequence",
+    )
+    parser.add_argument("--chunks", type=int, default=4)
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="also print one JSON line per shape (rank 0)",
+    )
+    args = parser.parse_args()
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
+    dist.init_process_group("nccl")
+    group = dist.group.WORLD
+    n, rank = group.size(), group.rank()
+    if rank == 0:
+        print(
+            f"{'layer':<22}{'seq':>7}{'M':>6}{'N':>7}{'K':>6}"
+            + "".join(f"{c:>9}" for c in COLS)
+        )
+    for layer in args.layers:
+        K, n_total = LAYERS[layer]
+        N = n_total // n
+        for seq in args.seq:
+            M = seq // n
+            a = (torch.randn(M, K, device="cuda") * 0.02).bfloat16()
+            w = (torch.randn(N, K, device="cuda") * 0.02).bfloat16()
+            gathered = torch.empty(n * M, K, dtype=torch.bfloat16, device="cuda")
+            out = torch.empty(n * M, N, dtype=torch.bfloat16, device="cuda")
+
+            def serial():
+                dist.all_gather_into_tensor(gathered, a, group=group)
+                torch.matmul(gathered, w.t(), out=out)
+
+            t = dict(
+                gemm=timeit(lambda: torch.matmul(gathered, w.t(), out=out), group),
+                ag=timeit(
+                    lambda: dist.all_gather_into_tensor(gathered, a, group=group), group
+                ),
+            )
+            t["sum"] = t["gemm"] + t["ag"]
+            t["serial"] = timeit(serial, group)
+            t["fused"] = timeit(
+                lambda: ag_gemm_sdma(a, w, group, out=out, chunks=args.chunks), group
+            )
+            t["speedup"] = t["serial"] / t["fused"]
+            if rank == 0:
+                print(
+                    f"{layer:<22}{seq:>7}{M:>6}{N:>7}{K:>6}"
+                    + "".join(
+                        f"{t[c]:>9.1f}" if c != "speedup" else f"{t[c]:>9.3f}"
+                        for c in COLS
+                    )
+                )
+                if args.json:
+                    print(
+                        "JSON "
+                        + json.dumps(
+                            dict(layer=layer, seq=seq, n=n, M=M, N=N, K=K, **t)
+                        )
+                    )
+            del a, w, gathered, out
+            torch.cuda.empty_cache()
+    dist.destroy_process_group()
+
+
+COLS = ("gemm", "ag", "sum", "serial", "fused", "speedup")
+
+if __name__ == "__main__":
+    main()
