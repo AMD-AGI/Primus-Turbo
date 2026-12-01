@@ -1,0 +1,14 @@
+[gpulock 16:36:40] gpu0,1,2,3 locked; running: docker run --rm --name xiaompen-mori-mori1 --ipc host --network host --privileged --group-add video --cap-add SYS_PTRACE
+=== 16:36:40 env 
+=== 16:36:45 env exit 0
+=== 16:36:45 ag --mb 64 256
+=== 16:36:50 ag exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=== 16:36:50 gemm_ag 
+=== 16:36:55 gemm_ag exit 1
+Traceback (most recent call last):
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+[gpulock 16:36:55] done: exit 0, lock wait 0s, ran 15s; no other process on the locked GPUs

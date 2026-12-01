@@ -1,0 +1,5 @@
+{"stage": "env", "mori": "1.2.5", "torch": "2.14.0+rocm10.3.0a20261124", "hip": "7.18.26470", "arch": "gfx1250", "agents": ["gfx1250"], "cus": 256}
+{"stage": "env", "what": "import mori.ccl", "ok": true}
+{"stage": "env", "what": "import mori.cco", "ok": true}
+{"stage": "env", "what": "import mori.shmem", "ok": true}
+{"stage": "env", "what": "mori.ccl exports", "names": ["HostProxyHierAllGather", "hier_allgather_reference", "inter_node_ring_reference"]}
