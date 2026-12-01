@@ -1,0 +1,49 @@
+=== 21:44:43 bash -c cd /w && for cfg in '4096 2560 8192 2 0' '4096 2560 8192 2 1' '8192 2560 8192 2 0' '8192 2560 8192 2 1'; do timeout -k 10 150 torchrun --nproc_per_node 4 --master_port 29896 /runs/probe_ag_ts.py $cfg > /runs/probe_ag_ts/p.log 2>&1; echo rc=$?; grep -a 'RESULT\|rror' /runs/probe_ag_ts/p.log | grep -v 'parts all.*$' | head -0; grep -a 'RESULT\|rror' /runs/probe_ag_ts/p.log | tail -24; done
+RESULT seg 0 parts all chunks 2 M 4096 N 2560 K 8192: call 357 us, last tile end 347 us
+RESULT   own : n  160 start med      0 max      1 | wait med     0 max     1 | body med    98 | end max    106
+RESULT   c0  : n  240 start med     96 max    198 | wait med     1 max   101 | body med    94 | end max    293
+RESULT   c1  : n  240 start med    195 max    275 | wait med     1 max    83 | body med    93 | end max    347
+RESULT seg 0 parts gemm chunks 2 M 4096 N 2560 K 8192: call 298 us, last tile end 294 us
+RESULT   own : n  160 start med      0 max      1 | wait med     0 max     1 | body med   101 | end max    107
+RESULT   c0  : n  240 start med    100 max    106 | wait med     1 max     2 | body med   105 | end max    211
+RESULT   c1  : n  240 start med    206 max    211 | wait med     1 max     2 | body med    82 | end max    294
+RESULT seg 0 parts all chunks 2 M 4096 N 2560 K 8192: call 357 us, last tile end 346 us
+RESULT   own : n  160 start med      0 max      1 | wait med     0 max     1 | body med    97 | end max    101
+RESULT   c0  : n  240 start med     96 max    191 | wait med     1 max    96 | body med    94 | end max    286
+RESULT   c1  : n  240 start med    190 max    277 | wait med     1 max    81 | body med    93 | end max    346
+RESULT seg 1 parts all chunks 2 M 4096 N 2560 K 8192: call 311 us, last tile end 299 us
+RESULT   own : n  160 start med      0 max      1 | wait med     0 max     1 | body med    93 | end max    100
+RESULT   c0  : n  240 start med     93 max    100 | wait med     1 max    94 | body med   104 | end max    206
+RESULT   c1  : n  240 start med    197 max    206 | wait med     1 max    82 | body med    90 | end max    299
+RESULT seg 1 parts gemm chunks 2 M 4096 N 2560 K 8192: call 303 us, last tile end 298 us
+RESULT   own : n  160 start med      0 max      1 | wait med     0 max     1 | body med   101 | end max    108
+RESULT   c0  : n  240 start med    101 max    108 | wait med     1 max     1 | body med   105 | end max    217
+RESULT   c1  : n  240 start med    207 max    217 | wait med     1 max     2 | body med    82 | end max    298
+RESULT seg 1 parts all chunks 2 M 4096 N 2560 K 8192: call 305 us, last tile end 294 us
+RESULT   own : n  160 start med      0 max      1 | wait med     0 max     1 | body med    94 | end max     99
+RESULT   c0  : n  240 start med     93 max    100 | wait med     1 max    93 | body med    98 | end max    200
+RESULT   c1  : n  240 start med    192 max    201 | wait med     1 max    91 | body med    93 | end max    294
+RESULT seg 0 parts all chunks 2 M 8192 N 2560 K 8192: call 572 us, last tile end 561 us
+RESULT   own : n  320 start med      0 max    107 | wait med     0 max     2 | body med   103 | end max    203
+RESULT   c0  : n  480 start med    199 max    300 | wait med     1 max    65 | body med   100 | end max    402
+RESULT   c1  : n  480 start med    392 max    474 | wait med     1 max    34 | body med    91 | end max    561
+RESULT seg 0 parts gemm chunks 2 M 8192 N 2560 K 8192: call 513 us, last tile end 509 us
+RESULT   own : n  320 start med      0 max    103 | wait med     0 max     1 | body med   101 | end max    205
+RESULT   c0  : n  480 start med    199 max    307 | wait med     1 max     1 | body med   100 | end max    408
+RESULT   c1  : n  480 start med    402 max    411 | wait med     1 max     2 | body med    98 | end max    509
+RESULT seg 0 parts all chunks 2 M 8192 N 2560 K 8192: call 580 us, last tile end 570 us
+RESULT   own : n  320 start med      0 max    108 | wait med     0 max     1 | body med   104 | end max    196
+RESULT   c0  : n  480 start med    193 max    295 | wait med     1 max    73 | body med   100 | end max    395
+RESULT   c1  : n  480 start med    388 max    486 | wait med     1 max    37 | body med    91 | end max    570
+RESULT seg 1 parts all chunks 2 M 8192 N 2560 K 8192: call 4329 us, last tile end 4312 us
+RESULT   own : n  320 start med      0 max    115 | wait med     0 max     1 | body med   108 | end max    193
+RESULT   c0  : n  480 start med    188 max    827 | wait med     1 max  3848 | body med    85 | end max   4053
+RESULT   c1  : n  480 start med   4051 max   4238 | wait med     1 max  3688 | body med    95 | end max   4312
+RESULT seg 1 parts gemm chunks 2 M 8192 N 2560 K 8192: call 530 us, last tile end 526 us
+RESULT   own : n  320 start med      0 max    104 | wait med     0 max     2 | body med   102 | end max    219
+RESULT   c0  : n  480 start med    213 max    314 | wait med     1 max     2 | body med   100 | end max    422
+RESULT   c1  : n  480 start med    413 max    433 | wait med     1 max     2 | body med    96 | end max    526
+RESULT seg 1 parts all chunks 2 M 8192 N 2560 K 8192: call 570 us, last tile end 559 us
+RESULT   own : n  320 start med      0 max    107 | wait med     0 max     2 | body med   105 | end max    194
+RESULT   c0  : n  480 start med    190 max    291 | wait med     1 max    57 | body med   101 | end max    393
+RESULT   c1  : n  480 start med    384 max    470 | wait med     1 max    37 | body med    92 | end max    559

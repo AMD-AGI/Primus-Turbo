@@ -1,0 +1,79 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 19:23:09.126000 2872 torch/distributed/run.py:982] 
+W1201 19:23:09.126000 2872 torch/distributed/run.py:982] *****************************************
+W1201 19:23:09.126000 2872 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1201 19:23:09.126000 2872 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1201 19:23:10.514000 3040 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1201 19:23:10.520000 3039 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1201 19:23:10.541000 3038 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1201 19:23:10.545000 3041 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1201 19:23:10.584000 3040 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1201 19:23:10.584000 3040 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1201 19:23:10.584000 3040 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1201 19:23:10.584000 3040 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1201 19:23:10.584000 3040 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1201 19:23:10.584000 3040 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1201 19:23:10.593000 3039 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1201 19:23:10.594000 3039 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1201 19:23:10.594000 3039 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1201 19:23:10.594000 3039 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1201 19:23:10.594000 3039 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1201 19:23:10.594000 3039 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1201 19:23:10.616000 3038 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1201 19:23:10.616000 3038 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1201 19:23:10.616000 3038 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1201 19:23:10.616000 3038 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1201 19:23:10.616000 3038 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1201 19:23:10.616000 3038 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1201 19:23:10.623000 3041 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1201 19:23:10.623000 3041 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1201 19:23:10.623000 3041 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1201 19:23:10.623000 3041 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1201 19:23:10.623000 3041 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1201 19:23:10.623000 3041 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+layer                     seq     M      N     K     gemm       ag      sum   serial    fused  speedup    fgemm    fcomm
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+llama3-70b qkv          16384  4096   2560  8192    298.0    393.7    691.8    667.7    332.5    2.008    303.7    154.6
+JSON {"layer": "llama3-70b qkv", "seq": 16384, "n": 4, "M": 4096, "N": 2560, "K": 8192, "gemm": 298.0459899902344, "ag": 393.7304992675781, "sum": 691.7764892578125, "serial": 667.719970703125, "fused": 332.51898193359375, "speedup": 2.0080657255123953, "fgemm": 303.7145080566406, "fcomm": 154.59149169921875}
+llama3-70b qkv          32768  8192   2560  8192    568.5    377.4    945.9    952.1    613.4    1.552    541.2    312.4
+JSON {"layer": "llama3-70b qkv", "seq": 32768, "n": 4, "M": 8192, "N": 2560, "K": 8192, "gemm": 568.4714965820312, "ag": 377.406005859375, "sum": 945.8775024414062, "serial": 952.1449584960938, "fused": 613.4185180664062, "speedup": 1.552194676967705, "fgemm": 541.1904907226562, "fcomm": 312.447998046875}
+llama3-70b gate_up      16384  4096  14336  8192   1615.8    407.5   2023.3   2000.6   1502.9    1.331   1493.4    155.1
+JSON {"layer": "llama3-70b gate_up", "seq": 16384, "n": 4, "M": 4096, "N": 14336, "K": 8192, "gemm": 1615.819091796875, "ag": 407.4704895019531, "sum": 2023.2895812988281, "serial": 2000.574462890625, "fused": 1502.8514404296875, "speedup": 1.3311857772972098, "fgemm": 1493.416015625, "fcomm": 155.072509765625}
+llama3-70b gate_up      32768  8192  14336  8192   3309.5    377.8   3687.3   3680.1   3031.4    1.214   3002.5    311.4
+JSON {"layer": "llama3-70b gate_up", "seq": 32768, "n": 4, "M": 8192, "N": 14336, "K": 8192, "gemm": 3309.473876953125, "ag": 377.8265075683594, "sum": 3687.3003845214844, "serial": 3680.089111328125, "fused": 3031.41845703125, "speedup": 1.2139825509052735, "fgemm": 3002.514404296875, "fcomm": 311.4259948730469}
+llama3-8b qkv           16384  4096   1536  4096     97.7    272.5    370.2    360.4    145.6    2.476    103.8     89.5
+JSON {"layer": "llama3-8b qkv", "seq": 16384, "n": 4, "M": 4096, "N": 1536, "K": 4096, "gemm": 97.68599700927734, "ag": 272.5484924316406, "sum": 370.23448944091797, "serial": 360.44049072265625, "fused": 145.5780029296875, "speedup": 2.4759268809089576, "fgemm": 103.7760009765625, "fcomm": 89.4939956665039}
+llama3-8b qkv           32768  8192   1536  4096    188.7    403.2    592.0    581.6    229.6    2.533    171.5    167.3
+JSON {"layer": "llama3-8b qkv", "seq": 32768, "n": 4, "M": 8192, "N": 1536, "K": 4096, "gemm": 188.7429962158203, "ag": 403.2244873046875, "sum": 591.9674835205078, "serial": 581.6315307617188, "fused": 229.58349609375, "speedup": 2.5334204795113435, "fgemm": 171.51649475097656, "fcomm": 167.29049682617188}
+llama3-8b gate_up       16384  4096   7168  4096    433.7    267.6    701.3    695.4    409.4    1.698    377.7     89.7
+JSON {"layer": "llama3-8b gate_up", "seq": 16384, "n": 4, "M": 4096, "N": 7168, "K": 4096, "gemm": 433.70947265625, "ag": 267.56097412109375, "sum": 701.2704467773438, "serial": 695.4010009765625, "fused": 409.4329833984375, "speedup": 1.698448901709115, "fgemm": 377.7250061035156, "fcomm": 89.65499877929688}
+llama3-8b gate_up       32768  8192   7168  4096    847.6    404.0   1251.6   1241.0    770.6    1.610    742.7    167.9
+JSON {"layer": "llama3-8b gate_up", "seq": 32768, "n": 4, "M": 8192, "N": 7168, "K": 4096, "gemm": 847.5885009765625, "ag": 403.9649963378906, "sum": 1251.5534973144531, "serial": 1241.0, "fused": 770.593994140625, "speedup": 1.6104459799014876, "fgemm": 742.7315063476562, "fcomm": 167.85150146484375}
+qwen2.5-32b gate_up     16384  4096  13824  5120   1049.2    301.7   1350.8   1342.3    925.1    1.451    940.0    106.3
+JSON {"layer": "qwen2.5-32b gate_up", "seq": 16384, "n": 4, "M": 4096, "N": 13824, "K": 5120, "gemm": 1049.1910400390625, "ag": 301.6524963378906, "sum": 1350.8435363769531, "serial": 1342.2515869140625, "fused": 925.146484375, "speedup": 1.450853037420172, "fgemm": 939.9674682617188, "fcomm": 106.2594985961914}
+qwen2.5-32b gate_up     32768  8192  13824  5120   2000.6    254.3   2255.0   2269.4   1833.9    1.237   1825.3    201.7
+JSON {"layer": "qwen2.5-32b gate_up", "seq": 32768, "n": 4, "M": 8192, "N": 13824, "K": 5120, "gemm": 2000.635009765625, "ag": 254.34100341796875, "sum": 2254.9760131835938, "serial": 2269.37744140625, "fused": 1833.867919921875, "speedup": 1.2374814002433328, "fgemm": 1825.29248046875, "fcomm": 201.70199584960938}
