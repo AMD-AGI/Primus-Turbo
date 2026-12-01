@@ -23,7 +23,7 @@ Two groups:
   bit for bit against the same call with the key switched off -- every keyed value moves a schedule, never
   an address or an accumulation order -- and the forward at 64 experts, where the key declines.
 
-Listed in ``tests/conftest.py``'s ``_GFX1250_ENABLED_TESTS``, without which it never runs on gfx1250.
+It runs on gfx1250 because its name carries the ``gfx1250`` tag (``tests/conftest.py``); without it, it would be skipped there.
 """
 
 import inspect
