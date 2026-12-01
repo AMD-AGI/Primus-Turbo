@@ -383,6 +383,8 @@ class SymmBuffer:
         self._combine_parity = torch.zeros(1, dtype=torch.int64, device="cuda")
         self._combine_expected = torch.zeros(2, dtype=torch.int64, device="cuda")
         self._reduce_expected = torch.zeros(2, dtype=torch.int64, device="cuda")
+        # the combine's fold-row chunk counter; the combine's epoch bump kernel rearms it every launch
+        self._combine_chunk_counter = torch.zeros(1, dtype=torch.int32, device="cuda")
         self._sym_buffer = None  # cached so its peer-delta table stays alive with this heap
 
     def get_sym_buffer(self) -> SymBuffer:
