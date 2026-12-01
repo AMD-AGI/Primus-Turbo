@@ -897,7 +897,7 @@ __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NVL_PEERS) * kWarp
                     if (lane_id == src_rdma_rank and
                         cached_rdma_channel_head == cached_rdma_channel_tail)
                         cached_rdma_channel_tail = static_cast<int>(
-                            ld_relaxed_sys_global(rdma_channel_tail.buffer(src_rdma_rank)));
+                            ld_acquire_sys_global(rdma_channel_tail.buffer(src_rdma_rank)));
                     if (shfl_sync(cached_rdma_channel_tail > cached_rdma_channel_head,
                                   src_rdma_rank))
                         break;
@@ -992,7 +992,7 @@ __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NVL_PEERS) * kWarp
             // Move tail index
             syncwarp();
             if (lane_id == 0)
-                st_relaxed_sys_global(nvl_channel_tail.buffer(), cached_nvl_channel_tail);
+                st_release_sys_global(nvl_channel_tail.buffer(), cached_nvl_channel_tail);
         }
 
         // Retired
@@ -1088,7 +1088,7 @@ __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NVL_PEERS) * kWarp
                 // Ready to copy
                 if (cached_channel_head_idx != cached_channel_tail_idx)
                     break;
-                cached_channel_tail_idx = ld_relaxed_sys_global(nvl_channel_tail.buffer());
+                cached_channel_tail_idx = ld_acquire_sys_global(nvl_channel_tail.buffer());
 
                 // Timeout check
                 long long int elapsed_time =
@@ -1145,7 +1145,7 @@ __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NVL_PEERS) * kWarp
             // Move queue
             syncwarp();
             if (lane_id == 0)
-                st_relaxed_sys_global(nvl_channel_head.buffer(), cached_channel_head_idx);
+                st_release_sys_global(nvl_channel_head.buffer(), cached_channel_head_idx);
         }
     }
     rocshmem::rocshmem_wg_ctx_destroy(&ctx);
@@ -1157,8 +1157,26 @@ __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NVL_PEERS) * kWarp
         const auto clean_end       = num_worst_tokens * num_topk;
         const auto clean_stride    = static_cast<int>(gridDim.x) * num_threads;
 #pragma unroll
-        for (int i = clean_start + thread_id; i < clean_end; i += clean_stride)
+        for (int i = clean_start + thread_id; recv_topk_idx != nullptr && i < clean_end; i += clean_stride)
             recv_topk_idx[i] = -1;
+
+        // Zero the payload of the rows past the received tokens too (as the intranode kernel does with
+        // clean_recv_payload): JAX arrays must be fully defined, XLA may read every element, and stale memory there
+        // made the loss NaN after the first step of an EP16 MaxText run
+        const auto first  = static_cast<int64_t>(num_recv_tokens);
+        const auto stride = static_cast<int64_t>(clean_stride);
+        const auto tid    = static_cast<int64_t>(sm_id) * num_threads + thread_id;
+        for (int64_t i = first * hidden_int4 + tid; i < static_cast<int64_t>(num_worst_tokens) * hidden_int4;
+             i += stride)
+            recv_x[i] = make_int4(0, 0, 0, 0);
+        if (recv_topk_weights != nullptr)
+            for (int64_t i = first * num_topk + tid; i < static_cast<int64_t>(num_worst_tokens) * num_topk;
+                 i += stride)
+                recv_topk_weights[i] = 0.0f;
+        if (recv_x_scales != nullptr)
+            for (int64_t i = first * num_scales + tid; i < static_cast<int64_t>(num_worst_tokens) * num_scales;
+                 i += stride)
+                recv_x_scales[i] = 0.0f;
     }
 }
 
@@ -1651,7 +1669,7 @@ __global__ void __launch_bounds__(kBlockThreads, 1)
             // Move queue tail
             syncwarp();
             if (lane_id < kNumRDMARanks and is_lane_ready)
-                st_relaxed_sys_global(nvl_channel_tail.buffer() + lane_id, cached_channel_tail_idx);
+                st_release_sys_global(nvl_channel_tail.buffer() + lane_id, cached_channel_tail_idx);
         }
     } else {
         auto lane_id = get_lane_id() % kWarpHyb;
@@ -1849,7 +1867,7 @@ __global__ void __launch_bounds__(kBlockThreads, 1)
                     start_time = wall_clock64();
                     while (cached_nvl_channel_tail_idx <= expected_head) {
                         cached_nvl_channel_tail_idx =
-                            ld_relaxed_sys_global(nvl_channel_tail.buffer(lane_id));
+                            ld_acquire_sys_global(nvl_channel_tail.buffer(lane_id));
                         // Timeout check
                         long long int elapsed_time =
                             wall_clock64() > start_time ? wall_clock64() - start_time : 0;
@@ -1970,7 +1988,7 @@ __global__ void __launch_bounds__(kBlockThreads, 1)
                 auto start_time = wall_clock64();
                 while (cached_channel_tail_idx <= expected_head) {
                     cached_channel_tail_idx =
-                        static_cast<int>(ld_relaxed_sys_global(rdma_channel_tail.buffer(lane_id)));
+                        static_cast<int>(ld_acquire_sys_global(rdma_channel_tail.buffer(lane_id)));
 
                     // Timeout check
                     long long int elapsed_time =
@@ -2064,7 +2082,7 @@ __global__ void __launch_bounds__(kBlockThreads, 1)
                                                                  [dst_nvl_rank]);
                         if (min_head != std::numeric_limits<int>::max() and
                             min_head > last_nvl_head[i] and lane_id < NUM_MAX_NVL_PEERS)
-                            st_relaxed_sys_global(nvl_channel_head.buffer_by(dst_nvl_rank) + i,
+                            st_release_sys_global(nvl_channel_head.buffer_by(dst_nvl_rank) + i,
                                                   last_nvl_head[i] = min_head);
                     }
                 }

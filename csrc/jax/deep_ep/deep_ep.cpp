@@ -797,7 +797,10 @@ void Buffer::InternodeDispatch(
                     : gbl_channel_prefix_matrix.value()->typed_data(),
         cached_mode ? cached_recv_gbl_rank_prefix_sum->typed_data()
                     : recv_gbl_rank_prefix_sum.value()->typed_data(),
-        is_token_in_rank.typed_data(), num_tokens, num_worst_tokens, hidden_int4, num_scales,
+        is_token_in_rank.typed_data(), num_tokens,
+        // the receive buffers' row count (cached mode: the forward dispatch's), whose rows past the received tokens
+        // the kernel zeroes: XLA buffers must not hold uninitialized memory
+        num_worst_tokens > 0 ? static_cast<int>(recv_x->dimensions()[0]) : 0, hidden_int4, num_scales,
         num_topk, num_experts, scale_token_stride, scale_hidden_stride, rdma_buffer_ptr_,
         config.num_max_rdma_chunked_send_tokens, config.num_max_rdma_chunked_recv_tokens,
         buffer_ptrs_gpu_, config.num_max_nvl_chunked_send_tokens,
