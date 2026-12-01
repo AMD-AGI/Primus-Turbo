@@ -110,8 +110,12 @@ def main():
     parser.add_argument(
         "--chunks", type=int, default=None, help="sdma: pieces per peer push (default: the op's)"
     )
+    parser.add_argument("--num-push", type=int, default=None, help="pushing workgroups (default: the op's)")
     parser.add_argument(
-        "--num-push", type=int, default=None, help="cu: pushing workgroups (default: the op's)"
+        "--head",
+        type=int,
+        default=None,
+        help="sdma: m-blocks per rank pushed by compute units (default: the op's)",
     )
     parser.add_argument("--json", action="store_true", help="also print one JSON line per shape (rank 0)")
     parser.add_argument("--breakdown", action="store_true", help="also time the fused GEMM and pushes alone")
@@ -119,7 +123,7 @@ def main():
     op, kwargs = (
         (ag_gemm_cu, dict(num_push=args.num_push))
         if args.op == "cu"
-        else (ag_gemm_sdma, dict(chunks=args.chunks))
+        else (ag_gemm_sdma, dict(chunks=args.chunks, head=args.head, num_push=args.num_push))
     )
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))

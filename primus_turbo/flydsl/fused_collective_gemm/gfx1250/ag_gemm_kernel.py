@@ -18,7 +18,9 @@ the full ``b`` ``[N, K]``. Each rank's rows reach every peer's bank in pieces, e
 flag ``(src, piece)`` raised to the call's epoch:
 
     ``ag_gemm_sdma``  the copy engines push ``CHUNKS`` pieces per peer (``sdma.py``); no compute
-                      unit takes part in the all-gather.
+                      unit takes part in the all-gather unless ``head`` > 0: then the launch's first
+                      ``num_push`` workgroups push the first ``head`` m-blocks as ``ag_gemm_cu`` does
+                      and the copy engines the rest.
     ``ag_gemm_cu``    the launch's first ``num_push`` workgroups move the rows into the peers' banks
                       over XGMI with the Tensor Data Mover, ``tile_m / split`` rows to one peer at a
                       time, in row order.
@@ -65,6 +67,7 @@ from primus_turbo.flydsl.mega.gfx1250.prims import (
 )
 
 AG_FLAG_REGION = 0
+AG_HEAD_FLAG_REGION = 2
 
 
 def _addr(p):
@@ -118,48 +121,91 @@ def _ag_tile(
     lds_cosched: int,
     tag: str,
     seg_swizzle: int = 0,
+    HEAD: int = 0,
+    i64_head_flags=None,
 ):
     """Tile ``pid`` of the gathered GEMM. A peer's rows wait for flags ``(src * CHUNKS + chunk) * SPLIT +
     [0, SPLIT)`` to reach ``i64_epoch`` (``CHUNKS`` pieces of ``M / CHUNKS`` rows per rank, each
     published in ``SPLIT`` parts), then come from ``i64_bank``. ``seg_swizzle`` keeps the GROUP_M
     super-tiles inside each arrival segment (the own rows, then each chunk of every peer): a group
     spanning two chunks holds compute units waiting for the later one while the earlier one's tiles
-    queue."""
+    queue.
+
+    ``HEAD`` > 0: the first ``HEAD`` m-blocks of every rank come in ``SPLIT`` parts with flags
+    ``(src * HEAD + m-block) * SPLIT + part`` at ``i64_head_flags``, the rest in ``CHUNKS`` pieces with
+    one flag each. Arrival order: own rows, the head m-blocks of all peers (m-block major), then the
+    pieces."""
     mb_local = M // tile_m
-    mb_chunk = mb_local // CHUNKS
+    mb_chunk = (mb_local - HEAD) // CHUNKS
     m_blocks = NUM_RANKS * mb_local
     n_blocks = (N + tile_n - 1) // tile_n
+    peers = NUM_RANKS - 1
+    head_blocks = peers * HEAD
 
     # GROUP_M super-tiles over the m-blocks in arrival order
     if const_expr(seg_swizzle):
         own_tiles = fx.Int32(mb_local * n_blocks)
-        seg_blocks = (NUM_RANKS - 1) * mb_chunk
+        lead_tiles = fx.Int32((mb_local + head_blocks) * n_blocks)
+        seg_blocks = peers * mb_chunk
         in_own = pid < own_tiles
-        r = in_own.select(fx.Int32(0), pid - own_tiles)
+        r = (pid < lead_tiles).select(fx.Int32(0), pid - lead_tiles)
         lo, nbo = _tile_mn(pid, mb_local, n_blocks, group_m)
         lq, nbq = _tile_mn(r % fx.Int32(seg_blocks * n_blocks), seg_blocks, n_blocks, group_m)
-        seg_m = fx.Int32(mb_local) + r // fx.Int32(seg_blocks * n_blocks) * fx.Int32(seg_blocks) + lq
+        seg_m = (
+            fx.Int32(mb_local + head_blocks)
+            + r // fx.Int32(seg_blocks * n_blocks) * fx.Int32(seg_blocks)
+            + lq
+        )
         lm = in_own.select(lo, seg_m)
         block_n = in_own.select(nbo, nbq)
+        if const_expr(HEAD > 0):
+            in_head = (pid >= own_tiles) & (pid < lead_tiles)
+            lh, nbh = _tile_mn(in_own.select(fx.Int32(0), pid - own_tiles), head_blocks, n_blocks, group_m)
+            lm = in_head.select(fx.Int32(mb_local) + lh, lm)
+            block_n = in_head.select(nbh, block_n)
     else:
         lm, block_n = _tile_mn(pid, m_blocks, n_blocks, group_m)
 
-    # arrival order: own m-blocks, then chunk c of peers rank + 1, rank + 2, ... for c = 0, 1, ...
+    # arrival order: own m-blocks, [the head m-blocks,] then chunk c of peers rank + 1, rank + 2, ...
     own = lm < fx.Int32(mb_local)
     r = own.select(fx.Int32(0), lm - fx.Int32(mb_local))
-    per_chunk = fx.Int32((NUM_RANKS - 1) * mb_chunk)
-    chunk = r // per_chunk
-    q = r % per_chunk
-    peer = (fx.Int32(RANK + 1) + q // fx.Int32(mb_chunk)) % fx.Int32(NUM_RANKS)
-    src = own.select(fx.Int32(RANK), peer)
-    mb_src = own.select(lm, chunk * fx.Int32(mb_chunk) + q % fx.Int32(mb_chunk))
-    m_row = src * fx.Int32(M) + mb_src * fx.Int32(tile_m)
-
     tid = fx.Int32(fx.thread_idx.x)
-    if (tid < fx.Int32(SPLIT)) & (lm >= fx.Int32(mb_local)):
-        spin_until_flag_reaches(
-            i64_flags, (src * fx.Int32(CHUNKS) + chunk) * fx.Int32(SPLIT) + tid, i64_epoch, "sys", RANK, tag
+    if const_expr(HEAD > 0):
+        head = (lm >= fx.Int32(mb_local)) & (r < fx.Int32(head_blocks))
+        rt = head.select(fx.Int32(0), r - fx.Int32(head_blocks))
+        rt = own.select(fx.Int32(0), rt)
+        per_chunk = fx.Int32(peers * mb_chunk)
+        chunk = rt // per_chunk
+        q = rt % per_chunk
+        peer_h = (fx.Int32(RANK + 1) + r % fx.Int32(peers)) % fx.Int32(NUM_RANKS)
+        peer_t = (fx.Int32(RANK + 1) + q // fx.Int32(mb_chunk)) % fx.Int32(NUM_RANKS)
+        src = own.select(fx.Int32(RANK), head.select(peer_h, peer_t))
+        mb_t = fx.Int32(HEAD) + chunk * fx.Int32(mb_chunk) + q % fx.Int32(mb_chunk)
+        mb_src = own.select(lm, head.select(r // fx.Int32(peers), mb_t))
+        flag_base = head.select(i64_head_flags, i64_flags)
+        flag_idx = head.select(
+            (src * fx.Int32(HEAD) + mb_src) * fx.Int32(SPLIT) + tid, src * fx.Int32(CHUNKS) + chunk
         )
+        waiters = head.select(fx.Int32(SPLIT), fx.Int32(1))
+        if (tid < waiters) & (lm >= fx.Int32(mb_local)):
+            spin_until_flag_reaches(flag_base, flag_idx, i64_epoch, "sys", RANK, tag)
+    else:
+        per_chunk = fx.Int32(peers * mb_chunk)
+        chunk = r // per_chunk
+        q = r % per_chunk
+        peer = (fx.Int32(RANK + 1) + q // fx.Int32(mb_chunk)) % fx.Int32(NUM_RANKS)
+        src = own.select(fx.Int32(RANK), peer)
+        mb_src = own.select(lm, chunk * fx.Int32(mb_chunk) + q % fx.Int32(mb_chunk))
+        if (tid < fx.Int32(SPLIT)) & (lm >= fx.Int32(mb_local)):
+            spin_until_flag_reaches(
+                i64_flags,
+                (src * fx.Int32(CHUNKS) + chunk) * fx.Int32(SPLIT) + tid,
+                i64_epoch,
+                "sys",
+                RANK,
+                tag,
+            )
+    m_row = src * fx.Int32(M) + mb_src * fx.Int32(tile_m)
     fx.gpu.barrier()
 
     # own rows come from ``a``, the peers' from the bank: one base, a signed byte offset
@@ -206,8 +252,11 @@ def _launch_ag_gemm_sdma(
     arg_a: fx.Pointer,
     arg_b: fx.Pointer,
     stream: fx.Stream,
+    i64_heaps: fx.Int64,
+    i64_bank_off: fx.Int64,
     i64_bank: fx.Int64,
     i64_flags: fx.Int64,
+    i64_head_flags: fx.Int64,
     i64_epoch: fx.Int64,
     M: Constexpr[int],
     N: Constexpr[int],
@@ -215,6 +264,10 @@ def _launch_ag_gemm_sdma(
     NUM_RANKS: Constexpr[int],
     RANK: Constexpr[int],
     CHUNKS: Constexpr[int],
+    HEAD: Constexpr[int],
+    NUM_PUSH: Constexpr[int],
+    SPLIT: Constexpr[int],
+    GEMM: Constexpr[int],
     tile_m: Constexpr[int],
     tile_n: Constexpr[int],
     tile_k: Constexpr[int],
@@ -227,52 +280,84 @@ def _launch_ag_gemm_sdma(
 ):
     block = m_warp * n_warp * WAVE
     arena_bytes = _check_arena(tile_m, tile_n, tile_k)
-    tiles = NUM_RANKS * (M // tile_m) * ((N + tile_n - 1) // tile_n)
+    op_rows = _push_op_rows(tile_m // SPLIT, K * EB, arena_bytes // (block // WAVE)) if NUM_PUSH else 0
+    tiles = NUM_RANKS * (M // tile_m) * ((N + tile_n - 1) // tile_n) if GEMM else 0
 
     @flyc.kernel(name="ag_gemm_sdma_gfx1250", known_block_size=[block, 1, 1])
     def ag_gemm_sdma(
         arg_c: fx.Pointer,
         arg_a: fx.Pointer,
         arg_b: fx.Pointer,
+        i64_heaps: fx.Int64,
+        i64_bank_off: fx.Int64,
         i64_bank: fx.Int64,
         i64_flags: fx.Int64,
+        i64_head_flags: fx.Int64,
         i64_epoch: fx.Int64,
     ):
+        tid = fx.Int32(fx.thread_idx.x)
+        bid = fx.Int32(fx.block_idx.x)
         arena = fx.SharedAllocator(static=False)
         arena.allocate(arena_bytes)
-        pid = fx.Int32(fx.block_idx.x)
-        _ag_tile(
-            arena.base_ptr,
-            pid,
-            pid >= fx.Int32(0),
-            arg_c,
-            arg_a,
-            arg_b,
-            i64_bank,
-            i64_flags,
-            i64_epoch,
-            M,
-            N,
-            K,
-            NUM_RANKS,
-            RANK,
-            CHUNKS,
-            1,
-            tile_m,
-            tile_n,
-            tile_k,
-            m_warp,
-            n_warp,
-            group_m,
-            issue_first,
-            lds_cosched,
-            "ag_gemm_sdma",
-            seg_swizzle=seg_swizzle,
-        )
+        if const_expr(NUM_PUSH > 0):
+            if bid < fx.Int32(NUM_PUSH):
+                _push_rows(
+                    tid,
+                    bid,
+                    fx.Int32(_addr(arena.base_ptr)),
+                    arg_a,
+                    i64_heaps,
+                    i64_bank_off,
+                    i64_epoch,
+                    M,
+                    K,
+                    NUM_RANKS,
+                    RANK,
+                    NUM_PUSH,
+                    SPLIT,
+                    op_rows,
+                    tile_m,
+                    block // WAVE,
+                    HEAD,
+                    AG_HEAD_FLAG_REGION,
+                )
+        if const_expr(GEMM):
+            pid = bid - fx.Int32(NUM_PUSH)
+            live = pid >= fx.Int32(0)
+            _ag_tile(
+                arena.base_ptr,
+                live.select(pid, fx.Int32(0)),
+                live,
+                arg_c,
+                arg_a,
+                arg_b,
+                i64_bank,
+                i64_flags,
+                i64_epoch,
+                M,
+                N,
+                K,
+                NUM_RANKS,
+                RANK,
+                CHUNKS,
+                SPLIT if HEAD else 1,
+                tile_m,
+                tile_n,
+                tile_k,
+                m_warp,
+                n_warp,
+                group_m,
+                issue_first,
+                lds_cosched,
+                "ag_gemm_sdma",
+                seg_swizzle=seg_swizzle,
+                HEAD=HEAD,
+                i64_head_flags=i64_head_flags,
+            )
 
-    ag_gemm_sdma(arg_c, arg_a, arg_b, i64_bank, i64_flags, i64_epoch).launch(
-        grid=(tiles, 1, 1), block=(block, 1, 1), stream=stream
-    )
+    ag_gemm_sdma(
+        arg_c, arg_a, arg_b, i64_heaps, i64_bank_off, i64_bank, i64_flags, i64_head_flags, i64_epoch
+    ).launch(grid=(NUM_PUSH + tiles, 1, 1), block=(block, 1, 1), stream=stream)
 
 
 _launch_ag_gemm_sdma.compile_hints["llvm_options"] = {"amdgpu-expert-scheduling-mode": True}
@@ -296,13 +381,15 @@ def _push_rows(
     OP_ROWS: int,
     tile_m: int,
     waves: int,
+    MB_PUSH: int,
+    FLAG_REGION: int,
 ):
-    """Workgroup ``bid`` of ``NUM_PUSH``: units ``bid, bid + NUM_PUSH, ...`` of this rank's rows. Unit ``u``
-    is part ``u % SPLIT`` (``tile_m / SPLIT`` rows) of piece ``p = u // SPLIT``: m-block ``p // (R - 1)``
-    to peer ``rank + 1 + p % (R - 1)``. Each wave moves ``OP_ROWS`` rows at a time through its own LDS
+    """Workgroup ``bid`` of ``NUM_PUSH``: units ``bid, bid + NUM_PUSH, ...`` of this rank's first ``MB_PUSH``
+    m-blocks. Unit ``u`` is part ``u % SPLIT`` (``tile_m / SPLIT`` rows) of piece ``p = u // SPLIT``: m-block
+    ``p // (R - 1)`` to peer ``rank + 1 + p % (R - 1)``, flag ``(rank * MB_PUSH + m-block) * SPLIT + part``
+    in region ``FLAG_REGION``. Each wave moves ``OP_ROWS`` rows at a time through its own LDS
     buffer with the Tensor Data Mover: a copy through VGPRs keeps too little in flight for the latency
     to a peer (~8 GB/s per CU). A part's flag goes out once all its stores are done."""
-    mb_local = M // tile_m
     peers = NUM_RANKS - 1
     row_bytes = K * EB
     part_rows = tile_m // SPLIT
@@ -310,7 +397,7 @@ def _push_rows(
     wave = rocdl.readfirstlane(T.i32, tid // fx.Int32(WAVE))
     buf = lds_base + wave * fx.Int32(op_bytes)
     u = bid
-    while u < fx.Int32(mb_local * peers * SPLIT):
+    while u < fx.Int32(MB_PUSH * peers * SPLIT):
         piece = u // fx.Int32(SPLIT)
         part = u % fx.Int32(SPLIT)
         mb = piece // fx.Int32(peers)
@@ -331,8 +418,8 @@ def _push_rows(
         if tid == fx.Int32(0):
             # every wave's stores are done (tensor_wait) and system scope
             st(
-                heap + fx.Int64(AG_FLAG_REGION * FLAG_REGION_BYTES),
-                (fx.Int32(RANK * mb_local) + mb) * fx.Int32(SPLIT) + part,
+                heap + fx.Int64(FLAG_REGION * FLAG_REGION_BYTES),
+                (fx.Int32(RANK * MB_PUSH) + mb) * fx.Int32(SPLIT) + part,
                 i64_epoch,
                 scope="sys",
             )
@@ -417,6 +504,8 @@ def _launch_ag_gemm_cu(
                     op_rows,
                     tile_m,
                     block // WAVE,
+                    M // tile_m,
+                    AG_FLAG_REGION,
                 )
         if const_expr(GEMM):
             # the pushing workgroups run a dead tile: the tile stays straight-line code (a dynamic
@@ -508,11 +597,18 @@ def ag_gemm_sdma(
     issue_first: int = 1,
     lds_cosched: int = -1,
     seg_swizzle: int = -1,
+    head: int = 0,
+    num_push: int = 48,
+    split: int = 4,
     parts: str = "all",
 ) -> torch.Tensor:
     """``all_gather(a) @ b.T`` over ``group``: ``a`` ``[M, K]`` per rank, ``b`` ``[N, K]``, the result
     ``[R * M, N]`` in rank-major row order. ``chunks`` pieces per peer push; ``M`` must be a
-    multiple of ``chunks * tile_m``. ``tile_k`` 0 is 128 when it divides K, else 64. ``issue_first`` and
+    multiple of ``chunks * tile_m``.
+    ``head`` > 0: ``num_push`` workgroups of the launch push the first ``head`` m-blocks in ``split``
+    parts each (``ag_gemm_cu``'s pushes) while the copy engines push the other ``M / tile_m - head`` in
+    ``chunks`` pieces (a multiple of ``chunks``). The first peer rows then land within microseconds,
+    without the copy engines' ~30 µs per piece. ``tile_k`` 0 is 128 when it divides K, else 64. ``issue_first`` and
     ``lds_cosched`` are ``nt_gemm_tile``'s (``lds_cosched`` -1: wherever the tile allows it).
     ``seg_swizzle`` is ``_ag_tile``'s; -1 turns it on for ``N <= 8192``: a chunk segment's GEMM then
     takes at most ~3x its copy, so a group straddling two chunks can wait. With bigger ``N`` every chunk
@@ -523,8 +619,13 @@ def ag_gemm_sdma(
     assert parts in ("all", "gemm", "comm")
     M, N, K, tile_k, out = _check_args(a, b, out, group, tile_m, tile_k)
     R, rank = group.size(), group.rank()
-    assert M % (chunks * tile_m) == 0, f"M={M} must be a multiple of chunks * tile_m = {chunks * tile_m}"
+    mb_local = M // tile_m
+    assert 0 <= head < mb_local and (mb_local - head) % chunks == 0, (
+        f"M / tile_m - head = {mb_local - head} must be a positive multiple of chunks = {chunks}"
+    )
     assert R * chunks <= 1 << 15
+    if head:
+        assert num_push > 0 and tile_m % split == 0 and R * head * split <= 1 << 15
 
     pusher = get_sdma_pusher(group, ag_gemm_sdma_bank_bytes(M, K, R))
     epoch = pusher.begin() if parts != "gemm" else pusher.epoch
@@ -535,6 +636,10 @@ def ag_gemm_sdma(
         R,
         rank,
         chunks,
+        head,
+        num_push if head and parts != "gemm" else 0,
+        split if head else 1,
+        int(parts != "comm"),
         tile_m,
         tile_n,
         tile_k,
@@ -550,21 +655,25 @@ def ag_gemm_sdma(
         _as_ptr(a),
         _as_ptr(b),
         torch.cuda.current_stream(),
+        pusher.ws.peer_ptrs.data_ptr(),
+        pusher.bank_addr(rank, epoch) - pusher.heaps[rank],
         pusher.bank_addr(rank, epoch),
         pusher.flag_addr(rank, AG_FLAG_REGION),
-        epoch if parts == "all" else 0,
+        pusher.flag_addr(rank, AG_HEAD_FLAG_REGION),
+        epoch if parts != "gemm" else 0,
     ) + constexprs
-    if parts != "comm":
+    if parts != "comm" or head:
         _launch(_launch_ag_gemm_sdma, args, len(constexprs))
     if parts == "gemm":
         return out
 
-    chunk_bytes = M // chunks * K * EB
+    head_bytes = head * tile_m * K * EB
+    chunk_bytes = (M - head * tile_m) // chunks * K * EB
     for c in range(chunks):
-        off = rank * M * K * EB + c * chunk_bytes
+        off = rank * M * K * EB + head_bytes + c * chunk_bytes
         pusher.push(
             [pusher.bank_addr(p, epoch) + off for p in pusher.peers],
-            a.data_ptr() + c * chunk_bytes,
+            a.data_ptr() + head_bytes + c * chunk_bytes,
             chunk_bytes,
             [pusher.flag_addr(p, AG_FLAG_REGION) + (rank * chunks + c) * 8 for p in pusher.peers],
         )
