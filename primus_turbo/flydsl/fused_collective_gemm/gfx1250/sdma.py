@@ -13,11 +13,15 @@
 
 """Host-issued SDMA pushes into the peers' symmetric workspace, for the gfx1250 fused collective GEMMs.
 
-Every chunk is one ``hipMemcpyAsync`` of kind ``hipMemcpyDeviceToDeviceNoCU`` (a copy engine, no
-compute unit) into a peer's bank, followed on the same stream by an 8-byte copy of the call's epoch
-into the peer's flag for that chunk; a stream runs its copies in order, so the flag lands after the
-chunk. The flag is a copy as well, not a kernel: the GEMM tiles waiting for it may hold every CU.
-Each peer gets its own stream, so the copies to different peers run on different engines.
+Every chunk goes to all its peers in one ``hipMemcpyBatchAsync`` from a single source, which HIP runs
+as one SDMA broadcast copy (the source is read once, no compute unit takes part), followed on the
+same stream by a second batch copying the call's epoch into each peer's flag for that chunk; the
+stream runs its batches in order, so the flags land after the chunk. The flag is a copy as well, not
+a kernel: the GEMM tiles waiting for it may hold every CU.
+
+One stream, not one per peer: HIP picks the engine of a plain peer ``hipMemcpyAsync`` from the
+engines it sees idle, and after the first back-to-back calls it sees them all idle and puts every
+stream on the same engine for the rest of the process (32 MB to three peers: ~150 -> 210-280 us).
 
 The epoch is a host counter (one per workspace, so every call on the workspace must be stream-ordered,
 as ``workspace.py`` requires); a flag copy reads the value from a device ring of consecutive epochs.
@@ -25,6 +29,9 @@ A call's copies start after everything queued before it on the current stream an
 waits for them at the end of the call (``SdmaPusher.join``): the caller may reuse its input afterwards.
 Host-side epochs make these ops unsafe to capture in a CUDA graph.
 """
+
+import ctypes
+from functools import lru_cache
 
 import torch
 
@@ -34,13 +41,48 @@ from primus_turbo.flydsl.fused_collective_gemm.workspace import (
     CollectiveGemmWorkspace,
     get_collective_gemm_workspace,
 )
-from primus_turbo.pytorch.core.pyhip_runtime_wrapper import (
-    get_hip_runtime_lib,
-    hipMemcpyKindEnum,
-)
+from primus_turbo.pytorch.core.pyhip_runtime_wrapper import get_hip_runtime_lib
 
 EPOCH_RING = 4096
 WORKSPACE_NAME = "gfx1250_sdma"
+
+
+class _MemLocation(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+
+class _MemcpyAttributes(ctypes.Structure):
+    _fields_ = [
+        ("srcAccessOrder", ctypes.c_int),
+        ("srcLocHint", _MemLocation),
+        ("dstLocHint", _MemLocation),
+        ("flags", ctypes.c_uint),
+    ]
+
+
+_SRC_ACCESS_ORDER_STREAM = 1
+_MEM_LOCATION_DEVICE = 1
+_MEMCPY_FLAG_PREFER_CE = 0x100
+
+
+@lru_cache(maxsize=1)
+def _memcpy_batch_async():
+    lib = get_hip_runtime_lib()
+    fn = lib.lib.hipMemcpyBatchAsync
+    p, sz = ctypes.c_void_p, ctypes.c_size_t
+    fn.restype = ctypes.c_int
+    fn.argtypes = [
+        ctypes.POINTER(p),
+        ctypes.POINTER(p),
+        ctypes.POINTER(sz),
+        sz,
+        ctypes.POINTER(_MemcpyAttributes),
+        ctypes.POINTER(sz),
+        sz,
+        ctypes.POINTER(sz),
+        p,
+    ]
+    return lib, fn
 
 
 class SdmaPusher:
@@ -51,10 +93,17 @@ class SdmaPusher:
         self.epoch = 0
         self.epochs = torch.arange(EPOCH_RING, dtype=torch.int64, device="cuda")
         self.peers = [(self.rank + i) % self.num_ranks for i in range(1, self.num_ranks)]
-        self.streams = {p: torch.cuda.Stream() for p in self.peers}
+        self.stream = torch.cuda.Stream()
         self.start = torch.cuda.Event()
-        self.done = {p: torch.cuda.Event() for p in self.peers}
-        self.lib = get_hip_runtime_lib()
+        self.done = torch.cuda.Event()
+        self.lib, self._batch_fn = _memcpy_batch_async()
+        self._attrs = _MemcpyAttributes(
+            _SRC_ACCESS_ORDER_STREAM,
+            _MemLocation(_MEM_LOCATION_DEVICE, torch.cuda.current_device()),
+            _MemLocation(),
+            _MEMCPY_FLAG_PREFER_CE,
+        )
+        self._attrs_idx = (ctypes.c_size_t * 1)(0)
 
     def bank_addr(self, rank: int, epoch: int) -> int:
         return self.heaps[rank] + FLAG_BYTES + (epoch & 1) * self.ws.bank_bytes
@@ -69,24 +118,34 @@ class SdmaPusher:
         if slot == 0:
             self.epochs.copy_(torch.arange(self.epoch, self.epoch + EPOCH_RING, dtype=torch.int64))
         self.start.record()
-        for s in self.streams.values():
-            s.wait_event(self.start)
+        self.stream.wait_event(self.start)
         return self.epoch
 
-    def push(self, peer: int, dst: int, src: int, nbytes: int, flag: int) -> None:
-        """Copy ``nbytes`` from local ``src`` to ``dst`` on ``peer``, then raise ``peer``'s ``flag`` to the epoch."""
-        stream = self.streams[peer].cuda_stream
-        kind = hipMemcpyKindEnum.hipMemcpyDeviceToDeviceNoCU
-        self.lib.hipMemcpyAsync(dst, src, nbytes, kind, stream)
-        epoch_src = self.epochs.data_ptr() + (self.epoch % EPOCH_RING) * 8
-        self.lib.hipMemcpyAsync(flag, epoch_src, 8, kind, stream)
+    def _batch(self, dsts: list[int], src: int, nbytes: int) -> None:
+        n = len(dsts)
+        fail = ctypes.c_size_t()
+        rc = self._batch_fn(
+            (ctypes.c_void_p * n)(*dsts),
+            (ctypes.c_void_p * n)(*([src] * n)),
+            (ctypes.c_size_t * n)(*([nbytes] * n)),
+            n,
+            ctypes.byref(self._attrs),
+            self._attrs_idx,
+            1,
+            ctypes.byref(fail),
+            ctypes.c_void_p(self.stream.cuda_stream),
+        )
+        self.lib.HIP_CHECK(rc)
+
+    def push(self, dsts: list[int], src: int, nbytes: int, flags: list[int]) -> None:
+        """Copy ``nbytes`` from local ``src`` to every peer address in ``dsts``, then raise ``flags`` to the epoch."""
+        self._batch(dsts, src, nbytes)
+        self._batch(flags, self.epochs.data_ptr() + (self.epoch % EPOCH_RING) * 8, 8)
 
     def join(self) -> None:
         """The current stream waits for every copy of the call."""
-        main = torch.cuda.current_stream()
-        for p, s in self.streams.items():
-            self.done[p].record(s)
-            main.wait_event(self.done[p])
+        self.done.record(self.stream)
+        torch.cuda.current_stream().wait_event(self.done)
 
 
 _PUSHERS: dict = {}

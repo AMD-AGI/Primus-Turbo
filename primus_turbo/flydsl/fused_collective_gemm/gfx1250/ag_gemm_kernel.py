@@ -257,14 +257,12 @@ def ag_gemm_sdma(
 
     chunk_bytes = M // chunks * K * EB
     for c in range(chunks):
-        for p in pusher.peers:
-            off = (rank * M * K * EB) + c * chunk_bytes
-            pusher.push(
-                p,
-                pusher.bank_addr(p, epoch) + off,
-                a.data_ptr() + c * chunk_bytes,
-                chunk_bytes,
-                pusher.flag_addr(p, AG_FLAG_REGION) + (rank * chunks + c) * 8,
-            )
+        off = rank * M * K * EB + c * chunk_bytes
+        pusher.push(
+            [pusher.bank_addr(p, epoch) + off for p in pusher.peers],
+            a.data_ptr() + c * chunk_bytes,
+            chunk_bytes,
+            [pusher.flag_addr(p, AG_FLAG_REGION) + (rank * chunks + c) * 8 for p in pusher.peers],
+        )
     pusher.join()
     return out
