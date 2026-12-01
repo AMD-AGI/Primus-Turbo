@@ -24,6 +24,11 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - **Fused DiT block ops for FLUX (gfx950)**: `adaln_modulate`, `gated_residual_adaln`, `linear_gelu`
   ([#649](https://github.com/AMD-AGI/Primus-Turbo/pull/649)) and `dit_qk_norm_rope` ([#652](https://github.com/AMD-AGI/Primus-Turbo/pull/652)).
 - **JAX grouped GEMM backends for MoE**: hipBLASLt and FlyDSL, under `jit` / `shard_map` ([#638](https://github.com/AMD-AGI/Primus-Turbo/pull/638)).
+- **MXFP8 training on MI455X (gfx1250)**: `gemm_fp8`, `grouped_gemm_fp8`, `grouped_mlp_fp8` and the
+  staged MXFP8 MegaMoE run on FlyDSL MXFP8 kernels, with the wgrad added straight into a bf16 or
+  fp32 `main_grad` ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
+- **Muse Spark attention on MI455X (gfx1250)**: `flash_attn_func` runs head dim 64 and the causal
+  sliding window on the FlyDSL kernels, forward and backward ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 
 ### New features
 
@@ -35,11 +40,21 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - `fused_qkv_rmsnorm_rope` runs on gfx942 ([#642](https://github.com/AMD-AGI/Primus-Turbo/pull/642)).
 - Docs: the [MXFP4 training guide](./docs/features/mxfp4.md) ([#666](https://github.com/AMD-AGI/Primus-Turbo/pull/666)) and the
   [fused collective GEMM guide](./docs/features/fused_collective_gemm.md) ([#676](https://github.com/AMD-AGI/Primus-Turbo/pull/676)).
+- `fused_qkv_rmsnorm_rope` has a Triton backend that takes a gate block, weightless norms and layers
+  without RoPE; `backend=None` keeps FlyDSL for every input it supports ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
+- The BF16 variable-K grouped GEMM on MI455X accumulates the wgrad into a bf16 `main_grad`, as it
+  did into an fp32 one ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 
 ### Performance
 
 - BF16 grouped GEMM on MI455X: retuned Muse Spark keys with nearest-key matching, and keys for
   EP16 / EP32 ([#685](https://github.com/AMD-AGI/Primus-Turbo/pull/685)).
+- BF16 grouped GEMM on MI455X: keys for DeepSeek-V3 at 1024 / 4096 rows per expert, MiniMax-M3.1 and
+  Kimi K3.1 Pro (up to 224 experts per GPU), each key also serving the row counts near its own, and
+  the tile tables built in one launch per call ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
+- A forward tiling for head dim 64 in the FlyDSL attention on MI455X ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
+- BF16 MegaMoE on MI455X at EP1: every workgroup reads its epoch from a slot of its own, 32.3 to
+  13.3 ms per layer and micro-batch ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 
 ### Bug fixes
 
@@ -52,6 +67,11 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   inputs with a padded row pitch ([#659](https://github.com/AMD-AGI/Primus-Turbo/pull/659)).
 - Lookup tables read by gfx1250 FlyDSL launches are read-only, so they no longer change the launch
   cache key ([#650](https://github.com/AMD-AGI/Primus-Turbo/pull/650)).
+- BF16 MegaMoE on MI455X: no stale data at the edges of a token row when the hidden size is not a
+  multiple of 128 (GPT-OSS 2880), and a `ValueError` where the combine buffer would pass its 32-bit
+  offsets, where such a call returned wrong results ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
+- MXFP8 `gemm_fp8` on MI455X no longer falls back to hipBLASLt, whose MX GEMM returns wrong results
+  on gfx1250; a call the FlyDSL kernels do not take raises `NotImplementedError` ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 
 ## v0.7.0 — 2026/11/18
 
