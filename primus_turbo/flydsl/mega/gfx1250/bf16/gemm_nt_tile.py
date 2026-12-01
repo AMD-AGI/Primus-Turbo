@@ -74,6 +74,7 @@ from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
     _workgroup_barrier,
 )
 from primus_turbo.flydsl.utils.buffer_ops import (
+    buffer_load,
     buffer_store,
     create_buffer_resource_from_addr,
 )
@@ -173,6 +174,9 @@ def nt_gemm_tile(
     lds_cosched: bool = False,
     edge_a_cache_modifier: int = 0,
     a_byte_off=None,
+    c_add_addrs=(),
+    c_add_rows=None,
+    c_add_cache_modifier: int = 0,
 ):
     """One ``tile_m x tile_n`` block; must be called by all ``m_warp * n_warp`` waves.
 
@@ -194,6 +198,10 @@ def nt_gemm_tile(
     loads, where a gathered row can share a cache line with its neighbour (see ``GATHER_LINE_BYTES``).
     ``a_byte_off`` (dense only, i64) replaces ``a_row0 * lda`` as the tile's byte offset from
     ``gA_base``; it may be negative, so a tile can read A from another allocation.
+    ``c_add_addrs`` (i64 byte addresses, each laid out like ``c_addr`` with row stride ``ldc``) are
+    added to the tile before its store: the tile's bf16 result plus each source's bf16, summed in
+    fp32. Their first ``c_add_rows`` rows are read (0: nothing, the add is a no-op), with cache policy
+    ``c_add_cache_modifier``.
     """
     KB = tile_k * EB
     KSB = WMMA_K * EB
@@ -523,6 +531,10 @@ def nt_gemm_tile(
     c_res = create_buffer_resource_from_addr(c_addr, num_records_bytes=m_ext * fx.Int32(ldc * EB))
     dropped = m_ext * fx.Int32(ldc // 2)  # first word past num_records: the store is dropped
     lds_c = fx.Int32(_bidx(base_ptr))
+    add_res = [
+        create_buffer_resource_from_addr(addr, num_records_bytes=c_add_rows * fx.Int32(ldc * EB))
+        for addr in c_add_addrs
+    ]
     for i in range_constexpr(tile_m * chunks_per_row // block):
         chunk = tid + fx.Int32(i * block)
         row = chunk // fx.Int32(chunks_per_row)
@@ -530,6 +542,12 @@ def nt_gemm_tile(
         v = lds_load_b128(lds_c, row * fx.Int32(tile_n * EB) + c16 * fx.Int32(16))
         word = row * fx.Int32(ldc // 2) + c16 * fx.Int32(4)
         word = (c16 * fx.Int32(8) < n_ext).select(word, dropped)
+        if const_expr(add_res):
+            acc = Vec(v).bitcast(fx.BFloat16).to(fx.Float32)
+            for res in add_res:
+                part = buffer_load(res, word, vec_width=4, dtype=T.i32, cache_modifier=c_add_cache_modifier)
+                acc = acc + Vec(part).bitcast(fx.BFloat16).to(fx.Float32)
+            v = _raw(acc.to(fx.BFloat16).bitcast(fx.Int32))
         buffer_store(v, c_res, word, cache_modifier=c_cache_modifier)
 
 

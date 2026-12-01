@@ -121,12 +121,12 @@ class SdmaPusher:
         self.stream.wait_event(self.start)
         return self.epoch
 
-    def _batch(self, dsts: list[int], src: int, nbytes: int) -> None:
+    def _batch(self, dsts: list[int], srcs: list[int], nbytes: int) -> None:
         n = len(dsts)
         fail = ctypes.c_size_t()
         rc = self._batch_fn(
             (ctypes.c_void_p * n)(*dsts),
-            (ctypes.c_void_p * n)(*([src] * n)),
+            (ctypes.c_void_p * n)(*srcs),
             (ctypes.c_size_t * n)(*([nbytes] * n)),
             n,
             ctypes.byref(self._attrs),
@@ -137,10 +137,17 @@ class SdmaPusher:
         )
         self.lib.HIP_CHECK(rc)
 
-    def push(self, dsts: list[int], src: int, nbytes: int, flags: list[int]) -> None:
-        """Copy ``nbytes`` from local ``src`` to every peer address in ``dsts``, then raise ``flags`` to the epoch."""
-        self._batch(dsts, src, nbytes)
-        self._batch(flags, self.epochs.data_ptr() + (self.epoch % EPOCH_RING) * 8, 8)
+    def push(self, dsts: list[int], src: int | list[int], nbytes: int, flags: list[int]) -> None:
+        """Copy ``nbytes`` from local ``src`` (one address, or one per destination) to every peer address in
+        ``dsts``, then raise ``flags`` to the epoch."""
+        self._batch(dsts, src if isinstance(src, list) else [src] * len(dsts), nbytes)
+        self._batch(flags, [self.epochs.data_ptr() + (self.epoch % EPOCH_RING) * 8] * len(flags), 8)
+
+    def after_current(self) -> None:
+        """Order the copies queued from now on after the work queued so far on the current stream."""
+        event = torch.cuda.Event()
+        event.record()
+        self.stream.wait_event(event)
 
     def join(self) -> None:
         """The current stream waits for every copy of the call."""
