@@ -188,7 +188,7 @@ def ag_gemm_sdma(
     group: dist.ProcessGroup,
     *,
     out: torch.Tensor | None = None,
-    chunks: int = 4,
+    chunks: int = 2,
     tile_m: int = 256,
     tile_n: int = 256,
     tile_k: int = 0,

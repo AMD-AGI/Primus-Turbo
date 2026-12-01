@@ -76,8 +76,10 @@ def bench_shape(M, N, K, group, chunks, breakdown):
         dist.all_gather_into_tensor(gathered, a, group=group)
         torch.matmul(gathered, w.t(), out=out)
 
+    kwargs = {} if chunks is None else dict(chunks=chunks)
+
     def fused(parts="all"):
-        ag_gemm_sdma(a, w, group, out=out, chunks=chunks, parts=parts)
+        ag_gemm_sdma(a, w, group, out=out, parts=parts, **kwargs)
 
     t = dict(
         gemm=timeit(lambda: torch.matmul(gathered, w.t(), out=out), group),
@@ -101,7 +103,7 @@ def main():
     parser.add_argument(
         "--seq", nargs="+", type=int, default=[16384, 32768], help="tokens of the whole sequence"
     )
-    parser.add_argument("--chunks", type=int, default=4)
+    parser.add_argument("--chunks", type=int, default=None, help="pieces per peer push (default: the op's)")
     parser.add_argument("--json", action="store_true", help="also print one JSON line per shape (rank 0)")
     parser.add_argument("--breakdown", action="store_true", help="also time the fused GEMM and pushes alone")
     args = parser.parse_args()
