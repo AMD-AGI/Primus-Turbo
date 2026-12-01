@@ -19,6 +19,7 @@ import torch
 from flydsl.expr import arith
 
 from primus_turbo.flydsl.mega.bf16.ep_intranode import (
+    claim_ticket,
     combine_bf16_tile,
     spin_until_flag_reaches,
     topk_reduce_bf16_tile,
@@ -48,6 +49,8 @@ from primus_turbo.flydsl.utils.prims import (
     atomic_add,
     cast,
     ceildiv,
+    ld,
+    st,
 )
 
 _WARP = 64
@@ -63,8 +66,10 @@ _LAYOUT_CODES = {name: code for code, name in enumerate(_LAYOUTS)}
 _SHORT_GEMM_MAX_K = 2048
 _NUM_COMBINE_CU_SHORT_GEMM = 64
 _NUM_COMBINE_CU_LONG_GEMM = 32
-# parts of one segment go to consecutive blocks, spreading its push over more CUs
-_PARTS_PER_SEGMENT = 2
+# fold rows of one part: a segment is cut into parts of at most this many rows, and the combine blocks
+# claim parts one at a time, so a block's share follows the rows of each link instead of a fixed
+# share of the segments
+_PART_ROWS = 128
 # share of the real GEMM tiles dispatched before the combine blocks, so those do not idle on CUs from t=0
 _LEAD_GEMM_PERCENT = 25
 # reduce blocks; more warps shorten the reduce that trails the GEMM
@@ -140,10 +145,14 @@ def _make_grouped_gemm_combine(
         COMBINE_PARITY: fx.Tensor,
         COMBINE_EXPECTED: fx.Tensor,
         REDUCE_EXPECTED: fx.Tensor,
+        COMBINE_CLAIM: fx.Tensor,
     ):
         thread_index = fx.thread_idx.x
         block_index, _b, _c = fx.block_idx
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+        # combine blocks run no GEMM tile, so the head of the tile's LDS frame holds their claimed part
+        lds_scratch = fx.as_ir_value(fx.ptrtoint(lds.A_lds_cur_0.ptr))
+        combine_claim_ptr = extract_base_index(COMBINE_CLAIM, address_space=1)
         # token pools are out_features-wide (the model hidden), not the down-proj K (hidden_size)
         workspace = Workspace(
             sym_buffer.get_base_ptr(),
@@ -214,30 +223,55 @@ def _make_grouped_gemm_combine(
             block_index, num_lead_gemm_blocks, num_combine_cu, num_gemm_blocks
         )
         if is_combine:
-            # combine role: push the fold rows of every num_combine_cu-th segment part to their source ranks
-            num_segment_parts = num_experts * _PARTS_PER_SEGMENT
-            num_local_segment_parts = (
-                fx.Int32(num_segment_parts) - combine_block_idx + fx.Int32(num_combine_cu - 1)
-            ) // fx.Int32(num_combine_cu)
-            # every tile below next_tile_m is already confirmed, so each tile is polled once
+            # combine role: push fold rows to their source ranks, one claimed part at a time. Parts are
+            # numbered segment by segment, so tickets ascend with the pool rows the GEMM finishes.
+            num_segments = fx.Int32(num_experts)
+            # thread 0 only: the segment the ticket scan stands at, the parts before it, and the tile
+            # prefix already confirmed (every tile below next_tile_m), so each tile is polled once
+            scan_segment = fx.Int32(0)
+            scan_first_part = fx.Int32(0)
             next_tile_m = fx.Int32(0)
-            for segment_part_iter in range(num_local_segment_parts):
-                segment_part_idx = combine_block_idx + segment_part_iter * fx.Int32(num_combine_cu)
-                segment_idx = segment_part_idx // fx.Int32(_PARTS_PER_SEGMENT)
-                part_idx = segment_part_idx % fx.Int32(_PARTS_PER_SEGMENT)
-                start_row = buffer_load(recv_start_row_res, segment_idx, vec_width=1, dtype=fx.T.i32)
-                fold_count = buffer_load(recv_fold_count_res, segment_idx, vec_width=1, dtype=fx.T.i32)
-                rows_per_part = (fold_count + fx.Int32(_PARTS_PER_SEGMENT - 1)) // fx.Int32(
-                    _PARTS_PER_SEGMENT
-                )
-                part_offset = part_idx * rows_per_part
-                num_part_rows = arith.select(
-                    fold_count - part_offset < rows_per_part, fold_count - part_offset, rows_per_part
-                )
-                if num_part_rows > fx.Int32(0):
-                    # a fold row's other pool rows lie in lower tiles, so wait for the whole prefix
-                    last_tile_m = (start_row + part_offset + num_part_rows - fx.Int32(1)) // fx.Int32(BLOCK_M)
-                    if thread_index == fx.Int32(0):
+            slot = fx.Int32(0)
+            segment_idx = fx.Int32(0)
+            while segment_idx < num_segments:
+                claim_ticket(thread_index, combine_claim_ptr, lds_scratch, slot)
+                if thread_index == fx.Int32(0):
+                    ticket = ld(lds_scratch, slot, scope="workgroup", space=3)
+                    # tickets only grow, so the scan resumes where the last one stopped
+                    is_scanning = fx.Int32(1)
+                    while is_scanning > fx.Int32(0):
+                        safe_segment = arith.select(
+                            scan_segment < num_segments, scan_segment, num_segments - fx.Int32(1)
+                        )
+                        scan_fold_count = buffer_load(
+                            recv_fold_count_res, safe_segment, vec_width=1, dtype=fx.T.i32
+                        )
+                        num_segment_parts = (scan_fold_count + fx.Int32(_PART_ROWS - 1)) // fx.Int32(
+                            _PART_ROWS
+                        )
+                        is_past = (scan_segment < num_segments) & (
+                            scan_first_part + num_segment_parts <= ticket
+                        )
+                        scan_first_part = arith.select(
+                            is_past, scan_first_part + num_segment_parts, scan_first_part
+                        )
+                        scan_segment = arith.select(is_past, scan_segment + fx.Int32(1), scan_segment)
+                        is_scanning = arith.select(is_past, fx.Int32(1), fx.Int32(0))
+                    claimed_offset = (ticket - scan_first_part) * fx.Int32(_PART_ROWS)
+                    if scan_segment < num_segments:
+                        claimed_start_row = buffer_load(
+                            recv_start_row_res, scan_segment, vec_width=1, dtype=fx.T.i32
+                        )
+                        claimed_fold_count = buffer_load(
+                            recv_fold_count_res, scan_segment, vec_width=1, dtype=fx.T.i32
+                        )
+                        claimed_end = arith.select(
+                            claimed_fold_count < claimed_offset + fx.Int32(_PART_ROWS),
+                            claimed_fold_count,
+                            claimed_offset + fx.Int32(_PART_ROWS),
+                        )
+                        # a fold row's other pool rows lie in lower tiles, so wait for the whole prefix
+                        last_tile_m = (claimed_start_row + claimed_end - fx.Int32(1)) // fx.Int32(BLOCK_M)
                         polled_tile_m = next_tile_m
                         while polled_tile_m <= last_tile_m:
                             spin_until_flag_reaches(
@@ -249,11 +283,25 @@ def _make_grouped_gemm_combine(
                                 "combine",
                             )
                             polled_tile_m = polled_tile_m + fx.Int32(1)
-                    next_tile_m = arith.select(
-                        last_tile_m < next_tile_m, next_tile_m, last_tile_m + fx.Int32(1)
+                        next_tile_m = arith.select(
+                            last_tile_m < next_tile_m, next_tile_m, last_tile_m + fx.Int32(1)
+                        )
+                    st(lds_scratch, slot + fx.Int32(2), scan_segment, scope="workgroup", space=3)
+                    st(lds_scratch, slot + fx.Int32(4), claimed_offset, scope="workgroup", space=3)
+                fx.rocdl.s_waitcnt(0)
+                fx.gpu.barrier()
+                segment_idx = ld(lds_scratch, slot + fx.Int32(2), scope="workgroup", space=3)
+                part_offset = ld(lds_scratch, slot + fx.Int32(4), scope="workgroup", space=3)
+                # two LDS slots in turn: thread 0 may claim again before a slow wave has read this part
+                slot = fx.Int32(1) - slot
+                if segment_idx < num_segments:
+                    start_row = buffer_load(recv_start_row_res, segment_idx, vec_width=1, dtype=fx.T.i32)
+                    fold_count = buffer_load(recv_fold_count_res, segment_idx, vec_width=1, dtype=fx.T.i32)
+                    num_part_rows = arith.select(
+                        fold_count - part_offset < fx.Int32(_PART_ROWS),
+                        fold_count - part_offset,
+                        fx.Int32(_PART_ROWS),
                     )
-                    fx.rocdl.s_waitcnt(0)
-                    fx.gpu.barrier()
                     combine_bf16_tile(
                         sym_buffer,
                         workspace,
@@ -353,11 +401,12 @@ def _make_grouped_gemm_combine(
 
 @functools.lru_cache(maxsize=4)
 def _make_epoch_bump(add_combine, add_reduce):
-    """Single-block kernel: flip parity, bump combine and reduce expected."""
+    """Single-block kernel: flip parity, bump combine and reduce expected, rewind the part queue."""
 
     @flyc.kernel(name="mega_bf16_combine_epoch_bump_kernel", known_block_size=[_BLOCK_THREADS, 1, 1])
-    def epoch_bump_kernel(PARITY: fx.Tensor, COMBINE_EXP: fx.Tensor, REDUCE_EXP: fx.Tensor):
+    def epoch_bump_kernel(PARITY: fx.Tensor, COMBINE_EXP: fx.Tensor, REDUCE_EXP: fx.Tensor, CLAIM: fx.Tensor):
         if fx.thread_idx.x == fx.Int32(0):
+            buffer_store(fx.Int64(0), create_buffer_resource(CLAIM, max_size=True), fx.Int32(0))
             parity_res = create_buffer_resource(PARITY, max_size=True)
             combine_res = create_buffer_resource(COMBINE_EXP, max_size=True)
             reduce_res = create_buffer_resource(REDUCE_EXP, max_size=True)
@@ -397,6 +446,7 @@ def _compiled_grouped_gemm_combine(
     COMBINE_PARITY,
     COMBINE_EXPECTED,
     REDUCE_EXPECTED,
+    COMBINE_CLAIM,
     out_features: fx.Constexpr[int],
     hidden_size: fx.Constexpr[int],
     num_max_pool_tokens: fx.Constexpr[int],
@@ -444,9 +494,9 @@ def _compiled_grouped_gemm_combine(
     # reduce blocks come last, so they are dispatched only after every GEMM and combine block
     grid_size = num_gemm_blocks + num_combine_cu + _NUM_REDUCE_CU
     # bump epoch on device (combine += num_tiles_n, reduce += 1) before the GEMM; same-stream visible
-    _make_epoch_bump(int(num_tiles_n), 1)(COMBINE_PARITY, COMBINE_EXPECTED, REDUCE_EXPECTED).launch(
-        grid=(1, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream
-    )
+    _make_epoch_bump(int(num_tiles_n), 1)(
+        COMBINE_PARITY, COMBINE_EXPECTED, REDUCE_EXPECTED, COMBINE_CLAIM
+    ).launch(grid=(1, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream)
     kernel(
         ACT,
         WEIGHTS,
@@ -471,6 +521,7 @@ def _compiled_grouped_gemm_combine(
         COMBINE_PARITY,
         COMBINE_EXPECTED,
         REDUCE_EXPECTED,
+        COMBINE_CLAIM,
         value_attrs=make_value_attrs(waves, agpr_alloc, "512,512"),
     ).launch(grid=(grid_size, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream)
 
@@ -564,6 +615,7 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         COMBINE_PARITY=symm._combine_parity,
         COMBINE_EXPECTED=symm._combine_expected,
         REDUCE_EXPECTED=symm._reduce_expected,
+        COMBINE_CLAIM=symm._combine_claim,
         out_features=out_features,
         hidden_size=hidden_size,
         num_max_pool_tokens=num_max_pool_tokens,

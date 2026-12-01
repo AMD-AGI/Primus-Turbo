@@ -380,6 +380,8 @@ class SymmBuffer:
         self._dispatch_parity = torch.zeros(1, dtype=torch.int64, device="cuda")  # index into the 2 banks
         self._dispatch_expected = torch.zeros(2, dtype=torch.int64, device="cuda")
         self._dispatch_chunk_counter = torch.zeros(self.num_experts, dtype=torch.int64, device=heap.device)
+        # next unclaimed part of the running combine launch; its epoch bump rewinds it
+        self._combine_claim = torch.zeros(1, dtype=torch.int64, device=heap.device)
         self._combine_parity = torch.zeros(1, dtype=torch.int64, device="cuda")
         self._combine_expected = torch.zeros(2, dtype=torch.int64, device="cuda")
         self._reduce_expected = torch.zeros(2, dtype=torch.int64, device="cuda")

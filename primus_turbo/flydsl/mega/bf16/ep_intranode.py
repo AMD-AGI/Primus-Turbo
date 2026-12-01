@@ -98,6 +98,22 @@ def is_primary_route(expert_ids, topk_position, num_experts_per_rank):
 
 
 @ASTRewriter.transform
+def claim_ticket(
+    thread_index: fx.Int32,
+    claim_ptr: ArithValue,
+    lds_scratch: ArithValue,
+    slot: fx.Int32,
+):
+    """Thread 0 takes the next ticket of this launch's claim counter and leaves it in LDS word ``slot``.
+
+    The caller's next barrier publishes it to the workgroup. Callers alternate two slots, so a ticket is
+    never overwritten before every thread of the workgroup has read it."""
+    if thread_index == fx.Int32(0):
+        ticket = cast(atomic_add(claim_ptr, fx.Int32(0), fx.Int64(1), scope="agent"), fx.T.i32)
+        st(lds_scratch, slot, ticket, scope="workgroup", space=3)
+
+
+@ASTRewriter.transform
 def dispatch_bf16_tile(
     sym: SymBuffer,
     workspace: Workspace,
