@@ -564,17 +564,18 @@ def trace_op(b, prefix):
 def timeline_svg(panels, xmax, label):
     """One iteration per panel, in us after the release: the GEMM kernel, the communication CU kernels and
     the SDMA copies on three lanes, and a dashed line where the GEMM kernel ends when it runs alone.
-    panels: [(title, timeline, gemm alone us)]."""
-    label_w, lane, gap, top, axis = 118, 15, 5, 24, 26
+    panels: [(title, subtitle, timeline, gemm alone us)]."""
+    label_w, lane, gap, top, axis = 118, 15, 5, 42, 26
     ph = top + 3 * lane + 2 * gap + axis
     H = len(panels) * ph
     x0, x1 = label_w, W - 18
     sx = lambda v: x0 + clamp(v, 0, xmax) / xmax * (x1 - x0)
     out = [f'<div class="cw"><svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-label="{esc(label)}">']
-    for i, (title, t, alone) in enumerate(panels):
+    for i, (title, subtitle, t, alone) in enumerate(panels):
         oy = i * ph
         ly = lambda k: oy + top + k * (lane + gap)
         out.append(f'<text class="ptitle" x="{x0}" y="{oy + 15}">{esc(title)}</text>')
+        out.append(f'<text class="tick" x="{x0}" y="{oy + 32}">{esc(subtitle)}</text>')
         for k, (name, _) in enumerate(TL_LANES):
             out.append(f'<rect class="lane" x="{x0}" y="{ly(k)}" width="{x1 - x0}" height="{lane}"/>')
             out.append(f'<text class="tick" x="{x0 - 8}" y="{ly(k) + lane / 2}" dy="0.35em" text-anchor="end">{esc(name)}</text>')
@@ -617,10 +618,10 @@ def trace_timelines():
         t = b["timelines"][mode]
         d = f"{t['gemm_us'] / b['gemm_alone'] - 1:.0%}"
         wg = "/".join(map(str, b["gemm_wg"]))
-        panels.append((f"{case_name(name)}（{wg} 个 workgroup，rank {t['rank']}）— {title.format(d=d)}", t, b["gemm_alone"]))
+        panels.append((f"{case_name(name)}，GEMM {wg} 个 workgroup，rank {t['rank']}", title.format(d=d), t, b["gemm_alone"]))
     if not panels:
         return ""
-    xmax = -(-max(o["t1"] for _, t, _ in panels for o in t["ops"] if o["t0"] < 520) // 100) * 100
+    xmax = -(-max(o["t1"] for _, _, t, _ in panels for o in t["ops"] if o["t0"] < 520) // 100) * 100
     return timeline_svg(panels, min(xmax, 600), "ce 通信与 GEMM 同时跑时一次迭代的时间线")
 
 
@@ -656,9 +657,13 @@ def single_wave_table():
     return table(head, body)
 
 
+def multi_wave_rows():
+    return [b for b in TRACE if min(b["gemm_wg"]) > 256 and not b["label"].startswith("AllReduce")]
+
+
 def multi_wave_table():
     body = []
-    for b in sorted((b for b in TRACE if max(b["gemm_wg"]) > 256 and not b["label"].startswith("AllReduce")), key=lambda b: b["label"]):
+    for b in sorted(multi_wave_rows(), key=lambda b: b["label"]):
         blit, sdma = trace_op(b, "copyBufferBatch"), trace_op(b, "sdma")
         n = b["modes"].get("normal") or {}
         d = b["gemm_ov"] / b["gemm_alone"] - 1
@@ -708,7 +713,8 @@ def trace_facts():
     leads = ce_lead_rows().values()
     keep = lambda l: [v[l]["gemm_v"] / v[l]["gemm@ov"] for v in leads if l in v]
     sp = lambda l: [v[l]["speedup"] for v in leads if l in v]
-    mw = [b for b in TRACE if max(b["gemm_wg"]) > 256 and not b["label"].startswith("AllReduce")]
+    mw = multi_wave_rows()
+    low = [k for k in keep("none") if k < 0.8]
     mw_op = lambda prefix, key: [trace_op(b, prefix)[key] for b in mw if trace_op(b, prefix) and trace_op(b, prefix)[key]]
     alone_of = lambda name: [o["alone"] for b in TRACE for o in b["ops"] if o["name"] == name and o["alone"]]
     return dict(
@@ -736,7 +742,9 @@ def trace_facts():
         comm_traced=med([r["comm_v"] for r in traced]),
         ar_plain=med([r["comm_v"] for r in ar_plain]),
         ar_traced=med([r["comm_v"] for r in ar_traced]),
-        keep_none=(min(keep("none")), max(keep("none"))) if keep("none") else (None, None),
+        keep_low=(min(low), max(low)) if low else (None, None),
+        n_low=len(low),
+        n_pairs=len(keep("none")),
         keep_comm=(min(keep("comm")), max(keep("comm"))) if keep("comm") else (None, None),
         keep_gemm=(min(keep("gemm")), max(keep("gemm"))) if keep("gemm") else (None, None),
         sp_none=med(sp("none")),
@@ -852,7 +860,6 @@ def page():
     f = trace_facts()
     rng = lambda pair, fmt: "—" if pair[0] is None else fmt(pair[0]) if fmt(pair[0]) == fmt(pair[1]) else f"{fmt(pair[0])}–{fmt(pair[1])}"
     one = lambda v: f"{v:.1f}"
-    sign = lambda v: f"{v:+.0%}"
     reduce_op, ar_long = f["reduce"], f["ar_long"]
     ar_text = ""
     if reduce_op and ar_long:
@@ -860,7 +867,7 @@ def page():
             f"<p>握手晚 {one(f['ar_gap'])} µs 才落地，GEMM 的 workgroup 早已放好，单波 GEMM 不受影响；但归约 kernel"
             f"（{'/'.join(map(str, reduce_op['wg']))} 个 workgroup，单独约 {us(reduce_op['alone'])} µs）要等 GEMM 让出 CU 才开始，"
             f"整个通信排在 GEMM 后面。GEMM 很长时（{esc(case_name(ar_long['label']))}，{'/'.join(map(str, ar_long['gemm_wg']))} 个 workgroup）"
-            f"归约 kernel 和 GEMM 同时跑，GEMM 多花 {sign(ar_long['gemm_ov'] / ar_long['gemm_alone'] - 1)}。</p>"
+            f"归约 kernel 和 GEMM 同时跑，GEMM 多花 {pct(ar_long['gemm_ov'] / ar_long['gemm_alone'] - 1)}。</p>"
         )
     plain_text = "、".join(f"{COLLS[c]} M={M} 保留 {pct(k)}" for c, M, k in f["plain_keep"])
 
@@ -944,7 +951,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 <li><b>默认 RCCL 下重叠基本没有收益，常常比串行还慢。</b>真实模型场景的重叠率中位数是 {pct(hid_default)}（负数 = 比串行慢）；合成测试里 AllGather {pct(syn_hid['ag'])}、ReduceScatter {pct(syn_hid['rs'])}、AllReduce {pct(syn_hid['ar'])}、AllToAll {pct(syn_hid['a2a'])}。</li>
 <li><b>原因是 GEMM 和通信抢 CU。</b>同时跑时通信中位数变慢 {x2(syn_slow_med)} 倍，GEMM 只剩 {pct(syn_keep_med)} 的吞吐（合成测试）；真实场景里 GEMM 保留中位数 {pct(keep_default)}，最差是 {esc(keep_worst[0])}，只剩 {pct(keep_worst[1]['keep'])}。</li>
 <li><b>AllGather 和 AllToAll 用 ce（SDMA 注册 window）后接近理想。</b>FSDP 前向加速比 {x2(fsdp_fwd[1]['speedup'])} → {x2(fsdp_fwd[2]['speedup'])}（理想 {x2(fsdp_fwd[1]['ideal'])}），MoE DeepSeek-V3 前向 {x2(moe_fwd[1]['speedup'])} → {x2(moe_fwd[2]['speedup'])}（理想 {x2(moe_fwd[1]['ideal'])}）；MoE 场景里 GEMM 保留 {pct(min(a2a_ce))}–{pct(max(a2a_ce))}。</li>
-<li><b>ce 也会拖慢 GEMM，主要原因不是 SDMA 带宽。</b>ce 路径每次通信先在 CU 上跑一个 1-workgroup 的握手 kernel。M 在 {f['m_lo']}–{f['m_hi']} 的 GEMM 固定用 256 个 workgroup（每 CU 一个），握手 kernel 如果恰好在 GEMM 下发 workgroup 的时候落地，GEMM 就慢到 {rng((f['slow_lo'], f['slow_hi']), x2)} 倍（每个 rank {rng((f['share_lo'], f['share_hi']), pct)} 的迭代）。让通信先发 63 µs，AllGather / AllToAll 256MB 的 GEMM 保留从 {rng(f['keep_none'], pct)} 回到 {rng(f['keep_comm'], pct)}。见<a href="#sdma">第 6 节</a>。</li>
+<li><b>ce 也会拖慢 GEMM，主要原因不是 SDMA 带宽。</b>ce 路径每次通信先在 CU 上跑一个 1-workgroup 的握手 kernel。M 在 {f['m_lo']}–{f['m_hi']} 的 GEMM 固定用 256 个 workgroup（每 CU 一个），握手 kernel 如果恰好在 GEMM 下发 workgroup 的时候落地，GEMM 就慢到 {rng((f['slow_lo'], f['slow_hi']), x2)} 倍（每个 rank {rng((f['share_lo'], f['share_hi']), pct)} 的迭代）。AllGather / AllToAll 256MB 同时启动时 {f['n_pairs']} 组里有 {f['n_low']} 组 GEMM 只保留 {rng(f['keep_low'], pct)}，让通信先发 63 µs 后是 {rng(f['keep_comm'], pct)}。见<a href="#sdma">第 6 节</a>。</li>
 <li><b>ReduceScatter 和 AllReduce 用 ce 更差。</b>ReduceScatter 没有 CE 路径，落到 SYM kernel；CE AllReduce 单独跑就慢约 2 倍。这两类保持默认 communicator，并尽量让通信比 GEMM 先发。</li>
 <li><b>TP 前向链串行最好。</b>分块流水线和 fused 都不比串行快；ce 只让 AllGather 本身变快（qkv、gate_up）。</li>
 <li><b>CU 掩码和 GPU_MAX_HW_QUEUES=8 不稳定。</b>有的 stream 在 event 释放后要过 0.9–2.7 ms 才执行，加速比掉到 0.2–0.4。保持 GPU_MAX_HW_QUEUES=4，不要用 CU 掩码 stream。</li>
@@ -1012,11 +1019,11 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 <p>M 在 {f['m_lo']}–{f['m_hi']} 时，hipBLASLt 选的 GEMM kernel 固定发 256 个 workgroup（每个 CU 一个，每个占 230–266 KB LDS，循环处理多个 tile）。每个 rank 上有 {rng((f['share_lo'], f['share_hi']), pct)} 的迭代，握手 kernel 在 GEMM 开始后约 {one(f['gap_slow'])} µs 落地，正好是 GEMM 还在往各个 CU 下发 workgroup 的时候。这些迭代的 GEMM 耗时是单独跑的 {rng((f['slow_lo'], f['slow_hi']), xf)}，而且总是在握手结束后再跑 {rng((f['tail_lo'], f['tail_hi']), xf)} 单独时间才结束。握手和 GEMM 几乎同时落地（约 {one(f['gap_normal'])} µs）时，GEMM 不受影响。最可能的解释是：握手的 workgroup 占住了某个 CU，GEMM 有一个 workgroup 放不下，只能等其他 workgroup 跑完、CU 空出来，再自己把那份 tile 跑一遍。</p>
 {single_wave_table()}
 <p class="note">“握手落地”：第一个通信 CU kernel 相对 GEMM kernel 开始的时间。“握手结束”和“握手结束后 GEMM 还要跑”以 GEMM 单独耗时为单位。bench 报的是每个 rank 的中位数再取 4 个 rank 的最大值，每个 rank 有三到五成迭代变慢，所以报出来的 GEMM 保留常常就是变慢那一档；训练里每一步也要等最慢的 rank。</p>
-<h3>多波 GEMM：blit 和 SDMA 一起跑，损失 {rng(f['mw_d'], sign)}</h3>
+<h3>多波 GEMM：blit 和 SDMA 一起跑，损失 {rng(f['mw_d'], pct)}</h3>
 <p>workgroup 多于 256 的 GEMM 没有这种两档现象。握手在 GEMM 第一波 workgroup 结束时完成（{rng(f['mw_end'], xf)} 单独时间），之后 blit 和 SDMA 拷贝在 GEMM 中间跑：blit 的 workgroup 夹在 GEMM 的 workgroup 之间，从单独 {us(f['blit_alone'])} µs 拖到 {rng(f['mw_blit'], us)} µs；SDMA 拷贝从 {us(f['mw_sdma'][0])} µs 慢到 {us(f['mw_sdma'][1])} µs，说明两边也在抢显存 / Infinity Fabric 带宽。trace 无法再把 blit 占 CU、带宽竞争和降频拆开。</p>
 {multi_wave_table()}
 <h3>错开启动就能避开</h3>
-<p>不带 profiler 的 ce4 运行里，同一组 AllGather / AllToAll 256MB：同时启动时 GEMM 保留 {rng(f['keep_none'], pct)}；通信先发 63 µs（握手先做完）时 {rng(f['keep_comm'], pct)}，加速比中位数 {x2(f['sp_none'])} → {x2(f['sp_comm'])}；GEMM 先发（workgroup 全部放好以后再放行通信）时 {rng(f['keep_gemm'], pct)}。</p>
+<p>不带 profiler 的 ce4 运行里，同一组 AllGather / AllToAll 256MB：同时启动时 {f['n_pairs']} 组里有 {f['n_low']} 组 GEMM 只保留 {rng(f['keep_low'], pct)}；通信先发 63 µs（握手先做完）时 {rng(f['keep_comm'], pct)}，加速比中位数 {x2(f['sp_none'])} → {x2(f['sp_comm'])}；GEMM 先发（workgroup 全部放好以后再放行通信）时 {rng(f['keep_gemm'], pct)}。</p>
 {ce_lead_table()}
 <h3>CE AllReduce</h3>
 {ar_text}
