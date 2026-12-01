@@ -425,13 +425,25 @@ def _tile_constexprs(tile_m, tile_n, tile_k, m_warp, n_warp, group_m, issue_firs
     )
 
 
+def default_rs_chunks(M: int, K: int, tile_m: int = 256) -> int:
+    """``gemm_rs_sdma``'s copies per peer: one per 2048 rows (at least 2) when ``K`` (per rank) is at
+    least 2048, else 2. Copy time over GEMM time goes as 1 / K; from K = 2048 the copies take at most
+    ~70% of the GEMM, and starting them earlier hides more than each extra chunk's ~22 µs of copy
+    commands costs. Shorter K is copy-bound, where extra chunks only add those commands. Lowered until
+    ``M`` splits into whole ``tile_m`` blocks per chunk."""
+    chunks = max(2, M // 2048) if K >= 2048 else 2
+    while chunks > 1 and M % (chunks * tile_m):
+        chunks -= 1
+    return chunks
+
+
 def gemm_rs_sdma(
     a: torch.Tensor,
     b: torch.Tensor,
     group: dist.ProcessGroup,
     *,
     out: torch.Tensor | None = None,
-    chunks: int = 2,
+    chunks: int | None = None,
     tile_m: int = 256,
     tile_n: int = 256,
     tile_k: int = 0,
@@ -445,7 +457,8 @@ def gemm_rs_sdma(
     """``reduce_scatter(a @ b.T)`` over ``group``: ``a`` ``[R * M, K]``, ``b`` ``[N, K]``, the result this
     rank's ``[M, N]`` rows of the sum. One launch; ``chunks`` copies per peer, each started by the
     copy stream as soon as the launch has finished that row chunk of every peer; ``M`` must be a
-    multiple of ``chunks * tile_m``. ``tile_k`` 0 is 128 when it divides K, else 64.
+    multiple of ``chunks * tile_m``. ``chunks`` None picks ``default_rs_chunks``. ``tile_k`` 0 is 128
+    when it divides K, else 64.
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the launch alone with no waiting (the
     received partials are whatever the bank holds), ``"comm"`` only the copies; either leaves ``out``
@@ -453,6 +466,8 @@ def gemm_rs_sdma(
     assert parts in ("all", "gemm", "comm")
     M, N, K, tile_k, out = _check_args(a, b, out, group, tile_m, tile_k)
     R, rank = group.size(), group.rank()
+    if chunks is None:
+        chunks = default_rs_chunks(M, K, tile_m)
     assert M % (chunks * tile_m) == 0, f"M={M} must be a multiple of chunks * tile_m = {chunks * tile_m}"
     assert R * chunks <= FLAGS_PER_REGION and chunks <= NUM_COUNTERS
 

@@ -111,6 +111,9 @@ def run_suite(quick):
             check(op, M=4096, N=4096, K=2048, repeats=2)
             check(op, M=1024, N=1536, K=2048, poison=True, repeats=4)
         check("sdma", M=2048, N=3072, K=1024, chunks=8, poison=True, repeats=4)
+        # default chunks: four 2048-row chunks; M = 3 m-blocks falls back to one chunk
+        check("sdma", M=8192, N=512, K=2048, repeats=2)
+        check("sdma", M=768, N=512, K=2048, repeats=2)
         for op in ("sdma", "cu"):
             check_back_to_back(group, failures, op)
 
