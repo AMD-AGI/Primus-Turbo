@@ -82,3 +82,10 @@
   shape, an 8-wide tail ~1.5% on two. To tell late copies from late waits, record a timing event after
   each SDMA batch on the copy stream next to per-tile stamps: the longest waits belong to the first
   wave's tiles, which start before their chunk exists.
+- (2026-12-01) AG + GEMM over SDMA: whether a tile order that avoids straddling chunks pays depends on
+  how a chunk segment's GEMM compares with the chunk's copy, ~0.11 x n_blocks at 4 ranks (both scale
+  with M and K). Under ~3 (N ≤ 8192) a group spanning two chunks waits; above it every chunk lands
+  long before its tiles and the global GROUP_M order's L2 reuse wins (+1.4..1.8% on N ≥ 13824).
+  More chunks do not fix a late first chunk on GEMM-bound shapes: with 4 chunks no tile waited, but
+  tile bodies ran 8-12% slower next to copies spread over most of the GEMM. Polling flags at system
+  scope with s_sleep 1 vs 64 between loads made no difference.

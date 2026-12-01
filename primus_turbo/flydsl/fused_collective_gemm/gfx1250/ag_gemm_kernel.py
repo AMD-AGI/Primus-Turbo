@@ -223,6 +223,7 @@ def _launch_ag_gemm_sdma(
     group_m: Constexpr[int],
     issue_first: Constexpr[int],
     lds_cosched: Constexpr[int],
+    seg_swizzle: Constexpr[int],
 ):
     block = m_warp * n_warp * WAVE
     arena_bytes = _check_arena(tile_m, tile_n, tile_k)
@@ -266,7 +267,7 @@ def _launch_ag_gemm_sdma(
             issue_first,
             lds_cosched,
             "ag_gemm_sdma",
-            seg_swizzle=1,
+            seg_swizzle=seg_swizzle,
         )
 
     ag_gemm_sdma(arg_c, arg_a, arg_b, i64_bank, i64_flags, i64_epoch).launch(
@@ -506,12 +507,16 @@ def ag_gemm_sdma(
     group_m: int = 16,
     issue_first: int = 1,
     lds_cosched: int = -1,
+    seg_swizzle: int = -1,
     parts: str = "all",
 ) -> torch.Tensor:
     """``all_gather(a) @ b.T`` over ``group``: ``a`` ``[M, K]`` per rank, ``b`` ``[N, K]``, the result
     ``[R * M, N]`` in rank-major row order. ``chunks`` pieces per peer push; ``M`` must be a
     multiple of ``chunks * tile_m``. ``tile_k`` 0 is 128 when it divides K, else 64. ``issue_first`` and
     ``lds_cosched`` are ``nt_gemm_tile``'s (``lds_cosched`` -1: wherever the tile allows it).
+    ``seg_swizzle`` is ``_ag_tile``'s; -1 turns it on for ``N <= 8192``: a chunk segment's GEMM then
+    takes at most ~3x its copy, so a group straddling two chunks can wait. With bigger ``N`` every chunk
+    lands long before its tiles start and the global order reuses ``b`` better.
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the launch alone with no tile waiting
     (peer rows are whatever the bank holds), ``"comm"`` only the pushes; either leaves ``out`` wrong."""
@@ -538,6 +543,7 @@ def ag_gemm_sdma(
         group_m,
         int(issue_first),
         resolve_lds_cosched(lds_cosched, issue_first, tile_m, tile_n, m_warp, n_warp),
+        int(N <= 8192) if seg_swizzle < 0 else int(seg_swizzle),
     )
     args = (
         _as_ptr(out),
