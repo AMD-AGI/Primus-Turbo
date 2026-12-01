@@ -65,59 +65,63 @@ def _poison_banks(group):
     dist.barrier(group=group)
 
 
-def check_ag_gemm(group, failures, M, N, K, repeats=3, poison=False, seed=0, **kw):
-    from primus_turbo.flydsl.fused_collective_gemm.gfx1250.ag_gemm_kernel import (
-        ag_gemm_sdma,
-    )
+def _op(name):
+    from primus_turbo.flydsl.fused_collective_gemm.gfx1250 import ag_gemm_kernel
 
+    return getattr(ag_gemm_kernel, f"ag_gemm_{name}")
+
+
+def check_ag_gemm(group, failures, op, M, N, K, repeats=3, poison=False, seed=0, **kw):
     n, rank = group.size(), group.rank()
-    tag = f"M={M} N={N} K={K} {kw}{' poison' if poison else ''}"
+    tag = f"{op} M={M} N={N} K={K} {kw}{' poison' if poison else ''}"
     b = _randn(N, K, seed=seed * 7919 + 1, scale=K**-0.5)
     for it in range(repeats):
         rows = [_randn(M, K, seed=seed * 7919 + 100 * it + 10 + r) for r in range(n)]
         if poison:
             _poison_banks(group)
         out = torch.full((n * M, N), float("nan"), dtype=torch.bfloat16, device="cuda")
-        ag_gemm_sdma(rows[rank], b, group, out=out, **kw)
+        _op(op)(rows[rank], b, group, out=out, **kw)
         torch.cuda.synchronize()
         _close(out, torch.cat(rows).float() @ b.float().t(), failures, f"{tag} call {it}")
+
+
+def check_back_to_back(group, failures, op):
+    """Many calls without a host sync: both banks in flight."""
+    M, N, K = 1024, 1024, 1024
+    b = _randn(N, K, seed=5, scale=K**-0.5)
+    n, rank = group.size(), group.rank()
+    calls = [[_randn(M, K, seed=1000 + 10 * it + r) for r in range(n)] for it in range(8)]
+    outs = [_op(op)(rows[rank], b, group) for rows in calls]
+    torch.cuda.synchronize()
+    for it, (rows, out) in enumerate(zip(calls, outs)):
+        _close(out, torch.cat(rows).float() @ b.float().t(), failures, f"{op} back-to-back call {it}")
 
 
 def run_suite(quick):
     group = dist.group.WORLD
     failures = []
 
-    def check(**kw):
-        check_ag_gemm(group, failures, **kw)
+    def check(op, **kw):
+        check_ag_gemm(group, failures, op, **kw)
 
     # N not a multiple of tile_n; K with 64-wide k-tiles; one, two and eight chunks per peer
-    check(M=1024, N=1000, K=1024)
-    check(M=512, N=768, K=576, chunks=2)
-    check(M=2048, N=512, K=2048, chunks=8)
-    check(M=1024, N=2048, K=1024, chunks=1)
+    check("sdma", M=1024, N=1000, K=1024)
+    check("sdma", M=512, N=768, K=576, chunks=2)
+    check("sdma", M=2048, N=512, K=2048, chunks=8)
+    check("sdma", M=1024, N=2048, K=1024, chunks=1)
+    # more pushing workgroups than pieces, one, and a count that does not divide the pieces
+    check("cu", M=1024, N=1000, K=1024)
+    check("cu", M=512, N=768, K=576, num_push=1)
+    check("cu", M=2048, N=512, K=2048, num_push=5)
     if not quick:
-        # the workspace regrows between shapes; a large call; banks poisoned before every call
-        check(M=4096, N=4096, K=4096, repeats=2)
-        check(M=1024, N=1536, K=2048, poison=True, repeats=4)
-        check(M=2048, N=3072, K=1024, chunks=8, poison=True, repeats=4)
-        # many calls back to back without a host sync: both banks in flight
-        from primus_turbo.flydsl.fused_collective_gemm.gfx1250.ag_gemm_kernel import (
-            ag_gemm_sdma,
-        )
-
-        M, N, K = 1024, 1024, 1024
-        b = _randn(N, K, seed=5, scale=K**-0.5)
-        n, rank = group.size(), group.rank()
-        calls = [[_randn(M, K, seed=1000 + 10 * it + r) for r in range(n)] for it in range(8)]
-        outs = [ag_gemm_sdma(rows[rank], b, group) for rows in calls]
-        torch.cuda.synchronize()
-        for it, (rows, out) in enumerate(zip(calls, outs)):
-            _close(
-                out,
-                torch.cat(rows).float() @ b.float().t(),
-                failures,
-                f"back-to-back call {it}",
-            )
+        for op in ("sdma", "cu"):
+            # the workspace regrows between shapes; a large call; banks poisoned before every call
+            check(op, M=4096, N=4096, K=4096, repeats=2)
+            check(op, M=1024, N=1536, K=2048, poison=True, repeats=4)
+        check("sdma", M=2048, N=3072, K=1024, chunks=8, poison=True, repeats=4)
+        check("cu", M=2048, N=3072, K=1024, num_push=7, poison=True, repeats=4)
+        for op in ("sdma", "cu"):
+            check_back_to_back(group, failures, op)
 
     gathered = [None] * group.size()
     dist.all_gather_object(gathered, failures, group=group)

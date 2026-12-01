@@ -15,7 +15,8 @@ median of iterations, max over ranks):
     ag        RCCL ``all_gather_into_tensor`` alone (default algorithm)
     sum       gemm + ag
     serial    RCCL all-gather, then the GEMM
-    fused     ``ag_gemm_sdma``: the all-gather on the copy engines, inside one GEMM launch
+    fused     ``ag_gemm_sdma`` (the all-gather on the copy engines) or, with ``--op cu``, ``ag_gemm_cu``
+              (on compute units of the GEMM's launch)
     speedup   serial / fused
 
 With ``--breakdown`` also ``fgemm``, the fused launch with no tile waiting and no pushes, and ``fcomm``,
@@ -32,7 +33,10 @@ import statistics
 import torch
 import torch.distributed as dist
 
-from primus_turbo.flydsl.fused_collective_gemm.gfx1250.ag_gemm_kernel import ag_gemm_sdma
+from primus_turbo.flydsl.fused_collective_gemm.gfx1250.ag_gemm_kernel import (
+    ag_gemm_cu,
+    ag_gemm_sdma,
+)
 
 # (name, hidden, column-parallel output features before the TP split)
 LAYERS = {
@@ -62,7 +66,7 @@ def timeit(fn, group, warmup=5, iters=30):
     return t.item()
 
 
-def bench_shape(M, N, K, group, chunks, breakdown):
+def bench_shape(M, N, K, group, op, kwargs, breakdown):
     n = group.size()
     a = (torch.randn(M, K, device="cuda") * 0.02).bfloat16()
     w = (torch.randn(N, K, device="cuda") * 0.02).bfloat16()
@@ -76,10 +80,8 @@ def bench_shape(M, N, K, group, chunks, breakdown):
         dist.all_gather_into_tensor(gathered, a, group=group)
         torch.matmul(gathered, w.t(), out=out)
 
-    kwargs = {} if chunks is None else dict(chunks=chunks)
-
     def fused(parts="all"):
-        ag_gemm_sdma(a, w, group, out=out, parts=parts, **kwargs)
+        op(a, w, group, out=out, parts=parts, **kwargs)
 
     t = dict(
         gemm=timeit(lambda: torch.matmul(gathered, w.t(), out=out), group),
@@ -103,10 +105,22 @@ def main():
     parser.add_argument(
         "--seq", nargs="+", type=int, default=[16384, 32768], help="tokens of the whole sequence"
     )
-    parser.add_argument("--chunks", type=int, default=None, help="pieces per peer push (default: the op's)")
+    parser.add_argument("--op", choices=("sdma", "cu"), default="sdma", help="the fused op")
+    parser.add_argument(
+        "--chunks", type=int, default=None, help="sdma: pieces per peer push (default: the op's)"
+    )
+    parser.add_argument(
+        "--num-push", type=int, default=None, help="cu: pushing workgroups (default: the op's)"
+    )
     parser.add_argument("--json", action="store_true", help="also print one JSON line per shape (rank 0)")
     parser.add_argument("--breakdown", action="store_true", help="also time the fused GEMM and pushes alone")
     args = parser.parse_args()
+    op, kwargs = (
+        (ag_gemm_cu, dict(num_push=args.num_push))
+        if args.op == "cu"
+        else (ag_gemm_sdma, dict(chunks=args.chunks))
+    )
+    kwargs = {k: v for k, v in kwargs.items() if v is not None}
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
     dist.init_process_group("nccl")
     group = dist.group.WORLD
@@ -119,7 +133,7 @@ def main():
         N = n_total // n
         for seq in args.seq:
             M = seq // n
-            t = bench_shape(M, N, K, group, args.chunks, args.breakdown)
+            t = bench_shape(M, N, K, group, op, kwargs, args.breakdown)
             if rank == 0:
                 row = "".join(f"{t[c]:>9.3f}" if c == "speedup" else f"{t[c]:>9.1f}" for c in cols)
                 print(f"{layer:<22}{seq:>7}{M:>6}{N:>7}{K:>6}" + row)
