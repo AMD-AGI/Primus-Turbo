@@ -66,3 +66,11 @@
   geomean; batch 4 ~ 8 > 16). Copy side, RS over SDMA (distinct source per peer): ~1.19 TB/s egress
   max whatever the batch layout; ~12 µs fixed per data batch plus ~10 µs per flag batch.
   hipStreamWriteValue64 flags, flags folded into the next batch, or a separate flag stream are slower.
+- (2026-12-01) Co-resident kernels on MI455X next to a 272 KB-LDS GEMM: a kernel on a second stream
+  launched after the GEMM gets its workgroups dispatched only once the GEMM's whole grid has been
+  dispatched; launched first, small workgroups (≤48 KB LDS, 128-256 threads, few VGPRs) sit next to the
+  GEMM's at no cost. A CU-side mover (push kernel) co-resident with the GEMM is bounded by bytes in
+  flight: ~4-5 GB/s per workgroup with 32 KB of LDS staging (TDM load-wait-store-wait), far from the
+  ~1.4 TB/s egress; one push workgroup per CU (256) hung (GEMM workgroups could not fit next to it on
+  some CUs). Gate the GEMM on the side kernel's start (start counter + hipStreamWaitValue64) or the
+  GEMM's waiting tiles can starve it.
