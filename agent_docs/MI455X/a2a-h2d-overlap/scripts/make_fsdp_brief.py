@@ -8,7 +8,8 @@
 """make_fsdp_brief.py [DOC_DIR]: write DOC_DIR/fsdp-overlap-fix-MI455X.html, the short version of
 fsdp-overlap-MI455X.html: what the default configuration does (with its chart), why, the fixes, the before / after
 chart, and how the overlap changes when the GEMM leaves CUs free. Sections 1-4 take every number from
-DOC_DIR/data/fsdp_matrix/hsa_engine (def = before, both_e3 = after), section 5 from DOC_DIR/data/fsdp_matrix/light_gemm:
+DOC_DIR/data/fsdp_matrix/noinplace (def = before, fix = after, both_e3 = the in-place variant), section 5 from
+DOC_DIR/data/fsdp_matrix/light_gemm (d_* default, n_* fix):
 the runs the charts (scripts/plot_fsdp_brief.py) are drawn from; the charts are embedded, so the page loads nothing."""
 
 import base64
@@ -19,7 +20,7 @@ import sys
 from pathlib import Path
 
 DOC = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
-DATA = DOC / "data" / "fsdp_matrix" / "hsa_engine"
+DATA = DOC / "data" / "fsdp_matrix" / "noinplace"
 FIG = DOC / "data" / "fsdp_matrix" / "figures"
 
 SCEN = [
@@ -53,10 +54,11 @@ def load(v, d=DATA):
 
 
 BEFORE, META, N_RUNS = load("def")
-AFTER, _, _ = load("both_e3")
+AFTER, _, _ = load("fix")
+INPLACE, _, _ = load("both_e3")
 LIGHT = {
     v: load(v, DATA.parent / "light_gemm")[0]
-    for v in ("d_p256", "d_p224", "d_p192", "f_hbl", "f_p256", "f_p224", "f_p192")
+    for v in ("d_p256", "d_p224", "d_p192", "n_hbl", "n_p256", "n_p224", "n_p192")
 }
 
 
@@ -97,9 +99,11 @@ def page():
         a, b, c = (own(f"{v}_{g}", combo, name) for g in free)
         return f"GEMM 占满 CU 时 {a:.0f}%，留 32 个 CU 时 {b:.0f}%，留 64 个时 {c:.0f}%"
 
-    ag_fix = span([own(f"f_{g}", "AG+GEMM", "AG") for g in free])
     rs_def = span([own(f"d_{g}", "RS+GEMM", "RS") for g in free])
-    tri = span([100 * LIGHT["f_hbl"]["GEMM"]["GEMM"] / LIGHT[f"f_{g}"]["GEMM"]["GEMM"] for g in free])
+    inplace_gain = span(
+        [x - y for x, y in zip(vals(INPLACE, ag_gemm, ("GEMM",)), vals(a, ag_gemm, ("GEMM",)))]
+    )
+    tri = span([100 * LIGHT["n_hbl"]["GEMM"]["GEMM"] / LIGHT[f"n_{g}"]["GEMM"]["GEMM"] for g in free])
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -133,7 +137,7 @@ def page():
 
 <h2>3 修复方式</h2>
 <ol>
-<li><b>all-gather 原地做，放到 CE 通信器上。</b>原地指输入就是输出里本卡那一块，FSDP2 本来就是这样。CE 通信器的设置是 <code>cta_policy=ZERO</code>，缓冲区用 <code>ncclMemAlloc</code> 分配并注册为对称 window。这样 SDMA 直接把数据写到各卡的输出缓冲区，不经过暂存区，也不占 CU。</li>
+<li><b>all-gather 放到 CE 通信器上。</b>通信器设置 <code>cta_policy=ZERO</code>，输入、输出缓冲区用 <code>ncclMemAlloc</code> 分配并注册为对称 window。这样跨卡的数据由 SDMA 直接写到各卡的输出缓冲区，不经过暂存区。本卡那一块还要从输入拷到输出，这一步仍在 CU 上跑；all-gather 原地做（输入就是输出里本卡那一块，FSDP2 本来就是这样）可以省掉这一步，GEMM 再快约 {inplace_gain} 个点，但不是必须的。</li>
 <li><b>reduce-scatter 改成 CE 通信器上的 all-to-all，再在本卡求和。</b>跨卡搬运交给 SDMA，不再用占 CU 的 RCCL kernel。</li>
 <li><b>H2D/D2H 放到单独的 SDMA 引擎。</b>通信用引擎 0–2，拷贝放到引擎 3，不再和通信排队。HIP 没有选择引擎的接口，目前通过 HSA 的 <code>hsa_amd_memory_async_copy_on_engine</code> 实现。</li>
 </ol>
@@ -152,8 +156,8 @@ def page():
 <figure><img src="data:image/png;base64,{img["free_cus"]}" alt="GEMM 给通信留出 CU 时"></figure>
 <ul>
 <li><b>默认 all-gather</b> 每次要用 CU 把数据拷进、拷出暂存区：{steps("d", "AG+GEMM", "AG")}。</li>
-<li><b>修复后的 reduce-scatter</b> 每次要在 CU 上求和：{steps("f", "RS+GEMM", "RS")}。</li>
-<li><b>修复后的 all-gather</b> 只剩一个很小的握手 kernel，GEMM 只要留一点寄存器它就能插进去：三档都在 {ag_fix}%。同样的通信，旁边换成每个 CU 寄存器全用满的 hipBLASLt GEMM，就只剩 {own("f_hbl", "AG+GEMM", "AG"):.0f}%。</li>
+<li><b>修复后的 all-gather</b> 每次要用 CU 把本卡那一块从输入拷到输出：{steps("n", "AG+GEMM", "AG")}。</li>
+<li><b>修复后的 reduce-scatter</b> 每次要在 CU 上求和：{steps("n", "RS+GEMM", "RS")}。</li>
 <li><b>默认 reduce-scatter</b> 的 RCCL kernel 本身要 256 个 workgroup、每个占 84 KB LDS，留 64 个 CU 也不够它用，变化不明显（{rs_def}%）。</li>
 </ul>
 <p><b>结论</b>：通信不只用 SDMA，也要在 CU 上跑 kernel。GEMM 把 CU 的寄存器、LDS 占满时，这些 kernel 只能等 GEMM 的 workgroup 结束才能开始，通信就会变慢；GEMM 给通信留出资源，两者才能真正并行。这一节的数据用 tas-20261201 镜像（RCCL 2.32.6，跑 Triton 需要），前面几节用的是 RCCL 2.32.3。</p>
@@ -163,7 +167,7 @@ def page():
 <li><b>测试方式</b>：4 × MI455X，RCCL 2.32.3。<code>overlap_bench_v3_1.py</code> 用默认参数：每卡 shard {m["shard_mb"]} MiB，拷贝 {m["copy_mb"]} MiB，GEMM bf16 {m["gemm_n"]}³。修复前后在同一个 job 里交替运行，各 {N_RUNS} 次取中位数。百分比 = 同时跑时的速度 ÷ 修复前该组件单独跑的速度。</li>
 <li><b>验证状态</b>：修复已在 bench 里验证了正确性和性能。接入训练还需要三件事：
 <ul>
-<li>all-gather 的输出缓冲区改用上面的分配器；</li>
+<li>all-gather 的输入、输出缓冲区改用上面的分配器并注册为 window；</li>
 <li>走 HSA 接口的拷贝要和 HIP stream 做同步；</li>
 <li>all-to-all 版 reduce-scatter 每卡要多一块 {m["world"]} × shard 的接收缓冲区。</li>
 </ul></li>

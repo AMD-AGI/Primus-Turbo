@@ -1,0 +1,13 @@
+CHECK PASS ce ['AG'] rs_mode=a2a ag_inplace=False
+CHECK hsa copy PASS engine=3
+CHECK gemm PASS p224w8
+PROG solo       AG               AG=1223.7GB/s 100.0%
+PROG solo       RS               RS=910.0GB/s 100.0%
+PROG solo       H2D              H2D=89.7GB/s 100.0%
+PROG solo       D2H              D2H=83.2GB/s 100.0%
+PROG solo       GEMM             GEMM=1192.8TF 100.0%
+PROG comm+comp  AG+GEMM          AG=1186.2GB/s 96.9%  GEMM=1149.8TF 96.4%
+PROG comm+comp  RS+GEMM          RS=577.3GB/s 63.4%  GEMM=1107.9TF 92.9%
+PROG triple     AG+GEMM+D2H      AG=1170.5GB/s 95.7%  GEMM=1139.3TF 95.5%  D2H=83.1GB/s 99.9%
+PROG triple     RS+GEMM+D2H      RS=573.8GB/s 63.1%  GEMM=1097.2TF 92.0%  D2H=83.2GB/s 100.0%
+PROG triple     RS+GEMM+H2D      RS=560.2GB/s 61.6%  GEMM=1096.2TF 91.9%  H2D=89.8GB/s 100.1%

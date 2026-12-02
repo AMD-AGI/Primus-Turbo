@@ -80,13 +80,23 @@ median of 10 iterations, rank 0; % is of the component alone.
                   all-gather 97-98% on all three (79% next to hipBLASLt's 512-VGPR kernel: its 8-VGPR handshake kernel
                   fits beside 2 x 248 VGPRs, not beside 512), default reduce-scatter 55-58% (its 256 x 84 KB LDS kernel
                   needs more than 64 CUs). A Triton GEMM runs ~2x as long as hipBLASLt's, so compare comm % within the
-                  Triton rows; .txt is the PROG / CHECK lines of each run
+                  Triton rows; .txt is the PROG / CHECK lines of each run.
+                  n_* (variants_noinp.txt): the fixes without AG_INPLACE, as fsdp-overlap-fix-MI455X.html recommends.
+                  The all-gather then copies the rank's own chunk input -> output with a CU blit kernel, which cannot
+                  sit beside the Triton GEMM on all 256 CUs: all-gather 57% there, 98% with 32 or 64 CUs free
+                  (reduce-scatter as f_*: 58 / 64 / 70%)
+  noinplace/      the fixes without the in-place all-gather (all scenarios, 3 runs alternating, tas-20261126, SKIP_DESTROY=1;
+                  variants.txt): def (the bench), fix (RS_MODE=a2a COMM_MODE=ce COPY_PATH=hsa COPY_ENGINE=3: all-gather
+                  input and output both registered windows), fix_icp (fix + NCCL_CE_INTRA_GPU_MEMCPY_ENABLE=1: no measurable
+                  change), both_e3 (fix + AG_INPLACE=1, as hsa_engine/). Without in-place the all-gather solo takes
+                  1.34 vs 1.31 ms and the GEMM next to it keeps 91-92% vs 95% of the def solo; copies 100% and the
+                  reduce-scatter are unchanged. Input of ../../fsdp-overlap-fix-MI455X.html (def = before, fix = after)
   figures/        the fix charts of ../../fsdp-overlap-MI455X.html, from hsa_engine/ (scripts/plot_fsdp_fix.py):
                     fix_gemm.png  the five GEMM-heavy scenarios, def vs both_e3
                     fix_all.png   every overlapped scenario, def / both / both_e3
                   and the charts of ../../fsdp-overlap-fix-MI455X.html (scripts/plot_fsdp_brief.py, Chinese labels):
-                    default.png       every overlapped scenario of the customer bench, def only
-                    before_after.png  the nine of them that involve communication, def vs both_e3
-                    free_cus.png      AG+GEMM / RS+GEMM from light_gemm/, the Triton GEMM on 256 / 224 / 192 CUs,
+                    default.png       every overlapped scenario of the customer bench, def only (noinplace/)
+                    before_after.png  the nine of them that involve communication, def vs fix (noinplace/)
+                    free_cus.png      AG+GEMM / RS+GEMM from light_gemm/ (d_*, n_*), the Triton GEMM on 256 / 224 / 192 CUs,
                                       % of the same variant's solo
-                  all bars are % of the component alone in the def runs of the same job
+                  the other bars are % of the component alone in the def runs of the same job

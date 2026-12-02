@@ -4,8 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""plot_fsdp_brief.py [DOC_DIR]: the charts of fsdp-overlap-fix-MI455X.html, from DOC_DIR/data/fsdp_matrix/hsa_engine
-(def = before, both_e3 = after, 3 runs each, alternating), into DOC_DIR/data/fsdp_matrix/figures/:
+"""plot_fsdp_brief.py [DOC_DIR]: the charts of fsdp-overlap-fix-MI455X.html, from DOC_DIR/data/fsdp_matrix/noinplace
+(def = before, fix = after, 3 runs each, alternating), into DOC_DIR/data/fsdp_matrix/figures/:
   default.png       every overlapped scenario of the customer bench, default configuration only
   before_after.png  the nine scenarios that involve communication, before vs after the fixes
   free_cus.png      AG+GEMM / RS+GEMM with a Triton persistent GEMM on 256 / 224 / 192 CUs (data/fsdp_matrix/light_gemm)
@@ -26,7 +26,7 @@ from matplotlib import font_manager
 from matplotlib.patches import Patch
 
 DOC = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
-DATA = DOC / "data" / "fsdp_matrix" / "hsa_engine"
+DATA = DOC / "data" / "fsdp_matrix" / "noinplace"
 FIG = DOC / "data" / "fsdp_matrix" / "figures"
 
 for w in ("Regular", "Bold"):
@@ -66,11 +66,11 @@ def load(v, d=DATA):
     return {k: {c: statistics.median(v) for c, v in d.items()} for k, d in out.items()}
 
 
-BEFORE, AFTER = load("def"), load("both_e3")
+BEFORE, AFTER = load("def"), load("fix")
 SOLO = {c: BEFORE[c][c] for c in NAMES}
 LIGHT = {
     v: load(v, DATA.parent / "light_gemm")
-    for v in ("d_p256", "d_p224", "d_p192", "f_p256", "f_p224", "f_p192")
+    for v in ("d_p256", "d_p224", "d_p192", "n_p256", "n_p224", "n_p192")
 }
 
 HEAD, SEP, IN_PER_UNIT, TOP_IN, BOTTOM_IN = 0.75, 0.2, 0.364, 1.1, 0.65
@@ -164,7 +164,7 @@ chart(
 chart(
     FIG / "before_after.png",
     "MI455X 4 卡：修复前后对比",
-    "修复后 = all-gather 原地 + CE 通信器，reduce-scatter 改为 CE all-to-all + 本地求和，"
+    "修复后 = all-gather 放到 CE 通信器上，reduce-scatter 改为 CE all-to-all + 本地求和，"
     "H2D/D2H 放到单独的 SDMA 引擎；3 次运行取中位数",
     [(title(s), s, [(BEFORE, 0.35), (AFTER, 1.0)]) for s in WITH_COMM],
     165,
@@ -180,7 +180,7 @@ chart(
     "同一配置单独跑 = 100%；3 次运行取中位数",
     [
         (f"{mode}：{title(s)}", s, [(LIGHT[f"{m}_{v}"], a) for a, v in FREE])
-        for m, mode in (("d", "默认通信"), ("f", "修复后"))
+        for m, mode in (("d", "默认通信"), ("n", "修复后"))
         for s in ("AG+GEMM", "RS+GEMM")
     ],
     115,
