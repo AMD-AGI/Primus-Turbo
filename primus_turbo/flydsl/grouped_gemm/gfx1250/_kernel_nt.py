@@ -46,7 +46,7 @@ def _launch_grouped_gemm_bf16_nt(
     i32_lda: fx.Int32,
     i32_ldb: fx.Int32,
     i32_ldc: fx.Int32,
-    # Weight segments 1..3 (see `_weight_segments`): first group, and the byte offset added to that
+    # Weight segments 1..3 (see `_segments`): first group, and the byte offset added to that
     # group's slab. Runtime so that a new segment address does not compile a new kernel.
     seg_first1: fx.Int32,
     seg_first2: fx.Int32,
