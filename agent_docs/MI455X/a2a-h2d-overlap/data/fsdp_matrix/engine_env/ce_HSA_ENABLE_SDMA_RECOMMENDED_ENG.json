@@ -1,0 +1,263 @@
+{
+ "meta": {
+  "world": 4,
+  "shard_mb": 64,
+  "copy_mb": 256,
+  "gemm_n": 6144,
+  "inner": [
+   8,
+   8,
+   4
+  ],
+  "iters": 10,
+  "torch": "2.14.0+rocm10.3.0a20261124",
+  "comm_stream": "side",
+  "nc_env": "default",
+  "comm_mode": "ce",
+  "ce_colls": [
+   "AG"
+  ]
+ },
+ "results": [
+  {
+   "kind": "solo",
+   "combo": "AG",
+   "components": {
+    "AG": {
+     "ms": 1.339,
+     "rate": 1202.4,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "RS",
+   "components": {
+    "RS": {
+     "ms": 1.722,
+     "rate": 935.5,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "H2D",
+   "components": {
+    "H2D": {
+     "ms": 24.07,
+     "rate": 89.2,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "D2H",
+   "components": {
+    "D2H": {
+     "ms": 25.796,
+     "rate": 83.2,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "GEMM",
+   "components": {
+    "GEMM": {
+     "ms": 0.859,
+     "rate": 2159.0,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "AG+H2D",
+   "components": {
+    "AG": {
+     "ms": 1.351,
+     "rate": 1192.5,
+     "unit": "GB/s",
+     "pct_of_solo": 99.2
+    },
+    "H2D": {
+     "ms": 25.05,
+     "rate": 85.7,
+     "unit": "GB/s",
+     "pct_of_solo": 96.1
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "AG+D2H",
+   "components": {
+    "AG": {
+     "ms": 1.344,
+     "rate": 1198.2,
+     "unit": "GB/s",
+     "pct_of_solo": 99.7
+    },
+    "D2H": {
+     "ms": 26.819,
+     "rate": 80.1,
+     "unit": "GB/s",
+     "pct_of_solo": 96.3
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "RS+H2D",
+   "components": {
+    "RS": {
+     "ms": 1.805,
+     "rate": 892.1,
+     "unit": "GB/s",
+     "pct_of_solo": 95.4
+    },
+    "H2D": {
+     "ms": 23.965,
+     "rate": 89.6,
+     "unit": "GB/s",
+     "pct_of_solo": 100.4
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "RS+D2H",
+   "components": {
+    "RS": {
+     "ms": 1.749,
+     "rate": 920.8,
+     "unit": "GB/s",
+     "pct_of_solo": 98.4
+    },
+    "D2H": {
+     "ms": 25.812,
+     "rate": 83.2,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "copy+comm",
+   "combo": "H2D+AG",
+   "components": {
+    "H2D": {
+     "ms": 24.094,
+     "rate": 89.1,
+     "unit": "GB/s",
+     "pct_of_solo": 99.9
+    },
+    "AG": {
+     "ms": 26.266,
+     "rate": 61.3,
+     "unit": "GB/s",
+     "pct_of_solo": 5.1
+    }
+   }
+  },
+  {
+   "kind": "copy+comm",
+   "combo": "D2H+AG",
+   "components": {
+    "D2H": {
+     "ms": 25.784,
+     "rate": 83.3,
+     "unit": "GB/s",
+     "pct_of_solo": 100.1
+    },
+    "AG": {
+     "ms": 27.095,
+     "rate": 59.4,
+     "unit": "GB/s",
+     "pct_of_solo": 4.9
+    }
+   }
+  },
+  {
+   "kind": "copy+comm",
+   "combo": "H2D+RS",
+   "components": {
+    "H2D": {
+     "ms": 24.079,
+     "rate": 89.2,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    },
+    "RS": {
+     "ms": 1.81,
+     "rate": 889.9,
+     "unit": "GB/s",
+     "pct_of_solo": 95.1
+    }
+   }
+  },
+  {
+   "kind": "copy+comm",
+   "combo": "D2H+RS",
+   "components": {
+    "D2H": {
+     "ms": 25.821,
+     "rate": 83.2,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    },
+    "RS": {
+     "ms": 1.743,
+     "rate": 923.9,
+     "unit": "GB/s",
+     "pct_of_solo": 98.8
+    }
+   }
+  },
+  {
+   "kind": "comm+comp",
+   "combo": "AG+GEMM",
+   "components": {
+    "AG": {
+     "ms": 1.71,
+     "rate": 941.9,
+     "unit": "GB/s",
+     "pct_of_solo": 78.3
+    },
+    "GEMM": {
+     "ms": 0.929,
+     "rate": 1996.4,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 92.5
+    }
+   }
+  },
+  {
+   "kind": "comm+comp",
+   "combo": "RS+GEMM",
+   "components": {
+    "RS": {
+     "ms": 2.6,
+     "rate": 619.5,
+     "unit": "GB/s",
+     "pct_of_solo": 66.2
+    },
+    "GEMM": {
+     "ms": 1.429,
+     "rate": 1298.9,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 60.2
+    }
+   }
+  }
+ ]
+}

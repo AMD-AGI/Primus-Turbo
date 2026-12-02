@@ -26,3 +26,7 @@ median of 10 iterations, rank 0; % is of the component alone.
                     ce_{1,2,3}   COMM_MODE=ce (all-gather only)
                     ce_agrs      COMM_MODE=ce CE_COLLS=AG,RS (reduce-scatter falls to the SYM kernel)
                     path_ce.txt  rank-0 "impl selected" / CE lines, KINDS=solo, CE_COLLS=AG,RS
+  engine_env/     KINDS=solo,comm+copy,copy+comm,comm+comp, one run each, COMM_MODE default / ce, with no env or one of
+                  HSA_ENABLE_SDMA_RECOMMENDED_ENG=0, HSA_ENABLE_SDMA_GANG=0, HSA_ENABLE_PEER_SDMA=0 (the ROCr knobs that
+                  could move RCCL's peer copies off engine 0). None changes anything: copy-first AG stays 5-7%,
+                  copies next to the all-gather 94-96%. HIP has no engine-selection knob (strings of libamdhip64).
