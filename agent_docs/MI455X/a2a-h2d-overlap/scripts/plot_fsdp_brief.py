@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""plot_fsdp_brief.py [DOC_DIR]: the before / after chart of fsdp-overlap-MI455X-brief.html, from
+"""plot_fsdp_brief.py [DOC_DIR]: the before / after chart of fsdp-overlap-fix-MI455X.html, from
 DOC_DIR/data/fsdp_matrix/hsa_engine (def = before, both_e3 = after, 3 runs each, alternating), into
 DOC_DIR/data/fsdp_matrix/figures/before_after.png. Labels are Chinese: CJK_FONT_DIR must hold
 NotoSansCJKsc-Regular.otf and NotoSansCJKsc-Bold.otf (github.com/notofonts/noto-cjk)."""

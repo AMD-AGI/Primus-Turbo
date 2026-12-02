@@ -5,7 +5,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""make_fsdp_brief.py [DOC_DIR]: write DOC_DIR/fsdp-overlap-MI455X-brief.html, the short version of
+"""make_fsdp_brief.py [DOC_DIR]: write DOC_DIR/fsdp-overlap-fix-MI455X.html, the short version of
 fsdp-overlap-MI455X.html: what the default configuration does, why, the fixes, and the before / after chart.
 Every number comes from DOC_DIR/data/fsdp_matrix/hsa_engine (def = before, both_e3 = after), the runs the
 chart (scripts/plot_fsdp_brief.py) is drawn from; the chart is embedded, so the page loads nothing."""
@@ -157,7 +157,7 @@ figure img{width:100%;height:auto;display:block;border:1px solid var(--line);bor
 
 
 def main():
-    out = DOC / "fsdp-overlap-MI455X-brief.html"
+    out = DOC / "fsdp-overlap-fix-MI455X.html"
     out.write_text(page(), encoding="utf-8")
     print(f"wrote {out} ({out.stat().st_size // 1024} KB)")
 
