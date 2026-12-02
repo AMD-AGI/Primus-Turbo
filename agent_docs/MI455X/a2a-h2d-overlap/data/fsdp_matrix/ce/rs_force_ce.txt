@@ -1,0 +1,15 @@
+# KINDS=solo, NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL, tas-20261126 (RCCL 2.32.3): which algorithm the reduce-scatter gets
+== ce: COMM_MODE=ce CE_COLLS=AG,RS
+    105 AllGather impl selected: algo CE
+    105 ReduceScatter impl selected: algo SYM
+PROG solo       AG               AG=1210.8GB/s 100.0%
+PROG solo       RS               RS=331.2GB/s 100.0%
+== ce_force: COMM_MODE=ce CE_COLLS=AG,RS RCCL_FORCE_CE=1
+    105 AllGather impl selected: algo CE
+    105 ReduceScatter impl selected: algo SYM
+PROG solo       AG               AG=1213.4GB/s 100.0%
+PROG solo       RS               RS=331.2GB/s 100.0%
+== def_force: RCCL_FORCE_CE=1
+    105 AllGather impl selected: algo CE-Scratch
+PROG solo       AG               AG=823.7GB/s 100.0%
+PROG solo       RS               RS=918.0GB/s 100.0%

@@ -26,6 +26,9 @@ median of 10 iterations, rank 0; % is of the component alone.
                     ce_{1,2,3}   COMM_MODE=ce (all-gather only)
                     ce_agrs      COMM_MODE=ce CE_COLLS=AG,RS (reduce-scatter falls to the SYM kernel)
                     path_ce.txt  rank-0 "impl selected" / CE lines, KINDS=solo, CE_COLLS=AG,RS
+                    rs_force_ce.txt  the reduce-scatter on the CE communicator stays SYM (a CU kernel reading the peers'
+                                 windows, 331 vs 918 GB/s default) with RCCL_FORCE_CE=1 too: RCCL 2.32 has no copy-engine
+                                 reduce-scatter (no knob in 2.32.3 or 2.32.6; CE paths are all-gather, all-to-all, all-reduce)
   engine_env/     KINDS=solo,comm+copy,copy+comm,comm+comp, one run each, COMM_MODE default / ce, with no env or one of
                   HSA_ENABLE_SDMA_RECOMMENDED_ENG=0, HSA_ENABLE_SDMA_GANG=0, HSA_ENABLE_PEER_SDMA=0 (the ROCr knobs that
                   could move RCCL's peer copies off engine 0). None changes anything: copy-first AG stays 5-7%,
