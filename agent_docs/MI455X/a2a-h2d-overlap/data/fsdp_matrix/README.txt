@@ -68,3 +68,7 @@ median of 10 iterations, rank 0; % is of the component alone.
                     trace_kernels.txt  kernel trace of a2a: every call still runs CU kernels on the comm stream (4
                                        batchMemOp, one 256-workgroup copyBufferBatch, one 65536-workgroup sum), each
                                        1.3-12x slower next to the GEMM
+  figures/        the fix charts of ../../fsdp-overlap-MI455X.html, from hsa_engine/ (scripts/plot_fsdp_fix.py):
+                    fix_gemm.png  the five GEMM-heavy scenarios, def vs both_e3
+                    fix_all.png   every overlapped scenario, def / both / both_e3
+                  all bars are % of the component alone in the def runs of the same job
