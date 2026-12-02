@@ -89,6 +89,10 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_HB_GG_PICK_TN: int = 0
     PRIMUS_TURBO_HB_GG_VERBOSE: bool = False
     PRIMUS_TURBO_DGATE_ACC_ATOMIC: bool = True
+    PRIMUS_TURBO_FLEX_ATTENTION_BACKEND: str = "TRITON"
+    PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE: bool = True
+    PRIMUS_TURBO_FLEX_ATTENTION_FWD_CONFIG_JSON: str | None = None
+    PRIMUS_TURBO_FLEX_ATTENTION_DEBUG: int = 0
 
 
 def backend_spec(name: str) -> Callable[[], str | None]:
@@ -412,6 +416,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "0" makes the Flux dgate epilogue accumulate without atomics. Unset and any other value
     # keep the atomic path. Read once, when the MXFP4 quant kernel module is imported.
     "PRIMUS_TURBO_DGATE_ACC_ATOMIC": lambda: os.getenv("PRIMUS_TURBO_DGATE_ACC_ATOMIC", "1") != "0",
+    # ================== Flex attention ==================
+    # Default flex attention backend when ``kernel_options`` has no BACKEND: TRITON (unset),
+    # FLYDSL, or AUTO (FlyDSL when the call is supported, else Triton). Any case.
+    "PRIMUS_TURBO_FLEX_ATTENTION_BACKEND": lambda: os.getenv(
+        "PRIMUS_TURBO_FLEX_ATTENTION_BACKEND", "TRITON"
+    ).upper(),
+    # Whether the Triton flex kernels autotune over their config tables and the first call per
+    # mask and shape times the candidate paths: on unless set to something other than 1 / true /
+    # yes / on. The test conftest sets it to 0. Read when the Triton flex kernels are imported.
+    "PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE": lambda: (
+        os.getenv("PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE", "1").lower() in ("1", "true", "yes", "on")
+    ),
+    # JSON of one Triton forward config (block sizes, waves_per_eu, num_stages, num_warps) that
+    # replaces the flex forward's table when autotuning is off. Read at import, like the above.
+    "PRIMUS_TURBO_FLEX_ATTENTION_FWD_CONFIG_JSON": lambda: os.getenv(
+        "PRIMUS_TURBO_FLEX_ATTENTION_FWD_CONFIG_JSON"
+    ),
+    # Flex attention (Triton) debug level: 0 off, 1 shapes / stats / kernel parameters and the
+    # autotune results, 2 also the Triton interpreter's in-kernel prints. Read at import.
+    "PRIMUS_TURBO_FLEX_ATTENTION_DEBUG": lambda: int(os.getenv("PRIMUS_TURBO_FLEX_ATTENTION_DEBUG", "0")),
 }
 
 
