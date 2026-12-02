@@ -1,0 +1,3 @@
+    105 AllGather impl selected: algo CE
+    104 CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+    105 ReduceScatter impl selected: algo SYM

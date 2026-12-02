@@ -17,3 +17,12 @@ median of 10 iterations, rank 0; % is of the component alone.
                     cf_{1,2,3}     KINDS=solo,copy+comm with the four copy-first scenarios added (H2D+AG etc.)
                     path.txt / path_nodda.txt   rank-0 "impl selected" lines, KINDS=solo, default / RCCL_DDA_ENABLE=0
                   .json is the bench output, .txt its PROG lines
+  ce/             the default bench plus the four copy-first scenarios, with a COMM_MODE switch (bench copy not kept
+                  here): COMM_MODE=ce runs the all-gather on a communicator with NCCL_CTA_POLICY_ZERO whose buffers
+                  are ncclMemAlloc memory registered as symmetric windows (RCCL "CE" path: hipMemcpyBatchAsync on
+                  the copy engines, no scratch); the reduce-scatter stays on WORLD unless CE_COLLS=AG,RS.
+                  A CHECK line verifies both collectives' results before timing. One job, alternating:
+                    def_{1,2,3}  COMM_MODE=default (identical to the bench)
+                    ce_{1,2,3}   COMM_MODE=ce (all-gather only)
+                    ce_agrs      COMM_MODE=ce CE_COLLS=AG,RS (reduce-scatter falls to the SYM kernel)
+                    path_ce.txt  rank-0 "impl selected" / CE lines, KINDS=solo, CE_COLLS=AG,RS

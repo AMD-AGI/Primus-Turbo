@@ -1,0 +1,371 @@
+{
+ "meta": {
+  "world": 4,
+  "shard_mb": 64,
+  "copy_mb": 256,
+  "gemm_n": 6144,
+  "inner": [
+   8,
+   8,
+   4
+  ],
+  "iters": 10,
+  "torch": "2.14.0+rocm10.3.0a20261124",
+  "comm_stream": "side",
+  "nc_env": "default",
+  "comm_mode": "ce",
+  "ce_colls": [
+   "AG"
+  ]
+ },
+ "results": [
+  {
+   "kind": "solo",
+   "combo": "AG",
+   "components": {
+    "AG": {
+     "ms": 1.325,
+     "rate": 1215.6,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "RS",
+   "components": {
+    "RS": {
+     "ms": 1.745,
+     "rate": 923.1,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "H2D",
+   "components": {
+    "H2D": {
+     "ms": 23.973,
+     "rate": 89.6,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "D2H",
+   "components": {
+    "D2H": {
+     "ms": 25.834,
+     "rate": 83.1,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "GEMM",
+   "components": {
+    "GEMM": {
+     "ms": 0.866,
+     "rate": 2142.0,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "AG+H2D",
+   "components": {
+    "AG": {
+     "ms": 1.336,
+     "rate": 1205.9,
+     "unit": "GB/s",
+     "pct_of_solo": 99.2
+    },
+    "H2D": {
+     "ms": 24.955,
+     "rate": 86.1,
+     "unit": "GB/s",
+     "pct_of_solo": 96.1
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "AG+D2H",
+   "components": {
+    "AG": {
+     "ms": 1.325,
+     "rate": 1215.7,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    },
+    "D2H": {
+     "ms": 26.849,
+     "rate": 80.0,
+     "unit": "GB/s",
+     "pct_of_solo": 96.3
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "RS+H2D",
+   "components": {
+    "RS": {
+     "ms": 1.816,
+     "rate": 886.9,
+     "unit": "GB/s",
+     "pct_of_solo": 96.1
+    },
+    "H2D": {
+     "ms": 23.818,
+     "rate": 90.2,
+     "unit": "GB/s",
+     "pct_of_solo": 100.7
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "RS+D2H",
+   "components": {
+    "RS": {
+     "ms": 1.746,
+     "rate": 922.7,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    },
+    "D2H": {
+     "ms": 25.868,
+     "rate": 83.0,
+     "unit": "GB/s",
+     "pct_of_solo": 99.9
+    }
+   }
+  },
+  {
+   "kind": "copy+comm",
+   "combo": "H2D+AG",
+   "components": {
+    "H2D": {
+     "ms": 23.918,
+     "rate": 89.8,
+     "unit": "GB/s",
+     "pct_of_solo": 100.2
+    },
+    "AG": {
+     "ms": 25.471,
+     "rate": 63.2,
+     "unit": "GB/s",
+     "pct_of_solo": 5.2
+    }
+   }
+  },
+  {
+   "kind": "copy+comm",
+   "combo": "D2H+AG",
+   "components": {
+    "D2H": {
+     "ms": 25.822,
+     "rate": 83.2,
+     "unit": "GB/s",
+     "pct_of_solo": 100.1
+    },
+    "AG": {
+     "ms": 27.111,
+     "rate": 59.4,
+     "unit": "GB/s",
+     "pct_of_solo": 4.9
+    }
+   }
+  },
+  {
+   "kind": "copy+comm",
+   "combo": "H2D+RS",
+   "components": {
+    "H2D": {
+     "ms": 24.006,
+     "rate": 89.5,
+     "unit": "GB/s",
+     "pct_of_solo": 99.9
+    },
+    "RS": {
+     "ms": 1.809,
+     "rate": 890.3,
+     "unit": "GB/s",
+     "pct_of_solo": 96.4
+    }
+   }
+  },
+  {
+   "kind": "copy+comm",
+   "combo": "D2H+RS",
+   "components": {
+    "D2H": {
+     "ms": 25.878,
+     "rate": 83.0,
+     "unit": "GB/s",
+     "pct_of_solo": 99.9
+    },
+    "RS": {
+     "ms": 1.748,
+     "rate": 921.6,
+     "unit": "GB/s",
+     "pct_of_solo": 99.8
+    }
+   }
+  },
+  {
+   "kind": "comm+comp",
+   "combo": "AG+GEMM",
+   "components": {
+    "AG": {
+     "ms": 1.729,
+     "rate": 931.6,
+     "unit": "GB/s",
+     "pct_of_solo": 76.6
+    },
+    "GEMM": {
+     "ms": 0.94,
+     "rate": 1973.6,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 92.1
+    }
+   }
+  },
+  {
+   "kind": "comm+comp",
+   "combo": "RS+GEMM",
+   "components": {
+    "RS": {
+     "ms": 2.582,
+     "rate": 623.7,
+     "unit": "GB/s",
+     "pct_of_solo": 67.6
+    },
+    "GEMM": {
+     "ms": 1.457,
+     "rate": 1273.1,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 59.4
+    }
+   }
+  },
+  {
+   "kind": "comp+copy",
+   "combo": "GEMM+H2D",
+   "components": {
+    "GEMM": {
+     "ms": 0.866,
+     "rate": 2141.3,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 100.0
+    },
+    "H2D": {
+     "ms": 23.939,
+     "rate": 89.7,
+     "unit": "GB/s",
+     "pct_of_solo": 100.1
+    }
+   }
+  },
+  {
+   "kind": "comp+copy",
+   "combo": "GEMM+D2H",
+   "components": {
+    "GEMM": {
+     "ms": 0.864,
+     "rate": 2148.3,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 100.3
+    },
+    "D2H": {
+     "ms": 25.838,
+     "rate": 83.1,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "triple",
+   "combo": "AG+GEMM+D2H",
+   "components": {
+    "AG": {
+     "ms": 1.711,
+     "rate": 941.3,
+     "unit": "GB/s",
+     "pct_of_solo": 77.4
+    },
+    "GEMM": {
+     "ms": 0.943,
+     "rate": 1967.4,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 91.8
+    },
+    "D2H": {
+     "ms": 27.159,
+     "rate": 79.1,
+     "unit": "GB/s",
+     "pct_of_solo": 95.2
+    }
+   }
+  },
+  {
+   "kind": "triple",
+   "combo": "RS+GEMM+D2H",
+   "components": {
+    "RS": {
+     "ms": 2.593,
+     "rate": 621.0,
+     "unit": "GB/s",
+     "pct_of_solo": 67.3
+    },
+    "GEMM": {
+     "ms": 1.466,
+     "rate": 1265.7,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 59.1
+    },
+    "D2H": {
+     "ms": 25.87,
+     "rate": 83.0,
+     "unit": "GB/s",
+     "pct_of_solo": 99.9
+    }
+   }
+  },
+  {
+   "kind": "triple",
+   "combo": "RS+GEMM+H2D",
+   "components": {
+    "RS": {
+     "ms": 2.609,
+     "rate": 617.4,
+     "unit": "GB/s",
+     "pct_of_solo": 66.9
+    },
+    "GEMM": {
+     "ms": 1.441,
+     "rate": 1287.8,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 60.1
+    },
+    "H2D": {
+     "ms": 23.881,
+     "rate": 89.9,
+     "unit": "GB/s",
+     "pct_of_solo": 100.3
+    }
+   }
+  }
+ ]
+}
