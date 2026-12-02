@@ -6,9 +6,9 @@
 ###############################################################################
 
 """make_fsdp_brief.py [DOC_DIR]: write DOC_DIR/fsdp-overlap-fix-MI455X.html, the short version of
-fsdp-overlap-MI455X.html: what the default configuration does, why, the fixes, and the before / after chart.
-Every number comes from DOC_DIR/data/fsdp_matrix/hsa_engine (def = before, both_e3 = after), the runs the
-chart (scripts/plot_fsdp_brief.py) is drawn from; the chart is embedded, so the page loads nothing."""
+fsdp-overlap-MI455X.html: what the default configuration does (with its chart), why, the fixes, and the
+before / after chart. Every number comes from DOC_DIR/data/fsdp_matrix/hsa_engine (def = before, both_e3 = after),
+the runs the charts (scripts/plot_fsdp_brief.py) are drawn from; the charts are embedded, so the page loads nothing."""
 
 import base64
 import datetime
@@ -19,7 +19,7 @@ from pathlib import Path
 
 DOC = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
 DATA = DOC / "data" / "fsdp_matrix" / "hsa_engine"
-CHART = DOC / "data" / "fsdp_matrix" / "figures" / "before_after.png"
+FIG = DOC / "data" / "fsdp_matrix" / "figures"
 
 SCEN = [
     "AG+H2D",
@@ -33,6 +33,7 @@ SCEN = [
     "RS+GEMM+H2D",
 ]
 COPY_FIRST = ["H2D+AG", "D2H+AG"]
+NAMES = ("AG", "RS", "H2D", "D2H", "GEMM")
 
 
 def load(v):
@@ -74,8 +75,9 @@ def page():
     ag_gemm = [c for c in SCEN if "AG" in c and "GEMM" in c]
     ag_copy = [c for c in SCEN if "AG" in c]
     rs_copy = ["RS+H2D", "RS+D2H"]
+    gemm_copy = ["GEMM+H2D", "GEMM+D2H"]
     m = META
-    img = base64.b64encode(CHART.read_bytes()).decode()
+    img = {k: base64.b64encode((FIG / f"{k}.png").read_bytes()).decode() for k in ("default", "before_after")}
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -90,10 +92,11 @@ def page():
 <p class="sub">4 × MI455X（gfx1250）· <code>overlap_bench_v3_1.py</code> 默认配置 · {datetime.date.today().isoformat()}</p>
 
 <h2>1 默认配置的表现</h2>
+<figure><img src="data:image/png;base64,{img["default"]}" alt="默认配置下同时跑的性能"></figure>
 <ul>
 <li><b>通信和 GEMM 同时跑时，GEMM 损失最大。</b>reduce-scatter 旁边的 GEMM 只剩 {span(vals(b, rs_gemm, ("GEMM",)))}%，all-gather 旁边的 GEMM 剩 {span(vals(b, ag_gemm, ("GEMM",)))}%；通信本身也慢了（reduce-scatter 剩 {span(vals(b, rs_gemm, ("RS",)))}%，all-gather 剩 {span(vals(b, ag_gemm, ("AG",)))}%）。</li>
-<li><b>all-gather 和 H2D/D2H 同时跑时，拷贝变慢</b>，剩 {span(vals(b, ag_copy, ("H2D", "D2H")))}%。如果拷贝先下发，all-gather 只剩 {span(vals(b, COPY_FIRST, ("AG",)))}%。</li>
-<li>GEMM 和拷贝、reduce-scatter 和拷贝之间基本互不影响。</li>
+<li><b>all-gather 和 H2D/D2H 同时跑时，拷贝变慢</b>，剩 {span(vals(b, ag_copy, ("H2D", "D2H")))}%。客户 bench 是先下发通信；如果反过来先下发拷贝，all-gather 只剩 {span(vals(b, COPY_FIRST, ("AG",)))}%（图中未列出）。</li>
+<li>GEMM 和拷贝同时跑时都在 {span(vals(b, gemm_copy, NAMES))}%，reduce-scatter 和拷贝同时跑时在 {span(vals(b, rs_copy, NAMES))}%，基本互不影响。</li>
 </ul>
 
 <h2>2 原因</h2>
@@ -114,7 +117,7 @@ def page():
 </ol>
 
 <h2>4 修复前后对比</h2>
-<figure><img src="data:image/png;base64,{img}" alt="修复前后对比"></figure>
+<figure><img src="data:image/png;base64,{img["before_after"]}" alt="修复前后对比"></figure>
 <ul>
 <li><b>GEMM</b>：所有场景 ≥ {min(vals(a, SCEN, ("GEMM",))):.0f}%，修复前最低 {min(vals(b, SCEN, ("GEMM",))):.0f}%。</li>
 <li><b>H2D/D2H</b>：所有场景 {span(vals(a, SCEN, ("H2D", "D2H")))}%。</li>

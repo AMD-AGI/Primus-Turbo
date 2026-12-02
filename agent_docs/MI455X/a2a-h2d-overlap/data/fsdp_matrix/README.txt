@@ -71,6 +71,7 @@ median of 10 iterations, rank 0; % is of the component alone.
   figures/        the fix charts of ../../fsdp-overlap-MI455X.html, from hsa_engine/ (scripts/plot_fsdp_fix.py):
                     fix_gemm.png  the five GEMM-heavy scenarios, def vs both_e3
                     fix_all.png   every overlapped scenario, def / both / both_e3
-                  and the chart of ../../fsdp-overlap-fix-MI455X.html (scripts/plot_fsdp_brief.py, Chinese labels):
-                    before_after.png  the customer bench's nine scenarios, def vs both_e3
+                  and the charts of ../../fsdp-overlap-fix-MI455X.html (scripts/plot_fsdp_brief.py, Chinese labels):
+                    default.png       every overlapped scenario of the customer bench, def only
+                    before_after.png  the nine of them that involve communication, def vs both_e3
                   all bars are % of the component alone in the def runs of the same job

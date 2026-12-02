@@ -4,10 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""plot_fsdp_brief.py [DOC_DIR]: the before / after chart of fsdp-overlap-fix-MI455X.html, from
-DOC_DIR/data/fsdp_matrix/hsa_engine (def = before, both_e3 = after, 3 runs each, alternating), into
-DOC_DIR/data/fsdp_matrix/figures/before_after.png. Labels are Chinese: CJK_FONT_DIR must hold
-NotoSansCJKsc-Regular.otf and NotoSansCJKsc-Bold.otf (github.com/notofonts/noto-cjk)."""
+"""plot_fsdp_brief.py [DOC_DIR]: the two charts of fsdp-overlap-fix-MI455X.html, from DOC_DIR/data/fsdp_matrix/hsa_engine
+(def = before, both_e3 = after, 3 runs each, alternating), into DOC_DIR/data/fsdp_matrix/figures/:
+  default.png       every overlapped scenario of the customer bench, default configuration only
+  before_after.png  the nine scenarios that involve communication, before vs after the fixes
+Labels are Chinese: CJK_FONT_DIR must hold NotoSansCJKsc-Regular.otf and NotoSansCJKsc-Bold.otf
+(github.com/notofonts/noto-cjk)."""
 
 import json
 import os
@@ -24,7 +26,7 @@ from matplotlib.patches import Patch
 
 DOC = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
 DATA = DOC / "data" / "fsdp_matrix" / "hsa_engine"
-OUT = DOC / "data" / "fsdp_matrix" / "figures" / "before_after.png"
+FIG = DOC / "data" / "fsdp_matrix" / "figures"
 
 for w in ("Regular", "Bold"):
     font_manager.fontManager.addfont(str(Path(os.environ["CJK_FONT_DIR"]) / f"NotoSansCJKsc-{w}.otf"))
@@ -32,17 +34,25 @@ plt.rcParams["font.family"] = "Noto Sans CJK SC"
 
 NAMES = {"AG": "all-gather", "RS": "reduce-scatter", "H2D": "H2D", "D2H": "D2H", "GEMM": "GEMM"}
 COLOR = {"AG": "#e8833a", "RS": "#e8833a", "H2D": "#3b82c4", "D2H": "#3b82c4", "GEMM": "#3a9a5b"}
-SCEN = [
+KINDS = [
+    Patch(color=COLOR["AG"], label="通信"),
+    Patch(color=COLOR["H2D"], label="H2D / D2H 拷贝"),
+    Patch(color=COLOR["GEMM"], label="GEMM"),
+]
+BENCH = [
     "AG+H2D",
     "AG+D2H",
     "RS+H2D",
     "RS+D2H",
     "AG+GEMM",
     "RS+GEMM",
+    "GEMM+H2D",
+    "GEMM+D2H",
     "AG+GEMM+D2H",
     "RS+GEMM+D2H",
     "RS+GEMM+H2D",
 ]
+WITH_COMM = [s for s in BENCH if "AG" in s or "RS" in s]
 
 
 def load(v):
@@ -58,76 +68,97 @@ def load(v):
 BEFORE, AFTER = load("def"), load("both_e3")
 SOLO = {c: BEFORE[c][c] for c in NAMES}
 
-BAR, GAP, ROW, HEAD = 0.36, 0.06, 1.0, 0.75
-fig, ax = plt.subplots(figsize=(10, 12.5), dpi=130)
-y, ticks, labels = 0.0, [], []
-for s in SCEN:
-    comps = s.split("+")
-    ax.text(
-        -0.15,
-        y + 0.25,
-        " + ".join(NAMES[c] for c in comps),
-        ha="left",
-        va="center",
-        fontsize=10.5,
-        fontweight="bold",
-        transform=ax.get_yaxis_transform(),
-        clip_on=False,
-    )
-    y += HEAD
-    for c in comps:
-        for off, data, a in ((-(BAR + GAP) / 2, BEFORE, 0.35), ((BAR + GAP) / 2, AFTER, 1.0)):
-            v = 100 * SOLO[c] / data[s][c]
-            ax.barh(y + off, v, height=BAR, color=COLOR[c], alpha=a, edgecolor="none")
-            ax.text(
-                v + 1.2,
-                y + off,
-                f"{v:.0f}%",
-                va="center",
-                fontsize=8.5,
-                fontweight="bold" if a == 1.0 else "normal",
-            )
-        ticks.append(y)
-        labels.append(NAMES[c])
-        y += ROW
-    y += 0.2
+HEAD, SEP, IN_PER_UNIT, TOP_IN, BOTTOM_IN = 0.75, 0.2, 0.364, 1.1, 0.65
 
-ax.set_yticks(ticks, labels, fontsize=9.5)
-ax.set_ylim(y, -0.3)
-ax.set_xlim(0, 165)
-ax.set_xticks([0, 25, 50, 75, 100, 125, 150], [f"{t}%" for t in (0, 25, 50, 75, 100, 125, 150)])
-ax.axvline(100, color="#666", ls="--", lw=1)
-ax.grid(axis="x", color="#ddd", lw=0.6)
-ax.set_axisbelow(True)
-for sp in ("top", "right", "left"):
-    ax.spines[sp].set_visible(False)
-ax.tick_params(axis="y", length=0)
-ax.set_xlabel("同时跑时的速度（修复前单独跑 = 100%）")
-fig.subplots_adjust(left=0.17, right=0.97, top=0.91, bottom=0.05)
-fig.text(0.02, 0.985, "MI455X 4 卡：修复前后对比", fontsize=14, fontweight="bold", va="top")
-fig.text(
-    0.02,
-    0.962,
+
+def chart(path, title, note, scen, bars, xmax, xlabel, legend):
+    """One row per component of each scenario; ``bars`` = [(data, alpha)], drawn top to bottom in each row."""
+    width, gap = (0.36, 0.06) if len(bars) > 1 else (0.5, 0.0)
+    row = (width + gap) * len(bars) + 0.16
+    units = sum(HEAD + SEP + row * len(s.split("+")) for s in scen)
+    h = units * IN_PER_UNIT + TOP_IN + BOTTOM_IN
+    fig, ax = plt.subplots(figsize=(10, h), dpi=130)
+    y, ticks, labels = 0.0, [], []
+    for s in scen:
+        comps = s.split("+")
+        ax.text(
+            -0.15,
+            y + 0.25,
+            " + ".join(NAMES[c] for c in comps),
+            ha="left",
+            va="center",
+            fontsize=10.5,
+            fontweight="bold",
+            transform=ax.get_yaxis_transform(),
+            clip_on=False,
+        )
+        y += HEAD
+        for c in comps:
+            for i, (data, a) in enumerate(bars):
+                off = (i - (len(bars) - 1) / 2) * (width + gap)
+                v = 100 * SOLO[c] / data[s][c]
+                ax.barh(y + off, v, height=width, color=COLOR[c], alpha=a, edgecolor="none")
+                ax.text(
+                    v + 1.2 * xmax / 165,
+                    y + off,
+                    f"{v:.0f}%",
+                    va="center",
+                    fontsize=8.5,
+                    fontweight="bold" if a == 1.0 else "normal",
+                )
+            ticks.append(y)
+            labels.append(NAMES[c])
+            y += row
+        y += SEP
+
+    ax.set_yticks(ticks, labels, fontsize=9.5)
+    ax.set_ylim(y, -0.3)
+    ax.set_xlim(0, xmax)
+    xt = list(range(0, xmax, 25))
+    ax.set_xticks(xt, [f"{t}%" for t in xt])
+    ax.axvline(100, color="#666", ls="--", lw=1)
+    ax.grid(axis="x", color="#ddd", lw=0.6)
+    ax.set_axisbelow(True)
+    for sp in ("top", "right", "left"):
+        ax.spines[sp].set_visible(False)
+    ax.tick_params(axis="y", length=0)
+    ax.set_xlabel(xlabel)
+    fig.subplots_adjust(left=0.17, right=0.97, top=1 - TOP_IN / h, bottom=BOTTOM_IN / h)
+    fig.text(0.02, 1 - 0.19 / h, title, fontsize=14, fontweight="bold", va="top")
+    fig.text(0.02, 1 - 0.475 / h, note, fontsize=9.5, va="top", color="#444")
+    fig.legend(
+        handles=legend,
+        loc="upper left",
+        bbox_to_anchor=(0.015, 1 - 0.69 / h),
+        ncol=len(legend),
+        fontsize=9.5,
+        frameon=False,
+    )
+    FIG.mkdir(exist_ok=True)
+    fig.savefig(path)
+    plt.close(fig)
+    print("WROTE", path)
+
+
+chart(
+    FIG / "default.png",
+    "MI455X 4 卡：默认配置下同时跑的性能",
+    "客户 bench 的全部重叠场景；每个组件同时跑时的速度，单独跑 = 100%；3 次运行取中位数",
+    BENCH,
+    [(BEFORE, 1.0)],
+    115,
+    "同时跑时的速度（单独跑 = 100%）",
+    KINDS,
+)
+chart(
+    FIG / "before_after.png",
+    "MI455X 4 卡：修复前后对比",
     "修复后 = all-gather 原地 + CE 通信器，reduce-scatter 改为 CE all-to-all + 本地求和，"
     "H2D/D2H 放到单独的 SDMA 引擎；3 次运行取中位数",
-    fontsize=9.5,
-    va="top",
-    color="#444",
+    WITH_COMM,
+    [(BEFORE, 0.35), (AFTER, 1.0)],
+    165,
+    "同时跑时的速度（修复前单独跑 = 100%）",
+    KINDS
+    + [Patch(color="#888", alpha=0.35, label="浅色 = 修复前"), Patch(color="#888", label="深色 = 修复后")],
 )
-fig.legend(
-    handles=[
-        Patch(color=COLOR["AG"], label="通信"),
-        Patch(color=COLOR["H2D"], label="H2D / D2H 拷贝"),
-        Patch(color=COLOR["GEMM"], label="GEMM"),
-        Patch(color="#888", alpha=0.35, label="浅色 = 修复前"),
-        Patch(color="#888", label="深色 = 修复后"),
-    ],
-    loc="upper left",
-    bbox_to_anchor=(0.015, 0.945),
-    ncol=5,
-    fontsize=9.5,
-    frameon=False,
-)
-OUT.parent.mkdir(exist_ok=True)
-fig.savefig(OUT)
-print("WROTE", OUT)
