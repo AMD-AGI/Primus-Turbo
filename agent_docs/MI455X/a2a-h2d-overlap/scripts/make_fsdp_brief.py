@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""make_fsdp_brief.py [DOC_DIR]: write DOC_DIR/fsdp-overlap-MI455X-brief.html, the short version of
+fsdp-overlap-MI455X.html: what the default configuration does, why, the fixes, and the before / after chart.
+Every number comes from DOC_DIR/data/fsdp_matrix/hsa_engine (def = before, both_e3 = after), the runs the
+chart (scripts/plot_fsdp_brief.py) is drawn from; the chart is embedded, so the page loads nothing."""
+
+import base64
+import datetime
+import json
+import statistics
+import sys
+from pathlib import Path
+
+DOC = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
+DATA = DOC / "data" / "fsdp_matrix" / "hsa_engine"
+CHART = DOC / "data" / "fsdp_matrix" / "figures" / "before_after.png"
+
+SCEN = [
+    "AG+H2D",
+    "AG+D2H",
+    "RS+H2D",
+    "RS+D2H",
+    "AG+GEMM",
+    "RS+GEMM",
+    "AG+GEMM+D2H",
+    "RS+GEMM+D2H",
+    "RS+GEMM+H2D",
+]
+COPY_FIRST = ["H2D+AG", "D2H+AG"]
+
+
+def load(v):
+    runs = [json.loads(p.read_text()) for p in sorted(DATA.glob(f"{v}_[0-9].json"))]
+    assert runs, v
+    out = {}
+    for run in runs:
+        for res in run["results"]:
+            for c, x in res["components"].items():
+                out.setdefault(res["combo"], {}).setdefault(c, []).append(x["ms"])
+    return (
+        {k: {c: statistics.median(v) for c, v in d.items()} for k, d in out.items()},
+        runs[0]["meta"],
+        len(runs),
+    )
+
+
+BEFORE, META, N_RUNS = load("def")
+AFTER, _, _ = load("both_e3")
+
+
+def pct(data, combo, name):
+    """Speed of ``name`` in ``combo``, % of ``name`` alone before the fix."""
+    return 100 * BEFORE[name][name] / data[combo][name]
+
+
+def vals(data, combos, names):
+    return [pct(data, c, n) for c in combos for n in c.split("+") if n in names]
+
+
+def span(xs):
+    a, b = f"{min(xs):.0f}", f"{max(xs):.0f}"
+    return a if a == b else f"{a}–{b}"
+
+
+def page():
+    b, a = BEFORE, AFTER
+    rs_gemm = [c for c in SCEN if "RS" in c and "GEMM" in c]
+    ag_gemm = [c for c in SCEN if "AG" in c and "GEMM" in c]
+    ag_copy = [c for c in SCEN if "AG" in c]
+    rs_copy = ["RS+H2D", "RS+D2H"]
+    m = META
+    img = base64.b64encode(CHART.read_bytes()).decode()
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MI455X：FSDP 通信与 H2D/D2H、GEMM 重叠的问题与修复</title>
+<style>{CSS}</style>
+</head>
+<body>
+<main>
+<h1>MI455X：FSDP 通信与 H2D/D2H、GEMM 重叠的问题与修复</h1>
+<p class="sub">4 × MI455X（gfx1250）· <code>overlap_bench_v3_1.py</code> 默认配置 · {datetime.date.today().isoformat()}</p>
+
+<h2>1 默认配置的表现</h2>
+<ul>
+<li><b>通信和 GEMM 同时跑时，GEMM 损失最大。</b>reduce-scatter 旁边的 GEMM 只剩 {span(vals(b, rs_gemm, ("GEMM",)))}%，all-gather 旁边的 GEMM 剩 {span(vals(b, ag_gemm, ("GEMM",)))}%；通信本身也慢了（reduce-scatter 剩 {span(vals(b, rs_gemm, ("RS",)))}%，all-gather 剩 {span(vals(b, ag_gemm, ("AG",)))}%）。</li>
+<li><b>all-gather 和 H2D/D2H 同时跑时，拷贝变慢</b>，剩 {span(vals(b, ag_copy, ("H2D", "D2H")))}%。如果拷贝先下发，all-gather 只剩 {span(vals(b, COPY_FIRST, ("AG",)))}%。</li>
+<li>GEMM 和拷贝、reduce-scatter 和拷贝之间基本互不影响。</li>
+</ul>
+
+<h2>2 原因</h2>
+<ul>
+<li><b>拷贝变慢：和 all-gather 抢同一个 SDMA 引擎。</b>默认的 all-gather（RCCL 的 CE-Scratch 实现）用 SDMA 引擎搬数据，H2D/D2H 也被分到同一个引擎上，只能按下发顺序排队。</li>
+<li><b>GEMM 变慢：通信也在计算单元（CU）上跑 kernel，和 GEMM 抢 CU。</b>
+<ul>
+<li>reduce-scatter 用的是 RCCL kernel，它和 GEMM 都要占大块 LDS，放不进同一个 CU，只能轮流用。</li>
+<li>all-gather 的跨卡数据虽然走 SDMA，但每次还要用 CU 把数据拷进、拷出 RCCL 的暂存区。</li>
+</ul></li>
+</ul>
+
+<h2>3 修复方式</h2>
+<ol>
+<li><b>all-gather 原地做，放到 CE 通信器上。</b>原地指输入就是输出里本卡那一块，FSDP2 本来就是这样。CE 通信器的设置是 <code>cta_policy=ZERO</code>，缓冲区用 <code>ncclMemAlloc</code> 分配并注册为对称 window。这样 SDMA 直接把数据写到各卡的输出缓冲区，不经过暂存区，也不占 CU。</li>
+<li><b>reduce-scatter 改成 CE 通信器上的 all-to-all，再在本卡求和。</b>跨卡搬运交给 SDMA，不再用占 CU 的 RCCL kernel。</li>
+<li><b>H2D/D2H 放到单独的 SDMA 引擎。</b>通信用引擎 0–2，拷贝放到引擎 3，不再和通信排队。HIP 没有选择引擎的接口，目前通过 HSA 的 <code>hsa_amd_memory_async_copy_on_engine</code> 实现。</li>
+</ol>
+
+<h2>4 修复前后对比</h2>
+<figure><img src="data:image/png;base64,{img}" alt="修复前后对比"></figure>
+<ul>
+<li><b>GEMM</b>：所有场景 ≥ {min(vals(a, SCEN, ("GEMM",))):.0f}%，修复前最低 {min(vals(b, SCEN, ("GEMM",))):.0f}%。</li>
+<li><b>H2D/D2H</b>：所有场景 {span(vals(a, SCEN, ("H2D", "D2H")))}%。</li>
+<li><b>all-gather</b>：比修复前单独跑还快（{span(vals(a, SCEN, ("AG",)))}%）。拷贝先下发时也不再被堵，从 {span(vals(b, COPY_FIRST, ("AG",)))}% 变成 {span(vals(a, COPY_FIRST, ("AG",)))}%。</li>
+<li><b>reduce-scatter</b>：和 GEMM 同时跑时从 {span(vals(b, rs_gemm, ("RS",)))}% 变成 {span(vals(a, rs_gemm, ("RS",)))}%；和拷贝同时跑时从 {span(vals(b, rs_copy, ("RS",)))}% 降到 {span(vals(a, rs_copy, ("RS",)))}%，因为拷贝现在真的和它并行了。</li>
+</ul>
+
+<h2>说明</h2>
+<ul>
+<li><b>测试方式</b>：4 × MI455X，RCCL 2.32.3。<code>overlap_bench_v3_1.py</code> 用默认参数：每卡 shard {m["shard_mb"]} MiB，拷贝 {m["copy_mb"]} MiB，GEMM bf16 {m["gemm_n"]}³。修复前后在同一个 job 里交替运行，各 {N_RUNS} 次取中位数。百分比 = 同时跑时的速度 ÷ 修复前该组件单独跑的速度。</li>
+<li><b>验证状态</b>：修复已在 bench 里验证了正确性和性能。接入训练还需要三件事：
+<ul>
+<li>all-gather 的输出缓冲区改用上面的分配器；</li>
+<li>走 HSA 接口的拷贝要和 HIP stream 做同步；</li>
+<li>all-to-all 版 reduce-scatter 每卡要多一块 {m["world"]} × shard 的接收缓冲区。</li>
+</ul></li>
+</ul>
+</main>
+</body>
+</html>
+"""
+
+
+CSS = """
+:root{--bg:#fff;--fg:#1f2328;--muted:#59636e;--line:#d1d9e0}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;--line:#3d444d}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.7 -apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+main{max-width:920px;margin:0 auto;padding:36px 22px 72px}
+h1{font-size:25px;font-weight:600;margin:0 0 6px;line-height:1.3}
+h2{font-size:19px;font-weight:600;margin:36px 0 10px;padding-top:12px;border-top:1px solid var(--line)}
+.sub{color:var(--muted);font-size:13px}
+ul,ol{padding-left:22px;margin:8px 0}
+li{margin:6px 0}
+b{font-weight:600}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+figure{margin:12px 0}
+figure img{width:100%;height:auto;display:block;border:1px solid var(--line);border-radius:6px;background:#fff}
+"""
+
+
+def main():
+    out = DOC / "fsdp-overlap-MI455X-brief.html"
+    out.write_text(page(), encoding="utf-8")
+    print(f"wrote {out} ({out.stat().st_size // 1024} KB)")
+
+
+if __name__ == "__main__":
+    main()
