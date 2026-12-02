@@ -11,3 +11,9 @@ median of 10 iterations, rank 0; % is of the component alone.
   algos.txt       NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL: AllGather impl selected (ReduceScatter prints none: kernel path)
   copy_sweep_cMxN[_nodda].txt   solo + comm+copy with COPY_MB=M, INNER_COPY=N (default 256 x 8), all else default;
                                 _nodda adds RCCL_DDA_ENABLE=0
+  default/        the bench unmodified at its defaults, run 3 times (input of ../../fsdp-overlap-MI455X.html):
+                    base_{1,2,3}   16 scenarios as shipped
+                    nodda_{1,2,3}  the same with RCCL_DDA_ENABLE=0
+                    cf_{1,2,3}     KINDS=solo,copy+comm with the four copy-first scenarios added (H2D+AG etc.)
+                    path.txt / path_nodda.txt   rank-0 "impl selected" lines, KINDS=solo, default / RCCL_DDA_ENABLE=0
+                  .json is the bench output, .txt its PROG lines

@@ -1,0 +1,295 @@
+{
+ "meta": {
+  "world": 4,
+  "shard_mb": 64,
+  "copy_mb": 256,
+  "gemm_n": 6144,
+  "inner": [
+   8,
+   8,
+   4
+  ],
+  "iters": 10,
+  "torch": "2.14.0+rocm10.3.0a20261124",
+  "comm_stream": "side",
+  "nc_env": "default"
+ },
+ "results": [
+  {
+   "kind": "solo",
+   "combo": "AG",
+   "components": {
+    "AG": {
+     "ms": 1.958,
+     "rate": 822.6,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "RS",
+   "components": {
+    "RS": {
+     "ms": 1.755,
+     "rate": 917.8,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "H2D",
+   "components": {
+    "H2D": {
+     "ms": 23.897,
+     "rate": 89.9,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "D2H",
+   "components": {
+    "D2H": {
+     "ms": 25.824,
+     "rate": 83.2,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "GEMM",
+   "components": {
+    "GEMM": {
+     "ms": 0.864,
+     "rate": 2148.7,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "AG+H2D",
+   "components": {
+    "AG": {
+     "ms": 1.974,
+     "rate": 816.1,
+     "unit": "GB/s",
+     "pct_of_solo": 99.2
+    },
+    "H2D": {
+     "ms": 25.463,
+     "rate": 84.3,
+     "unit": "GB/s",
+     "pct_of_solo": 93.8
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "AG+D2H",
+   "components": {
+    "AG": {
+     "ms": 1.968,
+     "rate": 818.3,
+     "unit": "GB/s",
+     "pct_of_solo": 99.5
+    },
+    "D2H": {
+     "ms": 27.318,
+     "rate": 78.6,
+     "unit": "GB/s",
+     "pct_of_solo": 94.5
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "RS+H2D",
+   "components": {
+    "RS": {
+     "ms": 1.819,
+     "rate": 885.6,
+     "unit": "GB/s",
+     "pct_of_solo": 96.5
+    },
+    "H2D": {
+     "ms": 23.984,
+     "rate": 89.5,
+     "unit": "GB/s",
+     "pct_of_solo": 99.6
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "RS+D2H",
+   "components": {
+    "RS": {
+     "ms": 1.751,
+     "rate": 919.7,
+     "unit": "GB/s",
+     "pct_of_solo": 100.2
+    },
+    "D2H": {
+     "ms": 25.894,
+     "rate": 82.9,
+     "unit": "GB/s",
+     "pct_of_solo": 99.6
+    }
+   }
+  },
+  {
+   "kind": "comm+comp",
+   "combo": "AG+GEMM",
+   "components": {
+    "AG": {
+     "ms": 2.451,
+     "rate": 657.1,
+     "unit": "GB/s",
+     "pct_of_solo": 79.9
+    },
+    "GEMM": {
+     "ms": 0.975,
+     "rate": 1902.6,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 88.5
+    }
+   }
+  },
+  {
+   "kind": "comm+comp",
+   "combo": "RS+GEMM",
+   "components": {
+    "RS": {
+     "ms": 2.608,
+     "rate": 617.5,
+     "unit": "GB/s",
+     "pct_of_solo": 67.3
+    },
+    "GEMM": {
+     "ms": 1.759,
+     "rate": 1054.5,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 49.1
+    }
+   }
+  },
+  {
+   "kind": "comp+copy",
+   "combo": "GEMM+H2D",
+   "components": {
+    "GEMM": {
+     "ms": 0.865,
+     "rate": 2145.4,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 99.8
+    },
+    "H2D": {
+     "ms": 23.991,
+     "rate": 89.5,
+     "unit": "GB/s",
+     "pct_of_solo": 99.6
+    }
+   }
+  },
+  {
+   "kind": "comp+copy",
+   "combo": "GEMM+D2H",
+   "components": {
+    "GEMM": {
+     "ms": 0.861,
+     "rate": 2155.6,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 100.3
+    },
+    "D2H": {
+     "ms": 25.839,
+     "rate": 83.1,
+     "unit": "GB/s",
+     "pct_of_solo": 99.9
+    }
+   }
+  },
+  {
+   "kind": "triple",
+   "combo": "AG+GEMM+D2H",
+   "components": {
+    "AG": {
+     "ms": 2.47,
+     "rate": 652.1,
+     "unit": "GB/s",
+     "pct_of_solo": 79.3
+    },
+    "GEMM": {
+     "ms": 1.013,
+     "rate": 1831.4,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 85.2
+    },
+    "D2H": {
+     "ms": 27.722,
+     "rate": 77.5,
+     "unit": "GB/s",
+     "pct_of_solo": 93.1
+    }
+   }
+  },
+  {
+   "kind": "triple",
+   "combo": "RS+GEMM+D2H",
+   "components": {
+    "RS": {
+     "ms": 2.598,
+     "rate": 619.9,
+     "unit": "GB/s",
+     "pct_of_solo": 67.5
+    },
+    "GEMM": {
+     "ms": 1.559,
+     "rate": 1189.9,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 55.4
+    },
+    "D2H": {
+     "ms": 25.855,
+     "rate": 83.1,
+     "unit": "GB/s",
+     "pct_of_solo": 99.9
+    }
+   }
+  },
+  {
+   "kind": "triple",
+   "combo": "RS+GEMM+H2D",
+   "components": {
+    "RS": {
+     "ms": 2.624,
+     "rate": 613.9,
+     "unit": "GB/s",
+     "pct_of_solo": 66.9
+    },
+    "GEMM": {
+     "ms": 1.436,
+     "rate": 1292.0,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 60.1
+    },
+    "H2D": {
+     "ms": 23.993,
+     "rate": 89.5,
+     "unit": "GB/s",
+     "pct_of_solo": 99.6
+    }
+   }
+  }
+ ]
+}

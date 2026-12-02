@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MI455X：FSDP 通信与 H2D/D2H、GEMM 重叠干扰测试</title>
+<style>
+:root{--bg:#fff;--fg:#1f2328;--muted:#59636e;--line:#d1d9e0;--soft:rgba(127,127,127,.08);--sdma:#1971c2;--cu:#2f9e44;--base:#e8590c}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;--line:#3d444d;--sdma:#58a6ff;--cu:#56d364;--base:#ff8a3d}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 -apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+main{max-width:1080px;margin:0 auto;padding:36px 22px 72px}
+h1{font-size:26px;font-weight:600;margin:0 0 6px;line-height:1.3}
+h2{font-size:20px;font-weight:600;margin:44px 0 10px;padding-top:14px;border-top:1px solid var(--line)}
+h3{font-size:16px;font-weight:600;margin:28px 0 6px}
+p{margin:8px 0}
+.sub,.note{color:var(--muted);font-size:13px}
+ul,ol{padding-left:22px;margin:8px 0}
+li{margin:5px 0}
+nav{font-size:14px;margin:14px 0 0;display:flex;flex-wrap:wrap;gap:6px 16px}
+nav a{text-decoration:none;color:var(--sdma)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;color:var(--muted);margin:6px 0 4px}
+.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+.sw.comm{background:var(--base)}.sw.copy{background:var(--sdma)}.sw.gemm{background:var(--cu)}
+.cw{overflow-x:auto;margin:2px 0 6px}
+svg.chart{width:100%;min-width:640px;height:auto;display:block}
+svg text{fill:var(--fg);font-size:12px}
+svg .tick,svg .val{fill:var(--muted);font-size:11px}
+svg .grid{stroke:var(--line);stroke-width:1}
+svg .grid.zero{stroke:var(--muted)}
+svg .grid.ref{stroke:var(--muted);stroke-dasharray:3 3}
+svg .hit{fill:transparent}
+svg g:hover .hit{fill:var(--soft)}
+svg .bar.comm{fill:var(--base)}svg .bar.copy{fill:var(--sdma)}svg .bar.gemm{fill:var(--cu)}
+.tw{overflow-x:auto;margin:8px 0}
+table{border-collapse:collapse;font-size:13px;width:100%}
+th,td{padding:5px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap;vertical-align:top}
+th{font-weight:600;color:var(--muted);vertical-align:bottom;text-align:center}
+td small{color:var(--muted);font-size:11.5px}
+td.na{color:var(--muted);text-align:center}
+td.l{text-align:left}
+table.res td:first-child{text-align:left}
+table.res td[rowspan]{vertical-align:middle}
+table.res tr.gh td{font-weight:600;text-align:left;background:var(--soft)}
+table.res th.grp{border-bottom:2px solid var(--line);color:var(--fg)}
+table.kv td{white-space:normal;text-align:left}
+table.kv td:first-child{white-space:nowrap;color:var(--muted);width:1%}
+b{font-weight:600}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+pre{background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:10px 12px;overflow-x:auto}
+pre code{font-size:12px}
+</style>
+</head>
+<body>
+<main>
+<h1>MI455X：FSDP 通信与 H2D/D2H、GEMM 重叠干扰测试</h1>
+<p class="sub">4 × MI455X（gfx1250，单 tray）· CPU 内存 16/16 通道、2 TB · ROCm 10.3 · RCCL 2.32.3 · PyTorch 2.14 · <code>overlap_bench_v3_1.py</code> 默认配置 · 3 次运行取中位数 · 2026-12-02</p>
+<nav><a href="#tldr">1 结论</a><a href="#setup">2 测试配置</a><a href="#result">3 测试结果</a><a href="#cause">4 拷贝为什么受影响</a><a href="#check">5 需要确认的信息</a><a href="#sweep">附录 A 拷贝大小的影响</a><a href="#repro">附录 B 复现</a></nav>
+
+<h2 id="tldr">1 结论</h2>
+<ul>
+<li><b>GEMM 和拷贝互不影响</b>：两边都保留 ≥ 99%。</li>
+<li><b>reduce-scatter 和拷贝基本互不影响</b>：reduce-scatter 保留 96–100%，拷贝保留 100%。</li>
+<li><b>all-gather 和拷贝同时跑时，all-gather 不受影响，拷贝降到 94%。</b>原因是 all-gather 走 RCCL 的 CE-Scratch 实现，用 SDMA 引擎搬数据，而 H2D/D2H 被分到同一个 SDMA 引擎上。bench 先下发 8 个 all-gather，拷贝要在引擎上排在它们后面，多等了 1.5–1.6 ms。
+<ul>
+<li>这个配置下拷贝本身要 24–26 ms，所以损失只有 6%。拷贝越小，损失越明显：16 MiB × 1 的拷贝只剩 12%（附录 A）。</li>
+<li>串行时间是 26.0 ms，重叠后仍要 ≥ 25.6 ms，all-gather 的 1.95 ms 只藏住了一小部分。</li>
+<li>同样配置加 <code>RCCL_DDA_ENABLE=0</code>，all-gather 改走 kernel，拷贝回到 100%。</li>
+</ul></li>
+<li><b>如果拷贝先下发，all-gather 只剩 7%</b>，因为它要等拷贝全部做完。bench 没有测这个顺序；训练里如果 offload 的拷贝先于 all-gather 下发，就是这种情况。</li>
+<li><b>最大的干扰来自通信和 GEMM 同时跑</b>：
+<ul>
+<li>reduce-scatter + GEMM：reduce-scatter 保留 67%，GEMM 保留 49%（3 次在 49–61% 之间）。串行 2.61 ms，重叠后 ≥ 2.61 ms，基本没有省下时间。</li>
+<li>all-gather + GEMM：all-gather 保留 79%，GEMM 保留 88%。</li>
+</ul>
+原因是两边抢计算单元，和拷贝无关。</li>
+</ul>
+
+<h2 id="setup">2 测试配置</h2>
+<div class="tw"><table class="kv"><tbody>
+<tr><td>机器</td><td>4 × MI455X（gfx1250），单 tray；CPU 内存 16/16 通道，2 TB，NPS2</td></tr>
+<tr><td>软件</td><td>ROCm 10.3、RCCL 2.32.3、PyTorch 2.14（镜像 <code>amdprimus/amdprimus:tas-20261201</code>）；<code>NCCL_MAX_NCHANNELS</code> 未设置</td></tr>
+<tr><td>bench</td><td><code>overlap_bench_v3_1.py</code>，全部用默认值；<code>init_process_group("nccl")</code>，没传 <code>device_id</code>，用默认进程组</td></tr>
+<tr><td>通信</td><td><code>all_gather_into_tensor</code> / <code>reduce_scatter_tensor</code>，每卡 shard 64 MiB bf16（all-gather 的输出、reduce-scatter 的输入都是 256 MiB），每次连续 8 个，放在单独的 stream 上</td></tr>
+<tr><td>拷贝</td><td>pinned 主机内存和显存之间，256 MiB，每次连续 8 个，放在拷贝 stream 上</td></tr>
+<tr><td>GEMM</td><td>bf16 6144³，每次连续 4 个，放在计算 stream 上</td></tr>
+<tr><td>测量方式</td><td>每个场景按列出的顺序依次下发各组件（如 AG + H2D 是先下发 all-gather），各自用 event 计时；每个组件的速率 = 数据量（all-gather / reduce-scatter 按 NCCL busbw）或 FLOPs ÷ 自己的耗时；10 次取中位数，看 rank 0。本报告把整个 bench 跑了 3 次，取中位数，括号里是 3 次的范围（相差 3 个百分点以上时才标）</td></tr>
+</tbody></table></div>
+
+<h2 id="result">3 测试结果</h2>
+<h3>3.1 同时跑时各组件保留的性能</h3>
+<div class="legend"><span><i class="sw comm"></i>通信</span><span><i class="sw copy"></i>拷贝</span><span><i class="sw gemm"></i>GEMM</span></div>
+<div class="cw"><svg class="chart" viewBox="0 0 760 496" role="img" aria-label="同时跑时各组件保留的性能"><line class="grid zero" x1="210.0" x2="210.0" y1="6" y2="456"/><text class="tick" x="210.0" y="470" text-anchor="middle">0%</text><line class="grid" x1="330.0" x2="330.0" y1="6" y2="456"/><text class="tick" x="330.0" y="470" text-anchor="middle">25%</text><line class="grid" x1="450.0" x2="450.0" y1="6" y2="456"/><text class="tick" x="450.0" y="470" text-anchor="middle">50%</text><line class="grid" x1="570.0" x2="570.0" y1="6" y2="456"/><text class="tick" x="570.0" y="470" text-anchor="middle">75%</text><line class="grid ref" x1="642.0" x2="642.0" y1="6" y2="456"/><text class="tick" x="642.0" y="470" text-anchor="middle">90%</text><line class="grid" x1="690.0" x2="690.0" y1="6" y2="456"/><text class="tick" x="690.0" y="470" text-anchor="middle">100%</text><text class="tick" x="450.0" y="490" text-anchor="middle">同时跑时的性能，占单独跑的比例（越大越好）</text><g><title>all-gather + H2D：all-gather 99%；H2D 94%</title><rect class="hit" x="0" y="6.0" width="760" height="37"/><text x="200" y="24.5" dy="0.35em" text-anchor="end">all-gather + H2D</text><rect class="bar comm" x="210" y="13.0" width="475.7" height="10"/><text class="val" x="689.7" y="18.0" dy="0.35em">99%</text><rect class="bar copy" x="210" y="26.0" width="450.2" height="10"/><text class="val" x="664.2" y="31.0" dy="0.35em">94%</text></g><g><title>all-gather + D2H：all-gather 100%；D2H 94%</title><rect class="hit" x="0" y="43.0" width="760" height="37"/><text x="200" y="61.5" dy="0.35em" text-anchor="end">all-gather + D2H</text><rect class="bar comm" x="210" y="50.0" width="477.6" height="10"/><text class="val" x="691.6" y="55.0" dy="0.35em">100%</text><rect class="bar copy" x="210" y="63.0" width="453.6" height="10"/><text class="val" x="667.6" y="68.0" dy="0.35em">94%</text></g><g><title>reduce-scatter + H2D：reduce-scatter 96%；H2D 100%</title><rect class="hit" x="0" y="80.0" width="760" height="37"/><text x="200" y="98.5" dy="0.35em" text-anchor="end">reduce-scatter + H2D</text><rect class="bar comm" x="210" y="87.0" width="463.2" height="10"/><text class="val" x="677.2" y="92.0" dy="0.35em">96%</text><rect class="bar copy" x="210" y="100.0" width="480.0" height="10"/><text class="val" x="694.0" y="105.0" dy="0.35em">100%</text></g><g><title>reduce-scatter + D2H：reduce-scatter 100%；D2H 100%</title><rect class="hit" x="0" y="117.0" width="760" height="37"/><text x="200" y="135.5" dy="0.35em" text-anchor="end">reduce-scatter + D2H</text><rect class="bar comm" x="210" y="124.0" width="478.1" height="10"/><text class="val" x="692.1" y="129.0" dy="0.35em">100%</text><rect class="bar copy" x="210" y="137.0" width="479.5" height="10"/><text class="val" x="693.5" y="142.0" dy="0.35em">100%</text></g><g><title>all-gather + GEMM：all-gather 79%；GEMM 88%</title><rect class="hit" x="0" y="154.0" width="760" height="37"/><text x="200" y="172.5" dy="0.35em" text-anchor="end">all-gather + GEMM</text><rect class="bar comm" x="210" y="161.0" width="378.7" height="10"/><text class="val" x="592.7" y="166.0" dy="0.35em">79%</text><rect class="bar gemm" x="210" y="174.0" width="424.8" height="10"/><text class="val" x="638.8" y="179.0" dy="0.35em">88%</text></g><g><title>reduce-scatter + GEMM：reduce-scatter 67%；GEMM 49%</title><rect class="hit" x="0" y="191.0" width="760" height="37"/><text x="200" y="209.5" dy="0.35em" text-anchor="end">reduce-scatter + GEMM</text><rect class="bar comm" x="210" y="198.0" width="323.0" height="10"/><text class="val" x="537.0" y="203.0" dy="0.35em">67%</text><rect class="bar gemm" x="210" y="211.0" width="235.7" height="10"/><text class="val" x="449.7" y="216.0" dy="0.35em">49%</text></g><g><title>GEMM + H2D：GEMM 100%；H2D 100%</title><rect class="hit" x="0" y="228.0" width="760" height="37"/><text x="200" y="246.5" dy="0.35em" text-anchor="end">GEMM + H2D</text><rect class="bar gemm" x="210" y="235.0" width="479.0" height="10"/><text class="val" x="693.0" y="240.0" dy="0.35em">100%</text><rect class="bar copy" x="210" y="248.0" width="479.5" height="10"/><text class="val" x="693.5" y="253.0" dy="0.35em">100%</text></g><g><title>GEMM + D2H：GEMM 100%；D2H 100%</title><rect class="hit" x="0" y="265.0" width="760" height="37"/><text x="200" y="283.5" dy="0.35em" text-anchor="end">GEMM + D2H</text><rect class="bar gemm" x="210" y="272.0" width="480.0" height="10"/><text class="val" x="694.0" y="277.0" dy="0.35em">100%</text><rect class="bar copy" x="210" y="285.0" width="480.0" height="10"/><text class="val" x="694.0" y="290.0" dy="0.35em">100%</text></g><g><title>all-gather + GEMM + D2H：all-gather 78%；GEMM 87%；D2H 93%</title><rect class="hit" x="0" y="302.0" width="760" height="50"/><text x="200" y="327.0" dy="0.35em" text-anchor="end">all-gather + GEMM + D2H</text><rect class="bar comm" x="210" y="309.0" width="375.4" height="10"/><text class="val" x="589.4" y="314.0" dy="0.35em">78%</text><rect class="bar gemm" x="210" y="322.0" width="419.0" height="10"/><text class="val" x="633.0" y="327.0" dy="0.35em">87%</text><rect class="bar copy" x="210" y="335.0" width="445.9" height="10"/><text class="val" x="659.9" y="340.0" dy="0.35em">93%</text></g><g><title>reduce-scatter + GEMM + D2H：reduce-scatter 68%；GEMM 55%；D2H 100%</title><rect class="hit" x="0" y="352.0" width="760" height="50"/><text x="200" y="377.0" dy="0.35em" text-anchor="end">reduce-scatter + GEMM + D2H</text><rect class="bar comm" x="210" y="359.0" width="324.0" height="10"/><text class="val" x="538.0" y="364.0" dy="0.35em">68%</text><rect class="bar gemm" x="210" y="372.0" width="265.9" height="10"/><text class="val" x="479.9" y="377.0" dy="0.35em">55%</text><rect class="bar copy" x="210" y="385.0" width="479.5" height="10"/><text class="val" x="693.5" y="390.0" dy="0.35em">100%</text></g><g><title>reduce-scatter + GEMM + H2D：reduce-scatter 67%；GEMM 60%；H2D 100%</title><rect class="hit" x="0" y="402.0" width="760" height="50"/><text x="200" y="427.0" dy="0.35em" text-anchor="end">reduce-scatter + GEMM + H2D</text><rect class="bar comm" x="210" y="409.0" width="321.1" height="10"/><text class="val" x="535.1" y="414.0" dy="0.35em">67%</text><rect class="bar gemm" x="210" y="422.0" width="288.5" height="10"/><text class="val" x="502.5" y="427.0" dy="0.35em">60%</text><rect class="bar copy" x="210" y="435.0" width="479.0" height="10"/><text class="val" x="693.0" y="440.0" dy="0.35em">100%</text></g></svg></div>
+<h3>3.2 详细数据</h3>
+<div class="tw"><table class="res"><thead><tr><th>场景</th><th>组件</th><th>单独跑 ms</th><th>同时跑 ms</th><th>保留</th></tr></thead><tbody><tr class="gh"><td colspan="6">通信 + 拷贝</td></tr><tr><td rowspan="2">all-gather + H2D</td><td class="l">all-gather</td><td>1.95<small>（827.0 GB/s）</small></td><td>1.97<small>（819.3 GB/s）</small></td><td>99%</td></tr><tr><td class="l">H2D</td><td>24.06<small>（89.2 GB/s）</small></td><td>25.63<small>（83.8 GB/s）</small></td><td>94%</td></tr><tr><td rowspan="2">all-gather + D2H</td><td class="l">all-gather</td><td>1.95<small>（827.0 GB/s）</small></td><td>1.96<small>（820.5 GB/s）</small></td><td>100%</td></tr><tr><td class="l">D2H</td><td>25.82<small>（83.2 GB/s）</small></td><td>27.33<small>（78.6 GB/s）</small></td><td>94%</td></tr><tr><td rowspan="2">reduce-scatter + H2D</td><td class="l">reduce-scatter</td><td>1.75<small>（920.6 GB/s）</small></td><td>1.81<small>（888.8 GB/s）</small></td><td>96%</td></tr><tr><td class="l">H2D</td><td>24.06<small>（89.2 GB/s）</small></td><td>24.04<small>（89.3 GB/s）</small></td><td>100%</td></tr><tr><td rowspan="2">reduce-scatter + D2H</td><td class="l">reduce-scatter</td><td>1.75<small>（920.6 GB/s）</small></td><td>1.75<small>（919.6 GB/s）</small></td><td>100%</td></tr><tr><td class="l">D2H</td><td>25.82<small>（83.2 GB/s）</small></td><td>25.85<small>（83.1 GB/s）</small></td><td>100%</td></tr><tr class="gh"><td colspan="6">通信 + GEMM</td></tr><tr><td rowspan="2">all-gather + GEMM</td><td class="l">all-gather</td><td>1.95<small>（827.0 GB/s）</small></td><td>2.46<small>（653.6 GB/s）</small></td><td style="background:rgba(224,49,49,0.18)">79%</td></tr><tr><td class="l">GEMM</td><td>0.86<small>（2,149 TFLOP/s）</small></td><td>0.97<small>（1,903 TFLOP/s）</small></td><td style="background:rgba(224,49,49,0.11)">88%</td></tr><tr><td rowspan="2">reduce-scatter + GEMM</td><td class="l">reduce-scatter</td><td>1.75<small>（920.6 GB/s）</small></td><td>2.61<small>（617.5 GB/s）</small></td><td style="background:rgba(224,49,49,0.27)">67%</td></tr><tr><td class="l">GEMM</td><td>0.86<small>（2,149 TFLOP/s）</small></td><td>1.76<small>（1,054 TFLOP/s）</small></td><td style="background:rgba(224,49,49,0.41)">49%<small>（49–61%）</small></td></tr><tr class="gh"><td colspan="6">GEMM + 拷贝</td></tr><tr><td rowspan="2">GEMM + H2D</td><td class="l">GEMM</td><td>0.86<small>（2,149 TFLOP/s）</small></td><td>0.87<small>（2,141 TFLOP/s）</small></td><td>100%</td></tr><tr><td class="l">H2D</td><td>24.06<small>（89.2 GB/s）</small></td><td>24.04<small>（89.3 GB/s）</small></td><td>100%</td></tr><tr><td rowspan="2">GEMM + D2H</td><td class="l">GEMM</td><td>0.86<small>（2,149 TFLOP/s）</small></td><td>0.86<small>（2,155 TFLOP/s）</small></td><td>100%</td></tr><tr><td class="l">D2H</td><td>25.82<small>（83.2 GB/s）</small></td><td>25.81<small>（83.2 GB/s）</small></td><td>100%</td></tr><tr class="gh"><td colspan="6">三者同时</td></tr><tr><td rowspan="3">all-gather + GEMM + D2H</td><td class="l">all-gather</td><td>1.95<small>（827.0 GB/s）</small></td><td>2.49<small>（647.2 GB/s）</small></td><td style="background:rgba(224,49,49,0.19)">78%</td></tr><tr><td class="l">GEMM</td><td>0.86<small>（2,149 TFLOP/s）</small></td><td>0.99<small>（1,880 TFLOP/s）</small></td><td style="background:rgba(224,49,49,0.12)">87%</td></tr><tr><td class="l">D2H</td><td>25.82<small>（83.2 GB/s）</small></td><td>27.79<small>（77.3 GB/s）</small></td><td>93%</td></tr><tr><td rowspan="3">reduce-scatter + GEMM + D2H</td><td class="l">reduce-scatter</td><td>1.75<small>（920.6 GB/s）</small></td><td>2.60<small>（619.9 GB/s）</small></td><td style="background:rgba(224,49,49,0.27)">68%<small>（67–70%）</small></td></tr><tr><td class="l">GEMM</td><td>0.86<small>（2,149 TFLOP/s）</small></td><td>1.56<small>（1,190 TFLOP/s）</small></td><td style="background:rgba(224,49,49,0.36)">55%<small>（53–60%）</small></td></tr><tr><td class="l">D2H</td><td>25.82<small>（83.2 GB/s）</small></td><td>25.84<small>（83.1 GB/s）</small></td><td>100%</td></tr><tr><td rowspan="3">reduce-scatter + GEMM + H2D</td><td class="l">reduce-scatter</td><td>1.75<small>（920.6 GB/s）</small></td><td>2.61<small>（616.1 GB/s）</small></td><td style="background:rgba(224,49,49,0.27)">67%</td></tr><tr><td class="l">GEMM</td><td>0.86<small>（2,149 TFLOP/s）</small></td><td>1.44<small>（1,292 TFLOP/s）</small></td><td style="background:rgba(224,49,49,0.32)">60%</td></tr><tr><td class="l">H2D</td><td>24.06<small>（89.2 GB/s）</small></td><td>24.13<small>（89.0 GB/s）</small></td><td>100%</td></tr></tbody></table></div>
+<p class="note">同时跑时偶尔比单独跑快一两个百分点（测量波动），按 100% 计。</p>
+<h3>3.3 串行和重叠后的总时间</h3>
+<div class="tw"><table class="res"><thead><tr><th>场景</th><th>串行 ms<br>（单独时间相加）</th><th>理想 ms<br>（最长的一个）</th><th>重叠后 ms</th><th>比串行省下</th></tr></thead><tbody><tr><td>all-gather + H2D</td><td>26.01</td><td>24.06</td><td>≥ 25.63</td><td style="background:rgba(224,49,49,0.44)">1%<small>（最多 7%）</small></td></tr><tr><td>all-gather + D2H</td><td>27.76</td><td>25.82</td><td>≥ 27.33</td><td style="background:rgba(224,49,49,0.42)">2%<small>（最多 7%）</small></td></tr><tr><td>reduce-scatter + H2D</td><td>25.81</td><td>24.06</td><td>≥ 24.04</td><td>7%<small>（最多 7%）</small></td></tr><tr><td>reduce-scatter + D2H</td><td>27.56</td><td>25.82</td><td>≥ 25.85</td><td>6%<small>（最多 6%）</small></td></tr><tr><td>all-gather + GEMM</td><td>2.81</td><td>1.95</td><td>≥ 2.46</td><td style="background:rgba(224,49,49,0.32)">12%<small>（最多 31%）</small></td></tr><tr><td>reduce-scatter + GEMM</td><td>2.61</td><td>1.75</td><td>≥ 2.61</td><td style="background:rgba(224,49,49,0.55)">0%<small>（最多 33%）</small></td></tr><tr><td>GEMM + H2D</td><td>24.93</td><td>24.06</td><td>≥ 24.04</td><td>3%<small>（最多 3%）</small></td></tr><tr><td>GEMM + D2H</td><td>26.68</td><td>25.82</td><td>≥ 25.81</td><td>3%<small>（最多 3%）</small></td></tr><tr><td>all-gather + GEMM + D2H</td><td>28.63</td><td>25.82</td><td>≥ 27.79</td><td style="background:rgba(224,49,49,0.38)">3%<small>（最多 10%）</small></td></tr><tr><td>reduce-scatter + GEMM + D2H</td><td>28.43</td><td>25.82</td><td>≥ 25.84</td><td>9%<small>（最多 9%）</small></td></tr><tr><td>reduce-scatter + GEMM + H2D</td><td>26.68</td><td>24.06</td><td>≥ 24.13</td><td>10%<small>（最多 10%）</small></td></tr></tbody></table></div>
+<p class="note">串行 = 各组件单独跑的时间相加；理想 = 其中最长的一个，即完全重叠时的总时间。bench 没有测总时间，“重叠后”取同时跑时最长那个组件的耗时；各组件是依次下发的，实际总时间只会更长，所以写成 ≥。</p>
+
+<h2 id="cause">4 拷贝为什么受影响</h2>
+<p>RCCL 的日志（<code>NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL</code>）显示，all-gather 走的是 CE-Scratch 实现；reduce-scatter 没有这行日志，走的是普通 kernel：</p>
+<pre><code>104 AllGather impl selected: algo CE-Scratch</code></pre>
+<ol>
+<li><b>CE-Scratch 的 all-gather 用 SDMA 引擎搬数据。</b>数据量在 RCCL DDA 的暂存区（默认 256 MiB）以内时，默认进程组的 all-gather 走这条实现，数据由 SDMA 引擎 0–2 搬运。</li>
+<li><b>H2D/D2H 也被分到 SDMA 引擎 0。</b>HIP 给 <code>hipMemcpyAsync</code>（PyTorch 的 <code>copy_</code>）选引擎时不看 RCCL 是否正在用，拷贝和 all-gather 落在同一个引擎上。</li>
+<li><b>同一个引擎按下发顺序执行。</b>前面的命令没做完，后面的不会开始。bench 先下发 all-gather，拷贝就要等已下发的 all-gather 做完，all-gather 本身不受影响；如果拷贝先下发，就反过来。</li>
+</ol>
+<p>同样的配置做三组对比：</p>
+<div class="tw"><table class="res"><thead><tr><th rowspan="2">组合</th><th colspan="2" class="grp">默认（通信先下发，bench 原样）</th><th colspan="2" class="grp"><code>RCCL_DDA_ENABLE=0</code>（通信先下发）</th><th colspan="2" class="grp">拷贝先下发（默认 RCCL）</th></tr><tr><th>通信</th><th>拷贝</th><th>通信</th><th>拷贝</th><th>通信</th><th>拷贝</th></tr></thead><tbody><tr><td>all-gather + H2D</td><td>99%</td><td>94%</td><td>96%</td><td>100%</td><td style="background:rgba(224,49,49,0.55)">7%</td><td>100%</td></tr><tr><td>all-gather + D2H</td><td>100%</td><td>94%</td><td>99%</td><td>100%</td><td style="background:rgba(224,49,49,0.55)">7%</td><td>100%</td></tr><tr><td>reduce-scatter + H2D</td><td>96%</td><td>100%</td><td>96%</td><td>100%</td><td>96%</td><td>100%</td></tr><tr><td>reduce-scatter + D2H</td><td>100%</td><td>100%</td><td>99%</td><td>100%</td><td>99%</td><td>100%</td></tr></tbody></table></div>
+<ul>
+<li><b>关掉 DDA 后，all-gather 走 kernel，拷贝回到 100%。</b>这说明拷贝的损失来自引擎上的排队，不是带宽不够。</li>
+<li><b>拷贝先下发时，all-gather 只剩 7%。</b>all-gather 要等 24–26 ms 的拷贝做完。reduce-scatter 不用 SDMA，两种顺序都不受影响。</li>
+<li><b><code>RCCL_DDA_ENABLE=0</code> 不是没有代价的方案。</b>
+<ul>
+<li>这个尺寸下 all-gather 单独跑反而更快：1.78 ms 对 1.95 ms。</li>
+<li>但它改走 kernel 后要和 GEMM 抢计算单元：all-gather + GEMM 时，GEMM 从 88% 降到 54%，all-gather 从 79% 降到 66%。</li>
+</ul>
+所以它更适合用来确认原因。</li>
+</ul>
+
+<h2 id="check">5 需要确认的信息</h2>
+<ol>
+<li><b>实际用的 bench 参数和结果</b>（<code>SHARD_MB</code>、<code>COPY_MB</code>、<code>INNER_*</code>、<code>NCCL_MAX_NCHANNELS</code> 和输出的 JSON），对照第 3 节和附录 A。</li>
+<li><b>all-gather 的实现</b>：加 <code>NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL</code>，看是否有 <code>AllGather impl selected: algo CE-Scratch</code>。</li>
+<li><b>同样的参数加 <code>RCCL_DDA_ENABLE=0</code> 再跑一次</b>：拷贝如果回到 96% 以上，就是第 4 节的原因。</li>
+<li><b>ROCm / RCCL 版本，以及 CPU 内存通道的配置</b>：本报告的机器是 16/16 通道。如果通道没插满，主机内存带宽更低，拷贝和 GPU 的主机访问之间还会有额外的争用。</li>
+</ol>
+
+<h2 id="sweep">附录 A 拷贝大小的影响</h2>
+<p>只改 <code>COPY_MB</code> 和 <code>INNER_COPY</code>，其余都用默认值；表里是同时跑时拷贝保留的性能（每种配置跑 1 次，默认配置是 3 次的中位数）。每种配置下拷贝都多等了 1.5–1.6 ms，接近 8 个 all-gather 的总时间（1.95 ms），所以拷贝越短，损失的比例越大。</p>
+<div class="tw"><table class="res"><thead><tr><th rowspan="2">拷贝</th><th rowspan="2">H2D 单独 ms</th><th colspan="2" class="grp">all-gather 先下发</th><th colspan="2" class="grp">reduce-scatter 先下发</th><th colspan="2" class="grp">all-gather 先下发，<code>RCCL_DDA_ENABLE=0</code></th></tr><tr><th>H2D</th><th>D2H</th><th>H2D</th><th>D2H</th><th>H2D</th><th>D2H</th></tr></thead><tbody><tr><td>256 MiB × 8（默认）</td><td>24.06</td><td>94%</td><td>94%</td><td>100%</td><td>100%</td><td>100%</td><td>100%</td></tr><tr><td>64 MiB × 8</td><td>6.12</td><td style="background:rgba(224,49,49,0.17)">80%</td><td style="background:rgba(224,49,49,0.17)">81%</td><td>100%</td><td>99%</td><td class="na">—</td><td class="na">—</td></tr><tr><td>16 MiB × 8</td><td>1.55</td><td style="background:rgba(224,49,49,0.40)">50%</td><td style="background:rgba(224,49,49,0.39)">52%</td><td>100%</td><td>98%</td><td>99%</td><td>98%</td></tr><tr><td>64 MiB × 1</td><td>0.76</td><td style="background:rgba(224,49,49,0.52)">34%</td><td style="background:rgba(224,49,49,0.51)">35%</td><td>99%</td><td>97%</td><td class="na">—</td><td class="na">—</td></tr><tr><td>16 MiB × 1</td><td>0.20</td><td style="background:rgba(224,49,49,0.55)">12%</td><td style="background:rgba(224,49,49,0.55)">12%</td><td>98%</td><td>96%</td><td>97%</td><td>98%</td></tr></tbody></table></div>
+
+<h2 id="repro">附录 B 复现</h2>
+<pre><code># 默认配置（第 3 节）
+torchrun --nproc_per_node 4 overlap_bench_v3_1.py
+# all-gather 的实现
+KINDS=solo NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL torchrun --nproc_per_node 4 overlap_bench_v3_1.py 2>&amp;1 | grep "impl selected"
+# 关掉 CE-Scratch（第 4 节）
+RCCL_DDA_ENABLE=0 torchrun --nproc_per_node 4 overlap_bench_v3_1.py
+# 拷贝大小（附录 A），例如
+KINDS=solo,comm+copy COPY_MB=16 INNER_COPY=1 torchrun --nproc_per_node 4 overlap_bench_v3_1.py</code></pre>
+<p class="note">“拷贝先下发”在 bench 的 <code>SCENARIOS</code> 里加 <code>("copy+comm", ["H2D", "AG"])</code> 这类组合即可，测量方式不变。报告由 <code>agent_docs/MI455X/a2a-h2d-overlap/scripts/make_fsdp_report.py</code> 从 <code>data/fsdp_matrix/</code> 生成。</p>
+</main>
+</body>
+</html>
