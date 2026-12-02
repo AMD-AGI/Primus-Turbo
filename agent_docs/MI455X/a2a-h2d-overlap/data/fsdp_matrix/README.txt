@@ -68,10 +68,25 @@ median of 10 iterations, rank 0; % is of the component alone.
                     trace_kernels.txt  kernel trace of a2a: every call still runs CU kernels on the comm stream (4
                                        batchMemOp, one 256-workgroup copyBufferBatch, one 65536-workgroup sum), each
                                        1.3-12x slower next to the GEMM
+  light_gemm/     is it the CUs? KINDS=solo,comm+comp,triple, 3 runs alternating, image amdprimus/amdprimus:tas-20261201
+                  (RCCL 2.32.6, Triton 3.9.0: the 1126 image's Triton faults on gfx1250), SKIP_DESTROY=1. The bench copy
+                  (not kept here) gained GEMM_KERNEL=p<G>w<W>: the GEMM on Primus-Turbo's Triton _bf16_persistent_gemm_kernel
+                  (256x256x64 tiles, 2 stages, num_warps W: w8 = 2 x 248 VGPRs per SIMD, 136 KB LDS) with G workgroups,
+                  so 256 - G CUs stay free; a CHECK gemm line verifies it. At 6144^3 G = 256 / 224 / 192 run at the same
+                  1183-1219 TF (576 tiles take 3 rounds each way), 55-57% of hipBLASLt's 2152 TF, so they differ only in
+                  free CUs. Variants (variants.txt): d_* default communication, f_* the both_e3 fixes; *_hbl hipBLASLt,
+                  *_p256 / *_p224 / *_p192 the Triton GEMM on 256 / 224 / 192 CUs. Per-component % of the same variant's
+                  solo: default all-gather next to the GEMM 62 / 78 / 89%, fixed reduce-scatter 58 / 64 / 69%, fixed
+                  all-gather 97-98% on all three (79% next to hipBLASLt's 512-VGPR kernel: its 8-VGPR handshake kernel
+                  fits beside 2 x 248 VGPRs, not beside 512), default reduce-scatter 55-58% (its 256 x 84 KB LDS kernel
+                  needs more than 64 CUs). A Triton GEMM runs ~2x as long as hipBLASLt's, so compare comm % within the
+                  Triton rows; .txt is the PROG / CHECK lines of each run
   figures/        the fix charts of ../../fsdp-overlap-MI455X.html, from hsa_engine/ (scripts/plot_fsdp_fix.py):
                     fix_gemm.png  the five GEMM-heavy scenarios, def vs both_e3
                     fix_all.png   every overlapped scenario, def / both / both_e3
                   and the charts of ../../fsdp-overlap-fix-MI455X.html (scripts/plot_fsdp_brief.py, Chinese labels):
                     default.png       every overlapped scenario of the customer bench, def only
                     before_after.png  the nine of them that involve communication, def vs both_e3
+                    free_cus.png      AG+GEMM / RS+GEMM from light_gemm/, the Triton GEMM on 256 / 224 / 192 CUs,
+                                      % of the same variant's solo
                   all bars are % of the component alone in the def runs of the same job

@@ -4,10 +4,11 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""plot_fsdp_brief.py [DOC_DIR]: the two charts of fsdp-overlap-fix-MI455X.html, from DOC_DIR/data/fsdp_matrix/hsa_engine
+"""plot_fsdp_brief.py [DOC_DIR]: the charts of fsdp-overlap-fix-MI455X.html, from DOC_DIR/data/fsdp_matrix/hsa_engine
 (def = before, both_e3 = after, 3 runs each, alternating), into DOC_DIR/data/fsdp_matrix/figures/:
   default.png       every overlapped scenario of the customer bench, default configuration only
   before_after.png  the nine scenarios that involve communication, before vs after the fixes
+  free_cus.png      AG+GEMM / RS+GEMM with a Triton persistent GEMM on 256 / 224 / 192 CUs (data/fsdp_matrix/light_gemm)
 Labels are Chinese: CJK_FONT_DIR must hold NotoSansCJKsc-Regular.otf and NotoSansCJKsc-Bold.otf
 (github.com/notofonts/noto-cjk)."""
 
@@ -55,9 +56,9 @@ BENCH = [
 WITH_COMM = [s for s in BENCH if "AG" in s or "RS" in s]
 
 
-def load(v):
+def load(v, d=DATA):
     out = {}
-    for p in sorted(DATA.glob(f"{v}_[0-9].json")):
+    for p in sorted(d.glob(f"{v}_[0-9].json")):
         for res in json.loads(p.read_text())["results"]:
             for c, x in res["components"].items():
                 out.setdefault(res["combo"], {}).setdefault(c, []).append(x["ms"])
@@ -67,24 +68,31 @@ def load(v):
 
 BEFORE, AFTER = load("def"), load("both_e3")
 SOLO = {c: BEFORE[c][c] for c in NAMES}
+LIGHT = {
+    v: load(v, DATA.parent / "light_gemm")
+    for v in ("d_p256", "d_p224", "d_p192", "f_p256", "f_p224", "f_p192")
+}
 
 HEAD, SEP, IN_PER_UNIT, TOP_IN, BOTTOM_IN = 0.75, 0.2, 0.364, 1.1, 0.65
+WIDTH_GAP = {1: (0.5, 0.0), 2: (0.36, 0.06), 3: (0.27, 0.04)}
 
 
-def chart(path, title, note, scen, bars, xmax, xlabel, legend):
-    """One row per component of each scenario; ``bars`` = [(data, alpha)], drawn top to bottom in each row."""
-    width, gap = (0.36, 0.06) if len(bars) > 1 else (0.5, 0.0)
-    row = (width + gap) * len(bars) + 0.16
-    units = sum(HEAD + SEP + row * len(s.split("+")) for s in scen)
+def chart(path, title, note, groups, xmax, xlabel, legend, own_solo=False):
+    """``groups`` = [(heading, combo, [(data, alpha)])]: one row per component of the combo, the bars drawn top to
+    bottom in each row; a bar is % of the component alone in the def runs, or with ``own_solo`` in its own data."""
+    nbars = len(groups[0][2])
+    width, gap = WIDTH_GAP[nbars]
+    row = (width + gap) * nbars + 0.16
+    units = sum(HEAD + SEP + row * len(s.split("+")) for _, s, _ in groups)
     h = units * IN_PER_UNIT + TOP_IN + BOTTOM_IN
     fig, ax = plt.subplots(figsize=(10, h), dpi=130)
     y, ticks, labels = 0.0, [], []
-    for s in scen:
+    for heading, s, bars in groups:
         comps = s.split("+")
         ax.text(
             -0.15,
             y + 0.25,
-            " + ".join(NAMES[c] for c in comps),
+            heading,
             ha="left",
             va="center",
             fontsize=10.5,
@@ -95,8 +103,8 @@ def chart(path, title, note, scen, bars, xmax, xlabel, legend):
         y += HEAD
         for c in comps:
             for i, (data, a) in enumerate(bars):
-                off = (i - (len(bars) - 1) / 2) * (width + gap)
-                v = 100 * SOLO[c] / data[s][c]
+                off = (i - (nbars - 1) / 2) * (width + gap)
+                v = 100 * (data[c][c] if own_solo else SOLO[c]) / data[s][c]
                 ax.barh(y + off, v, height=width, color=COLOR[c], alpha=a, edgecolor="none")
                 ax.text(
                     v + 1.2 * xmax / 165,
@@ -140,12 +148,15 @@ def chart(path, title, note, scen, bars, xmax, xlabel, legend):
     print("WROTE", path)
 
 
+def title(s):
+    return " + ".join(NAMES[c] for c in s.split("+"))
+
+
 chart(
     FIG / "default.png",
     "MI455X 4 卡：默认配置下同时跑的性能",
     "客户 bench 的全部重叠场景；每个组件同时跑时的速度，单独跑 = 100%；3 次运行取中位数",
-    BENCH,
-    [(BEFORE, 1.0)],
+    [(title(s), s, [(BEFORE, 1.0)]) for s in BENCH],
     115,
     "同时跑时的速度（单独跑 = 100%）",
     KINDS,
@@ -155,10 +166,31 @@ chart(
     "MI455X 4 卡：修复前后对比",
     "修复后 = all-gather 原地 + CE 通信器，reduce-scatter 改为 CE all-to-all + 本地求和，"
     "H2D/D2H 放到单独的 SDMA 引擎；3 次运行取中位数",
-    WITH_COMM,
-    [(BEFORE, 0.35), (AFTER, 1.0)],
+    [(title(s), s, [(BEFORE, 0.35), (AFTER, 1.0)]) for s in WITH_COMM],
     165,
     "同时跑时的速度（修复前单独跑 = 100%）",
     KINDS
     + [Patch(color="#888", alpha=0.35, label="浅色 = 修复前"), Patch(color="#888", label="深色 = 修复后")],
+)
+FREE = ((0.3, "p256"), (0.6, "p224"), (1.0, "p192"))
+chart(
+    FIG / "free_cus.png",
+    "MI455X 4 卡：GEMM 给通信留出 CU 时",
+    "GEMM 换成 Triton 常驻 GEMM，只改它用的 CU 数（6144³ 下三档速度相同，约为 hipBLASLt 的 55%）；"
+    "同一配置单独跑 = 100%；3 次运行取中位数",
+    [
+        (f"{mode}：{title(s)}", s, [(LIGHT[f"{m}_{v}"], a) for a, v in FREE])
+        for m, mode in (("d", "默认通信"), ("f", "修复后"))
+        for s in ("AG+GEMM", "RS+GEMM")
+    ],
+    115,
+    "同时跑时的速度（同一配置单独跑 = 100%）",
+    [
+        KINDS[0],
+        KINDS[2],
+        Patch(color="#888", alpha=0.3, label="最浅 = GEMM 占满 256 个 CU"),
+        Patch(color="#888", alpha=0.6, label="中 = 留 32 个"),
+        Patch(color="#888", label="最深 = 留 64 个"),
+    ],
+    own_solo=True,
 )

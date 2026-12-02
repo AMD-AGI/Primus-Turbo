@@ -6,8 +6,9 @@
 ###############################################################################
 
 """make_fsdp_brief.py [DOC_DIR]: write DOC_DIR/fsdp-overlap-fix-MI455X.html, the short version of
-fsdp-overlap-MI455X.html: what the default configuration does (with its chart), why, the fixes, and the
-before / after chart. Every number comes from DOC_DIR/data/fsdp_matrix/hsa_engine (def = before, both_e3 = after),
+fsdp-overlap-MI455X.html: what the default configuration does (with its chart), why, the fixes, the before / after
+chart, and how the overlap changes when the GEMM leaves CUs free. Sections 1-4 take every number from
+DOC_DIR/data/fsdp_matrix/hsa_engine (def = before, both_e3 = after), section 5 from DOC_DIR/data/fsdp_matrix/light_gemm:
 the runs the charts (scripts/plot_fsdp_brief.py) are drawn from; the charts are embedded, so the page loads nothing."""
 
 import base64
@@ -36,8 +37,8 @@ COPY_FIRST = ["H2D+AG", "D2H+AG"]
 NAMES = ("AG", "RS", "H2D", "D2H", "GEMM")
 
 
-def load(v):
-    runs = [json.loads(p.read_text()) for p in sorted(DATA.glob(f"{v}_[0-9].json"))]
+def load(v, d=DATA):
+    runs = [json.loads(p.read_text()) for p in sorted(d.glob(f"{v}_[0-9].json"))]
     assert runs, v
     out = {}
     for run in runs:
@@ -53,6 +54,15 @@ def load(v):
 
 BEFORE, META, N_RUNS = load("def")
 AFTER, _, _ = load("both_e3")
+LIGHT = {
+    v: load(v, DATA.parent / "light_gemm")[0]
+    for v in ("d_p256", "d_p224", "d_p192", "f_hbl", "f_p256", "f_p224", "f_p192")
+}
+
+
+def own(v, combo, name):
+    """Speed of ``name`` in ``combo``, % of ``name`` alone in the same light_gemm variant."""
+    return 100 * LIGHT[v][name][name] / LIGHT[v][combo][name]
 
 
 def pct(data, combo, name):
@@ -77,7 +87,19 @@ def page():
     rs_copy = ["RS+H2D", "RS+D2H"]
     gemm_copy = ["GEMM+H2D", "GEMM+D2H"]
     m = META
-    img = {k: base64.b64encode((FIG / f"{k}.png").read_bytes()).decode() for k in ("default", "before_after")}
+    img = {
+        k: base64.b64encode((FIG / f"{k}.png").read_bytes()).decode()
+        for k in ("default", "before_after", "free_cus")
+    }
+    free = ("p256", "p224", "p192")
+
+    def steps(v, combo, name):
+        a, b, c = (own(f"{v}_{g}", combo, name) for g in free)
+        return f"GEMM 占满 CU 时 {a:.0f}%，留 32 个 CU 时 {b:.0f}%，留 64 个时 {c:.0f}%"
+
+    ag_fix = span([own(f"f_{g}", "AG+GEMM", "AG") for g in free])
+    rs_def = span([own(f"d_{g}", "RS+GEMM", "RS") for g in free])
+    tri = span([100 * LIGHT["f_hbl"]["GEMM"]["GEMM"] / LIGHT[f"f_{g}"]["GEMM"]["GEMM"] for g in free])
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -124,6 +146,17 @@ def page():
 <li><b>all-gather</b>：比修复前单独跑还快（{span(vals(a, SCEN, ("AG",)))}%）。拷贝先下发时也不再被堵，从 {span(vals(b, COPY_FIRST, ("AG",)))}% 变成 {span(vals(a, COPY_FIRST, ("AG",)))}%。</li>
 <li><b>reduce-scatter</b>：和 GEMM 同时跑时从 {span(vals(b, rs_gemm, ("RS",)))}% 变成 {span(vals(a, rs_gemm, ("RS",)))}%；和拷贝同时跑时从 {span(vals(b, rs_copy, ("RS",)))}% 降到 {span(vals(a, rs_copy, ("RS",)))}%，因为拷贝现在真的和它并行了。</li>
 </ul>
+
+<h2>5 补充：GEMM 占满 CU 资源的影响</h2>
+<p>为了确认“通信和 GEMM 抢 CU”这个原因，我们把 bench 里的 GEMM 换成 Primus-Turbo 的 Triton 常驻 GEMM，只改它用多少个 CU，空出来的 CU 留给通信的 kernel。这个 GEMM 只有 hipBLASLt 约 {tri}% 的速度，只用来验证原因，不建议替换。在 6144³ 下它用 256、224、192 个 CU 速度相同（576 个 tile 都要分 3 轮跑完），所以三档之间只有空闲 CU 数不同。</p>
+<figure><img src="data:image/png;base64,{img["free_cus"]}" alt="GEMM 给通信留出 CU 时"></figure>
+<ul>
+<li><b>默认 all-gather</b> 每次要用 CU 把数据拷进、拷出暂存区：{steps("d", "AG+GEMM", "AG")}。</li>
+<li><b>修复后的 reduce-scatter</b> 每次要在 CU 上求和：{steps("f", "RS+GEMM", "RS")}。</li>
+<li><b>修复后的 all-gather</b> 只剩一个很小的握手 kernel，GEMM 只要留一点寄存器它就能插进去：三档都在 {ag_fix}%。同样的通信，旁边换成每个 CU 寄存器全用满的 hipBLASLt GEMM，就只剩 {own("f_hbl", "AG+GEMM", "AG"):.0f}%。</li>
+<li><b>默认 reduce-scatter</b> 的 RCCL kernel 本身要 256 个 workgroup、每个占 84 KB LDS，留 64 个 CU 也不够它用，变化不明显（{rs_def}%）。</li>
+</ul>
+<p><b>结论</b>：通信不只用 SDMA，也要在 CU 上跑 kernel。GEMM 把 CU 的寄存器、LDS 占满时，这些 kernel 只能等 GEMM 的 workgroup 结束才能开始，通信就会变慢；GEMM 给通信留出资源，两者才能真正并行。这一节的数据用 tas-20261201 镜像（RCCL 2.32.6，跑 Triton 需要），前面几节用的是 RCCL 2.32.3。</p>
 
 <h2>说明</h2>
 <ul>

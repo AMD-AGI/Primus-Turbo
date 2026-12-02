@@ -1,0 +1,12 @@
+CHECK PASS default [] rs_mode=rccl ag_inplace=False
+CHECK gemm PASS p192w8
+PROG solo       AG               AG=830.7GB/s 100.0%
+PROG solo       RS               RS=930.1GB/s 100.0%
+PROG solo       H2D              H2D=89.9GB/s 100.0%
+PROG solo       D2H              D2H=83.1GB/s 100.0%
+PROG solo       GEMM             GEMM=1217.9TF 100.0%
+PROG comm+comp  AG+GEMM          AG=752.2GB/s 90.6%  GEMM=1079.4TF 88.6%
+PROG comm+comp  RS+GEMM          RS=539.5GB/s 58.0%  GEMM=1024.0TF 84.1%
+PROG triple     AG+GEMM+D2H      AG=750.0GB/s 90.3%  GEMM=1080.6TF 88.7%  D2H=78.1GB/s 94.0%
+PROG triple     RS+GEMM+D2H      RS=533.4GB/s 57.3%  GEMM=962.9TF 79.1%  D2H=83.0GB/s 99.9%
+PROG triple     RS+GEMM+H2D      RS=527.6GB/s 56.7%  GEMM=1015.6TF 83.4%  H2D=89.5GB/s 99.6%
