@@ -46,6 +46,14 @@ def _launch_grouped_gemm_bf16_nt(
     i32_lda: fx.Int32,
     i32_ldb: fx.Int32,
     i32_ldc: fx.Int32,
+    # Weight segments 1..3 (see `_weight_segments`): first group, and the byte offset added to that
+    # group's slab. Runtime so that a new segment address does not compile a new kernel.
+    seg_first1: fx.Int32,
+    seg_first2: fx.Int32,
+    seg_first3: fx.Int32,
+    seg_delta1: fx.Int64,
+    seg_delta2: fx.Int64,
+    seg_delta3: fx.Int64,
     M_TILES: Constexpr[int],
     N_GROUPS: Constexpr[int],
     N_BLOCKS_N: Constexpr[int],
@@ -56,6 +64,8 @@ def _launch_grouped_gemm_bf16_nt(
     m_warp: Constexpr[int],
     n_warp: Constexpr[int],
     num_buffers: Constexpr[int],
+    # 1 = one weight tensor; the segment arguments above are then never read.
+    n_segs: Constexpr[int],
     is_f16: Constexpr[int] = 0,
     group_m: Constexpr[int] = 16,
     num_xcd: Constexpr[int] = 1,
@@ -510,6 +520,12 @@ def _launch_grouped_gemm_bf16_nt(
         i32_lda: fx.Int32,
         i32_ldb: fx.Int32,
         i32_ldc: fx.Int32,
+        seg_first1: fx.Int32,
+        seg_first2: fx.Int32,
+        seg_first3: fx.Int32,
+        seg_delta1: fx.Int64,
+        seg_delta2: fx.Int64,
+        seg_delta3: fx.Int64,
     ):
         if const_expr(wmma_b2b):
             rocdl.disable_xdl_arb_stall()
@@ -518,6 +534,21 @@ def _launch_grouped_gemm_bf16_nt(
             _claim_simd()
         # See `k_tail` for why the tail is backed off rather than clamped.
         K_TILES = i32_k // tile_k + (1 if const_expr(k_tail) else 0)
+
+        def _b_slab(g):
+            # Byte offset of expert g's weight slab from `arg_b`. int64: g * N * K * 2 overflows
+            # int32 for a large MoE. g is workgroup-uniform, so the segment pick stays scalar.
+            off = fx.Int64(g) * fx.Int64(B_GRP_ELEMS * EB)
+            if const_expr(n_segs > 1):
+                gi = fx.Int32(g)
+                delta = (gi >= seg_first1).select(seg_delta1, fx.Int64(0))
+                if const_expr(n_segs > 2):
+                    delta = (gi >= seg_first2).select(seg_delta2, delta)
+                if const_expr(n_segs > 3):
+                    delta = (gi >= seg_first3).select(seg_delta3, delta)
+                off = off + delta
+            return off
+
         # Sub-steps the tail tile must SKIP: the back-off makes it overlap the last full tile by
         # exactly that much, and re-running them would double-count those K elements.
         KS_SKIP = (tile_k - k_tail) // WMMA_K if const_expr(k_tail) else 0
@@ -791,7 +822,7 @@ def _launch_grouped_gemm_bf16_nt(
             # last token; B onto expert g's weight slab. Both offsets are int64: g_idx * N * K * 2
             # overflows int32 for a large MoE.
             a_row0 = fx.Int64(m_row) * lda_b
-            b_slab = fx.Int64(g_idx) * fx.Int64(B_GRP_ELEMS * EB)
+            b_slab = _b_slab(g_idx)
 
             def _ext(v, p):
                 return (
@@ -888,7 +919,7 @@ def _launch_grouped_gemm_bf16_nt(
                 a_gb = a_ptr + fx.Int64(m_row_) * lda_b + fx.Int64(pp * fx.Int32(A_ROWS)) * lda_b
                 a_ext = m_rows_ - pp * fx.Int32(A_ROWS)
                 a_lds = pp * fx.Int32(A_ROWS * LDS_ROW)
-                b_slab_ = fx.Int64(g_) * fx.Int64(B_GRP_ELEMS * EB)
+                b_slab_ = _b_slab(g_)
                 if const_expr(b_lds_transpose):
                     blk_n_eff_ = (blk_n_ > (i32_n - fx.Int32(tile_n))).select(
                         i32_n - fx.Int32(tile_n), blk_n_
@@ -1032,7 +1063,7 @@ def _launch_grouped_gemm_bf16_nt(
                 n_valid2 = i32_n - blk_n2
                 n_valid_b2 = live2.select(n_valid2, fx.Int32(0)) if const_expr(dead_tile_skip) else n_valid2
                 a_row02 = fx.Int64(m_row2) * lda_b
-                b_slab2 = fx.Int64(g2) * fx.Int64(B_GRP_ELEMS * EB)
+                b_slab2 = _b_slab(g2)
                 pa = _buf_ptr(0)
                 koff = fx.Int64(0) * fx.Int64(KB)
                 for p in range_constexpr(tdm_parts):
@@ -1846,6 +1877,12 @@ def _launch_grouped_gemm_bf16_nt(
         i32_lda,
         i32_ldb,
         i32_ldc,
+        seg_first1,
+        seg_first2,
+        seg_first3,
+        seg_delta1,
+        seg_delta2,
+        seg_delta3,
         value_attrs=({"rocdl.cluster_dims": f"{MC},1,1"} if MC > 1 else None),
     ).launch(
         grid=(GRID, 1, 1),
