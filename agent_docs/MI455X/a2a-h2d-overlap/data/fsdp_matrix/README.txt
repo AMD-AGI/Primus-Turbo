@@ -1,4 +1,4 @@
-FSDP-style interference matrix on 4 x MI455X (ROCm 10.3, RCCL 2.32.3), default process group without device_id:
+FSDP-style interference matrix on 4 x MI455X (ROCm 10.2.0a20261011 runtime, RCCL 2.32.3), default process group without device_id:
 all_gather_into_tensor / reduce_scatter_tensor (64 MiB bf16 shard per rank, 8 back to back) on a side stream,
 pinned H2D / D2H (256 MiB, 8 back to back) on a copy stream, bf16 GEMM 6144^3 (x4) on a compute stream.
 Each scenario enqueues its components in the listed order (e.g. AG+H2D: the all-gathers first) with no shared
@@ -44,4 +44,20 @@ median of 10 iterations, rank 0; % is of the component alone.
                                         RS_MODE=a2a    reduce-scatter as all_to_all_single on that communicator (copy engines)
                                                        plus torch.sum of the world received chunks on the comm stream
                                         DEBUG_CLR_LIMIT_BLIT_WG, NCCL_MAX_NCHANNELS as set
-                    confirm/          the five kept variants, 3 runs alternating, KINDS=solo,comm+comp,triple,comm+copy,copy+comm
+                    confirm/          the five kept variants, 3 runs alternating, KINDS=solo,comm+comp,triple,comm+copy,copy+comm;
+                                      plot_fix.py -> fix_vs_default.png (def vs both, % of the def component alone)
+  hsa_engine/     H2D / D2H moved off HIP onto an SDMA engine picked by hand (bench copy not kept here): COPY_PATH=hsa
+                  issues each copy with hsa_amd_memory_async_copy_on_engine on engine COPY_ENGINE, chained on the
+                  previous copy's signal, outside any HIP stream, and times the 8 copies from their host issue to the
+                  last copy's DMA end (ROCr async-copy profiling; that end timestamp can land a moment after the signal
+                  reaches 0, so it is polled), so time queued behind other work on the engine counts. A CHECK line
+                  verifies one H2D and one D2H through that path. All scenarios, 3 runs alternating (variants.txt):
+                    def      the bench unmodified
+                    both     RS_MODE=a2a COMM_MODE=ce AG_INPLACE=1 (as gemm/confirm), copies via HIP
+                    both_e3  both + copies on SDMA engine 3: copies 100% everywhere, copy-first all-gather / reduce-scatter
+                             no longer wait behind the copies (7% -> 133-147% / 87-94% of the def solo), GEMM unchanged;
+                             a collective takes 1-10% longer next to a copy that now really runs beside it, most with
+                             H2D (AG+H2D 1.32 -> 1.45 ms, RS+H2D 1.82 -> 1.97 ms)
+                    both_e0  both + copies on engine 0 through HSA: the same numbers as both (HIP puts the copies there)
+                    def_e3   def + copies on engine 3
+                  plot_e3.py -> engine3.png (def / both / both_e3, % of the def component alone)
