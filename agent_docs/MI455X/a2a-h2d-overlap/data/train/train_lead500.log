@@ -1,0 +1,22 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1202 02:21:01.491000 277 torch/distributed/run.py:982] 
+W1202 02:21:01.491000 277 torch/distributed/run.py:982] *****************************************
+W1202 02:21:01.491000 277 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1202 02:21:01.491000 277 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+world 4, pg-init unbound, host NUMA local, offload ['core_attn', 'attn_proj', 'expert_fc1']
+point                                  comm  order         a2a    alone        copy    alone  a2a x  a2a +us copy % hidden
+DeepSeek-V3 T=2048 fwd dispatch        group copy       224MiB      228  320MiB D2H     4037  16.44     3526   100%     4%
+DeepSeek-V3 T=2048 fwd dispatch fp8    group copy       112MiB      139  320MiB D2H     4037  26.32     3522   100%    10%
+DeepSeek-V3 T=2048 fwd combine         group copy       224MiB      228  224MiB D2H     2830  11.12     2313   100%     7%
+DeepSeek-V3 T=2048 bwd combine         group copy       224MiB      228  224MiB H2D     2716  10.63     2200   100%     7%
+DeepSeek-V3 T=2048 bwd dispatch        group copy       224MiB      228  320MiB H2D     3873  15.75     3368   100%     2%
+DeepSeek-V3 T=2048 1f1b                group copy       224MiB      228 448MiB H2D+D2H     4145  16.90     3631   100%     6%

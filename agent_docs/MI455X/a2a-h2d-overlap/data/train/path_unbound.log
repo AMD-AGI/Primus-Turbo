@@ -1,0 +1,27 @@
+[0] NCCL INFO ncclDdaFabricCommInit: nRanks 4, scratch 268435456 bytes (vmm, gfx1250 fabric path; derived from RCCL DDA params; RCCL_DDA_FABRIC_BUFFER_SIZE=-1), LL enabled=1 threshold=33554432, LL128 enabled=-1 threshold=33554432, Simple threshold=67108864, FabricGpuBarrier nBlocks=256, peer table on device
+[0] NCCL INFO ncclCommInitRankConfig_impl comm 0x2df78520 rank 0 nranks 4 cudaDev 0 nvmlDev 0 busId 101000 commId 0xdd030826098bfc5e - Init COMPLETE
+== path: comm=world pg_init=unbound a2a=112MiB
+[0] NCCL INFO ncclDdaFabricCommInit: nRanks 4, scratch 268435456 bytes (vmm, gfx1250 fabric path; derived from RCCL DDA params; RCCL_DDA_FABRIC_BUFFER_SIZE=-1), LL enabled=1 threshold=33554432, LL128 enabled=-1 threshold=33554432, Simple threshold=67108864, FabricGpuBarrier nBlocks=256, peer table on device
+[0] NCCL INFO ncclCommInitRankConfig_impl comm 0x30a54ef0 rank 0 nranks 4 cudaDev 0 nvmlDev 0 busId 101000 commId 0xaca2ea2247132f0f - Init COMPLETE
+[0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+== path: comm=world pg_init=unbound a2a=224MiB
+[0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+== path: comm=world pg_init=unbound a2a=448MiB
+[0] NCCL INFO AlltoAll impl selected: algo Direct
+== path: comm=group pg_init=unbound a2a=112MiB
+[0] NCCL INFO ncclDdaFabricCommInit: nRanks 4, scratch 268435456 bytes (vmm, gfx1250 fabric path; derived from RCCL DDA params; RCCL_DDA_FABRIC_BUFFER_SIZE=-1), LL enabled=1 threshold=33554432, LL128 enabled=-1 threshold=33554432, Simple threshold=67108864, FabricGpuBarrier nBlocks=256, peer table on device
+[0] NCCL INFO ncclCommInitRankConfig_impl comm 0x3269a870 rank 0 nranks 4 cudaDev 0 nvmlDev 0 busId 101000 commId 0x9532faa5d02a55e2 - Init COMPLETE
+[0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+== path: comm=group pg_init=unbound a2a=224MiB
+[0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+== path: comm=group pg_init=unbound a2a=448MiB
+[0] NCCL INFO AlltoAll impl selected: algo Direct
+== path: comm=ce pg_init=unbound a2a=112MiB
+[0] NCCL INFO AlltoAll impl selected: algo CE
+[0] NCCL INFO Taking CE collective path for AlltoAll via registered windows
+== path: comm=ce pg_init=unbound a2a=224MiB
+[0] NCCL INFO AlltoAll impl selected: algo CE
+[0] NCCL INFO Taking CE collective path for AlltoAll via registered windows
+== path: comm=ce pg_init=unbound a2a=448MiB
+[0] NCCL INFO AlltoAll impl selected: algo CE
+[0] NCCL INFO Taking CE collective path for AlltoAll via registered windows
