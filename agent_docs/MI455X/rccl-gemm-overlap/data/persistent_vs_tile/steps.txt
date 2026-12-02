@@ -1,0 +1,38 @@
+Persistent vs one-workgroup-per-tile GEMM next to a ce collective (follow-up to report.html section 6)
+
+Question: the report's hipBLASLt 256-workgroup GEMM (one per CU, looping over tiles) runs ~1.6x its solo time
+in ~40% of the iterations next to ce all-gather / all-to-all 256 MB. Does a GEMM whose workgroups run one
+tile each avoid it, i.e. is the cause the collective's one-workgroup handshake kernel holding a CU?
+
+Setup: 4x MI455X, image amdprimus/amdprimus:tas-20261201 (torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6,
+Triton 3.9.0), ce communicator (cta_policy=2, registered windows), N=K=8192 bf16, 256x256 output tiles,
+GEMM issued first then the collective, both released by one event; 200 iterations x 4 ranks per line.
+Triton kernels are Primus-Turbo's _bf16_persistent_gemm_kernel launched by scripts/persistent_vs_tile.py
+with the wrapper's gfx1250 constexprs except grid / num_warps / BLOCK_K / num_stages:
+  p256w8        persistent 256 WGs, num_warps 8 (what gemm_triton_kernel launches)   2 x 248 VGPRs per SIMD
+  p256w4s3      persistent 256 WGs, num_warps 4, 3 stages                             488 VGPRs
+  p256w4k128s1  persistent 256 WGs, num_warps 4, BLOCK_K 128, 1 stage (64 KB LDS)     512 VGPRs
+  p256w4k128s2  persistent 256 WGs, num_warps 4, BLOCK_K 128, 2 stages (272 KB LDS)   512 VGPRs
+  npw4k128s2    as p256w4k128s2, one WG per tile                                      512 VGPRs
+VGPR / LDS / grid from rocprofv3: kernel_resources.txt (hipBLASLt MT256x256x128: 128 threads, 512 VGPRs,
+260 KB LDS; 256 WGs at M=4096/6144, 736 WGs (one per tile) at M=5888).
+
+Result (main.log, hbl.log, persistent_vs_tile.png; ratio = overlapped / solo per rank):
+  persistent, 512 VGPRs (Triton)   37-43% of iterations at 1.79-1.83x   (hipBLASLt: 36-43% at 1.63x)
+  persistent, 488 or 2x248 VGPRs   no slow iterations, max 1.06x
+  one WG per tile, 512 VGPRs       slow level 1.39x (2 tiles per CU, M=4096) / 1.26x (3 per CU, M=6144):
+                                   ~145 us extra in both, vs ~80% of the GEMM time when persistent
+  hipBLASLt one WG per tile        M=5888 (736 WGs, same 512-VGPR kernel): no two levels, uniform +13%
+LDS 64 KB vs 272 KB makes no difference; a2a and ag behave the same. One ag M=4096 npw4k128s2 iteration
+(1 of 800) took 19x; the plot clips at 2.0.
+
+Commands (gpulock'd docker, repo primus_turbo overlaid on the image's build, PYTHONPATH += the repo root,
+cwd = scripts/):
+  ITERS=200 WARMUP=10 COLLS=ag,a2a MS=4096,6144 \
+    KERNELS=hipblaslt,p256w8,p256w4s3,p256w4k128s1,p256w4k128s2,npw4k128s2 OUT=main.json \
+    torchrun --nproc_per_node 4 persistent_vs_tile.py > main.log
+  ITERS=200 WARMUP=10 COLLS=ag,a2a MS=5120,5888 KERNELS=hipblaslt OUT=hbl.json \
+    torchrun --nproc_per_node 4 persistent_vs_tile.py > hbl.log
+  COLLS=ag MS=4096,5888 KERNELS=<same 6> ITERS=2 WARMUP=1 rocprofv3 --kernel-trace --output-format csv -- \
+    torchrun --nproc_per_node 4 persistent_vs_tile.py          -> kernel_resources.txt
+  python3 plot_np.py                                           -> persistent_vs_tile.png

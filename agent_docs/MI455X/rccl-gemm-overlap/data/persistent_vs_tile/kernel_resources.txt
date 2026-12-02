@@ -1,0 +1,15 @@
+# rocprofv3 --kernel-trace, one rank (193_kernel_trace.csv), probe.py COLLS=ag MS=4096,5888 ITERS=2, tas-20261201; med us pools both M
+# calls   med us   WGs thr/WG   LDS B VGPR scratch  kernel
+   2734      4.3     1    512       0    8       0  __amd_rocclr_copyBuffer
+   2062      3.8     1   1024       0    8       0  __amd_rocclr_copyBuffer
+     14     30.0   256    512       0    8       0  __amd_rocclr_copyBuffer
+    126     17.6     1      1       0    8       0  __amd_rocclr_batchMemOp
+     39    143.8   256    512       0    8       0  __amd_rocclr_copyBufferBatch
+     13    220.6   256    128  266240  512       0  Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x256x128_MI16x16x1_SN_LDSB0_AFC1_AG0_AGGSUA0_AGNTA
+     14    429.7   256    256  139264  248       0  _bf16_persistent_gemm_kernel
+     14    392.0   256    128  208896  488       0  _bf16_persistent_gemm_kernel
+     14    626.4   256    128   65536  512       0  _bf16_persistent_gemm_kernel
+     14    452.9   256    128  278528  512      68  _bf16_persistent_gemm_kernel
+      7    371.8   512    128  278528  512      68  _bf16_persistent_gemm_kernel
+     13    322.4   736    128  266240  512       0  Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x256x128_MI16x16x1_SN_LDSB0_AFC1_AG0_AGGSUA0_AGNTA
+      7    543.7   736    128  278528  512      68  _bf16_persistent_gemm_kernel

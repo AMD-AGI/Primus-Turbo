@@ -1,0 +1,91 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+AMD Radeon Graphics x4, 256 CUs, torch 2.14.0+rocm10.3.0a20261124, RCCL 2.32.6
+coll  M      kernel     grid  tiles | GEMM solo us | overlapped: GEMM med  p90   >1.3x solo  (per rank)            | comm solo  comm med
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+ag     4096 hipblaslt     0    512 |        232.9 |      234.2  373.3   40.5% ( 20%  55%  46%  41%) |     171.5     392.6
+[rank2]:W1202 06:14:35.924000 192 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank3]:W1202 06:14:35.925000 193 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank2]:W1202 06:14:35.926000 192 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1202 06:14:35.926000 192 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1202 06:14:35.926000 192 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1202 06:14:35.926000 192 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank2]:W1202 06:14:35.926000 192 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank2]:W1202 06:14:35.926000 192 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1202 06:14:35.926000 193 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1202 06:14:35.926000 193 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1202 06:14:35.926000 193 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1202 06:14:35.926000 193 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank3]:W1202 06:14:35.926000 193 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank3]:W1202 06:14:35.926000 193 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1202 06:14:35.927000 191 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank1]:W1202 06:14:35.929000 191 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1202 06:14:35.929000 191 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1202 06:14:35.929000 191 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1202 06:14:35.929000 191 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank1]:W1202 06:14:35.929000 191 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank1]:W1202 06:14:35.929000 191 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1202 06:14:35.936000 190 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+[rank0]:W1202 06:14:35.937000 190 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1202 06:14:35.937000 190 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1202 06:14:35.937000 190 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1202 06:14:35.937000 190 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+[rank0]:W1202 06:14:35.937000 190 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+[rank0]:W1202 06:14:35.937000 190 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+ag     4096 p256w8      256    512 |        348.8 |      355.0  361.2    0.0% (  0%   0%   0%   0%) |     171.5     390.8
+ag     4096 p256w4s3    256    512 |        325.5 |      325.5  332.8    0.0% (  0%   0%   0%   0%) |     171.5     366.1
+ag     4096 p256w4k128s1   256    512 |        434.9 |      441.7  802.6   40.8% ( 18%  44%  58%  43%) |     171.5     593.0
+ag     4096 p256w4k128s2   256    512 |        375.5 |      376.4  668.3   43.2% ( 27%  44%  62%  40%) |     171.5     530.9
+ag     4096 npw4k128s2   512    512 |        373.9 |      390.3  520.5   47.2% ( 24%  50%  64%  51%) |     171.5     414.0
+ag     6144 hipblaslt     0    768 |        352.8 |      353.1  560.6   42.5% ( 18%  46%  61%  44%) |     171.5     501.0
+ag     6144 p256w8      256    768 |        516.3 |      523.6  531.4    0.0% (  0%   0%   0%   0%) |     171.5     556.2
+ag     6144 p256w4s3    256    768 |        482.0 |      481.8  489.0    0.0% (  0%   0%   0%   0%) |     171.5     519.5
+ag     6144 p256w4k128s1   256    768 |        653.2 |      645.7 1189.3   37.6% ( 22%  44%  36%  48%) |     171.5     802.1
+ag     6144 p256w4k128s2   256    768 |        556.0 |      555.7  998.9   37.4% ( 23%  40%  40%  47%) |     171.5     713.4
+ag     6144 npw4k128s2   768    768 |        553.3 |      572.6  698.0    0.0% (  0%   0%   0%   0%) |     171.5     567.6
+a2a    4096 hipblaslt     0    512 |        234.5 |      233.8  373.5   36.1% ( 22%  40%  38%  44%) |     172.8     396.9
+a2a    4096 p256w8      256    512 |        348.8 |      355.9  361.4    0.0% (  0%   0%   0%   0%) |     172.8     391.1
+a2a    4096 p256w4s3    256    512 |        322.8 |      325.0  330.1    0.0% (  0%   0%   0%   0%) |     172.8     362.4
+a2a    4096 p256w4k128s1   256    512 |        437.9 |      441.1  802.6   37.6% ( 25%  46%  37%  42%) |     172.8     594.5
+a2a    4096 p256w4k128s2   256    512 |        375.5 |      375.8  669.0   41.2% ( 33%  48%  42%  42%) |     172.8     535.3
+a2a    4096 npw4k128s2   512    512 |        374.9 |      382.6  521.0   40.2% ( 24%  48%  44%  45%) |     172.8     415.1
+a2a    6144 hipblaslt     0    768 |        353.0 |      352.8  562.0   37.0% ( 25%  41%  40%  42%) |     172.8     511.9
+a2a    6144 p256w8      256    768 |        516.4 |      524.4  532.5    0.0% (  0%   0%   0%   0%) |     172.8     557.8
+a2a    6144 p256w4s3    256    768 |        478.9 |      481.0  486.7    0.0% (  0%   0%   0%   0%) |     172.8     514.4
+a2a    6144 p256w4k128s1   256    768 |        653.5 |      653.7 1187.9   37.0% ( 21%  44%  42%  41%) |     172.8     803.5
+a2a    6144 p256w4k128s2   256    768 |        556.8 |      556.2  997.3   40.6% ( 24%  47%  50%  42%) |     172.8     710.8
+a2a    6144 npw4k128s2   768    768 |        555.8 |      575.2  699.0    0.0% (  0%   0%   0%   0%) |     172.8     568.5
+WROTE /runs/np_full/main.json
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
