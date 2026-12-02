@@ -12,6 +12,12 @@ body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.7 -apple-system,"
 main{max-width:920px;margin:0 auto;padding:36px 22px 72px}
 h1{font-size:25px;font-weight:600;margin:0 0 6px;line-height:1.3}
 h2{font-size:19px;font-weight:600;margin:36px 0 10px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:16px;font-weight:600;margin:24px 0 8px}
+table{border-collapse:collapse;margin:10px 0;font-size:14px}
+th,td{border-bottom:1px solid var(--line);padding:6px 14px;text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th{font-weight:600}
+td.sub-row{padding-left:30px;color:var(--muted)}
 .sub{color:var(--muted);font-size:13px}
 ul,ol{padding-left:22px;margin:8px 0}
 li{margin:6px 0}
@@ -57,8 +63,23 @@ figure img{width:100%;height:auto;display:block;border:1px solid var(--line);bor
 <li><b>GEMM</b>：所有场景 ≥ 87%，修复前最低 57%。</li>
 <li><b>H2D/D2H</b>：所有场景 100%。</li>
 <li><b>all-gather</b>：比修复前单独跑还快（110–144%）。拷贝先下发时也不再被堵，从 7% 变成 129–144%。</li>
-<li><b>reduce-scatter</b>：和 GEMM 同时跑时从 67% 变成 70–73%；和拷贝同时跑时从 96–99% 降到 88–95%，因为拷贝现在真的和它并行了。</li>
+<li><b>reduce-scatter</b>：和 GEMM 同时跑时从 67% 变成 70–73%；和拷贝同时跑时反而从 96–99% 降到 88–95%，原因见下。</li>
 </ul>
+
+<h3>为什么 reduce-scatter 和 H2D/D2H 同时跑时反而变慢</h3>
+<p>我们把修复后的 reduce-scatter 拆成两半（只做 all-to-all、只做求和），分别和拷贝同时跑。下表是单独一组测试，各 3 次取中位数：</p>
+<table><thead><tr><th>每次 reduce-scatter 调用</th><th>单独跑</th><th>和 H2D 同时跑</th><th>和 D2H 同时跑</th></tr></thead><tbody>
+<tr><td>修复前：RCCL reduce-scatter kernel</td><td>219 µs</td><td>+8 µs（+4%）</td><td>+1 µs（+0%）</td></tr>
+<tr><td>修复后：all-to-all + 本卡求和</td><td>224 µs</td><td>+20 µs（+9%）</td><td>+4 µs（+2%）</td></tr>
+<tr><td class=sub-row>其中 all-to-all（SDMA 跨卡搬运）</td><td>165 µs</td><td>+21 µs（+13%）</td><td>+4 µs（+2%）</td></tr>
+<tr><td class=sub-row>其中本卡求和（CU）</td><td>56 µs</td><td>不变</td><td>不变</td></tr>
+</tbody></table>
+<ol>
+<li><b>修复后的 reduce-scatter 单独跑就比修复前慢一点</b>（224 µs 对 219 µs）。RCCL 的 kernel 一边搬一边加；all-to-all 版要先把 4 块数据都收到本卡，再读一遍做求和，求和每次约 56 µs。</li>
+<li><b>拷贝和 all-to-all 同时用 SDMA 搬数据，跨卡搬运被分走一部分带宽。</b>拷贝放到引擎 3 以后，两者是真正同时进行的。H2D 的影响大：all-to-all 每次多花约 21 µs（+13%），基本就是整个 reduce-scatter 多出来的时间。D2H 的影响小（约 4 µs，+2%）。求和不受拷贝影响。修复前的 RCCL kernel 旁边有 H2D 时也慢 4%，说明 H2D 本来就会拖慢跨卡搬运，只是 SDMA 搬运受的影响更大。</li>
+</ol>
+<p>所以 D2H 场景只降几个点，两项各占一部分；H2D 场景降得多，主要是第 2 项。</p>
+<p><b>这是把拷贝放到单独引擎的代价，但比不放划算。</b>如果拷贝和通信仍用同一个引擎（HIP 默认），reduce-scatter 几乎不变（+1–2%），代价转到拷贝上：拷贝只剩 94–95%；拷贝先下发时，reduce-scatter 还要等整批拷贝做完，8 次调用从约 1.8 ms 变成 26–28 ms。</p>
 
 <h2>5 补充：GEMM 占满 CU 资源的影响</h2>
 <p>为了确认“通信和 GEMM 抢 CU”这个原因，我们把 bench 里的 GEMM 换成 Primus-Turbo 的 Triton 常驻 GEMM，只改它用多少个 CU，空出来的 CU 留给通信的 kernel。这个 GEMM 只有 hipBLASLt 约 55–57% 的速度，只用来验证原因，不建议替换。在 6144³ 下它用 256、224、192 个 CU 速度相同（576 个 tile 都要分 3 轮跑完），所以三档之间只有空闲 CU 数不同。</p>

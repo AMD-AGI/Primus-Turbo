@@ -1,0 +1,15 @@
+CHECK PASS ce ['AG'] rs_mode=a2a_nosum ag_inplace=False
+CHECK hsa copy PASS engine=3
+PROG solo       AG               AG=1217.5GB/s 100.0%
+PROG solo       RS               RS=1225.7GB/s 100.0%
+PROG solo       H2D              H2D=89.8GB/s 100.0%
+PROG solo       D2H              D2H=83.3GB/s 100.0%
+PROG solo       GEMM             GEMM=2155.2TF 100.0%
+PROG comm+copy  AG+H2D           AG=1088.5GB/s 89.4%  H2D=89.8GB/s 100.0%
+PROG comm+copy  AG+D2H           AG=1188.9GB/s 97.7%  D2H=83.2GB/s 99.9%
+PROG comm+copy  RS+H2D           RS=1084.5GB/s 88.5%  H2D=89.8GB/s 100.0%
+PROG comm+copy  RS+D2H           RS=1190.1GB/s 97.1%  D2H=83.2GB/s 99.9%
+PROG copy+comm  H2D+AG           H2D=89.7GB/s 99.9%  AG=1063.2GB/s 87.3%
+PROG copy+comm  D2H+AG           D2H=83.3GB/s 100.0%  AG=1184.4GB/s 97.3%
+PROG copy+comm  H2D+RS           H2D=89.7GB/s 99.9%  RS=1067.4GB/s 87.1%
+PROG copy+comm  D2H+RS           D2H=83.2GB/s 99.9%  RS=1182.1GB/s 96.4%

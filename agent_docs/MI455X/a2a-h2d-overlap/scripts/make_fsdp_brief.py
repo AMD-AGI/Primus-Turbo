@@ -8,7 +8,8 @@
 """make_fsdp_brief.py [DOC_DIR]: write DOC_DIR/fsdp-overlap-fix-MI455X.html, the short version of
 fsdp-overlap-MI455X.html: what the default configuration does (with its chart), why, the fixes, the before / after
 chart, and how the overlap changes when the GEMM leaves CUs free. Sections 1-4 take every number from
-DOC_DIR/data/fsdp_matrix/noinplace (def = before, fix = after, both_e3 = the in-place variant), section 5 from
+DOC_DIR/data/fsdp_matrix/noinplace (def = before, fix = after, both_e3 = the in-place variant), except the
+reduce-scatter-next-to-a-copy breakdown in section 4 (DOC_DIR/data/fsdp_matrix/rs_copy), section 5 from
 DOC_DIR/data/fsdp_matrix/light_gemm (d_* default, n_* fix):
 the runs the charts (scripts/plot_fsdp_brief.py) are drawn from; the charts are embedded, so the page loads nothing."""
 
@@ -60,6 +61,7 @@ LIGHT = {
     v: load(v, DATA.parent / "light_gemm")[0]
     for v in ("d_p256", "d_p224", "d_p192", "n_hbl", "n_p256", "n_p224", "n_p192")
 }
+RS_COPY = {v: load(v, DATA.parent / "rs_copy")[0] for v in ("def", "fix", "fix_hip", "nosum", "sum")}
 
 
 def own(v, combo, name):
@@ -79,6 +81,39 @@ def vals(data, combos, names):
 def span(xs):
     a, b = f"{min(xs):.0f}", f"{max(xs):.0f}"
     return a if a == b else f"{a}–{b}"
+
+
+def rs_us(v, combo="RS"):
+    """One reduce-scatter call of rs_copy variant ``v`` in ``combo``, µs."""
+    return 1000 * RS_COPY[v][combo]["RS"] / META["inner"][0]
+
+
+def rs_slower(v, combo):
+    """How much longer one reduce-scatter call of ``v`` takes in ``combo`` than alone: (µs, %)."""
+    return rs_us(v, combo) - rs_us(v), 100 * (rs_us(v, combo) / rs_us(v) - 1)
+
+
+def rs_copy_table():
+    rows = [
+        ("修复前：RCCL reduce-scatter kernel", "def"),
+        ("修复后：all-to-all + 本卡求和", "fix"),
+        ("其中 all-to-all（SDMA 跨卡搬运）", "nosum"),
+        ("其中本卡求和（CU）", "sum"),
+    ]
+
+    def cell(v, combo):
+        d, p = rs_slower(v, combo)
+        return "不变" if abs(d) < 0.5 else f"{d:+.0f} µs（{p:+.0f}%）"
+
+    body = "\n".join(
+        f"<tr><td{' class=sub-row' if label.startswith('其中') else ''}>{label}</td><td>{rs_us(v):.0f} µs</td>"
+        f"<td>{cell(v, 'RS+H2D')}</td><td>{cell(v, 'RS+D2H')}</td></tr>"
+        for label, v in rows
+    )
+    return (
+        "<table><thead><tr><th>每次 reduce-scatter 调用</th><th>单独跑</th><th>和 H2D 同时跑</th>"
+        f"<th>和 D2H 同时跑</th></tr></thead><tbody>\n{body}\n</tbody></table>"
+    )
 
 
 def page():
@@ -148,8 +183,18 @@ def page():
 <li><b>GEMM</b>：所有场景 ≥ {min(vals(a, SCEN, ("GEMM",))):.0f}%，修复前最低 {min(vals(b, SCEN, ("GEMM",))):.0f}%。</li>
 <li><b>H2D/D2H</b>：所有场景 {span(vals(a, SCEN, ("H2D", "D2H")))}%。</li>
 <li><b>all-gather</b>：比修复前单独跑还快（{span(vals(a, SCEN, ("AG",)))}%）。拷贝先下发时也不再被堵，从 {span(vals(b, COPY_FIRST, ("AG",)))}% 变成 {span(vals(a, COPY_FIRST, ("AG",)))}%。</li>
-<li><b>reduce-scatter</b>：和 GEMM 同时跑时从 {span(vals(b, rs_gemm, ("RS",)))}% 变成 {span(vals(a, rs_gemm, ("RS",)))}%；和拷贝同时跑时从 {span(vals(b, rs_copy, ("RS",)))}% 降到 {span(vals(a, rs_copy, ("RS",)))}%，因为拷贝现在真的和它并行了。</li>
+<li><b>reduce-scatter</b>：和 GEMM 同时跑时从 {span(vals(b, rs_gemm, ("RS",)))}% 变成 {span(vals(a, rs_gemm, ("RS",)))}%；和拷贝同时跑时反而从 {span(vals(b, rs_copy, ("RS",)))}% 降到 {span(vals(a, rs_copy, ("RS",)))}%，原因见下。</li>
 </ul>
+
+<h3>为什么 reduce-scatter 和 H2D/D2H 同时跑时反而变慢</h3>
+<p>我们把修复后的 reduce-scatter 拆成两半（只做 all-to-all、只做求和），分别和拷贝同时跑。下表是单独一组测试，各 {N_RUNS} 次取中位数：</p>
+{rs_copy_table()}
+<ol>
+<li><b>修复后的 reduce-scatter 单独跑就比修复前慢一点</b>（{rs_us("fix"):.0f} µs 对 {rs_us("def"):.0f} µs）。RCCL 的 kernel 一边搬一边加；all-to-all 版要先把 {m["world"]} 块数据都收到本卡，再读一遍做求和，求和每次约 {rs_us("sum"):.0f} µs。</li>
+<li><b>拷贝和 all-to-all 同时用 SDMA 搬数据，跨卡搬运被分走一部分带宽。</b>拷贝放到引擎 3 以后，两者是真正同时进行的。H2D 的影响大：all-to-all 每次多花约 {rs_slower("nosum", "RS+H2D")[0]:.0f} µs（+{rs_slower("nosum", "RS+H2D")[1]:.0f}%），基本就是整个 reduce-scatter 多出来的时间。D2H 的影响小（约 {rs_slower("nosum", "RS+D2H")[0]:.0f} µs，+{rs_slower("nosum", "RS+D2H")[1]:.0f}%）。求和不受拷贝影响。修复前的 RCCL kernel 旁边有 H2D 时也慢 {rs_slower("def", "RS+H2D")[1]:.0f}%，说明 H2D 本来就会拖慢跨卡搬运，只是 SDMA 搬运受的影响更大。</li>
+</ol>
+<p>所以 D2H 场景只降几个点，两项各占一部分；H2D 场景降得多，主要是第 2 项。</p>
+<p><b>这是把拷贝放到单独引擎的代价，但比不放划算。</b>如果拷贝和通信仍用同一个引擎（HIP 默认），reduce-scatter 几乎不变（+{span([rs_slower("fix_hip", f"RS+{c}")[1] for c in ("H2D", "D2H")])}%），代价转到拷贝上：拷贝只剩 {span([100 * RS_COPY["def"][c][c] / RS_COPY["fix_hip"][f"RS+{c}"][c] for c in ("H2D", "D2H")])}%；拷贝先下发时，reduce-scatter 还要等整批拷贝做完，{m["inner"][0]} 次调用从约 {RS_COPY["fix_hip"]["RS"]["RS"]:.1f} ms 变成 {span([RS_COPY["fix_hip"][f"{c}+RS"]["RS"] for c in ("H2D", "D2H")])} ms。</p>
 
 <h2>5 补充：GEMM 占满 CU 资源的影响</h2>
 <p>为了确认“通信和 GEMM 抢 CU”这个原因，我们把 bench 里的 GEMM 换成 Primus-Turbo 的 Triton 常驻 GEMM，只改它用多少个 CU，空出来的 CU 留给通信的 kernel。这个 GEMM 只有 hipBLASLt 约 {tri}% 的速度，只用来验证原因，不建议替换。在 6144³ 下它用 256、224、192 个 CU 速度相同（576 个 tile 都要分 3 轮跑完），所以三档之间只有空闲 CU 数不同。</p>
@@ -186,6 +231,12 @@ body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.7 -apple-system,"
 main{max-width:920px;margin:0 auto;padding:36px 22px 72px}
 h1{font-size:25px;font-weight:600;margin:0 0 6px;line-height:1.3}
 h2{font-size:19px;font-weight:600;margin:36px 0 10px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:16px;font-weight:600;margin:24px 0 8px}
+table{border-collapse:collapse;margin:10px 0;font-size:14px}
+th,td{border-bottom:1px solid var(--line);padding:6px 14px;text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th{font-weight:600}
+td.sub-row{padding-left:30px;color:var(--muted)}
 .sub{color:var(--muted);font-size:13px}
 ul,ol{padding-left:22px;margin:8px 0}
 li{margin:6px 0}

@@ -94,6 +94,15 @@ median of 10 iterations, rank 0; % is of the component alone.
                   change), both_e3 (fix + AG_INPLACE=1, as hsa_engine/). Without in-place the all-gather solo takes
                   1.34 vs 1.31 ms and the GEMM next to it keeps 91-92% vs 95% of the def solo; copies 100% and the
                   reduce-scatter are unchanged. Input of ../../fsdp-overlap-fix-MI455X.html (def = before, fix = after)
+  rs_copy/        why the fixed reduce-scatter keeps less next to a copy than the default one (96-99% -> 88-95% of the
+                  def solo in noinplace/): KINDS=solo,comm+copy,copy+comm, 3 runs alternating, tas-20261126,
+                  SKIP_DESTROY=1 (variants.txt): def, fix (as noinplace/), fix_hip (fix with the copies left on HIP,
+                  i.e. engine 0 with the communication), nosum / sum (fix with RS_MODE=a2a_nosum / sum_only: just the
+                  all-to-all or just the sum). Per reduce-scatter call alone: def 219 us, fix 224 us (all-to-all 165 +
+                  sum 56). Next to H2D the all-to-all takes 21 us (+13%) longer, the whole of fix's +20 us, the sum
+                  nothing; next to D2H +4 us (+2%); def +8 us (+4%) next to H2D. fix_hip: the reduce-scatter +1-2% but
+                  the copies 94-95%, and a copy issued first holds 8 reduce-scatter calls 1.8 -> 26-28 ms. Input of the
+                  section 4 breakdown in ../../fsdp-overlap-fix-MI455X.html; .txt is the PROG / CHECK lines of each run.
   figures/        the fix charts of ../../fsdp-overlap-MI455X.html, from hsa_engine/ (scripts/plot_fsdp_fix.py):
                     fix_gemm.png  the five GEMM-heavy scenarios, def vs both_e3
                     fix_all.png   every overlapped scenario, def / both / both_e3
