@@ -1,0 +1,89 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1202 02:00:52.633000 1359 torch/distributed/run.py:982] 
+W1202 02:00:52.633000 1359 torch/distributed/run.py:982] *****************************************
+W1202 02:00:52.633000 1359 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1202 02:00:52.633000 1359 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+GPU_FORCE_BLIT_COPY_SIZE torch h2d a2a    order=copy,comm copy@all
+  r0: copy alone     370 | together copy off       9 dur     370 host      31 | comm alone    1918 together off      10 dur    2258 host     322
+  r1: copy alone     370 | together copy off       9 dur     370 host      30 | comm alone    1923 together off       8 dur    2263 host     332
+  r2: copy alone     390 | together copy off      11 dur     393 host      35 | comm alone    1917 together off      11 dur    2251 host     365
+  r3: copy alone     341 | together copy off      13 dur     343 host      37 | comm alone    1916 together off      14 dur    2255 host     404
+GPU_FORCE_BLIT_COPY_SIZE torch d2h a2a    order=copy,comm copy@all
+  r0: copy alone     388 | together copy off       8 dur     389 host      30 | comm alone    1914 together off       8 dur    2288 host     322
+  r1: copy alone     388 | together copy off       8 dur     390 host      30 | comm alone    1917 together off       8 dur    2292 host     312
+  r2: copy alone     388 | together copy off      10 dur     389 host      37 | comm alone    1911 together off       9 dur    2283 host     357
+  r3: copy alone     388 | together copy off      12 dur     389 host      36 | comm alone    1912 together off      12 dur    2283 host     386
+info: {'anon_huge_kb': 0, 'pinned': {'torch': True}}
+Fatal Python error: Segmentation fault
+
+Current thread 0x000070b382a23540 (most recent call first):
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/distributed_c10d.py", line 3120 in destroy_process_group
+  File "/runs/a2a_h2d/probe_h2d_slow.py", line 232 in main
+  File "/runs/a2a_h2d/probe_h2d_slow.py", line 236 in <module>
+
+Extension modules: numpy._core._multiarray_umath, numpy.linalg._umath_linalg, torch._C, torch._C._dynamo.autograd_compiler, torch._C._dynamo.eval_frame, torch._C._dynamo.guards, torch._C._dynamo.utils, torch._C._fft, torch._C._linalg, torch._C._nested, torch._C._nn, torch._C._sparse, torch._C._special (total: 13)
+W1202 02:00:56.791000 1359 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 1525 closing signal SIGTERM
+W1202 02:00:56.791000 1359 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 1526 closing signal SIGTERM
+W1202 02:00:56.791000 1359 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 1527 closing signal SIGTERM
+E1202 02:00:57.119000 1359 torch/distributed/elastic/multiprocessing/api.py:1002] failed (exitcode: -11) local_rank: 3 (pid: 1528) of binary: /opt/venv/bin/python3
+Traceback (most recent call last):
+  File "/opt/venv/bin/torchrun", line 10, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 380, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1138, in main
+    run(args)
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1129, in run
+    elastic_launch(
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 197, in __call__
+    return launch_agent(
+           ^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 386, in launch_agent
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+======================================================
+/runs/a2a_h2d/probe_h2d_slow.py FAILED
+------------------------------------------------------
+Failures:
+[1]:
+  time      : 2026-12-02_02:00:57
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 0 (local_rank: 0)
+  exitcode  : -15 (pid: 1525)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 1525
+[2]:
+  time      : 2026-12-02_02:00:57
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 1 (local_rank: 1)
+  exitcode  : -15 (pid: 1526)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 1526
+[3]:
+  time      : 2026-12-02_02:00:57
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 2 (local_rank: 2)
+  exitcode  : -15 (pid: 1527)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 1527
+------------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  time      : 2026-12-02_02:00:56
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 3 (local_rank: 3)
+  exitcode  : -11 (pid: 1528)  (SIGSEGV)
+  error_file: <N/A>
+  traceback : Signal 11 (SIGSEGV) received by PID 1528
+======================================================

@@ -1,0 +1,200 @@
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO [Rank 0] ncclCommInitRankConfig_impl comm 0x3825da70 rank 0 nranks 4 cudaDev 0 nvmlDev 0 busId 101000 commId 0x3eac8c6f717fc2b0 - Init START
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO ncclDdaFabricCommInit: allocating 268435456-byte scratch; payload cap 67108864 includes graph VMM (ddaVmmMaxGraph) even for eager-only comms; AR eager VMM=16777216. Override with RCCL_DDA_FABRIC_BUFFER_SIZE.
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO ncclDdaFabricCommInit: nRanks 4, scratch 268435456 bytes (vmm, gfx1250 fabric path; derived from RCCL DDA params; RCCL_DDA_FABRIC_BUFFER_SIZE=-1), LL enabled=1 threshold=33554432, LL128 enabled=-1 threshold=33554432, Simple threshold=67108864, FabricGpuBarrier nBlocks=256, peer table on device
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO ncclDdaFabricCommInit: CU count=256, local max blocks=256, communicator max blocks=256
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO ncclCommInitRankConfig_impl comm 0x3825da70 rank 0 nranks 4 cudaDev 0 nvmlDev 0 busId 101000 commId 0x3eac8c6f717fc2b0 - Init COMPLETE
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Init timings - ncclCommInitRankConfig_impl: rank 0 nranks 4 total 1.51 (kernels 0.88, alloc 0.21, bootstrap 0.00, allgathers 0.01, topo 0.16, graphs 0.01, connections 0.23, rest 0.00)
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO ncclCommSplit_impl comm 0x3bc1d2d0 rank 0 nranks 4 cudaDev 0 nvmlDev 0 busId 101000 commId 0xe1fffbb950e8073 parent 0x3825da70 childCount 2 color 2003953581 key 0 - Init START
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO ncclCommSplit_impl comm 0x3bc1d2d0 rank 0 nranks 4 cudaDev 0 nvmlDev 0 busId 101000 commId 0xe1fffbb950e8073 parent 0x3825da70 childCount 2 color 2003953581 key 0 - Init COMPLETE
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Init timings - ncclCommSplit_impl: rank 0 nranks 4 total 0.82 (kernels 0.00, alloc 0.00, bootstrap 0.00, allgathers 0.01, topo 0.16, graphs 0.01, connections 0.29, rest 0.34)
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AllGather impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AllGather via DDA scratch, count=6
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount c sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount e sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 12 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 14 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 18 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 1a sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 1e sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 20 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AllGather impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AllGather via DDA scratch, count=6
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 26 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 28 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 2c sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 2e sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 32 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 34 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 38 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 3a sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3825da70 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AlltoAll via DDA scratch, count=67108864
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AllGather impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AllGather via DDA scratch, count=6
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 0 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 3 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 6 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 9 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount c sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount f sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 12 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 15 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AllGather impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AllGather via DDA scratch, count=6
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 18 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 1b sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 1e sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 21 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 24 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 27 sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 2a sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A DDA disqualified: totalBytes=268435456 > entryThreshold=1048576
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO A2A CE-registered disqualified: CTAPolicy=0 hasSysmem=0 ceAvailable=0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll impl selected: algo Direct
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AlltoAll: opCount 2d sendbuff 0x6dfc3b800000 recvbuff 0x6dfc28e00000 acc (nil) count 67108864 datatype 1 op 0 root 0 comm 0x3bc1d2d0 [nranks=4] stream 0x3d7a5560 task 0 globalrank 0
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AllGather impl selected: algo CE-Scratch
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO Taking CE collective path for AllGather via DDA scratch, count=6
+ctheliosr-rck-g02-e15-01:190:190 [0] NCCL INFO AR CE-registered disqualified: ceAvailable=0(graphAllowed=1 bufOk=0 opOk=1 countDiv=0 archEnabled=1) ceRegInWindow=1 hasSysmem=0 CTAPolicy=0 force=1

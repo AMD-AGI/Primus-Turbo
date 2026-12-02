@@ -1,0 +1,27 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1202 02:02:58.972000 24 torch/distributed/run.py:982] 
+W1202 02:02:58.972000 24 torch/distributed/run.py:982] *****************************************
+W1202 02:02:58.972000 24 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1202 02:02:58.972000 24 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+all-to-all 8 x 256 MB alone: 1947 us
+h2d 32 MB on SDMA engine  0: alone    399 us ( 84.1 GB/s), with all-to-all   2194 us ( 18% rate, queued  1815 us) | all-to-all   1963 us (1.01x) | free engines while it runs 0xfff8
+h2d 32 MB on SDMA engine  1: alone    399 us ( 84.2 GB/s), with all-to-all   2170 us ( 18% rate, queued  1790 us) | all-to-all   1961 us (1.01x) | free engines while it runs 0xfff8
+h2d 32 MB on SDMA engine  2: alone    387 us ( 86.7 GB/s), with all-to-all   2186 us ( 18% rate, queued  1808 us) | all-to-all   1962 us (1.01x) | free engines while it runs 0xfff8
+h2d 32 MB on SDMA engine  3: alone    398 us ( 84.3 GB/s), with all-to-all    399 us (100% rate, queued     8 us) | all-to-all   1993 us (1.02x) | free engines while it runs 0xfff8
+h2d 32 MB on SDMA engine  8: alone    397 us ( 84.4 GB/s), with all-to-all    400 us ( 99% rate, queued     9 us) | all-to-all   1985 us (1.02x) | free engines while it runs 0xfff8
+h2d 32 MB on SDMA engine 15: alone    398 us ( 84.3 GB/s), with all-to-all    403 us ( 99% rate, queued    12 us) | all-to-all   1983 us (1.02x) | free engines while it runs 0xfff8
+d2h 32 MB on SDMA engine  0: alone    417 us ( 80.4 GB/s), with all-to-all   2194 us ( 19% rate, queued  1786 us) | all-to-all   1947 us (1.00x) | free engines while it runs 0xfff8
+d2h 32 MB on SDMA engine  1: alone    412 us ( 81.4 GB/s), with all-to-all   2200 us ( 19% rate, queued  1794 us) | all-to-all   1949 us (1.00x) | free engines while it runs 0xfff8
+d2h 32 MB on SDMA engine  2: alone    410 us ( 81.8 GB/s), with all-to-all   2178 us ( 19% rate, queued  1771 us) | all-to-all   1942 us (1.00x) | free engines while it runs 0xfff8
+d2h 32 MB on SDMA engine  3: alone    414 us ( 81.1 GB/s), with all-to-all    417 us ( 99% rate, queued     8 us) | all-to-all   1930 us (0.99x) | free engines while it runs 0xfff8
+d2h 32 MB on SDMA engine  8: alone    414 us ( 81.1 GB/s), with all-to-all    418 us ( 99% rate, queued     8 us) | all-to-all   1929 us (0.99x) | free engines while it runs 0xfff8
+d2h 32 MB on SDMA engine 15: alone    413 us ( 81.3 GB/s), with all-to-all    418 us ( 99% rate, queued     8 us) | all-to-all   1927 us (0.99x) | free engines while it runs 0xfff8

@@ -1,0 +1,40 @@
+:4:rocdevice.cpp            :4290: 54945535656 us: [pid:190 tid: 0x3b3c8] Engine query for VirtualGPU 0x1da59fd0: status=0, free_mask=0xffff, preferred_mask=0xffff, valid_mask=0xffff, engine_type=2
+:3:rocdevice.cpp            :4377: 54945535659 us: [pid:190 tid: 0x3b3c8] Assigned SDMA engine to VirtualGPU 0x1da59fd0: mask=0x1, engine_type=2, valid_mask=0xffff, preferred_mask=0xffff, allocated_mask=0x0, is_inter_gpu=0
+:3:rocblit.cpp              :559 : 54945535660 us: [pid:190 tid: 0x3b3c8] Allocated new SDMA engine for VirtualGPU 0x1da59fd0: mask=0x1, engine_type=2
+:4:rocdevice.cpp            :4390: 54945539711 us: [pid:190 tid: 0x3b3c8] Released SDMA engine for VirtualGPU 0x1da59fd0: mask=0x1
+:4:rocdevice.cpp            :4290: 54946671600 us: [pid:190 tid: 0x3b3c8] Engine query for VirtualGPU 0x1e6688b0: status=0, free_mask=0xffff, preferred_mask=0xffff, valid_mask=0xffff, engine_type=2
+:3:rocdevice.cpp            :4377: 54946671601 us: [pid:190 tid: 0x3b3c8] Assigned SDMA engine to VirtualGPU 0x1e6688b0: mask=0x1, engine_type=2, valid_mask=0xffff, preferred_mask=0xffff, allocated_mask=0x0, is_inter_gpu=0
+:3:rocblit.cpp              :559 : 54946671603 us: [pid:190 tid: 0x3b3c8] Allocated new SDMA engine for VirtualGPU 0x1e6688b0: mask=0x1, engine_type=2
+:4:rocdevice.cpp            :4390: 54946671640 us: [pid:190 tid: 0x3b3c8] Released SDMA engine for VirtualGPU 0x1e6688b0: mask=0x1
+:4:rocdevice.cpp            :4290: 54946945751 us: [pid:190 tid: 0x3b3c8] Engine query for VirtualGPU 0x218c26b0: status=0, free_mask=0xffff, preferred_mask=0xffff, valid_mask=0xffff, engine_type=2
+:3:rocdevice.cpp            :4377: 54946945753 us: [pid:190 tid: 0x3b3c8] Assigned SDMA engine to VirtualGPU 0x218c26b0: mask=0x1, engine_type=2, valid_mask=0xffff, preferred_mask=0xffff, allocated_mask=0x0, is_inter_gpu=0
+:3:rocblit.cpp              :559 : 54946945754 us: [pid:190 tid: 0x3b3c8] Allocated new SDMA engine for VirtualGPU 0x218c26b0: mask=0x1, engine_type=2
+:4:rocblit.cpp              :579 : 54946945756 us: [pid:190 tid: 0x3b3c8] HSA Copy copy_engine=0x1, dst=0x700815400000, src=0x70080f000000, size=33554432, forceSDMA=0, engineOp=H2D, wait_event=0x0, completion_signal=0x73cc25b67b80
+:4:rocdevice.cpp            :4390: 54946946162 us: [pid:190 tid: 0x3b3c8] Released SDMA engine for VirtualGPU 0x218c26b0: mask=0x1
+:4:rocdevice.cpp            :4290: 54946946980 us: [pid:190 tid: 0x3b3c8] Engine query for VirtualGPU 0x218c26b0: status=0, free_mask=0xffff, preferred_mask=0xffff, valid_mask=0xffff, engine_type=2
+:3:rocdevice.cpp            :4377: 54946946982 us: [pid:190 tid: 0x3b3c8] Assigned SDMA engine to VirtualGPU 0x218c26b0: mask=0x1, engine_type=2, valid_mask=0xffff, preferred_mask=0xffff, allocated_mask=0x0, is_inter_gpu=0
+:3:rocblit.cpp              :559 : 54946946983 us: [pid:190 tid: 0x3b3c8] Allocated new SDMA engine for VirtualGPU 0x218c26b0: mask=0x1, engine_type=2
+:4:rocblit.cpp              :579 : 54946946984 us: [pid:190 tid: 0x3b3c8] HSA Copy copy_engine=0x1, dst=0x700815400000, src=0x70080f000000, size=33554432, forceSDMA=0, engineOp=H2D, wait_event=0x73cc25b67980, completion_signal=0x73cc25b67900
+:4:rocdevice.cpp            :4390: 54946947564 us: [pid:190 tid: 0x3b3c8] Released SDMA engine for VirtualGPU 0x218c26b0: mask=0x1
+:4:rocblit.cpp              :1002: 54946950770 us: [pid:190 tid: 0x3b3c8] HSA BatchCopy Multi [1/3] engineOp=D2D/P2P, src=0x70082b800000, dst=0x71c9c1400000, size=67108864, wait_event=0x73cc25b64f00, completion_signal=0x73cc25b64e80
+:4:rocblit.cpp              :1002: 54946950772 us: [pid:190 tid: 0x3b3c8] HSA BatchCopy Multi [2/3] engineOp=D2D/P2P, src=0x70082f800000, dst=0x71c9b1200000, size=67108864, wait_event=0x73cc25b64f00, completion_signal=0x73cc25b64e80
+:4:rocblit.cpp              :1002: 54946950773 us: [pid:190 tid: 0x3b3c8] HSA BatchCopy Multi [3/3] engineOp=D2D/P2P, src=0x700833800000, dst=0x71c9a1000000, size=67108864, wait_event=0x73cc25b64f00, completion_signal=0x73cc25b64e80
+:4:rocblit.cpp              :1002: 54946959608 us: [pid:190 tid: 0x3b3c8] HSA BatchCopy Multi [1/3] engineOp=D2D/P2P, src=0x70082b800000, dst=0x71c9c1400000, size=67108864, wait_event=0x73cc25b64a80, completion_signal=0x73cc25b64a00
+:4:rocblit.cpp              :1002: 54946959609 us: [pid:190 tid: 0x3b3c8] HSA BatchCopy Multi [2/3] engineOp=D2D/P2P, src=0x70082f800000, dst=0x71c9b1200000, size=67108864, wait_event=0x73cc25b64a80, completion_signal=0x73cc25b64a00
+:4:rocblit.cpp              :1002: 54946959610 us: [pid:190 tid: 0x3b3c8] HSA BatchCopy Multi [3/3] engineOp=D2D/P2P, src=0x700833800000, dst=0x71c9a1000000, size=67108864, wait_event=0x73cc25b64a80, completion_signal=0x73cc25b64a00
+:4:rocblit.cpp              :1002: 54946961382 us: [pid:190 tid: 0x3b3c8] HSA BatchCopy Multi [1/3] engineOp=D2D/P2P, src=0x70082b800000, dst=0x71c9c1400000, size=67108864, wait_event=0x73cc25b64600, completion_signal=0x73cc25b64580
+:4:rocblit.cpp              :1002: 54946961384 us: [pid:190 tid: 0x3b3c8] HSA BatchCopy Multi [2/3] engineOp=D2D/P2P, src=0x70082f800000, dst=0x71c9b1200000, size=67108864, wait_event=0x73cc25b64600, completion_signal=0x73cc25b64580
+:4:rocblit.cpp              :1002: 54946961384 us: [pid:190 tid: 0x3b3c8] HSA BatchCopy Multi [3/3] engineOp=D2D/P2P, src=0x700833800000, dst=0x71c9a1000000, size=67108864, wait_event=0x73cc25b64600, completion_signal=0x73cc25b64580
+:4:rocdevice.cpp            :4290: 54946961605 us: [pid:190 tid: 0x3b3c8] Engine query for VirtualGPU 0x218c26b0: status=0, free_mask=0xfff8, preferred_mask=0xffff, valid_mask=0xffff, engine_type=2
+:3:rocdevice.cpp            :4377: 54946961607 us: [pid:190 tid: 0x3b3c8] Assigned SDMA engine to VirtualGPU 0x218c26b0: mask=0x1, engine_type=2, valid_mask=0xffff, preferred_mask=0xffff, allocated_mask=0x0, is_inter_gpu=0
+:3:rocblit.cpp              :559 : 54946961608 us: [pid:190 tid: 0x3b3c8] Allocated new SDMA engine for VirtualGPU 0x218c26b0: mask=0x1, engine_type=2
+:4:rocblit.cpp              :579 : 54946961613 us: [pid:190 tid: 0x3b3c8] HSA Copy copy_engine=0x1, dst=0x700815400000, src=0x70080f000000, size=33554432, forceSDMA=0, engineOp=H2D, wait_event=0x0, completion_signal=0x73cc25b67700
+:4:rocdevice.cpp            :4390: 54946962083 us: [pid:190 tid: 0x3b3c8] Released SDMA engine for VirtualGPU 0x218c26b0: mask=0x1
+:4:rocblit.cpp              :1002: 54946962494 us: [pid:190 tid: 0x3b3c8] HSA BatchCopy Multi [1/3] engineOp=D2D/P2P, src=0x70082b800000, dst=0x71c9c1400000, size=67108864, wait_event=0x73cc25b64180, completion_signal=0x73cc25b64100
+:4:rocblit.cpp              :1002: 54946962495 us: [pid:190 tid: 0x3b3c8] HSA BatchCopy Multi [2/3] engineOp=D2D/P2P, src=0x70082f800000, dst=0x71c9b1200000, size=67108864, wait_event=0x73cc25b64180, completion_signal=0x73cc25b64100
+:4:rocblit.cpp              :1002: 54946962496 us: [pid:190 tid: 0x3b3c8] HSA BatchCopy Multi [3/3] engineOp=D2D/P2P, src=0x700833800000, dst=0x71c9a1000000, size=67108864, wait_event=0x73cc25b64180, completion_signal=0x73cc25b64100
+:4:rocdevice.cpp            :4290: 54946962715 us: [pid:190 tid: 0x3b3c8] Engine query for VirtualGPU 0x218c26b0: status=0, free_mask=0xfff8, preferred_mask=0xffff, valid_mask=0xffff, engine_type=2
+:3:rocdevice.cpp            :4377: 54946962717 us: [pid:190 tid: 0x3b3c8] Assigned SDMA engine to VirtualGPU 0x218c26b0: mask=0x1, engine_type=2, valid_mask=0xffff, preferred_mask=0xffff, allocated_mask=0x0, is_inter_gpu=0
+:3:rocblit.cpp              :559 : 54946962718 us: [pid:190 tid: 0x3b3c8] Allocated new SDMA engine for VirtualGPU 0x218c26b0: mask=0x1, engine_type=2
+:4:rocblit.cpp              :579 : 54946962719 us: [pid:190 tid: 0x3b3c8] HSA Copy copy_engine=0x1, dst=0x700815400000, src=0x70080f000000, size=33554432, forceSDMA=0, engineOp=H2D, wait_event=0x0, completion_signal=0x73cc25b67500
+:4:rocdevice.cpp            :4390: 54946963204 us: [pid:190 tid: 0x3b3c8] Released SDMA engine for VirtualGPU 0x218c26b0: mask=0x1

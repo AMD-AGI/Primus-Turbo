@@ -1,0 +1,25 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1202 01:54:49.390000 271 torch/distributed/run.py:982] 
+W1202 01:54:49.390000 271 torch/distributed/run.py:982] *****************************************
+W1202 01:54:49.390000 271 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1202 01:54:49.390000 271 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+o2       torch h2d a2a    order=comm,copy copy@0
+  r0: copy alone     339 | together copy off      72 dur    2112 host      28 | comm alone    1935 together off       6 dur    1947 host     347
+  r1: copy alone - | together copy off - dur - host - | comm alone    1940 together off       8 dur    1945 host     392
+  r2: copy alone - | together copy off - dur - host - | comm alone    1941 together off       8 dur    1945 host     324
+  r3: copy alone - | together copy off - dur - host - | comm alone    1941 together off       7 dur    1953 host     336
+o2       torch h2d others order=comm,copy copy@0
+  r0: copy alone     339 | together copy off       5 dur     339 host      27 | comm alone - together off - dur - host -
+  r1: copy alone - | together copy off - dur - host - | comm alone    1325 together off       6 dur    1327 host     263
+  r2: copy alone - | together copy off - dur - host - | comm alone    1321 together off       6 dur    1323 host     206
+  r3: copy alone - | together copy off - dur - host - | comm alone    1324 together off       7 dur    1327 host     219
+info: {'anon_huge_kb': 0, 'pinned': {'torch': True}}
