@@ -1,0 +1,151 @@
+{
+ "meta": {
+  "world": 4,
+  "shard_mb": 64,
+  "copy_mb": 64,
+  "gemm_n": 6144,
+  "inner": [
+   8,
+   1,
+   4
+  ],
+  "iters": 10,
+  "torch": "2.14.0+rocm10.3.0a20261124",
+  "comm_stream": "side",
+  "nc_env": "default"
+ },
+ "results": [
+  {
+   "kind": "solo",
+   "combo": "AG",
+   "components": {
+    "AG": {
+     "ms": 1.956,
+     "rate": 823.3,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "RS",
+   "components": {
+    "RS": {
+     "ms": 1.727,
+     "rate": 932.8,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "H2D",
+   "components": {
+    "H2D": {
+     "ms": 0.762,
+     "rate": 88.0,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "D2H",
+   "components": {
+    "D2H": {
+     "ms": 0.816,
+     "rate": 82.2,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "GEMM",
+   "components": {
+    "GEMM": {
+     "ms": 0.861,
+     "rate": 2156.1,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "AG+H2D",
+   "components": {
+    "AG": {
+     "ms": 1.974,
+     "rate": 815.8,
+     "unit": "GB/s",
+     "pct_of_solo": 99.1
+    },
+    "H2D": {
+     "ms": 2.276,
+     "rate": 29.5,
+     "unit": "GB/s",
+     "pct_of_solo": 33.5
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "AG+D2H",
+   "components": {
+    "AG": {
+     "ms": 1.96,
+     "rate": 821.8,
+     "unit": "GB/s",
+     "pct_of_solo": 99.8
+    },
+    "D2H": {
+     "ms": 2.326,
+     "rate": 28.8,
+     "unit": "GB/s",
+     "pct_of_solo": 35.0
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "RS+H2D",
+   "components": {
+    "RS": {
+     "ms": 1.755,
+     "rate": 917.6,
+     "unit": "GB/s",
+     "pct_of_solo": 98.4
+    },
+    "H2D": {
+     "ms": 0.772,
+     "rate": 86.9,
+     "unit": "GB/s",
+     "pct_of_solo": 98.8
+    }
+   }
+  },
+  {
+   "kind": "comm+copy",
+   "combo": "RS+D2H",
+   "components": {
+    "RS": {
+     "ms": 1.737,
+     "rate": 927.3,
+     "unit": "GB/s",
+     "pct_of_solo": 99.4
+    },
+    "D2H": {
+     "ms": 0.838,
+     "rate": 80.0,
+     "unit": "GB/s",
+     "pct_of_solo": 97.3
+    }
+   }
+  }
+ ]
+}

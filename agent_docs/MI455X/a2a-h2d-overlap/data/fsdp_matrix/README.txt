@@ -9,3 +9,5 @@ median of 10 iterations, rank 0; % is of the component alone.
   cf.txt          solo + comm-first + copy-first (H2D+AG etc.: copies enqueued first)
   cf_nodda.txt    the same with RCCL_DDA_ENABLE=0
   algos.txt       NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL: AllGather impl selected (ReduceScatter prints none: kernel path)
+  copy_sweep_cMxN[_nodda].txt   solo + comm+copy with COPY_MB=M, INNER_COPY=N (default 256 x 8), all else default;
+                                _nodda adds RCCL_DDA_ENABLE=0
