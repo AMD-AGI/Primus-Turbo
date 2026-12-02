@@ -1,0 +1,69 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1202 01:44:32.926000 24 torch/distributed/run.py:982] 
+W1202 01:44:32.926000 24 torch/distributed/run.py:982] *****************************************
+W1202 01:44:32.926000 24 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1202 01:44:32.926000 24 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+ranks: [{'rank': 0, 'pci_bus': '0001:01:00.0', 'gpu_node': 1, 'bound': 1}, {'rank': 1, 'pci_bus': '0002:01:00.0', 'gpu_node': 1, 'bound': 1}, {'rank': 2, 'pci_bus': '0003:01:00.0', 'gpu_node': 0, 'bound': 0}, {'rank': 3, 'pci_bus': '0004:01:00.0', 'gpu_node': 0, 'bound': 0}]
+default a2a   32MB     72.6us | h2d    16MB    201.9us ( 83.1 GB/s) | together    243.5us: a2a x1.13 copy x1.21 ( 68.9 GB/s) speedup 1.13 / ideal 1.36
+default a2a   32MB     72.6us | h2d    64MB    793.2us ( 84.6 GB/s) | together    824.4us: a2a x1.13 copy x1.04 ( 81.4 GB/s) speedup 1.05 / ideal 1.09
+default a2a   32MB     72.6us | h2d   256MB   3091.4us ( 86.8 GB/s) | together   3121.0us: a2a x1.14 copy x1.01 ( 86.0 GB/s) speedup 1.01 / ideal 1.02
+default a2a   32MB     72.6us | d2h    16MB    208.5us ( 80.5 GB/s) | together    251.1us: a2a x0.98 copy x1.20 ( 66.8 GB/s) speedup 1.12 / ideal 1.35
+default a2a   32MB     72.6us | d2h    64MB    811.6us ( 82.7 GB/s) | together    857.7us: a2a x1.00 copy x1.06 ( 78.2 GB/s) speedup 1.03 / ideal 1.09
+default a2a   32MB     72.6us | d2h   256MB   3227.7us ( 83.2 GB/s) | together   3272.2us: a2a x1.00 copy x1.01 ( 82.0 GB/s) speedup 1.01 / ideal 1.02
+default a2a   32MB     72.6us | both   16MB    304.0us (110.4 GB/s) | together    343.9us: a2a x1.07 copy x1.13 ( 97.6 GB/s) speedup 1.10 / ideal 1.24
+default a2a   32MB     72.6us | both   64MB   1189.9us (112.8 GB/s) | together   1225.5us: a2a x1.05 copy x1.03 (109.5 GB/s) speedup 1.03 / ideal 1.06
+default a2a   32MB     72.6us | both  256MB   4715.0us (113.9 GB/s) | together   4766.5us: a2a x1.08 copy x1.01 (112.6 GB/s) speedup 1.00 / ideal 1.02
+default a2a  128MB    146.7us | h2d    16MB    201.9us ( 83.1 GB/s) | together    290.4us: a2a x1.07 copy x1.44 ( 57.8 GB/s) speedup 1.20 / ideal 1.73
+default a2a  128MB    146.7us | h2d    64MB    793.2us ( 84.6 GB/s) | together    872.5us: a2a x1.07 copy x1.10 ( 76.9 GB/s) speedup 1.08 / ideal 1.18
+default a2a  128MB    146.7us | h2d   256MB   3091.4us ( 86.8 GB/s) | together   3140.0us: a2a x1.07 copy x1.02 ( 85.5 GB/s) speedup 1.03 / ideal 1.05
+default a2a  128MB    146.7us | d2h    16MB    208.5us ( 80.5 GB/s) | together    298.7us: a2a x1.00 copy x1.43 ( 56.2 GB/s) speedup 1.19 / ideal 1.70
+default a2a  128MB    146.7us | d2h    64MB    811.6us ( 82.7 GB/s) | together    903.2us: a2a x1.01 copy x1.11 ( 74.3 GB/s) speedup 1.06 / ideal 1.18
+default a2a  128MB    146.7us | d2h   256MB   3227.7us ( 83.2 GB/s) | together   3319.1us: a2a x1.02 copy x1.03 ( 80.9 GB/s) speedup 1.02 / ideal 1.05
+default a2a  128MB    146.7us | both   16MB    304.0us (110.4 GB/s) | together    390.0us: a2a x1.04 copy x1.28 ( 86.0 GB/s) speedup 1.16 / ideal 1.48
+default a2a  128MB    146.7us | both   64MB   1189.9us (112.8 GB/s) | together   1273.1us: a2a x1.04 copy x1.07 (105.4 GB/s) speedup 1.05 / ideal 1.12
+default a2a  128MB    146.7us | both  256MB   4715.0us (113.9 GB/s) | together   4803.3us: a2a x1.04 copy x1.02 (111.8 GB/s) speedup 1.01 / ideal 1.03
+default a2a  256MB    245.2us | h2d    16MB    201.9us ( 83.1 GB/s) | together    354.4us: a2a x1.05 copy x1.76 ( 47.3 GB/s) speedup 1.26 / ideal 1.82
+default a2a  256MB    245.2us | h2d    64MB    793.2us ( 84.6 GB/s) | together    937.8us: a2a x1.05 copy x1.18 ( 71.6 GB/s) speedup 1.11 / ideal 1.31
+default a2a  256MB    245.2us | h2d   256MB   3091.4us ( 86.8 GB/s) | together   3167.4us: a2a x1.04 copy x1.02 ( 84.7 GB/s) speedup 1.05 / ideal 1.08
+default a2a  256MB    245.2us | d2h    16MB    208.5us ( 80.5 GB/s) | together    362.5us: a2a x1.00 copy x1.74 ( 46.3 GB/s) speedup 1.25 / ideal 1.85
+default a2a  256MB    245.2us | d2h    64MB    811.6us ( 82.7 GB/s) | together    967.1us: a2a x1.01 copy x1.19 ( 69.4 GB/s) speedup 1.09 / ideal 1.30
+default a2a  256MB    245.2us | d2h   256MB   3227.7us ( 83.2 GB/s) | together   3383.8us: a2a x1.01 copy x1.05 ( 79.3 GB/s) speedup 1.03 / ideal 1.08
+default a2a  256MB    245.2us | both   16MB    304.0us (110.4 GB/s) | together    453.4us: a2a x1.03 copy x1.49 ( 74.0 GB/s) speedup 1.21 / ideal 1.81
+default a2a  256MB    245.2us | both   64MB   1189.9us (112.8 GB/s) | together   1336.7us: a2a x1.03 copy x1.12 (100.4 GB/s) speedup 1.07 / ideal 1.21
+default a2a  256MB    245.2us | both  256MB   4715.0us (113.9 GB/s) | together   4864.4us: a2a x1.03 copy x1.03 (110.4 GB/s) speedup 1.02 / ideal 1.05
+ce      a2a   32MB     59.0us | h2d    16MB    201.9us ( 83.1 GB/s) | together    242.8us: a2a x1.19 copy x1.20 ( 69.1 GB/s) speedup 1.07 / ideal 1.29
+ce      a2a   32MB     59.0us | h2d    64MB    793.2us ( 84.6 GB/s) | together    826.3us: a2a x1.16 copy x1.04 ( 81.2 GB/s) speedup 1.03 / ideal 1.07
+ce      a2a   32MB     59.0us | h2d   256MB   3091.4us ( 86.8 GB/s) | together   3058.9us: a2a x1.17 copy x0.99 ( 87.8 GB/s) speedup 1.03 / ideal 1.02
+ce      a2a   32MB     59.0us | d2h    16MB    208.5us ( 80.5 GB/s) | together    251.6us: a2a x1.03 copy x1.21 ( 66.7 GB/s) speedup 1.06 / ideal 1.28
+ce      a2a   32MB     59.0us | d2h    64MB    811.6us ( 82.7 GB/s) | together    857.4us: a2a x1.04 copy x1.06 ( 78.3 GB/s) speedup 1.02 / ideal 1.07
+ce      a2a   32MB     59.0us | d2h   256MB   3227.7us ( 83.2 GB/s) | together   3271.3us: a2a x1.05 copy x1.01 ( 82.1 GB/s) speedup 1.00 / ideal 1.02
+ce      a2a   32MB     59.0us | both   16MB    304.0us (110.4 GB/s) | together    342.2us: a2a x1.07 copy x1.13 ( 98.1 GB/s) speedup 1.06 / ideal 1.19
+ce      a2a   32MB     59.0us | both   64MB   1189.9us (112.8 GB/s) | together   1223.8us: a2a x1.10 copy x1.03 (109.7 GB/s) speedup 1.02 / ideal 1.05
+ce      a2a   32MB     59.0us | both  256MB   4715.0us (113.9 GB/s) | together   4757.8us: a2a x1.13 copy x1.01 (112.8 GB/s) speedup 1.00 / ideal 1.01
+ce      a2a  128MB    107.6us | h2d    16MB    201.9us ( 83.1 GB/s) | together    289.5us: a2a x1.10 copy x1.43 ( 58.0 GB/s) speedup 1.07 / ideal 1.53
+ce      a2a  128MB    107.6us | h2d    64MB    793.2us ( 84.6 GB/s) | together    873.4us: a2a x1.09 copy x1.10 ( 76.8 GB/s) speedup 1.03 / ideal 1.14
+ce      a2a  128MB    107.6us | h2d   256MB   3091.4us ( 86.8 GB/s) | together   3108.8us: a2a x1.08 copy x1.01 ( 86.3 GB/s) speedup 1.03 / ideal 1.03
+ce      a2a  128MB    107.6us | d2h    16MB    208.5us ( 80.5 GB/s) | together    297.9us: a2a x1.00 copy x1.43 ( 56.3 GB/s) speedup 1.06 / ideal 1.52
+ce      a2a  128MB    107.6us | d2h    64MB    811.6us ( 82.7 GB/s) | together    902.8us: a2a x1.00 copy x1.11 ( 74.3 GB/s) speedup 1.02 / ideal 1.13
+ce      a2a  128MB    107.6us | d2h   256MB   3227.7us ( 83.2 GB/s) | together   3319.2us: a2a x1.00 copy x1.03 ( 80.9 GB/s) speedup 1.00 / ideal 1.03
+ce      a2a  128MB    107.6us | both   16MB    304.0us (110.4 GB/s) | together    388.2us: a2a x1.03 copy x1.28 ( 86.5 GB/s) speedup 1.06 / ideal 1.35
+ce      a2a  128MB    107.6us | both   64MB   1189.9us (112.8 GB/s) | together   1271.8us: a2a x1.05 copy x1.07 (105.6 GB/s) speedup 1.02 / ideal 1.09
+ce      a2a  128MB    107.6us | both  256MB   4715.0us (113.9 GB/s) | together   4808.7us: a2a x1.06 copy x1.02 (111.6 GB/s) speedup 1.00 / ideal 1.02
+ce      a2a  256MB    169.8us | h2d    16MB    201.9us ( 83.1 GB/s) | together    353.7us: a2a x1.06 copy x1.75 ( 47.4 GB/s) speedup 1.05 / ideal 1.84
+ce      a2a  256MB    169.8us | h2d    64MB    793.2us ( 84.6 GB/s) | together    927.8us: a2a x1.06 copy x1.17 ( 72.3 GB/s) speedup 1.04 / ideal 1.21
+ce      a2a  256MB    169.8us | h2d   256MB   3091.4us ( 86.8 GB/s) | together   3215.1us: a2a x1.06 copy x1.04 ( 83.5 GB/s) speedup 1.01 / ideal 1.05
+ce      a2a  256MB    169.8us | d2h    16MB    208.5us ( 80.5 GB/s) | together    362.4us: a2a x1.00 copy x1.74 ( 46.3 GB/s) speedup 1.04 / ideal 1.81
+ce      a2a  256MB    169.8us | d2h    64MB    811.6us ( 82.7 GB/s) | together    965.8us: a2a x1.01 copy x1.19 ( 69.5 GB/s) speedup 1.02 / ideal 1.21
+ce      a2a  256MB    169.8us | d2h   256MB   3227.7us ( 83.2 GB/s) | together   3380.3us: a2a x1.02 copy x1.05 ( 79.4 GB/s) speedup 1.01 / ideal 1.05
+ce      a2a  256MB    169.8us | both   16MB    304.0us (110.4 GB/s) | together    451.6us: a2a x1.03 copy x1.49 ( 74.3 GB/s) speedup 1.05 / ideal 1.56
+ce      a2a  256MB    169.8us | both   64MB   1189.9us (112.8 GB/s) | together   1335.1us: a2a x1.03 copy x1.12 (100.5 GB/s) speedup 1.02 / ideal 1.14
+ce      a2a  256MB    169.8us | both  256MB   4715.0us (113.9 GB/s) | together   4872.4us: a2a x1.04 copy x1.03 (110.2 GB/s) speedup 1.00 / ideal 1.04

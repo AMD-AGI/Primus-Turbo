@@ -1,0 +1,91 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1202 01:47:00.194000 256 torch/distributed/run.py:982] 
+W1202 01:47:00.194000 256 torch/distributed/run.py:982] *****************************************
+W1202 01:47:00.194000 256 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1202 01:47:00.194000 256 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+ranks: [{'rank': 0, 'pci_bus': '0001:01:00.0', 'gpu_node': 1, 'bound': 1}, {'rank': 1, 'pci_bus': '0002:01:00.0', 'gpu_node': 1, 'bound': 1}, {'rank': 2, 'pci_bus': '0003:01:00.0', 'gpu_node': 0, 'bound': 0}, {'rank': 3, 'pci_bus': '0004:01:00.0', 'gpu_node': 0, 'bound': 0}]
+default a2a   32MB     80.6us | h2d    16MB    201.3us ( 83.4 GB/s) | together    251.3us: a2a x1.16 copy x1.25 ( 66.9 GB/s) speedup 1.12 / ideal 1.40
+default a2a   32MB     80.6us | h2d    64MB    785.2us ( 85.5 GB/s) | together    831.8us: a2a x1.20 copy x1.06 ( 80.8 GB/s) speedup 1.04 / ideal 1.10
+default a2a   32MB     80.6us | d2h    16MB    208.9us ( 80.3 GB/s) | together    261.9us: a2a x1.03 copy x1.25 ( 64.1 GB/s) speedup 1.11 / ideal 1.39
+default a2a   32MB     80.6us | d2h    64MB    812.2us ( 82.6 GB/s) | together    864.4us: a2a x1.02 copy x1.06 ( 77.6 GB/s) speedup 1.03 / ideal 1.10
+default a2a  128MB    152.8us | h2d    16MB    201.3us ( 83.4 GB/s) | together    297.4us: a2a x1.10 copy x1.48 ( 56.4 GB/s) speedup 1.19 / ideal 1.76
+default a2a  128MB    152.8us | h2d    64MB    785.2us ( 85.5 GB/s) | together    879.0us: a2a x1.11 copy x1.12 ( 76.4 GB/s) speedup 1.07 / ideal 1.19
+default a2a  128MB    152.8us | d2h    16MB    208.9us ( 80.3 GB/s) | together    308.6us: a2a x1.03 copy x1.48 ( 54.4 GB/s) speedup 1.17 / ideal 1.73
+default a2a  128MB    152.8us | d2h    64MB    812.2us ( 82.6 GB/s) | together    912.0us: a2a x1.02 copy x1.12 ( 73.6 GB/s) speedup 1.06 / ideal 1.19
+default a2a  256MB    252.5us | h2d    16MB    201.3us ( 83.4 GB/s) | together    360.1us: a2a x1.06 copy x1.79 ( 46.6 GB/s) speedup 1.26 / ideal 1.80
+default a2a  256MB    252.5us | h2d    64MB    785.2us ( 85.5 GB/s) | together    940.0us: a2a x1.06 copy x1.20 ( 71.4 GB/s) speedup 1.10 / ideal 1.32
+default a2a  256MB    252.5us | d2h    16MB    208.9us ( 80.3 GB/s) | together    372.7us: a2a x1.02 copy x1.78 ( 45.0 GB/s) speedup 1.24 / ideal 1.83
+default a2a  256MB    252.5us | d2h    64MB    812.2us ( 82.6 GB/s) | together    974.3us: a2a x1.01 copy x1.20 ( 68.9 GB/s) speedup 1.09 / ideal 1.31
+Fatal Python error: Segmentation fault
+
+Current thread 0x00007948ceaca540 (most recent call first):
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/distributed_c10d.py", line 3120 in destroy_process_group
+  File "/runs/a2a_h2d/bench_a2a_h2d.py", line 272 in main
+  File "/runs/a2a_h2d/bench_a2a_h2d.py", line 276 in <module>
+
+Extension modules: numpy._core._multiarray_umath, numpy.linalg._umath_linalg, torch._C, torch._C._dynamo.autograd_compiler, torch._C._dynamo.eval_frame, torch._C._dynamo.guards, torch._C._dynamo.utils, torch._C._fft, torch._C._linalg, torch._C._nested, torch._C._nn, torch._C._sparse, torch._C._special (total: 13)
+W1202 01:47:04.252000 256 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 422 closing signal SIGTERM
+W1202 01:47:04.252000 256 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 423 closing signal SIGTERM
+W1202 01:47:04.252000 256 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 425 closing signal SIGTERM
+E1202 01:47:04.598000 256 torch/distributed/elastic/multiprocessing/api.py:1002] failed (exitcode: -11) local_rank: 2 (pid: 424) of binary: /opt/venv/bin/python3
+Traceback (most recent call last):
+  File "/opt/venv/bin/torchrun", line 10, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 380, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1138, in main
+    run(args)
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1129, in run
+    elastic_launch(
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 197, in __call__
+    return launch_agent(
+           ^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 386, in launch_agent
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError: 
+=====================================================
+/runs/a2a_h2d/bench_a2a_h2d.py FAILED
+-----------------------------------------------------
+Failures:
+[1]:
+  time      : 2026-12-02_01:47:04
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 0 (local_rank: 0)
+  exitcode  : -15 (pid: 422)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 422
+[2]:
+  time      : 2026-12-02_01:47:04
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 1 (local_rank: 1)
+  exitcode  : -15 (pid: 423)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 423
+[3]:
+  time      : 2026-12-02_01:47:04
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 3 (local_rank: 3)
+  exitcode  : -15 (pid: 425)  (SIGTERM)
+  error_file: <N/A>
+  traceback : Signal 15 (SIGTERM) received by PID 425
+-----------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  time      : 2026-12-02_01:47:04
+  host      : ctheliosr-rck-g02-e15-01.rck.dcgpu
+  rank      : 2 (local_rank: 2)
+  exitcode  : -11 (pid: 424)  (SIGSEGV)
+  error_file: <N/A>
+  traceback : Signal 11 (SIGSEGV) received by PID 424
+=====================================================
