@@ -51,6 +51,8 @@ from primus_turbo.pytorch.kernels.attention.attention_flydsl_impl import (
     flash_attn_varlen_flydsl_forward_impl,
 )
 from primus_turbo.pytorch.kernels.attention.attention_gluon_impl import (
+    flash_attn_gluon_backward_impl,
+    flash_attn_gluon_backward_unsupported_reason,
     flash_attn_gluon_forward_impl,
 )
 from primus_turbo.pytorch.kernels.attention.attention_hipkittens_impl import (
@@ -155,8 +157,16 @@ class FlashAttnFunc(torch.autograd.Function):
             return (out, lse) if return_lse else out
 
         if backend == BackendType.GLUON:
-            if is_grad_enabled and _any_requires_grad(q, k, v):
-                raise RuntimeError("gluon flash-attn is forward-only; Q/K/V backward is not implemented")
+            needs_backward = is_grad_enabled and _any_requires_grad(q, k, v)
+            if needs_backward:
+                # The dispatcher asked this already, but apply() is reachable directly, and the
+                # backward kernel covers less than the forward: refuse before any launch rather
+                # than fail (or answer a different problem) when the gradient is asked for.
+                reason = flash_attn_gluon_backward_unsupported_reason(
+                    q, k, v, softmax_scale, causal, deterministic
+                )
+                if reason is not None:
+                    raise RuntimeError(f"gluon flash-attn backward is unsupported: {reason}")
             out, lse = flash_attn_gluon_forward_impl(
                 q,
                 k,
@@ -165,6 +175,12 @@ class FlashAttnFunc(torch.autograd.Function):
                 causal=causal,
                 qkv_format=qkv_format,
             )
+            if needs_backward:
+                ctx.save_for_backward(q, k, v, out, lse)
+                ctx.causal = causal
+                # The backward propagates the gradient of out only: say so, rather than hand
+                # back an lse that takes a gradient and silently drops it.
+                ctx.mark_non_differentiable(lse)
             return (out, lse) if return_lse else out
 
         if backend == BackendType.HIPKITTENS:
@@ -371,9 +387,9 @@ class FlashAttnFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout, *args):
         if ctx.backend == BackendType.GLUON:
-            raise AssertionError(
-                "internal contract violation: gluon flash-attn is forward-only and must not reach backward"
-            )
+            q, k, v, out, lse = ctx.saved_tensors
+            dq, dk, dv = flash_attn_gluon_backward_impl(dout, q, k, v, out, lse, causal=ctx.causal)
+            return _flash_attn_grads(dq, dk, dv, None, None)
 
         if ctx.backend == BackendType.HIPKITTENS:
             q_s, k_s, v_s, out_s, lse = ctx.saved_tensors
