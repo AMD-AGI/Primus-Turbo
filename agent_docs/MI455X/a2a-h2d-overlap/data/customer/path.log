@@ -1,0 +1,8 @@
+== path: comm=world pg_init=bound a2a=128MiB
+[0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+== path: comm=world pg_init=bound a2a=256MiB
+[0] NCCL INFO AlltoAll impl selected: algo CE-Scratch
+== path: comm=group pg_init=bound a2a=128MiB
+[0] NCCL INFO AlltoAll impl selected: algo Direct
+== path: comm=group pg_init=bound a2a=256MiB
+[0] NCCL INFO AlltoAll impl selected: algo Direct

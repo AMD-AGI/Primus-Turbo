@@ -5,14 +5,15 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""make_report.py [DOC_DIR]: write DOC_DIR/a2a-h2d-overlap-MI455X.html, the self-contained report on the MoE EP
-all-to-all overlapped with H2D / D2H offload copies on MI455X (why the copies and the all-to-all hold each
-other up, the training-scenario results, the test plan), from the logs and JSONL under DOC_DIR/data. The
-charts are inline SVG; the page loads nothing."""
+"""make_report.py [DOC_DIR]: write DOC_DIR/a2a-h2d-overlap-MI455X.html, the customer report on RCCL all2all
+overlapped with H2D / D2H copies on MI455X: how long the two take back to back and overlapped, how much each
+side slows under each all2all implementation, and the likely cause of the poor overlap seen in earlier tests.
+Built from the logs and JSONL under DOC_DIR/data; the charts are inline SVG and the page loads nothing."""
 
 import datetime
 import html
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -34,10 +35,15 @@ def jsonl(path):
     return [json.loads(line) for line in (DATA / path).open() if line.strip()]
 
 
+CUST = jsonl("customer/micro.jsonl")
 TRAIN = jsonl("train/train.jsonl")
-LEAD = jsonl("train/train_lead500.jsonl")
 MICRO = jsonl("train/micro.jsonl")
-MEGATRON = ("unbound", "group")
+DIRECT, SCRATCH = "group", "world"  # communicators of the customer sweep (init_process_group with device_id)
+A2A_SIZES = sorted({r["a2a_bytes"] for r in CUST})
+DIRS = ("h2d", "d2h", "both")
+COPY_MB = sorted({r["copy_mb"] for r in CUST})
+ORDERS = (("a2a", "all2all 先下发"), ("copy", "拷贝先下发"))
+EXAMPLE_A2A = 256 * MiB
 SCENARIOS = ("fwd dispatch", "fwd dispatch fp8", "fwd combine", "bwd combine", "bwd dispatch", "1f1b")
 SCENARIO_NAMES = {
     "fwd dispatch": "前向 dispatch",
@@ -47,22 +53,14 @@ SCENARIO_NAMES = {
     "bwd dispatch": "反向 dispatch",
     "1f1b": "1F1B（D2H + H2D）",
 }
-LAYER_A2AS = ("fwd dispatch", "fwd combine", "bwd combine", "bwd dispatch")
-CONFIGS = (
-    (("unbound", "group"), "不绑定设备 + new_group（Megatron）"),
-    (("unbound", "world"), "不绑定设备 + WORLD"),
-    (("unbound", "ce"), "不绑定设备 + CE 注册窗口"),
-    (("bound", "group"), "绑定设备 + new_group（split）"),
-    (("bound", "world"), "绑定设备 + WORLD"),
-    (("bound", "ce"), "绑定设备 + CE 注册窗口"),
-)
+TRAIN_CONFIGS = ((("unbound", "group"), "Megatron 默认建组"), (("bound", "group"), "传 device_id 建组"))
 
 
-def parse_paths():
-    """(comm, pg_init, MiB) -> the all-to-all algorithm RCCL took, from the --path-check logs."""
+def parse_paths(files):
+    """(comm, pg_init, MiB) -> the all-to-all algorithm RCCL took, from --path-check logs."""
     paths, key = {}, None
-    for pg in ("bound", "unbound"):
-        for line in (DATA / f"train/path_{pg}.log").open(errors="replace"):
+    for name in files:
+        for line in (DATA / name).open(errors="replace"):
             m = re.search(r"== path: comm=(\w+) pg_init=(\w+) a2a=(\d+)MiB", line)
             if m:
                 key = (m[1], m[2], int(m[3]))
@@ -74,15 +72,11 @@ def parse_paths():
     return paths
 
 
-PATHS = parse_paths()
+PATHS = parse_paths(("customer/path.log", "train/path_bound.log", "train/path_unbound.log"))
 
 
 def algo(r):
     return PATHS.get((r["comm"], r["pg_init"], round(r["a2a_bytes"] / MiB)), "?")
-
-
-def on_sdma(r):
-    return algo(r) in ("CE-Scratch", "CE")
 
 
 def parse_engines():
@@ -131,8 +125,7 @@ def hip_log_lines():
 
 
 def pick(rows, **kw):
-    out = [r for r in rows if all(r.get(k) == v for k, v in kw.items())]
-    return out
+    return [r for r in rows if all(r.get(k) == v for k, v in kw.items())]
 
 
 def one(rows, **kw):
@@ -141,8 +134,32 @@ def one(rows, **kw):
     return out[0]
 
 
-def train_row(model, tokens, scenario, pg, comm, order):
+def cust(comm, a2a, d, mb, order):
+    return one(CUST, comm=comm, a2a_bytes=a2a, dir=d, copy_mb=mb, order=order)
+
+
+def worst(rows):
+    """One row with the worse value of each overlapped metric over ``rows`` (the two issue orders)."""
+    out = dict(rows[0])
+    out["span_us"] = max(r["span_us"] for r in rows)
+    out["a2a_ov_us"] = max(r["a2a_ov_us"] for r in rows)
+    out["copy_ov_us"] = max(r["copy_ov_us"] for r in rows)
+    out["a2a_slow"] = out["a2a_ov_us"] / out["a2a_us"]
+    out["a2a_delay_us"] = out["a2a_ov_us"] - out["a2a_us"]
+    out["copy_rate"] = out["copy_us"] / out["copy_ov_us"]
+    return out
+
+
+def train_row(model, tokens, scenario, pg, comm, order="copy"):
     return one(TRAIN, model=model, tokens=tokens, scenario=scenario, pg_init=pg, comm=comm, order=order)
+
+
+for _r in CUST:
+    assert algo(_r) == ("Direct" if _r["comm"] == DIRECT else "CE-Scratch"), (
+        _r["comm"],
+        _r["a2a_bytes"],
+        algo(_r),
+    )
 
 
 ###############################################################################
@@ -154,47 +171,71 @@ def clamp(v, lo, hi):
     return min(max(v, lo), hi)
 
 
+def n_us(v):
+    return f"{v:,.0f}"
+
+
 def t_us(v):
     return f"{v / 1000:.1f} ms" if abs(v) >= 1000 else f"{v:.0f} µs"
 
 
 def plus_us(v):
-    return ("+" if v >= 0 else "−") + t_us(abs(v))
+    return "+0 µs" if abs(v) < 0.5 else ("+" if v > 0 else "−") + t_us(abs(v))
 
 
 def mib(v):
     return f"{v / MiB:.0f} MiB"
 
 
-def copy_desc(r):
+def times(x):
+    x = max(x, 1.0)
+    return f"{x:.0f}×" if x >= 10 else f"{x:.1f}×" if x >= 2 else f"{x:.2f}×"
+
+
+def copy_name(r):
     parts = []
-    if r["d2h_bytes"]:
-        parts.append(f"D2H {mib(r['d2h_bytes'])}")
     if r["h2d_bytes"]:
         parts.append(f"H2D {mib(r['h2d_bytes'])}")
+    if r["d2h_bytes"]:
+        parts.append(f"D2H {mib(r['d2h_bytes'])}")
     return " + ".join(parts)
 
 
-def stall_cell(v, full=2000.0):
-    """A delay cell, red in proportion to the delay up to ``full`` us."""
-    a = clamp(v / full, 0, 1) * 0.55 if v > 50 else 0
-    style = f' style="background:rgba(224,49,49,{a:.2f})"' if a else ""
-    return f"<td{style}>{plus_us(v)}</td>"
+def gbps(r, us):
+    return (r["h2d_bytes"] + r["d2h_bytes"]) / us / 1e3
 
 
-def tag(name):
-    cls = "sdma" if name in ("CE-Scratch", "CE") else "cu"
-    return f'<span class="tag {cls}">{esc(name)}</span>'
+def tint(alpha):
+    return f' style="background:rgba(224,49,49,{alpha:.2f})"' if alpha else ""
 
 
-def table(head, body, cls=""):
-    th = "".join(f"<th>{h}</th>" for h in head)
-    return f'<div class="tw"><table class="{cls}"><thead><tr>{th}</tr></thead><tbody>{"".join(body)}</tbody></table></div>'
+def a2a_cell(r):
+    """all2all overlapped vs alone: x and the extra time, red past 1.15x."""
+    x = r["a2a_slow"]
+    a = 0.1 + 0.45 * clamp((x - 1) / 4, 0, 1) if x > 1.15 else 0
+    return f"<td{tint(a)}>{times(x)}<small>（{plus_us(r['a2a_delay_us'])}）</small></td>"
 
 
-def legend(series):
-    items = "".join(f'<span><i class="sw {cls}"></i>{esc(name)}</span>' for _, name, cls in series)
-    return f'<div class="legend">{items}</div>'
+def copy_cell(r):
+    """Copy bandwidth overlapped as a share of alone and the extra time, red under 90%."""
+    rate = min(r["copy_rate"], 1.0)
+    a = 0.1 + 0.45 * clamp((0.9 - rate) / 0.5, 0, 1) if rate < 0.9 else 0
+    extra = max(r["copy_ov_us"] - r["copy_us"], 0)
+    return f"<td{tint(a)}>{100 * rate:.0f}%<small>（{plus_us(extra)}）</small></td>"
+
+
+def span_cells(r):
+    serial, ideal = r["a2a_us"] + r["copy_us"], max(r["a2a_us"], r["copy_us"])
+    save, best = 1 - r["span_us"] / serial, 1 - ideal / serial
+    return (
+        f"<td>{n_us(r['span_us'])}<small>（理想 {n_us(ideal)}）</small></td>"
+        f"<td>{100 * max(save, 0):.0f}%<small>（最多 {100 * best:.0f}%）</small></td>"
+    )
+
+
+def legend(items):
+    out = "".join(f'<span><i class="sw {cls}"></i>{esc(name)}</span>' for name, cls in items)
+    return f'<div class="legend">{out}</div>'
 
 
 ###############################################################################
@@ -202,137 +243,109 @@ def legend(series):
 ###############################################################################
 
 
-def hbars(rows, series, *, lo, hi, ticks, fmt, label, axis, label_w=200, right=90, bar=11, gap=3, pad=14):
-    """Horizontal grouped bars from ``lo``. rows: [(label, {key: (value, text)}, tooltip)]; values past ``hi``
-    are cut at the edge."""
-    n = len(series)
-    row_h = n * bar + (n - 1) * gap + pad
-    top, bottom = 6, 44
-    H = top + len(rows) * row_h + bottom
-    x0, x1 = label_w, W - right
-    sx = lambda v: x0 + (clamp(v, lo, hi) - lo) / (hi - lo) * (x1 - x0)
-    out = [f'<div class="cw"><svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-label="{esc(label)}">']
-    for t in ticks:
+def gantt(lanes, *, label, width=820, label_w=250, right=185):
+    """Timeline lanes from the release at 0. lanes: [(title, sub, [(row, start, end, cls, text)])], row 0 the
+    all2all and row 1 the copy; ``text`` goes after the bar."""
+    bar, gap, pad = 12, 4, 20
+    lane_h = 2 * bar + gap + pad
+    top, bottom = 8, 40
+    H = top + len(lanes) * lane_h + bottom
+    vmax = max(e for _, _, bars in lanes for _, _, e, _, _ in bars)
+    step = next(s for s in (50, 100, 200, 250, 500, 1000, 2000, 2500, 5000) if vmax / s <= 6)
+    hi = math.ceil(vmax / step) * step
+    x0, x1 = label_w, width - right
+    sx = lambda v: x0 + v / hi * (x1 - x0)
+    out = [
+        f'<div class="cw"><svg class="chart" viewBox="0 0 {width} {H}" role="img" aria-label="{esc(label)}">'
+    ]
+    for t in range(0, hi + 1, step):
         X = sx(t)
         out.append(
-            f'<line class="{"grid zero" if t == lo else "grid"}" x1="{X:.1f}" x2="{X:.1f}" y1="{top}" y2="{H - bottom + 4}"/>'
+            f'<line class="{"grid zero" if t == 0 else "grid"}" x1="{X:.1f}" x2="{X:.1f}" y1="{top}" y2="{H - bottom + 4}"/>'
         )
-        out.append(
-            f'<text class="tick" x="{X:.1f}" y="{H - bottom + 18}" text-anchor="middle">{esc(fmt(t))}</text>'
-        )
+        out.append(f'<text class="tick" x="{X:.1f}" y="{H - bottom + 18}" text-anchor="middle">{t:,}</text>')
     out.append(
-        f'<text class="tick" x="{(x0 + x1) / 2:.1f}" y="{H - 6}" text-anchor="middle">{esc(axis)}</text>'
+        f'<text class="tick" x="{(x0 + x1) / 2:.1f}" y="{H - 6}" text-anchor="middle">从同时放行开始的时间（µs）</text>'
     )
-    for i, (name, vals, tip) in enumerate(rows):
-        y = top + i * row_h + pad / 2
-        out.append(f"<g><title>{esc(tip)}</title>")
-        out.append(f'<rect class="hit" x="0" y="{y - pad / 2:.1f}" width="{W}" height="{row_h}"/>')
-        out.append(
-            f'<text x="{label_w - 10}" y="{y + (row_h - pad) / 2:.1f}" dy="0.35em" text-anchor="end">{esc(name)}</text>'
-        )
-        for j, (key, _, cls) in enumerate(series):
-            if key not in vals:
-                continue
-            v, txt = vals[key]
-            by = y + j * (bar + gap)
-            b = sx(v)
+    for i, (title, sub, bars) in enumerate(lanes):
+        y = top + i * lane_h + pad / 2
+        if i:
             out.append(
-                f'<rect class="bar {cls}" x="{x0:.1f}" y="{by:.1f}" width="{max(b - x0, 1.5):.1f}" height="{bar}"/>'
+                f'<line class="sep" x1="0" x2="{width}" y1="{y - pad / 2:.1f}" y2="{y - pad / 2:.1f}"/>'
             )
+        out.append(f'<text class="lt" x="{label_w - 12}" y="{y + 9}" text-anchor="end">{esc(title)}</text>')
+        out.append(f'<text class="ls" x="{label_w - 12}" y="{y + 24}" text-anchor="end">{esc(sub)}</text>')
+        ends = {}
+        for row, s, e, cls, text in bars:
+            by = y + row * (bar + gap)
             out.append(
-                f'<text class="val" x="{b + 4:.1f}" y="{by + bar / 2:.1f}" dy="0.35em" text-anchor="start">{esc(txt)}</text>'
+                f'<rect class="bar {cls}" x="{sx(s):.1f}" y="{by:.1f}" width="{max(sx(e) - sx(s), 1.5):.1f}" height="{bar}"/>'
             )
-        out.append("</g>")
+            if text:
+                ends[row] = (e, text)
+        for row, (e, text) in ends.items():
+            by = y + row * (bar + gap)
+            out.append(
+                f'<text class="val" x="{sx(e) + 5:.1f}" y="{by + bar / 2:.1f}" dy="0.35em">{esc(text)}</text>'
+            )
     out.append("</svg></div>")
     return "".join(out)
 
 
-def ms_axis(vmax):
-    hi = max(2000, -(-vmax // 2000) * 2000)
-    return hi, list(range(0, int(hi) + 1, 2000))
+def overlap_bars(r, cname):
+    """all2all and copy bars of an overlapped run; the part past the time alone is drawn light first."""
+    bars = []
+    for row, cls, ov, alone, text in (
+        (
+            0,
+            "a2a",
+            r["a2a_ov_us"],
+            r["a2a_us"],
+            f"all2all {n_us(r['a2a_ov_us'])} µs（{times(r['a2a_slow'])}）",
+        ),
+        (
+            1,
+            "copy",
+            r["copy_ov_us"],
+            r["copy_us"],
+            f"{cname} {n_us(r['copy_ov_us'])} µs（带宽 {100 * min(r['copy_rate'], 1):.0f}%）",
+        ),
+    ):
+        extra = ov - alone
+        if extra > max(20.0, 0.05 * alone):
+            bars.append((row, 0, extra, f"{cls} wait", ""))
+            bars.append((row, extra, ov, cls, text))
+        else:
+            bars.append((row, 0, ov, cls, text))
+    return bars
 
 
-def engine_chart():
-    series = (("h2d", "H2D 32 MB", "h2d"), ("d2h", "D2H 32 MB", "d2h"))
-    rows = []
-    for e in sorted({r["engine"] for r in ENGINES}):
-        vals, tips = {}, []
-        for d, _, _ in series:
-            r = one(ENGINES, engine=e, dir=d)
-            vals[d] = (r["rate"], f"{r['rate']}%（排队 {t_us(r['queued'])}）")
-            tips.append(
-                f"{d.upper()}：单独 {r['alone']} µs，和 all2all 同时 {r['ov']} µs，排队 {r['queued']} µs；all2all {r['a2a_x']:.2f}×"
+def example_chart(d, mb):
+    lanes = []
+    for comm, path in ((DIRECT, "Direct"), (SCRATCH, "CE-Scratch")):
+        rs = {o: cust(comm, EXAMPLE_A2A, d, mb, o) for o, _ in ORDERS}
+        r0 = rs["a2a"]
+        ta, tc = r0["a2a_us"], r0["copy_us"]
+        cname = copy_name(r0)
+        lanes.append(
+            (
+                f"{path} · 串行",
+                f"共 {n_us(ta + tc)} µs",
+                [
+                    (0, 0, ta, "a2a", f"all2all {n_us(ta)} µs"),
+                    (1, ta, ta + tc, "copy", f"{cname} {n_us(tc)} µs"),
+                ],
             )
-        name = f"引擎 {e}" + ("（RCCL 在用）" if e in BUSY else "（空闲）")
-        rows.append((name, vals, f"{name}：" + "；".join(tips)))
-    return legend(series) + hbars(
-        rows,
-        series,
-        lo=0,
-        hi=100,
-        ticks=[0, 25, 50, 75, 100],
-        fmt=lambda v: f"{v:.0f}%",
-        label="拷贝放在不同 SDMA 引擎上时的速率",
-        axis="和 all2all 同时进行时的拷贝速率（占单独跑的比例，越大越好）",
-        label_w=170,
-        right=130,
-    )
-
-
-def scenario_chart(model):
-    series = (("2048", "每卡 2048 token", "t2k"), ("4096", "每卡 4096 token", "t4k"))
-    rows, vmax = [], 0
-    for s in SCENARIOS:
-        vals, tips = {}, []
-        for t, _, _ in series:
-            r = train_row(model, int(t), s, *MEGATRON, "copy")
-            vmax = max(vmax, r["a2a_delay_us"])
-            vals[t] = (r["a2a_delay_us"], f"{plus_us(r['a2a_delay_us'])} · {algo(r)}")
-            tips.append(
-                f"{t} token：all2all {mib(r['a2a_bytes'])}（{algo(r)}）单独 {r['a2a_us']:.0f} µs，"
-                f"{copy_desc(r)} 单独 {r['copy_us']:.0f} µs；同时跑 all2all {r['a2a_ov_us']:.0f} µs（{r['a2a_slow']:.2f}×），"
-                f"拷贝 {100 * r['copy_rate']:.0f}%"
-            )
-        rows.append((SCENARIO_NAMES[s], vals, f"{model} {SCENARIO_NAMES[s]}：" + "；".join(tips)))
-    hi, ticks = ms_axis(vmax)
-    return legend(series) + hbars(
-        rows,
-        series,
-        lo=0,
-        hi=hi,
-        ticks=ticks,
-        fmt=lambda v: "0" if v == 0 else f"{v / 1000:.0f} ms",
-        label=f"{model} 各场景 all2all 多出的时间",
-        axis="all2all 比单独跑多出的时间（越小越好）",
-        label_w=170,
-    )
-
-
-def config_chart(model, tokens, scenario):
-    series = (("copy", "拷贝先下发（Megatron 的顺序）", "copyfirst"), ("a2a", "all2all 先下发", "a2afirst"))
-    rows, vmax = [], 0
-    for (pg, comm), name in CONFIGS:
-        vals, tips = {}, []
-        for order, oname, _ in series:
-            r = train_row(model, tokens, scenario, pg, comm, order)
-            vmax = max(vmax, r["a2a_delay_us"])
-            txt = plus_us(r["a2a_delay_us"]) + (f" · {algo(r)}" if order == "copy" else "")
-            vals[order] = (r["a2a_delay_us"], txt)
-            tips.append(f"{oname}：all2all {r['a2a_slow']:.2f}×，拷贝 {100 * r['copy_rate']:.0f}%")
-        rows.append((name, vals, f"{name}（{algo(r)}）：" + "；".join(tips)))
-    hi, ticks = ms_axis(vmax)
-    return legend(series) + hbars(
-        rows,
-        series,
-        lo=0,
-        hi=hi,
-        ticks=ticks,
-        fmt=lambda v: "0" if v == 0 else f"{v / 1000:.0f} ms",
-        label="不同建组方式和下发顺序下 all2all 多出的时间",
-        axis="all2all 比单独跑多出的时间（越小越好）",
-        label_w=250,
-        right=120,
-    )
+        )
+        if comm == DIRECT:
+            orders = [("两种顺序一样", max(rs.values(), key=lambda x: x["span_us"]))]
+        else:
+            orders = [(oname, rs[o]) for o, oname in ORDERS]
+        for oname, r in orders:
+            save = 1 - r["span_us"] / (ta + tc)
+            sub = f"{oname} · 共 {n_us(r['span_us'])} µs，省 {100 * max(save, 0):.0f}%"
+            lanes.append((f"{path} · 同时跑", sub, overlap_bars(r, cname)))
+    return gantt(lanes, label=f"all2all {mib(EXAMPLE_A2A)} 与 {copy_name(r0)} 的时间轴")
 
 
 ###############################################################################
@@ -340,99 +353,97 @@ def config_chart(model, tokens, scenario):
 ###############################################################################
 
 
-def path_table():
-    sizes = sorted({k[2] for k in PATHS})
-    body = []
-    for (pg, comm), name in CONFIGS:
-        cells = "".join(f"<td>{tag(PATHS.get((comm, pg, s), '?'))}</td>" for s in sizes)
-        body.append(f"<tr><td>{esc(name)}</td>{cells}</tr>")
-    return table(["通信器"] + [f"单卡 {s} MiB" for s in sizes], body, "path")
+HEAD_BASE = (
+    '<th rowspan="{rs}">all2all<br>每卡</th><th rowspan="{rs}">拷贝<br>每卡</th>'
+    '<th rowspan="{rs}">all2all<br>单独 µs</th><th rowspan="{rs}">拷贝单独 µs<br>（带宽）</th>'
+    '<th rowspan="{rs}">串行 µs<br>（相加）</th>'
+)
+HEAD_OV = "<th>重叠后 µs</th><th>比串行省下</th><th>all2all 受影响</th><th>拷贝受影响</th>"
 
 
-def sizes_table():
-    body = []
-    for model in sorted({r["model"] for r in TRAIN}):
-        for tokens in sorted({r["tokens"] for r in TRAIN}):
-            r = train_row(model, tokens, "fwd dispatch", *MEGATRON, "copy")
-            e = train_row(model, tokens, "fwd combine", *MEGATRON, "copy")
-            body.append(
-                f"<tr><td>{esc(model)}</td><td>{tokens}</td><td>{mib(r['a2a_bytes'])}</td><td>{mib(r['a2a_bytes'] // 2)}</td>"
-                f"<td>{mib(r['d2h_bytes'])}</td><td>{mib(e['d2h_bytes'])}</td></tr>"
-            )
-    return table(
-        [
-            "模型",
-            "每卡 token",
-            "all2all（bf16）",
-            "all2all（FP8 dispatch）",
-            "attention 侧 offload",
-            "expert offload",
-        ],
-        body,
+def base_cells(r):
+    return (
+        f"<td>{mib(r['a2a_bytes'])}</td><td>{esc(copy_name(r))}</td><td>{n_us(r['a2a_us'])}</td>"
+        f"<td>{n_us(r['copy_us'])}<small>（{gbps(r, r['copy_us']):.0f} GB/s）</small></td>"
+        f"<td>{n_us(r['a2a_us'] + r['copy_us'])}</td>"
     )
 
 
-def results_table():
+def points():
+    for a in A2A_SIZES:
+        for d in DIRS:
+            for mb in COPY_MB:
+                yield a, d, mb
+
+
+def direct_table():
+    body = []
+    for a, d, mb in points():
+        r = worst([cust(DIRECT, a, d, mb, o) for o, _ in ORDERS])
+        cls = ' class="gs"' if d == DIRS[0] and mb == COPY_MB[0] else ""
+        body.append(f"<tr{cls}>{base_cells(r)}{span_cells(r)}{a2a_cell(r)}{copy_cell(r)}</tr>")
+    head = f"<tr>{HEAD_BASE.format(rs=1)}{HEAD_OV}</tr>"
+    return f'<div class="tw"><table class="res"><thead>{head}</thead><tbody>{"".join(body)}</tbody></table></div>'
+
+
+def scratch_table():
+    body = []
+    for a, d, mb in points():
+        cells = ""
+        for o, _ in ORDERS:
+            r = cust(SCRATCH, a, d, mb, o)
+            cells += span_cells(r) + a2a_cell(r) + copy_cell(r)
+        cls = ' class="gs"' if d == DIRS[0] and mb == COPY_MB[0] else ""
+        body.append(f"<tr{cls}>{base_cells(r)}{cells}</tr>")
+    groups = "".join(f'<th colspan="4" class="grp">{esc(name)}</th>' for _, name in ORDERS)
+    head = f"<tr>{HEAD_BASE.format(rs=2)}{groups}</tr><tr>{HEAD_OV * len(ORDERS)}</tr>"
+    return f'<div class="tw"><table class="res"><thead>{head}</thead><tbody>{"".join(body)}</tbody></table></div>'
+
+
+def train_table():
     body = []
     for model in sorted({r["model"] for r in TRAIN}):
         for tokens in sorted({r["tokens"] for r in TRAIN}):
             for s in SCENARIOS:
-                r0 = train_row(model, tokens, s, *MEGATRON, "copy")
-                cells = "".join(
-                    stall_cell(train_row(model, tokens, s, pg, comm, "copy")["a2a_delay_us"])
-                    for (pg, comm), _ in CONFIGS
-                )
+                rs = [train_row(model, tokens, s, pg, comm) for (pg, comm), _ in TRAIN_CONFIGS]
+                r0 = rs[0]
+                cells = ""
+                for r in rs:
+                    a = algo(r)
+                    t = f'<span class="tag {"sdma" if a in ("CE-Scratch", "CE") else "cu"}">{esc(a)}</span>'
+                    cells += (
+                        f"<td>{t}</td><td>{n_us(r['a2a_us'] + r['copy_us'])}</td><td>{n_us(r['span_us'])}</td>"
+                        f"{a2a_cell(r)}{copy_cell(r)}"
+                    )
+                cls = ' class="gs"' if s == SCENARIOS[0] else ""
                 body.append(
-                    f"<tr><td>{esc(model)} {tokens} · {esc(SCENARIO_NAMES[s])}</td><td>{mib(r0['a2a_bytes'])}</td>"
-                    f"<td>{r0['a2a_us']:.0f}</td><td>{esc(copy_desc(r0))}</td><td>{r0['copy_us']:,.0f}</td>{cells}</tr>"
+                    f"<tr{cls}><td>{esc(model)}<br><small>每卡 {tokens} token</small></td><td>{esc(SCENARIO_NAMES[s])}</td>"
+                    f"<td>{mib(r0['a2a_bytes'])}</td><td>{esc(copy_name(r0))}</td>{cells}</tr>"
                 )
-    head = ["场景", "all2all", "单独 µs", "拷贝", "单独 µs"] + [esc(n) for _, n in CONFIGS]
-    return table(head, body, "results")
-
-
-def lead_table():
-    body = []
-    for r5 in LEAD:
-        r0 = train_row(r5["model"], r5["tokens"], r5["scenario"], r5["pg_init"], r5["comm"], "copy")
-        body.append(
-            f"<tr><td>{esc(SCENARIO_NAMES[r5['scenario']])}</td><td>{esc(copy_desc(r5))}</td><td>{r5['copy_us']:,.0f}</td>"
-            f"<td>{plus_us(r0['a2a_delay_us'])}</td><td>{plus_us(r5['a2a_delay_us'])}</td>"
-            f"<td>{r5['copy_us'] - r5['a2a_delay_us']:,.0f}</td></tr>"
-        )
-    m = LEAD[0]
-    return (
-        table(
-            [
-                "场景",
-                "拷贝",
-                "拷贝单独 µs",
-                "all2all 晚 20 µs 就绪",
-                "all2all 晚 500 µs 就绪",
-                "拷贝 − 多出的时间（µs）",
-            ],
-            body,
-        ),
-        m,
+    groups = "".join(f'<th colspan="5" class="grp">{esc(name)}</th>' for _, name in TRAIN_CONFIGS)
+    sub = "<th>实现</th><th>串行 µs</th><th>重叠后 µs</th><th>all2all 受影响</th><th>拷贝受影响</th>"
+    head = (
+        '<tr><th rowspan="2">模型</th><th rowspan="2">场景</th><th rowspan="2">all2all<br>每卡</th>'
+        f'<th rowspan="2">拷贝<br>每卡</th>{groups}</tr><tr>{sub * len(TRAIN_CONFIGS)}</tr>'
     )
+    return f'<div class="tw"><table class="res"><thead>{head}</thead><tbody>{"".join(body)}</tbody></table></div>'
 
 
-def controls_table():
-    partners = (("world", "WORLD"), ("group", "new_group"), ("d2d", "卡内拷贝"), ("gemm", "bf16 GEMM"))
+def engine_table():
     body = []
-    for amb in sorted({r["a2a_bytes"] for r in MICRO}):
-        for d in ("h2d", "both"):
-            for cmb in sorted({r["copy_mb"] for r in MICRO}):
-                rs = {
-                    c: one(MICRO, a2a_bytes=amb, dir=d, copy_mb=cmb, comm=c, order="copy")
-                    for c, _ in partners
-                }
-                r0 = rs["world"]
-                cells = "".join(stall_cell(rs[c]["a2a_delay_us"]) for c, _ in partners)
-                body.append(
-                    f"<tr><td>{mib(amb)}</td><td>{esc(copy_desc(r0))}</td><td>{r0['copy_us']:,.0f}</td>{cells}</tr>"
-                )
-    head = ["all2all 位置的大小", "拷贝（先下发）", "拷贝单独 µs"] + [f"{n} 多出的时间" for _, n in partners]
-    return table(head, body)
+    for e in sorted({r["engine"] for r in ENGINES}):
+        h, d = one(ENGINES, engine=e, dir="h2d"), one(ENGINES, engine=e, dir="d2h")
+        busy = e in BUSY
+        cells = ""
+        for r in (h, d):
+            a = 0.1 + 0.45 * clamp((0.9 - r["rate"] / 100) / 0.5, 0, 1) if r["rate"] < 90 else 0
+            cells += f"<td{tint(a)}>{r['rate']}%<small>（排队 {t_us(r['queued'])}）</small></td>"
+        body.append(
+            f"<tr><td>引擎 {e}</td><td>{'是' if busy else '否（空闲）'}</td>{cells}"
+            f"<td>{times(max(h['a2a_x'], d['a2a_x']))}</td></tr>"
+        )
+    head = "<tr><th>拷贝放在</th><th>RCCL all2all 在用</th><th>H2D 32 MB 带宽</th><th>D2H 32 MB 带宽</th><th>all2all</th></tr>"
+    return f'<div class="tw"><table class="res"><thead>{head}</thead><tbody>{"".join(body)}</tbody></table></div>'
 
 
 ###############################################################################
@@ -440,158 +451,180 @@ def controls_table():
 ###############################################################################
 
 
+def rng(vals, fmt):
+    lo, hi = fmt(min(vals)), fmt(max(vals))
+    return lo if lo == hi else f"{lo}–{hi}"
+
+
 def page():
-    meg = [r for r in pick(TRAIN, pg_init=MEGATRON[0], comm=MEGATRON[1], order="copy") if on_sdma(r)]
-    meg_lo, meg_hi = min(r["a2a_delay_us"] for r in meg), max(r["a2a_delay_us"] for r in meg)
-    dsv3 = [train_row("DeepSeek-V3", 2048, s, *MEGATRON, "copy")["a2a_delay_us"] for s in LAYER_A2AS]
-    fp8 = train_row("DeepSeek-V3", 4096, "fwd dispatch fp8", *MEGATRON, "copy")
-    direct = [r for r in TRAIN if algo(r) == "Direct"]
-    direct_x = max(r["a2a_slow"] for r in direct)
-    direct_copy = min(r["copy_rate"] for r in direct)
-    a2a_first = pick(TRAIN, order="a2a")
-    af_x, af_us = max(r["a2a_slow"] for r in a2a_first), max(r["a2a_delay_us"] for r in a2a_first)
-    af_copy = min(r["copy_rate"] for r in a2a_first)
-    sdma_first = [r for r in pick(TRAIN, order="copy") if on_sdma(r)]
-    ratio = [r["a2a_delay_us"] / r["copy_us"] for r in sdma_first]
+    direct = [r for r in CUST if r["comm"] == DIRECT]
+    scr = {o: pick(CUST, comm=SCRATCH, order=o) for o, _ in ORDERS}
+    d_x = max(r["a2a_slow"] for r in direct)
+    d_us = max(r["a2a_delay_us"] for r in direct)
+    d_copy = min(min(r["copy_rate"], 1) for r in direct)
+    af, cf = scr["a2a"], scr["copy"]
+    af_x = max(r["a2a_slow"] for r in af)
+    af_copy = [min(r["copy_rate"], 1) for r in af]
+    af_extra = [r["copy_ov_us"] - r["copy_us"] for r in af]
+    cf_x = [r["a2a_slow"] for r in cf]
+    cf_ratio = [r["a2a_delay_us"] / r["copy_us"] for r in cf]
+    cf_copy = min(min(r["copy_rate"], 1) for r in cf)
+    cf_range = f"{min(cf_x):.1f}–{max(cf_x):.0f}×"
+    alone = {
+        c: one(CUST, comm=c, a2a_bytes=EXAMPLE_A2A, dir="h2d", copy_mb=COPY_MB[0], order="a2a")["a2a_us"]
+        for c in (DIRECT, SCRATCH)
+    }
+    alone_x = [
+        one(CUST, comm=DIRECT, a2a_bytes=a, dir="h2d", copy_mb=COPY_MB[0], order="a2a")["a2a_us"]
+        / one(CUST, comm=SCRATCH, a2a_bytes=a, dir="h2d", copy_mb=COPY_MB[0], order="a2a")["a2a_us"]
+        for a in A2A_SIZES
+    ]
+    short = cust(SCRATCH, EXAMPLE_A2A, "h2d", COPY_MB[0], "a2a")
+    ex = {
+        (c, o): cust(c, EXAMPLE_A2A, "h2d", 64, o) for c in (DIRECT, SCRATCH) for o, _ in ORDERS
+    }  # the summary example: all2all 256 MiB with H2D 64 MiB
+    ex_d = worst([ex[DIRECT, o] for o, _ in ORDERS])
     busy_rates = [r["rate"] for r in ENGINES if r["engine"] in BUSY]
     free_rows = [r for r in ENGINES if r["engine"] not in BUSY]
     free_rate = min(r["rate"] for r in free_rows)
     free_x = max(r["a2a_x"] for r in free_rows)
-    n_a2a, a2a_mb, a2a_us = ENGINE_A2A
-    batch, assigned = hip_log_lines()
-    lead_tab, lead_row = lead_table()
-    ctrl = [r for r in MICRO if r["comm"] in ("d2d", "gemm") and r["order"] == "copy"]
-    ctrl_us = max(r["a2a_delay_us"] for r in ctrl)
-    today = datetime.date.today().isoformat()
-    engines_free = ENGINES[0]["free"]
-
-    cards = [
-        (
-            "Megatron 顺序下 all2all 被卡住",
-            f"+{meg_lo / 1000:.1f}–{meg_hi / 1000:.1f} ms",
-            f"每次 all2all；EP 组走 CE-Scratch（单卡 ≤ 256 MiB），offload 拷贝先下发<br>多出的时间是拷贝耗时的 {min(ratio):.2f}–{max(ratio):.2f} 倍",
-        ),
-        (
-            "all2all 走 Direct（CU kernel）",
-            f"≤ {direct_x:.2f}×",
-            f"单卡 448 MiB，或从绑定设备的 WORLD split 出的组<br>拷贝保留 ≥ {100 * direct_copy:.0f}%",
-        ),
-        (
-            "拷贝放到空闲 SDMA 引擎",
-            f"{free_rate}–100%",
-            f"引擎 {', '.join(str(r['engine']) for r in pick(free_rows, dir='h2d'))} 上拷贝满速，all2all ≤ {free_x:.2f}×<br>"
-            f"引擎 {'/'.join(map(str, BUSY))} 上只剩 {min(busy_rates)}–{max(busy_rates)}%",
-        ),
-        (
-            "DeepSeek-V3 每层上限",
-            f"≈ {sum(dsv3) / 1000:.0f} ms",
-            "每卡 2048 token，offload core_attn / attn_proj / expert_fc1<br>每层每个 micro-batch 4 次 all2all 合计",
-        ),
-    ]
-    cards_html = "".join(
-        f'<div class="card"><b>{esc(t)}</b><span class="big">{esc(big)}</span><span>{sub}</span></div>'
-        for t, big, sub in cards
+    n_a2a, a2a_mb, a2a_alone_us = ENGINE_A2A
+    free = [e for e in range(16) if int(ENGINES[0]["free"], 16) >> e & 1]
+    free_engines = (
+        f"{free[0]}–{free[-1]}" if free == list(range(free[0], free[-1] + 1)) else ", ".join(map(str, free))
     )
+    batch, assigned = hip_log_lines()
+    ctrl_us = max(r["a2a_delay_us"] for r in MICRO if r["comm"] in ("d2d", "gemm") and r["order"] == "copy")
+    meg = [train_row("DeepSeek-V3", 2048, s, "unbound", "group")["a2a_delay_us"] for s in SCENARIOS]
+    today = datetime.date.today().isoformat()
+    pct = lambda v: f"{100 * v:.0f}"
+
+    def ex_cell(r, serial):
+        return f"{n_us(serial)} → {n_us(r['span_us'])} µs"
+
+    summary = f"""<div class="tw"><table class="res sum"><thead><tr>
+<th>all2all 实现与下发顺序</th><th>例：all2all {mib(EXAMPLE_A2A)} + H2D 64 MiB<br>串行 → 重叠后</th>
+<th>all2all 受影响<br>（全部 {len(direct) // 2} 个点）</th><th>H2D/D2H 受影响<br>（全部 {len(direct) // 2} 个点）</th><th>结论</th></tr></thead><tbody>
+<tr><td><span class="tag cu">Direct</span> 两种顺序</td><td>{ex_cell(ex_d, ex_d["a2a_us"] + ex_d["copy_us"])}</td>
+<td>≤ {d_x:.2f}×（多 ≤ {d_us:.0f} µs）</td><td>带宽保留 ≥ {pct(d_copy)}%</td><td class="ok">正常重叠</td></tr>
+<tr><td><span class="tag sdma">CE-Scratch</span> all2all 先下发</td>
+<td>{ex_cell(ex[SCRATCH, "a2a"], ex[SCRATCH, "a2a"]["a2a_us"] + ex[SCRATCH, "a2a"]["copy_us"])}</td>
+<td>≤ {af_x:.2f}×</td><td>带宽只剩 {rng(af_copy, pct)}%（多 {rng(af_extra, lambda v: f"{v:.0f}")} µs）</td><td class="bad">拷贝要等 all2all</td></tr>
+<tr><td><span class="tag sdma">CE-Scratch</span> 拷贝先下发</td>
+<td>{ex_cell(ex[SCRATCH, "copy"], ex[SCRATCH, "copy"]["a2a_us"] + ex[SCRATCH, "copy"]["copy_us"])}</td>
+<td>{cf_range}（多出 ≈ 整个拷贝时间）</td><td>带宽保留 ≥ {pct(cf_copy)}%</td><td class="bad">all2all 要等拷贝做完</td></tr>
+</tbody></table></div>"""
 
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MI455X：MoE EP all2all 与 H2D/D2H 重叠</title>
+<title>MI455X：RCCL all2all 与 H2D/D2H 重叠性能报告</title>
 <style>{CSS}</style>
 </head>
 <body>
 <main>
-<h1>MI455X：MoE EP all2all 与 H2D/D2H 重叠——根因与训练场景测试</h1>
-<p class="sub">4 × MI455X（gfx1250），单 tray，ROCm 10.3、RCCL 2.32.3（镜像 <code>amdprimus/amdprimus:tas-20261201</code>）。bench 是 <code>benchmark/ops/training/bench_a2a_h2d_overlap.py</code>，数据在 <code>agent_docs/MI455X/a2a-h2d-overlap/data</code>，给客户的测试方案见 <a href="test-plan.md"><code>test-plan.md</code></a>。报告由 <code>scripts/make_report.py</code> 生成于 {today}。</p>
-<nav><a href="#tldr">结论</a><a href="#cause">根因</a><a href="#evidence">验证</a><a href="#train">训练场景结果</a><a href="#plan">测试方案</a><a href="#repro">复现</a></nav>
+<h1>MI455X：RCCL all2all 与 H2D/D2H 重叠性能报告</h1>
+<p class="sub">4 × MI455X（gfx1250，单 tray）· ROCm 10.3 · RCCL 2.32.3 · PyTorch 2.14 · {today}</p>
+<nav><a href="#tldr">1 结论</a><a href="#method">2 测试方法</a><a href="#result">3 测试结果</a><a href="#cause">4 此前性能差的可能原因</a><a href="#check">5 如何确认</a><a href="#train">附录 A 训练场景</a><a href="#repro">附录 B 复现</a></nav>
 
-<h2 id="tldr">结论</h2>
-<div class="cards">{cards_html}</div>
+<h2 id="tldr">1 结论</h2>
+<p>MI455X 上 RCCL all2all 能否和 H2D/D2H 重叠，取决于 all2all 用的是 RCCL 的哪种实现：</p>
+{summary}
 <ul>
-<li><b>拷贝和 all2all 用了同一个 SDMA 引擎。</b>在 gfx1250 上，通信器初始化了 DDA fabric 后，单卡 ≤ 256 MiB 的 all2all 走 CE-Scratch：一次 <code>hipMemcpyBatchAsync</code>，每个 peer 一路，落在 SDMA 引擎 {"–".join(map(str, (BUSY[0], BUSY[-1])))}。HIP 把 <code>hipMemcpyAsync</code> 的 H2D/D2H 一律分到引擎 0，即使 ROCr 报告这几个引擎正忙（空闲掩码 <code>{engines_free}</code>）。</li>
-<li><b>同一个引擎按主机下发顺序执行。</b>ROCr 把拷贝对前序工作的等待写进引擎的命令环，先下发的命令即使还在等依赖，也会挡住后面的命令。所以谁先下发谁满速，另一个要等它做完。</li>
-<li><b>Megatron 的顺序是拷贝先下发，被卡住的是关键路径上的 all2all。</b>细粒度激活 offload 在模块结束时提交 D2H，在 backward 前提前提交 H2D reload，都早于下一次 all2all。DeepSeek-V3 每卡 2048 token 时每次 all2all 多 {min(dsv3) / 1000:.1f}–{max(dsv3) / 1000:.1f} ms，每卡 4096 token 的 FP8 dispatch 多 {fp8["a2a_delay_us"] / 1000:.1f} ms。all2all 晚就绪多少，多出的时间就少多少：它等的是就绪那一刻拷贝还剩下的部分。</li>
-<li><b>Megatron 的建组方式正好落在 CE-Scratch 上。</b><code>init_process_group</code> 不传 <code>device_id</code>，EP 组用 <code>new_group</code> 单独初始化通信器，同样会初始化 DDA fabric。传了 <code>device_id</code> 后 <code>new_group</code> 从 WORLD split，走 Direct，不受影响。单卡超过 256 MiB 时所有组都走 Direct。</li>
-<li><b>不是硬件带宽争用。</b>用 HSA 接口把拷贝放到空闲引擎上，拷贝和 all2all 都满速；把 all2all 换成卡内拷贝或 GEMM，先下发的拷贝也不会卡住它（多出 ≤ {ctrl_us:.0f} µs）。</li>
-<li><b>all2all 先下发时，影响上限是一次 all2all 的耗时。</b>训练场景里 all2all ≤ {af_x:.2f}×（多出 ≤ {af_us:.0f} µs），拷贝保留 {100 * af_copy:.0f}–100%。</li>
-<li><b>更正之前的结论。</b>之前的 bench 总是先下发 all2all，所以看到的是拷贝变慢（拷贝越短越明显，最低 18%），当时归因于共享的 IO 通路，这个结论是错的。</li>
+<li><b>Direct 实现下重叠正常。</b>all2all 用 CU kernel 搬数据，和拷贝互不影响。重叠后的总时间约等于两者中较长的一个，all2all 最多慢 {d_x:.2f}×（多 {d_us:.0f} µs），H2D/D2H 带宽保留 ≥ {pct(d_copy)}%。</li>
+<li><b>CE-Scratch 实现下两者实际在排队。</b>all2all 用 SDMA 拷贝引擎搬数据，H2D/D2H 被分到同一个 SDMA 引擎，而同一个引擎按主机下发顺序执行。all2all 先下发时，H2D/D2H 要等 all2all，带宽降到 {rng(af_copy, pct)}%，拷贝越短降得越多；拷贝先下发时，all2all 要等拷贝全部做完，多出的时间约等于拷贝时间（{cf_range}）。总时间基本等于串行。</li>
+<li><b>什么时候会走 CE-Scratch：</b>每卡 all2all ≤ 256 MiB，且通信器是默认的 WORLD，或者是 <code>init_process_group</code> 没传 <code>device_id</code> 时用 <code>new_group</code> 建的组（Megatron 默认如此）。<code>init_process_group</code> 传了 <code>device_id</code> 后用 <code>new_group</code> 建的组，或者每卡 > 256 MiB，走 Direct。另外，单独跑 all2all 时 CE-Scratch 更快：Direct 要 {rng(alone_x, lambda v: f"{v:.2f}")} 倍时间（每卡 {mib(EXAMPLE_A2A)}：{alone[DIRECT]:.0f} µs 对 {alone[SCRATCH]:.0f} µs）。</li>
+<li><b>此前测试中 H2D/D2H 和 all2all 重叠时性能差，可能原因是 all2all 走了 CE-Scratch</b>，和 H2D/D2H 在同一个 SDMA 引擎上排队，而不是 PCIe 或内存带宽不够：把拷贝放到空闲的 SDMA 引擎上，拷贝和 all2all 都满速（第 4 节）。可以用第 5 节的两个日志开关确认。</li>
 </ul>
 
-<h2 id="cause">根因</h2>
-<h3>1. all2all 走哪条实现</h3>
-<p>用 bench 的 <code>--path-check</code> 加 <code>NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL</code>，看 RCCL 打印的 <code>AlltoAll impl selected</code>。<span class="tag sdma">CE-Scratch</span> / <span class="tag sdma">CE</span> 用 SDMA 引擎搬数据，<span class="tag cu">Direct</span> 用 CU kernel。</p>
-{path_table()}
-<p class="note">256 MiB 是 DDA fabric scratch 的默认大小（日志 <code>ncclDdaFabricCommInit: ... scratch 268435456 bytes</code>，可用 <code>RCCL_DDA_FABRIC_BUFFER_SIZE</code> 修改）。CE 注册窗口是 <code>NCCL_CTA_POLICY_ZERO</code> 的通信器加 <code>ncclCommWindowRegister</code> 注册的 buffer。</p>
-<h3>2. HIP 给拷贝分配的引擎</h3>
-<p>8 × 256 MB 的 all2all（WORLD，CE-Scratch）运行时，<code>AMD_LOG_LEVEL=4</code> 的日志：RCCL 每次 all2all 是一个 3 路 P2P 的 batch；之后的 H2D 被分到引擎 0（<code>mask=0x1</code>），HIP 只排除自己已分配的引擎（<code>allocated_mask=0x0</code>），不看 ROCr 报告的忙闲。</p>
+<h2 id="method">2 测试环境和方法</h2>
+<div class="tw"><table class="kv"><tbody>
+<tr><td>硬件</td><td>4 × MI455X（gfx1250），单 tray</td></tr>
+<tr><td>软件</td><td>ROCm 10.3、RCCL 2.32.3、PyTorch 2.14（镜像 <code>amdprimus/amdprimus:tas-20261201</code>）</td></tr>
+<tr><td>all2all</td><td><code>dist.all_to_all_single</code>，bf16，4 卡，每卡发送 {" / ".join(mib(a) for a in A2A_SIZES)}（DeepSeek-V3 每卡 2048 token 时，FP8 / bf16 dispatch 约 112 / 224 MiB）</td></tr>
+<tr><td>H2D / D2H</td><td>pinned 主机内存（<code>pin_memory()</code>）和显存之间的 <code>copy_(non_blocking=True)</code>，每卡 {" / ".join(f"{m} MiB" for m in COPY_MB)}；“H2D + D2H”是同时一个 H2D 和一个 D2H，各在自己的 stream 上；4 张卡同时拷贝；进程绑定在 GPU 所在的 NUMA 节点</td></tr>
+<tr><td>all2all 实现</td><td><code>init_process_group</code> 传 <code>device_id</code>；<span class="tag cu">Direct</span> 用 <code>new_group</code> 建的通信器，<span class="tag sdma">CE-Scratch</span> 用默认的 WORLD 通信器。RCCL 日志（<code>AlltoAll impl selected</code>）确认了每种情况走的实现</td></tr>
+</tbody></table></div>
+<p>每个点测三次：all2all 单独跑、拷贝单独跑、两者同时跑。同时跑时 all2all 和拷贝各在自己的 stream 上，由同一个 event 同时放行，所以两边在 GPU 上同时就绪；“下发顺序”指主机先调用哪一个。每个时间取 20 次的中位数，4 张卡取最大值。</p>
+<ul>
+<li><b>串行</b> = all2all 单独 + 拷贝单独，即不重叠时需要的时间。</li>
+<li><b>重叠后</b> = 同时跑时从放行到两边都结束的时间；<b>理想</b> = 两者单独时间中较长的一个。</li>
+<li><b>all2all 受影响</b> = 同时跑时 all2all 的耗时 ÷ 单独耗时（括号里是多出的时间）。训练中 all2all 通常在关键路径上，多出的时间会直接加到 step time。</li>
+<li><b>拷贝受影响</b> = 同时跑时拷贝的带宽 ÷ 单独时的带宽（括号里是多出的时间）。</li>
+</ul>
+
+<h2 id="result">3 测试结果</h2>
+<h3>3.1 时间轴：all2all {mib(EXAMPLE_A2A)} 与 H2D</h3>
+<p>每条横线是一种情况，上面一条是 all2all，下面一条是拷贝。浅色部分是比单独跑多出来的时间，也就是在 SDMA 引擎上等对方的时间。</p>
+{legend((("all2all", "a2a"), ("H2D / D2H", "copy"), ("比单独跑多出的时间", "wait")))}
+<p class="cap">拷贝比 all2all 长：H2D 64 MiB</p>
+{example_chart("h2d", 64)}
+<p class="cap">拷贝比 all2all 短：H2D {COPY_MB[0]} MiB</p>
+{example_chart("h2d", COPY_MB[0])}
+<p class="note">CE-Scratch、all2all 先下发时，{COPY_MB[0]} MiB 的 H2D 从 {short["copy_us"]:.0f} µs 变成 {short["copy_ov_us"]:.0f} µs，带宽只剩 {pct(short["copy_rate"])}%，这就是“H2D/D2H 变慢”。前面排队的 all2all 越多，拷贝等得越久（第 4 节）。</p>
+
+<h3>3.2 Direct：两种下发顺序都正常重叠</h3>
+{direct_table()}
+<p class="note">两种下发顺序的结果几乎一样，表中每项取两者中较差的值。同时跑时拷贝偶尔比单独跑快几个百分点（测量波动），按 100% 计。</p>
+
+<h3>3.3 CE-Scratch：后下发的一方要等先下发的一方</h3>
+{scratch_table()}
+<p class="note">all2all 先下发时，all2all 本身不受影响，拷贝多等 {rng(af_extra, lambda v: f"{v:.0f}")} µs，不超过一次 all2all 的时间（前面只排了一次 all2all）。拷贝先下发时，all2all 要等拷贝做完，多出的时间是拷贝时间的 {rng(cf_ratio, lambda v: f"{v:.2f}")} 倍。</p>
+
+<h2 id="cause">4 此前测试中性能差的可能原因</h2>
+<p>此前的测试中，H2D/D2H 和 all2all 同时跑时 H2D/D2H 明显变慢。我们在 MI455X 上复现了这个现象，原因可以分三步说明：</p>
+<ol>
+<li><b>RCCL 的 all2all 用了 SDMA 引擎 {BUSY[0]}–{BUSY[-1]}。</b>每卡 ≤ 256 MiB 时（RCCL DDA fabric 暂存区默认 256 MiB），WORLD 通信器和单独初始化的子组走 CE-Scratch：每次 all2all 是一次 <code>hipMemcpyBatchAsync</code>，每个对端一路拷贝，分别放在 SDMA 引擎 {", ".join(map(str, BUSY))} 上。</li>
+<li><b>HIP 把 H2D/D2H 也放在 SDMA 引擎 0。</b>HIP 给 <code>hipMemcpyAsync</code> 选引擎时，只避开自己已经用过的引擎，不看 RCCL 是否正在用。all2all 运行时，ROCr 报告的空闲引擎是 {free_engines}（掩码 <code>{ENGINES[0]["free"]}</code>），HIP 仍然选了引擎 0（<code>mask=0x1</code>）。下面是 <code>AMD_LOG_LEVEL=4</code> 的日志：前三行是一次 all2all 的 3 路拷贝，最后一行是之后 H2D 分到的引擎。
 <pre><code>{esc(chr(10).join(batch))}
-{esc(assigned or "")}</code></pre>
-<h3>3. 同一引擎按主机下发顺序执行</h3>
-<p>ROCr 的 SDMA 拷贝命令前面是对依赖信号的等待包，和拷贝一起放进引擎的命令环。引擎按环里的顺序执行，排在前面的命令在等依赖或在拷贝时，后面的命令都不动。所以先后顺序由主机下发顺序决定，而不是由 GPU 上谁先就绪决定：同样的 GPU 时序，只改主机下发顺序，结果就反过来。bench 的 <code>--orders</code> 就是按主机下发顺序定义的。</p>
+{esc(assigned or "")}</code></pre></li>
+<li><b>同一个 SDMA 引擎按下发顺序执行。</b>一个引擎上的命令排成一个队列，前面的没做完，后面的不会开始。所以主机先下发的一方先做，后下发的一方要等它在引擎 0 上的部分做完：
+<ul>
+<li>all2all 先下发：H2D/D2H 等 all2all，拷贝变慢。前面排队的 all2all 越多、拷贝越短，变慢越明显：一次 {mib(EXAMPLE_A2A)} 的 all2all 让 {COPY_MB[0]} MiB 的 H2D 只剩 {pct(short["copy_rate"])}% 带宽；连续 {n_a2a} 次 {a2a_mb} MB 的 all2all 让 32 MB 的拷贝只剩 {min(busy_rates)}–{max(busy_rates)}%。<b>这和此前测试看到的现象一致。</b></li>
+<li>拷贝先下发：all2all 等拷贝做完，all2all 变慢。训练中激活 offload 的拷贝通常先下发（Megatron 的细粒度激活 offload 就是这样），受影响的是关键路径上的 all2all（附录 A）。</li>
+</ul></li>
+</ol>
+<h3>验证：把拷贝换到空闲的 SDMA 引擎</h3>
+<p>先下发 {n_a2a} 次背靠背的 {a2a_mb} MB all2all（CE-Scratch，单独 {a2a_alone_us:,} µs），再用 HSA 接口 <code>hsa_amd_memory_async_copy_on_engine</code> 把 32 MB 的 H2D 或 D2H 放到指定的 SDMA 引擎上。</p>
+{engine_table()}
+<p>数据量和时间都一样，只换了引擎：在 RCCL 在用的引擎 {"/".join(map(str, BUSY))} 上，拷贝带宽只剩 {min(busy_rates)}–{max(busy_rates)}%；在空闲引擎上是 {free_rate}–100%，all2all 也不变慢（≤ {free_x:.2f}×）。<b>所以瓶颈不是带宽，而是同一个引擎上的排队。</b>另外，把 all2all 换成同样大小的卡内拷贝或 GEMM，拷贝先下发也不会让它变慢（多 ≤ {ctrl_us:.0f} µs）。</p>
 
-<h2 id="evidence">验证</h2>
-<h3>显式指定拷贝的引擎</h3>
-<p>先下发 {n_a2a} 次背靠背的 {a2a_mb} MB all2all（WORLD，CE-Scratch，单独 {a2a_us} µs），再用 <code>hsa_amd_memory_async_copy_on_engine</code> 把 32 MB 的 H2D 或 D2H 放到指定引擎。拷贝时间从下发算到 DMA 结束，排队是下发到 DMA 开始的时间。</p>
-{engine_chart()}
-<p class="note">引擎 {"/".join(map(str, BUSY))} 上拷贝要排在全部 all2all 的 batch 后面；空闲引擎上排队约 10 µs，all2all 也不变慢。拷贝运行时 ROCr 报告的空闲引擎掩码是 <code>{engines_free}</code>。</p>
-<h3>对照：all2all 换成卡内拷贝或 GEMM</h3>
-<p>拷贝先下发，all2all 的位置分别放 WORLD all2all、<code>new_group</code> all2all（都是 CE-Scratch）、同样大小的卡内拷贝、bf16 GEMM（不绑定设备）。只有 all2all 被卡住。</p>
-{controls_table()}
-<h3>all2all 晚就绪时</h3>
-<p>{esc(lead_row["model"])} 每卡 {lead_row["tokens"]} token，Megatron 建组方式，拷贝先下发，all2all 在 GPU 上晚 500 µs 就绪（模拟拷贝下发后、all2all 之前的计算）。多出的时间正好少了约 500 µs。</p>
-{lead_tab}
+<h2 id="check">5 如何确认是否是这个原因</h2>
+<ol>
+<li><b>看 all2all 走哪种实现：</b>设置 <code>NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL</code>。日志里出现 <code>AlltoAll impl selected: algo CE-Scratch</code>（或 <code>CE</code>），说明 all2all 用的是 SDMA 引擎，属于本报告的情况；如果是 <code>Direct</code>，就不是这个原因。</li>
+<li><b>看拷贝分到哪个 SDMA 引擎：</b>设置 <code>AMD_LOG_LEVEL=3</code>。日志里 <code>Assigned SDMA engine ... mask=0x1</code> 表示拷贝在引擎 0，和 CE-Scratch 的 all2all 共用。</li>
+<li><b>在自己的环境里跑同样的测试</b>（附录 B 的命令），和第 3 节的表对照：如果 all2all 先下发时拷贝变慢、拷贝先下发时 all2all 多出约一个拷贝的时间，就是这个原因。按训练场景的完整测试方案见 <a href="test-plan.md"><code>test-plan.md</code></a>。</li>
+</ol>
+<p class="note">本报告中 Direct 的数据，是在 <code>init_process_group</code> 传 <code>device_id</code>、用 <code>new_group</code> 建通信器的条件下测的，可以作为对照配置。</p>
 
-<h2 id="train">训练场景结果</h2>
-<p>按一层 MoE 构造：每卡每个 micro-batch 有 N 个 token，EP = 4，按 Megatron 细粒度激活 offload 的时序安排拷贝（offload <code>core_attn</code>、<code>attn_proj</code>、<code>expert_fc1</code>，每个模块的 bf16 输入前向 D2H、反向前 H2D reload）。all2all 字节数 = token × topk × hidden × 2（均衡路由）。</p>
-<div class="tw"><table class="path"><thead><tr><th>场景</th><th>all2all</th><th>同时进行的拷贝</th></tr></thead><tbody>
-<tr><td>前向 dispatch</td><td>dispatch</td><td>D2H：dispatch 之前提交的 attention 侧模块（core_attn、attn_proj）</td></tr>
-<tr><td>前向 dispatch（FP8）</td><td>FP8 dispatch（字节减半）</td><td>同上</td></tr>
-<tr><td>前向 combine</td><td>combine</td><td>D2H：expert_fc1</td></tr>
-<tr><td>反向 combine</td><td>combine 的反向</td><td>H2D：reload expert_fc1</td></tr>
-<tr><td>反向 dispatch</td><td>dispatch 的反向</td><td>H2D：reload attention 侧模块</td></tr>
-<tr><td>1F1B（D2H + H2D）</td><td>all2all</td><td>一个 micro-batch 的 expert D2H，加另一个 micro-batch 的 expert H2D（EP all2all overlap）</td></tr>
+<h2 id="train">附录 A 训练场景</h2>
+<p>按一层 MoE 构造（DeepSeek-V3、Kimi-K2，EP = 4），拷贝按 Megatron 细粒度激活 offload 的时序安排：offload <code>core_attn</code>、<code>attn_proj</code>、<code>expert_fc1</code> 的 bf16 输入，前向 D2H，反向前 H2D 取回；拷贝先下发，all2all 在 GPU 上晚 20 µs 就绪。all2all 字节数 = token × topk × hidden × 2（均衡路由）。</p>
+<div class="tw"><table class="kv"><thead><tr><th>场景</th><th>和 all2all 同时进行的拷贝</th></tr></thead><tbody>
+<tr><td>前向 dispatch / 前向 dispatch（FP8，字节减半）</td><td>D2H：dispatch 之前的 attention 侧模块（core_attn、attn_proj）</td></tr>
+<tr><td>前向 combine</td><td>D2H：expert_fc1</td></tr>
+<tr><td>反向 combine</td><td>H2D：取回 expert_fc1</td></tr>
+<tr><td>反向 dispatch</td><td>H2D：取回 attention 侧模块</td></tr>
+<tr><td>1F1B（D2H + H2D）</td><td>一个 micro-batch 的 expert D2H，加另一个 micro-batch 的 expert H2D</td></tr>
 </tbody></table></div>
-{sizes_table()}
-<h3>Megatron 建组方式、拷贝先下发</h3>
-<p>每卡 2048 token 时 all2all 是 224 MiB，走 CE-Scratch，每次都要等拷贝做完；4096 token 时 448 MiB，走 Direct，基本不受影响，但 FP8 dispatch 又回到 224 MiB，多出的时间最大。</p>
-<h3>DeepSeek-V3</h3>
-{scenario_chart("DeepSeek-V3")}
-<h3>Kimi-K2</h3>
-{scenario_chart("Kimi-K2")}
-<h3>建组方式和下发顺序：DeepSeek-V3 每卡 2048 token 前向 dispatch</h3>
-{config_chart("DeepSeek-V3", 2048, "fwd dispatch")}
-<p class="note">CE 注册窗口在所有大小下都走 SDMA，拷贝先下发时同样被卡住；all2all 先下发时各配置都 ≤ {af_x:.2f}×。</p>
-<h3>全部场景：拷贝先下发时 all2all 多出的时间</h3>
-{results_table()}
-<p class="note">all2all 和拷贝的单独耗时取自 Megatron 建组方式。all2all 先下发时：all2all ≤ {af_x:.2f}×（多出 ≤ {af_us:.0f} µs），拷贝保留 {100 * af_copy:.0f}–100%。原始数据在 <code>data/train/train.jsonl</code>。</p>
-<p><b>折算到训练 step：</b>DeepSeek-V3 每卡 2048 token，每层每个 micro-batch 的 4 次 all2all（前向 dispatch / combine，反向 combine / dispatch）合计最多多出 {sum(dsv3) / 1000:.1f} ms。实际要减去拷贝下发后、all2all 就绪前的那段计算时间，再乘以层数和 micro-batch 数。</p>
+{train_table()}
+<p class="note">Megatron 默认建组时，每卡 ≤ 256 MiB 的 all2all 走 CE-Scratch，每次都要等先下发的拷贝做完：DeepSeek-V3 每卡 2048 token 时每次 all2all 多 {rng(meg, lambda v: f"{v / 1000:.1f}")} ms。每卡 4096 token 时 bf16 all2all 是 448 MiB，自动走 Direct，但 FP8 dispatch 又回到 224 MiB，走 CE-Scratch。传 <code>device_id</code> 建组后所有场景都走 Direct。</p>
 
-<h2 id="plan">测试方案</h2>
-<p>完整内容和命令见 <a href="test-plan.md"><code>test-plan.md</code></a>。结构沿用 RCCL + GEMM 重叠的训练场景方案：每个点测两边单独跑和同时跑，报告 all2all 多出的时间、拷贝保留的速率和被藏住的比例。</p>
-<div class="tw"><table class="path"><thead><tr><th>阶段</th><th>内容</th><th>时长</th></tr></thead><tbody>
-<tr><td>0 环境和路径确认（必做）</td><td>记录版本、<code>init_process_group</code> 是否传 <code>device_id</code>、EP 组怎么建；<code>--path-check</code> 查 all2all 的实现，<code>AMD_LOG_LEVEL=3</code> 查拷贝的引擎；在真实训练里确认 EP all2all 的 <code>impl selected</code></td><td>约 10 分钟</td></tr>
-<tr><td>1 基线和合成矩阵</td><td>all2all 32–256 MiB × 拷贝 16–256 MiB × 方向 × 通信器 × 下发顺序；卡内拷贝和 GEMM 作对照</td><td>约 10 分钟</td></tr>
-<tr><td>2 训练场景（核心）</td><td>上面 6 个场景，换成客户的模型、每卡 token 数、offload 模块和 EP 大小；扫建组方式、通信器、下发顺序和 all2all 就绪时间（<code>--lead-us</code>）</td><td>每种配置约 1 分钟</td></tr>
-<tr><td>3 真实训练验证</td><td>关 offload / 开 offload / 开 offload 且 EP all2all 走 Direct 三组，比较 step time，抓 trace 看每层 all2all 的耗时</td><td>按训练规模</td></tr>
-<tr><td>4 8 卡和跨 tray（可选）</td><td>EP = 8 重复阶段 2 的关键点和阶段 3</td><td>—</td></tr>
-</tbody></table></div>
-<p>判定：all2all 多出的时间小于单独耗时的 5%、拷贝保留 ≥ 90% 为重叠正常；拷贝先下发时多出的时间约等于拷贝剩余时间、且 <code>impl selected</code> 为 CE-Scratch 或 CE，就是本报告的情况。需要客户提供模型配置、每卡 token 数、并行方式、offload 模块、训练框架和建组方式、ROCm / RCCL / torch 版本和关闭 offload 时的 step time。</p>
-
-<h2 id="repro">复现</h2>
-<p class="note">所有 GPU 运行都通过 gpulock 排队。在仓库根目录执行。</p>
+<h2 id="repro">附录 B 复现</h2>
+<p>测试脚本 <code>bench_a2a_h2d_overlap.py</code>（Primus-Turbo <code>benchmark/ops/training/</code>）。第 3 节的数据：</p>
 <pre><code>B=benchmark/ops/training/bench_a2a_h2d_overlap.py
-NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL torchrun --nproc_per_node 4 $B --cases train --path-check --pg-init unbound
+# 看 all2all 走哪种实现
+NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL torchrun --nproc_per_node 4 $B --cases micro --pg-init bound \\
+  --comm world,group --a2a-mb 128,256 --path-check
+# 第 3 节：world = CE-Scratch，group = Direct
+torchrun --nproc_per_node 4 $B --cases micro --pg-init bound --comm world,group --a2a-mb 128,256 \\
+  --copy-mb 16,64,256 --dirs h2d,d2h,both --orders copy,a2a --lead-us 0 --iters 20 --out micro.jsonl
+# 附录 A：Megatron 默认建组（unbound）和传 device_id 建组（bound）
 for pg in unbound bound; do
   torchrun --nproc_per_node 4 $B --cases train --pg-init $pg --out train.jsonl
-done
-torchrun --nproc_per_node 4 $B --cases train --pg-init unbound --comm group --models DeepSeek-V3 \\
-  --tokens 2048 --orders copy --lead-us 500 --out train_lead500.jsonl
-torchrun --nproc_per_node 4 $B --cases micro --pg-init unbound --comm world,group,d2d,gemm \\
-  --a2a-mb 64,256 --copy-mb 16,256 --dirs h2d,both --orders copy,a2a --out micro.jsonl
-torchrun --nproc_per_node 4 agent_docs/MI455X/a2a-h2d-overlap/scripts/probe_hsa_engine.py --engines 0,1,2,3,8,15
-python3 agent_docs/MI455X/a2a-h2d-overlap/scripts/make_report.py</code></pre>
+done</code></pre>
+<p class="note">报告由 <code>agent_docs/MI455X/a2a-h2d-overlap/scripts/make_report.py</code> 从 <code>data/</code> 下的原始数据生成，第 3 节的数据在 <code>data/customer/</code>。</p>
 </main>
 </body>
 </html>
@@ -599,46 +632,49 @@ python3 agent_docs/MI455X/a2a-h2d-overlap/scripts/make_report.py</code></pre>
 
 
 CSS = """
-:root{--bg:#fff;--fg:#1f2328;--muted:#59636e;--line:#d1d9e0;--soft:rgba(127,127,127,.08);--sdma:#1971c2;--cu:#2f9e44;--base:#e8590c;--gray:#8c959f;--flag:#74c0fc}
-@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;--line:#3d444d;--sdma:#58a6ff;--cu:#56d364;--base:#ff8a3d;--gray:#8b949e;--flag:#1f6feb}}
+:root{--bg:#fff;--fg:#1f2328;--muted:#59636e;--line:#d1d9e0;--soft:rgba(127,127,127,.08);--sdma:#1971c2;--cu:#2f9e44;--base:#e8590c;--bad:#c92a2a}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;--line:#3d444d;--sdma:#58a6ff;--cu:#56d364;--base:#ff8a3d;--bad:#ff6b6b}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 -apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC","Microsoft YaHei",sans-serif}
-main{max-width:1080px;margin:0 auto;padding:36px 22px 72px}
+main{max-width:1120px;margin:0 auto;padding:36px 22px 72px}
 h1{font-size:26px;font-weight:600;margin:0 0 6px;line-height:1.3}
 h2{font-size:20px;font-weight:600;margin:44px 0 10px;padding-top:14px;border-top:1px solid var(--line)}
-h3{font-size:16px;font-weight:600;margin:28px 0 4px}
+h3{font-size:16px;font-weight:600;margin:28px 0 6px}
 p{margin:8px 0}
 a{color:var(--sdma)}
 .sub,.note{color:var(--muted);font-size:13px}
-ul{padding-left:22px;margin:8px 0}
-li{margin:4px 0}
+.cap{font-size:13px;font-weight:600;margin:14px 0 0}
+ul,ol{padding-left:22px;margin:8px 0}
+li{margin:5px 0}
 nav{font-size:14px;margin:14px 0 0;display:flex;flex-wrap:wrap;gap:6px 16px}
 nav a{text-decoration:none}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:12px 0}
-.card{border:1px solid var(--line);border-radius:8px;padding:10px 14px}
-.card b{display:block;font-weight:600}
-.card .big{display:block;font-size:26px;font-weight:600;color:var(--sdma);line-height:1.3}
-.card span{color:var(--muted);font-size:13px}
 .legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;color:var(--muted);margin:6px 0 4px}
 .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
-.sw.h2d,.sw.t4k,.sw.a2afirst{background:var(--sdma)}.sw.d2h{background:var(--cu)}.sw.t2k,.sw.copyfirst{background:var(--base)}
-.cw{overflow-x:auto;margin:4px 0 6px}
+.sw.a2a{background:var(--base)}.sw.copy{background:var(--sdma)}.sw.wait{background:var(--muted);opacity:.35}
+.cw{overflow-x:auto;margin:2px 0 6px}
 svg.chart{width:100%;min-width:640px;height:auto;display:block}
 svg text{fill:var(--fg);font-size:12px}
-svg .tick{fill:var(--muted);font-size:11px}
-svg .val{fill:var(--muted);font-size:10.5px}
+svg .lt{font-weight:600}
+svg .ls,svg .tick{fill:var(--muted);font-size:11px}
+svg .val{fill:var(--muted);font-size:11px}
 svg .grid{stroke:var(--line);stroke-width:1}
 svg .grid.zero{stroke:var(--muted)}
-svg .hit{fill:transparent}
-svg g:hover .hit{fill:var(--soft)}
-svg .bar.h2d,svg .bar.t4k,svg .bar.a2afirst{fill:var(--sdma)}svg .bar.d2h{fill:var(--cu)}svg .bar.t2k,svg .bar.copyfirst{fill:var(--base)}
+svg .sep{stroke:var(--line);stroke-dasharray:2 3}
+svg .bar.a2a{fill:var(--base)}svg .bar.copy{fill:var(--sdma)}svg .bar.wait{opacity:.3}
 .tw{overflow-x:auto;margin:8px 0}
 table{border-collapse:collapse;font-size:13px;width:100%}
 th,td{padding:5px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap;vertical-align:top}
-th:first-child,td:first-child{text-align:left}
-th{font-weight:600;color:var(--muted);vertical-align:bottom}
-table.path td,table.path th{white-space:normal;text-align:left}
-table.results th{white-space:normal;min-width:72px}
+th{font-weight:600;color:var(--muted);vertical-align:bottom;text-align:center}
+td small{color:var(--muted);font-size:11.5px}
+table.res td:nth-child(-n+2){text-align:left}
+table.res th.grp{border-bottom:2px solid var(--line);color:var(--fg)}
+table.res tr.gs td{border-top:2px solid var(--line)}
+table.sum td{white-space:normal;text-align:left}
+table.sum td.ok{color:var(--cu);font-weight:600}
+table.sum td.bad{color:var(--bad);font-weight:600}
+table.kv td{white-space:normal;text-align:left}
+table.kv td:first-child{white-space:nowrap;color:var(--muted);width:1%}
+table.kv th{text-align:left}
 .tag{padding:1px 6px;border-radius:3px;font-size:12px;color:#fff;white-space:nowrap}
 .tag.sdma{background:var(--base)}.tag.cu{background:var(--cu)}
 b{font-weight:600}

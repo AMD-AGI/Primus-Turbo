@@ -1,0 +1,88 @@
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+W1202 02:56:53.340000 24 torch/distributed/run.py:982] 
+W1202 02:56:53.340000 24 torch/distributed/run.py:982] *****************************************
+W1202 02:56:53.340000 24 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1202 02:56:53.340000 24 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/rocm_sdk/__init__.py:179: UserWarning: The program was compiled against a ROCm version matching '10\.3\.0a20261124' but the installed ROCm version in this Python environment is 10.2.0a20261011. This incompatibility may result in unexpected behavior
+  warnings.warn(
+world 4, pg-init bound, host NUMA local, offload ['core_attn', 'attn_proj', 'expert_fc1']
+point                                  comm  order         a2a    alone        copy    alone  a2a x  a2a +us copy % hidden
+h2d 16MiB                              world copy       128MiB      149   16MiB H2D      201   2.25      187   100%     9%
+h2d 16MiB                              world a2a        128MiB      149   16MiB H2D      201   1.07       10    69%    40%
+h2d 16MiB                              group copy       128MiB      187   16MiB H2D      201   1.04        8   100%   100%
+h2d 16MiB                              group a2a        128MiB      187   16MiB H2D      201   1.04        8   100%   100%
+h2d 64MiB                              world copy       128MiB      149   64MiB H2D      784   6.15      769   100%    10%
+h2d 64MiB                              world a2a        128MiB      149   64MiB H2D      784   1.06        9    90%    42%
+h2d 64MiB                              group copy       128MiB      187   64MiB H2D      784   1.07       13   100%   100%
+h2d 64MiB                              group a2a        128MiB      187   64MiB H2D      784   1.07       13   100%   100%
+h2d 256MiB                             world copy       128MiB      149  256MiB H2D     3116  21.25     3025   103%    61%
+h2d 256MiB                             world a2a        128MiB      149  256MiB H2D     3116   1.04        6    99%    73%
+h2d 256MiB                             group copy       128MiB      187  256MiB H2D     3116   1.08       14   100%   100%
+h2d 256MiB                             group a2a        128MiB      187  256MiB H2D     3116   1.08       16   100%   100%
+d2h 16MiB                              world copy       128MiB      149   16MiB D2H      208   2.29      192   100%    10%
+d2h 16MiB                              world a2a        128MiB      149   16MiB D2H      208   1.00       -0    69%    37%
+d2h 16MiB                              group copy       128MiB      187   16MiB D2H      208   1.03        6   100%   100%
+d2h 16MiB                              group a2a        128MiB      187   16MiB D2H      208   1.04        7    99%    99%
+d2h 64MiB                              world copy       128MiB      149   64MiB D2H      811   6.33      797   100%    10%
+d2h 64MiB                              world a2a        128MiB      149   64MiB D2H      811   1.00       -1    89%    36%
+d2h 64MiB                              group copy       128MiB      187   64MiB D2H      811   1.04        7   100%    99%
+d2h 64MiB                              group a2a        128MiB      187   64MiB D2H      811   1.03        6   100%    99%
+d2h 256MiB                             world copy       128MiB      149  256MiB D2H     3226  22.51     3214   100%     9%
+d2h 256MiB                             world a2a        128MiB      149  256MiB D2H     3226   1.01        2    97%    38%
+d2h 256MiB                             group copy       128MiB      187  256MiB D2H     3226   1.02        4   100%    99%
+d2h 256MiB                             group a2a        128MiB      187  256MiB D2H     3226   1.03        5   100%    99%
+both 16MiB                             world copy       128MiB      149 32MiB H2D+D2H      301   2.72      256   100%    29%
+both 16MiB                             world a2a        128MiB      149 32MiB H2D+D2H      301   1.03        4    77%    39%
+both 16MiB                             group copy       128MiB      187 32MiB H2D+D2H      301   1.06       12   100%   100%
+both 16MiB                             group a2a        128MiB      187 32MiB H2D+D2H      301   1.06       11   100%    99%
+both 64MiB                             world copy       128MiB      149 128MiB H2D+D2H     1186   8.63     1140   100%    30%
+both 64MiB                             world a2a        128MiB      149 128MiB H2D+D2H     1186   1.03        4    93%    40%
+both 64MiB                             group copy       128MiB      187 128MiB H2D+D2H     1186   1.05       10   100%   100%
+both 64MiB                             group a2a        128MiB      187 128MiB H2D+D2H     1186   1.05       10   100%   101%
+both 256MiB                            world copy       128MiB      149 512MiB H2D+D2H     4721  32.36     4684   100%    25%
+both 256MiB                            world a2a        128MiB      149 512MiB H2D+D2H     4721   1.03        5    98%    39%
+both 256MiB                            group copy       128MiB      187 512MiB H2D+D2H     4721   1.05        9   100%   100%
+both 256MiB                            group a2a        128MiB      187 512MiB H2D+D2H     4721   1.05       10   100%    98%
+h2d 16MiB                              world copy       256MiB      248   16MiB H2D      201   1.76      188   100%     7%
+h2d 16MiB                              world a2a        256MiB      248   16MiB H2D      201   1.04       11    57%    47%
+h2d 16MiB                              group copy       256MiB      315   16MiB H2D      201   1.01        3    98%    98%
+h2d 16MiB                              group a2a        256MiB      315   16MiB H2D      201   1.01        2    98%    99%
+h2d 64MiB                              world copy       256MiB      248   64MiB H2D      784   4.11      771   100%     5%
+h2d 64MiB                              world a2a        256MiB      248   64MiB H2D      784   1.05       12    84%    39%
+h2d 64MiB                              group copy       256MiB      315   64MiB H2D      784   1.04       11   100%   101%
+h2d 64MiB                              group a2a        256MiB      315   64MiB H2D      784   1.04       11   100%   100%
+h2d 256MiB                             world copy       256MiB      248  256MiB H2D     3116  13.56     3111   100%     2%
+h2d 256MiB                             world a2a        256MiB      248  256MiB H2D     3116   1.04       11    96%    51%
+h2d 256MiB                             group copy       256MiB      315  256MiB H2D     3116   1.04       12   100%   100%
+h2d 256MiB                             group a2a        256MiB      315  256MiB H2D     3116   1.04       12   100%   103%
+d2h 16MiB                              world copy       256MiB      248   16MiB D2H      208   1.79      195   100%     6%
+d2h 16MiB                              world a2a        256MiB      248   16MiB D2H      208   1.01        1    57%    43%
+d2h 16MiB                              group copy       256MiB      315   16MiB D2H      208   1.01        2    97%    99%
+d2h 16MiB                              group a2a        256MiB      315   16MiB D2H      208   1.00        0    97%   100%
+d2h 64MiB                              world copy       256MiB      248   64MiB D2H      811   4.22      798   100%     5%
+d2h 64MiB                              world a2a        256MiB      248   64MiB D2H      811   1.01        3    84%    36%
+d2h 64MiB                              group copy       256MiB      315   64MiB D2H      811   1.01        3   100%    99%
+d2h 64MiB                              group a2a        256MiB      315   64MiB D2H      811   1.01        2   100%    99%
+d2h 256MiB                             world copy       256MiB      248  256MiB D2H     3226  13.98     3214   100%     5%
+d2h 256MiB                             world a2a        256MiB      248  256MiB D2H     3226   1.00        1    95%    36%
+d2h 256MiB                             group copy       256MiB      315  256MiB D2H     3226   1.00        1   100%    99%
+d2h 256MiB                             group a2a        256MiB      315  256MiB D2H     3226   1.01        2   100%    98%
+both 16MiB                             world copy       256MiB      248 32MiB H2D+D2H      301   2.02      252    99%    19%
+both 16MiB                             world a2a        256MiB      248 32MiB H2D+D2H      301   1.03        8    66%    36%
+both 16MiB                             group copy       256MiB      315 32MiB H2D+D2H      301   1.02        5   100%    98%
+both 16MiB                             group a2a        256MiB      315 32MiB H2D+D2H      301   1.02        6   100%    98%
+both 64MiB                             world copy       256MiB      248 128MiB H2D+D2H     1186   5.52     1120   100%    27%
+both 64MiB                             world a2a        256MiB      248 128MiB H2D+D2H     1186   1.02        4    88%    37%
+both 64MiB                             group copy       256MiB      315 128MiB H2D+D2H     1186   1.02        7   100%   100%
+both 64MiB                             group a2a        256MiB      315 128MiB H2D+D2H     1186   1.02        6   100%   101%
+both 256MiB                            world copy       256MiB      248 512MiB H2D+D2H     4721  19.82     4661   100%    24%
+both 256MiB                            world a2a        256MiB      248 512MiB H2D+D2H     4721   1.03        7    97%    36%
+both 256MiB                            group copy       256MiB      315 512MiB H2D+D2H     4721   1.02        6   100%   100%
+both 256MiB                            group a2a        256MiB      315 512MiB H2D+D2H     4721   1.02        6   100%    99%
