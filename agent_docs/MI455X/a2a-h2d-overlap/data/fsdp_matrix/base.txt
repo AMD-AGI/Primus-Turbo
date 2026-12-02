@@ -1,0 +1,16 @@
+PROG solo       AG               AG=820.9GB/s 100.0%
+PROG solo       RS               RS=935.4GB/s 100.0%
+PROG solo       H2D              H2D=88.3GB/s 100.0%
+PROG solo       D2H              D2H=83.3GB/s 100.0%
+PROG solo       GEMM             GEMM=2168.5TF 100.0%
+PROG comm+copy  AG+H2D           AG=821.2GB/s 100.0%  H2D=83.2GB/s 94.2%
+PROG comm+copy  AG+D2H           AG=827.1GB/s 100.8%  D2H=78.7GB/s 94.5%
+PROG comm+copy  RS+H2D           RS=891.5GB/s 95.3%  H2D=88.3GB/s 100.0%
+PROG comm+copy  RS+D2H           RS=930.8GB/s 99.5%  D2H=83.2GB/s 99.9%
+PROG comm+comp  AG+GEMM          AG=651.4GB/s 79.4%  GEMM=1906.6TF 87.9%
+PROG comm+comp  RS+GEMM          RS=624.6GB/s 66.8%  GEMM=1064.5TF 49.1%
+PROG comp+copy  GEMM+H2D         GEMM=2158.0TF 99.5%  H2D=88.3GB/s 100.0%
+PROG comp+copy  GEMM+D2H         GEMM=2162.6TF 99.7%  D2H=83.3GB/s 100.0%
+PROG triple     AG+GEMM+D2H      AG=650.3GB/s 79.2%  GEMM=1889.3TF 87.1%  D2H=77.5GB/s 93.0%
+PROG triple     RS+GEMM+D2H      RS=621.4GB/s 66.4%  GEMM=1056.8TF 48.7%  D2H=83.2GB/s 99.9%
+PROG triple     RS+GEMM+H2D      RS=620.8GB/s 66.4%  GEMM=1068.6TF 49.3%  H2D=88.6GB/s 100.3%
