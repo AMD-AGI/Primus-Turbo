@@ -47,6 +47,11 @@ from typing import Optional, Sequence, Tuple, Union
 import jax
 import jax.core
 import jax.numpy as jnp
+from jax.ad_checkpoint import checkpoint_name
+
+# Remat name of the dispatch handle kept for the backward combine: a remat policy that saves it (e.g.
+# save_only_these_names(DISPATCH_HANDLE_NAME)) keeps the backward pass from re-running the dispatch to rebuild it.
+DISPATCH_HANDLE_NAME = "deepep_dispatch"
 
 import primus_turbo.common.envs as envs
 from primus_turbo.jax.deep_ep import runtime as deep_ep_runtime
@@ -804,7 +809,7 @@ def _moe_dispatch_fwd(
         num_worst_tokens=num_worst_tokens,
     )
 
-    ctx = (handle,)
+    ctx = (checkpoint_name(handle, DISPATCH_HANDLE_NAME),)
     return (recv_x, recv_topk_idx, recv_topk_weights, handle), ctx
 
 
@@ -900,7 +905,7 @@ def _moe_dispatch_fp8_fwd(
         num_worst_tokens=num_worst_tokens,
     )
     recv_x = _dequantize_fp8_1x128(recv_q, recv_scales, x.dtype)
-    return (recv_x, recv_topk_idx, recv_topk_weights, handle), (handle,)
+    return (recv_x, recv_topk_idx, recv_topk_weights, handle), (checkpoint_name(handle, DISPATCH_HANDLE_NAME),)
 
 
 def _moe_dispatch_fp8_bwd(num_experts, expert_alignment, config, num_worst_tokens, ctx, grad_output):
