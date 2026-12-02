@@ -71,7 +71,7 @@ def _launch_grouped_bf16_variable_k(
     frag_pipeline: Constexpr[int] = 1,
     split_bar: Constexpr[int] = 0,
     k_tiles_const: Constexpr[int] = 0,
-    # `c_off` is `g_idx * C_GRP_ELEMS + blk_n * ldc + blk_k`, so the stride and the per-expert
+    # `c_off` is `_c_grp(g_idx) + blk_n * ldc + blk_k`, so the stride and the per-expert
     # span must move TOGETHER or the store walks off the allocation; the entry point derives
     # `C_GRP_ELEMS` from this value and checks `out` against it.
     out_ldc: Constexpr[int] = 0,
