@@ -42,6 +42,7 @@ from __future__ import annotations
 import functools
 import warnings
 import weakref
+from collections.abc import Sequence
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -1096,7 +1097,7 @@ _NT_COMPILED: dict = {}
 
 
 def _nt_launch(args: tuple):
-    return _cached_launch(_launch_grouped_gemm_bf16_nt, _NT_COMPILED, 10, args)
+    return _cached_launch(_launch_grouped_gemm_bf16_nt, _NT_COMPILED, 16, args)
 
 
 def _nt_tail(
@@ -1229,6 +1230,50 @@ def _resolve_padded_operands(a, b, K: int, N: int, G: int, experiment: bool, who
                 f"{tuple(b.stride())} for shape {tuple(b.shape)}."
             )
     return a_ld, b_ld
+
+
+# The NT / NN weight may come in up to this many segments (the launcher's segment arguments): each
+# segment is a [G_s, ...] tensor holding groups [sum(G_0..G_{s-1}), sum(G_0..G_s)), e.g. an MoE
+# layer's own experts and its replica slots. Group g's slab is addressed from segment 0's pointer
+# plus a 64-bit offset written into the TDM descriptor, so the segments may sit anywhere.
+MAX_SEGMENTS = 4
+
+
+def _weight_segments(b, who: str):
+    """``(ref, G, seg_args, n_segs)`` for a weight given as one 3D tensor or as a sequence of segments
+    that agree in every dim but the first, in dtype, device and (if they hold groups) strides. ``ref``
+    is the first segment that holds groups, whose address and strides the kernel takes: it reads
+    group g at ``ref.data_ptr() + g * group bytes + seg_delta(g)``. ``G`` is the total group count and
+    ``seg_args`` the launcher's ``seg_first1..3, seg_delta1..3``."""
+    if isinstance(b, torch.Tensor):
+        return b, b.shape[0], (0, 0, 0, 0, 0, 0), 1
+    segs = list(b)
+    if not 1 <= len(segs) <= MAX_SEGMENTS:
+        raise ValueError(f"{who}: 1 to {MAX_SEGMENTS} weight segments, got {len(segs)}")
+    # An empty segment is never read, and its strides are whatever the allocator left.
+    ref = next((s for s in segs if s.dim() == 3 and s.shape[0] > 0), segs[0])
+    for s in segs:
+        if s.dim() != 3 or s.shape[1:] != ref.shape[1:] or (s.shape[0] and s.stride() != ref.stride()):
+            raise ValueError(
+                f"{who}: weight segments must be 3D and agree in shape and strides but for the "
+                f"group count; got {tuple(s.shape)} / {tuple(s.stride())} against "
+                f"{tuple(ref.shape)} / {tuple(ref.stride())}"
+            )
+        if s.dtype != ref.dtype or s.device != ref.device:
+            raise ValueError(f"{who}: weight segments differ in dtype or device")
+        if s.shape[0] and s.data_ptr() % 16:
+            raise ValueError(f"{who}: every weight segment must be 16-byte aligned")
+    grp_bytes = ref.stride(0) * ref.element_size()
+    # The segments before `ref` are empty, so `ref` starts at group 0 and its own offset is 0.
+    base = ref.data_ptr()
+    firsts, deltas, G = [], [], segs[0].shape[0]
+    for s in segs[1:]:
+        firsts.append(G)
+        deltas.append(s.data_ptr() - base - G * grp_bytes)
+        G += s.shape[0]
+    # Unused slots are never read (`n_segs` gates them at compile time).
+    pad = MAX_SEGMENTS - len(segs)
+    return ref, G, tuple(firsts + [0] * pad + deltas + [0] * pad), len(segs)
 
 
 def _check_sched_style(
@@ -1519,7 +1564,7 @@ def grouped_gemm_bf16_nt_supported(N: int, K: int, avg_m: int = 0, n_groups: int
 
 def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
     a: torch.Tensor,
-    b: torch.Tensor,
+    b: torch.Tensor | Sequence[torch.Tensor],
     group_offs: torch.Tensor,
     out_dtype: torch.dtype = torch.bfloat16,
     BLOCK_M: int = 0,
@@ -1602,11 +1647,13 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
     # Half-height wave grid on tiles of at most tile_m / 2 rows; see the launcher's `nt_half`. 0 = off.
     nt_half: int = 0,
 ) -> torch.Tensor:
-    """Grouped NT forward: ``out[rows] = a[rows] @ b[g].T`` for the expert owning each run."""
+    """Grouped NT forward: ``out[rows] = a[rows] @ b[g].T`` for the expert owning each run. ``b`` may
+    be a sequence of up to ``MAX_SEGMENTS`` weight segments (see ``_weight_segments``)."""
+    b, G, seg_args, n_segs = _weight_segments(b, "grouped_gemm_bf16_nt_flydsl_kernel")
     assert a.dim() == 2 and b.dim() == 3, f"a must be 2-D and b 3-D, got {a.dim()}/{b.dim()}"
     assert a.dtype == b.dtype and a.dtype in _F16, f"16-bit float operands only, got {a.dtype}/{b.dtype}"
     TOTAL_M, K = a.shape
-    G, N, Kb = b.shape
+    _, N, Kb = b.shape
     a_ld, b_ld = _resolve_padded_operands(
         a, b, K, N, G, i_am_running_an_experiment, "grouped_gemm_bf16_nt_flydsl_kernel"
     )
@@ -1774,6 +1821,9 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
             a_ld,
             b_ld,
             out_ldc or N,  # K, i32_n, i32_lda, i32_ldb, i32_ldc
+        )
+        + seg_args
+        + (
             m_upper,
             G,
             (N + tile_n - 1) // tile_n,
@@ -1784,6 +1834,7 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
             m_warp,
             n_warp,
             num_buffers,
+            n_segs,
             1 if a.dtype == torch.float16 else 0,  # is_f16
             GROUP_M,
             num_xcd,
@@ -1970,6 +2021,9 @@ def _nn_native_launch(
     nt_c1=0,
     mv_dec=0,
     nt_half=0,
+    G=None,
+    seg_args=(0, 0, 0, 0, 0, 0),
+    n_segs=1,
 ):
     tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers = cfg
     if wave_grid < 0:
@@ -1980,7 +2034,8 @@ def _nn_native_launch(
         sched_style, split_bar, 1, False, i_have_read_the_hold, "grouped_gemm_bf16_nn_flydsl_kernel"
     )
     TOTAL_M = a.shape[0]
-    G, Kred, Nout = b.shape
+    _, Kred, Nout = b.shape
+    G = b.shape[0] if G is None else G
     _depth = _k_depth_reason(Kred, tile_k, num_buffers)
     assert _depth is None, f"grouped_gemm_bf16_nn_flydsl_kernel: {_depth}"
     if not _head_pipe_ok(head_pipe, cfg, lds_cosched, split_bar, 1, Kred % tile_k, 0):
@@ -2015,6 +2070,9 @@ def _nn_native_launch(
             Kred,
             Nout,
             out_ldc or Nout,  # K, i32_n, i32_lda, i32_ldb, i32_ldc
+        )
+        + seg_args
+        + (
             m_upper,
             G,
             (Nout + tile_n - 1) // tile_n,
@@ -2025,6 +2083,7 @@ def _nn_native_launch(
             m_warp,
             n_warp,
             num_buffers,
+            n_segs,
             1 if a.dtype == torch.float16 else 0,  # is_f16
             GROUP_M,
             num_xcd,
@@ -2081,7 +2140,7 @@ def _nn_native_launch(
 
 def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
     a: torch.Tensor,
-    b: torch.Tensor,
+    b: torch.Tensor | Sequence[torch.Tensor],
     group_offs: torch.Tensor,
     out_dtype: torch.dtype = torch.bfloat16,
     BLOCK_M: int = 0,
@@ -2155,10 +2214,13 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
     nt_half: int = 0,
     **kw,
 ) -> torch.Tensor:
-    """Grouped NN: ``out[rows] = a[rows] @ b[g]`` for the expert g owning each row run."""
+    """Grouped NN: ``out[rows] = a[rows] @ b[g]`` for the expert g owning each row run. ``b`` may be a
+    sequence of up to ``MAX_SEGMENTS`` weight segments (see ``_weight_segments``)."""
     global _NN_TRANSPOSE_WARNED
+    segs = None if isinstance(b, torch.Tensor) else list(b)
+    b, G, seg_args, n_segs = _weight_segments(b, "grouped_gemm_bf16_nn_flydsl_kernel")
     assert a.dim() == 2 and b.dim() == 3, f"a must be [M,K] and b [G,K,N], got {a.dim()}/{b.dim()}"
-    G, Kb, N = b.shape
+    _, Kb, N = b.shape
     assert Kb == a.shape[1], f"b K={Kb} != a K={a.shape[1]}"
 
     if b_nt is None and native:
@@ -2303,6 +2365,9 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
                 nt_c1=nt_c1,
                 mv_dec=mv_dec,
                 nt_half=nt_half,
+                G=G,
+                seg_args=seg_args,
+                n_segs=n_segs,
             )
             return out[:, :N] if out_ldc else out
         if out_ldc:
@@ -2341,8 +2406,10 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
                 RuntimeWarning,
                 stacklevel=2,
             )
-        b_nt = make_nn_weight_nt(b)
+        b_nt = make_nn_weight_nt(b) if segs is None else [make_nn_weight_nt(s) for s in segs]
     else:
+        if segs is not None:
+            raise ValueError("grouped_gemm_bf16_nn_flydsl_kernel: b_nt is not taken with weight segments")
         assert b_nt.shape == (G, N, Kb), (
             f"b_nt must be make_nn_weight_nt(b) of shape {(G, N, Kb)}, got {tuple(b_nt.shape)}. "
             f"Passing b itself computes garbage of the right shape when N == K."
@@ -2489,27 +2556,34 @@ def _keyed_kwargs(kind: str, key: tuple, G: int, n_pos: int, kw: dict) -> dict:
     return {}
 
 
+def _segments_shape(b) -> tuple | None:
+    """``(G, dim 1, dim 2)`` of a weight given as one tensor or as segments, or None if it is not 3D;
+    segments key the same tuning row as the one tensor that holds all their groups."""
+    segs = [b] if isinstance(b, torch.Tensor) else list(b)
+    if not segs or any(s.dim() != 3 for s in segs):
+        return None
+    return (sum(s.shape[0] for s in segs), segs[0].shape[1], segs[0].shape[2])
+
+
 @functools.wraps(_grouped_gemm_bf16_nt_flydsl_kernel_entry, assigned=("__doc__",), updated=())
 def grouped_gemm_bf16_nt_flydsl_kernel(
-    a: torch.Tensor, b: torch.Tensor, group_offs: torch.Tensor, *args, **kw
+    a: torch.Tensor, b: torch.Tensor | Sequence[torch.Tensor], group_offs: torch.Tensor, *args, **kw
 ):
-    if a.dim() == 2 and b.dim() == 3:
-        G = b.shape[0]
-        kw.update(
-            _keyed_kwargs("nt", (b.shape[1], b.shape[2], max(1, a.shape[0] // max(G, 1))), G, len(args), kw)
-        )
+    shape = _segments_shape(b)
+    if a.dim() == 2 and shape is not None:
+        G, N, K = shape
+        kw.update(_keyed_kwargs("nt", (N, K, max(1, a.shape[0] // max(G, 1))), G, len(args), kw))
     return _grouped_gemm_bf16_nt_flydsl_kernel_entry(a, b, group_offs, *args, **kw)
 
 
 @functools.wraps(_grouped_gemm_bf16_nn_flydsl_kernel_entry, assigned=("__doc__",), updated=())
 def grouped_gemm_bf16_nn_flydsl_kernel(
-    a: torch.Tensor, b: torch.Tensor, group_offs: torch.Tensor, *args, **kw
+    a: torch.Tensor, b: torch.Tensor | Sequence[torch.Tensor], group_offs: torch.Tensor, *args, **kw
 ):
-    if a.dim() == 2 and b.dim() == 3:
-        G = b.shape[0]
-        kw.update(
-            _keyed_kwargs("nn", (b.shape[2], b.shape[1], max(1, a.shape[0] // max(G, 1))), G, len(args), kw)
-        )
+    shape = _segments_shape(b)
+    if a.dim() == 2 and shape is not None:
+        G, K, N = shape
+        kw.update(_keyed_kwargs("nn", (N, K, max(1, a.shape[0] // max(G, 1))), G, len(args), kw))
     return _grouped_gemm_bf16_nn_flydsl_kernel_entry(a, b, group_offs, *args, **kw)
 
 
