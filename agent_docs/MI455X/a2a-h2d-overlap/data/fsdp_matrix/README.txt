@@ -30,3 +30,18 @@ median of 10 iterations, rank 0; % is of the component alone.
                   HSA_ENABLE_SDMA_RECOMMENDED_ENG=0, HSA_ENABLE_SDMA_GANG=0, HSA_ENABLE_PEER_SDMA=0 (the ROCr knobs that
                   could move RCCL's peer copies off engine 0). None changes anything: copy-first AG stays 5-7%,
                   copies next to the all-gather 94-96%. HIP has no engine-selection knob (strings of libamdhip64).
+  gemm/           the scenarios where the GEMM loses most (AG+GEMM, RS+GEMM and the three triples), image
+                  amdprimus/amdprimus:tas-20261126 (torch 2.14 built for ROCm 10.2.0a20261011, the same HIP / RCCL
+                  2.32.3 runtime as tas-20261201, whose torch is built for 10.3):
+                    base_1126/        the bench unmodified, KINDS=solo,comm+comp,triple, 3 runs (same numbers as tas-20261201)
+                    trace_kernels.txt rocprofv3 kernel summary (needs ROCPROF_TMPDIR off the container /tmp: its ring
+                                      buffer mmap fails there with errno 22). GEMM: 576 workgroups x 266 KB LDS (one per
+                                      CU); RCCL reduce-scatter: 256 CTAs x 84 KB LDS, so the two cannot share a CU and
+                                      serialize; the CE-Scratch all-gather runs two 256-workgroup blit kernels per call.
+                    screen/           one run per variant (variants.txt); bench copy switches, not kept here:
+                                        AG_INPLACE=1   all-gather input is the rank's slice of its output (as FSDP2 does)
+                                        COMM_MODE=ce   all-gather on the CTA_POLICY_ZERO communicator over registered windows
+                                        RS_MODE=a2a    reduce-scatter as all_to_all_single on that communicator (copy engines)
+                                                       plus torch.sum of the world received chunks on the comm stream
+                                        DEBUG_CLR_LIMIT_BLIT_WG, NCCL_MAX_NCHANNELS as set
+                    confirm/          the five kept variants, 3 runs alternating, KINDS=solo,comm+comp,triple,comm+copy,copy+comm

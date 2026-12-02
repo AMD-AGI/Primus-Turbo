@@ -1,0 +1,18 @@
+rocprofv3 --kernel-trace, one rank, bench defaults, KINDS=solo,comm+comp,triple (profiler on: AG alone 623 GB/s instead of 829)
+count  median_us  workgroups  threads/wg  LDS_bytes  VGPR  kernel
+  416      211.1         256         256      85504   256  ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>)
+  312      299.0         576         128     272384   512  Cijk_Ailk_Bljk_BBS_BH_UserArgs_MT256x256x128_MI16x16x1_SN_LDSB0_AFC0_AG0_AGGSUA0_AGNTAB0_AFEM1_AFEM1_ASEM1_BL1_BS1_CD2_4
+  131       50.0           1         256      85504   256  ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>)
+  312       76.2         256         512          0     8  __amd_rocclr_copyBuffer
+  624        9.5           1           1          0     8  __amd_rocclr_batchMemOp
+  312       21.5         256         512          0     8  __amd_rocclr_copyBufferBatch
+  967        6.1         256         256          0     8  __amd_rocclr_fillBufferUnAligned
+ 1259        4.7           1         512          0     8  __amd_rocclr_copyBuffer
+  996        4.1           1        1024          0     8  __amd_rocclr_copyBuffer
+  783        5.2           1         256          0     8  __amd_rocclr_fillBufferUnAligned
+    6       51.3        2048         256          0    32  void at::native::(anonymous namespace)::distribution_elementwise_grid_stride_kernel<float, 4, at::native::templates::cud
+  131        3.7           1         256          0     8  void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul> >(int, at::nati
+    1        7.4          13         256          0     8  __amd_rocclr_fillBufferUnAligned
+    1        6.9           1         256          0     8  __amd_rocclr_initHeap
+    1        6.5          25         256          0     8  __amd_rocclr_fillBufferUnAligned
+    1        6.0           2         256          0     8  __amd_rocclr_fillBufferUnAligned

@@ -1,0 +1,19 @@
+CHECK PASS ce ['AG'] rs_mode=a2a ag_inplace=True
+PROG solo       AG               AG=1236.9GB/s 100.0%
+PROG solo       RS               RS=892.4GB/s 100.0%
+PROG solo       H2D              H2D=89.4GB/s 100.0%
+PROG solo       D2H              D2H=83.3GB/s 100.0%
+PROG solo       GEMM             GEMM=2154.6TF 100.0%
+PROG comm+copy  AG+H2D           AG=1220.1GB/s 98.6%  H2D=85.4GB/s 95.5%
+PROG comm+copy  AG+D2H           AG=1235.5GB/s 99.9%  D2H=80.0GB/s 96.0%
+PROG comm+copy  RS+H2D           RS=884.6GB/s 99.1%  H2D=84.2GB/s 94.2%
+PROG comm+copy  RS+D2H           RS=893.4GB/s 100.1%  D2H=79.1GB/s 95.0%
+PROG copy+comm  H2D+AG           H2D=88.4GB/s 98.9%  AG=61.6GB/s 5.0%
+PROG copy+comm  D2H+AG           D2H=83.2GB/s 99.9%  AG=59.5GB/s 4.8%
+PROG copy+comm  H2D+RS           H2D=88.7GB/s 99.2%  RS=61.8GB/s 6.9%
+PROG copy+comm  D2H+RS           D2H=83.3GB/s 100.0%  RS=58.5GB/s 6.6%
+PROG comm+comp  AG+GEMM          AG=993.2GB/s 80.3%  GEMM=2047.2TF 95.0%
+PROG comm+comp  RS+GEMM          RS=683.3GB/s 76.6%  GEMM=1890.9TF 87.8%
+PROG triple     AG+GEMM+D2H      AG=981.1GB/s 79.3%  GEMM=2036.4TF 94.5%  D2H=79.4GB/s 95.3%
+PROG triple     RS+GEMM+D2H      RS=672.6GB/s 75.4%  GEMM=1892.4TF 87.8%  D2H=77.7GB/s 93.3%
+PROG triple     RS+GEMM+H2D      RS=678.2GB/s 76.0%  GEMM=1897.1TF 88.0%  H2D=82.7GB/s 92.5%

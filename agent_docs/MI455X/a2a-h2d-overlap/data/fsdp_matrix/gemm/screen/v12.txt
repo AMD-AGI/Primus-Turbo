@@ -1,0 +1,11 @@
+CHECK PASS default [] rs_mode=rccl ag_inplace=False
+PROG solo       AG               AG=822.2GB/s 100.0%
+PROG solo       RS               RS=447.4GB/s 100.0%
+PROG solo       H2D              H2D=89.4GB/s 100.0%
+PROG solo       D2H              D2H=83.1GB/s 100.0%
+PROG solo       GEMM             GEMM=2139.1TF 100.0%
+PROG comm+comp  AG+GEMM          AG=646.9GB/s 78.7%  GEMM=1903.7TF 89.0%
+PROG comm+comp  RS+GEMM          RS=425.8GB/s 95.2%  GEMM=1409.5TF 65.9%
+PROG triple     AG+GEMM+D2H      AG=643.3GB/s 78.2%  GEMM=1897.5TF 88.7%  D2H=77.3GB/s 93.0%
+PROG triple     RS+GEMM+D2H      RS=421.1GB/s 94.1%  GEMM=1398.1TF 65.4%  D2H=83.0GB/s 99.9%
+PROG triple     RS+GEMM+H2D      RS=417.7GB/s 93.4%  GEMM=1396.2TF 65.3%  H2D=89.4GB/s 100.0%
