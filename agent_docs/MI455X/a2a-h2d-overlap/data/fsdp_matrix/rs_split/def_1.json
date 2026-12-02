@@ -1,0 +1,126 @@
+{
+ "meta": {
+  "world": 4,
+  "shard_mb": 64,
+  "copy_mb": 256,
+  "gemm_n": 6144,
+  "inner": [
+   8,
+   8,
+   4
+  ],
+  "iters": 10,
+  "torch": "2.14.0+rocm10.2.0a20261011",
+  "comm_stream": "side",
+  "nc_env": "default",
+  "comm_mode": "default",
+  "ce_colls": [],
+  "rs_mode": "rccl",
+  "ag_inplace": false,
+  "copy_path": "hip",
+  "copy_engine": null,
+  "env": {
+   "HSA_ENABLE_SCRATCH_ASYNC_RECLAIM": "0",
+   "HSA_NO_SCRATCH_RECLAIM": "1",
+   "GPU_ARCHS": "native"
+  }
+ },
+ "results": [
+  {
+   "kind": "solo",
+   "combo": "AG",
+   "components": {
+    "AG": {
+     "ms": 1.938,
+     "rate": 831.2,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "RS",
+   "components": {
+    "RS": {
+     "ms": 1.746,
+     "rate": 922.4,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "H2D",
+   "components": {
+    "H2D": {
+     "ms": 23.882,
+     "rate": 89.9,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "D2H",
+   "components": {
+    "D2H": {
+     "ms": 25.824,
+     "rate": 83.2,
+     "unit": "GB/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "solo",
+   "combo": "GEMM",
+   "components": {
+    "GEMM": {
+     "ms": 0.86,
+     "rate": 2157.3,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 100.0
+    }
+   }
+  },
+  {
+   "kind": "comm+comp",
+   "combo": "AG+GEMM",
+   "components": {
+    "AG": {
+     "ms": 2.454,
+     "rate": 656.3,
+     "unit": "GB/s",
+     "pct_of_solo": 79.0
+    },
+    "GEMM": {
+     "ms": 0.979,
+     "rate": 1895.3,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 87.9
+    }
+   }
+  },
+  {
+   "kind": "comm+comp",
+   "combo": "RS+GEMM",
+   "components": {
+    "RS": {
+     "ms": 2.6,
+     "rate": 619.4,
+     "unit": "GB/s",
+     "pct_of_solo": 67.2
+    },
+    "GEMM": {
+     "ms": 1.765,
+     "rate": 1051.2,
+     "unit": "TFLOP/s",
+     "pct_of_solo": 48.7
+    }
+   }
+  }
+ ]
+}

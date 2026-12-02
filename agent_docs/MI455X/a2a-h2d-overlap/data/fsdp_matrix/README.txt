@@ -61,3 +61,10 @@ median of 10 iterations, rank 0; % is of the component alone.
                     both_e0  both + copies on engine 0 through HSA: the same numbers as both (HIP puts the copies there)
                     def_e3   def + copies on engine 3
                   plot_e3.py -> engine3.png (def / both / both_e3, % of the def component alone)
+  rs_split/       why the all-to-all reduce-scatter still costs the GEMM 12%: KINDS=solo,comm+comp, 3 runs alternating,
+                  RS_MODE=a2a (all-to-all + sum), a2a_nosum (the all-to-all only), sum_only (the sum only; neither of the
+                  last two is a valid reduce-scatter), all with COMM_MODE=ce AG_INPLACE=1, plus def. GEMM next to it:
+                  def 49%, a2a 88%, a2a_nosum 91%, sum_only 90% (the all-gather beside the GEMM: 94-95%).
+                    trace_kernels.txt  kernel trace of a2a: every call still runs CU kernels on the comm stream (4
+                                       batchMemOp, one 256-workgroup copyBufferBatch, one 65536-workgroup sum), each
+                                       1.3-12x slower next to the GEMM

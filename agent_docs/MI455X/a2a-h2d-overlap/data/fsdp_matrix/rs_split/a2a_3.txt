@@ -1,0 +1,8 @@
+CHECK PASS ce ['AG'] rs_mode=a2a ag_inplace=True
+PROG solo       AG               AG=1232.8GB/s 100.0%
+PROG solo       RS               RS=890.1GB/s 100.0%
+PROG solo       H2D              H2D=89.9GB/s 100.0%
+PROG solo       D2H              D2H=83.2GB/s 100.0%
+PROG solo       GEMM             GEMM=2144.8TF 100.0%
+PROG comm+comp  AG+GEMM          AG=914.8GB/s 74.2%  GEMM=2042.2TF 95.2%
+PROG comm+comp  RS+GEMM          RS=665.0GB/s 74.7%  GEMM=1884.7TF 87.9%
