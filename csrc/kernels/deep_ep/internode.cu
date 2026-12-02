@@ -1296,13 +1296,14 @@ cached_notify(const int rdma_clean_offset, const int rdma_num_int_clean, const i
         if (is_cached_dispatch)
             return;
 
-        PRIMUS_TURBO_DEVICE_CHECK(num_warps >= num_channels);
         PRIMUS_TURBO_DEVICE_CHECK(num_rdma_ranks <= kWarpSize);
 
-        // Iterate in reverse order
-        if (lane_id < num_rdma_ranks and warp_id < num_channels) {
+        // Iterate in reverse order. A block holds at most 1024 / 64 = 16 wavefronts on AMD, so each warp
+        // handles several channels (one warp per channel limited num_sms to 32)
+        for (int channel_id = warp_id; lane_id < num_rdma_ranks and channel_id < num_channels;
+             channel_id += num_warps) {
             int token_start_idx, token_end_idx;
-            get_channel_task_range(num_combined_tokens, num_channels, warp_id, token_start_idx,
+            get_channel_task_range(num_combined_tokens, num_channels, channel_id, token_start_idx,
                                    token_end_idx);
 
             // NOTES: `1 << 25` is a heuristic large number
@@ -1321,21 +1322,22 @@ cached_notify(const int rdma_clean_offset, const int rdma_num_int_clean, const i
         if (is_cached_dispatch)
             return;
 
-        PRIMUS_TURBO_DEVICE_CHECK(num_warps >= num_channels);
         PRIMUS_TURBO_DEVICE_CHECK(rdma_channel_prefix_matrix != nullptr and
                                   rdma_rank_prefix_sum != nullptr);
         PRIMUS_TURBO_STATIC_CHECK(NUM_MAX_NVL_PEERS <= kWarpSize, "Too many NVL peers");
 
-        if (lane_id < NUM_MAX_NVL_PEERS and warp_id < num_channels) {
+        // each warp handles several channels (see above)
+        for (int channel_id = warp_id; lane_id < NUM_MAX_NVL_PEERS and channel_id < num_channels;
+             channel_id += num_warps) {
             for (int dst_rdma_rank = sm_id - 3; dst_rdma_rank < num_rdma_ranks;
                  dst_rdma_rank += num_channels * 2 - 3) {
                 // Iterate in reverse order
                 int token_start_idx =
-                    warp_id == 0
+                    channel_id == 0
                         ? 0
-                        : rdma_channel_prefix_matrix[dst_rdma_rank * num_channels + warp_id - 1];
+                        : rdma_channel_prefix_matrix[dst_rdma_rank * num_channels + channel_id - 1];
                 int token_end_idx =
-                    rdma_channel_prefix_matrix[dst_rdma_rank * num_channels + warp_id];
+                    rdma_channel_prefix_matrix[dst_rdma_rank * num_channels + channel_id];
                 int shift = dst_rdma_rank == 0 ? 0 : rdma_rank_prefix_sum[dst_rdma_rank - 1];
                 token_start_idx += shift, token_end_idx += shift;
 
@@ -1363,7 +1365,8 @@ void cached_notify(int hidden_int4, int num_scales, int num_topk_idx, int num_to
                    int num_max_nvl_chunked_recv_tokens, int **barrier_signal_ptrs, int rank,
                    hipStream_t stream, int64_t num_rdma_bytes, int64_t num_nvl_bytes,
                    bool is_cached_dispatch, bool low_latency_mode) {
-    const int  num_threads    = std::max(128, kWarpSize * num_channels);
+    // at most 1024 threads per block (16 wavefronts of 64 on AMD); the kernel loops warps over channels
+    const int  num_threads    = std::min(1024, std::max(128, kWarpSize * num_channels));
     const auto num_rdma_ranks = num_ranks / NUM_MAX_NVL_PEERS;
 
     // Get clean meta

@@ -440,9 +440,11 @@ def get_combine_config() -> Config:
         2: Config(_default_num_sms, 10, 256, 6, 128),
         4: Config(_default_num_sms, 9, 256, 6, 128),
         8: Config(_default_num_sms, 4, 256, 6, 128),
-        16: Config(_default_num_sms, 4, 288, 12, 128),
+        # 16, 32: larger RDMA chunks. MI325X EP16 (2 nodes, 32 CUs, 8192 x 4096 tokens): combine 6.9 ms at the
+        # upstream (4, 12) -> 5.7 ms at (4, 32); 48 is correct too, 64 (= rdma_recv / 2) returns wrong sums
+        16: Config(_default_num_sms, 4, 288, 32, 128),
         24: Config(_default_num_sms, 1, 288, 8, 128),
-        32: Config(_default_num_sms, 1, 288, 8, 128),
+        32: Config(_default_num_sms, 4, 288, 32, 128),
         64: Config(_default_num_sms, 1, 288, 20, 128),
         128: Config(_default_num_sms, 1, 560, 12, 128),
         144: Config(_default_num_sms, 2, 720, 8, 128),
