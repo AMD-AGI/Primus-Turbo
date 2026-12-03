@@ -52,13 +52,15 @@ launch (one program per segment, merged in the same order with the same arithmet
 bits as one program walking every segment. Merging into an empty outer state is exact, so a row
 whose keys lie in one segment is unchanged.
 
-SPLIT (with SEGMENT_TILES, HAS_VIS and GQA_PACK, for decode) runs the same walk with every row's
+SPLIT (with SEGMENT_TILES and HAS_VIS: packed decode, or unpacked prefill with one query head per
+workgroup; the grid's heads are SPLIT_HEADS, KV heads packed and query heads unpacked) runs the
+same walk with every row's
 interval clipped to a run of consecutive segments and stores the (reference, row sum, accumulator)
 of each of its segments to that segment's workspace slot instead of the output: it stores each
 finished segment and restarts the row state, every slot first written as an empty segment (the
 merge is not associative in floating point, so the partials must stay per segment). The grid has
-a fixed number of programs per (sequence, KV head), independent of max_seqlen_k (grid x = KV heads
-x programs); each program's run, ceil(segments / programs) segments, follows the sequence's own
+a fixed number of programs per (sequence, split head), independent of max_seqlen_k (grid x =
+SPLIT_HEADS x programs); each program's run, ceil(segments / programs) segments, follows the sequence's own
 length on the device, so one launch configuration fits every context length (a HIP graph). MERGE loads those partials, merges them in
 segment order with ``merge_segment``, and finishes through the same normalize / store code as a
 full walk. The merge uses exact IEEE arithmetic (no fast-math), so the two kernels cannot fuse or
@@ -617,6 +619,8 @@ def _make_dualwave_swp_traits(
         GQA_PACK=bool(gqa_pack),
         SEGMENT_TILES=int(segment_tiles),
         SPLIT_MODE=int(split_mode),
+        # Heads the grid's x axis spans per SPLIT program (KV heads packed, query heads unpacked).
+        SPLIT_HEADS=num_kv_heads if gqa_pack else num_heads // q_heads_per_wg,
         SEQ_MAJOR=bool(seq_major),
         # Cache-policy bits of paged K / V loads (gfx950: 1 = sc0, 2 = nt); 0 keeps the copy atom.
         KV_CACHE_AUX=int(kv_cache_aux),
@@ -840,8 +844,20 @@ class DualwaveKernelContext:
         self.wave_q_offset = self.wave_row_group * traits.ROWS_PER_WAVE
         self.q_start = self.q_block_idx * traits.BLOCK_M
 
-        self.h_kv_idx = self.h_idx % traits.NUM_HEADS_KV
-        self.group_id = self.h_idx // traits.NUM_HEADS_KV
+        # SPLIT / MERGE grids repeat the heads once per program (x = program * SPLIT_HEADS + head).
+        # Packed, group_id below is that program index already; unpacked, the head comes first.
+        if const_expr(traits.SPLIT_MODE != 0 and not traits.GQA_PACK):
+            self.split_prog = self.h_idx // traits.SPLIT_HEADS
+            head_idx = self.h_idx % traits.SPLIT_HEADS
+        else:
+            head_idx = self.h_idx
+        self.h_kv_idx = head_idx % traits.NUM_HEADS_KV
+        self.group_id = head_idx // traits.NUM_HEADS_KV
+        if const_expr(traits.GQA_PACK):
+            self.split_prog = self.group_id
+            self.split_head = self.h_kv_idx
+        else:
+            self.split_head = head_idx
         if const_expr(traits.GQA_PACK):
             # The grid runs over KV heads; each lane's query head is set with its row in load_all.
             self.q_head_idx = self.h_kv_idx * traits.GQA_GROUP_SIZE
@@ -884,7 +900,7 @@ class DualwaveKernelContext:
             seg_keys = fx.Index(traits.SEGMENT_TILES * traits.BLOCK_N)
             self.seq_segments = (self.seqlen_kv_v + seg_keys - fx.Index(1)) // seg_keys
             programs = fx.Index(gpu.grid_dim.z if traits.SEQ_MAJOR else gpu.grid_dim.x) // fx.Index(
-                traits.NUM_HEADS_KV
+                traits.SPLIT_HEADS
             )
             run = (self.seq_segments + programs - fx.Index(1)) // programs
             self.split_run = fx.Index(ArithValue(run > fx.Index(1)).select(run, fx.Index(1)))
@@ -1103,7 +1119,7 @@ class DualwaveKernelContext:
         )
 
     def _first_split_segment(self):
-        return fx.Index(self.group_id) * self.split_run
+        return fx.Index(self.split_prog) * self.split_run
 
     def _segment_keys(self):
         """[first, last] key of this SPLIT program's segments, sequence-relative."""
@@ -1881,14 +1897,14 @@ class DualwaveKernelContext:
 
     def _partial_rsrc_and_base(self, seg):
         """Workspace descriptor and this lane's first element for segment ``seg``: per program
-        (segment, sequence, query block, KV head) and thread, [reference, row sum, accumulator]."""
+        (segment, sequence, query block, split head) and thread, [reference, row sum, accumulator]."""
         traits = self.traits
         stride = 2 + traits.ACC_FLOATS
         num_seqs = fx.Index(gpu.grid_dim.x if traits.SEQ_MAJOR else gpu.grid_dim.z)
         num_q_blocks = fx.Index(gpu.grid_dim.y)
         prog = ((fx.Index(seg) * num_seqs + self.batch_idx) * num_q_blocks + self.q_block_idx) * fx.Index(
-            traits.NUM_HEADS_KV
-        ) + self.h_kv_idx
+            traits.SPLIT_HEADS
+        ) + self.split_head
         # The program's base goes into the descriptor in 64 bits: 32-bit byte offsets from the
         # workspace start wrap past 4 GiB (long-context decode at large batch).
         prog_bytes = fx.Int64(prog) * fx.Int64(traits.BLOCK_SIZE * stride * 4)

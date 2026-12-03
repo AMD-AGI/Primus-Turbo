@@ -461,7 +461,31 @@ def _knob_sets(decode):
         sets += [{"MODE": "split", "SPLIT_PROGRAMS": 2, "waves_per_eu": 2}]
     else:
         sets += [{"PACK": "on"}, {"PACK": "on", "BLOCK_M": 128}]
+        # Unpacked prefill split programs (one query head per workgroup); training ignores MODE.
+        sets += [{"MODE": "split", "SPLIT_PROGRAMS": k, "BLOCK_M": bm} for k in (1, 2, 4) for bm in (64, 128)]
+        sets += [{"MODE": "split", "WAVE_ROWS": 32}, {"MODE": "split", "WAVE_ROWS": 16, "BLOCK_M": 32}]
     return sets
+
+
+@pytest.mark.parametrize("heads", HEADS[:2])
+def test_masked_prefill_split_matches_training(heads):
+    """Masked chunked prefill of several sequences (one longer than three segments, one inside its
+    first) split across programs gives the training forward's bits."""
+    hq, hkv, d = heads
+    lens = [3500, 700, 2100]
+    q, k, v, cu = _varlen(lens, hq, hkv, d, BF16, seed=26)
+    lo, hi, mask = _mixed_mask(lens, seed=26)
+    training = _train(q, k, v, cu, max(lens), block_mask=mask)
+    k_cache, v_cache, block_table, seq_lens = _paged(k, v, cu, 64)
+    chunk = [(n - 300, n) for n in lens]
+    rows = torch.cat([torch.arange(a, b, device=DEVICE) + int(cu[i]) for i, (a, b) in enumerate(chunk)])
+    chunk_mask = create_block_mask(lo[rows], hi[rows])
+    for opts in ({"MODE": "split"}, {"MODE": "split", "SPLIT_PROGRAMS": 3}, {"MODE": "fused"}):
+        out = rl_paged_attention_func(
+            q[rows], k_cache, v_cache, _cu([300] * len(lens)), seq_lens, block_table, 300, max(lens),
+            block_mask=chunk_mask, kernel_options={**FLY, **opts},
+        )  # fmt: skip
+        assert _bits_equal(out, training[rows]), f"{opts}"
 
 
 @pytest.mark.parametrize("heads", HEADS[:2])

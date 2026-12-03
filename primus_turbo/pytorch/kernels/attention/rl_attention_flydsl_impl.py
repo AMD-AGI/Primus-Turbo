@@ -16,8 +16,9 @@ for a token (verified bitwise on MI355X):
 * with at most PACK_MAX_Q query tokens per sequence, the rows of a workgroup are (token, head)
   pairs of one query group, so a K/V tile is read once per KV head;
 * when a sequence has more keys than SEGMENT_SIZE, the keys are reduced in fixed segments merged
-  in order (single-segment rows give the same bits as without), and packed decode with too few
-  workgroups for the GPU splits the segments across programs and merges them in a second launch.
+  in order (single-segment rows give the same bits as without), and packed decode, or a prefill
+  chunk, with too few workgroups for the GPU splits the segments across programs and merges them
+  in a second launch (prefill: one query head per workgroup).
 
 The backward recomputes from the forward's output and LSE. Causal or windowed self-attention runs
 Turbo's deterministic FlyDSL varlen backward (``rl_attention_bwd_flydsl``, for either RL backend),
@@ -81,7 +82,7 @@ def num_split_programs(base_programs: int, num_segments: int, device, forced: in
 @functools.lru_cache(maxsize=64)
 def _module(
     num_q_heads, num_kv_heads, head_size, cross, vis, page_size, pack, sink, emit_lse, block_m, waves_per_eu,
-    segment_tiles, split_mode, wave_rows=32, seq_major=False, kv_cache_aux=0,
+    segment_tiles, split_mode, wave_rows=32, seq_major=False, kv_cache_aux=0, gqa_merge=None,
 ):  # fmt: skip
     from primus_turbo.flydsl.attention.rl_attention_fwd import build_rl_flash_attn_module
 
@@ -107,6 +108,7 @@ def _module(
         rows_per_wave=wave_rows,
         seq_major=seq_major,
         kv_cache_aux=kv_cache_aux,
+        gqa_merge=gqa_merge,
     )
 
 
@@ -270,18 +272,30 @@ def rl_attention_fwd_flydsl(
         block_m, wpe = block_m or (128 if head_size == 128 else 64), waves_per_eu or 2
     num_q_blocks = (int(max_seqlen_q) * (group if pack else 1) + block_m - 1) // block_m
     window_fits = 0 <= window_left and window_left + int(max_seqlen_q) <= segment
-    if mode == "fused" or not pack or not segment_tiles or (mode == "auto" and window_fits):
+    if mode == "fused" or builtin or not segment_tiles or (mode == "auto" and window_fits):
         split = False
     elif mode == "split":
         split = True
+    elif not pack:
+        # Prefill splits below one fused workgroup per CU (the fused build puts two query heads of
+        # an even group in one workgroup), without a window and with at most 8 query heads; split
+        # was slower otherwise. MI355X, cold caches: Llama-3 8B TP4 chunk 2048 at 32768 keys
+        # 968 -> 691 us, gpt-oss-120b TP8 full attention 0.48-0.59x; 16 query heads 1.4-2x, 128-key
+        # windows 4-35x, 5000-token chunks (316 workgroups) 1.1-1.7x slower.
+        heads_per_wg = 2 if group % 2 == 0 and 2 * (block_m // rows) <= 8 else 1
+        workgroups = num_seqs * num_q_blocks * num_q_heads // heads_per_wg
+        split = window_left < 0 and num_q_heads <= 8 and workgroups < _num_cus(q.device.index or 0)
     else:
         split = num_seqs * num_kv_heads * num_q_blocks < 2 * _num_cus(q.device.index or 0)
+    # SPLIT programs run over KV heads (packed rows) or query heads (unpacked, one per workgroup).
+    split_heads = num_kv_heads if pack else num_q_heads
 
     def build(split_mode):
         return _module(
             num_q_heads, num_kv_heads, head_size, not builtin, not builtin, k.shape[1] if paged else 0, pack,
             sinks is not None, bool(return_lse), block_m, wpe, segment_tiles, split_mode, rows,
             SEQ_MAJOR and pack and split_mode != 2, KV_CACHE_AUX if pack else 0,
+            gqa_merge=False if split_mode and not pack else None,
         )  # fmt: skip
 
     kw = {}
@@ -310,13 +324,13 @@ def rl_attention_fwd_flydsl(
     )
     if split:
         num_segments = (int(max_seqlen_k) + segment - 1) // segment
-        programs = num_split_programs(num_seqs * num_kv_heads * num_q_blocks, num_segments, q.device, split_programs)
+        programs = num_split_programs(num_seqs * split_heads * num_q_blocks, num_segments, q.device, split_programs)
         slots = num_segments + 1  # + the trash slot for stores outside a program's run
         per_thread = 2 + head_size * rows // 64
         threads = 64 * block_m // rows
         # One row per program; 2D so no dimension passes the launcher's int32.
         workspace = torch.empty(
-            (slots * num_seqs * num_q_blocks * num_kv_heads, threads * per_thread),
+            (slots * num_seqs * num_q_blocks * split_heads, threads * per_thread),
             dtype=torch.float32,
             device=q.device,
         )

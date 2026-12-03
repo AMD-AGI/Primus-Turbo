@@ -133,9 +133,10 @@ def build_rl_flash_attn_module(
         kv_cache_aux=kv_cache_aux,
     )
     # The wrapper converts every call except plain causal training into visibility intervals before
-    # launching the kernel, so every packed decode has has_vis set.
-    assert split_mode == 0 or (segment_tiles and has_vis and gqa_pack), (
-        "split / merge modes are for packed decode with segments and visibility intervals"
+    # launching the kernel, so every packed decode and every paged prefill has has_vis set.
+    assert split_mode == 0 or (segment_tiles and has_vis and (gqa_pack or traits.Q_HEADS_PER_WG == 1)), (
+        "split / merge modes need segments, visibility intervals, and packed rows or one query head "
+        "per workgroup"
     )
     assert not (segment_tiles and use_score_bound), "segments need the exact per-tile rescale trigger"
     assert not gqa_pack or (
@@ -276,11 +277,11 @@ def build_rl_flash_attn_module(
 
         def _merge_body():
             """MERGE: fold the SPLIT programs' partials in segment order, then finish. A program
-            merges 8 accumulator floats (grid x = KV heads x 2 D chunks): the merge is elementwise,
+            merges 8 accumulator floats (grid x = split heads x pieces): the merge is elementwise,
             so a piece is all it needs, and the registers that frees hold MERGE_DEPTH segments'
             loads in flight at once instead of one load-then-merge per segment."""
             ctx.setup_rows()
-            piece = ctx.group_id
+            piece = ctx.split_prog
             seg_keys = traits.SEGMENT_TILES * traits.BLOCK_N
             # This sequence's own segments, not max_seqlen_k's: the rest hold no key (an empty
             # segment merges as an exact no-op), so a graph-safe max_seqlen_k costs nothing here.
@@ -1051,9 +1052,9 @@ def build_rl_flash_attn_module(
         rows = sl_idx * fx.Index(traits.GQA_GROUP_SIZE) if const_expr(traits.GQA_PACK) else sl_idx
         num_q_blocks = (rows + traits.BLOCK_M - 1) // traits.BLOCK_M
         if const_expr(traits.SPLIT_MODE == 1):
-            grid_x = fx.Index(traits.NUM_HEADS_KV) * fx.Index(split_programs)
+            grid_x = fx.Index(traits.SPLIT_HEADS) * fx.Index(split_programs)
         elif const_expr(traits.SPLIT_MODE == 2):
-            grid_x = traits.NUM_HEADS_KV * (traits.ACC_FLOATS // 8)
+            grid_x = traits.SPLIT_HEADS * (traits.ACC_FLOATS // 8)
         elif const_expr(traits.GQA_PACK):
             grid_x = traits.NUM_HEADS_KV
         else:
