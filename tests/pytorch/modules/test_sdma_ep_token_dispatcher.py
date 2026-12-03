@@ -57,7 +57,8 @@ class SdmaEpTokenDispatcherTestCase(MultiProcessTestCase):
 
     @skip_if_lt_x_gpu(2)
     @parametrize("mode", ["topk", "routing_map", "token_indices"])
-    def test_two_layers_forward_backward(self, mode):
+    @parametrize("shared", ["none", "dispatch", "split"])
+    def test_two_layers_forward_backward(self, mode, shared):
         if not sdma_ep_available():
             self.skipTest("SDMA EP dispatch not built (gfx1250 only)")
         torch.cuda.set_device(self.rank)
@@ -79,12 +80,37 @@ class SdmaEpTokenDispatcherTestCase(MultiProcessTestCase):
             w = torch.where(e < num_local, scale[e.clamp(max=num_local - 1)], 0.0)
             return (x.float() * (w * permuted_probs)[:, None]).to(torch.bfloat16)
 
-        def moe(layer, x, probs, kw):
+        # A two-matrix linear "shared expert" per layer, computed while the rows move: both halves
+        # while the tokens are dispatched ("dispatch"), or the first then and the second while the
+        # partials are combined ("split").
+        shared_w = [
+            [
+                (
+                    torch.randn(HIDDEN, HIDDEN, generator=torch.Generator().manual_seed(100 + 2 * i + j))
+                    * HIDDEN**-0.5
+                )
+                .to(dev)
+                .requires_grad_()
+                for j in range(2)
+            ]
+            for i in range(len(layers))
+        ]
+
+        def moe(i, x, probs, kw):
+            layer, (w1, w2) = layers[i], shared_w[i]
             h, p = layer._pre_dispatch(x, probs, **kw)
-            h, p = layer._exec_dispatch(h, p)
+            layer._exec_dispatch_post(h, p)
+            s = h.float() @ w1 if shared != "none" else None
+            if shared == "dispatch":
+                s = s @ w2
+            h, p = layer._exec_dispatch_wait()
             h, tokens_per_expert, p = layer._post_dispatch(h, p)
             y = experts(h, tokens_per_expert, p)
-            return layer._post_combine(layer._exec_combine(layer._pre_combine(y)))
+            layer._exec_combine_post(layer._pre_combine(y))
+            if shared == "split":
+                s = s @ w2
+            out = layer._post_combine(layer._exec_combine_final())
+            return out if s is None else out + s.to(torch.bfloat16).view_as(out)
 
         def reference(x, probs, routing_map):
             w = torch.arange(1, NUM_EXPERTS + 1, device=dev) * 0.01
@@ -99,16 +125,26 @@ class SdmaEpTokenDispatcherTestCase(MultiProcessTestCase):
             routes = [_routing(mode, n, gen, dev) for _ in layers]
             probs = [r[0].requires_grad_() for r in routes]
             grad = torch.randn(n, HIDDEN, generator=gen).to(torch.bfloat16).to(dev)
-            out = moe(layers[1], moe(layers[0], x, probs[0], routes[0][2]), probs[1], routes[1][2])
+            for w in sum(shared_w, []):
+                w.grad = None
+            out = moe(1, moe(0, x, probs[0], routes[0][2]), probs[1], routes[1][2])
             out.backward(grad)
 
             rx = x.detach().float().requires_grad_()
             rp = [p.detach().clone().requires_grad_() for p in probs]
-            mid = reference(rx, rp[0], routes[0][1])
+            rw = [[w.detach().clone().requires_grad_() for w in ws] for ws in shared_w]
+            mid = reference(rx, rp[0], routes[0][1]) + (rx @ rw[0][0] @ rw[0][1] if shared != "none" else 0)
             mid.retain_grad()
-            ref = reference(mid, rp[1], routes[1][1])
+            ref = reference(mid, rp[1], routes[1][1]) + (mid @ rw[1][0] @ rw[1][1] if shared != "none" else 0)
             ref.backward(grad.float())
-            for name, got, want in (("forward", out, ref.detach()), ("grad hidden", x.grad, rx.grad)):
+            checks = [("forward", out, ref.detach()), ("grad hidden", x.grad, rx.grad)]
+            if shared != "none" and n:
+                checks += [
+                    (f"grad shared w{j + 1} {i}", shared_w[i][j].grad, rw[i][j].grad)
+                    for i in range(len(layers))
+                    for j in range(2)
+                ]
+            for name, got, want in checks:
                 err, norm = float((got.float() - want).norm()), float(want.norm())
                 self.assertLessEqual(err, 1e-2 * norm + 1e-6, f"mb {mb} {name}: |err| {err} vs {norm}")
             w = torch.arange(1, NUM_EXPERTS + 1, device=dev) * 0.01

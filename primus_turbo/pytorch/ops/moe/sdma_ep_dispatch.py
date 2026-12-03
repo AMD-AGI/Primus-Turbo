@@ -39,7 +39,9 @@ Backward reuses the routing of a dispatch e that is not consumed yet: ``replay(g
 e + 1) sends the rows of a [T, hidden] tensor exactly where dispatch e sent the same (token, k), and
 ``combine(grad_y, e + 1, weighted=False, grad_permuted_probs=g)`` sums them back per token and also
 returns g of each (token, k) to its source. ``sdma_ep_dispatch`` / ``sdma_ep_combine`` wrap this in
-autograd.
+autograd; ``sdma_ep_dispatch_post`` / ``sdma_ep_dispatch_wait`` and ``sdma_ep_combine_post`` /
+``sdma_ep_combine_final`` split them so that work issued in between (e.g. a shared expert) runs on the
+CUs while the copy engines move the rows.
 """
 
 import os
@@ -58,7 +60,11 @@ __all__ = [
     "SdmaEpRecv",
     "sdma_ep_available",
     "sdma_ep_combine",
+    "sdma_ep_combine_final",
+    "sdma_ep_combine_post",
     "sdma_ep_dispatch",
+    "sdma_ep_dispatch_post",
+    "sdma_ep_dispatch_wait",
 ]
 
 
@@ -181,6 +187,7 @@ class SdmaEpDispatcher:
         self._routed = 0  # last dispatch
         self._waited = 0
         self._combined = 0
+        self._combine_posted = None  # (epoch, with prob gradients) between combine_post and combine_final
         self._consumed = 0
         group.barrier()
 
@@ -261,18 +268,42 @@ class SdmaEpDispatcher:
         must pass it or none. Epochs are combined in order, after their ``wait``, on the same
         stream as the other calls.
         """
+        self.combine_post(y, epoch, weighted, grad_permuted_probs)
+        return self.combine_final(epoch)
+
+    def combine_post(
+        self,
+        y: torch.Tensor,
+        epoch: int,
+        weighted: bool = True,
+        grad_permuted_probs: Optional[torch.Tensor] = None,
+    ) -> None:
+        """First half of ``combine``: reduce y per source token and queue the copies. Work issued
+        on the stream before ``combine_final(epoch)`` runs while they move; the dispatcher (and
+        every dispatcher of this process) must not be used in between."""
         if not self._combine:
             raise RuntimeError("created without combine=True")
-        if epoch != self._combined + 1 or epoch > self._waited:
+        if epoch != self._combined + 1 or epoch > self._waited or self._combine_posted is not None:
             raise RuntimeError(f"combine({epoch}) out of order (last combined {self._combined})")
+        self._combine_posted = (epoch, grad_permuted_probs is not None)
+        self._impl.combine_post(y, epoch, self._route[epoch & 1], weighted, grad_permuted_probs)
+
+    def combine_final(self, epoch: int):
+        """Second half of ``combine``: waits for every rank's partials and returns what ``combine``
+        returns."""
+        if self._combine_posted is None or self._combine_posted[0] != epoch:
+            raise RuntimeError(f"combine_final({epoch}) without its combine_post")
+        with_grad = self._combine_posted[1]
+        self._combine_posted = None
         self._combined = epoch
-        tokens = self._tokens[self._route[epoch & 1] & 1]
-        out = torch.empty(tokens, self.hidden, dtype=self.dtype, device=y.device)
-        if grad_permuted_probs is None:
-            self._impl.combine(y, epoch, self._route[epoch & 1], out, weighted, None, None)
+        route = self._route[epoch & 1]
+        dev = self._recv[0].device
+        out = torch.empty(self._tokens[route & 1], self.hidden, dtype=self.dtype, device=dev)
+        if not with_grad:
+            self._impl.combine_final(epoch, route, out, None)
             return out
-        grad_probs = torch.empty(tokens, self.num_topk, dtype=torch.float32, device=y.device)
-        self._impl.combine(y, epoch, self._route[epoch & 1], out, weighted, grad_permuted_probs, grad_probs)
+        grad_probs = torch.empty(out.size(0), self.num_topk, dtype=torch.float32, device=dev)
+        self._impl.combine_final(epoch, route, out, grad_probs)
         return out, grad_probs
 
     def consumed(self, epoch: int) -> None:
@@ -316,13 +347,33 @@ class SdmaEpHandle:
         self.grad_epoch = 0  # its replay, in the backward of the combine
         self.recv: Optional[SdmaEpRecv] = None
         self.differentiable = False
+        self.token: Optional[torch.Tensor] = None  # links the two halves of a dispatch or combine
 
 
-class _SdmaEpDispatch(torch.autograd.Function):
+class _SdmaEpDispatchPost(torch.autograd.Function):
+    """Queues the dispatch; its backward is the second half of the gradient combine."""
+
     @staticmethod
     def forward(ctx, x, probs, topk_idx, handle):
+        handle.epoch = handle.dispatcher.dispatch(x, topk_idx, probs)
+        ctx.handle = handle
+        return x.new_empty(0)
+
+    @staticmethod
+    def backward(ctx, _):
+        h = ctx.handle
+        d = h.dispatcher
+        grad_in, grad_probs = d.combine_final(h.grad_epoch)
+        d.consumed(h.grad_epoch)
+        return grad_in, grad_probs, None, None
+
+
+class _SdmaEpDispatchWait(torch.autograd.Function):
+    """Waits for the dispatch; its backward is the first half of the gradient combine."""
+
+    @staticmethod
+    def forward(ctx, token, handle):
         d = handle.dispatcher
-        handle.epoch = d.dispatch(x, topk_idx, probs)
         handle.recv = d.wait()
         ctx.handle = handle
         return handle.recv.x.view_as(handle.recv.x), d.permuted_probs(handle.epoch)
@@ -337,29 +388,44 @@ class _SdmaEpDispatch(torch.autograd.Function):
             grad_x = torch.zeros_like(h.recv.x)
         if grad_pp is None:
             grad_pp = torch.zeros(d.recv_rows, dtype=torch.float32, device=grad_x.device)
-        grad_in, grad_probs = d.combine(
+        d.combine_post(
             grad_x.to(d.dtype).contiguous(),
             h.grad_epoch,
             weighted=False,
             grad_permuted_probs=grad_pp.float().contiguous(),
         )
-        d.consumed(h.grad_epoch)
-        return grad_in, grad_probs, None, None
+        return grad_x.new_empty(0, dtype=d.dtype), None
 
 
-class _SdmaEpCombine(torch.autograd.Function):
+class _SdmaEpCombinePost(torch.autograd.Function):
+    """Queues the combine copies; its backward waits for the replayed output gradient."""
+
     @staticmethod
     def forward(ctx, y, handle):
         ctx.handle, ctx.rows = handle, y.size(0)
-        return handle.dispatcher.combine(y, handle.epoch, weighted=False)
+        handle.dispatcher.combine_post(y, handle.epoch, weighted=False)
+        return y.new_empty(0)
+
+    @staticmethod
+    def backward(ctx, _):
+        recv = ctx.handle.dispatcher.wait()
+        return recv.x[: ctx.rows], None
+
+
+class _SdmaEpCombineFinal(torch.autograd.Function):
+    """Waits for the partials; its backward replays the routing for the output gradient."""
+
+    @staticmethod
+    def forward(ctx, token, handle):
+        ctx.handle, ctx.token_dtype = handle, token.dtype
+        return handle.dispatcher.combine_final(handle.epoch)
 
     @staticmethod
     def backward(ctx, grad_out):
         h = ctx.handle
         d = h.dispatcher
         h.grad_epoch = d.replay(grad_out.to(d.dtype).contiguous(), h.epoch)
-        recv = d.wait()
-        return recv.x[: ctx.rows], None
+        return grad_out.new_empty(0, dtype=ctx.token_dtype), None
 
 
 def sdma_ep_dispatch(
@@ -383,26 +449,74 @@ def sdma_ep_dispatch(
     come after this backward (pipeline parallelism with several micro-batches in flight is not
     supported).
     """
+    handle = sdma_ep_dispatch_post(dispatcher, x, topk_idx, probs)
+    return (*sdma_ep_dispatch_wait(handle), handle)
+
+
+def sdma_ep_dispatch_post(
+    dispatcher: SdmaEpDispatcher,
+    x: torch.Tensor,
+    topk_idx: torch.Tensor,
+    probs: torch.Tensor,
+) -> SdmaEpHandle:
+    """First half of ``sdma_ep_dispatch``: queues the copies and returns the handle to pass to
+    ``sdma_ep_dispatch_wait``. Work issued on the stream in between runs while the tokens move; no
+    SDMA EP dispatcher of the process may be used in between. In backward, autograd takes ready
+    nodes latest-created first, so that work's backward (if it is ready by then) runs between the
+    two halves of this dispatch's gradient combine, again while the copies move.
+    """
     handle = SdmaEpHandle(dispatcher)
     if torch.is_grad_enabled() and (x.requires_grad or probs.requires_grad):
         handle.differentiable = True
-        recv_x, permuted_probs = _SdmaEpDispatch.apply(x, probs, topk_idx, handle)
+        handle.token = _SdmaEpDispatchPost.apply(x, probs, topk_idx, handle)
     else:
         handle.epoch = dispatcher.dispatch(x, topk_idx, probs)
-        handle.recv = dispatcher.wait()
-        recv_x, permuted_probs = handle.recv.x, dispatcher.permuted_probs(handle.epoch)
-    return recv_x, permuted_probs, handle.recv.group_lens, handle.recv.group_offs, handle
+    return handle
+
+
+def sdma_ep_dispatch_wait(handle: SdmaEpHandle):
+    """Second half of ``sdma_ep_dispatch``: returns (recv_x, permuted_probs, group_lens, group_offs)."""
+    d = handle.dispatcher
+    if handle.differentiable:
+        recv_x, permuted_probs = _SdmaEpDispatchWait.apply(handle.token, handle)
+        handle.token = None
+    else:
+        handle.recv = d.wait()
+        recv_x, permuted_probs = handle.recv.x, d.permuted_probs(handle.epoch)
+    return recv_x, permuted_probs, handle.recv.group_lens, handle.recv.group_offs
 
 
 def sdma_ep_combine(y: torch.Tensor, handle: SdmaEpHandle) -> torch.Tensor:
     """Sum the expert output rows y (bf16, at least group_offs[-1] rows) of ``handle``'s dispatch
     back to its tokens (unweighted: the experts applied the probs). bf16 [T, hidden]."""
+    sdma_ep_combine_post(y, handle)
+    return sdma_ep_combine_final(handle)
+
+
+def sdma_ep_combine_post(y: torch.Tensor, handle: SdmaEpHandle) -> None:
+    """First half of ``sdma_ep_combine``: reduces y per source token and queues the copies. Work
+    issued on the stream before ``sdma_ep_combine_final(handle)`` runs while the partials move; no
+    SDMA EP dispatcher of the process may be used in between. In backward, that work's backward (if
+    it is ready by then) runs between the replay of the output gradient and its wait, again while
+    the copies move.
+    """
     d = handle.dispatcher
     if handle.differentiable and torch.is_grad_enabled() and y.requires_grad:
-        return _SdmaEpCombine.apply(y, handle)
+        handle.token = _SdmaEpCombinePost.apply(y, handle)
+        return
     if not handle.differentiable and torch.is_grad_enabled() and y.requires_grad:
         raise RuntimeError("sdma_ep_combine needs grad through x or probs of its dispatch")
-    out = d.combine(y, handle.epoch, weighted=False)
+    d.combine_post(y, handle.epoch, weighted=False)
+
+
+def sdma_ep_combine_final(handle: SdmaEpHandle) -> torch.Tensor:
+    """Second half of ``sdma_ep_combine``: returns bf16 [T, hidden]."""
+    d = handle.dispatcher
+    if handle.token is not None:
+        out = _SdmaEpCombineFinal.apply(handle.token, handle)
+        handle.token = None
+        return out
+    out = d.combine_final(handle.epoch)
     d.consumed(handle.epoch)
     handle.differentiable = False
     return out

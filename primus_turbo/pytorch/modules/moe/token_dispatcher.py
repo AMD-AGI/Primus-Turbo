@@ -21,8 +21,10 @@ from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
 )
 from primus_turbo.pytorch.ops.moe.sdma_ep_dispatch import (
     SdmaEpDispatcher,
-    sdma_ep_combine,
-    sdma_ep_dispatch,
+    sdma_ep_combine_final,
+    sdma_ep_combine_post,
+    sdma_ep_dispatch_post,
+    sdma_ep_dispatch_wait,
 )
 
 
@@ -471,14 +473,24 @@ class SdmaEpTokenDispatcher(TokenDispatcher):
         return hidden_states, token_probs
 
     def _exec_dispatch(self, hidden_states, token_probs):
-        recv_x, permuted_probs, tokens_per_expert, _, self.handle = sdma_ep_dispatch(
+        self._exec_dispatch_post(hidden_states, token_probs)
+        return self._exec_dispatch_wait()
+
+    def _exec_dispatch_post(self, hidden_states, token_probs):
+        """First half of ``_exec_dispatch``: queues the copies. Work issued before
+        ``_exec_dispatch_wait`` (e.g. a shared expert, in forward and in backward) runs on the CUs
+        while the tokens move; see ``sdma_ep_dispatch_post``."""
+        self.handle = sdma_ep_dispatch_post(
             self.dispatcher,
             hidden_states.contiguous(),
             self.token_indices,
             token_probs.float().contiguous(),
         )
-        self.tokens_per_expert = tokens_per_expert
         self.token_indices = None
+
+    def _exec_dispatch_wait(self):
+        """Second half of ``_exec_dispatch``: returns the received rows and their probs."""
+        recv_x, permuted_probs, self.tokens_per_expert, _ = sdma_ep_dispatch_wait(self.handle)
         self._dispatches += 1
         if self.overflow_check_interval and self._dispatches % self.overflow_check_interval == 0:
             if self.dispatcher.overflowed():
@@ -496,7 +508,18 @@ class SdmaEpTokenDispatcher(TokenDispatcher):
         return hidden_states
 
     def _exec_combine(self, hidden_states):
-        out = sdma_ep_combine(hidden_states.contiguous(), self.handle)
+        self._exec_combine_post(hidden_states)
+        return self._exec_combine_final()
+
+    def _exec_combine_post(self, hidden_states):
+        """First half of ``_exec_combine``: queues the copies. Work issued before
+        ``_exec_combine_final`` runs on the CUs while the partials move (in backward: while the
+        output gradient is replayed); see ``sdma_ep_combine_post``."""
+        sdma_ep_combine_post(hidden_states.contiguous(), self.handle)
+
+    def _exec_combine_final(self):
+        """Second half of ``_exec_combine``: returns the combined tokens."""
+        out = sdma_ep_combine_final(self.handle)
         # A second combine without re-dispatch must fail loudly.
         self.handle = None
         return out

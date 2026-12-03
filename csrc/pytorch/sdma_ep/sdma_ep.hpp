@@ -36,6 +36,10 @@ public:
     void combine(const at::Tensor &y, int64_t epoch, int64_t route_epoch, at::Tensor &out,
                  bool weighted, const std::optional<at::Tensor> &grad_permuted_probs,
                  const std::optional<at::Tensor> &grad_probs);
+    void combine_post(const at::Tensor &y, int64_t epoch, int64_t route_epoch, bool weighted,
+                      const std::optional<at::Tensor> &grad_permuted_probs);
+    void combine_final(int64_t epoch, int64_t route_epoch, at::Tensor &out,
+                       const std::optional<at::Tensor> &grad_probs);
     void consumed(int64_t epoch);
     at::Tensor overflow_flag() const;
     void       destroy();

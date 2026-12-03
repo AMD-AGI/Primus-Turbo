@@ -374,6 +374,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("wait", &sdma_ep::Dispatcher::wait)
         .def("permuted_probs", &sdma_ep::Dispatcher::permuted_probs)
         .def("combine", &sdma_ep::Dispatcher::combine)
+        .def("combine_post", &sdma_ep::Dispatcher::combine_post)
+        .def("combine_final", &sdma_ep::Dispatcher::combine_final)
         .def("consumed", &sdma_ep::Dispatcher::consumed)
         .def("overflow_flag", &sdma_ep::Dispatcher::overflow_flag)
         .def("destroy", &sdma_ep::Dispatcher::destroy)

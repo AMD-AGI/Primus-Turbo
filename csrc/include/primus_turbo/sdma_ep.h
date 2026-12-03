@@ -97,6 +97,15 @@ void combine(Engine *engine, const void *y, uint64_t epoch, uint64_t route_epoch
              void *out, bool weighted, const float *grad_permuted_probs, float *grad_probs,
              hipStream_t stream);
 
+// combine in two halves, so other work on the stream can run while the copies are in flight:
+// combine_post reduces y and queues the copies; combine_final (same epoch and route_epoch, next
+// on the engine) waits for every rank's partials and writes out (and grad_probs, which needs
+// grad_permuted_probs at combine_post).
+void combine_post(Engine *engine, const void *y, uint64_t epoch, uint64_t route_epoch,
+                  bool weighted, const float *grad_permuted_probs, hipStream_t stream);
+void combine_final(Engine *engine, uint64_t epoch, uint64_t route_epoch, int num_tokens, void *out,
+                   float *grad_probs, hipStream_t stream);
+
 // Call on the stream that consumed `epoch`'s receive region, after its consumers (and with
 // combine after combine(epoch)). Covers every earlier epoch too; a dispatch's routing stays valid
 // for replays until it is consumed.

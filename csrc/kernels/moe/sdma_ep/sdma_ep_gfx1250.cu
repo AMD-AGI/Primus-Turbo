@@ -928,19 +928,15 @@ void permuted_probs(Engine *engine, uint64_t epoch, float *out, hipStream_t stre
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
-void combine(Engine *engine, const void *y, uint64_t epoch, uint64_t route_epoch, int num_tokens,
-             void *out, bool weighted, const float *grad_permuted_probs, float *grad_probs,
-             hipStream_t stream) {
+void combine_post(Engine *engine, const void *y, uint64_t epoch, uint64_t route_epoch,
+                  bool weighted, const float *grad_permuted_probs, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(engine->cfg.combine, "the engine was created without combine");
-    PRIMUS_TURBO_CHECK(num_tokens >= 0 && num_tokens <= engine->cfg.max_tokens, "num_tokens ",
-                       num_tokens);
     Args a     = engine->a;
     a.epoch    = epoch;
     a.rtag     = route_epoch;
     a.rp       = route_epoch & 1;
     a.weighted = weighted;
     a.gpp      = grad_permuted_probs;
-    a.gprobs   = grad_probs;
     const dim3 reduce_grid((a.Tmax + kTokPerBlk - 1) / kTokPerBlk, a.NR);
     combine_reduce_kernel<<<reduce_grid, kThreads, 0, stream>>>(a, (const uint4 *) y);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
@@ -948,12 +944,33 @@ void combine(Engine *engine, const void *y, uint64_t epoch, uint64_t route_epoch
         combine_post_kernel<<<1, kWave *((a.Q + kWave - 1) / kWave), 0, stream>>>(a);
         PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
     }
+}
+
+void combine_final(Engine *engine, uint64_t epoch, uint64_t route_epoch, int num_tokens, void *out,
+                   float *grad_probs, hipStream_t stream) {
+    PRIMUS_TURBO_CHECK(engine->cfg.combine, "the engine was created without combine");
+    PRIMUS_TURBO_CHECK(num_tokens >= 0 && num_tokens <= engine->cfg.max_tokens, "num_tokens ",
+                       num_tokens);
+    Args a   = engine->a;
+    a.epoch  = epoch;
+    a.rtag   = route_epoch;
+    a.rp     = route_epoch & 1;
+    a.gprobs = grad_probs;
     // Every epoch is combined, so the arrivals of a parity are exact as in wait.
     const uint64_t same_parity = (epoch + (epoch & 1)) >> 1;
     const int      nb          = std::max(1, (num_tokens + kTokPerBlk - 1) / kTokPerBlk);
     combine_final_kernel<<<nb, kThreads, 0, stream>>>(a, (uint4 *) out, num_tokens,
                                                       same_parity * (a.NR - 1) * a.Q);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void combine(Engine *engine, const void *y, uint64_t epoch, uint64_t route_epoch, int num_tokens,
+             void *out, bool weighted, const float *grad_permuted_probs, float *grad_probs,
+             hipStream_t stream) {
+    PRIMUS_TURBO_CHECK(num_tokens >= 0 && num_tokens <= engine->cfg.max_tokens, "num_tokens ",
+                       num_tokens);
+    combine_post(engine, y, epoch, route_epoch, weighted, grad_permuted_probs, stream);
+    combine_final(engine, epoch, route_epoch, num_tokens, out, grad_probs, stream);
 }
 
 void consumed(Engine *engine, uint64_t epoch, hipStream_t stream) {
