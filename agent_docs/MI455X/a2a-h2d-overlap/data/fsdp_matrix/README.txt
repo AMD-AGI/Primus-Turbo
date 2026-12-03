@@ -72,7 +72,9 @@ median of 10 iterations, rank 0; % is of the component alone.
                                        batchMemOp, one 256-workgroup copyBufferBatch, one 65536-workgroup sum), each
                                        1.3-12x slower next to the GEMM
   light_gemm/     is it the CUs? KINDS=solo,comm+comp,triple, 3 runs alternating, image amdprimus/amdprimus:tas-20261201
-                  (RCCL 2.32.6, Triton 3.9.0: the 1126 image's Triton faults on gfx1250), SKIP_DESTROY=1. The bench copy
+                  (Triton 3.9.0: the 1126 image's Triton faults on gfx1250; it loads the same librccl.so.1 as tas-20261126,
+                  sha256 fe8acbb4..., ncclGetVersion 23203 = RCCL 2.32.3, although its torch reports 2.32.6, the
+                  headers it was built against), SKIP_DESTROY=1. The bench copy
                   (not kept here) gained GEMM_KERNEL=p<G>w<W>: the GEMM on Primus-Turbo's Triton _bf16_persistent_gemm_kernel
                   (256x256x64 tiles, 2 stages, num_warps W: w8 = 2 x 248 VGPRs per SIMD, 136 KB LDS) with G workgroups,
                   so 256 - G CUs stay free; a CHECK gemm line verifies it. At 6144^3 G = 256 / 224 / 192 run at the same
@@ -83,7 +85,10 @@ median of 10 iterations, rank 0; % is of the component alone.
                   all-gather 97-98% on all three (79% next to hipBLASLt's 512-VGPR kernel: its 8-VGPR handshake kernel
                   fits beside 2 x 248 VGPRs, not beside 512), default reduce-scatter 55-58% (its 256 x 84 KB LDS kernel
                   needs more than 64 CUs). A Triton GEMM runs ~2x as long as hipBLASLt's, so compare comm % within the
-                  Triton rows; .txt is the PROG / CHECK lines of each run.
+                  Triton rows; .txt is the PROG / CHECK lines of each run. The GEMM itself next to the all-gather
+                  (hbl / p256 / p224 / p192): d_* 91 / 91 / 90 / 89%, n_* 91 / 96 / 97 / 94%, f_* 95 / 97 / 99 / 96%:
+                  free CUs do not help the GEMM, removing the all-gather's local copies does (fsdp-overlap-fix-MI455X.html
+                  sections 2 and 5).
                   n_* (variants_noinp.txt): the fixes without AG_INPLACE, as fsdp-overlap-fix-MI455X.html recommends.
                   The all-gather then copies the rank's own chunk input -> output with a CU blit kernel, which cannot
                   sit beside the Triton GEMM on all 256 CUs: all-gather 57% there, 98% with 32 or 64 CUs free

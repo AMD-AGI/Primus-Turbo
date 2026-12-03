@@ -9,8 +9,9 @@
 fsdp-overlap-MI455X.html: what the default configuration does (with its chart), why, the fixes, the before / after
 chart, and how the overlap changes when the GEMM leaves CUs free. Sections 1-4 take every number from
 DOC_DIR/data/fsdp_matrix/noinplace (def = before, fix = after, both_e3 = the in-place variant), except the
-reduce-scatter-next-to-a-copy breakdown in section 4 (DOC_DIR/data/fsdp_matrix/rs_copy), section 5 from
-DOC_DIR/data/fsdp_matrix/light_gemm (d_* default, n_* fix):
+reduce-scatter-next-to-a-copy breakdown in section 4 (DOC_DIR/data/fsdp_matrix/rs_copy), the default all-gather's
+copy kernels in section 2 (DOC_DIR/data/fsdp_matrix/gemm/trace_kernels.txt), section 5 and the GEMM-side evidence in
+section 2 from DOC_DIR/data/fsdp_matrix/light_gemm (d_* default, n_* fix, f_* fix with the in-place all-gather):
 the runs the charts (scripts/plot_fsdp_brief.py) are drawn from; the charts are embedded, so the page loads nothing."""
 
 import base64
@@ -57,11 +58,24 @@ def load(v, d=DATA):
 BEFORE, META, N_RUNS = load("def")
 AFTER, _, _ = load("fix")
 INPLACE, _, _ = load("both_e3")
-LIGHT = {
-    v: load(v, DATA.parent / "light_gemm")[0]
-    for v in ("d_p256", "d_p224", "d_p192", "n_hbl", "n_p256", "n_p224", "n_p192")
-}
+GEMMS = ("hbl", "p256", "p224", "p192")
+LIGHT = {f"{v}_{g}": load(f"{v}_{g}", DATA.parent / "light_gemm")[0] for v in "dnf" for g in GEMMS}
 RS_COPY = {v: load(v, DATA.parent / "rs_copy")[0] for v in ("def", "fix", "fix_hip", "nosum", "sum")}
+
+
+def ag_copy_kernels():
+    """Median µs of the default all-gather's two 256-workgroup copy kernels per call: (into the scratch buffer,
+    scratch buffer -> output), from the kernel trace of the bench defaults."""
+    us = {}
+    for line in (DATA.parent / "gemm" / "trace_kernels.txt").read_text().splitlines()[2:]:
+        f = line.split(None, 6)
+        if (
+            len(f) == 7
+            and f[2] == "256"
+            and f[6] in ("__amd_rocclr_copyBufferBatch", "__amd_rocclr_copyBuffer")
+        ):
+            us[f[6]] = float(f[1])
+    return us["__amd_rocclr_copyBufferBatch"], us["__amd_rocclr_copyBuffer"]
 
 
 def own(v, combo, name):
@@ -116,6 +130,28 @@ def rs_copy_table():
     )
 
 
+def gemm_side_table():
+    """GEMM next to the all-gather, % of the same GEMM alone, per all-gather variant and GEMM kernel."""
+    rows = [("默认 all-gather（经暂存区）", "d"), ("修复，非原地", "n"), ("修复，原地", "f")]
+    head = (
+        "hipBLASLt",
+        "Triton 256 CU",
+        "Triton 224 CU（空 32）",
+        "Triton 192 CU（空 64）",
+    )
+    body = "\n".join(
+        f"<tr><td>{label}</td>"
+        + "".join(f"<td>{own(f'{v}_{g}', 'AG+GEMM', 'GEMM'):.0f}%</td>" for g in GEMMS)
+        + "</tr>"
+        for label, v in rows
+    )
+    return (
+        "<table><thead><tr><th>all-gather 旁边的 GEMM</th>"
+        + "".join(f"<th>{h}</th>" for h in head)
+        + f"</tr></thead><tbody>\n{body}\n</tbody></table>"
+    )
+
+
 def page():
     b, a = BEFORE, AFTER
     rs_gemm = [c for c in SCEN if "RS" in c and "GEMM" in c]
@@ -139,6 +175,12 @@ def page():
         [x - y for x, y in zip(vals(INPLACE, ag_gemm, ("GEMM",)), vals(a, ag_gemm, ("GEMM",)))]
     )
     tri = span([100 * LIGHT["n_hbl"]["GEMM"]["GEMM"] / LIGHT[f"n_{g}"]["GEMM"]["GEMM"] for g in free])
+    copy_in, copy_out = ag_copy_kernels()
+    ag_steps = " → ".join(f"{own(f'd_{g}', 'AG+GEMM', 'AG'):.0f}%" for g in free)
+    gemm_steps = " → ".join(f"{own(f'd_{g}', 'AG+GEMM', 'GEMM'):.0f}%" for g in free)
+    gemm_fixed = span([own(f"{v}_{g}", "AG+GEMM", "GEMM") for v in "nf" for g in free])
+    hbl_extra = span([own(f"{v}_p256", "AG+GEMM", "GEMM") - own(f"{v}_hbl", "AG+GEMM", "GEMM") for v in "nf"])
+    peer_mb = m["shard_mb"] * (m["world"] - 1)
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -163,10 +205,13 @@ def page():
 <h2>2 原因</h2>
 <ul>
 <li><b>拷贝变慢：和 all-gather 抢同一个 SDMA 引擎。</b>默认的 all-gather（RCCL 的 CE-Scratch 实现）用 SDMA 引擎搬数据，H2D/D2H 也被分到同一个引擎上，只能按下发顺序排队。</li>
-<li><b>GEMM 变慢：通信也在计算单元（CU）上跑 kernel，和 GEMM 抢 CU。</b>
+<li><b>reduce-scatter 旁边的 GEMM 变慢：两者抢计算单元（CU）。</b>reduce-scatter 用的是 RCCL kernel（256 个 workgroup，每个占 84 KB LDS）；hipBLASLt 的 GEMM 每个 workgroup 占 266 KB LDS，一个 CU 只有 320 KB，两者放不进同一个 CU，只能轮流用。</li>
+<li><b>all-gather 旁边的 GEMM 变慢：主要是 all-gather 在本卡做的拷贝占了显存带宽，不是抢 CU。</b>
 <ul>
-<li>reduce-scatter 用的是 RCCL kernel，它和 GEMM 都要占大块 LDS，放不进同一个 CU，只能轮流用。</li>
-<li>all-gather 的跨卡数据虽然走 SDMA，但每次还要用 CU 把数据拷进、拷出 RCCL 的暂存区。</li>
+<li><b>默认 all-gather 每次都在本卡多拷两遍数据。</b>跨卡的数据走 SDMA，但要经过 RCCL 的暂存区：每次调用还要在 CU 上跑两个拷贝 kernel，先把本卡输入拷进暂存区（约 {copy_in:.0f} µs），再把暂存区拷到输出（约 {copy_out:.0f} µs）。这些拷贝和 GEMM 读写同一块显存，共用显存带宽和缓存。</li>
+<li><b>拷贝越少，GEMM 越快。</b>修复后不经过暂存区，只剩本卡那一块要从输入拷到输出，GEMM 从 {span(vals(b, ag_gemm, ("GEMM",)))}% 升到 {span(vals(a, ag_gemm, ("GEMM",)))}%；all-gather 原地做、这一块也不用拷，升到 {span(vals(INPLACE, ag_gemm, ("GEMM",)))}%。</li>
+<li><b>给通信空出 CU，GEMM 也恢复不了。</b>第 5 节让 GEMM 让出 32、64 个 CU：拷贝 kernel 有了空闲 CU，all-gather 自己变快（{ag_steps}），GEMM 却没有恢复（{gemm_steps}）。所以 GEMM 的损失不是因为缺 CU，而是两者共用显存带宽和缓存。</li>
+<li><b>原地修复后剩下的约 {100 - min(vals(INPLACE, ag_gemm, ("GEMM",))):.0f}%</b>：这时 all-gather 只剩 SDMA 把对端数据写进本卡显存（每次 {peer_mb} MiB）和两个单线程的握手 kernel。这部分没有拆开测，也没有采硬件计数器，推测同样是显存带宽。</li>
 </ul></li>
 </ul>
 
@@ -197,15 +242,23 @@ def page():
 <p><b>这是把拷贝放到单独引擎的代价，但比不放划算。</b>如果拷贝和通信仍用同一个引擎（HIP 默认），reduce-scatter 几乎不变（+{span([rs_slower("fix_hip", f"RS+{c}")[1] for c in ("H2D", "D2H")])}%），代价转到拷贝上：拷贝只剩 {span([100 * RS_COPY["def"][c][c] / RS_COPY["fix_hip"][f"RS+{c}"][c] for c in ("H2D", "D2H")])}%；拷贝先下发时，reduce-scatter 还要等整批拷贝做完，{m["inner"][0]} 次调用从约 {RS_COPY["fix_hip"]["RS"]["RS"]:.1f} ms 变成 {span([RS_COPY["fix_hip"][f"{c}+RS"]["RS"] for c in ("H2D", "D2H")])} ms。</p>
 
 <h2>5 补充：GEMM 占满 CU 资源的影响</h2>
-<p>为了确认“通信和 GEMM 抢 CU”这个原因，我们把 bench 里的 GEMM 换成 Primus-Turbo 的 Triton 常驻 GEMM，只改它用多少个 CU，空出来的 CU 留给通信的 kernel。这个 GEMM 只有 hipBLASLt 约 {tri}% 的速度，只用来验证原因，不建议替换。在 6144³ 下它用 256、224、192 个 CU 速度相同（576 个 tile 都要分 3 轮跑完），所以三档之间只有空闲 CU 数不同。</p>
+<p>为了区分“抢 CU”和“抢显存带宽”，我们把 bench 里的 GEMM 换成 Primus-Turbo 的 Triton 常驻 GEMM，只改它用多少个 CU，空出来的 CU 留给通信的 kernel。这个 GEMM 只有 hipBLASLt 约 {tri}% 的速度，只用来验证原因，不建议替换。在 6144³ 下它用 256、224、192 个 CU 速度相同（576 个 tile 都要分 3 轮跑完），所以三档之间只有空闲 CU 数不同。</p>
 <figure><img src="data:image/png;base64,{img["free_cus"]}" alt="GEMM 给通信留出 CU 时"></figure>
+<p><b>通信这边</b>（图中，通信速度 ÷ 同一组单独跑的速度）：</p>
 <ul>
 <li><b>默认 all-gather</b> 每次要用 CU 把数据拷进、拷出暂存区：{steps("d", "AG+GEMM", "AG")}。</li>
 <li><b>修复后的 all-gather</b> 每次要用 CU 把本卡那一块从输入拷到输出：{steps("n", "AG+GEMM", "AG")}。</li>
 <li><b>修复后的 reduce-scatter</b> 每次要在 CU 上求和：{steps("n", "RS+GEMM", "RS")}。</li>
 <li><b>默认 reduce-scatter</b> 的 RCCL kernel 本身要 256 个 workgroup、每个占 84 KB LDS，留 64 个 CU 也不够它用，变化不明显（{rs_def}%）。</li>
 </ul>
-<p><b>结论</b>：通信不只用 SDMA，也要在 CU 上跑 kernel。GEMM 把 CU 的寄存器、LDS 占满时，这些 kernel 只能等 GEMM 的 workgroup 结束才能开始，通信就会变慢；GEMM 给通信留出资源，两者才能真正并行。这一节的数据用 tas-20261201 镜像（RCCL 2.32.6，跑 Triton 需要），前面几节用的是 RCCL 2.32.3。</p>
+<p><b>GEMM 这边</b>（GEMM 速度 ÷ 同一个 GEMM 单独跑的速度；这是单独一组测试，hipBLASLt 一列和第 4 节的数字略有出入）：</p>
+{gemm_side_table()}
+<ul>
+<li>空出 CU 对 GEMM 没有帮助：默认 all-gather 旁边的 Triton GEMM 一直在 {span([own(f"d_{g}", "AG+GEMM", "GEMM") for g in free])}%。</li>
+<li>GEMM 保留多少，看 all-gather 在本卡拷了多少数据：去掉暂存区后 Triton GEMM 回到 {gemm_fixed}%。</li>
+<li>hipBLASLt 比 Triton 多掉 {hbl_extra} 个点：它的速度接近 Triton 的两倍，对显存带宽更敏感；它还把每个 CU 的寄存器占满，通信 kernel 只能插在它的 workgroup 之间。这两点没有拆开。</li>
+</ul>
+<p><b>结论</b>：通信不只用 SDMA，也要在 CU 上跑 kernel。GEMM 把 CU 的寄存器、LDS 占满时，这些 kernel 只能等 GEMM 的 workgroup 结束才能开始，通信就会变慢；GEMM 给通信留出 CU，通信就能恢复。GEMM 自己的损失则主要看通信在本卡做了多少拷贝，留出 CU 帮不了它，要靠减少拷贝（第 3 节的修复）。这一节的数据用 tas-20261201 镜像（跑 Triton 需要），它加载的 RCCL 和前面几节是同一个库（2.32.3）。</p>
 
 <h2>说明</h2>
 <ul>
