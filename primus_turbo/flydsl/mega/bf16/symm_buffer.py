@@ -208,6 +208,13 @@ class Workspace:
     def get_xgmi_barrier_counter_ptr(self):
         return self.base + self.NUM_MAX_GRID_SYNC_COUNTERS * 4
 
+    def get_keep_epoch_ptr(self):
+        """i64 in the header's padding: the combine launches of this rank that no longer read its
+        dispatch token buffer. A sender waits for the destination's count to reach its own before it
+        pushes, so a forward's copy of the received rows may run until that rank's combine ends."""
+        assert align(self.NUM_BARRIER_SIGNAL_BYTES, BLOCK_M) >= 72
+        return self.base + 64
+
     def get_xgmi_barrier_signal_ptr(self, phase):
         return self.base + (self.NUM_MAX_GRID_SYNC_COUNTERS + 1) * 4 + phase * 4
 
@@ -381,7 +388,8 @@ class SymmBuffer:
         self._dispatch_expected = torch.zeros(2, dtype=torch.int64, device="cuda")
         self._dispatch_chunk_counter = torch.zeros(self.num_experts, dtype=torch.int64, device=heap.device)
         # next unclaimed part of the running combine launch; its epoch bump rewinds it
-        self._combine_claim = torch.zeros(1, dtype=torch.int64, device=heap.device)
+        # [1]: keep blocks of the running combine launch that finished their copy (rearmed by the last)
+        self._combine_claim = torch.zeros(2, dtype=torch.int64, device=heap.device)
         self._combine_parity = torch.zeros(1, dtype=torch.int64, device="cuda")
         self._combine_expected = torch.zeros(2, dtype=torch.int64, device="cuda")
         self._reduce_expected = torch.zeros(2, dtype=torch.int64, device="cuda")

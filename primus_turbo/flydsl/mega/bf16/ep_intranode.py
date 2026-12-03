@@ -145,6 +145,15 @@ def dispatch_bf16_tile(
 
     block_dst_rank = block_index % fx.Int32(num_ranks)
     chunk_index = block_index // fx.Int32(num_ranks)
+    # the destination may still be copying the rows of its last forward out of its token buffer: it
+    # has caught up once it counts as many finished combine launches as this rank
+    keep_epoch_ptr = workspace.get_keep_epoch_ptr()
+    if thread_index == fx.Int32(0):
+        own_keep_epoch = ld(keep_epoch_ptr, fx.Int32(0), scope="sys", dtype=fx.T.i64)
+        spin_until_flag_reaches(
+            sym.map(keep_epoch_ptr, block_dst_rank), fx.Int32(0), own_keep_epoch, "sys", rank, "keep"
+        )
+    fx.gpu.barrier()
     warp_id = chunk_index * fx.Int32(_NUM_WARPS) + thread_index // fx.Int32(_WARP)
 
     # ascending expert order: flag[g] complete implies every expert <= g landed (single-flag wait)

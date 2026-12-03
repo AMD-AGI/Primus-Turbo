@@ -55,6 +55,7 @@ from primus_turbo.flydsl.utils.prims import (
     atomic_add,
     cast,
     ceildiv,
+    copy_warp,
     ld,
     st,
 )
@@ -84,6 +85,8 @@ _NUM_REDUCE_CU = 512
 _WGRAD_GROUP_M = 4
 _WGRAD_XCD_BAND = 32
 _WGRAD_LDS_CHUNK_STRIDE = 1152
+# blocks that copy the dispatch token buffer out while the push holds the kernel open
+_NUM_KEEP_CU = 128
 
 
 def _block_role(block_idx, num_lead_gemm_blocks, num_combine_cu, num_gemm_blocks, num_wgrad_blocks=0):
@@ -92,7 +95,7 @@ def _block_role(block_idx, num_lead_gemm_blocks, num_combine_cu, num_gemm_blocks
     The ``num_wgrad_blocks`` blocks between the GEMM and the reduce blocks have a ``gemm_block_idx`` past
     the GEMM tiles."""
     combine_start = num_lead_gemm_blocks
-    reduce_start = fx.Int32(num_combine_cu + num_gemm_blocks + num_wgrad_blocks)
+    reduce_start = fx.Int32(num_combine_cu + num_gemm_blocks + num_wgrad_blocks)  # incl. keep blocks
     is_combine = (block_idx >= combine_start) & (block_idx < combine_start + fx.Int32(num_combine_cu))
     is_reduce = block_idx >= reduce_start
     gemm_block_idx = arith.select(block_idx < combine_start, block_idx, block_idx - fx.Int32(num_combine_cu))
@@ -118,8 +121,13 @@ def _make_grouped_gemm_combine(
     has_grad_gate=False,
     has_bias=False,
     wgrad_groups=0,
+    keep_rows=0,
 ):
-    """``wgrad_groups`` > 0 (the backward's nn L1 dgrad): the grid also runs the tiles of
+    """``keep_rows`` > 0 (the forward): ``_NUM_KEEP_CU`` blocks after the GEMM blocks copy the first
+    ``keep_rows`` rows of this rank's dispatch token buffer to ``KEPT_X`` (the rows the backward's dW1
+    reads), on CUs the push tail leaves idle.
+
+    ``wgrad_groups`` > 0 (the backward's nn L1 dgrad): the grid also runs the tiles of
     ``DW[g] = ACT[rows_g]^T @ KEPT_X[POOL_ROW_TO_RECV_TOKEN[rows_g]]`` (dW1) after the GEMM blocks, on the
     CUs the push tail would leave idle; the reduce blocks follow them."""
     K = hidden_size
@@ -149,6 +157,10 @@ def _make_grouped_gemm_combine(
     wgrad_blocks_m = ceildiv(K, BLOCK_M)
     wgrad_tiles_per_group = wgrad_blocks_m * num_tiles_n
     num_wgrad_blocks = wgrad_groups * wgrad_tiles_per_group
+    has_keep = keep_rows > 0
+    assert not (has_keep and has_wgrad), "a launch either keeps the dispatched rows or consumes them"
+    if has_keep:
+        num_wgrad_blocks = _NUM_KEEP_CU  # the same slot of the grid
     combine_token_bytes = num_max_routes * out_features * 2
 
     @flyc.kernel(name="grouped_gemm_combine_kernel", known_block_size=[_BLOCK_THREADS, 1, 1])
@@ -263,6 +275,12 @@ def _make_grouped_gemm_combine(
                 fx.arith.index_cast(fx.T.i64, extract_base_index(GROUP_ROW_COUNTS)), signed=True
             )
         wgrad_block_idx = block_index - fx.Int32(num_combine_cu + num_gemm_blocks)
+        keep_epoch_ptr = workspace.get_keep_epoch_ptr()
+        if const_expr(has_keep):
+            keep_src_ptr = workspace.get_dispatch_token_buffer_ptr()
+            keep_dst_ptr = fx.arith.ArithValue(
+                fx.arith.index_cast(fx.T.i64, extract_base_index(KEPT_X)), signed=True
+            )
 
         num_lead_gemm_blocks = num_tiles_m * fx.Int32(num_tiles_n * _LEAD_GEMM_PERCENT // 100)
         is_combine, is_reduce, gemm_block_idx, combine_block_idx, reduce_block_idx = _block_role(
@@ -367,6 +385,10 @@ def _make_grouped_gemm_combine(
                         bias=bias,
                     )
         elif is_reduce:
+            if const_expr(not has_keep):
+                # this launch does not read the dispatch token buffer: release its next senders at once
+                if (reduce_block_idx == fx.Int32(0)) & (thread_index == fx.Int32(0)):
+                    atomic_add(keep_epoch_ptr, fx.Int32(0), fx.Int64(1), scope="sys")
             # reduce role: align empty tile_m flags to the never-reset expected, then sum primary routes
             num_empty_tiles_m = fx.Int32(worst_case_tiles) - num_tiles_m
             num_local_empty_tiles_m = (
@@ -398,6 +420,26 @@ def _make_grouped_gemm_combine(
                 has_grad_gate=has_grad_gate,
             )
         else:
+            if const_expr(has_keep):
+                if wgrad_block_idx >= fx.Int32(0):
+                    # keep role: every warp copies its stride of the dispatch token buffer's rows
+                    keep_stride = _NUM_KEEP_CU * _NUM_WARPS
+                    keep_warp = wgrad_block_idx * fx.Int32(_NUM_WARPS) + thread_index // fx.Int32(_WARP)
+                    num_warp_rows = (fx.Int32(keep_rows + keep_stride - 1) - keep_warp) // fx.Int32(keep_stride)
+                    for keep_iter in range(num_warp_rows):
+                        keep_row = keep_warp + keep_iter * fx.Int32(keep_stride)
+                        keep_off = keep_row * fx.Int32(out_features // 2)  # i32 words
+                        copy_warp(
+                            keep_dst_ptr, keep_src_ptr, out_features * 2, dst_off=keep_off, src_off=keep_off
+                        )
+                    fx.rocdl.s_waitcnt(0)
+                    fx.gpu.barrier()
+                    if thread_index == fx.Int32(0):
+                        keep_blocks_done = atomic_add(combine_claim_ptr, fx.Int32(1), fx.Int64(1), scope="agent")
+                        if keep_blocks_done == fx.Int64(_NUM_KEEP_CU - 1):
+                            # the last copy: rearm the counter and release the senders of the next dispatch
+                            st(combine_claim_ptr, fx.Int32(1), fx.Int64(0), scope="agent")
+                            atomic_add(keep_epoch_ptr, fx.Int32(0), fx.Int64(1), scope="sys")
             if const_expr(has_wgrad):
                 if wgrad_block_idx >= fx.Int32(0):
                     # weight-gradient role: one dW1 tile per block
@@ -553,6 +595,7 @@ def _compiled_grouped_gemm_combine(
     waves: fx.Constexpr[int] = 2,
     has_bias: fx.Constexpr[bool] = False,
     wgrad_groups: fx.Constexpr[int] = 0,
+    keep_rows: fx.Constexpr[int] = 0,
 ):
     num_tiles_n = ceildiv(out_features, BLOCK_N)
     num_gemm_blocks = (num_max_pool_tokens // BLOCK_M) * num_tiles_n
@@ -578,9 +621,12 @@ def _compiled_grouped_gemm_combine(
         has_grad_gate,
         has_bias,
         wgrad_groups,
+        keep_rows,
     )
     # reduce blocks come last, so they are dispatched only after every GEMM and combine block
     num_wgrad_blocks = wgrad_groups * ceildiv(hidden_size, BLOCK_M) * num_tiles_n
+    if keep_rows > 0:
+        num_wgrad_blocks = _NUM_KEEP_CU
     grid_size = num_gemm_blocks + num_combine_cu + num_wgrad_blocks + _NUM_REDUCE_CU
     # bump epoch on device (combine += num_tiles_n, reduce += 1) before the GEMM; same-stream visible
     _make_epoch_bump(int(num_tiles_n), 1)(
@@ -634,8 +680,13 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
     bias=None,
     bias_scale=None,
     wgrad_x=None,
+    keep_dispatched_x=False,
 ):
-    """``wgrad_x`` (nn only): the rows the forward received (the kept dispatch token buffer). The launch
+    """``keep_dispatched_x``: the launch also copies this rank's dispatch token buffer (the rows the
+    forward's dispatch received, which the next dispatch overwrites) and returns the copy as a third
+    value; the copy runs in the kernel's grid while the push holds it open.
+
+    ``wgrad_x`` (nn only): the rows the forward received (the kept dispatch token buffer). The launch
     then also computes ``dW[g] = x[rows_g]^T @ wgrad_x[pool_row_to_recv_token[rows_g]]`` in its grid and
     returns it as a third value, the weight gradient of the layer whose input gradient this is.
 
@@ -691,6 +742,11 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
     has_wgrad = wgrad_x is not None
     placeholder = handle.num_tile_blocks
     dw = None
+    kept_x = None
+    if keep_dispatched_x:
+        assert not has_wgrad and out_features % 8 == 0
+        kept_x = torch.empty_like(symm.dispatch_token_buffer)
+        assert kept_x.dim() == 2 and kept_x.shape[1] == out_features and kept_x.dtype == torch.bfloat16
     if has_wgrad:
         assert layout == "nn" and wgrad_x.dtype == torch.bfloat16 and wgrad_x.shape[1] == out_features
         assert (wgrad_x.shape[0] + 1) * out_features * 2 <= 2**31 - 1, "gathered operand exceeds 32-bit offsets"
@@ -724,7 +780,7 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         COMBINE_EXPECTED=symm._combine_expected,
         REDUCE_EXPECTED=symm._reduce_expected,
         COMBINE_CLAIM=symm._combine_claim,
-        KEPT_X=wgrad_x if has_wgrad else placeholder,
+        KEPT_X=wgrad_x if has_wgrad else kept_x if keep_dispatched_x else placeholder,
         DW=flyc.from_torch_tensor(dw) if has_wgrad else placeholder,
         GROUP_ROW_OFFSETS=handle.num_tokens_per_expert_prefix if has_wgrad else placeholder,
         GROUP_ROW_COUNTS=handle.num_tokens_per_expert if has_wgrad else placeholder,
@@ -747,7 +803,10 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         stream=torch.cuda.current_stream(),
         has_bias=has_bias,
         wgrad_groups=G if has_wgrad else 0,
+        keep_rows=kept_x.shape[0] if keep_dispatched_x else 0,
     )
+    if keep_dispatched_x:
+        return output, grad_topk_weights, kept_x
     if has_wgrad:
         return output, grad_topk_weights, dw
     return output, grad_topk_weights

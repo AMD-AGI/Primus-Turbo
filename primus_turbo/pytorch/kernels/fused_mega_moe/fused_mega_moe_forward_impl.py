@@ -88,7 +88,7 @@ class FusedMegaMoEForwardFlyDSLBackend(KernelBackend):
         )
         # the shared token buffer is overwritten by the next dispatch (any layer's), so the rows the
         # backward's dW1 reads are copied out here; an empty tensor tells it to dispatch x again
-        dispatched_x = token_buffer.clone() if save_dispatched_x else x.new_empty((0, x.shape[1]))
+        # (copied out in the combine kernel's grid, while its push holds the kernel open)
 
         # routing weight is applied to act here: sum_k w_k * W2(a_k) == sum_k W2(w_k * a_k)
         act = swiglu_flydsl_kernel(
@@ -96,9 +96,14 @@ class FusedMegaMoEForwardFlyDSLBackend(KernelBackend):
         )
 
         # fused grouped L2 GEMM + combine PUSH + topk reduce
-        y, _ = grouped_gemm_combine_bf16_flydsl_kernel(
-            act, w2, handle, topk_indices=topk_idx.contiguous().view(-1), layout=layout
-        )
+        topk_flat = topk_idx.contiguous().view(-1)
+        if save_dispatched_x:
+            y, _, dispatched_x = grouped_gemm_combine_bf16_flydsl_kernel(
+                act, w2, handle, topk_indices=topk_flat, layout=layout, keep_dispatched_x=True
+            )
+        else:
+            y, _ = grouped_gemm_combine_bf16_flydsl_kernel(act, w2, handle, topk_indices=topk_flat, layout=layout)
+            dispatched_x = x.new_empty((0, x.shape[1]))
         return y, l1_out, dispatch_weights, list(handle), dispatched_x
 
 
