@@ -184,8 +184,8 @@ def _claim(thread_index, state_base, claim_slot, counter):
 
 @ASTRewriter.transform
 def _claim_xcd_tile(thread_index, state_base, claim_slot, **c):
-    """Next GEMM tile of the block's XCD group (block ``i`` runs on XCD ``i % NUM_XCDS``), ``num_tiles``
-    when none is left. The XCDs form ``xcd_groups`` groups (XCD ``x`` in group ``x % xcd_groups``), each
+    """Next claim position (``_run_tile``) of the block's XCD group (block ``i`` runs on XCD
+    ``i % NUM_XCDS``), the tile count when none is left. The XCDs form ``xcd_groups`` groups (XCD ``x`` in group ``x % xcd_groups``), each
     owning as many tile columns: a group walks the m-tiles in landing order over its columns, and once
     its tiles are claimed its blocks take from the other groups' in turn.
 
@@ -194,23 +194,27 @@ def _claim_xcd_tile(thread_index, state_base, claim_slot, **c):
     column block spread over all the XCDs and each fetches it again; kept on few XCDs, the tiles of a
     wave walk K together and share those lines in an L2 (32K n = 4 o_proj: Qwen3-235B 793 -> 730 us,
     Llama3.1-8B 415 -> 386 us; an XCD taking whole m-tiles instead: +3..+14 %). Equal shares keep every
-    group at the same m-tile, so none runs ahead of the rows."""
-    n_tiles, m_tiles, num_tiles, G = c["n_tiles"], ceildiv(c["M"], c["BM"]), c["num_tiles"], c["xcd_groups"]
-    cols = n_tiles // G
+    group at the same m-tile, so none runs ahead of the rows.
+
+    The weight-gradient tiles sit in the same claim order, ``n_tiles`` columns wide as well (their
+    column: the ``XB`` column block they reduce), so a group keeps its columns through them (32K n = 4
+    bwd QKV +dW: Llama3.1-8B 862 -> 821 us, Llama3.1-70B 2342 -> 2305 us)."""
+    n_tiles, total, G = c["n_tiles"], c["num_tiles"] + c["num_wtiles"], c["xcd_groups"]
+    cols, claim_rows = n_tiles // G, total // n_tiles
     if thread_index == fx.Int32(0):
         block_index, _b, _c = fx.block_idx
         group = block_index % fx.Int32(G)
         s = fx.Int32(0)
-        unit = fx.Int32(num_tiles)
+        unit = fx.Int32(total)
         while s < fx.Int32(G):
             v = (group + s) % fx.Int32(G)
             i = cast(
                 atomic_add(state_base, fx.Int32(STATE_XCD_TILE) + v, fx.Int64(1), scope="agent"), fx.T.i32
             )
-            tile_m = i // fx.Int32(cols)
-            found = tile_m < fx.Int32(m_tiles)
+            row = i // fx.Int32(cols)
+            found = row < fx.Int32(claim_rows)
             unit = arith.select(
-                found, tile_m * fx.Int32(n_tiles) + v * fx.Int32(cols) + i % fx.Int32(cols), unit
+                found, row * fx.Int32(n_tiles) + v * fx.Int32(cols) + i % fx.Int32(cols), unit
             )
             s = arith.select(found, fx.Int32(G), s + fx.Int32(1))
         st_lds(claim_slot, 0, unit)
@@ -914,12 +918,16 @@ def _make_kernel(
         num_wtiles=num_wtiles,
         wgrad_at=wgrad_at,
         self_first=self_first,
-        # per-XCD tile claims: in step, GEMM tiles only. As many groups of XCDs as divide both the XCDs
-        # and the tile columns, with two columns or more each: a group with one reaches twice as many
-        # m-tiles ahead of the pushers in its first wave as the shared m-major order (1: that order)
+        # per-XCD tile claims: in step, with whole rows of tiles before and between the wgrad ones. As
+        # many groups of XCDs as divide both the XCDs and the tile columns, with two columns or more
+        # each: a group with one reaches twice as many m-tiles ahead of the pushers in its first wave
+        # as the shared m-major order (1: that order)
         xcd_groups=(
             max(g for g in (1, 2, 4, 8) if NUM_XCDS % g == 0 and n_tiles % g == 0 and n_tiles >= 2 * g)
-            if xcd_claim and not stagger and not BMw
+            if xcd_claim
+            and not stagger
+            and wgrad_at % n_tiles == 0
+            and (num_wtiles // num_ranks) % n_tiles == 0
             else 1
         ),
         wgrad_head=num_wtiles // num_ranks if self_first else 0,
@@ -1149,8 +1157,8 @@ def a2a_gemm(
     (default: by shape, see below).
 
     ``own_copy`` (default: by shape, see below; launches without ``wgrad``): this rank's own rows are
-    copied by the tile blocks before their first tile, not by the pushers. ``xcd_claim`` (default: on;
-    launches without ``wgrad``): groups of XCDs claim the tiles of their own columns (``_claim_xcd_tile``)."""
+    copied by the tile blocks before their first tile, not by the pushers. ``xcd_claim`` (default: on):
+    groups of XCDs claim the tiles of their own columns (``_claim_xcd_tile``)."""
     num_ranks = workspace.num_ranks
     if isinstance(o, torch.Tensor):
         head_dim = head_dim or o.shape[-1]
@@ -1235,7 +1243,7 @@ def a2a_gemm(
         # them (DeepSeek-V3 +1.5 %, GLM-4.7 +0.9 %).
         own_copy = wgrad is None and not gemm_bound and not many_tiles
     if xcd_claim is None:
-        xcd_claim = wgrad is None
+        xcd_claim = True
     if BM is None:
         # 256-row tiles while every tile has a CU (the staggered K walk), the GEMM dominates, the tiles
         # make enough waves or over two waves of wgrad tiles follow them; otherwise 128 rows halve the
