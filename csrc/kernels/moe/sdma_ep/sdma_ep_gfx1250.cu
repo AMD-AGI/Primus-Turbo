@@ -176,17 +176,32 @@ __device__ void post(const Args &a, const int i) {
     __shared__ uint64_t start_dw, neww;
     const int           p   = a.epoch & 1;
     const uint64_t     *mat = a.mat + (size_t) p * a.NR * a.E;
-    for (int j = threadIdx.x; j < a.NR * a.E; j += kThreads)
-        while ((load_sys(mat + j) >> 32) < a.epoch)
-            spin_pause();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    __syncthreads();
-    for (int e = threadIdx.x; e < a.E; e += kThreads) {
+    // One pass over the count matrix: expert e = threadIdx.x + u * kThreads keeps its total, the
+    // rows of the ranks below this one and this rank's count, so nothing is reloaded once the last
+    // word has arrived.
+    uint32_t below[kPerThread], mine[kPerThread];
+#pragma unroll
+    for (int u = 0; u < kPerThread; u++) {
+        const int e = threadIdx.x + u * kThreads;
+        if (e >= a.E)
+            break;
+        uint64_t v[kMaxRanks];
         uint32_t t = 0;
+        below[u]   = 0;
         for (int s = 0; s < a.NR; s++)
-            t += (uint32_t) load_sys(mat + (size_t) s * a.E + e);
-        tot[e] = t;
+            v[s] = load_sys(mat + (size_t) s * a.E + e);
+        for (int s = 0; s < a.NR; s++) {
+            while ((v[s] >> 32) < a.epoch) {
+                spin_pause();
+                v[s] = load_sys(mat + (size_t) s * a.E + e);
+            }
+            t += (uint32_t) v[s];
+            below[u] += s < a.me ? (uint32_t) v[s] : 0;
+        }
+        mine[u] = (uint32_t) v[a.me];
+        tot[e]  = t;
     }
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     __syncthreads();
     block_exclusive_scan(tot, base, a.E);
     if (threadIdx.x < a.NR) {
@@ -199,19 +214,20 @@ __device__ void post(const Args &a, const int i) {
     // Queue i walks the receivers from me + i on: at any time the queues of every rank spread over
     // all receivers instead of all sending to the same one. n and pre are indexed by walk position.
     const int shift = (a.me + i) % a.NR * a.El;
-    for (int e = threadIdx.x; e < a.E; e += kThreads) {
-        const int g     = e / a.El;
-        uint32_t  below = 0;
-        for (int s = 0; s < a.me; s++)
-            below += (uint32_t) load_sys(mat + (size_t) s * a.E + e);
-        const uint32_t c = over[g] ? 0 : (uint32_t) load_sys(mat + (size_t) a.me * a.E + e);
+#pragma unroll
+    for (int u = 0; u < kPerThread; u++) {
+        const int e = threadIdx.x + u * kThreads;
+        if (e >= a.E)
+            break;
+        const int      g = e / a.El;
+        const uint32_t c = over[g] ? 0 : mine[u];
         // Slice (i + e) % Q of the expert's rows: the last slice is the largest, so it rotates over
         // the queues instead of always landing on queue Q - 1.
         const uint32_t slice = (i + e) % a.Q;
         lo[e]                = (uint32_t) ((uint64_t) c * slice / a.Q);
         n[(e + a.E - shift) % a.E] = (uint32_t) ((uint64_t) c * (slice + 1) / a.Q) - lo[e];
         dst[e] = a.recv_peer[g] +
-                 ((uint64_t) p * a.cap + base[e] - base[g * a.El] + below + lo[e]) * a.row;
+                 ((uint64_t) p * a.cap + base[e] - base[g * a.El] + below[u] + lo[e]) * a.row;
     }
     __syncthreads();
     block_exclusive_scan(n, pre, a.E);
