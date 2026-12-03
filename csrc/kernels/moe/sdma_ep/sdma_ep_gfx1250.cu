@@ -955,24 +955,27 @@ __global__ void __launch_bounds__(kThreads)
     const auto   in     = (const u32x4 *) (a.crecv + ((size_t) p * R * a.Tmax + t) * a.row);
     const size_t stride = (size_t) a.Tmax * vec;
     // Every rank's row is loaded and only the token's ranks are added: a load under a branch waits
-    // for the one before it. Lanes past the end redo the last chunk (the same value).
-    for (int c0 = lane; c0 < vec; c0 += 2 * kWave) {
-        const int c1      = min(c0 + kWave, vec - 1);
-        float     acc0[8] = {}, acc1[8] = {};
-        u32x4     v0[R], v1[R];
+    // for the one before it. Lanes past the end redo the last chunk (the same value). The reads are
+    // uncached and latency-bound: C chunks x R rows in flight per lane.
+    constexpr int C = R <= 4 ? 4 : 2;
+    for (int c0 = lane; c0 < vec; c0 += C * kWave) {
+        u32x4 v[C][R];
 #pragma unroll
-        for (int r = 0; r < R; r++) {
-            v0[r] = in[r * stride + c0];
-            v1[r] = in[r * stride + c1];
+        for (int k = 0; k < C; k++) {
+            const int c = min(c0 + k * kWave, vec - 1);
+#pragma unroll
+            for (int r = 0; r < R; r++)
+                v[k][r] = in[r * stride + c];
         }
 #pragma unroll
-        for (int r = 0; r < R; r++)
-            if ((ranks >> r) & 1) {
-                fma8(acc0, 1.f, v0[r]);
-                fma8(acc1, 1.f, v1[r]);
-            }
-        out[(size_t) t * vec + c0] = pack8(acc0);
-        out[(size_t) t * vec + c1] = pack8(acc1);
+        for (int k = 0; k < C; k++) {
+            float acc[8] = {};
+#pragma unroll
+            for (int r = 0; r < R; r++)
+                if ((ranks >> r) & 1)
+                    fma8(acc, 1.f, v[k][r]);
+            out[(size_t) t * vec + min(c0 + k * kWave, vec - 1)] = pack8(acc);
+        }
     }
 }
 
