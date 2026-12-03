@@ -23,11 +23,26 @@ from typing import Optional, Tuple
 import torch
 
 from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.utils import is_gfx950
 from primus_turbo.pytorch.kernels.attention.rl_attention_triton_impl import (
     SUPPORTED_DTYPES,
     rl_attention_bwd_triton,
     rl_attention_fwd_triton,
 )
+
+
+def _rl_attention_bwd(**kwargs):
+    """The backward does not have to match any other call's bits, only be deterministic, so both
+    backends take the fastest deterministic one that handles the call: Turbo's FlyDSL varlen
+    backward on gfx950 (causal / windowed, no sinks), else the Triton RL backward."""
+    if is_gfx950():
+        try:
+            from primus_turbo.pytorch.kernels.attention import rl_attention_flydsl_impl as flydsl
+        except ImportError:
+            flydsl = None
+        if flydsl is not None and flydsl.can_handle_bwd(**kwargs):
+            return flydsl.rl_attention_bwd_flydsl(**kwargs)
+    return rl_attention_bwd_triton(**kwargs)
 
 
 class RLAttentionTritonBackend:
@@ -36,12 +51,12 @@ class RLAttentionTritonBackend:
         return q.dtype in SUPPORTED_DTYPES and k.dtype == q.dtype and q.shape[-1] <= 256
 
     fwd = staticmethod(rl_attention_fwd_triton)
-    bwd = staticmethod(rl_attention_bwd_triton)
+    bwd = staticmethod(_rl_attention_bwd)
 
 
 class RLAttentionFlydslBackend:
-    """gfx950 FlyDSL forward (bf16, D 64 / 128) with the Triton backward. Imported on first use, so
-    the Triton backend works without FlyDSL installed."""
+    """gfx950 FlyDSL forward (bf16, D 64 / 128). Imported on first use, so the Triton backend works
+    without FlyDSL installed."""
 
     @staticmethod
     def can_handle(**kwargs) -> bool:
@@ -55,9 +70,7 @@ class RLAttentionFlydslBackend:
 
         return rl_attention_flydsl_impl.rl_attention_fwd_flydsl(**kwargs)
 
-    @staticmethod
-    def bwd(**kwargs):
-        return rl_attention_bwd_triton(**kwargs)
+    bwd = staticmethod(_rl_attention_bwd)
 
 
 _BACKENDS = {BackendType.TRITON: RLAttentionTritonBackend, BackendType.FLYDSL: RLAttentionFlydslBackend}

@@ -19,7 +19,9 @@ for a token (verified bitwise on MI355X):
   in order (single-segment rows give the same bits as without), and packed decode with too few
   workgroups for the GPU splits the segments across programs and merges them in a second launch.
 
-The backward is the Triton RL backward, which recomputes from this forward's output and LSE.
+The backward recomputes from the forward's output and LSE. Causal or windowed self-attention without
+sinks runs Turbo's deterministic FlyDSL varlen backward (``rl_attention_bwd_flydsl``, for either RL
+backend); calls with visibility intervals or sinks run the Triton RL backward.
 
 Limits: bf16, head size 64 or 128, softmax_scale 1/sqrt(D), 64-key tiles (TILE_SIZE 0 or 64), pages
 and SEGMENT_SIZE that are multiples of 64.
@@ -36,9 +38,6 @@ import torch
 import triton
 
 from primus_turbo.pytorch.core.utils import is_gfx950
-from primus_turbo.pytorch.kernels.attention.rl_attention_triton_impl import (
-    rl_attention_bwd_triton,
-)
 from primus_turbo.triton.attention.rl_attention_vis import rl_metadata_kernel
 
 TILE = 64
@@ -327,4 +326,47 @@ def rl_attention_fwd_flydsl(
     return out, lse
 
 
-rl_attention_bwd_flydsl = rl_attention_bwd_triton
+def can_handle_bwd(q, k, v, cu_seqlens_q, cu_seqlens_k, vis_lo=None, sinks=None, **kwargs) -> bool:
+    """Turbo's deterministic FlyDSL varlen backward takes causal (optionally windowed) self-attention
+    without sinks: its dsink comes from the bf16 output (~1e-3 relative error), and it has no
+    visibility intervals."""
+    return (
+        is_gfx950()
+        and q.dtype == torch.bfloat16
+        and k.dtype == q.dtype
+        and v.dtype == q.dtype
+        and q.shape[-1] in (64, 128)
+        and v.shape[-1] == q.shape[-1]
+        and vis_lo is None
+        and sinks is None
+        and (cu_seqlens_q is cu_seqlens_k or torch.equal(cu_seqlens_q, cu_seqlens_k))
+    )
+
+
+def rl_attention_bwd_flydsl(
+    dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, window_left,
+    vis_lo=None, vis_hi=None, sinks=None,
+):  # fmt: skip
+    """dq, dk, dv and None (no sinks) from Turbo's FlyDSL varlen backward, recomputing from this
+    forward's output and natural-log LSE. Deterministic (fixed reduction order, no atomics)."""
+    from primus_turbo.pytorch.kernels.attention.attention_flydsl_impl import (
+        flash_attn_varlen_flydsl_backward_impl,
+    )
+
+    dq, dk, dv = flash_attn_varlen_flydsl_backward_impl(
+        dout.contiguous(),
+        q.contiguous(),
+        k.contiguous(),
+        v.contiguous(),
+        out.contiguous(),
+        lse.contiguous(),
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        softmax_scale=softmax_scale,
+        causal=True,
+        window_size=(window_left if window_left is not None and window_left >= 0 else -1, 0),
+        deterministic=True,
+    )
+    return dq, dk, dv, None

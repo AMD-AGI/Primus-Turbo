@@ -42,8 +42,9 @@ waves_per_eu    no           occupancy hint
 32x32x16 bf16 MFMA chains sum alike); 32 is an opt-in whose bit equality rests on that measurement.
 
 Keys that change bits must be the same in the rollout and the training process (set them in the
-environment of both, or pass the same dict); the others may differ per call. The backward always
-uses its own fixed configuration.
+environment of both, or pass the same dict); the others may differ per call. The backward ignores
+the kernel options: it only has to be deterministic, so on gfx950 causal or windowed calls without
+sinks run Turbo's FlyDSL varlen backward whatever the BACKEND, and the rest the Triton RL backward.
 
 Visibility masks
 ----------------
