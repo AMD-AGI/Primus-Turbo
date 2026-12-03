@@ -41,6 +41,14 @@ def _launch_grouped_bf16_variable_k(
     stream: fx.Stream,
     i32_n: fx.Int32,
     i32_k: fx.Int32,
+    # Output segments 1..3 (see `_segments`): first group, and the offset in C elements added to that
+    # group's span. Runtime so that a new segment address does not compile a new kernel.
+    seg_first1: fx.Int32,
+    seg_first2: fx.Int32,
+    seg_first3: fx.Int32,
+    seg_delta1: fx.Int64,
+    seg_delta2: fx.Int64,
+    seg_delta3: fx.Int64,
     G: Constexpr[int],
     N_BLOCKS_N: Constexpr[int],
     N_BLOCKS_K: Constexpr[int],
@@ -51,6 +59,8 @@ def _launch_grouped_bf16_variable_k(
     m_warp: Constexpr[int],
     n_warp: Constexpr[int],
     num_buffers: Constexpr[int],
+    # 1 = one output tensor; the segment arguments above are then never read.
+    n_segs: Constexpr[int],
     is_f16: Constexpr[int] = 0,
     group_m: Constexpr[int] = 16,
     num_xcd: Constexpr[int] = 1,
@@ -59,7 +69,7 @@ def _launch_grouped_bf16_variable_k(
     frag_pipeline: Constexpr[int] = 1,
     split_bar: Constexpr[int] = 0,
     k_tiles_const: Constexpr[int] = 0,
-    # `c_off` is `g_idx * C_GRP_ELEMS + blk_n * ldc + blk_k`, so the stride and the per-expert
+    # `c_off` is `_c_grp(g_idx) + blk_n * ldc + blk_k`, so the stride and the per-expert
     # span must move TOGETHER or the store walks off the allocation; the entry point derives
     # `C_GRP_ELEMS` from this value and checks `out` against it.
     out_ldc: Constexpr[int] = 0,
@@ -472,12 +482,32 @@ def _launch_grouped_bf16_variable_k(
         arg_etab: fx.Pointer,
         i32_n: fx.Int32,
         i32_k: fx.Int32,
+        seg_first1: fx.Int32,
+        seg_first2: fx.Int32,
+        seg_first3: fx.Int32,
+        seg_delta1: fx.Int64,
+        seg_delta2: fx.Int64,
+        seg_delta3: fx.Int64,
     ):
         if const_expr(wmma_b2b):
             rocdl.disable_xdl_arb_stall()
         ldn_b = fx.Int64(i32_n) * EB
         ldk_b = fx.Int64(i32_k) * EB
         ldc64 = fx.Int64(out_ldc) if const_expr(out_ldc) else fx.Int64(i32_k)
+
+        def _c_grp(g):
+            # Offset in C elements of expert g's output from `arg_c`. g is workgroup-uniform, so the
+            # segment pick stays scalar.
+            off = fx.Int64(g) * fx.Int64(C_GRP_ELEMS)
+            if const_expr(n_segs > 1):
+                gi = fx.Int32(g)
+                delta = (gi >= seg_first1).select(seg_delta1, fx.Int64(0))
+                if const_expr(n_segs > 2):
+                    delta = (gi >= seg_first2).select(seg_delta2, delta)
+                if const_expr(n_segs > 3):
+                    delta = (gi >= seg_first3).select(seg_delta3, delta)
+                off = off + delta
+            return off
 
         tid = fx.Int32(fx.thread_idx.x)
         wave = rocdl.readfirstlane(T.i32, tid // WAVE)
@@ -692,9 +722,7 @@ def _launch_grouped_bf16_variable_k(
 
                 def _c_half_off(hh):
                     return (
-                        fx.Int64(g_idx) * fx.Int64(C_GRP_ELEMS)
-                        + fx.Int64(blk_n + hh * C_HALF) * ldc64
-                        + fx.Int64(blk_k)
+                        _c_grp(g_idx) + fx.Int64(blk_n + hh * C_HALF) * ldc64 + fx.Int64(blk_k)
                     ) * fx.Int64(CEB)
 
                 def _c_load(dst, hh):
@@ -1489,11 +1517,7 @@ def _launch_grouped_bf16_variable_k(
                 ROW_B = C_GRP_ELEMS // (N_BLOCKS_N * tile_m) * EB
                 g_vb = (
                     fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, arg_c)))
-                    + (
-                        fx.Int64(g_idx) * fx.Int64(C_GRP_ELEMS)
-                        + fx.Int64(blk_n + wmb) * fx.Int64(ROW_B // EB)
-                        + fx.Int64(blk_k + wnb)
-                    )
+                    + (_c_grp(g_idx) + fx.Int64(blk_n + wmb) * fx.Int64(ROW_B // EB) + fx.Int64(blk_k + wnb))
                     * fx.Int64(EB)
                     + fx.Int64(kgrp * fx.Int32(ROW_B) + lane16 * fx.Int32(16))
                 )
@@ -1707,7 +1731,7 @@ def _launch_grouped_bf16_variable_k(
                 carry.store(
                     Vec.from_elements([dec2[4], dec2[5], dec2[6], dec2[0], dec2[1], 0, 0, 0], fx.Int32)
                 )
-            c_off = fx.Int64(g_idx) * fx.Int64(C_GRP_ELEMS) + fx.Int64(blk_n) * ldc64 + fx.Int64(blk_k)
+            c_off = _c_grp(g_idx) + fx.Int64(blk_n) * ldc64 + fx.Int64(blk_k)
             if const_expr(vk_seam & 1):
                 for _j in range_constexpr(EPI_CH_MMA):
                     rocdl.sched_mfma(1)
@@ -1805,7 +1829,7 @@ def _launch_grouped_bf16_variable_k(
                     a_glb = (
                         fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, arg_c)))
                         + (
-                            fx.Int64(g_idx) * fx.Int64(C_GRP_ELEMS)
+                            _c_grp(g_idx)
                             + fx.Int64(blk_n + wmb) * fx.Int64(ROW_B // EB)
                             + fx.Int64(blk_k + wnb)
                         )
@@ -1984,9 +2008,7 @@ def _launch_grouped_bf16_variable_k(
                 _PTR1 = ir.Type.parse("!llvm.ptr<1>")
                 vec_c = vec8 if const_expr(accum_c16) else ir.VectorType.get([8], ir.F32Type.get())
                 c_lane = fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, arg_c))) + (
-                    fx.Int64(g_idx) * fx.Int64(C_GRP_ELEMS)
-                    + fx.Int64(blk_n + wmb + lane16) * ldc64
-                    + fx.Int64(blk_k + wnb + kgrp * 8)
+                    _c_grp(g_idx) + fx.Int64(blk_n + wmb + lane16) * ldc64 + fx.Int64(blk_k + wnb + kgrp * 8)
                 ) * fx.Int64(CEB)
                 row16_b = ldc64 * fx.Int64(WMMA_M * CEB)
 
@@ -2073,6 +2095,12 @@ def _launch_grouped_bf16_variable_k(
         arg_etab,
         i32_n,
         i32_k,
+        seg_first1,
+        seg_first2,
+        seg_first3,
+        seg_delta1,
+        seg_delta2,
+        seg_delta3,
         value_attrs=({"rocdl.cluster_dims": f"{MC},1,1"} if MC > 1 else None),
     ).launch(
         grid=(PERSIST, 1, 1),
