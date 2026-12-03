@@ -17,6 +17,8 @@
 //          at the end.
 // When rows and x are 16-byte aligned, the rows this rank receives from itself are not packets: a
 // second kernel copies them with the CUs while the engines move the others.
+// With combine (dedup: 16-byte rows), a token's row goes to another rank once, to its first entry
+// there; after that rank's wait, expand_kernel copies it into the token's other entries there.
 // wait spins until a parity's counter holds every arrival of every epoch of that parity so far; the
 // counters are exact because the consumption gate keeps e + 2 from posting before e is consumed.
 //
@@ -67,6 +69,7 @@ constexpr int      kWave         = kittens::WARP_THREADS;
 constexpr int      kTokPerBlk    = kThreads / kWave;
 constexpr uint32_t kSlotBits     = 22;
 constexpr uint32_t kNoExpert     = ~0u;
+constexpr uint32_t kRepeat       = 1u << 31; // idx: not the token's first entry on that rank
 constexpr uint64_t kMaxCopyBytes = 4ull << 20;
 constexpr int      kWaves        = kThreads / kWave;
 constexpr int      kCopyUnroll   = 16; // uint4 loads in flight per lane in local_copy_kernel
@@ -121,6 +124,7 @@ struct Args {
     uint64_t        cons_peer[kMaxRanks];
     // Combine (combine == 0: unused).
     int          combine;
+    int          dedup; // one row per (token, other rank) on the wire; expand_kernel fills the rest
     const float *probs; // this dispatch's [T][K]
     CtrlLayout   L;
     uint32_t    *cbase; // [2][NR][El]: receive row of slot 0 of (source, local expert)
@@ -257,10 +261,17 @@ __device__ void route(const Args &a, const int b, const int nb) {
         if (threadIdx.x == 0)
             *done = 0;
     }
+    // An entry after the token's first on the same rank is marked (kRepeat): with dedup, post does
+    // not send it and the receiver's expand_kernel copies the first one's row into it.
+    uint32_t seen = 0;
 #pragma unroll
     for (int k = 0; k < kMaxTopk; k++)
-        if (expert[k] >= 0)
-            a.idx[(size_t) expert[k] * a.Tmax + bbase[expert[k]] + off[k]] = t;
+        if (expert[k] >= 0) {
+            const uint32_t g = 1u << (expert[k] / a.El);
+            a.idx[(size_t) expert[k] * a.Tmax + bbase[expert[k]] + off[k]] =
+                t | (seen & g ? kRepeat : 0u);
+            seen |= g;
+        }
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0)
@@ -295,8 +306,8 @@ __device__ void post(const Args &a, const int i) {
     __shared__ uint32_t tot[kMaxExperts], base[kMaxExperts + 1], n[kMaxExperts],
         pre[kMaxExperts + 1], lo[kMaxExperts];
     __shared__ uint64_t dst[kMaxExperts];
-    __shared__ uint32_t over[kMaxRanks];
-    __shared__ uint64_t start_dw, neww;
+    __shared__ uint32_t over[kMaxRanks], step_kept[kWaves];
+    __shared__ uint64_t start_dw;
     const int           p   = a.epoch & 1;
     const uint64_t     *mat = a.mat + (size_t) a.rp * a.NR * a.E;
     // A replay writes the receive regions of parity p without a route (whose publishing block
@@ -372,6 +383,7 @@ __device__ void post(const Args &a, const int i) {
     for (int g = i; g < a.NR; g += a.Q)
         nmeta += g != a.me ? mchunks : 0;
     if (threadIdx.x == 0) {
+        // Room for every row; with dedup fewer are written and w advances past those only.
         const uint64_t bytes =
             (uint64_t) (rows + nmeta) * kCopyDwords * 4 + (uint64_t) a.NR * kAtomicDwords * 4;
         const uint64_t w = q.w;
@@ -380,42 +392,60 @@ __device__ void post(const Args &a, const int i) {
         while (__hip_atomic_load(a.listed, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < a.routed)
             spin_pause();
         start_dw = w / 4;
-        neww     = w + bytes;
     }
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    const uint64_t mask  = q.ring_bytes / 4 - 1;
-    auto           write = [&](uint32_t j) {
-        int l = 0, h = a.E; // last position with pre[l] <= j
-        while (h - l > 1) {
-            const int m = (l + h) / 2;
-            if (pre[m] <= j)
-                l = m;
-            else
-                h = m;
+    const uint64_t mask = q.ring_bytes / 4 - 1;
+    const int      lane = kittens::laneid(), wave = kittens::warpid();
+    // kThreads rows per step; with dedup a token's repeated entries on another rank are dropped and
+    // the packets of the rest packed. The first step gets its own doorbell: the engine copies it
+    // (~0.15 us per row) while the block writes the rest.
+    uint32_t packets = 0;
+    for (uint32_t j0 = 0; j0 < rows; j0 += kThreads) {
+        const uint32_t j = j0 + threadIdx.x;
+        int            e = 0;
+        uint32_t       k = 0, t = 0;
+        bool           keep = false;
+        if (j < rows) {
+            int l = 0, h = a.E; // last position with pre[l] <= j
+            while (h - l > 1) {
+                const int m = (l + h) / 2;
+                if (pre[m] <= j)
+                    l = m;
+                else
+                    h = m;
+            }
+            e    = (l + shift) % a.E;
+            k    = j - pre[l];
+            t    = a.idx[(size_t) e * a.Tmax + lo[e] + k];
+            keep = !(a.dedup && (t & kRepeat) && e / a.El != a.me);
+            t &= ~kRepeat;
         }
-        const int      e = (l + shift) % a.E;
-        const uint32_t k = j - pre[l];
-        const uint32_t t = a.idx[(size_t) e * a.Tmax + lo[e] + k];
-        put_copy_linear(q.ring, start_dw + (uint64_t) j * kCopyDwords, mask,
-                                  a.src + (uint64_t) t * a.row, dst[e] + (uint64_t) k * a.row, a.row);
-    };
-    // The first kThreads rows get their own doorbell: the engine copies them (~0.15 us per row)
-    // while the block writes the rest.
-    const uint32_t first = min(rows, (uint32_t) kThreads);
-    if (threadIdx.x < first)
-        write(threadIdx.x);
-    if (first < rows) {
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        const uint64_t kept = __ballot(keep);
+        if (lane == 0)
+            step_kept[wave] = __popcll(kept);
         __syncthreads();
-        if (threadIdx.x == 0) {
-            const uint64_t w = start_dw * 4 + (uint64_t) first * kCopyDwords * 4;
-            store_sys(q.wptr, w);
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
-            store_sys(q.doorbell, w);
+        uint32_t before = __popcll(kept & ((1ull << lane) - 1)), total = 0;
+        for (int w = 0; w < kWaves; w++) {
+            before += w < wave ? step_kept[w] : 0;
+            total += step_kept[w];
         }
-        for (uint32_t j = first + threadIdx.x; j < rows; j += kThreads)
-            write(j);
+        if (keep)
+            put_copy_linear(q.ring, start_dw + (uint64_t) (packets + before) * kCopyDwords, mask,
+                            a.src + (uint64_t) t * a.row, dst[e] + (uint64_t) k * a.row, a.row);
+        packets += total;
+        if (j0 == 0 && rows > kThreads) {
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                const uint64_t w = start_dw * 4 + (uint64_t) packets * kCopyDwords * 4;
+                store_sys(q.wptr, w);
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+                store_sys(q.doorbell, w);
+            }
+        } else {
+            __syncthreads(); // step_kept is rewritten by the next step
+        }
     }
     // The metadata copies precede this queue's arrivals: a receiver's wait covers them.
     if (a.combine && !a.replay) {
@@ -423,7 +453,7 @@ __device__ void post(const Args &a, const int i) {
             while (__hip_atomic_load(a.stored, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
                    a.routed)
                 spin_pause();
-            uint64_t       at  = start_dw + (uint64_t) rows * kCopyDwords;
+            uint64_t       at  = start_dw + (uint64_t) packets * kCopyDwords;
             const uint64_t src = (uint64_t) meta_of(a, p, a.me);
             for (int g = i; g < a.NR && mchunks; g += a.Q) {
                 if (g == a.me)
@@ -437,14 +467,14 @@ __device__ void post(const Args &a, const int i) {
         }
         __syncthreads();
     }
+    const uint64_t at = start_dw + (uint64_t) (packets + nmeta) * kCopyDwords;
     if (threadIdx.x < a.NR)
-        put_atomic_add64(q.ring,
-                         start_dw + (uint64_t) (rows + nmeta) * kCopyDwords +
-                             threadIdx.x * kAtomicDwords,
-                         mask, a.arrive_peer[threadIdx.x] + p * kSlot, 1);
+        put_atomic_add64(q.ring, at + threadIdx.x * kAtomicDwords, mask,
+                         a.arrive_peer[threadIdx.x] + p * kSlot, 1);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
     __syncthreads();
     if (threadIdx.x == 0) {
+        const uint64_t neww = (at + (uint64_t) a.NR * kAtomicDwords) * 4;
         store_sys(q.wptr, neww);
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
         store_sys(q.doorbell, neww);
@@ -503,7 +533,7 @@ __global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
                 h = m;
         }
         const uint32_t k = j - mpre[l];
-        const uint32_t t = a.idx[(size_t) (a.me * a.El + l) * a.Tmax + k];
+        const uint32_t t = a.idx[(size_t) (a.me * a.El + l) * a.Tmax + k] & ~kRepeat;
         const u32x4   *s = (const u32x4 *) (a.src + (uint64_t) t * a.row);
         u32x4         *d =
             (u32x4 *) (a.recv_peer[a.me] + ((uint64_t) p * a.cap + toff[l] + below[l] + k) * a.row);
@@ -565,6 +595,43 @@ __global__ void __launch_bounds__(kThreads)
         while (((v = load_sys(ntok + threadIdx.x)) >> 32) < a.epoch)
             spin_pause();
         a.ctok[p * a.NR + threadIdx.x] = (uint32_t) v;
+    }
+}
+
+// With dedup, after wait: other ranks sent a token's row once (to its first entry here); copy it
+// into the token's later entries here. Grid (Tmax / kWaves, NR): wave w of block (b, s) handles
+// token b * kWaves + w of source s != me. Rows, metadata and counts are complete (wait).
+__global__ void __launch_bounds__(kThreads) expand_kernel(Args a, const int64_t *group_offs) {
+    const int      p = a.epoch & 1, rp = a.rp, s = blockIdx.y;
+    const uint32_t t = blockIdx.x * kWaves + kittens::warpid();
+    if (s == a.me || t >= a.ctok[rp * a.NR + s] || group_offs[a.El] > a.cap)
+        return; // overflow: nothing was sent
+    const int      lane = kittens::laneid();
+    const uint32_t m    = lane < a.K ? meta_of(a, rp, s)[(size_t) t * a.K + lane].x : kNoExpert;
+    const bool     here = m != kNoExpert && (int) (m >> kSlotBits) / a.El == a.me;
+    uint64_t       rest = __ballot(here);
+    if (__popcll(rest) < 2)
+        return;
+    const uint32_t row = here ? a.cbase[((size_t) rp * a.NR + s) * a.El + (m >> kSlotBits) % a.El] +
+                                    (m & ((1u << kSlotBits) - 1))
+                              : 0;
+    const uint64_t base = a.recv_peer[a.me] + (uint64_t) p * a.cap * a.row;
+    const auto    *src =
+        (const u32x4 *) (base + (uint64_t) __shfl(row, __builtin_ctzll(rest)) * a.row);
+    const int vec = a.row / 16;
+    rest &= rest - 1;
+    // Branch-free as in local_copy_kernel: lanes past the end redo the last chunk.
+    for (int c0 = lane; c0 < vec; c0 += kCopyUnroll * kWave) {
+        u32x4 v[kCopyUnroll];
+#pragma unroll
+        for (int u = 0; u < kCopyUnroll; u++)
+            v[u] = src[min(c0 + u * kWave, vec - 1)];
+        for (uint64_t r = rest; r; r &= r - 1) {
+            auto *d = (u32x4 *) (base + (uint64_t) __shfl(row, __builtin_ctzll(r)) * a.row);
+#pragma unroll
+            for (int u = 0; u < kCopyUnroll; u++)
+                d[min(c0 + u * kWave, vec - 1)] = v[u];
+        }
     }
 }
 
@@ -920,6 +987,7 @@ public:
         a.Q = c.num_queues, a.me = c.rank, a.NR = c.num_ranks, a.E = c.num_experts;
         a.El = c.num_experts / c.num_ranks, a.K = c.num_topk, a.Tmax = c.max_tokens;
         a.row = (uint32_t) c.row_bytes, a.cap = c.recv_rows;
+        a.dedup  = c.combine && c.row_bytes % 16 == 0; // the receiver needs the metadata
         a.mat    = (uint64_t *) ctrl_ptrs[c.rank];
         a.arrive = (const uint64_t *) (ctrl_ptrs[c.rank] + L.arrive);
         a.cons   = (const uint64_t *) (ctrl_ptrs[c.rank] + L.cons);
@@ -1042,6 +1110,11 @@ void wait(Engine *engine, uint64_t epoch, uint64_t route_epoch, int64_t *group_l
     const uint64_t same_parity = (epoch + (epoch & 1)) >> 1;
     wait_kernel<<<1, kThreads, 0, stream>>>(a, same_parity * a.NR * a.Q, group_lens, group_offs);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    if (a.dedup && a.NR > 1) {
+        expand_kernel<<<dim3((a.Tmax + kWaves - 1) / kWaves, a.NR), kThreads, 0, stream>>>(
+            a, group_offs);
+        PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    }
 }
 
 void permuted_probs(Engine *engine, uint64_t epoch, float *out, hipStream_t stream) {
