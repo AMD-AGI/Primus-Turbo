@@ -70,8 +70,8 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - BF16 MegaMoE on MI455X: no stale data at the edges of a token row when the hidden size is not a
   multiple of 128 (GPT-OSS 2880), and a `ValueError` where the combine buffer would pass its 32-bit
   offsets, where such a call returned wrong results ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
-- MXFP8 `gemm_fp8` on MI455X no longer falls back to hipBLASLt, whose MX GEMM returns wrong results
-  on gfx1250; a call the FlyDSL kernels do not take raises `NotImplementedError` ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
+- MXFP8 `gemm_fp8` on MI455X no longer falls back to hipBLASLt, which has no validated MX GEMM on
+  gfx1250; a call the FlyDSL kernels do not take raises `NotImplementedError` ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 
 ## v0.7.0 — 2026/11/18
 
