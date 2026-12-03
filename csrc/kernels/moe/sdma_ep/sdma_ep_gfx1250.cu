@@ -164,7 +164,7 @@ __device__ void post(const Args &a, const int i) {
         pre[kMaxExperts + 1], lo[kMaxExperts];
     __shared__ uint64_t dst[kMaxExperts];
     __shared__ uint32_t over[kMaxRanks];
-    __shared__ uint64_t start_dw, pad_from, pad_dw, neww;
+    __shared__ uint64_t start_dw, neww;
     const int           p   = a.epoch & 1;
     const uint64_t     *mat = a.mat + (size_t) p * a.NR * a.E;
     for (int j = threadIdx.x; j < a.NR * a.E; j += kThreads)
@@ -205,19 +205,14 @@ __device__ void post(const Args &a, const int i) {
     if (threadIdx.x == 0) {
         const uint64_t bytes =
             (uint64_t) rows * kCopyDwords * 4 + (uint64_t) a.NR * kAtomicDwords * 4;
-        const uint64_t w = q.w, at = w % q.ring_bytes;
-        const uint64_t pad = at + bytes > q.ring_bytes ? q.ring_bytes - at : 0;
-        while (w + pad + bytes - load_sys(q.rptr) > q.ring_bytes)
+        const uint64_t w = q.w;
+        while (w + bytes - load_sys(q.rptr) > q.ring_bytes)
             spin_pause();
-        start_dw = pad ? 0 : at / 4;
-        pad_from = at / 4;
-        pad_dw   = pad / 4;
-        neww     = w + pad + bytes;
+        start_dw = w / 4;
+        neww     = w + bytes;
     }
     __syncthreads();
-    for (uint64_t j = threadIdx.x; j < pad_dw; j += kThreads)
-        q.ring[pad_from + j] = 0;
-    uint32_t *ring = q.ring + start_dw;
+    const uint64_t mask = q.ring_bytes / 4 - 1;
     for (uint32_t j = threadIdx.x; j < rows; j += kThreads) {
         int l = 0, h = a.E; // last e with pre[e] <= j
         while (h - l > 1) {
@@ -229,12 +224,13 @@ __device__ void post(const Args &a, const int i) {
         }
         const uint32_t k = j - pre[l];
         const uint32_t t = a.idx[(size_t) l * a.Tmax + lo[l] + k];
-        put_copy_linear(ring + (uint64_t) j * kCopyDwords, a.src + (uint64_t) t * a.row,
-                        dst[l] + (uint64_t) k * a.row, a.row);
+        put_copy_linear(q.ring, start_dw + (uint64_t) j * kCopyDwords, mask,
+                        a.src + (uint64_t) t * a.row, dst[l] + (uint64_t) k * a.row, a.row);
     }
     if (threadIdx.x < a.NR)
-        put_atomic_add64(ring + (uint64_t) rows * kCopyDwords + threadIdx.x * kAtomicDwords,
-                         a.arrive_peer[threadIdx.x] + p * kSlot, 1);
+        put_atomic_add64(q.ring,
+                         start_dw + (uint64_t) rows * kCopyDwords + threadIdx.x * kAtomicDwords,
+                         mask, a.arrive_peer[threadIdx.x] + p * kSlot, 1);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
     __syncthreads();
     if (threadIdx.x == 0) {
