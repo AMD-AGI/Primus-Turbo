@@ -1125,7 +1125,11 @@ def a2a_gemm(
             # GEMM-bound Llama3.1-70B shape 703 -> 671 us with 48, 16 pushers fall behind seven links)
             num_push = 48
         elif gemm_bound:
-            num_push = 8 if M >= 8192 and num_ranks == 2 else 16
+            # a single peer from 8192 rows: 8 pushers keep ahead of the K walk only while the GEMM is
+            # well past the exchange (hidden 7168 / 8192, see gemm_bound); nearer the threshold they
+            # bound the launch (GLM-4.7, hidden 5120, 32K n = 2: 4533 -> 3712 us with 16; no change
+            # at hidden 4096)
+            num_push = 8 if M >= 8192 and num_ranks == 2 and N >= 6144 else 16
         elif wgrad is None and not many_tiles and num_ranks <= 4 and N * num_ranks >= 4096 * (num_ranks - 1):
             # 128-row tiles: up to three peers' links fill with 16 pushers, and the GEMM is large enough
             # to use the CUs (n = 4 32K: Qwen3-235B 903 -> 802 us, MiniMax-M2.5 591 -> 573 us; n = 2:
