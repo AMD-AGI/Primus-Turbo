@@ -5,14 +5,16 @@
  **************************************************************************************************/
 
 // Per dispatch (epoch e, parity p = e & 1), one kernel on the caller's stream:
-//   route  token-parallel: claim a slot per (token, expert) and record the token in that expert's
-//          list; the last block waits until every rank consumed e - 2, then stores this rank's
-//          per-expert counts into the count matrix of every rank (word = e << 32 | count).
+//   route  token-parallel: claim a slot per (token, expert); the last block to claim waits until
+//          every rank consumed e - 2, then stores this rank's per-expert counts into the count
+//          matrix of every rank (word = e << 32 | count). Then every block records its tokens in
+//          the experts' lists.
 //   post   one block per SDMA queue: wait for the whole count matrix, place this rank's rows of
 //          each expert in the receiver's region (experts in order, sources stacked in rank order
-//          inside an expert), write a share of the rows as COPY_LINEAR (queue i starting with
-//          receiver me + i), then one ATOMIC add per receiver into its arrival counter of parity p;
-//          write pointer and doorbell after the first kThreads rows and again at the end.
+//          inside an expert), wait for the lists, write a share of the rows as COPY_LINEAR (queue i
+//          starting with receiver me + i), then one ATOMIC add per receiver into its arrival
+//          counter of parity p; write pointer and doorbell after the first kThreads rows and again
+//          at the end.
 // wait spins until a parity's counter holds every arrival of every epoch of that parity so far; the
 // counters are exact because the consumption gate keeps e + 2 from posting before e is consumed.
 #include "primus_turbo/sdma_ep.h"
@@ -52,7 +54,9 @@ struct Args {
     uint64_t        src;
     uint32_t       *idx; // [E][Tmax]
     uint32_t       *cnt; // [2][E] slot counters, then [2] finished-block counters
-    uint64_t       *mat; // local count matrix [2][NR][E]
+    uint64_t       *listed; // route blocks of all epochs so far whose idx entries are written
+    uint64_t        routed; // value of listed once this epoch's route blocks are done
+    uint64_t       *mat;    // local count matrix [2][NR][E]
     const uint64_t *arrive;
     const uint64_t *cons;
     int            *overflow;
@@ -129,6 +133,31 @@ __device__ void route(const Args &a, const int b, const int nb) {
     for (int e = threadIdx.x; e < a.E; e += kThreads)
         bbase[e] = bcnt[e] ? atomicAdd(&cnt[e], bcnt[e]) : 0;
     __syncthreads();
+    // The counts are final once every block has added its own, so the last block publishes them
+    // before any token list is written; post waits for the lists separately (listed).
+    if (threadIdx.x == 0)
+        last = atomicAdd(done, 1u) == (uint32_t) nb - 1;
+    __syncthreads();
+    if (last) {
+        __threadfence();
+        // The count matrix and the receive regions of parity p are reused from e - 2.
+        if (a.epoch > 2 && threadIdx.x < a.NR)
+            while (load_sys((const uint64_t *) ((const char *) a.cons + threadIdx.x * kSlot)) <
+                   a.epoch - 2)
+                spin_pause();
+        __syncthreads();
+        for (int e = threadIdx.x; e < a.E; e += kThreads) {
+            const uint32_t c =
+                __hip_atomic_load(&cnt[e], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            cnt[e]              = 0;
+            const uint64_t word = (a.epoch << 32) | c;
+            const size_t   slot = ((size_t) p * a.NR + a.me) * a.E + e;
+            for (int g = 0; g < a.NR; g++)
+                store_sys((uint64_t *) a.mat_peer[g] + slot, word);
+        }
+        if (threadIdx.x == 0)
+            *done = 0;
+    }
 #pragma unroll
     for (int k = 0; k < kMaxTopk; k++)
         if (expert[k] >= 0)
@@ -136,28 +165,7 @@ __device__ void route(const Args &a, const int b, const int nb) {
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0)
-        last = atomicAdd(done, 1u) == (uint32_t) nb - 1;
-    __syncthreads();
-    if (!last)
-        return;
-    __threadfence();
-    // The count matrix and the receive regions of parity p are reused from e - 2.
-    if (a.epoch > 2 && threadIdx.x < a.NR)
-        while (load_sys((const uint64_t *) ((const char *) a.cons + threadIdx.x * kSlot)) <
-               a.epoch - 2)
-            spin_pause();
-    __syncthreads();
-    for (int e = threadIdx.x; e < a.E; e += kThreads) {
-        const uint32_t c = __hip_atomic_load(&cnt[e], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        cnt[e]           = 0;
-        const uint64_t word = (a.epoch << 32) | c;
-        const size_t   slot = ((size_t) p * a.NR + a.me) * a.E + e;
-        for (int g = 0; g < a.NR; g++)
-            store_sys((uint64_t *) a.mat_peer[g] + slot, word);
-    }
-    __syncthreads();
-    if (threadIdx.x == 0)
-        *done = 0;
+        atomicAdd((unsigned long long *) a.listed, 1ull);
 }
 
 __device__ void post(const Args &a, const int i) {
@@ -215,10 +223,13 @@ __device__ void post(const Args &a, const int i) {
         const uint64_t w = q.w;
         while (w + bytes - load_sys(q.rptr) > q.ring_bytes)
             spin_pause();
+        while (__hip_atomic_load(a.listed, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < a.routed)
+            spin_pause();
         start_dw = w / 4;
         neww     = w + bytes;
     }
     __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     const uint64_t mask = q.ring_bytes / 4 - 1;
     auto           write = [&](uint32_t j) {
         int l = 0, h = a.E; // last position with pre[l] <= j
@@ -343,6 +354,8 @@ public:
         PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.idx, (size_t) c.num_experts * c.max_tokens * 4));
         PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.cnt, (2 * c.num_experts + 2) * 4));
         PRIMUS_TURBO_CHECK_HIP(hipMemset(a.cnt, 0, (2 * c.num_experts + 2) * 4));
+        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.listed, sizeof(uint64_t)));
+        PRIMUS_TURBO_CHECK_HIP(hipMemset(a.listed, 0, sizeof(uint64_t)));
         PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.overflow, sizeof(int)));
         PRIMUS_TURBO_CHECK_HIP(hipMemset(a.overflow, 0, sizeof(int)));
         const CtrlLayout L(c.num_ranks, c.num_experts);
@@ -367,11 +380,13 @@ public:
         (void) hipFree(a.dq);
         (void) hipFree(a.idx);
         (void) hipFree(a.cnt);
+        (void) hipFree(a.listed);
         (void) hipFree(a.overflow);
     }
 
     Config                                  cfg;
     Args                                    a{};
+    uint64_t                                routed = 0;
     std::vector<std::unique_ptr<SdmaQueue>> queues;
 };
 
@@ -398,6 +413,7 @@ void dispatch(Engine *engine, const int64_t *topk_idx, const void *x, int num_to
     a.T          = num_tokens;
     a.epoch      = epoch;
     const int nb = std::max(1, (num_tokens + kThreads - 1) / kThreads);
+    a.routed = engine->routed += nb;
     dispatch_kernel<<<std::max(nb, a.Q), kThreads, 0, stream>>>(a, nb);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
