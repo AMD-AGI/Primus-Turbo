@@ -61,6 +61,8 @@ def _glu_probe_m(G: int) -> int:
 # an arm that stays 2x slow.
 # The 0.985 margin sits past the noise.
 _GLU_RACE = Race.interleaved(1, 20, warmup=40, visit=(0, 3), margin=0.985, check="match")
+
+
 # The fused entries compile once (``flyc.compile``) under the schedule hints their race traced
 # them with, like the plain grouped GEMM, and every later run takes the CompiledFunction. Do not
 # launch them raw: since FlyDSL 0.5 a raw ``@flyc.jit`` call traces and lowers the launcher on
