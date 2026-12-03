@@ -198,6 +198,9 @@ def stage2_post_norm_backward_gfx950(
     returns the activation dW2 reads (bit-identical to the forward's). ``l2`` None recomputes it: the activation
     first, then the L2 output with Turbo's grouped GEMM. With ``dw2_out`` dW2 is added into it and returned as
     None."""
+    from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel import (
+        grouped_gemm_bf16_nn_flydsl_kernel,
+    )
     from primus_turbo.flydsl.mega.bf16.dispatch_grouped_gemm_bf16_kernel import (
         dispatch_only_bf16_flydsl_kernel,
     )
@@ -217,8 +220,8 @@ def stage2_post_norm_backward_gfx950(
     dl2, grad_gate, d_norm_weight = post_norm_backward_rows(
         token_buffer, l2, rstd, dispatch_weights, norm_weight, handle, need_norm_weight_grad
     )
-    # dl2 [pool rows, hidden] @ w2[e] [hidden, inter]
-    grad_act = grouped_gemm(dl2, w2, group_lens, group_offs, trans_b=False)
+    # dl2 [pool rows, hidden] @ w2[e] [hidden, inter], on the gfx950 FlyDSL grouped NN GEMM
+    grad_act = grouped_gemm_bf16_nn_flydsl_kernel(dl2, w2, group_offs)
     if act is None:
         grad_l1, act = swiglu_backward_flydsl_kernel(
             grad_act, l1_out, handle.num_tile_blocks, scale=None, return_act_w=True, activation=activation
