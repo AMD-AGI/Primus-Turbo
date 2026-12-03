@@ -45,6 +45,7 @@ from primus_turbo.flydsl.mega.bf16.symm_buffer import (
     get_symm_buffer_for_mega_moe,
 )
 from primus_turbo.flydsl.mega.tune_utils import (
+    CompiledLaunch,
     Config,
     autotune,
 )
@@ -467,54 +468,30 @@ def _compiled_dispatch_grouped_gemm(
     ).launch(grid=(grid_size, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream)
 
 
-# Constexpr parameters of _compiled_dispatch_grouped_gemm, in signature order.
-_DISPATCH_CONSTEXPR_NAMES = (
-    "out_features",
-    "hidden_size",
-    "num_max_pool_tokens",
-    "BLOCK_M",
-    "BLOCK_N",
-    "num_comm",
-    "GROUP_M",
-    "layout_code",
-    "trans_c",
-    "G",
-    "out_fp16",
-    "num_ranks",
-    "rank",
-    "num_dispatch_cu",
-    "nt_vmcnt",
-    "num_experts",
-    "num_max_tokens_per_rank",
-    "num_topk",
+# The forward's dispatch is launched right after the prologue's read-back has drained the stream.
+_launch_dispatch_grouped_gemm = CompiledLaunch(
+    _compiled_dispatch_grouped_gemm,
+    (
+        "out_features",
+        "hidden_size",
+        "num_max_pool_tokens",
+        "BLOCK_M",
+        "BLOCK_N",
+        "num_comm",
+        "GROUP_M",
+        "layout_code",
+        "trans_c",
+        "G",
+        "out_fp16",
+        "num_ranks",
+        "rank",
+        "num_dispatch_cu",
+        "nt_vmcnt",
+        "num_experts",
+        "num_max_tokens_per_rank",
+        "num_topk",
+    ),
 )
-# (compiled launch, its constexpr values) by everything the compiled code is specialised on
-_DISPATCH_LAUNCH_CACHE = {}
-
-
-def _launch_dispatch_grouped_gemm(runtime_args, constexprs, stream, static_shapes):
-    """Launch through a compiled call once the shape has one.
-
-    The generic call rebuilds the JIT cache key and the autotune key from all 39 arguments, 0.15 ms of
-    host time per launch. The forward's dispatch is launched right after the prologue's read-back has
-    drained the stream, so the device idles for exactly that long."""
-    cache_key = (tuple(constexprs.values()), static_shapes)
-    cached = _DISPATCH_LAUNCH_CACHE.get(cache_key)
-    if cached is not None:
-        compiled, constexpr_values = cached
-        compiled(*runtime_args, *constexpr_values, stream)
-        return
-    tuner = _compiled_dispatch_grouped_gemm
-    config = tuner.resolve_config(*runtime_args, **constexprs, stream=stream)
-    if config.compiler_opts():  # compile hints apply through the generic call only
-        tuner(*runtime_args, **constexprs, stream=stream)
-        return
-    merged = {**constexprs, **config.all_kwargs()}
-    constexpr_values = tuple(merged[name] for name in _DISPATCH_CONSTEXPR_NAMES)
-    # compiles on first use and launches once: this call's launch
-    compiled = flyc.compile(tuner.fn, *runtime_args, *constexpr_values, stream)
-    if compiled is not None:  # None under compile-only
-        _DISPATCH_LAUNCH_CACHE[cache_key] = (compiled, constexpr_values)
 
 
 def dispatch_grouped_gemm_bf16_flydsl_kernel(
