@@ -77,11 +77,11 @@ constexpr uint32_t kNoExpert     = ~0u;
 constexpr uint32_t kRepeat       = 1u << 31; // idx: not the token's first entry on that rank
 constexpr uint64_t kMaxCopyBytes = 4ull << 20;
 constexpr int      kWaves        = kThreads / kWave;
-constexpr int      kCopyUnroll   = 16;  // uint4 loads in flight per lane in local_copy_kernel
-constexpr int      kReduceChunks = 4;   // 16-byte chunks per lane and row in a combine reduce step
-constexpr int      kPostWin      = 128; // tokens per combine post step
-constexpr int      kReduceRows   = 2;   // rows loaded together in a combine reduce step
-constexpr int      kRedTok       = 2;   // tokens per combine reduce block
+constexpr int      kCopyUnroll   = 16; // uint4 loads in flight per lane in local_copy_kernel
+constexpr int      kReduceChunks = 4;  // 16-byte chunks per lane and row in a combine reduce step
+constexpr int      kPostWin      = 64; // tokens per combine post step
+constexpr int      kReduceRows   = 2;  // rows loaded together in a combine reduce step
+constexpr int      kRedTok       = 2;  // tokens per combine reduce block
 constexpr int      kRedParts     = kWaves / kRedTok; // waves per token in a reduce block
 
 // For arrays of loaded rows: an array of HIP's uint4 (a struct with a union) stays in scratch.
