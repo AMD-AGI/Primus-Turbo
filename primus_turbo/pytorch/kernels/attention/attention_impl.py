@@ -518,6 +518,18 @@ class DenseAttnFwdGluonBackend(KernelBackend):
             return False
         if not all(_gluon_layout_ok(t, qkv_format) for t in (q, k, v)):
             return False
+        if needs_backward:
+            # The backward kernel covers a subset of the forward's inputs, and the pair must
+            # run on one backend: a forward that will need gradients is taken only inside it.
+            from .attention_gluon_impl import (
+                flash_attn_gluon_backward_unsupported_reason,
+            )
+
+            reason = flash_attn_gluon_backward_unsupported_reason(
+                q, k, v, softmax_scale, causal, kwargs.get("deterministic", False)
+            )
+            if reason is not None:
+                return False
         return (
             dropout_p == 0.0
             and (
@@ -530,7 +542,6 @@ class DenseAttnFwdGluonBackend(KernelBackend):
             and window_size == (-1, -1)
             and not return_softmax
             and (not causal or seqlen_q <= seqlen_kv)
-            and not needs_backward
         )
 
     @staticmethod

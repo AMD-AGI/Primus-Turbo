@@ -4,17 +4,23 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Opaque PyTorch custom-op boundary for the gfx950 Gluon attention kernel."""
+"""Opaque PyTorch custom-op boundaries for the gfx950 Gluon attention kernels."""
 
 import functools
 import sys
 from importlib import import_module as _import_module
 from importlib import metadata
-from typing import Tuple
+from numbers import Real
+from typing import Optional, Tuple
 
 import torch
 
 _RAW_MODULE = "primus_turbo.gluon.attention.f16_fa_gfx950_rotated_4cluster"
+_RAW_BACKWARD_MODULE = "primus_turbo.gluon.attention.flash_attn_bwd_gfx950"
+_BACKWARD_HEAD_DIM = 128
+_BACKWARD_SEQ_MULTIPLE = 256
+# The backward kernels address each tensor with signed 32-bit byte offsets from one batch entry.
+_BACKWARD_MAX_BATCH_ENTRY_BYTES = 2**31
 
 _custom_op = functools.partial(
     torch.library.custom_op,
@@ -36,10 +42,10 @@ def _installed_triton_version() -> str:
     return "unknown"
 
 
-def _is_gluon_capability_import_error(exc: ImportError) -> bool:
+def _is_gluon_capability_import_error(exc: ImportError, raw_module: str = _RAW_MODULE) -> bool:
     missing_name = getattr(exc, "name", None)
     if isinstance(exc, ModuleNotFoundError) and missing_name is not None:
-        if missing_name == _RAW_MODULE or _RAW_MODULE.startswith(f"{missing_name}."):
+        if missing_name == raw_module or raw_module.startswith(f"{missing_name}."):
             return True
     if missing_name is not None:
         return missing_name == "triton" or missing_name.startswith("triton.")
@@ -62,6 +68,62 @@ def _load_flash_attn_gluon_raw():
             "Install a compatible AMD Triton build with Gluon CDNA4 support."
         ) from exc
     return raw_module.flash_attn_gluon_raw
+
+
+def _load_flash_attn_gluon_backward_module():
+    try:
+        return _import_module(_RAW_BACKWARD_MODULE)
+    except ImportError as exc:
+        if not _is_gluon_capability_import_error(exc, _RAW_BACKWARD_MODULE):
+            raise
+        triton_version = _installed_triton_version()
+        raise RuntimeError(
+            "Gluon flash attention backward is unavailable: "
+            f"Triton {triton_version} does not provide the required "
+            "triton.experimental.gluon CDNA4 compiler support. "
+            "Install a compatible AMD Triton build with Gluon CDNA4 support."
+        ) from exc
+
+
+@functools.lru_cache(maxsize=None)
+def _gluon_backward_compiler_unsupported_reason() -> Optional[str]:
+    """Why the installed Triton cannot build the backward kernel, or None. Asked once."""
+    try:
+        return _load_flash_attn_gluon_backward_module().compiler_unsupported_reason()
+    except RuntimeError as exc:
+        return str(exc)
+
+
+def flash_attn_gluon_backward_unsupported_reason(
+    q, k, v, softmax_scale=None, causal=False, deterministic=False
+) -> Optional[str]:
+    """Why a forward on these ``[b, s, h, d]``-shaped tensors cannot be followed by the Gluon
+    backward, or None. The forward kernel covers more than the backward one does: the backward
+    is head dim 128 only, self-attention lengths in multiples of 256, and the default scale."""
+    head_dim = q.shape[-1]
+    if head_dim != _BACKWARD_HEAD_DIM or k.shape[-1] != head_dim or v.shape[-1] != head_dim:
+        return f"head dim must be {_BACKWARD_HEAD_DIM}, got {head_dim}"
+    seqlen = q.shape[1]
+    if k.shape[1] != seqlen:
+        return f"query and key sequence lengths must match, got {seqlen} and {k.shape[1]}"
+    if seqlen < _BACKWARD_SEQ_MULTIPLE or seqlen % _BACKWARD_SEQ_MULTIPLE:
+        return f"sequence length must be a positive multiple of {_BACKWARD_SEQ_MULTIPLE}, got {seqlen}"
+    if q.shape[2] % k.shape[2]:
+        return f"query heads ({q.shape[2]}) must be a multiple of KV heads ({k.shape[2]})"
+    if softmax_scale is not None:
+        if not isinstance(softmax_scale, Real) or isinstance(softmax_scale, bool):
+            return f"softmax_scale must be a number, got {softmax_scale!r}"
+        default_scale = head_dim**-0.5
+        # Written so that a NaN scale is refused too.
+        if not abs(float(softmax_scale) - default_scale) <= 1e-6 * default_scale:
+            return f"softmax_scale must be the default head_dim ** -0.5, got {softmax_scale}"
+    entry_bytes = seqlen * q.shape[2] * head_dim * 2
+    if entry_bytes > _BACKWARD_MAX_BATCH_ENTRY_BYTES:
+        return f"one batch entry of q spans {entry_bytes} bytes; at most 2 GiB is supported"
+    if deterministic:
+        # dQ is accumulated across key tiles with atomics: its last bits depend on their order.
+        return "the backward has no deterministic dQ path"
+    return _gluon_backward_compiler_unsupported_reason()
 
 
 def _validate_gluon_inputs(q, k, v, qkv_format):
@@ -143,3 +205,65 @@ def flash_attn_gluon_forward_impl(
     _validate_gluon_inputs(q, k, v, qkv_format)
     scale = q.shape[-1] ** -0.5 if softmax_scale is None else float(softmax_scale)
     return _flash_attn_gluon_forward_op(q, k, v, scale, bool(causal), qkv_format)
+
+
+def _aligned(tensor):
+    """The backward reads q, k and dout straight into LDS in 16-byte rows."""
+    return tensor if tensor.data_ptr() % 16 == 0 else tensor.clone()
+
+
+def _kernel_can_read(tensor):
+    """Whether the backward kernel can take this [B, H, S, D] view as it is: unit stride along the
+    head dim, every other dimension stepping by whole 16-element rows without overlap, and one
+    batch entry within the kernel's signed 32-bit byte offsets."""
+    if tensor.stride(-1) != 1:
+        return False
+    if not all(
+        st > 0 and st % 16 == 0 for size, st in zip(tensor.shape[:-1], tensor.stride()[:-1]) if size > 1
+    ):
+        return False
+    span = 1 + sum((size - 1) * st for size, st in zip(tensor.shape[1:], tensor.stride()[1:]))
+    return span * tensor.element_size() <= _BACKWARD_MAX_BATCH_ENTRY_BYTES
+
+
+@_custom_op(
+    "primus_turbo::flash_attn_gluon_backward",
+    mutates_args=(),
+    device_types="cuda",
+)
+def _flash_attn_gluon_backward_op(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    causal: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with torch.cuda.device(q.device):
+        # As in the forward: Triton reads PyTorch's implicit current stream.
+        _caller_stream = torch.cuda.current_stream(q.device)
+        raw_backward = _load_flash_attn_gluon_backward_module().flash_attn_gluon_backward_raw
+
+        # The raw kernel takes [B, H, S, D]-shaped tensors with any batch/head/sequence strides,
+        # so both public storage orders are this one view and neither is copied.
+        raw_q, raw_k, raw_v, raw_out, raw_dout = (t.transpose(1, 2) for t in (q, k, v, out, dout))
+        if not _kernel_can_read(raw_dout):
+            # autograd may hand back a gradient in any layout (an expanded one, for instance).
+            # One in the other storage order than out is read in place: dO has its own strides.
+            raw_dout = raw_dout.contiguous()
+        dq, dk, dv = raw_backward(
+            _aligned(raw_q), _aligned(raw_k), raw_v, raw_out, _aligned(raw_dout), lse, causal=causal
+        )
+        # The gradients carry the strides of q, k and v: back in the caller's storage order.
+        return dq.transpose(1, 2), dk.transpose(1, 2), dv.transpose(1, 2)
+
+
+@_flash_attn_gluon_backward_op.register_fake
+def _flash_attn_gluon_backward_op_fake(dout, q, k, v, out, lse, causal):
+    return tuple(torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device) for t in (q, k, v))
+
+
+def flash_attn_gluon_backward_impl(dout, q, k, v, out, lse, causal=False):
+    """(dq, dk, dv) for the q/k/v/out/lse of one ``flash_attn_gluon_forward_impl`` call."""
+    return _flash_attn_gluon_backward_op(dout, q, k, v, out, lse, bool(causal))
