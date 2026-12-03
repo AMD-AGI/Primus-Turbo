@@ -467,6 +467,56 @@ def _compiled_dispatch_grouped_gemm(
     ).launch(grid=(grid_size, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream)
 
 
+# Constexpr parameters of _compiled_dispatch_grouped_gemm, in signature order.
+_DISPATCH_CONSTEXPR_NAMES = (
+    "out_features",
+    "hidden_size",
+    "num_max_pool_tokens",
+    "BLOCK_M",
+    "BLOCK_N",
+    "num_comm",
+    "GROUP_M",
+    "layout_code",
+    "trans_c",
+    "G",
+    "out_fp16",
+    "num_ranks",
+    "rank",
+    "num_dispatch_cu",
+    "nt_vmcnt",
+    "num_experts",
+    "num_max_tokens_per_rank",
+    "num_topk",
+)
+# (compiled launch, its constexpr values) by everything the compiled code is specialised on
+_DISPATCH_LAUNCH_CACHE = {}
+
+
+def _launch_dispatch_grouped_gemm(runtime_args, constexprs, stream, static_shapes):
+    """Launch through a compiled call once the shape has one.
+
+    The generic call rebuilds the JIT cache key and the autotune key from all 39 arguments, 0.15 ms of
+    host time per launch. The forward's dispatch is launched right after the prologue's read-back has
+    drained the stream, so the device idles for exactly that long."""
+    cache_key = (tuple(constexprs.values()), static_shapes)
+    cached = _DISPATCH_LAUNCH_CACHE.get(cache_key)
+    if cached is not None:
+        compiled, constexpr_values = cached
+        compiled(*runtime_args, *constexpr_values, stream)
+        return
+    tuner = _compiled_dispatch_grouped_gemm
+    config = tuner.resolve_config(*runtime_args, **constexprs, stream=stream)
+    if config.compiler_opts():  # compile hints apply through the generic call only
+        tuner(*runtime_args, **constexprs, stream=stream)
+        return
+    merged = {**constexprs, **config.all_kwargs()}
+    constexpr_values = tuple(merged[name] for name in _DISPATCH_CONSTEXPR_NAMES)
+    # compiles on first use and launches once: this call's launch
+    compiled = flyc.compile(tuner.fn, *runtime_args, *constexpr_values, stream)
+    if compiled is not None:  # None under compile-only
+        _DISPATCH_LAUNCH_CACHE[cache_key] = (compiled, constexpr_values)
+
+
 def dispatch_grouped_gemm_bf16_flydsl_kernel(
     x: torch.Tensor,
     l1_weights: torch.Tensor,
@@ -533,7 +583,7 @@ def dispatch_grouped_gemm_bf16_flydsl_kernel(
         G, trans_c = 0, False  # nt/nn grid uses worst_case_tiles; C never transposed
 
     # epoch tensors are bumped by _make_epoch_bump inside _compiled; just pass them through
-    _compiled_dispatch_grouped_gemm(
+    runtime_args = (
         x_i32,
         handle.expert_send_dst_rank,
         handle.expert_send_count,
@@ -552,8 +602,10 @@ def dispatch_grouped_gemm_bf16_flydsl_kernel(
         out_m_rt,
         out_n_rt,
         handle.pool_row_to_recv_token.numel(),
-        DISPATCH_PARITY=symm._dispatch_parity,
-        DISPATCH_EXPECTED=symm._dispatch_expected,
+        symm._dispatch_parity,
+        symm._dispatch_expected,
+    )
+    constexprs = dict(
         out_features=int(out_features_ce),
         hidden_size=int(hidden_size_ce),
         num_max_pool_tokens=int(num_max_pool_tokens),
@@ -570,6 +622,8 @@ def dispatch_grouped_gemm_bf16_flydsl_kernel(
         num_experts=int(symm.num_experts),
         num_max_tokens_per_rank=int(symm.num_max_tokens_per_rank),
         num_topk=int(symm.num_topk),
-        stream=torch.cuda.current_stream(),
     )
+    # the weight (nt / nn) and the output (tn) are passed with their static shape
+    static_shapes = (tuple(l1_weights.shape), tuple(output.shape) if layout == "tn" else None)
+    _launch_dispatch_grouped_gemm(runtime_args, constexprs, torch.cuda.current_stream(), static_shapes)
     return output, symm.dispatch_token_buffer, handle

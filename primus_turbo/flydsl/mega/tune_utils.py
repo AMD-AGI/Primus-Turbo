@@ -85,6 +85,13 @@ class Autotuner(_BaseAutotuner):
         with _suppress_stdout_stderr():
             return super().__call__(*args, **kwargs)
 
+    def resolve_config(self, *args, **kwargs):
+        """The tuned config of this call's key, tuning it first when new; launches nothing on a hit."""
+        if self._make_key(args, kwargs) in self.cache:
+            return super().resolve_config(*args, **kwargs)
+        with _suppress_stdout_stderr():
+            return super().resolve_config(*args, **kwargs)
+
     def _run_config(self, config, args, kwargs):
         # The base class switches to the call's stream (torch.cuda.stream) on every launch, ~10 us of
         # host time; only the reset_to_zero zeroing needs it, the kernel launches on its explicit stream.
