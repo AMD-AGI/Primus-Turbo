@@ -1186,7 +1186,11 @@ def a2a_gemm(
         push_split,
         flag_region,
         workspace.bank_bytes,
-        3,
+        # Loads the GEMM tile's K loop leaves in flight at the end of an iteration (nt_vmcnt of
+        # dense_mma_pipeline_bf16): half of the BM / 64 + BN / 64 it issues. 3 of a 128-row tile's 6,
+        # as in the dense GEMM; 4 of a 256-row tile's 8 (32K n = 4 o_proj, 3 -> 4: Llama3.1-70B 1131
+        # -> 1104 us, DeepSeek-V3 1917 -> 1895 us; 2: +3 %; 4 on 128-row tiles: +1 %).
+        (BM + BN) // 128,
         layout,
         head_dim,
         groups,
