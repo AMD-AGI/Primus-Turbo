@@ -107,27 +107,29 @@ class FusedMegaMoEBackwardFlyDSLBackend(KernelBackend):
             a_row_idx=handle.pool_row_to_recv_token,
         )
 
-        # L1 dgrad (grad_l1 @ w1, nn) + combine PUSH + dx reduce + grad_gate scatter
-        dx, grad_topk_weights_flat = grouped_gemm_combine_bf16_flydsl_kernel(
-            grad_l1,
-            w1,
-            handle,
-            topk_indices=topk_idx.contiguous().view(-1),
-            grad_gate=grad_gate,
-            layout="nn",
-        )
-
         if dispatched_x is not None and dispatched_x.shape[0] > 0:
-            # dW1 = grad_l1^T @ pool(x), the pool gathered from the rows the forward received
-            dW1 = grouped_gemm_bf16_variable_k_flydsl_kernel(
+            # L1 dgrad (grad_l1 @ w1, nn) + combine PUSH + dx reduce + grad_gate scatter, and in the same
+            # grid dW1 = grad_l1^T @ pool(x), the pool gathered from the rows the forward received: its
+            # tiles run on the CUs the push would otherwise leave idle after the dgrad tiles
+            dx, grad_topk_weights_flat, dW1 = grouped_gemm_combine_bf16_flydsl_kernel(
                 grad_l1,
-                dispatched_x,
-                handle.num_tokens_per_expert_prefix,
-                masked_k=handle.num_tokens_per_expert,
-                trans_c=False,
-                b_row_idx=handle.pool_row_to_recv_token,
+                w1,
+                handle,
+                topk_indices=topk_idx.contiguous().view(-1),
+                grad_gate=grad_gate,
+                layout="nn",
+                wgrad_x=dispatched_x,
             )
         else:
+            # L1 dgrad (grad_l1 @ w1, nn) + combine PUSH + dx reduce + grad_gate scatter
+            dx, grad_topk_weights_flat = grouped_gemm_combine_bf16_flydsl_kernel(
+                grad_l1,
+                w1,
+                handle,
+                topk_indices=topk_idx.contiguous().view(-1),
+                grad_gate=grad_gate,
+                layout="nn",
+            )
             # dW1 = pool(x)^T @ grad_l1 (variable-K tn wgrad; re-dispatch saved x)
             dW1, _, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(
                 saved_x,

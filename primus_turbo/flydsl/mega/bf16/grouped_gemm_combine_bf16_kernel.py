@@ -16,7 +16,7 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import arith
+from flydsl.expr import arith, const_expr
 
 from primus_turbo.flydsl.mega.bf16.ep_intranode import (
     claim_ticket,
@@ -27,6 +27,10 @@ from primus_turbo.flydsl.mega.bf16.ep_intranode import (
 from primus_turbo.flydsl.mega.bf16.gemm_bf16_kernel import (
     _make_shared_storage,
     gemm_bf16_tile,
+)
+from primus_turbo.flydsl.mega.bf16.grouped_gemm_bf16_kernel import (
+    NUM_LDS_ROW_IDX_ENTRIES,
+    grouped_gemm_bf16_variable_k_tile,
 )
 from primus_turbo.flydsl.mega.bf16.symm_buffer import (
     TOKEN_DTYPE,
@@ -42,8 +46,10 @@ from primus_turbo.flydsl.utils.buffer_ops import (
     extract_base_index,
 )
 from primus_turbo.flydsl.utils.gemm_helper import (
+    group_m_tile_decode,
     make_bf16_fp16_tile_tensor,
     make_value_attrs,
+    xcd_band_remap_pid,
 )
 from primus_turbo.flydsl.utils.prims import (
     atomic_add,
@@ -74,12 +80,19 @@ _PART_ROWS = 128
 _LEAD_GEMM_PERCENT = 25
 # reduce blocks; more warps shorten the reduce that trails the GEMM
 _NUM_REDUCE_CU = 512
+# hosted weight-gradient tiles: the standalone variable-K kernel's super-tile width and XCD run length
+_WGRAD_GROUP_M = 4
+_WGRAD_XCD_BAND = 32
+_WGRAD_LDS_CHUNK_STRIDE = 1152
 
 
-def _block_role(block_idx, num_lead_gemm_blocks, num_combine_cu, num_gemm_blocks):
-    """Map a workgroup to (is_combine, is_reduce, gemm_block_idx, combine_block_idx, reduce_block_idx)."""
+def _block_role(block_idx, num_lead_gemm_blocks, num_combine_cu, num_gemm_blocks, num_wgrad_blocks=0):
+    """Map a workgroup to (is_combine, is_reduce, gemm_block_idx, combine_block_idx, reduce_block_idx).
+
+    The ``num_wgrad_blocks`` blocks between the GEMM and the reduce blocks have a ``gemm_block_idx`` past
+    the GEMM tiles."""
     combine_start = num_lead_gemm_blocks
-    reduce_start = fx.Int32(num_combine_cu + num_gemm_blocks)
+    reduce_start = fx.Int32(num_combine_cu + num_gemm_blocks + num_wgrad_blocks)
     is_combine = (block_idx >= combine_start) & (block_idx < combine_start + fx.Int32(num_combine_cu))
     is_reduce = block_idx >= reduce_start
     gemm_block_idx = arith.select(block_idx < combine_start, block_idx, block_idx - fx.Int32(num_combine_cu))
@@ -104,7 +117,11 @@ def _make_grouped_gemm_combine(
     layout="nt",
     has_grad_gate=False,
     has_bias=False,
+    wgrad_groups=0,
 ):
+    """``wgrad_groups`` > 0 (the backward's nn L1 dgrad): the grid also runs the tiles of
+    ``DW[g] = ACT[rows_g]^T @ KEPT_X[POOL_ROW_TO_RECV_TOKEN[rows_g]]`` (dW1) after the GEMM blocks, on the
+    CUs the push tail would leave idle; the reduce blocks follow them."""
     K = hidden_size
     gemm_tile = functools.partial(gemm_bf16_tile, layout, pair_n=not out_fp16)
     # the tile takes a 64- or 128-column tail (n_tail below); other remainders have no feed variant
@@ -114,10 +131,24 @@ def _make_grouped_gemm_combine(
     assert num_max_pool_tokens % BLOCK_M == 0, "num_max_pool_tokens must be a multiple of BLOCK_M"
     assert out_features % _PVEC == 0, "out_features must be a multiple of 8 (bf16 vec)"
     assert num_topk >= 1, "num_topk must be >= 1"
-    SharedStorage = _make_shared_storage(BLOCK_M, BLOCK_N)
+    has_wgrad = wgrad_groups > 0
+    if has_wgrad:
+        # the variable-K tile's padded frame; the dense tile reads the unpadded head of it
+        SharedStorage = _make_shared_storage(
+            BLOCK_M,
+            BLOCK_N,
+            chunk_stride=_WGRAD_LDS_CHUNK_STRIDE,
+            num_lds_row_idx_entries=NUM_LDS_ROW_IDX_ENTRIES,
+        )
+    else:
+        SharedStorage = _make_shared_storage(BLOCK_M, BLOCK_N)
     num_tiles_n = ceildiv(out_features, BLOCK_N)
     worst_case_tiles = num_max_pool_tokens // BLOCK_M
     num_gemm_blocks = worst_case_tiles * num_tiles_n
+    # dW1 is [groups, K, out_features]
+    wgrad_blocks_m = ceildiv(K, BLOCK_M)
+    wgrad_tiles_per_group = wgrad_blocks_m * num_tiles_n
+    num_wgrad_blocks = wgrad_groups * wgrad_tiles_per_group
     combine_token_bytes = num_max_routes * out_features * 2
 
     @flyc.kernel(name="grouped_gemm_combine_kernel", known_block_size=[_BLOCK_THREADS, 1, 1])
@@ -146,6 +177,12 @@ def _make_grouped_gemm_combine(
         COMBINE_EXPECTED: fx.Tensor,
         REDUCE_EXPECTED: fx.Tensor,
         COMBINE_CLAIM: fx.Tensor,
+        KEPT_X: fx.Tensor,
+        DW: fx.Tensor,
+        GROUP_ROW_OFFSETS: fx.Tensor,
+        GROUP_ROW_COUNTS: fx.Tensor,
+        num_row_idx_entries: fx.Int32,
+        num_gathered_rows: fx.Int32,
     ):
         thread_index = fx.thread_idx.x
         block_index, _b, _c = fx.block_idx
@@ -218,9 +255,18 @@ def _make_grouped_gemm_combine(
             else None
         )
 
+        if const_expr(has_wgrad):
+            group_row_offsets_ptr = fx.arith.ArithValue(
+                fx.arith.index_cast(fx.T.i64, extract_base_index(GROUP_ROW_OFFSETS)), signed=True
+            )
+            group_row_counts_ptr = fx.arith.ArithValue(
+                fx.arith.index_cast(fx.T.i64, extract_base_index(GROUP_ROW_COUNTS)), signed=True
+            )
+        wgrad_block_idx = block_index - fx.Int32(num_combine_cu + num_gemm_blocks)
+
         num_lead_gemm_blocks = num_tiles_m * fx.Int32(num_tiles_n * _LEAD_GEMM_PERCENT // 100)
         is_combine, is_reduce, gemm_block_idx, combine_block_idx, reduce_block_idx = _block_role(
-            block_index, num_lead_gemm_blocks, num_combine_cu, num_gemm_blocks
+            block_index, num_lead_gemm_blocks, num_combine_cu, num_gemm_blocks, num_wgrad_blocks
         )
         if is_combine:
             # combine role: push fold rows to their source ranks, one claimed part at a time. Parts are
@@ -352,6 +398,40 @@ def _make_grouped_gemm_combine(
                 has_grad_gate=has_grad_gate,
             )
         else:
+            if const_expr(has_wgrad):
+                if wgrad_block_idx >= fx.Int32(0):
+                    # weight-gradient role: one dW1 tile per block
+                    wgrad_tile = xcd_band_remap_pid(wgrad_block_idx, num_wgrad_blocks, 8, _WGRAD_XCD_BAND)
+                    group_idx = wgrad_tile // fx.Int32(wgrad_tiles_per_group)
+                    wgrad_m, wgrad_n = group_m_tile_decode(
+                        wgrad_tile % fx.Int32(wgrad_tiles_per_group), wgrad_blocks_m, num_tiles_n, _WGRAD_GROUP_M
+                    )
+                    first_row = cast(ld(group_row_offsets_ptr, group_idx, dtype=fx.T.i64), fx.T.i32)
+                    num_rows = cast(ld(group_row_counts_ptr, group_idx, dtype=fx.T.i64), fx.T.i32)
+                    grouped_gemm_bf16_variable_k_tile(
+                        ACT,
+                        KEPT_X,
+                        DW,
+                        group_idx,
+                        wgrad_m,
+                        wgrad_n,
+                        first_row,
+                        first_row + num_rows,
+                        lds,
+                        fx.Int32(K),
+                        fx.Int32(out_features),
+                        G=wgrad_groups,
+                        OUT_M=K,
+                        OUT_N=out_features,
+                        BLOCK_M=BLOCK_M,
+                        BLOCK_N=BLOCK_N,
+                        out_fp16=out_fp16,
+                        lds_chunk_stride=_WGRAD_LDS_CHUNK_STRIDE,
+                        mask_m=wgrad_blocks_m * BLOCK_M > K,
+                        b_row_idx=POOL_ROW_TO_RECV_TOKEN,
+                        num_row_idx_entries=num_row_idx_entries,
+                        num_gathered_rows=num_gathered_rows,
+                    )
             # GEMM role: one (tile_m, tile_n) tile per block; blocks past the real tiles exit
             tile_m = gemm_block_idx // fx.Int32(num_tiles_n)
             tile_n = gemm_block_idx % fx.Int32(num_tiles_n)
@@ -447,6 +527,12 @@ def _compiled_grouped_gemm_combine(
     COMBINE_EXPECTED,
     REDUCE_EXPECTED,
     COMBINE_CLAIM,
+    KEPT_X,
+    DW,
+    GROUP_ROW_OFFSETS,
+    GROUP_ROW_COUNTS,
+    num_row_idx_entries: int,
+    num_gathered_rows: int,
     out_features: fx.Constexpr[int],
     hidden_size: fx.Constexpr[int],
     num_max_pool_tokens: fx.Constexpr[int],
@@ -466,6 +552,7 @@ def _compiled_grouped_gemm_combine(
     agpr_alloc: fx.Constexpr[int] = 0,
     waves: fx.Constexpr[int] = 2,
     has_bias: fx.Constexpr[bool] = False,
+    wgrad_groups: fx.Constexpr[int] = 0,
 ):
     num_tiles_n = ceildiv(out_features, BLOCK_N)
     num_gemm_blocks = (num_max_pool_tokens // BLOCK_M) * num_tiles_n
@@ -490,9 +577,11 @@ def _compiled_grouped_gemm_combine(
         _LAYOUTS[layout_code],
         has_grad_gate,
         has_bias,
+        wgrad_groups,
     )
     # reduce blocks come last, so they are dispatched only after every GEMM and combine block
-    grid_size = num_gemm_blocks + num_combine_cu + _NUM_REDUCE_CU
+    num_wgrad_blocks = wgrad_groups * ceildiv(hidden_size, BLOCK_M) * num_tiles_n
+    grid_size = num_gemm_blocks + num_combine_cu + num_wgrad_blocks + _NUM_REDUCE_CU
     # bump epoch on device (combine += num_tiles_n, reduce += 1) before the GEMM; same-stream visible
     _make_epoch_bump(int(num_tiles_n), 1)(
         COMBINE_PARITY, COMBINE_EXPECTED, REDUCE_EXPECTED, COMBINE_CLAIM
@@ -522,6 +611,12 @@ def _compiled_grouped_gemm_combine(
         COMBINE_EXPECTED,
         REDUCE_EXPECTED,
         COMBINE_CLAIM,
+        KEPT_X,
+        DW,
+        GROUP_ROW_OFFSETS,
+        GROUP_ROW_COUNTS,
+        num_row_idx_entries,
+        num_gathered_rows,
         value_attrs=make_value_attrs(waves, agpr_alloc, "512,512"),
     ).launch(grid=(grid_size, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream)
 
@@ -538,8 +633,13 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
     BN=256,
     bias=None,
     bias_scale=None,
+    wgrad_x=None,
 ):
-    """``bias`` [num_local_experts, out_features] adds ``bias[e] * bias_scale[row]`` to every pool row's
+    """``wgrad_x`` (nn only): the rows the forward received (the kept dispatch token buffer). The launch
+    then also computes ``dW[g] = x[rows_g]^T @ wgrad_x[pool_row_to_recv_token[rows_g]]`` in its grid and
+    returns it as a third value, the weight gradient of the layer whose input gradient this is.
+
+    ``bias`` [num_local_experts, out_features] adds ``bias[e] * bias_scale[row]`` to every pool row's
     GEMM output before the push; ``bias_scale`` is the per-pool-row routing weight."""
     assert layout in ("nt", "nn"), f"unsupported combine layout {layout}"
     assert x.dtype == torch.bfloat16 and l2_weights.dtype == torch.bfloat16
@@ -588,6 +688,14 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         torch.empty(int(symm.num_max_routes), dtype=torch.float32, device=x.device) if has_grad_gate else None
     )
 
+    has_wgrad = wgrad_x is not None
+    placeholder = handle.num_tile_blocks
+    dw = None
+    if has_wgrad:
+        assert layout == "nn" and wgrad_x.dtype == torch.bfloat16 and wgrad_x.shape[1] == out_features
+        assert (wgrad_x.shape[0] + 1) * out_features * 2 <= 2**31 - 1, "gathered operand exceeds 32-bit offsets"
+        dw = torch.empty((G, K, out_features), dtype=torch.bfloat16, device=x.device)
+
     _compiled_grouped_gemm_combine(
         x.contiguous(),
         flyc.from_torch_tensor(weight_flat),
@@ -616,6 +724,12 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         COMBINE_EXPECTED=symm._combine_expected,
         REDUCE_EXPECTED=symm._reduce_expected,
         COMBINE_CLAIM=symm._combine_claim,
+        KEPT_X=wgrad_x if has_wgrad else placeholder,
+        DW=flyc.from_torch_tensor(dw) if has_wgrad else placeholder,
+        GROUP_ROW_OFFSETS=handle.num_tokens_per_expert_prefix if has_wgrad else placeholder,
+        GROUP_ROW_COUNTS=handle.num_tokens_per_expert if has_wgrad else placeholder,
+        num_row_idx_entries=handle.pool_row_to_recv_token.numel(),
+        num_gathered_rows=wgrad_x.shape[0] if has_wgrad else 0,
         out_features=out_features,
         hidden_size=hidden_size,
         num_max_pool_tokens=num_max_pool_tokens,
@@ -632,5 +746,8 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         out_fp16=False,
         stream=torch.cuda.current_stream(),
         has_bias=has_bias,
+        wgrad_groups=G if has_wgrad else 0,
     )
+    if has_wgrad:
+        return output, grad_topk_weights, dw
     return output, grad_topk_weights
