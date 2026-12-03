@@ -238,21 +238,25 @@ jobs:
       pull-requests: read
     outputs:
       run: ${{ steps.scope.outputs.run }}
+      jax: ${{ steps.scope.outputs.jax }}
     steps:
       - id: scope
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # A PR that changes only docs, benchmarks, other workflows, JAX or gfx942-only kernels skips the
-          # gfx950 job; anything else, or a failed lookup, runs it.
+          # A PR that changes only docs, benchmarks, other workflows, gfx942-only kernels or the other
+          # framework skips that framework's gfx950 job; anything else, or a failed lookup, runs it.
           run=1
+          jax=1
           if [[ "${{ github.event_name }}" == "pull_request" ]] &&
             files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename') &&
-            [[ -n "${files}" ]] &&
-            ! grep -qvP '\.md$|^docs/|^agent/|^\.cursor/|^benchmark/|^\.github/(?!workflows/ci\.yaml$|scripts/)|_gfx942\.(cu|hip)$|^(csrc|primus_turbo|tests)/jax/' <<< "${files}"; then
-            run=0
+            [[ -n "${files}" ]]; then
+            skip='\.md$|^docs/|^agent/|^\.cursor/|^benchmark/|^\.github/(?!workflows/ci\.yaml$|scripts/)|_gfx942\.(cu|hip)$'
+            grep -qvP "${skip}|^(csrc|primus_turbo|tests)/jax/" <<< "${files}" || run=0
+            grep -qvP "${skip}|^(csrc|primus_turbo|tests)/pytorch/" <<< "${files}" || jax=0
           fi
           echo "run=${run}" >> "$GITHUB_OUTPUT"
+          echo "jax=${jax}" >> "$GITHUB_OUTPUT"
 
   unittest-pytorch-gfx950:
     needs: [code-lint, gfx950-scope]
@@ -499,8 +503,141 @@ jobs:
           path: coverage_data_jax
           if-no-files-found: warn
 
+  unittest-jax-gfx950:
+    needs: [code-lint, gfx950-scope]
+    # GPU job: gated on the 'ci:gpu' label for PRs; fork PRs get no SAFE_API_KEY and skip it.
+    if: >-
+      needs.gfx950-scope.outputs.jax == '1' &&
+      (github.event_name != 'pull_request' ||
+       (contains(github.event.pull_request.labels.*.name, 'ci:gpu') &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    # As unittest-pytorch-gfx950, on a CPU-only runner started from the JAX image the workload uses.
+    runs-on: turbo-safe-mi355-jax
+    # Includes the wait for a GPU node.
+    timeout-minutes: 480
+    env:
+      GPU_WORKSPACES: ${{ vars.SAFE_GPU_WORKSPACES }}
+      QUEUE_MINUTES: 3
+      IMAGE: harbor.global.primus-safe.amd.com/sync/rocm/jax-training:maxtext-v26.8
+      WORKLOAD_PREFIX: turbo-ci-jax
+    steps:
+      - run: echo "🎉 Begin Primus-Turbo JAX Framework Unit-Test (gfx950)."
+      - name: Clean stale submodule checkout
+        run: rm -rf "${GITHUB_WORKSPACE}/3rdparty" "${GITHUB_WORKSPACE}/.git/modules"
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+      - name: Build for gfx950
+        run: |
+          # The runner may not write the image's Python environment or have a writable home: build in a
+          # venv layered on the image's, with pip caching under the job's temporary directory.
+          export HOME="${RUNNER_TEMP}"
+          image_site=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+          python3 -m venv "${RUNNER_TEMP}/build-venv"
+          source "${RUNNER_TEMP}/build-venv/bin/activate"
+          echo "${image_site}" > "$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")/image.pth"
+          pip3 install -r requirements.txt
+          # Editable, so the extensions are built into the source tree the tests import.
+          GPU_ARCHS="gfx950" PRIMUS_TURBO_FRAMEWORK="JAX" pip3 install --no-build-isolation -e ".[jax]" -v
+          # The GPU workload installs these instead of Primus-Turbo itself.
+          python3 -c 'from importlib.metadata import requires; print("\n".join(r for r in requires("primus-turbo") if "extra ==" not in r))' > turbo-requirements.txt
+          # The workload imports the tree through a .pth file; JAX loads the plugin only through the
+          # jax_plugins entry point in this metadata, found next to the tree on sys.path.
+          cp -r "$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")"/primus_turbo-*.dist-info .
+      # The GPU steps run in order on one MI355X workload, submitted by the first of them.
+      - name: Install on an MI355X workload
+        id: gpu
+        shell: bash .github/scripts/safe_job.sh start {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+          SAFE_SSH_KEY: ${{ secrets.SAFE_SSH_KEY }}
+          PASS_ENV: IMAGE
+        run: |
+          set -euo pipefail
+          [[ $(rocminfo) == *gfx950* ]] || { echo "::error::No gfx950 GPU in the workload"; exit 1; }
+          # Shared by the GPU workloads; the FlyDSL kernel cache depends on the image.
+          CACHE_DIR=/shared_nfs/github-runners/_cache-turbo/${IMAGE##*:}-gfx950
+          mkdir -p "${CACHE_DIR}"
+          touch "${CACHE_DIR}"
+          pip3 install -r requirements.txt -r turbo-requirements.txt
+          # Test subprocesses started outside the repo root must import this tree.
+          SITE_PACKAGES=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+          echo "${PWD}" > "${SITE_PACKAGES}/primus_turbo_src.pth"
+          printf '%s\n' "FLYDSL_RUNTIME_CACHE_DIR=${CACHE_DIR}/flydsl" "XLA_PYTHON_CLIENT_PREALLOCATE=false" >> "$SAFE_ENV"
+      - name: Prepare coverage environment
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          # Enable coverage in test subprocesses (spawned by distributed tests).
+          echo "COVERAGE_PROCESS_START=${PWD}/pyproject.toml" >> "$SAFE_ENV"
+          SITE_PACKAGES=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+          echo "import coverage; coverage.process_startup()" > "${SITE_PACKAGES}/coverage_subprocess.pth"
+      # timeout ends the command on the workload before the retry gives up on the step.
+      - name: Run single-GPU tests (parallel)
+        uses: nick-fields/retry@v3
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        with:
+          timeout_minutes: 60
+          max_attempts: 2
+          command: >
+            bash .github/scripts/safe_job.sh run
+            'timeout -k 60s 55m pytest -v tests/jax -n 8 --dist worksteal --log-cli-level=INFO
+            --cov=primus_turbo --cov-branch --cov-append'
+      # In-process multi-GPU tests and the per-process MP tests stay in separate pytest invocations;
+      # see unittest-jax-gfx942.
+      - name: Run in-process multi-GPU tests
+        uses: nick-fields/retry@v3
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        with:
+          timeout_minutes: 30
+          max_attempts: 2
+          command: >
+            bash .github/scripts/safe_job.sh run
+            'timeout -k 60s 25m pytest -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py
+            --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append'
+      - name: Run distributed tests
+        uses: nick-fields/retry@v3
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        with:
+          timeout_minutes: 30
+          max_attempts: 2
+          command: >
+            bash .github/scripts/safe_job.sh run
+            'timeout -k 60s 25m pytest -v tests/jax/lax/test_mp_dispatch_combine.py --log-cli-level=INFO
+            --cov=primus_turbo --cov-branch --cov-append'
+      - name: Combine and stage coverage data
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          coverage combine --append || true
+          cp .coverage coverage_data_jax_gfx950 || true
+      - name: Fetch coverage data
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: bash .github/scripts/safe_job.sh fetch coverage_data_jax_gfx950
+      - name: Delete the GPU workload
+        if: always()
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: bash .github/scripts/safe_job.sh delete
+      - name: Upload coverage data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-jax-gfx950
+          path: ${{ runner.temp }}/gpu-reports/coverage_data_jax_gfx950
+          if-no-files-found: warn
+
   coverage-report:
-    needs: [unittest-pytorch-gfx942, unittest-pytorch-gfx950, unittest-jax-gfx942]
+    needs: [unittest-pytorch-gfx942, unittest-pytorch-gfx950, unittest-jax-gfx942, unittest-jax-gfx950]
     # Run whenever the GPU jobs were eligible to run, even if some failed, so we
     # still merge whatever coverage data is available.
     if: >-

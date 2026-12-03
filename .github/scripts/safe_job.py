@@ -11,7 +11,8 @@ usage: safe_job.py start <script> (submits the workload and hands it $GITHUB_WOR
 Each step returns its script's exit code. GPU_WORKSPACES is "workspace:priority ..."; while the workload
 stays queued, every QUEUE_MINUTES another one is queued in the next workspace, and the first to start
 runs the job. PASS_ENV names the variables the workload gets; lines a step appends to $SAFE_ENV are
-sourced before the later steps.
+sourced before the later steps. WORKLOAD_PREFIX (default turbo-ci) starts the workload's name: `delete`
+removes every workload of the run with that prefix, so each job of a run needs its own.
 """
 
 import base64
@@ -33,7 +34,7 @@ CERTS = "https://raw.githubusercontent.com/AMD-AGI/Primus-SaFE/4c3fbd12cc5270938
 GATEWAY = ("global.primus-safe.amd.com", 2222)
 GATEWAY_KEY = "SHA256:B2Q/FSbfxCHf8EySqdPZvOOTqhbZbTHn+slDEBE22Tk"
 TEMP = os.environ["RUNNER_TEMP"]
-NAME = f"turbo-ci-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+NAME = f"{os.environ.get('WORKLOAD_PREFIX', 'turbo-ci')}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
 STATE = os.path.join(TEMP, "safe-workload.json")
 WORKSPACES = [entry.split(":") for entry in os.environ["GPU_WORKSPACES"].split()]
 # SSH sessions do not inherit the container's environment; take it from its main process. Workloads
