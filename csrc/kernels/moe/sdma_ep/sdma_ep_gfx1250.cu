@@ -34,13 +34,23 @@
 // The combine receive buffer is uncached, so final reads what the engines wrote. Nothing gates
 // combine: the buffers of parity e & 1 are reused from e - 2, and the dispatch of e already waited
 // for every rank's consumed(e - 2), which follows that rank's combine of e - 2.
+//
+// Backward. A replay (epoch e + 1 of the dispatch e whose routing it reuses) runs post alone:
+// rows of a [T][H] gradient go to the same rows of the receive regions of parity (e + 1) & 1, after
+// the replay itself waits for consumed(e - 1) everywhere. Its wait reads the counts of e. Combine
+// of epoch e + 1 with routing e reduces the expert-input gradients into the token gradients, and
+// with the permuted-prob gradients also sends each (token, k)'s back to the source (after its rows,
+// before the arrival atomic). The routing of e (counts, lists, metadata) stays valid until every
+// rank consumed e: the next dispatch of that parity waits for it.
 #include "primus_turbo/sdma_ep.h"
 #include "sdma_queue.cuh"
 
 #include "udna1/common/common.cuh"
 
 #include <algorithm>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace primus_turbo::sdma_ep {
@@ -105,13 +115,27 @@ struct Args {
     CtrlLayout   L;
     uint32_t    *cbase; // [2][NR][El]: receive row of slot 0 of (source, local expert)
     uint32_t    *ctok;  // [2][NR]: tokens of each source's epoch, written by wait
-    uint64_t     crecv; // this rank's combine receive buffer [2][NR][Tmax] rows
-    uint64_t     part;  // this rank's partial rows for the other sources [2][NR][Tmax]
-    uint64_t     crecv_peer[kMaxRanks];
+    // Combine receive buffer: [2][NR][Tmax] rows, then [2][NR][Tmax * K] fp32 prob gradients.
+    uint64_t crecv;
+    uint64_t part; // the same layout, this rank's partials for the other sources
+    uint64_t crecv_peer[kMaxRanks];
+    // Routing epoch and its parity: the counts, lists and metadata an operation uses. For a
+    // dispatch, its own epoch; for a replay and for combine, the dispatch whose rows they move.
+    uint64_t     rtag;
+    int          rp;
+    int          replay;
+    int          weighted; // combine: scale by the dispatch's probs (else sum)
+    const float *gpp;      // combine: per-row gradients of the permuted probs to send back
+    float       *gprobs;   // combine: their [T][K] sums at the source
 };
 
 __device__ __forceinline__ uint64_t ctrl_of(const Args &a, int g, uint64_t off) {
     return a.mat_peer[g] + off;
+}
+
+// Prob gradients of parity p, source / destination s, in a combine receive or partial buffer.
+__device__ __forceinline__ float *pgrad_of(const Args &a, uint64_t buf, int p, int s) {
+    return (float *) (buf + 2ull * a.NR * a.Tmax * a.row) + ((size_t) p * a.NR + s) * a.Tmax * a.K;
 }
 
 // Source s's metadata of parity p in this rank's control block.
@@ -255,7 +279,16 @@ __device__ void post(const Args &a, const int i) {
     __shared__ uint32_t over[kMaxRanks];
     __shared__ uint64_t start_dw, neww;
     const int           p   = a.epoch & 1;
-    const uint64_t     *mat = a.mat + (size_t) p * a.NR * a.E;
+    const uint64_t     *mat = a.mat + (size_t) a.rp * a.NR * a.E;
+    // A replay writes the receive regions of parity p without a route (whose publishing block
+    // holds this gate for a dispatch).
+    if (a.replay) {
+        if (a.epoch > 2 && threadIdx.x < a.NR)
+            while (load_sys((const uint64_t *) ((const char *) a.cons + threadIdx.x * kSlot)) <
+                   a.epoch - 2)
+                spin_pause();
+        __syncthreads();
+    }
     // One pass over the count matrix: expert e = threadIdx.x + u * kThreads keeps its total, the
     // rows of the ranks below this one and this rank's count, so nothing is reloaded once the last
     // word has arrived.
@@ -271,7 +304,7 @@ __device__ void post(const Args &a, const int i) {
         for (int s = 0; s < a.NR; s++)
             v[s] = load_sys(mat + (size_t) s * a.E + e);
         for (int s = 0; s < a.NR; s++) {
-            while ((v[s] >> 32) < a.epoch) {
+            while ((v[s] >> 32) < a.rtag) {
                 spin_pause();
                 v[s] = load_sys(mat + (size_t) s * a.E + e);
             }
@@ -314,7 +347,7 @@ __device__ void post(const Args &a, const int i) {
     const uint32_t     rows = pre[a.E];
     const DeviceQueue &q    = a.dq[i];
     // With combine, queue i also copies this rank's metadata to receivers i, i + Q, ...
-    const uint64_t mbytes  = a.combine ? (uint64_t) a.T * a.K * sizeof(uint2) : 0;
+    const uint64_t mbytes  = a.combine && !a.replay ? (uint64_t) a.T * a.K * sizeof(uint2) : 0;
     const uint32_t mchunks = (uint32_t) ((mbytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
     uint32_t       nmeta   = 0;
     for (int g = i; g < a.NR; g += a.Q)
@@ -366,7 +399,7 @@ __device__ void post(const Args &a, const int i) {
             write(j);
     }
     // The metadata copies precede this queue's arrivals: a receiver's wait covers them.
-    if (a.combine) {
+    if (a.combine && !a.replay) {
         if (threadIdx.x == 0) {
             while (__hip_atomic_load(a.stored, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
                    a.routed)
@@ -408,6 +441,10 @@ __global__ void __launch_bounds__(kThreads) dispatch_kernel(Args a, int nb) {
         post(a, b);
 }
 
+__global__ void __launch_bounds__(kThreads) replay_kernel(Args a) {
+    post(a, blockIdx.x);
+}
+
 __global__ void __launch_bounds__(kThreads)
     wait_kernel(Args a, uint64_t expected, int64_t *group_lens, int64_t *group_offs) {
     __shared__ uint32_t lens[kMaxExperts], offs[kMaxExperts + 1], cnt[kMaxExperts];
@@ -416,12 +453,12 @@ __global__ void __launch_bounds__(kThreads)
     if (threadIdx.x == kThreads - 1)
         while (load_sys((const uint64_t *) ((const char *) a.arrive + p * kSlot)) < expected)
             spin_pause();
-    const uint64_t *mat = a.mat + (size_t) p * a.NR * a.E + a.me * a.El;
+    const uint64_t *mat = a.mat + (size_t) a.rp * a.NR * a.E + a.me * a.El;
     for (int x = threadIdx.x; x < a.El; x += kThreads) {
         uint32_t t = 0;
         for (int s = 0; s < a.NR; s++) {
             uint64_t v;
-            while (((v = load_sys(mat + (size_t) s * a.E + x)) >> 32) < a.epoch)
+            while (((v = load_sys(mat + (size_t) s * a.E + x)) >> 32) < a.rtag)
                 spin_pause();
             t += (uint32_t) v;
             cnt[s * a.El + x] = (uint32_t) v;
@@ -436,7 +473,8 @@ __global__ void __launch_bounds__(kThreads)
             group_lens[x] = lens[x];
         group_offs[x] = offs[x];
     }
-    if (!a.combine)
+    // A replay's rows follow its dispatch's layout, for which wait already kept these.
+    if (!a.combine || a.replay)
         return;
     for (int x = threadIdx.x; x < a.El; x += kThreads) {
         uint32_t r = offs[x];
@@ -501,13 +539,13 @@ __device__ __forceinline__ const uint2 *block_meta(const Args &a, uint2 *lds, co
 __global__ void __launch_bounds__(kThreads) combine_reduce_kernel(Args a, const uint4 *y) {
     __shared__ uint32_t base[kMaxExperts];
     __shared__ uint2    meta[kTokPerBlk * kMaxTopk];
-    const int           p = a.epoch & 1, s = blockIdx.y;
-    const int           T = (int) a.ctok[p * a.NR + s], t0 = blockIdx.x * kTokPerBlk;
+    const int           p = a.epoch & 1, rp = a.rp, s = blockIdx.y;
+    const int           T = (int) a.ctok[rp * a.NR + s], t0 = blockIdx.x * kTokPerBlk;
     if (t0 >= T)
         return;
-    const uint2 *tm = block_meta(a, meta, meta_of(a, p, s), t0, T);
+    const uint2 *tm = block_meta(a, meta, meta_of(a, rp, s), t0, T);
     for (int x = threadIdx.x; x < a.El; x += kThreads)
-        base[x] = a.cbase[((size_t) p * a.NR + s) * a.El + x];
+        base[x] = a.cbase[((size_t) rp * a.NR + s) * a.El + x];
     __syncthreads();
     const int t = t0 + kittens::warpid(), lane = kittens::laneid();
     if (t >= T)
@@ -520,6 +558,12 @@ __global__ void __launch_bounds__(kThreads) combine_reduce_kernel(Args a, const 
     local = __builtin_amdgcn_readfirstlane(local);
     if (local == 0)
         return;
+    if (a.gpp && lane < a.K && ((local >> lane) & 1)) {
+        const uint32_t m  = tm[lane].x;
+        float         *pg = pgrad_of(a, s == a.me ? a.crecv : a.part, p, s);
+        pg[(size_t) t * a.K + lane] =
+            a.gpp[base[(m >> kSlotBits) % a.El] + (m & ((1u << kSlotBits) - 1))];
+    }
     // Rows and weights of the local entries; up to the next multiple of 4 the last row repeats
     // with weight 0, so the loads below go out in groups of 4 without branches.
     const int n = __popc(local);
@@ -535,7 +579,9 @@ __global__ void __launch_bounds__(kThreads) combine_reduce_kernel(Args a, const 
             const uint2 e = tm[k];
             rows[j]       = __builtin_amdgcn_readfirstlane(base[(e.x >> kSlotBits) % a.El] +
                                                            (e.x & ((1u << kSlotBits) - 1)));
-            ws[j]         = has ? __uint_as_float(__builtin_amdgcn_readfirstlane(e.y)) : 0.f;
+            ws[j]         = !has         ? 0.f
+                            : a.weighted ? __uint_as_float(__builtin_amdgcn_readfirstlane(e.y))
+                                         : 1.f;
         }
     }
     const int  vec = a.row / 16;
@@ -569,6 +615,20 @@ __global__ void __launch_bounds__(kThreads) combine_reduce_kernel(Args a, const 
     }
 }
 
+// The prob of every received row of a dispatch, grid (Tmax * K / kThreads, NR): thread j of
+// column s handles entry j of source s's metadata.
+__global__ void __launch_bounds__(kThreads) permuted_probs_kernel(Args a, float *out) {
+    const int    rp = a.rp, s = blockIdx.y;
+    const size_t j = (size_t) blockIdx.x * kThreads + threadIdx.x;
+    if (j >= (size_t) a.ctok[rp * a.NR + s] * a.K)
+        return;
+    const uint2 e = meta_of(a, rp, s)[j];
+    if (e.x == kNoExpert || (int) (e.x >> kSlotBits) / a.El != a.me)
+        return;
+    out[a.cbase[((size_t) rp * a.NR + s) * a.El + (e.x >> kSlotBits) % a.El] +
+        (e.x & ((1u << kSlotBits) - 1))] = __uint_as_float(e.y);
+}
+
 // Combine stage 2, one thread per queue.
 __global__ void combine_post_kernel(Args a) {
     const int i = threadIdx.x;
@@ -581,14 +641,15 @@ __global__ void combine_post_kernel(Args a) {
     int                src[kMaxRanks];
     uint32_t           lo[kMaxRanks], n[kMaxRanks];
     uint64_t           packets = 0;
+    const uint64_t     pgmax   = kMaxCopyBytes / (a.K * 4); // tokens per prob-gradient copy
     // Queue i walks the other ranks from me + 1 + i on, as dispatch spreads its queues.
     for (int j = 0; j < a.NR - 1; j++) {
         const int      s = (a.me + 1 + (i + j) % (a.NR - 1)) % a.NR;
-        const uint32_t T = a.ctok[p * a.NR + s];
+        const uint32_t T = a.ctok[a.rp * a.NR + s];
         src[j]           = s;
         lo[j]            = (uint32_t) ((uint64_t) T * i / a.Q);
         n[j]             = (uint32_t) ((uint64_t) T * (i + 1) / a.Q) - lo[j];
-        packets += (n[j] + per - 1) / per;
+        packets += (n[j] + per - 1) / per + (a.gpp ? (n[j] + pgmax - 1) / pgmax : 0);
     }
     const uint64_t bytes = packets * kCopyDwords * 4 + (uint64_t) (a.NR - 1) * kAtomicDwords * 4,
                    w     = q.w;
@@ -605,6 +666,14 @@ __global__ void combine_post_kernel(Args a) {
             put_copy_linear(q.ring, at, mask, from + (uint64_t) r * a.row,
                             to + (uint64_t) r * a.row, m * a.row);
             at += kCopyDwords;
+        }
+        if (a.gpp) {
+            const uint64_t pfrom = (uint64_t) (pgrad_of(a, a.part, p, s) + (size_t) lo[j] * a.K);
+            const uint64_t pto =
+                (uint64_t) (pgrad_of(a, a.crecv_peer[s], p, a.me) + (size_t) lo[j] * a.K);
+            for (uint64_t r = 0; r < n[j]; r += pgmax, at += kCopyDwords)
+                put_copy_linear(q.ring, at, mask, pfrom + r * a.K * 4, pto + r * a.K * 4,
+                                (uint32_t) ((n[j] - r < pgmax ? n[j] - r : pgmax) * a.K * 4));
         }
         put_atomic_add64(q.ring, at, mask, ctrl_of(a, s, a.L.carrive + p * kSlot), 1);
         at += kAtomicDwords;
@@ -624,7 +693,7 @@ __global__ void __launch_bounds__(kThreads)
     const int        p = a.epoch & 1, t0 = blockIdx.x * kTokPerBlk;
     if (t0 >= T)
         return;
-    const uint2 *tm = block_meta(a, meta, meta_of(a, p, a.me), t0, T);
+    const uint2 *tm = block_meta(a, meta, meta_of(a, a.rp, a.me), t0, T);
     if (threadIdx.x == 0)
         while (load_sys((const uint64_t *) ctrl_of(a, a.me, a.L.carrive + p * kSlot)) < expected)
             spin_pause();
@@ -638,7 +707,14 @@ __global__ void __launch_bounds__(kThreads)
         const uint32_t m = tm[k].x;
         ranks |= m != kNoExpert ? 1u << ((m >> kSlotBits) / a.El) : 0u;
     }
-    ranks               = __builtin_amdgcn_readfirstlane(ranks);
+    ranks = __builtin_amdgcn_readfirstlane(ranks);
+    if (a.gprobs && lane < a.K) {
+        const uint32_t m = tm[lane].x;
+        a.gprobs[(size_t) t * a.K + lane] =
+            m != kNoExpert
+                ? pgrad_of(a, a.crecv, p, (m >> kSlotBits) / a.El)[(size_t) t * a.K + lane]
+                : 0.f;
+    }
     const int    vec    = a.row / 16;
     const auto   in     = (const uint4 *) (a.crecv + ((size_t) p * a.NR * a.Tmax + t) * a.row);
     const size_t stride = (size_t) a.Tmax * vec;
@@ -665,6 +741,47 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+// The SDMA queues of a device, shared by its engines (one per MoE layer, say): the engines post
+// on one stream, so the write pointer of each queue (in dq) advances in order.
+struct QueuePool {
+    std::vector<std::unique_ptr<SdmaQueue>> queues;
+    DeviceQueue                            *dq         = nullptr;
+    uint64_t                                ring_bytes = 0;
+    ~QueuePool() {
+        (void) hipDeviceSynchronize();
+        queues.clear();
+        (void) hipFree(dq);
+    }
+};
+
+std::shared_ptr<QueuePool> queue_pool(int device, int num_queues, uint64_t ring_bytes) {
+    static std::mutex                                              mu;
+    static std::map<std::pair<int, int>, std::weak_ptr<QueuePool>> pools;
+    std::lock_guard<std::mutex>                                    lock(mu);
+    std::weak_ptr<QueuePool> &slot = pools[{device, num_queues}];
+    if (auto pool = slot.lock()) {
+        PRIMUS_TURBO_CHECK(pool->ring_bytes >= ring_bytes, "the SDMA queues of device ", device,
+                           " have ", pool->ring_bytes, "-byte rings, an engine needs ", ring_bytes);
+        return pool;
+    }
+    // Opened once per process and never closed: queue creation fails after a close and reopen.
+    static const HSAKMT_STATUS kfd = hsaKmtOpenKFD();
+    PRIMUS_TURBO_CHECK_HSAKMT(kfd);
+    const uint32_t node = kfd_node_of(device);
+    auto           pool = std::make_shared<QueuePool>();
+    pool->ring_bytes    = ring_bytes;
+    std::vector<DeviceQueue> dq;
+    for (int i = 0; i < num_queues; i++) {
+        pool->queues.emplace_back(new SdmaQueue(node, i % 16, ring_bytes));
+        dq.push_back(pool->queues.back()->device_queue());
+    }
+    PRIMUS_TURBO_CHECK_HIP(hipMalloc(&pool->dq, sizeof(DeviceQueue) * num_queues));
+    PRIMUS_TURBO_CHECK_HIP(
+        hipMemcpy(pool->dq, dq.data(), sizeof(DeviceQueue) * num_queues, hipMemcpyHostToDevice));
+    slot = pool;
+    return pool;
+}
+
 } // namespace
 
 class Engine {
@@ -684,23 +801,13 @@ public:
         PRIMUS_TURBO_CHECK(c.row_bytes > 0 && c.row_bytes <= (1 << 30), "row_bytes ", c.row_bytes);
         int device;
         PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device));
-        // Opened once per process and never closed: queue creation fails after a close and reopen.
-        static const HSAKMT_STATUS kfd = hsaKmtOpenKFD();
-        PRIMUS_TURBO_CHECK_HSAKMT(kfd);
-        const uint32_t node = kfd_node_of(device);
         // Room for one epoch of one queue: its share of every expert plus the arrival atomics.
         const uint64_t rows_per_queue =
             (uint64_t) c.max_tokens * c.num_topk / c.num_queues + c.num_experts;
         const uint64_t ring_bytes = std::max<uint64_t>(
             4ull << 20, 1ull << (64 - __builtin_clzll(rows_per_queue * kCopyDwords * 8)));
-        std::vector<DeviceQueue> dq;
-        for (int i = 0; i < c.num_queues; i++) {
-            queues.emplace_back(new SdmaQueue(node, i % 16, ring_bytes));
-            dq.push_back(queues.back()->device_queue());
-        }
-        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.dq, sizeof(DeviceQueue) * c.num_queues));
-        PRIMUS_TURBO_CHECK_HIP(
-            hipMemcpy(a.dq, dq.data(), sizeof(DeviceQueue) * c.num_queues, hipMemcpyHostToDevice));
+        pool = queue_pool(device, c.num_queues, ring_bytes);
+        a.dq = pool->dq;
         PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.idx, (size_t) c.num_experts * c.max_tokens * 4));
         PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.cnt, (2 * c.num_experts + 2) * 4));
         PRIMUS_TURBO_CHECK_HIP(hipMemset(a.cnt, 0, (2 * c.num_experts + 2) * 4));
@@ -735,8 +842,6 @@ public:
 
     ~Engine() {
         (void) hipDeviceSynchronize();
-        queues.clear();
-        (void) hipFree(a.dq);
         (void) hipFree(a.idx);
         (void) hipFree(a.cnt);
         (void) hipFree(a.listed);
@@ -745,10 +850,11 @@ public:
         (void) hipFree(a.ctok);
     }
 
-    Config                                  cfg;
-    Args                                    a{};
-    uint64_t                                routed = 0;
-    std::vector<std::unique_ptr<SdmaQueue>> queues;
+    Config                     cfg;
+    Args                       a{};
+    uint64_t                   routed       = 0;
+    uint64_t                   last_routing = 0; // epoch of the latest dispatch (lists in idx)
+    std::shared_ptr<QueuePool> pool;
 };
 
 size_t ctrl_bytes(int num_ranks, int num_experts, int max_tokens, int num_topk, bool combine) {
@@ -771,34 +877,70 @@ void dispatch(Engine *engine, const int64_t *topk_idx, const float *probs, const
     PRIMUS_TURBO_CHECK(epoch >= 1, "epochs start at 1");
     PRIMUS_TURBO_CHECK(!engine->cfg.combine || probs || num_tokens == 0,
                        "combine needs the probs at dispatch");
-    Args a       = engine->a;
-    a.topk       = topk_idx;
-    a.probs      = probs;
-    a.src        = (uint64_t) x;
-    a.T          = num_tokens;
-    a.epoch      = epoch;
-    const int nb = std::max(1, (num_tokens + kThreads - 1) / kThreads);
-    a.routed     = engine->routed += nb;
+    Args a  = engine->a;
+    a.topk  = topk_idx;
+    a.probs = probs;
+    a.src   = (uint64_t) x;
+    a.T     = num_tokens;
+    a.epoch = a.rtag     = epoch;
+    a.rp                 = epoch & 1;
+    const int nb         = std::max(1, (num_tokens + kThreads - 1) / kThreads);
+    a.routed             = engine->routed += nb;
+    engine->last_routing = epoch;
     dispatch_kernel<<<std::max(nb, a.Q), kThreads, 0, stream>>>(a, nb);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
-void wait(Engine *engine, uint64_t epoch, int64_t *group_lens, int64_t *group_offs,
-          hipStream_t stream) {
+void replay(Engine *engine, const void *x, uint64_t epoch, uint64_t route_epoch,
+            hipStream_t stream) {
+    PRIMUS_TURBO_CHECK(route_epoch == engine->last_routing && epoch == route_epoch + 1,
+                       "a replay is epoch e + 1 of the latest dispatch e (", engine->last_routing,
+                       "), got ", epoch, " of ", route_epoch);
+    Args a   = engine->a;
+    a.src    = (uint64_t) x;
+    a.epoch  = epoch;
+    a.rtag   = route_epoch;
+    a.rp     = route_epoch & 1;
+    a.replay = 1;
+    replay_kernel<<<a.Q, kThreads, 0, stream>>>(a);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void wait(Engine *engine, uint64_t epoch, uint64_t route_epoch, int64_t *group_lens,
+          int64_t *group_offs, hipStream_t stream) {
     Args a                     = engine->a;
     a.epoch                    = epoch;
+    a.rtag                     = route_epoch;
+    a.rp                       = route_epoch & 1;
+    a.replay                   = epoch != route_epoch;
     const uint64_t same_parity = (epoch + (epoch & 1)) >> 1;
     wait_kernel<<<1, kThreads, 0, stream>>>(a, same_parity * a.NR * a.Q, group_lens, group_offs);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
-void combine(Engine *engine, const void *y, uint64_t epoch, int num_tokens, void *out,
+void permuted_probs(Engine *engine, uint64_t epoch, float *out, hipStream_t stream) {
+    PRIMUS_TURBO_CHECK(engine->cfg.combine, "the engine was created without combine");
+    Args a  = engine->a;
+    a.epoch = a.rtag = epoch;
+    a.rp             = epoch & 1;
+    const dim3 grid((a.Tmax * a.K + kThreads - 1) / kThreads, a.NR);
+    permuted_probs_kernel<<<grid, kThreads, 0, stream>>>(a, out);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void combine(Engine *engine, const void *y, uint64_t epoch, uint64_t route_epoch, int num_tokens,
+             void *out, bool weighted, const float *grad_permuted_probs, float *grad_probs,
              hipStream_t stream) {
     PRIMUS_TURBO_CHECK(engine->cfg.combine, "the engine was created without combine");
     PRIMUS_TURBO_CHECK(num_tokens >= 0 && num_tokens <= engine->cfg.max_tokens, "num_tokens ",
                        num_tokens);
-    Args a  = engine->a;
-    a.epoch = epoch;
+    Args a     = engine->a;
+    a.epoch    = epoch;
+    a.rtag     = route_epoch;
+    a.rp       = route_epoch & 1;
+    a.weighted = weighted;
+    a.gpp      = grad_permuted_probs;
+    a.gprobs   = grad_probs;
     const dim3 reduce_grid((a.Tmax + kTokPerBlk - 1) / kTokPerBlk, a.NR);
     combine_reduce_kernel<<<reduce_grid, kThreads, 0, stream>>>(a, (const uint4 *) y);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());

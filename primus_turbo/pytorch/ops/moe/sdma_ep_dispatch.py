@@ -34,6 +34,12 @@ large blocks, and the source adds the partials of the ranks the token went to::
     y = expert_mlp(recv.x, recv.group_lens, recv.group_offs)
     out = d.combine(y, recv.epoch)
     d.consumed(recv.epoch)                  # after combine and every reader of recv.x
+
+Backward reuses the routing of a dispatch e that is not consumed yet: ``replay(grad_out, e)`` (epoch
+e + 1) sends the rows of a [T, hidden] tensor exactly where dispatch e sent the same (token, k), and
+``combine(grad_y, e + 1, weighted=False, grad_permuted_probs=g)`` sums them back per token and also
+returns g of each (token, k) to its source. ``sdma_ep_dispatch`` / ``sdma_ep_combine`` wrap this in
+autograd.
 """
 
 from dataclasses import dataclass
@@ -44,7 +50,14 @@ import torch.distributed as dist
 
 from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
 
-__all__ = ["SdmaEpDispatcher", "SdmaEpRecv", "sdma_ep_available"]
+__all__ = [
+    "SdmaEpDispatcher",
+    "SdmaEpHandle",
+    "SdmaEpRecv",
+    "sdma_ep_available",
+    "sdma_ep_combine",
+    "sdma_ep_dispatch",
+]
 
 
 def _module():
@@ -95,7 +108,10 @@ class SdmaEpDispatcher:
                 world * max_tokens * min(num_topk, num_experts / world). An epoch needing more on a
                 receiver is not written and sets ``overflowed()``.
             combine: also allocate for ``combine`` (bf16 only): every rank's combine receive buffer
-                (2 * world * max_tokens rows, uncached) and a partial-row buffer of the same size.
+                (2 * world * max_tokens rows plus fp32 prob gradients, uncached) and a partial buffer
+                of the same size.
+
+        The dispatchers of a process share its SDMA queues: drive all of them from one stream.
         """
         module = _module()
         if module is None:
@@ -123,10 +139,9 @@ class SdmaEpDispatcher:
         self._combine = combine
         self._csymm, self._part, crecv_ptrs, part_ptr = None, None, [], 0
         if combine:
-            self._csymm = SymmetricMemory(
-                group, 2 * world * max_tokens * row_bytes, signal_pad_size=0, uncached_buffer=True
-            )
-            self._part = torch.empty(2 * world * max_tokens, hidden, dtype=dtype, device=dev)
+            cbytes = 2 * world * max_tokens * (row_bytes + num_topk * 4)
+            self._csymm = SymmetricMemory(group, cbytes, signal_pad_size=0, uncached_buffer=True)
+            self._part = torch.empty(cbytes, dtype=torch.uint8, device=dev)
             crecv_ptrs, part_ptr = self._csymm.buffer_ptrs, self._part.data_ptr()
         self._impl = module.Dispatcher(
             rank,
@@ -148,8 +163,10 @@ class SdmaEpDispatcher:
         self._offs = [
             torch.zeros(self.num_local_experts + 1, dtype=torch.int64, device=dev) for _ in range(2)
         ]
-        self._tokens = [0, 0]  # token count of the last epoch of each parity
-        self._dispatched = 0
+        self._tokens = [0, 0]  # token count of the last dispatch of each parity
+        self._route = [0, 0]  # routing epoch of the last epoch of each parity
+        self._dispatched = 0  # last epoch, dispatch or replay
+        self._routed = 0  # last dispatch
         self._waited = 0
         self._combined = 0
         self._consumed = 0
@@ -166,10 +183,35 @@ class SdmaEpDispatcher:
             raise RuntimeError("two epochs are in flight; call consumed() first")
         if self._combine and probs is None:
             raise ValueError("combine=True needs the probs at dispatch")
-        self._dispatched += 1
-        self._tokens[self._dispatched & 1] = x.size(0)
-        self._impl.dispatch(x, topk_idx, self._dispatched, probs if self._combine else None)
-        return self._dispatched
+        self._dispatched = self._routed = e = self._dispatched + 1
+        self._tokens[e & 1], self._route[e & 1] = x.size(0), e
+        self._impl.dispatch(x, topk_idx, e, probs if self._combine else None)
+        return e
+
+    def replay(self, x: torch.Tensor, route_epoch: int) -> int:
+        """Queue epoch route_epoch + 1: the rows of x [T, hidden] (T of dispatch route_epoch) go
+        where that dispatch sent the same (token, k), into the region of the new epoch's parity.
+        route_epoch must be the last epoch, a dispatch, and not consumed. Returns the new epoch;
+        ``x`` must stay unchanged until its ``wait`` has run on the stream.
+        """
+        if route_epoch != self._dispatched or route_epoch != self._routed:
+            raise RuntimeError(
+                f"replay of {route_epoch}: the last epoch {self._dispatched} is not that dispatch"
+            )
+        if route_epoch <= self._consumed:
+            raise RuntimeError(f"replay of {route_epoch}: already consumed")
+        if self._consumed < route_epoch - 1:
+            raise RuntimeError(
+                f"replay of {route_epoch} reuses the region of {route_epoch - 1}; consume it first"
+            )
+        if x.size(0) != self._tokens[route_epoch & 1]:
+            raise ValueError(
+                f"replay of {route_epoch} needs {self._tokens[route_epoch & 1]} rows, got {x.size(0)}"
+            )
+        self._dispatched = e = route_epoch + 1
+        self._route[e & 1] = route_epoch
+        self._impl.replay(x, e, route_epoch)
+        return e
 
     def wait(self) -> SdmaEpRecv:
         """Make the current stream wait for the oldest dispatched epoch not yet waited for."""
@@ -178,28 +220,53 @@ class SdmaEpDispatcher:
         self._waited += 1
         e = self._waited
         p = e & 1
-        self._impl.wait(e, self._lens[p], self._offs[p])
+        self._impl.wait(e, self._route[p], self._lens[p], self._offs[p])
         return SdmaEpRecv(e, self._recv[p], self._lens[p], self._offs[p])
 
-    def combine(self, y: torch.Tensor, epoch: int) -> torch.Tensor:
-        """Combine epoch's expert outputs y (bf16, one row per received row, at least
-        group_offs[-1] rows) back to this rank's tokens: returns bf16 [T, hidden] for the T tokens
-        of that dispatch (zero for a token without experts). Epochs are combined in order, after
-        their ``wait``, on the same stream as the other calls.
+    def permuted_probs(self, epoch: int) -> torch.Tensor:
+        """fp32 [recv_rows]: the prob of the (token, k) received at each row of a waited dispatch
+        (zero past group_offs[-1])."""
+        if not self._combine:
+            raise RuntimeError("created without combine=True")
+        if self._route[epoch & 1] != epoch or epoch > self._waited or epoch <= self._consumed:
+            raise RuntimeError(f"permuted_probs({epoch}): not a waited, unconsumed dispatch")
+        out = torch.zeros(self.recv_rows, dtype=torch.float32, device=self._recv[0].device)
+        self._impl.permuted_probs(epoch, out)
+        return out
+
+    def combine(
+        self,
+        y: torch.Tensor,
+        epoch: int,
+        weighted: bool = True,
+        grad_permuted_probs: Optional[torch.Tensor] = None,
+    ):
+        """Combine epoch's rows y (bf16, one row per received row, at least group_offs[-1] rows)
+        back to this rank's tokens of the epoch's routing: returns bf16 [T, hidden] (zero for a
+        token without experts), the probs-weighted sum per token if ``weighted``, else the plain
+        sum. With grad_permuted_probs (fp32, one per received row) returns (out, grad_probs), where
+        grad_probs [T, num_topk] (fp32) holds each (token, k)'s value (zero for k = -1); every rank
+        must pass it or none. Epochs are combined in order, after their ``wait``, on the same
+        stream as the other calls.
         """
         if not self._combine:
             raise RuntimeError("created without combine=True")
         if epoch != self._combined + 1 or epoch > self._waited:
             raise RuntimeError(f"combine({epoch}) out of order (last combined {self._combined})")
         self._combined = epoch
-        out = torch.empty(self._tokens[epoch & 1], self.hidden, dtype=self.dtype, device=y.device)
-        self._impl.combine(y, epoch, out)
-        return out
+        tokens = self._tokens[self._route[epoch & 1] & 1]
+        out = torch.empty(tokens, self.hidden, dtype=self.dtype, device=y.device)
+        if grad_permuted_probs is None:
+            self._impl.combine(y, epoch, self._route[epoch & 1], out, weighted, None, None)
+            return out
+        grad_probs = torch.empty(tokens, self.num_topk, dtype=torch.float32, device=y.device)
+        self._impl.combine(y, epoch, self._route[epoch & 1], out, weighted, grad_permuted_probs, grad_probs)
+        return out, grad_probs
 
     def consumed(self, epoch: int) -> None:
-        """Release epoch's receive region; call on the stream of its last reader (with
-        ``combine=True``, after ``combine(epoch)``)."""
-        if epoch != self._consumed + 1 or epoch > self._waited:
+        """Release the receive regions of every epoch up to ``epoch``; call on the stream of their
+        last reader (with ``combine=True``, after ``combine(epoch)``)."""
+        if epoch <= self._consumed or epoch > self._waited:
             raise RuntimeError(f"consumed({epoch}) out of order (last consumed {self._consumed})")
         if self._combine and epoch > self._combined:
             raise RuntimeError(f"consumed({epoch}) before combine({epoch})")
@@ -226,3 +293,104 @@ class SdmaEpDispatcher:
                 self._impl.destroy()
             except Exception:
                 pass
+
+
+class SdmaEpHandle:
+    """One dispatch through ``sdma_ep_dispatch`` and its ``sdma_ep_combine``, and their backward."""
+
+    def __init__(self, dispatcher: SdmaEpDispatcher):
+        self.dispatcher = dispatcher
+        self.epoch = 0  # the dispatch
+        self.grad_epoch = 0  # its replay, in the backward of the combine
+        self.recv: Optional[SdmaEpRecv] = None
+        self.differentiable = False
+
+
+class _SdmaEpDispatch(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, probs, topk_idx, handle):
+        d = handle.dispatcher
+        handle.epoch = d.dispatch(x, topk_idx, probs)
+        handle.recv = d.wait()
+        ctx.handle = handle
+        return handle.recv.x.view_as(handle.recv.x), d.permuted_probs(handle.epoch)
+
+    @staticmethod
+    def backward(ctx, grad_x, grad_pp):
+        h = ctx.handle
+        d = h.dispatcher
+        if not h.grad_epoch:
+            raise RuntimeError("SDMA EP dispatch backward before the backward of its combine")
+        if grad_x is None:
+            grad_x = torch.zeros_like(h.recv.x)
+        if grad_pp is None:
+            grad_pp = torch.zeros(d.recv_rows, dtype=torch.float32, device=grad_x.device)
+        grad_in, grad_probs = d.combine(
+            grad_x.to(d.dtype).contiguous(),
+            h.grad_epoch,
+            weighted=False,
+            grad_permuted_probs=grad_pp.float().contiguous(),
+        )
+        d.consumed(h.grad_epoch)
+        return grad_in, grad_probs, None, None
+
+
+class _SdmaEpCombine(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, y, handle):
+        ctx.handle, ctx.rows = handle, y.size(0)
+        return handle.dispatcher.combine(y, handle.epoch, weighted=False)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        h = ctx.handle
+        d = h.dispatcher
+        h.grad_epoch = d.replay(grad_out.to(d.dtype).contiguous(), h.epoch)
+        recv = d.wait()
+        return recv.x[: ctx.rows], None
+
+
+def sdma_ep_dispatch(
+    dispatcher: SdmaEpDispatcher,
+    x: torch.Tensor,
+    topk_idx: torch.Tensor,
+    probs: torch.Tensor,
+):
+    """Differentiable dispatch for an expert MLP that applies the probs itself (Megatron style).
+
+    Args:
+        dispatcher: created with ``combine=True``; every call on the current stream.
+        x: [T, hidden] tokens; topk_idx: int64 [T, num_topk] (-1 = no expert); probs: fp32
+            [T, num_topk].
+
+    Returns (recv_x, permuted_probs, group_lens, group_offs, handle): recv_x [recv_rows, hidden] is
+    expert-contiguous (rows past group_offs[-1] are stale), permuted_probs [recv_rows] the prob of
+    each row. Pass the expert output and ``handle`` to ``sdma_ep_combine``. In backward, the
+    combine's gradient replays the routing and this dispatch's gradient combines the expert-input
+    and permuted-prob gradients back, so the forward of the next dispatch on this dispatcher must
+    come after this backward (pipeline parallelism with several micro-batches in flight is not
+    supported).
+    """
+    handle = SdmaEpHandle(dispatcher)
+    if torch.is_grad_enabled() and (x.requires_grad or probs.requires_grad):
+        handle.differentiable = True
+        recv_x, permuted_probs = _SdmaEpDispatch.apply(x, probs, topk_idx, handle)
+    else:
+        handle.epoch = dispatcher.dispatch(x, topk_idx, probs)
+        handle.recv = dispatcher.wait()
+        recv_x, permuted_probs = handle.recv.x, dispatcher.permuted_probs(handle.epoch)
+    return recv_x, permuted_probs, handle.recv.group_lens, handle.recv.group_offs, handle
+
+
+def sdma_ep_combine(y: torch.Tensor, handle: SdmaEpHandle) -> torch.Tensor:
+    """Sum the expert output rows y (bf16, at least group_offs[-1] rows) of ``handle``'s dispatch
+    back to its tokens (unweighted: the experts applied the probs). bf16 [T, hidden]."""
+    d = handle.dispatcher
+    if handle.differentiable and torch.is_grad_enabled() and y.requires_grad:
+        return _SdmaEpCombine.apply(y, handle)
+    if not handle.differentiable and torch.is_grad_enabled() and y.requires_grad:
+        raise RuntimeError("sdma_ep_combine needs grad through x or probs of its dispatch")
+    out = d.combine(y, handle.epoch, weighted=False)
+    d.consumed(handle.epoch)
+    handle.differentiable = False
+    return out

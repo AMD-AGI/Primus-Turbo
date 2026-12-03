@@ -19,6 +19,8 @@ from torch.testing._internal.common_utils import (
 from primus_turbo.pytorch.ops.moe.sdma_ep_dispatch import (
     SdmaEpDispatcher,
     sdma_ep_available,
+    sdma_ep_combine,
+    sdma_ep_dispatch,
 )
 
 
@@ -181,6 +183,87 @@ class SdmaEpDispatchTestCase(MultiProcessTestCase):
             self.assertTrue(bool((out[none] == 0).all()))
         self.assertFalse(d.overflowed())
         d.destroy()
+        dist.destroy_process_group()
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("num_experts,num_topk,hidden", [(64, 8, 2048), (256, 8, 7168), (32, 4, 1000)])
+    def test_autograd_two_layers(self, num_experts, num_topk, hidden):
+        if not sdma_ep_available():
+            self.skipTest("SDMA EP dispatch not built (gfx1250 only)")
+        self._init()
+        dev = torch.device("cuda", self.rank)
+        max_tokens = 512
+        layers = [
+            SdmaEpDispatcher(
+                dist.group.WORLD, num_experts, num_topk, hidden, max_tokens, num_queues=8, combine=True
+            )
+            for _ in range(2)
+        ]
+        num_local = num_experts // self.world_size
+        lo = self.rank * num_local
+        scale = torch.arange(lo + 1, lo + num_local + 1, device=dev, dtype=torch.float32) * 0.01
+
+        def expert(recv_x, permuted_probs, group_lens):
+            # Expert e multiplies by (1 + e) / 100 and applies the prob, as Megatron's experts do.
+            rows = int(group_lens.sum())
+            w = torch.zeros_like(permuted_probs)
+            w[:rows] = torch.repeat_interleave(scale, group_lens)
+            return (recv_x.float() * (w * permuted_probs)[:, None]).to(torch.bfloat16)
+
+        def layer(d, x, topk, probs):
+            recv_x, pp, lens, _, handle = sdma_ep_dispatch(d, x, topk, probs)
+            return sdma_ep_combine(expert(recv_x, pp, lens), handle)
+
+        def reference_layer(x, topk, probs):
+            c = torch.where(topk >= 0, (topk + 1).float() * 0.01, torch.zeros_like(probs))
+            return x * (probs * c).sum(1, keepdim=True)
+
+        def close(name, got, want):
+            err = float((got.float() - want).norm())
+            ref = float(want.norm())
+            self.assertLessEqual(err, 1e-2 * ref + 1e-6, f"{name}: |err| {err} vs |ref| {ref}")
+
+        for mb in range(4):
+            g = torch.Generator().manual_seed(100 * mb + self.rank)
+            n = int(torch.randint(0, max_tokens + 1, (1,), generator=g))
+            if mb == 1 and self.rank == 0:
+                n = 0
+            x, topk1 = _tokens(self.rank, mb, n, hidden, num_experts, num_topk, dev)
+            _, topk2 = _tokens(self.rank, mb + 50, n, hidden, num_experts, num_topk, dev)
+            p1 = torch.rand(n, num_topk, generator=g).to(dev)
+            p2 = torch.rand(n, num_topk, generator=g).to(dev)
+            grad = torch.randn(n, hidden, generator=g).to(torch.bfloat16).to(dev)
+            if mb == 2:
+                with torch.no_grad():
+                    out = layer(layers[1], layer(layers[0], x, topk1, p1), topk2, p2)
+                close(
+                    "no-grad forward", out, reference_layer(reference_layer(x.float(), topk1, p1), topk2, p2)
+                )
+                continue
+            x.requires_grad_(), p1.requires_grad_(), p2.requires_grad_()
+            out = layer(layers[1], layer(layers[0], x, topk1, p1), topk2, p2)
+            out.backward(grad)
+            rx, rp1, rp2 = (t.detach().float().requires_grad_() for t in (x, p1, p2))
+            mid = reference_layer(rx, topk1, rp1)
+            mid.retain_grad()
+            ref = reference_layer(mid, topk2, rp2)
+            ref.backward(grad.float())
+            close("forward", out, ref.detach())
+            close("grad x", x.grad, rx.grad)
+            for name, p, rp, topk, inp, gout in (
+                ("grad probs 1", p1, rp1, topk1, rx, mid.grad),
+                ("grad probs 2", p2, rp2, topk2, mid, grad.float()),
+            ):
+                # An H-term dot product: bound its error by c_k * sum |g * x| rather than by its value.
+                c = torch.where(topk >= 0, (topk + 1).float() * 0.01, torch.zeros_like(rp))
+                bound = c * (gout.abs() * inp.detach().abs()).sum(1, keepdim=True)
+                bad = (p.grad - rp.grad).abs() > 4 * 2**-8 * bound + 1e-6
+                if bad.any():
+                    self.fail(f"{name}: {int(bad.sum())} entries off")
+            self.assertTrue(bool((p1.grad[topk1 < 0] == 0).all()))
+        for d in layers:
+            self.assertFalse(d.overflowed())
+            d.destroy()
         dist.destroy_process_group()
 
     @skip_if_lt_x_gpu(2)

@@ -71,7 +71,17 @@ void Dispatcher::dispatch(const at::Tensor &x, const at::Tensor &topk_idx, int64
                  (uint64_t) epoch, at::cuda::getCurrentCUDAStream());
 }
 
-void Dispatcher::wait(int64_t epoch, at::Tensor &group_lens, at::Tensor &group_offs) {
+void Dispatcher::replay(const at::Tensor &x, int64_t epoch, int64_t route_epoch) {
+    PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
+    PRIMUS_TURBO_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous() &&
+                           x.size(1) * x.element_size() == config_.row_bytes,
+                       "x: contiguous [T, H] rows of the dispatcher's row size");
+    ep::replay(engine_, x.data_ptr(), (uint64_t) epoch, (uint64_t) route_epoch,
+               at::cuda::getCurrentCUDAStream());
+}
+
+void Dispatcher::wait(int64_t epoch, int64_t route_epoch, at::Tensor &group_lens,
+                      at::Tensor &group_offs) {
     PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
     const int64_t local = config_.num_experts / config_.num_ranks;
     PRIMUS_TURBO_CHECK(group_lens.is_cuda() && group_lens.scalar_type() == at::kLong &&
@@ -80,11 +90,21 @@ void Dispatcher::wait(int64_t epoch, at::Tensor &group_lens, at::Tensor &group_o
     PRIMUS_TURBO_CHECK(group_offs.is_cuda() && group_offs.scalar_type() == at::kLong &&
                            group_offs.numel() == local + 1 && group_offs.is_contiguous(),
                        "group_offs: contiguous int64 [num_local_experts + 1]");
-    ep::wait(engine_, (uint64_t) epoch, group_lens.data_ptr<int64_t>(),
+    ep::wait(engine_, (uint64_t) epoch, (uint64_t) route_epoch, group_lens.data_ptr<int64_t>(),
              group_offs.data_ptr<int64_t>(), at::cuda::getCurrentCUDAStream());
 }
 
-void Dispatcher::combine(const at::Tensor &y, int64_t epoch, at::Tensor &out) {
+void Dispatcher::permuted_probs(int64_t epoch, at::Tensor &out) {
+    PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
+    PRIMUS_TURBO_CHECK(out.is_cuda() && out.scalar_type() == at::kFloat && out.is_contiguous(),
+                       "out: contiguous fp32 [received rows]");
+    ep::permuted_probs(engine_, (uint64_t) epoch, out.data_ptr<float>(),
+                       at::cuda::getCurrentCUDAStream());
+}
+
+void Dispatcher::combine(const at::Tensor &y, int64_t epoch, int64_t route_epoch, at::Tensor &out,
+                         bool weighted, const std::optional<at::Tensor> &grad_permuted_probs,
+                         const std::optional<at::Tensor> &grad_probs) {
     PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
     const int64_t hidden = config_.row_bytes / 2;
     PRIMUS_TURBO_CHECK(y.is_cuda() && y.scalar_type() == at::kBFloat16 && y.dim() == 2 &&
@@ -93,8 +113,25 @@ void Dispatcher::combine(const at::Tensor &y, int64_t epoch, at::Tensor &out) {
     PRIMUS_TURBO_CHECK(out.is_cuda() && out.scalar_type() == at::kBFloat16 && out.dim() == 2 &&
                            out.size(1) == hidden && out.is_contiguous(),
                        "out: contiguous bf16 [T, hidden]");
-    ep::combine(engine_, y.data_ptr(), (uint64_t) epoch, (int) out.size(0), out.data_ptr(),
-                at::cuda::getCurrentCUDAStream());
+    PRIMUS_TURBO_CHECK(grad_permuted_probs.has_value() == grad_probs.has_value(),
+                       "grad_permuted_probs and grad_probs go together");
+    const float *gpp = nullptr;
+    float       *gp  = nullptr;
+    if (grad_probs.has_value()) {
+        PRIMUS_TURBO_CHECK(
+            grad_permuted_probs->is_cuda() && grad_permuted_probs->scalar_type() == at::kFloat &&
+                grad_permuted_probs->is_contiguous() && grad_permuted_probs->size(0) >= y.size(0),
+            "grad_permuted_probs: contiguous fp32, one per received row");
+        PRIMUS_TURBO_CHECK(grad_probs->is_cuda() && grad_probs->scalar_type() == at::kFloat &&
+                               grad_probs->is_contiguous() && grad_probs->dim() == 2 &&
+                               grad_probs->size(0) == out.size(0) &&
+                               grad_probs->size(1) == config_.num_topk,
+                           "grad_probs: contiguous fp32 [T, num_topk]");
+        gpp = grad_permuted_probs->data_ptr<float>();
+        gp  = grad_probs->data_ptr<float>();
+    }
+    ep::combine(engine_, y.data_ptr(), (uint64_t) epoch, (uint64_t) route_epoch, (int) out.size(0),
+                out.data_ptr(), weighted, gpp, gp, at::cuda::getCurrentCUDAStream());
 }
 
 void Dispatcher::consumed(int64_t epoch) {

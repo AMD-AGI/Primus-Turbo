@@ -370,7 +370,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                             const std::vector<int64_t> &, const std::vector<int64_t> &,
                             const std::vector<int64_t> &, int64_t>())
         .def("dispatch", &sdma_ep::Dispatcher::dispatch)
+        .def("replay", &sdma_ep::Dispatcher::replay)
         .def("wait", &sdma_ep::Dispatcher::wait)
+        .def("permuted_probs", &sdma_ep::Dispatcher::permuted_probs)
         .def("combine", &sdma_ep::Dispatcher::combine)
         .def("consumed", &sdma_ep::Dispatcher::consumed)
         .def("overflow_flag", &sdma_ep::Dispatcher::overflow_flag)
