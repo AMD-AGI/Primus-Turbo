@@ -83,6 +83,7 @@ def build_rl_flash_attn_module(
     seq_major=False,
     kv_cache_aux=0,
     q_prescale=False,
+    lse_exact=False,
 ):
     """Build a DUALWAVE_SWP flash_attn launcher for D=64/128 bf16/f16 on gfx950.
 
@@ -133,6 +134,7 @@ def build_rl_flash_attn_module(
         seq_major=seq_major,
         kv_cache_aux=kv_cache_aux,
         q_prescale=q_prescale,
+        lse_exact=lse_exact,
     )
     # The wrapper converts every call except plain causal training into visibility intervals before
     # launching the kernel, so every packed decode and every paged prefill has has_vis set.
@@ -140,6 +142,9 @@ def build_rl_flash_attn_module(
         "split / merge modes need segments, visibility intervals, and packed rows or one query head "
         "per workgroup"
     )
+    assert not lse_exact or (
+        emit_lse and split_mode == 0 and traits.ROWS_PER_WAVE == 16 and traits.DUALWAVE_SWP_MFMA_ROWSUM
+    ), "the exact LSE sum needs an LSE, no split, 16-row waves and the MFMA row sum"
     assert not (segment_tiles and use_score_bound), "segments need the exact per-tile rescale trigger"
     assert not gqa_pack or (
         has_vis and traits.Q_HEADS_PER_WG == 1 and traits.ROWS_PER_WAVE % traits.GQA_GROUP_SIZE == 0
@@ -266,7 +271,12 @@ def build_rl_flash_attn_module(
         v_o_zero = ctx.c_zero_acc
 
         def _finish(m_row, l_row, v_o):
-            """Normalize O and store it with its LSE (l_row is the scalar row sum)."""
+            """Normalize O and store it with its LSE (l_row is the scalar row sum; with LSE_EXACT the
+            row-sum vector: element 0 normalizes O, the fp32 sum in element 1 gives the LSE)."""
+            l_exact = None
+            if const_expr(traits.LSE_EXACT):
+                l_exact = ctx.finish_exact_sum(l_row)
+                l_row = ctx.finish_row_sum(l_row)
             # finalize_o_scale folds the learned sink into the denominator when HAS_SINK
             # (else it is the plain 1/l path) and returns the (max, denom) to record as LSE.
             o_scale, m_lse, l_lse = ctx.finalize_o_scale(m_row, l_row)
@@ -274,6 +284,8 @@ def build_rl_flash_attn_module(
             _s_barrier()
             # Store LSE before O so sink+LSE temps are not live across the O-store register peak.
             if const_expr(traits.EMIT_LSE):
+                if const_expr(traits.LSE_EXACT):
+                    _, m_lse, l_lse = ctx.finalize_o_scale(m_row, l_exact)
                 ctx.store_lse(m_lse, l_lse, ctx.q_row)
             ctx.store_final_o(v_o, ctx.q_row)
 
@@ -999,9 +1011,9 @@ def build_rl_flash_attn_module(
                 ctx.store_last_split_segment(split_t_end - fx.Index(1), m_row, l_row, v_o)
             else:
                 if const_expr(traits.SEGMENT_TILES > 0):
-                    merged = ctx.merge_segment(outer, m_row, ctx.finish_row_sum(l_row), v_o)
+                    merged = ctx.merge_segment(outer, m_row, ctx.segment_row_sum(l_row), v_o)
                     m_row, l_row, v_o = merged[0], merged[1], list(merged[2:])
-                else:
+                elif const_expr(not traits.LSE_EXACT):
                     l_row = ctx.finish_row_sum(l_row)
                 _finish(m_row, l_row, v_o)
 

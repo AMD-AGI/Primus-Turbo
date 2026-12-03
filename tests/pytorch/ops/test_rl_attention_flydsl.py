@@ -388,6 +388,37 @@ def test_bf16_score_scale(heads, window):
             assert _bits_equal(out[: t1 - t0], training[t0:t1]), f"tokens [{t0}, {t1}) {mode} other={with_other}"
 
 
+@pytest.mark.parametrize("heads", HEADS[:2])
+@pytest.mark.parametrize("masked", [False, True])
+def test_exact_lse(heads, masked):
+    """LSE=exact: the same output bits as LSE=fast, an LSE within fp32 rounding of the reference's
+    (fast: off by the bf16 rounding of the probabilities), over sequences longer than a segment."""
+    hq, hkv, d = heads
+    lens = [3100, 333, 1]
+    q, k, v, cu = _varlen(lens, hq, hkv, d, BF16, seed=30)
+    sinks = _sinks(hq, 30)
+    lo, hi, mask = _mixed_mask(lens, seed=30)
+    if not masked:
+        pos = torch.cat([torch.arange(n) for n in lens]).to(DEVICE)
+        lo = torch.repeat_interleave(cu[:-1], cu[1:] - cu[:-1])
+        hi, mask = lo + pos, None
+    runs = {
+        name: _train(q, k, v, cu, max(lens), block_mask=mask, sinks=sinks, return_lse=True,
+                     kernel_options={**FLY, "LSE": name})
+        for name in ("fast", "exact")
+    }  # fmt: skip
+    assert _bits_equal(runs["fast"][0], runs["exact"][0]), "LSE=exact changed the output"
+    qr, kr, vr = (t.double() for t in (q, k, v))
+    scores = torch.einsum("thd,shd->hts", qr, kr.repeat_interleave(hq // hkv, dim=1)) * d**-0.5
+    keys = torch.arange(q.shape[0], device=DEVICE)
+    seen = (keys[None, :] >= lo[:, None]) & (keys[None, :] <= hi[:, None])
+    scores = scores.masked_fill(~seen[None], float("-inf"))
+    want = torch.logaddexp(torch.logsumexp(scores, dim=-1), sinks.double()[:, None]).T
+    errors = {name: (lse.double() - want).abs().max().item() for name, (_, lse) in runs.items()}
+    assert errors["exact"] < 2e-5, errors
+    assert errors["fast"] > 4 * errors["exact"], errors
+
+
 def test_bf16_score_scale_is_flydsl_only():
     q, k, v, cu = _varlen([64], 8, 2, 128, BF16, seed=29)
     with pytest.raises(ValueError, match="SCORE_SCALE"):

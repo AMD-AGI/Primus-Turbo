@@ -84,7 +84,7 @@ def num_split_programs(base_programs: int, num_segments: int, device, forced: in
 def _module(
     num_q_heads, num_kv_heads, head_size, cross, vis, page_size, pack, sink, emit_lse, block_m, waves_per_eu,
     segment_tiles, split_mode, wave_rows=32, seq_major=False, kv_cache_aux=0, gqa_merge=None,
-    q_prescale=False,
+    q_prescale=False, lse_exact=False,
 ):  # fmt: skip
     from primus_turbo.flydsl.attention.rl_attention_fwd import build_rl_flash_attn_module
 
@@ -112,6 +112,7 @@ def _module(
         kv_cache_aux=kv_cache_aux,
         gqa_merge=gqa_merge,
         q_prescale=q_prescale,
+        lse_exact=lse_exact,
     )
 
 
@@ -221,6 +222,7 @@ def rl_attention_fwd_flydsl(
     wave_rows: int = 0,
     out: Optional[torch.Tensor] = None,
     score_scale: str = "fp32",
+    lse: str = "fast",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Same contract as rl_attention_fwd_triton. Schedule options (none changes the bits):
     ``block_m`` (64 / 128), ``waves_per_eu`` (1 / 2), ``mode`` ("fused" never splits the keys across
@@ -228,6 +230,7 @@ def rl_attention_fwd_flydsl(
     (split programs per (sequence, query block, KV head); 0 = ``num_split_programs``) and ``pack``
     ("on" / "off" forces (token, head) rows); 0 / "auto"
     keeps the measured defaults. ``num_warps`` and ``num_stages`` belong to the Triton kernel."""
+    lse_mode = lse  # the name lse is the LSE output below
     paged = block_table is not None
     num_tokens, num_q_heads, head_size = q.shape
     num_kv_heads = k.shape[-2]
@@ -276,7 +279,11 @@ def rl_attention_fwd_flydsl(
         block_m, wpe = block_m or (128 if head_size == 128 else 64), waves_per_eu or 2
     num_q_blocks = (int(max_seqlen_q) * (group if pack else 1) + block_m - 1) // block_m
     window_fits = 0 <= window_left and window_left + int(max_seqlen_q) <= segment
-    if mode == "fused" or builtin or not segment_tiles or (mode == "auto" and window_fits):
+    # The exact LSE sum is built into launches that emit an LSE (training), never split.
+    lse_exact = lse_mode == "exact" and bool(return_lse)
+    if lse_exact and rows != 16:
+        raise ValueError("LSE=exact needs WAVE_ROWS=16 on the FlyDSL RL forward")
+    if mode == "fused" or builtin or not segment_tiles or lse_exact or (mode == "auto" and window_fits):
         split = False
     elif mode == "split":
         split = True
@@ -300,6 +307,7 @@ def rl_attention_fwd_flydsl(
             sinks is not None, bool(return_lse), block_m, wpe, segment_tiles, split_mode, rows,
             SEQ_MAJOR and pack and split_mode != 2, KV_CACHE_AUX if pack else 0,
             gqa_merge=False if split_mode and not pack else None, q_prescale=score_scale == "bf16",
+            lse_exact=lse_exact and split_mode == 0,
         )  # fmt: skip
 
     kw = {}

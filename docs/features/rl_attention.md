@@ -113,6 +113,7 @@ of the kernel options it reads only `DSINK`:
 
 | Key | Bits change | Meaning |
 |---|---|---|
+| `LSE` | no | FLYDSL training forward: `fast` (default) takes the LSE from the row sum of the bf16-rounded probabilities (up to ~1.5e-3 off); `exact` also keeps an fp32 row sum for it (~6e-6), +2-4% forward time, same output bits. Needed for dsink within 1e-4 on FLYDSL (with `DSINK=exact`). TRITON's LSE is always exact |
 | `DSINK` | no | backward with sinks on the FlyDSL backward (below): `fast` (default) takes dsink from the bf16 output (~1e-3 relative error vs fp32), `exact` recomputes each row's dO . O in fp32 (~1e-6, one extra pass costing about a forward); the Triton backward is always exact |
 
 ### Backward routing
@@ -442,7 +443,7 @@ The backward never has to match inference. It must be correct and deterministic:
 
 - dq / dk / dv / dsink match the fp32 reference's autograd, for causal, windowed, masked and sink
   cases, through both backwards (masked packs and the same packs without a mask); dsink within 1e-4
-  relative L2 error with `DSINK=exact`, 1e-2 with `fast`.
+  relative L2 error with `DSINK=exact` (FLYDSL also `LSE=exact`), 1e-2 with `fast`.
 - Two runs give bitwise-identical gradients.
 - Short intervals scattered over long sequences check that the pruned walks skip only work that
   does not matter.

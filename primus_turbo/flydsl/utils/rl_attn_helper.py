@@ -506,6 +506,7 @@ class DualwaveSwpTraits:
             self.SEQ_MAJOR,
             self.KV_CACHE_AUX,
             self.Q_PRESCALE,
+            self.LSE_EXACT,
         )
 
 
@@ -536,6 +537,7 @@ def _make_dualwave_swp_traits(
     seq_major=False,
     kv_cache_aux=0,
     q_prescale=False,
+    lse_exact=False,
 ):
     """Build gfx950 DUALWAVE_SWP compile-time layout traits."""
     rows_per_wave = int(rows_per_wave)
@@ -638,6 +640,9 @@ def _make_dualwave_swp_traits(
         KV_CACHE_AUX=int(kv_cache_aux),
         # Score scaling: False = fp32 after the QK MFMA; True = stock, Q pre-scaled in bf16.
         Q_PRESCALE=bool(q_prescale),
+        # Second, fp32 row sum of the unrounded probabilities for the LSE (element 1 of the MFMA row-sum
+        # accumulator, minus its bf16 row sum in element 0).
+        LSE_EXACT=bool(lse_exact),
         VARLEN=varlen,
         CROSS_SEQLEN=cross_seqlen,
         SBHD=bool(sbhd),
@@ -1625,6 +1630,8 @@ class DualwaveKernelContext:
         Each 16-kv pack is one 16x16x32 MFMA against the ones A operand, which also folds the
         half-wave partner, so no permlane pair reduce is left; the fence keeps the packs from
         being hoisted and the scored fptrunc supplies the wait states."""
+        if const_expr(self.traits.LSE_EXACT):
+            l_row = self._add_exact_sum(l_row, v_p)
         v_p = self.cast_p(v_p)
         p_lo_packs, p_hi_packs = v_p
         _sched_barrier(0)
@@ -1644,6 +1651,22 @@ class DualwaveKernelContext:
                     self.rowsum_acc_vec_type,
                 )
         return v_p, l_row
+
+    def _add_exact_sum(self, l_row, v_p):
+        """LSE_EXACT: add this lane's fp32 probabilities of the tile (before the bf16 cast) to element 1
+        of the row-sum accumulator, in a fixed order; rescales reach it with the rest of the vector."""
+        part = _reduce_score_pair(v_p, self.c_zero_f, _fadd, None, self.traits.SCORES_HALF)
+        l_vec = Vec(l_row)
+        return Vec.from_elements(
+            [l_vec[0], _fadd(l_vec[1], part, None), l_vec[2], l_vec[3]], fx.Float32
+        ).ir_value()
+
+    def finish_exact_sum(self, l_row):
+        """LSE_EXACT: the row's fp32 sum. The ones-matrix MFMA writes the bf16 row sum into every
+        element, so element 1 holds it plus this lane's fp32 partial; rescales and merges act on both
+        elements alike, and the difference, summed over the lanes holding the row, is the fp32 sum."""
+        l_vec = Vec(l_row)
+        return self.row_reduce(_fsub(l_vec[1], l_vec[0], None), _fadd)
 
     def finish_row_sum(self, l_row):
         if const_expr(not self.traits.DUALWAVE_SWP_MFMA_ROWSUM):
@@ -1846,7 +1869,13 @@ class DualwaveKernelContext:
 
     def empty_outer(self):
         """The outer (reference, row sum, accumulator) state before any segment is merged."""
-        return [self.c_neg_floor, self.c_zero_f] + [self.c_zero_acc] * self.traits.ACC_TILES
+        row_sum = self.c_zero_v4f32 if const_expr(self.traits.LSE_EXACT) else self.c_zero_f
+        return [self.c_neg_floor, row_sum] + [self.c_zero_acc] * self.traits.ACC_TILES
+
+    def segment_row_sum(self, l_row):
+        """The row sum a finished segment merges with: the scalar, or (LSE_EXACT) the accumulator
+        vector, whose element 0 merges with the same operations as the scalar."""
+        return l_row if const_expr(self.traits.LSE_EXACT) else self.finish_row_sum(l_row)
 
     def merge_segment(self, outer, m_row, l_seg, v_o, width=None):
         """Outer state after merging one finished segment (reference m_row, scalar row sum l_seg,
@@ -1857,7 +1886,12 @@ class DualwaveKernelContext:
         m_new = _fmax(big_m, m_row, None)
         a = fx.Float32(rocdl.exp2(T.f32, _fsub(big_m, m_new, None)))
         b = fx.Float32(rocdl.exp2(T.f32, _fsub(m_row, m_new, None)))
-        l_new = _fadd(_fmul(big_l, a, None), _fmul(l_seg, b, None), None)
+        if const_expr(self.traits.LSE_EXACT and width == self.traits.ACC_W):
+            a4 = Vec.from_elements([as_mlir_value(a)], fx.Float32).broadcast_to(4)
+            b4 = Vec.from_elements([as_mlir_value(b)], fx.Float32).broadcast_to(4)
+            l_new = _fadd(_fmul(Vec(big_l), a4, None), _fmul(Vec(l_seg), b4, None), None)
+        else:
+            l_new = _fadd(_fmul(big_l, a, None), _fmul(l_seg, b, None), None)
         a_vec = Vec.from_elements([as_mlir_value(a)], fx.Float32).broadcast_to(width)
         b_vec = Vec.from_elements([as_mlir_value(b)], fx.Float32).broadcast_to(width)
         acc = [
@@ -1926,7 +1960,7 @@ class DualwaveKernelContext:
             return res[0], res[1], list(res[2 : 2 + nd]), outer
 
         def _then():
-            merged = self.merge_segment(outer, m_row, self.finish_row_sum(l_row), v_o)
+            merged = self.merge_segment(outer, m_row, self.segment_row_sum(l_row), v_o)
             return self._restart_state() + merged
 
         res = _if_wave(self.segment_start(tile_idx), [m_row, l_row] + list(v_o) + list(outer), _then)

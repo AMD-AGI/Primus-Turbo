@@ -171,6 +171,7 @@ def rl_attention_fwd_triton(
     wave_rows: int = 0,
     out: Optional[torch.Tensor] = None,
     score_scale: str = "fp32",
+    lse: str = "fast",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Forward over a paged cache (``block_table`` and ``seq_lens``) or contiguous K/V
     (``cu_seqlens_k``). With visibility, ``cu_seqlens_k`` gives each sequence's first global key

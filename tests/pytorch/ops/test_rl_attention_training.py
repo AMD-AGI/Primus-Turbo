@@ -10,10 +10,9 @@ give equal bits; and the results stay close to an fp32 reference.
 
 Accuracy bound for out / dq / dk / dv: 2.5x the largest error of the same attention written in plain
 PyTorch at bf16 (on the same bf16 inputs, against fp32), plus 2e-3 of the reference's largest
-magnitude. dsink: 1e-4 relative L2 error with DSINK=exact, 1e-2 with DSINK=fast (from the bf16
-output). FLYDSL's dsink misses 1e-4 (3e-4 to 9e-4): its forward sums the bf16-rounded probabilities
-into the row sum, so the LSE the backward rebuilds P from is off by that rounding (a known issue;
-strict xfail until fixed).
+magnitude. dsink: 1e-4 relative L2 error with DSINK=exact (and, on FLYDSL, LSE=exact: its default LSE
+comes from the row sum of the bf16-rounded probabilities and moves dsink by 3e-4 to 9e-4), 1e-2 with
+DSINK=fast (from the bf16 output).
 
 Masks "causal" / "w128" / "mixed" pass visibility intervals (the Triton RL backward); "causal-builtin"
 / "w128-builtin" are the same attention without a mask (on gfx950 Turbo's FlyDSL varlen backward).
@@ -88,7 +87,7 @@ def make_pack(heads, mask, seed, *, fused) -> Pack:
                 starts.cuda(), lo.cuda(), hi.cuda(), BUILTIN_WINDOW.get(mask))  # fmt: skip
 
 
-def run_kernel(pack: Pack, backend: str, dsink: str = "fast") -> Dict[str, torch.Tensor]:
+def run_kernel(pack: Pack, backend: str, dsink: str = "fast", lse: str = "fast") -> Dict[str, torch.Tensor]:
     q, k, v, s = (t.detach().requires_grad_() for t in (pack.q, pack.k, pack.v, pack.sinks))
     longest = max(DOC_LENS)
     if pack.window is None:
@@ -96,7 +95,7 @@ def run_kernel(pack: Pack, backend: str, dsink: str = "fast") -> Dict[str, torch
     else:
         attention = dict(window_left=pack.window)
     out = rl_flash_attn_varlen_func(q, k, v, pack.cu, pack.cu, longest, longest, pack.scale, sinks=s,
-                                    kernel_options={"BACKEND": backend, "DSINK": dsink}, **attention)  # fmt: skip
+                                    kernel_options={"BACKEND": backend, "DSINK": dsink, "LSE": lse}, **attention)  # fmt: skip
     out.backward(pack.grad_out)
     return dict(out=out.detach(), dq=q.grad, dk=k.grad, dv=v.grad, dsink=s.grad)
 
@@ -155,12 +154,10 @@ def test_close_to_fp32(backend, shape, mask):
 @pytest.mark.parametrize("mask", MASKS)
 @pytest.mark.parametrize("shape", list(SHAPES))
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_dsink_close_to_fp32(request, backend, shape, mask):
+def test_dsink_close_to_fp32(backend, shape, mask):
     _needs(backend, SHAPES[shape])
-    if backend == "FLYDSL":
-        request.applymarker(pytest.mark.xfail(strict=True, reason="FLYDSL's LSE comes from a bf16-rounded row sum"))
     pack = make_pack(SHAPES[shape], mask, 5, fused=False)
-    got, exact = run_kernel(pack, backend, "exact")["dsink"].float(), run_reference(pack, torch.float32)["dsink"]
+    got, exact = run_kernel(pack, backend, "exact", "exact")["dsink"].float(), run_reference(pack, torch.float32)["dsink"]
     relative = ((got - exact).norm() / exact.norm()).item()
     assert relative <= 1e-4, f"dsink relative L2 error {relative:.3e}"
 

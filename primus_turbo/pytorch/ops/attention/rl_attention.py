@@ -30,6 +30,9 @@ SEGMENT_SIZE    yes          KV segment length, the split-KV unit (default 1024)
 BACKEND         yes          "TRITON" or "FLYDSL" (gfx950)
 SCORE_SCALE     yes          FLYDSL: "fp32" (default) scales scores after the QK MFMA; "bf16" pre-scales
                              Q in bf16 as stock FlyDSL does (faster, less accurate on large logits)
+LSE             no (out)     FLYDSL training: "fast" (default) takes the LSE from the row sum of the
+                             bf16-rounded probabilities (up to ~1.6e-3 off); "exact" keeps a second
+                             fp32 row sum for it (dsink within 1e-4 with DSINK=exact); TRITON is exact
 MODE            no           "auto", "fused" (one pass) or "split" (split-KV + reduce)
 SPLIT_PROGRAMS  no           FLYDSL: split-KV programs per (sequence, query block, KV head)
 PACK            no           FLYDSL: "auto", "on" or "off" — (token, head) rows of one query group
@@ -106,7 +109,7 @@ _INT_OPTIONS = (
     "SPLIT_PROGRAMS",
     "WAVE_ROWS",
 )
-KERNEL_OPTIONS = _INT_OPTIONS + ("MODE", "PACK", "BACKEND", "DSINK", "SCORE_SCALE")
+KERNEL_OPTIONS = _INT_OPTIONS + ("MODE", "PACK", "BACKEND", "DSINK", "SCORE_SCALE", "LSE")
 
 
 @dataclass(frozen=True)
@@ -124,6 +127,7 @@ class _Options:
     backend: str = "TRITON"
     dsink: str = "fast"
     score_scale: str = "fp32"
+    lse: str = "fast"
 
     def fwd_args(self) -> tuple:
         """In the order of rl_attention_fwd_impl's trailing arguments, after ``return_lse``."""
@@ -140,6 +144,7 @@ class _Options:
             self.wave_rows,
             self.backend,
             self.score_scale,
+            self.lse,
         )
 
 
@@ -163,6 +168,10 @@ def _merge_options(options: dict, source: str, into: dict) -> dict:
             value = str(value).lower()
             if value not in ("auto", "on", "off"):
                 raise ValueError(f"{source} PACK must be auto, on or off, got {value!r}")
+        elif key == "LSE":
+            value = str(value).lower()
+            if value not in ("fast", "exact"):
+                raise ValueError(f"{source} LSE must be fast or exact, got {value!r}")
         elif key == "SCORE_SCALE":
             value = str(value).lower()
             if value not in ("fp32", "bf16"):
@@ -213,6 +222,7 @@ def _resolve_options(kernel_options: Optional[dict]) -> _Options:
         backend=merged.get("BACKEND", "TRITON"),
         dsink=merged.get("DSINK", "fast"),
         score_scale=merged.get("SCORE_SCALE", "fp32"),
+        lse=merged.get("LSE", "fast"),
     )
 
 
