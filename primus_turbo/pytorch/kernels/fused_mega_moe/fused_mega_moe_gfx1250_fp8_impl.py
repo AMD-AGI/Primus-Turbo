@@ -77,8 +77,9 @@ def glu_form(activation) -> tuple:
     Megatron's clamp (``GLUActivation.swiglu``). Any other spec raises -- the stages compute the model's activation
     exactly or not at all -- and so does ``None``, the bf16 kernels' default (gate clamped on both sides)."""
     a = GLUActivation() if activation is None else GLUActivation(*activation)
-    lo, hi, up = (None if v is None or math.isinf(v) else float(v) for v in a[2:])
-    if a.alpha == 1.0 and a.glu_offset == 0.0 and lo is None and hi == up:
+    lo, hi, up, gate_soft, up_soft = (None if v is None or math.isinf(v) else float(v) for v in a[2:])
+    no_soft = gate_soft is None and up_soft is None
+    if a.alpha == 1.0 and a.glu_offset == 0.0 and lo is None and hi == up and no_soft:
         if up is not None and up <= 0:
             raise ValueError(f"MXFP8 MegaMoE on gfx1250: the SwiGLU clamp limit must be positive, got {up}")
         return "silu", up

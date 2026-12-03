@@ -23,6 +23,10 @@ Two entry points share the same kernel sequence (all FlyDSL composition lives in
 The gated activation defaults to SiLU-SwiGLU; pass a :class:`GLUActivation` (e.g.
 ``GLUActivation.swigluoai()``) to the op that owns it -- ``fused_mega_moe`` or stage2.
 
+Stage2 also takes a per-expert post norm (``post_norm_weight``, gfx950 bf16): each routed row becomes
+``p * RMSNorm(round((act @ w2^T) * (1 + w)))`` with the routing weight ``p`` applied after the norm (Muse Spark's latent
+MoE), instead of inside the activation.
+
 Each forward reads the rows dispatched to this rank back once (a D2H) and sizes every per-layer
 tensor to them, so neither entry point is CUDA-graph capturable.
 
@@ -49,7 +53,7 @@ from torch.distributed import ProcessGroup
 from primus_turbo.flydsl.mega.bf16.dispatch_prologue_kernel import DispatchHandle
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
 from primus_turbo.pytorch.core.backend import BackendType
-from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 from primus_turbo.pytorch.kernels.fused_mega_moe import (
     fused_mega_moe_backward_impl,
     fused_mega_moe_forward_impl,
@@ -374,6 +378,101 @@ class FusedMegaMoEStage2Function(torch.autograd.Function):
             )
 
 
+class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
+    """Stage2 with a per-expert post norm (gfx950 bf16): activation + the fused GEMM2 + combine with the norm and
+    the routing weight applied per row in the combine's fold (owns w2 and the norm weight). Output is the MoE
+    result y."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        l1_out: torch.Tensor,
+        dispatch_weights: torch.Tensor,
+        topk_idx: torch.Tensor,
+        w2: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        group: ProcessGroup,
+        activation: Optional[GLUActivation],
+        fuse_wgrad_accum_pattern: Optional[str],
+        recompute: bool,
+        *handle,
+    ) -> torch.Tensor:
+        with torch.profiler.record_function("fused_mega_moe_stage2_post_norm_forward"):
+            assert is_gfx950(), "the post-norm Mega MoE stage2 runs on gfx950"
+            assert w2.is_cuda and w2.dim() == 3 and w2.dtype == torch.bfloat16, (
+                "w2 must be a 3D bf16 CUDA tensor"
+            )
+            assert norm_weight.shape == (w2.shape[1],), f"norm_weight must be [{w2.shape[1]}]"
+            from primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_stage2_impl import (
+                stage2_post_norm_forward_gfx950,
+            )
+
+            handle = DispatchHandle(*handle)
+            y, act, l2, rstd = stage2_post_norm_forward_gfx950(
+                l1_out,
+                w2,
+                handle,
+                topk_idx.to(torch.int64),
+                dispatch_weights,
+                norm_weight,
+                eps,
+                activation,
+            )
+            ctx.set_materialize_grads(False)
+            if any(ctx.needs_input_grad):
+                ctx.activation = activation
+                ctx.handle = handle
+                ctx.w2_main_grad = _wgrad_accum_target(w2, fuse_wgrad_accum_pattern, ctx.needs_input_grad[3])
+                # recompute: the backward rebuilds the activation and the L2 output from l1_out
+                saved = (None, None) if recompute else (act, l2)
+                ctx.save_for_backward(l1_out, *saved, rstd, dispatch_weights, norm_weight, w2)
+            return y
+
+    @staticmethod
+    @torch.no_grad()
+    def backward(ctx, grad_y: Optional[torch.Tensor]):
+        """grad l1_out + dW2 + d norm_weight; grad_gate (the norm's routing-weight gradient) rides the
+        dispatch_weights slot to stage1.backward."""
+        from primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_stage2_impl import (
+            stage2_post_norm_backward_gfx950,
+        )
+
+        with torch.profiler.record_function("fused_mega_moe_stage2_post_norm_backward"):
+            if grad_y is None:
+                return (None,) * len(ctx.needs_input_grad)
+            l1_out, act, l2, rstd, dispatch_weights, norm_weight, w2 = ctx.saved_tensors
+            grad_l1, grad_gate, dW2, d_norm_weight = stage2_post_norm_backward_gfx950(
+                grad_y,
+                l1_out,
+                act,
+                l2,
+                rstd,
+                dispatch_weights,
+                norm_weight,
+                w2,
+                ctx.handle,
+                ctx.activation,
+                need_norm_weight_grad=ctx.needs_input_grad[4],
+                dw2_out=ctx.w2_main_grad,
+            )
+            # grads for (l1_out, dispatch_weights, topk_idx, w2, norm_weight, eps, group, activation,
+            # fuse_wgrad_accum_pattern, recompute, *handle)
+            return (
+                grad_l1,
+                grad_gate,
+                None,
+                _fused_wgrad(dW2, ctx.w2_main_grad, w2),
+                d_norm_weight,
+                None,
+                None,
+                None,
+                None,
+                None,
+                *((None,) * len(ctx.handle)),
+            )
+
+
 def fused_mega_moe_stage1(
     x: torch.Tensor,
     topk_idx: torch.Tensor,
@@ -406,6 +505,9 @@ def fused_mega_moe_stage2(
     fc1_bias: Optional[torch.Tensor] = None,
     fc2_bias: Optional[torch.Tensor] = None,
     fuse_wgrad_accum_pattern: Optional[str] = None,
+    post_norm_weight: Optional[torch.Tensor] = None,
+    post_norm_eps: float = 1e-5,
+    post_norm_recompute: bool = False,
 ) -> torch.Tensor:
     """Stage2 gate-down. Consumes stage1's ``(l1_out, dispatch_weights, handle)``; returns y.
 
@@ -415,7 +517,33 @@ def fused_mega_moe_stage2(
     fc2 output scaled by the routing weight, i.e. ``y = sum_k p_k (act_k @ w2^T + fc2_bias)``.
     ``fuse_wgrad_accum_pattern="megatron"`` accumulates dW2 into ``w2.main_grad`` (see the module
     docstring).
+
+    ``post_norm_weight`` [H] (gfx950, bf16, no biases): a per-expert output norm with the routing weight applied
+    after it (a latent MoE such as Muse Spark's), ``y = sum_k round(n_k * p_k)`` with
+    ``n = round(RMSNorm(round((act @ w2^T) * (1 + post_norm_weight)), post_norm_eps))`` and ``act`` unweighted; the
+    norm weight gets its gradient. The norm runs per row in the fused GEMM + combine's fold, so it keeps the
+    combine's overlap with the GEMM. ``post_norm_recompute`` saves neither the activation nor the L2 output for
+    the backward (``[pool rows, inter + hidden]`` bf16 per layer), which recomputes them from ``l1_out``: the
+    activation bit-identically, the L2 output with the generic grouped GEMM (one more GEMM).
     """
+    if post_norm_weight is not None:
+        if fc1_bias is not None or fc2_bias is not None:
+            raise ValueError("fused_mega_moe_stage2: post_norm_weight takes no expert biases")
+        return _FusedMegaMoEStage2PostNormFunction.apply(
+            l1_out,
+            dispatch_weights,
+            topk_idx,
+            w2,
+            post_norm_weight,
+            post_norm_eps,
+            group,
+            activation,
+            fuse_wgrad_accum_pattern,
+            post_norm_recompute,
+            *handle,
+        )
+    if post_norm_recompute:
+        raise ValueError("fused_mega_moe_stage2: post_norm_recompute needs post_norm_weight")
     # topk_weights stays for API compatibility; stage2 gets the routing weights through dispatch_weights
     return FusedMegaMoEStage2Function.apply(
         l1_out,

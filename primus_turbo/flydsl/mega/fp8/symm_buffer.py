@@ -30,6 +30,7 @@ peer's. Inspired by ``deep_gemm/mega``.
 
 import flydsl.expr as fx
 import torch
+import torch.distributed as dist
 from flydsl.expr import Int32, Int64, struct
 from flydsl.expr.typing import Constexpr
 
@@ -436,10 +437,20 @@ class SymmBuffer:
         global _CURRENT_SYMM_BUFFER
         if _CURRENT_SYMM_BUFFER is self:
             _CURRENT_SYMM_BUFFER = None
+        # Collective, like the constructor. No kernel on any rank may still touch a heap, and
+        # no rank may allocate the next one while a peer still maps this one: a heap freed and
+        # re-allocated under a live peer mapping fails hipIpcGetMemHandle (invalid argument).
+        # A group already destroyed can neither be waited on nor have peers left mapping it.
+        torch.cuda.synchronize()
+        peers = self.world > 1 and self.group in dist.distributed_c10d._world.pg_map
+        if peers:
+            self.group.barrier()
         try:
             self.sm.destroy()
         except Exception:
             pass
+        if peers:
+            self.group.barrier()
 
 
 # The single live symmetric buffer, exposed globally so kernels can fetch the

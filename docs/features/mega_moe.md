@@ -21,6 +21,8 @@ ranks exchange tokens through is allocated and cached by the ops; the caller doe
 | BF16: `fused_mega_moe`, `fused_mega_moe_stage1` / `_stage2` | — | ✅ (tested at EP8) | ✅ (tested at EP1 / EP2 / EP4) |
 | MXFP8: `fused_mega_moe_fp8_stage1` / `_stage2` | — | ✅ (tested at EP8) | ✅ (tested at EP1) |
 | `fuse_wgrad_accum_pattern="megatron"` (staged ops) | — | ignored | ✅ (BF16 and MXFP8) |
+| BF16 per-expert post norm (`post_norm_weight`, latent MoE) | — | ✅ (tested at EP8) | — |
+| SiTU activation (`GLUActivation.situ()`), BF16 | — | ✅ | — |
 
 Intranode EP only: the GPUs of one host. On MI455X, a Helios rack connects its 72 GPUs in one
 scale-up domain, so expert parallelism seldom has to leave the rack; MegaMoE covers only the GPUs of
@@ -80,9 +82,13 @@ Full example: [Examples § MegaMoE](../examples.md#14-megamoe).
 
 The gated activation between the two GEMMs defaults to SiLU-SwiGLU, with both halves clamped to
 ±10. Other gated activations are passed as `activation=GLUActivation(...)`, which computes
-`g * sigmoid(alpha * g) * (u + glu_offset)` on the clamped gate / up halves; for example
-`GLUActivation.swigluoai()` (GPT-OSS). Only the ops that own the activation take it:
-`fused_mega_moe`, `fused_mega_moe_stage2` and `fused_mega_moe_fp8_stage2`.
+`soft(g, gate_soft_clamp) * sigmoid(alpha * g) * (soft(u, up_soft_clamp) + glu_offset)` on the clamped
+gate / up halves, with `soft(x, b) = b * tanh(x / b)` a smooth clamp to ±b (no soft clamp by default).
+Examples: `GLUActivation.swigluoai()` (GPT-OSS) and `GLUActivation.situ()`, Kimi K3's SiTU
+`4 tanh(g / 4) * sigmoid(g) * 25 tanh(u / 25)`: SiLU with its linear factor soft-clamped to ±4, times the up
+half soft-clamped to ±25, and no hard clamp. Only the ops that own the activation take it:
+`fused_mega_moe`, `fused_mega_moe_stage2` and `fused_mega_moe_fp8_stage2`. The soft clamps are BF16 on
+MI355X only; the MXFP8 and MI455X kernels reject them.
 
 ### Expert biases
 
@@ -90,6 +96,35 @@ The gated activation between the two GEMMs defaults to SiLU-SwiGLU, with both ha
 `fc2_bias` [E_local, H], with the semantics of Megatron's TEGroupedMLP:
 `y = sum_k p_k (act(x @ w1ᵀ + fc1_bias) @ w2ᵀ + fc2_bias)`, the fc1 bias added before the
 activation's clamp (GPT-OSS).
+
+### Per-expert post norm (latent MoE)
+
+`fused_mega_moe_stage2(..., post_norm_weight=w, post_norm_eps=eps)` (BF16, MI355X) normalizes each expert's
+output row before the routing weight is applied, as Muse Spark's latent MoE does. For token t routed to
+experts k with routing weights p_k:
+
+```
+standard MoE:   y_t = sum_k p_k * (act_k @ w2ᵀ)
+post norm:      y_t = sum_k p_k * RMSNorm((act_k @ w2ᵀ) * (1 + w))
+```
+
+`w` [H] is one norm weight shared by the experts (zero-centered: the scale is `1 + w`) and gets a gradient.
+The routing weight cannot be folded into the activation as in the standard path: RMSNorm is scale-invariant,
+so `RMSNorm(p * z) = RMSNorm(z)` would drop `p`. The activation therefore stays unweighted, and the norm and
+`p` are applied per expert row in the combine (see [design § 4](../design/mega_moe.md#4-per-expert-post-norm-in-the-combine)).
+
+```python
+l1_out, dispatch_weights, handle = fused_mega_moe_stage1(x, topk_idx, topk_weights, w1, group)
+y = fused_mega_moe_stage2(
+    l1_out, dispatch_weights, handle, topk_idx, topk_weights, w2, group,
+    post_norm_weight=norm_weight, post_norm_eps=1e-6,
+)
+```
+
+`post_norm_recompute=True` saves neither the activation nor the L2 output for the backward
+(`[rows, I + H]` bf16 per layer, the routed rows padded to 256 per expert) and recomputes them from `l1_out`: the activation bit for bit, the L2
+output with one more grouped GEMM. The post norm takes no expert biases. A norm of the summed output (after
+the top-k sum) is not this option: it is an ordinary RMSNorm after the layer.
 
 ### Gradient accumulation into `main_grad`
 
@@ -105,8 +140,9 @@ the option is accepted and has no effect.
 
 The symmetric buffer is sized from the shape of the call: EP size, number of experts, tokens per
 rank, top-k, hidden and intermediate. One buffer is kept per process. A call with another shape
-frees it and allocates a new one; BF16 reallocates on any change, MXFP8 only when it needs a larger
-one. The allocation is collective over the EP group.
+re-lays the buffer over the same allocation when it is large enough (MI355X BF16, and MXFP8) and
+otherwise frees it and allocates a larger one; BF16 on MI455X reallocates on any change. The
+allocation, and the re-layout, is collective over the EP group.
 
 The per-layer tensors are allocated at the rows each rank actually receives: each layer's forward
 reads that count back to the host once.
@@ -197,7 +233,9 @@ Source: [#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582), Primus-Turbo `
 - Not capturable by CUDA graphs: each layer's forward reads the number of rows dispatched to this
   rank back to the host once (a small device-to-host copy) and allocates its buffers at that count.
 - Every rank of the EP group passes the same number of tokens in a call: the buffer layout is derived
-  from the token count, and the buffer is allocated collectively.
+  from the token count, and the buffer is allocated collectively. BF16 on MI355X sizes it from the token
+  count rounded up to 128, so there the counts may differ between ranks as long as they round up alike,
+  and need not be multiples of 128.
 - Shapes:
   - BF16 on MI355X: hidden and intermediate are multiples of 64, at least 128, and leave a remainder
     of 0, 64 or 128 modulo 256 (the GEMM tile is 256 wide and takes a 64- or 128-column tail, so
@@ -220,7 +258,8 @@ Source: [#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582), Primus-Turbo `
 
 - Design: [MegaMoE](../design/mega_moe.md)
 - Tests (`tests/pytorch/ops/`): `test_fused_mega_moe.py`, `test_fused_mega_moe_fp8.py`,
-  `test_mega_moe_activation.py`, `test_mega_fp8_combine_autotune.py`, and the MI455X tests
+  `test_mega_moe_activation.py`, `test_mega_bf16_post_norm_ep.py` (post norm), `test_mega_fp8_combine_autotune.py`,
+  and the MI455X tests
   `test_mega_bf16_gfx1250_*.py`
 - Benchmarks: `benchmark/ops/training/bench_mega_moe.py` (MI355X),
   `benchmark/ops/training/bench_mega_moe_gfx1250.py` (MI455X)
