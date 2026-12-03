@@ -41,8 +41,10 @@ from primus_turbo.flydsl.deep_ep.common import ld_lds, st_lds
 from primus_turbo.flydsl.deep_ep.launch_cache import run_launcher
 from primus_turbo.flydsl.fused_collective_gemm.common import (
     BLOCK_THREADS,
+    NUM_XCDS,
     STATE_ASSIST,
     STATE_TILE,
+    STATE_XCD_TILE,
     SYS_NT,
     VEC_BF16,
     VEC_I32,
@@ -87,6 +89,7 @@ from primus_turbo.flydsl.utils.prims import (
     _readfirstlane_i32,
     _wave_count_le_i32,
     atomic_add,
+    cast,
     ceildiv,
     ld,
     memory_fence,
@@ -177,6 +180,47 @@ def _claim(thread_index, state_base, claim_slot, counter):
     barriers without lane 0's claim (stale claims, no tile claimed, a hang). The opaque lane index
     keeps jump threading from carrying an earlier ``thread_index == 0`` across the back edge."""
     return claim_unit(opaque_tid(thread_index), state_base, claim_slot, counter)
+
+
+@ASTRewriter.transform
+def _claim_xcd_tile(thread_index, state_base, claim_slot, **c):
+    """Next GEMM tile of the block's XCD group (block ``i`` runs on XCD ``i % NUM_XCDS``), ``num_tiles``
+    when none is left. The XCDs form ``xcd_groups`` groups (XCD ``x`` in group ``x % xcd_groups``), each
+    owning as many tile columns: a group walks the m-tiles in landing order over its columns, and once
+    its tiles are claimed its blocks take from the other groups' in turn.
+
+    The tile's loads bound it, not its MFMAs (a 128-row tile costs a third more per row than a 256-row
+    one for reloading the same weights). Claimed m-major off one counter, the tiles of a weight
+    column block spread over all the XCDs and each fetches it again; kept on few XCDs, the tiles of a
+    wave walk K together and share those lines in an L2 (32K n = 4 o_proj: Qwen3-235B 793 -> 730 us,
+    Llama3.1-8B 415 -> 386 us; an XCD taking whole m-tiles instead: +3..+14 %). Equal shares keep every
+    group at the same m-tile, so none runs ahead of the rows."""
+    n_tiles, m_tiles, num_tiles, G = c["n_tiles"], ceildiv(c["M"], c["BM"]), c["num_tiles"], c["xcd_groups"]
+    cols = n_tiles // G
+    if thread_index == fx.Int32(0):
+        block_index, _b, _c = fx.block_idx
+        group = block_index % fx.Int32(G)
+        s = fx.Int32(0)
+        unit = fx.Int32(num_tiles)
+        while s < fx.Int32(G):
+            v = (group + s) % fx.Int32(G)
+            i = cast(
+                atomic_add(state_base, fx.Int32(STATE_XCD_TILE) + v, fx.Int64(1), scope="agent"), fx.T.i32
+            )
+            tile_m = i // fx.Int32(cols)
+            found = tile_m < fx.Int32(m_tiles)
+            unit = arith.select(
+                found, tile_m * fx.Int32(n_tiles) + v * fx.Int32(cols) + i % fx.Int32(cols), unit
+            )
+            s = arith.select(found, fx.Int32(G), s + fx.Int32(1))
+        st_lds(claim_slot, 0, unit)
+    # s_barrier does not wait for LDS traffic: drain the store, then the reads
+    fx.rocdl.s_waitcnt(0)
+    fx.gpu.barrier()
+    unit = _readfirstlane_i32(ld_lds(claim_slot, 0))
+    fx.rocdl.s_waitcnt(0)
+    fx.gpu.barrier()
+    return unit
 
 
 def _o_resources(tensors, rows, **c):
@@ -581,7 +625,30 @@ def _tile_loop(
 ):
     """Claim tiles until none are left (``_run_tile``)."""
     total = fx.Int32(c["num_tiles"] + c["num_wtiles"])
-    if const_expr(c["self_first"]):
+    if const_expr(c["xcd_groups"] > 1):
+        more = fx.Int32(1)
+        while more == fx.Int32(1):
+            q = _claim_xcd_tile(opaque_tid(thread_index), state_base, claim_slot, **c)
+            if q < total:
+                _run_tile(
+                    thread_index,
+                    q,
+                    flag_base,
+                    claim_slot,
+                    recv_addr,
+                    W,
+                    Y,
+                    RES,
+                    OG,
+                    XB,
+                    DW,
+                    lds,
+                    epoch,
+                    trace_base,
+                    **c,
+                )
+            more = arith.select(q < total, fx.Int32(1), fx.Int32(0))
+    elif const_expr(c["self_first"]):
         more = fx.Int32(1)
         while more == fx.Int32(1):
             q = _claim(thread_index, state_base, claim_slot, STATE_TILE)
@@ -774,6 +841,7 @@ def _make_kernel(
     wgrad_at=0,
     trace=False,
     own_copy=False,
+    xcd_claim=False,
 ):
     assert K % num_ranks == 0 and N % VEC_BF16 == 0 and head_dim % VEC_BF16 == 0
     K_r = K // num_ranks
@@ -846,6 +914,14 @@ def _make_kernel(
         num_wtiles=num_wtiles,
         wgrad_at=wgrad_at,
         self_first=self_first,
+        # per-XCD tile claims: in step, GEMM tiles only. As many groups of XCDs as divide both the XCDs
+        # and the tile columns, with two columns or more each: a group with one reaches twice as many
+        # m-tiles ahead of the pushers in its first wave as the shared m-major order (1: that order)
+        xcd_groups=(
+            max(g for g in (1, 2, 4, 8) if NUM_XCDS % g == 0 and n_tiles % g == 0 and n_tiles >= 2 * g)
+            if xcd_claim and not stagger and not BMw
+            else 1
+        ),
         wgrad_head=num_wtiles // num_ranks if self_first else 0,
         stagger=stagger,
         progressive=progressive,
@@ -927,7 +1003,12 @@ def _make_kernel(
             epoch,
             grid,
             order="relaxed",
-            extra_counters=(STATE_ASSIST,) if self_first else (),
+            extra_counters=((STATE_ASSIST,) if self_first else ())
+            + (
+                tuple(range(STATE_XCD_TILE, STATE_XCD_TILE + consts["xcd_groups"]))
+                if consts["xcd_groups"] > 1
+                else ()
+            ),
         )
 
     return kernel, grid
@@ -974,6 +1055,7 @@ def _launch(
     wgrad_at: fx.Constexpr[int],
     trace: fx.Constexpr[bool],
     own_copy: fx.Constexpr[bool],
+    xcd_claim: fx.Constexpr[bool],
     stream: fx.Stream,
 ):
     kernel, grid = _make_kernel(
@@ -1004,6 +1086,7 @@ def _launch(
         wgrad_at,
         trace,
         own_copy,
+        xcd_claim,
     )
     kernel(
         OQ,
@@ -1049,6 +1132,7 @@ def a2a_gemm(
     wgrad_at=None,
     trace=None,
     own_copy=None,
+    xcd_claim=None,
 ):
     """``o`` this rank's heads over the full sequence (``qkv_format`` row order): one ``[n * M, K_r]``
     tensor, or ``(dq, dk, dv)`` ``[n * M, h_x, d]`` whose heads interleave in ``groups`` groups per
@@ -1065,7 +1149,8 @@ def a2a_gemm(
     (default: by shape, see below).
 
     ``own_copy`` (default: by shape, see below; launches without ``wgrad``): this rank's own rows are
-    copied by the tile blocks before their first tile, not by the pushers."""
+    copied by the tile blocks before their first tile, not by the pushers. ``xcd_claim`` (default: on;
+    launches without ``wgrad``): groups of XCDs claim the tiles of their own columns (``_claim_xcd_tile``)."""
     num_ranks = workspace.num_ranks
     if isinstance(o, torch.Tensor):
         head_dim = head_dim or o.shape[-1]
@@ -1149,6 +1234,8 @@ def a2a_gemm(
         # the CUs are the scarce side and the own rows are best pushed just before their tiles read
         # them (DeepSeek-V3 +1.5 %, GLM-4.7 +0.9 %).
         own_copy = wgrad is None and not gemm_bound and not many_tiles
+    if xcd_claim is None:
+        xcd_claim = wgrad is None
     if BM is None:
         # 256-row tiles while every tile has a CU (the staggered K walk), the GEMM dominates, the tiles
         # make enough waves or over two waves of wgrad tiles follow them; otherwise 128 rows halve the
@@ -1204,5 +1291,6 @@ def a2a_gemm(
         wgrad_at if wgrad is not None else 0,
         trace is not None,
         own_copy,
+        xcd_claim,
         torch.cuda.current_stream(),
     )
