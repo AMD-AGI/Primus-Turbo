@@ -68,13 +68,15 @@ __device__ __forceinline__ void store_sys(uint64_t *p, uint64_t v) {
     __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 // Back off in spin loops: a waiting kernel otherwise takes issue slots from the GEMM on its CUs.
-__device__ __forceinline__ void spin_pause() { __builtin_amdgcn_s_sleep(8); }
+__device__ __forceinline__ void spin_pause() {
+    __builtin_amdgcn_s_sleep(8);
+}
 
 // Exclusive prefix of v[0, n) into out[0, n], out[n] = total; n <= kMaxExperts, kThreads threads.
 __device__ void block_exclusive_scan(const uint32_t *v, uint32_t *out, int n) {
     __shared__ uint32_t warp_sum[kThreads / kittens::WARP_THREADS];
-    const int lo = threadIdx.x * kPerThread;
-    uint32_t  local[kPerThread], sum = 0;
+    const int           lo = threadIdx.x * kPerThread;
+    uint32_t            local[kPerThread], sum = 0;
 #pragma unroll
     for (int j = 0; j < kPerThread; j++) {
         local[j] = lo + j < n ? v[lo + j] : 0;
@@ -179,8 +181,8 @@ __device__ void post(const Args &a, const int i) {
     __syncthreads();
     block_exclusive_scan(tot, base, a.E);
     if (threadIdx.x < a.NR) {
-        const int g      = threadIdx.x;
-        over[g]          = base[(g + 1) * a.El] - base[g * a.El] > (uint64_t) a.cap;
+        const int g = threadIdx.x;
+        over[g]     = base[(g + 1) * a.El] - base[g * a.El] > (uint64_t) a.cap;
         if (over[g])
             *a.overflow = 1;
     }
@@ -193,7 +195,7 @@ __device__ void post(const Args &a, const int i) {
         const uint32_t c = over[g] ? 0 : (uint32_t) load_sys(mat + (size_t) a.me * a.E + e);
         lo[e]            = (uint32_t) ((uint64_t) c * i / a.Q);
         n[e]             = (uint32_t) ((uint64_t) c * (i + 1) / a.Q) - lo[e];
-        dst[e] = a.recv_peer[g] +
+        dst[e]           = a.recv_peer[g] +
                  ((uint64_t) p * a.cap + base[e] - base[g * a.El] + below + lo[e]) * a.row;
     }
     __syncthreads();
@@ -201,7 +203,8 @@ __device__ void post(const Args &a, const int i) {
     const uint32_t     rows = pre[a.E];
     const DeviceQueue &q    = a.dq[i];
     if (threadIdx.x == 0) {
-        const uint64_t bytes = (uint64_t) rows * kCopyDwords * 4 + (uint64_t) a.NR * kAtomicDwords * 4;
+        const uint64_t bytes =
+            (uint64_t) rows * kCopyDwords * 4 + (uint64_t) a.NR * kAtomicDwords * 4;
         const uint64_t w = q.w, at = w % q.ring_bytes;
         const uint64_t pad = at + bytes > q.ring_bytes ? q.ring_bytes - at : 0;
         while (w + pad + bytes - load_sys(q.rptr) > q.ring_bytes)
@@ -258,8 +261,7 @@ __global__ void __launch_bounds__(kThreads)
             spin_pause();
     const uint64_t *mat = a.mat + (size_t) p * a.NR * a.E;
     for (int j = threadIdx.x; j < a.NR * a.El; j += kThreads)
-        while ((load_sys(mat + (size_t) (j / a.El) * a.E + a.me * a.El + j % a.El) >> 32) <
-               a.epoch)
+        while ((load_sys(mat + (size_t) (j / a.El) * a.E + a.me * a.El + j % a.El) >> 32) < a.epoch)
             spin_pause();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     __syncthreads();
@@ -300,12 +302,15 @@ public:
         PRIMUS_TURBO_CHECK(c.row_bytes > 0 && c.row_bytes <= (1 << 30), "row_bytes ", c.row_bytes);
         int device;
         PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device));
-        PRIMUS_TURBO_CHECK_HSAKMT(hsaKmtOpenKFD());
+        // Opened once per process and never closed: queue creation fails after a close and reopen.
+        static const HSAKMT_STATUS kfd = hsaKmtOpenKFD();
+        PRIMUS_TURBO_CHECK_HSAKMT(kfd);
         const uint32_t node = kfd_node_of(device);
         // Room for one epoch of one queue: its share of every expert plus the arrival atomics.
-        const uint64_t rows_per_queue = (uint64_t) c.max_tokens * c.num_topk / c.num_queues + c.num_experts;
-        const uint64_t ring_bytes =
-            std::max<uint64_t>(4ull << 20, 1ull << (64 - __builtin_clzll(rows_per_queue * kCopyDwords * 8)));
+        const uint64_t rows_per_queue =
+            (uint64_t) c.max_tokens * c.num_topk / c.num_queues + c.num_experts;
+        const uint64_t ring_bytes = std::max<uint64_t>(
+            4ull << 20, 1ull << (64 - __builtin_clzll(rows_per_queue * kCopyDwords * 8)));
         std::vector<DeviceQueue> dq;
         for (int i = 0; i < c.num_queues; i++) {
             queues.emplace_back(new SdmaQueue(node, i % 16, ring_bytes));
@@ -342,7 +347,6 @@ public:
         (void) hipFree(a.idx);
         (void) hipFree(a.cnt);
         (void) hipFree(a.overflow);
-        hsaKmtCloseKFD();
     }
 
     Config                                  cfg;
@@ -358,18 +362,20 @@ Engine *create(const Config &config, const uint64_t *recv_ptrs, const uint64_t *
     return new Engine(config, recv_ptrs, ctrl_ptrs);
 }
 
-void destroy(Engine *engine) { delete engine; }
+void destroy(Engine *engine) {
+    delete engine;
+}
 
 void dispatch(Engine *engine, const int64_t *topk_idx, const void *x, int num_tokens,
               uint64_t epoch, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(num_tokens >= 0 && num_tokens <= engine->cfg.max_tokens, "num_tokens ",
                        num_tokens, " > max_tokens ", engine->cfg.max_tokens);
     PRIMUS_TURBO_CHECK(epoch >= 1, "epochs start at 1");
-    Args a  = engine->a;
-    a.topk  = topk_idx;
-    a.src   = (uint64_t) x;
-    a.T     = num_tokens;
-    a.epoch = epoch;
+    Args a       = engine->a;
+    a.topk       = topk_idx;
+    a.src        = (uint64_t) x;
+    a.T          = num_tokens;
+    a.epoch      = epoch;
     const int nb = std::max(1, (num_tokens + kThreads - 1) / kThreads);
     dispatch_kernel<<<std::max(nb, a.Q), kThreads, 0, stream>>>(a, nb);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
@@ -377,8 +383,8 @@ void dispatch(Engine *engine, const int64_t *topk_idx, const void *x, int num_to
 
 void wait(Engine *engine, uint64_t epoch, int64_t *group_lens, int64_t *group_offs,
           hipStream_t stream) {
-    Args a  = engine->a;
-    a.epoch = epoch;
+    Args a                     = engine->a;
+    a.epoch                    = epoch;
     const uint64_t same_parity = (epoch + (epoch & 1)) >> 1;
     wait_kernel<<<1, kThreads, 0, stream>>>(a, same_parity * a.NR * a.Q, group_lens, group_offs);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
@@ -389,6 +395,8 @@ void consumed(Engine *engine, uint64_t epoch, hipStream_t stream) {
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
-int *overflow_flag(Engine *engine) { return engine->a.overflow; }
+int *overflow_flag(Engine *engine) {
+    return engine->a.overflow;
+}
 
 } // namespace primus_turbo::sdma_ep

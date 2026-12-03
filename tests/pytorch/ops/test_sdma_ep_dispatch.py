@@ -81,20 +81,21 @@ class SdmaEpDispatchTestCase(MultiProcessTestCase):
         self._init()
         dev = torch.device("cuda", self.rank)
         max_tokens, epochs = 1024, 6
-        d = SdmaEpDispatcher(
-            dist.group.WORLD, num_experts, num_topk, hidden, max_tokens, num_queues=8
-        )
+        d = SdmaEpDispatcher(dist.group.WORLD, num_experts, num_topk, hidden, max_tokens, num_queues=8)
         num_local = num_experts // self.world_size
 
         def inputs(e):
-            n = [int(torch.randint(0, max_tokens + 1, (1,), generator=torch.Generator().manual_seed(e * 7 + r)))
-                 for r in range(self.world_size)]
+            n = [
+                int(
+                    torch.randint(0, max_tokens + 1, (1,), generator=torch.Generator().manual_seed(e * 7 + r))
+                )
+                for r in range(self.world_size)
+            ]
             n[e % self.world_size] = max_tokens
             if e == 3:
                 n[0] = 0
             return [_tokens(r, e, n[r], hidden, num_experts, num_topk, dev) for r in range(self.world_size)]
 
-        pending = {}
         all_in = {1: inputs(1)}
         x, topk = all_in[1][self.rank]
         d.dispatch(x, topk)
@@ -116,7 +117,7 @@ class SdmaEpDispatchTestCase(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @skip_if_lt_x_gpu(2)
-    def test_overflow_flag(self):
+    def test_overflow_then_recreate(self):
         if not sdma_ep_available():
             self.skipTest("SDMA EP dispatch not built (gfx1250 only)")
         self._init()
@@ -127,6 +128,15 @@ class SdmaEpDispatchTestCase(MultiProcessTestCase):
         d.wait()
         torch.cuda.synchronize()
         self.assertTrue(d.overflowed())
+        d.consumed(1)
+        d.destroy()
+        # A second dispatcher in the same process gets fresh queues and a fresh epoch count.
+        d = SdmaEpDispatcher(dist.group.WORLD, 16, 4, 256, 512, num_queues=4)
+        d.dispatch(x, topk)
+        recv = d.wait()
+        torch.cuda.synchronize()
+        self.assertEqual(int(recv.group_offs[-1]), int(recv.group_lens.sum()))
+        self.assertFalse(d.overflowed())
         d.consumed(1)
         d.destroy()
         dist.destroy_process_group()

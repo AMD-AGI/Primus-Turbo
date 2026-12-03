@@ -108,7 +108,7 @@ inline uint32_t kfd_node_of(int device) {
     PRIMUS_TURBO_CHECK_HIP(hipDeviceGetPCIBusId(bus, sizeof bus, device));
     unsigned dom, b, d, f;
     PRIMUS_TURBO_CHECK(sscanf(bus, "%x:%x:%x.%x", &dom, &b, &d, &f) == 4, "bad PCI id ", bus);
-    const uint32_t       loc = (b << 8) | (d << 3) | f;
+    const uint32_t      loc = (b << 8) | (d << 3) | f;
     HsaSystemProperties sp;
     PRIMUS_TURBO_CHECK_HSAKMT(hsaKmtAcquireSystemProperties(&sp));
     for (uint32_t n = 0; n < sp.NumNodes; n++) {

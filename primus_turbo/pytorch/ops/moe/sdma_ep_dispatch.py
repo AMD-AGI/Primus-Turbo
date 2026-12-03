@@ -117,7 +117,9 @@ class SdmaEpDispatcher:
         self._recv = [recv[0], recv[1]]
         dev = torch.cuda.current_device()
         self._lens = [torch.zeros(self.num_local_experts, dtype=torch.int64, device=dev) for _ in range(2)]
-        self._offs = [torch.zeros(self.num_local_experts + 1, dtype=torch.int64, device=dev) for _ in range(2)]
+        self._offs = [
+            torch.zeros(self.num_local_experts + 1, dtype=torch.int64, device=dev) for _ in range(2)
+        ]
         self._dispatched = 0
         self._waited = 0
         self._consumed = 0
@@ -162,7 +164,7 @@ class SdmaEpDispatcher:
             self.group.barrier()
             self._impl.destroy()
             self._impl = None
-            self._symm.destroy()
+            self._symm.destroy(barrier=True)
 
     def __del__(self):
         if getattr(self, "_impl", None) is not None:

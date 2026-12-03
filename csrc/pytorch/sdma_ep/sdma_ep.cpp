@@ -17,8 +17,8 @@ namespace primus_turbo::pytorch::sdma_ep {
 namespace ep = primus_turbo::sdma_ep;
 
 Dispatcher::Dispatcher(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
-                       int64_t max_tokens, int64_t num_queues, int64_t row_bytes,
-                       int64_t recv_rows, const std::vector<int64_t> &recv_ptrs,
+                       int64_t max_tokens, int64_t num_queues, int64_t row_bytes, int64_t recv_rows,
+                       const std::vector<int64_t> &recv_ptrs,
                        const std::vector<int64_t> &ctrl_ptrs) {
     PRIMUS_TURBO_CHECK((int64_t) recv_ptrs.size() == num_ranks &&
                            (int64_t) ctrl_ptrs.size() == num_ranks,
@@ -31,7 +31,9 @@ Dispatcher::Dispatcher(int64_t rank, int64_t num_ranks, int64_t num_experts, int
     engine_ = ep::create(config_, recv.data(), ctrl.data());
 }
 
-Dispatcher::~Dispatcher() { destroy(); }
+Dispatcher::~Dispatcher() {
+    destroy();
+}
 
 void Dispatcher::destroy() {
     if (engine_ != nullptr) {
