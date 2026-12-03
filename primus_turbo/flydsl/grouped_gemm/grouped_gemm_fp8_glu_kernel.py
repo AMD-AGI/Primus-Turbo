@@ -61,10 +61,15 @@ def _glu_probe_m(G: int) -> int:
 # an arm that stays 2x slow.
 # The 0.985 margin sits past the noise.
 _GLU_RACE = Race.interleaved(1, 20, warmup=40, visit=(0, 3), margin=0.985, check="match")
-# The fused entries launch raw, under the schedule hints their race traced them with.
-_HINTED_RAW = Compile(raw=True, hints=_GG_SCHED_HINTS)
-_GROUPED_GEMM_FP8_TENSORWISE_EPI_GLU = Op("grouped_gemm_fp8_tensorwise_epi_glu", compile=_HINTED_RAW)
-_GROUPED_GEMM_FP8_TENSORWISE_EPI_DGLU = Op("grouped_gemm_fp8_tensorwise_epi_dglu", compile=_HINTED_RAW)
+# The fused entries compile once (``flyc.compile``) under the schedule hints their race traced
+# them with, like the plain grouped GEMM, and every later run takes the CompiledFunction. Do not
+# launch them raw: since FlyDSL 0.5 a raw ``@flyc.jit`` call traces and lowers the launcher on
+# every call before its cache lookup, ~0.5-1.7 s of host time per call at gpt-oss-20B shapes,
+# which left MI355X FP8 MoE training ~15x slow with the GPU ~95% idle. ``m_total`` is a runtime
+# Int32, so one compiled entry serves every token count.
+_HINTED_COMPILE = Compile(hints=_GG_SCHED_HINTS)
+_GROUPED_GEMM_FP8_TENSORWISE_EPI_GLU = Op("grouped_gemm_fp8_tensorwise_epi_glu", compile=_HINTED_COMPILE)
+_GROUPED_GEMM_FP8_TENSORWISE_EPI_DGLU = Op("grouped_gemm_fp8_tensorwise_epi_dglu", compile=_HINTED_COMPILE)
 
 
 def _glu_entry(cfg, key, tuned=True):
