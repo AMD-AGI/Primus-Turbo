@@ -684,6 +684,7 @@ class DualwaveKernelContext:
         head_dim_runtime=None,
         block_table_stride=None,
         stride_o_n=None,
+        stride_kv_page=None,
         SINK=None,
         ScoreBound=None,
         VisLo=None,
@@ -725,6 +726,8 @@ class DualwaveKernelContext:
         self.stride_kv_n = stride_kv_n
         # O's token stride; Q's when not given (both contiguous).
         self.stride_o_n = stride_q_n if stride_o_n is None else stride_o_n
+        # Elements between consecutive pages of a paged cache; page_size rows when not given.
+        self.stride_kv_page = stride_kv_page
         self.head_dim_runtime = head_dim_runtime
         self.block_table_stride = block_table_stride
 
@@ -775,6 +778,11 @@ class DualwaveKernelContext:
         self.stride_q_n_v = fx.Index(stride_q_n)
         self.stride_kv_n_v = fx.Index(stride_kv_n)
         self.stride_o_n_v = fx.Index(self.stride_o_n)
+        self.stride_kv_page_v = (
+            self.stride_kv_n_v * fx.Index(traits.PAGE_SIZE)
+            if self.stride_kv_page is None
+            else fx.Index(self.stride_kv_page)
+        )
 
         lds = fx.SharedAllocator().allocate(shared_storage).peek()
         self.lds = lds
@@ -2135,9 +2143,11 @@ class DualwaveKernelContext:
 
         return _seq_pad_mask_if_needed(v_s, tile_idx)
 
-    def _paged_tile_div(self, tensor, tile_start):
-        """View of one KV tile of a paged cache: based at its page row, sized to the tile's keys
-        that lie below the sequence length."""
+    def _paged_tile_start(self, tile_start):
+        """Byte offset of one KV tile in a paged cache and its key count below the sequence length
+        (0 to BLOCK_N): the tile's page from the block table, then its row in the page. Pages are
+        stride_kv_page elements apart (page_size rows for a packed cache; more when K and V pages
+        alternate in one buffer)."""
         traits = self.traits
         page = traits.PAGE_SIZE
         keys = fx.Int32(self.seqlen_kv_v) - fx.Int32(tile_start)
@@ -2149,34 +2159,29 @@ class DualwaveKernelContext:
                 self.bt_rsrc, as_mlir_value(entry), vec_width=1, dtype=fx.Int32, is_scalar=True
             )
         )
-        row = fx.Int64(blk) * fx.Int64(page) + fx.Int64(fx.Int32(tile_start % fx.Index(page)))
         row_bytes = self.stride_kv_n_v * fx.Index(traits.BF16_BYTES)
+        offset = fx.Int64(blk) * fx.Int64(self.stride_kv_page_v * fx.Index(traits.BF16_BYTES)) + fx.Int64(
+            fx.Int32(tile_start % fx.Index(page))
+        ) * fx.Int64(row_bytes)
         keys = fx.Int32(ArithValue(keys < fx.Int32(0)).select(fx.Int32(0), keys))
         keys = fx.Int32(ArithValue(keys > fx.Int32(traits.BLOCK_N)).select(fx.Int32(traits.BLOCK_N), keys))
+        return offset, keys, row_bytes
+
+    def _paged_tile_div(self, tensor, tile_start):
+        """View of one KV tile of a paged cache: based at its page row, sized to the tile's keys
+        that lie below the sequence length."""
+        offset, keys, row_bytes = self._paged_tile_start(tile_start)
         base_iter = fx.get_iter(tensor)
         base_i64 = fx.Int64(fx.ptrtoint(base_iter))
-        shifted = fx.inttoptr(base_iter.type, base_i64 + row * fx.Int64(row_bytes))
+        shifted = fx.inttoptr(base_iter.type, base_i64 + offset)
         buf_ptr = fx.rocdl.make_buffer_ptr(shifted, num_records_bytes=fx.Int64(fx.Index(keys) * row_bytes))
-        layout = fx.make_layout(fx.Int32(fx.Index(traits.BLOCK_N) * self.stride_kv_n_v), fx.Int32(1))
+        layout = fx.make_layout(fx.Int32(fx.Index(self.traits.BLOCK_N) * self.stride_kv_n_v), fx.Int32(1))
         return fx.logical_divide(fx.make_view(buf_ptr, layout), fx.make_layout(1, 1))
 
     def _paged_tile_rsrc(self, tensor, tile_start):
         """_paged_tile_div as a raw buffer descriptor."""
-        traits = self.traits
-        page = traits.PAGE_SIZE
-        keys = fx.Int32(self.seqlen_kv_v) - fx.Int32(tile_start)
-        page_idx = fx.Index(ArithValue(keys > fx.Int32(0)).select(tile_start // fx.Index(page), fx.Index(0)))
-        entry = fx.Int32(self.batch_idx * fx.Index(self.block_table_stride) + page_idx)
-        blk = fx.Int32(
-            buffer_ops.buffer_load(
-                self.bt_rsrc, as_mlir_value(entry), vec_width=1, dtype=fx.Int32, is_scalar=True
-            )
-        )
-        row = fx.Int64(blk) * fx.Int64(page) + fx.Int64(fx.Int32(tile_start % fx.Index(page)))
-        row_bytes = self.stride_kv_n_v * fx.Index(traits.BF16_BYTES)
-        keys = fx.Int32(ArithValue(keys < fx.Int32(0)).select(fx.Int32(0), keys))
-        keys = fx.Int32(ArithValue(keys > fx.Int32(traits.BLOCK_N)).select(fx.Int32(traits.BLOCK_N), keys))
-        base = fx.Int64(fx.ptrtoint(fx.get_iter(tensor))) + row * fx.Int64(row_bytes)
+        offset, keys, row_bytes = self._paged_tile_start(tile_start)
+        base = fx.Int64(fx.ptrtoint(fx.get_iter(tensor))) + offset
         return buffer_ops.create_buffer_resource_from_addr(
             as_mlir_value(base), num_records_bytes=as_mlir_value(fx.Int32(fx.Index(keys) * row_bytes))
         )

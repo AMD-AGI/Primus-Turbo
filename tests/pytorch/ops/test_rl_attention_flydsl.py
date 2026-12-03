@@ -24,6 +24,7 @@ from tests.pytorch.ops.test_rl_attention import (
     _bits_equal,
     _cu,
     _graph_decode_check,
+    _interleave_pages,
     _mixed_mask,
     _paged,
     _sinks,
@@ -161,6 +162,29 @@ def test_strided_kv_layouts():
     k_t = k.transpose(1, 2).contiguous().transpose(1, 2)  # [T, Hkv, D] with head stride 1
     assert _row_stride(k_t, d) is None
     assert _bits_equal(_train(q, k_t, v, cu, 1024), want)
+
+
+@pytest.mark.parametrize("heads", HEADS[:2])
+@pytest.mark.parametrize("split", [False, True])
+def test_page_interleaved_kv_cache(heads, split):
+    """K and V pages alternating in one buffer ([pages, 2, page, Hkv, D], a page stride of two
+    pages) are read in place, prefill and split decode, with the contiguous bits."""
+    from primus_turbo.pytorch.kernels.attention.rl_attention_flydsl_impl import _kv_with_stride
+
+    hq, hkv, d = heads
+    lens = [1, 1, 1] if split else LENS
+    kv_lens = [3000, 1500, 1025] if split else LENS
+    q = _varlen(lens, hq, hkv, d, BF16, seed=26)[0]
+    _, k, v, cu_k = _varlen(kv_lens, hq, hkv, d, BF16, seed=27)
+    k_cache, v_cache, block_table, seq_lens = _paged(k, v, cu_k, 64)
+    k_view, v_view = _interleave_pages(k_cache, v_cache)
+    k_in, v_in, row, page = _kv_with_stride(k_view, v_view, d)
+    assert k_in is k_view and v_in is v_view and row == hkv * d and page == 2 * 64 * hkv * d
+    args = (q, k_cache, v_cache, _cu(lens), seq_lens, block_table, max(lens), max(kv_lens))
+    opts = {**FLY, "MODE": "split"} if split else FLY
+    want = rl_paged_attention_func(*args, kernel_options=opts)
+    got = rl_paged_attention_func(q, k_view, v_view, *args[3:], kernel_options=opts)
+    assert _bits_equal(got, want)
 
 
 @pytest.mark.parametrize("mode", ["auto", "split"])

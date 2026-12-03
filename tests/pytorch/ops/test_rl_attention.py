@@ -199,6 +199,29 @@ def test_paged_split_fused_contiguous_bitwise(dtype, heads, window, block_size, 
         assert _bits_equal(paged, contiguous), f"paged {mode} (block_size={block_size})"
 
 
+def _interleave_pages(k_cache, v_cache):
+    """K and V pages alternating in one buffer, [pages, 2, page, Hkv, D]: a page stride of two pages."""
+    kv = torch.stack([k_cache, v_cache], dim=1)
+    return kv[:, 0], kv[:, 1]
+
+
+@pytest.mark.parametrize("heads", MODEL_HEADS, ids=MODEL_IDS)
+@pytest.mark.parametrize("block_size", [16, 64])
+def test_page_interleaved_kv_cache(heads, block_size, small_segments):
+    """A cache with K and V pages alternating ([pages, 2, page, Hkv, D]) gives the contiguous bits."""
+    hq, hkv, d = heads
+    q, k, v, cu = _varlen(LENS, hq, hkv, d, torch.bfloat16, seed=25)
+    contiguous = _fwd(q, k, v, cu, d**-0.5)
+    k_cache, v_cache, block_table, seq_lens = _paged(k, v, cu, block_size)
+    k_view, v_view = _interleave_pages(k_cache, v_cache)
+    assert k_view.stride(0) == 2 * k_cache.stride(0)
+    for mode in ("fused", "split"):
+        paged = rl_paged_attention_func(
+            q, k_view, v_view, cu, seq_lens, block_table, 300, 300, d**-0.5, kernel_options={"MODE": mode}
+        )
+        assert _bits_equal(paged, contiguous), mode
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("heads", MODEL_HEADS + EDGE_HEADS[:2], ids=MODEL_IDS + EDGE_IDS[:2])
 @pytest.mark.parametrize("with_mask", [False, True])

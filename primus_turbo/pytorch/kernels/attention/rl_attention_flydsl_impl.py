@@ -158,20 +158,34 @@ def _row_stride(t: torch.Tensor, head_size: int) -> Optional[int]:
     row = t.stride(-3)
     if row % 8 or row < t.shape[-2] * head_size:
         return None
-    if t.ndim == 4 and t.shape[0] > 1 and t.stride(0) != t.shape[1] * row:
-        return None  # pages must follow each other as whole rows of a [blocks * page, ...] cache
     return row
 
 
+def _page_stride(t: torch.Tensor, row: int) -> Optional[int]:
+    """Elements between consecutive pages of a paged cache ``t`` [pages, page, heads, D] with token
+    stride ``row``: at least a page of rows (pages may be further apart, e.g. K and V pages
+    alternating in one buffer), 16-byte aligned. None if a copy is needed."""
+    page = t.stride(0) if t.shape[0] > 1 else t.shape[1] * row
+    if page % 8 or page < t.shape[1] * row:
+        return None
+    return page
+
+
 def _kv_with_stride(k: torch.Tensor, v: torch.Tensor, head_size: int):
-    """K, V and their shared token stride. Token-strided views (K / V slices of a fused QKV
-    projection, say) are read in place; K and V share one stride in the kernel, so a layout it
-    cannot address is copied to contiguous."""
+    """K, V, their shared token stride and (paged caches) page stride. Strided views are read in
+    place: K / V slices of a fused QKV projection, and caches whose K and V pages alternate in one
+    buffer ([pages, 2, page, Hkv, D]). K and V share one token stride and one page stride in the
+    kernel, so a layout it cannot address is copied to contiguous."""
     sk, sv = _row_stride(k, head_size), _row_stride(v, head_size)
     if sk is not None and sk == sv:
-        return k, v, sk
+        if k.ndim == 3:
+            return k, v, sk, None
+        pk, pv = _page_stride(k, sk), _page_stride(v, sv)
+        if pk is not None and pk == pv:
+            return k, v, sk, pk
     k, v = k.contiguous(), v.contiguous()
-    return k, v, k.shape[-2] * head_size
+    row = k.shape[-2] * head_size
+    return k, v, row, (k.shape[1] * row if k.ndim == 4 else None)
 
 
 def rl_attention_fwd_flydsl(
@@ -212,7 +226,7 @@ def rl_attention_fwd_flydsl(
     num_tokens, num_q_heads, head_size = q.shape
     num_kv_heads = k.shape[-2]
     assert v.shape[-1] == head_size, "the FlyDSL RL forward needs equal q / v head sizes"
-    k, v, stride_kv = _kv_with_stride(k, v, head_size)
+    k, v, stride_kv, stride_kv_page = _kv_with_stride(k, v, head_size)
     stride_q = _row_stride(q, head_size)
     if stride_q is None:
         q = q.contiguous()
@@ -284,6 +298,7 @@ def rl_attention_fwd_flydsl(
         kw["debug_counts"] = lse
     kw.update(
         stride_kv_n=stride_kv,
+        stride_kv_page=stride_kv_page,
         stride_q_n=stride_q,
         stride_o_n=stride_o,
         seq_len_kv=int(max_seqlen_k),
