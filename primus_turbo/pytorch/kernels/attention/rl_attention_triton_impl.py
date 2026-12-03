@@ -271,6 +271,9 @@ def rl_attention_fwd_triton(
         OFFSETS_64=max(_max_offset(k), _max_offset(v)) >= 2**31,
         KV_CACHE_MODIFIER=".cg" if int(max_seqlen_q) <= 1 else "",
         HAS_VIS=has_vis,
+        # Long walks only (no window, prefill / training blocks): with a window or in decode a block
+        # walks a few tiles and the extra loops cost more than the masks they skip.
+        OPEN_TILES=_sliding_window(window_left) == 0 and launch.block_m > 16,
     )
     opts = dict(
         num_warps=launch.num_warps,

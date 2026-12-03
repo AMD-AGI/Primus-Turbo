@@ -142,54 +142,189 @@ def _attn_tiles(
     OFFSETS_64: tl.constexpr,
     KV_CACHE_MODIFIER: tl.constexpr,
     HAS_VIS: tl.constexpr,
+    OPEN_TILES: tl.constexpr = False,
 ):
     """Online softmax over tiles [tile_lo, tile_hi). Tiles a row may not see are exact no-ops for
     that row, so the result per row depends only on which of its own keys fall in the range.
 
     Tiles entirely below seq_len load without a key mask; only the last tile of a sequence needs
-    one. Both loops run `_attn_tile` with the same arithmetic."""
+    one. With OPEN_TILES (builds without a window that walk long ranges: prefill, training), tiles
+    whose every key every valid row sees also skip the score mask, which would keep each such
+    score as is. All loops run `_attn_tile` with the same arithmetic."""
     full_hi = tl.minimum(tile_hi, seq_len // TILE_SIZE)
     full_hi = tl.maximum(full_hi, tile_lo)
-    for j in range(tile_lo, full_hi):
-        M, L, acc = _attn_tile(
-            j,
-            Q,
-            M,
-            L,
-            acc,
-            k_ptr,
-            v_ptr,
-            bt_row_ptr,
-            kv_base,
-            kv_head_idx,
-            seq_len,
-            context_len,
-            query_pos,
-            row_valid,
-            vis_lo,
-            vis_hi,
-            qk_scale,
-            stride_k0,
-            stride_k1,
-            stride_k2,
-            stride_k3,
-            stride_v0,
-            stride_v1,
-            stride_v2,
-            stride_v3,
-            PAGED,
-            BLOCK_SIZE,
-            TILE_SIZE,
-            HEAD_SIZE,
-            HEAD_SIZE_PADDED,
-            V_HEAD_SIZE,
-            V_HEAD_SIZE_PADDED,
-            SLIDING_WINDOW,
-            OFFSETS_64,
-            KV_CACHE_MODIFIER,
-            HAS_VIS,
-            False,
-        )
+    if OPEN_TILES:
+        # Keys [seen_lo, seen_hi] are visible to every valid row of the block.
+        if HAS_VIS:
+            seen_lo = tl.max(tl.where(row_valid, vis_lo, 0), axis=0)
+            seen_hi = tl.min(tl.where(row_valid, vis_hi, 2147483647), axis=0)
+        else:
+            seen_hi = context_len + tl.min(tl.where(row_valid, query_pos, 2147483647 - context_len), axis=0)
+            seen_lo = seen_hi * 0
+        open_lo = tl.minimum(tl.maximum((seen_lo + TILE_SIZE - 1) // TILE_SIZE, tile_lo), full_hi)
+        open_hi = tl.minimum(tl.maximum((seen_hi + 1) // TILE_SIZE, open_lo), full_hi)
+        for j in range(tile_lo, open_lo):
+            M, L, acc = _attn_tile(
+                j,
+                Q,
+                M,
+                L,
+                acc,
+                k_ptr,
+                v_ptr,
+                bt_row_ptr,
+                kv_base,
+                kv_head_idx,
+                seq_len,
+                context_len,
+                query_pos,
+                row_valid,
+                vis_lo,
+                vis_hi,
+                qk_scale,
+                stride_k0,
+                stride_k1,
+                stride_k2,
+                stride_k3,
+                stride_v0,
+                stride_v1,
+                stride_v2,
+                stride_v3,
+                PAGED,
+                BLOCK_SIZE,
+                TILE_SIZE,
+                HEAD_SIZE,
+                HEAD_SIZE_PADDED,
+                V_HEAD_SIZE,
+                V_HEAD_SIZE_PADDED,
+                SLIDING_WINDOW,
+                OFFSETS_64,
+                KV_CACHE_MODIFIER,
+                HAS_VIS,
+                False,
+            )
+        for j in range(open_lo, open_hi):
+            M, L, acc = _attn_tile(
+                j,
+                Q,
+                M,
+                L,
+                acc,
+                k_ptr,
+                v_ptr,
+                bt_row_ptr,
+                kv_base,
+                kv_head_idx,
+                seq_len,
+                context_len,
+                query_pos,
+                row_valid,
+                vis_lo,
+                vis_hi,
+                qk_scale,
+                stride_k0,
+                stride_k1,
+                stride_k2,
+                stride_k3,
+                stride_v0,
+                stride_v1,
+                stride_v2,
+                stride_v3,
+                PAGED,
+                BLOCK_SIZE,
+                TILE_SIZE,
+                HEAD_SIZE,
+                HEAD_SIZE_PADDED,
+                V_HEAD_SIZE,
+                V_HEAD_SIZE_PADDED,
+                SLIDING_WINDOW,
+                OFFSETS_64,
+                KV_CACHE_MODIFIER,
+                HAS_VIS,
+                False,
+                False,
+            )
+        for j in range(open_hi, full_hi):
+            M, L, acc = _attn_tile(
+                j,
+                Q,
+                M,
+                L,
+                acc,
+                k_ptr,
+                v_ptr,
+                bt_row_ptr,
+                kv_base,
+                kv_head_idx,
+                seq_len,
+                context_len,
+                query_pos,
+                row_valid,
+                vis_lo,
+                vis_hi,
+                qk_scale,
+                stride_k0,
+                stride_k1,
+                stride_k2,
+                stride_k3,
+                stride_v0,
+                stride_v1,
+                stride_v2,
+                stride_v3,
+                PAGED,
+                BLOCK_SIZE,
+                TILE_SIZE,
+                HEAD_SIZE,
+                HEAD_SIZE_PADDED,
+                V_HEAD_SIZE,
+                V_HEAD_SIZE_PADDED,
+                SLIDING_WINDOW,
+                OFFSETS_64,
+                KV_CACHE_MODIFIER,
+                HAS_VIS,
+                False,
+            )
+    else:
+        for j in range(tile_lo, full_hi):
+            M, L, acc = _attn_tile(
+                j,
+                Q,
+                M,
+                L,
+                acc,
+                k_ptr,
+                v_ptr,
+                bt_row_ptr,
+                kv_base,
+                kv_head_idx,
+                seq_len,
+                context_len,
+                query_pos,
+                row_valid,
+                vis_lo,
+                vis_hi,
+                qk_scale,
+                stride_k0,
+                stride_k1,
+                stride_k2,
+                stride_k3,
+                stride_v0,
+                stride_v1,
+                stride_v2,
+                stride_v3,
+                PAGED,
+                BLOCK_SIZE,
+                TILE_SIZE,
+                HEAD_SIZE,
+                HEAD_SIZE_PADDED,
+                V_HEAD_SIZE,
+                V_HEAD_SIZE_PADDED,
+                SLIDING_WINDOW,
+                OFFSETS_64,
+                KV_CACHE_MODIFIER,
+                HAS_VIS,
+                False,
+            )
     for j in range(full_hi, tile_hi):
         M, L, acc = _attn_tile(
             j,
@@ -272,6 +407,7 @@ def _attn_tile(
     KV_CACHE_MODIFIER: tl.constexpr,
     HAS_VIS: tl.constexpr,
     MASK_KEYS: tl.constexpr,
+    MASK_SCORES: tl.constexpr = True,
 ):
     offs_t = tl.arange(0, TILE_SIZE)
     offs_d = tl.arange(0, HEAD_SIZE_PADDED)
@@ -320,17 +456,18 @@ def _attn_tile(
     V = V.to(Q.dtype)
 
     S = qk_scale * tl.dot(Q, K)
-    if HAS_VIS:
-        allowed = (
-            row_valid[:, None]
-            & (seq_offset[None, :] >= vis_lo[:, None])
-            & (seq_offset[None, :] <= vis_hi[:, None])
-        )
-    else:
-        allowed = row_valid[:, None] & (seq_offset[None, :] <= context_len + query_pos[:, None])
-        if SLIDING_WINDOW > 0:
-            allowed = allowed & ((context_len + query_pos[:, None] - seq_offset[None, :]) < SLIDING_WINDOW)
-    S = tl.where(allowed, S, float("-inf"))
+    if MASK_SCORES:
+        if HAS_VIS:
+            allowed = (
+                row_valid[:, None]
+                & (seq_offset[None, :] >= vis_lo[:, None])
+                & (seq_offset[None, :] <= vis_hi[:, None])
+            )
+        else:
+            allowed = row_valid[:, None] & (seq_offset[None, :] <= context_len + query_pos[:, None])
+            if SLIDING_WINDOW > 0:
+                allowed = allowed & ((context_len + query_pos[:, None] - seq_offset[None, :]) < SLIDING_WINDOW)
+        S = tl.where(allowed, S, float("-inf"))
 
     m_new = tl.maximum(M, tl.max(S, axis=1))
     m_safe = tl.where(m_new > float("-inf"), m_new, 0.0)
@@ -472,6 +609,7 @@ def attention_fwd_fused_kernel(
     OFFSETS_64: tl.constexpr,
     KV_CACHE_MODIFIER: tl.constexpr,
     HAS_VIS: tl.constexpr,
+    OPEN_TILES: tl.constexpr,
     HAS_SINK: tl.constexpr,
 ):
     kv_head_idx = tl.program_id(0)
@@ -555,6 +693,7 @@ def attention_fwd_fused_kernel(
             OFFSETS_64,
             KV_CACHE_MODIFIER,
             HAS_VIS,
+            OPEN_TILES,
         )
         M, L, A = _merge(M, L, A, m, l, a)
 
@@ -624,6 +763,7 @@ def attention_fwd_split_kernel(
     OFFSETS_64: tl.constexpr,
     KV_CACHE_MODIFIER: tl.constexpr,
     HAS_VIS: tl.constexpr,
+    OPEN_TILES: tl.constexpr,
 ):
     q_block_global_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
@@ -705,6 +845,7 @@ def attention_fwd_split_kernel(
         OFFSETS_64,
         KV_CACHE_MODIFIER,
         HAS_VIS,
+        OPEN_TILES,
     )
 
     row = ((q_start + query_pos).to(tl.int64) * NUM_Q_HEADS + head_idx) * num_segments + seg
