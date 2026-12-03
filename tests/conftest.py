@@ -116,6 +116,8 @@ _GFX1250_ENABLED_TESTS = (
     "tests/pytorch/ops/test_mega_mxfp8_gfx1250_ep.py",
     # MoE dispatch over user-mode SDMA queues (csrc/kernels/moe/sdma_ep), across every visible GPU.
     "tests/pytorch/ops/test_sdma_ep_dispatch.py",
+    # The token dispatcher module over the same dispatch, forward and backward through two layers.
+    "tests/pytorch/modules/test_sdma_ep_token_dispatcher.py",
     # Host-only: a subprocess imports every primus_turbo.flydsl module and holds each launch
     # declared at module level to the no-mutable-global rule. The rest of that file stays skipped here.
     "tests/pytorch/ops/test_flydsl_autotune.py::test_no_module_level_launch_reads_a_mutable_global",
