@@ -256,30 +256,30 @@ __global__ void __launch_bounds__(kThreads) dispatch_kernel(Args a, int nb) {
 
 __global__ void __launch_bounds__(kThreads)
     wait_kernel(Args a, uint64_t expected, int64_t *group_lens, int64_t *group_offs) {
-    const int p = a.epoch & 1;
-    if (threadIdx.x == 0)
+    __shared__ uint32_t lens[kMaxExperts], offs[kMaxExperts + 1];
+    const int           p = a.epoch & 1;
+    // The last wave waits for the arrivals while the others read this rank's column of the counts.
+    if (threadIdx.x == kThreads - 1)
         while (load_sys((const uint64_t *) ((const char *) a.arrive + p * kSlot)) < expected)
             spin_pause();
-    const uint64_t *mat = a.mat + (size_t) p * a.NR * a.E;
-    for (int j = threadIdx.x; j < a.NR * a.El; j += kThreads)
-        while ((load_sys(mat + (size_t) (j / a.El) * a.E + a.me * a.El + j % a.El) >> 32) < a.epoch)
-            spin_pause();
+    const uint64_t *mat = a.mat + (size_t) p * a.NR * a.E + a.me * a.El;
+    for (int x = threadIdx.x; x < a.El; x += kThreads) {
+        uint32_t t = 0;
+        for (int s = 0; s < a.NR; s++) {
+            uint64_t v;
+            while (((v = load_sys(mat + (size_t) s * a.E + x)) >> 32) < a.epoch)
+                spin_pause();
+            t += (uint32_t) v;
+        }
+        lens[x] = t;
+    }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     __syncthreads();
-    for (int x = threadIdx.x; x < a.El; x += kThreads) {
-        int64_t t = 0;
-        for (int s = 0; s < a.NR; s++)
-            t += (uint32_t) load_sys(mat + (size_t) s * a.E + a.me * a.El + x);
-        group_lens[x] = t;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        int64_t o = 0;
-        for (int x = 0; x < a.El; x++) {
-            group_offs[x] = o;
-            o += group_lens[x];
-        }
-        group_offs[a.El] = o;
+    block_exclusive_scan(lens, offs, a.El);
+    for (int x = threadIdx.x; x <= a.El; x += kThreads) {
+        if (x < a.El)
+            group_lens[x] = lens[x];
+        group_offs[x] = offs[x];
     }
 }
 
