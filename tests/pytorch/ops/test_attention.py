@@ -2167,6 +2167,109 @@ def test_sparse_mla_op(variant, cr, seqlen, backend, auto_tune):
         GlobalBackendManager.reset()
 
 
+def _sparse_mla_snr_blocked(ref, out, block_elems=1 << 26):
+    """``compute_snr`` over blocks of rows: a 4 GiB operand is compared without a full-size copy."""
+    ref, out = ref.reshape(ref.shape[0], -1), out.reshape(out.shape[0], -1)
+    rows = max(1, block_elems // ref.shape[1])
+    signal = torch.zeros((), dtype=torch.float64, device=ref.device)
+    noise = torch.zeros_like(signal)
+    for start in range(0, ref.shape[0], rows):
+        r, o = ref[start : start + rows].double(), out[start : start + rows].double()
+        signal += r.pow(2).sum()
+        noise += (r - o).pow(2).sum()
+    return (10 * torch.log10(signal / (noise + 1e-12))).item()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
+    reason="the buffers that reach 4 GiB here belong to the gfx950 flydsl kernels",
+)
+@pytest.mark.parametrize(
+    "variant, cr, seqlen",
+    [
+        ("flash", 128, 16384),  # interm, 4 GiB: fused kernel, banded and pool gathers
+        ("flash", 0, 58368),  # q / dq, 4.008 GiB: forward and fused kernels; interm, 7 GiB: banded gather
+        ("pro", 0, 29184),  # q / dq, 4.008 GiB: forward, dQ and dKV-interm kernels
+        ("pro", 4, 16384),  # dS / P, 4.5 GiB: dQ and dKV-interm kernels
+        ("flash", 512, 32768),  # interm, 6 GiB, with a pool the closed-form gather cannot span: CSR gather
+    ],
+)
+def test_sparse_mla_op_4gib_buffers(variant, cr, seqlen):
+    """Pinned FLYDSL on shapes where one kernel buffer reaches 4 GiB. A buffer resource holds a
+    32-bit size, so a kernel that addresses the whole tensor through one resource reads zeros or
+    drops its stores there, without an error."""
+    d = SPARSE_MLA_HEAD_DIM
+    num_heads = SPARSE_MLA_VARIANTS[variant][0]
+    pool, topk_pool, _ = _sparse_mla_topk(variant, cr, seqlen)
+    scale = 1.0 / math.sqrt(d)
+    q, kv, topk_idx, sink, grad_out = _build_sparse_mla(cr, num_heads, seqlen, pool, topk_pool)
+
+    out_ref, lse_ref = sparse_mla_fwd_triton(q, kv, topk_idx, attn_sink=sink, kv_lora_rank=d, scale=scale)
+    refs = (out_ref,) + sparse_mla_bwd_triton(
+        q, kv, out_ref, grad_out, topk_idx, lse_ref, attn_sink=sink, kv_lora_rank=d, scale=scale
+    )
+
+    GlobalBackendManager.set_sparse_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
+    try:
+        for t in (q, kv, sink):
+            t.requires_grad_(True)
+        out = sparse_mla_func(q, kv, topk_idx, attn_sink=sink, kv_lora_rank=d, scale=scale)
+        outs = (out,) + torch.autograd.grad(out, (q, kv, sink), grad_out)
+        for name, ref, got in zip(("fwd", "dq", "dkv", "dsink"), refs, outs):
+            assert _sparse_mla_snr_blocked(ref, got) > 40.0, f"op {name} SNR <= 40 at a 4 GiB buffer"
+    finally:
+        GlobalBackendManager.reset()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
+    reason="the kv size limit belongs to the gfx950 flydsl kernels",
+)
+def test_sparse_mla_op_kv_of_4gib():
+    """A kv of 4 GiB is outside the gfx950 flydsl kernels, which gather its rows through one
+    buffer resource: the op takes TRITON for it, and a pinned FLYDSL refuses it."""
+    d, d_qk, num_heads, tokens, topk = (
+        SPARSE_MLA_HEAD_DIM,
+        SPARSE_MLA_HEAD_DIM + SPARSE_MLA_ROPE_DIM,
+        64,
+        1024,
+        128,
+    )
+    num_kv = (1 << 32) // (d_qk * 2) + 1
+    scale = 1.0 / math.sqrt(d)
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    q = torch.zeros(tokens, num_heads, d_qk, device="cuda", dtype=torch.bfloat16)
+    q[..., :d] = torch.randn(tokens, num_heads, d, generator=gen, device="cuda", dtype=torch.bfloat16)
+    kv = torch.zeros(num_kv, 1, d_qk, device="cuda", dtype=torch.bfloat16)
+    for start in range(0, num_kv, 1 << 18):
+        rows = min(1 << 18, num_kv - start)
+        kv[start : start + rows, 0, :d] = torch.randn(
+            rows, d, generator=gen, device="cuda", dtype=torch.bfloat16
+        )
+    # Rows on both sides of the 4 GiB offset.
+    topk_idx = torch.randint(0, num_kv, (tokens, topk), generator=gen, device="cuda").to(torch.int32)
+    grad_out = torch.randn(tokens, num_heads, d, generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    out_ref, lse_ref = sparse_mla_fwd_triton(q, kv, topk_idx, kv_lora_rank=d, scale=scale)
+    refs = (out_ref,) + sparse_mla_bwd_triton(
+        q, kv, out_ref, grad_out, topk_idx, lse_ref, kv_lora_rank=d, scale=scale
+    )[:2]
+
+    q.requires_grad_(True)
+    kv.requires_grad_(True)
+    out = sparse_mla_func(q, kv, topk_idx, kv_lora_rank=d, scale=scale)
+    outs = (out,) + torch.autograd.grad(out, (q, kv), grad_out)
+    for name, ref, got in zip(("fwd", "dq", "dkv"), refs, outs):
+        assert _sparse_mla_snr_blocked(ref, got) > 60.0, f"op {name} SNR <= 60 with a 4 GiB kv"
+
+    GlobalBackendManager.set_sparse_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
+    try:
+        with pytest.raises(ValueError, match="cannot handle the given inputs"):
+            sparse_mla_func(q, kv, topk_idx, kv_lora_rank=d, scale=scale)
+    finally:
+        GlobalBackendManager.reset()
+
+
 # =============================================================================
 # HipKittens attention (gfx950). The shape families the kernels were tuned against.
 #
