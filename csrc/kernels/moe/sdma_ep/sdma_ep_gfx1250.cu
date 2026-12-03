@@ -83,6 +83,7 @@ constexpr int      kPostWin      = 64; // tokens per combine post step
 constexpr int      kReduceRows   = 2;  // rows loaded together in a combine reduce step
 constexpr int      kRedTok       = 2;  // tokens per combine reduce block
 constexpr int      kRedParts     = kWaves / kRedTok; // waves per token in a reduce block
+constexpr int      kPhaseTok     = 2048; // mean tokens per rank from which combine has two phases
 
 // For arrays of loaded rows: an array of HIP's uint4 (a struct with a union) stays in scratch.
 using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
@@ -90,10 +91,11 @@ using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 struct CtrlLayout {
     // Byte offsets in the control block: arrive [2][kMaxRanks][kMaxQueues] of uint64 (the arrivals
     // of every epoch of a parity from each (source, queue)). Combine only: carrive
-    // [kMaxRanks][kMaxQueues] of uint32 (the last combine epoch each (rank, queue) signaled here);
-    // ntok [2][ranks] (epoch << 32 | tokens of that source); meta [2][ranks][max_tokens * topk] of
-    // uint2 (expert << 22 | slot or kNoExpert, prob bits), written by each source into its own slot
-    // here and copied by its engines into the same slot of every other rank.
+    // [kMaxRanks][2][kMaxQueues] of uint32 (the last combine epoch each (rank, phase, queue)
+    // signaled here); ntok [2][ranks] (epoch << 32 | tokens of that source); meta
+    // [2][ranks][max_tokens * topk] of uint2 (expert << 22 | slot or kNoExpert, prob bits), written
+    // by each source into its own slot here and copied by its engines into the same slot of every
+    // other rank.
     uint64_t arrive = 0, cons = 0, carrive = 0, ntok = 0, meta = 0, bytes = 0;
     CtrlLayout() = default;
     CtrlLayout(int nr, int e, int tmax, int k, bool combine) {
@@ -102,7 +104,7 @@ struct CtrlLayout {
         uint64_t end = cons + nr * kSlot;
         if (combine) {
             carrive = end;
-            ntok    = carrive + kMaxRanks * kMaxQueues * 4;
+            ntok    = carrive + kMaxRanks * 2 * kMaxQueues * 4;
             meta    = ntok + (2ull * nr * 8 + 255) / 256 * 256;
             end     = meta + 2ull * nr * tmax * k * 8;
         }
@@ -170,21 +172,46 @@ __device__ __forceinline__ uint2 *meta_of(const Args &a, int p, int s) {
     return (uint2 *) ctrl_of(a, a.me, a.L.meta) + ((size_t) p * a.NR + s) * a.Tmax * a.K;
 }
 
-// Combine: rank r's queues split the concatenation of the other ranks' tokens (sources from r + 1
-// on), queue i taking [N i / Q, N (i + 1) / Q) of the N tokens, and write the epoch into word (r,
-// i) of each source they copied to. Returns where source s's tokens start in rank r's list; *n = N.
-__device__ __forceinline__ uint64_t cseg(const Args &a, int r, int s, uint64_t *n) {
+// Combine phases: two from kPhaseTok mean tokens per rank, else one. The second phase's arrival
+// fences cost every queue an engine fence, which pays once the final has enough tokens to finish
+// early. The same on every rank: all ranks' token counts are known.
+__device__ __forceinline__ int cphases(const Args &a) {
+    uint64_t t = 0;
+    for (int x = 0; x < a.NR; x++)
+        t += a.ctok[a.rp * a.NR + x];
+    return t >= (uint64_t) kPhaseTok * a.NR ? 2 : 1;
+}
+// Phase 0 has a source's tokens [0, ccut), phase 1 the rest, of P = cphases phases.
+__device__ __forceinline__ uint64_t ccut(int P, uint64_t T) {
+    return P == 2 ? T / 2 : T;
+}
+// Combine: rank r's queues copy the other ranks' tokens in phases (see ccut). In phase h they split
+// the concatenation of the sources' phase-h tokens (sources from r + 1 on), slice k = [N k / Q, N
+// (k + 1) / Q) of the N tokens going to queue cqueue(h, k), and write the epoch into word (r, h,
+// queue) of each source they copied to. Every rank cuts a source's tokens at the same index, so the
+// source can finish its phase-0 tokens once every rank's queues are through phase 0, before the
+// flight ends. Returns where source s's phase-h tokens start in rank r's phase-h list; *n = N.
+__device__ __forceinline__ uint64_t cseg(const Args &a, int P, int r, int h, int s, uint64_t *n) {
     uint64_t start = 0, t = 0;
     for (int j = 1; j < a.NR; j++) {
-        const int x = (r + j) % a.NR;
-        start       = x == s ? t : start;
-        t += a.ctok[a.rp * a.NR + x];
+        const int      x = (r + j) % a.NR;
+        const uint64_t T = a.ctok[a.rp * a.NR + x];
+        start            = x == s ? t : start;
+        t += h ? T - ccut(P, T) : ccut(P, T);
     }
     *n = t;
     return start;
 }
-__device__ __forceinline__ uint64_t carrive_of(const Args &a, int s, int r, int i) {
-    return ctrl_of(a, s, a.L.carrive) + ((uint64_t) r * kMaxQueues + i) * 4;
+// Phase 1's slices are rotated by Q / 2, so that the queues whose slice spans two sources (two
+// arrival words) differ from phase 0's.
+__device__ __forceinline__ int cqueue(const Args &a, int h, int k) {
+    return (k + a.Q - h * (a.Q / 2)) % a.Q;
+}
+__device__ __forceinline__ int cslice(const Args &a, int h, int i) {
+    return (i + h * (a.Q / 2)) % a.Q;
+}
+__device__ __forceinline__ uint64_t carrive_of(const Args &a, int s, int r, int h, int i) {
+    return ctrl_of(a, s, a.L.carrive) + (((uint64_t) r * 2 + h) * kMaxQueues + i) * 4;
 }
 __device__ __forceinline__ int queue_of(uint32_t T, int Q, uint32_t t) {
     return (int) ((((uint64_t) t + 1) * Q - 1) / T);
@@ -1041,11 +1068,11 @@ __device__ __forceinline__ uint32_t run_length(const uint32_t *words, int x, int
     }
 }
 
-// Combine post, one block per queue, beside the reduce blocks: queue i copies its slice of the
-// other sources' tokens (one list, see cseg: one source or two) in steps of kPostWin tokens, each
-// once reduce tagged its tokens: one packet per run of consecutive tokens that went to this rank
-// (reduce wrote no partial row for the others), runs split at kMaxCopyBytes, then a doorbell; after
-// a source's rows, its prob-gradient copies and its arrival word.
+// Combine post, one block per queue, beside the reduce blocks: queue i copies its slice of each
+// phase of the other sources' tokens (see cseg: one source or two per phase) in steps of kPostWin
+// tokens, each once reduce tagged its tokens: one packet per run of consecutive tokens that went to
+// this rank (reduce wrote no partial row for the others), runs split at kMaxCopyBytes, then a
+// doorbell; after a source's rows of a phase, its prob-gradient copies and its arrival word.
 __device__ __forceinline__ void combine_post(const Args &a, int i) {
     static_assert(kWave == 32 && kPostWin % kWave == 0 && kPostWin <= kThreads,
                   "a wave's tokens are a 32-bit word");
@@ -1058,24 +1085,25 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
     const uint64_t      mask   = q.ring_bytes / 4 - 1;
     const uint32_t      maxrun = (uint32_t) max<uint64_t>(1, kMaxCopyBytes / a.row);
     const uint64_t      pgmax  = kMaxCopyBytes / (a.K * 4); // tokens per prob-gradient copy
-    uint64_t            N;
-    cseg(a, a.me, a.me, &N);
-    const uint64_t qlo = N * i / a.Q, qhi = N * (i + 1) / a.Q;
-    // Tokens [lo, lo + n) of source s are in this queue's slice; true if they end it.
-    auto slice = [&](int s, uint32_t &lo, uint32_t &n) {
-        uint64_t       m;
-        const uint64_t S = cseg(a, a.me, s, &m), T = a.ctok[a.rp * a.NR + s];
-        const uint64_t b = max(qlo, S), e = min(qhi, S + T);
-        lo = (uint32_t) (b - S);
+    const int           P      = cphases(a);
+    // Tokens [lo, lo + n) of source s are in this queue's slice of phase ph; true if they end it.
+    auto slice = [&](int ph, int s, uint32_t &lo, uint32_t &n) {
+        uint64_t       N;
+        const uint64_t S = cseg(a, P, a.me, ph, s, &N), T = a.ctok[a.rp * a.NR + s];
+        const uint64_t c = ccut(P, T), base = ph ? c : 0, len = ph ? T - c : c;
+        const int      k   = cslice(a, ph, i);
+        const uint64_t qlo = N * k / a.Q, qhi = N * (k + 1) / a.Q;
+        const uint64_t b = max(qlo, S), e = min(qhi, S + len);
+        lo = (uint32_t) (base + b - S);
         n  = e > b ? (uint32_t) (e - b) : 0;
         return e >= qhi;
     };
     if (threadIdx.x == 0) {
         // Room for a packet per token; only the runs' packets are written.
         uint64_t dwords = 0;
-        for (int j = 1; j < a.NR; j++) {
+        for (int x = 0; x < P * (a.NR - 1); x++) {
             uint32_t lo, n;
-            slice((a.me + j) % a.NR, lo, n);
+            slice(x / (a.NR - 1), (a.me + 1 + x % (a.NR - 1)) % a.NR, lo, n);
             dwords +=
                 n ? (n + (a.gpp ? (n + pgmax - 1) / pgmax : 0)) * kCopyDwords + kFenceDwords : 0;
         }
@@ -1086,10 +1114,10 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
     }
     const uint32_t etag = (uint32_t) a.epoch << 1;
     uint64_t       at   = 0; // dwords written after start_dw
-    for (int j = 1; j < a.NR; j++) {
-        const int  s = (a.me + j) % a.NR;
+    for (int x = 0; x < P * (a.NR - 1); x++) {
+        const int  ph = x / (a.NR - 1), s = (a.me + 1 + x % (a.NR - 1)) % a.NR;
         uint32_t   lo, n;
-        const bool last = slice(s, lo, n);
+        const bool last = slice(ph, s, lo, n) && ph == P - 1;
         if (n == 0)
             continue;
         const uint32_t *hit  = a.hits + (size_t) s * a.Tmax + lo;
@@ -1164,7 +1192,8 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
                                     (uint32_t) ((n - r < pgmax ? n - r : pgmax) * a.K * 4));
         }
         if (threadIdx.x == 0)
-            put_fence(q.ring, start_dw + at, mask, carrive_of(a, s, a.me, i), (uint32_t) a.epoch);
+            put_fence(q.ring, start_dw + at, mask, carrive_of(a, s, a.me, ph, i),
+                      (uint32_t) a.epoch);
         at += kFenceDwords;
         if (!last) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
@@ -1193,8 +1222,8 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
 // Q + c * Q + q, so that every queue's first tokens are tagged first; the rest reduce this rank's
 // own tokens. The post blocks wait for the reduce blocks, never the other way round.
 __host__ __device__ __forceinline__ int reduce_chunks(int NR, int Q, int Tmax) {
-    const int len = (int) (((int64_t) (NR - 1) * Tmax + Q - 1) / Q);
-    return NR > 1 ? (len + kRedTok - 1) / kRedTok + NR - 2 : 0;
+    const int len = (int) (((int64_t) (NR - 1) * ((Tmax + 1) / 2) + Q - 1) / Q); // per phase
+    return NR > 1 ? 2 * ((len + kRedTok - 1) / kRedTok + NR - 2) : 0;
 }
 // Reduce block L (after the post blocks): source s, tokens [t0, T); false if it has none.
 __device__ __forceinline__ bool reduce_block(const Args &a, int L, int &s, int &t0, int &T) {
@@ -1205,19 +1234,24 @@ __device__ __forceinline__ bool reduce_block(const Args &a, int L, int &s, int &
     }
     const int q = L % a.Q;
     int       c = L / a.Q;
-    uint64_t  N, S = 0;
-    cseg(a, a.me, a.me, &N);
-    const uint64_t qlo = N * q / a.Q, qhi = N * (q + 1) / a.Q;
-    for (int j = 1; j < a.NR; j++) {
-        const int      x = (a.me + j) % a.NR;
-        const uint64_t n = a.ctok[a.rp * a.NR + x], b = max(qlo, S), e = min(qhi, S + n);
-        const int      ch = e > b ? (int) ((e - b + kRedTok - 1) / kRedTok) : 0;
-        if (c < ch) {
-            s = x, t0 = (int) (b - S) + c * kRedTok, T = (int) (e - S);
-            return true;
+    const int P = cphases(a);
+    for (int h = 0; h < P; h++) {
+        uint64_t N, S = 0;
+        cseg(a, P, a.me, h, a.me, &N);
+        const int      k   = cslice(a, h, q);
+        const uint64_t qlo = N * k / a.Q, qhi = N * (k + 1) / a.Q;
+        for (int j = 1; j < a.NR; j++) {
+            const int      x  = (a.me + j) % a.NR;
+            const uint64_t Tx = a.ctok[a.rp * a.NR + x], cx = ccut(P, Tx), base = h ? cx : 0;
+            const uint64_t n = h ? Tx - cx : cx, b = max(qlo, S), e = min(qhi, S + n);
+            const int      ch = e > b ? (int) ((e - b + kRedTok - 1) / kRedTok) : 0;
+            if (c < ch) {
+                s = x, t0 = (int) (base + b - S) + c * kRedTok, T = (int) (base + e - S);
+                return true;
+            }
+            c -= ch;
+            S += n;
         }
-        c -= ch;
-        S += n;
     }
     return false;
 }
@@ -1238,21 +1272,25 @@ __global__ void __launch_bounds__(kThreads) combine_final_kernel(Args a, uint4 *
     if (t0 >= T)
         return;
     const uint2 *tm = block_meta(a, meta, meta_of(a, a.rp, a.me), t0, T);
-    // Thread r waits for the queues of rank r that carry this block's tokens.
+    // Thread r waits for the queues of rank r that carry this block's tokens, in their phases.
     if (threadIdx.x < a.NR && threadIdx.x != a.me) {
-        const int      r = threadIdx.x;
-        uint64_t       N;
-        const uint64_t S  = cseg(a, r, a.me, &N);
-        const int      q0 = min(queue_of((uint32_t) N, a.Q, (uint32_t) (S + t0)), a.Q - 1);
-        const int      q1 =
-            min(queue_of((uint32_t) N, a.Q, (uint32_t) (S + min(t0 + kTokPerBlk, T) - 1)), a.Q - 1);
-        for (int q = q0; q <= q1; q++) {
-            if (N * q / a.Q == N * (q + 1) / a.Q)
-                continue; // an empty slice (N < Q) signals nothing
-            const uint32_t *w = (const uint32_t *) carrive_of(a, a.me, r, q);
-            while ((int32_t) (__hip_atomic_load(w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) -
-                              (uint32_t) a.epoch) < 0)
-                spin_pause();
+        const int r = threadIdx.x, tl = min(t0 + kTokPerBlk, T) - 1;
+        const int P = cphases(a), hm = (int) ccut(P, a.ctok[a.rp * a.NR + a.me]);
+        for (int h = t0 >= hm; h <= (tl >= hm); h++) {
+            uint64_t       N;
+            const uint64_t S  = cseg(a, P, r, h, a.me, &N);
+            const int      lo = h ? max(t0, hm) - hm : t0, hi = h ? tl - hm : min(tl, hm - 1);
+            const int      k0 = min(queue_of((uint32_t) N, a.Q, (uint32_t) (S + lo)), a.Q - 1);
+            const int      k1 = min(queue_of((uint32_t) N, a.Q, (uint32_t) (S + hi)), a.Q - 1);
+            for (int k = k0; k <= k1; k++) {
+                if (N * k / a.Q == N * (k + 1) / a.Q)
+                    continue; // an empty slice (N < Q) signals nothing
+                const uint32_t *w = (const uint32_t *) carrive_of(a, a.me, r, h, cqueue(a, h, k));
+                while (
+                    (int32_t) (__hip_atomic_load(w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) -
+                               (uint32_t) a.epoch) < 0)
+                    spin_pause();
+            }
         }
     }
     __syncthreads();
