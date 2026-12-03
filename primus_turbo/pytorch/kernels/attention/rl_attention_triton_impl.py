@@ -58,8 +58,10 @@ def _block_m(queries_per_kv: int, mode: str, max_seqlen_q: int, forced: int = 0,
         if forced & (forced - 1) or forced < 16:
             raise ValueError(f"BLOCK_M must be a power of 2 >= 16, got {forced}")
         return max(forced, group)
-    if mode == "split" or max_seqlen_q <= 16:
+    if max_seqlen_q <= 16:
         return max(16, group)
+    if mode == "split":
+        return max(64, group)
     if max_seqlen_q < 1024 or head_size >= 128:
         return max(128, group)
     return max(256, group)
@@ -107,18 +109,31 @@ def _choose_mode(
     device,
     queries_per_kv: int = 1,
     head_size: int = 128,
+    windowed: bool = False,
 ) -> str:
-    """Decode (at most 16 query tokens per sequence) over several segments splits the keys when the
-    fused grid is too small for the GPU, and also when a KV head serves 8 or more query heads or the
-    head size is 64 or less: there one fused program per (sequence, KV head) walking the whole
-    context was 1.1-1.7x slower than split at batch 64-256 and context 4k-32k (MI355X; e.g.
-    gpt-oss-120b full attention, Qwen3-32B), while Llama-3 8B (4 query heads per KV head, D 128)
-    stays fused."""
+    """Keys over several segments are split across programs when the fused grid is too small for the
+    GPU (fewer than 2 programs per CU). Decode (at most 16 query tokens per sequence) also splits
+    when a KV head serves 8 or more query heads or the head size is 64 or less: there one fused
+    program per (sequence, KV head) walking the whole context was 1.1-1.7x slower than split at
+    batch 64-256 and context 4k-32k (MI355X; e.g. gpt-oss-120b full attention, Qwen3-32B), while
+    Llama-3 8B (4 query heads per KV head, D 128) stays fused.
+
+    Prefill splits only below one fused program per CU, without a window and with at most 8 query
+    heads: the split's fp32 partials (query heads x segments x head size per token) and its smaller
+    query blocks cost more than the parallelism gains otherwise. MI355X, cold caches: Llama-3 8B
+    TP4 chunk 2048 at 32768 keys 815 -> 529 us, gpt-oss-120b TP8 full attention chunk 2048 at 32768
+    1.0 -> 0.36 of fused; split was slower with 16 query heads (Llama-3 8B TP2, Qwen3-32B TP4,
+    1.1-1.3x), with a 128-key window (gpt-oss-120b, 1.4-3x) and at one program per CU (gpt-oss TP8
+    chunk 8192 at 32768, 1.28x)."""
     if mode != "auto":
         return mode
-    if max_seqlen_q > 16 or num_segments <= 1:
+    if num_segments <= 1:
         return "fused"
-    if num_q_blocks * num_kv_heads < 2 * _num_cus(device.index or 0):
+    programs, cus = num_q_blocks * num_kv_heads, _num_cus(device.index or 0)
+    if max_seqlen_q > 16:
+        few_heads = num_kv_heads * queries_per_kv <= 8
+        return "split" if programs < cus and not windowed and few_heads else "fused"
+    if programs < 2 * cus:
         return "split"
     return "split" if queries_per_kv >= 8 or head_size <= 64 else "fused"
 
@@ -190,7 +205,8 @@ def rl_attention_fwd_triton(
     probe = _launch(queries_per_kv, "fused", int(max_seqlen_q), block_m=block_m, head_size=head_size)
     probe_blocks = num_tokens // (probe.block_m // queries_per_kv) + num_seqs
     mode = _choose_mode(
-        mode, probe_blocks, num_kv_heads, num_segments, int(max_seqlen_q), q.device, queries_per_kv, head_size
+        mode, probe_blocks, num_kv_heads, num_segments, int(max_seqlen_q), q.device, queries_per_kv, head_size,
+        windowed=window_left is not None and window_left >= 0,
     )
     launch = _launch(
         queries_per_kv,
