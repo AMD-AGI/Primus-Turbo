@@ -67,7 +67,12 @@ _GLU_RACE = Race.interleaved(1, 20, warmup=40, visit=(0, 3), margin=0.985, check
 # every call before its cache lookup, ~0.5-1.7 s of host time per call at gpt-oss-20B shapes,
 # which left MI355X FP8 MoE training ~15x slow with the GPU ~95% idle. ``m_total`` is a runtime
 # Int32, so one compiled entry serves every token count.
-_HINTED_COMPILE = Compile(hints=_GG_SCHED_HINTS)
+class _HintedGluCompile(Compile):
+    def racing(self):
+        return self._hinted()
+
+
+_HINTED_COMPILE = _HintedGluCompile(hints=_GG_SCHED_HINTS)
 _GROUPED_GEMM_FP8_TENSORWISE_EPI_GLU = Op("grouped_gemm_fp8_tensorwise_epi_glu", compile=_HINTED_COMPILE)
 _GROUPED_GEMM_FP8_TENSORWISE_EPI_DGLU = Op("grouped_gemm_fp8_tensorwise_epi_dglu", compile=_HINTED_COMPILE)
 
