@@ -182,7 +182,7 @@ ffi::Error QuantizeFP8TensorwiseRowsFFI(hipStream_t stream, ffi::AnyBuffer input
                           "quantize_fp8_tensorwise_rows: K must be a multiple of 8");
     const auto out_dims     = output->dimensions();
     const auto output_dtype = output->element_type();
-    const bool is_fp8 = output_dtype == ffi::F8E4M3FN || output_dtype == ffi::F8E4M3FNUZ ||
+    const bool is_fp8       = output_dtype == ffi::F8E4M3FN || output_dtype == ffi::F8E4M3FNUZ ||
                         output_dtype == ffi::F8E5M2 || output_dtype == ffi::F8E5M2FNUZ;
     if (out_dims.size() != 2 || out_dims[0] != M || out_dims[1] != K || !is_fp8)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,

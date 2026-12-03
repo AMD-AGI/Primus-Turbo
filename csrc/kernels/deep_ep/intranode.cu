@@ -523,22 +523,23 @@ __global__ void __launch_bounds__(kNumThreads, 1)
         for (int i = clean_start + thread_id; i < clean_end; i += clean_stride)
             recv_topk_idx[i] = -1;
 
-        // Zero the payload of the rows past the received tokens (`num_worst_tokens` = buffer rows), so the
-        // outputs hold no uninitialized memory: JAX arrays must be fully defined (XLA may read every element)
+        // Zero the payload of the rows past the received tokens (`num_worst_tokens` = buffer rows),
+        // so the outputs hold no uninitialized memory: JAX arrays must be fully defined (XLA may
+        // read every element)
         if (clean_recv_payload) {
             const auto first  = static_cast<int64_t>(num_recv_tokens);
             const auto stride = static_cast<int64_t>(clean_stride);
             const auto tid    = static_cast<int64_t>(sm_id) * kNumThreads + thread_id;
-            for (int64_t i = first * hidden_int4 + tid; i < static_cast<int64_t>(num_worst_tokens) * hidden_int4;
-                 i += stride)
+            for (int64_t i = first * hidden_int4 + tid;
+                 i < static_cast<int64_t>(num_worst_tokens) * hidden_int4; i += stride)
                 recv_x[i] = make_int4(0, 0, 0, 0);
             if (recv_topk_weights != nullptr)
-                for (int64_t i = first * num_topk + tid; i < static_cast<int64_t>(num_worst_tokens) * num_topk;
-                     i += stride)
+                for (int64_t i = first * num_topk + tid;
+                     i < static_cast<int64_t>(num_worst_tokens) * num_topk; i += stride)
                     recv_topk_weights[i] = 0.0f;
             if (recv_x_scales != nullptr)
-                for (int64_t i = first * num_scales + tid; i < static_cast<int64_t>(num_worst_tokens) * num_scales;
-                     i += stride)
+                for (int64_t i = first * num_scales + tid;
+                     i < static_cast<int64_t>(num_worst_tokens) * num_scales; i += stride)
                     recv_x_scales[i] = 0.0f;
         }
     }

@@ -131,8 +131,8 @@ __launch_bounds__(kNumThreads, 1) __global__
 
     const int npt = num_permuted_tokens <= 0 ? INT_MAX : static_cast<int>(num_permuted_tokens);
 
-    // overflow_flag is zeroed by the host before the launch: a reset here by block 0 could run after
-    // another block had already set it.
+    // overflow_flag is zeroed by the host before the launch: a reset here by block 0 could run
+    // after another block had already set it.
     if (thread_id == 0) {
         s_block_dispatched = 0;
         s_total_dispatched = 0;

@@ -1157,25 +1157,26 @@ __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NVL_PEERS) * kWarp
         const auto clean_end       = num_worst_tokens * num_topk;
         const auto clean_stride    = static_cast<int>(gridDim.x) * num_threads;
 #pragma unroll
-        for (int i = clean_start + thread_id; recv_topk_idx != nullptr && i < clean_end; i += clean_stride)
+        for (int i = clean_start + thread_id; recv_topk_idx != nullptr && i < clean_end;
+             i += clean_stride)
             recv_topk_idx[i] = -1;
 
-        // Zero the payload of the rows past the received tokens too (as the intranode kernel does with
-        // clean_recv_payload): JAX arrays must be fully defined, XLA may read every element, and stale memory there
-        // made the loss NaN after the first step of an EP16 MaxText run
+        // Zero the payload of the rows past the received tokens too (as the intranode kernel does
+        // with clean_recv_payload): JAX arrays must be fully defined, XLA may read every element,
+        // and stale memory there made the loss NaN after the first step of an EP16 MaxText run
         const auto first  = static_cast<int64_t>(num_recv_tokens);
         const auto stride = static_cast<int64_t>(clean_stride);
         const auto tid    = static_cast<int64_t>(sm_id) * num_threads + thread_id;
-        for (int64_t i = first * hidden_int4 + tid; i < static_cast<int64_t>(num_worst_tokens) * hidden_int4;
-             i += stride)
+        for (int64_t i = first * hidden_int4 + tid;
+             i < static_cast<int64_t>(num_worst_tokens) * hidden_int4; i += stride)
             recv_x[i] = make_int4(0, 0, 0, 0);
         if (recv_topk_weights != nullptr)
-            for (int64_t i = first * num_topk + tid; i < static_cast<int64_t>(num_worst_tokens) * num_topk;
-                 i += stride)
+            for (int64_t i = first * num_topk + tid;
+                 i < static_cast<int64_t>(num_worst_tokens) * num_topk; i += stride)
                 recv_topk_weights[i] = 0.0f;
         if (recv_x_scales != nullptr)
-            for (int64_t i = first * num_scales + tid; i < static_cast<int64_t>(num_worst_tokens) * num_scales;
-                 i += stride)
+            for (int64_t i = first * num_scales + tid;
+                 i < static_cast<int64_t>(num_worst_tokens) * num_scales; i += stride)
                 recv_x_scales[i] = 0.0f;
     }
 }
@@ -1298,8 +1299,8 @@ cached_notify(const int rdma_clean_offset, const int rdma_num_int_clean, const i
 
         PRIMUS_TURBO_DEVICE_CHECK(num_rdma_ranks <= kWarpSize);
 
-        // Iterate in reverse order. A block holds at most 1024 / 64 = 16 wavefronts on AMD, so each warp
-        // handles several channels (one warp per channel limited num_sms to 32)
+        // Iterate in reverse order. A block holds at most 1024 / 64 = 16 wavefronts on AMD, so each
+        // warp handles several channels (one warp per channel limited num_sms to 32)
         for (int channel_id = warp_id; lane_id < num_rdma_ranks and channel_id < num_channels;
              channel_id += num_warps) {
             int token_start_idx, token_end_idx;
@@ -1365,7 +1366,8 @@ void cached_notify(int hidden_int4, int num_scales, int num_topk_idx, int num_to
                    int num_max_nvl_chunked_recv_tokens, int **barrier_signal_ptrs, int rank,
                    hipStream_t stream, int64_t num_rdma_bytes, int64_t num_nvl_bytes,
                    bool is_cached_dispatch, bool low_latency_mode) {
-    // at most 1024 threads per block (16 wavefronts of 64 on AMD); the kernel loops warps over channels
+    // at most 1024 threads per block (16 wavefronts of 64 on AMD); the kernel loops warps over
+    // channels
     const int  num_threads    = std::min(1024, std::max(128, kWarpSize * num_channels));
     const auto num_rdma_ranks = num_ranks / NUM_MAX_NVL_PEERS;
 

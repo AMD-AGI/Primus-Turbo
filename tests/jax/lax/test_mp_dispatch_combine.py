@@ -156,19 +156,19 @@ def _check_dispatch(cx, cw, rpm, rank, world_size, num_experts):
 
     recv_size = int(rpm[world_size - 1][rank])
 
-    assert np.allclose(
-        np.amin(cx[:recv_size], axis=1), np.amax(cx[:recv_size], axis=1)
-    ), f"Rank {rank}: received tokens should be constant per row"
+    assert np.allclose(np.amin(cx[:recv_size], axis=1), np.amax(cx[:recv_size], axis=1)), (
+        f"Rank {rank}: received tokens should be constant per row"
+    )
 
     start = 0
     for src in range(world_size):
         end = int(rpm[src][rank])
-        assert (
-            cx[start:end, :].astype(np.int32) - src
-        ).sum() == 0, f"Rank {rank}: tokens from src={src} should carry value {src}"
-        assert (
-            cw[start:end, :].astype(np.int32) - src
-        ).sum() == 0, f"Rank {rank}: weights from src={src} should carry value {src}"
+        assert (cx[start:end, :].astype(np.int32) - src).sum() == 0, (
+            f"Rank {rank}: tokens from src={src} should carry value {src}"
+        )
+        assert (cw[start:end, :].astype(np.int32) - src).sum() == 0, (
+            f"Rank {rank}: weights from src={src} should carry value {src}"
+        )
         start = end
 
 
@@ -337,7 +337,7 @@ def _worker_recv_padding_rows_zero(rank, world_size):
         assert (np.array(recv_x)[n:].view(np.uint16) == 0).all(), f"Rank {rank}: recv_x padding rows not zero"
         assert (np.array(recv_w)[n:] == 0).all(), f"Rank {rank}: recv_topk_weights padding rows not zero"
 
-        _, vjp_fn = jax.vjp(lambda y: moe_combine(y, handle), recv_x)
+        _, vjp_fn = jax.vjp(lambda y, h=handle: moe_combine(y, h), recv_x)
         junk = jnp.full((256 * 2**20,), jnp.nan, jnp.bfloat16).block_until_ready()
         del junk
         (g,) = vjp_fn(jnp.ones((x.shape[0], x.shape[1]), x.dtype))
@@ -411,9 +411,9 @@ def _worker_eval_shape_after_setup(rank, world_size):
     weights_shape = jax_mod.ShapeDtypeStruct((_NUM_TOKENS, _NUM_TOPK), jnp.float32)
 
     out_shape = jax_mod.eval_shape(model_fn, x_shape, idx_shape, weights_shape)
-    assert (
-        out_shape.shape[1] == _HIDDEN
-    ), f"Rank {rank}: expected hidden dim {_HIDDEN}, got {out_shape.shape[1]}"
+    assert out_shape.shape[1] == _HIDDEN, (
+        f"Rank {rank}: expected hidden dim {_HIDDEN}, got {out_shape.shape[1]}"
+    )
 
 
 # ---------------------------------------------------------------------------

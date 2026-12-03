@@ -447,8 +447,8 @@ int64_t quantize_tensorwise_rows_workspace_bytes() {
 template <int BLOCK>
 __launch_bounds__(BLOCK) __global__
     void tensorwise_rows_prologue_kernel(const int32_t *__restrict__ group_lens,
-                                         const int64_t num_groups, const int64_t M,
-                                         const int64_t K, TensorwiseRowsWorkspace *ws) {
+                                         const int64_t num_groups, const int64_t M, const int64_t K,
+                                         TensorwiseRowsWorkspace *ws) {
     __shared__ unsigned long long s_total;
     if (threadIdx.x == 0) {
         s_total = 0ull;
@@ -541,9 +541,9 @@ __launch_bounds__(BLOCK) __global__
     uint32_t w[PACK / 4];
 #pragma unroll
     for (int i = 0; i < PACK / 4; ++i) {
-        const uint32_t lo = quant_cvt_pk<QType, false>(static_cast<float>(ld[4 * i + 0]) * scale,
-                                                       static_cast<float>(ld[4 * i + 1]) * scale,
-                                                       0u);
+        const uint32_t lo =
+            quant_cvt_pk<QType, false>(static_cast<float>(ld[4 * i + 0]) * scale,
+                                       static_cast<float>(ld[4 * i + 1]) * scale, 0u);
         w[i] = quant_cvt_pk<QType, true>(static_cast<float>(ld[4 * i + 2]) * scale,
                                          static_cast<float>(ld[4 * i + 3]) * scale, lo);
     }

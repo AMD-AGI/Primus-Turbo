@@ -4,10 +4,10 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// zero_rows_from: zero rows [n, M) of x [M, ...] in place (the result aliases x), with n read on the
-// device from offsets[offset_index] (clamped to [0, M]). Grouped GEMMs write only the rows of their
-// groups; this defines the rest without the full-buffer memset the host would need otherwise (the
-// number of rows is only known on the device).
+// zero_rows_from: zero rows [n, M) of x [M, ...] in place (the result aliases x), with n read on
+// the device from offsets[offset_index] (clamped to [0, M]). Grouped GEMMs write only the rows of
+// their groups; this defines the rest without the full-buffer memset the host would need otherwise
+// (the number of rows is only known on the device).
 
 #include "jax/extensions.h"
 #include "primus_turbo/common.h"
@@ -41,12 +41,14 @@ ffi::Error ZeroRowsFromFFI(hipStream_t stream, ffi::AnyBuffer x, ffi::Buffer<ffi
                            int64_t offset_index, ffi::Result<ffi::AnyBuffer> out) {
     const auto dims = x.dimensions();
     if (dims.size() == 0)
-        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "zero_rows_from: x must have rank >= 1");
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "zero_rows_from: x must have rank >= 1");
     if (offset_index < 0 || offset_index >= static_cast<int64_t>(offsets.element_count()))
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "zero_rows_from: offset_index out of range");
-    const int64_t M     = dims[0];
-    const int64_t bytes = static_cast<int64_t>(ffi::ByteWidth(x.element_type()) * x.element_count());
+    const int64_t M = dims[0];
+    const int64_t bytes =
+        static_cast<int64_t>(ffi::ByteWidth(x.element_type()) * x.element_count());
     if (M == 0 || bytes == 0)
         return ffi::Error::Success();
     const int64_t row_bytes = bytes / M;
@@ -57,8 +59,8 @@ ffi::Error ZeroRowsFromFFI(hipStream_t stream, ffi::AnyBuffer x, ffi::Buffer<ffi
         PRIMUS_TURBO_CHECK_HIP(hipMemcpyAsync(out->untyped_data(), x.untyped_data(), bytes,
                                               hipMemcpyDeviceToDevice, stream));
     const int64_t row_int4 = row_bytes / 16;
-    const int64_t blocks   = std::min(kZeroRowsMaxBlocks,
-                                      (M * row_int4 + kZeroRowsThreads - 1) / kZeroRowsThreads);
+    const int64_t blocks =
+        std::min(kZeroRowsMaxBlocks, (M * row_int4 + kZeroRowsThreads - 1) / kZeroRowsThreads);
     zero_rows_from_kernel<<<static_cast<unsigned int>(blocks), kZeroRowsThreads, 0, stream>>>(
         reinterpret_cast<int4 *>(out->untyped_data()), offsets.typed_data(), offset_index, M,
         row_int4);
