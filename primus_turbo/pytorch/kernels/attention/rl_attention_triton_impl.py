@@ -92,6 +92,12 @@ def _launch(
     return _Launch(block_m, warps, num_stages or launch.num_stages, waves_per_eu or launch.waves_per_eu)
 
 
+def _max_offset(t: torch.Tensor) -> int:
+    """The largest element offset a view reaches from its first element. Views into a larger buffer
+    (K and V pages interleaved in one cache) reach past their own element count."""
+    return sum((n - 1) * st for n, st in zip(t.shape, t.stride()) if n > 0)
+
+
 def _choose_mode(
     mode: str,
     num_q_blocks: int,
@@ -246,7 +252,7 @@ def rl_attention_fwd_triton(
         SLIDING_WINDOW=_sliding_window(window_left),
         BLOCK_M=launch.block_m,
         BLOCK_Q=block_q,
-        OFFSETS_64=max(k.numel(), v.numel()) >= 2**31,
+        OFFSETS_64=max(_max_offset(k), _max_offset(v)) >= 2**31,
         KV_CACHE_MODIFIER=".cg" if int(max_seqlen_q) <= 1 else "",
         HAS_VIS=has_vis,
     )

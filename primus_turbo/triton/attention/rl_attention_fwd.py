@@ -747,6 +747,10 @@ def attention_fwd_reduce_kernel(
     segments holding the token's own keys are read; the others are no-ops in fused mode too."""
     token = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
+    # Rows past the batch's queries (padding of a captured decode graph) belong to no sequence:
+    # their visibility may hold anything, so they read nothing.
+    if token >= tl.load(cu_q_ptr + num_seqs):
+        return
 
     seq_idx = _find_seq_idx(cu_q_ptr, token, num_seqs, 1, False)
     q_start = tl.load(cu_q_ptr + seq_idx)
