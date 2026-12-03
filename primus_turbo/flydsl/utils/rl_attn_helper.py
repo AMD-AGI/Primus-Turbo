@@ -24,7 +24,9 @@ training, chunked prefill and decode.
 The second change is accuracy: Q stays unscaled in bf16, QK accumulates from zero, and each score
 becomes fma(q.k, log2(e) * softmax_scale, -reference) in fp32 (``_finish_scores``). The stock
 kernel rounds log2(e) * softmax_scale * Q to bf16 before the MFMA instead, which moves logits in
-the hundreds by whole units. The extra fma per score is the cost.
+the hundreds by whole units. The extra fma per score is the cost. Q_PRESCALE (kernel option
+SCORE_SCALE=bf16) restores the stock scoring: Q pre-scaled and rounded to bf16, the reference seeding
+the MFMA accumulator, no per-score op afterwards. The two give different bits.
 
 HAS_VIS adds visibility intervals: query row t sees keys [lo[t], hi[t]] of its own sequence (global
 key indices, converted here by subtracting the sequence's first key). A workgroup walks the tiles
@@ -495,6 +497,7 @@ class DualwaveSwpTraits:
             self.ROWS_PER_WAVE,
             self.SEQ_MAJOR,
             self.KV_CACHE_AUX,
+            self.Q_PRESCALE,
         )
 
 
@@ -524,6 +527,7 @@ def _make_dualwave_swp_traits(
     rows_per_wave=32,
     seq_major=False,
     kv_cache_aux=0,
+    q_prescale=False,
 ):
     """Build gfx950 DUALWAVE_SWP compile-time layout traits."""
     rows_per_wave = int(rows_per_wave)
@@ -624,6 +628,8 @@ def _make_dualwave_swp_traits(
         SEQ_MAJOR=bool(seq_major),
         # Cache-policy bits of paged K / V loads (gfx950: 1 = sc0, 2 = nt); 0 keeps the copy atom.
         KV_CACHE_AUX=int(kv_cache_aux),
+        # Score scaling: False = fp32 after the QK MFMA; True = stock, Q pre-scaled in bf16.
+        Q_PRESCALE=bool(q_prescale),
         VARLEN=varlen,
         CROSS_SEQLEN=cross_seqlen,
         SBHD=bool(sbhd),
@@ -1316,6 +1322,11 @@ class DualwaveKernelContext:
             sq = _fmul(Vec(q_all_scaled_f32), Vec(q_all_scaled_f32), self.fm_fast)
             acc = _reduce_vec_tree(sq, n_half, _fadd, self.fm_fast)
             self.q_norm_sq = _lane_pair_reduce(acc, _fadd, self.fm_fast)
+        if const_expr(traits.Q_PRESCALE):
+            # Stock FlyDSL scoring: Q pre-scaled and rounded to bf16, the reference seeds the MFMA.
+            v_bf16_type = Vec.make_type(traits.K_STEPS_QK * traits.MFMA_LANE_K, self.elem_dtype)
+            q_scaled = llvm.FPTruncOp(v_bf16_type, q_all_scaled_f32).result
+            return Vec(q_scaled, (traits.K_STEPS_QK * traits.MFMA_LANE_K,), self.elem_dtype)
         # The scale is applied to the fp32 scores (_finish_scores), so the MFMA sees Q as stored.
         return Vec(q_all_bf16, (traits.K_STEPS_QK * traits.MFMA_LANE_K,), self.elem_dtype)
 
@@ -1396,13 +1407,20 @@ class DualwaveKernelContext:
                 )
             if const_expr(ks_hi < self.traits.K_STEPS_QK):
                 self._qk_seed = seed
+            if const_expr(self.traits.Q_PRESCALE):
+                if const_expr(self.traits.ROWS_PER_WAVE == 16):
+                    return ((seed, seed), (seed, seed)), seed
+                return (seed, seed), seed
             if const_expr(self.traits.ROWS_PER_WAVE == 16):
                 return ((self.c_zero_acc, self.c_zero_acc), (self.c_zero_acc, self.c_zero_acc)), seed
             return (self.c_zero_v16f32, self.c_zero_v16f32), seed
         return v_s, self._qk_seed
 
     def _finish_scores(self, acc, seed):
-        """fp32 score = q.k * log2(e) * softmax_scale - reference, with one rounding."""
+        """fp32 score = q.k * log2(e) * softmax_scale - reference, with one rounding (Q_PRESCALE: the
+        MFMA already produced it from the pre-scaled Q and the seeded accumulator)."""
+        if const_expr(self.traits.Q_PRESCALE):
+            return acc
         scale = Vec.from_elements([as_mlir_value(self.c_sm_scale_log2e)], fx.Float32).broadcast_to(self.traits.ACC_W)
         return fmath.fma(Vec(acc), scale, Vec(as_mlir_value(seed))).ir_value()
 

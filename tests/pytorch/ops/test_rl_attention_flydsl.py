@@ -355,6 +355,48 @@ def test_long_rollout_matches_training(heads, window, with_sinks):
 
 
 @pytest.mark.parametrize("heads", HEADS[:2])
+@pytest.mark.parametrize("window", [-1, 128])
+def test_bf16_score_scale(heads, window):
+    """SCORE_SCALE=bf16 (stock scoring, Q pre-scaled in bf16): close to the reference on normal data,
+    other bits than fp32, and its own rollout == training: chunked prefill (also split across
+    programs), then decode alone, next to another sequence (packed rows) and split."""
+    hq, hkv, d = heads
+    opts = {**FLY, "SCORE_SCALE": "bf16"}
+    prompt, total = 2950, 3000
+    q, k, v, cu = _varlen([total], hq, hkv, d, BF16, seed=27)
+    sinks = _sinks(hq, 27)
+    training = _train(q, k, v, cu, total, window_left=window, sinks=sinks, kernel_options=opts)
+    pos = torch.arange(total, device=DEVICE)
+    lo = (pos - window).clamp(min=0) if window >= 0 else pos * 0
+    ref = rl_attention_ref(q, k, v, cu, cu, d**-0.5, lo, pos, sinks)
+    torch.testing.assert_close(training.float(), ref, atol=2e-2, rtol=2e-2)
+    assert not _bits_equal(training, _train(q, k, v, cu, total, window_left=window, sinks=sinks))
+    oq, ok, ov, _ = _varlen([3500], hq, hkv, d, BF16, seed=28)
+    k_cache, v_cache, block_table, _ = _paged(torch.cat([k, ok]), torch.cat([v, ov]), _cu([total, 3500]), 64)
+    steps = [(s, min(s + 1000, prompt), m) for s in range(0, prompt, 1000) for m in ("fused", "split")]
+    steps += [(t, t + 1, m) for t in range(prompt, total, 7) for m in ("auto", "split")]
+    for t0, t1, mode in steps:
+        for with_other in (False, True):
+            step_q = torch.cat([q[t0:t1], oq[3000 + t0 % 400 : 3001 + t0 % 400]]) if with_other else q[t0:t1]
+            lens = [t1, 3001 + t0 % 400] if with_other else [t1]
+            q_lens = [t1 - t0, 1] if with_other else [t1 - t0]
+            out = rl_paged_attention_func(
+                step_q, k_cache, v_cache, _cu(q_lens), torch.tensor(lens, dtype=torch.int32, device=DEVICE),
+                block_table[: len(lens)], t1 - t0, max(lens), window_left=window, sinks=sinks,
+                kernel_options={**opts, "MODE": mode},
+            )  # fmt: skip
+            assert _bits_equal(out[: t1 - t0], training[t0:t1]), f"tokens [{t0}, {t1}) {mode} other={with_other}"
+
+
+def test_bf16_score_scale_is_flydsl_only():
+    q, k, v, cu = _varlen([64], 8, 2, 128, BF16, seed=29)
+    with pytest.raises(ValueError, match="SCORE_SCALE"):
+        _train(q, k, v, cu, 64, kernel_options={"BACKEND": "TRITON", "SCORE_SCALE": "bf16"})
+    with pytest.raises(ValueError, match="SCORE_SCALE"):
+        _train(q, k, v, cu, 64, kernel_options={**FLY, "SCORE_SCALE": "fp16"})
+
+
+@pytest.mark.parametrize("heads", HEADS[:2])
 def test_segments_leave_short_sequences_unchanged(heads):
     """A batch with a long sequence runs the segmented build; a short sequence in it must keep the
     bits it has alone (one segment, no merge)."""

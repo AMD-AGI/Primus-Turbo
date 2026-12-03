@@ -92,6 +92,7 @@ overrides them key by key. 0 or `auto` means the default.
 | `TILE_SIZE` | yes | KV tile per inner step (default 64, 32 for D > 128) |
 | `SEGMENT_SIZE` | yes | KV segment length, the split-KV unit (default 1024) |
 | `BACKEND` | yes | `TRITON` (default) or `FLYDSL` (gfx950), see [Backends](#backends) |
+| `SCORE_SCALE` | yes | FLYDSL: `fp32` (default) scales each score in fp32 after the QK MFMA (max error vs fp32 0.015 on logits in the hundreds); `bf16` pre-scales Q in bf16 as Turbo's stock FlyDSL forward does: up to ~1 off on such logits, and on MI355X only 3-5% faster at D=128 (training forward and prefill; decode unchanged) and 0-5% slower at D=64, since the segment state dominates. TRITON takes `fp32` only |
 | `MODE` | no | `auto`, `fused` (one pass) or `split` (split-KV + reduce) |
 | `SPLIT_PROGRAMS` | no | `FLYDSL`: split-KV programs per (sequence, query block, KV head). 0: about 8 programs per CU from the batch, and at least `max_seqlen_k / SEGMENT_SIZE / 8`. Each program walks a run of `ceil(segments / programs)` of its sequence's own segments, computed on the GPU, so a HIP graph captured at a graph-safe `max_seqlen_k` still splits a short context finely |
 | `PACK` | no | `FLYDSL`: `auto`, `on` or `off`, rows as (token, head) of one query group |
@@ -332,8 +333,8 @@ The remaining gaps, and what each would take:
   occupancy the TRITON loop is bound by softmax VALU work (per 64-key tile and wave: 32 MFMAs against
   ~17 exponentials and ~38 packed fp32 operations), with tiles that every row sees already unmasked.
   Closing it needs per-wave control Triton does not expose (a Gluon forward).
-- **Training forward.** FLYDSL's segment state costs it +32% (registers, one wave per SIMD) plus +8%
-  for fp32 score scaling (for large-logit accuracy); fixes listed above.
+- **Training forward.** FLYDSL's segment state costs it +32% (registers, one wave per SIMD); fp32
+  score scaling (large-logit accuracy) adds 3-5% at D=128, which `SCORE_SCALE=bf16` gives back.
 - **Training backward.** Unmasked causal / windowed calls run Turbo's own deterministic FlyDSL
   backward ([routing](#backward-routing)), so the backward matches the reference; calls with a mask
   (per-token visibility) run the Triton RL backward, about 2.4x slower. dsink with `DSINK=exact`

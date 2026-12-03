@@ -30,7 +30,8 @@ and SEGMENT_SIZE that are multiples of 64.
 
 Compared with Turbo's stock FlyDSL forward, scores are scaled in fp32 after the QK MFMA instead of
 pre-scaling Q in bf16, which keeps large logits accurate (max error vs fp32 0.015 instead of up to
-1.2 on logits in the hundreds) at +8% (D=128) / +21% (D=64) causal forward time.
+1.2 on logits in the hundreds) at +8% (D=128) / +21% (D=64) causal forward time. SCORE_SCALE=bf16
+builds the stock scoring instead (a bit-changing option: rollout and training must agree).
 """
 
 import functools
@@ -83,6 +84,7 @@ def num_split_programs(base_programs: int, num_segments: int, device, forced: in
 def _module(
     num_q_heads, num_kv_heads, head_size, cross, vis, page_size, pack, sink, emit_lse, block_m, waves_per_eu,
     segment_tiles, split_mode, wave_rows=32, seq_major=False, kv_cache_aux=0, gqa_merge=None,
+    q_prescale=False,
 ):  # fmt: skip
     from primus_turbo.flydsl.attention.rl_attention_fwd import build_rl_flash_attn_module
 
@@ -109,6 +111,7 @@ def _module(
         seq_major=seq_major,
         kv_cache_aux=kv_cache_aux,
         gqa_merge=gqa_merge,
+        q_prescale=q_prescale,
     )
 
 
@@ -217,6 +220,7 @@ def rl_attention_fwd_flydsl(
     pack: str = "auto",
     wave_rows: int = 0,
     out: Optional[torch.Tensor] = None,
+    score_scale: str = "fp32",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Same contract as rl_attention_fwd_triton. Schedule options (none changes the bits):
     ``block_m`` (64 / 128), ``waves_per_eu`` (1 / 2), ``mode`` ("fused" never splits the keys across
@@ -295,7 +299,7 @@ def rl_attention_fwd_flydsl(
             num_q_heads, num_kv_heads, head_size, not builtin, not builtin, k.shape[1] if paged else 0, pack,
             sinks is not None, bool(return_lse), block_m, wpe, segment_tiles, split_mode, rows,
             SEQ_MAJOR and pack and split_mode != 2, KV_CACHE_AUX if pack else 0,
-            gqa_merge=False if split_mode and not pack else None,
+            gqa_merge=False if split_mode and not pack else None, q_prescale=score_scale == "bf16",
         )  # fmt: skip
 
     kw = {}

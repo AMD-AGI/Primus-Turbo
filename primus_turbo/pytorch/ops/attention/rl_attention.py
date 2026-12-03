@@ -28,6 +28,8 @@ Key             Bits change  Meaning
 TILE_SIZE       yes          KV tile per inner step (default 64, 32 for head size > 128)
 SEGMENT_SIZE    yes          KV segment length, the split-KV unit (default 1024)
 BACKEND         yes          "TRITON" or "FLYDSL" (gfx950)
+SCORE_SCALE     yes          FLYDSL: "fp32" (default) scales scores after the QK MFMA; "bf16" pre-scales
+                             Q in bf16 as stock FlyDSL does (faster, less accurate on large logits)
 MODE            no           "auto", "fused" (one pass) or "split" (split-KV + reduce)
 SPLIT_PROGRAMS  no           FLYDSL: split-KV programs per (sequence, query block, KV head)
 PACK            no           FLYDSL: "auto", "on" or "off" — (token, head) rows of one query group
@@ -104,7 +106,7 @@ _INT_OPTIONS = (
     "SPLIT_PROGRAMS",
     "WAVE_ROWS",
 )
-KERNEL_OPTIONS = _INT_OPTIONS + ("MODE", "PACK", "BACKEND", "DSINK")
+KERNEL_OPTIONS = _INT_OPTIONS + ("MODE", "PACK", "BACKEND", "DSINK", "SCORE_SCALE")
 
 
 @dataclass(frozen=True)
@@ -121,6 +123,7 @@ class _Options:
     pack: str = "auto"
     backend: str = "TRITON"
     dsink: str = "fast"
+    score_scale: str = "fp32"
 
     def fwd_args(self) -> tuple:
         """In the order of rl_attention_fwd_impl's trailing arguments, after ``return_lse``."""
@@ -136,6 +139,7 @@ class _Options:
             self.pack,
             self.wave_rows,
             self.backend,
+            self.score_scale,
         )
 
 
@@ -159,6 +163,10 @@ def _merge_options(options: dict, source: str, into: dict) -> dict:
             value = str(value).lower()
             if value not in ("auto", "on", "off"):
                 raise ValueError(f"{source} PACK must be auto, on or off, got {value!r}")
+        elif key == "SCORE_SCALE":
+            value = str(value).lower()
+            if value not in ("fp32", "bf16"):
+                raise ValueError(f"{source} SCORE_SCALE must be fp32 or bf16, got {value!r}")
         elif key == "DSINK":
             value = str(value).lower()
             if value not in ("fast", "exact"):
@@ -204,6 +212,7 @@ def _resolve_options(kernel_options: Optional[dict]) -> _Options:
         pack=merged.get("PACK", "auto"),
         backend=merged.get("BACKEND", "TRITON"),
         dsink=merged.get("DSINK", "fast"),
+        score_scale=merged.get("SCORE_SCALE", "fp32"),
     )
 
 

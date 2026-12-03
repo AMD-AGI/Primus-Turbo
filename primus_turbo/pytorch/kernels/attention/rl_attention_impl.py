@@ -115,6 +115,7 @@ def rl_attention_fwd_impl(
     pack: str,
     wave_rows: int,
     backend: str,
+    score_scale: str = "fp32",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """out [num_tokens, Hq, Dv] and the natural-log LSE [num_tokens, Hq] fp32 (shape [0] unless
     ``return_lse``)."""
@@ -144,6 +145,7 @@ def rl_attention_fwd_impl(
         split_programs=split_programs,
         pack=pack,
         wave_rows=wave_rows,
+        score_scale=score_scale,
     )
     return _select(backend, **kwargs).fwd(**kwargs)
 
@@ -152,7 +154,7 @@ def rl_attention_fwd_impl(
 def _rl_attention_fwd_impl_meta(
     q, k, v, cu_seqlens_q, cu_seqlens_k, seq_lens, block_table, max_seqlen_q, max_seqlen_k,
     softmax_scale, window_left, vis_lo, vis_hi, sinks, return_lse, mode, tile_size, segment_size,
-    block_m, num_warps, num_stages, waves_per_eu, split_programs, pack, wave_rows, backend,
+    block_m, num_warps, num_stages, waves_per_eu, split_programs, pack, wave_rows, backend, score_scale="fp32",
 ):  # fmt: skip
     num_tokens, num_q_heads, _ = q.shape
     lse_shape = (num_tokens, num_q_heads) if return_lse else (0,)
@@ -187,6 +189,7 @@ def rl_attention_fwd_out_impl(
     pack: str,
     wave_rows: int,
     backend: str,
+    score_scale: str = "fp32",
 ) -> None:
     """The forward written into ``out`` [num_tokens, Hq, Dv], a caller's buffer (no LSE)."""
     kwargs = dict(
@@ -215,6 +218,7 @@ def rl_attention_fwd_out_impl(
         split_programs=split_programs,
         pack=pack,
         wave_rows=wave_rows,
+        score_scale=score_scale,
     )
     _select(backend, **kwargs).fwd(out=out, **kwargs)
 
@@ -223,7 +227,7 @@ def rl_attention_fwd_out_impl(
 def _rl_attention_fwd_out_impl_meta(
     out, q, k, v, cu_seqlens_q, cu_seqlens_k, seq_lens, block_table, max_seqlen_q, max_seqlen_k,
     softmax_scale, window_left, vis_lo, vis_hi, sinks, mode, tile_size, segment_size,
-    block_m, num_warps, num_stages, waves_per_eu, split_programs, pack, wave_rows, backend,
+    block_m, num_warps, num_stages, waves_per_eu, split_programs, pack, wave_rows, backend, score_scale="fp32",
 ):  # fmt: skip
     return None
 

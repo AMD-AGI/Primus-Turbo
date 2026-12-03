@@ -170,6 +170,7 @@ def rl_attention_fwd_triton(
     pack: str = "auto",
     wave_rows: int = 0,
     out: Optional[torch.Tensor] = None,
+    score_scale: str = "fp32",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Forward over a paged cache (``block_table`` and ``seq_lens``) or contiguous K/V
     (``cu_seqlens_k``). With visibility, ``cu_seqlens_k`` gives each sequence's first global key
@@ -199,6 +200,8 @@ def rl_attention_fwd_triton(
     tile_size, segment_size = reduce_order(head_size, tile_size, segment_size)
     if mode not in ("auto", "fused", "split"):
         raise ValueError(f"MODE must be auto, fused or split, got {mode!r}")
+    if score_scale != "fp32":
+        raise ValueError(f"the TRITON RL backend scales scores in fp32 only (SCORE_SCALE=fp32), got {score_scale!r}")
     num_segments = triton.cdiv(max(int(max_seqlen_k), 1), segment_size)
     if mode == "auto" and 0 <= window_left and window_left + int(max_seqlen_q) <= segment_size:
         mode = "fused"  # the window reads at most two segments; split programs would find no keys

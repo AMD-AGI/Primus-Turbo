@@ -82,6 +82,7 @@ def build_rl_flash_attn_module(
     rows_per_wave=32,
     seq_major=False,
     kv_cache_aux=0,
+    q_prescale=False,
 ):
     """Build a DUALWAVE_SWP flash_attn launcher for D=64/128 bf16/f16 on gfx950.
 
@@ -131,6 +132,7 @@ def build_rl_flash_attn_module(
         rows_per_wave=rows_per_wave,
         seq_major=seq_major,
         kv_cache_aux=kv_cache_aux,
+        q_prescale=q_prescale,
     )
     # The wrapper converts every call except plain causal training into visibility intervals before
     # launching the kernel, so every packed decode and every paged prefill has has_vis set.
