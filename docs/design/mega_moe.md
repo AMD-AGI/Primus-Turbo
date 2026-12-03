@@ -91,9 +91,10 @@ the activation stays unweighted, and `p` multiplies each expert row after its no
 
 **Where the norm runs.** The norm needs a whole row of H columns, and a GEMM tile holds 256 of them. The
 combine's fold already reads whole rows: it waits for every tile of a token's rows on this rank, sums them
-and pushes one row to the token's rank. With the post norm the fold reads each routed row twice. The
-first pass gives the sum of squares, and the second sums the normalized, weighted rows in f32, in the same
-order as the plain fold. Per routed row, in bf16 like a separate norm kernel would round:
+and pushes one row to the token's rank. With the post norm the fold takes a token's present route rows one at
+a time and reads each once: it sums the row's squares across the wave, then adds the normalized, weighted row
+to the f32 sum, in the same order as the plain fold. Per routed row, in bf16 like a separate norm kernel would
+round:
 
 ```
 s    = round(z * (1 + w))
@@ -101,8 +102,13 @@ rstd = 1 / sqrt(mean(s * s) + eps)          (f32, stored per row for the backwar
 row  = round(round(s * rstd) * p)
 ```
 
-The norm costs no kernel or pass over memory of its own, and keeps the combine overlapped with the GEMM.
-The fold reads each routed row one more time than the plain fold does.
+The norm adds no kernel and no pass over memory of its own, but it is not free: the fold now reduces and
+normalizes every routed row on the combine workgroups, so it can trail the GEMM instead of hiding behind it.
+With the post norm the combine gets 64 workgroups instead of 32 on long-K shapes. On 8 × MI355X (EP8, 4096
+tokens per rank, H = I = 4096, 16 experts per rank, top-8) the stage2 forward takes 1.51 ms against 1.41 ms
+without the norm under uniform routing, and 14.4 ms against 9.4 ms when a few experts take most routes (the hot
+rank folds several times the rows). The stage2 backward takes 3.23 ms against 2.59 ms (uniform), mostly the
+exposed dy dispatch and the separate norm pass.
 
 **Backward.** The dy rows go to the expert ranks with `dispatch_only_bf16_flydsl_kernel`: the
 dispatch side of `dispatch_grouped_gemm` without its GEMM (layout `"dispatch"`), plus one block that waits
@@ -115,7 +121,7 @@ dispatch is not hidden behind that GEMM as in the standard backward. A Triton ke
 - the L2 output's gradient through the norm;
 - per-program partials of the norm weight's gradient.
 
-The L2 dgrad runs as Turbo's grouped GEMM over the pool (whole 256-row blocks per expert). The SwiGLU backward
+The L2 dgrad runs as the FlyDSL grouped NN GEMM over the pool (whole 256-row blocks per expert). The SwiGLU backward
 then runs unweighted (`scale=None`) and also returns the activation, bit-identical to the forward's, which dW2
 (the variable-K wgrad) reads.
 

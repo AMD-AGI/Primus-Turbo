@@ -521,8 +521,8 @@ def fused_mega_moe_stage2(
     ``post_norm_weight`` [H] (gfx950, bf16, no biases): a per-expert output norm with the routing weight applied
     after it (a latent MoE such as Muse Spark's), ``y = sum_k round(n_k * p_k)`` with
     ``n = round(RMSNorm(round((act @ w2^T) * (1 + post_norm_weight)), post_norm_eps))`` and ``act`` unweighted; the
-    norm weight gets its gradient. The norm runs per row in the fused GEMM + combine's fold, so it keeps the
-    combine's overlap with the GEMM. Beyond the standard path's saved tensors the backward keeps the L2 output
+    norm weight gets its gradient. The norm runs per row in the fused GEMM + combine's fold (no kernel or memory
+    pass of its own, but more work for the combine: see the MegaMoE design doc for its cost). Beyond the standard path's saved tensors the backward keeps the L2 output
     (``[pool rows, hidden]`` bf16 per layer, the norm's backward needs the whole row) and the norm's rstd; the
     activation is recomputed, as in the standard path. ``post_norm_recompute`` drops the L2 output too and
     recomputes it with the generic grouped GEMM (one more GEMM).
