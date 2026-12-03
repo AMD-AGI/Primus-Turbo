@@ -35,6 +35,7 @@ from primus_turbo.pytorch.kernels.attention.sparse_mla_impl import (
     SparseMlaFwdDispatcher,
 )
 from primus_turbo.pytorch.ops import flash_attn_fp8_func, flash_attn_func, sparse_mla_func
+from primus_turbo.pytorch.ops.attention import flash_attn_interface
 from primus_turbo.pytorch.ops.attention.attention_utils import (
     _infer_qkv_format,
     block_scaling_node,
@@ -178,6 +179,161 @@ def test_gluon_eligibility_refuses_unsupported_call_features(kwargs, mock_gfx950
 
     with pytest.raises(ValueError, match="cannot handle the given inputs"):
         _resolve_gluon(q, k, v, **kwargs)
+
+
+@pytest.mark.parametrize(("storage", "qkv_format"), [("bshd", "bshd"), ("bhsd", "bhsd")])
+@pytest.mark.parametrize("softmax_scale", [None, 128**-0.5])
+def test_gluon_resolve_accepts_backward_inside_the_backward_envelope(
+    storage, qkv_format, softmax_scale, mock_gfx950_properties, monkeypatch
+):
+    monkeypatch.setattr(attention_gluon_impl, "_gluon_backward_compiler_unsupported_reason", lambda: None)
+    q, k, v = _gluon_tensors(q_shape=(2, 512, 8, 128), kv_shape=(2, 512, 2, 128), storage=storage)
+
+    assert (
+        _resolve_gluon(
+            q, k, v, causal=True, qkv_format=qkv_format, softmax_scale=softmax_scale, needs_backward=True
+        )
+        == BackendType.GLUON
+    )
+
+
+@pytest.mark.parametrize(
+    ("q_shape", "kv_shape", "kwargs", "compiler_reason"),
+    [
+        pytest.param((2, 512, 8, 64), (2, 512, 2, 64), {}, None, id="head-dim-64"),
+        pytest.param((2, 512, 8, 192), (2, 512, 2, 192), {}, None, id="head-dim-192"),
+        pytest.param((2, 512, 8, 128), (2, 768, 2, 128), {}, None, id="cross-attention"),
+        pytest.param((2, 384, 8, 128), (2, 384, 2, 128), {}, None, id="seqlen-not-multiple-of-256"),
+        pytest.param((2, 128, 8, 128), (2, 128, 2, 128), {}, None, id="seqlen-below-256"),
+        pytest.param((2, 512, 8, 128), (2, 512, 2, 128), {"softmax_scale": 0.125}, None, id="scale"),
+        pytest.param(
+            (2, 512, 8, 128), (2, 512, 2, 128), {"softmax_scale": float("nan")}, None, id="nan-scale"
+        ),
+        pytest.param((2, 512, 8, 128), (2, 512, 2, 128), {"deterministic": True}, None, id="deterministic"),
+        pytest.param((1, 131072, 128, 128), (1, 131072, 128, 128), {}, None, id="batch-entry-over-2gib"),
+        pytest.param((2, 512, 8, 128), (2, 512, 2, 128), {}, "no llvm_cl_opts", id="compiler"),
+    ],
+)
+def test_gluon_resolve_refuses_backward_outside_the_backward_envelope(
+    q_shape, kv_shape, kwargs, compiler_reason, mock_gfx950_properties, monkeypatch
+):
+    monkeypatch.setattr(
+        attention_gluon_impl, "_gluon_backward_compiler_unsupported_reason", lambda: compiler_reason
+    )
+    q, k, v = _gluon_tensors(q_shape=q_shape, kv_shape=kv_shape)
+
+    # The same call without gradients stays a Gluon forward.
+    assert _resolve_gluon(q, k, v, causal=False, **kwargs) == BackendType.GLUON
+    with pytest.raises(ValueError, match="cannot handle the given inputs"):
+        _resolve_gluon(q, k, v, causal=False, needs_backward=True, **kwargs)
+
+
+@pytest.mark.parametrize("qkv_format", ["bshd", "bhsd"])
+def test_gluon_backward_wrapper_passes_bhsd_views_and_returns_caller_layout(
+    qkv_format, gluon_cuda_device, monkeypatch
+):
+    calls = []
+
+    def raw_backward(q, k, v, o, do, lse, causal=False):
+        calls.append(
+            {
+                "shapes": tuple(t.shape for t in (q, k, v, o, do)),
+                "do_stride": do.stride(),
+                "o_stride": o.stride(),
+                "aligned": all(t.data_ptr() % 16 == 0 for t in (q, k, do)),
+                "causal": causal,
+            }
+        )
+        return tuple(torch.full_like(t, fill) for t, fill in ((q, 1.0), (k, 2.0), (v, 3.0)))
+
+    def import_raw(module_name):
+        assert module_name == "primus_turbo.gluon.attention.flash_attn_bwd_gfx950"
+        return SimpleNamespace(flash_attn_gluon_backward_raw=raw_backward)
+
+    monkeypatch.setattr(attention_gluon_impl, "_import_module", import_raw)
+
+    def make(seqlen, heads):
+        if qkv_format == "bshd":
+            return torch.empty((2, seqlen, heads, 128), device=gluon_cuda_device, dtype=torch.bfloat16)
+        return torch.empty((2, heads, seqlen, 128), device=gluon_cuda_device, dtype=torch.bfloat16).transpose(
+            1, 2
+        )
+
+    q, k, v, out = make(256, 4), make(256, 2), make(256, 2), make(256, 4)
+    lse = torch.empty((2, 4, 256), device=gluon_cuda_device, dtype=torch.float32)
+    # A gradient in neither storage order: the wrapper must hand the kernel one it can read.
+    dout = torch.ones((1, 1, 1, 1), device=gluon_cuda_device, dtype=torch.bfloat16).expand(2, 256, 4, 128)
+
+    dq, dk, dv = attention_gluon_impl.flash_attn_gluon_backward_impl(dout, q, k, v, out, lse, causal=True)
+
+    assert calls[0]["shapes"] == (
+        (2, 4, 256, 128),
+        (2, 2, 256, 128),
+        (2, 2, 256, 128),
+        (2, 4, 256, 128),
+        (2, 4, 256, 128),
+    )
+    assert calls[0]["do_stride"] == (4 * 256 * 128, 256 * 128, 128, 1)
+    assert calls[0]["aligned"] is True
+    assert calls[0]["causal"] is True
+    for grad, source, fill in ((dq, q, 1.0), (dk, k, 2.0), (dv, v, 3.0)):
+        assert grad.shape == source.shape
+        assert grad.stride() == source.stride()
+        assert grad.dtype == source.dtype
+        assert bool((grad == fill).all())
+
+    # A gradient the kernel can read is passed through without a copy: in the forward output's
+    # layout, and in the other storage order too (dO has its own strides).
+    calls.clear()
+    attention_gluon_impl.flash_attn_gluon_backward_impl(torch.ones_like(out), q, k, v, out, lse)
+    assert calls[0]["do_stride"] == calls[0]["o_stride"]
+    assert calls[0]["causal"] is False
+
+    calls.clear()
+    if qkv_format == "bshd":
+        other_order = torch.ones((2, 4, 256, 128), device=gluon_cuda_device, dtype=torch.bfloat16).transpose(
+            1, 2
+        )
+    else:
+        other_order = torch.ones((2, 256, 4, 128), device=gluon_cuda_device, dtype=torch.bfloat16)
+    attention_gluon_impl.flash_attn_gluon_backward_impl(other_order, q, k, v, out, lse)
+    assert calls[0]["do_stride"] == other_order.transpose(1, 2).stride()
+    assert calls[0]["do_stride"] != calls[0]["o_stride"]
+
+
+@pytest.mark.parametrize(
+    ("shape", "stride", "readable"),
+    [
+        pytest.param((2, 4, 256, 128), (4 * 256 * 128, 256 * 128, 128, 1), True, id="contiguous"),
+        pytest.param((2, 4, 256, 128), (4 * 256 * 128, 128, 4 * 128, 1), True, id="other-storage-order"),
+        pytest.param((2, 4, 256, 128), (0, 0, 0, 0), False, id="expanded"),
+        pytest.param((2, 4, 256, 128), (4 * 256 * 256, 256 * 256, 256, 2), False, id="strided-head-dim"),
+        pytest.param((2, 4, 256, 128), (4 * 256 * 136, 256 * 136, 136, 1), False, id="rows-not-16-aligned"),
+        # One batch entry spans 255 * 2**23 elements: beyond signed 32-bit byte offsets.
+        pytest.param((1, 1, 256, 128), (256 * 2**23, 256 * 2**23, 2**23, 1), False, id="span-over-2gib"),
+    ],
+)
+def test_gluon_backward_wrapper_copies_a_gradient_the_kernel_cannot_address(shape, stride, readable):
+    tensor = SimpleNamespace(shape=shape, stride=lambda dim=None: stride if dim is None else stride[dim])
+    tensor.element_size = lambda: 2
+
+    assert attention_gluon_impl._kernel_can_read(tensor) is readable
+
+
+def test_gluon_backward_fake_matches_input_layouts():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        q = torch.empty((2, 8, 256, 128), device="cuda", dtype=torch.float16).transpose(1, 2)
+        k = torch.empty((2, 256, 2, 128), device="cuda", dtype=torch.float16)
+        v = torch.empty((2, 256, 2, 128), device="cuda", dtype=torch.float16)
+        lse = torch.empty((2, 8, 256), device="cuda", dtype=torch.float32)
+        grads = attention_gluon_impl.flash_attn_gluon_backward_impl(torch.empty_like(q), q, k, v, q, lse)
+
+    for grad, source in zip(grads, (q, k, v)):
+        assert grad.shape == source.shape
+        assert grad.stride() == source.stride()
+        assert grad.dtype == source.dtype
 
 
 def test_gluon_wrapper_bshd_returns_contiguous_output_on_current_stream(gluon_cuda_device, fake_gluon_raw):
@@ -389,7 +545,7 @@ def test_gluon_compiler_capability_error_names_gluon_and_triton(monkeypatch):
     assert error.value.__cause__ is import_error
 
 
-def test_gluon_forward_only_allows_requires_grad_inputs_under_no_grad(fake_public_gluon_launcher):
+def test_gluon_allows_requires_grad_inputs_under_no_grad(fake_public_gluon_launcher):
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     with FakeTensorMode():
@@ -402,14 +558,49 @@ def test_gluon_forward_only_allows_requires_grad_inputs_under_no_grad(fake_publi
     assert out.requires_grad is False
 
 
-def test_gluon_grad_mode_rejects_backward_before_launch(fake_public_gluon_launcher):
+def test_gluon_grad_mode_rejects_unsupported_backward_before_launch(fake_public_gluon_launcher):
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     with FakeTensorMode(), torch.enable_grad():
+        # Head dim 64: a valid Gluon forward that the Gluon backward does not cover.
         q, k, v = _fake_public_gluon_tensors((False, True, False))
 
         with pytest.raises(ValueError, match="backend GLUON cannot handle the given inputs"):
             flash_attn_func(q, k, v, causal=False)
+
+
+@pytest.mark.parametrize("requires_grad", [(True, True, True), (False, True, False), (True, False, False)])
+def test_gluon_grad_mode_runs_forward_and_backward_on_gluon(
+    requires_grad, fake_public_gluon_launcher, monkeypatch
+):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    backward_calls = []
+
+    def backward(dout, q, k, v, out, lse, causal=False):
+        backward_calls.append((dout.shape, out.shape, lse.shape, causal))
+        return tuple(
+            torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device) for t in (q, k, v)
+        )
+
+    monkeypatch.setattr(flash_attn_interface, "flash_attn_gluon_backward_impl", backward)
+    monkeypatch.setattr(attention_gluon_impl, "_gluon_backward_compiler_unsupported_reason", lambda: None)
+
+    with FakeTensorMode(), torch.enable_grad():
+        q, k, v = (
+            torch.empty(shape, device="cuda", dtype=torch.bfloat16, requires_grad=grad)
+            for shape, grad in zip(((2, 256, 8, 128), (2, 256, 2, 128), (2, 256, 2, 128)), requires_grad)
+        )
+        out = flash_attn_func(q, k, v, causal=True)
+        assert out.requires_grad
+        out.backward(torch.empty_like(out))
+
+        for tensor, grad in zip((q, k, v), requires_grad):
+            assert (tensor.grad is not None) == grad
+            if grad:
+                assert tensor.grad.shape == tensor.shape
+
+    assert backward_calls == [((2, 256, 8, 128), (2, 256, 8, 128), (2, 8, 256), True)]
 
 
 def test_gluon_return_lse_preserves_the_public_return_contract(fake_public_gluon_launcher):
@@ -438,7 +629,7 @@ def test_gluon_return_attn_probs_is_strictly_rejected_before_launch(
             flash_attn_func(q, k, v, causal=False, return_attn_probs=True)
 
 
-def test_gluon_lifecycle_direct_apply_rejects_backward_before_launch_under_optimize():
+def test_gluon_lifecycle_direct_apply_rejects_unsupported_backward_before_launch_under_optimize():
     script = r"""
 import torch
 from primus_turbo.pytorch.core.backend import BackendType
@@ -459,7 +650,7 @@ try:
         False, False, False, True, 1, None, "bshd", BackendType.GLUON,
     )
 except RuntimeError as error:
-    if str(error) != "gluon flash-attn is forward-only; Q/K/V backward is not implemented":
+    if str(error) != "gluon flash-attn backward is unsupported: head dim must be 128, got 8":
         raise AssertionError("optimized direct Gluon apply used the wrong error")
 else:
     raise AssertionError("optimized direct Gluon apply did not reject backward")
@@ -549,6 +740,271 @@ def test_gluon_correctness_gfx950(
     assert output_snr > 40.0, f"Gluon output SNR {output_snr:.2f} dB is not above 40 dB"
     torch.testing.assert_close(output.float(), output_ref, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(lse, lse_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "qkv_format", "causal", "batch", "seqlen", "num_heads_q", "num_heads_kv"),
+    [
+        pytest.param(torch.bfloat16, "bshd", True, 2, 512, 4, 2, id="bf16-bshd-causal-gqa"),
+        pytest.param(torch.bfloat16, "bhsd", False, 1, 1024, 8, 8, id="bf16-bhsd-noncausal-mha"),
+        pytest.param(torch.float16, "bshd", False, 3, 256, 6, 2, id="fp16-bshd-noncausal-gqa3"),
+        pytest.param(torch.float16, "bhsd", True, 2, 512, 4, 4, id="fp16-bhsd-causal-mha"),
+    ],
+)
+def test_gluon_backward_correctness_gfx950(
+    dtype, qkv_format, causal, batch, seqlen, num_heads_q, num_heads_kv
+):
+    device = _gfx950_device_for_test()
+    reason = attention_gluon_impl.flash_attn_gluon_backward_unsupported_reason(
+        torch.empty((batch, seqlen, num_heads_q, 128)),
+        torch.empty((batch, seqlen, num_heads_kv, 128)),
+        torch.empty((batch, seqlen, num_heads_kv, 128)),
+    )
+    if reason is not None:
+        pytest.skip(f"Gluon backward is unavailable here: {reason}")
+    generator = torch.Generator(device=device).manual_seed(20261201)
+
+    # The first call records and checks a launch plan, the later ones replay it: fresh values
+    # each time, so a replay that kept reading the first call's tensors could not pass.
+    for _ in range(3):
+        q, k, v = _make_gluon_runtime_inputs(
+            batch=batch,
+            seqlen_q=seqlen,
+            seqlen_kv=seqlen,
+            num_heads_q=num_heads_q,
+            num_heads_kv=num_heads_kv,
+            head_dim=128,
+            qkv_format=qkv_format,
+            dtype=dtype,
+            device=device,
+            generator=generator,
+        )
+        _require_exact_gfx950(q)
+        dout = torch.randn(q.shape, dtype=dtype, device=device, generator=generator)
+
+        q_ref, k_ref, v_ref = (t.float().requires_grad_(True) for t in (q, k, v))
+        output_ref, _ = _gluon_attention_fp32_reference(q_ref, k_ref, v_ref, None, causal)
+        output_ref.backward(dout.float())
+
+        q, k, v = (t.requires_grad_(True) for t in (q, k, v))
+        with _pinned_gluon_backend():
+            output = flash_attn_func(q, k, v, causal=causal)
+            output.backward(dout)
+        torch.cuda.synchronize(device)
+
+        assert compute_snr(output_ref, output) > 40.0
+        for name, tensor, reference in (("dq", q, q_ref), ("dk", k, k_ref), ("dv", v, v_ref)):
+            grad = tensor.grad
+            assert grad.dtype == dtype
+            assert grad.shape == tensor.shape
+            assert grad.stride() == tensor.stride(), f"{name} must come back in the caller's storage order"
+            assert torch.isfinite(grad).all()
+            grad_snr = compute_snr(reference.grad, grad)
+            assert grad_snr > 40.0, f"Gluon {name} SNR {grad_snr:.2f} dB is not above 40 dB"
+
+
+def _gluon_backward_or_skip(device):
+    reason = attention_gluon_impl.flash_attn_gluon_backward_unsupported_reason(
+        *(torch.empty((2, 512, heads, 128)) for heads in (4, 2, 2))
+    )
+    if reason is not None:
+        pytest.skip(f"Gluon backward is unavailable here: {reason}")
+    from primus_turbo.gluon.attention import launch_plan
+
+    launch_plan.clear()
+    generator = torch.Generator(device=device).manual_seed(20261202)
+
+    def inputs(heads_kv=2):
+        return tuple(
+            torch.randn((2, 512, heads, 128), dtype=torch.bfloat16, device=device, generator=generator)
+            for heads in (4, heads_kv, heads_kv, 4)
+        )
+
+    def grads(q, k, v, dout, shared=False):
+        q = q.detach().clone().requires_grad_(True)
+        k, v = (q, q) if shared else (t.detach().clone().requires_grad_(True) for t in (k, v))
+        with _pinned_gluon_backend():
+            flash_attn_func(q, k, v, causal=True).backward(dout)
+        torch.cuda.synchronize(device)
+        return q.grad, k.grad, v.grad
+
+    def reference(q, k, v, dout):
+        q, k, v = (t.float().requires_grad_(True) for t in (q, k, v))
+        _gluon_attention_fp32_reference(q, k, v, None, True)[0].backward(dout.float())
+        return q.grad, k.grad, v.grad
+
+    return launch_plan, inputs, grads, reference
+
+
+def test_gluon_backward_fp16_partial_sums_do_not_overflow_gfx950():
+    device = _gfx950_device_for_test()
+    _gluon_backward_or_skip(device)
+    dtype, seqlen = torch.float16, 512
+    generator = torch.Generator(device=device).manual_seed(20261203)
+
+    def grads(q, k, v, dout):
+        q, k, v = (t.requires_grad_(True) for t in (q, k, v))
+        with _pinned_gluon_backend():
+            flash_attn_func(q, k, v, causal=False).backward(dout)
+        torch.cuda.synchronize(device)
+        return q.grad, k.grad, v.grad
+
+    # dQ: the two 256-row key tiles contribute opposite values, each beyond the FP16 range.
+    q = 0.1 * torch.randn((1, seqlen, 1, 128), dtype=dtype, device=device, generator=generator)
+    half = 1.0 + torch.randn((1, 256, 1, 128), dtype=dtype, device=device, generator=generator)
+    k = torch.cat([half, half], dim=1)
+    ones = torch.ones((1, 256, 1, 128), dtype=dtype, device=device)
+    v = torch.cat([ones, -ones], dim=1)
+    dq, dk, dv = grads(q, k, v, torch.full((1, seqlen, 1, 128), 2e4, dtype=dtype, device=device))
+    assert torch.isfinite(dq).all() and torch.isfinite(dk).all() and torch.isfinite(dv).all()
+    # The exact answer is zero; the two tiles cancel at about 1e5 in a BF16 scratch.
+    assert dq.float().abs().max() < 4096.0
+
+    # dK/dV: the two query heads of one KV head carry opposite gradients, each beyond the
+    # FP16 range once summed over the queries (every query attends key 0).
+    q = torch.zeros((1, seqlen, 2, 128), dtype=dtype, device=device)
+    q[..., 0] = 60.0
+    k = torch.zeros((1, seqlen, 1, 128), dtype=dtype, device=device)
+    k[:, 0, :, 0] = 2.0
+    v = torch.randn((1, seqlen, 1, 128), dtype=dtype, device=device, generator=generator)
+    dout = torch.zeros((1, seqlen, 2, 128), dtype=dtype, device=device)
+    dout[:, :, 0] = 300.0
+    dout[:, :, 1] = -300.0
+    dq, dk, dv = grads(q, k, v, dout)
+    assert torch.isfinite(dq).all() and torch.isfinite(dk).all() and torch.isfinite(dv).all()
+    assert dv.float().abs().max() == 0.0
+
+
+def test_gluon_backward_launch_plan_check_leaves_the_random_stream_alone_gfx950():
+    device = _gfx950_device_for_test()
+    launch_plan, inputs, grads, _ = _gluon_backward_or_skip(device)
+
+    case = inputs()
+    with torch.cuda.device(device):
+        torch.cuda.manual_seed(1234)
+        expected = torch.rand(8, device=device)
+        torch.cuda.manual_seed(1234)
+        grads(*case)  # a cache miss: records and checks a plan
+        assert launch_plan.stats()["recorded"] >= 1
+        assert torch.equal(torch.rand(8, device=device), expected)
+
+
+def test_gluon_backward_runs_inside_a_cuda_graph_capture_gfx950():
+    device = _gfx950_device_for_test()
+    launch_plan, inputs, grads, reference = _gluon_backward_or_skip(device)
+
+    q, k, v, dout = inputs()
+    grads(q, k, v, dout)  # compile outside the capture
+    launch_plan.clear()  # ... but meet the capture with no plan for this signature
+    before = launch_plan.stats()
+    with torch.cuda.device(device):
+        q, k, v = (t.requires_grad_(True) for t in (q, k, v))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph), _pinned_gluon_backend():
+            out = flash_attn_func(q, k, v, causal=True)
+            dq, dk, dv = torch.autograd.grad(out, (q, k, v), dout)
+        # The plan check reads results back and synchronizes: not during a capture.
+        after = launch_plan.stats()
+        assert (after["recorded"], after["rejected"], after["plans"]) == (
+            before["recorded"],
+            before["rejected"],
+            0,
+        )
+        graph.replay()
+        torch.cuda.synchronize(device)
+    for name, grad, ref in zip(
+        ("dq", "dk", "dv"), (dq, dk, dv), reference(q.detach(), k.detach(), v.detach(), dout)
+    ):
+        assert compute_snr(ref, grad) > 40.0, f"{name} is wrong after a graph replay"
+
+
+def test_gluon_backward_launch_plan_survives_a_zero_gradient_first_call_gfx950():
+    device = _gfx950_device_for_test()
+    launch_plan, inputs, grads, reference = _gluon_backward_or_skip(device)
+
+    # The first call of a signature decides whether it gets a plan. A zero gradient makes
+    # every output zero, and inputs sharing one storage are not what later calls pass.
+    q, _, _, dout = inputs(heads_kv=4)
+    grads(q, q, q, torch.zeros_like(dout), shared=True)
+    grads(q, q, q, torch.zeros_like(dout), shared=True)
+
+    for _ in range(3):
+        q, k, v, dout = inputs(heads_kv=4)
+        for name, grad, ref in zip(("dq", "dk", "dv"), grads(q, k, v, dout), reference(q, k, v, dout)):
+            assert compute_snr(ref, grad) > 40.0, f"{name} is wrong after a zero-gradient first call"
+    assert launch_plan.stats()["hits"] > 0
+
+
+def test_gluon_backward_launch_plan_keeps_concurrent_streams_apart_gfx950():
+    device = _gfx950_device_for_test()
+    launch_plan, inputs, grads, _ = _gluon_backward_or_skip(device)
+
+    cases = [inputs() for _ in range(2)]
+    grads(*cases[0])  # records the plan
+    expected = [grads(*case) for case in cases]
+    assert launch_plan.stats()["hits"] > 0
+
+    for _ in range(3):
+        leaves, outputs = [], []
+        for q, k, v, _ in cases:
+            with torch.cuda.stream(torch.cuda.Stream(device=device)), _pinned_gluon_backend():
+                q, k, v = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+                outputs.append(flash_attn_func(q, k, v, causal=True))
+                leaves.append((q, k, v))
+        torch.cuda.synchronize(device)
+        # Both backward passes are in flight together, one per stream.
+        torch.autograd.backward(outputs, [case[3] for case in cases])
+        torch.cuda.synchronize(device)
+        for (q, k, v), (dq, dk, dv) in zip(leaves, expected):
+            assert compute_snr(dq, q.grad) > 40.0
+            assert torch.equal(k.grad, dk)
+            assert torch.equal(v.grad, dv)
+
+
+def test_gluon_backward_launch_plan_holds_no_device_memory_gfx950():
+    device = _gfx950_device_for_test()
+    launch_plan, inputs, grads, _ = _gluon_backward_or_skip(device)
+
+    with torch.cuda.device(device):
+        torch.cuda.synchronize(device)
+        before = torch.cuda.memory_allocated(device)
+        case = inputs()
+        for _ in range(3):
+            grads(*case)
+        assert launch_plan.stats()["plans"] == 1
+        del case
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_allocated(device) == before
+
+
+def test_gluon_backward_runs_the_normal_path_under_a_triton_launch_hook_gfx950():
+    device = _gfx950_device_for_test()
+    launch_plan, inputs, grads, _ = _gluon_backward_or_skip(device)
+    from triton import knobs
+
+    case = inputs()
+    for _ in range(2):
+        expected = grads(*case)
+    hits = launch_plan.stats()["hits"]
+    assert hits > 0
+
+    seen = []
+
+    def enter(metadata):
+        seen.append(metadata)
+
+    chain = knobs.runtime.launch_enter_hook
+    if not hasattr(chain, "add"):
+        pytest.skip("this Triton has no launch hook chain")
+    chain.add(enter)
+    try:
+        got = grads(*case)
+    finally:
+        chain.remove(enter)
+
+    assert seen and all(metadata is not None for metadata in seen)
+    assert launch_plan.stats()["hits"] == hits
+    assert torch.equal(got[1], expected[1]) and torch.equal(got[2], expected[2])
 
 
 @pytest.mark.parametrize(

@@ -30,6 +30,13 @@ if _worker_id is not None:
     _gpu_id = int(_worker_id.replace("gw", "")) % _num_gpus
     os.environ["HIP_VISIBLE_DEVICES"] = str(_gpu_id)
 
+# Flex attention's results do not depend on which tile configuration or execution path
+# runs, so its tests skip the timing sweeps: one config per kernel and the static path
+# choice. The flex kernels read this when imported, so it is set here, before any test
+# module imports them; export it as 1 to run the suite with autotuning. The tests of
+# path tuning itself switch it back on (see test_flex_attention.py).
+os.environ.setdefault("PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE", "0")
+
 
 _TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
 

@@ -26,7 +26,7 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 |---|---|---|---|
 | `PRIMUS_TURBO_GEMM_BACKEND` | `str \| None` | unset | GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a per-precision list: "FP4:HIPBLASLT,FP8:AITER", with "other:&lt;backend&gt;" for the rest. Any slot also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT". Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no code-level setting (`GlobalBackendManager.set_gemm_backend`); the five backend variables and PRIMUS_TURBO_AUTO_TUNE are read again after `GlobalBackendManager.reset()`. |
 | `PRIMUS_TURBO_GROUPED_GEMM_BACKEND` | `str \| None` | unset | Grouped GEMM backend. Same format as PRIMUS_TURBO_GEMM_BACKEND. |
-| `PRIMUS_TURBO_ATTN_BACKEND` | `str \| None` | unset | Flash-attention backend (dense and varlen share it). Same per-precision format as PRIMUS_TURBO_GEMM_BACKEND. Unset auto-selects: FLYDSL when eligible, else the op's fallback. GLUON is explicit and forward-only, never auto-selected; it is dense-only, so selecting it makes varlen dispatch fail before launch. Flash and sparse attention keep separate keys because their backend sets differ (only flash has AITER, only sparse has TRITON). |
+| `PRIMUS_TURBO_ATTN_BACKEND` | `str \| None` | unset | Flash-attention backend (dense and varlen share it). Same per-precision format as PRIMUS_TURBO_GEMM_BACKEND. Unset auto-selects: FLYDSL when eligible, else the op's fallback. GLUON is explicit, never auto-selected, and its backward covers head dim 128 only (other inputs that need gradients are refused before launch); it is dense-only, so selecting it makes varlen dispatch fail before launch. Flash and sparse attention keep separate keys because their backend sets differ (only flash has AITER, only sparse has TRITON). |
 | `PRIMUS_TURBO_SPARSE_ATTN_BACKEND` | `str \| None` | unset | Sparse-attention (DeepSeek-V4 sparse-MLA) backend, e.g. FLYDSL, TRITON, or "autotune". |
 | `PRIMUS_TURBO_MLA_BWD_IMPL` | `str` | `flydsl` | Kernels of the gfx1250 DeepSeek-V3 MLA attention backward (qk 192 / v 128) under the FLYDSL backend: "flydsl" (unset or blank) or "hk", the HipKittens kernels, which hand a call they cannot take to FlyDSL (e.g. seqlen_q % 384 not 0 or 256, see their README). Read at the first MLA backward (attention_flydsl_gfx1250_mla_impl.mla_bwd_impl); another value raises ValueError. |
 | `PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB` | `int` | `5120` | Most dS scratch, in MiB, the FlyDSL gfx1250 MLA backward holds at once (5120 when unset). The backward stores dS between its dK / dV and dQ kernels, about batch * heads * seqlen_q * seqlen_kv bytes in all (4.33 GB at b2 s4096 h128): all heads on one scratch when that is within this, else the heads in chunks, two in flight, that are (gfx1250_mla.bwd.ds_chunkings; a few percent slower); below two heads' scratch (0 included) it runs one head at a time, on that one head's scratch even when it is over this (about batch * seqlen_q * seqlen_kv bytes: 16 GiB at seqlen 131072; a device without that much free memory raises torch.OutOfMemoryError). Read at every MLA backward (through the cache); a value that is not a non-negative integer raises ValueError. |
@@ -117,6 +117,15 @@ JAX hipBLASLt grouped GEMM (csrc/jax/grouped_gemm/hipblaslt_grouped_gemm.cpp).
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `PRIMUS_TURBO_DGATE_ACC_ATOMIC` | `bool` | `True` | "0" makes the Flux dgate epilogue accumulate without atomics. Unset and any other value keep the atomic path. Read once, when the MXFP4 quant kernel module is imported. |
+
+### Flex attention
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `PRIMUS_TURBO_FLEX_ATTENTION_BACKEND` | `str` | `TRITON` | Default flex attention backend when `kernel_options` has no BACKEND: TRITON (unset), FLYDSL, or AUTO (FlyDSL when the call is supported, else Triton). Any case. |
+| `PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE` | `bool` | `True` | Whether the Triton flex kernels autotune over their config tables and the first call per mask and shape times the candidate paths: on unless set to something other than 1 / true / yes / on. The test conftest sets it to 0. Read when the Triton flex kernels are imported. |
+| `PRIMUS_TURBO_FLEX_ATTENTION_FWD_CONFIG_JSON` | `str \| None` | unset | JSON of one Triton forward config (block sizes, waves_per_eu, num_stages, num_warps) that replaces the flex forward's table when autotuning is off. Read at import, like the above. |
+| `PRIMUS_TURBO_FLEX_ATTENTION_DEBUG` | `int` | `0` | Flex attention (Triton) debug level: 0 off, 1 shapes / stats / kernel parameters and the autotune results, 2 also the Triton interpreter's in-kernel prints. Read at import. |
 
 ## Build-time variables
 
