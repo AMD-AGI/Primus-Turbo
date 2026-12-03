@@ -12,14 +12,16 @@ import torch
 if not torch.cuda.is_available():
     pytest.skip("Requires a gfx950 GPU and built Turbo extensions", allow_module_level=True)
 
-from primus_turbo.flydsl.quantization import mxfp4_quant_kernel
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
     ScalingGranularity,
     ScalingRecipe,
     float4_e2m1fn_x2,
 )
-from primus_turbo.pytorch.ops.quantization import grouped_quantize_fp4_with_trans
+from primus_turbo.pytorch.ops.quantization import (
+    grouped_quantize_fp4_with_trans,
+    set_sr_seed,
+)
 
 
 @pytest.mark.parametrize("use_sr", [False, True])
@@ -43,13 +45,12 @@ def test_gather_matches_materialized_quantization(use_sr, zero_probs, dtype):
     offsets = torch.cat((lens.new_zeros(1), lens.cumsum(0)))
     results = []
     counters = []
-    saved_counter = mxfp4_quant_kernel._SR_COUNTER[0]
     try:
         for value, kwargs in [
             (explicit, {}),
             (source, dict(dest2src=mapping, permuted_probs=probabilities, total_m=1028)),
         ]:
-            mxfp4_quant_kernel._SR_COUNTER[0] = 9555
+            set_sr_seed(9555)
             results.append(
                 grouped_quantize_fp4_with_trans(
                     value,
@@ -64,7 +65,7 @@ def test_gather_matches_materialized_quantization(use_sr, zero_probs, dtype):
                     **kwargs,
                 )
             )
-            counters.append(mxfp4_quant_kernel._SR_COUNTER[0])
+            counters.append(int(torch.ops.primus_turbo_cpp_extension.sr_next_seed()))
         assert counters[0] == counters[1]
         for index, (expected, actual) in enumerate(zip(*results)):
             if index in (0, 1, 2, 3):
@@ -75,4 +76,4 @@ def test_gather_matches_materialized_quantization(use_sr, zero_probs, dtype):
                 expected, actual = expected[:, : used // divisor], actual[:, : used // divisor]
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     finally:
-        mxfp4_quant_kernel._SR_COUNTER[0] = saved_counter
+        set_sr_seed(0)
