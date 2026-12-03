@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_DISPATCH_REPORT: str | None = None
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
+    PRIMUS_TURBO_ATTN_V4_BF16_FWD: bool = False
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
     PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM: bool = False
     PRIMUS_TURBO_JAX_DEEPEP_MODE: str | None = None
@@ -275,6 +276,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # unset, "1" and any other value keep it on. Read at the first forward that does not pass
     # ``is_v3_atomic_fp32`` explicitly.
     "PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32": lambda: os.getenv("PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32", "1") != "0",
+    # "1" runs the AITER backend's bf16 forward on aiter's v4 kernel (``aiter.ops.mha_v4``) for long
+    # non-causal self-attention on gfx950: bshd, head dim 128, a power-of-two GQA ratio up to 16, query
+    # and key lengths equal and at least 1024, no dropout, window, bias, ALiBi, sink or returned
+    # softmax. Other calls, an aiter without the v4 entry, and any call v4 rejects keep the default
+    # forward (the first fallback warns once); the backward is unchanged. Off by default. Read at every
+    # AITER forward (through the cache).
+    "PRIMUS_TURBO_ATTN_V4_BF16_FWD": lambda: os.getenv("PRIMUS_TURBO_ATTN_V4_BF16_FWD", "0") == "1",
     # "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite ``out`` with beta=0 instead of
     # accumulating into it, when the caller allows it and no CUDA graph is being captured.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
