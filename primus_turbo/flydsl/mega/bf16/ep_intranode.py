@@ -27,6 +27,7 @@ from primus_turbo.flydsl.utils.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
+from primus_turbo.flydsl.utils.gemm_helper import emit_if_then
 from primus_turbo.flydsl.utils.prims import (
     atomic_add,
     cast,
@@ -274,8 +275,8 @@ def _sum_pool_rows_post_norm(pool_rows, l2_ptr, combine_token_res, dst_base, lan
     ``rstd = 1 / sqrt(mean(s * s) + eps)``, the roundings ``mega_post_expert_norm_kernel``'s backward assumes;
     the rows are summed in f32 in the order the plain fold sums them. ``post_norm`` = ``(norm_weight_res, weight_res,
     rstd_res, rstd_dropped, eps)``: the bf16 norm weight [hidden], the f32 routing weight and the f32 rstd, one per
-    pool row, and an rstd index past that resource (a store there is dropped). A first read of the rows gives
-    their sums of squares, a second the normalized rows."""
+    pool row, and an rstd index past that resource (a store there is dropped). The present rows are taken one at a
+    time, each read once: its sum of squares, then its normalized terms."""
     norm_weight_res, weight_res, rstd_res, rstd_dropped, eps = post_norm
     cols_per_step = _WARP * _PVEC
     assert hidden % cols_per_step == 0, "the post norm reads whole rows of 512 columns"
@@ -287,58 +288,60 @@ def _sum_pool_rows_post_norm(pool_rows, l2_ptr, combine_token_res, dst_base, lan
     one = fx.arith.constant_vector(1.0, f32_vec)
     lane_id = lane_col // fx.Int32(_PVEC)
 
-    rows = []
-    for k, pool_row in enumerate(pool_rows):
-        is_present = True if k == 0 else pool_row >= fx.Int32(0)
-        safe_row = pool_row if k == 0 else arith.select(is_present, pool_row, pool_rows[0])
-        rows.append((safe_row, is_present, _pool_row_resource(l2_ptr, safe_row, row_bytes, is_present)))
-
     def norm_weight_plus_one(col):
         w = fx.arith.extf(f32_vec, buffer_load(norm_weight_res, col, vec_width=_PVEC, dtype=fx.T.bf16))
         return fx.arith.addf(one, w)
 
-    def scaled(row_res, col, wp1):
-        # s = round(y * (1 + w)), back in f32; sc1|nt: read the same-agent GEMM stage
-        y = buffer_load(row_res, col, vec_width=_PVEC, dtype=fx.T.bf16, cache_modifier=18)
+    def scaled(y, wp1):
+        # s = round(y * (1 + w)), back in f32
         return fx.arith.extf(
             f32_vec, fx.arith.trunc_f(bf16_vec, fx.arith.mulf(fx.arith.extf(f32_vec, y), wp1))
         )
 
-    # a first read of each row: its sum of s * s, one f32 per lane, then across the wave
-    lane_sums = [None] * len(rows)
-    for col in cols:
-        wp1 = norm_weight_plus_one(col)
-        for k, (_, _, row_res) in enumerate(rows):
-            s = scaled(row_res, col, wp1)
-            part = fx.arith.ArithValue(_vector.reduction(f32, _vector.CombiningKind.ADD, fx.arith.mulf(s, s)))
-            lane_sums[k] = part if lane_sums[k] is None else lane_sums[k].addf(part)
+    # the f32 sum of the rows' terms, one vector per column chunk, carried across the rows
+    sums = [fx.make_rmem_tensor(fx.make_layout(_PVEC, 1), fx.Float32) for _ in cols]
 
-    scales = []
-    for (safe_row, is_present, _), lane_sum in zip(rows, lane_sums):
+    def add_row(pool_row, first):
+        row_res = _pool_row_resource(l2_ptr, pool_row, row_bytes)
+        # the row is read once (sc1|nt: the same-agent GEMM stage) and kept for both passes
+        ys = [buffer_load(row_res, col, vec_width=_PVEC, dtype=fx.T.bf16, cache_modifier=18) for col in cols]
+        # its sum of s * s, one f32 per lane, then across the wave
+        lane_sum = None
+        for col, y in zip(cols, ys):
+            s = scaled(y, norm_weight_plus_one(col))
+            part = fx.arith.ArithValue(_vector.reduction(f32, _vector.CombiningKind.ADD, fx.arith.mulf(s, s)))
+            lane_sum = part if lane_sum is None else lane_sum.addf(part)
         mean = fx.arith.divf(_wave_sum_f32(lane_sum), fx.arith.constant(float(hidden), type=f32))
         # IEEE sqrt and divide (no fast-math), as the Triton norm's sqrt_rn / div_rn
         root = fmath.sqrt(fx.arith.addf(mean, fx.arith.constant(float(eps), type=f32)))
         rstd = fx.arith.divf(fx.arith.constant(1.0, type=f32), root)
-        rstd_dst = arith.select(lane_id == fx.Int32(0), safe_row, rstd_dropped)
-        if is_present is not True:
-            rstd_dst = arith.select(is_present, rstd_dst, rstd_dropped)
-        buffer_store(rstd, rstd_res, rstd_dst)
-        weight = buffer_load(weight_res, safe_row, vec_width=1, dtype=f32)
-        scales.append((_vector.broadcast(f32_vec, rstd), _vector.broadcast(f32_vec, weight)))
-
-    # n = round(s * rstd), round(n * p), summed over the rows; an absent row reads 0
-    for col in cols:
-        wp1 = norm_weight_plus_one(col)
-        row_sum = None
-        for (_, _, row_res), (rstd, weight) in zip(rows, scales):
+        buffer_store(rstd, rstd_res, arith.select(lane_id == fx.Int32(0), pool_row, rstd_dropped))
+        rstd_v = _vector.broadcast(f32_vec, rstd)
+        weight = _vector.broadcast(f32_vec, buffer_load(weight_res, pool_row, vec_width=1, dtype=f32))
+        # n = round(s * rstd), round(n * p), added to the sum in route order
+        for col, y, acc in zip(cols, ys, sums):
             n = fx.arith.extf(
-                f32_vec, fx.arith.trunc_f(bf16_vec, fx.arith.mulf(scaled(row_res, col, wp1), rstd))
+                f32_vec,
+                fx.arith.trunc_f(bf16_vec, fx.arith.mulf(scaled(y, norm_weight_plus_one(col)), rstd_v)),
             )
             term = fx.arith.extf(f32_vec, fx.arith.trunc_f(bf16_vec, fx.arith.mulf(n, weight)))
-            row_sum = term if row_sum is None else fx.arith.addf(row_sum, term)
+            fx.memref_store_vec(term if first else fx.arith.addf(fx.memref_load_vec(acc), term), acc)
+
+    # one row at a time, an absent route skipped whole (a warp folds one token, so the branch is
+    # warp-uniform); adding an absent row's 0 to the f32 sum would not change it
+    def later_row(pool_row):
+        return lambda *_: add_row(pool_row, False)
+
+    add_row(pool_rows[0], True)
+    for pool_row in pool_rows[1:]:
+        emit_if_then(pool_row >= fx.Int32(0), later_row(pool_row))
+    for col, acc in zip(cols, sums):
         # sc0|sc1|nt: publish to a remote agent
         buffer_store(
-            fx.arith.trunc_f(bf16_vec, row_sum), combine_token_res, dst_base + col, cache_modifier=19
+            fx.arith.trunc_f(bf16_vec, fx.memref_load_vec(acc)),
+            combine_token_res,
+            dst_base + col,
+            cache_modifier=19,
         )
 
 
