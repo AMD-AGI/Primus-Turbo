@@ -113,7 +113,9 @@ median of 10 iterations, rank 0; % is of the component alone.
                     fix_all.png   every overlapped scenario, def / both / both_e3
                   and the charts of ../../fsdp-overlap-fix-MI455X.html (scripts/plot_fsdp_brief.py, Chinese labels):
                     default.png       every overlapped scenario of the customer bench, def only (noinplace/)
-                    before_after.png  the nine of them that involve communication, def vs fix (noinplace/)
+                    before_after.png  the nine of them that involve communication, def vs fix (noinplace/), plus
+                                      both_e3 hatched where there is an all-gather (the in-place all-gather only drops
+                                      its local input -> output copy; the reduce-scatter is the same in both)
                     free_cus.png      AG+GEMM / RS+GEMM from light_gemm/ (d_*, n_*), the Triton GEMM on 256 / 224 / 192 CUs,
                                       % of the same variant's solo
                   the other bars are % of the component alone in the def runs of the same job

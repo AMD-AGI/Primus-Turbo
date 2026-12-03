@@ -228,6 +228,7 @@ def page():
 <li><b>GEMM</b>：所有场景 ≥ {min(vals(a, SCEN, ("GEMM",))):.0f}%，修复前最低 {min(vals(b, SCEN, ("GEMM",))):.0f}%。</li>
 <li><b>H2D/D2H</b>：所有场景 {span(vals(a, SCEN, ("H2D", "D2H")))}%。</li>
 <li><b>all-gather</b>：比修复前单独跑还快（{span(vals(a, SCEN, ("AG",)))}%）。拷贝先下发时也不再被堵，从 {span(vals(b, COPY_FIRST, ("AG",)))}% 变成 {span(vals(a, COPY_FIRST, ("AG",)))}%。</li>
+<li><b>斜线柱 = all-gather 再改成原地</b>：和深色柱只差一个 kernel，即 all-gather 每次在本卡 CU 上把 {m["shard_mb"]} MiB 从输入拷到输出（原地时输入就是输出里本卡那一块，不用拷）。省掉它，旁边的 GEMM 从 {span(vals(a, ag_gemm, ("GEMM",)))}% 升到 {span(vals(INPLACE, ag_gemm, ("GEMM",)))}%，all-gather 自己也再快一点（{span(vals(a, SCEN, ("AG",)))}% → {span(vals(INPLACE, SCEN, ("AG",)))}%），H2D/D2H 不变。reduce-scatter 不受影响，那几组没画。</li>
 <li><b>reduce-scatter</b>：和 GEMM 同时跑时从 {span(vals(b, rs_gemm, ("RS",)))}% 变成 {span(vals(a, rs_gemm, ("RS",)))}%；和拷贝同时跑时反而从 {span(vals(b, rs_copy, ("RS",)))}% 降到 {span(vals(a, rs_copy, ("RS",)))}%，原因见下。</li>
 </ul>
 
