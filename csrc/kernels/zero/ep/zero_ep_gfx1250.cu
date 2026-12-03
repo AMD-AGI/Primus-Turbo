@@ -14,8 +14,8 @@
 //          receiver into its arrival counter of parity p; write pointer, doorbell.
 // wait spins until a parity's counter holds every arrival of every epoch of that parity so far; the
 // counters are exact because the consumption gate keeps e + 2 from posting before e is consumed.
-#include "primus_turbo/sdma_ep.h"
-#include "sdma_queue.cuh"
+#include "../common/sdma_queue.cuh"
+#include "primus_turbo/zero/ep.h"
 
 #include "udna1/common/common.cuh"
 
@@ -23,7 +23,7 @@
 #include <memory>
 #include <vector>
 
-namespace primus_turbo::sdma_ep {
+namespace primus_turbo::zero::ep {
 
 namespace {
 
@@ -399,4 +399,4 @@ int *overflow_flag(Engine *engine) {
     return engine->a.overflow;
 }
 
-} // namespace primus_turbo::sdma_ep
+} // namespace primus_turbo::zero::ep

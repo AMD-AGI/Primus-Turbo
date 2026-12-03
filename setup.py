@@ -403,8 +403,8 @@ def get_common_flags():
     }
 
 
-def sdma_ep_link_args():
-    """The SDMA EP dispatch (csrc/kernels/moe/sdma_ep) creates its queues through the KFD thunk.
+def zero_link_args():
+    """The Zero ops (csrc/kernels/zero) create their SDMA queues through the KFD thunk.
 
     The static libhsakmt is linked with its symbols hidden: ROCr carries its own copy, and an exported
     one here would interpose on it.
@@ -459,7 +459,7 @@ def build_kernels_extension():
 
     offload_arch_list, _ = get_offload_archs()
     if "--offload-arch=gfx1250" in offload_arch_list:
-        extra_flags["extra_link_args"] += sdma_ep_link_args()
+        extra_flags["extra_link_args"] += zero_link_args()
 
     if ROCSHMEM_LIBRARY is None:
         extra_flags["extra_compile_args"]["nvcc"].append("-DDISABLE_ROCSHMEM")

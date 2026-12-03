@@ -15,7 +15,7 @@
 
 #include "primus_turbo/macros.h"
 
-namespace primus_turbo::sdma_ep {
+namespace primus_turbo::zero {
 
 // Packet layouts as in ROCr's BlitSdmaV6 / the Linux SDMA 7.x headers.
 constexpr uint32_t kOpCopy = 1, kSubopCopyLinear = 0, kOpAtomic = 10, kAtomicAdd64 = 47;
@@ -120,4 +120,4 @@ inline uint32_t kfd_node_of(int device) {
     PRIMUS_TURBO_ERROR("no KFD node for HIP device ", device, " (", bus, ")");
 }
 
-} // namespace primus_turbo::sdma_ep
+} // namespace primus_turbo::zero

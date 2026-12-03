@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250).
+"""ZeroEP: MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250).
 
 The GPU writes one SDMA copy per (token, expert) row from the token buffer straight into the receiving
 rank's expert-contiguous region, so what arrives is already the grouped-GEMM operand: no permute, no
@@ -13,7 +13,7 @@ rank is sent once per expert.
 
 Every call is asynchronous on the current stream and the epochs pipeline::
 
-    d = SdmaEpDispatcher(group, num_experts=256, num_topk=8, hidden=7168, max_tokens=4096)
+    d = ZeroEPDispatcher(group, num_experts=256, num_topk=8, hidden=7168, max_tokens=4096)
     d.dispatch(x, topk_idx)                 # epoch 1 starts moving
     for step in ...:
         d.dispatch(x_next, topk_next)       # epoch e + 1 is queued behind nothing on the GPU
@@ -33,24 +33,24 @@ import torch.distributed as dist
 
 from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
 
-__all__ = ["SdmaEpDispatcher", "SdmaEpRecv", "sdma_ep_available"]
+__all__ = ["ZeroEPDispatcher", "ZeroEPRecv", "zero_ep_available"]
 
 
 def _module():
     try:
-        import primus_turbo.pytorch._C.sdma_ep as module
+        import primus_turbo.pytorch._C.zero_ep as module
     except ImportError:
         return None
     return module
 
 
-def sdma_ep_available() -> bool:
-    """Whether this build carries the SDMA dispatch (gfx1250 builds only)."""
+def zero_ep_available() -> bool:
+    """Whether this build carries ZeroEP (gfx1250 builds only)."""
     return _module() is not None
 
 
 @dataclass
-class SdmaEpRecv:
+class ZeroEPRecv:
     epoch: int
     # [recv_rows, hidden]: rows group_offs[x] .. group_offs[x + 1] belong to local expert x; rows past
     # group_offs[-1] are stale. Valid until consumed(epoch).
@@ -59,7 +59,7 @@ class SdmaEpRecv:
     group_offs: torch.Tensor  # int64 [num_local_experts + 1], on the device
 
 
-class SdmaEpDispatcher:
+class ZeroEPDispatcher:
     def __init__(
         self,
         group: dist.ProcessGroup,
@@ -83,7 +83,7 @@ class SdmaEpDispatcher:
         """
         module = _module()
         if module is None:
-            raise RuntimeError("primus_turbo was built without the SDMA EP dispatch (gfx1250 only)")
+            raise RuntimeError("primus_turbo was built without ZeroEP (gfx1250 only)")
         world, rank = group.size(), group.rank()
         if num_experts % world:
             raise ValueError(f"num_experts {num_experts} is not a multiple of the group size {world}")
@@ -137,7 +137,7 @@ class SdmaEpDispatcher:
         self._impl.dispatch(x, topk_idx, self._dispatched)
         return self._dispatched
 
-    def wait(self) -> SdmaEpRecv:
+    def wait(self) -> ZeroEPRecv:
         """Make the current stream wait for the oldest dispatched epoch not yet waited for."""
         if self._waited >= self._dispatched:
             raise RuntimeError("nothing dispatched to wait for")
@@ -145,7 +145,7 @@ class SdmaEpDispatcher:
         e = self._waited
         p = e & 1
         self._impl.wait(e, self._lens[p], self._offs[p])
-        return SdmaEpRecv(e, self._recv[p], self._lens[p], self._offs[p])
+        return ZeroEPRecv(e, self._recv[p], self._lens[p], self._offs[p])
 
     def consumed(self, epoch: int) -> None:
         """Release epoch's receive region; call on the stream of its last reader."""

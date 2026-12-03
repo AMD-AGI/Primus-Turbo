@@ -4,8 +4,8 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250): the GPU writes one SDMA
-// COPY_LINEAR per (token, expert) row straight from the token buffer into the receiver's
+// ZeroEP: MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250). The GPU writes one
+// SDMA COPY_LINEAR per (token, expert) row straight from the token buffer into the receiver's
 // expert-contiguous region, so the received tokens feed the grouped GEMM without a permute and
 // no CU moves payload bytes.
 #pragma once
@@ -15,7 +15,7 @@
 
 #include <hip/hip_runtime.h>
 
-namespace primus_turbo::sdma_ep {
+namespace primus_turbo::zero::ep {
 
 constexpr int kMaxRanks   = 8;
 constexpr int kMaxExperts = 1024;
@@ -64,4 +64,4 @@ void consumed(Engine *engine, uint64_t epoch, hipStream_t stream);
 // that epoch were not written.
 int *overflow_flag(Engine *engine);
 
-} // namespace primus_turbo::sdma_ep
+} // namespace primus_turbo::zero::ep

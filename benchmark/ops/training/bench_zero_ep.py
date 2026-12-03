@@ -4,16 +4,16 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""MoE dispatch into the FC1 grouped GEMM: SDMA dispatch vs Turbo DeepEP + permute vs RCCL all-to-all.
+"""MoE dispatch into the FC1 grouped GEMM: ZeroEP vs Turbo DeepEP + permute vs RCCL all-to-all.
 
-    torchrun --nproc-per-node 4 benchmark/ops/training/bench_sdma_ep_dispatch.py [--tokens 1024 2048 4096]
+    torchrun --nproc-per-node 4 benchmark/ops/training/bench_zero_ep.py [--tokens 1024 2048 4096]
 
 Per configuration, per epoch (max over ranks, mean over iterations):
   dispatch          dispatch alone, until the expert-contiguous operand and group_lens are ready
   dispatch+gemm     dispatch, then the FC1 grouped GEMM on what arrived (one layer step)
   gemm              the grouped GEMM alone on the same operand (lower bound of dispatch+gemm)
-SDMA pipelines consecutive epochs (dispatch e + 1 is queued before the GEMM of e); "sdma serial" runs
-them back to back. "deepep overlap" runs dispatch e + 1 on a second stream beside the GEMM of e.
+ZeroEP pipelines consecutive epochs (dispatch e + 1 is queued before the GEMM of e); "dispatch serial"
+runs them back to back. "deepep overlap" runs dispatch e + 1 on a second stream beside the GEMM of e.
 """
 
 import argparse
@@ -24,7 +24,7 @@ import torch.distributed as dist
 
 import primus_turbo.pytorch as turbo
 from primus_turbo.pytorch.modules.moe.token_dispatcher import DeepEPTokenDispatcher
-from primus_turbo.pytorch.ops.moe.sdma_ep_dispatch import SdmaEpDispatcher
+from primus_turbo.pytorch.ops.moe.zero_ep import ZeroEPDispatcher
 
 
 def timed(fn, iters, warmup, repeats=3):
@@ -95,7 +95,7 @@ def main():
     p.add_argument("--queues", type=int, nargs="+", default=[16])
     p.add_argument("--iters", type=int, default=100)
     p.add_argument("--warmup", type=int, default=10)
-    p.add_argument("--skip", nargs="*", default=[], help="paths to skip: sdma deepep rccl")
+    p.add_argument("--skip", nargs="*", default=[], help="paths to skip: zeroep deepep rccl")
     args = p.parse_args()
 
     local = int(os.environ["LOCAL_RANK"])
@@ -105,9 +105,9 @@ def main():
     with torch.no_grad():
         for T in args.tokens:
             x, topk, probs = routing(bench.rank, T, args.experts, args.topk, args.hidden, bench.dev)
-            if "sdma" not in args.skip:
+            if "zeroep" not in args.skip:
                 for Q in args.queues:
-                    bench.sdma(T, Q, x, topk)
+                    bench.zeroep(T, Q, x, topk)
             if "deepep" not in args.skip:
                 bench.deepep(T, x, topk, probs)
             if "rccl" not in args.skip:
@@ -134,9 +134,9 @@ class Bench:
         if self.rank == 0:
             print(f"T={T:5d} {name:34s} {us:9.1f} us", flush=True)
 
-    def sdma(self, T, Q, x, topk):
+    def zeroep(self, T, Q, x, topk):
         a = self.args
-        d = SdmaEpDispatcher(self.group, a.experts, a.topk, a.hidden, max(a.tokens), num_queues=Q)
+        d = ZeroEPDispatcher(self.group, a.experts, a.topk, a.hidden, max(a.tokens), num_queues=Q)
         d.dispatch(x, topk)
         r = d.wait()
         torch.cuda.synchronize()
@@ -144,7 +144,7 @@ class Bench:
         lens, offs, a_exact = r.group_lens.clone(), r.group_offs.clone(), r.x[:M].clone()
         d.consumed(r.epoch)
         if self.rank == 0:
-            print(f"T={T:5d} sdma operand rows {M} (buffer {d.recv_rows})", flush=True)
+            print(f"T={T:5d} zeroep operand rows {M} (buffer {d.recv_rows})", flush=True)
         # What a capacity setting would give: rows of 1.1x the mean load per rank.
         cap = int(1.1 * T * a.topk)
 
@@ -158,7 +158,7 @@ class Bench:
 
             return fn
 
-        tag = f"sdma q{Q}"
+        tag = f"zeroep q{Q}"
         self.report(f"{tag} dispatch serial", T, step(None))
         d.dispatch(x, topk)
         self.report(f"{tag} dispatch pipelined", T, step(None))

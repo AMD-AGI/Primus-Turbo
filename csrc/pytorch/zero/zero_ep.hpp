@@ -11,12 +11,12 @@
 #include <ATen/ATen.h>
 #include <vector>
 
-#include "primus_turbo/sdma_ep.h"
+#include "primus_turbo/zero/ep.h"
 
-namespace primus_turbo::pytorch::sdma_ep {
+namespace primus_turbo::pytorch::zero_ep {
 
 // Owns this rank's SDMA queues and scratch; the receive buffers and control blocks of all ranks
-// are allocated and mapped by the caller (primus_turbo.pytorch.ops.moe.sdma_ep_dispatch).
+// are allocated and mapped by the caller (primus_turbo.pytorch.ops.moe.zero_ep).
 class Dispatcher {
 public:
     Dispatcher(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
@@ -33,11 +33,11 @@ public:
     static int64_t ctrl_bytes(int64_t num_ranks, int64_t num_experts);
 
 private:
-    primus_turbo::sdma_ep::Engine *engine_ = nullptr;
-    primus_turbo::sdma_ep::Config  config_{};
-    int                            device_ = 0;
+    primus_turbo::zero::ep::Engine *engine_ = nullptr;
+    primus_turbo::zero::ep::Config  config_{};
+    int                             device_ = 0;
 };
 
-} // namespace primus_turbo::pytorch::sdma_ep
+} // namespace primus_turbo::pytorch::zero_ep
 
 #endif // PRIMUS_TURBO_GFX1250
