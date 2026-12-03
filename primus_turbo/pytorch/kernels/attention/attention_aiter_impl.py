@@ -302,6 +302,13 @@ class AttnBwdAiterBackend(KernelBackend):
             philox_seed = int(rng_state[0].item())
             philox_offset = int(rng_state[1].item())
 
+            # With a causal mask and more queries than keys, the first seqlen_q - seqlen_k query rows
+            # see no key, so their dq is zero; aiter's Triton backward skips the query tiles that lie
+            # wholly inside those rows and never writes their dq. The caller does not fill dq.
+            rows_without_keys = q.size(1) - k.size(1)
+            if causal and rows_without_keys > 0:
+                dq[:, :rows_without_keys].zero_()
+
             result = _get_aiter_attn_kernels()["triton_flash_attn_onekernel_backward"](
                 dout,
                 q,
