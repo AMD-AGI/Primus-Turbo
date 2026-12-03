@@ -30,9 +30,9 @@
 //           receive buffer for s == me and into the partial buffer otherwise.
 //   post    one thread per SDMA queue: copy its slice of the partial rows of every other source
 //           in blocks of at most kMaxCopyBytes to that source's combine receive buffer (row
-//           [me][token]), then one ATOMIC add into the source's combine arrival counter.
-//   final   wait for (ranks - 1) * queues arrivals, add the partial rows of the ranks each token
-//           went to.
+//           [me][token]), then one ATOMIC add into the source's arrival counter of that queue.
+//   final   per block, wait for ranks - 1 arrivals on the queues of its tokens' slices, add the
+//           partial rows of the ranks each token went to.
 // The combine receive buffer is uncached, so final reads what the engines wrote. Nothing gates
 // combine: the buffers of parity e & 1 are reused from e - 2, and the dispatch of e already waited
 // for every rank's consumed(e - 2), which follows that rank's combine of e - 2.
@@ -77,7 +77,7 @@ constexpr int      kReduceRows   = 2;  // rows loaded together in a combine redu
 using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 
 struct CtrlLayout {
-    // Byte offsets in the control block. Combine only: carrive [2] kSlot apart; ntok [2][ranks]
+    // Byte offsets in the control block. Combine only: carrive [2][kMaxQueues]; ntok [2][ranks]
     // (epoch << 32 | tokens of that source); meta [2][ranks][max_tokens * topk] of uint2
     // (expert << 22 | slot or kNoExpert, prob bits), written by each source into its own slot here
     // and copied by its engines into the same slot of every other rank.
@@ -89,7 +89,7 @@ struct CtrlLayout {
         uint64_t end = cons + nr * kSlot;
         if (combine) {
             carrive = end;
-            ntok    = carrive + 2 * kSlot;
+            ntok    = carrive + 2 * kMaxQueues * 8;
             meta    = ntok + (2ull * nr * 8 + 255) / 256 * 256;
             end     = meta + 2ull * nr * tmax * k * 8;
         }
@@ -151,6 +151,15 @@ __device__ __forceinline__ float *pgrad_of(const Args &a, uint64_t buf, int p, i
 // Source s's metadata of parity p in this rank's control block.
 __device__ __forceinline__ uint2 *meta_of(const Args &a, int p, int s) {
     return (uint2 *) ctrl_of(a, a.me, a.L.meta) + ((size_t) p * a.NR + s) * a.Tmax * a.K;
+}
+
+// Combine: queue i copies tokens [T i / Q, T (i + 1) / Q) of a source with T tokens and then adds
+// to the source's arrival counter of (parity p, queue i).
+__device__ __forceinline__ uint64_t carrive_of(const Args &a, int s, int p, int i) {
+    return ctrl_of(a, s, a.L.carrive) + ((uint64_t) p * kMaxQueues + i) * 8;
+}
+__device__ __forceinline__ int queue_of(uint32_t T, int Q, uint32_t t) {
+    return (int) ((((uint64_t) t + 1) * Q - 1) / T);
 }
 
 __device__ __forceinline__ uint64_t load_sys(const uint64_t *p) {
@@ -752,7 +761,7 @@ __global__ void combine_post_kernel(Args a) {
                 put_copy_linear(q.ring, at, mask, pfrom + r * a.K * 4, pto + r * a.K * 4,
                                 (uint32_t) ((n[j] - r < pgmax ? n[j] - r : pgmax) * a.K * 4));
         }
-        put_atomic_add64(q.ring, at, mask, ctrl_of(a, s, a.L.carrive + p * kSlot), 1);
+        put_atomic_add64(q.ring, at, mask, carrive_of(a, s, p, i), 1);
         at += kAtomicDwords;
     }
     // System scope: the reduce kernel's partial rows are written back before the engine reads them.
@@ -772,8 +781,12 @@ __global__ void __launch_bounds__(kThreads)
     if (t0 >= T)
         return;
     const uint2 *tm = block_meta(a, meta, meta_of(a, a.rp, a.me), t0, T);
-    if (threadIdx.x == 0)
-        while (load_sys((const uint64_t *) ctrl_of(a, a.me, a.L.carrive + p * kSlot)) < expected)
+    // Wait for the queues of this block's tokens only, one thread per queue.
+    const uint32_t Tc = max(a.ctok[a.rp * a.NR + a.me], 1u);
+    const int      i0 = min(queue_of(Tc, a.Q, t0), a.Q - 1);
+    const int      i1 = min(queue_of(Tc, a.Q, min(t0 + kTokPerBlk, T) - 1), a.Q - 1);
+    if (threadIdx.x <= i1 - i0)
+        while (load_sys((const uint64_t *) carrive_of(a, a.me, p, i0 + threadIdx.x)) < expected)
             spin_pause();
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
@@ -1072,7 +1085,7 @@ void combine_final(Engine *engine, uint64_t epoch, uint64_t route_epoch, int num
     // Every epoch is combined, so the arrivals of a parity are exact as in wait.
     const uint64_t same_parity = (epoch + (epoch & 1)) >> 1;
     const int      nb          = std::max(1, (num_tokens + kTokPerBlk - 1) / kTokPerBlk);
-    launch_combine_final(a, nb, (uint4 *) out, num_tokens, same_parity * (a.NR - 1) * a.Q, stream);
+    launch_combine_final(a, nb, (uint4 *) out, num_tokens, same_parity * (a.NR - 1), stream);
 }
 
 void combine(Engine *engine, const void *y, uint64_t epoch, uint64_t route_epoch, int num_tokens,
