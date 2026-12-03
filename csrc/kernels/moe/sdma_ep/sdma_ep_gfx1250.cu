@@ -197,8 +197,11 @@ __device__ void post(const Args &a, const int i) {
         for (int s = 0; s < a.me; s++)
             below += (uint32_t) load_sys(mat + (size_t) s * a.E + e);
         const uint32_t c = over[g] ? 0 : (uint32_t) load_sys(mat + (size_t) a.me * a.E + e);
-        lo[e]            = (uint32_t) ((uint64_t) c * i / a.Q);
-        n[(e + a.E - shift) % a.E] = (uint32_t) ((uint64_t) c * (i + 1) / a.Q) - lo[e];
+        // Slice (i + e) % Q of the expert's rows: the last slice is the largest, so it rotates over
+        // the queues instead of always landing on queue Q - 1.
+        const uint32_t slice = (i + e) % a.Q;
+        lo[e]                = (uint32_t) ((uint64_t) c * slice / a.Q);
+        n[(e + a.E - shift) % a.E] = (uint32_t) ((uint64_t) c * (slice + 1) / a.Q) - lo[e];
         dst[e] = a.recv_peer[g] +
                  ((uint64_t) p * a.cap + base[e] - base[g * a.El] + below + lo[e]) * a.row;
     }
