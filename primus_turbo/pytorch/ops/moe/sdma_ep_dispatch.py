@@ -77,6 +77,8 @@ class SdmaEpDispatcher:
             num_experts: global expert count; rank r owns experts [r * E / R, (r + 1) * E / R).
             max_tokens: upper bound of the tokens of one dispatch on any rank.
             num_queues: SDMA queues of this rank; rows of every expert are split across them.
+                Queue i runs on SDMA engine i % 16. Queues sharing an engine add no throughput (the
+                engine serves them by priority), so more than 16 queues is slower.
             recv_rows: rows of one receive region. Default: the worst case,
                 world * max_tokens * min(num_topk, num_experts / world). An epoch needing more on a
                 receiver is not written and sets ``overflowed()``.
