@@ -18,9 +18,10 @@
 namespace primus_turbo::sdma_ep {
 
 // Packet layouts as in ROCr's BlitSdmaV6 / the Linux SDMA 7.x headers.
-constexpr uint32_t kOpCopy = 1, kSubopCopyLinear = 0, kOpAtomic = 10, kAtomicAdd64 = 47;
-constexpr uint32_t kScopeSys   = 3;
-constexpr uint32_t kCopyDwords = 7, kAtomicDwords = 8;
+constexpr uint32_t kOpCopy = 1, kSubopCopyLinear = 0, kOpFence = 5, kOpAtomic = 10,
+                   kAtomicAdd64 = 47;
+constexpr uint32_t kScopeSys    = 3;
+constexpr uint32_t kCopyDwords = 7, kFenceDwords = 4, kAtomicDwords = 8;
 
 // Packets are written at dword index `at` of the ring modulo its size (`mask` = ring dwords - 1): a
 // packet may straddle the end of the ring, so the ring never needs NOP padding.
@@ -33,6 +34,16 @@ __device__ __forceinline__ void put_copy_linear(uint32_t *ring, uint64_t at, uin
     ring[(at + 4) & mask] = (uint32_t) (src >> 32);
     ring[(at + 5) & mask] = (uint32_t) dst;
     ring[(at + 6) & mask] = (uint32_t) (dst >> 32);
+}
+
+// Writes v to addr after the packets before it. Like an atomic to another GPU, it holds the engine
+// for a round trip to the target (~4 us).
+__device__ __forceinline__ void put_fence(uint32_t *ring, uint64_t at, uint64_t mask, uint64_t addr,
+                                          uint32_t v) {
+    ring[at & mask]       = kOpFence;
+    ring[(at + 1) & mask] = (uint32_t) addr;
+    ring[(at + 2) & mask] = (uint32_t) (addr >> 32);
+    ring[(at + 3) & mask] = v;
 }
 
 __device__ __forceinline__ void put_atomic_add64(uint32_t *ring, uint64_t at, uint64_t mask,
