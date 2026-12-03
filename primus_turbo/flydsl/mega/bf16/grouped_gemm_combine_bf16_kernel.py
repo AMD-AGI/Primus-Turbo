@@ -63,6 +63,8 @@ _LAYOUT_CODES = {name: code for code, name in enumerate(_LAYOUTS)}
 _SHORT_GEMM_MAX_K = 2048
 _NUM_COMBINE_CU_SHORT_GEMM = 64
 _NUM_COMBINE_CU_LONG_GEMM = 32
+# the post norm's fold reduces and normalizes each row: on 32 CUs it trails the GEMM (more than 64 gains nothing)
+_NUM_COMBINE_CU_POST_NORM = 64
 # parts of one segment go to consecutive blocks, spreading its push over more CUs
 _PARTS_PER_SEGMENT = 2
 # share of the real GEMM tiles dispatched before the combine blocks, so those do not idle on CUs from t=0
@@ -447,6 +449,8 @@ def _compiled_grouped_gemm_combine(
     num_combine_cu = (
         _NUM_COMBINE_CU_SHORT_GEMM if hidden_size <= _SHORT_GEMM_MAX_K else _NUM_COMBINE_CU_LONG_GEMM
     )
+    if has_post_norm:
+        num_combine_cu = max(num_combine_cu, _NUM_COMBINE_CU_POST_NORM)
     kernel = _make_grouped_gemm_combine(
         out_features,
         hidden_size,
