@@ -54,7 +54,8 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   the tile tables built in one launch per call ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 - A forward tiling for head dim 64 in the FlyDSL attention on MI455X ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 - BF16 MegaMoE on MI455X at EP1: every workgroup reads its epoch from a slot of its own, 32.3 to
-  13.3 ms per layer and micro-batch ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
+  13.3 ms per layer and micro-batch (forward + backward at the DeepSeek-V3 proxy's shapes, BF16 on
+  both sides) ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 
 ### Bug fixes
 
