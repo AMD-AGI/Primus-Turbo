@@ -71,6 +71,9 @@ constexpr uint64_t kMaxCopyBytes = 4ull << 20;
 constexpr int      kWaves        = kThreads / kWave;
 constexpr int      kCopyUnroll   = 16; // uint4 loads in flight per lane in local_copy_kernel
 
+// For arrays of loaded rows: an array of HIP's uint4 (a struct with a union) stays in scratch.
+using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+
 struct CtrlLayout {
     // Byte offsets in the control block. Combine only: carrive [2] kSlot apart; ntok [2][ranks]
     // (epoch << 32 | tokens of that source); meta [2][ranks][max_tokens * topk] of uint2
@@ -490,10 +493,8 @@ __global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
         }
         const uint32_t k = j - mpre[l];
         const uint32_t t = a.idx[(size_t) (a.me * a.El + l) * a.Tmax + k];
-        // A native vector: an array of HIP's uint4 (a struct with a union) stays in scratch.
-        using u32x4    = uint32_t __attribute__((ext_vector_type(4)));
-        const u32x4 *s = (const u32x4 *) (a.src + (uint64_t) t * a.row);
-        u32x4       *d =
+        const u32x4   *s = (const u32x4 *) (a.src + (uint64_t) t * a.row);
+        u32x4         *d =
             (u32x4 *) (a.recv_peer[a.me] + ((uint64_t) p * a.cap + toff[l] + below[l] + k) * a.row);
         // Branch-free: lanes past the end load and store the row's last chunk again (the same
         // value); guarded loads or stores compile to a wait and a scratch spill per chunk.
@@ -574,6 +575,12 @@ __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
     l += 0x7fffu + ((l >> 16) & 1);
     h += 0x7fffu + ((h >> 16) & 1);
     return (l >> 16) | (h & 0xffff0000u);
+}
+__device__ __forceinline__ void fma8(float *acc, float w, const u32x4 &v) {
+    acc[0] += w * bf16_lo(v.x), acc[1] += w * bf16_hi(v.x);
+    acc[2] += w * bf16_lo(v.y), acc[3] += w * bf16_hi(v.y);
+    acc[4] += w * bf16_lo(v.z), acc[5] += w * bf16_hi(v.z);
+    acc[6] += w * bf16_lo(v.w), acc[7] += w * bf16_hi(v.w);
 }
 __device__ __forceinline__ void fma8(float *acc, float w, const uint4 &v) {
     acc[0] += w * bf16_lo(v.x), acc[1] += w * bf16_hi(v.x);
@@ -750,7 +757,8 @@ __global__ void combine_post_kernel(Args a) {
     a.dq[i].w = w + bytes;
 }
 
-// Combine stage 3, one wave per token of this rank.
+// Combine stage 3, one wave per token of this rank; R = a.NR.
+template <int R>
 __global__ void __launch_bounds__(kThreads)
     combine_final_kernel(Args a, uint4 *out, int T, uint64_t expected) {
     __shared__ uint2 meta[kTokPerBlk * kMaxTopk];
@@ -780,28 +788,27 @@ __global__ void __launch_bounds__(kThreads)
                 : 0.f;
     }
     const int    vec    = a.row / 16;
-    const auto   in     = (const uint4 *) (a.crecv + ((size_t) p * a.NR * a.Tmax + t) * a.row);
+    const auto   in     = (const u32x4 *) (a.crecv + ((size_t) p * R * a.Tmax + t) * a.row);
     const size_t stride = (size_t) a.Tmax * vec;
+    // Every rank's row is loaded and only the token's ranks are added: a load under a branch waits
+    // for the one before it. Lanes past the end redo the last chunk (the same value).
     for (int c0 = lane; c0 < vec; c0 += 2 * kWave) {
-        const int  c1      = c0 + kWave;
-        const bool two     = c1 < vec;
-        float      acc0[8] = {}, acc1[8] = {};
-        uint4      v0[kMaxRanks], v1[kMaxRanks];
+        const int c1      = min(c0 + kWave, vec - 1);
+        float     acc0[8] = {}, acc1[8] = {};
+        u32x4     v0[R], v1[R];
 #pragma unroll
-        for (int r = 0; r < kMaxRanks; r++)
-            if ((ranks >> r) & 1) {
-                v0[r] = in[r * stride + c0];
-                v1[r] = two ? in[r * stride + c1] : uint4{};
-            }
+        for (int r = 0; r < R; r++) {
+            v0[r] = in[r * stride + c0];
+            v1[r] = in[r * stride + c1];
+        }
 #pragma unroll
-        for (int r = 0; r < kMaxRanks; r++)
+        for (int r = 0; r < R; r++)
             if ((ranks >> r) & 1) {
                 fma8(acc0, 1.f, v0[r]);
                 fma8(acc1, 1.f, v1[r]);
             }
         out[(size_t) t * vec + c0] = pack8(acc0);
-        if (two)
-            out[(size_t) t * vec + c1] = pack8(acc1);
+        out[(size_t) t * vec + c1] = pack8(acc1);
     }
 }
 
@@ -937,6 +944,17 @@ void launch_local_copy(const Engine *engine, const Args &a, uint64_t max_rows, h
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
+template <int R = 1>
+void launch_combine_final(const Args &a, int nb, uint4 *out, int T, uint64_t expected,
+                          hipStream_t stream) {
+    if constexpr (R < kMaxRanks) {
+        if (a.NR != R)
+            return launch_combine_final<R + 1>(a, nb, out, T, expected, stream);
+    }
+    combine_final_kernel<R><<<nb, kThreads, 0, stream>>>(a, out, T, expected);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
 } // namespace
 
 size_t ctrl_bytes(int num_ranks, int num_experts, int max_tokens, int num_topk, bool combine) {
@@ -1048,9 +1066,7 @@ void combine_final(Engine *engine, uint64_t epoch, uint64_t route_epoch, int num
     // Every epoch is combined, so the arrivals of a parity are exact as in wait.
     const uint64_t same_parity = (epoch + (epoch & 1)) >> 1;
     const int      nb          = std::max(1, (num_tokens + kTokPerBlk - 1) / kTokPerBlk);
-    combine_final_kernel<<<nb, kThreads, 0, stream>>>(a, (uint4 *) out, num_tokens,
-                                                      same_parity * (a.NR - 1) * a.Q);
-    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    launch_combine_final(a, nb, (uint4 *) out, num_tokens, same_parity * (a.NR - 1) * a.Q, stream);
 }
 
 void combine(Engine *engine, const void *y, uint64_t epoch, uint64_t route_epoch, int num_tokens,
