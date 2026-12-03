@@ -626,6 +626,23 @@ def test_causal_backward(dtype, heads, window):
         torch.testing.assert_close(g.float(), w, atol=5e-2, rtol=5e-2, msg=name)
 
 
+@pytest.mark.parametrize("heads", MODEL_HEADS, ids=MODEL_IDS)
+@pytest.mark.parametrize("window", WINDOWS)
+def test_causal_backward_with_sinks(heads, window):
+    """Causal / windowed training with sinks (on gfx950 the FlyDSL backward plus a dsink pass)."""
+    hq, hkv, d = heads
+    q, k, v, cu = _varlen([33, 200, 129], hq, hkv, d, torch.bfloat16, seed=15)
+    sinks = _sinks(hq, 15)
+    dout = torch.randn(q.shape[0], hq, d, generator=torch.Generator().manual_seed(16)).to(DEVICE, torch.bfloat16)
+    for dsink in ("fast", "exact"):
+        kw = dict(window_left=window, kernel_options={"DSINK": dsink})
+        got = _grads(q, k, v, cu, 200, d**-0.5, dout, sinks, **kw)
+        _assert_deterministic(got, _grads(q, k, v, cu, 200, d**-0.5, dout, sinks, **kw))
+        want = _ref_grads(q, k, v, cu, d**-0.5, dout, sinks, window_left=window)
+        for name, g, w in zip(("dq", "dk", "dv", "dsink"), got[1:], want):
+            torch.testing.assert_close(g.float(), w, atol=5e-2, rtol=5e-2, msg=f"{name} DSINK={dsink}")
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("heads", MODEL_HEADS + [(4, 4, 128)], ids=MODEL_IDS + ["mha"])
 @pytest.mark.parametrize("with_sinks", [False, True])
@@ -646,23 +663,27 @@ def test_visibility_backward(dtype, heads, with_sinks):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("with_mask", [False, True])
 @pytest.mark.parametrize("heads", MODEL_HEADS, ids=MODEL_IDS)
-def test_dsink_fp32_accuracy(dtype, with_mask, heads):
-    """dsink takes each row's do . o in fp32 from the backward's own P and dP, not from the rounded
-    forward output (which costs ~1e-3 relative error in bf16)."""
+@pytest.mark.parametrize("dsink", ["exact", "fast"])
+def test_dsink_fp32_accuracy(dtype, with_mask, heads, dsink):
+    """DSINK=exact takes each row's do . o in fp32 (the backward's own P and dP, or a recompute), not
+    from the rounded forward output; DSINK=fast may use the rounded output (~1e-3 relative error in
+    bf16). Masked calls are always exact."""
     hq, hkv, d = heads
     lens = [33, 200, 129]
     q, k, v, cu = _varlen(lens, hq, hkv, d, dtype, seed=13)
     sinks = _sinks(hq, 13)
     dout = torch.randn(q.shape[0], hq, d, generator=torch.Generator().manual_seed(14)).to(DEVICE, dtype)
+    opts = {"DSINK": dsink}
     if with_mask:
         lo, hi, mask = _mixed_mask(lens, seed=13)
-        got = _grads(q, k, v, cu, 200, d**-0.5, dout, sinks, block_mask=mask)[-1]
+        got = _grads(q, k, v, cu, 200, d**-0.5, dout, sinks, block_mask=mask, kernel_options=opts)[-1]
         want = _ref_grads(q, k, v, cu, d**-0.5, dout, sinks, lo=lo, hi=hi)[-1]
     else:
-        got = _grads(q, k, v, cu, 200, d**-0.5, dout, sinks)[-1]
+        got = _grads(q, k, v, cu, 200, d**-0.5, dout, sinks, kernel_options=opts)[-1]
         want = _ref_grads(q, k, v, cu, d**-0.5, dout, sinks)[-1]
     err = ((got.float() - want).norm() / want.norm()).item()
-    assert err < 1e-4, f"dsink relative error {err:.2e}"
+    bound = 1e-4 if dsink == "exact" or with_mask else 1e-2
+    assert err < bound, f"dsink relative error {err:.2e}"
 
 
 @pytest.mark.parametrize("heads", MODEL_HEADS, ids=MODEL_IDS)

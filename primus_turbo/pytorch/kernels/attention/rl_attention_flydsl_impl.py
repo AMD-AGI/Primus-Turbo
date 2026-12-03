@@ -19,9 +19,10 @@ for a token (verified bitwise on MI355X):
   in order (single-segment rows give the same bits as without), and packed decode with too few
   workgroups for the GPU splits the segments across programs and merges them in a second launch.
 
-The backward recomputes from the forward's output and LSE. Causal or windowed self-attention without
-sinks runs Turbo's deterministic FlyDSL varlen backward (``rl_attention_bwd_flydsl``, for either RL
-backend); calls with visibility intervals or sinks run the Triton RL backward.
+The backward recomputes from the forward's output and LSE. Causal or windowed self-attention runs
+Turbo's deterministic FlyDSL varlen backward (``rl_attention_bwd_flydsl``, for either RL backend),
+with dsink from a separate pass (DSINK option); calls with visibility intervals run the Triton RL
+backward.
 
 Limits: bf16, head size 64 or 128, softmax_scale 1/sqrt(D), 64-key tiles (TILE_SIZE 0 or 64), pages
 and SEGMENT_SIZE that are multiples of 64.
@@ -326,40 +327,86 @@ def rl_attention_fwd_flydsl(
     return out, lse
 
 
-def can_handle_bwd(q, k, v, cu_seqlens_q, cu_seqlens_k, vis_lo=None, sinks=None, **kwargs) -> bool:
-    """Turbo's deterministic FlyDSL varlen backward takes causal (optionally windowed) self-attention
-    without sinks: its dsink comes from the bf16 output (~1e-3 relative error), and it has no
+def can_handle_bwd(
+    q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale=None, window_left=-1, vis_lo=None, **kwargs
+) -> bool:
+    """Turbo's deterministic FlyDSL varlen backward takes causal (optionally windowed)
+    self-attention, with the shape limits Turbo's own dispatcher applies to it (power-of-two GQA
+    group, Hq * D a multiple of 128, windows of at least 64 keys, scale 1/sqrt(D)); it has no
     visibility intervals."""
+    from primus_turbo.pytorch.kernels.attention.attention_impl import (
+        _MIN_FLYDSL_WINDOW,
+        _gqa_group_ok,
+        _scale_ok,
+    )
+
+    head_size = q.shape[-1]
     return (
         is_gfx950()
         and q.dtype == torch.bfloat16
         and k.dtype == q.dtype
         and v.dtype == q.dtype
-        and q.shape[-1] in (64, 128)
-        and v.shape[-1] == q.shape[-1]
+        and head_size in (64, 128)
+        and v.shape[-1] == head_size
         and vis_lo is None
-        and sinks is None
+        and _gqa_group_ok(q.shape[1], k.shape[1], head_size)
+        and _scale_ok(softmax_scale, head_size)
+        and (window_left is None or window_left < 0 or window_left >= _MIN_FLYDSL_WINDOW)
         and (cu_seqlens_q is cu_seqlens_k or torch.equal(cu_seqlens_q, cu_seqlens_k))
     )
 
 
+def _sink_grad(dout, q, k, v, out, lse, cu_seqlens, max_seqlen, softmax_scale, window_left, sinks, dsink_mode):
+    """dsink [Hq] fp32: per-row terms (rl_attention_sink_grad.py) summed over tokens in fixed order."""
+    from primus_turbo.triton.attention import rl_attention_sink_grad
+
+    num_tokens, num_heads, head_size = q.shape
+    part = torch.empty((num_tokens, num_heads), dtype=torch.float32, device=q.device)
+    if num_tokens == 0:
+        return part.sum(0)
+    if dsink_mode == "exact":
+        block_m = 64
+        grid = (cu_seqlens.numel() - 1, triton.cdiv(int(max_seqlen), block_m), num_heads)
+        rl_attention_sink_grad.sink_grad_rows_exact_kernel[grid](
+            part, q, k, v, dout, lse, sinks, cu_seqlens, float(softmax_scale),
+            q.stride(0), q.stride(1), k.stride(0), k.stride(1), v.stride(0), v.stride(1),
+            dout.stride(0), dout.stride(1), lse.stride(0),
+            NUM_HEADS=num_heads, QUERIES_PER_KV=num_heads // k.shape[1], HEAD_SIZE=head_size,
+            HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
+            WINDOW=window_left + 1 if window_left is not None and window_left >= 0 else 0,
+            BLOCK_M=block_m, BLOCK_N=64, num_warps=4,
+        )  # fmt: skip
+    else:
+        block_t = 64
+        rl_attention_sink_grad.sink_grad_rows_fast_kernel[(triton.cdiv(num_tokens, block_t), num_heads)](
+            part, dout, out, lse, sinks, num_tokens,
+            dout.stride(0), dout.stride(1), out.stride(0), out.stride(1), lse.stride(0),
+            NUM_HEADS=num_heads, HEAD_SIZE=head_size, HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
+            BLOCK_T=block_t, num_warps=4,
+        )  # fmt: skip
+    return part.sum(0)
+
+
 def rl_attention_bwd_flydsl(
     dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, window_left,
-    vis_lo=None, vis_hi=None, sinks=None,
+    vis_lo=None, vis_hi=None, sinks=None, dsink_mode="fast",
 ):  # fmt: skip
-    """dq, dk, dv and None (no sinks) from Turbo's FlyDSL varlen backward, recomputing from this
-    forward's output and natural-log LSE. Deterministic (fixed reduction order, no atomics)."""
+    """dq, dk, dv and dsink (None without sinks) from Turbo's FlyDSL varlen backward, recomputing
+    from this forward's output and natural-log LSE; dq / dk / dv do not depend on the sink (the LSE
+    includes it). dsink: "fast" from the bf16 output (~1e-3 relative error), "exact" recomputed in
+    fp32 (about one more forward). Deterministic (fixed reduction order, no atomics)."""
     from primus_turbo.pytorch.kernels.attention.attention_flydsl_impl import (
         flash_attn_varlen_flydsl_backward_impl,
     )
 
+    dout, q, k, v, out, lse = (t.contiguous() for t in (dout, q, k, v, out, lse))
     dq, dk, dv = flash_attn_varlen_flydsl_backward_impl(
-        dout.contiguous(),
-        q.contiguous(),
-        k.contiguous(),
-        v.contiguous(),
-        out.contiguous(),
-        lse.contiguous(),
+        dout,
+        q,
+        k,
+        v,
+        out,
+        lse,
         cu_seqlens_q,
         cu_seqlens_k,
         max_seqlen_q,
@@ -369,4 +416,9 @@ def rl_attention_bwd_flydsl(
         window_size=(window_left if window_left is not None and window_left >= 0 else -1, 0),
         deterministic=True,
     )
-    return dq, dk, dv, None
+    dsink = None
+    if sinks is not None:
+        dsink = _sink_grad(
+            dout, q, k, v, out, lse, cu_seqlens_q, max_seqlen_q, softmax_scale, window_left, sinks, dsink_mode
+        )
+    return dq, dk, dv, dsink

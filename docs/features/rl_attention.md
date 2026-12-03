@@ -107,7 +107,27 @@ forward + backward +0.4%).
 **Keys that change bits must be identical in the rollout and the training process**; setting the
 same environment variable in both is the simplest way. The others may differ per call and per
 process. `num_warps` is clamped to `BLOCK_M / 16` when `BLOCK_M > 16`, because warps that also
-split the columns of the score tile change the bits. The backward uses its own fixed configuration.
+split the columns of the score tile change the bits. The backward uses its own fixed configuration;
+of the kernel options it reads only `DSINK`:
+
+| Key | Bits change | Meaning |
+|---|---|---|
+| `DSINK` | no | backward with sinks on the FlyDSL backward (below): `fast` (default) takes dsink from the bf16 output (~1e-3 relative error vs fp32), `exact` recomputes each row's dO . O in fp32 (~1e-6, one extra pass costing about a forward); the Triton backward is always exact |
+
+### Backward routing
+
+The backward only has to be deterministic, not match another call's bits, so it does not follow
+`BACKEND`. On gfx950, causal or windowed training calls without a mask run Turbo's deterministic
+FlyDSL varlen backward (the one `flash_attn_varlen_func` uses), in its limits: bf16, D 64 / 128,
+power-of-two GQA group, `Hq * D` a multiple of 128, windows of at least 64 keys, `softmax_scale`
+1/sqrt(D). dsink then comes from a separate fixed-order pass (`DSINK`). Calls with a mask, and
+everything else, run the Triton RL backward. MI355X, bf16, fwd + bwd in ms:
+
+| Case | Turbo default | TRITON before / after | FLYDSL before / after |
+|---|---|---|---|
+| llama3-8b TP4, 1 x 32768 | 8.6 | 19.5 / 10.4 | 18.6 / 9.3 |
+| llama3-8b TP4, 16 x 2048 | 0.95 | 1.74 / 0.97 | 1.74 / 0.96 |
+| gpt-oss-120b TP2 (window 128, sinks), 1 x 32768, `DSINK` fast / exact | 0.60 | 1.63 / 0.67 / 0.76 | 1.60 / 0.65 / 0.74 |
 
 ### Decode under HIP graphs
 
@@ -155,7 +175,7 @@ per-shape auto-tuning across backends.
 | Strided Q / K / V | any strides | read in place when each token's heads are packed (head stride D, unit last stride; e.g. slices of a fused QKV projection) and K, V share a token stride; other layouts are copied |
 | Masks, window, sinks, varlen, GQA | yes | yes |
 | Split-KV for decode | yes (`SEGMENT_SIZE`) | yes (`SEGMENT_SIZE`, see [the segment cost](#known-issue-cost-of-segments-on-flydsl)) |
-| Backward | Triton, deterministic | the same Triton backward |
+| Backward | deterministic; on gfx950 Turbo's FlyDSL varlen backward for unmasked causal / windowed calls, else the Triton RL backward ([routing](#backward-routing)) | the same |
 | Options used | all but `SPLIT_PROGRAMS` / `PACK` | `SEGMENT_SIZE` (a multiple of 64), `BLOCK_M` (64 / 128), `MODE`, `waves_per_eu`, `SPLIT_PROGRAMS`, `PACK`; `TILE_SIZE` must be 0 or 64; `num_warps` / `num_stages` are ignored |
 
 **FLYDSL** (`primus_turbo/flydsl/attention/rl_attention_fwd.py`, helpers in
@@ -248,8 +268,8 @@ share a 512-entry pool per SIMD lane, so waves per SIMD = 512 / (VGPR + AGPR), c
 
 So at D=128 the segment cost is a register spill at 2 waves per SIMD (+68%) or, in the configuration
 used, half the occupancy without spills (+32%); at D=64 nothing spills and occupancy is unchanged.
-Because the backward (Triton) is about 8x the forward, the training forward cost is about +4% of
-attention forward + backward. Possible fixes, not yet tried:
+With the FlyDSL backward about 2.5x the forward (llama3-8b TP4 1 x 32768: forward 2.9 ms vs Turbo's
+default 1.77, backward 6.7 ms either way), the forward is now the main training gap. Possible fixes, not yet tried:
 
 - **Outer state in LDS.** It is only touched at segment boundaries (every 16 tiles), so it could live
   in shared memory instead of registers: about 64 KB per 256-thread workgroup on top of the 68 KB the
@@ -356,7 +376,8 @@ prompt plus sinks, and with both sides going through `flash_attn_varlen_func`.
 The backward never has to match inference. It must be correct and deterministic:
 
 - dq / dk / dv / dsink match the fp32 reference's autograd, for causal, windowed, masked and sink
-  cases.
+  cases, through both backwards (masked packs and the same packs without a mask); dsink within 1e-4
+  relative L2 error with `DSINK=exact`, 1e-2 with `fast`.
 - Two runs give bitwise-identical gradients.
 - Short intervals scattered over long sequences check that the pruned walks skip only work that
   does not matter.

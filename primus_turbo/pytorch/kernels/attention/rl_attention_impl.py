@@ -31,17 +31,18 @@ from primus_turbo.pytorch.kernels.attention.rl_attention_triton_impl import (
 )
 
 
-def _rl_attention_bwd(**kwargs):
+def _rl_attention_bwd(dsink_mode: str = "fast", **kwargs):
     """The backward does not have to match any other call's bits, only be deterministic, so both
     backends take the fastest deterministic one that handles the call: Turbo's FlyDSL varlen
-    backward on gfx950 (causal / windowed, no sinks), else the Triton RL backward."""
+    backward on gfx950 (causal / windowed; dsink per ``dsink_mode``), else the Triton RL backward
+    (dsink always recomputed in fp32)."""
     if is_gfx950():
         try:
             from primus_turbo.pytorch.kernels.attention import rl_attention_flydsl_impl as flydsl
         except ImportError:
             flydsl = None
         if flydsl is not None and flydsl.can_handle_bwd(**kwargs):
-            return flydsl.rl_attention_bwd_flydsl(**kwargs)
+            return flydsl.rl_attention_bwd_flydsl(dsink_mode=dsink_mode, **kwargs)
     return rl_attention_bwd_triton(**kwargs)
 
 
@@ -245,6 +246,7 @@ def rl_attention_bwd_impl(
     vis_hi: Optional[torch.Tensor],
     sinks: Optional[torch.Tensor],
     backend: str,
+    dsink_mode: str = "fast",
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """dq, dk, dv, and dsink [Hq] fp32 (shape [0] without sinks, since the schema returns a fixed
     number of tensors)."""
@@ -265,7 +267,7 @@ def rl_attention_bwd_impl(
         vis_hi=vis_hi,
         sinks=sinks,
     )
-    dq, dk, dv, dsink = _select(backend, **kwargs).bwd(**kwargs)
+    dq, dk, dv, dsink = _select(backend, **kwargs).bwd(dsink_mode=dsink_mode, **kwargs)
     if dsink is None:
         dsink = q.new_empty((0,), dtype=torch.float32)
     return dq, dk, dv, dsink
@@ -274,7 +276,7 @@ def rl_attention_bwd_impl(
 @rl_attention_bwd_impl.register_fake
 def _rl_attention_bwd_impl_meta(
     dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
-    softmax_scale, window_left, vis_lo, vis_hi, sinks, backend,
+    softmax_scale, window_left, vis_lo, vis_hi, sinks, backend, dsink_mode="fast",
 ):  # fmt: skip
     dsink_shape = (q.shape[1],) if sinks is not None else (0,)
     return (

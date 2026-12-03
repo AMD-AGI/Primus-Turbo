@@ -10,14 +10,18 @@ give equal bits; and the results stay close to an fp32 reference.
 
 Accuracy bound for out / dq / dk / dv: 2.5x the largest error of the same attention written in plain
 PyTorch at bf16 (on the same bf16 inputs, against fp32), plus 2e-3 of the reference's largest
-magnitude. dsink: 1e-4 relative L2 error. FLYDSL's dsink misses it (3e-4 to 9e-4): its forward
-sums the bf16-rounded probabilities into the row sum, so the LSE the backward rebuilds P from is off
-by that rounding (a known issue; strict xfail until fixed).
+magnitude. dsink: 1e-4 relative L2 error with DSINK=exact, 1e-2 with DSINK=fast (from the bf16
+output). FLYDSL's dsink misses 1e-4 (3e-4 to 9e-4): its forward sums the bf16-rounded probabilities
+into the row sum, so the LSE the backward rebuilds P from is off by that rounding (a known issue;
+strict xfail until fixed).
+
+Masks "causal" / "w128" / "mixed" pass visibility intervals (the Triton RL backward); "causal-builtin"
+/ "w128-builtin" are the same attention without a mask (on gfx950 Turbo's FlyDSL varlen backward).
 """
 
 import random
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Optional
 
 import pytest
 import torch
@@ -37,7 +41,8 @@ SHAPES = {
     "mqa-d128": (16, 1, 128),
 }
 DOC_LENS = (1, 64, 333, 1030, 2500)
-MASKS = ("causal", "w128", "mixed")
+MASKS = ("causal", "w128", "mixed", "causal-builtin", "w128-builtin")
+BUILTIN_WINDOW = {"causal-builtin": -1, "w128-builtin": 127}
 GRADS = ("dq", "dk", "dv", "dsink")
 
 
@@ -51,6 +56,7 @@ class Pack:
     cu: torch.Tensor
     lo: torch.Tensor
     hi: torch.Tensor
+    window: Optional[int]  # the kernel call's window_left without a mask; None = pass lo / hi
 
     @property
     def scale(self):
@@ -70,23 +76,27 @@ def make_pack(heads, mask, seed, *, fused) -> Pack:
     q, k, v = parts if fused else (p.contiguous() for p in parts)
     lo = torch.empty(total, dtype=torch.int32)
     hi = torch.empty(total, dtype=torch.int32)
+    base = mask.removesuffix("-builtin")
     for a, n in zip(starts.tolist(), DOC_LENS):
-        if mask == "mixed":
+        if base == "mixed":
             dlo, dhi, _ = _mixed_visibility(n, n, rng)
         else:
             dhi = torch.arange(n, dtype=torch.int32)
-            dlo = (dhi - 127).clamp(min=0) if mask == "w128" else torch.zeros(n, dtype=torch.int32)
+            dlo = (dhi - 127).clamp(min=0) if base == "w128" else torch.zeros(n, dtype=torch.int32)
         lo[a : a + n], hi[a : a + n] = dlo + a, dhi + a
     return Pack(q, k, v, torch.randn(hq, device="cuda") * 2.0, torch.randn(total, hq, d, device="cuda").bfloat16(),
-                starts.cuda(), lo.cuda(), hi.cuda())  # fmt: skip
+                starts.cuda(), lo.cuda(), hi.cuda(), BUILTIN_WINDOW.get(mask))  # fmt: skip
 
 
-def run_kernel(pack: Pack, backend: str) -> Dict[str, torch.Tensor]:
+def run_kernel(pack: Pack, backend: str, dsink: str = "fast") -> Dict[str, torch.Tensor]:
     q, k, v, s = (t.detach().requires_grad_() for t in (pack.q, pack.k, pack.v, pack.sinks))
     longest = max(DOC_LENS)
-    out = rl_flash_attn_varlen_func(q, k, v, pack.cu, pack.cu, longest, longest, pack.scale,
-                                    block_mask=create_block_mask(pack.lo, pack.hi), sinks=s,
-                                    kernel_options={"BACKEND": backend})  # fmt: skip
+    if pack.window is None:
+        attention = dict(block_mask=create_block_mask(pack.lo, pack.hi))
+    else:
+        attention = dict(window_left=pack.window)
+    out = rl_flash_attn_varlen_func(q, k, v, pack.cu, pack.cu, longest, longest, pack.scale, sinks=s,
+                                    kernel_options={"BACKEND": backend, "DSINK": dsink}, **attention)  # fmt: skip
     out.backward(pack.grad_out)
     return dict(out=out.detach(), dq=q.grad, dk=k.grad, dv=v.grad, dsink=s.grad)
 
@@ -104,12 +114,13 @@ def _needs(backend, heads):
         pytest.skip("FLYDSL takes D 64 / 128")
 
 
+@pytest.mark.parametrize("mask", ["w128", "w128-builtin"])
 @pytest.mark.parametrize("shape", list(SHAPES))
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_fused_qkv_views_give_contiguous_bits(backend, shape):
+def test_fused_qkv_views_give_contiguous_bits(backend, shape, mask):
     _needs(backend, SHAPES[shape])
-    views = run_kernel(make_pack(SHAPES[shape], "w128", 3, fused=True), backend)
-    copies = run_kernel(make_pack(SHAPES[shape], "w128", 3, fused=False), backend)
+    views = run_kernel(make_pack(SHAPES[shape], mask, 3, fused=True), backend)
+    copies = run_kernel(make_pack(SHAPES[shape], mask, 3, fused=False), backend)
     assert [n for n in views if not torch.equal(views[n], copies[n])] == []
 
 
@@ -149,6 +160,17 @@ def test_dsink_close_to_fp32(request, backend, shape, mask):
     if backend == "FLYDSL":
         request.applymarker(pytest.mark.xfail(strict=True, reason="FLYDSL's LSE comes from a bf16-rounded row sum"))
     pack = make_pack(SHAPES[shape], mask, 5, fused=False)
-    got, exact = run_kernel(pack, backend)["dsink"].float(), run_reference(pack, torch.float32)["dsink"]
+    got, exact = run_kernel(pack, backend, "exact")["dsink"].float(), run_reference(pack, torch.float32)["dsink"]
     relative = ((got - exact).norm() / exact.norm()).item()
     assert relative <= 1e-4, f"dsink relative L2 error {relative:.3e}"
+
+
+@pytest.mark.parametrize("mask", list(BUILTIN_WINDOW))
+@pytest.mark.parametrize("shape", list(SHAPES))
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_fast_dsink_close_to_fp32(backend, shape, mask):
+    _needs(backend, SHAPES[shape])
+    pack = make_pack(SHAPES[shape], mask, 5, fused=False)
+    got, exact = run_kernel(pack, backend, "fast")["dsink"].float(), run_reference(pack, torch.float32)["dsink"]
+    relative = ((got - exact).norm() / exact.norm()).item()
+    assert relative <= 1e-2, f"dsink relative L2 error {relative:.3e}"

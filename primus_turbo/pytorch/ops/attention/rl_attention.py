@@ -36,6 +36,9 @@ BLOCK_M         no           query rows per program (a multiple of the GQA group
 num_warps       no           clamped to BLOCK_M / 16 when BLOCK_M > 16 to keep the bits
 num_stages      no           software pipelining depth
 waves_per_eu    no           occupancy hint
+DSINK           no           backward, gfx950 causal / windowed: "fast" (default) takes dsink from
+                             the bf16 output (~1e-3 relative error vs fp32), "exact" recomputes it
+                             in fp32 (~1e-6, about one more forward); masked calls are always exact
 ==============  ===========  ===================================================================
 
 (*) WAVE_ROWS 16 (default) and 32 gave identical bits on MI355X in every test (16x16x32 and
@@ -43,8 +46,10 @@ waves_per_eu    no           occupancy hint
 
 Keys that change bits must be the same in the rollout and the training process (set them in the
 environment of both, or pass the same dict); the others may differ per call. The backward ignores
-the kernel options: it only has to be deterministic, so on gfx950 causal or windowed calls without
-sinks run Turbo's FlyDSL varlen backward whatever the BACKEND, and the rest the Triton RL backward.
+the kernel options except DSINK: it only has to be deterministic, so on gfx950 causal or windowed
+calls in Turbo's FlyDSL varlen backward's limits (bf16, D 64 / 128, power-of-two GQA group, windows
+of at least 64 keys, scale 1/sqrt(D)) run it whatever the BACKEND, and the rest the Triton RL
+backward.
 
 Visibility masks
 ----------------
@@ -99,7 +104,7 @@ _INT_OPTIONS = (
     "SPLIT_PROGRAMS",
     "WAVE_ROWS",
 )
-KERNEL_OPTIONS = _INT_OPTIONS + ("MODE", "PACK", "BACKEND")
+KERNEL_OPTIONS = _INT_OPTIONS + ("MODE", "PACK", "BACKEND", "DSINK")
 
 
 @dataclass(frozen=True)
@@ -115,6 +120,7 @@ class _Options:
     mode: str = "auto"
     pack: str = "auto"
     backend: str = "TRITON"
+    dsink: str = "fast"
 
     def fwd_args(self) -> tuple:
         """In the order of rl_attention_fwd_impl's trailing arguments, after ``return_lse``."""
@@ -153,6 +159,10 @@ def _merge_options(options: dict, source: str, into: dict) -> dict:
             value = str(value).lower()
             if value not in ("auto", "on", "off"):
                 raise ValueError(f"{source} PACK must be auto, on or off, got {value!r}")
+        elif key == "DSINK":
+            value = str(value).lower()
+            if value not in ("fast", "exact"):
+                raise ValueError(f"{source} DSINK must be fast or exact, got {value!r}")
         else:
             value = str(value).upper()
             if value not in rl_attention_impl.BACKEND_NAMES:
@@ -193,6 +203,7 @@ def _resolve_options(kernel_options: Optional[dict]) -> _Options:
         mode=merged.get("MODE", "auto"),
         pack=merged.get("PACK", "auto"),
         backend=merged.get("BACKEND", "TRITON"),
+        dsink=merged.get("DSINK", "fast"),
     )
 
 
@@ -374,6 +385,7 @@ class RLFlashAttnVarlenFunc(torch.autograd.Function):
             window_left, vis_lo, vis_hi, sinks32, True, *opts.fwd_args(),
         )  # fmt: skip
         ctx.backend = opts.backend
+        ctx.dsink_mode = opts.dsink
         ctx.save_for_backward(q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, vis_lo, vis_hi, sinks32)
         ctx.has_sinks = sinks is not None
         ctx.sinks_dtype = sinks.dtype if sinks is not None else None
@@ -389,6 +401,7 @@ class RLFlashAttnVarlenFunc(torch.autograd.Function):
         dq, dk, dv, dsink = rl_attention_impl.rl_attention_bwd_impl(
             dout.contiguous(), q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, ctx.max_seqlen_q,
             ctx.max_seqlen_k, ctx.softmax_scale, ctx.window_left, vis_lo, vis_hi, sinks, ctx.backend,
+            ctx.dsink_mode,
         )  # fmt: skip
         dsink = dsink.to(ctx.sinks_dtype) if ctx.has_sinks else None
         return dq, dk, dv, None, None, None, None, None, None, None, None, dsink, None
