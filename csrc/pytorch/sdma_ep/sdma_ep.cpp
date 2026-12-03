@@ -1,0 +1,87 @@
+/***************************************************************************************************
+ * Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+ *
+ * See LICENSE for license information.
+ **************************************************************************************************/
+
+#include "sdma_ep.hpp"
+
+#ifdef PRIMUS_TURBO_GFX1250
+
+#include <ATen/cuda/CUDAContext.h>
+
+#include "primus_turbo/macros.h"
+
+namespace primus_turbo::pytorch::sdma_ep {
+
+namespace ep = primus_turbo::sdma_ep;
+
+Dispatcher::Dispatcher(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
+                       int64_t max_tokens, int64_t num_queues, int64_t row_bytes,
+                       int64_t recv_rows, const std::vector<int64_t> &recv_ptrs,
+                       const std::vector<int64_t> &ctrl_ptrs) {
+    PRIMUS_TURBO_CHECK((int64_t) recv_ptrs.size() == num_ranks &&
+                           (int64_t) ctrl_ptrs.size() == num_ranks,
+                       "need one receive buffer and one control block per rank");
+    config_ = {(int) rank,       (int) num_ranks,  (int) num_experts, (int) num_topk,
+               (int) max_tokens, (int) num_queues, row_bytes,         recv_rows};
+    std::vector<uint64_t> recv(recv_ptrs.begin(), recv_ptrs.end());
+    std::vector<uint64_t> ctrl(ctrl_ptrs.begin(), ctrl_ptrs.end());
+    PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device_));
+    engine_ = ep::create(config_, recv.data(), ctrl.data());
+}
+
+Dispatcher::~Dispatcher() { destroy(); }
+
+void Dispatcher::destroy() {
+    if (engine_ != nullptr) {
+        ep::destroy(engine_);
+        engine_ = nullptr;
+    }
+}
+
+void Dispatcher::dispatch(const at::Tensor &x, const at::Tensor &topk_idx, int64_t epoch) {
+    PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
+    PRIMUS_TURBO_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous(), "x: contiguous [T, H]");
+    PRIMUS_TURBO_CHECK(x.size(1) * x.element_size() == config_.row_bytes, "x row is ",
+                       x.size(1) * x.element_size(), " bytes, dispatcher expects ",
+                       config_.row_bytes);
+    PRIMUS_TURBO_CHECK(topk_idx.is_cuda() && topk_idx.scalar_type() == at::kLong &&
+                           topk_idx.dim() == 2 && topk_idx.is_contiguous() &&
+                           topk_idx.size(0) == x.size(0) && topk_idx.size(1) == config_.num_topk,
+                       "topk_idx: contiguous int64 [T, num_topk]");
+    ep::dispatch(engine_, topk_idx.data_ptr<int64_t>(), x.data_ptr(), (int) x.size(0),
+                 (uint64_t) epoch, at::cuda::getCurrentCUDAStream());
+}
+
+void Dispatcher::wait(int64_t epoch, at::Tensor &group_lens, at::Tensor &group_offs) {
+    PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
+    const int64_t local = config_.num_experts / config_.num_ranks;
+    PRIMUS_TURBO_CHECK(group_lens.is_cuda() && group_lens.scalar_type() == at::kLong &&
+                           group_lens.numel() == local && group_lens.is_contiguous(),
+                       "group_lens: contiguous int64 [num_local_experts]");
+    PRIMUS_TURBO_CHECK(group_offs.is_cuda() && group_offs.scalar_type() == at::kLong &&
+                           group_offs.numel() == local + 1 && group_offs.is_contiguous(),
+                       "group_offs: contiguous int64 [num_local_experts + 1]");
+    ep::wait(engine_, (uint64_t) epoch, group_lens.data_ptr<int64_t>(),
+             group_offs.data_ptr<int64_t>(), at::cuda::getCurrentCUDAStream());
+}
+
+void Dispatcher::consumed(int64_t epoch) {
+    PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
+    ep::consumed(engine_, (uint64_t) epoch, at::cuda::getCurrentCUDAStream());
+}
+
+at::Tensor Dispatcher::overflow_flag() const {
+    PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
+    return at::from_blob(ep::overflow_flag(engine_), {1},
+                         at::TensorOptions().dtype(at::kInt).device(at::kCUDA, device_));
+}
+
+int64_t Dispatcher::ctrl_bytes(int64_t num_ranks, int64_t num_experts) {
+    return (int64_t) ep::ctrl_bytes((int) num_ranks, (int) num_experts);
+}
+
+} // namespace primus_turbo::pytorch::sdma_ep
+
+#endif // PRIMUS_TURBO_GFX1250

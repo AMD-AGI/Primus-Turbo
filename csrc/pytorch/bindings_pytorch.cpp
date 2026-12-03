@@ -7,6 +7,7 @@
 #include <torch/extension.h>
 
 #include "extensions.h"
+#include "sdma_ep/sdma_ep.hpp"
 
 namespace primus_turbo::pytorch {
 
@@ -360,6 +361,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("low_latency_combine", &deep_ep::Buffer::low_latency_combine)
         .def("get_next_low_latency_combine_buffer",
              &deep_ep::Buffer::get_next_low_latency_combine_buffer);
+
+#ifdef PRIMUS_TURBO_GFX1250
+    // ********* SDMA expert-parallel dispatch *********
+    auto sdma_ep_module = m.def_submodule("sdma_ep", "MoE dispatch over user-mode SDMA queues");
+    pybind11::class_<sdma_ep::Dispatcher>(sdma_ep_module, "Dispatcher")
+        .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                            int64_t, const std::vector<int64_t> &, const std::vector<int64_t> &>())
+        .def("dispatch", &sdma_ep::Dispatcher::dispatch)
+        .def("wait", &sdma_ep::Dispatcher::wait)
+        .def("consumed", &sdma_ep::Dispatcher::consumed)
+        .def("overflow_flag", &sdma_ep::Dispatcher::overflow_flag)
+        .def("destroy", &sdma_ep::Dispatcher::destroy)
+        .def_static("ctrl_bytes", &sdma_ep::Dispatcher::ctrl_bytes);
+#endif
 
     // ********* Runtime *********
     auto runtime_module = m.def_submodule("runtime", "Runtime utilities");

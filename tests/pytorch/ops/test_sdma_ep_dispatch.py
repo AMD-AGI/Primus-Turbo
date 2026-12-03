@@ -1,0 +1,136 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+import torch
+import torch.distributed as dist
+from torch.testing._internal.common_distributed import (
+    MultiProcessTestCase,
+    skip_if_lt_x_gpu,
+)
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+)
+
+from primus_turbo.pytorch.ops.moe.sdma_ep_dispatch import (
+    SdmaEpDispatcher,
+    sdma_ep_available,
+)
+
+
+def _tokens(rank, epoch, num_tokens, hidden, num_experts, num_topk, device):
+    """x rows start with (rank, epoch, token // 128, token % 128): small integers, exact in bf16."""
+    g = torch.Generator(device="cpu").manual_seed(1000 * epoch + rank)
+    x = torch.randn(num_tokens, hidden, generator=g).to(torch.bfloat16)
+    t = torch.arange(num_tokens)
+    x[:, 0], x[:, 1], x[:, 2], x[:, 3] = rank, epoch, t // 128, t % 128
+    scores = torch.rand(num_tokens, num_experts, generator=g)
+    topk = scores.topk(num_topk, dim=1).indices
+    topk[torch.rand(num_tokens, num_topk, generator=g) < 0.05] = -1
+    return x.to(device), topk.to(device)
+
+
+def _key(rows):
+    r = rows[:, :4].float().long()
+    return ((r[:, 0] * 1024 + r[:, 1]) * 128 + r[:, 2]) * 128 + r[:, 3]
+
+
+@instantiate_parametrized_tests
+class SdmaEpDispatchTestCase(MultiProcessTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self._spawn_processes()
+
+    @property
+    def world_size(self) -> int:
+        return torch.cuda.device_count()
+
+    def _init(self):
+        torch.cuda.set_device(self.rank)
+        store = dist.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(backend="nccl", world_size=self.world_size, rank=self.rank, store=store)
+
+    def _check(self, recv, xs, topks, num_local):
+        lens = recv.group_lens.cpu()
+        offs = recv.group_offs.cpu()
+        got = recv.x[: int(offs[-1])].cpu()
+        lo = self.rank * num_local
+        for xl in range(num_local):
+            want = []
+            for x, topk in zip(xs, topks):
+                hit = (topk == lo + xl).any(dim=1)
+                want.append(x[hit])
+            want = torch.cat(want)
+            self.assertEqual(int(lens[xl]), want.shape[0])
+            block = got[int(offs[xl]) : int(offs[xl + 1])]
+            # Sources are stacked in rank order inside an expert; the order within a source is free.
+            self.assertTrue(torch.equal(block[:, 0], torch.sort(block[:, 0]).values))
+            ga = block[torch.argsort(_key(block))]
+            wa = want[torch.argsort(_key(want))]
+            self.assertTrue(torch.equal(ga, wa), f"expert {lo + xl}: rows differ")
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("num_experts,num_topk,hidden", [(64, 8, 2048), (256, 8, 7168), (32, 4, 1000)])
+    def test_dispatch_pipelined(self, num_experts, num_topk, hidden):
+        if not sdma_ep_available():
+            self.skipTest("SDMA EP dispatch not built (gfx1250 only)")
+        self._init()
+        dev = torch.device("cuda", self.rank)
+        max_tokens, epochs = 1024, 6
+        d = SdmaEpDispatcher(
+            dist.group.WORLD, num_experts, num_topk, hidden, max_tokens, num_queues=8
+        )
+        num_local = num_experts // self.world_size
+
+        def inputs(e):
+            n = [int(torch.randint(0, max_tokens + 1, (1,), generator=torch.Generator().manual_seed(e * 7 + r)))
+                 for r in range(self.world_size)]
+            n[e % self.world_size] = max_tokens
+            if e == 3:
+                n[0] = 0
+            return [_tokens(r, e, n[r], hidden, num_experts, num_topk, dev) for r in range(self.world_size)]
+
+        pending = {}
+        all_in = {1: inputs(1)}
+        x, topk = all_in[1][self.rank]
+        d.dispatch(x, topk)
+        for e in range(1, epochs + 1):
+            if e < epochs:
+                all_in[e + 1] = inputs(e + 1)
+                x, topk = all_in[e + 1][self.rank]
+                d.dispatch(x, topk)
+            recv = d.wait()
+            self.assertEqual(recv.epoch, e)
+            torch.cuda.synchronize()
+            xs = [xi.cpu() for xi, _ in all_in[e]]
+            ts = [ti.cpu() for _, ti in all_in[e]]
+            self._check(recv, xs, ts, num_local)
+            d.consumed(e)
+            del all_in[e]
+        self.assertFalse(d.overflowed())
+        d.destroy()
+        dist.destroy_process_group()
+
+    @skip_if_lt_x_gpu(2)
+    def test_overflow_flag(self):
+        if not sdma_ep_available():
+            self.skipTest("SDMA EP dispatch not built (gfx1250 only)")
+        self._init()
+        dev = torch.device("cuda", self.rank)
+        d = SdmaEpDispatcher(dist.group.WORLD, 16, 4, 256, 512, num_queues=4, recv_rows=64)
+        x, topk = _tokens(self.rank, 1, 512, 256, 16, 4, dev)
+        d.dispatch(x, topk)
+        d.wait()
+        torch.cuda.synchronize()
+        self.assertTrue(d.overflowed())
+        d.consumed(1)
+        d.destroy()
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    run_tests()
