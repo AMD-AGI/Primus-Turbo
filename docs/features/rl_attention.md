@@ -298,7 +298,7 @@ D 128) unless noted.
 | Decode B 24, 10000 keys | aiter 48 us | 57 us | 56 us |
 | Prefill chunk 2048 ending at 32768 keys | aiter 302 us | 515 us | 690 us |
 | Prefill chunk 8192 ending at 32768 keys | aiter 1020 us | 1498 us | 1629 us |
-| Training forward 1 x 32768 | Turbo 1.77 ms | 3.5 ms | 2.6-2.9 ms |
+| Training forward 1 x 32768 | Turbo 1.79 ms | 3.5 ms | 2.40 ms (`SCORE_SCALE=bf16`: 2.30) |
 | Training forward + backward 1 x 32768 | Turbo 8.6 ms | 10.4 ms | 9.3 ms |
 | Training forward + backward, gpt-oss-120b TP 2 (window 128, sinks), `DSINK` fast / exact | Turbo 0.60 ms | 0.67 / 0.76 ms | 0.65 / 0.74 ms |
 
@@ -333,8 +333,13 @@ The remaining gaps, and what each would take:
   occupancy the TRITON loop is bound by softmax VALU work (per 64-key tile and wave: 32 MFMAs against
   ~17 exponentials and ~38 packed fp32 operations), with tiles that every row sees already unmasked.
   Closing it needs per-wave control Triton does not expose (a Gluon forward).
-- **Training forward.** FLYDSL's segment state costs it +32% (registers, one wave per SIMD); fp32
-  score scaling (large-logit accuracy) adds 3-5% at D=128, which `SCORE_SCALE=bf16` gives back.
+- **Training forward.** At D=64 FLYDSL equals Turbo's stock forward (gpt-oss TP 2: 184 vs 188 us);
+  at D=128 it is 1.34x (2.40 vs 1.79 ms). Both fit 2 waves per SIMD without spills (174 / 230
+  VGPRs); the difference is VALU work per tile: per two 64-key tiles, 104 fp32 multiplies and 61
+  adds against 34 and 18 (stock rescales lazily, inside a rarely taken branch; RL rescales every row
+  exactly, per tile, for batch invariance), plus 18 selects. fp32 score scaling adds 3-5% at D=128,
+  which `SCORE_SCALE=bf16` gives back; at D=64 bf16 scoring is 1-4% slower (the QK MFMAs then wait
+  on the reference that seeds them, and the per-score fma no longer fills their latency).
 - **Training backward.** Unmasked causal / windowed calls run Turbo's own deterministic FlyDSL
   backward ([routing](#backward-routing)), so the backward matches the reference; calls with a mask
   (per-token visibility) run the Triton RL backward, about 2.4x slower. dsink with `DSINK=exact`

@@ -139,6 +139,14 @@ def _if_wave(cond, vals, then_fn):
     return list(op.results)
 
 
+def _opaque_f32(value):
+    """``value`` through an empty asm statement. A branch arm yielding constants is turned by LLVM
+    into a select of every yielded register after the join, run on every iteration; a value LLVM
+    cannot fold or hoist keeps the join a phi, so the moves run only on the taken path."""
+    v = as_mlir_value(value)
+    return llvm.inline_asm(v.type, [v], "", "=v,0", has_side_effects=True)
+
+
 def dtype_to_elem_type(dtype_str: str):
     if dtype_str == "f32":
         return fx.Float32
@@ -1888,6 +1896,18 @@ class DualwaveKernelContext:
             fx.Index(last_tile) // fx.Index(self.traits.SEGMENT_TILES), m_row, l_row, v_o
         )
 
+    def _restart_state(self):
+        """The empty row state (reference, row sum, accumulator) a segment restarts from, built in
+        the segment-start branch from opaque constants (see ``_opaque_f32``): the same values."""
+        zero = _opaque_f32(self.c_zero_f)
+        floor = _opaque_f32(self.c_neg_floor)
+        acc = Vec.from_elements([zero], fx.Float32).broadcast_to(self.traits.ACC_W)
+        if const_expr(self.traits.DUALWAVE_SWP_MFMA_ROWSUM):
+            row_sum = Vec.from_elements([zero], fx.Float32).broadcast_to(4)
+        else:
+            row_sum = zero
+        return [floor, row_sum] + [acc] * self.traits.ACC_TILES
+
     def segment_boundary(self, tile_idx, m_row, l_row, v_o, outer):
         """Before the rebase of tile ``tile_idx``: if it opens a segment, merge the finished segment
         into ``outer`` (SPLIT: store it to its slot) and restart the row state empty."""
@@ -1899,7 +1919,7 @@ class DualwaveKernelContext:
             def _then_split():
                 finished = fx.Index(tile_idx) // fx.Index(self.traits.SEGMENT_TILES) - fx.Index(1)
                 self._store_split_segment(finished, m_row, l_row, v_o)
-                return [self.c_neg_floor, self.empty_row_sum()] + [self.c_zero_acc] * nd
+                return self._restart_state()
 
             res = _if_wave(self.segment_start(tile_idx), [m_row, l_row] + list(v_o), _then_split)
             self.set_ref(res[0])
@@ -1907,7 +1927,7 @@ class DualwaveKernelContext:
 
         def _then():
             merged = self.merge_segment(outer, m_row, self.finish_row_sum(l_row), v_o)
-            return [self.c_neg_floor, self.empty_row_sum()] + [self.c_zero_acc] * nd + merged
+            return self._restart_state() + merged
 
         res = _if_wave(self.segment_start(tile_idx), [m_row, l_row] + list(v_o) + list(outer), _then)
         self.set_ref(res[0])
