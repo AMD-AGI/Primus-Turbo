@@ -55,6 +55,8 @@ size_t ctrl_bytes(int num_ranks, int num_experts, int max_tokens, int num_topk, 
 // receive buffer (2 * num_ranks * max_tokens rows then 2 * num_ranks * max_tokens * num_topk fp32,
 // uncached), and part, this rank's partial buffer (the same size); otherwise nullptr and 0.
 // The engines of a device share its SDMA queues, so all of them must be driven from one stream.
+// ROCr's SDMA copies run on the same hardware engines; one waiting on its stream polls its engine
+// and slows the queue there, so run with HSA_ENABLE_SDMA=0 (ROCr copies with kernels).
 Engine *create(const Config &config, const uint64_t *recv_ptrs, const uint64_t *ctrl_ptrs,
                const uint64_t *crecv_ptrs, uint64_t part);
 void    destroy(Engine *engine);

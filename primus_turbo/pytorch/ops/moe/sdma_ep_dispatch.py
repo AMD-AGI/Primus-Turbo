@@ -42,6 +42,8 @@ returns g of each (token, k) to its source. ``sdma_ep_dispatch`` / ``sdma_ep_com
 autograd.
 """
 
+import os
+import warnings
 from dataclasses import dataclass
 from typing import Optional
 
@@ -112,7 +114,17 @@ class SdmaEpDispatcher:
                 of the same size.
 
         The dispatchers of a process share its SDMA queues: drive all of them from one stream.
+        ROCr's own SDMA copies (e.g. non-blocking host-to-device copies) run on the same engines,
+        and one waiting on its stream polls its engine, slowing the queue there for as long (5x the
+        dispatch time in a DeepSeek-V3 proxy training run): set HSA_ENABLE_SDMA=0 so ROCr copies
+        with kernels instead.
         """
+        if os.environ.get("HSA_ENABLE_SDMA") != "0":
+            warnings.warn(
+                "SDMA EP: HSA_ENABLE_SDMA is not 0, so ROCr's copies share the SDMA engines and can stall "
+                "the dispatch; see SdmaEpDispatcher",
+                stacklevel=2,
+            )
         module = _module()
         if module is None:
             raise RuntimeError("primus_turbo was built without the SDMA EP dispatch (gfx1250 only)")
