@@ -45,6 +45,11 @@ LAUNCH = """cd /ci/src && test ! -e /ci/{n}.log && SAFE_ENV=/ci/env setsid nohup
   bash /ci/{n}.sh > /ci/{n}.log 2>&1; echo $? > /ci/{n}.exit' > /dev/null 2>&1 < /dev/null &"""
 POLL = """tail -c +{start} /ci/{n}.log 2> /dev/null; if [ ! -d /ci/src ]; then echo restarted >&2;
   elif [ -s /ci/{n}.exit ]; then echo exit=$(cat /ci/{n}.exit) >&2; fi"""
+PIECE = 16 << 20
+UNPACK = """test -e /ci/handed && exit; cd /ci/upload || exit
+sum=$(cat [0-9]* | sha256sum); sum=${{sum%% *}}
+if [ "$sum" != {digest} ]; then echo "the parts add up to SHA-256 $sum, not {digest}" >&2; exit 1; fi
+cat [0-9]* | tar -xf - -C /ci/src && cd / && rm -rf /ci/upload && touch /ci/handed"""
 
 
 def log(message):
@@ -176,7 +181,7 @@ class Pod:
     """Runs commands in the workload's pod over the SaFE SSH gateway, reconnecting as needed."""
 
     def __init__(self, user):
-        self.user, self.client = user, None
+        self.user, self.client, self.error = user, None, None
 
     def run(self, command, stdin=None):
         """Returns (exit code, stdout, stderr); `stdin` is bytes or an iterable of byte chunks."""
@@ -202,19 +207,30 @@ class Pod:
         channel.settimeout(120)
         channel.exec_command(command)
         if stdin is not None:
-            for chunk in [stdin] if isinstance(stdin, bytes) else stdin:
-                channel.sendall(chunk)
-            channel.shutdown_write()
+            try:
+                for chunk in [stdin] if isinstance(stdin, bytes) else stdin:
+                    channel.sendall(chunk)
+                channel.shutdown_write()
+            except OSError:
+                # A command that exits early closes the channel too, and its exit status can arrive just
+                # after the send fails. -1 means the channel closed without one: the connection dropped,
+                # or the gateway closed the channel without sending it.
+                if not channel.status_event.wait(5) or channel.recv_exit_status() == -1:
+                    raise
         out, err = channel.makefile("rb").read(), channel.makefile_stderr("rb").read()
-        return channel.recv_exit_status(), out, err
+        if (code := channel.recv_exit_status()) == -1:
+            # The connection dropped after the command started; the caller cannot tell whether it ran.
+            raise EOFError("the channel closed without an exit status")
+        return code, out, err
 
     def try_run(self, command, stdin=None, attempts=1):
-        """Like run(), retrying a dropped connection; returns None if every attempt fails."""
+        """Like run(), retrying a dropped connection; returns None if every attempt fails, and
+        self.error says why the last one did."""
         for attempt in range(attempts):
             try:
                 return self.run(command, stdin)
-            except (paramiko.SSHException, OSError, EOFError):
-                self.client = None
+            except (paramiko.SSHException, OSError, EOFError) as e:
+                self.client, self.error = None, type(e).__name__ + (f": {e}" if str(e) else "")
                 if attempt + 1 < attempts:
                     time.sleep(15)
         return None
@@ -230,6 +246,34 @@ def start():
         os.open(os.path.join(TEMP, "safe-ssh-key"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w"
     ) as f:
         f.write(key.strip() + "\n")
+    watch, pod = launch()
+    for again in range(2):
+        if again:
+            log(f"♻️ {clock()} Deleting workload {watch.workload} and submitting a new one")
+            for retry in range(2):
+                try:
+                    api("DELETE", f"/{watch.workload}")
+                    break
+                except RuntimeError as e:
+                    if retry:
+                        log(f"::warning::Could not delete the workload {watch.workload}: {e}")
+                    else:
+                        time.sleep(15)
+            watch, pod = launch()
+        reason = hand_over(watch, pod)
+        if reason is None:
+            break
+        log(f"::warning::Could not hand the build to workload {watch.workload}: {reason}")
+    else:
+        fail(f"Could not hand the build to workload {watch.workload} over SSH: {reason}")
+    workload = watch.workload
+    with open(STATE, "w") as f:
+        json.dump({"workload": workload, "user": pod.user}, f)
+    return workload, pod
+
+
+def launch():
+    """Submits the workload and returns (its Watch, its Pod) once it runs and answers over SSH."""
     # Earlier workloads stay queued when another workspace is added; the first to start runs the job.
     queued = [Watch(submit(0))]
     began = submitted = time.time()
@@ -243,7 +287,6 @@ def start():
             queued.append(Watch(submit(len(queued))))
             submitted = time.time()
     watch, index = running[0], queued.index(running[0])
-    workload = watch.workload
     for other in queued:
         if other is not watch:
             try:
@@ -251,7 +294,9 @@ def start():
             except RuntimeError as e:
                 log(f"::warning::Could not delete the workload {other.workload}: {e}")
     minutes = (time.time() - began) // 60
-    log(f"✅ {clock()} Workload {workload} started in {WORKSPACES[index][0]} after {minutes:.0f} minutes")
+    log(
+        f"✅ {clock()} Workload {watch.workload} started in {WORKSPACES[index][0]} after {minutes:.0f} minutes"
+    )
     for _ in range(10):
         ssh = (watch.check().get("pods") or [{}])[0].get("sshCommand") or ""
         pod = Pod(m.group(1)) if (m := re.search(r"(\S+)@", ssh)) else None
@@ -259,8 +304,33 @@ def start():
             break
         time.sleep(15)
     else:
-        fail(f"Cannot reach workload {workload} over SSH")
-    archive = subprocess.Popen(
+        fail(
+            f"Cannot reach workload {watch.workload} over SSH: {pod.error if pod else 'it has no SSH address'}"
+        )
+    return watch, pod
+
+
+def failure(pod, result):
+    """Says why a try_run() call failed."""
+    if result is None:
+        return pod.error
+    code, _, err = result
+    err = err.decode(errors="replace").strip()[-500:]
+    reason = f"exit code {code}: {err}" if err else f"exit code {code}, no stderr"
+    if code == 1 and not err:
+        reason += " (how the SaFE gateway reports an interrupted exec stream)"
+    return reason
+
+
+def hand_over(watch, pod):
+    """Copies $GITHUB_WORKSPACE into the pod in PIECE-sized parts, each sent and checked over its own short
+    connection, so that a dropped connection costs one part; returns None, or why it failed."""
+    began, sent, parts, digest = time.time(), 0, 0, hashlib.sha256()
+    result = pod.try_run(
+        "rm -rf /ci/src /ci/upload /ci/handed && mkdir -p /ci/src /ci/upload && touch /ci/env", attempts=5
+    )
+    reason = failure(pod, result) if result is None or result[0] else None
+    with subprocess.Popen(
         [
             "tar",
             "-C",
@@ -272,17 +342,44 @@ def start():
             ".",
         ],
         stdout=subprocess.PIPE,
-    )
-    code, _, err = pod.run(
-        "mkdir -p /ci/src && touch /ci/env && tar -xf - -C /ci/src",
-        iter(lambda: archive.stdout.read(1 << 20), b""),
-    )
-    if archive.wait() or code:
-        fail(f"Could not hand the build to workload {workload}: {err.decode(errors='replace')[-500:]}")
-    log(f"📦 {clock()} Handed the build to workload {workload}")
-    with open(STATE, "w") as f:
-        json.dump({"workload": workload, "user": pod.user}, f)
-    return workload, pod
+    ) as archive:
+        while reason is None and (part := archive.stdout.read(PIECE)):
+            want = hashlib.sha256(part).hexdigest()
+            for attempt in range(5):
+                if attempt:
+                    time.sleep(15)
+                result = pod.try_run(
+                    f"cat > /ci/upload/{parts:05d} && sha256sum < /ci/upload/{parts:05d}", part
+                )
+                if result and result[0] == 0 and result[1].split()[:1] == [want.encode()]:
+                    break
+                reason = (
+                    f"it arrived with SHA-256 {result[1][:64].decode(errors='replace')}"
+                    if result and result[0] == 0
+                    else failure(pod, result)
+                )
+                log(
+                    f"::warning::Attempt {attempt + 1} of 5 to send part {parts} of the build failed: {reason}"
+                )
+            else:
+                break
+            reason, sent, parts = None, sent + len(part), parts + 1
+            digest.update(part)
+    if reason is None and archive.returncode:
+        reason = f"tar on the runner exited with {archive.returncode}"
+    if reason is None:
+        # Idempotent, so that a retry after a lost reply does not unpack again or fail.
+        result = pod.try_run(UNPACK.format(digest=digest.hexdigest()), attempts=5)
+        reason = failure(pod, result) if result is None or result[0] else None
+    if reason is None:
+        log(
+            f"📦 {clock()} Handed the build to workload {watch.workload}: {sent} bytes in {parts} parts in"
+            f" {time.time() - began:.0f} s"
+        )
+        return None
+    if result := pod.try_run("df -h / /ci; ls -la /ci"):
+        log(f"🔍 Disk and /ci on the pod:\n{(result[1] + result[2]).decode(errors='replace').rstrip()}")
+    return f"{reason}, after sending {sent} bytes in {parts} parts in {time.time() - began:.0f} s"
 
 
 def main(args):
@@ -335,7 +432,7 @@ def main(args):
         if result is None:
             failures += 1
             if failures >= 30:
-                fail(f"Lost the SSH connection to workload {workload}")
+                fail(f"Lost the SSH connection to workload {workload}: {pod.error}")
             # A failed node takes the pod and the step with it, and the workload starts again on a new pod.
             status = watch.check()
             if status and f"{pod.user}@" not in ((status.get("pods") or [{}])[0].get("sshCommand") or ""):
