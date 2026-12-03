@@ -656,12 +656,10 @@ def _splitmix64(x: int) -> int:
 
 
 def sr_step_seed(run_seed: int, rank: int, iteration: int) -> int:
-    """64-bit base seed for one training step's MXFP4 stochastic rounding.
+    """Base seed for one training step's MXFP4 stochastic rounding (pass it to :func:`set_sr_seed`).
 
-    A hash of the run seed, the global rank and the iteration: different per rank (data-parallel
-    ranks quantize different gradients, and shared SR bits would correlate their rounding errors
-    so that they do not average out in the all-reduce), per run seed and per step, and the same
-    again when a run resumes at that iteration. Pass it to :func:`set_sr_seed`.
+    Distinct per rank, so data-parallel ranks' rounding errors stay uncorrelated and average out in the
+    all-reduce; the same seed again when a run resumes at that iteration.
     """
     h = _splitmix64(run_seed & _MASK64)
     h = _splitmix64(h ^ (rank & _MASK64))
@@ -670,21 +668,12 @@ def sr_step_seed(run_seed: int, rank: int, iteration: int) -> int:
 
 @torch.compiler.disable
 def set_sr_seed(seed: int) -> None:
-    """Set the base seed of the MXFP4 stochastic-rounding quantizers and restart their launch count.
+    """Set the MXFP4 stochastic-rounding base seed (HIP and FlyDSL quantizers) and restart the launch count.
 
-    Every MXFP4 quantization launch with ``use_sr=True`` in either direction (HIP and FlyDSL)
-    then takes the seed ``hash(seed, k)``, where ``k`` counts such launches since this call;
-    launches without SR do not advance it. The SR bits are therefore reproducible for a fixed
-    order of SR launches. Call it at the start of each training step, e.g. with
-    ``sr_step_seed(run_seed, global_rank, iteration)``. Inside a ``torch.compile`` region it
-    runs eagerly (a graph break) rather than being traced: as a traced op without tensor
-    outputs it would be dropped from the graph.
-
-    Without a call, the base seed is the global rank, read from the environment at the first SR
-    launch: ``RANK``, else ``OMPI_COMM_WORLD_RANK``, ``PMIX_RANK``, ``PMI_RANK``,
-    ``SLURM_PROCID`` or ``MV2_COMM_WORLD_RANK``, else 0.
-
-    The seed is a host-side kernel argument: a captured HIP graph replays the seeds it captured.
+    SR launch k after this call uses hash(seed, k). Call it once per step, e.g. with
+    ``sr_step_seed(run_seed, global_rank, iteration)``. Without a call the base seed is the global rank
+    from the launcher environment (0 if unset). Runs eagerly under torch.compile (a graph break), and a
+    captured HIP graph replays the seeds it captured.
     """
     seed &= _MASK64
     torch.ops.primus_turbo_cpp_extension.set_sr_seed(seed - (1 << 64) if seed >= 1 << 63 else seed)

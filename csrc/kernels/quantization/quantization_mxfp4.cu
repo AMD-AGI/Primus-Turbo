@@ -54,10 +54,8 @@ constexpr int THREADS_PER_ROW =
 // Shared memory optimization
 constexpr int SMEM_PADDING = 2; // Padding to avoid bank conflicts
 
-// Stochastic rounding: every launch with SR on takes the next seed from sr_next_seed()
-// (sr_seed.cu), a hash of the per-rank / per-step base seed and the SR launch count. Combined with
-// a Wang hash of the thread index for avalanche diffusion, this gives decorrelated random bits
-// across threads, launches and ranks.
+// Stochastic rounding: each SR launch takes a seed from sr_next_seed() (sr_seed.cu); a Wang hash
+// with the thread index decorrelates the bits across threads.
 
 __device__ __forceinline__ uint32_t sr_hash(uint32_t seed) {
     seed = (seed ^ 61u) ^ (seed >> 16);

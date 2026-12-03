@@ -3837,10 +3837,8 @@ def _build_mxfp4_preshuffle_kernel_ab(
     # past the group just have no source and stay zero.
     assert 1 <= b_nt <= nd and (b_nt == nd or not (b_ilv or glu_i))
     assert 1 <= a_nt <= nd and (a_nt == nd or not glu_i)
-    # `src_pitch` (bytes, host constant; 0 = the row width `sc_row`) is the stride between two
-    # source rows when it differs from their width: a quantiser pads the scale columns past
-    # K/32, and those pad bytes must neither shift the next row nor reach the packed layout.
-    # Only the byte path addresses a row by its stride.
+    # `src_pitch` (bytes, host constant; 0 = the row width `sc_row`): the stride between source rows
+    # when a quantiser padded them past K/32. Only the byte path addresses a row by its stride.
     assert not src_pitch or byte_src
     _PITCH = int(src_pitch)
     _wide = b_nt == nd and a_nt == nd  # both groups span the full 64 rows: one shared map

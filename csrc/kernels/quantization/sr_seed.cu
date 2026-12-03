@@ -4,22 +4,11 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// Seeds of the MXFP4 stochastic-rounding (SR) quantizer.
-//
-// SR launch k after the base seed was set takes splitmix64(base ^ splitmix64(k)), top 32 bits.
-// k counts the launches that draw a seed, i.e. the MXFP4 quantizer launches with SR on in
-// either direction (HIP and FlyDSL). So the SR bits of a launch are a function of (base, k)
-// alone:
-//   * a trainer that calls set_sr_seed at the start of every step with a hash of (run seed,
-//     global rank, iteration) gets bits that differ per rank, run seed and step, and repeat
-//     when the run resumes at that step;
-//   * without such a call the base is the process's global rank, read from the environment at
-//     the first SR launch (not at library load, so a launcher that sets RANK after importing
-//     primus_turbo is still seen): RANK, else OMPI_COMM_WORLD_RANK, PMIX_RANK, PMI_RANK,
-//     SLURM_PROCID or MV2_COMM_WORLD_RANK, else 0. So data-parallel ranks still draw different
-//     bits. Identical bits on every rank would correlate their rounding errors, which then do
-//     not average out in the gradient all-reduce.
-// The seed is a kernel argument computed on the host: a captured HIP graph freezes it.
+// Seeds of the MXFP4 stochastic-rounding (SR) quantizer. SR launch k after the base seed was set
+// takes the top 32 bits of splitmix64(base ^ splitmix64(k)). The base defaults to the global rank
+// from the launcher environment, read at the first SR launch rather than at load, so a RANK set
+// after import is seen; per-rank bits keep data-parallel rounding errors uncorrelated. The seed
+// is a host kernel argument, so a captured HIP graph freezes it.
 
 #include <cerrno>
 #include <cstdint>
