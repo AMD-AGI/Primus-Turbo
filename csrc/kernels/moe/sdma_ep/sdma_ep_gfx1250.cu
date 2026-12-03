@@ -10,8 +10,9 @@
 //          per-expert counts into the count matrix of every rank (word = e << 32 | count).
 //   post   one block per SDMA queue: wait for the whole count matrix, place this rank's rows of
 //          each expert in the receiver's region (experts in order, sources stacked in rank order
-//          inside an expert), write a share of the rows as COPY_LINEAR, then one ATOMIC add per
-//          receiver into its arrival counter of parity p; write pointer, doorbell.
+//          inside an expert), write a share of the rows as COPY_LINEAR (queue i starting with
+//          receiver me + i), then one ATOMIC add per receiver into its arrival counter of parity p;
+//          write pointer, doorbell.
 // wait spins until a parity's counter holds every arrival of every epoch of that parity so far; the
 // counters are exact because the consumption gate keeps e + 2 from posting before e is consumed.
 #include "primus_turbo/sdma_ep.h"
@@ -187,6 +188,9 @@ __device__ void post(const Args &a, const int i) {
             *a.overflow = 1;
     }
     __syncthreads();
+    // Queue i walks the receivers from me + i on: at any time the queues of every rank spread over
+    // all receivers instead of all sending to the same one. n and pre are indexed by walk position.
+    const int shift = (a.me + i) % a.NR * a.El;
     for (int e = threadIdx.x; e < a.E; e += kThreads) {
         const int g     = e / a.El;
         uint32_t  below = 0;
@@ -194,8 +198,8 @@ __device__ void post(const Args &a, const int i) {
             below += (uint32_t) load_sys(mat + (size_t) s * a.E + e);
         const uint32_t c = over[g] ? 0 : (uint32_t) load_sys(mat + (size_t) a.me * a.E + e);
         lo[e]            = (uint32_t) ((uint64_t) c * i / a.Q);
-        n[e]             = (uint32_t) ((uint64_t) c * (i + 1) / a.Q) - lo[e];
-        dst[e]           = a.recv_peer[g] +
+        n[(e + a.E - shift) % a.E] = (uint32_t) ((uint64_t) c * (i + 1) / a.Q) - lo[e];
+        dst[e] = a.recv_peer[g] +
                  ((uint64_t) p * a.cap + base[e] - base[g * a.El] + below + lo[e]) * a.row;
     }
     __syncthreads();
@@ -214,7 +218,7 @@ __device__ void post(const Args &a, const int i) {
     __syncthreads();
     const uint64_t mask = q.ring_bytes / 4 - 1;
     for (uint32_t j = threadIdx.x; j < rows; j += kThreads) {
-        int l = 0, h = a.E; // last e with pre[e] <= j
+        int l = 0, h = a.E; // last position with pre[l] <= j
         while (h - l > 1) {
             const int m = (l + h) / 2;
             if (pre[m] <= j)
@@ -222,10 +226,11 @@ __device__ void post(const Args &a, const int i) {
             else
                 h = m;
         }
+        const int      e = (l + shift) % a.E;
         const uint32_t k = j - pre[l];
-        const uint32_t t = a.idx[(size_t) l * a.Tmax + lo[l] + k];
+        const uint32_t t = a.idx[(size_t) e * a.Tmax + lo[e] + k];
         put_copy_linear(q.ring, start_dw + (uint64_t) j * kCopyDwords, mask,
-                        a.src + (uint64_t) t * a.row, dst[l] + (uint64_t) k * a.row, a.row);
+                        a.src + (uint64_t) t * a.row, dst[e] + (uint64_t) k * a.row, a.row);
     }
     if (threadIdx.x < a.NR)
         put_atomic_add64(q.ring,
