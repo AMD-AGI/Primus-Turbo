@@ -108,7 +108,7 @@ class FusedMegaMoEFunction(torch.autograd.Function):
             ctx.set_materialize_grads(False)
 
             # fused MoE forward: dispatch grouped L1 GEMM (NT) + SwiGLU + grouped L2 GEMM combine (NT)
-            y, l1_out, dispatch_weights, handle, dispatched_x = fused_mega_moe_forward_impl(
+            y, l1_out, dispatch_weights, handle, dispatched_x, kept_act = fused_mega_moe_forward_impl(
                 x,
                 w1,
                 w2,
@@ -119,6 +119,7 @@ class FusedMegaMoEFunction(torch.autograd.Function):
                 BackendType.FLYDSL.value,
                 activation,
                 save_dispatched_x=any(ctx.needs_input_grad) and _KEEP_DISPATCHED_X,
+                save_act=any(ctx.needs_input_grad) and _KEEP_SWIGLU_ACT,
             )
 
             # stash everything backward needs
@@ -135,6 +136,7 @@ class FusedMegaMoEFunction(torch.autograd.Function):
                     w2,
                     topk_idx,
                     dispatched_x,
+                    kept_act,
                     *handle,
                 )
             return y
@@ -147,7 +149,9 @@ class FusedMegaMoEFunction(torch.autograd.Function):
             # grad_y is None when the output got no grad
             if grad_y is None:
                 return (None,) * 7
-            saved_x, l1_out, dispatch_weights, w1, w2, topk_idx, dispatched_x, *handle = ctx.saved_tensors
+            (saved_x, l1_out, dispatch_weights, w1, w2, topk_idx, dispatched_x, kept_act, *handle) = (
+                ctx.saved_tensors
+            )
             handle = DispatchHandle(*handle)
 
             # fused MoE backward: L2 dgrad (nn) + SwiGLU^T + dW2 + L1 dgrad combine (nn) + dW1 (tn)
@@ -166,6 +170,7 @@ class FusedMegaMoEFunction(torch.autograd.Function):
                 BackendType.FLYDSL.value,
                 ctx.activation,
                 dispatched_x=dispatched_x,
+                kept_act=kept_act,
             )
 
             # grads for (x, topk_idx, topk_weights, w1, w2, group, activation)
@@ -238,6 +243,9 @@ def _fused_wgrad(dW: Optional[torch.Tensor], main_grad: Optional[torch.Tensor], 
 # The backward's dW1 needs the x rows this rank received. Keeping the forward's copy of them costs
 # received tokens x hidden BF16 per live forward; dispatching x again costs a cross-rank push.
 _KEEP_DISPATCHED_X = envs.PT_MEGA_BF16_KEEP_DISPATCHED_X
+# The backward's dW2 needs the weighted SwiGLU output. Keeping the forward's costs pool rows x
+# intermediate BF16 per live forward; rebuilding it keeps dW2 behind SwiGLU^T, in a kernel of its own.
+_KEEP_SWIGLU_ACT = envs.PT_MEGA_BF16_KEEP_SWIGLU_ACT
 
 
 class FusedMegaMoEStage1Function(torch.autograd.Function):

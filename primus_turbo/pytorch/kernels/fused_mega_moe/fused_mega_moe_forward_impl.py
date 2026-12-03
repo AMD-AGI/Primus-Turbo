@@ -71,6 +71,7 @@ class FusedMegaMoEForwardFlyDSLBackend(KernelBackend):
         layout: str,
         activation: Optional[List[float]] = None,
         save_dispatched_x: bool = False,
+        save_act: bool = False,
         **kwargs,
     ):
 
@@ -81,7 +82,8 @@ class FusedMegaMoEForwardFlyDSLBackend(KernelBackend):
 
             l1_out, dispatch_weights, handle = gfx1250.stage1_forward(x, w1, group, topk_idx, topk_weights)
             y = gfx1250.stage2_forward(l1_out, w2, handle, topk_idx, dispatch_weights, activation)
-            return y, l1_out, dispatch_weights, list(handle), x.new_empty((0, x.shape[1]))
+            no_rows = x.new_empty((0, x.shape[1]))
+            return y, l1_out, dispatch_weights, list(handle), no_rows, no_rows
         handle, dispatch_weights = run_dispatch_prologue(x, w1, group, topk_idx, topk_weights)
         l1_out, token_buffer, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(
             x, w1, group, handle=handle, layout=layout
@@ -104,7 +106,13 @@ class FusedMegaMoEForwardFlyDSLBackend(KernelBackend):
         else:
             y, _ = grouped_gemm_combine_bf16_flydsl_kernel(act, w2, handle, topk_indices=topk_flat, layout=layout)
             dispatched_x = x.new_empty((0, x.shape[1]))
-        return y, l1_out, dispatch_weights, list(handle), dispatched_x
+        # the weighted activation is dW2's operand: kept with the dispatched rows, the backward runs
+        # dW2 in the grid of its L2 dgrad, on the CUs that wait for the pushed rows; an empty tensor
+        # tells it to rebuild the activation in SwiGLU^T. With one local expert dW2 needs every pushed
+        # row, so nothing of it could run early and the activation is not kept.
+        keep_act = save_act and save_dispatched_x and w2.shape[0] > 1
+        kept_act = act if keep_act else act.new_empty((0, act.shape[1]))
+        return y, l1_out, dispatch_weights, list(handle), dispatched_x, kept_act
 
 
 _FUSED_MEGA_MOE_FORWARD_BACKENDS = {
@@ -151,7 +159,8 @@ def _fused_mega_moe_forward(
     layout: str,
     activation: Optional[List[float]] = None,
     save_dispatched_x: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[torch.Tensor], torch.Tensor]:
+    save_act: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[torch.Tensor], torch.Tensor, torch.Tensor]:
     group = _resolve_process_group(group_name)
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
 
@@ -165,6 +174,7 @@ def _fused_mega_moe_forward(
         layout=layout,
         activation=activation,
         save_dispatched_x=save_dispatched_x,
+        save_act=save_act,
     )
     return FusedMegaMoEForwardKernelDispatcher.dispatch(default_backend_choice, None, **kwargs)
 
@@ -181,7 +191,8 @@ def _fused_mega_moe_forward_meta(
     layout: str,
     activation: Optional[List[float]] = None,
     save_dispatched_x: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[torch.Tensor], torch.Tensor]:
+    save_act: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[torch.Tensor], torch.Tensor, torch.Tensor]:
     # Pool and routing-table lengths depend on the routing, so they are unbacked sizes; inductor
     # checks every real output against these shapes.
     ctx = torch.library.get_ctx()
@@ -204,7 +215,9 @@ def _fused_mega_moe_forward_meta(
     )
     # all received rows when kept, no row otherwise
     dispatched_x = x.new_empty((ctx.new_dynamic_size(), x.shape[1]), dtype=torch.bfloat16)
-    return y, l1_out, dispatch_weights, list(handle), dispatched_x
+    # all pool rows when kept, no row otherwise
+    kept_act = x.new_empty((ctx.new_dynamic_size(), two_I // 2), dtype=torch.bfloat16)
+    return y, l1_out, dispatch_weights, list(handle), dispatched_x, kept_act
 
 
 def fused_mega_moe_forward_impl(
@@ -218,12 +231,15 @@ def fused_mega_moe_forward_impl(
     default_backend: int,
     activation: Optional[GLUActivation] = None,
     save_dispatched_x: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, DispatchHandle, torch.Tensor]:
-    """Fused MoE forward; returns ``(y, l1_out, dispatch_weights, handle, dispatched_x)``.
+    save_act: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, DispatchHandle, torch.Tensor, torch.Tensor]:
+    """Fused MoE forward; returns ``(y, l1_out, dispatch_weights, handle, dispatched_x, kept_act)``.
 
     ``dispatched_x`` is a copy of the x rows this rank received when ``save_dispatched_x`` is set (the
-    backward computes dW1 from it), and has no rows otherwise (the backward dispatches x again)."""
-    y, l1_out, dispatch_weights, handle, dispatched_x = _fused_mega_moe_forward(
+    backward computes dW1 from it), and has no rows otherwise (the backward dispatches x again).
+    ``kept_act`` is the weighted SwiGLU output when ``save_act`` is set together with it (the backward
+    computes dW2 from it), and has no rows otherwise (the backward rebuilds it)."""
+    y, l1_out, dispatch_weights, handle, dispatched_x, kept_act = _fused_mega_moe_forward(
         x,
         w1,
         w2,
@@ -234,5 +250,6 @@ def fused_mega_moe_forward_impl(
         layout,
         None if activation is None else list(activation_constexpr(activation)),
         save_dispatched_x,
+        save_act,
     )
-    return y, l1_out, dispatch_weights, DispatchHandle(*handle), dispatched_x
+    return y, l1_out, dispatch_weights, DispatchHandle(*handle), dispatched_x, kept_act
