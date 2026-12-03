@@ -18,17 +18,23 @@ namespace ep = primus_turbo::sdma_ep;
 
 Dispatcher::Dispatcher(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
                        int64_t max_tokens, int64_t num_queues, int64_t row_bytes, int64_t recv_rows,
-                       const std::vector<int64_t> &recv_ptrs,
-                       const std::vector<int64_t> &ctrl_ptrs) {
+                       const std::vector<int64_t> &recv_ptrs, const std::vector<int64_t> &ctrl_ptrs,
+                       const std::vector<int64_t> &crecv_ptrs, int64_t part_ptr) {
     PRIMUS_TURBO_CHECK((int64_t) recv_ptrs.size() == num_ranks &&
                            (int64_t) ctrl_ptrs.size() == num_ranks,
                        "need one receive buffer and one control block per rank");
-    config_ = {(int) rank,       (int) num_ranks,  (int) num_experts, (int) num_topk,
-               (int) max_tokens, (int) num_queues, row_bytes,         recv_rows};
+    const bool combine = !crecv_ptrs.empty();
+    PRIMUS_TURBO_CHECK(!combine || ((int64_t) crecv_ptrs.size() == num_ranks && part_ptr != 0),
+                       "combine needs one combine receive buffer per rank and a partial buffer");
+    config_ = {(int) rank,     (int) num_ranks,  (int) num_experts,
+               (int) num_topk, (int) max_tokens, (int) num_queues,
+               row_bytes,      recv_rows,        combine};
     std::vector<uint64_t> recv(recv_ptrs.begin(), recv_ptrs.end());
     std::vector<uint64_t> ctrl(ctrl_ptrs.begin(), ctrl_ptrs.end());
+    std::vector<uint64_t> crecv(crecv_ptrs.begin(), crecv_ptrs.end());
     PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device_));
-    engine_ = ep::create(config_, recv.data(), ctrl.data());
+    engine_ = ep::create(config_, recv.data(), ctrl.data(), combine ? crecv.data() : nullptr,
+                         (uint64_t) part_ptr);
 }
 
 Dispatcher::~Dispatcher() {
@@ -42,7 +48,8 @@ void Dispatcher::destroy() {
     }
 }
 
-void Dispatcher::dispatch(const at::Tensor &x, const at::Tensor &topk_idx, int64_t epoch) {
+void Dispatcher::dispatch(const at::Tensor &x, const at::Tensor &topk_idx, int64_t epoch,
+                          const std::optional<at::Tensor> &probs) {
     PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
     PRIMUS_TURBO_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous(), "x: contiguous [T, H]");
     PRIMUS_TURBO_CHECK(x.size(1) * x.element_size() == config_.row_bytes, "x row is ",
@@ -52,7 +59,15 @@ void Dispatcher::dispatch(const at::Tensor &x, const at::Tensor &topk_idx, int64
                            topk_idx.dim() == 2 && topk_idx.is_contiguous() &&
                            topk_idx.size(0) == x.size(0) && topk_idx.size(1) == config_.num_topk,
                        "topk_idx: contiguous int64 [T, num_topk]");
-    ep::dispatch(engine_, topk_idx.data_ptr<int64_t>(), x.data_ptr(), (int) x.size(0),
+    const float *p = nullptr;
+    if (config_.combine) {
+        PRIMUS_TURBO_CHECK(probs.has_value() && probs->is_cuda() &&
+                               probs->scalar_type() == at::kFloat && probs->is_contiguous() &&
+                               probs->sizes() == topk_idx.sizes(),
+                           "combine needs probs: contiguous fp32 [T, num_topk]");
+        p = probs->data_ptr<float>();
+    }
+    ep::dispatch(engine_, topk_idx.data_ptr<int64_t>(), p, x.data_ptr(), (int) x.size(0),
                  (uint64_t) epoch, at::cuda::getCurrentCUDAStream());
 }
 
@@ -69,6 +84,19 @@ void Dispatcher::wait(int64_t epoch, at::Tensor &group_lens, at::Tensor &group_o
              group_offs.data_ptr<int64_t>(), at::cuda::getCurrentCUDAStream());
 }
 
+void Dispatcher::combine(const at::Tensor &y, int64_t epoch, at::Tensor &out) {
+    PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
+    const int64_t hidden = config_.row_bytes / 2;
+    PRIMUS_TURBO_CHECK(y.is_cuda() && y.scalar_type() == at::kBFloat16 && y.dim() == 2 &&
+                           y.size(1) == hidden && y.is_contiguous(),
+                       "y: contiguous bf16 [received rows, hidden]");
+    PRIMUS_TURBO_CHECK(out.is_cuda() && out.scalar_type() == at::kBFloat16 && out.dim() == 2 &&
+                           out.size(1) == hidden && out.is_contiguous(),
+                       "out: contiguous bf16 [T, hidden]");
+    ep::combine(engine_, y.data_ptr(), (uint64_t) epoch, (int) out.size(0), out.data_ptr(),
+                at::cuda::getCurrentCUDAStream());
+}
+
 void Dispatcher::consumed(int64_t epoch) {
     PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
     ep::consumed(engine_, (uint64_t) epoch, at::cuda::getCurrentCUDAStream());
@@ -80,8 +108,10 @@ at::Tensor Dispatcher::overflow_flag() const {
                          at::TensorOptions().dtype(at::kInt).device(at::kCUDA, device_));
 }
 
-int64_t Dispatcher::ctrl_bytes(int64_t num_ranks, int64_t num_experts) {
-    return (int64_t) ep::ctrl_bytes((int) num_ranks, (int) num_experts);
+int64_t Dispatcher::ctrl_bytes(int64_t num_ranks, int64_t num_experts, int64_t max_tokens,
+                               int64_t num_topk, bool combine) {
+    return (int64_t) ep::ctrl_bytes((int) num_ranks, (int) num_experts, (int) max_tokens,
+                                    (int) num_topk, combine);
 }
 
 } // namespace primus_turbo::pytorch::sdma_ep

@@ -367,9 +367,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     auto sdma_ep_module = m.def_submodule("sdma_ep", "MoE dispatch over user-mode SDMA queues");
     pybind11::class_<sdma_ep::Dispatcher>(sdma_ep_module, "Dispatcher")
         .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                            const std::vector<int64_t> &, const std::vector<int64_t> &>())
+                            const std::vector<int64_t> &, const std::vector<int64_t> &,
+                            const std::vector<int64_t> &, int64_t>())
         .def("dispatch", &sdma_ep::Dispatcher::dispatch)
         .def("wait", &sdma_ep::Dispatcher::wait)
+        .def("combine", &sdma_ep::Dispatcher::combine)
         .def("consumed", &sdma_ep::Dispatcher::consumed)
         .def("overflow_flag", &sdma_ep::Dispatcher::overflow_flag)
         .def("destroy", &sdma_ep::Dispatcher::destroy)

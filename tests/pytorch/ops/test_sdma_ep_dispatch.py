@@ -117,6 +117,73 @@ class SdmaEpDispatchTestCase(MultiProcessTestCase):
         dist.destroy_process_group()
 
     @skip_if_lt_x_gpu(2)
+    @parametrize("num_experts,num_topk,hidden", [(64, 8, 2048), (256, 8, 7168), (32, 4, 1000)])
+    def test_combine_pipelined(self, num_experts, num_topk, hidden):
+        if not sdma_ep_available():
+            self.skipTest("SDMA EP dispatch not built (gfx1250 only)")
+        self._init()
+        dev = torch.device("cuda", self.rank)
+        max_tokens, epochs = 1024, 6
+        d = SdmaEpDispatcher(
+            dist.group.WORLD, num_experts, num_topk, hidden, max_tokens, num_queues=8, combine=True
+        )
+        num_local = num_experts // self.world_size
+        lo = self.rank * num_local
+
+        def inputs(e):
+            n = int(
+                torch.randint(
+                    0, max_tokens + 1, (1,), generator=torch.Generator().manual_seed(e * 7 + self.rank)
+                )
+            )
+            if e % self.world_size == self.rank:
+                n = max_tokens
+            if e == 3 and self.rank == 0:
+                n = 0
+            x, topk = _tokens(self.rank, e, n, hidden, num_experts, num_topk, dev)
+            probs = torch.rand(n, num_topk, generator=torch.Generator().manual_seed(e * 13 + self.rank)).to(
+                dev
+            )
+            return x, topk, probs
+
+        def reference(x, topk, probs):
+            # Expert e's output is (1 + e) * x, rounded to bf16 as the expert would store it.
+            scale = (topk + 1).clamp(min=0).float()
+            y = (x.float()[:, None, :] * scale[:, :, None]).to(torch.bfloat16).float()
+            w = torch.where(topk >= 0, probs, torch.zeros_like(probs))
+            ref = (w[:, :, None] * y).sum(1)
+            bound = (w[:, :, None] * y).abs().sum(1)
+            return ref, bound
+
+        ins = {1: inputs(1)}
+        d.dispatch(*ins[1])
+        for e in range(1, epochs + 1):
+            if e < epochs:
+                ins[e + 1] = inputs(e + 1)
+                d.dispatch(*ins[e + 1])
+            recv = d.wait()
+            rows = int(recv.group_offs[-1])
+            scale = torch.repeat_interleave(
+                torch.arange(lo + 1, lo + num_local + 1, device=dev, dtype=torch.float32), recv.group_lens
+            )
+            y = (recv.x[:rows].float() * scale[:, None]).to(torch.bfloat16)
+            out = d.combine(y, e)
+            d.consumed(e)
+            x, topk, probs = ins.pop(e)
+            ref, bound = reference(x, topk, probs)
+            self.assertEqual(tuple(out.shape), (x.shape[0], hidden))
+            err = (out.float() - ref).abs()
+            # Two bf16 roundings of partial sums (per rank, then the total).
+            bad = err > 2.1 * 2**-8 * bound + 1e-5
+            if bad.any():
+                self.fail(f"epoch {e}: {int(bad.sum())} elements off, max err {float(err.max())}")
+            none = (topk < 0).all(dim=1)
+            self.assertTrue(bool((out[none] == 0).all()))
+        self.assertFalse(d.overflowed())
+        d.destroy()
+        dist.destroy_process_group()
+
+    @skip_if_lt_x_gpu(2)
     def test_overflow_then_recreate(self):
         if not sdma_ep_available():
             self.skipTest("SDMA EP dispatch not built (gfx1250 only)")
