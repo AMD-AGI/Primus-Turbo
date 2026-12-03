@@ -15,6 +15,8 @@
 //          starting with receiver me + i), then one ATOMIC add per receiver into its arrival
 //          counter of parity p; write pointer and doorbell after the first kThreads rows and again
 //          at the end.
+// When rows and x are 16-byte aligned, the rows this rank receives from itself are not packets: a
+// second kernel copies them with the CUs while the engines move the others.
 // wait spins until a parity's counter holds every arrival of every epoch of that parity so far; the
 // counters are exact because the consumption gate keeps e + 2 from posting before e is consumed.
 //
@@ -66,6 +68,8 @@ constexpr int      kTokPerBlk    = kThreads / kWave;
 constexpr uint32_t kSlotBits     = 22;
 constexpr uint32_t kNoExpert     = ~0u;
 constexpr uint64_t kMaxCopyBytes = 4ull << 20;
+constexpr int      kWaves        = kThreads / kWave;
+constexpr int      kCopyUnroll   = 16; // uint4 loads in flight per lane in local_copy_kernel
 
 struct CtrlLayout {
     // Byte offsets in the control block. Combine only: carrive [2] kSlot apart; ntok [2][ranks]
@@ -92,6 +96,7 @@ struct Args {
     DeviceQueue    *dq;
     int             Q, me, NR, E, El, K, T, Tmax;
     uint32_t        row;
+    int             local_cu; // this rank's own rows go by local_copy_kernel, not by the engines
     uint64_t        epoch;
     int64_t         cap;
     const int64_t  *topk;
@@ -333,7 +338,7 @@ __device__ void post(const Args &a, const int i) {
         if (e >= a.E)
             break;
         const int      g = e / a.El;
-        const uint32_t c = over[g] ? 0 : mine[u];
+        const uint32_t c = over[g] || (g == a.me && a.local_cu) ? 0 : mine[u];
         // Slice (i + e) % Q of the expert's rows: the last slice is the largest, so it rotates over
         // the queues instead of always landing on queue Q - 1.
         const uint32_t slice       = (i + e) % a.Q;
@@ -443,6 +448,65 @@ __global__ void __launch_bounds__(kThreads) dispatch_kernel(Args a, int nb) {
 
 __global__ void __launch_bounds__(kThreads) replay_kernel(Args a) {
     post(a, blockIdx.x);
+}
+
+// This rank's rows to itself, after the dispatch or replay kernel: its post blocks saw the whole
+// count matrix and the lists (and the gate on consumed(e - 2)), so nothing here waits. Wave w of
+// block b copies rows b * kWaves + w, + gridDim.x * kWaves, ... of the local experts in order.
+__global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
+    __shared__ uint32_t mine[kMaxExperts], mpre[kMaxExperts + 1], tot[kMaxExperts],
+        toff[kMaxExperts + 1], below[kMaxExperts];
+    const int       p   = a.epoch & 1;
+    const uint64_t *mat = a.mat + (size_t) a.rp * a.NR * a.E + a.me * a.El;
+    for (int x = threadIdx.x; x < a.El; x += kThreads) {
+        uint32_t t = 0, b = 0;
+        for (int s = 0; s < a.NR; s++) {
+            uint64_t v;
+            while (((v = load_sys(mat + (size_t) s * a.E + x)) >> 32) < a.rtag)
+                spin_pause();
+            t += (uint32_t) v;
+            b += s < a.me ? (uint32_t) v : 0;
+            if (s == a.me)
+                mine[x] = (uint32_t) v;
+        }
+        tot[x]   = t;
+        below[x] = b;
+    }
+    __syncthreads();
+    block_exclusive_scan(mine, mpre, a.El);
+    block_exclusive_scan(tot, toff, a.El);
+    if (toff[a.El] > (uint64_t) a.cap) // overflow: post flagged it, nothing is copied
+        return;
+    const uint32_t rows = mpre[a.El];
+    const int      lane = kittens::laneid(), vec = a.row / 16;
+    for (uint32_t j = blockIdx.x * kWaves + kittens::warpid(); j < rows; j += gridDim.x * kWaves) {
+        int l = 0, h = a.El; // last local expert with mpre[l] <= j
+        while (h - l > 1) {
+            const int m = (l + h) / 2;
+            if (mpre[m] <= j)
+                l = m;
+            else
+                h = m;
+        }
+        const uint32_t k = j - mpre[l];
+        const uint32_t t = a.idx[(size_t) (a.me * a.El + l) * a.Tmax + k];
+        // A native vector: an array of HIP's uint4 (a struct with a union) stays in scratch.
+        using u32x4    = uint32_t __attribute__((ext_vector_type(4)));
+        const u32x4 *s = (const u32x4 *) (a.src + (uint64_t) t * a.row);
+        u32x4       *d =
+            (u32x4 *) (a.recv_peer[a.me] + ((uint64_t) p * a.cap + toff[l] + below[l] + k) * a.row);
+        // Branch-free: lanes past the end load and store the row's last chunk again (the same
+        // value); guarded loads or stores compile to a wait and a scratch spill per chunk.
+        for (int c0 = lane; c0 < vec; c0 += kCopyUnroll * kWave) {
+            u32x4 v[kCopyUnroll];
+#pragma unroll
+            for (int u = 0; u < kCopyUnroll; u++)
+                v[u] = s[min(c0 + u * kWave, vec - 1)];
+#pragma unroll
+            for (int u = 0; u < kCopyUnroll; u++)
+                d[min(c0 + u * kWave, vec - 1)] = v[u];
+        }
+    }
 }
 
 __global__ void __launch_bounds__(kThreads)
@@ -801,6 +865,8 @@ public:
         PRIMUS_TURBO_CHECK(c.row_bytes > 0 && c.row_bytes <= (1 << 30), "row_bytes ", c.row_bytes);
         int device;
         PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device));
+        PRIMUS_TURBO_CHECK_HIP(
+            hipDeviceGetAttribute(&num_cus, hipDeviceAttributeMultiprocessorCount, device));
         // Room for one epoch of one queue: its share of every expert plus the arrival atomics.
         const uint64_t rows_per_queue =
             (uint64_t) c.max_tokens * c.num_topk / c.num_queues + c.num_experts;
@@ -854,8 +920,24 @@ public:
     Args                       a{};
     uint64_t                   routed       = 0;
     uint64_t                   last_routing = 0; // epoch of the latest dispatch (lists in idx)
+    int                        last_tokens  = 0; // its token count
+    int                        num_cus      = 1;
     std::shared_ptr<QueuePool> pool;
 };
+
+namespace {
+
+bool local_cu(const Args &a, const void *x) {
+    return a.row % 16 == 0 && (uintptr_t) x % 16 == 0;
+}
+
+void launch_local_copy(const Engine *engine, const Args &a, uint64_t max_rows, hipStream_t stream) {
+    const uint64_t grid = std::min<uint64_t>(engine->num_cus, (max_rows + kWaves - 1) / kWaves);
+    local_copy_kernel<<<std::max<uint64_t>(1, grid), kThreads, 0, stream>>>(a);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+} // namespace
 
 size_t ctrl_bytes(int num_ranks, int num_experts, int max_tokens, int num_topk, bool combine) {
     return CtrlLayout(num_ranks, num_experts, max_tokens, num_topk, combine).bytes;
@@ -886,9 +968,13 @@ void dispatch(Engine *engine, const int64_t *topk_idx, const float *probs, const
     a.rp                 = epoch & 1;
     const int nb         = std::max(1, (num_tokens + kThreads - 1) / kThreads);
     a.routed             = engine->routed += nb;
+    a.local_cu           = local_cu(a, x);
     engine->last_routing = epoch;
+    engine->last_tokens  = num_tokens;
     dispatch_kernel<<<std::max(nb, a.Q), kThreads, 0, stream>>>(a, nb);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    if (a.local_cu)
+        launch_local_copy(engine, a, (uint64_t) num_tokens * a.K, stream);
 }
 
 void replay(Engine *engine, const void *x, uint64_t epoch, uint64_t route_epoch,
@@ -896,14 +982,17 @@ void replay(Engine *engine, const void *x, uint64_t epoch, uint64_t route_epoch,
     PRIMUS_TURBO_CHECK(route_epoch == engine->last_routing && epoch == route_epoch + 1,
                        "a replay is epoch e + 1 of the latest dispatch e (", engine->last_routing,
                        "), got ", epoch, " of ", route_epoch);
-    Args a   = engine->a;
-    a.src    = (uint64_t) x;
-    a.epoch  = epoch;
-    a.rtag   = route_epoch;
-    a.rp     = route_epoch & 1;
-    a.replay = 1;
+    Args a     = engine->a;
+    a.src      = (uint64_t) x;
+    a.epoch    = epoch;
+    a.rtag     = route_epoch;
+    a.rp       = route_epoch & 1;
+    a.replay   = 1;
+    a.local_cu = local_cu(a, x);
     replay_kernel<<<a.Q, kThreads, 0, stream>>>(a);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    if (a.local_cu)
+        launch_local_copy(engine, a, (uint64_t) engine->last_tokens * a.K, stream);
 }
 
 void wait(Engine *engine, uint64_t epoch, uint64_t route_epoch, int64_t *group_lens,
