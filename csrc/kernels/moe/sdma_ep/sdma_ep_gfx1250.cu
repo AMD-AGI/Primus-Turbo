@@ -70,6 +70,8 @@ constexpr uint32_t kNoExpert     = ~0u;
 constexpr uint64_t kMaxCopyBytes = 4ull << 20;
 constexpr int      kWaves        = kThreads / kWave;
 constexpr int      kCopyUnroll   = 16; // uint4 loads in flight per lane in local_copy_kernel
+constexpr int      kReduceChunks = 4;  // 16-byte chunks per lane and row in a combine reduce step
+constexpr int      kReduceRows   = 2;  // rows loaded together in a combine reduce step
 
 // For arrays of loaded rows: an array of HIP's uint4 (a struct with a union) stays in scratch.
 using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
@@ -635,15 +637,15 @@ __global__ void __launch_bounds__(kThreads) combine_reduce_kernel(Args a, const 
         pg[(size_t) t * a.K + lane] =
             a.gpp[base[(m >> kSlotBits) % a.El] + (m & ((1u << kSlotBits) - 1))];
     }
-    // Rows and weights of the local entries; up to the next multiple of 4 the last row repeats
-    // with weight 0, so the loads below go out in groups of 4 without branches.
+    // Rows and weights of the local entries; up to the next multiple of kReduceRows the last row
+    // repeats with weight 0, so the loads below go out in groups without branches.
     const int n = __popc(local);
     uint32_t  rows[kMaxTopk];
     float     ws[kMaxTopk];
     int       k = 0;
 #pragma unroll
     for (int j = 0; j < kMaxTopk; j++) {
-        if (j < ((n + 3) & ~3)) {
+        if (j < (n + kReduceRows - 1) / kReduceRows * kReduceRows) {
             const bool has = local != 0;
             k              = has ? __ffs(local) - 1 : k;
             local &= local - 1;
@@ -659,30 +661,34 @@ __global__ void __launch_bounds__(kThreads) combine_reduce_kernel(Args a, const 
     const auto out =
         (uint4 *) (s == a.me ? a.crecv + (((size_t) p * a.NR + a.me) * a.Tmax + t) * a.row
                              : a.part + (((size_t) p * a.NR + s) * a.Tmax + t) * a.row);
-    for (int c0 = lane; c0 < vec; c0 += 2 * kWave) {
-        const int  c1      = c0 + kWave;
-        const bool two     = c1 < vec;
-        float      acc0[8] = {}, acc1[8] = {};
+    // Lanes past the end redo the last chunk (the same value).
+    for (int c0 = lane; c0 < vec; c0 += kReduceChunks * kWave) {
+        int c[kReduceChunks];
 #pragma unroll
-        for (int j = 0; j < kMaxTopk; j += 4) {
+        for (int i = 0; i < kReduceChunks; i++)
+            c[i] = min(c0 + i * kWave, vec - 1);
+        float acc[kReduceChunks][8] = {};
+#pragma unroll
+        for (int j = 0; j < kMaxTopk; j += kReduceRows) {
             if (j >= n)
                 break;
-            uint4 v0[4], v1[4];
+            u32x4 v[kReduceRows][kReduceChunks];
 #pragma unroll
-            for (int u = 0; u < 4; u++) {
-                const uint4 *r = y + (size_t) rows[j + u] * vec;
-                v0[u]          = r[c0];
-                v1[u]          = two ? r[c1] : uint4{};
+            for (int u = 0; u < kReduceRows; u++) {
+                const u32x4 *r = (const u32x4 *) y + (size_t) rows[j + u] * vec;
+#pragma unroll
+                for (int i = 0; i < kReduceChunks; i++)
+                    v[u][i] = r[c[i]];
             }
 #pragma unroll
-            for (int u = 0; u < 4; u++) {
-                fma8(acc0, ws[j + u], v0[u]);
-                fma8(acc1, ws[j + u], v1[u]);
-            }
+            for (int u = 0; u < kReduceRows; u++)
+#pragma unroll
+                for (int i = 0; i < kReduceChunks; i++)
+                    fma8(acc[i], ws[j + u], v[u][i]);
         }
-        out[c0] = pack8(acc0);
-        if (two)
-            out[c1] = pack8(acc1);
+#pragma unroll
+        for (int i = 0; i < kReduceChunks; i++)
+            out[c[i]] = pack8(acc[i]);
     }
 }
 
