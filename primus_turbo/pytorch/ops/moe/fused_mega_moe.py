@@ -409,7 +409,7 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
             )
 
             handle = DispatchHandle(*handle)
-            y, act, l2, rstd = stage2_post_norm_forward_gfx950(
+            y, l2, rstd = stage2_post_norm_forward_gfx950(
                 l1_out,
                 w2,
                 handle,
@@ -424,9 +424,10 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
                 ctx.activation = activation
                 ctx.handle = handle
                 ctx.w2_main_grad = _wgrad_accum_target(w2, fuse_wgrad_accum_pattern, ctx.needs_input_grad[3])
-                # recompute: the backward rebuilds the activation and the L2 output from l1_out
-                saved = (None, None) if recompute else (act, l2)
-                ctx.save_for_backward(l1_out, *saved, rstd, dispatch_weights, norm_weight, w2)
+                # the backward recomputes the activation from l1_out; with recompute also the L2 output
+                ctx.save_for_backward(
+                    l1_out, None if recompute else l2, rstd, dispatch_weights, norm_weight, w2
+                )
             return y
 
     @staticmethod
@@ -441,11 +442,10 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
         with torch.profiler.record_function("fused_mega_moe_stage2_post_norm_backward"):
             if grad_y is None:
                 return (None,) * len(ctx.needs_input_grad)
-            l1_out, act, l2, rstd, dispatch_weights, norm_weight, w2 = ctx.saved_tensors
+            l1_out, l2, rstd, dispatch_weights, norm_weight, w2 = ctx.saved_tensors
             grad_l1, grad_gate, dW2, d_norm_weight = stage2_post_norm_backward_gfx950(
                 grad_y,
                 l1_out,
-                act,
                 l2,
                 rstd,
                 dispatch_weights,
@@ -522,9 +522,10 @@ def fused_mega_moe_stage2(
     after it (a latent MoE such as Muse Spark's), ``y = sum_k round(n_k * p_k)`` with
     ``n = round(RMSNorm(round((act @ w2^T) * (1 + post_norm_weight)), post_norm_eps))`` and ``act`` unweighted; the
     norm weight gets its gradient. The norm runs per row in the fused GEMM + combine's fold, so it keeps the
-    combine's overlap with the GEMM. ``post_norm_recompute`` saves neither the activation nor the L2 output for
-    the backward (``[pool rows, inter + hidden]`` bf16 per layer), which recomputes them from ``l1_out``: the
-    activation bit-identically, the L2 output with the generic grouped GEMM (one more GEMM).
+    combine's overlap with the GEMM. Beyond the standard path's saved tensors the backward keeps the L2 output
+    (``[pool rows, hidden]`` bf16 per layer, the norm's backward needs the whole row) and the norm's rstd; the
+    activation is recomputed, as in the standard path. ``post_norm_recompute`` drops the L2 output too and
+    recomputes it with the generic grouped GEMM (one more GEMM).
     """
     if post_norm_weight is not None:
         if fc1_bias is not None or fc2_bias is not None:

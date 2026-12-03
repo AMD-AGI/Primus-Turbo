@@ -99,6 +99,15 @@ def _times_soft_slope(x, soft_x, bound, vtype):
     return x if math.isinf(bound) else fx.arith.mulf(x, _soft_slope(soft_x, bound, vtype))
 
 
+def _act_w(s, uo, gl, denom, scale_rsrc, m, f32v):
+    """The activation the backward returns: weighted by the row's scale, or without one the forward's expression,
+    so it is bit-identical to the activation the forward stored."""
+    if scale_rsrc is None:
+        return fx.arith.mulf(fx.arith.divf(gl, denom), uo)
+    sc_w = buffer_load(scale_rsrc, m, vec_width=1, dtype=fx.T.f32)
+    return fx.arith.mulf(fx.arith.mulf(s, uo), _vector.broadcast(f32v, sc_w))
+
+
 def _gate_factor_grad(sig, g, soft_g, alpha, gate_soft, vtype):
     """d/dg ``soft(g) * sigmoid(alpha g)`` = ``sig * (soft'(g) + alpha soft(g) (1 - sig))``; without a soft clamp
     the SiLU form ``sig * (1 + alpha g (1 - sig))``, as before."""
@@ -287,7 +296,8 @@ def _make_swiglu_bwd(
             # d(u + offset)/du = 1: only the gate side sees the offset.
             uo = _add_const(us, glu_offset, f32v)
             agc = _mul_const(gc, alpha, f32v)
-            sig = fx.arith.divf(one, fx.arith.addf(one, fmath.exp(fx.arith.mulf(agc, neg1))))
+            denom = fx.arith.addf(one, fmath.exp(fx.arith.mulf(agc, neg1)))
+            sig = fx.arith.divf(one, denom)
             gl = _soft(gc, gate_soft, f32v)
             s = fx.arith.mulf(gl, sig)
             duc = _times_soft_slope(fx.arith.mulf(d, s), us, up_soft, f32v)
@@ -303,8 +313,7 @@ def _make_swiglu_bwd(
                 buffer_store(dgate, dacc_rsrc, row_base + col)
                 buffer_store(dup, dacc_rsrc, row_base + fx.Int32(I) + col)
                 if with_act_w:
-                    sc_w = buffer_load(scale_rsrc, m, vec_width=1, dtype=fx.T.f32)
-                    act_w_v = fx.arith.mulf(fx.arith.mulf(s, uo), _vector.broadcast(f32v, sc_w))
+                    act_w_v = _act_w(s, uo, gl, denom, scale_rsrc, m, f32v)
                     buffer_store(fx.arith.trunc_f(bf16v, act_w_v), act_w_rsrc, m * fx.Int32(I) + col)
 
             if with_gate:
@@ -467,13 +476,13 @@ def swiglu_backward_flydsl_kernel(
     tile_to_expert: torch.Tensor | None = None,
 ):
     """``bias`` [E_local, 2I] is the experts' fc1 bias, added to ``x`` before the activation; row m
-    takes the bias of expert ``tile_to_expert[m // 256]``. ``dx`` is then also the bias gradient."""
+    takes the bias of expert ``tile_to_expert[m // 256]``. ``dx`` is then also the bias gradient.
+    ``return_act_w`` also returns the forward activation, weighted by ``scale`` (without ``scale``, bit-identical
+    to :func:`swiglu_flydsl_kernel`'s)."""
     M, two_I = x.shape
     assert two_I % 2 == 0, f"x last dim must be even (gate||up), got {two_I}"
     I = two_I // 2
     assert dact.size(1) == I, f"dact[...,I] vs x[...,2I] mismatch: {dact.shape} {x.shape}"
-    if return_act_w:
-        assert scale is not None, "return_act_w needs scale (the per-row routing weight)"
     with_bias = _check_bias(bias, tile_to_expert, two_I)
     x = x.contiguous()
     dact = dact.contiguous()

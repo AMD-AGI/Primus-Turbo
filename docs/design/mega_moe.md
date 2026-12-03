@@ -115,10 +115,38 @@ dispatch is not hidden behind that GEMM as in the standard backward. A Triton ke
 - the L2 output's gradient through the norm;
 - per-program partials of the norm weight's gradient.
 
-The L2 dgrad and dW2 run as Turbo's grouped GEMM and the variable-K wgrad over the pool (whole 256-row blocks
-per expert), then the SwiGLU backward runs unweighted (`scale=None`). With `post_norm_recompute` the backward
-rebuilds the activation (the same kernel, bit for bit) and the L2 output (one grouped GEMM) instead of
-reading saved copies.
+The L2 dgrad runs as Turbo's grouped GEMM over the pool (whole 256-row blocks per expert). The SwiGLU backward
+then runs unweighted (`scale=None`) and also returns the activation, bit-identical to the forward's, which dW2
+(the variable-K wgrad) reads.
+
+**What the backward keeps, and why the standard path keeps less.** The standard path saves nothing for its L2
+side beyond `l1_out`: the SwiGLU backward recomputes the activation. That works because after its L2 GEMM there
+is only the weighted sum $y = \sum_k p_k z_k$ with $z = a W_2^\top$, which is linear:
+
+- $\partial z = p\,\partial y$ needs no saved tensor;
+- the routing-weight gradient $\partial p = \partial y \cdot z$ is a dot over the H columns of a row that was
+  never saved, but it moves through the linear GEMM to the I side,
+  $\partial y \cdot (a W_2^\top) = (\partial y\, W_2) \cdot a$: the dgrad's output dotted with the recomputed
+  activation, inside the SwiGLU backward.
+
+The post norm's backward, per routed row, with $g$ the dispatched dy row, $s = (1 + w) \odot z$ and $r$ the rstd:
+
+$$\partial z = (1 + w) \odot \big(r\,p\,g - r^3 c\, s\big), \qquad c = \tfrac{p}{H}\, (g \cdot s)$$
+
+$r$ is one float per row and is stored. The dot $g \cdot s$ could move to the I side the same way. The last
+term, the derivative of the $1/\mathrm{rms}$ normalization, is proportional to the pre-norm row $s$ itself over
+all H columns; a linear combine has nothing like it. Getting $s$ back without keeping it means multiplying by
+$W_2$ again, since $z = a W_2^\top$ is exactly the GEMM output the standard path discards. So the choices are:
+
+- keep $z$ (`[rows, H]` bf16) and rstd: the default, and what a standalone RMSNorm saves too (its input and
+  rstd);
+- recompute $z$: `post_norm_recompute`, one more grouped GEMM (rows × I × H);
+- push the $s$ term through $W_2$ analytically, $a\,(W_2^\top D^2 W_2)$ with $D = \mathrm{diag}(1 + w)$: an I × I
+  matrix per expert formed once per optimizer step, plus an I × I Gram matrix for dW2. Cheaper than recomputing
+  only when I is much smaller than H; not implemented.
+
+No extra memory together with no extra GEMM work is not possible for a norm whose input is a GEMM output; an
+MoE without the norm never needs the row.
 
 **Unequal token counts.** The reduce at the token's rank walks the symmetric buffer's capacity, the token
 count rounded up to 128, and reads the routing table for every slot. A call with fewer tokens than that

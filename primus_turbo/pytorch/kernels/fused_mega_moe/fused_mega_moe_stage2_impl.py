@@ -165,8 +165,8 @@ def stage2_post_norm_forward_gfx950(
     """Unweighted activation + the fused L2 GEMM + combine, the post norm with the routing weight applied per row
     in the combine's fold (``post_norm`` of ``grouped_gemm_combine_bf16_flydsl_kernel``).
 
-    Returns ``(y, act, l2, rstd)``: the MoE output, the activation and the L2 output (pool rows) and the norm's
-    ``rstd`` per routed row, the last three for the backward."""
+    Returns ``(y, l2, rstd)``: the MoE output, and for the backward the L2 output (pool rows) and the norm's
+    ``rstd`` per routed row. The activation is not kept: the backward recomputes it in the activation backward."""
     act = swiglu_flydsl_kernel(
         l1_out, num_tile_blocks=handle.num_tile_blocks, scale=None, activation=activation
     )
@@ -178,13 +178,12 @@ def stage2_post_norm_forward_gfx950(
         layout="nt",
         post_norm=(norm_weight, dispatch_weights, eps),
     )
-    return y[: topk_idx.shape[0]], act, l2, rstd
+    return y[: topk_idx.shape[0]], l2, rstd
 
 
 def stage2_post_norm_backward_gfx950(
     grad_y: torch.Tensor,
     l1_out: torch.Tensor,
-    act: Optional[torch.Tensor],
     l2: Optional[torch.Tensor],
     rstd: torch.Tensor,
     dispatch_weights: torch.Tensor,
@@ -195,9 +194,10 @@ def stage2_post_norm_backward_gfx950(
     need_norm_weight_grad: bool = True,
     dw2_out: Optional[torch.Tensor] = None,
 ):
-    """dy dispatch + post-norm backward + L2 dgrad + activation backward + dW2. ``act`` / ``l2`` None recompute
-    them (the activation bit-identically, the L2 output with Turbo's grouped GEMM). With ``dw2_out`` dW2 is added
-    into it and returned as None."""
+    """dy dispatch + post-norm backward + L2 dgrad + activation backward + dW2. The activation backward also
+    returns the activation dW2 reads (bit-identical to the forward's). ``l2`` None recomputes it: the activation
+    first, then the L2 output with Turbo's grouped GEMM. With ``dw2_out`` dW2 is added into it and returned as
+    None."""
     from primus_turbo.flydsl.mega.bf16.dispatch_grouped_gemm_bf16_kernel import (
         dispatch_only_bf16_flydsl_kernel,
     )
@@ -208,20 +208,25 @@ def stage2_post_norm_backward_gfx950(
 
     token_buffer = dispatch_only_bf16_flydsl_kernel(grad_y.contiguous().to(torch.bfloat16), handle)
     group_lens, group_offs = _pool_groups(handle)
-    if act is None:
+    act = None
+    if l2 is None:
         act = swiglu_flydsl_kernel(
             l1_out, num_tile_blocks=handle.num_tile_blocks, scale=None, activation=activation
         )
-    if l2 is None:
         l2 = grouped_gemm(act, w2, group_lens, group_offs, trans_b=True)
     dl2, grad_gate, d_norm_weight = post_norm_backward_rows(
         token_buffer, l2, rstd, dispatch_weights, norm_weight, handle, need_norm_weight_grad
     )
     # dl2 [pool rows, hidden] @ w2[e] [hidden, inter]
     grad_act = grouped_gemm(dl2, w2, group_lens, group_offs, trans_b=False)
-    grad_l1 = swiglu_backward_flydsl_kernel(
-        grad_act, l1_out, handle.num_tile_blocks, scale=None, activation=activation
-    )
+    if act is None:
+        grad_l1, act = swiglu_backward_flydsl_kernel(
+            grad_act, l1_out, handle.num_tile_blocks, scale=None, return_act_w=True, activation=activation
+        )
+    else:
+        grad_l1 = swiglu_backward_flydsl_kernel(
+            grad_act, l1_out, handle.num_tile_blocks, scale=None, activation=activation
+        )
     # dW2[e] = dl2[e].T @ act[e] -> [E, hidden, inter], over expert e's routed rows only
     dW2 = grouped_gemm_bf16_variable_k_flydsl_kernel(
         dl2,

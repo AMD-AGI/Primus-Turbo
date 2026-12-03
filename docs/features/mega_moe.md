@@ -121,9 +121,12 @@ y = fused_mega_moe_stage2(
 )
 ```
 
-`post_norm_recompute=True` saves neither the activation nor the L2 output for the backward
-(`[rows, I + H]` bf16 per layer, the routed rows padded to 256 per expert) and recomputes them from `l1_out`: the activation bit for bit, the L2
-output with one more grouped GEMM. The post norm takes no expert biases. A norm of the summed output (after
+Beyond what the standard path keeps for the backward, the post norm keeps the L2 output (`[rows, H]` bf16 per
+layer, the routed rows padded to 256 per expert) and the norm's rstd: the norm's backward needs the whole
+pre-norm row, which the standard path never does (see
+[design § 4](../design/mega_moe.md#4-per-expert-post-norm-in-the-combine)). The activation is recomputed in the
+backward, as in the standard path. `post_norm_recompute=True` drops the L2 output too and recomputes it with
+one more grouped GEMM. The post norm takes no expert biases. A norm of the summed output (after
 the top-k sum) is not this option: it is an ordinary RMSNorm after the layer.
 
 ### Gradient accumulation into `main_grad`
