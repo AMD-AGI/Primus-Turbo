@@ -389,6 +389,8 @@ class SymmBuffer:
         self._dispatch_parity = torch.zeros(1, dtype=torch.int64, device="cuda")  # index into the 2 banks
         self._dispatch_expected = torch.zeros(2, dtype=torch.int64, device="cuda")
         self._dispatch_chunk_counter = torch.zeros(self.num_experts, dtype=torch.int64, device=heap.device)
+        # row tiles of the running nt / nn dispatch launch in the order it runs them (its epoch bump writes it)
+        self._dispatch_tile_order = torch.zeros(self.num_max_pool_tokens // BLOCK_M, dtype=torch.int32, device="cuda")
         # next unclaimed part of the running combine launch; its epoch bump rewinds it
         # [1]: keep blocks of the running combine launch that finished their copy (rearmed by the last)
         self._combine_claim = torch.zeros(2, dtype=torch.int64, device=heap.device)

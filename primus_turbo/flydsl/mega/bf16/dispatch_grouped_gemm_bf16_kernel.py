@@ -19,6 +19,8 @@ import flydsl.expr as fx
 import torch
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import arith, const_expr
+from flydsl.expr.primitive import get_dyn_shared
+from flydsl.expr.primitive import ptrtoint as _fly_ptrtoint
 from flydsl.expr.typing import AddressSpace, PointerType
 
 from primus_turbo.flydsl.mega.bf16.dispatch_prologue_kernel import (
@@ -60,7 +62,7 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     make_value_attrs,
     xcd_remap_pid,
 )
-from primus_turbo.flydsl.utils.prims import _readfirstlane_i32, cast, ceildiv, ld
+from primus_turbo.flydsl.utils.prims import _readfirstlane_i32, cast, ceildiv, ld, st
 
 
 @ASTRewriter.transform
@@ -201,6 +203,7 @@ def _make_kernel(
         DISPATCH_PARITY: fx.Tensor,
         DISPATCH_EXPECTED: fx.Tensor,
         COMBINE_RECV_START_ROW: fx.Tensor,
+        TILE_ORDER: fx.Tensor,
     ):
         thread_index = fx.thread_idx.x
         block_index, _b, _c = fx.block_idx
@@ -246,6 +249,7 @@ def _make_kernel(
             tile_to_expert_resource = create_buffer_resource(TILE_TO_EXPERT, max_size=True)
             num_tile_blocks_resource = create_buffer_resource(NUM_TILE_BLOCKS, max_size=True)
             pool_row_to_recv_token_base = _i64_base(POOL_ROW_TO_RECV_TOKEN)
+            tile_order_resource = create_buffer_resource(TILE_ORDER, max_size=True)
 
         if block_index < comm_block_count:
             # comm blocks past the last full set of chunks stay idle, so each dst rank gets num_chunks
@@ -349,7 +353,16 @@ def _make_kernel(
                 first_pid_m = group_id * fx.Int32(GROUP_M)
                 remaining_m = real_tiles - first_pid_m
                 group_size_m = arith.select(remaining_m < fx.Int32(GROUP_M), remaining_m, fx.Int32(GROUP_M))
-                block_m = first_pid_m + (pid_in_group % group_size_m)
+                # the launch's row tiles in the order their rows should land: see _make_epoch_bump. Pinned to a
+                # scalar register, like the block index it replaces: the tile's buffers are built from it
+                block_m = _readfirstlane_i32(
+                    buffer_load(
+                        tile_order_resource,
+                        first_pid_m + (pid_in_group % group_size_m),
+                        vec_width=1,
+                        dtype=fx.T.i32,
+                    )
+                )
                 block_n = pid_in_group // group_size_m
                 local_expert_idx = buffer_load(tile_to_expert_resource, block_m, vec_width=1, dtype=fx.T.i32)
                 _wait_for_rows(
@@ -399,13 +412,41 @@ def _make_kernel(
     return dispatch_grouped_gemm_kernel, grid_size
 
 
-@functools.lru_cache(maxsize=4)
-def _make_epoch_bump(addend):
-    """Single-block kernel: flip parity, bump the new bank's expected by addend."""
+# The rows of a peer land at the rate of the link, _LINK_BYTES_PER_US; a rank's own rows at the rate its
+# push blocks copy rows, _LOCAL_ROWS_PER_US_X2 / 2 rows per block (measured on MI355X, 8 ranks).
+_LINK_BYTES_PER_US = 46000
+_LOCAL_ROWS_PER_US_X2 = 7
+
+
+@functools.lru_cache(maxsize=16)
+def _make_epoch_bump(addend, num_ranks=0, rank=0, num_local_experts=0, block_m=0, row_bytes=0, num_chunks=0):
+    """Single-block kernel: flip parity, bump the new bank's expected by addend.
+
+    With ``num_local_experts`` > 0 (nt / nn) it also writes ``TILE_ORDER``, the launch's row tiles
+    sorted by when their rows are expected to land. A sender pushes its experts in ascending order, so
+    its rows of an expert land once it has pushed that expert and the ones before it; a tile needs the
+    slowest of the senders whose segments it overlaps. Tiles of a slow link then no longer hold the
+    blocks that the tiles of the other links, already landed, could use."""
+    with_order = num_local_experts > 0
+    num_segments = num_local_experts * num_ranks
+    if with_order:
+        # time a local row takes over the time a peer's row takes, in 1/256; never slower than a link
+        local_rows_per_us_x2 = _LOCAL_ROWS_PER_US_X2 * num_chunks
+        local_row_cost = min(256, 2 * 256 * _LINK_BYTES_PER_US // (row_bytes * local_rows_per_us_x2))
 
     @flyc.kernel(name="mega_bf16_dispatch_epoch_bump_kernel", known_block_size=[_BLOCK_THREADS, 1, 1])
-    def epoch_bump_kernel(PARITY: fx.Tensor, EXPECTED: fx.Tensor):
-        if fx.thread_idx.x == fx.Int32(0):
+    def epoch_bump_kernel(
+        PARITY: fx.Tensor,
+        EXPECTED: fx.Tensor,
+        TILE_TO_EXPERT: fx.Tensor,
+        NUM_TILE_BLOCKS: fx.Tensor,
+        SEGMENT_START_ROW: fx.Tensor,
+        EXPERT_ROW_PREFIX: fx.Tensor,
+        EXPERT_ROW_COUNT: fx.Tensor,
+        TILE_ORDER: fx.Tensor,
+    ):
+        thread_index = fx.thread_idx.x
+        if thread_index == fx.Int32(0):
             parity_res = create_buffer_resource(PARITY, max_size=True)
             expected_res = create_buffer_resource(EXPECTED, max_size=True)
             new_parity = buffer_load(parity_res, fx.Int32(0), vec_width=1, dtype=fx.T.i64) ^ fx.Int64(1)
@@ -413,6 +454,81 @@ def _make_epoch_bump(addend):
             idx = cast(new_parity, fx.T.i32)
             new_exp = buffer_load(expected_res, idx, vec_width=1, dtype=fx.T.i64) + fx.Int64(addend)
             buffer_store(new_exp, expected_res, idx)
+        if const_expr(with_order):
+            # LDS words: the rows each sender has pushed through each expert, then every tile's key
+            lds_base = fx.as_ir_value(_fly_ptrtoint(get_dyn_shared()))
+            tile_to_expert_res = create_buffer_resource(TILE_TO_EXPERT, max_size=True)
+            segment_res = create_buffer_resource(SEGMENT_START_ROW, max_size=True)
+            order_res = create_buffer_resource(TILE_ORDER, max_size=True)
+            prefix_ptr = _i64_base(EXPERT_ROW_PREFIX)
+            count_ptr = _i64_base(EXPERT_ROW_COUNT)
+            real_tiles = buffer_load(
+                create_buffer_resource(NUM_TILE_BLOCKS, max_size=True), fx.Int32(0), vec_width=1, dtype=fx.T.i32
+            )
+            # one (expert, source rank) segment per thread: the source's rows of this and every lower expert
+            segment_idx = thread_index
+            while segment_idx < fx.Int32(num_segments):
+                segment_expert = segment_idx // fx.Int32(num_ranks)
+                segment_source = segment_idx % fx.Int32(num_ranks)
+                is_last_source = segment_source == fx.Int32(num_ranks - 1)
+                next_source = arith.select(is_last_source, segment_source, segment_source + fx.Int32(1))
+                pushed_rows = fx.Int32(0)
+                for expert in fx.range_constexpr(num_local_experts):
+                    begin = buffer_load(
+                        segment_res, fx.Int32(expert * num_ranks) + segment_source, vec_width=1, dtype=fx.T.i32
+                    )
+                    next_begin = buffer_load(
+                        segment_res, fx.Int32(expert * num_ranks) + next_source, vec_width=1, dtype=fx.T.i32
+                    )
+                    # the last source's segment ends with the expert's rows
+                    expert_end = cast(
+                        ld(prefix_ptr, fx.Int32(expert), dtype=fx.T.i64)
+                        + ld(count_ptr, fx.Int32(expert), dtype=fx.T.i64),
+                        fx.T.i32,
+                    )
+                    end = arith.select(is_last_source, expert_end, next_begin)
+                    pushed_rows = pushed_rows + arith.select(
+                        segment_expert >= fx.Int32(expert), end - begin, fx.Int32(0)
+                    )
+                st(lds_base, segment_idx, pushed_rows, scope="workgroup", space=3)
+                segment_idx = segment_idx + fx.Int32(_BLOCK_THREADS)
+            fx.gpu.barrier()
+            # one row tile per thread: its key is the latest of the senders it waits for (_wait_for_rows)
+            tile_m = thread_index
+            while tile_m < real_tiles:
+                tile_expert = buffer_load(tile_to_expert_res, tile_m, vec_width=1, dtype=fx.T.i32)
+                row_begin = tile_m * fx.Int32(block_m)
+                row_end = row_begin + fx.Int32(block_m)
+                key = fx.Int32(0)
+                for source in fx.range_constexpr(num_ranks):
+                    slot = tile_expert * fx.Int32(num_ranks) + fx.Int32(source)
+                    overlaps = buffer_load(segment_res, slot, vec_width=1, dtype=fx.T.i32) < row_end
+                    if const_expr(source < num_ranks - 1):
+                        overlaps = overlaps & (
+                            buffer_load(segment_res, slot + fx.Int32(1), vec_width=1, dtype=fx.T.i32) > row_begin
+                        )
+                    landed_after = ld(lds_base, slot, scope="workgroup", space=3, dtype=fx.T.i32)
+                    if const_expr(source == rank):
+                        landed_after = (landed_after * fx.Int32(local_row_cost)) // fx.Int32(256)
+                    key = arith.select(overlaps & (landed_after > key), landed_after, key)
+                st(lds_base, fx.Int32(num_segments) + tile_m, key, scope="workgroup", space=3)
+                tile_m = tile_m + fx.Int32(_BLOCK_THREADS)
+            fx.gpu.barrier()
+            # a tile's position is the number of tiles that sort before it (ties keep the row order)
+            tile_m = thread_index
+            while tile_m < real_tiles:
+                own_key = ld(lds_base, fx.Int32(num_segments) + tile_m, scope="workgroup", space=3, dtype=fx.T.i32)
+                position = fx.Int32(0)
+                other = fx.Int32(0)
+                while other < real_tiles:
+                    other_key = ld(
+                        lds_base, fx.Int32(num_segments) + other, scope="workgroup", space=3, dtype=fx.T.i32
+                    )
+                    is_before = (other_key < own_key) | ((other_key == own_key) & (other < tile_m))
+                    position = position + arith.select(is_before, fx.Int32(1), fx.Int32(0))
+                    other = other + fx.Int32(1)
+                buffer_store(tile_m, order_res, position)
+                tile_m = tile_m + fx.Int32(_BLOCK_THREADS)
 
     return epoch_bump_kernel
 
@@ -457,6 +573,7 @@ def _compiled_dispatch_grouped_gemm(
     DISPATCH_PARITY,
     DISPATCH_EXPECTED,
     COMBINE_RECV_START_ROW,
+    TILE_ORDER,
     out_features: fx.Constexpr[int],
     hidden_size: fx.Constexpr[int],
     num_max_pool_tokens: fx.Constexpr[int],
@@ -482,8 +599,31 @@ def _compiled_dispatch_grouped_gemm(
     num_xcd = 2 if layout == "tn" else 8
     # bump epoch on device (every sender raises each of its flags once) before the GEMM;
     # same-stream makes it visible
-    _make_epoch_bump(1)(DISPATCH_PARITY, DISPATCH_EXPECTED).launch(
-        grid=(1, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream
+    # only the nt / nn launches sort their row tiles
+    num_ordered_experts = 0 if layout == "tn" else int(num_comm) // int(num_ranks)
+    _make_epoch_bump(
+        1,
+        int(num_ranks),
+        int(rank),
+        num_ordered_experts,
+        int(BLOCK_M),
+        int(hidden_size) * 2,
+        int(num_dispatch_cu) // int(num_ranks),
+    )(
+        DISPATCH_PARITY,
+        DISPATCH_EXPECTED,
+        TILE_TO_EXPERT,
+        NUM_TILE_BLOCKS,
+        COMBINE_RECV_START_ROW,
+        NUM_TOKENS_PER_EXPERT_PREFIX,
+        NUM_TOKENS_PER_EXPERT,
+        TILE_ORDER,
+    ).launch(
+        grid=(1, 1, 1),
+        block=(_BLOCK_THREADS, 1, 1),
+        stream=stream,
+        # the bump's sort scratch: a word per (expert, source rank) segment and per row tile
+        smem=(num_ordered_experts * int(num_ranks) + int(num_max_pool_tokens) // int(BLOCK_M)) * 4,
     )
     kernel, grid_size = _make_kernel(
         out_features,
@@ -528,6 +668,7 @@ def _compiled_dispatch_grouped_gemm(
         DISPATCH_PARITY,
         DISPATCH_EXPECTED,
         COMBINE_RECV_START_ROW,
+        TILE_ORDER,
         value_attrs=make_value_attrs(2, 0, "512,512"),
     ).launch(grid=(grid_size, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream)
 
@@ -646,6 +787,7 @@ def dispatch_grouped_gemm_bf16_flydsl_kernel(
         symm._dispatch_parity,
         symm._dispatch_expected,
         handle.combine_recv_start_row,
+        symm._dispatch_tile_order,
     )
     constexprs = dict(
         out_features=int(out_features_ce),
