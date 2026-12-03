@@ -279,9 +279,68 @@ default 1.77, backward 6.7 ms either way), the forward is now the main training 
   does not compete with the score and P registers.
 - **Larger `SEGMENT_SIZE`.** Fewer launches pay at all (e.g. 4096: training on sequences up to 4k is
   unaffected), at the price of less decode parallelism for long contexts.
-- **Segment-parallel prefill.** For long chunked prefills, run the split programs plus the merge, as
-  decode does, instead of the single walk; costs the partial-state traffic but uses all CUs.
+- **Segment-parallel prefill** (done for short chunks: `MODE=auto` splits a prefill chunk with fewer
+  workgroups than CUs, see [below](#performance-compared-with-non-invariant-kernels)).
 - **Block-table prefetch** for the paged path (+14% on D=128 prefill, independent of segments).
+
+## Performance compared with non-invariant kernels
+
+Where RL attention stands against aiter's `unified_attention` (rollout) and Turbo's default
+`flash_attn_varlen_func` (training), neither of which is batch invariant. MI355X, bf16, Triton 3.9;
+rollout timed with cold caches (`bench_rl_attention.py --suite`: K / V several times the on-die
+caches, one HIP graph replaying calls on disjoint pages); Llama-3 8B at TP 4 (8 query / 2 KV heads,
+D 128) unless noted.
+
+| Case | Reference | TRITON | FLYDSL |
+|---|---|---|---|
+| Decode B 1, 4096 keys, page 64 / 128 | aiter ~7 us | ~50 / ~25 us | ~42 / ~42 us |
+| Decode B 24, 10000 keys | aiter 48 us | 57 us | 56 us |
+| Prefill chunk 2048 ending at 32768 keys | aiter 302 us | 515 us | 690 us |
+| Prefill chunk 8192 ending at 32768 keys | aiter 1020 us | 1498 us | 1629 us |
+| Training forward 1 x 32768 | Turbo 1.77 ms | 3.5 ms | 2.6-2.9 ms |
+| Training forward + backward 1 x 32768 | Turbo 8.6 ms | 10.4 ms | 9.3 ms |
+| Training forward + backward, gpt-oss-120b TP 2 (window 128, sinks), `DSINK` fast / exact | Turbo 0.60 ms | 0.67 / 0.76 ms | 0.65 / 0.74 ms |
+
+Large-batch decode and short-document training are at parity or faster (training 40 x 819: 0.142 vs
+0.175 ms forward).
+
+### What the contract costs, and what is left
+
+Rollout and training must give the same bits per token, so the reduction order over the keys may
+depend on nothing but the token's own keys. That rules out the main tricks of the reference kernels:
+
+- **Fixed key segments.** aiter sizes its split-KV segments from the batch's lengths on the device;
+  here segments are a fixed `SEGMENT_SIZE` (1024 keys), and every launch with longer sequences,
+  training included, merges per segment. A small decode batch therefore gets few programs, each
+  walking up to 16 tiles in order (B 1 at 4096 keys: 8 programs on 256 CUs). FLYDSL also pays for
+  the merge state in registers ([above](#known-issue-cost-of-segments-on-flydsl)).
+- **No lazy rescale.** The accumulator is rescaled on every tile in a fixed way; the reference
+  kernels skip it when a wave's maximum did not move, which is wave-dependent.
+- **Fixed tile and MFMA shape.** `TILE_SIZE` and, in TRITON, the MFMA shape fix the summation order
+  (`matrix_instr_nonkdim=32` changes the bits in TRITON because it moves the row reductions' lane
+  order), so they cannot be tuned per call.
+
+The remaining gaps, and what each would take:
+
+- **Small-batch decode.** TRITON with 64-key pages is 2x its 128-key time; the same work under a
+  different loop structure ran B 1 at 32 us instead of 50, so it is the compiled schedule, not the
+  arithmetic (open). FLYDSL's ~42 us is its two launches (split programs and merge, ~21 us each).
+  Below that, per-tile latency over 16 serial tiles: prefetching a segment's page ids, or a smaller
+  default `SEGMENT_SIZE` (bit-changing default; more merges in training).
+- **Prefill, per tile.** Split-KV now covers short chunks (below one fused program per CU, no window,
+  at most 8 query heads; chunk 2048 at 32768: TRITON 815 -> 515 us, FLYDSL 967 -> 690). At full
+  occupancy the TRITON loop is bound by softmax VALU work (per 64-key tile and wave: 32 MFMAs against
+  ~17 exponentials and ~38 packed fp32 operations), with tiles that every row sees already unmasked.
+  Closing it needs per-wave control Triton does not expose (a Gluon forward).
+- **Training forward.** FLYDSL's segment state costs it +32% (registers, one wave per SIMD) plus +8%
+  for fp32 score scaling (for large-logit accuracy); fixes listed above.
+- **Training backward.** Unmasked causal / windowed calls run Turbo's own deterministic FlyDSL
+  backward ([routing](#backward-routing)), so the backward matches the reference; calls with a mask
+  (per-token visibility) run the Triton RL backward, about 2.4x slower. dsink with `DSINK=exact`
+  costs one more pass (~0.15 ms on gpt-oss TP 2, 32k tokens).
+- **Masked rollout calls** pay a fixed ~7 us at small batch for the visibility metadata launch.
+- **Split reduce.** The fp32 per-segment partials (query heads x segments x D per token) cost 46-76
+  us of a 530-665 us split prefill, and are why split loses with 16+ query heads or a window.
 
 ## How the invariance is achieved (TRITON)
 
