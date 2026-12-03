@@ -174,7 +174,7 @@ per-shape auto-tuning across backends.
 | Paged cache | any page size | pages that are multiples of 64 |
 | Strided Q / K / V | any strides | read in place when each token's heads are packed (head stride D, unit last stride; e.g. slices of a fused QKV projection) and K, V share a token stride; other layouts are copied |
 | Masks, window, sinks, varlen, GQA | yes | yes |
-| Split-KV for decode | yes (`SEGMENT_SIZE`) | yes (`SEGMENT_SIZE`, see [the segment cost](#known-issue-cost-of-segments-on-flydsl)) |
+| Split-KV (`MODE=auto`: decode with a small grid; prefill chunks below one fused program per CU, no window, at most 8 query heads) | yes (`SEGMENT_SIZE`) | yes (`SEGMENT_SIZE`, see [the segment cost](#known-issue-cost-of-segments-on-flydsl)) |
 | Backward | deterministic; on gfx950 Turbo's FlyDSL varlen backward for unmasked causal / windowed calls, else the Triton RL backward ([routing](#backward-routing)) | the same |
 | Options used | all but `SPLIT_PROGRAMS` / `PACK` | `SEGMENT_SIZE` (a multiple of 64), `BLOCK_M` (64 / 128), `MODE`, `waves_per_eu`, `SPLIT_PROGRAMS`, `PACK`; `TILE_SIZE` must be 0 or 64; `num_warps` / `num_stages` are ignored |
 
