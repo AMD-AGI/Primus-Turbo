@@ -137,7 +137,7 @@ def dispatch_bf16_tile(
     assert hidden_bytes % 16 == 0, "hidden*2 must be a multiple of 16 bytes -> hidden % 8 == 0"
     hidden_i32 = hidden_bytes // 4  # row stride in i32 words
     row_stride = num_chunks * _NUM_WARPS
-    num_max_pool_blocks = int(workspace.num_max_pool_blocks)
+    num_dispatch_flags = int(workspace.num_dispatch_flags)
     recv_token_base = rank * int(workspace.num_max_tokens_per_rank)
     # hoist workspace-derived values before any dynamic control flow (rewriter can't carry Workspace)
     token_buffer_ptr = workspace.get_dispatch_token_buffer_ptr()
@@ -156,7 +156,7 @@ def dispatch_bf16_tile(
     fx.gpu.barrier()
     warp_id = chunk_index * fx.Int32(_NUM_WARPS) + thread_index // fx.Int32(_WARP)
 
-    # ascending expert order: flag[g] complete implies every expert <= g landed (single-flag wait)
+    # ascending expert order: this rank's flag for expert g implies its rows of every expert <= g landed
     for local_expert in range(fx.Int32(num_experts_per_rank)):
         task_index = local_expert * fx.Int32(num_ranks) + block_dst_rank
         dst_rank = buffer_load(expert_send_dst_rank_res, task_index, vec_width=1, dtype=fx.T.i32)
@@ -195,8 +195,9 @@ def dispatch_bf16_tile(
             if chunk_count_before_add == fx.Int64(num_chunks - 1):
                 # the last chunk rearms the counter, so every launch starts from 0 whatever its chunk count
                 st(dispatch_chunk_counter_ptr, task_index, fx.Int64(0), scope="agent")
-                bank = dispatch_parity * fx.Int32(num_max_pool_blocks)
-                atomic_add(dispatch_flag_address, bank + local_expert, fx.Int64(1), scope="sys")
+                bank = dispatch_parity * fx.Int32(num_dispatch_flags)
+                flag_idx = bank + local_expert * fx.Int32(num_ranks) + fx.Int32(rank)
+                atomic_add(dispatch_flag_address, flag_idx, fx.Int64(1), scope="sys")
 
 
 def _pool_row_resource(l2_ptr, pool_row, row_bytes, is_present=True):

@@ -64,10 +64,59 @@ from primus_turbo.flydsl.utils.prims import _readfirstlane_i32, cast, ceildiv, l
 
 
 @ASTRewriter.transform
-def _wait_for_expert(thread_index, dispatch_flag_base, flag_idx, dispatch_expected, rank):
-    """Block until every sender has pushed the expert at ``flag_idx`` and, by push order, all lower ones."""
+def _wait_for_rows(
+    thread_index,
+    dispatch_flag_base,
+    expert_flag_idx,
+    dispatch_expected,
+    segment_start_resource,
+    expert_segment_idx,
+    row_begin,
+    row_end,
+    num_ranks,
+    rank,
+):
+    """Block until the senders of pool rows [row_begin, row_end) of one expert have pushed it.
+
+    A sender pushes its experts in ascending order and raises its own flag of an expert once that
+    expert's rows landed, so a tile waits only for the source ranks whose segments it overlaps;
+    ``row_begin=None`` waits for every source rank."""
     if thread_index == fx.Int32(0):
-        spin_until_flag_reaches(dispatch_flag_base, flag_idx, dispatch_expected, "sys", rank, "dispatch")
+        for source_rank in fx.range_constexpr(num_ranks):
+            if const_expr(row_begin is None):
+                spin_until_flag_reaches(
+                    dispatch_flag_base,
+                    expert_flag_idx + fx.Int32(source_rank),
+                    dispatch_expected,
+                    "sys",
+                    rank,
+                    "dispatch",
+                )
+            else:
+                segment_start = buffer_load(
+                    segment_start_resource,
+                    expert_segment_idx + fx.Int32(source_rank),
+                    vec_width=1,
+                    dtype=fx.T.i32,
+                )
+                overlaps = segment_start < row_end
+                if const_expr(source_rank < num_ranks - 1):
+                    next_segment_start = buffer_load(
+                        segment_start_resource,
+                        expert_segment_idx + fx.Int32(source_rank + 1),
+                        vec_width=1,
+                        dtype=fx.T.i32,
+                    )
+                    overlaps = overlaps & (next_segment_start > row_begin)
+                if overlaps:
+                    spin_until_flag_reaches(
+                        dispatch_flag_base,
+                        expert_flag_idx + fx.Int32(source_rank),
+                        dispatch_expected,
+                        "sys",
+                        rank,
+                        "dispatch",
+                    )
     fx.gpu.barrier()
 
 
@@ -126,7 +175,7 @@ def _make_kernel(
         )
         n_blocks = ceildiv(out_features, BLOCK_N)
         worst_case_tiles = num_max_pool_tokens // BLOCK_M
-    num_pool_blocks = num_max_pool_tokens // BLOCK_M
+    num_dispatch_flags = max(num_max_pool_tokens // BLOCK_M, num_experts)
     row_idx_ptr_ty = PointerType.get(elem_ty=fx.T.i32, address_space=AddressSpace.Global, alignment=4)
 
     @flyc.kernel(name="dispatch_grouped_gemm_kernel", known_block_size=[_BLOCK_THREADS, 1, 1])
@@ -151,6 +200,7 @@ def _make_kernel(
         num_row_idx_entries: fx.Int32,
         DISPATCH_PARITY: fx.Tensor,
         DISPATCH_EXPECTED: fx.Tensor,
+        COMBINE_RECV_START_ROW: fx.Tensor,
     ):
         thread_index = fx.thread_idx.x
         block_index, _b, _c = fx.block_idx
@@ -178,7 +228,8 @@ def _make_kernel(
         dispatch_parity = cast(
             buffer_load(dispatch_parity_resource, fx.Int32(0), vec_width=1, dtype=fx.T.i64), fx.T.i32
         )
-        dispatch_bank_offset = dispatch_parity * fx.Int32(num_pool_blocks)
+        dispatch_bank_offset = dispatch_parity * fx.Int32(num_dispatch_flags)
+        segment_start_resource = create_buffer_resource(COMBINE_RECV_START_ROW, max_size=True)
         dispatch_expected = buffer_load(
             dispatch_expected_resource, dispatch_parity, vec_width=1, dtype=fx.T.i64
         )
@@ -233,11 +284,16 @@ def _make_kernel(
                 num_tokens = cast(ld(num_tokens_per_expert_ptr, group_idx, dtype=fx.T.i64), fx.T.i32)
                 # An empty expert has nothing to wait for; the tile itself stores zeros.
                 if num_tokens > fx.Int32(0):
-                    _wait_for_expert(
+                    _wait_for_rows(
                         thread_index,
                         dispatch_flag_base,
-                        dispatch_bank_offset + group_idx,
+                        dispatch_bank_offset + group_idx * fx.Int32(num_ranks),
                         dispatch_expected,
+                        segment_start_resource,
+                        group_idx * fx.Int32(num_ranks),
+                        None,
+                        None,
+                        num_ranks,
                         rank,
                     )
                 # the pool is the gathered operand: B for dW1 (trans_c), A otherwise
@@ -296,11 +352,16 @@ def _make_kernel(
                 block_m = first_pid_m + (pid_in_group % group_size_m)
                 block_n = pid_in_group // group_size_m
                 local_expert_idx = buffer_load(tile_to_expert_resource, block_m, vec_width=1, dtype=fx.T.i32)
-                _wait_for_expert(
+                _wait_for_rows(
                     thread_index,
                     dispatch_flag_base,
-                    dispatch_bank_offset + local_expert_idx,
+                    dispatch_bank_offset + local_expert_idx * fx.Int32(num_ranks),
                     dispatch_expected,
+                    segment_start_resource,
+                    local_expert_idx * fx.Int32(num_ranks),
+                    block_m * fx.Int32(BLOCK_M),
+                    (block_m + fx.Int32(1)) * fx.Int32(BLOCK_M),
+                    num_ranks,
                     rank,
                 )
 
@@ -395,6 +456,7 @@ def _compiled_dispatch_grouped_gemm(
     num_row_idx_entries: int,
     DISPATCH_PARITY,
     DISPATCH_EXPECTED,
+    COMBINE_RECV_START_ROW,
     out_features: fx.Constexpr[int],
     hidden_size: fx.Constexpr[int],
     num_max_pool_tokens: fx.Constexpr[int],
@@ -418,8 +480,9 @@ def _compiled_dispatch_grouped_gemm(
     # layout_code: 0=nt, 1=nn, 2=tn; tn uses 2 XCDs, nt/nn use 8
     layout = ("nt", "nn", "tn")[int(layout_code)]
     num_xcd = 2 if layout == "tn" else 8
-    # bump epoch on device (expected += num_ranks) before the GEMM; same-stream makes it visible
-    _make_epoch_bump(int(num_ranks))(DISPATCH_PARITY, DISPATCH_EXPECTED).launch(
+    # bump epoch on device (every sender raises each of its flags once) before the GEMM;
+    # same-stream makes it visible
+    _make_epoch_bump(1)(DISPATCH_PARITY, DISPATCH_EXPECTED).launch(
         grid=(1, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream
     )
     kernel, grid_size = _make_kernel(
@@ -464,6 +527,7 @@ def _compiled_dispatch_grouped_gemm(
         num_row_idx_entries,
         DISPATCH_PARITY,
         DISPATCH_EXPECTED,
+        COMBINE_RECV_START_ROW,
         value_attrs=make_value_attrs(2, 0, "512,512"),
     ).launch(grid=(grid_size, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream)
 
@@ -581,6 +645,7 @@ def dispatch_grouped_gemm_bf16_flydsl_kernel(
         handle.pool_row_to_recv_token.numel(),
         symm._dispatch_parity,
         symm._dispatch_expected,
+        handle.combine_recv_start_row,
     )
     constexprs = dict(
         out_features=int(out_features_ce),

@@ -147,6 +147,8 @@ class Workspace:
         self.hidden = hidden
         self.token_dtype = token_dtype
         self.num_max_pool_blocks = self.num_max_pool_tokens // BLOCK_M
+        # one dispatch flag per (local expert, source rank), in each of the two banks
+        self.num_dispatch_flags = max(self.num_max_pool_blocks, num_experts)
         # BLOCK_M sentinel rows past the pool let a gather prefetch read past the last real row
         self.num_pool_row_to_recv_token_entries = self.num_max_pool_tokens + BLOCK_M
         self.num_max_routes = num_max_tokens_per_rank * num_topk
@@ -168,7 +170,7 @@ class Workspace:
         return self.get_combine_token_buffer_ptr() + combine_token_buffer_bytes
 
     def get_combine_flag_ptr(self):
-        return self.get_dispatch_flag_ptr() + align(2 * self.num_max_pool_blocks * 8, BLOCK_M)
+        return self.get_dispatch_flag_ptr() + align(2 * self.num_dispatch_flags * 8, BLOCK_M)
 
     def get_reduce_flag_ptr(self):
         return self.get_combine_flag_ptr() + align(2 * self.num_max_pool_blocks * 8, BLOCK_M)
@@ -289,7 +291,7 @@ def get_symm_buffer_size_for_mega_moe(
                 dev,
             ),
             _tensor_from_device_ptr(
-                int(workspace.get_dispatch_flag_ptr()), (2 * workspace.num_max_pool_blocks,), torch.int64, dev
+                int(workspace.get_dispatch_flag_ptr()), (2 * workspace.num_dispatch_flags,), torch.int64, dev
             ),
             _tensor_from_device_ptr(
                 int(workspace.get_combine_flag_ptr()), (2 * workspace.num_max_pool_blocks,), torch.int64, dev
