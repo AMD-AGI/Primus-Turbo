@@ -1430,6 +1430,73 @@ def test_attention_16bit(
         )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("seqlen_kv", [512, 128], ids=["self", "fewer-keys"])
+@pytest.mark.parametrize("qkv_format", ["bshd", "sbhd", "bhsd"])
+@pytest.mark.parametrize("enable_sink", [False, True])
+@pytest.mark.parametrize("causal", [True, False])
+def test_attention_backward_does_not_read_the_dq_buffer(qkv_format, enable_sink, causal, seqlen_kv):
+    """The AITER backward allocates dq without a fill: whatever the allocator hands back must not reach the gradient.
+
+    Freed NaN blocks of the gradients' sizes are left in the caching allocator so the backward's dq, dk
+    and dv allocations reuse them; a kernel that read dq before writing it, or left part of it unwritten,
+    would return NaN (and, before this change, dq off by the ones it was filled with). With fewer keys
+    than queries and a causal mask, the first seqlen_q - seqlen_kv query rows see no key, so their dq
+    must be exactly zero; aiter's sink backward skips those rows.
+    """
+    device, dtype = "cuda", torch.bfloat16
+    batch, seqlen_q, num_heads, head_dim = 2, 512, 4, 128
+    torch.manual_seed(7)
+
+    def layout(seqlen):
+        if qkv_format == "sbhd":
+            return (seqlen, batch, num_heads, head_dim)
+        if qkv_format == "bhsd":
+            return (batch, num_heads, seqlen, head_dim)
+        return (batch, seqlen, num_heads, head_dim)
+
+    q0, dout = (torch.randn(layout(seqlen_q), device=device, dtype=dtype) for _ in range(2))
+    k0, v0 = (torch.randn(layout(seqlen_kv), device=device, dtype=dtype) for _ in range(2))
+    sink0 = torch.randn((num_heads,), device=device, dtype=torch.float32) if enable_sink else None
+
+    def to_call(t):
+        if qkv_format == "sbhd":
+            return t.permute(1, 0, 2, 3)
+        if qkv_format == "bhsd":
+            return t.transpose(1, 2)
+        return t
+
+    def grads(poison):
+        q, k, v = (t.clone().requires_grad_() for t in (q0, k0, v0))
+        sink = sink0.clone().requires_grad_() if enable_sink else None
+        # The AITER backend is the one that allocates dq here; the sink path does not take deterministic=True.
+        GlobalBackendManager.set_attn_backend(BackendType.AITER, PrecisionType.BF16_FP16_FP32)
+        try:
+            o = flash_attn_func(
+                to_call(q), to_call(k), to_call(v), causal=causal, deterministic=not enable_sink, sink=sink
+            )
+        finally:
+            GlobalBackendManager.set_attn_backend(None, PrecisionType.BF16_FP16_FP32)
+        if poison:
+            blocks = [
+                torch.full(layout(seqlen), float("nan"), device=device, dtype=dtype)
+                for seqlen in (seqlen_q, seqlen_q, seqlen_kv, seqlen_kv, seqlen_kv, seqlen_kv)
+            ]
+            del blocks
+        o.backward(to_call(dout))
+        torch.cuda.synchronize()
+        return to_call(q.grad), k.grad, v.grad
+
+    clean, poisoned = grads(False), grads(True)
+    for name, a, b in zip(("dq", "dk", "dv"), clean, poisoned):
+        assert torch.isfinite(b).all(), f"{name} read or left uninitialised memory"
+        assert compute_snr(a, b) > 40, f"{name} differs"
+    rows_without_keys = seqlen_q - seqlen_kv
+    if causal and rows_without_keys > 0:
+        # to_call() gives the [b, s, h, d] view: the rows that see no key come first.
+        assert torch.all(poisoned[0][:, :rows_without_keys] == 0), "dq of query rows that see no key"
+
+
 @pytest.mark.parametrize("batch", [1, 2, 3, 4])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("config", test_cases)
