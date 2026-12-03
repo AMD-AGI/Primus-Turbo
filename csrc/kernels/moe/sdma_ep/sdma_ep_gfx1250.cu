@@ -12,7 +12,7 @@
 //          each expert in the receiver's region (experts in order, sources stacked in rank order
 //          inside an expert), write a share of the rows as COPY_LINEAR (queue i starting with
 //          receiver me + i), then one ATOMIC add per receiver into its arrival counter of parity p;
-//          write pointer, doorbell.
+//          write pointer and doorbell after the first kThreads rows and again at the end.
 // wait spins until a parity's counter holds every arrival of every epoch of that parity so far; the
 // counters are exact because the consumption gate keeps e + 2 from posting before e is consumed.
 #include "primus_turbo/sdma_ep.h"
@@ -220,7 +220,7 @@ __device__ void post(const Args &a, const int i) {
     }
     __syncthreads();
     const uint64_t mask = q.ring_bytes / 4 - 1;
-    for (uint32_t j = threadIdx.x; j < rows; j += kThreads) {
+    auto           write = [&](uint32_t j) {
         int l = 0, h = a.E; // last position with pre[l] <= j
         while (h - l > 1) {
             const int m = (l + h) / 2;
@@ -234,6 +234,23 @@ __device__ void post(const Args &a, const int i) {
         const uint32_t t = a.idx[(size_t) e * a.Tmax + lo[e] + k];
         put_copy_linear(q.ring, start_dw + (uint64_t) j * kCopyDwords, mask,
                         a.src + (uint64_t) t * a.row, dst[e] + (uint64_t) k * a.row, a.row);
+    };
+    // The first kThreads rows get their own doorbell: the engine copies them (~0.15 us per row)
+    // while the block writes the rest.
+    const uint32_t first = min(rows, (uint32_t) kThreads);
+    if (threadIdx.x < first)
+        write(threadIdx.x);
+    if (first < rows) {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const uint64_t w = start_dw * 4 + (uint64_t) first * kCopyDwords * 4;
+            store_sys(q.wptr, w);
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+            store_sys(q.doorbell, w);
+        }
+        for (uint32_t j = first + threadIdx.x; j < rows; j += kThreads)
+            write(j);
     }
     if (threadIdx.x < a.NR)
         put_atomic_add64(q.ring,
