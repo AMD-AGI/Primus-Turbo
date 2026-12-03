@@ -773,6 +773,7 @@ def _make_kernel(
     BMw=0,
     wgrad_at=0,
     trace=False,
+    own_copy=False,
 ):
     assert K % num_ranks == 0 and N % VEC_BF16 == 0 and head_dim % VEC_BF16 == 0
     K_r = K // num_ranks
@@ -811,6 +812,10 @@ def _make_kernel(
     self_first = bool(BMw) and wgrad_at > 0 and not stagger
     if self_first:
         assert BM % _SELF_ROWS == 0 and m_tiles <= FLAGS_PER_REGION - _SELF_COUNTERS_AT
+    elif own_copy and not BMw and not stagger:
+        # Without wgrad tiles the tile blocks can take the own rows off the pushers all the same (the
+        # caller's choice, see a2a_gemm); the own-row copy needs whole m-tiles.
+        self_first = M == M_pad and BM % _SELF_ROWS == 0 and m_tiles <= FLAGS_PER_REGION - _SELF_COUNTERS_AT
     # i32 slots: the block-wide broadcast of a claimed unit, then each wave's wgrad horizon
     SharedStorage = _make_shared_storage(
         max(BM, BMw),
@@ -968,6 +973,7 @@ def _launch(
     BMw: fx.Constexpr[int],
     wgrad_at: fx.Constexpr[int],
     trace: fx.Constexpr[bool],
+    own_copy: fx.Constexpr[bool],
     stream: fx.Stream,
 ):
     kernel, grid = _make_kernel(
@@ -997,6 +1003,7 @@ def _launch(
         BMw,
         wgrad_at,
         trace,
+        own_copy,
     )
     kernel(
         OQ,
@@ -1041,6 +1048,7 @@ def a2a_gemm(
     BMw=256,
     wgrad_at=None,
     trace=None,
+    own_copy=None,
 ):
     """``o`` this rank's heads over the full sequence (``qkv_format`` row order): one ``[n * M, K_r]``
     tensor, or ``(dq, dk, dv)`` ``[n * M, h_x, d]`` whose heads interleave in ``groups`` groups per
@@ -1054,7 +1062,10 @@ def a2a_gemm(
 
     ``wgrad=(x, dw)`` (``nn`` only) also computes ``dw = A^T @ x`` (``x`` ``[M, N]``, ``dw``
     ``[K, N]``) in the same kernel, from ``BMw x 256`` tiles placed at claim position ``wgrad_at``
-    (default: by shape, see below)."""
+    (default: by shape, see below).
+
+    ``own_copy`` (default: by shape, see below; launches without ``wgrad``): this rank's own rows are
+    copied by the tile blocks before their first tile, not by the pushers."""
     num_ranks = workspace.num_ranks
     if isinstance(o, torch.Tensor):
         head_dim = head_dim or o.shape[-1]
@@ -1126,6 +1137,14 @@ def a2a_gemm(
             # waves (Qwen3-235B n = 4, 576 tiles: 1260 -> 1194 us); GLM-4.7's 1120 need 32 (n = 8 16
             # pushers: +6 %), and so do seven peers (MiniMax-M2.5 n = 8: 478 -> 465 us)
             num_push = 32 if wgrad is None or num_wtiles > 3 * num_cus or num_ranks > 4 else 16
+    if own_copy is None:
+        # While the exchange bounds the launch its pushers are short of CU time, not of links: a fourth of
+        # what they copy at n = 4 is the own rows, which need no link. Copied by the tile blocks before
+        # their first tile instead (_self_copy), the peers' rows land sooner (32K n = 4 o_proj:
+        # MiniMax-M2.5 575 -> 556 us, Llama3.1-8B 421 -> 415 us). Not once the GEMM bounds it: there
+        # the CUs are the scarce side and the own rows are best pushed just before their tiles read
+        # them (DeepSeek-V3 +1.5 %, GLM-4.7 +0.9 %).
+        own_copy = wgrad is None and not gemm_bound and not many_tiles
     if BM is None:
         # 256-row tiles while every tile has a CU (the staggered K walk), the GEMM dominates, the tiles
         # make enough waves or over two waves of wgrad tiles follow them; otherwise 128 rows halve the
@@ -1176,5 +1195,6 @@ def a2a_gemm(
         BMw if wgrad is not None else 0,
         wgrad_at if wgrad is not None else 0,
         trace is not None,
+        own_copy,
         torch.cuda.current_stream(),
     )
