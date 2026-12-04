@@ -221,3 +221,50 @@ def test_layout_check_reports_a_glued_tag_and_a_product_name(tmp_path, monkeypat
     assert len(errors) == 2 and len(by_path) == 2, errors
     assert "must be a whole name segment" in by_path[f"{_X}/x_kernelgfx1250.py"]
     assert "not the product name" in by_path[f"{_X}/x_kernel_mi455x.py"]
+
+
+@pytest.mark.parametrize(
+    "name, entry",
+    [
+        ("x_kernel_gfx1250.py", "x_kernel_gfx1250.py"),  # the tag in a file name
+        ("gfx1250_v2/x_kernel.py", "gfx1250_v2/"),  # in a longer directory name
+        ("gfx1250/x_kernel_gfx1250.py", "gfx1250/x_kernel_gfx1250.py"),  # again inside the directory
+    ],
+)
+def test_layout_check_wants_the_architecture_as_a_directory_under_flydsl(tmp_path, monkeypatch, name, entry):
+    files = [f"{_X}/{name}"]
+    kernels = {"x": "primus_turbo.flydsl.x." + name[: -len(".py")].replace("/", ".")}
+    errors = _layout_errors(tmp_path, monkeypatch, files, kernels)
+    assert len(errors) == 1 and errors[0].startswith(f"{_X}/{name}: under primus_turbo/flydsl/"), errors
+    # the manifest's legacy list exempts the name: a file by its path, a directory with what is under it
+    legacy = f"LEGACY_TAGGED = ({f'{_X}/{entry}'!r},)\n"
+    assert _layout_errors(tmp_path, monkeypatch, files, kernels, extra=legacy) == []
+
+
+def test_layout_check_keeps_the_tag_in_the_name_of_an_impl(tmp_path, monkeypatch):
+    impl = "primus_turbo/pytorch/kernels/x/x_flydsl_gfx1250_impl.py"
+    impls = {"x": "primus_turbo.pytorch.kernels.x.x_flydsl_gfx1250_impl"}
+    assert _layout_errors(tmp_path, monkeypatch, [impl], impls=impls) == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        f"{_X}/x_kernel_gfx1250.py",  # the code moved into the directory
+        f"{_X}/gfx1250/x_kernel.py",  # a name that follows the rule
+        "primus_turbo/pytorch/kernels/x/x_flydsl_gfx1250_impl.py",  # the rule is about primus_turbo/flydsl/
+    ],
+)
+def test_layout_check_reports_a_legacy_entry_that_exempts_nothing(tmp_path, monkeypatch, entry):
+    files = [
+        f"{_X}/gfx1250/__init__.py",
+        f"{_X}/gfx1250/x_kernel.py",
+        "primus_turbo/pytorch/kernels/x/x_flydsl_gfx1250_impl.py",
+    ]
+    kernels = {"x": "primus_turbo.flydsl.x.gfx1250.x_kernel"}
+    impls = {"x": "primus_turbo.pytorch.kernels.x.x_flydsl_gfx1250_impl"}
+    errors = _layout_errors(
+        tmp_path, monkeypatch, files, kernels, impls, extra=f"LEGACY_TAGGED = ({entry!r},)\n"
+    )
+    assert len(errors) == 1 and errors[0].startswith("primus_turbo/arch/gfx1250.py: LEGACY_TAGGED: "), errors
+    assert f"{entry} exempts nothing" in errors[0]

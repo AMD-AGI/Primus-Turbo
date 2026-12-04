@@ -10,19 +10,22 @@ An architecture is named by its gfx ID (``gfx942``, ``gfx950``, ``gfx1250``). RO
 ID with target features attached (``gfx1250:sramecc+:xnack-``); ``normalize_arch`` strips them,
 and new code should use it rather than splitting the name again.
 
-**Manifests.** Architecture-specific code is not gathered in a directory of its own: a kernel
-stays in the directory of its operation and carries the architecture as a tag in its name
-(``grouped_gemm_bf16_kernel_gfx1250.py``, ``attention/gfx1250_mla/``), as the C++ sources do
-(``*_gfx950.cu``). What says "this is the gfx1250 code, and this is what it provides" is the
-architecture's manifest, ``primus_turbo/arch/<arch>.py``: one data-only module that lists the
-kernel packages, the implementation-layer modules and the features built on them. It is
+**Manifests.** Architecture-specific code is not gathered in one place: a kernel stays with its
+operation. A FlyDSL kernel sits in a directory named after the architecture inside the
+operation's directory (``flydsl/gemm/gfx1250/``, ``flydsl/attention/gfx1250/mla/``); the
+implementation-layer modules and the C++ sources carry the architecture as a tag in the file name
+(``attention_flydsl_gfx1250_mla_impl.py``, ``*_gfx950.cu``). What says "this is the gfx1250 code,
+and this is what it provides" is the architecture's manifest, ``primus_turbo/arch/<arch>.py``: one
+data-only module that lists the kernel packages, the implementation-layer modules and the
+features built on them. It is
 
   * what ``primus_turbo.capabilities`` answers from (so code outside Primus-Turbo never has to
     know a path),
   * what ``tools/check_arch_layout.py`` (a pre-commit hook) holds the tree to: every path
-    tagged with an architecture that has a manifest must be listed in it, and everything listed
-    must exist (code that is specific to an architecture but carries no tag is invisible to the
-    check, so tag it or list it),
+    tagged with an architecture that has a manifest must be listed in it, everything listed must
+    exist, and under ``primus_turbo/flydsl/`` the tag must be a directory of its own (the names
+    from before that rule are the manifest's ``LEGACY_TAGGED``). Code that is specific to an
+    architecture but carries no tag is invisible to the check, so tag it or list it,
   * the one file to read, or to route reviews by, for an architecture.
 
 An architecture gets a manifest when someone needs one; gfx1250 (MI455X) has one today.

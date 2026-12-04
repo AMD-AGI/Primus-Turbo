@@ -56,7 +56,7 @@ slot in predictably. Read the name left-to-right: **operation → data type → 
 |-----------|--------|-------|
 | `<op>`    | `gemm`, `grouped_gemm`, `attention`, `rmsnorm`, `swiglu`, ... | The mathematical operation. **Always first**; matches the containing directory. |
 | `<dtype>` | see below | **Optional** — omit for dtype-agnostic files (e.g. `grouped_gemm_utils.py`). |
-| `<role>`  | `impl`, `kernel`, `utils`, `heuristic` | What the file *is*. **Always last**, except that an architecture tag may follow it (see *Architecture-specific kernels*). |
+| `<role>`  | `impl`, `kernel`, `utils`, `heuristic` | What the file *is*. **Always last**. |
 
 ### Two layers, two `<dtype>` vocabularies (intentional)
 
@@ -96,39 +96,54 @@ correct** `<dtype>` for that layer, and end with the matching `<role>`.
 
 ### Architecture-specific kernels
 
-A kernel written for one GPU architecture stays **in the directory of its operation** and
-says which architecture it is for with a **tag in its name**: the gfx ID (`gfx950`,
-`gfx1250`) as a whole name segment, the way the C++ sources do (`*_gfx950.cu`, which the
-build filters by). Product names (`MI455X`) and other aliases (`w32`) are not used in paths.
+A FlyDSL kernel written for one GPU architecture says so with a **directory**, not in its
+file name: it goes in `primus_turbo/flydsl/<op>/<arch>/`, where `<arch>` is the gfx ID
+(`gfx950`, `gfx1250`). Product names (`MI455X`) and other aliases (`w32`) are not used in
+paths.
 
-| What | Name | Example |
-|------|------|---------|
-| FlyDSL kernel file | `<op>_<dtype>_<role>_<arch>.py` | `flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py` |
-| FlyDSL kernel package (several files) | `<op>/<arch>[_<variant>]/` | `flydsl/attention/gfx1250_mla/`, `flydsl/mega/gfx1250/` |
-| PyTorch frontend | `<op>_<backend>_<arch>[_<variant>]_impl.py` | `attention_flydsl_gfx1250_mla_impl.py` |
-| C++ / HIP sources | `<name>_<arch>.cu`, or a tagged directory | `hk_attn_fwd_d128_gfx950.cu`, `hipkittens/gfx1250_mla/` |
-| Tests, benchmarks | the tag anywhere in the file name | `test_mega_bf16_gfx1250_gemm.py` |
+| Layer | Where the architecture goes | Example |
+|-------|-----------------------------|---------|
+| FlyDSL kernels | `flydsl/<op>/<arch>/`, files named as above without the architecture | `flydsl/gemm/gfx1250/gemm_mxfp8_kernel.py` |
+| ... several kernel families of one op | one more level, `flydsl/<op>/<arch>/<variant>/` | `flydsl/attention/gfx1250/mha/`, `flydsl/attention/gfx1250/mla/` |
+| PyTorch frontend | a tag in the file name, `<op>_<backend>_<arch>[_<variant>]_impl.py` | `attention_flydsl_gfx1250_mla_impl.py` |
+| C++ / HIP sources | a tag in the file name, `<name>_<arch>.cu` (the build filters by it), or an `<arch>/` directory | `hk_attn_fwd_d128_gfx950.cu`, `hipkittens/gfx1250/mla/` |
+| Tests | `tests/pytorch/ops/<arch>/`, files named without the architecture | `tests/pytorch/ops/gfx1250/test_gemm_mxfp8.py` |
 
+* **Mirror the counterpart.** A file in an architecture directory carries the name the
+  same kernel has, or would have, without an architecture (`gemm/gemm_mxfp8_kernel.py` and
+  `gemm/gfx1250/gemm_mxfp8_kernel.py`), so the two can be read side by side.
 * **Register it in the architecture's manifest.** `primus_turbo/arch/<arch>.py` lists the
   kernel packages, the implementation modules and the features built on them. It is the
   place that says where an architecture's code is, and what
   `primus_turbo.capabilities` answers from. `tools/check_arch_layout.py` (pre-commit)
   fails when a tagged path under `primus_turbo/` or `csrc/` is not listed, when something
-  listed does not exist, or when the tag is not a whole name segment. The check sees
-  tagged paths only: tag what is specific to an architecture, or list it by hand (as the
-  FlyDSL DeepEP is). An architecture gets a manifest when someone needs one; gfx1250 has
-  one. gfx950 and gfx942 have none, so their kernels, tagged or not, are not checked.
+  listed does not exist, when the tag is not a whole name segment, or when a name under
+  `primus_turbo/flydsl/` carries the tag instead of sitting in an `<arch>/` directory. The
+  check sees tagged paths only: tag what is specific to an architecture, or list it by
+  hand (as the FlyDSL DeepEP is). An architecture gets a manifest when someone needs one;
+  gfx1250 has one. gfx950 and gfx942 have none, so their kernels, tagged or not, are not
+  checked.
+* **Older names.** Kernels from before the directory rule still carry the tag in a file or
+  directory name (`grouped_gemm_bf16_kernel_gfx1250.py`, `attention/gfx950_mla/`). Those of
+  an architecture with a manifest are its `LEGACY_TAGGED` list, which only gets shorter:
+  an entry goes when its code moves into an `<arch>/` directory, and nothing is added.
 * **Keep a launcher and the helpers it calls in one directory.** FlyDSL folds the source
   of a plain Python helper into a kernel's disk-cache key only when the helper is in the
   launcher's directory. A helper that has to be shared across directories must be made
   part of the key by the package that uses it (hash its source into a module-level
-  constant the launchers read, as `flydsl/attention/gfx1250_mla/__init__.py` does);
+  constant the launchers read, as `flydsl/attention/gfx1250/mla/__init__.py` does);
   otherwise an edit to it keeps serving kernels compiled before the edit.
-* **Tuning tables and selection logic** belong in a `*_heuristic_<arch>.py` next to the
-  kernel (new ones; the existing tables are still inside the kernel files).
-* **Tests on gfx1250.** Tests are skipped on gfx1250 unless they opt in: a test file whose
-  name carries the `gfx1250` tag runs there, and a test (or a whole file) without it opts
-  in with `pytest.mark.gfx1250`. `tests/conftest.py` needs no edit.
+* **Tuning tables and selection logic** belong in a `*_heuristic.py` next to the kernel
+  (`gemm/gfx1250/gemm_mxfp8_heuristic.py`; most existing tables are still inside the
+  kernel files).
+* **Names that are looked up at run time do not follow the directory rule.** FlyDSL
+  kernel names, `torch.library` op names (`primus_turbo::flash_attn_flydsl_gfx1250_forward`),
+  entry points (`gemm_mxfp8_gfx1250`) and environment variables keep the architecture in
+  the name.
+* **Tests on gfx1250.** Tests are skipped on gfx1250 unless they opt in: a test under a
+  `gfx1250/` directory, or in a file whose name carries the `gfx1250` tag, runs there, and
+  a test (or a whole file) elsewhere opts in with `pytest.mark.gfx1250`. New test files go
+  in `tests/pytorch/ops/gfx1250/`; `tests/conftest.py` needs no edit.
 * **Tell other repositories through `primus_turbo.capabilities`.** Code outside
   Primus-Turbo must not probe directories or import internal modules to find out whether
   a feature is there; add the feature to the manifest's `FEATURES`.
