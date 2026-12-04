@@ -32,7 +32,8 @@ engine sees them: K and V in one buffer of at least 4 GiB with shuffled pages, b
 replay reads at least 1 GiB of K/V; the median of 30 replays after 5 warm-ups, divided by the calls
 per replay. --graph-safe adds a column per backend with max_seqlen_k = --max-model-len (what a
 decode graph captured once passes). --model takes "name-tpN" for one GPU's heads under tensor
-parallelism N (e.g. llama3-8b-tp4), --pages the page sizes (64 and 128 both work on both backends).
+parallelism N (e.g. llama3-8b-tp4), or a custom shape hqH-hkvK-dD[-wW][-sinks][-tpN] (e.g.
+hq48-hkv8-d128, hq64-hkv4-d64-w128-sinks), --pages the page sizes (64 and 128 both work on both backends).
 
 --suite sets every default to the serving-oriented grid, powers of two plus points in between:
 per-GPU shapes (llama3-8b at TP 4 and 2, qwen3-32b at TP 4, gpt-oss-120b at TP 8 and 2) then the
@@ -164,20 +165,42 @@ def bits_equal(a, b):
     return torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
+CUSTOM_SHAPE = re.compile(r"hq(\d+)-hkv(\d+)-d(\d+)(?:-w(\d+))?(-sinks)?")
+SHAPE_HELP = (
+    f"a model from {list(MODELS)} or a shape hqH-hkvK-dD[-wW][-sinks] (query heads, KV heads, head size, "
+    "sliding window, attention sinks; e.g. hq48-hkv8-d128, hq64-hkv4-d64-w128-sinks), either optionally "
+    "with -tpN for one GPU's heads under tensor parallelism N"
+)
+
+
+def _model_spec(name):
+    """MODELS entry of a model name or a custom shape spec (see SHAPE_HELP), or None."""
+    if name in MODELS:
+        return MODELS[name]
+    match = CUSTOM_SHAPE.fullmatch(name)
+    if match is None:
+        return None
+    hq, hkv, d, window, sinks = match.groups()
+    return {"num_q_heads": int(hq), "num_kv_heads": int(hkv), "head_dim": int(d),
+            "window": int(window) if window else -1, "sinks": bool(sinks)}  # fmt: skip
+
+
 def split_model(spec):
-    """("llama3-8b-tp4") -> ("llama3-8b", 4); a plain name -> (name, None)."""
+    """("llama3-8b-tp4") -> ("llama3-8b", 4); a plain name or shape -> (name, None)."""
     match = re.fullmatch(r"(.+)-tp(\d+)", spec)
-    if match and match.group(1) in MODELS:
+    if match and _model_spec(match.group(1)) is not None:
         return match.group(1), int(match.group(2))
-    if spec not in MODELS:
-        raise ValueError(f"unknown model {spec!r}; known: {list(MODELS)} (optionally with -tpN)")
+    if _model_spec(spec) is None:
+        raise ValueError(f"unknown model {spec!r}: expected {SHAPE_HELP}")
     return spec, None
 
 
 def heads(model, tp_size):
     name, tp = split_model(model)
     tp = tp or tp_size
-    m = MODELS[name]
+    m = _model_spec(name)
+    if m["num_q_heads"] % m["num_kv_heads"]:
+        raise ValueError(f"{name}: query heads must be a multiple of KV heads")
     if m["num_q_heads"] % tp or (m["num_kv_heads"] >= tp and m["num_kv_heads"] % tp):
         raise ValueError(f"{name} does not split over TP={tp}")
     hq, hkv = m["num_q_heads"] // tp, max(m["num_kv_heads"] // tp, 1)
@@ -479,7 +502,7 @@ def main(argv=None):
     )  # fmt: skip
     parser.add_argument(
         "--model", nargs="+", default=None,
-        help=f"from {list(MODELS)}, optionally as name-tpN (one GPU's heads under TP N); default: all",
+        help=f"{SHAPE_HELP}; default: all models",
     )  # fmt: skip
     parser.add_argument("--backend", nargs="+", default=["TRITON", "FLYDSL"], choices=["TRITON", "FLYDSL"])
     parser.add_argument("--tp-size", type=int, default=1, help="shard attention heads over this many ranks")

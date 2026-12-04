@@ -14,7 +14,7 @@ must match the training process. Training settings tune the forward (the backwar
 configuration).
 
     python benchmark/ops/training/tune_rl_attention.py [--phase decode prefill train]
-        [--model llama3-8b] [--backend TRITON FLYDSL] [--case BATCH,CTX[,Q_LEN] ...]
+        [--model llama3-8b | hq48-hkv8-d128[-w128][-sinks][-tp4]] [--backend TRITON FLYDSL] [--case BATCH,CTX[,Q_LEN] ...]
         [--tp-size N] [--exhaustive] [-v] [-o tuned.json]
 
 The JSON output lists each setting with its tuned options; pass them per call as
@@ -31,7 +31,8 @@ from bench_rl_attention import (
     DECODE_CASES,
     MODELS,
     PREFILL_CASES,
-    TRAIN_CASES,
+    SHAPE_HELP,
+    TRAIN_PACKS,
     heads,
     paged_inputs,
 )
@@ -87,7 +88,7 @@ def _settings(phase, cases):
         return [(b, c, 1) for b, c in DECODE_CASES]
     if phase == "prefill":
         return list(PREFILL_CASES)
-    return [(n, s, s) for n, s in TRAIN_CASES]
+    return [(len(docs), docs[0], docs[0]) for docs in TRAIN_PACKS.values() if len(set(docs)) == 1]
 
 
 def _parse_case(text):
@@ -100,7 +101,7 @@ def _parse_case(text):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Tune the RL attention schedule kernel options")
     parser.add_argument("--phase", nargs="+", default=["decode"], choices=["decode", "prefill", "train"])
-    parser.add_argument("--model", nargs="+", default=list(MODELS), choices=list(MODELS))
+    parser.add_argument("--model", nargs="+", default=list(MODELS), help=f"{SHAPE_HELP}; default: all models")
     parser.add_argument("--backend", nargs="+", default=["TRITON", "FLYDSL"], choices=["TRITON", "FLYDSL"])
     parser.add_argument(
         "--case", nargs="+", type=_parse_case, help="BATCH,CTX[,Q_LEN] (train: NUM_SEQS,SEQLEN) instead of the defaults"
@@ -115,12 +116,13 @@ def main(argv=None):
     parser.add_argument("-o", "--output", default="rl_attention_tuned.json")
     args = parser.parse_args(argv)
 
+    shapes = {model: heads(model, args.tp_size) for model in args.model}  # fail before any timing
     dtype = _DTYPES[args.dtype]
     print(f"{torch.cuda.get_device_name(0)}, {args.dtype}, tp {args.tp_size}")
     rows, entries = [], []
     for phase in args.phase:
         for model in args.model:
-            shape = heads(model, args.tp_size)
+            shape = shapes[model]
             for batch, ctx, q_len in _settings(phase, args.case):
                 for backend in args.backend:
                     fixed = {"BACKEND": backend}

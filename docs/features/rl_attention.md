@@ -146,6 +146,9 @@ python benchmark/ops/training/tune_rl_attention.py --phase decode prefill train 
     --model llama3-8b --backend TRITON FLYDSL [--case BATCH,CTX[,Q_LEN] ...] [--tp-size N] -o tuned.json
 ```
 
+`--model` takes a model name (optionally `-tpN` for one GPU's heads under tensor parallelism N) or
+your own head shape as `hqH-hkvK-dD[-wW][-sinks]`, e.g. `--model hq48-hkv8-d128 hq64-hkv4-d64-w128-sinks`
+(query heads, KV heads, head size, sliding window, attention sinks); the benchmark takes the same.
 For each setting and backend it searches `MODE`, `BLOCK_M`, `num_warps`, `num_stages`,
 `waves_per_eu`, `SPLIT_PROGRAMS` and `PACK` (coordinate descent; `--exhaustive` times the full grid),
 keeps only candidates whose output is **bitwise equal to the default schedule's**, and prints the
