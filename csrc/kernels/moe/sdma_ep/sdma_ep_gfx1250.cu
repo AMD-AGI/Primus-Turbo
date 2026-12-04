@@ -18,11 +18,12 @@
 //          and again at the end.
 // When rows and x are 16-byte aligned, the rows this rank receives from itself are not packets: a
 // second kernel copies them with the CUs while the engines move the others.
-// Streaming (set_stream): every row is a packet, without dedup, and queue i walks the local experts
-// in order instead, each one over the receivers from me + i. Local experts go in groups of G: after
-// its slice of (receiver g, last local expert of group k) one ATOMIC add into g's expert flag
-// (parity p, k). A flag holds NR * Q per epoch of its parity, so a kernel reading the rows of group
-// k (the grouped GEMM) waits for that instead of wait.
+// Streaming (set_stream): every row is a packet, without dedup, and queue i sends to receiver
+// g = (me + i) % NR only (Q / NR queues share each receiver's rows), walking its local experts in
+// order. Local experts go in groups of G: after its slice of the last local expert of group k one
+// ATOMIC add into g's expert flag (parity p, k). A flag holds Q (NR sources x Q / NR queues) per
+// epoch of its parity, so a kernel reading the rows of group k (the grouped GEMM) waits for that
+// instead of wait.
 // With combine (dedup: 16-byte rows), a token's row goes to another rank once, to its first entry
 // there; the blocks of that rank's wait after the first copy it into the token's other entries
 // there as each (source, queue)'s rows land. wait spins until the word of every (source, queue) of
@@ -426,32 +427,33 @@ __device__ void post(const Args &a, const int i) {
     // Queue i walks the receivers from me + i on: at any time the queues of every rank spread over
     // all receivers instead of all sending to the same one. n and pre are indexed by walk position:
     // every expert of a receiver, then the next receiver (streaming: every receiver of a local
-    // expert, then the next local expert).
+    // expert, then the next local expert; only the first of each, (me + i) % NR, has rows).
     const int shift = (a.me + i) % a.NR * a.El;
     auto      wpos  = [&](int e) {
         return a.stream ? e % a.El * a.NR + ((e / a.El - a.me - i) % a.NR + a.NR) % a.NR
                               : (e + a.E - shift) % a.E;
     };
-    // Streaming: the flag ATOMICs of walk positions [0, pos), one per receiver after each group.
+    // Streaming: the flag ATOMICs of walk positions [0, pos), one after each group.
     auto flags_before = [&](int pos) -> uint32_t {
-        if (!a.stream)
-            return 0;
-        const int l = pos / a.NR;
-        return l / a.G * a.NR + (l % a.G == a.G - 1 ? pos % a.NR : 0);
+        return a.stream ? (pos + a.NR - 1) / a.NR / a.G : 0;
     };
+    // The queues sharing an expert's rows: all of them, or (streaming) the Q / NR of its receiver,
+    // queue i being their i / NR-th.
+    const uint32_t qs = a.stream ? a.Q / a.NR : a.Q, qi = a.stream ? i / a.NR : i;
 #pragma unroll
     for (int u = 0; u < kPerThread; u++) {
         const int e = threadIdx.x + u * kThreads;
         if (e >= a.E)
             break;
-        const int      g = e / a.El;
-        const uint32_t c = over[g] || (g == a.me && a.local_cu) ? 0 : mine[u];
-        // Slice (i + e) % Q of the expert's rows: the last slice is the largest, so it rotates over
-        // the queues instead of always landing on queue Q - 1.
-        const uint32_t slice       = (i + e) % a.Q;
-        lo[e]      = (uint32_t) ((uint64_t) c * slice / a.Q);
-        n[wpos(e)] = (uint32_t) ((uint64_t) c * (slice + 1) / a.Q) - lo[e];
-        dst[e]                     = a.recv_peer[g] +
+        const int      g    = e / a.El;
+        const bool     sent = !a.stream || g == (a.me + i) % a.NR;
+        const uint32_t c    = !sent || over[g] || (g == a.me && a.local_cu) ? 0 : mine[u];
+        // Slice (qi + e) % qs of the expert's rows: the last slice is the largest, so it rotates
+        // over the queues instead of always landing on the last one.
+        const uint32_t slice = (qi + e) % qs;
+        lo[e]                = (uint32_t) ((uint64_t) c * slice / qs);
+        n[wpos(e)]           = (uint32_t) ((uint64_t) c * (slice + 1) / qs) - lo[e];
+        dst[e]               = a.recv_peer[g] +
                  ((uint64_t) p * a.cap + base[e] - base[g * a.El] + below[u] + lo[e]) * a.row;
     }
     __syncthreads();
@@ -501,17 +503,19 @@ __device__ void post(const Args &a, const int i) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     const uint64_t mask = q.ring_bytes / 4 - 1;
     const int      lane = kittens::laneid(), wave = kittens::warpid();
-    // Streaming: the flag ATOMIC of a group's last walk positions follows their rows.
+    // Streaming: the flag ATOMIC of a group follows the rows of its last local expert k.
     if (a.stream)
-        for (int l = threadIdx.x; l < a.E; l += kThreads)
-            if (l / a.NR % a.G == a.G - 1)
+        for (int k = threadIdx.x; k < a.El; k += kThreads)
+            if (k % a.G == a.G - 1) {
+                const int l = k * a.NR;
                 put_atomic_add64(q.ring,
                                  start_dw + (uint64_t) pre[l + 1] * kCopyDwords +
                                      (uint64_t) flags_before(l) * kAtomicDwords,
                                  mask,
-                                 a.eflag_peer[(a.me + i + l % a.NR) % a.NR] +
-                                     ((uint64_t) p * a.El + l / a.NR / a.G) * 8,
+                                 a.eflag_peer[(a.me + i) % a.NR] +
+                                     ((uint64_t) p * a.El + k / a.G) * 8,
                                  1);
+            }
     // Writes the metadata copies of walk position w from dword at on; returns the dword after.
     auto meta_copies = [&](int w, uint64_t at) {
         const uint64_t src = (uint64_t) meta_of(a, p, a.me);
@@ -1682,6 +1686,8 @@ void set_stream(Engine *engine, bool on, int group) {
     const Config &c = engine->cfg;
     PRIMUS_TURBO_CHECK(group >= 1 && engine->a.El % group == 0, "stream group ", group,
                        " does not divide the ", engine->a.El, " local experts");
+    PRIMUS_TURBO_CHECK(!on || engine->a.Q % engine->a.NR == 0, "streaming needs the ",
+                       engine->a.Q, " queues to be a multiple of the ", engine->a.NR, " ranks");
     engine->a.stream = on;
     engine->a.G      = group;
     engine->a.dedup  = !on && c.combine && c.row_bytes % 16 == 0;
@@ -1692,7 +1698,7 @@ uint64_t *expert_flags(Engine *engine) {
 }
 
 uint64_t expert_flag_target(Engine *engine, uint64_t epoch) {
-    return ((epoch + (epoch & 1)) >> 1) * engine->a.NR * engine->a.Q;
+    return ((epoch + (epoch & 1)) >> 1) * engine->a.Q;
 }
 
 } // namespace primus_turbo::sdma_ep

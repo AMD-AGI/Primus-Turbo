@@ -125,7 +125,8 @@ class SdmaEpDispatcher:
             stream: the queues post the local experts in order and count, per receiver and group
                 of ``stream_group`` local experts, the slices landed in ``expert_flags()``, so a
                 consumer can start on a group before ``wait`` (see ``counts``). Every row then goes
-                by SDMA, once per (token, expert).
+                by SDMA, once per (token, expert), each queue to one receiver (``num_queues`` a
+                multiple of the world size).
 
         The dispatchers of a process share its SDMA queues: drive all of them from one stream.
         ROCr's own SDMA copies (e.g. non-blocking host-to-device copies) run on the same engines,
