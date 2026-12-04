@@ -119,7 +119,6 @@ def _bwd_o_proj(cfg, seq, mbs, group):
             layout="nn",
             flag_region=1,
             BM=256,
-            num_pull_cu=8 if n == 2 else 16,
             wgrad=(dy, o, dw),
             **kw,
         )

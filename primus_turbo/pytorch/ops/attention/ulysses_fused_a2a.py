@@ -53,10 +53,11 @@ class GemmA2ATuning:
             o_proj: 256). Smaller tiles finish, and get pulled, earlier, but 256-row tiles run ~15 %
             faster: they pay once the GEMM outweighs the first wave and the last-wave tail.
         num_lead: GEMM blocks dispatched ahead of the pull blocks (CU count, one wave).
-        num_pull_cu: pull blocks queued after the lead wave (16; forward QKV 24; backward o_proj at
-            n = 2: 8). With one peer, 12+ pull blocks keep the link saturated with remote reads that
-            slow the concurrent GEMM tiles; at n >= 4 the reads spread over the peers and 8 fall behind.
-        num_tail_pull: pull blocks queued after all GEMM blocks, for the last wave (16; forward QKV 8).
+        num_pull_cu: pull blocks queued after the lead wave (forward QKV 24; backward o_proj by rank
+            count and hidden size, see ``gemm_a2a``: 8 at n = 2, 12 or 16 at n = 4, 16 beyond). With
+            one peer, 12+ pull blocks keep the link saturated with remote reads that slow the
+            concurrent GEMM tiles; at n >= 4 the reads spread over the peers and 8 fall behind.
+        num_tail_pull: pull blocks queued after all GEMM blocks, for the last wave (8).
         wgrad_at: GEMM tile after which the in-kernel wgrad tiles are dispatched (backward o_proj
             only; ``num_lead + gemm_tiles // 8``, or last when there are more wgrad tiles than CUs).
     """
@@ -330,7 +331,7 @@ def _o_gemm_dgrad(dy2d, w_o, group, heads, d, s_local, b, qkv_format, wgrad=None
         qkv_format=qkv_format,
         flag_region=REGION_O_GEMM_A2A,
         wgrad=None if wgrad is None else (dy2d, *wgrad),
-        **_launch_kwargs(tuning, BM=256, num_pull_cu=8 if n == 2 else 16),
+        **_launch_kwargs(tuning, BM=256),
     )
     shape = (seq, b) if qkv_format == "sbhd" else (b, seq)
     return do.view(*shape, heads, d)
