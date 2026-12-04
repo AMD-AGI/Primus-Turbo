@@ -55,6 +55,14 @@ def _cached_run(cache, key, launch, args):
     compiled(*args)
 
 
+def _row_rsrc(arg, row, row_elems):
+    """bf16 buffer resource of row ``row`` of ``arg`` (``row_elems`` elements per row).
+
+    The row goes into the 64-bit SRD base, so ``arg`` may reach 4 GiB; offsets are relative to it.
+    """
+    return make_bf16_rebased_rsrc(arg, row * row_elems, row_elems * fx.Index(2))
+
+
 def _concat_bf16_v8(a, b):
     """Concat two v4 int16 into a direct v8 bf16 (plain register concat, no shuffle
     crossbar; 16x16x32 MFMA operands must be direct-v8)."""
@@ -87,17 +95,13 @@ def build_delta():
         lds = SmemPtr(allocator.get_base(), lds_off, fx.Float32.ir_type, shape=(DELTA_THREADS,)).get()
         row = fx.Index(gpu.block_idx.x)
         lane = fx.Index(gpu.thread_idx.x)
-        o_rsrc = buffer_ops.create_buffer_resource(
-            O, max_size=False, num_records_bytes=_raw(fx.Index(NROWS) * fx.Index(D * 2))
-        )
-        do_rsrc = buffer_ops.create_buffer_resource(
-            DO, max_size=False, num_records_bytes=_raw(fx.Index(NROWS) * fx.Index(D * 2))
-        )
+        o_rsrc = _row_rsrc(O, row, fx.Index(D))
+        do_rsrc = _row_rsrc(DO, row, fx.Index(D))
         delta_rsrc = buffer_ops.create_buffer_resource(
             DELTA, max_size=False, num_records_bytes=_raw(fx.Index(NROWS) * fx.Index(4))
         )
 
-        base = row * fx.Index(D) + lane * fx.Index(DELTA_EPL)
+        base = lane * fx.Index(DELTA_EPL)
         ov = buffer_ops.buffer_load(o_rsrc, base, vec_width=8, dtype=elem)
         dov = buffer_ops.buffer_load(do_rsrc, base, vec_width=8, dtype=elem)
 
@@ -321,18 +325,12 @@ def build_bwd_dq(topk_len, scale, qk_prefetch=4, num_heads=None, pv_prefetch=8):
         head_wave_base = hg * fx.Index(BLOCK_H) + wave * fx.Index(HPW)
         head_A = head_wave_base + lo
 
-        q_rsrc = buffer_ops.create_buffer_resource(
-            Q, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(DQK * 2))
-        )
+        q_rsrc = _row_rsrc(Q, token, Hn * fx.Index(DQK))
         kv_rsrc = buffer_ops.create_buffer_resource(
             KV, max_size=False, num_records_bytes=_raw(fx.Index(NKV) * fx.Index(DQK * 2))
         )
-        do_rsrc = buffer_ops.create_buffer_resource(
-            DO, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(D * 2))
-        )
-        o_rsrc = buffer_ops.create_buffer_resource(
-            O, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(D * 2))
-        )
+        do_rsrc = _row_rsrc(DO, token, Hn * fx.Index(D))
+        o_rsrc = _row_rsrc(O, token, Hn * fx.Index(D))
         tk_rsrc = buffer_ops.create_buffer_resource(
             TOPK, max_size=False, num_records_bytes=_raw(fx.Index(T) * fx.Index(topk_len * 4))
         )
@@ -342,15 +340,9 @@ def build_bwd_dq(topk_len, scale, qk_prefetch=4, num_heads=None, pv_prefetch=8):
         delta_rsrc = buffer_ops.create_buffer_resource(
             DELTA, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(4))
         )
-        dq_rsrc = buffer_ops.create_buffer_resource(
-            DQ, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(DQK * 2))
-        )
-        ds_rsrc = buffer_ops.create_buffer_resource(
-            DS, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(topk_len * 2))
-        )
-        pp_rsrc = buffer_ops.create_buffer_resource(
-            PP, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(topk_len * 2))
-        )
+        dq_rsrc = _row_rsrc(DQ, token, Hn * fx.Index(DQK))
+        ds_rsrc = _row_rsrc(DS, token, Hn * fx.Index(topk_len))
+        pp_rsrc = _row_rsrc(PP, token, Hn * fx.Index(topk_len))
         c_log2e = fx.Float32(_LOG2E)
         c_sl = fx.Float32(scale * _LOG2E)  # scale folded into exp2 base (saves a softmax mul)
         c_scale = fx.Float32(scale)
@@ -358,8 +350,8 @@ def build_bwd_dq(topk_len, scale, qk_prefetch=4, num_heads=None, pv_prefetch=8):
         c_zero = fx.Float32(0.0)
 
         # ---- Q and dO (B operands): head=head_A ----
-        q_row = token * Hn * fx.Index(DQK) + head_A * fx.Index(DQK)
-        do_row = token * Hn * fx.Index(D) + head_A * fx.Index(D)
+        q_row = head_A * fx.Index(DQK)
+        do_row = head_A * fx.Index(D)
 
         def load_q(ks):
             return buffer_ops.buffer_load(
@@ -385,7 +377,7 @@ def build_bwd_dq(topk_len, scale, qk_prefetch=4, num_heads=None, pv_prefetch=8):
         # FOLD delta = rowsum(O*dO) into dQ (was a separate BW-bound kernel). dO already resident
         # in do_packs; stream O (1 vec8 at a time), fp32-accumulate the bf16 product, then sum the
         # 4 d-groups (lanes lo,lo+16,lo+32,lo+48) via ds_bpermute.
-        o_row = token * Hn * fx.Index(D) + head_A * fx.Index(D)
+        o_row = head_A * fx.Index(D)
         _dpart = fx.Float32(0.0)
         for _ks in range_constexpr(KS):
             _ov = buffer_ops.buffer_load(
@@ -618,7 +610,7 @@ def build_bwd_dq(topk_len, scale, qk_prefetch=4, num_heads=None, pv_prefetch=8):
 
             # store dS, P to [T,H,topk] bf16 (rank = tile_start + grp*4 + i, 4 contiguous).
             ts = t * fx.Index(TILE_K)
-            sp_base = ((token * Hn + head_A) * fx.Index(topk_len) + ts + grp * fx.Index(4)) * fx.Index(2)
+            sp_base = (head_A * fx.Index(topk_len) + ts + grp * fx.Index(4)) * fx.Index(2)
             # pack the two adjacent bf16-pk dwords into one dwordx2 store (halves the dS/P
             # store count; rank = grp*4+i are 4 contiguous, so [pk0,pk1] cover 4 ranks).
             ds_pk0 = fx.Int32(_raw(rocdl.cvt_pk_bf16_f32(_raw(dsvals[0]), _raw(dsvals[1]))))
@@ -637,9 +629,7 @@ def build_bwd_dq(topk_len, scale, qk_prefetch=4, num_heads=None, pv_prefetch=8):
         # dQ[token, head_i, 0:512] bf16.
         for dt in range_constexpr(DT):
             ov = Vec(dq_acc[dt])
-            base = (
-                token * Hn * fx.Index(DQK) + head_i * fx.Index(DQK) + fx.Index(dt * 16) + grp * fx.Index(4)
-            ) * fx.Index(2)
+            base = (head_i * fx.Index(DQK) + fx.Index(dt * 16) + grp * fx.Index(4)) * fx.Index(2)
             pk0 = fx.Int32(_raw(rocdl.cvt_pk_bf16_f32(_raw(Vec(ov)[0]), _raw(Vec(ov)[1]))))
             pk1 = fx.Int32(_raw(rocdl.cvt_pk_bf16_f32(_raw(Vec(ov)[2]), _raw(Vec(ov)[3]))))
             buffer_ops.buffer_store(
@@ -649,12 +639,7 @@ def build_bwd_dq(topk_len, scale, qk_prefetch=4, num_heads=None, pv_prefetch=8):
         # strided host dq[..., 512:].zero_(). 4 d-tiles x (grp*4+[0..3]) cover 512..575.
         zero_v2 = Vec.from_elements([fx.Int32(0), fx.Int32(0)], fx.Int32)
         for rt in range_constexpr(4):
-            rbase = (
-                token * Hn * fx.Index(DQK)
-                + head_i * fx.Index(DQK)
-                + fx.Index(D + rt * 16)
-                + grp * fx.Index(4)
-            ) * fx.Index(2)
+            rbase = (head_i * fx.Index(DQK) + fx.Index(D + rt * 16) + grp * fx.Index(4)) * fx.Index(2)
             buffer_ops.buffer_store(_raw(zero_v2), dq_rsrc, rbase, offset_is_bytes=True)
 
     @flyc.jit
@@ -730,15 +715,11 @@ def build_bwd_dq_pv2x(topk_len, scale, num_heads=None, qk_prefetch=6, pv_prefetc
         Hn = fx.Index(H)
         head_wave_base = hg * fx.Index(BLOCK_H) + wave * fx.Index(HPW)
         head_A = head_wave_base + lo
-        q_rsrc = buffer_ops.create_buffer_resource(
-            Q, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(DQK * 2))
-        )
+        q_rsrc = _row_rsrc(Q, token, Hn * fx.Index(DQK))
         kv_rsrc = buffer_ops.create_buffer_resource(
             KV, max_size=False, num_records_bytes=_raw(fx.Index(NKV) * fx.Index(DQK * 2))
         )
-        do_rsrc = buffer_ops.create_buffer_resource(
-            DO, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(D * 2))
-        )
+        do_rsrc = _row_rsrc(DO, token, Hn * fx.Index(D))
         tk_rsrc = buffer_ops.create_buffer_resource(
             TOPK, max_size=False, num_records_bytes=_raw(fx.Index(T) * fx.Index(topk_len * 4))
         )
@@ -748,22 +729,16 @@ def build_bwd_dq_pv2x(topk_len, scale, num_heads=None, qk_prefetch=6, pv_prefetc
         delta_rsrc = buffer_ops.create_buffer_resource(
             DELTA, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(4))
         )
-        dq_rsrc = buffer_ops.create_buffer_resource(
-            DQ, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(DQK * 2))
-        )
-        ds_rsrc = buffer_ops.create_buffer_resource(
-            DS, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(topk_len * 2))
-        )
-        pp_rsrc = buffer_ops.create_buffer_resource(
-            PP, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(topk_len * 2))
-        )
+        dq_rsrc = _row_rsrc(DQ, token, Hn * fx.Index(DQK))
+        ds_rsrc = _row_rsrc(DS, token, Hn * fx.Index(topk_len))
+        pp_rsrc = _row_rsrc(PP, token, Hn * fx.Index(topk_len))
         c_log2e = fx.Float32(_LOG2E)
         c_sl = fx.Float32(scale * _LOG2E)
         c_scale = fx.Float32(scale)
         c_neg_inf = fx.Float32(float("-inf"))
         c_zero = fx.Float32(0.0)
-        q_row = token * Hn * fx.Index(DQK) + head_A * fx.Index(DQK)
-        do_row = token * Hn * fx.Index(D) + head_A * fx.Index(D)
+        q_row = head_A * fx.Index(DQK)
+        do_row = head_A * fx.Index(D)
         q_packs = [
             buffer_ops.buffer_load(
                 q_rsrc, q_row + fx.Index(ks * 32) + grp * fx.Index(8), vec_width=8, dtype=elem
@@ -852,7 +827,7 @@ def build_bwd_dq_pv2x(topk_len, scale, num_heads=None, qk_prefetch=6, pv_prefetc
                 pvals[i] = p
                 dsvals[i] = p * (acc_dp[i] - delta_h) * c_scale
             ts = t * fx.Index(TILE_K)
-            sp = ((token * Hn + head_A) * fx.Index(topk_len) + ts + grp * fx.Index(4)) * fx.Index(2)
+            sp = (head_A * fx.Index(topk_len) + ts + grp * fx.Index(4)) * fx.Index(2)
             ds2 = Vec.from_elements(
                 [
                     fx.Int32(_raw(rocdl.cvt_pk_bf16_f32(_raw(dsvals[0]), _raw(dsvals[1])))),
@@ -970,9 +945,7 @@ def build_bwd_dq_pv2x(topk_len, scale, num_heads=None, qk_prefetch=6, pv_prefetc
         head_i = head_wave_base + lo
         for dt in range_constexpr(DT):
             ov = Vec(dq_acc[dt])
-            base = (
-                token * Hn * fx.Index(DQK) + head_i * fx.Index(DQK) + fx.Index(dt * 16) + grp * fx.Index(4)
-            ) * fx.Index(2)
+            base = (head_i * fx.Index(DQK) + fx.Index(dt * 16) + grp * fx.Index(4)) * fx.Index(2)
             pk0 = fx.Int32(_raw(rocdl.cvt_pk_bf16_f32(_raw(Vec(ov)[0]), _raw(Vec(ov)[1]))))
             pk1 = fx.Int32(_raw(rocdl.cvt_pk_bf16_f32(_raw(Vec(ov)[2]), _raw(Vec(ov)[3]))))
             buffer_ops.buffer_store(
@@ -980,12 +953,7 @@ def build_bwd_dq_pv2x(topk_len, scale, num_heads=None, qk_prefetch=6, pv_prefetc
             )
         zero_v2 = Vec.from_elements([fx.Int32(0), fx.Int32(0)], fx.Int32)
         for rt in range_constexpr(4):
-            rbase = (
-                token * Hn * fx.Index(DQK)
-                + head_i * fx.Index(DQK)
-                + fx.Index(D + rt * 16)
-                + grp * fx.Index(4)
-            ) * fx.Index(2)
+            rbase = (head_i * fx.Index(DQK) + fx.Index(D + rt * 16) + grp * fx.Index(4)) * fx.Index(2)
             buffer_ops.buffer_store(_raw(zero_v2), dq_rsrc, rbase, offset_is_bytes=True)
 
     @flyc.jit
@@ -1055,7 +1023,7 @@ def build_interm_regtr(topk_len, num_heads, BD=512):
     allocator.ptr = allocator._align(p_off + DBUF * DS_LDS * 2, 16)
 
     @flyc.kernel(name="sparse_mla_bwd_interm_regtr", known_block_size=[THREADS, 1, 1])
-    def k_fn(Q: fx.Tensor, DO: fx.Tensor, DS: fx.Tensor, PP: fx.Tensor, INTERM: fx.Tensor, T: fx.Int32):
+    def k_fn(Q: fx.Tensor, DO: fx.Tensor, DS: fx.Tensor, PP: fx.Tensor, INTERM: fx.Tensor):
         v4 = Vec.make_type(4, elem)
         v4f = Vec.make_type(4, fx.Float32)
         i16 = fx.Int16
@@ -1073,25 +1041,12 @@ def build_interm_regtr(topk_len, num_heads, BD=512):
         token = fx.Index(gpu.block_idx.x)
         dblk = fx.Index(gpu.block_idx.y)
         Hn = fx.Index(num_heads)
-        q_rsrc = buffer_ops.create_buffer_resource(
-            Q, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(DQK * 2))
-        )
-        do_rsrc = buffer_ops.create_buffer_resource(
-            DO, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(D_V * 2))
-        )
-        ds_rsrc = buffer_ops.create_buffer_resource(
-            DS, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(R_CHUNK * 2))
-        )
-        pp_rsrc = buffer_ops.create_buffer_resource(
-            PP, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(R_CHUNK * 2))
-        )
-        interm_rsrc = make_bf16_rebased_rsrc(
-            INTERM, token * fx.Index(R_CHUNK) * fx.Index(D_V), fx.Index(R_CHUNK) * fx.Index(D_V * 2)
-        )
+        q_rsrc = _row_rsrc(Q, token, Hn * fx.Index(DQK))
+        do_rsrc = _row_rsrc(DO, token, Hn * fx.Index(D_V))
+        ds_rsrc = _row_rsrc(DS, token, Hn * fx.Index(R_CHUNK))
+        pp_rsrc = _row_rsrc(PP, token, Hn * fx.Index(R_CHUNK))
+        interm_rsrc = _row_rsrc(INTERM, token, fx.Index(R_CHUNK * D_V))
 
-        q_tok = token * Hn * fx.Index(DQK)
-        do_tok = token * Hn * fx.Index(D_V)
-        ds_tok = token * Hn * fx.Index(R_CHUNK)
         wbase_d = dblk * fx.Index(BD) + wave * fx.Index(DTW * 16)  # this wave's d-block start
 
         # register-transpose compact -> A[m=d,k=h] (_tr4 = one 16-h-block -> 4 i16). VPERM:
@@ -1132,10 +1087,10 @@ def build_interm_regtr(topk_len, num_heads, BD=512):
                 Vec.from_elements(_tr4(cv0) + _tr4(cv1), i16).bitcast(elem)
             )  # v8 bf16 (K=32 A operand)
 
-        def load_tile(rsrc, tok, dstride, u, ks):
+        def load_tile(rsrc, dstride, u, ks):
             h = fx.Index(ks * 16) + lane // fx.Index(4)
             d = wbase_d + fx.Index(u * 16) + (lane % fx.Index(4)) * fx.Index(4)
-            return buffer_ops.buffer_load(rsrc, tok + h * dstride + d, vec_width=4, dtype=elem)
+            return buffer_ops.buffer_load(rsrc, h * dstride + d, vec_width=4, dtype=elem)
 
         def tr_ks(off, coltile, ks):
             row = (
@@ -1203,10 +1158,10 @@ def build_interm_regtr(topk_len, num_heads, BD=512):
                 h = flat // fx.Index(GSZ)
                 r = flat % fx.Index(GSZ)
                 dsv = buffer_ops.buffer_load(
-                    ds_rsrc, ds_tok + h * fx.Index(R_CHUNK) + fx.Index(g * GSZ) + r, vec_width=8, dtype=elem
+                    ds_rsrc, h * fx.Index(R_CHUNK) + fx.Index(g * GSZ) + r, vec_width=8, dtype=elem
                 )
                 ppv = buffer_ops.buffer_load(
-                    pp_rsrc, ds_tok + h * fx.Index(R_CHUNK) + fx.Index(g * GSZ) + r, vec_width=8, dtype=elem
+                    pp_rsrc, h * fx.Index(R_CHUNK) + fx.Index(g * GSZ) + r, vec_width=8, dtype=elem
                 )
                 regs.append((dsv, ppv, h, r))
             return regs
@@ -1214,11 +1169,11 @@ def build_interm_regtr(topk_len, num_heads, BD=512):
         # Issue all HBM loads up front (Q/dO compact for the transpose + dS/P group 0) so the
         # bpermute transpose burst (no MFMA to hide it) overlaps the HBM latency.
         q_cmp = [
-            [load_tile(q_rsrc, q_tok, fx.Index(DQK), u, ks) for ks in range_constexpr(KS16)]
+            [load_tile(q_rsrc, fx.Index(DQK), u, ks) for ks in range_constexpr(KS16)]
             for u in range_constexpr(DTW)
         ]
         do_cmp = [
-            [load_tile(do_rsrc, do_tok, fx.Index(D_V), u, ks) for ks in range_constexpr(KS16)]
+            [load_tile(do_rsrc, fx.Index(D_V), u, ks) for ks in range_constexpr(KS16)]
             for u in range_constexpr(DTW)
         ]
         loads = [None] * RGROUPS
@@ -1356,7 +1311,7 @@ def build_interm_regtr(topk_len, num_heads, BD=512):
         allocator.finalized = False
         with ir.InsertionPoint(CompilationContext.get_current().gpu_module_body):
             allocator.finalize()
-        k_fn(Q, DO, DS, PP, INTERM, T).launch(
+        k_fn(Q, DO, DS, PP, INTERM).launch(
             grid=(fx.Index(T), fx.Index(DBLK), 1), block=(THREADS, 1, 1), stream=stream
         )
 
@@ -1395,7 +1350,7 @@ def build_interm_blocked(topk_len, num_heads, BD, qpad=16, spad=8):
     allocator.ptr = allocator._align(p_off + DS_LDS * 2, 16)
 
     @flyc.kernel(name="sparse_mla_bwd_interm_blocked", known_block_size=[THREADS, 1, 1])
-    def k_fn(Q: fx.Tensor, DO: fx.Tensor, DS: fx.Tensor, PP: fx.Tensor, INTERM: fx.Tensor, T: fx.Int32):
+    def k_fn(Q: fx.Tensor, DO: fx.Tensor, DS: fx.Tensor, PP: fx.Tensor, INTERM: fx.Tensor):
         v4 = Vec.make_type(4, elem)
         v4f = Vec.make_type(4, fx.Float32)
         lds_q = SmemPtr(allocator.get_base(), q_off, elem.ir_type, shape=(Q_LDS,)).get()
@@ -1415,28 +1370,15 @@ def build_interm_blocked(topk_len, num_heads, BD, qpad=16, spad=8):
         dblk = fx.Index(gpu.block_idx.y)
         Hn = fx.Index(num_heads)
 
-        q_rsrc = buffer_ops.create_buffer_resource(
-            Q, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(DQK * 2))
-        )
-        do_rsrc = buffer_ops.create_buffer_resource(
-            DO, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(D_V * 2))
-        )
-        ds_rsrc = buffer_ops.create_buffer_resource(
-            DS, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(R_CHUNK * 2))
-        )
-        pp_rsrc = buffer_ops.create_buffer_resource(
-            PP, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(R_CHUNK * 2))
-        )
-        # interm can exceed 4GB (pro cr4 = 4.8GB) -> flat entry offset overflows the 32-bit
-        # buffer voffset. Rebase the SRD to THIS token's slab (i64 base) so the in-slab
-        # offset (rank*D_V+d < R_CHUNK*D_V) stays int32-safe.
-        interm_rsrc = make_bf16_rebased_rsrc(
-            INTERM, token * fx.Index(R_CHUNK) * fx.Index(D_V), fx.Index(R_CHUNK) * fx.Index(D_V * 2)
-        )
+        # Q, dO, dS, P and interm can each exceed 4GB (pro cr4 interm = 4.8GB) -> a flat offset
+        # overflows the 32-bit buffer voffset. Each SRD is rebased to THIS token's slab (i64
+        # base) so the in-slab offsets stay int32-safe.
+        q_rsrc = _row_rsrc(Q, token, Hn * fx.Index(DQK))
+        do_rsrc = _row_rsrc(DO, token, Hn * fx.Index(D_V))
+        ds_rsrc = _row_rsrc(DS, token, Hn * fx.Index(R_CHUNK))
+        pp_rsrc = _row_rsrc(PP, token, Hn * fx.Index(R_CHUNK))
+        interm_rsrc = _row_rsrc(INTERM, token, fx.Index(R_CHUNK * D_V))
 
-        q_tok = token * Hn * fx.Index(DQK)
-        do_tok = token * Hn * fx.Index(D_V)
-        ds_tok = token * Hn * fx.Index(R_CHUNK)
         d0 = dblk * fx.Index(BD)
 
         # Software-pipeline the dS/P staging: the per-group flow (load -> LDS store -> barrier ->
@@ -1450,10 +1392,10 @@ def build_interm_blocked(topk_len, num_heads, BD, qpad=16, spad=8):
                 h = flat // fx.Index(64)
                 r = flat % fx.Index(64)
                 dsv = buffer_ops.buffer_load(
-                    ds_rsrc, ds_tok + h * fx.Index(R_CHUNK) + fx.Index(g * 64) + r, vec_width=8, dtype=elem
+                    ds_rsrc, h * fx.Index(R_CHUNK) + fx.Index(g * 64) + r, vec_width=8, dtype=elem
                 )
                 ppv = buffer_ops.buffer_load(
-                    pp_rsrc, ds_tok + h * fx.Index(R_CHUNK) + fx.Index(g * 64) + r, vec_width=8, dtype=elem
+                    pp_rsrc, h * fx.Index(R_CHUNK) + fx.Index(g * 64) + r, vec_width=8, dtype=elem
                 )
                 regs.append((dsv, ppv, h, r))
             return regs
@@ -1470,10 +1412,8 @@ def build_interm_blocked(topk_len, num_heads, BD, qpad=16, spad=8):
             flat = v * fx.Index(8)
             h = flat // fx.Index(BD)
             d = flat % fx.Index(BD)
-            qv = buffer_ops.buffer_load(q_rsrc, q_tok + h * fx.Index(DQK) + d0 + d, vec_width=8, dtype=elem)
-            dov = buffer_ops.buffer_load(
-                do_rsrc, do_tok + h * fx.Index(D_V) + d0 + d, vec_width=8, dtype=elem
-            )
+            qv = buffer_ops.buffer_load(q_rsrc, h * fx.Index(DQK) + d0 + d, vec_width=8, dtype=elem)
+            dov = buffer_ops.buffer_load(do_rsrc, h * fx.Index(D_V) + d0 + d, vec_width=8, dtype=elem)
             Vec(qv).store(lds_q, [h * fx.Index(QROW) + d])
             Vec(dov).store(lds_do, [h * fx.Index(QROW) + d])
         gpu.barrier()
@@ -1565,7 +1505,7 @@ def build_interm_blocked(topk_len, num_heads, BD, qpad=16, spad=8):
         allocator.finalized = False
         with ir.InsertionPoint(CompilationContext.get_current().gpu_module_body):
             allocator.finalize()
-        k_fn(Q, DO, DS, PP, INTERM, T).launch(
+        k_fn(Q, DO, DS, PP, INTERM).launch(
             grid=(fx.Index(T), fx.Index(DBLK), 1), block=(THREADS, 1, 1), stream=stream
         )
 
@@ -1760,16 +1700,12 @@ def build_gather_banded(num_waves=8, row_chunk=None):
         dkv_rsrc = buffer_ops.create_buffer_resource(
             dKV, max_size=False, num_records_bytes=_raw(fx.Index(NKV) * fx.Index(DQK * 2))
         )  # bf16 dKV
-        # cr0 interm is 512MB < 4GB, so the flat element offset is int32-safe -> a single plain
-        # buffer resource works; no per-entry SRD rebase (that i64 rebase is only for pro cr4's
-        # >4GB interm, which never uses this banded path).
-        interm_rsrc = buffer_ops.create_buffer_resource(
-            Interm, max_size=False, num_records_bytes=_raw(fx.Index(T) * fx.Index(RC) * fx.Index(D_V * 2))
-        )
-
         # count = min(W, T - kv): only the last W-1 kv have a short (edge) window.
         rem = fx.Index(T) - kv
         count = fx.Index(arith.select(rem < fx.Index(W), _raw(rem), _raw(fx.Index(W))))
+        # interm reaches 4 GiB at T * RC = 2**22. The SRD starts at this kv's own interm row, so
+        # the offsets span only the W-token window.
+        interm_rsrc = make_bf16_rebased_rsrc(Interm, kv * fx.Index(RC * D_V), rem * fx.Index(RC * D_V * 2))
 
         col_lo = lane * fx.Index(EPL)
         acc_lo = Vec.filled(4, 0.0, fx.Float32)
@@ -1779,7 +1715,7 @@ def build_gather_banded(num_waves=8, row_chunk=None):
         for local, iter_args in range(wave, count, fx.Index(num_waves), init=[acc_lo, acc_hi]):
             a_lo = Vec(iter_args[0])
             a_hi = Vec(iter_args[1])
-            entry = (kv + local) * fx.Index(RC) + fx.Index(W - 1) - local
+            entry = local * fx.Index(RC) + fx.Index(W - 1) - local
             erow = entry * fx.Index(D_V)
             iv8 = Vec(buffer_ops.buffer_load(interm_rsrc, erow + col_lo, vec_width=8, dtype=elem))
             iv_lo = Vec.from_elements([iv8[i] for i in range_constexpr(4)], elem)  # 1x dwordx4 vs 2x dwordx2
@@ -1833,7 +1769,6 @@ def build_gather_pool(num_waves=16, num_splits=32):
         Interm: fx.Tensor,
         Partial: fx.Tensor,
         NKV: fx.Int32,
-        N_TR: fx.Int32,
         T: fx.Int32,
         NPOOL: fx.Int32,
         CR_POOL: fx.Int32,
@@ -1849,9 +1784,6 @@ def build_gather_pool(num_waves=16, num_splits=32):
         lane = tid % fx.Index(LANES)
         gw = s * fx.Index(num_waves) + wave
 
-        interm_rsrc = buffer_ops.create_buffer_resource(
-            Interm, max_size=False, num_records_bytes=_raw(fx.Index(N_TR) * fx.Index(D_V * 2))
-        )
         part_rsrc = buffer_ops.create_buffer_resource(
             Partial,
             max_size=False,
@@ -1863,6 +1795,10 @@ def build_gather_pool(num_waves=16, num_splits=32):
         start_i = (pidx + fx.Index(1)) * fx.Index(CR_POOL) - fx.Index(1)
         count = fx.Index(T) - start_i
         rank = fx.Index(R_OFF) + pidx
+        # The SRD starts at the first token that sees this block. The offsets then span the tokens
+        # after it; the caller sends a span of 4 GiB or more to the CSR gather.
+        row_elems = fx.Index(R_CHUNK) * fx.Index(D_V)
+        interm_rsrc = make_bf16_rebased_rsrc(Interm, start_i * row_elems, count * row_elems * fx.Index(2))
 
         col_lo = lane * fx.Index(EPL)
         acc_lo = Vec.filled(4, 0.0, fx.Float32)
@@ -1872,8 +1808,7 @@ def build_gather_pool(num_waves=16, num_splits=32):
         for j, iter_args in range(gw, count, fx.Index(GW), init=[acc_lo, acc_hi]):
             a_lo = Vec(iter_args[0])
             a_hi = Vec(iter_args[1])
-            tok = start_i + j
-            erow = (tok * fx.Index(R_CHUNK) + rank) * fx.Index(D_V)
+            erow = (j * fx.Index(R_CHUNK) + rank) * fx.Index(D_V)
             iv8 = Vec(buffer_ops.buffer_load(interm_rsrc, erow + col_lo, vec_width=8, dtype=elem))
             iv_lo = Vec.from_elements([iv8[i] for i in range_constexpr(4)], elem)  # 1x dwordx4 vs 2x dwordx2
             iv_hi = Vec.from_elements([iv8[4 + i] for i in range_constexpr(4)], elem)
@@ -1900,11 +1835,11 @@ def build_gather_pool(num_waves=16, num_splits=32):
             )
 
     @flyc.jit
-    def launch(Interm, Partial, NKV, N_TR, T, NPOOL, CR_POOL, R_CHUNK, R_OFF, stream):
+    def launch(Interm, Partial, NKV, T, NPOOL, CR_POOL, R_CHUNK, R_OFF, stream):
         allocator.finalized = False
         with ir.InsertionPoint(CompilationContext.get_current().gpu_module_body):
             allocator.finalize()
-        k_fn(Interm, Partial, NKV, N_TR, T, NPOOL, CR_POOL, R_CHUNK, R_OFF).launch(
+        k_fn(Interm, Partial, NKV, T, NPOOL, CR_POOL, R_CHUNK, R_OFF).launch(
             grid=(fx.Index(NPOOL), num_splits, 1), block=(THREADS, 1, 1), stream=stream
         )
 
@@ -2008,21 +1943,11 @@ def build_bwd_fused(topk_len, scale, num_heads=64):
         delta_rsrc = buffer_ops.create_buffer_resource(
             DELTA, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(4))
         )
-        dq_rsrc = buffer_ops.create_buffer_resource(
-            DQ, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(DQK * 2))
-        )
-        interm_rsrc = buffer_ops.create_buffer_resource(
-            INTERM, max_size=False, num_records_bytes=_raw(fx.Index(T) * fx.Index(topk_len) * fx.Index(D * 2))
-        )
-        q_rsrc = buffer_ops.create_buffer_resource(
-            Q, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(DQK * 2))
-        )
-        do_rsrc = buffer_ops.create_buffer_resource(
-            DO, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(D * 2))
-        )
-        o_rsrc = buffer_ops.create_buffer_resource(
-            O, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(D * 2))
-        )
+        dq_rsrc = _row_rsrc(DQ, token, Hn * fx.Index(DQK))
+        interm_rsrc = _row_rsrc(INTERM, token, fx.Index(topk_len * D))
+        q_rsrc = _row_rsrc(Q, token, Hn * fx.Index(DQK))
+        do_rsrc = _row_rsrc(DO, token, Hn * fx.Index(D))
+        o_rsrc = _row_rsrc(O, token, Hn * fx.Index(D))
 
         c_log2e = fx.Float32(_LOG2E)
         c_sl = fx.Float32(scale * _LOG2E)
@@ -2031,8 +1956,8 @@ def build_bwd_fused(topk_len, scale, num_heads=64):
         c_zero = fx.Float32(0.0)
 
         # ---- Q/dO register-resident (B operands for QK; also source for interm d-block stage) ----
-        q_row = token * Hn * fx.Index(DQK) + head_A * fx.Index(DQK)
-        do_row = token * Hn * fx.Index(D) + head_A * fx.Index(D)
+        q_row = head_A * fx.Index(DQK)
+        do_row = head_A * fx.Index(D)
         q_packs = [
             buffer_ops.buffer_load(
                 q_rsrc, q_row + fx.Index(ks * 32) + grp * fx.Index(8), vec_width=8, dtype=elem
@@ -2054,7 +1979,7 @@ def build_bwd_fused(topk_len, scale, num_heads=64):
         # FOLD delta = rowsum(O*dO) into fused (was a separate BW-bound kernel fully on the wall).
         # dO already resident in do_packs; stream O (1 vec8 held at a time), fp32-accumulate the
         # bf16 product, then sum the 4 d-groups (lanes lo, lo+16, lo+32, lo+48) via ds_bpermute.
-        o_row = token * Hn * fx.Index(D) + head_A * fx.Index(D)
+        o_row = head_A * fx.Index(D)
         _dpart = fx.Float32(0.0)
         for ks in range_constexpr(KS):
             _ov = buffer_ops.buffer_load(
@@ -2328,9 +2253,7 @@ def build_bwd_fused(topk_len, scale, num_heads=64):
                         iov = Vec(iacc)
                         kv_g = t * fx.Index(TILE_K) + lo
                         d_g = dt * fx.Index(16) + grp * fx.Index(4)
-                        ibase = (
-                            token * fx.Index(topk_len) * fx.Index(D) + kv_g * fx.Index(D) + d_g
-                        ) * fx.Index(2)
+                        ibase = (kv_g * fx.Index(D) + d_g) * fx.Index(2)
                         bf4 = Vec.from_elements(
                             [fx.BFloat16(_raw(Vec(iov)[i])) for i in range_constexpr(4)], elem
                         )
@@ -2344,9 +2267,7 @@ def build_bwd_fused(topk_len, scale, num_heads=64):
         dq_acc = [loop_results[dt] for dt in range_constexpr(DT)]
         for dt in range_constexpr(DT):
             ov = Vec(dq_acc[dt])
-            base = (
-                token * Hn * fx.Index(DQK) + head_A * fx.Index(DQK) + fx.Index(dt * 16) + grp * fx.Index(4)
-            ) * fx.Index(2)
+            base = (head_A * fx.Index(DQK) + fx.Index(dt * 16) + grp * fx.Index(4)) * fx.Index(2)
             pk0 = fx.Int32(_raw(rocdl.cvt_pk_bf16_f32(_raw(Vec(ov)[0]), _raw(Vec(ov)[1]))))
             pk1 = fx.Int32(_raw(rocdl.cvt_pk_bf16_f32(_raw(Vec(ov)[2]), _raw(Vec(ov)[3]))))
             buffer_ops.buffer_store(
@@ -2355,12 +2276,7 @@ def build_bwd_fused(topk_len, scale, num_heads=64):
         # Zero the 64 rope cols (512..575) in-kernel (rope grad is dead).
         zero_v2 = Vec.from_elements([fx.Int32(0), fx.Int32(0)], fx.Int32)
         for rt in range_constexpr(4):
-            rbase = (
-                token * Hn * fx.Index(DQK)
-                + head_A * fx.Index(DQK)
-                + fx.Index(D + rt * 16)
-                + grp * fx.Index(4)
-            ) * fx.Index(2)
+            rbase = (head_A * fx.Index(DQK) + fx.Index(D + rt * 16) + grp * fx.Index(4)) * fx.Index(2)
             buffer_ops.buffer_store(_raw(zero_v2), dq_rsrc, rbase, offset_is_bytes=True)
 
     @flyc.jit
@@ -2674,12 +2590,15 @@ def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
     # deterministic causal pool. A bare `topk<=256` also catches cr=4 (random pool) at small seq
     # (S<=512 -> topk<=256) -> wrong dkv/dpool. Guard with the deterministic-pool condition the
     # forward uses so cr=4 (pool_cr=4) falls through to the CSR gather. Production S=4096 already CSR.
+    # The pool gather also strides over every token after the first that sees a block, from one
+    # SRD base: that span has to stay below 4 GiB, else the CSR gather takes the shape.
     _npool_bwd = num_kv - total_tokens
     is_cr128 = (
         _npool_bwd > 0
         and topk <= 256
         and total_tokens % _npool_bwd == 0
         and (total_tokens // _npool_bwd) >= 64
+        and (total_tokens - total_tokens // _npool_bwd + 1) * topk * D * 2 < 2**32
     )
     if is_cr0:
         _gargs = (interm.reshape(-1, D), dkv, int(num_kv), int(total_tokens), stream)
@@ -2705,7 +2624,6 @@ def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
             interm.reshape(-1, D),
             partial,
             int(num_kv),
-            int(total_tokens * R_CHUNK),
             int(total_tokens),
             int(npool),
             int(cr_pool),
