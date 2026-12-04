@@ -259,12 +259,25 @@ def test_layout_check_keeps_the_tag_in_the_name_of_an_impl(tmp_path, monkeypatch
     assert _layout_errors(tmp_path, monkeypatch, [impl], impls=impls) == []
 
 
+def test_layout_check_wants_a_tagged_directory_to_be_the_architecture_itself(tmp_path, monkeypatch):
+    # outside primus_turbo/flydsl/ a file name carries the tag, and so does a directory named gfx1250
+    sources = "SOURCES = ('csrc/kernels/x',)\n"
+    files = ["csrc/kernels/x/x_gfx1250.cu", "csrc/kernels/x/gfx1250/y/y.hip"]
+    assert _layout_errors(tmp_path, monkeypatch, files, extra=sources) == []
+    # a directory that glues the tag to other text is reported, listed or not, unless the legacy list has it
+    files = ["csrc/kernels/x/gfx1250_y/y.hip"]
+    errors = _layout_errors(tmp_path, monkeypatch, files, extra=sources)
+    assert len(errors) == 1 and errors[0].startswith(f"{files[0]}: a directory for the gfx1250 code"), errors
+    legacy = "LEGACY_TAGGED = ('csrc/kernels/x/gfx1250_y/',)\n"
+    assert _layout_errors(tmp_path, monkeypatch, files, extra=sources + legacy) == []
+
+
 @pytest.mark.parametrize(
     "entry",
     [
         f"{_X}/x_kernel_gfx1250.py",  # the code moved into the directory
         f"{_X}/gfx1250/x_kernel.py",  # a name that follows the rule
-        "primus_turbo/pytorch/kernels/x/x_flydsl_gfx1250_impl.py",  # the rule is about primus_turbo/flydsl/
+        "primus_turbo/pytorch/kernels/x/x_flydsl_gfx1250_impl.py",  # an impl keeps the tag in its file name
     ],
 )
 def test_layout_check_reports_a_legacy_entry_that_exempts_nothing(tmp_path, monkeypatch, entry):

@@ -59,9 +59,10 @@ SOURCES = (
     "csrc/kernels/moe/zero_ep",
 )
 
-# Names under primus_turbo/flydsl/ that still carry the tag instead of sitting in a gfx1250/ directory
-# (a directory ends with "/"). Other code imports them by these names; an entry goes when its code
-# moves, and nothing is added here: new gfx1250 kernels go in <op>/gfx1250/.
+# Names that still carry the tag where the layout wants a gfx1250/ directory: a file or directory name
+# under primus_turbo/flydsl/, a directory name anywhere (a directory ends with "/"). Other code imports
+# these two by their names; an entry goes when its code moves, and nothing is added here: new gfx1250
+# kernels go in <op>/gfx1250/.
 LEGACY_TAGGED = (
     "primus_turbo/flydsl/attention/gfx1250_sparse_mla/",
     "primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py",

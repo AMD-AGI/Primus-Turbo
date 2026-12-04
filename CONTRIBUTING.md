@@ -117,12 +117,13 @@ paths.
   place that says where an architecture's code is, and what
   `primus_turbo.capabilities` answers from. `tools/check_arch_layout.py` (pre-commit)
   fails when a tagged path under `primus_turbo/` or `csrc/` is not listed, when something
-  listed does not exist, when the tag is not a whole name segment, or when a name under
-  `primus_turbo/flydsl/` carries the tag instead of sitting in an `<arch>/` directory. The
-  check sees tagged paths only: tag what is specific to an architecture, or list it by
-  hand (as the FlyDSL DeepEP is). An architecture gets a manifest when someone needs one;
-  gfx1250 has one. gfx950 and gfx942 have none, so their kernels, tagged or not, are not
-  checked.
+  listed does not exist, when the tag is not a whole name segment, when a directory name
+  carries the tag next to other text (`gfx1250_mla/` instead of `gfx1250/mla/`), or when a
+  file name under `primus_turbo/flydsl/` carries it instead of sitting in an `<arch>/`
+  directory. The check sees tagged paths only: tag what is specific to an architecture, or
+  list it by hand (as the FlyDSL DeepEP is). An architecture gets a manifest when someone
+  needs one; gfx1250 has one. gfx950 and gfx942 have none, so their kernels, tagged or
+  not, are not checked.
 * **Older names.** Kernels from before the directory rule still carry the tag in a file or
   directory name (`grouped_gemm_bf16_kernel_gfx1250.py`, `attention/gfx950_mla/`). Those of
   an architecture with a manifest are its `LEGACY_TAGGED` list, which only gets shorter:

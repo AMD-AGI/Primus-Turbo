@@ -14,7 +14,8 @@ and new code should use it rather than splitting the name again.
 operation. A FlyDSL kernel sits in a directory named after the architecture inside the
 operation's directory (``flydsl/gemm/gfx1250/``, ``flydsl/attention/gfx1250/mla/``); the
 implementation-layer modules and the C++ sources carry the architecture as a tag in the file name
-(``attention_flydsl_gfx1250_mla_impl.py``, ``*_gfx950.cu``). What says "this is the gfx1250 code,
+(``attention_flydsl_gfx1250_mla_impl.py``, ``*_gfx950.cu``), or sit in such a directory as well
+(``csrc/kernels/attention/hipkittens/gfx1250/mla/``). What says "this is the gfx1250 code,
 and this is what it provides" is the architecture's manifest, ``primus_turbo/arch/<arch>.py``: one
 data-only module that lists the kernel packages, the implementation-layer modules and the
 features built on them. It is
@@ -23,9 +24,10 @@ features built on them. It is
     know a path),
   * what ``tools/check_arch_layout.py`` (a pre-commit hook) holds the tree to: every path
     tagged with an architecture that has a manifest must be listed in it, everything listed must
-    exist, and under ``primus_turbo/flydsl/`` the tag must be a directory of its own (the names
-    from before that rule are the manifest's ``LEGACY_TAGGED``). Code that is specific to an
-    architecture but carries no tag is invisible to the check, so tag it or list it,
+    exist, a directory that carries the tag must be named after the architecture alone, and under
+    ``primus_turbo/flydsl/`` no file name carries it (the names from before these rules are the
+    manifest's ``LEGACY_TAGGED``). Code that is specific to an architecture but carries no tag is
+    invisible to the check, so tag it or list it,
   * the one file to read, or to route reviews by, for an architecture.
 
 An architecture gets a manifest when someone needs one; gfx1250 (MI455X) has one today.

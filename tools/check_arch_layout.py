@@ -19,10 +19,11 @@ For every architecture that has a manifest:
     separated by ``_`` or ``.`` (``gemm/gfx1250/``, ``attention_flydsl_gfx1250_mha_impl.py``).
     The ``__init__.py`` of a directory named after the architecture goes with what the manifest
     lists under that directory;
-  * under ``primus_turbo/flydsl/`` the tag is a directory of its own (``<op>/<arch>/...``): no file
-    or directory name there carries it next to other text. The names that still do are the
-    manifest's ``LEGACY_TAGGED``, a list that only gets shorter: an entry that exempts nothing is
-    reported as well;
+  * the architecture is a directory of its own: no directory name carries the tag next to other
+    text (``hipkittens/gfx1250/mla/``, not ``hipkittens/gfx1250_mla/``), and under
+    ``primus_turbo/flydsl/`` no file name carries it either (``<op>/<arch>/...``). The names that
+    still do are the manifest's ``LEGACY_TAGGED``, a list that only gets shorter: an entry that
+    exempts nothing is reported as well;
   * the tag is spelled one way: no path under those two trees has the gfx ID glued to other text
     or uses the product name (``mi455x``, ``mi455``) as a name segment instead.
 
@@ -48,7 +49,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG = "primus_turbo"
 CHECKED_TREES = ("primus_turbo/", "csrc/")
-FLYDSL_TREE = "primus_turbo/flydsl/"  # here an architecture is a directory, <op>/<arch>/
+FLYDSL_TREE = "primus_turbo/flydsl/"  # here no file name carries the tag either: <op>/<arch>/...
 BUILD_PRODUCTS = ("primus_turbo/lib/",)
 # Not source when the tree is walked instead of read from git: caches at any depth, build output
 # and vendored code at the top only (primus_turbo/pytorch/dist/ is a source directory).
@@ -195,11 +196,14 @@ def arch_dir_init(path: str, arch: str, prefixes: list[str]) -> bool:
 
 
 def tagged_name(path: str, arch: str) -> str | None:
-    """The first name of a path under FLYDSL_TREE that carries the tag without being exactly ``<arch>``
-    (``gfx1250_mla/``, ``x_kernel_gfx1250.py``), None when there is none."""
+    """The first name of a path that carries the tag without being exactly ``<arch>`` where it must
+    not: a directory name (``gfx1250_mla/``), and under FLYDSL_TREE a file name as well
+    (``x_kernel_gfx1250.py``). None when there is none. Elsewhere a file name is where the tag
+    goes (``x_flydsl_gfx1250_impl.py``, ``x_gfx1250.cu``)."""
+    names = path.split("/")
     if not path.startswith(FLYDSL_TREE):
-        return None
-    return next((n for n in path.split("/") if n != arch and arch in re.split(r"[_.]", n)), None)
+        names = names[:-1]
+    return next((n for n in names if n != arch and arch in re.split(r"[_.]", n)), None)
 
 
 def check() -> tuple[list[str], dict]:
@@ -237,10 +241,15 @@ def check() -> tuple[list[str], dict]:
                 exempt = [e for e in legacy if (path.startswith(e) if e.endswith("/") else path == e)]
                 for entry in exempt:
                     legacy[entry] = True
-                if not exempt:
+                if not exempt and path.startswith(FLYDSL_TREE):
                     errors.append(
                         f"{path}: under {FLYDSL_TREE} the {arch} code goes in a directory named '{arch}' "
                         f"(<op>/{arch}/...), not under the tagged name '{odd}'"
+                    )
+                elif not exempt:
+                    errors.append(
+                        f"{path}: a directory for the {arch} code is named '{arch}' "
+                        f"(.../{arch}/<variant>/), not '{odd}'"
                     )
             if not tagged and arch in path.lower():
                 errors.append(
@@ -252,8 +261,7 @@ def check() -> tuple[list[str], dict]:
                     errors.append(f"{path}: use the gfx ID '{arch}' in paths, not the product name '{alias}'")
                     break
         errors += [
-            f"primus_turbo/arch/{arch}.py: LEGACY_TAGGED: {entry} exempts nothing under {FLYDSL_TREE}, "
-            "remove the entry"
+            f"primus_turbo/arch/{arch}.py: LEGACY_TAGGED: {entry} exempts nothing, remove the entry"
             for entry, used in legacy.items()
             if not used
         ]
