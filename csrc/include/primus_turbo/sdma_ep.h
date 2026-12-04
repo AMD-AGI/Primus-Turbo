@@ -6,8 +6,9 @@
 
 // MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250): the GPU writes one SDMA
 // COPY_LINEAR per (token, expert) row straight from the token buffer into the receiver's
-// expert-contiguous region, so the received tokens feed the grouped GEMM without a permute and
-// no CU moves payload bytes.
+// expert-contiguous region, so the received tokens feed the grouped GEMM without a permute. With
+// combine (16-byte rows) a token's row goes to each other rank once and the receiver copies it into
+// the token's other rows; those copies and a rank's rows to itself run on the CUs.
 //
 // Combine (optional) returns the expert outputs: each rank sums the prob-weighted outputs of its
 // local experts per (source token), and the copy engines move those partial rows to the source

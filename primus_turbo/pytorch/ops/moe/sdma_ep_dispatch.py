@@ -7,9 +7,11 @@
 """MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250).
 
 The GPU writes one SDMA copy per (token, expert) row from the token buffer straight into the receiving
-rank's expert-contiguous region, so what arrives is already the grouped-GEMM operand: no permute, no
-host sync for the row counts, and no CU moves payload bytes. A token routed to several experts of one
-rank is sent once per expert.
+rank's expert-contiguous region, so what arrives is already the grouped-GEMM operand: no permute and no
+host sync for the row counts. A token routed to several experts of one rank is sent once per expert;
+with ``combine=True`` (rows a multiple of 16 bytes) it goes to each other rank once and that rank's
+wait copies it into the token's other rows there. The copy engines move the rows between ranks; the
+rows a rank sends to itself (16-byte aligned) and those receiver-side copies run on the CUs.
 
 Every call is asynchronous on the current stream and the epochs pipeline::
 
