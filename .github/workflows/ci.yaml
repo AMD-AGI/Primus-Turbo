@@ -587,6 +587,16 @@ jobs:
           mkdir -p "${CACHE_DIR}"
           touch "${CACHE_DIR}"
           pip3 install -r requirements.txt -r turbo-requirements.txt
+          # ROCm torch wheels ship their gfx950 kernels, which the FlyDSL compile runs, in a separate package;
+          # when the image lacks it, install the one for the image's torch from AMD's index, not PyPI's
+          # same-named placeholder. The index has release builds only, so a nightly's aYYYYMMDD suffix goes.
+          if ! pip3 show -q amd-torch-device-gfx950 2> /dev/null; then
+            TORCH_VERSION=$(python3 -c 'import re, torch; print(re.sub(r"a[0-9]+$", "", torch.__version__))')
+            pip3 install --no-deps --index-url https://stable.repo.amd.com/rocm/pytorch/whl-next \
+              "amd-torch-device-gfx950==${TORCH_VERSION}"
+          fi
+          python3 -c 'import torch; torch.ones(4, device="cuda").sum().item()' ||
+            { echo "::error::torch cannot run a kernel on the gfx950 GPU; check amd-torch-device-gfx950"; exit 1; }
           # Test subprocesses started outside the repo root must import this tree.
           SITE_PACKAGES=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
           echo "${PWD}" > "${SITE_PACKAGES}/primus_turbo_src.pth"
