@@ -102,6 +102,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 | `adaln_modulate_bsh`, `adaln_modulate_bsh_alias`, `ln_gated_residual_bsh` | BF16 activations / FP32 modulation | — | ✅ | — | Wan DiT LayerNorm family on `[B, S, H]`, H ≤ 8192: adaLN modulation (optionally aliasing the input for the residual path) and gated residual + affine LayerNorm (bias optional), each with a single-pass backward; forwards are plain torch ops for Inductor |
 | `swiglu_with_probs`, `geglu_with_probs` | BF16 / FP16 | ✅ | ✅ | ✅ | GLU scaled by routing probability, optional row mask and clamp |
 | `linear_gelu` | BF16 | — | ✅ | — | Linear + bias + tanh GELU, optionally written after a prefix; bias gradient fused into the GELU backward. Unfused GELU off gfx950 and for untiled shapes |
+| `gelu_tanh_backward_bias` | BF16 | — | ✅ | — | tanh-GELU backward and the bias gradient of the preceding linear in one pass (`linear_gelu`'s backward kernel, for a separate linear) |
 | `ffn_down_gated_residual` | BF16 | — | ✅ | — | `resid + gate * (a @ W^T + b)` for a DiT block's FFN down-projection and gated residual; the backward needs no FFN-down output |
 | `fused_qkv_rope` | BF16 | ✅ | ✅ | — | RoPE on packed QKV |
 | `fused_qkv_rmsnorm_rope` | BF16 | ✅ | ✅ | ✅ | QK RMSNorm + RoPE on packed QKV; optional weights (weightless norm), optional RoPE (NoPE layers) and an optional gate block (`attention_output_gate`) on the Triton backend |
@@ -191,7 +192,8 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `dit_qk_norm_rope` | TRITON (forward; backward off gfx950 and outside the FlyDSL envelope), FLYDSL (backward, gfx950: BF16, D 128, interleaved RoPE) |
 | `qk_rmsnorm_rope_across_heads` | TRITON |
 | `linear_gelu` | FLYDSL GELU (gfx950, tiled shapes; unfused otherwise), TRITON GELU backward |
-| `ffn_down_gated_residual` | TRITON (+ hipBLASLt GEMMs) |
+| `gelu_tanh_backward_bias` | TRITON |
+| `ffn_down_gated_residual` | TRITON (elementwise and reduction kernels; the GEMMs are torch matmuls) |
 | `adaln_modulate`, `gated_residual_adaln` | FLYDSL (gfx950), eager PyTorch otherwise |
 | `adaln_modulate_bsh*`, `ln_gated_residual_bsh` | TRITON (backward) |
 | Quantization | TURBO (HIP), TRITON (blockwise), FLYDSL (MXFP8 / MXFP4) |
