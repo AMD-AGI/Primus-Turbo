@@ -7,6 +7,7 @@
 """``primus_turbo.arch`` (architecture names and manifests) and ``primus_turbo.capabilities``.
 Host-only: the same on every GPU."""
 
+import ast
 import importlib.util
 import os
 import subprocess
@@ -107,6 +108,14 @@ def test_what_older_primus_releases_probe_is_still_there():
     assert (flydsl / "mega" / "gfx1250").is_dir()
     old = flydsl / "grouped_gemm" / "grouped_gemm_bf16_kernel_gfx1250.py"
     assert old.is_file() and "grouped_gemm_bf16_variable_k_accum_supported" in old.read_text()
+
+
+@pytest.mark.parametrize("package", ["attention/gfx1250", "gemm/gfx1250", "quantization/gfx1250"])
+def test_an_arch_package_module_imports_nothing(package):
+    """The kernel modules below it are imported one by one, on first use. An import here would load
+    them whenever one of them is asked for, and one that cannot import would take the others with it."""
+    source = (_PKG_DIR / "flydsl" / package / "__init__.py").read_text()
+    assert not [n for n in ast.walk(ast.parse(source)) if isinstance(n, (ast.Import, ast.ImportFrom))]
 
 
 def test_a_missing_module_reads_false(monkeypatch):
