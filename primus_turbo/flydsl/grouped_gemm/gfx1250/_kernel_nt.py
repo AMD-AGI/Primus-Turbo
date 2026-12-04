@@ -192,11 +192,11 @@ def _launch_grouped_gemm_bf16_nt(
     # same k sub-steps in the same order, so it is bit-identical to 0.
     nt_half: Constexpr[int] = 0,
     # 1: A's rows land while the kernel runs (the SDMA EP streaming dispatch). A live tile of expert g first waits
-    # until flag[g // flag_group] (i64_flags) reaches i64_flag_target, spinning on a system-scope load and acquiring
-    # at agent scope (as the dispatch's own wait). persist=0: thread 0 spins and a barrier holds every wave's loads
-    # behind it. persist: every wave spins on its own ahead of the tile's k-tile 0, i.e. in the previous tile's
-    # cross-tile prefetch. Nothing reads an expert's rows before its flag, so no cache holds a line of them from
-    # before the rows landed.
+    # until flag[g // flag_group] (i64_flags) reaches i64_flag_target, spinning on a system-scope load.
+    # persist=0: thread 0 spins, acquires at agent scope (as the dispatch's own wait) and a barrier holds every
+    # wave's loads behind it. persist: every wave spins on its own ahead of the tile's k-tile 0, i.e. in the
+    # previous tile's cross-tile prefetch, with no fence (see `_wait_flag_wave`). Nothing reads an expert's rows
+    # before its flag, so no cache holds a line of them from before the rows landed.
     flag_wait: Constexpr[int] = 0,
     flag_group: Constexpr[int] = 1,
 ):
@@ -1038,14 +1038,16 @@ def _launch_grouped_gemm_bf16_nt(
             def _wait_flag_wave(g, rows):
                 # flag_wait under persist: every wave waits on its own, with no workgroup barrier (this runs
                 # inside split-barrier windows), so each wave's TDM loads of expert g's rows come after it saw the
-                # flag.
+                # flag. No acquire fence: per wave per tile its global_inv scope:SCOPE_DEV cost the GEMM ~30 us, and
+                # it has nothing to invalidate. The launch invalidated the caches below L2 and nothing in this kernel
+                # reads an expert's rows before its flag, so none holds a line of them; the TDM loads issue only once
+                # the loop exits on the loaded value.
                 if rows > fx.Int32(0):
                     slot = g // fx.Int32(flag_group)
                     flag = ld(i64_flags, slot, scope="sys", dtype=T.i64)
                     while flag < i64_flag_target:
                         rocdl.s_sleep(fx.Int32(1))
                         flag = ld(i64_flags, slot, scope="sys", dtype=T.i64)
-                    memory_fence("acquire", "agent")
 
             def _issue_next(g2, m_row2, m_rows2, blk_n_idx2, a_mask2, b_mask2):
                 # `issue(0, 0)` for another tile: the same jobs, waves, extents and clamps, built
