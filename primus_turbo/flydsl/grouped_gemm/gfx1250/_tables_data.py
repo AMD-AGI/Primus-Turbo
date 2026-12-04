@@ -542,6 +542,7 @@ _KWARGS_KEYS = {
             "vk_stagger": 127,
             "wmma_b2b": 1,
             "xcd_band": 128,
+            "xcd_band_skew": 32,
         },
         # MiniMax-M3.1 wgrad fc2, avg_m = 1024 and 2048: the 512 set
         (6144, 3072, 1024): {
@@ -563,6 +564,7 @@ _KWARGS_KEYS = {
             "vk_stagger": 127,
             "wmma_b2b": 1,
             "xcd_band": 128,
+            "xcd_band_skew": 32,
         },
         (6144, 3072, 2048): {
             "BLOCK_K": 64,
@@ -583,6 +585,7 @@ _KWARGS_KEYS = {
             "vk_stagger": 127,
             "wmma_b2b": 1,
             "xcd_band": 128,
+            "xcd_band_skew": 32,
         },
         # MiniMax-M3 wgrad fc1, avg_m = 512
         (6144, 6144, 512): {
@@ -604,6 +607,7 @@ _KWARGS_KEYS = {
             "vk_stagger": 127,
             "wmma_b2b": 1,
             "xcd_band": 256,
+            "xcd_band_skew": 32,
         },
         # MiniMax-M3.1 wgrad fc1, avg_m = 1024 and 2048: the 512 set
         (6144, 6144, 1024): {
@@ -625,6 +629,7 @@ _KWARGS_KEYS = {
             "vk_stagger": 127,
             "wmma_b2b": 1,
             "xcd_band": 256,
+            "xcd_band_skew": 32,
         },
         (6144, 6144, 2048): {
             "BLOCK_K": 64,
@@ -645,6 +650,7 @@ _KWARGS_KEYS = {
             "vk_stagger": 127,
             "wmma_b2b": 1,
             "xcd_band": 256,
+            "xcd_band_skew": 32,
         },
         # Kimi K3.1 wgrad fc1 (OUT 6144 x 3584) and fc2 (OUT 3584 x 3072) at 293 / 585 / 1170 rows per expert
         (6144, 3584, 293): dict(_KIMI_VK_FC1, **_KIMI_VK_293),

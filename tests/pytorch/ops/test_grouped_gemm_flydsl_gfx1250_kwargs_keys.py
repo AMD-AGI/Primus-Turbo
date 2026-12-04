@@ -372,6 +372,46 @@ def test_variable_k_key_needs_whole_persistent_rounds(kind, name, n, k):
             assert bool(gg._keyed_kwargs(kind, key, G, 0, {})) == fits, (avg_m, G)
 
 
+def _experts_per_cluster(n_blocks_n, n_blocks_k, G, persist, mc, num_xcd, xcd_band):
+    """The experts each cluster of the variable-K persistent walk visits: cluster c takes the cluster tiles
+    c, c + persist / mc, ... through `_xcd_band_remap`, and a cluster tile belongs to expert tile // (its tiles)."""
+    c_per = n_blocks_n * n_blocks_k // mc
+    c_total, c_step, band = G * c_per, persist // mc, xcd_band // mc
+    span = band * num_xcd
+    n_full = c_total // span * span if band > 0 else 0
+
+    def remap(raw):
+        if num_xcd <= 1 or n_full == 0 or raw >= n_full:
+            return raw
+        s, r = divmod(raw, span)
+        return s * span + (r % num_xcd) * band + r // num_xcd
+
+    return [len({remap(c + t * c_step) // c_per for t in range(c_total // c_step)}) for c in range(c_step)]
+
+
+@pytest.mark.parametrize(
+    "kind, name, n, k", [s for s in SHAPES if s[0] == "vk"], ids=["wgrad_fc1", "wgrad_fc2"]
+)
+def test_variable_k_keys_take_a_narrow_band_under_skew(kind, name, n, k):
+    """A variable-K tile runs one k-step per BLOCK_K rows of its expert, so under skewed routing a cluster's time
+    is the rows of the experts its walk visits, and the slowest cluster sets the kernel's. The keys keep the wide
+    XCD band, whose L2 locality wins at near-balanced routing, and name a skew band that the launcher switches to
+    when an expert holds more than 1.25x the mean rows: narrow enough that every cluster visits as many experts as
+    it has rounds, up to G, at every expert count the key serves."""
+    for avg_m in KEYED_AVG_MS:
+        keyed = gg._KWARGS_KEYS[kind][(n, k, avg_m)]
+        mc = keyed["mc_m"] * keyed["mc_n"]
+        skew, wide = keyed["xcd_band_skew"], keyed["xcd_band"]
+        assert skew < wide and skew % mc == 0 and keyed["num_xcd"] > 1, (avg_m, skew, wide)
+        n_blocks_n, n_blocks_k = n // 256, k // 256
+        for G in (8, 16, MEASURED_G, 64):
+            rounds = G * n_blocks_n * n_blocks_k // keyed["persist"]
+            reach = _experts_per_cluster(
+                n_blocks_n, n_blocks_k, G, keyed["persist"], mc, keyed["num_xcd"], skew
+            )
+            assert min(reach) == min(G, rounds), (avg_m, G, min(reach), rounds)
+
+
 @pytest.mark.parametrize(
     "kind, name, n, k", [s for s in SHAPES if s[0] != "vk"], ids=[s[1] for s in SHAPES if s[0] != "vk"]
 )
