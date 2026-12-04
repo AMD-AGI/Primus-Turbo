@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The gfx1250 MXFP8 GEMM kernels (``primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250``) against the recipe
+"""The gfx1250 MXFP8 GEMM kernels (``primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel``) against the recipe
 reference, bitwise: integer-valued operands (exact in fp32) in the GEMM layout (packed scales, a and b in 16x16
 blocks).
 Outputs sit between NaN guard rows: a missed store leaves NaN, a stray one past ``out`` hits a guard."""
@@ -14,14 +14,14 @@ import math
 import pytest
 import torch
 
-from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import (
+from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import (
     DENSE,
     GROUPED_M,
     VARIABLE_K,
     pick_config,
     pick_grouped_config,
 )
-from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import MXGemmConfig as C
+from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import MXGemmConfig as C
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from tests.pytorch.ref.mxfp8_ref import (
     PAD_SCALE,
@@ -37,8 +37,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 if is_gfx1250():
-    import primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 as KM
-    from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import (
+    import primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel as KM
+    from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
         gemm_mxfp8_gfx1250,
         grouped_gemm_mxfp8_gfx1250,
         grouped_gemm_mxfp8_variable_k_gfx1250,

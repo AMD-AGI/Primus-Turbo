@@ -11,7 +11,7 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""Static configs of the gfx1250 MXFP8 GEMMs (``gemm_mxfp8_kernel_gfx1250``): dense per (M, N, K), the routed
+"""Static configs of the gfx1250 MXFP8 GEMMs (``gemm_mxfp8_kernel``): dense per (M, N, K), the routed
 experts' grouped-M and variable-K modes per shape class. Measured on MI455X at the shapes of the models named
 below; no runtime autotune."""
 

@@ -28,11 +28,11 @@ KERNELS = {
     # its internals, which that module re-exports: the kernel bodies, the one-launch tile / expert tables, constants
     "grouped_gemm.bf16.internals": "primus_turbo.flydsl.grouped_gemm.gfx1250",
     # MXFP8 GEMMs: dense and the routed experts' grouped-M and variable-K modes, one mainloop
-    "gemm.mxfp8": "primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250",
+    "gemm.mxfp8": "primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel",
     # their static configs per shape (no runtime autotune)
-    "gemm.mxfp8.configs": "primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs",
+    "gemm.mxfp8.heuristic": "primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic",
     # MXFP8 quantizers: the operands of the MX GEMMs, and MegaMoE's wire format
-    "quantization.mxfp8": "primus_turbo.flydsl.quantization.mxfp8_quant_gfx1250",
+    "quantization.mxfp8": "primus_turbo.flydsl.quantization.gfx1250.mxfp8_quant_kernel",
     # MegaMoE: dispatch + GEMM + combine in fused kernels (shared infrastructure and bf16/)
     "mega_moe": "primus_turbo.flydsl.mega.gfx1250",
     # FlyDSL intranode DeepEP (V2). One source for every architecture, parameterized by
@@ -71,7 +71,7 @@ FEATURES = {
     "attention.hipkittens.mla": ("attention.mla.hipkittens", "files:lib/hk_gfx1250_mla/*.hsaco"),
     "mega_moe.bf16": ("mega_moe", "mega_moe.bf16"),
     # gemm_fp8 / grouped_gemm_fp8 / grouped_mlp_fp8 in MXFP8: the GEMMs, their configs and the quantizers
-    "gemm.flydsl.mxfp8": ("gemm.mxfp8", "gemm.mxfp8.configs", "quantization.mxfp8"),
+    "gemm.flydsl.mxfp8": ("gemm.mxfp8", "gemm.mxfp8.heuristic", "quantization.mxfp8"),
     "mega_moe.mxfp8": ("mega_moe", "gemm.mxfp8", "quantization.mxfp8", "mega_moe.mxfp8"),
     "grouped_gemm.flydsl.bf16.wgrad_accum": (
         "grouped_gemm.bf16:grouped_gemm_bf16_variable_k_accum_supported",

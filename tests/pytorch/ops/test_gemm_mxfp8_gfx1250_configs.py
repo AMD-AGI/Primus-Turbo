@@ -10,7 +10,7 @@ the rule's pick."""
 
 import pytest
 
-from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import (
+from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import (
     GROUPED_M,
     VARIABLE_K,
     pick_grouped_config,

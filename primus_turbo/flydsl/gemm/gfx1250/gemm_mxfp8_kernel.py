@@ -38,7 +38,7 @@ zero fill (a half last K step loads half rows), an LDS-staged epilogue with 16-b
 old C fetched during the last K step where it fits), persistent workgroups and the grouped modes. A grouped-M
 cluster along M whose m tiles straddle two experts (or the end) loads B per workgroup instead of multicasting it;
 its dead workgroups run the K loop (the cluster barriers) and store nothing. The routed experts' tuned configs
-(``gemm_mxfp8_gfx1250_configs``) add tile heights of 64-row multiples up to 384, a per-wave epilogue staging
+(``gemm_mxfp8_heuristic``) add tile heights of 64-row multiples up to 384, a per-wave epilogue staging
 (``epi_priv``) with a slot ring that keeps loading across tiles (``refill_next``), and scheduling variants
 (``SCHED_*``), none of which changes what is computed.
 """
@@ -58,7 +58,7 @@ from flydsl.expr.rocdl import cluster, tdm_ops
 from flydsl.expr.typing import Constexpr, T, as_ir_value
 from flydsl.expr.typing import Vector as Vec
 
-from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import (
+from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import (
     DENSE,
     GROUPED_M,
     SCHED_ASYNC_STORES,

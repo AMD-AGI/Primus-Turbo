@@ -6,14 +6,15 @@
 
 """The Mega MoE stages in MXFP8 on gfx1250.
 
-The bf16 Mega's protocol (``fused_mega_moe_gfx1250_impl``: the dispatch prologue, the per-expert dispatch flags,
-the combine and reduce) with E4M3 rows + raw E8M0 scale rows on the wire, quantized once on the token's rank, and
-the stock gfx1250 MX kernels in between: the quantizers (``mxfp8_quant_gfx1250``) and the grouped / variable-K
-GEMMs (``gemm_mxfp8_kernel_gfx1250``) of the routed-expert grouped path. A dispatched row is gathered into pool
-order with its codes and scales kept and its column copy re-quantized (``grouped_gather_fp8_quant_mxfp8``). The
-pool's padding rows are zero, so one offsets table, the prologue's 256-aligned ``num_tokens_per_expert_prefix``,
-serves every grouped kernel, and a GEMM row comes out as the grouped path computes it from the same operands.
-The combine stays bf16. Dispatch and GEMM run one after the other: the transfer does not overlap the GEMM at EP > 1.
+The bf16 Mega's protocol (``fused_mega_moe_gfx1250_impl``: the dispatch prologue, the per-expert dispatch flags, the
+combine and reduce) with E4M3 rows + raw E8M0 scale rows on the wire, quantized once on the token's rank, and the
+stock gfx1250 MX kernels in between: the quantizers (``quantization/gfx1250/mxfp8_quant_kernel``) and the grouped /
+variable-K GEMMs (``gemm/gfx1250/gemm_mxfp8_kernel``) of the routed-expert grouped path. A dispatched row is
+gathered into pool order with its codes and scales kept and its column copy re-quantized
+(``grouped_gather_fp8_quant_mxfp8``). The pool's padding rows are zero, so one offsets table, the prologue's
+256-aligned ``num_tokens_per_expert_prefix``, serves every grouped kernel, and a GEMM row comes out as the grouped
+path computes it from the same operands. The combine stays bf16. Dispatch and GEMM run one after the other: the
+transfer does not overlap the GEMM at EP > 1.
 
 Forward: send x, gather + column copy (dW1's, saved), fc1, GLU with the routing weight + quant (fc2's rows, dW2's
 columns), fc2, combine. Backward: send dy, gather + column copy (dW2's), fc2 dgrad, GLU backward + quant + the
@@ -25,7 +26,7 @@ from typing import Optional
 
 import torch
 
-from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import (
+from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
     grouped_gemm_mxfp8_gfx1250,
     grouped_gemm_mxfp8_variable_k_gfx1250,
 )
@@ -40,7 +41,7 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
     align,
     check_combine_capacity,
 )
-from primus_turbo.flydsl.quantization import mxfp8_quant_gfx1250 as Q
+from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
 from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import _version_keyed_weight_prep
 
