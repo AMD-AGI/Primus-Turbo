@@ -581,18 +581,23 @@ def gemm_a2a(
     M, K = a.shape
     N = b.shape[0] if layout == "nt" else b.shape[1]
     num_ranks = workspace.num_ranks
+    # The rules below hold from 32 m-tiles of 256 rows on (M >= 8192): there the tiles outweigh the pull
+    # blocks' share of the launch. Shorter launches keep 16 + 16 (8K n = 4 with 12 + 8: Qwen3-235B
+    # +5.3 %, Qwen3-30B +5.1 %, MiniMax-M2.5 +3.5 %; 16K n = 4 MiniMax-M2.5 +4.1 %; n = 8 8K / 16K with
+    # 8 tail pulls +1..+4 %).
+    long_launch = M >= 8192
     if num_pull_cu is None:
         # Pull blocks hold CUs the GEMM and wgrad tiles could use: one peer's link is served by 8, three
         # peers' by 12 once the tiles outweigh the exchange (from K = 3072; 32K n = 4 bwd o_proj +dW with
         # 8 tail pulls, 16 -> 12: Qwen3-235B 1052 -> 940 us, Llama3.1-8B 538 -> 522 us, MiniMax-M2.5
         # 615 -> 602 us; Qwen3-30B, K = 2048: 377 -> 387 us). Seven peers keep 16 (MiniMax-M2.5 n = 8
         # with 12: +6.6 %; n = 2 with 12: +4..+21 %).
-        num_pull_cu = 8 if num_ranks == 2 else 12 if num_ranks <= 4 and K >= 3072 else 16
+        num_pull_cu = 8 if num_ranks == 2 else 12 if num_ranks <= 4 and K >= 3072 and long_launch else 16
     if num_tail_pull is None:
         # 8 tail pull blocks take the last units; 16 hold CUs through the last wave of tiles (32K bwd
         # o_proj +dW, 16 -> 8: n = 2 Qwen3-235B 2595 -> 2447 us, MiniMax-M2.5 1897 -> 1846 us; n = 4
-        # MiniMax-M2.5 637 -> 615 us; n = 8 unchanged)
-        num_tail_pull = 8
+        # MiniMax-M2.5 637 -> 615 us)
+        num_tail_pull = 8 if long_launch else 16
     assert a.is_contiguous() and b.is_contiguous() and all(o.is_contiguous() for o in outs)
     if wgrad is not None:
         wa, wb, dw = wgrad
