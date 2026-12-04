@@ -47,8 +47,6 @@ POLL = """tail -c +{start} /ci/{n}.log 2> /dev/null; if [ ! -d /ci/src ]; then e
   elif [ -s /ci/{n}.exit ]; then echo exit=$(cat /ci/{n}.exit) >&2; fi"""
 PIECE = 16 << 20
 UNPACK = """test -e /ci/handed && exit; cd /ci/upload || exit
-sum=$(cat [0-9]* | sha256sum); sum=${{sum%% *}}
-if [ "$sum" != {digest} ]; then echo "the parts add up to SHA-256 $sum, not {digest}" >&2; exit 1; fi
 cat [0-9]* | tar -xf - -C /ci/src && cd / && rm -rf /ci/upload && touch /ci/handed"""
 
 
@@ -207,16 +205,9 @@ class Pod:
         channel.settimeout(120)
         channel.exec_command(command)
         if stdin is not None:
-            try:
-                for chunk in [stdin] if isinstance(stdin, bytes) else stdin:
-                    channel.sendall(chunk)
-                channel.shutdown_write()
-            except OSError:
-                # A command that exits early closes the channel too, and its exit status can arrive just
-                # after the send fails. -1 means the channel closed without one: the connection dropped,
-                # or the gateway closed the channel without sending it.
-                if not channel.status_event.wait(5) or channel.recv_exit_status() == -1:
-                    raise
+            for chunk in [stdin] if isinstance(stdin, bytes) else stdin:
+                channel.sendall(chunk)
+            channel.shutdown_write()
         out, err = channel.makefile("rb").read(), channel.makefile_stderr("rb").read()
         if (code := channel.recv_exit_status()) == -1:
             # The connection dropped after the command started; the caller cannot tell whether it ran.
@@ -312,20 +303,15 @@ def launch():
 
 def failure(pod, result):
     """Says why a try_run() call failed."""
-    if result is None:
-        return pod.error
-    code, _, err = result
-    err = err.decode(errors="replace").strip()[-500:]
-    reason = f"exit code {code}: {err}" if err else f"exit code {code}, no stderr"
-    if code == 1 and not err:
-        reason += " (how the SaFE gateway reports an interrupted exec stream)"
-    return reason
+    return (
+        pod.error if result is None else f"exit code {result[0]}: {result[2].decode(errors='replace')[-500:]}"
+    )
 
 
 def hand_over(watch, pod):
     """Copies $GITHUB_WORKSPACE into the pod in PIECE-sized parts, each sent and checked over its own short
     connection, so that a dropped connection costs one part; returns None, or why it failed."""
-    began, sent, parts, digest = time.time(), 0, 0, hashlib.sha256()
+    began, sent, parts = time.time(), 0, 0
     result = pod.try_run(
         "rm -rf /ci/src /ci/upload /ci/handed && mkdir -p /ci/src /ci/upload && touch /ci/env", attempts=5
     )
@@ -364,12 +350,11 @@ def hand_over(watch, pod):
             else:
                 break
             reason, sent, parts = None, sent + len(part), parts + 1
-            digest.update(part)
     if reason is None and archive.returncode:
         reason = f"tar on the runner exited with {archive.returncode}"
     if reason is None:
         # Idempotent, so that a retry after a lost reply does not unpack again or fail.
-        result = pod.try_run(UNPACK.format(digest=digest.hexdigest()), attempts=5)
+        result = pod.try_run(UNPACK, attempts=5)
         reason = failure(pod, result) if result is None or result[0] else None
     if reason is None:
         log(
@@ -377,8 +362,6 @@ def hand_over(watch, pod):
             f" {time.time() - began:.0f} s"
         )
         return None
-    if result := pod.try_run("df -h / /ci; ls -la /ci"):
-        log(f"🔍 Disk and /ci on the pod:\n{(result[1] + result[2]).decode(errors='replace').rstrip()}")
     return f"{reason}, after sending {sent} bytes in {parts} parts in {time.time() - began:.0f} s"
 
 
