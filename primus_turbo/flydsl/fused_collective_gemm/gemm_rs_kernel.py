@@ -741,8 +741,8 @@ def gemm_rs(
     BN=256,
     RB=None,
     num_lead=None,
-    num_red_cu=16,
-    num_tail_red=16,
+    num_red_cu=None,
+    num_tail_red=None,
     trace=None,
     wgrad=None,
     wgrad_s=None,
@@ -781,6 +781,14 @@ def gemm_rs(
     if RB is None:
         RB = _default_rb(num_ranks, BM)
     num_cus = torch.cuda.get_device_properties(gq.device).multi_processor_count
+    if num_red_cu is None:
+        # reduce blocks hold CUs the GEMM units could use, and their loads compete with the tiles': up to
+        # 4 ranks' partials are summed by 12, with 4 more behind the last GEMM unit (32K, 16 + 16 ->
+        # 12 + 4: n = 4 DeepSeek-V3 dgrad 961 -> 910 us, Kimi-K2 dgrad + wgrad 929 -> 872 us; n = 2
+        # 1850 -> 1779 us, 1744 -> 1661 us). 8 ranks' need 16 + 16 (n = 8 with 12 + 4: +2..+10 %).
+        num_red_cu = 12 if num_ranks <= 4 else 16
+    if num_tail_red is None:
+        num_tail_red = 4 if num_ranks <= 4 else 16
     if num_lead is None:
         # reduce blocks dispatch once the first GEMM wave retires: nothing is ready to sum before that
         num_lead = num_cus
