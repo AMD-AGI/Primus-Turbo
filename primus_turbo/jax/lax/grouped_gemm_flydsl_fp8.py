@@ -42,13 +42,14 @@ def _compile_with_hints(launch, args, out_index=2):
     # Compile against a scratch output (the compile runs the kernel once), under the kernel's schedule
     # hints. Done here rather than through the kernel module, which no longer re-exports these (#587).
     K8 = _k8()
-    scratch = torch.zeros_like(args[out_index])
+    out = args[out_index]
+    scratch = F._zeros(torch, out.shape, out.dtype, out.device.index)
     with CompilationContext.compile_hints(K8._GG_SCHED_HINTS):
         return flyc.compile(launch, *args[:out_index], scratch, *args[out_index + 1 :])
 
 
 def _dummies(torch, dev, a_shape, b_shape, c_shape, G, a_scale=True):
-    z = lambda shape, dt: torch.zeros(*shape, dtype=dt, device=f"cuda:{dev}")
+    z = lambda shape, dt: F._zeros(torch, shape, dt, dev)
     return (
         z(a_shape, torch.int8),
         z(b_shape, torch.int8),
@@ -156,7 +157,7 @@ def _wg8(OUT_M, OUT_N, G, xcd=8, gm=4, chunk=8):
         )
 
     def make_args(dev):
-        z = lambda shape, dt: torch.zeros(*shape, dtype=dt, device=f"cuda:{dev}")
+        z = lambda shape, dt: F._zeros(torch, shape, dt, dev)
         return (
             z((256, OUT_M), torch.int8),
             z((256, OUT_N), torch.int8),
