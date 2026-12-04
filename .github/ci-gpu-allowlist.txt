@@ -1,0 +1,3 @@
+# GitHub logins that may add the 'ci:gpu' label to their own PRs by commenting /ci-gpu,
+# however many PRs they have merged. One login per line; '#' starts a comment; case does not matter.
+# Everyone else qualifies once MIN_MERGED_PRS of their PRs are merged (see .github/workflows/ci-gpu-label.yaml).

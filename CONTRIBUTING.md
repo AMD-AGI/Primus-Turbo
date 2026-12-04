@@ -14,6 +14,7 @@ Welcome! We appreciate your interest in contributing to **Primus-Turbo**. This d
     - [Type](#type)
     - [Scope (optional)](#scope-optional)
   - [📝 Commit Message Convention](#-commit-message-convention)
+  - [🚀 GPU CI](#-gpu-ci)
 
 
 
@@ -163,3 +164,12 @@ Bad Example:
 update gemm
 fix bug
 ```
+
+
+## 🚀 GPU CI
+
+Lint runs on every PR. The GPU jobs run only when the PR has the `ci:gpu` label; after that they run on every push.
+
+- Maintainers add the label after a quick review.
+- You can add it to your own PR by commenting `/ci-gpu` if you already have **4 or more merged PRs** in Primus-Turbo, or if your GitHub login is in [`.github/ci-gpu-allowlist.txt`](.github/ci-gpu-allowlist.txt). A bot replies with the result.
+- To join the allowlist, open a PR that adds your login to that file.

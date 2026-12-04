@@ -1,0 +1,45 @@
+name: ci-gpu-label
+
+# Lets a PR author who cannot add labels (e.g. from a fork) request the GPU jobs in ci.yaml: comment
+# /ci-gpu on your own PR. The 'ci:gpu' label is added if you are in .github/ci-gpu-allowlist.txt or
+# have at least MIN_MERGED_PRS (below) PRs merged into this repository.
+#
+# This runs from the default branch and never checks out PR code. A label added with the default
+# GITHUB_TOKEN does not start ci.yaml; set the CI_GPU_LABEL_TOKEN secret (a fine-grained token with
+# Issues and Pull requests write on this repository) so that it does.
+on:
+  issue_comment:
+    types: [created]
+
+concurrency:
+  group: ci-gpu-label-${{ github.event.issue.number }}
+
+jobs:
+  label:
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.issue.state == 'open' &&
+      startsWith(github.event.comment.body, '/ci-gpu')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/ci-gpu-allowlist.txt
+            .github/scripts/ci_gpu_label.sh
+          sparse-checkout-cone-mode: false
+      - name: Add the ci:gpu label if the author qualifies
+        env:
+          GH_TOKEN: ${{ secrets.CI_GPU_LABEL_TOKEN || github.token }}
+          TRIGGERS_CI: ${{ secrets.CI_GPU_LABEL_TOKEN != '' && '1' || '0' }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number }}
+          PR_AUTHOR: ${{ github.event.issue.user.login }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          MIN_MERGED_PRS: 4
+          ALLOWLIST: .github/ci-gpu-allowlist.txt
+        run: bash .github/scripts/ci_gpu_label.sh

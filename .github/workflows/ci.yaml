@@ -10,6 +10,8 @@ on:
   pull_request:
     # 'labeled' lets maintainers trigger the GPU jobs by adding the 'ci:gpu'
     # label after a quick review, instead of every PR push burning GPU runners.
+    # Authors with enough merged PRs, or on .github/ci-gpu-allowlist.txt, can
+    # add it themselves by commenting /ci-gpu (see ci-gpu-label.yaml).
     types: [opened, synchronize, reopened, labeled]
 
 # Cancel an in-progress run when the same PR (or branch) gets a new push,
