@@ -105,6 +105,10 @@ _LOOKAHEAD = 16
 # flags of every launch stay below it)
 _SELF_ROWS = 32
 _SELF_COUNTERS_AT = FLAGS_PER_REGION // 2
+# rows of one unit of the gathered copy made after the tiles (_og_loop)
+_OG_ROWS = 16
+# A rows of a GEMM tile up to which its gathered copy stays inside the tile (a2a_gemm)
+_OG_TILE_BYTES = 4 << 20
 
 
 def _residual_store_c(residual):
@@ -699,6 +703,37 @@ def _tile_loop(
 
 
 @ASTRewriter.transform
+def _og_loop(thread_index, state_base, claim_slot, flag_base, recv_addr, OG, epoch, **c):
+    """The gathered rows out of the recv bank, in ``_OG_ROWS``-row units claimed by the blocks that find
+    no tile left (``og_tail``), each after its m-tile has landed.
+
+    Inside the GEMM tile the copy shares the tile's code: its cost moves between 2 and 12 % of a launch
+    with what the compiler makes of the two together. When the GEMM bounds the launch the blocks also
+    idle half a tile each at the end, waiting for the last tiles; the copy needs none of the GEMM and
+    fills that."""
+    M, M_pad, K = c["M"], c["M_pad"], c["K"]
+    vecs_per_row = K // VEC_BF16
+    recv_res = create_buffer_resource_from_addr(recv_addr, num_records_bytes=M_pad * K * 2)
+    og_res = create_buffer_resource(OG, num_records_bytes=M * K * 2)
+    num_units = fx.Int32(ceildiv(M, _OG_ROWS))
+    more = fx.Int32(1)
+    while more == fx.Int32(1):
+        u = _claim(thread_index, state_base, claim_slot, STATE_ASSIST)
+        if u < num_units:
+            _wait_all(thread_index, flag_base, u * fx.Int32(_OG_ROWS) // fx.Int32(c["BM"]), epoch, **c)
+            row0 = u * fx.Int32(_OG_ROWS)
+
+            def coords(v, row0=row0):
+                word = row0 * fx.Int32(K // 2) + v * fx.Int32(VEC_I32)
+                return word, word, row0 + v // fx.Int32(vecs_per_row) < fx.Int32(M)
+
+            copy_rows(opaque_tid(thread_index), _OG_ROWS * vecs_per_row, coords, recv_res, og_res, SYS_NT, 0)
+            fx.rocdl.s_waitcnt(0)
+            fx.gpu.barrier()
+        more = arith.select(u < num_units, fx.Int32(1), fx.Int32(0))
+
+
+@ASTRewriter.transform
 def _run_tile(
     thread_index, q, flag_base, claim_slot, recv_addr, W, Y, RES, OG, XB, DW, lds, epoch, trace_base, **c
 ):
@@ -804,10 +839,10 @@ def _gemm_tile(thread_index, q, flag_base, claim_slot, recv_addr, W, Y, RES, OG,
         if const_expr(trace_base is not None):
             if thread_index == fx.Int32(0):
                 st(trace_base, tile_index * fx.Int32(3) + 1, read_clock())
-        if const_expr(c["save_o"]):
+        if const_expr(c["save_o"] and not c["og_tail"]):
             copy_o(tile_m, tile_n)
         run(None)
-    if const_expr(progressive and c["save_o"]):
+    if const_expr(progressive and c["save_o"] and not c["og_tail"]):
         # every wave has waited for all of the m-tile's sources inside the K walk
         copy_o(tile_m, tile_n)
     if const_expr(trace_base is not None):
@@ -846,6 +881,7 @@ def _make_kernel(
     trace=False,
     own_copy=False,
     xcd_claim=False,
+    og_tail=False,
 ):
     assert K % num_ranks == 0 and N % VEC_BF16 == 0 and head_dim % VEC_BF16 == 0
     K_r = K // num_ranks
@@ -888,6 +924,8 @@ def _make_kernel(
         # Without wgrad tiles the tile blocks can take the own rows off the pushers all the same (the
         # caller's choice, see a2a_gemm); the own-row copy needs whole m-tiles.
         self_first = M == M_pad and BM % _SELF_ROWS == 0 and m_tiles <= FLAGS_PER_REGION - _SELF_COUNTERS_AT
+    # the gathered copy after the tiles shares the own-row copy's claim counter
+    og_tail = og_tail and save_o and not self_first
     # i32 slots: the block-wide broadcast of a claimed unit, then each wave's wgrad horizon
     SharedStorage = _make_shared_storage(
         max(BM, BMw),
@@ -941,6 +979,7 @@ def _make_kernel(
         nt_vmcnt=nt_vmcnt,
         has_residual=has_residual,
         save_o=save_o,
+        og_tail=og_tail,
     )
 
     @flyc.kernel(name="a2a_gemm_kernel", known_block_size=[BLOCK_THREADS, 1, 1])
@@ -1005,13 +1044,17 @@ def _make_kernel(
             trace_base,
             **consts,
         )
+        if const_expr(og_tail):
+            _og_loop(
+                thread_index, state_base, claim_slot, flag_base, my_base + bank_offset, OG, epoch, **consts
+            )
         exit_and_bump_epoch(
             thread_index,
             state_base,
             epoch,
             grid,
             order="relaxed",
-            extra_counters=((STATE_ASSIST,) if self_first else ())
+            extra_counters=((STATE_ASSIST,) if self_first or og_tail else ())
             + (
                 tuple(range(STATE_XCD_TILE, STATE_XCD_TILE + consts["xcd_groups"]))
                 if consts["xcd_groups"] > 1
@@ -1064,6 +1107,7 @@ def _launch(
     trace: fx.Constexpr[bool],
     own_copy: fx.Constexpr[bool],
     xcd_claim: fx.Constexpr[bool],
+    og_tail: fx.Constexpr[bool],
     stream: fx.Stream,
 ):
     kernel, grid = _make_kernel(
@@ -1095,6 +1139,7 @@ def _launch(
         trace,
         own_copy,
         xcd_claim,
+        og_tail,
     )
     kernel(
         OQ,
@@ -1141,6 +1186,7 @@ def a2a_gemm(
     trace=None,
     own_copy=None,
     xcd_claim=None,
+    og_tail=None,
 ):
     """``o`` this rank's heads over the full sequence (``qkv_format`` row order): one ``[n * M, K_r]``
     tensor, or ``(dq, dk, dv)`` ``[n * M, h_x, d]`` whose heads interleave in ``groups`` groups per
@@ -1158,7 +1204,9 @@ def a2a_gemm(
 
     ``own_copy`` (default: by shape, see below; launches without ``wgrad``): this rank's own rows are
     copied by the tile blocks before their first tile, not by the pushers. ``xcd_claim`` (default: on):
-    groups of XCDs claim the tiles of their own columns (``_claim_xcd_tile``)."""
+    groups of XCDs claim the tiles of their own columns (``_claim_xcd_tile``).
+    ``og_tail`` (default: by shape, see below): ``o_gathered`` is copied by the blocks after their last
+    tile (``_og_loop``), not inside the GEMM tiles."""
     num_ranks = workspace.num_ranks
     if isinstance(o, torch.Tensor):
         head_dim = head_dim or o.shape[-1]
@@ -1260,6 +1308,14 @@ def a2a_gemm(
         # land last) after them drains the launch on short tiles (GLM-4.7 n = 4 128K: 8410 -> 8050 us)
         num_tiles = ceildiv(M, BM) * ceildiv(N, BN)
         wgrad_at = num_tiles - (min(num_cus, num_tiles // 2) if M > K else 0) if wgrad_last else 0
+    if og_tail is None:
+        # The gathered copy after the tiles (_og_loop) while the GEMM bounds the launch and a tile's A
+        # rows are past 4 MB (32K o_proj: DeepSeek-V3 n = 4 1935 -> 1863 us, n = 8 1087 -> 1018 us;
+        # GLM-4.7 n = 4 1312 -> 1243 us). Up to 4 MB the copy inside the tile is the cheaper one
+        # (Llama3.1-70B: +1.4..+1.9 % after the tiles), and under the exchange the tiles wait for rows
+        # anyway (no difference either way).
+        og_tail = (gemm_bound or many_tiles) and BM * K * 2 > _OG_TILE_BYTES
+    og_tail = bool(og_tail) and o_gathered is not None and wgrad is None and not own_copy
     run_launcher(
         _launch,
         oq,
@@ -1304,5 +1360,6 @@ def a2a_gemm(
         trace is not None,
         own_copy,
         xcd_claim,
+        og_tail,
         torch.cuda.current_stream(),
     )
