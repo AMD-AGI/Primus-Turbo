@@ -67,6 +67,8 @@ _NUM_COMBINE_CU_LONG_GEMM = 32
 _NUM_COMBINE_CU_POST_NORM = 64
 # parts of one segment go to consecutive blocks, spreading its push over more CUs
 _PARTS_PER_SEGMENT = 2
+# with the post norm a fold row costs a reduction per present route row: spread a segment over more combine blocks
+_PARTS_PER_SEGMENT_POST_NORM = 8
 # share of the real GEMM tiles dispatched before the combine blocks, so those do not idle on CUs from t=0
 _LEAD_GEMM_PERCENT = 25
 # reduce blocks; more warps shorten the reduce that trails the GEMM
@@ -236,7 +238,8 @@ def _make_grouped_gemm_combine(
         )
         if is_combine:
             # combine role: push the fold rows of every num_combine_cu-th segment part to their source ranks
-            num_segment_parts = num_experts * _PARTS_PER_SEGMENT
+            parts_per_segment = _PARTS_PER_SEGMENT_POST_NORM if has_post_norm else _PARTS_PER_SEGMENT
+            num_segment_parts = num_experts * parts_per_segment
             num_local_segment_parts = (
                 fx.Int32(num_segment_parts) - combine_block_idx + fx.Int32(num_combine_cu - 1)
             ) // fx.Int32(num_combine_cu)
@@ -244,13 +247,11 @@ def _make_grouped_gemm_combine(
             next_tile_m = fx.Int32(0)
             for segment_part_iter in range(num_local_segment_parts):
                 segment_part_idx = combine_block_idx + segment_part_iter * fx.Int32(num_combine_cu)
-                segment_idx = segment_part_idx // fx.Int32(_PARTS_PER_SEGMENT)
-                part_idx = segment_part_idx % fx.Int32(_PARTS_PER_SEGMENT)
+                segment_idx = segment_part_idx // fx.Int32(parts_per_segment)
+                part_idx = segment_part_idx % fx.Int32(parts_per_segment)
                 start_row = buffer_load(recv_start_row_res, segment_idx, vec_width=1, dtype=fx.T.i32)
                 fold_count = buffer_load(recv_fold_count_res, segment_idx, vec_width=1, dtype=fx.T.i32)
-                rows_per_part = (fold_count + fx.Int32(_PARTS_PER_SEGMENT - 1)) // fx.Int32(
-                    _PARTS_PER_SEGMENT
-                )
+                rows_per_part = (fold_count + fx.Int32(parts_per_segment - 1)) // fx.Int32(parts_per_segment)
                 part_offset = part_idx * rows_per_part
                 num_part_rows = arith.select(
                     fold_count - part_offset < rows_per_part, fold_count - part_offset, rows_per_part
