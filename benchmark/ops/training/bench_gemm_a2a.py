@@ -35,6 +35,7 @@ import torch.nn.functional as F
 from primus_turbo.flydsl.fused_collective_gemm.gemm_a2a_kernel import (
     gemm_a2a,
     gemm_a2a_bank_bytes,
+    gemm_a2a_qkv_tile_rows,
 )
 from primus_turbo.flydsl.fused_collective_gemm.workspace import (
     get_collective_gemm_workspace,
@@ -89,8 +90,7 @@ def _fwd_qkv(cfg, seq, mbs, group, num_cus):
     outs = tuple(
         torch.empty(seq * mbs, h // n, d, dtype=torch.bfloat16, device="cuda") for h in (hq, hkv, hkv)
     )
-    # 256-row tiles pay from ~3 waves of them on
-    BM = 256 if -(-T // 256) * -(-N // 256) >= 3 * num_cus else 128
+    BM = gemm_a2a_qkv_tile_rows(T, N, hidden, n, num_cus)
     kw = dict(head_dim=d, groups=hkv // n, nq=hq // hkv, nk=1, nv=1, seq_local=seq // n, qkv_format="sbhd")
 
     def fused():

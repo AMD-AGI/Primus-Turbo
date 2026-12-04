@@ -26,6 +26,7 @@ from primus_turbo.flydsl.fused_collective_gemm.a2a_gemm_kernel import (
 from primus_turbo.flydsl.fused_collective_gemm.gemm_a2a_kernel import (
     gemm_a2a,
     gemm_a2a_bank_bytes,
+    gemm_a2a_qkv_tile_rows,
 )
 from primus_turbo.flydsl.fused_collective_gemm.workspace import (
     get_collective_gemm_workspace,
@@ -49,9 +50,10 @@ class GemmA2ATuning:
     """Launch knobs of a GemmA2A (forward QKV, backward o_proj); ``None`` keeps the default.
 
     Attributes:
-        BM: GEMM tile rows (forward QKV: 256 from 3 waves of 256-row tiles on, else 128; backward
-            o_proj: 256). Smaller tiles finish, and get pulled, earlier, but 256-row tiles run ~15 %
-            faster: they pay once the GEMM outweighs the first wave and the last-wave tail.
+        BM: GEMM tile rows (forward QKV: ``gemm_a2a_qkv_tile_rows``, 256 once the GEMM is about 3
+            waves of 256-row tiles at K = 4096 long, 128 below and with one peer; backward o_proj: 256).
+            Smaller tiles finish, and get pulled, earlier, but 256-row tiles run ~15 % faster: they pay
+            once the GEMM outweighs the first wave and the last-wave tail.
         num_lead: GEMM blocks dispatched ahead of the pull blocks (CU count, one wave).
         num_pull_cu: pull blocks queued after the lead wave (forward QKV 24; backward o_proj by rank
             count and hidden size, see ``gemm_a2a``: 8 at n = 2, 12 or 16 at n = 4, 16 beyond). With
@@ -144,11 +146,8 @@ def _qkv_gemm_a2a_forward(x, w_qkv, hq, hkv, d, group, qkv_format, weight_layout
     q, k, v = (torch.empty(seq * b, h // n, d, dtype=x.dtype, device=x.device) for h in (hq, hkv, hkv))
     workspace = get_collective_gemm_workspace(group, gemm_a2a_bank_bytes(M, N, 256))
     G, nq, nk, nv = _qkv_rank_block(hq, hkv, d, n, weight_layout)
-    # 256-row tiles run ~15 % faster but double the first wave the pulls wait behind and the last-wave
-    # tail: they pay from ~3 waves on (GLM-4.7 CP8 3.5 waves 638 -> 557 us; MiniMax-M2.5 CP8 2 waves
-    # 253 -> 274 us, Qwen3-30B 2.5 waves 428 -> 446 us)
     num_cus = torch.cuda.get_device_properties(x.device).multi_processor_count
-    BM = 256 if -(-M // 256) * -(-N // 256) >= 3 * num_cus else 128
+    BM = gemm_a2a_qkv_tile_rows(M, N, hidden, n, num_cus)
     gemm_a2a(
         a,
         w,

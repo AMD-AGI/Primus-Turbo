@@ -523,6 +523,19 @@ def _launch(
     ).launch(grid=(grid, 1, 1), block=(BLOCK_THREADS, 1, 1), stream=stream)
 
 
+def gemm_a2a_qkv_tile_rows(M, N, K, num_ranks, num_cus):
+    """GEMM tile rows (``BM``) of a launch without wgrad, as the forward QKV projection. 256-row tiles
+    run ~15 % faster, but double the first wave the pulls wait behind and the last-wave tail: they pay
+    once the GEMM is long, about 3 waves of 256-row tiles at K = 4096 (a tile's time grows with K).
+    MI355X, fused us, 128 -> 256 rows: Llama3.1-70B (K = 8192, 2.5 waves) n = 8 32K 675 -> 591, n = 4
+    16K 714 -> 655; Qwen3-30B (K = 2048, 2.5 waves) n = 4 32K 428 -> 449; MiniMax-M2.5 (K = 3072, 2
+    waves) n = 8 32K 254 -> 273. With one peer the launch is bound by the exchange, and 128-row tiles
+    land their rows earlier: n = 2, 256 -> 128 rows, 16K -1.4..-5.8 %, 32K -0.2..-2.6 %, 64K ±1 %."""
+    if num_ranks == 2:
+        return 128
+    return 256 if ceildiv(M, 256) * ceildiv(N, 256) * K >= 3 * num_cus * 4096 else 128
+
+
 def gemm_a2a_bank_bytes(M, N, BM):
     return ceildiv(M, BM) * BM * N * 2
 
