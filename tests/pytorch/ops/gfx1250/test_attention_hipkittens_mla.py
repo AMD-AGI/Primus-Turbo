@@ -20,7 +20,9 @@ from pathlib import Path
 import pytest
 import torch
 
+import primus_turbo
 import primus_turbo.common.envs as envs
+from primus_turbo.arch import gfx1250
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.attention import (
     attention_hipkittens_gfx1250_mla_impl as hk,
@@ -442,16 +444,23 @@ def test_kernel_table_matches_the_sources_and_the_pins():
 
 
 def test_build_paths_agree():
-    """The build script writes into primus_turbo/lib/<the directory the runtime loads from>, and setup.py loads the
-    build script from this directory. A build that misses either one only warns, and the backward then runs on FlyDSL."""
-    root = KERNEL_DIR.parents[5]
-    assert _hsaco().BIN_DIR == root / "primus_turbo" / "lib" / hk._MLA_HSACO_DIR.name
+    """The build script writes into <repository>/primus_turbo/lib/<name>; the runtime loads from lib/<name> of the
+    package and the manifest's feature asks for the code objects there; setup.py loads the build script from this
+    directory and ships lib/<name>. A build that misses one of them only warns, and the backward then runs on FlyDSL."""
+    root, bin_dir = KERNEL_DIR.parents[5], _hsaco().BIN_DIR
+    assert bin_dir.parent == root / "primus_turbo" / "lib"
+    assert hk._MLA_HSACO_DIR == Path(primus_turbo.__file__).resolve().parent / "lib" / bin_dir.name
+    assert f"files:lib/{bin_dir.name}/*.hsaco" in gfx1250.FEATURES["attention.hipkittens.mla"]
     setup_py = root / "setup.py"
     if not setup_py.is_file():
         pytest.skip("no setup.py next to the tests")
-    path = re.search(r'^HK_MLA_HSACO = PROJECT_ROOT((?: / "[^"]+")+)$', setup_py.read_text(), re.M)
+    text = setup_py.read_text()
+    path = re.search(r'^HK_MLA_HSACO = PROJECT_ROOT((?: / "[^"]+")+)$', text, re.M)
     assert path, "setup.py does not name the build script as HK_MLA_HSACO = PROJECT_ROOT / ..."
     assert root.joinpath(*re.findall(r'"([^"]+)"', path[1])) == KERNEL_DIR / "hsaco.py"
+    assert f'"lib/{bin_dir.name}/*.hsaco"' in text, (
+        "setup.py does not ship the code objects of that directory"
+    )
 
 
 def test_build_reproduces_the_pinned_code_objects(tmp_path):
