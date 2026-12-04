@@ -17,7 +17,6 @@ with a custom VJP (dA via the NT kernel on the same weight tensor, dB via the va
 
 import ctypes
 import functools
-import math
 import os
 import subprocess
 import threading
@@ -154,20 +153,8 @@ class _Kernel:
         )
 
 
-def _zeros(torch, shape, dtype, dev):
-    """A zero-filled torch tensor on local device `dev`, allocated and zeroed by JAX.
-
-    torch only wraps the buffer: a torch whose GPU kernels for this architecture are not installed (the
-    amd-torch-device-* package of ROCm torch wheels) still serves the compile.
-    """
-    shape = (shape,) if isinstance(shape, int) else tuple(shape)
-    nbytes = math.prod(shape) * torch.empty(0, dtype=dtype).element_size()
-    buf = jnp.zeros(max(nbytes, 1), jnp.uint8, device=jax.local_devices()[dev]).block_until_ready()
-    return torch.utils.dlpack.from_dlpack(buf.__dlpack__())[:nbytes].view(dtype).view(shape)
-
-
 def _i32_view(torch, n_elems_bf16, dev):
-    return _zeros(torch, max(n_elems_bf16 // 2, 2), torch.int32, dev)
+    return torch.zeros(max(n_elems_bf16 // 2, 2), dtype=torch.int32, device=f"cuda:{dev}")
 
 
 @functools.lru_cache(maxsize=None)
@@ -190,11 +177,11 @@ def _nt_kernel(m_upper, N, K, G, BM=256, BN=256, GROUP_M=4, num_xcd=8, xcd_band=
         )
 
     def make_args(dev):
-        z = lambda n, dt=torch.bfloat16: _zeros(torch, n, dt, dev)
+        z = lambda n, dt=torch.bfloat16: torch.zeros(n, dtype=dt, device=f"cuda:{dev}")
         return (
             _i32_view(torch, 4096, dev),
             flyc.from_torch_tensor(z(G * N * K)),
-            flyc.from_torch_tensor(z((256, N))),
+            flyc.from_torch_tensor(torch.zeros(256, N, dtype=torch.bfloat16, device=f"cuda:{dev}")),
             z(3 * m_upper, torch.int32),
             N,
             torch.cuda.current_stream(),
@@ -226,11 +213,11 @@ def _nn_kernel(m_upper, N, K, G, BM=256, BN=256, GROUP_M=0, num_xcd=8, xcd_band=
         )
 
     def make_args(dev):
-        z = lambda n, dt=torch.bfloat16: _zeros(torch, n, dt, dev)
+        z = lambda n, dt=torch.bfloat16: torch.zeros(n, dtype=dt, device=f"cuda:{dev}")
         return (
             _i32_view(torch, 4096, dev),
             flyc.from_torch_tensor(z(G * N * K)),
-            flyc.from_torch_tensor(z((256, N))),
+            flyc.from_torch_tensor(torch.zeros(256, N, dtype=torch.bfloat16, device=f"cuda:{dev}")),
             z(3 * m_upper, torch.int32),
             N,
             torch.cuda.current_stream(),
@@ -260,7 +247,7 @@ def _wgrad_kernel(OUT_M, OUT_N, G, BM=256, BN=256, num_xcd=8, group_m=4, xcd_ban
         )
 
     def make_args(dev):
-        z = lambda *s, dt=torch.bfloat16: _zeros(torch, s, dt, dev)
+        z = lambda *s, dt=torch.bfloat16: torch.zeros(*s, dtype=dt, device=f"cuda:{dev}")
         return (
             _i32_view(torch, 4096, dev),
             _i32_view(torch, 4096, dev),
