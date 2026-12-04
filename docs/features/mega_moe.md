@@ -150,7 +150,9 @@ grouped GEMM.
 
 The outputs and gradients of the two paths agree to an SNR of 47 dB or more.
 
-- Source: [#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582), Primus-Turbo `68821ec6`.
+- Source: [#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582), Primus-Turbo `68821ec6`, measured before
+  the gathered tiles waited for their loads' operand reads ([design § gfx1250](../design/mega_moe.md#gfx1250-mi455x));
+  the waits add 0.04% to a fused step (EP1, DeepSeek-V3 layer, 8192 tokens).
 - Per-stage times on MI455X: `python benchmark/ops/training/bench_mega_moe_gfx1250.py --num-processes 4`.
 
 Other benchmarks: [Benchmarks § MegaMoE](../../benchmark/README.md#megamoe).
