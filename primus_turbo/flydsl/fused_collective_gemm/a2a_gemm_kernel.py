@@ -37,11 +37,12 @@ from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import arith, const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
-from primus_turbo.flydsl.deep_ep.common import ld_lds, st_lds
+from primus_turbo.flydsl.deep_ep.common import _asm, ld_lds, st_lds
 from primus_turbo.flydsl.deep_ep.launch_cache import run_launcher
 from primus_turbo.flydsl.fused_collective_gemm.common import (
     BLOCK_THREADS,
     NUM_XCDS,
+    SPIN_TIMEOUT,
     STATE_ASSIST,
     STATE_TILE,
     STATE_XCD_TILE,
@@ -93,6 +94,7 @@ from primus_turbo.flydsl.utils.prims import (
     ceildiv,
     ld,
     memory_fence,
+    spin_timed_out,
     st,
 )
 
@@ -176,6 +178,86 @@ def _residual_store_c(residual):
     return _StoreCBf16Residual
 
 
+def _wgrad_slice_store_c(PART, DW, N, S, p, tile, num_peer):
+    """Stores of a weight-gradient tile cut into ``S`` slices over M (``StoreCBf16.store_band16``):
+    ``(partial, last)``. Slices ``0 .. S - 2`` keep their fp32 accumulators unrounded in ``PART`` (256 x 256 slot ``s * num_peer +
+    tile`` for slice ``s``; this one is slice ``p``), as the waves hold them: a store per vector of 4, the
+    lanes of a wave side by side (1 KB a store; row-major they are 128 scalar stores a thread, ~25 us
+    of a tile, and with each thread's vectors back to back a store scatters over 64 lines: +20 %). The
+    last slice adds them to its own in slice order (deterministic) and rounds once into the bf16
+    ``DW``. System-scope traffic: the slices of a tile run on any XCD. Defined in a function so the
+    kernel cache key covers the class bodies (see ``_residual_store_c``)."""
+    part_bytes = (S - 1) * num_peer * 256 * 256 * 4
+
+    class _Slots:
+        def __init__(self):
+            self.rsrc = create_buffer_resource(PART, num_records_bytes=part_bytes)
+            self.calls = 0
+
+        def offsets(self, slots, count):
+            """dword index of this thread's next ``count`` vectors in each of ``slots``."""
+            lane, wave = fx.thread_idx.x % fx.Int32(WARP), fx.thread_idx.x // fx.Int32(WARP)
+            first = (wave * fx.Int32(32) + fx.Int32(self.calls * count)) * fx.Int32(
+                WARP * 4
+            ) + lane * fx.Int32(4)
+            self.calls += 1
+            return [
+                [sl * fx.Int32(256 * 256) + first + fx.Int32(v * WARP * 4) for v in range(count)]
+                for sl in slots
+            ]
+
+    class _Partial(_Slots):
+        def store_band16(
+            self, c_frags, base_row, base_col, col_step, n_tiles_a, n_tiles_b, row_bound, mask_n=False
+        ):
+            assert not mask_n and len(c_frags) * n_tiles_a * n_tiles_b == 16
+            vecs = [f for frags in c_frags for f in frags]
+            for off, v in zip(self.offsets([p * fx.Int32(num_peer) + tile], 16)[0], vecs):
+                buffer_store(Vec(v).bitcast(fx.Int32), self.rsrc, off, cache_modifier=SYS_NT)
+
+    class _Last(_Slots):
+        def __init__(self):
+            super().__init__()
+            self.c_base = extract_base_index(DW)
+            self.lane_id = fx.thread_idx.x % 64
+
+        def store_band16(
+            self, c_frags, base_row, base_col, col_step, n_tiles_a, n_tiles_b, row_bound, mask_n=False
+        ):
+            assert not mask_n and len(c_frags) * n_tiles_a * n_tiles_b == 16
+            rsrc = make_row_band_resource(self.c_base, base_row, row_bound, N, 2)
+            offs = self.offsets([tile + fx.Int32(s * num_peer) for s in range(S - 1)], 16)
+            # every partial of the band before its stores
+            parts = [
+                [
+                    Vec(
+                        buffer_load(self.rsrc, offs[s][v], vec_width=4, dtype=fx.T.i32, cache_modifier=SYS_NT)
+                    )
+                    for s in range_constexpr(S - 1)
+                ]
+                for v in range_constexpr(16)
+            ]
+            row_bytes = N * 2
+            base_off = ((self.lane_id // 16) * 4) * row_bytes + (base_col + self.lane_id % 16) * 2
+            for q in range_constexpr(len(c_frags)):
+                for t in range_constexpr(n_tiles_a * n_tiles_b):
+                    ti, j = t // n_tiles_b, t % n_tiles_b
+                    v = q * n_tiles_a * n_tiles_b + t
+                    acc = parts[v][0].bitcast(fx.Float32)
+                    for s in range_constexpr(1, S - 1):
+                        acc = acc + parts[v][s].bitcast(fx.Float32)
+                    acc = acc + Vec(c_frags[q][t])
+                    for r in range_constexpr(4):
+                        buffer_store(
+                            acc[r].to(fx.BFloat16),
+                            rsrc,
+                            base_off + (ti * 16 + r) * row_bytes + q * col_step * 2 + j * 32,
+                            offset_is_bytes=True,
+                        )
+
+    return _Partial, _Last
+
+
 def _claim(thread_index, state_base, claim_slot, counter):
     """``claim_unit`` evaluating ``thread_index == 0`` anew, for the claim loops below that claim once at
     the top of every pass. The usual ``claim; while: ...; claim`` shape lost its loop structure after
@@ -203,7 +285,7 @@ def _claim_xcd_tile(thread_index, state_base, claim_slot, **c):
     The weight-gradient tiles sit in the same claim order, ``n_tiles`` columns wide as well (their
     column: the ``XB`` column block they reduce), so a group keeps its columns through them (32K n = 4
     bwd QKV +dW: Llama3.1-8B 862 -> 821 us, Llama3.1-70B 2342 -> 2305 us)."""
-    n_tiles, total, G = c["n_tiles"], c["num_tiles"] + c["num_wtiles"], c["xcd_groups"]
+    n_tiles, total, G = c["n_tiles"], c["num_claims"], c["xcd_groups"]
     cols, claim_rows = n_tiles // G, total // n_tiles
     if thread_index == fx.Int32(0):
         block_index, _b, _c = fx.block_idx
@@ -614,6 +696,93 @@ def _wgrad_tile(thread_index, w, flag_base, recv_addr, XB, DW, lds, horizon_slot
 
 
 @ASTRewriter.transform
+def _wgrad_slice_tile(thread_index, w, p, flag_base, recv_addr, XB, DW, PART, CNT, lds, epoch, **c):
+    """Weight-gradient tile ``w`` (own-source tiles first, as in ``_wgrad_tile``) with the peers' tiles
+    cut into ``wgrad_split`` slices over M: slice ``p`` reduces the rows of its ``m_tiles / S`` m-tiles
+    once its source has landed them, so the slices run while the exchange goes on instead of holding a
+    CU at the pace of the rows. Slices ``0 .. S - 2`` leave fp32 partials in ``PART`` and count in
+    ``CNT[w]``; the last waits for them, adds its own in slice order and stores ``DW`` (``CNT[w]`` back
+    to zero). Own-source tiles run whole after the own-row copy."""
+    M, K, N, BMw, BN, S = c["M"], c["K"], c["N"], c["BMw"], c["BN"], c["wgrad_split"]
+    num_ranks, m_tiles = c["num_ranks"], ceildiv(c["M"], c["BM"])
+    wn_tiles = N // BN
+    tile_k = (w // fx.Int32(wn_tiles) + fx.Int32(c["rank"] * c["K_r"] // BMw)) % fx.Int32(K // BMw)
+    tile_n = w % fx.Int32(wn_tiles)
+    src = tile_k * fx.Int32(BMw) // fx.Int32(c["K_r"])
+    num_peer = c["num_wtiles"] - c["wgrad_head"]
+    partial_cls, last_cls = _wgrad_slice_store_c(PART, DW, N, S, p, w - fx.Int32(c["wgrad_head"]), num_peer)
+    cnt_base = i64_base(CNT)
+
+    def run(group, m_start, m_end, store_c):
+        grouped_gemm_bf16_variable_k_tile(
+            None,
+            XB,
+            DW,
+            group,
+            tile_k,
+            tile_n,
+            m_start,
+            m_end,
+            lds,
+            fx.Int32(K),
+            fx.Int32(N),
+            G=1,
+            OUT_M=K,
+            OUT_N=N,
+            BLOCK_M=BMw,
+            BLOCK_N=BN,
+            persistent="staggered",
+            lds_chunk_stride=_WGRAD_LDS_CHUNK_STRIDE,
+            a_base=recv_addr,
+            store_c=store_c,
+        )
+
+    if src == fx.Int32(c["rank"]):
+        _wait_src_rows(flag_base, src, epoch, **c)
+        memory_fence(order="acquire", scope="sys")
+        run(fx.Int32(0), fx.Int32(0), fx.Int32(M), None)
+    else:
+        # the slice's m-tiles of this source (step: one flag each); each lane spins on its own
+        per = m_tiles // S
+        lane = fx.thread_idx.x % fx.Int32(WARP)
+        for j in range_constexpr(ceildiv(per, WARP)):
+            t = lane + fx.Int32(j * WARP)
+            t = p * fx.Int32(per) + arith.select(t < fx.Int32(per), t, fx.Int32(per - 1))
+            spin_flags(
+                flag_base,
+                [t * fx.Int32(num_ranks) + src],
+                epoch,
+                c["rank"],
+                src,
+                "a2a_gemm wgrad",
+                report=False,
+            )
+        memory_fence(order="acquire", scope="sys")
+        m_start = p * fx.Int32(M // S)
+        if p < fx.Int32(S - 1):
+            run(fx.Int32(0), m_start, m_start + fx.Int32(M // S), partial_cls())
+            # every wave's partial stores retired (system scope) before the count goes out
+            fx.rocdl.s_waitcnt(0)
+            fx.gpu.barrier()
+            if thread_index == fx.Int32(0):
+                atomic_add(cnt_base, w, fx.Int32(1), scope="agent")
+            fx.gpu.barrier()
+        else:
+            if thread_index == fx.Int32(0):
+                spin_start = read_clock()
+                while ld(cnt_base, w, scope="agent") < fx.Int32(S - 1):
+                    fx.rocdl.s_sleep(fx.Int32(1))
+                    if spin_timed_out(spin_start, SPIN_TIMEOUT):
+                        _asm("s_trap 2")
+                st(cnt_base, w, fx.Int32(0))
+            fx.rocdl.s_waitcnt(0)
+            fx.gpu.barrier()
+            # the partial loads bypass the caches; this only keeps them below the wait
+            memory_fence(order="acquire", scope="workgroup")
+            run(fx.Int32(0), m_start, fx.Int32(M), last_cls())
+
+
+@ASTRewriter.transform
 def _tile_loop(
     thread_index,
     state_base,
@@ -626,13 +795,15 @@ def _tile_loop(
     OG,
     XB,
     DW,
+    PART,
+    CNT,
     lds,
     epoch,
     trace_base,
     **c,
 ):
     """Claim tiles until none are left (``_run_tile``)."""
-    total = fx.Int32(c["num_tiles"] + c["num_wtiles"])
+    total = fx.Int32(c["num_claims"])
     if const_expr(c["xcd_groups"] > 1):
         more = fx.Int32(1)
         while more == fx.Int32(1):
@@ -650,6 +821,8 @@ def _tile_loop(
                     OG,
                     XB,
                     DW,
+                    PART,
+                    CNT,
                     lds,
                     epoch,
                     trace_base,
@@ -673,6 +846,8 @@ def _tile_loop(
                     OG,
                     XB,
                     DW,
+                    PART,
+                    CNT,
                     lds,
                     epoch,
                     trace_base,
@@ -694,6 +869,8 @@ def _tile_loop(
                 OG,
                 XB,
                 DW,
+                PART,
+                CNT,
                 lds,
                 epoch,
                 trace_base,
@@ -735,13 +912,57 @@ def _og_loop(thread_index, state_base, claim_slot, flag_base, recv_addr, OG, epo
 
 @ASTRewriter.transform
 def _run_tile(
-    thread_index, q, flag_base, claim_slot, recv_addr, W, Y, RES, OG, XB, DW, lds, epoch, trace_base, **c
+    thread_index,
+    q,
+    flag_base,
+    claim_slot,
+    recv_addr,
+    W,
+    Y,
+    RES,
+    OG,
+    XB,
+    DW,
+    PART,
+    CNT,
+    lds,
+    epoch,
+    trace_base,
+    **c,
 ):
     """Tile of claim ``q``: the ``num_wtiles`` weight-gradient tiles sit at claim positions
     ``[wgrad_at, wgrad_at + num_wtiles)``, the GEMM tiles around them; the first ``wgrad_head`` of them
-    (the own-source ones, ``self_first``) go before everything."""
+    (the own-source ones, ``self_first``) go before everything.
+
+    With ``wgrad_split = S > 1`` the claims past the head come in ``S`` phases: the GEMM tiles of the
+    next ``m_tiles / S`` m-tiles, then slice ``p`` of every peer-source weight-gradient tile, whose rows
+    those m-tiles hold (``_wgrad_slice_tile``)."""
     num_wtiles, w_at, H = c["num_wtiles"], c["wgrad_at"], c["wgrad_head"]
-    if const_expr(num_wtiles > 0):
+    if const_expr(c["wgrad_split"] > 1):
+        g_phase = c["num_tiles"] // c["wgrad_split"]
+        phase = g_phase + num_wtiles - H
+        qh = arith.select(q < fx.Int32(H), fx.Int32(0), q - fx.Int32(H))
+        p, r = qh // fx.Int32(phase), qh % fx.Int32(phase)
+        if (q < fx.Int32(H)) | (r >= fx.Int32(g_phase)):
+            w = arith.select(q < fx.Int32(H), q, r + fx.Int32(H - g_phase))
+            _wgrad_slice_tile(thread_index, w, p, flag_base, recv_addr, XB, DW, PART, CNT, lds, epoch, **c)
+        else:
+            _gemm_tile(
+                thread_index,
+                p * fx.Int32(g_phase) + r,
+                flag_base,
+                claim_slot,
+                recv_addr,
+                W,
+                Y,
+                RES,
+                OG,
+                lds,
+                epoch,
+                trace_base,
+                **c,
+            )
+    elif const_expr(num_wtiles > 0):
         qh = q - fx.Int32(H)
         if const_expr(H > 0):
             w = arith.select(q < fx.Int32(H), q, qh - fx.Int32(w_at - H))
@@ -882,6 +1103,7 @@ def _make_kernel(
     own_copy=False,
     xcd_claim=False,
     og_tail=False,
+    wgrad_split=1,
 ):
     assert K % num_ranks == 0 and N % VEC_BF16 == 0 and head_dim % VEC_BF16 == 0
     K_r = K // num_ranks
@@ -918,6 +1140,18 @@ def _make_kernel(
     # exchange, and the own source's wgrad tiles need none but this rank's: copied first by all the
     # blocks, those rows let them fill the wait.
     self_first = bool(BMw) and wgrad_at > 0 and not stagger
+    # peer-source wgrad tiles in slices over M (_wgrad_slice_tile): in step only, whole m-tiles and K
+    # chunks per slice
+    if not (
+        self_first
+        and num_ranks > 1
+        and M == M_pad
+        and m_tiles % wgrad_split == 0
+        and (M // wgrad_split) % _WGRAD_CHUNK_ROWS == 0
+    ):
+        wgrad_split = 1
+    wgrad_head = num_wtiles // num_ranks if self_first else 0
+    num_claims = num_tiles + wgrad_head + wgrad_split * (num_wtiles - wgrad_head)
     if self_first:
         assert BM % _SELF_ROWS == 0 and m_tiles <= FLAGS_PER_REGION - _SELF_COUNTERS_AT
     elif own_copy and not BMw and not stagger:
@@ -968,7 +1202,9 @@ def _make_kernel(
             and (num_wtiles // num_ranks) % n_tiles == 0
             else 1
         ),
-        wgrad_head=num_wtiles // num_ranks if self_first else 0,
+        wgrad_head=wgrad_head,
+        wgrad_split=wgrad_split,
+        num_claims=num_claims,
         stagger=stagger,
         progressive=progressive,
         N=N,
@@ -993,6 +1229,8 @@ def _make_kernel(
         OG: fx.Tensor,
         XB: fx.Tensor,
         DW: fx.Tensor,
+        PART: fx.Tensor,
+        CNT: fx.Tensor,
         PEER_PTRS: fx.Tensor,
         STATE: fx.Tensor,
         TRACE: fx.Tensor,
@@ -1039,6 +1277,8 @@ def _make_kernel(
             OG,
             XB,
             DW,
+            PART,
+            CNT,
             lds,
             epoch,
             trace_base,
@@ -1076,6 +1316,8 @@ def _launch(
     OG,
     XB,
     DW,
+    PART,
+    CNT,
     PEER_PTRS,
     STATE,
     TRACE,
@@ -1108,6 +1350,7 @@ def _launch(
     own_copy: fx.Constexpr[bool],
     xcd_claim: fx.Constexpr[bool],
     og_tail: fx.Constexpr[bool],
+    wgrad_split: fx.Constexpr[int],
     stream: fx.Stream,
 ):
     kernel, grid = _make_kernel(
@@ -1140,6 +1383,7 @@ def _launch(
         own_copy,
         xcd_claim,
         og_tail,
+        wgrad_split,
     )
     kernel(
         OQ,
@@ -1151,11 +1395,28 @@ def _launch(
         OG,
         XB,
         DW,
+        PART,
+        CNT,
         PEER_PTRS,
         STATE,
         TRACE,
         value_attrs=make_value_attrs(2, 0, "512,512"),
     ).launch(grid=(grid, 1, 1), block=(BLOCK_THREADS, 1, 1), stream=stream)
+
+
+_WGRAD_SCRATCH: dict = {}
+
+
+def _wgrad_scratch(device, part_elems, tiles):
+    """Scratch of the sliced weight-gradient tiles (``_wgrad_slice_tile``), per device: the fp32
+    partials and the tiles' slice counters, zero between launches (the last slice resets its tile's)."""
+    part, cnt = _WGRAD_SCRATCH.get(device, (None, None))
+    if part is None or part.numel() < part_elems:
+        part = torch.empty(part_elems, dtype=torch.float32, device=device)
+    if cnt is None or cnt.numel() < tiles:
+        cnt = torch.zeros(max(tiles, 1024), dtype=torch.int32, device=device)
+    _WGRAD_SCRATCH[device] = (part, cnt)
+    return part, cnt
 
 
 def a2a_gemm_bank_bytes(M, K, BM=256):
@@ -1187,6 +1448,7 @@ def a2a_gemm(
     own_copy=None,
     xcd_claim=None,
     og_tail=None,
+    wgrad_split=None,
 ):
     """``o`` this rank's heads over the full sequence (``qkv_format`` row order): one ``[n * M, K_r]``
     tensor, or ``(dq, dk, dv)`` ``[n * M, h_x, d]`` whose heads interleave in ``groups`` groups per
@@ -1206,7 +1468,9 @@ def a2a_gemm(
     copied by the tile blocks before their first tile, not by the pushers. ``xcd_claim`` (default: on):
     groups of XCDs claim the tiles of their own columns (``_claim_xcd_tile``).
     ``og_tail`` (default: by shape, see below): ``o_gathered`` is copied by the blocks after their last
-    tile (``_og_loop``), not inside the GEMM tiles."""
+    tile (``_og_loop``), not inside the GEMM tiles. ``wgrad_split`` (default: by shape, see below): the
+    weight-gradient tiles of the peers' columns reduce M in that many slices (``_wgrad_slice_tile``),
+    with fp32 partials in a per-device scratch of 256 KB per tile and slice but the last."""
     num_ranks = workspace.num_ranks
     if isinstance(o, torch.Tensor):
         head_dim = head_dim or o.shape[-1]
@@ -1321,6 +1585,23 @@ def a2a_gemm(
         # anyway (no difference either way).
         og_tail = (gemm_bound or many_tiles) and BM * K * 2 > _OG_TILE_BYTES
     og_tail = bool(og_tail) and o_gathered is not None and wgrad is None and not own_copy
+    if wgrad_split is None:
+        # Peer-source wgrad tiles in two slices over M (_wgrad_slice_tile) where the tiles would wait
+        # for rows: the wgrad tiles after the GEMM ones, three peers at most, and the GEMM + wgrad
+        # work not far past the exchange (32K n = 4 bwd QKV +dW: Qwen3-235B 1216 -> 1132 us,
+        # MiniMax-M2.5 950 -> 904 us, Llama3.1-8B 779 -> 747 us; hidden 5120 / 8192: +1.6 % / +0.3 %).
+        # A slice costs ~10 us over its rows (the fp32 partial out and back in), which 4096 rows
+        # carry (64K: Llama3.1-8B 1662 -> 1466 us) and 2048 do not (16K: +2..+5 %, 8K: +10..+20 %;
+        # n = 8 32K: +2..+4 %; four slices at 32K: +3 % over two). A single peer's launches go
+        # either way (32K n = 2: GLM-4.7 -9.5 %, Llama3.1-8B +6 %) and keep whole tiles.
+        wgrad_split = (
+            2
+            if wgrad_last and 2 < num_ranks <= 4 and M >= 8192 and N * num_ranks < 6144 * (num_ranks - 1)
+            else 1
+        )
+    part = cnt = y
+    if wgrad is not None and wgrad_split > 1:
+        part, cnt = _wgrad_scratch(y.device, (wgrad_split - 1) * num_wtiles * 256 * 256, num_wtiles)
     run_launcher(
         _launch,
         oq,
@@ -1332,6 +1613,8 @@ def a2a_gemm(
         y if o_gathered is None else o_gathered,
         y if wgrad is None else wgrad[0],
         y if wgrad is None else wgrad[1],
+        part,
+        cnt,
         workspace.peer_ptrs,
         workspace.state,
         workspace.state if trace is None else trace,
@@ -1366,5 +1649,6 @@ def a2a_gemm(
         own_copy,
         xcd_claim,
         og_tail,
+        wgrad_split if wgrad is not None else 1,
         torch.cuda.current_stream(),
     )
