@@ -632,8 +632,19 @@ _MXFP4_MID_SYNC = 0
 _MXFP4_MBLK = (4, 8)
 
 # Leading share of a phase's free MFMA slots its g2s spread over: the phase barrier drains
-# every g2s, so the MFMAs after the last one hide that drain.
+# every g2s, so the MFMAs after the last one hide that drain. A body under the deferred B
+# drain (below) spreads them over every free slot: its barrier waits for the A g2s only.
 _MXFP4_G2S_SPAN = 0.7
+
+# The full-tile K-loop body's phase barrier drains only the A g2s; the B g2s (issued last, and
+# read only by the next phase's B refills, which come at its end) stay in flight past it. That
+# next phase waits for them -- vmcnt(the vmem it issued itself) + s_barrier -- right before its
+# first B refill. Both waits are exact: every vmem this K loop issues is a buffer load (MUBUF, the
+# LDS-DMA ``lds`` form included; no sampler / typed-buffer image loads), and vmcnt retires one
+# VMEM type in issue order (CDNA4 ISA 4.4), so vmcnt(N) leaves exactly the N youngest in flight.
+# Only the dense GEMM's call asks for it (``defer_b_drain``): the grouped kernels share this K
+# loop and keep the full drain.
+_MXFP4_DEFER_B_DRAIN = True
 
 # Parity-split LDS staging for a fp4 row pitch of 64 (mod 128), where every odd row starts
 # mid-line: the skewed rows get their own g2s stream and a deeper ring (see `_ROWSPLIT`).
@@ -721,6 +732,7 @@ class MfmaScaleFp4:
         kstep_val=0,  # value of ``kstep`` (compile-time), so buf1's +1 block can ride that immediate
         acc_dead=False,  # caller never reads the returned accumulators, so the fused store may recycle them
         k1_watermark=False,  # caller's watermark covers the k=1 fill; only a peeled head defers that read
+        defer_b_drain=False,  # full-tile body only: the dense GEMM's deferred B drain (_MXFP4_DEFER_B_DRAIN)
     ):
         """WHOLE-LOOP bare-asm K-loop: one inline-asm hw-loop, unroll-2 ping-pong with
         VGPR-direct or COOP scales. half_n/half_k/split/cst/half_g2s select boundary/odd-K/
@@ -1237,7 +1249,15 @@ class MfmaScaleFp4:
                 return self.emit(None, 1 << 30)
 
         def emit_inplace(
-            nxt_buf, g2sl, half=False, drop_s=False, refill=True, cstq=None, zero=False, pre_buf=None
+            nxt_buf,
+            g2sl,
+            half=False,
+            drop_s=False,
+            refill=True,
+            cstq=None,
+            zero=False,
+            pre_buf=None,
+            defer=None,
         ):
             """NEXT-K in-place refill, blocked-diagonal (see `_MXFP4_MBLK`); g2s takes the
             no-refill slots.  ``pre_buf`` folds this set's own prime reads into the same
@@ -1320,11 +1340,23 @@ class MfmaScaleFp4:
                 _g0 = _pbar + 1 if _pre else 0
                 _free = [mi for mi in range(_g0, len(mlist)) if mi not in _rfslot]
                 _n = len(g2sl)
-                _free = _free[: max(_n, int(len(_free) * _MXFP4_G2S_SPAN))]
+                if not (_DEFB and not half):
+                    _free = _free[: max(_n, int(len(_free) * _MXFP4_G2S_SPAN))]
                 _fgap = max(len(_free) // max(_n, 1), 1)
                 for _k, _fi in enumerate(_free):
                     if (_k % _fgap == 0) and len(_gset) < _n:
                         _gset[_fi] = len(_gset)
+            # Deferred B drain (_DEFB): the previous phase's barrier left its B g2s in flight;
+            # every vmem this phase issued before here is younger, so vmcnt(that count) retires
+            # them, and the barrier makes the other waves' ones visible too.
+            _bw = [defer is not None and _DEFB and refill and not half and pre_buf is None]
+
+            def _bwait(tt, ng):
+                if not _bw[0] or tt < t_bl:
+                    return []
+                _bw[0] = False
+                return [f"s_waitcnt vmcnt({min(63, defer + ng)})", "s_barrier"]
+
             out = []
             gi = 0
             refilled = set()
@@ -1349,10 +1381,14 @@ class MfmaScaleFp4:
                             if _pre and mi <= _pbar:
                                 _hold.append(ds_line(nxt_buf, rt))
                             else:
+                                out += _bwait(rt, gi)
                                 out.append(ds_line(nxt_buf, rt))
                                 _nlg += 1
                 if _pre and mi == _pbar:
-                    # Full drain: vmcnt retires out of order, so a partial wait cannot ground it.
+                    # Full drain, not a counted wait (retire order is not the issue: see the
+                    # deferred B drain above): the peeled head's staged reads need the prologue's
+                    # k=1 fill too, whose count the caller's watermark sets and this phase
+                    # cannot see, so no vmcnt(N) over its own vmem can cover it.
                     out += ["s_waitcnt vmcnt(0) lgkmcnt(0)", "s_barrier"]
                     out += _hold
                     _hold = []
@@ -1375,6 +1411,7 @@ class MfmaScaleFp4:
                     if half and t_a + nta_h * n_sub <= tt < t_bl:
                         continue  # quarter-N: A fragments of another wave's M sub-tiles
                     if tt not in refilled:
+                        out += _bwait(tt, gi)
                         out.append(ds_line(nxt_buf, tt))
             if cstq is not None:
                 out += _CST_HAZ + cstq.flush()
@@ -1390,8 +1427,18 @@ class MfmaScaleFp4:
         _WLVQ = min(_WLV, nsb) if half_g2s else 0
         _ipend_q = f"s_waitcnt vmcnt({_WLVQ}) lgkmcnt({_ELGK})\ns_barrier\ns_nop 0"
 
+        # Deferred B drain: only for the full-tile body whose g2s list is (A, BL, BR) and whose
+        # next phase defers its B refills behind its own wait (emit_inplace's ``defer``).
+        _DEFB = defer_b_drain and _MXFP4_DEFER_B_DRAIN and not _SPLIT and not _ROT and not _COOP
+        _ipend_d = f"s_waitcnt vmcnt({2 * nsb}) lgkmcnt({_ELGK})\ns_barrier\ns_nop 0"
+
         def _ip(half):
-            return _ipend_q if half else _ipend
+            if half:
+                return _ipend_q
+            return _ipend_d if _DEFB else _ipend
+
+        def _nvm(lines):
+            return sum(ln.count("buffer_load") for ln in lines)
 
         # VGPR-direct scale prefetch: emit_sc_vgpr loads scale dwords to the pinned set (no LDS/ds_read).
         _pbsc = _PINBASE  # scale VGPRs pinned first (PINSC), at PINBASE
@@ -1542,7 +1589,7 @@ class MfmaScaleFp4:
                     _gA = emit_rot() + mix_g2s(_gA, emit_bases(0))
                 return (
                     _scA
-                    + emit_inplace(1, _gA, half, zero=zero, pre_buf=pre_buf)
+                    + emit_inplace(1, _gA, half, zero=zero, pre_buf=pre_buf, defer=_nvm(_scA))
                     + _scv_adv(0 if _SCIMM else 1)
                 )
 
@@ -1605,7 +1652,7 @@ class MfmaScaleFp4:
                 _gB = emit_g2s(1, *_bs, half and half_g2s)
                 if _ROT:
                     _gB = mix_g2s(_gB, emit_bases(1))
-                B += _scB + _mid_sync(emit_inplace(0, _gB, half))
+                B += _scB + _mid_sync(emit_inplace(0, _gB, half, defer=_nvm(_scB)))
                 B += _scv_adv(2 if _SCIMM else 1)
                 B.append(_ip(half))
                 for _so in (o_sa, o_sbl, o_sbr):
@@ -1616,13 +1663,16 @@ class MfmaScaleFp4:
                         B.append(f"s_add_u32 ${_so}, ${_so}, ${i_kstep}")
                 # The counter started at (first - bound), so its own carry-out is the exit.
                 B.append(f"s_add_u32 ${o_cnt}, ${o_cnt}, 2")
+                # Loop exit (fall-through): the last phase's deferred B g2s retire here, so no
+                # tail, peel or code after the asm block ever sees one in flight.
+                _xd = ["s_waitcnt vmcnt(0)", "s_barrier"] if _DEFB and not half else []
                 if _CARRY:
                     B.append(f"s_cbranch_scc0 {lbl}b")
-                    return B
+                    return B + _xd
                 _loop_bound = o_npv if _RTPEEL else (o_sct if _RUNTIME else i_nval)
                 B.append(f"s_cmp_lt_u32 ${o_cnt}, ${_loop_bound}")
                 B.append(f"s_cbranch_scc1 {lbl}b")
-                return B
+                return B + _xd
 
             def emit_peel(half):
                 # Peeled last iteration: keeps phase A's refill + scale prefetch, drops the g2s (past K's end).
@@ -2131,6 +2181,18 @@ def mxfp4_packed_scale_ilv(K, *, out_fp16=False, accum=False, k_real=None, block
     return _MXFP4_PACK_ILV if on else 0
 
 
+# Most tiles one persistent WG may walk.  The loop is a range_constexpr, so this is also how
+# many copies of prologue + head + k-loop + peel the module carries; _MXFP4_TPW_KBLK already
+# keeps the long-K rows (whose bodies are the big ones) out of the persistent path entirely.
+_MXFP4_TPW_MAX = 4
+_MXFP4_TPW_KBLK = 56  # K/256 above which the per-tile launch is already amortised
+# What the dense GEMM (`gemm_mxfp4_flydsl_kernel`) asks for by default: one tile per WG. A
+# persistent WG amortises its per-tile overhead only while it keeps its CU; when a collective
+# runs alongside and takes CUs, the WGs that walk several tiles become the tail of the launch.
+# Callers that measured the persistent walk on their own shapes pass ``max_tiles_per_wg``.
+_MXFP4_GEMM_TPW_DEFAULT = 1
+
+
 def _build_mxfp4_gemm_kernel(
     *,
     K: int,
@@ -2160,6 +2222,7 @@ def _build_mxfp4_gemm_kernel(
     epi_activation: str = "silu",
     epi_clamp_limit=None,
     persist: bool = False,  # let one WG walk several tiles (the caller divides the grid by _TPW)
+    tpw_max: int = _MXFP4_TPW_MAX,  # most tiles one persistent WG may walk (see _mxfp4_tiles_per_wg)
     block_n: int = 256,  # N tile width; 192 trades tile area for a whole dispatch round
     block_m: int = 256,  # M tile height; the same trade on the other axis
     # P0/B1b (ANALYZE r3): LoRA rank width folded into this GEMM's own epilogue. 0 = plain
@@ -2293,7 +2356,9 @@ def _build_mxfp4_gemm_kernel(
     # that "forcing _TPW=1 did not remove it" refers to: that was the *original* post-asm-load
     # hazard, fixed by relocating the loads before `_fill`/`_compute`, not this tile-boundary one).
     _TPW = (
-        1 if const_expr(rank_seed) else _mxfp4_tiles_per_wg(n_pids, K, persist and _PERSIST and ksplit == 1)
+        1
+        if const_expr(rank_seed)
+        else _mxfp4_tiles_per_wg(n_pids, K, persist and _PERSIST and ksplit == 1, tpw_max)
     )
     N_TILES_BH = LDS_BN_HALF // 32  # 4: wave_n covers 64 N-cols/slice
     assert not glu or (glu_i > 0 and not beta_is_one and ksplit == 1 and not coop and not taccw)
@@ -2915,6 +2980,8 @@ def _build_mxfp4_gemm_kernel(
                 acc_dead=bool(_CSTORE) and not glu,
                 # This builder's watermarks were set with the k=1 fill left in flight.
                 k1_watermark=True,
+                # The dense GEMM only: the fused GLU / dGLU builds (mlp_fp4) read another B pool and keep the full drain.
+                defer_b_drain=not (glu or dglu),
             )
 
         def _cbase(o, _split=None):
@@ -3352,7 +3419,11 @@ def _mxfp4_mn_specialise(M, N, block_n=256, block_m=256):
 
 # The one alternative N tile width. 256 is the arithmetic-intensity optimum and stays the
 # default everywhere; 192 exists only to turn a grid whose dispatch rounds end ragged into one
-# that fills them, and pays a quarter of the tile's area for it.
+# that fills them, and pays a quarter of the tile's area for it. The trade is priced on an idle
+# GPU, where every CU is the GEMM's. When a collective runs alongside and holds CUs of its own,
+# the dispatch rounds no longer line up with the CU count and the quarter of the tile's area is
+# lost for nothing; a caller that knows its GEMMs run under communication turns the narrow tile
+# off (``allow_narrow_n_tile=False``; ``Float4QuantConfig.use_contention_aware_launch``).
 _MXFP4_BLOCK_N_ALT = 192
 # What the narrow tile also gives up, in k-blocks of its own tile: `_CSTORE` needs
 # ``BLOCK_N // 64 == _MXFP4_PACK_ILV``, so a 192 tile cannot fold its C store into the peel
@@ -3362,8 +3433,8 @@ _MXFP4_BLOCK_N_ALT = 192
 _MXFP4_BN_ALT_CSTORE_KB = 3
 
 
-def _mxfp4_pick_block_n(M, N, K, glu=False):
-    """N tile width for this shape.
+def _mxfp4_pick_block_n(M, N, K, glu=False, allow_narrow=True):
+    """N tile width for this shape: 256 unless ``allow_narrow`` and the trade below pays.
 
     A narrower tile buys CU fill and sells arithmetic intensity, so it can only win where it
     removes a whole ragged dispatch round: both grids then run the same number of rounds and
@@ -3374,7 +3445,7 @@ def _mxfp4_pick_block_n(M, N, K, glu=False):
     put the packed scale group's boundary off the column grid the preshuffle writes.
     """
     bn = _MXFP4_BLOCK_N_ALT
-    if glu or N % bn or M % 256:
+    if not allow_narrow or glu or N % bn or M % 256:
         return 256
     mt, ncu, kb = M // 256, _mxfp4_ncu(), K // 256
     r256 = ceildiv(mt * ceildiv(N, 256), ncu)
@@ -3399,21 +3470,29 @@ def _mxfp4_pick_block_m(M, N, K, glu=False):
     return 256
 
 
-# Tiles one persistent WG walks.  The loop is a range_constexpr, so this is also how many
-# copies of prologue + head + k-loop + peel the module carries; _MXFP4_TPW_KBLK already keeps
-# the long-K rows (whose bodies are the big ones) out of the persistent path entirely.
-_MXFP4_TPW_MAX = 4
-_MXFP4_TPW_KBLK = 56  # K/256 above which the per-tile launch is already amortised
+def mxfp4_packed_scale_block_n(M, N, K, *, allow_narrow_n_tile=True):
+    """N tile the packed scale layout is tiled for; ``// 64`` is `mxfp4_packed_scale_byte`'s
+    ``b_nt``. A caller packing scales itself (the quantiser's ``pack_row`` / ``pack_col``) needs
+    it for the same reason it needs the interleave: the GEMM picks its tile from the shape (and
+    ``allow_narrow_n_tile``), and the tile sets B's packed scale group. Pass the same
+    ``allow_narrow_n_tile`` the GEMM call will get."""
+    return _mxfp4_pick_block_n(M, N, (K + 255) // 256 * 256, allow_narrow=allow_narrow_n_tile)
 
 
-def _mxfp4_tiles_per_wg(n_pids, K, persist):
+def mxfp4_packed_scale_block_m(M, N, K):
+    """M tile the packed scale layout is tiled for; ``// 64`` is `mxfp4_packed_scale_byte`'s
+    ``a_nt``."""
+    return _mxfp4_pick_block_m(M, N, (K + 255) // 256 * 256)
+
+
+def _mxfp4_tiles_per_wg(n_pids, K, persist, tpw_max=_MXFP4_TPW_MAX):
     """Tiles per WG for the persistent loop, or 1 to keep one WG per tile. The grid has to
     stay an exact multiple of the CU count so no dispatch round runs short, and the tile
     decode has to be host-known -- a runtime decode would re-derive the divides per tile."""
     if not persist or n_pids is None or K // 256 > _MXFP4_TPW_KBLK:
         return 1
     tiles, ncu = n_pids[0] * n_pids[1], _mxfp4_ncu()
-    for tpw in range(_MXFP4_TPW_MAX, 1, -1):
+    for tpw in range(tpw_max, 1, -1):
         if tiles % (ncu * tpw) == 0:
             return tpw
     return 1
@@ -3448,6 +3527,7 @@ def _compile_mxfp4_fused(
     block_n=256,  # N tile width (see _mxfp4_pick_block_n); sets B's packed scale group too
     block_m=256,  # M tile height (see _mxfp4_pick_block_m); sets A's packed scale group too
     rank_seed=0,  # P0/B1b: LoRA rank width folded into the GEMM epilogue; 0 = plain GEMM
+    tpw_max=_MXFP4_TPW_MAX,  # most tiles one persistent WG may walk (see _mxfp4_tiles_per_wg)
 ):
     """Fused @flyc.jit stub: ONE host dispatch enqueues the A scale
     preshuffle, the B scale preshuffle, then the NT GEMM on the same stream (no separate
@@ -3485,6 +3565,7 @@ def _compile_mxfp4_fused(
         epi_activation=epi_activation,
         epi_clamp_limit=epi_clamp_limit,
         persist=True,
+        tpw_max=tpw_max,
         block_n=block_n,
         block_m=block_m,
         rank_seed=rank_seed,
@@ -3697,7 +3778,7 @@ def _get_mxfp4_fused_launch(K, gm, xcd, gn, wlv=10, elgk=9, **opts):
 # repacks them into the lane-contiguous packed int32 layout ScaleS2RPacked consumes, run once
 # on-stream before the GEMM. Gather form: one thread per output dword; decoding the packed
 # index (wi,kk,lane,last) + inverting the A/B group map gives the 4 source rows grp*64 + t*16 + r.
-_MXFP4_SCALE_WS: dict = {}  # (M, N, K, device) -> (a_sp, b_sp) packed int32 workspace
+_MXFP4_SCALE_WS: dict = {}  # (M, N, K, device, block_n, block_m) -> (a_sp, b_sp) packed int32 workspace
 
 
 # Byte-gather selectors for the 4x4 transpose below. v_perm_b32's pool is
@@ -3952,7 +4033,9 @@ def _get_mxfp4_scale_ws(M, N, K, device, block_n=256, block_m=256):
     # region and leaves its high bytes unused, so the extent only grows with the tile count.
     qm = ceildiv(M, block_m) * 256
     qn = ceildiv(N, block_n) * 256
-    key = (M, N, K, device)
+    # The extent depends on the tile, so the tile is part of the key: a shape served with two
+    # tiles would otherwise reuse a slab sized for the wider one.
+    key = (M, N, K, device, block_n, block_m)
     e = _MXFP4_SCALE_WS.get(key)
     if e is None:
         a_sp = torch.empty(qm * K128, dtype=torch.int32, device=device)
@@ -3981,14 +4064,28 @@ def _fp4_pitched(t):
 
 
 def _mxfp4_fused_launch(
-    cfg, M, N, K, k_real, row_bytes, out_fp16, prepacked, block_n, block_m, accum=False, ksplit=1, rank_seed=0
+    cfg,
+    M,
+    N,
+    K,
+    k_real,
+    row_bytes,
+    out_fp16,
+    prepacked,
+    block_n,
+    block_m,
+    tpw_max,
+    accum=False,
+    ksplit=1,
+    rank_seed=0,
 ):
     """The one-dispatch stub (scale preshuffle + GEMM) running ``cfg`` on one dense call; ``K`` is
     the padded loop extent, ``k_real`` the true K when it differs. ``accum`` accumulates into C.
     Both twins turn the folded C store off, which decides the packed B-scale layout: a caller
     holding packed scales would have them reinterpreted by a later re-tune picking a twin, so the
     packed path pins them off. A split keeps the tile body and only cuts the trip count, so the
-    beta=0 pick still holds for it; its twins stay off, unvalidated with a partial store."""
+    beta=0 pick still holds for it; its twins stay off, unvalidated with a partial store.
+    ``tpw_max`` caps the tiles one persistent WG walks (see `_mxfp4_tiles_per_wg`)."""
     gm, gn, xcd, wlv, elgk, taccw, coop = cfg
     if prepacked or ksplit > 1:
         taccw = coop = False
@@ -4014,6 +4111,7 @@ def _mxfp4_fused_launch(
         row_bytes=row_bytes,
         prepacked=prepacked,
         rank_seed=rank_seed,
+        tpw_max=tpw_max,
     )
 
 
@@ -4104,6 +4202,32 @@ def _mxfp4_args(ops, c, prepacked):
     return (a8, b8, c, a_raw, b_raw, a_sp, b_sp, M, N, c, c, stream)
 
 
+def _check_packed_scale_tile(a_sp, b_sp, M, N, K, block_m, block_n, packed_block_n, allow_narrow_n_tile):
+    """Raise ``ValueError`` where packed scales cannot be the layout this launch reads.
+
+    The layout is tiled for one (block_m, block_n), and the launch picks block_n from the shape and
+    ``allow_narrow_n_tile``; read with the other tile, the scales give a wrong result and no error.
+    A stated tile (``packed_block_n``) must equal the launch's. Each buffer must hold
+    ``ceil(dim / tile) * 256 * K128`` dwords: the 192 and 256 tiles differ in size on every N
+    except 192, 384 and 576, so this also catches most unstated mismatches."""
+    if packed_block_n is not None and packed_block_n != block_n:
+        raise ValueError(
+            f"MXFP4 scales were packed for a {packed_block_n}-wide N tile, but this launch "
+            f"(M={M}, N={N}, K={K}, allow_narrow_n_tile={allow_narrow_n_tile}) uses a {block_n}-wide one: "
+            "pack them with the allow_narrow_n_tile the call gets (mxfp4_packed_scale_block_n)"
+        )
+    k128 = (K + 255) // 256 * 2
+    for name, sp, dim, tile in (("a_scale", a_sp, M, block_m), ("b_scale", b_sp, N, block_n)):
+        want = ceildiv(dim, tile) * 256 * k128
+        got = sp.numel() * sp.element_size() // 4
+        if got != want:
+            raise ValueError(
+                f"packed {name} holds {got} dwords, but this launch (M={M}, N={N}, K={K}, "
+                f"allow_narrow_n_tile={allow_narrow_n_tile}) reads {want}: the layout of a {tile}-wide tile. "
+                "Scales packed for another tile or shape give wrong results"
+            )
+
+
 def gemm_mxfp4_flydsl_kernel(
     a: torch.Tensor,
     a_scale: torch.Tensor,
@@ -4123,10 +4247,33 @@ def gemm_mxfp4_flydsl_kernel(
     # for bit. rank_a is [M, R] bf16, rank_b is [N, R] bf16 (same R on both; R must be 16).
     rank_a: "torch.Tensor | None" = None,
     rank_b: "torch.Tensor | None" = None,
+    max_tiles_per_wg: int = _MXFP4_GEMM_TPW_DEFAULT,
+    allow_narrow_n_tile: bool = True,
+    packed_scale_block_n: "int | None" = None,
 ) -> torch.Tensor:
     """MXFP4 dense NT GEMM for gfx950: A [M, K] and B [N, K] fp4, C = a @ b^T, M/N/K on 64.
     The contraction comes from ``a_scale``/``b_scale`` (canonical E8M0, [dim, K/32]) and the
-    row stride from the fp4 tensors, so a caller may seat its rows on the line with no copy."""
+    row stride from the fp4 tensors, so a caller may seat its rows on the line with no copy.
+
+    Launch shape (results are bit-identical either way; only the time differs):
+
+    * ``max_tiles_per_wg`` (default 1): most output tiles one workgroup walks. Values up to
+      ``_MXFP4_TPW_MAX`` (4) let a large grid run as a persistent launch, which pays on an idle
+      GPU; under a concurrent collective one tile per workgroup is as fast or faster.
+      ``max_tiles_per_wg=4`` is the launch before this default.
+    * ``allow_narrow_n_tile`` (default True): let the GEMM pick a 192-wide N tile where that
+      fills the last dispatch round of an idle GPU (see ``_mxfp4_pick_block_n``). False keeps
+      the 256-wide tile everywhere, the better choice for a GEMM that runs alongside a
+      collective (``Float4QuantConfig.use_contention_aware_launch``). Scales packed for this
+      call (``preshuffle_mxfp4_scales``, ``mxfp4_packed_scale_block_n``) must be packed with
+      the same value.
+
+    Packed scales (``scales_prepacked=True``) are tiled for one N tile, and a flat buffer does not
+    say which. ``packed_scale_block_n``, when given, is the N tile they were packed for
+    (``mxfp4_packed_scale_block_n``); a launch that picks another tile raises ``ValueError``
+    instead of reading them wrong. Either way each packed buffer must hold exactly the packed
+    size of the launch's tile, or the call raises ``ValueError``.
+    """
     assert a.dim() == 2 and b.dim() == 2, "a, b must be 2D"
     assert out_dtype in (torch.bfloat16, torch.float16), "mxfp4 FlyDSL store emits bf16/fp16"
     out_fp16 = out_dtype == torch.float16
@@ -4165,6 +4312,10 @@ def gemm_mxfp4_flydsl_kernel(
     # A mid-tile M is already bounded by num_records and the store band; a mid-tile N needs n_tail's column drop.
     assert M % 64 == 0, f"M must be a multiple of 64, got {M}"
     assert N % 64 == 0, f"N must be a multiple of 64, got {N}"
+    tpw_max = int(max_tiles_per_wg)
+    assert 1 <= tpw_max <= _MXFP4_TPW_MAX, (
+        f"max_tiles_per_wg must be in [1, {_MXFP4_TPW_MAX}], got {max_tiles_per_wg}"
+    )
 
     # A packed-scale caller's fused stub has no ACT/PROBS slot at all (nothing to repack,
     # nothing to fuse) -- fail loudly rather than silently drop the rank term.
@@ -4186,13 +4337,23 @@ def gemm_mxfp4_flydsl_kernel(
         assert K % 256 == 0, f"rank folding needs a 256-aligned K, got {K}"
         _rank_seed = rank_a.shape[1]
 
+    Kw = (K + 255) // 256 * 256  # loop + packed-scale extent
+    # Tile extents: functions of (M, N, K) and ``allow_narrow_n_tile``. The tile is not implied
+    # by the shape, so the engine key below and the workspace key carry ``_bn`` / ``_bm``, and
+    # `preshuffle_mxfp4_scales` derives the same ones from the same option.
+    _bn = _mxfp4_pick_block_n(M, N, Kw, allow_narrow=allow_narrow_n_tile)
+    _bm = _mxfp4_pick_block_m(M, N, Kw)
+    if scales_prepacked:
+        _check_packed_scale_tile(
+            a_scale, b_scale, M, N, K, _bm, _bn, packed_scale_block_n, allow_narrow_n_tile
+        )
+
     stream = torch.cuda.current_stream()
     # Fused path: a single @flyc.jit stub enqueues the A+B scale preshuffle
     # then the GEMM on this stream -- one host dispatch, no separate launch/sync. The preshuffle
     # repacks canonical E8M0 into the caller-owned packed workspace (a_sp/b_sp); the quant stays
     # generic. Workspace cached per shape (stable across graph replays); the timed autotune
     # includes the fixed preshuffle so the config ranking is preserved.
-    Kw = (K + 255) // 256 * 256  # loop + packed-scale extent
     _k_real = None if K == Kw else K  # None keeps the aligned shapes' launch key unchanged
     if Kb_a == K // 2 and Kb_b == K // 2:
         _row_b = None
@@ -4200,10 +4361,6 @@ def gemm_mxfp4_flydsl_kernel(
         _row_b = Kb_a
     else:
         _row_b = (Kb_a, Kb_b)
-    # Tile extents for this shape: pure functions of (M, N, K), so every cache keyed on those
-    # already separates the geometries, and `preshuffle_mxfp4_scales` derives the same ones.
-    _bn = _mxfp4_pick_block_n(M, N, Kw)
-    _bm = _mxfp4_pick_block_m(M, N, Kw)
     if scales_prepacked:
         # The caller already holds the packed layout, so there is nothing to repack and no
         # workspace to own: the scale tensors go straight in as the GEMM's packed operands.
@@ -4225,11 +4382,25 @@ def gemm_mxfp4_flydsl_kernel(
 
     ops = (a8, b8, a_raw, b_raw, a_sp, b_sp, M, N, stream)
     # k_real: the twins are checked (MatchBase) on the true K, so a pick holds for that K only.
-    key = (M, N, Kw, _k_real, _row_b, out_fp16, scales_prepacked)
+    # The tile and the tiles-per-WG cap are part of the key: the same shape builds a different
+    # kernel under each, and the race ranks that kernel.
+    key = (M, N, Kw, _k_real, _row_b, out_fp16, scales_prepacked, _bn, _bm, tpw_max)
 
     def launch_of(cfg, accum=False, ksplit=1):
         return _mxfp4_fused_launch(
-            cfg, M, N, Kw, _k_real, _row_b, out_fp16, scales_prepacked, _bn, _bm, accum=accum, ksplit=ksplit
+            cfg,
+            M,
+            N,
+            Kw,
+            _k_real,
+            _row_b,
+            out_fp16,
+            scales_prepacked,
+            _bn,
+            _bm,
+            tpw_max,
+            accum=accum,
+            ksplit=ksplit,
         )
 
     entry = _GEMM_MXFP4.entry(
@@ -4264,6 +4435,7 @@ def gemm_mxfp4_flydsl_kernel(
                     scales_prepacked,
                     _bn,
                     _bm,
+                    tpw_max,
                     rank_seed=_rank_seed,
                 ),
                 tuned=e.tuned,
@@ -4373,6 +4545,7 @@ def preshuffle_mxfp4_scales(
     *,
     out_dtype: torch.dtype = torch.bfloat16,
     accum: bool = False,
+    allow_narrow_n_tile: bool = True,
 ) -> "tuple[torch.Tensor, torch.Tensor]":
     """Repack canonical E8M0 scales into the layout ``scales_prepacked=True`` reads back.
 
@@ -4394,7 +4567,9 @@ def preshuffle_mxfp4_scales(
 
     ``M``/``N``/``K`` are the GEMM's logical extents -- the packed layout is tiled, so it is
     only meaningful against the shape it was packed for. A packed scale tensor is flat and no
-    longer carries the contraction, hence the explicit ``k`` at the call.
+    longer carries the contraction, hence the explicit ``k`` at the call. Pass the
+    ``allow_narrow_n_tile`` the GEMM call will get: it can change the N tile, which sets the
+    layout.
 
     The scales may carry more than ``K/32`` columns, as the quantisers emit them when
     ``K % 128 != 0`` (see `_mxfp4_canonical_scale_rows`): the first ``K/32`` are packed and the
@@ -4410,9 +4585,10 @@ def preshuffle_mxfp4_scales(
     Kw = (K + 255) // 256 * 256
     k_real = None if K == Kw else K
     out_fp16 = out_dtype == torch.float16
-    # The GEMM picks its tile from the shape alone, and the tile decides both the interleave
-    # and how many rows/columns one packed group covers -- so the same pick drives the pack here.
-    block_n = _mxfp4_pick_block_n(M, N, Kw)
+    # The GEMM picks its tile from the shape and ``allow_narrow_n_tile``, and the tile decides
+    # both the interleave and how many rows/columns one packed group covers -- so the same pick,
+    # with the same option, drives the pack here.
+    block_n = _mxfp4_pick_block_n(M, N, Kw, allow_narrow=allow_narrow_n_tile)
     block_m = _mxfp4_pick_block_m(M, N, Kw)
     ilv = mxfp4_packed_scale_ilv(Kw, out_fp16=out_fp16, accum=accum, k_real=k_real, block_n=block_n)
     k128 = Kw // 128
