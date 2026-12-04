@@ -191,11 +191,12 @@ def _launch_grouped_gemm_bf16_nt(
     # Loads, waits, barriers and the C store are those of the full tile; each output element still accumulates the
     # same k sub-steps in the same order, so it is bit-identical to 0.
     nt_half: Constexpr[int] = 0,
-    # 1 (needs persist=0): A's rows land while the kernel runs (the SDMA EP streaming dispatch). A live tile of
-    # expert g first waits until flag[g // flag_group] (i64_flags) reaches i64_flag_target: thread 0 spins on a
-    # system-scope load and acquires at agent scope (as the dispatch's own wait), a barrier holds every wave's loads
-    # behind it. Nothing reads an expert's rows before its flag, so no cache holds a line of them from before the
-    # rows landed.
+    # 1: A's rows land while the kernel runs (the SDMA EP streaming dispatch). A live tile of expert g first waits
+    # until flag[g // flag_group] (i64_flags) reaches i64_flag_target, spinning on a system-scope load and acquiring
+    # at agent scope (as the dispatch's own wait). persist=0: thread 0 spins and a barrier holds every wave's loads
+    # behind it. persist: every wave spins on its own ahead of the tile's k-tile 0, i.e. in the previous tile's
+    # cross-tile prefetch. Nothing reads an expert's rows before its flag, so no cache holds a line of them from
+    # before the rows landed.
     flag_wait: Constexpr[int] = 0,
     flag_group: Constexpr[int] = 1,
 ):
@@ -457,9 +458,6 @@ def _launch_grouped_gemm_bf16_nt(
         raise ValueError(f"ntp_flags={ntp_flags} needs persist > 0")
     if flag_wait not in (0, 1) or flag_group < 1:
         raise ValueError(f"flag_wait must be 0 or 1 and flag_group >= 1, got {flag_wait} / {flag_group}")
-    if flag_wait and persist:
-        # A persistent tile issues the next tile's k-tile 0 in its epilogue, ahead of any wait of that tile.
-        raise ValueError(f"flag_wait needs persist=0, got persist={persist}")
     MC = mc_m * mc_n
     if mc_m not in (1, 2, 4) or mc_n not in (1, 2, 4):
         raise ValueError(f"mc_m and mc_n must be 1, 2 or 4, got {mc_m} x {mc_n}")
@@ -1037,9 +1035,23 @@ def _launch_grouped_gemm_bf16_nt(
                                 )
                                 fx.copy(_b_tdm(gt_b, mask=mc_b_mask), gt_b, dst_b)
 
+            def _wait_flag_wave(g, rows):
+                # flag_wait under persist: every wave waits on its own, with no workgroup barrier (this runs
+                # inside split-barrier windows), so each wave's TDM loads of expert g's rows come after it saw the
+                # flag.
+                if rows > fx.Int32(0):
+                    slot = g // fx.Int32(flag_group)
+                    flag = ld(i64_flags, slot, scope="sys", dtype=T.i64)
+                    while flag < i64_flag_target:
+                        rocdl.s_sleep(fx.Int32(1))
+                        flag = ld(i64_flags, slot, scope="sys", dtype=T.i64)
+                    memory_fence("acquire", "agent")
+
             def _issue_next(g2, m_row2, m_rows2, blk_n_idx2, a_mask2, b_mask2):
                 # `issue(0, 0)` for another tile: the same jobs, waves, extents and clamps, built
                 # from that tile's decode, into buffer 0.
+                if const_expr(flag_wait):
+                    _wait_flag_wave(g2, m_rows2)
                 if const_expr(nt_deal):
                     _deal_issue(_deal_desc(g2, m_row2, m_rows2, blk_n_idx2, a_mask2, b_mask2), 0, 0)
                     return
@@ -1496,7 +1508,11 @@ def _launch_grouped_gemm_bf16_nt(
                 gpu.barrier()
 
             def _tile_tail():
-                if const_expr(flag_wait):
+                if const_expr(flag_wait and persist):
+                    # A later tile of the workgroup waited in the previous tile's `_issue_next`.
+                    if tile_raw < fx.Int32(C_STEP):
+                        _wait_flag_wave(g_idx, m_rows)
+                elif const_expr(flag_wait):
                     _wait_expert_flag()
                 if const_expr(MC > 1 and mc_tile_sync == 1):
                     _cluster.cluster_barrier()

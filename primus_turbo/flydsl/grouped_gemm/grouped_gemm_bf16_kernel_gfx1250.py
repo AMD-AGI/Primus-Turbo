@@ -1619,7 +1619,7 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
     nt_half: int = 0,
     # Rows of `a` that land while the kernel runs (SDMA EP streaming dispatch): int64 flags, flag k for experts
     # [k * flag_group, (k + 1) * flag_group), each tile waits until its expert's flag reaches flag_target. See the
-    # launcher's `flag_wait`; turns the persistent stack off (persist=0).
+    # launcher's `flag_wait`.
     expert_flags: torch.Tensor | None = None,
     flag_target: int = 0,
     flag_group: int = 1,
@@ -1698,8 +1698,6 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
     flags_ptr, flag_target, flag_wait = _expert_flag_args(
         expert_flags, flag_target, flag_group, G, "grouped_gemm_bf16_nt_flydsl_kernel"
     )
-    if flag_wait and persist < 0:
-        persist = 0
 
     # `persist` forbids the knobs below, and a cluster of more than a pair needs the span decode.
     _passed = (
@@ -2192,7 +2190,7 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
     mv_dec: int = 0,
     # Native NN path only: half-height wave grid on short tiles; see the launcher's `nt_half`. 0 = off.
     nt_half: int = 0,
-    # Rows of `a` that land while the kernel runs; see the NT entry. Turns the persistent stack off.
+    # Rows of `a` that land while the kernel runs; see the NT entry.
     expert_flags: torch.Tensor | None = None,
     flag_target: int = 0,
     flag_group: int = 1,
@@ -2247,8 +2245,6 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
             flags_ptr, flag_target_, flag_wait = _expert_flag_args(
                 expert_flags, flag_target, flag_group, G, "grouped_gemm_bf16_nn_flydsl_kernel"
             )
-            if flag_wait and persist < 0:
-                persist = 0
             # The native path pins seg_split, half_n_skip, dead_tile_exit and split_bar_depth, so
             # `persist` only has `epi_fence` left to clash with; the span decode needs the map.
             _passed = (
