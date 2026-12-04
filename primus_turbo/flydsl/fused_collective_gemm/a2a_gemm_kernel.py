@@ -1566,10 +1566,12 @@ def a2a_gemm(
         # make enough waves or over two waves of wgrad tiles follow them; otherwise 128 rows halve the
         # tail of the m-tile that lands last. Before the wgrad tiles that tail is covered by them once
         # the 256-row tiles fill a wave of CUs (Llama3.1-8B bwd 32K: n = 4 811 -> 772 us, n = 8
-        # 428 -> 406 us, n = 2 2108 -> 1978 us; half a wave, 8K n = 4: 244 -> 252 us).
+        # 428 -> 406 us, n = 2 2108 -> 1978 us; half a wave, 8K n = 4: 244 -> 252 us). From hidden 4096:
+        # narrower, the 256-row tiles lose to the 128-row ones again (MiniMax-M2.5 bwd 32K, hidden
+        # 3072: n = 4 903 -> 868 us, n = 2 2674 -> 2612 us; Qwen3-30B n = 2, hidden 2048: 1535 -> 1512 us).
         gemm_256 = ceildiv(M, 256) * ceildiv(N, BN)
         fits = gemm_256 + num_wtiles + num_push <= num_cus
-        wave_256 = wgrad_last and gemm_256 >= num_cus
+        wave_256 = wgrad_last and gemm_256 >= num_cus and N >= 4096
         BM = 256 if fits or many_wtiles or gemm_bound or many_tiles or wave_256 else 128
     if wgrad_at is None:
         # wgrad tiles reduce over the M rows, GEMM tiles over K: past M > K the wgrad tiles are the long
