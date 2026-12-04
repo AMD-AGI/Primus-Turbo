@@ -380,10 +380,3 @@ The backward never has to match inference. It must be correct and deterministic:
 
 Unknown or malformed kernel options, unsupported arguments, a paged `block_table` without
 `seqused_k`, and masks reaching outside their sequence all raise `ValueError`.
-
-### Not covered
-
-These tests check invariance at the kernel level. End-to-end on-policy matching also needs every
-other op in the model (GEMMs, norms, and tensor-parallel all-reduces) to be batch invariant and
-identical between the engine and the trainer, and the engine must call this kernel with the same
-bit-changing options.
