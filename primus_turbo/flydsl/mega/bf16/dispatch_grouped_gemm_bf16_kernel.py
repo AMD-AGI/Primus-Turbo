@@ -547,7 +547,10 @@ def _make_epoch_bump(
             prefix_ptr = _i64_base(EXPERT_ROW_PREFIX)
             count_ptr = _i64_base(EXPERT_ROW_COUNT)
             real_tiles = buffer_load(
-                create_buffer_resource(NUM_TILE_BLOCKS, max_size=True), fx.Int32(0), vec_width=1, dtype=fx.T.i32
+                create_buffer_resource(NUM_TILE_BLOCKS, max_size=True),
+                fx.Int32(0),
+                vec_width=1,
+                dtype=fx.T.i32,
             )
             # one (expert, source rank) segment per thread: the source's rows of this and every lower expert
             segment_idx = thread_index
@@ -559,7 +562,10 @@ def _make_epoch_bump(
                 pushed_rows = fx.Int32(0)
                 for expert in fx.range_constexpr(num_local_experts):
                     begin = buffer_load(
-                        segment_res, fx.Int32(expert * num_ranks) + segment_source, vec_width=1, dtype=fx.T.i32
+                        segment_res,
+                        fx.Int32(expert * num_ranks) + segment_source,
+                        vec_width=1,
+                        dtype=fx.T.i32,
                     )
                     next_begin = buffer_load(
                         segment_res, fx.Int32(expert * num_ranks) + next_source, vec_width=1, dtype=fx.T.i32
@@ -589,7 +595,8 @@ def _make_epoch_bump(
                     overlaps = buffer_load(segment_res, slot, vec_width=1, dtype=fx.T.i32) < row_end
                     if const_expr(source < num_ranks - 1):
                         overlaps = overlaps & (
-                            buffer_load(segment_res, slot + fx.Int32(1), vec_width=1, dtype=fx.T.i32) > row_begin
+                            buffer_load(segment_res, slot + fx.Int32(1), vec_width=1, dtype=fx.T.i32)
+                            > row_begin
                         )
                     landed_after = ld(lds_base, slot, scope="workgroup", space=3, dtype=fx.T.i32)
                     if const_expr(source == rank):
@@ -626,7 +633,9 @@ def _make_epoch_bump(
             # a tile's position is the number of tiles that sort before it (ties keep the row order)
             tile_m = thread_index
             while tile_m < real_tiles:
-                own_key = ld(lds_base, fx.Int32(num_segments) + tile_m, scope="workgroup", space=3, dtype=fx.T.i32)
+                own_key = ld(
+                    lds_base, fx.Int32(num_segments) + tile_m, scope="workgroup", space=3, dtype=fx.T.i32
+                )
                 position = fx.Int32(0)
                 other = fx.Int32(0)
                 while other < real_tiles:

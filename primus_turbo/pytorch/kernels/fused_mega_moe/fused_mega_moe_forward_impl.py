@@ -104,7 +104,9 @@ class FusedMegaMoEForwardFlyDSLBackend(KernelBackend):
                 act, w2, handle, topk_indices=topk_flat, layout=layout, keep_dispatched_x=True
             )
         else:
-            y, _ = grouped_gemm_combine_bf16_flydsl_kernel(act, w2, handle, topk_indices=topk_flat, layout=layout)
+            y, _ = grouped_gemm_combine_bf16_flydsl_kernel(
+                act, w2, handle, topk_indices=topk_flat, layout=layout
+            )
             dispatched_x = x.new_empty((0, x.shape[1]))
         # the weighted activation is dW2's operand: kept with the dispatched rows, the backward runs
         # dW2 in the grid of its L2 dgrad, on the CUs that wait for the pushed rows; an empty tensor

@@ -425,7 +425,9 @@ def _make_grouped_gemm_combine(
                     # keep role: every warp copies its stride of the dispatch token buffer's rows
                     keep_stride = _NUM_KEEP_CU * _NUM_WARPS
                     keep_warp = wgrad_block_idx * fx.Int32(_NUM_WARPS) + thread_index // fx.Int32(_WARP)
-                    num_warp_rows = (fx.Int32(keep_rows + keep_stride - 1) - keep_warp) // fx.Int32(keep_stride)
+                    num_warp_rows = (fx.Int32(keep_rows + keep_stride - 1) - keep_warp) // fx.Int32(
+                        keep_stride
+                    )
                     for keep_iter in range(num_warp_rows):
                         keep_row = keep_warp + keep_iter * fx.Int32(keep_stride)
                         keep_off = keep_row * fx.Int32(out_features // 2)  # i32 words
@@ -435,7 +437,9 @@ def _make_grouped_gemm_combine(
                     fx.rocdl.s_waitcnt(0)
                     fx.gpu.barrier()
                     if thread_index == fx.Int32(0):
-                        keep_blocks_done = atomic_add(combine_claim_ptr, fx.Int32(1), fx.Int64(1), scope="agent")
+                        keep_blocks_done = atomic_add(
+                            combine_claim_ptr, fx.Int32(1), fx.Int64(1), scope="agent"
+                        )
                         if keep_blocks_done == fx.Int64(_NUM_KEEP_CU - 1):
                             # the last copy: rearm the counter and release the senders of the next dispatch
                             st(combine_claim_ptr, fx.Int32(1), fx.Int64(0), scope="agent")
@@ -446,7 +450,10 @@ def _make_grouped_gemm_combine(
                     wgrad_tile = xcd_band_remap_pid(wgrad_block_idx, num_wgrad_blocks, 8, _WGRAD_XCD_BAND)
                     group_idx = wgrad_tile // fx.Int32(wgrad_tiles_per_group)
                     wgrad_m, wgrad_n = group_m_tile_decode(
-                        wgrad_tile % fx.Int32(wgrad_tiles_per_group), wgrad_blocks_m, num_tiles_n, _WGRAD_GROUP_M
+                        wgrad_tile % fx.Int32(wgrad_tiles_per_group),
+                        wgrad_blocks_m,
+                        num_tiles_n,
+                        _WGRAD_GROUP_M,
                     )
                     first_row = cast(ld(group_row_offsets_ptr, group_idx, dtype=fx.T.i64), fx.T.i32)
                     num_rows = cast(ld(group_row_counts_ptr, group_idx, dtype=fx.T.i64), fx.T.i32)
@@ -749,7 +756,9 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         assert kept_x.dim() == 2 and kept_x.shape[1] == out_features and kept_x.dtype == torch.bfloat16
     if has_wgrad:
         assert layout == "nn" and wgrad_x.dtype == torch.bfloat16 and wgrad_x.shape[1] == out_features
-        assert (wgrad_x.shape[0] + 1) * out_features * 2 <= 2**31 - 1, "gathered operand exceeds 32-bit offsets"
+        assert (wgrad_x.shape[0] + 1) * out_features * 2 <= 2**31 - 1, (
+            "gathered operand exceeds 32-bit offsets"
+        )
         dw = torch.empty((G, K, out_features), dtype=torch.bfloat16, device=x.device)
 
     _compiled_grouped_gemm_combine(
