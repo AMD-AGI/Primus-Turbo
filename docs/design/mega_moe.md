@@ -151,6 +151,15 @@ six GEMM stages of one step:
   variable-K GEMM then reads it through the same row table.
 - **Shapes:** NT weights, hidden and intermediate multiples of 64 and at least 128 (the tiles take K
   in k-tiles of 128, or 64 when 128 does not divide it, at least two).
+- **Gathered A:** the dispatch + GEMM tiles (L1 forward, L2 dgrad) copy their A rows from the
+  dispatch token buffer with `global_load_async_to_lds_b128`, one per 16 rows of a 256-row tile. These
+  kernels use more than 256 VGPRs, and the compiler may switch the VGPR MSBs (`s_set_vgpr_msb`) right
+  behind such a load without waiting for it to read its operands; on MI455X the load then reads its
+  address from the wrong VGPRs, in some runs only (rows 192-255 of a tile at k-tiles of 128). The tile
+  waits for the operand reads (`s_wait_alu depctr_vm_vsrc(0)`) after the row-index loads, after each
+  k-tile's group of loads, and after every load of the first k-tile, where the switch also falls between
+  two loads of a group. `test_dispatch_gemm_isa_waits_for_operand_reads` checks the compiled code. The
+  waits cost +0.04% on a fused step at EP1 (DeepSeek-V3 shape, 8192 tokens).
 - **`main_grad`:** with `fuse_wgrad_accum_pattern="megatron"` the variable-K GEMMs add into the
   bf16 `main_grad` directly, for weights whose output shape is a whole number of their output tiles.
 
