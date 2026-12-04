@@ -24,45 +24,40 @@ def swiglu_with_mask_fwd_kernel(
     # clamp
     clamp_limit,
     # metas
-    LOAD_WIDTH: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
+    HIDDEN_SIZE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
     HAS_CLAMP: tl.constexpr,
 ):
+    # A persistent grid strides over the rows; each row is walked in BLOCK_N-wide column chunks, so a row of any
+    # width never has to sit in registers at once. Rows row_mask leaves out are not written.
     pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
 
     compute_type = tl.float32
     data_type = x_ptr.dtype.element_ty
-    idx_type = tl.int64
 
-    half_stride_x_token = stride_x_token // 2
-    loop = (num_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
-    for i in range(0, loop):
-        row_idx = (i * BLOCK_SIZE + pid).to(idx_type)
-        row_mask = row_idx < num_tokens
-        col_off = tl.arange(0, LOAD_WIDTH)
-        col_mask = col_off < half_stride_x_token
+    for row in range(pid, num_tokens, num_programs):
+        row_idx = row.to(tl.int64)
+        if tl.load(row_mask_ptr + row_idx) != 0:
+            probs = tl.load(probs_ptr + row_idx * stride_probs_token).to(compute_type)
+            up_ptr = x_ptr + row_idx * stride_x_token
+            down_ptr = up_ptr + HIDDEN_SIZE
+            for col_start in tl.static_range(0, HIDDEN_SIZE, BLOCK_N):
+                col_off = col_start + tl.arange(0, BLOCK_N)
+                mask = col_off < HIDDEN_SIZE
 
-        extra_mask = tl.load(row_mask_ptr + row_idx, mask=row_mask)
-        mask = (row_mask & col_mask) & (extra_mask != 0)
+                up = tl.load(up_ptr + col_off, mask=mask).to(compute_type)
+                down = tl.load(down_ptr + col_off, mask=mask).to(compute_type)
 
-        up_ptr = x_ptr + row_idx * stride_x_token
-        down_ptr = up_ptr + half_stride_x_token
+                if HAS_CLAMP:
+                    limit = clamp_limit.to(compute_type)
+                    up = tl.minimum(up, limit)
+                    down = tl.minimum(tl.maximum(down, -limit), limit)
 
-        up = tl.load(up_ptr + col_off, mask=mask).to(compute_type)
-        down = tl.load(down_ptr + col_off, mask=mask).to(compute_type)
+                up = tl.fdiv(up, (1.0 + tl.exp(-up)))
+                out = up * down * probs
 
-        if HAS_CLAMP:
-            limit = clamp_limit.to(compute_type)
-            up = tl.minimum(up, limit)
-            down = tl.minimum(tl.maximum(down, -limit), limit)
-
-        up = tl.fdiv(up, (1.0 + tl.exp(-up)))
-        out = up * down
-
-        probs = tl.load(probs_ptr + row_idx * stride_probs_token, mask=row_mask)
-        out = out * probs
-
-        tl.store(out_ptr + row_idx * stride_out_token + col_off, out.to(data_type), mask=mask)
+                tl.store(out_ptr + row_idx * stride_out_token + col_off, out.to(data_type), mask=mask)
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -85,75 +80,66 @@ def swiglu_with_mask_bwd_kernel(
     # clamp
     clamp_limit,
     # metas
-    LOAD_WIDTH: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
+    HIDDEN_SIZE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
     HAS_CLAMP: tl.constexpr,
 ):
+    # The layout of swiglu_with_mask_fwd_kernel. A row row_mask leaves out gets a zero probs gradient and no input
+    # gradient.
     pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
 
     compute_type = tl.float32
     grad_x_data_type = grad_x_ptr.dtype.element_ty
     grad_probs_data_type = grad_probs_ptr.dtype.element_ty
-    idx_type = tl.int64
 
-    half_stride_x_token = stride_x_token // 2
-    loop = (num_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
-    for i in range(0, loop):
-        row_idx = (i * BLOCK_SIZE + pid).to(idx_type)
-        row_mask = row_idx < num_tokens
-        col_off = tl.arange(0, LOAD_WIDTH)
-        col_mask = col_off < half_stride_x_token
+    for row in range(pid, num_tokens, num_programs):
+        row_idx = row.to(tl.int64)
+        grad_probs_acc = tl.zeros([BLOCK_N], dtype=compute_type)
+        if tl.load(row_mask_ptr + row_idx) != 0:
+            probs = tl.load(probs_ptr + row_idx * stride_probs_token).to(compute_type)
+            up_ptr = x_ptr + row_idx * stride_x_token
+            down_ptr = up_ptr + HIDDEN_SIZE
+            grad_up_ptr = grad_x_ptr + row_idx * stride_grad_x_token
+            grad_down_ptr = grad_up_ptr + HIDDEN_SIZE
+            for col_start in tl.static_range(0, HIDDEN_SIZE, BLOCK_N):
+                col_off = col_start + tl.arange(0, BLOCK_N)
+                mask = col_off < HIDDEN_SIZE
 
-        extra_mask = tl.load(row_mask_ptr + row_idx, mask=row_mask)
-        mask = (row_mask & col_mask) & (extra_mask != 0)
+                up = tl.load(up_ptr + col_off, mask=mask).to(compute_type)
+                down = tl.load(down_ptr + col_off, mask=mask).to(compute_type)
 
-        up_ptr = x_ptr + row_idx * stride_x_token
-        down_ptr = up_ptr + half_stride_x_token
+                if HAS_CLAMP:
+                    limit = clamp_limit.to(compute_type)
+                    up_kept = up <= limit
+                    down_kept = (down >= -limit) & (down <= limit)
+                    up = tl.minimum(up, limit)
+                    down = tl.minimum(tl.maximum(down, -limit), limit)
 
-        up = tl.load(up_ptr + col_off, mask=mask).to(compute_type)
-        down = tl.load(down_ptr + col_off, mask=mask).to(compute_type)
+                sigmoid = tl.sigmoid(up)
+                silu = sigmoid * up
 
-        if HAS_CLAMP:
-            limit = clamp_limit.to(compute_type)
-            up_kept = up <= limit
-            down_kept = (down >= -limit) & (down <= limit)
-            up = tl.minimum(up, limit)
-            down = tl.minimum(tl.maximum(down, -limit), limit)
+                grad_out = tl.load(grad_out_ptr + row_idx * stride_grad_out_token + col_off, mask=mask).to(
+                    compute_type
+                )
 
-        sigmoid = tl.sigmoid(up)
-        silu = sigmoid * up
+                grad_probs_acc += grad_out * silu * down
 
-        grad_out = tl.load(grad_out_ptr + row_idx * stride_grad_out_token + col_off, mask=mask).to(
-            compute_type
-        )
+                grad_out_with_probs = grad_out * probs
+                grad_down = grad_out_with_probs * silu
+                grad_silu = sigmoid * (1.0 + up * (1.0 - sigmoid))
+                grad_up = grad_out_with_probs * (down * grad_silu)
 
-        grad_probs = grad_out * silu * down
-        grad_probs_sum = tl.sum(grad_probs, dtype=compute_type)
+                if HAS_CLAMP:
+                    grad_up = tl.where(up_kept, grad_up, 0.0)
+                    grad_down = tl.where(down_kept, grad_down, 0.0)
+
+                tl.store(grad_up_ptr + col_off, grad_up.to(grad_x_data_type), mask=mask)
+                tl.store(grad_down_ptr + col_off, grad_down.to(grad_x_data_type), mask=mask)
 
         tl.store(
             grad_probs_ptr + row_idx * stride_grad_probs_token,
-            grad_probs_sum.to(grad_probs_data_type),
-            mask=row_mask,
-        )
-
-        probs = tl.load(probs_ptr + row_idx * stride_probs_token, mask=row_mask).to(compute_type)
-
-        grad_out_with_probs = grad_out * probs
-        grad_down = grad_out_with_probs * silu
-        grad_silu = sigmoid * (1.0 + up * (1.0 - sigmoid))
-        grad_up = grad_out_with_probs * (down * grad_silu)
-
-        if HAS_CLAMP:
-            grad_up = tl.where(up_kept, grad_up, 0.0)
-            grad_down = tl.where(down_kept, grad_down, 0.0)
-
-        tl.store(
-            grad_x_ptr + row_idx * stride_grad_x_token + col_off, grad_up.to(grad_x_data_type), mask=mask
-        )
-        tl.store(
-            grad_x_ptr + row_idx * stride_grad_x_token + stride_grad_x_token // 2 + col_off,
-            grad_down.to(grad_x_data_type),
-            mask=mask,
+            tl.sum(grad_probs_acc, dtype=compute_type).to(grad_probs_data_type),
         )
 
 
