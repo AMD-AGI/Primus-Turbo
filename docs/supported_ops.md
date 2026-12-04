@@ -77,7 +77,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 | `flash_attn_fp8_func` | FP8 | ✅ | ✅ | — | |
 | `flash_attn_usp_func`, `flash_attn_varlen_usp_func`, `flash_attn_fp8_usp_func` | BF16 / FP8 | ✅ | ✅ | — | Context parallelism: ring + all-to-all (USP) |
 | `flash_attn_agkv_func` | BF16 | — | ✅ | — | Context parallelism with all heads on every rank: K / V all-gather and gradient reduce-scatter inside the attention kernels; causal GQA, head dim 64 / 128, sbhd, one node |
-| `sparse_mla_func` | BF16 | ✅ | ✅ | ✅ | DeepSeek sparse MLA |
+| `sparse_mla_func` | BF16 | ✅ | ✅ | ✅ | DeepSeek sparse MLA. `has_rope=True` scores the rope columns too (DeepSeek-V3.2 / GLM-5.3 form): gfx950 only |
 
 ### 2.4 MoE
 
@@ -178,7 +178,7 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `flash_attn_func` | FLYDSL (gfx950: causal, head dim 64/128, sbhd, and DeepSeek-V3 MLA 192/128 (causal BF16, seqlen a multiple of 256, no window or deterministic mode); gfx1250: head dim 64/128 GQA (full, causal, or causal with a sliding window `window_size=(left, 0)`) and DeepSeek-V3 MLA 192/128, the MLA backward keeping its dS scratch within `PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB` MiB (default 5120) unless one head's needs more, or on HipKittens kernels with `PRIMUS_TURBO_MLA_BWD_IMPL=hk` where seqlen_q % 384 is 0 or 256), AITER (general fallback; default on gfx942), HIPKITTENS (gfx950, causal, sbhd), GLUON (gfx950; backward for head dim 128 self-attention with seqlen a multiple of 256, default scale, no deterministic mode; fwd only otherwise), TRITON (gfx1250) |
 | `flash_attn_varlen_func` | FLYDSL (gfx950), AITER |
 | `flash_attn_fp8_func` | TRITON |
-| `sparse_mla_func` | FLYDSL (gfx950, gfx1250), TRITON |
+| `sparse_mla_func` | FLYDSL (gfx950, gfx1250; `has_rope=True` on gfx950 with 64 heads), TRITON (`has_rope=True` in the forward only) |
 | `moe_permute`, `moe_unpermute` | TRITON, TURBO |
 | `moe_dispatch`, `moe_combine` | TURBO, DEEP_EP |
 | MegaMoE (`fused_mega_moe*`) | FLYDSL |
