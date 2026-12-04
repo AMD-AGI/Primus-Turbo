@@ -372,12 +372,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("dispatch", &sdma_ep::Dispatcher::dispatch)
         .def("replay", &sdma_ep::Dispatcher::replay)
         .def("wait", &sdma_ep::Dispatcher::wait)
+        .def("counts", &sdma_ep::Dispatcher::counts)
         .def("permuted_probs", &sdma_ep::Dispatcher::permuted_probs)
         .def("combine", &sdma_ep::Dispatcher::combine)
         .def("combine_post", &sdma_ep::Dispatcher::combine_post)
         .def("combine_final", &sdma_ep::Dispatcher::combine_final)
         .def("consumed", &sdma_ep::Dispatcher::consumed)
         .def("overflow_flag", &sdma_ep::Dispatcher::overflow_flag)
+        .def("set_stream", &sdma_ep::Dispatcher::set_stream)
+        .def("expert_flags", &sdma_ep::Dispatcher::expert_flags)
+        .def("expert_flag_target", &sdma_ep::Dispatcher::expert_flag_target)
         .def("destroy", &sdma_ep::Dispatcher::destroy)
         .def_static("ctrl_bytes", &sdma_ep::Dispatcher::ctrl_bytes);
 #endif

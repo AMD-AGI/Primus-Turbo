@@ -80,8 +80,7 @@ void Dispatcher::replay(const at::Tensor &x, int64_t epoch, int64_t route_epoch)
                at::cuda::getCurrentCUDAStream());
 }
 
-void Dispatcher::wait(int64_t epoch, int64_t route_epoch, at::Tensor &group_lens,
-                      at::Tensor &group_offs) {
+void Dispatcher::check_groups(const at::Tensor &group_lens, const at::Tensor &group_offs) const {
     PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
     const int64_t local = config_.num_experts / config_.num_ranks;
     PRIMUS_TURBO_CHECK(group_lens.is_cuda() && group_lens.scalar_type() == at::kLong &&
@@ -90,8 +89,20 @@ void Dispatcher::wait(int64_t epoch, int64_t route_epoch, at::Tensor &group_lens
     PRIMUS_TURBO_CHECK(group_offs.is_cuda() && group_offs.scalar_type() == at::kLong &&
                            group_offs.numel() == local + 1 && group_offs.is_contiguous(),
                        "group_offs: contiguous int64 [num_local_experts + 1]");
+}
+
+void Dispatcher::wait(int64_t epoch, int64_t route_epoch, at::Tensor &group_lens,
+                      at::Tensor &group_offs) {
+    check_groups(group_lens, group_offs);
     ep::wait(engine_, (uint64_t) epoch, (uint64_t) route_epoch, group_lens.data_ptr<int64_t>(),
              group_offs.data_ptr<int64_t>(), at::cuda::getCurrentCUDAStream());
+}
+
+void Dispatcher::counts(int64_t epoch, int64_t route_epoch, at::Tensor &group_lens,
+                        at::Tensor &group_offs) {
+    check_groups(group_lens, group_offs);
+    ep::counts(engine_, (uint64_t) epoch, (uint64_t) route_epoch, group_lens.data_ptr<int64_t>(),
+               group_offs.data_ptr<int64_t>(), at::cuda::getCurrentCUDAStream());
 }
 
 void Dispatcher::permuted_probs(int64_t epoch, at::Tensor &out) {
@@ -182,6 +193,24 @@ at::Tensor Dispatcher::overflow_flag() const {
     PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
     return at::from_blob(ep::overflow_flag(engine_), {1},
                          at::TensorOptions().dtype(at::kInt).device(at::kCUDA, device_));
+}
+
+void Dispatcher::set_stream(bool on, int64_t group) {
+    PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
+    ep::set_stream(engine_, on, (int) group);
+    stream_group_ = group;
+}
+
+at::Tensor Dispatcher::expert_flags() const {
+    PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
+    const int64_t local = config_.num_experts / config_.num_ranks;
+    return at::from_blob(ep::expert_flags(engine_), {2, local / stream_group_}, {local, 1},
+                         at::TensorOptions().dtype(at::kLong).device(at::kCUDA, device_));
+}
+
+int64_t Dispatcher::expert_flag_target(int64_t epoch) const {
+    PRIMUS_TURBO_CHECK(engine_ != nullptr, "dispatcher destroyed");
+    return (int64_t) ep::expert_flag_target(engine_, (uint64_t) epoch);
 }
 
 int64_t Dispatcher::ctrl_bytes(int64_t num_ranks, int64_t num_experts, int64_t max_tokens,

@@ -116,4 +116,17 @@ void consumed(Engine *engine, uint64_t epoch, hipStream_t stream);
 // that epoch were not written.
 int *overflow_flag(Engine *engine);
 
+// Streaming, for the dispatches and replays after it (default off): the engines post the local
+// experts in order and, once a receiver has every source's rows of local experts [k * group,
+// (k + 1) * group) of epoch e, its expert flag [e & 1][k] reaches expert_flag_target(e), so a
+// consumer can start on them before wait. No dedup and no CU copy of this rank's own rows. wait is
+// still needed (for the combine metadata and the order of epochs), but can run after the consumer;
+// counts (same arguments as wait) writes group_lens / offs as soon as every source's counts are
+// known, without waiting for the rows.
+void      set_stream(Engine *engine, bool on, int group);
+void      counts(Engine *engine, uint64_t epoch, uint64_t route_epoch, int64_t *group_lens,
+                 int64_t *group_offs, hipStream_t stream);
+uint64_t *expert_flags(Engine *engine); // device uint64 [2][num_experts / num_ranks], this rank's
+uint64_t  expert_flag_target(Engine *engine, uint64_t epoch);
+
 } // namespace primus_turbo::sdma_ep

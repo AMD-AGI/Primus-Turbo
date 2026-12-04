@@ -105,6 +105,8 @@ class SdmaEpDispatcher:
         num_queues: int = 16,
         recv_rows: Optional[int] = None,
         combine: bool = False,
+        stream: bool = False,
+        stream_group: int = 1,
     ):
         """
         Args:
@@ -120,6 +122,10 @@ class SdmaEpDispatcher:
             combine: also allocate for ``combine`` (bf16 only): every rank's combine receive buffer
                 (2 * world * max_tokens rows plus fp32 prob gradients, uncached) and a partial buffer
                 of the same size.
+            stream: the queues post the local experts in order and count, per receiver and group
+                of ``stream_group`` local experts, the slices landed in ``expert_flags()``, so a
+                consumer can start on a group before ``wait`` (see ``counts``). Every row then goes
+                by SDMA, once per (token, expert).
 
         The dispatchers of a process share its SDMA queues: drive all of them from one stream.
         ROCr's own SDMA copies (e.g. non-blocking host-to-device copies) run on the same engines,
@@ -177,6 +183,11 @@ class SdmaEpDispatcher:
             crecv_ptrs,
             part_ptr,
         )
+        self.stream, self.stream_group = stream, stream_group
+        self._flags = None
+        if stream:
+            self._impl.set_stream(True, stream_group)
+            self._flags = self._impl.expert_flags()
         recv = self._symm.get_buffer(rank, (2, recv_rows, hidden), dtype)
         self._recv = [recv[0], recv[1]]
         self._lens = [torch.zeros(self.num_local_experts, dtype=torch.int64, device=dev) for _ in range(2)]
@@ -243,6 +254,31 @@ class SdmaEpDispatcher:
         p = e & 1
         self._impl.wait(e, self._route[p], self._lens[p], self._offs[p])
         return SdmaEpRecv(e, self._recv[p], self._lens[p], self._offs[p])
+
+    def counts(self) -> SdmaEpRecv:
+        """``stream=True``: what ``wait`` returns for the oldest epoch not yet waited for, once
+        every source's counts are known. The rows of local expert x are there once
+        ``expert_flags()[epoch & 1, x // stream_group]`` reaches ``expert_flag_target(epoch)``;
+        ``wait`` is still needed afterwards (it then returns at once)."""
+        if not self.stream:
+            raise RuntimeError("created without stream=True")
+        if self._waited >= self._dispatched:
+            raise RuntimeError("nothing dispatched to wait for")
+        e = self._waited + 1
+        p = e & 1
+        self._impl.counts(e, self._route[p], self._lens[p], self._offs[p])
+        return SdmaEpRecv(e, self._recv[p], self._lens[p], self._offs[p])
+
+    def expert_flags(self) -> torch.Tensor:
+        """``stream=True``: int64 [2, num_local_experts // stream_group] on the device, by parity
+        of the epoch."""
+        if not self.stream:
+            raise RuntimeError("created without stream=True")
+        return self._flags
+
+    def expert_flag_target(self, epoch: int) -> int:
+        """The value ``expert_flags()[epoch & 1]`` reaches once an expert's rows of epoch landed."""
+        return self._impl.expert_flag_target(epoch)
 
     def permuted_probs(self, epoch: int) -> torch.Tensor:
         """fp32 [recv_rows]: the prob of the (token, k) received at each row of a waited dispatch

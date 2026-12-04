@@ -18,6 +18,11 @@
 //          and again at the end.
 // When rows and x are 16-byte aligned, the rows this rank receives from itself are not packets: a
 // second kernel copies them with the CUs while the engines move the others.
+// Streaming (set_stream): every row is a packet, without dedup, and queue i walks the local experts
+// in order instead, each one over the receivers from me + i. Local experts go in groups of G: after
+// its slice of (receiver g, last local expert of group k) one ATOMIC add into g's expert flag
+// (parity p, k). A flag holds NR * Q per epoch of its parity, so a kernel reading the rows of group
+// k (the grouped GEMM) waits for that instead of wait.
 // With combine (dedup: 16-byte rows), a token's row goes to another rank once, to its first entry
 // there; the blocks of that rank's wait after the first copy it into the token's other entries
 // there as each (source, queue)'s rows land. wait spins until the word of every (source, queue) of
@@ -90,18 +95,20 @@ using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 
 struct CtrlLayout {
     // Byte offsets in the control block: arrive [2][kMaxRanks][kMaxQueues] of uint64 (the arrivals
-    // of every epoch of a parity from each (source, queue)). Combine only: carrive
+    // of every epoch of a parity from each (source, queue)); eflag [2][e / nr] of uint64 (streaming:
+    // the slices of every epoch of a parity landed per group of local experts). Combine only: carrive
     // [kMaxRanks][2][kMaxQueues] of uint32 (the last combine epoch each (rank, phase, queue)
     // signaled here); ntok [2][ranks] (epoch << 32 | tokens of that source); meta
     // [2][ranks][max_tokens * topk] of uint2 (expert << 22 | slot or kNoExpert, prob bits), written
     // by each source into its own slot here and copied by its engines into the same slot of every
     // other rank.
-    uint64_t arrive = 0, cons = 0, carrive = 0, ntok = 0, meta = 0, bytes = 0;
+    uint64_t arrive = 0, cons = 0, eflag = 0, carrive = 0, ntok = 0, meta = 0, bytes = 0;
     CtrlLayout() = default;
     CtrlLayout(int nr, int e, int tmax, int k, bool combine) {
         arrive       = (2ull * nr * e * 8 + 255) / 256 * 256;
         cons         = arrive + 2ull * kMaxRanks * kMaxQueues * 8;
-        uint64_t end = cons + nr * kSlot;
+        eflag        = (cons + nr * kSlot + 255) / 256 * 256;
+        uint64_t end = eflag + 2ull * (e / nr) * 8;
         if (combine) {
             carrive = end;
             ntok    = carrive + kMaxRanks * 2 * kMaxQueues * 4;
@@ -134,6 +141,8 @@ struct Args {
     uint64_t        recv_peer[kMaxRanks];
     uint64_t        arrive_peer[kMaxRanks];
     uint64_t        cons_peer[kMaxRanks];
+    int             stream, G; // streaming walk and expert flags, G local experts per flag (see the top)
+    uint64_t        eflag_peer[kMaxRanks];
     // Combine (combine == 0: unused).
     int combine;
     int dedup; // one row per (token, other rank) on the wire; the receiver's wait fills the rest
@@ -415,8 +424,21 @@ __device__ void post(const Args &a, const int i) {
     }
     __syncthreads();
     // Queue i walks the receivers from me + i on: at any time the queues of every rank spread over
-    // all receivers instead of all sending to the same one. n and pre are indexed by walk position.
+    // all receivers instead of all sending to the same one. n and pre are indexed by walk position:
+    // every expert of a receiver, then the next receiver (streaming: every receiver of a local
+    // expert, then the next local expert).
     const int shift = (a.me + i) % a.NR * a.El;
+    auto      wpos  = [&](int e) {
+        return a.stream ? e % a.El * a.NR + ((e / a.El - a.me - i) % a.NR + a.NR) % a.NR
+                              : (e + a.E - shift) % a.E;
+    };
+    // Streaming: the flag ATOMICs of walk positions [0, pos), one per receiver after each group.
+    auto flags_before = [&](int pos) -> uint32_t {
+        if (!a.stream)
+            return 0;
+        const int l = pos / a.NR;
+        return l / a.G * a.NR + (l % a.G == a.G - 1 ? pos % a.NR : 0);
+    };
 #pragma unroll
     for (int u = 0; u < kPerThread; u++) {
         const int e = threadIdx.x + u * kThreads;
@@ -427,8 +449,8 @@ __device__ void post(const Args &a, const int i) {
         // Slice (i + e) % Q of the expert's rows: the last slice is the largest, so it rotates over
         // the queues instead of always landing on queue Q - 1.
         const uint32_t slice       = (i + e) % a.Q;
-        lo[e]                      = (uint32_t) ((uint64_t) c * slice / a.Q);
-        n[(e + a.E - shift) % a.E] = (uint32_t) ((uint64_t) c * (slice + 1) / a.Q) - lo[e];
+        lo[e]      = (uint32_t) ((uint64_t) c * slice / a.Q);
+        n[wpos(e)] = (uint32_t) ((uint64_t) c * (slice + 1) / a.Q) - lo[e];
         dst[e]                     = a.recv_peer[g] +
                  ((uint64_t) p * a.cap + base[e] - base[g * a.El] + below[u] + lo[e]) * a.row;
     }
@@ -450,8 +472,8 @@ __device__ void post(const Args &a, const int i) {
         nmeta += meta_chunks(w);
     if (threadIdx.x == 0) {
         // Room for every row; with dedup fewer are written and w advances past those only.
-        const uint64_t bytes =
-            (uint64_t) (rows + nmeta) * kCopyDwords * 4 + (uint64_t) a.NR * kAtomicDwords * 4;
+        const uint64_t bytes = (uint64_t) (rows + nmeta) * kCopyDwords * 4 +
+                               (uint64_t) (a.NR + flags_before(a.E)) * kAtomicDwords * 4;
         const uint64_t w = q.w;
         while (w + bytes - load_sys(q.rptr) > q.ring_bytes)
             spin_pause();
@@ -479,6 +501,17 @@ __device__ void post(const Args &a, const int i) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     const uint64_t mask = q.ring_bytes / 4 - 1;
     const int      lane = kittens::laneid(), wave = kittens::warpid();
+    // Streaming: the flag ATOMIC of a group's last walk positions follows their rows.
+    if (a.stream)
+        for (int l = threadIdx.x; l < a.E; l += kThreads)
+            if (l / a.NR % a.G == a.G - 1)
+                put_atomic_add64(q.ring,
+                                 start_dw + (uint64_t) pre[l + 1] * kCopyDwords +
+                                     (uint64_t) flags_before(l) * kAtomicDwords,
+                                 mask,
+                                 a.eflag_peer[(a.me + i + l % a.NR) % a.NR] +
+                                     ((uint64_t) p * a.El + l / a.NR / a.G) * 8,
+                                 1);
     // Writes the metadata copies of walk position w from dword at on; returns the dword after.
     auto meta_copies = [&](int w, uint64_t at) {
         const uint64_t src = (uint64_t) meta_of(a, p, a.me);
@@ -505,11 +538,11 @@ __device__ void post(const Args &a, const int i) {
     uint32_t packets = 0;
     for (uint32_t j0 = 0; j0 < rows; j0 += kThreads) {
         const uint32_t j = j0 + threadIdx.x;
-        int            e = 0, wj = 0;
+        int            e = 0, wj = 0, l = 0;
         uint32_t       k = 0, t = 0;
         bool           keep = false;
         if (j < rows) {
-            int l = 0, h = a.E; // last position with pre[l] <= j
+            int h = a.E; // l: last position with pre[l] <= j
             while (h - l > 1) {
                 const int m = (l + h) / 2;
                 if (pre[m] <= j)
@@ -517,8 +550,8 @@ __device__ void post(const Args &a, const int i) {
                 else
                     h = m;
             }
-            e    = (l + shift) % a.E;
-            wj   = l / a.El;
+            wj   = a.stream ? l % a.NR : l / a.El;
+            e    = a.stream ? (a.me + i + wj) % a.NR * a.El + l / a.NR : (l + shift) % a.E;
             k    = j - pre[l];
             t    = a.idx[(size_t) e * a.Tmax + lo[e] + k];
             keep = !(a.dedup && (t & kRepeat) && e / a.El != a.me);
@@ -537,8 +570,10 @@ __device__ void post(const Args &a, const int i) {
         }
         if (keep)
             put_copy_linear(q.ring,
-                            start_dw + (uint64_t) (packets + before) * kCopyDwords + xoff[wj], mask,
-                            a.src + (uint64_t) t * a.row, dst[e] + (uint64_t) k * a.row, a.row);
+                            start_dw + (uint64_t) (packets + before) * kCopyDwords + xoff[wj] +
+                                (uint64_t) flags_before(l) * kAtomicDwords,
+                            mask, a.src + (uint64_t) t * a.row, dst[e] + (uint64_t) k * a.row,
+                            a.row);
         packets += total;
         if (early && threadIdx.x < a.NR) {
             const uint32_t b = pre[(threadIdx.x + 1) * a.El]; // end of walk position threadIdx.x
@@ -552,7 +587,12 @@ __device__ void post(const Args &a, const int i) {
                 int done = 0; // walk positions whose arrival is written (early)
                 while (early && pre[(done + 1) * a.El] <= kThreads)
                     done++;
-                const uint64_t w = (start_dw + (uint64_t) packets * kCopyDwords + xoff[done]) * 4;
+                int flagged = 0; // streaming: walk positions whose rows and flag are written
+                while (a.stream && flagged < a.E && pre[flagged + 1] <= packets)
+                    flagged++;
+                const uint64_t w = (start_dw + (uint64_t) packets * kCopyDwords + xoff[done] +
+                                    (uint64_t) flags_before(flagged) * kAtomicDwords) *
+                                   4;
                 store_sys(q.wptr, w);
                 __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
                 store_sys(q.doorbell, w);
@@ -561,7 +601,8 @@ __device__ void post(const Args &a, const int i) {
             __syncthreads(); // step_kept is rewritten by the next step
         }
     }
-    uint64_t end = start_dw + (uint64_t) packets * kCopyDwords;
+    uint64_t end = start_dw + (uint64_t) packets * kCopyDwords +
+                   (uint64_t) flags_before(a.E) * kAtomicDwords;
     if (early) {
         if (rows == 0 && threadIdx.x < a.NR)
             arrival(threadIdx.x);
@@ -1434,14 +1475,17 @@ public:
         a.El = c.num_experts / c.num_ranks, a.K = c.num_topk, a.Tmax = c.max_tokens;
         a.row = (uint32_t) c.row_bytes, a.cap = c.recv_rows;
         a.dedup  = c.combine && c.row_bytes % 16 == 0; // the receiver needs the metadata
+        a.G      = 1;
         a.mat    = (uint64_t *) ctrl_ptrs[c.rank];
         a.arrive = (const uint64_t *) (ctrl_ptrs[c.rank] + L.arrive);
         a.cons   = (const uint64_t *) (ctrl_ptrs[c.rank] + L.cons);
+        eflag    = (uint64_t *) (ctrl_ptrs[c.rank] + L.eflag);
         for (int g = 0; g < c.num_ranks; g++) {
             a.mat_peer[g]    = ctrl_ptrs[g];
             a.recv_peer[g]   = recv_ptrs[g];
             a.arrive_peer[g] = ctrl_ptrs[g] + L.arrive;
             a.cons_peer[g]   = ctrl_ptrs[g] + L.cons + c.rank * kSlot;
+            a.eflag_peer[g]  = ctrl_ptrs[g] + L.eflag;
         }
         PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
     }
@@ -1465,13 +1509,14 @@ public:
     uint64_t                   last_routing = 0; // epoch of the latest dispatch (lists in idx)
     int                        last_tokens  = 0; // its token count
     int                        num_cus      = 1;
+    uint64_t                  *eflag        = nullptr; // this rank's expert flags [2][El]
     std::shared_ptr<QueuePool> pool;
 };
 
 namespace {
 
 bool local_cu(const Args &a, const void *x) {
-    return a.row % 16 == 0 && (uintptr_t) x % 16 == 0;
+    return !a.stream && a.row % 16 == 0 && (uintptr_t) x % 16 == 0;
 }
 
 void launch_local_copy(const Engine *engine, const Args &a, uint64_t max_rows, hipStream_t stream) {
@@ -1565,6 +1610,17 @@ void wait(Engine *engine, uint64_t epoch, uint64_t route_epoch, int64_t *group_l
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
+void counts(Engine *engine, uint64_t epoch, uint64_t route_epoch, int64_t *group_lens,
+            int64_t *group_offs, hipStream_t stream) {
+    Args a   = engine->a;
+    a.epoch  = epoch;
+    a.rtag   = route_epoch;
+    a.rp     = route_epoch & 1;
+    a.replay = epoch != route_epoch;
+    wait_kernel<<<1, kThreads, 0, stream>>>(a, 0, group_lens, group_offs);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
 void permuted_probs(Engine *engine, uint64_t epoch, float *out, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(engine->cfg.combine, "the engine was created without combine");
     Args a  = engine->a;
@@ -1620,6 +1676,23 @@ void consumed(Engine *engine, uint64_t epoch, hipStream_t stream) {
 
 int *overflow_flag(Engine *engine) {
     return engine->a.overflow;
+}
+
+void set_stream(Engine *engine, bool on, int group) {
+    const Config &c = engine->cfg;
+    PRIMUS_TURBO_CHECK(group >= 1 && engine->a.El % group == 0, "stream group ", group,
+                       " does not divide the ", engine->a.El, " local experts");
+    engine->a.stream = on;
+    engine->a.G      = group;
+    engine->a.dedup  = !on && c.combine && c.row_bytes % 16 == 0;
+}
+
+uint64_t *expert_flags(Engine *engine) {
+    return engine->eflag;
+}
+
+uint64_t expert_flag_target(Engine *engine, uint64_t epoch) {
+    return ((epoch + (epoch & 1)) >> 1) * engine->a.NR * engine->a.Q;
 }
 
 } // namespace primus_turbo::sdma_ep
