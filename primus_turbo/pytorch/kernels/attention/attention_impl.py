@@ -40,7 +40,7 @@ from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx950_mla_impl imp
     flydsl_gfx950_mla_unsupported_reason,
     mla_bshd_native,
 )
-from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_impl import (
+from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_mha_impl import (
     flash_attn_flydsl_gfx1250_forward_impl,
     flydsl_gfx1250_unsupported_reason,
 )

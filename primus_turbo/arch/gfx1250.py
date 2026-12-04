@@ -42,7 +42,7 @@ KERNELS = {
 
 # Implementation-layer modules (primus_turbo/pytorch/kernels): what the ops call on gfx1250.
 IMPLS = {
-    "attention.mha.flydsl": "primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_impl",
+    "attention.mha.flydsl": "primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_mha_impl",
     "attention.mla.flydsl": "primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_mla_impl",
     "attention.mla.hipkittens": "primus_turbo.pytorch.kernels.attention.attention_hipkittens_gfx1250_mla_impl",
     "mega_moe.bf16": "primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_impl",
