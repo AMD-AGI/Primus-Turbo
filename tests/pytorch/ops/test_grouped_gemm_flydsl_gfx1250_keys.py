@@ -294,6 +294,48 @@ def test_vk_cluster_gate_needs_whole_persistent_rounds(name):
     )
 
 
+def _experts_per_cluster(n_blocks_n, n_blocks_k, G, persist, mc, num_xcd, xcd_band):
+    """The experts each cluster of the variable-K persistent walk visits: cluster c takes the cluster tiles
+    c, c + persist / mc, ... through `_xcd_band_remap`, and a cluster tile belongs to expert tile // (its tiles)."""
+    c_per = n_blocks_n * n_blocks_k // mc
+    c_total, c_step, band = G * c_per, persist // mc, xcd_band // mc
+    span = band * num_xcd
+    n_full = c_total // span * span if band > 0 else 0
+
+    def remap(raw):
+        if num_xcd <= 1 or n_full == 0 or raw >= n_full:
+            return raw
+        s, r = divmod(raw, span)
+        return s * span + (r % num_xcd) * band + r // num_xcd
+
+    return [len({remap(c + t * c_step) // c_per for t in range(c_total // c_step)}) for c in range(c_step)]
+
+
+@pytest.mark.parametrize("name", sorted(VK_SHAPES))
+def test_variable_k_group_takes_a_narrow_band_under_skew(name):
+    """A variable-K tile runs one k-step per BLOCK_K rows of its expert, so under skewed routing a cluster's time
+    is the rows of the experts its walk visits, and the slowest cluster sets the kernel's. The band the walk takes
+    when an expert holds more than 1.25x the mean rows -- ``xcd_band_skew`` where the group names one, else
+    ``xcd_band`` -- is narrow enough that every cluster visits as many experts as it has rounds, up to G, at every
+    tier and expert count the group serves. A skew band is narrower than the wide band, whose L2 locality wins at
+    near-balanced routing, and a whole number of clusters."""
+    out_m, out_n = VK_SHAPES[name]
+    tile = gg._pick_variable_k_config(out_m, out_n, KEYED_AVG_M, True)
+    n_blocks_n, n_blocks_k = -(-out_m // tile[0]), -(-out_n // tile[1])
+    for avg_m in gg._DSV3_TUNED_AVG_M:
+        stack = _keyed_group("vk", out_m, out_n, avg_m)
+        mc = stack["mc_m"] * stack["mc_n"]
+        skew, wide = stack["xcd_band_skew"], stack["xcd_band"]
+        if skew:
+            assert skew < wide and skew % mc == 0 and stack["num_xcd"] > 1, (avg_m, skew, wide)
+        for G in (8, 16, 32, 64):
+            rounds = G * n_blocks_n * n_blocks_k // stack["persist"]
+            reach = _experts_per_cluster(
+                n_blocks_n, n_blocks_k, G, stack["persist"], mc, stack["num_xcd"], skew or wide
+            )
+            assert min(reach) == min(G, rounds), (avg_m, G, min(reach), rounds)
+
+
 @pytest.mark.parametrize(
     "kind, name, a, b, tile", [d for d in DELIVERY if d[0] != "vk"], ids=[i for i in _IDS if "vk" not in i]
 )
