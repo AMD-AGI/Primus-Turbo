@@ -49,6 +49,8 @@ __all__ = [
     "grouped_quantize_fp4",
     "grouped_quantize_fp4_with_trans",
     "grouped_dequantize_fp4",
+    "set_sr_seed",
+    "sr_step_seed",
 ]
 
 
@@ -641,3 +643,37 @@ def grouped_dequantize_fp4(
         return dequantize_mxfp4_impl(x, out_dtype, axis, block_size, scale_inv)
     else:
         raise NotImplementedError(f"Unknown granularity {granularity}")
+
+
+_MASK64 = (1 << 64) - 1
+
+
+def _splitmix64(x: int) -> int:
+    x = (x + 0x9E3779B97F4A7C15) & _MASK64
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return x ^ (x >> 31)
+
+
+def sr_step_seed(run_seed: int, rank: int, iteration: int) -> int:
+    """Base seed for one training step's MXFP4 stochastic rounding (pass it to :func:`set_sr_seed`).
+
+    Distinct per rank, so data-parallel ranks' rounding errors stay uncorrelated and average out in the
+    all-reduce; the same seed again when a run resumes at that iteration.
+    """
+    h = _splitmix64(run_seed & _MASK64)
+    h = _splitmix64(h ^ (rank & _MASK64))
+    return _splitmix64(h ^ (iteration & _MASK64))
+
+
+@torch.compiler.disable
+def set_sr_seed(seed: int) -> None:
+    """Set the MXFP4 stochastic-rounding base seed (HIP and FlyDSL quantizers) and restart the launch count.
+
+    SR launch k after this call uses hash(seed, k). Call it once per step, e.g. with
+    ``sr_step_seed(run_seed, global_rank, iteration)``. Without a call the base seed is the global rank
+    from the launcher environment (0 if unset). Runs eagerly under torch.compile (a graph break), and a
+    captured HIP graph replays the seeds it captured.
+    """
+    seed &= _MASK64
+    torch.ops.primus_turbo_cpp_extension.set_sr_seed(seed - (1 << 64) if seed >= 1 << 63 else seed)

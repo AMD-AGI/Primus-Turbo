@@ -145,6 +145,11 @@ inline int mxfp4_scale_rounding_bias(const int64_t mode) {
 
 } // namespace detail
 
+// MXFP4 stochastic-rounding seeds: sr_next_seed() takes one per SR launch, sr_set_base_seed()
+// sets the base and restarts the count (see sr_seed.cu).
+void     sr_set_base_seed(uint64_t base);
+uint32_t sr_next_seed();
+
 template <typename DType>
 void quantize_mxfp4_dual_impl(const DType *input, dtype::float4x2_e2m1 *rowwise_output,
                               uint8_t *rowwise_scale, dtype::float4x2_e2m1 *colwise_output,
