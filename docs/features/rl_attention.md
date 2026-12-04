@@ -92,18 +92,15 @@ overrides them key by key. 0 or `auto` means the default.
 | `TILE_SIZE` | yes | KV tile per inner step (default 64, 32 for D > 128) |
 | `SEGMENT_SIZE` | yes | KV segment length, the split-KV unit (default 1024) |
 | `BACKEND` | yes | `TRITON` (default) or `FLYDSL` (gfx950), see [Backends](#backends) |
-| `SCORE_SCALE` | yes | FLYDSL: `fp32` (default) scales each score in fp32 after the QK MFMA (max error vs fp32 0.015 on logits in the hundreds); `bf16` pre-scales Q in bf16 as Turbo's stock FlyDSL forward does: up to ~1 off on such logits, and on MI355X only 3-5% faster at D=128 (training forward and prefill; decode unchanged) and 0-5% slower at D=64, since the segment state dominates. TRITON takes `fp32` only |
+| `SCORE_SCALE` | yes | FLYDSL: `fp32` (default) scales scores in fp32 after the QK MFMA; `bf16` pre-scales Q in bf16 as the stock FlyDSL forward does: 3-5% faster at D=128, less accurate on logits in the hundreds. TRITON: `fp32` only |
 | `MODE` | no | `auto`, `fused` (one pass) or `split` (split-KV + reduce) |
-| `SPLIT_PROGRAMS` | no | `FLYDSL`: split-KV programs per (sequence, query block, KV head). 0: about 8 programs per CU from the batch, and at least `max_seqlen_k / SEGMENT_SIZE / 8`. Each program walks a run of `ceil(segments / programs)` of its sequence's own segments, computed on the GPU, so a HIP graph captured at a graph-safe `max_seqlen_k` still splits a short context finely |
+| `SPLIT_PROGRAMS` | no | `FLYDSL`: split-KV programs per (sequence, query block, head); 0 = about 8 per CU. Each walks a run of its sequence's own segments, computed on the GPU |
 | `PACK` | no | `FLYDSL`: `auto`, `on` or `off`, rows as (token, head) of one query group |
 | `WAVE_ROWS` | no (*) | `FLYDSL`: rows per wave, 16 (default, 16x16x32 MFMAs) or 32 (32x32x16, opt-in) |
 | `BLOCK_M`, `num_warps`, `num_stages`, `waves_per_eu` | no | Schedule only |
 
-(*) `WAVE_ROWS` 16 and 32 gave identical bits on MI355X in every test (bf16 16x16x32 and 32x32x16 MFMA
-chains, including adversarial inputs, and the full test suite run with each); 32 is an opt-in whose bit
-equality rests on that measurement. 16 rows cut the FLYDSL decode geomean 6% (64 x 4k 241 -> 226 us,
-32 x 32k 819 -> 784 us) and cost 2-6% on the training forward (Llama-3-8B 8 x 4096: 1.43 -> 1.48 ms;
-forward + backward +0.4%).
+(*) `WAVE_ROWS` 16 and 32 gave identical bits in every test on MI355X (MFMA chains with the same k
+order); 32 is an opt-in whose bit equality rests on that measurement.
 
 **Keys that change bits must be identical in the rollout and the training process**; setting the
 same environment variable in both is the simplest way. The others may differ per call and per
@@ -113,8 +110,8 @@ Two more options set training accuracy, not the forward output's bits:
 
 | Key | Bits change | Meaning |
 |---|---|---|
-| `LSE` | no | FLYDSL training forward: `fast` (default) takes the LSE from the row sum of the bf16-rounded probabilities (up to ~1.5e-3 off); `exact` also keeps an fp32 row sum for it (~6e-6), +2-4% forward time, same output bits. Needed for dsink within 1e-4 on FLYDSL (with `DSINK=exact`). TRITON's LSE is always exact |
-| `DSINK` | no | backward with sinks on the FlyDSL backward (below): `fast` (default) takes dsink from the bf16 output (~1e-3 relative error vs fp32), `exact` recomputes each row's dO . O in fp32 (~1e-6, one extra pass costing about a forward); the Triton backward is always exact |
+| `LSE` | no | FLYDSL training forward: `fast` (default) LSE from the bf16-rounded row sum (~1.5e-3 off); `exact` adds an fp32 row sum (~6e-6, +2-4%). TRITON is always exact |
+| `DSINK` | no | FlyDSL backward with sinks: `fast` (default) dsink from the bf16 output (~1e-3); `exact` recomputes dO . O in fp32 (~1e-6, about one more forward). For dsink within 1e-4 on FLYDSL use both `exact` |
 
 ### Backward routing
 
@@ -123,19 +120,9 @@ The backward only has to be deterministic, not match another call's bits, so it 
 FlyDSL varlen backward (the one `flash_attn_varlen_func` uses), in its limits: bf16, D 64 / 128,
 power-of-two GQA group, `Hq * D` a multiple of 128, windows of at least 64 keys, `softmax_scale`
 1/sqrt(D). dsink then comes from a separate fixed-order pass (`DSINK`). Calls with a mask, and
-everything else, run the Triton RL backward. MI355X, bf16, fwd + bwd in ms:
-
-| Case | Turbo default | TRITON before / after | FLYDSL before / after |
-|---|---|---|---|
-| llama3-8b TP4, 1 x 32768 | 8.6 | 19.5 / 10.4 | 18.6 / 9.3 |
-| llama3-8b TP4, 16 x 2048 | 0.95 | 1.74 / 0.97 | 1.74 / 0.96 |
-| gpt-oss-120b TP2 (window 128, sinks), 1 x 32768, `DSINK` fast / exact | 0.60 | 1.63 / 0.67 / 0.76 | 1.60 / 0.65 / 0.74 |
-
-Calls with a mask keep the Triton RL backward: Turbo's FlyDSL dK/dV kernel is causal-only (its
-ragged path derives each row's band from the diagonal), so visibility intervals would need a new
-kernel. FLYDSL forward, fwd + bwd in ms, without a mask / the same causal attention as a mask /
-an image-span mask: llama3-8b TP4 1 x 32768 9.6 / 22.3 / 22.4, 16 x 2048 0.96 / 2.11 / 2.37;
-gpt-oss-120b TP2 1 x 32768 0.65 / 1.41.
+everything else, run the Triton RL backward: Turbo's FlyDSL backward is causal-only, so intervals
+would need a new kernel. llama3-8b TP4 1 x 32768, fwd + bwd: 9.3 ms (FLYDSL) vs Turbo's 8.6 without
+a mask, 22.3 ms with one.
 
 ### Decode under HIP graphs
 
@@ -183,7 +170,7 @@ fallback and no per-shape auto-tuning across backends. (The backward does not fo
 | Paged cache | any page size | pages that are multiples of 64 |
 | Strided Q / K / V | any strides | read in place when each token's heads are packed (head stride D, unit last stride; e.g. slices of a fused QKV projection) and K, V share a token stride; other layouts are copied |
 | Masks, window, sinks, varlen, GQA | yes | yes |
-| Split-KV (`MODE=auto`: decode with a small grid; prefill chunks below one fused program per CU, no window, at most 8 query heads) | yes (`SEGMENT_SIZE`) | yes (`SEGMENT_SIZE`, see [the segment cost](#known-issue-cost-of-segments-on-flydsl)) |
+| Split-KV (`MODE=auto`: decode with a small grid; prefill chunks below one fused program per CU, no window, at most 8 query heads) | yes (`SEGMENT_SIZE`) | yes (`SEGMENT_SIZE`, see [Segments on FLYDSL](#segments-on-flydsl)) |
 | Backward | deterministic; on gfx950 Turbo's FlyDSL varlen backward for unmasked causal / windowed calls, else the Triton RL backward ([routing](#backward-routing)) | the same |
 | Options used | all but `SPLIT_PROGRAMS` / `PACK` / `WAVE_ROWS`; `SCORE_SCALE` must be `fp32`; `LSE` has no effect (always exact) | `SEGMENT_SIZE` (a multiple of 64), `BLOCK_M` (64 / 128), `MODE`, `waves_per_eu`, `SPLIT_PROGRAMS`, `PACK`, `WAVE_ROWS`, `SCORE_SCALE`, `LSE`; `TILE_SIZE` must be 0 or 64; `num_warps` / `num_stages` are ignored |
 | `DSINK` | applies when the FlyDSL backward runs (both backends) | the same |
@@ -201,10 +188,8 @@ rescale fires, and with a sliding window even on random inputs). The fork change
 - **fp32 score scaling.** Q stays unscaled in bf16 and each score is
   `fma(q.k, log2(e) * softmax_scale, -reference)` in fp32. The stock kernel rounds the pre-scaled Q
   to bf16, which moves logits in the hundreds by whole units: max error vs fp32 was 0.15-1.2 on such
-  inputs, against 0.015 now (the Triton kernel's level). It costs one fma per score: 3-5% at D=128
-  in the current build (`SCORE_SCALE=bf16` selects the stock scoring instead; see
-  [the remaining gaps](#what-the-contract-costs-and-what-is-left) for why the per-tile rescale,
-  not the scoring, is the main difference to the stock forward).
+  inputs, against 0.015 now (the Triton kernel's level), for one fma per score (3-5% at D=128;
+  `SCORE_SCALE=bf16` selects the stock scoring).
 - **Visibility intervals.** A workgroup walks its rows' tile range with the windowed pipeline; tiles
   every row of a wave sees entirely skip the mask. Causal and window attention are converted to
   intervals for everything but plain causal self-attention, and the two paths give the same bits.
@@ -221,83 +206,20 @@ rescale fires, and with a sliding window even on random inputs). The fork change
   whose keys fit in one segment are unchanged (merging into an empty state is exact).
 - **Packed decode loads.** Paged K / V of packed decode builds are loaded non-temporally (`sc0 nt`,
   as Triton's `.cg`; decode reads each key once) and programs launch sequence-major, so the
-  workgroups in flight read different sequences instead of the KV heads of the same rows. Measured
-  with loads-only / compute-only probe builds, decode is bound by the K / V loads, and these two cut
-  it 10-28% (64 x 4k 226 -> 172 us).
+  workgroups in flight read different sequences instead of the KV heads of the same rows (decode is
+  bound by these loads; 10-28% faster).
 - Visibility metadata (key starts, intervals, per-32-row bounds) is computed per call in one Triton
   launch (`rl_metadata_kernel`); there is no cache keyed on activation tensors.
 
-Earlier speed measurement, before the backward routing, the prefill split and the segment-restart
-change (current numbers: [Performance compared with non-invariant kernels](#performance-compared-with-non-invariant-kernels)).
-MI355X, bf16, TP 1, warm caches, `benchmark/ops/training/bench_rl_attention.py`; "turbo" is the
-default, not batch-invariant `flash_attn_varlen_func` backend; SEGMENT_SIZE 1024, so every case below
-except the 4k decodes of short contexts runs the segmented FLYDSL build:
+### Segments on FLYDSL
 
-| Case | aiter / turbo | TRITON | FLYDSL |
-|---|---|---|---|
-| Training fwd, Llama-3-8B 8 x 4096 | 1.03 ms | 1.67 ms | 1.48 ms |
-| Training fwd + bwd, same | 6.06 ms | 10.19 ms | 9.98 ms |
-| Training fwd, Qwen3-32B 2 x 16384 | 6.97 ms | 12.28 ms | 10.64 ms |
-| Prefill 2048 on 16k, Llama-3-8B | 550 us | 793 us | 815 us |
-| Decode 1 x 4k, Llama-3-8B | 67 us | 73 us | 59 us |
-| Decode 64 x 4k, Llama-3-8B | 175 us | 175 us | 172 us |
-| Decode 1 x 32k, Llama-3-8B | 67 us | 74 us | 59 us |
-| Decode 8 x 32k, Llama-3-8B | 179 us | 195 us | 195 us |
-| Decode 1 x 512k, Llama-3-8B | 335 us | 468 us | 543 us |
-| Decode 8 x 128k, Llama-3-8B | 678 us | 722 us | 776 us |
-| Decode 32 x 512k, Llama-3-8B | 10377 us | 10568 us | 10741 us |
-| Decode 8 x 4k, GPT-OSS-120B (window 128, sinks) | | 43 us | 45 us |
-
-### Known issue: cost of segments on FLYDSL
-
-Split-KV decode has to give the same bits as the training forward, so the training and prefill
-kernel must compute the same per-segment partial states and merge them in the same order, rather
-than run one online softmax across the whole sequence (the two round differently). It therefore
-carries a second, outer softmax state per row, about 64 more registers per lane at D=128 (32 at
-D=64), in a kernel tuned to just fit its register budget. Measured on MI355X, for launches with a
-sequence longer than `SEGMENT_SIZE` (shorter ones run the unsegmented build, with the same bits):
-
-| | Without segments | With segments |
-|---|---|---|
-| Training fwd, D=128, 8 x 4096 | 1.08 ms | 1.43 ms (+32%; at 2 waves / SIMD and 128-row blocks it was +68%) |
-| Training fwd, D=64, 8 x 4096 | 1.24 ms | 1.38 ms (+11%) |
-| Prefill 2048 on 16k, D=128 | 562 us | 862 us (+53%) |
-| Packed decode 64 x 4k, D=128 | 229 us | 240 us (+5%) |
-
-The segment length does not matter (16 or 32 tiles cost the same); the cost is the extra live state.
-Register use from the compiler's ISA metadata (`FLYDSL_DUMP_IR=1 FLYDSL_DEBUG_DUMP_ASM=1`, then
-`.vgpr_count` / `.agpr_count` / `.vgpr_spill_count` in `15_final_isa.s`; on gfx950 VGPRs and AGPRs
-share a 512-entry pool per SIMD lane, so waves per SIMD = 512 / (VGPR + AGPR), capped by
-`waves_per_eu`):
-
-| Build | VGPR | AGPR | Spilled VGPRs (scratch) | LDS | Waves / SIMD |
-|---|---|---|---|---|---|
-| D=128 stock FlyDSL forward (32-row waves) | 230 | 0 | 0 | 68 KB | 2 |
-| D=128 RL, 32-row waves | 250 | 0 | 0 | 68 KB | 2 |
-| D=128 RL + segments, 32-row waves, 2 waves, 128-row blocks | 256 (cap) | 0 | 46 (188 B) | 68 KB | 2 |
-| D=128 RL + segments, 32-row waves, 1 wave, 64-row blocks | 300 | 44 | 0 | 68 KB | 1 |
-| D=128 RL + segments, 16-row waves (default) | 174 | 0 | 0 | 68 KB | 2 |
-| D=64 stock / RL / RL + segments (32-row waves) | 150 / 170 / 200 | 0 | 0 | 34 KB | 2 |
-| D=64 RL + segments, 16-row waves (default) | 124 | 0 | 0 | 34 KB | 2 |
-
-With 32-row waves the D=128 segment cost was a register spill at 2 waves per SIMD (+68%) or half the
-occupancy (+32%). The default 16-row waves (16x16x32 MFMAs) fit 2 waves per SIMD without spills, so
-what the segments still cost is the merge work, and since the restart branch no longer selects
-every register on every tile, little of that. The training forward is now within 2% of Turbo's
-stock forward at D=64 and 1.34x at D=128 (llama3-8b TP4 1 x 32768: 2.40 vs 1.79 ms), set by the
-per-tile exact rescale ([below](#what-the-contract-costs-and-what-is-left)). Further ideas, not tried:
-
-- **Outer state in LDS.** It is only touched at segment boundaries (every 16 tiles), so it could live
-  in shared memory instead of registers: about 64 KB per 256-thread workgroup on top of the 68 KB the
-  D=128 kernel uses, so a 160 KB CU would hold one workgroup; the gain over the current one wave per
-  SIMD is uncertain. Fewer rows per workgroup shrink it proportionally.
-- **Outer state in AGPRs.** Pin it to the accumulation registers, which the pipeline uses less, so it
-  does not compete with the score and P registers.
-- **Larger `SEGMENT_SIZE`.** Fewer launches pay at all (e.g. 4096: training on sequences up to 4k is
-  unaffected), at the price of less decode parallelism for long contexts.
-- **Segment-parallel prefill** (done for short chunks: `MODE=auto` splits a prefill chunk with fewer
-  workgroups than CUs, see [below](#performance-compared-with-non-invariant-kernels)).
-- **Block-table prefetch** for the paged path (+14% on D=128 prefill, independent of segments).
+To match split-KV decode, the training and prefill forward reduce fixed segments and merge them in
+order, carrying a second (outer) softmax state per row. With the default 16-row waves this fits 2
+waves per SIMD without spills (D=128: 174 VGPRs; D=64: 124; read from the ISA metadata with
+`FLYDSL_DUMP_IR=1 FLYDSL_DEBUG_DUMP_ASM=1`, `.vgpr_count` in `15_final_isa.s`); with 32-row waves it
+spilled or halved occupancy (+32-68% at D=128). Rows whose keys fit in one segment run the
+unsegmented path with the same bits. Ideas not tried: the outer state in LDS or AGPRs, a larger
+`SEGMENT_SIZE` (fewer launches pay, less decode parallelism), block-table prefetch for paged prefill.
 
 ## Performance compared with non-invariant kernels
 
@@ -317,8 +239,7 @@ D 128) unless noted.
 | Training forward + backward 1 x 32768 | Turbo 8.6 ms | 10.4 ms | 9.3 ms |
 | Training forward + backward, gpt-oss-120b TP 2 (window 128, sinks), `DSINK` fast / exact | Turbo 0.60 ms | 0.67 / 0.76 ms | 0.65 / 0.74 ms |
 
-Large-batch decode and short-document training are at parity or faster (training 40 x 819: 0.142 vs
-0.175 ms forward).
+Large-batch decode and short-document training are at parity or faster.
 
 ### What the contract costs, and what is left
 
@@ -328,8 +249,7 @@ depend on nothing but the token's own keys. That rules out the main tricks of th
 - **Fixed key segments.** aiter sizes its split-KV segments from the batch's lengths on the device;
   here segments are a fixed `SEGMENT_SIZE` (1024 keys), and every launch with longer sequences,
   training included, merges per segment. A small decode batch therefore gets few programs, each
-  walking up to 16 tiles in order (B 1 at 4096 keys: 8 programs on 256 CUs). FLYDSL also pays for
-  the merge state in registers ([above](#known-issue-cost-of-segments-on-flydsl)).
+  walking up to 16 tiles in order (B 1 at 4096 keys: 8 programs on 256 CUs).
 - **No lazy rescale.** The accumulator is rescaled on every tile in a fixed way; the reference
   kernels skip it when a wave's maximum did not move, which is wave-dependent.
 - **Fixed tile and MFMA shape.** `TILE_SIZE` and, in TRITON, the MFMA shape fix the summation order
@@ -338,30 +258,20 @@ depend on nothing but the token's own keys. That rules out the main tricks of th
 
 The remaining gaps, and what each would take:
 
-- **Small-batch decode.** TRITON with 64-key pages is 2x its 128-key time; the same work under a
-  different loop structure ran B 1 at 32 us instead of 50, so it is the compiled schedule, not the
-  arithmetic (open). FLYDSL's ~42 us is its two launches (split programs and merge, ~21 us each).
-  Below that, per-tile latency over 16 serial tiles: prefetching a segment's page ids, or a smaller
-  default `SEGMENT_SIZE` (bit-changing default; more merges in training).
-- **Prefill, per tile.** Split-KV now covers short chunks (below one fused program per CU, no window,
-  at most 8 query heads; chunk 2048 at 32768: TRITON 815 -> 515 us, FLYDSL 967 -> 690). At full
-  occupancy the TRITON loop is bound by softmax VALU work (per 64-key tile and wave: 32 MFMAs against
-  ~17 exponentials and ~38 packed fp32 operations), with tiles that every row sees already unmasked.
-  Closing it needs per-wave control Triton does not expose (a Gluon forward).
-- **Training forward.** At D=64 FLYDSL equals Turbo's stock forward (gpt-oss TP 2: 184 vs 188 us);
-  at D=128 it is 1.34x (2.40 vs 1.79 ms). Both fit 2 waves per SIMD without spills (174 / 230
-  VGPRs); the difference is VALU work per tile: per two 64-key tiles, 104 fp32 multiplies and 61
-  adds against 34 and 18 (stock rescales lazily, inside a rarely taken branch; RL rescales every row
-  exactly, per tile, for batch invariance), plus 18 selects. fp32 score scaling adds 3-5% at D=128,
-  which `SCORE_SCALE=bf16` gives back; at D=64 bf16 scoring is 1-4% slower (the QK MFMAs then wait
-  on the reference that seeds them, and the per-score fma no longer fills their latency).
-- **Training backward.** Unmasked causal / windowed calls run Turbo's own deterministic FlyDSL
-  backward ([routing](#backward-routing)), so the backward matches the reference; calls with a mask
-  (per-token visibility) run the Triton RL backward, about 2.4x slower. dsink with `DSINK=exact`
-  costs one more pass (~0.15 ms on gpt-oss TP 2, 32k tokens).
+- **Small-batch decode.** TRITON with 64-key pages is 2x its 128-key time, a compiled-schedule
+  effect (a different loop structure ran B 1 at 32 us instead of 50). FLYDSL's ~42 us is its two
+  launches. Below that: per-tile latency over 16 serial tiles.
+- **Prefill, per tile.** Short chunks are split across programs (below one fused program per CU, no
+  window, at most 8 query heads). At full occupancy the TRITON loop is bound by softmax VALU work;
+  closing it needs per-wave control Triton does not expose (a Gluon forward).
+- **Training forward.** FLYDSL equals Turbo's stock forward at D=64 and is 1.34x at D=128: per tile
+  it rescales every row exactly (about 3x the stock kernel's multiplies and adds), where the stock
+  kernel rescales lazily in a rarely taken branch.
+- **Training backward.** Calls with a mask run the Triton RL backward, about 2.4x slower than the
+  FlyDSL backward the unmasked calls use.
 - **Masked rollout calls** pay a fixed ~7 us at small batch for the visibility metadata launch.
-- **Split reduce.** The fp32 per-segment partials (query heads x segments x D per token) cost 46-76
-  us of a 530-665 us split prefill, and are why split loses with 16+ query heads or a window.
+- **Split reduce.** The fp32 per-segment partials cost about 10% of a split prefill, and are why
+  split loses with 16+ query heads or a window.
 
 ## How the invariance is achieved (TRITON)
 
