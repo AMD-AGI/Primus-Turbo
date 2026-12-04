@@ -144,11 +144,14 @@ six GEMM stages of one step:
 
 - **Weights as stored:** the forward GEMMs read `w1` / `w2` in NT and the dgrads in NN, so no
   weight is transposed.
-- **dW2:** the dispatched `dy` stays in the symmetric buffer until the next dispatch, and the
-  variable-K GEMM reads it in pool order through the pool's row table instead of gathering it.
+- **dW2:** the dispatched `dy` stays in the symmetric buffer until the next dispatch.
 - **dW1:** `x` is needed again at every rank. Peer copies on a side stream push it into a second
-  receive buffer while the L1 dgrad + combine runs, instead of a dispatch exposed after it; the
-  variable-K GEMM then reads it through the same row table.
+  receive buffer while the L1 dgrad + combine runs, instead of a dispatch exposed after it.
+- **wgrad kernel:** both wgrads copy the dispatched operand into pool order through the pool's row
+  table (`index_select`, one `[pool rows, hidden]` bf16 buffer per wgrad) and run the shared grouped
+  variable-K GEMM (`GroupedGEMMVariableKFlyDSLBackend`) with its tuned tables. Shapes that backend
+  does not take, and an empty pool, run the Mega variable-K kernel, which reads the operand through
+  the row table itself.
 - **Shapes:** NT weights, hidden and intermediate multiples of 64 and at least 128 (the tiles take K
   in k-tiles of 128, or 64 when 128 does not divide it, at least two).
 - **Gathered A:** the dispatch + GEMM tiles (L1 forward, L2 dgrad) copy their A rows from the
