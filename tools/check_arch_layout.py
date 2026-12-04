@@ -12,8 +12,8 @@ Usage: ``python tools/check_arch_layout.py [--list]`` from anywhere in the repos
 For every architecture that has a manifest:
 
   * everything the manifest lists exists: the modules of ``KERNELS`` and ``IMPLS``, the paths of
-    ``SOURCES`` (build products under ``primus_turbo/lib`` excepted), and every name and symbol
-    ``FEATURES`` refers to;
+    ``SOURCES`` (a file, or a directory with what is under it; build products under
+    ``primus_turbo/lib`` excepted), and every name and symbol ``FEATURES`` refers to;
   * every tracked path under ``primus_turbo/`` and ``csrc/`` whose name carries the architecture's
     tag is listed: the tag is a whole segment of a file or directory name, segments being
     separated by ``_`` or ``.`` (``gemm/gfx1250/``, ``attention_flydsl_gfx1250_mha_impl.py``).
@@ -22,9 +22,10 @@ For every architecture that has a manifest:
   * the architecture is a directory of its own: no directory name carries the tag next to other
     text (``hipkittens/gfx1250/mla/``, not ``hipkittens/gfx1250_mla/``), and under
     ``primus_turbo/flydsl/`` no file name carries it either (``<op>/<arch>/...``). The names that
-    still do are the manifest's ``LEGACY_TAGGED``, a list that only gets shorter: an entry that
-    exempts nothing is reported as well;
-  * the tag is spelled one way: no path under those two trees has the gfx ID glued to other text
+    still do are the manifest's ``LEGACY_TAGGED``, one entry per name, a list that only gets
+    shorter: an entry that is not such a name (its code moved, or it names a directory above
+    one) is reported as well;
+  * the tag is spelled one way: no name under those two trees has the gfx ID glued to other text
     or uses the product name (``mi455x``, ``mi455``) as a name segment instead.
 
 So a new architecture-specific file is registered in the pull request that adds it, and the
@@ -166,7 +167,8 @@ def claims(manifest) -> tuple[list[str], list[str]]:
     for source in manifest.SOURCES:
         if not (REPO_ROOT / source).exists() and not source.startswith(BUILD_PRODUCTS):
             errors.append(f"SOURCES: no path {source}")
-        prefixes.append(source.rstrip("/") + "/")
+        # a file is claimed by its path, a directory (or a build product that is not there) with what is under it
+        prefixes.append(source if (REPO_ROOT / source).is_file() else source.rstrip("/") + "/")
     for feature, needs in manifest.FEATURES.items():
         for need in needs:
             if need.startswith("files:"):  # build products: not in the source tree
@@ -195,15 +197,28 @@ def arch_dir_init(path: str, arch: str, prefixes: list[str]) -> bool:
     )
 
 
-def tagged_name(path: str, arch: str) -> str | None:
-    """The first name of a path that carries the tag without being exactly ``<arch>`` where it must
-    not: a directory name (``gfx1250_mla/``), and under FLYDSL_TREE a file name as well
-    (``x_kernel_gfx1250.py``). None when there is none. Elsewhere a file name is where the tag
-    goes (``x_flydsl_gfx1250_impl.py``, ``x_gfx1250.cu``)."""
+def tagged_names(path: str, arch: str) -> list[str]:
+    """The names of a path that carry the tag without being exactly ``<arch>`` where they must not,
+    each as its own path: a directory name (``.../gfx1250_mla/``, with the slash), and under
+    FLYDSL_TREE the file name as well (``.../x_kernel_gfx1250.py``). Elsewhere a file name is where
+    the tag goes (``x_flydsl_gfx1250_impl.py``, ``x_gfx1250.cu``)."""
     names = path.split("/")
-    if not path.startswith(FLYDSL_TREE):
-        names = names[:-1]
-    return next((n for n in names if n != arch and arch in re.split(r"[_.]", n)), None)
+    last = len(names) - 1
+    return [
+        "/".join(names[: i + 1]) + ("/" if i < last else "")
+        for i, name in enumerate(names)
+        if name != arch and arch in re.split(r"[_.]", name) and (i < last or path.startswith(FLYDSL_TREE))
+    ]
+
+
+def glued_tag(path: str, arch: str) -> bool:
+    """Whether a name of the path has the gfx ID in a segment that is not exactly ``<arch>``
+    (``x_kernelgfx1250.py``, ``GFX1250/``, ``gfx1250-mla/``)."""
+    return any(
+        arch in segment.lower() and segment != arch
+        for name in path.split("/")
+        for segment in re.split(r"[_.]", name)
+    )
 
 
 def check() -> tuple[list[str], dict]:
@@ -236,22 +251,26 @@ def check() -> tuple[list[str], dict]:
                 errors.append(
                     f"{path}: carries the {arch} tag but primus_turbo/arch/{arch}.py does not list it"
                 )
-            odd = tagged_name(path, arch)
-            if odd is not None:
-                exempt = [e for e in legacy if (path.startswith(e) if e.endswith("/") else path == e)]
-                for entry in exempt:
-                    legacy[entry] = True
-                if not exempt and path.startswith(FLYDSL_TREE):
-                    errors.append(
-                        f"{path}: under {FLYDSL_TREE} the {arch} code goes in a directory named '{arch}' "
-                        f"(<op>/{arch}/...), not under the tagged name '{odd}'"
-                    )
-                elif not exempt:
+            for odd in tagged_names(path, arch):
+                name = odd.rstrip("/").rpartition("/")[2]
+                if odd in legacy:  # an entry is the name itself: one above it exempts nothing
+                    legacy[odd] = True
+                elif not path.startswith(FLYDSL_TREE):
                     errors.append(
                         f"{path}: a directory for the {arch} code is named '{arch}' "
-                        f"(.../{arch}/<variant>/), not '{odd}'"
+                        f"(.../{arch}/<variant>/), not '{name}'"
                     )
-            if not tagged and arch in path.lower():
+                elif odd.endswith("/"):
+                    errors.append(
+                        f"{path}: under {FLYDSL_TREE} the {arch} code goes in a directory named '{arch}' "
+                        f"(<op>/{arch}/...), not in '{name}/'"
+                    )
+                else:
+                    errors.append(
+                        f"{path}: under {FLYDSL_TREE} the {arch} code goes in a directory named '{arch}' "
+                        f"(<op>/{arch}/...) and no file name carries the tag, as '{name}' does"
+                    )
+            if glued_tag(path, arch):
                 errors.append(
                     f"{path}: '{arch}' must be a whole name segment (separated by '_', '.' or '/'), "
                     f"as in gemm/{arch}/ or attention_flydsl_{arch}_mha_impl.py"
@@ -261,7 +280,8 @@ def check() -> tuple[list[str], dict]:
                     errors.append(f"{path}: use the gfx ID '{arch}' in paths, not the product name '{alias}'")
                     break
         errors += [
-            f"primus_turbo/arch/{arch}.py: LEGACY_TAGGED: {entry} exempts nothing, remove the entry"
+            f"primus_turbo/arch/{arch}.py: LEGACY_TAGGED: {entry} exempts nothing (an entry is one tagged "
+            "name: a file by its path, a directory by its path and a slash), remove the entry"
             for entry, used in legacy.items()
             if not used
         ]

@@ -106,7 +106,7 @@ paths.
 | FlyDSL kernels | `flydsl/<op>/<arch>/`, files named as above without the architecture | `flydsl/gemm/gfx1250/gemm_mxfp8_kernel.py` |
 | ... several kernel families of one op | one more level, `flydsl/<op>/<arch>/<variant>/` | `flydsl/attention/gfx1250/mha/`, `flydsl/attention/gfx1250/mla/` |
 | PyTorch frontend | a tag in the file name, `<op>_<backend>_<arch>[_<variant>]_impl.py` | `attention_flydsl_gfx1250_mla_impl.py` |
-| C++ / HIP sources | a tag in the file name, `<name>_<arch>.cu` (the build filters by it), or an `<arch>/` directory | `hk_attn_fwd_d128_gfx950.cu`, `hipkittens/gfx1250/mla/` |
+| C++ / HIP sources | a tag in the file name, `<name>_<arch>.cu`, or an `<arch>/` directory. The build selects the extension's sources by the file-name tag alone, so a `.cu` keeps it inside an `<arch>/` directory too | `hk_attn_fwd_d128_gfx950.cu`, `hipkittens/gfx1250/mla/` |
 | Tests | `tests/pytorch/ops/<arch>/`, files named without the architecture | `tests/pytorch/ops/gfx1250/test_gemm_mxfp8.py` |
 
 * **Mirror the counterpart.** A file in an architecture directory carries the name the
@@ -126,8 +126,9 @@ paths.
   not, are not checked.
 * **Older names.** Kernels from before the directory rule still carry the tag in a file or
   directory name (`grouped_gemm_bf16_kernel_gfx1250.py`, `attention/gfx950_mla/`). Those of
-  an architecture with a manifest are its `LEGACY_TAGGED` list, which only gets shorter:
-  an entry goes when its code moves into an `<arch>/` directory, and nothing is added.
+  an architecture with a manifest are its `LEGACY_TAGGED` list, one entry per name, which
+  only gets shorter: an entry goes when its code moves into an `<arch>/` directory, and
+  nothing is added.
 * **Keep a launcher and the helpers it calls in one directory.** FlyDSL folds the source
   of a plain Python helper into a kernel's disk-cache key only when the helper is in the
   launcher's directory. A helper that has to be shared across directories must be made

@@ -230,6 +230,10 @@ def test_layout_check_reports_a_glued_tag_and_a_product_name(tmp_path, monkeypat
     assert len(errors) == 2 and len(by_path) == 2, errors
     assert "must be a whole name segment" in by_path[f"{_X}/x_kernelgfx1250.py"]
     assert "not the product name" in by_path[f"{_X}/x_kernel_mi455x.py"]
+    # every name of a path is read, also one inside an architecture directory
+    kernels = {"x": "primus_turbo.flydsl.x.gfx1250.x_kernelgfx1250"}
+    errors = _layout_errors(tmp_path / "inside", monkeypatch, [f"{_X}/gfx1250/x_kernelgfx1250.py"], kernels)
+    assert len(errors) == 1 and "must be a whole name segment" in errors[0], errors
 
 
 @pytest.mark.parametrize(
@@ -245,12 +249,31 @@ def test_layout_check_wants_the_architecture_as_a_directory_under_flydsl(tmp_pat
     kernels = {"x": "primus_turbo.flydsl.x." + name[: -len(".py")].replace("/", ".")}
     errors = _layout_errors(tmp_path, monkeypatch, files, kernels)
     assert len(errors) == 1 and errors[0].startswith(f"{_X}/{name}: under primus_turbo/flydsl/"), errors
-    # the manifest's legacy list exempts the name: a file by its path, a directory with what is under it
+    # the manifest's legacy list exempts the name: a file by its path, a directory by its path and a slash
     legacy = f"LEGACY_TAGGED = ({f'{_X}/{entry}'!r},)\n"
     assert _layout_errors(tmp_path, monkeypatch, files, kernels, extra=legacy) == []
-    # an entry is a whole path: a shortened one exempts nothing, and is reported for that too
-    short = f"LEGACY_TAGGED = ({f'{_X}/{entry}'[:-1]!r},)\n"
-    assert len(_layout_errors(tmp_path, monkeypatch, files, kernels, extra=short)) == 2
+    # an entry is the tagged name itself: a shortened one, or a directory above the name, exempts
+    # nothing and is reported for that too
+    for other in (f"{_X}/{entry}"[:-1], f"{_X}/", "primus_turbo/"):
+        wrong = f"LEGACY_TAGGED = ({other!r},)\n"
+        assert len(_layout_errors(tmp_path, monkeypatch, files, kernels, extra=wrong)) == 2, other
+
+
+def test_layout_check_reads_the_names_below_a_legacy_directory(tmp_path, monkeypatch):
+    files = [
+        f"{_X}/gfx1250_x/x_kernel.py",
+        f"{_X}/gfx1250_x/y_kernel_gfx1250.py",
+        f"{_X}/gfx1250_x/gfx1250_z/z.py",
+    ]
+    listed = f"SOURCES = ({f'{_X}/gfx1250_x'!r},)\n"
+    # the entry of the directory is for its name: a tagged name below it is reported
+    errors = _layout_errors(
+        tmp_path, monkeypatch, files, extra=listed + f"LEGACY_TAGGED = ({f'{_X}/gfx1250_x/'!r},)\n"
+    )
+    assert sorted(e.split(":")[0] for e in errors) == sorted(files[1:]), errors
+    # until it has an entry of its own
+    entries = (f"{_X}/gfx1250_x/", files[1], f"{_X}/gfx1250_x/gfx1250_z/")
+    assert _layout_errors(tmp_path, monkeypatch, files, extra=listed + f"LEGACY_TAGGED = {entries!r}\n") == []
 
 
 def test_layout_check_keeps_the_tag_in_the_name_of_an_impl(tmp_path, monkeypatch):
@@ -270,6 +293,15 @@ def test_layout_check_wants_a_tagged_directory_to_be_the_architecture_itself(tmp
     assert len(errors) == 1 and errors[0].startswith(f"{files[0]}: a directory for the gfx1250 code"), errors
     legacy = "LEGACY_TAGGED = ('csrc/kernels/x/gfx1250_y/',)\n"
     assert _layout_errors(tmp_path, monkeypatch, files, extra=sources + legacy) == []
+
+
+def test_layout_check_takes_a_file_or_a_directory_as_a_source(tmp_path, monkeypatch):
+    files = ["csrc/kernels/x/x_gfx1250.cu", "csrc/kernels/x/y_gfx1250.cu", "csrc/kernels/x/gfx1250/z/z.hip"]
+    # a directory is listed with what is under it, a file alone
+    sources = "SOURCES = ('csrc/kernels/x/x_gfx1250.cu', 'csrc/kernels/x/gfx1250')\n"
+    errors = _layout_errors(tmp_path, monkeypatch, files, extra=sources)
+    assert [e.split(":")[0] for e in errors] == ["csrc/kernels/x/y_gfx1250.cu"], errors
+    assert "carries the gfx1250 tag" in errors[0]
 
 
 @pytest.mark.parametrize(

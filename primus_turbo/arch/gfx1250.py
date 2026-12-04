@@ -51,7 +51,8 @@ IMPLS = {
     "mega_moe.mxfp8": "primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_fp8_impl",
 }
 
-# Tagged paths that are not Python modules of the package: sources and build products.
+# Tagged paths that are not Python modules of the package: sources and build products (a file, or a
+# directory with what is under it).
 SOURCES = (
     "csrc/kernels/attention/hipkittens/gfx1250/mla",  # HipKittens kernels of the MLA backward
     "primus_turbo/lib/hk_gfx1250_mla",  # their code objects (built, not tracked)
@@ -60,9 +61,10 @@ SOURCES = (
 )
 
 # Names that still carry the tag where the layout wants a gfx1250/ directory: a file or directory name
-# under primus_turbo/flydsl/, a directory name anywhere (a directory ends with "/"). Other code imports
-# these two by their names; an entry goes when its code moves, and nothing is added here: new gfx1250
-# kernels go in <op>/gfx1250/.
+# under primus_turbo/flydsl/, a directory name anywhere. One entry per name, as its path (a directory
+# ends with "/"); a tagged name below a listed directory needs its own entry. Other code imports these
+# two by their names; an entry goes when its code moves, and nothing is added here: new gfx1250 kernels
+# go in <op>/gfx1250/.
 LEGACY_TAGGED = (
     "primus_turbo/flydsl/attention/gfx1250_sparse_mla/",
     "primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py",
