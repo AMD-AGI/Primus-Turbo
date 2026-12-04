@@ -108,8 +108,8 @@ forward + backward +0.4%).
 **Keys that change bits must be identical in the rollout and the training process**; setting the
 same environment variable in both is the simplest way. The others may differ per call and per
 process. `num_warps` is clamped to `BLOCK_M / 16` when `BLOCK_M > 16`, because warps that also
-split the columns of the score tile change the bits. The backward uses its own fixed configuration;
-of the kernel options it reads only `DSINK`:
+split the columns of the score tile change the bits. The backward uses its own fixed configuration.
+Two more options set training accuracy, not the forward output's bits:
 
 | Key | Bits change | Meaning |
 |---|---|---|
@@ -130,6 +130,12 @@ everything else, run the Triton RL backward. MI355X, bf16, fwd + bwd in ms:
 | llama3-8b TP4, 1 x 32768 | 8.6 | 19.5 / 10.4 | 18.6 / 9.3 |
 | llama3-8b TP4, 16 x 2048 | 0.95 | 1.74 / 0.97 | 1.74 / 0.96 |
 | gpt-oss-120b TP2 (window 128, sinks), 1 x 32768, `DSINK` fast / exact | 0.60 | 1.63 / 0.67 / 0.76 | 1.60 / 0.65 / 0.74 |
+
+Calls with a mask keep the Triton RL backward: Turbo's FlyDSL dK/dV kernel is causal-only (its
+ragged path derives each row's band from the diagonal), so visibility intervals would need a new
+kernel. FLYDSL forward, fwd + bwd in ms, without a mask / the same causal attention as a mask /
+an image-span mask: llama3-8b TP4 1 x 32768 9.6 / 22.3 / 22.4, 16 x 2048 0.96 / 2.11 / 2.37;
+gpt-oss-120b TP2 1 x 32768 0.65 / 1.41.
 
 ### Decode under HIP graphs
 
@@ -166,8 +172,9 @@ where `run(options)` makes the call.
 ## Backends
 
 The two backends implement the same contract but give different bits, so **rollout and training must
-use the same `BACKEND`**. A backend that cannot take a call raises; there is no silent fallback and no
-per-shape auto-tuning across backends.
+use the same `BACKEND`**. A backend whose forward cannot take a call raises; there is no silent
+fallback and no per-shape auto-tuning across backends. (The backward does not follow `BACKEND`; see
+[Backward routing](#backward-routing).)
 
 | | TRITON | FLYDSL |
 |---|---|---|
@@ -178,7 +185,8 @@ per-shape auto-tuning across backends.
 | Masks, window, sinks, varlen, GQA | yes | yes |
 | Split-KV (`MODE=auto`: decode with a small grid; prefill chunks below one fused program per CU, no window, at most 8 query heads) | yes (`SEGMENT_SIZE`) | yes (`SEGMENT_SIZE`, see [the segment cost](#known-issue-cost-of-segments-on-flydsl)) |
 | Backward | deterministic; on gfx950 Turbo's FlyDSL varlen backward for unmasked causal / windowed calls, else the Triton RL backward ([routing](#backward-routing)) | the same |
-| Options used | all but `SPLIT_PROGRAMS` / `PACK` | `SEGMENT_SIZE` (a multiple of 64), `BLOCK_M` (64 / 128), `MODE`, `waves_per_eu`, `SPLIT_PROGRAMS`, `PACK`; `TILE_SIZE` must be 0 or 64; `num_warps` / `num_stages` are ignored |
+| Options used | all but `SPLIT_PROGRAMS` / `PACK` / `WAVE_ROWS`; `SCORE_SCALE` must be `fp32`; `LSE` has no effect (always exact) | `SEGMENT_SIZE` (a multiple of 64), `BLOCK_M` (64 / 128), `MODE`, `waves_per_eu`, `SPLIT_PROGRAMS`, `PACK`, `WAVE_ROWS`, `SCORE_SCALE`, `LSE`; `TILE_SIZE` must be 0 or 64; `num_warps` / `num_stages` are ignored |
+| `DSINK` | applies when the FlyDSL backward runs (both backends) | the same |
 
 **FLYDSL** (`primus_turbo/flydsl/attention/rl_attention_fwd.py`, helpers in
 `primus_turbo/flydsl/utils/rl_attn_helper.py`) is a fork of the dual-wave, software-pipelined gfx950
@@ -193,11 +201,10 @@ rescale fires, and with a sliding window even on random inputs). The fork change
 - **fp32 score scaling.** Q stays unscaled in bf16 and each score is
   `fma(q.k, log2(e) * softmax_scale, -reference)` in fp32. The stock kernel rounds the pre-scaled Q
   to bf16, which moves logits in the hundreds by whole units: max error vs fp32 was 0.15-1.2 on such
-  inputs, against 0.015 now (the Triton kernel's level). **This is the main reason the RL forward is
-  slower than the stock FlyDSL forward**: +8% (D=128) and +21% (D=64) on causal training shapes,
-  about 0 with a sliding window. It costs instructions, not occupancy: the compiled kernel uses 250
-  VGPRs instead of 230 at D=128 (170 instead of 150 at D=64), with no spills and the same 2 waves
-  per SIMD (see the register table below).
+  inputs, against 0.015 now (the Triton kernel's level). It costs one fma per score: 3-5% at D=128
+  in the current build (`SCORE_SCALE=bf16` selects the stock scoring instead; see
+  [the remaining gaps](#what-the-contract-costs-and-what-is-left) for why the per-tile rescale,
+  not the scoring, is the main difference to the stock forward).
 - **Visibility intervals.** A workgroup walks its rows' tile range with the windowed pipeline; tiles
   every row of a wave sees entirely skip the mask. Causal and window attention are converted to
   intervals for everything but plain causal self-attention, and the two paths give the same bits.
@@ -207,8 +214,9 @@ rescale fires, and with a sliding window even on random inputs). The fork change
   (token, head) pairs of one query group, so each K/V tile is read once per KV head.
 - **Fixed segments and split-KV.** When a sequence has more keys than `SEGMENT_SIZE`, each row's
   state restarts at every fixed absolute segment and is merged, in order and with exact IEEE
-  arithmetic, into an outer state carried beside it. Decode with too few workgroups for the GPU then
-  runs one program per segment and merges the partial states in a second launch with the same
+  arithmetic, into an outer state carried beside it. Decode, or a prefill chunk (one query head per
+  workgroup), with too few workgroups for the GPU then runs split programs over runs of segments
+  and merges the partial states in a second launch with the same
   arithmetic and the same normalize / store code, so the bits equal the training forward's. Rows
   whose keys fit in one segment are unchanged (merging into an empty state is exact).
 - **Packed decode loads.** Paged K / V of packed decode builds are loaded non-temporally (`sc0 nt`,
@@ -219,9 +227,11 @@ rescale fires, and with a sliding window even on random inputs). The fork change
 - Visibility metadata (key starts, intervals, per-32-row bounds) is computed per call in one Triton
   launch (`rl_metadata_kernel`); there is no cache keyed on activation tensors.
 
-Speed on MI355X (bf16, TP 1, `benchmark/ops/training/bench_rl_attention.py`; "turbo" is the default,
-not batch-invariant `flash_attn_varlen_func` backend; SEGMENT_SIZE 1024, so every case below except
-the 4k decodes of short contexts runs the segmented FLYDSL build):
+Earlier speed measurement, before the backward routing, the prefill split and the segment-restart
+change (current numbers: [Performance compared with non-invariant kernels](#performance-compared-with-non-invariant-kernels)).
+MI355X, bf16, TP 1, warm caches, `benchmark/ops/training/bench_rl_attention.py`; "turbo" is the
+default, not batch-invariant `flash_attn_varlen_func` backend; SEGMENT_SIZE 1024, so every case below
+except the 4k decodes of short contexts runs the segmented FLYDSL build:
 
 | Case | aiter / turbo | TRITON | FLYDSL |
 |---|---|---|---|
@@ -262,16 +272,20 @@ share a 512-entry pool per SIMD lane, so waves per SIMD = 512 / (VGPR + AGPR), c
 
 | Build | VGPR | AGPR | Spilled VGPRs (scratch) | LDS | Waves / SIMD |
 |---|---|---|---|---|---|
-| D=128 stock FlyDSL forward | 230 | 0 | 0 | 68 KB | 2 |
-| D=128 RL forward | 250 | 0 | 0 | 68 KB | 2 |
-| D=128 RL + segments, 2 waves, 128-row blocks | 256 (cap) | 0 | 46 (188 B) | 68 KB | 2 |
-| D=128 RL + segments, 1 wave, 64-row blocks (used) | 300 | 44 | 0 | 68 KB | 1 |
-| D=64 stock / RL / RL + segments | 150 / 170 / 200 | 0 | 0 | 34 KB | 2 |
+| D=128 stock FlyDSL forward (32-row waves) | 230 | 0 | 0 | 68 KB | 2 |
+| D=128 RL, 32-row waves | 250 | 0 | 0 | 68 KB | 2 |
+| D=128 RL + segments, 32-row waves, 2 waves, 128-row blocks | 256 (cap) | 0 | 46 (188 B) | 68 KB | 2 |
+| D=128 RL + segments, 32-row waves, 1 wave, 64-row blocks | 300 | 44 | 0 | 68 KB | 1 |
+| D=128 RL + segments, 16-row waves (default) | 174 | 0 | 0 | 68 KB | 2 |
+| D=64 stock / RL / RL + segments (32-row waves) | 150 / 170 / 200 | 0 | 0 | 34 KB | 2 |
+| D=64 RL + segments, 16-row waves (default) | 124 | 0 | 0 | 34 KB | 2 |
 
-So at D=128 the segment cost is a register spill at 2 waves per SIMD (+68%) or, in the configuration
-used, half the occupancy without spills (+32%); at D=64 nothing spills and occupancy is unchanged.
-With the FlyDSL backward about 2.5x the forward (llama3-8b TP4 1 x 32768: forward 2.9 ms vs Turbo's
-default 1.77, backward 6.7 ms either way), the forward is now the main training gap. Possible fixes, not yet tried:
+With 32-row waves the D=128 segment cost was a register spill at 2 waves per SIMD (+68%) or half the
+occupancy (+32%). The default 16-row waves (16x16x32 MFMAs) fit 2 waves per SIMD without spills, so
+what the segments still cost is the merge work, and since the restart branch no longer selects
+every register on every tile, little of that. The training forward is now within 2% of Turbo's
+stock forward at D=64 and 1.34x at D=128 (llama3-8b TP4 1 x 32768: 2.40 vs 1.79 ms), set by the
+per-tile exact rescale ([below](#what-the-contract-costs-and-what-is-left)). Further ideas, not tried:
 
 - **Outer state in LDS.** It is only touched at segment boundaries (every 16 tiles), so it could live
   in shared memory instead of registers: about 64 KB per 256-thread workgroup on top of the 68 KB the
@@ -412,6 +426,8 @@ Each test changes one thing a token's result must not depend on, and requires id
 | Schedule (FLYDSL) | `test_schedule_knobs_do_not_change_bits` | `BLOCK_M`, `waves_per_eu`, `MODE`, `SPLIT_PROGRAMS`, `PACK` on training, decode and a 37-token chunk |
 | Batch | `test_batch_invariance`, `test_visibility_batch_invariance` | A 200-token sequence alone vs packed among others (`[1, 5]`, `[333, 64, 17]`, six of 129), with masks and sinks |
 | Mask form | `test_causal_intervals_equal_builtin` | Causal / sliding window as `[lo, hi]` intervals vs the built-in masks |
+| Split prefill (FLYDSL) | `test_schedule_knobs_do_not_change_bits`, `test_masked_prefill_split_matches_training` | Prefill chunks split across programs (`MODE=split`, `SPLIT_PROGRAMS`, block sizes, both wave layouts), masked multi-sequence chunks |
+| Score scaling (FLYDSL) | `test_bf16_score_scale` | `SCORE_SCALE=bf16`: its own rollout (chunked and split prefill, decode alone / packed / split) vs its training forward; differs from `fp32` |
 | Rollout vs training | `test_causal_rollout_matches_training`, `test_visibility_rollout_matches_training`, `test_flash_attn_varlen_func_paged_rollout_matches_training` | See below |
 | Options route | `test_env_options_and_per_call_override` | The same options through the environment vs per call (and a different `TILE_SIZE` must change the bits) |
 | Interface | `test_flash_attn_*_routes_to_rl_kernel`, `test_env_switch_routes_flash_attn` | `flash_attn_*` vs the `rl_*` entry points |
@@ -444,6 +460,8 @@ The backward never has to match inference. It must be correct and deterministic:
 - dq / dk / dv / dsink match the fp32 reference's autograd, for causal, windowed, masked and sink
   cases, through both backwards (masked packs and the same packs without a mask); dsink within 1e-4
   relative L2 error with `DSINK=exact` (FLYDSL also `LSE=exact`), 1e-2 with `fast`.
+- `LSE=exact` (FLYDSL) gives the same output bits as `fast` and an LSE within 2e-5 of an fp64
+  reference (`test_exact_lse`).
 - Two runs give bitwise-identical gradients.
 - Short intervals scattered over long sequences check that the pruned walks skip only work that
   does not matter.
