@@ -470,13 +470,13 @@ def _launched(kind: str, a: int, b: int, avg_m: int, G: int, monkeypatch) -> tup
 
     The launch itself is replaced by a recorder, so this runs everything the entry point resolves -- the picker, every
     table, the group and its gates -- without a device. Dropped from the record: the runtime arguments (pointers,
-    stream, strides) and, on NT / NN, the M tile count, which follows the row count rather than the key.
+    stream, strides, expert flags) and, on NT / NN, the M tile count, which follows the row count rather than the key.
     """
     seen = []
     monkeypatch.setattr(gg, "_require_gfx1250", lambda device: None)
     monkeypatch.setattr(gg, "_as_ptr", lambda t: 0)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *args, **kwargs: 0)
-    monkeypatch.setattr(gg, "_nt_launch", lambda args: seen.append(args[11:]))
+    monkeypatch.setattr(gg, "_nt_launch", lambda args: seen.append(args[13:]))
     monkeypatch.setattr(gg, "_vk_launch", lambda args: seen.append(args[7:]))
     M, bf16 = G * avg_m, torch.bfloat16
     offs = _group_offs(G, avg_m, "cpu")

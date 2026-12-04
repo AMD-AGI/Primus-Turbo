@@ -29,6 +29,8 @@ from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import Constexpr, T
 from flydsl.expr.typing import Vector as Vec
 
+from primus_turbo.flydsl.utils.prims import ld, memory_fence
+
 from ._consts import *  # noqa: F401,F403
 from ._decoders import *  # noqa: F401,F403
 from ._device_helpers import *  # noqa: F401,F403
@@ -46,6 +48,10 @@ def _launch_grouped_gemm_bf16_nt(
     i32_lda: fx.Int32,
     i32_ldb: fx.Int32,
     i32_ldc: fx.Int32,
+    # flag_wait only: the address of the int64 expert flags and the value a flag reaches once its
+    # experts' rows have landed.
+    i64_flags: fx.Int64,
+    i64_flag_target: fx.Int64,
     M_TILES: Constexpr[int],
     N_GROUPS: Constexpr[int],
     N_BLOCKS_N: Constexpr[int],
@@ -185,6 +191,13 @@ def _launch_grouped_gemm_bf16_nt(
     # Loads, waits, barriers and the C store are those of the full tile; each output element still accumulates the
     # same k sub-steps in the same order, so it is bit-identical to 0.
     nt_half: Constexpr[int] = 0,
+    # 1 (needs persist=0): A's rows land while the kernel runs (the SDMA EP streaming dispatch). A live tile of
+    # expert g first waits until flag[g // flag_group] (i64_flags) reaches i64_flag_target: thread 0 spins on a
+    # system-scope load and acquires at agent scope (as the dispatch's own wait), a barrier holds every wave's loads
+    # behind it. Nothing reads an expert's rows before its flag, so no cache holds a line of them from before the
+    # rows landed.
+    flag_wait: Constexpr[int] = 0,
+    flag_group: Constexpr[int] = 1,
 ):
     WMMA_M = WMMA_N = 16
     WMMA_K = 32
@@ -442,6 +455,11 @@ def _launch_grouped_gemm_bf16_nt(
             raise ValueError(f"ntp_flags bit 1 needs num_buffers=2, got {num_buffers}")
     if ntp_flags and not persist:
         raise ValueError(f"ntp_flags={ntp_flags} needs persist > 0")
+    if flag_wait not in (0, 1) or flag_group < 1:
+        raise ValueError(f"flag_wait must be 0 or 1 and flag_group >= 1, got {flag_wait} / {flag_group}")
+    if flag_wait and persist:
+        # A persistent tile issues the next tile's k-tile 0 in its epilogue, ahead of any wait of that tile.
+        raise ValueError(f"flag_wait needs persist=0, got persist={persist}")
     MC = mc_m * mc_n
     if mc_m not in (1, 2, 4) or mc_n not in (1, 2, 4):
         raise ValueError(f"mc_m and mc_n must be 1, 2 or 4, got {mc_m} x {mc_n}")
@@ -506,6 +524,8 @@ def _launch_grouped_gemm_bf16_nt(
         i32_lda: fx.Int32,
         i32_ldb: fx.Int32,
         i32_ldc: fx.Int32,
+        i64_flags: fx.Int64,
+        i64_flag_target: fx.Int64,
     ):
         if const_expr(wmma_b2b):
             rocdl.disable_xdl_arb_stall()
@@ -1464,7 +1484,20 @@ def _launch_grouped_gemm_bf16_nt(
                 tail_d = _hp_ktile(_hp_addrs(n_steady % fx.Int32(num_buffers), pin=False, L=L), head, L=L)
                 _mma_ks(tail_d)
 
+            def _wait_expert_flag():
+                if m_rows > fx.Int32(0):
+                    if tid == fx.Int32(0):
+                        slot = g_idx // fx.Int32(flag_group)
+                        flag = ld(i64_flags, slot, scope="sys", dtype=T.i64)
+                        while flag < i64_flag_target:
+                            rocdl.s_sleep(fx.Int32(1))
+                            flag = ld(i64_flags, slot, scope="sys", dtype=T.i64)
+                        memory_fence("acquire", "agent")
+                gpu.barrier()
+
             def _tile_tail():
+                if const_expr(flag_wait):
+                    _wait_expert_flag()
                 if const_expr(MC > 1 and mc_tile_sync == 1):
                     _cluster.cluster_barrier()
                 for i in range_constexpr(num_buffers - 1):
@@ -1842,6 +1875,8 @@ def _launch_grouped_gemm_bf16_nt(
         i32_lda,
         i32_ldb,
         i32_ldc,
+        i64_flags,
+        i64_flag_target,
         value_attrs=({"rocdl.cluster_dims": f"{MC},1,1"} if MC > 1 else None),
     ).launch(
         grid=(GRID, 1, 1),

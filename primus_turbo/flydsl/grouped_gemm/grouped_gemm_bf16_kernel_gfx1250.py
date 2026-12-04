@@ -1096,7 +1096,7 @@ _NT_COMPILED: dict = {}
 
 
 def _nt_launch(args: tuple):
-    return _cached_launch(_launch_grouped_gemm_bf16_nt, _NT_COMPILED, 10, args)
+    return _cached_launch(_launch_grouped_gemm_bf16_nt, _NT_COMPILED, 12, args)
 
 
 def _nt_tail(
@@ -1115,10 +1115,12 @@ def _nt_tail(
     nt_c1,
     mv_dec=0,
     nt_half=0,
+    flag_wait=0,
+    flag_group=1,
 ):
     """The NT launcher's trailing Constexprs, each group passed only when it or a later one is set, so that every
     setting that leaves the later knobs at 0 keeps the argument tuple -- the compile key -- it had without them."""
-    later = nt_c1 or mv_dec or nt_half
+    later = nt_c1 or mv_dec or nt_half or flag_wait
     return (
         (
             (mc_m, mc_n, mc_early, mc_tile_sync)
@@ -1136,9 +1138,23 @@ def _nt_tail(
         + ((nt_seam,) if (nt_seam or nt_deal or later) else ())
         + ((nt_deal,) if (nt_deal or later) else ())
         + ((nt_c1,) if later else ())
-        + ((mv_dec,) if (mv_dec or nt_half) else ())
-        + ((nt_half,) if nt_half else ())
+        + ((mv_dec,) if (mv_dec or nt_half or flag_wait) else ())
+        + ((nt_half,) if (nt_half or flag_wait) else ())
+        + ((flag_wait, flag_group) if flag_wait else ())
     )
+
+
+def _expert_flag_args(expert_flags, flag_target: int, flag_group: int, G: int, who: str) -> tuple:
+    """(flags address, target, flag_wait) for the NT launcher's flag wait; zeros without flags."""
+    if expert_flags is None:
+        return 0, 0, 0
+    assert expert_flags.is_cuda and expert_flags.dtype == torch.int64 and expert_flags.is_contiguous(), (
+        f"{who}: expert_flags must be a contiguous int64 device tensor"
+    )
+    assert flag_group >= 1 and G % flag_group == 0 and expert_flags.numel() >= G // flag_group, (
+        f"{who}: {expert_flags.numel()} flags for {G} experts in groups of {flag_group}"
+    )
+    return expert_flags.data_ptr(), int(flag_target), 1
 
 
 # Tile-shape selection
@@ -1601,6 +1617,12 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
     mv_dec: int = 0,
     # Half-height wave grid on tiles of at most tile_m / 2 rows; see the launcher's `nt_half`. 0 = off.
     nt_half: int = 0,
+    # Rows of `a` that land while the kernel runs (SDMA EP streaming dispatch): int64 flags, flag k for experts
+    # [k * flag_group, (k + 1) * flag_group), each tile waits until its expert's flag reaches flag_target. See the
+    # launcher's `flag_wait`; turns the persistent stack off (persist=0).
+    expert_flags: torch.Tensor | None = None,
+    flag_target: int = 0,
+    flag_group: int = 1,
 ) -> torch.Tensor:
     """Grouped NT forward: ``out[rows] = a[rows] @ b[g].T`` for the expert owning each run."""
     assert a.dim() == 2 and b.dim() == 3, f"a must be 2-D and b 3-D, got {a.dim()}/{b.dim()}"
@@ -1673,6 +1695,11 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
             f"split_bar_depth must be 1 or 2, got {split_bar_depth}. It is a no-op "
             f"unless split_bar resolves on (one workgroup per CU)."
         )
+    flags_ptr, flag_target, flag_wait = _expert_flag_args(
+        expert_flags, flag_target, flag_group, G, "grouped_gemm_bf16_nt_flydsl_kernel"
+    )
+    if flag_wait and persist < 0:
+        persist = 0
 
     # `persist` forbids the knobs below, and a cluster of more than a pair needs the span decode.
     _passed = (
@@ -1774,6 +1801,8 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
             a_ld,
             b_ld,
             out_ldc or N,  # K, i32_n, i32_lda, i32_ldb, i32_ldc
+            flags_ptr,
+            flag_target,  # i64_flags, i64_flag_target
             m_upper,
             G,
             (N + tile_n - 1) // tile_n,
@@ -1833,6 +1862,8 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
             nt_c1,
             mv_dec,
             nt_half,
+            flag_wait,
+            flag_group,
         )
     )
     return out[:, :N] if out_ldc else out
@@ -1970,6 +2001,10 @@ def _nn_native_launch(
     nt_c1=0,
     mv_dec=0,
     nt_half=0,
+    flags_ptr=0,
+    flag_target=0,
+    flag_wait=0,
+    flag_group=1,
 ):
     tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers = cfg
     if wave_grid < 0:
@@ -2015,6 +2050,8 @@ def _nn_native_launch(
             Kred,
             Nout,
             out_ldc or Nout,  # K, i32_n, i32_lda, i32_ldb, i32_ldc
+            flags_ptr,
+            flag_target,  # i64_flags, i64_flag_target
             m_upper,
             G,
             (Nout + tile_n - 1) // tile_n,
@@ -2074,6 +2111,8 @@ def _nn_native_launch(
             nt_c1,
             mv_dec,
             nt_half,
+            flag_wait,
+            flag_group,
         )
     )
     return out
@@ -2153,6 +2192,10 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
     mv_dec: int = 0,
     # Native NN path only: half-height wave grid on short tiles; see the launcher's `nt_half`. 0 = off.
     nt_half: int = 0,
+    # Rows of `a` that land while the kernel runs; see the NT entry. Turns the persistent stack off.
+    expert_flags: torch.Tensor | None = None,
+    flag_target: int = 0,
+    flag_group: int = 1,
     **kw,
 ) -> torch.Tensor:
     """Grouped NN: ``out[rows] = a[rows] @ b[g]`` for the expert g owning each row run."""
@@ -2201,6 +2244,11 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
                     if keyed
                     else 0
                 )
+            flags_ptr, flag_target_, flag_wait = _expert_flag_args(
+                expert_flags, flag_target, flag_group, G, "grouped_gemm_bf16_nn_flydsl_kernel"
+            )
+            if flag_wait and persist < 0:
+                persist = 0
             # The native path pins seg_split, half_n_skip, dead_tile_exit and split_bar_depth, so
             # `persist` only has `epi_fence` left to clash with; the span decode needs the map.
             _passed = (
@@ -2303,6 +2351,10 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
                 nt_c1=nt_c1,
                 mv_dec=mv_dec,
                 nt_half=nt_half,
+                flags_ptr=flags_ptr,
+                flag_target=flag_target_,
+                flag_wait=flag_wait,
+                flag_group=flag_group,
             )
             return out[:, :N] if out_ldc else out
         if out_ldc:
@@ -2383,6 +2435,9 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
         tdm_store_cache=tdm_store_cache,
         wave_grid=wave_grid,
         dead_tile_skip=dead_tile_skip,
+        expert_flags=expert_flags,
+        flag_target=flag_target,
+        flag_group=flag_group,
         **kw,
     )
 
