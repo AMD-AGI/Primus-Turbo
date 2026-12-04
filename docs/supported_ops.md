@@ -101,6 +101,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 | `gated_residual_adaln` | BF16 | — | ✅ | — | DiT gated residual `x + g * a` + adaLN, both streams of an MMDiT block in one call; C % 1536, sequence lengths % 32. Eager PyTorch off gfx950 |
 | `swiglu_with_probs`, `geglu_with_probs` | BF16 / FP16 | ✅ | ✅ | ✅ | GLU scaled by routing probability, optional row mask and clamp |
 | `linear_gelu` | BF16 | — | ✅ | — | Linear + bias + tanh GELU, optionally written after a prefix; bias gradient fused into the GELU backward. Unfused GELU off gfx950 and for untiled shapes |
+| `ffn_down_gated_residual` | BF16 | — | ✅ | — | `resid + gate * (a @ W^T + b)` for a DiT block's FFN down-projection and gated residual; the backward needs no FFN-down output |
 | `fused_qkv_rope` | BF16 | ✅ | ✅ | — | RoPE on packed QKV |
 | `fused_qkv_rmsnorm_rope` | BF16 | ✅ | ✅ | ✅ | QK RMSNorm + RoPE on packed QKV; optional weights (weightless norm), optional RoPE (NoPE layers) and an optional gate block (`attention_output_gate`) on the Triton backend |
 | `qk_rmsnorm_rope_across_heads` | BF16 | — | ✅ | — | QK RMSNorm over all heads + interleaved RoPE on packed QKV (Wan DiT self-attention); only q / k / v of 5120 channels each with head dim 128 (`qkv` `[T, 15360]`); v returned as a view; torch.compile traceable |
@@ -189,5 +190,6 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `dit_qk_norm_rope` | TRITON (forward; backward off gfx950 and outside the FlyDSL envelope), FLYDSL (backward, gfx950: BF16, D 128, interleaved RoPE) |
 | `qk_rmsnorm_rope_across_heads` | TRITON |
 | `linear_gelu` | FLYDSL GELU (gfx950, tiled shapes; unfused otherwise), TRITON GELU backward |
+| `ffn_down_gated_residual` | TRITON (+ hipBLASLt GEMMs) |
 | `adaln_modulate`, `gated_residual_adaln` | FLYDSL (gfx950), eager PyTorch otherwise |
 | Quantization | TURBO (HIP), TRITON (blockwise), FLYDSL (MXFP8 / MXFP4) |
