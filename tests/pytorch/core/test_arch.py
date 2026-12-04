@@ -202,8 +202,8 @@ def test_layout_check_claims_only_the_init_of_an_arch_directory_in_use(tmp_path,
     errors = _layout_errors(tmp_path, monkeypatch, [f"{_X}/gfx1250/__init__.py"])
     assert [e.split(":")[0] for e in errors] == [f"{_X}/gfx1250/__init__.py"]
     # one level only: a package below the architecture directory is listed by name
-    files = [f"{_X}/gfx1250/__init__.py", f"{_X}/gfx1250/x_kernel.py", f"{_X}/gfx1250/sub/__init__.py"]
-    kernels = {"x": "primus_turbo.flydsl.x.gfx1250.x_kernel"}
+    files = [f"{_X}/gfx1250/__init__.py", f"{_X}/gfx1250/sub/__init__.py", f"{_X}/gfx1250/sub/y_kernel.py"]
+    kernels = {"y": "primus_turbo.flydsl.x.gfx1250.sub.y_kernel"}
     errors = _layout_errors(tmp_path, monkeypatch, files, kernels)
     assert [e.split(":")[0] for e in errors] == [f"{_X}/gfx1250/sub/__init__.py"]
 
@@ -227,7 +227,7 @@ def test_layout_check_reports_a_glued_tag_and_a_product_name(tmp_path, monkeypat
     "name, entry",
     [
         ("x_kernel_gfx1250.py", "x_kernel_gfx1250.py"),  # the tag in a file name
-        ("gfx1250_v2/x_kernel.py", "gfx1250_v2/"),  # in a longer directory name
+        ("gfx1250_x/x_kernel.py", "gfx1250_x/"),  # in a longer directory name
         ("gfx1250/x_kernel_gfx1250.py", "gfx1250/x_kernel_gfx1250.py"),  # again inside the directory
     ],
 )
@@ -239,6 +239,9 @@ def test_layout_check_wants_the_architecture_as_a_directory_under_flydsl(tmp_pat
     # the manifest's legacy list exempts the name: a file by its path, a directory with what is under it
     legacy = f"LEGACY_TAGGED = ({f'{_X}/{entry}'!r},)\n"
     assert _layout_errors(tmp_path, monkeypatch, files, kernels, extra=legacy) == []
+    # an entry is a whole path: a shortened one exempts nothing, and is reported for that too
+    short = f"LEGACY_TAGGED = ({f'{_X}/{entry}'[:-1]!r},)\n"
+    assert len(_layout_errors(tmp_path, monkeypatch, files, kernels, extra=short)) == 2
 
 
 def test_layout_check_keeps_the_tag_in_the_name_of_an_impl(tmp_path, monkeypatch):

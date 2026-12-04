@@ -195,15 +195,11 @@ def arch_dir_init(path: str, arch: str, prefixes: list[str]) -> bool:
 
 
 def tagged_name(path: str, arch: str) -> str | None:
-    """The first name of a path under FLYDSL_TREE that carries the tag without being a directory named
-    exactly ``<arch>`` (``gfx1250_mla/``, ``x_kernel_gfx1250.py``), None when there is none."""
+    """The first name of a path under FLYDSL_TREE that carries the tag without being exactly ``<arch>``
+    (``gfx1250_mla/``, ``x_kernel_gfx1250.py``), None when there is none."""
     if not path.startswith(FLYDSL_TREE):
         return None
-    names = path.split("/")
-    for i, name in enumerate(names):
-        if arch in re.split(r"[_.]", name) and not (name == arch and i < len(names) - 1):
-            return name
-    return None
+    return next((n for n in path.split("/") if n != arch and arch in re.split(r"[_.]", n)), None)
 
 
 def check() -> tuple[list[str], dict]:
