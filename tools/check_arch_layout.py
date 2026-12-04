@@ -16,7 +16,9 @@ For every architecture that has a manifest:
     ``FEATURES`` refers to;
   * every tracked path under ``primus_turbo/`` and ``csrc/`` whose name carries the architecture's
     tag is listed: the tag is a whole segment of a file or directory name, segments being
-    separated by ``_`` or ``.`` (``attention/gfx1250_mla/``, ``grouped_gemm_bf16_kernel_gfx1250.py``);
+    separated by ``_`` or ``.`` (``attention/gfx1250_mla/``, ``grouped_gemm_bf16_kernel_gfx1250.py``).
+    The ``__init__.py`` of a directory named after the architecture goes with what the manifest
+    lists under that directory;
   * the tag is spelled one way: no path under those two trees has the gfx ID glued to other text
     or uses the product name (``mi455x``, ``mi455``) as a name segment instead.
 
@@ -176,6 +178,17 @@ def claims(manifest) -> tuple[list[str], list[str]]:
     return prefixes, errors
 
 
+def arch_dir_init(path: str, arch: str, prefixes: list[str]) -> bool:
+    """``<...>/<arch>/__init__.py`` when the manifest claims something else under that directory: the
+    package file of an architecture directory, which only holds the kernel families below it."""
+    head, _, name = path.rpartition("/")
+    return (
+        name == "__init__.py"
+        and head.rpartition("/")[2] == arch
+        and any(c.startswith(head + "/") for c in prefixes)
+    )
+
+
 def check() -> tuple[list[str], dict]:
     listing = {}
     paths = [p for p in tracked_paths() if p.startswith(CHECKED_TREES)]
@@ -198,7 +211,9 @@ def check() -> tuple[list[str], dict]:
             names = [part for part in path.split("/")]
             tagged = any(arch in re.split(r"[_.]", part) for part in names)
             # a directory claim covers what is under it, a file claim that file only
-            claimed = any(path.startswith(c) if c.endswith("/") else path == c for c in prefixes)
+            claimed = any(
+                path.startswith(c) if c.endswith("/") else path == c for c in prefixes
+            ) or arch_dir_init(path, arch, prefixes)
             if tagged and not claimed:
                 errors.append(
                     f"{path}: carries the {arch} tag but primus_turbo/arch/{arch}.py does not list it"

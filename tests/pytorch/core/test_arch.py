@@ -7,6 +7,7 @@
 """``primus_turbo.arch`` (architecture names and manifests) and ``primus_turbo.capabilities``.
 Host-only: the same on every GPU."""
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -145,3 +146,78 @@ def test_the_query_imports_neither_torch_nor_a_kernel():
     root = os.path.dirname(_PKG_DIR)
     run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=root)
     assert run.returncode == 0, run.stderr
+
+
+# ---- tools/check_arch_layout.py on small trees: what it reports, not only that the real tree passes ----
+
+_MANIFEST = """ARCH = "gfx1250"
+PRODUCTS = ("MI455X",)
+KERNELS = {kernels!r}
+IMPLS = {impls!r}
+SOURCES = ()
+FEATURES = {{}}
+"""
+
+
+def _layout_errors(tmp_path, monkeypatch, files, kernels=None, impls=None, extra=""):
+    """The checker's report on a tree of empty ``files`` (paths from the repository root) with a gfx1250
+    manifest that lists ``kernels`` and ``impls`` (``extra``: more manifest source)."""
+    path = _PKG_DIR.parent / "tools" / "check_arch_layout.py"  # next to the package, installed or not
+    if not path.is_file():
+        pytest.skip("tools/check_arch_layout.py is not next to the package")
+    spec = importlib.util.spec_from_file_location("_check_arch_layout", path)
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    for name in ("csrc/keep.txt", "primus_turbo/arch/__init__.py", *files):
+        file = tmp_path / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("")
+    (tmp_path / "primus_turbo/arch/__init__.py").write_text('KNOWN_ARCHS = ("gfx950", "gfx1250")\n')
+    manifest = _MANIFEST.format(kernels=kernels or {}, impls=impls or {}) + extra
+    (tmp_path / "primus_turbo/arch/gfx1250.py").write_text(manifest)
+    monkeypatch.setattr(checker, "REPO_ROOT", tmp_path)
+    return checker.check()[0]
+
+
+_X = "primus_turbo/flydsl/x"
+
+
+def test_layout_check_passes_a_registered_tree(tmp_path, monkeypatch):
+    files = [f"{_X}/gfx1250/__init__.py", f"{_X}/gfx1250/x_kernel.py", f"{_X}/x_kernel.py"]
+    kernels = {"x": "primus_turbo.flydsl.x.gfx1250.x_kernel"}
+    assert _layout_errors(tmp_path, monkeypatch, files, kernels) == []
+
+
+def test_layout_check_reports_an_unregistered_tagged_path(tmp_path, monkeypatch):
+    files = [f"{_X}/gfx1250/__init__.py", f"{_X}/gfx1250/x_kernel.py", f"{_X}/gfx1250/y_kernel.py"]
+    kernels = {"x": "primus_turbo.flydsl.x.gfx1250.x_kernel"}
+    errors = _layout_errors(tmp_path, monkeypatch, files, kernels)
+    assert len(errors) == 1 and errors[0].startswith(f"{_X}/gfx1250/y_kernel.py: carries the gfx1250 tag"), (
+        errors
+    )
+
+
+def test_layout_check_claims_only_the_init_of_an_arch_directory_in_use(tmp_path, monkeypatch):
+    # nothing listed under the directory: its __init__.py is reported like any other tagged path
+    errors = _layout_errors(tmp_path, monkeypatch, [f"{_X}/gfx1250/__init__.py"])
+    assert [e.split(":")[0] for e in errors] == [f"{_X}/gfx1250/__init__.py"]
+    # one level only: a package below the architecture directory is listed by name
+    files = [f"{_X}/gfx1250/__init__.py", f"{_X}/gfx1250/x_kernel.py", f"{_X}/gfx1250/sub/__init__.py"]
+    kernels = {"x": "primus_turbo.flydsl.x.gfx1250.x_kernel"}
+    errors = _layout_errors(tmp_path, monkeypatch, files, kernels)
+    assert [e.split(":")[0] for e in errors] == [f"{_X}/gfx1250/sub/__init__.py"]
+
+
+def test_layout_check_reports_what_the_manifest_lists_but_the_tree_lacks(tmp_path, monkeypatch):
+    errors = _layout_errors(tmp_path, monkeypatch, [], {"x": "primus_turbo.flydsl.x.gfx1250.x_kernel"})
+    assert errors == [
+        "primus_turbo/arch/gfx1250.py: KERNELS['x']: no module primus_turbo.flydsl.x.gfx1250.x_kernel"
+    ]
+
+
+def test_layout_check_reports_a_glued_tag_and_a_product_name(tmp_path, monkeypatch):
+    errors = _layout_errors(tmp_path, monkeypatch, [f"{_X}/x_kernelgfx1250.py", f"{_X}/x_kernel_mi455x.py"])
+    by_path = {e.split(":")[0]: e for e in errors}
+    assert len(errors) == 2 and len(by_path) == 2, errors
+    assert "must be a whole name segment" in by_path[f"{_X}/x_kernelgfx1250.py"]
+    assert "not the product name" in by_path[f"{_X}/x_kernel_mi455x.py"]
