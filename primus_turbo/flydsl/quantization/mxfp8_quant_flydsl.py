@@ -412,9 +412,11 @@ def compile_qdual(
         # per-batch scale byte bases (dword-aligned; keeps the dword-packing invariant)
         base_row_b = batch * I32(PB_A_BYTES)
         base_col_b = batch * I32(PB_AT_BYTES)
-        # input band rebased to batch's [M, K] slot: rows past M (padding) read OOB -> 0.
+        # input band rebased to this workgroup's rows of the batch's [M, K] slot: rows past M (padding) read OOB -> 0,
+        # and the 32-bit load offsets span only the band (based at the batch's first row, the byte offset of a 2-byte
+        # input wrapped once M*K reached 2^30).
         rx = make_row_band_resource(
-            bo.extract_base_index(X), batch * I32(M), (batch + I32(1)) * I32(M), I32(K), 2
+            bo.extract_base_index(X), batch * I32(M) + br * I32(BMv), (batch + I32(1)) * I32(M), I32(K), 2
         )
         half = t // I32(HALF)
         lt = t - half * I32(HALF)
@@ -426,7 +428,7 @@ def compile_qdual(
         # Walk krun consecutive K-tiles of one M-block; existing barriers order the reuse.
         for kr in range_constexpr(krun):
             bk = bkg * I32(krun) + I32(kr)
-            gbase = (br * I32(BMv)) * I32(K) + bk * I32(BKv)
+            gbase = bk * I32(BKv)  # rx starts at this workgroup's row band
             if USE_V8:
                 VPR8 = BKv // 8
                 ITERS8 = BMv * BKv // 8 // NTHv
