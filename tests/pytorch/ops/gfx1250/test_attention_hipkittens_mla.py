@@ -441,6 +441,19 @@ def test_kernel_table_matches_the_sources_and_the_pins():
         assert _kernel_signature((KERNEL_DIR / k["src"]).read_text(), name) == (block, expanded), name
 
 
+def test_build_paths_agree():
+    """The build script writes into primus_turbo/lib/<the directory the runtime loads from>, and setup.py loads the
+    build script from this directory. A build that misses either one only warns, and the backward then runs on FlyDSL."""
+    root = KERNEL_DIR.parents[5]
+    assert _hsaco().BIN_DIR == root / "primus_turbo" / "lib" / hk._MLA_HSACO_DIR.name
+    setup_py = root / "setup.py"
+    if not setup_py.is_file():
+        pytest.skip("no setup.py next to the tests")
+    path = re.search(r'^HK_MLA_HSACO = PROJECT_ROOT((?: / "[^"]+")+)$', setup_py.read_text(), re.M)
+    assert path, "setup.py does not name the build script as HK_MLA_HSACO = PROJECT_ROOT / ..."
+    assert root.joinpath(*re.findall(r'"([^"]+)"', path[1])) == KERNEL_DIR / "hsaco.py"
+
+
 def test_build_reproduces_the_pinned_code_objects(tmp_path):
     """With the pinned toolchain (the amdprimus/amdprimus:tas-20261019 image), a clean build gives every pinned code
     object byte for byte. CPU only."""
