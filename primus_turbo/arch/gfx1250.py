@@ -52,7 +52,7 @@ IMPLS = {
 
 # Tagged paths that are not Python modules of the package: sources and build products.
 SOURCES = (
-    "csrc/kernels/attention/hipkittens/gfx1250_mla",  # HipKittens kernels of the MLA backward
+    "csrc/kernels/attention/hipkittens/gfx1250/mla",  # HipKittens kernels of the MLA backward
     "primus_turbo/lib/hk_gfx1250_mla",  # their code objects (built, not tracked)
     # ZeroEP: MoE dispatch and combine over user-mode SDMA queues (primus_turbo.pytorch.ops.moe.zero_ep_dispatch)
     "csrc/kernels/moe/zero_ep",
