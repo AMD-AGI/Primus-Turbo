@@ -4,7 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""DeepSeek-V4 single-latent sparse-MLA attention as a multi-backend training op.
+"""Sparse-MLA attention as a multi-backend training op: the DeepSeek-V4 single-latent form and, with
+``has_rope``, the DeepSeek-V3.2 / GLM-5.3 form.
 
 Public API (``sparse_mla_func``) mirrors the DSV4 sparse-MLA convention:
 
@@ -36,7 +37,9 @@ __all__ = ["sparse_mla_func"]
 
 class SparseMLAFunc(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, kv, topk_indices, attn_sink, kv_lora_rank, scale, return_lse, is_grad_enabled):
+    def forward(
+        ctx, q, kv, topk_indices, attn_sink, kv_lora_rank, scale, return_lse, has_rope, is_grad_enabled
+    ):
         # attn_sink is a learned parameter, so it can be the only input asking for a grad.
         is_grad = is_grad_enabled and any(x is not None and x.requires_grad for x in (q, kv, attn_sink))
         o, lse = sparse_mla_fwd_impl(
@@ -46,6 +49,7 @@ class SparseMLAFunc(torch.autograd.Function):
             attn_sink,
             kv_lora_rank,
             scale,
+            has_rope,
             default_backend=BackendType.FLYDSL.value,
         )
 
@@ -53,6 +57,7 @@ class SparseMLAFunc(torch.autograd.Function):
             ctx.save_for_backward(q, kv, o, lse, topk_indices, attn_sink)
             ctx.kv_lora_rank = kv_lora_rank
             ctx.scale = scale
+            ctx.has_rope = has_rope
 
         return (o, lse) if return_lse else o
 
@@ -69,10 +74,11 @@ class SparseMLAFunc(torch.autograd.Function):
             attn_sink,
             ctx.kv_lora_rank,
             ctx.scale,
+            ctx.has_rope,
             default_backend=BackendType.FLYDSL.value,
         )
-        # inputs: q, kv, topk_indices, attn_sink, kv_lora_rank, scale, return_lse, is_grad_enabled
-        return dq, dkv, None, (dsink if dsink.numel() else None), None, None, None, None
+        # inputs: q, kv, topk_indices, attn_sink, kv_lora_rank, scale, return_lse, has_rope, is_grad_enabled
+        return dq, dkv, None, (dsink if dsink.numel() else None), None, None, None, None, None
 
 
 def sparse_mla_func(
@@ -83,8 +89,9 @@ def sparse_mla_func(
     kv_lora_rank: int = 512,
     scale: Optional[float] = None,
     return_lse: bool = False,
+    has_rope: bool = False,
 ):
-    """DeepSeek-V4 single-latent sparse-MLA attention (fwd + bwd autograd).
+    """Sparse-MLA attention (fwd + bwd autograd).
 
     Arguments:
         q: (T, H, 576) bf16 query (512 latent + 64 rope cols).
@@ -94,6 +101,10 @@ def sparse_mla_func(
         kv_lora_rank: latent width (512).
         scale: QK scale; defaults to 1 / sqrt(576).
         return_lse: also return the softmax LSE (T, H) fp32.
+        has_rope: False (default) is the DeepSeek-V4 single-latent form: the 64 rope columns of q and kv
+            are a zero pad and are not read. True is the DeepSeek-V3.2 / GLM-5.3 form: they take part in
+            the score, and dq / dkv carry their gradients; the value stays the 512 latent columns.
+            Backends: flydsl on gfx950 with 64 heads (both passes); triton for the forward only.
 
     Returns:
         o: (T, H, 512) bf16 (and lse (T, H) fp32 when return_lse).
@@ -113,5 +124,6 @@ def sparse_mla_func(
         kv_lora_rank,
         scale,
         return_lse,
+        has_rope,
         torch.is_grad_enabled(),
     )
