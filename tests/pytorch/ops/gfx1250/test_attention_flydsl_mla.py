@@ -65,7 +65,7 @@ def _meta(b=1, sq=256, skv=256, h=2, hkv=None, d_qk=D_QK, d_v=D_V, dtype=torch.b
 @pytest.fixture(autouse=True)
 def _flydsl_backward(monkeypatch):
     """These tests cover the FlyDSL kernels: an exported PRIMUS_TURBO_MLA_BWD_IMPL=hk must not route the backward to
-    the HipKittens kernels (test_attention_hipkittens_gfx1250_mla covers those)."""
+    the HipKittens kernels (test_attention_hipkittens_mla covers those)."""
     monkeypatch.delenv("PRIMUS_TURBO_MLA_BWD_IMPL", raising=False)
     envs.reset_cache("PRIMUS_TURBO_MLA_BWD_IMPL")
 
@@ -158,7 +158,7 @@ def test_gate_accepts(monkeypatch, dims, kwargs, layout):
     [
         pytest.param({"dtype": torch.float16}, {}, id="fp16"),
         pytest.param({"d_v": 192}, {}, id="v_192"),
-        # Head dims 64 and 128 belong to the other gfx1250 family (test_attention_flydsl_gfx1250.py); 96 to neither.
+        # Head dims 64 and 128 belong to the other gfx1250 family (test_attention_flydsl_mha.py); 96 to neither.
         pytest.param({"d_qk": 96, "d_v": 96}, {}, id="head_dim_96"),
         pytest.param({"hkv": 1}, {}, id="gqa"),
         pytest.param({"sq": 96, "skv": 96}, {}, id="sq_not_multiple_of_64"),
