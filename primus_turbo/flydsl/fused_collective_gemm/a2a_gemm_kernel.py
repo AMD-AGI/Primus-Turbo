@@ -1277,6 +1277,11 @@ def a2a_gemm(
             # MiniMax-M2.5 1900 -> 1815 us). Seven peers need 32 (GLM-4.7 n = 8: 16 pushers +4 %), and an
             # exchange-dominated launch keeps them (Qwen3-30B n = 4: +3 %).
             num_push = 16
+        elif wgrad is not None and num_ranks == 2:
+            # a single peer with wgrad: its one link fills with 16 pushers whatever the number of
+            # wgrad tiles, and with 8 once the GEMM is well past the exchange, as without wgrad (32K
+            # n = 2 bwd QKV +dW: Llama3.1-70B 5580 -> 4523 us, 16 pushers 4753; GLM-4.7 5927 -> 5338 us)
+            num_push = 8 if M >= 8192 and N >= 6144 else 16
         else:
             # with wgrad, 16 pushers fill up to three peers' links while the wgrad tiles make at most three
             # waves (Qwen3-235B n = 4, 576 tiles: 1260 -> 1194 us); GLM-4.7's 1120 need 32 (n = 8 16
