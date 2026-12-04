@@ -44,6 +44,28 @@ def ep1_group():
         dist.destroy_process_group()
 
 
+@pytest.fixture(params=["shared", "mega"])
+def wgrad_kernel(request, monkeypatch):
+    """The variable-K kernel the wgrads take: the shared grouped one, or the Mega one with the shared one's
+    expert cap at 0. Yields the shared kernel's calls, for the test to check which one ran."""
+    from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
+        GroupedGEMMVariableKFlyDSLBackend as shared,
+    )
+
+    calls, execute = [], shared.execute
+    monkeypatch.setattr(shared, "execute", staticmethod(lambda *a, **k: calls.append(1) or execute(*a, **k)))
+    if request.param == "mega":
+        monkeypatch.setattr(shared, "MAX_G_GFX1250", 0)
+    yield request.param, calls
+
+
+def _check_wgrad_kernel(wgrad_kernel, backwards):
+    """Both wgrads of every backward took the chosen kernel."""
+    kernel, calls = wgrad_kernel
+    want = 2 * backwards if kernel == "shared" else 0
+    assert len(calls) == want, f"{kernel}: the shared variable-K kernel ran {len(calls)} times, not {want}"
+
+
 def _clamp(v, lo, hi):
     """``v.clamp(lo, hi)`` whose gradient passes on the bounds too, as the kernels' does; torch's own
     stops there in recent versions, and bf16 lands many values exactly on a bound like 10 or 7."""
@@ -125,7 +147,15 @@ def test_fused_mega_moe_forward_ep1(ep1_group, num_tokens, hidden, inter, num_ex
 )
 @pytest.mark.parametrize("enable_torch_compile", [False, True])
 def test_fused_mega_moe_backward_ep1(
-    ep1_group, num_tokens, hidden, inter, num_experts, num_topk, activation, enable_torch_compile
+    ep1_group,
+    num_tokens,
+    hidden,
+    inter,
+    num_experts,
+    num_topk,
+    activation,
+    enable_torch_compile,
+    wgrad_kernel,
 ):
     from primus_turbo.pytorch.ops.moe.fused_mega_moe import fused_mega_moe
 
@@ -152,6 +182,7 @@ def test_fused_mega_moe_backward_ep1(
         _reference(refs[0], topk_idx, *refs[1:], activation).backward(dy.float())
         for name, got, want in zip(("dx", "d topk_w", "dW1", "dW2"), leaves, refs):
             assert (snr := _snr(got.grad, want.grad)) > 40, f"{name} SNR {snr:.1f} dB"
+    _check_wgrad_kernel(wgrad_kernel, backwards=2)
 
 
 @pytest.mark.parametrize(
@@ -207,7 +238,7 @@ def test_fused_mega_moe_staged_bias_ep1(ep1_group, num_tokens, hidden, inter, nu
     ],
 )
 def test_fused_mega_moe_staged_wgrad_accum_ep1(
-    ep1_group, num_tokens, hidden, inter, num_experts, num_topk, fused
+    ep1_group, num_tokens, hidden, inter, num_experts, num_topk, fused, wgrad_kernel
 ):
     """``fuse_wgrad_accum_pattern="megatron"``: dW1 / dW2 land in the weights' bf16 ``main_grad`` across
     micro-batches and autograd gets a dummy, the way Megatron's DDP expects; shapes the kernel cannot
@@ -252,3 +283,4 @@ def test_fused_mega_moe_staged_wgrad_accum_ep1(
         assert p.grad_added_to_main_grad is f, f"{name}: grad_added_to_main_grad"
         # compare the accumulated gradient alone; main_grad's starting value would hide its error
         assert (snr := _snr(p.main_grad.float() - s, w - s)) > 40, f"{name} SNR {snr:.1f} dB"
+    _check_wgrad_kernel(wgrad_kernel, backwards=2)
