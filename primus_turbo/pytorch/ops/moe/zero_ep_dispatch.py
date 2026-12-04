@@ -4,7 +4,11 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250).
+"""ZeroEP: MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250).
+
+Zero: no CU moves a row between ranks, the SDMA copy engines do. The CUs still route the tokens, write the
+SDMA packets, wait for the arrivals and sum the combine partials (the name is unrelated to DeepSpeed's
+ZeRO).
 
 The GPU writes one SDMA copy per (token, expert) row from the token buffer straight into the receiving
 rank's expert-contiguous region, so what arrives is already the grouped-GEMM operand: no permute and no
@@ -15,7 +19,7 @@ rows a rank sends to itself (16-byte aligned) and those receiver-side copies run
 
 Every call is asynchronous on the current stream and the epochs pipeline::
 
-    d = SdmaEpDispatcher(group, num_experts=256, num_topk=8, hidden=7168, max_tokens=4096)
+    d = ZeroEPDispatcher(group, num_experts=256, num_topk=8, hidden=7168, max_tokens=4096)
     d.dispatch(x, topk_idx)                 # epoch 1 starts moving
     for step in ...:
         d.dispatch(x_next, topk_next)       # epoch e + 1 is queued behind nothing on the GPU
@@ -40,9 +44,9 @@ large blocks, and the source adds the partials of the ranks the token went to::
 Backward reuses the routing of a dispatch e that is not consumed yet: ``replay(grad_out, e)`` (epoch
 e + 1) sends the rows of a [T, hidden] tensor exactly where dispatch e sent the same (token, k), and
 ``combine(grad_y, e + 1, weighted=False, grad_permuted_probs=g)`` sums them back per token and also
-returns g of each (token, k) to its source. ``sdma_ep_dispatch`` / ``sdma_ep_combine`` wrap this in
-autograd; ``sdma_ep_dispatch_post`` / ``sdma_ep_dispatch_wait`` and ``sdma_ep_combine_post`` /
-``sdma_ep_combine_final`` split them so that work issued in between (e.g. a shared expert) runs on the
+returns g of each (token, k) to its source. ``zero_ep_dispatch`` / ``zero_ep_combine`` wrap this in
+autograd; ``zero_ep_dispatch_post`` / ``zero_ep_dispatch_wait`` and ``zero_ep_combine_post`` /
+``zero_ep_combine_final`` split them so that work issued in between (e.g. a shared expert) runs on the
 CUs while the copy engines move the rows.
 """
 
@@ -57,34 +61,34 @@ import torch.distributed as dist
 from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
 
 __all__ = [
-    "SdmaEpDispatcher",
-    "SdmaEpHandle",
-    "SdmaEpRecv",
-    "sdma_ep_available",
-    "sdma_ep_combine",
-    "sdma_ep_combine_final",
-    "sdma_ep_combine_post",
-    "sdma_ep_dispatch",
-    "sdma_ep_dispatch_post",
-    "sdma_ep_dispatch_wait",
+    "ZeroEPDispatcher",
+    "ZeroEPHandle",
+    "ZeroEPRecv",
+    "zero_ep_available",
+    "zero_ep_combine",
+    "zero_ep_combine_final",
+    "zero_ep_combine_post",
+    "zero_ep_dispatch",
+    "zero_ep_dispatch_post",
+    "zero_ep_dispatch_wait",
 ]
 
 
 def _module():
     try:
-        import primus_turbo.pytorch._C.sdma_ep as module
+        import primus_turbo.pytorch._C.zero_ep as module
     except ImportError:
         return None
     return module
 
 
-def sdma_ep_available() -> bool:
-    """Whether this build carries the SDMA dispatch (gfx1250 builds only)."""
+def zero_ep_available() -> bool:
+    """Whether this build carries ZeroEP (gfx1250 builds only)."""
     return _module() is not None
 
 
 @dataclass
-class SdmaEpRecv:
+class ZeroEPRecv:
     epoch: int
     # [recv_rows, hidden]: rows group_offs[x] .. group_offs[x + 1] belong to local expert x; rows past
     # group_offs[-1] are stale. Valid until consumed(epoch).
@@ -93,7 +97,7 @@ class SdmaEpRecv:
     group_offs: torch.Tensor  # int64 [num_local_experts + 1], on the device
 
 
-class SdmaEpDispatcher:
+class ZeroEPDispatcher:
     def __init__(
         self,
         group: dist.ProcessGroup,
@@ -129,13 +133,13 @@ class SdmaEpDispatcher:
         """
         if os.environ.get("HSA_ENABLE_SDMA") != "0":
             warnings.warn(
-                "SDMA EP: HSA_ENABLE_SDMA is not 0, so ROCr's copies share the SDMA engines and can stall "
-                "the dispatch; see SdmaEpDispatcher",
+                "ZeroEP: HSA_ENABLE_SDMA is not 0, so ROCr's copies share the SDMA engines and can stall "
+                "the dispatch; see ZeroEPDispatcher",
                 stacklevel=2,
             )
         module = _module()
         if module is None:
-            raise RuntimeError("primus_turbo was built without the SDMA EP dispatch (gfx1250 only)")
+            raise RuntimeError("primus_turbo was built without ZeroEP (gfx1250 only)")
         world, rank = group.size(), group.rank()
         if num_experts % world:
             raise ValueError(f"num_experts {num_experts} is not a multiple of the group size {world}")
@@ -234,7 +238,7 @@ class SdmaEpDispatcher:
         self._impl.replay(x, e, route_epoch)
         return e
 
-    def wait(self) -> SdmaEpRecv:
+    def wait(self) -> ZeroEPRecv:
         """Make the current stream wait for the oldest dispatched epoch not yet waited for."""
         if self._waited >= self._dispatched:
             raise RuntimeError("nothing dispatched to wait for")
@@ -242,7 +246,7 @@ class SdmaEpDispatcher:
         e = self._waited
         p = e & 1
         self._impl.wait(e, self._route[p], self._lens[p], self._offs[p])
-        return SdmaEpRecv(e, self._recv[p], self._lens[p], self._offs[p])
+        return ZeroEPRecv(e, self._recv[p], self._lens[p], self._offs[p])
 
     def permuted_probs(self, epoch: int) -> torch.Tensor:
         """fp32 [recv_rows]: the prob of the (token, k) received at each row of a waited dispatch
@@ -340,19 +344,19 @@ class SdmaEpDispatcher:
                 pass
 
 
-class SdmaEpHandle:
-    """One dispatch through ``sdma_ep_dispatch`` and its ``sdma_ep_combine``, and their backward."""
+class ZeroEPHandle:
+    """One dispatch through ``zero_ep_dispatch`` and its ``zero_ep_combine``, and their backward."""
 
-    def __init__(self, dispatcher: SdmaEpDispatcher):
+    def __init__(self, dispatcher: ZeroEPDispatcher):
         self.dispatcher = dispatcher
         self.epoch = 0  # the dispatch
         self.grad_epoch = 0  # its replay, in the backward of the combine
-        self.recv: Optional[SdmaEpRecv] = None
+        self.recv: Optional[ZeroEPRecv] = None
         self.differentiable = False
         self.token: Optional[torch.Tensor] = None  # links the two halves of a dispatch or combine
 
 
-class _SdmaEpDispatchPost(torch.autograd.Function):
+class _ZeroEPDispatchPost(torch.autograd.Function):
     """Queues the dispatch; its backward is the second half of the gradient combine."""
 
     @staticmethod
@@ -370,7 +374,7 @@ class _SdmaEpDispatchPost(torch.autograd.Function):
         return grad_in, grad_probs, None, None
 
 
-class _SdmaEpDispatchWait(torch.autograd.Function):
+class _ZeroEPDispatchWait(torch.autograd.Function):
     """Waits for the dispatch; its backward is the first half of the gradient combine."""
 
     @staticmethod
@@ -385,7 +389,7 @@ class _SdmaEpDispatchWait(torch.autograd.Function):
         h = ctx.handle
         d = h.dispatcher
         if not h.grad_epoch:
-            raise RuntimeError("SDMA EP dispatch backward before the backward of its combine")
+            raise RuntimeError("ZeroEP dispatch backward before the backward of its combine")
         if grad_x is None:
             grad_x = torch.zeros_like(h.recv.x)
         if grad_pp is None:
@@ -399,7 +403,7 @@ class _SdmaEpDispatchWait(torch.autograd.Function):
         return grad_x.new_empty(0, dtype=d.dtype), None
 
 
-class _SdmaEpCombinePost(torch.autograd.Function):
+class _ZeroEPCombinePost(torch.autograd.Function):
     """Queues the combine copies; its backward waits for the replayed output gradient."""
 
     @staticmethod
@@ -414,7 +418,7 @@ class _SdmaEpCombinePost(torch.autograd.Function):
         return recv.x[: ctx.rows], None
 
 
-class _SdmaEpCombineFinal(torch.autograd.Function):
+class _ZeroEPCombineFinal(torch.autograd.Function):
     """Waits for the partials; its backward replays the routing for the output gradient."""
 
     @staticmethod
@@ -430,8 +434,8 @@ class _SdmaEpCombineFinal(torch.autograd.Function):
         return grad_out.new_empty(0, dtype=ctx.token_dtype), None
 
 
-def sdma_ep_dispatch(
-    dispatcher: SdmaEpDispatcher,
+def zero_ep_dispatch(
+    dispatcher: ZeroEPDispatcher,
     x: torch.Tensor,
     topk_idx: torch.Tensor,
     probs: torch.Tensor,
@@ -445,42 +449,42 @@ def sdma_ep_dispatch(
 
     Returns (recv_x, permuted_probs, group_lens, group_offs, handle): recv_x [recv_rows, hidden] is
     expert-contiguous (rows past group_offs[-1] are stale), permuted_probs [recv_rows] the prob of
-    each row. Pass the expert output and ``handle`` to ``sdma_ep_combine``. In backward, the
+    each row. Pass the expert output and ``handle`` to ``zero_ep_combine``. In backward, the
     combine's gradient replays the routing and this dispatch's gradient combines the expert-input
     and permuted-prob gradients back, so the forward of the next dispatch on this dispatcher must
     come after this backward (pipeline parallelism with several micro-batches in flight is not
     supported).
     """
-    handle = sdma_ep_dispatch_post(dispatcher, x, topk_idx, probs)
-    return (*sdma_ep_dispatch_wait(handle), handle)
+    handle = zero_ep_dispatch_post(dispatcher, x, topk_idx, probs)
+    return (*zero_ep_dispatch_wait(handle), handle)
 
 
-def sdma_ep_dispatch_post(
-    dispatcher: SdmaEpDispatcher,
+def zero_ep_dispatch_post(
+    dispatcher: ZeroEPDispatcher,
     x: torch.Tensor,
     topk_idx: torch.Tensor,
     probs: torch.Tensor,
-) -> SdmaEpHandle:
-    """First half of ``sdma_ep_dispatch``: queues the copies and returns the handle to pass to
-    ``sdma_ep_dispatch_wait``. Work issued on the stream in between runs while the tokens move; no
-    SDMA EP dispatcher of the process may be used in between. In backward, autograd takes ready
+) -> ZeroEPHandle:
+    """First half of ``zero_ep_dispatch``: queues the copies and returns the handle to pass to
+    ``zero_ep_dispatch_wait``. Work issued on the stream in between runs while the tokens move; no
+    ZeroEP dispatcher of the process may be used in between. In backward, autograd takes ready
     nodes latest-created first, so that work's backward (if it is ready by then) runs between the
     two halves of this dispatch's gradient combine, again while the copies move.
     """
-    handle = SdmaEpHandle(dispatcher)
+    handle = ZeroEPHandle(dispatcher)
     if torch.is_grad_enabled() and (x.requires_grad or probs.requires_grad):
         handle.differentiable = True
-        handle.token = _SdmaEpDispatchPost.apply(x, probs, topk_idx, handle)
+        handle.token = _ZeroEPDispatchPost.apply(x, probs, topk_idx, handle)
     else:
         handle.epoch = dispatcher.dispatch(x, topk_idx, probs)
     return handle
 
 
-def sdma_ep_dispatch_wait(handle: SdmaEpHandle):
-    """Second half of ``sdma_ep_dispatch``: returns (recv_x, permuted_probs, group_lens, group_offs)."""
+def zero_ep_dispatch_wait(handle: ZeroEPHandle):
+    """Second half of ``zero_ep_dispatch``: returns (recv_x, permuted_probs, group_lens, group_offs)."""
     d = handle.dispatcher
     if handle.differentiable:
-        recv_x, permuted_probs = _SdmaEpDispatchWait.apply(handle.token, handle)
+        recv_x, permuted_probs = _ZeroEPDispatchWait.apply(handle.token, handle)
         handle.token = None
     else:
         handle.recv = d.wait()
@@ -488,34 +492,34 @@ def sdma_ep_dispatch_wait(handle: SdmaEpHandle):
     return recv_x, permuted_probs, handle.recv.group_lens, handle.recv.group_offs
 
 
-def sdma_ep_combine(y: torch.Tensor, handle: SdmaEpHandle) -> torch.Tensor:
+def zero_ep_combine(y: torch.Tensor, handle: ZeroEPHandle) -> torch.Tensor:
     """Sum the expert output rows y (bf16, at least group_offs[-1] rows) of ``handle``'s dispatch
     back to its tokens (unweighted: the experts applied the probs). bf16 [T, hidden]."""
-    sdma_ep_combine_post(y, handle)
-    return sdma_ep_combine_final(handle)
+    zero_ep_combine_post(y, handle)
+    return zero_ep_combine_final(handle)
 
 
-def sdma_ep_combine_post(y: torch.Tensor, handle: SdmaEpHandle) -> None:
-    """First half of ``sdma_ep_combine``: reduces y per source token and queues the copies. Work
-    issued on the stream before ``sdma_ep_combine_final(handle)`` runs while the partials move; no
-    SDMA EP dispatcher of the process may be used in between. In backward, that work's backward (if
+def zero_ep_combine_post(y: torch.Tensor, handle: ZeroEPHandle) -> None:
+    """First half of ``zero_ep_combine``: reduces y per source token and queues the copies. Work
+    issued on the stream before ``zero_ep_combine_final(handle)`` runs while the partials move; no
+    ZeroEP dispatcher of the process may be used in between. In backward, that work's backward (if
     it is ready by then) runs between the replay of the output gradient and its wait, again while
     the copies move.
     """
     d = handle.dispatcher
     if handle.differentiable and torch.is_grad_enabled() and y.requires_grad:
-        handle.token = _SdmaEpCombinePost.apply(y, handle)
+        handle.token = _ZeroEPCombinePost.apply(y, handle)
         return
     if not handle.differentiable and torch.is_grad_enabled() and y.requires_grad:
-        raise RuntimeError("sdma_ep_combine needs grad through x or probs of its dispatch")
+        raise RuntimeError("zero_ep_combine needs grad through x or probs of its dispatch")
     d.combine_post(y, handle.epoch, weighted=False)
 
 
-def sdma_ep_combine_final(handle: SdmaEpHandle) -> torch.Tensor:
-    """Second half of ``sdma_ep_combine``: returns bf16 [T, hidden]."""
+def zero_ep_combine_final(handle: ZeroEPHandle) -> torch.Tensor:
+    """Second half of ``zero_ep_combine``: returns bf16 [T, hidden]."""
     d = handle.dispatcher
     if handle.token is not None:
-        out = _SdmaEpCombineFinal.apply(handle.token, handle)
+        out = _ZeroEPCombineFinal.apply(handle.token, handle)
         handle.token = None
         return out
     out = d.combine_final(handle.epoch)

@@ -19,12 +19,12 @@ from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
     clear_backend_instances,
     set_buffer_global_config,
 )
-from primus_turbo.pytorch.ops.moe.sdma_ep_dispatch import (
-    SdmaEpDispatcher,
-    sdma_ep_combine_final,
-    sdma_ep_combine_post,
-    sdma_ep_dispatch_post,
-    sdma_ep_dispatch_wait,
+from primus_turbo.pytorch.ops.moe.zero_ep_dispatch import (
+    ZeroEPDispatcher,
+    zero_ep_combine_final,
+    zero_ep_combine_post,
+    zero_ep_dispatch_post,
+    zero_ep_dispatch_wait,
 )
 
 
@@ -403,9 +403,9 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         return hidden_states.view(self.hidden_shape)
 
 
-class SdmaEpTokenDispatcher(TokenDispatcher):
+class ZeroEPTokenDispatcher(TokenDispatcher):
     """Dispatch tokens to experts over the SDMA copy engines (gfx1250; autograd combines gradients
-    on backward). See ``primus_turbo.pytorch.ops.moe.sdma_ep_dispatch``.
+    on backward). See ``primus_turbo.pytorch.ops.moe.zero_ep_dispatch``.
 
     The received rows are already expert-contiguous, so there is no permute: the dispatched input
     is the receive region itself, [recv_rows, hidden] with rows past ``sum(tokens_per_expert)``
@@ -436,7 +436,7 @@ class SdmaEpTokenDispatcher(TokenDispatcher):
     ):
         super().__init__(num_experts, router_topk, ep_group, None, None)
         self.num_experts = num_experts
-        self.dispatcher = SdmaEpDispatcher(
+        self.dispatcher = ZeroEPDispatcher(
             ep_group,
             num_experts,
             router_topk,
@@ -479,8 +479,8 @@ class SdmaEpTokenDispatcher(TokenDispatcher):
     def _exec_dispatch_post(self, hidden_states, token_probs):
         """First half of ``_exec_dispatch``: queues the copies. Work issued before
         ``_exec_dispatch_wait`` (e.g. a shared expert, in forward and in backward) runs on the CUs
-        while the tokens move; see ``sdma_ep_dispatch_post``."""
-        self.handle = sdma_ep_dispatch_post(
+        while the tokens move; see ``zero_ep_dispatch_post``."""
+        self.handle = zero_ep_dispatch_post(
             self.dispatcher,
             hidden_states.contiguous(),
             self.token_indices,
@@ -490,12 +490,12 @@ class SdmaEpTokenDispatcher(TokenDispatcher):
 
     def _exec_dispatch_wait(self):
         """Second half of ``_exec_dispatch``: returns the received rows and their probs."""
-        recv_x, permuted_probs, self.tokens_per_expert, _ = sdma_ep_dispatch_wait(self.handle)
+        recv_x, permuted_probs, self.tokens_per_expert, _ = zero_ep_dispatch_wait(self.handle)
         self._dispatches += 1
         if self.overflow_check_interval and self._dispatches % self.overflow_check_interval == 0:
             if self.dispatcher.overflowed():
                 raise RuntimeError(
-                    f"SDMA EP: a dispatch needed more than recv_rows={self.dispatcher.recv_rows} rows "
+                    f"ZeroEP: a dispatch needed more than recv_rows={self.dispatcher.recv_rows} rows "
                     "on some rank; raise recv_rows"
                 )
         return recv_x, permuted_probs
@@ -514,12 +514,12 @@ class SdmaEpTokenDispatcher(TokenDispatcher):
     def _exec_combine_post(self, hidden_states):
         """First half of ``_exec_combine``: queues the copies. Work issued before
         ``_exec_combine_final`` runs on the CUs while the partials move (in backward: while the
-        output gradient is replayed); see ``sdma_ep_combine_post``."""
-        sdma_ep_combine_post(hidden_states.contiguous(), self.handle)
+        output gradient is replayed); see ``zero_ep_combine_post``."""
+        zero_ep_combine_post(hidden_states.contiguous(), self.handle)
 
     def _exec_combine_final(self):
         """Second half of ``_exec_combine``: returns the combined tokens."""
-        out = sdma_ep_combine_final(self.handle)
+        out = zero_ep_combine_final(self.handle)
         # A second combine without re-dispatch must fail loudly.
         self.handle = None
         return out

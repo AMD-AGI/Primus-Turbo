@@ -7,7 +7,7 @@
 #include <torch/extension.h>
 
 #include "extensions.h"
-#include "sdma_ep/sdma_ep.hpp"
+#include "zero_ep/zero_ep.hpp"
 
 namespace primus_turbo::pytorch {
 
@@ -363,23 +363,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              &deep_ep::Buffer::get_next_low_latency_combine_buffer);
 
 #ifdef PRIMUS_TURBO_GFX1250
-    // ********* SDMA expert-parallel dispatch *********
-    auto sdma_ep_module = m.def_submodule("sdma_ep", "MoE dispatch over user-mode SDMA queues");
-    pybind11::class_<sdma_ep::Dispatcher>(sdma_ep_module, "Dispatcher")
+    // ********* ZeroEP (SDMA expert-parallel dispatch) *********
+    auto zero_ep_module =
+        m.def_submodule("zero_ep", "ZeroEP: MoE dispatch over user-mode SDMA queues");
+    pybind11::class_<zero_ep::Dispatcher>(zero_ep_module, "Dispatcher")
         .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                             const std::vector<int64_t> &, const std::vector<int64_t> &,
                             const std::vector<int64_t> &, int64_t>())
-        .def("dispatch", &sdma_ep::Dispatcher::dispatch)
-        .def("replay", &sdma_ep::Dispatcher::replay)
-        .def("wait", &sdma_ep::Dispatcher::wait)
-        .def("permuted_probs", &sdma_ep::Dispatcher::permuted_probs)
-        .def("combine", &sdma_ep::Dispatcher::combine)
-        .def("combine_post", &sdma_ep::Dispatcher::combine_post)
-        .def("combine_final", &sdma_ep::Dispatcher::combine_final)
-        .def("consumed", &sdma_ep::Dispatcher::consumed)
-        .def("overflow_flag", &sdma_ep::Dispatcher::overflow_flag)
-        .def("destroy", &sdma_ep::Dispatcher::destroy)
-        .def_static("ctrl_bytes", &sdma_ep::Dispatcher::ctrl_bytes);
+        .def("dispatch", &zero_ep::Dispatcher::dispatch)
+        .def("replay", &zero_ep::Dispatcher::replay)
+        .def("wait", &zero_ep::Dispatcher::wait)
+        .def("permuted_probs", &zero_ep::Dispatcher::permuted_probs)
+        .def("combine", &zero_ep::Dispatcher::combine)
+        .def("combine_post", &zero_ep::Dispatcher::combine_post)
+        .def("combine_final", &zero_ep::Dispatcher::combine_final)
+        .def("consumed", &zero_ep::Dispatcher::consumed)
+        .def("overflow_flag", &zero_ep::Dispatcher::overflow_flag)
+        .def("destroy", &zero_ep::Dispatcher::destroy)
+        .def_static("ctrl_bytes", &zero_ep::Dispatcher::ctrl_bytes);
 #endif
 
     // ********* Runtime *********

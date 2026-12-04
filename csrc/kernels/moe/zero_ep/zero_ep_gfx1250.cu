@@ -51,7 +51,7 @@
 // with the permuted-prob gradients also sends each (token, k)'s back to the source (after its rows,
 // before the arrival word). The routing of e (counts, lists, metadata) stays valid until every
 // rank consumed e: the next dispatch of that parity waits for it.
-#include "primus_turbo/sdma_ep.h"
+#include "primus_turbo/zero_ep.h"
 #include "sdma_queue.cuh"
 
 #include "udna1/common/common.cuh"
@@ -62,7 +62,7 @@
 #include <mutex>
 #include <vector>
 
-namespace primus_turbo::sdma_ep {
+namespace primus_turbo::zero_ep {
 
 namespace {
 
@@ -1622,4 +1622,4 @@ int *overflow_flag(Engine *engine) {
     return engine->a.overflow;
 }
 
-} // namespace primus_turbo::sdma_ep
+} // namespace primus_turbo::zero_ep

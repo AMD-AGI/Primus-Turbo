@@ -16,8 +16,8 @@ from torch.testing._internal.common_utils import (
     run_tests,
 )
 
-from primus_turbo.pytorch.modules import SdmaEpTokenDispatcher
-from primus_turbo.pytorch.ops.moe.sdma_ep_dispatch import sdma_ep_available
+from primus_turbo.pytorch.modules import ZeroEPTokenDispatcher
+from primus_turbo.pytorch.ops.moe.zero_ep_dispatch import zero_ep_available
 
 NUM_EXPERTS, TOPK, HIDDEN, MAX_TOKENS = 64, 8, 2048, 512
 
@@ -46,7 +46,7 @@ def _routing(mode, num_tokens, gen, device):
 
 
 @instantiate_parametrized_tests
-class SdmaEpTokenDispatcherTestCase(MultiProcessTestCase):
+class ZeroEPTokenDispatcherTestCase(MultiProcessTestCase):
     def setUp(self) -> None:
         super().setUp()
         self._spawn_processes()
@@ -59,14 +59,14 @@ class SdmaEpTokenDispatcherTestCase(MultiProcessTestCase):
     @parametrize("mode", ["topk", "routing_map", "token_indices"])
     @parametrize("shared", ["none", "dispatch", "split"])
     def test_two_layers_forward_backward(self, mode, shared):
-        if not sdma_ep_available():
-            self.skipTest("SDMA EP dispatch not built (gfx1250 only)")
+        if not zero_ep_available():
+            self.skipTest("ZeroEP not built (gfx1250 only)")
         torch.cuda.set_device(self.rank)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(backend="nccl", world_size=self.world_size, rank=self.rank, store=store)
         dev = torch.device("cuda", self.rank)
         layers = [
-            SdmaEpTokenDispatcher(NUM_EXPERTS, TOPK, dist.group.WORLD, HIDDEN, MAX_TOKENS, num_queues=8)
+            ZeroEPTokenDispatcher(NUM_EXPERTS, TOPK, dist.group.WORLD, HIDDEN, MAX_TOKENS, num_queues=8)
             for _ in range(2)
         ]
         num_local = NUM_EXPERTS // self.world_size

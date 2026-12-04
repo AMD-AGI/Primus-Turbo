@@ -4,7 +4,7 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-#include "sdma_ep.hpp"
+#include "zero_ep.hpp"
 
 #ifdef PRIMUS_TURBO_GFX1250
 
@@ -12,9 +12,9 @@
 
 #include "primus_turbo/macros.h"
 
-namespace primus_turbo::pytorch::sdma_ep {
+namespace primus_turbo::pytorch::zero_ep {
 
-namespace ep = primus_turbo::sdma_ep;
+namespace ep = primus_turbo::zero_ep;
 
 Dispatcher::Dispatcher(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
                        int64_t max_tokens, int64_t num_queues, int64_t row_bytes, int64_t recv_rows,
@@ -190,6 +190,6 @@ int64_t Dispatcher::ctrl_bytes(int64_t num_ranks, int64_t num_experts, int64_t m
                                     (int) num_topk, combine);
 }
 
-} // namespace primus_turbo::pytorch::sdma_ep
+} // namespace primus_turbo::pytorch::zero_ep
 
 #endif // PRIMUS_TURBO_GFX1250

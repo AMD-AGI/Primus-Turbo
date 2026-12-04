@@ -16,11 +16,11 @@ from torch.testing._internal.common_utils import (
     run_tests,
 )
 
-from primus_turbo.pytorch.ops.moe.sdma_ep_dispatch import (
-    SdmaEpDispatcher,
-    sdma_ep_available,
-    sdma_ep_combine,
-    sdma_ep_dispatch,
+from primus_turbo.pytorch.ops.moe.zero_ep_dispatch import (
+    ZeroEPDispatcher,
+    zero_ep_available,
+    zero_ep_combine,
+    zero_ep_dispatch,
 )
 
 
@@ -42,7 +42,7 @@ def _key(rows):
 
 
 @instantiate_parametrized_tests
-class SdmaEpDispatchTestCase(MultiProcessTestCase):
+class ZeroEPDispatchTestCase(MultiProcessTestCase):
     def setUp(self) -> None:
         super().setUp()
         self._spawn_processes()
@@ -78,12 +78,12 @@ class SdmaEpDispatchTestCase(MultiProcessTestCase):
     @skip_if_lt_x_gpu(2)
     @parametrize("num_experts,num_topk,hidden", [(64, 8, 2048), (256, 8, 7168), (32, 4, 1000)])
     def test_dispatch_pipelined(self, num_experts, num_topk, hidden):
-        if not sdma_ep_available():
-            self.skipTest("SDMA EP dispatch not built (gfx1250 only)")
+        if not zero_ep_available():
+            self.skipTest("ZeroEP not built (gfx1250 only)")
         self._init()
         dev = torch.device("cuda", self.rank)
         max_tokens, epochs = 1024, 6
-        d = SdmaEpDispatcher(dist.group.WORLD, num_experts, num_topk, hidden, max_tokens, num_queues=8)
+        d = ZeroEPDispatcher(dist.group.WORLD, num_experts, num_topk, hidden, max_tokens, num_queues=8)
         num_local = num_experts // self.world_size
 
         def inputs(e):
@@ -121,12 +121,12 @@ class SdmaEpDispatchTestCase(MultiProcessTestCase):
     @skip_if_lt_x_gpu(2)
     @parametrize("num_experts,num_topk,hidden", [(64, 8, 2048), (256, 8, 7168), (32, 4, 1000)])
     def test_combine_pipelined(self, num_experts, num_topk, hidden):
-        if not sdma_ep_available():
-            self.skipTest("SDMA EP dispatch not built (gfx1250 only)")
+        if not zero_ep_available():
+            self.skipTest("ZeroEP not built (gfx1250 only)")
         self._init()
         dev = torch.device("cuda", self.rank)
         max_tokens, epochs = 1024, 6
-        d = SdmaEpDispatcher(
+        d = ZeroEPDispatcher(
             dist.group.WORLD, num_experts, num_topk, hidden, max_tokens, num_queues=8, combine=True
         )
         num_local = num_experts // self.world_size
@@ -188,13 +188,13 @@ class SdmaEpDispatchTestCase(MultiProcessTestCase):
     @skip_if_lt_x_gpu(2)
     @parametrize("num_experts,num_topk,hidden", [(64, 8, 2048), (256, 8, 7168), (32, 4, 1000)])
     def test_autograd_two_layers(self, num_experts, num_topk, hidden):
-        if not sdma_ep_available():
-            self.skipTest("SDMA EP dispatch not built (gfx1250 only)")
+        if not zero_ep_available():
+            self.skipTest("ZeroEP not built (gfx1250 only)")
         self._init()
         dev = torch.device("cuda", self.rank)
         max_tokens = 512
         layers = [
-            SdmaEpDispatcher(
+            ZeroEPDispatcher(
                 dist.group.WORLD, num_experts, num_topk, hidden, max_tokens, num_queues=8, combine=True
             )
             for _ in range(2)
@@ -211,8 +211,8 @@ class SdmaEpDispatchTestCase(MultiProcessTestCase):
             return (recv_x.float() * (w * permuted_probs)[:, None]).to(torch.bfloat16)
 
         def layer(d, x, topk, probs):
-            recv_x, pp, lens, _, handle = sdma_ep_dispatch(d, x, topk, probs)
-            return sdma_ep_combine(expert(recv_x, pp, lens), handle)
+            recv_x, pp, lens, _, handle = zero_ep_dispatch(d, x, topk, probs)
+            return zero_ep_combine(expert(recv_x, pp, lens), handle)
 
         def reference_layer(x, topk, probs):
             c = torch.where(topk >= 0, (topk + 1).float() * 0.01, torch.zeros_like(probs))
@@ -268,11 +268,11 @@ class SdmaEpDispatchTestCase(MultiProcessTestCase):
 
     @skip_if_lt_x_gpu(2)
     def test_overflow_then_recreate(self):
-        if not sdma_ep_available():
-            self.skipTest("SDMA EP dispatch not built (gfx1250 only)")
+        if not zero_ep_available():
+            self.skipTest("ZeroEP not built (gfx1250 only)")
         self._init()
         dev = torch.device("cuda", self.rank)
-        d = SdmaEpDispatcher(dist.group.WORLD, 16, 4, 256, 512, num_queues=4, recv_rows=64)
+        d = ZeroEPDispatcher(dist.group.WORLD, 16, 4, 256, 512, num_queues=4, recv_rows=64)
         x, topk = _tokens(self.rank, 1, 512, 256, 16, 4, dev)
         d.dispatch(x, topk)
         d.wait()
@@ -281,7 +281,7 @@ class SdmaEpDispatchTestCase(MultiProcessTestCase):
         d.consumed(1)
         d.destroy()
         # A second dispatcher in the same process gets fresh queues and a fresh epoch count.
-        d = SdmaEpDispatcher(dist.group.WORLD, 16, 4, 256, 512, num_queues=4)
+        d = ZeroEPDispatcher(dist.group.WORLD, 16, 4, 256, 512, num_queues=4)
         d.dispatch(x, topk)
         recv = d.wait()
         torch.cuda.synchronize()

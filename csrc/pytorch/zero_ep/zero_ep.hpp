@@ -12,13 +12,13 @@
 #include <optional>
 #include <vector>
 
-#include "primus_turbo/sdma_ep.h"
+#include "primus_turbo/zero_ep.h"
 
-namespace primus_turbo::pytorch::sdma_ep {
+namespace primus_turbo::pytorch::zero_ep {
 
 // Owns this rank's scratch (the SDMA queues are shared by the dispatchers of a device); the
 // receive buffers and control blocks of all ranks are allocated and mapped by the caller
-// (primus_turbo.pytorch.ops.moe.sdma_ep_dispatch). Combine is enabled by passing every rank's
+// (primus_turbo.pytorch.ops.moe.zero_ep_dispatch). Combine is enabled by passing every rank's
 // combine receive buffer and this rank's partial buffer.
 class Dispatcher {
 public:
@@ -48,11 +48,11 @@ public:
                               int64_t num_topk, bool combine);
 
 private:
-    primus_turbo::sdma_ep::Engine *engine_ = nullptr;
-    primus_turbo::sdma_ep::Config  config_{};
+    primus_turbo::zero_ep::Engine *engine_ = nullptr;
+    primus_turbo::zero_ep::Config  config_{};
     int                            device_ = 0;
 };
 
-} // namespace primus_turbo::pytorch::sdma_ep
+} // namespace primus_turbo::pytorch::zero_ep
 
 #endif // PRIMUS_TURBO_GFX1250

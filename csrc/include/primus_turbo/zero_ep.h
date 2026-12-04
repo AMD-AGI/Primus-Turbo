@@ -4,11 +4,14 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250): the GPU writes one SDMA
-// COPY_LINEAR per (token, expert) row straight from the token buffer into the receiver's
-// expert-contiguous region, so the received tokens feed the grouped GEMM without a permute. With
-// combine (16-byte rows) a token's row goes to each other rank once and the receiver copies it into
-// the token's other rows; those copies and a rank's rows to itself run on the CUs.
+// ZeroEP: MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250). Zero: no CU moves a
+// row between ranks, the copy engines do. The CUs still route the tokens, write the SDMA packets,
+// wait for the arrivals and sum the combine partials (the name is unrelated to DeepSpeed's ZeRO).
+//
+// The GPU writes one SDMA COPY_LINEAR per (token, expert) row straight from the token buffer into
+// the receiver's expert-contiguous region, so the received tokens feed the grouped GEMM without a
+// permute. With combine (16-byte rows) a token's row goes to each other rank once and the receiver
+// copies it into the token's other rows; those copies and a rank's rows to itself run on the CUs.
 //
 // Combine (optional) returns the expert outputs: each rank sums the prob-weighted outputs of its
 // local experts per (source token), and the copy engines move those partial rows to the source
@@ -24,7 +27,7 @@
 
 #include <hip/hip_runtime.h>
 
-namespace primus_turbo::sdma_ep {
+namespace primus_turbo::zero_ep {
 
 constexpr int kMaxRanks   = 8;
 constexpr int kMaxExperts = 1024;
@@ -116,4 +119,4 @@ void consumed(Engine *engine, uint64_t epoch, hipStream_t stream);
 // that epoch were not written.
 int *overflow_flag(Engine *engine);
 
-} // namespace primus_turbo::sdma_ep
+} // namespace primus_turbo::zero_ep
