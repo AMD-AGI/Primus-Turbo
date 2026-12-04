@@ -778,6 +778,8 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
     # Epilogue / tile-decode seam; see the launcher's `vk_seam`. Not a `_STACK_KEYS` member: 0 = off.
     vk_seam: int = 0,
     vk_stagger: int = 0,
+    # XCD band when one expert holds more than 1.25x the mean rows; see the launcher's `xcd_band_skew`. 0 = off.
+    xcd_band_skew: int = 0,
     # 1 = accumulate: ``out[g] += a[rows_g].T @ b[rows_g]`` into ``out`` (e.g. a weight's main_grad), fp32 or the
     # operands' dtype. The old ``out`` is added to the fp32 accumulators: an fp32 ``out`` with no rounding to the
     # operand dtype, a 16-bit one rounded once. Whole output tiles only
@@ -1030,6 +1032,9 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
     else:
         etab = _expert_table(group_k_offsets, masked_k)
 
+    # Each trailing group goes in only when it or a later one is set, so a call without the later knobs keeps the
+    # argument tuple (the compile key) it had without them.
+    _later = accum or xcd_band_skew
     # Positional, in `_launch_grouped_bf16_variable_k` order; a trailing comment names the
     # parameter wherever the expression does not.
     _vk_launch(
@@ -1071,20 +1076,21 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         )
         + (
             (mc_m, mc_n, mc_early, mc_sync, mc_tile_sync, mc_epi_sync)
-            if (mc_m * mc_n > 1 or head_pipe or tdm_deal or vk_ovl or vk_seam or vk_stagger or accum)
+            if (mc_m * mc_n > 1 or head_pipe or tdm_deal or vk_ovl or vk_seam or vk_stagger or _later)
             else ()
         )
         + (
             (head_pipe, hp_burst, hp_opaque)
-            if (head_pipe or tdm_deal or vk_ovl or vk_seam or vk_stagger or accum)
+            if (head_pipe or tdm_deal or vk_ovl or vk_seam or vk_stagger or _later)
             else ()
         )
-        + ((tdm_deal,) if (tdm_deal or vk_ovl or vk_seam or vk_stagger or accum) else ())
-        + ((vk_ovl,) if (vk_ovl or vk_seam or vk_stagger or accum) else ())
-        + ((vk_seam,) if (vk_seam or vk_stagger or accum) else ())
-        + ((vk_stagger,) if (vk_stagger or accum) else ())
-        + ((accum,) if accum else ())
-        + ((accum_c16,) if accum_c16 else ())
+        + ((tdm_deal,) if (tdm_deal or vk_ovl or vk_seam or vk_stagger or _later) else ())
+        + ((vk_ovl,) if (vk_ovl or vk_seam or vk_stagger or _later) else ())
+        + ((vk_seam,) if (vk_seam or vk_stagger or _later) else ())
+        + ((vk_stagger,) if (vk_stagger or _later) else ())
+        + ((accum,) if _later else ())
+        + ((accum_c16,) if (accum_c16 or xcd_band_skew) else ())
+        + ((xcd_band_skew,) if xcd_band_skew else ())
     )
     return out[:, :, :OUT_N] if out_ldc else out
 

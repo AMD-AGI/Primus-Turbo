@@ -218,6 +218,12 @@ def _launch_grouped_bf16_variable_k(
     # whole during the last k-tile. 2 = the operand dtype, the accumulators rounded to it before the add, which
     # reproduces a separate dW and `out.add_(dW)` bit for bit (the entry's `_round_first` test hook).
     accum_c16: Constexpr[int] = 0,
+    # > 0: the XCD band (in tiles, like xcd_band) the walk takes when an expert holds more than 1.25x the mean rows,
+    # xcd_band otherwise. Under skewed routing a cluster's time is the rows of the experts its walk visits, and a
+    # band of B / mc cluster tiles keeps a cluster on B / (2 mc) consecutive tiles per span, so a wide band hands the
+    # heavy experts to a few clusters; at near-balanced routing the wide band's L2 locality wins. The test reads the
+    # expert table, the same for every workgroup. Bit-identical to 0: both bands permute the same tiles.
+    xcd_band_skew: Constexpr[int] = 0,
 ):
     WMMA_M = WMMA_N = 16
     WMMA_K = 32
@@ -263,6 +269,14 @@ def _launch_grouped_bf16_variable_k(
             raise ValueError(f"group_m={group_m} / xcd_band={xcd_band} must be multiples of the cluster")
     if mc_sync < 0:
         raise ValueError(f"mc_sync must be >= 0, got {mc_sync}")
+
+    def _pow2(v):
+        return v > 0 and v & (v - 1) == 0
+
+    if xcd_band_skew < 0 or (xcd_band_skew and (num_xcd <= 1 or xcd_band_skew % MC)):
+        raise ValueError(
+            f"xcd_band_skew={xcd_band_skew} needs num_xcd > 1 and a multiple of the cluster ({MC} workgroups)"
+        )
     C_TOTAL = TOTAL_TILES // MC
     C_PER_EXPERT = TILES_PER_EXPERT // MC
     C_STEP = PERSIST // MC
@@ -534,8 +548,60 @@ def _launch_grouped_bf16_variable_k(
                 pb_ = mc_b_pat if const_expr(mc_b_pat is not None) else fx.Int32(0)
                 dl_pat = pa_ + dl_b * (pb_ - pa_)
 
+        band_skewed = sel_c = sel_t = None
+        if const_expr(xcd_band_skew):
+            # Max and sum of the experts' row counts: lane i reads experts i, i + 32, ...; readlane gathers them.
+            et_s = _i32_table(arg_etab)
+            zero_s = lane * fx.Int32(0)
+            l_max = zero_s
+            l_sum = zero_s
+            for j_s in range_constexpr((G + WAVE - 1) // WAVE):
+                e_s = lane + fx.Int32(j_s * WAVE)
+                in_s = e_s < fx.Int32(G)
+                v_s = et_s[in_s.select(e_s, fx.Int32(G - 1)) * fx.Int32(2) + fx.Int32(1)]
+                v_s = in_s.select(v_s, zero_s)
+                l_max = (v_s > l_max).select(v_s, l_max)
+                l_sum = l_sum + v_s
+            s_max = fx.Int32(rocdl.readlane(T.i32, l_max, fx.Int32(0)))
+            s_sum = fx.Int32(rocdl.readlane(T.i32, l_sum, fx.Int32(0)))
+            for i_s in range_constexpr(1, WAVE):
+                v_m = fx.Int32(rocdl.readlane(T.i32, l_max, fx.Int32(i_s)))
+                s_max = (v_m > s_max).select(v_m, s_max)
+                s_sum = s_sum + fx.Int32(rocdl.readlane(T.i32, l_sum, fx.Int32(i_s)))
+            band_skewed = fx.Int64(s_max) * fx.Int64(4 * G) > fx.Int64(s_sum) * fx.Int64(5)
+
+            def _band_consts(total, mc):
+                # Power-of-two bands: the remap's span, last whole span and band shift, picked once per launch.
+                bw, bn = xcd_band // mc, xcd_band_skew // mc
+                if const_expr(not (_pow2(bw) and _pow2(bn) and _pow2(num_xcd))):
+                    return None
+                sw, sn = bw * num_xcd, bn * num_xcd
+                return (
+                    band_skewed.select(fx.Int32(total // sn * sn), fx.Int32(total // sw * sw)),
+                    band_skewed.select(fx.Int32(sn - 1), fx.Int32(sw - 1)),
+                    band_skewed.select(fx.Int32(bn.bit_length() - 1), fx.Int32(bw.bit_length() - 1)),
+                )
+
+            sel_c = _band_consts(C_TOTAL, MC) if const_expr(MC > 1) else None
+            sel_t = _band_consts(TOTAL_TILES, 1)
+
+        def _remap(raw, total, mc):
+            sel = (sel_c if const_expr(mc > 1) else sel_t) if const_expr(xcd_band_skew) else None
+            if const_expr(sel is not None):
+                # `_xcd_band_remap` with the picked constants: s * span + (r % num_xcd) * band + r // num_xcd.
+                nf, mask, lb = sel
+                r = raw & mask
+                moved = (
+                    raw - r + ((r & fx.Int32(num_xcd - 1)) << lb) + (r >> fx.Int32(num_xcd.bit_length() - 1))
+                )
+                return (raw < nf).select(moved, raw)
+            t = _xcd_band_remap(raw, total, num_xcd, xcd_band // mc)
+            if const_expr(xcd_band_skew):
+                t = band_skewed.select(_xcd_band_remap(raw, total, num_xcd, xcd_band_skew // mc), t)
+            return t
+
         def _cluster_tile(c_raw):
-            ct = _xcd_band_remap(c_raw, C_TOTAL, num_xcd, xcd_band // MC)
+            ct = _remap(c_raw, C_TOTAL, MC)
             g = rocdl.readfirstlane(T.i32, ct // fx.Int32(C_PER_EXPERT))
             lc = ct % fx.Int32(C_PER_EXPERT)
             mp, kp = _group_m_tile_decode(lc, N_BLOCKS_N // mc_m, N_BLOCKS_K // mc_n, group_m // mc_m)
@@ -546,7 +612,7 @@ def _launch_grouped_bf16_variable_k(
         def _tile_dec(tile_raw):
             if const_expr(MC > 1):
                 return _cluster_tile(tile_raw)
-            tile = _xcd_band_remap(tile_raw, TOTAL_TILES, num_xcd, xcd_band)
+            tile = _remap(tile_raw, TOTAL_TILES, 1)
             g = rocdl.readfirstlane(T.i32, tile // fx.Int32(TILES_PER_EXPERT))
             bn, bk = _group_m_tile_decode(tile % fx.Int32(TILES_PER_EXPERT), N_BLOCKS_N, N_BLOCKS_K, group_m)
             return g, bn, bk
@@ -563,7 +629,7 @@ def _launch_grouped_bf16_variable_k(
                 # `tile_raw` counts whole clusters.
                 g_idx, blk_n_idx, blk_k_idx = _cluster_tile(tile_raw)
             else:
-                tile = _xcd_band_remap(tile_raw, TOTAL_TILES, num_xcd, xcd_band)
+                tile = _remap(tile_raw, TOTAL_TILES, 1)
                 g_idx = rocdl.readfirstlane(T.i32, tile // fx.Int32(TILES_PER_EXPERT))
                 local = tile % fx.Int32(TILES_PER_EXPERT)
                 blk_n_idx, blk_k_idx = _group_m_tile_decode(local, N_BLOCKS_N, N_BLOCKS_K, group_m)
@@ -607,7 +673,7 @@ def _launch_grouped_bf16_variable_k(
                 else:
                     nxt_raw = tile_raw + fx.Int32(PERSIST)
                     nxt_raw = (nxt_raw > fx.Int32(TOTAL_TILES - 1)).select(fx.Int32(TOTAL_TILES - 1), nxt_raw)
-                    nxt = _xcd_band_remap(nxt_raw, TOTAL_TILES, num_xcd, xcd_band)
+                    nxt = _remap(nxt_raw, TOTAL_TILES, 1)
                     g2 = rocdl.readfirstlane(T.i32, nxt // fx.Int32(TILES_PER_EXPERT))
                     l2 = nxt % fx.Int32(TILES_PER_EXPERT)
                     bn2_idx, bk2_idx = _group_m_tile_decode(l2, N_BLOCKS_N, N_BLOCKS_K, group_m)
