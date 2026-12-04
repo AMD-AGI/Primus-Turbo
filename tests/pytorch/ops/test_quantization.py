@@ -663,6 +663,7 @@ def mxfp4_padded_ref(x: torch.Tensor, axis: int, padding_align_size: int, dtype:
 @pytest.mark.parametrize("axis", [0, 1])
 @pytest.mark.parametrize("granularity", [ScalingGranularity.MX_BLOCKWISE])
 @pytest.mark.parametrize("use_2d_block", [True, False])
+@pytest.mark.gfx1250  # the gfx1250 MXFP8 quantizers take these; the rest of this file stays skipped there
 def test_quantize_mxfp8(orig_dtype, dest_dtype, batched, B, M, N, axis, granularity, use_2d_block):
     padding_align_size = 128
 
@@ -719,6 +720,7 @@ def test_quantize_mxfp8(orig_dtype, dest_dtype, batched, B, M, N, axis, granular
 @pytest.mark.parametrize("N", [32, 64, 256, 1024])
 @pytest.mark.parametrize("granularity", [ScalingGranularity.MX_BLOCKWISE])
 @pytest.mark.parametrize("use_2d_block", [True, False])
+@pytest.mark.gfx1250
 def test_quantize_mxfp8_with_trans(orig_dtype, dest_dtype, B, M, N, granularity, use_2d_block):
     padding_align_size = 128
 
