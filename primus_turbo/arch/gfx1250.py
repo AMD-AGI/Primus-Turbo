@@ -18,9 +18,9 @@ PRODUCTS = ("MI455X",)
 # FlyDSL kernel packages and modules, by kernel family.
 KERNELS = {
     # dense multi-head / grouped-query attention, bf16, head dim 128 or 64, causal sliding window
-    "attention.mha": "primus_turbo.flydsl.attention.gfx1250",
+    "attention.mha": "primus_turbo.flydsl.attention.gfx1250.mha",
     # multi-head latent attention at the DeepSeek-V3 head dims (qk 192, v 128)
-    "attention.mla": "primus_turbo.flydsl.attention.gfx1250_mla",
+    "attention.mla": "primus_turbo.flydsl.attention.gfx1250.mla",
     # DeepSeek-V4 sparse MLA
     "attention.sparse_mla": "primus_turbo.flydsl.attention.gfx1250_sparse_mla",
     # bf16 grouped GEMM: NT, NN and the variable-K weight gradient (the public module: entry points and shape keys)
