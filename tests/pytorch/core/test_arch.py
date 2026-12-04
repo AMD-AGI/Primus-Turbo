@@ -110,11 +110,25 @@ def test_what_older_primus_releases_probe_is_still_there():
     assert old.is_file() and "grouped_gemm_bf16_variable_k_accum_supported" in old.read_text()
 
 
-@pytest.mark.parametrize("package", ["attention/gfx1250", "gemm/gfx1250", "quantization/gfx1250"])
+def _arch_packages():
+    """The directories named gfx1250 in the package that the manifest does not list as a kernel family
+    themselves: their package files are the ones the layout check counts in with what is listed below."""
+    listed = {*gfx1250.KERNELS.values(), *gfx1250.IMPLS.values()}
+    found = [p.parent.relative_to(_PKG_DIR) for p in _PKG_DIR.rglob("gfx1250/__init__.py")]
+    return sorted(d.as_posix() for d in found if ".".join((_PKG_DIR.name, *d.parts)) not in listed)
+
+
+def test_the_arch_packages_are_found():
+    # the list of the next test is read from the tree: an empty one would run no test
+    today = {"flydsl/attention/gfx1250", "flydsl/gemm/gfx1250", "flydsl/quantization/gfx1250"}
+    assert today <= set(_arch_packages())
+
+
+@pytest.mark.parametrize("package", _arch_packages())
 def test_an_arch_package_module_imports_nothing(package):
     """The kernel modules below it are imported one by one, on first use. An import here would load
     them whenever one of them is asked for, and one that cannot import would take the others with it."""
-    source = (_PKG_DIR / "flydsl" / package / "__init__.py").read_text()
+    source = (_PKG_DIR / package / "__init__.py").read_text()
     assert not [n for n in ast.walk(ast.parse(source)) if isinstance(n, (ast.Import, ast.ImportFrom))]
 
 
