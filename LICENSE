@@ -78,9 +78,6 @@ Primus-Turbo uses or references the following third-party projects:
 5. AITER
    - License: MIT License
    - Repository: https://github.com/ROCm/aiter.git
-   - Note: the gfx1250 MLA attention forward is adapted from aiter's gfx1250
-     FlyDSL FMHA forward prefill and carries the aiter copyright notice:
-       primus_turbo/flydsl/attention/gfx1250/mla/fwd_kernel.py
    - Note: the gfx1250 flash-attention forward is adapted from aiter (commit 6963ae9d);
      the following files keep aiter's copyright notice (they are also listed
      under FlyDSL above, whose Apache-2.0 header they carry):
