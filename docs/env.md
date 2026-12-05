@@ -59,13 +59,6 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 | `PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM` | `bool` | `False` | A non-zero integer runs the EP dispatch/combine kernels on the caller's current stream instead of the Buffer's comm stream. Parsed as C++ does (`is_ep_force_current_stream` in deep_ep/configs.h, which caches it once per process): unset is off, and an empty or non-integer value is an error (ValueError here, std::stoi throws in C++). On gfx1250 the intranode runtime reads it when it is constructed. `DeepEPTokenDispatcher` writes "1" with `set_env()` when a dispatcher asks for `deepep_use_comm_stream=False`. |
 | `PRIMUS_TURBO_JAX_DEEPEP_MODE` | `str \| None` | unset | JAX DeepEP launch mode: "inproc" (the default when unset) or "per_process"; case and "-"/"_" are normalized by `LaunchMode.from_str`. `auto_detect_mode` and `setup(mode=...)` write it with `set_env()`, `reset_runtime()` clears it, and the mode locks at the first DeepEP call. |
 
-### Mega MoE (FlyDSL BF16)
-
-| Variable | Type | Default | Description |
-|---|---|---|---|
-| `PT_MEGA_BF16_KEEP_DISPATCHED_X` | `bool` | `True` | A forward that will be differentiated keeps a copy of the x rows its rank received (received tokens x hidden, BF16), and the backward computes dW1 from it. With "0", "false" or "False" the copy is not kept and the backward dispatches x again, one more cross-rank push per MoE layer. Read once, when `primus_turbo.pytorch.ops.moe.fused_mega_moe` is imported. |
-| `PT_MEGA_BF16_KEEP_SWIGLU_ACT` | `bool` | `True` | A forward that will be differentiated and keeps its dispatched x rows also keeps its weighted SwiGLU output (pool rows x intermediate, BF16) when its rank has more than one local expert: the backward then computes dW2 in the grid of its first kernel, on the CUs that wait for the pushed gradient rows. With "0", "false" or "False" the output is not kept, and the backward rebuilds it in SwiGLU^T and runs dW2 afterwards. Read once, when `primus_turbo.pytorch.ops.moe.fused_mega_moe` is imported. |
-
 ### Mega MoE (FlyDSL FP8 combine)
 
 | Variable | Type | Default | Description |

@@ -46,7 +46,6 @@ from typing import Optional, Tuple
 import torch
 from torch.distributed import ProcessGroup
 
-import primus_turbo.common.envs as envs
 from primus_turbo.flydsl.mega.bf16.dispatch_prologue_kernel import DispatchHandle
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
 from primus_turbo.pytorch.core.backend import BackendType
@@ -108,7 +107,7 @@ class FusedMegaMoEFunction(torch.autograd.Function):
             ctx.set_materialize_grads(False)
 
             # fused MoE forward: dispatch grouped L1 GEMM (NT) + SwiGLU + grouped L2 GEMM combine (NT)
-            y, l1_out, dispatch_weights, handle, dispatched_x, kept_act = fused_mega_moe_forward_impl(
+            y, l1_out, dispatch_weights, handle = fused_mega_moe_forward_impl(
                 x,
                 w1,
                 w2,
@@ -118,8 +117,6 @@ class FusedMegaMoEFunction(torch.autograd.Function):
                 "nt",
                 BackendType.FLYDSL.value,
                 activation,
-                save_dispatched_x=any(ctx.needs_input_grad) and _KEEP_DISPATCHED_X,
-                save_act=any(ctx.needs_input_grad) and _KEEP_SWIGLU_ACT,
             )
 
             # stash everything backward needs
@@ -135,8 +132,6 @@ class FusedMegaMoEFunction(torch.autograd.Function):
                     w1,
                     w2,
                     topk_idx,
-                    dispatched_x,
-                    kept_act,
                     *handle,
                 )
             return y
@@ -149,9 +144,7 @@ class FusedMegaMoEFunction(torch.autograd.Function):
             # grad_y is None when the output got no grad
             if grad_y is None:
                 return (None,) * 7
-            (saved_x, l1_out, dispatch_weights, w1, w2, topk_idx, dispatched_x, kept_act, *handle) = (
-                ctx.saved_tensors
-            )
+            saved_x, l1_out, dispatch_weights, w1, w2, topk_idx, *handle = ctx.saved_tensors
             handle = DispatchHandle(*handle)
 
             # fused MoE backward: L2 dgrad (nn) + SwiGLU^T + dW2 + L1 dgrad combine (nn) + dW1 (tn)
@@ -169,8 +162,6 @@ class FusedMegaMoEFunction(torch.autograd.Function):
                 ctx.num_topk,
                 BackendType.FLYDSL.value,
                 ctx.activation,
-                dispatched_x=dispatched_x,
-                kept_act=kept_act,
             )
 
             # grads for (x, topk_idx, topk_weights, w1, w2, group, activation)
@@ -240,14 +231,6 @@ def _fused_wgrad(dW: Optional[torch.Tensor], main_grad: Optional[torch.Tensor], 
     return _get_dummy_wgrad(list(w.shape), w.dtype)
 
 
-# The backward's dW1 needs the x rows this rank received. Keeping the forward's copy of them costs
-# received tokens x hidden BF16 per live forward; dispatching x again costs a cross-rank push.
-_KEEP_DISPATCHED_X = envs.PT_MEGA_BF16_KEEP_DISPATCHED_X
-# The backward's dW2 needs the weighted SwiGLU output. Keeping the forward's costs pool rows x
-# intermediate BF16 per live forward; rebuilding it keeps dW2 behind SwiGLU^T, in a kernel of its own.
-_KEEP_SWIGLU_ACT = envs.PT_MEGA_BF16_KEEP_SWIGLU_ACT
-
-
 class FusedMegaMoEStage1Function(torch.autograd.Function):
     """Stage1 gate-up: dispatch + grouped GEMM1 (owns w1). Output is pre-SwiGLU l1_out."""
 
@@ -268,14 +251,12 @@ class FusedMegaMoEStage1Function(torch.autograd.Function):
             assert w1.is_cuda and w1.dim() == 3, "w1 must be a 3D CUDA tensor"
             topk_idx = topk_idx.to(torch.int64)
 
-            save_dispatched_x = any(ctx.needs_input_grad) and _KEEP_DISPATCHED_X
-            l1_out, dispatch_weights, handle, *dispatched_x = fused_mega_moe_stage1_forward_impl(
-                x, w1, group, topk_idx, topk_weights, save_dispatched_x=save_dispatched_x
+            l1_out, dispatch_weights, handle = fused_mega_moe_stage1_forward_impl(
+                x, w1, group, topk_idx, topk_weights
             )
 
             ctx.set_materialize_grads(False)
             if any(ctx.needs_input_grad):
-                ctx.dispatched_x = dispatched_x[0] if dispatched_x else None
                 ctx.group = group
                 ctx.handle = handle
                 ctx.num_tokens = x.shape[0]
@@ -308,7 +289,6 @@ class FusedMegaMoEStage1Function(torch.autograd.Function):
                 ctx.num_tokens,
                 ctx.num_topk,
                 dw1_out=ctx.w1_main_grad,
-                dispatched_x=ctx.dispatched_x,
             )
             # grads for (x, topk_idx, topk_weights, w1, group, fuse_wgrad_accum_pattern)
             return dx, None, grad_topk_weights, _fused_wgrad(dW1, ctx.w1_main_grad, w1), None, None

@@ -33,7 +33,6 @@ from primus_turbo.flydsl.mega.bf16.symm_buffer import (
     get_symm_buffer_for_mega_moe,
 )
 from primus_turbo.flydsl.mega.tune_utils import (
-    CompiledLaunch,
     Config,
     autotune,
 )
@@ -674,26 +673,6 @@ def _compiled_dispatch_prologue(
     )
 
 
-# The prologue opens the forward, usually on an idle stream.
-_launch_dispatch_prologue = CompiledLaunch(
-    _compiled_dispatch_prologue,
-    (
-        "num_tokens",
-        "num_topk",
-        "num_experts",
-        "num_ranks",
-        "rank",
-        "num_experts_per_rank",
-        "block_m",
-        "num_max_pool_tokens",
-        "hidden",
-        "num_max_tokens_per_rank",
-        "num_cu",
-        "num_threads",
-    ),
-)
-
-
 def dispatch_prologue_flydsl_kernel(symm, topk_idx, topk_weight):
     """Build the routing tables on ``symm``; returns ``(handle, dispatch_weights)``."""
     if topk_idx.dtype not in (torch.int32, torch.int64):
@@ -723,39 +702,33 @@ def dispatch_prologue_flydsl_kernel(symm, topk_idx, topk_weight):
     else:
         topk_weight_flat = torch.zeros(num_tokens * num_topk, dtype=torch.float32, device=dev)
 
-    _launch_dispatch_prologue(
-        (
-            topk_idx_flat,
-            scratch,
-            symm.get_sym_buffer(),
-            expert_send_dst_rank,
-            expert_send_count,
-            expert_send_offset,
-            tile_to_expert,
-            dispatched_token_idx,
-            topk_weight_flat,
-            num_tokens_per_expert,
-            num_tokens_per_expert_prefix,
-            num_tile_blocks,
-            combine_recv_dst_rank,
-            combine_recv_start_row,
-            combine_recv_fold_count,
-        ),
-        dict(
-            num_tokens=num_tokens,
-            num_topk=num_topk,
-            num_experts=num_experts,
-            num_ranks=symm.num_ranks,
-            rank=symm.rank,
-            num_experts_per_rank=num_experts_per_rank,
-            block_m=BLOCK_M,
-            num_max_pool_tokens=num_max_pool_tokens,
-            hidden=symm.hidden,
-            num_max_tokens_per_rank=symm.num_max_tokens_per_rank,
-        ),
-        torch.cuda.current_stream(),
-        # the kernel reads topk_idx as i32 or i64
-        static_key=topk_idx_flat.dtype,
+    _compiled_dispatch_prologue(
+        topk_idx_flat=topk_idx_flat,
+        scratch=scratch,
+        sym_buffer=symm.get_sym_buffer(),
+        expert_send_dst_rank=expert_send_dst_rank,
+        expert_send_count=expert_send_count,
+        expert_send_offset=expert_send_offset,
+        tile_to_expert=tile_to_expert,
+        dispatched_token_idx=dispatched_token_idx,
+        topk_weight_flat=topk_weight_flat,
+        num_tokens_per_expert=num_tokens_per_expert,
+        num_tokens_per_expert_prefix=num_tokens_per_expert_prefix,
+        num_tile_blocks=num_tile_blocks,
+        combine_recv_dst_rank=combine_recv_dst_rank,
+        combine_recv_start_row=combine_recv_start_row,
+        combine_recv_fold_count=combine_recv_fold_count,
+        num_tokens=num_tokens,
+        num_topk=num_topk,
+        num_experts=num_experts,
+        num_ranks=symm.num_ranks,
+        rank=symm.rank,
+        num_experts_per_rank=num_experts_per_rank,
+        block_m=BLOCK_M,
+        num_max_pool_tokens=num_max_pool_tokens,
+        hidden=symm.hidden,
+        num_max_tokens_per_rank=symm.num_max_tokens_per_rank,
+        stream=torch.cuda.current_stream(),
     )
     # One D2H, like DeepEP's notify: the receive tables below, and every row-indexed tensor the
     # dispatch, SwiGLU and combine allocate for this call, span the block_m-padded rows actually

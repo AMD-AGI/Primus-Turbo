@@ -27,7 +27,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None
 
-__all__ = ["Config", "autotune", "Autotuner", "CompiledLaunch"]
+__all__ = ["Config", "autotune", "Autotuner"]
 
 
 class _suppress_stdout_stderr:
@@ -85,13 +85,6 @@ class Autotuner(_BaseAutotuner):
         with _suppress_stdout_stderr():
             return super().__call__(*args, **kwargs)
 
-    def resolve_config(self, *args, **kwargs):
-        """The tuned config of this call's key, tuning it first when new; launches nothing on a hit."""
-        if self._make_key(args, kwargs) in self.cache:
-            return super().resolve_config(*args, **kwargs)
-        with _suppress_stdout_stderr():
-            return super().resolve_config(*args, **kwargs)
-
     def _run_config(self, config, args, kwargs):
         # The base class switches to the call's stream (torch.cuda.stream) on every launch, ~10 us of
         # host time; only the reset_to_zero zeroing needs it, the kernel launches on its explicit stream.
@@ -127,46 +120,6 @@ class Autotuner(_BaseAutotuner):
             tmp = self._cache_file.with_name(f"{self._cache_file.name}.tmp.{os.getpid()}")
             tmp.write_text(json.dumps(disk, indent=2))
             os.replace(tmp, self._cache_file)  # atomic on the same filesystem
-
-
-class CompiledLaunch:
-    """Launches an autotuned ``@flyc.jit`` function through one compiled call per static key.
-
-    The generic call rebuilds the JIT cache key and the autotune key from every argument, 0.1-0.2 ms
-    of host time per launch for the mega MoE kernels. That is device idle time whenever the stream is
-    empty at the launch: at the start of a forward, and after the prologue's read-back.
-
-    ``constexpr_names`` are the function's ``Constexpr`` parameters in signature order, tuned ones
-    included; the runtime parameters come before them and ``stream`` after."""
-
-    def __init__(self, tuner, constexpr_names):
-        self._tuner = tuner
-        self._constexpr_names = tuple(constexpr_names)
-        # (compiled call, its constexpr values) by everything the compiled code is specialised on
-        self._cache = {}
-
-    def __call__(self, runtime_args, constexprs, stream, static_key=()):
-        """``constexprs`` holds the untuned constexpr values by name; ``static_key`` whatever else the
-        code is specialised on (statically shaped tensors, tensor dtypes that vary)."""
-        import flydsl.compiler as flyc
-
-        cache_key = (tuple(constexprs.values()), static_key)
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            compiled, constexpr_values = cached
-            compiled(*runtime_args, *constexpr_values, stream)
-            return
-        tuner = self._tuner
-        config = tuner.resolve_config(*runtime_args, **constexprs, stream=stream)
-        if config.compiler_opts():  # compile hints apply through the generic call only
-            tuner(*runtime_args, **constexprs, stream=stream)
-            return
-        merged = {**constexprs, **config.all_kwargs()}
-        constexpr_values = tuple(merged[name] for name in self._constexpr_names)
-        # compiles on first use and launches once: this call's launch
-        compiled = flyc.compile(tuner.fn, *runtime_args, *constexpr_values, stream)
-        if compiled is not None:  # None under compile-only
-            self._cache[cache_key] = (compiled, constexpr_values)
 
 
 def autotune(
