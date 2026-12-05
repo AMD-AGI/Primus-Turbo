@@ -4,6 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import functools
 from typing import Optional
 
 import torch
@@ -15,6 +16,19 @@ from primus_turbo.triton.activation.swiglu_kernel import (
     swiglu_with_mask_bwd_kernel,
     swiglu_with_mask_fwd_kernel,
 )
+
+# The masked kernels: a persistent grid of 32 programs per CU, each walking its rows in column chunks of up to 2048
+# (the fastest on MI325X at Mixtral 8x7B's 14336-wide rows).
+_WITH_MASK_NUM_WARPS = 16
+
+
+@functools.lru_cache(maxsize=None)
+def _with_mask_num_programs(device: torch.device) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count * 32
+
+
+def _with_mask_block_n(hidden_size: int) -> int:
+    return min(2048, triton.next_power_of_2(hidden_size))
 
 
 def swiglu_fwd_with_probs(
@@ -48,8 +62,7 @@ def swiglu_fwd_with_probs(
     else:
         assert row_mask.is_cuda, "row_mask must be a CUDA tensor"
 
-        BLOCK_SIZE = 8192
-        grid = (BLOCK_SIZE,)
+        grid = (_with_mask_num_programs(x.device),)
         swiglu_with_mask_fwd_kernel[grid](
             x,
             probs,
@@ -60,9 +73,10 @@ def swiglu_fwd_with_probs(
             stride_probs_token=probs.stride(0),
             stride_out_token=out.stride(0),
             clamp_limit=float(clamp_limit) if has_clamp else 0.0,
-            LOAD_WIDTH=triton.next_power_of_2(double_hidden_size // 2),
-            BLOCK_SIZE=BLOCK_SIZE,
+            HIDDEN_SIZE=double_hidden_size // 2,
+            BLOCK_N=_with_mask_block_n(double_hidden_size // 2),
             HAS_CLAMP=has_clamp,
+            num_warps=_WITH_MASK_NUM_WARPS,
         )
 
     return out
@@ -103,8 +117,7 @@ def swiglu_bwd_with_probs(
     else:
         assert row_mask.is_cuda, "tokens_per_expert must be a CUDA tensor"
 
-        BLOCK_SIZE = 8192
-        grid = (BLOCK_SIZE,)
+        grid = (_with_mask_num_programs(x.device),)
         swiglu_with_mask_bwd_kernel[grid](
             grad_out,
             x,
@@ -119,9 +132,10 @@ def swiglu_bwd_with_probs(
             stride_grad_x_token=grad_x.stride(0),
             stride_grad_probs_token=grad_probs.stride(0),
             clamp_limit=float(clamp_limit) if has_clamp else 0.0,
-            LOAD_WIDTH=triton.next_power_of_2(hidden_size),
-            BLOCK_SIZE=BLOCK_SIZE,
+            HIDDEN_SIZE=hidden_size,
+            BLOCK_N=_with_mask_block_n(hidden_size),
             HAS_CLAMP=has_clamp,
+            num_warps=_WITH_MASK_NUM_WARPS,
         )
 
     return grad_x, grad_probs
