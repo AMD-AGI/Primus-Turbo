@@ -16,8 +16,8 @@ What that means in practice:
 
 - **Forward and backward.** Every compute operator ships as a `torch.autograd.Function` (or a JAX
   `custom_vjp`) with a backward pass. Forward-only kernels appear only as one dispatch backend of an
-  operator that has a backward (for example the Gluon attention forward outside head dim 128, picked
-  when no gradient is needed).
+  operator that has a backward (for example the Gluon attention forward outside head dims 128 and
+  192/128, picked when no gradient is needed).
 - **Training-shaped workloads.** Large-M prefill-style shapes, variable-K grouped GEMMs for weight
   gradients, MoE expert parallelism with dispatch/combine backward, context-parallel attention.
 - **Training precisions.** BF16 master path plus FP8 (tensorwise / rowwise / blockwise / MXFP8) and
@@ -175,7 +175,7 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `grouped_gemm_fp4` | FLYDSL (gfx950), TRITON (not gfx942) |
 | `grouped_mlp_fp8` | FLYDSL (gfx950; MXFP8 on gfx1250), TRITON |
 | `grouped_mlp_fp4` | FLYDSL (gfx950) |
-| `flash_attn_func` | FLYDSL (gfx950: causal, head dim 64/128, sbhd, and DeepSeek-V3 MLA 192/128 (causal BF16, seqlen a multiple of 256, no window or deterministic mode); gfx1250: head dim 64/128 GQA (full, causal, or causal with a sliding window `window_size=(left, 0)`) and DeepSeek-V3 MLA 192/128, the MLA backward keeping its dS scratch within `PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB` MiB (default 5120) unless one head's needs more, or on HipKittens kernels with `PRIMUS_TURBO_MLA_BWD_IMPL=hk` where seqlen_q % 384 is 0 or 256), AITER (general fallback; default on gfx942), HIPKITTENS (gfx950, causal, sbhd), GLUON (gfx950; backward for head dim 128 self-attention with seqlen a multiple of 256, default scale, no deterministic mode; fwd only otherwise), TRITON (gfx1250) |
+| `flash_attn_func` | FLYDSL (gfx950: causal, head dim 64/128, sbhd, and DeepSeek-V3 MLA 192/128 (causal BF16, seqlen a multiple of 256, no window or deterministic mode); gfx1250: head dim 64/128 GQA (full, causal, or causal with a sliding window `window_size=(left, 0)`) and DeepSeek-V3 MLA 192/128, the MLA backward keeping its dS scratch within `PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB` MiB (default 5120) unless one head's needs more, or on HipKittens kernels with `PRIMUS_TURBO_MLA_BWD_IMPL=hk` where seqlen_q % 384 is 0 or 256), AITER (general fallback; default on gfx942), HIPKITTENS (gfx950, causal, sbhd), GLUON (gfx950; backward for head dim 128, and for QK 192 / V 128 with as many query heads as KV heads, self-attention with seqlen a multiple of 256, default scale, no deterministic mode; fwd only otherwise; for QK 192 / V 128 BF16 the forward runs FlyDSL's MLA kernel where it applies, else AITER's, with the Gluon backward), TRITON (gfx1250) |
 | `flash_attn_varlen_func` | FLYDSL (gfx950), AITER |
 | `flash_attn_fp8_func` | TRITON |
 | `sparse_mla_func` | FLYDSL (gfx950, gfx1250), TRITON |
