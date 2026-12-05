@@ -121,6 +121,7 @@ def _pull_unit(
     rank,
     num_ranks,
     flag_region,
+    half_rows=0,
     trace_base=None,
     trace_idx=None,
 ):
@@ -130,16 +131,25 @@ def _pull_unit(
     first_n = rank * N_r // BN
     last_n = ((rank + 1) * N_r - 1) // BN
     if thread_index == fx.Int32(0):
-        for tile_n in range_constexpr(first_n, last_n + 1):
-            spin_flag(
-                flag_base,
-                m_tile * fx.Int32(n_tiles) + fx.Int32(tile_n),
-                epoch,
-                rank,
-                src,
-                "gemm_a2a pull",
-                report=False,
-            )
+        # flags are in dispatch order: the first ``half_rows`` m-tiles are two rows of half-height tiles
+        # each, the others follow them
+        if const_expr(half_rows == 0):
+            flag_rows = [m_tile]
+        else:
+            is_half = m_tile < fx.Int32(half_rows)
+            upper = arith.select(is_half, m_tile * fx.Int32(2), m_tile + fx.Int32(half_rows))
+            flag_rows = [upper, arith.select(is_half, upper + fx.Int32(1), upper)]
+        for flag_row in flag_rows:
+            for tile_n in range_constexpr(first_n, last_n + 1):
+                spin_flag(
+                    flag_base,
+                    flag_row * fx.Int32(n_tiles) + fx.Int32(tile_n),
+                    epoch,
+                    rank,
+                    src,
+                    "gemm_a2a pull",
+                    report=False,
+                )
         if const_expr(trace_base is not None):
             st(trace_base, trace_idx, read_clock())
     fx.rocdl.s_waitcnt(0)
@@ -261,6 +271,7 @@ def _make_kernel(
     wgrad_n=0,
     wgrad_at=0,
     wgrad_bm=256,
+    half_rows=0,
     trace=False,
 ):
     assert N % num_ranks == 0
@@ -270,7 +281,12 @@ def _make_kernel(
     m_tiles = ceildiv(M, BM)
     M_pad = m_tiles * BM
     n_tiles = ceildiv(N, BN)
-    num_gemm_tiles = m_tiles * n_tiles
+    # The first ``half_rows`` m-tiles are computed as two rows of ``BM / 2``-row tiles: their rows reach
+    # the staging bank in about half a tile time, and the pull blocks start that much earlier.
+    # ``num_gemm_tiles`` counts GEMM blocks; block ``i`` in dispatch order publishes flag ``i``.
+    half_rows = min(half_rows, M // BM)
+    assert not half_rows or BM % 256 == 0
+    num_gemm_tiles = (m_tiles + half_rows) * n_tiles
     assert num_gemm_tiles <= FLAGS_PER_REGION, "too many tiles for one flag region"
     assert M_pad * N < 2**31 and M * K < 2**31 and K * N < 2**31, "i32 element offsets overflow"
     num_lead = min(num_lead, num_gemm_tiles)
@@ -341,6 +357,7 @@ def _make_kernel(
             rank=rank,
             num_ranks=num_ranks,
             flag_region=flag_region,
+            half_rows=half_rows,
         )
 
         # dispatch order: lead GEMM | pull | GEMM up to wgrad_at | wgrad | rest of GEMM | tail pull
@@ -399,31 +416,41 @@ def _make_kernel(
                     block_index - fx.Int32(num_pull_cu + num_wtiles),
                 ),
             )
-            tile_m = gemm_index // fx.Int32(n_tiles)
+            gemm_row = gemm_index // fx.Int32(n_tiles)
             tile_n = gemm_index % fx.Int32(n_tiles)
             if const_expr(trace):
                 if thread_index == fx.Int32(0):
-                    st(trace_base, (tile_m * fx.Int32(n_tiles) + tile_n) * fx.Int32(2), read_clock())
+                    st(trace_base, gemm_index * fx.Int32(2), read_clock())
             A_t = make_bf16_fp16_tile_tensor(i64_base(A), fx.Int64(0), M * K)
             B_t = make_bf16_fp16_tile_tensor(i64_base(B), fx.Int64(0), K * N)
             C_t = make_bf16_fp16_tile_tensor(my_base, bank_offset, M_pad * N)
-            gemm_tile(
-                A_t,
-                B_t,
-                C_t,
-                fx.Int32(M_pad),
-                fx.Int32(N),
-                lds,
-                tile_m,
-                tile_n,
-                K=K,
-                BLOCK_M=BM,
-                BLOCK_N=BN,
-                out_fp16=False,
-                nt_vmcnt=nt_vmcnt,
-                n_tail=N % BN,
-                c_cache_modifier=SYS_NT,
-            )
+
+            def run_tile(tile_m, rows):
+                gemm_tile(
+                    A_t,
+                    B_t,
+                    C_t,
+                    fx.Int32(M_pad),
+                    fx.Int32(N),
+                    lds,
+                    tile_m,
+                    tile_n,
+                    K=K,
+                    BLOCK_M=rows,
+                    BLOCK_N=BN,
+                    out_fp16=False,
+                    nt_vmcnt=nt_vmcnt,
+                    n_tail=N % BN,
+                    c_cache_modifier=SYS_NT,
+                )
+
+            if const_expr(half_rows == 0):
+                run_tile(gemm_row, BM)
+            else:
+                if gemm_row < fx.Int32(2 * half_rows):
+                    run_tile(gemm_row, BM // 2)
+                else:
+                    run_tile(gemm_row - fx.Int32(half_rows), BM)
             fx.rocdl.s_waitcnt(0)
             fx.gpu.barrier()
             # keep a separator: LLVM folds adjacent barriers, but two rendezvous are required
@@ -433,9 +460,9 @@ def _make_kernel(
                 flag_base = my_base + fx.Int64(flag_region * FLAG_REGION_BYTES)
                 # no release (an L2 writeback per tile): the staging stores are system scope (SYS_NT),
                 # and the waits above retired them before the flag goes out
-                st(flag_base, tile_m * fx.Int32(n_tiles) + tile_n, epoch, scope="sys", order="relaxed")
+                st(flag_base, gemm_index, epoch, scope="sys", order="relaxed")
                 if const_expr(trace):
-                    st(trace_base, (tile_m * fx.Int32(n_tiles) + tile_n) * fx.Int32(2) + 1, read_clock())
+                    st(trace_base, gemm_index * fx.Int32(2) + 1, read_clock())
 
         exit_and_bump_epoch(thread_index, state_base, epoch, grid, order="relaxed")
 
@@ -479,6 +506,7 @@ def _launch(
     wgrad_n: fx.Constexpr[int],
     wgrad_at: fx.Constexpr[int],
     wgrad_bm: fx.Constexpr[int],
+    half_rows: fx.Constexpr[int],
     trace: fx.Constexpr[bool],
     stream: fx.Stream,
 ):
@@ -507,6 +535,7 @@ def _launch(
         wgrad_n,
         wgrad_at,
         wgrad_bm,
+        half_rows,
         trace,
     )
     kernel(
@@ -565,6 +594,7 @@ def gemm_a2a(
     wgrad=None,
     wgrad_at=None,
     wgrad_bm=256,
+    half_rows=None,
     trace=None,
 ):
     """``a`` [M, K] this rank's tokens; ``b`` [N, K] (``nt``) or [K, N] (``nn``), columns rank-major.
@@ -579,6 +609,8 @@ def gemm_a2a(
     ``wgrad=(a, wb, dw)`` also computes ``dw = a^T @ wb`` (``wb`` [M, N_w], ``dw`` [K, N_w]) in the
     same launch, on ``wgrad_bm x 256`` tiles dispatched after GEMM tile ``wgrad_at`` (needs
     ``K % wgrad_bm == 0``, ``N_w % 256 == 0``).
+
+    ``half_rows``: the first m-tiles computed as two rows of ``BM / 2``-row tiles (``BM = 256`` only).
     """
     M, K = a.shape
     N = b.shape[0] if layout == "nt" else b.shape[1]
@@ -600,6 +632,15 @@ def gemm_a2a(
         # o_proj +dW, 16 -> 8: n = 2 Qwen3-235B 2595 -> 2447 us, MiniMax-M2.5 1897 -> 1846 us; n = 4
         # MiniMax-M2.5 637 -> 615 us)
         num_tail_pull = 8 if long_launch else 16
+    if half_rows is None:
+        # The pulls wait behind the first wave of tiles (92 us of 256-row tiles at K = 4096); as 128-row
+        # tiles the first rows land in about half of that. It pays where the exchange outlasts the GEMM
+        # and nothing else shares the waves: 32K n = 4 forward QKV, 4 m-tiles: Llama3.1-8B 577 -> 535 us,
+        # MiniMax-M2.5 705 -> 675, Qwen3-235B 788 -> 773 (64K: 0..-2 %); GLM-4.7 (K = 5120) +1 %,
+        # Llama3.1-70B +3 %. With wgrad tiles the waves shift (32K n = 4 bwd o_proj +5..+8 %); at n = 8
+        # +3..+12 %; at n = 2 the head start is under 0.5 % of the launch. 8 m-tiles are no better.
+        exchange_bound = wgrad is None and 2 < num_ranks and K * num_ranks <= 4 * 4096
+        half_rows = 4 if BM == 256 and exchange_bound else 0
     assert a.is_contiguous() and b.is_contiguous() and all(o.is_contiguous() for o in outs)
     if wgrad is not None:
         wa, wb, dw = wgrad
@@ -615,7 +656,7 @@ def gemm_a2a(
         # would hold the CUs the tail pulls need and run unhidden. Swept flat over 1/16..1/4 at n = 4.
         # More wgrad tiles than CUs (GLM-4.7: 960, MiniMax-M2.5: 288) would delay the GEMM tiles
         # behind them by whole waves: those go last. Qwen3-30B (128) is 13 % slower that way.
-        gemm_tiles = ceildiv(M, BM) * ceildiv(N, BN)
+        gemm_tiles = (ceildiv(M, BM) + min(half_rows, M // BM)) * ceildiv(N, BN)
         num_wtiles = K // wgrad_bm * (wgrad[1].shape[1] // 256)
         many_wtiles = num_wtiles > torch.cuda.get_device_properties(a.device).multi_processor_count
         wgrad_at = gemm_tiles if many_wtiles else num_lead + gemm_tiles // 8
@@ -656,6 +697,7 @@ def gemm_a2a(
         0 if wgrad is None else wgrad[1].shape[1],
         wgrad_at,
         wgrad_bm,
+        half_rows,
         trace is not None,
         torch.cuda.current_stream(),
     )
