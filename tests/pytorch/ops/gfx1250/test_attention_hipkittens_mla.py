@@ -45,9 +45,8 @@ from tests.pytorch.ops.gfx1250.test_attention_flydsl_mla import (
 )
 from tests.pytorch.test_utils import compute_snr
 
-KERNEL_DIR = (
-    Path(__file__).resolve().parents[4] / "csrc" / "kernels" / "attention" / "hipkittens" / "gfx1250" / "mla"
-)
+_ROOT = Path(__file__).resolve().parents[4]
+KERNEL_DIR = _ROOT / "csrc" / "kernels" / "attention" / "hipkittens" / "gfx1250" / "mla"
 
 
 def _hsaco():
@@ -447,7 +446,8 @@ def test_build_paths_agree():
     """The build script writes into <repository>/primus_turbo/lib/<name>; the runtime loads from lib/<name> of the
     package and the manifest's feature asks for the code objects there; setup.py loads the build script from this
     directory and ships lib/<name>. A build that misses one of them only warns, and the backward then runs on FlyDSL."""
-    root, bin_dir = KERNEL_DIR.parents[5], _hsaco().BIN_DIR
+    # the root as the test file sees it: counted up from KERNEL_DIR it would follow the build script's count
+    root, bin_dir = _ROOT, _hsaco().BIN_DIR
     assert bin_dir.parent == root / "primus_turbo" / "lib"
     assert hk._MLA_HSACO_DIR == Path(primus_turbo.__file__).resolve().parent / "lib" / bin_dir.name
     assert f"files:lib/{bin_dir.name}/*.hsaco" in gfx1250.FEATURES["attention.hipkittens.mla"]
@@ -455,7 +455,8 @@ def test_build_paths_agree():
     if not setup_py.is_file():
         pytest.skip("no setup.py next to the tests")
     text = setup_py.read_text()
-    path = re.search(r'^HK_MLA_HSACO = PROJECT_ROOT((?: / "[^"]+")+)$', text, re.M)
+    # on one line, or wrapped in parentheses
+    path = re.search(r'^HK_MLA_HSACO = \(?\s*PROJECT_ROOT((?:\s*/ "[^"]+")+)', text, re.M)
     assert path, "setup.py does not name the build script as HK_MLA_HSACO = PROJECT_ROOT / ..."
     assert root.joinpath(*re.findall(r'"([^"]+)"', path[1])) == KERNEL_DIR / "hsaco.py"
     assert f'"lib/{bin_dir.name}/*.hsaco"' in text, (
