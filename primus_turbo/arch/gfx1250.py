@@ -61,10 +61,10 @@ SOURCES = (
 )
 
 # Names that still carry the tag where the layout wants a gfx1250/ directory: a file or directory name
-# under primus_turbo/flydsl/, a directory name anywhere. One entry per name, as its path (a directory
-# ends with "/"); a tagged name below a listed directory needs its own entry. Other code imports these
-# two by their names; an entry goes when its code moves, and nothing is added here: new gfx1250 kernels
-# go in <op>/gfx1250/.
+# under primus_turbo/flydsl/, a directory name elsewhere under primus_turbo/ and csrc/. One entry per
+# name, as its path (a directory ends with "/"); a tagged name below a listed directory needs its own
+# entry. Other code imports these two by their names; an entry goes when its code moves, and nothing is
+# added here (tests/pytorch/core/test_arch.py holds the list): new gfx1250 kernels go in <op>/gfx1250/.
 LEGACY_TAGGED = (
     "primus_turbo/flydsl/attention/gfx1250_sparse_mla/",
     "primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py",

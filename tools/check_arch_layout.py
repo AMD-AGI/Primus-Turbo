@@ -92,16 +92,17 @@ def tracked_paths() -> list[str]:
     """Tracked files when REPO_ROOT is the top of a git checkout, otherwise (an unpacked sdist, also
     one that sits inside some other repository) every file of the two trees."""
     try:
-        top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
-        ).stdout.strip()
-        if Path(top).resolve() == REPO_ROOT:
-            out = subprocess.run(
-                ["git", "ls-files"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
-            ).stdout
-            paths = [p for p in out.splitlines() if p]
-            if paths:
-                return paths
+        # Its own .git: under a GIT_DIR that git exports (a hook, rebase --exec in a linked worktree)
+        # git takes any directory for the top of that repository and lists that repository's files.
+        if (REPO_ROOT / ".git").exists():
+            run = {"cwd": REPO_ROOT, "capture_output": True, "check": True, "text": True}
+            top = subprocess.run(["git", "rev-parse", "--show-toplevel"], **run).stdout.strip()
+            if Path(top).resolve() == REPO_ROOT:
+                # -z: the names as they are (git quotes a non-ASCII one otherwise), whatever their bytes
+                out = subprocess.run(["git", "ls-files", "-z"], errors="surrogateescape", **run).stdout
+                paths = [p for p in out.split("\0") if p]
+                if paths:
+                    return paths
     except (OSError, subprocess.CalledProcessError):
         pass
     return [

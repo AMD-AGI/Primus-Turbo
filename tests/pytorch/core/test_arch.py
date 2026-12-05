@@ -110,6 +110,15 @@ def test_what_older_primus_releases_probe_is_still_there():
     assert old.is_file() and "grouped_gemm_bf16_variable_k_accum_supported" in old.read_text()
 
 
+def test_the_legacy_list_only_gets_shorter():
+    """New gfx1250 kernels go in <op>/gfx1250/ (CONTRIBUTING.md). The layout check reports an entry that
+    exempts nothing; that nothing is added is held here."""
+    assert set(getattr(gfx1250, "LEGACY_TAGGED", ())) <= {
+        "primus_turbo/flydsl/attention/gfx1250_sparse_mla/",
+        "primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py",
+    }
+
+
 def _arch_packages():
     """The directories named gfx1250 in the package that the manifest does not list as a kernel family
     themselves: their package files are the ones the layout check counts in with what is listed below."""
@@ -188,6 +197,9 @@ def _layout_errors(tmp_path, monkeypatch, files, kernels=None, impls=None, extra
     path = _PKG_DIR.parent / "tools" / "check_arch_layout.py"  # next to the package, installed or not
     if not path.is_file():
         pytest.skip("tools/check_arch_layout.py is not next to the package")
+    # a test writes one manifest path more than once: no bytecode that a same-size rewrite within the
+    # second would be read back from
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
     spec = importlib.util.spec_from_file_location("_check_arch_layout", path)
     checker = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(checker)
@@ -199,7 +211,9 @@ def _layout_errors(tmp_path, monkeypatch, files, kernels=None, impls=None, extra
     manifest = _MANIFEST.format(kernels=kernels or {}, impls=impls or {}) + extra
     (tmp_path / "primus_turbo/arch/gfx1250.py").write_text(manifest)
     monkeypatch.setattr(checker, "REPO_ROOT", tmp_path)
-    return checker.check()[0]
+    errors = checker.check()[0]
+    assert checker.main([]) == (1 if errors else 0)  # the exit status pre-commit acts on
+    return errors
 
 
 _X = "primus_turbo/flydsl/x"
