@@ -404,6 +404,33 @@ def get_common_flags():
     }
 
 
+def zero_ep_link_args():
+    """ZeroEP (csrc/kernels/moe/zero_ep) creates its queues through the KFD thunk.
+
+    The static libhsakmt is linked with its symbols hidden: ROCr carries its own copy, and an exported
+    one here would interpose on it.
+    """
+    from tools.build_utils import rocm_sdk_devel_library_home
+
+    candidates = [Path(_join_rocm_home("lib"))]
+    sdk = rocm_sdk_devel_library_home()
+    if sdk:
+        candidates.insert(0, Path(sdk) / "lib")
+    for lib in candidates:
+        if (lib / "libhsakmt.a").exists():
+            sysdeps = lib / "rocm_sysdeps" / "lib"
+            return [
+                str(lib / "libhsakmt.a"),
+                f"-L{sysdeps}",
+                f"-Wl,-rpath,{sysdeps}",
+                "-ldrm",
+                "-ldrm_amdgpu",
+                "-lnuma",
+                "-Wl,--exclude-libs,libhsakmt.a",
+            ]
+    raise RuntimeError(f"gfx1250 build needs libhsakmt.a (looked in {[str(c) for c in candidates]})")
+
+
 def build_kernels_extension():
     extra_flags = get_common_flags()
     extra_flags["extra_link_args"] += [
@@ -430,6 +457,10 @@ def build_kernels_extension():
         Path(PROJECT_ROOT / "3rdparty" / "hipkittens" / "include"),
     ]
     library_dirs = []
+
+    offload_arch_list, _ = get_offload_archs()
+    if "--offload-arch=gfx1250" in offload_arch_list:
+        extra_flags["extra_link_args"] += zero_ep_link_args()
 
     if ROCSHMEM_LIBRARY is None:
         extra_flags["extra_compile_args"]["nvcc"].append("-DDISABLE_ROCSHMEM")
