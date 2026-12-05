@@ -67,8 +67,6 @@ class FusedMegaMoEBackwardFlyDSLBackend(KernelBackend):
         num_tokens: int,
         num_topk: int,
         activation: Optional[List[float]] = None,
-        dispatched_x: Optional[torch.Tensor] = None,
-        kept_act: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         handle = DispatchHandle(*handle)
@@ -78,92 +76,55 @@ class FusedMegaMoEBackwardFlyDSLBackend(KernelBackend):
                 dy, saved_x, l1_out, dispatch_weights, w1, w2, topk_idx, handle, activation
             )
 
-        has_kept_x = dispatched_x is not None and dispatched_x.shape[0] > 0
-        if has_kept_x and kept_act is not None and kept_act.shape[0] > 0:
-            # L2 dgrad: cross-rank dispatch PUSH + grouped GEMM (nn), and in the same grid dW2 =
-            # pool(dy)^T @ act (the forward's weighted activation): the dgrad alone leaves CUs waiting
-            # for the rows the push lands
-            grad_swiglu, _, _, dW2 = dispatch_grouped_gemm_bf16_flydsl_kernel(
-                dy,
-                w2,
-                group,
-                handle=handle,
-                layout="nn",
-                wgrad_act=kept_act,
-            )
-            # SwiGLU^T (re-inject routing weight) + gate grad
-            grad_l1, grad_gate = swiglu_backward_flydsl_kernel(
-                grad_swiglu,
-                l1_out,
-                scale=dispatch_weights,
-                return_gate=True,
-                # bound by THIS handle's tile count (per-forward, not shared symm)
-                num_tile_blocks=handle.num_tile_blocks,
-                activation=activation,
-            )
-        else:
-            # L2 dgrad: cross-rank dispatch PUSH + grouped GEMM (nn)
-            grad_swiglu, dispatch_l2_grad, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(
-                dy,
-                w2,
-                group,
-                handle=handle,
-                layout="nn",
-            )
+        # L2 dgrad: cross-rank dispatch PUSH + grouped GEMM (nn)
+        grad_swiglu, dispatch_l2_grad, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(
+            dy,
+            w2,
+            group,
+            handle=handle,
+            layout="nn",
+        )
 
-            # SwiGLU^T (re-inject routing weight) + gate grad
-            grad_l1, grad_gate, act_weighted = swiglu_backward_flydsl_kernel(
-                grad_swiglu,
-                l1_out,
-                scale=dispatch_weights,
-                return_gate=True,
-                return_act_w=True,
-                # bound by THIS handle's tile count (per-forward, not shared symm)
-                num_tile_blocks=handle.num_tile_blocks,
-                activation=activation,
-            )
+        # SwiGLU^T (re-inject routing weight) + gate grad
+        grad_l1, grad_gate, act_weighted = swiglu_backward_flydsl_kernel(
+            grad_swiglu,
+            l1_out,
+            scale=dispatch_weights,
+            return_gate=True,
+            return_act_w=True,
+            # bound by THIS handle's tile count (per-forward, not shared symm)
+            num_tile_blocks=handle.num_tile_blocks,
+            activation=activation,
+        )
 
-            dW2 = grouped_gemm_bf16_variable_k_flydsl_kernel(
-                dispatch_l2_grad,
-                act_weighted,
-                handle.num_tokens_per_expert_prefix,
-                masked_k=handle.num_tokens_per_expert,
-                trans_c=False,
-                a_row_idx=handle.pool_row_to_recv_token,
-            )
+        dW2 = grouped_gemm_bf16_variable_k_flydsl_kernel(
+            dispatch_l2_grad,
+            act_weighted,
+            handle.num_tokens_per_expert_prefix,
+            masked_k=handle.num_tokens_per_expert,
+            trans_c=False,
+            a_row_idx=handle.pool_row_to_recv_token,
+        )
 
-        if has_kept_x:
-            # L1 dgrad (grad_l1 @ w1, nn) + combine PUSH + dx reduce + grad_gate scatter, and in the same
-            # grid dW1 = grad_l1^T @ pool(x), the pool gathered from the rows the forward received: its
-            # tiles run on the CUs the push would otherwise leave idle after the dgrad tiles
-            dx, grad_topk_weights_flat, dW1 = grouped_gemm_combine_bf16_flydsl_kernel(
-                grad_l1,
-                w1,
-                handle,
-                topk_indices=topk_idx.contiguous().view(-1),
-                grad_gate=grad_gate,
-                layout="nn",
-                wgrad_x=dispatched_x,
-            )
-        else:
-            # L1 dgrad (grad_l1 @ w1, nn) + combine PUSH + dx reduce + grad_gate scatter
-            dx, grad_topk_weights_flat = grouped_gemm_combine_bf16_flydsl_kernel(
-                grad_l1,
-                w1,
-                handle,
-                topk_indices=topk_idx.contiguous().view(-1),
-                grad_gate=grad_gate,
-                layout="nn",
-            )
-            # dW1 = pool(x)^T @ grad_l1 (variable-K tn wgrad; re-dispatch saved x)
-            dW1, _, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(
-                saved_x,
-                grad_l1,
-                group,
-                handle=handle,
-                layout="tn",
-                trans_c=True,
-            )
+        # L1 dgrad (grad_l1 @ w1, nn) + combine PUSH + dx reduce + grad_gate scatter
+        dx, grad_topk_weights_flat = grouped_gemm_combine_bf16_flydsl_kernel(
+            grad_l1,
+            w1,
+            handle,
+            topk_indices=topk_idx.contiguous().view(-1),
+            grad_gate=grad_gate,
+            layout="nn",
+        )
+
+        # dW1 = pool(x)^T @ grad_l1 (variable-K tn wgrad; re-dispatch saved x)
+        dW1, _, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(
+            saved_x,
+            grad_l1,
+            group,
+            handle=handle,
+            layout="tn",
+            trans_c=True,
+        )
 
         # reshape the combine-reduce gate output to [num_tokens, num_topk]
         grad_topk_weights = grad_topk_weights_flat.view(num_tokens, num_topk)
@@ -225,8 +186,6 @@ def _fused_mega_moe_backward(
     num_topk: int,
     default_backend: int,
     activation: Optional[List[float]] = None,
-    dispatched_x: Optional[torch.Tensor] = None,
-    kept_act: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     group = _resolve_process_group(group_name)
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
@@ -244,8 +203,6 @@ def _fused_mega_moe_backward(
         num_tokens=num_tokens,
         num_topk=num_topk,
         activation=activation,
-        dispatched_x=dispatched_x,
-        kept_act=kept_act,
     )
     return FusedMegaMoEBackwardKernelDispatcher.dispatch(default_backend_choice, None, **kwargs)
 
@@ -265,8 +222,6 @@ def _fused_mega_moe_backward_meta(
     num_topk: int,
     default_backend: int,
     activation: Optional[List[float]] = None,
-    dispatched_x: Optional[torch.Tensor] = None,
-    kept_act: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # eager-only path (EP rendezvous can't be traced); approximate meta for completeness.
     hidden = grad_y.shape[1]
@@ -291,14 +246,10 @@ def fused_mega_moe_backward_impl(
     num_topk: int,
     default_backend: int,
     activation: Optional[GLUActivation] = None,
-    dispatched_x: Optional[torch.Tensor] = None,
-    kept_act: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused MoE backward (conjugate of forward via Dispatch<->Combine duality).
 
-    Returns (dx, grad_topk_weights, dW1, dW2). ``dispatched_x`` is the forward's copy of the received
-    x rows; without it (None or no rows) x is dispatched again for dW1. ``kept_act`` is the forward's
-    weighted SwiGLU output; without it SwiGLU^T rebuilds it and dW2 runs after it.
+    Returns (dx, grad_topk_weights, dW1, dW2).
     """
     return _fused_mega_moe_backward(
         grad_y,
@@ -314,6 +265,4 @@ def fused_mega_moe_backward_impl(
         num_topk,
         default_backend,
         None if activation is None else list(activation_constexpr(activation)),
-        dispatched_x,
-        kept_act,
     )

@@ -57,8 +57,6 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
     PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM: bool = False
     PRIMUS_TURBO_JAX_DEEPEP_MODE: str | None = None
-    PT_MEGA_BF16_KEEP_DISPATCHED_X: bool = True
-    PT_MEGA_BF16_KEEP_SWIGLU_ACT: bool = True
     PT_MEGA_FP8_COMBINE_AUTOTUNE: bool = True
     PT_MEGA_FP8_COMBINE_AUTOTUNE_VERBOSE: bool = True
     PT_MEGA_FP8_COMBINE_CU_CANDIDATES: tuple[int, ...] = (16, 32, 48, 64, 80, 96, 128)
@@ -298,23 +296,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it with ``set_env()``, ``reset_runtime()`` clears it, and the mode locks at the first DeepEP
     # call.
     "PRIMUS_TURBO_JAX_DEEPEP_MODE": lambda: os.getenv("PRIMUS_TURBO_JAX_DEEPEP_MODE"),
-    # ================== Mega MoE (FlyDSL BF16) ==================
-    # A forward that will be differentiated keeps a copy of the x rows its rank received (received
-    # tokens x hidden, BF16), and the backward computes dW1 from it. With "0", "false" or "False" the
-    # copy is not kept and the backward dispatches x again, one more cross-rank push per MoE layer.
-    # Read once, when ``primus_turbo.pytorch.ops.moe.fused_mega_moe`` is imported.
-    "PT_MEGA_BF16_KEEP_DISPATCHED_X": lambda: (
-        os.getenv("PT_MEGA_BF16_KEEP_DISPATCHED_X", "1") not in ("0", "false", "False")
-    ),
-    # A forward that will be differentiated and keeps its dispatched x rows also keeps its weighted
-    # SwiGLU output (pool rows x intermediate, BF16) when its rank has more than one local expert:
-    # the backward then computes dW2 in the grid of its first kernel, on the CUs that wait for the
-    # pushed gradient rows. With "0", "false" or "False" the output is not kept, and the backward
-    # rebuilds it in SwiGLU^T and runs dW2 afterwards.
-    # Read once, when ``primus_turbo.pytorch.ops.moe.fused_mega_moe`` is imported.
-    "PT_MEGA_BF16_KEEP_SWIGLU_ACT": lambda: (
-        os.getenv("PT_MEGA_BF16_KEEP_SWIGLU_ACT", "1") not in ("0", "false", "False")
-    ),
     # ================== Mega MoE (FlyDSL FP8 combine) ==================
     # Online tuning of the FP8 combine's CU split. On unless set to "0", "false" or "False".
     # Read once, when ``primus_turbo.flydsl.mega.fp8.combine_autotune`` is imported.
