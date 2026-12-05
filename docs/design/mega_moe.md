@@ -154,6 +154,26 @@ $W_2$ again, since $z = a W_2^\top$ is exactly the GEMM output the standard path
 No extra memory together with no extra GEMM work is not possible for a norm whose input is a GEMM output; an
 MoE without the norm never needs the row.
 
+**Hiding the dy dispatch (planned).** The dispatch is exposed because the dgrad reads `dl2`, which the norm's
+backward can only produce once the row's dy has landed. What needs the whole row, though, is only two scalars per
+row: $c$ and the routing-weight gradient, both from the dot $g \cdot s$. The rest is elementwise:
+
+$$\partial z = (1 + w) \odot (\alpha\, g - \beta\, s), \qquad \alpha = r\,p, \quad \beta = r^3 c$$
+
+So the norm's backward splits in two, and the dispatch + dgrad kernel keeps its comm + GEMM structure, as in the
+standard path:
+
+1. once an expert's rows land, a small role computes the two scalars of each row of a pool block (one pass over
+   $g$ and $s$, nothing H-wide written) and sets a per-block ready flag;
+2. the dgrad tiles wait on their block's flag and build the A operand on the fly: each K step loads a $g$ tile and
+   an $s$ tile and combines them with the per-row $\alpha$, $\beta$ and the per-column $(1 + w)$ before the MFMAs.
+
+The dispatch then hides behind the GEMM as it does without the norm, with no extra FLOPs and no `dl2` buffer for the
+dgrad; the costs are a second A-operand load per K step and a few VALU operations per element in the inner loop.
+dW2 builds its operand the same way, or reads a `dl2` the dgrad writes as a side output. Fusing the dispatch with the
+whole norm (without the dgrad) does not pay: the experts' rows land close together, so the norm has little to hide
+behind, and it is worth at most the norm's own time.
+
 **Unequal token counts.** The reduce at the token's rank walks the symmetric buffer's capacity, the token
 count rounded up to 128, and reads the routing table for every slot. A call with fewer tokens than that
 capacity pads the routing table with unrouted entries (-1) and trims the output, so ranks may pass different
