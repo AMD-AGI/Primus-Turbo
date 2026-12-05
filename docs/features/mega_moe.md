@@ -6,10 +6,10 @@ MegaMoE runs the expert part of an MoE layer under intranode expert parallelism 
 kernels: `dispatch_grouped_gemm` (token dispatch + FC1 grouped GEMM) and `grouped_gemm_combine`
 (FC2 grouped GEMM + combine). Each kernel overlaps the cross-rank traffic with its GEMM, instead of
 running a dispatch, a grouped GEMM and a combine one after another. The backward pass is the
-conjugate of the forward, with dispatch and combine swapping roles. In BF16 the backward
-re-dispatches the input tokens instead of saving the dispatched ones, which keeps less activation
-memory; MXFP8 keeps the dispatched tokens in MXFP8 for its dW1. It is for training: every op has a
-backward.
+conjugate of the forward, with dispatch and combine swapping roles. For dW1, BF16 on gfx950 keeps
+the tokens each rank received in the forward (`PT_MEGA_BF16_KEEP_DISPATCHED_X=0` dispatches them
+again instead, which keeps less activation memory), and MXFP8 keeps them in MXFP8. It is for
+training: every op has a backward.
 
 Routing is computed outside: the ops take `topk_idx` and `topk_weights`. The symmetric buffer the
 ranks exchange tokens through is allocated and cached by the ops; the caller does not allocate it.

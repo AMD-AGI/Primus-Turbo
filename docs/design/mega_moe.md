@@ -20,7 +20,9 @@ MXFP8, and on MI455X (`gfx1250`) in BF16 and MXFP8 with its own kernels (see
   dispatch and combine swapping roles.
 - **Comm-compute overlap** — communication overlaps GEMM compute, reaching 76%+ of the ideal
   roofline, 90%+ in some cases.
-- **Activation recompute (BF16)** — forward saves only the original `x`; backward re-dispatches it.
+- **Dispatched `x` kept for dW1 (BF16, gfx950)** — the forward keeps a copy of the rows it received,
+  so the backward sends `x` over the links only once; `PT_MEGA_BF16_KEEP_DISPATCHED_X=0` trades the
+  copy for a second dispatch.
 - **Buffers sized to the routing** — one host sync per layer reads back how many rows were
   dispatched to this rank, and every per-layer buffer is sized to them (not CUDA Graph capturable).
 - **Python API** — the autograd op `fused_mega_moe`, and the staged pair `fused_mega_moe_stage1` /
@@ -42,15 +44,24 @@ $$\eta_{\text{overlap}} = \frac{\max(T_{\text{comm}},\, T_{\text{gemm}})}{T_{\te
 In practice $\eta_{\text{overlap}}$ reaches **76%+**, with most cases at or above **84%** — i.e.
 $T_{\text{measured}}$ exceeds the ideal time by only ~**0.13–0.51 ms**.
 
-### 2. Recompute dispatched x in backward to cut activation memory
+### 2. The dispatched x for dW1: kept from the forward, or dispatched again
 
-The original path saves the dispatched `x` in forward for backward use. The Mega path saves only
-the original `x` and recomputes the dispatched `x` in backward, reducing forward activation memory.
+dW1 needs the dispatched `x` again in the backward, and the symmetric token buffer the forward's
+dispatch filled is overwritten by the next dispatch of any layer. There are two ways to have it:
 
-The key point: this recompute is not a standalone dispatch — it reuses `dispatch_grouped_gemm`, so
-the dispatch communication stays hidden behind the grouped GEMM compute. Activation memory is saved
-without adding any visible communication overhead in backward. On gfx1250 the re-dispatch for dW1
-runs as peer copies on a side stream during the L1 dgrad (see [gfx1250 (MI455X)](#gfx1250-mi455x)).
+- **Keep it (BF16 on gfx950, the default).** A forward that will be differentiated copies the token
+  buffer after its dispatch (received tokens x hidden, BF16, per MoE layer, held until that layer's
+  backward), and the backward's dW1 is a variable-K GEMM over the copy, read through the pool's row
+  table like dW2 reads the dispatched `dy`. A forward without grad copies nothing.
+- **Dispatch it again (`PT_MEGA_BF16_KEEP_DISPATCHED_X=0`).** The forward saves only the original
+  `x` and the backward runs `dispatch_grouped_gemm` once more, so the push overlaps the dW1 GEMM.
+  This keeps less activation memory, at the price of a third cross-rank push per layer, which like
+  every push takes as long as its busiest source -> destination link.
+
+On the Qwen3-30B-A3B 32K recipe (EP8, 48 MoE layers, 8192 tokens per rank) keeping it costs 12.3 GB
+of peak memory per rank and takes 1.3% off the step time with balanced routing and 1.6% with
+link-skewed routing. On gfx1250 `x` is always dispatched again: the re-dispatch for dW1 runs as peer
+copies on a side stream during the L1 dgrad (see [gfx1250 (MI455X)](#gfx1250-mi455x)).
 
 This is the BF16 path. The MXFP8 dW1 contracts over the column-wise MXFP8 copy of the dispatched
 `x` that the forward already produces, so it keeps that copy instead of re-dispatching.
@@ -91,8 +102,9 @@ x ─▶ dispatch_grouped_gemm (L1, NT) ─▶ SwiGLU ─▶ grouped_gemm_combin
   and push one row back to its origin rank, then the top-k reduce sums the per-rank rows per token.
 
 The backward pass is the **conjugate** of the forward: L2 dgrad (NN) + SwiGLUᵀ + dW2 (variable-K)
-+ L1 dgrad combine (NN) + dW1 (TN). Dispatch and combine swap roles, and the dispatched `x` is
-recomputed by `dispatch_grouped_gemm`.
++ L1 dgrad combine (NN) + dW1 (variable-K). Dispatch and combine swap roles; dW1 reads the
+dispatched `x` the forward kept, or one that `dispatch_grouped_gemm` sends again
+([§ 2](#2-the-dispatched-x-for-dw1-kept-from-the-forward-or-dispatched-again)).
 
 The gated activation is SiLU-SwiGLU by default (both halves clamped to ±10). The op that owns it
 (`fused_mega_moe`, `fused_mega_moe_stage2`, `fused_mega_moe_fp8_stage2`) also takes an

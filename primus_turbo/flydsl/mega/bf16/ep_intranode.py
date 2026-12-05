@@ -98,6 +98,22 @@ def is_primary_route(expert_ids, topk_position, num_experts_per_rank):
 
 
 @ASTRewriter.transform
+def claim_ticket(
+    thread_index: fx.Int32,
+    claim_ptr: ArithValue,
+    lds_scratch: ArithValue,
+    slot: fx.Int32,
+):
+    """Thread 0 takes the next ticket of this launch's claim counter and leaves it in LDS word ``slot``.
+
+    The caller's next barrier publishes it to the workgroup. Callers alternate two slots, so a ticket is
+    never overwritten before every thread of the workgroup has read it."""
+    if thread_index == fx.Int32(0):
+        ticket = cast(atomic_add(claim_ptr, fx.Int32(0), fx.Int64(1), scope="agent"), fx.T.i32)
+        st(lds_scratch, slot, ticket, scope="workgroup", space=3)
+
+
+@ASTRewriter.transform
 def dispatch_bf16_tile(
     sym: SymBuffer,
     workspace: Workspace,
@@ -121,7 +137,7 @@ def dispatch_bf16_tile(
     assert hidden_bytes % 16 == 0, "hidden*2 must be a multiple of 16 bytes -> hidden % 8 == 0"
     hidden_i32 = hidden_bytes // 4  # row stride in i32 words
     row_stride = num_chunks * _NUM_WARPS
-    num_max_pool_blocks = int(workspace.num_max_pool_blocks)
+    num_dispatch_flags = int(workspace.num_dispatch_flags)
     recv_token_base = rank * int(workspace.num_max_tokens_per_rank)
     # hoist workspace-derived values before any dynamic control flow (rewriter can't carry Workspace)
     token_buffer_ptr = workspace.get_dispatch_token_buffer_ptr()
@@ -129,9 +145,18 @@ def dispatch_bf16_tile(
 
     block_dst_rank = block_index % fx.Int32(num_ranks)
     chunk_index = block_index // fx.Int32(num_ranks)
+    # the destination may still be copying the rows of its last forward out of its token buffer: it
+    # has caught up once it counts as many finished combine launches as this rank
+    keep_epoch_ptr = workspace.get_keep_epoch_ptr()
+    if thread_index == fx.Int32(0):
+        own_keep_epoch = ld(keep_epoch_ptr, fx.Int32(0), scope="sys", dtype=fx.T.i64)
+        spin_until_flag_reaches(
+            sym.map(keep_epoch_ptr, block_dst_rank), fx.Int32(0), own_keep_epoch, "sys", rank, "keep"
+        )
+    fx.gpu.barrier()
     warp_id = chunk_index * fx.Int32(_NUM_WARPS) + thread_index // fx.Int32(_WARP)
 
-    # ascending expert order: flag[g] complete implies every expert <= g landed (single-flag wait)
+    # ascending expert order: this rank's flag for expert g implies its rows of every expert <= g landed
     for local_expert in range(fx.Int32(num_experts_per_rank)):
         task_index = local_expert * fx.Int32(num_ranks) + block_dst_rank
         dst_rank = buffer_load(expert_send_dst_rank_res, task_index, vec_width=1, dtype=fx.T.i32)
@@ -170,8 +195,9 @@ def dispatch_bf16_tile(
             if chunk_count_before_add == fx.Int64(num_chunks - 1):
                 # the last chunk rearms the counter, so every launch starts from 0 whatever its chunk count
                 st(dispatch_chunk_counter_ptr, task_index, fx.Int64(0), scope="agent")
-                bank = dispatch_parity * fx.Int32(num_max_pool_blocks)
-                atomic_add(dispatch_flag_address, bank + local_expert, fx.Int64(1), scope="sys")
+                bank = dispatch_parity * fx.Int32(num_dispatch_flags)
+                flag_idx = bank + local_expert * fx.Int32(num_ranks) + fx.Int32(rank)
+                atomic_add(dispatch_flag_address, flag_idx, fx.Int64(1), scope="sys")
 
 
 def _pool_row_resource(l2_ptr, pool_row, row_bytes, is_present=True):
