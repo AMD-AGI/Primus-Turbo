@@ -74,8 +74,10 @@ from primus_turbo.flydsl.utils.prims import (
     st,
 )
 
-# head pieces whose loads are issued before their stores
-_PIECE_BATCH = 8
+# head pieces whose loads are issued before their stores. Measured at 32K, n = 4: 2 is 0.6 % under 8
+# over the shapes (fwd QKV -1..-2 %), 4 is 0.4 % under, 16 is 1.7 % over, and 1 is 5.4 % over (bwd
+# o_proj +6..+25 %)
+_PIECE_BATCH = 2
 # variable-K wgrad tile and its LDS chunk stride
 _WGRAD_BM = 256
 _WGRAD_BN = 256
