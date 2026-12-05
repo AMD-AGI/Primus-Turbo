@@ -98,6 +98,9 @@ def _make_kernel(
 ):
     K = hidden_size
     is_tn = layout == "tn"
+    # "dispatch": the comm blocks and one block that waits for every sender; no GEMM role
+    is_dispatch_only = layout == "dispatch"
+    num_experts_per_rank = num_experts // num_ranks
     assert num_comm % num_ranks == 0 and num_dispatch_cu >= num_ranks, "every dst rank needs a comm block"
     num_chunks = num_dispatch_cu // num_ranks
     # The variable-K tile reads a padded LDS frame; the dense tiles read the unpadded one.
@@ -117,6 +120,8 @@ def _make_kernel(
         N_BLOCKS_N = ceildiv(OUT_N_g, BLOCK_N)
         TILES_PER_GROUP = N_BLOCKS_M * N_BLOCKS_N
         TOTAL = G * TILES_PER_GROUP
+    elif is_dispatch_only:
+        n_blocks = worst_case_tiles = 0
     else:
         gemm_tile = functools.partial(gemm_bf16_tile, layout, pair_n=not out_fp16)
         # the tile takes a 64- or 128-column tail (n_tail below); other remainders have no feed variant
@@ -216,6 +221,21 @@ def _make_kernel(
                     num_experts_per_rank=num_comm // num_ranks,
                     rank=rank,
                 )
+        elif const_expr(is_dispatch_only):
+            # no GEMM tile waits on the expert flags, so this block holds the launch open until every
+            # sender has pushed every expert of this rank: the caller reads the token buffer next
+            if block_index == comm_block_count:
+                expert = thread_index
+                while expert < fx.Int32(num_experts_per_rank):
+                    spin_until_flag_reaches(
+                        dispatch_flag_base,
+                        dispatch_bank_offset + expert,
+                        dispatch_expected,
+                        "sys",
+                        rank,
+                        "dispatch_only",
+                    )
+                    expert = expert + fx.Int32(_BLOCK_THREADS)
         elif const_expr(is_tn):
             tile_index = block_index - comm_block_count
             if tile_index < fx.Int32(TOTAL):
@@ -333,7 +353,7 @@ def _make_kernel(
                     a_row_idx=fx.Tensor(fx.make_view(row_idx_ptr, fx.make_layout(BLOCK_M, 1))),
                 )
 
-    grid_size = num_dispatch_cu + (TOTAL if is_tn else worst_case_tiles * n_blocks)
+    grid_size = num_dispatch_cu + (TOTAL if is_tn else 1 if is_dispatch_only else worst_case_tiles * n_blocks)
     return dispatch_grouped_gemm_kernel, grid_size
 
 
@@ -414,8 +434,8 @@ def _compiled_dispatch_grouped_gemm(
     num_topk: fx.Constexpr[int],
     stream: fx.Stream,
 ):
-    # layout_code: 0=nt, 1=nn, 2=tn; tn uses 2 XCDs, nt/nn use 8
-    layout = ("nt", "nn", "tn")[int(layout_code)]
+    # layout_code: 0=nt, 1=nn, 2=tn, 3=dispatch only; tn uses 2 XCDs, nt/nn use 8
+    layout = ("nt", "nn", "tn", "dispatch")[int(layout_code)]
     num_xcd = 2 if layout == "tn" else 8
     # bump epoch on device (expected += num_ranks) before the GEMM; same-stream makes it visible
     _make_epoch_bump(int(num_ranks))(DISPATCH_PARITY, DISPATCH_EXPECTED).launch(
@@ -573,3 +593,58 @@ def dispatch_grouped_gemm_bf16_flydsl_kernel(
         stream=torch.cuda.current_stream(),
     )
     return output, symm.dispatch_token_buffer, handle
+
+
+def dispatch_only_bf16_flydsl_kernel(x: torch.Tensor, handle: DispatchHandle) -> torch.Tensor:
+    """Dispatch ``x`` by ``handle`` and return the dispatch token buffer it lands in, in receive order
+    (``handle.pool_row_to_recv_token`` maps pool rows to it), once every sender's rows have landed: the
+    comm blocks of ``dispatch_grouped_gemm_bf16_flydsl_kernel`` without its GEMM."""
+    symm = get_symm_buffer_for_mega_moe()
+    assert x.dtype == torch.bfloat16
+    hidden_size = x.size(1)
+    assert hidden_size == int(symm.hidden), f"x hidden {hidden_size} != SymmBuffer hidden {int(symm.hidden)}"
+    buffer_bytes = (symm.num_max_recv_tokens + 1) * hidden_size * 2
+    assert buffer_bytes <= 2**31 - 1, "dispatch token buffer exceeds 2 GiB"
+    num_experts_per_rank = int(symm.num_experts) // int(symm.num_ranks)
+    # no GEMM runs: any device tensor fills the weight and output arguments
+    placeholder = handle.num_tile_blocks
+    _compiled_dispatch_grouped_gemm(
+        x.contiguous().view(torch.int32),
+        handle.expert_send_dst_rank,
+        handle.expert_send_count,
+        handle.expert_send_offset,
+        handle.dispatched_token_idx,
+        symm.get_sym_buffer(),
+        placeholder,
+        placeholder,
+        handle.tile_to_expert,
+        handle.num_tile_blocks,
+        handle.num_tokens_per_expert_prefix,
+        handle.num_tokens_per_expert,
+        handle.pool_row_to_recv_token,
+        symm._dispatch_chunk_counter,
+        0,
+        0,
+        0,
+        handle.pool_row_to_recv_token.numel(),
+        DISPATCH_PARITY=symm._dispatch_parity,
+        DISPATCH_EXPECTED=symm._dispatch_expected,
+        out_features=int(hidden_size),
+        hidden_size=int(hidden_size),
+        num_max_pool_tokens=int(symm.num_max_pool_tokens),
+        BLOCK_M=256,
+        BLOCK_N=256,
+        num_comm=int(handle.expert_send_dst_rank.numel()),
+        GROUP_M=4,
+        layout_code=3,
+        trans_c=False,
+        G=num_experts_per_rank,
+        out_fp16=False,
+        num_ranks=int(symm.num_ranks),
+        rank=int(symm.rank),
+        num_experts=int(symm.num_experts),
+        num_max_tokens_per_rank=int(symm.num_max_tokens_per_rank),
+        num_topk=int(symm.num_topk),
+        stream=torch.cuda.current_stream(),
+    )
+    return symm.dispatch_token_buffer

@@ -4,10 +4,25 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Helpers shared by the gfx1250 Mega MoE multi-rank suites (bf16 and MXFP8)."""
+"""Helpers shared by the Mega MoE multi-rank suites (gfx1250 bf16 and MXFP8; the post-norm suite on gfx950 too)."""
 
 import torch
 import torch.distributed as dist
+from torch.testing._internal import common_distributed
+
+
+def case_timeout(seconds: int):
+    """Class decorator (above ``instantiate_parametrized_tests``): fail each of the class's cases after ``seconds``
+    instead of torch's 300 s default. A hung Mega kernel otherwise holds the suite for that wait plus the process
+    group's watchdog timeout before the next case runs."""
+
+    def apply(cls):
+        for name in dir(cls):
+            if name.startswith("test_"):
+                common_distributed.TIMEOUT_OVERRIDE[name] = seconds
+        return cls
+
+    return apply
 
 
 def gather_rows(t: torch.Tensor, group=None):
@@ -28,7 +43,12 @@ def poison_mega_heap(group=None) -> None:
     """Fill this rank's dispatch and combine token buffers with NaN bytes (0xFF: NaN as bf16, E4M3 and E8M0), once
     every rank is past its previous call and before any rank starts the next: a read the protocol does not order
     after the write it needs then sees NaN instead of the right bytes left by an identical earlier call."""
-    from primus_turbo.flydsl.mega.gfx1250.symm_buffer import _CURRENT_SYMM_BUFFER as symm
+    from primus_turbo.pytorch.core.utils import is_gfx1250
+
+    if is_gfx1250():
+        from primus_turbo.flydsl.mega.gfx1250.symm_buffer import _CURRENT_SYMM_BUFFER as symm
+    else:
+        from primus_turbo.flydsl.mega.bf16.symm_buffer import _CURRENT_SYMM_BUFFER as symm
 
     group = group or dist.group.WORLD
     torch.cuda.synchronize()
