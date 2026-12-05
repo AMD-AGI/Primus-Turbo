@@ -94,3 +94,28 @@ def test_grouped_gemm_fp8_empty_groups_and_padding(backend):
     for g, n in enumerate(lens):
         if n == 0:
             assert not jnp.any(grad_b[g])
+
+
+@pytest.mark.parametrize("bwd", ["all", "dgrad", "bf16"])
+@pytest.mark.parametrize("K", [768, 2048])
+def test_grouped_gemm_fp8_flydsl_row_quant(bwd, K):
+    """PRIMUS_FP8_ROW_QUANT=1 (HIP row-bounded quantize) and =0 (masked XLA quantize) give bit-identical
+    forward, dA and dW, with NaN in the padding rows of a."""
+    pytest.importorskip("flydsl")
+    from primus_turbo.jax.lax import grouped_gemm_flydsl_fp8 as mod
+
+    N = 2048
+    lens = [700, 0, 1300, 0, 512, 900, 0, 588]
+    valid, M = sum(lens), 9216  # ~2.3x the valid rows, as in the MoE buffers
+    group_lens = jnp.array(lens, dtype=jnp.int32)
+    key_a, key_b = jax.random.split(jax.random.PRNGKey(2))
+    a = jax.random.normal(key_a, (M, K), dtype=jnp.bfloat16)
+    a = jnp.where(jnp.arange(M)[:, None] < valid, a, jnp.nan)
+    b = (jax.random.normal(key_b, (len(lens), K, N)) / K**0.5).astype(jnp.bfloat16)
+
+    def run(row_quant):
+        fn = mod._make_gg8(bwd, row_quant)
+        return jax.jit(lambda a, b: _fwd_bwd(fn, a, b, group_lens))(a, b)
+
+    for x, x_ref in zip(run(True), run(False)):
+        assert jnp.array_equal(x, x_ref, equal_nan=True)
