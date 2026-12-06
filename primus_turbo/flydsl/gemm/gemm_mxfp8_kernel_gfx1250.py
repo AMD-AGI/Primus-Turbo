@@ -22,16 +22,18 @@
 * ``grouped_gemm_mxfp8_gfx1250``: routed experts fwd / dgrad, ``out[offs[g] + i] = a[offs_pad[g] + i] @ b[g]^T``;
 * ``grouped_gemm_mxfp8_variable_k_gfx1250``: routed experts wgrad, ``out[g] (+)= a[:, T_g] @ b[:, T_g]^T``.
 
-Operands, in the layout the MX quantizers write: E4M3 ``a`` row-major (K contiguous, 16-byte rows), ``b`` in 16x16
-blocks ``[N/16][K/16][16][16]``, one E8M0 scale byte per 32 K packed ``[ceil(rows/32)][K/128][32][4]``; K is a
-multiple of 128 (the quantizers pad it). A half last K step (kpair 2, K % 256 == 128) loads whole block rows of
-``b``, 2048 B past its last one (the TDM clamps the data, not the addressing). The quantizers allocate that slack;
-without it the entry points use kpair 1, which has no partial step.
+Operands, in the layout the MX quantizers write: E4M3 ``a`` and ``b`` in 16x16 blocks ``[rows/16][K/16][16][16]``
+(each 16x16 block's 256 bytes contiguous: a K step of 16 rows is one 2 KiB TDM row), one E8M0 scale byte per 32 K
+packed ``[ceil(rows/32)][K/128][32][4]``; K is a multiple of 128 (the quantizers pad it). ``a``'s storage holds
+whole 16-row blocks: rows past M in its last block feed only output rows past M, which are not stored. A half
+last K step (kpair 2, K % 256 == 128) loads whole block rows of ``a`` and ``b``, 2048 B past their last one (the
+TDM clamps the data, not the addressing). The quantizers allocate that slack; without it the entry points use
+kpair 1, which has no partial step.
 
 The mainloop is aiter's gfx1250 tile: 2x2 waves of up to 128x128, ``v_wmma_scale_f32_16x16x128_f8f6f4`` with one
 scale VGPR feeding two WMMAs, ``num_buffers`` LDS slots of ``kpair`` 128-wide K steps filled by per-wave TDM
 descriptors (wave 0: A, 1: B, 2: A scales, 3: B scales), a split signal / wait barrier per slot, cluster multicast
-of the shared tiles. Added here: row-major A in padded LDS rows, mx32 scales, M / N / K tails by TDM out-of-bounds
+of the shared tiles. Added here: A in 16x16 blocks like B, mx32 scales, M / N / K tails by TDM out-of-bounds
 zero fill (a half last K step loads half rows), an LDS-staged epilogue with 16-byte buffer stores, beta = 1 (the
 old C fetched during the last K step where it fits), persistent workgroups and the grouped modes. A grouped-M
 cluster along M whose m tiles straddle two experts (or the end) loads B per workgroup instead of multicasting it;
@@ -69,7 +71,6 @@ from primus_turbo.pytorch.core.utils import get_num_cus, is_gfx1250
 
 WAVE = 32
 WMMA_K = 128  # K per WMMA = per scale word (4 E8M0 bytes)
-LDS_PAD = 16  # bytes after every A LDS row: conflict-free ds_load_b128 fragment reads
 C_PAD_B = 16  # bytes after every row of the epilogue's C staging
 LDS_BYTES = 320 * 1024
 CLUSTER_SYNC_REVS = 8  # a cluster barrier every this many pipeline revolutions keeps multicast partners close
@@ -145,14 +146,13 @@ def _launch_gemm_mxfp8(
     STG = 4 if out_f32 or (beta1 and not c_early) else 2  # bytes per staged output element
     OB = 4 if out_f32 else 2  # bytes per output element
     C_ROW_B = tile_n * STG + C_PAD_B
-    # LDS plan: NB slots of A (rows padded), B (16x16 blocks) and the two scale tiles; the epilogue stages C over
+    # LDS plan: NB slots of A and B (16x16 blocks) and the two scale tiles; the epilogue stages C over
     # them. Slot j of A and B is one [B_j | A_j] block where a free slot must hold a whole bf16 C tile (rows padded
     # as staged), else aiter's order: all B slots (64 KiB aligned base), then all A slots.
-    LDS_ROW = SUPER_K + LDS_PAD
-    STAGE = (tile_m * LDS_ROW, tile_n * SUPER_K, tile_m // 32 * SUPER_K, tile_n // 32 * SUPER_K)
-    PITCH = STAGE[0] + STAGE[1]
+    STAGE = (tile_m * SUPER_K, tile_n * SUPER_K, tile_m // 32 * SUPER_K, tile_n // 32 * SUPER_K)
     slot_major = c_early or persist
-    assert not slot_major or tile_m * C_ROW_B <= PITCH
+    # (slot-major: a slot of A + B also holds a whole staged bf16 C tile)
+    PITCH = max(STAGE[0] + STAGE[1], tile_m * C_ROW_B if slot_major else 0)
     BASE = (STAGE[1] if slot_major else NB * STAGE[1], 0, NB * PITCH, NB * (PITCH + STAGE[2]))
     STAGE = (PITCH, PITCH, STAGE[2], STAGE[3]) if slot_major else STAGE
     ARENA = max(BASE[3] + NB * STAGE[3], tile_m * C_ROW_B)
@@ -174,10 +174,9 @@ def _launch_gemm_mxfp8(
     N_SA, N_SB = WM // 32, WN // 32  # scale VGPRs: one per 32 rows (ROW0 / ROW1 feed two WMMAs)
     BLOCK = 4 * WAVE
     DS_PER_FRAG = 4  # ds_load_b128 per 16-dword fragment
-    # fragment geometry (16-row step, 16-byte K-chunk step): A's row-major rows, and aiter's 16x16 blocks of B (per
-    # 16 rows [K/16][16 rows][16 B]: one TDM row of SUPER_K * 16 bytes per 16 rows)
-    GEO_A = (16 * LDS_ROW, 32)
-    GEO_B = (SUPER_K * 16, 512)
+    # fragment geometry (16-row step, 16-byte K-chunk step) of aiter's 16x16 blocks, A's and B's (per 16 rows
+    # [K/16][16 rows][16 B]: one TDM row of SUPER_K * 16 bytes per 16 rows)
+    GEO = (SUPER_K * 16, 512)
     kname = (
         f"gemm_mxfp8_gfx1250_{('dense', f'grouped{G}', f'vark{G}')[mode]}_t{tile_m}x{tile_n}_nb{NB}_kp{KPAIR}"
         f"_c{cluster_m}x{cluster_n}"
@@ -352,17 +351,14 @@ def _launch_gemm_mxfp8(
                 (i32_ldsa, arg_sa, a_mask),
                 (i32_ldsb, arg_sb, b_mask),
             )[w]
-            pad = LDS_PAD if w < 2 else 0
+            pad = 0
             eoff = fx.Int64(0)
             if const_expr(mode == GROUPED_M and w % 2 == 1):  # b [G, N, K], its scales [G, N / 32, ...]
                 eoff = fx.Int64(expert) * fx.Int64(i32_n // (32 if w == 3 else 1)) * fx.Int64(ld)
-            if const_expr(w == 1):  # [N/16][K * 16]: one TDM row per 16 rows of B
-                rows, row0, rows_valid = tile_n // 16, blk // 16, (rows_valid + 15) // 16
+            if const_expr(w < 2):  # [R/16][K * 16]: one TDM row per 16 rows
+                rows, row0, rows_valid = rows // 16, blk // 16, (rows_valid + 15) // 16
                 inner = step = SUPER_K * 16
-                total, kb, ld, pad = klen * 16, k0 * 16, i32_ldb * 16, 0
-            elif const_expr(w == 0):
-                inner = step = SUPER_K
-                total, row0, kb = klen, blk, k0
+                total, kb, ld = klen * 16, k0 * 16, ld * 16
             else:  # [R/32][K/128][32][4] (variable-K token offsets are multiples of 128)
                 rows, inner = rows // 32, SUPER_K
                 step, total, row0 = SUPER_K, (klen + 127) // 128 * 128, blk // 32
@@ -370,10 +366,11 @@ def _launch_gemm_mxfp8(
             ext1 = (rows_valid > zero).select(rows_valid, zero)
             addr = fx.Int64(fx.ptrtoint(ptr)) + eoff + fx.Int64(row0) * fx.Int64(ld) + fx.Int64(kb)
             g1 = _tdm_group1(mask, inner, rows, total, ext1, ld, pad)
-            # a half K step (HALF_TAIL): half the row, the rest of the LDS row skipped as padding, so nothing past
-            # the data is addressed (the inner extent of a TDM load clamps the data, not the addressing). The pad
-            # field holds at most 512 B, the interval 1 KiB: not B's 2 KiB halves, which load the whole step
-            g1h = _tdm_group1(mask, inner // 2, rows, total, ext1, ld, pad + inner // 2) if w != 1 else g1
+            # a half K step (HALF_TAIL) of the scales: half the row, the rest of the LDS row skipped as padding, so
+            # nothing past the data is addressed (the inner extent of a TDM load clamps the data, not the
+            # addressing). The pad field holds at most 512 B, the interval 1 KiB: not A's and B's 2 KiB halves,
+            # which load the whole step
+            g1h = _tdm_group1(mask, inner // 2, rows, total, ext1, ld, pad + inner // 2) if w > 1 else g1
             words = [*_addr_words(addr), lds0 + BASE[w], fx.Int32(STAGE[w]), fx.Int32(step), total]
             return words + [g1[0], g1[2] & fx.Int32(-65536), g1[3], g1[4], g1[5], g1h[0], g1h[3]]
 
@@ -429,11 +426,11 @@ def _launch_gemm_mxfp8(
         lds_load_b128, _ = _make_lds_copy_ops(128)
 
         # ---- fragment / scale read addresses per unrolled stage (displacements stay DS immediates) ----
-        a_byte = (wmb + lane16) * LDS_ROW + kgrp * 16
-        b_byte = (wnb // 16) * GEO_B[0] + kgrp * 256 + lane16 * 16
+        a_byte = (wmb // 16) * GEO[0] + kgrp * 256 + lane16 * 16
+        b_byte = (wnb // 16) * GEO[0] + kgrp * 256 + lane16 * 16
         sa_byte, sb_byte = (wmb // 32) * SUPER_K + lane * 4, (wnb // 32) * SUPER_K + lane * 4
         # per operand (A, B, SA, SB): the lane's offset in a slot and the offset of a slot's second K step
-        READS = ((a_byte, WMMA_K), (b_byte, WMMA_K * 16), (sa_byte, WMMA_K), (sb_byte, WMMA_K))
+        READS = ((a_byte, WMMA_K * 16), (b_byte, WMMA_K * 16), (sa_byte, WMMA_K), (sb_byte, WMMA_K))
 
         def _planar(off, lane_byte):
             # a pointer offset, not an integer add: LLVM keeps one base VGPR per stage and the fragment
@@ -457,8 +454,8 @@ def _launch_gemm_mxfp8(
             lo8 = list(range(8))
             return v[0].shuffle(v[1], lo8).shuffle(v[2].shuffle(v[3], lo8), list(range(16)))
 
-        def _load_frag(addr, idx, geo=GEO_A):
-            return _join([Vec(lds_load_b128(addr, idx * geo[0] + geo[1] * j)) for j in range_constexpr(4)])
+        def _load_frag(addr, idx):
+            return _join([Vec(lds_load_b128(addr, idx * GEO[0] + GEO[1] * j)) for j in range_constexpr(4)])
 
         def _rmem(n, v):
             t = fx.make_rmem_tensor(n, fx.Int32)
@@ -554,7 +551,7 @@ def _launch_gemm_mxfp8(
                     for i in range_constexpr(half_m)
                 ]
                 b_th = [
-                    (lambda i=i: seed_b[i].store(_load_frag(addr_b[stage], i, GEO_B)))
+                    (lambda i=i: seed_b[i].store(_load_frag(addr_b[stage], i)))
                     for i in range_constexpr(half_n)
                 ]
                 return (head + a_th, b_th) if parity == 0 else (head + b_th, a_th)
@@ -598,11 +595,11 @@ def _launch_gemm_mxfp8(
 
                 def _mk(kind, key):
                     n = half_m if kind == "a" else half_n
-                    addr, geo = (addr_a[stage], GEO_A) if kind == "a" else (addr_b[stage], GEO_B)
+                    addr = addr_a[stage] if kind == "a" else addr_b[stage]
                     nxt[key] = [None] * n
 
                     def _go(i):
-                        nxt[key][i] = _rmem(16, _load_frag(addr, n + i, geo))
+                        nxt[key][i] = _rmem(16, _load_frag(addr, n + i))
 
                     return {i: [lambda i=i: _go(i)] for i in range_constexpr(n)}
 
@@ -990,13 +987,18 @@ def _slack(t: torch.Tensor) -> int:
     return t.untyped_storage().nbytes() - end * t.element_size()
 
 
-def _tail_safe(cfg: MXGemmConfig, K: int, b) -> tuple:
-    """(config, the bytes of storage it relies on after ``b``) for a K that may end in a half step (kpair 2,
-    K % 256 == 128): the step loads half rows of a and of the scales, but whole block rows of b, 2048 B past its
-    last one. Without that slack: the kpair-1 config (never persistent) and None."""
+def _a_slack(a) -> int:
+    """Bytes of ``a``'s storage after its last 16-row block (its rows past M there included)."""
+    return _slack(a) - (-a.shape[0] % 16) * a.shape[1]
+
+
+def _tail_safe(cfg: MXGemmConfig, K: int, a, b) -> tuple:
+    """(config, the bytes of storage it relies on after ``a``'s last block and after ``b``) for a K that may end in a
+    half step (kpair 2, K % 256 == 128): the step loads half rows of the scales, but whole block rows of a and b,
+    2048 B past their last one. Without that slack: the kpair-1 config (never persistent) and None."""
     if cfg.kpair == 1 or K % (2 * WMMA_K) == 0:
         return cfg, 0
-    if _slack(b) >= 16 * WMMA_K:
+    if min(_a_slack(a), _slack(b)) >= 16 * WMMA_K:
         return cfg, 16 * WMMA_K
     return cfg._replace(kpair=1, num_buffers=min(4, 2 * cfg.num_buffers), persist=False), None
 
@@ -1027,9 +1029,14 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
         res = torch.empty(shape, dtype=out_dtype, device=a.device) if out is None else out
         o, pa, pb = res.data_ptr(), a.data_ptr(), b.data_ptr()
         # launched if out, a and b are 16-byte aligned, a (so every tensor: the key has their devices) is on the
-        # current device and b has the storage slack the plan's config relies on (else the full path); an unused
-        # offset table: any valid pointer
-        if not (o | pa | pb) & 15 and dev == cur and not (slack and _slack(b) < slack):
+        # current device, a's storage holds its last 16-row block, and a and b have the storage slack the plan's
+        # config relies on (else the full path); an unused offset table: any valid pointer
+        if (
+            not (o | pa | pb) & 15
+            and dev == cur
+            and _a_slack(a) >= slack
+            and not (slack and _slack(b) < slack)
+        ):
             p0, p1 = o if g0 is None else g0.data_ptr(), o if g1 is None else g1.data_ptr()
             stream = torch._C._cuda_getCurrentRawStream(cur)  # (the raw handle: no Stream object per launch)
             fn(o, pa, pb, sa.data_ptr(), sb.data_ptr(), p0, p1, *ints, stream, *const)
@@ -1063,9 +1070,11 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
     if K == 0:
         return out if accumulate else out.zero_()
     fp8 = torch.float8_e4m3fn
-    if a.dtype != fp8 or b.dtype != fp8 or a.stride(1) != 1 or a.stride(0) % 16 or not b.is_contiguous():
+    if a.dtype != fp8 or b.dtype != fp8 or not a.is_contiguous() or not b.is_contiguous():
+        raise ValueError(f"{who}: a / b must be float8_e4m3fn and dense (16x16 blocks)")
+    if _a_slack(a) < 0:
         raise ValueError(
-            f"{who}: a / b must be float8_e4m3fn, a's rows K-contiguous at a 16-byte stride, b dense"
+            f"{who}: a's storage must hold its last 16-row block ({-a.shape[0] % 16} rows past its {a.shape[0]})"
         )
     if K % WMMA_K or N % (32 if grouped else 16):
         raise ValueError(
@@ -1100,10 +1109,10 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
         else pick_grouped_config(mode, N, K, bf16, M)
     )
     # variable-K: any expert may have an odd count of 128 tokens
-    cfg, slack = _tail_safe(cfg, WMMA_K if mode == VARIABLE_K else K, b)
+    cfg, slack = _tail_safe(cfg, WMMA_K if mode == VARIABLE_K else K, a, b)
     k_tail = mode == VARIABLE_K or K % (WMMA_K * cfg.kpair) != 0
     const = constexprs(mode, cfg, M, N, G, k_tail, not bf16, accumulate)
-    ints = (M, N, K, a.stride(0), K, ldc, K, K)  # (b's rows and the scales' 32-row groups are K bytes apart)
+    ints = (M, N, K, K, K, ldc, K, K)  # (a's and b's rows and the scales' 32-row groups are K bytes apart)
     ptrs = [t.data_ptr() for t in (out, a, b, sa, sb, out if g0 is None else g0, out if g1 is None else g1)]
     fn = _COMPILED.get(const)
     if fn is not None:
@@ -1132,10 +1141,11 @@ def gemm_mxfp8_gfx1250(
     config: MXGemmConfig | None = None,
     accumulate: bool = False,
 ) -> torch.Tensor:
-    """``out[M, N] (+)= (a * a_scale) @ (b * b_scale)^T`` with E4M3 ``a [M, K]`` (K contiguous, a row stride that
-    is a multiple of 16 bytes), ``b [N, K]`` dense in the 16x16 order ``[N/16][K/16][16][16]`` and E8M0 scales
-    (uint8 or float8_e8m0fnu) packed ``[ceil(rows/32), K/128, 32, 4]``; K a multiple of 128, N of 16. ``out`` bf16
-    or fp32; ``accumulate``: ``out = round(out + fp32 result)``. ``config`` overrides the static per-shape pick."""
+    """``out[M, N] (+)= (a * a_scale) @ (b * b_scale)^T`` with E4M3 ``a [M, K]`` and ``b [N, K]`` dense in the
+    16x16 order ``[rows/16][K/16][16][16]`` (``a``'s storage holding its last, possibly partial, 16-row block) and
+    E8M0 scales (uint8 or float8_e8m0fnu) packed ``[ceil(rows/32), K/128, 32, 4]``; K a multiple of 128, N of 16.
+    ``out`` bf16 or fp32; ``accumulate``: ``out = round(out + fp32 result)``. ``config`` overrides the static
+    per-shape pick."""
     return _gemm(DENSE, a, a_scale, b, b_scale, out_dtype, out, accumulate, config)
 
 
@@ -1152,8 +1162,9 @@ def grouped_gemm_mxfp8_gfx1250(
     config: MXGemmConfig | None = None,
 ) -> torch.Tensor:
     """Routed experts fwd / dgrad: ``out[offs[g] + i] = a[offs_pad[g] + i] @ b[g]^T`` for ``i < offs[g + 1] -
-    offs[g]``. ``a [M_pad, K]`` holds each expert's rows from ``group_offs_padded[g]`` (int64 [G + 1], multiples of
-    32: Turbo's rowwise-padded MX layout), ``b [G, N, K]`` (16x16 blocks per expert, N a multiple of 32), scales
+    offs[g]``. ``a [M_pad, K]`` (16x16 blocks) holds each expert's rows from ``group_offs_padded[g]`` (int64
+    [G + 1], multiples of 32: Turbo's rowwise-padded MX layout), ``b [G, N, K]`` (16x16 blocks per expert, N a
+    multiple of 32), scales
     packed ``[ceil(M_pad/32), ..]`` / ``[G, N/32, ..]``, ``group_offs`` (int64 [G + 1]) the tight offsets of the
     ``m_out`` output rows. Device tables only: no host sync."""
     tabs = (group_offs, group_offs_padded)
@@ -1173,7 +1184,7 @@ def grouped_gemm_mxfp8_variable_k_gfx1250(
 ) -> torch.Tensor:
     """Routed experts wgrad: ``out[g] (+)= a[:, T_g] @ b[:, T_g]^T`` over expert g's tokens
     ``T_g = [group_offs[g], group_offs[g + 1])`` (int64 [G + 1], multiples of 128: the column copies' layout).
-    ``a [M, T]`` (dY^T), ``b [N, T]`` (X^T, in 16x16 blocks), scales packed ``[ceil(M/32), T/128, 32, 4]`` /
+    ``a [M, T]`` (dY^T) and ``b [N, T]`` (X^T) in 16x16 blocks, scales packed ``[ceil(M/32), T/128, 32, 4]`` /
     ``[ceil(N/32), ..]``; ``out [G, M, N]`` bf16 or fp32, ``accumulate``: ``out[g] = round(out[g] + result)`` (the
     fused main_grad update; an empty expert leaves its slice unchanged, or zero without ``accumulate``)."""
     return _gemm(VARIABLE_K, a, a_scale, b, b_scale, out_dtype, out, accumulate, config, (group_offs, None))

@@ -46,8 +46,9 @@ def _gfx1250_mxfp8(
 
     On gfx1250 the shuffle flags of a recipe (``row``: the row copy's, ``col``: the column copy's) name the operand
     layout of its MX GEMM, not HIP's CDNA4 ones. ``shuffle_scale``, which every operand has: packed scales
-    ``[.., ceil(R/32), C/128, 32, 4]``; ``shuffle_out``, the B operands: codes in 16x16 blocks
-    ``[R/16][C/16][16][16]`` (same shape); C is padded to a multiple of 128. Only the FlyDSL quantizer writes it,
+    ``[.., ceil(R/32), C/128, 32, 4]``; ``shuffle_out``, which every operand has too: codes in 16x16 blocks
+    ``[R/16][C/16][16][16]`` (same shape; a 2-D row copy's storage holds its last 16-row block); C is padded to a
+    multiple of 128. Only the FlyDSL quantizer writes it,
     from bf16 to E4M3 without SR / RHT and with block shapes it supports (``blocks_ok``): anything else raises."""
     if not is_gfx1250() or not (row.shuffle_scale or row.shuffle_out or col.shuffle_scale or col.shuffle_out):
         return None
@@ -60,7 +61,7 @@ def _gfx1250_mxfp8(
         and not (row.use_sr or row.use_rht or col.use_sr or col.use_rht)
     ):
         raise NotImplementedError(
-            f"gfx1250 MXFP8: the MX GEMM layout (shuffle_scale on every copy, shuffle_out for B operands) is "
+            f"gfx1250 MXFP8: the MX GEMM layout (shuffle_scale and shuffle_out on every copy) is "
             f"written from bf16 to E4M3 without SR / RHT, got {x.dtype} -> {out_dtype}, {row}, {col}"
         )
     from primus_turbo.flydsl.quantization import mxfp8_quant_gfx1250 as Q
@@ -75,8 +76,11 @@ def _gfx1250_unshuffle_mxfp8(x: torch.Tensor, scale_inv: torch.Tensor, recipe: O
         return x, scale_inv
     *lead, R, C = x.shape
     if recipe.shuffle_out:
-        u = x.contiguous().view(torch.uint8).view(*lead, R // 16, C // 16, 16, 16).transpose(-3, -2)
-        x = u.reshape(*lead, R, C).view(x.dtype)
+        Rb = -(-R // 16) * 16  # (a 2-D row copy's storage holds its last 16-row block)
+        if Rb != R:
+            x = torch.as_strided(x, (Rb, C), (C, 1), x.storage_offset())
+        u = x.contiguous().view(torch.uint8).view(*lead, Rb // 16, C // 16, 16, 16).transpose(-3, -2)
+        x = u.reshape(*lead, Rb, C)[..., :R, :].view(x.dtype)
     g, t = scale_inv.shape[-4:-2]
     u = scale_inv.contiguous().view(torch.uint8).transpose(-3, -2).reshape(*lead, g * 32, t * 4)
     return x, u[..., :R, :].contiguous().view(scale_inv.dtype)

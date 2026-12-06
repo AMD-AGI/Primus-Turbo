@@ -17,9 +17,11 @@ amax / 2^e <= 448 (nothing saturates). ``tests/pytorch/ref/mxfp8_ref.py`` is the
 The outputs are operands of the gfx1250 MX GEMM: a row copy ``[rows, cols]`` of x and / or a column copy (of x
 transposed), the copy's last dim padded to a multiple of 128 (zero codes, byte-0 scales). Scales are packed,
 ``[ceil(rows/32), cols/128, 32, 4]`` uint8 viewed as ``float8_e8m0fnu``: one int32 is a row's 4 scales of a
-128-wide step, pad bytes 0. Codes are row-major (A operands) or, with the ``layout`` bit ``SHUF_ROW`` / ``SHUF_COL``
-of the row / column copy, in 16x16 blocks ``[rows/16][cols/16][16][16]``, same shape, rows % 16 == 0 (B operands).
-Only ``quant_mxfp8_rows`` writes raw scales ``[rows, cols/32]``: MegaMoE's wire format. Batched inputs put the
+128-wide step, pad bytes 0. Codes are row-major or, with the ``layout`` bit ``SHUF_ROW`` / ``SHUF_COL`` of the row /
+column copy, in 16x16 blocks ``[rows/16][cols/16][16][16]``, same shape (the GEMM's A and B operands). A dense row
+copy in blocks whose rows are not a multiple of 16 is allocated to whole blocks and returned as its first rows
+(the rows past them are not written: they feed only GEMM output rows past the real ones). Only
+``quant_mxfp8_rows`` writes raw scales ``[rows, cols/32]``: MegaMoE's wire format (row-major). Batched inputs put the
 batch dim first. One kernel family, one 128 x 128 bf16 tile per workgroup (8 waves):
 
 * the tile comes in by one TDM load into LDS rows padded by 16 bytes; rows and columns past the
@@ -486,7 +488,9 @@ def _launch(
                 nrows = ((nreal + I32(31)) >> I32(5)) << I32(5) if EXP else nreal
                 rowbase = I64(rb32) if EXP else I64(bat) * I64(i32_m) + I64(in0)
                 if const_expr(OUT & O_ROWS):
-                    qr = _rsrc(_addr(arg_qr) + rowbase * I64(OW), nrows * I32(OW))
+                    # (16x16 codes: a row of a partial last block lies past nrows * OW)
+                    nalloc = ((nrows + I32(15)) >> I32(4)) << I32(4) if const_expr(SR) else nrows
+                    qr = _rsrc(_addr(arg_qr) + rowbase * I64(OW), nalloc * I32(OW))
                     h = lane % I32(2)
                     for p in range_constexpr(BM // 32):
                         if const_expr(SR):
@@ -775,7 +779,12 @@ def _dense(x, out_dtype, blk_2d, out, lay):
     x = _check(x, out_dtype, (2, 3))
     *b, M, K = x.shape
     Mc = _ceil128(M)
-    qr, sr = _bufs(b, M, _ceil128(K), lay & SHUF_ROW, x, not lay & _PACK) if out & O_ROWS else (None, None)
+    Mb = (
+        -(-M // 16) * 16 if lay & SHUF_ROW and not b else M
+    )  # (a 2-D row copy in blocks: whole 16-row blocks)
+    qr, sr = _bufs(b, Mb, _ceil128(K), lay & SHUF_ROW, x, not lay & _PACK) if out & O_ROWS else (None, None)
+    if qr is not None and Mb != M:
+        qr = qr[:M]
     qc, sc = _bufs(b, K, Mc, lay & SHUF_COL, x) if out & O_COLS else (None, None)
     _run(P_DENSE, out, lay, x, (qr, sr, qc, sc, None, None), M, Mc, K, int(blk_2d))
     return qr, sr, qc, sc
@@ -802,11 +811,9 @@ def _grouped(prod, x, group_lens, group_offs, k, M, layout, rows=True, cols=True
             f"{group_offs.dtype} {tuple(group_offs.shape)}, G = {G}, K = {k}"
         )
     out, lay = _copies(rows, cols, layout)
-    if lay & SHUF_ROW:
-        raise ValueError("mxfp8_quant_gfx1250: an expert row copy is a GEMM A operand: no SHUF_ROW")
     OW = (2 if prod == P_DGLU else 1) * _ceil128(k)  # dGLU (k % 128 == 0): dgate | dup
     Mr, Mp = -(-(M + 32 * G) // 32) * 32, -(-(M + BM * G) // BM) * BM  # bounds of the padded rows / tokens
-    qr, sr = _bufs((), Mr, OW, False, x) if rows else (None, None)
+    qr, sr = _bufs((), Mr, OW, lay & SHUF_ROW, x) if rows else (None, None)
     qc, sc = _bufs((), OW if prod == P_DGLU else k, Mp, lay & SHUF_COL, x) if cols else (None, None)
     lc, lr = _carve((((2, G + 1), torch.int64), ((2, G + 1), torch.int64)), x.device)
     _run(prod, out, lay, x, (qr, sr, qc, sc, lc, lr), M, Mp, k, go=group_offs.contiguous(), **kw)
@@ -821,8 +828,7 @@ def grouped_quant_mxfp8(
     padded to 128 tokens (pad rows / blocks: zero codes, scale 127). Returns (q_row [Mr, K'], s_row, q_col [K, Mp],
     s_col, lens_row [G], offs_row [G + 1], lens_col [G], offs_col [G + 1]) with K' = ceil128(K), Mr = ceil32(M +
     32 G), Mp = ceil128(M + 128 G): bounds (no host sync); rows past offs_row[G] / columns past offs_col[G] are
-    not written, nor are tokens past group_offs[G]. ``rows`` / ``cols`` False leave that copy out (None); a row
-    copy's codes are row-major (no ``SHUF_ROW``)."""
+    not written, nor are tokens past group_offs[G]. ``rows`` / ``cols`` False leave that copy out (None)."""
     x = _check(x, out_dtype, (2,))
     return _grouped(P_GROUPED, x, group_lens, group_offs, x.shape[1], x.shape[0], layout, rows, cols)
 
