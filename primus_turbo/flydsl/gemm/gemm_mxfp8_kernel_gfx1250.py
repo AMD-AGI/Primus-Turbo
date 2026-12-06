@@ -128,6 +128,10 @@ def _launch_gemm_mxfp8(
     c_early: Constexpr[bool],
     persist: Constexpr[bool],
     n_cus: Constexpr[int],
+    # beta = 1 through the fp32 staging (fp32 out, or bf16 without c_early): the old C of this many store
+    # iterations is loaded before their adds and stores. The loads and stores share one buffer, so the compiler
+    # keeps them in program order; one at a time, every iteration waits a memory round trip.
+    acc_batch: Constexpr[int] = 32,
 ):
     """``arg_g0`` / ``arg_g1``: grouped-M: the tight and the 32-padded row offsets of the experts (int64, G + 1);
     variable-K: the 128-padded token offsets (``arg_g0``). Unused in dense mode. ``c_early`` (beta = 1 into bf16,
@@ -778,7 +782,15 @@ def _launch_gemm_mxfp8(
             lane_b = (c16 * EPC < n_ext).select(r0 * ldc_b + c16 * 16, m_ext * ldc_b)
             step_b = RPI * ldc_b
             NPRE = c_pre // RPI  # store iterations of the early rows (read from their own LDS)
-            for i in range_constexpr(tile_m // RPI):
+            N_IT = tile_m // RPI
+            AB = acc_batch if const_expr(beta1 and STG == 4) else 1
+            olds = {}
+            for i in range_constexpr(N_IT):
+                if const_expr(AB > 1 and i % AB == 0):
+                    for j in range_constexpr(i, min(i + AB, N_IT)):
+                        olds[j] = Vec(
+                            buffer_load(c_res, (lane_b + step_b * j) // 4, vec_width=4, dtype=fx.Int32)
+                        )
                 ig = i if i < NPRE else i - NPRE
                 if const_expr(ig % GRP == 0):
                     base = (PRE_BASE, zero) if const_expr(i < NPRE) else (0, stg_off)
@@ -794,7 +806,11 @@ def _launch_gemm_mxfp8(
                     acc_v = acc_v[0].shuffle(acc_v[1], list(range(8))) if const_expr(OB == 2) else acc_v[0]
                     acc_v = acc_v.bitcast(fx.Float32)
                     if const_expr(beta1):
-                        old = Vec(buffer_load(c_res, off // 4, vec_width=4, dtype=fx.Int32))
+                        old = (
+                            olds[i]
+                            if const_expr(AB > 1)
+                            else Vec(buffer_load(c_res, off // 4, vec_width=4, dtype=fx.Int32))
+                        )
                         acc_v = acc_v + (
                             old.bitcast(fx.BFloat16).to(fx.Float32)
                             if const_expr(OB == 2)
