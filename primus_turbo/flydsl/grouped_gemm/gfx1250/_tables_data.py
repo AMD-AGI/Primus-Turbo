@@ -218,6 +218,20 @@ _KIMI_VK_ACCUM_FC1 = dict(_KIMI_VK_ACCUM, mc_m=4, mc_n=2, persist=256, vk_ovl=7,
 _KIMI_VK_ACCUM_FC2 = dict(_KIMI_VK_ACCUM, mc_m=2, mc_n=4, persist=256, vk_ovl=7, xcd_band=128)
 # The persistent walk's members of a `vk_accum` set: dropped where the walk cannot run (`_keyed_kwargs`).
 _VK_ACCUM_WALK = frozenset({"persist", "vk_ovl", "vk_seam", "vk_stagger"})
+# DeepSeek-V3 dgrad fc1 / fc2: on top of their `_STACK_KEYS` set, the knobs outside the group that the MiniMax-M3
+# dgrad sets run (k-tile deal, persistent tile seam, C staging in the k-tile 1 job regions, issue_first and the TDM
+# assignment), and the half-height wave grid. These rows share the group's keys but hold none of its members, so
+# the group still resolves its own. On this set the half-height grid writes correct output only with `nt_c1`.
+_DSV3_NN = {
+    "issue_first": 1,
+    "lds_cosched": 3,
+    "nt_c1": 3,
+    "nt_deal": 1,
+    "nt_half": 1,
+    "nt_seam": 13,
+    "tdm_assign": 1,
+    "tdm_nn": 1,
+}
 
 _KWARGS_KEYS = {
     "nt": {
@@ -374,6 +388,13 @@ _KWARGS_KEYS = {
         (3584, 3072, 1170): _KIMI_NT_FC2,
     },
     "nn": {
+        # DeepSeek-V3 dgrad fc1 (output 7168, reduction 4096) and fc2 (2048, 7168) at the group's three tiers.
+        (7168, 4096, 1024): _DSV3_NN,
+        (7168, 4096, 2048): _DSV3_NN,
+        (7168, 4096, 4096): _DSV3_NN,
+        (2048, 7168, 1024): _DSV3_NN,
+        (2048, 7168, 2048): _DSV3_NN,
+        (2048, 7168, 4096): _DSV3_NN,
         # Muse Spark: the MiniMax-M3 dgrad fc1 set. dgrad fc1 and fc2 at 1024 / 2048 rows per expert (at 512 it
         # is within +-1% on fc1 and loses on a skewed fc2).
         (4096, 8192, 1024): _MUSE_NN,

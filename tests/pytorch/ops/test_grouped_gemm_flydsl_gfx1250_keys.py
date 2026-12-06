@@ -143,6 +143,19 @@ def test_only_the_tuned_tiers_are_rows(kind, name, a, b, tile):
         )
 
 
+@pytest.mark.parametrize("name", sorted(NN_SHAPES))
+def test_dgrad_keys_add_the_seam_and_the_half_height_grid_outside_the_group(name):
+    """At each tier the dgrad keys also have a `_KWARGS_KEYS` row: the knobs outside the group that the MiniMax-M3
+    dgrad sets run (nt_deal, nt_seam, nt_c1, issue_first, tdm_assign) and the half-height wave grid, which on this set
+    writes correct output only with nt_c1. A call that passes no tuning argument gets the row on top of the group."""
+    a, b = NN_SHAPES[name]
+    for avg_m in gg._DSV3_TUNED_AVG_M:
+        row = gg._KWARGS_KEYS["nn"][(a, b, avg_m)]
+        assert not set(row) & set(gg._STACK_NT), (name, avg_m)
+        assert row.get("nt_half") == 1 and row.get("nt_c1", 0) > 0, (name, avg_m)
+        assert gg._keyed_kwargs("nn", (a, b, avg_m), 32, 0, {}) == row, (name, avg_m)
+
+
 def test_variable_k_ring_depth_is_the_group_s_own():
     """The fourth ring slot exists only for the group, and only the group may see it.
 

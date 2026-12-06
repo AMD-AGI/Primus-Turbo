@@ -136,10 +136,14 @@ def test_only_outputs_and_index_tables_pass_through():
     assert {kind: set(names) for kind, names in gg._KWARGS_PASSTHROUGH.items()} == PASSTHROUGH
 
 
-def test_kwargs_keys_and_stack_keys_never_compete():
-    """A shape is tuned one way or the other; both lookups on one key would make the result order-dependent."""
+def test_kwargs_rows_on_stack_keys_hold_no_group_member():
+    """A key of the `_STACK_KEYS` group may also have a `_KWARGS_KEYS` row, but only with knobs outside the group: the
+    group then resolves its own members as it does without the row, so the result cannot depend on which lookup
+    runs first."""
+    members = {"nt": gg._STACK_NT, "nn": gg._STACK_NT, "vk": gg._STACK_VK}
     for kind, rows in gg._KWARGS_KEYS.items():
-        assert not set(rows) & set(gg._STACK_KEYS.get(kind, {})), kind
+        for row in set(rows) & set(gg._STACK_KEYS.get(kind, {})):
+            assert not set(rows[row]) & set(members[kind]), (kind, row)
 
 
 @pytest.mark.parametrize("kind, name, n, k", SHAPES, ids=_IDS)
