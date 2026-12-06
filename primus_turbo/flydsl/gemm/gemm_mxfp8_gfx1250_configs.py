@@ -103,17 +103,21 @@ def pick_config(M: int, N: int, K: int, beta1: bool = False) -> MXGemmConfig:
 _GROUPED_M_C22 = frozenset({(8192, 4096), (4096, 4096)})
 
 
-def pick_grouped_config(mode: int, N: int, K: int, bf16_out: bool = True) -> MXGemmConfig:
+def pick_grouped_config(mode: int, N: int, K: int, bf16_out: bool = True, M: int = 0) -> MXGemmConfig:
     """Routed experts. ``GROUPED_M`` (fwd / dgrad, ``N`` x ``K`` per expert): from K = 2048 the deep kpair-1
     pipeline in clusters of 2 m x 4 n tiles (B multicast inside an expert), else persistent kpair 2.
     ``VARIABLE_K`` (wgrad into ``[G, M, N]``): persistent, in 2x2 clusters except a narrow N into bf16
-    (N <= 2048: 1x1)."""
+    (N <= 2048: 1x1). ``M``: the wgrad out's rows (variable-K; 0 = unknown)."""
     if mode == GROUPED_M:
         if (N, K) in _GROUPED_M_C22:
             return C(256, 256, 4, 1, 2, 2)
         return C(256, 256, 4, 1, 2, 4) if K >= 2048 else C(256, 256, 2, 2, 1, 4, persist=True)
     if mode != VARIABLE_K:
         raise ValueError(f"pick_grouped_config: mode {mode} is not GROUPED_M or VARIABLE_K")
+    if (M, N) == (8192, 4096) and not bf16_out:
+        # Muse Spark's fc1 wgrad accumulating into its fp32 main_grad ([G, 8192, 4096]): the kpair-1 pipeline without a
+        # cluster is 4-14 % faster than the 2 x 2 pick (fc2's [G, 4096, 4096] keeps it: 0 to -6 %).
+        return C(256, 256, 4, 1, 1, 1)
     if N == 4096 and bf16_out:
         # Muse Spark's expert wgrads ([G, 8192, 4096] and [G, 4096, 4096]): the non-persistent kpair-1
         # pipeline in 2 x 4 clusters is 1-3 % faster than the persistent 2 x 2 under every routing measured.

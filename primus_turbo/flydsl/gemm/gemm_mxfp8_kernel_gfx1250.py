@@ -1095,7 +1095,7 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
         raise ValueError(f"{who}: a, b and out must be 16-byte aligned")
     bf16 = out.dtype == torch.bfloat16
     cfg = config or (
-        pick_config(M, N, K, accumulate and bf16) if mode == DENSE else pick_grouped_config(mode, N, K, bf16)
+        pick_config(M, N, K, accumulate and bf16) if mode == DENSE else pick_grouped_config(mode, N, K, bf16, M)
     )
     # variable-K: any expert may have an odd count of 128 tokens
     cfg, slack = _tail_safe(cfg, WMMA_K if mode == VARIABLE_K else K, b)
