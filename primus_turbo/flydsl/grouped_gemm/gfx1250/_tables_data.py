@@ -221,15 +221,16 @@ _VK_ACCUM_WALK = frozenset({"persist", "vk_ovl", "vk_seam", "vk_stagger"})
 
 _KWARGS_KEYS = {
     "nt": {
-        # Muse Spark (EP4 / EP8, MBS 1 / 2) fwd fc1 at 512 / 1024 / 2048 rows and fwd fc2 at 512 / 1024: the
-        # non-persistent path with the LDS co-scheduled fragment reads and the next stage issued first (fc1 +2.5%
-        # to +5.4% on the op, at both G = 64 and G = 32; the persistent sets lose at MBS 1 and trail it at MBS 2).
-        (8192, 4096, 512): _MUSE_COSCHED,
-        (8192, 4096, 1024): _MUSE_COSCHED,
+        # Muse Spark EP4 (G = 64) fwd fc1 / fc2 at 512 and 1024 rows (MBS 1 / 2): the persistent multicast set,
+        # 11-12% faster than the co-scheduled one below at 512 and 8-12% at 1024 (forced balance, paired).
+        (8192, 4096, 512): _MUSE_NT,
+        (8192, 4096, 1024): _MUSE_NT,
+        (4096, 4096, 512): _MUSE_NT,
+        (4096, 4096, 1024): _MUSE_NT,
+        # fwd fc1 at 2048 / 4096 rows (EP8 MBS 2, EP16): the non-persistent path with the LDS co-scheduled fragment
+        # reads and the next stage issued first.
         (8192, 4096, 2048): _MUSE_COSCHED,
         (8192, 4096, 4096): _MUSE_COSCHED,
-        (4096, 4096, 512): _MUSE_COSCHED,
-        (4096, 4096, 1024): _MUSE_COSCHED,
         # EP16 / EP32 (G = 16 / 8): fwd fc2 at 4096 / 8192 rows (+5.8% to +6.2%), fwd fc1 at 8192 the persistent set
         # (+5.1%; at 4096 the co-scheduled one above wins at both G).
         (4096, 4096, 4096): _MUSE_COSCHED,
@@ -374,15 +375,14 @@ _KWARGS_KEYS = {
         (3584, 3072, 1170): _KIMI_NT_FC2,
     },
     "nn": {
-        # Muse Spark: the MiniMax-M3 dgrad fc1 set. dgrad fc1 and fc2 at 1024 / 2048 rows per expert (at 512 it
-        # is within +-1% on fc1 and loses on a skewed fc2).
+        # Muse Spark: the MiniMax-M3 dgrad fc1 set. dgrad fc1 and fc2 at 1024 / 2048 rows per expert.
         (4096, 8192, 1024): _MUSE_NN,
         (4096, 8192, 2048): _MUSE_NN,
         (4096, 4096, 1024): _MUSE_NN,
         (4096, 4096, 2048): _MUSE_NN,
-        # Muse dgrad fc1 / fc2 at 512 rows: as fwd fc2 at 512 (+4.0% to +5.5% on fc1, +0.8% to +4.7% on fc2).
-        (4096, 8192, 512): _MUSE_COSCHED,
-        (4096, 4096, 512): _MUSE_COSCHED,
+        # Muse dgrad fc1 / fc2 at 512 rows (EP4 MBS 1): the same set, 10-13% faster than the co-scheduled one.
+        (4096, 8192, 512): _MUSE_NN,
+        (4096, 4096, 512): _MUSE_NN,
         # EP16 / EP32 (G = 16 / 8) at 4096 / 8192 rows: dgrad fc1 the dgrad set with a 4 x 4 cluster (+6.5% to
         # +12.7%), dgrad fc2 the co-scheduled set (+3.7% to +6.3%; the MiniMax-M3 fc2 set loses 10% at G = 8).
         (4096, 8192, 4096): _MUSE_NN_MC44,
