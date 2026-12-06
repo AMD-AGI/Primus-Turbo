@@ -75,6 +75,7 @@ for _t in (4096, 8192):
             _TABLE.setdefault(_mnk, _C44)
 _TABLE[(8192, 8192, 18432)] = _C24  # QKV dgrad, 8192 tokens
 _TABLE[(18432, 8192, 8192)] = _C24  # QKV wgrad, 8192 tokens
+_TABLE[(4096, 18432, 8192)] = _C24  # QKV fwd, 4096 tokens: 2 x 4 is 3-4 % faster (rotated A/B timing)
 
 # beta = 1 into a bf16 out (a wgrad into main_grad), where the measured best is not ``pick_config``'s rule
 _TABLE_ACC: dict = {
