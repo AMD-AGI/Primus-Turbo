@@ -280,7 +280,8 @@ _KWARGS_KEYS = {
             "vec_dec": 1,
             "xcd_band": 32,
         },
-        # MiniMax-M3.1 fwd fc2, avg_m = 2048: the 512 set with mc_m 4 and GROUP_M 8
+        # MiniMax-M3.1 fwd fc2, avg_m = 2048: the 512 set with mc_m 4 and GROUP_M 8, on the full-height grid (the
+        # half-height one is slower here under heavily skewed routing)
         (6144, 3072, 2048): {
             "GROUP_M": 8,
             "epi_chunk": 1,
@@ -291,7 +292,6 @@ _KWARGS_KEYS = {
             "mc_n": 4,
             "nt_c1": 4,
             "nt_deal": 1,
-            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
