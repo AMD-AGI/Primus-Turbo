@@ -31,6 +31,7 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import (
     gemm_fp8_impl,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp8_impl
+from primus_turbo.pytorch.ops import tw_gemm as _tw
 from primus_turbo.pytorch.ops.quantization import (
     quantize_fp8,
     quantize_fp8_with_trans,
@@ -115,6 +116,30 @@ class FP8GemmTensorFunction(torch.autograd.Function):
         config: Float8QuantConfig,
         fuse_bgrad_accum_pattern: Union[None, str] = None,
     ):
+        # gfx1250: per-tensor power-of-two scales on the dsv4up block GEMM (ops/tw_gemm.py)
+        ctx.tw = False
+        if (
+            not isinstance(a, QuantizedTensor)
+            and not isinstance(b, QuantizedTensor)
+            and _tw.usable(
+                a, b, trans_a, trans_b, _get_fp8_dtype(config.format, True), _get_fp8_dtype(config.format, False)
+            )
+        ):
+            from primus_turbo.triton.quantization.quant_tw_dsv4up import tw_quant_dual
+
+            fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
+            a_q, a_t_q, pa, pat, _ = _tw.quant(a.contiguous(), b, "x")
+            b_q, b_t_q, pb, pbt, _ = tw_quant_dual(b.contiguous())
+            out = _tw.gemm_nt(a_q, b_q, pa, pb, out_dtype)
+            ctx.save_for_backward(a_t_q, pat, b_t_q, pbt)
+            ctx.tw = True
+            ctx.out_dtype = out_dtype
+            ctx.fuse_bgrad_accum = fuse_bgrad_accum
+            ctx.main_grad = main_grad
+            ctx.wparam = b if fuse_bgrad_accum else None
+            ctx.tw_owner = b
+            return out
+
         use_nt_layout_gemm_in_bwd = _deter_use_nt_layout_gemm_in_bwd(trans_a, trans_b)
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 
@@ -195,6 +220,30 @@ class FP8GemmTensorFunction(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         if not grad_out.is_contiguous():
             grad_out = grad_out.contiguous()
+
+        if ctx.tw:
+            from primus_turbo.pytorch.kernels.gemm.gemm_fp8_flydsl_gfx1250_impl import accum_supported
+            from primus_turbo.triton.quantization.quant_tw_dsv4up import tw_quant_dual
+
+            a_t_q, pat, b_t_q, pbt = ctx.saved_tensors
+            g_q, g_t_q, pg, pgt, _ = _tw.quant(grad_out, ctx.tw_owner, "g")
+            ctx.tw_owner = None
+            # dgrad dX[M,K] = dY[M,N] . (W^T)[K,N]^T
+            grad_a = _tw.gemm_nt(g_q, b_t_q, pg, pbt, ctx.out_dtype)
+            # wgrad dW[N,K] = (dY^T)[N,M] . (X^T)[K,M]^T, straight into main_grad when fused
+            if ctx.fuse_bgrad_accum:
+                mg = ctx.main_grad
+                overwrite = main_grad_first_write(ctx.wparam)
+                if accum_supported(mg, mg.shape[0], mg.shape[1]) and not (overwrite and mg.dtype != ctx.out_dtype):
+                    _tw.gemm_nt(g_t_q, a_t_q, pgt, pat, mg.dtype, out=mg, accumulate=not overwrite)
+                else:
+                    gb = _tw.gemm_nt(g_t_q, a_t_q, pgt, pat, ctx.out_dtype)
+                    mg.copy_(gb) if overwrite else mg.add_(gb)
+                ctx.main_grad = ctx.wparam = None
+                grad_b = _get_dummy_wgrad(list(mg.shape), ctx.out_dtype)
+            else:
+                grad_b = _tw.gemm_nt(g_t_q, a_t_q, pgt, pat, ctx.out_dtype)
+            return grad_a, grad_b, None, None, None, None, None, None, None
 
         if ctx.use_nt_layout_gemm_in_bwd:
             a_fp8_t, a_t_scale_inv, b_fp8_t, b_t_scale_inv = ctx.saved_tensors
@@ -623,13 +672,22 @@ class FP8GemmBlockFunction(torch.autograd.Function):
             a_t, a_te, b_row, b_e, b_t, b_te = ctx.saved_tensors
             g_dtype = _get_fp8_dtype(ctx.config.format, False)
             pd, pw = ctx.dsv[0][1:] if ctx.dsv is not None else (False, False)
-            g_row, _, g_re, g_t, g_te = quant_dual_t_e8m0_v2(
-                grad_out.contiguous(),
-                g_dtype,
-                row_layout="packed" if pd else "g90",
-                t_layout="packed" if pw else "g90",
-                site="b",
-            )
+            # dY already quantized by the fused SwiGLU backward (ops/dense_swiglu_fp8blk.py): grad_out is a placeholder
+            from primus_turbo.pytorch.ops.dense_swiglu_fp8blk import take_pending_grad
+
+            pend = take_pending_grad(grad_out)
+            if pend is not None:
+                if not (pd and pw):
+                    raise RuntimeError("fused SwiGLU dL1 needs dsv4up dgrad and wgrad for this fc1 GEMM")
+                g_row, g_re, g_t, g_te = pend
+            else:
+                g_row, _, g_re, g_t, g_te = quant_dual_t_e8m0_v2(
+                    grad_out.contiguous(),
+                    g_dtype,
+                    row_layout="packed" if pd else "g90",
+                    t_layout="packed" if pw else "g90",
+                    site="b",
+                )
             # Per-pass plan made in forward. The dY scales come out of the quant in the dsv4up layout.
             use_d = use_w = False
             if ctx.dsv is not None:
@@ -1004,11 +1062,24 @@ def gemm_fp8(
     if out_dtype is None:
         out_dtype = torch.promote_types(a_data.dtype, b_data.dtype)
 
+    # PRIMUS_TURBO_FP8_PAD=1: dims dsv4up cannot take (e.g. 2880) run zero-padded on dsv4up (ops/gemm_fp8_pad.py)
+    from primus_turbo.pytorch.ops import gemm_fp8_pad as _pad
+
+    if _pad.wanted(a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, config):
+        return _pad.PaddedFP8GemmFunction.apply(a_data, b_data, out_dtype, config, fuse_bgrad_accum_pattern)
+
     if config.granularity == ScalingGranularity.TENSORWISE:
         return FP8GemmTensorFunction.apply(
             a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern
         )
     elif config.granularity == ScalingGranularity.MX_BLOCKWISE:
+        # gfx1250: MX dual quant + dsv4up wmma_scaled GEMM (ops/gemm_mxfp8_gfx1250.py)
+        from primus_turbo.pytorch.ops import gemm_mxfp8_gfx1250 as _mxg
+
+        if a_data_t is None and b_data_t is None and _mxg.supported(a_data, b_data, trans_a, trans_b):
+            return _mxg.MXFP8GemmGfx1250Function.apply(
+                a_data, b_data, out_dtype, config, fuse_bgrad_accum_pattern
+            )
         return FP8GemmMXFunction.apply(
             a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern
         )

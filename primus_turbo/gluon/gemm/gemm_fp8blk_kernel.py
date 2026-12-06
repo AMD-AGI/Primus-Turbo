@@ -491,13 +491,13 @@ def _gemm_tile(
         b_scale_ptr.type.element_ty, [scale_slots, BLOCK_N // 128, 1024], SHARED_SCALE_B
     )
     a_desc = tdm.make_tensor_descriptor(
-        base=a_ptr + pid_m * BLOCK_M * stride_am,
+        base=a_ptr + pid_m.to(gl.int64) * BLOCK_M * stride_am,  # int64: M * K can pass 2^31 (lm_head)
         shape=(M, K),
         strides=(stride_am, stride_ak),
         block_shape=(BLOCK_M, 256),
         layout=SHARED_LAYOUT_A,
     )
-    b_base = b_ptr + pid_n * BLOCK_N * stride_bn
+    b_base = b_ptr + pid_n.to(gl.int64) * BLOCK_N * stride_bn
     b_desc = tdm.make_tensor_descriptor(
         base=b_base,
         shape=(CTA_N, N // CTA_N, K),

@@ -1,0 +1,132 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""MXFP8 dense GEMM (OCP MX: 1x32 E8M0 blocks, E4M3 data) on gfx1250 through the dsv4up Gluon kernel.
+
+dsv4up already issues wmma_scaled with one E8M0 scale per 32-element K block (the block-FP8 recipe feeds it the
+128-block scale replicated 4x). Here the scales are true per-32 MX scales, written by the MX dual quant
+(gluon/quantization/quant_mxfp8_dual_kernel.py) straight in the packed layout, so the GEMM runs unchanged.
+
+  fwd   Y[M,N]  = X[M,K]   . W[N,K]^T       X 1x32 along K, W 1x32 along K
+  dgrad dX[M,K] = dY[M,N]  . (W^T)[K,N]^T   dY 1x32 along N, W^T 1x32 along N
+  wgrad dW[N,K] = dY^T[N,M] . X^T[K,M]^T     both 1x32 along tokens; optional beta-1 epilogue into main_grad
+
+Weights are MX-quantized (W and W^T, one dual-quant launch) in each forward; W^T is saved for the dgrad, so with one
+micro-batch per step that is one weight quant per step. PRIMUS_TURBO_MXFP8_WCACHE=1 reuses the copies while the
+weight's storage pointer and autograd version are unchanged (only safe if the optimizer bumps the version).
+
+Enabled when PRIMUS_TURBO_MXFP8_GFX1250 != 0, the Gluon gate is open and the device is gfx1250; the MX_BLOCKWISE
+branch of gemm_fp8 routes here, everything else (block / tensorwise paths) is untouched.
+"""
+
+import os
+from typing import Optional
+
+import torch
+
+from primus_turbo.pytorch.ops.utils import (
+    _get_dummy_wgrad,
+    _get_fp8_dtype,
+    _setup_fused_grad_accum,
+    main_grad_first_write,
+)
+
+_ENABLED = None
+
+
+def enabled() -> bool:
+    global _ENABLED
+    if _ENABLED is None:
+        ok = os.environ.get("PRIMUS_TURBO_MXFP8_GFX1250", "1").strip().lower() not in ("0", "false")
+        if ok:
+            try:
+                from primus_turbo.gluon.gate import gluon_ok
+                from primus_turbo.pytorch.kernels.gemm import gemm_fp8_gluon_gfx1250_impl as g
+
+                ok = gluon_ok() and g.available()
+                if ok:
+                    arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+                    ok = arch.startswith("gfx1250")
+            except Exception:
+                ok = False
+        _ENABLED = ok
+    return _ENABLED
+
+
+def supported(a, b, trans_a, trans_b) -> bool:
+    if not (enabled() and not trans_a and trans_b and a.dim() == 2 and b.dim() == 2):
+        return False
+    if a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16:
+        return False
+    from primus_turbo.pytorch.kernels.gemm.gemm_fp8_gluon_gfx1250_impl import shape_supported
+
+    M, K = a.shape
+    N = b.shape[0]
+    return shape_supported(M, N, K) and shape_supported(M, K, N) and shape_supported(N, K, M)
+
+
+def _wcache_on() -> bool:
+    return os.environ.get("PRIMUS_TURBO_MXFP8_WCACHE", "0").strip().lower() in ("1", "true")
+
+
+def quant_weight(b: torch.Tensor, dtype):
+    """(w [N,K], w_sc, wt [K,N], wt_sc) MX copies of weight b, cached per weight version."""
+    from primus_turbo.gluon.quantization.quant_mxfp8_dual_kernel import mx_quant_dual
+
+    key = (b.data_ptr(), tuple(b.shape), b._version, dtype)
+    if _wcache_on():
+        c = getattr(b, "_primus_mxfp8_cache", None)
+        if c is not None and c[0] == key:
+            return c[1]
+    out = mx_quant_dual(b.detach(), dtype)
+    if _wcache_on():
+        try:
+            b._primus_mxfp8_cache = (key, out)
+        except (AttributeError, RuntimeError):
+            pass
+    return out
+
+
+class MXFP8GemmGfx1250Function(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b, out_dtype, config, fuse_bgrad_accum_pattern: Optional[str] = None):
+        from primus_turbo.gluon.quantization.quant_mxfp8_dual_kernel import mx_quant_dual
+        from primus_turbo.pytorch.kernels.gemm import gemm_fp8_gluon_gfx1250_impl as g
+
+        fp8_dtype = _get_fp8_dtype(config.format, True)
+        ctx.fuse_bgrad_accum, ctx.main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
+        ctx.wparam = b if ctx.fuse_bgrad_accum else None
+        a = a.contiguous()
+        a_row, a_sc, a_t, a_tsc = mx_quant_dual(a, fp8_dtype)
+        w, w_sc, wt, wt_sc = quant_weight(b, fp8_dtype)
+        out = g.gemm_nt(a_row, w, a_sc, w_sc, out_dtype)
+        ctx.save_for_backward(a_t, a_tsc, wt, wt_sc)
+        ctx.out_dtype, ctx.config = out_dtype, config
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        from primus_turbo.gluon.quantization.quant_mxfp8_dual_kernel import mx_quant_dual
+        from primus_turbo.pytorch.kernels.gemm import gemm_fp8_gluon_gfx1250_impl as g
+        from primus_turbo.pytorch.kernels.gemm.gemm_fp8_flydsl_gfx1250_impl import accum_supported
+
+        a_t, a_tsc, wt, wt_sc = ctx.saved_tensors
+        g_dtype = _get_fp8_dtype(ctx.config.format, False)
+        g_row, g_sc, g_t, g_tsc = mx_quant_dual(grad_out.contiguous(), g_dtype)
+        grad_a = g.gemm_nt(g_row, wt, g_sc, wt_sc, ctx.out_dtype)
+        if ctx.fuse_bgrad_accum:
+            mg = ctx.main_grad
+            overwrite = main_grad_first_write(ctx.wparam)
+            if accum_supported(mg, g_t.shape[0], a_t.shape[0]) and not (overwrite and mg.dtype != ctx.out_dtype):
+                g.gemm_nt(g_t, a_t, g_tsc, a_tsc, mg.dtype, out=mg, accumulate=not overwrite)
+            else:
+                gb = g.gemm_nt(g_t, a_t, g_tsc, a_tsc, ctx.out_dtype)
+                mg.copy_(gb) if overwrite else mg.add_(gb)
+            ctx.main_grad = ctx.wparam = None
+            grad_b = _get_dummy_wgrad(list(mg.shape), ctx.out_dtype)
+        else:
+            grad_b = g.gemm_nt(g_t, a_t, g_tsc, a_tsc, ctx.out_dtype)
+        return grad_a, grad_b, None, None, None

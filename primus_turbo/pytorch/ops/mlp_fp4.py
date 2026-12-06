@@ -399,6 +399,22 @@ def mlp_fp4(
     if config.granularity != ScalingGranularity.MX_BLOCKWISE:
         raise ValueError(f"Unsupported FP4 ScalingGranularity: {config.granularity}")
 
+    if (
+        x_data_t is None
+        and w1_data_t is None
+        and w2_data_t is None
+        and activation == "silu"
+        and clamp_limit is None
+        and not getattr(config, "use_preshuffle", False)
+        and not getattr(config, "use_gradient_sr", False)
+        and all(isinstance(t, torch.Tensor) and not isinstance(t, QuantizedTensor) for t in (x_data, w1_data, w2_data))
+    ):
+        # gfx1250: Gluon MXFP4 GEMMs with the SwiGLU fused into the fc2-input / fc1-grad quants
+        from primus_turbo.pytorch.ops import gemm_mxfp4_gfx1250
+
+        if trans_w1 and trans_w2 and gemm_mxfp4_gfx1250.mlp_supported(x_data, w1_data, w2_data):
+            return gemm_mxfp4_gfx1250.mlp_mxfp4_gfx1250(x_data, w1_data, w2_data, out_dtype, fuse_wgrad_accum_pattern)
+
     return FP4MLPMXFunc.apply(
         x_data,
         w1_data,

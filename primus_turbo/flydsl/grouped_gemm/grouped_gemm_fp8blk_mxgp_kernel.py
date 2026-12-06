@@ -123,6 +123,7 @@ def launch_mxgp_fp8blk_nt_gfx1250(
     mc: Constexpr[int] = 1,
     gat: Constexpr[int] = 0,
     gsp: Constexpr[int] = 0,
+    lda_mul: Constexpr[int] = 1,
 ):
     """Persistent: grid = #CUs; workgroup bid computes live tiles t = bid, bid + nwg, ... (live = offs[G] / 256 m-tiles
     x N / 256, read on the device: no dead workgroups, usable for EP>1 worst-case pools). Across tiles: k-tile K-2's
@@ -175,7 +176,7 @@ def launch_mxgp_fp8blk_nt_gfx1250(
     NA = 2
     kernel_name = f"moe_mxgp_fp8blk_nt_gfx1250_t256x256x256_a{a_id}{b_id}_g{G}_k{k_max}_e{early}" + (
         f"_tb{tbl}" if tbl else ""
-    ) + (f"_mc{mc}" if mc > 1 else "") + (f"_ga{gsp}" if gat else "")
+    ) + (f"_mc{mc}" if mc > 1 else "") + (f"_ga{gsp}" if gat else "") + (f"_l{lda_mul}" if lda_mul > 1 else "")
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
     def kernel_mxgp(
@@ -214,6 +215,14 @@ def launch_mxgp_fp8blk_nt_gfx1250(
         ldc64 = fx.Int64(i32_n)
         sk = i32_k // MX_BLOCK
         sk64 = fx.Int64(sk)
+        # lda_mul > 1: A (and its scale rows) has a row stride of lda_mul * K elements (a K-slice of a wider A)
+        if const_expr(lda_mul == 1):
+            lda_a, lda64a, ska, ska64 = i32_k, lda64, sk, sk64
+        else:
+            lda_a = i32_k * lda_mul
+            lda64a = fx.Int64(lda_a)
+            ska = sk * lda_mul
+            ska64 = fx.Int64(ska)
 
         def tile_params(t):
             # scalar loads + SALU scan (or the LDS table) at the tile start only (results go to the LDS parameter
@@ -259,7 +268,7 @@ def launch_mxgp_fp8blk_nt_gfx1250(
         def _cast(cls, p, align=16):
             return fx.recast_iter(fx.PointerType.get(cls.ir_type, p.address_space, align), p)
 
-        gA = _gview(_cast(a_cls, arg_a), fx.Int64(0), (tile_m, tile_k), (i32_k, 1))
+        gA = _gview(_cast(a_cls, arg_a), fx.Int64(0), (tile_m, tile_k), (lda_a, 1))
         gB = _gview(_cast(b_cls, arg_b), fx.Int64(0), (tile_n, tile_k), (i32_k, 1))
         # mc > 1: workgroup cluster of mc consecutive ids = mc consecutive n-tiles of one m-tile (the walk
         # t = bid + it * nwg with nwg % mc == 0 and n_tiles_n % mc == 0 keeps the peers on one m-tile for every
@@ -267,7 +276,7 @@ def launch_mxgp_fp8blk_nt_gfx1250(
         atomA = fx.rocdl.make_tdm_atom(
             gA,
             [None, None],
-            strides=[lda64, None],
+            strides=[lda64a, None],
             num_warps=num_waves,
             pad_interval=tile_k,
             pad_amount=LDS_PAD,
@@ -358,7 +367,7 @@ def launch_mxgp_fp8blk_nt_gfx1250(
                     atomA,
                     gA,
                     _view(_stage(s), a_cls, (tile_m, tile_k), (A_ROW, 1)),
-                    imm_offset=fx.Int64(m_row) * lda64 + k,
+                    imm_offset=fx.Int64(m_row) * lda64a + k,
                 )
             fx.copy(
                 atomB,
@@ -369,7 +378,7 @@ def launch_mxgp_fp8blk_nt_gfx1250(
 
         def issue_planes(tp):
             g, m_row, blk_n = tp
-            gsa = _gview(gSA_base, fx.Int64(m_row) * sk64, (tile_m, SK), (sk, 1))
+            gsa = _gview(gSA_base, fx.Int64(m_row) * ska64, (tile_m, SK), (ska, 1))
             gsb = _gview(
                 gSB_base,
                 (fx.Int64(g) * fx.Int64(i32_n) + fx.Int64(blk_n)) * sk64,
@@ -377,7 +386,7 @@ def launch_mxgp_fp8blk_nt_gfx1250(
                 (sk * WMMA_N, 1),
             )
             asa = fx.rocdl.make_tdm_atom(
-                gsa, [None, sk], strides=[sk64, None], num_warps=num_waves, pad_interval=SK, pad_amount=4
+                gsa, [None, sk], strides=[ska64, None], num_warps=num_waves, pad_interval=SK, pad_amount=4
             )
             asb = fx.rocdl.make_tdm_atom(
                 gsb,
@@ -696,16 +705,24 @@ def mxgp_fp8blk_nt(a, b, sa, sb, offs_i32, out=None, early=4, nwg=None, tbl=None
     row, whose output row is computed from the tile's first row instead and must not be consumed). Same C bits on
     every non-padding row as the dense call on the gathered A; the A k-tiles go through per-lane async copies
     (no multicast)."""
-    assert sa.dtype == torch.uint8 and sb.dtype == torch.uint8 and sa.is_contiguous() and sb.is_contiguous()
+    assert sa.dtype == torch.uint8 and sb.dtype == torch.uint8 and sb.is_contiguous()
     Na, K = a.shape
+    # a / sa may be a K-slice of a wider row (row stride lda_mul * K), e.g. one half of [M, 2K]
+    lda_mul = a.stride(0) // K if a.dim() == 2 and a.stride(1) == 1 and a.stride(0) % K == 0 else 0
+    assert lda_mul >= 1 and (lda_mul == 1 or rowmap is None), "A must be [M, K] with row stride a multiple of K"
+    assert sa.stride(1) == 1 and sa.stride(0) == (K // 32) * lda_mul, "sa row stride must follow the row stride of A"
     M = Na
     if rowmap is not None:
         assert rowmap.dtype == torch.int32 and rowmap.is_contiguous() and rowmap.dim() == 1
         M = rowmap.shape[0]
         assert Na * K + 65536 < 2**32, "gathered A too big for 32-bit row offsets"
     G, N, Kb = b.shape
-    assert K == Kb and a.is_contiguous() and b.is_contiguous()
-    assert K % 512 == 0 and (K & (K - 1)) == 0 and N % 256 == 0 and M % 256 == 0
+    assert K == Kb and b.is_contiguous()
+    assert K % 512 == 0 and N % 256 == 0 and M % 256 == 0
+    # LDS layout of the whole-K scale planes: k_lay = K rounded up to a power of two (the TDM pad interval); a K
+    # that is not a power of two (e.g. 3072) loads K/32 scale bytes per row into rows of k_lay/32 (+4 pad) bytes,
+    # the rest of each LDS row is never read. Power-of-two K: k_lay = K, the kernel is unchanged.
+    k_lay = 1 << (K - 1).bit_length()
     assert sa.shape == (M, K // 32) and sb.shape == (G, N, K // 32)
     if out is None:
         out = torch.empty((M, N), device=a.device, dtype=torch.bfloat16)
@@ -727,7 +744,7 @@ def mxgp_fp8blk_nt(a, b, sa, sb, offs_i32, out=None, early=4, nwg=None, tbl=None
     if tbl:
         # one table entry per m-tile of the pool (offs[G] <= M), if it fits in LDS next to the ring and the planes
         tbl = M // 256
-        sp = K // 32 + 4
+        sp = k_lay // 32 + 4
         used = 2 * (2 * 256 * 272) + 256 * sp + (16 * sp + 15) // 16 * 16 + 4 * 32 + 32
         used += 2 * 4 * 256 if rowmap is not None else 0
         if used + 4 * tbl > 320 * 1024:
@@ -750,14 +767,15 @@ def mxgp_fp8blk_nt(a, b, sa, sb, offs_i32, out=None, early=4, nwg=None, tbl=None
         G,
         a_id,
         b_id,
-        K,
+        k_lay,
         early,
         tbl,
         mc,
         int(rowmap is not None),
         _MXGP_GSP,
+        lda_mul,
     )
-    key = (G, a_id, b_id, K, early, nwg, tbl, mc, rowmap is not None, _MXGP_GSP)
+    key = (G, a_id, b_id, K, early, nwg, tbl, mc, rowmap is not None, _MXGP_GSP, lda_mul)
     c = _COMPILED_P.get(key)
     if c is None:
         _COMPILED_P[key] = flyc.compile(launch_mxgp_fp8blk_nt_gfx1250, *args)

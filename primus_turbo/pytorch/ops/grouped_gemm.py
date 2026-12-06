@@ -4,6 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import os
 from typing import Optional, Union
 
 import torch
@@ -18,7 +19,53 @@ from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
     group_offs_from_lens,
 )
-from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
+from primus_turbo.pytorch.ops.utils import (
+    _get_dummy_wgrad,
+    _setup_fused_grad_accum,
+    main_grad_first_write,
+)
+
+# PRIMUS_TURBO_GG_WGRAD_DIRECT=1 (ossgraph): BF16 grouped wgrad whose weight has a same-dtype main_grad (the BF16
+# recipe's bf16 grad buffer, where the beta=1 FlyDSL epilogue -- fp32 only -- cannot run) is written straight into
+# main_grad (beta 0) on the step's first write, as decided by the PRIMUS_WGRAD_BETA0 first-write policy. That drops
+# the separate [G, N, K] wgrad tensor and the DDP hook's copy/add of it. Bit-identical: main_grad = bf16(wgrad)
+# either way. Any other case (no policy, a later microbatch, a backend that cannot take out=) keeps the old path.
+_GG_WGRAD_DIRECT = os.environ.get("PRIMUS_TURBO_GG_WGRAD_DIRECT", "0") == "1"
+
+
+def _gg_wgrad_direct_param(b: torch.Tensor):
+    if not (_GG_WGRAD_DIRECT and isinstance(b, torch.nn.Parameter) and b.requires_grad):
+        return None
+    mg = getattr(b, "main_grad", None)
+    if not (isinstance(mg, torch.Tensor) and mg.dtype == b.dtype and mg.shape == b.shape and mg.is_contiguous()):
+        return None
+    return b
+
+
+def _gg_wgrad_direct(wparam, a, grad_out, group_lens, group_offs, trans_c, num_cu, schedule) -> bool:
+    """Run the FlyDSL variable-K wgrad into ``wparam.main_grad`` (beta 0) if this is the step's first write."""
+    from primus_turbo.pytorch.core.utils import is_gfx1250
+    from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
+        GroupedGEMMVariableKFlyDSLBackend as FB,
+    )
+
+    if not is_gfx1250() or getattr(wparam, "grad_added_to_main_grad", False):
+        return False
+    if not FB.can_handle(a, grad_out, group_lens, group_offs, True, False, trans_c, num_cu, schedule):
+        return False
+    if not main_grad_first_write(wparam):
+        return False
+    from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
+        grouped_gemm_bf16_variable_k_flydsl_kernel,
+    )
+
+    lhs, rhs = (grad_out, a) if trans_c else (a, grad_out)
+    grouped_gemm_bf16_variable_k_flydsl_kernel(
+        lhs, rhs, group_offs, masked_k=group_lens, out=wparam.main_grad, out_dtype=a.dtype
+    )
+    # the DDP hook sees the flag and skips its add; zero_grad_buffer clears it for the next step
+    wparam.grad_added_to_main_grad = True
+    return True
 
 __all__ = ["grouped_gemm"]
 
@@ -108,6 +155,7 @@ class GroupedGemmFunc(torch.autograd.Function):
         ctx.schedule = schedule
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
+        ctx.wparam = None if (fuse_bgrad_accum or len(group_lens) == 1) else _gg_wgrad_direct_param(b)
         return out
 
     @staticmethod
@@ -164,6 +212,11 @@ class GroupedGemmFunc(torch.autograd.Function):
                 default_backend=BackendType.TRITON.value,
                 schedule=ctx.schedule,
             )
+            if ctx.wparam is not None and _gg_wgrad_direct(
+                ctx.wparam, a, grad_out, group_lens, group_offs, ctx.trans_b, ctx.num_cu, ctx.schedule
+            ):
+                grad_b = _get_dummy_wgrad(b.shape, b.dtype)
+                return grad_a, grad_b, None, None, None, None, None, None
             grad_b = _bgrad_grouped_gemm_impl_wrapper(
                 a,
                 grad_out,

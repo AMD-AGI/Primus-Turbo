@@ -1,0 +1,202 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""MXFP8 (OCP MX: 1x32 blocks, E8M0 power-of-two scales, E4M3 data) dual quant for gfx1250 (Gluon cdna5).
+
+One pass over a bf16 x[M, N] (M % 128 == N % 128 == 0) writes
+  * qr [M, N] fp8 with one E8M0 scale per 1x32 block along N (row copy: fwd A operand / dgrad A operand),
+  * qt [N, M] fp8 with one E8M0 scale per 1x32 block along M (token-major transposed copy: wgrad operands),
+and both scale planes directly in the dsv4up packed layout (= upstream mxfp_gemm_cdna5.pack_scale):
+    packed[r // 128, (k32 // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + k32 % 4]
+so the dsv4up Gluon GEMM (which issues wmma_scaled with block-32 E8M0 scales) consumes them as true MX scales.
+The same kernel quantizes weights W[N, K] into W (1x32 along K, fwd B operand) and W^T (1x32 along N, dgrad B).
+
+Exponent convention = G90 (quantization_fp8blk_utils.ue8m0_exp_g90): amax floored at 1e-4, the smallest power of two
+with amax / 2^e <= FP8_MAX (no saturation), q = clamp(x * 2^-e) with one RNE rounding.
+
+Structure = the quant2 dense core (quantization_fp8blk_dual_kernel._q2_dense_kernel): persistent programs, TDM
+prefetch ring, lane = half a row (row pass) / half a column (column pass), each lane's 64 values cover two whole
+32-blocks, so the block amax needs no cross-lane reduction; the four E8M0 bytes of one row and 128-chunk form one
+int32 store.
+"""
+
+import os
+
+import torch
+import triton.experimental.gluon.language as gl
+from triton.experimental import gluon
+from triton.experimental.gluon.language.amd.cdna5 import tdm
+
+from primus_turbo.gluon.quantization.quantization_fp8blk_dual_kernel import (
+    _dense_plan,
+    _e_g90,
+    _p2neg_g90,
+)
+from primus_turbo.triton.quantization.quantization_fp8blk_utils import fp8_max_exp
+
+
+@gluon.jit
+def _store_word(S, r, kb, w, KB):
+    """packed int32 word of row r, 128-chunk kb (4 E8M0 bytes, byte s = 32-block 4*kb + s)."""
+    r64 = r.to(gl.int64)
+    off = (r64 >> 7) * (KB * 128) + kb * 128 + (r64 & 31) * 4 + ((r64 >> 5) & 3)
+    gl.store(S.to(gl.pointer_type(gl.int32)) + off, w)
+
+
+@gluon.jit
+def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
+             ROW: gl.constexpr, COL: gl.constexpr, CLAMP: gl.constexpr = True):
+    LR: gl.constexpr = gl.DistributedLinearLayout(  # lane = half a row (64 contiguous columns)
+        reg_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]],
+        lane_bases=[[0, 64], [1, 0], [2, 0], [4, 0], [8, 0]],
+        warp_bases=[[16, 0], [32, 0], [64, 0]],
+        block_bases=[],
+        shape=[128, 128],
+    )
+    LC: gl.constexpr = gl.DistributedLinearLayout(  # lane = half a column (64 contiguous rows)
+        reg_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]],
+        lane_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [64, 0]],
+        warp_bases=[[0, 16], [0, 32], [0, 64]],
+        block_bases=[],
+        shape=[128, 128],
+    )
+    LSR: gl.constexpr = gl.DistributedLinearLayout(
+        reg_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [4, 0], [8, 0]],
+        lane_bases=[[0, 16], [0, 32], [0, 64], [1, 0], [2, 0]],
+        warp_bases=[[16, 0], [32, 0], [64, 0]],
+        block_bases=[],
+        shape=[128, 128],
+    )
+    LSC: gl.constexpr = gl.DistributedLinearLayout(
+        reg_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [0, 4], [0, 8]],
+        lane_bases=[[16, 0], [32, 0], [64, 0], [0, 1], [0, 2]],
+        warp_bases=[[0, 16], [0, 32], [0, 64]],
+        block_bases=[],
+        shape=[128, 128],
+    )
+    if ROW:
+        x = gl.reshape(src.load(LR).to(gl.float32), (128, 4, 32))
+        e = _e_g90(gl.max(gl.abs(x), axis=2), MAX_EXP)  # [128, 4]
+        q = x * gl.expand_dims(_p2neg_g90(e), 2)
+        if CLAMP:
+            q = gl.clamp(q, -FP8_MAX, FP8_MAX)
+        # regroup in-warp to 16 B x 8 lanes per row (storing the 64 B per lane of LR directly runs at ~5 TB/s)
+        q = gl.convert_layout(gl.reshape(q, (128, 128)).to(QR.dtype.element_ty), LSR)
+        m_s = tm * 128 + gl.arange(0, 128, layout=gl.SliceLayout(1, LSR))
+        n_s = tn * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, LSR))
+        gl.store(QR + m_s[:, None].to(gl.int64) * N + n_s[None, :], q)
+        sh = gl.arange(0, 4, layout=gl.SliceLayout(0, e.type.layout)) * 8
+        w = gl.sum(((e + 127) & 0xFF) << sh[None, :], axis=1)
+        r = tm * 128 + gl.arange(0, 128, layout=w.type.layout)
+        _store_word(ER, r, tn, w, N // 128)
+    if COL:
+        x = gl.reshape(src.load(LC).to(gl.float32), (4, 32, 128))
+        e = _e_g90(gl.max(gl.abs(x), axis=1), MAX_EXP)  # [4, 128]
+        q = x * gl.expand_dims(_p2neg_g90(e), 1)
+        if CLAMP:
+            q = gl.clamp(q, -FP8_MAX, FP8_MAX)
+        q = gl.convert_layout(gl.reshape(q, (128, 128)).to(QT.dtype.element_ty), LSC)
+        m_s = tm * 128 + gl.arange(0, 128, layout=gl.SliceLayout(1, LSC))
+        n_s = tn * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, LSC))
+        gl.store(QT + n_s[None, :].to(gl.int64) * M + m_s[:, None], q)
+        sh = gl.arange(0, 4, layout=gl.SliceLayout(1, e.type.layout)) * 8
+        w = gl.sum(((e + 127) & 0xFF) << sh[:, None], axis=0)
+        r = tn * 128 + gl.arange(0, 128, layout=w.type.layout)
+        _store_word(ET, r, tm, w, M // 128)
+
+
+@gluon.jit
+def _mx_dual_kernel(X, QR, ER, QT, ET, M, N, MV, NV, stride_x, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
+                    ROW: gl.constexpr, COL: gl.constexpr, NPROG: gl.constexpr, NS: gl.constexpr,
+                    CLAMP: gl.constexpr = True):
+    SH: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[128, 8]], [128, 128], [1, 0])
+    pid = gl.program_id(0)
+    nbm = M // 128
+    ntiles = nbm * (N // 128)
+    bufs = gl.allocate_shared_memory(gl.bfloat16, [NS, 128, 128], SH)
+    xd = tdm.make_tensor_descriptor(base=X, shape=(MV, NV), strides=(stride_x, 1), block_shape=(128, 128), layout=SH)
+    n_my = (ntiles - pid + NPROG - 1) // NPROG
+    if NS == 1:
+        for it in range(0, n_my):
+            t = pid + it * NPROG
+            tdm.async_load(xd, [(t % nbm) * 128, (t // nbm) * 128], bufs.index(0))
+            tdm.async_wait(0)
+            gl.barrier()
+            _mx_tile(bufs.index(0), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP)
+            gl.barrier()
+    else:
+        for s in gl.static_range(NS - 1):
+            t = gl.minimum(pid + s * NPROG, ntiles - 1)
+            tdm.async_load(xd, [(t % nbm) * 128, (t // nbm) * 128], bufs.index(s))
+        for it in range(0, n_my):
+            t = pid + it * NPROG
+            tl_ = gl.minimum(t + (NS - 1) * NPROG, ntiles - 1)
+            tdm.async_wait(NS - 2)
+            gl.barrier()
+            tdm.async_load(xd, [(tl_ % nbm) * 128, (tl_ // nbm) * 128], bufs.index((it + NS - 1) % NS))
+            _mx_tile(bufs.index(it % NS), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP)
+            gl.barrier()
+    tdm.async_wait(0)
+
+
+def packed_scale_buf(R, K, dev):
+    """dsv4up packed MX scale plane of an [R, K] operand (R % 128 == K % 128 == 0)."""
+    return torch.empty((R // 128, K // 32 * 128), dtype=torch.uint8, device=dev)
+
+
+# The exponent rule already bounds |x| * 2^-e by FP8_MAX (finite x), so the clamp only matters for non-finite input;
+# it is off by default (+3-4% quant bandwidth: 128 v_med3 per lane and tile less); PRIMUS_TURBO_MXQ_CLAMP=1 keeps it.
+_CLAMP = os.environ.get("PRIMUS_TURBO_MXQ_CLAMP", "0").strip().lower() in ("1", "true")
+_NS = int(os.environ.get("PRIMUS_TURBO_MXQ_NS", "0")) or None
+_WPC = int(os.environ.get("PRIMUS_TURBO_MXQ_WPC", "3"))
+
+
+def mx_quant_dual(x, dtype=torch.float8_e4m3fn, row=True, col=True, ns=None, wpc=None, nprog=None, clamp=None,
+                  pad_to=None):
+    """x bf16 [M, N] -> (qr [M, N], er packed [M/128, N*4], qt [N, M], et packed [N/128, M*4]); a disabled
+    direction returns (None, None)."""
+    assert x.dim() == 2 and x.stride(1) == 1 and x.dtype == torch.bfloat16
+    assert (x.stride(0) * 2) % 16 == 0 and x.data_ptr() % 16 == 0
+    MV, NV = x.shape
+    # pad_to=(Mp, Np): quantize x as if zero-padded; the TDM descriptor keeps the real shape (OOB reads are 0)
+    M, N = pad_to if pad_to is not None else x.shape
+    assert M % 128 == 0 and N % 128 == 0 and M >= MV and N >= NV
+    dev = x.device
+    qr = torch.empty((M, N), dtype=dtype, device=dev) if row else None
+    er = packed_scale_buf(M, N, dev) if row else None
+    qt = torch.empty((N, M), dtype=dtype, device=dev) if col else None
+    et = packed_scale_buf(N, M, dev) if col else None
+    ns, nprog = _dense_plan((M // 128) * (N // 128), dev, ns or _NS, wpc or _WPC, nprog)
+    fmax = float(torch.finfo(dtype).max)
+    dummy_q = qr if row else qt
+    dummy_e = er if row else et
+    _mx_dual_kernel[(nprog,)](
+        x,
+        qr if row else dummy_q,
+        er if row else dummy_e,
+        qt if col else dummy_q,
+        et if col else dummy_e,
+        M,
+        N,
+        MV,
+        NV,
+        x.stride(0),
+        FP8_MAX=fmax,
+        MAX_EXP=fp8_max_exp(fmax),
+        ROW=bool(row),
+        COL=bool(col),
+        NPROG=nprog,
+        NS=ns,
+        CLAMP=_CLAMP if clamp is None else bool(clamp),
+        num_warps=8,
+    )
+    return qr, er, qt, et
+
+
+def unpack_scales(packed, R, K):
+    """packed [R/128, K*4] -> E8M0 bytes [R, K/32] (reference / tests)."""
+    x = packed.view(R // 128, K // 128, 32, 4, 4)  # (cm, ck, j, i, s)
+    return x.permute(0, 3, 2, 1, 4).reshape(R, K // 32)
