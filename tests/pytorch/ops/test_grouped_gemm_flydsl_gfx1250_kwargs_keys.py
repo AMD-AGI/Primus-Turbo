@@ -139,10 +139,14 @@ def test_only_outputs_and_index_tables_pass_through():
     assert {kind: set(names) for kind, names in gg._KWARGS_PASSTHROUGH.items()} == PASSTHROUGH
 
 
-def test_kwargs_keys_and_stack_keys_never_compete():
-    """A shape is tuned one way or the other; both lookups on one key would make the result order-dependent."""
+def test_kwargs_rows_on_stack_keys_hold_no_group_member():
+    """A key of the `_STACK_KEYS` group may also have a `_KWARGS_KEYS` row, but only with knobs outside the group: the
+    group then resolves its own members as it does without the row, so the result cannot depend on which lookup
+    runs first."""
+    members = {"nt": gg._STACK_NT, "nn": gg._STACK_NT, "vk": gg._STACK_VK}
     for kind, rows in gg._KWARGS_KEYS.items():
-        assert not set(rows) & set(gg._STACK_KEYS.get(kind, {})), kind
+        for row in set(rows) & set(gg._STACK_KEYS.get(kind, {})):
+            assert not set(rows[row]) & set(members[kind]), (kind, row)
 
 
 @pytest.mark.parametrize("kind", ["nt", "nn"])
@@ -209,10 +213,19 @@ def test_a_half_height_grid_key_meets_the_launcher_gate(kind, row):
     """The NT launcher refuses nt_half without persist, nt_ovl, head_pipe and a one-chunk epilogue, and on a tile
     whose waves hold an odd number of 16-row fragments or whose half-height grid reads as many fragments per
     sub-step as it runs matrix ops. A key only fires on the tile `pick(*row)` gives (`_key_fits`), so every key that
-    sets nt_half meets all of them there."""
+    sets nt_half meets all of them there.
+
+    A row on a `_STACK_KEYS` key holds no member of the group
+    (`test_kwargs_rows_on_stack_keys_hold_no_group_member`), so there persist, nt_ovl and head_pipe come from the
+    group's own resolution of that key, which fires only on the tile it was measured on."""
     keyed = gg._KWARGS_KEYS[kind][row]
     pick = gg._pick_config if kind == "nt" else gg._pick_config_nn
-    tile_m, tile_n, _tile_k, m_warp, n_warp, _nb = pick(*row)
+    cfg = pick(*row)
+    group = gg._STACK_KEYS.get(kind, {}).get(row)
+    if group is not None:
+        assert cfg == group["cfg"], (cfg, group["cfg"])
+        keyed = {**{n: group.get(n, gg._STACK_OFF[n]) for n in gg._STACK_NT}, **keyed}
+    tile_m, tile_n, _tile_k, m_warp, n_warp, _nb = cfg
     tile_m, tile_n = keyed.get("BLOCK_M") or tile_m, keyed.get("BLOCK_N") or tile_n
     m_warp, n_warp = keyed.get("m_warp") or m_warp, keyed.get("n_warp") or n_warp
     m_rep, n_rep = tile_m // m_warp // 16, tile_n // n_warp // 16
