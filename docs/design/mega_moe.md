@@ -154,25 +154,36 @@ $W_2$ again, since $z = a W_2^\top$ is exactly the GEMM output the standard path
 No extra memory together with no extra GEMM work is not possible for a norm whose input is a GEMM output; an
 MoE without the norm never needs the row.
 
-**Hiding the dy dispatch (planned).** The dispatch is exposed because the dgrad reads `dl2`, which the norm's
-backward can only produce once the row's dy has landed. What needs the whole row, though, is only two scalars per
-row: $c$ and the routing-weight gradient, both from the dot $g \cdot s$. The rest is elementwise:
+**Hiding the dy dispatch.** The dispatch is exposed when the dgrad reads `dl2` from a separate norm pass that can
+only start once every dy row has landed. On a balanced pool the gfx950 backward instead runs dispatch, norm and dgrad
+as one launch (`dispatch_post_norm_dgrad_bf16_flydsl_kernel`, the dispatch kernel's `nn_pn` layout), with the same
+comm + GEMM structure as the standard path's dispatch + dgrad:
 
-$$\partial z = (1 + w) \odot (\alpha\, g - \beta\, s), \qquad \alpha = r\,p, \quad \beta = r^3 c$$
+1. each dgrad tile waits for its expert's dy rows, then runs the norm's backward on its share of the pool block's
+   rows (1/n_blocks of the 256; four rows per pass, the whole workgroup on each): `dl2`, the routing-weight
+   gradient and a partial of the norm weight's gradient;
+2. it publishes its share to a per-block count, waits for the block's other tiles, and runs the unchanged NN tile on
+   the block's `dl2`.
 
-So the norm's backward splits in two, and the dispatch + dgrad kernel keeps its comm + GEMM structure, as in the
-standard path:
+Measured on MI355X (8 GPUs, T 4096 per rank, top 8), dispatch + norm + dgrad, ms:
 
-1. once an expert's rows land, a small role computes the two scalars of each row of a pool block (one pass over
-   $g$ and $s$, nothing H-wide written) and sets a per-block ready flag;
-2. the dgrad tiles wait on their block's flag and build the A operand on the fly: each K step loads a $g$ tile and
-   an $s$ tile and combines them with the per-row $\alpha$, $\beta$ and the per-column $(1 + w)$ before the MFMAs.
+| Shape (hidden / inter, experts per rank) | fused launch | dispatch-only + norm kernel + dgrad | standard dispatch + dgrad |
+|---|---|---|---|
+| 4096 / 4096, 16, even routing | 1.73 | 1.95 | 1.26 |
+| 2048 / 1024, 8, even routing | 0.79 | 0.84 | 0.52 |
+| 4096 / 4096, 16, skewed | 9.86 | 8.98 | 7.01 |
+| 2048 / 1024, 8, skewed | 3.09 | 2.03 | 1.19 |
 
-The dispatch then hides behind the GEMM as it does without the norm, with no extra FLOPs and no `dl2` buffer for the
-dgrad; the costs are a second A-operand load per K step and a few VALU operations per element in the inner loop.
-dW2 builds its operand the same way, or reads a `dl2` the dgrad writes as a side output. Fusing the dispatch with the
-whole norm (without the dgrad) does not pay: the experts' rows land close together, so the norm has little to hide
-behind, and it is worth at most the norm's own time.
+The in-tile norm runs at one workgroup per CU (the GEMM's LDS) and loses to the separate norm kernel when a pool is
+much larger than an even split (many tiles), so each rank picks the path from its pool's row count, which is on the
+host already: fused up to 1.5x an even split (tokens x top-k + a 256-row block per expert), the separate norm
+kernel above it. Both paths use the same dispatch, so ranks may pick differently.
+
+Building `dl2` inside the dgrad's A load instead (only `(p, r, c)` per row from the norm pass, the dy and L2 rows
+streamed through registers) was measured too: it is 1.4-2.4x slower, because the elementwise work repeats for each
+of the block's N tiles (16 for inter 4096), the register-path loader costs more than the tile's direct LDS copy, and
+the tile was already at its register limit. A persistent launch (comm blocks plus task-queue workers) was about 12%
+faster on even routing but needed 128-row dgrad tiles to fit its registers, which lost more under skew.
 
 **Unequal token counts.** The reduce at the token's rank walks the symmetric buffer's capacity, the token
 count rounded up to 128, and reads the routing table for every slot. A call with fewer tokens than that

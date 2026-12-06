@@ -27,7 +27,9 @@ from primus_turbo.flydsl.mega.bf16.dispatch_prologue_kernel import (
 )
 from primus_turbo.flydsl.mega.bf16.ep_intranode import (
     _BLOCK_THREADS,
+    POST_NORM_BWD_LDS_FLOATS,
     dispatch_bf16_tile,
+    post_norm_bwd_rows,
     spin_until_flag_reaches,
 )
 from primus_turbo.flydsl.mega.bf16.gemm_bf16_kernel import (
@@ -59,7 +61,14 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     make_value_attrs,
     xcd_remap_pid,
 )
-from primus_turbo.flydsl.utils.prims import _readfirstlane_i32, cast, ceildiv, ld
+from primus_turbo.flydsl.utils.prims import (
+    _readfirstlane_i32,
+    atomic_add,
+    cast,
+    ceildiv,
+    ld,
+    memory_fence,
+)
 
 
 @ASTRewriter.transform
@@ -72,6 +81,74 @@ def _wait_for_expert(thread_index, dispatch_flag_base, flag_idx, dispatch_expect
 
 def _i64_base(tensor):
     return fx.arith.ArithValue(arith.index_cast(fx.T.i64, extract_base_index(tensor)), signed=True)
+
+
+@ASTRewriter.transform
+def _post_norm_dgrad_prologue(
+    thread_index,
+    lds,
+    block_m,
+    block_n,
+    token_buffer_ptr,
+    num_recv,
+    POOL_ROW_TO_RECV_TOKEN,
+    NORM_L2,
+    NORM_RSTD,
+    NORM_ROUTE_WEIGHT,
+    NORM_WEIGHT,
+    NORM_DL2,
+    NORM_GRAD_GATE,
+    NORM_DW_PARTIAL,
+    NORM_BLOCK_READY,
+    rank,
+    *,
+    BLOCK_M,
+    hidden_size,
+    n_blocks,
+    has_dw,
+):
+    """A post-norm dgrad tile's prologue, once its expert's dy rows have landed: the norm's backward on this
+    tile's slice of the pool block's rows (dl2, grad_gate, a dw partial), published to the block's count; then
+    wait for the block's other slices, so the whole block's dl2 is in memory for the tile's A operand."""
+    rows_per_tile = ceildiv(BLOCK_M, n_blocks)
+    first = fx.Int32(rows_per_tile) * block_n
+    left = fx.Int32(BLOCK_M) - first
+    count = arith.select(left < fx.Int32(rows_per_tile), left, fx.Int32(rows_per_tile))
+    count = arith.select(count < fx.Int32(0), fx.Int32(0), count)
+    post_norm_bwd_rows(
+        thread_index,
+        lds.red,
+        block_m * fx.Int32(BLOCK_M) + first,
+        count,
+        block_m * fx.Int32(n_blocks) + block_n,
+        token_buffer_ptr,
+        num_recv,
+        create_buffer_resource(POOL_ROW_TO_RECV_TOKEN, max_size=True),
+        _i64_base(NORM_L2),
+        _i64_base(NORM_DL2),
+        create_buffer_resource(NORM_RSTD, max_size=True),
+        create_buffer_resource(NORM_ROUTE_WEIGHT, max_size=True),
+        create_buffer_resource(NORM_WEIGHT, max_size=False, num_records_bytes=hidden_size * 2),
+        _i64_base(NORM_GRAD_GATE),
+        _i64_base(NORM_DW_PARTIAL),
+        hidden_size,
+        has_dw,
+    )
+    # publish the slice once its dl2 stores retired, then wait for the block's other slices
+    block_ready_base = _i64_base(NORM_BLOCK_READY)
+    fx.rocdl.s_waitcnt(0)
+    fx.gpu.barrier()
+    fx.rocdl.s_waitcnt(0)
+    fx.gpu.barrier()
+    if thread_index == fx.Int32(0):
+        atomic_add(block_ready_base, block_m, fx.Int64(1))
+        spin_until_flag_reaches(
+            block_ready_base, block_m, fx.Int64(n_blocks), "agent", rank, "post_norm_slices"
+        )
+    fx.rocdl.s_waitcnt(0)
+    fx.gpu.barrier()
+    # the block's dl2 came from other CUs (other XCDs too): drop stale L1 / L2 lines before the tile reads it
+    memory_fence(order="acquire", scope="agent")
 
 
 @functools.lru_cache(maxsize=256)
@@ -95,9 +172,13 @@ def _make_kernel(
     num_experts=0,
     num_max_tokens_per_rank=0,
     num_topk=0,
+    has_dw=False,
 ):
     K = hidden_size
     is_tn = layout == "tn"
+    # "nn_pn": the post norm's L2 dgrad; each tile first runs the norm's backward on its slice of the pool
+    # block's rows (dl2, grad_gate, a dw partial), then, once the block's slices are done, dl2 @ w2[e]
+    is_nn_pn = layout == "nn_pn"
     # "dispatch": the comm blocks and one block that waits for every sender; no GEMM role
     is_dispatch_only = layout == "dispatch"
     num_experts_per_rank = num_experts // num_ranks
@@ -110,6 +191,7 @@ def _make_kernel(
         BLOCK_N,
         chunk_stride=lds_chunk_stride,
         num_lds_row_idx_entries=NUM_LDS_ROW_IDX_ENTRIES if is_tn else 0,
+        num_red_floats=POST_NORM_BWD_LDS_FLOATS if is_nn_pn else 0,
     )
     assert num_max_pool_tokens % BLOCK_M == 0, "num_max_pool_tokens must be a multiple of BLOCK_M"
     if is_tn:
@@ -123,7 +205,7 @@ def _make_kernel(
     elif is_dispatch_only:
         n_blocks = worst_case_tiles = 0
     else:
-        gemm_tile = functools.partial(gemm_bf16_tile, layout, pair_n=not out_fp16)
+        gemm_tile = functools.partial(gemm_bf16_tile, "nn" if is_nn_pn else layout, pair_n=not out_fp16)
         # the tile takes a 64- or 128-column tail (n_tail below); other remainders have no feed variant
         assert out_features % BLOCK_N in (0, 64, 128), (
             f"out_features % BLOCK_N must be 0, 64 or 128, got {out_features % BLOCK_N}"
@@ -155,6 +237,14 @@ def _make_kernel(
         num_row_idx_entries: fx.Int32,
         DISPATCH_PARITY: fx.Tensor,
         DISPATCH_EXPECTED: fx.Tensor,
+        NORM_L2: fx.Tensor,
+        NORM_RSTD: fx.Tensor,
+        NORM_ROUTE_WEIGHT: fx.Tensor,
+        NORM_WEIGHT: fx.Tensor,
+        NORM_DL2: fx.Tensor,
+        NORM_GRAD_GATE: fx.Tensor,
+        NORM_DW_PARTIAL: fx.Tensor,
+        NORM_BLOCK_READY: fx.Tensor,
     ):
         thread_index = fx.thread_idx.x
         block_index, _b, _c = fx.block_idx
@@ -172,6 +262,7 @@ def _make_kernel(
             token_dtype=TOKEN_DTYPE,
         )
         dispatch_flag_base = workspace.get_dispatch_flag_ptr()
+        token_buffer_ptr = workspace.get_dispatch_token_buffer_ptr()
         dispatch_token_buffer = make_bf16_fp16_tile_tensor(
             workspace.get_dispatch_token_buffer_ptr(), fx.Int64(0), workspace.num_max_recv_tokens * K
         )
@@ -335,23 +426,68 @@ def _make_kernel(
                 row_idx_ptr = fx.inttoptr(
                     row_idx_ptr_ty, _readfirstlane_i32(pool_row_to_recv_token_base + row_idx_byte_offset)
                 )
-                gemm_tile(
-                    dispatch_token_buffer,
-                    B_tile,
-                    C_tile,
-                    fx.Int32(BLOCK_M),
-                    c_n,
-                    lds,
-                    fx.Int32(0),
-                    block_n,
-                    K=K,
-                    BLOCK_M=BLOCK_M,
-                    BLOCK_N=BLOCK_N,
-                    out_fp16=out_fp16,
-                    nt_vmcnt=nt_vmcnt,
-                    n_tail=out_features % BLOCK_N,
-                    a_row_idx=fx.Tensor(fx.make_view(row_idx_ptr, fx.make_layout(BLOCK_M, 1))),
-                )
+                if const_expr(is_nn_pn):
+                    _post_norm_dgrad_prologue(
+                        thread_index,
+                        lds,
+                        block_m,
+                        block_n,
+                        token_buffer_ptr,
+                        int(workspace.num_max_recv_tokens),
+                        POOL_ROW_TO_RECV_TOKEN,
+                        NORM_L2,
+                        NORM_RSTD,
+                        NORM_ROUTE_WEIGHT,
+                        NORM_WEIGHT,
+                        NORM_DL2,
+                        NORM_GRAD_GATE,
+                        NORM_DW_PARTIAL,
+                        NORM_BLOCK_READY,
+                        rank,
+                        BLOCK_M=BLOCK_M,
+                        hidden_size=hidden_size,
+                        n_blocks=n_blocks,
+                        has_dw=has_dw,
+                    )
+                    # A = the pool block's dl2 rows (dense, in pool order)
+                    gemm_tile(
+                        make_bf16_fp16_tile_tensor(
+                            _i64_base(NORM_DL2),
+                            cast(block_m, fx.T.i64) * fx.Int64(BLOCK_M * K * 2),
+                            BLOCK_M * K,
+                        ),
+                        B_tile,
+                        C_tile,
+                        fx.Int32(BLOCK_M),
+                        c_n,
+                        lds,
+                        fx.Int32(0),
+                        block_n,
+                        K=K,
+                        BLOCK_M=BLOCK_M,
+                        BLOCK_N=BLOCK_N,
+                        out_fp16=out_fp16,
+                        nt_vmcnt=nt_vmcnt,
+                        n_tail=out_features % BLOCK_N,
+                    )
+                else:
+                    gemm_tile(
+                        dispatch_token_buffer,
+                        B_tile,
+                        C_tile,
+                        fx.Int32(BLOCK_M),
+                        c_n,
+                        lds,
+                        fx.Int32(0),
+                        block_n,
+                        K=K,
+                        BLOCK_M=BLOCK_M,
+                        BLOCK_N=BLOCK_N,
+                        out_fp16=out_fp16,
+                        nt_vmcnt=nt_vmcnt,
+                        n_tail=out_features % BLOCK_N,
+                        a_row_idx=fx.Tensor(fx.make_view(row_idx_ptr, fx.make_layout(BLOCK_M, 1))),
+                    )
 
     grid_size = num_dispatch_cu + (TOTAL if is_tn else 1 if is_dispatch_only else worst_case_tiles * n_blocks)
     return dispatch_grouped_gemm_kernel, grid_size
@@ -433,9 +569,18 @@ def _compiled_dispatch_grouped_gemm(
     num_max_tokens_per_rank: fx.Constexpr[int],
     num_topk: fx.Constexpr[int],
     stream: fx.Stream,
+    NORM_L2=None,
+    NORM_RSTD=None,
+    NORM_ROUTE_WEIGHT=None,
+    NORM_WEIGHT=None,
+    NORM_DL2=None,
+    NORM_GRAD_GATE=None,
+    NORM_DW_PARTIAL=None,
+    NORM_BLOCK_READY=None,
+    has_dw: fx.Constexpr[bool] = False,
 ):
-    # layout_code: 0=nt, 1=nn, 2=tn, 3=dispatch only; tn uses 2 XCDs, nt/nn use 8
-    layout = ("nt", "nn", "tn", "dispatch")[int(layout_code)]
+    # layout_code: 0=nt, 1=nn, 2=tn, 3=dispatch only, 4=nn with the post norm's backward; tn uses 2 XCDs, others 8
+    layout = ("nt", "nn", "tn", "dispatch", "nn_pn")[int(layout_code)]
     num_xcd = 2 if layout == "tn" else 8
     # bump epoch on device (expected += num_ranks) before the GEMM; same-stream makes it visible
     _make_epoch_bump(int(num_ranks))(DISPATCH_PARITY, DISPATCH_EXPECTED).launch(
@@ -461,6 +606,7 @@ def _compiled_dispatch_grouped_gemm(
         num_experts=int(num_experts),
         num_max_tokens_per_rank=int(num_max_tokens_per_rank),
         num_topk=int(num_topk),
+        has_dw=bool(has_dw),
     )
     kernel(
         INPUT_TOKENS,
@@ -483,8 +629,20 @@ def _compiled_dispatch_grouped_gemm(
         num_row_idx_entries,
         DISPATCH_PARITY,
         DISPATCH_EXPECTED,
+        # layouts without the post norm: any device tensor fills its arguments
+        *(DISPATCH_PARITY if t is None else t for t in (NORM_L2, NORM_RSTD, NORM_ROUTE_WEIGHT, NORM_WEIGHT)),
+        *(DISPATCH_PARITY if t is None else t for t in (NORM_DL2, NORM_GRAD_GATE, NORM_DW_PARTIAL)),
+        DISPATCH_PARITY if NORM_BLOCK_READY is None else NORM_BLOCK_READY,
         value_attrs=make_value_attrs(2, 0, "512,512"),
     ).launch(grid=(grid_size, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream)
+
+
+_NORM_ARGS = ("L2", "RSTD", "ROUTE_WEIGHT", "WEIGHT", "DL2", "GRAD_GATE", "DW_PARTIAL", "BLOCK_READY")
+
+
+def _no_post_norm(handle: DispatchHandle) -> dict:
+    """The post-norm arguments of a launch without the post norm: any device tensor fills them."""
+    return {**{f"NORM_{name}": handle.num_tile_blocks for name in _NORM_ARGS}, "has_dw": False}
 
 
 def dispatch_grouped_gemm_bf16_flydsl_kernel(
@@ -591,6 +749,7 @@ def dispatch_grouped_gemm_bf16_flydsl_kernel(
         num_max_tokens_per_rank=int(symm.num_max_tokens_per_rank),
         num_topk=int(symm.num_topk),
         stream=torch.cuda.current_stream(),
+        **_no_post_norm(handle),
     )
     return output, symm.dispatch_token_buffer, handle
 
@@ -646,5 +805,101 @@ def dispatch_only_bf16_flydsl_kernel(x: torch.Tensor, handle: DispatchHandle) ->
         num_max_tokens_per_rank=int(symm.num_max_tokens_per_rank),
         num_topk=int(symm.num_topk),
         stream=torch.cuda.current_stream(),
+        **_no_post_norm(handle),
     )
     return symm.dispatch_token_buffer
+
+
+# comm blocks of the dispatch + post-norm dgrad launch (not autotuned: its per-block counters are per call)
+_NUM_DISPATCH_CU_POST_NORM_DGRAD = 32
+
+
+def dispatch_post_norm_dgrad_bf16_flydsl_kernel(
+    dy: torch.Tensor,
+    handle: DispatchHandle,
+    l2: torch.Tensor,
+    rstd: torch.Tensor,
+    dispatch_weights: torch.Tensor,
+    norm_weight: torch.Tensor,
+    w2: torch.Tensor,
+    need_norm_weight_grad: bool,
+):
+    """The post norm's L2 dgrad with the dy dispatch in the same launch, as the standard path's dispatch + dgrad:
+    each dgrad tile first runs the norm's backward on its slice of its pool block's rows (dl2, the routing-weight
+    gradient and a dw partial), then, once all the block's slices are done, the plain NN tile on the block's dl2. Returns ``(grad_act, dl2, grad_gate, d_norm_weight)``:
+    ``dl2 @ w2[e]`` per pool block, dl2 (for dW2), the routing-weight gradient per pool row (f32) and the norm
+    weight's gradient (None without ``need_norm_weight_grad``)."""
+    symm = get_symm_buffer_for_mega_moe()
+    assert dy.dtype == torch.bfloat16 and l2.dtype == torch.bfloat16 and w2.dtype == torch.bfloat16
+    hidden_size = dy.size(1)
+    assert hidden_size == int(symm.hidden), f"dy hidden {hidden_size} != SymmBuffer hidden {int(symm.hidden)}"
+    buffer_bytes = (symm.num_max_recv_tokens + 1) * hidden_size * 2
+    assert buffer_bytes <= 2**31 - 1, "dispatch token buffer exceeds 2 GiB"
+    G, K, N = w2.shape
+    assert K == hidden_size, f"w2 hidden {K} != dy hidden {hidden_size}"
+    BM, BN = 256, 256
+    rows = l2.shape[0]
+    n_blocks = (N + BN - 1) // BN
+    worst_tiles = int(symm.num_max_pool_tokens) // BM
+    grad_act = torch.empty((rows, N), dtype=torch.bfloat16, device=l2.device)
+    dl2 = torch.empty_like(l2)
+    grad_gate = torch.empty(rows, dtype=torch.float32, device=l2.device)
+    # one f32 partial row per tile; tiles past the real blocks never write theirs
+    dw_partial = (
+        torch.zeros((worst_tiles * n_blocks, hidden_size), dtype=torch.float32, device=l2.device)
+        if need_norm_weight_grad
+        else grad_gate
+    )
+    block_ready = torch.zeros(worst_tiles, dtype=torch.int64, device=l2.device)
+    _compiled_dispatch_grouped_gemm.fn(
+        dy.contiguous().view(torch.int32),
+        handle.expert_send_dst_rank,
+        handle.expert_send_count,
+        handle.expert_send_offset,
+        handle.dispatched_token_idx,
+        symm.get_sym_buffer(),
+        flyc.from_torch_tensor(w2.reshape(G * K, N).contiguous()),
+        grad_act,
+        handle.tile_to_expert,
+        handle.num_tile_blocks,
+        handle.num_tokens_per_expert_prefix,
+        handle.num_tokens_per_expert,
+        handle.pool_row_to_recv_token,
+        symm._dispatch_chunk_counter,
+        N,
+        0,
+        0,
+        handle.pool_row_to_recv_token.numel(),
+        DISPATCH_PARITY=symm._dispatch_parity,
+        DISPATCH_EXPECTED=symm._dispatch_expected,
+        out_features=int(N),
+        hidden_size=int(hidden_size),
+        num_max_pool_tokens=int(symm.num_max_pool_tokens),
+        BLOCK_M=BM,
+        BLOCK_N=BN,
+        num_comm=int(handle.expert_send_dst_rank.numel()),
+        GROUP_M=4,
+        layout_code=4,
+        trans_c=False,
+        G=0,
+        out_fp16=False,
+        num_ranks=int(symm.num_ranks),
+        rank=int(symm.rank),
+        num_dispatch_cu=_NUM_DISPATCH_CU_POST_NORM_DGRAD,
+        nt_vmcnt=3,
+        num_experts=int(symm.num_experts),
+        num_max_tokens_per_rank=int(symm.num_max_tokens_per_rank),
+        num_topk=int(symm.num_topk),
+        stream=torch.cuda.current_stream(),
+        NORM_L2=l2,
+        NORM_RSTD=rstd,
+        NORM_ROUTE_WEIGHT=dispatch_weights,
+        NORM_WEIGHT=norm_weight.contiguous(),
+        NORM_DL2=dl2,
+        NORM_GRAD_GATE=grad_gate,
+        NORM_DW_PARTIAL=dw_partial,
+        NORM_BLOCK_READY=block_ready,
+        has_dw=bool(need_norm_weight_grad),
+    )
+    d_norm_weight = dw_partial.sum(0).to(norm_weight.dtype) if need_norm_weight_grad else None
+    return grad_act, dl2, grad_gate, d_norm_weight
