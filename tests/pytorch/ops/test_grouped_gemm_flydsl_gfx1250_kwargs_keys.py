@@ -142,6 +142,15 @@ def test_kwargs_keys_and_stack_keys_never_compete():
         assert not set(rows) & set(gg._STACK_KEYS.get(kind, {})), kind
 
 
+@pytest.mark.parametrize("kind", ["nt", "nn"])
+def test_every_key_with_the_half_height_grid_sets_nt_c1(kind):
+    """The NT launcher refuses nt_half without nt_c1, under which the half-height wave grid writes wrong output on
+    skewed routing, so no forward or dgrad key may ask for that combination."""
+    for row, keyed in gg._KWARGS_KEYS[kind].items():
+        if keyed.get("nt_half"):
+            assert keyed.get("nt_c1", 0) > 0, row
+
+
 @pytest.mark.parametrize("kind, name, n, k", SHAPES, ids=_IDS)
 def test_a_key_names_only_entry_point_arguments(kind, name, n, k):
     """Every knob is a tuning argument of its entry point, with an integer value.
