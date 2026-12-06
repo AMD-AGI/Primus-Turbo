@@ -97,12 +97,20 @@ def pick_config(M: int, N: int, K: int, beta1: bool = False) -> MXGemmConfig:
     return C(256, 256, 2, 2, 2, 2, persist=True) if beta1 and cfg.kpair == 1 else cfg
 
 
+# Muse Spark's grouped-M experts with K = 4096: fc1 fwd (8192, 4096) and fc2 fwd / dgrad (4096, 4096). 2 x 2 clusters
+# are 5-7 % faster than 2 x 4 at 512 rows per expert and ~2 % at 1024 under uniform routing (within -3 % .. +4 % under
+# skewed routing); fc1 dgrad (K = 8192) keeps 2 x 4, where 2 x 2 is 1-12 % slower.
+_GROUPED_M_C22 = frozenset({(8192, 4096), (4096, 4096)})
+
+
 def pick_grouped_config(mode: int, N: int, K: int, bf16_out: bool = True) -> MXGemmConfig:
     """Routed experts. ``GROUPED_M`` (fwd / dgrad, ``N`` x ``K`` per expert): from K = 2048 the deep kpair-1
     pipeline in clusters of 2 m x 4 n tiles (B multicast inside an expert), else persistent kpair 2.
     ``VARIABLE_K`` (wgrad into ``[G, M, N]``): persistent, in 2x2 clusters except a narrow N into bf16
     (N <= 2048: 1x1)."""
     if mode == GROUPED_M:
+        if (N, K) in _GROUPED_M_C22:
+            return C(256, 256, 4, 1, 2, 2)
         return C(256, 256, 4, 1, 2, 4) if K >= 2048 else C(256, 256, 2, 2, 1, 4, persist=True)
     if mode != VARIABLE_K:
         raise ValueError(f"pick_grouped_config: mode {mode} is not GROUPED_M or VARIABLE_K")
