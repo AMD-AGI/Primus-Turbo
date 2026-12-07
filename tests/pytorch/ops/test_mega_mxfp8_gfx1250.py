@@ -104,9 +104,10 @@ def _ref_cols(t, h):
     return out[2], R.pack_scales(out[3])
 
 
-def _cols(c, P, shuffled):
-    """A column copy's written part (the pool's ``P`` tokens): codes in row-major order, packed scales."""
-    codes = R.unpreshuffle_b16(c[0].cpu()) if shuffled else c[0].cpu()
+def _cols(c, P):
+    """A column copy's written part (the pool's ``P`` tokens): codes in row-major order (from the GEMM layout's
+    16x16 blocks), packed scales."""
+    codes = R.unpreshuffle_b16(c[0].cpu())
     return codes[:, :P], c[1].cpu()[:, : P // 128]
 
 
@@ -154,37 +155,34 @@ def check_stages(group, T, H, I, E, topk, seed, skew=False):
 
     W1, W1t = MX._weights(w1)[:2], MX._weights(w1)[2:]
     W2, W2t = MX._weights(w2)[:2], MX._weights(w2)[2:]
+    L = MX._LAYOUT  # both copies in 16x16 blocks, as the grouped path's recipes ask
     # forward: rows quantized from bf16 x by the grouped path's gather-quant
-    xr = Q.grouped_gather_quant_mxfp8(x_recv, rmap, lens, offs, total_m=P)
-    xr_mega = MX._send(x, h, 0, cols=False)  # the forward's rows once more: what the dispatch delivered
+    xr = Q.grouped_gather_quant_mxfp8(x_recv, rmap, lens, offs, total_m=P, layout=L)
+    xr_mega = MX._send(x, h, cols=False)  # the forward's rows once more: what the dispatch delivered
     _eq(xr_mega[0][:P], xr[0][:P], "x rows")
     _eq(xr_mega[1].view(-1)[: P * H // 32], xr[1].view(-1)[: P * H // 32], "x row scales")
     r_l1 = gemm(xr, W1)
     _eq(l1, r_l1, "l1")
-    act = Q.grouped_glu_quant_mxfp8(r_l1, dw, lens, offs, "silu", None, layout=Q.SHUF_COL)
-    for got, want, what in zip(_cols(act_col, P, True), _cols(act[2:4], P, True), ("act columns", "scales")):
+    act = Q.grouped_glu_quant_mxfp8(r_l1, dw, lens, offs, "silu", None, layout=L)
+    for got, want, what in zip(_cols(act_col, P), _cols(act[2:4], P), ("act columns", "scales")):
         _eq(got, want, what)
     # the column copy of x for dW1, from the dispatched fp8 rows
-    for got, want, what in zip(_cols(x_col, P, True), _ref_cols(x_recv, h), ("x columns", "x column scales")):
+    for got, want, what in zip(_cols(x_col, P), _ref_cols(x_recv, h), ("x columns", "x column scales")):
         _eq(got, want, what)
     # backward
-    dyr = Q.grouped_gather_quant_mxfp8(dy_recv, rmap, lens, offs, total_m=P)
-    gp, *g = Q.grouped_dglu_quant_mxfp8(gemm(dyr, W2t), r_l1, dw, lens, offs, "silu", None)
+    dyr = Q.grouped_gather_quant_mxfp8(dy_recv, rmap, lens, offs, total_m=P, layout=L)
+    gp, *g = Q.grouped_dglu_quant_mxfp8(gemm(dyr, W2t), r_l1, dw, lens, offs, "silu", None, layout=L)
     _eq(grad_gate, gp, "grad_gate")
     _eq(gl_row[0][:P], g[0][:P], "grad_l1 rows")
     _eq(gl_row[1].view(-1)[: P * 2 * I // 32], g[1].view(-1)[: P * 2 * I // 32], "grad_l1 row scales")
-    for got, want, what in zip(
-        _cols(gl_col, P, False), _cols(g[2:4], P, False), ("grad_l1 columns", "scales")
-    ):
+    for got, want, what in zip(_cols(gl_col, P), _cols(g[2:4], P), ("grad_l1 columns", "scales")):
         _eq(got, want, what)
     if world == 1:
         _eq(y, _fold(gemm(act, W2), h, T), "y")
         _eq(dx, _fold(gemm(g, W1t), h, T), "dx")
         _eq(gtw, _gate_scatter(gp, h, T, topk), "grad_topk_weights")
-    dy_col = MX._send(dy, h, MX._COLS_A)[2:]  # the backward's own dispatch of dy, again (same pool)
-    for got, want, what in zip(
-        _cols(dy_col, P, False), _ref_cols(dy_recv, h), ("dy columns", "dy column scales")
-    ):
+    dy_col = MX._send(dy, h)[2:]  # the backward's own dispatch of dy, again (same pool)
+    for got, want, what in zip(_cols(dy_col, P), _ref_cols(dy_recv, h), ("dy columns", "dy column scales")):
         _eq(got, want, what)
     _eq(dW2, wgrad(dy_col, (act[2], act[3])), "dW2")
     _eq(dW1, wgrad((g[2], g[3]), x_col), "dW1")

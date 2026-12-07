@@ -44,9 +44,8 @@ from primus_turbo.flydsl.quantization import mxfp8_quant_gfx1250 as Q
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
 from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import _version_keyed_weight_prep
 
-# The quantizer's ``layout`` for a column copy: row-major codes as a wgrad's A operand (MX_A), 16x16 blocks as its
-# B operand (MX_B). Row copies are A operands.
-_COLS_A, _COLS_B = 0, Q.SHUF_COL
+# The quantizer's ``layout``: both copies in 16x16 blocks, the MX GEMM's operand layout (MX_A / MX_B).
+_LAYOUT = Q.SHUF_ROW | Q.SHUF_COL
 
 
 # local experts the dispatch-only launch's waiting workgroup has a lane for (``dispatch_gemm_kernel``)
@@ -109,7 +108,7 @@ def _weights(w: torch.Tensor) -> tuple:
     return _version_keyed_weight_prep(w, "_mega_mx1250_prep", prep)
 
 
-def _send(t: torch.Tensor, handle: DispatchHandle, cols_layout: int, cols: bool = True) -> tuple:
+def _send(t: torch.Tensor, handle: DispatchHandle, cols: bool = True) -> tuple:
     """Quantize ``t [T, H]`` by rows, dispatch them to the experts' ranks and gather the rows that landed here
     into pool order: ``(rows, scales, columns, scales)`` (the columns None without ``cols``)."""
     q, s = Q.quant_mxfp8_rows(t.contiguous())
@@ -122,7 +121,7 @@ def _send(t: torch.Tensor, handle: DispatchHandle, cols_layout: int, cols: bool 
         handle.num_tokens_per_expert_prefix,
         total_m=handle.pool_row_to_route.numel(),
         cols=cols,
-        layout=cols_layout,
+        layout=_LAYOUT,
     )
     return out[:4]
 
@@ -157,7 +156,7 @@ def stage1_forward(x, w1, group, topk_idx, topk_weights, save_bwd: bool = True):
         )
     check_combine_capacity(x.shape[0], topk_idx.shape[-1], x.shape[1])
     handle, dispatch_weights = run_dispatch_prologue(x, w1, group, topk_idx, topk_weights)
-    xr, sxr, xc, sxc = _send(x, handle, _COLS_B, cols=save_bwd)
+    xr, sxr, xc, sxc = _send(x, handle, cols=save_bwd)
     W1, sW1, _, _ = _weights(w1)
     l1 = _grouped(xr, sxr, W1, sW1, handle)
     return l1, dispatch_weights, handle, ((xc, sxc) if save_bwd else None), None
@@ -175,7 +174,7 @@ def stage2_forward(l1, w2, handle, topk_idx, dispatch_weights, activation, save_
         handle.num_tokens_per_expert_prefix,
         act,
         clamp,
-        layout=_COLS_B,
+        layout=_LAYOUT,
         cols=save_bwd,
     )
     W2, sW2, _, _ = _weights(w2)
@@ -190,7 +189,7 @@ def stage2_backward(grad_y, l1, dispatch_weights, w2, handle, act_col, activatio
     act, clamp = glu_form(activation)
     handle = DispatchHandle(*handle)
     dw2 = act_col is not None
-    dr, sdr, dc, sdc = _send(grad_y.to(torch.bfloat16), handle, _COLS_A, cols=dw2)
+    dr, sdr, dc, sdc = _send(grad_y.to(torch.bfloat16), handle, cols=dw2)
     _, _, W2t, sW2t = _weights(w2)
     grad_gate, gr, sgr, gc, sgc, *_ = Q.grouped_dglu_quant_mxfp8(
         _grouped(dr, sdr, W2t, sW2t, handle),
@@ -200,7 +199,7 @@ def stage2_backward(grad_y, l1, dispatch_weights, w2, handle, act_col, activatio
         handle.num_tokens_per_expert_prefix,
         act,
         clamp,
-        layout=_COLS_A,
+        layout=_LAYOUT,
     )
     return (gr, sgr), (gc, sgc), grad_gate, (_wgrad((dc, sdc), act_col, handle, dw2_out) if dw2 else None)
 
