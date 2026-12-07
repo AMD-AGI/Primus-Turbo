@@ -18,6 +18,23 @@ def _plain(a, w, b, resid, gate):
     return (resid.float() + y.float() * gate).to(resid.dtype)
 
 
+def _plain_fused_multiply_add(a, w, b, resid, gate):
+    """``resid + y * gate`` rounded to fp32 once, as a fused multiply-add computes it (exact product in fp64)."""
+    y = torch.nn.functional.linear(a, w, b)
+    return (resid.double() + y.double() * gate.double()).float().to(resid.dtype)
+
+
+def _assert_forward_matches(out, a, w, b, resid, gate):
+    """Bit for bit, per element, either the eager expression (product and sum rounded to fp32 separately) or its fused
+    multiply-add (one rounding): whether the kernel's ``r + y * g`` is contracted depends on the Triton / ROCm
+    toolchain, and the two differ in the last bit of a few elements of a large output."""
+    with torch.no_grad():
+        eager = _plain(a, w, b, resid, gate)
+        fused = _plain_fused_multiply_add(a, w, b, resid, gate)
+    assert out.shape == eager.shape and out.dtype == eager.dtype
+    assert bool(((out == eager) | (out == fused)).all())
+
+
 def _inputs(device, B=3, S=24, D=32, Fd=48, bias=True):
     torch.manual_seed(0)
     mk = lambda *s: torch.randn(*s, device=device, dtype=torch.bfloat16)
@@ -39,7 +56,7 @@ def test_forward_and_gradients_match_the_plain_expression(device, bias):
     new_in = [t.detach().clone().requires_grad_() if t is not None else None for t in (a, w, b, resid, gate)]
     out_ref = _plain(*ref_in)
     out_new = ffn_down_gated_residual(*new_in)
-    assert torch.equal(out_new, out_ref)  # forward bitwise: same rounding points
+    _assert_forward_matches(out_new, *(t.detach() if t is not None else None for t in ref_in))
     g = torch.randn_like(out_ref)
     out_ref.backward(g)
     out_new.backward(g)
@@ -166,7 +183,7 @@ def _check_against_plain(a, w, b, resid, gate, tol=2e-2):
     new_in = [t.detach().clone().requires_grad_() if t is not None else None for t in (a, w, b, resid, gate)]
     out_ref = _plain(*ref_in)
     out_new = ffn_down_gated_residual(*new_in)
-    assert torch.equal(out_new, out_ref)
+    _assert_forward_matches(out_new, *(t.detach() if t is not None else None for t in ref_in))
     g = torch.randn_like(out_ref)
     out_ref.backward(g)
     out_new.backward(g)
