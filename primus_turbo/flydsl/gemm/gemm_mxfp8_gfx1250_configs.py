@@ -12,7 +12,8 @@
 ###############################################################################
 
 """Static configs of the gfx1250 MXFP8 GEMMs (``gemm_mxfp8_kernel_gfx1250``): dense per (M, N, K), the routed
-experts' grouped-M and variable-K modes per shape class. Measured on MI455X (DSv3 shapes); no runtime autotune."""
+experts' grouped-M and variable-K modes per shape class. Measured on MI455X at the shapes of the models named
+below; no runtime autotune."""
 
 from typing import NamedTuple
 
@@ -24,8 +25,13 @@ class MXGemmConfig(NamedTuple):
     """One kernel instance: a ``tile_m x tile_n`` block per workgroup of 2x2 waves, ``num_buffers`` LDS slots of
     ``kpair`` 128-wide K steps each, and a ``cluster_m x cluster_n`` workgroup cluster that multicasts the shared A
     (along N) and B (along M) tiles (1x1: none). ``persist``: persistent workgroups, which load the next tile during
-    the stores (beta = 1 into bf16: the old C's first rows too); it needs 2 slots of kpair 2 (else the call
-    raises), and a call with fp32 out, or beta = 1 into partial N tiles, runs non-persistent."""
+    the stores (beta = 1 into bf16: the old C's first rows too); it needs 2 slots of kpair 2, or ``epi_priv``
+    (else the call raises), and a call with fp32 out, or beta = 1 into partial N tiles, runs non-persistent.
+    ``epi_priv`` (persistent routed experts into bf16 without beta = 1; 2 to 4 slots of kpair 1): each wave stages
+    its C rows in private 16-row blocks past the slots and stores whole rows from there, without a workgroup
+    barrier, while the next tile's loads fill the slots. ``refill_next`` (with ``epi_priv``): the refills past a
+    tile's last K step load the next tile's first K steps, so the slot ring keeps turning across tiles. ``sched``:
+    ``SCHED_*`` bits (scheduling only: the same results)."""
 
     tile_m: int = 256
     tile_n: int = 256
@@ -34,7 +40,31 @@ class MXGemmConfig(NamedTuple):
     cluster_m: int = 2
     cluster_n: int = 2
     persist: bool = False
+    epi_priv: bool = False
+    refill_next: bool = False
+    sched: int = 0
 
+
+# ``MXGemmConfig.sched``: bits that move the loads, waits, barriers and stores of ``_launch_gemm_mxfp8``, never
+# what it computes: a config's results are bitwise the same with or without them.
+SCHED_NEXT_LOAD_IN_FLIGHT = 1 << 3  # persistent: the next tile's first load stays in flight over the stores
+SCHED_SPREAD_READS = 1 << 4  # a fragment group's reads go one per two WMMAs instead of in one run
+SCHED_STATIC_SLOTS = 1 << 7  # epi_priv without refill_next (tiles start at slot 0): static read addresses
+SCHED_RING_SYNC = 1 << 8  # refill_next in clusters: meet at the drain start, multicast refills in step
+SCHED_IDLE_DEAD_WAVES = 1 << 9  # a wave with no valid row runs the loads and barriers only
+SCHED_SPLIT_STEP = 1 << 10  # a K step of three A groups x two B halves: fewer live fragments
+SCHED_IDLE_DEAD_HALVES = 1 << 11  # (with SCHED_IDLE_DEAD_WAVES) also a wave's dead second m half
+SCHED_ASYNC_STORES = 1 << 16  # epi_priv variable-K: a wave's last C blocks stored asynchronously from LDS
+SCHED_KEEP_STORE_REGS = 1 << 17  # (with SCHED_ASYNC_STORES) the earlier stores keep their registers
+SCHED_STAGE_AHEAD = 1 << 18  # (with SCHED_ASYNC_STORES) a block is staged before the previous one goes out
+SCHED_RING_NO_BARRIER = 1 << 19  # refill_next: a tile whose first K steps came on the ring skips a barrier
+SCHED_DRAIN_NO_FENCE = (
+    1 << 20
+)  # refill_next: the last drain step leaves the next tile's loads to its prologue
+SCHED_FIRST_STEP_SETS_C = 1 << 21  # refill_next: a tile without a steady loop writes C in its first K step
+SCHED_CARRY_DECODE = 1 << 22  # persistent: the next tile's decode is carried into its iteration
+SCHED_PROLOGUE_CLUSTER = 1 << 27  # clusters: the prologue meets the cluster instead of the workgroup
+SCHED_NT_STORES = 1 << 28  # epi_priv: C stores with the non-temporal hint
 
 C = MXGemmConfig
 # (M, N, K) -> the fastest config measured where it is not ``pick_config``'s grid-fill rule. The table holds the
@@ -104,11 +134,66 @@ def pick_config(M: int, N: int, K: int, beta1: bool = False) -> MXGemmConfig:
 _GROUPED_M_C22 = frozenset({(8192, 4096), (4096, 4096)})
 
 
-def pick_grouped_config(mode: int, N: int, K: int, bf16_out: bool = True, M: int = 0) -> MXGemmConfig:
-    """Routed experts. ``GROUPED_M`` (fwd / dgrad, ``N`` x ``K`` per expert): from K = 2048 the deep kpair-1
+# Routed experts with a measured config: (GROUPED_M, N, K, G) with b [G, N, K], keyed by rows = m_out // G, or
+# (VARIABLE_K, M, N, G) with out [G, M, N], keyed by rows = T // G (T: the column copies' 128-padded tokens) ->
+# [(row bound, config), ...], the first bound at or above the call's rows. The row copies put m_out up to 32 rows
+# per expert above the routed rows, and T up to 127 tokens per expert.
+_ANY_ROWS = 1 << 30
+# Kimi K3.1 Pro: 224 local experts (896 at EP 4), fc1 (6144, 3584), fc2 (3584, 3072); 293 / 585 / 1170 rows per
+# expert at micro-batch 1 / 2 / 4. The experts' m tiles are few and the mainloop is bound by its tile loads, so:
+# - tile heights that waste fewer rows past each expert's end: two 192-row tiles for 293 rows, two 320-row tiles
+#   for 585 (the 320-row K step reads three A groups x two B halves to stay within the registers);
+# - persistent workgroups in 2 x 4 clusters (B multicast within an expert): a tile's expert decode and first
+#   loads overlap the previous tile's epilogue;
+# - epi_priv + refill_next: the write-back needs no workgroup barrier and the slot ring keeps loading across the
+#   tile boundary, with the cluster in step at the drain (SCHED_RING_SYNC);
+# - the wgrad (3 / 5 / 10 K steps a tile at 293 / 585 / 1170 rows) overlaps most of its C write-back with the
+#   next tile (SCHED_ASYNC_STORES); at 293 rows the tile's fixed costs are cut further (first K step writes C,
+#   decode carried, no drain fence, non-temporal C stores); 4 x 2 / 2 x 4 clusters cut the operand traffic.
+_RING = dict(persist=True, epi_priv=True, refill_next=True)
+_R192 = C(
+    192, 256, 4, 1, 2, 4, **_RING, sched=SCHED_RING_SYNC | SCHED_IDLE_DEAD_WAVES | SCHED_IDLE_DEAD_HALVES
+)
+_R320 = C(320, 256, 3, 1, 2, 4, **_RING, sched=SCHED_SPLIT_STEP | SCHED_RING_SYNC)
+_R320_C18 = _R320._replace(cluster_m=1, cluster_n=8)  # 293 rows: one m tile an expert, the cluster along N
+_S320 = C(320, 256, 3, 1, 2, 4, persist=True, epi_priv=True, sched=SCHED_SPLIT_STEP | SCHED_STATIC_SLOTS)
+_P256 = C(256, 256, 2, 2, 2, 4, persist=True, sched=SCHED_NEXT_LOAD_IN_FLIGHT | SCHED_SPREAD_READS)
+_R256 = C(256, 256, 4, 1, 2, 4, **_RING, sched=SCHED_RING_SYNC)
+_ASYNC = SCHED_ASYNC_STORES | SCHED_KEEP_STORE_REGS | SCHED_STAGE_AHEAD
+_SHORT = SCHED_FIRST_STEP_SETS_C | SCHED_NT_STORES  # tiles of 3 K steps: their fixed cost
+_W293_FC1 = C(
+    256, 256, 3, 1, 2, 2, **_RING, sched=_ASYNC | _SHORT | SCHED_DRAIN_NO_FENCE | SCHED_PROLOGUE_CLUSTER
+)
+_W293_FC2 = C(
+    256, 256, 3, 1, 2, 4, **_RING, sched=_ASYNC | _SHORT | SCHED_RING_NO_BARRIER | SCHED_CARRY_DECODE
+)
+_W3 = C(256, 256, 3, 1, 2, 2, **_RING, sched=SCHED_RING_SYNC | _ASYNC)
+_W4_C42 = C(256, 256, 4, 1, 4, 2, **_RING, sched=SCHED_RING_SYNC)
+_GROUPED_TABLE: dict = {
+    (GROUPED_M, 6144, 3584, 224): [(384, _R192), (768, _R320), (_ANY_ROWS, _S320)],  # fc1 fwd
+    (GROUPED_M, 3584, 6144, 224): [(384, _R320_C18), (768, _R320), (_ANY_ROWS, _P256)],  # fc1 dgrad
+    (GROUPED_M, 3584, 3072, 224): [(384, _R320_C18), (768, _R320), (_ANY_ROWS, _P256)],  # fc2 fwd
+    (GROUPED_M, 3072, 3584, 224): [(384, _R320_C18), (768, _R320), (_ANY_ROWS, _R256)],  # fc2 dgrad
+    (VARIABLE_K, 6144, 3584, 224): [(512, _W293_FC1), (768, _W3), (_ANY_ROWS, _W4_C42)],  # fc1 wgrad
+    (VARIABLE_K, 3584, 3072, 224): [(512, _W293_FC2), (_ANY_ROWS, _W3._replace(cluster_n=4))],  # fc2 wgrad
+}
+
+
+def pick_grouped_config(
+    mode: int, N: int, K: int, bf16_out: bool = True, M: int = 0, G: int = 0, beta1: bool = False
+) -> MXGemmConfig:
+    """Routed experts, ``N`` x ``K`` the entry point's (grouped-M: ``M`` = m_out; variable-K: ``K`` = the token
+    bound T, ``M`` = the out rows, 0 = unknown), ``G`` experts. A shape in ``_GROUPED_TABLE`` takes its entry when
+    the call writes bf16 without accumulating, as the entries were measured (the row bounds are host values: no
+    sync); else the rule. ``GROUPED_M`` (fwd / dgrad, ``N`` x ``K`` per expert): from K = 2048 the deep kpair-1
     pipeline in clusters of 2 m x 4 n tiles (B multicast inside an expert), else persistent kpair 2.
     ``VARIABLE_K`` (wgrad into ``[G, M, N]``): persistent, in 2x2 clusters except a narrow N into bf16
-    (N <= 2048: 1x1). ``M``: the wgrad out's rows (variable-K; 0 = unknown)."""
+    (N <= 2048: 1x1)."""
+    if G and bf16_out and not beta1:
+        key, rows = ((mode, N, K, G), M // G) if mode == GROUPED_M else ((mode, M, N, G), K // G)
+        for bound, cfg in _GROUPED_TABLE.get(key, ()):
+            if rows <= bound:
+                return cfg
     if mode == GROUPED_M:
         if (N, K) in _GROUPED_M_C22:
             return C(256, 256, 4, 1, 2, 2)

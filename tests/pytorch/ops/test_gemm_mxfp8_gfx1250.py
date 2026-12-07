@@ -13,7 +13,13 @@ import math
 import pytest
 import torch
 
-from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import DENSE, pick_config
+from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import (
+    DENSE,
+    GROUPED_M,
+    VARIABLE_K,
+    pick_config,
+    pick_grouped_config,
+)
 from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import MXGemmConfig as C
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from tests.pytorch.ref.mxfp8_ref import (
@@ -111,7 +117,7 @@ def _production_kernels():
             cfg = pick_config(M, N, K, beta1=acc and dt == BF16)
             step = 128 * cfg.kpair
             const = KM.constexprs(DENSE, cfg, M, N, 1, K % step != 0, dt == F32, acc)
-            cm, cn, persist = const[4], const[5], const[-2]
+            cm, cn, persist = const[4], const[5], const[12]
             nt = 3 * cn  # odd multiples of the cluster: the entry point keeps it
             mt = cm * (2 * (150 // (cm * nt)) + 1 if persist else 3)
             m, n = mt * cfg.tile_m - 100, nt * cfg.tile_n - (48 if N % cfg.tile_n else 0)
@@ -246,6 +252,96 @@ def test_grouped_gemm_mxfp8_variable_k(G, N, kinds):
         grouped_gemm_mxfp8_variable_k_gfx1250(a, sa, b, sb, offs, out_dtype=dt, out=out, accumulate=acc)
         _eq(out, (ref + c0.float()) if acc else ref)
         check()
+
+
+# Kimi K3.1 Pro's routed experts: 224 local experts (896 at EP 4), fc1 (6144, 3584), fc2 (3584, 3072), 293 / 585 /
+# 1170 rows per expert at micro-batch 1 / 2 / 4, the tuned configs of ``pick_grouped_config``.
+KIMI_G = 224
+KIMI_LINEARS = ((6144, 3584), (3584, 3072))
+KIMI_ROWS = (293, 585, 1170)
+
+
+def _kimi_kernels():
+    """{constexprs: (mode, config, N, K / out rows, rows per expert)}: the distinct kernels the Kimi configs
+    compile to, each with the smallest whole-tile N (variable-K: and out rows) that compiles to the production
+    call's constexprs. Grouped-M K is cut to 1024 (8 K steps: past the slot ring, so the refills carry over to the
+    next tile)."""
+    kernels = {}
+    for rows in KIMI_ROWS:
+        for n_out, k_in in KIMI_LINEARS:
+            for N, K in ((n_out, k_in), (k_in, n_out)):  # fwd, dgrad
+                cfg = pick_grouped_config(GROUPED_M, N, K, True, KIMI_G * rows, G=KIMI_G)
+                const = KM.constexprs(GROUPED_M, cfg, KIMI_G * rows, N, KIMI_G, False, False, False)
+                n = next(
+                    t * 256
+                    for t in range(1, N // 256 + 1)
+                    if KM.constexprs(GROUPED_M, cfg, 0, t * 256, KIMI_G, False, False, False) == const
+                )
+                kernels.setdefault(const, (GROUPED_M, cfg, n, 1024, rows))
+            # wgrad into [G, n_out, k_in] over the column copies' 128-padded tokens (the table's rows: T // G)
+            T = KIMI_G * (-(-rows // 128) * 128)
+            cfg = pick_grouped_config(VARIABLE_K, k_in, T, True, n_out, G=KIMI_G)
+            const = KM.constexprs(VARIABLE_K, cfg, n_out, k_in, KIMI_G, True, False, False)
+            m, n = next(
+                (mt * 256, nt * 256)
+                for mt in range(1, n_out // 256 + 1)
+                for nt in range(1, k_in // 256 + 1)
+                if KM.constexprs(VARIABLE_K, cfg, mt * 256, nt * 256, KIMI_G, True, False, False) == const
+            )
+            kernels.setdefault(const, (VARIABLE_K, cfg, n, m, rows))
+    return kernels
+
+
+KIMI = sorted(_kimi_kernels().values(), key=lambda c: (c[0], c[4], c[2], c[3])) if is_gfx1250() else []
+
+
+def _kimi_lens(rows, seed):
+    """224 ragged row counts around ``rows``: every 7th expert empty, every 13th one row, the rest 0.25 to 1.75
+    times ``rows``."""
+    g = torch.Generator().manual_seed(seed)
+    lens = ((torch.rand(KIMI_G, generator=g) * 1.5 + 0.25) * rows).round().int().tolist()
+    for e in range(0, KIMI_G, 7):
+        lens[e] = 0
+    for e in range(3, KIMI_G, 13):
+        lens[e] = 1
+    return lens
+
+
+@pytest.mark.parametrize(
+    "mode, cfg, N, km, rows",
+    KIMI,
+    ids=[
+        f"{('vark', 'grouped')[c[0] == GROUPED_M]}{c[4]}_t{c[1].tile_m}_n{c[2]}_{'mk'[c[0] == GROUPED_M]}{c[3]}"
+        for c in KIMI
+    ],
+)
+def test_grouped_gemm_mxfp8_kimi(mode, cfg, N, km, rows):
+    """Every kernel the Kimi K3.1 Pro configs compile to, at its production constexprs: 224 ragged experts (empty
+    ones, one row, partial tiles; wgrad: odd counts of 128 tokens), bitwise against the exact result in a guarded
+    out, and again bit for bit into a NaN-filled out."""
+    lens = _kimi_lens(rows, seed=rows + N + km)
+    if mode == GROUPED_M:
+        a, sa, b, sb, offs, offs_p, ref = _grouped(lens, N, km, seed=rows)
+
+        def call(out):
+            return grouped_gemm_mxfp8_gfx1250(a, sa, b, sb, offs, offs_p, sum(lens), out=out, config=cfg)
+
+        shape = (sum(lens), N)
+    else:
+        a, sa, b, sb, offs, ref = _vk(lens, km, N, seed=rows)
+
+        def call(out):
+            return grouped_gemm_mxfp8_variable_k_gfx1250(a, sa, b, sb, offs, out=out, config=cfg)
+
+        shape = (KIMI_G, km, N)
+    out, check = _guarded(shape, BF16)
+    call(out)
+    _eq(out, ref)
+    check()
+    again, check = _guarded(shape, BF16)
+    call(again)
+    assert torch.equal(again, out)
+    check()
 
 
 def test_gemm_mxfp8_deterministic():
