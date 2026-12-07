@@ -30,8 +30,6 @@ from primus_turbo.pytorch.kernels.rope.dit_qk_norm_rope_impl import (
     split_streams,
 )
 from primus_turbo.pytorch.kernels.rope.qk_rmsnorm_rope_across_heads_impl import (
-    SUPPORTED_HD,
-    SUPPORTED_N,
     qk_rmsnorm_rope_across_heads_check,
 )
 from primus_turbo.pytorch.kernels.rope.qk_rmsnorm_rope_impl import (
@@ -356,7 +354,7 @@ class _QKRMSNormRoPEAcrossHeadsFunction(torch.autograd.Function):
         )
         ctx.save_for_backward(qkv, gamma_q, gamma_k, cos, sin, rq, rk)
         ctx.mark_non_differentiable(rq, rk)
-        return q, k, qkv[:, 2 * SUPPORTED_N :], rq, rk
+        return q, k, qkv[:, 2 * (qkv.shape[1] // 3) :], rq, rk
 
     @staticmethod
     def backward(ctx, dq, dk, dv, _drq, _drk):
@@ -371,21 +369,21 @@ class _QKRMSNormRoPEAcrossHeadsFunction(torch.autograd.Function):
 def qk_rmsnorm_rope_across_heads(qkv, gamma_q, gamma_k, freqs_cos, freqs_sin, eps=1e-6):
     """RMSNorm over all heads of q and k, then interleaved RoPE, on a packed QKV (Wan DiT self-attention).
 
-    Only one shape is supported: q, k and v of 5120 channels each with head dim 128 (the kernels are specialised to it);
-    anything else raises ``ValueError``.
+    q, k and v have N channels each (N = heads * HD); the RoPE head dim HD comes from the freqs. HD must be even and
+    divide N, and N is at most 16384 (one program holds a row); anything else raises ``ValueError``.
 
     Args:
-        qkv: ``[T, 3 * 5120]`` BF16 CUDA tensor with unit channel stride, ``T = B * S``.
-        gamma_q, gamma_k: ``[5120]`` RMSNorm weights of q and k (one dtype), on qkv's device.
-        freqs_cos, freqs_sin: ``[1, S, 1, 128]`` RoPE tables (any float dtype), on qkv's device.
+        qkv: ``[T, 3 * N]`` BF16 CUDA tensor with unit channel stride, ``T = B * S``.
+        gamma_q, gamma_k: ``[N]`` RMSNorm weights of q and k (one dtype), on qkv's device.
+        freqs_cos, freqs_sin: ``[1, S, 1, HD]`` RoPE tables (any float dtype), on qkv's device.
         eps: RMSNorm epsilon.
 
     Returns:
-        ``(q, k, v)``: q and k ``[T, 5120]`` BF16 (norm + RoPE applied), v a ``[T, 5120]`` view of qkv.
+        ``(q, k, v)``: q and k ``[T, N]`` BF16 (norm + RoPE applied), v a ``[T, N]`` view of qkv.
     """
     qk_rmsnorm_rope_across_heads_check(qkv, gamma_q, gamma_k, freqs_cos, freqs_sin, eps)
-    S = freqs_cos.shape[1]
-    cos2 = freqs_cos.reshape(S, SUPPORTED_HD).contiguous()
-    sin2 = freqs_sin.reshape(S, SUPPORTED_HD).contiguous()
+    S, HD = freqs_cos.shape[1], freqs_cos.shape[3]
+    cos2 = freqs_cos.reshape(S, HD).contiguous()
+    sin2 = freqs_sin.reshape(S, HD).contiguous()
     q, k, v, _rq, _rk = _QKRMSNormRoPEAcrossHeadsFunction.apply(qkv, gamma_q, gamma_k, cos2, sin2, float(eps))
     return q, k, v

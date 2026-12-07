@@ -4,24 +4,34 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Triton kernels: fused QK RMSNorm (across all heads, N = 5120) + interleaved RoPE, forward and backward (Wan DiT self-attention).
+"""Triton kernels: fused QK RMSNorm (across all heads of q or k, N channels) + interleaved RoPE (head dim HD), forward and backward
+(Wan DiT self-attention). N and HD are ``tl.constexpr`` arguments; one program holds a whole row of N channels (BLOCK, the next
+power of two).
 
 Math (diffusers ``WanAttnProcessor`` as torch.compile numerics): ``q_out = rope(rmsnorm(q) * gamma_q)`` (k likewise), RoPE pairs
 (even, odd): ``out_e = a*cos - b*sin``, ``out_o = a*sin + b*cos`` with ``cos = freqs_cos[..., 0::2]``, ``sin = freqs_sin[..., 1::2]``;
-fp32 math, one bf16 rounding at the store (no rounding between norm and RoPE). The norm is over all 5120 channels of q (or k), unlike
+fp32 math, one bf16 rounding at the store (no rounding between norm and RoPE). The norm is over all N channels of q (or k), unlike
 the per-head norm of ``fused_qkv_rmsnorm_rope``.
 """
 
 import triton
 import triton.language as tl
 
-N = tl.constexpr(5120)
-HD = tl.constexpr(128)
-
 
 @triton.jit
 def qk_rmsnorm_rope_across_heads_fwd_kernel(
-    x_ptr, x_stride, g_ptr, cos_ptr, sin_ptr, out_ptr, rstd_ptr, S, eps, N: tl.constexpr, BLOCK: tl.constexpr
+    x_ptr,
+    x_stride,
+    g_ptr,
+    cos_ptr,
+    sin_ptr,
+    out_ptr,
+    rstd_ptr,
+    S,
+    eps,
+    N: tl.constexpr,
+    HD: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     s = row % S
@@ -61,6 +71,7 @@ def qk_rmsnorm_rope_across_heads_bwd_kernel(
     T,
     S,
     N: tl.constexpr,
+    HD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)

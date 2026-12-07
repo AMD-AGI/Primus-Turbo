@@ -25,10 +25,12 @@ def _inputs(T=8, S=4):
 @pytest.mark.parametrize(
     "mutate, match",
     [
-        (lambda a: (a[0][:, :N],) + a[1:], "qkv must be \\[T, 15360\\]"),
+        (lambda a: (a[0][:, :-1],) + a[1:], "qkv must be \\[T, 3 \\* N\\]"),
         (lambda a: (a[0].float(),) + a[1:], "bfloat16"),
         (lambda a: a[:1] + (a[1][:10],) + a[2:], "gamma_q"),
-        (lambda a: a[:3] + (a[3][:, :, :, :64], a[4][:, :, :, :64]), "freqs"),
+        (lambda a: a[:3] + (a[3][:, :, :, :63], a[4][:, :, :, :63]), "even"),
+        (lambda a: a[:3] + (a[3][:, :, :, :96], a[4][:, :, :, :96]), "divide N"),
+        (lambda a: a[:3] + (a[3][0], a[4][0]), "freqs"),
         (lambda a: (a[0][:6],) + a[1:], "multiple of S"),
     ],
 )
@@ -64,3 +66,14 @@ def test_fake_implementations_have_the_registered_shapes():
             d, d, d, qkv, g, g, cos, cos, rq, rk
         )
         assert dqkv.shape == qkv.shape and dgq.shape == dgk.shape == (N,)
+
+
+def test_fake_implementations_follow_the_channel_count():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        qkv = torch.empty(8, 3 * 1536, dtype=torch.bfloat16)
+        g = torch.empty(1536, dtype=torch.bfloat16)
+        cos = torch.empty(4, 64)
+        q, k, _, _ = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads(qkv, g, g, cos, cos, 1e-6)
+        assert q.shape == k.shape == (8, 1536)

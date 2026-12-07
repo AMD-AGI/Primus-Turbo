@@ -4,8 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""qk_rmsnorm_rope_across_heads: fp32-reference accuracy, bitwise equality with the bare kernel launches, guards,
-non-contiguous gradients, a large shape, and torch.compile tracing (no graph break, same gradients)."""
+"""qk_rmsnorm_rope_across_heads: fp32-reference accuracy over channel counts and head dims, bitwise equality with the bare
+kernel launches, guards, non-contiguous gradients, a large shape, and torch.compile tracing (no graph break, same
+gradients)."""
 
 import pytest
 import torch
@@ -16,7 +17,9 @@ from primus_turbo.pytorch.kernels.rope import (  # noqa: E402
 )
 from primus_turbo.pytorch.ops.rope import qk_rmsnorm_rope_across_heads  # noqa: E402
 
-N, HD = 5120, 128
+N, HD = 5120, 128  # Wan 14B; the default shape of the tests below
+# (N, HD): Wan 14B, Wan 1.3B, head dim 64, a power-of-two N, a small N, the largest N
+SHAPES = [(5120, 128), (1536, 128), (3072, 64), (2048, 128), (256, 32), (16384, 128)]
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
@@ -25,7 +28,7 @@ class _BareKernelsFn(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, qkv, gq, gk, cos, sin, eps):
-        S = cos.shape[1]
+        S, HD, N = cos.shape[1], cos.shape[3], qkv.shape[1] // 3
         cos2 = cos.reshape(S, HD).contiguous()
         sin2 = sin.reshape(S, HD).contiguous()
         q, rq = mod.fwd_one(qkv[:, :N], gq, cos2, sin2, S, eps)
@@ -37,6 +40,7 @@ class _BareKernelsFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dq, dk, dv):
         qkv, gq, gk, cos2, sin2, rq, rk = ctx.saved_tensors
+        N = qkv.shape[1] // 3
         dqkv = torch.empty_like(qkv)
         dgq = mod.bwd_one(dq, qkv[:, :N], gq, cos2, sin2, rq, ctx.S, dqkv[:, :N])
         dgk = mod.bwd_one(dk, qkv[:, N : 2 * N], gk, cos2, sin2, rk, ctx.S, dqkv[:, N : 2 * N])
@@ -44,7 +48,7 @@ class _BareKernelsFn(torch.autograd.Function):
         return dqkv, dgq, dgk, None, None, None
 
 
-def _inputs(B, S, freq_dtype=torch.bfloat16, seed=0):
+def _inputs(B, S, freq_dtype=torch.bfloat16, seed=0, N=N, HD=HD):
     g = torch.Generator(device="cuda").manual_seed(seed)
     r = lambda *shape, dtype=torch.bfloat16: torch.randn(
         *shape, device="cuda", dtype=torch.float32, generator=g
@@ -56,6 +60,7 @@ def _inputs(B, S, freq_dtype=torch.bfloat16, seed=0):
 
 
 def _ref(x, g, cos, sin, eps):
+    N, HD = x.shape[1], cos.shape[3]
     y = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps) * g.float()
     T, S = y.shape[0], cos.shape[1]
     y = y.view(T // S, S, N // HD, HD // 2, 2)
@@ -73,7 +78,7 @@ def _run(fn, args, dq, dk, dv):
     return q.detach(), k.detach(), v.detach(), qkv.grad.clone(), gq.grad.clone(), gk.grad.clone()
 
 
-def _grads(B, S, seed=1):
+def _grads(B, S, seed=1, N=N):
     g = torch.Generator(device="cuda").manual_seed(seed)
     return [
         torch.randn(B * S, N, device="cuda", dtype=torch.float32, generator=g).to(torch.bfloat16)
@@ -81,11 +86,12 @@ def _grads(B, S, seed=1):
     ]
 
 
+@pytest.mark.parametrize("N,HD", SHAPES, ids=[f"N{n}-HD{h}" for n, h in SHAPES])
 @pytest.mark.parametrize("freq_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("B,S", [(2, 64), (1, 640)])
-def test_matches_fp32_reference(B, S, freq_dtype):
-    args = _inputs(B, S, freq_dtype)
-    dq, dk, dv = _grads(B, S)
+def test_matches_fp32_reference(B, S, freq_dtype, N, HD):
+    args = _inputs(B, S, freq_dtype, N=N, HD=HD)
+    dq, dk, dv = _grads(B, S, N=N)
     q, k, v, dqkv, dgq, dgk = _run(qk_rmsnorm_rope_across_heads, args, dq, dk, dv)
     qkv, gq, gk, cos, sin = (a.detach().clone().requires_grad_() if a.requires_grad else a for a in args)
     rq, rk = _ref(qkv[:, :N], gq, cos, sin, 1e-6), _ref(qkv[:, N : 2 * N], gk, cos, sin, 1e-6)
@@ -100,6 +106,7 @@ def test_matches_fp32_reference(B, S, freq_dtype):
 
 @pytest.mark.parametrize("freq_dtype", [torch.bfloat16, torch.float32])
 def test_bitwise_equal_to_the_bare_kernel_launches_at_a_large_shape(freq_dtype):
+    """N = 5120 keeps its tuned launch; the op and the bare launches must agree bit for bit."""
     B, S = 4, 16384  # T = 65536 rows
     args = _inputs(B, S, freq_dtype)
     dq, dk, dv = _grads(B, S)
@@ -128,8 +135,12 @@ def test_guards_reject_unsupported_inputs():
     f = qk_rmsnorm_rope_across_heads
     with pytest.raises(ValueError, match="eps"):
         f(qkv, gq, gk, cos, sin, None)
-    with pytest.raises(ValueError, match="5120"):
-        f(qkv[:, :-128], gq, gk, cos, sin)
+    with pytest.raises(ValueError, match="3 \\* N"):
+        f(qkv[:, :-1], gq, gk, cos, sin)
+    with pytest.raises(ValueError, match="divide N"):
+        f(qkv[:, : 3 * 5100], gq[:5100], gk[:5100], cos, sin)  # 5100 is not a multiple of 128
+    with pytest.raises(ValueError, match="even"):
+        f(qkv[:, : 3 * 5103], gq[:5103], gk[:5103], cos[..., :63], sin[..., :63])
     with pytest.raises(ValueError, match="bfloat16"):
         f(qkv.detach().float(), gq, gk, cos, sin)
     with pytest.raises(ValueError, match="multiple"):
@@ -198,3 +209,9 @@ def test_torch_compile_traces_the_op_without_graph_breaks():
     ).norm() / ref.float().norm() < 1e-2  # bf16 elementwise epilogue rounds differently
     for p, r in zip(list(m.parameters()) + [x], ref_grads):
         assert (p.grad.float() - r.float()).norm() / r.float().norm() < 3e-2
+
+
+def test_a_channel_count_above_one_row_per_program_is_rejected():
+    qkv, gq, gk, cos, sin = _inputs(1, 8, N=16512, HD=128)
+    with pytest.raises(ValueError, match="16384"):
+        qk_rmsnorm_rope_across_heads(qkv, gq, gk, cos, sin)
