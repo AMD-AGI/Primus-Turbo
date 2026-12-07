@@ -63,6 +63,12 @@ def launch_vkblk_fp8_gfx1250(
     beta_one: Constexpr[int],
     group_m: Constexpr[int] = 4,
     kwin_max: Constexpr[int] = 4096,
+    direct: Constexpr[int] = 0,
+    d_ldc: Constexpr[int] = 0,
+    d_gsr: Constexpr[int] = 0,
+    d_halfp: Constexpr[int] = 0,
+    d_half: Constexpr[int] = 0,
+    d_nreal: Constexpr[int] = 0,
 ):
     a_cls, b_cls = _A_ID[a_id], _A_ID[b_id]
     elem_bytes = 1
@@ -93,7 +99,9 @@ def launch_vkblk_fp8_gfx1250(
     assert ARENA <= 320 * 1024, f"LDS arena {ARENA} B exceeds 320 KiB"
     n_ops = 2
 
-    kernel_name = f"moe_vkblk_fp8_gfx1250_w{kwin_max}_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}_nb{num_buffers}_a{a_id}{b_id}_b{beta_one}"
+    kernel_name = f"moe_vkblk_fp8_gfx1250_w{kwin_max}_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}_nb{num_buffers}_a{a_id}{b_id}_b{beta_one}" + (
+        f"_d{d_ldc}x{d_gsr}x{d_halfp}x{d_half}x{d_nreal}" if direct else ""
+    )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
     def kernel_vk(
@@ -309,13 +317,34 @@ def launch_vkblk_fp8_gfx1250(
         # epilogue: (old C tile via TDM into LDS) + scale * acc -> LDS -> TDM store
         fx.barrier()
         sC = _view(base_ptr, out_cls, (tile_m, C_ROW), (C_ROW, 1))
-        gtC = _gview(
-            gC_base,
-            fx.Int64(g) * fx.Int64(i32_m) * ldc64 + fx.Int64(blk_m) * ldc64 + fx.Int64(blk_n),
-            (tile_m, C_ROW),
-            (C_ROW, 1),
-        )
-        atomC = fx.rocdl.make_tdm_atom(gtC, [m_oob, tile_n], strides=[ldc64, None], num_warps=num_waves)
+        if const_expr(direct):
+            # PRIMUS_OSS_MOE_WG_DIRECT: the C tile goes straight into the unpadded [G, d_gsr, d_ldc] main_grad. The
+            # padded rows are halves of d_halfp rows (d_halfp % tile_m == 0), each holding d_half real rows; the
+            # store (and the beta = 1 load) is clipped to the real rows of the half and the d_nreal real columns
+            hb = blk_m // d_halfp
+            mr = blk_m - hb * d_halfp
+            dldc = fx.Int64(d_ldc)
+            gtC = _gview(
+                gC_base,
+                fx.Int64(g) * fx.Int64(d_gsr * d_ldc) + fx.Int64(hb * d_half + mr) * dldc + fx.Int64(blk_n),
+                (tile_m, C_ROW),
+                (C_ROW, 1),
+            )
+            # the box is C_ROW (> tile_n) columns wide: clip the columns at tile_n too, or the LDS row padding would
+            # be stored over the next tile's first columns
+            ncl = fx.Int32(d_nreal) - blk_n
+            ncl = (ncl < tile_n).select(ncl, fx.Int32(tile_n))
+            atomC = fx.rocdl.make_tdm_atom(
+                gtC, [fx.Int32(d_half) - mr, ncl], strides=[dldc, None], num_warps=num_waves
+            )
+        else:
+            gtC = _gview(
+                gC_base,
+                fx.Int64(g) * fx.Int64(i32_m) * ldc64 + fx.Int64(blk_m) * ldc64 + fx.Int64(blk_n),
+                (tile_m, C_ROW),
+                (C_ROW, 1),
+            )
+            atomC = fx.rocdl.make_tdm_atom(gtC, [m_oob, tile_n], strides=[ldc64, None], num_warps=num_waves)
         if const_expr(beta_one):
             fx.copy(atomC, gtC, sC)
             tdm_ops.tensor_wait(0)
@@ -364,6 +393,7 @@ def flyvkblk_fp8(
     *,
     kwin_max,
     check_windows=False,
+    direct=None,
 ):
     """out [G, OUT_M, OUT_N] bf16 contiguous (+)= per-expert lhsP[:, seg] @ rhsP[:, seg]^T.
     lhs_scale [OUT_M, P/32], rhs_scale [OUT_N, P/32] uint8 E8M0 (128x1 exponents x4). poffs_i32: [G+1] int32 padded
@@ -373,7 +403,12 @@ def flyvkblk_fp8(
     wrong scale bytes, so it must be a power of two (the TDM pad interval) bounding every window, and the arena
     must fit in LDS (kwin_max <= 8192 at the default tile). check_windows: verify the bound on the device offsets
     (one host sync) and raise ValueError if a window is longer."""
+    # direct = (ldc, gsr, halfp, half, nreal): out is the unpadded [G, gsr, ldc] buffer (see the kernel epilogue)
     assert out.dtype == torch.bfloat16 and out.is_contiguous()
+    if direct is not None:
+        assert out.numel() == (poffs_i32.numel() - 1) * direct[1] * direct[0]
+        assert direct[2] % tile[0] == 0 and OUT_M % direct[2] == 0 and direct[3] <= direct[2] and direct[4] <= OUT_N
+        assert (direct[0] * 2) % 16 == 0
     if kwin_max < 128 or kwin_max & (kwin_max - 1):
         raise ValueError(f"kwin_max={kwin_max} must be a power of two >= 128")
     if check_windows:
@@ -411,7 +446,9 @@ def flyvkblk_fp8(
         group_m,
         kwin_max,
     )
-    key = (tm, tn, tk, m_warp, n_warp, num_buffers, a_id, b_id, bo, group_m, kwin_max)
+    if direct is not None:
+        args = args + (1,) + tuple(int(v) for v in direct)
+    key = (tm, tn, tk, m_warp, n_warp, num_buffers, a_id, b_id, bo, group_m, kwin_max, direct)
     c = _COMPILED.get(key)
     if c is None:
         _COMPILED[key] = flyc.compile(launch_vkblk_fp8_gfx1250, *args)

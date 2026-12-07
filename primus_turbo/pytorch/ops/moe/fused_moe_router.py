@@ -49,13 +49,22 @@ class FusedGroupTopkRoutingWithAuxScoreFunction(torch.autograd.Function):
         ctx.logit_shape = logits.shape
         ctx.scaling_factor = scaling_factor
         ctx.score_function = score_function
-        return output_scores, output_probs, output_routing_map.bool()
+        routing_map = output_routing_map.bool()
+        # The bool routing map has no gradient: without this, autograd materializes a zero bool grad for it
+        # (a [tokens, experts] bool fill per layer, ~0.1 ms on gfx1250). g_score / g_probs are materialized below.
+        ctx.mark_non_differentiable(routing_map)
+        ctx.set_materialize_grads(False)
+        return output_scores, output_probs, routing_map
 
     @staticmethod
     def backward(ctx, g_score, g_probs, g_routing_map):
         logits, output_scores, output_topk_indices, output_probs, raw_topk_logits, output_routing_map = (
             ctx.saved_tensors
         )
+        if g_score is None:
+            g_score = torch.zeros_like(output_scores)
+        if g_probs is None:
+            g_probs = torch.zeros_like(output_probs)
         if g_score is not None and g_probs is not None:
             logits_grad = fused_moe_router_bkwd(
                 g_probs,

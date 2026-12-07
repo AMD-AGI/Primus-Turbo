@@ -102,6 +102,15 @@ assert W4_RING * W4_STAGE_B <= W4_OFF_DS
 assert W4_OFF_P + W4 * W4_P_B <= W4_OFF_K
 assert W4 * W4_EPI_B <= W4_LDS
 
+# XCD-local dQ atomics. The unsplit kernel's grid is (Hkv, Skv / 128, B) and the dispatcher
+# hands workgroups to the XCDs round-robin by linear id (x fastest), so when the XCD count divides
+# Hkv every workgroup that adds into one (batch, q head) dQ tile -- same x, same z, any y -- runs on
+# the same XCD and its atomics meet in that XCD's L2. Workgroup-scope fp32 atomics are then performed
+# in L2 instead of at the device coherence point: at b4 s8192 hq32 hkv8 the backward drops from
+# 4.90 to 3.59 ms on MI455X. The end-of-kernel release writes L2 back before k_dq_cvt reads the
+# workspace. The host enables it only for the unsplit kernel and Hkv % XCD_LOCAL_DQ == 0.
+XCD_LOCAL_DQ = 8
+
 # One shape rule for the host: the kv rows split into 128-row workgroup blocks, the queries into
 # 32-row pairs (and the 64-row tiles of k_delta / the dQ conversion).
 SEQLEN_KV_MULTIPLE = W4_BKV
@@ -109,7 +118,7 @@ SEQLEN_Q_MULTIPLE = 64
 
 
 def _dkdv_fused_impl(
-    PARTIAL, G_, Q, K, V, DO, LSE, DEL, DV_, DK, DQA, scale, Sq, Skv, Hq, Hkv, nqt, cshift, causal, B_, nsp
+    PARTIAL, WG_SCOPE, G_, Q, K, V, DO, LSE, DEL, DV_, DK, DQA, scale, Sq, Skv, Hq, Hkv, nqt, cshift, causal, B_, nsp
 ):
     """grid = (Hkv [* nsp], Skv / 128, B), block = 128 (4 waves). G_ (Hq / Hkv) is a Python int:
     the step -> (q pair, q head) split below is a shift and a mask, not a runtime division."""
@@ -340,7 +349,7 @@ def _dkdv_fused_impl(
                             p,
                             fx.as_ir_value(v),
                             llvm_dialect.AtomicOrdering.monotonic,
-                            syncscope=rocdl.SyncScope.Agent,
+                            syncscope=(getattr(rocdl.SyncScope, "Workgroup", "workgroup") if WG_SCOPE else rocdl.SyncScope.Agent),
                             alignment=4,
                         )
 
@@ -647,8 +656,10 @@ def _dkdv_fused_impl(
 
 
 @functools.lru_cache(maxsize=None)
-def _dkdv_fused_kernels(group: int):
-    """The fused kernels for one GQA group size (Hq / Hkv); it is baked into the code."""
+def _dkdv_fused_kernels(group: int, wg_scope: bool = False):
+    """The fused kernels for one GQA group size (Hq / Hkv); it is baked into the code.
+
+    wg_scope: the dQ atomics use workgroup scope instead of agent scope (see XCD_LOCAL_DQ)."""
 
     @flyc.kernel(name="k_flash_attn_bwd_dkdv_fused", known_block_size=[W4_THREADS, 1, 1])
     def k_dkdv_fused(
@@ -673,6 +684,7 @@ def _dkdv_fused_kernels(group: int):
     ):
         _dkdv_fused_impl(
             False,
+            wg_scope,
             group,
             Q,
             K,
@@ -719,6 +731,7 @@ def _dkdv_fused_kernels(group: int):
     ):
         _dkdv_fused_impl(
             True,
+            False,
             group,
             Q,
             K,
@@ -767,9 +780,10 @@ def launch_dkdv_fused(
     nhkv: fx.Int32,
     nb: fx.Int32,
     group: fx.Constexpr[int],
+    wg_scope: fx.Constexpr[bool],
     stream: fx.Stream,
 ):
-    _dkdv_fused_kernels(group)[0](
+    _dkdv_fused_kernels(group, wg_scope)[0](
         Q, K, V, DO, LSE, DEL, DV_, DK, DQA, scale, Sq, Skv, Hq, Hkv, nqt, cshift, causal, nb
     ).launch(grid=(nhkv, nblk, nb), block=(W4_THREADS, 1, 1), stream=stream)
 

@@ -347,6 +347,41 @@ def build_m_tile_tt(m_map, group_offs, block_m: int, upper: int) -> torch.Tensor
     return torch.cat((head, rec.reshape(-1).to(torch.int32)))
 
 
+# PRIMUS_TURBO_GG_MTILE_CACHE=1: the NT / NN entry points build the same ``build_m_tile_map`` (about six tiny
+# kernels: diff, ceil-div, cumsum, cat, int32 cast) on every call, although a grouped GEMM's forward (NT) and its
+# dgrad (NN) get the same ``group_offs`` object (saved for backward). Keep the map on ``group_offs`` itself, keyed by (block_m, scan flavour,
+# _version, data_ptr), so an in-place change of the offsets or a reused allocation rebuilds it. The map is a pure
+# function of ``group_offs`` and ``block_m``: same values, same kernel results.
+_MTILE_CACHE = __import__("os").getenv("PRIMUS_TURBO_GG_MTILE_CACHE", "0") == "1"
+
+
+def _m_tile_map_for(group_offs, tile_m: int, inkernel_scan) -> torch.Tensor:
+    def build():
+        return (
+            build_m_tile_map_offs_only(group_offs, tile_m)
+            if inkernel_scan
+            else build_m_tile_map(group_offs, tile_m)
+        )
+
+    if not _MTILE_CACHE:
+        return build()
+    key = (tile_m, bool(inkernel_scan), group_offs._version, group_offs.data_ptr())
+    cache = getattr(group_offs, "_flydsl_mtile_cache", None)
+    if cache is not None:
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+    buf = build()
+    try:
+        if cache is None:
+            cache = {}
+            group_offs._flydsl_mtile_cache = cache
+        cache[key] = buf
+    except (AttributeError, RuntimeError):
+        pass
+    return buf
+
+
 def _m_tile_tt_for(m_tiles, group_offs, block_m: int, upper: int) -> torch.Tensor:
     """The ``build_m_tile_tt`` table of a provenance-checked ``m_tiles``, built once and kept on that tensor."""
     want = _tt_off(group_offs.numel() - 1) + 8 * upper
@@ -832,11 +867,35 @@ def _launch_grouped_bf16_variable_k(
     _check_tdm_cache(tdm_load_cache, _TDM_TH_LOAD, "tdm_load_cache")
     _check_tdm_cache(tdm_store_cache, _TDM_TH_STORE, "tdm_store_cache")
 
+    # lds_pad >= 65536 (PRIMUS_TURBO_GG_NPOT_TILES): the high bits are a power-of-two pad interval in bytes
+    # for whichever operand rows are not a power of two wide (the TDM pad_interval must be one), the low bits
+    # its pad. Such a row holds row/VPI pad runs and the transpose reads add the runs ahead of their column;
+    # a power-of-two row keeps one run per row with the `_nn_b_pad` amount. Default: unchanged layout.
+    VPI = (lds_pad >> 16) if lds_pad >= 65536 else 0
+    lds_pad = (lds_pad & 0xFFFF) if VPI else lds_pad
     if lds_pad <= 0 or lds_pad % 16:
         raise ValueError(f"lds_pad must be a positive multiple of 16, got {lds_pad}")
     LDS_PAD = lds_pad
-    LDS_A_ROW = tile_m * EB + LDS_PAD
-    LDS_B_ROW = tile_n * EB + LDS_PAD
+    A_PI = VPI if (VPI and tile_m & (tile_m - 1)) else tile_m * EB
+    B_PI = VPI if (VPI and tile_n & (tile_n - 1)) else tile_n * EB
+    A_PAD = LDS_PAD if (not VPI or A_PI != tile_m * EB) else _nn_b_pad(tile_m, EB)
+    B_PAD = LDS_PAD if (not VPI or B_PI != tile_n * EB) else _nn_b_pad(tile_n, EB)
+    if VPI:
+        if VPI < 32 or VPI & (VPI - 1):
+            raise ValueError(f"npot lds_pad interval must be a power of two >= 32, got {VPI}")
+        if (warp_tile_m * EB) % A_PI or (warp_tile_n * EB) % B_PI:
+            raise ValueError(f"npot lds_pad interval {VPI} must divide each wave's A and B rows")
+        if accum or tdm_deal:
+            raise ValueError("npot lds_pad excludes accum and tdm_deal")
+
+    def _acol(c):
+        return c + (c // A_PI) * A_PAD
+
+    def _bcol(c):
+        return c + (c // B_PI) * B_PAD
+
+    LDS_A_ROW = _acol(tile_m * EB) if VPI else tile_m * EB + LDS_PAD
+    LDS_B_ROW = _bcol(tile_n * EB) if VPI else tile_n * EB + LDS_PAD
     STAGE_A = ((tile_k * LDS_A_ROW + 15) // 16) * 16
     STAGE_B = ((tile_k * LDS_B_ROW + 15) // 16) * 16
     PITCH = ((STAGE_A + STAGE_B + 1023) // 1024) * 1024
@@ -1149,14 +1208,14 @@ def _launch_grouped_bf16_variable_k(
             def _lv(ptr, shape, stride):
                 return fx.Tensor(fx.make_view(ptr, fx.make_layout(shape, stride)))
 
-            def _tdm(gt, rows, cols_b, stride, pad_interval, mask=None):
+            def _tdm(gt, rows, cols_b, stride, pad_interval, mask=None, pad_amount=None):
                 atom = fx.rocdl.make_tdm_atom(
                     gt,
                     [rows, cols_b],
                     strides=[stride, None],
                     num_warps=1,
                     pad_interval=pad_interval,
-                    pad_amount=LDS_PAD,
+                    pad_amount=LDS_PAD if const_expr(pad_amount is None) else pad_amount,
                     cache_modifier=tdm_load_cache,
                     early_timeout=True if const_expr(mask is None) else bool(mc_early),
                 )
@@ -1245,7 +1304,7 @@ def _launch_grouped_bf16_variable_k(
                     )
                     # Full width: the backed-off window is entirely valid columns, so there is
                     # nothing left for a dim-1 extent to clamp.
-                    atom = _tdm(gt, rem, fx.Int32(tile_m * EB), ldn_b, tile_m * EB, _mc_mask(mc_a_pat, rem))
+                    atom = _tdm(gt, rem, fx.Int32(tile_m * EB), ldn_b, A_PI, _mc_mask(mc_a_pat, rem), A_PAD)
                     fx.copy(atom, gt, _lv(pa, (tile_k, tile_m * EB), (LDS_A_ROW, 1)))
                 if wave == 1 % num_waves:
                     gt = _gv(
@@ -1254,20 +1313,37 @@ def _launch_grouped_bf16_variable_k(
                         (tile_k, tile_n * EB),
                         (ldk_b, 1),
                     )
-                    atom = _tdm(gt, rem, fx.Int32(tile_n * EB), ldk_b, tile_n * EB, _mc_mask(mc_b_pat, rem))
+                    atom = _tdm(gt, rem, fx.Int32(tile_n * EB), ldk_b, B_PI, _mc_mask(mc_b_pat, rem), B_PAD)
                     fx.copy(atom, gt, _lv(fx.add_offset(pa, STAGE_A), (tile_k, tile_n * EB), (LDS_B_ROW, 1)))
 
             wmb = wave_m * warp_tile_m
             wnb = wave_n * warp_tile_n
 
-            a_lane = (l8 + kgrp * fx.Int32(8)) * fx.Int32(LDS_A_ROW) + (
-                wmb + hi8 * fx.Int32(8) + n_back
-            ) * fx.Int32(EB)
-            b_lane = (
-                (l8 + kgrp * fx.Int32(8)) * fx.Int32(LDS_B_ROW)
-                + (wnb + hi8 * fx.Int32(8) + k_back) * fx.Int32(EB)
-                + fx.Int32(STAGE_A)
-            )
+            if const_expr(not VPI):
+                a_lane = (l8 + kgrp * fx.Int32(8)) * fx.Int32(LDS_A_ROW) + (
+                    wmb + hi8 * fx.Int32(8) + n_back
+                ) * fx.Int32(EB)
+                b_lane = (
+                    (l8 + kgrp * fx.Int32(8)) * fx.Int32(LDS_B_ROW)
+                    + (wnb + hi8 * fx.Int32(8) + k_back) * fx.Int32(EB)
+                    + fx.Int32(STAGE_A)
+                )
+            else:
+                # Whole tiles only (n_back == k_back == 0, checked by the entry): each wave's row starts on a
+                # pad-run boundary and a lane's 16 B never straddles one.
+                a_lane = (
+                    (l8 + kgrp * fx.Int32(8)) * fx.Int32(LDS_A_ROW)
+                    + wave_m * fx.Int32(_acol(warp_tile_m * EB))
+                    + hi8 * fx.Int32(16)
+                    + n_back * fx.Int32(EB)
+                )
+                b_lane = (
+                    (l8 + kgrp * fx.Int32(8)) * fx.Int32(LDS_B_ROW)
+                    + wave_n * fx.Int32(_bcol(warp_tile_n * EB))
+                    + hi8 * fx.Int32(16)
+                    + k_back * fx.Int32(EB)
+                    + fx.Int32(STAGE_A)
+                )
             vec8 = ir.VectorType.get([8], elem_cls.ir_type)
             _PTR3 = ir.Type.parse("!llvm.ptr<3>")
 
@@ -1297,11 +1373,11 @@ def _launch_grouped_bf16_variable_k(
             def _load_ks(addrs, ks):
                 a_addr, b_addr = addrs
                 act = [
-                    _rmem(8, _frag(a_addr, LDS_A_ROW, ks * WMMA_K, wm * WMMA_M * EB))
+                    _rmem(8, _frag(a_addr, LDS_A_ROW, ks * WMMA_K, _acol(wm * WMMA_M * EB)))
                     for wm in range_constexpr(wmma_m_rep)
                 ]
                 wt = [
-                    _rmem(8, _frag(b_addr, LDS_B_ROW, ks * WMMA_K, wn * WMMA_N * EB))
+                    _rmem(8, _frag(b_addr, LDS_B_ROW, ks * WMMA_K, _bcol(wn * WMMA_N * EB)))
                     for wn in range_constexpr(wmma_n_rep)
                 ]
                 return act, wt
@@ -1373,7 +1449,7 @@ def _launch_grouped_bf16_variable_k(
                     for ks in range_constexpr(K_WS):
                         nxt_a = (
                             [
-                                _rmem(8, _frag(addrs[0], LDS_A_ROW, (ks + 1) * WMMA_K, wm * WMMA_M * EB))
+                                _rmem(8, _frag(addrs[0], LDS_A_ROW, (ks + 1) * WMMA_K, _acol(wm * WMMA_M * EB)))
                                 for wm in range_constexpr(wmma_m_rep)
                             ]
                             if const_expr(ks + 1 < K_WS)
@@ -1386,7 +1462,7 @@ def _launch_grouped_bf16_variable_k(
                         if const_expr(ks + 1 < K_WS):
                             cur_a = nxt_a
                             cur_b = [
-                                _rmem(8, _frag(addrs[1], LDS_B_ROW, (ks + 1) * WMMA_K, wn * WMMA_N * EB))
+                                _rmem(8, _frag(addrs[1], LDS_B_ROW, (ks + 1) * WMMA_K, _bcol(wn * WMMA_N * EB)))
                                 for wn in range_constexpr(wmma_n_rep)
                             ]
                             rocdl.s_wait_dscnt(0)
@@ -1515,9 +1591,9 @@ def _launch_grouped_bf16_variable_k(
             def _load_into(addrs, ks, dst):
                 act, wt = dst
                 for wm in range_constexpr(wmma_m_rep):
-                    act[wm].store(_frag(addrs[0], LDS_A_ROW, ks * WMMA_K, wm * WMMA_M * EB))
+                    act[wm].store(_frag(addrs[0], LDS_A_ROW, ks * WMMA_K, _acol(wm * WMMA_M * EB)))
                 for wn in range_constexpr(wmma_n_rep):
-                    wt[wn].store(_frag(addrs[1], LDS_B_ROW, ks * WMMA_K, wn * WMMA_N * EB))
+                    wt[wn].store(_frag(addrs[1], LDS_B_ROW, ks * WMMA_K, _bcol(wn * WMMA_N * EB)))
 
             def _load_into_first_use(addrs, ks, dst):
                 # MMA_ORDER's first row needs A fragment 0 and every B fragment, each later row one
@@ -1526,10 +1602,10 @@ def _launch_grouped_bf16_variable_k(
                 act[0].store(_frag(addrs[0], LDS_A_ROW, ks * WMMA_K, 0))
                 rocdl.sched_barrier(0)
                 for wn in range_constexpr(wmma_n_rep):
-                    wt[wn].store(_frag(addrs[1], LDS_B_ROW, ks * WMMA_K, wn * WMMA_N * EB))
+                    wt[wn].store(_frag(addrs[1], LDS_B_ROW, ks * WMMA_K, _bcol(wn * WMMA_N * EB)))
                     rocdl.sched_barrier(0)
                 for wm in range_constexpr(1, wmma_m_rep):
-                    act[wm].store(_frag(addrs[0], LDS_A_ROW, ks * WMMA_K, wm * WMMA_M * EB))
+                    act[wm].store(_frag(addrs[0], LDS_A_ROW, ks * WMMA_K, _acol(wm * WMMA_M * EB)))
                     rocdl.sched_barrier(0)
 
             def _opaque(v):
@@ -2972,6 +3048,8 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
                 f"contiguous={out.is_contiguous()}"
             )
     lds_pad = lds_pad or _vk_lds_pad(tile_m, tile_n, 2)
+    if lds_pad >= 65536 and (OUT_M % tile_m or OUT_N % tile_n):
+        raise ValueError(f"npot lds_pad needs whole tiles: [{OUT_M}, {OUT_N}] vs ({tile_m}, {tile_n})")
     if accumulate:
         tdm_fits = _vk_accum_tdm_fits(tile_m, tile_n, tile_k, m_warp, lds_pad)
         if accum_impl == "auto":
@@ -3427,11 +3505,29 @@ def _launch_grouped_gemm_bf16_nt(
                 f"b_pad must be a multiple of 16 to keep transpose-read row bases aligned, got {b_pad}"
             )
         b_pad = b_pad or _nn_b_pad(tile_n, EB)
+    # b_pad >= 65536 (PRIMUS_TURBO_GG_NPOT_TILES): the low 16 bits are the pad, the high bits a power-of-two
+    # pad interval in bytes that divides the B row, so a non-power-of-two tile_n gets a legal TDM pad_interval.
+    # Each row then holds tile_n*EB/B_PI pad runs; the transpose reads add the runs ahead of their column.
+    # Default: one run per row (B_PI = the row), the layout and reads unchanged.
+    B_PI = (b_pad >> 16) if (b_lds_transpose and b_pad >= 65536) else tile_n * EB
+    b_pad = (b_pad & 0xFFFF) if (b_lds_transpose and b_pad >= 65536) else b_pad
+    if b_lds_transpose and B_PI != tile_n * EB:
+        if B_PI < 32 or B_PI & (B_PI - 1) or (tile_n * EB) % B_PI or ((tile_n // n_warp) * EB) % B_PI:
+            raise ValueError(
+                f"npot b_pad interval {B_PI} must be a power of two >= 32 dividing the warp's B row "
+                f"({(tile_n // n_warp) * EB} B)"
+            )
+        if b_pad <= 0 or b_pad % 16:
+            raise ValueError(f"npot b_pad amount must be a positive multiple of 16, got {b_pad}")
+
+    def _bcol(c):
+        # Byte column c of the B row -> its LDS offset past the pad runs ahead of it.
+        return c + (c // B_PI) * b_pad
 
     LDS_PAD = 16
     LDS_ROW = KB + LDS_PAD
     STAGE_A = ((tile_m * LDS_ROW + 15) // 16) * 16
-    LDS_B_ROW = (tile_n * EB + b_pad) if b_lds_transpose else LDS_ROW
+    LDS_B_ROW = (tile_n * EB + (tile_n * EB // B_PI) * b_pad) if b_lds_transpose else LDS_ROW
     B_LDS_ROWS = tile_k if b_lds_transpose else tile_n
     STAGE_B = ((B_LDS_ROWS * LDS_B_ROW + 15) // 16) * 16
     PITCH = ((STAGE_A + STAGE_B + 1023) // 1024) * 1024
@@ -3903,7 +3999,7 @@ def _launch_grouped_gemm_bf16_nt(
                         [b_rows_ext if const_expr(rows_ext is None) else rows_ext, fx.Int32(tile_n * EB)],
                         strides=[ldb_b, None],
                         num_warps=1,
-                        pad_interval=tile_n * EB,
+                        pad_interval=B_PI,
                         pad_amount=b_pad,
                         cache_modifier=tdm_load_cache,
                         early_timeout=True if const_expr(mask is None) else bool(mc_early),
@@ -3956,7 +4052,7 @@ def _launch_grouped_gemm_bf16_nt(
                     b_lds = fx.Int32(STAGE_A) + pp * fx.Int32(BK_ROWS * LDS_B_ROW)
                     b_step = fx.Int64(tile_k) * ldb_b
                     B_IN, B_TD0, B_TD1 = tile_n * EB, tile_n * EB, BK_ROWS
-                    B_PAD_INT, B_PAD_AMT = tile_n * EB, b_pad
+                    B_PAD_INT, B_PAD_AMT = B_PI, b_pad
                 else:
                     b_gb = b_ptr + b_slab_ + fx.Int64(blk_n_ + pp * fx.Int32(B_ROWS)) * ldb_b
                     b_ext = n_valid_b_ - pp * fx.Int32(B_ROWS)
@@ -4144,11 +4240,22 @@ def _launch_grouped_gemm_bf16_nt(
                 return _frag(buf, fx.Int64(row * LDS_ROW + ks * KSB + kgrp * 16))
 
             if const_expr(b_lds_transpose):
-                b_lane = (
-                    (l8 + kgrp * fx.Int32(8)) * fx.Int32(LDS_B_ROW)
-                    + (wnb + hi8 * fx.Int32(8) + n_back) * fx.Int32(EB)
-                    + fx.Int32(STAGE_A)
-                )
+                if const_expr(B_PI == tile_n * EB):
+                    b_lane = (
+                        (l8 + kgrp * fx.Int32(8)) * fx.Int32(LDS_B_ROW)
+                        + (wnb + hi8 * fx.Int32(8) + n_back) * fx.Int32(EB)
+                        + fx.Int32(STAGE_A)
+                    )
+                else:
+                    # Whole tiles only (n_back == 0, checked by the entry); the wave's B row starts on a
+                    # pad-run boundary, and a lane's 16 B never straddles one.
+                    b_lane = (
+                        (l8 + kgrp * fx.Int32(8)) * fx.Int32(LDS_B_ROW)
+                        + wave_n * fx.Int32(_bcol(warp_tile_n * EB))
+                        + hi8 * fx.Int32(16)
+                        + n_back * fx.Int32(EB)
+                        + fx.Int32(STAGE_A)
+                    )
                 vec8 = ir.VectorType.get([8], elem_cls.ir_type)
                 _PTR3 = ir.Type.parse("!llvm.ptr<3>")
 
@@ -4157,7 +4264,7 @@ def _launch_grouped_gemm_bf16_nt(
                     return Vec(_rocdl.ds_load_tr16_b128(vec8, ptr_val))
 
                 def load_b(addr, wn, ks):
-                    base = ks * WMMA_K * LDS_B_ROW + wn * WMMA_N * EB
+                    base = ks * WMMA_K * LDS_B_ROW + _bcol(wn * WMMA_N * EB)
                     v0 = _tr(addr, base)
                     v1 = _tr(addr, base + 16 * LDS_B_ROW)
                     return v0.shuffle(v1, list(range(16))).bitcast(fx.Int32)
@@ -5341,11 +5448,7 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
     if m_tiles is not None:
         check_prebuilt(m_tiles, group_offs, tile_m, G, G + 1 if inkernel_scan else 2 * G + 1, "m_tiles")
     else:
-        m_tiles = (
-            build_m_tile_map_offs_only(group_offs, tile_m)
-            if inkernel_scan
-            else build_m_tile_map(group_offs, tile_m)
-        )
+        m_tiles = _m_tile_map_for(group_offs, tile_m, inkernel_scan)
     if inkernel_scan:
         tt_dec = 0
     if tt_dec:
@@ -5472,7 +5575,13 @@ def _pick_config_nn_shape(cfg, K: int, avg_m: int):
 
 
 def nn_native_unsupported_reason(
-    N: int, K: int, tile_n: int, tile_k: int, num_buffers: int = _MIN_NUM_BUFFERS, allow_ragged_k: bool = True
+    N: int,
+    K: int,
+    tile_n: int,
+    tile_k: int,
+    num_buffers: int = _MIN_NUM_BUFFERS,
+    allow_ragged_k: bool = True,
+    b_pad: int = 0,
 ) -> str | None:
     """``None`` if the native NN pipeline can run this shape, else why it cannot."""
     if K % tile_k and not allow_ragged_k:
@@ -5488,7 +5597,12 @@ def nn_native_unsupported_reason(
     depth = _k_depth_reason(K, tile_k, num_buffers)
     if depth is not None:
         return f"reduction {depth}"
-    if tile_n & (tile_n - 1):
+    if b_pad >= 65536:
+        # Intra-row pad runs (`b_pad` high bits): legal for any tile_n the interval divides, whole tiles
+        # only, since the reads assume no backed-off window.
+        if N % tile_n:
+            return f"npot b_pad needs whole tiles: N={N}, tile_n={tile_n}"
+    elif tile_n & (tile_n - 1):
         # The B stage's row width tile_n*EB is the TDM atom's pad_interval, which the hardware
         # requires to be a power of two.
         return f"tile_n={tile_n} is not a power of two, so the TDM pad_interval tile_n*2 is illegal"
@@ -5577,11 +5691,7 @@ def _nn_native_launch(
     m_upper = m_tile_upper_bound(TOTAL_M, tile_m, G)
     m_upper += -m_upper % mc_m
     if m_tiles is None:
-        m_tiles = (
-            build_m_tile_map_offs_only(group_offs, tile_m)
-            if inkernel_scan
-            else build_m_tile_map(group_offs, tile_m)
-        )
+        m_tiles = _m_tile_map_for(group_offs, tile_m, inkernel_scan)
     else:
         check_prebuilt(m_tiles, group_offs, tile_m, G, G + 1 if inkernel_scan else 2 * G + 1, "m_tiles")
     if inkernel_scan:
@@ -5761,7 +5871,7 @@ def _grouped_gemm_bf16_nn_flydsl_kernel_entry(
             num_buffers or cfg[5],
         )
         ragged_ok = allow_ragged_k == 1 or (allow_ragged_k < 0 and not BLOCK_K)
-        why = nn_native_unsupported_reason(N, Kb, cfg[1], cfg[2], cfg[5], allow_ragged_k=ragged_ok)
+        why = nn_native_unsupported_reason(N, Kb, cfg[1], cfg[2], cfg[5], allow_ragged_k=ragged_ok, b_pad=b_pad)
         if why is None:
             keyed = not (BLOCK_M or BLOCK_N)
             if (GROUP_M or 16, num_xcd, xcd_band) == (16, 1, 32):
@@ -6232,6 +6342,62 @@ _AVG_M_TOLERANT = MappingProxyType(
 )
 
 
+# GPT-OSS 20B (hidden 2880, expert FFN 2880, fc1 N = 5760, 32 experts top-4, MBS 8 x seq 4096 -> avg_m 4096 at
+# EP1): knob sets from a bit-identity-checked sweep, opt-in with PRIMUS_TURBO_GG_BF16_OSS_KNOBS=1. Exact keys
+# at G = 32 only; each set gives outputs bitwise equal to the default config.
+_OSS_KNOBS_LVL = int(__import__("os").getenv("PRIMUS_TURBO_GG_BF16_OSS_KNOBS", "0") or 0)
+_OSS_KNOBS = _OSS_KNOBS_LVL >= 1
+_OSS_KEYS = {
+    "nt": {
+        # 256 x 320 tiles (2880 = 9 x 320, 5760 = 18 x 320: no N tail), K step 64 (2880 = 45 x 64), 3 stages:
+        # fc1 1980 -> 1705 us, fc2 1045 -> 900 us.
+        (5760, 2880, 4096): dict(_MUSE_COSCHED, BLOCK_M=256, BLOCK_N=320, BLOCK_K=64, num_buffers=3, GROUP_M=8),
+        (2880, 2880, 4096): dict(_MUSE_COSCHED, BLOCK_M=256, BLOCK_N=320, BLOCK_K=64, num_buffers=3, GROUP_M=8),
+    },
+    # dgrad on the default tile with the co-scheduled LDS reads: fc1 1850 -> 1757 us, fc2 1030 -> 965 us.
+    "nn": {
+        (2880, 5760, 4096): dict(_MUSE_COSCHED, GROUP_M=8),
+        (2880, 2880, 4096): dict(_MUSE_COSCHED, GROUP_M=8),
+    },
+    "vk": {
+        # fc1 wgrad (23 x 12 tiles per expert, no 2 x 2 cluster): 2275 -> 1863 us; with PRIMUS_TURBO_GG_BF16_OSS_KNOBS=2
+        # also the cross-k-tile head prefetch, chunked epilogue and a 1 x 4 workgroup cluster along N (12 N tiles
+        # per expert, so whole clusters): -> 1784 us.
+        (5760, 2880, 4096): (
+            {"lds_cosched": 2, "split_bar": 1, "wmma_b2b": 1, "head_pipe": 8, "epi_chunk": 4, "mc_m": 1, "mc_n": 4}
+            if _OSS_KNOBS_LVL >= 2
+            else {"lds_cosched": 2, "split_bar": 1, "wmma_b2b": 1}
+        ),
+        # fc2 wgrad: the MiniMax-M3 persistent set without vk_seam / vk_stagger (OUT 2880 is not a whole number
+        # of 256 tiles), persist 256 dividing 32 x 12 x 12 = 4608 tiles: 1194 -> 844 us.
+        (2880, 2880, 4096): {
+            "BLOCK_K": 64, "epi_chunk": 4, "head_pipe": 8, "lds_cosched": 2, "mc_early": 0, "mc_m": 2, "mc_n": 2,
+            "mc_tile_sync": 1, "num_buffers": 4, "num_xcd": 8, "persist": 256, "split_bar": 1, "tdm_deal": 3,
+            "vk_ovl": 7, "wmma_b2b": 1, "xcd_band": 128,
+        },
+    },
+}
+# PRIMUS_TURBO_GG_BF16_OSS_KNOBS=3: fwd and fc1 dgrad run persistent (one workgroup per CU, 256 dividing every
+# tile count here) with the branch-free m-tile decode; fc1 dgrad also takes the head prefetch and the store / k-tile 0
+# overlap. Bit-identical to the level-2 sets (same tiles, same k order). Per call (bench, us): fc1 fwd
+# 1715 -> 1654, fc2 fwd 899 -> 878, fc1 dgrad 1755 -> 1712, fc1 wgrad 1784 -> 1594.
+if _OSS_KNOBS_LVL >= 3:
+    _OSS_PERSIST = {"persist": 256, "ntp_flags": 1, "vec_dec": 1}
+    for _k in ((5760, 2880, 4096), (2880, 2880, 4096)):
+        _OSS_KEYS["nt"][_k] = dict(_OSS_KEYS["nt"][_k], **_OSS_PERSIST)
+    # fc2 dgrad keeps the level-2 set: persistent (1065 us) and the whole 320-wide tiles on the intra-row pad layout
+    # (`b_pad` interval 64 B, 1077 us) are both slower in the model than it (990 us), though faster in isolation.
+    _OSS_KEYS["nn"][(2880, 5760, 4096)] = dict(
+        _MUSE_COSCHED, GROUP_M=8, BLOCK_M=256, BLOCK_N=256, BLOCK_K=128, num_buffers=2, persist=256, ntp_flags=3,
+        vec_dec=1, split_bar=1, head_pipe=32, hp_epi=1, nt_ovl=1,
+    )
+    # fc1 wgrad: the level-2 set with K step 64 and 4 stages, the A / B loads dealt across the waves (tdm_deal 1)
+    # and a deeper head prefetch: 1784 -> 1594 us.
+    _OSS_KEYS["vk"][(5760, 2880, 4096)] = dict(
+        _OSS_KEYS["vk"][(5760, 2880, 4096)], BLOCK_K=64, num_buffers=4, tdm_deal=1, head_pipe=16
+    )
+
+
 def _kwargs_key(kind: str, key: tuple):
     """The ``_KWARGS_KEYS[kind]`` row for ``key``: the exact one, else for a tolerant (N, K) the keyed avg_m
     nearest to ``key``'s on a log scale, within ``_AVG_M_REACH`` of the keyed range; None without one."""
@@ -6256,6 +6422,8 @@ def _keyed_kwargs(kind: str, key: tuple, G: int, n_pos: int, kw: dict) -> dict:
     # The positional extras the entry points take: out_dtype (NT / NN), masked_k and out_dtype (variable-K).
     if n_pos > (2 if kind in ("vk", "vk_accum") else 1) or not set(kw) <= _KWARGS_PASSTHROUGH[kind]:
         return {}
+    if _OSS_KNOBS and G == 32 and key in _OSS_KEYS.get(kind, ()):
+        return dict(_OSS_KEYS[kind][key])
     row = _kwargs_key(kind, key)
     if row is None:
         return {}

@@ -411,6 +411,19 @@ def gemm_fp4(
     )
 
     if config.granularity == ScalingGranularity.MX_BLOCKWISE:
+        # gfx1250: Gluon MXFP4 GEMM + fused dual quant (gemm_mxfp4_gfx1250; PRIMUS_TURBO_MXFP4_GFX1250=0 turns it off)
+        if (
+            a_data_t is None
+            and b_data_t is None
+            and not isinstance(a_data, QuantizedTensor)
+            and not isinstance(b_data, QuantizedTensor)
+            and not config.use_preshuffle
+            and not config.use_gradient_sr
+        ):
+            from primus_turbo.pytorch.ops import gemm_mxfp4_gfx1250
+
+            if gemm_mxfp4_gfx1250.supported(a_data, b_data, trans_a, trans_b):
+                return gemm_mxfp4_gfx1250.gemm_mxfp4_gfx1250(a_data, b_data, out_dtype, fuse_bgrad_accum_pattern)
         return FP4GemmMXFunction.apply(
             a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern
         )

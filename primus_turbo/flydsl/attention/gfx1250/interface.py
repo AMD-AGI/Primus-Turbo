@@ -28,6 +28,7 @@ Importing this module raises ImportError unless flydsl satisfies
 """
 
 import math
+import os
 from typing import Optional
 
 import torch
@@ -39,6 +40,8 @@ require_flydsl()
 from . import flash_attn_bwd_fused_kernel as _fused
 from . import flash_attn_bwd_kernel as _bwd
 from . import flash_attn_fwd_kernel as _fwd
+from ..gfx1250_gqa import bwd as _gen_bwd
+from ..gfx1250_gqa import fwd as _gen_fwd
 from .flash_attn_utils import _run_compiled
 
 HEAD_DIM = _bwd.D
@@ -144,8 +147,31 @@ def flash_attn_fwd(q, k, v, softmax_scale=None, causal=True):
     # An under-filled grid is bound by its heaviest workgroup's latency; the small-grid
     # tiling uses 64-row workgroups (BLOCK_M 64 instead of 256) to spread the work.
     grid = -(-sq * (hq // hkv) // _fwd.DEFAULT.block_m) * hkv * b
+    if _gen_fwd_ok(q, k, causal):
+        # Generated-schedule forward (gfx1250_gqa): 4 waves x 64 q rows of one head, 1024 VGPRs.
+        return _gen_fwd.flash_attn_gqa_fwd(q, k, v, float(softmax_scale))
     tiling = _fwd.SMALL_GRID if grid < _num_cu(q.device) else _fwd.DEFAULT
     return _fwd.flash_attn_fwd(q, k, v, tiling, softmax_scale=float(softmax_scale), causal=bool(causal))
+
+
+def _gen_bwd_ok(q, k, causal):
+    """The generated-schedule backward takes causal problems its shape rules accept (PRIMUS_TURBO_FLYDSL_BWD_GEN=0
+    turns it off)."""
+    if not causal or os.environ.get("PRIMUS_TURBO_FLYDSL_BWD_GEN", "1") == "0":
+        return False
+    b, sq, hq, _ = q.shape
+    return _gen_bwd.shape_unsupported_reason(b, sq, k.shape[1], hq) is None
+
+
+def _gen_fwd_ok(q, k, causal):
+    """The generated-schedule forward takes causal self-attention with seqlen a multiple of 256 that fills the
+    GPU on its persistent schedule (PRIMUS_TURBO_FLYDSL_FWD_GEN=0 turns it off)."""
+    if not causal or os.environ.get("PRIMUS_TURBO_FLYDSL_FWD_GEN", "1") == "0":
+        return False
+    b, sq, hq, _ = q.shape
+    if k.shape[1] != sq or sq % _gen_fwd.BM or b * sq * hq * HEAD_DIM * 2 >= 2**31:
+        return False
+    return _gen_fwd.launch_grid(q, k)[0] > 0
 
 
 def _launch(name, launcher, args):
@@ -198,6 +224,16 @@ _FUSED_TARGET_WGS = 512
 _FUSED_NSP_CAP = 16
 
 
+def _xcd_local_dq(hkv):
+    """Workgroup-scope dQ atomics (see flash_attn_bwd_fused_kernel.XCD_LOCAL_DQ); off with
+    PRIMUS_TURBO_FLYDSL_ATTN_XCD_LOCAL_DQ=0."""
+    import os
+
+    if os.environ.get("PRIMUS_TURBO_FLYDSL_ATTN_XCD_LOCAL_DQ", "1") == "0":
+        return False
+    return hkv % _fused.XCD_LOCAL_DQ == 0
+
+
 def _fused_ok(sq, skv, causal):
     return bool(causal) and sq % _fused.SEQLEN_Q_MULTIPLE == 0 and skv % _fused.SEQLEN_KV_MULTIPLE == 0
 
@@ -243,6 +279,7 @@ def _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream):
                 hkv,
                 b,
                 g,
+                _xcd_local_dq(hkv),
                 stream,
             ),
         )
@@ -318,6 +355,9 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
     g = hq // hkv
     cz = int(bool(causal))
     stream = torch.cuda.current_stream()
+    if _gen_bwd_ok(q, k, causal):
+        # Generated-schedule backward (gfx1250_gqa: k_delta + k_dkdv with a dS scratch + k_dqds; deterministic).
+        return _gen_bwd.flash_attn_gqa_bwd(do, q, k, v, o, lse, scale)
     if not deterministic and _fused_ok(sq, skv, causal):
         return _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream)
     n_rows = b * sq * hq
