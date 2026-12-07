@@ -78,6 +78,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 | `flash_attn_usp_func`, `flash_attn_varlen_usp_func`, `flash_attn_fp8_usp_func` | BF16 / FP8 | ✅ | ✅ | — | Context parallelism: ring + all-to-all (USP) |
 | `flash_attn_agkv_func` | BF16 | — | ✅ | — | Context parallelism with all heads on every rank: K / V all-gather and gradient reduce-scatter inside the attention kernels; causal GQA, head dim 64 / 128, sbhd, one node |
 | `sparse_mla_func` | BF16 | ✅ | ✅ | ✅ | DeepSeek sparse MLA |
+| `flex_attention`, `flex_attention_varlen`, `flex_attention_varlen_rel_bias` | BF16 / FP16 | ✅ | ✅ | — | The `torch.nn.attention.flex_attention` interface: `score_mod` / `mask_mod` inlined into the kernels, `BlockMask` / `create_block_mask`, GQA, packed sequences, a learned relative-position bias. See [Flex attention](./flex_attention.md) |
 
 ### 2.4 MoE
 
@@ -87,6 +88,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 | `tokens_per_expert_to_mask` | – | ✅ | ✅ | ✅ | Index helper, fwd only |
 | `moe_permute`, `moe_unpermute` | BF16 / FP8 tensorwise | ✅ | ✅ | ✅ | |
 | `moe_dispatch`, `moe_combine` | – | ✅ | ✅ | ✅ | Expert-parallel token dispatch / combine (intra- and inter-node; gfx1250 within one host) |
+| `zero_ep_dispatch`, `zero_ep_combine` (+ `_post` / `_wait` / `_final`) | BF16 | — | — | ✅ | ZeroEP: expert-parallel dispatch / combine on the SDMA copy engines through user-mode queues; rows arrive expert-contiguous (no permute); one node, one process per GPU, needs `HSA_ENABLE_SDMA=0` |
 | **MegaMoE**<br>`fused_mega_moe` (+ `_stage1` / `_stage2`) | BF16 | — | ✅ | ✅ | Dispatch + FC1 and FC2 + combine fused, intra-node EP. See [MegaMoE](./features/mega_moe.md) |
 | **MegaMoE**<br>`fused_mega_moe_fp8_stage1` / `_stage2` | MXFP8 | — | ✅ | ✅ | Staged API only; gfx1250: hidden % 512, intermediate % 128, SiLU-SwiGLU, no expert biases. See [MegaMoE](./features/mega_moe.md) |
 
@@ -144,6 +146,7 @@ These are fwd-only utilities; the `_with_trans` variants also emit the transpose
 | `TurboAttention` | `flash_attn_func` and the USP variants |
 | `RMSNorm` | `rmsnorm` |
 | `DeepEPTokenDispatcher` (in `modules.moe`) | `moe_dispatch` / `moe_combine` with permute |
+| `ZeroEPTokenDispatcher` (in `modules.moe`) | `zero_ep_dispatch` / `zero_ep_combine` (gfx1250; expert-parallel only, BF16) |
 
 ## 4. Supported operators (JAX)
 
@@ -179,8 +182,10 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `flash_attn_varlen_func` | FLYDSL (gfx950), AITER |
 | `flash_attn_fp8_func` | TRITON |
 | `sparse_mla_func` | FLYDSL (gfx950, gfx1250), TRITON |
+| `flex_attention*` | TRITON (default), FLYDSL (`kernel_options={"BACKEND": "FLYDSL"}` or `PRIMUS_TURBO_FLEX_ATTENTION_BACKEND`) |
 | `moe_permute`, `moe_unpermute` | TRITON, TURBO |
 | `moe_dispatch`, `moe_combine` | TURBO, DEEP_EP |
+| `zero_ep_dispatch`, `zero_ep_combine` | TURBO (HIP, gfx1250) |
 | MegaMoE (`fused_mega_moe*`) | FLYDSL |
 | `rmsnorm*`, `swiglu_with_probs`, `geglu_with_probs`, `cross_entropy`, router | TRITON (`rmsnorm_residual_fp4`: FLYDSL) |
 | `fused_qkv_rope` | FLYDSL |

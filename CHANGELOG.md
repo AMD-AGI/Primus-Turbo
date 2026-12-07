@@ -29,6 +29,14 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   fp32 `main_grad` ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 - **Muse Spark attention on MI455X (gfx1250)**: `flash_attn_func` runs head dim 64 and the causal
   sliding window on the FlyDSL kernels, forward and backward ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
+- **ZeroEP on MI455X (gfx1250)**: MoE expert-parallel dispatch and combine on the SDMA copy engines
+  through user-mode queues, with autograd, split `post` / `wait` entry points and
+  `ZeroEPTokenDispatcher`; a dispatch + combine round trip, forward + backward, is 1.92–3.41× faster
+  than DeepEP at EP4 on 4× MI455X ([#769](https://github.com/AMD-AGI/Primus-Turbo/pull/769)).
+- **Flex attention (gfx942, gfx950)**: `flex_attention`, `flex_attention_varlen` and
+  `flex_attention_varlen_rel_bias` follow `torch.nn.attention.flex_attention`, with `score_mod` /
+  `mask_mod` inlined into Triton or FlyDSL kernels, forward and backward ([#564](https://github.com/AMD-AGI/Primus-Turbo/pull/564);
+  [guide](./docs/flex_attention.md)).
 
 ### New features
 
@@ -44,6 +52,11 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   without RoPE; `backend=None` keeps FlyDSL for every input it supports ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 - The BF16 variable-K grouped GEMM on MI455X accumulates the wgrad into a bf16 `main_grad`, as it
   did into an fp32 one ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
+- The opt-in GLUON attention backend on gfx950 has a backward: head dim 128 ([#740](https://github.com/AMD-AGI/Primus-Turbo/pull/740)) and QK 192 /
+  V 128 ([#746](https://github.com/AMD-AGI/Primus-Turbo/pull/746)), 1.40× and 1.42× faster than the AITER backward (geomean). It needs a Triton with
+  per-kernel `llvm_cl_opts` (after v3.9.0); without it the backward is refused before launch.
+- `set_sr_seed` / `sr_step_seed`: a seed per rank and training step for MXFP4 stochastic rounding,
+  reproducible after a resume ([#750](https://github.com/AMD-AGI/Primus-Turbo/pull/750)).
 
 ### Performance
 
@@ -56,6 +69,11 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - BF16 MegaMoE on MI455X at EP1: every workgroup reads its epoch from a slot of its own, 32.3 to
   13.3 ms per layer and micro-batch (forward + backward at the DeepSeek-V3 proxy's shapes, BF16 on
   both sides) ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
+- A2AGemm on MI355X: tile scheduling and launch defaults chosen from the shape and rank count, 5.6%
+  faster at 4 ranks and 32K rows (geomean of 13 model shapes), 5.9% at 8 ranks, 4.0% at 2 ranks
+  ([#770](https://github.com/AMD-AGI/Primus-Turbo/pull/770)).
+- MXFP4 GEMM with prepacked scales: rows a quantizer padded past K / 32 are read a dword at a time
+  ([#750](https://github.com/AMD-AGI/Primus-Turbo/pull/750)).
 
 ### Bug fixes
 
@@ -73,6 +91,23 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   offsets, where such a call returned wrong results ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 - MXFP8 `gemm_fp8` on MI455X no longer falls back to hipBLASLt, which has no validated MX GEMM on
   gfx1250; a call the FlyDSL kernels do not take raises `NotImplementedError` ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
+- FP8 MoE training on MI355X with FlyDSL 0.5 and later: the fused GLU grouped GEMM and
+  `fused_qkv_rmsnorm_rope` compile once, where every call traced its launcher again (GPT-OSS 20B FP8
+  had dropped from about 52,000 to about 900 tokens/s/GPU) ([#751](https://github.com/AMD-AGI/Primus-Turbo/pull/751)).
+- Sink attention works with AITER v0.1.30, whose Triton forward returns one more value ([#694](https://github.com/AMD-AGI/Primus-Turbo/pull/694)).
+- `sparse_mla_func` on gfx950: correct results once a buffer reaches 4 GiB; a `kv` of 4 GiB or more
+  falls back to Triton ([#756](https://github.com/AMD-AGI/Primus-Turbo/pull/756)).
+- MXFP4: `preshuffle_mxfp4_scales` accepts the scales Turbo's quantizers pad when K is not a multiple
+  of 128 (for example K = 202048), and stochastic rounding no longer draws the same bits on every
+  rank ([#750](https://github.com/AMD-AGI/Primus-Turbo/pull/750)). The rounding bits of every MXFP4 run with stochastic rounding change.
+- The FlyDSL 8-wave GEMM K-loops (FP8, MXFP8 and BF16 dense, grouped FP8) retire their LDS reads
+  before the barrier that lets the other wave group refill the buffer, instead of relying on the
+  refill's latency ([#706](https://github.com/AMD-AGI/Primus-Turbo/pull/706), [#713](https://github.com/AMD-AGI/Primus-Turbo/pull/713), [#716](https://github.com/AMD-AGI/Primus-Turbo/pull/716), [#722](https://github.com/AMD-AGI/Primus-Turbo/pull/722), [#724](https://github.com/AMD-AGI/Primus-Turbo/pull/724)).
+- GLUON attention forward on gfx950: no read past the tensor where the head dim does not fill the
+  kernel's block (non-causal, head dim 192, 160 or 96), and correct rows on four-tile unmasked
+  ranges ([#746](https://github.com/AMD-AGI/Primus-Turbo/pull/746)).
+- Incremental builds: an edit to a header that only kernel sources include rebuilds their objects,
+  and an unchanged tree no longer recompiles or relinks ([#748](https://github.com/AMD-AGI/Primus-Turbo/pull/748)).
 
 ## v0.7.0 — 2026/11/18
 
