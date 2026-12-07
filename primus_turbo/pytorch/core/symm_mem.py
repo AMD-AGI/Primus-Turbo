@@ -202,19 +202,26 @@ class SymmetricMemory:
         except Exception as e:
             warnings.warn(f"hipFree failed during cleanup: {e}")
 
-    def _cleanup_ptrs(self):
-        """Release all allocated memory and IPC handles, tolerating individual failures."""
-        for ptrs in (self.buffer_ptrs, self.signal_pad_ptrs):
-            for rank in range(min(self.world_size, len(ptrs))):
-                if ptrs[rank] == 0:
-                    continue
-                try:
-                    if rank == self.rank:
-                        self.lib.hipFree(ptrs[rank])
-                    else:
-                        self.lib.hipIpcCloseMemHandle(ptrs[rank])
-                except Exception as e:
-                    warnings.warn(f"SymmetricMemory cleanup error for rank {rank}: {e}")
+    def _cleanup_ptrs(self, barrier: bool = False):
+        """Release all allocated memory and IPC handles, tolerating individual failures.
+
+        Peer mappings are closed before the local allocation is freed; with ``barrier`` the group
+        also waits in between, so no rank frees memory another rank still maps.
+        """
+        for own in (False, True):
+            if own and barrier:
+                self.group.barrier()
+            for ptrs in (self.buffer_ptrs, self.signal_pad_ptrs):
+                for rank in range(min(self.world_size, len(ptrs))):
+                    if ptrs[rank] == 0 or (rank == self.rank) != own:
+                        continue
+                    try:
+                        if own:
+                            self.lib.hipFree(ptrs[rank])
+                        else:
+                            self.lib.hipIpcCloseMemHandle(ptrs[rank])
+                    except Exception as e:
+                        warnings.warn(f"SymmetricMemory cleanup error for rank {rank}: {e}")
         self.buffer_ptrs = []
         self.signal_pad_ptrs = []
 
@@ -301,12 +308,16 @@ class SymmetricMemory:
                 self.signal_pad_ptrs_dev,
             )
 
-    def destroy(self):
-        """Release all memory and IPC handles; sync GPU ops and ranks before calling."""
+    def destroy(self, barrier: bool = False):
+        """Release all memory and IPC handles; sync GPU ops and ranks before calling.
+
+        ``barrier=True`` (collective: every rank must call it) frees the local allocation only after
+        every rank closed its mapping of it; needed before the group allocates symmetric memory again.
+        """
         if self.is_destroyed:
             return
         self.is_destroyed = True
-        self._cleanup_ptrs()
+        self._cleanup_ptrs(barrier)
         self.buffer_ptrs_dev = None
         self.signal_pad_ptrs_dev = None
 
