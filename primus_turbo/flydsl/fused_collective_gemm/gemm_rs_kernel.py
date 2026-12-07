@@ -722,6 +722,24 @@ def gemm_rs_trace_len(T, num_ranks, Cq, Ckv, BM=256, BN=256, RB=None, num_wgrad_
     return 2 * (ceildiv(num_ranks * T, BM) * (Cq // BN + Ckv // BN + 1) + ceildiv(T, RB) + num_wgrad_tiles)
 
 
+# MI355X: us per element of K of a 256 x 256 GEMM tile, and bytes per us a rank's reduce pulls
+_TILE_US_PER_K = 0.0255
+_REDUCE_BYTES_PER_US = 50e3
+
+
+def gemm_rs_default_bm(T, Cq, Ckv, hl, dn, dr, dv, num_ranks, num_cus, wgrads, BN=256):
+    """Tile rows. A launch without weight gradients whose GEMMs need well under the time of the reduce
+    is paced by the reduce, which cannot start before the first wave of GEMM units ends: 128-row
+    tiles end it in half the time (Kimi-K2 dgrad, 16K / 32K: -6..-8 % at 4 ranks, -2..-5 % at 8,
+    -2..-9 % at 2). Launches paced by the GEMMs lose 8-35 % to them, and with weight gradients in the
+    launch they gain nothing. Ratios measured: 0.5 (Kimi-K2) and 1.0 (DeepSeek-V3); nothing in
+    between was run."""
+    tiles_k = Cq // BN * hl * (dn + dr) + Ckv // BN * hl * (dn + dv)
+    gemm_us = ceildiv(num_ranks * T, 256) * tiles_k * _TILE_US_PER_K / num_cus
+    reduce_us = T * (Cq + Ckv + dr) * 2 / _REDUCE_BYTES_PER_US
+    return 128 if not wgrads and gemm_us < 0.8 * reduce_us else 256
+
+
 def gemm_rs(
     gq,
     gk,
@@ -737,7 +755,7 @@ def gemm_rs(
     dr,
     dv,
     flag_region,
-    BM=256,
+    BM=None,
     BN=256,
     RB=None,
     num_lead=None,
@@ -778,9 +796,14 @@ def gemm_rs(
     assert tuple(wv_t.shape) == (Ckv, hl * dv) and d_kv_latent.shape[0] == T
     tensors = (gq, gk, gv, wq_t, wk_t, wv_t, d_q_latent, d_kv_latent)
     assert all(t.is_contiguous() for t in tensors)
+    num_cus = torch.cuda.get_device_properties(gq.device).multi_processor_count
+    if BM is None:
+        wgrads = wgrad is not None or lead_wgrad is not None
+        BM = gemm_rs_default_bm(T, Cq, Ckv, hl, dn, dr, dv, num_ranks, num_cus, wgrads, BN)
+        if RB is not None and RB > BM:
+            BM = 256
     if RB is None:
         RB = _default_rb(num_ranks, BM)
-    num_cus = torch.cuda.get_device_properties(gq.device).multi_processor_count
     if num_lead is None:
         # reduce blocks dispatch once the first GEMM wave retires: nothing is ready to sum before that
         num_lead = num_cus
