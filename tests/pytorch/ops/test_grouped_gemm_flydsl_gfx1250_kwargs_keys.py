@@ -71,6 +71,8 @@ SHAPES = (
     ("vk", "wgrad_fc2", 6144, 3072),
 )
 _IDS = [name for _, name, *_ in SHAPES]
+# The forward / dgrad keys (kind, N, K, avg_m) that stay on the full-height grid.
+FULL_GRID_KEYS = {("nt", 6144, 3072, 2048)}
 # The tile every key was measured on (the variable-K keys then set BLOCK_K and num_buffers themselves).
 MEASURED_TILE = (256, 256, 128, 2, 2, 2)
 _ENTRY = {
@@ -170,13 +172,53 @@ def test_a_key_names_only_entry_point_arguments(kind, name, n, k):
 def test_the_minimax_m31_keys_widen_the_512_set(kind, name, n, k):
     """1024 and 2048 rows: the 512 set with the multicast cluster widened to 4 rows on forward and dgrad, GROUP_M 8
     on the forward at 2048 and `skew_lpt` on the wgrad fc2 at 2048; wgrad otherwise keeps the 512 set. Nothing else
-    differs."""
+    differs, except that the keys in FULL_GRID_KEYS drop the half-height grid."""
     base = gg._KWARGS_KEYS[kind][(n, k, 512)]
     widen = {} if kind == "vk" else {"mc_m": 4}
     assert gg._KWARGS_KEYS[kind][(n, k, 1024)] == dict(base, **widen)
     group_m = {"GROUP_M": 8} if kind == "nt" else {}
     lpt = {"skew_lpt": 1} if (kind, n, k) == ("vk", 6144, 3072) else {}
-    assert gg._KWARGS_KEYS[kind][(n, k, 2048)] == dict(base, **widen, **group_m, **lpt)
+    want = dict(base, **widen, **group_m, **lpt)
+    if (kind, n, k, 2048) in FULL_GRID_KEYS:
+        del want["nt_half"]
+    assert gg._KWARGS_KEYS[kind][(n, k, 2048)] == want
+
+
+@pytest.mark.parametrize("kind, name, n, k", SHAPES, ids=_IDS)
+def test_forward_and_dgrad_keys_run_the_half_height_grid(kind, name, n, k):
+    """The forward and dgrad sets run an expert's last m-tile of at most tile_m / 2 rows on the half-height wave grid
+    (`nt_half`), except the keys in FULL_GRID_KEYS, where it measured slower under heavily skewed routing. The
+    variable-K wgrad tiles the weight, which routing cannot pad, and has no such knob."""
+    for avg_m in KEYED_AVG_MS:
+        want = 0 if kind == "vk" or (kind, n, k, avg_m) in FULL_GRID_KEYS else 1
+        assert gg._KWARGS_KEYS[kind][(n, k, avg_m)].get("nt_half", 0) == want, avg_m
+
+
+_NT_HALF_ROWS = [
+    (kind, row)
+    for kind in ("nt", "nn")
+    for row, keyed in gg._KWARGS_KEYS[kind].items()
+    if keyed.get("nt_half")
+]
+
+
+@pytest.mark.parametrize(
+    "kind, row", _NT_HALF_ROWS, ids=[f"{kd}-{n}x{k}-{m}" for kd, (n, k, m) in _NT_HALF_ROWS]
+)
+def test_a_half_height_grid_key_meets_the_launcher_gate(kind, row):
+    """The NT launcher refuses nt_half without persist, nt_ovl, head_pipe and a one-chunk epilogue, and on a tile
+    whose waves hold an odd number of 16-row fragments or whose half-height grid reads as many fragments per
+    sub-step as it runs matrix ops. A key only fires on the tile `pick(*row)` gives (`_key_fits`), so every key that
+    sets nt_half meets all of them there."""
+    keyed = gg._KWARGS_KEYS[kind][row]
+    pick = gg._pick_config if kind == "nt" else gg._pick_config_nn
+    tile_m, tile_n, _tile_k, m_warp, n_warp, _nb = pick(*row)
+    tile_m, tile_n = keyed.get("BLOCK_M") or tile_m, keyed.get("BLOCK_N") or tile_n
+    m_warp, n_warp = keyed.get("m_warp") or m_warp, keyed.get("n_warp") or n_warp
+    m_rep, n_rep = tile_m // m_warp // 16, tile_n // n_warp // 16
+    assert keyed.get("persist", 0) > 0 and keyed.get("nt_ovl") == 1 and keyed.get("head_pipe", 0) > 0
+    assert keyed.get("epi_chunk", gg._pick_epi_chunk(kind, *row)) == 1
+    assert m_rep % 2 == 0 and 2 * (m_rep // 2 + n_rep) < (m_rep // 2) * n_rep, (m_rep, n_rep)
 
 
 @pytest.mark.parametrize("kind, name, n, k", SHAPES, ids=_IDS)

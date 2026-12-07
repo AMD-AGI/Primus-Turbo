@@ -236,8 +236,8 @@ _KWARGS_KEYS = {
         (4096, 4096, 4096): _MUSE_COSCHED,
         (4096, 4096, 8192): _MUSE_COSCHED,
         (8192, 4096, 8192): _MUSE_NT,
-        # fwd fc2 at 2048: the MiniMax-M3 fc1 set with the table decode (tt_dec) in place of vec_dec, which the
-        # launcher drops above 32 experts.
+        # fwd fc2 at 2048: the MiniMax-M3 fc1 set without the half-height grid and with the table decode (tt_dec) in
+        # place of vec_dec, which the launcher drops above 32 experts.
         (4096, 4096, 2048): _MUSE_NT,
         # MiniMax-M3 fwd fc2, avg_m = 512
         (6144, 3072, 512): {
@@ -250,6 +250,7 @@ _KWARGS_KEYS = {
             "mc_n": 4,
             "nt_c1": 4,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -270,6 +271,7 @@ _KWARGS_KEYS = {
             "mc_n": 4,
             "nt_c1": 4,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -279,7 +281,8 @@ _KWARGS_KEYS = {
             "vec_dec": 1,
             "xcd_band": 32,
         },
-        # MiniMax-M3.1 fwd fc2, avg_m = 2048: the 512 set with mc_m 4 and GROUP_M 8
+        # MiniMax-M3.1 fwd fc2, avg_m = 2048: the 512 set with mc_m 4 and GROUP_M 8, on the full-height grid (the
+        # half-height one is slower here under heavily skewed routing)
         (6144, 3072, 2048): {
             "GROUP_M": 8,
             "epi_chunk": 1,
@@ -311,6 +314,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 4,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -333,6 +337,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 4,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -355,6 +360,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 4,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -400,6 +406,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 2,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -421,6 +428,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 2,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -441,6 +449,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 2,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -462,6 +471,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 3,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -483,6 +493,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 3,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -503,6 +514,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 3,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
