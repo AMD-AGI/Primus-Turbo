@@ -41,6 +41,8 @@ os.environ.setdefault("PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE", "0")
 # pytest_collection_modifyitems. Paths are matched as suffixes of the test file path; an
 # optional "::<prefix>" narrows an entry to the test ids starting with that prefix.
 _GFX1250_ENABLED_TESTS = (
+    # SymmetricMemory over IPC and fabric handles (UALink vpod).
+    "tests/pytorch/core/test_symm_mem.py",
     # FlyDSL intranode DeepEP (primus_turbo/flydsl/deep_ep); the C++ DeepEP is not loaded here.
     "tests/pytorch/deep_ep/test_intranode.py",
     # Source-only: the imports between the FlyDSL DeepEP modules, the same on every GPU.

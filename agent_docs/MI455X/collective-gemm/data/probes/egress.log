@@ -1,0 +1,21 @@
+=== 22:17:02 bash -c cd /w && for mk in '4096 8192' '8192 8192'; do timeout -k 10 170 torchrun --nproc_per_node 4 --master_port 29896 /runs/probe_hybrid.py $mk 16,32,48,64 > /runs/probe_hybrid/p.log 2>&1; echo rc=$?; grep -a 'RESULT\|rror' /runs/probe_hybrid/p.log | tail -20; done
+RESULT M 4096 K 8192 mode sdma num_push   0:   171.5 us, egress 1.17 TB/s
+RESULT M 4096 K 8192 mode cu   num_push  16:   354.3 us, egress 0.57 TB/s
+RESULT M 4096 K 8192 mode both num_push  16:   436.3 us, egress 0.92 TB/s
+RESULT M 4096 K 8192 mode cu   num_push  32:   195.5 us, egress 1.03 TB/s
+RESULT M 4096 K 8192 mode both num_push  32:   303.5 us, egress 1.33 TB/s
+RESULT M 4096 K 8192 mode cu   num_push  48:   156.3 us, egress 1.29 TB/s
+RESULT M 4096 K 8192 mode both num_push  48:   291.3 us, egress 1.38 TB/s
+RESULT M 4096 K 8192 mode cu   num_push  64:   149.4 us, egress 1.35 TB/s
+RESULT M 4096 K 8192 mode both num_push  64:   291.0 us, egress 1.38 TB/s
+RESULT M 4096 K 8192 mode sdma num_push   0:   168.6 us, egress 1.19 TB/s
+RESULT M 8192 K 8192 mode sdma num_push   0:   295.7 us, egress 1.36 TB/s
+RESULT M 8192 K 8192 mode cu   num_push  16:   754.7 us, egress 0.53 TB/s
+RESULT M 8192 K 8192 mode both num_push  16:   903.2 us, egress 0.89 TB/s
+RESULT M 8192 K 8192 mode cu   num_push  32:   406.2 us, egress 0.99 TB/s
+RESULT M 8192 K 8192 mode both num_push  32:   599.2 us, egress 1.34 TB/s
+RESULT M 8192 K 8192 mode cu   num_push  48:   313.0 us, egress 1.29 TB/s
+RESULT M 8192 K 8192 mode both num_push  48:   547.1 us, egress 1.47 TB/s
+RESULT M 8192 K 8192 mode cu   num_push  64:   285.3 us, egress 1.41 TB/s
+RESULT M 8192 K 8192 mode both num_push  64:   545.9 us, egress 1.48 TB/s
+RESULT M 8192 K 8192 mode sdma num_push   0:   294.1 us, egress 1.37 TB/s
