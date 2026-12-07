@@ -47,8 +47,6 @@ class MXGemmConfig(NamedTuple):
 
 # ``MXGemmConfig.sched``: bits that move the loads, waits, barriers and stores of ``_launch_gemm_mxfp8``, never
 # what it computes: a config's results are bitwise the same with or without them.
-SCHED_NEXT_LOAD_IN_FLIGHT = 1 << 3  # persistent: the next tile's first load stays in flight over the stores
-SCHED_SPREAD_READS = 1 << 4  # a fragment group's reads go one per two WMMAs instead of in one run
 SCHED_STATIC_SLOTS = 1 << 7  # epi_priv without refill_next (tiles start at slot 0): static read addresses
 SCHED_RING_SYNC = 1 << 8  # refill_next in clusters: meet at the drain start, multicast refills in step
 SCHED_IDLE_DEAD_WAVES = 1 << 9  # a wave with no valid row runs the loads and barriers only
@@ -152,6 +150,8 @@ _ANY_ROWS = 1 << 30
 # - the wgrad (3 / 5 / 10 K steps a tile at 293 / 585 / 1170 rows) overlaps most of its C write-back with the
 #   next tile (SCHED_ASYNC_STORES); at 293 rows the tile's fixed costs are cut further (first K step writes C,
 #   decode carried, no drain fence, non-temporal C stores); 4 x 2 / 2 x 4 clusters cut the operand traffic.
+# Above 768 rows per expert, fc1 dgrad and fc2 fwd / dgrad keep the rule's pick, which reads the 16 x 16-blocked A
+# faster there.
 _RING = dict(persist=True, epi_priv=True, refill_next=True)
 _R192 = C(
     192, 256, 4, 1, 2, 4, **_RING, sched=SCHED_RING_SYNC | SCHED_IDLE_DEAD_WAVES | SCHED_IDLE_DEAD_HALVES
@@ -159,8 +159,6 @@ _R192 = C(
 _R320 = C(320, 256, 3, 1, 2, 4, **_RING, sched=SCHED_SPLIT_STEP | SCHED_RING_SYNC)
 _R320_C18 = _R320._replace(cluster_m=1, cluster_n=8)  # 293 rows: one m tile an expert, the cluster along N
 _S320 = C(320, 256, 3, 1, 2, 4, persist=True, epi_priv=True, sched=SCHED_SPLIT_STEP | SCHED_STATIC_SLOTS)
-_P256 = C(256, 256, 2, 2, 2, 4, persist=True, sched=SCHED_NEXT_LOAD_IN_FLIGHT | SCHED_SPREAD_READS)
-_R256 = C(256, 256, 4, 1, 2, 4, **_RING, sched=SCHED_RING_SYNC)
 _ASYNC = SCHED_ASYNC_STORES | SCHED_KEEP_STORE_REGS | SCHED_STAGE_AHEAD
 _SHORT = SCHED_FIRST_STEP_SETS_C | SCHED_NT_STORES  # tiles of 3 K steps: their fixed cost
 _W293_FC1 = C(
@@ -173,9 +171,9 @@ _W3 = C(256, 256, 3, 1, 2, 2, **_RING, sched=SCHED_RING_SYNC | _ASYNC)
 _W4_C42 = C(256, 256, 4, 1, 4, 2, **_RING, sched=SCHED_RING_SYNC)
 _GROUPED_TABLE: dict = {
     (GROUPED_M, 6144, 3584): [(384, _R192), (768, _R320), (_ANY_ROWS, _S320)],  # fc1 fwd
-    (GROUPED_M, 3584, 6144): [(384, _R320_C18), (768, _R320), (_ANY_ROWS, _P256)],  # fc1 dgrad
-    (GROUPED_M, 3584, 3072): [(384, _R320_C18), (768, _R320), (_ANY_ROWS, _P256)],  # fc2 fwd
-    (GROUPED_M, 3072, 3584): [(384, _R320_C18), (768, _R320), (_ANY_ROWS, _R256)],  # fc2 dgrad
+    (GROUPED_M, 3584, 6144): [(384, _R320_C18), (768, _R320)],  # fc1 dgrad
+    (GROUPED_M, 3584, 3072): [(384, _R320_C18), (768, _R320)],  # fc2 fwd
+    (GROUPED_M, 3072, 3584): [(384, _R320_C18), (768, _R320)],  # fc2 dgrad
     (VARIABLE_K, 6144, 3584): [(512, _W293_FC1), (768, _W3), (_ANY_ROWS, _W4_C42)],  # fc1 wgrad
     (VARIABLE_K, 3584, 3072): [(512, _W293_FC2), (_ANY_ROWS, _W3._replace(cluster_n=4))],  # fc2 wgrad
 }

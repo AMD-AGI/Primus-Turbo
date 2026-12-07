@@ -19,6 +19,12 @@ from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import (
 G = 224  # Kimi K3.1 Pro's local experts: 896 at EP 4
 FC1, FC2 = (6144, 3584), (3584, 3072)  # (N_out, K_in)
 ROWS = (293, 585, 1170)  # rows per expert at micro-batch 1 / 2 / 4
+RULE_ABOVE_768 = {(3584, 6144), (3584, 3072), (3072, 3584)}  # grouped-M fc1 dgrad, fc2 fwd and dgrad (N, K)
+
+
+def _served(mode, N, K, rows):
+    """Whether the table serves a Kimi expert GEMM call at ``rows`` routed rows per expert."""
+    return not (mode == GROUPED_M and rows > 768 and (N, K) in RULE_ABOVE_768)
 
 
 def _calls(n_out, k_in, rows, g=G):
@@ -44,11 +50,11 @@ def _rule(mode, N, K, bf16, M):
 @pytest.mark.parametrize("proj", [FC1, FC2], ids=["fc1", "fc2"])
 def test_kimi_takes_the_table(proj, rows):
     """Each Kimi expert GEMM into bf16 without accumulation takes its measured config, the same one for the least
-    and the most padding, and not the rule's."""
+    and the most padding, and not the rule's (except the grouped-M calls the rule serves above 768 rows)."""
     calls = _calls(*proj, rows)
     for i, (mode, N, K, M) in enumerate(calls[:3]):
         cfg = pick_grouped_config(mode, N, K, True, M, G=G)
-        assert cfg != _rule(mode, N, K, True, M)
+        assert (cfg != _rule(mode, N, K, True, M)) == _served(mode, N, K, rows)
         mode_p, N_p, K_p, M_p = calls[3 + i]
         assert pick_grouped_config(mode_p, N_p, K_p, True, M_p, G=G) == cfg
 
@@ -91,8 +97,8 @@ OTHERS = [
 
 @pytest.mark.parametrize("n_out, k_in, g, rows", OTHERS)
 def test_other_shapes_keep_the_rule(n_out, k_in, g, rows):
-    tabled = (n_out, k_in) == FC1
     for mode, N, K, M in _calls(n_out, k_in, rows, g):
+        tabled = (n_out, k_in) == FC1 and _served(mode, N, K, rows)
         for bf16, beta1 in ((True, False), (True, True), (False, True)):
             cfg = pick_grouped_config(mode, N, K, bf16, M, G=g, beta1=beta1)
             assert (cfg != _rule(mode, N, K, bf16, M)) == (tabled and bf16 and not beta1)

@@ -68,13 +68,11 @@ from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import (
     SCHED_IDLE_DEAD_HALVES,
     SCHED_IDLE_DEAD_WAVES,
     SCHED_KEEP_STORE_REGS,
-    SCHED_NEXT_LOAD_IN_FLIGHT,
     SCHED_NT_STORES,
     SCHED_PROLOGUE_CLUSTER,
     SCHED_RING_NO_BARRIER,
     SCHED_RING_SYNC,
     SCHED_SPLIT_STEP,
-    SCHED_SPREAD_READS,
     SCHED_STAGE_AHEAD,
     SCHED_STATIC_SLOTS,
     VARIABLE_K,
@@ -246,7 +244,6 @@ def _launch_gemm_mxfp8(
     half_m, half_n = m_rep // 2, n_rep // 2
     # the split K step: the A groups (m_rep fragments: 3 / 3 / 4 at 160 rows a wave) against two B halves
     GA = (m_rep // 3, m_rep // 3, m_rep - 2 * (m_rep // 3)) if sched & SCHED_SPLIT_STEP else None
-    READ_STEP = 2 if sched & SCHED_SPREAD_READS else 1  # WMMAs between two fragment reads of a group
     n_acc = m_rep * n_rep
     N_SA, N_SB = WM // 32, WN // 32  # scale VGPRs: one per 32 rows (ROW0 / ROW1 feed two WMMAs)
     BLOCK = 4 * WAVE
@@ -745,7 +742,7 @@ def _launch_gemm_mxfp8(
                     def _go(i):
                         nxt[key][i] = _rmem(16, _load_frag(addr, n + i))
 
-                    return {READ_STEP * i: [lambda i=i: _go(i)] for i in range_constexpr(n)}
+                    return {i: [lambda i=i: _go(i)] for i in range_constexpr(n)}
 
                 def _mk_rows(key, first, n):  # (the split step) A fragments first .. first + n into nxt[key]
                     nxt[key] = [None] * n
@@ -753,7 +750,7 @@ def _launch_gemm_mxfp8(
                     def _go(i):
                         nxt[key][i] = _rmem(16, _load_frag(addr_a[stage], first + i))
 
-                    return {READ_STEP * i: [lambda i=i: _go(i)] for i in range_constexpr(n)}
+                    return {i: [lambda i=i: _go(i)] for i in range_constexpr(n)}
 
                 def _sig():
                     rocdl.sched_barrier(0)
@@ -1140,15 +1137,7 @@ def _launch_gemm_mxfp8(
                     for x in held:
                         _llvm.call_intrinsic(None, "llvm.fake.use", [_raw(x)], [], [])
                 return rot_n
-            if const_expr(sched & SCHED_NEXT_LOAD_IN_FLIGHT and persist and not c_early):
-                # the next tile's first load (into the free slot, the newest) may stay in flight; the older ones,
-                # re-loads into the staging slot among them, have landed (in order), in the partners too (barrier)
-                if more_tiles:
-                    tdm_ops.tensor_wait(1)
-                else:
-                    tdm_ops.tensor_wait(0)
-            else:
-                tdm_ops.tensor_wait(0)
+            tdm_ops.tensor_wait(0)
             if const_expr(use_cluster):
                 cluster.cluster_barrier()  # no multicast into this LDS is still in flight
             else:
