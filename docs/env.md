@@ -84,6 +84,7 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 | `PRIMUS_FLYDSL_WG_MAX_G` | `int` | `64` | Largest group count the FlyDSL variable-K (wgrad) kernel is used for. It ranks groups with one 64-lane wave, so 64 is the correct value; larger values are for sensitivity tests only. Read once, at import of grouped_gemm_flydsl. |
 | `PRIMUS_FLYDSL_NN`<br>`PRIMUS_FLYDSL_NT`<br>`PRIMUS_FLYDSL_WG` | `str` | `` | FlyDSL grouped GEMM tile overrides for the forward (NN), input-gradient (NT) and weight-gradient (WG) kernels, e.g. "BM=128,GROUP_M=2"; they apply to every shape. |
 | `PRIMUS_FP8_BWD` | `str` | `all` | Backward of the FlyDSL FP8 grouped GEMM: "all" (FP8 dA and dW, the default), "dgrad" (FP8 dA, bf16 dW) or "bf16" (bf16 for both). Read once, at import of grouped_gemm_flydsl_fp8. |
+| `PRIMUS_FP8_ROW_QUANT` | `bool` | `True` | Per-tensor FP8 quantization of the activation (forward) and output gradient (backward) of the FlyDSL FP8 grouped GEMM with the HIP kernel that reads only the rows below sum(group_lens), not the masked XLA reduction + convert over the whole buffer. Only "0" turns it off (bit-identical either way). Read once, at import of grouped_gemm_flydsl_fp8. |
 
 ### Read by the C++ extension
 
