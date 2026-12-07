@@ -586,6 +586,7 @@ _KWARGS_KEYS = {
             "wmma_b2b": 1,
             "xcd_band": 128,
             "xcd_band_skew": 32,
+            "skew_lpt": 1,
         },
         # MiniMax-M3 wgrad fc1, avg_m = 512
         (6144, 6144, 512): {

@@ -780,6 +780,8 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
     vk_stagger: int = 0,
     # XCD band when one expert holds more than 1.25x the mean rows; see the launcher's `xcd_band_skew`. 0 = off.
     xcd_band_skew: int = 0,
+    # Under skewed routing, deal the walk's expert slots longest first; see the launcher's `skew_lpt`. 0 = off.
+    skew_lpt: int = 0,
     # 1 = accumulate: ``out[g] += a[rows_g].T @ b[rows_g]`` into ``out`` (e.g. a weight's main_grad), fp32 or the
     # operands' dtype. The old ``out`` is added to the fp32 accumulators: an fp32 ``out`` with no rounding to the
     # operand dtype, a 16-bit one rounded once. Whole output tiles only
@@ -1034,7 +1036,7 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
 
     # Each trailing group goes in only when it or a later one is set, so a call without the later knobs keeps the
     # argument tuple (the compile key) it had without them.
-    _later = accum or xcd_band_skew
+    _later = accum or xcd_band_skew or skew_lpt
     # Positional, in `_launch_grouped_bf16_variable_k` order; a trailing comment names the
     # parameter wherever the expression does not.
     _vk_launch(
@@ -1089,8 +1091,9 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         + ((vk_seam,) if (vk_seam or vk_stagger or _later) else ())
         + ((vk_stagger,) if (vk_stagger or _later) else ())
         + ((accum,) if _later else ())
-        + ((accum_c16,) if (accum_c16 or xcd_band_skew) else ())
-        + ((xcd_band_skew,) if xcd_band_skew else ())
+        + ((accum_c16,) if (accum_c16 or xcd_band_skew or skew_lpt) else ())
+        + ((xcd_band_skew,) if (xcd_band_skew or skew_lpt) else ())
+        + ((skew_lpt,) if skew_lpt else ())
     )
     return out[:, :, :OUT_N] if out_ldc else out
 
