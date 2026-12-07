@@ -14,8 +14,6 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-import primus_turbo.common.envs as envs
-
 try:
     import triton
 
@@ -37,7 +35,6 @@ P_CHUNK_BATCHES = (
 )
 # Per-batch weight-gradient product format: "fp32" (bmm out_dtype=float32, the default and the more accurate) or
 # "bf16" (bf16 bmm output, a smaller intermediate; dW and dgate stay within the error of a BF16 GEMM's output).
-P_DTYPE = envs.PRIMUS_TURBO_FFN_DOWN_P_DTYPE  # "fp32" | "bf16"
 
 
 def _gate2d(gate: torch.Tensor, B: int, D: int) -> torch.Tensor:
@@ -63,11 +60,11 @@ def _forward_impl(a, weight, bias, resid, gate):
 _BMM_HAS_OUT_DTYPE = True  # cleared on the first torch without torch.bmm(..., out_dtype=)
 
 
-def _p_bmm(g, a, b0, b1):
-    """P_b = g_b^T a_b for b in [b0, b1): [nb, D, F] in P_DTYPE."""
+def _p_bmm(g, a, b0, b1, wgrad_dtype):
+    """P_b = g_b^T a_b for b in [b0, b1): [nb, D, F] in ``wgrad_dtype``."""
     global _BMM_HAS_OUT_DTYPE
     gt, ab = g[b0:b1].transpose(1, 2), a[b0:b1]
-    if P_DTYPE != "fp32":
+    if wgrad_dtype != torch.float32:
         return torch.bmm(gt, ab)
     if _BMM_HAS_OUT_DTYPE:
         try:
@@ -77,7 +74,7 @@ def _p_bmm(g, a, b0, b1):
     return torch.bmm(gt.float(), ab.float())
 
 
-def _backward_impl(g, a, weight, bias, gate):
+def _backward_impl(g, a, weight, bias, gate, wgrad_dtype=torch.float32):
     """dy -> P bmm -> reduce -> free P -> da = dy @ W.  P (D*F*4 B per batch element) is dropped before the dgrad GEMM
     allocates da, so the transient peak is max(P chunk, da) instead of their sum."""
     B, S, D = g.shape
@@ -108,7 +105,7 @@ def _backward_impl(g, a, weight, bias, gate):
         b1 = min(B, b0 + chunk)
         nb = b1 - b0
         if cuda:
-            P = _p_bmm(g, a, b0, b1)
+            P = _p_bmm(g, a, b0, b1, wgrad_dtype)
             if single:
                 dw_acc = torch.empty(D, Fdim, dtype=torch.bfloat16, device=g.device)
                 ffn_down_reduce_kernel[(D,)](
@@ -160,27 +157,34 @@ def ffn_down_gated_residual_op(
     bias: Optional[torch.Tensor],
     resid: torch.Tensor,
     gate: torch.Tensor,
+    wgrad_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
+    # wgrad_dtype is used by the backward only (it reaches it through the saved context)
     return _forward_impl(a, weight, bias, resid, gate)
 
 
 @ffn_down_gated_residual_op.register_fake
-def _(a, weight, bias, resid, gate):
+def _(a, weight, bias, resid, gate, wgrad_dtype=torch.float32):
     return resid.new_empty(resid.shape)  # contiguous, like the real output
 
 
 @torch.library.custom_op("primus_turbo::ffn_down_gated_residual_bwd", mutates_args=())
 def ffn_down_gated_residual_bwd_op(
-    g: torch.Tensor, a: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], gate: torch.Tensor
+    g: torch.Tensor,
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    gate: torch.Tensor,
+    wgrad_dtype: torch.dtype = torch.float32,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    da, dw, db, dgate = _backward_impl(g.contiguous(), a, weight.contiguous(), bias, gate)
+    da, dw, db, dgate = _backward_impl(g.contiguous(), a, weight.contiguous(), bias, gate, wgrad_dtype)
     if db is None:
         db = g.new_empty(0)
     return da, dw, db, dgate
 
 
 @ffn_down_gated_residual_bwd_op.register_fake
-def _(g, a, weight, bias, gate):
+def _(g, a, weight, bias, gate, wgrad_dtype=torch.float32):
     B, S, D = g.shape
     return (
         a.new_empty(a.shape),
@@ -191,14 +195,17 @@ def _(g, a, weight, bias, gate):
 
 
 def _setup_context(ctx, inputs, output):
-    a, weight, bias, resid, gate = inputs
+    a, weight, bias, resid, gate, wgrad_dtype = inputs
     ctx.save_for_backward(a, weight, bias, gate)
+    ctx.wgrad_dtype = wgrad_dtype
 
 
 def _backward(ctx, grad):
     a, weight, bias, gate = ctx.saved_tensors
-    da, dw, db, dgate = torch.ops.primus_turbo.ffn_down_gated_residual_bwd(grad, a, weight, bias, gate)
-    return da, dw, (db if bias is not None else None), grad, dgate
+    da, dw, db, dgate = torch.ops.primus_turbo.ffn_down_gated_residual_bwd(
+        grad, a, weight, bias, gate, ctx.wgrad_dtype
+    )
+    return da, dw, (db if bias is not None else None), grad, dgate, None
 
 
 ffn_down_gated_residual_op.register_autograd(_backward, setup_context=_setup_context)

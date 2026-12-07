@@ -103,17 +103,18 @@ import primus_turbo.pytorch.kernels.gated_residual.ffn_down_gated_residual_impl 
 
 
 def _grads(device, B, chunk, p_dtype="fp32", S=16, D=32, Fd=48):
-    old = (_mod.P_CHUNK_BATCHES, _mod.P_DTYPE)
-    _mod.P_CHUNK_BATCHES, _mod.P_DTYPE = chunk, p_dtype
+    old = _mod.P_CHUNK_BATCHES
+    _mod.P_CHUNK_BATCHES = chunk
+    wgrad_dtype = {"fp32": torch.float32, "bf16": torch.bfloat16}[p_dtype]
     try:
         a, w, b, resid, gate = _inputs(device, B=B, S=S, D=D, Fd=Fd)
         ins = [t.detach().clone().requires_grad_() for t in (a, w, b, resid, gate)]
-        out = ffn_down_gated_residual(*ins)
+        out = ffn_down_gated_residual(*ins, wgrad_dtype=wgrad_dtype)
         g = torch.randn_like(out)
         out.backward(g)
         return [t.grad.float().clone() for t in ins]
     finally:
-        _mod.P_CHUNK_BATCHES, _mod.P_DTYPE = old
+        _mod.P_CHUNK_BATCHES = old
 
 
 @pytest.mark.parametrize("device", _devices())
@@ -155,7 +156,7 @@ def test_reordered_backward_peak_is_below_the_old_order():
         gate2 = _mod._gate2d(gate, B, D)
         dy = (g.float() * gate2[:, None, :]).to(g.dtype)
         da = torch.matmul(dy, w)
-        P = _mod._p_bmm(g, a, 0, B)
+        P = _mod._p_bmm(g, a, 0, B, torch.float32)
         return da, P
 
     def peak(fn):
@@ -167,13 +168,8 @@ def test_reordered_backward_peak_is_below_the_old_order():
         torch.cuda.synchronize()
         return torch.cuda.max_memory_allocated() - base
 
-    old_p_dtype = _mod.P_DTYPE
-    _mod.P_DTYPE = "fp32"
-    try:
-        new = peak(lambda: _mod._backward_impl(g, a, w, bias, gate))
-        old = peak(old_order)
-    finally:
-        _mod.P_DTYPE = old_p_dtype
+    new = peak(lambda: _mod._backward_impl(g, a, w, bias, gate, torch.float32))
+    old = peak(old_order)
     assert new <= old + 64 * 2**20
 
 
@@ -257,3 +253,9 @@ def test_torch_compile_fullgraph_forward_and_backward(bias):
     assert torch.equal(compiled[0], eager[0])
     for x, y in zip(compiled[1:], eager[1:]):
         assert (x.float() - y.float()).norm() / y.float().norm().clamp_min(1e-6) < 1e-2
+
+
+def test_wgrad_dtype_must_be_fp32_or_bf16():
+    a, w, b, resid, gate = _inputs("cpu")
+    with pytest.raises(ValueError, match="wgrad_dtype"):
+        ffn_down_gated_residual(a, w, b, resid, gate, wgrad_dtype=torch.float16)

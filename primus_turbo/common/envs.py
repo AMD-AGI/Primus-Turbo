@@ -48,7 +48,6 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_ATTN_BACKEND: str | None = None
     PRIMUS_TURBO_SPARSE_ATTN_BACKEND: str | None = None
     PRIMUS_TURBO_MLA_BWD_IMPL: str = "flydsl"
-    PRIMUS_TURBO_FFN_DOWN_P_DTYPE: str = "fp32"
     PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB: int = 5120
     PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND: str | None = None
     PRIMUS_TURBO_AUTO_TUNE: bool = False
@@ -443,10 +442,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Flex attention (Triton) debug level: 0 off, 1 shapes / stats / kernel parameters and the
     # autotune results, 2 also the Triton interpreter's in-kernel prints. Read at import.
     "PRIMUS_TURBO_FLEX_ATTENTION_DEBUG": lambda: int(os.getenv("PRIMUS_TURBO_FLEX_ATTENTION_DEBUG", "0")),
-    # ffn_down_gated_residual's per-batch weight-gradient products: "fp32" (default) writes them in FP32,
-    # "bf16" in BF16, a smaller intermediate whose dW and dgate stay within a BF16 GEMM's output error.
-    # Read at import (of ``primus_turbo.pytorch``): setting it afterwards has no effect.
-    "PRIMUS_TURBO_FFN_DOWN_P_DTYPE": env_choice("PRIMUS_TURBO_FFN_DOWN_P_DTYPE", "fp32", ("fp32", "bf16")),
 }
 
 

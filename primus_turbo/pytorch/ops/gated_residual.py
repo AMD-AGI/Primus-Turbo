@@ -12,7 +12,7 @@ WHY:
   output (the op's result, which is also the next block's checkpoint input, so the same storage) is what a selective
   checkpoint policy keeps, and the backward gets ``dgate`` and ``dW`` from per-batch weight-gradient GEMMs instead:
 
-      P_b      = g_b^T a_b                                (per batch element b, fp32, [D, F])
+      P_b      = g_b^T a_b                                (per batch element b, ``wgrad_dtype``, [D, F])
       dW       = sum_b gate_b[:, None] * P_b              (replaces the usual  dW = (gate*g)^T a  GEMM)
       dgate_b  = rowsum(W * P_b) + b * sum_t g_{b,t}      (= sum_t g * y without forming y)
       db       = sum (gate * g)
@@ -45,8 +45,16 @@ def ffn_down_gated_residual(
     bias: Optional[torch.Tensor],
     resid: torch.Tensor,
     gate: torch.Tensor,
+    wgrad_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """resid + gate * (a @ weight^T + bias), bf16; see the module docstring. ``gate`` is [B, 1, D] (or [B, D]) fp32."""
+    """resid + gate * (a @ weight^T + bias), bf16; see the module docstring. ``gate`` is [B, 1, D] (or [B, D]) fp32.
+
+    ``wgrad_dtype``: dtype of the backward's per-batch weight-gradient products P_b, ``torch.float32`` (default) or
+    ``torch.bfloat16`` (a smaller intermediate; dW and dgate then stay within a bf16 GEMM's output error)."""
+    if wgrad_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError(
+            f"ffn_down_gated_residual: wgrad_dtype must be torch.float32 or torch.bfloat16, got {wgrad_dtype}"
+        )
     if a.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or resid.dtype != torch.bfloat16:
         raise ValueError("ffn_down_gated_residual: a, weight and resid must be bf16")
     if (
@@ -62,4 +70,6 @@ def ffn_down_gated_residual(
         raise ValueError(
             "ffn_down_gated_residual: gate must be [B, 1, D] (one gate per batch element and channel)"
         )
-    return ffn_down_gated_residual_op(a, weight, bias, resid, gate.reshape(resid.shape[0], 1, resid.shape[2]))
+    return ffn_down_gated_residual_op(
+        a, weight, bias, resid, gate.reshape(resid.shape[0], 1, resid.shape[2]), wgrad_dtype
+    )
