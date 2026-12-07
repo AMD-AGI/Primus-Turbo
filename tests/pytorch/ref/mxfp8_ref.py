@@ -147,28 +147,29 @@ def _glu_in(l1, clamp_limit):
     return gc, uc, gc == g, uc == u
 
 
-def glu_ref(l1, probs, activation="silu", clamp_limit=None):
-    """MoE GLU forward before its quantization (bf16 [M, I]): f(gate) * up * probs[row] in fp32 as the
-    gfx950 / gfx1250 phase-2 kernels compute it: silu as g / (1 + exp2(-g log2 e)), gelu (tanh form) as
-    g * sigmoid(2 sqrt(2/pi) g (1 + 0.044715 g^2)). The kernels' exp2 / reciprocal are the hardware's, so
-    their bf16 values may be an ulp off this; their quantization is checked on their own values."""
+def glu_ref(l1, probs, activation="silu", clamp_limit=None, alpha=1.0, glu_offset=0.0):
+    """MoE GLU forward before its quantization (bf16 [M, I]): f(gate) * (up + glu_offset) * probs[row] in fp32
+    as the gfx950 / gfx1250 phase-2 kernels compute it: silu as g / (1 + exp2(-alpha g log2 e)), gelu (tanh
+    form) as g * sigmoid(2 sqrt(2/pi) g (1 + 0.044715 g^2)). The kernels' exp2 / reciprocal are the hardware's,
+    so their bf16 values may be an ulp off this; their quantization is checked on their own values."""
     g, u, _, _ = _glu_in(l1, clamp_limit)
     gate = (
-        g / (1 + torch.exp2(g * -1.4426950408889634))
+        g / (1 + torch.exp2(g * (-1.4426950408889634 * alpha)))
         if activation == "silu"
         else g * torch.sigmoid(g * _GELU_A2 * (1 + g * g * _GELU_B))
     )
-    return ((gate * u) * probs.float()[:, None]).to(torch.bfloat16)
+    return ((gate * (u + glu_offset)) * probs.float()[:, None]).to(torch.bfloat16)
 
 
-def dglu_ref(grad_act, l1, probs, activation="silu", clamp_limit=None):
+def dglu_ref(grad_act, l1, probs, activation="silu", clamp_limit=None, alpha=1.0, glu_offset=0.0):
     """MoE GLU backward before quantization: (grad_l1 = [dgate | dup] [M, 2I] bf16, grad_probs [M] fp32)
-    with d = grad_act, a = f(gate): dgate = d p up f'(gate), dup = d p a (zero where the clamp bit),
-    grad_probs = sum_j d a up."""
+    with d = grad_act, a = f(gate), up' = up + glu_offset: dgate = d p up' f'(gate), dup = d p a (zero where
+    the clamp bit), grad_probs = sum_j d a up'."""
     g, u, kg, ku = _glu_in(l1, clamp_limit)
+    u = u + glu_offset
     if activation == "silu":
-        sg = torch.sigmoid(g)
-        a, da = sg * g, sg * (1 + g - sg * g)
+        sg = torch.sigmoid(g * alpha)
+        a, da = sg * g, sg * (1 + g * alpha - sg * (g * alpha))
     else:
         sg = torch.sigmoid(g * _GELU_A2 * (1 + g * g * _GELU_B))
         a, da = g * sg, sg + g * sg * (1 - sg) * (_GELU_A2 + g * g * _GELU_C2)
