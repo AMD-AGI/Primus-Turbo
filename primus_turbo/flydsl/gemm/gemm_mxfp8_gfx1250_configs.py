@@ -134,13 +134,15 @@ def pick_config(M: int, N: int, K: int, beta1: bool = False) -> MXGemmConfig:
 _GROUPED_M_C22 = frozenset({(8192, 4096), (4096, 4096)})
 
 
-# Routed experts with a measured config: (GROUPED_M, N, K, G) with b [G, N, K], keyed by rows = m_out // G, or
-# (VARIABLE_K, M, N, G) with out [G, M, N], keyed by rows = T // G (T: the column copies' 128-padded tokens) ->
-# [(row bound, config), ...], the first bound at or above the call's rows. The row copies put m_out up to 32 rows
-# per expert above the routed rows, and T up to 127 tokens per expert.
+# Routed experts with a measured config: (GROUPED_M, N, K) with b [G, N, K], keyed by rows = m_out // G, or
+# (VARIABLE_K, M, N) with out [G, M, N], keyed by rows = T // G (T: the column copies' 128-padded tokens) ->
+# [(row bound, config), ...], the first bound at or above the call's rows, for any expert count G (the configs
+# follow the rows per expert, not G). The row copies put m_out up to 32 rows per expert above the routed rows, and
+# T up to 127 tokens per expert.
 _ANY_ROWS = 1 << 30
-# Kimi K3.1 Pro: 224 local experts (896 at EP 4), fc1 (6144, 3584), fc2 (3584, 3072); 293 / 585 / 1170 rows per
-# expert at micro-batch 1 / 2 / 4. The experts' m tiles are few and the mainloop is bound by its tile loads, so:
+# Kimi K3.1 Pro: fc1 (6144, 3584), fc2 (3584, 3072); measured at 224 local experts (896 at EP 4), 293 / 585 /
+# 1170 rows per expert at micro-batch 1 / 2 / 4. The experts' m tiles are few and the mainloop is bound by its
+# tile loads, so:
 # - tile heights that waste fewer rows past each expert's end: two 192-row tiles for 293 rows, two 320-row tiles
 #   for 585 (the 320-row K step reads three A groups x two B halves to stay within the registers);
 # - persistent workgroups in 2 x 4 clusters (B multicast within an expert): a tile's expert decode and first
@@ -170,12 +172,12 @@ _W293_FC2 = C(
 _W3 = C(256, 256, 3, 1, 2, 2, **_RING, sched=SCHED_RING_SYNC | _ASYNC)
 _W4_C42 = C(256, 256, 4, 1, 4, 2, **_RING, sched=SCHED_RING_SYNC)
 _GROUPED_TABLE: dict = {
-    (GROUPED_M, 6144, 3584, 224): [(384, _R192), (768, _R320), (_ANY_ROWS, _S320)],  # fc1 fwd
-    (GROUPED_M, 3584, 6144, 224): [(384, _R320_C18), (768, _R320), (_ANY_ROWS, _P256)],  # fc1 dgrad
-    (GROUPED_M, 3584, 3072, 224): [(384, _R320_C18), (768, _R320), (_ANY_ROWS, _P256)],  # fc2 fwd
-    (GROUPED_M, 3072, 3584, 224): [(384, _R320_C18), (768, _R320), (_ANY_ROWS, _R256)],  # fc2 dgrad
-    (VARIABLE_K, 6144, 3584, 224): [(512, _W293_FC1), (768, _W3), (_ANY_ROWS, _W4_C42)],  # fc1 wgrad
-    (VARIABLE_K, 3584, 3072, 224): [(512, _W293_FC2), (_ANY_ROWS, _W3._replace(cluster_n=4))],  # fc2 wgrad
+    (GROUPED_M, 6144, 3584): [(384, _R192), (768, _R320), (_ANY_ROWS, _S320)],  # fc1 fwd
+    (GROUPED_M, 3584, 6144): [(384, _R320_C18), (768, _R320), (_ANY_ROWS, _P256)],  # fc1 dgrad
+    (GROUPED_M, 3584, 3072): [(384, _R320_C18), (768, _R320), (_ANY_ROWS, _P256)],  # fc2 fwd
+    (GROUPED_M, 3072, 3584): [(384, _R320_C18), (768, _R320), (_ANY_ROWS, _R256)],  # fc2 dgrad
+    (VARIABLE_K, 6144, 3584): [(512, _W293_FC1), (768, _W3), (_ANY_ROWS, _W4_C42)],  # fc1 wgrad
+    (VARIABLE_K, 3584, 3072): [(512, _W293_FC2), (_ANY_ROWS, _W3._replace(cluster_n=4))],  # fc2 wgrad
 }
 
 
@@ -190,7 +192,7 @@ def pick_grouped_config(
     ``VARIABLE_K`` (wgrad into ``[G, M, N]``): persistent, in 2x2 clusters except a narrow N into bf16
     (N <= 2048: 1x1)."""
     if G and bf16_out and not beta1:
-        key, rows = ((mode, N, K, G), M // G) if mode == GROUPED_M else ((mode, M, N, G), K // G)
+        key, rows = ((mode, N, K), M // G) if mode == GROUPED_M else ((mode, M, N), K // G)
         for bound, cfg in _GROUPED_TABLE.get(key, ()):
             if rows <= bound:
                 return cfg

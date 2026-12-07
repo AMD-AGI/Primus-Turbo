@@ -5,7 +5,7 @@
 ###############################################################################
 
 """Config selection of the gfx1250 MXFP8 routed-expert GEMMs (``pick_grouped_config``), host only: the measured
-Kimi K3.1 Pro configs serve its six expert GEMMs at 293 / 585 / 1170 rows per expert, and every other call keeps
+Kimi K3.1 Pro configs serve its six expert GEMMs by rows per expert at any expert count, and every other call keeps
 the rule's pick."""
 
 import pytest
@@ -56,15 +56,23 @@ def test_kimi_takes_the_table(proj, rows):
 @pytest.mark.parametrize("rows", ROWS)
 @pytest.mark.parametrize("proj", [FC1, FC2], ids=["fc1", "fc2"])
 def test_kimi_table_needs_its_conditions(proj, rows):
-    """The table holds Kimi's 224 experts written to bf16 without accumulation: another expert count, an fp32 out
-    or beta = 1 (a wgrad into main_grad) takes the rule."""
-    for g in (112, 223, 225, 448):
-        for mode, N, K, M in _calls(*proj, rows, g):
-            assert pick_grouped_config(mode, N, K, True, M, G=g) == _rule(mode, N, K, True, M)
+    """The table serves calls written to bf16 without accumulation: an fp32 out or beta = 1 (a wgrad into
+    main_grad) takes the rule."""
     for mode, N, K, M in _calls(*proj, rows):
         assert pick_grouped_config(mode, N, K, False, M, G=G) == _rule(mode, N, K, False, M)
         for bf16 in (True, False):
             assert pick_grouped_config(mode, N, K, bf16, M, G=G, beta1=True) == _rule(mode, N, K, bf16, M)
+
+
+@pytest.mark.parametrize("rows", ROWS)
+@pytest.mark.parametrize("proj", [FC1, FC2], ids=["fc1", "fc2"])
+def test_kimi_any_expert_count(proj, rows):
+    """The entry follows the rows per expert: 112 experts (448 at EP 4, or one GPU) or 448 take the config of 224."""
+    at_224 = [pick_grouped_config(mode, N, K, True, M, G=G) for mode, N, K, M in _calls(*proj, rows)]
+    for g in (112, 223, 448):
+        assert [
+            pick_grouped_config(mode, N, K, True, M, G=g) for mode, N, K, M in _calls(*proj, rows, g)
+        ] == at_224
 
 
 # Other models' expert linears (N_out, K_in, local experts, rows per expert): the table must not serve them
@@ -76,14 +84,14 @@ OTHERS = [
     (4096, 4096, 32, 1536),  # DeepSeek-V4-flash
     (6144, 7168, 48, 1024),  # DeepSeek-V4-pro
     (5760, 2944, 16, 4096),  # gpt-oss-120b
-    (6144, 3584, 112, 1170),  # Kimi's linears at 112 experts
-    (6144, 3584, 224, 1170),  # (control: Kimi itself, which the table serves)
+    (6144, 3584, 112, 1170),  # (controls: Kimi's linears, which the table serves)
+    (6144, 3584, 224, 1170),
 ]
 
 
 @pytest.mark.parametrize("n_out, k_in, g, rows", OTHERS)
 def test_other_shapes_keep_the_rule(n_out, k_in, g, rows):
-    tabled = (n_out, k_in, g) == (*FC1, G)
+    tabled = (n_out, k_in) == FC1
     for mode, N, K, M in _calls(n_out, k_in, rows, g):
         for bf16, beta1 in ((True, False), (True, True), (False, True)):
             cfg = pick_grouped_config(mode, N, K, bf16, M, G=g, beta1=beta1)
