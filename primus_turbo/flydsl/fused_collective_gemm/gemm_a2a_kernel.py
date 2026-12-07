@@ -262,6 +262,7 @@ def _make_kernel(
     wgrad_at=0,
     wgrad_bm=256,
     wgrad_tail=0,
+    wgrad_lead=0,
     trace=False,
 ):
     assert N % num_ranks == 0
@@ -277,14 +278,15 @@ def _make_kernel(
     num_lead = min(num_lead, num_gemm_tiles)
     # wgrad_n > 0: blocks dispatched after GEMM tile ``wgrad_at`` also compute DW = WA^T @ WB
     # ([K, wgrad_n], over M), one variable-K tile each; they wait for nothing
-    # The last ``wgrad_tail`` rows of DW are cut into ``_WGRAD_TAIL_BM``-row tiles, dispatched after
-    # the others: the launch ends on its wgrad tiles, and whole tiles leave the last wave of CUs
-    # partly idle for a tile's time, half tiles fill it for half as long
+    # the last ``wgrad_tail`` rows of DW are cut into ``_WGRAD_TAIL_BM``-row tiles, dispatched after
+    # the others
     wgrad_tail = min(wgrad_tail, K) if wgrad_n and wgrad_bm > _WGRAD_TAIL_BM else 0
     assert not wgrad_n or (K % wgrad_bm == 0 and wgrad_n % _WGRAD_BN == 0 and wgrad_tail % wgrad_bm == 0)
     wn_tiles = wgrad_n // _WGRAD_BN
     num_big_wtiles = (K - wgrad_tail) // wgrad_bm * wn_tiles if wgrad_n else 0
     num_wtiles = num_big_wtiles + wgrad_tail // _WGRAD_TAIL_BM * wn_tiles
+    # the first ``wgrad_lead`` wgrad tiles are dispatched ahead of every GEMM tile
+    wgrad_lead = min(wgrad_lead, num_big_wtiles)
     wgrad_at = min(max(wgrad_at, num_lead), num_gemm_tiles)
     # tail pull blocks follow every GEMM block in dispatch order, so none of them can hold a CU a GEMM
     # tile they wait on still needs; they take the CUs the last GEMM wave leaves idle
@@ -359,15 +361,18 @@ def _make_kernel(
             flag_region=flag_region,
         )
 
-        # dispatch order: lead GEMM | pull | GEMM up to wgrad_at | wgrad | rest of GEMM | tail pull
+        # dispatch order: lead wgrad | lead GEMM | pull | GEMM up to wgrad_at | wgrad | rest of GEMM |
+        # tail pull; ``bi`` is the block's place behind the lead wgrad tiles
+        bi = block_index - fx.Int32(wgrad_lead)
+        w_rest = num_wtiles - wgrad_lead
         w_first = wgrad_at + num_pull_cu
-        is_pull = ((block_index >= fx.Int32(num_lead)) & (block_index < fx.Int32(num_lead + num_pull_cu))) | (
-            block_index >= fx.Int32(num_gemm_tiles + num_pull_cu + num_wtiles)
+        is_pull = ((bi >= fx.Int32(num_lead)) & (bi < fx.Int32(num_lead + num_pull_cu))) | (
+            bi >= fx.Int32(num_gemm_tiles + num_pull_cu + w_rest)
         )
-        is_wgrad = (block_index >= fx.Int32(w_first)) & (block_index < fx.Int32(w_first + num_wtiles))
+        is_wgrad = (bi < fx.Int32(0)) | ((bi >= fx.Int32(w_first)) & (bi < fx.Int32(w_first + w_rest)))
         if const_expr(num_wtiles > 0):
             if is_wgrad:
-                w = block_index - fx.Int32(w_first)
+                w = arith.select(bi < fx.Int32(0), block_index, bi - fx.Int32(w_first - wgrad_lead))
                 if const_expr(trace):
                     if thread_index == fx.Int32(0):
                         st(trace_base, fx.Int32(trace_wgrad_at) + w * fx.Int32(2), read_clock())
@@ -422,19 +427,19 @@ def _make_kernel(
                 2 * num_gemm_tiles,
                 **consts,
             )
-        is_gemm = (block_index < fx.Int32(num_lead)) | (
-            (block_index >= fx.Int32(num_lead + num_pull_cu))
-            & (block_index < fx.Int32(num_gemm_tiles + num_pull_cu + num_wtiles))
-            & ((block_index < fx.Int32(w_first)) | (block_index >= fx.Int32(w_first + num_wtiles)))
+        is_gemm = ((bi >= fx.Int32(0)) & (bi < fx.Int32(num_lead))) | (
+            (bi >= fx.Int32(num_lead + num_pull_cu))
+            & (bi < fx.Int32(num_gemm_tiles + num_pull_cu + w_rest))
+            & ((bi < fx.Int32(w_first)) | (bi >= fx.Int32(w_first + w_rest)))
         )
         if is_gemm:
             gemm_index = arith.select(
-                block_index < fx.Int32(num_lead),
-                block_index,
+                bi < fx.Int32(num_lead),
+                bi,
                 arith.select(
-                    block_index < fx.Int32(w_first),
-                    block_index - fx.Int32(num_pull_cu),
-                    block_index - fx.Int32(num_pull_cu + num_wtiles),
+                    bi < fx.Int32(w_first),
+                    bi - fx.Int32(num_pull_cu),
+                    bi - fx.Int32(num_pull_cu + w_rest),
                 ),
             )
             tile_m = gemm_index // fx.Int32(n_tiles)
@@ -518,6 +523,7 @@ def _launch(
     wgrad_at: fx.Constexpr[int],
     wgrad_bm: fx.Constexpr[int],
     wgrad_tail: fx.Constexpr[int],
+    wgrad_lead: fx.Constexpr[int],
     trace: fx.Constexpr[bool],
     stream: fx.Stream,
 ):
@@ -547,6 +553,7 @@ def _launch(
         wgrad_at,
         wgrad_bm,
         wgrad_tail,
+        wgrad_lead,
         trace,
     )
     kernel(
@@ -593,6 +600,7 @@ def gemm_a2a(
     wgrad_at=None,
     wgrad_bm=256,
     wgrad_tail=None,
+    wgrad_lead=None,
     trace=None,
 ):
     """``a`` [M, K] this rank's tokens; ``b`` [N, K] (``nt``) or [K, N] (``nn``), columns rank-major.
@@ -606,8 +614,9 @@ def gemm_a2a(
 
     ``wgrad=(a, wb, dw)`` also computes ``dw = a^T @ wb`` (``wb`` [M, N_w], ``dw`` [K, N_w]) in the
     same launch, on ``wgrad_bm x 256`` tiles dispatched after GEMM tile ``wgrad_at`` (needs
-    ``K % wgrad_bm == 0``, ``N_w % 256 == 0``). The last ``wgrad_tail`` rows of ``dw`` (a multiple of
-    ``wgrad_bm``; default: what the last wave of CUs would leave over) are cut into 128-row tiles.
+    ``K % wgrad_bm == 0``, ``N_w % 256 == 0``). The first ``wgrad_lead`` of them are dispatched ahead
+    of the GEMM tiles, the last ``wgrad_tail`` rows of ``dw`` (a multiple of ``wgrad_bm``) are cut into
+    128-row tiles; by default one of the two covers the tiles the last wave of CUs would leave over.
     """
     M, K = a.shape
     N = b.shape[0] if layout == "nt" else b.shape[1]
@@ -620,29 +629,38 @@ def gemm_a2a(
         # pull blocks dispatch once the first GEMM wave retires: nothing is ready to copy before that
         num_lead = torch.cuda.get_device_properties(a.device).multi_processor_count
     if wgrad is None:
-        wgrad_at = 0
-    elif wgrad_at is None:
-        # behind the first GEMM waves (the pulls need their tiles first); queued last, the wgrad tiles
-        # would hold the CUs the tail pulls need and run unhidden. Swept flat over 1/16..1/4 at n = 4.
-        # More wgrad tiles than CUs (GLM-4.7: 960, MiniMax-M2.5: 288) would delay the GEMM tiles
-        # behind them by whole waves: those go last. Qwen3-30B (128) is 13 % slower that way.
+        wgrad_at = wgrad_tail = wgrad_lead = 0
+    else:
+        num_cus = torch.cuda.get_device_properties(a.device).multi_processor_count
         gemm_tiles = ceildiv(M, BM) * ceildiv(N, BN)
         num_wtiles = K // wgrad_bm * (wgrad[1].shape[1] // 256)
-        many_wtiles = num_wtiles > torch.cuda.get_device_properties(a.device).multi_processor_count
-        wgrad_at = gemm_tiles if many_wtiles else num_lead + gemm_tiles // 8
-    if wgrad is None:
-        wgrad_tail = 0
-    elif wgrad_tail is None:
-        # The wgrad tiles end the launch, on the CUs the pull blocks leave: whole waves of them, then
-        # the tiles left over, alone for a tile's time (MiniMax-M2.5 n = 4: 48 of 288 on 240 CUs for
-        # 200 us). As 128-row tiles the rows of those take all the CUs for 0.7 of it. Past three
-        # waves the tiles' starts have spread over a tile's time and no wave is left to fill
-        # (Llama3.1-70B: -0.9 % at best, DeepSeek-V3: +0.6 %).
-        num_cus = torch.cuda.get_device_properties(a.device).multi_processor_count
-        wn_tiles = wgrad[1].shape[1] // 256
-        num_wtiles, free_cus = K // wgrad_bm * wn_tiles, num_cus - num_pull_cu
+        # The wgrad tiles that follow the GEMM tiles end the launch, on the CUs the pull blocks leave:
+        # whole waves of them, then the tiles left over, alone for a tile's time (MiniMax-M2.5 n = 4:
+        # 48 of 288 on 240 CUs for 200 us). Past three waves the tiles' starts have spread over a
+        # tile's time and no wave is left to fill (Llama3.1-70B, GLM-4.7: flat); up to one wave the
+        # tiles hide behind the GEMM waves as they are.
+        free_cus = num_cus - num_pull_cu
         left = num_wtiles % free_cus if free_cus < num_wtiles <= 3 * num_cus else 0
-        wgrad_tail = ceildiv(left, wn_tiles) * wgrad_bm
+        # The tiles left over go first, beside the lead GEMM tiles, which they delay by less than
+        # they save, and the others follow the GEMM tiles (32K n = 4 bwd o_proj: Llama3.1-8B
+        # 564 -> 510 us, MiniMax-M2.5 603 -> 557, Qwen3-235B 969 -> 932). Up to a wave of CUs of
+        # wgrad tiles sits among the GEMM tiles otherwise (see below); moving those last pays from
+        # M = 2 K, a wgrad tile as long as two GEMM tiles. Below (Llama3.1-8B at 16K n = 4 or 32K
+        # n = 8: +4.5 %) the rows of the tiles left over are cut into 128-row tiles instead, which
+        # take all the CUs for 0.7 of a tile's time (16K: 308 -> 288 us).
+        lead_left = num_wtiles > num_cus or M >= 2 * K
+        if wgrad_lead is None:
+            wgrad_lead = left if lead_left and not wgrad_tail else 0
+        if wgrad_tail is None:
+            wgrad_tail = 0 if lead_left or wgrad_lead else ceildiv(left, wgrad[1].shape[1] // 256) * wgrad_bm
+        if wgrad_at is None:
+            # behind the first GEMM waves (the pulls need their tiles first); queued last, the wgrad
+            # tiles would hold the CUs the tail pulls need and run unhidden. Swept flat over
+            # 1/16..1/4 at n = 4. More wgrad tiles than CUs (GLM-4.7: 960, MiniMax-M2.5: 288) would
+            # delay the GEMM tiles behind them by whole waves: those go last, as do the ones that
+            # follow lead wgrad tiles. Qwen3-30B (128) is 13 % slower that way.
+            last = num_wtiles > num_cus or wgrad_lead > 0
+            wgrad_at = gemm_tiles if last else num_lead + gemm_tiles // 8
     run_launcher(
         _launch,
         a,
@@ -681,6 +699,7 @@ def gemm_a2a(
         wgrad_at,
         wgrad_bm,
         wgrad_tail if wgrad is not None else 0,
+        wgrad_lead if wgrad is not None else 0,
         trace is not None,
         torch.cuda.current_stream(),
     )
