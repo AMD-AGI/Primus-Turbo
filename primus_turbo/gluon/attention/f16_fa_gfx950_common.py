@@ -93,24 +93,33 @@ def attn_fwd_inner(
     kt_dot_layout: gl.constexpr, p_dot_layout: gl.constexpr, v_dot_layout: gl.constexpr,
     mma_layout: gl.constexpr, mma_offs_n_col: gl.constexpr, mma_offs_m_row: gl.constexpr,
     BALANCE_CAUSAL_WAVES: gl.constexpr = False,
+    ACTUAL_V_DMODEL: gl.constexpr = 0,
 ):
     """Inner attention loop over K/V blocks with shared memory staging."""
     SEQK = seqlen_k if VARLEN else MAX_SEQLENS_K
     SEQQ = seqlen_q if VARLEN else MAX_SEQLENS_Q
+    # A head dim narrower than the block needs masked K/V loads even when no score is masked:
+    # an unmasked load reads BLOCK_DMODEL columns of every row, past the end of the tensor on
+    # its last rows.
+    # V may have a narrower head dim than Q and K (0: the same).
+    V_DMODEL: gl.constexpr = ACTUAL_V_DMODEL if ACTUAL_V_DMODEL > 0 else ACTUAL_BLOCK_DMODEL
+    MASK_LOADS: gl.constexpr = (
+        MASK_STEPS or ACTUAL_BLOCK_DMODEL != BLOCK_DMODEL or V_DMODEL != BLOCK_DMODEL
+    )
     for block_n in range(block_start, block_end):
         start_n = block_n * BLOCK_N
 
         if PRE_LOAD_V:
-            if MASK_STEPS:
+            if MASK_LOADS:
                 v_mask = (start_n + offs_n[:, None]) < SEQK
-                if ACTUAL_BLOCK_DMODEL != BLOCK_DMODEL:
-                    v_mask = v_mask & (offs_d[None, :] < ACTUAL_BLOCK_DMODEL)
+                if V_DMODEL != BLOCK_DMODEL:
+                    v_mask = v_mask & (offs_d[None, :] < V_DMODEL)
                 v_global = gl.load(v_ptrs, mask=v_mask, other=0.0)
             else:
                 v_global = gl.load(v_ptrs)
             v_smem.store(v_global)
 
-        if MASK_STEPS:
+        if MASK_LOADS:
             kt_mask = (start_n + kt_offs_n[None, :]) < SEQK
             if ACTUAL_BLOCK_DMODEL != BLOCK_DMODEL:
                 kt_mask = kt_mask & (kt_offs_d[:, None] < ACTUAL_BLOCK_DMODEL)
@@ -159,10 +168,10 @@ def attn_fwd_inner(
         m_i = m_new
 
         if not PRE_LOAD_V:
-            if MASK_STEPS:
+            if MASK_LOADS:
                 v_mask = (start_n + offs_n[:, None]) < SEQK
-                if ACTUAL_BLOCK_DMODEL != BLOCK_DMODEL:
-                    v_mask = v_mask & (offs_d[None, :] < ACTUAL_BLOCK_DMODEL)
+                if V_DMODEL != BLOCK_DMODEL:
+                    v_mask = v_mask & (offs_d[None, :] < V_DMODEL)
                 v_global = gl.load(v_ptrs, mask=v_mask, other=0.0)
             else:
                 v_global = gl.load(v_ptrs)

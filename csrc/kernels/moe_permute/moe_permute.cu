@@ -131,8 +131,8 @@ __launch_bounds__(kNumThreads, 1) __global__
 
     const int npt = num_permuted_tokens <= 0 ? INT_MAX : static_cast<int>(num_permuted_tokens);
 
-    if (block_id == 0 && thread_id == 0)
-        *overflow_flag = 0;
+    // overflow_flag is zeroed by the host before the launch: a reset here by block 0 could run
+    // after another block had already set it.
     if (thread_id == 0) {
         s_block_dispatched = 0;
         s_total_dispatched = 0;
@@ -413,6 +413,7 @@ void permute_preprocessing_impl(const expert_map_t *expert_map, int num_topk,
     auto tmp_layout = get_temp_storage_layout(lookback_workspace_bytes, vshmem_bytes_per_block,
                                               grid_size, stream);
 
+    PRIMUS_TURBO_CHECK_HIP(hipMemsetAsync(overflow_flag, 0, sizeof(*overflow_flag), stream));
     permute_preprocessing_kernel<kNumThreads, expert_map_t>
         <<<grid_size, kNumThreads, kernel_lds_bytes, stream>>>(
             expert_map, max_num_dispatched_tokens, num_dispatched_tokens_out, num_local_experts,

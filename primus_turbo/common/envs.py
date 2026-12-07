@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     PRIMUS_FLYDSL_NT: str = ""
     PRIMUS_FLYDSL_WG: str = ""
     PRIMUS_FP8_BWD: str = "all"
+    PRIMUS_FP8_ROW_QUANT: bool = True
     PRIMUS_TURBO_HB_GG_TUNE_MAX_ROWS: int = 131072
     PRIMUS_TURBO_HB_GG_HOST_ROWS: str | None = None
     PRIMUS_TURBO_HB_GG_PICK_NN: int = 0
@@ -231,8 +232,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_GROUPED_GEMM_BACKEND": backend_spec("PRIMUS_TURBO_GROUPED_GEMM_BACKEND"),
     # Flash-attention backend (dense and varlen share it). Same per-precision format as
     # PRIMUS_TURBO_GEMM_BACKEND. Unset auto-selects: FLYDSL when eligible, else the op's fallback.
-    # GLUON is explicit, never auto-selected, and its backward covers head dim 128 only (other
-    # inputs that need gradients are refused before launch); it is dense-only, so selecting it
+    # GLUON is explicit, never auto-selected, and its backward covers head dims 128 and 192/128
+    # only (other inputs that need gradients are refused before launch); it is dense-only, so selecting it
     # makes varlen dispatch fail before launch. Flash and sparse attention keep separate keys
     # because their backend sets differ (only flash has AITER, only sparse has TRITON).
     "PRIMUS_TURBO_ATTN_BACKEND": backend_spec("PRIMUS_TURBO_ATTN_BACKEND"),
@@ -370,6 +371,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Backward of the FlyDSL FP8 grouped GEMM: "all" (FP8 dA and dW, the default), "dgrad" (FP8 dA,
     # bf16 dW) or "bf16" (bf16 for both). Read once, at import of grouped_gemm_flydsl_fp8.
     "PRIMUS_FP8_BWD": lambda: os.getenv("PRIMUS_FP8_BWD", "all"),
+    # Per-tensor FP8 quantization of the activation (forward) and output gradient (backward) of the
+    # FlyDSL FP8 grouped GEMM with the HIP kernel that reads only the rows below sum(group_lens), not
+    # the masked XLA reduction + convert over the whole buffer. Only "0" turns it off (bit-identical
+    # either way). Read once, at import of grouped_gemm_flydsl_fp8.
+    "PRIMUS_FP8_ROW_QUANT": lambda: os.getenv("PRIMUS_FP8_ROW_QUANT", "1") != "0",
     # ================== Read by the C++ extension ==================
     # These getters mirror the C++ parsing so Python can report the effective value; C++ reads
     # the variable itself and caches it once per process.

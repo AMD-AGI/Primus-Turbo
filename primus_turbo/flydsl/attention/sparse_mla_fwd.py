@@ -32,6 +32,7 @@ from flydsl.runtime.device import get_rocm_arch as get_hip_arch
 from flydsl.utils.smem_allocator import SmemAllocator, SmemPtr
 
 from primus_turbo.flydsl.utils import buffer_ops
+from primus_turbo.flydsl.utils.gemm_helper import make_bf16_rebased_rsrc
 
 # ============================================================================
 # kernel implementation
@@ -149,18 +150,16 @@ def build_fwd(
         head_wave_base = hg * fx.Index(BLOCK_H) + wave * fx.Index(HPW)
         head_A = head_wave_base + lo
 
-        q_rsrc = buffer_ops.create_buffer_resource(
-            Q, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(DQK * 2))
-        )
+        # Q and O reach 4 GiB at T * H near 3.7M: the token goes into their 64-bit SRD base and
+        # the offsets below are relative to its row.
+        q_rsrc = make_bf16_rebased_rsrc(Q, token * Hn * fx.Index(DQK), Hn * fx.Index(DQK * 2))
         kv_rsrc = buffer_ops.create_buffer_resource(
             KV, max_size=False, num_records_bytes=_raw(fx.Index(NKV) * fx.Index(DQK * 2))
         )
         tk_rsrc = buffer_ops.create_buffer_resource(
             TOPK, max_size=False, num_records_bytes=_raw(fx.Index(T) * fx.Index(topk_len * 4))
         )
-        o_rsrc = buffer_ops.create_buffer_resource(
-            O, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(D * 2))
-        )
+        o_rsrc = make_bf16_rebased_rsrc(O, token * Hn * fx.Index(D), Hn * fx.Index(D * 2))
         lse_rsrc = buffer_ops.create_buffer_resource(
             LSE, max_size=False, num_records_bytes=_raw(fx.Index(T) * Hn * fx.Index(4))
         )
@@ -178,7 +177,7 @@ def build_fwd(
         _mb = [c_zero]  # fixed-max per-row bound holder (set by the fast_path first-pair pre-step)
 
         # ---- Q register-resident (A operand): head=head_A ----
-        q_row = token * Hn * fx.Index(DQK) + head_A * fx.Index(DQK)
+        q_row = head_A * fx.Index(DQK)
         q_packs = [
             buffer_ops.buffer_load(
                 q_rsrc, q_row + fx.Index(ks * 32) + grp * fx.Index(8), vec_width=8, dtype=elem
@@ -383,9 +382,7 @@ def build_fwd(
             # (o[dt][i]=O[head=lo,d=dt*16+grp*4+i], 4 consecutive d/lane).
             head_i = head_wave_base + lo
             ov = Vec(o_v4) * Vec(scal_v)
-            base = (
-                token * Hn * fx.Index(D) + head_i * fx.Index(D) + fx.Index(dt * 16) + grp * fx.Index(4)
-            ) * fx.Index(2)
+            base = (head_i * fx.Index(D) + fx.Index(dt * 16) + grp * fx.Index(4)) * fx.Index(2)
             pk0 = rocdl.cvt_pk_bf16_f32(_raw(Vec(ov)[0]), _raw(Vec(ov)[1]))
             pk1 = rocdl.cvt_pk_bf16_f32(_raw(Vec(ov)[2]), _raw(Vec(ov)[3]))
             buffer_ops.buffer_store(

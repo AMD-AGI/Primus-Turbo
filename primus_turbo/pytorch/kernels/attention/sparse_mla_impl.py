@@ -49,6 +49,12 @@ from primus_turbo.triton.attention.sparse_mla import (
 _DSV4_QK_DIM = 576  # kv_lora_rank(512) + rope(64)
 
 
+def _gfx950_kv_fits(kv: torch.Tensor) -> bool:
+    """The gfx950 flydsl kernels gather kv rows, and store dkv, through one buffer resource over
+    the tensor. Its size is 32-bit, so a kv of 4 GiB or more is outside them."""
+    return kv.numel() * kv.element_size() < 1 << 32
+
+
 # =============================================================================
 # Forward backends
 # =============================================================================
@@ -56,10 +62,10 @@ _DSV4_QK_DIM = 576  # kv_lora_rank(512) + rope(64)
 
 class SparseMlaFwdFlydslBackend(KernelBackend):
     @staticmethod
-    def can_handle(q, topk_indices, **kwargs) -> bool:
+    def can_handle(q, kv, topk_indices, **kwargs) -> bool:
         _, num_heads, d_qk = q.shape
         return (
-            (is_gfx950() or is_gfx1250())
+            ((is_gfx950() and _gfx950_kv_fits(kv)) or is_gfx1250())
             and q.dtype == torch.bfloat16
             and d_qk == _DSV4_QK_DIM
             and num_heads % 32 == 0
@@ -102,10 +108,10 @@ class SparseMlaFwdTritonBackend(KernelBackend):
 
 class SparseMlaBwdFlydslBackend(KernelBackend):
     @staticmethod
-    def can_handle(q, topk_indices, **kwargs) -> bool:
+    def can_handle(q, kv, topk_indices, **kwargs) -> bool:
         _, num_heads, d_qk = q.shape
         return (
-            (is_gfx950() or (is_gfx1250() and 128 % num_heads == 0))
+            ((is_gfx950() and _gfx950_kv_fits(kv)) or (is_gfx1250() and 128 % num_heads == 0))
             and q.dtype == torch.bfloat16
             and d_qk == _DSV4_QK_DIM
             and num_heads % 32 == 0

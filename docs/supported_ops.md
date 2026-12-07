@@ -16,8 +16,8 @@ What that means in practice:
 
 - **Forward and backward.** Every compute operator ships as a `torch.autograd.Function` (or a JAX
   `custom_vjp`) with a backward pass. Forward-only kernels appear only as one dispatch backend of an
-  operator that has a backward (for example the Gluon attention forward outside head dim 128, picked
-  when no gradient is needed).
+  operator that has a backward (for example the Gluon attention forward outside head dims 128 and
+  192/128, picked when no gradient is needed).
 - **Training-shaped workloads.** Large-M prefill-style shapes, variable-K grouped GEMMs for weight
   gradients, MoE expert parallelism with dispatch/combine backward, context-parallel attention.
 - **Training precisions.** BF16 master path plus FP8 (tensorwise / rowwise / blockwise / MXFP8) and
@@ -78,6 +78,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 | `flash_attn_usp_func`, `flash_attn_varlen_usp_func`, `flash_attn_fp8_usp_func` | BF16 / FP8 | ✅ | ✅ | — | Context parallelism: ring + all-to-all (USP) |
 | `flash_attn_agkv_func` | BF16 | — | ✅ | — | Context parallelism with all heads on every rank: K / V all-gather and gradient reduce-scatter inside the attention kernels; causal GQA, head dim 64 / 128, sbhd, one node |
 | `sparse_mla_func` | BF16 | ✅ | ✅ | ✅ | DeepSeek sparse MLA |
+| `flex_attention`, `flex_attention_varlen`, `flex_attention_varlen_rel_bias` | BF16 / FP16 | ✅ | ✅ | — | The `torch.nn.attention.flex_attention` interface: `score_mod` / `mask_mod` inlined into the kernels, `BlockMask` / `create_block_mask`, GQA, packed sequences, a learned relative-position bias. See [Flex attention](./flex_attention.md) |
 
 ### 2.4 MoE
 
@@ -87,6 +88,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 | `tokens_per_expert_to_mask` | – | ✅ | ✅ | ✅ | Index helper, fwd only |
 | `moe_permute`, `moe_unpermute` | BF16 / FP8 tensorwise | ✅ | ✅ | ✅ | |
 | `moe_dispatch`, `moe_combine` | – | ✅ | ✅ | ✅ | Expert-parallel token dispatch / combine (intra- and inter-node; gfx1250 within one host) |
+| `zero_ep_dispatch`, `zero_ep_combine` (+ `_post` / `_wait` / `_final`) | BF16 | — | — | ✅ | ZeroEP: expert-parallel dispatch / combine on the SDMA copy engines through user-mode queues; rows arrive expert-contiguous (no permute); one node, one process per GPU, needs `HSA_ENABLE_SDMA=0` |
 | **MegaMoE**<br>`fused_mega_moe` (+ `_stage1` / `_stage2`) | BF16 | — | ✅ | ✅ | Dispatch + FC1 and FC2 + combine fused, intra-node EP. See [MegaMoE](./features/mega_moe.md) |
 | **MegaMoE**<br>`fused_mega_moe_fp8_stage1` / `_stage2` | MXFP8 | — | ✅ | ✅ | Staged API only; gfx1250: hidden % 512, intermediate % 128, SiLU-SwiGLU, no expert biases. See [MegaMoE](./features/mega_moe.md) |
 
@@ -148,6 +150,7 @@ These are fwd-only utilities; the `_with_trans` variants also emit the transpose
 | `TurboAttention` | `flash_attn_func` and the USP variants |
 | `RMSNorm` | `rmsnorm` |
 | `DeepEPTokenDispatcher` (in `modules.moe`) | `moe_dispatch` / `moe_combine` with permute |
+| `ZeroEPTokenDispatcher` (in `modules.moe`) | `zero_ep_dispatch` / `zero_ep_combine` (gfx1250; expert-parallel only, BF16) |
 
 ## 4. Supported operators (JAX)
 
@@ -179,12 +182,14 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `grouped_gemm_fp4` | FLYDSL (gfx950), TRITON (not gfx942) |
 | `grouped_mlp_fp8` | FLYDSL (gfx950; MXFP8 on gfx1250), TRITON |
 | `grouped_mlp_fp4` | FLYDSL (gfx950) |
-| `flash_attn_func` | FLYDSL (gfx950: causal, head dim 64/128, sbhd, and DeepSeek-V3 MLA 192/128 (causal BF16, seqlen a multiple of 256, no window or deterministic mode); gfx1250: head dim 64/128 GQA (full, causal, or causal with a sliding window `window_size=(left, 0)`) and DeepSeek-V3 MLA 192/128, the MLA backward keeping its dS scratch within `PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB` MiB (default 5120) unless one head's needs more, or on HipKittens kernels with `PRIMUS_TURBO_MLA_BWD_IMPL=hk` where seqlen_q % 384 is 0 or 256), AITER (general fallback; default on gfx942), HIPKITTENS (gfx950, causal, sbhd), GLUON (gfx950; backward for head dim 128 self-attention with seqlen a multiple of 256, default scale, no deterministic mode; fwd only otherwise), TRITON (gfx1250) |
+| `flash_attn_func` | FLYDSL (gfx950: causal, head dim 64/128, sbhd, and DeepSeek-V3 MLA 192/128 (causal BF16, seqlen a multiple of 256, no window or deterministic mode); gfx1250: head dim 64/128 GQA (full, causal, or causal with a sliding window `window_size=(left, 0)`) and DeepSeek-V3 MLA 192/128, the MLA backward keeping its dS scratch within `PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB` MiB (default 5120) unless one head's needs more, or on HipKittens kernels with `PRIMUS_TURBO_MLA_BWD_IMPL=hk` where seqlen_q % 384 is 0 or 256), AITER (general fallback; default on gfx942), HIPKITTENS (gfx950, causal, sbhd), GLUON (gfx950; backward for head dim 128, and for QK 192 / V 128 with as many query heads as KV heads, self-attention with seqlen a multiple of 256, default scale, no deterministic mode; fwd only otherwise; for QK 192 / V 128 BF16 the forward runs FlyDSL's MLA kernel where it applies, else AITER's, with the Gluon backward), TRITON (gfx1250) |
 | `flash_attn_varlen_func` | FLYDSL (gfx950), AITER |
 | `flash_attn_fp8_func` | TRITON |
 | `sparse_mla_func` | FLYDSL (gfx950, gfx1250), TRITON |
+| `flex_attention*` | TRITON (default), FLYDSL (`kernel_options={"BACKEND": "FLYDSL"}` or `PRIMUS_TURBO_FLEX_ATTENTION_BACKEND`) |
 | `moe_permute`, `moe_unpermute` | TRITON, TURBO |
 | `moe_dispatch`, `moe_combine` | TURBO, DEEP_EP |
+| `zero_ep_dispatch`, `zero_ep_combine` | TURBO (HIP, gfx1250) |
 | MegaMoE (`fused_mega_moe*`) | FLYDSL |
 | `rmsnorm*`, `swiglu_with_probs`, `geglu_with_probs`, `cross_entropy`, router | TRITON (`rmsnorm_residual_fp4`: FLYDSL) |
 | `fused_qkv_rope` | FLYDSL |
