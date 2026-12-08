@@ -60,6 +60,56 @@ jobs:
         # the end; nothing else empties /tmp in this long-lived container. RUNNER_TEMP is on the shared /apps.
         TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
     steps:
+      # A cancelled job's runner does not kill the processes its steps started, and they keep files of the
+      # workspace open; on the NFS workspace the next job's checkout then cannot delete those files.
+      # This runs before the checkout, so it cannot be a script in the repository.
+      - &stop-leftover-processes
+        name: Stop processes an earlier job left in the workspace
+        run: |
+          # The runner container has a PID namespace of its own and runs one job at a time, so a process
+          # outside this step's ancestry that uses the workspace is left over from an earlier job.
+          ws=$(realpath -m "${GITHUB_WORKSPACE}")
+          cd /
+          keep=" $$ "
+          p=$$
+          while (( p > 1 )); do
+            read -r stat < "/proc/${p}/stat"
+            read -r _ p _ <<< "${stat##*) }"
+            keep+="${p} "
+          done
+          uses_ws() {
+            [[ -n $(find "/proc/$1/cwd" "/proc/$1/exe" "/proc/$1/fd" -maxdepth 1 \
+              \( -lname "${ws}" -o -lname "${ws}/*" \) -print -quit 2> /dev/null) ]] ||
+              grep -qF " ${ws}/" "/proc/$1/maps" 2> /dev/null
+          }
+          alive() {
+            local p s
+            for p; do
+              { read -r s < "/proc/${p}/stat"; } 2> /dev/null || continue
+              s=${s##*) }
+              [[ ${s:0:1} == Z ]] || echo "${p}"
+            done
+          }
+          pids=()
+          for d in /proc/[0-9]*; do
+            p=${d#/proc/}
+            [[ ${keep} == *" ${p} "* ]] && continue
+            { comm=$(< "${d}/comm"); } 2> /dev/null || continue
+            [[ ${comm} == Runner.* ]] && continue
+            uses_ws "${p}" || continue
+            echo "Stopping ${p}: $(tr '\0' ' ' < "${d}/cmdline" 2> /dev/null | cut -c1-200)"
+            pids+=("${p}")
+          done
+          (( ${#pids[@]} )) || { echo "No leftover processes in ${ws}"; exit 0; }
+          kill -TERM "${pids[@]}" 2> /dev/null || true
+          for i in $(seq 40); do
+            mapfile -t pids < <(alive "${pids[@]}")
+            (( ${#pids[@]} )) || exit 0
+            (( i == 10 )) && kill -KILL "${pids[@]}" 2> /dev/null || true
+            sleep 1
+          done
+          echo "::error::Processes ${pids[*]} still use ${ws} 30s after SIGKILL"
+          exit 1
       - name: Create the job's temporary directory
         run: mkdir -p "${TMPDIR}"
       - name: Print job info
@@ -134,6 +184,7 @@ jobs:
       # The inductor cache stays where it was (the default follows TMPDIR), so later jobs reuse it.
       TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor_root
     steps:
+      - *stop-leftover-processes
       - name: Create the job's temporary directory
         run: mkdir -p "${TMPDIR}"
       - run: echo "🎉 Begin Primus-Turbo PyTorch Framework Unit Test."
@@ -431,6 +482,7 @@ jobs:
       # the end; nothing else empties /tmp in this long-lived container. RUNNER_TEMP is on the shared /apps.
       TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
     steps:
+      - *stop-leftover-processes
       - name: Create the job's temporary directory
         run: mkdir -p "${TMPDIR}"
       - run: echo "🎉 Begin Primus-Turbo JAX Framework Unit-Test."
