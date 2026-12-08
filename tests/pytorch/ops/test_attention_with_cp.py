@@ -16,6 +16,11 @@ from torch.testing._internal.common_distributed import (
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
+from torch.utils.checkpoint import (
+    CheckpointPolicy,
+    checkpoint,
+    create_selective_checkpoint_contexts,
+)
 
 import primus_turbo.pytorch as pt
 from tests.pytorch.ref.attention_ref import (
@@ -220,3 +225,61 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
         assert query_grad_snr > 15, "query_grad_snr too low"
         assert key_grad_snr > 15, "key_grad_snr too low"
         assert value_grad_snr > 15, "value_grad_snr too low"
+
+    @skip_if_lt_x_gpu(2)
+    def test_selective_checkpoint_keeps_the_forward_all_to_alls(self):
+        """Under a selective checkpoint policy that saves the functional all-to-all, the backward
+        reuses the forward exchanges: the ulysses group runs two all-to-alls in the forward and
+        two in the backward, none for the recompute."""
+        self._init_process()
+        mesh = init_device_mesh("cuda", (1, self.world_size), mesh_dim_names=("ring", "ulysses"))
+        ulysses_group = mesh["ulysses"].get_group()
+        saved = {torch.ops._c10d_functional.all_to_all_single.default}
+
+        def policy(ctx, func, *args, **kwargs):
+            return CheckpointPolicy.MUST_SAVE if func in saved else CheckpointPolicy.PREFER_RECOMPUTE
+
+        def attn(q, k, v):
+            return pt.ops.flash_attn_usp_func(
+                q,
+                k,
+                v,
+                dropout_p=0.0,
+                softmax_scale=q.shape[-1] ** (-0.5),
+                causal=False,
+                window_size=(-1, -1),
+                bias=None,
+                alibi_slopes=None,
+                deterministic=False,
+                return_lse=False,
+                return_attn_probs=False,
+                ulysses_group=ulysses_group,
+                ring_group=mesh["ring"].get_group(),
+            )
+
+        shape = (1, 512, 2 * self.world_size, 128)
+        q, k, v = (torch.randn(shape, device=self.device, dtype=torch.bfloat16) for _ in range(3))
+        grad = torch.randn(shape, device=self.device, dtype=torch.bfloat16)
+        plain = [t.clone().requires_grad_() for t in (q, k, v)]
+        attn(*plain).backward(grad)
+
+        inputs = [t.clone().requires_grad_() for t in (q, k, v)]
+        before = ulysses_group._get_sequence_number_for_group()
+        o = checkpoint(
+            attn,
+            *inputs,
+            use_reentrant=False,
+            context_fn=lambda: create_selective_checkpoint_contexts(policy),
+        )
+        after_forward = ulysses_group._get_sequence_number_for_group()
+        o.backward(grad)
+        torch.cuda.synchronize()
+        after_backward = ulysses_group._get_sequence_number_for_group()
+
+        assert after_forward - before == 2, f"forward ran {after_forward - before} collectives"
+        assert after_backward - after_forward == 2, (
+            f"backward ran {after_backward - after_forward} collectives"
+        )
+        for ref, got in zip(plain, inputs):
+            assert compute_snr(ref.grad, got.grad) > 30, "checkpointed gradients differ"
+        dist.destroy_process_group()
