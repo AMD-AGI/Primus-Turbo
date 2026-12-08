@@ -98,8 +98,11 @@ The gated activation is SiLU-SwiGLU by default (both halves clamped to ±10). Th
 (`fused_mega_moe`, `fused_mega_moe_stage2`, `fused_mega_moe_fp8_stage2`) also takes an
 `activation=GLUActivation(...)`, computing `g * sigmoid(alpha * g) * (u + glu_offset)` on the clamped
 halves. `GLUActivation.swigluoai()` is MiniMax-M3's `swigluoai` (Megatron's `quick_geglu`): alpha
-1.702, offset 1, gate clamped from above only, up clamped to ±7. The spec is a compile-time constant
-of the kernels, so it has no runtime cost, and the default reproduces the SiLU kernels bit for bit.
+1.702, offset 1, gate clamped from above only, up clamped to ±7. `GLUActivation.situ()` is Kimi's
+SiTU: no hard clamp, each half's linear factor soft-clamped to `b * tanh(x / b)` (beta 4 on the gate,
+whose sigmoid still sees the gate itself, linear_beta 25 on up); only the gfx1250 BF16 kernels compute
+it. The spec is a compile-time constant of the kernels, so it has no runtime cost, and the default
+reproduces the SiLU kernels bit for bit.
 
 The staged ops (`fused_mega_moe_stage2`, `fused_mega_moe_fp8_stage2`) also take per-expert biases,
 `fc1_bias` [E_local, 2I] and `fc2_bias` [E_local, H], with Megatron's TEGroupedMLP semantics:

@@ -49,6 +49,7 @@ _VEC = 8
 _POOL_BLOCK_M = 256  # pool-block granularity (fixed policy; matches symm_buffer.BLOCK_M)
 # a buffer resource reaches 4 GiB past its base: buffer offsets are 32-bit bytes
 _MAX_BUFFER_BYTES = 0xFFFFFFFF
+_LOG2E = 1.4426950408889634
 
 
 def _bound(value, vtype):
@@ -72,6 +73,16 @@ def _mul_const(x, c, vtype):
 def _add_const(x, c, vtype):
     # Skipping c == 0 is not only cheaper: -0.0 + 0.0 is +0.0, which would flip the sign of a zero.
     return x if c == 0.0 else fx.arith.addf(x, fx.arith.constant_vector(c, vtype))
+
+
+def _tanh_over(x, bound, vtype):
+    """``tanh(x / bound)`` as ``1 - 2 / (1 + e^(2x / bound))`` on the hardware exp2 and reciprocal, as
+    ``activation/gelu_kernel.py`` does: ``fmath.tanh`` lowers to ``llvm.tanh``, which AMDGPU cannot compile
+    without the device math library. Saturates cleanly at +-1."""
+    one = fx.arith.constant_vector(1.0, vtype)
+    e = fmath.exp2(fx.arith.mulf(x, fx.arith.constant_vector(2.0 * _LOG2E / bound, vtype)))
+    r = fx.arith.divf(one, fx.arith.addf(one, e), fastmath=fx.FastMathFlags.afn)
+    return fx.arith.subf(one, fx.arith.mulf(fx.arith.constant_vector(2.0, vtype), r))
 
 
 def _row(tensor, rsrc, m, width: int, wide: bool):
@@ -121,7 +132,8 @@ def _make_swiglu(
     with_bias: bool = False,
     wide: bool = False,
 ):
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp, gate_tanh, up_tanh = act
+    gate_soft, up_soft = math.isfinite(gate_tanh), math.isfinite(up_tanh)
     two_I = 2 * I
     cols_per_block = _VEC * block_threads
     assert I % _VEC == 0, f"I={I} not divisible by vec width {_VEC}"
@@ -159,9 +171,13 @@ def _make_swiglu(
             if not partial_tail or col < fx.Int32(I):
                 gate, up = _load_gate_up(acc_row, bias_rsrc, t2e_rsrc, m, row_base, col, I, BM, f32v)
                 g = _clampv(gate, g_lo, g_hi)
-                u = _add_const(_clampv(up, u_lo, u_hi), glu_offset, f32v)
+                u = _clampv(up, u_lo, u_hi)
+                if up_soft:
+                    u = _mul_const(_tanh_over(u, up_tanh, f32v), up_tanh, f32v)
+                u = _add_const(u, glu_offset, f32v)
                 denom = fx.arith.addf(one, fmath.exp(fx.arith.mulf(_mul_const(g, alpha, f32v), neg1)))
-                act = fx.arith.mulf(fx.arith.divf(g, denom), u)
+                lin = _mul_const(_tanh_over(g, gate_tanh, f32v), gate_tanh, f32v) if gate_soft else g
+                act = fx.arith.mulf(fx.arith.divf(lin, denom), u)
                 if with_scale:
                     sc = buffer_load(scale_rsrc, m, vec_width=1, dtype=fx.T.f32)
                     act = fx.arith.mulf(act, _vector.broadcast(f32v, sc))
@@ -191,7 +207,8 @@ def _make_swiglu_bwd(
     with_bias: bool = False,
     wide: bool = False,
 ):
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp, gate_tanh, up_tanh = act
+    gate_soft, up_soft = math.isfinite(gate_tanh), math.isfinite(up_tanh)
     two_I = 2 * I
     # Gate reduction folds all I columns per row; block spans multiple hardware waves.
     wave = WAVE
@@ -258,19 +275,39 @@ def _make_swiglu_bwd(
 
             gc = _clampv(gate, g_lo, g_hi)
             uc = _clampv(up, u_lo, u_hi)
+            # FlyDSL rewrites if statements in a kernel body, and a name first assigned inside a branch
+            # is undefined after it (NameError at compile time), so these choices are conditional expressions.
+            tu = _tanh_over(uc, up_tanh, f32v) if up_soft else None
+            ul = _mul_const(tu, up_tanh, f32v) if up_soft else uc
             # d(u + offset)/du = 1: only the gate side sees the offset.
-            uo = _add_const(uc, glu_offset, f32v)
+            uo = _add_const(ul, glu_offset, f32v)
             agc = _mul_const(gc, alpha, f32v)
             sig = fx.arith.divf(one, fx.arith.addf(one, fmath.exp(fx.arith.mulf(agc, neg1))))
-            s = fx.arith.mulf(gc, sig)
+            tg = _tanh_over(gc, gate_tanh, f32v) if gate_soft else None
+            s = fx.arith.mulf(_mul_const(tg, gate_tanh, f32v) if gate_soft else gc, sig)
             duc = fx.arith.mulf(d, s)
-            # d/dg [g * sigmoid(alpha g)] = sig * (1 + alpha g (1 - sig))
-            dsilu = fx.arith.mulf(sig, fx.arith.addf(one, fx.arith.mulf(agc, fx.arith.subf(one, sig))))
+            if up_soft:
+                duc = fx.arith.mulf(duc, fx.arith.subf(one, fx.arith.mulf(tu, tu)))
+            dsilu = (
+                # d/dg [b tanh(g / b) * sigmoid(alpha g)] = (1 - t^2) sig + alpha * b tanh(g / b) sig (1 - sig)
+                fx.arith.addf(
+                    fx.arith.mulf(fx.arith.subf(one, fx.arith.mulf(tg, tg)), sig),
+                    _mul_const(fx.arith.mulf(s, fx.arith.subf(one, sig)), alpha, f32v),
+                )
+                if gate_soft
+                # d/dg [g * sigmoid(alpha g)] = sig * (1 + alpha g (1 - sig))
+                else fx.arith.mulf(sig, fx.arith.addf(one, fx.arith.mulf(agc, fx.arith.subf(one, sig))))
+            )
             dgc = fx.arith.mulf(fx.arith.mulf(d, uo), dsilu)
-            mg = fx.arith.select(fx.arith.cmpf(fx.arith.CmpFPredicate.OEQ, gate, gc), one, zero)
-            mu = fx.arith.select(fx.arith.cmpf(fx.arith.CmpFPredicate.OEQ, up, uc), one, zero)
-            dgate = fx.arith.trunc_f(bf16v, fx.arith.mulf(dgc, mg))
-            dup = fx.arith.trunc_f(bf16v, fx.arith.mulf(duc, mu))
+            # a tanh-bounded half has no hard clamp, so nothing to mask
+            if not gate_soft:
+                mg = fx.arith.select(fx.arith.cmpf(fx.arith.CmpFPredicate.OEQ, gate, gc), one, zero)
+                dgc = fx.arith.mulf(dgc, mg)
+            if not up_soft:
+                mu = fx.arith.select(fx.arith.cmpf(fx.arith.CmpFPredicate.OEQ, up, uc), one, zero)
+                duc = fx.arith.mulf(duc, mu)
+            dgate = fx.arith.trunc_f(bf16v, dgc)
+            dup = fx.arith.trunc_f(bf16v, duc)
 
             if not guard or in_bounds:
                 # Padding rows write garbage dx here; upstream must zero Xpad to keep dW1 clean.

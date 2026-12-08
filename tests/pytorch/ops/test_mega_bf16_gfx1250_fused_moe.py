@@ -26,6 +26,8 @@ from primus_turbo.pytorch.core.utils import is_gfx1250
 pytestmark = pytest.mark.skipif(not is_gfx1250(), reason="gfx1250 kernel")
 
 _CALLS = 3
+# by test parameter; None is the kernels' default (SiLU-SwiGLU clamped at +-10)
+ACTIVATIONS = {None: None, "swigluoai": GLUActivation.swigluoai(), "situ": GLUActivation.situ()}
 
 
 @pytest.fixture(scope="module")
@@ -99,7 +101,10 @@ def _reference(x, topk_idx, topk_w, w1, w2, activation, fc1_bias=None, fc2_bias=
         gate = _clamp(gate, a.gate_clamp_lo, a.gate_clamp_hi)
         if a.up_clamp is not None:
             up = _clamp(up, -a.up_clamp, a.up_clamp)
-        act = gate * torch.sigmoid(a.alpha * gate) * (up + a.glu_offset)
+        if a.up_tanh_bound is not None:
+            up = a.up_tanh_bound * torch.tanh(up / a.up_tanh_bound)
+        lin = gate if a.gate_tanh_bound is None else a.gate_tanh_bound * torch.tanh(gate / a.gate_tanh_bound)
+        act = lin * torch.sigmoid(a.alpha * gate) * (up + a.glu_offset)
         l2 = act @ w2[e].T
         if fc2_bias is not None:
             l2 = l2 + fc2_bias[e]
@@ -117,12 +122,13 @@ def _snr(got, want):
         (1024, 7168, 2048, 32, 8, None),  # DeepSeek-V3, EP1 slice of the expert set
         (333, 7168, 2048, 32, 8, None),  # ragged token count
         (2048, 2048, 1408, 16, 4, "swigluoai"),  # a different hidden and K, clamped activation
+        (2048, 2048, 1408, 16, 16, "situ"),  # Kimi's SiTU at its top-k
     ],
 )
 def test_fused_mega_moe_forward_ep1(ep1_group, num_tokens, hidden, inter, num_experts, num_topk, activation):
     from primus_turbo.pytorch.ops.moe.fused_mega_moe import fused_mega_moe
 
-    activation = GLUActivation.swigluoai() if activation == "swigluoai" else None
+    activation = ACTIVATIONS[activation]
     torch.manual_seed(num_tokens)
     w1 = (torch.randn(num_experts, 2 * inter, hidden, device="cuda") * 2 / hidden**0.5).to(torch.bfloat16)
     w2 = (torch.randn(num_experts, hidden, inter, device="cuda") * 2 / inter**0.5).to(torch.bfloat16)
@@ -143,6 +149,7 @@ def test_fused_mega_moe_forward_ep1(ep1_group, num_tokens, hidden, inter, num_ex
         (1024, 7168, 2048, 32, 8, None),
         (333, 2048, 1408, 16, 4, None),  # ragged tokens, a different hidden and K
         (512, 2048, 1408, 16, 4, "swigluoai"),
+        (512, 2048, 1408, 16, 16, "situ"),
     ],
 )
 @pytest.mark.parametrize("enable_torch_compile", [False, True])
@@ -159,7 +166,7 @@ def test_fused_mega_moe_backward_ep1(
 ):
     from primus_turbo.pytorch.ops.moe.fused_mega_moe import fused_mega_moe
 
-    activation = GLUActivation.swigluoai() if activation == "swigluoai" else None
+    activation = ACTIVATIONS[activation]
     torch._dynamo.reset()
 
     def run(x, topk_idx, topk_w, w1, w2):

@@ -81,7 +81,10 @@ Full example: [Examples § MegaMoE](../examples.md#14-megamoe).
 The gated activation between the two GEMMs defaults to SiLU-SwiGLU, with both halves clamped to
 ±10. Other gated activations are passed as `activation=GLUActivation(...)`, which computes
 `g * sigmoid(alpha * g) * (u + glu_offset)` on the clamped gate / up halves; for example
-`GLUActivation.swigluoai()` (GPT-OSS). Only the ops that own the activation take it:
+`GLUActivation.swigluoai()` (GPT-OSS). `GLUActivation.situ(beta, linear_beta)` is Kimi's SiTU,
+`beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta)`: a tanh bound soft-clamps a
+half's linear factor instead of a hard clamp. SiTU runs on the gfx1250 BF16 kernels only; the gfx950 and
+MXFP8 kernels raise an error for it. Only the ops that own the activation take it:
 `fused_mega_moe`, `fused_mega_moe_stage2` and `fused_mega_moe_fp8_stage2`.
 
 ### Expert biases
