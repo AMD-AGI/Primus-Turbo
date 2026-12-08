@@ -141,7 +141,7 @@ six GEMM stages of one step:
 | L1 forward | dispatch + GEMM, NT | dispatch `x`, FC1 (gate-up) GEMM |
 | L2 forward | GEMM + combine, NT | FC2 (down) GEMM, combine, top-k reduce |
 | L2 dgrad | dispatch + GEMM, NN | dispatch `dy`, FC2 dgrad |
-| dW2 | variable-K GEMM | reads the dispatched `dy` in place, no communication of its own |
+| dW2 | variable-K GEMM | reads the dispatched `dy` left in the symmetric buffer, no communication of its own |
 | L1 dgrad | GEMM + combine, NN | FC1 dgrad, combine, top-k reduce with the routing-weight gradient |
 | dW1 | variable-K GEMM | reads `x` re-dispatched during the L1 dgrad |
 
