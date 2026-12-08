@@ -759,8 +759,8 @@ def gemm_rs(
     BN=256,
     RB=None,
     num_lead=None,
-    num_red_cu=16,
-    num_tail_red=16,
+    num_red_cu=None,
+    num_tail_red=None,
     trace=None,
     wgrad=None,
     wgrad_s=None,
@@ -773,7 +773,8 @@ def gemm_rs(
     heads, transposed), ``wk_t`` [Ckv + dr, hl * (dn + dr)] (``B'`` transposed) and ``wv_t`` [Ckv, hl *
     dv]. Writes this rank's rows of the summed latent gradients, ``d_q_latent`` [T, Cq] and
     ``d_kv_latent`` [T, Ckv + dr]. ``num_lead`` GEMM blocks (default: one per CU) go ahead of the
-    ``num_red_cu`` reduce blocks, ``num_tail_red`` more follow the last GEMM block. ``trace`` (debug):
+    ``num_red_cu`` reduce blocks, ``num_tail_red`` more follow the last GEMM block (defaults: 16 each, 8
+    each with a single peer unless the reduce paces the launch). ``trace`` (debug):
     an int64 tensor of ``gemm_rs_trace_len(...)`` entries receiving the ``s_memrealtime`` timeline.
 
     ``wgrad=(a, b, dw)`` / ``lead_wgrad=(a, b, dw)`` also compute ``dw = a^T @ b`` in the launch (``a`` a
@@ -798,11 +799,16 @@ def gemm_rs(
     tensors = (gq, gk, gv, wq_t, wk_t, wv_t, d_q_latent, d_kv_latent)
     assert all(t.is_contiguous() for t in tensors)
     num_cus = torch.cuda.get_device_properties(gq.device).multi_processor_count
+    wgrads = wgrad is not None or lead_wgrad is not None
+    paced_bm = gemm_rs_default_bm(T, Cq, Ckv, hl, dn, dr, dv, num_ranks, num_cus, wgrads, BN)
     if BM is None:
-        wgrads = wgrad is not None or lead_wgrad is not None
-        BM = gemm_rs_default_bm(T, Cq, Ckv, hl, dn, dr, dv, num_ranks, num_cus, wgrads, BN)
-        if RB is not None and RB > BM:
-            BM = 256
+        BM = paced_bm if RB is None or RB <= paced_bm else 256
+    # reduce blocks ahead of / behind the GEMM units: 16 each; with a single peer 8 each unless the
+    # reduce paces the launch (2 ranks, 16K / 32K: DeepSeek-V3 dgrad -2..-8 %, Kimi-K2 dgrad + wgrad
+    # -4..-6 %, DeepSeek-V3 dgrad + wgrad -1 %; Kimi-K2 dgrad +3 % with 8, so it keeps 16)
+    red_cu = 8 if num_ranks == 2 and paced_bm == 256 else 16
+    num_red_cu = red_cu if num_red_cu is None else num_red_cu
+    num_tail_red = red_cu if num_tail_red is None else num_tail_red
     if RB is None:
         RB = _default_rb(num_ranks, BM)
     if num_lead is None:
