@@ -47,6 +47,8 @@ from primus_turbo.flydsl.utils.glu_activation import (
 
 _VEC = 8
 _POOL_BLOCK_M = 256  # pool-block granularity (fixed policy; matches symm_buffer.BLOCK_M)
+# a buffer resource reaches 4 GiB past its base: buffer offsets are 32-bit bytes
+_MAX_BUFFER_BYTES = 0xFFFFFFFF
 
 
 def _bound(value, vtype):
@@ -72,6 +74,21 @@ def _add_const(x, c, vtype):
     return x if c == 0.0 else fx.arith.addf(x, fx.arith.constant_vector(c, vtype))
 
 
+def _row(tensor, rsrc, m, width: int, wide: bool):
+    """``(resource, element offset)`` of row ``m`` of a bf16 ``[rows, width]`` tensor. A ``wide`` tensor is
+    larger than one resource reaches, so the resource moves to the row (a 64-bit base) instead."""
+    if not wide:
+        return rsrc, m * fx.Int32(width)
+    return (
+        create_buffer_resource(tensor, max_size=True, base_byte_offset=fx.Index(m) * fx.Index(width * 2)),
+        fx.Int32(0),
+    )
+
+
+def _is_wide(x: torch.Tensor) -> bool:
+    return x.numel() * x.element_size() > _MAX_BUFFER_BYTES
+
+
 def _load_gate_up(acc_rsrc, bias_rsrc, t2e_rsrc, m, row_base, col, I: int, BM: int, f32v):
     """The row's fc1 output halves in f32; with an expert bias (``bias_rsrc``) added before any clamp,
     the order Megatron's fc1 (TE GroupedLinear with ``skip_bias_add=False``) applies it in."""
@@ -95,7 +112,14 @@ def _load_gate_up(acc_rsrc, bias_rsrc, t2e_rsrc, m, row_base, col, I: int, BM: i
 
 
 def _make_swiglu(
-    I: int, with_scale: bool, BM: int, grid_x: int, block_threads: int, act: tuple, with_bias: bool = False
+    I: int,
+    with_scale: bool,
+    BM: int,
+    grid_x: int,
+    block_threads: int,
+    act: tuple,
+    with_bias: bool = False,
+    wide: bool = False,
 ):
     alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
     two_I = 2 * I
@@ -130,10 +154,10 @@ def _make_swiglu(
         neg1 = fx.arith.constant_vector(-1.0, f32v)
 
         def compute_row(m):
-            # i32 offset: assumes M*two_I < 2^31 elements (holds for all EP pool sizes).
-            row_base = m * fx.Int32(two_I)
+            acc_row, row_base = _row(ACC1, acc_rsrc, m, two_I, wide)
+            act_row, act_base = _row(ACT, act_rsrc, m, I, wide)
             if not partial_tail or col < fx.Int32(I):
-                gate, up = _load_gate_up(acc_rsrc, bias_rsrc, t2e_rsrc, m, row_base, col, I, BM, f32v)
+                gate, up = _load_gate_up(acc_row, bias_rsrc, t2e_rsrc, m, row_base, col, I, BM, f32v)
                 g = _clampv(gate, g_lo, g_hi)
                 u = _add_const(_clampv(up, u_lo, u_hi), glu_offset, f32v)
                 denom = fx.arith.addf(one, fmath.exp(fx.arith.mulf(_mul_const(g, alpha, f32v), neg1)))
@@ -141,7 +165,7 @@ def _make_swiglu(
                 if with_scale:
                     sc = buffer_load(scale_rsrc, m, vec_width=1, dtype=fx.T.f32)
                     act = fx.arith.mulf(act, _vector.broadcast(f32v, sc))
-                buffer_store(fx.arith.trunc_f(bf16v, act), act_rsrc, m * fx.Int32(I) + col)
+                buffer_store(fx.arith.trunc_f(bf16v, act), act_row, act_base + col)
 
         # grid-stride over real pool rows only (NUM_TILE_BLOCKS * BM); unused tail skipped.
         m_real = buffer_load(
@@ -165,6 +189,7 @@ def _make_swiglu_bwd(
     with_act_w: bool,
     act: tuple,
     with_bias: bool = False,
+    wide: bool = False,
 ):
     alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
     two_I = 2 * I
@@ -213,7 +238,10 @@ def _make_swiglu_bwd(
         neg1 = fx.arith.constant_vector(-1.0, f32v)
 
         def compute_tile(m, col, gate_parts=None, guard=False):
-            row_base = m * fx.Int32(two_I)
+            acc_row, row_base = _row(ACC1, acc_rsrc, m, two_I, wide)
+            dacc_row, _ = _row(DACC1, dacc_rsrc, m, two_I, wide)
+            dact_row, i_base = _row(DACT, dact_rsrc, m, I, wide)
+            act_w_row, _ = _row(ACT_W, act_w_rsrc, m, I, wide) if with_act_w else (None, None)
             # fx predicate for the partial tail (None when the tile is fully in bounds).
             in_bounds = (col < fx.Int32(I)) if guard else None
             # The resources are sized to the tensors, so a tail lane's load has to be
@@ -221,10 +249,8 @@ def _make_swiglu_bwd(
             # into. The value is discarded either way -- the stores below are guarded
             # and the gate contribution is zeroed.
             ld_col = fx.arith.select(in_bounds, col, fx.Int32(0)) if guard else col
-            gate, up = _load_gate_up(acc_rsrc, bias_rsrc, t2e_rsrc, m, row_base, ld_col, I, BM, f32v)
-            d = fx.arith.extf(
-                f32v, buffer_load(dact_rsrc, m * fx.Int32(I) + ld_col, vec_width=_VEC, dtype=fx.T.bf16)
-            )
+            gate, up = _load_gate_up(acc_row, bias_rsrc, t2e_rsrc, m, row_base, ld_col, I, BM, f32v)
+            d = fx.arith.extf(f32v, buffer_load(dact_row, i_base + ld_col, vec_width=_VEC, dtype=fx.T.bf16))
             d_raw = d
             if with_scale:
                 sc = buffer_load(scale_rsrc, m, vec_width=1, dtype=fx.T.f32)
@@ -248,12 +274,12 @@ def _make_swiglu_bwd(
 
             if not guard or in_bounds:
                 # Padding rows write garbage dx here; upstream must zero Xpad to keep dW1 clean.
-                buffer_store(dgate, dacc_rsrc, row_base + col)
-                buffer_store(dup, dacc_rsrc, row_base + fx.Int32(I) + col)
+                buffer_store(dgate, dacc_row, row_base + col)
+                buffer_store(dup, dacc_row, row_base + fx.Int32(I) + col)
                 if with_act_w:
                     sc_w = buffer_load(scale_rsrc, m, vec_width=1, dtype=fx.T.f32)
                     act_w_v = fx.arith.mulf(fx.arith.mulf(s, uo), _vector.broadcast(f32v, sc_w))
-                    buffer_store(fx.arith.trunc_f(bf16v, act_w_v), act_w_rsrc, m * fx.Int32(I) + col)
+                    buffer_store(fx.arith.trunc_f(bf16v, act_w_v), act_w_row, i_base + col)
 
             if with_gate:
                 contrib = fx.arith.mulf(d_raw, fx.arith.mulf(s, uo))
@@ -335,13 +361,16 @@ def _compiled_swiglu(
     BM: fx.Constexpr[int],
     activation: fx.Constexpr[tuple],
     with_bias: fx.Constexpr[int],
+    wide: fx.Constexpr[int],
     grid_x: fx.Constexpr[int],
     block_threads: fx.Constexpr[int],
     stream: fx.Stream,
 ):
     cols_per_block = _VEC * block_threads
     n_col_tiles = (I + cols_per_block - 1) // cols_per_block
-    kernel = _make_swiglu(I, bool(with_scale), BM, grid_x, block_threads, activation, bool(with_bias))
+    kernel = _make_swiglu(
+        I, bool(with_scale), BM, grid_x, block_threads, activation, bool(with_bias), bool(wide)
+    )
     kernel(ACC1, ACT, SCALE, NUM_TILE_BLOCKS, BIAS, TILE_TO_EXPERT).launch(
         grid=(grid_x, n_col_tiles, 1),
         block=(block_threads, 1, 1),
@@ -375,6 +404,7 @@ def _compiled_swiglu_bwd(
     with_act_w: fx.Constexpr[int],
     activation: fx.Constexpr[tuple],
     with_bias: fx.Constexpr[int],
+    wide: fx.Constexpr[int],
     grid_x: fx.Constexpr[int],
     block_threads: fx.Constexpr[int],
     stream: fx.Stream,
@@ -391,6 +421,7 @@ def _compiled_swiglu_bwd(
         bool(with_act_w),
         activation,
         bool(with_bias),
+        bool(wide),
     )
     grid_y = 1 if with_gate else n_col_tiles
     # One f32 LDS slot per warp for cross-warp gate reduction.
@@ -448,6 +479,7 @@ def swiglu_backward_flydsl_kernel(
         with_act_w=int(return_act_w),
         activation=activation_constexpr(activation),
         with_bias=int(with_bias),
+        wide=int(_is_wide(x)),
         stream=torch.cuda.current_stream(),
     )
     if return_gate and return_act_w:
@@ -491,6 +523,7 @@ def swiglu_flydsl_kernel(
         BM=_POOL_BLOCK_M,
         activation=activation_constexpr(activation),
         with_bias=int(with_bias),
+        wide=int(_is_wide(x)),
         stream=stream,
     )
     return act
