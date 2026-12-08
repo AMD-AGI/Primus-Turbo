@@ -37,20 +37,42 @@ from .usp.attention_a2a_helper import (
     get_attention_varlen_cp_a2a_helper,
 )
 from .usp.attention_ring import ring_attn_bwd, ring_attn_fwd
+from .usp.relay_a2a import relay_applies, relayed_all_to_all
 
 
-def _all_to_all_forward(input: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+def _all_to_all_forward(
+    input: torch.Tensor,
+    group: dist.ProcessGroup,
+    relay_group: Optional[dist.ProcessGroup] = None,
+) -> torch.Tensor:
     """Equal-split all-to-all along dim 0, for the forward passes.
 
     Goes through the functional collective so that activation checkpointing can keep its output:
     selective policies that save ``_c10d_functional.all_to_all_single`` then reuse it when they
     recompute the forward. ``dist.all_to_all_single`` fills a preallocated buffer and returns only a
     work handle, so a recompute has to exchange the data again.
+
+    With ``relay_group``, a pair's exchange is relayed through it (``usp.relay_a2a``) when possible.
     """
+    if relay_group is not None and relay_applies(input, group, relay_group):
+        return relayed_all_to_all(input, relay_group, functional=True)
     n = group.size()
     splits = [input.shape[0] // n] * n
     out = torch.ops._c10d_functional.all_to_all_single(input, splits, splits, group.group_name)
     return torch.ops._c10d_functional.wait_tensor(out)
+
+
+def _all_to_all_backward(
+    input: torch.Tensor,
+    group: dist.ProcessGroup,
+    relay_group: Optional[dist.ProcessGroup] = None,
+) -> torch.Tensor:
+    """Equal-split all-to-all along dim 0, for the backward passes; relayed like ``_all_to_all_forward``."""
+    if relay_group is not None and relay_applies(input, group, relay_group):
+        return relayed_all_to_all(input, relay_group, functional=False)
+    out = torch.empty_like(input)
+    dist.all_to_all_single(out, input, group=group)
+    return out
 
 
 class AttentionCKFunctionCPA2A(torch.autograd.Function):
@@ -79,6 +101,7 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
         ring_group,
         how_v3_bf16_cvt: Optional[int] = 1,
         qkv_format: Optional[str] = "bshd",
+        ulysses_relay_group: Optional[dist.ProcessGroup] = None,
     ):
         # MI355 (gfx950): better perf when is_v3_atomic_fp32=False
         # Controlled by env var PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32
@@ -121,7 +144,7 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
         attn_helper = get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n)
 
         qkv = attn_helper.combine_qkv_before_a2a(q, k, v)
-        qkv_out = _all_to_all_forward(qkv, ulysses_group)
+        qkv_out = _all_to_all_forward(qkv, ulysses_group, ulysses_relay_group)
         q_local_heads, k_local_heads, v_local_heads = attn_helper.splits_qkv_after_a2a(qkv_out)
 
         if d_qk % 8 != 0:
@@ -176,6 +199,7 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
             ctx.how_v3_bf16_cvt = how_v3_bf16_cvt
             ctx.attn_helper = attn_helper
             ctx.ulysses_group = ulysses_group
+            ctx.ulysses_relay_group = ulysses_relay_group
             ctx.ring_group = ring_group
             ctx.seq_dim = seq_dim
             ctx.qkv_format = qkv_format
@@ -190,7 +214,7 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
             output_local_heads = output_local_heads.transpose(1, 2)
 
         output_local_heads = attn_helper.reshape_o_before_a2a(output_local_heads)
-        output_local_tokens = _all_to_all_forward(output_local_heads, ulysses_group)
+        output_local_tokens = _all_to_all_forward(output_local_heads, ulysses_group, ulysses_relay_group)
         output_local_tokens = attn_helper.reshape_o_after_a2a(output_local_tokens)
 
         if qkv_format == "sbhd":
@@ -226,8 +250,7 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
 
         dout = attn_helper.reshape_do_before_a2a(dout)
 
-        dout_local_heads = torch.empty_like(dout)
-        torch.distributed.all_to_all_single(dout_local_heads, dout, group=ctx.ulysses_group)
+        dout_local_heads = _all_to_all_backward(dout, ctx.ulysses_group, ctx.ulysses_relay_group)
 
         dout_local_heads = attn_helper.reshape_do_after_a2a(dout_local_heads)
 
@@ -289,8 +312,7 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
             dv = dv.transpose(1, 2)
 
         dqkv = attn_helper.combine_dqkv_before_a2a(dq, dk, dv)
-        dqkv_out = torch.empty_like(dqkv)
-        torch.distributed.all_to_all_single(dqkv_out, dqkv, group=ctx.ulysses_group)
+        dqkv_out = _all_to_all_backward(dqkv, ctx.ulysses_group, ctx.ulysses_relay_group)
         dq_local_tokens, dk_local_tokens, dv_local_tokens = attn_helper.split_dqkv_after_a2a(dqkv_out)
 
         if ctx.qkv_format == "sbhd":
@@ -320,6 +342,7 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
             None,
             None,
             None,
+            None,  # ulysses_relay_group
         )
 
 
@@ -347,6 +370,7 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
         use_fp8,
         ulysses_group,
         ring_group,
+        ulysses_relay_group=None,
     ):
         assert bias is None
         assert dist.get_world_size(ring_group) == 1, (
@@ -366,7 +390,7 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
         attn_helper = get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n)
 
         qkv = attn_helper.combine_qkv_before_a2a(q, k, v)
-        qkv_out = _all_to_all_forward(qkv, ulysses_group)
+        qkv_out = _all_to_all_forward(qkv, ulysses_group, ulysses_relay_group)
         q_local_heads, k_local_heads, v_local_heads = attn_helper.splits_qkv_after_a2a(qkv_out)
 
         q_local_heads, q_descale = block_scaling_node(q_local_heads, use_fp8=use_fp8)
@@ -419,9 +443,10 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
             ctx.attn_helper = attn_helper
             ctx.seq_dim = seq_dim
             ctx.ulysses_group = ulysses_group
+            ctx.ulysses_relay_group = ulysses_relay_group
 
         output_local_heads = attn_helper.reshape_o_before_a2a(output_local_heads)
-        output_local_tokens = _all_to_all_forward(output_local_heads, ulysses_group)
+        output_local_tokens = _all_to_all_forward(output_local_heads, ulysses_group, ulysses_relay_group)
         output_local_tokens = attn_helper.reshape_o_after_a2a(output_local_tokens)
 
         result = [output_local_tokens]
@@ -450,8 +475,7 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
         attn_helper = ctx.attn_helper
 
         dout = attn_helper.reshape_do_before_a2a(dout)
-        dout_local_heads = torch.empty_like(dout)
-        torch.distributed.all_to_all_single(dout_local_heads, dout, group=ctx.ulysses_group)
+        dout_local_heads = _all_to_all_backward(dout, ctx.ulysses_group, ctx.ulysses_relay_group)
         dout_local_heads = attn_helper.reshape_do_after_a2a(dout_local_heads)
 
         dq_local_heads, dk_local_heads, dv_local_heads = attention_triton_backward_impl(
@@ -481,8 +505,7 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
         )
 
         dqkv = attn_helper.combine_dqkv_before_a2a(dq_local_heads, dk_local_heads, dv_local_heads)
-        dqkv_out = torch.empty_like(dqkv)
-        torch.distributed.all_to_all_single(dqkv_out, dqkv, group=ctx.ulysses_group)
+        dqkv_out = _all_to_all_backward(dqkv, ctx.ulysses_group, ctx.ulysses_relay_group)
         dq_local_tokens, dk_local_tokens, dv_local_tokens = attn_helper.split_dqkv_after_a2a(dqkv_out)
 
         return (
@@ -501,6 +524,7 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
             None,
             None,
             None,
+            None,  # ulysses_relay_group
         )
 
 
@@ -746,7 +770,17 @@ def flash_attn_usp_func(
     ulysses_group=None,
     ring_group=None,
     qkv_format: Optional[str] = None,
+    ulysses_relay_group: Optional[dist.ProcessGroup] = None,
 ):
+    """Ulysses (and ring) context-parallel attention.
+
+    ``ulysses_relay_group``: optional group of all ranks of the node, in which every Ulysses pair is two
+    consecutive ranks (2i, 2i + 1). With a ``ulysses_group`` of two ranks, the all-to-alls of at least
+    ``usp.relay_a2a.MIN_RELAY_BYTES`` then go over all the node's links instead of the pair's one;
+    otherwise it has no effect.
+    Every rank of the relay group must make the same calls in the same order with the same shapes, or the
+    collectives hang.
+    """
     if qkv_format is None:
         qkv_format = _infer_qkv_format(q, k, v)
 
@@ -768,6 +802,7 @@ def flash_attn_usp_func(
         ring_group,
         1,
         qkv_format,
+        ulysses_relay_group,
     )
 
 
@@ -839,7 +874,9 @@ def flash_attn_fp8_usp_func(
     fp8_config: Optional[Float8QuantConfig] = None,
     ulysses_group=None,
     ring_group=None,
+    ulysses_relay_group: Optional[dist.ProcessGroup] = None,
 ):
+    """FP8 Ulysses context-parallel attention; ``ulysses_relay_group`` as in ``flash_attn_usp_func``."""
     # q/k/v are logically [b, s, h, d] in every layout; only their storage differs.
     # The A2A packing (combine_qkv_before_a2a) copies any storage into contiguous buffers.
     qkv_format = _infer_qkv_format(q, k, v)
@@ -877,6 +914,7 @@ def flash_attn_fp8_usp_func(
         True,
         ulysses_group,
         ring_group,
+        ulysses_relay_group,
     )
 
     return _restore_qkv_storage(o, qkv_format)
