@@ -767,10 +767,11 @@ def gemm_fp8(
         - E4M3
         - E5M2
 
-    torch.compile: a TENSORWISE call on plain tensors, without
-    ``fuse_bgrad_accum_pattern``, is traced into the caller's graph. Every other call
-    (other granularities, ``QuantizedTensor`` / ``QuantizedTensorPair`` inputs, fused
-    gradient accumulation) runs outside it, as a graph break.
+    torch.compile: a TENSORWISE call, and an MX_BLOCKWISE call off gfx1250, on plain
+    tensors and without ``fuse_bgrad_accum_pattern``, is traced into the caller's graph.
+    Every other call (other granularities, gfx1250 MX, ``QuantizedTensor`` /
+    ``QuantizedTensorPair`` inputs, fused gradient accumulation) runs outside it, as a
+    graph break.
 
     Example::
 
@@ -790,17 +791,25 @@ def gemm_fp8(
     if config is None:
         config = Float8QuantConfig()
 
-    if (
-        config.granularity == ScalingGranularity.TENSORWISE
-        and fuse_bgrad_accum_pattern is None
+    plain = (
+        fuse_bgrad_accum_pattern is None
         and not isinstance(a, (QuantizedTensor, QuantizedTensorPair))
         and not isinstance(b, (QuantizedTensor, QuantizedTensorPair))
-    ):
+    )
+    if plain and config.granularity == ScalingGranularity.TENSORWISE:
         assert a.ndim == 2, "Only 2D tensors are supported"
         assert b.ndim == 2, "Only 2D tensors are supported"
         if out_dtype is None:
             out_dtype = torch.promote_types(a.dtype, b.dtype)
         return FP8GemmTensorFunction.apply(a, b, None, None, trans_a, trans_b, out_dtype, config, None)
+    if plain and config.granularity == ScalingGranularity.MX_BLOCKWISE and not is_gfx1250():
+        # On plain tensors the MX path builds no QuantizedTensor: its quantizes and GEMMs are registered ops, so
+        # it stays in the caller's graph. gfx1250 keeps the untraced path.
+        assert a.ndim == 2, "Only 2D tensors are supported"
+        assert b.ndim == 2, "Only 2D tensors are supported"
+        if out_dtype is None:
+            out_dtype = torch.promote_types(a.dtype, b.dtype)
+        return FP8GemmMXFunction.apply(a, b, None, None, trans_a, trans_b, out_dtype, config, None)
 
     return _gemm_fp8_untraced(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
 
