@@ -1,6 +1,6 @@
 # Primus-Turbo History
 
-Every What's New entry, grouped by the release it first shipped in, newest first. The [README](../README.md#-whats-new) shows the latest release and the latest seven entries; each new entry goes both there and under "Unreleased" here, and at a release that section takes the release's name. An entry is a new feature or a capability a new model needs; optimizations, wider shape or dtype coverage, fixes and dependency bumps are left to the [CHANGELOG](../CHANGELOG.md) and the release notes, which list every merged pull request.
+Every What's New entry, grouped by the release it first shipped in, newest first. The [README](../README.md#-whats-new) shows the latest release and the latest seven entries as one line each (date, title, headline result); each new entry goes there in that short form and in full under "Unreleased" here, and at a release that section takes the release's name. An entry is a new feature or a capability a new model needs; optimizations, wider shape or dtype coverage, fixes and dependency bumps are left to the [CHANGELOG](../CHANGELOG.md) and the release notes, which list every merged pull request.
 
 ## Unreleased (main)
 
