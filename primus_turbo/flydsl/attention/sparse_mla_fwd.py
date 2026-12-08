@@ -958,6 +958,9 @@ def sparse_mla_fwd_flydsl(q, kv, topk_indices, attn_sink=None, kv_lora_rank=512,
     assert D == 512 and d_qk == 576, f"flydsl fwd fixed to D=512 d_qk=576, got D={D} d_qk={d_qk}"
     assert num_heads % 32 == 0, "num_heads must be a multiple of 32"
     assert topk % 32 == 0, "topk must be a multiple of 32 (pad with -1)"
+    has_sink = attn_sink is not None
+    if has_sink:
+        assert attn_sink.dtype == torch.float32 and attn_sink.shape == (num_heads,)
 
     if (
         num_heads == 64
@@ -968,9 +971,7 @@ def sparse_mla_fwd_flydsl(q, kv, topk_indices, attn_sink=None, kv_lora_rank=512,
     ):
         return sparse_mla_fwd_h64(q, kv, topk_indices, attn_sink=attn_sink, kv_lora_rank=D, scale=scale)
 
-    has_sink = attn_sink is not None
     if has_sink:
-        assert attn_sink.dtype == torch.float32 and attn_sink.shape == (num_heads,)
         sink = attn_sink.contiguous()
     else:
         sink = torch.empty(1, dtype=torch.float32, device=q.device)
