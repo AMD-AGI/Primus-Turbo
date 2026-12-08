@@ -13,6 +13,9 @@ Public API:
       ``dit_qk_norm_rope_cos_sin(freqs, dtype) -> (cos, sin)``
     - ``qk_rmsnorm_rope_across_heads(qkv, gamma_q, gamma_k, freqs_cos, freqs_sin, eps) -> (q, k, v)``: RMSNorm over all
       heads of q and k (Wan DiT self-attention), then interleaved RoPE
+    - ``linear_qk_norm_rope(x, weight, bias, gamma_q, gamma_k, freqs_cos, freqs_sin, eps) -> (q, k, v)``: the QKV
+      projection and ``qk_rmsnorm_rope_across_heads`` as one op that owns the projection and its bias, and
+      ``LINEAR_QK_NORM_ROPE_KEPT_OPS``
 """
 
 from __future__ import annotations
@@ -28,6 +31,10 @@ from primus_turbo.pytorch.kernels.rope.dit_qk_norm_rope_impl import (
     dit_qk_norm_rope_op,
     source_layout,
     split_streams,
+)
+from primus_turbo.pytorch.kernels.rope.linear_qk_norm_rope_impl import (
+    linear_qk_norm_rope_check,
+    linear_qk_norm_rope_proj,
 )
 from primus_turbo.pytorch.kernels.rope.qk_rmsnorm_rope_across_heads_impl import (
     qk_rmsnorm_rope_across_heads_check,
@@ -49,7 +56,13 @@ __all__ = [
     "dit_qk_norm_rope",
     "dit_qk_norm_rope_cos_sin",
     "qk_rmsnorm_rope_across_heads",
+    "linear_qk_norm_rope",
+    "LINEAR_QK_NORM_ROPE_KEPT_OPS",
 ]
+
+# The projection GEMM of ``linear_qk_norm_rope`` as a ``torch.ops`` path. A selective activation-checkpoint policy that
+# keeps this op's output (the QKV tensor) recomputes only the norm + RoPE kernels, not the GEMM.
+LINEAR_QK_NORM_ROPE_KEPT_OPS = ("primus_turbo::linear_qk_norm_rope_proj",)
 
 
 class _FusedQKVRoPEFunction(torch.autograd.Function):
@@ -360,7 +373,7 @@ class _QKRMSNormRoPEAcrossHeadsFunction(torch.autograd.Function):
     def backward(ctx, dq, dk, dv, _drq, _drk):
         # grads are materialised (autograd.Function's default), so dv is a tensor even when v is unused
         qkv, gamma_q, gamma_k, cos, sin, rq, rk = ctx.saved_tensors
-        dqkv, dgq, dgk = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(
+        dqkv, dgq, dgk, _db = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(
             dq, dk, dv, qkv, gamma_q, gamma_k, cos, sin, rq, rk
         )
         return dqkv, dgq, dgk, None, None, None
@@ -386,4 +399,70 @@ def qk_rmsnorm_rope_across_heads(qkv, gamma_q, gamma_k, freqs_cos, freqs_sin, ep
     cos2 = freqs_cos.reshape(S, HD).contiguous()
     sin2 = freqs_sin.reshape(S, HD).contiguous()
     q, k, v, _rq, _rk = _QKRMSNormRoPEAcrossHeadsFunction.apply(qkv, gamma_q, gamma_k, cos2, sin2, float(eps))
+    return q, k, v
+
+
+class _LinearQKNormRoPEFunction(torch.autograd.Function):
+    """The QKV projection (its own registered operator, the bias in the GEMM's epilogue), then the across-heads norm +
+    RoPE operators. The backward gets the bias gradient from the norm kernels' column sums of d(qkv), in their pass."""
+
+    @staticmethod
+    def forward(ctx, x2d, weight, bias, gamma_q, gamma_k, cos, sin, eps):
+        qkv = linear_qk_norm_rope_proj(x2d, weight, bias)  # holds the bias
+        q, k, rq, rk = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads(qkv, gamma_q, gamma_k, cos, sin, eps)
+        ctx.bias_dtype = None if bias is None else bias.dtype
+        ctx.save_for_backward(x2d, weight, qkv, gamma_q, gamma_k, cos, sin, rq, rk)
+        ctx.mark_non_differentiable(rq, rk)
+        return q, k, qkv[:, 2 * (qkv.shape[1] // 3) :], rq, rk
+
+    @staticmethod
+    def backward(ctx, dq, dk, dv, _drq, _drk):
+        x2d, weight, qkv, gamma_q, gamma_k, cos, sin, rq, rk = ctx.saved_tensors
+        bias_grad = ctx.bias_dtype is not None and ctx.needs_input_grad[2]  # a frozen bias costs no column sums
+        dqkv, dgq, dgk, db = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(
+            dq, dk, dv, qkv, gamma_q, gamma_k, cos, sin, rq, rk, bias_grad
+        )
+        # the two matmuls of a linear's backward, as stock autograd runs them
+        dx = dqkv.mm(weight) if ctx.needs_input_grad[0] else None
+        dw = dqkv.t().mm(x2d) if ctx.needs_input_grad[1] else None
+        db = db.to(ctx.bias_dtype) if bias_grad else None
+        return dx, dw, db, dgq, dgk, None, None, None
+
+
+def linear_qk_norm_rope(x, weight, bias, gamma_q, gamma_k, freqs_cos, freqs_sin, eps=1e-6):
+    """The QKV projection of a DiT self-attention block, RMSNorm over all heads of q and k, and interleaved RoPE, as one
+    op that owns the projection and its bias:
+
+        q, k, v = linear_qk_norm_rope(hidden, to_qkv.weight, to_qkv.bias, norm_q.weight, norm_k.weight, cos, sin, eps)
+
+    is ``qk_rmsnorm_rope_across_heads(F.linear(hidden, to_qkv.weight, to_qkv.bias).reshape(-1, 3 * N), ...)``. The
+    projection is the stock GEMM with the bias in its epilogue, as a registered operator of its own
+    (``LINEAR_QK_NORM_ROPE_KEPT_OPS``, for activation-checkpoint keep lists). Owning it lets the backward take the bias
+    gradient from the norm kernels' column sums of d(qkv), written in the same pass, instead of a separate reduction
+    over d(qkv).
+
+    Args:
+        x: ``[..., K]`` BF16 CUDA tensor, ``T`` rows in all (``T = B * S``, batch-major as in
+            ``qk_rmsnorm_rope_across_heads``).
+        weight: ``[3 * N, K]`` BF16 (q | k | v output columns); bias: ``[3 * N]`` BF16 or None. Plain tensors only:
+            quantized or sharded weights raise ``ValueError`` (run the projection yourself and call
+            ``qk_rmsnorm_rope_across_heads``).
+        gamma_q, gamma_k, freqs_cos, freqs_sin, eps: as in ``qk_rmsnorm_rope_across_heads``.
+
+    Returns:
+        ``(q, k, v)``: q and k ``[T, N]`` BF16 (norm + RoPE applied), v a ``[T, N]`` view of the projection's output.
+
+    The backward returns dx and dweight as the two matmuls of a linear's backward (each only when needed), dgamma_q,
+    dgamma_k, and dbias as the fp32 column sums of d(qkv) rounded to the bias dtype (only when the bias requires grad).
+    All but dbias are bitwise those of ``F.linear`` followed by ``qk_rmsnorm_rope_across_heads``; dbias differs from
+    stock autograd's at most by its fp32 summation order.
+    """
+    linear_qk_norm_rope_check(x, weight, bias, gamma_q, gamma_k, freqs_cos, freqs_sin, eps)
+    S, HD = freqs_cos.shape[1], freqs_cos.shape[3]
+    cos2 = freqs_cos.reshape(S, HD).contiguous()
+    sin2 = freqs_sin.reshape(S, HD).contiguous()
+    x2d = x.reshape(-1, x.shape[-1])
+    q, k, v, _rq, _rk = _LinearQKNormRoPEFunction.apply(
+        x2d, weight, bias, gamma_q, gamma_k, cos2, sin2, float(eps)
+    )
     return q, k, v
