@@ -32,6 +32,19 @@ void tensorwise_scale_from_partials_impl(const float *partials, const int32_t co
                                          const float q_max, float *amax, float *scale,
                                          float *scale_inv, hipStream_t stream);
 
+// Row-bounded tensorwise FP8 quant of x [M, K] (bf16/fp16, K % 8 == 0, 16-byte aligned) whose
+// rows >= n = clamp(sum(group_lens[0:num_groups]), 0, M) are padding: reads only rows < n, writes
+// y rows >= n as zeros; amax, scale = q_max / max(amax, 1e-12) and scale_inv[0] = 1 / scale as if
+// the padding were zero. n is computed on device. `workspace` needs
+// `quantize_tensorwise_rows_workspace_bytes()` bytes (8-byte aligned), no initialisation.
+int64_t quantize_tensorwise_rows_workspace_bytes();
+
+template <typename FType, typename QType>
+void quantize_tensorwise_rows_impl(const FType *x, const int32_t *group_lens,
+                                   const int64_t num_groups, const int64_t M, const int64_t K,
+                                   const float q_max, QType *y, float *scale_inv, void *workspace,
+                                   hipStream_t stream);
+
 // *************** Quantize ***************
 template <typename FType, typename QType, typename ComputeType = float>
 void quantize_tensorwise_impl(const FType *x, const float *scale, QType *y, const int64_t n,
@@ -144,6 +157,11 @@ inline int mxfp4_scale_rounding_bias(const int64_t mode) {
 }
 
 } // namespace detail
+
+// MXFP4 stochastic-rounding seeds: sr_next_seed() takes one per SR launch, sr_set_base_seed()
+// sets the base and restarts the count (see sr_seed.cu).
+void     sr_set_base_seed(uint64_t base);
+uint32_t sr_next_seed();
 
 template <typename DType>
 void quantize_mxfp4_dual_impl(const DType *input, dtype::float4x2_e2m1 *rowwise_output,

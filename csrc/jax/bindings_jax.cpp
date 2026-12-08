@@ -46,10 +46,16 @@ pybind11::dict Registrations() {
     REGISTER_FFI_HANDLER(dict, moe_internode_combine_per_process,
                          MoEInternodeCombinePerProcessHandler);
 
+    // MoE permute / unpermute
+    REGISTER_FFI_HANDLER(dict, moe_permute_preprocess, MoEPermutePreprocessHandler);
+    REGISTER_FFI_HANDLER(dict, moe_permute, MoEPermuteHandler);
+    REGISTER_FFI_HANDLER(dict, moe_unpermute, MoEUnpermuteHandler);
+
     // Grouped GEMM
     REGISTER_FFI_HANDLER(dict, ck_grouped_gemm, CKGroupedGemmHandler);
     REGISTER_FFI_HANDLER(dict, ck_grouped_gemm_variable_k, CKGroupedGemmVariableKHandler);
     REGISTER_FFI_HANDLER(dict, compute_group_offs, ComputeGroupOffsHandler);
+    REGISTER_FFI_HANDLER(dict, zero_rows_from, ZeroRowsFromHandler);
     REGISTER_FFI_HANDLER(dict, hipblaslt_grouped_gemm, HipblasltGroupedGemmHandler);
     REGISTER_FFI_HANDLER(dict, hipblaslt_grouped_gemm_fp8, HipblasltGroupedGemmFp8Handler);
 
@@ -61,6 +67,7 @@ pybind11::dict Registrations() {
     REGISTER_FFI_HANDLER(dict, quantize_fp8_tensorwise, QuantizeFP8TensorwiseHandler);
     REGISTER_FFI_HANDLER(dict, dequantize_fp8_tensorwise, DequantizeFP8TensorwiseHandler);
     REGISTER_FFI_HANDLER(dict, quantize_fp8_rowwise, QuantizeFP8RowwiseHandler);
+    REGISTER_FFI_HANDLER(dict, quantize_fp8_tensorwise_rows, QuantizeFP8TensorwiseRowsHandler);
 
     return dict;
 }
@@ -119,6 +126,8 @@ PYBIND11_MODULE(_C, m) {
 
     m.def("get_quantize_fp8_tensorwise_workspace_size", &GetQuantizeFP8TensorwiseWorkspaceSize);
     m.def("get_quantize_fp8_rowwise_workspace_size", &GetQuantizeFP8RowwiseWorkspaceSize);
+    m.def("get_quantize_fp8_tensorwise_rows_workspace_size",
+          &GetQuantizeFP8TensorwiseRowsWorkspaceSize);
 
     m.def("get_device_compute_capability", [](int32_t device_id) -> std::pair<int, int> {
         hipDeviceProp_t prop;

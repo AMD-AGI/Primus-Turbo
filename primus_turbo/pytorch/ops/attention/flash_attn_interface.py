@@ -103,6 +103,82 @@ def _any_requires_grad(*tensors) -> bool:
     return any(t is not None and t.requires_grad for t in tensors)
 
 
+# Whether another backend's forward kernel loads here: True once it has run, False once it has
+# failed to load (an older flydsl, or an aiter whose Triton kernels the installed Triton
+# rejects).  A kernel is tried once, in eager mode only.
+_GLUON_BORROWED_FORWARD = {}
+
+
+def _may_borrow_forward(name):
+    usable = _GLUON_BORROWED_FORWARD.get(name)
+    if usable is None:
+        # Not tried yet.  Trying means catching a failed import, which a traced call
+        # (torch.compile) cannot do: there the Gluon forward is used until an eager call
+        # has shown that the kernel loads.
+        return not torch.compiler.is_compiling()
+    return usable
+
+
+def _gluon_forward(q, k, v, softmax_scale, causal, qkv_format):
+    """(out, lse [B, Hq, Sq]) for the GLUON backend.
+
+    The Gluon backward takes q, k, v, out and a natural-log lse, whichever kernel produced
+    them.  For the QK 192 / V 128 head dims the Gluon forward kernel runs in a 256-wide block
+    and is the slower forward on BF16, so those calls take the forward kernel that is
+    fastest for them: FlyDSL's MLA kernel where it applies (causal BF16, contiguous bshd),
+    AITER's for other BF16 inputs, and the Gluon kernel for FP16 or when neither loads.
+    Every other head dim is the Gluon forward.
+    """
+    if is_mla_head_dims(q, k, v) and q.dtype == torch.bfloat16:
+        if (
+            causal
+            and _may_borrow_forward("flydsl")
+            and mla_bshd_native(q, k, v)
+            and flydsl_gfx950_mla_unsupported_reason(q, k, v, causal, (-1, -1), softmax_scale, False) is None
+        ):
+            try:
+                out, lse = flash_attn_flydsl_gfx950_mla_forward_bshd_impl(q, k, v, softmax_scale)
+            except (ImportError, AttributeError):
+                _GLUON_BORROWED_FORWARD["flydsl"] = False
+            else:
+                _GLUON_BORROWED_FORWARD["flydsl"] = True
+                batch, seqlen, heads = q.shape[0], q.shape[1], q.shape[2]
+                # The kernel's lse is [B * Sq, Hq]: view it as [B, Hq, Sq], which the Gluon
+                # backward reads at any strides.
+                return out, lse.view(batch, seqlen, heads).permute(0, 2, 1)
+        if _may_borrow_forward("aiter") and (
+            softmax_scale is None or (isinstance(softmax_scale, Real) and not isinstance(softmax_scale, bool))
+        ):
+            scale = q.shape[-1] ** -0.5 if softmax_scale is None else float(softmax_scale)
+            try:
+                out, lse, _, _ = attention_aiter_forward_impl(
+                    q=q,
+                    k=k,
+                    v=v,
+                    dropout_p=0.0,
+                    softmax_scale=scale,
+                    causal=causal,
+                    window_size_left=-1,
+                    window_size_right=-1,
+                    bias=None,
+                    alibi_slopes=None,
+                    return_lse=True,
+                    return_softmax=False,
+                    max_seqlen_q=q.size(1),
+                    max_seqlen_k=k.size(1),
+                    sink=None,
+                    qkv_format=qkv_format,
+                )
+            except (ImportError, AttributeError, ValueError):
+                _GLUON_BORROWED_FORWARD["aiter"] = False
+            else:
+                _GLUON_BORROWED_FORWARD["aiter"] = True
+                return out, lse
+    return flash_attn_gluon_forward_impl(
+        q, k, v, softmax_scale=softmax_scale, causal=causal, qkv_format=qkv_format
+    )
+
+
 class FlashAttnFunc(torch.autograd.Function):
     """Dense flash attention; ``backend`` picks the implementation and ctx carries it so the
     backward takes the same one. q/k/v arrive ``[b, s, h, d]``-shaped, so the sbhd-native
@@ -167,14 +243,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 )
                 if reason is not None:
                     raise RuntimeError(f"gluon flash-attn backward is unsupported: {reason}")
-            out, lse = flash_attn_gluon_forward_impl(
-                q,
-                k,
-                v,
-                softmax_scale=softmax_scale,
-                causal=causal,
-                qkv_format=qkv_format,
-            )
+            out, lse = _gluon_forward(q, k, v, softmax_scale, causal, qkv_format)
             if needs_backward:
                 ctx.save_for_backward(q, k, v, out, lse)
                 ctx.causal = causal

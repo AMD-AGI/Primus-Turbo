@@ -739,6 +739,23 @@ def _xcd_table(m_tiles, nq, nk, nv, copy_parts, device):
     return torch.tensor([u for lst in lists for u in lst], dtype=torch.int32, device=device)
 
 
+# MI355X: us per element of K of a 256 x 256 GEMM tile, and bytes per us one XGMI link carries
+_TILE_US_PER_K = 0.0247
+_LINK_BYTES_PER_US = 53e3
+
+
+def ag_gemm_launch_defaults(T, Cq, Ckv, hl, dn, dr, dv, num_ranks, num_cus, BN=256):
+    """``(BM, num_push)``. A launch whose GEMMs need well under the time of the gather is paced by the
+    push: its compute blocks wait for rows, and it ends one tile after the last rows land. 128-row
+    tiles halve that tail and a fourth pusher per rank is free there (Kimi-K2, 16K / 32K: -4 % at 2
+    and 4 ranks, -4..-8 % at 8). Launches paced by the GEMMs lose 9-17 % to 128-row tiles and 3 % to
+    the pusher. Ratios measured: 0.5 (Kimi-K2) and 1.0 (DeepSeek-V3); nothing in between was run."""
+    tiles_k = ceildiv(hl * (dn + dr), BN) * Cq + (hl * dn // BN + hl * dv // BN) * Ckv
+    gemm_us = ceildiv(num_ranks * T, 256) * tiles_k * _TILE_US_PER_K / num_cus
+    gather_us = T * (Cq + Ckv + dr) * 2 / _LINK_BYTES_PER_US
+    return (128, 4 * num_ranks) if gemm_us < 0.8 * gather_us else (256, 3 * num_ranks)
+
+
 def ag_gemm(
     xq,
     xkv,
@@ -755,7 +772,7 @@ def ag_gemm(
     dr,
     dv,
     flag_region,
-    BM=256,
+    BM=None,
     BN=256,
     SUB=64,
     num_push=None,
@@ -773,13 +790,18 @@ def ag_gemm(
     ``ag_gemm_bank_bytes(n * T, Cq, Ckv, dr, BM)``; ``flag_region`` is this call site's flag region
     (see ``workspace.py``)."""
     num_ranks, rank = workspace.num_ranks, workspace.rank
-    # push blocks, measured on MI355X at 32 loads in flight per thread: 3 per rank. At 8 ranks 2 per
-    # rank leave the push on the critical path (it ends past 85% of the launch), 4 take CUs from the
-    # GEMMs; 1 per rank starves the links
-    num_push = 3 * num_ranks if num_push is None else num_push
     T, Cq = xq.shape
     Ckv = xkv.shape[1] - dr
     hl = wq.shape[0] // (dn + dr)
+    num_cus = torch.cuda.get_device_properties(xq.device).multi_processor_count
+    # push blocks, measured on MI355X at 32 loads in flight per thread: 3 per rank. At 8 ranks 2 per
+    # rank leave the push on the critical path (it ends past 85% of the launch), 4 take CUs from the
+    # GEMMs; 1 per rank starves the links
+    # (the defaults below add one per rank where the push paces the launch)
+    def_bm, def_push = ag_gemm_launch_defaults(T, Cq, Ckv, hl, dn, dr, dv, num_ranks, num_cus, BN)
+    if BM is None:
+        BM = def_bm if def_bm % SUB == 0 and def_bm % copy_parts == 0 else 256
+    num_push = def_push if num_push is None else num_push
     R = num_ranks * T
     assert xkv.shape[0] == T and tuple(wkv.shape) == (hl * (dn + dv), Ckv)
     assert tuple(q.shape) == (R, hl, dn + dr) and tuple(k.shape) == q.shape and tuple(v.shape) == (R, hl, dv)
@@ -789,7 +811,6 @@ def ag_gemm(
     assert not save or (
         lq.is_contiguous() and lc.is_contiguous() and lq.shape == (R, Cq) and lc.shape == (R, Ckv)
     )
-    num_cus = torch.cuda.get_device_properties(xq.device).multi_processor_count
     order = _tile_order(T, num_ranks, rank, BM, SUB, xq.device)
     nq_tiles, nk_tiles, nv_tiles = ceildiv(hl * (dn + dr), BN), hl * dn // BN, hl * dv // BN
     units = _xcd_table(ceildiv(R, BM), nq_tiles, nk_tiles, nv_tiles, copy_parts, xq.device)

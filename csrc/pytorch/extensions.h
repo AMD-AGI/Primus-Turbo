@@ -27,6 +27,11 @@ namespace primus_turbo::pytorch {
 //  Quantization
 //==================================================================
 
+// Base seed of the MXFP4 stochastic-rounding quantizers (restarts their launch count), and the
+// seed of the next SR launch. The 64 bits of `seed` are taken as unsigned.
+void    set_sr_seed(const int64_t seed);
+int64_t sr_next_seed();
+
 std::tuple<at::Tensor, at::Tensor> quantize_fp8_tensorwise(
     const at::Tensor input, const at::ScalarType dest_dtype, c10::optional<at::Tensor> scale_opt,
     const int64_t padding_align_size, const int64_t pad_penultimate_align_size,

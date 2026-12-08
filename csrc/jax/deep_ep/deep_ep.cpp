@@ -462,11 +462,13 @@ void Buffer::IntranodeDispatch(
         recv_topk_weights_ptr, recv_channel_prefix_matrix->typed_data(), send_head->typed_data(),
         x.untyped_data(), x_scales_ptr, topk_idx_ptr, topk_weights_ptr,
         is_token_in_rank.typed_data(), channel_prefix_matrix.value()->typed_data(), num_tokens,
-        num_worst_tokens,
+        // the receive buffers' row count (cached mode: the forward dispatch's), whose rows past the
+        // received tokens the kernel zeroes: XLA buffers must not hold uninitialized memory
+        static_cast<int>(recv_x->dimensions()[0]),
         static_cast<int>(hidden * ffi::ByteWidth(recv_x->element_type()) / sizeof(int4)), num_topk,
         num_experts, num_scales, scale_token_stride, scale_hidden_stride, buffer_ptrs_gpu_, rank_,
         num_ranks_, stream, config.num_sms, config.num_max_nvl_chunked_send_tokens,
-        config.num_max_nvl_chunked_recv_tokens);
+        config.num_max_nvl_chunked_recv_tokens, /*clean_recv_payload=*/true);
 }
 
 void Buffer::Sync() {
@@ -795,12 +797,15 @@ void Buffer::InternodeDispatch(
                     : gbl_channel_prefix_matrix.value()->typed_data(),
         cached_mode ? cached_recv_gbl_rank_prefix_sum->typed_data()
                     : recv_gbl_rank_prefix_sum.value()->typed_data(),
-        is_token_in_rank.typed_data(), num_tokens, num_worst_tokens, hidden_int4, num_scales,
-        num_topk, num_experts, scale_token_stride, scale_hidden_stride, rdma_buffer_ptr_,
-        config.num_max_rdma_chunked_send_tokens, config.num_max_rdma_chunked_recv_tokens,
-        buffer_ptrs_gpu_, config.num_max_nvl_chunked_send_tokens,
-        config.num_max_nvl_chunked_recv_tokens, rank_, num_ranks_, cached_mode, stream,
-        num_channels, false);
+        is_token_in_rank.typed_data(), num_tokens,
+        // the receive buffers' row count (cached mode: the forward dispatch's), whose rows past the
+        // received tokens the kernel zeroes: XLA buffers must not hold uninitialized memory
+        num_worst_tokens > 0 ? static_cast<int>(recv_x->dimensions()[0]) : 0, hidden_int4,
+        num_scales, num_topk, num_experts, scale_token_stride, scale_hidden_stride,
+        rdma_buffer_ptr_, config.num_max_rdma_chunked_send_tokens,
+        config.num_max_rdma_chunked_recv_tokens, buffer_ptrs_gpu_,
+        config.num_max_nvl_chunked_send_tokens, config.num_max_nvl_chunked_recv_tokens, rank_,
+        num_ranks_, cached_mode, stream, num_channels, false);
 
 #else
     PRIMUS_TURBO_CHECK(false, "rocSHMEM is disabled; internode unavailable");

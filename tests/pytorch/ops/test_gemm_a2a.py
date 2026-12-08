@@ -202,6 +202,33 @@ def run_suite(quick):
             wgrad_at=wgrad_at,
         )
     dout(32, K=1024, d=128, batch=2, seq_local=300, qkv_format="bshd", BM=256)
+    # wgrad tiles ahead of the GEMM tiles: some, with the rest after 1/8 of the GEMM tiles and last
+    for wgrad_at in (None, 1 << 20):
+        dout(
+            32,
+            K=1024,
+            d=128,
+            batch=1,
+            seq_local=512,
+            qkv_format="sbhd",
+            wgrad_n=32 * 128,
+            BM=256,
+            wgrad_lead=24,
+            wgrad_at=wgrad_at,
+        )
+    # the last rows of dW in 128-row tiles: some, and all of them
+    for wgrad_tail in (512, 1024):
+        dout(
+            32,
+            K=1024,
+            d=128,
+            batch=1,
+            seq_local=300,
+            qkv_format="sbhd",
+            wgrad_n=32 * 128,
+            BM=256,
+            wgrad_tail=wgrad_tail,
+        )
     # GLM-4.7 widths (hidden 5120, 96 / 8 heads): several waves of GEMM tiles; the backward has more
     # dW tiles than CUs, which go last
     qkv(

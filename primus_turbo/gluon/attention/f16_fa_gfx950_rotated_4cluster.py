@@ -1082,6 +1082,7 @@ def attn_fwd_inner_short(
     kt_dot_layout: gl.constexpr, p_dot_layout: gl.constexpr, v_dot_layout: gl.constexpr,
     mma_layout: gl.constexpr, mma_offs_n_col: gl.constexpr, mma_offs_m_row: gl.constexpr,
     ENABLE_CLASS_DIAGONAL_LAZY: gl.constexpr,
+    ACTUAL_V_DMODEL: gl.constexpr,
 ):
     """Two-slot fallback when remaining blocks can't fill the pipeline.
 
@@ -1109,6 +1110,7 @@ def attn_fwd_inner_short(
     MASK_LOADS: gl.constexpr = (
         MAX_SEQLENS_K % BLOCK_N != 0
         or ACTUAL_BLOCK_DMODEL != BLOCK_DMODEL
+        or ACTUAL_V_DMODEL != BLOCK_DMODEL
     )
     USE_FOUR_SLOT_DIAGONAL: gl.constexpr = (
         WAVE_SKIP_CAUSAL and MAX_SEQLENS_K % BLOCK_N == 0
@@ -1138,7 +1140,7 @@ def attn_fwd_inner_short(
                         v_smem.index(slot), v_base, start_n,
                         stride_vk, stride_vn,
                         MAX_SEQLENS_K, MASK_LOADS, MAX_SEQLENS_K, False,
-                        BLOCK_N, BLOCK_DMODEL, ACTUAL_BLOCK_DMODEL,
+                        BLOCK_N, BLOCK_DMODEL, ACTUAL_V_DMODEL,
                         v_async_layout,
                     )
 
@@ -1266,7 +1268,7 @@ def attn_fwd_inner_short(
                 v_slot0, v_base, block_start * BLOCK_N,
                 stride_vk, stride_vn,
                 MAX_SEQLENS_K, False, MAX_SEQLENS_K, False,
-                BLOCK_N, BLOCK_DMODEL, ACTUAL_BLOCK_DMODEL,
+                BLOCK_N, BLOCK_DMODEL, ACTUAL_V_DMODEL,
                 v_async_layout,
             )
             start_n_1 = (block_start + 1) * BLOCK_N
@@ -1281,7 +1283,7 @@ def attn_fwd_inner_short(
                 v_slot1, v_base, start_n_1,
                 stride_vk, stride_vn,
                 MAX_SEQLENS_K, False, MAX_SEQLENS_K, False,
-                BLOCK_N, BLOCK_DMODEL, ACTUAL_BLOCK_DMODEL,
+                BLOCK_N, BLOCK_DMODEL, ACTUAL_V_DMODEL,
                 v_async_layout,
             )
 
@@ -1440,7 +1442,7 @@ def attn_fwd_inner_short(
                     v_smem.index(slot), v_base, start_n,
                     stride_vk, stride_vn,
                     MAX_SEQLENS_K, MASK_LOADS, MAX_SEQLENS_K, False,
-                    BLOCK_N, BLOCK_DMODEL, ACTUAL_BLOCK_DMODEL,
+                    BLOCK_N, BLOCK_DMODEL, ACTUAL_V_DMODEL,
                     v_async_layout,
                 )
 
@@ -1606,6 +1608,7 @@ def attn_fwd_inner_pipelined(
     kt_dot_layout: gl.constexpr, p_dot_layout: gl.constexpr, v_dot_layout: gl.constexpr,
     mma_layout: gl.constexpr,
     mma_offs_n_col: gl.constexpr, mma_offs_m_row: gl.constexpr,
+    ACTUAL_V_DMODEL: gl.constexpr,
 ):
     """
     4-cluster pipelined inner attention loop.
@@ -1665,9 +1668,11 @@ def attn_fwd_inner_pipelined(
         (not IS_CAUSAL or MASK_STEPS)
         and BLOCK_DMODEL == 128 and BLOCK_M >= 128 and BLOCK_N == 64
     )
+    # The lazy schedule copies whole K/V tiles unmasked, so the head dim must fill the block.
     USE_LAZY_RESCALE: gl.constexpr = (
         HAS_WARP_PREDICATE and not MASK_STEPS
         and BLOCK_N == 64 and BLOCK_DMODEL == 128
+        and ACTUAL_BLOCK_DMODEL == BLOCK_DMODEL and ACTUAL_V_DMODEL == BLOCK_DMODEL
         and (
             (BLOCK_M == 256 and gl.num_warps() == 8)
             or (IS_CAUSAL
@@ -1760,9 +1765,13 @@ def attn_fwd_inner_pipelined(
     # Score masking and copy bounds are independent. An aligned causal tail
     # still needs its triangular score mask, but every selected K/V tile and D
     # lane is in bounds, so its DMA can use the full unmasked copy path.
+    # A head dim narrower than the block is the other way round: no score needs
+    # masking, but an unmasked copy would read BLOCK_DMODEL columns of every
+    # row, past the end of the tensor on its last rows.
     MASK_LOADS: gl.constexpr = (
-        MASK_STEPS
-        and (MAX_SEQLENS_K % BLOCK_N != 0 or ACTUAL_BLOCK_DMODEL != BLOCK_DMODEL)
+        (MASK_STEPS and MAX_SEQLENS_K % BLOCK_N != 0)
+        or ACTUAL_BLOCK_DMODEL != BLOCK_DMODEL
+        or ACTUAL_V_DMODEL != BLOCK_DMODEL
     )
 
     # Full aligned copies have a fixed intra-tile pattern. Hoist it once and
@@ -1805,7 +1814,7 @@ def attn_fwd_inner_pipelined(
                            BLOCK_N, BLOCK_DMODEL, ACTUAL_BLOCK_DMODEL, kt_async_layout)  # ACK[0]
         issue_async_load_v(v_slot0, v_base, (b0 + 0) * BLOCK_N,
                            stride_vk, stride_vn, MAX_SEQLENS_K, MASK_LOADS, MAX_SEQLENS_K, False,
-                           BLOCK_N, BLOCK_DMODEL, ACTUAL_BLOCK_DMODEL, v_async_layout)   # ACV[0]
+                           BLOCK_N, BLOCK_DMODEL, ACTUAL_V_DMODEL, v_async_layout)   # ACV[0]
         issue_async_load_k(kt_slot1, k_base, (b0 + 1) * BLOCK_N,
                            stride_kn, stride_kk, MAX_SEQLENS_K, MASK_LOADS, MAX_SEQLENS_K, False,
                            BLOCK_N, BLOCK_DMODEL, ACTUAL_BLOCK_DMODEL, kt_async_layout)  # ACK[1]
@@ -1868,7 +1877,7 @@ def attn_fwd_inner_pipelined(
     else:
         issue_async_load_v(v_slot1, v_base, (b0 + 1) * BLOCK_N,
                            stride_vk, stride_vn, MAX_SEQLENS_K, MASK_LOADS, MAX_SEQLENS_K, False,
-                           BLOCK_N, BLOCK_DMODEL, ACTUAL_BLOCK_DMODEL, v_async_layout)   # ACV[1]
+                           BLOCK_N, BLOCK_DMODEL, ACTUAL_V_DMODEL, v_async_layout)   # ACV[1]
 
     if SPLIT_PV:
         acc_sub0, acc_sub1 = sc_split_cols(acc)
@@ -2079,7 +2088,7 @@ def attn_fwd_inner_pipelined(
                         v_smem.index(cur_slot), v_base, acv_n,
                         stride_vk, stride_vn, MAX_SEQLENS_K, MASK_LOADS,
                         MAX_SEQLENS_K, False, BLOCK_N, BLOCK_DMODEL,
-                        ACTUAL_BLOCK_DMODEL, v_async_layout)
+                        ACTUAL_V_DMODEL, v_async_layout)
                     kt_dot = sc_lr(kt_smem.index(cur_slot), kt_dot_layout)
                 else:
                     # Four-warp schedules have no second wave to cover the
@@ -2089,7 +2098,7 @@ def attn_fwd_inner_pipelined(
                         v_smem.index(cur_slot), v_base, acv_n,
                         stride_vk, stride_vn, MAX_SEQLENS_K, MASK_LOADS,
                         MAX_SEQLENS_K, False, BLOCK_N, BLOCK_DMODEL,
-                        ACTUAL_BLOCK_DMODEL, v_async_layout)
+                        ACTUAL_V_DMODEL, v_async_layout)
 
         if SPLIT_PV:
             acc = sc_concat_cols(acc_sub0, acc_sub1)
@@ -2257,7 +2266,7 @@ def attn_fwd_inner_pipelined(
         else:
             issue_async_load_v(v_nm1, v_base, (nm1 * BLOCK_N).to(tl.int32),
                                stride_vk, stride_vn, MAX_SEQLENS_K, MASK_LOADS, MAX_SEQLENS_K, False,
-                               BLOCK_N, BLOCK_DMODEL, ACTUAL_BLOCK_DMODEL, v_async_layout)   # ACV[n-1]
+                               BLOCK_N, BLOCK_DMODEL, ACTUAL_V_DMODEL, v_async_layout)   # ACV[n-1]
     if PREFETCH_FOUR_SLOT_CAUSAL_DIAGONAL:
         cdna4_async.wait_group(6)
     else:
@@ -2406,6 +2415,8 @@ class AttentionInnerContext:
     mma_offs_m_row: gl.constexpr
     ENABLE_CLASS_DIAGONAL_LAZY: gl.constexpr
     SEPARATE_K_SLOTS: gl.constexpr
+    # Head dim of V and of the output: the Q/K head dim, or narrower.
+    ACTUAL_V_DMODEL: gl.constexpr
 
     @gluon.jit
     def pipelined(self, acc, l_i, m_i, block_start, block_end,
@@ -2441,6 +2452,7 @@ class AttentionInnerContext:
             self.kt_async_layout, self.v_async_layout,
             self.kt_dot_layout, self.p_dot_layout, self.v_dot_layout,
             self.mma_layout, self.mma_offs_n_col, self.mma_offs_m_row,
+            self.ACTUAL_V_DMODEL,
         )
 
     @gluon.jit
@@ -2462,6 +2474,7 @@ class AttentionInnerContext:
             self.kt_dot_layout, self.p_dot_layout, self.v_dot_layout,
             self.mma_layout, self.mma_offs_n_col, self.mma_offs_m_row,
             self.ENABLE_CLASS_DIAGONAL_LAZY,
+            self.ACTUAL_V_DMODEL,
         )
 
     @gluon.jit
@@ -2500,6 +2513,7 @@ class AttentionInnerContext:
             self.kt_dot_layout, self.p_dot_layout, self.v_dot_layout,
             self.mma_layout, self.mma_offs_n_col, self.mma_offs_m_row,
             self.BALANCE_CAUSAL_WAVES,
+            self.ACTUAL_V_DMODEL,
         )
 
 # ---------------------------------------------------------------------------
@@ -2662,8 +2676,14 @@ def _compute_attention_tile(
     PRE_LOAD_V: gl.constexpr,
     MMA_TYPE: gl.constexpr, NUM_STAGES: gl.constexpr,
     ENABLE_CLASS_DIAGONAL_LAZY: gl.constexpr,
+    ACTUAL_V_DMODEL: gl.constexpr = 0,
 ):
     """Compute one rotated-4cluster output tile for a fixed batch/head/query block."""
+    # V and the output may have a narrower head dim than Q and K (0: the same).  Only on the
+    # masked paths, that is when the Q/K head dim does not fill the block either.
+    V_DMODEL: gl.constexpr = ACTUAL_V_DMODEL if ACTUAL_V_DMODEL > 0 else ACTUAL_BLOCK_DMODEL
+    gl.static_assert(V_DMODEL == ACTUAL_BLOCK_DMODEL
+                     or (V_DMODEL < ACTUAL_BLOCK_DMODEL and ACTUAL_BLOCK_DMODEL != BLOCK_DMODEL))
     num_warps: gl.constexpr = gl.num_warps()
 
     gl.assume(stride_qz >= 0); gl.assume(stride_qh >= 0)
@@ -3281,6 +3301,7 @@ def _compute_attention_tile(
             mma_layout, mma_offs_n_col, mma_offs_m_row,
             ENABLE_CLASS_DIAGONAL_LAZY,
             SEPARATE_K_SLOTS,
+            V_DMODEL,
         )
         USE_FULL2_LAZY: gl.constexpr = (
             HAS_WARP_PREDICATE and IS_CAUSAL
@@ -3299,7 +3320,11 @@ def _compute_attention_tile(
             acc, l_i, m_i = inner_ctx.pipelined(
                 acc, l_i, m_i, 0, n_blocks, True, SKIP_EMPTY_INITIAL_WAIT)
         elif n_blocks > NUM_STAGES:
-            if n_full_blocks >= 4:
+            # The unmasked rotated loop needs at least two iterations of its main body, that
+            # is five tiles.  With exactly four (one iteration between the prologue and the
+            # three-tile drain) its 8-warp schedules return wrong rows under a full-size
+            # launch, so a four-tile range takes the masked loop or the short path below.
+            if n_full_blocks >= 5:
                 # Fully-unmasked block region: matched rotated 4-cluster loop
                 # (MASK_STEPS=False). Shared by causal and non-causal: for causal
                 # these are the below-diagonal full blocks; the masked diagonal tail
@@ -3321,6 +3346,12 @@ def _compute_attention_tile(
                 acc, l_i, m_i = inner_ctx.full2_lazy(
                     acc, l_i, m_i, 0, SKIP_EMPTY_INITIAL_WAIT)
                 masked_start = n_full_blocks
+            elif n_full_blocks == n_blocks:
+                # Nothing to mask and too few tiles for the rotated loop.
+                acc, l_i, m_i = inner_ctx.short(
+                    acc, l_i, m_i, 0, n_blocks, False,
+                    SKIP_EMPTY_INITIAL_WAIT)
+                masked_start = n_blocks
             else:
                 masked_start = 0
             remaining_blocks = n_blocks - masked_start
@@ -3366,6 +3397,7 @@ def _compute_attention_tile(
             mma_layout, mma_offs_n_col, mma_offs_m_row,
             ENABLE_CLASS_DIAGONAL_LAZY,
             False,
+            V_DMODEL,
         )
 
         if n_full_blocks > 0:
@@ -3487,9 +3519,9 @@ def _compute_attention_tile(
             gl.store(o_ptrs, acc_store)
         else:
             o_mask = offs_m_o[:, None] < MAX_SEQLENS_Q
-            if ACTUAL_BLOCK_DMODEL != BLOCK_DMODEL:
+            if V_DMODEL != BLOCK_DMODEL:
                 o_mask = o_mask & (
-                    offs_d_o[None, :] < ACTUAL_BLOCK_DMODEL)
+                    offs_d_o[None, :] < V_DMODEL)
             gl.store(o_ptrs, acc_store, mask=o_mask)
     else:
         o_ptrs = (
@@ -3501,8 +3533,8 @@ def _compute_attention_tile(
             gl.store(o_ptrs, acc_blocked)
         else:
             o_mask = offs_m[:, None] < MAX_SEQLENS_Q
-            if ACTUAL_BLOCK_DMODEL != BLOCK_DMODEL:
-                o_mask = o_mask & (offs_d[None, :] < ACTUAL_BLOCK_DMODEL)
+            if V_DMODEL != BLOCK_DMODEL:
+                o_mask = o_mask & (offs_d[None, :] < V_DMODEL)
             gl.store(o_ptrs, acc_blocked, mask=o_mask)
 
     # m_i and log2(l_i) share the same base-2 frame.  Combine them before the
@@ -3569,7 +3601,8 @@ def gluon_attn_fwd(Q, K, V, SM_SCALE: gl.constexpr, L, Out,
                    PRE_LOAD_V: gl.constexpr,
                    MMA_TYPE: gl.constexpr, NUM_STAGES: gl.constexpr,
                    STATIC_STRIDE_KN: gl.constexpr = -1,
-                   STATIC_STRIDE_QM: gl.constexpr = -1):
+                   STATIC_STRIDE_QM: gl.constexpr = -1,
+                   ACTUAL_V_DMODEL: gl.constexpr = 0):
     """
     Gluon Flash Attention Forward Kernel (AMD CDNA4 / gfx950).
     Grid: (num_heads_q, num_m_blocks, batch)
@@ -3739,6 +3772,7 @@ def gluon_attn_fwd(Q, K, V, SM_SCALE: gl.constexpr, L, Out,
             IS_CAUSAL and MAX_SEQLENS_Q == 1024
             and Q.dtype.element_ty == gl.float16
         ),
+        ACTUAL_V_DMODEL=ACTUAL_V_DMODEL,
     )
 
 
@@ -3801,6 +3835,16 @@ def _next_power_of_2_at_least_16(n: int) -> int:
     return max(1 << (n - 1).bit_length(), 16)
 
 
+def native_v_head_dim(head_dim: int, head_dim_v: int) -> bool:
+    """Whether the kernel takes V (and writes the output) at a head dim narrower than Q/K's.
+
+    It does on its masked paths, which is where the Q/K head dim does not fill the kernel's
+    power-of-two block (192 in 256, say): K is then masked at its head dim and V at its own.
+    A Q/K head dim that fills the block takes unmasked tile copies, which need V as wide.
+    """
+    return 0 < head_dim_v < head_dim and _next_power_of_2_at_least_16(head_dim) != head_dim
+
+
 def run_gluon_attention(q, k, v, o, metadata: MetaData):
     """Run the non-persistent forward kernel and return natural-log FP32 LSE."""
     batch, nheads_q, nheads_k, head_size = get_shape_from_layout(q, k, metadata)
@@ -3819,6 +3863,7 @@ def run_gluon_attention(q, k, v, o, metadata: MetaData):
     use_short_causal_classes = (
         metadata.causal
         and head_size == 128
+        and v.shape[-1] == head_size
         and padded_d_model == 128
         and metadata.max_seqlens_q == metadata.max_seqlens_k
         and metadata.max_seqlens_q <= 512
@@ -3916,8 +3961,13 @@ def run_gluon_attention(q, k, v, o, metadata: MetaData):
             q_strides[2]
             if use_short_qrow_specialization else -1
         ),
+        ACTUAL_V_DMODEL=v.shape[-1],
     )
     return M
+
+
+# Call signatures whose first (autotuning) call has run; see flash_attn_gluon_raw.
+_TUNED_SIGNATURES = set()
 
 
 def flash_attn_gluon_raw(
@@ -3932,7 +3982,8 @@ def flash_attn_gluon_raw(
     """Return (out, lse) for raw BSHD or BHSD tensors.
 
     q, k, and v are contiguous in their declared raw shapes with unit inner
-    stride. out has the same raw shape and layout as q. lse is natural-log
+    stride. v may have a narrower head dimension than q and k. out has the
+    raw shape and layout of q with v's head dimension. lse is natural-log
     FP32 with shape [B, Hq, Sq].
     """
     if qkv_format not in ("bshd", "bhsd"):
@@ -3949,8 +4000,12 @@ def flash_attn_gluon_raw(
         raise ValueError("q, k, and v must have the same dtype")
     if q.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("q, k, and v must use float16 or bfloat16")
-    if k.shape != v.shape:
-        raise ValueError("k and v must have identical shapes")
+    if k.shape[:-1] != v.shape[:-1]:
+        raise ValueError("k and v must have identical shapes up to the head dimension")
+    if not 0 < v.shape[-1] <= k.shape[-1]:
+        raise ValueError(
+            f"v's head dimension ({v.shape[-1]}) must not exceed that of q and k ({k.shape[-1]})"
+        )
     if any(size <= 0 for tensor in (q, k, v) for size in tensor.shape):
         raise ValueError("q, k, and v dimensions must all be positive")
     if any(tensor.stride(-1) != 1 for tensor in (q, k, v)):
@@ -3993,9 +4048,32 @@ def flash_attn_gluon_raw(
     if causal:
         metadata.need_causal()
 
-    out = torch.empty_like(q)
-    lse = run_gluon_attention(q, k, v, out, metadata)
-    return out, lse
+    head_size_v = v.shape[-1]
+    if head_size_v != head_size_q and not native_v_head_dim(head_size_q, head_size_v):
+        # A Q/K head dim that fills the block: V rides zero-padded to it, and the padded
+        # output columns (all zero) are dropped again.
+        padded_out = torch.empty_like(q)
+        padded_v = torch.nn.functional.pad(v, (0, head_size_q - head_size_v))
+        lse = run_gluon_attention(q, k, padded_v, padded_out, metadata)
+        return padded_out[..., :head_size_v].contiguous(), lse
+
+    def forward(tensors):
+        q_, k_, v_ = tensors
+        out = torch.empty_like(q_) if head_size_v == head_size_q else q_.new_empty((*q_.shape[:-1], head_size_v))
+        return out, run_gluon_attention(q_, k_, v_, out, metadata)
+
+    # The first call of a signature runs the autotuner (many launches); later calls replay one
+    # recorded launch instead of re-specializing its arguments (about 45 us of host time).
+    from . import launch_plan
+
+    tensors = (q, k, v)
+    signature = launch_plan.signature(tensors, ("gluon_attn_fwd", float(softmax_scale), bool(causal), qkv_format))
+    if signature not in _TUNED_SIGNATURES:
+        if len(_TUNED_SIGNATURES) >= 256:
+            _TUNED_SIGNATURES.clear()
+        _TUNED_SIGNATURES.add(signature)
+        return forward(tensors)
+    return launch_plan.run(signature, tensors, forward, n_ret=2, exact_out=(0, 1))
 
 
 # fmt: on
