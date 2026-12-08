@@ -80,6 +80,7 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
         fill_empty: fx.Int32,
     ):
         v8bf_ty = Vec.make_type(8, fx.BFloat16)
+        v2bf_ty = Vec.make_type(2, fx.BFloat16)
 
         lds = fx.SharedAllocator().allocate(DQShared).peek()
         k0_ptr = lds.k_lds.ptr
@@ -115,8 +116,9 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
 
         # Phase 0: 2x8 burst coalesced wave-private load of Q, dO, NT O + register-only shuffle_xor delta
         delta_h = zero_f
-        for r2 in range(0, 2):
-            r_base = fx.Int32(r2) * 8
+        o_keep = [None] * 16
+        for r2 in range_constexpr(2):
+            r_base = r2 * 8
             qvs = [None] * 8
             dovs = [None] * 8
             ovs = [None] * 8
@@ -131,6 +133,7 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
                 ovs[ru] = fx.generic_load(
                     o_tok + fx.Int64(h_row * D_V + lane * 8), dtype=fx.BFloat16, count=8, nontemporal=True
                 )
+                o_keep[r_base + ru] = ovs[ru]
             for ru in range_constexpr(8):
                 h_row = wave * 16 + r_base + ru
                 swz_col = (lane * 8) ^ ((h_row & 15) * 8)
@@ -185,10 +188,12 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
         h_c = (lane % 8) * 8
         h_c_swz = h_c ^ (wave * 16)
 
-        dq_init = [zero_v4f for _ in range_constexpr(32)] + [k_chk0]
+        # State 32: this lane's part of sum_k P_k dp_k, for the epilogue.
+        dq_init = [zero_v4f for _ in range_constexpr(32)] + [zero_f, k_chk0]
         for kt, st in range(0, num_k64, 1, init=dq_init):
             dq_acc = [st[i] for i in range_constexpr(32)]
-            k_chk_val = fx.Int32(st[32])
+            pdp_acc = [fx.Float32(st[32])]
+            k_chk_val = fx.Int32(st[33])
             tile_start = fx.Int32(kt) * 64
             next_start = tile_start + 64
             vmask = fx.Int64(rocdl.ballot(T.i64, fx.Boolean(k_chk_val >= 0).ir_value()))
@@ -272,6 +277,7 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
                         )
                         ds1_bf = (p1_v * (dp1[e] * scale + neg_scale_delta)).to(fx.BFloat16)
                         ds_elems[4 + e] = ds1_bf
+                        pdp_acc[0] = pdp_acc[0] + p0_v * dp0[e] + p1_v * dp1[e]
                         fx.ptr_store(p1_v.to(fx.BFloat16), p_epi_ptr + ((kl0 + 4) * 64 + h_epi_swz))
                         fx.ptr_store(ds1_bf, ds_epi_ptr + ((kl0 + 4) * 64 + h_epi_swz))
 
@@ -315,7 +321,7 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
                         fx.generic_store(p_tok + out_off, vp8, nontemporal=True)
                         fx.generic_store(ds_tok + out_off, vd8, nontemporal=True)
 
-            final_st = yield dq_acc + [nk_chk]
+            final_st = yield dq_acc + [pdp_acc[0], nk_chk]
 
         # Epilogue: bank-conflict-free swizzled wave-private dQ staging -> 128B full-line NT stores
         wave_dq_epi = k0_ptr + wave * (16 * D_V)
@@ -326,9 +332,29 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
             for e in range_constexpr(4):
                 h_local = lane_grp * 4 + e
                 fx.ptr_store(v[e].to(fx.BFloat16), wave_dq_epi + (h_local * D_V + d_col_swz))
+        # delta = rowsum(o * dO) carries the bf16 rounding of o. sum_k P_k dp_k is the same sum in fp32. Their
+        # difference times sum_k P_k K_k, which is o, is the error that delta leaves in dQ. o stays in registers
+        # from phase 0: a second load of it costs 25 % of this kernel's time on a window-only layer.
+        pdp_h = fx.Float32(final_st[32])
+        pdp_h = pdp_h + fx.gpu.shuffle_xor(pdp_h, 16, 64)
+        pdp_h = pdp_h + fx.gpu.shuffle_xor(pdp_h, 32, 64)
+        corr_lds = k1_ptr + wave * 32
+        fx.ptr_store(
+            Vec.from_elements([zero_f - neg_scale_delta - scale * pdp_h], fx.Float32).bitcast(fx.BFloat16),
+            corr_lds + lane_row * 2,
+        )
         for r_step in range_constexpr(16):
             r_col_swz = (lane * 8) ^ (((r_step >> 2) & 3) * 16)
             v8 = fx.ptr_load(wave_dq_epi + (r_step * D_V + r_col_swz), result_type=v8bf_ty)
+            o8 = o_keep[r_step]
+            corr_r = fx.ptr_load(corr_lds + r_step * 2, result_type=v2bf_ty).bitcast(fx.Float32)[0]
+            v8 = Vec.from_elements(
+                [
+                    (v8[i].to(fx.Float32) + corr_r * o8[i].to(fx.Float32)).to(fx.BFloat16)
+                    for i in range_constexpr(8)
+                ],
+                fx.BFloat16,
+            )
             fx.generic_store(dq_tok + fx.Int64((wave * 16 + r_step) * D_QK + lane * 8), v8, nontemporal=True)
 
         if const_expr(D_ROPE > 0):
