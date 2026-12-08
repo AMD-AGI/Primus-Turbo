@@ -55,8 +55,6 @@ _POOL_SMALL_BLOCKS = 64
 # (module, attribute) of every module-level FlyDSL workspace cache that holds pure scratch.
 # Handoff flags and work-steal counters must stay zero at rest and are left alone.
 _WORKSPACE_CACHES = [
-    ("primus_turbo.flydsl.gemm.gemm_mxfp4_kernel", "_MXFP4_SCALE_WS"),
-    ("primus_turbo.flydsl.gemm.gemm_mxfp4_kernel", "_MXFP4_SPLIT_WS"),
     ("primus_turbo.flydsl.gemm.gemm_fp8_kernel", "_TN4_WS_CACHE"),
     ("primus_turbo.flydsl.grouped_gemm.grouped_gemm_mxfp8_kernel", "_GNT_WS_CACHE"),
     ("primus_turbo.flydsl.grouped_gemm.grouped_gemm_mxfp8_kernel", "_GWG_WS_CACHE"),

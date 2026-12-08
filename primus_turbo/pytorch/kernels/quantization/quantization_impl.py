@@ -1107,6 +1107,81 @@ def grouped_dequantize_mxfp8_impl(
     )
 
 
+def _mxfp4_dual_extents(R, C):
+    """(CP, RP, DP) of the FlyDSL MXFP4 dual quantize of an [R, C] input: CP / RP the 128-padded C / R the scales and
+    the column output cover, DP the row output's pitch (C padded to the 256-column tile)."""
+    return (C + 127) // 128 * 128, (R + 127) // 128 * 128, (C + 255) // 256 * 256
+
+
+@torch.library.custom_op("primus_turbo::quantize_mxfp4_dual_flydsl", mutates_args=(), device_types="cuda")
+def quantize_mxfp4_dual_flydsl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_use_rht: bool,
+    col_use_rht: bool,
+    row_use_2d_block: bool,
+    col_use_2d_block: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The FlyDSL dual-cast MXFP4 quantize of a 2D [R, C] bf16 input, as a registered op, so torch.compile traces
+    through the FlyDSL launch. ``quantize_mxfp4_impl`` calls it under compile only; eager calls launch the kernel
+    directly.
+
+    Returns (row fp4 [R, DP / 2], row E8M0 scale [R, CP / 32], col fp4 [C, RP / 2], col E8M0 scale [C, RP / 32]) with
+    the extents of ``_mxfp4_dual_extents``. The row output is the whole row-pitched buffer: the caller takes its first
+    CP / 2 columns, the view the eager path returns. The recipe fields the FlyDSL dual reads come as plain arguments
+    (Inductor does not lower an opaque ``ScalingRecipe`` argument of a custom op); stochastic rounding is not taken
+    (its seed is host state drawn per call) and shuffled recipes keep the HIP path.
+    """
+    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
+
+    if is_gfx1250() or x.dtype != torch.bfloat16 or x.dim() != 2:
+        raise ValueError(
+            "quantize_mxfp4_dual_flydsl: the FlyDSL dual quantize takes a 2D bf16 input on CDNA4 (not gfx1250), "
+            f"got a {x.dim()}D {x.dtype} tensor"
+        )
+    R, C = x.shape
+    CP, RP, DP = _mxfp4_dual_extents(R, C)
+    row, row_scale, col, col_scale = flydsl_dual_quant(
+        x.contiguous(),
+        out_dtype,
+        row_use_rht,
+        col_use_rht,
+        row_2d=row_use_2d_block,
+        col_2d=col_use_2d_block,
+        scale_rounding_mode=scale_rounding_mode,
+    )
+    # The fake describes these extents; a kernel variant with another layout must fail here, not trace wrong.
+    if (
+        row.shape != (R, CP // 2)
+        or row.stride() != (DP // 2, 1)
+        or row.storage_offset() != 0
+        or row_scale.shape != (R, CP // 32)
+        or col.shape != (C, RP // 2)
+        or col_scale.shape != (C, RP // 32)
+    ):
+        raise RuntimeError(
+            "quantize_mxfp4_dual_flydsl: the FlyDSL dual returned an unexpected layout "
+            f"{[tuple(t.shape) for t in (row, row_scale, col, col_scale)]}, row stride {row.stride()}"
+        )
+    return row.as_strided((R, DP // 2), (DP // 2, 1)), row_scale, col, col_scale
+
+
+@quantize_mxfp4_dual_flydsl.register_fake
+def _quantize_mxfp4_dual_flydsl_fake(
+    x, out_dtype, row_use_rht, col_use_rht, row_use_2d_block, col_use_2d_block, scale_rounding_mode
+):
+    R, C = x.shape
+    CP, RP, DP = _mxfp4_dual_extents(R, C)
+    e8m0 = torch.float8_e8m0fnu
+    return (
+        x.new_empty((R, DP // 2), dtype=out_dtype),
+        x.new_empty((R, CP // 32), dtype=e8m0),
+        x.new_empty((C, RP // 2), dtype=out_dtype),
+        x.new_empty((C, RP // 32), dtype=e8m0),
+    )
+
+
 def quantize_mxfp4_impl(
     x: torch.Tensor,
     out_dtype: torch.dtype,
@@ -1172,6 +1247,20 @@ def quantize_mxfp4_impl(
             if x.ndim == 2 and dual_eligible(
                 x.shape[0], x.shape[1], scaling_recipe, scaling_recipe_for_trans
             ):
+                if torch.compiler.is_compiling() and not (scaling_recipe.use_sr or scaling_recipe_for_trans.use_sr):
+                    # the registered op, so torch.compile traces through the FlyDSL launch; it returns the row
+                    # output's whole pitched buffer, sliced here to the view the eager call returns
+                    row_full, row_scale, col, col_scale = quantize_mxfp4_dual_flydsl(
+                        x,
+                        out_dtype,
+                        scaling_recipe.use_rht,
+                        scaling_recipe_for_trans.use_rht,
+                        scaling_recipe.use_2d_block,
+                        scaling_recipe_for_trans.use_2d_block,
+                        scale_rounding_mode,
+                    )
+                    CP = _mxfp4_dual_extents(x.shape[0], x.shape[1])[0]
+                    return row_full[:, : CP // 2], row_scale, col, col_scale
                 return flydsl_dual_quant(
                     x,
                     out_dtype,

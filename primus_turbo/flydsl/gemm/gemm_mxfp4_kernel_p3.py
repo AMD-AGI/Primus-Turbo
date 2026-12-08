@@ -2658,7 +2658,6 @@ _MXFP4_PRESHUF_BLK = 256
 _MXFP4_PRESHUF_NG = 4  # g bytes packed by one thread
 _MXFP4_PRESHUF_ND = 4  # (r_region, K sub-block) cells packed by one thread
 _MXFP4_PRESHUF_FO = _MXFP4_PRESHUF_NG * _MXFP4_PRESHUF_ND  # output dwords per thread
-_MXFP4_SCALE_WS: dict = {}  # (M, N, K, device) -> (a_sp, b_sp) packed int32 workspace
 
 
 def _mxfp4_pack_cell(dws, n_sub, nd, ng):
@@ -2819,20 +2818,18 @@ def mxfp4_pack_scales_ref(scale, b_operand):
     return out.view(dim, kb).view(scale.dtype)
 
 
+# Allocated per call from the caching allocator, not cached at module level: the contents are rewritten every call, a
+# cache keyed without the stream would share one buffer across streams, and a module-level cache keeps tensors that
+# CUDA graph trees (torch.compile mode="reduce-overhead") allocate in a graph's private pool alive outside the graph.
 def _get_mxfp4_scale_ws(M, N, K, device):
-    """Caller-owned packed-scale workspace (a_sp/b_sp), cached per (M, N, K, device). Sized
-    to the ScaleS2RPacked extent (dim * K/128 int32); the preshuffle writes it and the GEMM
-    reads it in stream order, so same-shape reuse on one stream is safe."""
+    """Packed-scale workspace (a_sp/b_sp), sized to the ScaleS2RPacked extent (dim * K/128
+    int32); the preshuffle writes it and the GEMM reads it in stream order."""
     K128 = K // 128
     qm = (M + 255) // 256 * 256
     qn = (N + 255) // 256 * 256
-    key = (M, N, K, device)
-    e = _MXFP4_SCALE_WS.get(key)
-    if e is None:
-        a_sp = torch.empty(qm * K128, dtype=torch.int32, device=device)
-        b_sp = torch.empty(qn * K128, dtype=torch.int32, device=device)
-        _MXFP4_SCALE_WS[key] = e = (a_sp, b_sp)
-    return e
+    a_sp = torch.empty(qm * K128, dtype=torch.int32, device=device)
+    b_sp = torch.empty(qn * K128, dtype=torch.int32, device=device)
+    return a_sp, b_sp
 
 
 def gemm_mxfp4_flydsl_kernel(
