@@ -16,6 +16,8 @@ One kernel per file, so an edit here changes only this kernel's FlyDSL cache key
 
 from __future__ import annotations
 
+import math
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -218,6 +220,21 @@ def _launch_grouped_bf16_variable_k(
     # whole during the last k-tile. 2 = the operand dtype, the accumulators rounded to it before the add, which
     # reproduces a separate dW and `out.add_(dW)` bit for bit (the entry's `_round_first` test hook).
     accum_c16: Constexpr[int] = 0,
+    # > 0: the XCD band (in tiles, like xcd_band) the walk takes when an expert holds more than 1.25x the mean rows,
+    # xcd_band otherwise. Under skewed routing a cluster's time is the rows of the experts its walk visits, and a
+    # band of B / mc cluster tiles keeps a cluster on B / (2 mc) consecutive tiles per span, so a wide band hands the
+    # heavy experts to a few clusters; at near-balanced routing the wide band's L2 locality wins. The test reads the
+    # expert table, the same for every workgroup. Bit-identical to 0: both bands permute the same tiles.
+    xcd_band_skew: Constexpr[int] = 0,
+    # 1 (needs persist): when an expert holds more than 1.25x the mean rows (the `xcd_band_skew` test), the walk's
+    # expert slots are dealt longest first. The band taken then must keep every walk on one position per round
+    # (its span divides the round), so the tiles slot s holds past whole rounds land on the same walks for every s
+    # of one class s % P, P = round / gcd(round, tiles per expert): a walk's time is a constant plus or minus the
+    # k-tiles of one class. The experts, by rows descending, each join the class with the fewest k-tiles so far
+    # (then the fewest members, then the lowest class) that is not full, and member n of class q takes slot
+    # q + n * P. The order is read from the expert table, the same for every workgroup. Bit-identical to 0: the
+    # slots are a permutation of whole experts.
+    skew_lpt: Constexpr[int] = 0,
 ):
     WMMA_M = WMMA_N = 16
     WMMA_K = 32
@@ -263,9 +280,33 @@ def _launch_grouped_bf16_variable_k(
             raise ValueError(f"group_m={group_m} / xcd_band={xcd_band} must be multiples of the cluster")
     if mc_sync < 0:
         raise ValueError(f"mc_sync must be >= 0, got {mc_sync}")
+
+    def _pow2(v):
+        return v > 0 and v & (v - 1) == 0
+
+    if xcd_band_skew < 0 or (xcd_band_skew and (num_xcd <= 1 or xcd_band_skew % MC)):
+        raise ValueError(
+            f"xcd_band_skew={xcd_band_skew} needs num_xcd > 1 and a multiple of the cluster ({MC} workgroups)"
+        )
     C_TOTAL = TOTAL_TILES // MC
     C_PER_EXPERT = TILES_PER_EXPERT // MC
     C_STEP = PERSIST // MC
+    LPT_P = 1
+    if skew_lpt:
+        lpt_step, lpt_per = (C_STEP, C_PER_EXPERT) if MC > 1 else (PERSIST, TILES_PER_EXPERT)
+        lpt_span = (xcd_band_skew or xcd_band) // MC * num_xcd
+        if not (num_xcd > 1 and 0 < lpt_span <= lpt_step * TILES_PER_WG):
+            lpt_span = 1
+        lpt_p = lpt_step // math.gcd(lpt_step, lpt_per)
+        if skew_lpt != 1 or not persist or lpt_step % lpt_span or G % lpt_p:
+            raise ValueError(
+                f"skew_lpt={skew_lpt} must be 0 or 1 and needs persist and a skew band whose span ({lpt_span}) "
+                f"divides the walk round ({lpt_step})"
+            )
+        # The class key packs (k-tiles << 10) | (members << 5) | class and the order holds an expert per byte: past 32
+        # classes, 32 members per class or 256 experts the walk keeps its plain order.
+        if lpt_p <= 32 and G // lpt_p <= 32 and G <= 256:
+            LPT_P = lpt_p
     # Peer patterns at lx = ly = 0: A is shared down a column of the cluster (stride mc_m), B
     # along a row.
     MC_A_PAT = (
@@ -534,9 +575,138 @@ def _launch_grouped_bf16_variable_k(
                 pb_ = mc_b_pat if const_expr(mc_b_pat is not None) else fx.Int32(0)
                 dl_pat = pa_ + dl_b * (pb_ - pa_)
 
+        band_skewed = sel_c = sel_t = lpt_words = None
+        if const_expr(xcd_band_skew or skew_lpt):
+            # Max and sum of the experts' row counts: lane i reads experts i, i + 32, ...; readlane gathers them.
+            et_s = _i32_table(arg_etab)
+            zero_s = lane * fx.Int32(0)
+            l_max = zero_s
+            l_sum = zero_s
+            rows_s = []
+            for j_s in range_constexpr((G + WAVE - 1) // WAVE):
+                e_s = lane + fx.Int32(j_s * WAVE)
+                in_s = e_s < fx.Int32(G)
+                v_s = et_s[in_s.select(e_s, fx.Int32(G - 1)) * fx.Int32(2) + fx.Int32(1)]
+                v_s = in_s.select(v_s, zero_s)
+                rows_s.append(v_s)
+                l_max = (v_s > l_max).select(v_s, l_max)
+                l_sum = l_sum + v_s
+            s_max = fx.Int32(rocdl.readlane(T.i32, l_max, fx.Int32(0)))
+            s_sum = fx.Int32(rocdl.readlane(T.i32, l_sum, fx.Int32(0)))
+            for i_s in range_constexpr(1, WAVE):
+                v_m = fx.Int32(rocdl.readlane(T.i32, l_max, fx.Int32(i_s)))
+                s_max = (v_m > s_max).select(v_m, s_max)
+                s_sum = s_sum + fx.Int32(rocdl.readlane(T.i32, l_sum, fx.Int32(i_s)))
+            band_skewed = fx.Int64(s_max) * fx.Int64(4 * G) > fx.Int64(s_sum) * fx.Int64(5)
+
+            def _band_consts(total, mc):
+                # Power-of-two bands: the remap's span, last whole span and band shift, picked once per launch.
+                bw, bn = xcd_band // mc, xcd_band_skew // mc
+                if const_expr(not (_pow2(bw) and _pow2(bn) and _pow2(num_xcd))):
+                    return None
+                sw, sn = bw * num_xcd, bn * num_xcd
+                return (
+                    band_skewed.select(fx.Int32(total // sn * sn), fx.Int32(total // sw * sw)),
+                    band_skewed.select(fx.Int32(sn - 1), fx.Int32(sw - 1)),
+                    band_skewed.select(fx.Int32(bn.bit_length() - 1), fx.Int32(bw.bit_length() - 1)),
+                )
+
+            sel_c = _band_consts(C_TOTAL, MC) if const_expr(MC > 1) else None
+            sel_t = _band_consts(TOTAL_TILES, 1)
+
+        if const_expr(skew_lpt and LPT_P > 1):
+            # lpt_rank[c]: rank of expert lane + 32 c by rows, descending, ties by index (lanes past G rank G).
+            lpt_rank = [zero_s for _ in rows_s]
+            for lpt_j in range_constexpr(G):
+                lpt_vj = fx.Int32(rocdl.readlane(T.i32, rows_s[lpt_j // WAVE], fx.Int32(lpt_j % WAVE)))
+                for lpt_c in range_constexpr(len(rows_s)):
+                    lpt_vc = rows_s[lpt_c]
+                    lpt_me = lane + fx.Int32(lpt_c * WAVE)
+                    lpt_ahead = (lpt_vj > lpt_vc) | ((lpt_vj == lpt_vc) & (lpt_me > fx.Int32(lpt_j)))
+                    lpt_rank[lpt_c] = lpt_rank[lpt_c] + lpt_ahead.select(fx.Int32(1), zero_s)
+            # k-tiles per expert, capped so that a class sum stays below 2^20.
+            LPT_RMAX = ((1 << 15) - 1) * tile_k
+            lpt_rows = [(rv > fx.Int32(LPT_RMAX)).select(fx.Int32(LPT_RMAX), rv) for rv in rows_s]
+            lpt_kt = [(rv + fx.Int32(tile_k - 1)) // fx.Int32(tile_k) for rv in lpt_rows]
+            lpt_perm = [lane + fx.Int32(ci * WAVE) for ci in range_constexpr(len(rows_s))]
+            lpt_keys = [fx.Int32(qi) for qi in range_constexpr(LPT_P)]
+            # The expert of slot 4 w + j sits in byte j of word w, so the walk looks it up with scalar ops only.
+            lpt_words = [
+                fx.Int32(sum((4 * wi + j) << (8 * j) for j in range(4) if 4 * wi + j < G))
+                for wi in range_constexpr(-(-G // 4))
+            ]
+            if band_skewed:
+                for lpt_r in range(G):
+                    lp_hit = [fx.Int32(rocdl.ballot(T.i32, rk_l == lpt_r)) for rk_l in lpt_rank]
+                    lp_g = fx.Int32(fx.cttz(lp_hit[0]))
+                    if const_expr(len(rows_s) == 1):
+                        lp_k = fx.Int32(rocdl.readlane(T.i32, lpt_kt[0], lp_g))
+                    else:
+                        # A chunk without the rank has an empty ballot, whose cttz (32) is no lane.
+                        lp_k = fx.Int32(rocdl.readlane(T.i32, lpt_kt[0], lp_g & fx.Int32(WAVE - 1)))
+                    for lp_c in range_constexpr(1, len(rows_s)):
+                        lp_l = fx.Int32(fx.cttz(lp_hit[lp_c]))
+                        lp_in = lp_hit[lp_c] != fx.Int32(0)
+                        lp_kc = fx.Int32(rocdl.readlane(T.i32, lpt_kt[lp_c], lp_l & fx.Int32(WAVE - 1)))
+                        lp_k = lp_in.select(lp_kc, lp_k)
+                        lp_g = lp_in.select(lp_l + fx.Int32(lp_c * WAVE), lp_g)
+                    lp_m = lpt_keys[0]
+                    for lp_q in range_constexpr(1, LPT_P):
+                        lp_m = (lpt_keys[lp_q] < lp_m).select(lpt_keys[lp_q], lp_m)
+                    lp_n = (lp_m >> fx.Int32(5)) & fx.Int32(31)
+                    lp_slot = (lp_m & fx.Int32(31)) + lp_n * fx.Int32(LPT_P)
+                    lp_new = (lp_n == fx.Int32(G // LPT_P - 1)).select(
+                        fx.Int32(0x7FFFFFFF), lp_m + (lp_k << fx.Int32(10)) + fx.Int32(32)
+                    )
+                    lpt_keys = [(kq_l == lp_m).select(lp_new, kq_l) for kq_l in lpt_keys]
+                    lpt_perm = [
+                        (lane + fx.Int32(cp_l * WAVE) == lp_slot).select(lp_g, pp_l)
+                        for cp_l, pp_l in enumerate(lpt_perm)
+                    ]
+                lpt_words = []
+                for lpt_w in range_constexpr(-(-G // 4)):
+                    lp_word = fx.Int32(0)
+                    for lpt_b in range_constexpr(min(4, G - 4 * lpt_w)):
+                        lpt_s = 4 * lpt_w + lpt_b
+                        lp_src = lpt_perm[lpt_s // WAVE]
+                        lp_e = fx.Int32(rocdl.readlane(T.i32, lp_src, fx.Int32(lpt_s % WAVE)))
+                        lp_word = lp_word | (lp_e << fx.Int32(8 * lpt_b))
+                    lpt_words.append(lp_word)
+
+        def _expert(slot):
+            if const_expr(lpt_words is None):
+                return slot
+            s_e = fx.Int32(slot)
+            w_e = s_e >> fx.Int32(2)
+            word_e = lpt_words[0]
+            for i_e in range_constexpr(1, len(lpt_words)):
+                word_e = (w_e == fx.Int32(i_e)).select(lpt_words[i_e], word_e)
+            g_e = (word_e >> ((s_e & fx.Int32(3)) << fx.Int32(3))) & fx.Int32(255)
+            # Opaque to known-bits: with the index known below 256 the table read takes a VGPR scaled offset,
+            # whose VGPR the next matrix op then has to wait for behind the C stores in flight.
+            i32 = ir.IntegerType.get_signless(32)
+            return fx.Int32(
+                _llvm.inline_asm(i32, [_raw(g_e)], "s_mov_b32 $0, $1", "=s,s", has_side_effects=False)
+            )
+
+        def _remap(raw, total, mc):
+            sel = (sel_c if const_expr(mc > 1) else sel_t) if const_expr(xcd_band_skew) else None
+            if const_expr(sel is not None):
+                # `_xcd_band_remap` with the picked constants: s * span + (r % num_xcd) * band + r // num_xcd.
+                nf, mask, lb = sel
+                r = raw & mask
+                moved = (
+                    raw - r + ((r & fx.Int32(num_xcd - 1)) << lb) + (r >> fx.Int32(num_xcd.bit_length() - 1))
+                )
+                return (raw < nf).select(moved, raw)
+            t = _xcd_band_remap(raw, total, num_xcd, xcd_band // mc)
+            if const_expr(xcd_band_skew):
+                t = band_skewed.select(_xcd_band_remap(raw, total, num_xcd, xcd_band_skew // mc), t)
+            return t
+
         def _cluster_tile(c_raw):
-            ct = _xcd_band_remap(c_raw, C_TOTAL, num_xcd, xcd_band // MC)
-            g = rocdl.readfirstlane(T.i32, ct // fx.Int32(C_PER_EXPERT))
+            ct = _remap(c_raw, C_TOTAL, MC)
+            g = _expert(rocdl.readfirstlane(T.i32, ct // fx.Int32(C_PER_EXPERT)))
             lc = ct % fx.Int32(C_PER_EXPERT)
             mp, kp = _group_m_tile_decode(lc, N_BLOCKS_N // mc_m, N_BLOCKS_K // mc_n, group_m // mc_m)
             bn = (mp * fx.Int32(mc_m) + mc_lx) if const_expr(mc_m > 1) else mp
@@ -546,8 +716,8 @@ def _launch_grouped_bf16_variable_k(
         def _tile_dec(tile_raw):
             if const_expr(MC > 1):
                 return _cluster_tile(tile_raw)
-            tile = _xcd_band_remap(tile_raw, TOTAL_TILES, num_xcd, xcd_band)
-            g = rocdl.readfirstlane(T.i32, tile // fx.Int32(TILES_PER_EXPERT))
+            tile = _remap(tile_raw, TOTAL_TILES, 1)
+            g = _expert(rocdl.readfirstlane(T.i32, tile // fx.Int32(TILES_PER_EXPERT)))
             bn, bk = _group_m_tile_decode(tile % fx.Int32(TILES_PER_EXPERT), N_BLOCKS_N, N_BLOCKS_K, group_m)
             return g, bn, bk
 
@@ -563,8 +733,8 @@ def _launch_grouped_bf16_variable_k(
                 # `tile_raw` counts whole clusters.
                 g_idx, blk_n_idx, blk_k_idx = _cluster_tile(tile_raw)
             else:
-                tile = _xcd_band_remap(tile_raw, TOTAL_TILES, num_xcd, xcd_band)
-                g_idx = rocdl.readfirstlane(T.i32, tile // fx.Int32(TILES_PER_EXPERT))
+                tile = _remap(tile_raw, TOTAL_TILES, 1)
+                g_idx = _expert(rocdl.readfirstlane(T.i32, tile // fx.Int32(TILES_PER_EXPERT)))
                 local = tile % fx.Int32(TILES_PER_EXPERT)
                 blk_n_idx, blk_k_idx = _group_m_tile_decode(local, N_BLOCKS_N, N_BLOCKS_K, group_m)
 
@@ -607,8 +777,8 @@ def _launch_grouped_bf16_variable_k(
                 else:
                     nxt_raw = tile_raw + fx.Int32(PERSIST)
                     nxt_raw = (nxt_raw > fx.Int32(TOTAL_TILES - 1)).select(fx.Int32(TOTAL_TILES - 1), nxt_raw)
-                    nxt = _xcd_band_remap(nxt_raw, TOTAL_TILES, num_xcd, xcd_band)
-                    g2 = rocdl.readfirstlane(T.i32, nxt // fx.Int32(TILES_PER_EXPERT))
+                    nxt = _remap(nxt_raw, TOTAL_TILES, 1)
+                    g2 = _expert(rocdl.readfirstlane(T.i32, nxt // fx.Int32(TILES_PER_EXPERT)))
                     l2 = nxt % fx.Int32(TILES_PER_EXPERT)
                     bn2_idx, bk2_idx = _group_m_tile_decode(l2, N_BLOCKS_N, N_BLOCKS_K, group_m)
                 e2 = g2 * fx.Int32(2)
