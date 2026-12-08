@@ -807,8 +807,12 @@ def gemm_rs(
     # reduce paces the launch (2 ranks, 16K / 32K: DeepSeek-V3 dgrad -2..-8 %, Kimi-K2 dgrad + wgrad
     # -4..-6 %, DeepSeek-V3 dgrad + wgrad -1 %; Kimi-K2 dgrad +3 % with 8, so it keeps 16)
     red_cu = 8 if num_ranks == 2 and paced_bm == 256 else 16
-    num_red_cu = red_cu if num_red_cu is None else num_red_cu
     num_tail_red = red_cu if num_tail_red is None else num_tail_red
+    if num_ranks >= 8 and paced_bm == 128:
+        # seven peers and a launch the reduce paces: 24 blocks ahead of the GEMM units (8 ranks,
+        # Kimi-K2 dgrad: -9 % at 32K, -2 % at 16K; 4 ranks: +1 %; GEMM-paced launches: +1..+3 %)
+        red_cu = 24
+    num_red_cu = red_cu if num_red_cu is None else num_red_cu
     if RB is None:
         RB = _default_rb(num_ranks, BM)
     if num_lead is None:
