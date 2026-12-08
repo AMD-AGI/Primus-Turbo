@@ -311,6 +311,14 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
                         out_off = fx.Int64(k_g * H + h_c)
                         fx.generic_store(p_tok + out_off, vp8, nontemporal=True)
                         fx.generic_store(ds_tok + out_off, vd8, nontemporal=True)
+            else:
+                # The closed-form dKV kernels read every slot of P / dS without reading topk_indices.
+                for ph in range_constexpr(2):
+                    k_g = tile_start + (ph * 32 + wave * 8 + (lane // 8))
+                    if k_g < K_len:
+                        out_off = fx.Int64(k_g * H + h_c)
+                        fx.generic_store(p_tok + out_off, zero_v8bf, nontemporal=True)
+                        fx.generic_store(ds_tok + out_off, zero_v8bf, nontemporal=True)
 
             final_st = yield dq_acc + [nk_chk]
 
@@ -1286,6 +1294,17 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
                                     v8,
                                     nontemporal=True,
                                 )
+            else:
+                # The closed-form gathers read every slot of interm without reading topk_indices.
+                for dh in range_constexpr(2):
+                    for k16 in range_constexpr(8):
+                        k_slot = tile_start + k16 * 8 + epi_r_in_8
+                        if k_slot < K_len:
+                            fx.generic_store(
+                                interm_tok + fx.Int64(k_slot * D_V + wave * 128 + dh * 64 + epi_c_in_64),
+                                zero_v8bf,
+                                nontemporal=True,
+                            )
 
             final_st = yield dq_acc + [nk_chk]
 

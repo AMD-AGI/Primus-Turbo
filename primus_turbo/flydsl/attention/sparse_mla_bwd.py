@@ -2487,7 +2487,7 @@ def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
                     scale=scale,
                 )
             # This path takes slot 128 + b of every token for pool row b without reading
-            # topk_indices, as the closed-form gathers below do: keep it to their top-k range.
+            # topk_indices, as the closed-form gathers below do: keep it to the shapes they take.
             if (
                 _npool > 0
                 and int(total_tokens) >= 6144
@@ -2495,6 +2495,7 @@ def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
                 and (int(total_tokens) // _npool) >= 64
                 and int(topk) >= 128 + _npool
                 and int(topk) <= 256
+                and (int(total_tokens) - int(total_tokens) // _npool + 1) * int(topk) * D * 2 < 2**32
             ):
                 return sparse_mla_bwd_v2.sparse_mla_bwd_v2_cr128(
                     q,
