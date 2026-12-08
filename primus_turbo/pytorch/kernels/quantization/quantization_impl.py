@@ -570,18 +570,20 @@ def quant_fp8_blockwise_segment_m_row_col_impl_meta(
 def quantize_mxfp8_dual_impl(
     x: torch.Tensor,
     out_dtype: torch.dtype,
-    scaling_recipe: ScalingRecipe,
-    scaling_recipe_for_trans: ScalingRecipe,
+    row_use_2d_block: bool,
+    col_use_2d_block: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """FlyDSL dual-cast MXFP8 quantize of a 2D [M, K] or 3D [B, M, K] bf16 / fp16 input, as a registered op.
 
     Returns (row fp8 [.., M, Kp], row E8M0 scale [.., M, Kp // 32], col fp8 [.., K, Mp], col E8M0 scale
     [.., K, Mp // 32]) with Kp = ceil(K / 128) * 128 and Mp = ceil(M / 128) * 128, the layout of the HIP
     ``quantize_mxfp8_dual``. Only the recipes ``quantize_mxfp8_impl`` sends to FlyDSL reach it (no shuffled
-    scales or outputs); ``use_2d_block`` is honored on both sides.
+    scales or outputs), so ``use_2d_block`` of the row and column recipes is the only recipe field it takes.
+    It takes them as bools rather than the opaque ``ScalingRecipe``: Inductor rejects an opaque value argument of a
+    custom op (the constant is rebuilt by a call to its class, which Inductor's lowering does not accept).
     """
     x = x.contiguous()
-    row_2d, col_2d = scaling_recipe.use_2d_block, scaling_recipe_for_trans.use_2d_block
+    row_2d, col_2d = row_use_2d_block, col_use_2d_block
     if x.ndim == 3:
         out = quant_mxfp8_raw_batched(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
     else:
@@ -591,7 +593,7 @@ def quantize_mxfp8_dual_impl(
 
 
 @quantize_mxfp8_dual_impl.register_fake
-def _quantize_mxfp8_dual_impl_fake(x, out_dtype, scaling_recipe, scaling_recipe_for_trans):
+def _quantize_mxfp8_dual_impl_fake(x, out_dtype, row_use_2d_block, col_use_2d_block):
     *lead, m, k = x.shape
     mp, kp = (m + 127) // 128 * 128, (k + 127) // 128 * 128
     e8m0 = torch.float8_e8m0fnu
@@ -659,7 +661,9 @@ def quantize_mxfp8_impl(
         )
         if fly_ok:
             # A registered op (with a fake), so torch.compile traces through the FlyDSL launch.
-            return quantize_mxfp8_dual_impl(x, out_dtype, scaling_recipe, scaling_recipe_for_trans)
+            return quantize_mxfp8_dual_impl(
+                x, out_dtype, scaling_recipe.use_2d_block, scaling_recipe_for_trans.use_2d_block
+            )
         return torch.ops.primus_turbo_cpp_extension.quantize_mxfp8_dual(
             x,
             out_dtype,

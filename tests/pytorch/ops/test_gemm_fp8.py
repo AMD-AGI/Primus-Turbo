@@ -836,7 +836,10 @@ def test_gemm_fp8_mx_blockwise_compile(m, n, k, format):
     b0 = torch.randn(n, k, dtype=dtype, device="cuda")
     grad_c = torch.randn(m, n, dtype=dtype, device="cuda")
     config = Float8QuantConfig(
-        format=format, granularity=ScalingGranularity.MX_BLOCKWISE, block_size=MXFP8_BLOCK_SIZE
+        format=format,
+        granularity=ScalingGranularity.MX_BLOCKWISE,
+        block_size=MXFP8_BLOCK_SIZE,
+        scale_dtype=ScaleDtype.E8M0,
     )
 
     explained = torch._dynamo.explain(gemm_fp8)(a0, b0, False, True, dtype, config)
