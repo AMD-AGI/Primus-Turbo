@@ -1545,3 +1545,118 @@ def test_quantize_mxfp8_dual_flydsl_refuses_inputs_it_cannot_take():
         torch.ops.primus_turbo.quantize_mxfp8_dual_flydsl(
             torch.zeros(128, 128, device="cuda", dtype=torch.float32), float8_e4m3, False, False
         )
+
+
+# ---- primus_turbo::quantize_mxfp4_dual_flydsl: the FlyDSL dual-cast MXFP4 quantize as a registered op ---------------
+# The row output comes back as its whole row-pitched buffer (the pitch is C padded to 256 columns), the rest contiguous;
+# the fake must describe the real outputs exactly, and quantize_mxfp4_impl must give the kernel's bytes, with the eager
+# call's strides, eagerly and compiled.
+
+_MXFP4_DUAL_SHAPES = [(256, 512), (384, 384), (128, 1024), (192, 320)]
+_MXFP4_RECIPE_FLAGS = [
+    # (row_rht, col_rht, row_2d, col_2d): the activation / gradient recipes (RHT on the column side), the weight's
+    (False, True, False, False),
+    (False, False, True, True),
+]
+
+
+def _mxfp4_dual_gpu():
+    from primus_turbo.pytorch.core.low_precision import check_mxfp4_support
+    from primus_turbo.pytorch.core.utils import is_gfx1250
+
+    if not torch.cuda.is_available():
+        return False, "needs a GPU"
+    ok, why = check_mxfp4_support()
+    if not ok:
+        return False, why
+    if is_gfx1250():
+        return False, "the FlyDSL dual quantize is CDNA4-only"
+    return True, ""
+
+
+_MXFP4_DUAL_GPU, _MXFP4_DUAL_WHY = _mxfp4_dual_gpu()
+mxfp4_dual_gpu = pytest.mark.skipif(not _MXFP4_DUAL_GPU, reason=_MXFP4_DUAL_WHY)
+
+
+@pytest.mark.parametrize("shape", _MXFP4_DUAL_SHAPES, ids=lambda s: "x".join(map(str, s)))
+def test_quantize_mxfp4_dual_flydsl_fake_shapes(shape):
+    """No GPU needed (meta tensors): the fake's shapes follow the documented layout."""
+    r, c = shape
+    cp, rp, dp = -(-c // 128) * 128, -(-r // 128) * 128, -(-c // 256) * 256
+    x = torch.empty(shape, dtype=torch.bfloat16, device="meta")
+    out = torch.ops.primus_turbo.quantize_mxfp4_dual_flydsl(x, torch.float4_e2m1fn_x2, False, True, False, False, 0)
+    assert [tuple(t.shape) for t in out] == [(r, dp // 2), (r, cp // 32), (c, rp // 2), (c, rp // 32)]
+    assert out[0].dtype == out[2].dtype == torch.float4_e2m1fn_x2
+    assert out[1].dtype == out[3].dtype == torch.float8_e8m0fnu
+
+
+@mxfp4_dual_gpu
+@pytest.mark.parametrize("shape", _MXFP4_DUAL_SHAPES, ids=lambda s: "x".join(map(str, s)))
+@pytest.mark.parametrize("flags", _MXFP4_RECIPE_FLAGS, ids=["act", "weight"])
+def test_quantize_mxfp4_dual_flydsl_fake_matches_the_real_outputs(shape, flags):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    torch.manual_seed(0)
+    x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    real = torch.ops.primus_turbo.quantize_mxfp4_dual_flydsl(x, torch.float4_e2m1fn_x2, *flags, 1)
+    with FakeTensorMode() as mode:
+        fake = torch.ops.primus_turbo.quantize_mxfp4_dual_flydsl(
+            mode.from_tensor(x), torch.float4_e2m1fn_x2, *flags, 1
+        )
+    for r, f in zip(real, fake):
+        assert (r.shape, r.dtype, r.stride()) == (f.shape, f.dtype, f.stride())
+
+
+@mxfp4_dual_gpu
+@pytest.mark.parametrize("shape", [(384, 640), (256, 384)], ids=lambda s: "x".join(map(str, s)))
+@pytest.mark.parametrize("flags", _MXFP4_RECIPE_FLAGS, ids=["act", "weight"])
+@pytest.mark.parametrize("scale_rounding_mode", [0, 1, 2])
+def test_quantize_mxfp4_impl_dual_gives_the_flydsl_bytes_eager_and_compiled(shape, flags, scale_rounding_mode):
+    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
+    from primus_turbo.pytorch.core.low_precision import MXFP4_BLOCK_SIZE
+    from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp4_impl
+
+    torch._dynamo.reset()
+    torch.manual_seed(1)
+    x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    row_rht, col_rht, row_2d, col_2d = flags
+    row = ScalingRecipe(use_2d_block=row_2d, use_rht=row_rht)
+    col = ScalingRecipe(use_2d_block=col_2d, use_rht=col_rht)
+
+    def f(t):
+        return quantize_mxfp4_impl(
+            t,
+            torch.float4_e2m1fn_x2,
+            None,
+            MXFP4_BLOCK_SIZE,
+            with_trans=True,
+            scaling_recipe=row,
+            scaling_recipe_for_trans=col,
+            scale_rounding_mode=scale_rounding_mode,
+        )
+
+    want = flydsl_dual_quant(
+        x,
+        torch.float4_e2m1fn_x2,
+        row_rht,
+        col_rht,
+        row_2d=row_2d,
+        col_2d=col_2d,
+        scale_rounding_mode=scale_rounding_mode,
+    )
+    explained = torch._dynamo.explain(f)(x)
+    assert explained.graph_break_count == 0
+    for got in (f(x), torch.compile(f, fullgraph=True)(x)):
+        for g, w in zip(got, want):
+            assert (g.shape, g.stride()) == (w.shape, w.stride())
+            assert torch.equal(g.view(torch.uint8), w.view(torch.uint8))
+
+
+@mxfp4_dual_gpu
+def test_quantize_mxfp4_dual_flydsl_refuses_inputs_it_cannot_take():
+    for x in (
+        torch.zeros(128, 128, device="cuda", dtype=torch.float16),
+        torch.zeros(2, 128, 128, device="cuda", dtype=torch.bfloat16),
+    ):
+        with pytest.raises(ValueError, match="2D bf16"):
+            torch.ops.primus_turbo.quantize_mxfp4_dual_flydsl(x, torch.float4_e2m1fn_x2, False, True, False, False, 0)
