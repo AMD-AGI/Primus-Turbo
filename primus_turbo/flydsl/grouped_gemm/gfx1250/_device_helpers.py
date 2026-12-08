@@ -29,16 +29,30 @@ from flydsl.expr.rocdl import tdm_ops
 
 from ._consts import *  # noqa: F401,F403
 
-try:  # optional: only used for a friendlier LDS-overflow message
-    from flydsl.runtime.device import get_rocm_arch as _get_arch
-    from flydsl.utils.smem_allocator import check_smem_capacity as _check_smem
+# optional: only used for a friendlier LDS-overflow message
+try:
+    from flydsl.runtime.device import get_rocm_arch as _rocm_arch
 except Exception:  # pragma: no cover - older/newer flydsl layouts
+    _rocm_arch = None
 
-    def _get_arch():
+
+def _get_arch():
+    # flydsl >= 0.5 raises without a detectable GPU (compile-only hosts) unless FLYDSL_GPU_ARCH is set
+    try:
+        return _rocm_arch() if _rocm_arch is not None else "gfx1250"
+    except Exception:
         return "gfx1250"
 
-    def _check_smem(nbytes, arch):
-        return None
+
+try:  # flydsl >= 0.5 moved it from utils.smem_allocator to runtime.device
+    from flydsl.runtime.device import check_smem_capacity as _check_smem
+except Exception:  # pragma: no cover
+    try:
+        from flydsl.utils.smem_allocator import check_smem_capacity as _check_smem
+    except Exception:
+
+        def _check_smem(nbytes, arch):
+            return None
 
 
 def _make_lds_copy_ops(bits: int):
