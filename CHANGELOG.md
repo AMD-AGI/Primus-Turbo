@@ -57,6 +57,13 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   per-kernel `llvm_cl_opts` (after v3.9.0); without it the backward is refused before launch.
 - `set_sr_seed` / `sr_step_seed`: a seed per rank and training step for MXFP4 stochastic rounding,
   reproducible after a resume ([#750](https://github.com/AMD-AGI/Primus-Turbo/pull/750)).
+- `primus_turbo.capabilities`: `has(feature, arch)` and `features(arch)` tell a caller outside
+  Primus-Turbo which architecture-specific features this installation has, without importing torch
+  when `arch` is given; also `python -m primus_turbo.capabilities`. The answers come from the
+  gfx1250 architecture manifest `primus_turbo/arch/gfx1250.py`, which lists the gfx1250 kernel
+  packages and implementation modules and which `tools/check_arch_layout.py` (pre-commit) checks
+  the tree against. A test opts in to gfx1250 by a `gfx1250` name tag or `pytest.mark.gfx1250`
+  instead of the list in `tests/conftest.py` ([#743](https://github.com/AMD-AGI/Primus-Turbo/pull/743)).
 
 ### Performance
 
@@ -74,6 +81,20 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   ([#770](https://github.com/AMD-AGI/Primus-Turbo/pull/770)).
 - MXFP4 GEMM with prepacked scales: rows a quantizer padded past K / 32 are read a dword at a time
   ([#750](https://github.com/AMD-AGI/Primus-Turbo/pull/750)).
+- MXFP8 GEMM on MI455X: the A operand is read in 16x16 blocks, like B. On the Muse Spark shapes the
+  24 dense linears take 10.6% less time and the routed experts' forward / dgrad / wgrad 7.7% less
+  under uniform and 10.3% less under skewed routing, with bitwise the same results
+  ([#776](https://github.com/AMD-AGI/Primus-Turbo/pull/776)).
+- MXFP8 GEMM on MI455X: configs for Muse Spark, and the fp32-accumulate epilogue loads the old C in
+  batches: the expert wgrads into an fp32 `main_grad` are 3.1-4.7x faster ([#683](https://github.com/AMD-AGI/Primus-Turbo/pull/683)).
+- MXFP8 grouped GEMM on MI455X: measured configs for the routed experts of Kimi K3.1 Pro (293 to
+  1170 rows per expert), served at any expert count ([#784](https://github.com/AMD-AGI/Primus-Turbo/pull/784)).
+- BF16 grouped GEMM on MI455X: persistent multicast keys for Muse Spark, forward 11-12% faster at
+  512 rows per expert and 8-12% at 1024, dgrad 10-13% at 512 (64 experts, balanced routing)
+  ([#775](https://github.com/AMD-AGI/Primus-Turbo/pull/775)).
+- BF16 grouped GEMM on MI455X under uneven routing: the six MiniMax-M3 / M3.1 operators together
+  (32 experts) are 5.6% / 6.1% / 7.2% faster at 512 / 1024 / 2048 rows per expert under lognormal
+  routing and 0.3% to 0.4% on balanced routing, with bit-identical outputs ([#786](https://github.com/AMD-AGI/Primus-Turbo/pull/786)).
 
 ### Bug fixes
 
@@ -108,6 +129,11 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   ranges ([#746](https://github.com/AMD-AGI/Primus-Turbo/pull/746)).
 - Incremental builds: an edit to a header that only kernel sources include rebuilds their objects,
   and an unchanged tree no longer recompiles or relinks ([#748](https://github.com/AMD-AGI/Primus-Turbo/pull/748)).
+- A build for gfx1250 together with gfx942 / gfx950 keeps the TURBO backend (the MFMA GEMM
+  kernels) for gfx942 / gfx950, which such a build used to drop together with CK; CK stays disabled
+  for the whole mixed build ([#790](https://github.com/AMD-AGI/Primus-Turbo/pull/790)).
+- BF16 grouped GEMM on MI455X: the NT launcher raises on `nt_half=1` with `nt_c1=0`, which wrote
+  wrong output under skewed routing; no shipped key uses that combination ([#786](https://github.com/AMD-AGI/Primus-Turbo/pull/786)).
 
 ## v0.7.0 — 2026/11/18
 
