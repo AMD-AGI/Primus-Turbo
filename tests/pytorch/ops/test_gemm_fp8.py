@@ -661,10 +661,10 @@ def test_gemm_fp8_mx_fused_grad_accum(dtype, format, backend):
 # ---------------------------------------------------------------------------
 # Float8QuantConfig.default_backend
 # ---------------------------------------------------------------------------
-def _gemm_fp8_fwd_bwd(fn, a0, b0, grad_c, trans_a, trans_b, config):
+def _gemm_fp8_fwd_bwd(fn, a0, b0, grad_c, trans_a, trans_b, config, out_dtype=None):
     a = a0.clone().requires_grad_(True)
     b = b0.clone().requires_grad_(True)
-    c = fn(a, b, trans_a, trans_b, a0.dtype, config)
+    c = fn(a, b, trans_a, trans_b, out_dtype or a0.dtype, config)
     c.backward(grad_c)
     return c.detach(), a.grad, b.grad
 
@@ -819,28 +819,37 @@ def test_gemm_fp8_tensorwise_compile(monkeypatch, m, n, k, layout, nt_bwd, forma
     assert compute_snr(c_ref, eager[0]) > snr_threshold
 
 
-# MX_BLOCKWISE needs NT; FlyDSL (MX's default backend) wants m, n, k multiples of 128 and at least 256.
-@pytest.mark.parametrize("m, n, k", [(256, 512, 256), (1024, 1536, 1024), (384, 640, 768)])
-@pytest.mark.parametrize("format", [Format.E4M3, Format.HYBRID])
-def test_gemm_fp8_mx_blockwise_compile(m, n, k, format):
-    """MX_BLOCKWISE on plain tensors stays in the graph: fullgraph compile of forward and backward, no graph break,
-    bit-identical to eager."""
+# ---- MX_BLOCKWISE under torch.compile. MX needs NT; FlyDSL (MX's default backend) wants m, n, k multiples of 128 and
+# at least 256.
+def _skip_unless_traced_mx():
     mxfp8_supported, reason = check_mxfp8_support()
     if not mxfp8_supported:
         pytest.skip(reason)
     if is_gfx1250():
         pytest.skip("gfx1250's MX path stays outside the graph")
-    torch._dynamo.reset()
-    dtype = torch.bfloat16
-    a0 = torch.randn(m, k, dtype=dtype, device="cuda")
-    b0 = torch.randn(n, k, dtype=dtype, device="cuda")
-    grad_c = torch.randn(m, n, dtype=dtype, device="cuda")
-    config = Float8QuantConfig(
+
+
+def _mx_config(format=Format.E4M3):
+    return Float8QuantConfig(
         format=format,
         granularity=ScalingGranularity.MX_BLOCKWISE,
         block_size=MXFP8_BLOCK_SIZE,
         scale_dtype=ScaleDtype.E8M0,
     )
+
+
+@pytest.mark.parametrize("m, n, k", [(256, 512, 256), (1024, 1536, 1024), (384, 640, 768)])
+@pytest.mark.parametrize("format", [Format.E4M3, Format.HYBRID])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_gemm_fp8_mx_blockwise_compile(m, n, k, format, dtype):
+    """MX_BLOCKWISE on plain tensors stays in the graph: fullgraph compile of forward and backward, no graph break,
+    bit-identical to eager."""
+    _skip_unless_traced_mx()
+    torch._dynamo.reset()
+    a0 = torch.randn(m, k, dtype=dtype, device="cuda")
+    b0 = torch.randn(n, k, dtype=dtype, device="cuda")
+    grad_c = torch.randn(m, n, dtype=dtype, device="cuda")
+    config = _mx_config(format)
 
     explained = torch._dynamo.explain(gemm_fp8)(a0, b0, False, True, dtype, config)
     assert explained.graph_break_count == 0 and explained.graph_count == 1
@@ -848,6 +857,104 @@ def test_gemm_fp8_mx_blockwise_compile(m, n, k, format):
     eager = _gemm_fp8_fwd_bwd(gemm_fp8, a0, b0, grad_c, False, True, config)
     compiled = _gemm_fp8_fwd_bwd(torch.compile(gemm_fp8, fullgraph=True), a0, b0, grad_c, False, True, config)
     _assert_bitwise_equal(compiled, eager)
+
+
+def test_gemm_fp8_mx_blockwise_compile_out_dtype():
+    """The output dtype reaches the MX GEMM the same way traced and untraced: an fp16 output from bf16 operands is
+    bit-identical to eager, and an fp32 output, which no MX backend writes, is refused by both."""
+    _skip_unless_traced_mx()
+    torch._dynamo.reset()
+    m, n, k = 384, 640, 768
+    a0 = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    b0 = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+    config = _mx_config()
+    compiled = torch.compile(gemm_fp8, fullgraph=True)
+
+    grad_c = torch.randn(m, n, dtype=torch.float16, device="cuda")
+    eager = _gemm_fp8_fwd_bwd(gemm_fp8, a0, b0, grad_c, False, True, config, torch.float16)
+    assert eager[0].dtype == torch.float16 and eager[1].dtype == torch.bfloat16
+    _assert_bitwise_equal(_gemm_fp8_fwd_bwd(compiled, a0, b0, grad_c, False, True, config, torch.float16), eager)
+
+    for fn in (gemm_fp8, compiled):
+        with pytest.raises(ValueError, match="No compatible backend"):
+            fn(a0, b0, False, True, torch.float32, config)
+
+
+def test_gemm_fp8_mx_blockwise_compile_dynamic_m():
+    """With M dynamic, one graph serves several token counts, each bit-identical to eager."""
+    from torch._dynamo.utils import counters
+
+    _skip_unless_traced_mx()
+    torch._dynamo.reset()
+    counters.clear()
+    n, k, dtype = 512, 256, torch.bfloat16
+    config = _mx_config()
+    b0 = torch.randn(n, k, dtype=dtype, device="cuda")
+    compiled = torch.compile(gemm_fp8, fullgraph=True, dynamic=True)
+    for m in (384, 640, 1152):  # never equal to N or K, so duck sizing adds no M == K guard
+        a0 = torch.randn(m, k, dtype=dtype, device="cuda")
+        grad_c = torch.randn(m, n, dtype=dtype, device="cuda")
+        eager = _gemm_fp8_fwd_bwd(gemm_fp8, a0, b0, grad_c, False, True, config)
+        _assert_bitwise_equal(_gemm_fp8_fwd_bwd(compiled, a0, b0, grad_c, False, True, config), eager)
+    assert counters["stats"]["unique_graphs"] == 1
+
+
+def _mx_linear_fwd_bwd(module, x0, grad):
+    for p in module.parameters():
+        p.grad = None
+    x = x0.clone().requires_grad_(True)
+    out = module(x)
+    out.backward(grad)
+    return out.detach().clone(), x.grad.clone(), module.weight.grad.clone()
+
+
+def test_float8_linear_mx_compiles_as_one_graph():
+    """An MX Float8Linear compiles without a graph break, forward and backward bit-identical to eager."""
+    from primus_turbo.pytorch.modules import Float8Linear
+
+    _skip_unless_traced_mx()
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    module = Float8Linear(512, 256, bias=False, config=_mx_config()).to("cuda", torch.bfloat16)
+    x0 = torch.randn(384, 512, dtype=torch.bfloat16, device="cuda")
+    grad = torch.randn(384, 256, dtype=torch.bfloat16, device="cuda")
+
+    explained = torch._dynamo.explain(module)(x0)
+    assert explained.graph_break_count == 0 and explained.graph_count == 1
+    eager = _mx_linear_fwd_bwd(module, x0, grad)
+    compiled = _mx_linear_fwd_bwd(torch.compile(module, fullgraph=True), x0, grad)
+    _assert_bitwise_equal(compiled, eager, names=("out", "x.grad", "weight.grad"))
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="The FlyDSL MXFP8 GEMM caches its scale workspaces per (shape, device, stream) at module level; under "
+    "cudagraph trees the warm-up allocates them in the graph pool and the cache keeps them alive outside the graph's "
+    "outputs, which cudagraph trees refuses.",
+)
+def test_float8_linear_mx_captures_and_replays_under_cuda_graphs():
+    """mode="reduce-overhead": the MX path is captured in CUDA graphs (no cudagraph skip) and every replay, on fresh
+    inputs, is bit-identical to eager, forward and backward. The host-side backend choice and FlyDSL kernel lookup
+    run at capture only; this checks that the replayed kernels are the eager ones."""
+    from torch._dynamo.utils import counters
+
+    from primus_turbo.pytorch.modules import Float8Linear
+
+    _skip_unless_traced_mx()
+    torch._dynamo.reset()
+    counters.clear()
+    torch.manual_seed(0)
+    module = Float8Linear(512, 256, bias=False, config=_mx_config()).to("cuda", torch.bfloat16)
+    compiled = torch.compile(module, mode="reduce-overhead", fullgraph=True)
+    for step in range(4):  # warm-up, record, then replays
+        torch.manual_seed(100 + step)
+        x0 = torch.randn(384, 512, dtype=torch.bfloat16, device="cuda")
+        grad = torch.randn(384, 256, dtype=torch.bfloat16, device="cuda")
+        eager = _mx_linear_fwd_bwd(module, x0, grad)
+        _assert_bitwise_equal(
+            _mx_linear_fwd_bwd(compiled, x0, grad), eager, names=("out", "x.grad", "weight.grad")
+        )
+    assert counters["inductor"]["cudagraph_skips"] == 0
 
 
 @pytest.mark.parametrize("layout", ["NT", "NN"])

@@ -566,34 +566,33 @@ def quant_fp8_blockwise_segment_m_row_col_impl_meta(
     )
 
 
-@torch.library.custom_op("primus_turbo::quantize_mxfp8_dual_impl", mutates_args=(), device_types="cuda")
-def quantize_mxfp8_dual_impl(
+@torch.library.custom_op("primus_turbo::quantize_mxfp8_dual_flydsl", mutates_args=(), device_types="cuda")
+def quantize_mxfp8_dual_flydsl(
     x: torch.Tensor,
     out_dtype: torch.dtype,
     row_use_2d_block: bool,
     col_use_2d_block: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """FlyDSL dual-cast MXFP8 quantize of a 2D [M, K] or 3D [B, M, K] bf16 / fp16 input, as a registered op.
+    """The FlyDSL dual-cast MXFP8 quantize of a 2D [M, K] or 3D [B, M, K] bf16 / fp16 input, as a registered op, so
+    torch.compile traces through the FlyDSL launch. ``quantize_mxfp8_impl`` calls it under compile only; eager calls
+    launch the kernel directly, without the op dispatch.
 
     Returns (row fp8 [.., M, Kp], row E8M0 scale [.., M, Kp // 32], col fp8 [.., K, Mp], col E8M0 scale
     [.., K, Mp // 32]) with Kp = ceil(K / 128) * 128 and Mp = ceil(M / 128) * 128, the layout of the HIP
     ``quantize_mxfp8_dual``. Only the recipes ``quantize_mxfp8_impl`` sends to FlyDSL reach it (no shuffled
-    scales or outputs), so ``use_2d_block`` of the row and column recipes is the only recipe field it takes.
-    It takes them as bools rather than the opaque ``ScalingRecipe``: Inductor rejects an opaque value argument of a
-    custom op (the constant is rebuilt by a call to its class, which Inductor's lowering does not accept).
+    scales or outputs), so ``use_2d_block`` of the row and column recipes is the only recipe field it takes, as
+    bools: Inductor does not lower an opaque ``ScalingRecipe`` argument of a custom op.
     """
-    x = x.contiguous()
-    row_2d, col_2d = row_use_2d_block, col_use_2d_block
-    if x.ndim == 3:
-        out = quant_mxfp8_raw_batched(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
-    else:
-        out = quant_mxfp8_raw(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
-    # fresh, contiguous outputs, as the fake describes them
-    return tuple(t.contiguous() for t in out)
+    if is_gfx1250() or x.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(
+            "quantize_mxfp8_dual_flydsl: the FlyDSL dual quantize takes bf16 / fp16 inputs on CDNA4 (not gfx1250), "
+            f"got {x.dtype}"
+        )
+    return _quantize_mxfp8_dual_flydsl_eager(x, out_dtype, row_use_2d_block, col_use_2d_block)
 
 
-@quantize_mxfp8_dual_impl.register_fake
-def _quantize_mxfp8_dual_impl_fake(x, out_dtype, row_use_2d_block, col_use_2d_block):
+@quantize_mxfp8_dual_flydsl.register_fake
+def _quantize_mxfp8_dual_flydsl_fake(x, out_dtype, row_use_2d_block, col_use_2d_block):
     *lead, m, k = x.shape
     mp, kp = (m + 127) // 128 * 128, (k + 127) // 128 * 128
     e8m0 = torch.float8_e8m0fnu
@@ -603,6 +602,13 @@ def _quantize_mxfp8_dual_impl_fake(x, out_dtype, row_use_2d_block, col_use_2d_bl
         x.new_empty((*lead, k, mp), dtype=out_dtype),
         x.new_empty((*lead, k, mp // MXFP8_BLOCK_SIZE), dtype=e8m0),
     )
+
+
+def _quantize_mxfp8_dual_flydsl_eager(x, out_dtype, row_2d, col_2d):
+    x = x.contiguous()
+    if x.ndim == 3:
+        return quant_mxfp8_raw_batched(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
+    return quant_mxfp8_raw(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
 
 
 def quantize_mxfp8_impl(
@@ -660,10 +666,11 @@ def quantize_mxfp8_impl(
             and not scaling_recipe_for_trans.shuffle_out
         )
         if fly_ok:
-            # A registered op (with a fake), so torch.compile traces through the FlyDSL launch.
-            return quantize_mxfp8_dual_impl(
-                x, out_dtype, scaling_recipe.use_2d_block, scaling_recipe_for_trans.use_2d_block
-            )
+            row_2d, col_2d = scaling_recipe.use_2d_block, scaling_recipe_for_trans.use_2d_block
+            if torch.compiler.is_compiling():
+                # the registered op, so torch.compile traces through the FlyDSL launch
+                return quantize_mxfp8_dual_flydsl(x, out_dtype, row_2d, col_2d)
+            return _quantize_mxfp8_dual_flydsl_eager(x, out_dtype, row_2d, col_2d)
         return torch.ops.primus_turbo_cpp_extension.quantize_mxfp8_dual(
             x,
             out_dtype,
