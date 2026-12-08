@@ -85,9 +85,13 @@ class GroupedGemmFunc(torch.autograd.Function):
         if len(group_lens) == 1:
             assert b.size(0) == 1, f"Expected first dimension to be 1, got {b.size(0)}"
             b_2d = b.squeeze(0)
-            out = gemm_impl(
-                a, False, b_2d, trans_b, a.dtype, False, default_backend=BackendType.HIPBLASLT.value
-            )
+            if a.size(0) == 0:
+                # No token routed to the expert: hipBLASLt finds no algorithm for an M=0 GEMM.
+                out = a.new_zeros(0, b_2d.size(0) if trans_b else b_2d.size(1))
+            else:
+                out = gemm_impl(
+                    a, False, b_2d, trans_b, a.dtype, False, default_backend=BackendType.HIPBLASLT.value
+                )
         else:
             out = grouped_gemm_impl(
                 a,
@@ -116,7 +120,14 @@ class GroupedGemmFunc(torch.autograd.Function):
             grad_out = grad_out.contiguous()
 
         a, b, group_lens, group_offs = ctx.saved_tensors
-        if len(group_lens) == 1:
+        if len(group_lens) == 1 and a.size(0) == 0:
+            # No token routed to the expert: no input gradient, and a zero weight gradient.
+            grad_a = torch.zeros_like(a)
+            if ctx.fuse_bgrad_accum:
+                grad_b = _get_dummy_wgrad(b.shape, b.dtype)
+            else:
+                grad_b = torch.zeros_like(b)
+        elif len(group_lens) == 1:
             assert b.size(0) == 1, f"Expected first dimension to be 1, got {b.size(0)}"
             b_2d = b.squeeze(0)
             grad_a = gemm_impl(
