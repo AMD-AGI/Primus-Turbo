@@ -276,12 +276,15 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
             rocdl.s_barrier()
 
         # ---- Main loop over 64-key tiles with staggered async buffer_load_lds ping-pong K double-buffering ----
-        dq_init = [zero_v4f for _ in range_constexpr(36)] + [vmask0, k_chk1]
+        # State 36..39: sum_k P_k K_rope_k. State 40: this lane's part of sum_k P_k dp_k. Both feed the epilogue.
+        dq_init = [zero_v4f for _ in range_constexpr(40)] + [zero_f, vmask0, k_chk1]
         for kt, st in range(0, num_k64, 1, init=dq_init):
             dq_acc = [st[i] for i in range_constexpr(32)]
             dq_rope_acc = [st[32 + i] for i in range_constexpr(4)]
-            vmask = fx.Int64(st[36])
-            k_chk_nxt = fx.Int32(st[37])
+            pk_rope_acc = [st[36 + i] for i in range_constexpr(4)]
+            pdp_acc = [fx.Float32(st[40])]
+            vmask = fx.Int64(st[41])
+            k_chk_nxt = fx.Int32(st[42])
 
             tile_start = fx.Int32(kt) * 64
             next2_start = tile_start + 128
@@ -390,6 +393,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
                         ds1_bf = (p1_v * fx.fma(dp1[e], scale, neg_scale_delta)).to(fx.BFloat16)
                         p_elems[4 + e] = p1_v.to(fx.BFloat16)
                         ds_elems[4 + e] = ds1_bf
+                        pdp_acc[0] = fx.fma(p0_v, dp0[e], fx.fma(p1_v, dp1[e], pdp_acc[0]))
                     p_a = Vec.from_elements(p_elems, fx.BFloat16)
                     ds_a = Vec.from_elements(ds_elems, fx.BFloat16)
 
@@ -449,6 +453,9 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
                         dq_rope_acc[d_blk] = fx.Vector(
                             rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [ds_a, br_cur, dq_rope_acc[d_blk]])
                         )
+                        pk_rope_acc[d_blk] = fx.Vector(
+                            rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [p_a, br_cur, pk_rope_acc[d_blk]])
+                        )
                         if const_expr(d_blk < 3):
                             br_cur = br_nxt
 
@@ -457,7 +464,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
                 rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
             rocdl.s_barrier()
 
-            final_st = yield dq_acc + dq_rope_acc + [nvmask, nnk_chk]
+            final_st = yield dq_acc + dq_rope_acc + pk_rope_acc + [pdp_acc[0], nvmask, nnk_chk]
 
         # ---- Epilogue: 128-bit coalesced NT dQ store (packed bf16 conversion; nope via k0_ptr, rope via kr0_ptr) ----
         wave_dq_epi = k0_ptr + wave * (16 * D_V)
@@ -474,9 +481,34 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
             v8 = fx.ptr_load(wave_dq_epi + (r_step * D_V + lane * 8), result_type=v8bf_ty)
             fx.generic_store(dq_tok + fx.Int64((wave * 16 + r_step) * D_QK + lane * 8), v8, nontemporal=True)
 
+        # delta = rowsum(o * dO) carries the bf16 rounding of o. sum_k P_k dp_k is the same sum in fp32. Their
+        # difference times sum_k P_k K_rope_k is the error that delta leaves in the rope columns of dQ.
+        fx.ptr_store(
+            Vec.from_elements([fx.Float32(final_st[40])], fx.Float32).bitcast(fx.BFloat16),
+            wave_del + lane * 2,
+        )
+        fx.ptr_store(
+            Vec.from_elements([neg_scale_delta], fx.Float32).bitcast(fx.BFloat16), del_out_lds + h_own * 2
+        )
+        corr = [None] * 4
+        for e in range_constexpr(4):
+            h_e = lane_grp * 4 + e
+            pdp_e = (
+                fx.ptr_load(wave_del + h_e * 2, result_type=v2bf_ty).bitcast(fx.Float32)[0]
+                + fx.ptr_load(wave_del + (16 + h_e) * 2, result_type=v2bf_ty).bitcast(fx.Float32)[0]
+                + fx.ptr_load(wave_del + (32 + h_e) * 2, result_type=v2bf_ty).bitcast(fx.Float32)[0]
+                + fx.ptr_load(wave_del + (48 + h_e) * 2, result_type=v2bf_ty).bitcast(fx.Float32)[0]
+            )
+            nsd_e = fx.ptr_load(del_out_lds + (wave * 16 + h_e) * 2, result_type=v2bf_ty).bitcast(fx.Float32)[
+                0
+            ]
+            corr[e] = zero_f - nsd_e - scale * pdp_e
+
         wave_dqr_epi = kr0_ptr + wave * (16 * D_ROPE)
         for d_sub in range_constexpr(4):
-            v = final_st[32 + d_sub]
+            v_acc = final_st[32 + d_sub]
+            pk = final_st[36 + d_sub]
+            v = [fx.fma(corr[e], pk[e], v_acc[e]) for e in range_constexpr(4)]
             d_col = d_sub * 16 + lane_row
             v01 = Vec.from_elements([v[0].to(fx.BFloat16), v[1].to(fx.BFloat16)], fx.BFloat16)
             v23 = Vec.from_elements([v[2].to(fx.BFloat16), v[3].to(fx.BFloat16)], fx.BFloat16)
