@@ -861,7 +861,8 @@ def test_gemm_fp8_mx_blockwise_compile(m, n, k, format, dtype):
 
 def test_gemm_fp8_mx_blockwise_compile_out_dtype():
     """The output dtype reaches the MX GEMM the same way traced and untraced: an fp16 output from bf16 operands is
-    bit-identical to eager, and an fp32 output, which no MX backend writes, is refused by both."""
+    bit-identical to eager. An fp32 output, which no MX backend writes, keeps the untraced path (its output gradient
+    would be fp32) and is refused the same way compiled and eager."""
     _skip_unless_traced_mx()
     torch._dynamo.reset()
     m, n, k = 384, 640, 768
@@ -875,7 +876,7 @@ def test_gemm_fp8_mx_blockwise_compile_out_dtype():
     assert eager[0].dtype == torch.float16 and eager[1].dtype == torch.bfloat16
     _assert_bitwise_equal(_gemm_fp8_fwd_bwd(compiled, a0, b0, grad_c, False, True, config, torch.float16), eager)
 
-    for fn in (gemm_fp8, compiled):
+    for fn in (gemm_fp8, torch.compile(gemm_fp8)):  # not fullgraph: fp32 output is a graph break, by design
         with pytest.raises(ValueError, match="No compatible backend"):
             fn(a0, b0, False, True, torch.float32, config)
 
@@ -926,12 +927,6 @@ def test_float8_linear_mx_compiles_as_one_graph():
     _assert_bitwise_equal(compiled, eager, names=("out", "x.grad", "weight.grad"))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="The FlyDSL MXFP8 GEMM caches its scale workspaces per (shape, device, stream) at module level; under "
-    "cudagraph trees the warm-up allocates them in the graph pool and the cache keeps them alive outside the graph's "
-    "outputs, which cudagraph trees refuses.",
-)
 def test_float8_linear_mx_captures_and_replays_under_cuda_graphs():
     """mode="reduce-overhead": the MX path is captured in CUDA graphs (no cudagraph skip) and every replay, on fresh
     inputs, is bit-identical to eager, forward and backward. The host-side backend choice and FlyDSL kernel lookup
