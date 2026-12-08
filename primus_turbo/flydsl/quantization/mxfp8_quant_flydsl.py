@@ -811,6 +811,13 @@ def quant_mxfp8_raw_batched(x_3d, out_dtype, row_2d=False, col_2d=False, kblk=Fa
     assert "float8" in str(out_dtype), f"out_dtype must be an fp8 dtype, got {out_dtype}"
     B, M, K = int(x_3d.shape[0]), int(x_3d.shape[1]), int(x_3d.shape[2])
     Mp, Kp = _ceil128(M), _ceil128(K)
+    # The fp8 outputs are stored with 32-bit byte offsets from each batch's first row (one byte per element): refuse
+    # a batch whose padded output reaches 2^31 elements instead of writing it wrong.
+    if max(M * Kp, K * Mp) >= 2**31:
+        raise ValueError(
+            f"quant_mxfp8_raw: one batch of [{M}, {K}] has a padded fp8 output of 2^31 elements or more "
+            f"([{M}, {Kp}] / [{K}, {Mp}]), above what the dual-cast kernel addresses; split the rows"
+        )
     out_fp8 = "e5m2" if out_dtype == torch.float8_e5m2 else "e4m3"
 
     # Real-dim (unpadded-row) buffers: the kernel writes exactly the consumer-read regions,

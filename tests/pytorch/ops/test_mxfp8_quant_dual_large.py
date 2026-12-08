@@ -78,3 +78,15 @@ def test_dual_quant_matches_row_slices(m, k):
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     rows = max(128, ((1 << 29) // k) // 128 * 128)  # slices of whole 128-row tiles under 2^29 elements
     _assert_same_bytes(_dual(x), _sliced(x, rows))
+
+
+def test_a_batch_with_a_2_31_element_output_is_refused():
+    """The fp8 outputs keep 32-bit byte offsets per batch: a batch whose padded output reaches 2^31 elements raises
+    instead of being written wrong."""
+    from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import quant_mxfp8_raw
+
+    if _free_gib() < 6:
+        pytest.skip("needs about 6 GiB of free device memory")
+    x = torch.empty(1 << 16, 1 << 15, device="cuda", dtype=torch.bfloat16)  # exactly 2^31 elements
+    with pytest.raises(ValueError, match="2\\^31"):
+        quant_mxfp8_raw(x, torch.float8_e4m3fn)
