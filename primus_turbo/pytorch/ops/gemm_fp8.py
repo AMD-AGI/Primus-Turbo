@@ -28,10 +28,7 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import (
     gemm_fp8_impl,
     mx1250_gemm_direct,
 )
-from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
-    quantize_mxfp8_dual_impl,
-    quantize_mxfp8_impl,
-)
+from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp8_impl
 from primus_turbo.pytorch.ops.quantization import (
     quantize_fp8,
     quantize_fp8_with_trans,
@@ -556,22 +553,10 @@ def _mx1250_gemm(a, a_scale_inv, trans_a, b, b_scale_inv, trans_b, out_dtype, tr
     return res if out is None else _get_dummy_wgrad(out.shape, out_dtype)
 
 
-def _mx_quantize_dual(x, fp8_dtype, block_size, recipe, recipe_t, row_use_2d_block, col_use_2d_block):
-    """The dual-cast MXFP8 quantize of the MX GEMM. Under torch.compile (plain bf16 / fp16 operands off gfx1250, the
-    only calls ``gemm_fp8`` traces) it calls the registered op with the recipes' ``use_2d_block`` flags directly:
-    traced code cannot read the fields of the opaque ``ScalingRecipe``. Eager calls keep ``quantize_mxfp8_impl``,
-    which reaches the same kernel."""
-    if torch.compiler.is_compiling():
-        return quantize_mxfp8_dual_impl(x, fp8_dtype, row_use_2d_block, col_use_2d_block)
-    return quantize_mxfp8_impl(
-        x,
-        fp8_dtype,
-        None,
-        block_size,
-        with_trans=True,
-        scaling_recipe=recipe,
-        scaling_recipe_for_trans=recipe_t,
-    )
+# The MX GEMM's recipes, built once at import: a ScalingRecipe built inside a compiled region is an opaque object whose
+# fields traced code cannot read, while these module constants can be.
+_MX_ROWS = ScalingRecipe()
+_MX_TILES = ScalingRecipe(use_2d_block=True)
 
 
 class FP8GemmMXFunction(torch.autograd.Function):
@@ -605,8 +590,8 @@ class FP8GemmMXFunction(torch.autograd.Function):
         granularity = config.granularity
         block_size = config.block_size
 
-        a_scaling_recipe = ScalingRecipe()
-        a_t_scaling_recipe, b_scaling_recipe = a_scaling_recipe, ScalingRecipe(use_2d_block=True)
+        a_scaling_recipe = _MX_ROWS
+        a_t_scaling_recipe, b_scaling_recipe = a_scaling_recipe, _MX_TILES
         if mx1250:
             a_scaling_recipe, a_t_scaling_recipe, b_scaling_recipe = mx1250
         if isinstance(a, QuantizedTensor):
@@ -623,8 +608,14 @@ class FP8GemmMXFunction(torch.autograd.Function):
                 )
             a_col, a_col_scale = a_t.qdata, a_t.scale_inv
         else:
-            a_row, a_row_scale, a_col, a_col_scale = _mx_quantize_dual(
-                a, fp8_dtype, block_size, a_scaling_recipe, a_t_scaling_recipe, False, False
+            a_row, a_row_scale, a_col, a_col_scale = quantize_mxfp8_impl(
+                a,
+                fp8_dtype,
+                None,
+                block_size,
+                with_trans=True,
+                scaling_recipe=a_scaling_recipe,
+                scaling_recipe_for_trans=a_t_scaling_recipe,
             )
 
         if isinstance(b, QuantizedTensor):
@@ -641,8 +632,14 @@ class FP8GemmMXFunction(torch.autograd.Function):
                 )
             b_col, b_col_scale = b_t.qdata, b_t.scale_inv
         else:
-            b_row, b_row_scale, b_col, b_col_scale = _mx_quantize_dual(
-                b, fp8_dtype, block_size, b_scaling_recipe, b_scaling_recipe, True, True
+            b_row, b_row_scale, b_col, b_col_scale = quantize_mxfp8_impl(
+                b,
+                fp8_dtype,
+                None,
+                block_size,
+                with_trans=True,
+                scaling_recipe=b_scaling_recipe,
+                scaling_recipe_for_trans=b_scaling_recipe,
             )
 
         # NT layout
@@ -678,12 +675,18 @@ class FP8GemmMXFunction(torch.autograd.Function):
 
         # gfx1250: grad_out's two copies are A operands of its MX GEMMs
         mx1250 = is_gfx1250()
-        g_scaling_recipe = MX_A if mx1250 else ScalingRecipe()
+        g_scaling_recipe = MX_A if mx1250 else _MX_ROWS
 
         # Dual-cast grad_out: one kernel emits both the row-wise (grad_a, NN->NT) and
         # col-wise (grad_b, TN->NT) directions -- no second single-direction pass.
-        g_row, g_row_scale, g_col, g_col_scale = _mx_quantize_dual(
-            grad_out, grad_out_dtype, ctx.config.block_size, g_scaling_recipe, g_scaling_recipe, False, False
+        g_row, g_row_scale, g_col, g_col_scale = quantize_mxfp8_impl(
+            grad_out,
+            grad_out_dtype,
+            None,
+            ctx.config.block_size,
+            with_trans=True,
+            scaling_recipe=g_scaling_recipe,
+            scaling_recipe_for_trans=g_scaling_recipe,
         )
 
         grad_a = (_mx1250_gemm if mx1250 else gemm_fp8_impl)(
@@ -770,11 +773,11 @@ def gemm_fp8(
         - E4M3
         - E5M2
 
-    torch.compile: a TENSORWISE call, and an MX_BLOCKWISE call off gfx1250, on plain
-    tensors and without ``fuse_bgrad_accum_pattern``, is traced into the caller's graph.
-    Every other call (other granularities, gfx1250 MX, ``QuantizedTensor`` /
-    ``QuantizedTensorPair`` inputs, fused gradient accumulation) runs outside it, as a
-    graph break.
+    torch.compile: a TENSORWISE call, and an MX_BLOCKWISE call off gfx1250 with bf16 / fp16
+    operands, on plain tensors and without ``fuse_bgrad_accum_pattern``, is traced into the
+    caller's graph. Every other call (other granularities, gfx1250 MX, MX on other operand
+    dtypes, ``QuantizedTensor`` / ``QuantizedTensorPair`` inputs, fused gradient
+    accumulation) runs outside it, as a graph break.
 
     Example::
 
