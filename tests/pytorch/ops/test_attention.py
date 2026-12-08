@@ -2637,10 +2637,11 @@ def test_sparse_mla_op_kv_of_4gib():
         GlobalBackendManager.reset()
 
 
-def _build_sparse_mla_rope(layout, seqlen, with_sink, seed=0):
+def _build_sparse_mla_rope(layout, seqlen, with_sink, seed=0, pool=None):
     """``has_rope`` inputs, 64 heads, values in all 576 columns of q and kv.
     ``topk``: up to 2048 distinct tokens at or before the token, ascending, then -1 (GLM-5.3).
-    ``mixed``: the 128-token window and up to 512 rows of a second pool, slots shuffled, -1 anywhere."""
+    ``mixed``: the 128-token window and up to 512 rows of a second pool, slots shuffled, -1 anywhere.
+    ``pool`` sets the size of that pool (default seqlen // 2, causal); every token then picks among all of it."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
     dev, dt, w = "cuda", torch.bfloat16, SPARSE_MLA_SWA_WINDOW
     d_qk = SPARSE_MLA_HEAD_DIM + SPARSE_MLA_ROPE_DIM
@@ -2657,11 +2658,12 @@ def _build_sparse_mla_rope(layout, seqlen, with_sink, seed=0):
         num_kv = seqlen
         topk = picks(tok + 1, seqlen, min(2048, seqlen))
     else:
-        pool = seqlen // 2
+        visible = (tok + 1) // 2 if pool is None else torch.full_like(tok, pool)
+        pool = seqlen // 2 if pool is None else pool
         num_kv = seqlen + pool
         win = tok - w + 1 + torch.arange(w, device=dev).view(1, w)
         win = torch.where(win >= 0, win, torch.full_like(win, -1))
-        pool_topk = picks((tok + 1) // 2, pool, min(512, pool))
+        pool_topk = picks(visible, pool, min(512, pool))
         topk = torch.cat([win, torch.where(pool_topk >= 0, pool_topk + seqlen, pool_topk)], 1)
         topk = topk.gather(1, torch.rand(topk.shape, generator=gen, device=dev).argsort(dim=1))
     pad = -topk.shape[1] % 64
@@ -2749,11 +2751,50 @@ def test_sparse_mla_op_rope(layout, seqlen, with_sink, backend):
 
 @pytest.mark.skipif(
     not (torch.cuda.is_available() and is_gfx950()),
+    reason="the has_rope form has flydsl kernels on gfx950 only",
+)
+@pytest.mark.parametrize(
+    "layout, seqlen, pool, scratch_mb",
+    [
+        ("mixed", 1024, 60000, None),  # 61024 kv rows: 16-bit sort keys with a bias
+        ("mixed", 1024, 64512, None),  # 65536 kv rows: the 16-bit keys wrap to zero
+        ("mixed", 1024, 70000, None),  # 71024 kv rows: 32-bit sort keys
+        ("mixed", 1024, 70000, 256),  # the same in four chunks of tokens
+        ("topk", 2048, None, 1024),  # top-k 2048 in six chunks of tokens
+    ],
+)
+def test_sparse_mla_op_rope_kv_rows_and_chunks(layout, seqlen, pool, scratch_mb, monkeypatch):
+    """``has_rope=True`` backward: its gather takes one of three kernels by the number of kv rows,
+    and it runs the tokens in chunks when the per-slot scratch is over
+    PRIMUS_TURBO_SPARSE_MLA_BWD_SCRATCH_MB. The shapes of ``test_sparse_mla_op_rope`` reach
+    neither."""
+    if scratch_mb is not None:
+        monkeypatch.setenv("PRIMUS_TURBO_SPARSE_MLA_BWD_SCRATCH_MB", str(scratch_mb))
+        envs.reset_cache("PRIMUS_TURBO_SPARSE_MLA_BWD_SCRATCH_MB")
+    d = SPARSE_MLA_HEAD_DIM
+    scale = 1.0 / math.sqrt(d + SPARSE_MLA_ROPE_DIM)
+    q, kv, topk_idx, sink, grad_out = _build_sparse_mla_rope(layout, seqlen, True, pool=pool)
+    refs = _sparse_mla_rope_reference(q, kv, topk_idx, sink, grad_out, scale)
+
+    GlobalBackendManager.set_sparse_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
+    try:
+        qg, kvg, sg = (t.clone().requires_grad_(True) for t in (q, kv, sink))
+        o = sparse_mla_func(qg, kvg, topk_idx, attn_sink=sg, kv_lora_rank=d, scale=scale, has_rope=True)
+        outs = (o,) + torch.autograd.grad(o, (qg, kvg, sg), grad_out)
+        for name, ref, got in zip(("fwd", "dq", "dkv", "dsink"), refs, outs):
+            assert torch.isfinite(got).all(), f"op {name} produced non-finite values"
+            assert compute_snr(ref, got) > 40.0, f"op {name} SNR <= 40 with has_rope"
+    finally:
+        GlobalBackendManager.reset()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
     reason="checks which gfx950 backends take the has_rope form",
 )
 def test_sparse_mla_op_rope_triton_is_forward_only():
-    """Pinned TRITON takes ``has_rope`` in the forward. Its backward does not: the op refuses it
-    with the dispatcher's error instead of starting a kernel that cannot be built on gfx950."""
+    """Pinned TRITON takes ``has_rope`` in the forward only. A call that needs a gradient is
+    refused at the forward, before any kernel runs, instead of failing later in autograd."""
     d = SPARSE_MLA_HEAD_DIM
     scale = 1.0 / math.sqrt(d + SPARSE_MLA_ROPE_DIM)
     q, kv, topk_idx, sink, grad_out = _build_sparse_mla_rope("topk", 1024, True)
@@ -2761,11 +2802,18 @@ def test_sparse_mla_op_rope_triton_is_forward_only():
 
     GlobalBackendManager.set_sparse_attn_backend(BackendType.TRITON, PrecisionType.BF16_FP16_FP32)
     try:
-        qg = q.clone().requires_grad_(True)
-        o = sparse_mla_func(qg, kv, topk_idx, attn_sink=sink, kv_lora_rank=d, scale=scale, has_rope=True)
+        o = sparse_mla_func(q, kv, topk_idx, attn_sink=sink, kv_lora_rank=d, scale=scale, has_rope=True)
         assert compute_snr(o_ref, o) > 40.0, "triton fwd SNR <= 40 with has_rope"
-        with pytest.raises(ValueError, match="cannot handle the given inputs"):
-            o.backward(grad_out)
+        with pytest.raises(ValueError, match="no backend can handle the given inputs in the backward"):
+            sparse_mla_func(
+                q.clone().requires_grad_(True),
+                kv,
+                topk_idx,
+                attn_sink=sink,
+                kv_lora_rank=d,
+                scale=scale,
+                has_rope=True,
+            )
     finally:
         GlobalBackendManager.reset()
 

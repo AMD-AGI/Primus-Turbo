@@ -28,6 +28,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+import primus_turbo.common.envs as envs
 from primus_turbo.flydsl.utils import buffer_ops
 
 LOG2E = 1.4426950408889634
@@ -43,8 +44,8 @@ def is_rope_bwd_supported() -> bool:
 _KERNEL_CACHE = {}
 _AUX_STREAMS = {}
 
-# Cap interm buffer size to 136M slots (~191 GiB workspace; MI355X has 309 GB HBM3e -> 1 chunk up to glm53/64K!)
-_MAX_INTERM_SLOTS = 136 * 1024 * 1024
+# Scratch bytes of one (token, slot) pair: interm (576 bf16) and one P and one dS value per head (64 bf16 each).
+_SLOT_SCRATCH_BYTES = 576 * 2 + 2 * 64 * 2
 
 
 def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
@@ -59,7 +60,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
         ]  # 131,072 B (128 KB: ping-pong K_nope[2][64,512]; Phase-0 Q+dO; Epilogue dQ_nope)
         kr_lds: fx.Array[
             fx.BFloat16, 2 * 64 * D_ROPE, 16
-        ]  #  16,384 B ( 16 KB: ping-pong K_rope[2][64,64]; Phase-0 Q_rope+delta; Epilogue dQ_rope -> 144 KB!)
+        ]  # 16 KB: K_rope double buffer [2][64, 64]; Q_rope and delta in phase 0; dQ_rope in the epilogue
 
     @flyc.kernel(known_block_size=[256, 1, 1])
     def _bwd_dq_ds_p_kernel(
@@ -80,10 +81,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
         use_xcd128: fx.Int32,
         scale: fx.Float32,
     ):
-        """4-wave (1 wave/SIMD = 512 vec regs/wave) register-resident Q/dO kernel:
-        - Reverse grid launch (optionally XCD-128 swizzled for large num_kv) for causal load balance & MALL locality.
-        - 128b async buffer_load_lds ping-pong K with NT cache hint + sched_barrier after DMA issue.
-        - Direct register-to-HBM 128B full-line NT stores for P_out, dS_out, and dQ (1 barrier/tile, ZERO spills)."""
+        """dQ, and P and dS per slot. Four waves, each with 16 heads; Q and dO stay in registers."""
         v8bf_ty = Vec.make_type(8, fx.BFloat16)
         v2bf_ty = Vec.make_type(2, fx.BFloat16)
 
@@ -107,7 +105,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
         local_t = t_chunk - 1 - mapped
         tok64 = fx.Int64(t_start + local_t)
 
-        wave = tid // 64  # 0..3 (16 heads each, ALL 512 dims!)
+        wave = tid // 64  # 0..3; a wave owns 16 heads over all 512 latent columns
         lane = tid % 64  # 0..63
         lane_row = lane % 16  # 0..15
         lane_grp = lane // 16  # 0..3
@@ -127,7 +125,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
         zero_v4f = fx.full(4, 0.0, fx.Float32)
         c_log2e = fx.Float32(LOG2E)
 
-        # ---- Phase 0: 2x8 burst full-row (1024B) wave-private load of Q, dO, O + Q_rope (ZERO cross-wave barrier before reload!) ----
+        # Phase 0: each wave loads its own rows of Q, dO, O and Q_rope (two bursts of 8 full 1024-byte rows)
         wave_del = kr1_ptr + wave * 128
         del_out_lds = kr1_ptr + 4 * 128
         r_in8 = lane // 8  # 0..7
@@ -195,12 +193,12 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
         if (64 + lane) < K_len:
             k_chk1 = fx.ptr_load(topk_tok + fx.Int64(64 + lane))
 
-        # Build 128-bit buffer resource descriptor for KV (exact num_kv_bytes so OOB auto-zero-fills!)
+        # KV resource of the exact byte size: the offset of a -1 index is out of range and loads zero
         kv_rsrc = buffer_ops.create_buffer_resource(KV, max_size=False, num_records_bytes=num_kv_bytes)
         lds_ptr_ty = fx.PointerType.get(fx.Int8.ir_type, fx.AddressSpace.Shared, 16)
         k0_lds_i32 = fx.Int32(fx.ptrtoint(k0_ptr))
         kr0_lds_i32 = fx.Int32(fx.ptrtoint(kr0_ptr))
-        # Precompute 4 swizzled voffsets (bytes) for K_nope rows (zero VGPR data footprint!)
+        # Byte offsets of the 4 swizzled K_nope column groups
         wave_swz = (wave & 3) * 16
         voff_kn = [((lane * 8) ^ wave_swz ^ xor_v) * 2 for xor_v in (0, 64, 8, 72)]
         # Precompute swizzled column byte offsets for K_rope (r_step=0 -> swz_r0, r_step=1 -> swz_r1)
@@ -250,7 +248,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
         neg_lse_log2e = (zero_f - lse_h) * c_log2e
         neg_scale_delta = (zero_f - scale) * delta_h
 
-        # ---- Prologue: async buffer_load_lds tile 0 into ping-pong buffer 0 (ZERO VGPRs, NT streaming hint!) ----
+        # Prologue: load tile 0 into buffer 0 with buffer_load_lds (non-temporal)
         kv_aux = fx.Int32(2)
         vmask0 = fx.Int64(rocdl.ballot(T.i64, fx.Boolean(k_chk0 >= 0).ir_value()))
         if vmask0 != fx.Int64(0):
@@ -301,7 +299,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
             if nnk_slot < K_len:
                 nnk_chk = fx.ptr_load(topk_tok + fx.Int64(nnk_slot))
 
-            # Fire ALL 18 async buffer_load_lds DMAs for tile (kt+1) into nxt_buf BEFORE kh=0 MFMAs (0 spills!)
+            # Issue the 18 buffer_load_lds of tile kt + 1 into the other buffer before the MFMAs of kh = 0
             if nvmask != fx.Int64(0):
                 for r_step in range_constexpr(16):
                     lk = r_step * 4 + wave
@@ -395,7 +393,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
                     p_a = Vec.from_elements(p_elems, fx.BFloat16)
                     ds_a = Vec.from_elements(ds_elems, fx.BFloat16)
 
-                    # Direct Register-to-HBM 128B full-line NT stores for P_out & dS_out (ZERO LDS staging, ZERO barrier!)
+                    # P and dS go from registers to memory as full 128-byte non-temporal stores
                     pds_off = fx.Int64(kt) * 4096 + fx.Int64(kh * 2048 + wave * 512 + lane * 8)
                     fx.generic_store(p_tok + pds_off, p_a, nontemporal=True)
                     fx.generic_store(ds_tok + pds_off, ds_a, nontemporal=True)
@@ -454,7 +452,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
                         if const_expr(d_blk < 3):
                             br_cur = br_nxt
 
-            # ONLY 1 BARRIER PER K64 TILE! Wait for async buffer_load_lds DMAs of tile (kt+1) before next iter!
+            # One barrier per 64-slot tile: wait for the loads of tile kt + 1
             if nvmask != fx.Int64(0):
                 rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
             rocdl.s_barrier()
@@ -499,10 +497,10 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
         do_lds: fx.Array[fx.BFloat16, H * D_V, 16]  # 65,536 B (64 KB, bank-conflict-free XOR-swizzled dO)
         epi_lds: fx.Array[
             fx.BFloat16, 8 * 16 * 64, 16
-        ]  # 16,384 B (16 KB, full [16, 64] wave-private epilogue; Phase-0 Q_rope staging!)
+        ]  # 16 KB: wave-private [16, 64] epilogue staging; Q_rope staging in phase 0
         dsp_lds: fx.Array[
             fx.BFloat16, 2 * 64 * 64, 16
-        ]  # 16,384 B (16 KB, cooperative dS[64,64] + P[64,64] -> exact 160 KB!)
+        ]  # 16 KB: dS [64, 64] and P [64, 64]; the LDS of this kernel is 160 KB in total
 
     @flyc.kernel(known_block_size=[512, 1, 1])
     def _bwd_dkv_interm_kernel(
@@ -517,7 +515,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
         t_chunk: fx.Int32,
         K_len: fx.Int32,
     ):
-        """Register-resident Q_rope + full 16 KB epi_lds + 2-stage pipelined Q/dO tr_atom + sched_barrier + packed cvt + split Interm_nope/rope."""
+        """Per-slot dKV contributions (interm_nope, interm_rope) from P, dS, Q and dO."""
         v8bf_ty = Vec.make_type(8, fx.BFloat16)
 
         lds = fx.SharedAllocator().allocate(DKVShared).peek()
@@ -578,7 +576,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
         kb_r = wave // 2
         dh_r = wave % 2
 
-        # Permanently load Q_rope B-fragments into 16 VGPRs (ZERO Q_rope LDS reads in main loop + full 16 KB epi_lds!)
+        # Q_rope stays in 16 VGPRs for the whole kernel
         q_rope_reg = [[None, None], [None, None]]
         for h_step in range_constexpr(2):
             h_off_r = h_step * 32 * D_ROPE
@@ -608,7 +606,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
         zero_v4f = fx.full(4, 0.0, fx.Float32)
         zero_v8bf = fx.full(8, 0.0, fx.BFloat16)
 
-        # Direct linear load from (kt, kh, hgrp, kgrp, h_in16, k_in8) -> store [64_h, 64_k] into dsp_lds, read via tr_atom!
+        # Load (kt, kh, hgrp, kgrp, h_in16, k_in8) linearly, store as [64 h, 64 k] in dsp_lds, read back through tr_atom
         kh_ld = tid // 256
         hgrp_ld = (tid // 64) % 4
         kgrp_ld = (tid // 16) % 4
@@ -648,7 +646,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
                 full_t = k_base + 64 <= K_len
                 fx.ptr_store(cur_dsv, dsp_lds_ptr + dsp_w_off)
                 fx.ptr_store(cur_pv, dsp_lds_ptr + (4096 + dsp_w_off))
-                # Branchless clamped topk prefetch BEFORE barrier so LLVM never inserts vmcnt(0) before s_barrier!
+                # Prefetch the next tile's topk (clamped, branchless) before the barrier
                 nk_slot_raw = next_base + lane
                 nk_inb = nk_slot_raw < K_len
                 nk_slot_c = nk_inb.select(nk_slot_raw, k_len_m1)
@@ -658,7 +656,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
                 dkv_acc = [[zero_v4f for _ in range_constexpr(4)] for _ in range_constexpr(4)]
                 dkv_rope_acc = [zero_v4f, zero_v4f]
 
-                # h_step = 0: load ds0[0..3], p0[0..3], ds0_rope via zero-bank-conflict tr_atom from [64_h, 64_k] dsp_lds!
+                # h_step = 0: ds0[0..3], p0[0..3] and ds0_rope from the [64 h, 64 k] dsp_lds through tr_atom
                 ds0 = [None] * 4
                 p0 = [None] * 4
                 for kb in range_constexpr(4):
@@ -741,7 +739,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
                     )
                 rocdl.sched_barrier(0)
 
-                # Prefetch next tile's linear dsv/pv (ONLY 2 unconditional 100% contiguous NT global loads!)
+                # Prefetch the next tile's dS and P rows (two contiguous non-temporal loads)
                 if next_kt < num_k64:
                     nk_val = nk_inb.select(nk_raw, fx.Int32(-1))
                     nvm = fx.Int64(rocdl.ballot(T.i64, fx.Boolean(nk_val >= 0).ir_value()))
@@ -840,7 +838,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
                     )
                 rocdl.sched_barrier(0)
 
-                # Epilogue: uniform full_t fast path (packed v_cvt_pk_bf16_f32, sched_barrier, batched ds_read_b128) + split Interm_nope/rope!
+                # Epilogue: convert to bf16, then store interm_nope and interm_rope
                 if full_t:
                     for kb in range_constexpr(4):
                         for d_blk in range_constexpr(4):
@@ -977,7 +975,7 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
             is_first_chunk: fx.Int32,
             kv_bias: fx.Int32,
         ):
-            """1-wave U8 readlane SGPR-indexed segmented gather-reduce on split Interm_nope + Interm_rope."""
+            """Sum the interm rows of each kv row, in the order of the sorted indices, into the fp32 dKV."""
             v4f_ty = Vec.make_type(4, fx.Float32)
 
             bid = (
@@ -1577,8 +1575,8 @@ def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
     )
 
 
-def _get_entry(H, D_V, D_QK):
-    key = (H, D_V, D_QK)
+def _get_entry(H, D_V, D_QK, device):
+    key = (H, D_V, D_QK, device.index)
     entry = _KERNEL_CACHE.get(key)
     if entry is None:
         (
@@ -1622,11 +1620,21 @@ def _run_or_compile(entry, name, args):
 
 
 def sparse_mla_rope_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lora_rank=512, scale=None):
-    """Returns (dq, dkv, d_sink): dq like q, dkv like kv, d_sink (H,) fp32 or None."""
+    """Returns (dq, dkv, d_sink): dq like q, dkv like kv, d_sink (H,) fp32 or None.
+
+    The tokens are processed in chunks whose per-slot scratch (interm, P, dS) fits
+    PRIMUS_TURBO_SPARSE_MLA_BWD_SCRATCH_MB; one token's slots are the smallest chunk."""
+    assert q.is_contiguous() and kv.is_contiguous() and o.is_contiguous() and do.is_contiguous()
+    assert topk_indices.is_contiguous() and lse.is_contiguous()
+    assert q.dtype == torch.bfloat16 and kv.dtype == torch.bfloat16 and topk_indices.dtype == torch.int32
     T_len, H, D_QK = q.shape
     D_V = int(kv_lora_rank)
     D_ROPE = D_QK - D_V
     K_len = topk_indices.shape[1]
+    assert K_len % 64 == 0, "topk must be a multiple of 64 (pad with -1)"
+    assert o.shape == (T_len, H, D_V) and do.shape == o.shape and lse.shape == (T_len, H)
+    if attn_sink is not None:
+        assert attn_sink.dtype == torch.float32 and attn_sink.shape == (H,) and attn_sink.is_contiguous()
     if scale is None:
         scale = 1.0 / math.sqrt(D_QK)
 
@@ -1634,13 +1642,17 @@ def sparse_mla_rope_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, 
     kv_2d = kv.reshape(-1, D_QK)
     num_kv = kv_2d.shape[0]
     dev = q.device
+    if T_len == 0:
+        d_sink0 = None if attn_sink is None else torch.zeros_like(attn_sink)
+        return torch.empty_like(q), torch.zeros_like(kv), d_sink0
 
     dq = torch.empty_like(q)
     dkv_f32 = torch.empty((num_kv, D_QK), dtype=torch.float32, device=dev)
     dkv_2d = torch.empty((num_kv, D_QK), dtype=kv.dtype, device=dev)
     delta = torch.empty((T_len, H), dtype=torch.float32, device=dev)
 
-    t_chunk_max = max(1, min(T_len, _MAX_INTERM_SLOTS // max(K_len, 1)))
+    scratch_bytes = envs.PRIMUS_TURBO_SPARSE_MLA_BWD_SCRATCH_MB << 20
+    t_chunk_max = max(1, min(T_len, scratch_bytes // (K_len * _SLOT_SCRATCH_BYTES)))
     num_k64_buf = (K_len + 63) // 64
     interm_nope = torch.empty((t_chunk_max, K_len, D_V), dtype=torch.bfloat16, device=dev)
     interm_rope = torch.empty((t_chunk_max, K_len, D_ROPE), dtype=torch.bfloat16, device=dev)
@@ -1655,7 +1667,7 @@ def sparse_mla_rope_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, 
 
     stream = fx.Stream(main_s)
     aux_fx_stream = fx.Stream(aux_s)
-    entry = _get_entry(H, D_V, D_QK)
+    entry = _get_entry(H, D_V, D_QK, dev)
 
     if num_kv <= 32768:
         sort_mode = "i16"
@@ -1761,7 +1773,7 @@ def sparse_mla_rope_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, 
         )
 
         if ovl_mode == "dkv":
-            # Launch aux sort after dq (concurrent with dkv only) to avoid KV MALL/L2 thrashing at 16K-32K!
+            # Start the sort after the dq kernel, so that it runs beside the dkv kernel only
             sorted_kv, inv_data = _launch_aux_sort()
 
         _run_or_compile(
@@ -1798,7 +1810,7 @@ def sparse_mla_rope_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, 
             inv_data = si64.to(torch.int32)
 
         if is_last_chunk and attn_sink is not None and entry["dsink"] is not None:
-            # Overlap d_sink reduction on aux_stream concurrently with gather + cast!
+            # d_sink runs on the second stream, beside the gather and the cast
             aux_s.wait_stream(main_s)
             entry["dsink"](attn_sink, lse, delta, d_sink, T_len, aux_fx_stream)
             d_sink.record_stream(aux_s)

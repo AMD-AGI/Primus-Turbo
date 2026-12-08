@@ -30,6 +30,7 @@ from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.kernels.attention.sparse_mla_impl import (
     sparse_mla_bwd_impl,
     sparse_mla_fwd_impl,
+    sparse_mla_require_bwd_backend,
 )
 
 __all__ = ["sparse_mla_func"]
@@ -42,6 +43,8 @@ class SparseMLAFunc(torch.autograd.Function):
     ):
         # attn_sink is a learned parameter, so it can be the only input asking for a grad.
         is_grad = is_grad_enabled and any(x is not None and x.requires_grad for x in (q, kv, attn_sink))
+        if is_grad and has_rope:
+            sparse_mla_require_bwd_backend(q, kv, topk_indices, kv_lora_rank, has_rope)
         o, lse = sparse_mla_fwd_impl(
             q,
             kv,

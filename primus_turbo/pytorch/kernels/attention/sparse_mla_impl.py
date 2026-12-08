@@ -69,11 +69,12 @@ def _gfx950_kv_fits(kv: torch.Tensor) -> bool:
 
 
 def _rope_flydsl_shapes(q, kv, topk_indices, kv_lora_rank) -> bool:
-    """What the gfx950 flydsl kernels of the has_rope form were written and validated for."""
+    """What the gfx950 flydsl kernels of the has_rope form were written and validated for.
+    Their kv byte offsets are 32-bit signed: a kv of 2 GiB or more is outside them."""
     _, num_heads, d_qk = q.shape
     return (
         is_gfx950()
-        and _gfx950_kv_fits(kv)
+        and kv.numel() * kv.element_size() < 1 << 31
         and q.dtype == torch.bfloat16
         and kv.dtype == torch.bfloat16
         and d_qk == _DSV4_QK_DIM
@@ -222,6 +223,28 @@ class SparseMlaBwdDispatcher(AutoKernelDispatcher):
     @classmethod
     def make_key(cls, q, kv, topk_indices, attn_sink=None, has_rope=False, **kwargs):
         return (*q.shape, kv.shape[0], topk_indices.shape[1], q.dtype, attn_sink is not None, has_rope)
+
+
+def sparse_mla_require_bwd_backend(q, kv, topk_indices, kv_lora_rank: int, has_rope: bool) -> None:
+    """Raise at the forward when no backend can run the backward of this call. The has_rope form
+    has a forward on more backends than a backward, so the error would otherwise come from autograd."""
+    pinned = GlobalBackendManager.get_sparse_attn_backend(PrecisionType.BF16_FP16_FP32)
+    backends = SparseMlaBwdDispatcher._backends
+    if pinned is not None and pinned.backend is not None:
+        names = [pinned.backend] if pinned.backend in backends else []
+    else:
+        names = list(backends)
+    if not any(
+        backends[name].impl.can_handle(
+            q=q, kv=kv, topk_indices=topk_indices, kv_lora_rank=kv_lora_rank, has_rope=has_rope
+        )
+        for name in names
+    ):
+        raise ValueError(
+            f"sparse_mla_func(has_rope={has_rope}): no backend can handle the given inputs in the backward "
+            f"(q {tuple(q.shape)} {q.dtype}, kv {tuple(kv.shape)}, topk {topk_indices.shape[1]}, "
+            f"backends tried: {[b.name for b in names]}). Call it without gradients, or choose another backend."
+        )
 
 
 # =============================================================================

@@ -290,7 +290,7 @@ def _build_launcher(has_sink: bool, d_qk: int, xcd_chunk: int):
                 src_pe = row_id_pe * i32(D_QK) + pe_sw_col
                 _raw_dma_16(kv_rsrc, lds_pe_stage_base, src_pe, i32(0), 0)
 
-        # 1. Single-pass 100%-coalesced non-temporal Q DMA (aux=3) + direct NT Q_pe load + tile-0 topk
+        # 1. Q with one coalesced non-temporal load (aux=3), Q_pe with a direct non-temporal load, topk of tile 0
         idx_tmp = fx.make_rmem_tensor(fx.make_layout(1, 1), i32)
         fx.copy(load_32_i32, fx.slice(topk_buf, (None, lane_k32)), idx_tmp)
         idx_0 = Vec(idx_tmp.load())[0]
@@ -525,7 +525,7 @@ def _build_launcher(has_sink: bool, d_qk: int, xcd_chunk: int):
         l_final = _reduce4_sum(results[4])
         acc_final = [results[5 + dt] for dt in range_constexpr(32)]
 
-        # 3. Epilogue: fast rcp + 1-pass 100%-coalesced non-temporal 128-bit O CShuffle via 64 KB kv LDS
+        # 3. Epilogue: reciprocal, then O through the 64 KB kv LDS with coalesced non-temporal 128-bit stores
         head_ep = wave_id * i32(16) + lo
         if const_expr(HAS_SINK):
             sink_buf = fx.logical_divide(rocdl.make_buffer_tensor(Sink), fx.make_layout(1, 1))
