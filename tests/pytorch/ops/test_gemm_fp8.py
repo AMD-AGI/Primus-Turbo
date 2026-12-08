@@ -36,6 +36,7 @@ from primus_turbo.pytorch.core.utils import (
     build_ck,
     get_device_compute_capability,
     is_gfx950,
+    is_gfx1250,
 )
 from primus_turbo.pytorch.ops import gemm_fp8
 from primus_turbo.pytorch.ops.gemm_fp8 import _deter_use_nt_layout_gemm_in_bwd
@@ -816,6 +817,34 @@ def test_gemm_fp8_tensorwise_compile(monkeypatch, m, n, k, layout, nt_bwd, forma
     c_ref = (a0.T if trans_a else a0).float() @ (b0.T if trans_b else b0).float()
     snr_threshold = 25 if format == Format.E4M3 else 20
     assert compute_snr(c_ref, eager[0]) > snr_threshold
+
+
+# MX_BLOCKWISE needs NT; FlyDSL (MX's default backend) wants m, n, k multiples of 128 and at least 256.
+@pytest.mark.parametrize("m, n, k", [(256, 512, 256), (1024, 1536, 1024), (384, 640, 768)])
+@pytest.mark.parametrize("format", [Format.E4M3, Format.HYBRID])
+def test_gemm_fp8_mx_blockwise_compile(m, n, k, format):
+    """MX_BLOCKWISE on plain tensors stays in the graph: fullgraph compile of forward and backward, no graph break,
+    bit-identical to eager."""
+    mxfp8_supported, reason = check_mxfp8_support()
+    if not mxfp8_supported:
+        pytest.skip(reason)
+    if is_gfx1250():
+        pytest.skip("gfx1250's MX path stays outside the graph")
+    torch._dynamo.reset()
+    dtype = torch.bfloat16
+    a0 = torch.randn(m, k, dtype=dtype, device="cuda")
+    b0 = torch.randn(n, k, dtype=dtype, device="cuda")
+    grad_c = torch.randn(m, n, dtype=dtype, device="cuda")
+    config = Float8QuantConfig(
+        format=format, granularity=ScalingGranularity.MX_BLOCKWISE, block_size=MXFP8_BLOCK_SIZE
+    )
+
+    explained = torch._dynamo.explain(gemm_fp8)(a0, b0, False, True, dtype, config)
+    assert explained.graph_break_count == 0 and explained.graph_count == 1
+
+    eager = _gemm_fp8_fwd_bwd(gemm_fp8, a0, b0, grad_c, False, True, config)
+    compiled = _gemm_fp8_fwd_bwd(torch.compile(gemm_fp8, fullgraph=True), a0, b0, grad_c, False, True, config)
+    _assert_bitwise_equal(compiled, eager)
 
 
 @pytest.mark.parametrize("layout", ["NT", "NN"])
