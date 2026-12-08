@@ -780,7 +780,8 @@ def gemm_rs(
     ``[R_w, M]`` tensor or a pair of ``[R_w, G, 128]`` views, ``b`` ``[R_w, N]``; see ``split_k_wgrad``).
     ``wgrad`` runs on ``wgrad_s`` K slices dispatched after GEMM unit ``wgrad_at`` (default: behind the
     tail reduce, on ``wgrad_tail_splits``: the last output tiles on shorter slices); ``lead_wgrad``
-    ahead of everything, on K slices of about ``lead_wgrad_rows`` rows (default: ``wgrad_lead_splits``).
+    ahead of everything, on K slices of about ``lead_wgrad_rows`` rows (default: the fewest slices whose
+    tiles cover a quarter of the CUs).
 
     ``workspace`` is the group's ``CollectiveGemmWorkspace`` with banks of at least
     ``gemm_rs_bank_bytes(n * T, Cq, Ckv, dr, BM)``; ``flag_region`` is this call site's flag region
@@ -833,6 +834,14 @@ def gemm_rs(
         a, a1, b, d = wgrad_operands(*lead_wgrad)
         dw = lead_wgrad[2]
         tiles = wgrad_tiles(d["M"], d["N"], 1)
+        if lead_wgrad_rows is None:
+            # the fewest slices whose tiles cover a quarter of the CUs: the GEMM units behind them
+            # feed the reduce, and on half the CUs (``wgrad_lead_splits``) they hold it back.
+            # Measured, 8K-32K: Kimi-K2 -3..-10 % at 4 ranks (1 slice for 2) and -2..-9 % at 8 (2
+            # for 4), DeepSeek-V3 -4..+1 % at 8 (1 for 2); 36 tiles (Kimi-K2, 8 ranks, 1 slice) run
+            # longer than the rest of the launch: +24..+55 %
+            lead_s = max(1, min(ceildiv(num_cus // 4, tiles), num_cus // tiles))
+            lead_wgrad_rows = ceildiv(d["R"], lead_s)
         s, k_split = wgrad_lead_splits(d["R"], tiles, num_cus, lead_wgrad_rows)
         part = dw if s == 1 else dw.new_empty((s,) + tuple(dw.shape), dtype=torch.float32)
         # the split-K slices wait for each other: the first blocks of the grid, at most one per CU
