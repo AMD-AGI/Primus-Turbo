@@ -252,14 +252,14 @@ def get_offload_archs():
     if BUILD_JAX and "gfx1250" in arch_list:
         raise ValueError("The JAX backend is not supported on gfx1250.")
 
-    # Mixing gfx1250 with gfx942/gfx950 disables turbo/CK for the *entire* build,
-    # including the other archs. Warn so the degradation is not silent.
+    # CK is unsupported on gfx1250, so a mixed build disables CK for every target.
+    # Turbo remains enabled: its device kernels use per-device architecture guards.
     if "gfx1250" in arch_list and any(a in arch_list for a in ("gfx942", "gfx950")):
         warnings.warn(
             "Building for gfx1250 together with "
-            f"{sorted(set(arch_list) & {'gfx942', 'gfx950'})} disables the turbo (MFMA) and CK "
-            "backends for the whole build, including the non-gfx1250 archs. Build gfx1250 "
-            "separately from gfx942/gfx950 to keep turbo/CK enabled on those archs."
+            f"{sorted(set(arch_list) & {'gfx942', 'gfx950'})} disables the CK backend "
+            "for the whole build, including the non-gfx1250 archs. The Turbo backend "
+            "remains enabled with per-device architecture guards."
         )
 
     macro_arch_list = []
@@ -278,8 +278,7 @@ def ck_backend_enabled():
     """Whether the CK (ck_tile) GEMM backend is compiled into this build.
 
     CK is requested via PRIMUS_TURBO_BUILD_CK (enabled by default), but is force-disabled
-    on gfx1250 where the CK kernels are unsupported. Mirrors how the turbo backend is
-    skipped on gfx1250 (via the PRIMUS_TURBO_GFX1250 guard macro inside csrc).
+    on gfx1250 where the CK kernels are unsupported.
     """
     if not build_ck_backend():
         return False
