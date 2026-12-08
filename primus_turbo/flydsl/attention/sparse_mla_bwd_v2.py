@@ -77,6 +77,7 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
         t_start: fx.Int32,
         K_len: fx.Int32,
         scale: fx.Float32,
+        fill_empty: fx.Int32,
     ):
         v8bf_ty = Vec.make_type(8, fx.BFloat16)
 
@@ -197,7 +198,9 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
             if nk_slot < K_len:
                 nk_chk = fx.ptr_load(topk_tok + fx.Int64(nk_slot))
 
-            if vmask != fx.Int64(0):
+            # A tile whose slots are all -1 stores zeros when it runs. The closed-form dKV kernels read
+            # every slot without reading topk_indices, so their callers set fill_empty.
+            if (vmask != fx.Int64(0)) | (fill_empty != 0):
                 full_tile = next_start <= K_len
 
                 krs = [
@@ -311,14 +314,6 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
                         out_off = fx.Int64(k_g * H + h_c)
                         fx.generic_store(p_tok + out_off, vp8, nontemporal=True)
                         fx.generic_store(ds_tok + out_off, vd8, nontemporal=True)
-            else:
-                # The closed-form dKV kernels read every slot of P / dS without reading topk_indices.
-                for ph in range_constexpr(2):
-                    k_g = tile_start + (ph * 32 + wave * 8 + (lane // 8))
-                    if k_g < K_len:
-                        out_off = fx.Int64(k_g * H + h_c)
-                        fx.generic_store(p_tok + out_off, zero_v8bf, nontemporal=True)
-                        fx.generic_store(ds_tok + out_off, zero_v8bf, nontemporal=True)
 
             final_st = yield dq_acc + [nk_chk]
 
@@ -953,6 +948,7 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
         t_start: fx.Int32,
         K_len: fx.Int32,
         scale: fx.Float32,
+        fill_empty: fx.Int32,
     ):
         """4-wave (1 wave/SIMD = 512 vec regs/wave, 152 KB LDS, 0 spills) B_K=64 fused dQ + dKV_interm kernel.
 
@@ -1088,7 +1084,9 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
             if nk_slot < K_len:
                 nk_chk = fx.ptr_load(topk_tok + fx.Int64(nk_slot))
 
-            if vmask != fx.Int64(0):
+            # A tile whose slots are all -1 stores zeros when it runs. The closed-form dKV kernels read
+            # every slot without reading topk_indices, so their callers set fill_empty.
+            if (vmask != fx.Int64(0)) | (fill_empty != 0):
                 full_tile = next_start <= K_len
 
                 # 1. 1x16 burst K-load into k0_ptr
@@ -1294,17 +1292,6 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
                                     v8,
                                     nontemporal=True,
                                 )
-            else:
-                # The closed-form gathers read every slot of interm without reading topk_indices.
-                for dh in range_constexpr(2):
-                    for k16 in range_constexpr(8):
-                        k_slot = tile_start + k16 * 8 + epi_r_in_8
-                        if k_slot < K_len:
-                            fx.generic_store(
-                                interm_tok + fx.Int64(k_slot * D_V + wave * 128 + dh * 64 + epi_c_in_64),
-                                zero_v8bf,
-                                nontemporal=True,
-                            )
 
             final_st = yield dq_acc + [nk_chk]
 
@@ -1354,11 +1341,12 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
         t_chunk: fx.Int32,
         K_len: fx.Int32,
         scale: fx.Float32,
+        fill_empty: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
-        _bwd_dq_ds_p_kernel(Q, KV, O, dO, TopK, LSE, Delta, dQ, dS_out, P_out, t_start, K_len, scale).launch(
-            grid=(t_chunk, 1, 1), block=(256, 1, 1), stream=stream
-        )
+        _bwd_dq_ds_p_kernel(
+            Q, KV, O, dO, TopK, LSE, Delta, dQ, dS_out, P_out, t_start, K_len, scale, fill_empty
+        ).launch(grid=(t_chunk, 1, 1), block=(256, 1, 1), stream=stream)
 
     @flyc.jit
     def launch_fused(
@@ -1375,11 +1363,12 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
         t_chunk: fx.Int32,
         K_len: fx.Int32,
         scale: fx.Float32,
+        fill_empty: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
-        _bwd_fused_v2_kernel(Q, KV, O, dO, TopK, LSE, Delta, dQ, Interm, t_start, K_len, scale).launch(
-            grid=(t_chunk, 1, 1), block=(256, 1, 1), stream=stream
-        )
+        _bwd_fused_v2_kernel(
+            Q, KV, O, dO, TopK, LSE, Delta, dQ, Interm, t_start, K_len, scale, fill_empty
+        ).launch(grid=(t_chunk, 1, 1), block=(256, 1, 1), stream=stream)
 
     @flyc.jit
     def launch_dkv(
@@ -2491,6 +2480,7 @@ def sparse_mla_bwd_v2_swa(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
             T_len,
             K_len,
             float(scale),
+            1,
             stream,
         ),
     )
@@ -2559,6 +2549,7 @@ def sparse_mla_bwd_v2_cr128(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_
             T_len,
             K_len,
             float(scale),
+            1,
             stream,
         ),
     )
@@ -2606,6 +2597,7 @@ def run_fused_dq_interm(q, kv, o, do, topk_indices, lse, delta, dq, interm, scal
             T_len,
             K_len,
             float(scale),
+            1,
             fx.Stream(stream),
         ),
     )
@@ -2698,6 +2690,7 @@ def sparse_mla_bwd_v2_split(
                     t_chunk,
                     K_len,
                     float(scale),
+                    0,
                     stream,
                 ),
             )
@@ -2722,6 +2715,7 @@ def sparse_mla_bwd_v2_split(
                     t_chunk,
                     K_len,
                     float(scale),
+                    0,
                     stream,
                 ),
             )
