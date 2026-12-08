@@ -1674,6 +1674,88 @@ def build_partial_reduce(num_splits):
     return _b()
 
 
+def build_band_order(row_chunk):
+    """Put the window slots of every token in band order: slot s of token t holds token t - 127 + s, or -1.
+
+    The closed-form gathers take that order from the tensor shapes. A row may name its window tokens in any
+    order; one workgroup per token moves each of them to its band slot through LDS. FLAG[0] becomes 1 when a row
+    cannot take that order: a window slot names a row outside the window, two slots name the same token, or
+    (row_chunk > 128) pool slot b names a row other than pool row b or a block the token cannot see yet.
+    """
+    W = 128
+    allocator = SmemAllocator(None, arch=get_hip_arch(), global_sym_name="mla_bwd_band_order_smem")
+    lds_off = allocator._align(allocator.ptr, 16)
+    allocator.ptr = (
+        lds_off + 2 * (W + 1) * 4
+    )  # band slot -> index, band slot -> source slot; entry W is unused
+
+    @flyc.kernel(name="sparse_mla_bwd_band_order", known_block_size=[W, 1, 1])
+    def k_fn(TOPK: fx.Tensor, OUT: fx.Tensor, FLAG: fx.Tensor, T: fx.Int32, CR_POOL: fx.Int32):
+        i32_ty = Vec.make_type(1, fx.Int32)
+        lds = SmemPtr(allocator.get_base(), lds_off, fx.Int32.ir_type, shape=(2 * (W + 1),)).get()
+        token = fx.Index(gpu.block_idx.x)
+        slot = fx.Index(gpu.thread_idx.x)
+        nbytes = _raw(fx.Index(T) * fx.Index(row_chunk * 4))
+        in_rsrc = buffer_ops.create_buffer_resource(TOPK, max_size=False, num_records_bytes=nbytes)
+        out_rsrc = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=nbytes)
+        flag_rsrc = buffer_ops.create_buffer_resource(
+            FLAG, max_size=False, num_records_bytes=_raw(fx.Index(4))
+        )
+        row = token * fx.Index(row_chunk)
+        token_i = fx.Int32(token)
+        slot_i = fx.Int32(slot)
+
+        idx = fx.Int32(buffer_ops.buffer_load(in_rsrc, row + slot, vec_width=1, dtype=fx.Int32))
+        Vec.from_elements([fx.Int32(-1)], fx.Int32).store(lds, [slot])
+        gpu.barrier()
+        pos = idx - (token_i - fx.Int32(W - 1))
+        valid = ArithValue(idx >= fx.Int32(0))
+        in_window = ArithValue(ArithValue(pos >= fx.Int32(0)) & ArithValue(pos < fx.Int32(W)))
+        in_band = ArithValue(valid & in_window)
+        dst = fx.Index(in_band.select(pos, fx.Int32(W)))
+        Vec.from_elements([idx], fx.Int32).store(lds, [dst])
+        Vec.from_elements([slot_i], fx.Int32).store(lds, [fx.Index(W + 1) + dst])
+        gpu.barrier()
+        owner = fx.Int32(Vec.load(i32_ty, lds, [fx.Index(W + 1) + dst])[0])
+        outside = ArithValue(ArithValue(pos < fx.Int32(0)) | ArithValue(pos >= fx.Int32(W)))
+        bad = ArithValue(valid & ArithValue(outside | ArithValue(owner != slot_i)))
+        buffer_ops.buffer_store(
+            fx.Int32(Vec.load(i32_ty, lds, [slot])[0]),
+            out_rsrc,
+            (row + slot) * fx.Index(4),
+            offset_is_bytes=True,
+        )
+        if const_expr(row_chunk > W):
+            # Pool slots keep their place. The closed-form pool gather takes slot W + b of token i as pool row b,
+            # and only for i >= (b + 1) * CR_POOL - 1.
+            in_row = ArithValue(slot < fx.Index(row_chunk - W))
+            pidx = fx.Int32(
+                buffer_ops.buffer_load(in_rsrc, row + fx.Index(W) + slot, vec_width=1, dtype=fx.Int32)
+            )
+            pidx = fx.Int32(in_row.select(pidx, fx.Int32(-1)))
+            pvalid = ArithValue(pidx >= fx.Int32(0))
+            first_token = (slot_i + fx.Int32(1)) * CR_POOL - fx.Int32(1)
+            misplaced = ArithValue(ArithValue(pidx != T + slot_i) | ArithValue(token_i < first_token))
+            bad = ArithValue(bad | ArithValue(pvalid & misplaced))
+            buffer_ops.buffer_store(
+                pidx,
+                out_rsrc,
+                (row + fx.Index(W) + slot) * fx.Index(4),
+                mask=_raw(in_row),
+                offset_is_bytes=True,
+            )
+        buffer_ops.buffer_store(fx.Int32(1), flag_rsrc, fx.Index(0), mask=_raw(bad), offset_is_bytes=True)
+
+    @flyc.jit
+    def launch(TOPK, OUT, FLAG, T, CR_POOL, stream):
+        allocator.finalized = False
+        with ir.InsertionPoint(CompilationContext.get_current().gpu_module_body):
+            allocator.finalize()
+        k_fn(TOPK, OUT, FLAG, T, CR_POOL).launch(grid=(fx.Index(T), 1, 1), block=(W, 1, 1), stream=stream)
+
+    return _attach(launch)
+
+
 def build_gather_banded(num_waves=8, row_chunk=None):
     """Closed-form banded gather for the SWA local window (W=128); the inverse window map
     is closed-form so the whole CSR path is skipped. For kv=j, flat interm row =
@@ -2392,6 +2474,23 @@ def _get_gather_banded(row_chunk=None):
     return fn
 
 
+def _band_order(topk_indices, total_tokens, num_kv):
+    """``topk_indices`` with every token's window slots in band order, and whether every row could take it."""
+    topk = int(topk_indices.shape[1])
+    key = ("band_order", topk)
+    fn = _GATHER_CACHE.get(key)
+    if fn is None:
+        fn = build_band_order(topk)
+        _GATHER_CACHE[key] = fn
+    out = torch.empty_like(topk_indices)
+    flag = torch.zeros(1, dtype=torch.int32, device=topk_indices.device)
+    npool = int(num_kv) - int(total_tokens)
+    cr_pool = int(total_tokens) // npool if npool > 0 else 0
+    args = (topk_indices, out, flag, int(total_tokens), cr_pool, torch.cuda.current_stream())
+    _cached_run(_GATHER_CACHE, (key, "run"), fn, args)
+    return out, int(flag.item()) == 0
+
+
 def _get_gather_pool():
     fn = _GATHER_CACHE.get("pool")
     if fn is None:
@@ -2469,6 +2568,25 @@ def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
     has_sink = attn_sink is not None
     if has_sink:
         assert attn_sink.dtype == torch.float32 and attn_sink.shape == (num_heads,)
+
+    # The closed-form gathers take the window (and the cr128 pool) from the tensor shapes. Rows that name their
+    # window tokens in another order are put in band order first; rows that cannot take it use the CSR gather.
+    _npool_bwd = num_kv - total_tokens
+    is_cr0 = (num_kv == total_tokens) and (topk == 128)
+    is_cr128 = (
+        _npool_bwd > 0
+        and topk <= 256
+        and topk >= 128 + _npool_bwd
+        and total_tokens % _npool_bwd == 0
+        and (total_tokens // _npool_bwd) >= 64
+        and (total_tokens - total_tokens // _npool_bwd + 1) * topk * D * 2 < 2**32
+    )
+    if is_cr0 or is_cr128:
+        banded, in_band_order = _band_order(topk_indices, total_tokens, num_kv)
+        if in_band_order:
+            topk_indices = banded
+        else:
+            is_cr0 = is_cr128 = False
 
     # The CSR build is kept sequential (overlapping it on a side stream contends with the
     # compute kernels; the memory-bound sort + stream setup dominates the short flash path).
@@ -2585,21 +2703,8 @@ def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
     # cr=0 (pure SWA): num_kv==T and topk==W=128 -> use the closed-form banded gather
     # (skips the CSR argsort/bincount/cumsum + InvPtr/InvData buffers entirely; the
     # inverse window map is closed-form). Bit-exact vs the CSR path.
-    is_cr0 = (num_kv == total_tokens) and (topk == 128)
-    # FIX (dsv4 cr=4 small-seq dkv misdispatch): the cr=128 closed-form pool gather assumes a
-    # deterministic causal pool. A bare `topk<=256` also catches cr=4 (random pool) at small seq
-    # (S<=512 -> topk<=256) -> wrong dkv/dpool. Guard with the deterministic-pool condition the
-    # forward uses so cr=4 (pool_cr=4) falls through to the CSR gather. Production S=4096 already CSR.
-    # The pool gather also strides over every token after the first that sees a block, from one
-    # SRD base: that span has to stay below 4 GiB, else the CSR gather takes the shape.
-    _npool_bwd = num_kv - total_tokens
-    is_cr128 = (
-        _npool_bwd > 0
-        and topk <= 256
-        and total_tokens % _npool_bwd == 0
-        and (total_tokens // _npool_bwd) >= 64
-        and (total_tokens - total_tokens // _npool_bwd + 1) * topk * D * 2 < 2**32
-    )
+    # is_cr0 / is_cr128 were set above, with the rows checked: the cr=128 closed-form pool gather needs a
+    # deterministic causal pool, and its span from one SRD base has to stay below 4 GiB.
     if is_cr0:
         _gargs = (interm.reshape(-1, D), dkv, int(num_kv), int(total_tokens), stream)
         _cached_run(_GATHER_CACHE, "cb", _get_gather_banded(), _gargs)
