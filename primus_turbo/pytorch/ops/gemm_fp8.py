@@ -774,10 +774,10 @@ def gemm_fp8(
         - E5M2
 
     torch.compile: a TENSORWISE call, and an MX_BLOCKWISE call off gfx1250 with bf16 / fp16
-    operands, on plain tensors and without ``fuse_bgrad_accum_pattern``, is traced into the
-    caller's graph. Every other call (other granularities, gfx1250 MX, MX on other operand
-    dtypes, ``QuantizedTensor`` / ``QuantizedTensorPair`` inputs, fused gradient
-    accumulation) runs outside it, as a graph break.
+    operands and output, on plain tensors and without ``fuse_bgrad_accum_pattern``, is traced
+    into the caller's graph. Every other call (other granularities, gfx1250 MX, MX on other
+    operand or output dtypes, ``QuantizedTensor`` / ``QuantizedTensorPair`` inputs, fused
+    gradient accumulation) runs outside it, as a graph break.
 
     Example::
 
@@ -814,9 +814,11 @@ def gemm_fp8(
         and not is_gfx1250()
         and a.dtype in (torch.bfloat16, torch.float16)
         and b.dtype in (torch.bfloat16, torch.float16)
+        and (out_dtype or torch.promote_types(a.dtype, b.dtype)) in (torch.bfloat16, torch.float16)
     ):
         # On plain tensors the MX path builds no QuantizedTensor: its quantizes and GEMMs are registered ops, so
-        # it stays in the caller's graph. gfx1250 keeps the untraced path.
+        # it stays in the caller's graph. gfx1250 keeps the untraced path, and so does an output dtype the MX
+        # GEMMs do not write (the output gradient has that dtype).
         assert a.ndim == 2, "Only 2D tensors are supported"
         assert b.ndim == 2, "Only 2D tensors are supported"
         if out_dtype is None:
