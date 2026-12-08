@@ -33,7 +33,7 @@ pip3 install --no-build-isolation "primus-turbo[pytorch]" \
     --extra-index-url https://amd-agi.github.io/Primus-Turbo/simple/
 
 # Pin a specific version
-pip3 install --no-build-isolation "primus-turbo[pytorch]==0.7.0" \
+pip3 install --no-build-isolation "primus-turbo[pytorch]==0.8.0" \
     --extra-index-url https://amd-agi.github.io/Primus-Turbo/simple/
 ```
 

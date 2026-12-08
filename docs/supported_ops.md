@@ -164,6 +164,9 @@ JAX support is under active development. `primus_turbo.jax.lax`:
 | `rmsnorm` | ✅ / ✅ |
 | `quantize_fp8`, `dequantize_fp8` | ✅ / – |
 | `moe.moe_dispatch`, `moe.moe_combine` (DeepEP intra- and inter-node) | ✅ / ✅ |
+| `moe.moe_dispatch_fp8` (FP8 E4M3 tokens with 1x128-block scales, bf16 gradient; hidden % 128) | ✅ / ✅ |
+| `moe.permute`, `moe.unpermute` (routing weights applied in the permute) | ✅ / ✅ |
+| `moe.permute_preprocess` | ✅ / – (index helper) |
 
 ## 5. Appendix: backends per operator
 

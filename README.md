@@ -8,7 +8,7 @@
 
 ## 🔍 What's Primus-Turbo?
 
-**Primus-Turbo** is a high-performance operator library for large-scale model training on AMD GPUs. Built on ROCm, it gives PyTorch optimized GEMM, attention, grouped GEMM, MoE, low-precision (FP8 / MXFP8 / MXFP4) and compute–communication overlap kernels, and JAX the grouped GEMM, RMSNorm, FP8 and DeepEP kernels for MoE training, each with forward and backward.
+**Primus-Turbo** is a high-performance acceleration library dedicated to large-scale model training on AMD GPUs. Built and optimized for the AMD ROCm platform, it covers the full training stack — including core compute operators (GEMM, Attention, GroupedGEMM), communication primitives ([DeepEP](./docs/features/deep_ep.md)), fused MoE layers ([MegaMoE](./docs/features/mega_moe.md)), low-precision computation (FP8, [MXFP4](./docs/features/mxfp4.md)), and compute–communication overlap kernels.
 
 <p align="center">
   <img src="docs/images/Primus-Turbo-Architecture.svg" width="820" alt="Primus-Turbo architecture: PyTorch and JAX frontends, training operators, backend dispatch, kernel backends, ROCm and supported GPUs"/>
@@ -34,20 +34,20 @@ Every operator's precisions, per-GPU support and kernel backends are in **[Scope
 
 ## 🚀 What's New
 
-**Latest release · [v0.7.0](https://github.com/AMD-AGI/Primus-Turbo/releases/tag/v0.7.0) · November 18, 2026.** Adds BF16 [MegaMoE](./docs/features/mega_moe.md) and [DeepEP](./docs/features/deep_ep.md) V1 / V2 on MI455X, GPT-OSS support in MegaMoE, and Ulysses GEMM + all-to-all fusion on MI355X.
+**Latest release · [v0.8.0](https://github.com/AMD-AGI/Primus-Turbo/releases/tag/v0.8.0) · December 8, 2026.** Adds [fused collective GEMM](./docs/features/fused_collective_gemm.md) and collective-fused attention on MI355X, MXFP8 training, Muse Spark attention and ZeroEP on MI455X, [flex attention](./docs/flex_attention.md), fused DiT block ops for FLUX and Wan, and grouped GEMM and DeepEP for JAX MaxText MoE training.
 
-**On main since v0.7.0**
+**In v0.8.0**
 
+- **Dec 8 · Fused DiT block ops for Wan on MI355X.** QK RMSNorm across heads + RoPE, the FFN down-projection with its gated residual, and single-pass backwards for the `[B, S, H]` LayerNorm family. [PR #745](https://github.com/AMD-AGI/Primus-Turbo/pull/745)
+- **Dec 7 · DeepEP for JAX MaxText training.** Intra- and internode dispatch / combine with FP8 dispatch, MoE permute and remat-friendly handles. [PR #754](https://github.com/AMD-AGI/Primus-Turbo/pull/754)
 - **Dec 7 · ZeroEP on MI455X.** The SDMA engines move token rows between ranks, and dispatch writes straight into expert-contiguous buffers for the grouped GEMM. [PR #769](https://github.com/AMD-AGI/Primus-Turbo/pull/769)
 - **Dec 2 · [Flex attention](./docs/flex_attention.md) on MI300X and MI355X.** Custom score and mask functions fused into the kernels, forward and backward, without `torch.compile`. [PR #564](https://github.com/AMD-AGI/Primus-Turbo/pull/564)
 - **Dec 1 · Muse Spark attention on MI455X.** Head dim 64 and the causal sliding window on the FlyDSL attention kernels. [PR #738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)
 - **Dec 1 · MXFP8 training on MI455X.** FlyDSL kernels for dense GEMM, grouped GEMM, grouped MLP and staged [MegaMoE](./docs/features/mega_moe.md). [PR #738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)
 - **Nov 28 · Ulysses all-to-all fused into attention on MI355X.** `ulysses_mega_attn` runs the all-to-alls and causal attention as one kernel, forward and backward. [PR #708](https://github.com/AMD-AGI/Primus-Turbo/pull/708)
 - **Nov 28 · MLA attention on MI355X.** `flash_attn_func` runs the DeepSeek-V3 / Kimi-K2 MLA head dims (q / k 192, v 128) on FlyDSL kernels. [PR #707](https://github.com/AMD-AGI/Primus-Turbo/pull/707)
-- **Nov 26 · All-gather-KV context parallelism fused into attention on MI355X.** `flash_attn_agkv_func` runs the K / V all-gather and the gradient reduce-scatter inside the attention kernels. [PR #696](https://github.com/AMD-AGI/Primus-Turbo/pull/696)
-- **Nov 19–26 · FP8 GEMM groundwork for diffusion transformers.** Tensorwise `gemm_fp8` traced by `torch.compile` without graph breaks, a per-model FP8 backend choice, and amax from the tensorwise cast. [PR #662](https://github.com/AMD-AGI/Primus-Turbo/pull/662), [#663](https://github.com/AMD-AGI/Primus-Turbo/pull/663), [#698](https://github.com/AMD-AGI/Primus-Turbo/pull/698)
 
-[Release changelog](./CHANGELOG.md#v070--20261118) · [Full update history](./docs/history.md)
+[Release changelog](./CHANGELOG.md#v080--20261208) · [Full update history](./docs/history.md)
 
 ## 📦 Quick Start
 
@@ -75,7 +75,7 @@ docker pull rocm/jax-training:maxtext-v26.8   # JAX ecosystem
 pip3 install "amd-aiter @ git+https://github.com/ROCm/aiter.git@v0.1.24.post1"
 pip3 install --no-build-isolation "primus-turbo[pytorch]" \
     --extra-index-url https://amd-agi.github.io/Primus-Turbo/simple/
-# Pin a version with "primus-turbo[pytorch]==0.7.0"
+# Pin a version with "primus-turbo[pytorch]==0.8.0"
 ```
 
 > [!IMPORTANT]
