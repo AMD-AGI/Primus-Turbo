@@ -52,9 +52,11 @@ int64_t GetCKGroupedGemmFP8VariableKWorkspaceSize(int32_t group_num);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(QuantizeFP8TensorwiseHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(DequantizeFP8TensorwiseHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(QuantizeFP8RowwiseHandler);
+XLA_FFI_DECLARE_HANDLER_SYMBOL(QuantizeFP8TensorwiseRowsHandler);
 
 int64_t GetQuantizeFP8TensorwiseWorkspaceSize(int64_t n);
 int64_t GetQuantizeFP8RowwiseWorkspaceSize(const std::vector<int64_t> &shape, int64_t axis);
+int64_t GetQuantizeFP8TensorwiseRowsWorkspaceSize();
 
 //==================================================================
 //  DeepEP
@@ -68,5 +70,17 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(MoECombinePerProcessHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEInternodeDispatchPerProcessHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEInternodeCachedDispatchPerProcessHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEInternodeCombinePerProcessHandler);
+
+//==================================================================
+//  MoE permute / unpermute
+//==================================================================
+XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEPermutePreprocessHandler);
+XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEPermuteHandler);
+XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEUnpermuteHandler);
+
+//==================================================================
+//  Rows past a device-side count
+//==================================================================
+XLA_FFI_DECLARE_HANDLER_SYMBOL(ZeroRowsFromHandler);
 
 } // namespace primus_turbo::jax

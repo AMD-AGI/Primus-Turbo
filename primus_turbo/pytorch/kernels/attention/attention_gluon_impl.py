@@ -14,10 +14,13 @@ from numbers import Real
 from typing import Optional, Tuple
 
 import torch
+from torch._C._functorch import peek_interpreter_stack as _functorch_interpreter_stack
+from torch.utils._python_dispatch import _len_torch_dispatch_stack
 
 _RAW_MODULE = "primus_turbo.gluon.attention.f16_fa_gfx950_rotated_4cluster"
 _RAW_BACKWARD_MODULE = "primus_turbo.gluon.attention.flash_attn_bwd_gfx950"
-_BACKWARD_HEAD_DIM = 128
+# (QK head dim, V head dim) pairs the backward kernels cover.
+_BACKWARD_HEAD_DIMS = ((128, 128), (192, 128))
 _BACKWARD_SEQ_MULTIPLE = 256
 # The backward kernels address each tensor with signed 32-bit byte offsets from one batch entry.
 _BACKWARD_MAX_BATCH_ENTRY_BYTES = 2**31
@@ -98,11 +101,15 @@ def flash_attn_gluon_backward_unsupported_reason(
     q, k, v, softmax_scale=None, causal=False, deterministic=False
 ) -> Optional[str]:
     """Why a forward on these ``[b, s, h, d]``-shaped tensors cannot be followed by the Gluon
-    backward, or None. The forward kernel covers more than the backward one does: the backward
-    is head dim 128 only, self-attention lengths in multiples of 256, and the default scale."""
+    backward, or None. The forward kernel covers more than the backward ones do: the backward
+    is head dim 128, or QK head dim 192 with V head dim 128 (as many query heads as KV heads),
+    self-attention lengths in multiples of 256, and the default scale."""
     head_dim = q.shape[-1]
-    if head_dim != _BACKWARD_HEAD_DIM or k.shape[-1] != head_dim or v.shape[-1] != head_dim:
-        return f"head dim must be {_BACKWARD_HEAD_DIM}, got {head_dim}"
+    if k.shape[-1] != head_dim or (head_dim, v.shape[-1]) not in _BACKWARD_HEAD_DIMS:
+        return (
+            f"head dims (QK, V) must be one of {_BACKWARD_HEAD_DIMS}, "
+            f"got ({head_dim}, {k.shape[-1]}, {v.shape[-1]})"
+        )
     seqlen = q.shape[1]
     if k.shape[1] != seqlen:
         return f"query and key sequence lengths must match, got {seqlen} and {k.shape[1]}"
@@ -110,6 +117,8 @@ def flash_attn_gluon_backward_unsupported_reason(
         return f"sequence length must be a positive multiple of {_BACKWARD_SEQ_MULTIPLE}, got {seqlen}"
     if q.shape[2] % k.shape[2]:
         return f"query heads ({q.shape[2]}) must be a multiple of KV heads ({k.shape[2]})"
+    if head_dim == 192 and q.shape[2] != k.shape[2]:
+        return f"QK head dim 192 needs as many query heads as KV heads, got {q.shape[2]} and {k.shape[2]}"
     if softmax_scale is not None:
         if not isinstance(softmax_scale, Real) or isinstance(softmax_scale, bool):
             return f"softmax_scale must be a number, got {softmax_scale!r}"
@@ -141,19 +150,22 @@ def _validate_gluon_inputs(q, k, v, qkv_format):
         raise ValueError(f"q, k, and v storage does not match public qkv_format={qkv_format!r}")
 
 
-@_custom_op(
-    "primus_turbo::flash_attn_gluon_forward",
-    mutates_args=(),
-    device_types="cuda",
-)
-def _flash_attn_gluon_forward_op(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    softmax_scale: float,
-    causal: bool,
-    qkv_format: str,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+def _eager(*tensors) -> bool:
+    """Whether a kernel can be launched on these tensors directly, skipping the custom op.
+
+    The op exists so that tracing sees one opaque node: torch.compile and export, fake
+    tensors, dispatch modes (make_fx) and functorch transforms all need it.  A plain eager
+    call needs none of that, and the op's dispatch costs 17-28 us, which is a tenth of a
+    small backward.
+    """
+    if torch.compiler.is_compiling() or torch.jit.is_tracing():
+        return False
+    if _len_torch_dispatch_stack() != 0 or _functorch_interpreter_stack() is not None:
+        return False
+    return all(type(t) is torch.Tensor for t in tensors)
+
+
+def _flash_attn_gluon_forward_eager(q, k, v, softmax_scale, causal, qkv_format):
     with torch.cuda.device(q.device):
         # The raw API has no stream argument: Triton reads PyTorch's implicit current
         # stream. Resolve it after selecting q's device and keep it live across import/JIT
@@ -180,15 +192,35 @@ def _flash_attn_gluon_forward_op(
         return out, lse
 
 
+@_custom_op(
+    "primus_turbo::flash_attn_gluon_forward",
+    mutates_args=(),
+    device_types="cuda",
+)
+def _flash_attn_gluon_forward_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    softmax_scale: float,
+    causal: bool,
+    qkv_format: str,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    return _flash_attn_gluon_forward_eager(q, k, v, softmax_scale, causal, qkv_format)
+
+
 @_flash_attn_gluon_forward_op.register_fake
 def _flash_attn_gluon_forward_op_fake(q, k, v, softmax_scale, causal, qkv_format):
     raw_q = q if qkv_format == "bshd" else q.transpose(1, 2)
-    raw_out = torch.empty_strided(
-        raw_q.shape,
-        raw_q.stride(),
-        dtype=raw_q.dtype,
-        device=raw_q.device,
-    )
+    if v.shape[-1] == q.shape[-1]:
+        raw_out = torch.empty_strided(
+            raw_q.shape,
+            raw_q.stride(),
+            dtype=raw_q.dtype,
+            device=raw_q.device,
+        )
+    else:
+        # V narrower than Q/K: the output has V's head dim and is contiguous in the raw layout.
+        raw_out = raw_q.new_empty((*raw_q.shape[:-1], v.shape[-1]))
     out = raw_out if qkv_format == "bshd" else raw_out.transpose(1, 2)
     lse = q.new_empty((q.shape[0], q.shape[2], q.shape[1]), dtype=torch.float32)
     return out, lse
@@ -204,6 +236,8 @@ def flash_attn_gluon_forward_impl(
 ):
     _validate_gluon_inputs(q, k, v, qkv_format)
     scale = q.shape[-1] ** -0.5 if softmax_scale is None else float(softmax_scale)
+    if _eager(q, k, v):
+        return _flash_attn_gluon_forward_eager(q, k, v, scale, bool(causal), qkv_format)
     return _flash_attn_gluon_forward_op(q, k, v, scale, bool(causal), qkv_format)
 
 
@@ -226,20 +260,7 @@ def _kernel_can_read(tensor):
     return span * tensor.element_size() <= _BACKWARD_MAX_BATCH_ENTRY_BYTES
 
 
-@_custom_op(
-    "primus_turbo::flash_attn_gluon_backward",
-    mutates_args=(),
-    device_types="cuda",
-)
-def _flash_attn_gluon_backward_op(
-    dout: torch.Tensor,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    out: torch.Tensor,
-    lse: torch.Tensor,
-    causal: bool,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _flash_attn_gluon_backward_eager(dout, q, k, v, out, lse, causal):
     with torch.cuda.device(q.device):
         # As in the forward: Triton reads PyTorch's implicit current stream.
         _caller_stream = torch.cuda.current_stream(q.device)
@@ -259,6 +280,23 @@ def _flash_attn_gluon_backward_op(
         return dq.transpose(1, 2), dk.transpose(1, 2), dv.transpose(1, 2)
 
 
+@_custom_op(
+    "primus_turbo::flash_attn_gluon_backward",
+    mutates_args=(),
+    device_types="cuda",
+)
+def _flash_attn_gluon_backward_op(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    causal: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _flash_attn_gluon_backward_eager(dout, q, k, v, out, lse, causal)
+
+
 @_flash_attn_gluon_backward_op.register_fake
 def _flash_attn_gluon_backward_op_fake(dout, q, k, v, out, lse, causal):
     return tuple(torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device) for t in (q, k, v))
@@ -266,4 +304,6 @@ def _flash_attn_gluon_backward_op_fake(dout, q, k, v, out, lse, causal):
 
 def flash_attn_gluon_backward_impl(dout, q, k, v, out, lse, causal=False):
     """(dq, dk, dv) for the q/k/v/out/lse of one ``flash_attn_gluon_forward_impl`` call."""
+    if _eager(dout, q, k, v, out, lse):
+        return _flash_attn_gluon_backward_eager(dout, q, k, v, out, lse, bool(causal))
     return _flash_attn_gluon_backward_op(dout, q, k, v, out, lse, bool(causal))
