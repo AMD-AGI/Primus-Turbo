@@ -152,7 +152,7 @@ Correctness gates: bf16/fp16 `rtol=atol=1e-2`, fp32 `1e-4` (allclose tolerances 
 
 ## Additional References
 
-- `README.md` — quick start, install, packaging
+- `README.md` — overview and quick start; `docs/install.md` — install from source, development, tests, packaging
 - `docs/examples.md` — per-operator API usage (GEMM, Attention, GroupedGEMM, FP8/FP4, Backend/AutoTune)
 - `benchmark/README.md`, `benchmark/accuracy/README.md` — DeepEP bench, cross-platform accuracy
 - `CONTRIBUTING.md` — branch naming and commit conventions
