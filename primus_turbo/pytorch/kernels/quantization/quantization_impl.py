@@ -566,6 +566,43 @@ def quant_fp8_blockwise_segment_m_row_col_impl_meta(
     )
 
 
+@torch.library.custom_op("primus_turbo::quantize_mxfp8_dual_impl", mutates_args=(), device_types="cuda")
+def quantize_mxfp8_dual_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    scaling_recipe: ScalingRecipe,
+    scaling_recipe_for_trans: ScalingRecipe,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """FlyDSL dual-cast MXFP8 quantize of a 2D [M, K] or 3D [B, M, K] bf16 / fp16 input, as a registered op.
+
+    Returns (row fp8 [.., M, Kp], row E8M0 scale [.., M, Kp // 32], col fp8 [.., K, Mp], col E8M0 scale
+    [.., K, Mp // 32]) with Kp = ceil(K / 128) * 128 and Mp = ceil(M / 128) * 128, the layout of the HIP
+    ``quantize_mxfp8_dual``. Only the recipes ``quantize_mxfp8_impl`` sends to FlyDSL reach it (no shuffled
+    scales or outputs); ``use_2d_block`` is honored on both sides.
+    """
+    x = x.contiguous()
+    row_2d, col_2d = scaling_recipe.use_2d_block, scaling_recipe_for_trans.use_2d_block
+    if x.ndim == 3:
+        out = quant_mxfp8_raw_batched(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
+    else:
+        out = quant_mxfp8_raw(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
+    # fresh, contiguous outputs, as the fake describes them
+    return tuple(t.contiguous() for t in out)
+
+
+@quantize_mxfp8_dual_impl.register_fake
+def _quantize_mxfp8_dual_impl_fake(x, out_dtype, scaling_recipe, scaling_recipe_for_trans):
+    *lead, m, k = x.shape
+    mp, kp = (m + 127) // 128 * 128, (k + 127) // 128 * 128
+    e8m0 = torch.float8_e8m0fnu
+    return (
+        x.new_empty((*lead, m, kp), dtype=out_dtype),
+        x.new_empty((*lead, m, kp // MXFP8_BLOCK_SIZE), dtype=e8m0),
+        x.new_empty((*lead, k, mp), dtype=out_dtype),
+        x.new_empty((*lead, k, mp // MXFP8_BLOCK_SIZE), dtype=e8m0),
+    )
+
+
 def quantize_mxfp8_impl(
     x: torch.Tensor,
     out_dtype: torch.dtype,
@@ -621,12 +658,8 @@ def quantize_mxfp8_impl(
             and not scaling_recipe_for_trans.shuffle_out
         )
         if fly_ok:
-            x = x.contiguous()
-            row_2d = scaling_recipe.use_2d_block
-            col_2d = scaling_recipe_for_trans.use_2d_block
-            if x.ndim == 3:
-                return quant_mxfp8_raw_batched(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
-            return quant_mxfp8_raw(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
+            # A registered op (with a fake), so torch.compile traces through the FlyDSL launch.
+            return quantize_mxfp8_dual_impl(x, out_dtype, scaling_recipe, scaling_recipe_for_trans)
         return torch.ops.primus_turbo_cpp_extension.quantize_mxfp8_dual(
             x,
             out_dtype,
