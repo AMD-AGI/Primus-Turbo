@@ -487,10 +487,16 @@ def test_gemm_fp4_mx_blockwise_torch_compile_backward(m, n, k, dtype):
     def fp4_gemm(x, w):
         return gemm_fp4(x, w, trans_a, trans_b, dtype, config)
 
-    compiled = torch.compile(fp4_gemm)
+    torch._dynamo.reset()
+    explained = torch._dynamo.explain(fp4_gemm)(a.detach(), b.detach())
+    assert explained.graph_break_count == 0 and explained.graph_count == 1
+
+    eager = _fp4_fwd_bwd(fp4_gemm, a.detach(), b.detach(), torch.ones(m, n, dtype=dtype, device=device))
+    compiled = torch.compile(fp4_gemm, fullgraph=True)
     c = compiled(a, b)
     c.backward(torch.ones_like(c))
     torch.cuda.synchronize()
+    _assert_bitwise_equal((c.detach(), a.grad, b.grad), eager)
 
     assert c.shape == c_ref.shape
     assert a.grad is not None and a.grad.shape == a_ref.grad.shape
@@ -505,6 +511,150 @@ def test_gemm_fp4_mx_blockwise_torch_compile_backward(m, n, k, dtype):
     assert compute_snr(b_ref.grad, b.grad) > snr_threshold, "compiled b_grad_snr too low"
 
     GlobalBackendManager.reset()
+
+
+def _fp4_fwd_bwd(fn, a0, b0, grad_c):
+    a = a0.clone().requires_grad_(True)
+    b = b0.clone().requires_grad_(True)
+    c = fn(a, b)
+    c.backward(grad_c)
+    return c.detach(), a.grad, b.grad
+
+
+def _assert_bitwise_equal(got, expected, names=("out", "a.grad", "b.grad")):
+    for name, x, y in zip(names, got, expected):
+        assert torch.equal(x, y), f"{name} differs"
+
+
+def _skip_unless_traced_mx4():
+    from primus_turbo.pytorch.core.low_precision import check_mxfp4_support
+    from primus_turbo.pytorch.core.utils import is_gfx1250
+
+    ok, reason = check_mxfp4_support()
+    if not ok:
+        pytest.skip(reason)
+    if is_gfx1250():
+        pytest.skip("gfx1250's MX path stays outside the graph")
+
+
+def _mx4_config(**kw):
+    return Float4QuantConfig(
+        granularity=ScalingGranularity.MX_BLOCKWISE, format=Format.E2M1_X2, block_size=32, scale_dtype=ScaleDtype.E8M0, **kw
+    )
+
+
+# (m, n, k): FlyDSL dual quantize on both operands; a row count the FlyDSL dual does not take (the HIP dual);
+# a K that is not a 256-multiple (the FlyDSL dual's row output on a padded pitch)
+MX4_COMPILE_SHAPES = [(256, 512, 256), (272, 512, 512), (384, 640, 384)]
+
+
+@pytest.mark.parametrize("m, n, k", MX4_COMPILE_SHAPES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("backend", [None, BackendType.HIPBLASLT, BackendType.FLYDSL])
+@pytest.mark.parametrize("scale_rounding_mode", [0, 1])
+def test_gemm_fp4_mx_compile(m, n, k, dtype, backend, scale_rounding_mode):
+    """MXFP4 gemm_fp4 on plain tensors stays in the graph: one graph, no break, and a fullgraph compile of forward and
+    backward is bit-identical to eager."""
+    _skip_unless_traced_mx4()
+    if backend == BackendType.FLYDSL and m % 64:
+        pytest.skip("the FlyDSL MXFP4 GEMM does not take this row count (eager or compiled)")
+    GlobalBackendManager.reset()
+    if backend is not None:
+        GlobalBackendManager.set_gemm_backend(backend)
+    GlobalBackendManager.set_auto_tune(False)
+    try:
+        torch._dynamo.reset()
+        torch.manual_seed(0)
+        config = _mx4_config(scale_rounding_mode=scale_rounding_mode)
+        a0 = torch.randn(m, k, dtype=dtype, device="cuda")
+        b0 = torch.randn(n, k, dtype=dtype, device="cuda")
+        grad_c = torch.randn(m, n, dtype=dtype, device="cuda")
+
+        def fn(x, w):
+            return gemm_fp4(x, w, False, True, dtype, config)
+
+        explained = torch._dynamo.explain(fn)(a0, b0)
+        assert explained.graph_break_count == 0 and explained.graph_count == 1
+        eager = _fp4_fwd_bwd(fn, a0, b0, grad_c)
+        _assert_bitwise_equal(_fp4_fwd_bwd(torch.compile(fn, fullgraph=True), a0, b0, grad_c), eager)
+    finally:
+        GlobalBackendManager.reset()
+
+
+def test_gemm_fp4_mx_compile_dynamic_m():
+    """With M dynamic, one graph serves several token counts, each bit-identical to eager."""
+    from torch._dynamo.utils import counters
+
+    _skip_unless_traced_mx4()
+    torch._dynamo.reset()
+    counters.clear()
+    n, k, dtype = 512, 256, torch.bfloat16
+    config = _mx4_config()
+    b0 = torch.randn(n, k, dtype=dtype, device="cuda")
+
+    def fn(x, w):
+        return gemm_fp4(x, w, False, True, dtype, config)
+
+    compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+    for m in (384, 640, 1152):  # never equal to N or K, so duck sizing adds no M == K guard
+        a0 = torch.randn(m, k, dtype=dtype, device="cuda")
+        grad_c = torch.randn(m, n, dtype=dtype, device="cuda")
+        eager = _fp4_fwd_bwd(fn, a0, b0, grad_c)
+        _assert_bitwise_equal(_fp4_fwd_bwd(compiled, a0, b0, grad_c), eager)
+    assert counters["stats"]["unique_graphs"] == 1
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [dict(use_gradient_sr=True), dict(use_preshuffle=True), dict(out_dtype=torch.float32)],
+    ids=["gradient_sr", "preshuffle", "fp32_out"],
+)
+def test_gemm_fp4_mx_untraced_cases_break_the_graph(kw, monkeypatch):
+    """Stochastic rounding (a host-side seed per call), preshuffled operands (the HIP dual quantize's meta function
+    is stricter than its kernel) and an fp32 output keep the untraced (``torch._dynamo.disable``) path; the plain
+    case does not."""
+    import sys
+
+    mod = sys.modules["primus_turbo.pytorch.ops.gemm_fp4"]  # the package re-exports the function under this name
+    _skip_unless_traced_mx4()
+    calls = []
+
+    def _untraced(a, b, *args):
+        calls.append(args)
+        return a.new_zeros(a.shape[0], b.shape[0])
+
+    monkeypatch.setattr(mod, "_gemm_fp4_untraced", _untraced)
+    monkeypatch.setattr(mod, "_gemm_fp4_dispatch", lambda a, b, *args: a.new_ones(a.shape[0], b.shape[0]))
+    out_dtype = kw.pop("out_dtype", torch.bfloat16)
+    a = torch.randn(256, 256, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(512, 256, dtype=torch.bfloat16, device="cuda")
+    gemm_fp4(a, b, False, True, out_dtype, _mx4_config(**kw))
+    assert len(calls) == 1
+    gemm_fp4(a, b, False, True, torch.bfloat16, _mx4_config())
+    assert len(calls) == 1
+
+
+def test_gemm_fp4_mx_captures_and_replays_under_cuda_graphs():
+    """mode="reduce-overhead": the MXFP4 GEMM is captured in CUDA graphs (no cudagraph skip) and every replay, on fresh
+    inputs, is bit-identical to eager, forward and backward."""
+    from torch._dynamo.utils import counters
+
+    _skip_unless_traced_mx4()
+    torch._dynamo.reset()
+    counters.clear()
+    config = _mx4_config()
+
+    def fn(x, w):
+        return gemm_fp4(x, w, False, True, torch.bfloat16, config)
+
+    compiled = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
+    for step in range(4):  # warm-up, record, then replays
+        torch.manual_seed(100 + step)
+        a0 = torch.randn(384, 512, dtype=torch.bfloat16, device="cuda")
+        b0 = torch.randn(256, 512, dtype=torch.bfloat16, device="cuda")
+        grad_c = torch.randn(384, 256, dtype=torch.bfloat16, device="cuda")
+        _assert_bitwise_equal(_fp4_fwd_bwd(compiled, a0, b0, grad_c), _fp4_fwd_bwd(fn, a0, b0, grad_c))
+    assert counters["inductor"]["cudagraph_skips"] == 0
 
 
 # ---------------------------------------------------------------------------
