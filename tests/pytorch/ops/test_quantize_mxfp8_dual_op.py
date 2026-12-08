@@ -34,7 +34,7 @@ def test_the_fake_describes_the_shapes_on_meta(shape, row_2d, col_2d):
     *lead, m, k = shape
     mp, kp = -(-m // 128) * 128, -(-k // 128) * 128
     x = torch.empty(shape, dtype=torch.bfloat16, device="meta")
-    out = torch.ops.primus_turbo.quantize_mxfp8_dual_impl(x, float8_e4m3, *_recipes(row_2d, col_2d))
+    out = torch.ops.primus_turbo.quantize_mxfp8_dual_impl(x, float8_e4m3, row_2d, col_2d)
     assert [tuple(t.shape) for t in out] == [
         (*lead, m, kp),
         (*lead, m, kp // MXFP8_BLOCK_SIZE),
@@ -68,10 +68,10 @@ def test_the_fake_matches_the_real_outputs(shape, row_2d, col_2d):
 
     torch.manual_seed(0)
     x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
-    real = torch.ops.primus_turbo.quantize_mxfp8_dual_impl(x, float8_e4m3, *_recipes(row_2d, col_2d))
+    real = torch.ops.primus_turbo.quantize_mxfp8_dual_impl(x, float8_e4m3, row_2d, col_2d)
     with FakeTensorMode() as mode:
         fake = torch.ops.primus_turbo.quantize_mxfp8_dual_impl(
-            mode.from_tensor(x), float8_e4m3, *_recipes(row_2d, col_2d)
+            mode.from_tensor(x), float8_e4m3, row_2d, col_2d
         )
     for r, f in zip(real, fake):
         assert (r.shape, r.dtype, r.stride()) == (f.shape, f.dtype, f.stride())

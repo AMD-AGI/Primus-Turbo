@@ -28,7 +28,10 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import (
     gemm_fp8_impl,
     mx1250_gemm_direct,
 )
-from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp8_impl
+from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
+    quantize_mxfp8_dual_impl,
+    quantize_mxfp8_impl,
+)
 from primus_turbo.pytorch.ops.quantization import (
     quantize_fp8,
     quantize_fp8_with_trans,
@@ -553,6 +556,24 @@ def _mx1250_gemm(a, a_scale_inv, trans_a, b, b_scale_inv, trans_b, out_dtype, tr
     return res if out is None else _get_dummy_wgrad(out.shape, out_dtype)
 
 
+def _mx_quantize_dual(x, fp8_dtype, block_size, recipe, recipe_t, row_use_2d_block, col_use_2d_block):
+    """The dual-cast MXFP8 quantize of the MX GEMM. Under torch.compile (plain bf16 / fp16 operands off gfx1250, the
+    only calls ``gemm_fp8`` traces) it calls the registered op with the recipes' ``use_2d_block`` flags directly:
+    traced code cannot read the fields of the opaque ``ScalingRecipe``. Eager calls keep ``quantize_mxfp8_impl``,
+    which reaches the same kernel."""
+    if torch.compiler.is_compiling():
+        return quantize_mxfp8_dual_impl(x, fp8_dtype, row_use_2d_block, col_use_2d_block)
+    return quantize_mxfp8_impl(
+        x,
+        fp8_dtype,
+        None,
+        block_size,
+        with_trans=True,
+        scaling_recipe=recipe,
+        scaling_recipe_for_trans=recipe_t,
+    )
+
+
 class FP8GemmMXFunction(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -602,14 +623,8 @@ class FP8GemmMXFunction(torch.autograd.Function):
                 )
             a_col, a_col_scale = a_t.qdata, a_t.scale_inv
         else:
-            a_row, a_row_scale, a_col, a_col_scale = quantize_mxfp8_impl(
-                a,
-                fp8_dtype,
-                None,
-                block_size,
-                with_trans=True,
-                scaling_recipe=a_scaling_recipe,
-                scaling_recipe_for_trans=a_t_scaling_recipe,
+            a_row, a_row_scale, a_col, a_col_scale = _mx_quantize_dual(
+                a, fp8_dtype, block_size, a_scaling_recipe, a_t_scaling_recipe, False, False
             )
 
         if isinstance(b, QuantizedTensor):
@@ -626,14 +641,8 @@ class FP8GemmMXFunction(torch.autograd.Function):
                 )
             b_col, b_col_scale = b_t.qdata, b_t.scale_inv
         else:
-            b_row, b_row_scale, b_col, b_col_scale = quantize_mxfp8_impl(
-                b,
-                fp8_dtype,
-                None,
-                block_size,
-                with_trans=True,
-                scaling_recipe=b_scaling_recipe,
-                scaling_recipe_for_trans=b_scaling_recipe,
+            b_row, b_row_scale, b_col, b_col_scale = _mx_quantize_dual(
+                b, fp8_dtype, block_size, b_scaling_recipe, b_scaling_recipe, True, True
             )
 
         # NT layout
@@ -673,14 +682,8 @@ class FP8GemmMXFunction(torch.autograd.Function):
 
         # Dual-cast grad_out: one kernel emits both the row-wise (grad_a, NN->NT) and
         # col-wise (grad_b, TN->NT) directions -- no second single-direction pass.
-        g_row, g_row_scale, g_col, g_col_scale = quantize_mxfp8_impl(
-            grad_out,
-            grad_out_dtype,
-            None,
-            ctx.config.block_size,
-            with_trans=True,
-            scaling_recipe=g_scaling_recipe,
-            scaling_recipe_for_trans=g_scaling_recipe,
+        g_row, g_row_scale, g_col, g_col_scale = _mx_quantize_dual(
+            grad_out, grad_out_dtype, ctx.config.block_size, g_scaling_recipe, g_scaling_recipe, False, False
         )
 
         grad_a = (_mx1250_gemm if mx1250 else gemm_fp8_impl)(
@@ -802,7 +805,13 @@ def gemm_fp8(
         if out_dtype is None:
             out_dtype = torch.promote_types(a.dtype, b.dtype)
         return FP8GemmTensorFunction.apply(a, b, None, None, trans_a, trans_b, out_dtype, config, None)
-    if plain and config.granularity == ScalingGranularity.MX_BLOCKWISE and not is_gfx1250():
+    if (
+        plain
+        and config.granularity == ScalingGranularity.MX_BLOCKWISE
+        and not is_gfx1250()
+        and a.dtype in (torch.bfloat16, torch.float16)
+        and b.dtype in (torch.bfloat16, torch.float16)
+    ):
         # On plain tensors the MX path builds no QuantizedTensor: its quantizes and GEMMs are registered ops, so
         # it stays in the caller's graph. gfx1250 keeps the untraced path.
         assert a.ndim == 2, "Only 2D tensors are supported"
