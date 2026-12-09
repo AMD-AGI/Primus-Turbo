@@ -576,6 +576,24 @@ def gemm_a2a_bank_bytes(M, N, BM):
     return ceildiv(M, BM) * BM * N * 2
 
 
+def gemm_a2a_fwd_bm(M, N, K, num_ranks, num_cus, BN=256):
+    """GEMM tile rows of a launch without wgrad (forward QKV), 128 or 256.
+
+    256-row tiles run ~15 % faster but double the first wave the pulls wait behind and the last-wave
+    tail. They pay where the GEMM, not the exchange, paces the launch -- GEMM / exchange time grows
+    with K * n, the exchange spreading over n - 1 links (0.9 here is Llama3.1-8B at n = 8) -- from 1.5
+    waves of them on (32K n = 8: Llama3.1-70B 707 -> 631 us, Llama3.1-8B 272 -> 260 us; 16K n = 4:
+    Llama3.1-70B 729 -> 681 us; one wave, 16K n = 8: 368 -> 402 us), and from three waves of 8192
+    rows on unless the exchange is far ahead (32K n = 4: MiniMax-M2.5 740 -> 697 us; Qwen3-30B
+    416 -> 438 us, 64K 788 -> 807 us; GLM-4.7 16K n = 4, 3.5 waves of 4096 rows: 660 -> 689 us).
+    A single peer's link paces every launch: 128 rows (n = 2, 16K: -3..-6 %, 32K: -1..-2.5 %)."""
+    tiles = ceildiv(M, 256) * ceildiv(N, BN)
+    ratio = K * num_ranks * (3.97e-5 if num_ranks <= 4 else 2.98e-5)
+    gemm_paced = ratio >= 0.9 and 2 * tiles >= 3 * num_cus
+    many_waves = ratio >= 0.4 and M >= 8192 and tiles >= 3 * num_cus
+    return 256 if num_ranks > 2 and (gemm_paced or many_waves) else 128
+
+
 def gemm_a2a(
     a,
     b,
