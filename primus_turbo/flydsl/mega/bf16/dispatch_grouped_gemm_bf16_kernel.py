@@ -754,6 +754,10 @@ def dispatch_grouped_gemm_bf16_flydsl_kernel(
     return output, symm.dispatch_token_buffer, handle
 
 
+# comm blocks of the dispatch-only launch: nothing else runs in it, so the largest of the tuned counts
+_NUM_DISPATCH_CU_DISPATCH_ONLY = 64
+
+
 def dispatch_only_bf16_flydsl_kernel(x: torch.Tensor, handle: DispatchHandle) -> torch.Tensor:
     """Dispatch ``x`` by ``handle`` and return the dispatch token buffer it lands in, in receive order
     (``handle.pool_row_to_recv_token`` maps pool rows to it), once every sender's rows have landed: the
@@ -767,7 +771,9 @@ def dispatch_only_bf16_flydsl_kernel(x: torch.Tensor, handle: DispatchHandle) ->
     num_experts_per_rank = int(symm.num_experts) // int(symm.num_ranks)
     # no GEMM runs: any device tensor fills the weight and output arguments
     placeholder = handle.num_tile_blocks
-    _compiled_dispatch_grouped_gemm(
+    # not autotuned: a rank on the post norm's skewed path calls this while the others run the fused launch, and
+    # its trial launches would wait for rows the peers send once
+    _compiled_dispatch_grouped_gemm.fn(
         x.contiguous().view(torch.int32),
         handle.expert_send_dst_rank,
         handle.expert_send_count,
@@ -801,6 +807,8 @@ def dispatch_only_bf16_flydsl_kernel(x: torch.Tensor, handle: DispatchHandle) ->
         out_fp16=False,
         num_ranks=int(symm.num_ranks),
         rank=int(symm.rank),
+        num_dispatch_cu=_NUM_DISPATCH_CU_DISPATCH_ONLY,
+        nt_vmcnt=3,
         num_experts=int(symm.num_experts),
         num_max_tokens_per_rank=int(symm.num_max_tokens_per_rank),
         num_topk=int(symm.num_topk),
