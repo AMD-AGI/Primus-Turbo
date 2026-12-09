@@ -106,14 +106,15 @@ def run_launcher(launcher, *args, **kwargs):
     ``launch_key``. A launcher that is not ``@flyc.jit`` (a plain Python closure) is called as is.
 
     A positional call with no ``kwargs`` skips the signature bind; trailing parameters with a
-    default may be left out of it. The process-wide cache keeps every launcher it ran alive: a
+    default may be left out of it. Under CUDA-graph capture this calls the launcher as is, as a
+    compiled object regresses there. The process-wide cache keeps every launcher it ran alive: a
     launcher built per shape by an evicting builder takes ``run_launcher_cached`` instead."""
     run_launcher_cached(_COMPILED, launcher, *args, **kwargs)
 
 
 def run_launcher_cached(cache: dict, launcher, *args, **kwargs):
     """``run_launcher`` into the caller's ``cache``, which goes when the caller drops it."""
-    if not isinstance(launcher, JitFunction):
+    if not isinstance(launcher, JitFunction) or torch.cuda.is_current_stream_capturing():
         return launcher(*args, **kwargs)
     _, _, defaults = _spec(launcher)
     if kwargs:
