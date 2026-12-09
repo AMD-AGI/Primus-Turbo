@@ -13,6 +13,10 @@ import torch
 
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager
 from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
+    GroupedGEMMVariableKFlyDSLBackend,
+    GroupedGEMMVariableKSegmentsFlyDSLBackend,
+)
 from primus_turbo.pytorch.ops import grouped_gemm
 from tests.pytorch.ops.test_grouped_gemm import (
     _poison_alloc_pool,
@@ -341,6 +345,45 @@ def test_grouped_gemm_segments_flydsl_fused_grad_accum(segments, shape, trans_b)
     for s, g in zip(segs, b_ref.main_grad.split(segments)):
         assert s.grad_added_to_main_grad is True
         torch.testing.assert_close(s.main_grad, g, rtol=0.0, atol=0.0)
+
+
+# Past gfx950's 64 groups, up to gfx1250's cap (224: Kimi K3.1 Pro's experts a GPU at EP4), with 4 replica slots in
+# a second segment. A pinned backend raises where it declines, so these also show the FlyDSL gate takes them.
+FLYDSL_MANY_GROUPS = [(124, 4), (220, 4)]
+
+
+@needs_gfx1250
+@pytest.mark.parametrize("segments", FLYDSL_MANY_GROUPS, ids=["G128", "G224"])
+@pytest.mark.parametrize("trans_b", [True, False])
+def test_grouped_gemm_segments_flydsl_many_groups(segments, trans_b):
+    test_grouped_gemm_segments_flydsl(segments, FLYDSL_SHAPES[0], torch.bfloat16, trans_b, num_zero=2)
+
+
+@needs_gfx1250
+@pytest.mark.parametrize("segments", FLYDSL_MANY_GROUPS, ids=["G128", "G224"])
+@pytest.mark.parametrize("trans_b", [True, False])
+def test_grouped_gemm_segments_flydsl_fused_grad_accum_many_groups(segments, trans_b):
+    test_grouped_gemm_segments_flydsl_fused_grad_accum(segments, FLYDSL_SHAPES[0], trans_b)
+
+
+@needs_gfx1250
+def test_grouped_gemm_segments_flydsl_variable_k_group_cap():
+    """The segment wgrad takes as many groups as the one-tensor wgrad, ``MAX_G_GFX1250``, and no more."""
+    pytest.importorskip("flydsl")
+    cap = GroupedGEMMVariableKFlyDSLBackend.MAX_G_GFX1250
+    out_m, out_n, avg_m = 2048, 1536, 512
+    for G in (cap, cap + 1):
+        group_lens = torch.full((G,), avg_m, dtype=torch.int64, device="cuda")
+        group_offs = torch.cat([group_lens.new_zeros(1), group_lens.cumsum(0)])
+        a = torch.empty(G * avg_m, out_m, device="cuda", dtype=torch.bfloat16)
+        b = torch.empty(G * avg_m, out_n, device="cuda", dtype=torch.bfloat16)
+        out = list(torch.empty(G, out_m, out_n, device="cuda").split([G - 4, 4]))
+        args = (a, b, group_lens, group_offs, True, False, False, None)
+        handled = GroupedGEMMVariableKSegmentsFlyDSLBackend.can_handle(
+            *args, inplace_add_to_out=True, out=out
+        )
+        assert handled == (G <= cap), G
+        assert handled == GroupedGEMMVariableKFlyDSLBackend.can_handle(*args), G
 
 
 def _variable_k_inputs(G, avg_m, out_m, out_n):
