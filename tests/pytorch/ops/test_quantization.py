@@ -1660,3 +1660,25 @@ def test_quantize_mxfp4_dual_flydsl_refuses_inputs_it_cannot_take():
     ):
         with pytest.raises(ValueError, match="2D bf16"):
             torch.ops.primus_turbo.quantize_mxfp4_dual_flydsl(x, torch.float4_e2m1fn_x2, False, True, False, False, 0)
+
+
+@mxfp4_dual_gpu
+@pytest.mark.parametrize("shape", [(176, 352), (272, 512), (256, 256), (3, 176, 160)], ids=lambda s: "x".join(map(str, s)))
+@pytest.mark.parametrize("shuffle", [False, True], ids=["plain", "shuffled"])
+def test_hip_quantize_mxfp4_dual_meta_matches_the_kernel(shape, shuffle):
+    """The HIP dual's meta function accepts what its kernel accepts (shuffled outputs at row counts whose half is not a
+    multiple of 32 included) and describes its outputs exactly, so torch.compile can trace it."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from primus_turbo.pytorch.core.low_precision import MXFP4_PADDING_ALIGN_SIZE
+
+    torch.manual_seed(0)
+    x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    # the activation recipe (RHT on the column side) and gemm_fp4's preshuffle flags
+    args = (torch.float4_e2m1fn_x2, MXFP4_PADDING_ALIGN_SIZE, False, False, False, False, False, True)
+    flags = (shuffle, False, shuffle, shuffle, 0)
+    real = torch.ops.primus_turbo_cpp_extension.quantize_mxfp4_dual(x, *args, *flags)
+    with FakeTensorMode() as mode:
+        fake = torch.ops.primus_turbo_cpp_extension.quantize_mxfp4_dual(mode.from_tensor(x), *args, *flags)
+    for r, f in zip(real, fake):
+        assert (r.shape, r.dtype, r.stride()) == (f.shape, f.dtype, f.stride())

@@ -295,9 +295,8 @@ class FP4GemmMXFunction(torch.autograd.Function):
     reason=(
         "FP4 GEMM on QuantizedTensor / QuantizedTensorPair inputs reads their inner tensors (data / scale_inv) "
         "inside its autograd.Function.forward; Dynamo cannot recover Python sources for those graph-internal "
-        "inner tensors. Stochastic rounding draws a host-side seed per call. Preshuffled operands (the HIP dual "
-        "quantize's meta function is stricter than its kernel), fused gradient accumulation and gfx1250 also stay "
-        "outside the graph."
+        "inner tensors. Stochastic rounding draws a host-side seed per call. Fused gradient accumulation and "
+        "gfx1250 also stay outside the graph."
     ),
 )
 def _gemm_fp4_untraced(
@@ -373,10 +372,10 @@ def gemm_fp4(
         - E2M1_X2
 
     torch.compile: a call on plain bf16 / fp16 tensors with a bf16 / fp16 output, without
-    ``fuse_bgrad_accum_pattern``, ``use_gradient_sr`` or ``use_preshuffle`` and off gfx1250, is
-    traced into the caller's graph. Every other call (``QuantizedTensor`` /
-    ``QuantizedTensorPair`` inputs, fused gradient accumulation, stochastic rounding,
-    preshuffled operands, gfx1250, other dtypes) runs outside it, as a graph break.
+    ``fuse_bgrad_accum_pattern`` or ``use_gradient_sr`` and off gfx1250, is traced into the
+    caller's graph (preshuffled operands included). Every other call (``QuantizedTensor`` /
+    ``QuantizedTensorPair`` inputs, fused gradient accumulation, stochastic rounding, gfx1250,
+    other dtypes) runs outside it, as a graph break.
 
     Example::
 
@@ -401,7 +400,6 @@ def gemm_fp4(
         and config.granularity == ScalingGranularity.MX_BLOCKWISE
         and fuse_bgrad_accum_pattern is None
         and not config.use_gradient_sr
-        and not config.use_preshuffle
         and not is_gfx1250()
         and a.dtype in half
         and b.dtype in half
