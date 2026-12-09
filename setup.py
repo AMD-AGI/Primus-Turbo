@@ -598,10 +598,10 @@ if __name__ == "__main__":
     # expected >=`0.5.0`, got `0.3.4.1`") -- a runtime failure far from its cause.
     # 0.4.* is excluded because the kernels here were never ported to or validated on
     # that line (0.2.4 -> 0.3.4.1 was #544; aiter itself skipped 0.4.2 -> 0.5.0).
-    # NOTE: the gfx1250 attention kernels carry their own, tighter requirement in
-    # primus_turbo/flydsl/attention/gfx1250/flydsl_version.py and will decline (and
-    # let the dispatcher fall back) on a flydsl this range admits but that one does
-    # not. Widen FLYDSL_REQUIREMENT there only after re-validating on gfx1250 hardware.
+    # NOTE: the gfx1250 attention kernels carry their own requirement in
+    # primus_turbo/flydsl/attention/gfx1250/flydsl_version.py and decline (letting the
+    # dispatcher fall back) on a flydsl outside it. It is this range today, validated on
+    # MI455X; widen either one only after re-validating those kernels on gfx1250 hardware.
     install_requires.append("flydsl>=0.3.4.1,!=0.4.*,<0.6")
 
     # TODO(ruibin): Triton 3.7.0 does not support gfx1250, so we skip its

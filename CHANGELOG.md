@@ -52,6 +52,10 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 - AITER `v0.1.31.post1`, which pins FlyDSL 0.5.5, is the version CI, the benchmarks and the release
   are tested with, instead of `v0.1.24.post1` (FlyDSL 0.3.4.1) ([#636](https://github.com/AMD-AGI/Primus-Turbo/pull/636)).
+- The FlyDSL attention kernels on MI455X take FlyDSL 0.5: their requirement is now the package's
+  `flydsl>=0.3.4.1,!=0.4.*,<0.6` instead of 0.3.4.x only, under which they declined every call on
+  the FlyDSL 0.5 that AITER v0.1.29.post1 and later install. Their numeric tests pass on MI455X
+  under 0.3.4.1 and 0.5.0 to 0.5.5 ([#636](https://github.com/AMD-AGI/Primus-Turbo/pull/636)).
 
 ### Known issues
 
