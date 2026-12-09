@@ -42,25 +42,6 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   for the whole mixed build ([#790](https://github.com/AMD-AGI/Primus-Turbo/pull/790)).
 - BF16 grouped GEMM on MI455X: the NT launcher raises on `nt_half=1` with `nt_c1=0`, which wrote
   wrong output under skewed routing; no shipped key uses that combination ([#786](https://github.com/AMD-AGI/Primus-Turbo/pull/786)).
-- FlyDSL 0.5: the FlyDSL launches no longer retrace their kernel on every call. A direct `@flyc.jit`
-  call on 0.5 recreates the MLIR context and retraces, milliseconds of host time per launch; the
-  launches now go through compiled objects cached per launcher and argument signature
-  (`primus_turbo/flydsl/utils/launch_cache.py`). Flex attention forward+backward on MI300X takes
-  0.5 ms of host time instead of 429 ms ([#636](https://github.com/AMD-AGI/Primus-Turbo/pull/636)).
-
-### Compatibility
-
-- AITER `v0.1.31.post1`, which pins FlyDSL 0.5.5, is the version CI, the benchmarks and the release
-  are tested with, instead of `v0.1.24.post1` (FlyDSL 0.3.4.1) ([#636](https://github.com/AMD-AGI/Primus-Turbo/pull/636)).
-- The FlyDSL attention kernels on MI455X take FlyDSL 0.5: their requirement is now the package's
-  `flydsl>=0.3.4.1,!=0.4.*,<0.6` instead of 0.3.4.x only, under which they declined every call on
-  the FlyDSL 0.5 that AITER v0.1.29.post1 and later install. Their numeric tests pass on MI455X
-  under 0.3.4.1 and 0.5.0 to 0.5.5 ([#636](https://github.com/AMD-AGI/Primus-Turbo/pull/636)).
-
-### Known issues
-
-- On FlyDSL 0.5.3, the DiT QK-norm RoPE backward with `bias_grad` on MI355X spills 3 VGPRs to
-  scratch inside its token loop; 0.3.4.1 and 0.5.5 do not ([#636](https://github.com/AMD-AGI/Primus-Turbo/pull/636)).
 
 ## v0.8.0 — 2026/12/08
 
