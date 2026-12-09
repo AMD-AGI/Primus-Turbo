@@ -232,6 +232,68 @@ jobs:
           path: coverage_data_pytorch
           if-no-files-found: warn
 
+  build-multiarch-scope:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Only HIP sources and the build configuration reach the fat binary: a PR that changes none of them
+          # skips the multi-arch build. A failed lookup runs it.
+          run=1
+          if [[ "${{ github.event_name }}" == "pull_request" ]] &&
+            files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename') &&
+            [[ -n "${files}" ]] &&
+            ! grep -qP '^(csrc|tools|3rdparty)/|^(setup\.py|pyproject\.toml|requirements\.txt|\.gitmodules)$|^\.github/workflows/ci\.yaml$' <<< "${files}"; then
+            run=0
+          fi
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+
+  build-multiarch-cpu:
+    name: build-multiarch (CPU only, gfx942;gfx950;gfx1250)
+    needs: [code-lint, build-multiarch-scope]
+    # Informational, not a required check for merging. Gated on the 'ci:gpu' label for PRs
+    # because it runs on a self-hosted runner; it needs no GPU and no secrets.
+    if: >-
+      needs.build-multiarch-scope.outputs.run == '1' &&
+      (github.event_name != 'pull_request' ||
+       contains(github.event.pull_request.labels.*.name, 'ci:gpu'))
+    # Compiles and links the gfx942, gfx950 and gfx1250 device code into one fat binary,
+    # which catches arch-specific code that is not guarded from the other targets' device passes.
+    runs-on: turbo-safe-mi355
+    timeout-minutes: 90
+    steps:
+      - name: Clean stale submodule checkout
+        run: rm -rf "${GITHUB_WORKSPACE}/3rdparty" "${GITHUB_WORKSPACE}/.git/modules"
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+      - name: Build for gfx942;gfx950;gfx1250
+        run: |
+          # Same venv layering as the gfx950 build: the runner may not write the image's Python environment.
+          export HOME="${RUNNER_TEMP}"
+          image_site=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+          python3 -m venv "${RUNNER_TEMP}/build-venv"
+          source "${RUNNER_TEMP}/build-venv/bin/activate"
+          echo "${image_site}" > "$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")/image.pth"
+          pip3 install -r requirements.txt
+          GPU_ARCHS="gfx942;gfx950;gfx1250" PRIMUS_TURBO_FRAMEWORK="PYTORCH" \
+            pip3 install --no-build-isolation --no-deps -e ".[pytorch]" -v
+      - name: Check every target is in the kernels library
+        run: |
+          lib=$(find primus_turbo -name 'libprimus_turbo_kernels.so' | head -n 1)
+          [[ -n "${lib}" ]] || { echo "::error::libprimus_turbo_kernels.so was not built"; exit 1; }
+          for arch in gfx942 gfx950 gfx1250; do
+            grep -qa "amdgcn-amd-amdhsa--${arch}" "${lib}" ||
+              { echo "::error::${lib} has no ${arch} code object"; exit 1; }
+          done
+
   gfx950-scope:
     runs-on: ubuntu-latest
     permissions:
