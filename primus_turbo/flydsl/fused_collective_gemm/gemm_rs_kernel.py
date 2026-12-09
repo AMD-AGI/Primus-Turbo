@@ -722,6 +722,24 @@ def gemm_rs_trace_len(T, num_ranks, Cq, Ckv, BM=256, BN=256, RB=None, num_wgrad_
     return 2 * (ceildiv(num_ranks * T, BM) * (Cq // BN + Ckv // BN + 1) + ceildiv(T, RB) + num_wgrad_tiles)
 
 
+# MI355X: us per element of K of a 256 x 256 GEMM tile, and bytes per us a rank's reduce pulls
+_TILE_US_PER_K = 0.0255
+_REDUCE_BYTES_PER_US = 50e3
+
+
+def gemm_rs_default_bm(T, Cq, Ckv, hl, dn, dr, dv, num_ranks, num_cus, wgrads, BN=256):
+    """Tile rows. A launch without weight gradients whose GEMMs need well under the time of the reduce
+    is paced by the reduce, which cannot start before the first wave of GEMM units ends: 128-row
+    tiles end it in half the time (Kimi-K2 dgrad, 16K / 32K: -6..-8 % at 4 ranks, -2..-5 % at 8,
+    -2..-9 % at 2). Launches paced by the GEMMs lose 8-35 % to them, and with weight gradients in the
+    launch they gain nothing. Ratios measured: 0.5 (Kimi-K2) and 1.0 (DeepSeek-V3); nothing in
+    between was run."""
+    tiles_k = Cq // BN * hl * (dn + dr) + Ckv // BN * hl * (dn + dv)
+    gemm_us = ceildiv(num_ranks * T, 256) * tiles_k * _TILE_US_PER_K / num_cus
+    reduce_us = T * (Cq + Ckv + dr) * 2 / _REDUCE_BYTES_PER_US
+    return 128 if not wgrads and gemm_us < 0.8 * reduce_us else 256
+
+
 def gemm_rs(
     gq,
     gk,
@@ -737,12 +755,12 @@ def gemm_rs(
     dr,
     dv,
     flag_region,
-    BM=256,
+    BM=None,
     BN=256,
     RB=None,
     num_lead=None,
-    num_red_cu=16,
-    num_tail_red=16,
+    num_red_cu=None,
+    num_tail_red=None,
     trace=None,
     wgrad=None,
     wgrad_s=None,
@@ -755,14 +773,16 @@ def gemm_rs(
     heads, transposed), ``wk_t`` [Ckv + dr, hl * (dn + dr)] (``B'`` transposed) and ``wv_t`` [Ckv, hl *
     dv]. Writes this rank's rows of the summed latent gradients, ``d_q_latent`` [T, Cq] and
     ``d_kv_latent`` [T, Ckv + dr]. ``num_lead`` GEMM blocks (default: one per CU) go ahead of the
-    ``num_red_cu`` reduce blocks, ``num_tail_red`` more follow the last GEMM block. ``trace`` (debug):
+    ``num_red_cu`` reduce blocks, ``num_tail_red`` more follow the last GEMM block (defaults: 16 each, 8
+    each with a single peer unless the reduce paces the launch). ``trace`` (debug):
     an int64 tensor of ``gemm_rs_trace_len(...)`` entries receiving the ``s_memrealtime`` timeline.
 
     ``wgrad=(a, b, dw)`` / ``lead_wgrad=(a, b, dw)`` also compute ``dw = a^T @ b`` in the launch (``a`` a
     ``[R_w, M]`` tensor or a pair of ``[R_w, G, 128]`` views, ``b`` ``[R_w, N]``; see ``split_k_wgrad``).
     ``wgrad`` runs on ``wgrad_s`` K slices dispatched after GEMM unit ``wgrad_at`` (default: behind the
     tail reduce, on ``wgrad_tail_splits``: the last output tiles on shorter slices); ``lead_wgrad``
-    ahead of everything, on K slices of about ``lead_wgrad_rows`` rows (default: ``wgrad_lead_splits``).
+    ahead of everything, on K slices of about ``lead_wgrad_rows`` rows (default: the fewest slices whose
+    tiles cover a quarter of the CUs).
 
     ``workspace`` is the group's ``CollectiveGemmWorkspace`` with banks of at least
     ``gemm_rs_bank_bytes(n * T, Cq, Ckv, dr, BM)``; ``flag_region`` is this call site's flag region
@@ -778,9 +798,23 @@ def gemm_rs(
     assert tuple(wv_t.shape) == (Ckv, hl * dv) and d_kv_latent.shape[0] == T
     tensors = (gq, gk, gv, wq_t, wk_t, wv_t, d_q_latent, d_kv_latent)
     assert all(t.is_contiguous() for t in tensors)
+    num_cus = torch.cuda.get_device_properties(gq.device).multi_processor_count
+    wgrads = wgrad is not None or lead_wgrad is not None
+    paced_bm = gemm_rs_default_bm(T, Cq, Ckv, hl, dn, dr, dv, num_ranks, num_cus, wgrads, BN)
+    if BM is None:
+        BM = paced_bm if RB is None or RB <= paced_bm else 256
+    # reduce blocks ahead of / behind the GEMM units: 16 each; with a single peer 8 each unless the
+    # reduce paces the launch (2 ranks, 16K / 32K: DeepSeek-V3 dgrad -2..-8 %, Kimi-K2 dgrad + wgrad
+    # -4..-6 %, DeepSeek-V3 dgrad + wgrad -1 %; Kimi-K2 dgrad +3 % with 8, so it keeps 16)
+    red_cu = 8 if num_ranks == 2 and paced_bm == 256 else 16
+    num_tail_red = red_cu if num_tail_red is None else num_tail_red
+    if num_ranks >= 8 and paced_bm == 128:
+        # seven peers and a launch the reduce paces: 24 blocks ahead of the GEMM units (8 ranks,
+        # Kimi-K2 dgrad: -9 % at 32K, -2 % at 16K; 4 ranks: +1 %; GEMM-paced launches: +1..+3 %)
+        red_cu = 24
+    num_red_cu = red_cu if num_red_cu is None else num_red_cu
     if RB is None:
         RB = _default_rb(num_ranks, BM)
-    num_cus = torch.cuda.get_device_properties(gq.device).multi_processor_count
     if num_lead is None:
         # reduce blocks dispatch once the first GEMM wave retires: nothing is ready to sum before that
         num_lead = num_cus
@@ -810,6 +844,14 @@ def gemm_rs(
         a, a1, b, d = wgrad_operands(*lead_wgrad)
         dw = lead_wgrad[2]
         tiles = wgrad_tiles(d["M"], d["N"], 1)
+        if lead_wgrad_rows is None:
+            # the fewest slices whose tiles cover a quarter of the CUs: the GEMM units behind them
+            # feed the reduce, and on half the CUs (``wgrad_lead_splits``) they hold it back.
+            # Measured, 8K-32K: Kimi-K2 -3..-10 % at 4 ranks (1 slice for 2) and -2..-9 % at 8 (2
+            # for 4), DeepSeek-V3 -4..+1 % at 8 (1 for 2); 36 tiles (Kimi-K2, 8 ranks, 1 slice) run
+            # longer than the rest of the launch: +24..+55 %
+            lead_s = max(1, min(ceildiv(num_cus // 4, tiles), num_cus // tiles))
+            lead_wgrad_rows = ceildiv(d["R"], lead_s)
         s, k_split = wgrad_lead_splits(d["R"], tiles, num_cus, lead_wgrad_rows)
         part = dw if s == 1 else dw.new_empty((s,) + tuple(dw.shape), dtype=torch.float32)
         # the split-K slices wait for each other: the first blocks of the grid, at most one per CU
