@@ -41,6 +41,7 @@ from flydsl._mlir.dialects import vector as _vector
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import ArithValue
 
+from primus_turbo.flydsl.deep_ep.launch_cache import run_launcher
 from primus_turbo.flydsl.utils.buffer_ops import (
     buffer_load,
     buffer_store,
@@ -436,7 +437,8 @@ def flydsl_gated_residual_adaln_fwd(
     x1_img, y_img, x1_txt, y_txt = (torch.empty_like(t) for t in (x_img, x_img, x_txt, x_txt))
     n_rows = batch * (n_img + n_txt)
     stats = torch.empty((n_rows, 2), device=x_img.device, dtype=torch.float32)
-    _compiled_fwd(
+    run_launcher(
+        _compiled_fwd,
         x_img,
         a_img,
         g_img,
@@ -452,14 +454,14 @@ def flydsl_gated_residual_adaln_fwd(
         x1_txt,
         y_txt,
         stats,
-        c=c,
-        n_rows=n_rows,
-        n_img_rows=batch * n_img,
-        s_img=n_img,
-        s_txt=n_txt,
-        mod_stride=g_img.stride(0),
-        eps=float(eps),
-        stream=torch.cuda.current_stream(x_img.device),
+        c,
+        n_rows,
+        batch * n_img,
+        n_img,
+        n_txt,
+        g_img.stride(0),
+        float(eps),
+        torch.cuda.current_stream(x_img.device),
     )
     return x1_img, y_img, x1_txt, y_txt, stats
 
@@ -476,7 +478,8 @@ def flydsl_gated_residual_adaln_bwd(
     dx_img, da_img, dx_txt, da_txt = (torch.empty_like(t) for t in (x_img, x_img, x_txt, x_txt))
     n_rows = batch * (n_img + n_txt)
     part = torch.empty((n_rows // BWD_ROWS, N_SUMS * c), device=x_img.device, dtype=torch.float32)
-    _compiled_bwd(
+    run_launcher(
+        _compiled_bwd,
         gy_img,
         gx_img,
         x_img,
@@ -495,12 +498,12 @@ def flydsl_gated_residual_adaln_bwd(
         da_txt,
         stats,
         part,
-        c=c,
-        n_rows=n_rows,
-        n_img_rows=batch * n_img,
-        s_img=n_img,
-        s_txt=n_txt,
-        mod_stride=g_img.stride(0),
-        stream=torch.cuda.current_stream(x_img.device),
+        c,
+        n_rows,
+        batch * n_img,
+        n_img,
+        n_txt,
+        g_img.stride(0),
+        torch.cuda.current_stream(x_img.device),
     )
     return dx_img, da_img, dx_txt, da_txt, part

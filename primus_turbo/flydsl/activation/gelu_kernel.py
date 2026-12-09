@@ -32,6 +32,7 @@ import flydsl.expr.math as fmath
 import torch
 from flydsl.expr.utils.arith import ArithValue
 
+from primus_turbo.flydsl.deep_ep.launch_cache import run_launcher
 from primus_turbo.flydsl.utils.buffer_ops import (
     buffer_load,
     buffer_store,
@@ -152,14 +153,15 @@ def flydsl_gelu_cat_forward(aux: torch.Tensor, prefix: Optional[torch.Tensor]) -
         aux = aux.contiguous()
     p = 0 if prefix is None else prefix.shape[1]
     out = torch.empty((m, p + n), device=aux.device, dtype=aux.dtype)
-    _compiled_fwd(
-        AUX=aux,
-        PRE=aux if prefix is None else prefix.contiguous(),
-        OUT=out,
-        M=m,
-        P=p,
-        N=n,
-        AUX_STRIDE=aux.stride(0),
-        stream=torch.cuda.current_stream(aux.device),
+    run_launcher(
+        _compiled_fwd,
+        aux,
+        aux if prefix is None else prefix.contiguous(),
+        out,
+        m,
+        p,
+        n,
+        aux.stride(0),
+        torch.cuda.current_stream(aux.device),
     )
     return out
