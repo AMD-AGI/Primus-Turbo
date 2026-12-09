@@ -4,6 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import pytest
 import torch
 import torch.distributed as dist
 from torch.testing._internal.common_distributed import (
@@ -22,6 +23,10 @@ from primus_turbo.pytorch.ops.moe.zero_ep_dispatch import (
     zero_ep_combine,
     zero_ep_dispatch,
 )
+
+# On gfx1250 (MI455X) too: ZeroEP's MoE dispatch over user-mode SDMA queues (csrc/kernels/moe/zero_ep),
+# across every visible GPU.
+pytestmark = pytest.mark.gfx1250
 
 
 def _tokens(rank, epoch, num_tokens, hidden, num_experts, num_topk, device):

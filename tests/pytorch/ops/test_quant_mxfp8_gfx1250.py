@@ -30,10 +30,11 @@ gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs the GPU")
 if is_gfx1250():
     from primus_turbo.flydsl.quantization import mxfp8_quant_gfx1250 as Q
 
-# The kernels' layout bits (SHUF_ROW, SHUF_COL = 4, 8: that copy's codes in 16x16 blocks) by the copies' roles in
-# the MX GEMM: a gradient's copies are A operands, an activation's column copy is the wgrad's B, a weight's copies
-# are both Bs.
-GRAD, ACT, WGT = 0, 8, 12
+# The kernels' layout bits (SHUF_ROW, SHUF_COL = 4, 8: that copy's codes in 16x16 blocks). Every MX GEMM operand
+# copy is in 16x16 blocks (OPND: ops.utils' MX_A / MX_B / MX_W); row-major copies (ROWS, and COLS16: only the column
+# copy in blocks) are the kernels' other layouts, still covered. Blocks need rows % 16 == 0: a column copy's rows
+# are K.
+ROWS, COLS16, OPND = 0, 8, 12
 NAMES = ("q_row", "s_row", "q_col", "s_col")
 
 
@@ -85,12 +86,25 @@ def _same(got, ref, lay, what):
 @gpu
 @pytest.mark.parametrize(
     "M,K,lay",
-    [(1, 1, GRAD), (100, 33, GRAD), (130, 300, GRAD), (160, 336, WGT), (257, 576, ACT), (300, 7168, ACT)],
+    [
+        (1, 1, ROWS),
+        (100, 33, ROWS),
+        (130, 300, ROWS),
+        (160, 336, OPND),
+        (100, 336, OPND),
+        (257, 576, OPND),
+        (300, 7168, COLS16),
+    ],
 )
 def test_dense(M, K, lay):
+    """M % 16 != 0 with a row copy in blocks: its storage holds the last 16-row block (the rows past M unwritten)."""
     x = _x(M, K, seed=M * 7 + K)
-    for got, ref, what in zip(Q.quant_mxfp8(x, layout=lay), _dense_ref(x, lay), NAMES):
-        _eq(got, ref, what)
+    got = list(Q.quant_mxfp8(x, layout=lay))
+    if lay & 4:
+        q, Mb = got[0], -(-M // 16) * 16
+        got[0] = R.unpreshuffle_b16(torch.as_strided(q, (Mb, q.shape[1]), (q.shape[1], 1)).cpu())[:M]
+    for g, ref, what in zip(got, _dense_ref(x, lay & ~4), NAMES):
+        _eq(g, ref, what)
 
 
 @gpu
@@ -98,7 +112,7 @@ def test_dense(M, K, lay):
 def test_2d(B, N, K):
     """Weights: one scale per 32 x 32 block, shared by both copies; a batch of them in one launch."""
     w = _x(B, N, K, seed=B + N + K)
-    lay = WGT if N % 16 == K % 16 == 0 else GRAD
+    lay = OPND if N % 16 == K % 16 == 0 else ROWS
     out = Q.quant_mxfp8(w, blk_2d=True, layout=lay)
     for b in range(B):
         for got, ref, what in zip(out, _dense_ref(w[b], lay, blk_2d=True), NAMES):
@@ -109,7 +123,7 @@ def test_2d(B, N, K):
 
 
 @gpu
-@pytest.mark.parametrize("M,K,lay,blk_2d", [(130, 576, ACT, False), (160, 336, WGT, True)])
+@pytest.mark.parametrize("M,K,lay,blk_2d", [(130, 576, COLS16, False), (160, 336, OPND, True)])
 def test_single_copy(M, K, lay, blk_2d):
     """``rows`` / ``cols`` False: the other copy of the dual cast, bit for bit, alone."""
     x = _x(M, K, seed=M + K)
@@ -132,7 +146,7 @@ def test_special_blocks():
         x[i, 32 + i] = v
         x[16 + i, 7] = v
     x = x.to(torch.bfloat16).cuda()
-    for got, ref, what in zip(Q.quant_mxfp8(x), _dense_ref(x, GRAD), NAMES):
+    for got, ref, what in zip(Q.quant_mxfp8(x), _dense_ref(x, ROWS), NAMES):
         _eq(got, ref, what)
 
 
@@ -167,12 +181,12 @@ RAGGED = [31, 32, 33, 1, 0, 127, 128, 129]
 @pytest.mark.parametrize(
     "case,K,lay",
     [
-        ([1], 64, ACT),
-        ([0, 5, 0], 200, GRAD),
-        (RAGGED, 2048, ACT),
-        ([256, 256, 256, 256], 200, GRAD),
-        ([0, 0, 0], 200, GRAD),  # no tokens: only the lens / offsets are written
-        ("many", 64, ACT),
+        ([1], 64, OPND),
+        ([0, 5, 0], 200, ROWS),
+        (RAGGED, 2048, OPND),
+        ([256, 256, 256, 256], 200, ROWS),
+        ([0, 0, 0], 200, ROWS),  # no tokens: only the lens / offsets are written
+        ("many", 64, COLS16),
     ],
 )
 def test_grouped(case, K, lay):
@@ -228,22 +242,24 @@ def test_glu(case, I, act, clamp):
     is its quantization bit for bit; without ``act_out`` (the kernel training runs) the outputs are the same."""
     lens, lens_d, offs, l1, _, probs = _glu_inputs(case, I, I)
     act_v = torch.full((l1.shape[0], I), float("nan"), dtype=torch.bfloat16, device="cuda")
-    out = Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, act_out=act_v, layout=ACT)
+    out = Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, act_out=act_v, layout=OPND)
     _ulp_close(act_v, R.glu_ref(l1.cpu(), probs.cpu(), act, clamp), "act")
-    R.check_grouped(out, act_v, lens, **_flags(ACT))
-    _same(Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, layout=ACT), out, ACT, "no act_out")
+    R.check_grouped(out, act_v, lens, **_flags(OPND))
+    _same(
+        Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, layout=OPND), out, OPND, "no act_out"
+    )
     if case == "skew":  # MegaMoE's forward when no backward follows: no column copy
-        rows = Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, cols=False)
+        rows = Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, cols=False, layout=OPND)
         assert rows[2:4] == (None, None)
-        _same(rows, out, ACT, "rows only")
+        _same(rows, out, OPND, "rows only")
 
 
-# the gradient's column copy is an A operand (GRAD); once as a B operand, for the 16x16 stores of both halves
+# both copies in blocks (the GEMM layout); once with row-major rows (COLS16), for both of the kernel's row stores
 @gpu
 @pytest.mark.parametrize("case,I,act,clamp", GLU_CASES)
 def test_dglu(case, I, act, clamp):
     lens, lens_d, offs, l1, dact, probs = _glu_inputs(case, I, I + 1)
-    lay = ACT if case == "random" else GRAD
+    lay = COLS16 if case == "random" else OPND
     grad_v = torch.full((l1.shape[0], 2 * I), float("nan"), dtype=torch.bfloat16, device="cuda")
     gp, *out = Q.grouped_dglu_quant_mxfp8(
         dact, l1, probs, lens_d, offs, act, clamp, grad_out=grad_v, layout=lay
@@ -260,7 +276,7 @@ def test_dglu(case, I, act, clamp):
 @gpu
 @pytest.mark.parametrize(
     "case,H,with_probs,lay",
-    [(RAGGED, 200, False, GRAD), ("random", 7168, True, ACT), ("skew", 7168, False, GRAD)],
+    [(RAGGED, 200, False, ROWS), ("random", 7168, True, OPND), ("skew", 7168, False, COLS16)],
 )
 def test_gather(case, H, with_probs, lay):
     lens = _lens(case, H)
@@ -280,10 +296,10 @@ def test_gather(case, H, with_probs, lay):
     R.check_grouped(out, vals, lens, **_flags(lay))
 
 
-# MegaMoE's pool gather of dispatched MX rows: dy (both copies A operands), x (the column copy a B operand), and the
+# MegaMoE's pool gather of dispatched MX rows (both copies in the GEMM layout; once with row-major rows), and the
 # rows alone
 @gpu
-@pytest.mark.parametrize("case,H,lay", [(RAGGED, 7168, GRAD), ("skew", 7168, ACT)])
+@pytest.mark.parametrize("case,H,lay", [(RAGGED, 7168, OPND), ("skew", 7168, COLS16)])
 def test_gather_fp8(case, H, lay):
     """Codes and scales kept by the row copy, the columns re-quantized from the exact dequantized values."""
     lens = _lens(case, H)
@@ -400,8 +416,8 @@ def test_tail_at_mapping_end():
     d2s = torch.arange(M, device="cuda", dtype=torch.int32).flip(0)  # the last row first
     q8, s8 = (t.cuda() for t in R.quant_rows(_x(M, 512, seed=5, special=False).cpu()))
     cases = {
-        "dual": (lambda a: Q.quant_mxfp8(a, layout=ACT), [x]),
-        "2d": (lambda a: Q.quant_mxfp8(a, blk_2d=True, layout=WGT), [w]),
+        "dual": (lambda a: Q.quant_mxfp8(a, layout=COLS16), [x]),
+        "2d": (lambda a: Q.quant_mxfp8(a, blk_2d=True, layout=OPND), [w]),
         "K % 8 != 0": (lambda a: Q.quant_mxfp8(a), [x300]),
         "K = 32": (lambda a: Q.quant_mxfp8(a), [x32]),
         "K = 8": (lambda a: Q.quant_mxfp8(a), [x8]),
@@ -419,7 +435,7 @@ def test_tail_at_mapping_end():
                 got = fn(*[e if j == i else u for j, u in enumerate(inputs)])
                 what = f"{name}, input {i} at the mapping end"
                 if len(got) == 8:
-                    _same(got, ref, GRAD, what)
+                    _same(got, ref, ROWS, what)
                 else:
                     for a, b, n in zip(got, ref, NAMES):
                         assert (a is None) == (b is None)
@@ -441,8 +457,10 @@ def test_refused():
         "unknown layout bits": lambda: Q.quant_mxfp8(x, layout=1),
         "fp16 input": lambda: Q.quant_mxfp8(x.half()),
         "E5M2 codes": lambda: Q.quant_mxfp8(x, torch.float8_e5m2),
-        "16x16 codes, rows % 16 != 0": lambda: Q.quant_mxfp8(_x(100, 128, special=False), layout=WGT),
-        "16x16 codes in an expert row copy": lambda: Q.grouped_quant_mxfp8(x, lens, offs, layout=WGT),
+        "16x16 codes, a batch with rows % 16 != 0": lambda: Q.quant_mxfp8(
+            _x(2, 100, 128, special=False), layout=OPND
+        ),
+        "16x16 column codes, K % 16 != 0": lambda: Q.quant_mxfp8(_x(32, 120, special=False), layout=OPND),
         "int32 offsets": lambda: Q.grouped_quant_mxfp8(x, lens, offs.int()),
         "offsets on another device": lambda: Q.grouped_quant_mxfp8(x, lens, offs.cpu()),
         "no experts": lambda: Q.grouped_quant_mxfp8(x, lens[:0], offs[:1]),
@@ -477,11 +495,11 @@ def test_operand_slack(monkeypatch):
     x, w = torch.zeros(208, 256, dtype=bf), torch.zeros(3, 64, 96, dtype=bf)
     lens = torch.tensor([0, 37, 1, 170])
     outs = {
-        "dual": Q.quant_mxfp8(x, layout=ACT),
-        "weights": Q.quant_mxfp8(w, blk_2d=True, layout=WGT),
+        "dual": Q.quant_mxfp8(x, layout=COLS16),
+        "weights": Q.quant_mxfp8(w, blk_2d=True, layout=OPND),
         "wire rows": Q.quant_mxfp8_rows(x),
         # every MoE producer allocates its copies the same way
-        "grouped": Q.grouped_quant_mxfp8(x, lens, _offs(lens), layout=ACT)[:4],
+        "grouped": Q.grouped_quant_mxfp8(x, lens, _offs(lens), layout=COLS16)[:4],
     }
     for name, ts in outs.items():
         for i, t in enumerate(ts):
@@ -489,8 +507,8 @@ def test_operand_slack(monkeypatch):
 
 
 # ---- the dispatch to these kernels (the recipes' checks and the layout's inverse: host-only)
-RAW, MX_A = ScalingRecipe(), ScalingRecipe(shuffle_scale=True)
-MX_B = ScalingRecipe(shuffle_scale=True, shuffle_out=True)
+RAW, PACKED = ScalingRecipe(), ScalingRecipe(shuffle_scale=True)  # (PACKED: packed scales, row-major codes)
+MX_A = MX_B = ScalingRecipe(shuffle_scale=True, shuffle_out=True)
 
 
 @gpu
@@ -504,11 +522,11 @@ def test_grouped_single_copy_op():
     x = _x(130, 576, seed=1)
     lens = torch.tensor([0, 37, 1, 92], device="cuda")
     offs = _offs(lens)
-    ref = Q.grouped_quant_mxfp8(x, lens, offs, layout=ACT)
+    ref = Q.grouped_quant_mxfp8(x, lens, offs, layout=OPND)
     q, s, ln, of = O.grouped_quantize_fp8(x, E4, MX, lens, offs, axis=1, scaling_recipe=MX_A, **kw)
-    _same((q, s, None, None, ln, of, *ref[6:]), ref, ACT, "grouped rows")
+    _same((q, s, None, None, ln, of, *ref[6:]), ref, OPND, "grouped rows")
     q, s, ln, of = O.grouped_quantize_fp8(x, E4, MX, lens, offs, axis=0, scaling_recipe=MX_B, **kw)
-    _same((None, None, q, s, *ref[4:6], ln, of), ref, ACT, "grouped columns")
+    _same((None, None, q, s, *ref[4:6], ln, of), ref, OPND, "grouped columns")
 
 
 def test_gemm_layout_dispatch(monkeypatch):
@@ -533,13 +551,18 @@ def test_gemm_layout_dispatch(monkeypatch):
 @pytest.mark.parametrize("shape", [(3, 64, 128), (100, 200)])
 def test_gemm_layout_undone(shape):
     """``_gfx1250_unshuffle_mxfp8`` gives dequantization row-major codes and raw scales back (rows % 32 != 0: the
-    packed scales' pad rows are dropped); a raw recipe's tensors pass through."""
+    packed scales' pad rows are dropped; a 2-D copy in blocks with rows % 16 != 0: its storage holds the last
+    16-row block); a raw recipe's tensors pass through."""
     x = torch.randn(*shape, generator=torch.Generator().manual_seed(sum(shape))).to(torch.bfloat16)
     x = torch.nn.functional.pad(x, (0, _c128(shape[-1]) - shape[-1]))
     qs = [R.quant_rows(t) for t in x.reshape(-1, *x.shape[-2:])]
     q, s = (torch.stack(t).reshape(*x.shape[:-1], -1) for t in zip(*qs))
-    for rec in (MX_A, MX_B) if shape[-2] % 16 == 0 else (MX_A,):
-        qg = R.preshuffle_b16(q) if rec.shuffle_out else q
+    for rec in (PACKED, MX_A):
+        qg = q
+        if rec.shuffle_out:
+            R_ = shape[-2]
+            full = torch.nn.functional.pad(q.view(torch.uint8), (0, 0, 0, -R_ % 16)).view(q.dtype)
+            qg = R.preshuffle_b16(full)[..., :R_, :]
         got = QI._gfx1250_unshuffle_mxfp8(qg, R.pack_scales(s), rec)
         _eq(got[0], q, f"{rec}: codes")
         _eq(got[1], s, f"{rec}: scales")

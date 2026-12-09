@@ -4,6 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import pytest
 import torch
 import torch.distributed as dist
 from torch.testing._internal.common_distributed import (
@@ -18,6 +19,10 @@ from torch.testing._internal.common_utils import (
 
 from primus_turbo.pytorch.modules import ZeroEPTokenDispatcher
 from primus_turbo.pytorch.ops.moe.zero_ep_dispatch import zero_ep_available
+
+# On gfx1250 (MI455X) too: the token dispatcher module over the ZeroEP dispatch, forward and backward
+# through two layers.
+pytestmark = pytest.mark.gfx1250
 
 NUM_EXPERTS, TOPK, HIDDEN, MAX_TOKENS = 64, 8, 2048, 512
 

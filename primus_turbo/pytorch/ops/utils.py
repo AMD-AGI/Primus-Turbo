@@ -24,10 +24,10 @@ from primus_turbo.pytorch.core.low_precision import (
 from primus_turbo.pytorch.core.utils import is_gfx1250
 
 # gfx1250's MX GEMM layout, the one its FlyDSL MXFP8 GEMMs read and its quantizers write for these recipes: packed
-# E8M0 scales for every operand (an A operand: MX_A) and, for the B operands, codes in 16x16 blocks (an activation's
-# or gradient's column copy as the wgrad's B: MX_B; a weight, both copies: MX_W). Only gfx1250 reads the shuffle
-# flags this way.
-MX_A, MX_B = ScalingRecipe(shuffle_scale=True), ScalingRecipe(shuffle_scale=True, shuffle_out=True)
+# E8M0 scales and codes in 16x16 blocks for every operand. The names say which operand a copy feeds: an A operand
+# (MX_A), an activation's or gradient's column copy as the wgrad's B (MX_B), a weight, both copies (MX_W: 32x32
+# scale blocks). Only gfx1250 reads the shuffle flags this way.
+MX_A = MX_B = ScalingRecipe(shuffle_scale=True, shuffle_out=True)
 MX_W = ScalingRecipe(use_2d_block=True, shuffle_scale=True, shuffle_out=True)
 
 
