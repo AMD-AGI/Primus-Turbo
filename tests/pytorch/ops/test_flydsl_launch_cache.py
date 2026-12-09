@@ -7,9 +7,9 @@
 """``primus_turbo.flydsl.utils.launch_cache``: one ``flyc.compile`` per key, a key that covers what
 the trace bakes in, and no direct ``@flyc.jit`` call on a cache hit.
 
-The FlyDSL-backed GELU and adaLN ops launch through it too: calling a ``@flyc.jit`` function directly
-re-traces its Python body on every call (about 8-35 ms of host time per op call on gfx950), however
-warm the kernel cache is. Their tests check that each op's launcher has a compiled object after its
+The FlyDSL-backed GELU, adaLN and flex attention ops launch through it too: calling a ``@flyc.jit``
+function directly re-traces its Python body on every call (about 8-35 ms of host time per op call on
+gfx950), however warm the kernel cache is. Their tests check that each op's launcher has a compiled object after its
 first call and that repeating the call with the same shapes adds none."""
 
 import functools
@@ -29,6 +29,8 @@ from primus_turbo.flydsl.utils.buffer_ops import (
     buffer_store,
     create_buffer_resource,
 )
+from primus_turbo.pytorch.kernels.flex_attention import flex_attention_flydsl_impl
+from primus_turbo.pytorch.ops import flex_attention
 from primus_turbo.pytorch.ops.activation import linear_gelu
 from primus_turbo.pytorch.ops.normalization import adaln_modulate, gated_residual_adaln
 from tests.pytorch.ops.determinism_helper import require_gfx950
@@ -253,6 +255,27 @@ def test_gated_residual_adaln_forward_backward_use_cached_launch():
 
     _check_cached(gated_residual_adaln_kernel._compiled_fwd, call)
     assert _has_compiled(gated_residual_adaln_kernel._compiled_bwd)
+
+
+def test_flex_attention_forward_backward_use_cached_launch():
+    q, k, v = (_bf16(1, 4, 384, 64).requires_grad_(True) for _ in range(3))
+
+    def call():
+        out = flex_attention(q, k, v, kernel_options={"BACKEND": "FLYDSL"})
+        out.backward(torch.ones_like(out))
+
+    def caches():
+        kernels = (
+            *flex_attention_flydsl_impl._FORWARDS.values(),
+            *flex_attention_flydsl_impl._BACKWARDS.values(),
+        )
+        return [kernel._compiled for kernel in kernels]
+
+    call()
+    assert caches() and all(caches()), "flex attention did not launch through run_launcher_cached"
+    n_compiled = sum(map(len, caches()))
+    call()
+    assert sum(map(len, caches())) == n_compiled
 
 
 if __name__ == "__main__":
