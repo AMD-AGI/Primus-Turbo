@@ -551,13 +551,16 @@ MX4_COMPILE_SHAPES = [(256, 512, 256), (272, 512, 512), (384, 640, 384)]
 @pytest.mark.parametrize("m, n, k", MX4_COMPILE_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("backend", [None, BackendType.HIPBLASLT, BackendType.FLYDSL])
+@pytest.mark.parametrize("preshuffle", [False, True])
 @pytest.mark.parametrize("scale_rounding_mode", [0, 1])
-def test_gemm_fp4_mx_compile(m, n, k, dtype, backend, scale_rounding_mode):
+def test_gemm_fp4_mx_compile(m, n, k, dtype, backend, preshuffle, scale_rounding_mode):
     """MXFP4 gemm_fp4 on plain tensors stays in the graph: one graph, no break, and a fullgraph compile of forward and
     backward is bit-identical to eager."""
     _skip_unless_traced_mx4()
     if backend == BackendType.FLYDSL and m % 64:
         pytest.skip("the FlyDSL MXFP4 GEMM does not take this row count (eager or compiled)")
+    if preshuffle and (backend is not None or dtype != torch.bfloat16):
+        pytest.skip("preshuffled operands take the AITER GEMM, which writes bf16 only")
     GlobalBackendManager.reset()
     if backend is not None:
         GlobalBackendManager.set_gemm_backend(backend)
@@ -565,7 +568,7 @@ def test_gemm_fp4_mx_compile(m, n, k, dtype, backend, scale_rounding_mode):
     try:
         torch._dynamo.reset()
         torch.manual_seed(0)
-        config = _mx4_config(scale_rounding_mode=scale_rounding_mode)
+        config = _mx4_config(use_preshuffle=preshuffle, scale_rounding_mode=scale_rounding_mode)
         a0 = torch.randn(m, k, dtype=dtype, device="cuda")
         b0 = torch.randn(n, k, dtype=dtype, device="cuda")
         grad_c = torch.randn(m, n, dtype=dtype, device="cuda")
@@ -606,13 +609,12 @@ def test_gemm_fp4_mx_compile_dynamic_m():
 
 @pytest.mark.parametrize(
     "kw",
-    [dict(use_gradient_sr=True), dict(use_preshuffle=True), dict(out_dtype=torch.float32)],
-    ids=["gradient_sr", "preshuffle", "fp32_out"],
+    [dict(use_gradient_sr=True), dict(out_dtype=torch.float32)],
+    ids=["gradient_sr", "fp32_out"],
 )
 def test_gemm_fp4_mx_untraced_cases_break_the_graph(kw, monkeypatch):
-    """Stochastic rounding (a host-side seed per call), preshuffled operands (the HIP dual quantize's meta function
-    is stricter than its kernel) and an fp32 output keep the untraced (``torch._dynamo.disable``) path; the plain
-    case does not."""
+    """Stochastic rounding (a host-side seed per call) and an fp32 output keep the untraced
+    (``torch._dynamo.disable``) path; the plain case does not."""
     import sys
 
     mod = sys.modules["primus_turbo.pytorch.ops.gemm_fp4"]  # the package re-exports the function under this name
