@@ -139,10 +139,14 @@ def test_only_outputs_and_index_tables_pass_through():
     assert {kind: set(names) for kind, names in gg._KWARGS_PASSTHROUGH.items()} == PASSTHROUGH
 
 
-def test_kwargs_keys_and_stack_keys_never_compete():
-    """A shape is tuned one way or the other; both lookups on one key would make the result order-dependent."""
+def test_kwargs_rows_on_stack_keys_hold_no_group_member():
+    """A key of the `_STACK_KEYS` group may also have a `_KWARGS_KEYS` row, but only with knobs outside the group: the
+    group then resolves its own members as it does without the row, so the result cannot depend on which lookup
+    runs first."""
+    members = {"nt": gg._STACK_NT, "nn": gg._STACK_NT, "vk": gg._STACK_VK}
     for kind, rows in gg._KWARGS_KEYS.items():
-        assert not set(rows) & set(gg._STACK_KEYS.get(kind, {})), kind
+        for row in set(rows) & set(gg._STACK_KEYS.get(kind, {})):
+            assert not set(rows[row]) & set(members[kind]), (kind, row)
 
 
 @pytest.mark.parametrize("kind", ["nt", "nn"])
@@ -209,10 +213,19 @@ def test_a_half_height_grid_key_meets_the_launcher_gate(kind, row):
     """The NT launcher refuses nt_half without persist, nt_ovl, head_pipe and a one-chunk epilogue, and on a tile
     whose waves hold an odd number of 16-row fragments or whose half-height grid reads as many fragments per
     sub-step as it runs matrix ops. A key only fires on the tile `pick(*row)` gives (`_key_fits`), so every key that
-    sets nt_half meets all of them there."""
+    sets nt_half meets all of them there.
+
+    A row on a `_STACK_KEYS` key holds no member of the group
+    (`test_kwargs_rows_on_stack_keys_hold_no_group_member`), so there persist, nt_ovl and head_pipe come from the
+    group's own resolution of that key, which fires only on the tile it was measured on."""
     keyed = gg._KWARGS_KEYS[kind][row]
     pick = gg._pick_config if kind == "nt" else gg._pick_config_nn
-    tile_m, tile_n, _tile_k, m_warp, n_warp, _nb = pick(*row)
+    cfg = pick(*row)
+    group = gg._STACK_KEYS.get(kind, {}).get(row)
+    if group is not None:
+        assert cfg == group["cfg"], (cfg, group["cfg"])
+        keyed = {**{n: group.get(n, gg._STACK_OFF[n]) for n in gg._STACK_NT}, **keyed}
+    tile_m, tile_n, _tile_k, m_warp, n_warp, _nb = cfg
     tile_m, tile_n = keyed.get("BLOCK_M") or tile_m, keyed.get("BLOCK_N") or tile_n
     m_warp, n_warp = keyed.get("m_warp") or m_warp, keyed.get("n_warp") or n_warp
     m_rep, n_rep = tile_m // m_warp // 16, tile_n // n_warp // 16
@@ -633,6 +646,102 @@ def test_kimi_accumulate_keys_keep_their_k_loop_part_off_the_walk(n, k):
         if n == 6144
         else _k_loop_part(gg._KWARGS_KEYS["vk_accum"][(n, k, 585)])
     )
+
+
+# DeepSeek-V3's accumulating wgrads (its bf16 main_grad): fc1 OUT (4096, 7168), fc2 (7168, 2048); 32 experts a GPU at
+# EP4 and 1024 / 2048 / 4096 rows per expert at MBS 1 / 2 / 4.
+DSV3_VK_ACCUM = ((4096, 7168), (7168, 2048))
+DSV3_ACCUM_AVG_MS = (1024, 2048, 4096)
+
+
+@pytest.mark.parametrize("n, k", DSV3_VK_ACCUM, ids=["wgrad_fc1", "wgrad_fc2"])
+def test_dsv3_accumulate_keys_are_the_overwrite_keys_sets(n, k):
+    """Accumulating sets persist=0, which switches the `_STACK_KEYS` group off, so the DeepSeek-V3 overwrite keys never
+    reach an accumulating call. Its keys pass those keys' sets explicitly: the group, the tile, and what the entry point
+    gives the group on these shapes (lds_cosched level 2, the split barrier, wmma_b2b), without the chunked epilogue."""
+    rows = sorted(row[2] for row in gg._KWARGS_KEYS["vk_accum"] if row[:2] == (n, k))
+    assert rows == list(DSV3_ACCUM_AVG_MS)
+    for avg_m in rows:
+        key = (n, k, avg_m)
+        stack = gg._STACK_KEYS["vk"][key]
+        tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers = stack["cfg"]
+        # the parts of the tile a key does not name come from the picker, as for the overwrite
+        picked = gg._pick_variable_k_config(n, k, avg_m)
+        assert (tile_m, tile_n, m_warp, n_warp) == (picked[0], picked[1], picked[3], picked[4])
+        want = {m: v for m, v in stack.items() if m != "cfg"}
+        want.update(
+            BLOCK_K=tile_k,
+            num_buffers=num_buffers,
+            lds_cosched=gg._STACK_LDS_COSCHED["vk"][key],
+            split_bar=1,
+            wmma_b2b=gg._pick_wmma_b2b("vk", n, k, avg_m),
+        )
+        keyed = gg._KWARGS_KEYS["vk_accum"][key]
+        assert keyed == want
+        assert set(keyed) <= set(_tuning_args("vk")) and not set(keyed) & _NOT_ACCUM
+        assert all(isinstance(v, int) and not isinstance(v, bool) for v in keyed.values())
+
+
+@pytest.mark.parametrize("n, k", DSV3_VK_ACCUM, ids=["wgrad_fc1", "wgrad_fc2"])
+def test_dsv3_accumulate_keys_reach_accumulating_calls_only(n, k):
+    """An accumulating call into a bf16 out at EP4's 32 experts takes the key of the tier its overwrite takes (the
+    nearest of 1024 / 2048 / 4096 within a factor 4) whole; the overwrite keeps `_STACK_KEYS`, and a tuning argument
+    switches the key off."""
+    kw = {"out": BF16_OUT, "accumulate": 1}
+    for avg_m in (256, 700, 1024, 1448, 1449, 2048, 2896, 2897, 4096, 16384):
+        row = gg._kwargs_key("vk_accum", (n, k, avg_m))
+        assert row[2] == gg._dsv3_key_avg_m(n, k, avg_m), avg_m
+        assert gg._keyed_kwargs("vk_accum", (n, k, avg_m), 32, 0, kw) == gg._KWARGS_KEYS["vk_accum"][row]
+        assert gg._keyed_kwargs("vk_accum", (n, k, avg_m), 32, 0, {**kw, "group_m": 16}) == {}
+        assert gg._keyed_kwargs("vk", (n, k, avg_m), 32, 0, {}) == {}
+    for avg_m in (255, 16385):
+        assert gg._keyed_kwargs("vk_accum", (n, k, avg_m), 32, 0, kw) == {}
+
+
+@pytest.mark.parametrize("n, k", DSV3_VK_ACCUM, ids=["wgrad_fc1", "wgrad_fc2"])
+def test_dsv3_accumulate_keys_apply_only_where_the_walk_runs(n, k):
+    """The walk runs where its 256 workgroups cut the tiles into whole rounds of two or more (fc1 at G % 4 == 0, fc2 at
+    G % 8 == 0: EP2 / EP4 / EP8 / EP16 all walk) on a bf16 out through LDS. The overwrite group these sets come from runs
+    them only with the walk, so elsewhere -- an fp32 out, the register path, another expert count -- the key gives
+    nothing and the call keeps the untuned accumulate."""
+    assert gg._VK_ACCUM_WALK_ONLY == set(DSV3_VK_ACCUM)
+    tiles_per_expert = (n // 256) * (k // 256)
+    for avg_m in DSV3_ACCUM_AVG_MS:
+        keyed = gg._KWARGS_KEYS["vk_accum"][(n, k, avg_m)]
+        for G in (1, 2, 4, 8, 12, 16, 32, 64, 128):
+            tiles = G * tiles_per_expert
+            walk = tiles % keyed["persist"] == 0 and tiles >= 2 * keyed["persist"]
+            assert walk == (G % (4 if n == 4096 else 8) == 0), G
+            assert walk == gg._vk_stack_cluster_ok(keyed, n // 256, k // 256, tiles, 16), G
+            want = keyed if walk else {}
+            for kw, expect in (
+                ({"out": BF16_OUT}, want),
+                ({"out": BF16_OUT, "accum_impl": "tdm"}, want),
+                ({"out": BF16_OUT, "accum_impl": "reg"}, {}),
+                ({"out": FP32_OUT}, {}),
+            ):
+                got = gg._keyed_kwargs("vk_accum", (n, k, avg_m), G, 0, {**kw, "accumulate": 1})
+                assert got == expect, (G, avg_m, kw)
+
+
+@pytest.mark.parametrize("n, k", DSV3_VK_ACCUM, ids=["wgrad_fc1", "wgrad_fc2"])
+def test_dsv3_accumulate_keys_take_a_narrow_band_under_skew(n, k):
+    """A bf16 accumulate walks the overwrite's tiles, so under skew a cluster's time is the rows of the experts it visits.
+    fc2's wide band leaves a cluster on 16 of 32 experts and its key names the overwrite key's skew band; fc1's band
+    already reaches them all. Where the walk runs, every cluster visits min(G, rounds) experts under skew."""
+    for avg_m in DSV3_ACCUM_AVG_MS:
+        keyed = gg._KWARGS_KEYS["vk_accum"][(n, k, avg_m)]
+        mc = keyed["mc_m"] * keyed["mc_n"]
+        skew = keyed.get("xcd_band_skew")
+        assert skew == gg._STACK_KEYS["vk"][(n, k, avg_m)].get("xcd_band_skew")
+        if skew:
+            assert skew < keyed["xcd_band"] and skew % mc == 0 and keyed["num_xcd"] > 1
+        for G in (8, 16, 32, 64):
+            rounds = G * (n // 256) * (k // 256) // keyed["persist"]
+            reach = _experts_per_cluster(
+                n // 256, k // 256, G, keyed["persist"], mc, keyed["num_xcd"], skew or keyed["xcd_band"]
+            )
+            assert min(reach) == min(G, rounds), (avg_m, G, min(reach), rounds)
 
 
 def test_the_wrappers_keep_the_entry_point_signatures():

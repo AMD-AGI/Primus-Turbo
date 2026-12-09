@@ -480,6 +480,7 @@ _STACK_OFF = {
     "vk_ovl": 0,
     "num_xcd": 1,
     "xcd_band": 32,
+    "xcd_band_skew": 0,
 }
 
 _STACK_NT = (
@@ -512,6 +513,7 @@ _STACK_VK = (
     "vk_ovl",
     "num_xcd",
     "xcd_band",
+    "xcd_band_skew",
 )
 
 # `cfg` is the tile the stack was measured on, and the lookup only fires on it: every precondition
@@ -590,6 +592,7 @@ _STACK_KEYS = {
             "vk_ovl": 7,
             "num_xcd": 8,
             "xcd_band": 64,
+            "xcd_band_skew": 32,
         },
     },
 }
@@ -778,8 +781,9 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
     # Epilogue / tile-decode seam; see the launcher's `vk_seam`. Not a `_STACK_KEYS` member: 0 = off.
     vk_seam: int = 0,
     vk_stagger: int = 0,
-    # XCD band when one expert holds more than 1.25x the mean rows; see the launcher's `xcd_band_skew`. 0 = off.
-    xcd_band_skew: int = 0,
+    # XCD band when one expert holds more than 1.25x the mean rows; see the launcher's `xcd_band_skew`. A member
+    # of the `_STACK_KEYS` group: -1 = auto, 0 = off.
+    xcd_band_skew: int = -1,
     # Under skewed routing, deal the walk's expert slots longest first; see the launcher's `skew_lpt`. 0 = off.
     skew_lpt: int = 0,
     # 1 = accumulate: ``out[g] += a[rows_g].T @ b[rows_g]`` into ``out`` (e.g. a weight's main_grad), fp32 or the
@@ -884,6 +888,7 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         vk_ovl,
         num_xcd,
         xcd_band,
+        xcd_band_skew,
     )
     # `lds_cosched` level 2 and the fourth ring slot are members of that group too, but the tile
     # and both gates below are computed from them, so they cannot wait for `_pick_stack`. Every
@@ -999,6 +1004,7 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         vk_ovl,
         num_xcd,
         xcd_band,
+        xcd_band_skew,
     ) = ((_stack or _stack_off(_STACK_VK, _passed))[n] for n in _STACK_VK)
     # Off (or without its head_pipe placement) where the shape does not meet its preconditions.
     if tdm_deal and ((m_warp * n_warp) % 2 or tile_k % ((m_warp * n_warp) // 2) or tile_m != tile_n):
@@ -2486,13 +2492,15 @@ def _keyed_kwargs(kind: str, key: tuple, G: int, n_pos: int, kw: dict) -> dict:
                 # The accumulate's persistent walk takes a 16-bit out, through LDS (accum_impl "auto" / "tdm",
                 # not the register path), and a grid that cuts the call's tiles into whole rounds of two or more
                 # (another G at the same avg_m, e.g. EP8's fc2, does not); elsewhere its k-loop knobs run without
-                # the walk members (persist, vk_ovl, vk_seam, vk_stagger).
+                # the walk members (persist, vk_ovl, vk_seam, vk_stagger), or nothing does (`_VK_ACCUM_WALK_ONLY`).
                 tm, tn = keyed.get("BLOCK_M") or 256, keyed.get("BLOCK_N") or 256
                 tiles = G * (-(-key[0] // tm)) * (-(-key[1] // tn))
                 walk_ok = not (tiles % keyed["persist"] or tiles // keyed["persist"] < 2)
                 out = kw.get("out")
                 tdm = kw.get("accum_impl", "auto") in ("auto", "tdm")
                 if not (walk_ok and tdm and out is not None and out.dtype in _F16):
+                    if row[:2] in _VK_ACCUM_WALK_ONLY:
+                        return {}
                     return {k: v for k, v in keyed.items() if k not in _VK_ACCUM_WALK}
             return dict(keyed)
     return {}

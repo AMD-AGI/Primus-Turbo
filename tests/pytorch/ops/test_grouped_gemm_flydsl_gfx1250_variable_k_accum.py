@@ -524,6 +524,29 @@ def test_bf16_persistent_accumulate_is_bit_identical(out_m, out_n):
         assert _same_bits(got, want), kw
 
 
+# DeepSeek-V3's expert wgrads, fc1 [4096, 7168] and fc2 [7168, 2048], at 8 of its 32 local experts: 2048 rows each on
+# average, so the 2048 key serves them, spread so that one expert holds 2.5x the mean (the skew band's side of the rule)
+# and its 256 workgroups cut both outputs into whole rounds (the walk runs on a bf16 out).
+DSV3_ROWS = [5120, 2048, 1536, 2560, 1024, 2048, 1280, 768]
+
+
+@pytest.mark.parametrize("out_m, out_n", [(4096, 7168), (7168, 2048)], ids=["dsv3_fc1", "dsv3_fc2"])
+def test_dsv3_accumulate_keys_are_bit_identical(out_m, out_n):
+    """The DeepSeek-V3 keys -- the overwrite keys' sets with the persistent walk and, on fc2, the skew band -- move loads,
+    matrix ops and the tile order, never a k-step: the sum is the untuned accumulate's bit for bit. An fp32 out takes no
+    key."""
+    a, b, lens, offs, _ = _problem(out_m, out_n, DSV3_ROWS)
+    old = _old_bf16((lens.numel(), out_m, out_n))
+    key = (out_m, out_n, sum(DSV3_ROWS) // len(DSV3_ROWS))
+    assert "persist" in _vk()._keyed_kwargs("vk_accum", key, len(DSV3_ROWS), 0, {"out": old})
+    assert _vk()._keyed_kwargs("vk_accum", key, len(DSV3_ROWS), 0, {"out": old.float()}) == {}
+    want = old.clone()
+    _accumulate(a, b, offs, lens, want, "auto", group_m=16)  # a tuning argument: the key is off
+    got = old.clone()
+    _accumulate(a, b, offs, lens, got, "auto")
+    assert _same_bits(got, want)
+
+
 def test_bf16_staging_fits_where_fp32_does_not():
     """A 64-deep k-tile cannot hold half an fp32 C tile, so fp32 takes "reg" there; half a bf16 one fits, and at
     128 deep the whole bf16 tile does."""
