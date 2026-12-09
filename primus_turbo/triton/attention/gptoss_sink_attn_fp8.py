@@ -86,6 +86,9 @@ PRE_BM = int(os.environ.get("GPTOSS_FP8_ATTN_PRE_BM", "128"))
 GLUON_BWD = os.environ.get("GPTOSS_FP8_ATTN_GLUON", "0") == "1"
 # [GLUON_FWD] full-causal forward in Gluon (gfx1250; primus_turbo.gluon.attention.gptoss_fp8_attn_fwd_gluon), bit-identical
 GLUON_FWD = os.environ.get("GPTOSS_FP8_ATTN_GLUON_FWD", "0") == "1"
+# [GLUON_FWD_WS] GQA-packed full-causal forward in Gluon (gfx1250; primus_turbo.gluon.attention.
+# gptoss_fp8_attn_fwd_ws_gluon), bit-identical; takes precedence over GLUON_FWD
+GLUON_FWD_WS = os.environ.get("GPTOSS_FP8_ATTN_GLUON_FWD_WS", "0") == "1"
 PRE_WARPS = int(os.environ.get("GPTOSS_FP8_ATTN_PRE_WARPS", "4"))
 
 
@@ -869,6 +872,13 @@ def fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd=False):
     hk = k.shape[2]
     win = _win(window_size)
     dev = q.device
+    # [GLUON_FWD_WS] begin
+    if GLUON_FWD_WS and KV_DELAYED and not QK_BF16 and SUM_DOT and q.dtype == torch.bfloat16:
+        from primus_turbo.gluon.attention import gptoss_fp8_attn_fwd_ws_gluon as _glws
+
+        if _glws.supported(b, s, h, hk, d, win, dev):
+            return _glws.fwd(q, k, v, sink, sm_scale, st, out_sbhd)
+    # [GLUON_FWD_WS] end
     # [GLUON_FWD] begin
     if GLUON_FWD and KV_DELAYED and not QK_BF16 and k.stride() == v.stride():
         from primus_turbo.gluon.attention import gptoss_fp8_attn_fwd_gluon as _glf
