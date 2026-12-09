@@ -244,7 +244,7 @@ def test_kept_projection_is_not_recomputed_under_selective_checkpointing():
                 lambda *a: linear_qk_norm_rope(*a),
                 *inputs,
                 use_reentrant=False,
-                context_fn=lambda: create_selective_checkpoint_contexts(policy(keep)),
+                context_fn=lambda keep=keep: create_selective_checkpoint_contexts(policy(keep)),
             )
             torch.autograd.backward([q, k, v], grads)
         results.append((c.n, [t.grad.clone() for t in inputs[:5]]))

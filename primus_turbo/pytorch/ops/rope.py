@@ -409,7 +409,9 @@ class _LinearQKNormRoPEFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x2d, weight, bias, gamma_q, gamma_k, cos, sin, eps):
         qkv = linear_qk_norm_rope_proj(x2d, weight, bias)  # holds the bias
-        q, k, rq, rk = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads(qkv, gamma_q, gamma_k, cos, sin, eps)
+        q, k, rq, rk = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads(
+            qkv, gamma_q, gamma_k, cos, sin, eps
+        )
         ctx.bias_dtype = None if bias is None else bias.dtype
         ctx.save_for_backward(x2d, weight, qkv, gamma_q, gamma_k, cos, sin, rq, rk)
         ctx.mark_non_differentiable(rq, rk)
@@ -418,7 +420,8 @@ class _LinearQKNormRoPEFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dq, dk, dv, _drq, _drk):
         x2d, weight, qkv, gamma_q, gamma_k, cos, sin, rq, rk = ctx.saved_tensors
-        bias_grad = ctx.bias_dtype is not None and ctx.needs_input_grad[2]  # a frozen bias costs no column sums
+        # a frozen bias costs no column sums
+        bias_grad = ctx.bias_dtype is not None and ctx.needs_input_grad[2]
         dqkv, dgq, dgk, db = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(
             dq, dk, dv, qkv, gamma_q, gamma_k, cos, sin, rq, rk, bias_grad
         )

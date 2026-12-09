@@ -66,7 +66,9 @@ def test_fake_implementations_have_the_registered_shapes():
             d, d, d, qkv, g, g, cos, cos, rq, rk
         )
         assert dqkv.shape == qkv.shape and dgq.shape == dgk.shape == (N,) and db.shape == (0,)
-        *_, db = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(d, d, d, qkv, g, g, cos, cos, rq, rk, True)
+        *_, db = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(
+            d, d, d, qkv, g, g, cos, cos, rq, rk, True
+        )
         assert db.shape == (3 * N,) and db.dtype == torch.float32
 
 
