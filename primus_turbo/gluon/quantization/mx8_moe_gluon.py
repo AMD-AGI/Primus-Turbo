@@ -25,7 +25,8 @@ __all__ = ["mx8_w_refresh"]
 
 
 @gluon.jit
-def _w_rows(src, tm, tn, Q, S, KP, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr, DIRECT: gl.constexpr):
+def _w_rows(src, tm, tn, Q, S, KP, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr, DIRECT: gl.constexpr,
+            PK: gl.constexpr = False):
     """bf16 [128, 128] LDS tile of the padded W (rows tm, cols tn of [E NP, KP]) -> Q (16x32 blocks) + S bytes."""
     LR: gl.constexpr = gl.DistributedLinearLayout(  # lane = half a row; 16 rows = lane bits 1..4
         reg_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]],
@@ -53,8 +54,12 @@ def _w_rows(src, tm, tn, Q, S, KP, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
         gl.store(Q + m_s[:, None].to(gl.int64) * KP + n_s[None, :], q)
         sh = gl.arange(0, 4, layout=gl.SliceLayout(0, e.type.layout)) * 8
         w = gl.sum(((e + 127) & 0xFF) << sh[None, :], axis=1)
-        r = tm * 128 + gl.arange(0, 128, layout=w.type.layout)
-        gl.store(S.to(gl.pointer_type(gl.int32)) + r.to(gl.int64) * (KP // 128) + tn, w)
+        rr = gl.arange(0, 128, layout=w.type.layout)
+        if PK:  # dsv4up-packed [rows/128, KP*4] (see _tq_rows)
+            gl.store(S.to(gl.pointer_type(gl.int32)) + (tm * (KP // 128) + tn).to(gl.int64) * 128 + (rr % 32) * 4
+                     + rr // 32, w)
+        else:
+            gl.store(S.to(gl.pointer_type(gl.int32)) + (tm * 128 + rr).to(gl.int64) * (KP // 128) + tn, w)
     else:
         x = gl.reshape(src.load(LR).to(gl.float32), (8, 16, 4, 32))
         m3 = gl.max(gl.abs(x), axis=3)  # [8, 16, 4]
@@ -77,14 +82,19 @@ def _w_rows(src, tm, tn, Q, S, KP, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
         LW: gl.constexpr = w.type.layout
         a = gl.arange(0, 8, layout=gl.SliceLayout(1, LW))
         i = gl.arange(0, 16, layout=gl.SliceLayout(0, LW))
-        r = tm * 128 + a[:, None] * 16 + i[None, :]
-        gl.store(S.to(gl.pointer_type(gl.int32)) + r.to(gl.int64) * (KP // 128) + tn, w)
+        rr = a[:, None] * 16 + i[None, :]
+        if PK:
+            gl.store(S.to(gl.pointer_type(gl.int32)) + (tm * (KP // 128) + tn).to(gl.int64) * 128 + (rr % 32) * 4
+                     + rr // 32, w)
+        else:
+            gl.store(S.to(gl.pointer_type(gl.int32)) + (tm * 128 + rr).to(gl.int64) * (KP // 128) + tn, w)
 
 
 @gluon.jit
 def _w_cols(src, tm, tn, QT, ST, NP, KP, NH, G, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
-            DIRECT: gl.constexpr):
-    """the same tile -> QT [SPLIT, G, KP, NH] (16 k x 32 n blocks of W^T) + ST [.., KP, NH / 32] bytes."""
+            DIRECT: gl.constexpr, PK: gl.constexpr = False, CAT: gl.constexpr = False):
+    """the same tile -> QT [SPLIT, G, KP, NH] (16 k x 32 n blocks of W^T) + ST [.., KP, NH / 32] bytes.
+    CAT: QT [G, KP, SPLIT * NH] (the halves side by side along the row; ST [G, KP, NP / 32]) instead."""
     LC: gl.constexpr = gl.DistributedLinearLayout(  # lane = half a column; 16 columns = lane bits 0..3
         reg_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]],
         lane_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [64, 0]],
@@ -105,6 +115,12 @@ def _w_cols(src, tm, tn, QT, ST, NP, KP, NH, G, FP8_MAX: gl.constexpr, MAX_EXP: 
     hb = nl // NH
     cn0 = nl - hb * NH
     base = (hb * G + g).to(gl.int64) * KP
+    LD = NH
+    c0 = cn0
+    if CAT:
+        base = g.to(gl.int64) * KP
+        LD = NP
+        c0 = hb * NH + cn0
     if DIRECT == 2:
         xb = src.load(LC)
         am = gl.max(gl.abs(gl.reshape(xb, (4, 32, 128))), axis=1).to(gl.float32)  # [4, 128]
@@ -114,11 +130,15 @@ def _w_cols(src, tm, tn, QT, ST, NP, KP, NH, G, FP8_MAX: gl.constexpr, MAX_EXP: 
         q = gl.convert_layout(scaled_downcast(xb, (e + 127).to(gl.uint8), "e4m3", axis=0), LSC)
         n_s = gl.arange(0, 128, layout=gl.SliceLayout(1, LSC))
         k_s = tn * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, LSC))
-        gl.store(QT + (base + k_s[None, :]) * NH + cn0 + n_s[:, None], q)
+        gl.store(QT + (base + k_s[None, :]) * LD + c0 + n_s[:, None], q)
         sh = gl.arange(0, 4, layout=gl.SliceLayout(1, e.type.layout)) * 8
         w = gl.sum(((e + 127) & 0xFF) << sh[:, None], axis=0)
-        k = tn * 128 + gl.arange(0, 128, layout=w.type.layout)
-        gl.store(ST.to(gl.pointer_type(gl.int32)) + (base + k) * (NH // 128) + cn0 // 128, w)
+        kk = gl.arange(0, 128, layout=w.type.layout)
+        if PK:  # packed: row group (base + tn*128) / 128 of the [.., KP] rows (base is a multiple of KP)
+            gl.store(ST.to(gl.pointer_type(gl.int32)) + ((base // 128 + tn) * (LD // 128) + c0 // 128) * 128
+                     + (kk % 32) * 4 + kk // 32, w)
+        else:
+            gl.store(ST.to(gl.pointer_type(gl.int32)) + (base + tn * 128 + kk) * (LD // 128) + c0 // 128, w)
     else:
         x = gl.reshape(src.load(LC).to(gl.float32), (4, 32, 8, 16))  # [n groups, n, k groups, k]
         m3 = gl.max(gl.abs(x), axis=1)  # [4, 8, 16]
@@ -138,7 +158,13 @@ def _w_cols(src, tm, tn, QT, ST, NP, KP, NH, G, FP8_MAX: gl.constexpr, MAX_EXP: 
         hb = nl // NH
         cn0 = nl - hb * NH
         base = (hb * G + g).to(gl.int64) * KP
-        gl.store(QT + (base + k_s[None, :]) * NH + cn0 + n_s[:, None], q)
+        LD = NH
+        c0 = cn0
+        if CAT:
+            base = g.to(gl.int64) * KP
+            LD = NP
+            c0 = hb * NH + cn0
+        gl.store(QT + (base + k_s[None, :]) * LD + c0 + n_s[:, None], q)
         L3: gl.constexpr = m3.type.layout
         e3 = gl.expand_dims((e + 127) & 0xFF, 2) + gl.zeros((4, 8, 16), gl.int32, L3)
         sh = gl.arange(0, 4, layout=gl.SliceLayout(1, gl.SliceLayout(2, L3))) * 8
@@ -146,8 +172,12 @@ def _w_cols(src, tm, tn, QT, ST, NP, KP, NH, G, FP8_MAX: gl.constexpr, MAX_EXP: 
         LW: gl.constexpr = w.type.layout
         a = gl.arange(0, 8, layout=gl.SliceLayout(1, LW))
         i = gl.arange(0, 16, layout=gl.SliceLayout(0, LW))
-        k = tn * 128 + a[:, None] * 16 + i[None, :]
-        gl.store(ST.to(gl.pointer_type(gl.int32)) + (base + k) * (NH // 128) + cn0 // 128, w)
+        kk = a[:, None] * 16 + i[None, :]
+        if PK:
+            gl.store(ST.to(gl.pointer_type(gl.int32)) + ((base // 128 + tn) * (LD // 128) + c0 // 128) * 128
+                     + (kk % 32) * 4 + kk // 32, w)
+        else:
+            gl.store(ST.to(gl.pointer_type(gl.int32)) + (base + tn * 128 + kk) * (LD // 128) + c0 // 128, w)
 
 
 @gluon.jit
@@ -162,7 +192,7 @@ def _w_tdm(X, t, nbm, HALF, HALFP, NSRC, stride_x, buf, SH: gl.constexpr):
 @gluon.jit
 def _mx8_w_kernel(X, Q, S, QT, ST, M, NP, KP, NH, G, stride_x, NSRC, HALF, HALFP, ROW: gl.constexpr,
                   COL: gl.constexpr, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr, NPROG: gl.constexpr,
-                  NS: gl.constexpr, DIRECT: gl.constexpr):
+                  NS: gl.constexpr, DIRECT: gl.constexpr, PK: gl.constexpr = False, CAT: gl.constexpr = False):
     """persistent over the [M = E NP, KP] padded tiles; padded row p = s HALFP + j <- source row s HALF + j."""
     SH: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[128, 8]], [128, 128], [1, 0])
     pid = gl.program_id(0)
@@ -177,9 +207,9 @@ def _mx8_w_kernel(X, Q, S, QT, ST, M, NP, KP, NH, G, stride_x, NSRC, HALF, HALFP
             tdm.async_wait(0)
             gl.barrier()
             if ROW:
-                _w_rows(bufs.index(0), t % nbm, t // nbm, Q, S, KP, FP8_MAX, MAX_EXP, DIRECT)
+                _w_rows(bufs.index(0), t % nbm, t // nbm, Q, S, KP, FP8_MAX, MAX_EXP, DIRECT, PK)
             if COL:
-                _w_cols(bufs.index(0), t % nbm, t // nbm, QT, ST, NP, KP, NH, G, FP8_MAX, MAX_EXP, DIRECT)
+                _w_cols(bufs.index(0), t % nbm, t // nbm, QT, ST, NP, KP, NH, G, FP8_MAX, MAX_EXP, DIRECT, PK, CAT)
             gl.barrier()
     else:
         for s in gl.static_range(NS - 1):
@@ -193,9 +223,9 @@ def _mx8_w_kernel(X, Q, S, QT, ST, M, NP, KP, NH, G, stride_x, NSRC, HALF, HALFP
             _w_tdm(X, tl_, nbm, HALF, HALFP, NSRC, stride_x, bufs.index((it + NS - 1) % NS), SH)
             cur = bufs.index(it % NS)
             if ROW:
-                _w_rows(cur, t % nbm, t // nbm, Q, S, KP, FP8_MAX, MAX_EXP, DIRECT)
+                _w_rows(cur, t % nbm, t // nbm, Q, S, KP, FP8_MAX, MAX_EXP, DIRECT, PK)
             if COL:
-                _w_cols(cur, t % nbm, t // nbm, QT, ST, NP, KP, NH, G, FP8_MAX, MAX_EXP, DIRECT)
+                _w_cols(cur, t % nbm, t // nbm, QT, ST, NP, KP, NH, G, FP8_MAX, MAX_EXP, DIRECT, PK, CAT)
             gl.barrier()
     tdm.async_wait(0)
 
@@ -206,8 +236,10 @@ _WREF_WPC = int(os.environ.get("PRIMUS_OSS_MOE_MX8_WREF_WPC", "3"))
 _WREF_DIRECT = int(os.environ.get("PRIMUS_OSS_MOE_MX8_WREF_DIRECT", "0"))
 
 
-def mx8_w_refresh(w, q, s, qT, sT, N, K, NP, KP, split, ns=None, wpc=None, direct=None):
-    """Drop-in for quantization_mx_moe_kernel.mx_w (q / s or qT / sT may be None): w [E, N, K] bf16 contiguous."""
+def mx8_w_refresh(w, q, s, qT, sT, N, K, NP, KP, split, ns=None, wpc=None, direct=None, pk=False, cat=False):
+    """Drop-in for quantization_mx_moe_kernel.mx_w (q / s or qT / sT may be None): w [E, N, K] bf16 contiguous.
+    pk: s / sT in the dsv4up-packed layout ([rows/128, cols*4], same bytes rearranged; PRIMUS_OSS_MOE_MX8_GG).
+    cat: qT / sT as [E, KP, NP] (the split halves side by side; PRIMUS_OSS_MOE_MX8_GG_DXCAT), same bytes per half."""
     assert w.is_contiguous() and w.dtype == torch.bfloat16 and w.data_ptr() % 16 == 0 and (K * 2) % 16 == 0
     E = w.shape[0]
     half, halfp = (N // 2, NP // 2) if split == 2 else (N, NP)
@@ -221,7 +253,7 @@ def mx8_w_refresh(w, q, s, qT, sT, N, K, NP, KP, split, ns=None, wpc=None, direc
     _mx8_w_kernel[(nprog,)](
         w.view(E * N, K), dq, ds, dqt, dst, E * NP, NP, KP, NP // split, E, K, K, half, halfp, ROW=do_q, COL=do_qt,
         FP8_MAX=448.0, MAX_EXP=8, NPROG=nprog, NS=ns, DIRECT=int(_WREF_DIRECT if direct is None else direct),
-        num_warps=8,
+        num_warps=8, **({"PK": True} if pk else {}), **({"CAT": True} if cat else {}),
     )
 
 
@@ -235,7 +267,7 @@ def mx8_w_refresh(w, q, s, qT, sT, N, K, NP, KP, split, ns=None, wpc=None, direc
 # ---------------------------------------------------------------------------------------------------------------------
 @gluon.jit
 def _tq_rows(src, tm, tn, Q, S, N, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr, DIRECT: gl.constexpr,
-             HW: gl.constexpr = False):
+             HW: gl.constexpr = False, PK: gl.constexpr = False):
     LR: gl.constexpr = gl.DistributedLinearLayout(
         reg_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]],
         lane_bases=[[0, 64], [1, 0], [2, 0], [4, 0], [8, 0]],
@@ -270,8 +302,13 @@ def _tq_rows(src, tm, tn, Q, S, N, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
     gl.store(Q + m_s[:, None].to(gl.int64) * N + n_s[None, :], q)
     sh = gl.arange(0, 4, layout=gl.SliceLayout(0, e.type.layout)) * 8
     w = gl.sum(((e + 127) & 0xFF) << sh[None, :], axis=1)
-    r = tm * 128 + gl.arange(0, 128, layout=w.type.layout)
-    gl.store(S.to(gl.pointer_type(gl.int32)) + r.to(gl.int64) * (N // 128) + tn, w)
+    if PK:  # PRIMUS_OSS_MOE_MX8_GG: dsv4up-packed plane [P/128, N*4]: word (tm, tn*128 + (t % 32)*4 + t // 32)
+        t = gl.arange(0, 128, layout=w.type.layout)
+        gl.store(S.to(gl.pointer_type(gl.int32)) + (tm * (N // 128) + tn).to(gl.int64) * 128 + (t % 32) * 4 + t // 32,
+                 w)
+    else:
+        r = tm * 128 + gl.arange(0, 128, layout=w.type.layout)
+        gl.store(S.to(gl.pointer_type(gl.int32)) + r.to(gl.int64) * (N // 128) + tn, w)
 
 
 @gluon.jit
@@ -317,8 +354,8 @@ def _tq_cols(src, tm, tn, QT, ST, M, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexp
 
 @gluon.jit
 def _tq(src, tm, tn, Q, S, QT, ST, M, N, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr, DIRECT: gl.constexpr,
-        HW: gl.constexpr = False):
-    _tq_rows(src, tm, tn, Q, S, N, FP8_MAX, MAX_EXP, DIRECT, HW)
+        HW: gl.constexpr = False, PK: gl.constexpr = False):
+    _tq_rows(src, tm, tn, Q, S, N, FP8_MAX, MAX_EXP, DIRECT, HW, PK)
     _tq_cols(src, tm, tn, QT, ST, M, FP8_MAX, MAX_EXP, DIRECT, HW)
 
 
@@ -350,7 +387,9 @@ def _sig(x):
 @gluon.jit
 def _swf8_kernel(L1, W, Q, S, QT, ST, PREAL, P, I, ALPHA: gl.constexpr, OFF: gl.constexpr, GLO: gl.constexpr,
                  GHI: gl.constexpr, UCL: gl.constexpr, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
-                 NPROG: gl.constexpr, NS: gl.constexpr, DIRECT: gl.constexpr, ROWREG: gl.constexpr):
+                 NPROG: gl.constexpr, NS: gl.constexpr, DIRECT: gl.constexpr, ROWREG: gl.constexpr,
+                 PK: gl.constexpr = False):
+    gl.static_assert(not (PK and ROWREG))
     SH: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[128, 8]], [128, 128], [1, 0])
     RC: gl.constexpr = 32
     LB: gl.constexpr = gl.BlockedLayout([1, 16], [4, 8], [8, 1], [1, 0])
@@ -402,7 +441,7 @@ def _swf8_kernel(L1, W, Q, S, QT, ST, PREAL, P, I, ALPHA: gl.constexpr, OFF: gl.
         if ROWREG:
             _tq_cols(gb, tm, tn, QT, ST, P, FP8_MAX, MAX_EXP, DIRECT == 1, DIRECT == 2)
         else:
-            _tq(gb, tm, tn, Q, S, QT, ST, P, I, FP8_MAX, MAX_EXP, DIRECT == 1, DIRECT == 2)
+            _tq(gb, tm, tn, Q, S, QT, ST, P, I, FP8_MAX, MAX_EXP, DIRECT == 1, DIRECT == 2, PK)
         gl.barrier()
     tdm.async_wait(0)
 
@@ -411,7 +450,8 @@ def _swf8_kernel(L1, W, Q, S, QT, ST, PREAL, P, I, ALPHA: gl.constexpr, OFF: gl.
 def _swb8_kernel(DA, L1, W, Q, S, QT, ST, GW, PREAL, P, I, ALPHA: gl.constexpr, OFF: gl.constexpr,
                  GLO: gl.constexpr, GHI: gl.constexpr, UCL: gl.constexpr, FP8_MAX: gl.constexpr,
                  MAX_EXP: gl.constexpr, NPROG: gl.constexpr, NS: gl.constexpr, DIRECT: gl.constexpr,
-                 DGL: gl.constexpr, ROWREG: gl.constexpr, ABL: gl.constexpr = 0):
+                 DGL: gl.constexpr, ROWREG: gl.constexpr, ABL: gl.constexpr = 0, PK: gl.constexpr = False):
+    gl.static_assert(not (PK and ROWREG))
     SH: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[128, 8]], [128, 128], [1, 0])
     RC: gl.constexpr = 32
     LB: gl.constexpr = gl.BlockedLayout([1, 16], [4, 8], [8, 1], [1, 0])
@@ -497,8 +537,8 @@ def _swb8_kernel(DA, L1, W, Q, S, QT, ST, GW, PREAL, P, I, ALPHA: gl.constexpr, 
             _tq_cols(gb, tm, tn, QT, ST, P, FP8_MAX, MAX_EXP, DIRECT == 1, DIRECT == 2)
             _tq_cols(ub, tm, tn + nbi, QT, ST, P, FP8_MAX, MAX_EXP, DIRECT == 1, DIRECT == 2)
         else:
-            _tq(gb, tm, tn, Q, S, QT, ST, P, 2 * I, FP8_MAX, MAX_EXP, DIRECT == 1, DIRECT == 2)
-            _tq(ub, tm, tn + nbi, Q, S, QT, ST, P, 2 * I, FP8_MAX, MAX_EXP, DIRECT == 1, DIRECT == 2)
+            _tq(gb, tm, tn, Q, S, QT, ST, P, 2 * I, FP8_MAX, MAX_EXP, DIRECT == 1, DIRECT == 2, PK)
+            _tq(ub, tm, tn + nbi, Q, S, QT, ST, P, 2 * I, FP8_MAX, MAX_EXP, DIRECT == 1, DIRECT == 2, PK)
         gl.barrier()
     tdm.async_wait(0)
 
@@ -511,8 +551,9 @@ for _k, _d in (("F", "1,3,2,0,0"), ("B", "1,4,2,0,0,0")):
     _SW_CFG[_k] = tuple(int(v) for v in os.environ.get(f"PRIMUS_OSS_MOE_MX8_SW{_k}", _d).split(","))
 
 
-def mx8_swiglu_fwd(l1, w, act, preal, q, s, qT, sT, cfg=None):
-    """Same contract / bytes as swiglu_mx_moe_gluon.gl_swiglu_fwd (MX)."""
+def mx8_swiglu_fwd(l1, w, act, preal, q, s, qT, sT, cfg=None, pk=False):
+    """Same contract / bytes as swiglu_mx_moe_gluon.gl_swiglu_fwd (MX). pk: s in the dsv4up-packed layout (same
+    bytes, rearranged: [P/128, I*4], see grouped_gemm_mxfp8_fwd.pack_one)."""
     P, I2 = l1.shape
     I = I2 // 2
     assert l1.is_contiguous() and l1.data_ptr() % 16 == 0 and P % 128 == 0 and I % 128 == 0
@@ -522,12 +563,12 @@ def mx8_swiglu_fwd(l1, w, act, preal, q, s, qT, sT, cfg=None):
     _swf8_kernel[(nprog,)](
         l1, w, q, s, qT, sT, preal, P, I, ALPHA=alpha, OFF=off, GLO=glo, GHI=ghi, UCL=ucl, FP8_MAX=448.0, MAX_EXP=8,
         NPROG=nprog, NS=ns, DIRECT=int(direct), ROWREG=bool(rowreg), num_warps=8,
-        **({"waves_per_eu": wpe} if wpe else {}),
+        **({"waves_per_eu": wpe} if wpe else {}), **({"PK": True} if pk else {}),
     )
 
 
-def mx8_swiglu_bwd(dact, l1, w, act, preal, q, s, qT, sT, gw, cfg=None, abl=0):
-    """Same contract / bytes as swiglu_mx_moe_gluon.gl_swiglu_bwd (MX)."""
+def mx8_swiglu_bwd(dact, l1, w, act, preal, q, s, qT, sT, gw, cfg=None, abl=0, pk=False):
+    """Same contract / bytes as swiglu_mx_moe_gluon.gl_swiglu_bwd (MX). pk: s packed (see mx8_swiglu_fwd)."""
     P, I = dact.shape
     assert dact.is_contiguous() and l1.is_contiguous() and P % 128 == 0 and I % 128 == 0
     ns, wpc, direct, dgl, wpe, rowreg = cfg or _SW_CFG["B"]
@@ -536,7 +577,7 @@ def mx8_swiglu_bwd(dact, l1, w, act, preal, q, s, qT, sT, gw, cfg=None, abl=0):
     _swb8_kernel[(nprog,)](
         dact, l1, w, q, s, qT, sT, gw, preal, P, I, ALPHA=alpha, OFF=off, GLO=glo, GHI=ghi, UCL=ucl, FP8_MAX=448.0,
         MAX_EXP=8, NPROG=nprog, NS=ns, DIRECT=int(direct), DGL=bool(dgl), ROWREG=bool(rowreg), ABL=abl, num_warps=8,
-        **({"waves_per_eu": wpe} if wpe else {}),
+        **({"waves_per_eu": wpe} if wpe else {}), **({"PK": True} if pk else {}),
     )
 
 
@@ -560,7 +601,7 @@ def _qg_issue(xd, ROWMAP, t, nbm, T, buf, HAS_MAP: gl.constexpr, IL: gl.constexp
 @gluon.jit
 def _qg8_kernel(X, ROWMAP, Q, S, QT, ST, PREAL, T, P, C, CREAL, stride_x, FP8_MAX: gl.constexpr,
                 MAX_EXP: gl.constexpr, HAS_MAP: gl.constexpr, NPROG: gl.constexpr, NS: gl.constexpr,
-                DIRECT: gl.constexpr):
+                DIRECT: gl.constexpr, PK: gl.constexpr = False):
     SH: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[128, 8]], [128, 128], [1, 0])
     IL2: gl.constexpr = gl.BlockedLayout([16, 1], [1, 32], [8, 1], [1, 0])
     IL: gl.constexpr = gl.SliceLayout(1, IL2)  # every lane of a warp holds the warp's row ids (TDM gather)
@@ -597,7 +638,7 @@ def _qg8_kernel(X, ROWMAP, Q, S, QT, ST, PREAL, T, P, C, CREAL, stride_x, FP8_MA
             gl.barrier()
             cur.store(v)
             gl.barrier()
-        _tq(cur, t % nbm, t // nbm, Q, S, QT, ST, P, C, FP8_MAX, MAX_EXP, DIRECT == 1, DIRECT == 2)
+        _tq(cur, t % nbm, t // nbm, Q, S, QT, ST, P, C, FP8_MAX, MAX_EXP, DIRECT == 1, DIRECT == 2, PK)
         gl.barrier()
     tdm.async_wait(0)
 
@@ -605,7 +646,7 @@ def _qg8_kernel(X, ROWMAP, Q, S, QT, ST, PREAL, T, P, C, CREAL, stride_x, FP8_MA
 _QG_CFG = tuple(int(v) for v in os.environ.get("PRIMUS_OSS_MOE_MX8_QG_CFG", "1,4,2").split(","))  # NS, WPC, DIRECT
 
 
-def mx8_quant_gather(x, P, rowmap, preal, C, q, s, qT, sT, cfg=None):
+def mx8_quant_gather(x, P, rowmap, preal, C, q, s, qT, sT, cfg=None, pk=False):
     """Same contract / bytes as swiglu_mx_moe_gluon.gl_quant_gather (MX): x [T, CREAL] bf16 -> pool (q [P, C],
     s [P, C/32], qT [C, P], sT [C, P/32]), row p = x[rowmap[p]] (negative: zero), columns >= CREAL zero."""
     T, CREAL = x.shape
@@ -619,4 +660,5 @@ def mx8_quant_gather(x, P, rowmap, preal, C, q, s, qT, sT, cfg=None):
     _qg8_kernel[(nprog,)](
         x, rm, q, s, qT, sT, preal, T, P, C, CREAL, x.stride(0), FP8_MAX=448.0, MAX_EXP=8,
         HAS_MAP=rowmap is not None, NPROG=nprog, NS=ns, DIRECT=int(direct), num_warps=8,
+        **({"PK": True} if pk else {}),
     )

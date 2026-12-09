@@ -84,6 +84,28 @@ _EVEN_SHAPES = set()
 _MX8_WG = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_WG", "0") == "1"
 
 
+# PRIMUS_OSS_MOE_MX8_GG=1 (MX, forced-even routing, windows a multiple of 512 rows): the expert forward / dgrad grouped
+# GEMMs (fc1, fc2, dact, dx gate / up) run as the Gluon grouped MXFP8 GEMM (gluon/gemm/grouped_gemm_mxfp8_fwd: dsv4up
+# main loop, 2x2 CTA clusters, packed scales) instead of the FlyDSL mxgp kernel; bit-identical C on the live rows.
+# PRIMUS_OSS_MOE_MX8_GG_CHECK=N: the first N such calls also run mxgp and assert torch.equal (debug).
+_MX8_GG = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_GG", "0") == "1"
+_MX8_GG_CHECK = int(__import__("os").environ.get("PRIMUS_OSS_MOE_MX8_GG_CHECK", "0"))
+_MX8_GG_CHECKED = {}
+_MX8_GG_PK = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_GG_PK", "1") == "1"
+# PRIMUS_OSS_MOE_MX8_GG_WPK (default 1): the MX8 weight refresh (MX8_WREF=2) writes the weight scale planes (s, sT)
+# packed; other consumers (the mxgp fallback) get them unpacked.
+_MX8_GG_WPK = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_GG_WPK", "1") == "1"
+# PRIMUS_OSS_MOE_MX8_GG_DXCAT=1: the fc1 dgrad runs as ONE grouped GEMM over K = 2 IP (grad of gate || up times
+# w1^T with the halves side by side: the refresh writes w1's qT / sT as [E, HP, 2 IP]) instead of two K = IP GEMMs
+# summed in the combine: one fp32 accumulation and one bf16 rounding instead of two roundings + a bf16 add (not
+# bit-identical, more accurate), one [P, HP] output less to write and read.
+_MX8_GG_DXCAT = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_GG_DXCAT", "0") == "1"
+# PRIMUS_OSS_MOE_MX8_GG_SKIP=1: the GEMM skips the last 128 k when they are zero padding of both operands (K = HP / IP
+# padded from H / I <= K - 128); exact (the skipped WMMAs add zeros). Filled per K by the forward.
+_MX8_GG_SKIP = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_GG_SKIP", "0") == "1"
+_MX8_GG_KREAL = {}
+
+
 def note_even_routing(T: int, K: int, E: int) -> None:
     """Called by a router whose per-expert token counts are exactly balanced for (T tokens, top-K, E experts)."""
     _EVEN_SHAPES.add((T, K, E))
@@ -330,9 +352,15 @@ class PaddedFP8BlockWeightCache(_B.FP8BlockWeightCache):
                     split, NP, KP = self.split, self.NP, self.KP
                     self.qT = torch.empty((split, E, KP, NP // split), device=w.device, dtype=_FP8)
                     self.sT = torch.empty((split, E, KP, NP // split // MX), device=w.device, dtype=torch.uint8)
-                mx8_w_refresh(w, self.q, self.s, self.qT, self.sT, self.N, self.K, self.NP, self.KP, self.split)
+                wpk = _MX8_GG and _MX8_GG_WPK and self.qT is not None  # transposed() returns the cached sT
+                cat = wpk and _MX8_GG_DXCAT and self.split == 2
+                mx8_w_refresh(w, self.q, self.s, self.qT, self.sT, self.N, self.K, self.NP, self.KP, self.split,
+                              pk=wpk, cat=cat)
+                self._mx8_wpk = wpk
+                self._mx8_cat = cat
             else:
                 mx_w(w, self.q, self.s, self.qT, self.sT, self.N, self.K, self.NP, self.KP, self.split)  # qT None: q only
+            self.__dict__.pop("_mx8_pk", None)
             self.valid = True
             return
         amp = w
@@ -379,8 +407,82 @@ class PaddedFP8BlockWeightCache(_B.FP8BlockWeightCache):
         return qT, sT
 
 
-def _gg(a, a_s, w, ws, poffs):
-    """Grouped NT GEMM a [P, K] (or (rows, rowmap)) x w [E, N, K] -> [P, N] bf16; mxgp when it takes K."""
+def _even_rows(T, K, E):
+    """Forced-even routing: every expert window is exactly this many (aligned) pool rows; None otherwise."""
+    if (T, K, E) in _EVEN_SHAPES:
+        return -(-(-(-T * K // E)) // _B._ALIGN) * _B._ALIGN
+    return None
+
+
+def _gg8_ok(a, w, even):
+    if not (_MX8_GG and _MX and even is not None and not isinstance(a, tuple)):
+        return False
+    from primus_turbo.gluon.gemm.grouped_gemm_mxfp8_fwd import supported
+
+    return supported(a, w, even)
+
+
+def _gg8_pk(even, *ks):
+    """PRIMUS_OSS_MOE_MX8_GG_PK (default 1): the quant kernels write the activation row scales straight in the
+    dsv4up-packed layout the Gluon grouped GEMM reads (no repack launch); only when every consumer of them is that
+    GEMM (forced-even windows the GEMM takes, K / N multiples of 512)."""
+    from primus_turbo.gluon.gemm.grouped_gemm_mxfp8_fwd import _CLUSTER
+
+    return (_MX8_GG and _MX8_GG_PK and _MX and even is not None and even % (256 * _CLUSTER) == 0
+            and all(k % 512 == 0 and k >= 1024 for k in ks))
+
+
+def _unpack_s(pk, R, S):
+    """plain [R, S] E8M0 plane of a dsv4up-packed [R/128, >= S*128] one (debug / checks)."""
+    d = pk[: R // 128].contiguous().view(torch.int32)[:, : S * 32].reshape(R // 128, S // 4, 32, 4)
+    return d.permute(0, 3, 2, 1).reshape(R, S // 4).contiguous().view(torch.uint8).view(R, S)
+
+
+def _pk_view(s, P, C):
+    """[P/128, C*4] view of an activation scale plane the quant kernel wrote packed (s._mx8_pk), else None."""
+    if not getattr(s, "_mx8_pk", False):
+        return None
+    return s.view(-1).view(P // 128, C * 4)
+
+
+def _gg(a, a_s, w, ws, poffs, even=None, cache=None, ckey=None, pa=None):
+    """Grouped NT GEMM a [P, K] (or (rows, rowmap)) x w [E, N, K] -> [P, N] bf16; mxgp when it takes K.
+    even (forced-even window rows) + PRIMUS_OSS_MOE_MX8_GG: the Gluon grouped MXFP8 GEMM (the packed weight scales are
+    cached on ``cache`` under ``ckey`` until its next refresh). pa: the activation scales already packed
+    ([P/128, K*4] view; then a_s is not read)."""
+    if _gg8_ok(a, w, even):
+        from primus_turbo.gluon.gemm.grouped_gemm_mxfp8_fwd import mx8_gg, pack_one
+
+        pk = None
+        G, N, K = w.shape
+        if cache is not None and getattr(cache, "_mx8_wpk", False):
+            pk = ws.reshape(-1).view(G * N // 128, K * 4)  # written packed by the refresh
+        elif cache is not None and not cache.adam_managed:
+            d = cache.__dict__.setdefault("_mx8_pk", {})
+            pk = d.get(ckey)
+            if pk is None:
+                pk = d[ckey] = pack_one(ws.view(-1, ws.shape[-1]))
+        if pk is None:
+            pk = pack_one(ws.view(-1, ws.shape[-1]))
+        if pa is None:
+            pa = pack_one(a_s, rows0=G * even)
+        out = mx8_gg(a, w, None, None, poffs, even, packed=(pa, pk), kreal=_MX8_GG_KREAL.get(K))
+        ck = (tuple(a.shape), a.stride(0), tuple(w.shape), ckey)
+        if _MX8_GG_CHECK and K <= 4096 and _MX8_GG_CHECKED.get(ck, 0) < _MX8_GG_CHECK:  # first N of every kind
+            _MX8_GG_CHECKED[ck] = _MX8_GG_CHECKED.get(ck, 0) + 1
+            sa = _unpack_s(pa, G * even, K // 32)
+            lm = a.stride(0) // K  # mxgp: the scale rows follow A's row stride
+            if lm > 1:
+                sa = torch.cat([sa] + [torch.zeros_like(sa)] * (lm - 1), dim=1)[:, : K // 32]
+            wsr = _unpack_s(pk, G * N, K // 32).view(G, N, K // 32)
+            ref = mxgp_fp8blk_nt(a[: G * even], w, sa, wsr, poffs)
+            assert torch.equal(out[: G * even], ref), "MX8_GG != mxgp"
+            print(f"[MX8_GG_CHECK] equal {ck}", flush=True)
+        return out
+    assert pa is None, "packed activation scales need the Gluon grouped GEMM"
+    if cache is not None and getattr(cache, "_mx8_wpk", False):  # weight scales written packed: unpack
+        G, N, Kw = w.shape
+        ws = _unpack_s(ws.reshape(-1).view(G * N // 128, Kw * 4), G * N, Kw // 32).view(G, N, Kw // 32)
     rowmap = None
     if isinstance(a, tuple):
         a, rowmap = a
@@ -543,26 +645,36 @@ class _FP8BlockMoEPadded(torch.autograd.Function):
             topk_idx, topk_w.float(), E, P, align=_B._ALIGN, block=_route_block(topk_idx.numel())
         )
         wk = "vk" if (_MX or _TW) else _B._wgrad_kernel(T)
+        even = _even_rows(T, K, E) if _MX8_GG else None
+        pk = _gg8_pk(even, HP, IP, 2 * IP) and _MX and not _TW
+        if even is not None and _MX8_GG_SKIP:
+            for kp_, kr_ in ((HP, H), (IP, I), (2 * IP, IP + I)):
+                if kr_ <= kp_ - 128:
+                    _MX8_GG_KREAL[kp_] = max(_MX8_GG_KREAL.get(kp_, 0), kr_)
         ct = True  # compact col scales: the Gluon SwiGLU kernels need them; expanded to x4 for the vk wgrad
         if _MX or _TW:
             from primus_turbo.triton.quantization import quantization_mx_moe_kernel as _mxq
 
-            xq, xs, xT, xTs = _mxq.mx_quant_dual(x, P, rowmap, preal, tw=_tw_current(x), cpad=HP)
+            xq, xs, xT, xTs = _mxq.mx_quant_dual(x, P, rowmap, preal, tw=_tw_current(x), cpad=HP, pk=pk)
         else:
             xq, xs, xT, xTs = quant_dual_blk(_pad_cols(x, HP), P, rowmap, preal=preal, compact_t=ct)
-        l1 = _gg(xq, xs, c1.q, c1.s, poffs)  # [P, 2IP]
+        if even is not None:
+            torch._assert_async(((poffs[1:] - poffs[:-1]) == even).all() & (poffs[0] == 0))
+        l1 = _gg(xq, xs, c1.q, c1.s, poffs, even, c1, "q", pa=_pk_view(xs, P, HP))  # [P, 2IP]
         if _MX or _TW:
             aq, as_, aT, aTs = _tw_delayed(
-                c2, "act", lambda tw: _mxq.mx_swiglu_fwd_dual(l1, route_w, activation, preal, tw=tw)
+                c2, "act", lambda tw: _mxq.mx_swiglu_fwd_dual(l1, route_w, activation, preal, tw=tw,
+                                                              pk=pk and tw is None)
             )
         else:
             aq, as_, aT, aTs = swiglu_fwd_dual_blk(l1, route_w, activation, preal=preal, compact_t=ct)
-        l2 = _gg(aq, as_, c2.q, c2.s, poffs)  # [P, HP]
+        l2 = _gg(aq, as_, c2.q, c2.s, poffs, even, c2, "q", pa=_pk_view(as_, P, IP))  # [P, HP]
         y = _combine_pad(l2, inv, T, K, H)
         ctx.save_for_backward(xT, xTs, aT, aTs, l1, route_w, rowmap, inv, poffs, preal)
         ctx.c1, ctx.c2, ctx.w1, ctx.w2 = c1, c2, w1, w2
         ctx.activation, ctx.accumulate, ctx.dims = activation, accumulate, (T, H, K, E, I, P, HP, IP)
         ctx.wk = wk
+        ctx.pk = pk
         ctx.topk_dtype = topk_w.dtype
         return y
 
@@ -576,17 +688,19 @@ class _FP8BlockMoEPadded(torch.autograd.Function):
             from primus_turbo.triton.quantization import quantization_mx_moe_kernel as _mxq
 
             dyb = dy.to(torch.bfloat16).contiguous()
-            dq, ds, dT, dTs = _mxq.mx_quant_dual(dyb, P, rowmap, preal, tw=_tw_current(dyb), cpad=HP)
+            dq, ds, dT, dTs = _mxq.mx_quant_dual(dyb, P, rowmap, preal, tw=_tw_current(dyb), cpad=HP, pk=ctx.pk)
         else:
             dq, ds, dT, dTs = quant_dual_blk(
                 _pad_cols(dy.to(torch.bfloat16), HP), P, rowmap, preal=preal, compact_t=True
             )
         c2T, c2sT = c2.transposed()
-        dact = _gg(dq, ds, c2T[0], c2sT[0], poffs)  # [P, IP]
+        even_gg = _even_rows(T, K, E) if _MX8_GG else None  # windows asserted in the forward
+        dact = _gg(dq, ds, c2T[0], c2sT[0], poffs, even_gg, c2, "T0", pa=_pk_view(ds, P, HP))  # [P, IP]
         del c2T, c2sT
         if _MX or _TW:
             gq, gs, gT, gTs, dwr = _tw_delayed(
-                c2, "grad_l1", lambda tw: _mxq.mx_swiglu_bwd_dual(dact, l1, route_w, ctx.activation, preal, tw=tw)
+                c2, "grad_l1", lambda tw: _mxq.mx_swiglu_bwd_dual(dact, l1, route_w, ctx.activation, preal, tw=tw,
+                                                         pk=ctx.pk and tw is None)
             )
         else:
             gq, gs, gT, gTs, dwr = swiglu_bwd_dual_blk(
@@ -612,11 +726,28 @@ class _FP8BlockMoEPadded(torch.autograd.Function):
             dW1 = _write_wgrad(w1, g1, ctx.accumulate, 2)
             del g1
         # fc1 dgrad on the gate / up halves (K = IP each), summed in the combine
+        gpk = _pk_view(gs, P, 2 * IP)  # packed [P/128, 2IP*4]: half h = columns [h IP*4, (h+1) IP*4)
+        c1T, c1sT = c1.transposed()
+        if getattr(c1, "_mx8_cat", False):  # w1^T halves side by side: [E, HP, 2 IP]
+            qcat = c1T.reshape(-1).view(E, HP, 2 * IP)
+            scat = c1sT.reshape(-1).view(E, HP, 2 * IP // MX)
+            if gpk is not None and _gg8_ok(gq, qcat, even_gg):
+                dxc = _gg(gq, gs, qcat, scat, poffs, even_gg, c1, "TC", pa=gpk)
+                del c1T, c1sT
+                return _combine_pad(dxc, inv, T, K, H), None, dtw, dW1, dW2, None, None, None, None
+            # fallback: contiguous per-half copies (plain scales)
+            spl = _unpack_s(scat.reshape(-1).view(E * HP // 128, 2 * IP * 4), E * HP, 2 * IP // MX).view(E, HP, -1)
+            c1T = torch.stack([qcat[:, :, h * IP:(h + 1) * IP].contiguous() for h in range(2)])
+            c1sT = torch.stack([spl[:, :, h * IP // MX:(h + 1) * IP // MX].contiguous() for h in range(2)])
+            if gpk is not None:
+                gs = _unpack_s(gpk, P, 2 * IP // MX)
+            gpk = None
         gs = gs.view(P, 2, IP // MX)
         gq = gq.view(P, 2, IP)
-        c1T, c1sT = c1.transposed()
-        dx_g = _gg(gq[:, 0], gs[:, 0], c1T[0], c1sT[0], poffs)
-        dx_u = _gg(gq[:, 1], gs[:, 1], c1T[1], c1sT[1], poffs)
+        gpa = (None, None) if gpk is None else (gpk[:, : IP * 4], gpk[:, IP * 4:])
+        wc = None if getattr(c1, "_mx8_cat", False) else c1
+        dx_g = _gg(gq[:, 0], gs[:, 0], c1T[0], c1sT[0], poffs, even_gg, wc, "T0", pa=gpa[0])
+        dx_u = _gg(gq[:, 1], gs[:, 1], c1T[1], c1sT[1], poffs, even_gg, wc, "T1", pa=gpa[1])
         del c1T, c1sT
         dx = _combine_pad(dx_g, inv, T, K, H, y2=dx_u)
         return dx, None, dtw, dW1, dW2, None, None, None, None

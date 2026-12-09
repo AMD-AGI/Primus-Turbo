@@ -128,9 +128,16 @@ _MX8_QG = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_QG", "0") == "1"
 _MX8_SW = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_SW", "0") == "1"
 
 
-def mx_quant_dual(x, P, rowmap, preal, tw=None, cpad=None):
+def _tag_pk(s):
+    """s was written in the dsv4up-packed layout (same bytes, [P/128, C*4] order; PRIMUS_OSS_MOE_MX8_GG)."""
+    s._mx8_pk = True
+    return s
+
+
+def mx_quant_dual(x, P, rowmap, preal, tw=None, cpad=None, pk=False):
     """x [rows, C] bf16 -> pool-ordered (q [P, C], s [P, C/32], qT [C, P], sT [C, P/32]), MX 1x32 / 32x1.
-    ``cpad``: quantize as if x had cpad columns (the extra ones zero), without a padded copy."""
+    ``cpad``: quantize as if x had cpad columns (the extra ones zero), without a padded copy.
+    ``pk``: s may come back packed for the Gluon grouped GEMM (then s._mx8_pk is set)."""
     creal = x.shape[1]
     C = creal if cpad is None else cpad
     assert P % 128 == 0 and C % 128 == 0 and x.stride(1) == 1 and C >= creal
@@ -141,8 +148,8 @@ def mx_quant_dual(x, P, rowmap, preal, tw=None, cpad=None):
         if _MX8_QG and x.data_ptr() % 16 == 0 and (x.stride(0) * 2) % 16 == 0:
             from primus_turbo.gluon.quantization.mx8_moe_gluon import mx8_quant_gather
 
-            mx8_quant_gather(x, P, rowmap, preal, C, q, s, qT, sT)
-            return q, s, qT, sT
+            mx8_quant_gather(x, P, rowmap, preal, C, q, s, qT, sT, pk=pk)
+            return q, _tag_pk(s) if pk else s, qT, sT
 
         gl_quant_gather(x, P, rowmap, preal, C, q, s, qT, sT, tw=tw)
         return q, s, qT, sT
@@ -179,7 +186,7 @@ def _mx_swiglu_fwd_kernel(L1, W, Q, S, QT, ST, P, I, PREAL, EG, AMAX, TW: tl.con
 _GLSW = __import__("os").environ.get("PRIMUS_OSS_MOE_GLSW", "1") == "1"
 
 
-def mx_swiglu_fwd_dual(l1, w, activation, preal, tw=None):
+def mx_swiglu_fwd_dual(l1, w, activation, preal, tw=None, pk=False):
     from primus_turbo.flydsl.utils.glu_activation import activation_constexpr
 
     alpha, off, glo, ghi, ucl = activation_constexpr(activation)
@@ -189,8 +196,8 @@ def mx_swiglu_fwd_dual(l1, w, activation, preal, tw=None):
     if _MX8_SW and tw is None:
         from primus_turbo.gluon.quantization.mx8_moe_gluon import mx8_swiglu_fwd
 
-        mx8_swiglu_fwd(l1, w, (alpha, off, glo, ghi, ucl), preal, q, s, qT, sT)
-        return q, s, qT, sT
+        mx8_swiglu_fwd(l1, w, (alpha, off, glo, ghi, ucl), preal, q, s, qT, sT, pk=pk)
+        return q, _tag_pk(s) if pk else s, qT, sT
     if _GLSW:
         from primus_turbo.gluon.quantization.swiglu_mx_moe_gluon import gl_swiglu_fwd
 
@@ -238,7 +245,7 @@ def _mx_swiglu_bwd_kernel(DA, L1, W, Q, S, QT, ST, GW, P, I, PREAL, EG, AMAX, TW
         AMAX + tl.num_programs(0) * tl.num_programs(1), FP8_MAX, TW)
 
 
-def mx_swiglu_bwd_dual(d_act, l1, w, activation, preal, tw=None):
+def mx_swiglu_bwd_dual(d_act, l1, w, activation, preal, tw=None, pk=False):
     """-> (q [P, 2I], s, qT [2I, P], sT) of grad_l1 and the raw d w partials [P, I/128]."""
     from primus_turbo.flydsl.utils.glu_activation import activation_constexpr
 
@@ -249,8 +256,8 @@ def mx_swiglu_bwd_dual(d_act, l1, w, activation, preal, tw=None):
     if _MX8_SW and tw is None:
         from primus_turbo.gluon.quantization.mx8_moe_gluon import mx8_swiglu_bwd
 
-        mx8_swiglu_bwd(d_act, l1, w, (alpha, off, glo, ghi, ucl), preal, q, s, qT, sT, gw)
-        return q, s, qT, sT, gw
+        mx8_swiglu_bwd(d_act, l1, w, (alpha, off, glo, ghi, ucl), preal, q, s, qT, sT, gw, pk=pk)
+        return q, _tag_pk(s) if pk else s, qT, sT, gw
     if _GLSW:
         from primus_turbo.gluon.quantization.swiglu_mx_moe_gluon import gl_swiglu_bwd
 

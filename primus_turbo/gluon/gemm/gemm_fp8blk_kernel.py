@@ -229,6 +229,25 @@ def _consume_tail(
 
 
 @gluon.jit
+def _consume_tail_low(a_buf, b_buf, as_buf, bs_buf, data_slot, scale_slot, acc0, acc1, DOT_A: gl.constexpr,
+                      DOT_B: gl.constexpr, B2_LOAD_LAYOUT: gl.constexpr, SCALE_A_LAYOUT: gl.constexpr,
+                      SCALE_A_LOAD: gl.constexpr, SCALE_B_LAYOUT: gl.constexpr, SCALE_B_LOAD: gl.constexpr,
+                      BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, CTA_N: gl.constexpr):
+    # _consume_tail without the k-high half (SKIP_HI: its 128 k are zero padding of both operands, so the skipped
+    # WMMAs would only add exact zeros to the accumulators)
+    with gl.amd.warp_pipeline_stage("b2_tail_load_low"):
+        a0 = a_buf.index(data_slot).slice(0, BLOCK_M, 0).slice(0, 128, 1).load(layout=DOT_A)
+        as0, bs0_lo, bs0_hi = _load_scales(as_buf, bs_buf, scale_slot, 0, SCALE_A_LAYOUT, SCALE_A_LOAD, SCALE_B_LAYOUT,
+                                           SCALE_B_LOAD, BLOCK_M, BLOCK_N, CTA_N)
+        b0_lo = _mxfp8_load_b2_parent(b_buf, data_slot, 0, 0, B2_LOAD_LAYOUT, DOT_B)
+        b0_hi = _mxfp8_load_b2_parent(b_buf, data_slot, 128, 0, B2_LOAD_LAYOUT, DOT_B)
+    with gl.amd.warp_pipeline_stage("b2_tail_compute_low"):
+        acc0 = gl.amd.cdna5.wmma_scaled(a0, as0, "e4m3", b0_lo, bs0_lo, "e4m3", acc0)
+        acc1 = gl.amd.cdna5.wmma_scaled(a0, as0, "e4m3", b0_hi, bs0_hi, "e4m3", acc1)
+    return (acc0, acc1)
+
+
+@gluon.jit
 def _consume_and_refill(
     a_buf,
     b_buf,
@@ -467,6 +486,7 @@ def _gemm_tile(
     stride_c1m: gl.constexpr = 0,
     SPLIT_AXIS: gl.constexpr = 0,
     SPLIT0: gl.constexpr = 0,
+    SKIP_HI: gl.constexpr = False,
 ):
     # One 256x256 output tile (pid_m, pid_n) of C[M,N] = A[M,K] . B[N,K]^T, static shapes: K-contiguous A/B
     # (stride_ak = stride_bk = 1), row-major C (stride_cn = 1).
@@ -699,26 +719,31 @@ def _gemm_tile(
         CTA_N,
     )
     tdm.async_wait(0)
-    acc0, acc1 = _consume_tail(
-        a_buf,
-        b_buf,
-        as_buf,
-        bs_buf,
-        1,
-        (iter_max - 1) % 3,
-        acc0,
-        acc1,
-        dot_a,
-        dot_b,
-        B2_LOAD_LAYOUT,
-        scale_a_layout,
-        scale_a_layout,
-        scale_b_layout,
-        scale_b_load,
-        BLOCK_M,
-        BLOCK_N,
-        CTA_N,
-    )
+    if SKIP_HI:  # (grouped fwd / dgrad, PRIMUS_OSS_MOE_MX8_GG_SKIP) the last 128 k are zero padding
+        acc0, acc1 = _consume_tail_low(a_buf, b_buf, as_buf, bs_buf, 1, (iter_max - 1) % 3, acc0, acc1, dot_a, dot_b,
+                                       B2_LOAD_LAYOUT, scale_a_layout, scale_a_layout, scale_b_layout, scale_b_load,
+                                       BLOCK_M, BLOCK_N, CTA_N)
+    else:
+        acc0, acc1 = _consume_tail(
+            a_buf,
+            b_buf,
+            as_buf,
+            bs_buf,
+            1,
+            (iter_max - 1) % 3,
+            acc0,
+            acc1,
+            dot_a,
+            dot_b,
+            B2_LOAD_LAYOUT,
+            scale_a_layout,
+            scale_a_layout,
+            scale_b_layout,
+            scale_b_load,
+            BLOCK_M,
+            BLOCK_N,
+            CTA_N,
+        )
     if CLUSTERED:
         gl.amd.cdna5.cluster.arrive()
         gl.amd.cdna5.cluster.wait()
