@@ -35,7 +35,9 @@ __all__ = ["gemm_fp4"]
 def _fp4_recipes(preshuffle: bool, gradient_sr: bool) -> dict:
     """The MXFP4 GEMM's six recipes (a, a_t, b, b_t, grad, grad_t) for one (preshuffle, gradient SR) pair."""
     return {
-        "a": ScalingRecipe(use_2d_block=False, use_sr=False, use_rht=False, shuffle_scale=preshuffle, shuffle_out=False),
+        "a": ScalingRecipe(
+            use_2d_block=False, use_sr=False, use_rht=False, shuffle_scale=preshuffle, shuffle_out=False
+        ),
         "a_t": ScalingRecipe(
             use_2d_block=False, use_sr=False, use_rht=True, shuffle_scale=preshuffle, shuffle_out=preshuffle
         ),
@@ -299,9 +301,7 @@ class FP4GemmMXFunction(torch.autograd.Function):
         "gfx1250 also stay outside the graph."
     ),
 )
-def _gemm_fp4_untraced(
-    a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern
-) -> torch.Tensor:
+def _gemm_fp4_untraced(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern) -> torch.Tensor:
     return _gemm_fp4_dispatch(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
 
 
