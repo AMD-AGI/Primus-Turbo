@@ -38,7 +38,7 @@ from primus_turbo.pytorch.core.utils import (
     is_gfx950,
     is_gfx1250,
 )
-from primus_turbo.pytorch.ops import gemm_fp8
+from primus_turbo.pytorch.ops import GEMM_FP8_KEPT_OPS, gemm_fp8
 from primus_turbo.pytorch.ops.gemm_fp8 import _deter_use_nt_layout_gemm_in_bwd
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
     ACCUM_DENSE_SHAPE,
@@ -900,6 +900,64 @@ def test_gemm_fp8_mx_blockwise_compile_dynamic_m():
         eager = _gemm_fp8_fwd_bwd(gemm_fp8, a0, b0, grad_c, False, True, config)
         _assert_bitwise_equal(_gemm_fp8_fwd_bwd(compiled, a0, b0, grad_c, False, True, config), eager)
     assert counters["stats"]["unique_graphs"] == 1
+
+
+def _gemm_calls_under_selective_checkpointing(fn, a0, b0, grad_c, op_names, keep):
+    """Forward and backward of ``fn(a, b)`` under a selective-checkpoint policy that keeps the outputs of ``op_names``
+    (or recomputes everything): the number of ``op_names`` calls, and (out, a.grad, b.grad)."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch.utils.checkpoint import (
+        CheckpointPolicy,
+        checkpoint,
+        create_selective_checkpoint_contexts,
+    )
+
+    ops = {getattr(torch.ops.primus_turbo, n.split("::")[1]).default for n in op_names}
+
+    def policy(ctx, op, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE if keep and op in ops else CheckpointPolicy.PREFER_RECOMPUTE
+
+    class _Count(TorchDispatchMode):
+        n = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            self.n += func in ops
+            return func(*args, **(kwargs or {}))
+
+    a = a0.clone().requires_grad_(True)
+    b = b0.clone().requires_grad_(True)
+    with _Count() as count:
+        c = checkpoint(
+            fn, a, b, use_reentrant=False, context_fn=lambda: create_selective_checkpoint_contexts(policy)
+        )
+        c.backward(grad_c)
+    return count.n, (c.detach(), a.grad, b.grad)
+
+
+@pytest.mark.parametrize("granularity", ["mx", "tensorwise"])
+def test_gemm_fp8_kept_ops_skip_the_forward_gemm_in_the_recompute(granularity):
+    """With GEMM_FP8_KEPT_OPS in a selective-checkpoint policy, the backward's recompute runs no forward GEMM (one
+    GEMM call fewer than recomputing everything); the output and both gradients are bit-identical either way."""
+    if granularity == "mx":
+        _skip_unless_traced_mx()
+        config = _mx_config()
+    else:
+        config = Float8QuantConfig()
+    assert GEMM_FP8_KEPT_OPS == ("primus_turbo::gemm_fp8_impl",)
+    m, n, k = 384, 640, 768
+    a0 = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    b0 = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+    grad_c = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+
+    def fn(a, b):
+        return gemm_fp8(a, b, False, True, torch.bfloat16, config)
+
+    kept, got = _gemm_calls_under_selective_checkpointing(fn, a0, b0, grad_c, GEMM_FP8_KEPT_OPS, keep=True)
+    recomputed, expected = _gemm_calls_under_selective_checkpointing(
+        fn, a0, b0, grad_c, GEMM_FP8_KEPT_OPS, keep=False
+    )
+    assert kept >= 1 and kept == recomputed - 1
+    _assert_bitwise_equal(got, expected)
 
 
 def _mx_linear_fwd_bwd(module, x0, grad):

@@ -49,8 +49,8 @@ notes; the kernel backend behind each cell is in
 | `gemm_fp8` | FP8 tensorwise | ✅ | ✅ | ✅ | E4M3 / E5M2 |
 | | FP8 rowwise | ✅ | ✅ | ✅ | |
 | | FP8 blockwise | ✅ | ✅ | ✅ | |
-| | MXFP8 | — | ✅ | ✅ | gfx1250: E4M3, BF16 inputs and output, weight dims multiples of 16 |
-| `gemm_fp4` | MXFP4 | — | ✅ | — | See [MXFP4 training](./features/mxfp4.md) |
+| | MXFP8 | — | ✅ | ✅ | gfx1250: E4M3, BF16 inputs and output, weight dims multiples of 16. gfx950: torch.compile traceable for plain BF16 / FP16 inputs and output |
+| `gemm_fp4` | MXFP4 | — | ✅ | — | torch.compile traceable for plain BF16 / FP16 inputs and output, without stochastic rounding or a fused gradient accumulation. See [MXFP4 training](./features/mxfp4.md) |
 | `mlp_fp4` | MXFP4 | — | ✅ | — | Dense GLU MLP with fused activation. See [MXFP4 training](./features/mxfp4.md) |
 
 ### 2.2 Grouped GEMM (MoE experts)

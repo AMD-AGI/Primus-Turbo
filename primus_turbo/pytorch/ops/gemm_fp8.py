@@ -41,7 +41,12 @@ from primus_turbo.pytorch.ops.utils import (
     mx1250_recipes,
 )
 
-__all__ = ["gemm_fp8"]
+__all__ = ["gemm_fp8", "GEMM_FP8_KEPT_OPS"]
+
+# The forward GEMM of ``gemm_fp8`` as a ``torch.ops`` path: every granularity runs its forward GEMM through it, eager and
+# compiled. A selective activation-checkpoint policy that keeps this op's output recomputes only the quantize kernels,
+# not the GEMM.
+GEMM_FP8_KEPT_OPS = ("primus_turbo::gemm_fp8_impl",)
 
 
 @torch.compiler.assume_constant_result  # traced by the tensorwise path; the answer is fixed per device
