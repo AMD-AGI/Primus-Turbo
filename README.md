@@ -72,7 +72,7 @@ docker pull rocm/jax-training:maxtext-v26.8   # JAX ecosystem
 **pip, from the prebuilt index.** Run this in an environment that already has ROCm PyTorch:
 
 ```bash
-pip3 install "amd-aiter @ git+https://github.com/ROCm/aiter.git@v0.1.24.post1"
+pip3 install "amd-aiter @ git+https://github.com/ROCm/aiter.git@v0.1.31.post1"
 pip3 install --no-build-isolation "primus-turbo[pytorch]" \
     --extra-index-url https://amd-agi.github.io/Primus-Turbo/simple/
 # Pin a version with "primus-turbo[pytorch]==0.8.0"
