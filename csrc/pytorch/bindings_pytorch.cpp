@@ -7,6 +7,7 @@
 #include <torch/extension.h>
 
 #include "extensions.h"
+#include "zero_ep/zero_ep.hpp"
 
 namespace primus_turbo::pytorch {
 
@@ -33,7 +34,7 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
     // ********* Quantization *********
     m.def("quantize_fp8_tensorwise(Tensor input, ScalarType dest_dtype, Tensor? scale_opt=None, "
           "int padding_align_size=128, int pad_penultimate_align_size=1, "
-          "Tensor? amax_partials=None) -> Tensor[]");
+          "Tensor? amax_partials=None, Tensor(a!)? amax_out=None) -> (Tensor, Tensor)");
     m.def("quantize_fp8_rowwise(Tensor input, ScalarType dest_dtype, int axis, Tensor? "
           "scale_opt=None) -> Tensor[]");
     m.def("quantize_fp8_blockwise_segment_m_row_col(Tensor input, ScalarType dest_dtype, "
@@ -50,6 +51,8 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
           "ScalarType dest_dtype) -> Tensor");
 
     // ********* MXFP4 Quantization *********
+    m.def("set_sr_seed(int seed) -> ()");
+    m.def("sr_next_seed() -> int");
     m.def("quantize_mxfp4_dual(Tensor input, ScalarType dest_dtype, "
           "int padding_align_size, "
           "bool rowwise_use_2d_block, bool rowwise_use_sr, bool rowwise_use_rht, "
@@ -361,6 +364,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("get_next_low_latency_combine_buffer",
              &deep_ep::Buffer::get_next_low_latency_combine_buffer);
 
+#ifdef PRIMUS_TURBO_GFX1250
+    // ********* ZeroEP (SDMA expert-parallel dispatch) *********
+    auto zero_ep_module =
+        m.def_submodule("zero_ep", "ZeroEP: MoE dispatch over user-mode SDMA queues");
+    pybind11::class_<zero_ep::Dispatcher>(zero_ep_module, "Dispatcher")
+        .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                            const std::vector<int64_t> &, const std::vector<int64_t> &,
+                            const std::vector<int64_t> &, int64_t>())
+        .def("dispatch", &zero_ep::Dispatcher::dispatch)
+        .def("replay", &zero_ep::Dispatcher::replay)
+        .def("wait", &zero_ep::Dispatcher::wait)
+        .def("permuted_probs", &zero_ep::Dispatcher::permuted_probs)
+        .def("combine", &zero_ep::Dispatcher::combine)
+        .def("combine_post", &zero_ep::Dispatcher::combine_post)
+        .def("combine_final", &zero_ep::Dispatcher::combine_final)
+        .def("consumed", &zero_ep::Dispatcher::consumed)
+        .def("overflow_flag", &zero_ep::Dispatcher::overflow_flag)
+        .def("destroy", &zero_ep::Dispatcher::destroy)
+        .def_static("ctrl_bytes", &zero_ep::Dispatcher::ctrl_bytes);
+#endif
+
     // ********* Runtime *********
     auto runtime_module = m.def_submodule("runtime", "Runtime utilities");
     runtime_module.def("create_stream_with_cu_masks", &create_stream_with_cu_masks);
@@ -371,6 +395,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     register_odc_rocshmem_host(m);
     register_odc_rocshmem_gda(m);
 #endif
+}
+
+// Seeds of the MXFP4 stochastic-rounding quantizers: host state, no tensors.
+TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, CompositeExplicitAutograd, m) {
+    m.impl("set_sr_seed", set_sr_seed);
+    m.impl("sr_next_seed", sr_next_seed);
 }
 
 // Shape-only HipKittens queries: no tensors, so they answer the same on any device and do not

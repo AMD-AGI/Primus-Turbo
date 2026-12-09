@@ -6,3 +6,4 @@
 
 from .moe_combine import *
 from .moe_dispatch import *
+from .moe_permute import *

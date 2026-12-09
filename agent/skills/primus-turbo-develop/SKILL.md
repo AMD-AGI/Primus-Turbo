@@ -43,7 +43,7 @@ GPU_ARCHS=gfx942 pip install --no-build-isolation -e . -v
 | Python / Triton (`primus_turbo/**.py`) | No (editable install picks it up immediately) |
 | C++ / HIP (`csrc/**`) or op schema in `bindings_pytorch.cpp` | Yes: re-run the editable install command |
 
-Arch-specialized sources are filtered by filename suffix: `*_gfx942.{cu,hip}` and `*_gfx950.{cu,hip}` compile only when that arch is in `GPU_ARCHS` (see `setup.py: filter_files_by_arch`).
+Arch-specialized sources are filtered by filename suffix: `*_gfx942.{cu,hip}` and `*_gfx950.{cu,hip}` compile only when that arch is in `GPU_ARCHS` (see `setup.py: filter_files_by_arch`). gfx1250 code carries the `gfx1250` tag in its file or directory name and is listed in the architecture manifest `primus_turbo/arch/gfx1250.py`; `tools/check_arch_layout.py` (pre-commit) fails for a tagged path that is not listed (see `CONTRIBUTING.md`, *Architecture-specific kernels*).
 
 ### Build artifacts (3 layers, kernel lib decoupled from frontends)
 
@@ -152,7 +152,7 @@ Correctness gates: bf16/fp16 `rtol=atol=1e-2`, fp32 `1e-4` (allclose tolerances 
 
 ## Additional References
 
-- `README.md` — quick start, install, packaging
+- `README.md` — overview and quick start; `docs/install.md` — install from source, development, tests, packaging
 - `docs/examples.md` — per-operator API usage (GEMM, Attention, GroupedGEMM, FP8/FP4, Backend/AutoTune)
 - `benchmark/README.md`, `benchmark/accuracy/README.md` — DeepEP bench, cross-platform accuracy
 - `CONTRIBUTING.md` — branch naming and commit conventions

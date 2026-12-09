@@ -16,6 +16,7 @@ A [M, K] fp4 (packed 2/byte), B [N, K] fp4, C = a @ b^T. One wave per SIMD lets 
 256-AGPR file hold the N-sliced accumulator; swizzle/depth/epilogue are autotuned."""
 
 import inspect
+import math
 
 import torch
 
@@ -1958,6 +1959,12 @@ class MfmaScaleFp4:
                                     _mi += 1
             if _cq is not None:
                 L += _CST_HAZ + _cq.flush()
+        # Every exit can leave ds_reads in flight: a phase barrier waits only to lgkmcnt(_ELGK), and the
+        # last phase still prefetches the next k-block's operands into this block's temps. LLVM cannot see
+        # them, so it takes the temps for dead outputs and hands their VGPRs to the next value it computes
+        # -- which a late LDS return then overwrites (AIMA-354: the dglu epilogue's row index, under
+        # concurrent HBM traffic). Retire them before the registers are given back.
+        L.append("s_waitcnt lgkmcnt(0)")
         # ── register pinning (PIN + PINSC): scales LOW (PINBASE), then the traded
         # accumulator slice, then whatever frags did not move to AGPR ──
         # Bypasses the LLVM RA "Cannot decrease cascade number" crash and aligns
@@ -3763,16 +3770,42 @@ def _mxfp4_sc_unit(sc_row):
     return 4 if sc_row % 4 == 0 else (2 if sc_row % 2 == 0 else 1)
 
 
-def _load_sc_dwords(rin, row_base, k4, n_sub, sc_row, ok, unit=1):
+def _load_sc_dwords(rin, row_base, k4, n_sub, sc_row, ok, unit=1, tail_mask=False):
     """``n_sub`` packed E8M0 dwords assembled ``unit`` bytes at a time. A canonical row is
     K/32 bytes, so a row stride that is not a multiple of the load width would fault or reach
     into the next row; ``unit`` is the widest that divides it. Bounding each piece at the row's
     true width also gives the zeros past K. A dword-aligned row needs one load per output
-    dword, which is the same instruction count as the aligned path."""
+    dword, which is the same instruction count as the aligned path.
+
+    ``tail_mask`` (with ``unit`` 4): the row *pitch* is a multiple of 4 but the width is not
+    (a quantiser's padded rows, K/32 = 6314 in a 6316-byte row), so the dword holding the
+    row's last scales also holds pad bytes; they are cleared here, so the packed bytes are
+    the ones the 2-byte loads produced."""
     dty, mask_v = {1: (T.i8, 0xFF), 2: (T.i16, 0xFFFF), 4: (T.i32, 0)}[unit]
+    assert not tail_mask or unit == 4
     words = []
     for w in range_constexpr(n_sub):
         acc = fx.Int32(0)
+        if const_expr(tail_mask):
+            in_row = k4 + fx.Int32(w * 4)
+            piece = fx.Int32(
+                buffer_ops.buffer_load(
+                    rin,
+                    (row_base + in_row) // fx.Int32(4),
+                    vec_width=1,
+                    dtype=T.i32,
+                    mask=ok & (in_row < sc_row),
+                )
+            )
+            rem = sc_row - in_row  # bytes of this dword inside the row (>= 1 when loaded)
+            # Clamp the shift count to [0, 3] bytes: past the row (rem <= 0, the load is masked
+            # to 0) a negative shift would be poison, and rem >= 4 keeps the whole dword below.
+            rem_c = arith.select(
+                rem < fx.Int32(0), fx.Int32(0), arith.select(rem > fx.Int32(3), fx.Int32(3), rem)
+            )
+            keep = (fx.Int32(1) << (rem_c * fx.Int32(8))) - fx.Int32(1)
+            words.append(piece & arith.select(rem >= fx.Int32(4), fx.Int32(-1), keep))
+            continue
         for j in range_constexpr(0, 4, unit):
             in_row = k4 + fx.Int32(w * 4 + j)  # byte index WITHIN the row, not within the group
             addr = row_base + in_row
@@ -3792,7 +3825,7 @@ def _load_sc_dwords(rin, row_base, k4, n_sub, sc_row, ok, unit=1):
 
 
 def _build_mxfp4_preshuffle_kernel_ab(
-    b_ilv=0, byte_src=False, src_unit=1, k128=None, glu_i=0, b_nt=4, a_nt=4
+    b_ilv=0, byte_src=False, src_unit=1, k128=None, glu_i=0, b_nt=4, a_nt=4, src_pitch=0, tail_mask=False
 ):
     # Merged A+B scale preshuffle: ONE grid repacks BOTH operands so the fused stub issues a
     # single preshuffle launch instead of two -> one fewer launch + gap per GEMM (bigger win
@@ -3810,6 +3843,10 @@ def _build_mxfp4_preshuffle_kernel_ab(
     # past the group just have no source and stay zero.
     assert 1 <= b_nt <= nd and (b_nt == nd or not (b_ilv or glu_i))
     assert 1 <= a_nt <= nd and (a_nt == nd or not glu_i)
+    # `src_pitch` (bytes, host constant; 0 = the row width `sc_row`): the stride between source rows
+    # when a quantiser padded them past K/32. Only the byte path addresses a row by its stride.
+    assert not src_pitch or byte_src
+    _PITCH = int(src_pitch)
     _wide = b_nt == nd and a_nt == nd  # both groups span the full 64 rows: one shared map
     KU, BLK = _mxfp4_preshuf_geom(k128)
     NW = n_sub * KU  # contiguous source dwords one thread pulls out of each of its rows
@@ -3832,9 +3869,10 @@ def _build_mxfp4_preshuffle_kernel_ab(
     ):
         KK = _KK if const_expr(_KK is not None) else K128 // n_sub  # K/256
         KH = _KH if const_expr(_KH is not None) else KK  # KU is 1 unless the host knows K
-        a_rin = buffer_ops.create_buffer_resource(a_raw, max_size=False, num_records_bytes=rd_a * sc_row)
+        pitch = fx.Int32(_PITCH) if const_expr(_PITCH != 0) else sc_row
+        a_rin = buffer_ops.create_buffer_resource(a_raw, max_size=False, num_records_bytes=rd_a * pitch)
         a_rout = buffer_ops.create_buffer_resource(a_out, max_size=False, num_records_bytes=dim_a * K128 * 4)
-        b_rin = buffer_ops.create_buffer_resource(b_raw, max_size=False, num_records_bytes=rd_b * sc_row)
+        b_rin = buffer_ops.create_buffer_resource(b_raw, max_size=False, num_records_bytes=rd_b * pitch)
         b_rout = buffer_ops.create_buffer_resource(b_out, max_size=False, num_records_bytes=dim_b * K128 * 4)
         # workgroup-uniform block index -> SGPR so the segment cond is SCC (scalar), which
         # lets arith.select route the SGPR buffer descriptors (a VGPR rsrc is invalid).
@@ -3885,7 +3923,11 @@ def _build_mxfp4_preshuffle_kernel_ab(
                     row = arith.select(is_b, b_row, row)
                 _in = ok & arith.select(is_b, b_ok, row < rd)
                 if const_expr(byte_src):
-                    dws.append(_load_sc_dwords(rin, row * sc_row, k128 * 4, NW, sc_row, _in, unit=src_unit))
+                    dws.append(
+                        _load_sc_dwords(
+                            rin, row * pitch, k128 * 4, NW, sc_row, _in, unit=src_unit, tail_mask=tail_mask
+                        )
+                    )
                 else:
                     dws.append(
                         Vec(
@@ -4243,20 +4285,55 @@ _MXFP4_PRESHUF_LAUNCH_CACHE: dict = {}
 _MXFP4_PRESHUF_COMPILED: dict = {}
 
 
-def _get_mxfp4_preshuffle_launch(*, b_ilv, sc_row, src_unit, k128, block_n=256, block_m=256):
-    """The A+B scale preshuffle on its own, with no GEMM behind it."""
-    key = (b_ilv, sc_row, src_unit, k128, block_n, block_m)
+def _mxfp4_canonical_scale_rows(a_scale, b_scale, K):
+    """``(width, a_pitch, b_pitch)`` in bytes of the canonical E8M0 scale rows a contraction
+    of ``K`` reads: ``width = K/32`` columns are read, rows are ``pitch = stride(0)`` apart.
+
+    Turbo's MXFP4 quantisers pad the scale columns: the HIP quant to ``ceil(K/128)*4``, the
+    FlyDSL dual quant likewise, so at ``K % 128 != 0`` a row holds more than ``K/32`` scales
+    (``K = 202048``: 6316 for 6314). The pad scales are zero and so is the fp4 data under them,
+    but only the first ``K/32`` columns belong to the contraction; the rest are skipped. Any
+    column count from ``K/32`` up to the GEMM's 256-padded extent ``ceil(K/256)*8`` is
+    accepted, which covers every padding the quantisers emit.
+    """
+    assert K % 64 == 0, f"K must be a multiple of 64, got {K}"
+    width = K // 32
+    max_cols = (K + 255) // 256 * 8
+    for name, s in (("a", a_scale), ("b", b_scale)):
+        assert s.dim() == 2 and s.element_size() == 1, (
+            f"{name}_scale must be 2D E8M0, got {s.dtype} {tuple(s.shape)}"
+        )
+        assert width <= s.shape[1] <= max_cols, (
+            f"scale K mismatch: {name}_scale has {s.shape[1]} columns, expected K/32 = {width} "
+            f"(up to {max_cols} with the quantiser's padding) for K={K}; "
+            f"a {tuple(a_scale.shape)}, b {tuple(b_scale.shape)}"
+        )
+        assert s.shape[0] <= 1 or s.stride(1) == 1, (
+            f"{name}_scale rows must be contiguous, got strides {s.stride()}"
+        )
+    pitch = [s.stride(0) if s.shape[0] > 1 else s.shape[1] for s in (a_scale, b_scale)]
+    return width, pitch[0], pitch[1]
+
+
+def _get_mxfp4_preshuffle_launch(
+    *, b_ilv, sc_row, src_unit, k128, block_n=256, block_m=256, src_pitch=0, tail_mask=False
+):
+    """The A+B scale preshuffle on its own, with no GEMM behind it. ``src_pitch`` as in
+    `_build_mxfp4_preshuffle_kernel_ab` (0: the source rows are ``sc_row`` bytes apart)."""
+    key = (b_ilv, sc_row, src_unit, k128, block_n, block_m, src_pitch, tail_mask)
     launch = _MXFP4_PRESHUF_LAUNCH_CACHE.get(key)
     if launch is not None:
         return launch
 
     pre_ab = _build_mxfp4_preshuffle_kernel_ab(
         b_ilv=b_ilv,
-        byte_src=sc_row != k128 * 4,
+        byte_src=sc_row != k128 * 4 or bool(src_pitch),
         src_unit=src_unit,
         k128=k128,
         b_nt=block_n // 64,
         a_nt=block_m // 64,
+        src_pitch=src_pitch,
+        tail_mask=tail_mask,
     )
     pku, pblk = _mxfp4_preshuf_geom(k128)
     pgrid = _MXFP4_PRESHUF_FO * pblk * pku
@@ -4324,10 +4401,18 @@ def preshuffle_mxfp4_scales(
     ``M``/``N``/``K`` are the GEMM's logical extents -- the packed layout is tiled, so it is
     only meaningful against the shape it was packed for. A packed scale tensor is flat and no
     longer carries the contraction, hence the explicit ``k`` at the call.
+
+    The scales may carry more than ``K/32`` columns, as the quantisers emit them when
+    ``K % 128 != 0`` (see `_mxfp4_canonical_scale_rows`): the first ``K/32`` are packed and the
+    rest are not read, so a quantiser's scales go in as they are, with the true ``K``.
     """
-    assert a_scale.shape[1] * 32 == K and b_scale.shape[1] * 32 == K, (
-        f"scale K mismatch: a {a_scale.shape}, b {b_scale.shape} for K={K}"
-    )
+    sc_row, a_pitch, b_pitch = _mxfp4_canonical_scale_rows(a_scale, b_scale, K)
+    if a_pitch != b_pitch:
+        # One launch reads both operands at one row stride: give both their bare K/32 rows.
+        a_scale = a_scale[:, :sc_row].contiguous()
+        b_scale = b_scale[:, :sc_row].contiguous()
+        a_pitch = sc_row
+    src_pitch = 0 if a_pitch == sc_row else a_pitch
     Kw = (K + 255) // 256 * 256
     k_real = None if K == Kw else K
     out_fp16 = out_dtype == torch.float16
@@ -4337,14 +4422,21 @@ def preshuffle_mxfp4_scales(
     block_m = _mxfp4_pick_block_m(M, N, Kw)
     ilv = mxfp4_packed_scale_ilv(Kw, out_fp16=out_fp16, accum=accum, k_real=k_real, block_n=block_n)
     k128 = Kw // 128
-    sc_row = (Kw if k_real is None else k_real) // 32
+    # A load must neither cross the row's K/32 end nor straddle two rows. A padded row whose
+    # pitch is a whole number of dwords (the quantisers' ceil(K/128)*4) takes dword loads and
+    # clears the pad bytes of its last dword (`_load_sc_dwords`'s tail_mask): same bytes, a
+    # quarter / half of the load instructions of the width-limited 1- / 2-byte path.
+    tail_mask = bool(src_pitch) and a_pitch % 4 == 0 and sc_row % 4 != 0
+    src_unit = 4 if tail_mask else _mxfp4_sc_unit(math.gcd(sc_row, a_pitch))
     launch = _get_mxfp4_preshuffle_launch(
         b_ilv=ilv,
         sc_row=sc_row,
-        src_unit=_mxfp4_sc_unit(sc_row),
+        src_unit=src_unit,
         k128=k128,
         block_n=block_n,
         block_m=block_m,
+        src_pitch=src_pitch,
+        tail_mask=tail_mask,
     )
     a_sp = torch.empty(ceildiv(M, block_m) * 256 * k128, dtype=torch.int32, device=a_scale.device)
     b_sp = torch.empty(ceildiv(N, block_n) * 256 * k128, dtype=torch.int32, device=b_scale.device)
@@ -4354,7 +4446,7 @@ def preshuffle_mxfp4_scales(
     # c_m/c_n, so those two are baked into the artifact and join the launch cache's own key.
     run_compiled(
         _MXFP4_PRESHUF_COMPILED,
-        (ilv, sc_row, k128, block_n, block_m, M, N),
+        (ilv, sc_row, k128, block_n, block_m, M, N, src_unit, src_pitch, tail_mask),
         launch,
         a_scale.view(torch.int8),
         a_sp,

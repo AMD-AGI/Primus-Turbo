@@ -25,6 +25,14 @@ from primus_turbo.pytorch.kernels.attention.attention_aiter_impl import (
     attention_aiter_varlen_backward_impl,
     attention_aiter_varlen_forward_impl,
 )
+from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx950_mla_impl import (
+    flash_attn_flydsl_gfx950_mla_backward_bshd_impl,
+    flash_attn_flydsl_gfx950_mla_backward_impl,
+    flash_attn_flydsl_gfx950_mla_forward_bshd_impl,
+    flash_attn_flydsl_gfx950_mla_forward_impl,
+    flydsl_gfx950_mla_unsupported_reason,
+    mla_bshd_native,
+)
 from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_impl import (
     flash_attn_flydsl_gfx1250_backward_impl,
     flash_attn_flydsl_gfx1250_forward_impl,
@@ -43,6 +51,8 @@ from primus_turbo.pytorch.kernels.attention.attention_flydsl_impl import (
     flash_attn_varlen_flydsl_forward_impl,
 )
 from primus_turbo.pytorch.kernels.attention.attention_gluon_impl import (
+    flash_attn_gluon_backward_impl,
+    flash_attn_gluon_backward_unsupported_reason,
     flash_attn_gluon_forward_impl,
 )
 from primus_turbo.pytorch.kernels.attention.attention_hipkittens_impl import (
@@ -93,13 +103,89 @@ def _any_requires_grad(*tensors) -> bool:
     return any(t is not None and t.requires_grad for t in tensors)
 
 
+# Whether another backend's forward kernel loads here: True once it has run, False once it has
+# failed to load (an older flydsl, or an aiter whose Triton kernels the installed Triton
+# rejects).  A kernel is tried once, in eager mode only.
+_GLUON_BORROWED_FORWARD = {}
+
+
+def _may_borrow_forward(name):
+    usable = _GLUON_BORROWED_FORWARD.get(name)
+    if usable is None:
+        # Not tried yet.  Trying means catching a failed import, which a traced call
+        # (torch.compile) cannot do: there the Gluon forward is used until an eager call
+        # has shown that the kernel loads.
+        return not torch.compiler.is_compiling()
+    return usable
+
+
+def _gluon_forward(q, k, v, softmax_scale, causal, qkv_format):
+    """(out, lse [B, Hq, Sq]) for the GLUON backend.
+
+    The Gluon backward takes q, k, v, out and a natural-log lse, whichever kernel produced
+    them.  For the QK 192 / V 128 head dims the Gluon forward kernel runs in a 256-wide block
+    and is the slower forward on BF16, so those calls take the forward kernel that is
+    fastest for them: FlyDSL's MLA kernel where it applies (causal BF16, contiguous bshd),
+    AITER's for other BF16 inputs, and the Gluon kernel for FP16 or when neither loads.
+    Every other head dim is the Gluon forward.
+    """
+    if is_mla_head_dims(q, k, v) and q.dtype == torch.bfloat16:
+        if (
+            causal
+            and _may_borrow_forward("flydsl")
+            and mla_bshd_native(q, k, v)
+            and flydsl_gfx950_mla_unsupported_reason(q, k, v, causal, (-1, -1), softmax_scale, False) is None
+        ):
+            try:
+                out, lse = flash_attn_flydsl_gfx950_mla_forward_bshd_impl(q, k, v, softmax_scale)
+            except (ImportError, AttributeError):
+                _GLUON_BORROWED_FORWARD["flydsl"] = False
+            else:
+                _GLUON_BORROWED_FORWARD["flydsl"] = True
+                batch, seqlen, heads = q.shape[0], q.shape[1], q.shape[2]
+                # The kernel's lse is [B * Sq, Hq]: view it as [B, Hq, Sq], which the Gluon
+                # backward reads at any strides.
+                return out, lse.view(batch, seqlen, heads).permute(0, 2, 1)
+        if _may_borrow_forward("aiter") and (
+            softmax_scale is None or (isinstance(softmax_scale, Real) and not isinstance(softmax_scale, bool))
+        ):
+            scale = q.shape[-1] ** -0.5 if softmax_scale is None else float(softmax_scale)
+            try:
+                out, lse, _, _ = attention_aiter_forward_impl(
+                    q=q,
+                    k=k,
+                    v=v,
+                    dropout_p=0.0,
+                    softmax_scale=scale,
+                    causal=causal,
+                    window_size_left=-1,
+                    window_size_right=-1,
+                    bias=None,
+                    alibi_slopes=None,
+                    return_lse=True,
+                    return_softmax=False,
+                    max_seqlen_q=q.size(1),
+                    max_seqlen_k=k.size(1),
+                    sink=None,
+                    qkv_format=qkv_format,
+                )
+            except (ImportError, AttributeError, ValueError):
+                _GLUON_BORROWED_FORWARD["aiter"] = False
+            else:
+                _GLUON_BORROWED_FORWARD["aiter"] = True
+                return out, lse
+    return flash_attn_gluon_forward_impl(
+        q, k, v, softmax_scale=softmax_scale, causal=causal, qkv_format=qkv_format
+    )
+
+
 class FlashAttnFunc(torch.autograd.Function):
     """Dense flash attention; ``backend`` picks the implementation and ctx carries it so the
     backward takes the same one. q/k/v arrive ``[b, s, h, d]``-shaped, so the sbhd-native
     kernels -- FlyDSL's gfx950 ones and HipKittens -- take their ``[s, b, h, d]`` permute (the
     original tensor, since only sbhd storage is eligible) and permute their results back.
-    FlyDSL's gfx1250 kernels (the DeepSeek-V3 MLA head dims, and head dim 128) take any byte
-    order."""
+    FlyDSL's gfx1250 kernels (the DeepSeek-V3 MLA head dims, and head dims 64 and 128) take any
+    byte order."""
 
     @staticmethod
     def forward(
@@ -147,16 +233,23 @@ class FlashAttnFunc(torch.autograd.Function):
             return (out, lse) if return_lse else out
 
         if backend == BackendType.GLUON:
-            if is_grad_enabled and _any_requires_grad(q, k, v):
-                raise RuntimeError("gluon flash-attn is forward-only; Q/K/V backward is not implemented")
-            out, lse = flash_attn_gluon_forward_impl(
-                q,
-                k,
-                v,
-                softmax_scale=softmax_scale,
-                causal=causal,
-                qkv_format=qkv_format,
-            )
+            needs_backward = is_grad_enabled and _any_requires_grad(q, k, v)
+            if needs_backward:
+                # The dispatcher asked this already, but apply() is reachable directly, and the
+                # backward kernel covers less than the forward: refuse before any launch rather
+                # than fail (or answer a different problem) when the gradient is asked for.
+                reason = flash_attn_gluon_backward_unsupported_reason(
+                    q, k, v, softmax_scale, causal, deterministic
+                )
+                if reason is not None:
+                    raise RuntimeError(f"gluon flash-attn backward is unsupported: {reason}")
+            out, lse = _gluon_forward(q, k, v, softmax_scale, causal, qkv_format)
+            if needs_backward:
+                ctx.save_for_backward(q, k, v, out, lse)
+                ctx.causal = causal
+                # The backward propagates the gradient of out only: say so, rather than hand
+                # back an lse that takes a gradient and silently drops it.
+                ctx.mark_non_differentiable(lse)
             return (out, lse) if return_lse else out
 
         if backend == BackendType.HIPKITTENS:
@@ -188,8 +281,8 @@ class FlashAttnFunc(torch.autograd.Function):
                 raise ValueError("gfx1250 flydsl attention does not implement dropout, bias, alibi or sink")
             if return_softmax:
                 raise ValueError("gfx1250 flydsl attention cannot return the softmax matrix")
-            if int(window_size[0]) >= 0 or int(window_size[1]) > 0:
-                raise ValueError(f"gfx1250 flydsl attention has no sliding window, got {window_size}")
+            if int(window_size[1]) > 0:
+                raise ValueError(f"gfx1250 flydsl attention has no window on the right, got {window_size}")
             if softmax_scale is not None and (
                 not isinstance(softmax_scale, Real) or isinstance(softmax_scale, bool)
             ):
@@ -200,6 +293,10 @@ class FlashAttnFunc(torch.autograd.Function):
             # both passes.
             ctx.flydsl_gfx1250_mla = is_mla_head_dims(q, k, v)
             if ctx.flydsl_gfx1250_mla:
+                if int(window_size[0]) >= 0:
+                    raise ValueError(
+                        f"gfx1250 flydsl attention: the MLA kernels have no sliding window, got {window_size}"
+                    )
                 reason = flydsl_gfx1250_mla_unsupported_reason(q, k, v, causal)
                 if reason is not None:
                     raise ValueError(f"gfx1250 flydsl attention: {reason}")
@@ -210,18 +307,21 @@ class FlashAttnFunc(torch.autograd.Function):
                 # Same rule as the gate: a right bound of 0 is a causal mask, so it needs causal=True.
                 if int(window_size[1]) == 0 and not causal:
                     raise ValueError(
-                        f"gfx1250 flydsl attention has no sliding window, got {window_size} (causal={causal})"
+                        f"gfx1250 flydsl attention has no non-causal window, got {window_size} (causal={causal})"
                     )
-                reason = flydsl_gfx1250_unsupported_reason(q, k, v, causal)
+                # A left bound is the causal sliding window (causal makes a right bound of -1 a 0).
+                window_left = int(window_size[0])
+                reason = flydsl_gfx1250_unsupported_reason(q, k, v, causal, window_left)
                 if reason is not None:
                     raise ValueError(f"gfx1250 flydsl attention: {reason}")
                 # [b, s, h, d] in any byte order; the adapter makes q/k/v contiguous BSHD and the
                 # backward consumes exactly those tensors and lse [B, Hq, Sq].
                 q_c, k_c, v_c = (t.contiguous() for t in (q, k, v))
                 out, lse = flash_attn_flydsl_gfx1250_forward_impl(
-                    q_c, k_c, v_c, softmax_scale=softmax_scale, causal=causal
+                    q_c, k_c, v_c, softmax_scale=softmax_scale, causal=causal, window_left=window_left
                 )
                 saved = (q_c, k_c, v_c, out, lse)
+                ctx.window_left = window_left
             if is_grad_enabled and _any_requires_grad(q, k, v):
                 ctx.save_for_backward(*saved)
                 ctx.softmax_scale = softmax_scale
@@ -234,18 +334,42 @@ class FlashAttnFunc(torch.autograd.Function):
             # only sbhd bytes make the [s,b,h,d] view a relabel rather than a reinterpretation.
             # The dispatcher checked that before naming this backend, but apply() can be called
             # straight, and then reading bshd bytes as sbhd would just return the wrong answer.
-            assert _sbhd_layout(q, qkv_format), f"flydsl gfx950 attention is sbhd only, got {qkv_format}"
-            q_s, k_s, v_s = (t.permute(1, 0, 2, 3) for t in (q, k, v))
-            out_s, lse = flash_attn_sbhd_flydsl_forward_impl(
-                q_s,
-                k_s,
-                v_s,
-                softmax_scale=softmax_scale,
-                causal=causal,
-                window_size=window_size,
-                return_lse=True,
-                sink=sink,
+            ctx.flydsl_gfx950_mla = is_mla_head_dims(q, k, v)
+            assert ctx.flydsl_gfx950_mla or _sbhd_layout(q, qkv_format), (
+                f"flydsl gfx950 attention is sbhd only, got {qkv_format}"
             )
+            q_s, k_s, v_s = (t.permute(1, 0, 2, 3) for t in (q, k, v))
+            ctx.mla_bshd = False
+            if ctx.flydsl_gfx950_mla:
+                reason = flydsl_gfx950_mla_unsupported_reason(
+                    q, k, v, causal, window_size, softmax_scale, deterministic
+                )
+                if reason is not None or sink is not None or dropout_p != 0.0 or bias is not None:
+                    raise ValueError(f"gfx950 flydsl MLA attention: {reason or 'no sink, dropout or bias'}")
+                ctx.mla_bshd = mla_bshd_native(q, k, v)
+                if ctx.mla_bshd:
+                    # Contiguous bshd is read in place by the bshd kernels: no copy either way.
+                    out_b, lse = flash_attn_flydsl_gfx950_mla_forward_bshd_impl(q, k, v, softmax_scale)
+                    B, Sq, Hq = q.shape[0], q.shape[1], q.shape[2]
+                    if is_grad_enabled and _any_requires_grad(q, k, v, sink):
+                        ctx.save_for_backward(q, k, v, out_b, lse)
+                        ctx.softmax_scale = softmax_scale
+                    return (out_b, lse.view(B, Sq, Hq).permute(0, 2, 1)) if return_lse else out_b
+                # sbhd storage makes this view contiguous as it stands; any other byte order is
+                # copied, once, and kept for the backward.
+                q_s, k_s, v_s = (t.contiguous() for t in (q_s, k_s, v_s))
+                out_s, lse = flash_attn_flydsl_gfx950_mla_forward_impl(q_s, k_s, v_s, softmax_scale)
+            else:
+                out_s, lse = flash_attn_sbhd_flydsl_forward_impl(
+                    q_s,
+                    k_s,
+                    v_s,
+                    softmax_scale=softmax_scale,
+                    causal=causal,
+                    window_size=window_size,
+                    return_lse=True,
+                    sink=sink,
+                )
             B, Sq, Hq = q.shape[0], q.shape[1], q.shape[2]
             if is_grad_enabled and _any_requires_grad(q, k, v, sink):
                 ctx.save_for_backward(q_s, k_s, v_s, out_s, lse)
@@ -332,9 +456,9 @@ class FlashAttnFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout, *args):
         if ctx.backend == BackendType.GLUON:
-            raise AssertionError(
-                "internal contract violation: gluon flash-attn is forward-only and must not reach backward"
-            )
+            q, k, v, out, lse = ctx.saved_tensors
+            dq, dk, dv = flash_attn_gluon_backward_impl(dout, q, k, v, out, lse, causal=ctx.causal)
+            return _flash_attn_grads(dq, dk, dv, None, None)
 
         if ctx.backend == BackendType.HIPKITTENS:
             q_s, k_s, v_s, out_s, lse = ctx.saved_tensors
@@ -385,7 +509,23 @@ class FlashAttnFunc(torch.autograd.Function):
                     softmax_scale=ctx.softmax_scale,
                     causal=ctx.causal,
                     deterministic=ctx.deterministic,
+                    window_left=ctx.window_left,
                 )
+            return _flash_attn_grads(dq, dk, dv, None, None)
+
+        if ctx.backend == BackendType.FLYDSL and ctx.flydsl_gfx950_mla and ctx.mla_bshd:
+            q_b, k_b, v_b, out_b, lse = ctx.saved_tensors
+            dq, dk, dv = flash_attn_flydsl_gfx950_mla_backward_bshd_impl(
+                dout, q_b, k_b, v_b, out_b, lse, softmax_scale=ctx.softmax_scale
+            )
+            return _flash_attn_grads(dq, dk, dv, None, None)
+
+        if ctx.backend == BackendType.FLYDSL and ctx.flydsl_gfx950_mla:
+            q_s, k_s, v_s, out_s, lse = ctx.saved_tensors
+            dq, dk, dv = flash_attn_flydsl_gfx950_mla_backward_impl(
+                dout.permute(1, 0, 2, 3), q_s, k_s, v_s, out_s, lse, softmax_scale=ctx.softmax_scale
+            )
+            dq, dk, dv = (g.permute(1, 0, 2, 3) for g in (dq, dk, dv))
             return _flash_attn_grads(dq, dk, dv, None, None)
 
         if ctx.backend == BackendType.FLYDSL:
@@ -611,7 +751,7 @@ def flash_attn_func(
 ):
     """q/k/v are ``[b, s, h, d]``-shaped; an sbhd caller passes a permuted view and permutes
     the result back. aiter reads the memory layout to allocate outputs and grads matching it.
-    FlyDSL takes sbhd only on gfx950 and any layout on gfx1250, where its head-dim-128 kernels
+    FlyDSL takes sbhd only on gfx950 and any layout on gfx1250, where its head-dim-64/128 kernels
     return contiguous [b, s, h, d] outputs and grads.
     """
     qkv_format = _infer_qkv_format(q, k, v)
@@ -621,6 +761,7 @@ def flash_attn_func(
     backend = resolve_flash_attn_backend(
         varlen=False,
         user_backend=GlobalBackendManager.get_attn_backend(_ATTN_PRECISION),
+        deterministic=deterministic,
         q=q,
         k=k,
         v=v,

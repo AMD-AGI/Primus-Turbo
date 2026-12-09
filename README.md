@@ -2,295 +2,132 @@
 
 [![Primus-Turbo-CI](https://github.com/AMD-AGI/Primus-Turbo/actions/workflows/ci.yaml/badge.svg)](https://github.com/AMD-AGI/Primus-Turbo/actions/workflows/ci.yaml)
 [![Primus-Turbo-Benchmark](https://github.com/AMD-AGI/Primus-Turbo/actions/workflows/benchmark.yaml/badge.svg)](https://github.com/AMD-AGI/Primus-Turbo/actions/workflows/benchmark.yaml)
+[![Latest Release](https://img.shields.io/github/v/release/AMD-AGI/Primus-Turbo?label=latest%20release)](https://github.com/AMD-AGI/Primus-Turbo/releases/latest)
 
-[What's Primus-Turbo?](#-whats-primus-turbo) | [What's New](#-whats-new) | [Quick Start](#-quick-start) | [Example](#-example) | [Performance](#-performance) | [Roadmap](#-roadmap) | [Primus Ecosystem](#-primus-ecosystem) | [Acknowledgements](#-acknowledgements) | [License](#-license)
+[What's Primus-Turbo?](#-whats-primus-turbo) | [What's Inside](#-whats-inside) | [What's New](#-whats-new) | [Quick Start](#-quick-start) | [Documentation](#-documentation) | [Primus Ecosystem](#-primus-ecosystem) | [Acknowledgements](#-acknowledgements) | [License](#-license)
 
 ## 🔍 What's Primus-Turbo?
-**Primus-Turbo** is a high-performance acceleration library dedicated to large-scale model training on AMD GPUs. Built and optimized for the AMD ROCm platform, it covers the full training stack — including core compute operators (GEMM, Attention, GroupedGEMM), communication primitives (DeepEP), fused MoE layers (MegaMoE), low-precision computation (FP8), and compute–communication overlap kernels.
 
-With **High Performance**, **Full-Featured**, and **Developer-Friendly** as its guiding principles, Primus-Turbo is designed to fully unleash the potential of AMD GPUs for large-scale training workloads, offering a robust and complete acceleration foundation for next-generation AI systems.
+**Primus-Turbo** is a high-performance acceleration library dedicated to large-scale model training on AMD GPUs. Built and optimized for the AMD ROCm platform, it covers the full training stack — including core compute operators (GEMM, Attention, GroupedGEMM), communication primitives ([DeepEP](./docs/features/deep_ep.md)), fused MoE layers ([MegaMoE](./docs/features/mega_moe.md)), low-precision computation (FP8, [MXFP4](./docs/features/mxfp4.md)), and compute–communication overlap kernels.
 
 <p align="center">
-  <img src="docs/images/Primus-Turbo-Architecture.png" width="500"/>
+  <img src="docs/images/Primus-Turbo-Architecture.svg" width="820" alt="Primus-Turbo architecture: PyTorch and JAX frontends, training operators, backend dispatch, kernel backends, ROCm and supported GPUs"/>
 </p>
-Note: JAX support is under active development. Optim support is planned but not yet available.
 
-👉 **[Scope and Supported Operators](./docs/supported_ops.md)** — the full list of operators, modules, precisions, and kernel backends.
+Each operator registers several kernel backends, either Primus-Turbo's own kernels (HIP C++, FlyDSL, Triton, Gluon) or the hipBLASLt, CK, AITER and HipKittens libraries, and picks one per call: the backend set in code or with `PRIMUS_TURBO_*_BACKEND`, the fastest one under [AutoTune](./docs/examples.md#5-backend-and-autotune), or the default, falling back when a backend can't handle the input. `PRIMUS_TURBO_DISPATCH_REPORT` records which backend ran for each shape and why ([dispatch diagnostics](./docs/env.md#dispatch-diagnostics)).
 
-| Category | Operators |
+## 🧩 What's Inside
+
+| Area | What you get |
 |---|---|
-| GEMM | `gemm` (BF16/FP16), `gemm_fp8` (tensorwise / rowwise / blockwise / MXFP8), `gemm_fp4` (MXFP4), `mlp_fp4` |
-| Grouped GEMM | `grouped_gemm`, `grouped_gemm_fp8`, `grouped_gemm_fp4`, `grouped_mlp_fp8`, `grouped_mlp_fp4` |
-| Attention | `flash_attn_func`, `flash_attn_varlen_func`, `flash_attn_fp8_func`, `flash_attn_*_usp_func` (context parallel), `sparse_mla_func` |
-| MoE | `fused_group_topk_routing_with_aux_score`, `moe_permute` / `moe_unpermute`, `moe_dispatch` / `moe_combine`, MegaMoE (BF16 / MXFP8) |
-| Norm / Act / RoPE / Loss | `rmsnorm`, `rmsnorm_residual`, `rmsnorm_residual_fp4`, `swiglu_with_probs`, `geglu_with_probs`, `fused_qkv_rope`, `fused_qkv_rmsnorm_rope`, `cross_entropy` |
-| Quantization | `quantize_fp8` / `quantize_fp4` (+ `_with_trans`, grouped, dequantize), `weight_deosc_*` |
-| Communication | `fused_all_gather_matmul`, `fused_matmul_reduce_scatter`, `FP8AllToAll`, DeepEP `Buffer` |
+| GEMM | Dense GEMM in BF16 / FP16, FP8 (tensorwise, rowwise, blockwise, MXFP8) and MXFP4; `Linear` and `Float8Linear` layers; a fused MXFP4 MLP |
+| Grouped GEMM | Per-expert GEMM for MoE with a variable-K weight-gradient kernel, and expert MLPs with SwiGLU / GeGLU fused in; BF16, FP8, MXFP8 and MXFP4 |
+| Attention | Flash attention (fixed and variable length, FP8, MLA head dims), sparse MLA, [flex attention](./docs/flex_attention.md) with custom score and mask functions, and ring + all-to-all context parallelism |
+| MoE & expert parallel | Top-k routing, permute / unpermute, expert-parallel dispatch / combine on [DeepEP](./docs/features/deep_ep.md) or ZeroEP (SDMA engines), and the fused [MegaMoE](./docs/features/mega_moe.md) layer |
+| Comm–compute overlap | Async-TP GEMMs, [fused collective GEMM](./docs/features/fused_collective_gemm.md) (GEMM with all-to-all, all-gather or reduce-scatter in one launch), FP8 all-to-all, and context-parallel attention with the all-gather-KV or Ulysses collectives inside the kernel |
+| Norm · Act · RoPE · Loss | RMSNorm (with residual), SwiGLU / GeGLU scaled by routing probabilities, fused QKV RMSNorm + RoPE, DiT block ops, and [cross entropy](./docs/cross_entropy.md) |
+| Low precision | FP8, MXFP8 and [MXFP4](./docs/features/mxfp4.md) quantization with the transposed copies backward needs, per-expert variants that can fuse the [MoE gather](./docs/moe_gather_quantization.md), and MXFP4 weight de-oscillation |
 
-> **Part of the Primus Ecosystem**: Primus-Turbo is the high-performance operator layer of the [Primus ecosystem](#-primus-ecosystem), working together with [Primus-LM](https://github.com/AMD-AGI/Primus) (training framework) and [Primus-SaFE](https://github.com/AMD-AGI/Primus-SaFE) (stability & platform).
+**JAX** (`primus_turbo.jax.lax`) covers grouped GEMM (BF16 / FP8), RMSNorm, FP8 quantization, and DeepEP dispatch / combine with permute, for MaxText MoE training. Optimizers are not covered yet.
+
+Every operator's precisions, per-GPU support and kernel backends are in **[Scope and Supported Operators](./docs/supported_ops.md)**.
 
 ## 🚀 What's New
 
-- **[2026/10/28]** 🔥 **MegaMoE on MI455X (gfx1250)** — BF16 fused MegaMoE forward and backward on gfx1250, including the staged op with per-expert biases for GPT-OSS shapes; validated on 4× MI455X (EP4) ([#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582), [overview](./docs/mega_moe.md)).
-- **[2026/10/21]** 🔥 **Release [v0.6.1](https://github.com/AMD-AGI/Primus-Turbo/releases/tag/v0.6.1)** (patch over [v0.6.0](https://github.com/AMD-AGI/Primus-Turbo/releases/tag/v0.6.0)) — MegaMoE ownership and MXFP8 combine fixes, MXFP4 gather fusion into quantization, tensorwise FP8 from the TURBO permute, head_dim-128 fused QK RMSNorm + RoPE, DeepEP cheap-fence default, and FlyDSL attention / GEMM correctness on gfx950 ([changes since v0.5.0](https://github.com/AMD-AGI/Primus-Turbo/compare/v0.5.0...v0.6.1)).
-- **[2026/10/19–10/21]** 🔥 **MegaMoE: dispatch-sized buffers & GPT-OSS** — size BF16 / MXFP8 MegaMoE memory to the rows dispatched to each rank (#566, #568); support GPT-OSS shapes (H/I=2880) and per-expert biases (#571) ([overview](./docs/mega_moe.md)).
-- **[2026/10/19]** 🔥 **FlyDSL 0.3.4.1 / AITER v0.1.24.post1** — port kernels to FlyDSL 0.3 and bump the pinned AITER release (#544).
-- **[2026/09/16]** 🔥 **Release v0.5.0** — MegaMoE / GroupedMLP MXFP8 maturity, FlyDSL grouped GEMM BF16, and operator auto-tune on MI355X ([changes since v0.4.0](https://github.com/AMD-AGI/Primus-Turbo/compare/v0.4.0...v0.5.0)).
-- **[2026/08/25–09/14]** 🔥 **Fused GroupedMLP (FP8 / MXFP8)** — expert MLP with SwiGLU folded into grouped GEMM; pad-aware paths for GPT-OSS-20B-style MoE (#476, #488, #503).
-- **[2026/08/18]** 🔥 **MegaMoE (MXFP8)** — fused forward and backward in the MXFP8 MegaMoE path: dispatch+FC1 and FC2+combine with intra-node EP (#456).
-- **[2026/07/15]** 🔥 **MegaMoE (BF16)** — FlyDSL fused MoE layer with comm–compute overlap inside the grouped GEMMs ([overview](./docs/mega_moe.md)) (#412).
-- **[2026/07]** 🔥 **MXFP4 GEMM & grouped GEMM** — FlyDSL and hipBLASLt stacks for dense and expert GEMMs in low-precision training (#424, #483).
-- **[2026/07/30]** 🔥 **Release v0.4.0** — grouped GEMM autotune, MXFP4 correctness, and MegaMoE stability fixes on gfx950.
-- **[2026/06/10]** 🔥 **DeepEP** — JAX intranode/internode token dispatch (#344); PyTorch `DeepEPTokenDispatcher` (introduced in #114). The separate rocSHMEM backend integration is tracked in #409 ([guide](./primus_turbo/pytorch/deep_ep/README.md)).
-- **[2025/12/16]** 🔥 [MoE training best practices on AMD GPUs](https://rocm.blogs.amd.com/software-tools-optimization/primus-moe-package/README.html) — DeepEP, grouped GEMM, and Primus recipes end to end.
+**Latest release · [v0.8.0](https://github.com/AMD-AGI/Primus-Turbo/releases/tag/v0.8.0) · December 8, 2026.** Adds [fused collective GEMM](./docs/features/fused_collective_gemm.md) and collective-fused attention on MI355X, MXFP8 training, Muse Spark attention and ZeroEP on MI455X, [flex attention](./docs/flex_attention.md), fused DiT block ops for FLUX and Wan, and grouped GEMM and DeepEP for JAX MaxText MoE training.
+
+**In v0.8.0**
+
+- **Dec 8 · Fused DiT block ops for Wan on MI355X.** QK RMSNorm across heads + RoPE, the FFN down-projection with its gated residual, and single-pass backwards for the `[B, S, H]` LayerNorm family. [PR #745](https://github.com/AMD-AGI/Primus-Turbo/pull/745)
+- **Dec 7 · DeepEP for JAX MaxText training.** Intra- and internode dispatch / combine with FP8 dispatch, MoE permute and remat-friendly handles. [PR #754](https://github.com/AMD-AGI/Primus-Turbo/pull/754)
+- **Dec 7 · ZeroEP on MI455X.** The SDMA engines move token rows between ranks, and dispatch writes straight into expert-contiguous buffers for the grouped GEMM. [PR #769](https://github.com/AMD-AGI/Primus-Turbo/pull/769)
+- **Dec 2 · [Flex attention](./docs/flex_attention.md) on MI300X and MI355X.** Custom score and mask functions fused into the kernels, forward and backward, without `torch.compile`. [PR #564](https://github.com/AMD-AGI/Primus-Turbo/pull/564)
+- **Dec 1 · Muse Spark attention on MI455X.** Head dim 64 and the causal sliding window on the FlyDSL attention kernels. [PR #738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)
+- **Dec 1 · MXFP8 training on MI455X.** FlyDSL kernels for dense GEMM, grouped GEMM, grouped MLP and staged [MegaMoE](./docs/features/mega_moe.md). [PR #738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)
+- **Nov 28 · Ulysses all-to-all fused into attention on MI355X.** `ulysses_mega_attn` runs the all-to-alls and causal attention as one kernel, forward and backward. [PR #708](https://github.com/AMD-AGI/Primus-Turbo/pull/708)
+- **Nov 28 · MLA attention on MI355X.** `flash_attn_func` runs the DeepSeek-V3 / Kimi-K2 MLA head dims (q / k 192, v 128) on FlyDSL kernels. [PR #707](https://github.com/AMD-AGI/Primus-Turbo/pull/707)
+
+[Release changelog](./CHANGELOG.md#v080--20261208) · [Full update history](./docs/history.md)
 
 ## 📦 Quick Start
 
 ### Requirements
 
-#### Software
-- ROCm >= 7.0
-- Python >= 3.10
-- PyTorch >= 2.6.0 (with ROCm support)
-- [AITER](https://github.com/ROCm/aiter) (required for some operators, e.g. FlashAttention / FP8): `pip3 install "amd-aiter @ git+https://github.com/ROCm/aiter.git@v0.1.24.post1"`
-- [FlyDSL](https://github.com/ROCm/FlyDSL) (required; provides the FlyDSL kernel backend for GEMM / GroupedGEMM / Attention / MoE)
-- rocSHMEM (optional, required for **experimental DeepEP**). Please refer to our [DeepEP Installation Guide](primus_turbo/pytorch/deep_ep/README.md) for instructions.
+| | |
+|---|---|
+| GPU | MI300X / MI325X (gfx942), MI350X / MI355X (gfx950), MI455X (gfx1250). See [AMD GPU architectures](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html#supported-gpus) to find yours. |
+| Software | ROCm >= 7.0, Python >= 3.10, PyTorch >= 2.6.0 with ROCm support |
+| Required packages | [FlyDSL](https://github.com/ROCm/FlyDSL), the kernel backend for GEMM / GroupedGEMM / Attention / MoE; [AITER](https://github.com/ROCm/aiter) for some operators (FlashAttention, FP8) |
+| Optional | rocSHMEM, only for internode [DeepEP](./docs/features/deep_ep.md) ([install guide](./docs/install_dependencies.md)) |
 
-#### Hardware
-| Architecture | Supported GPUs      |
-| -------------| --------------------|
-| GFX942       | ✅MI300X, ✅MI325X |
-| GFX950       | ✅MI350X, ✅MI355X |
-| GFX1250      | ✅MI455X |
+### Install
 
-> See [AMD GPU Architecture](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html#supported-gpus) to find the architecture for your GPU.
+**Docker (recommended).** Start from the pre-built images on [Docker Hub](https://hub.docker.com/r/rocm/primus/tags), or from the official [`rocm/pytorch`](https://hub.docker.com/r/rocm/pytorch) image:
 
-### 1. Installation
-
-#### Docker (Recommended)
-Use the pre-built AMD ROCm image from [Docker Hub](https://hub.docker.com/r/rocm/primus/tags):
 ```bash
-# PyTorch Ecosystem
-docker pull rocm/primus:v26.8
-
-# JAX Ecosystem
-docker pull rocm/jax-training:maxtext-v26.8
+docker pull rocm/primus:v26.8                 # PyTorch ecosystem
+docker pull rocm/jax-training:maxtext-v26.8   # JAX ecosystem
 ```
 
-You can also use the official ROCm PyTorch image from [Docker Hub](https://hub.docker.com/r/rocm/pytorch).
-
-#### Install from Prebuilt Index
-
-> **Prerequisite:** install inside an environment that already has **ROCm PyTorch** — e.g. the `rocm/primus` image above, or the official [`rocm/pytorch`](https://hub.docker.com/r/rocm/pytorch) image. Primus-Turbo builds against your existing torch and does **not** install torch for you; in a bare environment `pip` would otherwise pull a non-ROCm torch.
+**pip, from the prebuilt index.** Run this in an environment that already has ROCm PyTorch:
 
 ```bash
-# PyTorch backend (latest)
+pip3 install "amd-aiter @ git+https://github.com/ROCm/aiter.git@v0.1.24.post1"
 pip3 install --no-build-isolation "primus-turbo[pytorch]" \
     --extra-index-url https://amd-agi.github.io/Primus-Turbo/simple/
-
-# Pin a specific version
-pip3 install --no-build-isolation "primus-turbo[pytorch]==0.6.1" \
-    --extra-index-url https://amd-agi.github.io/Primus-Turbo/simple/
+# Pin a version with "primus-turbo[pytorch]==0.8.0"
 ```
 
-> The index currently serves **source distributions (sdist)**, so install compiles HIP kernels locally (needs the ROCm toolchain; supports gfx942 / gfx950). Prebuilt wheels are planned. Keep `--no-build-isolation` so the build uses your preinstalled torch.
+> [!IMPORTANT]
+> Keep `--no-build-isolation`. Primus-Turbo builds against the torch you already have and never installs torch itself; without the flag, `pip` would pull a non-ROCm torch.
+>
+> The index currently serves source distributions only, so the install compiles HIP kernels locally (needs the ROCm toolchain; gfx942 / gfx950). Prebuilt wheels are planned.
 
-#### Install from Source
+Installing from source, the JAX backend, editable installs, tests and packaging are covered in the **[installation and development guide](./docs/install.md)**.
 
-```bash
-git clone https://github.com/AMD-AGI/Primus-Turbo.git
-cd Primus-Turbo
+### Use
 
-# Install build/runtime dependencies first
-pip3 install -r requirements.txt
-
-# Default backend: PyTorch
-pip3 install --no-build-isolation ".[pytorch]"
-
-# JAX backend
-PRIMUS_TURBO_FRAMEWORK="JAX" pip3 install --no-build-isolation ".[jax]"
-```
-
-#### Install from GitHub URL (without cloning)
-
-```bash
-# Install from default branch
-pip3 install --no-build-isolation "git+https://github.com/AMD-AGI/Primus-Turbo.git"
-
-# Install from a specific branch
-pip3 install --no-build-isolation "git+https://github.com/AMD-AGI/Primus-Turbo.git@main"
-```
-
-> Note:
-> - `".[pytorch]"` / `".[jax]"` means install from current local repo with extras.
-> - Extras select Python dependencies. Source compilation target is controlled by `PRIMUS_TURBO_FRAMEWORK`.
-
-### 2. Development
-
-For contributors, use editable mode (`-e`) so that code changes take effect immediately without reinstalling.
-
-```bash
-git clone https://github.com/AMD-AGI/Primus-Turbo.git
-cd Primus-Turbo
-
-pip3 install -r requirements.txt
-pip3 install --no-build-isolation -e ".[pytorch]" -v
-
-# (Optional) Set GPU_ARCHS environment variable to specify target AMD GPU architectures.
-GPU_ARCHS="gfx942;gfx950" pip3 install --no-build-isolation -e ".[pytorch]" -v
-
-# (Optional) Set PRIMUS_TURBO_FRAMEWORK to compile for a specific framework.
-# Supported values: PYTORCH (default), JAX.
-# For example, to compile for JAX:
-PRIMUS_TURBO_FRAMEWORK="JAX" pip3 install --no-build-isolation -e ".[jax]" -v
-
-# (Optional) ccache/sccache are auto-detected on PATH to speed up incremental rebuilds.
-# Just install ccache or sccache and the build will use it automatically.
-```
-
-### 3. Testing
-
-**Option 1: Single-process mode (slow but simple)**
-```bash
-pytest tests/pytorch/    # run all PyTorch tests
-pytest tests/jax/        # run all JAX tests
-```
-
-**Option 2: Multi-process mode (faster)**
-```bash
-# PyTorch tests
-## single-GPU tests (parallel)
-pytest tests/pytorch/ -n 8
-## deterministic tests (parallel)
-pytest tests/pytorch/ -n 8 --deterministic-only
-## multi-GPU tests
-pytest tests/pytorch/ --dist-only
-
-# JAX tests
-## single-GPU tests (parallel)
-pytest tests/jax/ -n 8
-## multi-GPU tests
-pytest tests/jax/ --dist-only
-```
-
-### 4. Packaging
-
-`pip` installation behavior:
-1. Use a compatible wheel (`.whl`) if available.
-2. Fall back to source distribution (`sdist`, `.tar.gz`) when no wheel matches.
-
-Artifact roles:
-- **wheel**: prebuilt binary package, fast install, no local C++/HIP build.
-- **sdist**: source package, slower install, requires local toolchain, fallback path.
-
-#### Build artifacts
-```bash
-# Build wheel (binary distribution)
-python3 -m build --wheel --no-isolation
-
-# Build sdist (source distribution)
-python3 -m build --sdist --no-isolation
-```
-
-#### Verify wheel install
-```bash
-pip3 install --no-build-isolation ./dist/primus_turbo-XXX.whl
-```
-
-#### Verify source fallback install
-```bash
-pip3 install --no-build-isolation ./dist/primus_turbo-XXX.tar.gz
-```
-
-> Tip:
-> Run import checks outside the source tree (for example under `/tmp`) to avoid importing local source files by accident.
-
-### 5. Minimal Example
 ```python
 import torch
 import primus_turbo.pytorch as turbo
 
-dtype = torch.bfloat16
-device = "cuda:0"
-
-a = torch.randn((128, 256), dtype=dtype, device=device)
-b = torch.randn((256, 512), dtype=dtype, device=device)
-c = turbo.ops.gemm(a, b)
-
-print(c)
-print(c.shape)
+a = torch.randn((128, 256), dtype=torch.bfloat16, device="cuda:0")
+b = torch.randn((256, 512), dtype=torch.bfloat16, device="cuda:0")
+c = turbo.ops.gemm(a, b)  # shape [128, 512]
 ```
 
-## 💡 Example
-See [Examples](./docs/examples.md) for usage examples.
+More operators, modules and low-precision usage are in the [examples](./docs/examples.md).
 
+## 📚 Documentation
 
-## 📊 Performance
-See [Benchmarks](./benchmark/README.md) for detailed performance results and comparisons.
-
-## 📍 Roadmap
-[Roadmap: Primus-Turbo Roadmap H1 2026](https://github.com/AMD-AGI/Primus-Turbo/issues/211)
-
----
+| Topic | Link |
+|---|---|
+| Installation, development, tests, packaging | [Installation and development guide](./docs/install.md) |
+| Operators, modules, precisions and backends | [Scope and Supported Operators](./docs/supported_ops.md) |
+| Usage examples | [Examples](./docs/examples.md) |
+| Feature guides | [DeepEP](./docs/features/deep_ep.md), [MegaMoE](./docs/features/mega_moe.md), [MXFP4](./docs/features/mxfp4.md), [Fused collective GEMM](./docs/features/fused_collective_gemm.md), [Flex attention](./docs/flex_attention.md) |
+| Build and runtime configuration | [Environment variables](./docs/env.md), [Install rocSHMEM](./docs/install_dependencies.md) |
+| Performance | [Benchmarks](./benchmark/README.md) |
+| Releases | [History](./docs/history.md), [CHANGELOG](./CHANGELOG.md) |
+| Plans | [Roadmap H1 2027](https://github.com/AMD-AGI/Primus-Turbo/issues/682) (past: [H1 2026](https://github.com/AMD-AGI/Primus-Turbo/issues/211), [H2 2025](https://github.com/AMD-AGI/Primus-Turbo/issues/101)) |
+| Contributing | [CONTRIBUTING](./CONTRIBUTING.md) |
 
 ## 🌐 Primus Ecosystem
 
-Primus-Turbo is part of a comprehensive stack for large-model training on AMD GPUs:
+Primus-Turbo is the operator layer of the Primus stack for large-model training on AMD GPUs. The components evolve on their own and are integrated through pinned versions in the Primus training images.
 
-### 🏗️ Architecture Overview
-
-```
-┌─────────────────────────────────────────────────────┐
-│                   Primus-SaFE                       │
-│         (Stability & Platform Layer)                │
-│   Cluster Management | Fault Tolerance | Scheduling │
-└────────────────────────┬────────────────────────────┘
-                         │
-┌────────────────────────▼────────────────────────────┐
-│                   Primus-LM                         │
-│              (Training Framework)                   │
-│    Megatron | TorchTitan | Unified CLI | Workflows  │
-└────────────────────────┬────────────────────────────┘
-                         │
-┌────────────────────────▼────────────────────────────┐
-│                  Primus-Turbo                       │
-│           (High-Performance Operators)              │
-│  Attention | GEMM | GroupedGEMM | MoE | DeepEP      │
-│  MegaMoE | FP8/MXFP8/MXFP4 | AITER | CK | FlyDSL    │
-└─────────────────────────────────────────────────────┘
-```
-
-### 📦 Component Details
-
-| Component | Role | Key Features | Repository |
-|-----------|------|--------------|------------|
-| **Primus (Primus-LM)** | Training framework | Multi-backend training (Megatron, TorchTitan, MaxText), unified CLI, projection and tuning agent, MegaMoE integration in Megatron recipes | [Primus](https://github.com/AMD-AGI/Primus) |
-| **Primus-Turbo** | Performance layer | FlashAttention-class kernels, GEMM / GroupedGEMM (BF16, FP8, MXFP8, MXFP4), **MegaMoE** (BF16 + MXFP8, GPT-OSS shapes/biases), DeepEP, fused GroupedMLP; backends CK, hipBLASLt, AITER, Triton, FlyDSL | [This repo](https://github.com/AMD-AGI/Primus-Turbo) |
-| **Primus-SaFE** | Platform layer | Cluster sanity checks, topology-aware scheduling, fault tolerance | [Primus-SaFE](https://github.com/AMD-AGI/Primus-SaFE) |
-
-### 🔗 How They Work Together
-
-1. **Primus-LM** provides the training framework and workflow orchestration.
-2. **Primus-Turbo** supplies the optimized compute kernels (for example MegaMoE, grouped GEMM, attention, and low-precision GEMMs) that Primus recipes call into.
-3. **Primus-SaFE** ensures stability and efficient resource utilization at scale.
-
-This separation of concerns allows each component to evolve independently while staying integrated through pinned versions in Primus training images.
+| Component | Role | Key features |
+|---|---|---|
+| [**Primus (Primus-LM)**](https://github.com/AMD-AGI/Primus) | Training framework and workflow orchestration | Multi-backend training (Megatron, TorchTitan, MaxText), unified CLI, projection and tuning agent, MegaMoE in Megatron recipes |
+| [**Primus-Turbo**](https://github.com/AMD-AGI/Primus-Turbo) | Performance layer that Primus recipes call into | FlashAttention-class kernels, GEMM / GroupedGEMM (BF16, FP8, MXFP8, MXFP4), MegaMoE (BF16 + MXFP8, GPT-OSS shapes and biases), DeepEP and ZeroEP, fused GroupedMLP |
+| [**Primus-SaFE**](https://github.com/AMD-AGI/Primus-SaFE) | Stability and resource utilization at scale | Cluster sanity checks, topology-aware scheduling, fault tolerance |
 
 ## 🙏 Acknowledgements
 
-Primus-Turbo builds on excellent open-source work from the wider community. We especially thank:
-
-- [**FlyDSL**](https://github.com/ROCm/FlyDSL) — a Flexible Layout Python DSL and MLIR compiler stack for authoring high-performance AMD GPU kernels. Many of our kernels (GEMM, GroupedGEMM, Attention, MoE) are built with FlyDSL; those files carry FlyDSL attribution and remain under Apache-2.0 — see `LICENSE` and `LICENSE-APACHE`. We thank the FlyDSL team for their close collaboration and support.
-- [**AITER**](https://github.com/ROCm/aiter) — AI Tensor Engine for ROCm, providing high-performance operator backends (e.g. FlashAttention, FP8) that Primus-Turbo integrates.
-- [**tritonBLAS**](https://github.com/ROCm/tritonBLAS) — high-quality Triton GEMM kernels for AMD GPUs. Our persistent BF16/FP16 and FP8 GEMM kernels are adapted from it.
-- [**Triton**](https://github.com/ROCm/triton) — our Triton attention kernel is adapted from the AMD performance kernels in `python/perf-kernels/flash-attention.py`, which implement the FlashAttention v2 algorithm by Tri Dao.
-- [**Triton-distributed**](https://github.com/ByteDance-Seed/Triton-distributed) — a distributed compiler for computation-communication overlapping. Our MegaMoE comm-compute fused kernels reference its overlapping-kernel design.
-- [**DeepGEMM**](https://github.com/deepseek-ai/DeepGEMM) — a clean and efficient FP8/BF16 GEMM library. Our MegaMoE barrier and symmetric-heap layout designs reference it.
-- [**NVIDIA TransformerEngine**](https://github.com/NVIDIA/TransformerEngine) — our Triton MoE permute/unpermute kernels are adapted from TransformerEngine. That file remains under Apache-2.0 and carries NVIDIA attribution — see `LICENSE` and `LICENSE-APACHE`.
-- [**NVIDIA Megatron-LM**](https://github.com/NVIDIA/Megatron-LM) — parts of our MoE token permutation and dispatch layer are adapted from Megatron-LM. Those files carry NVIDIA attribution and remain under the 3-clause BSD license — see `LICENSE`.
+Primus-Turbo builds on [FlyDSL](https://github.com/ROCm/FlyDSL), [AITER](https://github.com/ROCm/aiter), [tritonBLAS](https://github.com/ROCm/tritonBLAS), [Triton](https://github.com/ROCm/triton), [Triton-distributed](https://github.com/ByteDance-Seed/Triton-distributed), [DeepGEMM](https://github.com/deepseek-ai/DeepGEMM), [NVIDIA TransformerEngine](https://github.com/NVIDIA/TransformerEngine) and [NVIDIA Megatron-LM](https://github.com/NVIDIA/Megatron-LM). What each one contributes, and the attribution of the files adapted from them, is in [docs/acknowledgements.md](./docs/acknowledgements.md).
 
 ## 📜 License
 
-Primus-Turbo is licensed under the MIT License.
+Primus-Turbo is licensed under the MIT License. Files adapted from the projects above keep their original licenses; see [`LICENSE`](./LICENSE) and [`LICENSE-APACHE`](./LICENSE-APACHE).
 
 © 2025 Advanced Micro Devices, Inc. All rights reserved.

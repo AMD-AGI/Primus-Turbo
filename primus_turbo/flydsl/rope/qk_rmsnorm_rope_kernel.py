@@ -80,16 +80,28 @@ round-robining across all 8; measured neutral once the contiguous row map
 already collapses a cycle's cos/sin reuse to one 128 B line, but it costs
 nothing extra, so it rides along unconditionally.
 
-Host-side launches go through ``flyc.compile``'d objects (``run_compiled``),
-one per configuration in ``_COMPILED``, keyed on device/shape/dtype — never on
-tensor ``id()``, see Rule 11 — so a launch skips the trace a direct
-``@flyc.jit`` call pays.
+Host-side launches go through a small per-configuration call-state cache
+(``_CALL_STATE_CACHE``, keyed on device/shape/dtype — never on tensor ``id()``, see
+Rule 11) that re-dispatches a previously bound FlyDSL launcher directly instead
+of re-binding the signature on every call.  That shortcut depends on private
+``JitFunction`` members that flydsl 0.5.0 removed, so on releases without them
+every configuration records "no reusable state" once and falls back to an
+ordinary ``compiled(**kwargs)`` dispatch: identical results, without the
+host-side saving.
 
 Campaign round Q6 (host/Python issue cost): the ruler brackets the whole
 Python call, so every per-call Python-side op not strictly needed on the hot
-(already-cached) path is scored.  ``_cached_cos_sin`` used to call
-``torch.cuda.current_stream`` itself, redundant with the wrapper's own call for
-the kernel launch -- the wrapper now reads the stream once and threads it in.
+(already-cached) path is scored.  Two fixes, both preserving every external
+contract: (1) ``_cached_cos_sin`` used to call ``torch.cuda.current_stream``
+itself, redundant with the wrapper's own call for the kernel launch -- the
+wrapper now reads the stream once and threads it in.  (2) ``_launch``'s hot
+path (``state(args)``, the common case once a shape/dtype has been seen
+once) never reads its ``kwargs`` dict at all -- only the cold path
+(``compiled(**kwargs)`` / signature re-binding) does -- so the wrapper now
+passes a zero-arg callable instead of a pre-built dict, and ``_launch`` only
+calls it on the cold path; building a ~15-key dict every call just to throw
+it away on every steady-state call (the overwhelming majority, in both the
+benchmark loop and real training once a shape stabilizes) was pure waste.
 Both the forward and backward wrapper also had the same configuration value
 (``eps``/the stream) recomputed 2-3x per call; each is now computed once and
 reused.  None of this changes which tensors are read, written, or cached --
@@ -138,7 +150,6 @@ from flydsl.expr import math as fmath
 from flydsl.expr.typing import Vector as Vec
 
 from primus_turbo.flydsl.utils import buffer_ops
-from primus_turbo.flydsl.utils.launch_cache import run_compiled
 
 # CODE-REVIEW fix: `arith` (flydsl.expr.arith, imported above) already
 # re-exports `_to_raw` as its own public (if deprecated) surface; reach
@@ -995,7 +1006,66 @@ def _compiled_fold(
     )
 
 
-_COMPILED = {}
+_CALL_STATE_CACHE = {}
+
+
+def _flydsl_call_state(compiled, kwargs):
+    """FlyDSL's cached ``CallState`` for ``kwargs``, or None if unreachable.
+
+    This reaches into two private ``JitFunction`` members, so it is written to
+    decline rather than raise on a FlyDSL that does not have them.  flydsl
+    0.5.0 keys its JIT cache on the traced IR and removed both
+    ``_build_full_cache_key`` and ``_call_state_cache`` (0.3.4.x has them); an
+    unguarded call would turn the first invocation of every entry point in this
+    module into an ``AttributeError``.  Returning None instead routes the
+    caller onto the plain ``compiled(**kwargs)`` path it already has for
+    kernels whose state cannot be memoized -- same results, only the host-side
+    re-binding saving from round Q6 is lost.  ``_sig`` is probed the same way
+    for the same reason, even though 0.5.0 still has it.
+    """
+    build_key = getattr(compiled, "_build_full_cache_key", None)
+    state_cache = getattr(compiled, "_call_state_cache", None)
+    signature = getattr(compiled, "_sig", None)
+    if build_key is None or state_cache is None or signature is None:
+        return None
+    bound = signature.bind(**kwargs)
+    bound.apply_defaults()
+    cache_key = build_key(bound.arguments, owner_cls=None, bound_self=None)
+    return state_cache.get(cache_key)
+
+
+def _launch(compiled, key, kwargs_fn, args):
+    """`kwargs_fn` is a zero-arg callable building the kwargs dict, not the
+    dict itself (Q6: the hot `state(args)` path below never reads kwargs at
+    all -- only the two cold paths do -- so building a ~15-key dict on every
+    call just to discard it on every steady-state call was pure waste; see
+    module docstring).
+
+    A ``False`` entry in ``_CALL_STATE_CACHE`` means "this configuration has no
+    reusable call state" -- either FlyDSL did not cache one, or this FlyDSL
+    release does not expose the cache at all (see ``_flydsl_call_state``).  It
+    is cached like any other answer so the probe stays off the hot path.
+    """
+    state = _CALL_STATE_CACHE.get(key)
+    if state is None:
+        kwargs = kwargs_fn()
+        if getattr(compiled, "_call_state_cache", None) is None:
+            # FlyDSL >= 0.5: a plain ``compiled(**kwargs)`` traces and lowers the launcher on
+            # every call before its cache lookup (~50 ms of host time per call here), so
+            # compile once and reuse the CompiledFunction. Its call is positional and skips the
+            # Constexpr slots, which ``key`` already pins. ``flyc.compile`` runs this launch.
+            # Under FLYDSL COMPILE_ONLY it returns None: keep the plain path then.
+            fn = flyc.compile(compiled, **kwargs)
+            _CALL_STATE_CACHE[key] = (lambda a, _fn=fn: _fn(*a)) if fn is not None else False
+            return
+        compiled(**kwargs)
+        state = _flydsl_call_state(compiled, kwargs)
+        _CALL_STATE_CACHE[key] = state if state is not None else False
+        return
+    if state is False:
+        compiled(**kwargs_fn())
+        return
+    state(args)
 
 
 def flydsl_qkv_rmsnorm_rope_forward(qkv, q_gamma, k_gamma, freqs, split_sizes, eps):
@@ -1021,8 +1091,28 @@ def flydsl_qkv_rmsnorm_rope_forward(qkv, q_gamma, k_gamma, freqs, split_sizes, e
     # module docstring) instead of two independent current-stream queries.
     cosine, sine = _cached_cos_sin(freqs, stream)
     args = (qkv, q_gamma, k_gamma, cosine, sine, q, k, q_rstd, k_rstd, S, B, NG, npg, D, eps_f, stream)
-    run_compiled(
-        _COMPILED, ("fwd", qkv.device.index, S, B, NG, npg, D, eps_f, qkv.dtype), _compiled_fwd, *args
+    _launch(
+        _compiled_fwd,
+        ("fwd", qkv.device.index, S, B, NG, npg, D, eps_f, qkv.dtype),
+        lambda: dict(
+            PACKED=qkv,
+            QG=q_gamma,
+            KG=k_gamma,
+            COSINE=cosine,
+            SINE=sine,
+            QOUT=q,
+            KOUT=k,
+            QRSTD=q_rstd,
+            KRSTD=k_rstd,
+            S=S,
+            B=B,
+            NG=NG,
+            NPG=npg,
+            D=D,
+            EPS=eps_f,
+            stream=stream,
+        ),
+        args,
     )
     return q, k, v, q_rstd, k_rstd
 
@@ -1069,7 +1159,32 @@ def flydsl_qkv_rmsnorm_rope_backward(dq, dk, dv, qkv, q_gamma, k_gamma, freqs, q
         D,
         stream,
     )
-    run_compiled(_COMPILED, ("bwd", qkv.device.index, S, B, NG, npg, D, qkv.dtype), _compiled_bwd, *args)
+    _launch(
+        _compiled_bwd,
+        ("bwd", qkv.device.index, S, B, NG, npg, D, qkv.dtype),
+        lambda: dict(
+            DQ=dq,
+            DK=dk,
+            DV=dv,
+            PACKED=qkv,
+            QG=q_gamma,
+            KG=k_gamma,
+            COSINE=cosine,
+            SINE=sine,
+            QRSTD=q_rstd,
+            KRSTD=k_rstd,
+            DPACKED=dqkv,
+            DQG_PART=dqg_part,
+            DKG_PART=dkg_part,
+            S=S,
+            B=B,
+            NG=NG,
+            NPG=npg,
+            D=D,
+            stream=stream,
+        ),
+        args,
+    )
 
     # Q2: fold-reduce the large dgamma partials down to a tiny tensor before
     # handing them to the un-editable wrapper's `.sum(dim=0).to(dtype)` --
@@ -1088,5 +1203,20 @@ def flydsl_qkv_rmsnorm_rope_backward(dq, dk, dv, qkv, q_gamma, k_gamma, freqs, q
         D,
         stream,
     )
-    run_compiled(_COMPILED, ("fold", qkv.device.index, B, NG, npg, D), _compiled_fold, *fold_args)
+    _launch(
+        _compiled_fold,
+        ("fold", qkv.device.index, B, NG, npg, D),
+        lambda: dict(
+            DQG_PART=dqg_part,
+            DKG_PART=dkg_part,
+            DQG_SMALL=dqg_small,
+            DKG_SMALL=dkg_small,
+            FOLD_WAVES_Q=fold_waves_q,
+            FOLD_WAVES_K=fold_waves_k,
+            ROWS_PER_WAVE=_FOLD_ROWS_PER_WAVE,
+            D=D,
+            stream=stream,
+        ),
+        fold_args,
+    )
     return dqkv, dqg_small, dkg_small

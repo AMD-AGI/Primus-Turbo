@@ -35,6 +35,7 @@ from primus_turbo.pytorch.kernels.attention.sparse_mla_impl import (
     SparseMlaFwdDispatcher,
 )
 from primus_turbo.pytorch.ops import flash_attn_fp8_func, flash_attn_func, sparse_mla_func
+from primus_turbo.pytorch.ops.attention import flash_attn_interface
 from primus_turbo.pytorch.ops.attention.attention_utils import (
     _infer_qkv_format,
     block_scaling_node,
@@ -178,6 +179,387 @@ def test_gluon_eligibility_refuses_unsupported_call_features(kwargs, mock_gfx950
 
     with pytest.raises(ValueError, match="cannot handle the given inputs"):
         _resolve_gluon(q, k, v, **kwargs)
+
+
+@pytest.mark.parametrize(("storage", "qkv_format"), [("bshd", "bshd"), ("bhsd", "bhsd")])
+@pytest.mark.parametrize("softmax_scale", [None, 128**-0.5])
+def test_gluon_resolve_accepts_backward_inside_the_backward_envelope(
+    storage, qkv_format, softmax_scale, mock_gfx950_properties, monkeypatch
+):
+    monkeypatch.setattr(attention_gluon_impl, "_gluon_backward_compiler_unsupported_reason", lambda: None)
+    q, k, v = _gluon_tensors(q_shape=(2, 512, 8, 128), kv_shape=(2, 512, 2, 128), storage=storage)
+
+    assert (
+        _resolve_gluon(
+            q, k, v, causal=True, qkv_format=qkv_format, softmax_scale=softmax_scale, needs_backward=True
+        )
+        == BackendType.GLUON
+    )
+
+
+@pytest.mark.parametrize(
+    ("q_shape", "kv_shape", "kwargs", "compiler_reason"),
+    [
+        pytest.param((2, 512, 8, 64), (2, 512, 2, 64), {}, None, id="head-dim-64"),
+        pytest.param((2, 512, 8, 192), (2, 512, 8, 192), {}, None, id="head-dim-192-with-v-192"),
+        pytest.param((2, 512, 8, 128), (2, 768, 2, 128), {}, None, id="cross-attention"),
+        pytest.param((2, 384, 8, 128), (2, 384, 2, 128), {}, None, id="seqlen-not-multiple-of-256"),
+        pytest.param((2, 128, 8, 128), (2, 128, 2, 128), {}, None, id="seqlen-below-256"),
+        pytest.param((2, 512, 8, 128), (2, 512, 2, 128), {"softmax_scale": 0.125}, None, id="scale"),
+        pytest.param(
+            (2, 512, 8, 128), (2, 512, 2, 128), {"softmax_scale": float("nan")}, None, id="nan-scale"
+        ),
+        pytest.param((2, 512, 8, 128), (2, 512, 2, 128), {"deterministic": True}, None, id="deterministic"),
+        pytest.param((1, 131072, 128, 128), (1, 131072, 128, 128), {}, None, id="batch-entry-over-2gib"),
+        pytest.param((2, 512, 8, 128), (2, 512, 2, 128), {}, "no llvm_cl_opts", id="compiler"),
+    ],
+)
+def test_gluon_resolve_refuses_backward_outside_the_backward_envelope(
+    q_shape, kv_shape, kwargs, compiler_reason, mock_gfx950_properties, monkeypatch
+):
+    monkeypatch.setattr(
+        attention_gluon_impl, "_gluon_backward_compiler_unsupported_reason", lambda: compiler_reason
+    )
+    q, k, v = _gluon_tensors(q_shape=q_shape, kv_shape=kv_shape)
+
+    # The same call without gradients stays a Gluon forward.
+    assert _resolve_gluon(q, k, v, causal=False, **kwargs) == BackendType.GLUON
+    with pytest.raises(ValueError, match="cannot handle the given inputs"):
+        _resolve_gluon(q, k, v, causal=False, needs_backward=True, **kwargs)
+
+
+def _gluon_qk192_tensors(*, num_heads_kv=8, seqlen=512, head_dim_v=128, **kwargs):
+    return (
+        _GluonTensor((2, seqlen, 8, 192), **kwargs),
+        _GluonTensor((2, seqlen, num_heads_kv, 192), **kwargs),
+        _GluonTensor((2, seqlen, num_heads_kv, head_dim_v), **kwargs),
+    )
+
+
+@pytest.mark.parametrize(("storage", "qkv_format"), [("bshd", "bshd"), ("bhsd", "bhsd")])
+@pytest.mark.parametrize("needs_backward", [False, True])
+def test_gluon_resolve_accepts_qk192_v128(
+    storage, qkv_format, needs_backward, mock_gfx950_properties, monkeypatch
+):
+    monkeypatch.setattr(attention_gluon_impl, "_gluon_backward_compiler_unsupported_reason", lambda: None)
+    q, k, v = _gluon_qk192_tensors(storage=storage)
+
+    assert (
+        _resolve_gluon(q, k, v, causal=True, qkv_format=qkv_format, needs_backward=needs_backward)
+        == BackendType.GLUON
+    )
+
+
+@pytest.mark.parametrize(
+    ("tensor_kwargs", "kwargs", "forward_ok"),
+    [
+        pytest.param({"num_heads_kv": 2}, {}, True, id="fewer-kv-heads"),
+        pytest.param({"seqlen": 384}, {}, True, id="seqlen-not-multiple-of-256"),
+        pytest.param({}, {"softmax_scale": 128**-0.5}, True, id="scale-of-the-v-head-dim"),
+        pytest.param({"head_dim_v": 64}, {}, True, id="v-head-dim-64"),
+        pytest.param({"head_dim_v": 256}, {}, False, id="v-wider-than-qk"),
+    ],
+)
+def test_gluon_resolve_refuses_qk192_backward_outside_the_envelope(
+    tensor_kwargs, kwargs, forward_ok, mock_gfx950_properties, monkeypatch
+):
+    monkeypatch.setattr(attention_gluon_impl, "_gluon_backward_compiler_unsupported_reason", lambda: None)
+    q, k, v = _gluon_qk192_tensors(**tensor_kwargs)
+
+    if forward_ok:
+        assert _resolve_gluon(q, k, v, causal=False, **kwargs) == BackendType.GLUON
+    else:
+        with pytest.raises(ValueError, match="cannot handle the given inputs"):
+            _resolve_gluon(q, k, v, causal=False, **kwargs)
+    with pytest.raises(ValueError, match="cannot handle the given inputs"):
+        _resolve_gluon(q, k, v, causal=False, needs_backward=True, **kwargs)
+
+
+@pytest.mark.parametrize("qkv_format", ["bshd", "bhsd"])
+@pytest.mark.parametrize(
+    ("head_dim", "head_dim_v", "causal"),
+    [
+        # Read in place: the Q/K head dim does not fill the kernel's power-of-two block.
+        pytest.param(192, 128, True, id="192-128-causal"),
+        pytest.param(192, 128, False, id="192-128-noncausal"),
+        pytest.param(160, 64, False, id="160-64-noncausal"),
+        # Zero-padded: the Q/K head dim fills the block.
+        pytest.param(128, 64, True, id="128-64-causal"),
+        pytest.param(64, 48, False, id="64-48-noncausal"),
+    ],
+)
+def test_gluon_forward_with_a_narrower_v_gfx950(qkv_format, head_dim, head_dim_v, causal):
+    device = _gfx950_device_for_test()
+    generator = torch.Generator(device=device).manual_seed(20261207)
+    batch, seqlen, num_heads = 2, 1024, 16
+
+    def make(dim):
+        if qkv_format == "bshd":
+            shape = (batch, seqlen, num_heads, dim)
+            return torch.randn(shape, dtype=torch.bfloat16, device=device, generator=generator)
+        shape = (batch, num_heads, seqlen, dim)
+        return torch.randn(shape, dtype=torch.bfloat16, device=device, generator=generator).transpose(1, 2)
+
+    q, k, v = make(head_dim), make(head_dim), make(head_dim_v)
+    _require_exact_gfx950(q)
+    with torch.no_grad():
+        output_ref, lse_ref = _gluon_attention_fp32_reference(q, k, v, None, causal)
+        with _pinned_gluon_backend():
+            output, lse = flash_attn_func(q, k, v, causal=causal, return_lse=True)
+    torch.cuda.synchronize(device)
+
+    assert output.shape == v.shape and output.stride() == v.stride()
+    assert compute_snr(output_ref, output) > 40.0
+    torch.testing.assert_close(lse, lse_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "storage", "causal", "expected"),
+    [
+        pytest.param(torch.bfloat16, "bshd", True, "flydsl", id="bf16-bshd-causal"),
+        pytest.param(torch.bfloat16, "bshd", False, "aiter", id="bf16-bshd-noncausal"),
+        pytest.param(torch.bfloat16, "bhsd", True, "aiter", id="bf16-bhsd-causal"),
+        pytest.param(torch.float16, "bshd", True, "gluon", id="fp16-bshd-causal"),
+    ],
+)
+def test_gluon_qk192_v128_picks_the_forward_kernel_by_input(dtype, storage, causal, expected, monkeypatch):
+    calls = []
+
+    def flydsl_forward(q, k, v, softmax_scale=None):
+        calls.append("flydsl")
+        return torch.empty((2, 256, 4, 128), dtype=dtype), torch.empty((2 * 256, 4))
+
+    def aiter_forward(**kwargs):
+        calls.append("aiter")
+        return torch.empty((2, 256, 4, 128), dtype=dtype), torch.empty((2, 4, 256)), None, None
+
+    def gluon_forward(q, k, v, **kwargs):
+        calls.append("gluon")
+        return torch.empty((2, 256, 4, 128), dtype=dtype), torch.empty((2, 4, 256))
+
+    monkeypatch.setattr(
+        flash_attn_interface, "flash_attn_flydsl_gfx950_mla_forward_bshd_impl", flydsl_forward
+    )
+    monkeypatch.setattr(flash_attn_interface, "attention_aiter_forward_impl", aiter_forward)
+    monkeypatch.setattr(flash_attn_interface, "flash_attn_gluon_forward_impl", gluon_forward)
+    monkeypatch.setattr(flash_attn_interface, "_GLUON_BORROWED_FORWARD", {})
+
+    def make(head_dim):
+        if storage == "bshd":
+            return torch.empty((2, 256, 4, head_dim), dtype=dtype)
+        return torch.empty((2, 4, 256, head_dim), dtype=dtype).transpose(1, 2)
+
+    out, lse = flash_attn_interface._gluon_forward(make(192), make(192), make(128), None, causal, storage)
+
+    assert calls == [expected]
+    assert out.shape == (2, 256, 4, 128)
+    assert lse.shape == (2, 4, 256)
+
+
+def test_gluon_qk192_v128_falls_back_when_the_flydsl_forward_cannot_load(monkeypatch):
+    calls = []
+
+    def flydsl_forward(q, k, v, softmax_scale=None):
+        calls.append("flydsl")
+        raise AttributeError("module 'flydsl.expr.rocdl' has no attribute 'make_buffer_ptr'")
+
+    def aiter_forward(**kwargs):
+        calls.append("aiter")
+        return torch.empty((2, 256, 4, 128), dtype=torch.bfloat16), torch.empty((2, 4, 256)), None, None
+
+    monkeypatch.setattr(
+        flash_attn_interface, "flash_attn_flydsl_gfx950_mla_forward_bshd_impl", flydsl_forward
+    )
+    monkeypatch.setattr(flash_attn_interface, "attention_aiter_forward_impl", aiter_forward)
+    monkeypatch.setattr(flash_attn_interface, "_GLUON_BORROWED_FORWARD", {})
+    q = torch.empty((2, 256, 4, 192), dtype=torch.bfloat16)
+    v = torch.empty((2, 256, 4, 128), dtype=torch.bfloat16)
+
+    flash_attn_interface._gluon_forward(q, q, v, None, True, "bshd")
+    flash_attn_interface._gluon_forward(q, q, v, None, True, "bshd")
+
+    assert calls == ["flydsl", "aiter", "aiter"]  # tried once, then not again
+
+
+@pytest.mark.parametrize(
+    ("known", "expected"),
+    [
+        # A traced call cannot catch a failed import: an untried kernel is not tried there.
+        pytest.param({}, "gluon", id="untried"),
+        pytest.param({"aiter": False}, "gluon", id="known-broken"),
+        pytest.param({"aiter": True}, "aiter", id="known-good"),
+    ],
+)
+def test_gluon_qk192_v128_does_not_probe_a_borrowed_forward_while_compiling(known, expected, monkeypatch):
+    calls = []
+
+    def aiter_forward(**kwargs):
+        calls.append("aiter")
+        return torch.empty((2, 256, 4, 128), dtype=torch.bfloat16), torch.empty((2, 4, 256)), None, None
+
+    def gluon_forward(q, k, v, **kwargs):
+        calls.append("gluon")
+        return torch.empty((2, 256, 4, 128), dtype=torch.bfloat16), torch.empty((2, 4, 256))
+
+    monkeypatch.setattr(flash_attn_interface, "attention_aiter_forward_impl", aiter_forward)
+    monkeypatch.setattr(flash_attn_interface, "flash_attn_gluon_forward_impl", gluon_forward)
+    monkeypatch.setattr(flash_attn_interface, "_GLUON_BORROWED_FORWARD", dict(known))
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    q = torch.empty((2, 256, 4, 192), dtype=torch.bfloat16)
+    v = torch.empty((2, 256, 4, 128), dtype=torch.bfloat16)
+
+    flash_attn_interface._gluon_forward(q, q, v, None, False, "bshd")
+
+    assert calls == [expected]
+    assert flash_attn_interface._GLUON_BORROWED_FORWARD == known
+
+
+def test_gluon_qk192_v128_backward_runs_in_batch_chunks_within_32_bit_offsets():
+    from primus_turbo.gluon.attention import flash_attn_bwd_gfx950_qk192_v128 as backward
+
+    def tensor(shape, stride, element_size=2):
+        return SimpleNamespace(
+            shape=shape,
+            stride=lambda dim=None: stride if dim is None else stride[dim],
+            element_size=lambda: element_size,
+        )
+
+    row = 256 * 128
+    contiguous = tensor((3, 4, 256, 128), (4 * row, row, 128, 1))
+    assert backward._batch_chunk((contiguous,)) >= 3  # the whole batch in one launch
+    # A batch stride of 2**30 + 128 elements: two entries no longer fit one launch.
+    far_apart = tensor((3, 4, 256, 128), (2**30 + 128, row, 128, 1))
+    assert backward._batch_chunk((contiguous, far_apart)) == 1
+    # One entry beyond 2 GiB cannot be addressed at all.
+    with pytest.raises(ValueError, match="at most 2 GiB"):
+        backward._batch_chunk((tensor((1, 1, 256, 128), (256 * 2**23, 256 * 2**23, 2**23, 1)),))
+
+
+@pytest.mark.parametrize("qkv_format", ["bshd", "bhsd"])
+def test_gluon_forward_fake_follows_v_head_dim(qkv_format):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+
+        def make(head_dim):
+            if qkv_format == "bshd":
+                return torch.empty((2, 256, 4, head_dim), device="cuda", dtype=torch.float16)
+            return torch.empty((2, 4, 256, head_dim), device="cuda", dtype=torch.float16).transpose(1, 2)
+
+        q, k, v = make(192), make(192), make(128)
+        out, lse = attention_gluon_impl.flash_attn_gluon_forward_impl(q, k, v, qkv_format=qkv_format)
+
+    assert out.shape == v.shape
+    assert out.stride() == v.stride()
+    assert lse.shape == (2, 4, 256)
+
+
+@pytest.mark.parametrize("qkv_format", ["bshd", "bhsd"])
+def test_gluon_backward_wrapper_passes_bhsd_views_and_returns_caller_layout(
+    qkv_format, gluon_cuda_device, monkeypatch
+):
+    calls = []
+
+    def raw_backward(q, k, v, o, do, lse, causal=False):
+        calls.append(
+            {
+                "shapes": tuple(t.shape for t in (q, k, v, o, do)),
+                "do_stride": do.stride(),
+                "o_stride": o.stride(),
+                "aligned": all(t.data_ptr() % 16 == 0 for t in (q, k, do)),
+                "causal": causal,
+            }
+        )
+        return tuple(torch.full_like(t, fill) for t, fill in ((q, 1.0), (k, 2.0), (v, 3.0)))
+
+    def import_raw(module_name):
+        assert module_name == "primus_turbo.gluon.attention.flash_attn_bwd_gfx950"
+        return SimpleNamespace(flash_attn_gluon_backward_raw=raw_backward)
+
+    monkeypatch.setattr(attention_gluon_impl, "_import_module", import_raw)
+
+    def make(seqlen, heads):
+        if qkv_format == "bshd":
+            return torch.empty((2, seqlen, heads, 128), device=gluon_cuda_device, dtype=torch.bfloat16)
+        return torch.empty((2, heads, seqlen, 128), device=gluon_cuda_device, dtype=torch.bfloat16).transpose(
+            1, 2
+        )
+
+    q, k, v, out = make(256, 4), make(256, 2), make(256, 2), make(256, 4)
+    lse = torch.empty((2, 4, 256), device=gluon_cuda_device, dtype=torch.float32)
+    # A gradient in neither storage order: the wrapper must hand the kernel one it can read.
+    dout = torch.ones((1, 1, 1, 1), device=gluon_cuda_device, dtype=torch.bfloat16).expand(2, 256, 4, 128)
+
+    dq, dk, dv = attention_gluon_impl.flash_attn_gluon_backward_impl(dout, q, k, v, out, lse, causal=True)
+
+    assert calls[0]["shapes"] == (
+        (2, 4, 256, 128),
+        (2, 2, 256, 128),
+        (2, 2, 256, 128),
+        (2, 4, 256, 128),
+        (2, 4, 256, 128),
+    )
+    assert calls[0]["do_stride"] == (4 * 256 * 128, 256 * 128, 128, 1)
+    assert calls[0]["aligned"] is True
+    assert calls[0]["causal"] is True
+    for grad, source, fill in ((dq, q, 1.0), (dk, k, 2.0), (dv, v, 3.0)):
+        assert grad.shape == source.shape
+        assert grad.stride() == source.stride()
+        assert grad.dtype == source.dtype
+        assert bool((grad == fill).all())
+
+    # A gradient the kernel can read is passed through without a copy: in the forward output's
+    # layout, and in the other storage order too (dO has its own strides).
+    calls.clear()
+    attention_gluon_impl.flash_attn_gluon_backward_impl(torch.ones_like(out), q, k, v, out, lse)
+    assert calls[0]["do_stride"] == calls[0]["o_stride"]
+    assert calls[0]["causal"] is False
+
+    calls.clear()
+    if qkv_format == "bshd":
+        other_order = torch.ones((2, 4, 256, 128), device=gluon_cuda_device, dtype=torch.bfloat16).transpose(
+            1, 2
+        )
+    else:
+        other_order = torch.ones((2, 256, 4, 128), device=gluon_cuda_device, dtype=torch.bfloat16)
+    attention_gluon_impl.flash_attn_gluon_backward_impl(other_order, q, k, v, out, lse)
+    assert calls[0]["do_stride"] == other_order.transpose(1, 2).stride()
+    assert calls[0]["do_stride"] != calls[0]["o_stride"]
+
+
+@pytest.mark.parametrize(
+    ("shape", "stride", "readable"),
+    [
+        pytest.param((2, 4, 256, 128), (4 * 256 * 128, 256 * 128, 128, 1), True, id="contiguous"),
+        pytest.param((2, 4, 256, 128), (4 * 256 * 128, 128, 4 * 128, 1), True, id="other-storage-order"),
+        pytest.param((2, 4, 256, 128), (0, 0, 0, 0), False, id="expanded"),
+        pytest.param((2, 4, 256, 128), (4 * 256 * 256, 256 * 256, 256, 2), False, id="strided-head-dim"),
+        pytest.param((2, 4, 256, 128), (4 * 256 * 136, 256 * 136, 136, 1), False, id="rows-not-16-aligned"),
+        # One batch entry spans 255 * 2**23 elements: beyond signed 32-bit byte offsets.
+        pytest.param((1, 1, 256, 128), (256 * 2**23, 256 * 2**23, 2**23, 1), False, id="span-over-2gib"),
+    ],
+)
+def test_gluon_backward_wrapper_copies_a_gradient_the_kernel_cannot_address(shape, stride, readable):
+    tensor = SimpleNamespace(shape=shape, stride=lambda dim=None: stride if dim is None else stride[dim])
+    tensor.element_size = lambda: 2
+
+    assert attention_gluon_impl._kernel_can_read(tensor) is readable
+
+
+def test_gluon_backward_fake_matches_input_layouts():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        q = torch.empty((2, 8, 256, 128), device="cuda", dtype=torch.float16).transpose(1, 2)
+        k = torch.empty((2, 256, 2, 128), device="cuda", dtype=torch.float16)
+        v = torch.empty((2, 256, 2, 128), device="cuda", dtype=torch.float16)
+        lse = torch.empty((2, 8, 256), device="cuda", dtype=torch.float32)
+        grads = attention_gluon_impl.flash_attn_gluon_backward_impl(torch.empty_like(q), q, k, v, q, lse)
+
+    for grad, source in zip(grads, (q, k, v)):
+        assert grad.shape == source.shape
+        assert grad.stride() == source.stride()
+        assert grad.dtype == source.dtype
 
 
 def test_gluon_wrapper_bshd_returns_contiguous_output_on_current_stream(gluon_cuda_device, fake_gluon_raw):
@@ -389,7 +771,7 @@ def test_gluon_compiler_capability_error_names_gluon_and_triton(monkeypatch):
     assert error.value.__cause__ is import_error
 
 
-def test_gluon_forward_only_allows_requires_grad_inputs_under_no_grad(fake_public_gluon_launcher):
+def test_gluon_allows_requires_grad_inputs_under_no_grad(fake_public_gluon_launcher):
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     with FakeTensorMode():
@@ -402,14 +784,49 @@ def test_gluon_forward_only_allows_requires_grad_inputs_under_no_grad(fake_publi
     assert out.requires_grad is False
 
 
-def test_gluon_grad_mode_rejects_backward_before_launch(fake_public_gluon_launcher):
+def test_gluon_grad_mode_rejects_unsupported_backward_before_launch(fake_public_gluon_launcher):
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     with FakeTensorMode(), torch.enable_grad():
+        # Head dim 64: a valid Gluon forward that the Gluon backward does not cover.
         q, k, v = _fake_public_gluon_tensors((False, True, False))
 
         with pytest.raises(ValueError, match="backend GLUON cannot handle the given inputs"):
             flash_attn_func(q, k, v, causal=False)
+
+
+@pytest.mark.parametrize("requires_grad", [(True, True, True), (False, True, False), (True, False, False)])
+def test_gluon_grad_mode_runs_forward_and_backward_on_gluon(
+    requires_grad, fake_public_gluon_launcher, monkeypatch
+):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    backward_calls = []
+
+    def backward(dout, q, k, v, out, lse, causal=False):
+        backward_calls.append((dout.shape, out.shape, lse.shape, causal))
+        return tuple(
+            torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device) for t in (q, k, v)
+        )
+
+    monkeypatch.setattr(flash_attn_interface, "flash_attn_gluon_backward_impl", backward)
+    monkeypatch.setattr(attention_gluon_impl, "_gluon_backward_compiler_unsupported_reason", lambda: None)
+
+    with FakeTensorMode(), torch.enable_grad():
+        q, k, v = (
+            torch.empty(shape, device="cuda", dtype=torch.bfloat16, requires_grad=grad)
+            for shape, grad in zip(((2, 256, 8, 128), (2, 256, 2, 128), (2, 256, 2, 128)), requires_grad)
+        )
+        out = flash_attn_func(q, k, v, causal=True)
+        assert out.requires_grad
+        out.backward(torch.empty_like(out))
+
+        for tensor, grad in zip((q, k, v), requires_grad):
+            assert (tensor.grad is not None) == grad
+            if grad:
+                assert tensor.grad.shape == tensor.shape
+
+    assert backward_calls == [((2, 256, 8, 128), (2, 256, 8, 128), (2, 8, 256), True)]
 
 
 def test_gluon_return_lse_preserves_the_public_return_contract(fake_public_gluon_launcher):
@@ -438,7 +855,7 @@ def test_gluon_return_attn_probs_is_strictly_rejected_before_launch(
             flash_attn_func(q, k, v, causal=False, return_attn_probs=True)
 
 
-def test_gluon_lifecycle_direct_apply_rejects_backward_before_launch_under_optimize():
+def test_gluon_lifecycle_direct_apply_rejects_unsupported_backward_before_launch_under_optimize():
     script = r"""
 import torch
 from primus_turbo.pytorch.core.backend import BackendType
@@ -459,7 +876,10 @@ try:
         False, False, False, True, 1, None, "bshd", BackendType.GLUON,
     )
 except RuntimeError as error:
-    if str(error) != "gluon flash-attn is forward-only; Q/K/V backward is not implemented":
+    if str(error) != (
+        "gluon flash-attn backward is unsupported: head dims (QK, V) must be one of "
+        "((128, 128), (192, 128)), got (8, 8, 8)"
+    ):
         raise AssertionError("optimized direct Gluon apply used the wrong error")
 else:
     raise AssertionError("optimized direct Gluon apply did not reject backward")
@@ -549,6 +969,409 @@ def test_gluon_correctness_gfx950(
     assert output_snr > 40.0, f"Gluon output SNR {output_snr:.2f} dB is not above 40 dB"
     torch.testing.assert_close(output.float(), output_ref, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(lse, lse_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "qkv_format", "causal", "batch", "seqlen", "num_heads_q", "num_heads_kv"),
+    [
+        pytest.param(torch.bfloat16, "bshd", True, 2, 512, 4, 2, id="bf16-bshd-causal-gqa"),
+        pytest.param(torch.bfloat16, "bhsd", False, 1, 1024, 8, 8, id="bf16-bhsd-noncausal-mha"),
+        pytest.param(torch.float16, "bshd", False, 3, 256, 6, 2, id="fp16-bshd-noncausal-gqa3"),
+        pytest.param(torch.float16, "bhsd", True, 2, 512, 4, 4, id="fp16-bhsd-causal-mha"),
+    ],
+)
+def test_gluon_backward_correctness_gfx950(
+    dtype, qkv_format, causal, batch, seqlen, num_heads_q, num_heads_kv
+):
+    device = _gfx950_device_for_test()
+    reason = attention_gluon_impl.flash_attn_gluon_backward_unsupported_reason(
+        torch.empty((batch, seqlen, num_heads_q, 128)),
+        torch.empty((batch, seqlen, num_heads_kv, 128)),
+        torch.empty((batch, seqlen, num_heads_kv, 128)),
+    )
+    if reason is not None:
+        pytest.skip(f"Gluon backward is unavailable here: {reason}")
+    generator = torch.Generator(device=device).manual_seed(20261201)
+
+    # The first call records and checks a launch plan, the later ones replay it: fresh values
+    # each time, so a replay that kept reading the first call's tensors could not pass.
+    for _ in range(3):
+        q, k, v = _make_gluon_runtime_inputs(
+            batch=batch,
+            seqlen_q=seqlen,
+            seqlen_kv=seqlen,
+            num_heads_q=num_heads_q,
+            num_heads_kv=num_heads_kv,
+            head_dim=128,
+            qkv_format=qkv_format,
+            dtype=dtype,
+            device=device,
+            generator=generator,
+        )
+        _require_exact_gfx950(q)
+        dout = torch.randn(q.shape, dtype=dtype, device=device, generator=generator)
+
+        q_ref, k_ref, v_ref = (t.float().requires_grad_(True) for t in (q, k, v))
+        output_ref, _ = _gluon_attention_fp32_reference(q_ref, k_ref, v_ref, None, causal)
+        output_ref.backward(dout.float())
+
+        q, k, v = (t.requires_grad_(True) for t in (q, k, v))
+        with _pinned_gluon_backend():
+            output = flash_attn_func(q, k, v, causal=causal)
+            output.backward(dout)
+        torch.cuda.synchronize(device)
+
+        assert compute_snr(output_ref, output) > 40.0
+        for name, tensor, reference in (("dq", q, q_ref), ("dk", k, k_ref), ("dv", v, v_ref)):
+            grad = tensor.grad
+            assert grad.dtype == dtype
+            assert grad.shape == tensor.shape
+            assert grad.stride() == tensor.stride(), f"{name} must come back in the caller's storage order"
+            assert torch.isfinite(grad).all()
+            grad_snr = compute_snr(reference.grad, grad)
+            assert grad_snr > 40.0, f"Gluon {name} SNR {grad_snr:.2f} dB is not above 40 dB"
+
+
+@pytest.mark.parametrize(
+    ("dtype", "qkv_format", "causal", "batch", "seqlen", "num_heads"),
+    [
+        pytest.param(torch.bfloat16, "bshd", True, 2, 512, 8, id="bf16-bshd-causal"),
+        pytest.param(torch.bfloat16, "bhsd", False, 1, 1024, 16, id="bf16-bhsd-noncausal"),
+        pytest.param(torch.float16, "bshd", False, 3, 256, 6, id="fp16-bshd-noncausal"),
+        pytest.param(torch.float16, "bhsd", True, 1, 768, 24, id="fp16-bhsd-causal"),
+        # Grids that fill the device several times over take the 192-row-tile kernel.
+        pytest.param(torch.bfloat16, "bshd", True, 2, 1024, 128, id="bf16-bshd-causal-large-grid"),
+        pytest.param(torch.bfloat16, "bshd", False, 2, 1024, 128, id="bf16-bshd-noncausal-large-grid"),
+    ],
+)
+def test_gluon_qk192_v128_forward_and_backward_correctness_gfx950(
+    dtype, qkv_format, causal, batch, seqlen, num_heads
+):
+    device = _gfx950_device_for_test()
+    reason = attention_gluon_impl.flash_attn_gluon_backward_unsupported_reason(
+        torch.empty((batch, seqlen, num_heads, 192)),
+        torch.empty((batch, seqlen, num_heads, 192)),
+        torch.empty((batch, seqlen, num_heads, 128)),
+    )
+    if reason is not None:
+        pytest.skip(f"Gluon backward is unavailable here: {reason}")
+    generator = torch.Generator(device=device).manual_seed(20261204)
+
+    def make(head_dim):
+        if qkv_format == "bshd":
+            shape = (batch, seqlen, num_heads, head_dim)
+            return torch.randn(shape, dtype=dtype, device=device, generator=generator)
+        shape = (batch, num_heads, seqlen, head_dim)
+        return torch.randn(shape, dtype=dtype, device=device, generator=generator).transpose(1, 2)
+
+    for _ in range(2):  # the second pass replays the cached launch plan on fresh values
+        q, k, v, dout = make(192), make(192), make(128), make(128)
+        _require_exact_gfx950(q)
+
+        q_ref, k_ref, v_ref = (t.float().requires_grad_(True) for t in (q, k, v))
+        output_ref, lse_ref = _gluon_attention_fp32_reference(q_ref, k_ref, v_ref, None, causal)
+        output_ref.backward(dout.float())
+
+        q, k, v = (t.requires_grad_(True) for t in (q, k, v))
+        with _pinned_gluon_backend():
+            output, lse = flash_attn_func(q, k, v, causal=causal, return_lse=True)
+            output.backward(dout)
+        torch.cuda.synchronize(device)
+
+        assert output.shape == v.shape and output.stride() == v.stride()
+        assert compute_snr(output_ref, output) > 40.0
+        torch.testing.assert_close(lse, lse_ref.detach(), rtol=1e-2, atol=1e-2)
+        for name, tensor, reference in (("dq", q, q_ref), ("dk", k, k_ref), ("dv", v, v_ref)):
+            grad = tensor.grad
+            assert grad.shape == tensor.shape and grad.dtype == dtype
+            assert grad.stride() == tensor.stride(), f"{name} must come back in the caller's storage order"
+            assert torch.isfinite(grad).all()
+            grad_snr = compute_snr(reference.grad, grad)
+            assert grad_snr > 40.0, f"Gluon {name} SNR {grad_snr:.2f} dB is not above 40 dB"
+
+
+def _gluon_backward_or_skip(device):
+    reason = attention_gluon_impl.flash_attn_gluon_backward_unsupported_reason(
+        *(torch.empty((2, 512, heads, 128)) for heads in (4, 2, 2))
+    )
+    if reason is not None:
+        pytest.skip(f"Gluon backward is unavailable here: {reason}")
+    from primus_turbo.gluon.attention import launch_plan
+
+    launch_plan.clear()
+    generator = torch.Generator(device=device).manual_seed(20261202)
+
+    def inputs(heads_kv=2):
+        return tuple(
+            torch.randn((2, 512, heads, 128), dtype=torch.bfloat16, device=device, generator=generator)
+            for heads in (4, heads_kv, heads_kv, 4)
+        )
+
+    def grads(q, k, v, dout, shared=False):
+        q = q.detach().clone().requires_grad_(True)
+        k, v = (q, q) if shared else (t.detach().clone().requires_grad_(True) for t in (k, v))
+        with _pinned_gluon_backend():
+            flash_attn_func(q, k, v, causal=True).backward(dout)
+        torch.cuda.synchronize(device)
+        return q.grad, k.grad, v.grad
+
+    def reference(q, k, v, dout):
+        q, k, v = (t.float().requires_grad_(True) for t in (q, k, v))
+        _gluon_attention_fp32_reference(q, k, v, None, True)[0].backward(dout.float())
+        return q.grad, k.grad, v.grad
+
+    return launch_plan, inputs, grads, reference
+
+
+def test_gluon_backward_fp16_partial_sums_do_not_overflow_gfx950():
+    device = _gfx950_device_for_test()
+    _gluon_backward_or_skip(device)
+    dtype, seqlen = torch.float16, 512
+    generator = torch.Generator(device=device).manual_seed(20261203)
+
+    def grads(q, k, v, dout):
+        q, k, v = (t.requires_grad_(True) for t in (q, k, v))
+        with _pinned_gluon_backend():
+            flash_attn_func(q, k, v, causal=False).backward(dout)
+        torch.cuda.synchronize(device)
+        return q.grad, k.grad, v.grad
+
+    # dQ: the two 256-row key tiles contribute opposite values, each beyond the FP16 range.
+    q = 0.1 * torch.randn((1, seqlen, 1, 128), dtype=dtype, device=device, generator=generator)
+    half = 1.0 + torch.randn((1, 256, 1, 128), dtype=dtype, device=device, generator=generator)
+    k = torch.cat([half, half], dim=1)
+    ones = torch.ones((1, 256, 1, 128), dtype=dtype, device=device)
+    v = torch.cat([ones, -ones], dim=1)
+    dq, dk, dv = grads(q, k, v, torch.full((1, seqlen, 1, 128), 2e4, dtype=dtype, device=device))
+    assert torch.isfinite(dq).all() and torch.isfinite(dk).all() and torch.isfinite(dv).all()
+    # The exact answer is zero; the two tiles cancel at about 1e5 in a BF16 scratch.
+    assert dq.float().abs().max() < 4096.0
+
+    # dK/dV: the two query heads of one KV head carry opposite gradients, each beyond the
+    # FP16 range once summed over the queries (every query attends key 0).
+    q = torch.zeros((1, seqlen, 2, 128), dtype=dtype, device=device)
+    q[..., 0] = 60.0
+    k = torch.zeros((1, seqlen, 1, 128), dtype=dtype, device=device)
+    k[:, 0, :, 0] = 2.0
+    v = torch.randn((1, seqlen, 1, 128), dtype=dtype, device=device, generator=generator)
+    dout = torch.zeros((1, seqlen, 2, 128), dtype=dtype, device=device)
+    dout[:, :, 0] = 300.0
+    dout[:, :, 1] = -300.0
+    dq, dk, dv = grads(q, k, v, dout)
+    assert torch.isfinite(dq).all() and torch.isfinite(dk).all() and torch.isfinite(dv).all()
+    assert dv.float().abs().max() == 0.0
+
+
+def test_gluon_backward_launch_plan_check_leaves_the_random_stream_alone_gfx950():
+    device = _gfx950_device_for_test()
+    launch_plan, inputs, grads, _ = _gluon_backward_or_skip(device)
+
+    case = inputs()
+    with torch.cuda.device(device):
+        torch.cuda.manual_seed(1234)
+        expected = torch.rand(8, device=device)
+        torch.cuda.manual_seed(1234)
+        grads(*case)  # a cache miss: records and checks a plan
+        assert launch_plan.stats()["recorded"] >= 1
+        assert torch.equal(torch.rand(8, device=device), expected)
+
+
+def test_gluon_backward_runs_inside_a_cuda_graph_capture_gfx950():
+    device = _gfx950_device_for_test()
+    launch_plan, inputs, grads, reference = _gluon_backward_or_skip(device)
+
+    q, k, v, dout = inputs()
+    grads(q, k, v, dout)  # compile outside the capture
+    launch_plan.clear()  # ... but meet the capture with no plan for this signature
+    before = launch_plan.stats()
+    with torch.cuda.device(device):
+        q, k, v = (t.requires_grad_(True) for t in (q, k, v))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph), _pinned_gluon_backend():
+            out = flash_attn_func(q, k, v, causal=True)
+            dq, dk, dv = torch.autograd.grad(out, (q, k, v), dout)
+        # The plan check reads results back and synchronizes: not during a capture.
+        after = launch_plan.stats()
+        assert (after["recorded"], after["rejected"], after["plans"]) == (
+            before["recorded"],
+            before["rejected"],
+            0,
+        )
+        graph.replay()
+        torch.cuda.synchronize(device)
+    for name, grad, ref in zip(
+        ("dq", "dk", "dv"), (dq, dk, dv), reference(q.detach(), k.detach(), v.detach(), dout)
+    ):
+        assert compute_snr(ref, grad) > 40.0, f"{name} is wrong after a graph replay"
+
+
+def test_gluon_backward_launch_plan_survives_a_zero_gradient_first_call_gfx950():
+    device = _gfx950_device_for_test()
+    launch_plan, inputs, grads, reference = _gluon_backward_or_skip(device)
+
+    # The first call of a signature decides whether it gets a plan. A zero gradient makes
+    # every output zero, and inputs sharing one storage are not what later calls pass.
+    q, _, _, dout = inputs(heads_kv=4)
+    grads(q, q, q, torch.zeros_like(dout), shared=True)
+    grads(q, q, q, torch.zeros_like(dout), shared=True)
+
+    for _ in range(3):
+        q, k, v, dout = inputs(heads_kv=4)
+        for name, grad, ref in zip(("dq", "dk", "dv"), grads(q, k, v, dout), reference(q, k, v, dout)):
+            assert compute_snr(ref, grad) > 40.0, f"{name} is wrong after a zero-gradient first call"
+    assert launch_plan.stats()["hits"] > 0
+
+
+def test_gluon_backward_launch_plan_keeps_concurrent_streams_apart_gfx950():
+    device = _gfx950_device_for_test()
+    launch_plan, inputs, grads, _ = _gluon_backward_or_skip(device)
+
+    cases = [inputs() for _ in range(2)]
+    grads(*cases[0])  # records the plan
+    expected = [grads(*case) for case in cases]
+    assert launch_plan.stats()["hits"] > 0
+
+    for _ in range(3):
+        leaves, outputs = [], []
+        for q, k, v, _ in cases:
+            with torch.cuda.stream(torch.cuda.Stream(device=device)), _pinned_gluon_backend():
+                q, k, v = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+                outputs.append(flash_attn_func(q, k, v, causal=True))
+                leaves.append((q, k, v))
+        torch.cuda.synchronize(device)
+        # Both backward passes are in flight together, one per stream.
+        torch.autograd.backward(outputs, [case[3] for case in cases])
+        torch.cuda.synchronize(device)
+        for (q, k, v), (dq, dk, dv) in zip(leaves, expected):
+            assert compute_snr(dq, q.grad) > 40.0
+            assert torch.equal(k.grad, dk)
+            assert torch.equal(v.grad, dv)
+
+
+def test_gluon_backward_launch_plan_holds_no_device_memory_gfx950():
+    device = _gfx950_device_for_test()
+    launch_plan, inputs, grads, _ = _gluon_backward_or_skip(device)
+
+    with torch.cuda.device(device):
+        torch.cuda.synchronize(device)
+        before = torch.cuda.memory_allocated(device)
+        case = inputs()
+        for _ in range(3):
+            grads(*case)
+        assert launch_plan.stats()["plans"] >= 1  # the backward's, and the forward's own
+        del case
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_allocated(device) == before
+
+
+def test_gluon_backward_runs_the_normal_path_under_a_triton_launch_hook_gfx950():
+    device = _gfx950_device_for_test()
+    launch_plan, inputs, grads, _ = _gluon_backward_or_skip(device)
+    from triton import knobs
+
+    case = inputs()
+    for _ in range(2):
+        expected = grads(*case)
+    hits = launch_plan.stats()["hits"]
+    assert hits > 0
+
+    seen = []
+
+    def enter(metadata):
+        seen.append(metadata)
+
+    chain = knobs.runtime.launch_enter_hook
+    if not hasattr(chain, "add"):
+        pytest.skip("this Triton has no launch hook chain")
+    chain.add(enter)
+    try:
+        got = grads(*case)
+    finally:
+        chain.remove(enter)
+
+    assert seen and all(metadata is not None for metadata in seen)
+    assert launch_plan.stats()["hits"] == hits
+    assert torch.equal(got[1], expected[1]) and torch.equal(got[2], expected[2])
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "batch", "seqlen", "num_heads"),
+    [
+        # Head dims below the padded block width (192 and 160 in 256, 96 in 128): an unmasked
+        # K/V tile load read past the end of the tensor.  The tensors are large enough to be
+        # their own allocations, so that read faulted.
+        pytest.param(192, 2, 1024, 16, id="d192"),
+        pytest.param(160, 2, 1024, 16, id="d160"),
+        pytest.param(96, 4, 1024, 32, id="d96"),
+    ],
+)
+def test_gluon_noncausal_partial_head_dim_stays_in_bounds_gfx950(head_dim, batch, seqlen, num_heads):
+    device = _gfx950_device_for_test()
+    generator = torch.Generator(device=device).manual_seed(20261205)
+    q, k, v = _make_gluon_runtime_inputs(
+        batch=batch,
+        seqlen_q=seqlen,
+        seqlen_kv=seqlen,
+        num_heads_q=num_heads,
+        num_heads_kv=num_heads,
+        head_dim=head_dim,
+        qkv_format="bshd",
+        dtype=torch.bfloat16,
+        device=device,
+        generator=generator,
+    )
+    _require_exact_gfx950(q)
+
+    with torch.no_grad():
+        output_ref, lse_ref = _gluon_attention_fp32_reference(q, k, v, None, False)
+        with _pinned_gluon_backend():
+            output, lse = flash_attn_func(q, k, v, causal=False, return_lse=True)
+    torch.cuda.synchronize(device)
+
+    assert compute_snr(output_ref, output) > 40.0
+    torch.testing.assert_close(lse, lse_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "batch", "seqlen", "num_heads_q", "num_heads_kv"),
+    [
+        # Exactly four key tiles (S=256 at 64-row tiles, S=128 at 32-row tiles) with grouped
+        # heads under a full-size launch: the 8-warp rotated loop returned wrong rows on most
+        # calls.  Every autotune candidate is run by the first call, so this covers them all.
+        pytest.param(128, 8, 256, 32, 8, id="d128-s256"),
+        pytest.param(128, 5, 256, 28, 4, id="d128-s256-group7"),
+        pytest.param(64, 8, 256, 32, 8, id="d64-s256"),
+        pytest.param(128, 8, 128, 32, 8, id="d128-s128"),
+    ],
+)
+def test_gluon_noncausal_four_tile_range_is_repeatable_gfx950(
+    head_dim, batch, seqlen, num_heads_q, num_heads_kv
+):
+    device = _gfx950_device_for_test()
+    generator = torch.Generator(device=device).manual_seed(20261206)
+
+    for _ in range(12):
+        q, k, v = _make_gluon_runtime_inputs(
+            batch=batch,
+            seqlen_q=seqlen,
+            seqlen_kv=seqlen,
+            num_heads_q=num_heads_q,
+            num_heads_kv=num_heads_kv,
+            head_dim=head_dim,
+            qkv_format="bshd",
+            dtype=torch.bfloat16,
+            device=device,
+            generator=generator,
+        )
+        _require_exact_gfx950(q)
+        with torch.no_grad():
+            output_ref, lse_ref = _gluon_attention_fp32_reference(q, k, v, None, False)
+            with _pinned_gluon_backend():
+                output, lse = flash_attn_func(q, k, v, causal=False, return_lse=True)
+        torch.cuda.synchronize(device)
+
+        assert compute_snr(output_ref, output) > 40.0
+        torch.testing.assert_close(lse, lse_ref, rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.parametrize(
@@ -1387,6 +2210,164 @@ def test_flydsl_attention_backward_odd_rows(batch, seqlen_q, seqlen_kv, head_dim
     assert row_err.max() < 6e-2, f"dq row err {row_err.max():.4g} at (b, h, q) {worst}"
 
 
+def _mla_case(qkv_format, batch, seqlen, num_head, dtype=torch.bfloat16):
+    """q/k [b, s, h, 192] and v [b, s, h, 128] views over storage in ``qkv_format`` order."""
+    perm = {"sbhd": (1, 0, 2, 3), "bshd": (0, 1, 2, 3), "bhsd": (0, 2, 1, 3)}[qkv_format]
+    dims = {"b": batch, "s": seqlen, "h": num_head}
+
+    def make(d, requires_grad=True):
+        storage = torch.randn([dims[c] for c in qkv_format[:3]] + [d], device="cuda", dtype=dtype)
+        return storage.permute(*perm).requires_grad_(requires_grad)
+
+    return make(192), make(192), make(128), make(128, requires_grad=False)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()), reason="FlyDSL MLA attention is gfx950-only"
+)
+# DeepSeek-V3 / Kimi-K2 MLA head dims: long enough that the persistent forward and the banded dQ
+# images of the backward each run several tiles per head.
+@pytest.mark.parametrize("batch,seqlen,num_head", [(1, 4096, 16), (2, 2048, 8), (1, 8192, 4)])
+@pytest.mark.parametrize("qkv_format", ["sbhd", "bshd", "bhsd"])
+@pytest.mark.parametrize("backend", [None, BackendType.FLYDSL])
+def test_flydsl_gfx950_mla_attention(batch, seqlen, num_head, qkv_format, backend):
+    _check_mla_attention(batch, seqlen, num_head, qkv_format, backend, 192 ** (-0.5))
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()), reason="FlyDSL MLA attention is gfx950-only"
+)
+# DeepSeek-V3's YaRN scale (rotary factor 40, mscale_all_dim 1): baked into the forward.
+@pytest.mark.parametrize("qkv_format", ["sbhd", "bshd"])
+def test_flydsl_gfx950_mla_attention_softmax_scale(qkv_format):
+    mscale = 0.1 * math.log(40.0) + 1.0
+    _check_mla_attention(1, 4096, 16, qkv_format, BackendType.FLYDSL, mscale * mscale * 192 ** (-0.5))
+
+
+def _check_mla_attention(batch, seqlen, num_head, qkv_format, backend, scale):
+    torch.manual_seed(42)
+    q, k, v, dout = _mla_case(qkv_format, batch, seqlen, num_head)
+    # Unpinned, these shapes resolve to FlyDSL, not to aiter.
+    assert (
+        resolve_flash_attn_backend(
+            varlen=False, user_backend=None, q=q, k=k, v=v, causal=True, qkv_format=_infer_qkv_format(q, k, v)
+        )
+        == BackendType.FLYDSL
+    )
+
+    GlobalBackendManager.set_attn_backend(backend, PrecisionType.BF16_FP16_FP32)
+    try:
+        out, lse = flash_attn_func(q, k, v, softmax_scale=scale, causal=True, return_lse=True)
+    finally:
+        GlobalBackendManager.set_attn_backend(None, PrecisionType.BF16_FP16_FP32)
+    out.backward(dout)
+
+    q_ref, k_ref, v_ref = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    o_ref = attention_vanilla_forward_pytorch_ref_impl(q_ref, k_ref, v_ref, scale, True, "bshd")
+    o_ref.backward(dout)
+    # [B, H, S] natural-log LSE, as the aiter path returns it.
+    s = torch.einsum("bqhd,bkhd->bhqk", q.detach().float(), k.detach().float()) * scale
+    s = s.masked_fill(torch.ones(seqlen, seqlen, device="cuda", dtype=torch.bool).triu(1), float("-inf"))
+    lse_ref = torch.logsumexp(s, dim=-1)
+
+    snrs = {
+        "out": compute_snr(o_ref, out),
+        "lse": compute_snr(lse_ref, lse),
+        "dq": compute_snr(q_ref.grad, q.grad),
+        "dk": compute_snr(k_ref.grad, k.grad),
+        "dv": compute_snr(v_ref.grad, v.grad),
+    }
+    print(", ".join(f"{n}={x:.2f}" for n, x in snrs.items()))
+    for name, snr in snrs.items():
+        assert snr > 40, f"{name} snr too low: {snr:.2f}"
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()), reason="FlyDSL MLA attention is gfx950-only"
+)
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"causal": False},
+        {"seqlen": 1000},
+        {"deterministic": True},
+        {"window_size": (128, 0)},
+        {"dtype": torch.float16},
+        # Past the forward's persistent job packing.
+        {"batch": 129, "seqlen": 256},
+    ],
+)
+def test_flydsl_gfx950_mla_refuses_what_the_kernels_lack(kwargs):
+    kwargs = dict(kwargs)
+    seqlen = kwargs.pop("seqlen", 1024)
+    batch = kwargs.pop("batch", 1)
+    q, k, v, _ = _mla_case("sbhd", batch, seqlen, 2, dtype=kwargs.pop("dtype", torch.bfloat16))
+    call = {"causal": True, **kwargs}
+    assert not attention_impl.DenseAttnFwdFlydslBackend.can_handle(q=q, k=k, v=v, qkv_format="sbhd", **call)
+    with pytest.raises(ValueError, match="cannot handle the given inputs"):
+        resolve_flash_attn_backend(
+            varlen=False, user_backend=BackendType.FLYDSL, q=q, k=k, v=v, qkv_format="sbhd", **call
+        )
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()), reason="FlyDSL MLA attention is gfx950-only"
+)
+def test_flydsl_gfx950_mla_deterministic_misses_the_tune_cache(monkeypatch):
+    """A FlyDSL winner tuned without ``deterministic`` is not replayed for a deterministic call."""
+    torch.manual_seed(42)
+    q, k, v, dout = _mla_case("bshd", 1, 1024, 2)
+    flydsl = attention_impl.DenseAttnFwdFlydslBackend
+    cache = attention_impl.FlashAttnDenseDispatcher._cache
+    GlobalBackendManager.reset()
+    GlobalBackendManager.set_auto_tune(True)
+    try:
+        flash_attn_func(q, k, v, causal=True).backward(dout)
+        assert len(cache) == 1, "forward was not auto-tuned"
+        # Whichever backend won, make the warm entry the one deterministic runs cannot take.
+        for key in list(cache._cache):
+            cache.put(key, flydsl)
+        flydsl_calls = []
+        execute = flydsl.execute
+        monkeypatch.setattr(
+            flydsl, "execute", staticmethod(lambda **kw: flydsl_calls.append(1) or execute(**kw))
+        )
+        flash_attn_func(q, k, v, causal=True, deterministic=True).backward(dout)
+        assert not flydsl_calls, "the deterministic call reused the non-deterministic FlyDSL entry"
+    finally:
+        GlobalBackendManager.reset()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()), reason="FlyDSL MLA attention is gfx950-only"
+)
+@pytest.mark.parametrize("qkv_format", ["sbhd", "bshd"])
+def test_flydsl_gfx950_mla_attention_compile_fullgraph(qkv_format):
+    torch.manual_seed(42)
+    q, k, v, dout = _mla_case(qkv_format, 2, 1024, 4)
+
+    out_eager = flash_attn_func(q, k, v, causal=True)
+    grads_eager = torch.autograd.grad(out_eager, (q, k, v), dout)
+
+    torch._dynamo.reset()
+
+    @torch.compile(fullgraph=True)
+    def fn(q, k, v):
+        return flash_attn_func(q, k, v, causal=True)
+
+    out = fn(q, k, v)
+    grads = torch.autograd.grad(out, (q, k, v), dout)
+
+    assert out.shape == out_eager.shape and out.stride() == out_eager.stride()
+    torch.testing.assert_close(out, out_eager, rtol=0, atol=0)
+    for name, g, g_eager in zip(("dq", "dk", "dv"), grads, grads_eager):
+        assert g.shape == g_eager.shape, name
+        # dQ sums bf16 atomics, whose order varies run to run: two eager runs already differ by
+        # 59-62 dB (dQ vs an fp32 reference is ~46 dB), so dQ gets the looser bound.
+        bound = 50 if name == "dq" else 60
+        assert compute_snr(g_eager, g) > bound, f"{name} compiled vs eager snr {compute_snr(g_eager, g):.2f}"
+
+
 @pytest.mark.parametrize("qkv_format", ["bshd", "sbhd", "bhsd"])
 def test_attention_fake_kernel_strides(qkv_format):
     """Verify that torch.compile sees correct output strides for every qkv_format.
@@ -1487,6 +2468,7 @@ def _build_sparse_mla(cr, num_heads, seqlen, pool, topk_pool, seed=0):
     return q.contiguous(), kv.contiguous(), topk.to(torch.int32).contiguous(), sink, grad_out
 
 
+@pytest.mark.gfx1250  # every backend it can pick runs there (primus_turbo/flydsl/attention/gfx1250_sparse_mla)
 @pytest.mark.skipif(
     not (torch.cuda.is_available() and (is_gfx950() or is_gfx1250())),
     reason="sparse-MLA (flydsl) is gfx950 / gfx1250 only",
@@ -1549,6 +2531,109 @@ def test_sparse_mla_op(variant, cr, seqlen, backend, auto_tune):
         if auto_tune:
             assert len(SparseMlaFwdDispatcher._cache) == 1, "forward was not auto-tuned"
             assert len(SparseMlaBwdDispatcher._cache) == 1, "backward was not auto-tuned"
+    finally:
+        GlobalBackendManager.reset()
+
+
+def _sparse_mla_snr_blocked(ref, out, block_elems=1 << 26):
+    """``compute_snr`` over blocks of rows: a 4 GiB operand is compared without a full-size copy."""
+    ref, out = ref.reshape(ref.shape[0], -1), out.reshape(out.shape[0], -1)
+    rows = max(1, block_elems // ref.shape[1])
+    signal = torch.zeros((), dtype=torch.float64, device=ref.device)
+    noise = torch.zeros_like(signal)
+    for start in range(0, ref.shape[0], rows):
+        r, o = ref[start : start + rows].double(), out[start : start + rows].double()
+        signal += r.pow(2).sum()
+        noise += (r - o).pow(2).sum()
+    return (10 * torch.log10(signal / (noise + 1e-12))).item()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
+    reason="the buffers that reach 4 GiB here belong to the gfx950 flydsl kernels",
+)
+@pytest.mark.parametrize(
+    "variant, cr, seqlen",
+    [
+        ("flash", 128, 16384),  # interm, 4 GiB: fused kernel, banded and pool gathers
+        ("flash", 0, 58368),  # q / dq, 4.008 GiB: forward and fused kernels; interm, 7 GiB: banded gather
+        ("pro", 0, 29184),  # q / dq, 4.008 GiB: forward, dQ and dKV-interm kernels
+        ("pro", 4, 16384),  # dS / P, 4.5 GiB: dQ and dKV-interm kernels
+        ("flash", 512, 32768),  # interm, 6 GiB, with a pool the closed-form gather cannot span: CSR gather
+    ],
+)
+def test_sparse_mla_op_4gib_buffers(variant, cr, seqlen):
+    """Pinned FLYDSL on shapes where one kernel buffer reaches 4 GiB. A buffer resource holds a
+    32-bit size, so a kernel that addresses the whole tensor through one resource reads zeros or
+    drops its stores there, without an error."""
+    d = SPARSE_MLA_HEAD_DIM
+    num_heads = SPARSE_MLA_VARIANTS[variant][0]
+    pool, topk_pool, _ = _sparse_mla_topk(variant, cr, seqlen)
+    scale = 1.0 / math.sqrt(d)
+    q, kv, topk_idx, sink, grad_out = _build_sparse_mla(cr, num_heads, seqlen, pool, topk_pool)
+
+    out_ref, lse_ref = sparse_mla_fwd_triton(q, kv, topk_idx, attn_sink=sink, kv_lora_rank=d, scale=scale)
+    refs = (out_ref,) + sparse_mla_bwd_triton(
+        q, kv, out_ref, grad_out, topk_idx, lse_ref, attn_sink=sink, kv_lora_rank=d, scale=scale
+    )
+
+    GlobalBackendManager.set_sparse_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
+    try:
+        for t in (q, kv, sink):
+            t.requires_grad_(True)
+        out = sparse_mla_func(q, kv, topk_idx, attn_sink=sink, kv_lora_rank=d, scale=scale)
+        outs = (out,) + torch.autograd.grad(out, (q, kv, sink), grad_out)
+        for name, ref, got in zip(("fwd", "dq", "dkv", "dsink"), refs, outs):
+            assert _sparse_mla_snr_blocked(ref, got) > 40.0, f"op {name} SNR <= 40 at a 4 GiB buffer"
+    finally:
+        GlobalBackendManager.reset()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
+    reason="the kv size limit belongs to the gfx950 flydsl kernels",
+)
+def test_sparse_mla_op_kv_of_4gib():
+    """A kv of 4 GiB is outside the gfx950 flydsl kernels, which gather its rows through one
+    buffer resource: the op takes TRITON for it, and a pinned FLYDSL refuses it."""
+    d, d_qk, num_heads, tokens, topk = (
+        SPARSE_MLA_HEAD_DIM,
+        SPARSE_MLA_HEAD_DIM + SPARSE_MLA_ROPE_DIM,
+        64,
+        1024,
+        128,
+    )
+    num_kv = (1 << 32) // (d_qk * 2) + 1
+    scale = 1.0 / math.sqrt(d)
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    q = torch.zeros(tokens, num_heads, d_qk, device="cuda", dtype=torch.bfloat16)
+    q[..., :d] = torch.randn(tokens, num_heads, d, generator=gen, device="cuda", dtype=torch.bfloat16)
+    kv = torch.zeros(num_kv, 1, d_qk, device="cuda", dtype=torch.bfloat16)
+    for start in range(0, num_kv, 1 << 18):
+        rows = min(1 << 18, num_kv - start)
+        kv[start : start + rows, 0, :d] = torch.randn(
+            rows, d, generator=gen, device="cuda", dtype=torch.bfloat16
+        )
+    # Rows on both sides of the 4 GiB offset.
+    topk_idx = torch.randint(0, num_kv, (tokens, topk), generator=gen, device="cuda").to(torch.int32)
+    grad_out = torch.randn(tokens, num_heads, d, generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    out_ref, lse_ref = sparse_mla_fwd_triton(q, kv, topk_idx, kv_lora_rank=d, scale=scale)
+    refs = (out_ref,) + sparse_mla_bwd_triton(
+        q, kv, out_ref, grad_out, topk_idx, lse_ref, kv_lora_rank=d, scale=scale
+    )[:2]
+
+    q.requires_grad_(True)
+    kv.requires_grad_(True)
+    out = sparse_mla_func(q, kv, topk_idx, kv_lora_rank=d, scale=scale)
+    outs = (out,) + torch.autograd.grad(out, (q, kv), grad_out)
+    for name, ref, got in zip(("fwd", "dq", "dkv"), refs, outs):
+        assert _sparse_mla_snr_blocked(ref, got) > 60.0, f"op {name} SNR <= 60 with a 4 GiB kv"
+
+    GlobalBackendManager.set_sparse_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
+    try:
+        with pytest.raises(ValueError, match="cannot handle the given inputs"):
+            sparse_mla_func(q, kv, topk_idx, kv_lora_rank=d, scale=scale)
     finally:
         GlobalBackendManager.reset()
 

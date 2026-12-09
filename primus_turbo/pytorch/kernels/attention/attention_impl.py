@@ -34,6 +34,12 @@ from primus_turbo.pytorch.kernels.attention.attention_aiter_impl import (
     attention_aiter_forward_impl,
     attention_aiter_varlen_forward_impl,
 )
+from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx950_mla_impl import (
+    flash_attn_flydsl_gfx950_mla_forward_bshd_impl,
+    flash_attn_flydsl_gfx950_mla_forward_impl,
+    flydsl_gfx950_mla_unsupported_reason,
+    mla_bshd_native,
+)
 from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_impl import (
     flash_attn_flydsl_gfx1250_forward_impl,
     flydsl_gfx1250_unsupported_reason,
@@ -225,12 +231,13 @@ def _flydsl_gfx1250_ok(
 ) -> bool:
     """Eligibility for FlyDSL's gfx1250 kernels, two families told apart by head dims: the
     DeepSeek-V3 MLA kernels (primus_turbo/flydsl/attention/gfx1250_mla, qk 192 / v 128) and the
-    head-dim-128 GQA kernels (primus_turbo/flydsl/attention/gfx1250).
+    head-dim-64/128 GQA kernels (primus_turbo/flydsl/attention/gfx1250).
 
     Both take bf16 in any byte order (the tensors are [b, s, h, d]-shaped) and no dropout, bias,
-    ALiBi, sink, sliding window or returned softmax; the shape rules (sequence multiples, sizes,
-    sq <= skv when causal) and the flydsl release are each family's own, asked rather than
-    restated.
+    ALiBi, sink or returned softmax; the GQA kernels also take a causal sliding window
+    (window_size (left, 0), or (left, -1) with causal, whose right bound causal makes 0), the
+    MLA kernels none. The shape rules (sequence multiples, sizes, sq <= skv when causal) and the
+    flydsl release are each family's own, asked rather than restated.
     """
     if k is None or v is None or any(t.ndim != 4 for t in (q, k, v)):
         return False
@@ -238,26 +245,27 @@ def _flydsl_gfx1250_ok(
         return False
     if sink is not None:
         return False
-    # No sliding window: full attention, or plain causal (which may arrive as (-1, 0)).
+    # No window on the right: full attention, plain causal (which may arrive as (-1, 0)), or a
+    # causal sliding window (left, 0).
     wl, wr = int(window_size[0]), int(window_size[1])
-    if wl >= 0 or wr > 0:
+    if wr > 0:
         return False
     if softmax_scale is not None and (not isinstance(softmax_scale, Real) or isinstance(softmax_scale, bool)):
         return False
     if is_mla_head_dims(q, k, v):
-        return flydsl_gfx1250_mla_unsupported_reason(q, k, v, bool(causal)) is None
+        return wl < 0 and flydsl_gfx1250_mla_unsupported_reason(q, k, v, bool(causal)) is None
     # A right bound of 0 is a causal mask, so it needs causal=True.
     if wr == 0 and not causal:
         return False
     if not all(t.device == q.device and t.dtype == q.dtype for t in (k, v)):
         return False
-    return flydsl_gfx1250_unsupported_reason(q, k, v, bool(causal)) is None
+    return flydsl_gfx1250_unsupported_reason(q, k, v, bool(causal), wl) is None
 
 
 class DenseAttnFwdFlydslBackend(KernelBackend):
     """FlyDSL dense attention: the gfx950 kernels (sbhd storage, head dim 64/128) on MI355X; on
-    MI455X (gfx1250) the DeepSeek-V3 MLA kernels (qk 192 / v 128) and the head-dim-128 GQA kernels,
-    both in any byte order."""
+    MI455X (gfx1250) the DeepSeek-V3 MLA kernels (qk 192 / v 128) and the head-dim-64/128 GQA
+    kernels (with the causal sliding window), both in any byte order."""
 
     @staticmethod
     def can_handle(
@@ -289,14 +297,28 @@ class DenseAttnFwdFlydslBackend(KernelBackend):
                 sink,
                 return_softmax,
             )
-        # The gfx950 kernels are sbhd only: they are compiled to address that order and take the
-        # [s,b,h,d] view of these [b,s,h,d]-shaped tensors with no copy. Everything else goes to
-        # aiter.
-        if k is None or v is None or not _sbhd_layout(q, qkv_format):
-            return False
         # These kernels never materialise the dropout softmax matrix, so a caller that asked
         # for it has to go to aiter, which does.
-        if return_softmax:
+        if k is None or v is None or return_softmax:
+            return False
+        if is_mla_head_dims(q, k, v):
+            # The DeepSeek-V3 MLA head dims (qk 192 / v 128) have their own kernels, compiled for
+            # contiguous bshd and for contiguous sbhd; the op layer copies any other byte order.
+            return (
+                get_device_compute_capability() == _GFX950
+                and dropout_p == 0.0
+                and bias is None
+                and alibi_slopes is None
+                and sink is None
+                and flydsl_gfx950_mla_unsupported_reason(
+                    q, k, v, causal, window_size, softmax_scale, kwargs.get("deterministic", False)
+                )
+                is None
+            )
+        # The other gfx950 kernels are sbhd only: they are compiled to address that order and take
+        # the [s,b,h,d] view of these [b,s,h,d]-shaped tensors with no copy. Everything else goes
+        # to aiter.
+        if not _sbhd_layout(q, qkv_format):
             return False
         if not _gqa_group_ok(q.shape[2], k.shape[2], q.shape[3]) or not _sink_ok(sink, q.shape[2]):
             return False
@@ -308,10 +330,18 @@ class DenseAttnFwdFlydslBackend(KernelBackend):
             if is_mla_head_dims(q, k, v):
                 out, lse, _ = flash_attn_flydsl_gfx1250_mla_forward_impl(q, k, v, softmax_scale, causal)
             else:
-                out, lse = flash_attn_flydsl_gfx1250_forward_impl(q, k, v, softmax_scale, causal)
+                out, lse = flash_attn_flydsl_gfx1250_forward_impl(
+                    q, k, v, softmax_scale, causal, int(window_size[0])
+                )
+            return (out, lse) if return_lse else out
+        if is_mla_head_dims(q, k, v) and mla_bshd_native(q, k, v):
+            out, lse = flash_attn_flydsl_gfx950_mla_forward_bshd_impl(q, k, v, softmax_scale)
             return (out, lse) if return_lse else out
         # Under autotune, off the op layer's path, so the sbhd view is taken here too.
         q, k, v = (t.permute(1, 0, 2, 3) for t in (q, k, v))
+        if is_mla_head_dims(q, k, v):
+            out, lse = flash_attn_flydsl_gfx950_mla_forward_impl(q, k, v, softmax_scale)
+            return (out, lse) if return_lse else out
         return flash_attn_sbhd_flydsl_forward_impl(
             q,
             k,
@@ -397,7 +427,7 @@ class DenseAttnFwdTritonBackend(KernelBackend):
     """Portable Triton attention: no CK, no aiter, no arch-specific extension.
 
     The general dense backend on gfx1250 -- FlyDSL there covers only the DeepSeek-V3 MLA head
-    dims and bf16 head_dim 128 without sink or window (q and k each at most 1 GiB), HipKittens
+    dims and bf16 head_dim 64/128 without sink (q and k each at most 1 GiB), HipKittens
     targets another arch, and the aiter path reaches CK, whose fmha backward rejects the call at
     runtime after the forward has succeeded. Its gate is narrow by construction, matching what
     the kernel asserts.
@@ -475,7 +505,10 @@ class DenseAttnFwdGluonBackend(KernelBackend):
             return False
         if q.dtype not in (torch.float16, torch.bfloat16) or q.dtype != k.dtype or q.dtype != v.dtype:
             return False
-        if k.shape != v.shape or q.shape[0] != k.shape[0] or q.shape[-1] != k.shape[-1]:
+        if q.shape[0] != k.shape[0] or q.shape[-1] != k.shape[-1]:
+            return False
+        # V may be narrower than Q/K (it rides zero-padded to their head dim), not wider.
+        if k.shape[:-1] != v.shape[:-1] or not 0 < v.shape[-1] <= k.shape[-1]:
             return False
 
         batch, seqlen_q, num_heads_q, head_dim = q.shape
@@ -488,6 +521,18 @@ class DenseAttnFwdGluonBackend(KernelBackend):
             return False
         if not all(_gluon_layout_ok(t, qkv_format) for t in (q, k, v)):
             return False
+        if needs_backward:
+            # The backward kernel covers a subset of the forward's inputs, and the pair must
+            # run on one backend: a forward that will need gradients is taken only inside it.
+            from .attention_gluon_impl import (
+                flash_attn_gluon_backward_unsupported_reason,
+            )
+
+            reason = flash_attn_gluon_backward_unsupported_reason(
+                q, k, v, softmax_scale, causal, kwargs.get("deterministic", False)
+            )
+            if reason is not None:
+                return False
         return (
             dropout_p == 0.0
             and (
@@ -500,7 +545,6 @@ class DenseAttnFwdGluonBackend(KernelBackend):
             and window_size == (-1, -1)
             and not return_softmax
             and (not causal or seqlen_q <= seqlen_kv)
-            and not needs_backward
         )
 
     @staticmethod
@@ -565,6 +609,8 @@ class FlashAttnDenseDispatcher(AutoKernelDispatcher):
             dropout_p != 0.0,
             bias is not None,
             alibi_slopes is not None,
+            # The gfx950 MLA kernels have no deterministic path.
+            bool(kwargs.get("deterministic", False)),
         )
 
 

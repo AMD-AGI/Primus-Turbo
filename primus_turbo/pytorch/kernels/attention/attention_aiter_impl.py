@@ -21,6 +21,7 @@ from primus_turbo.common.aiter_utils import (
     raise_aiter_missing,
 )
 from primus_turbo.pytorch.core.backend import KernelBackend, _format_kwargs
+from primus_turbo.pytorch.core.utils import is_gfx942
 
 _AITER_ATTN_KERNELS = None
 
@@ -173,7 +174,7 @@ class AttnFwdAiterBackend(KernelBackend):
                 causal, window_size_left, window_size_right
             )
 
-            out, softmax_lse, S_dmask, philox_seed, philox_offset = _get_aiter_attn_kernels()[
+            out, softmax_lse, S_dmask, philox_seed, philox_offset, *aiter_extra = _get_aiter_attn_kernels()[
                 "triton_flash_attn_forward"
             ](
                 q,
@@ -192,9 +193,104 @@ class AttnFwdAiterBackend(KernelBackend):
                 max_seqlen_k,
                 sink=sink,
             )
+            # Older aiter returns the five values above; aiter >= v0.1.30 appends rng_state, which is
+            # None for the default MHA implementation. Anything else is an unreviewed aiter change.
+            assert aiter_extra in ([], [None]), (
+                "Unexpected return from aiter's Triton flash-attention forward; "
+                "update this unpacking for the installed aiter version."
+            )
             rng_state = torch.tensor([philox_seed, philox_offset], dtype=torch.int64, device="cpu")
 
         return out, softmax_lse, S_dmask, rng_state
+
+
+def _gfx942_gqa_hd64_bf16_atomic_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dropout_p: float,
+    causal: bool,
+    window_size_left: int,
+    window_size_right: int,
+    bias: Optional[torch.Tensor],
+    alibi_slopes: Optional[torch.Tensor],
+    deterministic: bool,
+    is_v3_atomic_fp32: bool,
+) -> bool:
+    """Whether a backward with bf16 atomics (``is_v3_atomic_fp32=False``) is a gfx942 GQA problem with head dim 64,
+    which aiter's assembly kernels run but its Python entry point sends to CK.
+
+    ``_flash_attn_backward`` admits the head-dim-64 bf16-atomic assembly kernels only when ``dk``'s batch stride
+    over ``k``'s equals ``nhead_q / nhead_k``, which a GQA ``dk`` (shaped like ``k``) never meets, so on gfx942 the
+    backward of every GQA model with head dim 64 runs the slower CK pipeline. ``fmha_v3_bwd`` itself expands dk/dv
+    for GQA and falls back to CK when no assembly kernel fits."""
+    return (
+        not is_v3_atomic_fp32
+        and is_gfx942()
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.size(-1) == k.size(-1) == v.size(-1) == 64
+        and q.size(2) != k.size(2)
+        and q.size(1) == k.size(1)
+        and q.size(1) % 64 == 0
+        and dropout_p == 0.0
+        and bias is None
+        and alibi_slopes is None
+        and not deterministic
+        and window_size_left == -1
+        and window_size_right in ((0, -1) if causal else (-1,))
+    )
+
+
+def _gfx942_gqa_hd64_bf16_atomic_backward(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    softmax_lse: torch.Tensor,
+    dq: torch.Tensor,
+    dk: torch.Tensor,
+    dv: torch.Tensor,
+    softmax_scale: float,
+    causal: bool,
+    how_v3_bf16_cvt: int,
+    rng_state: Optional[torch.Tensor],
+) -> None:
+    """The backward of :func:`_gfx942_gqa_hd64_bf16_atomic_bwd`'s problems on ``fmha_v3_bwd``, written into dq/dk/dv.
+    The kernel reads and writes contiguous bshd; dq starts at zero, since it accumulates into it."""
+    from aiter.ops.mha import fmha_v3_bwd
+
+    qc, kc, vc, oc, doc = (t.contiguous() for t in (q, k, v, out, dout))
+    dq_c = torch.zeros_like(qc)
+    dk_c = dk if dk.is_contiguous() else torch.empty_like(kc)
+    dv_c = dv if dv.is_contiguous() else torch.empty_like(vc)
+    fmha_v3_bwd(
+        doc,
+        qc,
+        kc,
+        vc,
+        oc,
+        softmax_lse,
+        0.0,
+        softmax_scale,
+        causal,
+        -1,
+        0 if causal else -1,
+        False,
+        False,
+        how_v3_bf16_cvt,
+        dq_c,
+        dk_c,
+        dv_c,
+        None,
+        rng_state,
+        None,
+    )
+    dq.copy_(dq_c)
+    if dk_c is not dk:
+        dk.copy_(dk_c)
+    if dv_c is not dv:
+        dv.copy_(dv_c)
 
 
 class AttnBwdAiterBackend(KernelBackend):
@@ -262,7 +358,24 @@ class AttnBwdAiterBackend(KernelBackend):
         dsink: Optional[torch.Tensor] = None,
         qkv_format: Optional[str] = "bshd",
     ):
-        if sink is None:
+        if sink is None and _gfx942_gqa_hd64_bf16_atomic_bwd(
+            q,
+            k,
+            v,
+            dropout_p,
+            causal,
+            window_size_left,
+            window_size_right,
+            bias,
+            alibi_slopes,
+            deterministic,
+            is_v3_atomic_fp32,
+        ):
+            _gfx942_gqa_hd64_bf16_atomic_backward(
+                dout, q, k, v, out, softmax_lse, dq, dk, dv, softmax_scale, causal, how_v3_bf16_cvt, rng_state
+            )
+            result = None
+        elif sink is None:
             result = _get_aiter_attn_kernels()["flash_attn_backward"](
                 dout,
                 q,
