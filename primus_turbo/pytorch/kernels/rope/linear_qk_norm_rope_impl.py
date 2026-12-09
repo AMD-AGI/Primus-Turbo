@@ -64,7 +64,9 @@ def linear_qk_norm_rope_check(x, weight, bias, gamma_q, gamma_k, freqs_cos, freq
 
 
 @torch.library.custom_op("primus_turbo::linear_qk_norm_rope_proj", mutates_args=(), device_types="cuda")
-def linear_qk_norm_rope_proj(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]) -> torch.Tensor:
+def linear_qk_norm_rope_proj(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
+) -> torch.Tensor:
     """``x @ weight.T + bias`` by ``F.linear``: the bias is added in the GEMM's epilogue, so the output holds it."""
     return F.linear(x, weight, bias)
 
