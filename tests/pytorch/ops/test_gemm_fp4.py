@@ -21,7 +21,11 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensor,
     QuantizedTensorPair,
 )
-from primus_turbo.pytorch.ops.gemm_fp4 import FP4GemmMXFunction, gemm_fp4
+from primus_turbo.pytorch.ops.gemm_fp4 import (
+    GEMM_FP4_KEPT_OPS,
+    FP4GemmMXFunction,
+    gemm_fp4,
+)
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
     ACCUM_DENSE_SHAPE,
     _det_seed,
@@ -639,6 +643,59 @@ def test_gemm_fp4_mx_untraced_cases_break_the_graph(kw, monkeypatch):
     assert len(calls) == 1
     gemm_fp4(a, b, False, True, torch.bfloat16, _mx4_config())
     assert len(calls) == 1
+
+
+def _gemm_calls_under_selective_checkpointing(fn, a0, b0, grad_c, op_names, keep):
+    """Forward and backward of ``fn(a, b)`` under a selective-checkpoint policy that keeps the outputs of ``op_names``
+    (or recomputes everything): the number of ``op_names`` calls, and (out, a.grad, b.grad)."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch.utils.checkpoint import (
+        CheckpointPolicy,
+        checkpoint,
+        create_selective_checkpoint_contexts,
+    )
+
+    ops = {getattr(torch.ops.primus_turbo, n.split("::")[1]).default for n in op_names}
+
+    def policy(ctx, op, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE if keep and op in ops else CheckpointPolicy.PREFER_RECOMPUTE
+
+    class _Count(TorchDispatchMode):
+        n = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            self.n += func in ops
+            return func(*args, **(kwargs or {}))
+
+    a = a0.clone().requires_grad_(True)
+    b = b0.clone().requires_grad_(True)
+    with _Count() as count:
+        c = checkpoint(
+            fn, a, b, use_reentrant=False, context_fn=lambda: create_selective_checkpoint_contexts(policy)
+        )
+        c.backward(grad_c)
+    return count.n, (c.detach(), a.grad, b.grad)
+
+
+def test_gemm_fp4_kept_ops_skip_the_forward_gemm_in_the_recompute():
+    """With GEMM_FP4_KEPT_OPS in a selective-checkpoint policy, the backward's recompute runs no forward GEMM (one
+    GEMM call fewer than recomputing everything); the output and both gradients are bit-identical either way."""
+    _skip_unless_traced_mx4()
+    assert GEMM_FP4_KEPT_OPS == ("primus_turbo::gemm_fp4_impl",)
+    config = _mx4_config()
+    a0 = torch.randn(384, 512, dtype=torch.bfloat16, device="cuda")
+    b0 = torch.randn(256, 512, dtype=torch.bfloat16, device="cuda")
+    grad_c = torch.randn(384, 256, dtype=torch.bfloat16, device="cuda")
+
+    def fn(a, b):
+        return gemm_fp4(a, b, False, True, torch.bfloat16, config)
+
+    kept, got = _gemm_calls_under_selective_checkpointing(fn, a0, b0, grad_c, GEMM_FP4_KEPT_OPS, keep=True)
+    recomputed, expected = _gemm_calls_under_selective_checkpointing(
+        fn, a0, b0, grad_c, GEMM_FP4_KEPT_OPS, keep=False
+    )
+    assert kept >= 1 and kept == recomputed - 1
+    _assert_bitwise_equal(got, expected)
 
 
 def test_gemm_fp4_mx_captures_and_replays_under_cuda_graphs():
