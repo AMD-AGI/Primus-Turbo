@@ -122,6 +122,10 @@ def _alloc(P, C, dev):
 # PRIMUS_OSS_MOE_QG=1 (MX): the dispatch gather + dual quant (x / dy) runs as the persistent Gluon kernel
 # (swiglu_mx_moe_gluon._qg_kernel, 0.20 vs 0.32 ms at the EP1 pool) instead of _mx_dual_kernel. Same bytes.
 _QG = __import__("os").environ.get("PRIMUS_OSS_MOE_QG", "0") in ("1", "2")
+# PRIMUS_OSS_MOE_MX8_QG=1 (MX, with PRIMUS_OSS_MOE_QG): the gather + dual quant by TDM gather (gluon/quantization/
+# mx8_moe_gluon.mx8_quant_gather). PRIMUS_OSS_MOE_MX8_SW=1: the SwiGLU fwd / bwd quants on mx8_moe_gluon. Same bytes.
+_MX8_QG = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_QG", "0") == "1"
+_MX8_SW = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_SW", "0") == "1"
 
 
 def mx_quant_dual(x, P, rowmap, preal, tw=None, cpad=None):
@@ -133,6 +137,12 @@ def mx_quant_dual(x, P, rowmap, preal, tw=None, cpad=None):
     q, s, qT, sT = _alloc(P, C, x.device)
     if _QG and x.dtype == torch.bfloat16 and tw is None:  # MX only (TW: the Triton kernel is faster)
         from primus_turbo.gluon.quantization.swiglu_mx_moe_gluon import gl_quant_gather
+
+        if _MX8_QG and x.data_ptr() % 16 == 0 and (x.stride(0) * 2) % 16 == 0:
+            from primus_turbo.gluon.quantization.mx8_moe_gluon import mx8_quant_gather
+
+            mx8_quant_gather(x, P, rowmap, preal, C, q, s, qT, sT)
+            return q, s, qT, sT
 
         gl_quant_gather(x, P, rowmap, preal, C, q, s, qT, sT, tw=tw)
         return q, s, qT, sT
@@ -176,6 +186,11 @@ def mx_swiglu_fwd_dual(l1, w, activation, preal, tw=None):
     P, I2 = l1.shape
     I = I2 // 2
     q, s, qT, sT = _alloc(P, I, l1.device)
+    if _MX8_SW and tw is None:
+        from primus_turbo.gluon.quantization.mx8_moe_gluon import mx8_swiglu_fwd
+
+        mx8_swiglu_fwd(l1, w, (alpha, off, glo, ghi, ucl), preal, q, s, qT, sT)
+        return q, s, qT, sT
     if _GLSW:
         from primus_turbo.gluon.quantization.swiglu_mx_moe_gluon import gl_swiglu_fwd
 
@@ -231,6 +246,11 @@ def mx_swiglu_bwd_dual(d_act, l1, w, activation, preal, tw=None):
     P, I = d_act.shape
     q, s, qT, sT = _alloc(P, 2 * I, d_act.device)
     gw = torch.empty((P, I // 128), device=d_act.device, dtype=torch.float32)
+    if _MX8_SW and tw is None:
+        from primus_turbo.gluon.quantization.mx8_moe_gluon import mx8_swiglu_bwd
+
+        mx8_swiglu_bwd(d_act, l1, w, (alpha, off, glo, ghi, ucl), preal, q, s, qT, sT, gw)
+        return q, s, qT, sT, gw
     if _GLSW:
         from primus_turbo.gluon.quantization.swiglu_mx_moe_gluon import gl_swiglu_bwd
 

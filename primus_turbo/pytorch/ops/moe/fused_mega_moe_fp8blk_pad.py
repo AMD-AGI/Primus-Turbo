@@ -78,6 +78,10 @@ _VK_KWIN_EVEN = __import__("os").environ.get("PRIMUS_OSS_MOE_VK_KWIN_EVEN", "0")
 _VK_NB4096 = int(__import__("os").environ.get("PRIMUS_OSS_MOE_VK_NB", "3"))
 _VK_GM4096 = int(__import__("os").environ.get("PRIMUS_OSS_MOE_VK_GM", "0"))
 _EVEN_SHAPES = set()
+# PRIMUS_OSS_MOE_MX8_WG=1 (MX + WG_DIRECT + VK_KWIN_EVEN, forced-even windows of a multiple of 512 tokens): the expert
+# wgrads run as the Gluon grouped MXFP8 GEMM (gluon/gemm/grouped_gemm_mxfp8_wgrad: dsv4up main loop with plain-layout
+# scale loads, 2x2 CTA clusters) instead of the FlyDSL vk kernel; same main_grad semantics, bit-identical C.
+_MX8_WG = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_WG", "0") == "1"
 
 
 def note_even_routing(T: int, K: int, E: int) -> None:
@@ -89,6 +93,11 @@ _FUSE_TW = __import__("os").environ.get("PRIMUS_OSS_MOE_FUSE_TW", "0") == "1"
 # PRIMUS_OSS_MOE_FAST_ROUTE=1: the pool-table build runs on chunks of up to 1024 routes (<= 256 chunks), so its
 # one-program offset scan is over [<=256, E] instead of [R / 128, E] (~0.1 ms per call at R = 131072). Same tables.
 _FAST_ROUTE = __import__("os").environ.get("PRIMUS_OSS_MOE_FAST_ROUTE", "0") == "1"
+# PRIMUS_OSS_MOE_MX8_WREF (MX, default 0): the expert-weight quant runs as the persistent Gluon TDM kernel
+# (gluon/quantization/mx8_moe_gluon.mx8_w_refresh, same bytes). "1": the per-backward transposed copy (NO_QT) only;
+# "2": one pass at refresh writes both copies (the transposed one kept in the cache, ~0.9 GB per layer even with
+# PRIMUS_MOE_FP8_NO_QT); "3": both copies by the new kernel, two passes (no extra memory).
+_MX8_WREF = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_WREF", "0")
 
 
 # PRIMUS_OSS_MOE_WQ_WARPS (default 8): warps of the TW / block weight-cache kernels (_wpad_kernel, _qt_from_q_kernel)
@@ -314,7 +323,16 @@ class PaddedFP8BlockWeightCache(_B.FP8BlockWeightCache):
         if _MX:
             from primus_turbo.triton.quantization.quantization_mx_moe_kernel import mx_w
 
-            mx_w(w, self.q, self.s, self.qT, self.sT, self.N, self.K, self.NP, self.KP, self.split)  # qT None: q only
+            if _MX8_WREF in ("2", "3"):
+                from primus_turbo.gluon.quantization.mx8_moe_gluon import mx8_w_refresh
+
+                if _MX8_WREF == "2" and self.qT is None:
+                    split, NP, KP = self.split, self.NP, self.KP
+                    self.qT = torch.empty((split, E, KP, NP // split), device=w.device, dtype=_FP8)
+                    self.sT = torch.empty((split, E, KP, NP // split // MX), device=w.device, dtype=torch.uint8)
+                mx8_w_refresh(w, self.q, self.s, self.qT, self.sT, self.N, self.K, self.NP, self.KP, self.split)
+            else:
+                mx_w(w, self.q, self.s, self.qT, self.sT, self.N, self.K, self.NP, self.KP, self.split)  # qT None: q only
             self.valid = True
             return
         amp = w
@@ -349,7 +367,12 @@ class PaddedFP8BlockWeightCache(_B.FP8BlockWeightCache):
             from primus_turbo.triton.quantization.quantization_mx_moe_kernel import mx_w
 
             _B._materialize(self.weight)
-            mx_w(self.weight.detach(), None, None, qT, sT, self.N, self.K, NP, KP, split)
+            if _MX8_WREF in ("1", "3"):
+                from primus_turbo.gluon.quantization.mx8_moe_gluon import mx8_w_refresh
+
+                mx8_w_refresh(self.weight.detach(), None, None, qT, sT, self.N, self.K, NP, KP, split)
+            else:
+                mx_w(self.weight.detach(), None, None, qT, sT, self.N, self.K, NP, KP, split)
         else:
             _qt_from_q_kernel[(NP // 128, KP // 128, E)](self.q, self.s, qT, sT, NP, KP, SPLIT=split,
                                                           num_warps=_WQ_WARPS)
@@ -468,6 +491,16 @@ def _wgrad_direct(w, lhs, rhs, lhs_s, rhs_s, poffs, n, k, accumulate, split, win
         return None
     E, N, K = w.shape
     halfp, half = (n // 2, N // 2) if split == 2 else (n, N)
+    if _MX8_WG and _MX and even is not None and even % 512 == 0 and even >= 1024 and K <= k and half <= halfp:
+        from primus_turbo.gluon.gemm.grouped_gemm_mxfp8_wgrad import mx8_wgrad_auto
+
+        # expert g's window is exactly [g even, (g+1) even) (the kernel's window is static)
+        torch._assert_async(((poffs[1:] - poffs[:-1]) == even).all() & (poffs[0] == 0))
+        beta = 0.0 if main_grad_first_write(w) else 1.0
+        mx8_wgrad_auto(lhs, rhs, lhs_s, rhs_s, poffs, even, mg, beta, halfp, half, K)
+        w._primus_main_grad_sumsq_fresh = False
+        w.grad_added_to_main_grad = True
+        return _get_dummy_wgrad(w.shape, w.dtype)
     tm, tn = 256, 256
     # every padded tile must hold real rows / columns (the clipped TDM box must not be empty)
     if halfp % tm or half <= halfp - tm or K <= k - tn or K > k:
