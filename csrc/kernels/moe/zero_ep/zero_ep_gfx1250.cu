@@ -1035,7 +1035,9 @@ __device__ __forceinline__ void combine_reduce(const Args &a, const uint4 *y, in
         combine_reduce_rows(a, y, s, t, part, local, tm, base);
     if (s == a.me)
         return;
+#if defined(__gfx1250__)
     asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#endif
     __syncthreads();
     if (t < T && part == 0 && lane == 0)
         __hip_atomic_store(a.hits + (size_t) s * a.Tmax + t, (uint32_t) a.epoch << 1 | (local != 0),
