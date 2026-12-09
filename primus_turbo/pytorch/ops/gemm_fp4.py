@@ -29,7 +29,11 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl import (
 from primus_turbo.pytorch.ops.quantization import quantize_fp4_with_trans
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
-__all__ = ["gemm_fp4"]
+__all__ = ["gemm_fp4", "GEMM_FP4_KEPT_OPS"]
+
+# The forward GEMM of ``gemm_fp4`` as a ``torch.ops`` path, eager and compiled. A selective activation-checkpoint policy
+# that keeps this op's output recomputes only the quantize kernels, not the GEMM.
+GEMM_FP4_KEPT_OPS = ("primus_turbo::gemm_fp4_impl",)
 
 
 def _fp4_recipes(preshuffle: bool, gradient_sr: bool) -> dict:
