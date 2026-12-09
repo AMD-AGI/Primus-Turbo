@@ -7,6 +7,7 @@
 #include <torch/extension.h>
 
 #include "extensions.h"
+#include "zero_collective/zero_collective.hpp"
 #include "zero_ep/zero_ep.hpp"
 
 namespace primus_turbo::pytorch {
@@ -383,6 +384,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("overflow_flag", &zero_ep::Dispatcher::overflow_flag)
         .def("destroy", &zero_ep::Dispatcher::destroy)
         .def_static("ctrl_bytes", &zero_ep::Dispatcher::ctrl_bytes);
+
+    // ********* Zero* collective GEMMs (device-issued SDMA pushes) *********
+    auto zero_collective_module =
+        m.def_submodule("zero_collective", "Zero* collective GEMMs: SDMA pushes posted by the GPU");
+    pybind11::class_<zero_collective::Poster>(zero_collective_module, "Poster")
+        .def(pybind11::init<const std::string &, int64_t>())
+        .def("post", &zero_collective::Poster::post)
+        .def("join", &zero_collective::Poster::join)
+        .def("queue_state", &zero_collective::Poster::queue_state)
+        .def("num_queues", &zero_collective::Poster::num_queues)
+        .def("destroy", &zero_collective::Poster::destroy);
 #endif
 
     // ********* Runtime *********

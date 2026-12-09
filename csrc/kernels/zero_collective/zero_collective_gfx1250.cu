@@ -1,0 +1,213 @@
+/***************************************************************************************************
+ * Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+ *
+ * See LICENSE for license information.
+ **************************************************************************************************/
+
+// One post: a kernel with one block per SDMA queue. Block i waits until its engine finished the
+// previous post (the FENCE that ends every post writes the post's sequence number into done[i]),
+// then writes the packets of its pieces, (j, c) = piece i, i + Q, ... of the chunk-major list:
+//   [POLL_REGMEM counter c == counter_target]                with counters
+//   COPY_LINEAR x ceil(chunk_bytes / kMaxCopyBytes)          src -> peer j's destination
+//   FENCE flag value -> peer j's flag of piece c
+// then a FENCE of the sequence number into done[i], the write pointer and the doorbell. Every queue
+// gets the done FENCE, also without pieces, so join waits on all of them.
+//
+// Counters: the host tracks the absolute target (every call adds the same tile count per chunk);
+// the poll does not read the counter itself. The GEMM that bumps them runs after the post kernel
+// on the stream. The previous-post wait keeps the next post, and with it the next GEMM, behind
+// every still-running poll, so a poll's equality target is not passed by a later call's bumps.
+#include "primus_turbo/zero_collective.h"
+
+#include "kernels/sdma/sdma_queue.cuh"
+
+#include <algorithm>
+#include <memory>
+
+namespace primus_turbo::zero_collective {
+
+using namespace primus_turbo::sdma;
+
+namespace {
+
+constexpr int      kThreads      = 64;
+constexpr uint64_t kMaxCopyBytes = 64ull << 20;
+constexpr uint64_t kRingBytes    = 4ull << 20;
+constexpr uint32_t kPollInterval = 0x10;
+
+struct PostArgs {
+    DeviceQueue *dq;
+    uint32_t    *done;
+    int          Q;
+    uint32_t     seq;
+    uint32_t     flag;
+    uint32_t     pieces; // COPY_LINEAR packets per (peer, chunk)
+    Push         p;
+};
+
+__device__ __forceinline__ uint64_t load_sys(const uint64_t *p) {
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ uint32_t load_sys(const uint32_t *p) {
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ void store_sys(uint64_t *p, uint64_t v) {
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ bool reached(uint32_t v, uint32_t target) {
+    return (int32_t) (v - target) >= 0;
+}
+
+// Dwords of one piece's packets.
+__host__ __device__ __forceinline__ uint64_t piece_dwords(bool poll, uint32_t pieces) {
+    return (poll ? kPollDwords : 0) + (uint64_t) pieces * kCopyDwords + kFenceDwords;
+}
+
+__global__ void __launch_bounds__(kThreads) post_kernel(PostArgs a) {
+    __shared__ uint64_t start_dw;
+    const int           i     = blockIdx.x;
+    const Push         &p     = a.p;
+    const int           total = p.num_peers * p.chunks;
+    const int           n     = total > i ? (total - i + a.Q - 1) / a.Q : 0;
+    const bool          poll  = p.counters != 0;
+    const uint64_t      item  = piece_dwords(poll, a.pieces);
+    const uint64_t      bytes = (n * item + kFenceDwords) * 4;
+    const DeviceQueue  &q     = a.dq[i];
+    if (threadIdx.x == 0) {
+        while (!reached(load_sys(a.done + i), a.seq - 1))
+            __builtin_amdgcn_s_sleep(8);
+        const uint64_t w = q.w;
+        while (w + bytes - load_sys(q.rptr) > q.ring_bytes)
+            __builtin_amdgcn_s_sleep(8);
+        start_dw = w / 4;
+    }
+    __syncthreads();
+    const uint64_t s    = start_dw;
+    const uint64_t mask = q.ring_bytes / 4 - 1;
+    for (uint64_t x = threadIdx.x; x < (uint64_t) n * a.pieces; x += kThreads) {
+        const int      k  = (int) (x / a.pieces);
+        const uint64_t pc = x % a.pieces;
+        const int      it = i + k * a.Q;
+        const int      c = it / p.num_peers, j = it % p.num_peers;
+        const uint64_t off   = c * p.chunk_bytes + pc * kMaxCopyBytes;
+        const uint64_t left  = p.chunk_bytes - pc * kMaxCopyBytes;
+        const uint64_t piece = left < kMaxCopyBytes ? left : kMaxCopyBytes;
+        put_copy_linear(q.ring, s + k * item + (poll ? kPollDwords : 0) + pc * kCopyDwords, mask,
+                        p.src + j * p.src_peer_stride + off, p.dst[j] + off, (uint32_t) piece);
+    }
+    for (int k = threadIdx.x; k < n; k += kThreads) {
+        const int      it = i + k * a.Q;
+        const int      c = it / p.num_peers, j = it % p.num_peers;
+        const uint64_t at = s + k * item;
+        if (poll) {
+            const uint64_t ctr = p.counters + c * 8ull;
+            put_poll_regmem(q.ring, at, mask, ctr, p.counter_target, ~0u, kPollEqual,
+                            kPollInterval);
+        }
+        put_fence(q.ring, at + item - kFenceDwords, mask, p.flag[j] + c * 8ull, a.flag);
+    }
+    if (threadIdx.x == 0)
+        put_fence(q.ring, s + n * item, mask, (uint64_t) (a.done + i), a.seq);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint64_t w = s * 4 + bytes;
+        store_sys(q.wptr, w);
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        store_sys(q.doorbell, w);
+        a.dq[i].w = w;
+    }
+}
+
+__global__ void join_kernel(const uint32_t *done, int Q, uint32_t seq) {
+    if ((int) threadIdx.x < Q)
+        while (!reached(load_sys(done + threadIdx.x), seq))
+            __builtin_amdgcn_s_sleep(8);
+}
+
+} // namespace
+
+class Poster {
+public:
+    Poster(const std::string &owner, int num_queues) : Q(num_queues) {
+        PRIMUS_TURBO_CHECK(Q >= 1 && Q <= kMaxQueues, "num_queues ", Q);
+        int device;
+        PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device));
+        pool = queue_pool(owner, device, Q, kRingBytes);
+        // The engines write it and the kernels poll it: uncached, so a CU load does not keep a
+        // stale line of an earlier post. The FENCE that writes it uses L2 BYPASS (see put_fence).
+        PRIMUS_TURBO_CHECK_HIP(
+            hipExtMallocWithFlags((void **) &done, kMaxQueues * 4, hipDeviceMallocUncached));
+        PRIMUS_TURBO_CHECK_HIP(hipMemset(done, 0, kMaxQueues * 4));
+        PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
+    }
+    ~Poster() {
+        (void) hipDeviceSynchronize();
+        (void) hipFree(done);
+    }
+
+    int                        Q;
+    uint32_t                   seq  = 0;
+    uint32_t                  *done = nullptr;
+    std::shared_ptr<QueuePool> pool;
+};
+
+Poster *create(const std::string &owner, int num_queues) {
+    return new Poster(owner, num_queues);
+}
+
+void destroy(Poster *poster) {
+    delete poster;
+}
+
+int num_queues(const Poster *poster) {
+    return poster->Q;
+}
+
+void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream) {
+    PRIMUS_TURBO_CHECK(push.num_peers >= 1 && push.num_peers <= kMaxPeers, "num_peers ",
+                       push.num_peers);
+    PRIMUS_TURBO_CHECK(push.chunks >= 1 && push.chunks <= kMaxChunks, "chunks ", push.chunks);
+    PRIMUS_TURBO_CHECK(push.chunk_bytes > 0, "chunk_bytes ", push.chunk_bytes);
+    PRIMUS_TURBO_CHECK(!push.counters || push.counter_target > 0,
+                       "a push gated on counters needs counter_target > 0");
+    PostArgs a{};
+    a.dq                     = poster->pool->dq;
+    a.done                   = poster->done;
+    a.Q                      = poster->Q;
+    a.seq                    = ++poster->seq;
+    a.flag                   = flag_value;
+    a.pieces                 = (uint32_t) ((push.chunk_bytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
+    a.p                      = push;
+    const uint64_t per_queue = (push.num_peers * push.chunks + a.Q - 1) / a.Q;
+    const uint64_t bytes =
+        (per_queue * piece_dwords(push.counters != 0, a.pieces) + kFenceDwords) * 4;
+    PRIMUS_TURBO_CHECK(bytes <= kRingBytes, "a post needs ", bytes, " bytes of a ", kRingBytes,
+                       "-byte SDMA ring; use more queues or fewer pieces");
+    post_kernel<<<a.Q, kThreads, 0, stream>>>(a);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void join(Poster *poster, hipStream_t stream) {
+    join_kernel<<<1, kMaxQueues, 0, stream>>>(poster->done, poster->Q, poster->seq);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+std::vector<QueueState> queue_state(const Poster *poster) {
+    uint32_t    done[kMaxQueues];
+    hipStream_t side;
+    PRIMUS_TURBO_CHECK_HIP(hipStreamCreateWithFlags(&side, hipStreamNonBlocking));
+    PRIMUS_TURBO_CHECK_HIP(
+        hipMemcpyAsync(done, poster->done, poster->Q * 4, hipMemcpyDefault, side));
+    PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(side));
+    PRIMUS_TURBO_CHECK_HIP(hipStreamDestroy(side));
+    std::vector<QueueState> out;
+    for (int i = 0; i < poster->Q; i++) {
+        const DeviceQueue q = poster->pool->queues[i]->device_queue();
+        out.push_back({__atomic_load_n(q.rptr, __ATOMIC_ACQUIRE),
+                       __atomic_load_n(q.wptr, __ATOMIC_ACQUIRE), done[i]});
+    }
+    return out;
+}
+
+} // namespace primus_turbo::zero_collective

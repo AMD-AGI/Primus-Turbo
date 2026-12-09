@@ -52,17 +52,17 @@
 // before the arrival word). The routing of e (counts, lists, metadata) stays valid until every
 // rank consumed e: the next dispatch of that parity waits for it.
 #include "primus_turbo/zero_ep.h"
-#include "sdma_queue.cuh"
 
+#include "kernels/sdma/sdma_queue.cuh"
 #include "udna1/common/common.cuh"
 
 #include <algorithm>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace primus_turbo::zero_ep {
+
+using namespace primus_turbo::sdma;
 
 namespace {
 
@@ -1339,47 +1339,6 @@ __global__ void __launch_bounds__(kThreads) combine_final_kernel(Args a, uint4 *
     }
 }
 
-// The SDMA queues of a device, shared by its engines (one per MoE layer, say): the engines post
-// on one stream, so the write pointer of each queue (in dq) advances in order.
-struct QueuePool {
-    std::vector<std::unique_ptr<SdmaQueue>> queues;
-    DeviceQueue                            *dq         = nullptr;
-    uint64_t                                ring_bytes = 0;
-    ~QueuePool() {
-        (void) hipDeviceSynchronize();
-        queues.clear();
-        (void) hipFree(dq);
-    }
-};
-
-std::shared_ptr<QueuePool> queue_pool(int device, int num_queues, uint64_t ring_bytes) {
-    static std::mutex                                              mu;
-    static std::map<std::pair<int, int>, std::weak_ptr<QueuePool>> pools;
-    std::lock_guard<std::mutex>                                    lock(mu);
-    std::weak_ptr<QueuePool> &slot = pools[{device, num_queues}];
-    if (auto pool = slot.lock()) {
-        PRIMUS_TURBO_CHECK(pool->ring_bytes >= ring_bytes, "the SDMA queues of device ", device,
-                           " have ", pool->ring_bytes, "-byte rings, an engine needs ", ring_bytes);
-        return pool;
-    }
-    // Opened once per process and never closed: queue creation fails after a close and reopen.
-    static const HSAKMT_STATUS kfd = hsaKmtOpenKFD();
-    PRIMUS_TURBO_CHECK_HSAKMT(kfd);
-    const uint32_t node = kfd_node_of(device);
-    auto           pool = std::make_shared<QueuePool>();
-    pool->ring_bytes    = ring_bytes;
-    std::vector<DeviceQueue> dq;
-    for (int i = 0; i < num_queues; i++) {
-        pool->queues.emplace_back(new SdmaQueue(node, i % 16, ring_bytes));
-        dq.push_back(pool->queues.back()->device_queue());
-    }
-    PRIMUS_TURBO_CHECK_HIP(hipMalloc(&pool->dq, sizeof(DeviceQueue) * num_queues));
-    PRIMUS_TURBO_CHECK_HIP(
-        hipMemcpy(pool->dq, dq.data(), sizeof(DeviceQueue) * num_queues, hipMemcpyHostToDevice));
-    slot = pool;
-    return pool;
-}
-
 } // namespace
 
 class Engine {
@@ -1406,7 +1365,9 @@ public:
             (uint64_t) c.max_tokens * c.num_topk / c.num_queues + c.num_experts;
         const uint64_t ring_bytes = std::max<uint64_t>(
             4ull << 20, 1ull << (64 - __builtin_clzll(rows_per_queue * kCopyDwords * 8)));
-        pool = queue_pool(device, c.num_queues, ring_bytes);
+        // The engines of a device share its SDMA queues: they post on one stream, so the write
+        // pointer of each queue advances in order.
+        pool = queue_pool("zero_ep", device, c.num_queues, ring_bytes);
         a.dq = pool->dq;
         PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.idx, (size_t) c.num_experts * c.max_tokens * 4));
         PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.cnt, (2 * c.num_experts + 2) * 4));

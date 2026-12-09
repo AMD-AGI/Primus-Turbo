@@ -12,24 +12,35 @@
 
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <tuple>
+#include <vector>
 
 #include "primus_turbo/macros.h"
 
-namespace primus_turbo::zero_ep {
+namespace primus_turbo::sdma {
 
-// Packet layouts as in ROCr's BlitSdmaV6 / the Linux SDMA 7.x headers.
-constexpr uint32_t kOpCopy = 1, kSubopCopyLinear = 0, kOpFence = 5, kOpAtomic = 10,
-                   kAtomicAdd64 = 47;
-constexpr uint32_t kScopeSys    = 3;
-constexpr uint32_t kCopyDwords = 7, kFenceDwords = 4, kAtomicDwords = 8;
+// Packet layouts as in ROCr's BlitSdmaV6 / the Linux SDMA 7.x headers (sdma_v7_1_0_pkt_open.h).
+constexpr uint32_t kOpCopy = 1, kSubopCopyLinear = 0, kOpFence = 5, kOpPollRegmem = 8,
+                   kOpAtomic = 10, kAtomicAdd64 = 47;
+// Per-packet cache policy when CPV is set. The engines' UTCL1 default write policy is BYPASS, but
+// a FENCE / POLL with CPV clear still lands in an L2 the CUs of another XCD do not snoop; BYPASS
+// (or NOA) with CPV set makes the write / poll go to memory, which a system-scope CU load then
+// sees. COPY_LINEAR's npd DW carries the same codes in its src / dst cache-policy fields.
+constexpr uint32_t kCacheBypass = 3;
+constexpr uint32_t kCopyDwords = 7, kFenceDwords = 4, kPollDwords = 6, kAtomicDwords = 8;
+constexpr uint32_t kPollEqual = 3;
 
 // Packets are written at dword index `at` of the ring modulo its size (`mask` = ring dwords - 1): a
 // packet may straddle the end of the ring, so the ring never needs NOP padding.
 __device__ __forceinline__ void put_copy_linear(uint32_t *ring, uint64_t at, uint64_t mask,
                                                 uint64_t src, uint64_t dst, uint32_t bytes) {
-    ring[at & mask]       = kOpCopy | (kSubopCopyLinear << 8) | (1u << 28); // npd: DW2 has scopes
+    ring[at & mask]       = kOpCopy | (kSubopCopyLinear << 8) | (1u << 28); // npd: DW2 has policies
     ring[(at + 1) & mask] = bytes - 1;
-    ring[(at + 2) & mask] = (kScopeSys << 18) | (kScopeSys << 26); // dst [19:18], src [27:26]
+    ring[(at + 2) & mask] = (kCacheBypass << 18) | (kCacheBypass << 26); // dst [19:18], src [27:26]
     ring[(at + 3) & mask] = (uint32_t) src;
     ring[(at + 4) & mask] = (uint32_t) (src >> 32);
     ring[(at + 5) & mask] = (uint32_t) dst;
@@ -37,18 +48,33 @@ __device__ __forceinline__ void put_copy_linear(uint32_t *ring, uint64_t at, uin
 }
 
 // Writes v to addr after the packets before it. Like an atomic to another GPU, it holds the engine
-// for a round trip to the target (~4 us).
+// for a round trip to the target (~4 us). CPV + L2 BYPASS: a CU polling addr must see this write.
 __device__ __forceinline__ void put_fence(uint32_t *ring, uint64_t at, uint64_t mask, uint64_t addr,
                                           uint32_t v) {
-    ring[at & mask]       = kOpFence;
+    ring[at & mask]       = kOpFence | (kCacheBypass << 24) | (1u << 28); // l2_policy, cpv
     ring[(at + 1) & mask] = (uint32_t) addr;
     ring[(at + 2) & mask] = (uint32_t) (addr >> 32);
     ring[(at + 3) & mask] = v;
 }
 
+// The engine holds the queue until (dword at addr & cmp_mask) `func` ref, rereading memory every
+// `interval` and forever (retry count 0xfff). CPV + BYPASS: a CU's system-scope store must be
+// visible to the poll (e.g. a GEMM tile counter that gates the next COPY).
+__device__ __forceinline__ void put_poll_regmem(uint32_t *ring, uint64_t at, uint64_t mask,
+                                                uint64_t addr, uint32_t ref, uint32_t cmp_mask,
+                                                uint32_t func, uint32_t interval) {
+    ring[at & mask] = kOpPollRegmem | (func << 28) | (1u << 31) | (kCacheBypass << 20) |
+                      (1u << 24); // mem_poll, cpv
+    ring[(at + 1) & mask] = (uint32_t) addr & ~3u;
+    ring[(at + 2) & mask] = (uint32_t) (addr >> 32);
+    ring[(at + 3) & mask] = ref;
+    ring[(at + 4) & mask] = cmp_mask;
+    ring[(at + 5) & mask] = (0xfffu << 16) | (interval & 0xffff);
+}
+
 __device__ __forceinline__ void put_atomic_add64(uint32_t *ring, uint64_t at, uint64_t mask,
                                                  uint64_t addr, uint64_t v) {
-    ring[at & mask]       = kOpAtomic | (kScopeSys << 20) | (kAtomicAdd64 << 25);
+    ring[at & mask]       = kOpAtomic | (kCacheBypass << 20) | (kAtomicAdd64 << 25);
     ring[(at + 1) & mask] = (uint32_t) addr;
     ring[(at + 2) & mask] = (uint32_t) (addr >> 32);
     ring[(at + 3) & mask] = (uint32_t) v;
@@ -134,4 +160,50 @@ inline uint32_t kfd_node_of(int device) {
     PRIMUS_TURBO_ERROR("no KFD node for HIP device ", device, " (", bus, ")");
 }
 
-} // namespace primus_turbo::zero_ep
+// SDMA queues of a device, queue i on engine i % 16, with their DeviceQueue array in device memory.
+// The kernels posting on a pool must run in one stream order, so that the write pointer of each
+// queue (in dq) advances in order.
+struct QueuePool {
+    std::vector<std::unique_ptr<SdmaQueue>> queues;
+    DeviceQueue                            *dq         = nullptr;
+    uint64_t                                ring_bytes = 0;
+    ~QueuePool() {
+        (void) hipDeviceSynchronize();
+        queues.clear();
+        (void) hipFree(dq);
+    }
+};
+
+// The pool `owner` uses on `device`, shared by every user of the same owner and queue count (the
+// engines of ZeroEP, say, which all post on one stream). Separate owners get separate queues.
+inline std::shared_ptr<QueuePool> queue_pool(const std::string &owner, int device, int num_queues,
+                                             uint64_t ring_bytes) {
+    static std::mutex                                                            mu;
+    static std::map<std::tuple<std::string, int, int>, std::weak_ptr<QueuePool>> pools;
+    std::lock_guard<std::mutex>                                                  lock(mu);
+    std::weak_ptr<QueuePool> &slot = pools[{owner, device, num_queues}];
+    if (auto pool = slot.lock()) {
+        PRIMUS_TURBO_CHECK(pool->ring_bytes >= ring_bytes, "the ", owner, " SDMA queues of device ",
+                           device, " have ", pool->ring_bytes, "-byte rings, ", ring_bytes,
+                           " needed");
+        return pool;
+    }
+    // Opened once per process and never closed: queue creation fails after a close and reopen.
+    static const HSAKMT_STATUS kfd = hsaKmtOpenKFD();
+    PRIMUS_TURBO_CHECK_HSAKMT(kfd);
+    const uint32_t node = kfd_node_of(device);
+    auto           pool = std::make_shared<QueuePool>();
+    pool->ring_bytes    = ring_bytes;
+    std::vector<DeviceQueue> dq;
+    for (int i = 0; i < num_queues; i++) {
+        pool->queues.emplace_back(new SdmaQueue(node, i % 16, ring_bytes));
+        dq.push_back(pool->queues.back()->device_queue());
+    }
+    PRIMUS_TURBO_CHECK_HIP(hipMalloc(&pool->dq, sizeof(DeviceQueue) * num_queues));
+    PRIMUS_TURBO_CHECK_HIP(
+        hipMemcpy(pool->dq, dq.data(), sizeof(DeviceQueue) * num_queues, hipMemcpyHostToDevice));
+    slot = pool;
+    return pool;
+}
+
+} // namespace primus_turbo::sdma

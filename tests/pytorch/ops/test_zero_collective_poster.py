@@ -1,0 +1,191 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The Zero* SDMA poster (``csrc/kernels/zero_collective``) on one GPU: local buffers stand in for the
+peers' banks and flags, so the packets the GPU writes (COPY_LINEAR, FENCE, POLL_REGMEM), the queue
+assignment and the ring's wrap are checked without a second rank.
+"""
+
+import time
+
+import pytest
+import torch
+
+from primus_turbo.pytorch.core.utils import is_gfx1250
+
+
+def _module():
+    try:
+        import primus_turbo.pytorch._C.zero_collective as module
+    except ImportError:
+        return None
+    return module
+
+
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx1250() and _module() is not None),
+    reason="the Zero* SDMA poster needs a gfx1250 build and GPU",
+)
+
+
+class _Poster:
+    """The poster with its post count, so that a wait can time out with the queues' state instead of
+    hanging the stream."""
+
+    def __init__(self, name, num_queues=8):
+        self.poster = _module().Poster(f"test_zero_collective_poster/{name}", num_queues)
+        self.posts = 0
+
+    def post(self, src, chunks, chunk_bytes, dst, flags, value, src_peer_stride=0, counters=None, add=0):
+        self.poster.post(
+            chunks,
+            src.data_ptr(),
+            src_peer_stride,
+            chunk_bytes,
+            [d.data_ptr() for d in dst],
+            [f.data_ptr() for f in flags],
+            0 if counters is None else counters.data_ptr(),
+            add,
+            value,
+        )
+        self.posts += 1
+
+    def state(self):
+        """(engine read pointer, published write pointer, completed post) per queue."""
+        return self.poster.queue_state()
+
+    def join(self, timeout=30.0):
+        start = time.monotonic()
+        while any(done != self.posts for _, _, done, *_ in self.state()):
+            if time.monotonic() - start > timeout:
+                pytest.fail(
+                    f"SDMA queues not done with post {self.posts} after {timeout}s: {self.state()}, "
+                    f"stream idle: {torch.cuda.current_stream().query()}"
+                )
+            time.sleep(0.001)
+        self.poster.join()
+        torch.cuda.synchronize()
+
+
+def _bytes(*shape, seed):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    return torch.randint(0, 256, shape, dtype=torch.uint8, device="cuda", generator=gen)
+
+
+@pytest.mark.parametrize("num_queues", [1, 3, 8])
+@pytest.mark.parametrize("peers,chunks", [(1, 1), (3, 4), (7, 5)])
+def test_pieces_and_flags(num_queues, peers, chunks):
+    """Every (peer, piece) lands where it belongs, from its own source, and raises its flag."""
+    chunk = 65_552  # not a power of two
+    src = _bytes(peers, chunks * chunk, seed=peers * 10 + chunks)
+    dst = torch.zeros_like(src)
+    flags = torch.zeros(peers, chunks, dtype=torch.int64, device="cuda")
+    poster = _Poster(f"pieces{num_queues}", num_queues)
+    poster.post(src, chunks, chunk, list(dst), list(flags), 7, src_peer_stride=chunks * chunk)
+    poster.join()
+    assert torch.equal(dst, src)
+    assert (flags == 7).all()
+
+
+def test_pieces_split_into_packets():
+    """A piece above the per-packet limit goes as several COPY_LINEAR packets."""
+    chunk = (200 << 20) + 4096
+    src = _bytes(2 * chunk, seed=3)
+    dst = torch.zeros_like(src)
+    flags = torch.zeros(2, dtype=torch.int64, device="cuda")
+    poster = _Poster("split", 2)
+    poster.post(src, 2, chunk, [dst], [flags], 11)
+    poster.join()
+    assert torch.equal(dst, src)
+    assert (flags == 11).all()
+
+
+def test_counter_gate():
+    """Piece c waits in its engine until counter c's low dword equals the absolute target."""
+    peers, chunks, chunk, start, add = 2, 3, 1 << 20, 1000, 5
+    src = _bytes(chunks * chunk, seed=4)
+    dst = torch.zeros(peers, chunks * chunk, dtype=torch.uint8, device="cuda")
+    flags = torch.zeros(peers, chunks, dtype=torch.int64, device="cuda")
+    counters = torch.full((chunks,), start, dtype=torch.int64, device="cuda")
+    poster = _Poster("gate", 4)
+    poster.post(src, chunks, chunk, list(dst), list(flags), 9, counters=counters, add=start + add)
+    torch.cuda.synchronize()
+
+    def landed():
+        time.sleep(0.05)
+        f = flags.cpu()
+        return [bool((f[:, c] == 9).all()) for c in range(chunks)], [
+            bool((f[:, c] != 0).any()) for c in range(chunks)
+        ]
+
+    done, any_flag = landed()
+    assert not any(any_flag), "copies started before their counters moved"
+    assert not dst.any()
+    counters[0] += add - 1
+    torch.cuda.synchronize()
+    assert not any(landed()[1]), "a piece started below its counter target"
+    counters[0] += 1
+    counters[2] += add
+    torch.cuda.synchronize()
+    done, any_flag = landed()
+    assert done == [True, False, True] and not any_flag[1]
+    counters[1] += add
+    torch.cuda.synchronize()
+    poster.join()
+    assert torch.equal(dst, src.expand(peers, -1))
+    assert (flags == 9).all()
+
+
+def test_ring_wraps():
+    """Enough posts to go round each queue's ring several times, without a host sync in between."""
+    peers, chunks, chunk = 7, 64, 256
+    srcs = [_bytes(chunks * chunk, seed=100 + i) for i in range(2)]
+    dst = torch.zeros(peers, chunks * chunk, dtype=torch.uint8, device="cuda")
+    flags = torch.zeros(peers, chunks, dtype=torch.int64, device="cuda")
+    poster = _Poster("wrap", 8)
+    posts = 4000  # ~2.5 KB of packets per queue and post, a 4 MB ring
+    for i in range(1, posts + 1):
+        poster.post(srcs[i % 2], chunks, chunk, list(dst), list(flags), i)
+    poster.join()
+    assert (flags == posts).all()
+    assert torch.equal(dst, srcs[posts % 2].expand(peers, -1))
+
+
+def test_join_orders_source_reuse():
+    """After join, the stream may overwrite the source: the copies have read it."""
+    chunk = 32 << 20
+    src = _bytes(chunk, seed=5)
+    want = src.clone()
+    dst = torch.zeros(3, chunk, dtype=torch.uint8, device="cuda")
+    flags = torch.zeros(3, 1, dtype=torch.int64, device="cuda")
+    poster = _Poster("join", 3)
+    poster.post(src, 1, chunk, list(dst), list(flags), 1)
+    poster.poster.join()
+    src.zero_()
+    poster.join()
+    assert torch.equal(dst, want.expand(3, -1))
+
+
+def test_stream_join():
+    """The path of the Zero* ops: post and join on the stream with no host wait in between, so the
+    join kernel polls while the engines still write the queues' completion words."""
+    chunk = 65_552
+    poster = _Poster("stream_join", 3)
+    for i, (peers, chunks) in enumerate([(1, 1), (3, 1), (3, 4), (3, 4), (7, 5), (7, 5)]):
+        src = _bytes(peers, chunks * chunk, seed=200 + i)
+        dst = torch.zeros_like(src)
+        flags = torch.zeros(peers, chunks, dtype=torch.int64, device="cuda")
+        poster.post(src, chunks, chunk, list(dst), list(flags), i + 1, src_peer_stride=chunks * chunk)
+        poster.poster.join()
+        joined = torch.cuda.Event()
+        joined.record()
+        start = time.monotonic()
+        while not joined.query():
+            if time.monotonic() - start > 10:
+                pytest.fail(f"the stream join of post {i + 1} is not done after 10 s: {poster.state()}")
+            time.sleep(0.001)
+        assert torch.equal(dst, src)
+        assert (flags == i + 1).all()

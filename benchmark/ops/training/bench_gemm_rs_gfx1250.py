@@ -16,12 +16,13 @@ median of iterations, max over ranks):
     rs        RCCL ``reduce_scatter_tensor`` of its result alone (default algorithm)
     sum       gemm + rs
     serial    the GEMM, then the RCCL reduce-scatter
-    fused     ``gemm_rs_sdma`` (the copies on the copy engines) or, with ``--op cu``, ``gemm_rs_cu``
-              (the GEMM's tiles store the peers' partials themselves)
+    fused     ``gemm_rs_sdma`` (the copies on the copy engines, issued by the host), with ``--op zero``
+              ``zero_gemm_rs`` (issued by the GPU) or, with ``--op cu``, ``gemm_rs_cu`` (the GEMM's
+              tiles store the peers' partials themselves)
     speedup   serial / fused
 
-With ``--breakdown`` also ``fgemm``, the fused launches with no waiting and no copies, and (sdma)
-``fcomm``, the copies alone.
+With ``--breakdown`` also ``fgemm``, the fused launches with no waiting and no copies, and (sdma,
+zero) ``fcomm``, the copies alone.
 
     torchrun --nproc_per_node 4 benchmark/ops/training/bench_gemm_rs_gfx1250.py
 """
@@ -39,6 +40,7 @@ from primus_turbo.flydsl.fused_collective_gemm.gfx1250.gemm_rs_kernel import (
     gemm_rs_cu,
     gemm_rs_sdma,
 )
+from primus_turbo.flydsl.fused_collective_gemm.gfx1250.zero_collective_gemm import zero_gemm_rs
 
 # (name, hidden = output features, row-parallel input features before the TP split)
 LAYERS = {
@@ -94,7 +96,7 @@ def bench_shape(S, N, K, group, op, kwargs, breakdown):
     t["speedup"] = t["serial"] / t["fused"]
     if breakdown:
         t["fgemm"] = timeit(lambda: fused("gemm"), group)
-        t["fcomm"] = timeit(lambda: fused("comm"), group) if op is gemm_rs_sdma else float("nan")
+        t["fcomm"] = timeit(lambda: fused("comm"), group) if op is not gemm_rs_cu else float("nan")
     return t
 
 
@@ -106,14 +108,24 @@ def main():
     parser.add_argument(
         "--seq", nargs="+", type=int, default=[16384, 32768], help="tokens of the whole sequence"
     )
-    parser.add_argument("--op", choices=("sdma", "cu"), default="sdma", help="the fused op")
+    parser.add_argument("--op", choices=("sdma", "zero", "cu"), default="sdma", help="the fused op")
     parser.add_argument(
-        "--chunks", type=int, default=None, help="sdma: launches and copies per peer (default: the op's)"
+        "--chunks",
+        type=int,
+        default=None,
+        help="sdma, zero: launches and copies per peer (default: the op's)",
+    )
+    parser.add_argument(
+        "--num-queues", type=int, default=None, help="zero: SDMA queues per rank (default: the op's)"
     )
     parser.add_argument("--json", action="store_true", help="also print one JSON line per shape (rank 0)")
     parser.add_argument("--breakdown", action="store_true", help="also time the fused GEMM and copies alone")
     args = parser.parse_args()
-    op, kwargs = (gemm_rs_cu, {}) if args.op == "cu" else (gemm_rs_sdma, dict(chunks=args.chunks))
+    op, kwargs = {
+        "sdma": (gemm_rs_sdma, dict(chunks=args.chunks)),
+        "zero": (zero_gemm_rs, dict(chunks=args.chunks, num_queues=args.num_queues)),
+        "cu": (gemm_rs_cu, {}),
+    }[args.op]
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
     dist.init_process_group("nccl")

@@ -15,7 +15,8 @@ median of iterations, max over ranks):
     ag        RCCL ``all_gather_into_tensor`` alone (default algorithm)
     sum       gemm + ag
     serial    RCCL all-gather, then the GEMM
-    fused     ``ag_gemm_sdma`` (the all-gather on the copy engines) or, with ``--op cu``, ``ag_gemm_cu``
+    fused     ``ag_gemm_sdma`` (the all-gather on the copy engines, issued by the host), with
+              ``--op zero`` ``zero_ag_gemm`` (issued by the GPU) or, with ``--op cu``, ``ag_gemm_cu``
               (on compute units of the GEMM's launch)
     speedup   serial / fused
 
@@ -38,6 +39,7 @@ from primus_turbo.flydsl.fused_collective_gemm.gfx1250.ag_gemm_kernel import (
     ag_gemm_cu,
     ag_gemm_sdma,
 )
+from primus_turbo.flydsl.fused_collective_gemm.gfx1250.zero_collective_gemm import zero_ag_gemm
 
 # (name, hidden, column-parallel output features before the TP split)
 LAYERS = {
@@ -106,9 +108,12 @@ def main():
     parser.add_argument(
         "--seq", nargs="+", type=int, default=[16384, 32768], help="tokens of the whole sequence"
     )
-    parser.add_argument("--op", choices=("sdma", "cu"), default="sdma", help="the fused op")
+    parser.add_argument("--op", choices=("sdma", "zero", "cu"), default="sdma", help="the fused op")
     parser.add_argument(
-        "--chunks", type=int, default=None, help="sdma: pieces per peer push (default: the op's)"
+        "--chunks", type=int, default=None, help="sdma, zero: pieces per peer push (default: the op's)"
+    )
+    parser.add_argument(
+        "--num-queues", type=int, default=None, help="zero: SDMA queues per rank (default: the op's)"
     )
     parser.add_argument("--num-push", type=int, default=None, help="pushing workgroups (default: the op's)")
     parser.add_argument(
@@ -120,11 +125,11 @@ def main():
     parser.add_argument("--json", action="store_true", help="also print one JSON line per shape (rank 0)")
     parser.add_argument("--breakdown", action="store_true", help="also time the fused GEMM and pushes alone")
     args = parser.parse_args()
-    op, kwargs = (
-        (ag_gemm_cu, dict(num_push=args.num_push))
-        if args.op == "cu"
-        else (ag_gemm_sdma, dict(chunks=args.chunks, head=args.head, num_push=args.num_push))
-    )
+    op, kwargs = {
+        "sdma": (ag_gemm_sdma, dict(chunks=args.chunks, head=args.head, num_push=args.num_push)),
+        "zero": (zero_ag_gemm, dict(chunks=args.chunks, num_queues=args.num_queues)),
+        "cu": (ag_gemm_cu, dict(num_push=args.num_push)),
+    }[args.op]
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
     dist.init_process_group("nccl")
