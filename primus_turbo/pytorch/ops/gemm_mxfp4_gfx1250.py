@@ -246,3 +246,104 @@ class MXFP4MlpGfx1250Function(torch.autograd.Function):
 def mlp_mxfp4_gfx1250(x, w1, w2, out_dtype, fuse_wgrad_accum_pattern=None):
     """fc2(silu(x W1[:I]^T) * (x W1[I:]^T)) for x [M, K], w1 [2I, K] (gate rows first), w2 [N, I]."""
     return MXFP4MlpGfx1250Function.apply(x, w1, w2, out_dtype, fuse_wgrad_accum_pattern)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# PRIMUS_TURBO_MXFP4_PAD=1: Linears whose features the Gluon GEMM cannot take as they are (e.g. GPT-OSS hidden 2880) run
+# zero-padded to multiples of 1024: Y = ([X | 0] . W_p^T)[:, :N], dX = ([dY | 0] . W_p)[:, :K], and the wgrad is one
+# grouped-kernel launch whose TDM store is clipped to [N, K] (straight into main_grad when fused). Zero padding leaves
+# every product unchanged.
+# ---------------------------------------------------------------------------------------------------------------------
+
+_PAD = None
+
+
+def _rup(x, a=1024):
+    return (x + a - 1) // a * a
+
+
+def pad_wanted(a, b, trans_a, trans_b) -> bool:
+    global _PAD
+    if _PAD is None:
+        _PAD = _flag("PRIMUS_TURBO_MXFP4_PAD", "0")
+    if not (_PAD and enabled() and not trans_a and trans_b and a.dim() == 2 and b.dim() == 2):
+        return False
+    if a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16 or type(a) is not torch.Tensor:
+        return False
+    M, K = a.shape
+    N = b.shape[0]
+    return M % 1024 == 0 and M >= 2048 and _shapes_ok(M, _rup(N), _rup(K))
+
+
+def _quant_weight_padded(b, Np, Kp):
+    from primus_turbo.triton.quantization.quant_mxfp4_dual_kernel import mxfp4_quant_dual
+
+    key = (b.data_ptr(), tuple(b.shape), b._version, Np, Kp)
+    cache = _flag("PRIMUS_TURBO_MXFP4_WCACHE", "0")
+    if cache:
+        c = getattr(b, "_primus_mxfp4_pad_cache", None)
+        if c is not None and c[0] == key:
+            return c[1]
+    N, K = b.shape
+    wp = torch.zeros((Np, Kp), dtype=torch.bfloat16, device=b.device)
+    wp[:N, :K] = b.detach()
+    out = mxfp4_quant_dual(wp, twod=_flag("PRIMUS_TURBO_MXFP4_2D", "1"))
+    if cache:
+        try:
+            b._primus_mxfp4_pad_cache = (key, out)
+        except (AttributeError, RuntimeError):
+            pass
+    return out
+
+
+def _pad_cols(x, cp):
+    x = x.contiguous()
+    return x if x.shape[1] == cp else torch.nn.functional.pad(x, (0, cp - x.shape[1]))
+
+
+class PaddedMXFP4GemmGfx1250Function(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b, out_dtype, fuse_bgrad_accum_pattern: Optional[str] = None):
+        from primus_turbo.gluon.gemm.gemm_mxfp4_kernel import mxfp4_gemm
+        from primus_turbo.triton.quantization.quant_mxfp4_dual_kernel import mxfp4_quant_dual
+
+        M, K = a.shape
+        N = b.shape[0]
+        Np, Kp = _rup(N), _rup(K)
+        ctx.fuse_bgrad_accum, ctx.main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
+        ctx.wparam = b if ctx.fuse_bgrad_accum else None
+        a_row, a_sc, a_t, a_tsc = mxfp4_quant_dual(a.contiguous(), n_pad=Kp, col_rht=_flag("PRIMUS_TURBO_MXFP4_RHT", "1"))
+        w, w_sc, wt, wt_sc = _quant_weight_padded(b, Np, Kp)
+        out = mxfp4_gemm(a_row, w, a_sc, w_sc, out_dtype=out_dtype)
+        ctx.save_for_backward(a_t, a_tsc, wt, wt_sc)
+        ctx.dims, ctx.out_dtype, ctx.wdtype = (M, N, K, Np, Kp), out_dtype, b.dtype
+        return out if Np == N else out[:, :N]
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        from primus_turbo.gluon.gemm.gemm_mxfp4_kernel import mxfp4_gemm
+        from primus_turbo.gluon.gemm.grouped_gemm_mxfp4_kernel import ggemm_wgrad
+        from primus_turbo.triton.quantization.quant_mxfp4_dual_kernel import mxfp4_quant_dual
+
+        M, N, K, Np, Kp = ctx.dims
+        a_t, a_tsc, wt, wt_sc = ctx.saved_tensors
+        g_row, g_sc, g_t, g_tsc = mxfp4_quant_dual(grad_out.contiguous(), n_pad=Np,
+                                                   col_rht=_flag("PRIMUS_TURBO_MXFP4_RHT", "1"))
+        grad_a = mxfp4_gemm(g_row, wt, g_sc, wt_sc, out_dtype=ctx.out_dtype)
+        if Kp != K:
+            grad_a = grad_a[:, :K]
+        del g_row, g_sc
+        if ctx.fuse_bgrad_accum:
+            mg = ctx.main_grad
+            ggemm_wgrad(g_t, g_tsc, a_t, a_tsc, 1, mg, N, K, mg.stride(0), 0, not main_grad_first_write(ctx.wparam))
+            ctx.main_grad = ctx.wparam = None
+            grad_b = _get_dummy_wgrad(list(mg.shape), ctx.out_dtype)
+        else:
+            grad_b = torch.empty((N, K), dtype=ctx.out_dtype, device=grad_out.device)
+            ggemm_wgrad(g_t, g_tsc, a_t, a_tsc, 1, grad_b, N, K, K, 0, False)
+            grad_b = grad_b.to(ctx.wdtype)
+        return grad_a, grad_b, None, None
+
+
+def gemm_mxfp4_gfx1250_padded(a, b, out_dtype, fuse_bgrad_accum_pattern=None):
+    return PaddedMXFP4GemmGfx1250Function.apply(a, b, out_dtype, fuse_bgrad_accum_pattern)

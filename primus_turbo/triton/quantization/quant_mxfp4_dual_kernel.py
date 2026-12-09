@@ -140,13 +140,15 @@ def _gluon_impl():
 
 
 def mxfp4_quant_dual(x, row=True, col=True, row_rht=False, col_rht=False, twod=False, bm=128, bn=128, num_warps=8,
-                     impl=None):
+                     impl=None, n_pad=None):
     """x bf16 [M, N] -> (qr [M, N/2] u8, er [M/128, N*4], qt [N, M/2] u8, et [N/128, M*4]); a disabled direction
     returns (None, None). impl: None (Gluon when available), "gluon" or "triton"."""
     g = _gluon_impl() if impl in (None, "gluon") else False
     if g and x.dtype == torch.bfloat16 and x.data_ptr() % 16 == 0 and (x.stride(0) * 2) % 16 == 0:
-        return g(x, row=row, col=col, row_rht=row_rht, col_rht=col_rht, twod=twod)
+        return g(x, row=row, col=col, row_rht=row_rht, col_rht=col_rht, twod=twod, n_pad=n_pad)
     assert impl != "gluon", "Gluon MXFP4 quant unavailable"
+    if n_pad is not None and n_pad != x.shape[1]:
+        x = torch.nn.functional.pad(x, (0, n_pad - x.shape[1]))
     assert x.dim() == 2 and x.stride(1) == 1
     M, N = x.shape
     assert M % 128 == 0 and N % 128 == 0, (M, N)

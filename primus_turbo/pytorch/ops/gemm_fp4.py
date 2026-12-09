@@ -424,6 +424,10 @@ def gemm_fp4(
 
             if gemm_mxfp4_gfx1250.supported(a_data, b_data, trans_a, trans_b):
                 return gemm_mxfp4_gfx1250.gemm_mxfp4_gfx1250(a_data, b_data, out_dtype, fuse_bgrad_accum_pattern)
+            if gemm_mxfp4_gfx1250.pad_wanted(a_data, b_data, trans_a, trans_b):
+                return gemm_mxfp4_gfx1250.gemm_mxfp4_gfx1250_padded(
+                    a_data, b_data, out_dtype, fuse_bgrad_accum_pattern
+                )
         return FP4GemmMXFunction.apply(
             a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern
         )

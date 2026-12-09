@@ -56,6 +56,8 @@ _TW = __import__("os").environ.get("PRIMUS_OSS_MOE_TW", "0") == "1"
 # (the finest weight block the grouped GEMMs take: one B scale row per 16-row fragment); wgrads on vk (x4 planes).
 _MX = __import__("os").environ.get("PRIMUS_OSS_MOE_MX", "0") == "1"
 assert not (_TW and _MX), "PRIMUS_OSS_MOE_TW and PRIMUS_OSS_MOE_MX are exclusive"
+# PRIMUS_OSS_MOE_MX4=1: MXFP4 experts on gfx1250 (fused_mega_moe_mxfp4_pad); the caches hold MXFP4 copies instead.
+_MX4 = __import__("os").environ.get("PRIMUS_OSS_MOE_MX4", "0") == "1"
 # PRIMUS_MOE_FP8_NO_QT=1: the caches keep only q / s; the transposed copy for the dgrads is built per backward into a
 # transient buffer (TW / block: byte transpose of q plus the block scale words; MX: the 16x32 w^T quant of the weight,
 # since MX w^T has its own blocks) and freed after use. Saves ~1 GB per layer of static memory for GPT-OSS 20B.
@@ -277,6 +279,13 @@ class PaddedFP8BlockWeightCache(_B.FP8BlockWeightCache):
         self.weight = w
         self.split = split
         self.N, self.K, self.NP, self.KP = N, K, NP, KP
+        if _MX4:
+            self.E = E
+            self.q = self.s = self.qT = self.sT = self.m4 = None
+            self.valid = False
+            self.adam_managed = False
+            _B._CACHES.add(self)
+            return
         self.q = torch.empty((E, NP, KP), device=dev, dtype=_FP8)
         self.s = torch.empty((E, NP, KP // MX), device=dev, dtype=torch.uint8)
         self.E = E
@@ -291,6 +300,11 @@ class PaddedFP8BlockWeightCache(_B.FP8BlockWeightCache):
 
     @torch.no_grad()
     def refresh(self):
+        if _MX4:
+            from primus_turbo.pytorch.ops.moe.fused_mega_moe_mxfp4_pad import mx4_refresh
+
+            mx4_refresh(self)
+            return
         _B._materialize(self.weight)
         w = self.weight.detach()
         assert w.is_contiguous()
@@ -592,6 +606,10 @@ def fused_mega_moe_fp8blk_padded(
     E, I2, H = w1.shape
     assert w2.shape == (E, H, I2 // 2) and x.shape[1] == H
     assert cache1.split == 2 and cache2.split == 1 and cache1.NP == 2 * cache2.KP and cache1.KP == cache2.NP
+    if _MX4:
+        from primus_turbo.pytorch.ops.moe.fused_mega_moe_mxfp4_pad import mx4_moe_padded
+
+        return mx4_moe_padded(x, topk_idx, topk_weights, w1, w2, cache1, cache2, activation, accumulate_wgrad)
     return _FP8BlockMoEPadded.apply(
         x.contiguous(),
         topk_idx.to(torch.int64).contiguous(),
