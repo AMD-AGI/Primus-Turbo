@@ -874,7 +874,9 @@ def test_gemm_fp8_mx_blockwise_compile_out_dtype():
     grad_c = torch.randn(m, n, dtype=torch.float16, device="cuda")
     eager = _gemm_fp8_fwd_bwd(gemm_fp8, a0, b0, grad_c, False, True, config, torch.float16)
     assert eager[0].dtype == torch.float16 and eager[1].dtype == torch.bfloat16
-    _assert_bitwise_equal(_gemm_fp8_fwd_bwd(compiled, a0, b0, grad_c, False, True, config, torch.float16), eager)
+    _assert_bitwise_equal(
+        _gemm_fp8_fwd_bwd(compiled, a0, b0, grad_c, False, True, config, torch.float16), eager
+    )
 
     for fn in (gemm_fp8, torch.compile(gemm_fp8)):  # not fullgraph: fp32 output is a graph break, by design
         with pytest.raises(ValueError, match="No compatible backend"):

@@ -539,7 +539,11 @@ def _skip_unless_traced_mx4():
 
 def _mx4_config(**kw):
     return Float4QuantConfig(
-        granularity=ScalingGranularity.MX_BLOCKWISE, format=Format.E2M1_X2, block_size=32, scale_dtype=ScaleDtype.E8M0, **kw
+        granularity=ScalingGranularity.MX_BLOCKWISE,
+        format=Format.E2M1_X2,
+        block_size=32,
+        scale_dtype=ScaleDtype.E8M0,
+        **kw,
     )
 
 
@@ -617,7 +621,8 @@ def test_gemm_fp4_mx_untraced_cases_break_the_graph(kw, monkeypatch):
     (``torch._dynamo.disable``) path; the plain case does not."""
     import sys
 
-    mod = sys.modules["primus_turbo.pytorch.ops.gemm_fp4"]  # the package re-exports the function under this name
+    # the package re-exports the function under this name
+    mod = sys.modules["primus_turbo.pytorch.ops.gemm_fp4"]
     _skip_unless_traced_mx4()
     calls = []
 

@@ -1247,7 +1247,9 @@ def quantize_mxfp4_impl(
             if x.ndim == 2 and dual_eligible(
                 x.shape[0], x.shape[1], scaling_recipe, scaling_recipe_for_trans
             ):
-                if torch.compiler.is_compiling() and not (scaling_recipe.use_sr or scaling_recipe_for_trans.use_sr):
+                if torch.compiler.is_compiling() and not (
+                    scaling_recipe.use_sr or scaling_recipe_for_trans.use_sr
+                ):
                     # the registered op, so torch.compile traces through the FlyDSL launch; it returns the row
                     # output's whole pitched buffer, sliced here to the view the eager call returns
                     row_full, row_scale, col, col_scale = quantize_mxfp4_dual_flydsl(

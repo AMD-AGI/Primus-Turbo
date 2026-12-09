@@ -1584,7 +1584,9 @@ def test_quantize_mxfp4_dual_flydsl_fake_shapes(shape):
     r, c = shape
     cp, rp, dp = -(-c // 128) * 128, -(-r // 128) * 128, -(-c // 256) * 256
     x = torch.empty(shape, dtype=torch.bfloat16, device="meta")
-    out = torch.ops.primus_turbo.quantize_mxfp4_dual_flydsl(x, torch.float4_e2m1fn_x2, False, True, False, False, 0)
+    out = torch.ops.primus_turbo.quantize_mxfp4_dual_flydsl(
+        x, torch.float4_e2m1fn_x2, False, True, False, False, 0
+    )
     assert [tuple(t.shape) for t in out] == [(r, dp // 2), (r, cp // 32), (c, rp // 2), (c, rp // 32)]
     assert out[0].dtype == out[2].dtype == torch.float4_e2m1fn_x2
     assert out[1].dtype == out[3].dtype == torch.float8_e8m0fnu
@@ -1611,7 +1613,9 @@ def test_quantize_mxfp4_dual_flydsl_fake_matches_the_real_outputs(shape, flags):
 @pytest.mark.parametrize("shape", [(384, 640), (256, 384)], ids=lambda s: "x".join(map(str, s)))
 @pytest.mark.parametrize("flags", _MXFP4_RECIPE_FLAGS, ids=["act", "weight"])
 @pytest.mark.parametrize("scale_rounding_mode", [0, 1, 2])
-def test_quantize_mxfp4_impl_dual_gives_the_flydsl_bytes_eager_and_compiled(shape, flags, scale_rounding_mode):
+def test_quantize_mxfp4_impl_dual_gives_the_flydsl_bytes_eager_and_compiled(
+    shape, flags, scale_rounding_mode
+):
     from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
     from primus_turbo.pytorch.core.low_precision import MXFP4_BLOCK_SIZE
     from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp4_impl
@@ -1659,11 +1663,15 @@ def test_quantize_mxfp4_dual_flydsl_refuses_inputs_it_cannot_take():
         torch.zeros(2, 128, 128, device="cuda", dtype=torch.bfloat16),
     ):
         with pytest.raises(ValueError, match="2D bf16"):
-            torch.ops.primus_turbo.quantize_mxfp4_dual_flydsl(x, torch.float4_e2m1fn_x2, False, True, False, False, 0)
+            torch.ops.primus_turbo.quantize_mxfp4_dual_flydsl(
+                x, torch.float4_e2m1fn_x2, False, True, False, False, 0
+            )
 
 
 @mxfp4_dual_gpu
-@pytest.mark.parametrize("shape", [(176, 352), (272, 512), (256, 256), (3, 176, 160)], ids=lambda s: "x".join(map(str, s)))
+@pytest.mark.parametrize(
+    "shape", [(176, 352), (272, 512), (256, 256), (3, 176, 160)], ids=lambda s: "x".join(map(str, s))
+)
 @pytest.mark.parametrize("shuffle", [False, True], ids=["plain", "shuffled"])
 def test_hip_quantize_mxfp4_dual_meta_matches_the_kernel(shape, shuffle):
     """The HIP dual's meta function accepts what its kernel accepts (shuffled outputs at row counts whose half is not a
