@@ -68,7 +68,10 @@ from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
 from primus_turbo.flydsl.deep_ep.launch_cache import run_launcher
 from primus_turbo.flydsl.deep_ep.layout_kernel import get_dispatch_layout_flydsl
 from primus_turbo.flydsl.deep_ep.notify_kernel import launch_cached_notify_dispatch, launch_notify_dispatch
-from primus_turbo.pytorch.core.pyhip_runtime_wrapper import get_hip_runtime_lib
+from primus_turbo.pytorch.core.pyhip_runtime_wrapper import (
+    get_hip_runtime_lib,
+    hipExtMallocFlagsEnum,
+)
 from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
 
 from ._compat import NUM_MAX_NVL_PEERS, EventHandle
@@ -999,6 +1002,18 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
 # rows a copy-engine segment moves: a source's rows for a peer go in segments, each followed by its flag,
 # so the reduce overlaps the copies (a smaller segment overlaps more, but each costs host calls)
 _V2_SDMA_SEGMENT_ROWS = int(os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_SEGMENT_ROWS", "4096"))
+# wait on the copy streams before launching the reduce, leaving all CUs to concurrent compute while the
+# copies run; this loses the copy/reduce pipeline and is an experiment for compute overlap
+_V2_SDMA_WAIT_ALL_COPIES = bool(int(os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_WAIT_ALL_COPIES", "0")))
+# queue one small stream-wait kernel per remote source before the full reduce, instead of launching the
+# full reduce grid while the copies are in flight
+_V2_SDMA_WAIT_ALL_SOURCES = bool(int(os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_WAIT_ALL_SOURCES", "0")))
+# n > 0: the combine only queues the copies; its reduce runs later on n blocks, where and when the caller
+# launches it (launch_deferred_reduce), e.g. after the compute it overlaps, so no CU waits for the copies
+_V2_SDMA_DEFER_REDUCE = int(os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_DEFER_REDUCE", "0"))
+# queue the copies through ROCr with each peer on an SDMA engine of its own, instead of hipMemcpyAsync,
+# whose engine pick puts a rank's peers on shared engines (EP4: 1.0 TB/s a rank against 1.4 on one each)
+_V2_SDMA_ROCR = bool(int(os.environ.get("PRIMUS_TURBO_DEEPEP_V2_SDMA_ROCR", "0")))
 _HIP_MEMCPY_HOST_TO_DEVICE = 1
 _HIP_MEMCPY_DEVICE_TO_DEVICE = 3
 
@@ -1014,9 +1029,19 @@ class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
     the host queues is a flat copy: per segment of ``_V2_SDMA_SEGMENT_ROWS`` rows one for the rows, one for
     the weights, then the segment's flag, a 4-byte copy of the combine's epoch from pinned host memory
     into the peer's ``COMBINE_SEGMENT_FLAGS_OFFSET`` (in stream order after the segment's data). The only
-    kernel is the reduce (``COMBINE_REDUCE_ONLY``): it launches right away and waits per claim for its
-    token's segment flag, so it starts on the first segments while the copy engines move the next ones.
-    It claims one token at a time.
+    kernel is the reduce (``COMBINE_REDUCE_ONLY``): normally it launches right away and waits per claim
+    for its token's segment flag, so it starts on the first segments while the copy engines move the next
+    ones. ``PRIMUS_TURBO_DEEPEP_V2_SDMA_WAIT_ALL_COPIES=1`` instead puts the copy events before the
+    reduce launch, leaving the CUs free until all local outgoing copies have completed.
+    ``PRIMUS_TURBO_DEEPEP_V2_SDMA_WAIT_ALL_SOURCES=1`` puts a small stream-wait kernel before the reduce
+    and waits for every incoming source's final segment. It claims one token at a time.
+    ``PRIMUS_TURBO_DEEPEP_V2_SDMA_DEFER_REDUCE=n`` leaves the reduce out of the combine: the caller launches
+    it with ``launch_deferred_reduce`` on n blocks, and the combine's output is ready only after that. The
+    next dispatch or combine waits for it, since both overwrite the regions it reads.
+    ``PRIMUS_TURBO_DEEPEP_V2_SDMA_ROCR=1`` queues the same copies through ROCr, each peer on its own
+    engine: the launch stream releases them after the barrier by zeroing an HSA signal they depend on,
+    and the segment flags are copied from this GPU (the epoch written there by the launch stream) on the
+    same engine, after their segment's data.
 
     The host needs the rank prefix matrix to size the copies; it is read back once per dispatch, a copy the
     following combines reuse.
@@ -1028,6 +1053,8 @@ class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
     # pinned host slots holding each combine's epoch, the source of its flag copies; one a combine, reused
     # this many combines later, long after its copies ran
     _EPOCH_RING = 4096
+    # combines whose ROCr signals are in use at once; the host waits for a slot's copies before reusing it
+    _ROCR_SLOTS = 16
 
     def _init_state(self) -> None:
         super()._init_state()
@@ -1039,8 +1066,69 @@ class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
         self.combine_grab_tokens = 1
         self.epoch_ring = torch.zeros(self._EPOCH_RING, dtype=torch.int32, pin_memory=True)
         self.epoch_ring_next = 0
+        # under _V2_SDMA_DEFER_REDUCE: the last combine's reduce not launched yet, and the event after the
+        # last one launched
+        self.pending_reduce = None
+        self.reduce_done = None
+        if _V2_SDMA_ROCR:
+            self._init_rocr()
+
+    def _init_rocr(self) -> None:
+        from primus_turbo.pytorch.core.pyhsa_copy import PeerCopier, device_pci_location
+
+        locations = [None] * self.num_ranks
+        dist.all_gather_object(locations, device_pci_location(torch.cuda.current_device()), group=self.group)
+        self.rocr = PeerCopier(
+            locations[self.rank], {p: locations[p] for p in range(self.num_ranks) if p != self.rank}
+        )
+        peers = [p for p in range(self.num_ranks) if p != self.rank]
+        # per slot: the release after the barrier, and per peer the landed flags and each segment's data
+        self.rocr_start = [self.rocr.signal() for _ in range(self._ROCR_SLOTS)]
+        self.rocr_done = [{p: self.rocr.signal() for p in peers} for _ in range(self._ROCR_SLOTS)]
+        self.rocr_segments = [{p: [] for p in peers} for _ in range(self._ROCR_SLOTS)]
+        # each slot's epoch, the source of its flag copies; uncached, so the copy engines read what the
+        # launch stream wrote
+        self.rocr_epochs = self.hip.hipExtMallocWithFlags(
+            4 * self._ROCR_SLOTS, hipExtMallocFlagsEnum.hipDeviceMallocUncached
+        ).value
+        self.rocr_next = 0
+        self.rocr_slot = None
+
+    def launch_deferred_reduce(self, stream: Optional[torch.cuda.Stream] = None) -> None:
+        """Launch the reduce the last combine left out (``PRIMUS_TURBO_DEEPEP_V2_SDMA_DEFER_REDUCE``) on
+        ``stream`` (the current one by default); the combine's outputs are ready in stream order after it.
+        The reduces must run in the order of their combines: launch each before the next combine's."""
+        if self.pending_reduce is None:
+            return
+        args, grab_base, segment_rows = self.pending_reduce
+        self.pending_reduce = None
+        stream = stream if stream is not None else torch.cuda.current_stream()
+        for tensor in (
+            args.x,
+            args.topk_weights,
+            args.bias_0,
+            args.bias_1,
+            args.rank_prefix_matrix,
+            args.send_head,
+            args.recv_x,
+            args.recv_topk_weights,
+        ):
+            if tensor is not None:
+                tensor.record_stream(stream)
+        self._launch_combine_kernel(args, stream, COMBINE_REDUCE_ONLY, grab_base, segment_rows)
+        self.reduce_done = torch.cuda.Event()
+        self.reduce_done.record(stream)
+
+    def _after_deferred_reduce(self, launch_stream: torch.cuda.Stream) -> None:
+        """A dispatch or combine overwrites the regions a deferred reduce reads: it starts after it."""
+        if self.pending_reduce is not None:
+            self.launch_deferred_reduce(launch_stream)
+        if self.reduce_done is not None:
+            launch_stream.wait_event(self.reduce_done)
+            self.reduce_done = None
 
     def _launch_dispatch(self, args: _DispatchArgs, launch_stream: torch.cuda.Stream) -> None:
+        self._after_deferred_reduce(launch_stream)
         super()._launch_dispatch(args, launch_stream)
         matrix = args.rank_prefix_matrix
         entry = self.prefix_cache.get(id(matrix))
@@ -1076,15 +1164,128 @@ class FlyDSLIntranodeV2SdmaRuntime(FlyDSLIntranodeV2Runtime):
             args.num_recv_tokens * self.num_ranks <= capacity,
             f"V2 combine may receive {args.num_recv_tokens * self.num_ranks} rows > the heap's {capacity}",
         )
+        modes = sum((_V2_SDMA_WAIT_ALL_COPIES, _V2_SDMA_WAIT_ALL_SOURCES, _V2_SDMA_DEFER_REDUCE > 0))
+        _check(modes <= 1, "Only one of the V2 SDMA wait modes and the deferred reduce may be enabled")
+        self._after_deferred_reduce(launch_stream)
+        if _V2_SDMA_DEFER_REDUCE > 0:
+            # the reduce queue advances by the grid of the kernel that claims from it
+            args = args._replace(num_channels=_V2_SDMA_DEFER_REDUCE)
         grab_base = self._combine_prologue(args, launch_stream)
         segment_rows = _V2_SDMA_SEGMENT_ROWS
         # the copies follow the barrier on the launch stream
-        self.push_ready.record(launch_stream)
-        self._push_by_copy_engine(args, split, segment_rows)
+        if _V2_SDMA_ROCR:
+            self._push_by_rocr(args, split, segment_rows, launch_stream)
+        else:
+            self.push_ready.record(launch_stream)
+            self._push_by_copy_engine(args, split, segment_rows)
+        if _V2_SDMA_DEFER_REDUCE > 0:
+            self.pending_reduce = (args, grab_base, segment_rows)
+            self._wait_outgoing_copies(launch_stream)
+            return
+        if _V2_SDMA_WAIT_ALL_COPIES:
+            self._wait_outgoing_copies(launch_stream)
+        elif _V2_SDMA_WAIT_ALL_SOURCES:
+            self._wait_for_source_segments(args, segment_rows, launch_stream)
         self._launch_combine_kernel(args, launch_stream, COMBINE_REDUCE_ONLY, grab_base, segment_rows)
+        if not _V2_SDMA_WAIT_ALL_COPIES:
+            self._wait_outgoing_copies(launch_stream)
+
+    def _wait_outgoing_copies(self, launch_stream: torch.cuda.Stream) -> None:
+        """The launch stream's later work (and the reuse of ``x``) waits for this combine's copies."""
+        if _V2_SDMA_ROCR:
+            for done in self.rocr_done[self.rocr_slot].values():
+                self.hip.hipStreamWaitValue64(launch_stream.cuda_stream, done.value_ptr, 0)
+            return
         for peer in range(self.num_ranks):
             if peer != self.rank:
                 launch_stream.wait_event(self.copy_done[peer])
+
+    def _push_by_rocr(
+        self, args: _CombineArgs, split: dict, segment_rows: int, launch_stream: torch.cuda.Stream
+    ) -> None:
+        """``_push_by_copy_engine`` through ROCr: a peer's copies on its own engine of this GPU, the data
+        released after the barrier, each segment's flag after that segment's data."""
+        num_ranks, rank = self.num_ranks, self.rank
+        weights_bytes = args.num_topk * 4
+        prefix = self._host_prefix(args.rank_prefix_matrix)
+        slot = self.rocr_next
+        self.rocr_next = (slot + 1) % self._ROCR_SLOTS
+        self.rocr_slot = slot
+        # this slot's last copies, _ROCR_SLOTS combines ago, have landed before its signals are rearmed
+        for done in self.rocr_done[slot].values():
+            done.wait_zero()
+        start = self.rocr_start[slot]
+        start.arm(1)
+        raw = launch_stream.cuda_stream
+        epoch_src = self.rocr_epochs + 4 * slot
+        self.hip.hipStreamWriteValue32(raw, epoch_src, self.combine_epoch)
+        self.hip.hipStreamWriteValue64(raw, start.value_ptr, 0)
+        args.x.record_stream(launch_stream)
+        if args.topk_weights is not None:
+            args.topk_weights.record_stream(launch_stream)
+        with_weights = weights_bytes > 0 and args.topk_weights is not None
+
+        def received_before(source: int) -> int:
+            """Rows of ``x`` before the ones ``source`` sent us."""
+            return prefix[source - 1][rank] if source > 0 else 0
+
+        for peer in range(num_ranks):
+            if peer == rank:
+                continue
+            row_begin = received_before(peer)
+            rows = prefix[peer][rank] - row_begin
+            slot_begin = sum(prefix[peer][r] - (prefix[peer - 1][r] if peer > 0 else 0) for r in range(rank))
+            _check(
+                rows <= MAX_COMBINE_SEGMENTS * segment_rows,
+                f"{rows} rows for one peer need more than {MAX_COMBINE_SEGMENTS} segments of {segment_rows}",
+            )
+            num_segments = (rows + segment_rows - 1) // segment_rows
+            segments = self.rocr_segments[slot][peer]
+            while len(segments) < num_segments:
+                segments.append(self.rocr.signal())
+            done = self.rocr_done[slot][peer]
+            done.arm(num_segments)
+            peer_base = self.symm.buffer_ptrs[peer]
+            for index, first in enumerate(range(0, rows, segment_rows)):
+                count = min(segment_rows, rows - first)
+                landed = segments[index]
+                landed.arm(2 if with_weights else 1)
+                self.rocr.copy(
+                    peer,
+                    peer_base + split["x"] + (slot_begin + first) * args.hidden_bytes,
+                    args.x.data_ptr() + (row_begin + first) * args.hidden_bytes,
+                    count * args.hidden_bytes,
+                    [start],
+                    landed,
+                )
+                if with_weights:
+                    self.rocr.copy(
+                        peer,
+                        peer_base + split["weights"] + (slot_begin + first) * weights_bytes,
+                        args.topk_weights.data_ptr() + (row_begin + first) * weights_bytes,
+                        count * weights_bytes,
+                        [start],
+                        landed,
+                    )
+                self.rocr.copy(peer, self._segment_flag(peer, rank, index), epoch_src, 4, [landed], done)
+
+    def _wait_for_source_segments(
+        self, args: _CombineArgs, segment_rows: int, launch_stream: torch.cuda.Stream
+    ) -> None:
+        """Queue a small wait for each remote source's final segment before the full reduce grid."""
+        prefix = self._host_prefix(args.rank_prefix_matrix)
+        raw = launch_stream.cuda_stream
+        for source in range(self.num_ranks):
+            if source == self.rank:
+                continue
+            rows = prefix[source][self.rank] - (prefix[source - 1][self.rank] if source > 0 else 0)
+            if rows > 0:
+                last_segment = (rows - 1) // segment_rows
+                self.hip.hipStreamWaitValue32(
+                    raw,
+                    self._segment_flag(self.rank, source, last_segment),
+                    self.combine_epoch,
+                )
 
     def _segment_flag(self, owner: int, source: int, segment: int) -> int:
         """Address of ``source``'s flag for ``segment`` in ``owner``'s heap."""

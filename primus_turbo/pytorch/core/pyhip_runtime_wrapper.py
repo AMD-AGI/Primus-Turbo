@@ -113,6 +113,19 @@ class HIPRuntimeLibrary:
             hipError_t,
             [hipStream_t, buffer_type, ctypes.c_uint32, ctypes.c_uint, ctypes.c_uint32],
         ),
+        # hipError_t hipStreamWriteValue64(hipStream_t stream, void* ptr, uint64_t value, unsigned int flags)
+        Function(
+            "hipStreamWriteValue64",
+            hipError_t,
+            [hipStream_t, buffer_type, ctypes.c_uint64, ctypes.c_uint],
+        ),
+        # hipError_t hipStreamWaitValue64(
+        #   hipStream_t stream, void* ptr, uint64_t value, unsigned int flags, uint64_t mask)
+        Function(
+            "hipStreamWaitValue64",
+            hipError_t,
+            [hipStream_t, buffer_type, ctypes.c_uint64, ctypes.c_uint, ctypes.c_uint64],
+        ),
         # hipError_t hipIpcGetMemHandle(hipIpcMemHandle_t* handle, void* dev_ptr)
         Function(
             "hipIpcGetMemHandle",
@@ -244,9 +257,30 @@ class HIPRuntimeLibrary:
         mask: int = 0xFFFFFFFF,
     ) -> None:
         """Hold the stream's later work until ``*ptr`` (masked) satisfies ``flags`` against ``value``:
-        the command processor waits, not a kernel, so no CU is taken while it does."""
+        ROCclr implements this as a small ``streamOpsWait`` kernel on the tested MI455X runtime."""
         self.HIP_CHECK(
             self._funcs["hipStreamWaitValue32"](_as_void_p(stream), _as_void_p(ptr), value, flags, mask)
+        )
+
+    def hipStreamWriteValue64(
+        self, stream: int | hipStream_t | None, ptr: int | buffer_type, value: int, flags: int = 0
+    ) -> None:
+        """``hipStreamWriteValue32`` for a 64-bit word."""
+        self.HIP_CHECK(
+            self._funcs["hipStreamWriteValue64"](_as_void_p(stream), _as_void_p(ptr), value, flags)
+        )
+
+    def hipStreamWaitValue64(
+        self,
+        stream: int | hipStream_t | None,
+        ptr: int | buffer_type,
+        value: int,
+        flags: int = hipStreamWaitValueEnum.hipStreamWaitValueEq,
+        mask: int = 0xFFFFFFFFFFFFFFFF,
+    ) -> None:
+        """``hipStreamWaitValue32`` for a 64-bit word."""
+        self.HIP_CHECK(
+            self._funcs["hipStreamWaitValue64"](_as_void_p(stream), _as_void_p(ptr), value, flags, mask)
         )
 
     def hipIpcGetMemHandle(self, ptr: int | buffer_type) -> hipIpcMemHandle_t:
