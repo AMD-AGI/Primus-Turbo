@@ -1011,14 +1011,68 @@ def test_no_launch_reads_a_mutable_global():
 # which is how the gfx1250 kernels came to read plain dicts unnoticed. So every flydsl module is
 # imported here and each of those launches is held to the same rule; in a fresh interpreter,
 # because some of these packages must not be imported into this one
-# (see test_attention_flydsl_gfx1250.py).
+# (see test_attention_flydsl_gfx1250.py). flydsl 0.5 no longer tracks the globals a launch reads,
+# so the sweep walks them itself: the launch, the launches and kernels it calls and the
+# primus_turbo.flydsl helpers among them, through nested functions (flydsl's AST rewrite turns loop
+# bodies into some) and closures.
 _MODULE_LEVEL_SWEEP = """
 import gc
 import importlib
+import inspect
+import os
 import pkgutil
+import types
 
 import primus_turbo.flydsl as pkg
 from flydsl.compiler.jit_function import JitFunction
+from flydsl.compiler.kernel_function import KernelFunction
+
+ROOT = os.path.dirname(os.path.abspath(pkg.__file__)) + os.sep
+
+
+def underlying(obj):
+    if isinstance(obj, KernelFunction):
+        return getattr(obj, "_original_func", obj._func)
+    if isinstance(obj, JitFunction):
+        return getattr(obj, "_original_func", obj.func)
+    if isinstance(obj, types.MethodType):
+        return obj.__func__
+    return obj if isinstance(obj, types.FunctionType) else None
+
+
+def followed(obj):
+    fn = underlying(obj)
+    if fn is None or isinstance(obj, (JitFunction, KernelFunction)):
+        return fn
+    try:
+        return fn if os.path.abspath(inspect.getfile(fn)).startswith(ROOT) else None
+    except TypeError:
+        return None
+
+
+def global_refs(fn):
+    refs, seen, todo = {}, set(), [fn]
+    while todo:
+        f = todo.pop()
+        if id(f) in seen:
+            continue
+        seen.add(id(f))
+        g, codes, deps = f.__globals__, [f.__code__], []
+        for cell in f.__closure__ or ():
+            try:
+                deps.append(cell.cell_contents)
+            except ValueError:  # an empty cell
+                pass
+        while codes:
+            code = codes.pop()
+            codes.extend(c for c in code.co_consts if isinstance(c, types.CodeType))
+            for name in code.co_names:  # attribute names too: x.__annotations__ is no global
+                if name in g and not name.startswith("__"):
+                    refs.setdefault((name, g.get("__name__")), g)
+                    deps.append(g[name])
+        todo.extend(dep for dep in map(followed, deps) if dep is not None)
+    return [(name, mod, g) for (name, mod), g in refs.items()]
+
 
 for module in pkgutil.walk_packages(pkg.__path__, pkg.__name__ + ".", onerror=lambda name: None):
     try:
@@ -1031,7 +1085,7 @@ for line in sorted(
     {
         f"mutable {o.func.__module__}.{o.func.__qualname__} reads {mod}.{name}"
         for o in launches
-        for name, mod, g in o._get_global_refs(None)
+        for name, mod, g in global_refs(underlying(o))
         if isinstance(g.get(name), (dict, list, set, bytearray))
     }
 ):
