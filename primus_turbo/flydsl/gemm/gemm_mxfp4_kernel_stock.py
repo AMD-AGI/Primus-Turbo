@@ -3703,7 +3703,6 @@ def _get_mxfp4_fused_launch(K, gm, xcd, gn, wlv=10, elgk=9, **opts):
 # repacks them into the lane-contiguous packed int32 layout ScaleS2RPacked consumes, run once
 # on-stream before the GEMM. Gather form: one thread per output dword; decoding the packed
 # index (wi,kk,lane,last) + inverting the A/B group map gives the 4 source rows grp*64 + t*16 + r.
-_MXFP4_SCALE_WS: dict = {}  # (M, N, K, device) -> (a_sp, b_sp) packed int32 workspace
 
 
 # Byte-gather selectors for the 4x4 transpose below. v_perm_b32's pool is
@@ -3949,22 +3948,20 @@ def _build_mxfp4_preshuffle_kernel_ab(
     return kern
 
 
+# Allocated per call from the caching allocator, not cached at module level: the contents are rewritten every call, a
+# cache keyed without the stream would share one buffer across streams, and a module-level cache keeps tensors that
+# CUDA graph trees (torch.compile mode="reduce-overhead") allocate in a graph's private pool alive outside the graph.
 def _get_mxfp4_scale_ws(M, N, K, device, block_n=256, block_m=256):
-    """Caller-owned packed-scale workspace (a_sp/b_sp), cached per (M, N, K, device). Sized
-    to the ScaleS2RPacked extent (dim * K/128 int32); the preshuffle writes it and the GEMM
-    reads it in stream order, so same-shape reuse on one stream is safe."""
+    """Packed-scale workspace (a_sp/b_sp), sized to the ScaleS2RPacked extent (dim * K/128
+    int32); the preshuffle writes it and the GEMM reads it in stream order."""
     K128 = K // 128
     # One 256-dword region pair per tile, not per 256 rows/columns: a narrow tile keeps the
     # region and leaves its high bytes unused, so the extent only grows with the tile count.
     qm = ceildiv(M, block_m) * 256
     qn = ceildiv(N, block_n) * 256
-    key = (M, N, K, device)
-    e = _MXFP4_SCALE_WS.get(key)
-    if e is None:
-        a_sp = torch.empty(qm * K128, dtype=torch.int32, device=device)
-        b_sp = torch.empty(qn * K128, dtype=torch.int32, device=device)
-        _MXFP4_SCALE_WS[key] = e = (a_sp, b_sp)
-    return e
+    a_sp = torch.empty(qm * K128, dtype=torch.int32, device=device)
+    b_sp = torch.empty(qn * K128, dtype=torch.int32, device=device)
+    return a_sp, b_sp
 
 
 def _fp4_pitched(t):
@@ -4023,19 +4020,9 @@ def _mxfp4_fused_launch(
     )
 
 
-_MXFP4_SPLIT_WS: dict = {}  # (ksplit, M, N, dtype, device, stream) -> [ksplit*M, N] partial workspace
-
-
-def _get_mxfp4_split_ws(ksplit, M, N, dtype, device, stream):
-    """Split-K partial workspace, cached like the packed-scale one: a per-call ``torch.empty``
-    would land inside the timed region. Same-shape reuse is safe only in stream order, so each
-    stream has its own; a graph replayed on another stream than it was captured on still
-    shares the capture stream's."""
-    key = (ksplit, M, N, dtype, device, stream)
-    ws = _MXFP4_SPLIT_WS.get(key)
-    if ws is None:
-        ws = _MXFP4_SPLIT_WS[key] = torch.empty((ksplit * M, N), dtype=dtype, device=device)
-    return ws
+def _get_mxfp4_split_ws(ksplit, M, N, dtype, device):
+    """Split-K partial workspace [ksplit*M, N], per call like the packed-scale one."""
+    return torch.empty((ksplit * M, N), dtype=dtype, device=device)
 
 
 def _fold_mxfp4_partials(ws, ksplit, target):
@@ -4090,7 +4077,7 @@ def _mxfp4_accum_entry(e, s, launch_of, out_fp16, prepacked):
             a_sp, b_sp, M, N, stream = rest
         else:
             a_raw, b_raw, a_sp, b_sp, M, N, _act, _probs, stream = rest
-        ws = _get_mxfp4_split_ws(s, M, N, dtype, c.device, stream)
+        ws = _get_mxfp4_split_ws(s, M, N, dtype, c.device)
         ops = (a8, b8, a_raw, b_raw, a_sp, b_sp, M, N, stream)
         _GEMM_MXFP4.launch(gemm, _mxfp4_args(ops, ws, prepacked))
         _fold_mxfp4_partials(ws, s, c)

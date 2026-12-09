@@ -201,17 +201,15 @@ std::vector<at::Tensor> quantize_mxfp4_dual_meta(
 
     PRIMUS_TURBO_CHECK(N % MXFP4_BLOCK_SIZE == 0, "N must be divisible by 32");
 
+    // The same checks as the kernel's: the shuffled outputs are [M, N_pad / 2] and [N, M_pad / 2],
+    // whose widths are whole 128-element paddings, so only the row counts constrain the shuffle.
     if (shuffle_rowwise) {
-        PRIMUS_TURBO_CHECK(M % MXFP4_SHUFFLE_BN == 0,
-                           "M must be divisible by 16 for shuffled rowwise FP4");
-        PRIMUS_TURBO_CHECK((N / 2) % MXFP4_SHUFFLE_BK == 0,
-                           "N/2 must be divisible by 32 for shuffled rowwise FP4");
+        PRIMUS_TURBO_CHECK(M % MXFP4_SHUFFLE_BN == 0, "M must be divisible by ", MXFP4_SHUFFLE_BN,
+                           " for shuffled rowwise FP4. But got M=", M);
     }
     if (shuffle_colwise) {
-        PRIMUS_TURBO_CHECK(N % MXFP4_SHUFFLE_BN == 0,
-                           "N must be divisible by 16 for shuffled colwise FP4");
-        PRIMUS_TURBO_CHECK((M / 2) % MXFP4_SHUFFLE_BK == 0,
-                           "M/2 must be divisible by 32 for shuffled colwise FP4");
+        PRIMUS_TURBO_CHECK(N % MXFP4_SHUFFLE_BN == 0, "N must be divisible by ", MXFP4_SHUFFLE_BN,
+                           " for shuffled colwise FP4. But got N=", N);
     }
 
     int64_t rowwise_scale_M_pad = cdiv(M, 256) * 256;

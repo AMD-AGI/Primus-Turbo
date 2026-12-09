@@ -41,7 +41,12 @@ from primus_turbo.pytorch.ops.utils import (
     mx1250_recipes,
 )
 
-__all__ = ["gemm_fp8"]
+__all__ = ["gemm_fp8", "GEMM_FP8_KEPT_OPS"]
+
+# The forward GEMM of ``gemm_fp8`` as a ``torch.ops`` path: every granularity runs its forward GEMM through it, eager and
+# compiled. A selective activation-checkpoint policy that keeps this op's output recomputes only the quantize kernels,
+# not the GEMM.
+GEMM_FP8_KEPT_OPS = ("primus_turbo::gemm_fp8_impl",)
 
 
 @torch.compiler.assume_constant_result  # traced by the tensorwise path; the answer is fixed per device
@@ -553,6 +558,12 @@ def _mx1250_gemm(a, a_scale_inv, trans_a, b, b_scale_inv, trans_b, out_dtype, tr
     return res if out is None else _get_dummy_wgrad(out.shape, out_dtype)
 
 
+# The MX GEMM's recipes, built once at import: a ScalingRecipe built inside a compiled region is an opaque object whose
+# fields traced code cannot read, while these module constants can be.
+_MX_ROWS = ScalingRecipe()
+_MX_TILES = ScalingRecipe(use_2d_block=True)
+
+
 class FP8GemmMXFunction(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -584,8 +595,8 @@ class FP8GemmMXFunction(torch.autograd.Function):
         granularity = config.granularity
         block_size = config.block_size
 
-        a_scaling_recipe = ScalingRecipe()
-        a_t_scaling_recipe, b_scaling_recipe = a_scaling_recipe, ScalingRecipe(use_2d_block=True)
+        a_scaling_recipe = _MX_ROWS
+        a_t_scaling_recipe, b_scaling_recipe = a_scaling_recipe, _MX_TILES
         if mx1250:
             a_scaling_recipe, a_t_scaling_recipe, b_scaling_recipe = mx1250
         if isinstance(a, QuantizedTensor):
@@ -669,7 +680,7 @@ class FP8GemmMXFunction(torch.autograd.Function):
 
         # gfx1250: grad_out's two copies are A operands of its MX GEMMs
         mx1250 = is_gfx1250()
-        g_scaling_recipe = MX_A if mx1250 else ScalingRecipe()
+        g_scaling_recipe = MX_A if mx1250 else _MX_ROWS
 
         # Dual-cast grad_out: one kernel emits both the row-wise (grad_a, NN->NT) and
         # col-wise (grad_b, TN->NT) directions -- no second single-direction pass.
@@ -767,9 +778,10 @@ def gemm_fp8(
         - E4M3
         - E5M2
 
-    torch.compile: a TENSORWISE call on plain tensors, without
-    ``fuse_bgrad_accum_pattern``, is traced into the caller's graph. Every other call
-    (other granularities, ``QuantizedTensor`` / ``QuantizedTensorPair`` inputs, fused
+    torch.compile: a TENSORWISE call, and an MX_BLOCKWISE call off gfx1250 with bf16 / fp16
+    operands and output, on plain tensors and without ``fuse_bgrad_accum_pattern``, is traced
+    into the caller's graph. Every other call (other granularities, gfx1250 MX, MX on other
+    operand or output dtypes, ``QuantizedTensor`` / ``QuantizedTensorPair`` inputs, fused
     gradient accumulation) runs outside it, as a graph break.
 
     Example::
@@ -790,17 +802,33 @@ def gemm_fp8(
     if config is None:
         config = Float8QuantConfig()
 
-    if (
-        config.granularity == ScalingGranularity.TENSORWISE
-        and fuse_bgrad_accum_pattern is None
+    plain = (
+        fuse_bgrad_accum_pattern is None
         and not isinstance(a, (QuantizedTensor, QuantizedTensorPair))
         and not isinstance(b, (QuantizedTensor, QuantizedTensorPair))
-    ):
+    )
+    if plain and config.granularity == ScalingGranularity.TENSORWISE:
         assert a.ndim == 2, "Only 2D tensors are supported"
         assert b.ndim == 2, "Only 2D tensors are supported"
         if out_dtype is None:
             out_dtype = torch.promote_types(a.dtype, b.dtype)
         return FP8GemmTensorFunction.apply(a, b, None, None, trans_a, trans_b, out_dtype, config, None)
+    if (
+        plain
+        and config.granularity == ScalingGranularity.MX_BLOCKWISE
+        and not is_gfx1250()
+        and a.dtype in (torch.bfloat16, torch.float16)
+        and b.dtype in (torch.bfloat16, torch.float16)
+        and (out_dtype or torch.promote_types(a.dtype, b.dtype)) in (torch.bfloat16, torch.float16)
+    ):
+        # On plain tensors the MX path builds no QuantizedTensor: its quantizes and GEMMs are registered ops, so
+        # it stays in the caller's graph. gfx1250 keeps the untraced path, and so does an output dtype the MX
+        # GEMMs do not write (the output gradient has that dtype).
+        assert a.ndim == 2, "Only 2D tensors are supported"
+        assert b.ndim == 2, "Only 2D tensors are supported"
+        if out_dtype is None:
+            out_dtype = torch.promote_types(a.dtype, b.dtype)
+        return FP8GemmMXFunction.apply(a, b, None, None, trans_a, trans_b, out_dtype, config, None)
 
     return _gemm_fp8_untraced(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
 

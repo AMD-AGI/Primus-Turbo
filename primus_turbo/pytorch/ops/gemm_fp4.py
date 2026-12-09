@@ -21,6 +21,7 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensorPair,
     check_quantized_tensor,
 )
+from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl import (
     gemm_fp4_accum_impl,
     gemm_fp4_impl,
@@ -28,7 +29,40 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl import (
 from primus_turbo.pytorch.ops.quantization import quantize_fp4_with_trans
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
-__all__ = ["gemm_fp4"]
+__all__ = ["gemm_fp4", "GEMM_FP4_KEPT_OPS"]
+
+# The forward GEMM of ``gemm_fp4`` as a ``torch.ops`` path, eager and compiled. A selective activation-checkpoint policy
+# that keeps this op's output recomputes only the quantize kernels, not the GEMM.
+GEMM_FP4_KEPT_OPS = ("primus_turbo::gemm_fp4_impl",)
+
+
+def _fp4_recipes(preshuffle: bool, gradient_sr: bool) -> dict:
+    """The MXFP4 GEMM's six recipes (a, a_t, b, b_t, grad, grad_t) for one (preshuffle, gradient SR) pair."""
+    return {
+        "a": ScalingRecipe(
+            use_2d_block=False, use_sr=False, use_rht=False, shuffle_scale=preshuffle, shuffle_out=False
+        ),
+        "a_t": ScalingRecipe(
+            use_2d_block=False, use_sr=False, use_rht=True, shuffle_scale=preshuffle, shuffle_out=preshuffle
+        ),
+        "b": ScalingRecipe(
+            use_2d_block=True, use_sr=False, use_rht=False, shuffle_scale=preshuffle, shuffle_out=preshuffle
+        ),
+        "b_t": ScalingRecipe(
+            use_2d_block=True, use_sr=False, use_rht=False, shuffle_scale=preshuffle, shuffle_out=preshuffle
+        ),
+        "g": ScalingRecipe(
+            use_2d_block=False, use_sr=gradient_sr, use_rht=False, shuffle_scale=preshuffle, shuffle_out=False
+        ),
+        "g_t": ScalingRecipe(
+            use_2d_block=False, use_sr=gradient_sr, use_rht=True, shuffle_scale=preshuffle, shuffle_out=False
+        ),
+    }
+
+
+# Module constants, built at import: traced code can read the fields of a ScalingRecipe built here, not of one built
+# inside the compiled region.
+_FP4_RECIPES = {(p, sr): _fp4_recipes(p, sr) for p in (False, True) for sr in (False, True)}
 
 
 def _bgrad_gemm_fp4_impl_wrapper(
@@ -109,20 +143,8 @@ class FP4GemmMXFunction(torch.autograd.Function):
 
         preshuffle = config.use_preshuffle
 
-        a_scaling_recipe = ScalingRecipe(
-            use_2d_block=False,
-            use_sr=False,
-            use_rht=False,
-            shuffle_scale=preshuffle,
-            shuffle_out=False,
-        )
-        a_t_scaling_recipe = ScalingRecipe(
-            use_2d_block=False,
-            use_sr=False,
-            use_rht=True,
-            shuffle_scale=preshuffle,
-            shuffle_out=preshuffle,
-        )
+        recipes = _FP4_RECIPES[(preshuffle, False)]
+        a_scaling_recipe, a_t_scaling_recipe = recipes["a"], recipes["a_t"]
         if isinstance(a, QuantizedTensor):
             check_quantized_tensor(a, config, scaling_recipe=a_scaling_recipe)
             a_row, a_row_scale = a.qdata, a.scale_inv
@@ -150,20 +172,7 @@ class FP4GemmMXFunction(torch.autograd.Function):
                 scale_rounding_mode=config.scale_rounding_mode,
             )
 
-        b_scaling_recipe = ScalingRecipe(
-            use_2d_block=True,
-            use_sr=False,
-            use_rht=False,
-            shuffle_scale=preshuffle,
-            shuffle_out=preshuffle,
-        )
-        b_t_scaling_recipe = ScalingRecipe(
-            use_2d_block=True,
-            use_sr=False,
-            use_rht=False,
-            shuffle_scale=preshuffle,
-            shuffle_out=preshuffle,
-        )
+        b_scaling_recipe, b_t_scaling_recipe = recipes["b"], recipes["b_t"]
         if isinstance(b, QuantizedTensor):
             check_quantized_tensor(b, config, scaling_recipe=b_scaling_recipe)
             b_row, b_row_scale = b.qdata, b.scale_inv
@@ -229,20 +238,8 @@ class FP4GemmMXFunction(torch.autograd.Function):
         preshuffle = ctx.config.use_preshuffle
         default_backend = (BackendType.AITER if preshuffle else BackendType.HIPBLASLT).value
 
-        grad_out_scaling_recipe = ScalingRecipe(
-            use_2d_block=False,
-            use_sr=ctx.config.use_gradient_sr,
-            use_rht=False,
-            shuffle_scale=preshuffle,
-            shuffle_out=False,
-        )
-        grad_out_t_scaling_recipe = ScalingRecipe(
-            use_2d_block=False,
-            use_sr=ctx.config.use_gradient_sr,
-            use_rht=True,
-            shuffle_scale=preshuffle,
-            shuffle_out=False,
-        )
+        recipes = _FP4_RECIPES[(preshuffle, bool(ctx.config.use_gradient_sr))]
+        grad_out_scaling_recipe, grad_out_t_scaling_recipe = recipes["g"], recipes["g_t"]
 
         g_row, g_row_scale, g_col, g_col_scale = quantize_fp4_with_trans(
             grad_out,
@@ -302,11 +299,16 @@ class FP4GemmMXFunction(torch.autograd.Function):
 @torch._dynamo.disable(
     recursive=True,
     reason=(
-        "FP4 GEMM constructs QuantizedTensor wrapper subclasses inside its "
-        "autograd.Function.forward and reads their inner tensors (data / scale_inv). "
-        "Dynamo cannot recover Python sources for those graph-internal inner tensors, "
+        "FP4 GEMM on QuantizedTensor / QuantizedTensorPair inputs reads their inner tensors (data / scale_inv) "
+        "inside its autograd.Function.forward; Dynamo cannot recover Python sources for those graph-internal "
+        "inner tensors. Stochastic rounding draws a host-side seed per call. Fused gradient accumulation and "
+        "gfx1250 also stay outside the graph."
     ),
 )
+def _gemm_fp4_untraced(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern) -> torch.Tensor:
+    return _gemm_fp4_dispatch(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
+
+
 def gemm_fp4(
     a: Union[torch.Tensor, QuantizedTensor, QuantizedTensorPair],
     b: Union[torch.Tensor, QuantizedTensor, QuantizedTensorPair],
@@ -373,6 +375,12 @@ def gemm_fp4(
     FP4 Format (config.format):
         - E2M1_X2
 
+    torch.compile: a call on plain bf16 / fp16 tensors with a bf16 / fp16 output, without
+    ``fuse_bgrad_accum_pattern`` or ``use_gradient_sr`` and off gfx1250, is traced into the
+    caller's graph (preshuffled operands included). Every other call (``QuantizedTensor`` /
+    ``QuantizedTensorPair`` inputs, fused gradient accumulation, stochastic rounding, gfx1250,
+    other dtypes) runs outside it, as a graph break.
+
     Example::
 
         >>> # Basic usage
@@ -387,7 +395,28 @@ def gemm_fp4(
     """
     if config is None:
         config = Float4QuantConfig()
+    plain = not isinstance(a, (QuantizedTensor, QuantizedTensorPair)) and not isinstance(
+        b, (QuantizedTensor, QuantizedTensorPair)
+    )
+    half = (torch.bfloat16, torch.float16)
+    if (
+        plain
+        and config.granularity == ScalingGranularity.MX_BLOCKWISE
+        and fuse_bgrad_accum_pattern is None
+        and not config.use_gradient_sr
+        and not is_gfx1250()
+        and a.dtype in half
+        and b.dtype in half
+        and (out_dtype or torch.promote_types(a.dtype, b.dtype)) in half
+    ):
+        # On plain tensors without stochastic rounding the MX path builds no QuantizedTensor: its quantizes and GEMMs
+        # are registered ops (the FlyDSL dual quantize under compile, the HIP one, gemm_fp4_impl), so it stays in the
+        # caller's graph.
+        return _gemm_fp4_dispatch(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
+    return _gemm_fp4_untraced(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
 
+
+def _gemm_fp4_dispatch(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern) -> torch.Tensor:
     if isinstance(a, QuantizedTensorPair):
         a_data, a_data_t = a.data, a.data_t
     else:
