@@ -38,6 +38,12 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 |---|---|---|---|
 | `PRIMUS_TURBO_AUTO_TUNE` | `bool` | `False` | "1" turns auto-tuning across registered kernel backends on for every op, and the FlyDSL kernel-level tuners with it. An explicit per-op backend still wins over it, and so does `GlobalBackendManager.set_auto_tune`. Read at the first dispatch or FlyDSL launch. |
 
+### Fused collective GEMMs
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `PRIMUS_TURBO_FUSED_GEMM_CONFIG` | `str \| None` | unset | Path of a JSON file of launch-knob rules for the fused collective GEMMs (GemmA2A, A2AGemm, AgGemm, GemmRS) behind the Ulysses ops; format in `primus_turbo/flydsl/fused_collective_gemm/launch_config.py`. Unset: the kernels' shape heuristics. Every rank of a group must read the same file: the ranks launch one kernel together, and ranks with different rules can hang. Read at the first fused launch. |
+
 ### Dispatch diagnostics
 
 | Variable | Type | Default | Description |
