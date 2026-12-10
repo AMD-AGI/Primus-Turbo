@@ -185,6 +185,23 @@ class GEMMFP4HipBLASLtBackend(KernelBackend):
         )
 
 
+def aiter_gemm_a4w4(a, b, a_scale_inv, b_scale_inv, out_dtype):
+    """``aiter.gemm_a4w4`` on a shuffled ``b`` whose rows are padded to whole 256-wide N tiles.
+
+    AITER's 192x256, 224x256, 256x256 and 128x512 asm kernels store the whole last N tile with no
+    mask at N, so at a ragged N the extra columns overwrite the start of the next output row
+    (ROCm/aiter#9151). Zero rows appended after the shuffle are zero 16-row shuffle blocks, and the
+    shuffled scales already have 256-row padding.
+    """
+    n = b.size(0)
+    n_pad = ceil_div(n, 256) * 256
+    if n_pad != n:
+        pad = b.new_zeros((n_pad - n, b.size(1)), dtype=torch.uint8)
+        b = torch.cat((b.view(torch.uint8), pad)).view(b.dtype)
+    out = get_aiter().gemm_a4w4(a, b, a_scale_inv, b_scale_inv, dtype=out_dtype, bpreshuffle=True)
+    return out if n_pad == n else out[:, :n].contiguous()
+
+
 class GEMMFP4AITERBackend(KernelBackend):
     SUPPORTED_GRANULARITIES = {
         ScalingGranularity.MX_BLOCKWISE,
@@ -270,15 +287,13 @@ class GEMMFP4AITERBackend(KernelBackend):
             # were already produced in the AITER 16x16-tile layout (e.g. via
             # quantize_mxfp4{,_dual}(shuffle_scale=True, shuffle_out=True)).
             # Skip the 3 standalone shuffle kernel launches.
-            return get_aiter().gemm_a4w4(a, b, a_scale_inv, b_scale_inv, dtype=out_dtype, bpreshuffle=True)
+            return aiter_gemm_a4w4(a, b, a_scale_inv, b_scale_inv, out_dtype)
 
         # NOTE: AITER FP4 GEMM requires shuffled scale and B
         a_scale_inv_shuffled = torch.ops.primus_turbo_cpp_extension.shuffle_scale(a_scale_inv, [16, 16])
         b_scale_inv_shuffled = torch.ops.primus_turbo_cpp_extension.shuffle_scale(b_scale_inv, [16, 16])
         b_shuffled = torch.ops.primus_turbo_cpp_extension.shuffle_weight(b, [16, 16])
-        return get_aiter().gemm_a4w4(
-            a, b_shuffled, a_scale_inv_shuffled, b_scale_inv_shuffled, dtype=out_dtype, bpreshuffle=True
-        )
+        return aiter_gemm_a4w4(a, b_shuffled, a_scale_inv_shuffled, b_scale_inv_shuffled, out_dtype)
 
 
 class GEMMFP4FlyDSLBackend(KernelBackend):

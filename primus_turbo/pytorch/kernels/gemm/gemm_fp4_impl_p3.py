@@ -10,7 +10,6 @@ import torch
 
 _torch_custom_op_wrapper = torch.library.custom_op
 
-from primus_turbo.common.aiter_utils import get_aiter
 from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import gemm_mxfp4_flydsl_kernel
 from primus_turbo.pytorch.core.backend import (
     AutoKernelDispatcher,
@@ -24,6 +23,7 @@ from primus_turbo.pytorch.core.backend import (
 )
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity, float4_e2m1fn_x2
 from primus_turbo.pytorch.core.utils import is_gfx942, is_gfx950
+from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl_stock import aiter_gemm_a4w4
 
 
 def ceil_div(a, b):
@@ -226,15 +226,13 @@ class GEMMFP4AITERBackend(KernelBackend):
             # were already produced in the AITER 16x16-tile layout (e.g. via
             # quantize_mxfp4{,_dual}(shuffle_scale=True, shuffle_out=True)).
             # Skip the 3 standalone shuffle kernel launches.
-            return get_aiter().gemm_a4w4(a, b, a_scale_inv, b_scale_inv, dtype=out_dtype, bpreshuffle=True)
+            return aiter_gemm_a4w4(a, b, a_scale_inv, b_scale_inv, out_dtype)
 
         # NOTE: AITER FP4 GEMM requires shuffled scale and B
         a_scale_inv_shuffled = torch.ops.primus_turbo_cpp_extension.shuffle_scale(a_scale_inv, [16, 16])
         b_scale_inv_shuffled = torch.ops.primus_turbo_cpp_extension.shuffle_scale(b_scale_inv, [16, 16])
         b_shuffled = torch.ops.primus_turbo_cpp_extension.shuffle_weight(b, [16, 16])
-        return get_aiter().gemm_a4w4(
-            a, b_shuffled, a_scale_inv_shuffled, b_scale_inv_shuffled, dtype=out_dtype, bpreshuffle=True
-        )
+        return aiter_gemm_a4w4(a, b_shuffled, a_scale_inv_shuffled, b_scale_inv_shuffled, out_dtype)
 
 
 class GEMMFP4FlyDSLBackend(KernelBackend):
