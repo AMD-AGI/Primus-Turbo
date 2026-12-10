@@ -107,9 +107,21 @@ _BUILD_GROUPED = textwrap.dedent(
 )
 
 
+# The checkout under test. The builds run in child processes, some of them in a temporary directory, so put the
+# checkout first on their path: otherwise they import the image's installed ``primus_turbo`` (rocm/primus:v26.10
+# ships a ``gemm_mxfp4_kernel_stock`` without the deferred drain) and test that instead.
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
+def _child_env(**kw):
+    env = dict(os.environ, **kw)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (_REPO_ROOT, env.get("PYTHONPATH")) if p)
+    return env
+
+
 def _isa(tmp_path, defer, shape, build=_BUILD, args=(), all_modules=False):
     tmp_path.mkdir()
-    env = dict(os.environ)
+    env = _child_env()
     env.update(
         COMPILE_ONLY="1",
         FLYDSL_COMPILE_COMPILE_ONLY="1",
@@ -292,7 +304,7 @@ _WORKER = textwrap.dedent(
 
 
 def _run_arm(tmp_path, defer):
-    env = dict(os.environ, FLYDSL_RUNTIME_ENABLE_CACHE="0")
+    env = _child_env(FLYDSL_RUNTIME_ENABLE_CACHE="0")
     out = tmp_path / f"out_{int(defer)}.pt"
     subprocess.run(
         [
