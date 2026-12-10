@@ -7,6 +7,7 @@
 """MoE dispatch into the FC1 grouped GEMM: ZeroEP vs Turbo DeepEP + permute vs RCCL all-to-all.
 
     torchrun --nproc-per-node 4 benchmark/ops/training/bench_zero_ep_dispatch.py [--tokens 1024 2048 4096]
+        [--deepep-cus 32]
 
 Per configuration, per epoch (max over ranks, mean over iterations):
   dispatch          dispatch alone, until the expert-contiguous operand and group_lens are ready
@@ -96,6 +97,9 @@ def main():
     p.add_argument("--iters", type=int, default=100)
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--skip", nargs="*", default=[], help="paths to skip: zeroep deepep rccl")
+    p.add_argument(
+        "--deepep-cus", type=int, default=32, help="CUs of the DeepEP kernels (deepep_num_use_cu, even)"
+    )
     args = p.parse_args()
 
     local = int(os.environ["LOCAL_RANK"])
@@ -123,7 +127,11 @@ class Bench:
         self.rank, world = group.rank(), group.size()
         E, K, H = args.experts, args.topk, args.hidden
         self.w = torch.randn(E // world, 2 * args.ffn, H, dtype=torch.bfloat16, device=dev) * 0.02
-        self.deepep_dispatcher = DeepEPTokenDispatcher(E, K, group) if "deepep" not in args.skip else None
+        self.deepep_dispatcher = (
+            DeepEPTokenDispatcher(E, K, group, deepep_num_use_cu=args.deepep_cus)
+            if "deepep" not in args.skip
+            else None
+        )
         self.rccl_dispatch = RcclDispatch(group, E)
 
     def gemm(self, a, lens, offs=None):
