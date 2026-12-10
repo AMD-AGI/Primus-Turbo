@@ -366,6 +366,31 @@ _SWA_ENV = os.environ.get("GPTOSS_ATTN_SWA_PACKED", "0")
 SWA_PACKED = {"fwd", "dkdv", "dq"} if _SWA_ENV == "1" else {x for x in _SWA_ENV.split(",") if x and x != "0"}
 
 
+# sliding-window layers on the Gluon BF16 kernels (gfx1250; gluon/attention/gptoss_swa_gluon.py): forward, dQ (with the
+# delta preprocess fused in) and dK / dV, all bit-identical to the Triton kernels used otherwise (o, lse, dq, dk, dv,
+# dsink); takes precedence over GPTOSS_ATTN_SWA_PACKED / swa_packed for those layers
+SWA_GLUON = os.environ.get("GPTOSS_ATTN_SWA_GLUON", "0") == "1"
+_SWA_LOG = os.environ.get("GPTOSS_ATTN_SWA_GLUON_LOG", "0") == "1"  # print each distinct dispatch once
+_SWA_SEEN = set()
+
+
+def _swa_log(kind, win, *ts):
+    if not _SWA_LOG or win < 0:
+        return
+    key = (kind,) + tuple((tuple(t.shape), t.stride(), str(t.dtype)) if hasattr(t, "stride") else t for t in ts)
+    if key not in _SWA_SEEN:
+        _SWA_SEEN.add(key)
+        print(f"[swa-gluon] {key}", flush=True)
+
+
+def _gluon(win, q, k):
+    if not SWA_GLUON or win < 0:
+        return None
+    from primus_turbo.gluon.attention import gptoss_swa_gluon as GS
+
+    return GS if GS.supported(q, k, win) else None
+
+
 def _packed(kind, win, q, k, packed=None):
     if win < 0 or kind not in (SWA_PACKED if packed is None else packed):
         return None
@@ -420,6 +445,10 @@ def sink_attn_fwd(q, k, v, sink, sm_scale, window_size=(-1, 0), out_sbhd=False, 
         # an sbhd caller of bshd q: o in sbhd storage, which it reshapes to [S, B, H D] with no copy
         o = torch.empty((s, b, h, d), dtype=q.dtype, device=q.device).permute(1, 0, 2, 3)
     lse = torch.empty((b, h, s), dtype=torch.float32, device=q.device)
+    GS = _gluon(win, q, k)
+    _swa_log("fwd", win, GS is not None, q, k, o)
+    if GS is not None:
+        return GS.fwd(q, k, v, sink, sm_scale, win, o, lse)
     P = _packed("fwd", win, q, k, packed)
     if P is not None:
         return P.swa_fwd_packed(q, k, v, sink, sm_scale, win, o, lse)
@@ -442,6 +471,10 @@ def sink_attn_bwd(do, q, k, v, o, lse, sink, sm_scale, window_size=(-1, 0), pack
     win = _win(window_size)
     if do.stride(-1) != 1:
         do = do.contiguous()
+    GS = _gluon(win, q, k)
+    _swa_log("bwd", win, GS is not None and GS.bwd_supported(do, o, q), sink is None or EXACT_DSINK, do, o, q)
+    if GS is not None and GS.bwd_supported(do, o, q) and (sink is None or EXACT_DSINK):
+        return GS.bwd(do, q, k, v, o, lse, sink, sm_scale, win, EXACT_DSINK)
     delta = torch.empty_like(lse)
     has_sink = sink is not None
     nmb = s // PRE_BM
