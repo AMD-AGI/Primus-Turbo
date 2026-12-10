@@ -25,6 +25,13 @@ def is_gfx950() -> bool:
     return get_device_compute_capability() == (9, 5)
 
 
+def is_gfx950_device(device: torch.device) -> bool:
+    """``is_gfx950`` for the device an operand lives on rather than the current device; False, not an error, for a
+    device that is not a GPU (a ``can_handle`` asks it about any operand)."""
+    device = torch.device(device)
+    return device.type == "cuda" and _get_device_compute_capability(device) == (9, 5)
+
+
 def is_gfx942() -> bool:
     return get_device_compute_capability() == (9, 4)
 
