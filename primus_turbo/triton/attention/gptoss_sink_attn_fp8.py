@@ -18,7 +18,8 @@ scales; a layer's first step takes current-scaling amax passes):
   * dO: the backward preprocess (with delta = rowsum(O dO) from the bf16 O / dO, and the sink gradient).
   * P: in [0, 1]; computed pre-multiplied by 2^8 (folded into the exp2 offset: free) and cast to e4m3; 2^-8 is folded
     back in the fp32 epilogue.
-  * dS: 2x headroom (GPTOSS_FP8_ATTN_DS_MARGIN), amax recorded by the dQ kernel. The first step uses the bound
+  * dS: 2x headroom (GPTOSS_FP8_ATTN_DS_MARGIN), amax recorded by the dQ kernel (GPTOSS_GL_DS_ONCE=1: by the Gluon
+    dK / dV kernel, which also stores the e4m3 dS^T once for a plain dQ = dS K GEMM). The first step uses the bound
     |dS| <= 2 D amax(dO) amax(V).
   Every e4m3 cast saturates (gfx1250's v_cvt_scalef32_pk8_fp8_f32 clamps to +-448: no min / max in the loops).
   O, dQ, dK, dV are written in bf16; the backward saves the FP8 Q / K / V (half the bf16 bytes).
@@ -82,7 +83,9 @@ KV_DELAYED = os.environ.get("GPTOSS_FP8_ATTN_KV_DELAYED", "1") == "1"
 ONE_LOAD_DKDV = os.environ.get("GPTOSS_FP8_ATTN_ONE_LOAD_DKDV", "0") == "1"
 ONE_LOAD_DQ = os.environ.get("GPTOSS_FP8_ATTN_ONE_LOAD_DQ", "0") == "1"
 PRE_BM = int(os.environ.get("GPTOSS_FP8_ATTN_PRE_BM", "128"))
-# full-causal backward dK / dV + dQ in Gluon (gfx1250; primus_turbo.gluon.attention.gptoss_fp8_attn_gluon)
+# full-causal backward dK / dV + dQ in Gluon (gfx1250; primus_turbo.gluon.attention.gptoss_fp8_attn_gluon);
+# with GPTOSS_GL_DS_ONCE=1 the dK / dV kernel stores e4m3 dS^T (+ the dS amax) and dQ is an FP8 GEMM over it
+# (bit-identical; a temporary B H S (S + 128) / 2-byte buffer, freed after dQ)
 GLUON_BWD = os.environ.get("GPTOSS_FP8_ATTN_GLUON", "0") == "1"
 # [GLUON_FWD] full-causal forward in Gluon (gfx1250; primus_turbo.gluon.attention.gptoss_fp8_attn_fwd_gluon), bit-identical
 GLUON_FWD = os.environ.get("GPTOSS_FP8_ATTN_GLUON_FWD", "0") == "1"
@@ -475,6 +478,7 @@ def _fp8_bwd_pre_kernel(
     sob, sos, soh, sdb, sds, sdh, s8b, s8s, s8h,
     S, H,
     HAS_SINK: tl.constexpr, BLOCK_M: tl.constexpr, D: tl.constexpr,
+    QDO=None, NLD=None, TILES: tl.constexpr = False,
 ):
     """delta = rowsum(O dO) (bf16 inputs, fp32), the dsink partials, dO quantized with the delayed scale DEQ[1]
     (saturating; SC[3] <- it) and dO's amax for the next step."""
@@ -488,15 +492,31 @@ def _fp8_bwd_pre_kernel(
     delta = tl.sum(o * do, 1)
     row = (b * H + h) * S + offs_m
     # what the dK / dV / dQ kernels add in their fmas: ND = -ds_mul delta, NL = 8 - log2(e) lse (2^8 P)
-    tl.store(DELTA + row, -tl.load(DEQ + 2) * delta)
+    nd = -tl.load(DEQ + 2) * delta
+    tl.store(DELTA + row, nd)
     lse = tl.load(LSE + row)
-    tl.store(NL + row, 8.0 - lse * 1.4426950408889634)
+    nl = 8.0 - lse * 1.4426950408889634
+    tl.store(NL + row, nl)
     do_deq = tl.load(DEQ + 1)
     if (pid_m == 0) & (h == 0) & (b == 0):
         tl.store(SC + 3, do_deq)
     tl.store(AMAX + (b * H + h) * tl.num_programs(0) + pid_m, tl.max(tl.max(tl.abs(do), 1), 0))
     d8 = tl.minimum(tl.maximum(do * (1.0 / do_deq), -448.0), 448.0)
     tl.store(DO8 + b * s8b + h * s8h + offs_m[:, None] * s8s + offs_d[None, :], d8.to(DO8.dtype.element_ty))
+    if TILES:
+        # GPTOSS_FP8_ATTN_FUSED_PRE: the Gluon dK / dV operand tiles (gptoss_fp8_attn_gluon.qdo_tiles / nld_tiles
+        # layouts; G = 8 q heads per kv head): tile t = position // 8, row m = (position % 8) 8 + h % 8;
+        # rows 128-191 dO, 192-255 dO^T of QDO [B, HK, S / 8, 256, 64], NLD [B, HK, S / 8, 2, 64] = (nl, nd)
+        hk = h // 8
+        tt = offs_m // 8
+        mt = (offs_m % 8) * 8 + h % 8
+        tb = QDO + ((b * (H // 8) + hk) * (S // 8) + tt) * (256 * 64)
+        q8v = d8.to(QDO.dtype.element_ty)
+        tl.store(tb[:, None] + (128 + mt)[:, None] * 64 + offs_d[None, :], q8v)
+        tl.store(tb[:, None] + (192 + offs_d)[None, :] * 64 + mt[:, None], q8v)
+        nb = NLD + ((b * (H // 8) + hk) * (S // 8) + tt) * 128 + mt
+        tl.store(nb, nl)
+        tl.store(nb + 64, nd)
     if HAS_SINK:
         p = tl.exp(tl.load(SINK + h).to(tl.float32) - lse)
         nmb = tl.cdiv(S, BLOCK_M)
@@ -948,7 +968,7 @@ def fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd=False):
     return o, lse, q8, k8, v8, sc, (q, k) if qkb else None
 
 
-def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk16=None):
+def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk16=None, pre_tiles=None):
     b, s, h, d = q8.shape
     hk = k8.shape[2]
     win = _win(window_size)
@@ -966,11 +986,18 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
     nmb = s // PRE_BM
     dsp = torch.empty((b, h, nmb), dtype=torch.float32, device=dev) if has_sink else delta
     dopart = _part(nmb * h * b, dev)
+    tiled = {}
+    if pre_tiles is not None and GLUON_BWD and qk16 is None and PRE_BM % 8 == 0:
+        from primus_turbo.gluon.attention import gptoss_fp8_attn_gluon as _gl
+
+        if _gl.supported(b, s, h, hk, d, _win(window_size), dev):
+            nld = torch.empty((b, hk, s // 8, 2, 64), dtype=torch.float32, device=dev)
+            tiled = dict(QDO=pre_tiles[0], NLD=nld, TILES=True)
     _fp8_bwd_pre_kernel[(nmb, h, b)](
         o, do, do8, lse, delta, nl, sink if has_sink else lse, dsp, sc, st.deq, dopart,
         o.stride(0), o.stride(1), o.stride(2), do.stride(0), do.stride(1), do.stride(2),
         do8.stride(0), do8.stride(1), do8.stride(2),
-        s, h, HAS_SINK=has_sink, BLOCK_M=PRE_BM, D=d, num_warps=PRE_WARPS,
+        s, h, HAS_SINK=has_sink, BLOCK_M=PRE_BM, D=d, num_warps=PRE_WARPS, **tiled,
     )
     dq = _empty_bf16_like(q8, o.dtype)
     dk = _empty_bf16_like(k8, o.dtype)
@@ -981,6 +1008,14 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
     if GLUON_BWD and not qkb:
         from primus_turbo.gluon.attention import gptoss_fp8_attn_gluon as _gl
 
+        if tiled:
+            dspart = _gl.bwd_tiled(q8, do8, k8, v8, nl, delta, dq, dk, dv, sc, st.deq, sm_scale, tiled["QDO"],
+                                   tiled["NLD"], pre_tiles[1])
+            del tiled, pre_tiles
+            _fin_kernel[(2,)](dopart, dopart.numel(), dspart, dspart.numel(), dspart, 0, st.deq, I0=1, I1=2, I2=7,
+                              M0=0, M1=1, M2=0, margin=DS_MARGIN, BLOCK=1024, num_warps=4)
+            dsink = dsp.sum(dim=(0, 2)).to(sink.dtype) if has_sink else None
+            return dq, dk, dv, dsink
         if _gl.supported(b, s, h, hk, d, win, dev):
             dspart = _gl.bwd(q8, do8, k8, v8, nl, delta, dq, dk, dv, sc, st.deq, sm_scale)
             _fin_kernel[(2,)](dopart, dopart.numel(), dspart, dspart.numel(), dspart, 0, st.deq, I0=1, I1=2, I2=7,
@@ -1056,7 +1091,9 @@ class GptOssSinkAttnFp8Func(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, sink, sm_scale, window_size, out_sbhd, st):
         _dbg(f"fwd{window_size[0]}", q=q, k=k, v=v)
+        st._pre_tiles = None
         o, lse, q8, k8, v8, sc, qk16 = fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd)
+        ctx.pre_tiles, st._pre_tiles = st._pre_tiles, None  # GPTOSS_FP8_ATTN_FUSED_PRE (gluon fwd ws)
         ctx.qkb = qk16 is not None
         ctx.save_for_backward(q8, k8, v8, o, lse, sc, sink, *(qk16 or ()))
         ctx.sm_scale = sm_scale
@@ -1068,8 +1105,9 @@ class GptOssSinkAttnFp8Func(torch.autograd.Function):
     def backward(ctx, do):
         q8, k8, v8, o, lse, sc, sink, *qk16 = ctx.saved_tensors
         _dbg(f"bwd{ctx.window_size[0]}", do=do, o=o)
+        pre, ctx.pre_tiles = ctx.pre_tiles, None
         dq, dk, dv, dsink = fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, ctx.sm_scale, ctx.window_size, ctx.st,
-                                         tuple(qk16) if ctx.qkb else None)
+                                         tuple(qk16) if ctx.qkb else None, pre_tiles=pre)
         return dq, dk, dv, dsink, None, None, None, None
 
 

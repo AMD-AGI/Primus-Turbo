@@ -122,6 +122,34 @@ _FAST_ROUTE = __import__("os").environ.get("PRIMUS_OSS_MOE_FAST_ROUTE", "0") == 
 _MX8_WREF = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_WREF", "0")
 
 
+# PRIMUS_OSS_MOE_ASSERT_LITE=1 (atsmall): the forced-even window check "poffs[e] == e * even for e in [0, E]" runs as
+# one Triton kernel + one _assert_async (2 launches instead of sub / eq / all / eq / and / assert = 6), and the
+# backward's wgrad skips re-checking the same saved poffs against the same window (2 x 6 launches per layer).
+# Same condition, same failure (device-side assert); ~400 fewer launches per step at 24 layers.
+_ASSERT_LITE = __import__("os").environ.get("PRIMUS_OSS_MOE_ASSERT_LITE", "0") == "1"
+# PRIMUS_OSS_MOE_MX8_WG_SUMSQ=1 (atsmall): the MXFP8 expert wgrad (beta 0, EPI 4) also writes per-CTA sums of squares
+# of the main_grad values it stores (w._primus_main_grad_sumsq, flagged fresh), so the grad-norm / NaN-check pass skips
+# re-reading the expert grads (Primus PRIMUS_GRAD_CHECK_FOLD=1 / the NaN-check-off path fold them in)
+_MX8_WG_SUMSQ = __import__("os").environ.get("PRIMUS_OSS_MOE_MX8_WG_SUMSQ", "0") == "1"
+
+
+@triton.jit
+def _even_ok_kernel(POFFS, OUT, E, EVEN, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    m = i <= E
+    p = tl.load(POFFS + i, mask=m, other=0).to(tl.int64)
+    bad = tl.sum((m & (p != i.to(tl.int64) * EVEN)).to(tl.int32), axis=0)
+    tl.store(OUT, bad == 0)
+
+
+def assert_even_windows(poffs, even):
+    """device-side assert that poffs == arange(E + 1) * even (no host sync)."""
+    E = poffs.numel() - 1
+    ok = torch.empty((1,), dtype=torch.bool, device=poffs.device)
+    _even_ok_kernel[(1,)](poffs, ok, E, int(even), BLOCK=triton.next_power_of_2(E + 1), num_warps=1)
+    torch._assert_async(ok)
+
+
 # PRIMUS_OSS_MOE_WQ_WARPS (default 8): warps of the TW / block weight-cache kernels (_wpad_kernel, _qt_from_q_kernel)
 _WQ_WARPS = int(__import__("os").environ.get("PRIMUS_OSS_MOE_WQ_WARPS", "8"))
 
@@ -583,7 +611,7 @@ def _write_wgrad(w, g, accumulate, split):
     return src.reshape(E, N, K).to(w.dtype)
 
 
-def _wgrad_direct(w, lhs, rhs, lhs_s, rhs_s, poffs, n, k, accumulate, split, window, even=None):
+def _wgrad_direct(w, lhs, rhs, lhs_s, rhs_s, poffs, n, k, accumulate, split, window, even=None, checked=None):
     """PRIMUS_OSS_MOE_WG_DIRECT: vk wgrad of the padded operands ([n, P] x [k, P] per expert) stored straight into
     w.main_grad [E, N, K]; returns the dummy wgrad, or None when this case is not covered (caller falls back)."""
     if not (_WG_DIRECT and (_MX or _TW)):
@@ -597,10 +625,21 @@ def _wgrad_direct(w, lhs, rhs, lhs_s, rhs_s, poffs, n, k, accumulate, split, win
         from primus_turbo.gluon.gemm.grouped_gemm_mxfp8_wgrad import mx8_wgrad_auto
 
         # expert g's window is exactly [g even, (g+1) even) (the kernel's window is static)
-        torch._assert_async(((poffs[1:] - poffs[:-1]) == even).all() & (poffs[0] == 0))
+        if not (_ASSERT_LITE and checked is not None and checked == even):  # the forward checked this poffs
+            torch._assert_async(((poffs[1:] - poffs[:-1]) == even).all() & (poffs[0] == 0))
         beta = 0.0 if main_grad_first_write(w) else 1.0
-        mx8_wgrad_auto(lhs, rhs, lhs_s, rhs_s, poffs, even, mg, beta, halfp, half, K)
-        w._primus_main_grad_sumsq_fresh = False
+        sq = None
+        if _MX8_WG_SUMSQ:
+            from primus_turbo.gluon.gemm.grouped_gemm_mxfp8_wgrad import mx8_wgrad_sq_numel, mx8_wgrad_sq_ok
+
+            if mx8_wgrad_sq_ok(beta):
+                n_sq = mx8_wgrad_sq_numel(lhs.shape[0], rhs.shape[0], poffs.numel() - 1)
+                sq = getattr(w, "_primus_main_grad_sumsq", None)
+                if sq is None or sq.numel() != n_sq or sq.device != mg.device:
+                    sq = torch.empty(n_sq, dtype=torch.float32, device=mg.device)
+                    w._primus_main_grad_sumsq = sq
+        mx8_wgrad_auto(lhs, rhs, lhs_s, rhs_s, poffs, even, mg, beta, halfp, half, K, sq=sq)
+        w._primus_main_grad_sumsq_fresh = sq is not None
         w.grad_added_to_main_grad = True
         return _get_dummy_wgrad(w.shape, w.dtype)
     tm, tn = 256, 256
@@ -659,7 +698,11 @@ class _FP8BlockMoEPadded(torch.autograd.Function):
         else:
             xq, xs, xT, xTs = quant_dual_blk(_pad_cols(x, HP), P, rowmap, preal=preal, compact_t=ct)
         if even is not None:
-            torch._assert_async(((poffs[1:] - poffs[:-1]) == even).all() & (poffs[0] == 0))
+            if _ASSERT_LITE:
+                assert_even_windows(poffs, even)
+            else:
+                torch._assert_async(((poffs[1:] - poffs[:-1]) == even).all() & (poffs[0] == 0))
+        ctx.even_checked = even
         l1 = _gg(xq, xs, c1.q, c1.s, poffs, even, c1, "q", pa=_pk_view(xs, P, HP))  # [P, 2IP]
         if _MX or _TW:
             aq, as_, aT, aTs = _tw_delayed(
@@ -713,13 +756,14 @@ class _FP8BlockMoEPadded(torch.autograd.Function):
         even = None
         if _VK_KWIN_EVEN and (T, K, E) in _EVEN_SHAPES:
             even = -(-(-(-T * K // E)) // _B._ALIGN) * _B._ALIGN  # ceil(T K / E), padded to the window alignment
-        dW2 = _wgrad_direct(w2, dT, aT, dTs, aTs, poffs, HP, IP, ctx.accumulate, 1, T, even) if ctx.wk == "vk" else None
+        chk = ctx.even_checked
+        dW2 = _wgrad_direct(w2, dT, aT, dTs, aTs, poffs, HP, IP, ctx.accumulate, 1, T, even, chk) if ctx.wk == "vk" else None
         if dW2 is None:
             g2 = torch.empty((E, HP, IP), device=dy.device, dtype=torch.bfloat16)
             _B._run_wgrad(ctx.wk, dT, aT, dTs, aTs, poffs, HP, IP, g2, 0.0, perm, T)
             dW2 = _write_wgrad(w2, g2, ctx.accumulate, 1)
             del g2
-        dW1 = _wgrad_direct(w1, gT, xT, gTs, xTs, poffs, 2 * IP, HP, ctx.accumulate, 2, T, even) if ctx.wk == "vk" else None
+        dW1 = _wgrad_direct(w1, gT, xT, gTs, xTs, poffs, 2 * IP, HP, ctx.accumulate, 2, T, even, chk) if ctx.wk == "vk" else None
         if dW1 is None:
             g1 = torch.empty((E, 2 * IP, HP), device=dy.device, dtype=torch.bfloat16)
             _B._run_wgrad(ctx.wk, gT, xT, gTs, xTs, poffs, 2 * IP, HP, g1, 0.0, perm, T)

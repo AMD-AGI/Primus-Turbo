@@ -136,6 +136,25 @@ def _store_acc(c_ptr, acc, row0, col0, half: gl.constexpr, rows_left, NREAL: gl.
 
 
 @gluon.jit
+def _sq_tile(c_smem, rows, cols, L4: gl.constexpr, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr,
+             CTA_M: gl.constexpr, CTA_N: gl.constexpr):
+    """[CTA_M, CTA_N] sums of v^2 over the staged bf16 C tile's first rows x cols elements (= exactly what the TDM
+    store writes), one per CTA of the cluster: the tile is viewed as [CTA_M, BM, CTA_N, BN] with the CTA grid on
+    dims 0 / 2 (L4's CGA bases), so both reductions stay inside a CTA."""
+    BM: gl.constexpr = BLOCK_M // CTA_M
+    BN: gl.constexpr = BLOCK_N // CTA_N
+    v = c_smem.reshape((CTA_M, BM, CTA_N, BN)).load(L4).to(gl.float32)
+    i = gl.arange(0, CTA_M, layout=gl.SliceLayout(1, gl.SliceLayout(2, gl.SliceLayout(3, L4))))
+    r = gl.arange(0, BM, layout=gl.SliceLayout(0, gl.SliceLayout(2, gl.SliceLayout(3, L4))))
+    j = gl.arange(0, CTA_N, layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(3, L4))))
+    c = gl.arange(0, BN, layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, L4))))
+    rr = i[:, None, None, None] * BM + r[None, :, None, None]
+    cc = j[None, None, :, None] * BN + c[None, None, None, :]
+    v = gl.where((rr < rows) & (cc < cols), v * v, 0.0)
+    return gl.sum(gl.sum(v, axis=3), axis=1)
+
+
+@gluon.jit
 def mx8_wgrad_kernel(a_ptr, b_ptr, c_ptr, as_ptr, bs_ptr, offs_ptr, stride_a: gl.constexpr, stride_b: gl.constexpr,
                      stride_s: gl.constexpr, G: gl.constexpr, M: gl.constexpr, N: gl.constexpr, W: gl.constexpr,
                      HALFP: gl.constexpr, HALF: gl.constexpr, NREAL: gl.constexpr, GSR: gl.constexpr,
@@ -145,7 +164,8 @@ def mx8_wgrad_kernel(a_ptr, b_ptr, c_ptr, as_ptr, bs_ptr, offs_ptr, stride_a: gl
                      B2_LOAD_LAYOUT: gl.constexpr, ST: gl.constexpr, OCGA: gl.constexpr, BLOCK_M: gl.constexpr,
                      BLOCK_N: gl.constexpr, CTA_M: gl.constexpr, CTA_N: gl.constexpr, GROUP_M: gl.constexpr,
                      EPI: gl.constexpr, C_SMEM: gl.constexpr = None, PACKED: gl.constexpr = False,
-                     SHARED_SCALE_AP: gl.constexpr = None, SHARED_SCALE_BP: gl.constexpr = None):
+                     SHARED_SCALE_AP: gl.constexpr = None, SHARED_SCALE_BP: gl.constexpr = None,
+                     sq_ptr=None, SQ: gl.constexpr = 0, SQ_LAYOUT: gl.constexpr = None):
     CLUSTERED: gl.constexpr = CTA_M * CTA_N > 1
     MT: gl.constexpr = M // BLOCK_M
     NT: gl.constexpr = N // BLOCK_N
@@ -294,6 +314,14 @@ def mx8_wgrad_kernel(a_ptr, b_ptr, c_ptr, as_ptr, bs_ptr, offs_ptr, stride_a: gl
         cv.slice(1, 1, 2).store(o1.to(c_ptr.type.element_ty))
         gl.barrier()
         tdm.async_store(cdesc, [0, 0], c_smem)
+        if SQ:
+            # PRIMUS_OSS_MOE_MX8_WG_SUMSQ: sum of squares of the stored (real, bf16-rounded) values, one fp32 partial
+            # per CTA of the cluster tile
+            sq = _sq_tile(c_smem, HALF - rr0, NREAL - pid_n * BLOCK_N, SQ_LAYOUT, BLOCK_M, BLOCK_N, CTA_M, CTA_N)
+            ci = gl.arange(0, CTA_M, layout=gl.SliceLayout(1, sq.type.layout))
+            cj = gl.arange(0, CTA_N, layout=gl.SliceLayout(0, sq.type.layout))
+            tile = (g * MT + pid_m) * NT + pid_n
+            gl.store(sq_ptr + tile * (CTA_M * CTA_N) + ci[:, None] * CTA_N + cj[None, :], sq)
         tdm.async_wait(0)
     elif EPI == 1 or EPI == 3:
         # padded row p = pid_m * BLOCK_M + r lies in half hh = p // HALFP (BLOCK_M | HALFP)
@@ -566,7 +594,7 @@ def pack_scales2(s0, s1, ncols=None):
 
 
 def mx8_wgrad(lhs, rhs, lhs_s, rhs_s, poffs, W, out, beta, halfp, half, nreal, cluster=None, group_m=None, sb=None,
-              epi=None, persist=None, ncl=None, packed=None):
+              epi=None, persist=None, ncl=None, packed=None, sq=None):
     """out [G, GSR, nreal] bf16 (beta 0: =, beta 1: +=) the real rows / cols of per-expert lhs[:, seg] @ rhs[:, seg]^T.
     lhs [M, P] / rhs [N, P] e4m3, lhs_s [M, P/32] / rhs_s [N, P/32] uint8 E8M0, poffs [G+1] int32 with every window
     exactly W tokens (W % 512 == 0, W >= 1024). Rows: M = (M // halfp) halves of halfp padded rows, half real each
@@ -580,7 +608,7 @@ def mx8_wgrad(lhs, rhs, lhs_s, rhs_s, poffs, W, out, beta, halfp, half, nreal, c
     N = rhs.shape[0]
     G = poffs.numel() - 1
     key = (M, N, P, G, W, halfp, half, nreal, cl, gm, sb, epi, int(beta == 1.0), lhs.dtype, rhs.dtype,
-           lhs_s.stride(0), persist, ncl, packed is not None)
+           lhs_s.stride(0), persist, ncl, packed is not None, sq is not None)
     plan = _PLANS.get(key)
     if plan is None:
         tile = 256 * cl
@@ -604,6 +632,12 @@ def mx8_wgrad(lhs, rhs, lhs_s, rhs_s, poffs, W, out, beta, halfp, half, nreal, c
         fn = mx8_wgrad_kernel
         if packed is not None:
             kw["PACKED"] = True
+        if sq is not None:
+            assert epi == 4 and not persist and beta == 0.0, "the wgrad sum of squares needs EPI 4, beta 0"
+            kw["SQ"] = 1
+            # [CTA_M, BM, CTA_N, BN] view of the staged C tile, CTA grid on dims 0 / 2 (bases in CTA-tile units)
+            cga4 = [[b[0], 0, b[1], 0] for b in kw["WMMA_LAYOUT"].cga_layout]
+            kw["SQ_LAYOUT"] = gl.BlockedLayout([1, 1, 1, 8], [1, 2, 1, 16], [1, 8, 1, 1], [3, 2, 1, 0], cga4)
         if persist:
             assert epi != 2
             n = min(ntiles, ncl or _ncu(lhs.device) // (cl * cl))
@@ -616,14 +650,29 @@ def mx8_wgrad(lhs, rhs, lhs_s, rhs_s, poffs, W, out, beta, halfp, half, nreal, c
     u8 = lambda t: t if t.dtype == torch.uint8 else t.view(torch.uint8)
     if packed is not None:
         lhs_s, rhs_s = packed
-    fn[grid](lhs, rhs, out, u8(lhs_s), u8(rhs_s), poffs, **kw)
+    if sq is not None:
+        assert sq.dtype == torch.float32 and sq.numel() >= mx8_wgrad_sq_numel(M, N, poffs.numel() - 1, cl)
+        fn[grid](lhs, rhs, out, u8(lhs_s), u8(rhs_s), poffs, sq_ptr=sq, **kw)
+    else:
+        fn[grid](lhs, rhs, out, u8(lhs_s), u8(rhs_s), poffs, **kw)
     return out
 
 
-def mx8_wgrad_auto(lhs, rhs, lhs_s, rhs_s, poffs, W, out, beta, halfp, half, nreal):
+def mx8_wgrad_sq_numel(M, N, G, cluster=None):
+    """fp32 partials written by mx8_wgrad(sq=...): one per CTA of each cluster tile."""
+    cl = _CLUSTER if cluster is None else cluster
+    return G * (M // (256 * cl)) * (N // (256 * cl)) * cl * cl
+
+
+def mx8_wgrad_auto(lhs, rhs, lhs_s, rhs_s, poffs, W, out, beta, halfp, half, nreal, sq=None):
     """Production entry (fused_mega_moe_fp8blk_pad, PRIMUS_OSS_MOE_MX8_WG): windows [g W, (g+1) W) (the caller
-    asserts it); repacks the scale planes (PRIMUS_OSS_MOE_MX8_WG_PACK) and runs mx8_wgrad."""
+    asserts it); repacks the scale planes (PRIMUS_OSS_MOE_MX8_WG_PACK) and runs mx8_wgrad. sq: optional fp32 buffer
+    (>= mx8_wgrad_sq_numel) for the per-CTA sums of squares of the written values (beta 0, EPI 4 only)."""
     packed = None
     if _PACK:
         packed = pack_scales2(lhs_s, rhs_s, (poffs.numel() - 1) * W // 32)
-    return mx8_wgrad(lhs, rhs, lhs_s, rhs_s, poffs, W, out, beta, halfp, half, nreal, packed=packed)
+    return mx8_wgrad(lhs, rhs, lhs_s, rhs_s, poffs, W, out, beta, halfp, half, nreal, packed=packed, sq=sq)
+
+
+def mx8_wgrad_sq_ok(beta):
+    return _EPI == 4 and not _PERSIST and beta == 0.0

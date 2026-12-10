@@ -216,7 +216,12 @@ class _MXFP4MoEPadded(torch.autograd.Function):
         rowmap, route_w, inv, poffs, _ = build_routing_blk(
             topk_idx, topk_w.float(), E, R + E * _B._ALIGN, align=_B._ALIGN, block=_route_block(R)
         )
-        torch._assert_async((poffs == torch.arange(E + 1, device=x.device, dtype=poffs.dtype) * Me).all())
+        from primus_turbo.pytorch.ops.moe import fused_mega_moe_fp8blk_pad as _P
+
+        if _P._ASSERT_LITE:  # same condition in 2 launches instead of 5
+            _P.assert_even_windows(poffs, Me)
+        else:
+            torch._assert_async((poffs == torch.arange(E + 1, device=x.device, dtype=poffs.dtype) * Me).all())
         xq, xs, xT, xTs = _gather_quant(x.contiguous(), rowmap, P, HP)
         l1 = ggemm_rows(xq, xs, c1.m4[0], c1.m4[1], E)  # [P, 2IP]
         del xq, xs

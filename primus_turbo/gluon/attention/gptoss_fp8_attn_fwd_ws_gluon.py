@@ -173,7 +173,7 @@ def _gl_fp8_fwd_ws_kernel(Q, Q8, KVT, O, LSE, SINK, SC, DEQ, AMAX,
                           S, B, sm_scale,
                           HK: gl.constexpr, G: gl.constexpr, D: gl.constexpr, MPW: gl.constexpr, NW: gl.constexpr,
                           NBUF: gl.constexpr, PAD: gl.constexpr, HAS_SINK: gl.constexpr, PP: gl.constexpr,
-                          LAZY: gl.constexpr):
+                          LAZY: gl.constexpr, QDO=None, QT: gl.constexpr = False):
     M: gl.constexpr = NW * MPW
     BR: gl.constexpr = M // G
     BN: gl.constexpr = 64
@@ -210,6 +210,14 @@ def _gl_fp8_fwd_ws_kernel(Q, Q8, KVT, O, LSE, SINK, SC, DEQ, AMAX,
     gl.store(AMAX + pid, gl.max(gl.max(gl.abs(qf), 1), 0))
     q = (qf * (1.0 / q_deq)).to(gl.float8e4nv)
     gl.store(Q8 + b64 * s8b + pa[:, None] * s8s + ha[:, None] * s8h + da[None, :], q)
+    if QT:
+        # GPTOSS_FP8_ATTN_FUSED_PRE: the backward's Q / Q^T operand tiles (gptoss_fp8_attn_gluon.qdo_tiles layout,
+        # [B, HK, S / 8, 256, 64]: tile t row m = (position 8 t + m // 8, head hk 8 + m % 8); rows 0-63 Q, 64-127 Q^T)
+        gl.static_assert(G == 8)
+        tb = QDO + ((b64 * HK + hk) * (S // 8) + pa // 8) * (256 * 64)
+        mt = (pa % 8) * 8 + ma % G
+        gl.store(tb[:, None] + mt[:, None] * 64 + da[None, :], q)
+        gl.store(tb[:, None] + (64 + da[None, :]) * 64 + mt[:, None], q)
 
     mr = gl.arange(0, M, layout=ROW)
     rows = p0 + mr // G
@@ -269,7 +277,7 @@ def _gl_fp8_fwd_ws_kernel(Q, Q8, KVT, O, LSE, SINK, SC, DEQ, AMAX,
 
 @triton.jit
 def _kvq_tiles2_kernel(K, V, K8, V8, KVT, DEQ, SC, PART, skb, sks, svb, svs, s8kb, s8ks, s8vb, s8vs, NT, NPROG,
-                       HK: tl.constexpr, D: tl.constexpr):
+                       HK: tl.constexpr, D: tl.constexpr, KVT2=None, KT2: tl.constexpr = False):
     """One program = 64 positions x all HK kv heads of one batch (rows of HK D contiguous elements: head stride D):
     K / V bf16 -> e4m3 with the delayed scales DEQ[4] / DEQ[5] (SC[1], SC[2] <- them), the natural K8 / V8 (the
     backward's), the KVT tiles (rows 0-63 K, 64-127 V^T), amax partials PART[pid] (K), PART[NPROG + pid] (V)."""
@@ -298,6 +306,12 @@ def _kvq_tiles2_kernel(K, V, K8, V8, KVT, DEQ, SC, PART, skb, sks, svb, svs, s8k
     base = KVT + ((b * HK + h3) * NT + t) * (128 * 64)
     tl.store(base + r3 * 64 + c3, tl.permute(tl.reshape(k8, [64, HK, D]), [1, 0, 2]))  # [h, pos, d]
     tl.store(base + (64 + r3) * 64 + c3, tl.permute(tl.reshape(v8, [64, HK, D]), [1, 2, 0]))  # [h, d, pos]
+    if KT2:  # GPTOSS_FP8_ATTN_FUSED_PRE: the backward dQ tiles (gptoss_fp8_attn_gluon.kv_tiles: K^T, V, K)
+        base2 = KVT2 + ((b * HK + h3) * NT + t) * (256 * 64)
+        k3 = tl.reshape(k8, [64, HK, D])
+        tl.store(base2 + r3 * 64 + c3, tl.permute(k3, [1, 2, 0]))  # rows 0-63 K^T [h, d, pos]
+        tl.store(base2 + (64 + r3) * 64 + c3, tl.permute(tl.reshape(v8, [64, HK, D]), [1, 0, 2]))  # V [h, pos, d]
+        tl.store(base2 + (128 + r3) * 64 + c3, tl.permute(k3, [1, 0, 2]))  # rows 128-191 K [h, pos, d]
 
 
 @triton.jit
@@ -329,18 +343,21 @@ def _kvq_tiles_kernel(K, V, K8, V8, KVT, DEQ, SC, PART, skb, sks, skh, svb, svs,
     tl.store(base + (64 + d[:, None]) * 64 + m[None, :], (tl.trans(y) * (1.0 / vd)).to(V8.dtype.element_ty))
 
 
-def kv_quant_tiles(k, v, k8, v8, deq, sc, nw=8):
-    """K / V -> k8 / v8 (written), the forward tiles KVT; returns (kvt, amax partials [2 n], n)."""
+def kv_quant_tiles(k, v, k8, v8, deq, sc, nw=8, kvt2=None):
+    """K / V -> k8 / v8 (written), the forward tiles KVT; returns (kvt, amax partials [2 n], n). kvt2: optional
+    [B, HK, S / 64, 256, 64] buffer for the backward's dQ tiles (else None is returned in its place: not written)."""
     b, s, hk, d = k.shape
     nt = s // 64
     kvt = torch.empty((b, hk, nt, 128, 64), dtype=k8.dtype, device=k.device)
     if all(x.stride(2) == d and x.stride(3) == 1 for x in (k, v, k8, v8)):
         n = b * nt
         part = torch.empty((2 * n,), dtype=torch.float32, device=k.device)
+        extra = dict(KVT2=kvt2, KT2=True) if kvt2 is not None else {}
         _kvq_tiles2_kernel[(nt, b)](k, v, k8, v8, kvt, deq, sc, part, k.stride(0), k.stride(1), v.stride(0),
                                     v.stride(1), k8.stride(0), k8.stride(1), v8.stride(0), v8.stride(1), nt, n,
-                                    HK=hk, D=d, num_warps=nw)
+                                    HK=hk, D=d, num_warps=nw, **extra)
         return kvt, part, n
+    assert kvt2 is None
     n = b * hk * nt
     part = torch.empty((2 * n,), dtype=torch.float32, device=k.device)
     _kvq_tiles_kernel[(nt, hk, b)](k, v, k8, v8, kvt, deq, sc, part, k.stride(0), k.stride(1), k.stride(2),
@@ -372,7 +389,7 @@ def n_part(b, s, h, hk, cfg=None):
 
 
 def gl_fp8_fwd(q, q8, kvt, o, lse, sink, sc, deq, amax_part, sm_scale, has_sink, cfg=None, pp=None, lazy=None,
-               wpe=None):
+               wpe=None, qdo=None):
     mpw, nw, nbuf, pad = cfg or CFG
     b, s, h, d = q.shape
     hk = kvt.shape[1]
@@ -391,13 +408,28 @@ def gl_fp8_fwd(q, q8, kvt, o, lse, sink, sc, deq, amax_part, sm_scale, has_sink,
         o.stride(0), o.stride(1), o.stride(2),
         s, b, sm_scale,
         HK=hk, G=g, D=d, MPW=mpw, NW=nw, NBUF=nbuf, PAD=pad, HAS_SINK=has_sink, PP=pp,
-        LAZY=LAZY if lazy is None else lazy, num_warps=nw, **opts,
+        LAZY=LAZY if lazy is None else lazy, num_warps=nw, **opts, **(dict(QDO=qdo, QT=True) if qdo is not None else {}),
     )
 
 
 _ARCH = {}
 LOG = os.environ.get("GPTOSS_GL_FWDWS_LOG", "0") == "1"
 _LOGGED = False
+
+
+FUSED_PRE = os.environ.get("GPTOSS_FP8_ATTN_FUSED_PRE", "0") == "1"
+
+
+def _bwd_tiles_ok(q, k, dev):
+    """the Gluon backward (gptoss_fp8_attn_gluon) will take this layer's backward (so it consumes the tiles)."""
+    from primus_turbo.triton.attention import gptoss_sink_attn_fp8 as F
+
+    if not (F.GLUON_BWD and not F.QK_BF16):
+        return False
+    from primus_turbo.gluon.attention import gptoss_fp8_attn_gluon as _gl
+
+    b, s, h, d = q.shape
+    return _gl.supported(b, s, h, k.shape[2], d, -1, dev)
 
 
 def supported(b, s, h, hk, d, win, device=None):
@@ -435,14 +467,25 @@ def fwd(q, k, v, sink, sm_scale, st, out_sbhd=False):
     lk = lambda t: torch.empty_strided(t.shape, t.stride(), dtype=F.FP8, device=dev) if F._dense(t) else \
         torch.empty(t.shape, dtype=F.FP8, device=dev)
     k8, v8 = lk(k), lk(v)
-    kvt, kvpart, nkv = kv_quant_tiles(k, v, k8, v8, st.deq, sc)
+    # GPTOSS_FP8_ATTN_FUSED_PRE=1 (atsmall): the forward also writes the Gluon backward's Q / Q^T tiles and dQ K / V
+    # tiles (kept on st._pre_tiles for the backward; byte copies of q8 / k8 / v8, so the backward is bit-identical),
+    # removing the backward's two _tiles_kernel launches (their re-read of q8 / k8 / v8)
+    kvt2 = qdo = None
+    if FUSED_PRE and _bwd_tiles_ok(q, k, dev):
+        kvt2 = torch.empty((b, hk, s // 64, 256, 64), dtype=F.FP8, device=dev)
+        qdo = torch.empty((b, hk, s // 8, 256, 64), dtype=F.FP8, device=dev)
+    kvt, kvpart, nkv = kv_quant_tiles(k, v, k8, v8, st.deq, sc, kvt2=kvt2)
+    if kvt2 is not None and kvpart is not None and nkv != b * (s // 64):  # the strided kv kernel ran: not written
+        kvt2 = qdo = None
     q8 = lk(q)
     o = _empty_like_layout(q) if qd else torch.empty((b, s, h, d), dtype=q.dtype, device=dev)
     if out_sbhd and o.is_contiguous() and b > 1:
         o = torch.empty((s, b, h, d), dtype=q.dtype, device=dev).permute(1, 0, 2, 3)
     lse = torch.empty((b, h, s), dtype=torch.float32, device=dev)
     part = torch.empty((n_part(b, s, h, hk),), dtype=torch.float32, device=dev)
-    gl_fp8_fwd(q, q8, kvt, o, lse, sink if sink is not None else lse, sc, st.deq, part, sm_scale, sink is not None)
+    gl_fp8_fwd(q, q8, kvt, o, lse, sink if sink is not None else lse, sc, st.deq, part, sm_scale, sink is not None,
+               qdo=qdo)
+    st._pre_tiles = (qdo, kvt2) if qdo is not None else None
     del kvt
     F._fin_kernel[(3,)](part, part.numel(), kvpart, nkv, kvpart[nkv:], nkv, st.deq, I0=0, I1=4, I2=5,
                         M0=0, M1=0, M2=0, margin=1.0, BLOCK=1024, num_warps=4)

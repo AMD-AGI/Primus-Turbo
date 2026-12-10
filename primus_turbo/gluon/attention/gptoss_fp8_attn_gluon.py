@@ -21,6 +21,9 @@ dQ (_gl_fp8_dq_kernel) is the same scheme with the rows (Q / dO) in registers an
 Every TDM descriptor is bounded to the CTA's tiles and advanced with clamp_bounds (reads past the end give zeros).
 Outputs (dQ, dK, dV, the dS amax partials) are bit-identical to the Triton FP8 v2 packed kernels.
 Enabled by GPTOSS_FP8_ATTN_GLUON=1 (gptoss_sink_attn_fp8.fp8_attn_bwd, full-causal layers on gfx1250).
+GPTOSS_GL_DS_ONCE=1: the dK / dV kernel also stores its e4m3 dS^T tiles (2^8 ds_mul dS, the values it multiplies with
+Q) and the dS amax partials, and dQ becomes a plain FP8 GEMM over them (_gl_fp8_dq_gemm_kernel: same e4m3 dS, same
+64-key WMMA accumulation order, so dQ / dK / dV / the amax stay bit-identical) instead of recomputing S / dP / exp.
 """
 
 import os
@@ -31,6 +34,8 @@ import triton.language as tl
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 from triton.experimental.gluon.language.amd.cdna5 import tdm
+from triton.experimental.gluon.language.amd.cdna5._cache_policy import CachePolicy
+from triton.experimental.gluon.language.amd.cdna5 import buffer
 
 LOG2E = 1.4426950408889634
 QDO_ROWS = gl.constexpr(256)  # 4 tiles x 64 rows of 64 bytes
@@ -44,6 +49,37 @@ def _warp_bases(nw):
         b.append([w, 0])
         w *= 2
     return b
+
+
+@gluon.jit
+def _ds_view(x, BN: gl.constexpr):
+    """[BN keys, 64 rows] -> [BN, R_5, R_3, 16 = (R_4, R % 8)]: the last dim is the 16 contiguous bytes a lane holds
+    (the WMMA accumulator's register order) so the dS store vectorizes to 16 bytes."""
+    return x.reshape([BN, 2, 2, 2, 8]).permute([0, 1, 3, 2, 4]).reshape([BN, 2, 2, 16])
+
+
+@gluon.jit
+def _ds_offsets(BN: gl.constexpr, n_lo, L4: gl.constexpr):
+    """byte offsets of _ds_view's elements in a dS^T row group (see ds_tiles_numel)."""
+    k = n_lo + gl.arange(0, BN, layout=gl.SliceLayout(1, gl.SliceLayout(2, gl.SliceLayout(3, L4))))
+    a = gl.arange(0, 2, layout=gl.SliceLayout(0, gl.SliceLayout(2, gl.SliceLayout(3, L4))))
+    c = gl.arange(0, 2, layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(3, L4))))
+    e = gl.arange(0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, L4))))
+    ko = (k // 16) * 4096 + (k % 16) * 16
+    return ko[:, None, None, None] + (a * 512)[None, :, None, None] + (c * 256)[None, None, :, None] + \
+        e[None, None, None, :]
+
+
+@gluon.jit
+def _ds_store(ds8v, ds_bh, goff, ds_off, DS_TH: gl.constexpr):
+    if DS_TH == 0:
+        gl.store(ds_bh + goff + ds_off, ds8v)
+    elif DS_TH == 3:
+        buffer.store(ds8v, ds_bh, ds_off, soffset=goff.to(gl.int32))
+    elif DS_TH == 4:  # non-temporal: the dQ GEMM reads it from HBM
+        buffer.store(ds8v, ds_bh, ds_off, soffset=goff.to(gl.int32), cache_policy=CachePolicy("none"))
+    else:
+        buffer.store(ds8v, ds_bh, ds_off, soffset=goff.to(gl.int32), cache_policy=CachePolicy("high"))
 
 
 @gluon.jit
@@ -79,7 +115,7 @@ def _ops_kv(qdo_buf, slot, DOT_B: gl.constexpr):
 def _dkdv_body(t, slot, t0, k, v, dk, dv, qT, doT, nl, nd, keys, cm, qk_scale, dp_scale, qdo_desc, nld_desc,
                qdo_buf, nld_buf, WMMA: gl.constexpr, DOT_A: gl.constexpr, DOT_B: gl.constexpr, BN: gl.constexpr,
                M: gl.constexpr, BR: gl.constexpr, NBUF: gl.constexpr, MASK: gl.constexpr, DBG: gl.constexpr,
-               NLPF: gl.constexpr):
+               NLPF: gl.constexpr, dsm, ds_bh, ds_off, DS_ONCE: gl.constexpr, DS_TH: gl.constexpr):
     COL: gl.constexpr = gl.SliceLayout(0, WMMA)
     q_op, do_op = _ops_kv(qdo_buf, slot, DOT_B)
     s = gl.amd.cdna5.wmma(k, qT, gl.zeros([BN, M], gl.float32, layout=WMMA))
@@ -93,7 +129,11 @@ def _dkdv_body(t, slot, t0, k, v, dk, dv, qT, doT, nl, nd, keys, cm, qk_scale, d
     # the next step's data: wait for its TDM loads, one barrier, refill the slot read NBUF - 1 steps ago, prefetch
     # the next S / dP operands
     tdm.async_wait((NBUF - 3) * 2)
-    gl.barrier()
+    if not DS_ONCE:
+        gl.barrier()
+    # DS_ONCE: no explicit barrier: gl.barrier's workgroup release fence waits for every outstanding global store
+    # (s_wait_storecnt 0, stalling each step on the previous step's dS stores); the membar pass puts an LDS-only
+    # barrier before the TDM refill below instead (same position)
     qdo_desc, nld_desc = _issue((slot + NBUF - 1) % NBUF, qdo_desc, nld_desc, qdo_buf, nld_buf)
     qT, doT = _ops_sd(qdo_buf, (slot + 1) % NBUF, DOT_B)
     pt = gl.exp2(gl.fma(s, qk_scale, nl[None, :]))  # 2^8 P^T
@@ -107,23 +147,34 @@ def _dkdv_body(t, slot, t0, k, v, dk, dv, qT, doT, nl, nd, keys, cm, qk_scale, d
     ds = pt * gl.fma(dp, dp_scale, nd[None, :])  # 2^8 ds_mul dS^T (the e4m3 cast saturates)
     if NLPF:
         nd = nld_buf.index((slot + 1) % NBUF).slice(M, M).load(layout=COL)
-    d8 = gl.convert_layout(ds.to(gl.float8e4nv), DOT_A, assert_trivial=True)
+    ds8 = ds.to(gl.float8e4nv)
+    if DS_ONCE:
+        ds8v = _ds_view(ds8, BN)  # [DS_ONCE] the dS^T tile for the dQ GEMM and the dS amax
+        dsm = gl.maximum(dsm, gl.max(gl.abs(ds), 1))
+        tt = t0 + t
+        g = tt // 4
+        gq = g // 4
+        goff = (2 * gq * (gq + 1) + (g % 4) * (gq + 1)).to(gl.int64) * 32768 + (tt % 4) * 1024
+        _ds_store(ds8v, ds_bh, goff, ds_off, DS_TH)
+    d8 = gl.convert_layout(ds8, DOT_A, assert_trivial=True)
     dk = gl.amd.cdna5.wmma(d8, q_op, dk)
     if DBG == 1:  # + 4 KB LDS operand + 8 WMMA
         q_op2 = qdo_buf.index((slot + NBUF - 1) % NBUF).slice(64, 64, 0).permute([1, 0]).load(layout=DOT_B)
         dk = gl.amd.cdna5.wmma(d8, q_op2, dk)
     if DBG == 2:  # + 8 WMMA
         dk = gl.amd.cdna5.wmma(d8, q_op, dk)
-    return dk, dv, qT, doT, nl, nd, qdo_desc, nld_desc
+    return dk, dv, qT, doT, nl, nd, qdo_desc, nld_desc, dsm
 
 
 @gluon.jit
 def _gl_fp8_dkdv_kernel(QDO, NLD, K8, V8, DK, DV, SC, DEQ,
                         skb, sks, skh, svb, svs, svh, sdkb, sdks, sdkh, sdvb, sdvs, sdvh,
-                        S, B, sm_scale,
+                        S, B, sm_scale, DS, AMAX,
                         HK: gl.constexpr, G: gl.constexpr, D: gl.constexpr, BR: gl.constexpr, KPW: gl.constexpr,
                         NW: gl.constexpr, NBUF: gl.constexpr, PAD: gl.constexpr, DBG: gl.constexpr = 0,
-                        NLPF: gl.constexpr = False):
+                        NLPF: gl.constexpr = False, DS_ONCE: gl.constexpr = False, DS_TH: gl.constexpr = 4):
+    """DS_ONCE: also store the FP8 dS^T tiles (layout: see ds_tiles_numel) for _gl_fp8_dq_gemm_kernel and the amax of 2^8 dS
+    (AMAX[pid], unscaled by ds_mul), which the dQ kernel then skips."""
     BN: gl.constexpr = KPW * NW
     M: gl.constexpr = G * BR
     gl.static_assert(M == 64)
@@ -181,14 +232,29 @@ def _gl_fp8_dkdv_kernel(QDO, NLD, K8, V8, DK, DV, SC, DEQ,
     qT, doT = _ops_sd(qdo_buf, 0, DOT_B)
     nl = nld_buf.index(0).slice(0, M).load(layout=COL)
     nd = nld_buf.index(0).slice(M, M).load(layout=COL)
+    if DS_ONCE:
+        gl.static_assert(BN == 128)
+        gl.static_assert(BR == 8)
+        QB = S // 128
+        ds_bh = DS + bh.to(gl.int64) * (65536 * QB * (QB + 1))
+        if DS_TH >= 3:
+            ds_bh = buffer.make_buffer_descriptor(ds_bh, 65536 * QB * (QB + 1))
+        ds_off = _ds_offsets(BN, n_lo, _ds_view(gl.zeros([BN, M], gl.float8e4nv, layout=WMMA), BN).type.layout)
+        dsm = gl.zeros([BN], gl.float32, layout=gl.SliceLayout(1, WMMA))
+    else:
+        ds_bh = DS
+        ds_off = 0
+        dsm = 0.0
     for t in range(0, TD):
-        dk, dv, qT, doT, nl, nd, qdo_desc, nld_desc = _dkdv_body(
+        dk, dv, qT, doT, nl, nd, qdo_desc, nld_desc, dsm = _dkdv_body(
             t, t % NBUF, t0, k, v, dk, dv, qT, doT, nl, nd, keys, cm, qk_scale, dp_scale, qdo_desc, nld_desc,
-            qdo_buf, nld_buf, WMMA, DOT_A, DOT_B, BN, M, BR, NBUF, True, DBG, NLPF)
+            qdo_buf, nld_buf, WMMA, DOT_A, DOT_B, BN, M, BR, NBUF, True, DBG, NLPF, dsm, ds_bh, ds_off, DS_ONCE, DS_TH)
     for t in range(TD, T):
-        dk, dv, qT, doT, nl, nd, qdo_desc, nld_desc = _dkdv_body(
+        dk, dv, qT, doT, nl, nd, qdo_desc, nld_desc, dsm = _dkdv_body(
             t, t % NBUF, t0, k, v, dk, dv, qT, doT, nl, nd, keys, cm, qk_scale, dp_scale, qdo_desc, nld_desc,
-            qdo_buf, nld_buf, WMMA, DOT_A, DOT_B, BN, M, BR, NBUF, False, DBG, NLPF)
+            qdo_buf, nld_buf, WMMA, DOT_A, DOT_B, BN, M, BR, NBUF, False, DBG, NLPF, dsm, ds_bh, ds_off, DS_ONCE, DS_TH)
+    if DS_ONCE:  # amax of 2^8 dS (unscaled by ds_mul) for the next step's multiplier
+        gl.store(AMAX + pid, gl.max(dsm, 0) / ds_mul)
 
     dk = dk * (sm_scale * s_q / (ds_mul * 256.0))
     dv = dv * (s_do / 256.0)
@@ -204,8 +270,9 @@ WPE = int(os.environ.get("GPTOSS_GL_WPE", "2"))
 NLPF = os.environ.get("GPTOSS_GL_NLPF", "1") == "1"  # prefetch the next step's nl / nd
 
 
-def gl_fp8_dkdv(qdo, nld, k8, v8, dk, dv, sc, deq, sm_scale, cfg=None):
-    """qdo [B, HK, S / 8, 256, 64] e4m3 tiles (Q, Q^T, dO, dO^T), nld [B, HK, S / 8, 2, 64] fp32; dk / dv written."""
+def gl_fp8_dkdv(qdo, nld, k8, v8, dk, dv, sc, deq, sm_scale, cfg=None, ds=None, amax_part=None):
+    """qdo [B, HK, S / 8, 256, 64] e4m3 tiles (Q, Q^T, dO, dO^T), nld [B, HK, S / 8, 2, 64] fp32; dk / dv written.
+    ds / amax_part (DS_ONCE): the dS^T tiles (ds_tiles_numel bytes) and S / 128 HK B dS amax partials, written."""
     br, kpw, nw, nbuf, pad = cfg or CFG_DKDV
     b, hk = qdo.shape[:2]
     s = k8.shape[1]
@@ -213,12 +280,134 @@ def gl_fp8_dkdv(qdo, nld, k8, v8, dk, dv, sc, deq, sm_scale, cfg=None):
     g = 64 // br
     bn = kpw * nw
     assert s % bn == 0 and bn % br == 0 and br == 8
+    once = ds is not None
+    if once:
+        assert bn == 128 and ds.numel() >= ds_tiles_numel(b, hk, s) and amax_part.numel() >= s // bn * hk * b
     _gl_fp8_dkdv_kernel[(s // bn * hk * b,)](
         qdo, nld, k8, v8, dk, dv, sc, deq,
         k8.stride(0), k8.stride(1), k8.stride(2), v8.stride(0), v8.stride(1), v8.stride(2),
         dk.stride(0), dk.stride(1), dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2),
-        s, b, sm_scale,
-        HK=hk, G=g, D=d, BR=br, KPW=kpw, NW=nw, NBUF=nbuf, PAD=pad, DBG=DBG, NLPF=NLPF, num_warps=nw, waves_per_eu=WPE,
+        s, b, sm_scale, ds if once else k8, amax_part if once else sc,
+        HK=hk, G=g, D=d, BR=br, KPW=kpw, NW=nw, NBUF=nbuf, PAD=pad, DBG=DBG, NLPF=NLPF, DS_ONCE=once, DS_TH=DS_TH, num_warps=nw,
+        waves_per_eu=WPE,
+    )
+
+
+# ----------------------------------------------------------------------------------------------
+# [DS_ONCE] dQ = dS K as a plain FP8 GEMM over the dS^T tiles the dK / dV kernel stored
+# ----------------------------------------------------------------------------------------------
+# dS^T tiles of one (b, hk): row group g = 32 query positions x G = 8 heads = 256 packed rows (row R: position
+# 32 g + R // 8, head hk G + R % 8; dK / dV step tile t = 4 g + R // 64), keys 0 .. K_g = 128 (g // 4 + 1) - 1, at byte
+# offset 256 sum_{g' < g} K_g' = 32768 (2 q (q + 1) + r (q + 1)) (q = g // 4, r = g % 4). Within a group, element
+# (key, R) is at (key // 16) 4096 + (key % 16) 16 + R % 8 + R_4 8 + R_3 256 + (R // 32) 512 (R_i: bit i of R): the
+# order of the dK / dV WMMA accumulator registers (a lane holds rows 16 i + 8 h + 0..7 of one key), so each lane
+# stores 16 contiguous bytes and a store instruction 512; a 64-key tile is 16 KB contiguous, read by the dQ GEMM
+# through the matching SharedLinearLayout.
+# Keys past the causal diagonal of a row hold the e4m3 of the masked 0.
+DS_ONCE = os.environ.get("GPTOSS_GL_DS_ONCE", "0") == "1"
+DS_TH = int(os.environ.get("GPTOSS_GL_DS_TH", "4"))  # dS store: 0 global_store, 3 / 4 / 5 buffer_store regular / none / high
+
+
+def ds_tiles_numel(b, hk, s):
+    qb = s // 128
+    return b * hk * 65536 * qb * (qb + 1)
+
+
+@gluon.jit
+def _gl_fp8_dq_gemm_kernel(DS, KT, DQ, SC, DEQ, sdqb, sdqs, sdqh, S, B, sm_scale,
+                           HK: gl.constexpr, G: gl.constexpr, D: gl.constexpr, NW: gl.constexpr,
+                           NBUF: gl.constexpr, PAD: gl.constexpr, PADK: gl.constexpr):
+    """dQ of one row group (MC = 256 packed rows; warps split the rows): dQ = sum over 64-key tiles j (ascending)
+    of wmma(dS tile, K tile, dQ), the dQ kernel's accumulation order on the same e4m3 dS (bit-identical)."""
+    MC: gl.constexpr = 256
+    BN: gl.constexpr = 64
+    gl.static_assert(G == 8)
+    gl.static_assert(D == 64)
+    gl.static_assert(NBUF >= 2)
+    WMMA: gl.constexpr = gl.amd.AMDWMMALayout(3, True, _warp_bases(NW), [], [16, 16, 64])
+    DOT_A: gl.constexpr = gl.DotOperandLayout(0, WMMA, 8)
+    DOT_B: gl.constexpr = gl.DotOperandLayout(1, WMMA, 8)
+    SLD: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    SLIN: gl.constexpr = gl.SharedLinearLayout([[0, 1], [0, 2], [0, 4], [0, 16], [1, 0], [2, 0], [4, 0], [8, 0],
+                                                [0, 8], [0, 32], [0, 64], [0, 128], [16, 0], [32, 0]])
+    SLK: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[64, PADK]], [64, BN], [1, 0])
+
+    ngr = S // 32
+    pid = gl.program_id(0)
+    g = ngr - 1 - pid // (HK * B)  # heaviest row groups first
+    hk = pid % HK
+    b = (pid // HK) % B
+    bh = (b * HK + hk).to(gl.int64)
+    p0 = g * 32
+    gq = g // 4
+    QB = S // 128
+    ds_base = DS + bh * (65536 * QB * (QB + 1)) + (2 * gq * (gq + 1) + (g % 4) * (gq + 1)).to(gl.int64) * 32768
+    T = (p0 + 31) // BN + 1  # key tiles: the last one crosses the diagonal
+    ds_desc = tdm.make_tensor_descriptor(base=ds_base, shape=(T * BN, MC), strides=(MC, 1), block_shape=(BN, MC),
+                                         layout=SLD)
+    kt_desc = tdm.make_tensor_descriptor(base=KT + bh * (64 * S), shape=(64, T * BN), strides=(S, 1),
+                                         block_shape=(64, BN), layout=SLK)
+    ds_buf = gl.allocate_shared_memory(gl.float8e4nv, [NBUF, BN, MC], SLD)
+    kt_buf = gl.allocate_shared_memory(gl.float8e4nv, [NBUF, 64, BN], SLK)
+    for i in gl.static_range(NBUF - 1):
+        tdm.async_load(ds_desc, [i * BN, 0], ds_buf.index(i))
+        tdm.async_load(kt_desc, [0, i * BN], kt_buf.index(i))
+    dq = gl.zeros([MC, D], gl.float32, layout=WMMA)
+    for j in range(T):
+        tdm.async_wait((NBUF - 2) * 2)
+        gl.barrier()
+        jn = j + NBUF - 1
+        tdm.async_load(ds_desc, [jn * BN, 0], ds_buf.index(jn % NBUF))
+        tdm.async_load(kt_desc, [0, jn * BN], kt_buf.index(jn % NBUF))
+        a = ds_buf.index(j % NBUF).reinterpret(layout=SLIN).permute([1, 0]).load(layout=DOT_A)  # dS [rows, keys]
+        kop = kt_buf.index(j % NBUF).permute([1, 0]).load(layout=DOT_B)  # K [keys, D] from the K^T tile
+        dq = gl.amd.cdna5.wmma(a, kop, dq)
+
+    s_k = gl.load(SC + 1)
+    ds_mul = gl.load(DEQ + 2)
+    dq = dq * (sm_scale * s_k / (ds_mul * 256.0))
+    mr = gl.arange(0, MC, layout=gl.SliceLayout(1, WMMA))
+    rows = p0 + mr // G
+    hr = hk * G + mr % G
+    do_ = gl.arange(0, D, layout=gl.SliceLayout(0, WMMA))
+    gl.store(DQ + b.to(gl.int64) * sdqb + rows[:, None] * sdqs + hr[:, None] * sdqh + do_[None, :],
+             dq.to(DQ.dtype.element_ty))
+
+
+CFG_DQG = tuple(int(x) for x in os.environ.get("GPTOSS_GL_DQG_CFG", "4,3,8,16,0").split(","))  # NW, NBUF, PAD, PADK, WPE
+
+
+@triton.jit
+def _kt_kernel(K, KT, S, sb, ss, sh):
+    """K [B, S, HK, 64] bytes -> K^T [B, HK, 64, S] (one 64-key tile per program)."""
+    j = tl.program_id(0)
+    hk = tl.program_id(1)
+    b = tl.program_id(2).to(tl.int64)
+    r = j * 64 + tl.arange(0, 64)
+    d = tl.arange(0, 64)
+    x = tl.load(K + b * sb + r[:, None] * ss + hk * sh + d[None, :])
+    tl.store(KT + (b * tl.num_programs(1) + hk) * 64 * S + d[:, None] * S + r[None, :], tl.trans(x))
+
+
+def kt_rows(k8):
+    """[B, S, HK, 64] e4m3 -> K^T [B, HK, 64, S]."""
+    b, s, hk, d = k8.shape
+    out = torch.empty((b, hk, d, s), dtype=torch.uint8, device=k8.device)
+    k = _u8(k8)
+    _kt_kernel[(s // 64, hk, b)](k, out, s, *k.stride()[:3], num_warps=4)
+    return out.view(k8.dtype)
+
+
+def gl_fp8_dq_gemm(ds, kt, dq, sc, deq, sm_scale, cfg=None):
+    """dq [B, S, H, 64] = the dS^T tiles ds (DS_ONCE) times K (kt = kt_rows(k8))."""
+    nw, nbuf, pad, padk, wpe = cfg or CFG_DQG
+    b, s, h, d = dq.shape
+    hk = kt.shape[1]
+    assert s % 128 == 0 and h // hk == 8
+    _gl_fp8_dq_gemm_kernel[(s // 32 * hk * b,)](
+        ds, kt, dq, sc, deq, dq.stride(0), dq.stride(1), dq.stride(2), s, b, sm_scale,
+        HK=hk, G=h // hk, D=d, NW=nw, NBUF=nbuf, PAD=pad, PADK=padk, num_warps=nw,
+        **({"waves_per_eu": wpe} if wpe else {}),
     )
 
 
@@ -458,12 +647,61 @@ def supported(b, s, h, hk, d, win, device=None):
     return win < 0 and d == 64 and h % hk == 0 and h // hk == 8 and s % 256 == 0
 
 
+# memory fallback (slower: a 1-batch dK / dV grid is load-imbalanced, 512 vs 347 us per batch at S 8192)
+DS_CHUNK = int(os.environ.get("GPTOSS_GL_DS_CHUNK", "0"))  # batches per dS buffer (0: all)
+DS_OVL = os.environ.get("GPTOSS_GL_DS_OVL", "0") == "1"  # dQ GEMM of chunk i on a side stream under dK / dV of i + 1
+_SIDE = {}
+
+
+def _bwd_ds_once(qdo, nld, k8, v8, dq, dk, dv, sc, deq, sm_scale):
+    """[DS_ONCE] dK / dV (+ the dS^T tiles and the dS amax) then the dQ GEMM, per chunk of DS_CHUNK batches; with
+    DS_OVL the chunk's dQ GEMM runs on a side stream under the next chunk's dK / dV (two dS buffers)."""
+    b, s, hk = k8.shape[0], k8.shape[1], k8.shape[2]
+    cb = DS_CHUNK if 0 < DS_CHUNK < b else b
+    part = torch.empty((s // 128 * hk * b,), dtype=torch.float32, device=k8.device)
+    nb = (b + cb - 1) // cb
+    ovl = DS_OVL and nb > 1
+    nbuf = 2 if ovl else 1
+    bufs = [torch.empty((ds_tiles_numel(cb, hk, s),), dtype=k8.dtype, device=k8.device) for _ in range(nbuf)]
+    kt = kt_rows(k8)
+    if ovl:
+        main = torch.cuda.current_stream()
+        side = _SIDE.get(k8.device)
+        if side is None:
+            side = _SIDE[k8.device] = torch.cuda.Stream(k8.device)
+        side.wait_stream(main)  # kt, dq / sc / deq ready
+        done = [None] * nbuf
+    pc = s // 128 * hk * cb
+    for i in range(nb):
+        b0, b1 = i * cb, min(b, (i + 1) * cb)
+        ds = bufs[i % nbuf]
+        if ovl and done[i % nbuf] is not None:
+            main.wait_event(done[i % nbuf])  # the dQ GEMM that read this buffer
+        gl_fp8_dkdv(qdo[b0:b1], nld[b0:b1], k8[b0:b1], v8[b0:b1], dk[b0:b1], dv[b0:b1], sc, deq, sm_scale, ds=ds,
+                    amax_part=part[i * pc:])
+        if ovl:
+            ev = torch.cuda.Event()
+            ev.record(main)
+            with torch.cuda.stream(side):
+                side.wait_event(ev)
+                gl_fp8_dq_gemm(ds, kt[b0:b1], dq[b0:b1], sc, deq, sm_scale)
+                done[i % nbuf] = torch.cuda.Event()
+                done[i % nbuf].record(side)
+        else:
+            gl_fp8_dq_gemm(ds, kt[b0:b1], dq[b0:b1], sc, deq, sm_scale)
+    if ovl:
+        main.wait_stream(side)  # dq written; the dS buffers / kt are freed to main after this
+    return part
+
+
 def bwd(q8, do8, k8, v8, nl, nd, dq, dk, dv, sc, deq, sm_scale):
     """Gluon dK / dV + dQ (full causal). Returns the dS amax partials (for the next step's dS multiplier)."""
     b, s, h, d = q8.shape
     hk = k8.shape[2]
     qdo = qdo_tiles(q8, do8)
     nld = nld_tiles(nl, nd, hk)
+    if DS_ONCE and CFG_DKDV[1] * CFG_DKDV[2] == 128 and s % 128 == 0:
+        return _bwd_ds_once(qdo, nld, k8, v8, dq, dk, dv, sc, deq, sm_scale)
     gl_fp8_dkdv(qdo, nld, k8, v8, dk, dv, sc, deq, sm_scale)
     del qdo
     kvt = kv_tiles(k8, v8)
@@ -472,3 +710,15 @@ def bwd(q8, do8, k8, v8, nl, nd, dq, dk, dv, sc, deq, sm_scale):
     gl_fp8_dq(q8, do8, kvt, nl, nd, dq, sc, deq, part, sm_scale)
     return part
 
+
+def bwd_tiled(q8, do8, k8, v8, nl, nd, dq, dk, dv, sc, deq, sm_scale, qdo, nld, kvt):
+    """bwd() with the operand tiles already written by the producers (GPTOSS_FP8_ATTN_FUSED_PRE: Q / Q^T and the dQ
+    K / V tiles by the forward, dO / dO^T and NLD by _fp8_bwd_pre_kernel): same kernels, same inputs, same bits."""
+    b, s, h, d = q8.shape
+    hk = k8.shape[2]
+    gl_fp8_dkdv(qdo, nld, k8, v8, dk, dv, sc, deq, sm_scale)
+    del qdo
+    mpw, nw = CFG_DQ[:2]
+    part = torch.empty((s // (nw * mpw // (h // hk)) * hk * b,), dtype=torch.float32, device=q8.device)
+    gl_fp8_dq(q8, do8, kvt, nl, nd, dq, sc, deq, part, sm_scale)
+    return part
