@@ -445,8 +445,9 @@ def linear_qk_norm_rope(x, weight, bias, gamma_q, gamma_k, freqs_cos, freqs_sin,
     over d(qkv).
 
     Args:
-        x: ``[..., K]`` BF16 CUDA tensor, ``T`` rows in all (``T = B * S``, batch-major as in
-            ``qk_rmsnorm_rope_across_heads``).
+        x: ``[T, K]`` or ``[..., S, K]`` BF16 CUDA tensor, ``T`` rows in all (``T = B * S``, batch-major as in
+            ``qk_rmsnorm_rope_across_heads``). With three or more dims, ``x.shape[-2]`` must be ``S``: a sequence-major
+            ``[S, B, K]`` input raises ``ValueError``.
         weight: ``[3 * N, K]`` BF16 (q | k | v output columns); bias: ``[3 * N]`` BF16 or None. Plain tensors only:
             quantized or sharded weights raise ``ValueError`` (run the projection yourself and call
             ``qk_rmsnorm_rope_across_heads``).

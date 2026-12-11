@@ -6,8 +6,9 @@
 
 """linear_qk_norm_rope and the bias column sums of qk_rmsnorm_rope_across_heads' backward: the column sums leave every
 other output bitwise unchanged and match an fp32 reference; the op is bitwise the composition of ``F.linear`` and
-qk_rmsnorm_rope_across_heads except for dbias (fp32 summation order); frozen and absent biases; 3-D inputs; refusals
-before the GEMM; torch.compile; and the activation-checkpoint keep list."""
+qk_rmsnorm_rope_across_heads except for dbias (fp32 summation order), at small shapes and at T = 65536; frozen inputs
+and absent biases; 3-D inputs; refusals before the GEMM; the projection operator's fake; torch.compile; and the
+activation-checkpoint keep list, eager and around a compiled call."""
 
 import pytest
 import torch
@@ -22,7 +23,34 @@ from primus_turbo.pytorch.ops.rope import (  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 HD = 128
-SHAPES = [(5120, 5120), (1536, 1536), (2048, 1024)]  # (N, K): Wan 14B, Wan 1.3B, K != N
+SHAPES = [(5120, 5120), (1536, 1536), (2048, 1024)]  # (N, K); the last has K != N
+# (B, S, N, K): the small shapes, and one with T = B * S = 65536 rows, where the column sums run over many rows
+CASES = [(2, 256, n, k) for n, k in SHAPES] + [(2, 32768, 5120, 5120)]
+
+
+def _bf16_ulp(t):
+    """The bf16 ulp at each value of the bf16 tensor ``t`` (8 significand bits), in float64."""
+    _m, e = torch.frexp(t.double())
+    return torch.ldexp(torch.ones_like(e, dtype=torch.float64), e - 8)
+
+
+def _assert_dbias(got, stock, want):
+    """dbias (``got``) and stock autograd's (``stock``) each within 1 bf16 ulp of ``want`` rounded to bf16 and within a
+    relative L2 error of 2**-8 of ``want`` (fp64 column sums); ``got`` no further from ``want`` than 1.25x stock's."""
+    want_bf16 = want.to(torch.bfloat16)
+    ulp = _bf16_ulp(want_bf16)
+
+    def rel(t):
+        return ((t.double() - want).norm() / want.norm()).item()
+
+    for name, t in (("dbias", got), ("stock dbias", stock)):
+        assert t.dtype == torch.bfloat16, name
+        err = (t.double() - want_bf16.double()).abs()
+        assert (err <= ulp).all(), (
+            f"{name}: {int((err > ulp).sum())} columns more than 1 ulp from the fp64 sums"
+        )
+        assert rel(t) <= 2**-8, f"{name}: relative L2 error {rel(t):.3e}"
+    assert rel(got) <= 1.25 * rel(stock), f"dbias {rel(got):.3e} vs stock {rel(stock):.3e}"
 
 
 def _rand(g, *shape, dtype=torch.bfloat16):
@@ -69,17 +97,21 @@ def _bwd_op_args(T, S, N, seed=0):
     return dq, dk, dv, qkv, gq, gk, cos, sin, rq, rk
 
 
-@pytest.mark.parametrize("N", [5120, 1536, 16384])
-def test_bias_column_sums_leave_the_other_outputs_unchanged(N):
+@pytest.mark.parametrize(
+    "T,S,N", [(640, 320, 5120), (640, 320, 1536), (640, 320, 16384), (65536, 32768, 5120)]
+)
+def test_bias_column_sums_leave_the_other_outputs_unchanged(T, S, N):
     """bias_grad=True: dqkv, dgamma_q, dgamma_k bitwise those of bias_grad=False; dbias the fp32 column sums of dqkv."""
-    args = _bwd_op_args(T=2 * 320, S=320, N=N)
+    args = _bwd_op_args(T=T, S=S, N=N)
     off = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(*args)
     on = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(*args, True)
     assert off[3].numel() == 0 and on[3].shape == (3 * N,) and on[3].dtype == torch.float32
     for a, b in zip(off[:3], on[:3]):
         assert torch.equal(a, b)
-    ref = on[0].double().sum(0)
-    assert ((on[3].double() - ref).abs() / ref.abs().clamp_min(1.0)).max() < 1e-5
+    # fp32 summation error, bounded against each column's absolute sum (a column whose sum cancels has no
+    # meaningful relative error)
+    d = on[0].double()
+    assert ((on[3].double() - d.sum(0)).abs() <= 2**-22 * d.abs().sum(0)).all()
     # fixed reduction order: the same bytes on every call
     assert torch.equal(on[3], torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(*args, True)[3])
 
@@ -96,11 +128,10 @@ def test_bias_column_sums_take_non_contiguous_dv():
         assert torch.equal(a, b)
 
 
-@pytest.mark.parametrize("N,K", SHAPES, ids=[f"N{n}-K{k}" for n, k in SHAPES])
-def test_matches_the_composition(N, K):
+@pytest.mark.parametrize("B,S,N,K", CASES, ids=[f"T{b * s}-N{n}-K{k}" for b, s, n, k in CASES])
+def test_matches_the_composition(B, S, N, K):
     """q, k, v, dx, dweight, dgamma_q, dgamma_k bitwise those of F.linear + qk_rmsnorm_rope_across_heads; dbias within
-    one bf16 rounding of the fp32 column sums of d(qkv), and as close to them as stock autograd's."""
-    B, S = 2, 256
+    1 bf16 ulp of the column sums of d(qkv), and no further from them than 1.25x stock autograd's (_assert_dbias)."""
     inputs = _inputs(B, S, N, K)
     grads = _grads_out(B * S, N)
     out, g = _run(linear_qk_norm_rope, inputs, grads)
@@ -115,28 +146,35 @@ def test_matches_the_composition(N, K):
     qkv = F.linear(x, w, b).detach().reshape(-1, 3 * N).requires_grad_()
     q, k, v = qk_rmsnorm_rope_across_heads(qkv, gq.detach(), gk.detach(), cos, sin)
     torch.autograd.backward([q, k, v], grads)
-    want = qkv.grad.double().sum(0)
-    ulp = want.abs().clamp_min(1e-3) * 2**-7
-    assert b_grad.dtype == torch.bfloat16
-    assert ((b_grad.double() - want).abs() <= ulp).all()
-    assert (b_grad.double() - want).abs().max() <= (ref_g[2].double() - want).abs().max() + ulp.max()
+    _assert_dbias(b_grad, ref_g[2], qkv.grad.double().sum(0))
 
 
-def test_frozen_bias_and_no_bias():
+@pytest.mark.parametrize("frozen", ["x", "weight", "bias", "no_bias"])
+def test_frozen_inputs_and_no_bias(frozen):
+    """A frozen x, weight or bias gets no gradient and the other gradients are unchanged: bitwise those of the
+    composition, dbias (when the bias trains) within the bound of _assert_dbias."""
     N, K, B, S = 1536, 1536, 2, 128
     grads = _grads_out(B * S, N)
-    inputs = _inputs(B, S, N, K)
-    inputs[2].requires_grad_(False)
+    inputs = _inputs(B, S, N, K, bias=frozen != "no_bias")
+    idx = {"x": 0, "weight": 1, "bias": 2}.get(frozen)
+    if idx is not None:
+        inputs[idx].requires_grad_(False)
     out, g = _run(linear_qk_norm_rope, inputs, grads)
     ref_out, ref_g = _run(_composition, inputs, grads)
-    assert g[2] is None
-    for a, b in zip(out + [g[0], g[1], g[3], g[4]], ref_out + [ref_g[0], ref_g[1], ref_g[3], ref_g[4]]):
+    for a, b in zip(out, ref_out):
         assert torch.equal(a, b)
-    inputs = _inputs(B, S, N, K, bias=False)
-    out, g = _run(linear_qk_norm_rope, inputs, grads)
-    ref_out, ref_g = _run(_composition, inputs, grads)
-    for a, b in zip(out + [g[0], g[1], g[3], g[4]], ref_out + [ref_g[0], ref_g[1], ref_g[3], ref_g[4]]):
-        assert torch.equal(a, b)
+    for i in (0, 1, 3, 4):
+        if i == idx:
+            assert g[i] is None
+        else:
+            assert torch.equal(g[i], ref_g[i])
+    if frozen in ("bias", "no_bias"):
+        assert g[2] is None
+    else:
+        x, w, b, gq, gk, cos, sin = (t.detach() if t is not None else None for t in inputs)
+        qkv = F.linear(x, w, b).reshape(-1, 3 * N).requires_grad_()
+        torch.autograd.backward(list(qk_rmsnorm_rope_across_heads(qkv, gq, gk, cos, sin)), grads)
+        _assert_dbias(g[2], ref_g[2], qkv.grad.double().sum(0))
 
 
 def test_two_d_input_matches_three_d():
@@ -168,6 +206,7 @@ def test_v_is_a_view_of_the_projection():
         (lambda a: a[:5] + (a[5][:, :, :, :80], a[6][:, :, :, :80]), "divide N"),
         (lambda a: (a[0][:, :100],) + a[1:], "multiple of S"),
         (lambda a: (a[0].cpu(),) + a[1:], "one device"),
+        (lambda a: (a[0].transpose(0, 1),) + a[1:], r"x\.shape\[-2\] must be the sequence length"),
     ],
 )
 def test_refusals_raise_before_the_gemm(mutate, match, monkeypatch):
@@ -189,6 +228,17 @@ def test_quantized_or_sharded_weights_are_refused():
     x, w, b, gq, gk, cos, sin = (t.detach() if t is not None else None for t in _inputs(1, 128, 1536, 1536))
     with pytest.raises(ValueError, match="not a plain tensor"):
         linear_qk_norm_rope(x, w.as_subclass(_Sub), b, gq, gk, cos, sin)
+
+
+@pytest.mark.parametrize("x_shape", [(256, 1536), (2, 128, 1536)])
+@pytest.mark.parametrize("bias", [True, False], ids=["bias", "no_bias"])
+def test_projection_operator_fake(x_shape, bias):
+    """linear_qk_norm_rope_proj's fake (shape, dtype, strides, dynamic shapes) agrees with the operator."""
+    g = torch.Generator(device="cuda").manual_seed(0)
+    K = x_shape[-1]
+    x, w = _rand(g, *x_shape), _rand(g, 3 * K, K) / K**0.5
+    b = _rand(g, 3 * K) if bias else None
+    torch.library.opcheck(torch.ops.primus_turbo.linear_qk_norm_rope_proj.default, (x, w, b))
 
 
 def test_torch_compile_matches_eager():
@@ -251,3 +301,58 @@ def test_kept_projection_is_not_recomputed_under_selective_checkpointing():
     assert results[0][0] == 1 and results[1][0] == 2
     for a, b in zip(results[0][1], results[1][1]):
         assert torch.equal(a, b)
+
+
+def test_kept_projection_is_not_recomputed_around_a_compiled_call(monkeypatch):
+    """An eager selective-checkpoint policy around a compiled call, as a compiled transformer block under activation
+    checkpointing: the compiled graph calls the projection through the dispatcher, so the policy keeps its output and
+    the backward's recompute runs no projection GEMM; without it, the GEMM runs again. Gradients are bitwise those of
+    the eager op either way."""
+    from torch._dynamo.testing import CompileCounterWithBackend
+    from torch.utils.checkpoint import (
+        CheckpointPolicy,
+        checkpoint,
+        create_selective_checkpoint_contexts,
+    )
+
+    import primus_turbo.pytorch.kernels.rope.linear_qk_norm_rope_impl as impl
+
+    # count the projection GEMMs where they run: the operator's implementation
+    calls = []
+
+    class _CountingF:
+        @staticmethod
+        def linear(*a, **k):
+            calls.append(1)
+            return F.linear(*a, **k)
+
+    monkeypatch.setattr(impl, "F", _CountingF)
+    kept = {getattr(torch.ops.primus_turbo, n.split("::")[1]).default for n in LINEAR_QK_NORM_ROPE_KEPT_OPS}
+
+    def policy(keep):
+        def fn(ctx, op, *a, **k):
+            return CheckpointPolicy.MUST_SAVE if keep and op in kept else CheckpointPolicy.PREFER_RECOMPUTE
+
+        return fn
+
+    inputs = _inputs(2, 128, 1536, 1536)
+    grads = _grads_out(256, 1536)
+    _, eager_grads = _run(linear_qk_norm_rope, inputs, grads)
+    for keep in (True, False):
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(linear_qk_norm_rope, backend=counter, fullgraph=True)
+        for t in inputs[:5]:
+            t.grad = None
+        calls.clear()
+        q, k, v = checkpoint(
+            compiled,
+            *inputs,
+            use_reentrant=False,
+            context_fn=lambda keep=keep: create_selective_checkpoint_contexts(policy(keep)),
+        )
+        torch.autograd.backward([q, k, v], grads)
+        assert counter.frame_count == 1, "the call under the checkpoint did not run compiled"
+        assert len(calls) == (1 if keep else 2), f"keep={keep}: {len(calls)} projection GEMMs"
+        for a, b in zip([t.grad for t in inputs[:5]], eager_grads):
+            assert torch.equal(a, b)
