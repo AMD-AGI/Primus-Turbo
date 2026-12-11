@@ -448,16 +448,15 @@ class SymmBuffer:
         self._sym_buffer = None
         if self.symm_mem is not None:
             # Collective, like the constructor. No kernel on any rank may still touch a heap, and
-            # no rank may allocate the next one while a peer still maps this one: a heap freed and
-            # re-allocated under a live peer mapping fails hipIpcGetMemHandle (invalid argument).
+            # no rank may free its heap while a peer still maps it: a heap freed and re-allocated
+            # under a live peer mapping fails hipIpcGetMemHandle (invalid argument). With barrier,
+            # every rank closes its peer mappings before any rank frees its own heap.
             # A group already destroyed can neither be waited on nor have peers left mapping it.
             torch.cuda.synchronize()
             peers = self.num_ranks > 1 and self.group in dist.distributed_c10d._world.pg_map
             if peers:
                 self.group.barrier()
-            self.symm_mem.destroy()
-            if peers:
-                self.group.barrier()
+            self.symm_mem.destroy(barrier=peers)
         self.symm_mem = None
         self.buffer = None
 

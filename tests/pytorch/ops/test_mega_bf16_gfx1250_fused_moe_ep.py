@@ -200,6 +200,10 @@ class FusedMegaMoEGfx1250EPTest(MultiProcContinuousTest):
             symm = buffer(*shape)
             self.assertIs(symm.symm_mem, heap)
             self.assertEqual(int(symm.buffer.count_nonzero()), 0)
+        # a layout larger than the heap frees it collectively and allocates a new one
+        symm = buffer(2048, 7168, 2048, 32, 8)
+        self.assertIsNot(symm.symm_mem, heap)
+        self.assertEqual(int(symm.buffer.count_nonzero()), 0)
 
 
 if __name__ == "__main__":
