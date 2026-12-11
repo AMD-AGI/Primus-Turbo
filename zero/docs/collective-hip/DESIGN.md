@@ -5,7 +5,8 @@ ZeroAG + GEMM（`out = all_gather(a) @ b.T`）和 GEMM + ZeroRS（`out = reduce_
 ## 状态
 
 - 全部代码在容器 `xiaompen_zero`（hipcc ROCm 7.17 / clang 24）里按正式构建参数编译通过，`-Wall` 无 warning，没有寄存器溢出（见下方资源表）。
-- **还没有在 GPU 上跑过任何东西**：单卡正确性测试、share-gpu 测试、4 卡测试和所有 bench 都已写好、未运行。验证步骤见 [PROMPT_4GPU.md](./PROMPT_4GPU.md)。
+- 单卡正确性：`zero/tests/test_zero_gemm_gfx1250.py` 在 MI455X 上通过（70 passed，1 个形状因不是整 tile 跳过）。share-gpu 测试和 4 卡测试还没跑，步骤见 [PROMPT_4GPU.md](./PROMPT_4GPU.md)。
+- 单卡性能基线（`bench_zero_gemm_tile.py`，TP4 的 20 个训练 GEMM，seq 16384 / 32768，geomean）：HIP tile 1048.7 us（1070 TFLOPS）；FlyDSL Zero* op 445.6 us（2517 TFLOPS），比 HIP 快 2.5 倍，也比 hipBLASLt（486.0 us）快 8%。按形状看，HIP op 比 FlyDSL op 慢 2.2–2.7 倍，原因见下面“与 FlyDSL `gemm_nt_tile` 的差距”。HIP 的 RS op（`zero_gemm_rs`，1 rank）比单独的 tile 还慢 11%，AG op 和 tile 相同。
 - 第一轮只求架构清楚、结果正确，不设性能门槛。之后的优化按 `.cursor/rules/iteration_rules.mdc` 逐轮做，基线指标是 `bench_zero_gemm_tile.py` 的 geomean。
 
 ## 文件
