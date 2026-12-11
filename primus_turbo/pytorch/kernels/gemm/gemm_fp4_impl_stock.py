@@ -43,6 +43,7 @@ from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import (
     gemm_mxfp4_dglu_quant_flydsl_kernel,
     gemm_mxfp4_flydsl_kernel,
     gemm_mxfp4_glu_quant_flydsl_kernel,
+    mxfp4_packed_scale_block_n,
 )
 from primus_turbo.pytorch.core.backend import (
     AutoKernelDispatcher,
@@ -375,15 +376,21 @@ class GEMMFP4FlyDSLBackend(KernelBackend):
         if kwargs.get("preshuffled"):
             return kwargs
         a, b = kwargs["a"], kwargs["b"]
-        k128 = (a.size(1) * 2) // 128
+        k = a.size(1) * 2
+        k128 = (k + 255) // 256 * 2
+        # The slab has the size the launch reads (its N tile, K on 256): the GEMM rejects packed
+        # scales of another size.
+        block_n = mxfp4_packed_scale_block_n(
+            a.size(0), b.size(0), k, allow_narrow_n_tile=kwargs.get("allow_narrow_n_tile", True)
+        )
 
-        def _slab(dim):
-            return torch.empty((dim + 255) // 256 * 256 * k128, dtype=torch.int32, device=a.device)
+        def _slab(dim, tile=256):
+            return torch.empty((dim + tile - 1) // tile * 256 * k128, dtype=torch.int32, device=a.device)
 
         return {
             **kwargs,
             "a_scale_inv": _slab(a.size(0)),
-            "b_scale_inv": _slab(b.size(0)),
+            "b_scale_inv": _slab(b.size(0), block_n),
             "preshuffled": True,
         }
 
@@ -420,6 +427,7 @@ class GEMMFP4FlyDSLBackend(KernelBackend):
             out=out if inplace_add_to_out else None,
             scales_prepacked=preshuffled,
             k=(a.size(1) * 2) if preshuffled else None,
+            allow_narrow_n_tile=kwargs.get("allow_narrow_n_tile", True),
         )
 
 
@@ -449,6 +457,7 @@ class GEMMFP4KernelDispatcher(AutoKernelDispatcher):
         granularity,
         preshuffled=False,
         inplace_add_to_out=False,
+        allow_narrow_n_tile=True,
         **kwargs,
     ):
         m, n, k = get_gemm_logical_shape(a, b, trans_a, trans_b)
@@ -458,6 +467,8 @@ class GEMMFP4KernelDispatcher(AutoKernelDispatcher):
         # Not every backend carries the beta=1 epilogue, so a choice tuned for the
         # plain GEMM must not be reused for the accumulating one (a cache hit skips
         # can_handle and would call a backend that ignores `out`).
+        # FlyDSL launches a different kernel without the narrow N tile, so the race between the
+        # backends can come out differently: the option is part of the key too.
         return (
             m,
             n,
@@ -471,6 +482,7 @@ class GEMMFP4KernelDispatcher(AutoKernelDispatcher):
             granularity,
             preshuffled,
             inplace_add_to_out,
+            allow_narrow_n_tile,
             a.stride(0),
             b.stride(0),
         )
@@ -541,6 +553,7 @@ def gemm_fp4_impl(
     granularity: int,
     default_backend: int,
     preshuffled: bool = False,
+    allow_narrow_n_tile: bool = True,
 ) -> torch.Tensor:
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
     user_backend_choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
@@ -557,6 +570,7 @@ def gemm_fp4_impl(
         trans_c=trans_c,
         granularity=granularity_enum,
         preshuffled=preshuffled,
+        allow_narrow_n_tile=allow_narrow_n_tile,
     )
 
     return GEMMFP4KernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
@@ -575,6 +589,7 @@ def gemm_fp4_impl_meta(
     granularity: int,
     default_backend: int,
     preshuffled: bool = False,
+    allow_narrow_n_tile: bool = True,
 ) -> torch.Tensor:
     m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
     if trans_c:
@@ -596,6 +611,7 @@ def gemm_fp4_accum_impl(
     out: torch.Tensor,
     default_backend: int,
     preshuffled: bool = False,
+    allow_narrow_n_tile: bool = True,
 ) -> None:
     """Dense FP4 GEMM that accumulates into ``out`` instead of returning.
 
@@ -617,6 +633,7 @@ def gemm_fp4_accum_impl(
         trans_c=trans_c,
         granularity=granularity_enum,
         preshuffled=preshuffled,
+        allow_narrow_n_tile=allow_narrow_n_tile,
         inplace_add_to_out=True,
         out=out,
     )
@@ -646,6 +663,7 @@ def gemm_fp4_accum_impl_meta(
     out: torch.Tensor,
     default_backend: int,
     preshuffled: bool = False,
+    allow_narrow_n_tile: bool = True,
 ) -> None:
     m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
     if trans_c:
