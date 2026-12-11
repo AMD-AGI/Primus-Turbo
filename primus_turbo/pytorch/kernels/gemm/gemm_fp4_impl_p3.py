@@ -560,12 +560,12 @@ def _gemm_fp4_impl_eager(
 ) -> torch.Tensor:
     """Host-dispatch body: same kwargs as gemm_fp4_impl, no torch.library wrapper.
 
-    Turbo 0.2.0 dispatcher takes BackendType, not BackendChoice. Optional
-    preshuffled is accepted and ignored (dest Linear does not preshuffle).
+    ``preshuffled`` is forwarded to the dispatcher exactly like the custom-op path. Only the AITER backend
+    shuffles raw inputs itself and so would shuffle preshuffled ones twice; hipBLASLt and FlyDSL would read
+    shuffled data as raw, so their ``can_handle`` rejects ``preshuffled=True``.
     """
-    del preshuffled
-    default_backend_enum = BackendType(default_backend)
-    user_backend_enum = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
+    default_backend_choice = BackendChoice(backend=BackendType(default_backend))
+    user_backend_choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
     granularity_enum = ScalingGranularity(granularity)
     kwargs = dict(
         a=a,
@@ -577,10 +577,11 @@ def _gemm_fp4_impl_eager(
         trans_b=trans_b,
         trans_c=trans_c,
         granularity=granularity_enum,
+        preshuffled=preshuffled,
         bias=bias,
     )
     _add_packed_scales(kwargs, a_scale_packed, b_scale_packed)
-    return GEMMFP4KernelDispatcher.dispatch(default_backend_enum, user_backend_enum, **kwargs)
+    return GEMMFP4KernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
 
 
 import os as _os_fp4_dispatch
@@ -610,8 +611,6 @@ if (
         b_scale_packed: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if torch.compiler.is_compiling():
-            # NOTE: preshuffled is intentionally not forwarded here either (pre-existing
-            # behaviour, unrelated to bias) -- only bias is newly threaded through.
             return _gemm_fp4_impl_custom_op(
                 a,
                 a_scale_inv,
@@ -623,6 +622,7 @@ if (
                 trans_c,
                 granularity,
                 default_backend,
+                preshuffled=preshuffled,
                 bias=bias,
                 a_scale_packed=a_scale_packed,
                 b_scale_packed=b_scale_packed,
