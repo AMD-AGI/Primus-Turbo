@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>已经有 mori 和 RCCL 的 EP，为什么还需要 ZeroEP？</title>
+<style>
+:root{--bg:#fff;--fg:#1f2328;--muted:#59636e;--line:#d1d9e0;--soft:rgba(127,127,127,.08);--sdma:#1971c2;--cu:#2f9e44;--base:#e8590c;--gray:#8c959f}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;--line:#3d444d;--sdma:#58a6ff;--cu:#56d364;--base:#ff8a3d;--gray:#8b949e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.7 -apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+main{max-width:1040px;margin:0 auto;padding:36px 22px 72px}
+h1{font-size:26px;font-weight:600;margin:0 0 6px;line-height:1.3}
+h2{font-size:20px;font-weight:600;margin:42px 0 10px;padding-top:14px;border-top:1px solid var(--line)}
+h3{font-size:16px;font-weight:600;margin:22px 0 4px}
+p{margin:8px 0}
+a{color:var(--sdma)}
+.sub,.note{color:var(--muted);font-size:13px}
+ul,ol{padding-left:22px;margin:8px 0}
+li{margin:5px 0}
+b{font-weight:600}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+nav{font-size:14px;margin:14px 0 0;display:flex;flex-wrap:wrap;gap:6px 16px}
+nav a{text-decoration:none}
+.answer{border-left:4px solid var(--sdma);background:var(--soft);padding:12px 16px;border-radius:0 8px 8px 0;margin:16px 0;font-size:16px}
+.answer p{margin:6px 0}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:12px 0}
+.card{border:1px solid var(--line);border-radius:8px;padding:10px 14px}
+.card .k{display:block;font-size:13px;color:var(--muted)}
+.card .v{display:block;font-size:22px;font-weight:600;color:var(--sdma);line-height:1.35}
+.card span.d{display:block;font-size:13px;color:var(--muted)}
+.tw{overflow-x:auto;margin:8px 0}
+table{border-collapse:collapse;font-size:13.5px;width:100%}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{font-weight:600;color:var(--muted);vertical-align:bottom}
+td.n,th.n{text-align:right;white-space:nowrap}
+td:first-child{font-weight:600}
+.yes{color:var(--cu);font-weight:600}.no{color:var(--base);font-weight:600}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;color:var(--muted);margin:6px 0 4px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+.dot.cu{background:var(--cu)}.dot.sdma{background:var(--sdma)}.dot.ext{background:var(--gray)}
+.flow{margin:12px 0}
+.flow .name{font-weight:600;margin-bottom:4px}
+.steps{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.st{border-radius:6px;padding:4px 10px;color:#fff;font-size:13px;line-height:1.45}
+.st.cu{background:var(--cu)}.st.sdma{background:var(--sdma)}.st.ext{background:var(--gray)}
+@media (prefers-color-scheme:dark){.st{color:#0d1117}}
+.ar{color:var(--muted)}
+.flow .why{color:var(--muted);font-size:13px;margin-top:4px}
+.qa{border:1px solid var(--line);border-radius:8px;padding:8px 14px;margin:10px 0}
+.qa .q{font-weight:600}
+.qa p{margin:4px 0}
+</style>
+</head>
+<body>
+<main>
+<h1>已经有 mori 和 RCCL 的 EP，为什么还需要 ZeroEP？</h1>
+<p class="sub">周会材料 · 2026-12-08 · 依据 mori main（<code>e2d0b00</code>）和 ROCm/rocm-systems 里 rccl_ep（<code>1955659</code>）的源码、README、PR 记录，以及 Primus-Turbo ZeroEP（<a href="https://github.com/AMD-AGI/Primus-Turbo/pull/769">#769</a>）。mori 和 rccl_ep 的数据全部来自上游，我们没有实测过。详细技术对比见同目录的 <a href="mori-vs-zeroep-MI455X.html">mori-vs-zeroep-MI455X.html</a> 和 <a href="rccl-ep-vs-zeroep-MI455X.html">rccl-ep-vs-zeroep-MI455X.html</a>。</p>
+<nav><a href="#answer">一句话回答</a><a href="#overview">三方一览</a><a href="#r1">mori 理由一：搬法</a><a href="#r2">理由二：性能</a><a href="#r3">理由三：训练功能</a><a href="#r4">理由四：MI455X 成熟度</a><a href="#fork">为什么不直接改 mori</a><a href="#rccl">RCCL EP 呢</a><a href="#split">分工</a><a href="#exit">什么时候可以不要 ZeroEP</a><a href="#faq">会上可能的问题</a></nav>
+
+<h2 id="answer">一句话回答</h2>
+<div class="answer">
+<p><b>mori 的 SDMA EP（AsyncLL）和 ZeroEP 解决的不是同一个问题。</b></p>
+<p>AsyncLL 是 mori 在推理场景里为了"通信和计算重叠"而提供的一种传输模式。它沿用了为跨机 RDMA 设计的 staging 协议，只把中间那一跳换成了 SDMA，payload 前后仍有两趟要 CU 来搬，输出也不是训练需要的布局。在 gfx1250 上，按 mori 自己的测量，它比 mori 自己的 CU 路径还慢 38–64%。</p>
+<p><b>RCCL 的 rccl_ep 是面向训练的，但它在 MI455X 上跑不了。</b>它的 kernel 只支持 wave64（gfx942 / gfx950）；数据全由 CU load/store 搬，而且每次调用都阻塞 host。即使移植到 gfx1250，它也和 Turbo 已有的 DeepEP V2 同属 CU 搬法，而 ZeroEP 要替代的正是这一类。</p>
+<p>ZeroEP 是为 MI455X 训练设计的：payload 只由 SDMA 搬一次，直接落成 grouped GEMM 的输入，前向和反向都已打通，并且已在 Primus 上做过端到端验证。</p>
+</div>
+<div class="cards">
+<div class="card"><span class="k">训练场景下，CU 搬跨卡 payload 的趟数</span><span class="v">3 趟 → 0 趟</span><span class="d">mori AsyncLL：打包、压实、permute；rccl_ep：push、压实、按 expert 展开；ZeroEP 跨卡部分全由 SDMA 搬，CU 只拷本 rank 的行和去重副本</span></div>
+<div class="card"><span class="k">mori 自测：AsyncLL SDMA 对比 mori CU 路径</span><span class="v">慢 38–64%</span><span class="d">gfx1250 EP4，64–2048 tok</span></div>
+<div class="card"><span class="k">ZeroEP 对比 DeepEP，前向 + 反向往返</span><span class="v">快 2.45×</span><span class="d">4×MI455X EP4，6 个 shape 的 geomean</span></div>
+<div class="card"><span class="k">Primus DeepSeek-V3 proxy 单步时间</span><span class="v">−3.4%</span><span class="d">loss 一致；加上 shared expert 重叠后 −3.7%</span></div>
+</div>
+
+<h2 id="overview">三方一览</h2>
+<div class="tw"><table>
+<tr><th></th><th>mori EPv2</th><th>RCCL rccl_ep</th><th>ZeroEP</th></tr>
+<tr><td>定位</td><td>推理（SGLang、vLLM），跨机 wide EP</td><td>训练和 prefill，接口照 DeepEP V2</td><td>MI455X 训练</td></tr>
+<tr><td>能否在 MI455X 运行</td><td class="yes">能</td><td class="no">不能，只支持 wave64</td><td class="yes">能</td></tr>
+<tr><td>谁搬跨卡 payload</td><td>CU 发起 TDM；AsyncLL 中间一跳用 SDMA</td><td>CU load/store</td><td>SDMA</td></tr>
+<tr><td>训练场景下 CU 搬 payload 的次数</td><td>默认 2；AsyncLL 3</td><td>3</td><td>0（跨卡部分）</td></tr>
+<tr><td>按 expert 连续的输出</td><td class="no">没有，要自己 permute</td><td class="yes">有，CU 再展开一次</td><td class="yes">有，落地即可用</td></tr>
+<tr><td>反向复用路由</td><td class="no">gfx1250 上没有</td><td class="yes">cached replay</td><td class="yes"><code>replay()</code></td></tr>
+<tr><td>autograd、训练框架集成</td><td class="no">都没有</td><td class="no">没有 autograd，未见集成</td><td class="yes">都有（Primus）</td></tr>
+<tr><td>host 同步、与计算重叠</td><td>AsyncLL 有 send / recv 拆分</td><td class="no">每个接口都同步 host，不能重叠</td><td class="yes">无 host 同步，可重叠</td></tr>
+<tr><td>端到端训练收益</td><td class="no">没有数据</td><td class="no">没有数据</td><td class="yes">−3.4%</td></tr>
+</table></div>
+
+<h2 id="r1">理由一：mori 只把中间一跳换成了 SDMA</h2>
+<p>训练里用 SDMA 做 EP，图的是两点：<b>一是不占 CU，二是不占本地 HBM 带宽</b>，好把这些资源留给同时在跑的 GEMM 和 attention。mori AsyncLL 的 send 和 recv 两半里，各有一个要读写全部 payload 的 CU kernel，这部分收益大半就没了。</p>
+<div class="legend"><span><i class="dot cu"></i>CU kernel 搬 payload</span><span><i class="dot sdma"></i>SDMA 搬 payload</span><span><i class="dot ext"></i>下游计算</span></div>
+<div class="flow"><div class="name">mori AsyncLL + SDMA，用在训练里</div>
+<div class="steps"><span class="st cu">SendCopy：打包进 staging</span><span class="ar">→</span><span class="st sdma">每个 peer 一条 SDMA copy</span><span class="ar">→</span><span class="st cu">RecvCopy：压实、拆元数据</span><span class="ar">→</span><span class="st cu">permute 成按 expert 连续</span><span class="ar">→</span><span class="st ext">grouped GEMM</span></div>
+<div class="why">payload 被搬 4 次，其中 3 次由 CU 完成。最后一次 permute 是训练特有的：mori 的输出按 token 排列，原本是给推理的 aiter <code>fused_moe</code> 用的，那个 kernel 内部会自己排序。</div></div>
+<div class="flow"><div class="name">ZeroEP</div>
+<div class="steps"><span class="st sdma">每个 (token, expert) 一条 SDMA copy，直接写进接收端的 expert 连续区</span><span class="ar">→</span><span class="st ext">grouped GEMM</span></div>
+<div class="why">跨卡的 payload 只搬一次，全部由 SDMA 完成。CU 只负责路由、写 packet、等待到达，另外拷贝本 rank 自己的行和去重后的副本行。行数统计在 GPU 上完成，不需要 host 同步。</div></div>
+<p>mori 为什么要用 staging？它的源码和 README 自己给了答案：</p>
+<ul>
+<li>"AsyncLL moves each payload THREE times ... because that is what an RDMA leg needs"。这套协议从 EPv1 的跨机低延迟路径移植过来，机内和跨机共用同一套 slot 布局。</li>
+<li>"On a single node the staging buys nothing, because there is no RDMA leg for it to feed"。</li>
+<li>它选择每个 peer 只发一条大 copy，依据的是 MI355X 上的测量：SDMA 启动约 6 µs，单引擎约 60 GB/s。ZeroEP 在 gfx1250 上按行发 packet、铺满 16 个引擎，并且跑出了更好的结果，说明这个前提在 MI455X 上不一定成立。</li>
+</ul>
+
+<h2 id="r2">理由二：性能证据</h2>
+<h3>mori 自己的测量：gfx1250 上 SDMA 路径比它的 CU 路径慢</h3>
+<p class="note">来源 <a href="https://github.com/ROCm/mori/pull/768">mori #768</a> / mori EPv2 README。单机 EP4，hidden 7168，top-8，bf16，CUDA graph，dispatch + combine 总时间（µs），send 和 recv 之间不插计算。</p>
+<div class="tw"><table>
+<tr><th>tok/rank</th><th class="n">mori 默认（CU + TDM）</th><th class="n">mori AsyncLL SDMA</th><th class="n">SDMA 慢多少</th></tr>
+<tr><td>64</td><td class="n">65.7</td><td class="n">90.9</td><td class="n">+38%</td></tr>
+<tr><td>128</td><td class="n">70.3</td><td class="n">100.6</td><td class="n">+43%</td></tr>
+<tr><td>256</td><td class="n">74.3</td><td class="n">122.0</td><td class="n">+64%</td></tr>
+<tr><td>512</td><td class="n">95.2</td><td class="n">155.8</td><td class="n">+64%</td></tr>
+<tr><td>1024</td><td class="n">149.1</td><td class="n">222.1</td><td class="n">+49%</td></tr>
+<tr><td>2048</td><td class="n">246.1</td><td class="n">355.4</td><td class="n">+44%</td></tr>
+</table></div>
+<p>mori 自己的结论是 "With an empty seam AsyncLL can only lose to native"。它说 AsyncLL 的价值要靠和计算重叠来体现，但同时承认 "whether AsyncLL pays for itself needs an end-to-end MoE run ... which is not measured here"。也就是说，mori 的 SDMA EP 目前没有任何端到端收益数据。</p>
+<h3>ZeroEP 的测量：比 CU 版的 DeepEP 快，且有端到端收益</h3>
+<p class="note">来源 <a href="https://github.com/AMD-AGI/Primus-Turbo/pull/769">ZeroEP #769</a>。4×MI455X，EP4，bf16，对比 Turbo DeepEP（sync-free，32 CU）。</p>
+<div class="tw"><table>
+<tr><th>项目</th><th class="n">ZeroEP</th><th class="n">DeepEP</th><th class="n">倍数</th></tr>
+<tr><td>DeepSeek-V3 proxy 前向 dispatch（8192 tok，hidden 7168）</td><td class="n">338 µs</td><td class="n">774 µs</td><td class="n">2.3×</td></tr>
+<tr><td>DeepSeek-V3 proxy 前向 combine</td><td class="n">286 µs</td><td class="n">795 µs</td><td class="n">2.8×</td></tr>
+<tr><td>前向 + 反向往返（6 个 shape）</td><td class="n" colspan="2">geomean 2.45×（1.92× 到 3.41×）</td><td class="n"></td></tr>
+<tr><td>Primus DeepSeek-V3 proxy（4 层）单步</td><td class="n">893.0 ms</td><td class="n">924.6 ms</td><td class="n">−3.4%</td></tr>
+<tr><td>同上，再加 shared expert 重叠</td><td class="n">890.1 ms</td><td class="n">924.6 ms</td><td class="n">−3.7%</td></tr>
+</table></div>
+<p class="note">mori 和 ZeroEP 这两组数据的 token 数和计时范围都不同：mori 不含 permute，ZeroEP 已包含落成 expert 连续布局这一步。所以两组只能各看各的内部对比，同口径的对比还没有做（见文末问答）。</p>
+
+<h2 id="r3">理由三：训练需要的功能 mori 在 gfx1250 上没有</h2>
+<div class="tw"><table>
+<tr><th>训练需要的能力</th><th>mori EPv2（gfx1250）</th><th>ZeroEP</th></tr>
+<tr><td>按 expert 连续的 grouped GEMM 输入，行数在 GPU 上</td><td class="no">没有：输出按 token 排列，需要自己 permute；StdMoE 转换只在 gfx942/950 上有</td><td class="yes">有：落地即可用，附带 group_lens / group_offs</td></tr>
+<tr><td>反向复用前向路由（replay）</td><td class="no">没有：routing replay 只在 gfx942/950 上有，gfx1250 的 HIP 后端调用会报错</td><td class="yes">有：<code>replay()</code></td></tr>
+<tr><td>路由概率的梯度</td><td class="no">weight fold 在 gfx1250 上比 token 数据本身还贵；AsyncLL 路径直接拒绝</td><td class="yes">有：combine 时一并回传 permuted prob 的梯度</td></tr>
+<tr><td>autograd</td><td class="no">没有（Python 包里没有 autograd.Function）</td><td class="yes">有：<code>zero_ep_dispatch</code> / <code>zero_ep_combine</code></td></tr>
+<tr><td>和 shared expert 重叠</td><td>AsyncLL 有 send / recv 拆分，但两半里都有占 CU 的拷贝</td><td class="yes"><code>_post</code> / <code>_wait</code> / <code>_final</code>，中间 CU 空闲</td></tr>
+<tr><td>接入训练框架</td><td class="no">没有（集成案例全是 SGLang、vLLM 等推理框架）</td><td class="yes">Primus <code>use_turbo_zero_ep</code>，<code>ZeroEPTokenDispatcher</code></td></tr>
+</table></div>
+<p>换句话说，在 MI455X 上用 mori 做训练，要自己补 permute 和 unpermute、反向的重新 dispatch（gfx1250 上没有 replay）、autograd 封装。补完之后 CU 搬 payload 的次数比现在还多。</p>
+
+<h2 id="r4">理由四：mori 的 SDMA EP 在 MI455X 上还不成熟</h2>
+<ul>
+<li>AsyncLL 在 gfx1250 上只测过单机 EP4。</li>
+<li>跨 tray（跨主机）的 SDMA 直到今天才修好：<a href="https://github.com/ROCm/mori/pull/1167">#1167</a>（12 月 8 日合入）之前，只有同主机的 peer 才建了 SDMA 队列，往远端 tray 第一次 put 就会出错。也就是说，已发布的 v1.2.5 wheel 在 Helios 上跨 tray 跑不了 SDMA EP。</li>
+<li>已知问题：gfx1250 在 DPX 分区模式下 SDMA 会 hang（SPX 正常），上游尚未复现。</li>
+<li>ZeroEP：在 4×MI455X 上 19 个测试全部通过，Primus 端到端 loss 一致。</li>
+</ul>
+
+<h2 id="fork">为什么不直接改 mori</h2>
+<p>差距出在协议本身，不是调参能解决的。要让 mori 的 SDMA EP 适合训练，需要改三处：</p>
+<ol>
+<li><b>去掉 staging。</b>staging 和"每个 peer 一条 copy"是 AsyncLL 能和跨机 RDMA 共用 slot 布局的前提，去掉它就等于换一套协议。</li>
+<li><b>换成按 expert 连续的布局。</b>按 token 排列、按 rank 去重是 mori 和推理侧 <code>fused_moe</code> 之间的接口约定，改布局就是换一套接口。</li>
+<li><b>加反向。</b>replay、概率梯度、autograd 都需要一套新的状态机。</li>
+</ol>
+<p>三处都做完，等于在 mori 里重写一个 ZeroEP。短期内放在 Turbo 里更合适，因为它和 grouped GEMM、<code>SymmetricMemory</code>、Primus 紧挨着，迭代快。长期可以和 mori 团队讨论两个方向：一是把 ZeroEP 的按行 SDMA scatter 作为 mori 的训练模式贡献上去；二是让 ZeroEP 复用 mori CCO 的跨 tray 基础设施。</p>
+
+<h2 id="rccl">RCCL 的 rccl_ep 呢？</h2>
+<p>rccl_ep 位于 ROCm/rocm-systems 的 <code>projects/rccl/src/algorithms/rccl_ep</code>，版本 0.1.0，是外部贡献（文件版权同时署 AMD 和 Meta）。它和 mori 不同，目标场景就是训练：README 写明 "an output layout already grouped by expert, so an expert GEMM needs no permute; FP8; and cached replay ... No low-latency path"。训练需要的布局和 replay 它都有，问题出在别处。</p>
+<h3>一、在 MI455X 上跑不了</h3>
+<ul>
+<li>README："the kernels are wave64 throughout and would compile without a diagnostic, and run wrong, on a wave32 target"，所以只给 gfx942 / gfx950 编译。</li>
+<li>运行时只要组内有一个 rank 不是 wave64，<code>ep_create</code> 就在所有 rank 上失败。</li>
+<li>移植不只是改 wave size。Turbo 把 DeepEP 移植到 gfx1250 时处理过的差异（拆分的 wait counter、cache policy 位、跨卡 store 必须带 <code>SCOPE_SYS</code>、MES 在 teardown 时可能 hang），rccl_ep 一样都要处理。上游 README 的下一步计划是跨机 GIN，没有提到 gfx1250。</li>
+</ul>
+<h3>二、就算移植过来，也是 CU 搬法</h3>
+<div class="flow"><div class="name">rccl_ep dispatch，训练用法（<code>do_expand=True</code>）</div>
+<div class="steps"><span class="st cu">push：load/store 写进对端窗口</span><span class="ar">→</span><span class="st cu">压实成连续的 recv_x</span><span class="ar">→</span><span class="st cu">按 expert 展开、对齐、补零</span><span class="ar">→</span><span class="st ext">grouped GEMM</span></div>
+<div class="why">payload 被 CU 搬 3 次。rccl_ep 自己的注释说，gfx950 上 dispatch 要 128 个 CTA 才到可达上限的 81%，默认就占 128 个 CTA。</div></div>
+<p>它和 Turbo 已有的 DeepEP V2 是同一类设计：都照 DeepEP V2 的 direct mode，用固定 slot，由 CU 写 peer（rccl_ep 用 load/store，Turbo DeepEP V2 用 TDM）。MI455X 上这一类我们已经测过：DeepEP V2 在 EP2 下用 160 个 CU 只到链路的 52–61%；ZeroEP 前向加反向比 32 CU 的 DeepEP 快 2.45×，Primus 单步快 3.4%。所以就算把 rccl_ep 移植过来，得到的也只是 DeepEP V2 的另一个实现，而不是 ZeroEP 的替代品。</p>
+<h3>三、同步模型不适合训练里的重叠</h3>
+<ul>
+<li>每个 C 接口都以 <code>hipStreamSynchronize</code> 结束。一次未缓存的 expanded dispatch 要阻塞 host 5 次，combine 1 次，所以也不能放进 CUDA graph。</li>
+<li>Python 层的原话是 "the data path is synchronous on the caller's stream rather than overlapped on a private comm stream"，<code>async_with_compute_stream</code> 等参数只为兼容而接受，不起作用。</li>
+<li>ZeroEP 的行数在 GPU 上统计，没有 host 同步，并且能拆成 <code>_post</code> / <code>_wait</code> / <code>_final</code> 和 shared expert 重叠。</li>
+</ul>
+<h3>四、部署和成熟度</h3>
+<ul>
+<li>RCCL 默认构建不包含它。要用的话，需要 ROCm 7.13+、一个不带 GIN 的自建 RCCL，还要把 torch 自带的 HIP、HSA、comgr 三个库换成系统 ROCm 的版本，并设置 <code>RCCL_EP_LIBRCCL</code>、<code>NCCL_CUMEM_ENABLE=1</code>、<code>HSA_NO_SCRATCH_RECLAIM=1</code> 等环境变量。</li>
+<li>kernel 重写（<a href="https://github.com/ROCm/rocm-systems/pull/15423">#15423</a>）12 月 5 日才合入，跨机（<a href="https://github.com/ROCm/rocm-systems/pull/15424">#15424</a>）更晚；测试只在 MI355X 上做过，没有端到端训练数据。</li>
+<li>在 Helios 上，rccl_ep 按主机划分 node，一个 tray 就是一个 node。所以从 EP8 起它会走跨机的 send/recv 路径：多一次 outbox 拷贝、多一次 host 行数交换。</li>
+</ul>
+<h3>rccl_ep 做得比 ZeroEP 好、值得借鉴的地方</h3>
+<ul>
+<li><b>bit-exact、确定性的 combine：</b>fp32 从零开始，按 top-k 顺序累加，只舍入一次，跑多次逐位一致。ZeroEP 先把部分和舍入成 bf16 再相加，结果和严格顺序求和不会逐位一致；跑多次是否一致还没测，应该补上。</li>
+<li><b>DeepEP V2 兼容的接口：</b>Megatron 不用 Primus 专用的 dispatcher 就能接入。</li>
+<li><b>FP8 dispatch：</b>payload 和 per-128 block scale 一起搬。ZeroEP 的 combine 目前只支持 bf16。</li>
+<li><b>出错时组内一致：</b>参数或 setup 出错时全组一起报错，不会让一部分 rank 卡在 collective 里。</li>
+</ul>
+
+<h2 id="split">分工建议</h2>
+<div class="tw"><table>
+<tr><th>场景</th><th>用哪个</th><th>原因</th></tr>
+<tr><td>推理 serving（SGLang、vLLM）、PD 分离</td><td>mori</td><td>已集成；低延迟内核、CUDA graph、FP8/FP4、输出和 fused_moe 对接</td></tr>
+<tr><td>跨 rack 的 EP（推理 wide EP）</td><td>mori</td><td>有 RDMA / GDA 跨机路径</td></tr>
+<tr><td>MI300X / MI355X 训练 EP</td><td>rccl_ep 或 Turbo DeepEP</td><td>ZeroEP 目前只有 gfx1250 实现；rccl_ep 只支持 gfx942 / gfx950</td></tr>
+<tr><td>MI455X 训练 EP（Primus / Megatron）</td><td>ZeroEP</td><td>布局、反向、重叠、端到端收益都已验证</td></tr>
+<tr><td>Helios 上 EP8 到 EP64 的训练</td><td>ZeroEP（需扩展）</td><td>不用出 rack，传输层不需要分层；要做跨 tray 内存、rank 上限、buffer 尺寸这三件事</td></tr>
+</table></div>
+
+<h2 id="exit">什么时候可以不要 ZeroEP</h2>
+<p>如果 mori 或 rccl_ep 在 gfx1250 上提供了满足以下条件的路径，我们就应该迁移过去，不再维护两套：</p>
+<ul>
+<li>按 expert 连续的输出，加上反向 replay 和 autograd；</li>
+<li>dispatch 和 combine 都不需要 host 同步，可以和计算重叠；</li>
+<li>在同口径测试中（同 shape，计时都到 grouped GEMM 输入就绪为止，同样和 GEMM 重叠）不慢于 ZeroEP。</li>
+</ul>
+<p>从两边目前的路线看，短期内都不会出现这样的路径。mori 的 AsyncLL、LL128、跨机都围绕推理展开；rccl_ep 的下一步是跨机 GIN，既没有提到 gfx1250，也没有提到 SDMA。</p>
+
+<h2 id="faq">会上可能的问题</h2>
+<div class="qa"><p class="q">问：有没有 mori 和 ZeroEP 的同口径对比？</p>
+<p>还没有。mori 公开的数据最多到 2048 tok，不含 permute；ZeroEP 的数据是 8192 tok，已包含落成 expert 连续布局。计划在同一台 4×MI455X 上，用 DeepSeek-V3 shape 测三条路径：mori 默认路径、mori AsyncLL SDMA（加 permute）、ZeroEP，计时统一到 grouped GEMM 输入就绪为止。另外再测和 GEMM 重叠时，GEMM 被拖慢多少。</p></div>
+<div class="qa"><p class="q">问：mori 的默认路径比它的 AsyncLL 快，为什么不用默认路径做训练？</p>
+<p>默认路径靠 CU 发起 TDM 来搬数据，和 expert GEMM 重叠时会抢 CU；输出仍然是按 token 排列，需要 permute；而且 gfx1250 上同样没有 replay 和 autograd。</p></div>
+<div class="qa"><p class="q">问：ZeroEP 现在只支持单机、最多 8 rank，Helios 上要做 EP64 怎么办？</p>
+<p>Helios 的 72 张卡在同一个 scale-up 域里，任意两卡之间都是一跳 UALoE 交换机，传输层不需要分层设计。要做的是三件事：跨 OS 实例共享内存（<code>SymmetricMemory</code> 已支持 fabric 后端）、提高 <code>kMaxRanks</code>、按期望值确定 buffer 尺寸。下一步是跨 2 个 tray 跑 EP8，这一步不用改 <code>kMaxRanks</code>。另外，mori 的跨 tray SDMA 也是今天才修好的。</p></div>
+<div class="qa"><p class="q">问：两套 SDMA 方案放在同一个进程里会冲突吗？</p>
+<p>会争用同一批 SDMA 引擎（ROCr 自己的拷贝也在用这些引擎）。训练进程里只用 ZeroEP，并设置 <code>HSA_ENABLE_SDMA=0</code>，让 ROCr 改用 kernel 做拷贝。</p></div>
+<div class="qa"><p class="q">问：rccl_ep 是 RCCL 里的，长期会不会取代 ZeroEP？</p>
+<p>要看它会不会支持 gfx1250，以及会不会改用 SDMA。目前的代码明确只支持 wave64，跨卡全靠 CU load/store，下一步计划是跨机 GIN。即使它支持了 gfx1250，只要还是 CU 搬法，就和 Turbo DeepEP V2 同类，ZeroEP 相对这一类的优势仍然成立。我们可以先把 ZeroEP 的 SDMA 做法和数据同步给 RCCL 团队。</p></div>
+<div class="qa"><p class="q">问：rccl_ep 的 combine 是 bit-exact 的，ZeroEP 呢？</p>
+<p>不是同一个约定。rccl_ep 在源 rank 按 top-k 顺序做 fp32 累加，只舍入一次；ZeroEP 先在专家所在 rank 把本 rank 的几个 expert 加成一行 bf16，再在源 rank 相加，所以和严格顺序求和不会逐位一致。Primus 端到端 loss 一致说明精度够用；跑多次是否逐位一致还没测，会补一个测试。</p></div>
+<div class="qa"><p class="q">问：Megatron 默认的 alltoall dispatcher（RCCL all-to-all）呢？</p>
+<p>那是另一条基线，不是 rccl_ep。它每个 expert 发一份 token，host 还要先拿到 split sizes。Turbo 在 MI455X 上测过（EP2，DeepSeek-V3 shape，128 CU）：notify + dispatch / combine 默认是 652 / 603 µs，调优后 544 / 491 µs，DeepEP V2 是 183 / 150 µs（见 <code>docs/design/deep_ep_v2_mi455.md</code>）。ZeroEP 的 benchmark 里也带了这条基线。</p></div>
+<div class="qa"><p class="q">问：这算不算重复造轮子？</p>
+<p>底层可以共享：SDMA 用户态队列、fabric 内存、跨 tray 的处理方式。上层协议不同：mori 面向推理 overlap 加跨机 RDMA；rccl_ep 面向 gfx9 上的训练，用 CU 搬；ZeroEP 面向 MI455X 训练，用 SDMA 搬。三者目前在硬件或场景上没有重叠。退出条件已在上一节写明。</p></div>
+</main>
+</body>
+</html>
