@@ -592,9 +592,10 @@ def test_gemm_fp4_mx_compile(m, n, k, dtype, backend, preshuffle, scale_rounding
         GlobalBackendManager.reset()
 
 
-# M values for the dynamic-M tests: never equal to N or K (so duck sizing adds no M == K guard); 200 and 1000 are not
-# multiples of the MXFP4 shuffle and dual-quantize alignments, so they exercise the guards on M's alignment.
-DYNAMIC_MS = (384, 640, 1152, 200, 1000)
+# M values for the dynamic-M tests: never equal to N or K (so duck sizing adds no M == K guard). gemm_fp4 takes M in
+# multiples of 16 (eager or compiled); 272 and 1040 are not multiples of the FlyDSL dual quantize's row alignment, so
+# they take the HIP dual and exercise the guards on M's alignment.
+DYNAMIC_MS = (384, 640, 1152, 272, 1040)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
