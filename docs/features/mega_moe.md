@@ -108,8 +108,9 @@ the option is accepted and has no effect.
 
 The symmetric buffer is sized from the shape of the call: EP size, number of experts, tokens per
 rank, top-k, hidden and intermediate. One buffer is kept per process. A call with another shape
-frees it and allocates a new one; BF16 reallocates on any change, MXFP8 only when it needs a larger
-one. The allocation is collective over the EP group.
+re-lays the buffer over the same allocation when it is large enough (MI455X BF16, and MXFP8) and
+otherwise frees it and allocates a larger one; BF16 on MI355X reallocates on any change. The
+allocation, and the re-layout, is collective over the EP group.
 
 The per-layer tensors are allocated at the rows each rank actually receives: each layer's forward
 reads that count back to the host once.
