@@ -2535,6 +2535,36 @@ def test_sparse_mla_op(variant, cr, seqlen, backend, auto_tune):
         GlobalBackendManager.reset()
 
 
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
+    reason="the 64-head forward under test belongs to the gfx950 flydsl kernels",
+)
+@pytest.mark.parametrize("seqlen", [2048, 8192])
+def test_sparse_mla_op_packed_sequences(seqlen):
+    """Two packed sequences on a window-only layer with 64 heads: a window slot that falls before
+    the start of its sequence is -1, so the first tokens of the second sequence must not attend
+    to the first one. The shapes are those of one sequence; only topk_indices tells them apart."""
+    d = SPARSE_MLA_HEAD_DIM
+    scale = 1.0 / math.sqrt(d)
+    q, kv, topk_idx, sink, grad_out = _build_sparse_mla(0, 64, seqlen, 0, 0)
+    seq_start = (torch.arange(seqlen, device="cuda") // (seqlen // 2) * (seqlen // 2)).view(seqlen, 1)
+    topk_idx = torch.where(topk_idx >= seq_start, topk_idx, torch.full_like(topk_idx, -1))
+
+    kw = {"attn_sink": sink, "kv_lora_rank": d, "scale": scale}
+    out_ref, lse_ref = sparse_mla_fwd_triton(q, kv, topk_idx, **kw)
+    refs = (out_ref,) + sparse_mla_bwd_triton(q, kv, out_ref, grad_out, topk_idx, lse_ref, **kw)
+
+    GlobalBackendManager.set_sparse_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
+    try:
+        qg, kvg, sg = (t.clone().requires_grad_(True) for t in (q, kv, sink))
+        out = sparse_mla_func(qg, kvg, topk_idx, attn_sink=sg, kv_lora_rank=d, scale=scale)
+        outs = (out,) + torch.autograd.grad(out, (qg, kvg, sg), grad_out)
+        for name, ref, got in zip(("fwd", "dq", "dkv", "dsink"), refs, outs):
+            assert compute_snr(ref, got) > 40.0, f"op {name} SNR <= 40 for packed sequences"
+    finally:
+        GlobalBackendManager.reset()
+
+
 def _sparse_mla_snr_blocked(ref, out, block_elems=1 << 26):
     """``compute_snr`` over blocks of rows: a 4 GiB operand is compared without a full-size copy."""
     ref, out = ref.reshape(ref.shape[0], -1), out.reshape(out.shape[0], -1)
