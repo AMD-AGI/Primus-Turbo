@@ -220,7 +220,12 @@ class GEMMFP4AITERBackend(KernelBackend):
         trans_c: bool,
         granularity: ScalingGranularity,
         preshuffled: bool = False,
+        **kwargs,
     ):
+        # gemm_fp4_impl builds the dispatcher kwargs (bias=None always; packed scales only when both are
+        # present) and passes all of them to every backend; this backend uses neither, as the stock one.
+        # can_handle rejects a non-None bias, so dropping it here is safe.
+        assert kwargs.get("bias") is None
         if preshuffled:
             # Fast path: caller guarantees a_scale_inv, b_scale_inv, and b
             # were already produced in the AITER 16x16-tile layout (e.g. via
