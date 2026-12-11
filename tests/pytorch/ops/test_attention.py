@@ -2535,6 +2535,54 @@ def test_sparse_mla_op(variant, cr, seqlen, backend, auto_tune):
         GlobalBackendManager.reset()
 
 
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
+    reason="the closed-form gathers under test belong to the gfx950 flydsl kernels",
+)
+@pytest.mark.parametrize("variant", ["flash", "pro"])
+@pytest.mark.parametrize(
+    "cr, seqlen, order",
+    [
+        (0, 1024, "valid_first"),
+        (0, 8192, "valid_first"),
+        (0, 8192, "shuffled"),
+        (0, 8192, "other_tokens"),
+        (128, 8192, "shuffled"),
+        (128, 8192, "pool_swapped"),
+    ],
+)
+def test_sparse_mla_bwd_window_slot_order(variant, cr, seqlen, order):
+    """A row of ``topk_indices`` is a set: the order of its slots has no meaning. The gfx950 closed-form
+    gathers take the window and the cr=128 pool from the tensor shapes, so the backward first puts the
+    window slots in the order they expect, and uses the index-driven gather for rows that are not such a
+    window. ``valid_first`` is the order of the DeepSeek-V4.1 reference for the first 127 tokens."""
+    from primus_turbo.flydsl.attention.sparse_mla_bwd import sparse_mla_bwd_flydsl
+
+    d, w = SPARSE_MLA_HEAD_DIM, SPARSE_MLA_SWA_WINDOW
+    num_heads = SPARSE_MLA_VARIANTS[variant][0]
+    pool, topk_pool, _ = _sparse_mla_topk(variant, cr, seqlen)
+    q, kv, topk_idx, sink, grad_out = _build_sparse_mla(cr, num_heads, seqlen, pool, topk_pool)
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    win = topk_idx[:, :w]
+    if order == "valid_first":
+        win = torch.gather(win, 1, torch.argsort((win < 0).to(torch.int8), dim=1, stable=True))
+    elif order == "shuffled":
+        win = torch.gather(win, 1, torch.argsort(torch.rand(win.shape, generator=gen, device="cuda"), dim=1))
+    elif order == "other_tokens":
+        tok = torch.arange(seqlen, device="cuda").view(seqlen, 1)
+        win = (torch.rand(win.shape, generator=gen, device="cuda") * (tok + 1)).to(torch.int32)
+    topk_idx = torch.cat([win, topk_idx[:, w:]], 1).contiguous()
+    if order == "pool_swapped":
+        topk_idx[:, [w, w + 1]] = topk_idx[:, [w + 1, w]]
+
+    kw = {"attn_sink": sink, "kv_lora_rank": d, "scale": 1.0 / math.sqrt(d)}
+    out_ref, lse_ref = sparse_mla_fwd_triton(q, kv, topk_idx, **kw)
+    refs = sparse_mla_bwd_triton(q, kv, out_ref, grad_out, topk_idx, lse_ref, **kw)
+    outs = sparse_mla_bwd_flydsl(q, kv, out_ref, grad_out, topk_idx, lse_ref, **kw)
+    for name, ref, got in zip(("dq", "dkv", "dsink"), refs, outs):
+        assert compute_snr(ref, got) > 40.0, f"{name} SNR <= 40 with the {order} slot order"
+
+
 def _sparse_mla_snr_blocked(ref, out, block_elems=1 << 26):
     """``compute_snr`` over blocks of rows: a 4 GiB operand is compared without a full-size copy."""
     ref, out = ref.reshape(ref.shape[0], -1), out.reshape(out.shape[0], -1)
