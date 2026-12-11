@@ -30,7 +30,8 @@ per lane, D = 128); block ``bx`` walks tokens ``bx, bx + 256, ...`` of each segm
 
 With ``add_bias`` (the op adds the QKV bias in its forward) each lane loads its q and k bias columns once per
 segment, before the token loop, and adds them to x where rstd is recomputed, rounded as the forward rounds.
-The bias and w then stay bf16 across the loop and are widened to fp32 where used, to fit the 128-VGPR cap.
+The bias and w (bf16) then wait in the lane's own LDS slot and are read back where used, widened to fp32: kept
+in registers across the loop, they take 16 VGPRs, which spills under the 128-VGPR cap.
 
 At the end of a segment a block sums its heads' dw in LDS, in head order, and writes one fp32 row
 ``[2 * D]``; with ``bias_grad`` it also writes its fp32 column sums of d(qkv) ``[3 * H * D]``. The block rows of
@@ -106,7 +107,7 @@ def _build():
                 )
                 _scf.YieldOp(list(nxt) if carried else [])
 
-        def emit(SRC0, SRC1, DSRC0, DSRC1, DQ, DK, DV, WQ0, WK0, WQ1, WK1, COS, SIN, B0, B1, PART, red):
+        def emit(SRC0, SRC1, DSRC0, DSRC1, DQ, DK, DV, WQ0, WK0, WQ1, WK1, COS, SIN, B0, B1, PART, red, wb):
             f32v = ir.VectorType.get([VEC], ir.F32Type.get())
             f32v4 = ir.VectorType.get([4], ir.F32Type.get())
             bf16v = ir.VectorType.get([VEC], ir.BF16Type.get())
@@ -129,9 +130,21 @@ def _build():
 
             i32v4 = ir.VectorType.get([4], ir.IntegerType.get_signless(32))
 
-            def opaque(v):
-                """v, which the compiler can no longer prove loop-invariant (an empty volatile asm)."""
-                return _llvm.inline_asm(i32v4, [v], "", "=v,0", has_side_effects=True)
+            if add_bias:  # the lane's slot of [wq | wk | bq | bk] (16 B each)
+                wb_lane = fx.Int32(fx.ptrtoint(wb.ptr)) + t * fx.Int32(64)
+
+            def wb_read(k):
+                """Slot k of the lane's [wq | wk | bq | bk], as i32x4. A volatile ds_read with its own wait: the
+                compiler can neither forward the stored value (back into a register held across the loop) nor
+                hoist the read."""
+                addr = wb_lane + fx.Int32(16 * k)
+                return _llvm.inline_asm(
+                    i32v4,
+                    [addr.ir_value()],
+                    "ds_read_b128 $0, $1\ns_waitcnt lgkmcnt(0)",
+                    "=v,v",
+                    has_side_effects=True,
+                )
 
             def widen(p):
                 return fx.arith.extf(f32v, _vector.bitcast(bf16v, p))
@@ -176,17 +189,16 @@ def _build():
                     buffer_load(create_buffer_resource(w, max_size=True), lane8, vec_width=VEC, dtype=bf16)
                     for w in (WQ, WK)
                 )
-                carried = ()
                 if not add_bias:
                     wq, wk = fx.arith.extf(f32v, wq), fx.arith.extf(f32v, wk)
                 else:
-                    # w and the bias stay bf16 (4 VGPRs per vector), carried through the loop as opaque values
-                    # and widened where used: hoisted out of the loop, their fp32 copies (16 VGPRs more) spill
-                    # under the 128-VGPR cap next to the bias gradient's accumulators.
                     bias_r = create_buffer_resource(BIAS, max_size=True)
                     bq = buffer_load(bias_r, scol, vec_width=VEC, dtype=bf16)
                     bk = buffer_load(bias_r, scol + fx.Int32(KO - QO), vec_width=VEC, dtype=bf16)
-                    carried = [_vector.bitcast(i32v4, v) for v in (wq, wk, bq, bk)]
+                    # (the previous segment's reads of the slot are this lane's own, in order before this store)
+                    for k_, v in enumerate((wq, wk, bq, bk)):
+                        p = fx.add_offset(wb.ptr, fx.make_int_tuple(t * fx.Int32(16) + fx.Int32(4 * k_)))
+                        fx.make_view(p, fx.make_layout(4, 1)).store(Vec(_vector.bitcast(i32v4, v)))
                 for a in accs:
                     fx.memref_store_vec(zero, a)
 
@@ -202,7 +214,7 @@ def _build():
                         cs_row * fx.Int32(CSS) + lane8,
                     )
 
-                def trip(it, *carried, src_r=src_r, dsrc_r=dsrc_r, wq=wq, wk=wk, offs=offs):
+                def trip(it, src_r=src_r, dsrc_r=dsrc_r, wq=wq, wk=wk, offs=offs):
                     go_off, src_off, cs_off = offs(it)
 
                     def ld(r, off):
@@ -215,15 +227,15 @@ def _build():
                     dv = ld(dv_r, go_off)
                     _xrocdl.sched_barrier(0)  # keep the seven loads together, ahead of the math
                     _, src_off, _ = offs(it)
-                    bq = bk = None
-                    if add_bias:
-                        carried = [opaque(v) for v in carried]
-                        wq, wk, bq, bk = carried
                     c = fx.arith.extf(f32v, cb)
                     s_e, s_o = _vector.deinterleave(fx.arith.extf(f32v, sb))
                     s_signed = _vector.interleave(s_e, fx.arith.mulf(s_o, neg1))
-                    dxq, dwq = norm_rope_bwd(xq, gq, wq, c, s_signed, bq)
-                    dxk, dwk = norm_rope_bwd(xk, gk, wk, c, s_signed, bk)
+                    if add_bias:
+                        dxq, dwq = norm_rope_bwd(xq, gq, wb_read(0), c, s_signed, wb_read(2))
+                        dxk, dwk = norm_rope_bwd(xk, gk, wb_read(1), c, s_signed, wb_read(3))
+                    else:
+                        dxq, dwq = norm_rope_bwd(xq, gq, wq, c, s_signed, None)
+                        dxk, dwk = norm_rope_bwd(xk, gk, wk, c, s_signed, None)
                     buffer_store(dxq, dsrc_r, src_off, cache_modifier=_NT)
                     buffer_store(dxk, dsrc_r, src_off + fx.Int32(KO - QO), cache_modifier=_NT)
                     buffer_store(dv, dsrc_r, src_off + fx.Int32(VO - QO), cache_modifier=_NT)
@@ -233,9 +245,8 @@ def _build():
                         accumulate(accs[2], fx.arith.extf(f32v, dxq))
                         accumulate(accs[3], fx.arith.extf(f32v, dxk))
                         accumulate(accs[4], fx.arith.extf(f32v, dv))
-                    return carried
 
-                sfor(n_tok // GRID_X, trip, carried)
+                sfor(n_tok // GRID_X, trip)
 
                 if bias_grad:
                     bbase = bx * fx.Int32(ROWP) + fx.Int32(si * SEGW + 2 * D) + scol
@@ -284,9 +295,12 @@ def _build():
             @fx.struct
             class Smem:
                 red: fx.Array[fx.Float32, 2 * H * D, 16]
+                wb: fx.Array[fx.Int32, threads * 16 if add_bias else 4, 16]
 
-            red = fx.SharedAllocator().allocate(Smem).peek().red
-            emit(SRC0, SRC1, DSRC0, DSRC1, DQ, DK, DV, WQ0, WK0, WQ1, WK1, COS, SIN, B0, B1, PART, red)
+            s = fx.SharedAllocator().allocate(Smem).peek()
+            emit(
+                SRC0, SRC1, DSRC0, DSRC1, DQ, DK, DV, WQ0, WK0, WQ1, WK1, COS, SIN, B0, B1, PART, s.red, s.wb
+            )
 
         return dit_qk_norm_rope_bwd
 
