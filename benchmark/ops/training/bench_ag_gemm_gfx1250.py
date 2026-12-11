@@ -16,8 +16,9 @@ median of iterations, max over ranks):
     sum       gemm + ag
     serial    RCCL all-gather, then the GEMM
     fused     ``ag_gemm_sdma`` (the all-gather on the copy engines, issued by the host), with
-              ``--op zero`` ``zero_ag_gemm`` (issued by the GPU) or, with ``--op cu``, ``ag_gemm_cu``
-              (on compute units of the GEMM's launch)
+              ``--op zero`` ``zero_ag_gemm`` (issued by the GPU; FlyDSL GEMM), ``--op zero_hip`` the
+              same with the HIP GEMM (``primus_turbo.zero.collective_gemm``) or, with
+              ``--op cu``, ``ag_gemm_cu`` (on compute units of the GEMM's launch)
     speedup   serial / fused
 
 With ``--breakdown`` also ``fgemm``, the fused launch with no tile waiting and no pushes, and ``fcomm``,
@@ -35,11 +36,23 @@ import sys
 import torch
 import torch.distributed as dist
 
-from primus_turbo.flydsl.fused_collective_gemm.gfx1250.ag_gemm_kernel import (
-    ag_gemm_cu,
-    ag_gemm_sdma,
-)
-from primus_turbo.flydsl.fused_collective_gemm.gfx1250.zero_collective_gemm import zero_ag_gemm
+
+def _fused_op(name):
+    """The fused op of ``--op``; only ``zero_hip`` runs without FlyDSL."""
+    if name == "zero_hip":
+        from primus_turbo.zero.collective_gemm import zero_ag_gemm
+
+        return zero_ag_gemm
+    if name == "zero":
+        from primus_turbo.flydsl.fused_collective_gemm.gfx1250.zero_collective_gemm import (
+            zero_ag_gemm,
+        )
+
+        return zero_ag_gemm
+    from primus_turbo.flydsl.fused_collective_gemm.gfx1250 import ag_gemm_kernel
+
+    return getattr(ag_gemm_kernel, f"ag_gemm_{name}")
+
 
 # (name, hidden, column-parallel output features before the TP split)
 LAYERS = {
@@ -108,12 +121,20 @@ def main():
     parser.add_argument(
         "--seq", nargs="+", type=int, default=[16384, 32768], help="tokens of the whole sequence"
     )
-    parser.add_argument("--op", choices=("sdma", "zero", "cu"), default="sdma", help="the fused op")
     parser.add_argument(
-        "--chunks", type=int, default=None, help="sdma, zero: pieces per peer push (default: the op's)"
+        "--op", choices=("sdma", "zero", "zero_hip", "cu"), default="sdma", help="the fused op"
     )
     parser.add_argument(
-        "--num-queues", type=int, default=None, help="zero: SDMA queues per rank (default: the op's)"
+        "--chunks",
+        type=int,
+        default=None,
+        help="sdma, zero, zero_hip: pieces per peer push (default: the op's)",
+    )
+    parser.add_argument(
+        "--num-queues",
+        type=int,
+        default=None,
+        help="zero, zero_hip: SDMA queues per rank (default: the op's)",
     )
     parser.add_argument("--num-push", type=int, default=None, help="pushing workgroups (default: the op's)")
     parser.add_argument(
@@ -125,12 +146,14 @@ def main():
     parser.add_argument("--json", action="store_true", help="also print one JSON line per shape (rank 0)")
     parser.add_argument("--breakdown", action="store_true", help="also time the fused GEMM and pushes alone")
     args = parser.parse_args()
-    op, kwargs = {
-        "sdma": (ag_gemm_sdma, dict(chunks=args.chunks, head=args.head, num_push=args.num_push)),
-        "zero": (zero_ag_gemm, dict(chunks=args.chunks, num_queues=args.num_queues)),
-        "cu": (ag_gemm_cu, dict(num_push=args.num_push)),
+    kwargs = {
+        "sdma": dict(chunks=args.chunks, head=args.head, num_push=args.num_push),
+        "zero": dict(chunks=args.chunks, num_queues=args.num_queues),
+        "zero_hip": dict(chunks=args.chunks, num_queues=args.num_queues),
+        "cu": dict(num_push=args.num_push),
     }[args.op]
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
+    op = _fused_op(args.op)
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
     dist.init_process_group("nccl")
     group = dist.group.WORLD

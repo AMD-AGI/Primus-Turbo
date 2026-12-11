@@ -65,6 +65,13 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   `recv_rows` on `ZeroEPTokenDispatcher`). A dispatch over the capacity of any rank is dropped on
   every rank alike, with zero outputs and gradients; `zero_ep_overflow_check()` before the optimizer
   step finds it with one all-reduce, and `zero_ep_grow_capacity()` grows the pools.
+- Zero* collective GEMMs on MI455X in HIP (`primus_turbo.zero.collective_gemm`):
+  `zero_ag_gemm` and `zero_gemm_rs` run the all-gather or reduce-scatter on the SDMA copy engines,
+  posted by the GPU, and the GEMM on a layered tile ported from the HipKittens gfx1250 GEMM
+  (`zero/csrc/gemm`: TileConfig, Mainloop, Schedule and Epilogue). N need not be a
+  multiple of the tile. The FlyDSL versions share their workspace and call epochs, so the two may be
+  mixed on one group, and the copies of a reduce-scatter no longer wait forever when calls on one
+  group change `chunks`.
 
 ### Performance
 
@@ -120,6 +127,14 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   without waiting for the rows of source ranks 4 to 7.
 - ZeroEP keeps the token rows of a dispatch or replay allocated until its wait; a temporary (the
   replayed output gradient) could be reused while the copy engines still read it.
+
+### Behavior changes
+
+- The Zero* ops of MI455X (ZeroEP and the Zero* collective GEMMs) live in `zero/` and import from
+  `primus_turbo.zero` (`ep`, `collective_gemm`, `ZeroEPTokenDispatcher`);
+  `primus_turbo.pytorch.ops.moe.zero_ep_dispatch` and `primus_turbo.pytorch.modules.ZeroEPTokenDispatcher`
+  are gone. Their kernels build into an extension of their own, `primus_turbo.zero._C`, which
+  `zero/build.sh` rebuilds without the rest of Primus-Turbo.
 
 ## v0.7.0 — 2026/11/18
 

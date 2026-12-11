@@ -66,6 +66,13 @@ BUILD_VARIABLES = (
         "or empty skip them, and the MLA backward stays on FlyDSL.",
     ),
     (
+        "PRIMUS_TURBO_ZERO_ONLY",
+        "off",
+        "`1`, `true` or `on`: build only `primus_turbo.zero._C`, the Zero* kernels of `zero/csrc` "
+        "(gfx1250), and nothing else; `zero/build.sh` sets it. A gfx1250 build without it builds "
+        "that extension too.",
+    ),
+    (
         "PRIMUS_TURBO_HK_CXX",
         "`amdclang++` from `PATH`, `ROCM_PATH`, `ROCM_HOME` or `/opt/rocm`",
         "Compiler for the HipKittens gfx1250 MLA code objects.",

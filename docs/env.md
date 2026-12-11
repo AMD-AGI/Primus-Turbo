@@ -144,6 +144,7 @@ Read by `setup.py` and `tools/` when the extension is built, not at run time.
 | `GPU_ARCHS` | the GPU of the build machine | Target architectures, `;`-separated, e.g. `gfx942;gfx950`. `native` means the build machine's GPU. Supported: `gfx942`, `gfx950`, `gfx1250`. |
 | `PRIMUS_TURBO_BUILD_CK` | on | Build the CK (ck_tile) GEMM backend. `0`, `false`, `off` or empty disable it. Always off on gfx1250. |
 | `PRIMUS_TURBO_BUILD_HK_MLA` | on | On a gfx1250 build, build the HipKittens MLA backward code objects. `0`, `false`, `off` or empty skip them, and the MLA backward stays on FlyDSL. |
+| `PRIMUS_TURBO_ZERO_ONLY` | off | `1`, `true` or `on`: build only `primus_turbo.zero._C`, the Zero* kernels of `zero/csrc` (gfx1250), and nothing else; `zero/build.sh` sets it. A gfx1250 build without it builds that extension too. |
 | `PRIMUS_TURBO_HK_CXX` | `amdclang++` from `PATH`, `ROCM_PATH`, `ROCM_HOME` or `/opt/rocm` | Compiler for the HipKittens gfx1250 MLA code objects. |
 | `MAX_JOBS` | ninja's worker count; 64 jobs per HIP compile | Number of ninja workers, and of parallel jobs within each HIP compile (`-parallel-jobs`). |
 | `CXX` | `hipcc` under the ROCm home | Compiler for the extension; also the default for `CMAKE_CXX_COMPILER` and `CMAKE_HIP_COMPILER`. |

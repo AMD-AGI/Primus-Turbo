@@ -7,8 +7,6 @@
 #include <torch/extension.h>
 
 #include "extensions.h"
-#include "zero_collective/zero_collective.hpp"
-#include "zero_ep/zero_ep.hpp"
 
 namespace primus_turbo::pytorch {
 
@@ -364,43 +362,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("low_latency_combine", &deep_ep::Buffer::low_latency_combine)
         .def("get_next_low_latency_combine_buffer",
              &deep_ep::Buffer::get_next_low_latency_combine_buffer);
-
-#ifdef PRIMUS_TURBO_GFX1250
-    // ********* ZeroEP (SDMA expert-parallel dispatch) *********
-    auto zero_ep_module =
-        m.def_submodule("zero_ep", "ZeroEP: MoE dispatch over user-mode SDMA queues");
-    pybind11::class_<zero_ep::Engine>(zero_ep_module, "Engine")
-        .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                            const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t>())
-        .def("add_routing_slots", &zero_ep::Engine::add_routing_slots)
-        .def("add_payload_slots", &zero_ep::Engine::add_payload_slots)
-        .def("reset_payload_slots", &zero_ep::Engine::reset_payload_slots)
-        .def("num_routing_slots", &zero_ep::Engine::num_routing_slots)
-        .def("num_payload_slots", &zero_ep::Engine::num_payload_slots)
-        .def("dispatch", &zero_ep::Engine::dispatch)
-        .def("replay", &zero_ep::Engine::replay)
-        .def("wait", &zero_ep::Engine::wait)
-        .def("permuted_probs", &zero_ep::Engine::permuted_probs)
-        .def("combine_post", &zero_ep::Engine::combine_post)
-        .def("combine_final", &zero_ep::Engine::combine_final)
-        .def("release", &zero_ep::Engine::release)
-        .def("overflow_flag", &zero_ep::Engine::overflow_flag)
-        .def("destroy", &zero_ep::Engine::destroy)
-        .def_static("routing_slot_bytes", &zero_ep::Engine::routing_slot_bytes)
-        .def_static("payload_signal_bytes", &zero_ep::Engine::payload_signal_bytes)
-        .def_static("combine_ctrl_bytes", &zero_ep::Engine::combine_ctrl_bytes);
-
-    // ********* Zero* collective GEMMs (device-issued SDMA pushes) *********
-    auto zero_collective_module =
-        m.def_submodule("zero_collective", "Zero* collective GEMMs: SDMA pushes posted by the GPU");
-    pybind11::class_<zero_collective::Poster>(zero_collective_module, "Poster")
-        .def(pybind11::init<const std::string &, int64_t>())
-        .def("post", &zero_collective::Poster::post)
-        .def("join", &zero_collective::Poster::join)
-        .def("queue_state", &zero_collective::Poster::queue_state)
-        .def("num_queues", &zero_collective::Poster::num_queues)
-        .def("destroy", &zero_collective::Poster::destroy);
-#endif
 
     // ********* Runtime *********
     auto runtime_module = m.def_submodule("runtime", "Runtime utilities");

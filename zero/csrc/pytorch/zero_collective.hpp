@@ -1,0 +1,68 @@
+/***************************************************************************************************
+ * Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+ *
+ * See LICENSE for license information.
+ **************************************************************************************************/
+
+#pragma once
+
+#ifdef PRIMUS_TURBO_GFX1250
+
+#include <ATen/ATen.h>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "collective/zero_collective.h"
+
+namespace primus_turbo::pytorch::zero_collective {
+
+// Posts the SDMA pushes of the Zero* collective GEMMs on the current stream; the buffers and flags
+// it copies between are allocated and mapped by the caller
+// (primus_turbo.zero.collective_gemm).
+class Poster {
+public:
+    Poster(const std::string &owner, int64_t num_queues);
+    ~Poster();
+
+    void post(int64_t chunks, int64_t src, int64_t src_peer_stride, int64_t chunk_bytes,
+              const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags, int64_t counters,
+              int64_t counter_target, int64_t flag_value);
+    void join();
+    // (engine read pointer, published write pointer, completed post) per queue; waits on nothing.
+    std::vector<std::vector<int64_t>> queue_state() const;
+    int64_t                           num_queues() const;
+    void                              destroy();
+
+private:
+    primus_turbo::zero_collective::Poster *poster_ = nullptr;
+};
+
+// The Zero* GEMMs on the current stream, bf16 in and out, b [N, K]. `tile` is
+// [tile_m, tile_n, tile_k, warps_m, warps_n, group_m]; the first four or five must be one of
+// gemm_tiles(). bank, flags and counters are device addresses in the caller's symmetric heap
+// (0: none); see collective/zero_collective.h for what each op reads and writes.
+
+// [tile_m, tile_n, tile_k, warps_m, warps_n] of each compiled tile, the default first.
+std::vector<std::vector<int64_t>> gemm_tiles();
+
+// c [M, N] = a [M, K] @ b^T.
+void gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &c,
+          const std::vector<int64_t> &tile);
+
+// out [R * M, N] = all_gather(a [M, K]) @ b^T, the peers' rows from `bank`.
+void ag_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,
+             int64_t flags, int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
+             bool seg_swizzle, const std::vector<int64_t> &tile);
+
+// out [M, N] = this rank's rows of reduce_scatter(a [R * M, K] @ b^T); the peers' rows go to
+// `stage` [(R - 1) * M, N] (unused when R == 1), their partials of these rows come from `bank`.
+void gemm_rs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
+             const std::optional<at::Tensor> &stage, int64_t bank, int64_t flags, int64_t counters,
+             int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
+             const std::vector<int64_t> &tile);
+
+} // namespace primus_turbo::pytorch::zero_collective
+
+#endif // PRIMUS_TURBO_GFX1250

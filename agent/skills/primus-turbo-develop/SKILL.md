@@ -52,6 +52,7 @@ Arch-specialized sources are filtered by filename suffix: `*_gfx942.{cu,hip}` an
 | `libprimus_turbo_kernels.so` | `csrc/kernels/` | All HIP/CK/hipBLASLt/turbo kernels, frontend-agnostic |
 | `primus_turbo.pytorch._C` | `csrc/pytorch/` | PyTorch bindings, links the `.so` above |
 | `primus_turbo.jax._C` | `csrc/jax/` | JAX bindings (`PRIMUS_TURBO_FRAMEWORK=JAX`) |
+| `primus_turbo.zero._C` | `zero/csrc/` | Zero* (ZeroEP, Zero* collective GEMMs; gfx1250): kernels and bindings in one extension, linked to neither of the above; `zero/build.sh` rebuilds it alone. Its tests, benches and docs are under `zero/` too |
 
 ### Key environment variables
 

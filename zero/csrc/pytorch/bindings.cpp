@@ -1,0 +1,65 @@
+/***************************************************************************************************
+ * Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+ *
+ * See LICENSE for license information.
+ **************************************************************************************************/
+
+// primus_turbo.zero._C: ZeroEP and the Zero* collective GEMMs. An extension of its own, built for
+// gfx1250 alone, so zero/build.sh rebuilds it without the rest of Primus-Turbo.
+
+#include <torch/extension.h>
+
+#include "zero_collective.hpp"
+#include "zero_ep.hpp"
+
+namespace zero_ep         = primus_turbo::pytorch::zero_ep;
+namespace zero_collective = primus_turbo::pytorch::zero_collective;
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    // ********* ZeroEP (SDMA expert-parallel dispatch) *********
+    auto ep_module = m.def_submodule("ep", "ZeroEP: MoE dispatch over user-mode SDMA queues");
+    pybind11::class_<zero_ep::Engine>(ep_module, "Engine")
+        .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                            const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t>())
+        .def("add_routing_slots", &zero_ep::Engine::add_routing_slots)
+        .def("add_payload_slots", &zero_ep::Engine::add_payload_slots)
+        .def("reset_payload_slots", &zero_ep::Engine::reset_payload_slots)
+        .def("num_routing_slots", &zero_ep::Engine::num_routing_slots)
+        .def("num_payload_slots", &zero_ep::Engine::num_payload_slots)
+        .def("dispatch", &zero_ep::Engine::dispatch)
+        .def("replay", &zero_ep::Engine::replay)
+        .def("wait", &zero_ep::Engine::wait)
+        .def("permuted_probs", &zero_ep::Engine::permuted_probs)
+        .def("combine_post", &zero_ep::Engine::combine_post)
+        .def("combine_final", &zero_ep::Engine::combine_final)
+        .def("release", &zero_ep::Engine::release)
+        .def("overflow_flag", &zero_ep::Engine::overflow_flag)
+        .def("destroy", &zero_ep::Engine::destroy)
+        .def_static("routing_slot_bytes", &zero_ep::Engine::routing_slot_bytes)
+        .def_static("payload_signal_bytes", &zero_ep::Engine::payload_signal_bytes)
+        .def_static("combine_ctrl_bytes", &zero_ep::Engine::combine_ctrl_bytes);
+
+    // ********* Zero* collective GEMMs (device-issued SDMA pushes) *********
+    auto collective_module =
+        m.def_submodule("collective", "Zero* collective GEMMs: SDMA pushes posted by the GPU");
+    pybind11::class_<zero_collective::Poster>(collective_module, "Poster")
+        .def(pybind11::init<const std::string &, int64_t>())
+        .def("post", &zero_collective::Poster::post)
+        .def("join", &zero_collective::Poster::join)
+        .def("queue_state", &zero_collective::Poster::queue_state)
+        .def("num_queues", &zero_collective::Poster::num_queues)
+        .def("destroy", &zero_collective::Poster::destroy);
+    collective_module.def("gemm_tiles", &zero_collective::gemm_tiles);
+    collective_module.def("gemm", &zero_collective::gemm, pybind11::arg("a"), pybind11::arg("b"),
+                          pybind11::arg("c"), pybind11::arg("tile"));
+    collective_module.def(
+        "ag_gemm", &zero_collective::ag_gemm, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("epoch"),
+        pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
+        pybind11::arg("seg_swizzle"), pybind11::arg("tile"));
+    collective_module.def("gemm_rs", &zero_collective::gemm_rs, pybind11::arg("a"),
+                          pybind11::arg("b"), pybind11::arg("out"), pybind11::arg("stage"),
+                          pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("counters"),
+                          pybind11::arg("epoch"), pybind11::arg("num_ranks"), pybind11::arg("rank"),
+                          pybind11::arg("chunks"), pybind11::arg("tile"));
+}
