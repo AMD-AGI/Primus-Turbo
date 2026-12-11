@@ -632,8 +632,19 @@ _MXFP4_MID_SYNC = 0
 _MXFP4_MBLK = (4, 8)
 
 # Leading share of a phase's free MFMA slots its g2s spread over: the phase barrier drains
-# every g2s, so the MFMAs after the last one hide that drain.
+# every g2s, so the MFMAs after the last one hide that drain. A body under the deferred B
+# drain (below) spreads them over every free slot: its barrier waits for the A g2s only.
 _MXFP4_G2S_SPAN = 0.7
+
+# The full-tile K-loop body's phase barrier drains only the A g2s; the B g2s (issued last, and
+# read only by the next phase's B refills, which come at its end) stay in flight past it. That
+# next phase waits for them -- vmcnt(the vmem it issued itself) + s_barrier -- right before its
+# first B refill. Both waits are exact: every vmem this K loop issues is a buffer load (MUBUF, the
+# LDS-DMA ``lds`` form included; no sampler / typed-buffer image loads), and vmcnt retires one
+# VMEM type in issue order (CDNA4 ISA 4.4), so vmcnt(N) leaves exactly the N youngest in flight.
+# Only the dense GEMM's call asks for it (``defer_b_drain``): the grouped kernels share this K
+# loop and keep the full drain.
+_MXFP4_DEFER_B_DRAIN = True
 
 # Parity-split LDS staging for a fp4 row pitch of 64 (mod 128), where every odd row starts
 # mid-line: the skewed rows get their own g2s stream and a deeper ring (see `_ROWSPLIT`).
@@ -721,6 +732,7 @@ class MfmaScaleFp4:
         kstep_val=0,  # value of ``kstep`` (compile-time), so buf1's +1 block can ride that immediate
         acc_dead=False,  # caller never reads the returned accumulators, so the fused store may recycle them
         k1_watermark=False,  # caller's watermark covers the k=1 fill; only a peeled head defers that read
+        defer_b_drain=False,  # full-tile body only: the dense GEMM's deferred B drain (_MXFP4_DEFER_B_DRAIN)
     ):
         """WHOLE-LOOP bare-asm K-loop: one inline-asm hw-loop, unroll-2 ping-pong with
         VGPR-direct or COOP scales. half_n/half_k/split/cst/half_g2s select boundary/odd-K/
@@ -1237,7 +1249,15 @@ class MfmaScaleFp4:
                 return self.emit(None, 1 << 30)
 
         def emit_inplace(
-            nxt_buf, g2sl, half=False, drop_s=False, refill=True, cstq=None, zero=False, pre_buf=None
+            nxt_buf,
+            g2sl,
+            half=False,
+            drop_s=False,
+            refill=True,
+            cstq=None,
+            zero=False,
+            pre_buf=None,
+            defer=None,
         ):
             """NEXT-K in-place refill, blocked-diagonal (see `_MXFP4_MBLK`); g2s takes the
             no-refill slots.  ``pre_buf`` folds this set's own prime reads into the same
@@ -1320,11 +1340,23 @@ class MfmaScaleFp4:
                 _g0 = _pbar + 1 if _pre else 0
                 _free = [mi for mi in range(_g0, len(mlist)) if mi not in _rfslot]
                 _n = len(g2sl)
-                _free = _free[: max(_n, int(len(_free) * _MXFP4_G2S_SPAN))]
+                if not (_DEFB and not half):
+                    _free = _free[: max(_n, int(len(_free) * _MXFP4_G2S_SPAN))]
                 _fgap = max(len(_free) // max(_n, 1), 1)
                 for _k, _fi in enumerate(_free):
                     if (_k % _fgap == 0) and len(_gset) < _n:
                         _gset[_fi] = len(_gset)
+            # Deferred B drain (_DEFB): the previous phase's barrier left its B g2s in flight;
+            # every vmem this phase issued before here is younger, so vmcnt(that count) retires
+            # them, and the barrier makes the other waves' ones visible too.
+            _bw = [defer is not None and _DEFB and refill and not half and pre_buf is None]
+
+            def _bwait(tt, ng):
+                if not _bw[0] or tt < t_bl:
+                    return []
+                _bw[0] = False
+                return [f"s_waitcnt vmcnt({min(63, defer + ng)})", "s_barrier"]
+
             out = []
             gi = 0
             refilled = set()
@@ -1349,10 +1381,14 @@ class MfmaScaleFp4:
                             if _pre and mi <= _pbar:
                                 _hold.append(ds_line(nxt_buf, rt))
                             else:
+                                out += _bwait(rt, gi)
                                 out.append(ds_line(nxt_buf, rt))
                                 _nlg += 1
                 if _pre and mi == _pbar:
-                    # Full drain: vmcnt retires out of order, so a partial wait cannot ground it.
+                    # Full drain, not a counted wait (retire order is not the issue: see the
+                    # deferred B drain above): the peeled head's staged reads need the prologue's
+                    # k=1 fill too, whose count the caller's watermark sets and this phase
+                    # cannot see, so no vmcnt(N) over its own vmem can cover it.
                     out += ["s_waitcnt vmcnt(0) lgkmcnt(0)", "s_barrier"]
                     out += _hold
                     _hold = []
@@ -1375,6 +1411,7 @@ class MfmaScaleFp4:
                     if half and t_a + nta_h * n_sub <= tt < t_bl:
                         continue  # quarter-N: A fragments of another wave's M sub-tiles
                     if tt not in refilled:
+                        out += _bwait(tt, gi)
                         out.append(ds_line(nxt_buf, tt))
             if cstq is not None:
                 out += _CST_HAZ + cstq.flush()
@@ -1390,8 +1427,18 @@ class MfmaScaleFp4:
         _WLVQ = min(_WLV, nsb) if half_g2s else 0
         _ipend_q = f"s_waitcnt vmcnt({_WLVQ}) lgkmcnt({_ELGK})\ns_barrier\ns_nop 0"
 
+        # Deferred B drain: only for the full-tile body whose g2s list is (A, BL, BR) and whose
+        # next phase defers its B refills behind its own wait (emit_inplace's ``defer``).
+        _DEFB = defer_b_drain and _MXFP4_DEFER_B_DRAIN and not _SPLIT and not _ROT and not _COOP
+        _ipend_d = f"s_waitcnt vmcnt({2 * nsb}) lgkmcnt({_ELGK})\ns_barrier\ns_nop 0"
+
         def _ip(half):
-            return _ipend_q if half else _ipend
+            if half:
+                return _ipend_q
+            return _ipend_d if _DEFB else _ipend
+
+        def _nvm(lines):
+            return sum(ln.count("buffer_load") for ln in lines)
 
         # VGPR-direct scale prefetch: emit_sc_vgpr loads scale dwords to the pinned set (no LDS/ds_read).
         _pbsc = _PINBASE  # scale VGPRs pinned first (PINSC), at PINBASE
@@ -1542,7 +1589,7 @@ class MfmaScaleFp4:
                     _gA = emit_rot() + mix_g2s(_gA, emit_bases(0))
                 return (
                     _scA
-                    + emit_inplace(1, _gA, half, zero=zero, pre_buf=pre_buf)
+                    + emit_inplace(1, _gA, half, zero=zero, pre_buf=pre_buf, defer=_nvm(_scA))
                     + _scv_adv(0 if _SCIMM else 1)
                 )
 
@@ -1605,7 +1652,7 @@ class MfmaScaleFp4:
                 _gB = emit_g2s(1, *_bs, half and half_g2s)
                 if _ROT:
                     _gB = mix_g2s(_gB, emit_bases(1))
-                B += _scB + _mid_sync(emit_inplace(0, _gB, half))
+                B += _scB + _mid_sync(emit_inplace(0, _gB, half, defer=_nvm(_scB)))
                 B += _scv_adv(2 if _SCIMM else 1)
                 B.append(_ip(half))
                 for _so in (o_sa, o_sbl, o_sbr):
@@ -1616,13 +1663,16 @@ class MfmaScaleFp4:
                         B.append(f"s_add_u32 ${_so}, ${_so}, ${i_kstep}")
                 # The counter started at (first - bound), so its own carry-out is the exit.
                 B.append(f"s_add_u32 ${o_cnt}, ${o_cnt}, 2")
+                # Loop exit (fall-through): the last phase's deferred B g2s retire here, so no
+                # tail, peel or code after the asm block ever sees one in flight.
+                _xd = ["s_waitcnt vmcnt(0)", "s_barrier"] if _DEFB and not half else []
                 if _CARRY:
                     B.append(f"s_cbranch_scc0 {lbl}b")
-                    return B
+                    return B + _xd
                 _loop_bound = o_npv if _RTPEEL else (o_sct if _RUNTIME else i_nval)
                 B.append(f"s_cmp_lt_u32 ${o_cnt}, ${_loop_bound}")
                 B.append(f"s_cbranch_scc1 {lbl}b")
-                return B
+                return B + _xd
 
             def emit_peel(half):
                 # Peeled last iteration: keeps phase A's refill + scale prefetch, drops the g2s (past K's end).
@@ -2921,6 +2971,8 @@ def _build_mxfp4_gemm_kernel(
                 acc_dead=bool(_CSTORE) and not glu,
                 # This builder's watermarks were set with the k=1 fill left in flight.
                 k1_watermark=True,
+                # The dense GEMM only: the fused GLU / dGLU builds (mlp_fp4) read another B pool and keep the full drain.
+                defer_b_drain=not (glu or dglu),
             )
 
         def _cbase(o, _split=None):
