@@ -31,8 +31,11 @@ from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_a
 
 __all__ = ["gemm_fp4", "GEMM_FP4_KEPT_OPS"]
 
-# The forward GEMM of ``gemm_fp4`` as a ``torch.ops`` path, eager and compiled. A selective activation-checkpoint policy
-# that keeps this op's output recomputes only the quantize kernels, not the GEMM.
+# Keep list for selective activation checkpointing: the forward GEMM of ``gemm_fp4`` as an op name in torch's
+# ``namespace::name`` form. A policy that keeps this op's output recomputes only the quantize kernels, not the GEMM.
+# The forward GEMM runs through the op under torch.compile, and eagerly with one exception: the packed-scale (P3)
+# implementation with host dispatch on (``FLUX_FP4_DISPATCH=host_dispatch`` or ``FLUX_FP4_HOST_DISPATCH=1``) skips the
+# dispatcher on eager calls, so an eager keep policy does not see that GEMM and recomputes it.
 GEMM_FP4_KEPT_OPS = ("primus_turbo::gemm_fp4_impl",)
 
 

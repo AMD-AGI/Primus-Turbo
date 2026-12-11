@@ -913,23 +913,26 @@ def test_gemm_fp8_mx_blockwise_compile_out_dtype():
             fn(a0, b0, False, True, torch.float32, config)
 
 
-def test_gemm_fp8_mx_blockwise_compile_dynamic_m():
-    """With M dynamic, one graph serves several token counts, each bit-identical to eager."""
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_gemm_fp8_mx_blockwise_compile_dynamic_m(dtype):
+    """With M dynamic, each token count is bit-identical to eager, including M not a multiple of the MX alignments;
+    at most one graph per M-alignment branch."""
     from torch._dynamo.utils import counters
 
     _skip_unless_traced_mx()
     torch._dynamo.reset()
     counters.clear()
-    n, k, dtype = 512, 256, torch.bfloat16
+    n, k = 512, 256
     config = _mx_config()
     b0 = torch.randn(n, k, dtype=dtype, device="cuda")
     compiled = torch.compile(gemm_fp8, fullgraph=True, dynamic=True)
-    for m in (384, 640, 1152):  # never equal to N or K, so duck sizing adds no M == K guard
+    # never equal to N or K (so duck sizing adds no M == K guard); 200 and 1000 are not multiples of the alignments
+    for m in (384, 640, 1152, 200, 1000):
         a0 = torch.randn(m, k, dtype=dtype, device="cuda")
         grad_c = torch.randn(m, n, dtype=dtype, device="cuda")
-        eager = _gemm_fp8_fwd_bwd(gemm_fp8, a0, b0, grad_c, False, True, config)
-        _assert_bitwise_equal(_gemm_fp8_fwd_bwd(compiled, a0, b0, grad_c, False, True, config), eager)
-    assert counters["stats"]["unique_graphs"] == 1
+        eager = _gemm_fp8_fwd_bwd(gemm_fp8, a0, b0, grad_c, False, True, config, dtype)
+        _assert_bitwise_equal(_gemm_fp8_fwd_bwd(compiled, a0, b0, grad_c, False, True, config, dtype), eager)
+    assert counters["stats"]["unique_graphs"] <= 2, counters["stats"]["unique_graphs"]
 
 
 def _gemm_calls_under_selective_checkpointing(fn, a0, b0, grad_c, op_names, keep):

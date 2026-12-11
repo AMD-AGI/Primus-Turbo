@@ -592,27 +592,37 @@ def test_gemm_fp4_mx_compile(m, n, k, dtype, backend, preshuffle, scale_rounding
         GlobalBackendManager.reset()
 
 
-def test_gemm_fp4_mx_compile_dynamic_m():
-    """With M dynamic, one graph serves several token counts, each bit-identical to eager."""
+# M values for the dynamic-M tests: never equal to N or K (so duck sizing adds no M == K guard); 200 and 1000 are not
+# multiples of the MXFP4 shuffle and dual-quantize alignments, so they exercise the guards on M's alignment.
+DYNAMIC_MS = (384, 640, 1152, 200, 1000)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("preshuffle", [False, True])
+def test_gemm_fp4_mx_compile_dynamic_m(dtype, preshuffle):
+    """With M dynamic, each token count is bit-identical to eager. fp16 and preshuffled operands take the HIP dual
+    quantize, whose meta function takes a symbolic M; at most one graph per M-alignment branch."""
     from torch._dynamo.utils import counters
 
     _skip_unless_traced_mx4()
+    if preshuffle and dtype != torch.bfloat16:
+        pytest.skip("preshuffled operands take the AITER GEMM, which writes bf16 only")
     torch._dynamo.reset()
     counters.clear()
-    n, k, dtype = 512, 256, torch.bfloat16
-    config = _mx4_config()
+    n, k = 512, 256
+    config = _mx4_config(use_preshuffle=preshuffle)
     b0 = torch.randn(n, k, dtype=dtype, device="cuda")
 
     def fn(x, w):
         return gemm_fp4(x, w, False, True, dtype, config)
 
     compiled = torch.compile(fn, fullgraph=True, dynamic=True)
-    for m in (384, 640, 1152):  # never equal to N or K, so duck sizing adds no M == K guard
+    for m in DYNAMIC_MS:
         a0 = torch.randn(m, k, dtype=dtype, device="cuda")
         grad_c = torch.randn(m, n, dtype=dtype, device="cuda")
         eager = _fp4_fwd_bwd(fn, a0, b0, grad_c)
         _assert_bitwise_equal(_fp4_fwd_bwd(compiled, a0, b0, grad_c), eager)
-    assert counters["stats"]["unique_graphs"] == 1
+    assert counters["stats"]["unique_graphs"] <= 2, counters["stats"]["unique_graphs"]
 
 
 @pytest.mark.parametrize(

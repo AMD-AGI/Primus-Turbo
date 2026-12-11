@@ -164,9 +164,9 @@ std::vector<at::Tensor> quantize_mxfp4_dual_meta(
     const bool shuffle_colwise, const int64_t scale_rounding_mode) {
     using namespace primus_turbo::detail;
 
-    std::function<int64_t(int64_t, int64_t)> cdiv = [](int64_t a, int64_t b) -> int64_t {
-        return (a + b - 1) / b;
-    };
+    // Sizes are SymInts, so the op traces with a dynamic token count (M) under torch.compile instead of
+    // specializing on it; the divisibility checks become guards on the symbolic size.
+    const auto cdiv = [](const c10::SymInt &a, int64_t b) -> c10::SymInt { return (a + (b - 1)) / b; };
 
     PRIMUS_TURBO_CHECK(input.scalar_type() == at::kBFloat16 || input.scalar_type() == at::kHalf,
                        "Input must be BFloat16 or Half");
@@ -181,78 +181,72 @@ std::vector<at::Tensor> quantize_mxfp4_dual_meta(
 
     // Mirror the CUDA impl: 2D keeps ``G == 1`` and the 2D layout; 3D carries a
     // leading group dim ``G`` on every per-group buffer and returns 3D views.
-    int64_t G, M, N;
+    c10::SymInt G, M, N;
     if (input.dim() == 2) {
         G = 1;
-        M = input.size(0);
-        N = input.size(1);
+        M = input.sym_size(0);
+        N = input.sym_size(1);
     } else if (input.dim() == 3) {
-        G = input.size(0);
-        M = input.size(1);
-        N = input.size(2);
+        G = input.sym_size(0);
+        M = input.sym_size(1);
+        N = input.sym_size(2);
     } else {
         PRIMUS_TURBO_ERROR("Input must be 2D or 3D");
     }
-    const bool    is_batched = (input.dim() == 3);
-    const int64_t Gout       = is_batched ? G : 1;
+    const bool        is_batched = (input.dim() == 3);
+    const c10::SymInt Gout       = is_batched ? G : c10::SymInt(1);
 
-    const int64_t M_pad = cdiv(M, padding_align_size) * padding_align_size;
-    const int64_t N_pad = cdiv(N, padding_align_size) * padding_align_size;
+    const c10::SymInt M_pad = cdiv(M, padding_align_size) * padding_align_size;
+    const c10::SymInt N_pad = cdiv(N, padding_align_size) * padding_align_size;
 
-    PRIMUS_TURBO_CHECK(N % MXFP4_BLOCK_SIZE == 0, "N must be divisible by 32");
+    TORCH_SYM_CHECK((N % MXFP4_BLOCK_SIZE).sym_eq(0), "N must be divisible by 32");
 
     // The same checks as the kernel's: the shuffled outputs are [M, N_pad / 2] and [N, M_pad / 2],
     // whose widths are whole 128-element paddings, so only the row counts constrain the shuffle.
     if (shuffle_rowwise) {
-        PRIMUS_TURBO_CHECK(M % MXFP4_SHUFFLE_BN == 0, "M must be divisible by ", MXFP4_SHUFFLE_BN,
-                           " for shuffled rowwise FP4. But got M=", M);
+        TORCH_SYM_CHECK((M % MXFP4_SHUFFLE_BN).sym_eq(0), "M must be divisible by ", MXFP4_SHUFFLE_BN,
+                        " for shuffled rowwise FP4. But got M=", M);
     }
     if (shuffle_colwise) {
-        PRIMUS_TURBO_CHECK(N % MXFP4_SHUFFLE_BN == 0, "N must be divisible by ", MXFP4_SHUFFLE_BN,
-                           " for shuffled colwise FP4. But got N=", N);
+        TORCH_SYM_CHECK((N % MXFP4_SHUFFLE_BN).sym_eq(0), "N must be divisible by ", MXFP4_SHUFFLE_BN,
+                        " for shuffled colwise FP4. But got N=", N);
     }
 
-    int64_t rowwise_scale_M_pad = cdiv(M, 256) * 256;
-    int64_t rowwise_scale_N     = cdiv(N_pad, MXFP4_BLOCK_SIZE);
-    int64_t rowwise_scale_N_pad = cdiv(rowwise_scale_N, 8) * 8;
+    const auto meta_bytes = at::TensorOptions().dtype(at::kByte).device(at::kMeta);
 
-    at::Tensor rowwise_scale;
-    if (shuffle_rowwise_scale) {
-        rowwise_scale = at::empty({Gout * rowwise_scale_M_pad, rowwise_scale_N_pad},
-                                  at::TensorOptions().dtype(at::kByte).device(at::kMeta));
-    } else {
-        rowwise_scale = at::empty({Gout * M, rowwise_scale_N},
-                                  at::TensorOptions().dtype(at::kByte).device(at::kMeta));
-    }
+    const c10::SymInt rowwise_scale_M_pad = cdiv(M, 256) * 256;
+    const c10::SymInt rowwise_scale_N     = cdiv(N_pad, MXFP4_BLOCK_SIZE);
+    const c10::SymInt rowwise_scale_N_pad = cdiv(rowwise_scale_N, 8) * 8;
+
+    at::Tensor rowwise_scale =
+        shuffle_rowwise_scale
+            ? at::empty_symint({Gout * rowwise_scale_M_pad, rowwise_scale_N_pad}, meta_bytes)
+            : at::empty_symint({Gout * M, rowwise_scale_N}, meta_bytes);
 
     // packed 2 fp4 values in N dimension
-    at::Tensor rowwise_output =
-        at::empty({Gout * M, N_pad / 2}, at::TensorOptions().dtype(at::kByte).device(at::kMeta));
+    at::Tensor rowwise_output = at::empty_symint({Gout * M, N_pad / 2}, meta_bytes);
 
-    int64_t colwise_scale_M_pad = cdiv(N, 256) * 256;
-    int64_t colwise_scale_N     = cdiv(M_pad, MXFP4_BLOCK_SIZE);
-    int64_t colwise_scale_N_pad = cdiv(colwise_scale_N, 8) * 8;
+    const c10::SymInt colwise_scale_M_pad = cdiv(N, 256) * 256;
+    const c10::SymInt colwise_scale_N     = cdiv(M_pad, MXFP4_BLOCK_SIZE);
+    const c10::SymInt colwise_scale_N_pad = cdiv(colwise_scale_N, 8) * 8;
 
-    at::Tensor colwise_scale;
-    if (shuffle_colwise_scale) {
-        colwise_scale = at::empty({Gout * colwise_scale_M_pad, colwise_scale_N_pad},
-                                  at::TensorOptions().dtype(at::kByte).device(at::kMeta));
-    } else {
-        colwise_scale = at::empty({Gout * N, colwise_scale_N},
-                                  at::TensorOptions().dtype(at::kByte).device(at::kMeta));
-    }
+    at::Tensor colwise_scale =
+        shuffle_colwise_scale
+            ? at::empty_symint({Gout * colwise_scale_M_pad, colwise_scale_N_pad}, meta_bytes)
+            : at::empty_symint({Gout * N, colwise_scale_N}, meta_bytes);
 
     // packed 2 fp4 values in N dimension
-    at::Tensor colwise_output =
-        at::empty({Gout * N, M_pad / 2}, at::TensorOptions().dtype(at::kByte).device(at::kMeta));
+    at::Tensor colwise_output = at::empty_symint({Gout * N, M_pad / 2}, meta_bytes);
 
     if (is_batched) {
-        const int64_t rowwise_scale_rows = shuffle_rowwise_scale ? rowwise_scale_M_pad : M;
-        const int64_t colwise_scale_rows = shuffle_colwise_scale ? colwise_scale_M_pad : N;
-        return {rowwise_output.view({G, M, N_pad / 2}).view(at::kFloat4_e2m1fn_x2),
-                rowwise_scale.view({G, rowwise_scale_rows, -1}).view(at::kFloat8_e8m0fnu),
-                colwise_output.view({G, N, M_pad / 2}).view(at::kFloat4_e2m1fn_x2),
-                colwise_scale.view({G, colwise_scale_rows, -1}).view(at::kFloat8_e8m0fnu)};
+        const c10::SymInt rowwise_scale_rows = shuffle_rowwise_scale ? rowwise_scale_M_pad : M;
+        const c10::SymInt colwise_scale_rows = shuffle_colwise_scale ? colwise_scale_M_pad : N;
+        return {rowwise_output.view_symint({G, M, N_pad / 2}).view(at::kFloat4_e2m1fn_x2),
+                rowwise_scale.view_symint({G, rowwise_scale_rows, rowwise_scale.sym_size(1)})
+                    .view(at::kFloat8_e8m0fnu),
+                colwise_output.view_symint({G, N, M_pad / 2}).view(at::kFloat4_e2m1fn_x2),
+                colwise_scale.view_symint({G, colwise_scale_rows, colwise_scale.sym_size(1)})
+                    .view(at::kFloat8_e8m0fnu)};
     }
 
     return {rowwise_output.view(at::kFloat4_e2m1fn_x2), rowwise_scale.view(at::kFloat8_e8m0fnu),

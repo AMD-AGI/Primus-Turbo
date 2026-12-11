@@ -570,8 +570,28 @@ def quant_fp8_blockwise_segment_m_row_col_impl_meta(
     )
 
 
-@torch.library.custom_op("primus_turbo::quantize_mxfp8_dual_flydsl", mutates_args=(), device_types="cuda")
-def quantize_mxfp8_dual_flydsl(
+# The fp8 formats the FlyDSL MXFP8 dual writes: it encodes anything other than e5m2 as OCP e4m3, so a fnuz dtype
+# would be written in the wrong format.
+_MXFP8_DUAL_FLYDSL_OUT_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
+def _check_mxfp8_dual_flydsl_operands(x, out_dtype):
+    """Raises ``ValueError`` for operands ``quantize_mxfp8_dual_flydsl_impl`` does not take (in the op and its fake)."""
+    if torch.cuda.is_available() and is_gfx1250():  # the fake also runs on hosts without a GPU
+        raise ValueError("quantize_mxfp8_dual_flydsl_impl: the FlyDSL dual quantize runs on CDNA4, not gfx1250")
+    if x.dtype not in (torch.bfloat16, torch.float16) or x.dim() not in (2, 3):
+        raise ValueError(
+            "quantize_mxfp8_dual_flydsl_impl: x must be a 2D [M, K] or 3D [B, M, K] bf16 / fp16 tensor, "
+            f"got a {x.dim()}D {x.dtype} tensor"
+        )
+    if out_dtype not in _MXFP8_DUAL_FLYDSL_OUT_DTYPES:
+        raise ValueError(f"quantize_mxfp8_dual_flydsl_impl: out_dtype must be float8_e4m3fn or float8_e5m2, got {out_dtype}")
+    if x.device.type not in ("cuda", "meta"):  # meta: the fake called on meta tensors
+        raise ValueError(f"quantize_mxfp8_dual_flydsl_impl: x must be on a GPU, got device {x.device}")
+
+
+@torch.library.custom_op("primus_turbo::quantize_mxfp8_dual_flydsl_impl", mutates_args=(), device_types="cuda")
+def quantize_mxfp8_dual_flydsl_impl(
     x: torch.Tensor,
     out_dtype: torch.dtype,
     row_use_2d_block: bool,
@@ -587,16 +607,13 @@ def quantize_mxfp8_dual_flydsl(
     scales or outputs), so ``use_2d_block`` of the row and column recipes is the only recipe field it takes, as
     bools: Inductor does not lower an opaque ``ScalingRecipe`` argument of a custom op.
     """
-    if is_gfx1250() or x.dtype not in (torch.bfloat16, torch.float16):
-        raise ValueError(
-            "quantize_mxfp8_dual_flydsl: the FlyDSL dual quantize takes bf16 / fp16 inputs on CDNA4 (not gfx1250), "
-            f"got {x.dtype}"
-        )
+    _check_mxfp8_dual_flydsl_operands(x, out_dtype)
     return _quantize_mxfp8_dual_flydsl_eager(x, out_dtype, row_use_2d_block, col_use_2d_block)
 
 
-@quantize_mxfp8_dual_flydsl.register_fake
+@quantize_mxfp8_dual_flydsl_impl.register_fake
 def _quantize_mxfp8_dual_flydsl_fake(x, out_dtype, row_use_2d_block, col_use_2d_block):
+    _check_mxfp8_dual_flydsl_operands(x, out_dtype)
     *lead, m, k = x.shape
     mp, kp = (m + 127) // 128 * 128, (k + 127) // 128 * 128
     e8m0 = torch.float8_e8m0fnu
@@ -673,7 +690,7 @@ def quantize_mxfp8_impl(
             row_2d, col_2d = scaling_recipe.use_2d_block, scaling_recipe_for_trans.use_2d_block
             if torch.compiler.is_compiling():
                 # the registered op, so torch.compile traces through the FlyDSL launch
-                return quantize_mxfp8_dual_flydsl(x, out_dtype, row_2d, col_2d)
+                return quantize_mxfp8_dual_flydsl_impl(x, out_dtype, row_2d, col_2d)
             return _quantize_mxfp8_dual_flydsl_eager(x, out_dtype, row_2d, col_2d)
         return torch.ops.primus_turbo_cpp_extension.quantize_mxfp8_dual(
             x,
@@ -1117,8 +1134,22 @@ def _mxfp4_dual_extents(R, C):
     return (C + 127) // 128 * 128, (R + 127) // 128 * 128, (C + 255) // 256 * 256
 
 
-@torch.library.custom_op("primus_turbo::quantize_mxfp4_dual_flydsl", mutates_args=(), device_types="cuda")
-def quantize_mxfp4_dual_flydsl(
+def _check_mxfp4_dual_flydsl_operands(x, out_dtype):
+    """Raises ``ValueError`` for operands ``quantize_mxfp4_dual_flydsl_impl`` does not take (in the op and its fake)."""
+    if torch.cuda.is_available() and is_gfx1250():  # the fake also runs on hosts without a GPU
+        raise ValueError("quantize_mxfp4_dual_flydsl_impl: the FlyDSL dual quantize runs on CDNA4, not gfx1250")
+    if x.dtype != torch.bfloat16 or x.dim() != 2:
+        raise ValueError(
+            f"quantize_mxfp4_dual_flydsl_impl: x must be a 2D bf16 tensor, got a {x.dim()}D {x.dtype} tensor"
+        )
+    if out_dtype != torch.float4_e2m1fn_x2:
+        raise ValueError(f"quantize_mxfp4_dual_flydsl_impl: out_dtype must be float4_e2m1fn_x2, got {out_dtype}")
+    if x.device.type not in ("cuda", "meta"):  # meta: the fake called on meta tensors
+        raise ValueError(f"quantize_mxfp4_dual_flydsl_impl: x must be on a GPU, got device {x.device}")
+
+
+@torch.library.custom_op("primus_turbo::quantize_mxfp4_dual_flydsl_impl", mutates_args=(), device_types="cuda")
+def quantize_mxfp4_dual_flydsl_impl(
     x: torch.Tensor,
     out_dtype: torch.dtype,
     row_use_rht: bool,
@@ -1139,11 +1170,7 @@ def quantize_mxfp4_dual_flydsl(
     """
     from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
 
-    if is_gfx1250() or x.dtype != torch.bfloat16 or x.dim() != 2:
-        raise ValueError(
-            "quantize_mxfp4_dual_flydsl: the FlyDSL dual quantize takes a 2D bf16 input on CDNA4 (not gfx1250), "
-            f"got a {x.dim()}D {x.dtype} tensor"
-        )
+    _check_mxfp4_dual_flydsl_operands(x, out_dtype)
     R, C = x.shape
     CP, RP, DP = _mxfp4_dual_extents(R, C)
     row, row_scale, col, col_scale = flydsl_dual_quant(
@@ -1165,16 +1192,17 @@ def quantize_mxfp4_dual_flydsl(
         or col_scale.shape != (C, RP // 32)
     ):
         raise RuntimeError(
-            "quantize_mxfp4_dual_flydsl: the FlyDSL dual returned an unexpected layout "
+            "quantize_mxfp4_dual_flydsl_impl: the FlyDSL dual returned an unexpected layout "
             f"{[tuple(t.shape) for t in (row, row_scale, col, col_scale)]}, row stride {row.stride()}"
         )
     return row.as_strided((R, DP // 2), (DP // 2, 1)), row_scale, col, col_scale
 
 
-@quantize_mxfp4_dual_flydsl.register_fake
+@quantize_mxfp4_dual_flydsl_impl.register_fake
 def _quantize_mxfp4_dual_flydsl_fake(
     x, out_dtype, row_use_rht, col_use_rht, row_use_2d_block, col_use_2d_block, scale_rounding_mode
 ):
+    _check_mxfp4_dual_flydsl_operands(x, out_dtype)
     R, C = x.shape
     CP, RP, DP = _mxfp4_dual_extents(R, C)
     e8m0 = torch.float8_e8m0fnu
@@ -1256,7 +1284,7 @@ def quantize_mxfp4_impl(
                 ):
                     # the registered op, so torch.compile traces through the FlyDSL launch; it returns the row
                     # output's whole pitched buffer, sliced here to the view the eager call returns
-                    row_full, row_scale, col, col_scale = quantize_mxfp4_dual_flydsl(
+                    row_full, row_scale, col, col_scale = quantize_mxfp4_dual_flydsl_impl(
                         x,
                         out_dtype,
                         scaling_recipe.use_rht,

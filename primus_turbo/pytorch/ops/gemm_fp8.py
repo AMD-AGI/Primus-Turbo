@@ -43,9 +43,11 @@ from primus_turbo.pytorch.ops.utils import (
 
 __all__ = ["gemm_fp8", "GEMM_FP8_KEPT_OPS"]
 
-# The forward GEMM of ``gemm_fp8`` as a ``torch.ops`` path: every granularity runs its forward GEMM through it, eager and
-# compiled. A selective activation-checkpoint policy that keeps this op's output recomputes only the quantize kernels,
-# not the GEMM.
+# Keep list for selective activation checkpointing: the forward GEMM of ``gemm_fp8`` as an op name in torch's
+# ``namespace::name`` form. A policy that keeps this op's output recomputes only the quantize kernels, not the GEMM.
+# Every granularity's forward GEMM runs through the op under torch.compile, and eagerly with one exception: on gfx1250
+# the MXFP8 GEMMs call the kernel directly (``mx1250_gemm_direct``) where the dispatcher would pick it, so an eager
+# keep policy does not see that GEMM and recomputes it.
 GEMM_FP8_KEPT_OPS = ("primus_turbo::gemm_fp8_impl",)
 
 
