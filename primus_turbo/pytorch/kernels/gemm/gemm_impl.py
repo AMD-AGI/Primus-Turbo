@@ -18,6 +18,7 @@ from primus_turbo.pytorch.core.backend import (
     PrecisionType,
     TuneCache,
 )
+from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.triton.gemm.gemm_kernel import gemm_triton_kernel
 
 _COMMON_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
@@ -99,9 +100,58 @@ class GEMMTritonBackend(KernelBackend):
         return gemm_triton_kernel(a, b, trans_a, trans_b, out_dtype, trans_c, beta=beta, out=out)
 
 
+class GEMMFlyDSLBackend(KernelBackend):
+    """FlyDSL bf16 dense GEMM on gfx1250 (``gemm_bf16_nt_gfx1250``): NT only (``a`` ``[M, K]``,
+    ``b`` ``[N, K]``, the forward of a linear layer), bf16 out, no beta=1 accumulate.
+
+    The backward's NN (dgrad) and TN (wgrad) are declined, so pinning this backend for a whole
+    training step fails there; auto-tune picks it per shape where it is the fastest.
+    """
+
+    @staticmethod
+    def can_handle(
+        a: torch.Tensor,
+        trans_a: bool,
+        b: torch.Tensor,
+        trans_b: bool,
+        out_dtype: torch.dtype,
+        trans_c: bool,
+        inplace_add_to_out: bool = False,
+        out: torch.Tensor | None = None,
+        **kwargs,
+    ) -> bool:
+        supported = is_gfx1250()
+        supported &= not trans_a and trans_b and not trans_c
+        supported &= not inplace_add_to_out and out_dtype == torch.bfloat16
+        if not supported:
+            return False
+        from primus_turbo.flydsl.gemm.gemm_bf16_kernel_gfx1250 import (
+            gemm_bf16_nt_gfx1250_supported,
+        )
+
+        return gemm_bf16_nt_gfx1250_supported(a, b)
+
+    @staticmethod
+    def execute(
+        a: torch.Tensor,
+        trans_a: bool,
+        b: torch.Tensor,
+        trans_b: bool,
+        out_dtype: torch.dtype,
+        trans_c: bool,
+        inplace_add_to_out: bool = False,
+        out: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        from primus_turbo.flydsl.gemm.gemm_bf16_kernel_gfx1250 import gemm_bf16_nt_gfx1250
+
+        return gemm_bf16_nt_gfx1250(a, b)
+
+
 _GEMM_BACKENDS = {
     BackendType.HIPBLASLT: BackendEntry(GEMMHipBLASLtBackend),
     BackendType.TRITON: BackendEntry(GEMMTritonBackend),
+    BackendType.FLYDSL: BackendEntry(GEMMFlyDSLBackend),
 }
 
 
