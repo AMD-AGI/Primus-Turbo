@@ -45,7 +45,7 @@ notes; the kernel backend behind each cell is in
 
 | Op | Precision | MI300X / MI325X<br>gfx942 | MI350X / MI355X<br>gfx950 | MI455X<br>gfx1250 | Notes |
 |---|---|:-:|:-:|:-:|---|
-| `gemm` | BF16 / FP16 / FP32 | ✅ | ✅ | ✅ | |
+| `gemm` | BF16 / FP16 / FP32 | ✅ | ✅ | ✅ | gfx1250: a FlyDSL backend (`BackendType.FLYDSL`) for BF16 NT (the forward), N a multiple of 8, K of 64 and at least 128; by auto-tune or pinned, the default stays hipBLASLt |
 | `gemm_fp8` | FP8 tensorwise | ✅ | ✅ | ✅ | E4M3 / E5M2 |
 | | FP8 rowwise | ✅ | ✅ | ✅ | |
 | | FP8 blockwise | ✅ | ✅ | ✅ | |

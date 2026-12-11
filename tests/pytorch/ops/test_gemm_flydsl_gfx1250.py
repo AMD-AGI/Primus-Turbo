@@ -1,0 +1,152 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""gfx1250's FlyDSL bf16 dense GEMM (``primus_turbo.flydsl.gemm.gemm_bf16_kernel_gfx1250``) and its place in
+``gemm``'s dispatch (``BackendType.FLYDSL``).
+
+The kernel against an exact reference, bitwise: small-integer operands keep every product and partial sum exact
+in fp32, so the only rounding is the result's to bf16. Outputs sit between NaN guard rows: a missed store leaves
+NaN, a stray one past ``out`` hits a guard."""
+
+import pytest
+import torch
+
+import primus_turbo.pytorch as turbo
+from primus_turbo.pytorch.core.backend import (
+    BackendType,
+    GlobalBackendManager,
+    PrecisionType,
+    dispatch_report,
+    reset_dispatch_report,
+)
+from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.kernels.gemm.gemm_impl import GEMMFlyDSLBackend
+from tests.pytorch.test_utils import get_tolerances
+
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx1250()), reason="needs a gfx1250 GPU"
+)
+
+if is_gfx1250():
+    from primus_turbo.flydsl.gemm.gemm_bf16_kernel_gfx1250 import gemm_bf16_nt_gfx1250
+
+DEV, BF16 = "cuda", torch.bfloat16
+GUARD = 3  # NaN rows on either side of ``out``
+
+
+@pytest.fixture(autouse=True)
+def _backend_state():
+    GlobalBackendManager.reset()
+    yield
+    GlobalBackendManager.reset()
+
+
+def _int_operands(M, N, K, seed=0):
+    g = torch.Generator(device=DEV).manual_seed(seed)
+    a = torch.randint(-2, 3, (M, K), device=DEV, generator=g).to(BF16)
+    b = torch.randint(-2, 3, (N, K), device=DEV, generator=g).to(BF16)
+    return a, b
+
+
+def _randn_operands(M, N, K, seed=0):
+    g = torch.Generator(device=DEV).manual_seed(seed)
+    a = torch.randn(M, K, device=DEV, generator=g).to(BF16)
+    b = (torch.randn(N, K, device=DEV, generator=g) * K**-0.5).to(BF16)
+    return a, b
+
+
+# one tile with 64-wide k-tiles (K = 128); M and N tails, twice with the same compiled kernel (2 m-blocks);
+# the smallest GEMM; 128-wide k-tiles; GPT-OSS's hidden 2880 (64-wide k-tiles); a partial GROUP_M group
+# (18 m-blocks); Llama 3 70B's qkv projection under TP4
+SHAPES = [
+    (256, 256, 128),
+    (300, 520, 192),
+    (400, 520, 192),
+    (1, 8, 128),
+    (1024, 1024, 1024),
+    (1000, 2056, 2880),
+    (17 * 256 + 1, 1536, 512),
+    (2048, 2560, 8192),
+]
+
+
+@pytest.mark.parametrize("M, N, K", SHAPES)
+def test_kernel_bitwise(M, N, K):
+    a, b = _int_operands(M, N, K)
+    buf = torch.full((M + 2 * GUARD, N), float("nan"), dtype=BF16, device=DEV)
+    out = buf[GUARD : GUARD + M]
+    got = gemm_bf16_nt_gfx1250(a, b, out=out)
+    ref = (a.double() @ b.double().T).to(BF16)
+    torch.cuda.synchronize()
+    assert got.data_ptr() == out.data_ptr()
+    assert torch.equal(got, ref)
+    assert buf[:GUARD].isnan().all() and buf[GUARD + M :].isnan().all()
+
+
+@pytest.mark.parametrize("M, N, K", [(1000, 2056, 2880), (4096, 2560, 8192)])
+def test_op_pinned(M, N, K):
+    """``turbo.ops.gemm``'s forward with the backend pinned: FlyDSL serves it, within bf16 tolerance of an fp32
+    reference and bitwise the kernel's own result."""
+    a, b = _randn_operands(M, N, K)
+    GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
+    reset_dispatch_report()
+    out = turbo.ops.gemm(a, b, trans_b=True)
+    rows = [(r["dispatcher"], r["backend"], r["source"]) for r in dispatch_report()]
+    assert rows == [("GEMMKernelDispatcher", "FLYDSL", "user")]
+    torch.testing.assert_close(out.float(), a.float() @ b.float().T, **get_tolerances(BF16))
+    assert torch.equal(out, gemm_bf16_nt_gfx1250(a, b))
+
+
+def test_autotune_training_step():
+    """Auto-tune weighs FlyDSL for the forward and leaves the backward's NN and TN to the others: a whole
+    forward + backward runs and matches the fp32 reference."""
+    M, N, K = 2048, 1536, 1024
+    a, b = _randn_operands(M, N, K)
+    dy = torch.randn(M, N, device=DEV, dtype=BF16)
+    GlobalBackendManager.set_auto_tune(True)
+    reset_dispatch_report()
+    ag, bg = a.clone().requires_grad_(), b.clone().requires_grad_()
+    out = turbo.ops.gemm(ag, bg, trans_b=True)
+    out.backward(dy)
+    assert {r["source"] for r in dispatch_report()} == {"autotune"}
+    af, bf, dyf = a.float(), b.float(), dy.float()
+    tol = get_tolerances(BF16)
+    torch.testing.assert_close(out.float(), af @ bf.T, **tol)
+    torch.testing.assert_close(ag.grad.float(), dyf @ bf, **tol)
+    torch.testing.assert_close(bg.grad.float(), dyf.T @ af, rtol=1e-2, atol=1e-1)
+
+
+def _can_handle(a, b, trans_a=False, trans_b=True, out_dtype=BF16, trans_c=False, **kwargs):
+    kwargs.update(a=a, trans_a=trans_a, b=b, trans_b=trans_b, out_dtype=out_dtype, trans_c=trans_c)
+    return GEMMFlyDSLBackend.can_handle(**kwargs)
+
+
+def test_can_handle():
+    def t(*shape, dtype=BF16):
+        return torch.empty(*shape, dtype=dtype, device=DEV)
+
+    a, b = t(512, 1024), t(768, 1024)
+    assert _can_handle(a, b)
+    assert _can_handle(t(1, 128), t(8, 128))
+    assert _can_handle(t(300, 2880), t(520, 2880))
+    # the backward's layouts: NN (dgrad) and TN (wgrad); a transposed C; another output or operand type
+    assert not _can_handle(a, t(1024, 768), trans_b=False)
+    assert not _can_handle(t(1024, 512), b, trans_a=True)
+    assert not _can_handle(a, b, trans_c=True)
+    assert not _can_handle(a, b, out_dtype=torch.float32)
+    assert not _can_handle(
+        t(512, 1024, dtype=torch.float16), t(768, 1024, dtype=torch.float16), out_dtype=torch.float16
+    )
+    # beta = 1 into an existing output
+    assert not _can_handle(a, b, inplace_add_to_out=True, out=t(512, 768))
+    # N not a multiple of 8; K not a multiple of 64, or a single k-tile; K mismatch
+    assert not _can_handle(a, t(100, 1024))
+    assert not _can_handle(t(512, 96), t(768, 96))
+    assert not _can_handle(t(512, 64), t(768, 64))
+    assert not _can_handle(a, t(768, 512))
+    # strided or not 16-byte aligned operands
+    assert not _can_handle(t(1024, 512).T, b)
+    assert not _can_handle(t(512 * 1024 + 1)[1:].view(512, 1024), b)

@@ -17,6 +17,10 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   packages and implementation modules and which `tools/check_arch_layout.py` (pre-commit) checks
   the tree against. A test opts in to gfx1250 by a `gfx1250` name tag or `pytest.mark.gfx1250`
   instead of the list in `tests/conftest.py` ([#743](https://github.com/AMD-AGI/Primus-Turbo/pull/743)).
+- `gemm` on MI455X: a FlyDSL backend (`BackendType.FLYDSL`) for the BF16 NT GEMM, the forward of a
+  linear layer, built on Mega MoE's GEMM tile (`primus_turbo.flydsl.gemm.gemm_bf16_kernel_gfx1250`).
+  N a multiple of 8, K of 64 and at least 128, any M. Auto-tune weighs it against hipBLASLt and
+  Triton; the default stays hipBLASLt, and the backward's NN / TN GEMMs are not taken.
 
 ### Performance
 
