@@ -110,6 +110,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 | `fused_qkv_rope` | BF16 | ✅ | ✅ | — | RoPE on packed QKV |
 | `fused_qkv_rmsnorm_rope` | BF16 | ✅ | ✅ | ✅ | QK RMSNorm + RoPE on packed QKV; optional weights (weightless norm), optional RoPE (NoPE layers) and an optional gate block (`attention_output_gate`) on the Triton backend |
 | `qk_rmsnorm_rope_across_heads` | BF16 | — | ✅ | — | QK RMSNorm over all heads + interleaved RoPE on packed QKV (Wan DiT self-attention); q / k / v of N channels each (`qkv` `[T, 3N]`), N up to 16384 and a multiple of the RoPE head dim (even, from the freqs); v returned as a view; torch.compile traceable |
+| `linear_qk_norm_rope` | BF16 | — | ✅ | — | The QKV projection (the stock GEMM, bias in its epilogue, as its own op: `LINEAR_QK_NORM_ROPE_KEPT_OPS` for activation-checkpoint keep lists) and `qk_rmsnorm_rope_across_heads` as one op that owns the projection and its bias; the bias gradient comes from the norm backward's fused column sums; plain tensors only; torch.compile traceable |
 | `dit_qk_norm_rope` | BF16 / FP16 / FP32 | — | ✅ | — | DiT q / k RMSNorm + RoPE from the QKV GEMM output (`sbhd` / `bshd`, one or two streams, interleaved or half-split RoPE, the QKV bias added in the op and its gradient fused; `v_out="none"` returns v as a strided view of the QKV output instead of a copy, over both streams when they come in one buffer with `txt_seq_len`) |
 | `cross_entropy` | BF16 / FP32 | ✅ | ✅ | ✅ | Label smoothing, ignore index, in-place logits. See [Cross Entropy](./cross_entropy.md) |
 
@@ -202,6 +203,7 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `fused_qkv_rmsnorm_rope` | FLYDSL (gfx942 / gfx950: weighted norms with RoPE, no gate, head dim 64 / 128, its row tiling), TRITON (every other input) |
 | `dit_qk_norm_rope` | TRITON (forward; backward off gfx950 and outside the FlyDSL envelope), FLYDSL (backward, gfx950: BF16, D 128, interleaved RoPE) |
 | `qk_rmsnorm_rope_across_heads` | TRITON |
+| `linear_qk_norm_rope` | TRITON |
 | `linear_gelu` | FLYDSL GELU (gfx950, tiled shapes; unfused otherwise), TRITON GELU backward |
 | `gelu_tanh_backward_bias` | TRITON |
 | `ffn_down_gated_residual` | TRITON (elementwise and reduction kernels; the GEMMs are torch matmuls) |
