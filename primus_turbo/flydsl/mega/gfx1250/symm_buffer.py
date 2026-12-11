@@ -323,7 +323,10 @@ class SymmBuffer:
         hidden: int,
         intermediate_hidden: int,
         token_dtype: torch.dtype = TOKEN_DTYPE,
+        symm_mem=None,
     ) -> None:
+        """``symm_mem``: a previous buffer's heap of at least this layout's size, laid out anew and zeroed instead
+        of a new allocation (collective, like the allocation)."""
         self.group = group
         self.rank = group.rank()
         self.num_ranks = group.size()
@@ -365,10 +368,18 @@ class SymmBuffer:
         self.num_max_routes = workspace.num_max_routes
         self.num_max_recv_tokens = workspace.num_max_recv_tokens
 
-        # allocate the single symmetric-memory heap (custom HIP IPC; ctor zeroes it, skip signal pad)
-        from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
+        if symm_mem is None:
+            # allocate the single symmetric-memory heap (custom HIP IPC; ctor zeroes it, skip signal pad)
+            from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
 
-        self.symm_mem = SymmetricMemory(group, self.num_bytes, signal_pad_size=0)
+            symm_mem = SymmetricMemory(group, self.num_bytes, signal_pad_size=0)
+        else:
+            # no kernel on any rank may still touch the heap while it is cleared for the new layout
+            assert symm_mem.buffer_size >= self.num_bytes
+            torch.cuda.synchronize()
+            self.group.barrier()
+            symm_mem.get_buffer(self.rank, (symm_mem.buffer_size,), torch.int8).zero_()
+        self.symm_mem = symm_mem
         self.buffer = self.symm_mem.get_buffer(self.rank, (self.num_bytes,), torch.int8)
         heap = self.buffer
         self.group.barrier()
@@ -420,6 +431,14 @@ class SymmBuffer:
             sym._offsets_device_ptr()  # materialize the delta table now, keep it alive on `sym`
             self._sym_buffer = sym
         return self._sym_buffer
+
+    def release_heap(self):
+        """Detach and return the heap for a buffer of another layout to reuse; this buffer is unusable after."""
+        global _CURRENT_SYMM_BUFFER
+        if _CURRENT_SYMM_BUFFER is self:
+            _CURRENT_SYMM_BUFFER = None
+        symm_mem, self.symm_mem, self.buffer, self._sym_buffer = self.symm_mem, None, None, None
+        return symm_mem
 
     def destroy(self) -> None:
         global _CURRENT_SYMM_BUFFER
@@ -492,7 +511,23 @@ def get_symm_buffer_for_mega_moe(
     )
     symm = _CURRENT_SYMM_BUFFER
     if symm is None or symm.group is not group or symm.key != key:
-        if symm is not None:
+        # Another layout keeps the heap when it fits, which saves the free, the allocation and the IPC handle
+        # exchange of a new heap. Every rank decides alike (same key, same heap size) as long as every rank
+        # passes the same num_max_tokens_per_rank after the alignment above. Written after the gfx950 BF16
+        # buffer's heap reuse in #752.
+        reuse = None
+        if symm is not None and symm.group is group and symm.symm_mem is not None:
+            num_bytes, _ = get_symm_buffer_size_for_mega_moe(
+                group.size(),
+                int(num_experts),
+                num_max_tokens_per_rank,
+                int(num_topk),
+                int(hidden),
+                token_dtype,
+            )
+            if symm.symm_mem.buffer_size >= num_bytes:
+                reuse = symm.release_heap()
+        if symm is not None and reuse is None:
             symm.destroy()
         symm = SymmBuffer(
             group,
@@ -502,6 +537,7 @@ def get_symm_buffer_for_mega_moe(
             hidden=hidden,
             intermediate_hidden=intermediate_hidden,
             token_dtype=token_dtype,
+            symm_mem=reuse,
         )
         _CURRENT_SYMM_BUFFER = symm
     return symm
