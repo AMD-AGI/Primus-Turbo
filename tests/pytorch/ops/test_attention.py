@@ -2591,6 +2591,78 @@ def test_sparse_mla_op_4gib_buffers(variant, cr, seqlen):
 
 @pytest.mark.skipif(
     not (torch.cuda.is_available() and is_gfx950()),
+    reason="the window gathers under test belong to the gfx950 flydsl backward",
+)
+@pytest.mark.parametrize("seqlen", [2048, 8192, 12288])
+def test_sparse_mla_bwd_packed_sequences(seqlen):
+    """Two packed sequences on a window-only layer: a window slot that falls before the start of
+    its sequence is -1. The gfx950 backward takes the window from the shapes and does not read
+    topk_indices in its dkv gather, so every -1 slot has to contribute zero. Called below the op,
+    with the Triton forward's o / lse, because the forward of these shapes is another kernel.
+    The three lengths reach the fused kernel and the two window dkv kernels."""
+    from primus_turbo.flydsl.attention.sparse_mla_bwd import sparse_mla_bwd_flydsl
+
+    d = SPARSE_MLA_HEAD_DIM
+    scale = 1.0 / math.sqrt(d)
+    q, kv, topk_idx, sink, grad_out = _build_sparse_mla(0, 64, seqlen, 0, 0)
+    seq_start = (torch.arange(seqlen, device="cuda") // (seqlen // 2) * (seqlen // 2)).view(seqlen, 1)
+    topk_idx = torch.where(topk_idx >= seq_start, topk_idx, torch.full_like(topk_idx, -1))
+
+    kw = {"attn_sink": sink, "kv_lora_rank": d, "scale": scale}
+    out_ref, lse_ref = sparse_mla_fwd_triton(q, kv, topk_idx, **kw)
+    refs = sparse_mla_bwd_triton(q, kv, out_ref, grad_out, topk_idx, lse_ref, **kw)
+    # The kernels' work buffers come from torch.empty: give the allocator stale memory to hand out.
+    stale = torch.full((1 << 29,), float("nan"), dtype=torch.bfloat16, device="cuda")
+    del stale
+    runs = [sparse_mla_bwd_flydsl(q, kv, out_ref, grad_out, topk_idx, lse_ref, **kw) for _ in range(2)]
+    for name, ref, got in zip(("dq", "dkv", "dsink"), refs, runs[0]):
+        assert torch.isfinite(got).all(), f"{name} is not finite for packed sequences"
+        assert compute_snr(ref, got) > 40.0, f"{name} SNR <= 40 for packed sequences"
+    assert torch.equal(runs[0][1], runs[1][1]), "dkv differs between two runs"
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
+    reason="the split backward under test belongs to the gfx950 flydsl kernels",
+)
+@pytest.mark.parametrize(
+    "topk_pool, with_sink, max_slots",
+    [
+        (512, False, None),  # top-k 640, more than 32767 kv rows: fused kernel, int32 sort keys, no sink
+        (512, True, 640 * 700),  # the same in three chunks of tokens
+        (1920, True, None),  # top-k 2048 over 42048 kv rows: dQ kernel and dKV-interm kernel
+    ],
+)
+def test_sparse_mla_op_64head_split_backward(topk_pool, with_sink, max_slots, monkeypatch):
+    """Branches of the 64-head backward for top-k above 256 that the shapes of
+    ``test_sparse_mla_op`` do not reach: a kv table too large for 16-bit sort keys, more than one
+    chunk of tokens, the non-fused kernel pair, and a call without a sink."""
+    from primus_turbo.flydsl.attention import sparse_mla_bwd_v2
+
+    if max_slots is not None:
+        monkeypatch.setattr(sparse_mla_bwd_v2, "_MAX_INTERM_SLOTS", max_slots)
+    d, seqlen = SPARSE_MLA_HEAD_DIM, 2048
+    scale = 1.0 / math.sqrt(d)
+    q, kv, topk_idx, sink, grad_out = _build_sparse_mla(4, 64, seqlen, 40000, topk_pool)
+    sink = sink if with_sink else None
+
+    kw = {"attn_sink": sink, "kv_lora_rank": d, "scale": scale}
+    out_ref, lse_ref = sparse_mla_fwd_triton(q, kv, topk_idx, **kw)
+    refs = (out_ref,) + sparse_mla_bwd_triton(q, kv, out_ref, grad_out, topk_idx, lse_ref, **kw)[:2]
+
+    GlobalBackendManager.set_sparse_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
+    try:
+        qg, kvg = q.clone().requires_grad_(True), kv.clone().requires_grad_(True)
+        out = sparse_mla_func(qg, kvg, topk_idx, **kw)
+        outs = (out,) + torch.autograd.grad(out, (qg, kvg), grad_out)
+        for name, ref, got in zip(("fwd", "dq", "dkv"), refs, outs):
+            assert compute_snr(ref, got) > 40.0, f"op {name} SNR <= 40"
+    finally:
+        GlobalBackendManager.reset()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
     reason="the kv size limit belongs to the gfx950 flydsl kernels",
 )
 def test_sparse_mla_op_kv_of_4gib():

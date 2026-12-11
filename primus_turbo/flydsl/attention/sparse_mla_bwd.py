@@ -2470,6 +2470,58 @@ def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
     if has_sink:
         assert attn_sink.dtype == torch.float32 and attn_sink.shape == (num_heads,)
 
+    if int(num_heads) == 64:
+        from primus_turbo.flydsl.attention import sparse_mla_bwd_v2
+
+        if sparse_mla_bwd_v2.supports_v2_flydsl():
+            if int(num_kv) == int(total_tokens) and int(topk) == 128 and int(total_tokens) >= 6144:
+                return sparse_mla_bwd_v2.sparse_mla_bwd_v2_swa(
+                    q,
+                    kv,
+                    o,
+                    do,
+                    topk_indices,
+                    lse,
+                    attn_sink=attn_sink,
+                    kv_lora_rank=D,
+                    scale=scale,
+                )
+            # This path takes slot 128 + b of every token for pool row b without reading
+            # topk_indices, as the closed-form gathers below do: keep it to the shapes they take.
+            if (
+                _npool > 0
+                and int(total_tokens) >= 6144
+                and int(total_tokens) % _npool == 0
+                and (int(total_tokens) // _npool) >= 64
+                and int(topk) >= 128 + _npool
+                and int(topk) <= 256
+                and (int(total_tokens) - int(total_tokens) // _npool + 1) * int(topk) * D * 2 < 2**32
+            ):
+                return sparse_mla_bwd_v2.sparse_mla_bwd_v2_cr128(
+                    q,
+                    kv,
+                    o,
+                    do,
+                    topk_indices,
+                    lse,
+                    attn_sink=attn_sink,
+                    kv_lora_rank=D,
+                    scale=scale,
+                )
+            if int(topk) > 256:
+                return sparse_mla_bwd_v2.sparse_mla_bwd_v2_split(
+                    q,
+                    kv,
+                    o,
+                    do,
+                    topk_indices,
+                    lse,
+                    attn_sink=attn_sink,
+                    kv_lora_rank=D,
+                    scale=scale,
+                    use_fused=(int(topk) <= 1024 or int(num_kv) <= 40960),
+                )
+
     # The CSR build is kept sequential (overlapping it on a side stream contends with the
     # compute kernels; the memory-bound sort + stream setup dominates the short flash path).
 
@@ -2560,23 +2612,33 @@ def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
     # ---- flydsl dKV-interm: register-transpose (regtr) for pro, 2D-blocked (blocked) for flash.
     if use_fused:
         # one kernel produced dq + interm already (dS/P via LDS, no chunk_dS/P HBM).
-        ffn = _get_fused(int(topk), float(scale), int(num_heads))
-        fargs = (
-            q,
-            kv,
-            do_lora,
-            topk_indices,
-            lse,
-            delta,
-            dq,
-            interm,
-            o,
-            int(total_tokens),
-            int(num_heads),
-            int(num_kv),
-            stream,
-        )
-        _cached_run(_DQ_CACHE, ("fc", int(topk), float(scale), int(num_heads)), ffn, fargs)
+        _used_v2_fused = False
+        if int(num_heads) == 64:
+            from primus_turbo.flydsl.attention import sparse_mla_bwd_v2
+
+            if sparse_mla_bwd_v2.supports_v2_flydsl():
+                sparse_mla_bwd_v2.run_fused_dq_interm(
+                    q, kv, o, do_lora, topk_indices, lse, delta, dq, interm, float(scale), stream
+                )
+                _used_v2_fused = True
+        if not _used_v2_fused:
+            ffn = _get_fused(int(topk), float(scale), int(num_heads))
+            fargs = (
+                q,
+                kv,
+                do_lora,
+                topk_indices,
+                lse,
+                delta,
+                dq,
+                interm,
+                o,
+                int(total_tokens),
+                int(num_heads),
+                int(num_kv),
+                stream,
+            )
+            _cached_run(_DQ_CACHE, ("fc", int(topk), float(scale), int(num_heads)), ffn, fargs)
     else:
         ifn = _get_interm(int(topk), int(num_heads))
         iargs = (q, do_lora, chunk_dS, chunk_P, interm, int(total_tokens), stream)
