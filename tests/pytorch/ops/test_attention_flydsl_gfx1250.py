@@ -10,7 +10,7 @@ numerics.
 The gate, routing, launch and packaging tests patch the arch probe, the streams or the launches
 (the version-gate tests also the flydsl module) and use meta / CPU tensors, so they run no GPU
 kernels; importing primus_turbo still needs a GPU host. Tests that need the gate to accept a
-call need a flydsl that satisfies the kernels' FLYDSL_REQUIREMENT (>=0.3.4.1,<0.3.5) and skip
+call need a flydsl that satisfies the kernels' FLYDSL_REQUIREMENT (>=0.3.4.1,!=0.4.*,<0.6) and skip
 under any other release. The numeric tests
 need a gfx1250 card; their fp32 reference runs on the CPU.
 """
@@ -62,13 +62,13 @@ def _flydsl_reason():
 
 _FLYDSL_REASON = _flydsl_reason()
 # Tests that need the gate to accept a call, i.e. a flydsl that satisfies FLYDSL_REQUIREMENT. Under
-# another flydsl the gate declines every call, which test_gate_declines_without_flydsl_0_3_4
+# another flydsl the gate declines every call, which test_gate_declines_without_a_supported_flydsl
 # covers.
 needs_flydsl = pytest.mark.skipif(_FLYDSL_REASON is not None, reason=str(_FLYDSL_REASON))
 _ON_GFX1250 = torch.cuda.is_available() and is_gfx1250()
 needs_gfx1250 = pytest.mark.skipif(
     not _ON_GFX1250 or _FLYDSL_REASON is not None,
-    reason="gfx1250 FlyDSL attention kernels: needs a gfx1250 card and flydsl>=0.3.4.1,<0.3.5",
+    reason="gfx1250 FlyDSL attention kernels: needs a gfx1250 card and flydsl>=0.3.4.1,!=0.4.*,<0.6",
 )
 
 D = 128
@@ -385,7 +385,7 @@ def test_torch_compile_traces_the_custom_ops(monkeypatch, dynamic, first_call):
 
 def test_importing_primus_turbo_does_not_import_the_gfx1250_package():
     """The package is imported on the first gfx1250 gate call, never by ``import primus_turbo``:
-    it is wave32 code for one arch and needs flydsl>=0.3.4.1,<0.3.5."""
+    it is wave32 code for one arch and needs flydsl>=0.3.4.1,!=0.4.*,<0.6."""
     assert _GFX1250_MODULES_AT_IMPORT == []
 
 
@@ -421,13 +421,18 @@ def _fake_flydsl(monkeypatch, version):
         ("0.3.4.1", True),
         ("0.3.4.1+g1234567", True),
         ("0.3.4.2", True),
+        ("0.5.0", True),
+        ("0.5.3", True),
+        ("0.5.5", True),
+        ("0.5.5+g1234567", True),
         ("0.3.4", False),
         ("0.3.4.post1", False),
         (None, False),
         ("0.2.4", False),
         ("0.3.3", False),
-        ("0.3.5", False),
         ("0.4.0", False),
+        ("0.4.2", False),
+        ("0.6.0", False),
         ("unknown", False),
     ],
 )
@@ -444,7 +449,7 @@ def test_flydsl_version_requirement(monkeypatch, version, ok, packaging):
         ver.require_flydsl()
     else:
         assert f"flydsl{ver.FLYDSL_REQUIREMENT}" in reason
-        with pytest.raises(ImportError, match=r"flydsl>=0\.3\.4\.1,<0\.3\.5"):
+        with pytest.raises(ImportError, match=re.escape(f"flydsl{ver.FLYDSL_REQUIREMENT}")):
             ver.require_flydsl()
 
 
@@ -457,7 +462,7 @@ def test_setup_py_flydsl_requirement_agrees_with_the_gate():
     is that the two windows still meet:
 
       1. setup.py's FLOOR is a release the kernels accept, so raising it past the validated
-         0.3.4.x line cannot go unnoticed, and
+         releases cannot go unnoticed, and
       2. the gate's own floor is installable under setup.py's requirement, so the gate cannot
          come to demand a release the package refuses to install.
     """
@@ -491,7 +496,7 @@ def test_setup_py_flydsl_requirement_agrees_with_the_gate():
         )
 
 
-@pytest.mark.parametrize("version", ["0.3.4.dev1", "0.3.4.1.dev0", "0.3.4.1rc1", "0.3.5rc1"])
+@pytest.mark.parametrize("version", ["0.3.4.dev1", "0.3.4.1.dev0", "0.3.4.1rc1", "0.4.0rc1", "0.6.0rc1"])
 def test_flydsl_version_requirement_excludes_prereleases_outside(monkeypatch, version):
     pytest.importorskip("packaging")
     from primus_turbo.flydsl.attention.gfx1250 import flydsl_version as ver
@@ -501,12 +506,13 @@ def test_flydsl_version_requirement_excludes_prereleases_outside(monkeypatch, ve
 
 
 @pytest.mark.parametrize(
-    "version", [None, "0.2.4", "0.3.4", "0.3.5"], ids=["missing", "0.2.4", "0.3.4", "0.3.5"]
+    "version", [None, "0.2.4", "0.3.4", "0.4.2", "0.6.0"], ids=["missing", "0.2.4", "0.3.4", "0.4.2", "0.6.0"]
 )
-def test_gate_declines_without_flydsl_0_3_4(monkeypatch, version):
+def test_gate_declines_without_a_supported_flydsl(monkeypatch, version):
     """Without a flydsl that satisfies FLYDSL_REQUIREMENT the gate gives that as the reason before
     importing any kernel module and logs it once, FlyDSL declines the call, and an unpinned call
     resolves to another backend."""
+    from primus_turbo.flydsl.attention.gfx1250.flydsl_version import FLYDSL_REQUIREMENT
 
     def forbidden():
         raise AssertionError("gfx1250 kernel module imported without a supported flydsl")
@@ -515,7 +521,7 @@ def test_gate_declines_without_flydsl_0_3_4(monkeypatch, version):
     _fake_flydsl(monkeypatch, version)
     q, k, v = _meta(4, 8192, 8192, 32, 8)
     reason = gfx1250_impl.flydsl_gfx1250_unsupported_reason(q, k, v, True)
-    assert reason is not None and "flydsl>=0.3.4.1,<0.3.5" in reason, reason
+    assert reason is not None and f"flydsl{FLYDSL_REQUIREMENT}" in reason, reason
     assert _gate(monkeypatch, q, k, v) is False
     assert pinned_backend_takes(BackendType.FLYDSL, **_resolve_kwargs(q, k, v)) is False
     assert resolve_flash_attn_backend(False, None, **_resolve_kwargs(q, k, v)) != BackendType.FLYDSL
@@ -593,16 +599,18 @@ def test_gate_declines_inside_torch_compile(monkeypatch, version, expected):
         "flash_attn_bwd_kernel",
     ],
 )
-def test_package_modules_refuse_import_without_flydsl_0_3_4(monkeypatch, module):
+def test_package_modules_refuse_import_without_a_supported_flydsl(monkeypatch, module):
     """Under another flydsl every module of the package that imports flydsl raises an ImportError
     naming the requirement before it loads anything (what the gate's fallback and a direct
     import see)."""
     flydsl = pytest.importorskip("flydsl")
+    from primus_turbo.flydsl.attention.gfx1250.flydsl_version import FLYDSL_REQUIREMENT
+
     for m in _gfx1250_modules():
         if m not in (_PKG, f"{_PKG}.flydsl_version"):
             monkeypatch.delitem(sys.modules, m)
     monkeypatch.setattr(flydsl, "__version__", "0.2.4")
-    with pytest.raises(ImportError, match=r"flydsl>=0\.3\.4\.1,<0\.3\.5, found flydsl 0\.2\.4"):
+    with pytest.raises(ImportError, match=re.escape(f"flydsl{FLYDSL_REQUIREMENT}, found flydsl 0.2.4")):
         importlib.import_module(f"{_PKG}.{module}")
     left = [m for m in _gfx1250_modules() if m not in (_PKG, f"{_PKG}.flydsl_version")]
     assert left == [], left
@@ -610,7 +618,7 @@ def test_package_modules_refuse_import_without_flydsl_0_3_4(monkeypatch, module)
 
 @needs_flydsl
 def test_kernel_modules_import():
-    """With flydsl 0.3.4.1 the whole package imports, building no kernel, and interface exposes
+    """With a supported flydsl the whole package imports, building no kernel, and interface exposes
     the shape rules the gate asks."""
     from primus_turbo.flydsl.attention.gfx1250 import interface
 

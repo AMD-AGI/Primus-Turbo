@@ -14,7 +14,7 @@ sink; ``interface.unsupported_reason`` of the kernel package has the exact rules
 address BSHD; any other byte order is made contiguous first. Mirrors the
 ``attention_triton_impl`` layer -- dispatch and autograd wiring belong to the caller.
 
-The kernels need a flydsl that satisfies ``FLYDSL_REQUIREMENT`` (``>=0.3.4.1,<0.3.5``, in
+The kernels need a flydsl that satisfies ``FLYDSL_REQUIREMENT`` (``>=0.3.4.1,!=0.4.*,<0.6``, in
 ``primus_turbo/flydsl/attention/gfx1250/flydsl_version.py``). Under any other flydsl the gate
 declines every call before any kernel module is imported, and it also declines every call
 when the kernel package fails to import; either reason is logged once. A declined call goes

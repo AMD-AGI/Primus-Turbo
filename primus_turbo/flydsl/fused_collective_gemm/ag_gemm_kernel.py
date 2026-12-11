@@ -44,7 +44,7 @@ import torch
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import arith, const_expr, range_constexpr
 
-from primus_turbo.flydsl.deep_ep.common import ld_lds, st_lds
+from primus_turbo.flydsl.deep_ep.common import _asm, ld_lds, st_lds
 from primus_turbo.flydsl.deep_ep.launch_cache import run_launcher
 from primus_turbo.flydsl.fused_collective_gemm.common import (
     BLOCK_THREADS,
@@ -240,10 +240,11 @@ def _wait_rows(thread_index, flag_base, tile_m, epoch, **c):
         spin_flags(flag_base, _row_slots(tile_m, **c), epoch, c["rank"], -1, "ag_gemm")
     fx.rocdl.s_waitcnt(0)
     fx.gpu.barrier()
-    # no cache invalidate here (``buffer_inv`` per tile costs ~15% of the kernel): stale lines of the
-    # bank went with the block's system-scope acquire before its first tile; this only keeps the
-    # compiler from hoisting the tile's loads above the flag wait
+    # the tile's loads go through this CU's L1, which can still hold lines of these rows read before
+    # they landed: drop L1 only (an agent-scope acquire's buffer_inv sc1 also drops L2, ~15% of the
+    # kernel). The fence keeps the compiler from hoisting the tile's loads above the flag wait.
     memory_fence(order="acquire", scope="workgroup")
+    _asm("buffer_inv sc0")
 
 
 def _copy_out(thread_index, bank_res, region, out_res, cols, row0, rows, **c):
@@ -567,8 +568,7 @@ def _make_kernel(
             )
         order_res = create_buffer_resource(ORDER, num_records_bytes=m_tiles * 4)
         # bank rows are rewritten by peers every 2 epochs: drop what this CU / XCD still caches of
-        # them. Once per block is enough: a tile reads only rows whose flag it saw, so no line read
-        # after this predates its producer's write (an m-tile's rows of a region are whole 128 B lines)
+        # them (each tile's wait drops this CU's L1 again, see ``_wait_rows``)
         memory_fence(order="acquire", scope="sys")
         _tile_loop(
             thread_index,

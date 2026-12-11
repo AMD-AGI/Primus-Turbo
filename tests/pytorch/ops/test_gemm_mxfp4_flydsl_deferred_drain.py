@@ -138,7 +138,9 @@ def _isa(tmp_path, defer, shape, build=_BUILD, args=(), all_modules=False):
         check=True,
         cwd=tmp_path,
     )
-    found = sorted(os.path.join(d, f) for d, _, fs in os.walk(tmp_path) for f in fs if f == "22_final_isa.s")
+    found = sorted(
+        os.path.join(d, f) for d, _, fs in os.walk(tmp_path) for f in fs if f.endswith("_final_isa.s")
+    )
     if all_modules:  # the scale preshuffle and the GEMM are separate modules
         assert found, found
         return "\n".join(open(p).read() for p in found)

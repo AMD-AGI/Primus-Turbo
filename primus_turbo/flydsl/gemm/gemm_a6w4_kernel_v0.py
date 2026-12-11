@@ -22,6 +22,8 @@ FLUX copy of FlyDSL v0.2.4's kernels/gemm/mxfp4_preshuffle.py, used for the A6W4
 (FLUX_FP4_FPROP_CAST=a6w4) through `gemm_a6w4`. Installed as
 primus_turbo/flydsl/gemm/gemm_a6w4_kernel.py."""
 
+from types import MappingProxyType
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import fly
@@ -40,7 +42,9 @@ from flydsl.expr.typing import (
 )
 from flydsl.expr.typing import Vector as Vec
 
-_A_ELEM = {"fp4": Float4E2M1FN, "fp6": Float6E2M3FN, "fp8": Float8E4M3FN}
+from primus_turbo.flydsl.utils.launch_cache import run_launcher
+
+_A_ELEM = MappingProxyType({"fp4": Float4E2M1FN, "fp6": Float6E2M3FN, "fp8": Float8E4M3FN})
 
 
 def _scale_mma_atoms(a_dtype):
@@ -538,7 +542,8 @@ def gemm_a6w4(aq, wq, sa, sb, n, k, bias=None):
     ptr = lambda t: flyc.from_c_void_p(fx.Uint8, t.data_ptr())
     if bias is not None:
         bias = bias.to(torch.bfloat16).contiguous()
-    launch_gemm(
+    run_launcher(
+        launch_gemm,
         ptr(c),
         ptr(aq),
         ptr(wq),
