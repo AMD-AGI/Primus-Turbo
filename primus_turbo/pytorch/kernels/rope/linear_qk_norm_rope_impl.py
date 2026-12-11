@@ -61,6 +61,13 @@ def linear_qk_norm_rope_check(x, weight, bias, gamma_q, gamma_k, freqs_cos, freq
     T = x.numel() // x.shape[-1]
     qkv_like = x.new_empty((1, weight.shape[0])).expand(T, weight.shape[0])
     qk_rmsnorm_rope_across_heads_check(qkv_like, gamma_q, gamma_k, freqs_cos, freqs_sin, eps)
+    # Rows are taken batch-major (row t has position t % S), so an x with a sequence axis must have it second to last:
+    # a sequence-major [S, B, K] input would pass the row-count check and get the wrong RoPE positions.
+    if x.dim() >= 3 and x.shape[-2] != freqs_cos.shape[1]:
+        raise ValueError(
+            f"linear_qk_norm_rope: x.shape[-2] must be the sequence length S = {freqs_cos.shape[1]} (x is [..., S, K], "
+            f"batch-major), got x {tuple(x.shape)}"
+        )
 
 
 @torch.library.custom_op("primus_turbo::linear_qk_norm_rope_proj", mutates_args=(), device_types="cuda")
