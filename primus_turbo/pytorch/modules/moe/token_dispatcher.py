@@ -20,7 +20,7 @@ from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
     set_buffer_global_config,
 )
 from primus_turbo.pytorch.ops.moe.zero_ep_dispatch import (
-    ZeroEPDispatcher,
+    ZeroEPPool,
     zero_ep_combine_final,
     zero_ep_combine_post,
     zero_ep_dispatch_post,
@@ -408,19 +408,24 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
     on backward). See ``primus_turbo.pytorch.ops.moe.zero_ep_dispatch``.
 
     The received rows are already expert-contiguous, so there is no permute: the dispatched input
-    is the receive region itself, [recv_rows, hidden] with rows past ``sum(tokens_per_expert)``
-    stale; ``tokens_per_expert`` (int64) stays on the device and ``permuted_probs`` is fp32
-    [recv_rows]. The experts must apply the probs and leave the trailing rows alone (as with
-    DeepEP's worst-case token counts). Expert-parallel only (no TP), bf16, and one dispatch in flight
-    per instance: its backward runs before the next forward (no pipeline schedule with several
-    micro-batches in flight).
+    is a payload slot of the group's shared ``ZeroEPPool``, [capacity, hidden] with rows past
+    ``sum(tokens_per_expert)`` stale; ``tokens_per_expert`` (int64) stays on the device and
+    ``permuted_probs`` is fp32 [capacity]. The experts must apply the probs and leave the trailing
+    rows alone (as with DeepEP's worst-case token counts). Expert-parallel only (no TP) and bf16.
+    Every instance with the same shape on the group shares one pool, and any number of dispatches
+    may be in flight (layers, pipeline micro-batches); each holds its slots until its backward.
 
     Args:
         hidden_size: row width of the dispatched tokens.
         max_tokens: most tokens of one dispatch on any rank.
         num_queues: SDMA queues (shared by every instance in the process).
-        recv_rows: rows of a receive region; None: the worst case. An overflow raises at the next
-            check (every ``overflow_check_interval`` dispatches, one host sync each).
+        recv_rows: rows of a payload slot, overriding capacity_factor.
+        overflow_check_interval: 0 (default): a dispatch that does not fit delivers nothing on every
+            rank, and the training loop finds it with ``zero_ep_overflow_check`` (skip the step,
+            ``zero_ep_grow_capacity``). n > 0: also raise at every n-th dispatch if one overflowed
+            (one host sync each).
+        capacity_factor: rows of a payload slot, as a multiple of the mean rows per rank
+            (max_tokens * router_topk).
     """
 
     def __init__(
@@ -432,20 +437,23 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
         max_tokens: int,
         num_queues: int = 16,
         recv_rows: Optional[int] = None,
-        overflow_check_interval: int = 64,
+        overflow_check_interval: int = 0,
+        capacity_factor: float = 1.5,
     ):
         super().__init__(num_experts, router_topk, ep_group, None, None)
         self.num_experts = num_experts
-        self.dispatcher = ZeroEPDispatcher(
+        self.pool = ZeroEPPool.get(
             ep_group,
             num_experts,
             router_topk,
             hidden_size,
             max_tokens,
-            num_queues=num_queues,
+            capacity_factor=capacity_factor,
             recv_rows=recv_rows,
+            num_queues=num_queues,
             combine=True,
         )
+        self.dispatcher = self.pool
         self.overflow_check_interval = overflow_check_interval
         self._dispatches = 0
         self.handle = None
@@ -481,7 +489,7 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
         ``_exec_dispatch_wait`` (e.g. a shared expert, in forward and in backward) runs on the CUs
         while the tokens move; see ``zero_ep_dispatch_post``."""
         self.handle = zero_ep_dispatch_post(
-            self.dispatcher,
+            self.pool,
             hidden_states.contiguous(),
             self.token_indices,
             token_probs.float().contiguous(),
@@ -493,10 +501,10 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
         recv_x, permuted_probs, self.tokens_per_expert, _ = zero_ep_dispatch_wait(self.handle)
         self._dispatches += 1
         if self.overflow_check_interval and self._dispatches % self.overflow_check_interval == 0:
-            if self.dispatcher.overflowed():
+            if self.pool.overflowed():
                 raise RuntimeError(
-                    f"ZeroEP: a dispatch needed more than recv_rows={self.dispatcher.recv_rows} rows "
-                    "on some rank; raise recv_rows"
+                    f"ZeroEP: a dispatch needed more than capacity={self.pool.capacity} rows on some "
+                    "rank; raise capacity_factor or recv_rows"
                 )
         return recv_x, permuted_probs
 

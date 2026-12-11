@@ -57,6 +57,14 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   per-kernel `llvm_cl_opts` (after v3.9.0); without it the backward is refused before launch.
 - `set_sr_seed` / `sr_step_seed`: a seed per rank and training step for MXFP4 stochastic rounding,
   reproducible after a resume ([#750](https://github.com/AMD-AGI/Primus-Turbo/pull/750)).
+- ZeroEP receives into a pool of slots shared by every layer of one shape on an expert-parallel
+  group (`ZeroEPPool`, which replaces `ZeroEPDispatcher`). A dispatch holds a payload slot of
+  `capacity` rows until its backward, so any number can be in flight (layers, pipeline-parallel
+  micro-batches), and the receive memory follows the dispatches in flight instead of two worst-case
+  regions per layer. The capacity defaults to 1.5× the mean rows per rank (`capacity_factor` or
+  `recv_rows` on `ZeroEPTokenDispatcher`). A dispatch over the capacity of any rank is dropped on
+  every rank alike, with zero outputs and gradients; `zero_ep_overflow_check()` before the optimizer
+  step finds it with one all-reduce, and `zero_ep_grow_capacity()` grows the pools.
 
 ### Performance
 
@@ -108,6 +116,10 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   ranges ([#746](https://github.com/AMD-AGI/Primus-Turbo/pull/746)).
 - Incremental builds: an edit to a header that only kernel sources include rebuilds their objects,
   and an unchanged tree no longer recompiles or relinks ([#748](https://github.com/AMD-AGI/Primus-Turbo/pull/748)).
+- ZeroEP with combine on more than four ranks: a receiver copied a token into its other rows there
+  without waiting for the rows of source ranks 4 to 7.
+- ZeroEP keeps the token rows of a dispatch or replay allocated until its wait; a temporary (the
+  replayed output gradient) could be reused while the copy engines still read it.
 
 ## v0.7.0 — 2026/11/18
 

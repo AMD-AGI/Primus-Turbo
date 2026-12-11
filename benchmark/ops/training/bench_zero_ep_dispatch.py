@@ -13,7 +13,8 @@ Per configuration, per epoch (max over ranks, mean over iterations):
   dispatch+gemm     dispatch, then the FC1 grouped GEMM on what arrived (one layer step)
   gemm              the grouped GEMM alone on the same operand (lower bound of dispatch+gemm)
 ZeroEP pipelines consecutive epochs (dispatch e + 1 is queued before the GEMM of e); "zeroep serial" runs
-them back to back. "deepep overlap" runs dispatch e + 1 on a second stream beside the GEMM of e.
+them back to back. "(dedup)" is the training path (one row per token and receiving rank, expanded
+there), alone and with the combine back; the pool's per-slot and total memory are printed too. "deepep overlap" runs dispatch e + 1 on a second stream beside the GEMM of e.
 """
 
 import argparse
@@ -24,7 +25,7 @@ import torch.distributed as dist
 
 import primus_turbo.pytorch as turbo
 from primus_turbo.pytorch.modules.moe.token_dispatcher import DeepEPTokenDispatcher
-from primus_turbo.pytorch.ops.moe.zero_ep_dispatch import ZeroEPDispatcher
+from primus_turbo.pytorch.ops.moe.zero_ep_dispatch import ZeroEPPool
 
 
 def timed(fn, iters, warmup, repeats=3):
@@ -107,7 +108,7 @@ def main():
             x, topk, probs = routing(bench.rank, T, args.experts, args.topk, args.hidden, bench.dev)
             if "zeroep" not in args.skip:
                 for Q in args.queues:
-                    bench.zeroep(T, Q, x, topk)
+                    bench.zeroep(T, Q, x, topk, probs.gather(1, topk).contiguous())
             if "deepep" not in args.skip:
                 bench.deepep(T, x, topk, probs)
             if "rccl" not in args.skip:
@@ -134,41 +135,75 @@ class Bench:
         if self.rank == 0:
             print(f"T={T:5d} {name:34s} {us:9.1f} us", flush=True)
 
-    def zeroep(self, T, Q, x, topk):
+    def zeroep(self, T, Q, x, topk, probs):
         a = self.args
-        d = ZeroEPDispatcher(self.group, a.experts, a.topk, a.hidden, max(a.tokens), num_queues=Q)
-        d.dispatch(x, topk)
-        r = d.wait()
+        mib = 2**-20
+        pool = ZeroEPPool(self.group, a.experts, a.topk, a.hidden, max(a.tokens), num_queues=Q, combine=False)
+        t = pool.dispatch(x, topk)
+        r = pool.wait(t)
         torch.cuda.synchronize()
         M = int(r.group_offs[-1])
         lens, offs, a_exact = r.group_lens.clone(), r.group_offs.clone(), r.x[:M].clone()
-        d.consumed(r.epoch)
+        pool.release(t)
         if self.rank == 0:
-            print(f"T={T:5d} zeroep operand rows {M} (buffer {d.recv_rows})", flush=True)
-        # What a capacity setting would give: rows of 1.1x the mean load per rank.
+            mem = pool.memory()
+            print(
+                f"T={T:5d} zeroep operand rows {M} (slot capacity {pool.capacity}, worst case {pool.worst_rows}; "
+                f"{mem['payload_slot_bytes'] * mib:.1f} MiB per payload slot, "
+                f"{mem['routing_slot_bytes'] * mib:.2f} MiB per routing slot)",
+                flush=True,
+            )
+        # What a tighter capacity would give: rows of 1.1x the mean load per rank.
         cap = int(1.1 * T * a.topk)
+        held = {}
 
-        def step(rows):
+        def step(rows, pipelined=True):
             def fn(i):
-                d.dispatch(x, topk)
-                rr = d.wait()
+                new = pool.dispatch(x, topk)
+                t, held["t"] = (held["t"], new) if pipelined else (new, None)
+                rr = pool.wait(t)
                 if rows is not None:
                     self.gemm(rr.x[:rows], rr.group_lens, rr.group_offs)
-                d.consumed(rr.epoch)
+                pool.release(t)
 
             return fn
 
         tag = f"zeroep q{Q}"
-        self.report(f"{tag} dispatch serial", T, step(None))
-        d.dispatch(x, topk)
+        self.report(f"{tag} dispatch serial", T, step(None, pipelined=False))
+        held["t"] = pool.dispatch(x, topk)
         self.report(f"{tag} dispatch pipelined", T, step(None))
         self.report(f"{tag} dispatch+gemm (exact M)", T, step(M))
-        self.report(f"{tag} dispatch+gemm (whole buffer)", T, step(d.recv_rows))
-        self.report(f"{tag} dispatch+gemm (cap 1.1x)", T, step(cap))
-        rr = d.wait()
-        d.consumed(rr.epoch)
-        torch.cuda.synchronize()
-        d.destroy()
+        self.report(f"{tag} dispatch+gemm (whole slot)", T, step(pool.capacity))
+        self.report(f"{tag} dispatch+gemm (cap 1.1x)", T, step(min(cap, pool.capacity)))
+        pool.wait(held["t"])
+        pool.release(held.pop("t"))
+        total = pool.memory()["total_bytes"]
+        pool.destroy()
+
+        # The training path: one row per (token, receiving rank), expanded there, and the combine back.
+        cpool = ZeroEPPool(self.group, a.experts, a.topk, a.hidden, max(a.tokens), num_queues=Q)
+
+        def round_trip(combine):
+            def fn(i):
+                t = cpool.dispatch(x, topk, probs)
+                rr = cpool.wait(t)
+                if combine:
+                    cpool.combine(rr.x, t)
+                cpool.release(t)
+
+            return fn
+
+        self.report(f"{tag} dispatch (dedup)", T, round_trip(False))
+        self.report(f"{tag} dispatch+combine (dedup)", T, round_trip(True))
+        if self.rank == 0:
+            mem = cpool.memory()
+            print(
+                f"T={T:5d} zeroep pool memory per rank: {total * mib:.0f} MiB dispatch-only, "
+                f"{mem['total_bytes'] * mib:.0f} MiB with combine ({mem['payload_slots']} payload slots, "
+                f"{mem['combine_bytes'] * mib:.0f} MiB combine buffers)",
+                flush=True,
+            )
+        cpool.destroy()
         if Q == a.queues[-1]:
             self.report("gemm alone (exact M)", T, lambda i: self.gemm(a_exact, lens, offs))
 

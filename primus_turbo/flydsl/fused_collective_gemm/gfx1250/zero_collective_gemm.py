@@ -31,7 +31,7 @@ ZeroEP does (``csrc/kernels/zero_collective``):
 A join kernel after the GEMM waits until this rank's copies have completed, so the caller may reuse
 ``a`` and the staging buffer is free once the stream moves on. On every rank, issue all calls on one
 group in the same stream order, as for the other fused collective GEMMs. Set ``HSA_ENABLE_SDMA=0``:
-ROCr's own SDMA copies share the engines (see ``ZeroEPDispatcher``).
+ROCr's own SDMA copies share the engines (see ``ZeroEPPool``).
 """
 
 import torch

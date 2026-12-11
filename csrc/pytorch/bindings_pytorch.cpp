@@ -369,21 +369,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // ********* ZeroEP (SDMA expert-parallel dispatch) *********
     auto zero_ep_module =
         m.def_submodule("zero_ep", "ZeroEP: MoE dispatch over user-mode SDMA queues");
-    pybind11::class_<zero_ep::Dispatcher>(zero_ep_module, "Dispatcher")
+    pybind11::class_<zero_ep::Engine>(zero_ep_module, "Engine")
         .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                            const std::vector<int64_t> &, const std::vector<int64_t> &,
-                            const std::vector<int64_t> &, int64_t>())
-        .def("dispatch", &zero_ep::Dispatcher::dispatch)
-        .def("replay", &zero_ep::Dispatcher::replay)
-        .def("wait", &zero_ep::Dispatcher::wait)
-        .def("permuted_probs", &zero_ep::Dispatcher::permuted_probs)
-        .def("combine", &zero_ep::Dispatcher::combine)
-        .def("combine_post", &zero_ep::Dispatcher::combine_post)
-        .def("combine_final", &zero_ep::Dispatcher::combine_final)
-        .def("consumed", &zero_ep::Dispatcher::consumed)
-        .def("overflow_flag", &zero_ep::Dispatcher::overflow_flag)
-        .def("destroy", &zero_ep::Dispatcher::destroy)
-        .def_static("ctrl_bytes", &zero_ep::Dispatcher::ctrl_bytes);
+                            const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t>())
+        .def("add_routing_slots", &zero_ep::Engine::add_routing_slots)
+        .def("add_payload_slots", &zero_ep::Engine::add_payload_slots)
+        .def("reset_payload_slots", &zero_ep::Engine::reset_payload_slots)
+        .def("num_routing_slots", &zero_ep::Engine::num_routing_slots)
+        .def("num_payload_slots", &zero_ep::Engine::num_payload_slots)
+        .def("dispatch", &zero_ep::Engine::dispatch)
+        .def("replay", &zero_ep::Engine::replay)
+        .def("wait", &zero_ep::Engine::wait)
+        .def("permuted_probs", &zero_ep::Engine::permuted_probs)
+        .def("combine_post", &zero_ep::Engine::combine_post)
+        .def("combine_final", &zero_ep::Engine::combine_final)
+        .def("release", &zero_ep::Engine::release)
+        .def("overflow_flag", &zero_ep::Engine::overflow_flag)
+        .def("destroy", &zero_ep::Engine::destroy)
+        .def_static("routing_slot_bytes", &zero_ep::Engine::routing_slot_bytes)
+        .def_static("payload_signal_bytes", &zero_ep::Engine::payload_signal_bytes)
+        .def_static("combine_ctrl_bytes", &zero_ep::Engine::combine_ctrl_bytes);
 
     // ********* Zero* collective GEMMs (device-issued SDMA pushes) *********
     auto zero_collective_module =
