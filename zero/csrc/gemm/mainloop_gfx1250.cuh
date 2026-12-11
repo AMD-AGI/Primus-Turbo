@@ -99,6 +99,10 @@ template <class Cfg> struct Mainloop {
 #pragma unroll
                 for (int i = 0; i < Cfg::kWarpN / 16; ++i)
                     bf.t[i] = hk::load_operand<Cfg::kTileN>(bs, b_r0 + 16 * i);
+                // all of the slab's operand reads go out ahead of its WMMAs: left alone, the
+                // scheduler sinks each B read to just before its four WMMAs, into one register,
+                // and every four WMMAs wait out a full LDS round trip
+                __builtin_amdgcn_sched_barrier(0);
                 hk::mma_ABt<Cfg::kReuse>(acc, af, bf);
             }
         }
