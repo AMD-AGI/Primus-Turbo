@@ -164,9 +164,11 @@ std::vector<at::Tensor> quantize_mxfp4_dual_meta(
     const bool shuffle_colwise, const int64_t scale_rounding_mode) {
     using namespace primus_turbo::detail;
 
-    // Sizes are SymInts, so the op traces with a dynamic token count (M) under torch.compile instead of
-    // specializing on it; the divisibility checks become guards on the symbolic size.
-    const auto cdiv = [](const c10::SymInt &a, int64_t b) -> c10::SymInt { return (a + (b - 1)) / b; };
+    // Sizes are SymInts, so the op traces with a dynamic token count (M) under torch.compile
+    // instead of specializing on it; the divisibility checks become guards on the symbolic size.
+    const auto cdiv = [](const c10::SymInt &a, int64_t b) -> c10::SymInt {
+        return (a + (b - 1)) / b;
+    };
 
     PRIMUS_TURBO_CHECK(input.scalar_type() == at::kBFloat16 || input.scalar_type() == at::kHalf,
                        "Input must be BFloat16 or Half");
@@ -204,12 +206,12 @@ std::vector<at::Tensor> quantize_mxfp4_dual_meta(
     // The same checks as the kernel's: the shuffled outputs are [M, N_pad / 2] and [N, M_pad / 2],
     // whose widths are whole 128-element paddings, so only the row counts constrain the shuffle.
     if (shuffle_rowwise) {
-        TORCH_SYM_CHECK((M % MXFP4_SHUFFLE_BN).sym_eq(0), "M must be divisible by ", MXFP4_SHUFFLE_BN,
-                        " for shuffled rowwise FP4. But got M=", M);
+        TORCH_SYM_CHECK((M % MXFP4_SHUFFLE_BN).sym_eq(0), "M must be divisible by ",
+                        MXFP4_SHUFFLE_BN, " for shuffled rowwise FP4. But got M=", M);
     }
     if (shuffle_colwise) {
-        TORCH_SYM_CHECK((N % MXFP4_SHUFFLE_BN).sym_eq(0), "N must be divisible by ", MXFP4_SHUFFLE_BN,
-                        " for shuffled colwise FP4. But got N=", N);
+        TORCH_SYM_CHECK((N % MXFP4_SHUFFLE_BN).sym_eq(0), "N must be divisible by ",
+                        MXFP4_SHUFFLE_BN, " for shuffled colwise FP4. But got N=", N);
     }
 
     const auto meta_bytes = at::TensorOptions().dtype(at::kByte).device(at::kMeta);

@@ -578,19 +578,25 @@ _MXFP8_DUAL_FLYDSL_OUT_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 def _check_mxfp8_dual_flydsl_operands(x, out_dtype):
     """Raises ``ValueError`` for operands ``quantize_mxfp8_dual_flydsl_impl`` does not take (in the op and its fake)."""
     if torch.cuda.is_available() and is_gfx1250():  # the fake also runs on hosts without a GPU
-        raise ValueError("quantize_mxfp8_dual_flydsl_impl: the FlyDSL dual quantize runs on CDNA4, not gfx1250")
+        raise ValueError(
+            "quantize_mxfp8_dual_flydsl_impl: the FlyDSL dual quantize runs on CDNA4, not gfx1250"
+        )
     if x.dtype not in (torch.bfloat16, torch.float16) or x.dim() not in (2, 3):
         raise ValueError(
             "quantize_mxfp8_dual_flydsl_impl: x must be a 2D [M, K] or 3D [B, M, K] bf16 / fp16 tensor, "
             f"got a {x.dim()}D {x.dtype} tensor"
         )
     if out_dtype not in _MXFP8_DUAL_FLYDSL_OUT_DTYPES:
-        raise ValueError(f"quantize_mxfp8_dual_flydsl_impl: out_dtype must be float8_e4m3fn or float8_e5m2, got {out_dtype}")
+        raise ValueError(
+            f"quantize_mxfp8_dual_flydsl_impl: out_dtype must be float8_e4m3fn or float8_e5m2, got {out_dtype}"
+        )
     if x.device.type not in ("cuda", "meta"):  # meta: the fake called on meta tensors
         raise ValueError(f"quantize_mxfp8_dual_flydsl_impl: x must be on a GPU, got device {x.device}")
 
 
-@torch.library.custom_op("primus_turbo::quantize_mxfp8_dual_flydsl_impl", mutates_args=(), device_types="cuda")
+@torch.library.custom_op(
+    "primus_turbo::quantize_mxfp8_dual_flydsl_impl", mutates_args=(), device_types="cuda"
+)
 def quantize_mxfp8_dual_flydsl_impl(
     x: torch.Tensor,
     out_dtype: torch.dtype,
@@ -1137,18 +1143,24 @@ def _mxfp4_dual_extents(R, C):
 def _check_mxfp4_dual_flydsl_operands(x, out_dtype):
     """Raises ``ValueError`` for operands ``quantize_mxfp4_dual_flydsl_impl`` does not take (in the op and its fake)."""
     if torch.cuda.is_available() and is_gfx1250():  # the fake also runs on hosts without a GPU
-        raise ValueError("quantize_mxfp4_dual_flydsl_impl: the FlyDSL dual quantize runs on CDNA4, not gfx1250")
+        raise ValueError(
+            "quantize_mxfp4_dual_flydsl_impl: the FlyDSL dual quantize runs on CDNA4, not gfx1250"
+        )
     if x.dtype != torch.bfloat16 or x.dim() != 2:
         raise ValueError(
             f"quantize_mxfp4_dual_flydsl_impl: x must be a 2D bf16 tensor, got a {x.dim()}D {x.dtype} tensor"
         )
     if out_dtype != torch.float4_e2m1fn_x2:
-        raise ValueError(f"quantize_mxfp4_dual_flydsl_impl: out_dtype must be float4_e2m1fn_x2, got {out_dtype}")
+        raise ValueError(
+            f"quantize_mxfp4_dual_flydsl_impl: out_dtype must be float4_e2m1fn_x2, got {out_dtype}"
+        )
     if x.device.type not in ("cuda", "meta"):  # meta: the fake called on meta tensors
         raise ValueError(f"quantize_mxfp4_dual_flydsl_impl: x must be on a GPU, got device {x.device}")
 
 
-@torch.library.custom_op("primus_turbo::quantize_mxfp4_dual_flydsl_impl", mutates_args=(), device_types="cuda")
+@torch.library.custom_op(
+    "primus_turbo::quantize_mxfp4_dual_flydsl_impl", mutates_args=(), device_types="cuda"
+)
 def quantize_mxfp4_dual_flydsl_impl(
     x: torch.Tensor,
     out_dtype: torch.dtype,
