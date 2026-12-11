@@ -98,8 +98,11 @@ The gated activation is SiLU-SwiGLU by default (both halves clamped to ±10). Th
 (`fused_mega_moe`, `fused_mega_moe_stage2`, `fused_mega_moe_fp8_stage2`) also takes an
 `activation=GLUActivation(...)`, computing `g * sigmoid(alpha * g) * (u + glu_offset)` on the clamped
 halves. `GLUActivation.swigluoai()` is MiniMax-M3's `swigluoai` (Megatron's `quick_geglu`): alpha
-1.702, offset 1, gate clamped from above only, up clamped to ±7. The spec is a compile-time constant
-of the kernels, so it has no runtime cost, and the default reproduces the SiLU kernels bit for bit.
+1.702, offset 1, gate clamped from above only, up clamped to ±7. `GLUActivation.situ()` is Kimi's
+SiTU: no hard clamp, each half's linear factor soft-clamped to `b * tanh(x / b)` (beta 4 on the gate,
+whose sigmoid still sees the gate itself, linear_beta 25 on up); only the gfx1250 BF16 kernels compute
+it. The spec is a compile-time constant of the kernels, so it has no runtime cost, and the default
+reproduces the SiLU kernels bit for bit.
 
 The staged ops (`fused_mega_moe_stage2`, `fused_mega_moe_fp8_stage2`) also take per-expert biases,
 `fc1_bias` [E_local, 2I] and `fc2_bias` [E_local, H], with Megatron's TEGroupedMLP semantics:
@@ -138,19 +141,31 @@ six GEMM stages of one step:
 | L1 forward | dispatch + GEMM, NT | dispatch `x`, FC1 (gate-up) GEMM |
 | L2 forward | GEMM + combine, NT | FC2 (down) GEMM, combine, top-k reduce |
 | L2 dgrad | dispatch + GEMM, NN | dispatch `dy`, FC2 dgrad |
-| dW2 | variable-K GEMM | reads the dispatched `dy` in place, no communication of its own |
+| dW2 | variable-K GEMM | reads the dispatched `dy` left in the symmetric buffer, no communication of its own |
 | L1 dgrad | GEMM + combine, NN | FC1 dgrad, combine, top-k reduce with the routing-weight gradient |
 | dW1 | variable-K GEMM | reads `x` re-dispatched during the L1 dgrad |
 
 - **Weights as stored:** the forward GEMMs read `w1` / `w2` in NT and the dgrads in NN, so no
   weight is transposed.
-- **dW2:** the dispatched `dy` stays in the symmetric buffer until the next dispatch, and the
-  variable-K GEMM reads it in pool order through the pool's row table instead of gathering it.
+- **dW2:** the dispatched `dy` stays in the symmetric buffer until the next dispatch.
 - **dW1:** `x` is needed again at every rank. Peer copies on a side stream push it into a second
-  receive buffer while the L1 dgrad + combine runs, instead of a dispatch exposed after it; the
-  variable-K GEMM then reads it through the same row table.
+  receive buffer while the L1 dgrad + combine runs, instead of a dispatch exposed after it.
+- **wgrad kernel:** both wgrads copy the dispatched operand into pool order through the pool's row
+  table (`index_select`, one `[pool rows, hidden]` bf16 buffer per wgrad) and run the shared grouped
+  variable-K GEMM (`GroupedGEMMVariableKFlyDSLBackend`) with its tuned tables. Shapes that backend
+  does not take, and an empty pool, run the Mega variable-K kernel, which reads the operand through
+  the row table itself.
 - **Shapes:** NT weights, hidden and intermediate multiples of 64 and at least 128 (the tiles take K
   in k-tiles of 128, or 64 when 128 does not divide it, at least two).
+- **Gathered A:** the dispatch + GEMM tiles (L1 forward, L2 dgrad) copy their A rows from the
+  dispatch token buffer with `global_load_async_to_lds_b128`, one per 16 rows of a 256-row tile. These
+  kernels use more than 256 VGPRs, and the compiler may switch the VGPR MSBs (`s_set_vgpr_msb`) right
+  behind such a load without waiting for it to read its operands; on MI455X the load then reads its
+  address from the wrong VGPRs, in some runs only (rows 192-255 of a tile at k-tiles of 128). The tile
+  waits for the operand reads (`s_wait_alu depctr_vm_vsrc(0)`) after the row-index loads, after each
+  k-tile's group of loads, and after every load of the first k-tile, where the switch also falls between
+  two loads of a group. `test_dispatch_gemm_isa_waits_for_operand_reads` checks the compiled code. The
+  waits cost +0.04% on a fused step at EP1 (DeepSeek-V3 shape, 8192 tokens).
 - **`main_grad`:** with `fuse_wgrad_accum_pattern="megatron"` the variable-K GEMMs add into the
   bf16 `main_grad` directly, for weights whose output shape is a whole number of their output tiles.
 

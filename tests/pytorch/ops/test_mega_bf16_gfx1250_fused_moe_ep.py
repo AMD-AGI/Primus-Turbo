@@ -29,7 +29,6 @@ from torch.testing._internal.common_utils import (
 )
 
 import primus_turbo.pytorch  # noqa: F401
-from primus_turbo.flydsl.utils.glu_activation import GLUActivation
 from primus_turbo.pytorch.core.utils import is_gfx1250
 
 if not is_gfx1250():
@@ -46,6 +45,7 @@ from tests.pytorch.ops.mega_gfx1250_ep_utils import (  # noqa: E402
     poison_mega_heap,
 )
 from tests.pytorch.ops.test_mega_bf16_gfx1250_fused_moe import (  # noqa: E402
+    ACTIVATIONS,
     _reference,
     _snr,
 )
@@ -92,7 +92,7 @@ class FusedMegaMoEGfx1250EPTest(MultiProcContinuousTest):
         group, rank = dist.group.WORLD, self.rank
         num_experts = experts_per_rank * self.world_size
         num_tokens += token_step * rank
-        activation = GLUActivation.swigluoai() if activation == "swigluoai" else None
+        activation = ACTIVATIONS[activation]
         gen = torch.Generator(device=self.device).manual_seed(1234 + rank)
 
         def randn(*shape, scale=1.0):
@@ -163,6 +163,11 @@ class FusedMegaMoEGfx1250EPTest(MultiProcContinuousTest):
     def test_staged_bias_gpt_oss(self):
         # GPT-OSS-20B: 64-wide k-tiles, ragged N; wide L1 weights put the clamp in play
         self._run(1024, 2880, 2880, 8, 4, activation="swigluoai", staged=True, bias=True, l1_gain=5.0)
+
+    @skip_if_lt_x_gpu(2)
+    def test_situ_kimi_topk(self):
+        # Kimi's SiTU at its top-k 16; wide L1 weights put the gate past its tanh bound
+        self._run(1024, 2048, 1408, 16, 16, activation="situ", l1_gain=5.0)
 
 
 if __name__ == "__main__":

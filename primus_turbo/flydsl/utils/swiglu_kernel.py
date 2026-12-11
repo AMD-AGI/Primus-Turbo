@@ -42,6 +42,7 @@ from primus_turbo.flydsl.utils.buffer_ops import (
 from primus_turbo.flydsl.utils.glu_activation import (
     GLUActivation,
     activation_constexpr,
+    clamp_only,
 )
 from primus_turbo.flydsl.utils.prims import ld, st
 
@@ -98,7 +99,7 @@ def _load_gate_up(acc_rsrc, bias_rsrc, t2e_rsrc, m, row_base, col, I: int, BM: i
 def _make_swiglu(
     I: int, with_scale: bool, BM: int, grid_x: int, block_threads: int, act: tuple, with_bias: bool = False
 ):
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp = clamp_only(act, "swiglu kernel")
     two_I = 2 * I
     cols_per_block = _VEC * block_threads
     assert I % _VEC == 0, f"I={I} not divisible by vec width {_VEC}"
@@ -167,7 +168,7 @@ def _make_swiglu_bwd(
     act: tuple,
     with_bias: bool = False,
 ):
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp = clamp_only(act, "swiglu backward kernel")
     two_I = 2 * I
     # Gate reduction folds all I columns per row; block spans multiple warps.
     if with_gate:

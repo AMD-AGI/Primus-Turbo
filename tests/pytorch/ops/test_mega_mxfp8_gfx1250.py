@@ -181,6 +181,9 @@ def check_stages(group, T, H, I, E, topk, seed, skew=False):
         _eq(y, _fold(gemm(act, W2), h, T), "y")
         _eq(dx, _fold(gemm(g, W1t), h, T), "dx")
         _eq(gtw, _gate_scatter(gp, h, T, topk), "grad_topk_weights")
+    # The dispatch writes into its peers' receive buffer without waiting for them to finish reading the last one;
+    # in a step a combine stands between two dispatches, here nothing does but this barrier.
+    torch.distributed.barrier(group=group)
     dy_col = MX._send(dy, h)[2:]  # the backward's own dispatch of dy, again (same pool)
     for got, want, what in zip(_cols(dy_col, P), _ref_cols(dy_recv, h), ("dy columns", "dy column scales")):
         _eq(got, want, what)
