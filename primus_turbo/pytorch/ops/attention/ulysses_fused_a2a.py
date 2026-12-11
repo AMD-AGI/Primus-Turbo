@@ -26,7 +26,9 @@ from primus_turbo.flydsl.fused_collective_gemm.a2a_gemm_kernel import (
 from primus_turbo.flydsl.fused_collective_gemm.gemm_a2a_kernel import (
     gemm_a2a,
     gemm_a2a_bank_bytes,
+    gemm_a2a_fwd_bm,
 )
+from primus_turbo.flydsl.fused_collective_gemm.launch_config import launch_overrides
 from primus_turbo.flydsl.fused_collective_gemm.workspace import (
     get_collective_gemm_workspace,
 )
@@ -49,9 +51,8 @@ class GemmA2ATuning:
     """Launch knobs of a GemmA2A (forward QKV, backward o_proj); ``None`` keeps the default.
 
     Attributes:
-        BM: GEMM tile rows (forward QKV: 256 from 3 waves of 256-row tiles on, else 128; backward
-            o_proj: 256). Smaller tiles finish, and get pulled, earlier, but 256-row tiles run ~15 %
-            faster: they pay once the GEMM outweighs the first wave and the last-wave tail.
+        BM: GEMM tile rows (forward QKV: ``gemm_a2a_fwd_bm``; backward o_proj: 256). Smaller tiles
+            finish, and get pulled, earlier, but 256-row tiles run ~15 % faster.
         num_lead: GEMM blocks dispatched ahead of the pull blocks (CU count, one wave).
         num_pull_cu: pull blocks queued after the lead wave (16; forward QKV 24; backward o_proj at
             n = 2: 8). With one peer, 12+ pull blocks keep the link saturated with remote reads that
@@ -91,10 +92,13 @@ class A2AGemmTuning:
     wgrad_at: Optional[int] = None
 
 
-def _launch_kwargs(tuning, **defaults):
-    if tuning is None:
-        return defaults
-    return {**defaults, **{k: v for k, v in asdict(tuning).items() if v is not None}}
+def _launch_kwargs(tuning, kernel, shape, **defaults):
+    """The op's defaults, then the rules of ``PRIMUS_TURBO_FUSED_GEMM_CONFIG`` (see
+    ``launch_config``), then the call's ``tuning``."""
+    kw = {**defaults, **launch_overrides(kernel, **shape)}
+    if tuning is not None:
+        kw.update({k: v for k, v in asdict(tuning).items() if v is not None})
+    return kw
 
 
 def _rank_major_concat_rows(hq, hkv, d, n, device):
@@ -143,11 +147,8 @@ def _qkv_gemm_a2a_forward(x, w_qkv, hq, hkv, d, group, qkv_format, weight_layout
     q, k, v = (torch.empty(seq * b, h // n, d, dtype=x.dtype, device=x.device) for h in (hq, hkv, hkv))
     workspace = get_collective_gemm_workspace(group, gemm_a2a_bank_bytes(M, N, 256))
     G, nq, nk, nv = _qkv_rank_block(hq, hkv, d, n, weight_layout)
-    # 256-row tiles run ~15 % faster but double the first wave the pulls wait behind and the last-wave
-    # tail: they pay from ~3 waves on (GLM-4.7 CP8 3.5 waves 638 -> 557 us; MiniMax-M2.5 CP8 2 waves
-    # 253 -> 274 us, Qwen3-30B 2.5 waves 428 -> 446 us)
     num_cus = torch.cuda.get_device_properties(x.device).multi_processor_count
-    BM = 256 if -(-M // 256) * -(-N // 256) >= 3 * num_cus else 128
+    BM = gemm_a2a_fwd_bm(M, N, hidden, n, num_cus)
     gemm_a2a(
         a,
         w,
@@ -162,7 +163,14 @@ def _qkv_gemm_a2a_forward(x, w_qkv, hq, hkv, d, group, qkv_format, weight_layout
         seq_local=s_local,
         qkv_format=qkv_format,
         flag_region=REGION_QKV_GEMM_A2A,
-        **_launch_kwargs(tuning, BM=BM, num_pull_cu=24, num_tail_pull=8),
+        **_launch_kwargs(
+            tuning,
+            "gemm_a2a",
+            dict(num_ranks=n, M=M, N=N, K=hidden, wgrad=False),
+            BM=BM,
+            num_pull_cu=24,
+            num_tail_pull=8,
+        ),
     )
     return tuple(t.view(*shape, *t.shape[1:]) for t in (q, k, v))
 
@@ -203,7 +211,9 @@ def _qkv_backward(ctx, dq, dk, dv):
         layout="nn",
         groups=G,
         wgrad=(x2d, dw_rank_major) if fused_wgrad else None,
-        **_launch_kwargs(ctx.bwd_tuning),
+        **_launch_kwargs(
+            ctx.bwd_tuning, "a2a_gemm", dict(num_ranks=n, M=M, N=hidden, K=K, wgrad=fused_wgrad)
+        ),
     )
     dw = None
     if need_dw:
@@ -302,7 +312,7 @@ def _o_gemm_forward(o, w_o, residual, group, qkv_format, save_o, tuning=None):
         seq_local=s_local,
         qkv_format=qkv_format,
         flag_region=REGION_O_A2A_GEMM,
-        **_launch_kwargs(tuning),
+        **_launch_kwargs(tuning, "a2a_gemm", dict(num_ranks=n, M=M, N=N, K=K, wgrad=False)),
     )
     return y.view(y_shape), o_gathered
 
@@ -330,7 +340,13 @@ def _o_gemm_dgrad(dy2d, w_o, group, heads, d, s_local, b, qkv_format, wgrad=None
         qkv_format=qkv_format,
         flag_region=REGION_O_GEMM_A2A,
         wgrad=None if wgrad is None else (dy2d, *wgrad),
-        **_launch_kwargs(tuning, BM=256, num_pull_cu=8 if n == 2 else 16),
+        **_launch_kwargs(
+            tuning,
+            "gemm_a2a",
+            dict(num_ranks=n, M=M, N=K, K=w_o.shape[0], wgrad=wgrad is not None),
+            BM=256,
+            num_pull_cu=8 if n == 2 else 16,
+        ),
     )
     shape = (seq, b) if qkv_format == "sbhd" else (b, seq)
     return do.view(*shape, heads, d)
