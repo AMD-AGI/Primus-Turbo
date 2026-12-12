@@ -63,3 +63,7 @@
   cost ~4-5 us each). With per-peer weight segments N x K above ~32 MiB (deepseek-v3 o_proj, 56 MiB)
   the rotated peer order costs the GEMM itself 6-30 us (a wave reads several segments at once): keep
   the plain chunk-major order there.
+- (2026-12-12) Do not put a need-ordered (staggered) link on two SDMA queues that alternate pieces: it
+  hides the per-piece FENCE drain (fcomm -20 us) but the two copies split the link, so the head piece a
+  wave waits on lands later and a2a_gemm got 3-10% slower on one-wave shapes. Keep one copy in flight
+  per link; arrival order matters more than total transfer time there.
