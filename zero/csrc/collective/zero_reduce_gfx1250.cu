@@ -161,7 +161,9 @@ template <class T, int W> void launch_r(const ReduceArgs &a, int blocks, hipStre
     }
 }
 
-constexpr int kDefaultBlocks = 32;
+// ~66 GB/s of local traffic per workgroup: 128 keep ahead of the arrivals (~2.3 TB/s at R = 4) with a
+// short tail, and finish early enough that a concurrent GEMM loses less than with fewer
+constexpr int kDefaultBlocks = 128;
 
 } // namespace
 

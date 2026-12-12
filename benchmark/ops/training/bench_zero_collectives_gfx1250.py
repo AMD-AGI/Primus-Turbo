@@ -71,8 +71,9 @@ def bw(op, m, R, t_us):
 
 
 class Bench:
-    def __init__(self, group, max_send):
+    def __init__(self, group, max_send, rs_cus=None):
         self.g = group
+        self.rs_cus = rs_cus
         self.R, self.rank = group.size(), group.rank()
         # one symmetric buffer for every sym / inplace out (the largest is the AG out, R * max_send)
         self.sym = zero_symmetric_empty((self.R * max_send,), torch.uint8, group)
@@ -113,7 +114,7 @@ class Bench:
                     fns[p] = lambda: zero_all_to_all(x, g, out=sym_out)
         else:
             fns["rccl"] = lambda: dist.reduce_scatter_tensor(out, x, group=g)
-            fns["zero"] = lambda: zero_reduce_scatter(x, g, out=out)
+            fns["zero"] = lambda: zero_reduce_scatter(x, g, out=out, num_cus=self.rs_cus)
         return fns
 
     def point(self, label, op, m, paths):
@@ -211,6 +212,7 @@ def main():
     p.add_argument("--sizes-mib", nargs="+", type=float, default=[1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024])
     p.add_argument("--ops", nargs="+", default=["ag", "rs", "a2a"])
     p.add_argument("--paths", nargs="+", default=["push", "pull", "sym", "inplace"])
+    p.add_argument("--rs-cus", type=int, help="zero_reduce_scatter num_cus (default: the op's)")
     p.add_argument("--json")
     args = p.parse_args()
     dist.init_process_group("nccl")
@@ -219,7 +221,7 @@ def main():
     g = dist.group.WORLD
     R = g.size()
     max_send = int(max(args.sizes_mib + [512]) * 2**20)
-    b = Bench(g, max_send)
+    b = Bench(g, max_send, args.rs_cus)
     if rank == 0:
         print(f"R={R}, bf16, us (median, max over ranks); paths {args.paths}", flush=True)
     if "sweep" in args.suite:
