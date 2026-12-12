@@ -331,6 +331,7 @@ def _launch_dispatch_gemm_nt(
                 _addr(arg_norm_dw_partial),
                 HIDDEN,
                 HAS_DW,
+                live,
             )
             block_ready = _addr(arg_norm_block_ready)
             # every wave's dl2 stores retire before the count; two rendezvous, which LLVM would fold
