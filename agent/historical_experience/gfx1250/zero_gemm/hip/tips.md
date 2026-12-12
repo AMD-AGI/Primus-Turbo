@@ -35,3 +35,9 @@
   queues, so with (R-1) * chunks <= Q every piece runs concurrently on its own engine; a per-link piece
   order only exists if a link's pieces share one queue, and each extra sequential piece costs ~4-6 us
   (copy drain before its FENCE). One engine per link already saturates the link (chunks 1 vs 2: same fcomm).
+- (2026-12-12) a2a + GEMM when all tiles fit one wave: every tile needs every peer's segment, so
+  concurrent pieces make all ~ fcomm + (R-1)/R fgemm. Stagger instead: chunk c's tiles walk the peers
+  from rank + 1 + c % (R - 1), and each link sends its pieces serially on one queue in the receiver's
+  order of need (needs chunks = R - 1, i.e. uneven row splits: ceil(c B / C) starts). fcomm grows by
+  the per-piece fences (+15 us) but one-wave shapes gain 3-12%. Keep per-K-block address math on the
+  loading wave trivial: a div/mod segment walk for A and B cost the multi-wave shapes 1-2%.

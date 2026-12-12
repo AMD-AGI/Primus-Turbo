@@ -6,7 +6,8 @@
 
 // One post: a kernel with one block per SDMA queue. Block i waits until its engine finished the
 // previous post (the FENCE that ends every post writes the post's sequence number into done[i]),
-// then writes the packets of its pieces, (j, c) = piece i, i + Q, ... of the chunk-major list:
+// then writes the packets of its pieces, (j, c) = piece i, i + Q, ... of the chunk-major list
+// (per_link: every piece of peer i, in the Push's order):
 //   [POLL_REGMEM poll[j] + 8 c == / >= poll_ref]             with polls
 //   COPY_LINEAR x ceil(chunk_bytes / kMaxCopyBytes)          src[j] -> dst[j] (none: a signal)
 //   [FENCE flag value -> flag[j] + 8 c]                      with flags
@@ -52,12 +53,30 @@ __host__ __device__ __forceinline__ uint64_t piece_dwords(bool poll, bool fence,
     return (poll ? kPollDwords : 0) + (uint64_t) pieces * kCopyDwords + (fence ? kFenceDwords : 0);
 }
 
+// The k-th piece (chunk c, peer j) of queue i.
+__device__ __forceinline__ void piece_of(const Push &p, int i, int k, int Q, int &c, int &j) {
+    if (p.per_link) {
+        const int P = p.num_peers, r = (p.order_rot[i] - k % P) % P;
+        c = k / P * P + (r < 0 ? r + P : r);
+        j = i;
+    } else {
+        const int it = i + k * Q;
+        c            = it / p.num_peers;
+        j            = it % p.num_peers;
+    }
+}
+
+__device__ __forceinline__ uint64_t block_start(const Push &p, int c) {
+    return ((uint64_t) c * p.blocks + p.chunks - 1) / p.chunks;
+}
+
 __global__ void __launch_bounds__(kThreads) post_kernel(PostArgs a) {
     __shared__ uint64_t start_dw;
     const int           i     = blockIdx.x;
     const Push         &p     = a.p;
     const int           total = p.num_peers * p.chunks;
-    const int           n     = total > i ? (total - i + a.Q - 1) / a.Q : 0;
+    const int           n     = p.per_link ? (i < p.num_peers ? p.chunks : 0)
+                                           : (total > i ? (total - i + a.Q - 1) / a.Q : 0);
     const bool          poll  = p.poll[0] != 0;
     const bool          fence = p.flag[0] != 0;
     const uint64_t      item  = piece_dwords(poll, fence, a.pieces);
@@ -77,17 +96,23 @@ __global__ void __launch_bounds__(kThreads) post_kernel(PostArgs a) {
     for (uint64_t x = threadIdx.x; x < (uint64_t) n * a.pieces; x += kThreads) {
         const int      k  = (int) (x / a.pieces);
         const uint64_t pc = x % a.pieces;
-        const int      it = i + k * a.Q;
-        const int      c = it / p.num_peers, j = it % p.num_peers;
-        const uint64_t off   = c * p.chunk_bytes + pc * kMaxCopyBytes;
-        const uint64_t left  = p.chunk_bytes - pc * kMaxCopyBytes;
-        const uint64_t piece = left < kMaxCopyBytes ? left : kMaxCopyBytes;
+        int            c, j;
+        piece_of(p, i, k, a.Q, c, j);
+        uint64_t off = c * p.chunk_bytes + pc * kMaxCopyBytes, piece;
+        if (p.blocks) {
+            const uint64_t b0 = block_start(p, c);
+            off               = b0 * p.chunk_bytes;
+            piece             = (block_start(p, c + 1) - b0) * p.chunk_bytes;
+        } else {
+            const uint64_t left = p.chunk_bytes - pc * kMaxCopyBytes;
+            piece               = left < kMaxCopyBytes ? left : kMaxCopyBytes;
+        }
         put_copy_linear(q.ring, s + k * item + (poll ? kPollDwords : 0) + pc * kCopyDwords, mask,
                         p.src[j] + off, p.dst[j] + off, (uint32_t) piece);
     }
     for (int k = threadIdx.x; k < n; k += kThreads) {
-        const int      it = i + k * a.Q;
-        const int      c = it / p.num_peers, j = it % p.num_peers;
+        int c, j;
+        piece_of(p, i, k, a.Q, c, j);
         const uint64_t at = s + k * item;
         if (poll)
             put_poll_regmem(q.ring, at, mask, p.poll[j] + c * 8ull, p.poll_ref, ~0u,
@@ -165,16 +190,27 @@ void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t str
         PRIMUS_TURBO_CHECK((push.poll[j] != 0) == poll && (push.flag[j] != 0) == fence,
                            "every peer of a push polls (and raises a flag) or none does");
     PRIMUS_TURBO_CHECK(!poll || push.poll_ref > 0, "a polling push needs poll_ref > 0");
+    if (push.blocks)
+        PRIMUS_TURBO_CHECK(
+            push.chunks <= (int) push.blocks &&
+                (push.blocks + push.chunks - 1) / push.chunks * push.chunk_bytes <= kMaxCopyBytes,
+            "blocks ", push.blocks, " of ", push.chunk_bytes, " bytes in ", push.chunks,
+            " pieces: at least a block and at most ", kMaxCopyBytes, " bytes each");
+    if (push.per_link)
+        PRIMUS_TURBO_CHECK(poster->Q >= push.num_peers && push.chunks % push.num_peers == 0,
+                           "per-link pieces need a queue per peer and chunks a multiple of peers");
     PostArgs a{};
-    a.dq                     = poster->pool->dq;
-    a.done                   = poster->done;
-    a.Q                      = poster->Q;
-    a.seq                    = ++poster->seq;
-    a.flag                   = flag_value;
-    a.pieces                 = (uint32_t) ((push.chunk_bytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
-    a.p                      = push;
-    const uint64_t per_queue = (push.num_peers * push.chunks + a.Q - 1) / a.Q;
-    const uint64_t bytes     = (per_queue * piece_dwords(poll, fence, a.pieces) + kFenceDwords) * 4;
+    a.dq   = poster->pool->dq;
+    a.done = poster->done;
+    a.Q    = poster->Q;
+    a.seq  = ++poster->seq;
+    a.flag = flag_value;
+    a.pieces =
+        push.blocks ? 1u : (uint32_t) ((push.chunk_bytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
+    a.p = push;
+    const uint64_t per_queue =
+        push.per_link ? push.chunks : (push.num_peers * push.chunks + a.Q - 1) / a.Q;
+    const uint64_t bytes = (per_queue * piece_dwords(poll, fence, a.pieces) + kFenceDwords) * 4;
     PRIMUS_TURBO_CHECK(bytes <= kRingBytes, "a post needs ", bytes, " bytes of a ", kRingBytes,
                        "-byte SDMA ring; use more queues or fewer pieces");
     post_kernel<<<a.Q, kThreads, 0, stream>>>(a);

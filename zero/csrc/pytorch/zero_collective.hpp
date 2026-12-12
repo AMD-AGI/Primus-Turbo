@@ -35,7 +35,7 @@ public:
     void post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<int64_t> &srcs,
                      const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags,
                      const std::vector<int64_t> &polls, int64_t poll_ref, bool poll_ge,
-                     int64_t flag_value);
+                     int64_t flag_value, int64_t blocks, const std::vector<int64_t> &order_rot);
     void join();
     // (engine read pointer, published write pointer, completed post) per queue; waits on nothing.
     std::vector<std::vector<int64_t>> queue_state() const;
@@ -73,7 +73,7 @@ void gemm_rs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
 // out [M, N] = a2a(a [R * M, K]) @ b [N, R * K]^T, the peers' columns from `bank`.
 void a2a_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,
               int64_t flags, int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
-              const std::vector<int64_t> &tile);
+              bool stagger, const std::vector<int64_t> &tile);
 
 // a [M, K] @ b [R * N, K]^T: the own columns into out [R * M, N] at row rank * M, the peers' into
 // `stage` [(R - 1) * M, N] (unused when R == 1).

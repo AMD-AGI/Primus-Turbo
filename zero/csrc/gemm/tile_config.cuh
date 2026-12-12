@@ -82,19 +82,43 @@ struct Operand {
     }
 };
 
-// B of a tile whose K walk starts at column `shift` and wraps around at K.
-struct RotatedOperand {
+// The K walk of a ZeroA2A + GEMM tile over R segments of seg_k columns: column k -> segment src and
+// column kk within it. Step 0 is the own segment, step i > 0 peer rank + 1 + (i - 1 + rot) mod (R -
+// 1).
+struct A2aWalk {
+    int seg_k, R, rank, rot;
+
+    __device__ __forceinline__ void seg(int k, int &src, int &kk) const {
+        const int i = k / seg_k;
+        kk          = k - i * seg_k;
+        if (i == 0) {
+            src = rank;
+            return;
+        }
+        int q = i - 1 + rot;
+        q     = q < R - 1 ? q : q - (R - 1);
+        src   = rank + 1 + q < R ? rank + 1 + q : rank + 1 + q - R;
+    }
+};
+
+// B of a ZeroA2A + GEMM tile: walks its K = R * seg_k columns in the A operand's segment order.
+struct A2aBOperand {
     const bf16 *base;
     int64_t     ld;
     int         rows;
-    int         shift, K;
+    A2aWalk     walk;
 
-    __device__ __forceinline__ int kr(int k) const {
-        return k + shift < K ? k + shift : k + shift - K;
+    __device__ __forceinline__ const bf16 *at(int k) const {
+        int src, kk;
+        walk.seg(k, src, kk);
+        return base + src * walk.seg_k + kk;
     }
-    __device__ __forceinline__ const bf16 *at(int k) const { return base + kr(k); }
-    __device__ __forceinline__ int         cols(int k, int) const { return K - kr(k); }
-    __device__ __forceinline__ void        wait(int) const {}
+    __device__ __forceinline__ int cols(int k, int) const {
+        int src, kk;
+        walk.seg(k, src, kk);
+        return walk.seg_k - kk;
+    }
+    __device__ __forceinline__ void wait(int) const {}
 };
 
 // A of a ZeroA2A + GEMM tile: K is R segments of seg_k columns, segment src rank src's [M, seg_k]
@@ -107,35 +131,31 @@ struct A2aOperand {
     int64_t         seg_stride;
     int64_t         ld; // seg_k
     int             rows;
-    int             seg_k, R, rank, chunk;
+    A2aWalk         walk;
+    int             chunk;
     const uint64_t *flags; // flag (src, chunk) at flag_slot(src, chunk)
     uint64_t        epoch; // the call's flag value; 0: no waiting
 
-    // K walk column k -> segment src and column kk within it
-    __device__ __forceinline__ void seg(int k, int &src, int &kk) const {
-        const int q = k / seg_k;
-        src         = rank + q < R ? rank + q : rank + q - R;
-        kk          = k - q * seg_k;
-    }
+    __device__ __forceinline__ void seg(int k, int &src, int &kk) const { walk.seg(k, src, kk); }
     __device__ __forceinline__ const bf16 *at(int k) const {
         int src, kk;
         seg(k, src, kk);
-        return (src == rank ? own : bank + src * seg_stride) + kk;
+        return (src == walk.rank ? own : bank + src * seg_stride) + kk;
     }
     __device__ __forceinline__ int cols(int k, int) const {
         int src, kk;
         seg(k, src, kk);
-        return seg_k - kk;
+        return walk.seg_k - kk;
     }
     // Every lane of the loading wave spins; the flag load is one request.
     __device__ __forceinline__ void wait(int k) const {
         int src, kk;
         seg(k, src, kk);
-        if (kk == 0 && src != rank && epoch != 0)
+        if (kk == 0 && src != walk.rank && epoch != 0)
             sdma::spin_until_ge(flags, flag_slot(src, chunk), epoch, "zero_a2a_gemm");
     }
-    __device__ __forceinline__ RotatedOperand b_for(const bf16 *b, int64_t ld_b, int rows_b) const {
-        return {b, ld_b, rows_b, rank * seg_k, R * seg_k};
+    __device__ __forceinline__ A2aBOperand b_for(const bf16 *b, int64_t ld_b, int rows_b) const {
+        return {b, ld_b, rows_b, walk};
     }
 };
 

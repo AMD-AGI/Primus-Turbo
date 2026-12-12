@@ -78,6 +78,7 @@ GEMM_A2A_FLAG_REGION = 4
 WORKSPACE_NAME = "gfx1250_zero"
 DEFAULT_NUM_QUEUES = 8
 MAX_CHUNKS = 64
+MAX_COPY_BYTES = 64 << 20
 
 
 def _module():
@@ -246,13 +247,17 @@ class ZeroPusher:
         region: int,
         counter_add: int = 0,
         srcs: Optional[Sequence[int]] = None,
+        blocks: int = 0,
+        order_rot: Optional[Sequence[int]] = None,
     ) -> None:
         """Post, on the current stream, ``chunks`` pieces of ``chunk_bytes`` to every peer: piece ``c`` for
         peer ``j`` (rank + 1 + j) from ``src + j * src_peer_stride + c * chunk_bytes`` (``srcs[j] + c *
         chunk_bytes`` if given) to the peer's bank at ``dst_off + c * chunk_bytes``, then the epoch into the
         peer's flag ``rank * MAX_CHUNKS + c`` of ``region``. ``counter_add`` > 0: piece ``c`` waits until
         ``counters(chunks)[c]`` has grown by that much, which the GEMM after this post must do for every
-        chunk."""
+        chunk. ``blocks`` > 0: piece ``c`` is instead blocks ``[ceil(c * blocks / chunks), ceil((c + 1) *
+        blocks / chunks))`` of ``chunk_bytes`` each. ``order_rot``: every piece of peer ``j`` on queue
+        ``j`` in the order of the receiver's staggered tiles (``Push::per_link``)."""
         assert 1 <= chunks <= MAX_CHUNKS
         if not self.peers:
             return
@@ -269,6 +274,8 @@ class ZeroPusher:
             target,
             False,
             self.epoch,
+            blocks,
+            list(order_rot or []),
         )
 
     def notify(self, chunks: int, region: int, counter_add: int = 0) -> None:
@@ -414,12 +421,17 @@ def _fit_chunks(chunks: int, M: int, tile_m: int) -> int:
     return chunks
 
 
-def default_a2a_gemm_chunks(M: int, N: int, tile: Sequence[int]) -> int:
-    """Pieces per peer of ``zero_a2a_gemm``: 2 when the tiles fit one wave on the device (every tile needs
-    every peer's piece, so more pieces only add per-piece fences), else 8 so the first wave starts on an
-    early piece; lowered until ``M`` splits into whole ``tile_m`` blocks per chunk."""
-    tiles = (M // tile[0]) * -(-N // tile[1])
-    return _fit_chunks(2 if tiles <= _num_cus() else 8, M, tile[0])
+def _a2a_gemm_one_wave(M: int, N: int, tile: Sequence[int]) -> bool:
+    return (M // tile[0]) * -(-N // tile[1]) <= _num_cus()
+
+
+def default_a2a_gemm_chunks(M: int, N: int, tile: Sequence[int], num_ranks: int) -> int:
+    """Pieces per peer of ``zero_a2a_gemm``: ``num_ranks - 1`` (staggered) when the tiles fit one wave on
+    the device, else 8 (lowered until ``M`` splits into whole ``tile_m`` blocks per chunk) so the first
+    wave starts on an early piece."""
+    if _a2a_gemm_one_wave(M, N, tile):
+        return max(1, num_ranks - 1)
+    return _fit_chunks(8, M, tile[0])
 
 
 def default_gemm_a2a_chunks(M: int, tile_m: int = 256) -> int:
@@ -561,14 +573,19 @@ def zero_a2a_gemm(
     num_queues: int = DEFAULT_NUM_QUEUES,
     tile: Optional[Sequence[int]] = None,
     group_m: int = 16,
+    stagger: Optional[bool] = None,
     parts: str = "all",
 ) -> torch.Tensor:
     """``all_to_all(a) @ b.T`` over ``group`` (Ulysses: attention output over the full sequence for this
     rank's heads -> o_proj on this rank's sequence): ``a`` ``[R * M, K]`` per rank, row block ``d`` bound
     for rank ``d``; ``b`` ``[N, R * K]`` with rank ``src``'s columns at ``src * K``. The result ``[M, N]``
     is ``A @ b.T`` where ``A``'s columns ``[src * K, (src + 1) * K)`` are rank ``src``'s rows
-    ``[rank * M, (rank + 1) * M)``. ``chunks`` pieces per peer (``M`` a multiple of ``chunks * tile_m``,
-    ``K`` of ``tile_k``; None picks ``default_a2a_gemm_chunks``).
+    ``[rank * M, (rank + 1) * M)``. ``chunks`` pieces per peer (``chunks <= M / tile_m``, uneven when
+    it does not divide it; ``K`` a multiple of ``tile_k``; None picks ``default_a2a_gemm_chunks``).
+    ``stagger`` (None: when the tiles fit one wave) has chunk ``c``'s tiles visit the peers from
+    ``rank + 1 + c % (R - 1)`` on and each link send its pieces one after the other in that order of
+    need, so a tile's peer segments arrive one K step apart rather than all at the end (``chunks`` a
+    multiple of ``R - 1``).
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the GEMM alone with no waiting (the peers'
     columns are whatever the bank holds), ``"comm"`` only the pushes, ``"nowait"`` both with no waiting
@@ -582,9 +599,14 @@ def zero_a2a_gemm(
     M = rows // R
     tile = _tile(tile, group_m)
     if chunks is None:
-        chunks = default_a2a_gemm_chunks(M, N, tile)
-    assert M % (chunks * tile[0]) == 0, f"M={M} must be a multiple of chunks * tile_m = {chunks * tile[0]}"
-    assert 1 <= chunks <= MAX_CHUNKS and R * MAX_CHUNKS <= FLAGS_PER_REGION
+        chunks = default_a2a_gemm_chunks(M, N, tile, R)
+    if stagger is None:
+        stagger = R > 2 and _a2a_gemm_one_wave(M, N, tile) and chunks % (R - 1) == 0
+    blocks = M // tile[0]
+    even = blocks % chunks == 0
+    assert 1 <= chunks <= min(blocks, MAX_CHUNKS) and R * MAX_CHUNKS <= FLAGS_PER_REGION, f"chunks={chunks}"
+    assert even or -(-blocks // chunks) * tile[0] * K * EB <= MAX_COPY_BYTES, "uneven pieces above 64 MiB"
+    assert not stagger or chunks % (R - 1) == 0, f"stagger needs chunks a multiple of {R - 1}"
     if out is None:
         out = torch.empty(M, N, dtype=a.dtype, device=a.device)
 
@@ -595,11 +617,15 @@ def zero_a2a_gemm(
         pusher.push(
             0,
             0,
-            block // chunks,
+            block // chunks if even else tile[0] * K * EB,
             chunks,
             rank * block,
             A2A_GEMM_FLAG_REGION,
             srcs=[a.data_ptr() + p * block for p in pusher.peers],
+            blocks=0 if even else blocks,
+            # the receiver p sees this rank at offset (rank - p) % R, needed first by its chunks c
+            # with c % (R - 1) == that offset - 1
+            order_rot=[(rank - p) % R - 1 for p in pusher.peers] if stagger else None,
         )
     if parts != "comm":
         _require_module().a2a_gemm(
@@ -612,6 +638,7 @@ def zero_a2a_gemm(
             R,
             rank,
             chunks,
+            bool(stagger),
             tile,
         )
     if parts != "gemm":

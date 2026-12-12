@@ -47,6 +47,14 @@ struct Push {
     uint64_t poll[kMaxPeers];
     uint32_t poll_ref;
     bool     poll_ge;
+    // blocks > 0: piece c is instead blocks [ceil(c B / chunks), ceil((c + 1) B / chunks)) of
+    // chunk_bytes each (B = blocks; uneven when chunks does not divide B), one COPY_LINEAR.
+    uint32_t blocks;
+    // per_link: every piece of peer j on queue j, one after the other, at position p chunk
+    // (p / P) P + (order_rot[j] - p % P) mod P (P = num_peers, chunks a multiple of P): the order
+    // in which the receiver's staggered tiles need them (see A2aGemmArgs::stagger).
+    bool per_link;
+    int  order_rot[kMaxPeers];
 };
 
 class Poster;
@@ -130,7 +138,11 @@ void gemm_rs(const RsGemmArgs &args, const GemmTile &tile, hipStream_t stream);
 // rows arrive in this rank's bank at row src * M (a [M, K] block per source) in `chunks` pieces of
 // M / chunks rows, piece (src, c) followed by its flag at flags[src * kMaxChunks + c]. A tile walks
 // K from its own source's columns on and waits for a peer's piece just before its first K block of
-// that source (0 epoch: no waiting). K a multiple of tile_k.
+// that source (0 epoch: no waiting). K a multiple of tile_k. Chunk c is row blocks
+// [ceil(c B / chunks), ceil((c + 1) B / chunks)) (B = M / tile_m, chunks <= B).
+// stagger: chunk c's tiles visit the peers in the order rank + 1 + (c + i) mod (R - 1), i = 0, 1,
+// ... after the own segment, so that at each K step the tiles of R - 1 consecutive chunks need R -
+// 1 different peers; Push::per_link sends each link's pieces in that order.
 struct A2aGemmArgs {
     const void     *a;    // [R * M, K] this rank's columns, row block d bound for rank d
     const void     *b;    // [N, R * K]
@@ -139,6 +151,7 @@ struct A2aGemmArgs {
     const uint64_t *flags;
     uint64_t        epoch;
     int             M, N, K, R, rank, chunks;
+    bool            stagger;
 };
 void a2a_gemm(const A2aGemmArgs &args, const GemmTile &tile, hipStream_t stream);
 

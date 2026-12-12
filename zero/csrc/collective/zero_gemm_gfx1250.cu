@@ -70,12 +70,17 @@ void check_shape(const char *op, const GemmTile &t, int M, int N, int K, int R =
     PRIMUS_TURBO_CHECK(tiles < ((int64_t) 1 << 31), op, ": ", tiles, " tiles");
 }
 
-void check_group(const char *op, const GemmTile &t, int M, int R, int rank, int chunks) {
+void check_group(const char *op, const GemmTile &t, int M, int R, int rank, int chunks,
+                 bool uneven = false) {
     PRIMUS_TURBO_CHECK(R >= 1 && R <= kMaxPeers + 1 && rank >= 0 && rank < R, op, ": rank ", rank,
                        " of ", R);
     PRIMUS_TURBO_CHECK(chunks >= 1 && chunks <= kMaxChunks, op, ": chunks=", chunks);
-    PRIMUS_TURBO_CHECK((M / t.tile_m) % chunks == 0, op, ": M=", M,
-                       " must be a multiple of chunks * tile_m = ", chunks * t.tile_m);
+    if (uneven)
+        PRIMUS_TURBO_CHECK(chunks <= M / t.tile_m, op, ": chunks=", chunks, " above the ",
+                           M / t.tile_m, " row blocks");
+    else
+        PRIMUS_TURBO_CHECK((M / t.tile_m) % chunks == 0, op, ": M=", M,
+                           " must be a multiple of chunks * tile_m = ", chunks * t.tile_m);
 }
 
 } // namespace
@@ -143,7 +148,7 @@ void gemm_rs(const RsGemmArgs &g, const GemmTile &tile, hipStream_t stream) {
 
 void a2a_gemm(const A2aGemmArgs &g, const GemmTile &tile, hipStream_t stream) {
     check_shape("zero_a2a_gemm", tile, g.M, g.N, g.R * g.K);
-    check_group("zero_a2a_gemm", tile, g.M, g.R, g.rank, g.chunks);
+    check_group("zero_a2a_gemm", tile, g.M, g.R, g.rank, g.chunks, true);
     PRIMUS_TURBO_CHECK(g.K % tile.tile_k == 0, "zero_a2a_gemm: K=", g.K,
                        " (per rank) must be a multiple of tile_k=", tile.tile_k);
     PRIMUS_TURBO_CHECK(g.R == 1 || g.bank != nullptr, "zero_a2a_gemm: no bank");
@@ -160,7 +165,8 @@ void a2a_gemm(const A2aGemmArgs &g, const GemmTile &tile, hipStream_t stream) {
                                  g.R,
                                  g.rank,
                                  g.chunks,
-                                 tile.group_m};
+                                 tile.group_m,
+                                 g.stagger};
         launch<Cfg>(s, StoreEpilogue{}, g.b, g.N, g.R * g.K, stream);
     });
 }

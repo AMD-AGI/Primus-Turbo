@@ -4,8 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""zero_a2a_gemm / zero_gemm_a2a against an all_gather reference, several shapes and chunk counts, then
-back-to-back calls of both ops without a host sync (banks and epochs alternate).
+"""zero_a2a_gemm / zero_gemm_a2a against an all_gather reference, several shapes and chunk counts (for
+zero_a2a_gemm also uneven chunks and the staggered order), then back-to-back calls of both ops without
+a host sync (banks, epochs and chunk counts alternate).
 
     HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/test_zero_a2a_gemm_gfx1250.py
 """
@@ -66,6 +67,27 @@ def main():
         torch.cuda.synchronize()
         if rank == 0:
             print(f"case {it}: a2a_gemm err {e:.3g}, gemm_a2a err {e2:.3g}", flush=True)
+    # zero_a2a_gemm alone: default plan, staggered (1 and 2 rounds of R - 1 pieces), uneven chunks
+    P = max(1, R - 1)
+    for it, (M, K, N, chunks, stagger) in enumerate(
+        [
+            (1024, 512, 768, None, None),
+            (1536, 256, 512, P, True),
+            (1536, 512, 768, 2 * P, True),
+            (1280, 512, 768, 3, False),
+        ]
+    ):
+        torch.manual_seed(400 + it * 10 + rank)
+        a = torch.randn(R * M, K, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(N, R * K, device="cuda", dtype=torch.bfloat16) / (R * K) ** 0.5
+        y = zero_a2a_gemm(a, b, g, chunks=chunks, stagger=stagger)
+        A = torch.cat([x[rank * M : (rank + 1) * M] for x in gather(a)], dim=1)
+        e = err(y, A.float() @ b.float().T)
+        if not e < 2e-2:
+            fails.append(f"a2a_gemm plan {it} {(M, K, N, chunks, stagger)} err {e:.3g}")
+        torch.cuda.synchronize()
+        if rank == 0:
+            print(f"a2a_gemm plan {it} {(M, K, N, chunks, stagger)}: err {e:.3g}", flush=True)
     # back-to-back without host sync, alternating the two ops (banks and epochs)
     M, K, N = 1024, 512, 768
     torch.manual_seed(7 + rank)
@@ -74,7 +96,10 @@ def main():
     a2 = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
     torch.manual_seed(8)
     b2 = torch.randn(R * 384, K, device="cuda", dtype=torch.bfloat16) / K**0.5
-    ys = [(zero_a2a_gemm(a, b, g, chunks=2), zero_gemm_a2a(a2, b2, g, chunks=2)) for _ in range(6)]
+    ys = [
+        (zero_a2a_gemm(a, b, g, chunks=None if i % 2 else 2), zero_gemm_a2a(a2, b2, g, chunks=2))
+        for i in range(6)
+    ]
     A = torch.cat([x[rank * M : (rank + 1) * M] for x in gather(a)], dim=1)
     ref1 = A.float() @ b.float().T
     ref2 = torch.cat([x.float() @ b2[rank * 384 : (rank + 1) * 384].float().T for x in gather(a2)])

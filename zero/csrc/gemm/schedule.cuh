@@ -193,18 +193,24 @@ template <class Cfg> struct A2aSchedule {
     uint64_t        epoch; // the call's flag value; 0: no waiting
     bf16           *c;     // [M, N]
     int             M, N, K, R, rank, chunks, group_m;
+    bool            stagger; // see A2aGemmArgs
 
     __host__ __device__ int tiles() const { return M / Cfg::kTileM * ceil_div(N, Cfg::kTileN); }
 
+    // first row block of chunk c
+    __device__ __forceinline__ int chunk_start(int c) const {
+        return (c * (M / Cfg::kTileM) + chunks - 1) / chunks;
+    }
+
     __device__ __forceinline__ TileWorkOf<A2aOperand> tile(int pid) const {
-        const int n_blocks  = ceil_div(N, Cfg::kTileN);
-        const int mb_chunk  = M / Cfg::kTileM / chunks;
-        const int seg_tiles = mb_chunk * n_blocks;
-        int       lm, nb;
-        group_mn(pid % seg_tiles, mb_chunk, n_blocks, group_m, lm, nb);
+        const int              n_blocks = ceil_div(N, Cfg::kTileN);
         TileWorkOf<A2aOperand> w{};
-        w.chunk   = pid / seg_tiles;
-        w.row     = (w.chunk * mb_chunk + lm) * Cfg::kTileM;
+        w.chunk         = pid / n_blocks * chunks / (M / Cfg::kTileM);
+        const int start = chunk_start(w.chunk);
+        int       lm, nb;
+        group_mn(pid - start * n_blocks, chunk_start(w.chunk + 1) - start, n_blocks, group_m, lm,
+                 nb);
+        w.row     = (start + lm) * Cfg::kTileM;
         w.rank    = rank;
         w.own     = true;
         w.a       = {a + ((int64_t) rank * M + w.row) * K,
@@ -212,9 +218,7 @@ template <class Cfg> struct A2aSchedule {
                      (int64_t) M * K,
                      K,
                      M - w.row,
-                     K,
-                     R,
-                     rank,
+                     {K, R, rank, stagger && R > 1 ? w.chunk % (R - 1) : 0},
                      w.chunk,
                      flags,
                      epoch};
