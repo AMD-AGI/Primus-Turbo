@@ -1,0 +1,327 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Zero* standalone collectives for gfx1250: all-gather, reduce-scatter and (even) all-to-all whose
+data only the SDMA copy engines move, with the packets written by a GPU kernel (``Poster.post_xfers``)
+into user-mode queues. The reduce-scatter's sum runs on a few compute units and reads this GPU's memory
+only. See ``zero/docs/collectives/DESIGN.md``.
+
+    ``zero_all_gather``      ``x [M, ...] -> [R * M, ...]``, rank-major (``all_gather_into_tensor``)
+    ``zero_reduce_scatter``  ``x [R * M, ...] -> [M, ...]``, the sum (``reduce_scatter_tensor``)
+    ``zero_all_to_all``      ``x [R * M, ...] -> [R * M, ...]``, block ``d`` to rank ``d``
+                             (``all_to_all_single`` with even splits)
+
+Every call queues its work on the current stream: a post kernel, (reduce-scatter) the reduce kernel,
+a join kernel; once the stream moves past it ``out`` is complete and ``x`` may be reused. On every rank,
+issue all calls on one group in the same stream order; they share the epochs of the Zero* collective
+GEMMs, so both may be mixed. Set ``HSA_ENABLE_SDMA=0``.
+
+Paths: the general one moves the peers' data through this rank's bank of the Zero* workspace (two hops:
+``push`` lands it there, ``pull`` reads it from the sender's bank; the receiver's engines copy it into
+``out``). When ``out`` lies in a buffer from ``zero_symmetric_empty`` (at the same offset on every rank),
+the peers' engines write straight into it (one hop), after this rank's engines have told them it entered
+the call (``READY``).
+"""
+
+import os
+from typing import Optional, Sequence
+
+import torch
+import torch.distributed as dist
+
+from .collective_gemm import (
+    COLLECTIVES_FLAG_REGION,
+    DEFAULT_NUM_QUEUES,
+    MAX_CHUNKS,
+    _require_module,
+    get_zero_pusher,
+)
+
+__all__ = [
+    "zero_all_gather",
+    "zero_all_to_all",
+    "zero_reduce_scatter",
+    "zero_symmetric_empty",
+]
+
+# int64 sub-regions of COLLECTIVES_FLAG_REGION: piece (src, c) of an op at its base + src * MAX_CHUNKS + c,
+# READY of rank r at READY_SUB + r
+AG_SUB, RS_SUB, A2A_SUB, READY_SUB = 0, 1024, 2048, 3072
+PIECE_ALIGN = 256
+DEFAULT_BANK_CAP = 256 << 20
+MODES = ("push", "pull")
+
+
+def _bank_cap() -> int:
+    mb = os.environ.get("PRIMUS_TURBO_ZERO_BANK_MB")
+    return int(mb) << 20 if mb else DEFAULT_BANK_CAP
+
+
+def _align(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+def _check_eager(name: str) -> None:
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            f"{name}: the Zero* collectives keep their epochs on the host, so a CUDA graph replay would reuse "
+            "one epoch and read stale data; they cannot be captured"
+        )
+
+
+def _nbytes(t: torch.Tensor) -> int:
+    return t.numel() * t.element_size()
+
+
+def _slot(owner: int, src: int, R: int) -> int:
+    """Bank slot of ``src``'s data at rank ``owner``."""
+    return (src - owner - 1) % R
+
+
+def _flag(pusher, owner: int, sub: int, src: int = 0) -> int:
+    """Address of ``src``'s piece-0 flag of sub-region ``sub`` in ``owner``'s heap (piece c: + 8 c)."""
+    return pusher.flag_addr(owner, COLLECTIVES_FLAG_REGION) + (sub + src * MAX_CHUNKS) * 8
+
+
+def _ready(pusher, owner: int, src: int) -> int:
+    return pusher.flag_addr(owner, COLLECTIVES_FLAG_REGION) + (READY_SUB + src) * 8
+
+
+def default_chunks(per_peer_bytes: int) -> int:
+    """Pieces per peer: one per 8 MiB, 1 to 8."""
+    return max(1, min(8, per_peer_bytes // (8 << 20)))
+
+
+def _chunks(chunks: Optional[int], per_peer_bytes: int) -> int:
+    chunks = default_chunks(per_peer_bytes) if chunks is None else chunks
+    assert 1 <= chunks <= MAX_CHUNKS, f"chunks={chunks}"
+    return chunks
+
+
+# ---- symmetric buffers (the one-hop path) ----
+
+_SYMMETRIC: dict = {}  # group name -> [(base, end, heaps, symm_mem)]
+
+
+def zero_symmetric_empty(shape: Sequence[int], dtype: torch.dtype, group: dist.ProcessGroup) -> torch.Tensor:
+    """A buffer mapped on every rank of ``group`` (collective: every rank, same order, same shape). An
+    ``out`` of ``zero_all_gather`` / ``zero_all_to_all`` inside it, at the same offset on every rank, takes
+    the one-hop path. Buffers live until the process exits."""
+    from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
+
+    _check_eager("zero_symmetric_empty")
+    shape = tuple(shape)
+    numel = 1
+    for s in shape:
+        numel *= s
+    nbytes = numel * torch.empty((), dtype=dtype).element_size()
+    sm = SymmetricMemory(group, max(nbytes, PIECE_ALIGN), signal_pad_size=0)
+    heaps = list(sm.buffer_ptrs)
+    base = heaps[group.rank()]
+    _SYMMETRIC.setdefault(group.group_name, []).append((base, base + nbytes, heaps, sm))
+    return sm.get_buffer(group.rank(), shape, dtype)
+
+
+def _symmetric(group: dist.ProcessGroup, t: torch.Tensor):
+    """The peers' addresses of ``t`` (``heaps[p] + offset``) if it lies in a symmetric buffer, else None."""
+    ptr, end = t.data_ptr(), t.data_ptr() + _nbytes(t)
+    for base, bend, heaps, _ in _SYMMETRIC.get(group.group_name, ()):
+        if base <= ptr and end <= bend:
+            return [h + ptr - base for h in heaps]
+    return None
+
+
+# ---- the ops ----
+
+
+def _out(out: Optional[torch.Tensor], shape, like: torch.Tensor, name: str) -> torch.Tensor:
+    if out is None:
+        return torch.empty(shape, dtype=like.dtype, device=like.device)
+    assert out.dtype == like.dtype and tuple(out.shape) == tuple(shape) and out.is_contiguous(), (
+        f"{name}: out must be a contiguous {like.dtype} tensor of shape {tuple(shape)}, got {out.dtype} "
+        f"{tuple(out.shape)}"
+    )
+    return out
+
+
+def _segments(total: int, per_slot_cap: int):
+    """[start, size) segments of at most ``per_slot_cap`` bytes (multiples of PIECE_ALIGN but the last)."""
+    seg = max(PIECE_ALIGN, per_slot_cap // PIECE_ALIGN * PIECE_ALIGN)
+    start = 0
+    while True:
+        size = min(seg, total - start)
+        yield start, size
+        start += size
+        if start >= total:
+            return
+
+
+def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
+    """All-gather (``blocks_in`` False: every peer gets all of ``x``) and all-to-all (True: peer d gets
+    block d of ``x``): both send one M-byte block per peer and receive one per peer into ``out``."""
+    _check_eager(name)
+    assert x.is_contiguous(), f"{name}: x must be contiguous"
+    assert mode in (None,) + MODES, f"{name}: mode {mode!r}"
+    mode = mode or "push"
+    R, rank = group.size(), group.rank()
+    sub = A2A_SUB if blocks_in else AG_SUB
+    if blocks_in:
+        assert x.shape[0] % R == 0, f"{name}: {x.shape[0]} rows, not a multiple of {R} ranks"
+        out = _out(out, x.shape, x, name)
+        M = _nbytes(x) // R
+    else:
+        out = _out(out, (R * x.shape[0], *x.shape[1:]), x, name)
+        M = _nbytes(x)
+    xp, op = x.data_ptr(), out.data_ptr()
+
+    def src_of(d):  # this rank's block for rank d
+        return xp + (d * M if blocks_in else 0)
+
+    peer_out = _symmetric(group, out) if R > 1 else None
+    if M == 0:
+        return out
+    chunks = _chunks(chunks, M)
+    if peer_out is not None:
+        pusher = get_zero_pusher(group, 1, num_queues)
+        pusher.begin()
+        peers = pusher.peers
+        send = [[0, 0, 1, 0, 0, 1, *[_ready(pusher, p, rank) for p in peers]]]
+        send += [
+            [src_of(p), peer_out[p] + rank * M, M, _ready(pusher, rank, p), 0, 0, _flag(pusher, p, sub, rank)]
+            for p in peers
+        ]
+        if src_of(rank) != op + rank * M:
+            send.append([src_of(rank), op + rank * M, M, 0, 0, 0])
+        recv = [[0, 0, M, _flag(pusher, rank, sub, p), 8, 1] for p in peers]
+        pusher.xfers(chunks, send, recv)
+        pusher.join()
+        return out
+    cap = _bank_cap()
+    per_slot = cap if (mode == "pull" and not blocks_in) else cap // max(1, R - 1)
+    for s0, b in _segments(M, per_slot):
+        S = _align(b, PIECE_ALIGN)
+        bank_need = S if (mode == "pull" and not blocks_in) else (R - 1) * S
+        pusher = get_zero_pusher(group, max(bank_need, 1), num_queues)
+        e = pusher.begin()
+        peers = pusher.peers
+        bank = pusher.bank_addr
+        if mode == "push":
+            send = [
+                [src_of(p) + s0, bank(p, e) + _slot(p, rank, R) * S, b, 0, 0, 0, _flag(pusher, p, sub, rank)]
+                for p in peers
+            ]
+            recv = [
+                [bank(rank, e) + _slot(rank, p, R) * S, op + p * M + s0, b, _flag(pusher, rank, sub, p), 8, 0]
+                for p in peers
+            ]
+        elif not blocks_in:  # pull all-gather: x once into this rank's bank, every peer told
+            send = [[xp + s0, bank(rank, e), b, 0, 0, 0, *[_flag(pusher, p, sub, rank) for p in peers]]] if peers else []
+            recv = [[bank(p, e), op + p * M + s0, b, _flag(pusher, rank, sub, p), 8, 0] for p in peers]
+        else:  # pull all-to-all: block p into this rank's bank slot p, peer p told
+            send = [
+                [src_of(p) + s0, bank(rank, e) + _slot(rank, p, R) * S, b, 0, 0, 0, _flag(pusher, p, sub, rank)]
+                for p in peers
+            ]
+            recv = [
+                [bank(p, e) + _slot(p, rank, R) * S, op + p * M + s0, b, _flag(pusher, rank, sub, p), 8, 0]
+                for p in peers
+            ]
+        send.append([src_of(rank) + s0, op + rank * M + s0, b, 0, 0, 0])
+        pusher.xfers(_chunks(chunks, b), send, recv)
+        pusher.join()
+    return out
+
+
+def zero_all_gather(
+    x: torch.Tensor,
+    group: dist.ProcessGroup,
+    *,
+    out: Optional[torch.Tensor] = None,
+    chunks: Optional[int] = None,
+    num_queues: int = DEFAULT_NUM_QUEUES,
+    mode: Optional[str] = None,
+) -> torch.Tensor:
+    """``all_gather_into_tensor``: ``x [M, ...]`` per rank -> ``[R * M, ...]``, rank ``src``'s rows at
+    ``src * M``; any dtype (moved as bytes). ``chunks`` pieces per peer (None: ``default_chunks``) over
+    ``num_queues`` SDMA queues; ``mode`` ``"push"`` / ``"pull"`` picks the general path (None: push). An
+    ``out`` in a ``zero_symmetric_empty`` buffer takes the one-hop path (and no copy of the own rows when
+    ``x`` is ``out``'s own block)."""
+    return _gather_like("zero_all_gather", x, group, out, chunks, num_queues, mode, False)
+
+
+def zero_all_to_all(
+    x: torch.Tensor,
+    group: dist.ProcessGroup,
+    *,
+    out: Optional[torch.Tensor] = None,
+    chunks: Optional[int] = None,
+    num_queues: int = DEFAULT_NUM_QUEUES,
+    mode: Optional[str] = None,
+) -> torch.Tensor:
+    """``all_to_all_single`` with even splits: ``x [R * M, ...]``, row block ``d`` for rank ``d``; ``out``
+    block ``src`` from rank ``src``; any dtype. ``chunks``, ``num_queues``, ``mode`` and the one-hop path as
+    in ``zero_all_gather``."""
+    return _gather_like("zero_all_to_all", x, group, out, chunks, num_queues, mode, True)
+
+
+def zero_reduce_scatter(
+    x: torch.Tensor,
+    group: dist.ProcessGroup,
+    *,
+    out: Optional[torch.Tensor] = None,
+    chunks: Optional[int] = None,
+    num_queues: int = DEFAULT_NUM_QUEUES,
+    num_cus: Optional[int] = None,
+) -> torch.Tensor:
+    """``reduce_scatter_tensor`` (sum): ``x [R * M, ...]`` per rank -> this rank's ``[M, ...]`` of the sum;
+    bf16 or fp32, accumulated in fp32 in src order ``0 .. R - 1`` (bitwise reproducible). The peers' engines
+    push their blocks into this rank's bank in ``chunks`` pieces; ``num_cus`` workgroups (None: a default)
+    add them as they land."""
+    name = "zero_reduce_scatter"
+    _check_eager(name)
+    assert x.is_contiguous(), f"{name}: x must be contiguous"
+    assert x.dtype in (torch.bfloat16, torch.float32), f"{name}: bf16 or fp32, got {x.dtype}"
+    R, rank = group.size(), group.rank()
+    assert x.shape[0] % R == 0, f"{name}: {x.shape[0]} rows, not a multiple of {R} ranks"
+    out = _out(out, (x.shape[0] // R, *x.shape[1:]), x, name)
+    B = _nbytes(x) // R
+    eb = x.element_size()
+    if B == 0:
+        return out
+    xp = x.data_ptr()
+    if R == 1:
+        pusher = get_zero_pusher(group, 1, num_queues)
+        pusher.begin()
+        pusher.xfers(1, [[xp, out.data_ptr(), B, 0, 0, 0]], [])
+        pusher.join()
+        return out
+    module = _require_module()
+    flat = out.view(-1)
+    per_slot = _bank_cap() // (R - 1)
+    for s0, b in _segments(B, per_slot // eb * eb):
+        S = _align(b, PIECE_ALIGN)
+        pusher = get_zero_pusher(group, (R - 1) * S, num_queues)
+        e = pusher.begin()
+        c = _chunks(chunks, b)
+        send = [
+            [xp + p * B + s0, pusher.bank_addr(p, e) + _slot(p, rank, R) * S, b, 0, 0, 0, _flag(pusher, p, RS_SUB, rank)]
+            for p in pusher.peers
+        ]
+        pusher.xfers(c, send, [])
+        module.reduce(
+            xp + rank * B + s0,
+            pusher.bank_addr(rank, e),
+            flat[s0 // eb : (s0 + b) // eb],
+            _flag(pusher, rank, RS_SUB),
+            e,
+            S,
+            R,
+            rank,
+            c,
+            num_cus or 0,
+        )
+        pusher.join()
+    return out

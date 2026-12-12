@@ -74,6 +74,69 @@ void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t str
 void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poster *second,
                const Push &second_push, uint32_t second_flag, hipStream_t stream);
 
+// ---- Xfer posts (the standalone collectives, primus_turbo.zero.collectives) ----
+//
+// An Xfer moves `bytes` from src to dst in the post's `chunks` pieces: piece c is bytes
+// [c P, min((c + 1) P, bytes)) with P = ceil(bytes / chunks) rounded up to kXferAlign, and an empty
+// piece posts nothing (every party that sizes the pieces from the same bytes skips it). Piece c:
+//   [POLL_REGMEM poll + c * poll_stride == / >= poll_ref]   unless poll is 0
+//   COPY_LINEAR x ceil(piece / 64 MiB)                       unless nocopy
+//   FENCE flag value -> fence[k] + 8 c, k < num_fences
+// Item it = c * num_xfers + x (chunk-major) goes to queue it % num_queues.
+constexpr int      kMaxXfers  = kMaxPeers + 3;
+constexpr uint64_t kXferAlign = 256;
+
+struct Xfer {
+    uint64_t src, dst, bytes;
+    uint64_t poll;
+    uint32_t poll_stride;
+    bool     nocopy;
+    int      num_fences;
+    uint64_t fence[kMaxPeers];
+};
+
+// [off, off + size) of piece c of an Xfer of `bytes` in `chunks` pieces.
+__host__ __device__ inline void xfer_piece(uint64_t bytes, int chunks, int c, uint64_t &off,
+                                           uint64_t &size) {
+    const uint64_t P = ((bytes + chunks - 1) / chunks + kXferAlign - 1) / kXferAlign * kXferAlign;
+    off              = (uint64_t) c * P < bytes ? (uint64_t) c * P : bytes;
+    size             = bytes - off < P ? bytes - off : P;
+}
+
+struct XferPost {
+    int      num_xfers;
+    int      chunks;
+    uint32_t poll_ref;
+    bool     poll_ge;
+    Xfer     x[kMaxXfers];
+};
+
+// Like post: enqueued on `stream`, each queue first waits until its engine finished the poster's
+// previous post (of either kind).
+void post_xfers(Poster *poster, const XferPost &post, uint32_t flag_value, hipStream_t stream);
+
+// post_xfers(first, ...) and post_xfers(second, ...) in one kernel launch.
+void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_flag,
+                     Poster *second, const XferPost &second_post, uint32_t second_flag,
+                     hipStream_t stream);
+
+// The reduce of zero_reduce_scatter (CU, this GPU's memory only): out [n] = the sum over src = 0 ..
+// R - 1, in that order and in fp32, of own (src == rank) or bank slot (src - rank - 1) mod R
+// (slot_bytes apart). Slot src's piece c (pieces of n * elem bytes as an Xfer of `chunks`) is read
+// once flags[src * kMaxChunks + c] >= epoch (0: no waiting), at system scope. dtype 0: bf16, 1:
+// fp32. num_blocks workgroups (0: a default).
+struct ReduceArgs {
+    const void     *own;
+    const void     *bank;
+    void           *out;
+    const uint64_t *flags;
+    uint64_t        epoch;
+    uint64_t        n;
+    uint64_t        slot_bytes;
+    int             R, rank, chunks, dtype, num_blocks;
+};
+void reduce(const ReduceArgs &args, hipStream_t stream);
+
 // Waits on `stream` until every copy of the latest post has completed: its sources may be reused.
 void join(Poster *poster, hipStream_t stream);
 

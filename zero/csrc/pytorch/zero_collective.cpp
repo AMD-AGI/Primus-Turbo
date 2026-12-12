@@ -238,7 +238,7 @@ void Poster::post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<
                          int64_t flag_value, int64_t blocks, const std::vector<int64_t> &order_rot,
                          bool defer, Poster *pair) {
     PRIMUS_TURBO_CHECK(poster_ != nullptr, "poster destroyed");
-    PRIMUS_TURBO_CHECK(!deferred_, "this poster holds a deferred post");
+    PRIMUS_TURBO_CHECK(!deferred_ && !deferred_xfers_, "this poster holds a deferred post");
     PRIMUS_TURBO_CHECK(!(defer && pair), "a deferred post cannot take a pair");
     PRIMUS_TURBO_CHECK(pair == nullptr || (pair != this && pair->deferred_ && pair->poster_),
                        "pair: another poster holding a deferred post");
@@ -283,9 +283,82 @@ void Poster::post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<
     }
 }
 
+void Poster::post_xfers(int64_t chunks, const std::vector<std::vector<int64_t>> &xfers,
+                        int64_t poll_ref, bool poll_ge, int64_t flag_value, bool defer,
+                        Poster *pair) {
+    PRIMUS_TURBO_CHECK(poster_ != nullptr, "poster destroyed");
+    PRIMUS_TURBO_CHECK(!deferred_ && !deferred_xfers_, "this poster holds a deferred post");
+    PRIMUS_TURBO_CHECK(!(defer && pair), "a deferred post cannot take a pair");
+    PRIMUS_TURBO_CHECK(pair == nullptr || (pair != this && pair->deferred_xfers_ && pair->poster_),
+                       "pair: another poster holding a deferred xfer post");
+    PRIMUS_TURBO_CHECK(xfers.size() <= (size_t) zc::kMaxXfers, "at most ", zc::kMaxXfers,
+                       " xfers, got ", xfers.size());
+    PRIMUS_TURBO_CHECK(poll_ref >= 0 && poll_ref < (1ll << 32) && flag_value >= 0 &&
+                           flag_value < (1ll << 32) && chunks >= 1 && chunks <= zc::kMaxChunks,
+                       "bad chunks, poll_ref or flag_value");
+    zc::XferPost p{};
+    p.num_xfers = (int) xfers.size();
+    p.chunks    = (int) chunks;
+    p.poll_ref  = (uint32_t) poll_ref;
+    p.poll_ge   = poll_ge;
+    for (size_t x = 0; x < xfers.size(); x++) {
+        const std::vector<int64_t> &v = xfers[x];
+        PRIMUS_TURBO_CHECK(v.size() >= 6 && v.size() <= 6 + (size_t) zc::kMaxPeers,
+                           "xfer is [src, dst, bytes, poll, poll_stride, nocopy, fence...], got ",
+                           v.size(), " values");
+        PRIMUS_TURBO_CHECK(v[2] >= 0 && v[4] >= 0 && v[4] < (1ll << 32), "bad bytes or poll_stride");
+        zc::Xfer &t     = p.x[x];
+        t.src           = (uint64_t) v[0];
+        t.dst           = (uint64_t) v[1];
+        t.bytes         = (uint64_t) v[2];
+        t.poll          = (uint64_t) v[3];
+        t.poll_stride   = (uint32_t) v[4];
+        t.nocopy        = v[5] != 0;
+        t.num_fences    = (int) v.size() - 6;
+        for (int f = 0; f < t.num_fences; f++)
+            t.fence[f] = (uint64_t) v[6 + f];
+    }
+    if (defer) {
+        pending_xfers_  = p;
+        pending_flag_   = (uint32_t) flag_value;
+        deferred_xfers_ = true;
+    } else if (pair != nullptr) {
+        pair->deferred_xfers_ = false;
+        zc::post_xfers_pair(pair->poster_, pair->pending_xfers_, pair->pending_flag_, poster_, p,
+                            (uint32_t) flag_value, at::cuda::getCurrentCUDAStream());
+    } else {
+        zc::post_xfers(poster_, p, (uint32_t) flag_value, at::cuda::getCurrentCUDAStream());
+    }
+}
+
+void reduce(int64_t own, int64_t bank, const at::Tensor &out, int64_t flags, int64_t epoch,
+            int64_t slot_bytes, int64_t num_ranks, int64_t rank, int64_t chunks,
+            int64_t num_blocks) {
+    PRIMUS_TURBO_CHECK(out.is_cuda() && out.get_device() == at::cuda::current_device() &&
+                           out.is_contiguous() &&
+                           (out.scalar_type() == at::kBFloat16 || out.scalar_type() == at::kFloat),
+                       "zero reduce: out must be a contiguous bf16 or fp32 tensor on the current "
+                       "device");
+    PRIMUS_TURBO_CHECK(epoch >= 0 && epoch < (1ll << 32) && slot_bytes >= 0, "bad epoch or slot");
+    zc::ReduceArgs a{};
+    a.own        = addr<void>(own);
+    a.bank       = addr<void>(bank);
+    a.out        = out.data_ptr();
+    a.flags      = addr<uint64_t>(flags);
+    a.epoch      = (uint64_t) epoch;
+    a.n          = (uint64_t) out.numel();
+    a.slot_bytes = (uint64_t) slot_bytes;
+    a.R          = (int) num_ranks;
+    a.rank       = (int) rank;
+    a.chunks     = (int) chunks;
+    a.dtype      = out.scalar_type() == at::kBFloat16 ? 0 : 1;
+    a.num_blocks = (int) num_blocks;
+    zc::reduce(a, at::cuda::getCurrentCUDAStream());
+}
+
 void Poster::join() {
     PRIMUS_TURBO_CHECK(poster_ != nullptr, "poster destroyed");
-    PRIMUS_TURBO_CHECK(!deferred_, "join with a deferred post outstanding");
+    PRIMUS_TURBO_CHECK(!deferred_ && !deferred_xfers_, "join with a deferred post outstanding");
     zc::join(poster_, at::cuda::getCurrentCUDAStream());
 }
 

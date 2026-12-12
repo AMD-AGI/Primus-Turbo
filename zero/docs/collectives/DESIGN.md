@@ -1,0 +1,123 @@
+# Zero* 独立 collective（ZeroAllGather / ZeroReduceScatter / ZeroAll2All）设计说明
+
+`zero_all_gather`、`zero_reduce_scatter`、`zero_all_to_all`（等长切分）：不带 GEMM 的 collective，数据只由 SDMA copy engine 搬运，SDMA 包由 GPU kernel 写进用户态队列并敲 doorbell。reduce-scatter 的加法由一个只读写本卡内存的 CU kernel 做。和融合算子（`collective_gemm.py`）共用 workspace、pusher、epoch，可以在一个 group 上混着调用。
+
+## 0. 硬件事实（决定了下面的选择）
+
+4 × MI455X，全互联 XGMI，容器 `rccl-test`，`agent/tmp/sdma_probe.py` / `sdma_concurrency.py`，每 rank 64 MiB，µs 取各 rank 最大值的中位数：
+
+| 路径 | 速率 | 说明 |
+|---|---|---|
+| SDMA 本卡拷贝 | ~920 GB/s（128 MiB 时 ~1000） | 1、2、4、8、16 个队列 / 引擎都一样：是整卡共用的上限，不是单引擎上限。COPY_LINEAR 的 cache policy（16 种组合）没有影响 |
+| SDMA push（本卡读，写 3 个 peer） | ~1410 GB/s 出 | 每条链路 ~470 GB/s；队列数 ≥ 3（每 peer 一个）就饱和 |
+| SDMA pull（读 3 个 peer，写本卡） | ~950 GB/s 进 | 比 push 慢 1.48× |
+| pull 3×64 + 本卡 64 并发 | 246.5（pull 单独 211.2） | 本卡写入合计 ~1.1 TB/s：pull 和本卡拷贝共用同一个上限 |
+| push 3×64 + 本卡 64 / 128 并发 | 185.9 / 223.4（push 单独 144.7） | push 和本卡拷贝也互相挤占 |
+| push + pull 各 3×64 并发 | 376.9 | 两者基本相加 |
+| 一次 post + join 的延迟（push 3×4 KiB） | 15.5 | RCCL AG 1 MiB/rank 33.5 |
+| RCCL AG / A2A / RS（64 MiB/rank） | 209.7 / 199.8 / 202.0 | |
+
+结论：
+
+1. **SDMA 写本卡内存（本卡拷贝、pull）合计只有 ~1–1.2 TB/s**，peer 写进来（push）有 ~1.4 TB/s。
+2. 所以 AG / A2A 的**两跳通用路径**有一个下界：接收端的引擎要往 `out` 里写 `R·M` 字节（`R−1` 份 bank→out 加本 rank 一份），64 MiB/rank 时约 `256 MiB / 1.1 TB/s ≈ 230–280 µs`，**大消息上比 RCCL（~200 µs）慢**。小消息上 SDMA 的延迟远低于 RCCL，通用路径仍然更快。
+3. **一跳**（peer 的引擎直接写进本 rank 的 `out`）只受 push 的 ~1.4 TB/s 限制，64 MiB/rank 约 145 µs（加本 rank 一份本卡拷贝约 186 µs），比 RCCL 快。这要求 `out` 在 peer 的地址空间里有映射，也就是零拷贝快速路径（`zero_symmetric_empty`）。
+4. RS 天生是一跳：peer 把部分和 push 进本 rank 的 bank，CU 只读本卡内存做求和，不需要 SDMA 的本卡拷贝。
+
+## 1. 接口（`primus_turbo/zero/collectives.py`，从 `primus_turbo.zero` 导出）
+
+```python
+zero_all_gather(x, group, *, out=None, chunks=None, num_queues=8, mode=None) -> Tensor      # [M, ...] -> [R*M, ...]
+zero_reduce_scatter(x, group, *, out=None, chunks=None, num_queues=8, num_cus=None) -> Tensor  # [R*M, ...] -> [M, ...]
+zero_all_to_all(x, group, *, out=None, chunks=None, num_queues=8, mode=None) -> Tensor      # [R*M, ...] -> [R*M, ...]
+zero_symmetric_empty(shape, dtype, group) -> Tensor
+```
+
+- 语义同 `all_gather_into_tensor` / `reduce_scatter_tensor` / `all_to_all_single`（等长），按第 0 维切分，contiguous。
+- 所有工作排在当前 stream：post kernel →（RS：reduce kernel）→ join kernel。stream 越过 join 时 `out` 完整、`x` 可复用。所有 rank 在同一个 group 上按相同顺序调用；和融合算子共用 `ZeroPusher` 的 epoch。
+- AG / A2A 按字节搬运，任意 dtype；RS 支持 bf16、fp32，fp32 累加，按 src rank `0..R−1` 的固定顺序相加，结果按位可复现。
+- `mode`：通用路径用 `"push"` 还是 `"pull"`（None：默认值，见 §6）。`out` 位于 `zero_symmetric_empty` 分配的 buffer 里时自动走一跳快速路径（所有 rank 的选择必须一致，见 §4）。
+- CUDA graph capture 中调用直接 `RuntimeError`（epoch 由 host 记录，replay 会复用同一个 epoch，flag 已经 ≥ 它，会读到旧数据）。
+
+## 2. SDMA 原语：`Xfer` post（`zero_collective.h`）
+
+融合算子用的 `Push` 每个 piece 是「一个 peer 的一片 + 一个 FENCE」，表达不了「一次拷贝后给多个 peer 发 FENCE」（pull 模式的发送端）、「只等 flag 不拷贝」（快速路径的接收端）、「没有 FENCE 的本卡拷贝和有 FENCE 的 peer 拷贝混在一次 post 里」。新增一个更一般的 post：
+
+```cpp
+struct Xfer {            // bytes from src to dst in the post's `chunks` pieces
+    uint64_t src, dst, bytes;
+    uint64_t poll;       // 0: none; else piece c first waits until the int64 at poll + c * poll_stride reaches poll_ref
+    uint32_t poll_stride;
+    bool     nocopy;     // pieces only poll / fence (sized from bytes)
+    int      num_fences;
+    uint64_t fence[kMaxPeers]; // after piece c: flag_value -> fence[k] + 8 c
+};
+struct XferPost { int num_xfers, chunks; uint32_t poll_ref; bool poll_ge; Xfer x[kMaxXfers]; };
+void post_xfers(Poster *, const XferPost &, uint32_t flag_value, hipStream_t);
+void post_xfers_pair(Poster *, const XferPost &, uint32_t, Poster *, const XferPost &, uint32_t, hipStream_t);
+```
+
+- piece `c` 是 `[c·P, min((c+1)·P, bytes))`，`P = roundup(ceil(bytes / chunks), 256)`；空 piece 什么都不发（发送端和接收端、reduce kernel 用同一个公式，所以空 piece 两边都跳过）。单片超过 64 MiB 拆成多个 COPY_LINEAR。
+- item `it = c · num_xfers + x`（chunk 优先）放在队列 `it % Q`。每个队列一个 block：等本队列上一个 post 完成（和 `post` 共用 `done` / `seq`，所以和融合算子的 post 在同一个 poster 上自然串行），算出每个 item 的 dword 数并做前缀和，再并行写包，最后 done FENCE、wptr、doorbell。
+- `post_xfers_pair` 把发送端（`ZeroPusher.poster`，引擎 `0..Q−1`）和接收端（`ZeroPusher._recv_poster`，引擎 `Q..2Q−1`）的 post 合进一次 launch。接收端的 POLL 会等 peer，必须在自己的引擎上，不能堵住发送端排在后面的包。
+
+## 3. 每个 op 的包序列
+
+记号：`e` 是本次 call 的 epoch，`bank(r)` 是 rank r 的 bank `e & 1`，`slot_r(src) = (src − r − 1) mod R`（`0..R−2`），槽位间距 `S = roundup(seg_bytes, 256)`。`F_op(src, c)` 是本 rank heap 里 op 的 flag `src·64 + c`（§5）。所有 POLL 都是 `>= e`。
+
+### AllGather（`x` M 字节，`out` R·M）
+
+| 路径 | 发送端（send poster） | 接收端（recv poster） |
+|---|---|---|
+| push（两跳） | 每个 peer p：`x → bank(p) + slot_p(rank)·S`，FENCE `F_AG(rank, c)@p`；本 rank：`x → out[rank]` | 每个 peer p：POLL `F_AG(p, c)`，`bank + slot(p)·S → out[p]` |
+| pull（两跳） | `x → bank(rank)`，FENCE `F_AG(rank, c)@p` 给每个 peer；本 rank：`x → out[rank]` | 每个 peer p：POLL `F_AG(p, c)`，`bank(p) → out[p]` |
+| 快速（一跳） | FENCE `READY(rank)@p` 给每个 peer；每个 peer p：POLL `READY(p)`，`x → out@p[rank]`，FENCE `F_AG(rank, c)@p`；本 rank：`x → out[rank]`（`x` 就是 `out[rank]` 时省掉） | 每个 peer p：POLL `F_AG(p, c)`（nocopy） |
+
+### All2All（`x` R 块，每块 M 字节；`out` R 块）
+
+| 路径 | 发送端 | 接收端 |
+|---|---|---|
+| push | 每个 peer p：`x[p] → bank(p) + slot_p(rank)·S`，FENCE `F_A2A(rank, c)@p`；本 rank：`x[rank] → out[rank]` | 每个 peer p：POLL `F_A2A(p, c)`，`bank + slot(p)·S → out[p]` |
+| pull | 每个 peer p：`x[p] → bank(rank) + slot(p)·S`，FENCE `F_A2A(rank, c)@p`；本 rank 同上 | 每个 peer p：POLL `F_A2A(p, c)`，`bank(p) + slot_p(rank)·S → out[p]` |
+| 快速 | FENCE `READY(rank)@p`；每个 peer p：POLL `READY(p)`，`x[p] → out@p[rank]`，FENCE `F_A2A(rank, c)@p`；本 rank 同上 | 每个 peer p：POLL `F_A2A(p, c)`（nocopy） |
+
+### ReduceScatter（`x` R 块，每块 M 个元素；`out` M 个元素）
+
+- 发送端：每个 peer p：`x[p] → bank(p) + slot_p(rank)·S`，FENCE `F_RS(rank, c)@p`。没有接收端的 SDMA。
+- reduce kernel（CU，`zero_reduce_gfx1250.cu`）：G 个 workgroup 按地址顺序轮流取 16 KiB 的 tile（tile t 给 workgroup `t mod G`，所以先到的 chunk 先被处理，和到达流水）。tile 覆盖的每个 chunk c，线程 `src` 自旋等 `F_RS(src, c) >= e`，barrier 后每个线程读 R 份 16 B：本 rank 那份从 `x[rank]`（普通 load），peer 那份从 bank 槽位（`scope:SCOPE_SYS` 的 buffer load，不会命中本卡 L2 里的旧行），按 src `0..R−1` 用 fp32 依次相加，写 `out`。只读写本卡内存。
+- 顺序：post → reduce → join。reduce 结束时所有 peer 的部分和已经到达并被读完；join 结束时本 rank 发出的拷贝完成，`x` 可复用。
+
+## 4. 快速路径（零拷贝）
+
+- `zero_symmetric_empty(shape, dtype, group)`：集合调用（所有 rank 同顺序），每次一块独立的 `SymmetricMemory`（IPC 映射到所有 peer），返回整块的 tensor。注册表按地址区间查找。
+- `out`（AG / A2A）在这样的 buffer 里时走一跳：发送端直接写 peer 的 `out`。**要求所有 rank 传入的 `out` 在 buffer 里的偏移相同**（SPMD 下天然成立），这样 peer 的地址是 `heap_p + 偏移`。
+- **READY 握手**：peer 直接写本 rank 的 `out`，而本 rank 的 stream 上可能还有更早的 kernel 在读这块 buffer（同一块 buffer 每层复用）。所以每个 rank 进入 call e 时先由自己的引擎给所有 peer 发 `READY(rank) = e`，发送端对 p 的拷贝先 POLL `READY(p) >= e`。READY 的 FENCE 是 send poster 队列 0 的第一个 item，不会被任何 POLL 堵住。
+- 接收端的完成：每个 peer 的每片后面的 FENCE 升起 `F_op(p, c)`，接收端 recv poster 上的 nocopy item POLL 这些 flag，join 等它们，所以 stream 越过 join 时 peer 的数据已经落地。
+- 所有 rank 必须做同样的选择（都在 symmetric buffer 里或都不在），否则会死锁。SPMD 下 buffer 来自同一次集合分配，天然一致。
+
+## 5. Flag region
+
+- 不改 heap 布局：`NUM_FLAG_REGIONS` 保持 6，FlyDSL backend 用它算 bank 偏移。用空闲的 region 5（`COLLECTIVES_FLAG_REGION`），里面按 1024 个 int64 一段分成子区：AG 0、RS 1024、A2A 2048、READY 3072。piece `(src, c)` 在子区内的下标是 `src · 64 + c`（< 512），READY 的下标是 rank。
+- 为什么可以安全地复用（同一 slot 被不同 call 用作不同含义）：slot `(src, c)` 只有 src 写，值单调（epoch）。src 离开 call e 之前，它在 call e 发出的所有 FENCE 都已完成（join 等的 done FENCE 排在它们后面），所以本 rank 在 call e 里等 `>= e` 时，这个 slot 要么已经是 e，要么 src 还在 call e 里，不会被 src 更晚的 call 提前放行。分子区只是为了让诊断时各 op 的 flag 不混在一起。
+
+## 6. bank 复用不变量与大消息
+
+**不变量**：bank `e & 1` 在 call e+2 开始时空闲，即所有 peer 都已结束 call e。
+
+证明（三个 op 一样）：rank r 在 call e 里会读写的 bank 内容有三种：peer 推进 r 的 bank（push 两跳、RS），r 的引擎从 r 的 bank 拷到 out（push 两跳的接收端）或 r 的 reduce kernel 读 bank（RS），peer 从 r 的 bank 拉（pull）。
+
+1. r 结束 call e（stream 越过 join）时：r 的接收端拷贝（recv poster 被 join 等）和 reduce kernel（在 join 之前的 stream 上）都已完成；r 发出的推送 / 本卡拷贝都已完成。
+2. peer p 要开始 call e+2，必须先结束 call e+1；而 p 结束 call e+1 需要 r 的 call e+1 数据（push：r 推给 p；pull：r 的 notify FENCE），这些包由 r 在 call e+1 里发出，排在 r 的 call e 的 join 之后。
+3. 所以 p 在 call e+2 写 r 的 bank `e & 1`（push / RS）时，r 已经读完了 call e 的内容；r 在 call e+2 改写自己的 bank `e & 1`（pull 的本卡拷贝）时，p 在 call e+1 已经结束，而 p 对 call e 的拉取在 p 结束 call e 时就完成了。
+
+快速路径不用 bank，它的 `out` 由 READY 握手保护（§4）。
+
+**大消息**：
+
+- 单片 > 64 MiB：post kernel 拆成多个 COPY_LINEAR。
+- bank 上限 `ZERO_COLLECTIVE_BANK_CAP`（默认 256 MiB，环境变量 `PRIMUS_TURBO_ZERO_BANK_MB` 可改），这已是 TP 融合算子在 llama3-70b 16K 下的 bank 大小，不会额外增大 workspace。一次 call 需要的 bank 超过上限时，按段循环：每段 `seg = floor(cap / ((R−1) · S_align))` 字节/peer（pull AG 是 `cap`），每段是一次完整的 call（自己的 epoch、bank、join），所以上面的不变量逐段成立。段之间的空隙是一次 join → post（~10 µs），FSDP 级别的消息建议走零拷贝路径（不分段）。
+- `chunks`、`num_queues` 的默认值见 §7（数据）。
+
+## 7. 默认值与数据
+
+（下面的表在实现和测量之后填写。）

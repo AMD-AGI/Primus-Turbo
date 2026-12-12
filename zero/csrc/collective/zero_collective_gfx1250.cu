@@ -143,6 +143,98 @@ __global__ void __launch_bounds__(kThreads) post_kernel(PostArgs a, PostArgs b) 
         post_block(b, blockIdx.x - a.Q);
 }
 
+constexpr int kMaxQueueItems = kMaxChunks * kMaxXfers;
+
+struct XferArgs {
+    DeviceQueue *dq;
+    uint32_t    *done;
+    int          Q;
+    uint32_t     seq;
+    uint32_t     flag;
+    XferPost     p;
+};
+
+// Dwords of a piece of `size` bytes of x (0 for an empty piece).
+__host__ __device__ __forceinline__ uint32_t xfer_item_dwords(const Xfer &x, uint64_t size) {
+    if (!size)
+        return 0;
+    const uint32_t copies = x.nocopy ? 0 : (uint32_t) ((size + kMaxCopyBytes - 1) / kMaxCopyBytes);
+    return (x.poll ? kPollDwords : 0) + copies * kCopyDwords + x.num_fences * kFenceDwords;
+}
+
+// Block i of an Xfer post's kernel: items i, i + Q, ... of the chunk-major list.
+__device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
+    __shared__ uint64_t start_dw;
+    __shared__ uint32_t at[kMaxQueueItems + 1];
+    const XferPost    &p     = a.p;
+    const int          total = p.num_xfers * p.chunks;
+    const int          n     = total > i ? (total - i + a.Q - 1) / a.Q : 0;
+    const DeviceQueue &q     = a.dq[i];
+    for (int k = threadIdx.x; k < n; k += kThreads) {
+        const int  it = i + k * a.Q;
+        const Xfer &x = p.x[it % p.num_xfers];
+        uint64_t    off, size;
+        xfer_piece(x.bytes, p.chunks, it / p.num_xfers, off, size);
+        at[k + 1] = xfer_item_dwords(x, size);
+    }
+    if (threadIdx.x == 0) {
+        while (!reached(load_sys(a.done + i), a.seq - 1))
+            __builtin_amdgcn_s_sleep(8);
+        start_dw = q.w / 4;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t sum = 0;
+        at[0]        = 0;
+        for (int k = 1; k <= n; k++) {
+            sum += at[k];
+            at[k] = sum;
+        }
+    }
+    __syncthreads();
+    const uint64_t s    = start_dw;
+    const uint64_t mask = q.ring_bytes / 4 - 1;
+    for (int k = threadIdx.x; k < n; k += kThreads) {
+        const int   it = i + k * a.Q, c = it / p.num_xfers;
+        const Xfer &x  = p.x[it % p.num_xfers];
+        uint64_t    off, size;
+        xfer_piece(x.bytes, p.chunks, c, off, size);
+        if (!size)
+            continue;
+        uint64_t w = s + at[k];
+        if (x.poll) {
+            put_poll_regmem(q.ring, w, mask, x.poll + (uint64_t) c * x.poll_stride, p.poll_ref, ~0u,
+                            p.poll_ge ? kPollGreaterEqual : kPollEqual, kPollInterval);
+            w += kPollDwords;
+        }
+        if (!x.nocopy)
+            for (uint64_t o = 0; o < size; o += kMaxCopyBytes, w += kCopyDwords)
+                put_copy_linear(q.ring, w, mask, x.src + off + o, x.dst + off + o,
+                                (uint32_t) (size - o < kMaxCopyBytes ? size - o : kMaxCopyBytes));
+        for (int f = 0; f < x.num_fences; f++, w += kFenceDwords)
+            put_fence(q.ring, w, mask, x.fence[f] + 8ull * c, a.flag);
+    }
+    if (threadIdx.x == 0)
+        put_fence(q.ring, s + at[n], mask, (uint64_t) (a.done + i), a.seq);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint64_t w = (s + at[n] + kFenceDwords) * 4;
+        store_sys(q.wptr, w);
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        store_sys(q.doorbell, w);
+        a.dq[i].w = w;
+    }
+}
+
+// Blocks [0, a.Q) post a, the next b.Q blocks b (b.Q = 0: none).
+__global__ void __launch_bounds__(kThreads) xfer_kernel(XferArgs a, XferArgs b) {
+    if ((int) blockIdx.x < a.Q)
+        xfer_block(a, blockIdx.x);
+    else
+        xfer_block(b, blockIdx.x - a.Q);
+}
+
 __global__ void join_kernel(const uint32_t *done, int Q, uint32_t seq) {
     if ((int) threadIdx.x < Q)
         while (!reached(load_sys(done + threadIdx.x), seq))
@@ -245,6 +337,62 @@ void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poste
     a.seq      = ++first->seq;
     b.seq      = ++second->seq;
     post_kernel<<<a.Q + b.Q, kThreads, 0, stream>>>(a, b);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+namespace {
+
+XferArgs xfer_args(Poster *poster, const XferPost &post, uint32_t flag_value) {
+    PRIMUS_TURBO_CHECK(post.num_xfers >= 0 && post.num_xfers <= kMaxXfers, "num_xfers ",
+                       post.num_xfers);
+    PRIMUS_TURBO_CHECK(post.chunks >= 1 && post.chunks <= kMaxChunks, "chunks ", post.chunks);
+    bool poll = false;
+    for (int x = 0; x < post.num_xfers; x++) {
+        const Xfer &t = post.x[x];
+        PRIMUS_TURBO_CHECK(t.num_fences >= 0 && t.num_fences <= kMaxPeers, "num_fences ",
+                           t.num_fences);
+        PRIMUS_TURBO_CHECK(t.nocopy || t.bytes == 0 || (t.src && t.dst), "xfer ", x,
+                           " copies without an address");
+        poll |= t.poll != 0;
+    }
+    PRIMUS_TURBO_CHECK(!poll || post.poll_ref > 0, "a polling post needs poll_ref > 0");
+    // ring space of the fullest queue: every item at its largest
+    const uint64_t items = (post.num_xfers * post.chunks + poster->Q - 1) / poster->Q;
+    uint32_t       worst = 0;
+    for (int x = 0; x < post.num_xfers; x++) {
+        uint64_t off, size;
+        xfer_piece(post.x[x].bytes, post.chunks, 0, off, size);
+        worst = std::max(worst, xfer_item_dwords(post.x[x], size));
+    }
+    PRIMUS_TURBO_CHECK((items * worst + kFenceDwords) * 4 <= kRingBytes,
+                       "an xfer post does not fit a ", kRingBytes, "-byte SDMA ring");
+    XferArgs a{};
+    a.dq   = poster->pool->dq;
+    a.done = poster->done;
+    a.Q    = poster->Q;
+    a.flag = flag_value;
+    a.p    = post;
+    return a;
+}
+
+} // namespace
+
+void post_xfers(Poster *poster, const XferPost &post, uint32_t flag_value, hipStream_t stream) {
+    XferArgs a = xfer_args(poster, post, flag_value);
+    a.seq      = ++poster->seq;
+    xfer_kernel<<<a.Q, kThreads, 0, stream>>>(a, XferArgs{});
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_flag,
+                     Poster *second, const XferPost &second_post, uint32_t second_flag,
+                     hipStream_t stream) {
+    PRIMUS_TURBO_CHECK(first != second, "a pair posts on two posters");
+    XferArgs a = xfer_args(first, first_post, first_flag);
+    XferArgs b = xfer_args(second, second_post, second_flag);
+    a.seq      = ++first->seq;
+    b.seq      = ++second->seq;
+    xfer_kernel<<<a.Q + b.Q, kThreads, 0, stream>>>(a, b);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 

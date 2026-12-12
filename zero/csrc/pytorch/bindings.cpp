@@ -52,10 +52,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              pybind11::arg("poll_ge"), pybind11::arg("flag_value"), pybind11::arg("blocks") = 0,
              pybind11::arg("order_rot") = std::vector<int64_t>{}, pybind11::arg("defer") = false,
              pybind11::arg("pair") = static_cast<zero_collective::Poster *>(nullptr))
+        .def("post_xfers", &zero_collective::Poster::post_xfers, pybind11::arg("chunks"),
+             pybind11::arg("xfers"), pybind11::arg("poll_ref"), pybind11::arg("poll_ge"),
+             pybind11::arg("flag_value"), pybind11::arg("defer") = false,
+             pybind11::arg("pair") = static_cast<zero_collective::Poster *>(nullptr))
         .def("join", &zero_collective::Poster::join)
         .def("queue_state", &zero_collective::Poster::queue_state)
         .def("num_queues", &zero_collective::Poster::num_queues)
         .def("destroy", &zero_collective::Poster::destroy);
+    collective_module.def("reduce", &zero_collective::reduce, pybind11::arg("own"),
+                          pybind11::arg("bank"), pybind11::arg("out"), pybind11::arg("flags"),
+                          pybind11::arg("epoch"), pybind11::arg("slot_bytes"),
+                          pybind11::arg("num_ranks"), pybind11::arg("rank"),
+                          pybind11::arg("chunks"), pybind11::arg("num_blocks"));
     collective_module.def("gemm_tiles", &zero_collective::gemm_tiles);
     collective_module.def("gemm", &zero_collective::gemm, pybind11::arg("a"), pybind11::arg("b"),
                           pybind11::arg("c"), pybind11::arg("tile"));

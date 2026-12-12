@@ -39,6 +39,10 @@ public:
                      const std::vector<int64_t> &polls, int64_t poll_ref, bool poll_ge,
                      int64_t flag_value, int64_t blocks, const std::vector<int64_t> &order_rot,
                      bool defer, Poster *pair);
+    // A zero_collective::XferPost; each xfer is [src, dst, bytes, poll, poll_stride, nocopy,
+    // fence...]. defer / pair as in post_pieces (an xfer post pairs with a deferred xfer post).
+    void post_xfers(int64_t chunks, const std::vector<std::vector<int64_t>> &xfers,
+                    int64_t poll_ref, bool poll_ge, int64_t flag_value, bool defer, Poster *pair);
     void join();
     // (engine read pointer, published write pointer, completed post) per queue; waits on nothing.
     std::vector<std::vector<int64_t>> queue_state() const;
@@ -50,7 +54,15 @@ private:
     bool                                   deferred_ = false;
     primus_turbo::zero_collective::Push    pending_{};
     uint32_t                               pending_flag_ = 0;
+    bool                                   deferred_xfers_ = false;
+    primus_turbo::zero_collective::XferPost pending_xfers_{};
 };
+
+// zero_reduce_scatter's reduce on the current stream: out (bf16 or fp32, n elements) = the sum of
+// the own rows at `own` and the bank slots (see zero_collective::ReduceArgs).
+void reduce(int64_t own, int64_t bank, const at::Tensor &out, int64_t flags, int64_t epoch,
+            int64_t slot_bytes, int64_t num_ranks, int64_t rank, int64_t chunks,
+            int64_t num_blocks);
 
 // The Zero* GEMMs on the current stream, bf16 in and out, b [N, K]. `tile` is
 // [tile_m, tile_n, tile_k, warps_m, warps_n, group_m]; the first four or five must be one of

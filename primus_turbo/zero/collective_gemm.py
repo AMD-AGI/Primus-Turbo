@@ -74,6 +74,8 @@ RS_FLAG_REGION = 1
 AG_HEAD_FLAG_REGION = 2
 A2A_GEMM_FLAG_REGION = 3
 GEMM_A2A_FLAG_REGION = 4
+# the standalone collectives (primus_turbo.zero.collectives), in sub-regions of their own
+COLLECTIVES_FLAG_REGION = 5
 
 WORKSPACE_NAME = "gfx1250_zero"
 DEFAULT_NUM_QUEUES = 8
@@ -199,6 +201,7 @@ class ZeroPusher:
         # not hold the signals queued behind them. Created on first use.
         self._recv_poster = None
         self._recv_posted = False
+        self._send_posted = False
         self._notify_deferred = False
         # chunks -> [counters, total]: the int64 [chunks] tile counters a GEMM of that many chunks
         # bumps and the engines poll, and the host's running total of every bump queued on each (the
@@ -311,11 +314,7 @@ class ZeroPusher:
         assert 1 <= chunks <= MAX_CHUNKS
         if not self.peers:
             return
-        if self._recv_poster is None:
-            self._recv_poster = _require_module().Poster(
-                f"zero_collective_recv/{self.ws.group.group_name}", self.num_queues, self.num_queues % 16
-            )
-        self._recv_poster.post_pieces(
+        self._recv_poster_get().post_pieces(
             chunks,
             chunk_bytes,
             list(srcs),
@@ -330,10 +329,40 @@ class ZeroPusher:
         self._notify_deferred = False
         self._recv_posted = True
 
+    def _recv_poster_get(self):
+        """The receive engines (``num_queues .. 2 num_queues - 1``), created on first use: their polls wait
+        for the peers and must not hold the sends queued behind them."""
+        if self._recv_poster is None:
+            self._recv_poster = _require_module().Poster(
+                f"zero_collective_recv/{self.ws.group.group_name}", self.num_queues, self.num_queues % 16
+            )
+        return self._recv_poster
+
+    def xfers(self, chunks: int, send: Sequence[Sequence[int]], recv: Sequence[Sequence[int]]) -> None:
+        """Post, on the current stream and in one launch, the ``send`` xfers on this pusher's engines and the
+        ``recv`` xfers on the receive engines (``Poster.post_xfers``: ``[src, dst, bytes, poll,
+        poll_stride, nocopy, fence...]``, ``chunks`` pieces each). Polls wait until the polled flag has
+        reached this call's epoch; fences raise flags to it."""
+        assert 1 <= chunks <= MAX_CHUNKS
+        e = self.epoch
+        if recv:
+            rp = self._recv_poster_get()
+            if send:
+                self.poster.post_xfers(chunks, list(send), e, True, e, defer=True)
+                rp.post_xfers(chunks, list(recv), e, True, e, pair=self.poster)
+                self._send_posted = True
+            else:
+                rp.post_xfers(chunks, list(recv), e, True, e)
+            self._recv_posted = True
+        elif send:
+            self.poster.post_xfers(chunks, list(send), e, True, e)
+            self._send_posted = True
+
     def join(self) -> None:
         """The current stream waits until every copy of the latest push (and receive) has completed."""
-        if self.peers:
+        if self.peers or self._send_posted:
             self.poster.join()
+            self._send_posted = False
         if self._recv_posted:
             self._recv_poster.join()
             self._recv_posted = False
