@@ -59,7 +59,12 @@ def main():
     p.add_argument("--deepep-cu", type=int, default=32)
     p.add_argument("--sync-free-stage", type=int, default=0)
     p.add_argument("--capacity-factor", type=float, default=1.5)
-    p.add_argument("--queues", type=int, default=16)
+    p.add_argument(
+        "--queues",
+        type=int,
+        default=None,
+        help="ZeroEP SDMA queues (default: 16 on gfx1250, 1 per peer on gfx950)",
+    )
     p.add_argument("--tokens", type=int, default=8192)
     p.add_argument("--hidden", type=int, default=7168)
     p.add_argument("--experts", type=int, default=128)
@@ -68,6 +73,14 @@ def main():
     p.add_argument("--group-topk", type=int, default=4)
     p.add_argument("--scaling", type=float, default=2.5)
     p.add_argument("--routing", choices=["group", "even"], default="group")
+    p.add_argument("--hot-bias", type=float, default=0.0, help="router selection bias of rank 0's experts")
+    p.add_argument(
+        "--hot-experts",
+        type=int,
+        default=0,
+        help="bias only the first n of rank 0's experts (0: all); this router's scores saturate, so a bias "
+        "breaks ties: 1e-4 on 4 experts sends rank 0 about 1.23x the mean rows at EP8",
+    )
     p.add_argument("--layers", type=int, default=4)
     p.add_argument("--iters", type=int, default=50)
     p.add_argument("--warmup", type=int, default=10)
@@ -87,7 +100,9 @@ def main():
         with torch.no_grad():
             xs = torch.randn(T, 64, generator=g, device=dev)
             wg = torch.randn(E, 64, generator=g, device=dev)
-            probs, idx = router(xs, wg, torch.zeros(E, device=dev), a)
+            bias = torch.zeros(E, device=dev)
+            bias[: a.hot_experts or num_local] = a.hot_bias  # rank 0's experts, as bench_moe_ep.py
+            probs, idx = router(xs, wg, bias, a)
         routes.append((probs, idx))
     ranks_per_token = torch.stack(
         [
@@ -156,14 +171,15 @@ def main():
         from primus_turbo.zero import zero_ep_overflow_check
 
         overflow = int(zero_ep_overflow_check(group))
-        label = f"zeroep cap{a.capacity_factor:g} q{a.queues}"
+        label = f"zeroep cap{a.capacity_factor:g} q{a.queues or 'd'}"
     else:
         label = f"deepep cu{a.deepep_cu} stage{a.sync_free_stage}"
     if rank == 0:
         cells = "  ".join(f"{n} {v:7.1f}" for n, v in zip(OPS, med))
         print(
             f"OPS {label:22s} T={T} L={a.layers} EP{world}: {cells}  sum {sum(med):7.1f} us/layer  "
-            f"ranks/token {ranks_per_token.item():.2f}  overflow {overflow}",
+            f"ranks/token {ranks_per_token.item():.2f}  overflow {overflow}"
+            + (f"  hot {a.hot_bias:g} x{a.hot_experts or num_local}" if a.hot_bias else ""),
             flush=True,
         )
     torch.cuda.synchronize()

@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZeroEP on gfx950：迁移、性能、显存与 CU 使用</title>
+<style>
+  :root {
+    --fg: #1d2330; --muted: #5d6676; --line: #dde2ea; --bg: #ffffff; --soft: #f5f7fa;
+    --zero: #d9480f; --zero-soft: #ffe8d9; --deep: #1c7ed6; --deep-soft: #dbeafe; --slot: #868e96;
+    --c1: #e8590c; --c2: #f59f00; --c3: #74b816; --c4: #12b886; --c5: #7048e8; --c6: #adb5bd;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--soft); color: var(--fg);
+         font: 15px/1.65 -apple-system, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; padding: 32px 28px 64px; background: var(--bg); }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 21px; margin: 40px 0 12px; padding-bottom: 6px; border-bottom: 2px solid var(--line); }
+  h3 { font-size: 17px; margin: 26px 0 8px; }
+  p { margin: 8px 0; }
+  .sub { color: var(--muted); margin-bottom: 20px; }
+  code { font: 13px/1.4 "JetBrains Mono", Menlo, Consolas, monospace; background: #f1f3f5; padding: 1px 5px; border-radius: 4px; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0 14px; font-size: 14px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 6px 10px; text-align: right; vertical-align: top; }
+  th { background: var(--soft); font-weight: 600; }
+  th:first-child, td:first-child { text-align: left; }
+  td.l, th.l { text-align: left; }
+  tr.z td { background: #fff8f3; }
+  .good { color: #2b8a3e; font-weight: 600; }
+  .bad { color: #c92a2a; font-weight: 600; }
+  .note { color: var(--muted); font-size: 13px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 18px 0 8px; }
+  .kpi { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: #fff; }
+  .kpi .v { font-size: 26px; font-weight: 700; color: var(--zero); }
+  .kpi .v.neg { color: #c92a2a; }
+  .kpi .t { font-size: 13px; color: var(--muted); }
+  .box { border: 1px solid var(--line); border-left: 4px solid var(--zero); background: #fffaf6; border-radius: 6px; padding: 10px 14px; margin: 12px 0; }
+  .box.blue { border-left-color: var(--deep); background: #f5f9ff; }
+  .box.gray { border-left-color: var(--slot); background: var(--soft); }
+  ul { margin: 6px 0; padding-left: 22px; }
+  li { margin: 3px 0; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin: 6px 0; }
+  .legend span::before { content: ""; display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; background: var(--sw); }
+  .bars { margin: 10px 0 16px; }
+  .bar-row { display: grid; grid-template-columns: 130px 1fr; align-items: center; gap: 10px; margin: 3px 0; font-size: 13px; }
+  .bar-row .lab { color: var(--muted); text-align: right; }
+  .bar { height: 20px; border-radius: 3px; display: flex; align-items: center; justify-content: flex-end; padding-right: 6px; color: #fff; font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .bar.zero { background: var(--zero); } .bar.deep { background: var(--deep); } .bar.slot { background: var(--slot); }
+  .group-gap { height: 8px; }
+  .stack { display: flex; height: 26px; border-radius: 3px; overflow: hidden; }
+  .stack > div { display: flex; align-items: center; justify-content: center; color: #fff; font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; }
+  .flow { display: flex; align-items: stretch; gap: 0; margin: 14px 0; flex-wrap: wrap; }
+  .step { flex: 1 1 0; min-width: 150px; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; background: #fff; font-size: 13px; }
+  .step b { display: block; font-size: 14px; margin-bottom: 3px; }
+  .step .who { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 9px; margin-bottom: 4px; }
+  .who.cu { background: var(--zero-soft); color: var(--zero); } .who.sdma { background: #d3f9d8; color: #2b8a3e; } .who.host { background: #e9ecef; color: #495057; }
+  .arrow { align-self: center; color: var(--muted); font-size: 20px; padding: 0 6px; }
+  footer { margin-top: 40px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 10px; }
+  @media (max-width: 720px) {
+    main { padding: 20px 16px 48px; }
+    .kpis { grid-template-columns: 1fr 1fr; }
+    .bar-row { grid-template-columns: 90px 1fr; }
+    .arrow { display: none; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<h1>ZeroEP on gfx950：迁移、性能、显存与 CU 使用</h1>
+<div class="sub">分支 <code>feat/zero-ep-gfx950</code>（基于 <code>feat/zero-ep-buffer-gfx1250</code> 的 <code>c021a996</code>） · 8 × MI355X（gfx950，每卡 256 CU、8 个 XCD） · 2026-12-12</div>
+
+<h2>1. 结论</h2>
+<div class="kpis">
+  <div class="kpi"><div class="v">−25.7%</div><div class="t">EP 通信算子耗时（每层 4 个算子合计，EP8、T=8192）<br>5299 µs vs DeepEP 80 CU 7128 µs（128 CU：7030 µs）</div></div>
+  <div class="kpi"><div class="v">−7.9%</div><div class="t">整步时间（EP8、T=8192、4 层）<br>108.8 ms vs 118.2 ms；8 层 218.6 vs 236.6 ms（−7.6%）</div></div>
+  <div class="kpi"><div class="v">≈ 持平</div><div class="t">每层通信的 CU·时间<br>706 vs DeepEP 80 CU 703 CU·ms（128 CU：963），时间短 26%</div></div>
+  <div class="kpi"><div class="v neg">+5.0 GiB</div><div class="t">设备显存（EP8、T=8192、4 层）<br>27.5 vs 22.4 GiB；torch peak 相同（16.1 GiB）</div></div>
+</div>
+<ul>
+  <li><b>一份实现，两种架构。</b>gfx1250 和 gfx950 共用 <code>zero/csrc/ep/zero_ep.cu</code>（由 <code>zero_ep_gfx1250.cu</code> 改名）和同一套 host 代码。架构差异都收在新的 <code>zero/csrc/sdma/arch.cuh</code> 和 <code>sdma_queue.cuh</code> 里，包括：packet 编码、engine 选择、wave 宽度、等 store 完成的指令、doorbell 前的 release、等待后的 acquire、读 engine 写入数据所用的 load。gfx1250 路径在 MI355X 上能编译：16 个 kernel 里 12 个的 ISA 与原版逐字节相同，其余 4 个只有指令调度不同（见 8 节），需要在 MI455X 上复测。</li>
+  <li><b>gfx950 上每个 peer 一个 queue。</b>每条 xGMI 链路只推荐一个偶数 engine，kernel 写 doorbell 启动不了奇数 engine 上的 queue，而一个 engine 就能跑满一条链路（约 60 GB/s）。所以每个 rank 给每个 peer 建一个 queue，放在该链路的 engine 上，发送端和接收端的切片、到达字、元数据、combine 的切片都按 queue 所属的 peer 组织。</li>
+  <li><b>两边都受链路带宽限制。</b>EP8、T=8192 时每个算子的跨卡数据约 57 MB/链路，SDMA 全互发实测下限 965 µs；ZeroEP 每个算子约 1.3 ms，DeepEP（80 CU，Primus 的 MI355X 配置）约 1.75 ms，给 DeepEP 128 CU 也只快 1.7%。</li>
+  <li><b>一致性要专门处理。</b>MI355X 上 CU 的向量 L1 会缓存 uncached 内存（普通 load 下实测 200 次里 199 次读到旧值）。行宽不是 128 B 整数倍时，这会让边收边拷读到相邻行的旧数据。修复办法是 gfx950 上读 engine 写入的数据一律用 device scope（<code>sc1</code>）的 load。单测全过，4 卡、8 卡都跑。</li>
+  <li><b>代价是显存。</b>EP8 下 combine buffer 随 rank 数翻倍：通信内存 6.15 GiB，DeepEP 是 1.25 GiB，设备显存多约 5 GiB。torch peak 两边相同。</li>
+</ul>
+
+<h2>2. 测试配置</h2>
+<div class="scroll"><table>
+  <tr><th class="l">项</th><th class="l">设置</th></tr>
+  <tr><td>硬件 / 镜像</td><td class="l">8 × MI355X（gfx950，每卡 256 CU、8 个 XCD、16 个 SDMA engine：2 个 PCIe + 14 个 xGMI，每个 engine 8 个用户 queue），容器 <code>tasimage/primus:pr-1275</code>（TheRock ROCm 7.16，torch 2.14，<code>libhsakmt.a</code>）</td></tr>
+  <tr><td>模型形状</td><td class="l">EP8（也跑 EP4），bf16，hidden 7168（每行 14336 B），128 experts，top-8，group routing（8 组选 4），每卡 T = 8192 / 4096，4 层和 8 层；负载倾斜：给 rank 0 的 expert 加选择偏置，使它收到平均行数的 1.23–1.24 倍</td></tr>
+  <tr><td>ZeroEP</td><td class="l">每个 peer 1 个 SDMA queue（EP8 共 7 个），capacity 1.5×（每个 staging buffer 98304 行），<code>HSA_ENABLE_SDMA=0</code></td></tr>
+  <tr><td>DeepEP</td><td class="l">Turbo DeepEP V2，按 Primus 在 MI355X 上 DeepSeek-V3 BF16 的配置：<code>turbo_deepep_num_cu: 80</code>、<code>turbo_sync_free_moe_stage: 1</code>。CU 更多的上限参考用 128 CU、stage 1（160 CU 在 EP8 上 memory fault，EP4 上能跑，但和 80 CU 一样快）</td></tr>
+  <tr><td>op 级 bench</td><td class="l"><code>zero/docs/ep-buffer/bench_ep_ops.py</code>：4 层的 dispatch、combine、combine bwd、dispatch bwd，按训练里的串行顺序逐个计时（计时方式未改；新增 <code>--hot-bias</code> / <code>--hot-experts</code> 产生倾斜路由）</td></tr>
+  <tr><td>端到端 bench</td><td class="l"><code>zero/docs/ep-buffer/bench_moe_ep.py</code>：router + dispatch + grouped GEMM expert + shared expert + combine，前向加反向的完整 step，以及设备显存和 torch peak</td></tr>
+  <tr><td>CU 统计</td><td class="l"><code>zero/docs/ep-buffer/cu_ops.py</code>（torch.profiler 抓 op 级 bench 的 kernel）+ <code>cu_report.py</code>：CU·ms = min(block 数, 256) × 时长，8 个 rank、5 个 step 的均值</td></tr>
+  <tr><td>正确性</td><td class="l">单测全部通过（见 3.5）；ZeroEP 与 DeepEP 的前向校验和在全部 18 组端到端 run 中逐位一致，梯度校验和在 4 层和倾斜配置中一致，8 层时第 7 位有效数字不同（见 8 节）；所有 run 都没有 overflow</td></tr>
+</table></div>
+
+<h2>3. 迁移：设计改动</h2>
+
+<h3>3.1 一份实现，一个小 arch 层</h3>
+<p>构建按单一架构进行：<code>setup.py</code> 只要 <code>GPU_ARCHS</code> 里有 gfx1250 或 gfx950，就构建 <code>primus_turbo.zero._C</code>，并把 <code>-DPRIMUS_TURBO_GFX1250</code> / <code>-DPRIMUS_TURBO_GFX950</code> 同时传给 host 和 device 编译。这样 host 端按与 kernel 相同的 wave 宽度计算 grid。Zero* collective GEMM（文件名带 <code>_gfx1250</code>，以及它的 binding）只在 gfx1250 构建中编译。<code>zero/build.sh</code> 读 <code>GPU_ARCHS</code>，默认仍是 gfx1250。</p>
+<div class="scroll"><table>
+  <tr><th class="l">差异</th><th class="l">gfx1250（不变）</th><th class="l">gfx950</th></tr>
+  <tr><td>packet</td><td class="l">SDMA 7.x：COPY_LINEAR 带 npd 和 src/dst cache policy，FENCE / POLL 带 L2 policy 和 cpv，ATOMIC 带 cache policy</td><td class="l">SDMA 4.4（vega10 / sdma_v4_4_2 头文件）：COPY_LINEAR 头 <code>op=1</code>、DW2=0；FENCE 头 <code>op=5</code>；POLL_REGMEM <code>op=8 | func&lt;&lt;28 | mem_poll</code>；ATOMIC <code>op=10 | ADD64(47)&lt;&lt;25</code>；都没有 cache-policy 位。仍然是紧凑排列，不用 0 dword 填充</td></tr>
+  <tr><td>engine 与 queue</td><td class="l">queue i 在 engine i % 16，每个 queue 发给所有接收方</td><td class="l">按 peer 绑定：每个 peer 有 <code>num_queues</code> 个 queue（默认 1），放在该链路推荐的偶数 engine 上（<code>link_engine</code>，读 <code>RecSdmaEngIdMask</code>）；同卡或单 rank 时用 PCIe engine 0。建队列失败时报出 engine 号和 KFD 给的每 engine queue 数</td></tr>
+  <tr><td>wave</td><td class="l">wave32（<code>kittens::laneid/warpid</code>）</td><td class="l">wave64：<code>zero_arch::kWave / lane_id / wave_id</code>，修了 expand 里 <code>(uint32_t)__ballot</code> 的掩码拼接、combine post 里“每个 wave 的 token 正好一个 32 位字”的假设</td></tr>
+  <tr><td>等 store 完成</td><td class="l"><code>s_wait_storecnt 0</code></td><td class="l"><code>s_waitcnt vmcnt(0)</code></td></tr>
+  <tr><td>doorbell 前</td><td class="l">system-scope release</td><td class="l">只等 store 完成：engine 读的、本 kernel 内由 CU 写的数据（ring、metadata、partial 行）都是 uncached；system release 会对本 XCD 的 L2 做 <code>buffer_wbl2</code>，每个 doorbell 一次</td></tr>
+  <tr><td>读 engine 写的数据</td><td class="l">普通 load + 等待后 device-scope acquire</td><td class="l">device scope（<code>sc1</code>）load，绕过 L1：行用 raw buffer load（<code>EngineRows</code>），metadata 和 prob 梯度用 4 B atomic load；等待后只加编译器屏障</td></tr>
+  <tr><td>partial 行的写</td><td class="l">两个 8 B device-scope store</td><td class="l">一个 16 B store（partial buffer 是 uncached，8 B store 对每条 line 只写半行）</td></tr>
+  <tr><td>分配</td><td class="l">staging、partial buffer 走 cached 内存</td><td class="l">staging 行和 combine partial buffer 用 uncached 分配（<code>Engine.rows_uncached()</code>）</td></tr>
+</table></div>
+
+<h3>3.2 SDMA 实测（<code>zero/tests/sdma_smoke.cu</code>）</h3>
+<p>一个不依赖 torch 的冒烟测试：一个进程内 kernel 自己写 packet、wptr 和 doorbell。packet 编码第一次就全部正确：行数据逐行比对一致，远端 FENCE 字、ATOMIC add64 计数、POLL_REGMEM 门控都正确。</p>
+<div class="scroll"><table>
+  <tr><th class="l">测量（14336 B 一行，每行一个 COPY_LINEAR）</th><th>结果</th></tr>
+  <tr><td>1 个 queue，链路推荐的 engine</td><td>59.3 GB/s（每个 packet 0.24 µs；改用 4 MiB 大包为 60.1 GB/s）</td></tr>
+  <tr><td>同一 engine 上 2 / 4 个 queue</td><td class="bad">51.0 / 49.4 GB/s（更慢）</td></tr>
+  <tr><td>同一链路用 2 / 4 个不同 engine</td><td>61.7 / 62.3 GB/s：链路本身是瓶颈</td></tr>
+  <tr><td>任意偶数 engine（0、2、4、12）发往同一 peer</td><td>都是 59.3 GB/s</td></tr>
+  <tr><td>奇数 engine 13</td><td class="bad">kernel 写 doorbell 后 queue 不启动（ROCM-32598 复现）</td></tr>
+  <tr><td>FENCE（远端）+ ATOMIC（远端）+ FENCE（本地），不发行</td><td>7.8 µs</td></tr>
+  <tr><td>8 卡全互发，每链路 4000 行（57 MB）</td><td>965 µs，每链路 59.4 GB/s，每卡发出 416 GB/s</td></tr>
+  <tr><td>4 卡全互发，同样每链路 57 MB</td><td>963 µs，每链路 59.6 GB/s</td></tr>
+</table></div>
+
+<h3>3.3 队列模型：按 peer 绑定</h3>
+<p>原设计里，所有 queue 都能发给任意接收方，并按固定顺序轮流；下面这些地方都依赖这一点。新代码把 queue 分组：gfx1250 是一个组，包含全部 Q 个 queue，服务所有 rank，与原来完全相同；gfx950 每个 peer 一组，每组 <code>Qg = num_queues</code> 个 queue。所有依赖都改成通过几个小 helper（<code>serves / group_to / walk_start / walk_rank / meta_queue / arrives / cseg / cqueue / cslice</code>）计算，发送端和接收端用的是同一组公式。</p>
+<ul>
+  <li><b>dispatch post</b>：expert e 的切片改为 <code>(i + e) % Qg</code>；行只发给本 queue 所属组服务的 rank。gfx950 的写法见 3.4。</li>
+  <li><b>到达字 <code>[source][queue]</code></b>：接收方只等服务它的 queue，外加本 rank 自己所有 queue 的到达（<code>arrives</code>）。wait 的 block 0、expand 的 <code>wait_for</code> 和 <code>queue_of</code>、<code>grp</code> 都改成按组计算。</li>
+  <li><b>routing 元数据</b>：由 <code>meta_queue(r, g)</code> 指定的 queue 发送。gfx1250 仍是 <code>(g − r) % NR % Q</code>，gfx950 是服务 g 的那组里的第 0 个 queue。</li>
+  <li><b>combine</b>：每组的 queue 只切本组来源 token 的拼接列表；gfx950 上一组只服务一个来源。<code>combine_final</code> 的等待、reduce block 的交错顺序、<code>reduce_chunks</code> 也都按组计算。</li>
+  <li>每 peer 多个 queue 的情况仍然支持（单测用 2 个和 3 个/peer 跑过），但同一 engine 上多个 queue 实测更慢，所以默认 1 个。</li>
+</ul>
+
+<h3>3.4 gfx950：按 token 顺序发送，用进度字边收边拷</h3>
+<p>每个 peer 一个 queue 时，接收方的到达字要等这个 peer 的全部行发完才写。wait 因此要等所有行到齐才开始拷，展开（约 1.3 GB 读写）没法和传输重叠。所以 gfx950 改了发送顺序，并加了进度信号：</p>
+<div class="flow">
+  <div class="step"><span class="who cu">CU · post block</span><b>先发 metadata</b>dispatch 时，服务 g 的 queue 先把本 rank 的 routing 元数据拷给 g，再用 FENCE 写 g 上的进度字：<code>gen&lt;&lt;24 | 0</code></div>
+  <div class="arrow">→</div>
+  <div class="step"><span class="who sdma">SDMA · 每 peer 1 个 queue</span><b>按 token 顺序发行</b>按 token 顺序走本 queue 负责的 token，每个 token 发给它在 g 上的第一个 entry，位置取自本 rank 的元数据。每走 256 个 token 敲一次 doorbell</div>
+  <div class="arrow">→</div>
+  <div class="step"><span class="who sdma">SDMA · 4 次</span><b>进度 FENCE</b>每走完约 1/4 的 token，FENCE 写 <code>gen&lt;&lt;24 | 已走过的 token 数</code>；最后一次一定写，所以每次使用都会覆盖进度字</div>
+  <div class="arrow">→</div>
+  <div class="step"><span class="who cu">CU · wait</span><b>边收边拷</b>各来源的 token 交错分给各个 wave；某个 token 的 queue 进度越过它之后，就把它拷进所有 entry</div>
+</div>
+<p>进度 FENCE 很贵：每个约占 engine 4–7 µs。实测每个 queue 2/4/8/32 次时，四个算子合计分别为 5322/5314/5387/5577 µs，所以选 4 次。按 expert 顺序发送时，进度字无法对应到接收方的处理顺序，所以 gfx950 改为按 token 顺序发送；gfx1250 仍按原来的 expert 顺序加 walk 分组。</p>
+
+<h3>3.5 一致性：验证了什么</h3>
+<p>MI355X 有 8 个 XCD，每个 XCD 一个 L2。我写了针对性的实验（都在 <code>sdma_smoke.cu</code> 或附带的测试脚本里），确认了哪些行为成立：</p>
+<div class="scroll"><table>
+  <tr><th class="l">实验</th><th>结果</th><th class="l">结论</th></tr>
+  <tr><td>FENCE / ATOMIC 前的 COPY：接收方一看到信号就读行（2000 B 和 14336 B 行）</td><td>0 / 1100 次读到旧值</td><td class="l">信号不会越过前面的数据</td></tr>
+  <tr><td>两个 engine 同时写交替的行，相邻行共享 cache line</td><td>0 / 80 次丢字节</td><td class="l">engine 写半条 line 没有问题</td></tr>
+  <tr><td>engine A 的 FENCE 之后读它的行，此时 engine B 正在写中间的行</td><td>0 / 120 次出错</td><td class="l">读已写完的行不受邻行写入影响</td></tr>
+  <tr><td>不同 XCD 的 wave 错开时间写相邻的 2000 B 行（cached 内存）</td><td>0 / 200 次丢字节</td><td class="l">跨 XCD 写半条 line 没有问题</td></tr>
+  <tr><td>先读一遍再让 engine 覆盖，buffer 放得进 L1（8 KB），之后用<b>普通 load</b>读</td><td class="bad">uncached 199/200、cached 200/200 读到旧值</td><td class="l"><b>CU 的向量 L1 在普通 load 下会缓存 <code>hipDeviceMallocUncached</code> 内存</b></td></tr>
+  <tr><td>同上，但用 system / device scope 的 load</td><td>0 / 400</td><td class="l">绕过 L1 就安全</td></tr>
+  <tr><td>同上，buffer 512 KB（放不进 L1、放得进 L2），普通 load</td><td>cached 0 / 150、uncached 0 / 100</td><td class="l">本地显存的 L2 行没有读到旧值（观察结果，代码不依赖这一点）</td></tr>
+</table></div>
+<p><b>实际出过的 bug。</b>加了“边收边拷”之后，8 卡 1F1B 用例在 hidden 1000（每行 2000 B）时，反向约一半的重复会出错，而 2048 B、2176 B 的行从不出错。原因是：行 P 先到、先被读，读的时候把它和还没到的相邻行 P+1（来自另一个 engine）共享的那条 line 带进了 L1，之后另一个 wave 在同一个 CU 上读 P+1，就命中了旧数据。只在每次等待后让 L1 失效（<code>buffer_inv sc0</code>）不够，因为同一 CU 上别的 wave 会在中间把 line 重新读进来。修复办法是读 engine 写入的数据一律用 <code>sc1</code> load。复现脚本修复前约 50% 出错，修复后 48 次重复（4 卡、8 卡）全过。同时 staging 和 partial buffer 也改成 uncached 分配，这样 L2 也不参与。</p>
+<p><b>单测</b>（gfx950，最终代码）：</p>
+<ul>
+  <li><code>test_zero_ep_dispatch.py</code>：n = 1、2、4、8（8 卡跑了多遍）、两 rank 共用一张卡，以及每 peer 2 个 queue 的 n = 4、8；</li>
+  <li><code>test_zero_ep_token_dispatcher.py</code>：n = 1、4、8 和两 rank 共用一张卡。</li>
+</ul>
+<p>全部 “all cases passed”。8 卡用例在 MI455X 的 4 卡机器上一直被跳过，这次是第一次跑。</p>
+
+<h3>3.6 gfx950 上的性能修正（EP8、T=8192，四个算子合计 µs/层）</h3>
+<div class="scroll"><table>
+  <tr><th class="l">改动</th><th>合计</th><th class="l">原因</th></tr>
+  <tr><td>初版移植（queue 按 peer 绑定，其余照搬）</td><td>6515</td><td class="l"></td></tr>
+  <tr><td>partial 行改用 16 B store</td><td>6332</td><td class="l">8 B store 写 uncached 内存，每条 line 都是半行写</td></tr>
+  <tr><td>doorbell 前不做 L2 写回；等待后不做 L2 失效</td><td>5978</td><td class="l">combine post 每个窗口都对本 XCD 的整个 L2 做一次 <code>buffer_wbl2</code></td></tr>
+  <tr><td>combine post 窗口从 64 个 token 改为 256 个</td><td>—</td><td class="l">每个 peer 一个 queue 时，一个 queue 要走完来源的 8192 个 token，每个窗口都有几次串行往返；<code>combine_kernel</code> 从 1104 µs 降到 404 µs</td></tr>
+  <tr><td>按 token 顺序发送 + 进度字（3.4）</td><td>5506</td><td class="l">wait 能边收边拷</td></tr>
+  <tr><td><code>combine_final</code> 只读 token 实际去过的 rank 的行</td><td>5371</td><td class="l">EP8 下平均 3.9 个 rank，原来读全部 8 个；这些读走的是 uncached 内存</td></tr>
+  <tr><td>进度 FENCE 4 次/queue，每走一步敲一次 doorbell</td><td>5314</td><td class="l">见 3.4</td></tr>
+  <tr><td>等待中的 kernel 只占一半 CU（6.3 节）</td><td>5299</td><td class="l">时间不变，CU·时间少 40%</td></tr>
+</table></div>
+
+<h3>3.7 Python 与构建</h3>
+<ul>
+  <li><code>ZeroEPPool</code>：<code>num_queues</code> 默认按架构取值，gfx1250 为 16 个，gfx950 为每 peer 1 个。用 all-gather 收集各 rank 的 KFD node，以便为每条链路选 engine。staging 行和 partial buffer 在 gfx950 上用 uncached 分配；partial buffer 不再由 torch 分配，在 <code>destroy</code> 或 GC 时释放。</li>
+  <li>新增 <code>zero_ep_arch()</code>；<code>__init__</code>、<code>ep.py</code>、<code>token_dispatcher.py</code> 里 “gfx1250 only” 的说明都已放开。</li>
+  <li>单测的跳过条件改为 gfx1250 或 gfx950。gfx950 上每 peer 的 queue 数由 <code>ZERO_EP_TEST_QUEUES_PER_PEER</code> 控制，默认 1。</li>
+  <li>bench 的 <code>--queues</code> 默认改为按架构取值，计时方式未改。</li>
+</ul>
+
+<h2>4. 性能</h2>
+
+<h3>4.1 op 级：每层 4 个 EP 算子（µs/层）</h3>
+<div class="scroll"><table>
+  <tr><th class="l">配置</th><th>EP8 T=8192</th><th>EP8 T=4096</th><th>EP4 T=8192</th><th>EP4 T=4096</th></tr>
+  <tr class="z"><td>ZeroEP（两轮）</td><td>5302 / 5297</td><td>2802 / 2779</td><td>7063 / 7091</td><td>3681 / 3671</td></tr>
+  <tr><td>DeepEP 80 CU, stage 1（两轮）</td><td>7153 / 7103</td><td>3777</td><td>8919</td><td>4622</td></tr>
+  <tr><td>DeepEP 128 CU, stage 1</td><td>7030</td><td>3679</td><td>8980</td><td>4628</td></tr>
+  <tr><td>ZeroEP vs DeepEP 80 CU</td><td class="good">−25.7%</td><td class="good">−26.1%</td><td class="good">−20.7%</td><td class="good">−20.5%</td></tr>
+  <tr><td>SDMA 全互发下限（4 × 每算子）</td><td>3860</td><td>1950</td><td>≈ 6090*</td><td>≈ 3040*</td></tr>
+</table></div>
+<p class="note">* EP4 的下限按实测的 59.6 GB/s/链路和每链路约 90.7 MB（T=8192）估算。</p>
+<p>EP8、T=8192 时每个算子的耗时（µs）：</p>
+<div class="legend"><span style="--sw: var(--zero)">ZeroEP</span><span style="--sw: var(--deep)">DeepEP 80 CU</span></div>
+<div class="bars">
+  <div class="bar-row"><div class="lab">dispatch</div><div class="bar zero" style="width:64.8%">1261</div></div>
+  <div class="bar-row"><div class="lab"></div><div class="bar deep" style="width:89.9%">1751</div></div>
+  <div class="group-gap"></div>
+  <div class="bar-row"><div class="lab">combine</div><div class="bar zero" style="width:67.7%">1319</div></div>
+  <div class="bar-row"><div class="lab"></div><div class="bar deep" style="width:92.9%">1810</div></div>
+  <div class="group-gap"></div>
+  <div class="bar-row"><div class="lab">combine bwd</div><div class="bar zero" style="width:65.6%">1277</div></div>
+  <div class="bar-row"><div class="lab"></div><div class="bar deep" style="width:84.5%">1645</div></div>
+  <div class="group-gap"></div>
+  <div class="bar-row"><div class="lab">dispatch bwd</div><div class="bar zero" style="width:74.2%">1445</div></div>
+  <div class="bar-row"><div class="lab"></div><div class="bar deep" style="width:100.0%">1947</div></div>
+</div>
+<p class="note">ZeroEP 的四个算子都在 1.28–1.45 ms，比链路下限（965 µs）多约 30%。多出来的时间包括：拿到计数矩阵和第一次 doorbell 之前的路由；每个 queue 4 次进度 FENCE 和最后一次到达；最后一段行到达之后的展开；以及 combine 第二阶段的 final。EP4 时每个 rank 只有 3 条链路，每条链路的数据量是 EP8 的约 1.6 倍，所以 EP4 反而更慢。</p>
+
+<h3>4.2 负载倾斜</h3>
+<div class="scroll"><table>
+  <tr><th class="l">配置（EP8、T=8192、4 层）</th><th>ZeroEP</th><th>DeepEP 80 CU</th><th>DeepEP 128 CU</th><th>ZeroEP vs DeepEP 80</th></tr>
+  <tr><td>op 级，rank 0 收到 1.23× 平均行数（<code>--hot-bias 1e-4 --hot-experts 4</code>）</td><td>8304</td><td>9166</td><td>9068</td><td class="good">−9.4%</td></tr>
+  <tr><td>op 级，极端倾斜（<code>--hot-bias 0.015</code>，rank 0 约 4.5×）</td><td>30398</td><td>34062</td><td>—</td><td class="good">−10.8%</td></tr>
+  <tr><td>端到端 step，rank 0 收到 1.24× 平均行数（<code>bench_moe_ep.py --hot-bias 0.015</code>）</td><td>125.30 ms</td><td>133.79 ms</td><td>133.55 ms</td><td class="good">−6.3%</td></tr>
+</table></div>
+<p class="note">op 级 bench 的 router 分数是饱和的：64 维随机特征，logit 的标准差约 8，很多 expert 的分数在 fp32 下正好等于 1.0。因此给 rank 0 的全部 expert 加偏置，只会让它赢下所有平局，倾斜一下子变成 2.6× 以上。改为只给 rank 0 的 4 个 expert 加 1e-4，得到 1.23×。端到端 bench 的 router 没有饱和，用原来的 <code>--hot-bias 0.015</code> 就是 1.24×。</p>
+
+<h2>5. 端到端：MoE 训练 step 与显存</h2>
+<div class="scroll"><table>
+  <tr><th class="l">配置</th><th>ZeroEP</th><th>DeepEP 80 CU</th><th>DeepEP 128 CU</th><th>ZeroEP vs DeepEP 80</th></tr>
+  <tr><td>EP8 T=8192, 4 层</td><td>108.78 ms · 27.48 GiB</td><td>118.15 ms · 22.43 GiB</td><td>118.07 ms · 23.18 GiB</td><td class="good">−7.9% · <span class="bad">+5.05 GiB</span></td></tr>
+  <tr><td>EP8 T=4096, 4 层</td><td>59.25 ms · 18.31 GiB</td><td>64.39 ms · 16.51 GiB</td><td>64.04 ms · 17.26 GiB</td><td class="good">−8.0% · <span class="bad">+1.80 GiB</span></td></tr>
+  <tr><td>EP8 T=8192, 8 层</td><td>218.55 ms · 43.35 GiB</td><td>236.58 ms · 37.65 GiB</td><td>236.38 ms · 38.40 GiB</td><td class="good">−7.6% · <span class="bad">+5.70 GiB</span></td></tr>
+  <tr><td>EP4 T=8192, 4 层</td><td>124.07 ms · 30.30 GiB</td><td>134.21 ms · 26.19 GiB</td><td>134.01 ms · 26.56 GiB</td><td class="good">−7.6% · <span class="bad">+4.11 GiB</span></td></tr>
+  <tr><td>EP4 T=4096, 4 层</td><td>70.58 ms · 21.18 GiB</td><td>75.00 ms · 19.38 GiB</td><td>74.64 ms · 19.76 GiB</td><td class="good">−5.9% · <span class="bad">+1.80 GiB</span></td></tr>
+  <tr><td>EP8 T=8192, 4 层，倾斜 1.24×</td><td>125.30 ms · 28.12 GiB</td><td>133.79 ms · 23.14 GiB</td><td>133.55 ms · 23.89 GiB</td><td class="good">−6.3% · <span class="bad">+4.98 GiB</span></td></tr>
+</table></div>
+<p class="note">每格是 step 的毫秒数（最慢 rank 每步的中位数）· 设备显存。设备显存是 run 在权重和输入之外占用的部分（<code>mem_get_info</code>），取所有 rank 的最大值。</p>
+
+<h3>5.1 显存构成（EP8、T=8192、4 层）</h3>
+<div class="scroll"><table>
+  <tr><th class="l"></th><th>设备总量</th><th>torch 之外</th><th class="l">其中通信 buffer</th><th>torch peak</th></tr>
+  <tr class="z"><td>ZeroEP</td><td>27.48 GiB</td><td>9.71 GiB</td><td class="l">6.15 GiB：2 × 1.31 staging + 2 × 1.75 combine（接收区 + partial）+ routing</td><td>16.13 GiB</td></tr>
+  <tr><td>DeepEP 80 CU</td><td>22.43 GiB</td><td>4.43 GiB</td><td class="l">1.25 GiB（1 个 buffer）</td><td>16.15 GiB</td></tr>
+  <tr><td>DeepEP 128 CU</td><td>23.18 GiB</td><td>5.18 GiB</td><td class="l">2.00 GiB（1 个 buffer）</td><td>16.15 GiB</td></tr>
+</table></div>
+<ul>
+  <li>combine buffer 的大小是 <code>2 × NR × max_tokens × (row + 4K)</code>，随 rank 数线性增长。EP8 时接收区和 partial buffer 各 1.75 GiB，是 MI455X EP4 时的两倍。</li>
+  <li>torch peak 和 DeepEP 一样：gfx950 上 partial buffer 是 uncached 的 HIP 分配，不在 torch 里。MI455X 报告中由它带来的 0.88 GiB 差距在这里不存在。</li>
+  <li>staging buffer 按 capacity 1.5× 预留。倾斜 1.24× 时也没有 overflow。</li>
+</ul>
+
+<h2>6. CU 使用</h2>
+<p>方法：torch.profiler 抓 op 级 bench（EP8、T=8192）5 个 step 的全部 kernel，8 个 rank 取平均。CU·时间 = min(grid, 256) × 时长，grid 超过 256 的按 256 计。rocprofv3 1.4.1 在这个镜像里可以用，但 bench 结束时调用 <code>os._exit</code>，rocprofv3 来不及写出数据，所以 CU 统计改用 torch.profiler，脚本也随代码一起提交。</p>
+
+<h3>6.1 每个 kernel（op 级 bench，EP8、T=8192）</h3>
+<div class="scroll"><table>
+  <tr><th class="l">ZeroEP kernel</th><th>每 step 次数</th><th>中位 µs</th><th>grid × 线程</th><th>CU</th><th>CU·ms/层</th></tr>
+  <tr class="z"><td>wait_kernel（dispatch / replay）</td><td>8</td><td>950.1</td><td>129 × 256</td><td>129</td><td>247.5</td></tr>
+  <tr class="z"><td>combine_final（combine / dispatch bwd）</td><td>8</td><td>817.6</td><td>128 × 256</td><td>128</td><td>217.2</td></tr>
+  <tr class="z"><td>combine_kernel（reduce + post）</td><td>8</td><td>406.2</td><td>32775 × 256</td><td>256</td><td>207.9</td></tr>
+  <tr class="z"><td>local_copy_kernel</td><td>8</td><td>45.5</td><td>256 × 256</td><td>256</td><td>23.4</td></tr>
+  <tr class="z"><td>dispatch_kernel（route + post）</td><td>4</td><td>233.0</td><td>32 × 256</td><td>32</td><td>7.5</td></tr>
+  <tr class="z"><td>replay_kernel</td><td>4</td><td>157.7</td><td>7 × 256</td><td>7</td><td>1.1</td></tr>
+  <tr class="z"><td>permuted_probs_kernel</td><td>4</td><td>5.0</td><td>2048 × 256</td><td>256</td><td>1.3</td></tr>
+  <tr class="z"><td>counts_kernel / release_kernel</td><td>16</td><td>4.5</td><td>1 × 256 / 1 × 32</td><td>1</td><td>0.0</td></tr>
+  <tr><th class="l">DeepEP 80 CU kernel</th><th>每 step 次数</th><th>中位 µs</th><th>grid × 线程</th><th>CU</th><th>CU·ms/层</th></tr>
+  <tr><td>dispatch（V2）</td><td>8</td><td>1323.9</td><td>80 × 1024</td><td>80</td><td>212.2</td></tr>
+  <tr><td>combine（V2）</td><td>8</td><td>1372.1</td><td>80 × 1024</td><td>80</td><td>220.2</td></tr>
+  <tr><td>unpermute_kernel</td><td>8</td><td>268.1</td><td>64505 × 512</td><td>256</td><td>137.1</td></tr>
+  <tr><td>permute_kernel</td><td>8</td><td>231.5</td><td>32252 × 512</td><td>256</td><td>119.5</td></tr>
+  <tr><td>cached_notify_combine</td><td>8</td><td>76.5</td><td>41 × 512</td><td>41</td><td>10.0</td></tr>
+  <tr><td>permute_preprocessing_kernel</td><td>4</td><td>50.2</td><td>63 × 512</td><td>63</td><td>3.2</td></tr>
+  <tr><td>notify_dispatch / cached_notify_dispatch / layout</td><td>12</td><td>42–50</td><td>≤ 32 × 256</td><td>≤ 32</td><td>0.7</td></tr>
+</table></div>
+
+<h3>6.2 每个算子的 CU·时间（CU·ms/层）</h3>
+<div class="scroll"><table>
+  <tr><th class="l">算子</th><th>ZeroEP kernel 时间</th><th>ZeroEP CU·ms</th><th>DeepEP 80 CU kernel 时间</th><th>DeepEP 80 CU·ms</th><th>DeepEP 128 CU·ms</th></tr>
+  <tr><td>dispatch</td><td>1218 µs</td><td>139.4</td><td>1687 µs</td><td>171.1</td><td>233.2</td></tr>
+  <tr><td>combine</td><td>1227 µs</td><td>208.6</td><td>1719 µs</td><td>179.1</td><td>246.9</td></tr>
+  <tr><td>combine bwd</td><td>1200 µs</td><td>141.4</td><td>1590 µs</td><td>164.5</td><td>226.3</td></tr>
+  <tr><td>dispatch bwd</td><td>1289 µs</td><td>216.6</td><td>1812 µs</td><td>188.1</td><td>256.7</td></tr>
+  <tr><td><b>合计</b></td><td><b>4933 µs</b></td><td><b>705.9</b></td><td><b>6809 µs</b></td><td><b>702.8</b></td><td><b>963.1</b></td></tr>
+  <tr><td>运行期间平均占用 CU</td><td></td><td>143</td><td></td><td>103</td><td>142</td></tr>
+  <tr><td>T=4096 合计</td><td>2572 µs</td><td>363.6</td><td>3554 µs</td><td>356.7</td><td>—</td></tr>
+</table></div>
+
+<h3>6.3 等待中的 kernel 占多少 CU</h3>
+<p>在 MI355X 上，搬运受链路限制，每个算子约 1 ms。ZeroEP 有两个 kernel 在这段时间里一边等一边拷：wait 的 expand，以及 <code>combine_final</code>。如果不加限制，它们会占满 256 个 CU：wait 每个 CU 一个 block，final 有 2048 个 block 同时驻留。而行到达的速度只有约 420 GB/s，用不着那么多 CU。下面是 EP8、T=8192 下这两个 kernel 所占 CU 上限的扫描：</p>
+<div class="scroll"><table>
+  <tr><th class="l">wait / final 的 CU 上限</th><th>四个算子合计 µs/层</th><th>CU·ms/层</th><th>运行期间平均占用 CU</th></tr>
+  <tr><td>256 / 不限（MI455X 的做法）</td><td>5379</td><td>1178</td><td>237</td></tr>
+  <tr class="z"><td><b>128 / 128（默认：<code>waiting_cus</code> = CU 数的一半）</b></td><td><b>5274</b></td><td><b>704</b></td><td><b>143</b></td></tr>
+  <tr><td>64 / 64</td><td>5628</td><td>492</td><td>94</td></tr>
+  <tr><td>32 / 32</td><td>6076</td><td>382</td><td>68</td></tr>
+</table></div>
+<p>结论：</p>
+<ul>
+  <li><b>gfx950 上 ZeroEP 的 CU 用量与 DeepEP 80 CU 持平，时间短约 25%。</b>DeepEP 的 dispatch / combine kernel 在搬运期间占 80 个 CU（128 CU 配置下占 128 个），permute / unpermute 铺满整卡。ZeroEP 的发包 kernel（dispatch_kernel 占 32 个 block，replay_kernel 占 7 个）几乎不占 CU；它的 CU 时间几乎全花在等待加拷出和 combine 的规约上。</li>
+  <li><b>wait 和 final 大部分时间在自旋。</b>上限降到 64 时只慢 7%，说明一半 CU 就够；剩下的 CU 理论上可以让给另一条 stream 上的 GEMM，但这一点没有测过。</li>
+</ul>
+
+<h2>7. 与 MI455X 的差异</h2>
+<div class="scroll"><table>
+  <tr><th class="l"></th><th class="l">MI455X（gfx1250，EP4）</th><th class="l">MI355X（gfx950，EP8 / EP4）</th></tr>
+  <tr><td>SDMA engine</td><td class="l">每条链路都推荐全部 16 个 engine，16 个 queue 都发给所有接收方</td><td class="l">每条链路 1 个推荐的偶数 engine；奇数 engine 用不了；每个 engine 8 个用户 queue，所有进程共享；每个 peer 1 个 queue</td></tr>
+  <tr><td>带宽</td><td class="l">一个算子约 300 µs（T=8192），搬运不是主要瓶颈</td><td class="l">每链路约 60 GB/s，一个算子 ≥ 965 µs（EP8 T=8192 的下限），两边都受链路限制</td></tr>
+  <tr><td>wait</td><td class="l">按 queue 的 walk 顺序到达，边收边拷；行宽不是 256 B 整数倍时等全部到齐再拷</td><td class="l">按 token 顺序发送，每个 queue 4 次进度 FENCE；读 engine 写入的数据走 <code>sc1</code>，行宽不对齐也能边收边拷</td></tr>
+  <tr><td>CU</td><td class="l">ZeroEP 每层 268 CU·ms，DeepEP 160 CU 为 311（−14%）</td><td class="l">ZeroEP 706 CU·ms，DeepEP 80 CU 为 703、128 CU 为 963；等待 kernel 只占一半 CU</td></tr>
+  <tr><td>DeepEP 配置</td><td class="l">160 CU，stage 0（MI455X 上最快）</td><td class="l">80 CU，stage 1（Primus 的 MI355X DeepSeek-V3 配置）；160 CU 在 EP8 上 fault；128 CU 只快 1.7%</td></tr>
+  <tr><td>收益</td><td class="l">op 级 −33%，整步 −2.3%</td><td class="l">op 级 −25.7%，整步 −7.9%：EP 通信在 step 里占比更大</td></tr>
+  <tr><td>显存</td><td class="l">+1.4–2.0 GiB（combine 1.75 GiB）</td><td class="l">+5 GiB（EP8 时 combine 为 3.5 GiB）</td></tr>
+</table></div>
+
+<h2>8. 已知问题和没解决的风险</h2>
+<ul>
+  <li><b>gfx1250 需要在 MI455X 上复测。</b>gfx1250 路径在 MI355X 上能编译。和原版逐个 kernel 比较 ISA：local_copy、counts、release、permuted_probs 以及 8 个 combine_final 共 12 个完全相同；wait_kernel 有 8 条指令不同（操作数顺序，一处 mad 换成了 shift）；dispatch、replay、combine 的差别都来自等价的整数表达式（结合顺序、<code>nsw</code>），导致寄存器分配和调度不同。语义上应该没变化，但单测和 op 级 bench 都要在 MI455X 上重跑。</li>
+  <li><b>engine 和 queue 的数量限制。</b>KFD 给每个 engine 8 个用户 queue，由同一张卡上的所有进程共享，ROCr 自己的拷贝也会占用，所以必须设 <code>HSA_ENABLE_SDMA=0</code>。ZeroEP 每个 pool 配置、每条链路占 1 个；配置相同的 pool 共用 queue，每多一种配置就多占一套。建队列失败时会报出 engine 号。奇数 engine 不能由 kernel 启动（ROCM-32598），所以每条链路只能用一个 engine，好在实测一个 engine 已经跑满链路。</li>
+  <li><b>一致性依赖实测的硬件行为。</b>
+    <ul>
+      <li>FENCE / ATOMIC 在前面的 COPY 之后才可见：1100 次实验、两种行宽，都成立。DeepEP 的 SDMA 路径也依赖这一点。</li>
+      <li>engine 读的源行（<code>x</code>、梯度）是上一个 kernel 写的，靠 kernel 边界的写回保证可见。</li>
+      <li>engine 写的数据都放在 uncached 内存里，并用 <code>sc1</code> load 读。</li>
+      <li>实验还发现，本地 cached 显存的 L2 行没有读到 SDMA 写入前的旧值，但代码不依赖这一点。</li>
+      <li>如果将来有 kernel 用普通 load 读 engine 写入的数据，L1 那个问题会重新出现。<code>arch.cuh</code> 的注释里已经写明了。</li>
+    </ul>
+  </li>
+  <li><b>8 层时梯度校验和不完全一致。</b>前向校验和在所有配置下逐位一致；梯度范数在 4 层和倾斜配置下一致，但 8 层时 ZeroEP 为 6.143062e+05，DeepEP 为 6.143064e+05。两边各自重跑都能完全复现，所以是确定性的数值差，不是竞争。原因已经找到：单层逐位对比时，前向输出只有 3 / 65536 个 token 有元素差 1 个 bf16 ulp（7.8e-3，元素大小约 1–2）；routed 路径的梯度只有 1 个 token 差 1.2e-4；prob 梯度逐位相同。这符合 combine 里两边对各 rank 的 bf16 partial 做 fp32 求和时顺序不同：ZeroEP 按 rank 0..R−1 的顺序求和，和 gfx1250 原实现相同。顺序不同偶尔会让 bf16 舍入落到另一边，8 层把这些差异传播到少数整行（每个 rank 1–4 行），25 步累加后，范数的第 7 位就能看出来。只跑 2+5 步时，8 层的校验和也逐位一致；5、6、7 层也都一致。</li>
+  <li><b>离链路下限还有约 30%。</b>可以继续做的：路由到第一次 doorbell 之间的启动时间；combine 分更多阶段，让 final 的尾巴更短；进度 FENCE 本身的开销（每个 4–7 µs）。</li>
+  <li><b>显存。</b>combine 的 partial buffer 为发给自己的来源也留了位置（<code>s == me</code> 的行直接写进接收区），可以只按 NR − 1 个来源分配，EP8 时能省 1/8。staging 的 capacity 1.5× 也是显存与 overflow 风险之间的取舍。</li>
+  <li><b>运行时的事故。</b>DeepEP 160 CU 和一次调试中的 memory fault 让 8 个 rank 都写了 GPU core dump，总共 642 GB，写满了共享节点的磁盘（已删除）。现在测试脚本里关闭了 core dump（<code>ulimit -c 0</code>、<code>HSA_ENABLE_COREDUMP=0</code>）。</li>
+</ul>
+
+<h2>9. 复现</h2>
+<ul>
+  <li>构建：<code>GPU_ARCHS=gfx950 MAX_JOBS=128 python3 setup.py build_ext --inplace</code>，之后修改 zero 部分只需 <code>GPU_ARCHS=gfx950 zero/build.sh</code>。</li>
+  <li>冒烟测试：<code>zero/tests/sdma_smoke.cu</code>，文件头里有编译命令和各个模式（两卡、<code>a2a</code>、<code>order</code>、<code>alternate</code>、<code>race</code>）。</li>
+  <li>单测：<code>torchrun --nproc_per_node 8 zero/tests/test_zero_ep_dispatch.py</code>、<code>test_zero_ep_token_dispatcher.py</code>（另有 <code>--share-gpu</code> 和 <code>ZERO_EP_TEST_QUEUES_PER_PEER=2</code>）。</li>
+  <li>op 级：<code>bench_ep_ops.py --dispatcher zeroep|deepep --deepep-cu 80 --sync-free-stage 1 --tokens 8192 [--hot-bias 1e-4 --hot-experts 4]</code>；端到端：<code>bench_moe_ep.py ... --layers 4|8 [--hot-bias 0.015]</code>；CU：<code>cu_ops.py ... --out DIR</code> 加 <code>cu_report.py DIR</code>。</li>
+</ul>
+
+<footer>数据来源：MI355X 节点上的 <code>~/zeroep_runs/campaign*.log</code>（op 级与端到端）、<code>~/zeroep_runs/cu/</code>（kernel trace）；设计描述依据 <code>zero/csrc/ep/zero_ep.cu</code> 文件头注释、<code>zero/csrc/sdma/arch.cuh</code> 和 host 端的 launch 代码。</footer>
+</main>
+</body>
+</html>
