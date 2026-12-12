@@ -92,6 +92,8 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
         token_step=0,
         calls=2,
         fp32_accum=False,
+        overlap=True,
+        skew=False,
     ):
         torch.cuda.set_device(self.device)
         group, rank = dist.group.WORLD, self.rank
@@ -116,6 +118,9 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
             poison_mega_heap()
             x = randn(num_tokens, hidden)
             logits = torch.randn(num_tokens, num_experts, device=self.device, generator=gen)
+            if skew:
+                # rank 0's experts take most routes: its pool is past the fused backward's limit, the others' not
+                logits[:, :experts_per_rank] += 3.0
             topk_w, topk_idx = logits.sigmoid().topk(num_topk, dim=-1)
             dy = randn(num_tokens, hidden)
             lx, ltw, lw1, lw2, lnw = (t.clone().requires_grad_() for t in (x, topk_w, w1, w2, norm_weight))
@@ -138,6 +143,7 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
                 activation,
                 post_norm_weight=lnw,
                 post_norm_eps=EPS,
+                post_norm_overlap=overlap,
                 **accum,
             )
             y.backward(dy)
@@ -167,9 +173,15 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
             assert_snr_all_ranks(self, results, 30, _snr)
 
     @skip_if_lt_x_gpu(2)
-    def test_muse_spark_shape(self):
+    @parametrize("overlap", [True, False])
+    def test_muse_spark_shape(self, overlap):
         # Muse Spark's latent MoE: hidden (latent) 4096, expert FFN 4096, top-8
-        self._run(1024, 4096, 4096, 16, 8)
+        self._run(1024, 4096, 4096, 16, 8, overlap=overlap)
+
+    @skip_if_lt_x_gpu(2)
+    def test_skewed(self):
+        # the hot rank takes the separate backward while the others take the fused launch, in the same call
+        self._run(1024, 4096, 4096, 8, 8, skew=True)
 
     @skip_if_lt_x_gpu(2)
     def test_ragged(self):
@@ -186,9 +198,9 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
         self._run(512, 1024, 512, 4, 4)
 
     @skip_if_lt_x_gpu(2)
-    @parametrize("calls", [3])
-    def test_repeated_calls(self, calls):
-        self._run(256, 2048, 1024, 8, 8, calls=calls)
+    @parametrize("overlap", [True, False])
+    def test_repeated_calls(self, overlap):
+        self._run(256, 2048, 1024, 8, 8, calls=3, overlap=overlap)
 
 
 if __name__ == "__main__":

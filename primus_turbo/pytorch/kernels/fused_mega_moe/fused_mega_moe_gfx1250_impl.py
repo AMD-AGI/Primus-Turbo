@@ -35,6 +35,8 @@ from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_dispatch import (
 from primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel import (
     dispatch_gemm_nt_gfx1250,
     dispatch_only_gfx1250,
+    dispatch_post_norm_dgrad_fits,
+    dispatch_post_norm_dgrad_gfx1250,
 )
 from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_combine_kernel import (
     combine_only_gfx1250,
@@ -218,43 +220,33 @@ def stage2_post_norm_forward(
     norm_weight: torch.Tensor,
     eps: float,
     activation=None,
+    overlap: bool = True,
 ):
-    """Activation + L2 GEMM (the tuned standalone grouped GEMM) + combine, the post norm with the routing weight
-    applied per row in the combine's fold.
+    """Activation + L2 GEMM + combine, the post norm with the routing weight applied per row in the combine's fold.
+    With ``overlap`` the GEMM and the combine are one launch (``gemm_combine_nt_gfx1250``), whose combine folds and
+    sends each pool block once its tiles are done, as the standard stage2 does; without, the L2 output comes from
+    the standalone grouped GEMM first and the combine runs after it (``combine_only_gfx1250``).
 
     Returns ``(y [tokens, hidden], act, l2, rstd)``: ``act`` (the unweighted activation, dW2's operand), ``l2``
     (the L2 output before the norm) and ``rstd`` (per pool row) for :func:`stage2_post_norm_backward`."""
     act = swiglu_flydsl_kernel(
         l1_out, num_tile_blocks=handle.num_tile_blocks, scale=None, activation=activation
     )
-    l2 = grouped_gemm_bf16_nt(act, w2, handle.num_tokens_per_expert_prefix)
     # the combine's fold normalizes and weights each routed row as it reads it, once, and keeps its rstd
-    y, l2, rstd = combine_only_gfx1250(
-        l2, handle, topk_idx, post_norm=(norm_weight.contiguous(), dispatch_weights, float(eps))
-    )
+    post_norm = (norm_weight.contiguous(), dispatch_weights, float(eps))
+    if overlap:
+        y, l2, rstd = gemm_combine_nt_gfx1250(act, w2, handle, topk_idx, post_norm=post_norm)
+    else:
+        l2 = grouped_gemm_bf16_nt(act, w2, handle.num_tokens_per_expert_prefix)
+        y, l2, rstd = combine_only_gfx1250(l2, handle, topk_idx, post_norm=post_norm)
     return y, act, l2, rstd
 
 
-def stage2_post_norm_backward(
-    grad_y: torch.Tensor,
-    l1_out: torch.Tensor,
-    act: torch.Tensor,
-    l2: torch.Tensor,
-    rstd: torch.Tensor,
-    dispatch_weights: torch.Tensor,
-    norm_weight: torch.Tensor,
-    w2: torch.Tensor,
-    handle: DispatchHandle,
-    activation=None,
-    need_norm_weight_grad: bool = True,
-    dw2_out: Optional[torch.Tensor] = None,
+def _post_norm_backward_rows(
+    token_buffer, l2, rstd, dispatch_weights, norm_weight, handle, need_norm_weight_grad
 ):
-    """dy dispatch + post-norm backward + L2 dgrad + activation backward + dW2.
-
-    Returns ``(grad_l1, grad_gate, dW2, d_norm_weight)``: ``grad_gate`` (f32 per pool row) is the routing-weight
-    gradient stage1's backward combines into ``grad_topk_weights``. With ``dw2_out`` (bf16, w2's shape) dW2 is
-    added into it and returned as None."""
-    token_buffer = dispatch_only_gfx1250(grad_y.contiguous().to(torch.bfloat16), handle)
+    """The norm's backward over the pool rows, in Triton, once dy has landed in ``token_buffer``.
+    Returns ``(dl2, grad_gate, d_norm_weight)``."""
     rows, hidden = l2.shape
     num_recv = token_buffer.shape[0]
     dl2 = torch.empty_like(l2)
@@ -290,8 +282,59 @@ def stage2_post_norm_backward(
             num_warps=warps,
         )
     d_norm_weight = dwp.sum(0).to(norm_weight.dtype) if need_norm_weight_grad else None
+    return dl2, grad_gate, d_norm_weight
+
+
+# up to this many pool rows per balanced share the post norm's dgrad runs fused with the dispatch: there the
+# norm in the dgrad tiles is cheap and the dispatch hides behind the dgrad; on a skewed pool the norm's work
+# piles up on the tiles of the hot experts, where the Triton pass is faster
+_POST_NORM_FUSED_DGRAD_MAX_ROWS_RATIO = 1.5
+
+
+def stage2_post_norm_backward(
+    grad_y: torch.Tensor,
+    l1_out: torch.Tensor,
+    act: torch.Tensor,
+    l2: torch.Tensor,
+    rstd: torch.Tensor,
+    dispatch_weights: torch.Tensor,
+    norm_weight: torch.Tensor,
+    w2: torch.Tensor,
+    handle: DispatchHandle,
+    activation=None,
+    need_norm_weight_grad: bool = True,
+    dw2_out: Optional[torch.Tensor] = None,
+    overlap: bool = True,
+):
+    """dy dispatch + post-norm backward + L2 dgrad + activation backward + dW2. With ``overlap``, on a balanced pool
+    the dispatch, the norm's backward (in the dgrad tiles) and the dgrad are one launch, so the dispatch hides
+    behind the dgrad as in the standard stage2; on a skewed pool (many more rows than an even split gives), or
+    without ``overlap``, the dispatch, the norm's backward in Triton and the dgrad run one after another. Ranks
+    may pick differently: both paths dispatch the same way.
+
+    Returns ``(grad_l1, grad_gate, dW2, d_norm_weight)``: ``grad_gate`` (f32 per pool row) is the routing-weight
+    gradient stage1's backward combines into ``grad_topk_weights``. With ``dw2_out`` (bf16, w2's shape) dW2 is
+    added into it and returned as None."""
+    dy = grad_y.contiguous().to(torch.bfloat16)
     prefix, counts = handle.num_tokens_per_expert_prefix, handle.num_tokens_per_expert
-    grad_act = grouped_gemm_bf16_nn(dl2, w2, prefix)
+    # an even split gives each rank its tokens x topk routes plus up to a block of padding per expert
+    balanced_rows = dy.shape[0] * int(get_symm_buffer_for_mega_moe().num_topk) + w2.shape[0] * BLOCK_M
+    fused = overlap and l2.shape[0] <= _POST_NORM_FUSED_DGRAD_MAX_ROWS_RATIO * balanced_rows
+    if fused and dispatch_post_norm_dgrad_fits(w2.shape[2], dy.device):
+        grad_act, dl2, grad_gate, d_norm_weight = dispatch_post_norm_dgrad_gfx1250(
+            dy, handle, l2, rstd, dispatch_weights, norm_weight, w2, need_norm_weight_grad
+        )
+    else:
+        dl2, grad_gate, d_norm_weight = _post_norm_backward_rows(
+            dispatch_only_gfx1250(dy, handle),
+            l2,
+            rstd,
+            dispatch_weights,
+            norm_weight,
+            handle,
+            need_norm_weight_grad,
+        )
+        grad_act = grouped_gemm_bf16_nn(dl2, w2, prefix)
     grad_l1 = swiglu_backward_flydsl_kernel(
         grad_act, l1_out, handle.num_tile_blocks, scale=None, activation=activation
     )

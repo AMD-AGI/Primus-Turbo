@@ -42,7 +42,7 @@ from primus_turbo.flydsl.utils.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
-from primus_turbo.flydsl.utils.gemm_helper import emit_if_then
+from primus_turbo.flydsl.utils.gemm_helper import emit_for, emit_if_then
 
 _WARP = 64
 _BLOCK_THREADS = 512
@@ -391,6 +391,236 @@ def _sum_pool_rows_post_norm(
             dst_base + col,
             cache_modifier=CPOL_SYSTEM_STREAM,
         )
+
+
+# rows the workgroup-wide norm backward keeps in flight per pass (their loads overlap; one barrier per pass)
+POST_NORM_BWD_ROWS_PER_PASS = 4
+
+
+class _PostNormBwdRows:
+    """The per-row work of :func:`post_norm_bwd_rows`: a few rows per pass over the whole workgroup, each thread 8
+    columns per ``block_threads * 8``-column chunk, the passes' row sums combined across the waves through LDS."""
+
+    def __init__(
+        self,
+        thread_index,
+        lds,
+        block_threads,
+        token_buffer_ptr,
+        num_recv,
+        pool_row_to_recv_token_res,
+        l2_ptr,
+        dl2_ptr,
+        rstd_res,
+        weight_res,
+        norm_weight_res,
+        grad_gate_ptr,
+        hidden,
+        has_dw,
+    ):
+        cols_per_step = block_threads * _PVEC
+        self.f32_vec = fx.T.vec(_PVEC, fx.T.f32)
+        self.bf16_vec = fx.T.vec(_PVEC, fx.T.bf16)
+        self.hidden, self.has_dw, self.num_recv = hidden, has_dw, num_recv
+        self.num_waves = block_threads // WAVE
+        self.row_bytes = hidden * 2
+        self.token_buffer_ptr, self.l2_ptr, self.dl2_ptr = token_buffer_ptr, l2_ptr, dl2_ptr
+        self.recv_res, self.rstd_res, self.weight_res = pool_row_to_recv_token_res, rstd_res, weight_res
+        self.norm_weight_res, self.grad_gate_ptr = norm_weight_res, grad_gate_ptr
+        self.lds = lds
+        self.wave = thread_index // fx.Int32(WAVE)
+        self.lane = thread_index % fx.Int32(WAVE)
+        # columns past the row read 0 and their stores drop: the row resources span exactly one row
+        self.cols = [
+            fx.Int32(chunk * cols_per_step) + thread_index * fx.Int32(_PVEC)
+            for chunk in range(ceildiv(hidden, cols_per_step))
+        ]
+        self.one = fx.arith.constant_vector(1.0, self.f32_vec)
+        self.dw_sums = []
+        if has_dw:
+            self.dw_sums = [fx.make_rmem_tensor(fx.make_layout(_PVEC, 1), fx.Float32) for _ in self.cols]
+            zero = fx.arith.constant_vector(0.0, self.f32_vec)
+            for acc in self.dw_sums:
+                fx.memref_store_vec(zero, acc)
+
+    def _wp1(self, col):
+        # past the row the weight reads 0 (bounded resource)
+        w = buffer_load(self.norm_weight_res, col, vec_width=_PVEC, dtype=fx.T.bf16)
+        return fx.arith.addf(self.one, fx.arith.extf(self.f32_vec, w))
+
+    def _rounded(self, value):
+        return fx.arith.extf(self.f32_vec, fx.arith.trunc_f(self.bf16_vec, value))
+
+    def _workgroup_sums_n(self, it, values):
+        """Each value summed over the workgroup: wave sums, lane 0 of each wave into LDS (slots alternating with
+        the pass parity, so one barrier per pass suffices), then every thread adds the waves' entries."""
+        n = len(values)
+        sums = [_wave_sum_f32(v, WAVE) for v in values]
+        base = (it % fx.Int32(2)) * fx.Int32(self.num_waves * n) + self.wave * fx.Int32(n)
+
+        def publish(*_):
+            for i, v in enumerate(sums):
+                st(self.lds, base + fx.Int32(i), v, scope="workgroup", space=3)
+
+        emit_if_then(self.lane == fx.Int32(0), publish)
+        fx.gpu.barrier()
+        first = (it % fx.Int32(2)) * fx.Int32(self.num_waves * n)
+        total = [None] * n
+        for w in range(self.num_waves):
+            for i in range(n):
+                v = ld(self.lds, first + fx.Int32(w * n + i), scope="workgroup", space=3, dtype=fx.T.f32)
+                total[i] = v if total[i] is None else fx.arith.ArithValue(total[i]).addf(v)
+        return [fx.arith.ArithValue(t) for t in total]
+
+    def rows_pass(self, it, first_row, count):
+        """Pass ``it``: rows ``first_row + it * R + j`` (j < R, R = POST_NORM_BWD_ROWS_PER_PASS) that are below
+        ``count``; the others get empty resources (no loads, dropped stores)."""
+        f32, f32_vec = fx.T.f32, self.f32_vec
+        zero = fx.arith.constant(0.0, type=f32)
+        R = POST_NORM_BWD_ROWS_PER_PASS
+        wp1s = [self._wp1(col) for col in self.cols]
+        rows = []
+        for j in range(R):
+            local = it * fx.Int32(R) + fx.Int32(j)
+            valid = local < count
+            pool_row = first_row + arith.select(valid, local, fx.Int32(0))
+            recv_token = buffer_load(self.recv_res, pool_row, vec_width=1, dtype=fx.T.i32)
+            live = valid & (recv_token < fx.Int32(self.num_recv))
+            y_res = _pool_row_resource(self.l2_ptr, pool_row, self.row_bytes, live)
+            g_res = _pool_row_resource(
+                self.token_buffer_ptr, arith.select(live, recv_token, fx.Int32(0)), self.row_bytes, live
+            )
+            # a padding row's rstd and routing weight are unset: 0 makes its outputs 0
+            r = arith.select(live, buffer_load(self.rstd_res, pool_row, vec_width=1, dtype=f32), zero)
+            p = arith.select(live, buffer_load(self.weight_res, pool_row, vec_width=1, dtype=f32), zero)
+            ys = [
+                fx.arith.extf(f32_vec, buffer_load(y_res, col, vec_width=_PVEC, dtype=fx.T.bf16))
+                for col in self.cols
+            ]
+            # dy rows a peer GPU pushed in this launch
+            gs = [
+                fx.arith.extf(
+                    f32_vec,
+                    buffer_load(
+                        g_res, col, vec_width=_PVEC, dtype=fx.T.bf16, cache_modifier=CPOL_SYSTEM_STREAM
+                    ),
+                )
+                for col in self.cols
+            ]
+            rows.append(dict(valid=valid, pool_row=pool_row, r=r, p=p, ys=ys, gs=gs))
+        partials = []
+        for row in rows:
+            r_v, p_v = _vector.broadcast(f32_vec, row["r"]), _vector.broadcast(f32_vec, row["p"])
+            row["ss"] = [self._rounded(fx.arith.mulf(y, w1)) for y, w1 in zip(row["ys"], wp1s)]
+            row["gns"] = [self._rounded(fx.arith.mulf(g, p_v)) for g in row["gs"]]
+            dp_t, gs_t = None, None
+            for s_, g, gn in zip(row["ss"], row["gs"], row["gns"]):
+                n_ = self._rounded(fx.arith.mulf(s_, r_v))
+                dp_part = fx.arith.ArithValue(
+                    _vector.reduction(f32, _vector.CombiningKind.ADD, fx.arith.mulf(g, n_))
+                )
+                gs_part = fx.arith.ArithValue(
+                    _vector.reduction(f32, _vector.CombiningKind.ADD, fx.arith.mulf(gn, s_))
+                )
+                dp_t = dp_part if dp_t is None else dp_t.addf(dp_part)
+                gs_t = gs_part if gs_t is None else gs_t.addf(gs_part)
+            partials += [dp_t, gs_t]
+        sums = self._workgroup_sums_n(it, partials)
+        for j, row in enumerate(rows):
+            dp, gsum = sums[2 * j], sums[2 * j + 1]
+            r = row["r"]
+            # every thread stores the same grad_gate into a resource bounded to this row (dropped if not valid)
+            gg_res = create_buffer_resource_from_addr(
+                self.grad_gate_ptr + cast(row["pool_row"], fx.T.i64) * fx.Int64(4),
+                num_records_bytes=arith.select(row["valid"], fx.Int32(4), fx.Int32(0)),
+            )
+            buffer_store(dp, gg_res, fx.Int32(0))
+            c = fx.arith.mulf(
+                fx.arith.mulf(fx.arith.mulf(r, r), r),
+                fx.arith.divf(gsum, fx.arith.constant(float(self.hidden), type=f32)),
+            )
+            r_v, c_v = _vector.broadcast(f32_vec, r), _vector.broadcast(f32_vec, c)
+            dl2_res = _pool_row_resource(self.dl2_ptr, row["pool_row"], self.row_bytes, row["valid"])
+            for k, (col, y, s_, gn, w1) in enumerate(zip(self.cols, row["ys"], row["ss"], row["gns"], wp1s)):
+                ds = self._rounded(fx.arith.subf(fx.arith.mulf(r_v, gn), fx.arith.mulf(s_, c_v)))
+                # read by the dgrad tiles of the same launch, on other CUs
+                buffer_store(
+                    fx.arith.trunc_f(self.bf16_vec, fx.arith.mulf(ds, w1)),
+                    dl2_res,
+                    col,
+                    cache_modifier=CPOL_DEVICE_STREAM,
+                )
+                if self.has_dw:
+                    acc = self.dw_sums[k]
+                    fx.memref_store_vec(fx.arith.addf(fx.memref_load_vec(acc), fx.arith.mulf(ds, y)), acc)
+
+    def store_dw_partial(self, dw_partial_ptr, partial_row):
+        if not self.has_dw:
+            return
+        partial_res = create_buffer_resource_from_addr(
+            dw_partial_ptr + cast(partial_row, fx.T.i64) * fx.Int64(self.hidden * 4),
+            num_records_bytes=self.hidden * 4,
+        )
+        f32x4 = fx.T.vec(4, fx.T.f32)
+        for col, acc in zip(self.cols, self.dw_sums):
+            # a buffer store moves at most 128 bits
+            v = fx.memref_load_vec(acc)
+            for half in range(2):
+                part = _vector.extract_strided_slice(f32x4, v, [half * 4], [4], [1])
+                buffer_store(part, partial_res, col + fx.Int32(half * 4))
+
+
+def post_norm_bwd_rows(
+    thread_index: fx.Int32,
+    lds: ArithValue,
+    block_threads: int,
+    first_row: fx.Int32,
+    num_rows,
+    partial_row: fx.Int32,
+    token_buffer_ptr: ArithValue,
+    num_recv: int,
+    pool_row_to_recv_token_res: ArithValue,
+    l2_ptr: ArithValue,
+    dl2_ptr: ArithValue,
+    rstd_res: ArithValue,
+    weight_res: ArithValue,
+    norm_weight_res: ArithValue,
+    grad_gate_ptr: ArithValue,
+    dw_partial_ptr: ArithValue,
+    hidden: int,
+    has_dw: bool,
+):
+    """The post norm's backward over pool rows ``[first_row, first_row + num_rows)`` (``mega_post_norm_bwd_kernel``'s
+    math and roundings), the whole workgroup on ``POST_NORM_BWD_ROWS_PER_PASS`` rows at a time, once their dy rows
+    have landed in the dispatch token buffer. ``lds``: the LDS address of ``2 * waves * 2 * R`` f32 scratch;
+    ``grad_gate_ptr``: the f32 routing-weight gradient per pool row.
+
+    Per row, ``y`` its L2 output, ``g`` its dy (token buffer row ``pool_row_to_recv_token``), ``r`` its rstd and
+    ``p`` its routing weight: ``grad_gate = sum(g * n)``, and ``dl2 = round(round(r * gn - s * c) * (1 + w))``
+    with ``s = round(y * (1 + w))``, ``n = round(s * r)``, ``gn = round(g * p)``, ``c = r^3 * sum(gn * s) / hidden``.
+    A padding row (receive index ``num_recv``) reads 0 and writes 0. With ``has_dw`` the workgroup stores its f32
+    partial of ``sum(ds * y)`` as row ``partial_row`` of ``dw_partial_ptr`` (summed on the host). ``num_rows`` may
+    be a runtime count."""
+    rows = _PostNormBwdRows(
+        thread_index,
+        lds,
+        block_threads,
+        token_buffer_ptr,
+        num_recv,
+        pool_row_to_recv_token_res,
+        l2_ptr,
+        dl2_ptr,
+        rstd_res,
+        weight_res,
+        norm_weight_res,
+        grad_gate_ptr,
+        hidden,
+        has_dw,
+    )
+    count = fx.Int32(num_rows) if isinstance(num_rows, int) else num_rows
+    R = POST_NORM_BWD_ROWS_PER_PASS
+    emit_for((count + fx.Int32(R - 1)) // fx.Int32(R), lambda it: rows.rows_pass(it, first_row, count))
+    rows.store_dw_partial(dw_partial_ptr, partial_row)
 
 
 @ASTRewriter.transform
