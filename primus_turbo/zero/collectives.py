@@ -47,8 +47,8 @@ __all__ = [
     "zero_symmetric_empty",
 ]
 
-# int64 sub-regions of COLLECTIVES_FLAG_REGION: piece (src, c) of an op at its base + src * MAX_CHUNKS + c,
-# READY of rank r at READY_SUB + r
+# int64 sub-regions of COLLECTIVES_FLAG_REGION: piece (src, c) of an op, and READY of rank src for piece c,
+# at its base + src * MAX_CHUNKS + c
 AG_SUB, RS_SUB, A2A_SUB, READY_SUB = 0, 1024, 2048, 3072
 PIECE_ALIGN = 256
 DEFAULT_BANK_CAP = 256 << 20
@@ -87,7 +87,8 @@ def _flag(pusher, owner: int, sub: int, src: int = 0) -> int:
 
 
 def _ready(pusher, owner: int, src: int) -> int:
-    return pusher.flag_addr(owner, COLLECTIVES_FLAG_REGION) + (READY_SUB + src) * 8
+    """Address of ``src``'s piece-0 READY flag in ``owner``'s heap (piece c: + 8 c)."""
+    return _flag(pusher, owner, READY_SUB, src)
 
 
 def default_chunks(per_peer_bytes: int) -> int:
@@ -165,6 +166,9 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
     _check_eager(name)
     assert x.is_contiguous(), f"{name}: x must be contiguous"
     assert mode in (None,) + MODES, f"{name}: mode {mode!r}"
+    # the receive queues run on engines num_queues .. 2 num_queues - 1; past 8 they share engines with
+    # the sends, and a queue polling for a peer holds its engine until the scheduler's time slice ends
+    assert 1 <= num_queues <= 8, f"{name}: num_queues={num_queues}, at most 8 (the receive queues take the other 8 engines)"
     mode = mode or "push"
     R, rank = group.size(), group.rank()
     sub = A2A_SUB if blocks_in else AG_SUB
@@ -183,14 +187,16 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
     peer_out = _symmetric(group, out) if R > 1 else None
     if M == 0:
         return out
-    chunks = _chunks(chunks, M)
     if peer_out is not None:
+        # nothing on the receiver consumes pieces early: one piece per peer, each on its own engine
+        chunks = _chunks(chunks or 1, M)
         pusher = get_zero_pusher(group, 1, num_queues)
         pusher.begin()
         peers = pusher.peers
-        send = [[0, 0, 1, 0, 0, 1, *[_ready(pusher, p, rank) for p in peers]]]
+        # READY: no copy, but one piece per chunk (empty pieces are skipped with their fences)
+        send = [[0, 0, chunks * PIECE_ALIGN, 0, 0, 1, *[_ready(pusher, p, rank) for p in peers]]]
         send += [
-            [src_of(p), peer_out[p] + rank * M, M, _ready(pusher, rank, p), 0, 0, _flag(pusher, p, sub, rank)]
+            [src_of(p), peer_out[p] + rank * M, M, _ready(pusher, rank, p), 8, 0, _flag(pusher, p, sub, rank)]
             for p in peers
         ]
         if src_of(rank) != op + rank * M:
@@ -246,9 +252,9 @@ def zero_all_gather(
 ) -> torch.Tensor:
     """``all_gather_into_tensor``: ``x [M, ...]`` per rank -> ``[R * M, ...]``, rank ``src``'s rows at
     ``src * M``; any dtype (moved as bytes). ``chunks`` pieces per peer (None: ``default_chunks``) over
-    ``num_queues`` SDMA queues; ``mode`` ``"push"`` / ``"pull"`` picks the general path (None: push). An
-    ``out`` in a ``zero_symmetric_empty`` buffer takes the one-hop path (and no copy of the own rows when
-    ``x`` is ``out``'s own block)."""
+    ``num_queues`` (<= 8) SDMA queues; ``mode`` ``"push"`` / ``"pull"`` picks the general path (None: push).
+    An ``out`` in a ``zero_symmetric_empty`` buffer takes the one-hop path (chunks None: 1; and no copy of
+    the own rows when ``x`` is ``out``'s own block)."""
     return _gather_like("zero_all_gather", x, group, out, chunks, num_queues, mode, False)
 
 

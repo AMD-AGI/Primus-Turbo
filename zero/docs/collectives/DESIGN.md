@@ -91,13 +91,13 @@ void post_xfers_pair(Poster *, const XferPost &, uint32_t, Poster *, const XferP
 
 - `zero_symmetric_empty(shape, dtype, group)`：集合调用（所有 rank 同顺序），每次一块独立的 `SymmetricMemory`（IPC 映射到所有 peer），返回整块的 tensor。注册表按地址区间查找。
 - `out`（AG / A2A）在这样的 buffer 里时走一跳：发送端直接写 peer 的 `out`。**要求所有 rank 传入的 `out` 在 buffer 里的偏移相同**（SPMD 下天然成立），这样 peer 的地址是 `heap_p + 偏移`。
-- **READY 握手**：peer 直接写本 rank 的 `out`，而本 rank 的 stream 上可能还有更早的 kernel 在读这块 buffer（同一块 buffer 每层复用）。所以每个 rank 进入 call e 时先由自己的引擎给所有 peer 发 `READY(rank) = e`，发送端对 p 的拷贝先 POLL `READY(p) >= e`。READY 的 FENCE 是 send poster 队列 0 的第一个 item，不会被任何 POLL 堵住。
+- **READY 握手**：peer 直接写本 rank 的 `out`，而本 rank 的 stream 上可能还有更早的 kernel 在读这块 buffer（同一块 buffer 每层复用）。所以每个 rank 进入 call e 时先由自己的引擎给所有 peer 发 `READY(rank, c) = e`（每片一个），发送端对 p 的第 c 片先 POLL `READY(p, c) >= e`。READY 的 FENCE 是 send poster 队列 0 的第一个 item，不会被任何 POLL 堵住。
 - 接收端的完成：每个 peer 的每片后面的 FENCE 升起 `F_op(p, c)`，接收端 recv poster 上的 nocopy item POLL 这些 flag，join 等它们，所以 stream 越过 join 时 peer 的数据已经落地。
 - 所有 rank 必须做同样的选择（都在 symmetric buffer 里或都不在），否则会死锁。SPMD 下 buffer 来自同一次集合分配，天然一致。
 
 ## 5. Flag region
 
-- 不改 heap 布局：`NUM_FLAG_REGIONS` 保持 6，FlyDSL backend 用它算 bank 偏移。用空闲的 region 5（`COLLECTIVES_FLAG_REGION`），里面按 1024 个 int64 一段分成子区：AG 0、RS 1024、A2A 2048、READY 3072。piece `(src, c)` 在子区内的下标是 `src · 64 + c`（< 512），READY 的下标是 rank。
+- 不改 heap 布局：`NUM_FLAG_REGIONS` 保持 6，FlyDSL backend 用它算 bank 偏移。用空闲的 region 5（`COLLECTIVES_FLAG_REGION`），里面按 1024 个 int64 一段分成子区：AG 0、RS 1024、A2A 2048、READY 3072。piece `(src, c)` 在子区内的下标是 `src · 64 + c`（< 512）；READY 也按 `(src, c)` 编号：READY 那个 xfer 每片 c 的 FENCE 写 `READY(rank, c)`，peer 发给 rank 的第 c 片 POLL `READY(rank, c)`（POLL 步长 8）。如果 READY 只有一个 slot 而 FENCE 带片偏移，第 c 片会写到 rank + c 的 READY，提前放行别的 rank 的 out。
 - 为什么可以安全地复用（同一 slot 被不同 call 用作不同含义）：slot `(src, c)` 只有 src 写，值单调（epoch）。src 离开 call e 之前，它在 call e 发出的所有 FENCE 都已完成（join 等的 done FENCE 排在它们后面），所以本 rank 在 call e 里等 `>= e` 时，这个 slot 要么已经是 e，要么 src 还在 call e 里，不会被 src 更晚的 call 提前放行。分子区只是为了让诊断时各 op 的 flag 不混在一起。
 
 ## 6. bank 复用不变量与大消息

@@ -162,7 +162,7 @@ class Suite:
             seed = 5000 + 100 * it
             kind = it % 5
             chunks = (1, 3, 2, 8)[it % 4]
-            nq = (8, 3, 8, 16)[(it // 3) % 4]
+            nq = (8, 3, 8, 6)[(it // 3) % 4] if kind in (0, 2) else (8, 3, 16, 6)[(it // 3) % 4]
             mode = ("push", "pull", "sym")[it % 3] if sym else ("push", "pull")[it % 2]
             if kind == 0:
                 xs = [_data((M, 768), torch.bfloat16, seed + r) for r in range(R)]
