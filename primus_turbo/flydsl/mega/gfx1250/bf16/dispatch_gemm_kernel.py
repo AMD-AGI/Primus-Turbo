@@ -31,12 +31,15 @@ role out: the comm workgroups and one workgroup that waits for every sender.
 
 from __future__ import annotations
 
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl.expr import const_expr, rocdl
 from flydsl.expr.typing import Constexpr, T
 
+from primus_turbo.flydsl.deep_ep.common import lds_base
 from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
     _as_ptr,
     _i32_table,
@@ -78,6 +81,10 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
     get_symm_buffer_for_mega_moe,
 )
 from primus_turbo.flydsl.utils.buffer_ops import create_buffer_resource_from_addr
+
+# the dispatch's token rows move to the peers with TDM (a CU copy to a peer GPU is much slower on gfx1250); 0 keeps
+# the warp copy, for comparison
+_DISPATCH_TDM = os.environ.get("PRIMUS_TURBO_MEGA_DISPATCH_TDM", "1") == "1"
 
 
 def _addr(p):
@@ -139,11 +146,15 @@ def _launch_dispatch_gemm_nt(
     MX: Constexpr[int],
     POST_NORM: Constexpr[bool] = False,
     HAS_DW: Constexpr[bool] = False,
+    DISPATCH_TDM: Constexpr[bool] = False,
 ):
     block = m_warp * n_warp * WAVE
     if MX and not DISPATCH_ONLY:
         raise ValueError("MXFP8 tokens only go through the dispatch-only launch (the GEMM tile is bf16)")
     arena_bytes = tile_geometry(tile_m, tile_n, tile_k, B_NN)[3]
+    if DISPATCH_TDM:
+        # the comm workgroups' TDM row buffers, one token row per warp, at the start of the same arena
+        arena_bytes = max(arena_bytes, block // WAVE * HIDDEN * (1 if MX else 2))
     if arena_bytes > GFX1250_LDS_BYTES:
         raise ValueError(f"LDS arena {arena_bytes} B exceeds {GFX1250_LDS_BYTES} B")
     num_experts_per_rank = NUM_EXPERTS // NUM_RANKS
@@ -225,6 +236,10 @@ def _launch_dispatch_gemm_nt(
         parity = cast(ld(epoch_slot, fx.Int32(0), dtype=fx.T.i64), fx.T.i32)
         expected = ld(epoch_slot, fx.Int32(1), dtype=fx.T.i64)
 
+        # the GEMM tile's arena; the comm workgroups' TDM row buffers when DISPATCH_TDM
+        arena = fx.SharedAllocator(static=False)
+        arena.allocate(arena_bytes)
+
         if bid < fx.Int32(NUM_CHUNKS * NUM_RANKS):
             dispatch_bf16_tile(
                 sym_buffer,
@@ -246,6 +261,8 @@ def _launch_dispatch_gemm_nt(
                 block_threads=block,
                 experts_per_publish=EXPERTS_PER_PUBLISH,
                 scale_res=create_buffer_resource_from_addr(_addr(arg_x_scale)) if const_expr(MX) else None,
+                input_ptr=_addr(arg_x) if const_expr(DISPATCH_TDM) else None,
+                row_lds=fx.arith.ArithValue(lds_base(), signed=True) if const_expr(DISPATCH_TDM) else None,
             )
 
         pid = bid - fx.Int32(NUM_DISPATCH_CU)
@@ -265,8 +282,6 @@ def _launch_dispatch_gemm_nt(
             return  # no GEMM role, and no LDS
 
         # ---- GEMM role: straight-line for every workgroup, masked by `live` ----
-        arena = fx.SharedAllocator(static=False)
-        arena.allocate(arena_bytes)
         real_tiles = rocdl.readfirstlane(T.i32, _i32_table(arg_num_tile_blocks)[fx.Int32(0)])
         live = (pid >= fx.Int32(0)) & (pid < real_tiles * fx.Int32(N_BLOCKS_N))
         pid = live.select(pid, fx.Int32(0))
@@ -713,6 +728,7 @@ def _run(
         int(mx),
         post_norm is not None,
         bool(norm.get("has_dw", False)),
+        _DISPATCH_TDM,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)
