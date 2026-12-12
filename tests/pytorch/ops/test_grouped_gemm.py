@@ -6,6 +6,8 @@
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from primus_turbo.pytorch.core.backend import (
     BackendType,
@@ -17,6 +19,12 @@ from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
     grouped_gemm_variable_k_impl,
 )
 from primus_turbo.pytorch.ops import grouped_gemm
+from primus_turbo.triton.grouped_gemm import grouped_gemm_kernel as gg_kernel
+from primus_turbo.triton.grouped_gemm.grouped_gemm_kernel import (
+    _get_gg_bf16_vk_alt_kwargs,
+    _vk_use_alt,
+    grouped_gemm_variable_k_triton_kernel,
+)
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
     ACCUM_GROUPED_SHAPE,
     DET_DTYPES,
@@ -751,3 +759,217 @@ def test_det_fused_grad_accum(request, det_seed, backend, microbatches):
         40,
         microbatches,
     )
+
+
+# ---------------------------------------------------------------------------
+# Triton variable-K tile selection (gfx942)
+# ---------------------------------------------------------------------------
+# The gfx942 variable-K tile choice is plain arithmetic on (G, OUT_M, OUT_N, num_sms); it runs the
+# function body only, so no kernel is launched and the arch lookup is patched.
+@pytest.fixture
+def gfx942_vk_config(monkeypatch):
+    from primus_turbo.triton.grouped_gemm import grouped_gemm_kernel as gg_kernel
+
+    monkeypatch.setattr(gg_kernel, "is_gfx950", lambda: False)
+
+    def config(G, OUT_M, OUT_N, num_sms=304):
+        # __wrapped__ skips the lru_cache, which is keyed without the patched arch.
+        args = (OUT_M, OUT_N, 4096, torch.bfloat16, torch.bfloat16, G, num_sms)
+        return gg_kernel._get_gg_bf16_vk_config.__wrapped__(*args)[:3]
+
+    return config
+
+
+@pytest.mark.parametrize(
+    "G, OUT_M, OUT_N",
+    [(2, 2048, 1536), (2, 1408, 2048), (3, 2048, 1408)],
+    ids=["G2-2048x1536", "G2-1408x2048", "G3-N1408"],
+)
+def test_gfx942_variable_k_tile_splits_when_it_fits_one_round(gfx942_vk_config, G, OUT_M, OUT_N):
+    # Under-filled grid: 256x256 tiles use 96-144 of the 304 CUs, and the split tiles still fit in one round.
+    assert gfx942_vk_config(G, OUT_M, OUT_N) == (256, 128, 64)
+
+
+@pytest.mark.parametrize(
+    "G, OUT_M, OUT_N",
+    [(16, 2048, 768), (8, 2816, 2048), (1, 4096, 7168), (16, 1536, 2048)],
+    ids=["fc2-wgrad", "G8-2816x2048", "G1-4096x7168", "fc1-wgrad"],
+)
+def test_gfx942_variable_k_tile_keeps_default_when_split_needs_more_rounds(gfx942_vk_config, G, OUT_M, OUT_N):
+    # The split tiles would need several rounds; stacking tiles of different groups on one CTA is
+    # slower than 256x256 for some token distributions, so the default stays.
+    assert gfx942_vk_config(G, OUT_M, OUT_N) == (256, 256, 32)
+
+
+def test_gfx942_variable_k_tile_follows_num_sms(gfx942_vk_config):
+    # 3 x 8 x 11 = 264 split tiles: one round on 304 CUs, two on 200.
+    assert gfx942_vk_config(3, 2048, 1408, num_sms=304) == (256, 128, 64)
+    assert gfx942_vk_config(3, 2048, 1408, num_sms=200) == (256, 256, 32)
+
+
+@pytest.mark.parametrize("G, OUT_M, OUT_N", [(2, 2048, 320), (4, 256, 320)], ids=["N320", "G4-N320"])
+def test_gfx942_variable_k_tile_keeps_partial_n_tile_off(gfx942_vk_config, G, OUT_M, OUT_N):
+    # The split tiles fit in one round, but OUT_N % 128 != 0 would leave a partial last N tile.
+    assert gfx942_vk_config(G, OUT_M, OUT_N) == (256, 256, 32)
+
+
+# ---------------------------------------------------------------------------
+# gfx942 variable-K: the tile shape picked on the device when the grid has several rounds
+# ---------------------------------------------------------------------------
+# With 2-4 rounds of 256x128 tiles the better shape depends on the group sizes, which only the
+# device knows: the static schedule gives tile t to CTA t % num_sms, and a tile costs about its
+# group's K. The kernel compares both shapes' makespan before it starts (_vk_use_alt).
+@pytest.fixture
+def gfx942_vk_alt(monkeypatch):
+    from primus_turbo.triton.grouped_gemm import grouped_gemm_kernel as gg_kernel
+
+    monkeypatch.setattr(gg_kernel, "is_gfx950", lambda: False)
+
+    def alt(G, OUT_M, OUT_N, num_sms=304):
+        args = (OUT_M, OUT_N, G, num_sms, 256, 256)
+        return gg_kernel._get_gg_bf16_vk_alt_tile.__wrapped__(*args)
+
+    return alt
+
+
+@pytest.mark.parametrize(
+    "G, OUT_M, OUT_N",
+    [(16, 2048, 768), (16, 2048, 1024), (8, 4096, 1024)],
+    ids=["fc2-wgrad", "G16-2048x1024", "G8-4096x1024"],
+)
+def test_gfx942_variable_k_alt_tile_offered_for_a_few_rounds(gfx942_vk_alt, G, OUT_M, OUT_N):
+    # 256x256 needs 2+ rounds and 256x128 needs at most 4: the kernel gets to choose.
+    assert gfx942_vk_alt(G, OUT_M, OUT_N) == (256, 128)
+
+
+@pytest.mark.parametrize(
+    "G, OUT_M, OUT_N",
+    [
+        (2, 2048, 1536),  # 256x128 fits one round: chosen on the host
+        (4, 256, 1024),  # 256x256 already fits one round
+        (16, 1536, 2048),  # fc1 wgrad: 6 rounds of 256x128
+        (8, 2816, 2048),  # 5 rounds of 256x128
+        (16, 2048, 320),  # OUT_N % 128 != 0
+    ],
+    ids=["one-round-split", "one-round-default", "fc1-wgrad", "G8-2816x2048", "N320"],
+)
+def test_gfx942_variable_k_alt_tile_not_offered_otherwise(gfx942_vk_alt, G, OUT_M, OUT_N):
+    assert gfx942_vk_alt(G, OUT_M, OUT_N) is None
+
+
+def test_gfx942_variable_k_alt_tile_follows_num_sms(gfx942_vk_alt):
+    # fc2 wgrad: 384 tiles of 256x256, 768 of 256x128. 304 CUs -> 2 and 3 rounds; 150 CUs -> 3 and 6.
+    assert gfx942_vk_alt(16, 2048, 768, num_sms=304) == (256, 128)
+    assert gfx942_vk_alt(16, 2048, 768, num_sms=150) is None
+
+
+def _vk_gfx942_only():
+    if not torch.cuda.is_available() or get_device_compute_capability() != (9, 4):
+        pytest.skip("device-side variable-K tile choice is for gfx942")
+
+
+def _fc2_lens(kind, rows=65536, G=16):
+    """Group sizes for the fc2 wgrad shape (G=16, 2048 x 768, 304 CUs)."""
+    if kind == "even":
+        return [rows // G] * G
+    if kind == "heavy":  # one group holds 55% of the rows
+        big = rows * 55 // 100
+        return [(rows - big) // (G - 1)] * (G - 1) + [big]
+    # Two long groups six apart: 256x128 tiles stack them on one CTA, 256x256 tiles do not.
+    assert kind == "pair"
+    big, small = rows * 45 // 100, rows // 100
+    return [small] * 6 + [big] + [small] * 5 + [big] + [small] * 3
+
+
+@triton.jit
+def _vk_use_alt_probe(
+    group_offs_ptr,
+    out_ptr,
+    G,
+    tiles_per_group,
+    tiles_per_group_alt,
+    NUM_SMS: tl.constexpr,
+    SMS_POW2: tl.constexpr,
+    BIG_ROUNDS: tl.constexpr,
+    ALT_ROUNDS: tl.constexpr,
+    COST_BIG0: tl.constexpr,
+    COST_BIGK: tl.constexpr,
+    COST_ALT0: tl.constexpr,
+    COST_ALTK: tl.constexpr,
+    ALT_MAX_PCT: tl.constexpr,
+):
+    use_alt = _vk_use_alt(
+        group_offs_ptr,
+        G,
+        tiles_per_group,
+        tiles_per_group_alt,
+        NUM_SMS,
+        SMS_POW2,
+        BIG_ROUNDS,
+        ALT_ROUNDS,
+        COST_BIG0,
+        COST_BIGK,
+        COST_ALT0,
+        COST_ALTK,
+        ALT_MAX_PCT,
+    )
+    tl.store(out_ptr, use_alt.to(tl.int32))
+
+
+@pytest.mark.parametrize(
+    "kind, picks_alt", [("even", True), ("heavy", True), ("pair", False)], ids=["even", "heavy", "pair"]
+)
+def test_gfx942_variable_k_device_picks_the_faster_layout(kind, picks_alt):
+    _vk_gfx942_only()
+    lens = torch.tensor(_fc2_lens(kind), dtype=torch.int64, device="cuda")
+    offs = torch.zeros(lens.numel() + 1, dtype=torch.int64, device="cuda")
+    offs[1:] = lens.cumsum(0)
+    G, OUT_M, OUT_N, num_sms = (
+        lens.numel(),
+        2048,
+        768,
+        torch.cuda.get_device_properties(0).multi_processor_count,
+    )
+    kw = _get_gg_bf16_vk_alt_kwargs(OUT_M, OUT_N, G, num_sms, 256, 256, 65536 / G)
+    assert kw, "fc2 wgrad must be offered the alternative tile"
+    kw = {k: v for k, v in kw.items() if not k.startswith("ALT_BLOCK")}
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    # tiles per group: 8 x 3 of 256x256, 8 x 6 of 256x128
+    _vk_use_alt_probe[(1,)](offs, out, G, 8 * 3, 8 * 6, NUM_SMS=num_sms, **kw)
+    assert bool(out.item()) is picks_alt
+
+
+@pytest.mark.parametrize("kind", ["even", "heavy", "pair"])
+@pytest.mark.parametrize("beta", [0.0, 1.0])
+def test_gfx942_variable_k_both_tile_layouts_agree_bitwise(monkeypatch, kind, beta):
+    _vk_gfx942_only()
+    G, OUT_M, OUT_N = 16, 2048, 768
+    lens = torch.tensor(_fc2_lens(kind, rows=16384), dtype=torch.int64, device="cuda")
+    offs = torch.zeros(G + 1, dtype=torch.int64, device="cuda")
+    offs[1:] = lens.cumsum(0)
+    total = int(offs[-1])
+    gen = make_generator(7)
+    lhs = randn((total, OUT_M), torch.bfloat16, gen)
+    rhs = randn((total, OUT_N), torch.bfloat16, gen)
+    prior = randn((G, OUT_M, OUT_N), torch.bfloat16, gen)
+    selected_pct = gg_kernel._VK_ALT_MAX_PCT
+    monkeypatch.setattr(gg_kernel, "_VK_ALT_MIN_US", 0)  # this input is too short for the time gate
+
+    def run(pct):
+        monkeypatch.setattr(gg_kernel, "_VK_ALT_MAX_PCT", pct)
+        out = prior.clone() if beta else None
+        return grouped_gemm_variable_k_triton_kernel(lhs, rhs, offs, beta=beta, out=out)
+
+    default_tile, alt_tile = run(0), run(10**6)  # never / always take the alternative tile
+    assert torch.equal(default_tile, alt_tile)
+    assert torch.equal(default_tile, run(selected_pct))
+
+    ref = torch.stack(
+        [
+            lhs[int(offs[g]) : int(offs[g + 1])].float().T @ rhs[int(offs[g]) : int(offs[g + 1])].float()
+            for g in range(G)
+        ]
+    )
+    if beta:
+        ref += prior.float()
+    assert compute_snr(ref, default_tile.float()) > 45.0

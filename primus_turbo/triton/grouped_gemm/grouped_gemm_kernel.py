@@ -125,13 +125,84 @@ def _get_gg_bf16_vk_config(OUT_M, OUT_N, avg_k, dtype_lhs, dtype_rhs, G, num_sms
         # this kernel up to 5.4x slower than on Triton 3.7.1 (AIMA-250). BK=32
         # keeps the 256x256 output tile, drops spills to 0, and is 1.6-3.5x
         # faster in microbench / 1.44x faster end-to-end. Matches gfx950 above.
+        #
+        # The persistent grid hands tile t to CTA t % num_sms, and a tile takes time proportional to
+        # its group's K, which is only known on the device. When the grid has more than one round of
+        # tiles, halving the tile stacks a CTA's tiles from more groups and can end up slower than
+        # 256x256 for some token distributions. So use 256x128 / 128x256 (BLOCK_K=64, no VGPR
+        # spills) only when they fit in a single round: every CTA then runs one tile, the longest
+        # tile is half as long for any distribution, and an under-filled grid gets more CTAs busy.
+        # The tile must divide OUT_N: the epilogue wraps a partial last N tile onto the first
+        # columns, which races under beta=1 accumulation.
         BLOCK_M, BLOCK_N, BLOCK_K = 256, 256, 32
+        for bm, bn in ((256, 128), (128, 256)):
+            if OUT_N % bn == 0 and G * triton.cdiv(OUT_M, bm) * triton.cdiv(OUT_N, bn) <= num_sms:
+                BLOCK_M, BLOCK_N, BLOCK_K = bm, bn, 64
+                break
         group_m = 4
         num_stages_val = 2
         cache_a, cache_b = ".ca", ".ca"
         chunk_size = 64 if num_sms >= NUM_XCDS * 64 else 32
 
     return BLOCK_M, BLOCK_N, BLOCK_K, group_m, cache_a, cache_b, num_stages_val, chunk_size
+
+
+# Cost model the variable-K kernel uses to pick between the two tile shapes on the device: a tile
+# takes about COST0 + K_g * COSTK (units of 0.5 ns; K_g is its group's row count). Fitted on
+# MI300X from two evenly distributed fc2 wgrad runs, then used unchanged.
+_VK_COST_BIG = (26200, 141)  # 256x256x32
+_VK_COST_ALT = (16800, 79)  # 256x128x64 / 128x256x64
+# The alternative tile is used only if its estimated makespan is below this percentage of the
+# default tile's; the margin covers the model error (up to ~7% measured).
+_VK_ALT_MAX_PCT = 92
+# More rounds than this and the model's error compounds; the default tile is kept.
+_VK_ALT_MAX_ROUNDS = 4
+# Choosing on the device costs ~2 us per launch (a dependent read of group_offs before the first
+# tile). It is offered only when the kernel is known to run at least this long (microseconds), so
+# that cost stays within ~1%.
+_VK_ALT_MIN_US = 200
+
+
+@functools.lru_cache(maxsize=256)
+def _get_gg_bf16_vk_alt_tile(OUT_M, OUT_N, G, num_sms, BLOCK_M, BLOCK_N):
+    """Smaller (BLOCK_M, BLOCK_N) the static variable-K kernel may pick on the device, or None.
+
+    Only for the gfx942 default tile when the grid has several rounds (when the split tiles fit in
+    one, ``_get_gg_bf16_vk_config`` already chose them). The kernel then compares the makespan of
+    both layouts for the actual group sizes and runs the faster one.
+    """
+    if is_gfx950() or (BLOCK_M, BLOCK_N) != (256, 256) or OUT_N % 128 != 0:
+        return None
+    rounds_big = triton.cdiv(G * triton.cdiv(OUT_M, 256) * triton.cdiv(OUT_N, 256), num_sms)
+    rounds_alt = triton.cdiv(G * triton.cdiv(OUT_M, 256) * triton.cdiv(OUT_N, 128), num_sms)
+    return (256, 128) if 2 <= rounds_big and rounds_alt <= _VK_ALT_MAX_ROUNDS else None
+
+
+def _get_gg_bf16_vk_alt_kwargs(OUT_M, OUT_N, G, num_sms, BLOCK_M, BLOCK_N, avg_k):
+    """Extra constexprs that make the static variable-K kernel choose its tile on the device (or {}).
+
+    ``avg_k`` is the mean group size. The kernel takes at least the default tile's total cost spread
+    over the CTAs, whatever the distribution; shorter than ``_VK_ALT_MIN_US`` keeps the default.
+    """
+    alt = _get_gg_bf16_vk_alt_tile(OUT_M, OUT_N, G, num_sms, BLOCK_M, BLOCK_N)
+    if alt is None:
+        return {}
+    tiles = G * triton.cdiv(OUT_M, BLOCK_M) * triton.cdiv(OUT_N, BLOCK_N)
+    if tiles * (_VK_COST_BIG[0] + _VK_COST_BIG[1] * avg_k) / (num_sms * 2000) < _VK_ALT_MIN_US:
+        return {}
+    return dict(
+        ALT_BLOCK_M=alt[0],
+        ALT_BLOCK_N=alt[1],
+        ALT_BLOCK_K=64,
+        BIG_ROUNDS=triton.cdiv(G * triton.cdiv(OUT_M, BLOCK_M) * triton.cdiv(OUT_N, BLOCK_N), num_sms),
+        ALT_ROUNDS=triton.cdiv(G * triton.cdiv(OUT_M, alt[0]) * triton.cdiv(OUT_N, alt[1]), num_sms),
+        SMS_POW2=triton.next_power_of_2(num_sms),
+        COST_BIG0=_VK_COST_BIG[0],
+        COST_BIGK=_VK_COST_BIG[1],
+        COST_ALT0=_VK_COST_ALT[0],
+        COST_ALTK=_VK_COST_ALT[1],
+        ALT_MAX_PCT=_VK_ALT_MAX_PCT,
+    )
 
 
 # ===============================================================================
@@ -771,6 +842,139 @@ def _process_variable_k_tile(
     tl.store(C_, c, c_mask)
 
 
+@triton.jit
+def _variable_k_static_loop(
+    pid,
+    total_tiles,
+    LHS,
+    RHS,
+    C,
+    scale,
+    group_offs_ptr,
+    OUT_M,
+    OUT_N,
+    stride_lhs_m,
+    stride_rhs_m,
+    stride_cg,
+    stride_cm,
+    stride_cn,
+    tiles_m,
+    tiles_n,
+    tiles_per_group,
+    stride_lhs_n: tl.constexpr,
+    stride_rhs_n: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    NUM_SMS: tl.constexpr,
+    IS_FP8: tl.constexpr,
+    CACHE_MODIFIER_A: tl.constexpr,
+    CACHE_MODIFIER_B: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
+    BETA_IS_ONE: tl.constexpr,
+):
+    """Static persistent loop of the variable-K kernel: this CTA takes tiles pid, pid + NUM_SMS, ..."""
+    for global_tile in range(pid, total_tiles, NUM_SMS):
+        _process_variable_k_tile(
+            global_tile,
+            LHS,
+            RHS,
+            C,
+            scale,
+            group_offs_ptr,
+            OUT_M,
+            OUT_N,
+            stride_lhs_m,
+            stride_rhs_m,
+            stride_cg,
+            stride_cm,
+            stride_cn,
+            tiles_m,
+            tiles_n,
+            tiles_per_group,
+            stride_lhs_n=stride_lhs_n,
+            stride_rhs_n=stride_rhs_n,
+            BLOCK_SIZE_M=BLOCK_SIZE_M,
+            BLOCK_SIZE_N=BLOCK_SIZE_N,
+            BLOCK_SIZE_K=BLOCK_SIZE_K,
+            GROUP_SIZE_M=GROUP_SIZE_M,
+            IS_FP8=IS_FP8,
+            CACHE_MODIFIER_A=CACHE_MODIFIER_A,
+            CACHE_MODIFIER_B=CACHE_MODIFIER_B,
+            ALLOW_TF32=ALLOW_TF32,
+            BETA_IS_ONE=BETA_IS_ONE,
+        )
+
+
+@triton.jit
+def _vk_makespan(
+    group_offs_ptr,
+    total_tiles,
+    tiles_per_group,
+    NUM_SMS: tl.constexpr,
+    SMS_POW2: tl.constexpr,
+    ROUNDS: tl.constexpr,
+    COST0: tl.constexpr,
+    COSTK: tl.constexpr,
+):
+    """Estimated finish time of the static schedule: the largest per-CTA sum of tile costs.
+
+    CTA c runs tiles c, c + NUM_SMS, ...; a tile of group g costs ``COST0 + K_g * COSTK``.
+    The sum is exact integer arithmetic, so every CTA gets the same answer.
+    """
+    cta = tl.arange(0, SMS_POW2)
+    busy = tl.zeros((SMS_POW2,), dtype=tl.int64)
+    for r in tl.static_range(ROUNDS):
+        tile = r * NUM_SMS + cta
+        valid = (cta < NUM_SMS) & (tile < total_tiles)
+        g = tile // tiles_per_group
+        lo = tl.load(group_offs_ptr + g, mask=valid, other=0)
+        hi = tl.load(group_offs_ptr + g + 1, mask=valid, other=0)
+        busy += tl.where(valid, COST0 + (hi - lo) * COSTK, 0)
+    return tl.max(busy, axis=0)
+
+
+@triton.jit
+def _vk_use_alt(
+    group_offs_ptr,
+    G,
+    tiles_per_group,
+    tiles_per_group_alt,
+    NUM_SMS: tl.constexpr,
+    SMS_POW2: tl.constexpr,
+    BIG_ROUNDS: tl.constexpr,
+    ALT_ROUNDS: tl.constexpr,
+    COST_BIG0: tl.constexpr,
+    COST_BIGK: tl.constexpr,
+    COST_ALT0: tl.constexpr,
+    COST_ALTK: tl.constexpr,
+    ALT_MAX_PCT: tl.constexpr,
+):
+    """True when the alternative tile shape is estimated to finish clearly before the default one."""
+    span_big = _vk_makespan(
+        group_offs_ptr,
+        G * tiles_per_group,
+        tiles_per_group,
+        NUM_SMS,
+        SMS_POW2,
+        BIG_ROUNDS,
+        COST_BIG0,
+        COST_BIGK,
+    )
+    span_alt = _vk_makespan(
+        group_offs_ptr,
+        G * tiles_per_group_alt,
+        tiles_per_group_alt,
+        NUM_SMS,
+        SMS_POW2,
+        ALT_ROUNDS,
+        COST_ALT0,
+        COST_ALTK,
+    )
+    return span_alt * 100 < span_big * ALT_MAX_PCT
+
+
 @triton.jit()
 def _grouped_variable_k_gemm_kernel(
     # C[g] = LHS_g^T @ RHS_g [* scale if IS_FP8]
@@ -803,12 +1007,28 @@ def _grouped_variable_k_gemm_kernel(
     CACHE_MODIFIER_B: tl.constexpr,
     ALLOW_TF32: tl.constexpr = torch.backends.cuda.matmul.allow_tf32,
     BETA_IS_ONE: tl.constexpr = False,
+    ALT_BLOCK_M: tl.constexpr = 0,
+    ALT_BLOCK_N: tl.constexpr = 0,
+    ALT_BLOCK_K: tl.constexpr = 0,
+    BIG_ROUNDS: tl.constexpr = 0,
+    ALT_ROUNDS: tl.constexpr = 0,
+    SMS_POW2: tl.constexpr = 0,
+    COST_BIG0: tl.constexpr = 0,
+    COST_BIGK: tl.constexpr = 0,
+    COST_ALT0: tl.constexpr = 0,
+    COST_ALTK: tl.constexpr = 0,
+    ALT_MAX_PCT: tl.constexpr = 0,
 ):
     """Persistent grouped variable-K GEMM kernel for backward (static stride).
 
     With ``BETA_IS_ONE=True`` the kernel computes ``C = C + LHS_g^T @ RHS_g``, so a
     caller holding a gradient-accumulation buffer can pass it as ``C`` and have the
     accumulation folded into the GEMM's epilogue.
+
+    With ``ALT_BLOCK_M != 0`` the kernel holds a second tile shape and, from the group sizes in
+    ``group_offs_ptr``, picks the one whose static schedule finishes first (``_vk_makespan``) before
+    it starts, so the choice needs no host sync and no extra launch. Each output tile is computed
+    by one CTA with the same K order under either shape.
     """
     pid = tl.program_id(0)
     if NUM_XCDS != 1:
@@ -830,9 +1050,93 @@ def _grouped_variable_k_gemm_kernel(
     if IS_FP8:
         scale = tl.load(LHS_scale_ptr) * tl.load(RHS_scale_ptr)
 
-    for global_tile in range(pid, total_tiles, NUM_SMS):
-        _process_variable_k_tile(
-            global_tile,
+    if ALT_BLOCK_M != 0:
+        tiles_m_alt = tl.cdiv(OUT_M, ALT_BLOCK_M)
+        tiles_n_alt = tl.cdiv(OUT_N, ALT_BLOCK_N)
+        tiles_per_group_alt = tiles_m_alt * tiles_n_alt
+        use_alt = _vk_use_alt(
+            group_offs_ptr,
+            G,
+            tiles_per_group,
+            tiles_per_group_alt,
+            NUM_SMS,
+            SMS_POW2,
+            BIG_ROUNDS,
+            ALT_ROUNDS,
+            COST_BIG0,
+            COST_BIGK,
+            COST_ALT0,
+            COST_ALTK,
+            ALT_MAX_PCT,
+        )
+        if use_alt:
+            _variable_k_static_loop(
+                pid,
+                G * tiles_per_group_alt,
+                LHS,
+                RHS,
+                C,
+                scale,
+                group_offs_ptr,
+                OUT_M,
+                OUT_N,
+                stride_lhs_m,
+                stride_rhs_m,
+                stride_cg,
+                stride_cm,
+                stride_cn,
+                tiles_m_alt,
+                tiles_n_alt,
+                tiles_per_group_alt,
+                stride_lhs_n,
+                stride_rhs_n,
+                ALT_BLOCK_M,
+                ALT_BLOCK_N,
+                ALT_BLOCK_K,
+                GROUP_SIZE_M,
+                NUM_SMS,
+                IS_FP8,
+                CACHE_MODIFIER_A,
+                CACHE_MODIFIER_B,
+                ALLOW_TF32,
+                BETA_IS_ONE,
+            )
+        else:
+            _variable_k_static_loop(
+                pid,
+                total_tiles,
+                LHS,
+                RHS,
+                C,
+                scale,
+                group_offs_ptr,
+                OUT_M,
+                OUT_N,
+                stride_lhs_m,
+                stride_rhs_m,
+                stride_cg,
+                stride_cm,
+                stride_cn,
+                tiles_m,
+                tiles_n,
+                tiles_per_group,
+                stride_lhs_n,
+                stride_rhs_n,
+                BLOCK_SIZE_M,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                GROUP_SIZE_M,
+                NUM_SMS,
+                IS_FP8,
+                CACHE_MODIFIER_A,
+                CACHE_MODIFIER_B,
+                ALLOW_TF32,
+                BETA_IS_ONE,
+            )
+    else:
+        _variable_k_static_loop(
+            pid,
+            total_tiles,
             LHS,
             RHS,
             C,
@@ -848,17 +1152,18 @@ def _grouped_variable_k_gemm_kernel(
             tiles_m,
             tiles_n,
             tiles_per_group,
-            stride_lhs_n=stride_lhs_n,
-            stride_rhs_n=stride_rhs_n,
-            BLOCK_SIZE_M=BLOCK_SIZE_M,
-            BLOCK_SIZE_N=BLOCK_SIZE_N,
-            BLOCK_SIZE_K=BLOCK_SIZE_K,
-            GROUP_SIZE_M=GROUP_SIZE_M,
-            IS_FP8=IS_FP8,
-            CACHE_MODIFIER_A=CACHE_MODIFIER_A,
-            CACHE_MODIFIER_B=CACHE_MODIFIER_B,
-            ALLOW_TF32=ALLOW_TF32,
-            BETA_IS_ONE=BETA_IS_ONE,
+            stride_lhs_n,
+            stride_rhs_n,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
+            GROUP_SIZE_M,
+            NUM_SMS,
+            IS_FP8,
+            CACHE_MODIFIER_A,
+            CACHE_MODIFIER_B,
+            ALLOW_TF32,
+            BETA_IS_ONE,
         )
 
 
@@ -1124,6 +1429,10 @@ def grouped_gemm_variable_k_triton_kernel(
         )
         return out
 
+    alt_kwargs = _get_gg_bf16_vk_alt_kwargs(
+        OUT_M, OUT_N, G, num_sms, BLOCK_M, BLOCK_N, lhs.shape[0] / max(G, 1)
+    )
+
     _grouped_variable_k_gemm_kernel[(num_sms,)](
         lhs,
         rhs,
@@ -1152,6 +1461,7 @@ def grouped_gemm_variable_k_triton_kernel(
         CACHE_MODIFIER_A=cache_a,
         CACHE_MODIFIER_B=cache_b,
         BETA_IS_ONE=(beta == 1.0),
+        **alt_kwargs,
         num_warps=8,
         num_stages=num_stages_val,
         waves_per_eu=0,
