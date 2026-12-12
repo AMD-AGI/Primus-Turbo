@@ -17,6 +17,7 @@ except ImportError as e:
 
 from .activation import *
 from .adaln_bsh import *
+from .adaln_gemm import *
 from .attention import *
 from .cross_entropy import cross_entropy
 from .deoscillation import *
