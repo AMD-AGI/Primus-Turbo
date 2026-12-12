@@ -229,13 +229,19 @@ class ZeroPusher:
         # counters of a set grow in step whatever chunk counts the calls in between used.
         self._counters: dict = {}
 
-    def _poster(self, owner: str, first_engine: int):
+    def _poster(self, owner: str, first_engine: int, second: bool = False):
         """A poster of ``num_queues`` queues. gfx1250: queue i on engine (first_engine + i) % 16, any queue
         reaching any peer. gfx950: queue i (i < P, P peers) on the even engine KFD recommends for the link
         to peer i; a push's piece (j, c) goes to queue (c P + j) % num_queues, so with the default
         num_queues = P every piece travels on its own link's engine. More queues (any engine reaches any
         peer): queue i on the even engine r steps after peer i % P's, r = i // P, as KFD gives an engine
-        only 8 user queues for all the processes on the GPU."""
+        only 8 user queues for all the processes on the GPU.
+
+        ``second`` (gfx950, the receiver's pulls): twice the queues, queue num_queues + i on a second
+        engine for peer i % P, an even engine that is no peer's link engine (the same as queue i's once
+        those run out). With num_queues = P, peer j's even chunks then pull on its link engine and its
+        odd ones on the second: an engine reads a peer's memory at ~43 GB/s on MI355X, below what the
+        link carries (two engines: llama3.1-8b exchange 573 -> 485 us); writes need no second engine."""
         module = _require_module()
         if _arch() != "gfx950":
             return module.Poster(owner, self.num_queues, first_engine)
@@ -249,6 +255,9 @@ class ZeroPusher:
             engine = module.link_engine(nodes[self.rank], nodes[p])
             links.append(engine if engine >= 0 else 0)  # no link (same GPU): the PCIe engine 0
         engines = [2 * ((links[i % P] // 2 + i // P) % even) for i in range(self.num_queues)]
+        if second:
+            free = [e for e in range(2, 2 * even, 2) if e not in links] + ([0] if 0 not in links else [])
+            engines += [free[i % P] if i % P < len(free) else engines[i] for i in range(self.num_queues)]
         return module.Poster(owner, engines)
 
     def bank_addr(self, rank: int, epoch: int) -> int:
@@ -358,7 +367,7 @@ class ZeroPusher:
             return
         if self._recv_poster is None:
             self._recv_poster = self._poster(
-                f"zero_collective_recv/{self.ws.group.group_name}", self.num_queues % 16
+                f"zero_collective_recv/{self.ws.group.group_name}", self.num_queues % 16, second=True
             )
         self._recv_poster.post_pieces(
             chunks,
