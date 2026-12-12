@@ -133,7 +133,7 @@ class ZeroEPTransfer:
         "gen",
         "is_replay",
         "src",
-        "recv",
+        "waited",
         "released",
         "staging_released",
         "__weakref__",
@@ -144,7 +144,9 @@ class ZeroEPTransfer:
         self.buf, self.gen, self.is_replay = buf, gen, is_replay
         # The copy engines read the rows until the wait: keep them out of the allocator until then.
         self.src: Optional[torch.Tensor] = src
-        self.recv: Optional[ZeroEPRecv] = None
+        # Not the received rows: an autograd node keeps its transfer until its graph is freed, and a
+        # replay's rows (an output gradient) must go once the experts' backward is done with them.
+        self.waited = False
         self.released = False
         self.staging_released = False
 
@@ -437,7 +439,7 @@ class ZeroEPPool:
         (a dispatch's syncs the host up to the end of its dispatch kernel). A replay's wait comes after
         the wait of its dispatch."""
         self._check(transfer)
-        if transfer.recv is not None:
+        if transfer.waited:
             raise RuntimeError(f"epoch {transfer.epoch} already waited for")
         routing = transfer.routing
         if transfer.is_replay and not routing.waited:
@@ -464,15 +466,15 @@ class ZeroEPPool:
         )
         routing.waited |= not transfer.is_replay
         transfer.src = None
-        transfer.recv = ZeroEPRecv(transfer.epoch, out, lens, offs)
+        transfer.waited = True
         self._release_staging(transfer)
-        return transfer.recv
+        return ZeroEPRecv(transfer.epoch, out, lens, offs)
 
     def permuted_probs(self, transfer: ZeroEPTransfer) -> torch.Tensor:
         """fp32 [group_offs[-1]]: the prob of the (token, k) received at each row of a waited
         dispatch."""
         self._check(transfer)
-        if transfer.is_replay or transfer.recv is None:
+        if transfer.is_replay or not transfer.waited:
             raise RuntimeError(f"permuted_probs({transfer.epoch}): not a waited dispatch")
         r = transfer.routing
         out = torch.empty(self.capacity, dtype=torch.float32, device=self.device)
@@ -509,7 +511,7 @@ class ZeroEPPool:
         self._check(transfer)
         if self._posted is not None:
             raise RuntimeError(f"combine of epoch {self._posted[0].epoch} is not finished")
-        if transfer.recv is None:
+        if not transfer.waited:
             raise RuntimeError(f"combine of epoch {transfer.epoch} before its wait")
         r = transfer.routing
         self._impl.combine_post(y, r.epoch, r.buf, r.gen, self._seq + 1, weighted, grad_permuted_probs)
@@ -546,9 +548,9 @@ class ZeroEPPool:
                 raise RuntimeError(f"release of epoch {t.epoch} between combine_post and combine_final")
         rs, rg, ss, sg = [], [], [], []
         for t in transfers:
-            # an autograd node keeps its handle, and so the transfer, until its graph is freed: its rows
-            # must go with the release
-            t.released, t.src, t.recv = True, None, None
+            # an autograd node keeps its handle, and so the transfer, until its graph is freed: the rows of
+            # one never waited for must go with the release
+            t.released, t.src = True, None
             if not t.staging_released:
                 t.staging_released = True
                 ss.append(t.buf)

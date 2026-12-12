@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ZeroEP on gfx1250：设计、性能与 CU 使用</title>
+<style>
+  :root {
+    --fg: #1d2330; --muted: #5d6676; --line: #dde2ea; --bg: #ffffff; --soft: #f5f7fa;
+    --zero: #d9480f; --zero-soft: #ffe8d9; --deep: #1c7ed6; --deep-soft: #dbeafe; --slot: #868e96;
+    --c1: #e8590c; --c2: #f59f00; --c3: #74b816; --c4: #12b886; --c5: #7048e8; --c6: #adb5bd;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--soft); color: var(--fg);
+         font: 15px/1.65 -apple-system, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; padding: 32px 28px 64px; background: var(--bg); }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 21px; margin: 40px 0 12px; padding-bottom: 6px; border-bottom: 2px solid var(--line); }
+  h3 { font-size: 17px; margin: 26px 0 8px; }
+  p { margin: 8px 0; }
+  .sub { color: var(--muted); margin-bottom: 20px; }
+  code { font: 13px/1.4 "JetBrains Mono", Menlo, Consolas, monospace; background: #f1f3f5; padding: 1px 5px; border-radius: 4px; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0 14px; font-size: 14px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 6px 10px; text-align: right; vertical-align: top; }
+  th { background: var(--soft); font-weight: 600; }
+  th:first-child, td:first-child { text-align: left; }
+  td.l, th.l { text-align: left; }
+  tr.z td { background: #fff8f3; }
+  .good { color: #2b8a3e; font-weight: 600; }
+  .bad { color: #c92a2a; font-weight: 600; }
+  .note { color: var(--muted); font-size: 13px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 18px 0 8px; }
+  .kpi { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: #fff; }
+  .kpi .v { font-size: 26px; font-weight: 700; color: var(--zero); }
+  .kpi .v.neg { color: #c92a2a; }
+  .kpi .t { font-size: 13px; color: var(--muted); }
+  .box { border: 1px solid var(--line); border-left: 4px solid var(--zero); background: #fffaf6; border-radius: 6px; padding: 10px 14px; margin: 12px 0; }
+  .box.blue { border-left-color: var(--deep); background: #f5f9ff; }
+  .box.gray { border-left-color: var(--slot); background: var(--soft); }
+  ul { margin: 6px 0; padding-left: 22px; }
+  li { margin: 3px 0; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin: 6px 0; }
+  .legend span::before { content: ""; display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; background: var(--sw); }
+  /* horizontal bar chart */
+  .bars { margin: 10px 0 16px; }
+  .bar-row { display: grid; grid-template-columns: 130px 1fr; align-items: center; gap: 10px; margin: 3px 0; font-size: 13px; }
+  .bar-row .lab { color: var(--muted); text-align: right; }
+  .bar { height: 20px; border-radius: 3px; display: flex; align-items: center; justify-content: flex-end; padding-right: 6px; color: #fff; font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .bar.zero { background: var(--zero); } .bar.deep { background: var(--deep); } .bar.slot { background: var(--slot); }
+  .group-gap { height: 8px; }
+  /* stacked bars */
+  .stack { display: flex; height: 26px; border-radius: 3px; overflow: hidden; }
+  .stack > div { display: flex; align-items: center; justify-content: center; color: #fff; font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; }
+  /* timeline */
+  .tl { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px 8px; margin: 12px 0; background: #fff; }
+  .tl-title { font-weight: 600; margin-bottom: 6px; }
+  .lane { display: grid; grid-template-columns: 120px 1fr; gap: 10px; align-items: center; margin: 5px 0; font-size: 12px; }
+  .lane .lab { color: var(--muted); text-align: right; }
+  .track { position: relative; height: 26px; background: repeating-linear-gradient(90deg, #f8f9fa 0 49px, #eef0f3 49px 50px); border-radius: 3px; }
+  .seg { position: absolute; top: 2px; bottom: 2px; border-radius: 3px; color: #fff; font-size: 11px; font-weight: 600; display: flex; align-items: center; justify-content: center; white-space: nowrap; overflow: hidden; }
+  .axis { display: grid; grid-template-columns: 120px 1fr; gap: 10px; font-size: 11px; color: var(--muted); }
+  .axis .ticks { position: relative; height: 14px; }
+  .axis .ticks span { position: absolute; transform: translateX(-50%); }
+  /* flow diagram */
+  .flow { display: flex; align-items: stretch; gap: 0; margin: 14px 0; flex-wrap: wrap; }
+  .step { flex: 1 1 0; min-width: 150px; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; background: #fff; font-size: 13px; }
+  .step b { display: block; font-size: 14px; margin-bottom: 3px; }
+  .step .who { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 9px; margin-bottom: 4px; }
+  .who.cu { background: var(--zero-soft); color: var(--zero); } .who.sdma { background: #d3f9d8; color: #2b8a3e; } .who.host { background: #e9ecef; color: #495057; }
+  .arrow { align-self: center; color: var(--muted); font-size: 20px; padding: 0 6px; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  footer { margin-top: 40px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 10px; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>ZeroEP on gfx1250：设计、性能与 CU 使用</h1>
+<div class="sub">分支 <code>feat/zero-ep-buffer-gfx1250</code>（commit <code>82b96270</code>，buffered/staging 为唯一模式） · 4 × MI455X (gfx1250, 256 CU) · 2026-12-12</div>
+
+<h2>1. 结论</h2>
+<div class="kpis">
+  <div class="kpi"><div class="v">−33%</div><div class="t">EP 通信算子耗时（每层 4 个算子合计，T=8192）<br>1273 µs vs DeepEP 1896 µs</div></div>
+  <div class="kpi"><div class="v">−2.3%</div><div class="t">整步时间（T=8192, 4 层）<br>76.2 ms vs 78.0 ms；8 层 −2.6%</div></div>
+  <div class="kpi"><div class="v">−14%</div><div class="t">每层通信的 CU·时间<br>268 vs 311 CU·ms（CU 数 × 持续时间）</div></div>
+  <div class="kpi"><div class="v neg">+1.4–2.0 GiB</div><div class="t">显存（T=8192, 4 层，修复 grad 引用后）<br>32.05 vs 30.1–30.7 GiB</div></div>
+</div>
+<ul>
+  <li><b>跨卡搬运由 16 个 SDMA queue 完成</b>，CU 只负责路由、发 packet、把收到的行拷进 expert 布局（相当于 DeepEP 的 permute），以及 combine 的加权规约。真正发包的 kernel 只占 16–32 个 CU、几十 µs。</li>
+  <li><b>ZeroEP 不是“零 CU”</b>：wait kernel 在等数据到达的同时边到边拷，每个 CU 驻留 1 个 block（8 个 wave），约 190–216 µs；combine 的规约 kernel 也会铺满整卡。每层 CU·时间比 DeepEP 少 14%，但运行期间平均占用的 CU 数（约 238）比 DeepEP（约 183）多。</li>
+  <li><b>收益主要来自时间</b>：DeepEP 用 160 个 CU 既搬运又做 layout，之后还要单独跑 permute / unpermute；ZeroEP 把搬运交给 SDMA，并把 permute 融进了 wait。</li>
+  <li><b>代价是显存</b>：两个 staging buffer（2 × 1.31 GiB）加 combine buffer（1.75 GiB），通信内存共 4.39 GiB，DeepEP 是 1.25 GiB。相比改动前的 slot 模式，显存少了 6.2 GiB（38.9 → 32.7 GiB），op 级慢约 2.4%，整步时间持平。torch peak 原本比 DeepEP 高 1.73 GiB，查明后已修掉其中 0.88 GiB（见 4.3，尚未提交）；剩下的 0.88 GiB 就是用 torch 分配的 combine partial buffer。</li>
+</ul>
+
+<h2>2. 测试配置</h2>
+<table>
+  <tr><th class="l">项</th><th class="l">设置</th></tr>
+  <tr><td>硬件 / 镜像</td><td class="l">4 × MI455X (gfx1250, 每卡 256 CU)，<code>amdprimus/amdprimus:gfx1250-minimax-poc-rocm10.3.0a20261117-bkc.20261130</code>，torch 2.14</td></tr>
+  <tr><td>模型形状</td><td class="l">EP4，bf16，hidden 7168（每行 14336 B），128 experts，top-8，group routing（8 组选 4），每卡每 micro-batch T = 8192 / 4096 tokens</td></tr>
+  <tr><td>ZeroEP</td><td class="l">16 个 SDMA queue，capacity 1.5×（每个 staging buffer 98304 行），<code>HSA_ENABLE_SDMA=0</code></td></tr>
+  <tr><td>DeepEP</td><td class="l">Turbo DeepEP V2，160 CU，sync-free stage 0（MI455X 上最快的配置；用 Primus 默认的 32 CU 时，4 个算子合计 2785 µs，比 160 CU 慢 48%）</td></tr>
+  <tr><td>op 级 bench</td><td class="l"><code>zero/docs/ep-buffer/bench_ep_ops.py</code>：4 层 MoE 的 dispatch、combine、combine bwd、dispatch bwd，按训练里的串行顺序逐个计时</td></tr>
+  <tr><td>端到端 bench</td><td class="l"><code>zero/docs/ep-buffer/bench_moe_ep.py</code>：router + dispatch + grouped GEMM expert + combine，前向加反向的完整 step，同时统计设备显存</td></tr>
+  <tr><td>正确性</td><td class="l">两边的输出校验和完全一致（例如 T=8192/4 层：8.482694e+08 / 1.593586e+05），全部 run 均无 overflow；单测 7 passed（另有 2 个 8 卡用例跳过）</td></tr>
+</table>
+
+<h2>3. 设计</h2>
+
+<h3>3.1 总体思路</h3>
+<p>ZeroEP 由一个 HIP engine 驱动每卡 16 个 SDMA queue。每个 (token, 目标 rank) 的行只发一次，用 <code>COPY_LINEAR</code> packet 写进接收方的 <b>staging buffer</b>。接收方的 wait kernel 边收边把行拷进 torch 分配的 <code>out</code>：<code>out</code> 恰好有 <code>group_offs[-1]</code> 行，已按 expert 排好、可以直接喂 grouped GEMM，同时按 top-k 展开到 token 的每个 entry。本 rank 发给自己的行不经过 SDMA，由 <code>local_copy_kernel</code> 直接从 <code>x</code> 拷。</p>
+
+<div class="flow">
+  <div class="step"><span class="who cu">CU · 32 blocks · ~48 µs</span><b>dispatch_kernel</b>route：为每个 (token, expert) 认领位置，把本 rank 的 per-expert 计数写进所有 rank 的 count matrix；post：每个 block 驱动一个 SDMA queue，按接收方布局切分行</div>
+  <div class="arrow">→</div>
+  <div class="step"><span class="who sdma">SDMA × 16 queue</span><b>跨卡搬运</b>每个 queue 从 me+i 开始轮询接收方，发 COPY_LINEAR，再对接收方的 (me, i) 到达字做一次 ATOMIC；前 256 行发完先敲一次 doorbell，结束时再敲一次</div>
+  <div class="arrow">→</div>
+  <div class="step"><span class="who host">host · 一次同步</span><b>counts_kernel</b>从 count matrix 算出 group_lens / offs，host 据此按精确行数分配 <code>out</code></div>
+  <div class="arrow">→</div>
+  <div class="step"><span class="who cu">CU · 256 + 257 blocks</span><b>wait：local_copy + wait_kernel</b>先拷本 rank 自己的行；其余 block 盯住每个 (source, queue) 的到达字，哪批到了就把那批行拷进 token 的所有 entry</div>
+  <div class="arrow">→</div>
+  <div class="step"><span class="who cu">CU · 1 block</span><b>release</b>staging buffer 在 wait 后立即释放，routing buffer 保留到反向结束</div>
+</div>
+
+<h3>3.2 三类 buffer</h3>
+<table>
+  <tr><th class="l">Buffer</th><th class="l">内容</th><th class="l">生命周期</th><th>T=8192 大小</th></tr>
+  <tr><td>Routing buffer</td><td class="l">count matrix <code>[ranks][E]</code>、每个 expert 的 token 列表、combine 元数据（每个 (token, k) 的 expert&lt;&lt;22 | position 和 prob），以及 token 数</td><td class="l">从 dispatch 保留到它的反向结束；池子每次扩 4 个</td><td>~2 MiB/个</td></tr>
+  <tr><td>Staging buffer</td><td class="l">cap 行，接收其他 rank 发来的行，外加每个 (source, queue) 的到达字</td><td class="l">wait 拷完立即释放，1F1B 下池子里保持 2 个；每次扩 2 个</td><td>1.31 GiB/个</td></tr>
+  <tr><td>Combine buffer</td><td class="l">两套，按 combine 序号 c 的奇偶 (c &amp; 1) 交替使用：partial 行和 combine 接收区（uncached）</td><td class="l">常驻</td><td>1.75 GiB</td></tr>
+</table>
+<p><b>代际协议</b>：每个 buffer 的 generation 从 1 开始，每用一次加一。要使用第 n 代，必须所有 rank 都已释放第 n−1 代：<code>release_kernel</code> 把 n−1 写进每个 rank 上属于本 rank 的那个字。所以 buffer 不会在别的 rank 还在读上一代时被覆盖。控制字里都带着所属的 epoch 或 generation，读者如果看到比预期大 1 的值，说明 buffer 被提前复用了，此时直接 trap，而不是读到错误数据。</p>
+<p><b>Overflow</b>：如果某个接收方要收的行超过 cap，所有 rank 从同一个 count matrix 都能看到。此时谁都不发行，但到达字照常发出；这次的 routing buffer 被标成 overflow，wait 不产出行，combine 什么也不加，输出全为零。上层通过 <code>zero_ep_overflow_check</code> / <code>zero_ep_grow_capacity</code> 扩容后重跑。capacity 1.5× 下本报告的所有 run 都没有 overflow。</p>
+
+<h3>3.3 wait：在 CU 上边收边拷</h3>
+<ul>
+  <li>行大小是 256 B 的整数倍时（7168 × 2 = 14336 = 56 × 256），发送方把每个接收方的到达 ATOMIC 紧跟在它的行后面发出。wait 因此可以按 queue 到达的顺序，一批到了就拷一批，大部分拷贝和 SDMA 的后续搬运重叠。行大小不满足这个条件时，要等全部到齐再拷。</li>
+  <li>wait kernel 的 block 0 负责元数据（cbase、ccnt、ctok）。其余 <code>nx = min(256, (NR−1)·Tmax / 8)</code> 个 block 每个 CU 驻留一个，每个 wave 负责一部分来自其他 rank 的 token：先查出它的所有 entry 在哪，再从 staging 读一次、写到 top-k 中落在本 rank 的每个 entry。</li>
+  <li>由于 <code>out</code> 由 torch 按精确行数分配，staging buffer 拷完就能释放。这就是 buffered 模式相比 slot 模式省下 6 GiB 的原因：slot 模式的行一直留在 slot 里，直到反向结束。</li>
+</ul>
+
+<h3>3.4 Combine 与反向</h3>
+<ul>
+  <li><b>combine_kernel</b>（reduce + post）：token 并行，按每个来源 s 的元数据，把本 rank 上各 expert 输出乘 prob 后加成每个 (s, token) 一行 bf16。s 是自己的写进接收区，其他的写进 partial 区并打上标签 c。同一个 kernel 里，每个 queue 由一个 block 驱动，标签一到就把 partial 行用 SDMA 发回来源 rank；每发完一个来源，用 FENCE 写到达字。</li>
+  <li><b>combine_final_kernel</b>：等待相关 queue 的到达字，把 token 去过的各 rank 的 partial 行加起来。</li>
+  <li><b>反向</b>：dispatch bwd 是 replay（只跑 post，16 个 block），复用 dispatch 的 routing buffer，把梯度送回 dispatch 时的位置。combine bwd 走同一个 combine kernel，并把 permuted-prob 的梯度一起发回来源。</li>
+</ul>
+
+<h3>3.5 与 DeepEP 的结构差异</h3>
+<table>
+  <tr><th class="l"></th><th class="l">ZeroEP</th><th class="l">DeepEP V2 (Turbo, 160 CU)</th></tr>
+  <tr><td>跨卡搬运</td><td class="l">SDMA engine（每卡 16 queue），CU 只写 packet</td><td class="l">160 个 CU（每 block 1024 线程 = 32 wave）直接读写对端显存</td></tr>
+  <tr><td>按 expert 排布</td><td class="l">融进 wait（边收边拷进 expert 布局）</td><td class="l">dispatch 后单独跑 permute_preprocessing 和 permute（铺满整卡）</td></tr>
+  <tr><td>combine 前还原</td><td class="l">combine_kernel 直接按元数据读 expert 输出</td><td class="l">先跑 unpermute（铺满整卡），再跑 combine_v2</td></tr>
+  <tr><td>接收缓冲</td><td class="l">2 × staging（cap = 1.5 × T·K 行）+ combine 1.75 GiB</td><td class="l">1 个 1.25 GiB buffer</td></tr>
+  <tr><td>host 同步</td><td class="l">dispatch 时一次（counts → 分配 out）</td><td class="l">sync-free stage 0（按上界分配）</td></tr>
+</table>
+
+<h2>4. 性能</h2>
+
+<h3>4.1 op 级：每层 4 个 EP 算子（µs/层，两轮）</h3>
+<table>
+  <tr><th class="l">配置</th><th>T=8192</th><th>vs DeepEP</th><th>T=4096</th><th>vs DeepEP</th></tr>
+  <tr class="z"><td>ZeroEP（本分支）</td><td><b>1273 / 1284</b></td><td class="good">−33%</td><td><b>741 / 737</b></td><td class="good">−34%</td></tr>
+  <tr><td>DeepEP 160 CU, stage 0</td><td>1896 / 1895</td><td></td><td>1118 / 1122</td><td></td></tr>
+  <tr><td>slot 模式（清理前）</td><td>1243</td><td></td><td>716</td><td></td></tr>
+</table>
+
+<p>T=8192 时每个算子的耗时（µs）：</p>
+<div class="legend"><span style="--sw: var(--zero)">ZeroEP</span><span style="--sw: var(--deep)">DeepEP 160 CU</span></div>
+<div class="bars">
+  <div class="bar-row"><div class="lab">dispatch</div><div><div class="bar zero" style="width:54.7%">328</div><div class="bar deep" style="width:94.2%;margin-top:2px">565</div></div></div>
+  <div class="group-gap"></div>
+  <div class="bar-row"><div class="lab">combine</div><div><div class="bar zero" style="width:49.8%">299</div><div class="bar deep" style="width:74.3%;margin-top:2px">446</div></div></div>
+  <div class="group-gap"></div>
+  <div class="bar-row"><div class="lab">combine bwd</div><div><div class="bar zero" style="width:50.6%">304</div><div class="bar deep" style="width:66.0%;margin-top:2px">396</div></div></div>
+  <div class="group-gap"></div>
+  <div class="bar-row"><div class="lab">dispatch bwd</div><div><div class="bar zero" style="width:57.0%">342</div><div class="bar deep" style="width:81.7%;margin-top:2px">490</div></div></div>
+</div>
+
+<h3>4.2 端到端：MoE 训练 step</h3>
+<table>
+  <tr><th class="l">配置</th><th>T=8192, 4 层</th><th>T=4096, 4 层</th><th>T=8192, 8 层</th></tr>
+  <tr class="z"><td>ZeroEP（本分支）</td><td><b>76.2–76.4 ms</b> · 32.7 GiB</td><td><b>43.9–44.0 ms</b> · 24.8 GiB</td><td><b>153.2–153.4 ms</b> · 55.1 GiB</td></tr>
+  <tr><td>DeepEP 160 CU, stage 0</td><td>78.0–78.2 ms · 30.1–30.7 GiB</td><td>45.0–45.1 ms · 23.8 GiB</td><td>157.2–157.5 ms · 49.7 GiB</td></tr>
+  <tr><td>slot 模式（清理前）</td><td>76.1–76.7 ms · 38.9 GiB</td><td>43.9 ms · 28.7 GiB</td><td>153.8 ms · 62.1 GiB</td></tr>
+  <tr><td class="note">ZeroEP vs DeepEP</td><td><span class="good">−2.3%</span> · <span class="bad">+2.0–2.6 GiB</span></td><td><span class="good">−2.4%</span> · <span class="bad">+1.0 GiB</span></td><td><span class="good">−2.6%</span> · <span class="bad">+5.4 GiB</span></td></tr>
+</table>
+<p>按 op 级数据，T=8192、4 层时 EP 算子在 ZeroEP 的 step 里约占 5.1 ms（6.7%），在 DeepEP 里约占 7.6 ms（9.7%）。整步只快了 1.8 ms，小于 op 级的 2.5 ms 差距：一部分节省被 rank 间的负载不均吸收了（MoE trace 里 combine_final 的 p90 是 578 µs，中位数是 146 µs，多出来的是在等最慢的 rank）。</p>
+
+<h3>4.3 显存构成（T=8192, 4 层）</h3>
+<table>
+  <tr><th class="l"></th><th>设备总量</th><th>torch 之外</th><th>其中通信 buffer</th><th>torch peak</th></tr>
+  <tr class="z"><td>ZeroEP</td><td>32.72 GiB</td><td>10.06 GiB</td><td>4.39 GiB（2 × 1.31 staging + 1.75 combine + routing）</td><td>23.94 GiB</td></tr>
+  <tr class="z"><td>ZeroEP，修复 grad 引用后（未提交）</td><td>32.05 GiB</td><td>10.06 GiB</td><td>4.39 GiB</td><td>23.06 GiB</td></tr>
+  <tr><td>DeepEP</td><td>30.08–30.65 GiB</td><td>7.83 GiB</td><td>1.25 GiB（1 个 buffer）</td><td>22.21 GiB</td></tr>
+</table>
+<p>staging buffer 按 capacity 1.5× 预留，留出余量以避免 overflow。</p>
+<p><b>torch peak 比 DeepEP 高 1.73 GiB 的原因</b>（逐项验证：在 probe 里只去掉某个引用，看 peak 怎么变；单卡 probe 只看 rank 0）：</p>
+<ul>
+  <li><b>0.88 GiB 是 bug，已修</b>：combine 反向里，replay 的 wait 把输出梯度 <code>grad_y</code>（[rows, H] bf16，0.88 GiB）存在 <code>transfer.recv</code> 里。这个 transfer 要等 dispatch 反向结束才 release，所以 <code>grad_y</code> 被多留了整个 expert 反向（FC2、swiglu、FC1），正好叠在反向 peak 上。DeepEP 的 <code>grad_y</code> 在 FC2 反向后就释放了。去掉这个引用后，反向 peak 从 11.87 降到 11.00 GiB（DeepEP 是 11.02 GiB）。前向的 <code>recv.x</code> 也被 handle 多留了一段时间，但不在 peak 上，去掉也不影响 peak。修法：transfer 不再保存收到的行，只记一个 <code>waited</code> 标志（<code>primus_turbo/zero/ep.py</code>，未提交）。</li>
+  <li><b>0.88 GiB 是设计如此</b>：combine 的 partial buffer <code>_part</code>（2 套 × 4 rank × 8192 token × (14336 + 32) B = 0.876 GiB）是用 <code>torch.empty</code> 分配的，所以算进了 torch peak，也算进了上表的通信 buffer 4.39 GiB。所以 ZeroEP 的通信 buffer 实际只比 DeepEP 多 3.14 GiB，而不是 3.14 + 0.88 GiB。T=4096 时剩下的差距是 0.42 GiB，也正好等于那时 <code>_part</code> 的大小。</li>
+</ul>
+<p>修复后各配置的 torch peak：T=8192/4 层 23.94 → 23.06 GiB，T=4096/4 层 18.35 → 17.91 GiB，T=8192/8 层 43.61 → 42.73 GiB。step 时间和输出校验和不变，单测通过。</p>
+
+<h2>5. CU 使用</h2>
+<div class="box gray"><b>方法</b>：用 <code>torch.profiler</code> 记录 op 级 bench（T=8192）和 MoE step bench 的全部 GPU kernel，取 4 个 rank 上每个 kernel 的中位数。<b>CU·时间</b> = min(grid, 256) × 持续时间，即这个 kernel 运行期间占着的 CU 数乘以时长。grid 超过 256 的 kernel 按 256 计（整卡）。这台机器上的 rocprofv3 1.5.1 连最简单的 torch 脚本都会在 registration 阶段 abort，所以没用它。profiler 下测到的 op 时间（ZeroEP 1274 µs，DeepEP 1911 µs）和不开 profiler 时一致。</div>
+
+<h3>5.1 每个 kernel（op 级 bench，T=8192，中位数）</h3>
+<div class="two">
+<div>
+<table>
+  <tr><th class="l">ZeroEP kernel</th><th>µs</th><th>grid × 线程</th><th>CU</th><th>CU·ms</th></tr>
+  <tr><td>dispatch_kernel</td><td>47.5</td><td>32 × 256</td><td>32</td><td>1.5</td></tr>
+  <tr><td>counts_kernel</td><td>3.8</td><td>1 × 256</td><td>1</td><td>0.0</td></tr>
+  <tr><td>local_copy（dispatch）</td><td>37.0</td><td>256 × 256</td><td>256</td><td>9.5</td></tr>
+  <tr><td>wait_kernel（dispatch）</td><td>187.4</td><td>257 × 256</td><td>256</td><td>48.0</td></tr>
+  <tr><td>permuted_probs</td><td>5.9</td><td>1024 × 256</td><td>256</td><td>1.5</td></tr>
+  <tr><td>replay_kernel</td><td>33.8</td><td>16 × 256</td><td>16</td><td>0.5</td></tr>
+  <tr><td>local_copy（replay）</td><td>36.6</td><td>256 × 256</td><td>256</td><td>9.4</td></tr>
+  <tr><td>wait_kernel（replay）</td><td>215.9</td><td>257 × 256</td><td>256</td><td>55.3</td></tr>
+  <tr><td>combine_kernel</td><td>197.4</td><td>16464 × 256</td><td>256</td><td>50.5</td></tr>
+  <tr><td>combine_final</td><td>81.5</td><td>1024 × 256</td><td>256</td><td>20.9</td></tr>
+  <tr><td>release_kernel</td><td>5.0</td><td>1 × 32</td><td>1</td><td>0.0</td></tr>
+</table>
+</div>
+<div>
+<table>
+  <tr><th class="l">DeepEP kernel</th><th>µs</th><th>grid × 线程</th><th>CU</th><th>CU·ms</th></tr>
+  <tr><td>dispatch_layout</td><td>3.9</td><td>32 × 256</td><td>32</td><td>0.1</td></tr>
+  <tr><td>notify_dispatch</td><td>35.6</td><td>5 × 256</td><td>5</td><td>0.2</td></tr>
+  <tr><td>cached_notify_dispatch</td><td>21.9</td><td>1 × 256</td><td>1</td><td>0.0</td></tr>
+  <tr><td>dispatch_v2</td><td>241.7</td><td>160 × 1024</td><td>160</td><td>38.7</td></tr>
+  <tr><td>permute_preprocessing</td><td>66.5</td><td>50 × 512</td><td>50</td><td>3.3</td></tr>
+  <tr><td>permute</td><td>126.3</td><td>25577 × 512</td><td>256</td><td>32.3</td></tr>
+  <tr><td>unpermute</td><td>166.1</td><td>51154 × 512</td><td>256</td><td>42.5</td></tr>
+  <tr><td>combine_v2</td><td>250.3</td><td>160 × 1024</td><td>160</td><td>40.0</td></tr>
+</table>
+<p class="note">DeepEP 每层：dispatch = layout + notify + dispatch_v2 + preprocessing + permute；combine = unpermute + combine_v2；combine bwd = cached_notify + dispatch_v2 + permute；dispatch bwd = unpermute + combine_v2。</p>
+</div>
+</div>
+
+<h3>5.2 每个算子的 CU·时间（CU·ms/层）</h3>
+<table>
+  <tr><th class="l">算子</th><th>ZeroEP kernel 时间</th><th>ZeroEP CU·ms</th><th>DeepEP kernel 时间</th><th>DeepEP CU·ms</th></tr>
+  <tr><td>dispatch</td><td>282 µs</td><td>60.5</td><td>474 µs</td><td>74.7</td></tr>
+  <tr><td>combine</td><td>279 µs</td><td>71.4</td><td>416 µs</td><td>82.6</td></tr>
+  <tr><td>combine bwd</td><td>279 µs</td><td>71.4</td><td>390 µs</td><td>71.0</td></tr>
+  <tr><td>dispatch bwd</td><td>286 µs</td><td>65.2</td><td>416 µs</td><td>82.6</td></tr>
+  <tr><th class="l">合计</th><th>1126 µs</th><th>268.4</th><th>1697 µs</th><th>310.8</th></tr>
+  <tr><td class="note">折合整卡时间（CU·ms / 256）</td><td></td><td>1.05 ms</td><td></td><td>1.21 ms</td></tr>
+  <tr><td class="note">kernel 运行期间平均占用 CU</td><td></td><td>238</td><td></td><td>183</td></tr>
+</table>
+<p class="note">kernel 时间之和比 bench 的 op 时间少约 150–200 µs，差值是 kernel 之间的空隙；ZeroEP dispatch 还包含一次 host 同步（counts → 分配 out）。</p>
+
+<p>每层 CU·时间的构成：</p>
+<div class="bar-row" style="grid-template-columns:70px 1fr"><div class="lab">ZeroEP</div>
+  <div class="stack" style="width:86.4%">
+    <div style="flex:103.3;background:var(--c1)">wait 103</div>
+    <div style="flex:101.0;background:var(--c5)">combine 101</div>
+    <div style="flex:41.7;background:var(--c4)">final 42</div>
+    <div style="flex:18.9;background:var(--c2)">local 19</div>
+    <div style="flex:3.6;background:var(--c6)"></div>
+  </div></div>
+<div class="bar-row" style="grid-template-columns:70px 1fr;margin-top:6px"><div class="lab">DeepEP</div>
+  <div class="stack" style="width:100%">
+    <div style="flex:77.4;background:#1864ab">dispatch_v2 77</div>
+    <div style="flex:80.1;background:#4dabf7">combine_v2 80</div>
+    <div style="flex:64.7;background:#74c0fc;color:#0b3d6b">permute 65</div>
+    <div style="flex:85.0;background:#a5d8ff;color:#0b3d6b">unpermute 85</div>
+    <div style="flex:3.7;background:var(--c6)"></div>
+  </div></div>
+<div class="legend" style="margin-left:80px"><span style="--sw: var(--c6)">其余（发包 kernel、counts、release、notify 等）</span></div>
+
+<h3>5.3 一次 dispatch 的时间线（T=8192，op 级中位数，同一比例尺）</h3>
+<div class="tl">
+  <div class="tl-title">ZeroEP dispatch</div>
+  <div class="lane"><div class="lab">CU（占用数）</div><div class="track">
+    <div class="seg" style="left:0%;width:8.4%;background:var(--c3)" title="dispatch_kernel 47.5us, 32 CU">32</div>
+    <div class="seg" style="left:9.1%;width:6.5%;background:var(--c2)" title="local_copy 37us, 256 CU">local</div>
+    <div class="seg" style="left:15.6%;width:33.2%;background:var(--c1)" title="wait_kernel 187us, 256 CU">wait · 256 CU × 8 wave</div>
+  </div></div>
+  <div class="lane"><div class="lab">SDMA（示意）</div><div class="track">
+    <div class="seg" style="left:2%;width:44%;background:#2f9e44">16 queue 搬运 ≈ 270 MB 出 / 入</div>
+  </div></div>
+  <div class="tl-title" style="margin-top:12px">DeepEP dispatch</div>
+  <div class="lane"><div class="lab">CU（占用数）</div><div class="track">
+    <div class="seg" style="left:0%;width:7.0%;background:#adb5bd;color:#333" title="layout + notify 40us">5</div>
+    <div class="seg" style="left:7.0%;width:42.8%;background:#1864ab" title="dispatch_v2 242us, 160 CU">dispatch_v2 · 160 CU × 32 wave</div>
+    <div class="seg" style="left:49.8%;width:11.8%;background:#4dabf7" title="permute_preprocessing 66us, 50 CU">pre 50</div>
+    <div class="seg" style="left:61.6%;width:22.4%;background:#74c0fc;color:#0b3d6b" title="permute 126us, 256 CU">permute 256</div>
+  </div></div>
+  <div class="axis"><div></div><div class="ticks">
+    <span style="left:0%">0</span><span style="left:17.7%">100</span><span style="left:35.4%">200</span><span style="left:53.1%">300</span><span style="left:70.8%">400</span><span style="left:88.5%">500 µs</span>
+  </div></div>
+</div>
+<p class="note">SDMA 那一行只是示意：SDMA 不出现在 kernel trace 里，它的起止时间没有单独测量。发送量是按 3.09 rank/token、其中约 3/4 发往其他 rank 估算的：8192 × 3.09 × 0.75 × 14336 B ≈ 272 MB/rank。</p>
+
+<h3>5.4 解读</h3>
+<ul>
+  <li><b>搬运本身几乎不花 CU</b>：发包的 dispatch_kernel（32 个 block）和 replay_kernel（16 个）每层合计约 2 CU·ms。combine 的 16 个 post block 和 reduce 在同一个 kernel 里，无法单独计时。DeepEP 搬运用的 dispatch_v2 / combine_v2 合计 157 CU·ms。</li>
+  <li><b>ZeroEP 的 CU 时间主要花在两处</b>：一是 wait，占 38%，铺满 256 个 CU，同时做等待和 permute 式的拷出；二是 combine 规约，combine_kernel 加 combine_final 占 53%。这两部分对应的是 DeepEP 的 permute / unpermute 和 combine_v2 里的规约，是两边都要做的计算和访存。</li>
+  <li><b>DeepEP 的速度依赖 CU 数</b>（stage 0，T=8192，4 个算子合计）：32 CU 时 2785 µs，64 CU 时 2056 µs，160 CU 时 1877 µs。少给 CU 就明显变慢；ZeroEP 的搬运不占 CU，因此没有这个取舍。</li>
+  <li><b>wait 有一部分是自旋</b>：wait_kernel 在第一批行到达前、以及两批之间都在空等。它每个 CU 只驻留 8 个 wave，DeepEP 的 dispatch_v2 是 32 个，所以理论上还有空间让别的 stream 的 kernel 同驻。但这一点没有测过，和 GEMM overlap 时的实际干扰需要单独验证。</li>
+  <li><b>串行训练（Primus 默认用法）</b>：通信和计算不重叠，CU 被占多久就等于墙钟时间，ZeroEP 的优势直接体现为通信时间少 33%。<b>如果要和 shared expert 等计算重叠</b>，wait 和 combine 都会铺满整卡，这时 CU 占用会成为问题，需要限制 wait 的 block 数（<code>nx</code>），或者把等待和拷出拆开。</li>
+</ul>
+
+<h2>6. 后续可做</h2>
+<ul>
+  <li><b>按最坏情况布局 staging</b>：每个 (token, rank) 一个固定行位，约 0.47 GB/个，可以彻底消除 overflow，进而去掉 capacity、<code>zero_ep_grow_capacity</code> 和全零输出这条路径，可能也能减少显存。</li>
+  <li><b>缩小 combine partial buffer</b>：按 kernel 的注释，发给自己（s == me）的 partial 行直接写进接收区，那么 <code>_part</code> 可能只需要留 NR − 1 个来源的位置，而现在按 NR 个分配。如果确认如此，EP4 时可省 1/4，T=8192 下约 0.22 GiB。这一点要先对照 kernel 里的布局确认。</li>
+  <li><b>wait 的 CU 占用</b>：测试 <code>nx</code> 在 64 / 128 / 256 下的耗时，以及和 GEMM 并发时的干扰；如果 nx 变小时耗时不变，overlap 场景下可以把 CU 让出来。</li>
+  <li><b>负载不均</b>：MoE step 里 combine_final 的长尾（p90 578 µs）是在等最慢的 rank，属于路由层面的问题，与通信库无关。</li>
+</ul>
+
+<footer>
+数据来源：<code>~/zeroep_runs/cleanup_matrix.log</code>（性能和显存，两轮）、<code>~/zeroep_runs/cu_trace/</code>（torch.profiler trace，由 <code>cu_trace.sh</code> 生成）、<code>cu_ops.py</code> / <code>cu_step.py</code>（kernel 统计）。设计描述依据 <code>zero/csrc/ep/zero_ep_gfx1250.cu</code> 的文件头注释和 host 端的 launch 代码。
+</footer>
+</main>
+</body>
+</html>
