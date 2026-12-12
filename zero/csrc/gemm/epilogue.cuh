@@ -10,6 +10,7 @@
 #pragma once
 
 #include "gemm/operand.cuh"
+#include "sdma/arch.cuh"
 #include "sdma/sys_sync.cuh"
 
 namespace primus_turbo::zero_collective::gemm_tile {
@@ -102,6 +103,19 @@ __device__ __forceinline__ bool rows_vec_aligned(const bf16 *p, int64_t ld) {
 template <class Cfg, bool kSystem, class W>
 __device__ __forceinline__ void store_tile(const typename Cfg::CStage &cs, const W &w) {
     const bool vec = rows_vec_aligned(w.c, w.ldc);
+    if constexpr (kSystem && zero_arch::kGfx950) {
+        // whole aligned rows: 16-byte system-scope stores the compiler can batch, then their wait
+        if (vec && w.n_valid >= Cfg::kTileN) {
+            const zero_arch::SysRows rows(
+                w.c,
+                (uint32_t) (((int64_t) (Cfg::kTileM - 1) * w.ldc + Cfg::kTileN) * sizeof(bf16)));
+            for_each_chunk<Cfg>(cs, [&](int r, int c, const u32x4 &v) {
+                rows.store((uint32_t) ((r * w.ldc + c) * sizeof(bf16)), v);
+            });
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+            return;
+        }
+    }
     for_each_chunk<Cfg>(cs, [&](int r, int c, const u32x4 &v) {
         store_chunk<kSystem, !kSystem && Cfg::kNtStoreC>(w.c + r * w.ldc + c, v, w.n_valid - c,
                                                          vec);
@@ -148,6 +162,36 @@ struct AddPartialsEpilogue {
                                 epoch, "zero_gemm_rs");
         __syncthreads();
         const bool vec = rows_vec_aligned(w.c, w.ldc) && rows_vec_aligned(bank, N);
+        if constexpr (zero_arch::kGfx950) {
+            // whole aligned rows: every peer's chunk through a 16-byte system-scope load of its
+            // rows (batched by the compiler), summed in the same order as below
+            if (vec && w.n_valid >= Cfg::kTileN) {
+                const uint32_t bytes =
+                    (uint32_t) (((int64_t) (Cfg::kTileM - 1) * N + Cfg::kTileN) * sizeof(bf16));
+                for_each_chunk<Cfg>(cs, [&](int r, int c, const u32x4 &v) {
+                    f32x2 s[4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        s[e] = unpack_bf16x2(v[e]);
+                    for (int t = 0; t < peers; ++t) {
+                        const int64_t            src = (rank + 1 + t) % R;
+                        const zero_arch::SysRows rows(bank + (src * M + w.row) * (int64_t) N + w.n0,
+                                                      bytes);
+                        const u32x4 p = rows.load((uint32_t) ((r * N + c) * sizeof(bf16)));
+#pragma unroll
+                        for (int e = 0; e < 4; ++e)
+                            s[e] += unpack_bf16x2(p[e]);
+                    }
+                    u32x4 out;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        out[e] = pack_bf16x2(s[e].x, s[e].y);
+                    store_chunk<false, Cfg::kNtStoreC>(w.c + r * w.ldc + c, out, Cfg::kTileN - c,
+                                                       true);
+                });
+                return;
+            }
+        }
         for_each_chunk<Cfg>(cs, [&](int r, int c, const u32x4 &v) {
             const int n_left = w.n_valid - c;
             if (n_left <= 0)
