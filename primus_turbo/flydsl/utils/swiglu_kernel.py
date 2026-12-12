@@ -63,6 +63,66 @@ def _clampv(x, lo, hi):
     return x
 
 
+def _tanh(x, vtype):
+    """tanh without FlyDSL 0.3.4's ``math.tanh`` (it lowers to a libcall AMDGPU does not have): its odd Taylor
+    polynomial for ``|x| < 0.25`` (next term 62 x^9 / 2835, ~3e-7 relative), ``1 - 2 / (exp(2 x) + 1)`` above
+    (|tanh| >= 0.24 there, so the ~6e-8 absolute error of that form is ~3e-7 relative too). Saturates to exactly
+    +-1 where ``exp`` overflows / underflows."""
+    one = fx.arith.constant_vector(1.0, vtype)
+    e = fmath.exp(_mul_const(x, 2.0, vtype))
+    big = fx.arith.subf(one, fx.arith.divf(fx.arith.constant_vector(2.0, vtype), fx.arith.addf(e, one)))
+    x2 = fx.arith.mulf(x, x)
+    poly = fx.arith.constant_vector(-17.0 / 315.0, vtype)
+    for c in (2.0 / 15.0, -1.0 / 3.0, 1.0):
+        poly = fx.arith.addf(fx.arith.mulf(poly, x2), fx.arith.constant_vector(c, vtype))
+    small = fx.arith.mulf(x, poly)
+    abs_x = fx.arith.maximumf(x, fx.arith.mulf(x, fx.arith.constant_vector(-1.0, vtype)))
+    is_small = fx.arith.cmpf(fx.arith.CmpFPredicate.OLT, abs_x, fx.arith.constant_vector(0.25, vtype))
+    return fx.arith.select(is_small, small, big)
+
+
+def _soft(x, bound, vtype):
+    """``bound * tanh(x / bound)``, a smooth clamp to ``[-bound, bound]``; an infinite bound is no clamp."""
+    if math.isinf(bound):
+        return x
+    return _mul_const(_tanh(_mul_const(x, 1.0 / bound, vtype), vtype), bound, vtype)
+
+
+def _soft_slope(soft_x, bound, vtype):
+    """d/dx ``bound * tanh(x / bound)`` from its value: ``1 - (soft_x / bound)**2``."""
+    t = _mul_const(soft_x, 1.0 / bound, vtype)
+    return fx.arith.subf(fx.arith.constant_vector(1.0, vtype), fx.arith.mulf(t, t))
+
+
+def _times_soft_slope(x, soft_x, bound, vtype):
+    """``x * soft'(.)`` for a soft-clamped value ``soft_x``; ``x`` itself without a soft clamp."""
+    return x if math.isinf(bound) else fx.arith.mulf(x, _soft_slope(soft_x, bound, vtype))
+
+
+def _act_w(s, uo, gl, denom, scale_rsrc, m, f32v):
+    """The activation the backward returns: weighted by the row's scale, or without one the forward's expression,
+    so it is bit-identical to the activation the forward stored."""
+    if scale_rsrc is None:
+        return fx.arith.mulf(fx.arith.divf(gl, denom), uo)
+    sc_w = buffer_load(scale_rsrc, m, vec_width=1, dtype=fx.T.f32)
+    return fx.arith.mulf(fx.arith.mulf(s, uo), _vector.broadcast(f32v, sc_w))
+
+
+def _gate_factor_grad(sig, g, soft_g, alpha, gate_soft, vtype):
+    """d/dg ``soft(g) * sigmoid(alpha g)`` = ``sig * (soft'(g) + alpha soft(g) (1 - sig))``; without a soft clamp
+    the SiLU form ``sig * (1 + alpha g (1 - sig))``, as before."""
+    one = fx.arith.constant_vector(1.0, vtype)
+    one_minus_sig = fx.arith.subf(one, sig)
+    if math.isinf(gate_soft):
+        return fx.arith.mulf(
+            sig, fx.arith.addf(one, fx.arith.mulf(_mul_const(g, alpha, vtype), one_minus_sig))
+        )
+    slope = _soft_slope(soft_g, gate_soft, vtype)
+    return fx.arith.mulf(
+        sig, fx.arith.addf(slope, fx.arith.mulf(_mul_const(soft_g, alpha, vtype), one_minus_sig))
+    )
+
+
 def _mul_const(x, c, vtype):
     # c == 1 emits nothing, so the default spec's IR is the historical one.
     return x if c == 1.0 else fx.arith.mulf(x, fx.arith.constant_vector(c, vtype))
@@ -98,7 +158,7 @@ def _load_gate_up(acc_rsrc, bias_rsrc, t2e_rsrc, m, row_base, col, I: int, BM: i
 def _make_swiglu(
     I: int, with_scale: bool, BM: int, grid_x: int, block_threads: int, act: tuple, with_bias: bool = False
 ):
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp, gate_soft, up_soft = act
     two_I = 2 * I
     cols_per_block = _VEC * block_threads
     assert I % _VEC == 0, f"I={I} not divisible by vec width {_VEC}"
@@ -136,9 +196,9 @@ def _make_swiglu(
             if not partial_tail or col < fx.Int32(I):
                 gate, up = _load_gate_up(acc_rsrc, bias_rsrc, t2e_rsrc, m, row_base, col, I, BM, f32v)
                 g = _clampv(gate, g_lo, g_hi)
-                u = _add_const(_clampv(up, u_lo, u_hi), glu_offset, f32v)
+                u = _add_const(_soft(_clampv(up, u_lo, u_hi), up_soft, f32v), glu_offset, f32v)
                 denom = fx.arith.addf(one, fmath.exp(fx.arith.mulf(_mul_const(g, alpha, f32v), neg1)))
-                act = fx.arith.mulf(fx.arith.divf(g, denom), u)
+                act = fx.arith.mulf(fx.arith.divf(_soft(g, gate_soft, f32v), denom), u)
                 if with_scale:
                     sc = buffer_load(scale_rsrc, m, vec_width=1, dtype=fx.T.f32)
                     act = fx.arith.mulf(act, _vector.broadcast(f32v, sc))
@@ -167,7 +227,7 @@ def _make_swiglu_bwd(
     act: tuple,
     with_bias: bool = False,
 ):
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp, gate_soft, up_soft = act
     two_I = 2 * I
     # Gate reduction folds all I columns per row; block spans multiple warps.
     if with_gate:
@@ -232,14 +292,16 @@ def _make_swiglu_bwd(
 
             gc = _clampv(gate, g_lo, g_hi)
             uc = _clampv(up, u_lo, u_hi)
+            us = _soft(uc, up_soft, f32v)
             # d(u + offset)/du = 1: only the gate side sees the offset.
-            uo = _add_const(uc, glu_offset, f32v)
+            uo = _add_const(us, glu_offset, f32v)
             agc = _mul_const(gc, alpha, f32v)
-            sig = fx.arith.divf(one, fx.arith.addf(one, fmath.exp(fx.arith.mulf(agc, neg1))))
-            s = fx.arith.mulf(gc, sig)
-            duc = fx.arith.mulf(d, s)
-            # d/dg [g * sigmoid(alpha g)] = sig * (1 + alpha g (1 - sig))
-            dsilu = fx.arith.mulf(sig, fx.arith.addf(one, fx.arith.mulf(agc, fx.arith.subf(one, sig))))
+            denom = fx.arith.addf(one, fmath.exp(fx.arith.mulf(agc, neg1)))
+            sig = fx.arith.divf(one, denom)
+            gl = _soft(gc, gate_soft, f32v)
+            s = fx.arith.mulf(gl, sig)
+            duc = _times_soft_slope(fx.arith.mulf(d, s), us, up_soft, f32v)
+            dsilu = _gate_factor_grad(sig, gc, gl, alpha, gate_soft, f32v)
             dgc = fx.arith.mulf(fx.arith.mulf(d, uo), dsilu)
             mg = fx.arith.select(fx.arith.cmpf(fx.arith.CmpFPredicate.OEQ, gate, gc), one, zero)
             mu = fx.arith.select(fx.arith.cmpf(fx.arith.CmpFPredicate.OEQ, up, uc), one, zero)
@@ -251,8 +313,7 @@ def _make_swiglu_bwd(
                 buffer_store(dgate, dacc_rsrc, row_base + col)
                 buffer_store(dup, dacc_rsrc, row_base + fx.Int32(I) + col)
                 if with_act_w:
-                    sc_w = buffer_load(scale_rsrc, m, vec_width=1, dtype=fx.T.f32)
-                    act_w_v = fx.arith.mulf(fx.arith.mulf(s, uo), _vector.broadcast(f32v, sc_w))
+                    act_w_v = _act_w(s, uo, gl, denom, scale_rsrc, m, f32v)
                     buffer_store(fx.arith.trunc_f(bf16v, act_w_v), act_w_rsrc, m * fx.Int32(I) + col)
 
             if with_gate:
@@ -415,13 +476,13 @@ def swiglu_backward_flydsl_kernel(
     tile_to_expert: torch.Tensor | None = None,
 ):
     """``bias`` [E_local, 2I] is the experts' fc1 bias, added to ``x`` before the activation; row m
-    takes the bias of expert ``tile_to_expert[m // 256]``. ``dx`` is then also the bias gradient."""
+    takes the bias of expert ``tile_to_expert[m // 256]``. ``dx`` is then also the bias gradient.
+    ``return_act_w`` also returns the forward activation, weighted by ``scale`` (without ``scale``, bit-identical
+    to :func:`swiglu_flydsl_kernel`'s)."""
     M, two_I = x.shape
     assert two_I % 2 == 0, f"x last dim must be even (gate||up), got {two_I}"
     I = two_I // 2
     assert dact.size(1) == I, f"dact[...,I] vs x[...,2I] mismatch: {dact.shape} {x.shape}"
-    if return_act_w:
-        assert scale is not None, "return_act_w needs scale (the per-row routing weight)"
     with_bias = _check_bias(bias, tile_to_expert, two_I)
     x = x.contiguous()
     dact = dact.contiguous()

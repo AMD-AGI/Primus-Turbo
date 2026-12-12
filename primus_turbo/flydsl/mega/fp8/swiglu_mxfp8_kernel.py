@@ -134,7 +134,8 @@ def _compile_swiglu_mxfp8(
     ``with_bias`` adds the experts' fc1 bias ``BIAS [E_local, 2I]`` to the fc1 output before the
     clamp; row r takes expert ``TILE_TO_EXPERT[r // 256]``'s."""
     assert I % MXFP8_VEC == 0 and I % MXFP8_BLOCK == 0
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp, gate_soft, up_soft = act
+    assert math.isinf(gate_soft) and math.isinf(up_soft), "the MXFP8 activation has no soft clamp (situ)"
     two_I = 2 * I
     n_blk = I // MXFP8_BLOCK
     K128 = I // 128
@@ -367,7 +368,8 @@ def _compile_swiglu_bwd_rowcol_dual(
     """``with_bias``: the forward added ``BIAS [E_local, 2I]`` (expert ``BLK2GRP[pmb]`` for a 32-row
     block) to ``L1``, so it is added here again, and each block's column sums of the gradient it
     produces, which the bias gradient is the per-expert sum of, go to ``BIAS_PART [n_pblk, 2I]``."""
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp, gate_soft, up_soft = act
+    assert math.isinf(gate_soft) and math.isinf(up_soft), "the MXFP8 activation has no soft clamp (situ)"
     F = 2 * I
     assert I % BT == 0 and BT % MXFP8_BLOCK == 0
     assert BT % _WARP == 0

@@ -63,8 +63,12 @@ _LAYOUT_CODES = {name: code for code, name in enumerate(_LAYOUTS)}
 _SHORT_GEMM_MAX_K = 2048
 _NUM_COMBINE_CU_SHORT_GEMM = 64
 _NUM_COMBINE_CU_LONG_GEMM = 32
+# the post norm's fold reduces and normalizes each row: on 32 CUs it trails the GEMM (more than 64 gains nothing)
+_NUM_COMBINE_CU_POST_NORM = 64
 # parts of one segment go to consecutive blocks, spreading its push over more CUs
 _PARTS_PER_SEGMENT = 2
+# with the post norm a fold row costs a reduction per present route row: spread a segment over more combine blocks
+_PARTS_PER_SEGMENT_POST_NORM = 8
 # share of the real GEMM tiles dispatched before the combine blocks, so those do not idle on CUs from t=0
 _LEAD_GEMM_PERCENT = 25
 # reduce blocks; more warps shorten the reduce that trails the GEMM
@@ -99,6 +103,8 @@ def _make_grouped_gemm_combine(
     layout="nt",
     has_grad_gate=False,
     has_bias=False,
+    has_post_norm=False,
+    post_norm_eps=0.0,
 ):
     K = hidden_size
     gemm_tile = functools.partial(gemm_bf16_tile, layout, pair_n=not out_fp16)
@@ -135,6 +141,9 @@ def _make_grouped_gemm_combine(
         GRAD_TOPK_WEIGHTS: fx.Tensor,
         BIAS: fx.Tensor,  # bf16 [num_local_experts, out_features], added as BIAS[e] * BIAS_SCALE[row]
         BIAS_SCALE: fx.Tensor,  # f32 [rows]: the routing weight of each pool row
+        NORM_WEIGHT: fx.Tensor,  # bf16 [out_features]: the post norm's weight
+        ROUTE_WEIGHT: fx.Tensor,  # f32 [rows]: the routing weight, applied after the post norm
+        RSTD: fx.Tensor,  # f32 [num_max_pool_tokens]: each pool row's post-norm rstd, for the backward
         sym_buffer: SymBuffer,
         c_n: fx.Int32,
         COMBINE_PARITY: fx.Tensor,
@@ -208,6 +217,20 @@ def _make_grouped_gemm_combine(
             if has_bias
             else None
         )
+        post_norm = (
+            (
+                create_buffer_resource(NORM_WEIGHT, max_size=True),
+                create_buffer_resource(ROUTE_WEIGHT, max_size=True),
+                create_buffer_resource_from_addr(
+                    fx.arith.ArithValue(fx.arith.index_cast(fx.T.i64, extract_base_index(RSTD)), signed=True),
+                    num_records_bytes=num_max_pool_tokens * 4,
+                ),
+                fx.Int32(num_max_pool_tokens),
+                post_norm_eps,
+            )
+            if has_post_norm
+            else None
+        )
 
         num_lead_gemm_blocks = num_tiles_m * fx.Int32(num_tiles_n * _LEAD_GEMM_PERCENT // 100)
         is_combine, is_reduce, gemm_block_idx, combine_block_idx, reduce_block_idx = _block_role(
@@ -215,7 +238,8 @@ def _make_grouped_gemm_combine(
         )
         if is_combine:
             # combine role: push the fold rows of every num_combine_cu-th segment part to their source ranks
-            num_segment_parts = num_experts * _PARTS_PER_SEGMENT
+            parts_per_segment = _PARTS_PER_SEGMENT_POST_NORM if has_post_norm else _PARTS_PER_SEGMENT
+            num_segment_parts = num_experts * parts_per_segment
             num_local_segment_parts = (
                 fx.Int32(num_segment_parts) - combine_block_idx + fx.Int32(num_combine_cu - 1)
             ) // fx.Int32(num_combine_cu)
@@ -223,13 +247,11 @@ def _make_grouped_gemm_combine(
             next_tile_m = fx.Int32(0)
             for segment_part_iter in range(num_local_segment_parts):
                 segment_part_idx = combine_block_idx + segment_part_iter * fx.Int32(num_combine_cu)
-                segment_idx = segment_part_idx // fx.Int32(_PARTS_PER_SEGMENT)
-                part_idx = segment_part_idx % fx.Int32(_PARTS_PER_SEGMENT)
+                segment_idx = segment_part_idx // fx.Int32(parts_per_segment)
+                part_idx = segment_part_idx % fx.Int32(parts_per_segment)
                 start_row = buffer_load(recv_start_row_res, segment_idx, vec_width=1, dtype=fx.T.i32)
                 fold_count = buffer_load(recv_fold_count_res, segment_idx, vec_width=1, dtype=fx.T.i32)
-                rows_per_part = (fold_count + fx.Int32(_PARTS_PER_SEGMENT - 1)) // fx.Int32(
-                    _PARTS_PER_SEGMENT
-                )
+                rows_per_part = (fold_count + fx.Int32(parts_per_segment - 1)) // fx.Int32(parts_per_segment)
                 part_offset = part_idx * rows_per_part
                 num_part_rows = arith.select(
                     fold_count - part_offset < rows_per_part, fold_count - part_offset, rows_per_part
@@ -271,6 +293,7 @@ def _make_grouped_gemm_combine(
                         grad_gate_res=grad_gate_res,
                         has_grad_gate=has_grad_gate,
                         bias=bias,
+                        post_norm=post_norm,
                     )
         elif is_reduce:
             # reduce role: align empty tile_m flags to the never-reset expected, then sum primary routes
@@ -392,6 +415,9 @@ def _compiled_grouped_gemm_combine(
     GRAD_TOPK_WEIGHTS,
     BIAS,
     BIAS_SCALE,
+    NORM_WEIGHT,
+    ROUTE_WEIGHT,
+    RSTD,
     sym_buffer,
     c_n,
     COMBINE_PARITY,
@@ -416,12 +442,16 @@ def _compiled_grouped_gemm_combine(
     agpr_alloc: fx.Constexpr[int] = 0,
     waves: fx.Constexpr[int] = 2,
     has_bias: fx.Constexpr[bool] = False,
+    has_post_norm: fx.Constexpr[bool] = False,
+    post_norm_eps: fx.Constexpr[float] = 0.0,
 ):
     num_tiles_n = ceildiv(out_features, BLOCK_N)
     num_gemm_blocks = (num_max_pool_tokens // BLOCK_M) * num_tiles_n
     num_combine_cu = (
         _NUM_COMBINE_CU_SHORT_GEMM if hidden_size <= _SHORT_GEMM_MAX_K else _NUM_COMBINE_CU_LONG_GEMM
     )
+    if has_post_norm:
+        num_combine_cu = max(num_combine_cu, _NUM_COMBINE_CU_POST_NORM)
     kernel = _make_grouped_gemm_combine(
         out_features,
         hidden_size,
@@ -440,6 +470,8 @@ def _compiled_grouped_gemm_combine(
         _LAYOUTS[layout_code],
         has_grad_gate,
         has_bias,
+        has_post_norm,
+        post_norm_eps,
     )
     # reduce blocks come last, so they are dispatched only after every GEMM and combine block
     grid_size = num_gemm_blocks + num_combine_cu + _NUM_REDUCE_CU
@@ -466,6 +498,9 @@ def _compiled_grouped_gemm_combine(
         GRAD_TOPK_WEIGHTS,
         BIAS,
         BIAS_SCALE,
+        NORM_WEIGHT,
+        ROUTE_WEIGHT,
+        RSTD,
         sym_buffer,
         c_n,
         COMBINE_PARITY,
@@ -487,9 +522,16 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
     BN=256,
     bias=None,
     bias_scale=None,
+    post_norm=None,
 ):
     """``bias`` [num_local_experts, out_features] adds ``bias[e] * bias_scale[row]`` to every pool row's
-    GEMM output before the push; ``bias_scale`` is the per-pool-row routing weight."""
+    GEMM output before the push; ``bias_scale`` is the per-pool-row routing weight.
+
+    ``post_norm`` = ``(norm_weight [out_features] bf16, route_weight [pool rows] f32, eps)``: every pool row is
+    normalized and scaled by its routing weight before the sum (a per-expert output norm before the routing weight,
+    as Muse Spark's latent MoE; ``ep_intranode._sum_pool_rows_post_norm``). The call then returns
+    ``(output, l2, rstd)``: the L2 GEMM output in pool order and the per-pool-row f32 rstd the norm's backward reads
+    (padding rows' rstd unset)."""
     assert layout in ("nt", "nn"), f"unsupported combine layout {layout}"
     assert x.dtype == torch.bfloat16 and l2_weights.dtype == torch.bfloat16
     symm = get_symm_buffer_for_mega_moe()
@@ -513,6 +555,15 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
     num_experts = int(symm.num_experts)
     assert num_topk >= 1 and num_experts > 0, "topk reduce needs num_topk>=1 and num_experts>0"
     assert topk_indices.dtype == torch.int64, "the reduce reads topk_indices as i64"
+    num_tokens = topk_indices.numel() // num_topk
+    max_tokens = int(symm.num_max_tokens_per_rank)
+    assert topk_indices.numel() == num_tokens * num_topk <= max_tokens * num_topk
+    # the reduce walks num_max_tokens_per_rank tokens: the rows past this call's read as unrouted (-1), which a
+    # rank with fewer tokens than the heap's (aligned) capacity has
+    if num_tokens < max_tokens:
+        topk_padded = torch.full((max_tokens * num_topk,), -1, dtype=torch.int64, device=x.device)
+        topk_padded[: topk_indices.numel()] = topk_indices.view(-1)
+        topk_indices = topk_padded
     has_bias = bias is not None
     if has_bias:
         assert bias.dtype == torch.bfloat16 and tuple(bias.shape) == (G, out_features), (
@@ -525,6 +576,20 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
     # combine blocks spin on GEMM tiles, so they must leave CUs for the GEMM to finish
     assert _NUM_COMBINE_CU_SHORT_GEMM < torch.cuda.get_device_properties(x.device).multi_processor_count
     has_grad_gate = grad_gate is not None
+    has_post_norm = post_norm is not None
+    if has_post_norm:
+        norm_weight, route_weight, post_norm_eps = post_norm
+        assert not (has_bias or has_grad_gate) and layout == "nt", (
+            "the post norm is a forward, bias-free combine"
+        )
+        assert norm_weight.dtype == torch.bfloat16 and tuple(norm_weight.shape) == (out_features,), (
+            f"norm_weight must be bf16 [{out_features}]"
+        )
+        assert route_weight.dtype == torch.float32 and route_weight.numel() >= rows, (
+            "one f32 weight per pool row"
+        )
+        assert out_features % (_WARP * _PVEC) == 0, "the post norm reads whole rows of 512 columns"
+        rstd = torch.empty(num_max_pool_tokens, dtype=torch.float32, device=x.device)
     # Pass 2D: kernel advances ACT base per-tile in int64 (flat MxK overflows int32 ABI).
     if layout == "nt":
         weight_flat = l2_weights.reshape(G * N, K).contiguous()
@@ -533,6 +598,7 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
     output = torch.empty(
         int(symm.num_max_tokens_per_rank), out_features, dtype=torch.bfloat16, device=x.device
     )
+    l2 = torch.empty((rows, out_features), dtype=torch.bfloat16, device=x.device)
     grad_topk_weights = (
         torch.empty(int(symm.num_max_routes), dtype=torch.float32, device=x.device) if has_grad_gate else None
     )
@@ -550,7 +616,7 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         handle.recv_token_to_pool_rows,
         output,
         # local only (the push reads it here, nothing reads it cross-rank): the dispatched rows
-        torch.empty((rows, out_features), dtype=torch.bfloat16, device=x.device),
+        l2,
         topk_indices.contiguous(),
         symm.num_tokens_per_rank,
         # without a grad gate both gate arguments are traced out; any device i32 tensor fills them
@@ -559,6 +625,9 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         # traced out without a bias, like the gate arguments
         bias.contiguous() if has_bias else handle.num_tile_blocks,
         bias_scale.contiguous() if has_bias else handle.num_tile_blocks,
+        norm_weight.contiguous() if has_post_norm else handle.num_tile_blocks,
+        route_weight.contiguous() if has_post_norm else handle.num_tile_blocks,
+        rstd if has_post_norm else handle.num_tile_blocks,
         sym_buffer,
         out_features,
         COMBINE_PARITY=symm._combine_parity,
@@ -580,5 +649,10 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         out_fp16=False,
         stream=torch.cuda.current_stream(),
         has_bias=has_bias,
+        has_post_norm=has_post_norm,
+        post_norm_eps=float(post_norm_eps) if has_post_norm else 0.0,
     )
-    return output, grad_topk_weights
+    output = output[:num_tokens]
+    if has_post_norm:
+        return output, l2, rstd[:rows]
+    return output, None if grad_topk_weights is None else grad_topk_weights[: num_tokens * num_topk]

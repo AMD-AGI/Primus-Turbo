@@ -75,6 +75,121 @@ sized ahead of time: the pool holds the worst-case routing, and every row-indexe
 addressed in 64-bit, so a rank can receive all of it however far past 2 / 4 GiB that takes its
 tensors. The MXFP8 op is not CUDA-graph capturable in any case.
 
+### 4. Per-expert post norm in the combine
+
+A latent MoE such as Muse Spark's normalizes every expert's output before the routing weight scales it.
+With `z = act @ w2ᵀ` the L2 output of one routed row (token t at expert k), `w` [H] the norm weight shared by
+the experts and `p` the routing weight:
+
+$$y_t = \sum_k p_k\, z_k \quad\text{(standard)} \qquad\qquad y_t = \sum_k p_k\, \mathrm{RMSNorm}\big(z_k \odot (1 + w)\big) \quad\text{(post norm)}$$
+
+The standard path scales the activation by `p` before the L2 GEMM, since $(p\,a)W^\top = p\,(aW^\top)$, so
+the combine only sums rows. RMSNorm is scale-invariant, $\mathrm{RMSNorm}(p\,z) = \mathrm{RMSNorm}(z)$:
+applied to the pre-scaled rows it would cancel `p`, and with it the router's gradient. With the post norm
+the activation stays unweighted, and `p` multiplies each expert row after its norm. That is what
+`grouped_gemm_combine_bf16_flydsl_kernel(..., post_norm=(norm_weight, dispatch_weights, eps))` computes.
+
+**Where the norm runs.** The norm needs a whole row of H columns, and a GEMM tile holds 256 of them. The
+combine's fold already reads whole rows: it waits for every tile of a token's rows on this rank, sums them
+and pushes one row to the token's rank. With the post norm the fold takes a token's present route rows one at
+a time and reads each once: it sums the row's squares across the wave, then adds the normalized, weighted row
+to the f32 sum, in the same order as the plain fold. Per routed row, in bf16 like a separate norm kernel would
+round:
+
+```
+s    = round(z * (1 + w))
+rstd = 1 / sqrt(mean(s * s) + eps)          (f32, stored per row for the backward)
+row  = round(round(s * rstd) * p)
+```
+
+The norm adds no kernel and no pass over memory of its own, but it is not free: the fold now reduces and
+normalizes every routed row on the combine workgroups, so it can trail the GEMM instead of hiding behind it.
+With the post norm the combine gets 64 workgroups instead of 32 on long-K shapes. On 8 × MI355X (EP8, 4096
+tokens per rank, H = I = 4096, 16 experts per rank, top-8) the stage2 forward takes 1.51 ms against 1.41 ms
+without the norm under uniform routing, and 14.4 ms against 9.4 ms when a few experts take most routes (the hot
+rank folds several times the rows). The stage2 backward takes 3.23 ms against 2.59 ms (uniform), mostly the
+exposed dy dispatch and the separate norm pass.
+
+**Backward.** The dy rows go to the expert ranks with `dispatch_only_bf16_flydsl_kernel`: the
+dispatch side of `dispatch_grouped_gemm` without its GEMM (layout `"dispatch"`), plus one block that waits
+until each local expert's rows have landed. The norm's backward then has to run before the L2 dgrad, so the
+dispatch is not hidden behind that GEMM as in the standard backward. A Triton kernel
+(`mega_post_norm_bwd_kernel`) reads dy straight from the dispatch buffer and computes, per routed row:
+
+- the routing-weight gradient $\partial p = \sum_h g_h\, n_h$, which rides back to stage1 in the
+  `dispatch_weights` gradient slot like the standard path's;
+- the L2 output's gradient through the norm;
+- per-program partials of the norm weight's gradient.
+
+The L2 dgrad runs as the FlyDSL grouped NN GEMM over the pool (whole 256-row blocks per expert). The SwiGLU backward
+then runs unweighted (`scale=None`) and also returns the activation, bit-identical to the forward's, which dW2
+(the variable-K wgrad) reads.
+
+**What the backward keeps, and why the standard path keeps less.** The standard path saves nothing for its L2
+side beyond `l1_out`: the SwiGLU backward recomputes the activation. That works because after its L2 GEMM there
+is only the weighted sum $y = \sum_k p_k z_k$ with $z = a W_2^\top$, which is linear:
+
+- $\partial z = p\,\partial y$ needs no saved tensor;
+- the routing-weight gradient $\partial p = \partial y \cdot z$ is a dot over the H columns of a row that was
+  never saved, but it moves through the linear GEMM to the I side,
+  $\partial y \cdot (a W_2^\top) = (\partial y\, W_2) \cdot a$: the dgrad's output dotted with the recomputed
+  activation, inside the SwiGLU backward.
+
+The post norm's backward, per routed row, with $g$ the dispatched dy row, $s = (1 + w) \odot z$ and $r$ the rstd:
+
+$$\partial z = (1 + w) \odot \big(r\,p\,g - r^3 c\, s\big), \qquad c = \tfrac{p}{H}\, (g \cdot s)$$
+
+$r$ is one float per row and is stored. The dot $g \cdot s$ could move to the I side the same way. The last
+term, the derivative of the $1/\mathrm{rms}$ normalization, is proportional to the pre-norm row $s$ itself over
+all H columns; a linear combine has nothing like it. Getting $s$ back without keeping it means multiplying by
+$W_2$ again, since $z = a W_2^\top$ is exactly the GEMM output the standard path discards. So the choices are:
+
+- keep $z$ (`[rows, H]` bf16) and rstd: the default, and what a standalone RMSNorm saves too (its input and
+  rstd);
+- recompute $z$: `post_norm_recompute`, one more grouped GEMM (rows × I × H);
+- push the $s$ term through $W_2$ analytically, $a\,(W_2^\top D^2 W_2)$ with $D = \mathrm{diag}(1 + w)$: an I × I
+  matrix per expert formed once per optimizer step, plus an I × I Gram matrix for dW2. Cheaper than recomputing
+  only when I is much smaller than H; not implemented.
+
+No extra memory together with no extra GEMM work is not possible for a norm whose input is a GEMM output; an
+MoE without the norm never needs the row.
+
+**Hiding the dy dispatch.** The dispatch is exposed when the dgrad reads `dl2` from a separate norm pass that can
+only start once every dy row has landed. On a balanced pool the gfx950 backward instead runs dispatch, norm and dgrad
+as one launch (`dispatch_post_norm_dgrad_bf16_flydsl_kernel`, the dispatch kernel's `nn_pn` layout), with the same
+comm + GEMM structure as the standard path's dispatch + dgrad:
+
+1. each dgrad tile waits for its expert's dy rows, then runs the norm's backward on its share of the pool block's
+   rows (1/n_blocks of the 256; four rows per pass, the whole workgroup on each): `dl2`, the routing-weight
+   gradient and a partial of the norm weight's gradient;
+2. it publishes its share to a per-block count, waits for the block's other tiles, and runs the unchanged NN tile on
+   the block's `dl2`.
+
+Measured on MI355X (8 GPUs, T 4096 per rank, top 8), dispatch + norm + dgrad, ms:
+
+| Shape (hidden / inter, experts per rank) | fused launch | dispatch-only + norm kernel + dgrad | standard dispatch + dgrad |
+|---|---|---|---|
+| 4096 / 4096, 16, even routing | 1.73 | 1.95 | 1.26 |
+| 2048 / 1024, 8, even routing | 0.79 | 0.84 | 0.52 |
+| 4096 / 4096, 16, skewed | 9.86 | 8.98 | 7.01 |
+| 2048 / 1024, 8, skewed | 3.09 | 2.03 | 1.19 |
+
+The in-tile norm runs at one workgroup per CU (the GEMM's LDS) and loses to the separate norm kernel when a pool is
+much larger than an even split (many tiles), so each rank picks the path from its pool's row count, which is on the
+host already: fused up to 1.5x an even split (tokens x top-k + a 256-row block per expert), the separate norm
+kernel above it. Both paths use the same dispatch, so ranks may pick differently.
+
+Building `dl2` inside the dgrad's A load instead (only `(p, r, c)` per row from the norm pass, the dy and L2 rows
+streamed through registers) was measured too: it is 1.4-2.4x slower, because the elementwise work repeats for each
+of the block's N tiles (16 for inter 4096), the register-path loader costs more than the tile's direct LDS copy, and
+the tile was already at its register limit. A persistent launch (comm blocks plus task-queue workers) was about 12%
+faster on even routing but needed 128-row dgrad tiles to fit its registers, which lost more under skew.
+
+**Unequal token counts.** The reduce at the token's rank walks the symmetric buffer's capacity, the token
+count rounded up to 128, and reads the routing table for every slot. A call with fewer tokens than that
+capacity pads the routing table with unrouted entries (-1) and trims the output, so ranks may pass different
+token counts that round up alike, and none of them needs to be a multiple of 128.
+
 ## Pipeline
 
 The forward layer is the two fused operators with a SwiGLU in between:
@@ -96,10 +211,16 @@ recomputed by `dispatch_grouped_gemm`.
 
 The gated activation is SiLU-SwiGLU by default (both halves clamped to ±10). The op that owns it
 (`fused_mega_moe`, `fused_mega_moe_stage2`, `fused_mega_moe_fp8_stage2`) also takes an
-`activation=GLUActivation(...)`, computing `g * sigmoid(alpha * g) * (u + glu_offset)` on the clamped
-halves. `GLUActivation.swigluoai()` is MiniMax-M3's `swigluoai` (Megatron's `quick_geglu`): alpha
-1.702, offset 1, gate clamped from above only, up clamped to ±7. The spec is a compile-time constant
-of the kernels, so it has no runtime cost, and the default reproduces the SiLU kernels bit for bit.
+`activation=GLUActivation(...)`, computing `soft(g) * sigmoid(alpha * g) * (soft(u) + glu_offset)` on the
+clamped halves, with the optional soft clamps `soft(x, b) = b * tanh(x / b)`. `GLUActivation.swigluoai()` is
+MiniMax-M3's `swigluoai` (Megatron's `quick_geglu`): alpha 1.702, offset 1, gate clamped from above only, up
+clamped to ±7. `GLUActivation.situ()` is Kimi K3's SiTU: no hard clamp, the gate's linear factor soft-clamped
+to ±4 and the up half to ±25. Its backward uses `soft'(x) = 1 - (soft(x) / b)^2`, and
+`d/dg [soft(g) sigmoid(g)] = sigmoid(g) (soft'(g) + soft(g) (1 - sigmoid(g)))`. The BF16 gfx950 kernels
+build `tanh` from `exp`, with an odd Taylor polynomial for |x| < 0.25 where the `exp` form loses
+precision. The spec is a compile-time constant of the kernels, so it has no runtime cost, and the default
+reproduces the SiLU kernels bit for bit. The soft clamps are gfx950 BF16 only; the MXFP8 and gfx1250
+kernels reject them.
 
 The staged ops (`fused_mega_moe_stage2`, `fused_mega_moe_fp8_stage2`) also take per-expert biases,
 `fc1_bias` [E_local, 2I] and `fc2_bias` [E_local, H], with Megatron's TEGroupedMLP semantics:
@@ -245,10 +366,12 @@ python benchmark/ops/training/bench_mega_moe_gfx1250.py --num-processes 4
 | gfx1250 MXFP8 stage compositions, contract check | `primus_turbo/pytorch/kernels/fused_mega_moe/fused_mega_moe_gfx1250_fp8_impl.py` |
 | MXFP8 weight prep and its per-step cache | `primus_turbo/pytorch/kernels/fused_mega_moe/mega_moe_fp8_weights.py` |
 | Expert-bias gradients | `primus_turbo/pytorch/kernels/fused_mega_moe/mega_moe_bias_impl.py` |
+| gfx950 post-norm stage2 (forward / backward composition) | `primus_turbo/pytorch/kernels/fused_mega_moe/fused_mega_moe_stage2_impl.py` |
+| Post-norm backward (Triton) | `primus_turbo/pytorch/kernels/fused_mega_moe/mega_moe_post_norm_impl.py`, `primus_turbo/triton/moe/mega_post_expert_norm_kernel.py` |
 | Symmetric memory (HIP IPC) | `primus_turbo/pytorch/core/symm_mem.py` |
-| gfx950 BF16: dispatch + grouped GEMM, grouped GEMM + combine | `primus_turbo/flydsl/mega/bf16/dispatch_grouped_gemm_bf16_kernel.py`, `grouped_gemm_combine_bf16_kernel.py` |
+| gfx950 BF16: dispatch + grouped GEMM (and dispatch only), grouped GEMM + combine (and the post norm) | `primus_turbo/flydsl/mega/bf16/dispatch_grouped_gemm_bf16_kernel.py`, `grouped_gemm_combine_bf16_kernel.py` |
 | gfx950 BF16: dispatch prologue (routing tables) | `primus_turbo/flydsl/mega/bf16/dispatch_prologue_kernel.py` |
-| gfx950 BF16: cross-rank tiles (dispatch / combine / reduce) | `primus_turbo/flydsl/mega/bf16/ep_intranode.py` |
+| gfx950 BF16: cross-rank tiles (dispatch / combine / reduce, the post norm's fold) | `primus_turbo/flydsl/mega/bf16/ep_intranode.py` |
 | gfx950 BF16: symmetric buffer, barrier | `primus_turbo/flydsl/mega/bf16/symm_buffer.py`, `barrier.py` |
 | gfx950 SwiGLU fwd / bwd | `primus_turbo/flydsl/utils/swiglu_kernel.py` |
 | gfx950 MXFP8: dispatch + grouped GEMM, grouped GEMM + combine | `primus_turbo/flydsl/mega/fp8/dispatch_grouped_gemm_mxfp8_kernel.py`, `grouped_gemm_combine_fp8_kernel.py` |
