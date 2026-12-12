@@ -199,6 +199,7 @@ class ZeroPusher:
         # not hold the signals queued behind them. Created on first use.
         self._recv_poster = None
         self._recv_posted = False
+        self._notify_deferred = False
         # chunks -> [counters, total]: the int64 [chunks] tile counters a GEMM of that many chunks
         # bumps and the engines poll, and the host's running total of every bump queued on each (the
         # POLL target, one for all chunks of a call). Each chunk count has its own set, so the
@@ -278,10 +279,11 @@ class ZeroPusher:
             list(order_rot or []),
         )
 
-    def notify(self, chunks: int, region: int, counter_add: int = 0) -> None:
+    def notify(self, chunks: int, region: int, counter_add: int = 0, defer: bool = False) -> None:
         """Post, on the current stream, a signal per piece ``c`` and peer: the epoch into the peer's flag
         ``rank * MAX_CHUNKS + c`` of ``region``, once ``counters(chunks)[c]`` has grown by
-        ``counter_add`` (> 0; the GEMM after this post must do so for every chunk), else at once."""
+        ``counter_add`` (> 0; the GEMM after this post must do so for every chunk), else at once.
+        ``defer``: launched together with the next ``pull`` (one kernel for both posts)."""
         assert 1 <= chunks <= MAX_CHUNKS
         if not self.peers:
             return
@@ -297,7 +299,9 @@ class ZeroPusher:
             target,
             False,
             self.epoch,
+            defer=defer,
         )
+        self._notify_deferred = defer
 
     def pull(self, chunk_bytes: int, chunks: int, srcs: Sequence[int], dsts: Sequence[int], region: int):
         """Post, on the current stream and engines of their own, ``chunks`` copies of ``chunk_bytes`` per
@@ -321,7 +325,9 @@ class ZeroPusher:
             self.epoch,
             True,
             self.epoch,
+            pair=self.poster if self._notify_deferred else None,
         )
+        self._notify_deferred = False
         self._recv_posted = True
 
     def join(self) -> None:
@@ -690,7 +696,7 @@ def zero_gemm_a2a(
     block, chunk_bytes = M * N * EB, M // chunks * N * EB
     if parts != "gemm" and stage is not None:
         tiles_per_chunk = (R - 1) * (M // chunks // tile_m) * ((N + tile_n - 1) // tile_n)
-        pusher.notify(chunks, GEMM_A2A_FLAG_REGION, tiles_per_chunk if parts == "all" else 0)
+        pusher.notify(chunks, GEMM_A2A_FLAG_REGION, tiles_per_chunk if parts == "all" else 0, defer=True)
         pusher.pull(
             chunk_bytes,
             chunks,

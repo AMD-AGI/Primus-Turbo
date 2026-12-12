@@ -31,11 +31,14 @@ public:
     void post(int64_t chunks, int64_t src, int64_t src_peer_stride, int64_t chunk_bytes,
               const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags, int64_t counters,
               int64_t counter_target, int64_t flag_value);
-    // A zero_collective::Push with one entry per peer in each list.
+    // A zero_collective::Push with one entry per peer in each list. defer: kept for the next
+    // post_pieces of another poster that names this one as `pair`, which launches both at once
+    // (this one's first).
     void post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<int64_t> &srcs,
                      const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags,
                      const std::vector<int64_t> &polls, int64_t poll_ref, bool poll_ge,
-                     int64_t flag_value, int64_t blocks, const std::vector<int64_t> &order_rot);
+                     int64_t flag_value, int64_t blocks, const std::vector<int64_t> &order_rot,
+                     bool defer, Poster *pair);
     void join();
     // (engine read pointer, published write pointer, completed post) per queue; waits on nothing.
     std::vector<std::vector<int64_t>> queue_state() const;
@@ -43,7 +46,10 @@ public:
     void                              destroy();
 
 private:
-    primus_turbo::zero_collective::Poster *poster_ = nullptr;
+    primus_turbo::zero_collective::Poster *poster_   = nullptr;
+    bool                                   deferred_ = false;
+    primus_turbo::zero_collective::Push    pending_{};
+    uint32_t                               pending_flag_ = 0;
 };
 
 // The Zero* GEMMs on the current stream, bf16 in and out, b [N, K]. `tile` is

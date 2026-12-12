@@ -70,6 +70,10 @@ int     num_queues(const Poster *poster);
 // previous post there (so counters and source buffers of earlier posts are no longer read).
 void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream);
 
+// post(first, ...) and post(second, ...) in one kernel launch (two posters, so two queue sets).
+void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poster *second,
+               const Push &second_push, uint32_t second_flag, hipStream_t stream);
+
 // Waits on `stream` until every copy of the latest post has completed: its sources may be reused.
 void join(Poster *poster, hipStream_t stream);
 

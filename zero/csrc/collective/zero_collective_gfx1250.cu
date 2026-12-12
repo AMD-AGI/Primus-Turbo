@@ -75,9 +75,9 @@ __device__ __forceinline__ uint64_t block_start(const Push &p, int c) {
     return ((uint64_t) c * p.blocks + p.chunks - 1) / p.chunks;
 }
 
-__global__ void __launch_bounds__(kThreads) post_kernel(PostArgs a) {
+// Block i of a post's kernel.
+__device__ __forceinline__ void post_block(const PostArgs &a, int i) {
     __shared__ uint64_t start_dw;
-    const int           i     = blockIdx.x;
     const Push         &p     = a.p;
     const int           total = p.num_peers * p.chunks;
     const int           n     = p.per_link ? (i < p.num_peers ? p.chunks : 0)
@@ -135,6 +135,14 @@ __global__ void __launch_bounds__(kThreads) post_kernel(PostArgs a) {
     }
 }
 
+// Blocks [0, a.Q) post a, the next b.Q blocks b (b.Q = 0: none).
+__global__ void __launch_bounds__(kThreads) post_kernel(PostArgs a, PostArgs b) {
+    if ((int) blockIdx.x < a.Q)
+        post_block(a, blockIdx.x);
+    else
+        post_block(b, blockIdx.x - a.Q);
+}
+
 __global__ void join_kernel(const uint32_t *done, int Q, uint32_t seq) {
     if ((int) threadIdx.x < Q)
         while (!reached(load_sys(done + threadIdx.x), seq))
@@ -181,7 +189,10 @@ int num_queues(const Poster *poster) {
     return poster->Q;
 }
 
-void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream) {
+namespace {
+
+// The post's kernel arguments, after checking the push; seq is left to the launch.
+PostArgs post_args(Poster *poster, const Push &push, uint32_t flag_value) {
     PRIMUS_TURBO_CHECK(push.num_peers >= 1 && push.num_peers <= kMaxPeers, "num_peers ",
                        push.num_peers);
     PRIMUS_TURBO_CHECK(push.chunks >= 1 && push.chunks <= kMaxChunks, "chunks ", push.chunks);
@@ -205,7 +216,6 @@ void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t str
     a.dq   = poster->pool->dq;
     a.done = poster->done;
     a.Q    = poster->Q;
-    a.seq  = ++poster->seq;
     a.flag = flag_value;
     a.pieces =
         push.blocks ? 1u : (uint32_t) ((push.chunk_bytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
@@ -215,7 +225,26 @@ void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t str
     const uint64_t bytes = (per_queue * piece_dwords(poll, fence, a.pieces) + kFenceDwords) * 4;
     PRIMUS_TURBO_CHECK(bytes <= kRingBytes, "a post needs ", bytes, " bytes of a ", kRingBytes,
                        "-byte SDMA ring; use more queues or fewer pieces");
-    post_kernel<<<a.Q, kThreads, 0, stream>>>(a);
+    return a;
+}
+
+} // namespace
+
+void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream) {
+    PostArgs a = post_args(poster, push, flag_value);
+    a.seq      = ++poster->seq;
+    post_kernel<<<a.Q, kThreads, 0, stream>>>(a, PostArgs{});
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poster *second,
+               const Push &second_push, uint32_t second_flag, hipStream_t stream) {
+    PRIMUS_TURBO_CHECK(first != second, "a pair posts on two posters");
+    PostArgs a = post_args(first, first_push, first_flag);
+    PostArgs b = post_args(second, second_push, second_flag);
+    a.seq      = ++first->seq;
+    b.seq      = ++second->seq;
+    post_kernel<<<a.Q + b.Q, kThreads, 0, stream>>>(a, b);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 

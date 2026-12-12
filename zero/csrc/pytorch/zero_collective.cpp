@@ -229,15 +229,19 @@ void Poster::post(int64_t chunks, int64_t src, int64_t src_peer_stride, int64_t 
         polls.push_back(counters);
     }
     post_pieces(chunks, chunk_bytes, srcs, dsts, flags, polls, counter_target, false, flag_value, 0,
-                {});
+                {}, false, nullptr);
 }
 
 void Poster::post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<int64_t> &srcs,
                          const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags,
                          const std::vector<int64_t> &polls, int64_t poll_ref, bool poll_ge,
-                         int64_t flag_value, int64_t blocks,
-                         const std::vector<int64_t> &order_rot) {
+                         int64_t flag_value, int64_t blocks, const std::vector<int64_t> &order_rot,
+                         bool defer, Poster *pair) {
     PRIMUS_TURBO_CHECK(poster_ != nullptr, "poster destroyed");
+    PRIMUS_TURBO_CHECK(!deferred_, "this poster holds a deferred post");
+    PRIMUS_TURBO_CHECK(!(defer && pair), "a deferred post cannot take a pair");
+    PRIMUS_TURBO_CHECK(pair == nullptr || (pair != this && pair->deferred_ && pair->poster_),
+                       "pair: another poster holding a deferred post");
     PRIMUS_TURBO_CHECK(srcs.size() == dsts.size() && flags.size() == dsts.size() &&
                            polls.size() == dsts.size() && !dsts.empty() &&
                            dsts.size() <= (size_t) zc::kMaxPeers,
@@ -266,11 +270,22 @@ void Poster::post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<
         PRIMUS_TURBO_CHECK(order_rot[j] >= 0 && order_rot[j] < (int64_t) dsts.size(), "order_rot");
         p.order_rot[j] = (int) order_rot[j];
     }
-    zc::post(poster_, p, (uint32_t) flag_value, at::cuda::getCurrentCUDAStream());
+    if (defer) {
+        pending_      = p;
+        pending_flag_ = (uint32_t) flag_value;
+        deferred_     = true;
+    } else if (pair != nullptr) {
+        pair->deferred_ = false;
+        zc::post_pair(pair->poster_, pair->pending_, pair->pending_flag_, poster_, p,
+                      (uint32_t) flag_value, at::cuda::getCurrentCUDAStream());
+    } else {
+        zc::post(poster_, p, (uint32_t) flag_value, at::cuda::getCurrentCUDAStream());
+    }
 }
 
 void Poster::join() {
     PRIMUS_TURBO_CHECK(poster_ != nullptr, "poster destroyed");
+    PRIMUS_TURBO_CHECK(!deferred_, "join with a deferred post outstanding");
     zc::join(poster_, at::cuda::getCurrentCUDAStream());
 }
 

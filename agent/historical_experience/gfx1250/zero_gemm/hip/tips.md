@@ -50,3 +50,9 @@
   engine's done FENCE of the previous post on the same queue, the ring is already empty: skip the rptr
   ring-space poll (post 5.3 -> 4.0 us). The release fence between the wptr store and the doorbell
   costs ~0.5 us but keep it (the wptr shadow must be visible for queue preemption / restore).
+- (2026-12-12) Two device-side SDMA posts that go back to back before a GEMM (e.g. send-side signals
+  and receive-side pulls on separate posters / engine sets) can share one kernel launch: blocks
+  [0, Qa) write poster a's queues, the rest poster b's. One post costs ~4 us of the GEMM's start
+  whatever its size, so pairing saved ~4 us per zero_gemm_a2a call (+1.6% geomean). Check both pushes
+  before advancing either poster's sequence number. Passing two ~300-byte arg structs by value cost
+  nothing measurable and used no scratch.

@@ -50,7 +50,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              pybind11::arg("chunk_bytes"), pybind11::arg("srcs"), pybind11::arg("dsts"),
              pybind11::arg("flags"), pybind11::arg("polls"), pybind11::arg("poll_ref"),
              pybind11::arg("poll_ge"), pybind11::arg("flag_value"), pybind11::arg("blocks") = 0,
-             pybind11::arg("order_rot") = std::vector<int64_t>{})
+             pybind11::arg("order_rot") = std::vector<int64_t>{}, pybind11::arg("defer") = false,
+             pybind11::arg("pair") = static_cast<zero_collective::Poster *>(nullptr))
         .def("join", &zero_collective::Poster::join)
         .def("queue_state", &zero_collective::Poster::queue_state)
         .def("num_queues", &zero_collective::Poster::num_queues)
