@@ -43,6 +43,11 @@ autograd and release the slots at the end of the dispatch's backward; ``zero_ep_
 ``zero_ep_dispatch_wait`` and ``zero_ep_combine_post`` / ``zero_ep_combine_final`` split them so that
 work issued in between (e.g. a shared expert) runs on the CUs while the copy engines move the rows.
 
+Buffered (``buffered=True``, as DeepEP holds its buffer): the payload slots only stage the rows. The
+wait of a dispatch or replay copies its rows out into a tensor of the torch allocator, of exactly the
+rows received (one host sync for a dispatch), and gives its payload slot back at once, so the pool keeps
+two payload slots however many dispatches are in flight; only the routing slots wait for the backward.
+
 Capacity. A payload slot holds ``capacity`` rows, by default 1.5x the mean rows per rank
 (``max_tokens * num_topk``). A dispatch that would deliver more to some rank is dropped on every rank
 of the group alike: nothing is sent, the received row counts are zero, combine returns zeros and the
@@ -110,12 +115,13 @@ class ZeroEPRecv:
 class _Routing:
     """A dispatch's routing slot, shared with its replays; released with the last of them."""
 
-    __slots__ = ("slot", "gen", "epoch", "tokens", "refs", "waited")
+    __slots__ = ("slot", "gen", "epoch", "tokens", "refs", "waited", "rows")
 
     def __init__(self, slot: int, gen: int, epoch: int, tokens: int):
         self.slot, self.gen, self.epoch, self.tokens = slot, gen, epoch, tokens
         self.refs = 1
         self.waited = False
+        self.rows = 0  # rows the dispatch delivered to this rank, known after its wait in a buffered pool
 
 
 class ZeroEPTransfer:
@@ -132,6 +138,7 @@ class ZeroEPTransfer:
         "src",
         "recv",
         "released",
+        "payload_released",
         "__weakref__",
     )
 
@@ -142,6 +149,7 @@ class ZeroEPTransfer:
         self.src: Optional[torch.Tensor] = src
         self.recv: Optional[ZeroEPRecv] = None
         self.released = False
+        self.payload_released = False
 
     @property
     def num_tokens(self) -> int:
@@ -187,6 +195,7 @@ class ZeroEPPool:
         recv_rows: Optional[int] = None,
         num_queues: int = 16,
         combine: bool = True,
+        buffered: bool = False,
     ) -> "ZeroEPPool":
         """The process's pool for this group and shape, created on first use (collective).
 
@@ -209,10 +218,22 @@ class ZeroEPPool:
             dtype,
             num_queues,
             combine,
+            buffered,
         )
         pool = _SHARED.get(key)
         if pool is None or pool._impl is None:
-            pool = cls(group, num_experts, num_topk, hidden, max_tokens, dtype, capacity, num_queues, combine)
+            pool = cls(
+                group,
+                num_experts,
+                num_topk,
+                hidden,
+                max_tokens,
+                dtype,
+                capacity,
+                num_queues,
+                combine,
+                buffered,
+            )
             _SHARED[key] = pool
         elif pool.capacity < capacity and pool.idle():
             pool.resize_capacity(capacity)
@@ -229,6 +250,7 @@ class ZeroEPPool:
         capacity: Optional[int] = None,
         num_queues: int = 16,
         combine: bool = True,
+        buffered: bool = False,
     ):
         """
         Args:
@@ -243,6 +265,8 @@ class ZeroEPPool:
             combine: also allocate for ``combine`` (bf16 only): every rank's combine receive buffer
                 (2 * world * max_tokens rows plus fp32 prob gradients, uncached) and a partial buffer
                 of the same size.
+            buffered: the waits copy the rows out of the payload slots and free them (see the module
+                docstring); ``wait`` then returns the rows in a tensor of their own.
 
         Use ``ZeroEPPool.get`` to share one pool between layers. The pools of a process share its SDMA
         queues: drive all of them from one stream. ROCr's own SDMA copies (e.g. non-blocking
@@ -277,6 +301,10 @@ class ZeroEPPool:
             raise ValueError(f"capacity {capacity} < 1")
         self.capacity = min(capacity, self.worst_rows)
         self._combine = combine
+        self.buffered = buffered
+        # the waits free a buffered pool's payload slots, so two cover the next dispatch while a peer
+        # still copies out of the previous one
+        self._payload_chunk = 2 if buffered else _CHUNK
         dev = torch.cuda.current_device()
         self._csymm, self._part, crecv_ptrs, cctrl_ptrs, part_ptr = None, None, [], [], 0
         self._combine_bytes = 0
@@ -342,18 +370,18 @@ class ZeroEPPool:
     def _grow_payload(self) -> None:
         symm = SymmetricMemory(
             self.group,
-            _CHUNK * self.capacity * self.row_bytes,
-            signal_pad_size=_CHUNK * self._signal_bytes,
+            self._payload_chunk * self.capacity * self.row_bytes,
+            signal_pad_size=self._payload_chunk * self._signal_bytes,
             uncached_signal_pad=True,
         )
         self._zeroed()
         first = len(self._pgen)
-        self._impl.add_payload_slots(_CHUNK, symm.buffer_ptrs, symm.signal_pad_ptrs)
+        self._impl.add_payload_slots(self._payload_chunk, symm.buffer_ptrs, symm.signal_pad_ptrs)
         self._pchunks.append(symm)
-        rows = symm.get_buffer(self.rank, (_CHUNK, self.capacity, self.hidden), self.dtype)
-        self._views += [rows[j] for j in range(_CHUNK)]
-        self._pgen += [0] * _CHUNK
-        for s in range(first, first + _CHUNK):
+        rows = symm.get_buffer(self.rank, (self._payload_chunk, self.capacity, self.hidden), self.dtype)
+        self._views += [rows[j] for j in range(self._payload_chunk)]
+        self._pgen += [0] * self._payload_chunk
+        for s in range(first, first + self._payload_chunk):
             heapq.heappush(self._pfree, s)
 
     def _take_routing(self) -> int:
@@ -454,11 +482,17 @@ class ZeroEPPool:
         routing.waited |= not transfer.is_replay
         transfer.src = None
         transfer.recv = ZeroEPRecv(transfer.epoch, self._views[transfer.slot], lens, offs)
+        if self.buffered:
+            # a replay delivers the rows of its dispatch
+            if not transfer.is_replay:
+                routing.rows = int(offs[-1])
+            transfer.recv.x = transfer.recv.x[: routing.rows].clone()
+            self.release_payload(transfer)
         return transfer.recv
 
     def permuted_probs(self, transfer: ZeroEPTransfer) -> torch.Tensor:
         """fp32 [capacity]: the prob of the (token, k) received at each row of a waited dispatch (zero
-        past group_offs[-1])."""
+        past group_offs[-1]); buffered: fp32 [group_offs[-1]]."""
         self._check(transfer)
         if not self._combine:
             raise RuntimeError("created without combine=True")
@@ -467,7 +501,7 @@ class ZeroEPPool:
         r = transfer.routing
         out = torch.zeros(self.capacity, dtype=torch.float32, device=transfer.recv.x.device)
         self._impl.permuted_probs(r.epoch, r.slot, r.gen, out)
-        return out
+        return out[: r.rows] if self.buffered else out
 
     def combine(
         self,
@@ -537,21 +571,36 @@ class ZeroEPPool:
                 raise RuntimeError(f"release of epoch {t.epoch} between combine_post and combine_final")
         rs, rg, ps, pg = [], [], [], []
         for t in transfers:
-            t.released, t.src = True, None
-            ps.append(t.slot)
-            pg.append(t.gen)
+            # an autograd node keeps its handle, and so the transfer, until its graph is freed: a
+            # buffered transfer's rows must go with the release
+            t.released, t.src, t.recv = True, None, None
+            if not t.payload_released:
+                t.payload_released = True
+                ps.append(t.slot)
+                pg.append(t.gen)
             t.routing.refs -= 1
             if t.routing.refs == 0:
                 rs.append(t.routing.slot)
                 rg.append(t.routing.gen)
-        if not ps:
-            return
-        self._impl.release(rs, rg, ps, pg)
-        self._live -= len(ps)
+        if ps or rs:
+            self._impl.release(rs, rg, ps, pg)
+        self._live -= len(transfers)
         for s in rs:
             heapq.heappush(self._rfree, s)
         for s in ps:
             heapq.heappush(self._pfree, s)
+
+    def release_payload(self, transfer: ZeroEPTransfer) -> None:
+        """Give back only the payload slot of a waited transfer, on the stream of the last reader of its
+        rows in the slot; the routing stays until ``release``."""
+        self._check(transfer)
+        if transfer.recv is None:
+            raise RuntimeError(f"release_payload of epoch {transfer.epoch} before its wait")
+        if transfer.payload_released:
+            return
+        transfer.payload_released = True
+        self._impl.release([], [], [transfer.slot], [transfer.gen])
+        heapq.heappush(self._pfree, transfer.slot)
 
     def idle(self) -> bool:
         """No transfer held and no combine half done."""
@@ -675,6 +724,7 @@ class _ZeroEPDispatchPost(torch.autograd.Function):
         h = ctx.handle
         grad_in, grad_probs = h.pool.combine_final(h.grad)
         h.pool.release(h.grad, h.transfer)
+        h.recv = None
         return grad_in, grad_probs, None, None
 
 
@@ -825,5 +875,6 @@ def zero_ep_combine_final(handle: ZeroEPHandle) -> torch.Tensor:
         return out
     out = pool.combine_final(handle.transfer)
     pool.release(handle.transfer)
+    handle.recv = None
     handle.differentiable = False
     return out

@@ -60,6 +60,7 @@ def main():
     p.add_argument("--sync-free-stage", type=int, default=0)
     p.add_argument("--capacity-factor", type=float, default=1.5)
     p.add_argument("--queues", type=int, default=16)
+    p.add_argument("--zeroep-buffered", action="store_true")
     p.add_argument("--tokens", type=int, default=8192)
     p.add_argument("--hidden", type=int, default=7168)
     p.add_argument("--experts", type=int, default=128)
@@ -156,7 +157,7 @@ def main():
         from primus_turbo.zero import zero_ep_overflow_check
 
         overflow = int(zero_ep_overflow_check(group))
-        label = f"zeroep cap{a.capacity_factor:g} q{a.queues}"
+        label = f"zeroep{'-buf' if a.zeroep_buffered else ''} cap{a.capacity_factor:g} q{a.queues}"
     else:
         label = f"deepep cu{a.deepep_cu} stage{a.sync_free_stage}"
     if rank == 0:

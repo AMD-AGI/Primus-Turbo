@@ -93,6 +93,7 @@ def make_dispatcher(a, group, T):
             max_tokens=T,
             num_queues=a.queues,
             capacity_factor=a.capacity_factor,
+            buffered=a.zeroep_buffered,
         )
     # As PrimusTurboDeepEPTokenDispatcher (Primus primus_turbo.py) builds it for BF16 with Turbo
     # grouped GEMM, turbo_deepep_use_comm_stream = false.
@@ -140,6 +141,7 @@ def main():
     p.add_argument("--sync-free-stage", type=int, default=0, help="Primus turbo_sync_free_moe_stage (DeepEP)")
     p.add_argument("--capacity-factor", type=float, default=1.5, help="ZeroEP payload slot rows / mean")
     p.add_argument("--queues", type=int, default=16, help="ZeroEP SDMA queues")
+    p.add_argument("--zeroep-buffered", action="store_true", help="ZeroEP copies the rows out of the slots")
     p.add_argument("--tokens", type=int, default=8192, help="tokens per rank (seq_length * micro_batch_size)")
     p.add_argument("--hidden", type=int, default=7168)
     p.add_argument("--experts", type=int, default=128)
@@ -250,7 +252,7 @@ def main():
     dist.all_reduce(csum)
 
     if a.dispatcher == "zeroep":
-        label = f"zeroep cap{a.capacity_factor:g} q{a.queues}"
+        label = f"zeroep{'-buf' if a.zeroep_buffered else ''} cap{a.capacity_factor:g} q{a.queues}"
     else:
         label = f"deepep cu{a.deepep_cu} stage{a.sync_free_stage}"
     routing = a.routing + (f" hot{a.hot_bias:g}" if a.hot_bias else "")

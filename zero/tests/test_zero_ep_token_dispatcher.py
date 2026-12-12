@@ -168,10 +168,10 @@ def _check(model, failures, tag, x, routes, grad, out, with_shared_grads):
             failures.append(f"{tag} {name}: |err| {err} vs {norm}")
 
 
-def check_two_layers(group, failures, mode, shared, E, K, H, max_tokens):
+def check_two_layers(group, failures, mode, shared, E, K, H, max_tokens, buffered):
     rank = group.rank()
-    tag = f"two layers mode={mode} shared={shared}"
-    model = _Model(group, E, K, H, max_tokens, 2, shared)
+    tag = f"two layers mode={mode} shared={shared} buffered={buffered}"
+    model = _Model(group, E, K, H, max_tokens, 2, shared, buffered=buffered)
     if (
         model.layers[1].pool is not model.layers[0].pool
         or model.layers[0].dispatcher is not model.layers[0].pool
@@ -188,11 +188,12 @@ def check_two_layers(group, failures, mode, shared, E, K, H, max_tokens):
     pool.destroy()
 
 
-def check_pipeline(group, failures, E, K, H, max_tokens, microbatches=4, warmup=2):
-    """1F1B: forwards of later micro-batches before the backward of earlier ones."""
+def check_pipeline(group, failures, E, K, H, max_tokens, buffered, microbatches=4, warmup=2):
+    """1F1B: forwards of later micro-batches before the backward of earlier ones. A buffered pool keeps
+    its two payload slots with four dispatches in flight."""
     rank = group.rank()
-    tag = "1F1B"
-    model = _Model(group, E, K, H, max_tokens, 2, "split")
+    tag = f"1F1B buffered={buffered}"
+    model = _Model(group, E, K, H, max_tokens, 2, "split", buffered=buffered)
     for w in sum(model.shared_w, []):
         w.grad = None
     held = {}
@@ -210,14 +211,16 @@ def check_pipeline(group, failures, E, K, H, max_tokens, microbatches=4, warmup=
     pool = model.layers[0].pool
     if pool.overflowed() or not pool.idle():
         failures.append(f"{tag}: overflowed {pool.overflowed()} idle {pool.idle()}")
+    if buffered and pool.memory()["payload_slots"] != 2:
+        failures.append(f"{tag}: {pool.memory()['payload_slots']} payload slots")
     pool.destroy()
 
 
-def check_overflow_step(group, failures, E, K, H, max_tokens):
+def check_overflow_step(group, failures, E, K, H, max_tokens, buffered):
     """The training-loop protocol: a step whose dispatch overflowed is found by the collective check
     and skipped; the capacity grows and the step is redone correctly."""
     rank = group.rank()
-    model = _Model(group, E, K, H, max_tokens, 2, "none", recv_rows=8)
+    model = _Model(group, E, K, H, max_tokens, 2, "none", recv_rows=8, buffered=buffered)
     for attempt in range(8):
         x, routes, grad = _micro_batch(model, "topk", 0, rank, max_tokens)
         out = model.forward(x, routes)
@@ -233,7 +236,7 @@ def check_overflow_step(group, failures, E, K, H, max_tokens):
     _check(
         model,
         failures,
-        f"overflow step after {attempt} growths",
+        f"overflow step buffered={buffered} after {attempt} growths",
         x,
         routes,
         grad,
@@ -248,11 +251,12 @@ def run_suite(share_gpu):
     failures = []
     world = group.size()
     E, K, H, T = (8 * world, 4, 256, 128) if share_gpu else (64, 8, 2048, 512)
-    for mode in ("topk", "routing_map", "token_indices"):
-        for shared in ("none", "dispatch", "split"):
-            check_two_layers(group, failures, mode, shared, E, K, H, T)
-    check_pipeline(group, failures, E, K, H, T)
-    check_overflow_step(group, failures, E, K, H, T)
+    for buffered in (False, True):
+        for mode in ("topk", "routing_map", "token_indices"):
+            for shared in ("none", "dispatch", "split"):
+                check_two_layers(group, failures, mode, shared, E, K, H, T, buffered)
+        check_pipeline(group, failures, E, K, H, T, buffered)
+        check_overflow_step(group, failures, E, K, H, T, buffered)
 
     gathered = [None] * world
     dist.all_gather_object(gathered, failures, group=group)

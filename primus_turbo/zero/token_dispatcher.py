@@ -44,6 +44,9 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
             (one host sync each).
         capacity_factor: rows of a payload slot, as a multiple of the mean rows per rank
             (max_tokens * router_topk).
+        buffered: the payload slots only stage the rows: the dispatched input is a copy of exactly
+            ``sum(tokens_per_expert)`` rows and ``permuted_probs`` as many (one host sync per
+            dispatch), and the pool keeps two payload slots instead of one per dispatch in flight.
     """
 
     def __init__(
@@ -57,6 +60,7 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
         recv_rows: Optional[int] = None,
         overflow_check_interval: int = 0,
         capacity_factor: float = 1.5,
+        buffered: bool = False,
     ):
         super().__init__(num_experts, router_topk, ep_group, None, None)
         self.num_experts = num_experts
@@ -70,6 +74,7 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
             recv_rows=recv_rows,
             num_queues=num_queues,
             combine=True,
+            buffered=buffered,
         )
         self.dispatcher = self.pool
         self.overflow_check_interval = overflow_check_interval
