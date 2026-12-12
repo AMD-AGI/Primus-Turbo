@@ -70,6 +70,30 @@ importlib.import_module('primus_turbo.flydsl.quantization.a6w4_quant_triton')
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_attn_bwd_impl(self):
+        code = "import primus_turbo.flydsl.attention.flash_attn_bwd as m; print(m._implementation.__name__)"
+        cases = [
+            ({}, "primus_turbo.flydsl.attention.flash_attn_bwd_stock"),
+            ({"PRIMUS_TURBO_ATTN_BWD_IMPL": "mlperf"}, "primus_turbo.flydsl.attention.flash_attn_bwd_mlperf"),
+            ({"PRIMUS_TURBO_ATTN_BWD_IMPL": "bogus"}, "ValueError"),
+            ({"PRIMUS_TURBO_ATTN_BWD_IMPL": "mlperf", "FLUX_ATTN_FLYDSL": "1"}, "ValueError"),
+        ]
+        for flags, expected in cases:
+            with self.subTest(flags=flags):
+                env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith("FLUX_") and k != "PRIMUS_TURBO_ATTN_BWD_IMPL"
+                }
+                env.update(flags)
+                result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+                if expected == "ValueError":
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("ValueError", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

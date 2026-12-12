@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
+    PRIMUS_TURBO_ATTN_BWD_IMPL: str = "stock"
     PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM: bool = False
     PRIMUS_TURBO_JAX_DEEPEP_MODE: str | None = None
     PT_MEGA_FP8_COMBINE_AUTOTUNE: bool = True
@@ -291,6 +292,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),
+    # Implementation behind primus_turbo.flydsl.attention.flash_attn_bwd: "stock" (unset or empty;
+    # the FLUX fork when FLUX_ATTN_FLYDSL=1) or "mlperf", the fork carrying the MLPerf
+    # Llama2-70B LoRA backward (bf16, D 128, dense causal SBHD, a16 dQ);
+    # other shapes still run the stock module. Read once, at import of that module; another
+    # value, or "mlperf" together with FLUX_ATTN_FLYDSL=1, raises ValueError.
+    "PRIMUS_TURBO_ATTN_BWD_IMPL": env_choice("PRIMUS_TURBO_ATTN_BWD_IMPL", "stock", ("stock", "mlperf")),
     # ================== Expert parallel ==================
     # A non-zero integer runs the EP dispatch/combine kernels on the caller's current stream
     # instead of the Buffer's comm stream. Parsed as C++ does (``is_ep_force_current_stream`` in

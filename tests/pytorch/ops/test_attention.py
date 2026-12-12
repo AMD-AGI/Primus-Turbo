@@ -2944,3 +2944,100 @@ def test_triton_dense_backend_matches_the_reference(causal, dtype):
     assert compute_snr(qr.grad, q.grad.float()) > 40.0
     assert compute_snr(kr.grad, k.grad.float()) > 40.0
     assert compute_snr(vr.grad, v.grad.float()) > 40.0
+
+
+def _mlperf_bwd_causal_out_lse(q, k, v, scale):
+    """fp32 causal reference: out [S,B,Hq,D] (q's dtype) and natural-log lse [B,Hq,S], one head at a time."""
+    S, B, Hq, D = q.shape
+    group = Hq // k.shape[2]
+    out = torch.empty_like(q)
+    lse = torch.empty(B, Hq, S, device=q.device, dtype=torch.float32)
+    mask = torch.ones(S, S, device=q.device, dtype=torch.bool).triu(1)
+    for b in range(B):
+        for h in range(Hq):
+            qh, kh, vh = q[:, b, h].float(), k[:, b, h // group].float(), v[:, b, h // group].float()
+            s = (qh @ kh.T) * scale
+            s.masked_fill_(mask, float("-inf"))
+            lse[b, h] = torch.logsumexp(s, dim=-1)
+            out[:, b, h] = (torch.softmax(s, dim=-1) @ vh).to(q.dtype)
+    return out, lse
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_gfx950(), reason="the FlyDSL attention backward is gfx950 only"
+)
+@pytest.mark.parametrize("lse_layout", ["interface", "contiguous"])
+@pytest.mark.parametrize("batch, seqlen", [(1, 8192), (2, 2048)])
+def test_flydsl_attention_backward_mlperf_matches_stock(batch, seqlen, lse_layout):
+    """flash_attn_bwd_mlperf (PRIMUS_TURBO_ATTN_BWD_IMPL=mlperf) at the shape class it takes, imported
+    directly (tests/test_flux_selection.py checks the switch selects it), against the stock backward.
+    lse comes in the [B,Sq,Hq].permute(0,2,1) view the attention op passes (the path training takes)
+    or as a contiguous [B,Hq,Sq], which the fork copies into that view first."""
+    from primus_turbo.flydsl.attention import flash_attn_bwd_mlperf as fork
+    from primus_turbo.flydsl.attention import flash_attn_bwd_stock as stock
+
+    Hq, Hkv, D = 64, 8, 128
+    scale = 1.0 / math.sqrt(D)
+    torch.manual_seed(0)
+    q = torch.randn(seqlen, batch, Hq, D, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(seqlen, batch, Hkv, D, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(seqlen, batch, Hkv, D, device="cuda", dtype=torch.bfloat16)
+    dout = torch.randn_like(q)
+    out, lse = _mlperf_bwd_causal_out_lse(q, k, v, scale)
+    if lse_layout == "interface":
+        lse = lse.permute(0, 2, 1).contiguous().permute(0, 2, 1)
+        assert lse.stride() == (seqlen * Hq, 1, Hq)
+    else:
+        assert lse.is_contiguous()
+
+    args = (dout, q, k, v, out, lse, batch, seqlen, seqlen, Hq, Hkv, D, scale)
+    assert fork._mlperf_shape(q, seqlen, seqlen, Hq, Hkv, D, -1, True, None, None, None, False)
+    # MHA (and odd GQA groups) are handed to stock: the paired body needs an even group.
+    assert not fork._mlperf_shape(q, seqlen, seqlen, Hq, Hq, D, -1, True, None, None, None, False)
+    first = fork.flydsl_varlen_backward(*args, sbhd=True)[:3]
+    again = fork.flydsl_varlen_backward(*args, sbhd=True)[:3]
+    ref = stock.flydsl_varlen_backward(*args, sbhd=True)[:3]
+    torch.cuda.synchronize()
+
+    for name, got, want in zip(("dq", "dk", "dv"), first, ref):
+        snr = compute_snr(want, got)
+        assert snr > 40, f"{name}: SNR vs stock {snr:.2f} dB"
+    # dK/dV are plain stores of each work-group's own tiles: bitwise from call to call. dQ is
+    # accumulated with atomics (as the stock a16 path), so only its error is bounded.
+    assert torch.equal(first[1], again[1]) and torch.equal(first[2], again[2])
+    assert compute_snr(first[0], again[0]) > 40
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_gfx950(), reason="the FlyDSL attention backward is gfx950 only"
+)
+def test_flydsl_attention_backward_mlperf_hands_mha_to_stock(monkeypatch):
+    """MHA through the fork's dispatcher: the gate hands it to the stock backward (the fork's paired
+    dK/dV body needs an even GQA group), and the result is stock's."""
+    from primus_turbo.flydsl.attention import flash_attn_bwd_mlperf as fork
+    from primus_turbo.flydsl.attention import flash_attn_bwd_stock as stock
+
+    def _not_here(*args, **kwargs):
+        raise AssertionError("the fork's own backward ran for a shape it does not take")
+
+    monkeypatch.setattr(fork, "_flydsl_varlen_backward_mlperf", _not_here)
+    batch, seqlen, Hq, Hkv, D = 1, 1024, 8, 8, 128
+    scale = 1.0 / math.sqrt(D)
+    torch.manual_seed(0)
+    q = torch.randn(seqlen, batch, Hq, D, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(seqlen, batch, Hkv, D, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(seqlen, batch, Hkv, D, device="cuda", dtype=torch.bfloat16)
+    dout = torch.randn_like(q)
+    out, lse = _mlperf_bwd_causal_out_lse(q, k, v, scale)
+    lse = lse.permute(0, 2, 1).contiguous().permute(0, 2, 1)
+
+    args = (dout, q, k, v, out, lse, batch, seqlen, seqlen, Hq, Hkv, D, scale)
+    got = fork.flydsl_varlen_backward(*args, sbhd=True)[:3]
+    ref = stock.flydsl_varlen_backward(*args, sbhd=True)[:3]
+    torch.cuda.synchronize()
+
+    for name, g, want in zip(("dq", "dk", "dv"), got, ref):
+        snr = compute_snr(want, g)
+        assert snr > 40, f"{name}: SNR vs stock {snr:.2f} dB"
+    # the same stock kernels ran: dK/dV are plain stores, so bitwise; dQ is atomically accumulated.
+    assert torch.equal(got[1], ref[1]) and torch.equal(got[2], ref[2])
