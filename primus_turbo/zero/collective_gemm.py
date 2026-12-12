@@ -45,6 +45,7 @@ __all__ = [
     "default_a2a_gemm_chunks",
     "default_gemm_a2a_chunks",
     "default_rs_chunks",
+    "default_wgrad_split",
     "gemm_tiles",
     "get_zero_pusher",
     "get_zero_workspace",
@@ -54,6 +55,7 @@ __all__ = [
     "zero_gemm",
     "zero_gemm_a2a",
     "zero_gemm_rs",
+    "zero_gemm_wgrad",
 ]
 
 EB = 2  # bf16
@@ -506,6 +508,57 @@ def zero_gemm(
     if out is None:
         out = torch.empty(a.shape[0], b.shape[0], dtype=a.dtype, device=a.device)
     _require_module().gemm(a, b, out, _tile(tile, group_m))
+    return out
+
+
+def default_wgrad_split(M: int, N: int, K: int) -> int:
+    """K slices of ``zero_gemm_wgrad`` for ``dw [M, N]`` over ``K`` rows: the waves of (tile, slice) workgroups
+    times the K steps (64 rows) of a slice, plus the fp32 partials every slice writes and the last one reads
+    back, ~0.12 K steps per tile and slice (fitted on MI355X, K 8192 and 32768); ties go to fewer slices."""
+    tiles, steps, cus = (M // 256) * (N // 256), K // 64, _num_cus()
+    best, best_cost = 1, None
+    for s in range(1, min(steps, 16) + 1):
+        cost = -(-tiles * s // cus) * -(-steps // s) + (0 if s == 1 else 0.12 * tiles * s)
+        if best_cost is None or cost < best_cost:
+            best, best_cost = s, cost
+    return best
+
+
+_WGRAD_WS: dict = {}
+
+
+def _wgrad_workspace(split: int, tiles: int, device: torch.device):
+    """(fp32 partials of split * tiles tiles, int64 counters of tiles tiles) of ``device``, grown on demand;
+    the launches leave the counters zero. One stream at a time per device."""
+    ws, counters = _WGRAD_WS.get(device, (None, None))
+    if ws is None or ws.numel() < split * tiles * 65536:
+        ws = torch.empty(split * tiles * 65536, dtype=torch.float32, device=device)
+    if counters is None or counters.numel() < tiles:
+        counters = torch.zeros(tiles, dtype=torch.int64, device=device)
+    _WGRAD_WS[device] = (ws, counters)
+    return ws, counters
+
+
+def zero_gemm_wgrad(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
+    split_k: Optional[int] = None,
+) -> torch.Tensor:
+    """The weight gradient ``a.T @ b`` on the Zero* HIP GEMM (gfx950): ``a`` ``[K, M]``, ``b`` ``[K, N]``
+    bf16 with unit column stride (K the tokens; slices of wider activations are fine), ``M`` and ``N``
+    multiples of 256, ``K`` of 64. ``split_k`` K slices (None: ``default_wgrad_split``), summed in a fixed
+    order (deterministic)."""
+    assert a.dim() == 2 and b.dim() == 2 and a.shape[0] == b.shape[0], f"a {a.shape}, b {b.shape}"
+    K, M, N = a.shape[0], a.shape[1], b.shape[1]
+    if out is None:
+        out = torch.empty(M, N, dtype=a.dtype, device=a.device)
+    split = default_wgrad_split(M, N, K) if split_k is None else split_k
+    ws = counters = None
+    if split > 1:
+        ws, counters = _wgrad_workspace(split, (M // 256) * (N // 256), a.device)
+    _require_module().gemm_wgrad(a, b, out, split, ws, counters)
     return out
 
 

@@ -16,3 +16,16 @@
   locally; that second copy ends one chunk after the last piece lands, so it needs smaller chunks (8 per
   peer; 4 was 7% slower, 16 2% slower). Comm-bound shapes (GEMM < 1/3 of the exchange) still prefer pull
   by ~5%. Round 4 of zero_gemm_a2a_hip_gfx950_20261212: op -9.2% (70b / glm -16%).
+- (2026-12-12) HipKittens CDNA4 shared->register loads are inline asm (ds_read*), the MFMAs are builtins with
+  no memory operands: an `asm volatile("s_waitcnt lgkmcnt(0)")` between them does not keep the scheduler from
+  issuing an MFMA before its operands land. Put `__builtin_amdgcn_sched_barrier(0)` on both sides of the wait.
+  Symptom: random wrong tiles in a few register groups that change from run to run (looked like a split-K
+  sync bug), or one accumulator group always garbage after an unrelated code change moved the schedule.
+- (2026-12-12) TN (wgrad, dw = a^T b with a [K, M], b [K, N] token-major) on the HK CDNA4 primitives:
+  st_bf<64, 128, st_16x32_s> halves loaded K-major, col_l rt_16x32_s register tiles (ds_read_b64_tr_b16),
+  mma_AtB into rt_32x32_s accumulators (as HK's attention backward). A plain two-stage loop with one barrier
+  per K step and the next 16-row slice's reads issued behind the current MFMAs reaches ~1150 TF (83% of
+  hipBLASLt's TN) at 256 x 256 tiles. Split-K partials at system scope (buffer b128 with sc0|sc1) and a
+  relaxed system atomic per tile are correct across XCDs and cheaper than an agent-scope acq_rel counter
+  (its buffer_wbl2 per workgroup cost ~400 us on a 2560-workgroup launch); the last slice reads the
+  partials 16 x 16 B per thread in flight, in slice order (deterministic).

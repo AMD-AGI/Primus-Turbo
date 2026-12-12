@@ -7,6 +7,7 @@
 // The Zero* GEMMs on gfx950 (MI355X): HipKittens' CDNA4 bf16 GEMM (gemm/kernel_gfx950.cuh),
 // launched by the shared host side (collective/zero_gemm_launch.cuh).
 #include "gemm/kernel_gfx950.cuh"
+#include "gemm/wgrad_gfx950.cuh"
 
 #include "collective/zero_gemm_launch.cuh"
 
@@ -39,6 +40,25 @@ void a2a_gemm(const A2aGemmArgs &args, const GemmTile &tile, hipStream_t stream)
 
 void gemm_a2a(const GemmA2aArgs &args, const GemmTile &tile, hipStream_t stream) {
     Ops::gemm_a2a(args, tile, stream);
+}
+
+void gemm_wgrad(const WgradArgs &p, hipStream_t stream) {
+    using Cfg = gemm_tile::TileConfig;
+    PRIMUS_TURBO_CHECK(p.M > 0 && p.N > 0 && p.K > 0 && p.M % Cfg::kTileM == 0 &&
+                           p.N % Cfg::kTileN == 0 && p.K % 64 == 0,
+                       "zero wgrad: M=", p.M, " N=", p.N, " K=", p.K,
+                       " (M, N multiples of 256, K of 64)");
+    PRIMUS_TURBO_CHECK(p.lda >= p.M && p.ldb >= p.N && p.ldd >= p.N && p.lda % 8 == 0 &&
+                           p.ldb % 8 == 0 && p.ldd % 8 == 0,
+                       "zero wgrad: row strides ", p.lda, " ", p.ldb, " ", p.ldd);
+    const int64_t tiles = (int64_t) (p.M / Cfg::kTileM) * (p.N / Cfg::kTileN);
+    PRIMUS_TURBO_CHECK(p.split >= 1 && p.split <= p.K / 64 && tiles * p.split < (1ll << 31),
+                       "zero wgrad: split=", p.split);
+    PRIMUS_TURBO_CHECK(p.split == 1 || (p.workspace != nullptr && p.counters != nullptr),
+                       "zero wgrad: split > 1 needs a workspace and counters");
+    gemm_tile::zero_wgrad_kernel<Cfg>
+        <<<(unsigned) (tiles * p.split), Cfg::kThreads, 0, stream>>>(p);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
 } // namespace primus_turbo::zero_collective

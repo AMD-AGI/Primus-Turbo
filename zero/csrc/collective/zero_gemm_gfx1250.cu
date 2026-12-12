@@ -41,4 +41,8 @@ void gemm_a2a(const GemmA2aArgs &args, const GemmTile &tile, hipStream_t stream)
     Ops::gemm_a2a(args, tile, stream);
 }
 
+void gemm_wgrad(const WgradArgs &, hipStream_t) {
+    PRIMUS_TURBO_ERROR("zero wgrad GEMM: gfx950 only");
+}
+
 } // namespace primus_turbo::zero_collective

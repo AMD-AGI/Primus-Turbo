@@ -188,4 +188,20 @@ struct GemmA2aArgs {
 };
 void gemm_a2a(const GemmA2aArgs &args, const GemmTile &tile, hipStream_t stream);
 
+// Weight gradient: dw [M, N] = a^T @ b with a [K, M] and b [K, N] (K the tokens), rows lda / ldb /
+// ldd elements apart (multiples of 8), M and N multiples of 256, K of 64. K is cut into `split`
+// slices, one workgroup per (256 x 256 tile, slice); with split > 1 the slices leave fp32 partials
+// in `workspace` (split * tiles * 256 KiB) and count on `counters` (one per tile, zero before the
+// first launch; the launch leaves them zero). gfx950 only.
+struct WgradArgs {
+    const void *a;
+    const void *b;
+    void       *dw;
+    int64_t     lda, ldb, ldd;
+    int         M, N, K, split;
+    float      *workspace;
+    uint64_t   *counters;
+};
+void gemm_wgrad(const WgradArgs &args, hipStream_t stream);
+
 } // namespace primus_turbo::zero_collective
