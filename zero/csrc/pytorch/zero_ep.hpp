@@ -26,7 +26,7 @@ public:
     Engine(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
            int64_t max_tokens, int64_t num_queues, int64_t row_bytes, int64_t capacity,
            const std::vector<int64_t> &crecv_ptrs, const std::vector<int64_t> &cctrl_ptrs,
-           int64_t part_ptr);
+           int64_t part_ptr, bool buffered);
     ~Engine();
 
     void    add_routing_slots(int64_t count, const std::vector<int64_t> &ctrl_ptrs);
@@ -42,7 +42,10 @@ public:
     void       replay(const at::Tensor &x, int64_t epoch, int64_t route_epoch, int64_t rslot,
                       int64_t rgen, int64_t pslot, int64_t pgen);
     void       wait(int64_t epoch, int64_t route_epoch, int64_t rslot, int64_t rgen, int64_t pslot,
-                    int64_t pgen, at::Tensor &group_lens, at::Tensor &group_offs);
+                    int64_t pgen, at::Tensor &group_lens, at::Tensor &group_offs,
+                    const std::optional<at::Tensor> &out, const std::optional<at::Tensor> &x);
+    void       counts(int64_t route_epoch, int64_t rslot, int64_t rgen, at::Tensor &group_lens,
+                      at::Tensor &group_offs);
     void       permuted_probs(int64_t route_epoch, int64_t rslot, int64_t rgen, at::Tensor &out);
     void       combine_post(const at::Tensor &y, int64_t route_epoch, int64_t rslot, int64_t rgen,
                             int64_t seq, bool weighted,

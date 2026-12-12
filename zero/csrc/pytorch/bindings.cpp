@@ -20,7 +20,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     auto ep_module = m.def_submodule("ep", "ZeroEP: MoE dispatch over user-mode SDMA queues");
     pybind11::class_<zero_ep::Engine>(ep_module, "Engine")
         .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                            const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t>())
+                            const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t,
+                            bool>())
         .def("add_routing_slots", &zero_ep::Engine::add_routing_slots)
         .def("add_payload_slots", &zero_ep::Engine::add_payload_slots)
         .def("reset_payload_slots", &zero_ep::Engine::reset_payload_slots)
@@ -29,6 +30,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("dispatch", &zero_ep::Engine::dispatch)
         .def("replay", &zero_ep::Engine::replay)
         .def("wait", &zero_ep::Engine::wait)
+        .def("counts", &zero_ep::Engine::counts)
         .def("permuted_probs", &zero_ep::Engine::permuted_probs)
         .def("combine_post", &zero_ep::Engine::combine_post)
         .def("combine_final", &zero_ep::Engine::combine_final)

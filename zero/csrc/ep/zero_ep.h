@@ -49,6 +49,10 @@ struct Config {
     int64_t capacity;
     // Keep what combine needs (bf16 rows only).
     bool combine;
+    // The payload slots only stage the rows (needs combine): wait copies every received row into
+    // the caller's buffer, and a rank's rows to itself go there from x at the wait, not into the
+    // slot at the dispatch or replay.
+    bool buffered;
 };
 
 // A slot and the generation an operation uses it at. Generations count the uses of a slot from 1;
@@ -112,9 +116,18 @@ void replay(Engine *engine, Slot routing, Slot payload, const void *x, int num_t
 
 // Waits on `stream` until every row of `epoch` (routed by route_epoch: the epoch itself for a
 // dispatch) has arrived in `payload`, then writes the per-local-expert row counts (int64
-// [E / num_ranks]) and their exclusive prefix (int64 [E / num_ranks + 1]).
+// [E / num_ranks]) and their exclusive prefix (int64 [E / num_ranks + 1]). Buffered: also copies
+// the rows into out ([group_offs[-1]][row], laid out as the payload slot) as they land, and this
+// rank's rows to itself from x, the rows of the dispatch or replay `epoch`; the payload slot may be
+// released right after. Otherwise out and x are nullptr.
 void wait(Engine *engine, Slot routing, Slot payload, uint64_t epoch, uint64_t route_epoch,
-          int64_t *group_lens, int64_t *group_offs, hipStream_t stream);
+          int64_t *group_lens, int64_t *group_offs, void *out, const void *x, hipStream_t stream);
+
+// After the dispatch route_epoch on `stream`: writes its group_lens and group_offs as wait does,
+// without waiting for the rows (every rank's counts are in once the dispatch kernel is done), so
+// that the host can size a buffered wait's out.
+void counts(Engine *engine, Slot routing, uint64_t route_epoch, int64_t *group_lens,
+            int64_t *group_offs, hipStream_t stream);
 
 // After wait of the dispatch route_epoch: out[row] = the prob of the (token, k) received at row
 // (fp32; rows past group_offs[-1] are left alone).

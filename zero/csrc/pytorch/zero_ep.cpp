@@ -32,15 +32,15 @@ ep::Slot slot(int64_t index, int64_t gen) {
 Engine::Engine(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
                int64_t max_tokens, int64_t num_queues, int64_t row_bytes, int64_t capacity,
                const std::vector<int64_t> &crecv_ptrs, const std::vector<int64_t> &cctrl_ptrs,
-               int64_t part_ptr) {
+               int64_t part_ptr, bool buffered) {
     const bool combine = !crecv_ptrs.empty();
     PRIMUS_TURBO_CHECK(!combine || ((int64_t) crecv_ptrs.size() == num_ranks &&
                                     (int64_t) cctrl_ptrs.size() == num_ranks && part_ptr != 0),
                        "combine needs every rank's combine receive buffer and control words and "
                        "a partial buffer");
-    config_                     = {(int) rank,     (int) num_ranks,  (int) num_experts,
-                                   (int) num_topk, (int) max_tokens, (int) num_queues,
-                                   row_bytes,      capacity,         combine};
+    config_ = {(int) rank,       (int) num_ranks,  (int) num_experts, (int) num_topk,
+               (int) max_tokens, (int) num_queues, row_bytes,         capacity,
+               combine,          buffered};
     std::vector<uint64_t> crecv = as_ptrs(crecv_ptrs), cctrl = as_ptrs(cctrl_ptrs);
     PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device_));
     engine_ = ep::create(config_, combine ? crecv.data() : nullptr,
@@ -129,19 +129,50 @@ void Engine::replay(const at::Tensor &x, int64_t epoch, int64_t route_epoch, int
                (uint64_t) epoch, (uint64_t) route_epoch, at::cuda::getCurrentCUDAStream());
 }
 
-void Engine::wait(int64_t epoch, int64_t route_epoch, int64_t rslot, int64_t rgen, int64_t pslot,
-                  int64_t pgen, at::Tensor &group_lens, at::Tensor &group_offs) {
-    check();
-    const int64_t local = config_.num_experts / config_.num_ranks;
+namespace {
+
+void check_counts(const at::Tensor &group_lens, const at::Tensor &group_offs, int64_t local) {
     PRIMUS_TURBO_CHECK(group_lens.is_cuda() && group_lens.scalar_type() == at::kLong &&
                            group_lens.numel() == local && group_lens.is_contiguous(),
                        "group_lens: contiguous int64 [num_local_experts]");
     PRIMUS_TURBO_CHECK(group_offs.is_cuda() && group_offs.scalar_type() == at::kLong &&
                            group_offs.numel() == local + 1 && group_offs.is_contiguous(),
                        "group_offs: contiguous int64 [num_local_experts + 1]");
+}
+
+} // namespace
+
+void Engine::wait(int64_t epoch, int64_t route_epoch, int64_t rslot, int64_t rgen, int64_t pslot,
+                  int64_t pgen, at::Tensor &group_lens, at::Tensor &group_offs,
+                  const std::optional<at::Tensor> &out, const std::optional<at::Tensor> &x) {
+    check();
+    check_counts(group_lens, group_offs, config_.num_experts / config_.num_ranks);
+    void       *o = nullptr;
+    const void *s = nullptr;
+    if (config_.buffered) {
+        PRIMUS_TURBO_CHECK(out.has_value() && out->is_cuda() && out->dim() == 2 &&
+                               out->is_contiguous() &&
+                               out->size(1) * out->element_size() == config_.row_bytes,
+                           "a buffered wait needs out: contiguous [rows received, H]");
+        PRIMUS_TURBO_CHECK(x.has_value() && x->is_cuda() && x->dim() == 2 && x->is_contiguous() &&
+                               x->size(1) * x->element_size() == config_.row_bytes,
+                           "a buffered wait needs x: the contiguous [T, H] rows it moves");
+        o = out->data_ptr(), s = x->data_ptr();
+    } else {
+        PRIMUS_TURBO_CHECK(!out.has_value() && !x.has_value(),
+                           "out and x are for buffered engines");
+    }
     ep::wait(engine_, slot(rslot, rgen), slot(pslot, pgen), (uint64_t) epoch,
              (uint64_t) route_epoch, group_lens.data_ptr<int64_t>(), group_offs.data_ptr<int64_t>(),
-             at::cuda::getCurrentCUDAStream());
+             o, s, at::cuda::getCurrentCUDAStream());
+}
+
+void Engine::counts(int64_t route_epoch, int64_t rslot, int64_t rgen, at::Tensor &group_lens,
+                    at::Tensor &group_offs) {
+    check();
+    check_counts(group_lens, group_offs, config_.num_experts / config_.num_ranks);
+    ep::counts(engine_, slot(rslot, rgen), (uint64_t) route_epoch, group_lens.data_ptr<int64_t>(),
+               group_offs.data_ptr<int64_t>(), at::cuda::getCurrentCUDAStream());
 }
 
 void Engine::permuted_probs(int64_t route_epoch, int64_t rslot, int64_t rgen, at::Tensor &out) {

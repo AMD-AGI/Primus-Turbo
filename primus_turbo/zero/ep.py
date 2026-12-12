@@ -44,9 +44,12 @@ autograd and release the slots at the end of the dispatch's backward; ``zero_ep_
 work issued in between (e.g. a shared expert) runs on the CUs while the copy engines move the rows.
 
 Buffered (``buffered=True``, as DeepEP holds its buffer): the payload slots only stage the rows. The
-wait of a dispatch or replay copies its rows out into a tensor of the torch allocator, of exactly the
-rows received (one host sync for a dispatch), and gives its payload slot back at once, so the pool keeps
-two payload slots however many dispatches are in flight; only the routing slots wait for the backward.
+wait of a dispatch or replay puts its rows into a tensor of the torch allocator, of exactly the rows
+received (one host sync for a dispatch, up to the end of its dispatch kernel, where the counts are in):
+its CUs copy each row from another rank out of the slot as it lands into all of the token's entries
+here, and this rank's rows to itself straight from the source. The payload slot goes back right after,
+so the pool keeps two payload slots however many dispatches are in flight; only the routing slots wait
+for the backward.
 
 Capacity. A payload slot holds ``capacity`` rows, by default 1.5x the mean rows per rank
 (``max_tokens * num_topk``). A dispatch that would deliver more to some rank is dropped on every rank
@@ -332,6 +335,7 @@ class ZeroEPPool:
             crecv_ptrs,
             cctrl_ptrs,
             part_ptr,
+            buffered,
         )
         self._routing_bytes = module.Engine.routing_slot_bytes(
             world, num_experts, max_tokens, num_topk, combine
@@ -476,17 +480,30 @@ class ZeroEPPool:
         dev = self._views[transfer.slot].device
         lens = torch.empty(self.num_local_experts, dtype=torch.int64, device=dev)
         offs = torch.empty(self.num_local_experts + 1, dtype=torch.int64, device=dev)
+        rows, out = self._views[transfer.slot], None
+        if self.buffered:
+            # The counts are in once the dispatch kernel is done, long before its rows: the host
+            # syncs up to there to size out. A replay delivers the rows of its dispatch.
+            if not transfer.is_replay:
+                self._impl.counts(routing.epoch, routing.slot, routing.gen, lens, offs)
+                routing.rows = int(offs[-1])
+            rows = out = torch.empty(routing.rows, self.hidden, dtype=self.dtype, device=dev)
         self._impl.wait(
-            transfer.epoch, routing.epoch, routing.slot, routing.gen, transfer.slot, transfer.gen, lens, offs
+            transfer.epoch,
+            routing.epoch,
+            routing.slot,
+            routing.gen,
+            transfer.slot,
+            transfer.gen,
+            lens,
+            offs,
+            out,
+            transfer.src if self.buffered else None,
         )
         routing.waited |= not transfer.is_replay
         transfer.src = None
-        transfer.recv = ZeroEPRecv(transfer.epoch, self._views[transfer.slot], lens, offs)
+        transfer.recv = ZeroEPRecv(transfer.epoch, rows, lens, offs)
         if self.buffered:
-            # a replay delivers the rows of its dispatch
-            if not transfer.is_replay:
-                routing.rows = int(offs[-1])
-            transfer.recv.x = transfer.recv.x[: routing.rows].clone()
             self.release_payload(transfer)
         return transfer.recv
 

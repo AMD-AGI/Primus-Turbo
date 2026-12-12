@@ -35,6 +35,10 @@
 // there as each (source, queue)'s rows land. wait spins until the payload slot's word of every
 // (source, queue) holds pgen: one arrival per use, exact because generation pgen + 1 cannot post
 // before every rank released pgen.
+// Buffered, the payload slot only stages the rows: the expand blocks copy every row from another
+// rank, as it lands, into each of the token's entries in the wait's out (laid out as the slot), and
+// local_copy_kernel, launched by the wait, copies this rank's rows to itself there from x (the
+// dispatch or replay leaves them out of the slot).
 //
 // With combine, route also stores (expert << 22 | slot, prob) of every (token, k) in this rank's
 // slot of the routing slot's shared block (after the lists, so off the path to the first rows),
@@ -180,6 +184,8 @@ struct Args {
     // Combine (combine == 0: unused).
     int combine;
     int dedup; // one row per (token, other rank) on the wire; the receiver's wait fills the rest
+    int buffered;
+    uint64_t     out;   // buffered wait: where the rows go (0: in the payload slot)
     const float *probs; // this dispatch's [T][K]
     uint32_t    *hits;  // [NR][Tmax]: combine reduce's tag per token, c << 1 | (expert here)
     uint32_t    *fdone; // blocks of the running combine final that are done
@@ -742,7 +748,8 @@ __global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
 }
 
 // With dedup, the blocks of wait_kernel after the first: other ranks sent a token's row once (to
-// its first entry here); copy it into the token's later entries here. Item j of the other sources'
+// its first entry here); copy it into the token's later entries here (buffered: into all of them in
+// a.out, the first too, also for a token with a single entry here). Item j of the other sources'
 // tokens (sources from me + 1 on) goes to lane j / W % kWave of wave j % W, W waves. The lanes find
 // their tokens' entries here and the queue that carried each row; then the wave copies the rows in
 // the order a queue reaches this rank among its receivers, each once its (source, queue) word holds
@@ -809,8 +816,10 @@ __device__ void expand(const Args &a, uint64_t expected) {
                 set(all, (a.me + x) % a.NR * kMaxQueues + i);
         wait_for(all);
     }
-    const int      vec  = a.row / 16;
-    const uint64_t base = a.recv_peer[a.me];
+    const int      vec   = a.row / 16;
+    const uint64_t base  = a.recv_peer[a.me];
+    const uint64_t dbase = a.out ? a.out : base;
+    const int      nmin  = a.out ? 1 : 2; // entries here from which a token's row is copied
     for (uint32_t j0 = 0; j0 < n; j0 += W * kWave) {
         const uint32_t j = j0 + lane * W + gw;
         int            s = -1;
@@ -832,7 +841,8 @@ __device__ void expand(const Args &a, uint64_t expected) {
             }
             wait_for(need);
         }
-        // dst[k]: the row of entry k if it is here and not the first here (src), else kNoRow.
+        // dst[k]: the row of entry k if it is here and not the first here (src; buffered, the first
+        // too), else kNoRow.
         uint32_t src  = 0, dst[kMaxTopk];
         int      widx = -1, grp = 0;
 #pragma unroll
@@ -852,13 +862,13 @@ __device__ void expand(const Args &a, uint64_t expected) {
                 const bool     here = m[k] != kNoExpert && (int) (m[k] >> kSlotBits) / a.El == a.me;
                 const uint32_t slot = m[k] & ((1u << kSlotBits) - 1);
                 const uint32_t row  = here ? cb[(m[k] >> kSlotBits) % a.El] + slot : kNoRow;
-                dst[k]              = nh ? row : kNoRow;
+                dst[k]              = nh || a.out ? row : kNoRow;
                 if (here && !nh)
                     src = row, ef = m[k] >> kSlotBits, sf = slot;
                 nh += here;
             }
             // The sender's queue i took slice (i + e) % Q of expert e's rows (post).
-            if (nh >= 2) {
+            if (nh >= nmin) {
                 const uint32_t c     = a.ccnt[(size_t) s * a.El + ef % a.El];
                 const int      slice = queue_of(c, a.Q, sf);
                 const int      qi    = (slice - (int) (ef % a.Q) + a.Q) % a.Q;
@@ -893,7 +903,7 @@ __device__ void expand(const Args &a, uint64_t expected) {
                         v[u] = sp[min(c0 + u * kWave, vec - 1)];
                     for (uint64_t r = rest; r; r &= r - 1) {
                         auto *d =
-                            (u32x4 *) (base + (uint64_t) __shfl(row, __builtin_ctzll(r)) * a.row);
+                            (u32x4 *) (dbase + (uint64_t) __shfl(row, __builtin_ctzll(r)) * a.row);
 #pragma unroll
                         for (int u = 0; u < kCopyUnroll; u++)
                             d[min(c0 + u * kWave, vec - 1)] = v[u];
@@ -965,6 +975,28 @@ __global__ void __launch_bounds__(kThreads)
     }
     if (got > expected)
         __builtin_trap();
+}
+
+// group_lens / offs as wait_kernel's block 0 writes them, after the dispatch kernel: its post
+// blocks saw the whole count matrix and set rovf, so nothing here waits.
+__global__ void __launch_bounds__(kThreads)
+    counts_kernel(Args a, int64_t *group_lens, int64_t *group_offs) {
+    __shared__ uint32_t lens[kMaxExperts], offs[kMaxExperts + 1];
+    const uint64_t     *mat = mat_of(a) + a.me * a.El;
+    for (int x = threadIdx.x; x < a.El; x += kThreads) {
+        uint32_t t = 0;
+        for (int s = 0; s < a.NR; s++)
+            t += (uint32_t) load_tagged(mat + (size_t) s * a.E + x, a.rtag);
+        lens[x] = t;
+    }
+    __syncthreads();
+    block_exclusive_scan(lens, offs, a.El);
+    const bool ovf = *a.rovf;
+    for (int x = threadIdx.x; x <= a.El; x += kThreads) {
+        if (x < a.El)
+            group_lens[x] = ovf ? 0 : lens[x];
+        group_offs[x] = ovf ? 0 : offs[x];
+    }
 }
 
 // Releases: item j writes value[j] into the word of this rank at word[j][g] on every rank g.
@@ -1484,6 +1516,7 @@ public:
                                (c.max_tokens < (1 << kSlotBits) && c.row_bytes % 16 == 0 &&
                                 crecv_ptrs && cctrl_ptrs && part),
                            "combine needs max_tokens < 2^22, row_bytes % 16 == 0 and its buffers");
+        PRIMUS_TURBO_CHECK(!c.buffered || c.combine, "buffered needs combine");
         PRIMUS_TURBO_CHECK(c.capacity > 0, "capacity ", c.capacity);
         PRIMUS_TURBO_CHECK(c.num_experts <= kMaxExperts && c.num_experts % c.num_ranks == 0,
                            "num_experts ", c.num_experts);
@@ -1524,7 +1557,8 @@ public:
         a.Q = c.num_queues, a.me = c.rank, a.NR = c.num_ranks, a.E = c.num_experts;
         a.El = c.num_experts / c.num_ranks, a.K = c.num_topk, a.Tmax = c.max_tokens;
         a.row = (uint32_t) c.row_bytes, a.cap = c.capacity;
-        a.dedup = c.combine && c.row_bytes % 16 == 0; // the receiver needs the metadata
+        a.dedup    = c.combine && c.row_bytes % 16 == 0; // the receiver needs the metadata
+        a.buffered = c.buffered;
         PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
     }
 
@@ -1714,9 +1748,10 @@ void dispatch(Engine *engine, Slot routing, Slot payload, const int64_t *topk_id
     const int nb     = std::max(1, (num_tokens + kThreads - 1) / kThreads);
     a.routed         = engine->routed += nb;
     a.local_cu       = local_cu(a, x);
+    PRIMUS_TURBO_CHECK(a.local_cu || !a.buffered, "buffered needs 16-byte aligned x");
     dispatch_kernel<<<std::max(nb, a.Q), kThreads, 0, stream>>>(a, nb);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
-    if (a.local_cu)
+    if (a.local_cu && !a.buffered)
         launch_local_copy(engine, a, (uint64_t) num_tokens * a.K, stream);
 }
 
@@ -1737,15 +1772,16 @@ void replay(Engine *engine, Slot routing, Slot payload, const void *x, int num_t
     a.rtag     = route_epoch;
     a.replay   = 1;
     a.local_cu = local_cu(a, x);
+    PRIMUS_TURBO_CHECK(a.local_cu || !a.buffered, "buffered needs 16-byte aligned x");
     replay_kernel<<<a.Q, kThreads, 0, stream>>>(a);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
-    if (a.local_cu)
+    if (a.local_cu && !a.buffered)
         launch_local_copy(engine, a, (uint64_t) num_tokens * a.K, stream);
 }
 
 void wait(Engine *engine, Slot routing, Slot payload, uint64_t epoch, uint64_t route_epoch,
-          int64_t *group_lens, int64_t *group_offs, hipStream_t stream) {
-    engine->routed_by(routing, route_epoch);
+          int64_t *group_lens, int64_t *group_offs, void *out, const void *x, hipStream_t stream) {
+    const Engine::RoutingSlot &rs = engine->routed_by(routing, route_epoch);
     PRIMUS_TURBO_CHECK(engine->payload(payload).gen == payload.gen, "payload slot ", payload.index,
                        " moved on from generation ", payload.gen);
     PRIMUS_TURBO_CHECK(epoch >= route_epoch, "epoch ", epoch, " of ", route_epoch);
@@ -1753,12 +1789,31 @@ void wait(Engine *engine, Slot routing, Slot payload, uint64_t epoch, uint64_t r
     a.epoch  = epoch;
     a.rtag   = route_epoch;
     a.replay = epoch != route_epoch;
+    if (a.buffered) {
+        PRIMUS_TURBO_CHECK((x || rs.tokens == 0) && local_cu(a, x) && (uintptr_t) out % 16 == 0,
+                           "a buffered wait needs x and out, 16-byte aligned");
+        // This rank's rows to itself, from x straight into out.
+        Args l            = a;
+        l.src             = (uint64_t) x;
+        l.recv_peer[a.me] = (uint64_t) out;
+        launch_local_copy(engine, l, (uint64_t) rs.tokens * a.K, stream);
+        a.out = (uint64_t) out;
+    }
     // The expand blocks stay resident while rows land: at most one per CU.
     const int64_t items = (int64_t) (a.NR - 1) * a.Tmax;
     const int     nx    = a.dedup && a.NR > 1
                               ? (int) std::min<int64_t>(engine->num_cus, (items + kWaves - 1) / kWaves)
                               : 0;
     wait_kernel<<<1 + nx, kThreads, 0, stream>>>(a, payload.gen, group_lens, group_offs);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void counts(Engine *engine, Slot routing, uint64_t route_epoch, int64_t *group_lens,
+            int64_t *group_offs, hipStream_t stream) {
+    engine->routed_by(routing, route_epoch);
+    Args a = engine->bind(routing, {-1, 0});
+    a.rtag = route_epoch;
+    counts_kernel<<<1, kThreads, 0, stream>>>(a, group_lens, group_offs);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
