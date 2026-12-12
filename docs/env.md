@@ -57,6 +57,7 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 |---|---|---|---|
 | `PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32` | `bool` | `True` | Whether the attention V3 (CK) backward accumulates with FP32 atomics. Only "0" disables it; unset, "1" and any other value keep it on. Read at the first forward that does not pass `is_v3_atomic_fp32` explicitly. |
 | `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT` | `bool` | `False` | "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite `out` with beta=0 instead of accumulating into it, when the caller allows it and no CUDA graph is being captured. The dense MXFP6 wgrad (`gemm_fp6` with a fused `main_grad`) follows the same switch for a bf16 `main_grad`. |
+| `PRIMUS_TURBO_ATTN_BWD_IMPL` | `str` | `stock` | Implementation behind primus_turbo.flydsl.attention.flash_attn_bwd: "stock" (unset or empty; the FLUX fork when FLUX_ATTN_FLYDSL=1) or "mlperf", the fork carrying the MLPerf Llama2-70B LoRA backward (bf16, D 128, dense causal SBHD, a16 dQ); other shapes still run the stock module. Read once, at import of that module; another value, or "mlperf" together with FLUX_ATTN_FLYDSL=1, raises ValueError. |
 
 ### Expert parallel
 
