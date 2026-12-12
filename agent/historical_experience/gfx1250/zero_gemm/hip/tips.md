@@ -56,3 +56,10 @@
   whatever its size, so pairing saved ~4 us per zero_gemm_a2a call (+1.6% geomean). Check both pushes
   before advancing either poster's sequence number. Passing two ~300-byte arg structs by value cost
   nothing measurable and used no scratch.
+- (2026-12-12) Staggered a2a + GEMM beyond one wave: a wave's tiles start together, so give each wave
+  its own round of R - 1 need-ordered pieces per link (chunks = (R - 1) x waves). Two waves: -3..-13%
+  (qwen3-235b 32K 258 -> 223 us). More chunks than that per wave is worse (later chunks of a wave queue
+  behind earlier ones on the link); >= 3 waves gains nothing (start-up wait amortised, serial pieces
+  cost ~4-5 us each). With per-peer weight segments N x K above ~32 MiB (deepseek-v3 o_proj, 56 MiB)
+  the rotated peer order costs the GEMM itself 6-30 us (a wave reads several segments at once): keep
+  the plain chunk-major order there.

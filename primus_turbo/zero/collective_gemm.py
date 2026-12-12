@@ -427,17 +427,32 @@ def _fit_chunks(chunks: int, M: int, tile_m: int) -> int:
     return chunks
 
 
-def _a2a_gemm_one_wave(M: int, N: int, tile: Sequence[int]) -> bool:
-    return (M // tile[0]) * -(-N // tile[1]) <= _num_cus()
+def _a2a_gemm_stagger_chunks(M: int, N: int, K: int, tile: Sequence[int], num_ranks: int) -> int:
+    """``(num_ranks - 1) * waves`` when the staggered schedule pays, else 0. A wave's tiles start
+    together, so each wave gets its own round of ``num_ranks - 1`` need-ordered pieces per link; beyond
+    two waves the start-up wait it removes is amortised and the serial pieces only cost. A wave's tiles
+    then read up to ``num_ranks - 1`` peers' ``[N, K]`` weight segments at once, which stops paying
+    above 32 MiB per segment."""
+    if num_ranks <= 2 or N * K * EB > 32 << 20:
+        return 0
+    blocks = M // tile[0]
+    tiles = blocks * -(-N // tile[1])
+    waves = -(-tiles // _num_cus())
+    chunks = (num_ranks - 1) * waves
+    if (
+        waves > 2
+        or chunks > min(blocks, MAX_CHUNKS)
+        or -(-blocks // chunks) * tile[0] * K * EB > MAX_COPY_BYTES
+    ):
+        return 0
+    return chunks
 
 
-def default_a2a_gemm_chunks(M: int, N: int, tile: Sequence[int], num_ranks: int) -> int:
-    """Pieces per peer of ``zero_a2a_gemm``: ``num_ranks - 1`` (staggered) when the tiles fit one wave on
-    the device, else 8 (lowered until ``M`` splits into whole ``tile_m`` blocks per chunk) so the first
-    wave starts on an early piece."""
-    if _a2a_gemm_one_wave(M, N, tile):
-        return max(1, num_ranks - 1)
-    return _fit_chunks(8, M, tile[0])
+def default_a2a_gemm_chunks(M: int, N: int, K: int, tile: Sequence[int], num_ranks: int) -> int:
+    """Pieces per peer of ``zero_a2a_gemm`` (``K`` per rank): ``num_ranks - 1`` per wave of tiles,
+    staggered, when that pays (``_a2a_gemm_stagger_chunks``), else 8 (lowered until ``M`` splits into
+    whole ``tile_m`` blocks per chunk) so the first wave starts on an early piece."""
+    return _a2a_gemm_stagger_chunks(M, N, K, tile, num_ranks) or _fit_chunks(8, M, tile[0])
 
 
 def default_gemm_a2a_chunks(M: int, tile_m: int = 256) -> int:
@@ -588,7 +603,7 @@ def zero_a2a_gemm(
     is ``A @ b.T`` where ``A``'s columns ``[src * K, (src + 1) * K)`` are rank ``src``'s rows
     ``[rank * M, (rank + 1) * M)``. ``chunks`` pieces per peer (``chunks <= M / tile_m``, uneven when
     it does not divide it; ``K`` a multiple of ``tile_k``; None picks ``default_a2a_gemm_chunks``).
-    ``stagger`` (None: when the tiles fit one wave) has chunk ``c``'s tiles visit the peers from
+    ``stagger`` (None: as ``default_a2a_gemm_chunks`` decides) has chunk ``c``'s tiles visit the peers from
     ``rank + 1 + c % (R - 1)`` on and each link send its pieces one after the other in that order of
     need, so a tile's peer segments arrive one K step apart rather than all at the end (``chunks`` a
     multiple of ``R - 1``).
@@ -605,9 +620,9 @@ def zero_a2a_gemm(
     M = rows // R
     tile = _tile(tile, group_m)
     if chunks is None:
-        chunks = default_a2a_gemm_chunks(M, N, tile, R)
+        chunks = default_a2a_gemm_chunks(M, N, K, tile, R)
     if stagger is None:
-        stagger = R > 2 and _a2a_gemm_one_wave(M, N, tile) and chunks % (R - 1) == 0
+        stagger = _a2a_gemm_stagger_chunks(M, N, K, tile, R) > 0 and chunks % (R - 1) == 0
     blocks = M // tile[0]
     even = blocks % chunks == 0
     assert 1 <= chunks <= min(blocks, MAX_CHUNKS) and R * MAX_CHUNKS <= FLAGS_PER_REGION, f"chunks={chunks}"
