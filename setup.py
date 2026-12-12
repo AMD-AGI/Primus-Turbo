@@ -537,8 +537,9 @@ def build_zero_extension():
 
     rdc_only = {"-fgpu-rdc", "--hip-link", "-Xoffload-linker", "--allow-multiple-definition"}
     extra_flags = get_common_flags(archs=(["--offload-arch=gfx1250"], ["-DPRIMUS_TURBO_GFX1250"]))
+    # gfx1250 is CDNA5 to HipKittens; kittens.cuh picks CDNA4 first when both are defined
     extra_flags["extra_compile_args"] = {
-        key: [f for f in flags if f not in rdc_only]
+        key: ["-DKITTENS_CDNA5" if f == "-DKITTENS_CDNA4" else f for f in flags if f not in rdc_only]
         for key, flags in extra_flags["extra_compile_args"].items()
     }
     extra_flags["extra_link_args"] = [

@@ -68,7 +68,7 @@
 #include "ep/zero_ep.h"
 
 #include "sdma/sdma_queue.cuh"
-#include "udna1/common/common.cuh"
+#include "cdna5/common/common.cuh"
 
 #include <algorithm>
 #include <memory>
