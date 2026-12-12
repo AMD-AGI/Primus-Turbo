@@ -5,7 +5,7 @@ ZeroAG + GEMM（`out = all_gather(a) @ b.T`）和 GEMM + ZeroRS（`out = reduce_
 ## 状态
 
 - 容器 `xiaompen_zero103`（镜像 `amdprimus/amdprimus:gfx1250-minimax-poc-rocm10.3.0a20261117-bkc.20261130`，HIP 7.18 / clang 24）里编译通过，478 VGPR，无溢出，LDS 278528 B。HipKittens CDNA5 头文件原样拷贝在 `zero/csrc/hipkittens`（上游 @aa66af16 的 `include/cdna5`，MIT），不再依赖 `3rdparty/hipkittens`。
-- 单卡正确性：`zero/tests/test_zero_gemm_gfx1250.py` + `test_zero_collective_poster.py` 53 passed。2 卡测试目前在 GPU 2、3 上卡住（SDMA / P2P 路径，待查）。
+- 单卡正确性：`zero/tests/test_zero_gemm_gfx1250.py` + `test_zero_collective_poster.py` 53 passed。两个 rank 共用一张卡（`--share-gpu`）时 hip、flydsl、mixed 三个后端全部通过。真正的 2 卡测试在开发机（ctheliosr-rck-g02-e15-01）的 GPU 2、3 上跑不了：这对卡 2→3 方向的 P2P 是坏的（单进程拷贝结果错误或者卡死，RCCL 4 KB 的 all_reduce 也卡住），3→2 方向正常；和代码无关，需要换一台机器测。
 - 单卡性能（`bench_zero_gemm_tile.py --tp 4`，20 个 TP4 训练 GEMM，TFLOPS geomean）：HIP op 2441.9、HIP tile 2498.8、FlyDSL Zero* op 2474.4、hipBLASLt 1973.7。和上游 HK rung 12（带 4×4 cluster）在它能跑的形状上持平（llama3-70b gate_up 1398 vs 1412 us，o_proj 81.2 vs 81.4 us）。RS op 比 plain tile 慢 2–8%。
 - 优化按 `.cursor/rules/iteration_rules.mdc` 逐轮做，记录在 `agent/workspace/zero_gemm_hip_gfx1250_20261212/`。
 
