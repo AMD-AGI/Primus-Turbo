@@ -103,6 +103,11 @@ constexpr int      kRedTok       = 2;  // tokens per combine reduce block
 constexpr int      kRedParts     = kWaves / kRedTok; // waves per token in a reduce block
 constexpr int      kPhaseTok     = 2048; // mean tokens per rank from which combine has two phases
 
+// wait_kernel's blocks have twice the waves, so fewer CUs keep the expand rows in flight while
+// they spin for arrivals; block 0 uses the first kThreads.
+constexpr int kWaitThreads = 2 * kThreads;
+constexpr int kWaitWaves   = kWaitThreads / kWave;
+
 // For arrays of loaded rows: an array of HIP's uint4 (a struct with a union) stays in scratch.
 using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 
@@ -767,8 +772,8 @@ __device__ void expand(const Args &a, uint64_t expected) {
     uint32_t n = 0;
     for (int x = 1; x < a.NR; x++)
         n += a.ctok[(a.me + x) % a.NR];
-    const uint32_t W  = (gridDim.x - 1) * kWaves;
-    const uint32_t gw = (blockIdx.x - 1) * kWaves + kittens::warpid();
+    const uint32_t W  = (gridDim.x - 1) * kWaitWaves;
+    const uint32_t gw = (blockIdx.x - 1) * kWaitWaves + kittens::warpid();
     // Words seen to hold this use of the staging buffer.
     const uint64_t *words = arrive_of(a);
     Mask            seen  = {};
@@ -909,11 +914,13 @@ __device__ void expand(const Args &a, uint64_t expected) {
 // overflowed) and the row of position 0 and the rows of every (source, local expert) and each
 // source's token count; then it spins until the staging buffer's word of every
 // (source, queue) holds its use count. The other blocks copy the rows out meanwhile.
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kWaitThreads)
     wait_kernel(Args a, uint64_t expected, int64_t *group_lens, int64_t *group_offs) {
     static_assert(kThreads >= kMaxRanks * kMaxQueues, "a thread per arrival word");
     if (blockIdx.x)
         return expand(a, expected);
+    if (threadIdx.x >= kThreads)
+        return;
     __shared__ uint32_t lens[kMaxExperts], offs[kMaxExperts + 1], cnt[kMaxExperts];
     // Thread s * kMaxQueues + i checks the word of (source s, queue i) last; its first load is in
     // flight meanwhile.
@@ -1766,11 +1773,12 @@ void wait(Engine *engine, Buffer routing, Buffer staging, uint64_t epoch, uint64
     PRIMUS_TURBO_CHECK((x || rs.tokens == 0) && a.src % 16 == 0 && a.out % 16 == 0,
                        "wait needs x and out, 16-byte aligned");
     launch_local_copy(engine, a, (uint64_t) rs.tokens * a.K, stream);
-    // The expand blocks stay resident while rows land: at most one per CU.
+    // The expand blocks stay resident while rows land: on 5/8 of the CUs.
     const int64_t items = (int64_t) (a.NR - 1) * a.Tmax;
-    const int     nx =
-        a.NR > 1 ? (int) std::min<int64_t>(engine->num_cus, (items + kWaves - 1) / kWaves) : 0;
-    wait_kernel<<<1 + nx, kThreads, 0, stream>>>(a, staging.gen, group_lens, group_offs);
+    const int     nx    = a.NR > 1 ? (int) std::min<int64_t>(engine->num_cus * 5 / 8,
+                                                             (items + kWaitWaves - 1) / kWaitWaves)
+                                   : 0;
+    wait_kernel<<<1 + nx, kWaitThreads, 0, stream>>>(a, staging.gen, group_lens, group_offs);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
