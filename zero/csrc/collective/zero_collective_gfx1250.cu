@@ -14,6 +14,11 @@
 // then a FENCE of the sequence number into done[i], the write pointer and the doorbell. Every queue
 // gets the done FENCE, also without pieces, so join waits on all of them.
 //
+// The done wait also covers ring space: the engine consumed the whole previous post, so the ring
+// is empty, and the host checks that one post fits. Polling rptr (host memory) would add a PCIe
+// round trip to every post. A Poster that shares its pool with an earlier one starts after the
+// constructor's device sync, which drains the earlier one's joined posts.
+//
 // Counters (equality polls): the host tracks the absolute target (every call adds the same tile
 // count per chunk); the poll does not read the counter itself. The GEMM that bumps them runs after
 // the post kernel on the stream. The previous-post wait keeps the next post, and with it the next
@@ -85,10 +90,7 @@ __global__ void __launch_bounds__(kThreads) post_kernel(PostArgs a) {
     if (threadIdx.x == 0) {
         while (!reached(load_sys(a.done + i), a.seq - 1))
             __builtin_amdgcn_s_sleep(8);
-        const uint64_t w = q.w;
-        while (w + bytes - load_sys(q.rptr) > q.ring_bytes)
-            __builtin_amdgcn_s_sleep(8);
-        start_dw = w / 4;
+        start_dw = q.w / 4;
     }
     __syncthreads();
     const uint64_t s    = start_dw;

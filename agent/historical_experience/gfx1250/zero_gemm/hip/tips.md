@@ -41,3 +41,12 @@
   order of need (needs chunks = R - 1, i.e. uneven row splits: ceil(c B / C) starts). fcomm grows by
   the per-piece fences (+15 us) but one-wave shapes gain 3-12%. Keep per-K-block address math on the
   loading wave trivial: a div/mod segment walk for A and B cost the multi-wave shapes 1-2%.
+- (2026-12-12) MI455X GEMM timings drift 1-2% between sessions (same binary: 733 vs 751 us). Before
+  acting on a sub-2% per-shape delta between rounds, A/B the two builds in one session (load each
+  extension .so in its own process via `importlib.machinery.ExtensionFileLoader`, alternate 3x). Extra
+  SALU in the 256x256x128 K loop (+40/K block on the loading waves) did not measurably cost anything.
+- (2026-12-12) Zero* post kernel: the SDMA queue's rptr/wptr live in hipHostMallocCoherent memory, so a
+  device load of rptr is a PCIe round trip (~1.2 us on MI455X). If each post first waits for the
+  engine's done FENCE of the previous post on the same queue, the ring is already empty: skip the rptr
+  ring-space poll (post 5.3 -> 4.0 us). The release fence between the wptr store and the doorbell
+  costs ~0.5 us but keep it (the wptr shadow must be visible for queue preemption / restore).
