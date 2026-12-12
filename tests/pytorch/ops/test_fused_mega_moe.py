@@ -270,7 +270,7 @@ class FusedMegaMoETestBase(MultiProcContinuousTest):
 
     # PG backend picked by the base class at spawn time.
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device=None) -> str:  # torch >= 2.17 passes the device type
         return "nccl"
 
     @property

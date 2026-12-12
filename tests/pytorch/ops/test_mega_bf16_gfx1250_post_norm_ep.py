@@ -74,7 +74,7 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
     timeout = timedelta(seconds=600)
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device=None) -> str:  # torch >= 2.17 passes the device type
         return "nccl"
 
     @property
