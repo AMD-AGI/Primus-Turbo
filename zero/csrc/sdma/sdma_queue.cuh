@@ -6,7 +6,8 @@
 
 // User-mode SDMA queues created through the KFD thunk, with rings in device memory so a kernel can
 // write packets, advance the write pointer and ring the doorbell. The packet encodings are per
-// architecture (sdma/arch.cuh): SDMA 7.x on gfx1250, SDMA 4.4 on gfx950; everything else is shared.
+// architecture, sdma/<arch>/packets.cuh: SDMA 7.x on gfx1250, SDMA 4.4 on gfx950; everything here
+// is shared.
 #pragma once
 
 #include <hsakmt/hsakmt.h>
@@ -24,130 +25,14 @@
 #include "primus_turbo/macros.h"
 #include "sdma/arch.cuh"
 
-namespace primus_turbo::sdma {
-
+// The packet encodings of the architecture (constants and put_*).
 #if defined(PRIMUS_TURBO_ZERO_GFX1250)
-// Packet layouts as in ROCr's BlitSdmaV6 / the Linux SDMA 7.x headers (sdma_v7_1_0_pkt_open.h).
-constexpr uint32_t kOpCopy = 1, kSubopCopyLinear = 0, kOpFence = 5, kOpPollRegmem = 8,
-                   kOpAtomic = 10, kAtomicAdd64 = 47;
-// Per-packet cache policy when CPV is set. The engines' UTCL1 default write policy is BYPASS, but
-// a FENCE / POLL with CPV clear still lands in an L2 the CUs of another XCD do not snoop; BYPASS
-// (or NOA) with CPV set makes the write / poll go to memory, which a system-scope CU load then
-// sees. COPY_LINEAR's npd DW carries the same codes in its src / dst cache-policy fields.
-constexpr uint32_t kCacheBypass = 3;
-constexpr uint32_t kCopyDwords = 7, kFenceDwords = 4, kPollDwords = 6, kAtomicDwords = 8;
-constexpr uint32_t kPollEqual = 3;
-
-// Packets are written at dword index `at` of the ring modulo its size (`mask` = ring dwords - 1): a
-// packet may straddle the end of the ring, so the ring never needs NOP padding.
-__device__ __forceinline__ void put_copy_linear(uint32_t *ring, uint64_t at, uint64_t mask,
-                                                uint64_t src, uint64_t dst, uint32_t bytes) {
-    ring[at & mask]       = kOpCopy | (kSubopCopyLinear << 8) | (1u << 28); // npd: DW2 has policies
-    ring[(at + 1) & mask] = bytes - 1;
-    ring[(at + 2) & mask] = (kCacheBypass << 18) | (kCacheBypass << 26); // dst [19:18], src [27:26]
-    ring[(at + 3) & mask] = (uint32_t) src;
-    ring[(at + 4) & mask] = (uint32_t) (src >> 32);
-    ring[(at + 5) & mask] = (uint32_t) dst;
-    ring[(at + 6) & mask] = (uint32_t) (dst >> 32);
-}
-
-// Writes v to addr after the packets before it. Like an atomic to another GPU, it holds the engine
-// for a round trip to the target (~4 us). CPV + L2 BYPASS: a CU polling addr must see this write.
-__device__ __forceinline__ void put_fence(uint32_t *ring, uint64_t at, uint64_t mask, uint64_t addr,
-                                          uint32_t v) {
-    ring[at & mask]       = kOpFence | (kCacheBypass << 24) | (1u << 28); // l2_policy, cpv
-    ring[(at + 1) & mask] = (uint32_t) addr;
-    ring[(at + 2) & mask] = (uint32_t) (addr >> 32);
-    ring[(at + 3) & mask] = v;
-}
-
-// The engine holds the queue until (dword at addr & cmp_mask) `func` ref, rereading memory every
-// `interval` and forever (retry count 0xfff). CPV + BYPASS: a CU's system-scope store must be
-// visible to the poll (e.g. a GEMM tile counter that gates the next COPY).
-__device__ __forceinline__ void put_poll_regmem(uint32_t *ring, uint64_t at, uint64_t mask,
-                                                uint64_t addr, uint32_t ref, uint32_t cmp_mask,
-                                                uint32_t func, uint32_t interval) {
-    ring[at & mask] = kOpPollRegmem | (func << 28) | (1u << 31) | (kCacheBypass << 20) |
-                      (1u << 24); // mem_poll, cpv
-    ring[(at + 1) & mask] = (uint32_t) addr & ~3u;
-    ring[(at + 2) & mask] = (uint32_t) (addr >> 32);
-    ring[(at + 3) & mask] = ref;
-    ring[(at + 4) & mask] = cmp_mask;
-    ring[(at + 5) & mask] = (0xfffu << 16) | (interval & 0xffff);
-}
-
-__device__ __forceinline__ void put_atomic_add64(uint32_t *ring, uint64_t at, uint64_t mask,
-                                                 uint64_t addr, uint64_t v) {
-    ring[at & mask]       = kOpAtomic | (kCacheBypass << 20) | (kAtomicAdd64 << 25);
-    ring[(at + 1) & mask] = (uint32_t) addr;
-    ring[(at + 2) & mask] = (uint32_t) (addr >> 32);
-    ring[(at + 3) & mask] = (uint32_t) v;
-    ring[(at + 4) & mask] = (uint32_t) (v >> 32);
-    ring[(at + 5) & mask] = ring[(at + 6) & mask] = ring[(at + 7) & mask] = 0;
-}
+#include "sdma/gfx1250/packets.cuh"
 #else
-// gfx950: SDMA 4.4, the packet layouts of the Linux vega10 / sdma_v4_4_2 headers
-// (vega10_sdma_pkt_open.h) and ROCr's gfx9 blit. The headers carry no cache-policy / CPV fields:
-// the engine's reads and writes go to memory, not to a CU's L2.
-constexpr uint32_t kOpCopy = 1, kSubopCopyLinear = 0, kOpFence = 5, kOpPollRegmem = 8,
-                   kOpAtomic = 10, kAtomicAdd64 = 47;
-constexpr uint32_t kCopyDwords = 7, kFenceDwords = 4, kPollDwords = 6, kAtomicDwords = 8;
-constexpr uint32_t kPollEqual = 3;
-
-// Packets are written at dword index `at` of the ring modulo its size (`mask` = ring dwords - 1): a
-// packet may straddle the end of the ring, so the ring never needs NOP padding (a zero dword is a
-// one-dword NOP that costs the engine about 2 us).
-// COPY_LINEAR: DW0 op [7:0] = 1, sub_op [15:8] = 0; DW1 count [29:0] = bytes - 1; DW2 parameter
-// (dst_sw [17:16], src_sw [25:24]) = 0; DW3-4 src; DW5-6 dst.
-__device__ __forceinline__ void put_copy_linear(uint32_t *ring, uint64_t at, uint64_t mask,
-                                                uint64_t src, uint64_t dst, uint32_t bytes) {
-    ring[at & mask]       = kOpCopy | (kSubopCopyLinear << 8);
-    ring[(at + 1) & mask] = bytes - 1;
-    ring[(at + 2) & mask] = 0;
-    ring[(at + 3) & mask] = (uint32_t) src;
-    ring[(at + 4) & mask] = (uint32_t) (src >> 32);
-    ring[(at + 5) & mask] = (uint32_t) dst;
-    ring[(at + 6) & mask] = (uint32_t) (dst >> 32);
-}
-
-// FENCE: writes the dword v to addr (4-byte aligned) after the packets before it. DW0 op = 5;
-// DW1-2 addr; DW3 data.
-__device__ __forceinline__ void put_fence(uint32_t *ring, uint64_t at, uint64_t mask, uint64_t addr,
-                                          uint32_t v) {
-    ring[at & mask]       = kOpFence;
-    ring[(at + 1) & mask] = (uint32_t) addr;
-    ring[(at + 2) & mask] = (uint32_t) (addr >> 32);
-    ring[(at + 3) & mask] = v;
-}
-
-// POLL_REGMEM: the engine holds the queue until (dword at addr & cmp_mask) `func` ref, rereading
-// memory every `interval` and forever (retry count 0xfff). DW0 op [7:0] = 8, hdp_flush [26] = 0,
-// func [30:28], mem_poll [31] = 1; DW1-2 addr (4-byte aligned); DW3 value; DW4 mask; DW5 interval
-// [15:0], retry_count [27:16].
-__device__ __forceinline__ void put_poll_regmem(uint32_t *ring, uint64_t at, uint64_t mask,
-                                                uint64_t addr, uint32_t ref, uint32_t cmp_mask,
-                                                uint32_t func, uint32_t interval) {
-    ring[at & mask]       = kOpPollRegmem | (func << 28) | (1u << 31);
-    ring[(at + 1) & mask] = (uint32_t) addr & ~3u;
-    ring[(at + 2) & mask] = (uint32_t) (addr >> 32);
-    ring[(at + 3) & mask] = ref;
-    ring[(at + 4) & mask] = cmp_mask;
-    ring[(at + 5) & mask] = (0xfffu << 16) | (interval & 0xffff);
-}
-
-// ATOMIC: DW0 op [7:0] = 10, loop [16] = 0, tmz [18] = 0, atomic_op [31:25] (47 = ADD64, the TC
-// opcode ROCr's gfx9 blit uses); DW1-2 addr (8-byte aligned); DW3-4 src data; DW5-6 cmp data; DW7
-// loop interval [12:0].
-__device__ __forceinline__ void put_atomic_add64(uint32_t *ring, uint64_t at, uint64_t mask,
-                                                 uint64_t addr, uint64_t v) {
-    ring[at & mask]       = kOpAtomic | (kAtomicAdd64 << 25);
-    ring[(at + 1) & mask] = (uint32_t) addr;
-    ring[(at + 2) & mask] = (uint32_t) (addr >> 32);
-    ring[(at + 3) & mask] = (uint32_t) v;
-    ring[(at + 4) & mask] = (uint32_t) (v >> 32);
-    ring[(at + 5) & mask] = ring[(at + 6) & mask] = ring[(at + 7) & mask] = 0;
-}
+#include "sdma/gfx950/packets.cuh"
 #endif
+
+namespace primus_turbo::sdma {
 
 // Everything a kernel needs to post on one queue. `w` (bytes, monotonic) lives in device memory
 // and only the posting kernels advance it. ring_bytes is a power of two.

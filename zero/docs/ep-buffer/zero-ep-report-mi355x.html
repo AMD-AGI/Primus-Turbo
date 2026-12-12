@@ -69,7 +69,7 @@
 <main>
 
 <h1>ZeroEP on gfx950：迁移、性能、显存与 CU 使用</h1>
-<div class="sub">分支 <code>feat/zero-ep-gfx950</code>（基于 <code>feat/zero-ep-buffer-gfx1250</code> 的 <code>c021a996</code>） · 8 × MI355X（gfx950，每卡 256 CU、8 个 XCD） · 2026-12-12</div>
+<div class="sub">分支 <code>feat/zero-ep-gfx950</code>（基于 <code>feat/zero-ep-buffer-gfx1250</code> 的 <code>c021a996</code>，之后合入 <code>f315ea83</code>，见 3.1） · 8 × MI355X（gfx950，每卡 256 CU、8 个 XCD） · 2026-12-12</div>
 
 <h2>1. 结论</h2>
 <div class="kpis">
@@ -79,7 +79,7 @@
   <div class="kpi"><div class="v neg">+5.0 GiB</div><div class="t">设备显存（EP8、T=8192、4 层）<br>27.5 vs 22.4 GiB；torch peak 相同（16.1 GiB）</div></div>
 </div>
 <ul>
-  <li><b>一份实现，两种架构。</b>gfx1250 和 gfx950 共用 <code>zero/csrc/ep/zero_ep.cu</code>（由 <code>zero_ep_gfx1250.cu</code> 改名）和同一套 host 代码。架构差异都收在新的 <code>zero/csrc/sdma/arch.cuh</code> 和 <code>sdma_queue.cuh</code> 里，包括：packet 编码、engine 选择、wave 宽度、等 store 完成的指令、doorbell 前的 release、等待后的 acquire、读 engine 写入数据所用的 load。gfx1250 路径在 MI355X 上能编译：16 个 kernel 里 12 个的 ISA 与原版逐字节相同，其余 4 个只有指令调度不同（见 8 节），需要在 MI455X 上复测。</li>
+  <li><b>一份实现，两种架构。</b>gfx1250 和 gfx950 共用 <code>zero/csrc/ep/</code> 里的 host 代码和 kernel（按功能分成 <code>common</code> / <code>dispatch</code> / <code>wait</code> / <code>combine</code>）。两种架构真正不同的部分单独成文件：<code>ep/&lt;arch&gt;/</code> 放调参、队列模型、post 和 expand，<code>sdma/&lt;arch&gt;/</code> 放 arch 原语和 SDMA packet（见 3.1）。gfx1250 路径在 MI355X 上能编译：16 个 kernel 里 12 个的 ISA 与基线 <code>f315ea83</code> 逐字节相同，其余 4 个只有指令调度和 LDS 布局不同（见 8 节），需要在 MI455X 上复测。</li>
   <li><b>gfx950 上每个 peer 一个 queue。</b>每条 xGMI 链路只推荐一个偶数 engine，kernel 写 doorbell 启动不了奇数 engine 上的 queue，而一个 engine 就能跑满一条链路（约 60 GB/s）。所以每个 rank 给每个 peer 建一个 queue，放在该链路的 engine 上，发送端和接收端的切片、到达字、元数据、combine 的切片都按 queue 所属的 peer 组织。</li>
   <li><b>两边都受链路带宽限制。</b>EP8、T=8192 时每个算子的跨卡数据约 57 MB/链路，SDMA 全互发实测下限 965 µs；ZeroEP 每个算子约 1.3 ms，DeepEP（80 CU，Primus 的 MI355X 配置）约 1.75 ms，给 DeepEP 128 CU 也只快 1.7%。</li>
   <li><b>一致性要专门处理。</b>MI355X 上 CU 的向量 L1 会缓存 uncached 内存（普通 load 下实测 200 次里 199 次读到旧值）。行宽不是 128 B 整数倍时，这会让边收边拷读到相邻行的旧数据。修复办法是 gfx950 上读 engine 写入的数据一律用 device scope（<code>sc1</code>）的 load。单测全过，4 卡、8 卡都跑。</li>
@@ -101,13 +101,29 @@
 
 <h2>3. 迁移：设计改动</h2>
 
-<h3>3.1 一份实现，一个小 arch 层</h3>
+<h3>3.1 一份实现，架构差异单独成文件</h3>
 <p>构建按单一架构进行：<code>setup.py</code> 只要 <code>GPU_ARCHS</code> 里有 gfx1250 或 gfx950，就构建 <code>primus_turbo.zero._C</code>，并把 <code>-DPRIMUS_TURBO_GFX1250</code> / <code>-DPRIMUS_TURBO_GFX950</code> 同时传给 host 和 device 编译。这样 host 端按与 kernel 相同的 wave 宽度计算 grid。Zero* collective GEMM（文件名带 <code>_gfx1250</code>，以及它的 binding）只在 gfx1250 构建中编译。<code>zero/build.sh</code> 读 <code>GPU_ARCHS</code>，默认仍是 gfx1250。</p>
+<p>源码按“共用的留一份、不同的按架构分文件、调参项集中”组织（仍是一个编译单元，<code>zero_ep.cu</code> 编译约 5 s）。改 <code>ep/&lt;arch&gt;/</code>、<code>sdma/&lt;arch&gt;/</code> 下的文件只影响该架构；改共用文件则两种架构都受影响。共用代码里已经没有按架构的分支：组合并的两处选择（combine_final 是否循环、是否只读 token 去过的 rank 的行）改成了调参开关，两种架构都能安全地切换。</p>
+<div class="scroll"><table>
+  <tr><th class="l">文件</th><th class="l">内容</th></tr>
+  <tr><td class="l"><code>ep/zero_ep.cu</code></td><td class="l">设计说明和文件索引、<code>Engine</code>（buffer、队列）、launch、API</td></tr>
+  <tr><td class="l"><code>ep/common.cuh</code></td><td class="l">常量、buffer 布局、<code>Args</code>、控制字和代际协议、block scan、release</td></tr>
+  <tr><td class="l"><code>ep/dispatch.cuh</code></td><td class="l">route；post 的公共部分（count 矩阵、overflow），再调用 <code>post_rows</code>；wait 的 local copy</td></tr>
+  <tr><td class="l"><code>ep/wait.cuh</code></td><td class="l">wait_kernel（expand 的公共部分，再调用 <code>expand_rows</code>）、counts、permuted probs</td></tr>
+  <tr><td class="l"><code>ep/combine.cuh</code></td><td class="l">combine reduce + post、combine final</td></tr>
+  <tr><td class="l"><code>ep/&lt;arch&gt;/tuning.cuh</code></td><td class="l">该架构的全部调参项：<code>kWaitThreads</code>，wait 的 expand / local copy / combine_final 占多少 CU，<code>kFinalLoops</code>、<code>kFinalTokenRanks</code>、<code>kCopyUnroll</code>、<code>kReduceChunks</code>、<code>kReduceRows</code>、<code>kRedTok</code>、<code>kPostWin</code>、<code>kPhaseTok</code>（gfx950 另有 <code>kProgressFences</code>）</td></tr>
+  <tr><td class="l"><code>ep/&lt;arch&gt;/queues.cuh</code></td><td class="l">队列模型（哪些 queue 服务哪些 rank）和建队列；gfx950 的进度字</td></tr>
+  <tr><td class="l"><code>ep/&lt;arch&gt;/post.cuh</code></td><td class="l"><code>post_rows</code>：一个 queue 发哪些行、按什么顺序、怎么通知到达</td></tr>
+  <tr><td class="l"><code>ep/&lt;arch&gt;/expand.cuh</code></td><td class="l"><code>expand_rows</code>：wait 怎么判断行已到、怎么拷出</td></tr>
+  <tr><td class="l"><code>sdma/arch.cuh</code>、<code>sdma/&lt;arch&gt;/arch.cuh</code></td><td class="l">wave 宽度、等 store、doorbell 前的 release、等待后的 acquire、读写 engine 数据的 load / store</td></tr>
+  <tr><td class="l"><code>sdma/&lt;arch&gt;/packets.cuh</code></td><td class="l">SDMA packet 编码（<code>sdma_queue.cuh</code> 按架构 include）</td></tr>
+</table></div>
+<p>基线后来的两个 CU 优化（<code>c8d66b67</code>、<code>fe028ab3</code>：wait 的 expand 和 local copy 用 512 线程的 block，只占 5/8 的 CU）是按 wave32 下每个 CU 16 个 wave 调出来的，合入后只放在 <code>ep/gfx1250/tuning.cuh</code>。gfx950 仍用本报告测过的值（256 线程，wait 和 final 占一半 CU，local copy 不设上限），在 MI355X 上重新调是下一步。合入和拆分之后在 MI355X 上重跑了单测（1、2、4、8 卡和两 rank 共用一张卡全部通过）和 campaign4 的全部 op 级、端到端配置：端到端校验和逐位一致，显存不变，延迟在噪声范围内（±1%），所以本报告的数字仍然适用。调参从 <code>ep/&lt;arch&gt;/tuning.cuh</code> 开始，试过什么记在 <code>agent/historical_experience/&lt;arch&gt;/zero_ep/hip/tips.md</code>。</p>
 <div class="scroll"><table>
   <tr><th class="l">差异</th><th class="l">gfx1250（不变）</th><th class="l">gfx950</th></tr>
   <tr><td>packet</td><td class="l">SDMA 7.x：COPY_LINEAR 带 npd 和 src/dst cache policy，FENCE / POLL 带 L2 policy 和 cpv，ATOMIC 带 cache policy</td><td class="l">SDMA 4.4（vega10 / sdma_v4_4_2 头文件）：COPY_LINEAR 头 <code>op=1</code>、DW2=0；FENCE 头 <code>op=5</code>；POLL_REGMEM <code>op=8 | func&lt;&lt;28 | mem_poll</code>；ATOMIC <code>op=10 | ADD64(47)&lt;&lt;25</code>；都没有 cache-policy 位。仍然是紧凑排列，不用 0 dword 填充</td></tr>
   <tr><td>engine 与 queue</td><td class="l">queue i 在 engine i % 16，每个 queue 发给所有接收方</td><td class="l">按 peer 绑定：每个 peer 有 <code>num_queues</code> 个 queue（默认 1），放在该链路推荐的偶数 engine 上（<code>link_engine</code>，读 <code>RecSdmaEngIdMask</code>）；同卡或单 rank 时用 PCIe engine 0。建队列失败时报出 engine 号和 KFD 给的每 engine queue 数</td></tr>
-  <tr><td>wave</td><td class="l">wave32（<code>kittens::laneid/warpid</code>）</td><td class="l">wave64：<code>zero_arch::kWave / lane_id / wave_id</code>，修了 expand 里 <code>(uint32_t)__ballot</code> 的掩码拼接、combine post 里“每个 wave 的 token 正好一个 32 位字”的假设</td></tr>
+  <tr><td>wave</td><td class="l">wave32</td><td class="l">wave64：<code>zero_arch::kWave / lane_id / wave_id</code>，修了 expand 里 <code>(uint32_t)__ballot</code> 的掩码拼接、combine post 里“每个 wave 的 token 正好一个 32 位字”的假设</td></tr>
   <tr><td>等 store 完成</td><td class="l"><code>s_wait_storecnt 0</code></td><td class="l"><code>s_waitcnt vmcnt(0)</code></td></tr>
   <tr><td>doorbell 前</td><td class="l">system-scope release</td><td class="l">只等 store 完成：engine 读的、本 kernel 内由 CU 写的数据（ring、metadata、partial 行）都是 uncached；system release 会对本 XCD 的 L2 做 <code>buffer_wbl2</code>，每个 doorbell 一次</td></tr>
   <tr><td>读 engine 写的数据</td><td class="l">普通 load + 等待后 device-scope acquire</td><td class="l">device scope（<code>sc1</code>）load，绕过 L1：行用 raw buffer load（<code>EngineRows</code>），metadata 和 prob 梯度用 4 B atomic load；等待后只加编译器屏障</td></tr>
@@ -297,7 +313,7 @@
 <div class="scroll"><table>
   <tr><th class="l">wait / final 的 CU 上限</th><th>四个算子合计 µs/层</th><th>CU·ms/层</th><th>运行期间平均占用 CU</th></tr>
   <tr><td>256 / 不限（MI455X 的做法）</td><td>5379</td><td>1178</td><td>237</td></tr>
-  <tr class="z"><td><b>128 / 128（默认：<code>waiting_cus</code> = CU 数的一半）</b></td><td><b>5274</b></td><td><b>704</b></td><td><b>143</b></td></tr>
+  <tr class="z"><td><b>128 / 128（默认：<code>wait_expand_cus</code> / <code>final_cus</code> = CU 数的一半，<code>ep/gfx950/tuning.cuh</code>）</b></td><td><b>5274</b></td><td><b>704</b></td><td><b>143</b></td></tr>
   <tr><td>64 / 64</td><td>5628</td><td>492</td><td>94</td></tr>
   <tr><td>32 / 32</td><td>6076</td><td>382</td><td>68</td></tr>
 </table></div>
@@ -321,7 +337,7 @@
 
 <h2>8. 已知问题和没解决的风险</h2>
 <ul>
-  <li><b>gfx1250 需要在 MI455X 上复测。</b>gfx1250 路径在 MI355X 上能编译。和原版逐个 kernel 比较 ISA：local_copy、counts、release、permuted_probs 以及 8 个 combine_final 共 12 个完全相同；wait_kernel 有 8 条指令不同（操作数顺序，一处 mad 换成了 shift）；dispatch、replay、combine 的差别都来自等价的整数表达式（结合顺序、<code>nsw</code>），导致寄存器分配和调度不同。语义上应该没变化，但单测和 op 级 bench 都要在 MI455X 上重跑。</li>
+  <li><b>gfx1250 需要在 MI455X 上复测。</b>gfx1250 路径在 MI355X 上能编译。和基线 <code>f315ea83</code> 逐个 kernel 比较 ISA：local_copy、counts、release、permuted_probs 以及 8 个 combine_final 共 12 个完全相同；dispatch、replay、wait、combine 不同。差别来自等价的整数表达式（结合顺序、<code>nsw</code>）、post 的共享数组拆到两个函数里以后 LDS 布局变了、expand 里 lane 号只算一次、wait 的 block 0 多一个冗余的 queue 号比较，导致寄存器分配和调度不同。语义上应该没变化，但单测和 op 级 bench 都要在 MI455X 上重跑。</li>
   <li><b>engine 和 queue 的数量限制。</b>KFD 给每个 engine 8 个用户 queue，由同一张卡上的所有进程共享，ROCr 自己的拷贝也会占用，所以必须设 <code>HSA_ENABLE_SDMA=0</code>。ZeroEP 每个 pool 配置、每条链路占 1 个；配置相同的 pool 共用 queue，每多一种配置就多占一套。建队列失败时会报出 engine 号。奇数 engine 不能由 kernel 启动（ROCM-32598），所以每条链路只能用一个 engine，好在实测一个 engine 已经跑满链路。</li>
   <li><b>一致性依赖实测的硬件行为。</b>
     <ul>
