@@ -68,6 +68,9 @@ from primus_turbo.flydsl.mega.gfx1250.prims import (
 
 AG_FLAG_REGION = 0
 AG_HEAD_FLAG_REGION = 2
+# The flag of piece (src, chunk) is at src * MAX_CHUNKS + chunk whatever the call's chunk count: a peer
+# one call ahead with another count must not raise the flag of a different piece than it sends.
+MAX_CHUNKS = 64
 
 
 def _addr(p):
@@ -123,8 +126,9 @@ def _ag_tile(
     seg_swizzle: int = 0,
     HEAD: int = 0,
     i64_head_flags=None,
+    FLAG_STRIDE: int = MAX_CHUNKS,
 ):
-    """Tile ``pid`` of the gathered GEMM. A peer's rows wait for flags ``(src * CHUNKS + chunk) * SPLIT +
+    """Tile ``pid`` of the gathered GEMM. A peer's rows wait for flags ``(src * FLAG_STRIDE + chunk) * SPLIT +
     [0, SPLIT)`` to reach ``i64_epoch`` (``CHUNKS`` pieces of ``M / CHUNKS`` rows per rank, each
     published in ``SPLIT`` parts), then come from ``i64_bank``. ``seg_swizzle`` keeps the GROUP_M
     super-tiles inside each arrival segment (the own rows, then each chunk of every peer): a group
@@ -184,7 +188,7 @@ def _ag_tile(
         mb_src = own.select(lm, head.select(r // fx.Int32(peers), mb_t))
         flag_base = head.select(i64_head_flags, i64_flags)
         flag_idx = head.select(
-            (src * fx.Int32(HEAD) + mb_src) * fx.Int32(SPLIT) + tid, src * fx.Int32(CHUNKS) + chunk
+            (src * fx.Int32(HEAD) + mb_src) * fx.Int32(SPLIT) + tid, src * fx.Int32(FLAG_STRIDE) + chunk
         )
         waiters = head.select(fx.Int32(SPLIT), fx.Int32(1))
         if (tid < waiters) & (lm >= fx.Int32(mb_local)):
@@ -199,7 +203,7 @@ def _ag_tile(
         if (tid < fx.Int32(SPLIT)) & (lm >= fx.Int32(mb_local)):
             spin_until_flag_reaches(
                 i64_flags,
-                (src * fx.Int32(CHUNKS) + chunk) * fx.Int32(SPLIT) + tid,
+                (src * fx.Int32(FLAG_STRIDE) + chunk) * fx.Int32(SPLIT) + tid,
                 i64_epoch,
                 "sys",
                 RANK,
@@ -538,6 +542,7 @@ def _launch_ag_gemm_cu(
                 issue_first,
                 lds_cosched,
                 "ag_gemm_cu",
+                FLAG_STRIDE=M // tile_m,
             )
 
     ag_gemm_cu(arg_c, arg_a, arg_b, i64_heaps, i64_bank_off, i64_bank, i64_flags, i64_epoch).launch(
@@ -623,7 +628,7 @@ def ag_gemm_sdma(
     assert 0 <= head < mb_local and (mb_local - head) % chunks == 0, (
         f"M / tile_m - head = {mb_local - head} must be a positive multiple of chunks = {chunks}"
     )
-    assert R * chunks <= 1 << 15
+    assert 1 <= chunks <= MAX_CHUNKS and R * MAX_CHUNKS <= 1 << 15
     if head:
         assert num_push > 0 and tile_m % split == 0 and R * head * split <= 1 << 15
 
@@ -675,7 +680,7 @@ def ag_gemm_sdma(
             [pusher.bank_addr(p, epoch) + off for p in pusher.peers],
             a.data_ptr() + head_bytes + c * chunk_bytes,
             chunk_bytes,
-            [pusher.flag_addr(p, AG_FLAG_REGION) + (rank * chunks + c) * 8 for p in pusher.peers],
+            [pusher.flag_addr(p, AG_FLAG_REGION) + (rank * MAX_CHUNKS + c) * 8 for p in pusher.peers],
         )
     pusher.join()
     return out

@@ -25,6 +25,7 @@ import argparse
 import os
 import subprocess
 import sys
+import time
 from datetime import timedelta
 
 import pytest
@@ -86,13 +87,16 @@ def _ops(call=0):
 
 
 def _poison_banks(group):
-    """Both banks of every Zero* workspace (the backends share them) filled with bf16 NaN."""
+    """Both banks of every Zero* workspace (the backends share them) filled with bf16 NaN, then read
+    back, so the poisoned lines also sit clean in this GPU's caches when the copies land."""
     from primus_turbo.zero.collective_gemm import _WORKSPACES
 
     torch.cuda.synchronize()
     dist.barrier(group=group)
     for ws in _WORKSPACES.values():
-        ws.banks().view(torch.int16).fill_(0x7FC0)
+        banks = ws.banks().view(torch.int16)
+        banks.fill_(0x7FC0)
+        assert banks.eq(0x7FC0).all().item()
     torch.cuda.synchronize()
     dist.barrier(group=group)
 
@@ -155,6 +159,57 @@ def check_back_to_back(group, failures, M=512, N=1024, K=1024, calls=8, sync_eac
             _close_rs(out, *_reference(*operands, rank, M), failures, tag)
 
 
+def check_flag_alias(group, failures, op, rep=0, M=512, N=1024, K=1024):
+    """Ranks out of step with the chunk count changing (three ranks or more). Rank 1 runs two calls
+    ahead, pushes only, the second with two chunks after one, while rank 0 still waits in the first
+    call for rank 2, which posts only once rank 0 has looked whether its GEMM finished. Were the
+    flag of piece (src, c) at src * chunks + c, rank 1's flag (1, 0) of the two-chunk call would be
+    rank 2's flag of the one-chunk call and release rank 0 before rank 2's rows are there."""
+    n, rank = group.size(), group.rank()
+    tag = f"flag alias {op} rep {rep}"
+    store = dist.distributed_c10d._get_default_store()
+    key = f"zero_flag_alias/{op}/{rep}"
+    ops = _ops(rep)
+    b = _randn(N, K, seed=7, scale=K**-0.5)
+    rows = _ag_rows(n, M, K, 3000 + rep)
+    a, bs = _operands(n, M, N, K, 4000 + rep)
+
+    def call(chunks, parts):
+        if op == "ag":
+            return ops.zero_ag_gemm(rows[rank], b, group, chunks=chunks, parts=parts)
+        return ops.zero_gemm_rs(a[rank], bs[rank], group, chunks=chunks, parts=parts)
+
+    call(1, "all")
+    _poison_banks(group)
+    if rank == 0:
+        out = call(1, "all")
+        done = torch.cuda.Event()
+        done.record()
+        call(2, "comm")
+        store.wait([f"{key}/ahead"])
+        time.sleep(0.5)
+        early = done.query()
+        store.set(f"{key}/looked", "1")
+        torch.cuda.synchronize()
+        if early:
+            failures.append(f"{tag}: the GEMM finished before rank 2 posted its pieces")
+        # every rank's comm-only AG pushes its real rows; an RS peer's comm-only push sends an unwritten stage
+        if op == "ag":
+            _close(out, torch.cat(rows).float() @ b.float().t(), failures, tag)
+    elif rank == 1:
+        call(1, "comm")
+        call(2, "comm")
+        torch.cuda.synchronize()
+        store.set(f"{key}/ahead", "1")
+    else:
+        if rank == 2:
+            store.wait([f"{key}/looked"])
+        call(1, "comm")
+        call(2, "comm")
+    torch.cuda.synchronize()
+    dist.barrier(group=group)
+
+
 def run_suite(quick, share_gpu):
     group = dist.group.WORLD
     failures = []
@@ -182,6 +237,10 @@ def run_suite(quick, share_gpu):
         rs(M=2048, N=512, K=2048, chunks=8)
         ag(M=1024, N=2048, K=1024, chunks=4)
         rs(M=1024, N=2048, K=1024, chunks=4)
+        if group.size() >= 3:
+            for rep in range(2):
+                check_flag_alias(group, failures, "ag", rep)
+                check_flag_alias(group, failures, "rs", rep)
     if not quick and not share_gpu:
         # the workspace regrows between shapes; large calls; banks poisoned before every call
         ag(M=4096, N=4096, K=4096, repeats=2)

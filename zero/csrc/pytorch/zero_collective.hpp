@@ -23,12 +23,22 @@ namespace primus_turbo::pytorch::zero_collective {
 // (primus_turbo.zero.collective_gemm).
 class Poster {
 public:
-    Poster(const std::string &owner, int64_t num_queues);
+    Poster(const std::string &owner, int64_t num_queues, int64_t first_engine);
     ~Poster();
 
+    // Piece c of peer j from src + j * src_peer_stride + c * chunk_bytes, gated on counters
+    // (0: none) reaching counter_target.
     void post(int64_t chunks, int64_t src, int64_t src_peer_stride, int64_t chunk_bytes,
               const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags, int64_t counters,
               int64_t counter_target, int64_t flag_value);
+    // A zero_collective::Push with one entry per peer in each list. defer: kept for the next
+    // post_pieces of another poster that names this one as `pair`, which launches both at once
+    // (this one's first).
+    void post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<int64_t> &srcs,
+                     const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags,
+                     const std::vector<int64_t> &polls, int64_t poll_ref, bool poll_ge,
+                     int64_t flag_value, int64_t blocks, const std::vector<int64_t> &order_rot,
+                     bool defer, Poster *pair);
     void join();
     // (engine read pointer, published write pointer, completed post) per queue; waits on nothing.
     std::vector<std::vector<int64_t>> queue_state() const;
@@ -36,7 +46,10 @@ public:
     void                              destroy();
 
 private:
-    primus_turbo::zero_collective::Poster *poster_ = nullptr;
+    primus_turbo::zero_collective::Poster *poster_   = nullptr;
+    bool                                   deferred_ = false;
+    primus_turbo::zero_collective::Push    pending_{};
+    uint32_t                               pending_flag_ = 0;
 };
 
 // The Zero* GEMMs on the current stream, bf16 in and out, b [N, K]. `tile` is
@@ -62,6 +75,17 @@ void gemm_rs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
              const std::optional<at::Tensor> &stage, int64_t bank, int64_t flags, int64_t counters,
              int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
              const std::vector<int64_t> &tile);
+
+// out [M, N] = a2a(a [R * M, K]) @ b [N, R * K]^T, the peers' columns from `bank`.
+void a2a_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,
+              int64_t flags, int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
+              bool stagger, const std::vector<int64_t> &tile);
+
+// a [M, K] @ b [R * N, K]^T: the own columns into out [R * M, N] at row rank * M, the peers' into
+// `stage` [(R - 1) * M, N] (unused when R == 1).
+void gemm_a2a(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
+              const std::optional<at::Tensor> &stage, int64_t counters, int64_t num_ranks,
+              int64_t rank, int64_t chunks, const std::vector<int64_t> &tile);
 
 } // namespace primus_turbo::pytorch::zero_collective
 

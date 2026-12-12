@@ -24,6 +24,11 @@ SKIP_RELATIVE_PATHS = {
     Path("primus_turbo/_build_info.py"),
 }
 
+# Vendored copies kept byte-identical to upstream.
+SKIP_RELATIVE_DIRS = {
+    Path("zero/csrc/hipkittens"),
+}
+
 SKIP_DIR_NAMES = {
     "3rdparty",
     ".git",
@@ -206,7 +211,7 @@ def should_skip_file(path: Path) -> bool:
     except ValueError:
         return False
 
-    if rel in SKIP_RELATIVE_PATHS:
+    if rel in SKIP_RELATIVE_PATHS or any(rel.is_relative_to(d) for d in SKIP_RELATIVE_DIRS):
         return True
 
     return any(part in SKIP_DIR_NAMES for part in rel.parts)

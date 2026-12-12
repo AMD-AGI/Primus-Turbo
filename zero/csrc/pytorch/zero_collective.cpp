@@ -134,8 +134,71 @@ void gemm_rs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
     zc::gemm_rs(args, to_tile(tile), at::cuda::getCurrentCUDAStream());
 }
 
-Poster::Poster(const std::string &owner, int64_t num_queues) {
-    poster_ = zc::create(owner, (int) num_queues);
+void a2a_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,
+              int64_t flags, int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
+              bool stagger, const std::vector<int64_t> &tile) {
+    PRIMUS_TURBO_CHECK(num_ranks >= 1 && num_ranks <= zc::kMaxPeers + 1, "num_ranks=", num_ranks);
+    PRIMUS_TURBO_CHECK(a.dim() == 2 && b.dim() == 2, "a and b must be matrices");
+    const int64_t rows = a.size(0), K = a.size(1), N = b.size(0);
+    PRIMUS_TURBO_CHECK(rows % num_ranks == 0, "a has ", rows, " rows, not a multiple of ",
+                       num_ranks, " ranks");
+    const int64_t M = rows / num_ranks;
+    check_matrix(a, "a", rows, K);
+    check_matrix(b, "b", N, num_ranks * K);
+    check_matrix(out, "out", M, N);
+    PRIMUS_TURBO_CHECK(rows < (1ll << 31) && N < (1ll << 31) && num_ranks * K < (1ll << 31),
+                       "dimensions must be below 2^31");
+    PRIMUS_TURBO_CHECK(epoch >= 0 && epoch < (1ll << 32), "epoch=", epoch);
+    zc::A2aGemmArgs args{};
+    args.a       = a.data_ptr();
+    args.b       = b.data_ptr();
+    args.out     = out.data_ptr();
+    args.bank    = addr<void>(bank);
+    args.flags   = addr<uint64_t>(flags);
+    args.epoch   = (uint64_t) epoch;
+    args.M       = (int) M;
+    args.N       = (int) N;
+    args.K       = (int) K;
+    args.R       = (int) num_ranks;
+    args.rank    = (int) rank;
+    args.chunks  = (int) chunks;
+    args.stagger = stagger;
+    zc::a2a_gemm(args, to_tile(tile), at::cuda::getCurrentCUDAStream());
+}
+
+void gemm_a2a(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
+              const std::optional<at::Tensor> &stage, int64_t counters, int64_t num_ranks,
+              int64_t rank, int64_t chunks, const std::vector<int64_t> &tile) {
+    int64_t M, NR, K;
+    check_operands(a, b, M, NR, K);
+    PRIMUS_TURBO_CHECK(num_ranks >= 1 && num_ranks <= zc::kMaxPeers + 1, "num_ranks=", num_ranks);
+    PRIMUS_TURBO_CHECK(NR % num_ranks == 0, "b has ", NR, " rows, not a multiple of ", num_ranks,
+                       " ranks");
+    const int64_t N = NR / num_ranks;
+    check_matrix(out, "out", num_ranks * M, N);
+    void *stage_ptr = nullptr;
+    if (num_ranks > 1) {
+        PRIMUS_TURBO_CHECK(stage.has_value(), "zero_gemm_a2a: no staging buffer");
+        check_matrix(*stage, "stage", (num_ranks - 1) * M, N);
+        stage_ptr = stage->data_ptr();
+    }
+    zc::GemmA2aArgs args{};
+    args.a        = a.data_ptr();
+    args.b        = b.data_ptr();
+    args.out      = out.data_ptr();
+    args.stage    = stage_ptr;
+    args.counters = const_cast<uint64_t *>(addr<uint64_t>(counters));
+    args.M        = (int) M;
+    args.N        = (int) N;
+    args.K        = (int) K;
+    args.R        = (int) num_ranks;
+    args.rank     = (int) rank;
+    args.chunks   = (int) chunks;
+    zc::gemm_a2a(args, to_tile(tile), at::cuda::getCurrentCUDAStream());
+}
+
+Poster::Poster(const std::string &owner, int64_t num_queues, int64_t first_engine) {
+    poster_ = zc::create(owner, (int) num_queues, (int) first_engine);
 }
 
 Poster::~Poster() {
@@ -160,23 +223,69 @@ void Poster::post(int64_t chunks, int64_t src, int64_t src_peer_stride, int64_t 
                            counter_target < (1ll << 32) && flag_value >= 0 &&
                            flag_value < (1ll << 32),
                        "bad src_peer_stride, counter_target or flag_value");
-    zc::Push p{};
-    p.num_peers       = (int) dsts.size();
-    p.chunks          = (int) chunks;
-    p.src             = (uint64_t) src;
-    p.src_peer_stride = (uint64_t) src_peer_stride;
-    p.chunk_bytes     = (uint64_t) chunk_bytes;
+    std::vector<int64_t> srcs, polls;
     for (size_t j = 0; j < dsts.size(); j++) {
+        srcs.push_back(src + (int64_t) j * src_peer_stride);
+        polls.push_back(counters);
+    }
+    post_pieces(chunks, chunk_bytes, srcs, dsts, flags, polls, counter_target, false, flag_value, 0,
+                {}, false, nullptr);
+}
+
+void Poster::post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<int64_t> &srcs,
+                         const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags,
+                         const std::vector<int64_t> &polls, int64_t poll_ref, bool poll_ge,
+                         int64_t flag_value, int64_t blocks, const std::vector<int64_t> &order_rot,
+                         bool defer, Poster *pair) {
+    PRIMUS_TURBO_CHECK(poster_ != nullptr, "poster destroyed");
+    PRIMUS_TURBO_CHECK(!deferred_, "this poster holds a deferred post");
+    PRIMUS_TURBO_CHECK(!(defer && pair), "a deferred post cannot take a pair");
+    PRIMUS_TURBO_CHECK(pair == nullptr || (pair != this && pair->deferred_ && pair->poster_),
+                       "pair: another poster holding a deferred post");
+    PRIMUS_TURBO_CHECK(srcs.size() == dsts.size() && flags.size() == dsts.size() &&
+                           polls.size() == dsts.size() && !dsts.empty() &&
+                           dsts.size() <= (size_t) zc::kMaxPeers,
+                       "one source, destination, flag and poll per peer, at most ", zc::kMaxPeers);
+    PRIMUS_TURBO_CHECK(poll_ref >= 0 && poll_ref < (1ll << 32) && flag_value >= 0 &&
+                           flag_value < (1ll << 32),
+                       "bad poll_ref or flag_value");
+    zc::Push p{};
+    p.num_peers   = (int) dsts.size();
+    p.chunks      = (int) chunks;
+    p.chunk_bytes = (uint64_t) chunk_bytes;
+    for (size_t j = 0; j < dsts.size(); j++) {
+        p.src[j]  = (uint64_t) srcs[j];
         p.dst[j]  = (uint64_t) dsts[j];
         p.flag[j] = (uint64_t) flags[j];
+        p.poll[j] = (uint64_t) polls[j];
     }
-    p.counters       = (uint64_t) counters;
-    p.counter_target = (uint32_t) counter_target;
-    zc::post(poster_, p, (uint32_t) flag_value, at::cuda::getCurrentCUDAStream());
+    p.poll_ref = (uint32_t) poll_ref;
+    p.poll_ge  = poll_ge;
+    PRIMUS_TURBO_CHECK(blocks >= 0 && blocks < (1ll << 31), "blocks=", blocks);
+    PRIMUS_TURBO_CHECK(order_rot.empty() || order_rot.size() == dsts.size(),
+                       "order_rot: one per peer or none");
+    p.blocks   = (uint32_t) blocks;
+    p.per_link = !order_rot.empty();
+    for (size_t j = 0; j < order_rot.size(); j++) {
+        PRIMUS_TURBO_CHECK(order_rot[j] >= 0 && order_rot[j] < (int64_t) dsts.size(), "order_rot");
+        p.order_rot[j] = (int) order_rot[j];
+    }
+    if (defer) {
+        pending_      = p;
+        pending_flag_ = (uint32_t) flag_value;
+        deferred_     = true;
+    } else if (pair != nullptr) {
+        pair->deferred_ = false;
+        zc::post_pair(pair->poster_, pair->pending_, pair->pending_flag_, poster_, p,
+                      (uint32_t) flag_value, at::cuda::getCurrentCUDAStream());
+    } else {
+        zc::post(poster_, p, (uint32_t) flag_value, at::cuda::getCurrentCUDAStream());
+    }
 }
 
 void Poster::join() {
     PRIMUS_TURBO_CHECK(poster_ != nullptr, "poster destroyed");
+    PRIMUS_TURBO_CHECK(!deferred_, "join with a deferred post outstanding");
     zc::join(poster_, at::cuda::getCurrentCUDAStream());
 }
 

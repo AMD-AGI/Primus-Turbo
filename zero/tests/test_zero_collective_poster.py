@@ -35,8 +35,8 @@ class _Poster:
     """The poster with its post count, so that a wait can time out with the queues' state instead of
     hanging the stream."""
 
-    def __init__(self, name, num_queues=8):
-        self.poster = _module().Poster(f"test_zero_collective_poster/{name}", num_queues)
+    def __init__(self, name, num_queues=8, first_engine=0):
+        self.poster = _module().Poster(f"test_zero_collective_poster/{name}", num_queues, first_engine)
         self.posts = 0
 
     def post(self, src, chunks, chunk_bytes, dst, flags, value, src_peer_stride=0, counters=None, add=0):
@@ -167,6 +167,46 @@ def test_join_orders_source_reuse():
     src.zero_()
     poster.join()
     assert torch.equal(dst, want.expand(3, -1))
+
+
+def test_pair():
+    """A deferred post and another poster's post that names it as pair go in one launch, each on its
+    own queues and with its own post count; single posts before and after keep the counts in step."""
+    chunk = 65_552
+    first = _Poster("pair_first", 3)
+    second = _Poster("pair_second", 2, first_engine=3)
+
+    def pieces(poster, peers, chunks, seed, value, **kw):
+        src = _bytes(peers, chunks * chunk, seed=seed)
+        dst = torch.zeros_like(src)
+        flags = torch.zeros(peers, chunks, dtype=torch.int64, device="cuda")
+        poster.poster.post_pieces(
+            chunks,
+            chunk,
+            [s.data_ptr() for s in src],
+            [d.data_ptr() for d in dst],
+            [f.data_ptr() for f in flags],
+            [0] * peers,
+            0,
+            False,
+            value,
+            **kw,
+        )
+        poster.posts += 1
+        return src, dst, flags, value
+
+    landed = [pieces(first, 2, 3, 300, 1)]
+    for i in range(3):
+        landed.append(pieces(first, 3, 2, 301 + i, 2 + i, defer=True))
+        with pytest.raises(RuntimeError):
+            first.poster.join()
+        landed.append(pieces(second, 3, 4, 311 + i, 12 + i, pair=first.poster))
+    landed.append(pieces(second, 1, 1, 320, 20))
+    first.join()
+    second.join()
+    for src, dst, flags, value in landed:
+        assert torch.equal(dst, src)
+        assert (flags == value).all()
 
 
 def test_stream_join():

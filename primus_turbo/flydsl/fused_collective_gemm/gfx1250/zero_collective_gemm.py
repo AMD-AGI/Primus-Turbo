@@ -48,7 +48,6 @@ from primus_turbo.zero.collective_gemm import (
     AG_FLAG_REGION,
     AG_HEAD_FLAG_REGION,
     DEFAULT_NUM_QUEUES,
-    FLAGS_PER_REGION,
     MAX_CHUNKS,
     RS_FLAG_REGION,
     get_zero_pusher,
@@ -57,10 +56,11 @@ from primus_turbo.zero.collective_gemm import (
 
 __all__ = ["zero_ag_gemm", "zero_collective_available", "zero_gemm_rs"]
 
-assert (AG_FLAG_REGION, RS_FLAG_REGION, AG_HEAD_FLAG_REGION) == (
+assert (AG_FLAG_REGION, RS_FLAG_REGION, AG_HEAD_FLAG_REGION, MAX_CHUNKS) == (
     _ag.AG_FLAG_REGION,
     _rs.RS_FLAG_REGION,
     _ag.AG_HEAD_FLAG_REGION,
+    _ag.MAX_CHUNKS,
 )
 
 
@@ -94,7 +94,7 @@ def zero_ag_gemm(
     M, N, K, tile_k, out = _ag._check_args(a, b, out, group, tile_m, tile_k)
     R, rank = group.size(), group.rank()
     assert (M // tile_m) % chunks == 0, f"M={M} must be a multiple of chunks * tile_m = {chunks * tile_m}"
-    assert R * chunks <= FLAGS_PER_REGION
+    assert 1 <= chunks <= MAX_CHUNKS
 
     pusher = get_zero_pusher(group, _ag.ag_gemm_sdma_bank_bytes(M, K, R), num_queues)
     epoch = pusher.begin() if parts != "gemm" else pusher.epoch
@@ -173,7 +173,7 @@ def zero_gemm_rs(
     if chunks is None:
         chunks = _rs.default_rs_chunks(M, K, tile_m)
     assert M % (chunks * tile_m) == 0, f"M={M} must be a multiple of chunks * tile_m = {chunks * tile_m}"
-    assert R * chunks <= FLAGS_PER_REGION and chunks <= MAX_CHUNKS
+    assert 1 <= chunks <= MAX_CHUNKS
 
     pusher = get_zero_pusher(group, _rs.gemm_rs_bank_bytes(M, N, R), num_queues)
     epoch = pusher.begin() if parts != "gemm" else pusher.epoch

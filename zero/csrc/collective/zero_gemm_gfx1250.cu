@@ -17,11 +17,6 @@ namespace {
 
 using namespace gemm_tile;
 
-// The first is the default, FlyDSL gemm_nt_tile's geometry; the second the HipKittens ladder's,
-// for small shapes and debugging.
-using Tile256 = TileConfig<256, 256, 32, 4, 2>;
-using Tile64  = TileConfig<64, 64, 32, 2, 2>;
-
 template <class Cfg> GemmTile tile_of() {
     return {Cfg::kTileM, Cfg::kTileN, Cfg::kTileK, Cfg::kWarpsM, Cfg::kWarpsN};
 }
@@ -53,10 +48,12 @@ template <class... Cfgs> struct Registry {
     }
 };
 
-using Tiles = Registry<Tile256, Tile64>;
+using Tiles = Registry<TileConfig>;
 
 template <class Cfg, class Schedule, class Epilogue>
 void launch(const Schedule &s, const Epilogue &e, const void *b, int N, int K, hipStream_t stream) {
+    PRIMUS_TURBO_CHECK(K % Cfg::kKMultiple == 0, "zero GEMM: K=", K, " must be a multiple of ",
+                       Cfg::kKMultiple);
     zero_gemm_kernel<Cfg, Schedule, Epilogue>
         <<<s.tiles(), Cfg::kThreads, 0, stream>>>(static_cast<const bf16 *>(b), N, K, s, e);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
@@ -67,20 +64,23 @@ void check_shape(const char *op, const GemmTile &t, int M, int N, int K, int R =
     PRIMUS_TURBO_CHECK(M > 0 && N > 0 && K > 0, op, ": empty shape M=", M, " N=", N, " K=", K);
     PRIMUS_TURBO_CHECK(M % t.tile_m == 0, op, ": M=", M,
                        " must be a multiple of tile_m=", t.tile_m);
-    PRIMUS_TURBO_CHECK(K % t.tile_k == 0, op, ": K=", K,
-                       " must be a multiple of tile_k=", t.tile_k);
     PRIMUS_TURBO_CHECK(N % 2 == 0, op, ": N=", N, " must be even");
     PRIMUS_TURBO_CHECK(t.group_m >= 1, op, ": group_m=", t.group_m);
     const int64_t tiles = (int64_t) R * (M / t.tile_m) * ((N + t.tile_n - 1) / t.tile_n);
     PRIMUS_TURBO_CHECK(tiles < ((int64_t) 1 << 31), op, ": ", tiles, " tiles");
 }
 
-void check_group(const char *op, const GemmTile &t, int M, int R, int rank, int chunks) {
+void check_group(const char *op, const GemmTile &t, int M, int R, int rank, int chunks,
+                 bool uneven = false) {
     PRIMUS_TURBO_CHECK(R >= 1 && R <= kMaxPeers + 1 && rank >= 0 && rank < R, op, ": rank ", rank,
                        " of ", R);
     PRIMUS_TURBO_CHECK(chunks >= 1 && chunks <= kMaxChunks, op, ": chunks=", chunks);
-    PRIMUS_TURBO_CHECK((M / t.tile_m) % chunks == 0, op, ": M=", M,
-                       " must be a multiple of chunks * tile_m = ", chunks * t.tile_m);
+    if (uneven)
+        PRIMUS_TURBO_CHECK(chunks <= M / t.tile_m, op, ": chunks=", chunks, " above the ",
+                           M / t.tile_m, " row blocks");
+    else
+        PRIMUS_TURBO_CHECK((M / t.tile_m) % chunks == 0, op, ": M=", M,
+                           " must be a multiple of chunks * tile_m = ", chunks * t.tile_m);
 }
 
 } // namespace
@@ -141,8 +141,52 @@ void gemm_rs(const RsGemmArgs &g, const GemmTile &tile, hipStream_t stream) {
                                 tile.group_m};
         const RsEpilogue      e{
                  {g.counters},
-                 {static_cast<const bf16 *>(g.bank), g.flags, g.epoch, g.M, g.N, g.R, g.rank, g.chunks}};
+                 {static_cast<const bf16 *>(g.bank), g.flags, g.epoch, g.M, g.N, g.R, g.rank}};
         launch<Cfg>(s, e, g.b, g.N, g.K, stream);
+    });
+}
+
+void a2a_gemm(const A2aGemmArgs &g, const GemmTile &tile, hipStream_t stream) {
+    check_shape("zero_a2a_gemm", tile, g.M, g.N, g.R * g.K);
+    check_group("zero_a2a_gemm", tile, g.M, g.R, g.rank, g.chunks, true);
+    PRIMUS_TURBO_CHECK(g.K % tile.tile_k == 0, "zero_a2a_gemm: K=", g.K,
+                       " (per rank) must be a multiple of tile_k=", tile.tile_k);
+    PRIMUS_TURBO_CHECK(g.R == 1 || g.bank != nullptr, "zero_a2a_gemm: no bank");
+    PRIMUS_TURBO_CHECK(g.epoch == 0 || g.flags != nullptr, "zero_a2a_gemm: no flags");
+    Tiles::dispatch(tile, [&]<class Cfg>() {
+        const A2aSchedule<Cfg> s{static_cast<const bf16 *>(g.a),
+                                 static_cast<const bf16 *>(g.bank),
+                                 g.flags,
+                                 g.epoch,
+                                 static_cast<bf16 *>(g.out),
+                                 g.M,
+                                 g.N,
+                                 g.K,
+                                 g.R,
+                                 g.rank,
+                                 g.chunks,
+                                 tile.group_m,
+                                 g.stagger};
+        launch<Cfg>(s, StoreEpilogue{}, g.b, g.N, g.R * g.K, stream);
+    });
+}
+
+void gemm_a2a(const GemmA2aArgs &g, const GemmTile &tile, hipStream_t stream) {
+    check_shape("zero_gemm_a2a", tile, g.M, g.N, g.K, g.R);
+    check_group("zero_gemm_a2a", tile, g.M, g.R, g.rank, g.chunks);
+    PRIMUS_TURBO_CHECK(g.R == 1 || g.stage != nullptr, "zero_gemm_a2a: no staging buffer");
+    Tiles::dispatch(tile, [&]<class Cfg>() {
+        const GemmA2aSchedule<Cfg> s{static_cast<const bf16 *>(g.a),
+                                     static_cast<bf16 *>(g.out),
+                                     static_cast<bf16 *>(g.stage),
+                                     g.M,
+                                     g.N,
+                                     g.K,
+                                     g.R,
+                                     g.rank,
+                                     g.chunks,
+                                     tile.group_m};
+        launch<Cfg>(s, GemmA2aEpilogue{{g.counters}}, g.b, g.R * g.N, g.K, stream);
     });
 }
 

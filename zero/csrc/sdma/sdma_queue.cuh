@@ -32,7 +32,7 @@ constexpr uint32_t kOpCopy = 1, kSubopCopyLinear = 0, kOpFence = 5, kOpPollRegme
 // sees. COPY_LINEAR's npd DW carries the same codes in its src / dst cache-policy fields.
 constexpr uint32_t kCacheBypass = 3;
 constexpr uint32_t kCopyDwords = 7, kFenceDwords = 4, kPollDwords = 6, kAtomicDwords = 8;
-constexpr uint32_t kPollEqual = 3;
+constexpr uint32_t kPollEqual = 3, kPollGreaterEqual = 5;
 
 // Packets are written at dword index `at` of the ring modulo its size (`mask` = ring dwords - 1): a
 // packet may straddle the end of the ring, so the ring never needs NOP padding.
@@ -160,7 +160,8 @@ inline uint32_t kfd_node_of(int device) {
     PRIMUS_TURBO_ERROR("no KFD node for HIP device ", device, " (", bus, ")");
 }
 
-// SDMA queues of a device, queue i on engine i % 16, with their DeviceQueue array in device memory.
+// SDMA queues of a device, queue i on engine (first_engine + i) % 16, with their DeviceQueue array
+// in device memory.
 // The kernels posting on a pool must run in one stream order, so that the write pointer of each
 // queue (in dq) advances in order.
 struct QueuePool {
@@ -174,14 +175,15 @@ struct QueuePool {
     }
 };
 
-// The pool `owner` uses on `device`, shared by every user of the same owner and queue count (the
-// engines of ZeroEP, say, which all post on one stream). Separate owners get separate queues.
+// The pool `owner` uses on `device`, shared by every user of the same owner, queue count and first
+// engine (the engines of ZeroEP, say, which all post on one stream). Separate owners get separate
+// queues.
 inline std::shared_ptr<QueuePool> queue_pool(const std::string &owner, int device, int num_queues,
-                                             uint64_t ring_bytes) {
-    static std::mutex                                                            mu;
-    static std::map<std::tuple<std::string, int, int>, std::weak_ptr<QueuePool>> pools;
-    std::lock_guard<std::mutex>                                                  lock(mu);
-    std::weak_ptr<QueuePool> &slot = pools[{owner, device, num_queues}];
+                                             uint64_t ring_bytes, int first_engine = 0) {
+    static std::mutex                                                                 mu;
+    static std::map<std::tuple<std::string, int, int, int>, std::weak_ptr<QueuePool>> pools;
+    std::lock_guard<std::mutex>                                                       lock(mu);
+    std::weak_ptr<QueuePool> &slot = pools[{owner, device, num_queues, first_engine}];
     if (auto pool = slot.lock()) {
         PRIMUS_TURBO_CHECK(pool->ring_bytes >= ring_bytes, "the ", owner, " SDMA queues of device ",
                            device, " have ", pool->ring_bytes, "-byte rings, ", ring_bytes,
@@ -196,7 +198,7 @@ inline std::shared_ptr<QueuePool> queue_pool(const std::string &owner, int devic
     pool->ring_bytes    = ring_bytes;
     std::vector<DeviceQueue> dq;
     for (int i = 0; i < num_queues; i++) {
-        pool->queues.emplace_back(new SdmaQueue(node, i % 16, ring_bytes));
+        pool->queues.emplace_back(new SdmaQueue(node, (first_engine + i) % 16, ring_bytes));
         dq.push_back(pool->queues.back()->device_queue());
     }
     PRIMUS_TURBO_CHECK_HIP(hipMalloc(&pool->dq, sizeof(DeviceQueue) * num_queues));
