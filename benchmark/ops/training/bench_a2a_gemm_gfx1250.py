@@ -142,8 +142,8 @@ def main():
                 a2a=timeit(a2a, group),
                 serial=timeit(serial, group),
                 zero=timeit(zero, group),
-                fgemm=timeit(lambda: zero("gemm"), group),
-                fcomm=timeit(lambda: zero("comm"), group),
+                fgemm=timeit(lambda z=zero: z("gemm"), group),
+                fcomm=timeit(lambda z=zero: z("comm"), group),
             )
             t["speedup"] = t["serial"] / t["zero"]
             if rank == 0:
