@@ -512,9 +512,10 @@ def zero_gemm(
 
 
 def default_wgrad_split(M: int, N: int, K: int) -> int:
-    """K slices of ``zero_gemm_wgrad`` for ``dw [M, N]`` over ``K`` rows: the waves of (tile, slice) workgroups
-    times the K steps (64 rows) of a slice, plus the fp32 partials every slice writes and the last one reads
-    back, ~0.12 K steps per tile and slice (fitted on MI355X, K 8192 and 32768); ties go to fewer slices."""
+    """K slices of ``zero_gemm_wgrad`` for ``dw [M, N]`` over ``K`` rows: the waves of (tile, slice)
+    workgroups times the K steps (64 rows) of a slice, plus the fp32 partials every slice writes and the last
+    one reads back, ~0.12 K steps per tile and slice (fitted on MI355X, K 8192 and 32768); ties go to fewer
+    slices."""
     tiles, steps, cus = (M // 256) * (N // 256), K // 64, _num_cus()
     best, best_cost = 1, None
     for s in range(1, min(steps, 16) + 1):
@@ -540,7 +541,7 @@ def _wgrad_workspace(split: int, tiles: int, device: torch.device):
 
 
 def zero_gemm_wgrad(
-    a: torch.Tensor,
+    a,
     b: torch.Tensor,
     *,
     out: Optional[torch.Tensor] = None,
@@ -548,17 +549,23 @@ def zero_gemm_wgrad(
 ) -> torch.Tensor:
     """The weight gradient ``a.T @ b`` on the Zero* HIP GEMM (gfx950): ``a`` ``[K, M]``, ``b`` ``[K, N]``
     bf16 with unit column stride (K the tokens; slices of wider activations are fine), ``M`` and ``N``
-    multiples of 256, ``K`` of 64. ``split_k`` K slices (None: ``default_wgrad_split``), summed in a fixed
-    order (deterministic)."""
+    multiples of 256, ``K`` of 64. ``a`` may also be a list of segments of the same shape and strides
+    (columns side by side, each a multiple of 256 wide), e.g. an exchanged operand that lives in several
+    buffers. ``split_k`` K slices (None: ``default_wgrad_split``), summed in a fixed order
+    (deterministic)."""
+    segs = list(a) if isinstance(a, (list, tuple)) else None
+    if segs is not None:
+        a = segs[0]
+        assert all(t.shape == a.shape and t.stride() == a.stride() for t in segs), "unequal segments"
     assert a.dim() == 2 and b.dim() == 2 and a.shape[0] == b.shape[0], f"a {a.shape}, b {b.shape}"
-    K, M, N = a.shape[0], a.shape[1], b.shape[1]
+    K, M, N = a.shape[0], a.shape[1] * (len(segs) if segs else 1), b.shape[1]
     if out is None:
         out = torch.empty(M, N, dtype=a.dtype, device=a.device)
     split = default_wgrad_split(M, N, K) if split_k is None else split_k
     ws = counters = None
     if split > 1:
         ws, counters = _wgrad_workspace(split, (M // 256) * (N // 256), a.device)
-    _require_module().gemm_wgrad(a, b, out, split, ws, counters)
+    _require_module().gemm_wgrad(a, b, out, split, ws, counters, [t.data_ptr() for t in segs] if segs else [])
     return out
 
 
@@ -680,6 +687,7 @@ def zero_gemm_rs(
     tile: Optional[Sequence[int]] = None,
     group_m: int = 16,
     parts: str = "all",
+    wgrad: Optional[Sequence[torch.Tensor]] = None,
 ) -> torch.Tensor:
     """``reduce_scatter(a @ b.T)`` over ``group``: ``a`` ``[R * M, K]``, ``b`` ``[N, K]``, the result this
     rank's ``[M, N]`` rows of the sum. ``chunks`` copies per peer (``M`` a multiple of
@@ -688,7 +696,11 @@ def zero_gemm_rs(
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the GEMM alone with no waiting or counting
     (the received partials are whatever the bank holds), ``"comm"`` only the copies, not gated on the
-    GEMM; either leaves ``out`` wrong."""
+    GEMM; either leaves ``out`` wrong.
+
+    ``wgrad=(wa, wb, dw)`` (gfx950) also computes the weight gradient ``dw = wa.T @ wb``
+    (``zero_gemm_wgrad``) in the op, between the tiles of the peers' rows, whose partials go out, and the
+    own tiles, which wait for the peers' partials: it runs while the copies are in flight."""
     assert parts in ("all", "gemm", "comm")
     a, b = _check_operands(a, b)
     (rows, K), N = a.shape, b.shape[0]
@@ -720,7 +732,7 @@ def zero_gemm_rs(
             counter_add=tiles_per_chunk if parts == "all" else 0,
         )
     if parts != "comm":
-        _require_module().gemm_rs(
+        args = (
             a,
             b,
             out,
@@ -734,6 +746,14 @@ def zero_gemm_rs(
             chunks,
             tile,
         )
+        if wgrad is None:
+            _require_module().gemm_rs(*args)
+        else:
+            peer_tiles = (R - 1) * (M // tile_m) * ((N + tile_n - 1) // tile_n)
+            if peer_tiles:
+                _require_module().gemm_rs(*args, first_tile=0, num_tiles=peer_tiles)
+            zero_gemm_wgrad(wgrad[0], wgrad[1], out=wgrad[2])
+            _require_module().gemm_rs(*args, first_tile=peer_tiles, num_tiles=0)
     if parts != "gemm":
         pusher.join()
     return out
@@ -751,6 +771,7 @@ def zero_a2a_gemm(
     group_m: int = 16,
     stagger: Optional[bool] = None,
     parts: str = "all",
+    wgrad: Optional[Sequence[torch.Tensor]] = None,
 ) -> torch.Tensor:
     """``all_to_all(a) @ b.T`` over ``group`` (Ulysses: attention output over the full sequence for this
     rank's heads -> o_proj on this rank's sequence): ``a`` ``[R * M, K]`` per rank, row block ``d`` bound
@@ -765,7 +786,11 @@ def zero_a2a_gemm(
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the GEMM alone with no waiting (the peers'
     columns are whatever the bank holds), ``"comm"`` only the pushes, ``"nowait"`` both with no waiting
-    (what the overlap costs without the dependencies); all but ``"all"`` leave ``out`` wrong."""
+    (what the overlap costs without the dependencies); all but ``"all"`` leave ``out`` wrong.
+
+    ``wgrad=(x, dw)`` (gfx950) also computes the weight gradient ``dw = A.T @ x`` (``x`` ``[M, Nx]``, ``dw``
+    ``[R * K, Nx]``; ``K`` a multiple of 256) in the op, after the GEMM: one ``zero_gemm_wgrad`` over the
+    segments of ``A`` (this rank's rows of ``a``, the peers' in the bank)."""
     assert parts in ("all", "gemm", "comm", "nowait")
     assert a.dtype == b.dtype == torch.bfloat16 and a.dim() == b.dim() == 2
     a, b = a.contiguous(), b.contiguous()
@@ -820,6 +845,12 @@ def zero_a2a_gemm(
             bool(stagger),
             tile,
         )
+        if wgrad is not None:
+            x, dw = wgrad
+            assert dw.shape[0] == R * K and x.shape[0] == M, f"wgrad x {tuple(x.shape)}, dw {tuple(dw.shape)}"
+            bank = pusher.ws.bank(epoch, R * M, K)  # rank src's rows of this rank at row src * M
+            segs = [(a if s == rank else bank)[s * M : (s + 1) * M] for s in range(R)]
+            zero_gemm_wgrad(segs, x, out=dw)
     if parts != "gemm":
         pusher.join()
     return out
@@ -836,6 +867,7 @@ def zero_gemm_a2a(
     tile: Optional[Sequence[int]] = None,
     group_m: int = 16,
     parts: str = "all",
+    wgrad: Optional[Sequence[torch.Tensor]] = None,
 ) -> torch.Tensor:
     """``all_to_all(a @ b.T)`` over ``group`` (Ulysses: qkv_proj on this rank's sequence -> the full
     sequence for this rank's heads): ``a`` ``[M, K]`` per rank, ``b`` ``[R * N, K]`` whose row block ``d``
@@ -847,7 +879,10 @@ def zero_gemm_a2a(
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the GEMM alone with no counting and no
     receiving, ``"comm"`` only the copies, not gated on the GEMM, ``"nowait"`` both, the copies not gated
-    (what the overlap costs without the dependencies); all but ``"all"`` leave ``out`` wrong."""
+    (what the overlap costs without the dependencies); all but ``"all"`` leave ``out`` wrong.
+
+    ``wgrad=(wa, wb, dw)`` (gfx950) also computes the weight gradient ``dw = wa.T @ wb``
+    (``zero_gemm_wgrad``) in the op, after the GEMM, while the copies of its last chunks are in flight."""
     assert parts in ("all", "gemm", "comm", "nowait")
     a, b = _check_operands(a, b)
     R, rank = group.size(), group.rank()
@@ -923,6 +958,8 @@ def zero_gemm_a2a(
             chunks,
             tile,
         )
+        if wgrad is not None:
+            zero_gemm_wgrad(wgrad[0], wgrad[1], out=wgrad[2])
     if parts != "gemm":
         pusher.join()
     return out

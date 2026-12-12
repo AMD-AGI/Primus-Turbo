@@ -48,14 +48,17 @@ void gemm_wgrad(const WgradArgs &p, hipStream_t stream) {
                            p.N % Cfg::kTileN == 0 && p.K % 64 == 0,
                        "zero wgrad: M=", p.M, " N=", p.N, " K=", p.K,
                        " (M, N multiples of 256, K of 64)");
-    PRIMUS_TURBO_CHECK(p.lda >= p.M && p.ldb >= p.N && p.ldd >= p.N && p.lda % 8 == 0 &&
-                           p.ldb % 8 == 0 && p.ldd % 8 == 0,
+    PRIMUS_TURBO_CHECK(p.lda >= (p.seg_cols ? p.seg_cols : p.M) && p.ldb >= p.N && p.ldd >= p.N &&
+                           p.lda % 8 == 0 && p.ldb % 8 == 0 && p.ldd % 8 == 0,
                        "zero wgrad: row strides ", p.lda, " ", p.ldb, " ", p.ldd);
     const int64_t tiles = (int64_t) (p.M / Cfg::kTileM) * (p.N / Cfg::kTileN);
     PRIMUS_TURBO_CHECK(p.split >= 1 && p.split <= p.K / 64 && tiles * p.split < (1ll << 31),
                        "zero wgrad: split=", p.split);
     PRIMUS_TURBO_CHECK(p.split == 1 || (p.workspace != nullptr && p.counters != nullptr),
                        "zero wgrad: split > 1 needs a workspace and counters");
+    PRIMUS_TURBO_CHECK(p.seg_cols == 0 || (p.seg_cols % Cfg::kTileM == 0 && p.M % p.seg_cols == 0 &&
+                                           p.M / p.seg_cols <= kMaxPeers + 1),
+                       "zero wgrad: segments of ", p.seg_cols, " columns over M=", p.M);
     gemm_tile::zero_wgrad_kernel<Cfg>
         <<<(unsigned) (tiles * p.split), Cfg::kThreads, 0, stream>>>(p);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());

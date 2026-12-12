@@ -46,13 +46,14 @@ __device__ __forceinline__ void stage_c(const typename Cfg::Acc &C, typename Cfg
 // rows (see epilogue.cuh). kMasked: the K loop for a K that is not whole pairs of steps.
 template <class Cfg, class Schedule, class Epilogue, bool kMasked>
 __global__ __launch_bounds__(Cfg::kThreads, 2) void zero_gemm_kernel(const bf16 *b, int N, int K,
-                                                                     Schedule s, Epilogue e) {
+                                                                     Schedule s, Epilogue e,
+                                                                     int first, int count) {
     __shared__ __attribute__((aligned(1024))) char smem[Cfg::kLdsBytes];
 
     constexpr int chunk =
         std::is_same_v<Schedule, GroupedSchedule<Cfg>> ? Cfg::kXcdChunkPlain : Cfg::kXcdChunk;
     const auto w =
-        s.tile(kittens::chiplet_transform_chunked(blockIdx.x, s.tiles(), Cfg::kXcds, chunk));
+        s.tile(first + kittens::chiplet_transform_chunked(blockIdx.x, count, Cfg::kXcds, chunk));
     s.wait(w);
     typename Cfg::Acc acc;
     Mainloop<Cfg>::template run<kMasked>(smem, w.a, w.a.b_for(b + (int64_t) w.n0 * K, K, N - w.n0),
@@ -69,13 +70,13 @@ __global__ __launch_bounds__(Cfg::kThreads, 2) void zero_gemm_kernel(const bf16 
 // pairs of steps.
 template <class Cfg, class Schedule, class Epilogue>
 void launch_tiles(const Schedule &s, const Epilogue &e, const bf16 *b, int N, int K,
-                  hipStream_t stream) {
+                  hipStream_t stream, int first, int count) {
     if (K % Cfg::kKPair == 0)
         zero_gemm_kernel<Cfg, Schedule, Epilogue, false>
-            <<<s.tiles(), Cfg::kThreads, 0, stream>>>(b, N, K, s, e);
+            <<<count, Cfg::kThreads, 0, stream>>>(b, N, K, s, e, first, count);
     else
         zero_gemm_kernel<Cfg, Schedule, Epilogue, true>
-            <<<s.tiles(), Cfg::kThreads, 0, stream>>>(b, N, K, s, e);
+            <<<count, Cfg::kThreads, 0, stream>>>(b, N, K, s, e, first, count);
 }
 
 } // namespace primus_turbo::zero_collective::gemm_tile

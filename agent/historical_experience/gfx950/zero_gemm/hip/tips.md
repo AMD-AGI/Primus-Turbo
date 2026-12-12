@@ -29,3 +29,12 @@
   relaxed system atomic per tile are correct across XCDs and cheaper than an agent-scope acq_rel counter
   (its buffer_wbl2 per workgroup cost ~400 us on a 2560-workgroup launch); the last slice reads the
   partials 16 x 16 B per thread in flight, in slice order (deterministic).
+- (2026-12-12, correction of the sched_barrier entry above) The random wrong wgrad tiles had a second, real
+  cause: HipKittens' col_l shared->register load (shared_to_register.cuh) is one inline asm of two
+  `ds_read_b64_tr_b16` with plain "=v" outputs, so the compiler may give the first read's destination the
+  register that holds the second read's address (seen: `ds_read_b64_tr_b16 v[142:143], v142 ...` then
+  `... v142 offset:...`); when the LDS queue delays the second read, it reads from a clobbered address
+  (wrong data, even illegal addresses). Do not use that asm in a loop the compiler schedules: issue the
+  reads through `__builtin_amdgcn_ds_read_tr16_b64_v4i16` (same HK address math), and the compiler also
+  places the lgkmcnt waits and keeps the register sets apart. Pin read/MFMA order with sched_barrier(0)
+  (reads of slice k + 1 ahead of slice k's MFMAs), else the scheduler sinks each read to its first use.

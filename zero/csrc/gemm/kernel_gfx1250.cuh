@@ -10,6 +10,7 @@
 #include "gemm/epilogue.cuh"
 #include "gemm/mainloop_gfx1250.cuh"
 #include "gemm/schedule.cuh"
+#include "primus_turbo/macros.h"
 
 namespace primus_turbo::zero_collective::gemm_tile {
 
@@ -35,10 +36,12 @@ __global__ __launch_bounds__(Cfg::kThreads, 1) void zero_gemm_kernel(const bf16 
     e.template apply<Cfg>(cs, w);
 }
 
-// The launch of one tile per workgroup (zero_gemm_launch.cuh).
+// The launch of one tile per workgroup (zero_gemm_launch.cuh); tiles [first, first + count) of the
+// schedule, here always all of them.
 template <class Cfg, class Schedule, class Epilogue>
 void launch_tiles(const Schedule &s, const Epilogue &e, const bf16 *b, int N, int K,
-                  hipStream_t stream) {
+                  hipStream_t stream, int first, int count) {
+    PRIMUS_TURBO_CHECK(first == 0 && count == s.tiles(), "zero GEMM: gfx1250 launches every tile");
     zero_gemm_kernel<Cfg, Schedule, Epilogue>
         <<<s.tiles(), Cfg::kThreads, 0, stream>>>(b, N, K, s, e);
 }

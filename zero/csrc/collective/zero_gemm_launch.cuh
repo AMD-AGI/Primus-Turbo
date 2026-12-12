@@ -53,10 +53,16 @@ template <class... Cfgs> struct Registry {
 };
 
 template <class Cfg, class Schedule, class Epilogue>
-void launch(const Schedule &s, const Epilogue &e, const void *b, int N, int K, hipStream_t stream) {
+void launch(const Schedule &s, const Epilogue &e, const void *b, int N, int K, hipStream_t stream,
+            int first = 0, int count = 0) {
     PRIMUS_TURBO_CHECK(K % Cfg::kKMultiple == 0, "zero GEMM: K=", K, " must be a multiple of ",
                        Cfg::kKMultiple);
-    launch_tiles<Cfg>(s, e, static_cast<const bf16 *>(b), N, K, stream);
+    const int tiles = s.tiles();
+    if (count == 0)
+        count = tiles - first;
+    PRIMUS_TURBO_CHECK(first >= 0 && count > 0 && first + count <= tiles, "zero GEMM: tiles [",
+                       first, ", ", first + count, ") of ", tiles);
+    launch_tiles<Cfg>(s, e, static_cast<const bf16 *>(b), N, K, stream, first, count);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
@@ -143,7 +149,7 @@ template <class Tiles> struct GemmOps {
             const RsEpilogue      e{
                      {g.counters},
                      {static_cast<const bf16 *>(g.bank), g.flags, g.epoch, g.M, g.N, g.R, g.rank}};
-            launch<Cfg>(s, e, g.b, g.N, g.K, stream);
+            launch<Cfg>(s, e, g.b, g.N, g.K, stream, g.first_tile, g.num_tiles);
         });
     }
 

@@ -59,3 +59,16 @@ def test_wgrad_strided_and_deterministic():
     assert _rel_err(first, a, b) < 1e-2
     for _ in range(4):
         assert torch.equal(zero_gemm_wgrad(a, b, out=out, split_k=5), first)
+
+
+def test_wgrad_segments():
+    """a as segments in separate buffers (zero_a2a_gemm's exchanged operand): their columns side by side."""
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    K, W, N = 1024, 512, 768
+    own = torch.randn(4 * K, W, device="cuda", generator=gen).bfloat16()
+    bank = torch.randn(4 * K, W, device="cuda", generator=gen).bfloat16()
+    segs = [(own if s == 2 else bank)[s * K : (s + 1) * K] for s in range(4)]
+    b = torch.randn(K, N, device="cuda", generator=gen).bfloat16()
+    full = torch.cat(segs, dim=1)
+    for split in (1, 3):
+        assert _rel_err(zero_gemm_wgrad(segs, b, split_k=split), full, b) < 1e-2

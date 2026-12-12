@@ -147,6 +147,10 @@ struct RsGemmArgs {
     uint64_t       *counters; // [chunks]; nullptr: no counting
     uint64_t        epoch;
     int             M, N, K, R, rank, chunks;
+    // gfx950: launch only the schedule's tiles [first_tile, first_tile + num_tiles) (num_tiles 0:
+    // to the end), e.g. the peer tiles, then other work, then the own tiles. gfx1250: whole
+    // launches.
+    int first_tile = 0, num_tiles = 0;
 };
 void gemm_rs(const RsGemmArgs &args, const GemmTile &tile, hipStream_t stream);
 
@@ -201,6 +205,11 @@ struct WgradArgs {
     int         M, N, K, split;
     float      *workspace;
     uint64_t   *counters;
+    // seg_cols > 0: a is M / seg_cols segments of [K, seg_cols] (rows lda apart), columns
+    // [s * seg_cols, (s + 1) * seg_cols) at segs[s] (seg_cols a multiple of 256), e.g. the
+    // exchanged operand of zero_a2a_gemm, one segment per source rank, in its own rows or a bank
+    int         seg_cols            = 0;
+    const void *segs[kMaxPeers + 1] = {};
 };
 void gemm_wgrad(const WgradArgs &args, hipStream_t stream);
 

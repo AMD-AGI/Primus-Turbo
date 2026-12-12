@@ -101,7 +101,7 @@ void ag_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, in
 void gemm_rs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
              const std::optional<at::Tensor> &stage, int64_t bank, int64_t flags, int64_t counters,
              int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
-             const std::vector<int64_t> &tile) {
+             const std::vector<int64_t> &tile, int64_t first_tile, int64_t num_tiles) {
     int64_t rows, N, K;
     check_operands(a, b, rows, N, K);
     PRIMUS_TURBO_CHECK(num_ranks >= 1 && num_ranks <= zc::kMaxPeers + 1, "num_ranks=", num_ranks);
@@ -117,20 +117,22 @@ void gemm_rs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
         stage_ptr = stage->data_ptr();
     }
     zc::RsGemmArgs args{};
-    args.a        = a.data_ptr();
-    args.b        = b.data_ptr();
-    args.out      = out.data_ptr();
-    args.stage    = stage_ptr;
-    args.bank     = addr<void>(bank);
-    args.flags    = addr<uint64_t>(flags);
-    args.counters = const_cast<uint64_t *>(addr<uint64_t>(counters));
-    args.epoch    = (uint64_t) epoch;
-    args.M        = (int) M;
-    args.N        = (int) N;
-    args.K        = (int) K;
-    args.R        = (int) num_ranks;
-    args.rank     = (int) rank;
-    args.chunks   = (int) chunks;
+    args.a          = a.data_ptr();
+    args.b          = b.data_ptr();
+    args.out        = out.data_ptr();
+    args.stage      = stage_ptr;
+    args.bank       = addr<void>(bank);
+    args.flags      = addr<uint64_t>(flags);
+    args.counters   = const_cast<uint64_t *>(addr<uint64_t>(counters));
+    args.epoch      = (uint64_t) epoch;
+    args.M          = (int) M;
+    args.N          = (int) N;
+    args.K          = (int) K;
+    args.R          = (int) num_ranks;
+    args.rank       = (int) rank;
+    args.chunks     = (int) chunks;
+    args.first_tile = (int) first_tile;
+    args.num_tiles  = (int) num_tiles;
     zc::gemm_rs(args, to_tile(tile), at::cuda::getCurrentCUDAStream());
 }
 
@@ -212,10 +214,12 @@ void check_rows(const at::Tensor &t, const char *name, int64_t rows, int64_t col
 
 void gemm_wgrad(const at::Tensor &a, const at::Tensor &b, const at::Tensor &dw, int64_t split,
                 const std::optional<at::Tensor> &workspace,
-                const std::optional<at::Tensor> &counters) {
+                const std::optional<at::Tensor> &counters, const std::vector<int64_t> &segments) {
     PRIMUS_TURBO_CHECK(a.dim() == 2 && b.dim() == 2, "zero wgrad: 2-D a and b expected");
-    const int64_t K = a.size(0), M = a.size(1), N = b.size(1);
-    check_rows(a, "a", K, M);
+    const int64_t nseg = segments.empty() ? 1 : (int64_t) segments.size();
+    PRIMUS_TURBO_CHECK(nseg <= zc::kMaxPeers + 1, "zero wgrad: ", nseg, " segments");
+    const int64_t K = a.size(0), M = a.size(1) * nseg, N = b.size(1);
+    check_rows(a, "a", K, a.size(1));
     check_rows(b, "b", K, N);
     check_rows(dw, "dw", M, N);
     PRIMUS_TURBO_CHECK(K < (1ll << 31) && M < (1ll << 31) && N < (1ll << 31), "zero wgrad: shape");
@@ -230,6 +234,14 @@ void gemm_wgrad(const at::Tensor &a, const at::Tensor &b, const at::Tensor &dw, 
     args.N     = (int) N;
     args.K     = (int) K;
     args.split = (int) split;
+    if (!segments.empty()) {
+        args.seg_cols = (int) a.size(1);
+        for (int64_t s = 0; s < nseg; s++) {
+            PRIMUS_TURBO_CHECK(segments[s] % 16 == 0, "zero wgrad: segment ", s,
+                               " not 16-byte aligned");
+            args.segs[s] = reinterpret_cast<const void *>(segments[s]);
+        }
+    }
     if (split > 1) {
         PRIMUS_TURBO_CHECK(workspace.has_value() && counters.has_value(),
                            "zero wgrad: split > 1 needs a workspace and counters");

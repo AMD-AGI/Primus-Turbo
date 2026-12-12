@@ -10,17 +10,18 @@ compute units), Ulysses over the group, one JSON line per (op, model) to compare
 
     ag_gemm  fwd latent up-proj   MLA: zero_ag_gemm of q (K = cq) and of kv (K = ckv), back to back
     gemm_rs  bwd dgrad            MLA: zero_gemm_rs of d_q_latent and d_kv_latent, back to back
-             bwd dgrad + wgrad    the same, then d_w_q and d_w_kv on the HIP GEMM (the CU op fuses them)
+             bwd dgrad + wgrad    the same, each with its d_w (d_w_q, d_w_kv) in the op (wgrad=)
     a2a_gemm fwd o_proj (+res)    zero_a2a_gemm (no residual)
-             bwd QKV (+dW)        zero_a2a_gemm, then dW_qkv on the HIP GEMM
+             bwd QKV (+dW)        zero_a2a_gemm with dW_qkv = A^T @ x in the op
     gemm_a2a fwd QKV              zero_gemm_a2a
-             bwd o_proj (+dW)     zero_gemm_a2a, then dW_o on the HIP GEMM
+             bwd o_proj (+dW)     zero_gemm_a2a with dW_o = dY^T @ O in the op
+
+The wgrads run on zero_gemm_wgrad (token-major operands as in training, split over K).
 
 Fields (us, the launch queued behind a GPU sleep, median of iterations, max over ranks): ``zero`` the op
-(and its separate wgrad GEMMs), ``zgemm`` the GEMM part of the op's own fused kernels (``parts="gemm"``:
-no waiting, no copies) plus the wgrad GEMMs, ``zcomm`` the copies alone (``parts="comm"``), ``wgrad`` the
-wgrad GEMMs alone, ``hgemm`` the op's GEMMs (and wgrad GEMMs) as plain HIP GEMMs (``zero_gemm``) on
-unsplit operands.
+(its wgrad in it), ``zgemm`` the GEMM part of the op's own kernels (``parts="gemm"``: no waiting, no copies,
+the wgrad included), ``zcomm`` the copies alone (``parts="comm"``), ``wgrad`` the wgrads alone, ``hgemm``
+the op's GEMMs as plain HIP GEMMs (``zero_gemm``) on unsplit operands plus the wgrads.
 
     HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/benchmark/bench_zero_vs_cu.py [--seq 32768]
 """
@@ -40,6 +41,7 @@ from primus_turbo.zero.collective_gemm import (
     zero_gemm,
     zero_gemm_a2a,
     zero_gemm_rs,
+    zero_gemm_wgrad,
 )
 
 DSV3 = dict(heads=128, cq=1536, ckv=512, dn=128, dr=64, dv=128)
@@ -87,19 +89,22 @@ def gemm_fn(M, N, K):
     return lambda: zero_gemm(a, b, out=c)
 
 
+def wgrad_fn(wa, wb, dw):
+    """The wgrad dw = wa^T @ wb alone on the HIP GEMM (zero_gemm_wgrad, token-major operands)."""
+    return lambda: zero_gemm_wgrad(wa, wb, out=dw)
+
+
 def measure(group, ops, wgrads, hgemms):
-    """ops: parts -> None callables run back to back; wgrads / hgemms: plain GEMM callables."""
+    """ops: parts -> None callables (their wgrad in the op) run back to back; wgrads: the same wgrads
+    alone; hgemms: the ops' GEMMs as plain HIP GEMMs."""
     seq = lambda fns: (lambda: [f() for f in fns])
-    run = lambda parts: seq([lambda o=o: o(parts) for o in ops])
-    zgemm = sum(timeit(lambda o=o: o("gemm"), group) for o in ops)
-    zcomm = sum(timeit(lambda o=o: o("comm"), group) for o in ops)
     wgrad = timeit(seq(wgrads), group) if wgrads else 0.0
     return dict(
-        zero=timeit(lambda: (run("all")(), seq(wgrads)()), group),
-        zgemm=zgemm + wgrad,
-        zcomm=zcomm,
+        zero=timeit(lambda: [o("all") for o in ops], group),
+        zgemm=sum(timeit(lambda o=o: o("gemm"), group) for o in ops),
+        zcomm=sum(timeit(lambda o=o: o("comm"), group) for o in ops),
         wgrad=wgrad,
-        hgemm=timeit(seq(hgemms + wgrads), group),
+        hgemm=timeit(seq(hgemms), group) + wgrad,
     )
 
 
@@ -115,15 +120,22 @@ def mla_rows(name, c, seq, group):
         ops.append(lambda parts, a=a, w=w, out=out: zero_ag_gemm(a, w, group, out=out, parts=parts))
     hg = [gemm_fn(seq, nq, c["cq"]), gemm_fn(seq, nkv, c["ckv"])]
     rows.append(("ag_gemm", "fwd latent up-proj", dict(M=M), measure(group, ops, [], hg)))
-    # gemm_rs: d_q_latent and d_kv_latent of the whole sequence, reduce-scattered; wgrad d_w = g^T @ latent
-    ops = []
-    for N, K in ((c["cq"], nq), (c["ckv"], nkv)):
-        a, w, out = rnd(seq, K), rnd(N, K), bf16(M, N)
-        ops.append(lambda parts, a=a, w=w, out=out: zero_gemm_rs(a, w, group, out=out, parts=parts))
+    # gemm_rs: d_q_latent and d_kv_latent of the whole sequence, reduce-scattered; with wgrad also
+    # d_w = g^T @ latent (g the op's input [seq, K], the latent [seq, N]) inside each op
     hg = [gemm_fn(seq, c["cq"], nq), gemm_fn(seq, c["ckv"], nkv)]
-    wg = [gemm_fn(nq, c["cq"], seq), gemm_fn(nkv, c["ckv"], seq)]
-    rows.append(("gemm_rs", "bwd dgrad", dict(S=seq), measure(group, ops, [], hg)))
-    rows.append(("gemm_rs", "bwd dgrad + wgrad", dict(S=seq), measure(group, ops, wg, hg)))
+    for op_name, with_wgrad in (("bwd dgrad", False), ("bwd dgrad + wgrad", True)):
+        ops, wgs = [], []
+        for N, K in ((c["cq"], nq), (c["ckv"], nkv)):
+            a, w, out = rnd(seq, K), rnd(N, K), bf16(M, N)
+            wg = (a, rnd(seq, N), bf16(K, N)) if with_wgrad else None
+            ops.append(
+                lambda parts, a=a, w=w, out=out, wg=wg: zero_gemm_rs(
+                    a, w, group, out=out, parts=parts, wgrad=wg
+                )
+            )
+            if wg is not None:
+                wgs.append(wgrad_fn(*wg))
+        rows.append(("gemm_rs", op_name, dict(S=seq), measure(group, ops, wgs, hg)))
     return rows
 
 
@@ -131,53 +143,31 @@ def ulysses_rows(name, c, seq, group):
     n = group.size()
     T, hidden, hq, hkv, d = seq // n, c["hidden"], c["hq"], c["hkv"], c["d"]
     rows = []
-
-    def a2a_gemm_op(K_total, N):
-        # a [n * T, K_total / n] (the full sequence, own heads) -> the sequence owners, @ b [N, K_total]^T
-        a, b, out = rnd(n * T, K_total // n), rnd(N, K_total), bf16(T, N)
-        return lambda parts: zero_a2a_gemm(a, b, group, out=out, parts=parts)
-
-    def gemm_a2a_op(K, N_total):
-        # a [T, K] @ b [N_total, K]^T, column block d bound for rank d
-        a, b, out = rnd(T, K), rnd(N_total, K), bf16(n * T, N_total // n)
-        return lambda parts: zero_gemm_a2a(a, b, group, out=out, parts=parts)
-
     kqkv, ko = (hq + 2 * hkv) * d, hq * d
-    rows.append(
-        (
-            "a2a_gemm",
-            "fwd o_proj (+res)",
-            dict(T=T),
-            measure(group, [a2a_gemm_op(ko, hidden)], [], [gemm_fn(T, hidden, ko)]),
-        )
-    )
+
+    # a2a_gemm: a [n * T, K_total / n] (the full sequence, own heads) -> the sequence owners, @ b^T;
+    # bwd QKV also dW_qkv = A^T @ x in the op (A the exchanged [T, K_total])
+    def a2a_gemm_row(op_name, K_total, with_wgrad):
+        a, b, out = rnd(n * T, K_total // n), rnd(hidden, K_total), bf16(T, hidden)
+        wg = (rnd(T, hidden), bf16(K_total, hidden)) if with_wgrad else None
+        op = lambda parts: zero_a2a_gemm(a, b, group, out=out, parts=parts, wgrad=wg)
+        alone = [wgrad_fn(rnd(T, K_total), wg[0], wg[1])] if wg else []
+        return ("a2a_gemm", op_name, dict(T=T), measure(group, [op], alone, [gemm_fn(T, hidden, K_total)]))
+
+    # gemm_a2a: a [T, hidden] @ b [N_total, hidden]^T, column block d bound for rank d; bwd o_proj also
+    # dW_o = dY^T @ O in the op (dY the op's input a, O [T, N_total])
+    def gemm_a2a_row(op_name, N_total, with_wgrad):
+        a, b, out = rnd(T, hidden), rnd(N_total, hidden), bf16(n * T, N_total // n)
+        wg = (a, rnd(T, N_total), bf16(hidden, N_total)) if with_wgrad else None
+        op = lambda parts: zero_gemm_a2a(a, b, group, out=out, parts=parts, wgrad=wg)
+        alone = [wgrad_fn(*wg)] if wg else []
+        return ("gemm_a2a", op_name, dict(T=T), measure(group, [op], alone, [gemm_fn(T, N_total, hidden)]))
+
+    rows.append(a2a_gemm_row("fwd o_proj (+res)", ko, False))
     if hkv:
-        rows.append(
-            (
-                "a2a_gemm",
-                "bwd QKV (+dW)",
-                dict(T=T),
-                measure(
-                    group, [a2a_gemm_op(kqkv, hidden)], [gemm_fn(kqkv, hidden, T)], [gemm_fn(T, hidden, kqkv)]
-                ),
-            )
-        )
-        rows.append(
-            (
-                "gemm_a2a",
-                "fwd QKV",
-                dict(T=T),
-                measure(group, [gemm_a2a_op(hidden, kqkv)], [], [gemm_fn(T, kqkv, hidden)]),
-            )
-        )
-    rows.append(
-        (
-            "gemm_a2a",
-            "bwd o_proj (+dW)",
-            dict(T=T),
-            measure(group, [gemm_a2a_op(hidden, ko)], [gemm_fn(hidden, ko, T)], [gemm_fn(T, ko, hidden)]),
-        )
-    )
+        rows.append(a2a_gemm_row("bwd QKV (+dW)", kqkv, True))
+        rows.append(gemm_a2a_row("fwd QKV", kqkv, False))
+    rows.append(gemm_a2a_row("bwd o_proj (+dW)", ko, True))
     return rows
 
 

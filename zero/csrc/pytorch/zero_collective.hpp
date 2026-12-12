@@ -76,7 +76,7 @@ void ag_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, in
 void gemm_rs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
              const std::optional<at::Tensor> &stage, int64_t bank, int64_t flags, int64_t counters,
              int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
-             const std::vector<int64_t> &tile);
+             const std::vector<int64_t> &tile, int64_t first_tile = 0, int64_t num_tiles = 0);
 
 // out [M, N] = a2a(a [R * M, K]) @ b [N, R * K]^T, the peers' columns from `bank`.
 void a2a_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,
@@ -92,9 +92,12 @@ void gemm_a2a(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
 // dw [M, N] = a^T @ b, a [K, M], b [K, N] (bf16, unit column stride), on `split` K slices; split >
 // 1 needs `workspace` (fp32, split * tiles * 65536) and `counters` (int64, one per 256 x 256 tile,
 // zero). gfx950 only.
+// `segments` (data pointers, each a matrix shaped and strided as a): a is their columns side by
+// side.
 void gemm_wgrad(const at::Tensor &a, const at::Tensor &b, const at::Tensor &dw, int64_t split,
                 const std::optional<at::Tensor> &workspace,
-                const std::optional<at::Tensor> &counters);
+                const std::optional<at::Tensor> &counters,
+                const std::vector<int64_t>      &segments = {});
 
 // The architecture the extension is built for ("gfx1250" / "gfx950"), the most bytes one
 // COPY_LINEAR moves, the KFD node of a HIP device, the SDMA engine KFD recommends for the link

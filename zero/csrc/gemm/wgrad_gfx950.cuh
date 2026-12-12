@@ -97,6 +97,42 @@ template <class Cfg> struct Wgrad {
         }
     }
 
+    // HipKittens' col_l load of a register tile from a shared one (shared_to_register.cuh, a base
+    // tile per st_16x32 subtile, stride 8: two ds_read_b64_tr_b16 per base tile), through the
+    // ds_read_tr16_b64 builtin instead of inline asm: the compiler then sees the reads, places its
+    // own waits before the MFMAs that use them and does not give a read's address register to an
+    // earlier read's result (the upstream two-instruction asm has no early-clobber outputs).
+    template <class RT, class ST>
+    __device__ __forceinline__ static void load_col(RT &dst, const ST &src) {
+        using v4i16     = short __attribute__((ext_vector_type(4)));
+        using lds_v4i16 = v4i16 __attribute__((address_space(3)));
+        static_assert(RT::rows == ST::rows && RT::cols == ST::cols);
+        static_assert(ST::underlying_subtile_rows == RT::base_tile_rows &&
+                          ST::underlying_subtile_cols == RT::base_tile_cols,
+                      "one register base tile per shared subtile");
+        static_assert(RT::base_tile_stride == 8 && RT::base_tile_num_strides == 1 &&
+                      std::is_same_v<typename ST::shape, kittens::st_16x32_s>);
+        const int      lane = kittens::laneid();
+        const int      row  = (lane % 16) / 4 + lane / RT::base_tile_cols * RT::base_tile_stride;
+        const int      col  = (lane % 4) * 4 + 16 * ((lane % RT::base_tile_cols) / 16);
+        const uint32_t addr =
+            (uint32_t) reinterpret_cast<uintptr_t>(&src.data[0]) + src.swizzle({row, col});
+#pragma unroll
+        for (int ii = 0; ii < ST::subtiles_per_col; ii++)
+#pragma unroll
+            for (int jj = 0; jj < ST::subtiles_per_row; jj++) {
+                const uint32_t at = addr + (ii * ST::underlying_subtiles_per_row + jj) *
+                                               ST::underlying_subtile_bytes;
+                const v4i16 lo =
+                    __builtin_amdgcn_ds_read_tr16_b64_v4i16((lds_v4i16 *) (uintptr_t) at);
+                const v4i16 hi = __builtin_amdgcn_ds_read_tr16_b64_v4i16(
+                    (lds_v4i16 *) (uintptr_t) (at + 4 * ST::underlying_subtile_row_bytes));
+                auto &d                           = dst.tiles[ii][jj].data;
+                *reinterpret_cast<v4i16 *>(&d[0]) = lo;
+                *reinterpret_cast<v4i16 *>(&d[2]) = hi;
+            }
+    }
+
     // acc = (a [k0 .. k0 + 64 steps, m0 .. m0 + 256)^T @ b [.., n0 .. n0 + 256))^T, this wave's
     // part: wave (wn, wm) holds dw^T rows n0 + wn * 128 .. + 128 by columns m0 + wm * 64 .. + 64.
     __device__ __forceinline__ static void run(char *smem, const bf16 *a, int64_t lda,
@@ -126,8 +162,14 @@ template <class Cfg> struct Wgrad {
 
         // One barrier per K step: once step t is in LDS (and every wave is past step t - 1), the
         // loads of step t + 1 go into the other stage and run under step t's MFMAs. Inside a step
-        // the reads of 16-row slice kk + 1 go out right behind the MFMAs of slice kk (two register
-        // sets).
+        // the reads of 16-row slice kk + 1 are issued ahead of the MFMAs of slice kk (two register
+        // sets); the compiler places the waits (load_col).
+        XRegs x[2];
+        YRegs y[2];
+        auto  read = [&](int st, int kk, int r) {
+            load_col(x[r], subtile_inplace<16, kHalf>(Xs[st][wn], {kk, 0}));
+            load_col(y[r], subtile_inplace<16, 64>(Ys[st][wm / 2], {kk, wm % 2}));
+        };
         issue(0, 0);
         for (int t = 0; t < steps; t++) {
             const int st = t & 1;
@@ -135,23 +177,16 @@ template <class Cfg> struct Wgrad {
             __syncthreads();
             if (t + 1 < steps)
                 issue(t + 1, st ^ 1);
-            XRegs x[2];
-            YRegs y[2];
-            auto  read = [&](int kk, int r) {
-                load(x[r], subtile_inplace<16, kHalf>(Xs[st][wn], {kk, 0}));
-                load(y[r], subtile_inplace<16, 64>(Ys[st][wm / 2], {kk, wm % 2}));
-            };
-            read(0, 0);
+            read(st, 0, 0);
 #pragma unroll
             for (int kk = 0; kk < kStep / 16; kk++) {
-                // the reads are inline asm: keep the MFMAs (no memory operands) below the wait
-                __builtin_amdgcn_sched_barrier(0);
-                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                // all of slice kk + 1's reads ahead of slice kk's MFMAs (the scheduler would sink
+                // each read to its first use, and every MFMA would wait for its operands)
+                if (kk + 1 < kStep / 16)
+                    read(st, kk + 1, (kk + 1) & 1);
                 __builtin_amdgcn_sched_barrier(0);
                 mma_AtB(acc, x[kk & 1], y[kk & 1], acc);
                 __builtin_amdgcn_sched_barrier(0);
-                if (kk + 1 < kStep / 16)
-                    read(kk + 1, (kk + 1) & 1);
             }
         }
         __syncthreads(); // every wave is done with the stages (the epilogue reuses the LDS)
@@ -200,10 +235,13 @@ __global__ __launch_bounds__(Cfg::kThreads, 2) void zero_wgrad_kernel(WgradArgs 
     const int s0    = (int) ((int64_t) slice * steps / p.split);
     const int s1    = (int) ((int64_t) (slice + 1) * steps / p.split);
 
+    // a segmented a: the tile's columns lie in one segment (seg_cols a multiple of the tile)
+    const bf16     *a    = static_cast<const bf16 *>(p.seg_cols ? p.segs[m0 / p.seg_cols] : p.a);
+    const int       am0  = p.seg_cols ? m0 % p.seg_cols : m0;
+    const int       cols = p.seg_cols ? p.seg_cols : p.M;
     typename W::Acc acc;
-    W::run(smem, static_cast<const bf16 *>(p.a), p.lda, ((int64_t) (p.K - 1) * p.lda + p.M) * 2,
-           static_cast<const bf16 *>(p.b), p.ldb, ((int64_t) (p.K - 1) * p.ldb + p.N) * 2, m0, n0,
-           s0, s1 - s0, acc);
+    W::run(smem, a, p.lda, ((int64_t) (p.K - 1) * p.lda + cols) * 2, static_cast<const bf16 *>(p.b),
+           p.ldb, ((int64_t) (p.K - 1) * p.ldb + p.N) * 2, am0, n0, s0, s1 - s0, acc);
 
     if (p.split > 1) {
         // partial (tile, slice): pairs 2 j, 2 j + 1 of thread t, 16 bytes at
