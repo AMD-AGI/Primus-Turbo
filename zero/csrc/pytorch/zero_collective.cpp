@@ -6,7 +6,7 @@
 
 #include "zero_collective.hpp"
 
-#ifdef PRIMUS_TURBO_GFX1250
+#if defined(PRIMUS_TURBO_GFX1250) || defined(PRIMUS_TURBO_GFX950)
 
 #include <ATen/cuda/CUDAContext.h>
 
@@ -201,6 +201,26 @@ Poster::Poster(const std::string &owner, int64_t num_queues, int64_t first_engin
     poster_ = zc::create(owner, (int) num_queues, (int) first_engine);
 }
 
+Poster::Poster(const std::string &owner, const std::vector<int64_t> &engines) {
+    poster_ = zc::create(owner, std::vector<int>(engines.begin(), engines.end()));
+}
+
+std::string arch() {
+    return zc::arch();
+}
+
+int64_t max_copy_bytes() {
+    return (int64_t) zc::max_copy_bytes();
+}
+
+int64_t kfd_node(int64_t device) {
+    return zc::kfd_node((int) device);
+}
+
+int64_t link_engine(int64_t node, int64_t peer) {
+    return zc::link_engine((int) node, (int) peer);
+}
+
 Poster::~Poster() {
     destroy();
 }
@@ -304,4 +324,4 @@ int64_t Poster::num_queues() const {
 
 } // namespace primus_turbo::pytorch::zero_collective
 
-#endif // PRIMUS_TURBO_GFX1250
+#endif // PRIMUS_TURBO_GFX1250 || PRIMUS_TURBO_GFX950

@@ -59,11 +59,23 @@ struct Push {
 
 class Poster;
 
-// `owner` names the SDMA queues: posters with the same owner and queue count share them and must
-// post on one stream. Queue i runs on SDMA engine (first_engine + i) % 16.
+// `owner` names the SDMA queues: posters with the same owner and engines share them and must post
+// on one stream. Queue i runs on SDMA engine (first_engine + i) % 16, or engines[i]. gfx950: a
+// kernel's doorbell starts the queues of even engines only, and each xGMI link has the even engine
+// KFD recommends for it (link_engine); the Zero* ops put queue i on the link to peer i % peers.
 Poster *create(const std::string &owner, int num_queues, int first_engine = 0);
-void    destroy(Poster *poster);
-int     num_queues(const Poster *poster);
+Poster *create(const std::string &owner, const std::vector<int> &engines);
+
+// The architecture the code is built for ("gfx1250" / "gfx950"), and the most bytes one
+// COPY_LINEAR packet moves (gfx1250: 64 MiB, gfx950: 4 MiB); a piece above it goes as several.
+const char *arch();
+uint64_t    max_copy_bytes();
+// The KFD node of a HIP device, and the SDMA engine KFD recommends for the link from node to peer
+// (gfx950: an even one; -1: none, e.g. node == peer).
+int  kfd_node(int device);
+int  link_engine(int node, int peer);
+void destroy(Poster *poster);
+int  num_queues(const Poster *poster);
 
 // Enqueued on `stream`; returns before any byte moves. Piece (j, c) goes to queue (c * num_peers +
 // j) % num_queues. Before writing its queue, the kernel waits until the engine finished the

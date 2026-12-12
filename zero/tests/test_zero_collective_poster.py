@@ -14,7 +14,7 @@ import time
 import pytest
 import torch
 
-from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 
 
 def _module():
@@ -26,8 +26,8 @@ def _module():
 
 
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and is_gfx1250() and _module() is not None),
-    reason="the Zero* SDMA poster needs primus_turbo.zero._C and a gfx1250 GPU",
+    not (torch.cuda.is_available() and (is_gfx1250() or is_gfx950()) and _module() is not None),
+    reason="the Zero* SDMA poster needs primus_turbo.zero._C and a gfx1250 or gfx950 GPU",
 )
 
 
@@ -36,7 +36,12 @@ class _Poster:
     hanging the stream."""
 
     def __init__(self, name, num_queues=8, first_engine=0):
-        self.poster = _module().Poster(f"test_zero_collective_poster/{name}", num_queues, first_engine)
+        owner = f"test_zero_collective_poster/{name}"
+        if _module().arch() == "gfx950":
+            # a kernel's doorbell starts the queues of even engines only
+            self.poster = _module().Poster(owner, [2 * (first_engine + i) % 16 for i in range(num_queues)])
+        else:
+            self.poster = _module().Poster(owner, num_queues, first_engine)
         self.posts = 0
 
     def post(self, src, chunks, chunk_bytes, dst, flags, value, src_peer_stride=0, counters=None, add=0):
@@ -137,6 +142,43 @@ def test_counter_gate():
     poster.join()
     assert torch.equal(dst, src.expand(peers, -1))
     assert (flags == 9).all()
+
+
+def test_flag_gate_at_least():
+    """POLL_REGMEM >=: piece (j, c) waits in its engine until flag (j, c) is at least the reference,
+    and a flag past it releases the piece as well (the receivers' pulls of zero_gemm_a2a)."""
+    peers, chunks, chunk, ref = 3, 2, 1 << 20, 5
+    src = _bytes(peers, chunks * chunk, seed=6)
+    dst = torch.zeros_like(src)
+    gates = torch.zeros(peers, chunks, dtype=torch.int64, device="cuda")
+    flags = torch.zeros(peers, chunks, dtype=torch.int64, device="cuda")
+    poster = _Poster("gate_ge", 3)
+    poster.poster.post_pieces(
+        chunks,
+        chunk,
+        [s.data_ptr() for s in src],
+        [d.data_ptr() for d in dst],
+        [f.data_ptr() for f in flags],
+        [g.data_ptr() for g in gates],
+        ref,
+        True,
+        4,
+    )
+    poster.posts += 1
+    torch.cuda.synchronize()
+    time.sleep(0.05)
+    assert not flags.any() and not dst.any(), "pieces started before their gates were set"
+    # peer j's pieces wait in order on queue j: a held piece holds the ones behind it
+    gates[0, 0] = ref - 1
+    gates[1, 0], gates[1, 1] = ref, ref - 1
+    gates[2, 0], gates[2, 1] = ref + 4, ref
+    torch.cuda.synchronize()
+    time.sleep(0.05)
+    assert flags.cpu().tolist() == [[0, 0], [4, 0], [4, 4]]
+    gates.fill_(ref + 7)
+    poster.join()
+    assert torch.equal(dst, src)
+    assert (flags == 4).all()
 
 
 def test_ring_wraps():

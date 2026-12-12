@@ -435,7 +435,7 @@ def zero_link_args():
                 "-lnuma",
                 "-Wl,--exclude-libs,libhsakmt.a",
             ]
-    raise RuntimeError(f"gfx1250 build needs libhsakmt.a (looked in {[str(c) for c in candidates]})")
+    raise RuntimeError(f"the Zero* ops need libhsakmt.a (looked in {[str(c) for c in candidates]})")
 
 
 def build_kernels_extension():
@@ -525,20 +525,31 @@ def build_torch_extension():
     )
 
 
-def build_zero_extension():
-    """primus_turbo.zero._C: ZeroEP and the Zero* collective GEMMs (zero/csrc), for gfx1250 only.
+def zero_arch(offload_arch_list):
+    """The one architecture primus_turbo.zero._C is built for: gfx1250 if the build has it, else gfx950."""
+    for arch in ("gfx1250", "gfx950"):
+        if f"--offload-arch={arch}" in offload_arch_list:
+            return arch
+    return None
+
+
+def build_zero_extension(arch):
+    """primus_turbo.zero._C: the Zero* collective GEMMs (gfx1250 and gfx950) and ZeroEP (gfx1250), from
+    zero/csrc, for one architecture (zero/csrc/sdma/arch.cuh).
 
     An extension of its own that links neither libprimus_turbo_kernels nor the torch _C, so it can be
     rebuilt alone (ZERO_ONLY). Its translation units make no device calls into each other, so it is
     built without -fgpu-rdc: every object carries its finished device code, an edit recompiles that
-    file only, and the link generates no device code.
+    file only, and the link generates no device code. Sources named *_gfx1250.cu build for gfx1250
+    only, *_gfx950.cu for gfx950 only.
     """
     from torch.utils.cpp_extension import CUDAExtension
 
     rdc_only = {"-fgpu-rdc", "--hip-link", "-Xoffload-linker", "--allow-multiple-definition"}
-    extra_flags = get_common_flags(archs=(["--offload-arch=gfx1250"], ["-DPRIMUS_TURBO_GFX1250"]))
-    # zero/csrc carries its own copy of the HipKittens CDNA5 headers (zero/csrc/hipkittens) and
-    # includes them directly, so the 3rdparty/hipkittens architecture define does not apply
+    extra_flags = get_common_flags(archs=([f"--offload-arch={arch}"], [f"-DPRIMUS_TURBO_{arch.upper()}"]))
+    # zero/csrc carries its own copies of the HipKittens headers (zero/csrc/hipkittens: CDNA5,
+    # zero/csrc/hipkittens_cdna4) and includes them directly, so the 3rdparty/hipkittens architecture
+    # define does not apply
     extra_flags["extra_compile_args"] = {
         key: [f for f in flags if f not in rdc_only and f != "-DKITTENS_CDNA4"]
         for key, flags in extra_flags["extra_compile_args"].items()
@@ -551,7 +562,10 @@ def build_zero_extension():
         Path(dirname, name)
         for dirname, _, names in os.walk(ZERO_CSRC)
         for name in names
-        if Path(name).suffix in (".cpp", ".cu") and "_hip." not in name
+        if Path(name).suffix in (".cpp", ".cu")
+        and "_hip." not in name
+        and (arch == "gfx1250" or not name.endswith("_gfx1250.cu"))
+        and (arch == "gfx950" or not name.endswith("_gfx950.cu"))
     )
     return CUDAExtension(
         name="primus_turbo.zero._C",
@@ -626,8 +640,10 @@ if __name__ == "__main__":
             kernels_ext = build_kernels_extension()
             torch_ext = build_torch_extension()
             jax_ext = build_jax_extension()
-        with_zero = BUILD_TORCH and (ZERO_ONLY or "--offload-arch=gfx1250" in offload_arch_list)
-        zero_ext = build_zero_extension() if with_zero else None
+        zero_target = zero_arch(offload_arch_list)
+        if ZERO_ONLY and zero_target is None:
+            raise ValueError("PRIMUS_TURBO_ZERO_ONLY builds for gfx1250 or gfx950 (GPU_ARCHS)")
+        zero_ext = build_zero_extension(zero_target) if BUILD_TORCH and zero_target else None
     ext_modules = [e for e in (kernels_ext, torch_ext, jax_ext, zero_ext) if e is not None]
 
     # Entry points and Install Requires

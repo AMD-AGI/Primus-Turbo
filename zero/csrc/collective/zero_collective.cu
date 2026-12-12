@@ -4,6 +4,9 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
+// The SDMA poster of the Zero* collective GEMMs, for gfx1250 and gfx950 alike (the packets, the
+// engines' and CUs' memory ordering and the largest COPY_LINEAR come from sdma/<arch>/).
+//
 // One post: a kernel with one block per SDMA queue. Block i waits until its engine finished the
 // previous post (the FENCE that ends every post writes the post's sequence number into done[i]),
 // then writes the packets of its pieces, (j, c) = piece i, i + Q, ... of the chunk-major list
@@ -39,7 +42,7 @@ using namespace primus_turbo::sdma;
 namespace {
 
 constexpr int      kThreads      = 64;
-constexpr uint64_t kMaxCopyBytes = 64ull << 20;
+constexpr uint64_t kMaxCopyBytes = kMaxCopyLinearBytes;
 constexpr uint64_t kRingBytes    = 4ull << 20;
 constexpr uint32_t kPollInterval = 0x10;
 
@@ -124,12 +127,12 @@ __device__ __forceinline__ void post_block(const PostArgs &a, int i) {
     }
     if (threadIdx.x == 0)
         put_fence(q.ring, s + n * item, mask, (uint64_t) (a.done + i), a.seq);
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+    zero_arch::release_to_engines();
     __syncthreads();
     if (threadIdx.x == 0) {
         const uint64_t w = s * 4 + bytes;
         store_sys(q.wptr, w);
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        zero_arch::release_to_engines();
         store_sys(q.doorbell, w);
         a.dq[i].w = w;
     }
@@ -153,12 +156,15 @@ __global__ void join_kernel(const uint32_t *done, int Q, uint32_t seq) {
 
 class Poster {
 public:
-    Poster(const std::string &owner, int num_queues, int first_engine) : Q(num_queues) {
+    Poster(const std::string &owner, const std::vector<int> &engines) : Q((int) engines.size()) {
         PRIMUS_TURBO_CHECK(Q >= 1 && Q <= kMaxQueues, "num_queues ", Q);
-        PRIMUS_TURBO_CHECK(first_engine >= 0 && first_engine < 16, "first_engine ", first_engine);
+        for (const int e : engines)
+            PRIMUS_TURBO_CHECK(
+                e >= 0 && e < 16 && (!zero_arch::kGfx950 || e % 2 == 0), "engine ", e,
+                zero_arch::kGfx950 ? ": gfx950 starts the user queues of even engines only" : "");
         int device;
         PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device));
-        pool = queue_pool(owner, device, Q, kRingBytes, first_engine);
+        pool = queue_pool(owner, device, engines, kRingBytes);
         // The engines write it and the kernels poll it: uncached, so a CU load does not keep a
         // stale line of an earlier post. The FENCE that writes it uses L2 BYPASS (see put_fence).
         PRIMUS_TURBO_CHECK_HIP(
@@ -178,7 +184,31 @@ public:
 };
 
 Poster *create(const std::string &owner, int num_queues, int first_engine) {
-    return new Poster(owner, num_queues, first_engine);
+    PRIMUS_TURBO_CHECK(first_engine >= 0 && first_engine < 16, "first_engine ", first_engine);
+    std::vector<int> engines;
+    for (int i = 0; i < num_queues; i++)
+        engines.push_back((first_engine + i) % 16);
+    return new Poster(owner, engines);
+}
+
+Poster *create(const std::string &owner, const std::vector<int> &engines) {
+    return new Poster(owner, engines);
+}
+
+const char *arch() {
+    return zero_arch::kArchName;
+}
+
+uint64_t max_copy_bytes() {
+    return kMaxCopyBytes;
+}
+
+int kfd_node(int device) {
+    return (int) kfd_node_of(device);
+}
+
+int link_engine(int node, int peer) {
+    return sdma::link_engine((uint32_t) node, (uint32_t) peer);
 }
 
 void destroy(Poster *poster) {

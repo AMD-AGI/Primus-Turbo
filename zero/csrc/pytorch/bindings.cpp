@@ -4,18 +4,20 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// primus_turbo.zero._C: ZeroEP and the Zero* collective GEMMs. An extension of its own, built for
-// gfx1250 alone, so zero/build.sh rebuilds it without the rest of Primus-Turbo.
+// primus_turbo.zero._C: the Zero* collective GEMMs (gfx1250, gfx950) and ZeroEP (gfx1250). An
+// extension of its own, built for one architecture, so zero/build.sh rebuilds it without the rest
+// of Primus-Turbo.
 
 #include <torch/extension.h>
 
 #include "zero_collective.hpp"
 #include "zero_ep.hpp"
 
-namespace zero_ep         = primus_turbo::pytorch::zero_ep;
 namespace zero_collective = primus_turbo::pytorch::zero_collective;
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+#ifdef PRIMUS_TURBO_GFX1250
+    namespace zero_ep = primus_turbo::pytorch::zero_ep;
     // ********* ZeroEP (SDMA expert-parallel dispatch) *********
     auto ep_module = m.def_submodule("ep", "ZeroEP: MoE dispatch over user-mode SDMA queues");
     pybind11::class_<zero_ep::Engine>(ep_module, "Engine")
@@ -38,6 +40,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_static("routing_slot_bytes", &zero_ep::Engine::routing_slot_bytes)
         .def_static("payload_signal_bytes", &zero_ep::Engine::payload_signal_bytes)
         .def_static("combine_ctrl_bytes", &zero_ep::Engine::combine_ctrl_bytes);
+#endif
 
     // ********* Zero* collective GEMMs (device-issued SDMA pushes) *********
     auto collective_module =
@@ -45,6 +48,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     pybind11::class_<zero_collective::Poster>(collective_module, "Poster")
         .def(pybind11::init<const std::string &, int64_t, int64_t>(), pybind11::arg("owner"),
              pybind11::arg("num_queues"), pybind11::arg("first_engine") = 0)
+        .def(pybind11::init<const std::string &, const std::vector<int64_t> &>(),
+             pybind11::arg("owner"), pybind11::arg("engines"))
         .def("post", &zero_collective::Poster::post)
         .def("post_pieces", &zero_collective::Poster::post_pieces, pybind11::arg("chunks"),
              pybind11::arg("chunk_bytes"), pybind11::arg("srcs"), pybind11::arg("dsts"),
@@ -56,6 +61,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("queue_state", &zero_collective::Poster::queue_state)
         .def("num_queues", &zero_collective::Poster::num_queues)
         .def("destroy", &zero_collective::Poster::destroy);
+    collective_module.def("arch", &zero_collective::arch);
+    collective_module.def("max_copy_bytes", &zero_collective::max_copy_bytes);
+    collective_module.def("kfd_node", &zero_collective::kfd_node, pybind11::arg("device"));
+    collective_module.def("link_engine", &zero_collective::link_engine, pybind11::arg("node"),
+                          pybind11::arg("peer"));
     collective_module.def("gemm_tiles", &zero_collective::gemm_tiles);
     collective_module.def("gemm", &zero_collective::gemm, pybind11::arg("a"), pybind11::arg("b"),
                           pybind11::arg("c"), pybind11::arg("tile"));

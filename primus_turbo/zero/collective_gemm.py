@@ -4,8 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Zero* collective GEMMs for gfx1250, in HIP: the collective on the SDMA copy engines, posted by the
-GPU; the GEMM on the HipKittens-derived tile of ``zero/csrc/gemm``.
+"""Zero* collective GEMMs for gfx1250 (MI455X) and gfx950 (MI355X), in HIP: the collective on the SDMA
+copy engines, posted by the GPU; the GEMM on the HipKittens-derived tile of ``zero/csrc/gemm``.
 
 Zero: neither a compute unit nor the host moves the collective's data. A small kernel ahead of the
 GEMM on the current stream writes the SDMA packets into user-mode queues and rings their doorbells
@@ -76,9 +76,11 @@ A2A_GEMM_FLAG_REGION = 3
 GEMM_A2A_FLAG_REGION = 4
 
 WORKSPACE_NAME = "gfx1250_zero"
-DEFAULT_NUM_QUEUES = 8
+# SDMA queues per pusher, None: the architecture's default (gfx1250: 8, any queue reaching any peer;
+# gfx950: one per peer, on the engine KFD recommends for the link to it).
+DEFAULT_NUM_QUEUES = None
+GFX1250_NUM_QUEUES = 8
 MAX_CHUNKS = 64
-MAX_COPY_BYTES = 64 << 20
 
 
 def _module():
@@ -92,13 +94,27 @@ def _module():
 def _require_module():
     module = _module()
     if module is None:
-        raise RuntimeError("the Zero* collective GEMMs need primus_turbo.zero._C (zero/build.sh, gfx1250)")
+        raise RuntimeError(
+            "the Zero* collective GEMMs need primus_turbo.zero._C (zero/build.sh, gfx1250 or gfx950)"
+        )
     return module
 
 
 def zero_collective_available() -> bool:
-    """Whether primus_turbo.zero._C is built (gfx1250 builds, or zero/build.sh)."""
+    """Whether primus_turbo.zero._C is built (gfx1250 and gfx950 builds, or zero/build.sh)."""
     return _module() is not None
+
+
+@functools.lru_cache(maxsize=None)
+def _arch() -> str:
+    """The architecture primus_turbo.zero._C is built for: "gfx1250" or "gfx950"."""
+    return _require_module().arch()
+
+
+@functools.lru_cache(maxsize=None)
+def _max_copy_bytes() -> int:
+    """The most bytes one SDMA COPY_LINEAR moves (gfx1250: 64 MiB, gfx950: 4 MiB)."""
+    return _require_module().max_copy_bytes()
 
 
 def _align(value: int, alignment: int) -> int:
@@ -120,6 +136,13 @@ class ZeroWorkspace:
         self.symm_mem = SymmetricMemory(group, self.num_bytes, signal_pad_size=0)
         self.heaps = list(self.symm_mem.buffer_ptrs)
         self.peer_ptrs = torch.tensor(self.heaps, dtype=torch.int64, device="cuda")
+        # Every rank's KFD node, so that gfx950 can put the queues to each peer on that link's engine.
+        self.kfd_nodes = None
+        if _arch() == "gfx950":
+            node = torch.tensor([_require_module().kfd_node(torch.cuda.current_device())], device="cuda")
+            nodes = torch.empty(self.num_ranks, dtype=node.dtype, device="cuda")
+            dist.all_gather_into_tensor(nodes, node, group=group)
+            self.kfd_nodes = nodes.tolist()
         torch.cuda.synchronize()
         dist.barrier(group=group, device_ids=[torch.cuda.current_device()])
 
@@ -194,7 +217,7 @@ class ZeroPusher:
         self.peers = [(self.rank + i) % self.num_ranks for i in range(1, self.num_ranks)]
         self.epoch = 0
         self.num_queues = num_queues
-        self.poster = _require_module().Poster(f"zero_collective/{ws.group.group_name}", num_queues)
+        self.poster = self._poster(f"zero_collective/{ws.group.group_name}", 0)
         # The pulls of zero_gemm_a2a, on engines of their own: their polls wait for the peers and must
         # not hold the signals queued behind them. Created on first use.
         self._recv_poster = None
@@ -205,6 +228,25 @@ class ZeroPusher:
         # POLL target, one for all chunks of a call). Each chunk count has its own set, so the
         # counters of a set grow in step whatever chunk counts the calls in between used.
         self._counters: dict = {}
+
+    def _poster(self, owner: str, first_engine: int):
+        """A poster of ``num_queues`` queues. gfx1250: queue i on engine (first_engine + i) % 16, any queue
+        reaching any peer. gfx950: queue i on the even engine KFD recommends for the link to peer i % P
+        (P peers); a push's piece (j, c) goes to queue (c P + j) % num_queues, so with num_queues a
+        multiple of P every piece travels on its own link's engine."""
+        module = _require_module()
+        if _arch() != "gfx950":
+            return module.Poster(owner, self.num_queues, first_engine)
+        if not self.peers:
+            return None
+        P = len(self.peers)
+        assert self.num_queues % P == 0, f"gfx950 needs num_queues a multiple of the {P} peers"
+        nodes = self.ws.kfd_nodes
+        engines = []
+        for p in self.peers:
+            engine = module.link_engine(nodes[self.rank], nodes[p])
+            engines.append(engine if engine >= 0 else 0)  # no link (same GPU): the PCIe engine 0
+        return module.Poster(owner, [engines[i % P] for i in range(self.num_queues)])
 
     def bank_addr(self, rank: int, epoch: int) -> int:
         return self.ws.bank_addr(rank, epoch)
@@ -312,8 +354,8 @@ class ZeroPusher:
         if not self.peers:
             return
         if self._recv_poster is None:
-            self._recv_poster = _require_module().Poster(
-                f"zero_collective_recv/{self.ws.group.group_name}", self.num_queues, self.num_queues % 16
+            self._recv_poster = self._poster(
+                f"zero_collective_recv/{self.ws.group.group_name}", self.num_queues % 16
             )
         self._recv_poster.post_pieces(
             chunks,
@@ -339,7 +381,8 @@ class ZeroPusher:
             self._recv_posted = False
 
     def destroy(self) -> None:
-        self.poster.destroy()
+        if self.poster is not None:
+            self.poster.destroy()
         if self._recv_poster is not None:
             self._recv_poster.destroy()
 
@@ -347,7 +390,14 @@ class ZeroPusher:
 _PUSHERS: dict = {}
 
 
-def get_zero_pusher(group, bank_bytes: int, num_queues: int = DEFAULT_NUM_QUEUES) -> ZeroPusher:
+def default_num_queues(num_ranks: int) -> int:
+    """The SDMA queues of a pusher on this architecture: gfx1250 8, gfx950 one per peer."""
+    return max(1, num_ranks - 1) if _arch() == "gfx950" else GFX1250_NUM_QUEUES
+
+
+def get_zero_pusher(group, bank_bytes: int, num_queues: Optional[int] = DEFAULT_NUM_QUEUES) -> ZeroPusher:
+    if num_queues is None:
+        num_queues = default_num_queues(group.size())
     ws = get_zero_workspace(group, bank_bytes)
     old = _PUSHERS.get(group.group_name)
     if old is not None and old.ws is ws and old.num_queues == num_queues:
@@ -442,7 +492,7 @@ def _a2a_gemm_stagger_chunks(M: int, N: int, K: int, tile: Sequence[int], num_ra
     if (
         waves > 2
         or chunks > min(blocks, MAX_CHUNKS)
-        or -(-blocks // chunks) * tile[0] * K * EB > MAX_COPY_BYTES
+        or -(-blocks // chunks) * tile[0] * K * EB > _max_copy_bytes()
     ):
         return 0
     return chunks
@@ -468,7 +518,7 @@ def zero_ag_gemm(
     *,
     out: Optional[torch.Tensor] = None,
     chunks: int = 2,
-    num_queues: int = DEFAULT_NUM_QUEUES,
+    num_queues: Optional[int] = DEFAULT_NUM_QUEUES,
     tile: Optional[Sequence[int]] = None,
     group_m: int = 16,
     seg_swizzle: int = -1,
@@ -521,7 +571,7 @@ def zero_gemm_rs(
     *,
     out: Optional[torch.Tensor] = None,
     chunks: Optional[int] = None,
-    num_queues: int = DEFAULT_NUM_QUEUES,
+    num_queues: Optional[int] = DEFAULT_NUM_QUEUES,
     tile: Optional[Sequence[int]] = None,
     group_m: int = 16,
     parts: str = "all",
@@ -591,7 +641,7 @@ def zero_a2a_gemm(
     *,
     out: Optional[torch.Tensor] = None,
     chunks: Optional[int] = None,
-    num_queues: int = DEFAULT_NUM_QUEUES,
+    num_queues: Optional[int] = DEFAULT_NUM_QUEUES,
     tile: Optional[Sequence[int]] = None,
     group_m: int = 16,
     stagger: Optional[bool] = None,
@@ -626,7 +676,9 @@ def zero_a2a_gemm(
     blocks = M // tile[0]
     even = blocks % chunks == 0
     assert 1 <= chunks <= min(blocks, MAX_CHUNKS) and R * MAX_CHUNKS <= FLAGS_PER_REGION, f"chunks={chunks}"
-    assert even or -(-blocks // chunks) * tile[0] * K * EB <= MAX_COPY_BYTES, "uneven pieces above 64 MiB"
+    assert even or -(-blocks // chunks) * tile[0] * K * EB <= _max_copy_bytes(), (
+        "uneven pieces above one COPY_LINEAR"
+    )
     assert not stagger or chunks % (R - 1) == 0, f"stagger needs chunks a multiple of {R - 1}"
     if out is None:
         out = torch.empty(M, N, dtype=a.dtype, device=a.device)
@@ -674,7 +726,7 @@ def zero_gemm_a2a(
     *,
     out: Optional[torch.Tensor] = None,
     chunks: Optional[int] = None,
-    num_queues: int = DEFAULT_NUM_QUEUES,
+    num_queues: Optional[int] = DEFAULT_NUM_QUEUES,
     tile: Optional[Sequence[int]] = None,
     group_m: int = 16,
     parts: str = "all",

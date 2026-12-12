@@ -6,7 +6,7 @@
 
 #pragma once
 
-#ifdef PRIMUS_TURBO_GFX1250
+#if defined(PRIMUS_TURBO_GFX1250) || defined(PRIMUS_TURBO_GFX950)
 
 #include <ATen/ATen.h>
 #include <cstdint>
@@ -24,6 +24,8 @@ namespace primus_turbo::pytorch::zero_collective {
 class Poster {
 public:
     Poster(const std::string &owner, int64_t num_queues, int64_t first_engine);
+    // Queue i on SDMA engine engines[i] (gfx950: even engines; the link's, see link_engine).
+    Poster(const std::string &owner, const std::vector<int64_t> &engines);
     ~Poster();
 
     // Piece c of peer j from src + j * src_peer_stride + c * chunk_bytes, gated on counters
@@ -87,6 +89,14 @@ void gemm_a2a(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
               const std::optional<at::Tensor> &stage, int64_t counters, int64_t num_ranks,
               int64_t rank, int64_t chunks, const std::vector<int64_t> &tile);
 
+// The architecture the extension is built for ("gfx1250" / "gfx950"), the most bytes one
+// COPY_LINEAR moves, the KFD node of a HIP device and the SDMA engine KFD recommends for the link
+// from node to peer (-1: none).
+std::string arch();
+int64_t     max_copy_bytes();
+int64_t     kfd_node(int64_t device);
+int64_t     link_engine(int64_t node, int64_t peer);
+
 } // namespace primus_turbo::pytorch::zero_collective
 
-#endif // PRIMUS_TURBO_GFX1250
+#endif // PRIMUS_TURBO_GFX1250 || PRIMUS_TURBO_GFX950
