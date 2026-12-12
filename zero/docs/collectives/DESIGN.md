@@ -20,7 +20,7 @@
 结论：
 
 1. **SDMA 写本卡内存（本卡拷贝、pull）合计只有 ~1–1.2 TB/s**，peer 写进来（push）有 ~1.4 TB/s。
-2. 所以 AG / A2A 的**两跳通用路径**有一个下界：接收端的引擎要往 `out` 里写 `R·M` 字节（`R−1` 份 bank→out 加本 rank 一份），64 MiB/rank 时约 `256 MiB / 1.1 TB/s ≈ 230–280 µs`，**大消息上比 RCCL（~200 µs）慢**。小消息上 SDMA 的延迟远低于 RCCL，通用路径仍然更快。
+2. 所以 AG / A2A 的**两跳通用路径**有一个下界：接收端的引擎要往 `out` 里写 `R·M` 字节（`R−1` 份 bank→out 加本 rank 一份），64 MiB/rank 时约 `256 MiB / 1.1 TB/s ≈ 230–280 µs`，**大消息上比 RCCL（~200 µs）慢**。实测（§7）更准确的说法是：本卡引擎搬运的总字节数（本卡拷贝 + 往外 push）合计 ~1.1 TB/s，两跳 A2A 要搬 1.75·m、一跳只要 m。小消息上 SDMA 也不比 RCCL 快（§7：空 post + join ~10 µs，一次远端写 + FENCE ~18.5 µs，RCCL 1 MiB ~21 µs）。
 3. **一跳**（peer 的引擎直接写进本 rank 的 `out`）只受 push 的 ~1.4 TB/s 限制，64 MiB/rank 约 145 µs（加本 rank 一份本卡拷贝约 186 µs），比 RCCL 快。这要求 `out` 在 peer 的地址空间里有映射，也就是零拷贝快速路径（`zero_symmetric_empty`）。
 4. RS 天生是一跳：peer 把部分和 push 进本 rank 的 bank，CU 只读本卡内存做求和，不需要 SDMA 的本卡拷贝。
 
@@ -36,7 +36,7 @@ zero_symmetric_empty(shape, dtype, group) -> Tensor
 - 语义同 `all_gather_into_tensor` / `reduce_scatter_tensor` / `all_to_all_single`（等长），按第 0 维切分，contiguous。
 - 所有工作排在当前 stream：post kernel →（RS：reduce kernel）→ join kernel。stream 越过 join 时 `out` 完整、`x` 可复用。所有 rank 在同一个 group 上按相同顺序调用；和融合算子共用 `ZeroPusher` 的 epoch。
 - AG / A2A 按字节搬运，任意 dtype；RS 支持 bf16、fp32，fp32 累加，按 src rank `0..R−1` 的固定顺序相加，结果按位可复现。
-- `mode`：通用路径用 `"push"` 还是 `"pull"`（None：默认值，见 §6）。`out` 位于 `zero_symmetric_empty` 分配的 buffer 里时自动走一跳快速路径（所有 rank 的选择必须一致，见 §4）。
+- `mode`：通用路径用 `"push"` 还是 `"pull"`（None：push，见 §7）。`out` 位于 `zero_symmetric_empty` 分配的 buffer 里、且每 peer 块 > 2 MiB 时自动走一跳快速路径（所有 rank 的选择必须一致，见 §4；SPMD 下天然一致）。`num_queues` 对 AG / A2A 最多 8。
 - CUDA graph capture 中调用直接 `RuntimeError`（epoch 由 host 记录，replay 会复用同一个 epoch，flag 已经 ≥ 它，会读到旧数据）。
 
 ## 2. SDMA 原语：`Xfer` post（`zero_collective.h`）
@@ -115,9 +115,51 @@ void post_xfers_pair(Poster *, const XferPost &, uint32_t, Poster *, const XferP
 **大消息**：
 
 - 单片 > 64 MiB：post kernel 拆成多个 COPY_LINEAR。
-- bank 上限 `ZERO_COLLECTIVE_BANK_CAP`（默认 256 MiB，环境变量 `PRIMUS_TURBO_ZERO_BANK_MB` 可改），这已是 TP 融合算子在 llama3-70b 16K 下的 bank 大小，不会额外增大 workspace。一次 call 需要的 bank 超过上限时，按段循环：每段 `seg = floor(cap / ((R−1) · S_align))` 字节/peer（pull AG 是 `cap`），每段是一次完整的 call（自己的 epoch、bank、join），所以上面的不变量逐段成立。段之间的空隙是一次 join → post（~10 µs），FSDP 级别的消息建议走零拷贝路径（不分段）。
+- bank 上限 `DEFAULT_BANK_CAP`（默认 1 GiB，环境变量 `PRIMUS_TURBO_ZERO_BANK_MB` 可改；bank 按需增长，只有真的来了这么大的消息才会占这么多显存，最多 2 GiB / rank，MI455X 有 432 GiB）。一次 call 需要的 bank 超过上限时，按段循环：每段 `seg = floor(cap / ((R−1) · S_align))` 字节/peer（pull AG 是 `cap`），每段是一次完整的 call（自己的 epoch、bank、join），所以上面的不变量逐段成立。取舍：段边界会排空流水（下一段的 push 排在本段的 reduce / 拷贝之后），256 MiB 上限时 RS 1 GiB 要 4 段、比 1 GiB 上限慢 15–19%（第 5 轮）；1 GiB 上限让 R = 4 时每 rank 1 GiB 以内的 RS、FSDP 25–500 MiB 的梯度 bucket 都是一段。AG / A2A 的大消息建议走一跳路径（不用 bank，不分段）。
 - `chunks`、`num_queues` 的默认值见 §7（数据）。
 
 ## 7. 默认值与数据
 
-（下面的表在实现和测量之后填写。）
+4 × MI455X，R = 4，bf16，`benchmark/ops/training/bench_zero_collectives_gfx1250.py`（µs：各迭代中位数、各 rank 最大值；尺寸是每 rank 的发送字节 m）。优化过程见 `agent/workspace/zero_collectives_gfx1250_20261212/`（每轮 summary、两进程取每行最小值）。
+
+### 默认值（都由数据决定）
+
+| 参数 | 默认 | 依据 |
+|---|---|---|
+| 一跳路径 chunks | 1（每 peer 一片，各占一个引擎） | 第 2 轮：AG sym 64 MiB ch 1/2/8 = 185/199/215 µs；一跳路径接收端不会提前消费分片，多片只增加串行的 drain |
+| 一跳路径门槛 | 每 peer 块 > 2 MiB | 第 6 轮：更小的块 READY 往返比 bank→out 的本卡拷贝贵，走 push 两跳（A2A 1–4 MiB +21–35%） |
+| 通用路径 mode | push | push 和 pull 在 AG 上互有胜负（大消息 pull 好 5–8%，小消息 push 好），A2A 上 push 一直更好（64 MiB 107 vs 132 µs）；默认 push |
+| 通用路径 / RS chunks | `clamp(per_peer // 8 MiB, 1, 8)` | RS 1/2/4/8/16 片扫描：默认值离最优 ≤ 3%；通用路径对 chunks 不敏感（受引擎总字节数限制） |
+| num_queues | 8（AG / A2A 最多 8） | > 8 时接收队列和发送队列落在同一引擎上，每次 call 卡 ~2.8 ms（轮询中的队列占着引擎，peer 之间循环等待） |
+| RS reduce workgroup | 128 | 第 4 轮：每个 workgroup ~66 GB/s 本卡流量，128 个才能跑在到达速度前面且尾巴短；并发 GEMM 的减速反而比 32 个小（13.7% vs 16.9%，RCCL ~20%） |
+| bank 上限 | 1 GiB | 第 5 轮，见 §6 |
+
+### 和 RCCL 对比（第 6 轮代码，RCCL µs / Zero µs，> 1 表示 Zero 快）
+
+| 类别 | 几何平均 | 范围 | 说明 |
+|---|---|---|---|
+| AG 原地（x 是对称 out 的本 rank 块） | 1.072 | 0.75–1.31 | ≥ 16 MiB 全部 ≥ RCCL（64 MiB 1.20–1.31，1 GiB 1.08） |
+| AG 对称 out | 0.972 | 0.74–1.14 | ≥ 32 MiB 时 1.0–1.15；1 GiB 0.91（本卡那份拷贝和 push 抢引擎总带宽） |
+| A2A 对称 out | 0.989 | 0.71–1.16 | 32–80 MiB 1.0–1.16，≥ 128 MiB 0.95–1.0 |
+| RS | 0.923 | 0.74–1.09 | ≥ 128 MiB ≈ 1.0–1.09；16–64 MiB 0.85–0.9 |
+| AG 通用（任意 out） | 0.628 | 0.49–0.75 | 两跳，受引擎总字节数限制 |
+| A2A 通用 | 0.656 | 0.53–0.88 | 同上 |
+| 全部（主指标） | 0.851 | | 第 1 轮 0.784 |
+
+小消息（≤ 4 MiB）所有路径都在 RCCL 的 0.75–0.85：SDMA 的固定延迟（空 post + join ~10 µs，其中 post kernel ~4 µs、引擎从 doorbell 到写完 done ~2.6 µs；远端写 + FENCE ~18.5 µs；两跳或往返 ~25 µs）高于 RCCL 1 MiB 的 ~21 µs。试过且无效：POLL interval（0x1 / 0x4 / 0x10）、post kernel 的 done 等待挪到写包之后、把 join 合进 post kernel（launch 间隙已被隐藏）。少用队列（4 个）能省 ~1.5 µs，但队列数在 pusher 里是固定的，不能按 call 改。
+
+### 和计算并发（另一条 stream 上的 hipBLASLt 16384×7168×8192，llama3.1-70b TP4 MLP）
+
+| op | RCCL：GEMM 减速 / 总时间 | Zero：GEMM 减速 / 总时间 |
+|---|---|---|
+| AG 64 MiB（push 通用路径） | +20.8% / 1097 µs | +1.1% / 920 µs（不同进程间有 +2% 和 +16% 两种情况） |
+| AG 64 MiB（对称 out） | +20.3% / 1096 µs | +10.2% / 1003 µs |
+| RS 256 MiB | +19.7% / 1090 µs | +14.8% / 1046 µs |
+| A2A 64 MiB（push） | +5.2% / 959 µs | +1.8% / 929 µs |
+| A2A 64 MiB（对称 out） | +5.4% / 959 µs | +2.7% / 933 µs |
+
+RCCL 的 AG / RS 是 256 个 workgroup × 256 线程、A2A 是 224 × 512，几乎占满所有 CU；Zero 的 AG / A2A 只有 post kernel（8–16 个 64 线程的 block，几 µs）和 1 个 join block，RS 的 reduce 128 个 workgroup。
+
+### RS 的 reduce kernel
+
+单独跑（256 MiB 输入、无等待）：16 / 32 / 64 / 128 个 workgroup = 311 / 167 / 95 / 57 µs，即每个 workgroup ~66 GB/s 本卡流量（R + 1 个流），线性扩展。每 lane 在飞的访存加倍反而慢 25–30%（256 VGPR + spill，第 3 轮）。
