@@ -103,8 +103,8 @@ constexpr int      kRedTok       = 2;  // tokens per combine reduce block
 constexpr int      kRedParts     = kWaves / kRedTok; // waves per token in a reduce block
 constexpr int      kPhaseTok     = 2048; // mean tokens per rank from which combine has two phases
 
-// wait_kernel's blocks have twice the waves, so fewer CUs keep the expand rows in flight while
-// they spin for arrivals; block 0 uses the first kThreads.
+// wait_kernel's and local_copy_kernel's blocks have twice the waves, so fewer CUs keep the rows
+// in flight (and spin for arrivals); wait's block 0 uses the first kThreads.
 constexpr int kWaitThreads = 2 * kThreads;
 constexpr int kWaitWaves   = kWaitThreads / kWave;
 
@@ -326,9 +326,10 @@ __device__ __forceinline__ uint64_t load_tagged(const uint64_t *p, uint64_t tag)
     return check_tag(v, tag);
 }
 
-// Exclusive prefix of v[0, n) into out[0, n], out[n] = total; n <= kMaxExperts, kThreads threads.
+// Exclusive prefix of v[0, n) into out[0, n], out[n] = total; n <= kMaxExperts, kThreads or
+// kWaitThreads threads.
 __device__ void block_exclusive_scan(const uint32_t *v, uint32_t *out, int n) {
-    __shared__ uint32_t warp_sum[kThreads / kittens::WARP_THREADS];
+    __shared__ uint32_t warp_sum[kWaitThreads / kittens::WARP_THREADS];
     const int           lo = threadIdx.x * kPerThread;
     uint32_t            local[kPerThread], sum = 0;
 #pragma unroll
@@ -694,15 +695,15 @@ __global__ void __launch_bounds__(kThreads) replay_kernel(Args a) {
 
 // The wait's copy of this rank's rows to itself, from a.src into a.out, after the dispatch or
 // replay kernel: its post blocks saw the whole count matrix and the lists, so nothing here waits.
-// Wave w of block b copies rows b * kWaves + w, + gridDim.x * kWaves, ... of the local experts in
-// order.
-__global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
+// Wave w of block b copies rows b * kWaitWaves + w, + gridDim.x * kWaitWaves, ... of the local
+// experts in order.
+__global__ void __launch_bounds__(kWaitThreads) local_copy_kernel(Args a) {
     __shared__ uint32_t mine[kMaxExperts], mpre[kMaxExperts + 1], tot[kMaxExperts],
         toff[kMaxExperts + 1], below[kMaxExperts];
     if (*a.rovf) // overflow: post flagged it, nothing is copied
         return;
     const uint64_t *mat = mat_of(a) + a.me * a.El;
-    for (int x = threadIdx.x; x < a.El; x += kThreads) {
+    for (int x = threadIdx.x; x < a.El; x += kWaitThreads) {
         uint32_t t = 0, b = 0;
         for (int s = 0; s < a.NR; s++) {
             const uint64_t v = load_tagged(mat + (size_t) s * a.E + x, a.rtag);
@@ -719,7 +720,8 @@ __global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
     block_exclusive_scan(tot, toff, a.El);
     const uint32_t rows = mpre[a.El];
     const int      lane = kittens::laneid(), vec = a.row / 16;
-    for (uint32_t j = blockIdx.x * kWaves + kittens::warpid(); j < rows; j += gridDim.x * kWaves) {
+    for (uint32_t j = blockIdx.x * kWaitWaves + kittens::warpid(); j < rows;
+         j += gridDim.x * kWaitWaves) {
         int l = 0, h = a.El; // last local expert with mpre[l] <= j
         while (h - l > 1) {
             const int m = (l + h) / 2;
@@ -1651,8 +1653,9 @@ public:
 namespace {
 
 void launch_local_copy(const Engine *engine, const Args &a, uint64_t max_rows, hipStream_t stream) {
-    const uint64_t grid = std::min<uint64_t>(engine->num_cus, (max_rows + kWaves - 1) / kWaves);
-    local_copy_kernel<<<std::max<uint64_t>(1, grid), kThreads, 0, stream>>>(a);
+    const uint64_t grid =
+        std::min<uint64_t>(engine->num_cus * 5 / 8, (max_rows + kWaitWaves - 1) / kWaitWaves);
+    local_copy_kernel<<<std::max<uint64_t>(1, grid), kWaitThreads, 0, stream>>>(a);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
