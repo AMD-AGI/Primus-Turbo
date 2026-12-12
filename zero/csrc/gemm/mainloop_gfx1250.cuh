@@ -16,7 +16,7 @@
 //     the other ones after it, beside the next block's first reads.
 #pragma once
 
-#include "gemm/tile_config.cuh"
+#include "gemm/tile_config_gfx1250.cuh"
 
 namespace primus_turbo::zero_collective::gemm_tile {
 
@@ -87,7 +87,7 @@ template <class Cfg> struct Mainloop {
     }
 
     // acc = (A[0 .. 256) @ B[0 .. 256)^T)^T over K, this wave's part. Every wave calls it; `lds`
-    // holds Cfg::kLdsBytes. AOp / BOp: Operand or a walk of their own (tile_config.cuh).
+    // holds Cfg::kLdsBytes. AOp / BOp: Operand or a walk of their own (operand.cuh).
     template <class AOp, class BOp>
     __device__ static void run(char *lds, const AOp &a, const BOp &b, int K, Acc &acc) {
         kittens::sched::lock_simd();

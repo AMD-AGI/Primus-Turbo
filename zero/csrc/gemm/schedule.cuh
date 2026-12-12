@@ -9,7 +9,7 @@
 // per tile, in the order the tiles' inputs become available.
 #pragma once
 
-#include "gemm/tile_config.cuh"
+#include "gemm/operand.cuh"
 #include "sdma/sys_sync.cuh"
 
 namespace primus_turbo::zero_collective::gemm_tile {

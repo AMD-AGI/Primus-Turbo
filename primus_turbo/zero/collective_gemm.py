@@ -673,6 +673,7 @@ def zero_a2a_gemm(
         chunks = default_a2a_gemm_chunks(M, N, K, tile, R)
     if stagger is None:
         stagger = _a2a_gemm_stagger_chunks(M, N, K, tile, R) > 0 and chunks % (R - 1) == 0
+    stagger = stagger and R > 1  # the order of the peers' segments; one rank has none
     blocks = M // tile[0]
     even = blocks % chunks == 0
     assert 1 <= chunks <= min(blocks, MAX_CHUNKS) and R * MAX_CHUNKS <= FLAGS_PER_REGION, f"chunks={chunks}"

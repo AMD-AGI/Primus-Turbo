@@ -4,60 +4,20 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// The Zero* GEMM tile (gfx1250): one workgroup computes one 256 x 256 tile of C = A @ B^T (A [rows,
-// K], B [N, K], row-major bf16, fp32 accumulation). A kernel is
-//
-//     zero_gemm_kernel<TileConfig, Schedule, Epilogue>      (kernel_gfx1250.cuh)
-//
-//   TileConfig  compile-time geometry, register / LDS tile types (this file)
-//   Mainloop    the K loop, HipKittens rung 12 (mainloop_gfx1250.cuh)
-//   Schedule    workgroup -> tile, where its A rows come from, what it waits for (schedule.cuh)
-//   Epilogue    the staged C tile -> C: store, stage + signal, or wait + add (epilogue_gfx1250.cuh)
-//
-// on the HipKittens (CDNA5) tile types and primitives, see hk_gfx1250.cuh. An op picks a Schedule
-// and an Epilogue.
+// The architecture-neutral parts of the Zero* GEMM tile: the flags of the pieces, the operands the
+// mainloop walks (where a K block is, what to wait for before loading it) and the work item a
+// Schedule hands the mainloop and the Epilogue. The tile geometry and the mainloop are per
+// architecture (gemm/tile_config_<arch>.cuh, gemm/mainloop_<arch>.cuh).
 #pragma once
 
+#include <hip/hip_bf16.h>
+
 #include "collective/zero_collective.h"
-#include "gemm/hk_gfx1250.cuh"
 #include "sdma/sys_sync.cuh"
 
 namespace primus_turbo::zero_collective::gemm_tile {
 
-using hk::bf16;
-
-// HipKittens rung 12 (kernels/cdna5/gemm/bf16fp32/gfx1250/12_gemm_two_waves) without its cluster:
-// 256 x 256, BLOCK_K 128 (four 32-wide sub-steps), eight waves at two per SIMD, two register slots
-// of operands, WMMAs interleaved with the next sub-step's LDS reads.
-//
-// The kernel computes the tile transposed, C^T = B A^T: a lane of its accumulator holds eight
-// consecutive rows of the kernel's C, which are eight consecutive columns of ours, so our row-major
-// C is the kernel's column-major C, as upstream. Kernel A is our B (N rows), kernel B our A (M
-// rows); upstream's 4 x 2 wave grid is 2 x 4 along our M x N, a 128 x 64 part of the tile per wave.
-struct TileConfig {
-    static constexpr int kTileM = 256, kTileN = 256, kTileK = 128;
-    static constexpr int kWarpsM = 2, kWarpsN = 4, kStages = 2;
-    static constexpr int kWarps   = kWarpsM * kWarpsN;
-    static constexpr int kThreads = kWarps * hk::kWave;
-    static constexpr int kWarpM = kTileM / kWarpsM, kWarpN = kTileN / kWarpsN;
-    static constexpr int kKStep = 32, kSubSteps = kTileK / kKStep;
-    // K tails read as zero (TDM bounds); 8 keeps every row 16-byte aligned for the TDM
-    static constexpr int kKMultiple = 8;
-
-    using Deep  = hk::St<kTileN, kTileK>;      // one stage of kernel A (= B) or kernel B (= A)
-    using ARegs = hk::OperandTile<kWarpN>;     // kernel A operands of one sub-step
-    using BRegs = hk::OperandTile<kWarpM>;     // kernel B operands of one sub-step
-    using Acc   = hk::AccTile<kWarpN, kWarpM>; // [n][m] of the wave's part
-    // C staged for the stores: column-major in kernel terms, so a row of ours is contiguous.
-    using CStage = kittens::st<bf16, kTileN, kTileM, hk::Padded, kittens::ducks::st_layout::col>;
-
-    static constexpr int kStageBytes = kStages * 2 * sizeof(Deep);
-    static constexpr int kLdsBytes   = kStageBytes > (int) sizeof(CStage) ? kStageBytes
-                                                                          : (int) sizeof(CStage);
-    static_assert(kLdsBytes <= hk::kLdsSegments * hk::kLdsSegmentBytes,
-                  "the operand stages do not fit in LDS");
-    static_assert(kTileM == kTileN, "kernel A and B share the stage type");
-};
+using bf16 = __hip_bfloat16;
 
 // The flag of rank src's piece `chunk` (the post's flag[j] + 8 c with flag[j] at src * kMaxChunks).
 __host__ __device__ __forceinline__ int flag_slot(int src, int chunk) {

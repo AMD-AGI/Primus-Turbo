@@ -157,11 +157,12 @@ def main():
     group = one_rank_group()
     print(f"tile {tile}, tp {args.tp}")
     print(f"{'layer':<26}{'seq':>7}{'M':>7}{'N':>7}{'K':>6}" + "".join(f"{c:>9}" for c in COLS))
-    seen = {c: [] for c in ("hip", "hip_tf", "hip_op", "fly_op", "fly/hip")}
+    seen = {c: [] for c in ("hip", "hip_tf", "hip_op", "fly_op", "fly/hip", "blaslt", "hip/blaslt")}
     for layer, seq, M, N, K in shapes(args.tp, args.seq):
         if args.layers and not any(s in layer for s in args.layers):
             continue
         t = bench_shape(layer[:2], M, N, K, tile, group, not args.no_flydsl)
+        t["hip/blaslt"] = t["hip"] / t["blaslt"]
         row = "".join(f"{t[c]:>9{FORMATS.get(c, '.1f')}}" for c in COLS)
         print(f"{layer:<26}{seq:>7}{M:>7}{N:>7}{K:>6}" + row, flush=True)
         if args.json:
@@ -173,7 +174,8 @@ def main():
     g = {c: statistics.geometric_mean(v) if v else float("nan") for c, v in seen.items()}
     print(
         f"geomean hip {g['hip']:.1f} us, {g['hip_tf']:.1f} TFLOPS; hip_op {g['hip_op']:.1f} us, "
-        f"fly_op {g['fly_op']:.1f} us, fly/hip {g['fly/hip']:.2f}"
+        f"fly_op {g['fly_op']:.1f} us, fly/hip {g['fly/hip']:.2f}; hipBLASLt {g['blaslt']:.1f} us, "
+        f"hip/hipBLASLt {g['hip/blaslt']:.3f}"
     )
     dist.destroy_process_group()
 

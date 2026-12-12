@@ -7,7 +7,7 @@
 // The one kernel of the Zero* GEMMs: a Schedule, the Mainloop of the TileConfig and an Epilogue.
 #pragma once
 
-#include "gemm/epilogue_gfx1250.cuh"
+#include "gemm/epilogue.cuh"
 #include "gemm/mainloop_gfx1250.cuh"
 #include "gemm/schedule.cuh"
 
@@ -33,6 +33,14 @@ __global__ __launch_bounds__(Cfg::kThreads, 1) void zero_gemm_kernel(const bf16 
     kittens::sync::wait_ds<0>();
     kittens::sync::sync();
     e.template apply<Cfg>(cs, w);
+}
+
+// The launch of one tile per workgroup (zero_gemm_launch.cuh).
+template <class Cfg, class Schedule, class Epilogue>
+void launch_tiles(const Schedule &s, const Epilogue &e, const bf16 *b, int N, int K,
+                  hipStream_t stream) {
+    zero_gemm_kernel<Cfg, Schedule, Epilogue>
+        <<<s.tiles(), Cfg::kThreads, 0, stream>>>(b, N, K, s, e);
 }
 
 } // namespace primus_turbo::zero_collective::gemm_tile

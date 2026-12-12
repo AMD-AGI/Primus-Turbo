@@ -19,7 +19,7 @@ write fails.
 import pytest
 import torch
 
-from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 from primus_turbo.zero.collective_gemm import MAX_CHUNKS
 
 
@@ -32,12 +32,13 @@ def _module():
 
 
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and is_gfx1250() and _module() is not None),
-    reason="the Zero* GEMMs need primus_turbo.zero._C and a gfx1250 GPU",
+    not (torch.cuda.is_available() and (is_gfx1250() or is_gfx950()) and _module() is not None),
+    reason="the Zero* GEMMs need primus_turbo.zero._C and a gfx1250 or gfx950 GPU",
 )
 
-# the compiled geometries; test_tiles_compiled fails when they change
-TILES = [(256, 256, 128, 2, 4)]
+# the compiled geometries per architecture; test_tiles_compiled fails when they change
+_TILES = {"gfx1250": [(256, 256, 128, 2, 4)], "gfx950": [(256, 256, 64, 4, 2)]}
+TILES = _TILES[_module().arch() if _module() is not None else "gfx1250"]
 TILE_IDS = ["256x256"]
 K_MULTIPLE = 8  # K tails read as zero
 

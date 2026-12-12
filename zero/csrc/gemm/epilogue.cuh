@@ -9,7 +9,7 @@
 // so the LDS -> global path is changed in one place.
 #pragma once
 
-#include "gemm/tile_config.cuh"
+#include "gemm/operand.cuh"
 #include "sdma/sys_sync.cuh"
 
 namespace primus_turbo::zero_collective::gemm_tile {
@@ -48,14 +48,16 @@ __device__ __forceinline__ void for_each_chunk(const typename Cfg::CStage &cs, F
 
 // One chunk of a C row at p: 16 bytes when `vec` (p 16-byte aligned) and the 8 columns are inside
 // n_left, else the bf16x2 pairs that are (n_left is even). kSystem: system-scope stores, for a
-// buffer the copy engines read.
-template <bool kSystem>
+// buffer the copy engines read; kNt: non-temporal stores (an output nothing in this GEMM reads).
+template <bool kSystem, bool kNt = false>
 __device__ __forceinline__ void store_chunk(bf16 *p, const u32x4 &v, int n_left, bool vec) {
     if (vec && n_left >= 8) {
         if constexpr (kSystem) {
             uint64_t *q = reinterpret_cast<uint64_t *>(p);
             sdma::store_sys(q, (uint64_t) v.y << 32 | v.x);
             sdma::store_sys(q + 1, (uint64_t) v.w << 32 | v.z);
+        } else if constexpr (kNt) {
+            __builtin_nontemporal_store(v, reinterpret_cast<u32x4 *>(p));
         } else {
             *reinterpret_cast<u32x4 *>(p) = v;
         }
@@ -67,6 +69,8 @@ __device__ __forceinline__ void store_chunk(bf16 *p, const u32x4 &v, int n_left,
         if (2 * e < n_left) {
             if constexpr (kSystem)
                 sdma::store_sys(q + e, v[e]);
+            else if constexpr (kNt)
+                __builtin_nontemporal_store(v[e], q + e);
             else
                 q[e] = v[e];
         }
@@ -93,12 +97,14 @@ __device__ __forceinline__ bool rows_vec_aligned(const bf16 *p, int64_t ld) {
     return (ld & 7) == 0 && (reinterpret_cast<uintptr_t>(p) & 15) == 0;
 }
 
-// The tile into C; kSystem: system-scope stores, for a buffer the copy engines read.
+// The tile into C; kSystem: system-scope stores, for a buffer the copy engines read; else
+// non-temporal stores when Cfg::kNtStoreC.
 template <class Cfg, bool kSystem, class W>
 __device__ __forceinline__ void store_tile(const typename Cfg::CStage &cs, const W &w) {
     const bool vec = rows_vec_aligned(w.c, w.ldc);
     for_each_chunk<Cfg>(cs, [&](int r, int c, const u32x4 &v) {
-        store_chunk<kSystem>(w.c + r * w.ldc + c, v, w.n_valid - c, vec);
+        store_chunk<kSystem, !kSystem && Cfg::kNtStoreC>(w.c + r * w.ldc + c, v, w.n_valid - c,
+                                                         vec);
     });
 }
 
@@ -162,7 +168,7 @@ struct AddPartialsEpilogue {
 #pragma unroll
             for (int e = 0; e < 4; ++e)
                 out[e] = pack_bf16x2(s[e].x, s[e].y);
-            store_chunk<false>(w.c + r * w.ldc + c, out, n_left, vec);
+            store_chunk<false, Cfg::kNtStoreC>(w.c + r * w.ldc + c, out, n_left, vec);
         });
     }
 };
