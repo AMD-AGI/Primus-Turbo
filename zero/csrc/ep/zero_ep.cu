@@ -67,12 +67,23 @@
 // permuted-prob gradients also sends each (token, k)'s back to the source (after its rows, before
 // the arrival word).
 //
+// gfx950 (sdma/arch.cuh). KFD recommends one even SDMA engine per xGMI link, a kernel's doorbell
+// does not start the queues of odd engines, and one engine fills a link, so a rank's queues are
+// bound to peers: num_queues (Qg) per other rank, on the engine of the link to it (kPeerQueues,
+// serves). A dispatch's or replay's queue to rank g sends, after the routing metadata (dispatch),
+// the rows of its tokens in token order (positions from this rank's metadata) and every few steps
+// FENCEs generation << 24 | tokens walked into g's progress word of (me, queue); g's wait copies a
+// token's row once its queue walked past it. A combine's queues to source s return s's tokens only.
+// What the engines write and the CUs read is uncached and loaded past the CU's L1; what the CUs
+// write in a kernel for its engines to read (combine partial rows) is uncached too, so a doorbell
+// needs the stores complete rather than an L2 write-back.
+//
 // The control words carry the epoch or generation they belong to; one ahead of what a reader
 // expects means a buffer was reused under it, and traps.
 #include "ep/zero_ep.h"
 
+#include "sdma/arch.cuh"
 #include "sdma/sdma_queue.cuh"
-#include "udna1/common/common.cuh"
 
 #include <algorithm>
 #include <memory>
@@ -81,6 +92,8 @@
 namespace primus_turbo::zero_ep {
 
 using namespace primus_turbo::sdma;
+using zero_arch::lane_id;
+using zero_arch::wave_id;
 
 namespace {
 
@@ -88,7 +101,7 @@ constexpr int      kThreads      = 256;
 constexpr int      kMaxTopk      = 16;
 constexpr int      kPerThread    = (kMaxExperts + kThreads - 1) / kThreads;
 constexpr uint64_t kWordStride   = 64;
-constexpr int      kWave         = kittens::WARP_THREADS;
+constexpr int      kWave         = zero_arch::kWave;
 constexpr int      kTokPerBlk    = kThreads / kWave;
 constexpr uint32_t kPosBits      = 22;
 constexpr uint32_t kNoExpert     = ~0u;
@@ -97,11 +110,14 @@ constexpr uint64_t kMaxCopyBytes = 4ull << 20;
 constexpr int      kWaves        = kThreads / kWave;
 constexpr int      kCopyUnroll   = 16; // uint4 loads in flight per lane in local_copy_kernel
 constexpr int      kReduceChunks = 4;  // 16-byte chunks per lane and row in a combine reduce step
-constexpr int      kPostWin      = 64; // tokens per combine post step
-constexpr int      kReduceRows   = 2;  // rows loaded together in a combine reduce step
-constexpr int      kRedTok       = 2;  // tokens per combine reduce block
-constexpr int      kRedParts     = kWaves / kRedTok; // waves per token in a reduce block
-constexpr int      kPhaseTok     = 2048; // mean tokens per rank from which combine has two phases
+// Tokens per combine post step. A step is a few round trips (its tags, the ring stores, the write
+// pointer in host memory, the doorbell); gfx950's queue per source walks all of the source's
+// tokens, gfx1250's 16 queues a 16th of all sources' tokens each.
+constexpr int kPostWin    = zero_arch::kGfx950 ? 256 : 64;
+constexpr int kReduceRows = 2;                // rows loaded together in a combine reduce step
+constexpr int kRedTok     = 2;                // tokens per combine reduce block
+constexpr int kRedParts   = kWaves / kRedTok; // waves per token in a reduce block
+constexpr int kPhaseTok   = 2048; // mean tokens per rank from which combine has two phases
 
 // For arrays of loaded rows: an array of HIP's uint4 (a struct with a union) stays in scratch.
 using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
@@ -126,9 +142,20 @@ struct RoutingLayout {
 
 // A staging buffer's shared signals (zeroed, uncached): arrive [kMaxRanks][kMaxQueues] of uint64
 // (one per use of the buffer from each (source, queue)), then scons [kMaxRanks] words kWordStride
-// apart (the last generation each rank released).
-constexpr uint64_t kStagingCons   = (uint64_t) kMaxRanks * kMaxQueues * 8;
-constexpr uint64_t kStagingSignal = (kStagingCons + kMaxRanks * kWordStride + 4095) / 4096 * 4096;
+// apart (the last generation each rank released), then (gfx950) progress [kMaxRanks][kMaxQueues] of
+// uint32: generation << 24 | tokens the (source, queue) has walked in this use (see post).
+constexpr uint64_t kStagingCons     = (uint64_t) kMaxRanks * kMaxQueues * 8;
+constexpr uint64_t kStagingProgress = kStagingCons + kMaxRanks * kWordStride;
+constexpr uint64_t kStagingSignal   = (kStagingCons + kMaxRanks * kWordStride + 4095) / 4096 * 4096;
+static_assert(kStagingProgress + kMaxRanks * kMaxQueues * 4 <= kStagingSignal, "progress words");
+// A progress word: the low byte of the staging generation, then the tokens walked (< 2^22).
+constexpr uint32_t                           kGenMask = 0xff000000u;
+__host__ __device__ __forceinline__ uint32_t progress_gen(uint64_t sgen) {
+    return (uint32_t) (sgen & 0xff) << 24;
+}
+// Progress FENCEs per queue and use (gfx950), besides the one after the metadata: each costs the
+// engine a round trip to the receiver.
+constexpr uint32_t kProgressFences = 4;
 // The combine control words (zeroed, uncached): carrive [kMaxRanks][2][kMaxQueues] of uint32 (the
 // last combine each (rank, phase, queue) signaled here), then cdone [kMaxRanks] words kWordStride
 // apart (the last combine each rank finished).
@@ -156,6 +183,7 @@ struct Args {
     DeviceQueue   *dq;
     int            Q, me, NR, E, El, K, T, Tmax;
     uint32_t       row;
+    int            Qg; // queues per group (gfx950; see serves), in the padding before epoch
     uint64_t       epoch;
     int64_t        cap;
     const int64_t *topk;
@@ -210,6 +238,68 @@ __device__ __forceinline__ uint64_t crow_of(const Args &a, uint64_t buf, int s, 
     return buf + (((a.cseq & 1) * a.NR + s) * a.Tmax + t) * a.row;
 }
 
+// Queues. A rank's Q queues form groups of Qg, and a group serves its own set of the other ranks:
+// the receivers of its dispatch rows and the sources whose combine partial rows it returns.
+//   gfx1250: one group of all Q queues serves every other rank (KFD recommends all 16 engines for
+//            every link; queue i runs on engine i % 16).
+//   gfx950:  rank r's group G = (g - r - 1) % NR serves rank g alone, its Qg queues on the even
+//            engine KFD recommends for the link to g (each link has one; one engine fills it).
+// With one rank, gfx950 keeps one group, serving nobody, for the queues' own arrivals.
+constexpr bool kPeerQueues = zero_arch::kGfx950;
+
+__host__ __device__ __forceinline__ int num_groups(int NR) {
+    return kPeerQueues && NR > 1 ? NR - 1 : 1;
+}
+// Queues per group, the group of queue i and its index in the group.
+__device__ __forceinline__ int qg(const Args &a) {
+    return kPeerQueues ? a.Qg : a.Q;
+}
+__device__ __forceinline__ int group_of(const Args &a, int i) {
+    return kPeerQueues ? i / a.Qg : 0;
+}
+__device__ __forceinline__ int qloc(const Args &a, int i) {
+    return kPeerQueues ? i % a.Qg : i;
+}
+// Sources in the list of a group (combine): gfx1250 every other rank, gfx950 its one rank.
+__host__ __device__ __forceinline__ int group_sources(int NR) {
+    return kPeerQueues ? (NR > 1 ? 1 : 0) : NR - 1;
+}
+// Source j = 1 .. group_sources of the list of rank r's group G (combine), from r + 1 on.
+__device__ __forceinline__ int group_source(const Args &a, int r, int G, int j) {
+    return kPeerQueues ? (r + 1 + G) % a.NR : (r + j) % a.NR;
+}
+// The group of rank r serving rank g != r.
+__device__ __forceinline__ int group_to(const Args &a, int r, int g) {
+    return kPeerQueues ? (g - r - 1 + a.NR) % a.NR : 0;
+}
+// Whether queue i of rank r sends rows to / returns partial rows of rank g.
+__device__ __forceinline__ bool serves(const Args &a, int r, int i, int g) {
+    return g != r && (!kPeerQueues || group_to(a, r, g) == group_of(a, i));
+}
+// Dispatch: queue i of rank r walks the ranks from walk_start on (gfx1250: r + i, so that at any
+// time the queues spread over all receivers; gfx950: its group's rank) and sends rows to the ones
+// it serves. walk_rank: the rank at walk position w; walk_pos: the position of rank g.
+__device__ __forceinline__ int walk_start(const Args &a, int r, int i) {
+    return kPeerQueues ? (r + 1 + i / a.Qg) % a.NR : (r + i) % a.NR;
+}
+__device__ __forceinline__ int walk_rank(const Args &a, int r, int i, int w) {
+    return kPeerQueues ? (walk_start(a, r, i) + w) % a.NR : (r + i + w) % a.NR;
+}
+__device__ __forceinline__ int walk_pos(const Args &a, int r, int i, int g) {
+    return kPeerQueues ? (g - walk_start(a, r, i) + a.NR) % a.NR
+                       : ((g - r - i) % a.NR + a.NR) % a.NR;
+}
+// The queue of rank r that copies r's routing metadata to rank g (for gfx1250 with Q >= NR, the
+// queue whose first receiver is g).
+__device__ __forceinline__ int meta_queue(const Args &a, int r, int g) {
+    return kPeerQueues ? group_to(a, r, g) * a.Qg : (g - r + a.NR) % a.NR % a.Q;
+}
+// Whether (source s, queue i)'s word of a staging buffer here counts uses: every queue of this rank
+// (its own arrivals) and the queues of the others that serve this rank.
+__device__ __forceinline__ bool arrives(const Args &a, int s, int i) {
+    return i < a.Q && (s == a.me || serves(a, s, i, a.me));
+}
+
 // Source s's metadata in this rank's block of the routing buffer.
 __device__ __forceinline__ uint2 *meta_of(const Args &a, int s) {
     return (uint2 *) (a.ctrl_peer[a.me] + a.L.meta) + (size_t) s * a.Tmax * a.K;
@@ -235,16 +325,18 @@ __device__ __forceinline__ int cphases(const Args &a) {
 __device__ __forceinline__ uint64_t ccut(int P, uint64_t T) {
     return P == 2 ? T / 2 : T;
 }
-// Combine: rank r's queues copy the other ranks' tokens in phases (see ccut). In phase h they split
-// the concatenation of the sources' phase-h tokens (sources from r + 1 on), slice k = [N k / Q, N
-// (k + 1) / Q) of the N tokens going to queue cqueue(h, k), and write c into word (r, h, queue)
-// of each source they copied to. Every rank cuts a source's tokens at the same index, so the
-// source can finish its phase-0 tokens once every rank's queues are through phase 0, before the
-// flight ends. Returns where source s's phase-h tokens start in rank r's phase-h list; *n = N.
-__device__ __forceinline__ uint64_t cseg(const Args &a, int P, int r, int h, int s, uint64_t *n) {
+// Combine: rank r's queues copy the other ranks' tokens in phases (see ccut). In phase h the Qg
+// queues of a group split the concatenation of its sources' phase-h tokens (group_source order),
+// slice k = [N k / Qg, N (k + 1) / Qg) of the N tokens going to queue cqueue(G, h, k), and write c
+// into word (r, h, queue) of each source they copied to. Every rank cuts a source's tokens at the
+// same index, so the source can finish its phase-0 tokens once every rank's queues are through
+// phase 0, before the flight ends. Returns where source s's phase-h tokens start in the phase-h
+// list of rank r's group G; *n = N.
+__device__ __forceinline__ uint64_t cseg(const Args &a, int P, int r, int G, int h, int s,
+                                         uint64_t *n) {
     uint64_t start = 0, t = 0;
-    for (int j = 1; j < a.NR; j++) {
-        const int      x = (r + j) % a.NR;
+    for (int j = 1; j <= group_sources(a.NR); j++) {
+        const int      x = group_source(a, r, G, j);
         const uint64_t T = a.ctok[x];
         start            = x == s ? t : start;
         t += h ? T - ccut(P, T) : ccut(P, T);
@@ -252,13 +344,14 @@ __device__ __forceinline__ uint64_t cseg(const Args &a, int P, int r, int h, int
     *n = t;
     return start;
 }
-// Phase 1's slices are rotated by Q / 2, so that the queues whose slice spans two sources (two
-// arrival words) differ from phase 0's.
-__device__ __forceinline__ int cqueue(const Args &a, int h, int k) {
-    return (k + a.Q - h * (a.Q / 2)) % a.Q;
+// Phase 1's slices are rotated by Qg / 2, so that the queues whose slice spans two sources (two
+// arrival words) differ from phase 0's. cqueue: the queue of group G with slice k; cslice: the
+// slice of queue i.
+__device__ __forceinline__ int cqueue(const Args &a, int G, int h, int k) {
+    return G * qg(a) + (k + qg(a) - h * (qg(a) / 2)) % qg(a);
 }
 __device__ __forceinline__ int cslice(const Args &a, int h, int i) {
-    return (i + h * (a.Q / 2)) % a.Q;
+    return (qloc(a, i) + h * (qg(a) / 2)) % qg(a);
 }
 __device__ __forceinline__ uint64_t carrive_of(const Args &a, int s, int r, int h, int i) {
     return a.cctrl_peer[s] + (((uint64_t) r * 2 + h) * kMaxQueues + i) * 4;
@@ -270,6 +363,14 @@ __device__ __forceinline__ int queue_of(uint32_t T, int Q, uint32_t t) {
 __device__ __forceinline__ uint64_t arrive_peer(const Args &a, int g, int i) {
     return a.ssig_peer[g] + ((uint64_t) a.me * kMaxQueues + i) * 8;
 }
+// gfx950: (source me, queue i)'s progress word in rank g's signals; this rank's,
+// [kMaxRanks][kMaxQueues].
+__device__ __forceinline__ uint64_t progress_peer(const Args &a, int g, int i) {
+    return a.ssig_peer[g] + kStagingProgress + ((uint64_t) a.me * kMaxQueues + i) * 4;
+}
+__device__ __forceinline__ const uint32_t *progress_of(const Args &a) {
+    return (const uint32_t *) (a.ssig_peer[a.me] + kStagingProgress);
+}
 // A receiver copies a row out as the row lands, unless rows may share a cache line (one read before
 // its neighbor landed would keep a stale copy of it).
 __device__ __forceinline__ bool expands_early(const Args &a) {
@@ -277,6 +378,9 @@ __device__ __forceinline__ bool expands_early(const Args &a) {
 }
 
 __device__ __forceinline__ uint64_t load_sys(const uint64_t *p) {
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ uint32_t load_sys(const uint32_t *p) {
     return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 __device__ __forceinline__ void store_sys(uint64_t *p, uint64_t v) {
@@ -323,7 +427,7 @@ __device__ __forceinline__ uint64_t load_tagged(const uint64_t *p, uint64_t tag)
 
 // Exclusive prefix of v[0, n) into out[0, n], out[n] = total; n <= kMaxExperts, kThreads threads.
 __device__ void block_exclusive_scan(const uint32_t *v, uint32_t *out, int n) {
-    __shared__ uint32_t warp_sum[kThreads / kittens::WARP_THREADS];
+    __shared__ uint32_t warp_sum[kThreads / kWave];
     const int           lo = threadIdx.x * kPerThread;
     uint32_t            local[kPerThread], sum = 0;
 #pragma unroll
@@ -333,16 +437,16 @@ __device__ void block_exclusive_scan(const uint32_t *v, uint32_t *out, int n) {
     }
     uint32_t incl = sum;
 #pragma unroll
-    for (int d = 1; d < kittens::WARP_THREADS; d <<= 1) {
-        const uint32_t y = __shfl_up(incl, d, kittens::WARP_THREADS);
-        if (kittens::laneid() >= d)
+    for (int d = 1; d < kWave; d <<= 1) {
+        const uint32_t y = __shfl_up(incl, d, kWave);
+        if (lane_id() >= d)
             incl += y;
     }
-    if (kittens::laneid() == kittens::WARP_THREADS - 1)
-        warp_sum[kittens::warpid()] = incl;
+    if (lane_id() == kWave - 1)
+        warp_sum[wave_id()] = incl;
     __syncthreads();
     uint32_t base = incl - sum;
-    for (int w = 0; w < kittens::warpid(); w++)
+    for (int w = 0; w < wave_id(); w++)
         base += warp_sum[w];
 #pragma unroll
     for (int j = 0; j < kPerThread; j++) {
@@ -500,21 +604,164 @@ __device__ void post(const Args &a, const int i) {
             *a.rovf = any;
     }
     __syncthreads();
-    // Queue i walks the receivers from me + i on: at any time the queues of every rank spread over
-    // all receivers instead of all sending to the same one. n and pre are indexed by walk position.
-    const int shift = (a.me + i) % a.NR * a.El;
+    if constexpr (kPeerQueues) {
+        // gfx950: queue i serves rank g alone (itself with one rank) and walks its tokens
+        // [T j / Qg, T (j + 1) / Qg), j = qloc(i), in order: a token's row goes to the first of
+        // its entries on g, in g's layout (as gfx1250 places it), at the position route claimed
+        // (this rank's metadata). A dispatch's queue meta_queue(me, g) first copies the routing
+        // metadata. After the metadata and every few steps, a FENCE writes progress_gen(sgen) |
+        // tokens walked into g's progress word of (me, i), so that g's wait copies the rows out
+        // as they land; at the end the arrivals at g and here.
+        const int g = walk_start(a, a.me, i);
+#pragma unroll
+        for (int u = 0; u < kPerThread; u++) {
+            const int e = threadIdx.x + u * kThreads;
+            if (e >= a.E)
+                break;
+            if (e / a.El == g)
+                dst[e] = a.stage_peer[g] + ((uint64_t) base[e] - base[g * a.El] + below[u]) * a.row;
+        }
+        const DeviceQueue &q    = a.dq[i];
+        const uint64_t     mask = q.ring_bytes / 4 - 1;
+        const int          lane = lane_id(), wave = wave_id();
+        const bool         other  = g != a.me;
+        const uint32_t     tlo    = (uint32_t) ((uint64_t) a.T * qloc(a, i) / a.Qg);
+        const uint32_t     nt     = (uint32_t) ((uint64_t) a.T * (qloc(a, i) + 1) / a.Qg) - tlo;
+        const uint32_t     steps  = (nt + kThreads - 1) / kThreads;
+        const uint32_t     every  = max(1u, (steps + kProgressFences - 1) / kProgressFences);
+        const uint64_t     mbytes = !a.replay && other && meta_queue(a, a.me, g) == i
+                                        ? (uint64_t) a.T * a.K * sizeof(uint2)
+                                        : 0;
+        const uint32_t     mch    = (uint32_t) ((mbytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
+        const uint64_t     prog   = progress_peer(a, g, i);
+        const uint32_t     gen    = progress_gen(a.sgen);
+        if (threadIdx.x == 0) {
+            const uint64_t bytes = ((uint64_t) nt + mch) * kCopyDwords * 4 +
+                                   ((uint64_t) steps / every + 3) * kFenceDwords * 4 +
+                                   2 * kAtomicDwords * 4;
+            const uint64_t w = q.w;
+            while (w + bytes - load_sys(q.rptr) > q.ring_bytes)
+                spin_pause();
+            // The positions are in this rank's metadata, which route stores (a replay's: its
+            // dispatch's).
+            if (!a.replay)
+                while (__hip_atomic_load(a.stored, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
+                       a.routed)
+                    spin_pause();
+            start_dw = w / 4;
+        }
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        uint64_t at = start_dw;
+        if (mch) {
+            if (threadIdx.x == 0) {
+                const uint64_t from = (uint64_t) meta_of(a, a.me);
+                const uint64_t to   = from - a.ctrl_peer[a.me] + a.ctrl_peer[g];
+                for (uint32_t c = 0; c < mch; c++) {
+                    const uint64_t o = (uint64_t) c * kMaxCopyBytes;
+                    put_copy_linear(q.ring, at + c * kCopyDwords, mask, from + o, to + o,
+                                    (uint32_t) min<uint64_t>(mbytes - o, kMaxCopyBytes));
+                }
+                put_fence(q.ring, at + mch * kCopyDwords, mask, prog, gen);
+            }
+            at += mch * kCopyDwords + kFenceDwords;
+        }
+        const uint2 *meta  = meta_of(a, a.me);
+        const bool   sends = other && !ovf;
+        for (uint32_t s0 = 0, step = 0; s0 < nt; s0 += kThreads, step++) {
+            const uint32_t t    = tlo + s0 + threadIdx.x;
+            bool           keep = false;
+            uint64_t       d    = 0;
+            if (sends && s0 + threadIdx.x < nt) {
+                uint32_t m[kMaxTopk];
+#pragma unroll
+                for (int k = 0; k < kMaxTopk; k++)
+                    m[k] = k < a.K ? meta[(size_t) t * a.K + k].x : kNoExpert;
+#pragma unroll
+                for (int k = 0; k < kMaxTopk; k++) {
+                    const bool here = m[k] != kNoExpert && (int) (m[k] >> kPosBits) / a.El == g;
+                    if (here && !keep)
+                        d = dst[m[k] >> kPosBits] +
+                            (uint64_t) (m[k] & ((1u << kPosBits) - 1)) * a.row;
+                    keep |= here;
+                }
+            }
+            const uint64_t kept = __ballot(keep);
+            if (lane == 0)
+                step_kept[wave] = __popcll(kept);
+            __syncthreads();
+            uint32_t before = __popcll(kept & ((1ull << lane) - 1)), total = 0;
+            for (int w = 0; w < kWaves; w++) {
+                before += w < wave ? step_kept[w] : 0;
+                total += step_kept[w];
+            }
+            if (keep)
+                put_copy_linear(q.ring, at + (uint64_t) before * kCopyDwords, mask,
+                                a.src + (uint64_t) t * a.row, d, a.row);
+            at += (uint64_t) total * kCopyDwords;
+            const bool last  = s0 + kThreads >= nt;
+            const bool fence = other && ((step + 1) % every == 0 || last);
+            if (fence) {
+                if (threadIdx.x == 0)
+                    put_fence(q.ring, at, mask, prog, gen | min(s0 + kThreads, nt));
+                at += kFenceDwords;
+            }
+            // A doorbell after every step but the last (the arrivals' doorbell follows): the
+            // engine copies a step's rows (~30 us at 14 KiB rows) in far longer than the block
+            // writes the next one, and must not wait for it.
+            if (!last) {
+                zero_arch::release_to_engines();
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    store_sys(q.wptr, at * 4);
+                    zero_arch::release_to_engines();
+                    store_sys(q.doorbell, at * 4);
+                }
+            } else {
+                __syncthreads(); // step_kept is rewritten by the next step
+            }
+        }
+        // Every use writes the progress word, so that one of an earlier use never reads as this
+        // one.
+        if (other && nt == 0) {
+            if (threadIdx.x == 0)
+                put_fence(q.ring, at, mask, prog, gen);
+            at += kFenceDwords;
+        }
+        if (threadIdx.x == 0) {
+            if (other)
+                put_atomic_add64(q.ring, at, mask, arrive_peer(a, g, i), 1);
+            put_atomic_add64(q.ring, at + (other ? kAtomicDwords : 0), mask,
+                             arrive_peer(a, a.me, i), 1);
+        }
+        at += (other ? 2 : 1) * kAtomicDwords;
+        zero_arch::release_to_engines();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            store_sys(q.wptr, at * 4);
+            zero_arch::release_to_engines();
+            store_sys(q.doorbell, at * 4);
+            a.dq[i].w = at * 4;
+        }
+        return;
+    }
+    // Queue i walks the ranks from walk_start on (gfx1250: me + i, so that at any time the queues
+    // of every rank spread over all receivers instead of all sending to the same one) and sends
+    // rows to the ones it serves. n and pre are indexed by walk position.
+    const int shift = walk_start(a, a.me, i) * a.El;
 #pragma unroll
     for (int u = 0; u < kPerThread; u++) {
         const int e = threadIdx.x + u * kThreads;
         if (e >= a.E)
             break;
-        const int      g = e / a.El;
-        const uint32_t c = ovf || g == a.me ? 0 : mine[u]; // the wait copies the own rows
-        // Slice (i + e) % Q of the expert's rows: the last slice is the largest, so it rotates over
-        // the queues instead of always landing on queue Q - 1.
-        const uint32_t slice       = (i + e) % a.Q;
-        lo[e]                      = (uint32_t) ((uint64_t) c * slice / a.Q);
-        n[(e + a.E - shift) % a.E] = (uint32_t) ((uint64_t) c * (slice + 1) / a.Q) - lo[e];
+        const int g = e / a.El;
+        // The wait copies the own rows.
+        const uint32_t c = ovf || !serves(a, a.me, i, g) ? 0 : mine[u];
+        // Slice (i + e) % Qg of the expert's rows among the group's queues: the last slice is the
+        // largest, so it rotates over the queues instead of always landing on the last one.
+        const uint32_t slice       = (qloc(a, i) + e) % qg(a);
+        lo[e]                      = (uint32_t) ((uint64_t) c * slice / qg(a));
+        n[(e + a.E - shift) % a.E] = (uint32_t) ((uint64_t) c * (slice + 1) / qg(a)) - lo[e];
         dst[e] = a.stage_peer[g] + ((uint64_t) base[e] - base[g * a.El] + below[u] + lo[e]) * a.row;
     }
     __syncthreads();
@@ -523,11 +770,13 @@ __device__ void post(const Args &a, const int i) {
     const DeviceQueue &q     = a.dq[i];
     const bool         early = expands_early(a);
     // A dispatch's queue i also copies this rank's metadata to the receivers g with
-    // (g - me) % NR % Q == i (for Q >= NR, its first receiver).
+    // meta_queue(me, g) == i.
     const uint64_t mbytes      = !a.replay ? (uint64_t) a.T * a.K * sizeof(uint2) : 0;
     const uint32_t mchunks     = (uint32_t) ((mbytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
     auto           meta_chunks = [&](int w) { // of walk position w
-        const int g = (a.me + i + w) % a.NR;
+        const int g = walk_rank(a, a.me, i, w);
+        if (kPeerQueues)
+            return g != a.me && meta_queue(a, a.me, g) == i ? mchunks : 0u;
         return g != a.me && (i + w) % a.NR % a.Q == i ? mchunks : 0u;
     };
     uint32_t nmeta = 0;
@@ -548,13 +797,13 @@ __device__ void post(const Args &a, const int i) {
                    a.routed)
                 spin_pause();
         start_dw = w / 4;
-        // When the receivers expand rows as they land, each other receiver's packets end with its
+        // When the receivers expand rows as they land, each served receiver's packets end with its
         // metadata copies (if this queue carries them) and its arrival: xoff[w] dwords of those
         // precede the rows of walk position w, and this rank's own arrival goes last. Otherwise
         // the metadata copies and the arrivals all follow the rows.
         xoff[0] = 0;
         for (int w = 0; w < a.NR; w++) {
-            const bool other = (a.me + i + w) % a.NR != a.me;
+            const bool other = serves(a, a.me, i, walk_rank(a, a.me, i, w));
             xoff[w + 1] =
                 early ? xoff[w] + meta_chunks(w) * kCopyDwords + (other ? kAtomicDwords : 0) : 0;
             segk[w] = 0;
@@ -563,11 +812,11 @@ __device__ void post(const Args &a, const int i) {
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     const uint64_t mask = q.ring_bytes / 4 - 1;
-    const int      lane = kittens::laneid(), wave = kittens::warpid();
+    const int      lane = lane_id(), wave = wave_id();
     // Writes the metadata copies of walk position w from dword at on; returns the dword after.
     auto meta_copies = [&](int w, uint64_t at) {
         const uint64_t src = (uint64_t) meta_of(a, a.me);
-        const uint64_t dst = src - a.ctrl_peer[a.me] + a.ctrl_peer[(a.me + i + w) % a.NR];
+        const uint64_t dst = src - a.ctrl_peer[a.me] + a.ctrl_peer[walk_rank(a, a.me, i, w)];
         for (uint64_t o = 0; meta_chunks(w) && o < mbytes; o += kMaxCopyBytes, at += kCopyDwords)
             put_copy_linear(q.ring, at, mask, src + o, dst + o,
                             (uint32_t) (mbytes - o < kMaxCopyBytes ? mbytes - o : kMaxCopyBytes));
@@ -575,8 +824,8 @@ __device__ void post(const Args &a, const int i) {
     };
     // Early: the metadata copies and arrival of walk position w, once its rows are written.
     auto arrival = [&](int w) {
-        const int g = (a.me + i + w) % a.NR;
-        if (g == a.me)
+        const int g = walk_rank(a, a.me, i, w);
+        if (!serves(a, a.me, i, g))
             return;
         uint32_t kept = 0;
         for (int v = 0; v <= w; v++)
@@ -631,7 +880,7 @@ __device__ void post(const Args &a, const int i) {
                 arrival(threadIdx.x);
         }
         if (j0 == 0 && rows > kThreads) {
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+            zero_arch::release_to_engines();
             __syncthreads();
             if (threadIdx.x == 0) {
                 int done = 0; // walk positions whose arrival is written (early)
@@ -639,7 +888,7 @@ __device__ void post(const Args &a, const int i) {
                     done++;
                 const uint64_t w = (start_dw + (uint64_t) packets * kCopyDwords + xoff[done]) * 4;
                 store_sys(q.wptr, w);
-                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+                zero_arch::release_to_engines();
                 store_sys(q.doorbell, w);
             }
         } else {
@@ -659,17 +908,29 @@ __device__ void post(const Args &a, const int i) {
             for (uint64_t w = 0, at = end; w < (uint64_t) a.NR; w++)
                 at = meta_copies((int) w, at);
         end += (uint64_t) nmeta * kCopyDwords;
-        if (threadIdx.x < a.NR)
-            put_atomic_add64(q.ring, end + threadIdx.x * kAtomicDwords, mask,
-                             arrive_peer(a, threadIdx.x, i), 1);
-        end += (uint64_t) a.NR * kAtomicDwords;
+        // Arrivals at the served ranks and at this one, in rank order.
+        if (kPeerQueues) {
+            uint32_t to = 0;
+            for (int g = 0; g < a.NR; g++)
+                to |= g == a.me || serves(a, a.me, i, g) ? 1u << g : 0u;
+            if (threadIdx.x < a.NR && ((to >> threadIdx.x) & 1))
+                put_atomic_add64(q.ring,
+                                 end + __popc(to & ((1u << threadIdx.x) - 1)) * kAtomicDwords, mask,
+                                 arrive_peer(a, threadIdx.x, i), 1);
+            end += (uint64_t) __popc(to) * kAtomicDwords;
+        } else {
+            if (threadIdx.x < a.NR)
+                put_atomic_add64(q.ring, end + threadIdx.x * kAtomicDwords, mask,
+                                 arrive_peer(a, threadIdx.x, i), 1);
+            end += (uint64_t) a.NR * kAtomicDwords;
+        }
     }
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+    zero_arch::release_to_engines();
     __syncthreads();
     if (threadIdx.x == 0) {
         const uint64_t neww = end * 4;
         store_sys(q.wptr, neww);
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        zero_arch::release_to_engines();
         store_sys(q.doorbell, neww);
         a.dq[i].w = neww;
     }
@@ -713,8 +974,8 @@ __global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
     block_exclusive_scan(mine, mpre, a.El);
     block_exclusive_scan(tot, toff, a.El);
     const uint32_t rows = mpre[a.El];
-    const int      lane = kittens::laneid(), vec = a.row / 16;
-    for (uint32_t j = blockIdx.x * kWaves + kittens::warpid(); j < rows; j += gridDim.x * kWaves) {
+    const int      lane = lane_id(), vec = a.row / 16;
+    for (uint32_t j = blockIdx.x * kWaves + wave_id(); j < rows; j += gridDim.x * kWaves) {
         int l = 0, h = a.El; // last local expert with mpre[l] <= j
         while (h - l > 1) {
             const int m = (l + h) / 2;
@@ -743,17 +1004,18 @@ __global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
 
 // The blocks of wait_kernel after the first: other ranks sent a token's row once (to its first
 // entry here, in the staging buffer); copy it into all of the token's entries here in a.out. Item j
-// of the other sources'
-// tokens (sources from me + 1 on) goes to lane j / W % kWave of wave j % W, W waves. The lanes find
-// their tokens' entries here and the queue that carried each row; then the wave copies the rows in
-// the order a queue reaches this rank among its receivers, each once its (source, queue) word holds
-// this epoch, so most of the copies run while the engines still move the rest.
+// of the other sources' tokens goes to lane j / W % kWave of wave j % W, W waves. The lanes find
+// their tokens' entries here and the queue that carried each row; then the wave copies each row
+// once it has landed, so most of the copies run while the engines still move the rest. gfx1250:
+// the items are the sources' tokens one source after the other (from me + 1 on), copied in the
+// order a queue reaches this rank among its receivers, each once its (source, queue) word holds
+// this epoch. gfx950: see the progress words below.
 __device__ void expand(const Args &a, uint64_t expected) {
     constexpr uint32_t kNoRow = ~0u;
     // Masks over the (source, queue) words, bit s * kMaxQueues + i.
     constexpr int kMaskWords = kMaxRanks * kMaxQueues / 64;
     using Mask               = uint64_t[kMaskWords];
-    const int lane           = kittens::laneid();
+    const int lane           = lane_id();
     if (*a.rovf)
         return; // overflow: nothing was sent
     // A dispatch's wait (block 0) writes cbase, ccnt and ctok; a replay's are its dispatch's.
@@ -768,7 +1030,7 @@ __device__ void expand(const Args &a, uint64_t expected) {
     for (int x = 1; x < a.NR; x++)
         n += a.ctok[(a.me + x) % a.NR];
     const uint32_t W  = (gridDim.x - 1) * kWaves;
-    const uint32_t gw = (blockIdx.x - 1) * kWaves + kittens::warpid();
+    const uint32_t gw = (blockIdx.x - 1) * kWaves + wave_id();
     // Words seen to hold this use of the staging buffer.
     const uint64_t *words = arrive_of(a);
     Mask            seen  = {};
@@ -792,7 +1054,11 @@ __device__ void expand(const Args &a, uint64_t expected) {
                     b < a.NR * kMaxQueues && b % kMaxQueues < a.Q ? load_sys(words + b) : 0;
                 if (v > expected)
                     __builtin_trap();
-                const uint64_t m = (uint64_t) (uint32_t) __ballot(v == expected) << (b0 & 63);
+                // The wave's lanes are bits b0 .. b0 + kWave - 1 of the mask: half a mask word
+                // on wave32, all of one on wave64.
+                const uint64_t m = kWave == 64
+                                       ? (uint64_t) __ballot(v == expected)
+                                       : (uint64_t) (uint32_t) __ballot(v == expected) << (b0 & 63);
 #pragma unroll
                 for (int w = 0; w < kMaskWords; w++)
                     seen[w] |= b0 >> 6 == w ? m : 0ull;
@@ -800,18 +1066,127 @@ __device__ void expand(const Args &a, uint64_t expected) {
             if (missing(need))
                 spin_pause();
         }
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        zero_arch::acquire_from_engines();
     };
-    const bool pipe = expands_early(a);
+    // gfx950 copies every row once it landed (its loads of engine-written rows skip the L1).
+    const bool pipe = kPeerQueues || expands_early(a);
     if (!pipe) {
         Mask all = {};
         for (int x = 1; x < a.NR; x++)
             for (int i = 0; i < a.Q; i++)
-                set(all, (a.me + x) % a.NR * kMaxQueues + i);
+                if (arrives(a, (a.me + x) % a.NR, i))
+                    set(all, (a.me + x) % a.NR * kMaxQueues + i);
         wait_for(all);
     }
     const int      vec  = a.row / 16;
     const uint64_t base = a.stage_peer[a.me];
+    // Token t of source s here: dst[k] the row of entry k if its expert is here, else kNoRow; src
+    // the row of the first entry here (where the sender put the token's row in the staging buffer),
+    // with its expert ef and position sf; returns the entries here.
+    auto entries = [&](int s, uint32_t t, uint32_t (&dst)[kMaxTopk], uint32_t &src, uint32_t &ef,
+                       uint32_t &sf) {
+        const uint2    *meta = meta_of(a, s) + (size_t) t * a.K;
+        const uint32_t *cb   = a.cbase + (size_t) s * a.El;
+        uint32_t        m[kMaxTopk];
+#pragma unroll
+        for (int k = 0; k < kMaxTopk; k++)
+            m[k] = k < a.K ? zero_arch::load_engine(&meta[k].x) : kNoExpert;
+        int nh = 0;
+#pragma unroll
+        for (int k = 0; k < kMaxTopk; k++) {
+            const bool     here = m[k] != kNoExpert && (int) (m[k] >> kPosBits) / a.El == a.me;
+            const uint32_t pos  = m[k] & ((1u << kPosBits) - 1);
+            const uint32_t row  = here ? cb[(m[k] >> kPosBits) % a.El] + pos : kNoRow;
+            dst[k]              = row;
+            if (here && !nh)
+                src = row, ef = m[k] >> kPosBits, sf = pos;
+            nh += here;
+        }
+        return nh;
+    };
+    // The wave copies lane l's token from the staging buffer into all of its entries here.
+    auto copy_item = [&](int l, const uint32_t (&dst)[kMaxTopk], uint32_t src) {
+        // Lane k takes item l's dst[k].
+        uint32_t row = kNoRow;
+#pragma unroll
+        for (int k = 0; k < kMaxTopk; k++) {
+            const uint32_t d = __shfl(dst[k], l);
+            row              = lane == k ? d : row;
+        }
+        const uint64_t              rest = __ballot(row != kNoRow);
+        const zero_arch::EngineRows sp((const void *) (base + (uint64_t) __shfl(src, l) * a.row),
+                                       a.row);
+        // Branch-free as in local_copy_kernel: lanes past the end redo the last chunk.
+        for (int c0 = lane; c0 < vec; c0 += kCopyUnroll * kWave) {
+            u32x4 v[kCopyUnroll];
+#pragma unroll
+            for (int u = 0; u < kCopyUnroll; u++)
+                v[u] = sp[min(c0 + u * kWave, vec - 1)];
+            for (uint64_t r = rest; r; r &= r - 1) {
+                auto *d = (u32x4 *) (a.out + (uint64_t) __shfl(row, __builtin_ctzll(r)) * a.row);
+#pragma unroll
+                for (int u = 0; u < kCopyUnroll; u++)
+                    d[min(c0 + u * kWave, vec - 1)] = v[u];
+            }
+        }
+    };
+    if constexpr (kPeerQueues) {
+        // gfx950: queue j of the group serving this rank sends source s's tokens [T j / Qg,
+        // T (j + 1) / Qg) in order (post), after the routing metadata (dispatch), and FENCEs
+        // progress_gen(sgen) | tokens walked into this rank's progress word of (s, queue) as it
+        // goes. Item j is token j / (NR - 1) of source me + 1 + j % (NR - 1), so the waves copy the
+        // tokens of all sources in about the order they land, each once its queue walked past it.
+        const int       ns  = a.NR - 1;
+        const uint32_t *prg = progress_of(a);
+        const uint32_t  gen = progress_gen(expected);
+        uint32_t        tm  = 0;
+        for (int x = 1; x < a.NR; x++)
+            tm = max(tm, a.ctok[(a.me + x) % a.NR]);
+        const uint32_t items = (uint32_t) ns * tm;
+        for (uint32_t j0 = 0; j0 < items; j0 += W * kWave) {
+            const uint32_t j = j0 + lane * W + gw;
+            int            s = -1, pw = 0;
+            uint32_t       t = 0, need = 0;
+            if (j < items) {
+                const int r = (a.me + 1 + (int) (j % ns)) % a.NR;
+                t           = j / ns;
+                if (t < a.ctok[r]) {
+                    const uint32_t T = a.ctok[r];
+                    const int      q = queue_of(T, a.Qg, t);
+                    s                = r;
+                    pw               = r * kMaxQueues + group_to(a, r, a.me) * a.Qg + q;
+                    need             = t - (uint32_t) ((uint64_t) T * q / a.Qg) + 1;
+                }
+            }
+            // A dispatch's metadata lands before its queue's first progress word of this use.
+            if (!a.replay && s >= 0)
+                while ((load_sys(prg + s * kMaxQueues + meta_queue(a, s, a.me)) & kGenMask) != gen)
+                    spin_pause();
+            zero_arch::acquire_from_engines();
+            uint32_t src = 0, ef = 0, sf = 0, dst[kMaxTopk];
+#pragma unroll
+            for (int k = 0; k < kMaxTopk; k++)
+                dst[k] = kNoRow;
+            const int nh = s >= 0 ? entries(s, t, dst, src, ef, sf) : 0;
+            for (uint64_t pending = __ballot(nh != 0); pending;) {
+                bool ready = false;
+                if ((pending >> lane) & 1) {
+                    const uint32_t v = load_sys(prg + pw);
+                    ready            = (v & kGenMask) == gen && (v & ~kGenMask) >= need;
+                }
+                const uint64_t got = __ballot(ready);
+                if (!got) {
+                    spin_pause();
+                    continue;
+                }
+                zero_arch::acquire_from_engines();
+                for (uint64_t r = got; r; r &= r - 1)
+                    copy_item(__builtin_ctzll(r), dst, src);
+                pending &= ~got;
+            }
+        }
+        return;
+    }
     for (uint32_t j0 = 0; j0 < n; j0 += W * kWave) {
         const uint32_t j = j0 + lane * W + gw;
         int            s = -1;
@@ -823,50 +1198,35 @@ __device__ void expand(const Args &a, uint64_t expected) {
                 s = r, t = j - c;
             c += m;
         }
-        // Source r's metadata comes with the packets of its queue (me - r) % NR % Q for this rank.
+        // Source r's metadata comes with the packets of its queue meta_queue(r, me) for this rank.
         if (pipe && !a.replay) {
             Mask need = {};
             for (int x = 1; x < a.NR; x++) {
                 const int r = (a.me + x) % a.NR;
                 if (__ballot(s == r))
-                    set(need, r * kMaxQueues + (a.me - r + a.NR) % a.NR % a.Q);
+                    set(need, r * kMaxQueues + meta_queue(a, r, a.me));
             }
             wait_for(need);
         }
-        // dst[k]: the row of entry k if it is here, else kNoRow; src: the row of the first here.
         uint32_t src  = 0, dst[kMaxTopk];
         int      widx = -1, grp = 0;
 #pragma unroll
         for (int k = 0; k < kMaxTopk; k++)
             dst[k] = kNoRow;
         if (s >= 0) {
-            const uint2    *meta = meta_of(a, s) + (size_t) t * a.K;
-            const uint32_t *cb   = a.cbase + (size_t) s * a.El;
-            uint32_t        m[kMaxTopk];
-#pragma unroll
-            for (int k = 0; k < kMaxTopk; k++)
-                m[k] = k < a.K ? meta[k].x : kNoExpert;
-            int      nh = 0;
-            uint32_t ef = 0, sf = 0;
-#pragma unroll
-            for (int k = 0; k < kMaxTopk; k++) {
-                const bool     here = m[k] != kNoExpert && (int) (m[k] >> kPosBits) / a.El == a.me;
-                const uint32_t pos  = m[k] & ((1u << kPosBits) - 1);
-                const uint32_t row  = here ? cb[(m[k] >> kPosBits) % a.El] + pos : kNoRow;
-                dst[k]              = row;
-                if (here && !nh)
-                    src = row, ef = m[k] >> kPosBits, sf = pos;
-                nh += here;
-            }
-            // The sender's queue i took slice (i + e) % Q of expert e's rows (post).
+            uint32_t  ef = 0, sf = 0;
+            const int nh = entries(s, t, dst, src, ef, sf);
+            // The sender's queue i of the group serving this rank took slice (i + e) % Qg of
+            // expert e's rows (post); grp: this rank's place among the receivers of its walk.
             if (nh) {
                 const uint32_t c     = a.ccnt[(size_t) s * a.El + ef % a.El];
-                const int      slice = queue_of(c, a.Q, sf);
-                const int      qi    = (slice - (int) (ef % a.Q) + a.Q) % a.Q;
-                const int      pos   = ((a.me - s - qi) % a.NR + a.NR) % a.NR;
-                const int      self  = (a.NR - qi % a.NR) % a.NR;
-                widx                 = s * kMaxQueues + qi;
-                grp                  = pos - (self < pos);
+                const int      slice = queue_of(c, qg(a), sf);
+                const int      qi =
+                    group_to(a, s, a.me) * qg(a) + (slice - (int) (ef % qg(a)) + qg(a)) % qg(a);
+                const int pos  = walk_pos(a, s, qi, a.me);
+                const int self = kPeerQueues ? walk_pos(a, s, qi, s) : (a.NR - qi % a.NR) % a.NR;
+                widx           = s * kMaxQueues + qi;
+                grp            = pos - (self < pos);
             }
         }
         for (int g = 0; g < a.NR - 1; g++) {
@@ -877,29 +1237,7 @@ __device__ void expand(const Args &a, uint64_t expected) {
                     set(one, __shfl(widx, l));
                     wait_for(one);
                 }
-                // Lane k takes item l's dst[k].
-                uint32_t row = kNoRow;
-#pragma unroll
-                for (int k = 0; k < kMaxTopk; k++) {
-                    const uint32_t d = __shfl(dst[k], l);
-                    row              = lane == k ? d : row;
-                }
-                const uint64_t rest = __ballot(row != kNoRow);
-                const auto    *sp   = (const u32x4 *) (base + (uint64_t) __shfl(src, l) * a.row);
-                // Branch-free as in local_copy_kernel: lanes past the end redo the last chunk.
-                for (int c0 = lane; c0 < vec; c0 += kCopyUnroll * kWave) {
-                    u32x4 v[kCopyUnroll];
-#pragma unroll
-                    for (int u = 0; u < kCopyUnroll; u++)
-                        v[u] = sp[min(c0 + u * kWave, vec - 1)];
-                    for (uint64_t r = rest; r; r &= r - 1) {
-                        auto *d =
-                            (u32x4 *) (a.out + (uint64_t) __shfl(row, __builtin_ctzll(r)) * a.row);
-#pragma unroll
-                        for (int u = 0; u < kCopyUnroll; u++)
-                            d[min(c0 + u * kWave, vec - 1)] = v[u];
-                    }
-                }
+                copy_item(l, dst, src);
             }
         }
     }
@@ -918,9 +1256,11 @@ __global__ void __launch_bounds__(kThreads)
     // Thread s * kMaxQueues + i checks the word of (source s, queue i) last; its first load is in
     // flight meanwhile.
     const uint64_t *word   = arrive_of(a) + threadIdx.x;
-    const bool      checks = threadIdx.x < a.NR * kMaxQueues && threadIdx.x % kMaxQueues < a.Q;
-    uint64_t        got    = checks ? load_sys(word) : expected;
-    const uint64_t *mat    = mat_of(a) + a.me * a.El;
+    const bool      checks = threadIdx.x < a.NR * kMaxQueues && threadIdx.x % kMaxQueues < a.Q &&
+                        (!kPeerQueues || arrives(a, (int) (threadIdx.x / kMaxQueues),
+                                                 (int) (threadIdx.x % kMaxQueues)));
+    uint64_t        got = checks ? load_sys(word) : expected;
+    const uint64_t *mat = mat_of(a) + a.me * a.El;
     for (int x = threadIdx.x; x < a.El; x += kThreads) {
         uint32_t t = 0;
         for (int s = 0; s < a.NR; s++) {
@@ -1041,7 +1381,7 @@ __device__ __forceinline__ const uint2 *block_meta(const Args &a, uint2 *lds, co
     src += (size_t) t0 * a.K;
     for (int j = threadIdx.x; j < n; j += kThreads)
         lds[j] = src[j];
-    return lds + kittens::warpid() * a.K;
+    return lds + wave_id() * a.K;
 }
 
 // Part `part` of token t's combine reduce (one wave): the weighted sum of its rows here, local =
@@ -1049,7 +1389,7 @@ __device__ __forceinline__ const uint2 *block_meta(const Args &a, uint2 *lds, co
 __device__ __forceinline__ void combine_reduce_rows(const Args &a, const uint4 *y, int s, int t,
                                                     int part, uint32_t local, const uint2 *tm,
                                                     const uint32_t *base) {
-    const int lane = kittens::laneid();
+    const int lane = lane_id();
     if (a.gpp && part == 0 && lane < a.K && ((local >> lane) & 1)) {
         const uint32_t m  = tm[lane].x;
         float         *pg = pgrad_of(a, s == a.me ? a.crecv : a.part, s);
@@ -1106,14 +1446,8 @@ __device__ __forceinline__ void combine_reduce_rows(const Args &a, const uint4 *
                     fma8(acc[i], ws[j + u], v[u][i]);
         }
 #pragma unroll
-        for (int i = 0; i < kReduceChunks; i++) {
-            const uint4 v = pack8(acc[i]);
-            uint64_t   *o = (uint64_t *) &out[c[i]];
-            __hip_atomic_store(o, (uint64_t) v.y << 32 | v.x, __ATOMIC_RELAXED,
-                               __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_store(o + 1, (uint64_t) v.w << 32 | v.z, __ATOMIC_RELAXED,
-                               __HIP_MEMORY_SCOPE_AGENT);
-        }
+        for (int i = 0; i < kReduceChunks; i++)
+            zero_arch::store_row16(&out[c[i]], pack8(acc[i]));
     }
 }
 
@@ -1137,7 +1471,7 @@ __device__ __forceinline__ void combine_reduce(const Args &a, const uint4 *y, in
     for (int x = threadIdx.x; x < a.El; x += kThreads)
         base[x] = a.cbase[(size_t) s * a.El + x];
     __syncthreads();
-    const int    wave = kittens::warpid(), lane = kittens::laneid();
+    const int    wave = wave_id(), lane = lane_id();
     const int    t = t0 + wave / kRedParts, part = wave % kRedParts;
     const uint2 *tm    = meta + (wave / kRedParts) * a.K;
     uint32_t     local = 0; // the token's entries on this rank's experts, the same in every lane
@@ -1148,13 +1482,14 @@ __device__ __forceinline__ void combine_reduce(const Args &a, const uint4 *y, in
         }
     local = __builtin_amdgcn_readfirstlane(local);
     // The post blocks copy the token once its tag holds c: rows first, then the tag.
-    // Rows and prob gradients are device-scope stores, so their completion orders them before the
-    // tag; a release fence would also write back the WGP cache (~14 us per reduce at T2048).
+    // Rows and prob gradients are device-scope stores (gfx1250) or uncached (gfx950), so their
+    // completion orders them before the tag; a release fence would also write back the WGP cache
+    // (~14 us per reduce at T2048 on gfx1250).
     if (local)
         combine_reduce_rows(a, y, s, t, part, local, tm, base);
     if (s == a.me)
         return;
-    asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    zero_arch::wait_stores();
     __syncthreads();
     if (t < T && part == 0 && lane == 0)
         __hip_atomic_store(a.hits + (size_t) s * a.Tmax + t, (uint32_t) a.cseq << 1 | (local != 0),
@@ -1193,24 +1528,25 @@ __device__ __forceinline__ uint32_t run_length(const uint32_t *words, int x, int
 // this rank (reduce wrote no partial row for the others), runs split at kMaxCopyBytes, then a
 // doorbell; after a source's rows of a phase, its prob-gradient copies and its arrival word.
 __device__ __forceinline__ void combine_post(const Args &a, int i) {
-    static_assert(kWave == 32 && kPostWin % kWave == 0 && kPostWin <= kThreads,
-                  "a wave's tokens are a 32-bit word");
-    constexpr int       kWords = kPostWin / kWave;
-    __shared__ uint32_t words[kWaves], wsum[kWaves];
+    static_assert(kPostWin % 32 == 0 && kPostWin % kWave == 0 && kPostWin <= kThreads,
+                  "a step's tokens are whole 32-bit words and whole waves");
+    constexpr int       kWords = kPostWin / 32; // 32-token words of a step
+    __shared__ uint32_t words[kThreads / 32], wsum[kWaves];
     __shared__ uint64_t start_dw;
-    const int           lane = kittens::laneid(), wave = kittens::warpid();
+    const int           lane = lane_id(), wave = wave_id();
     const DeviceQueue  &q      = a.dq[i];
     const uint64_t      mask   = q.ring_bytes / 4 - 1;
     const uint32_t      maxrun = (uint32_t) max<uint64_t>(1, kMaxCopyBytes / a.row);
     const uint64_t      pgmax  = kMaxCopyBytes / (a.K * 4); // tokens per prob-gradient copy
     const int           P      = cphases(a);
+    const int           G = group_of(a, i), ns = group_sources(a.NR); // group, its sources
     // Tokens [lo, lo + n) of source s are in this queue's slice of phase ph; true if they end it.
     auto slice = [&](int ph, int s, uint32_t &lo, uint32_t &n) {
         uint64_t       N;
-        const uint64_t S = cseg(a, P, a.me, ph, s, &N), T = a.ctok[s];
+        const uint64_t S = cseg(a, P, a.me, G, ph, s, &N), T = a.ctok[s];
         const uint64_t c = ccut(P, T), base = ph ? c : 0, len = ph ? T - c : c;
         const int      k   = cslice(a, ph, i);
-        const uint64_t qlo = N * k / a.Q, qhi = N * (k + 1) / a.Q;
+        const uint64_t qlo = N * k / qg(a), qhi = N * (k + 1) / qg(a);
         const uint64_t b = max(qlo, S), e = min(qhi, S + len);
         lo = (uint32_t) (base + b - S);
         n  = e > b ? (uint32_t) (e - b) : 0;
@@ -1219,9 +1555,9 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
     if (threadIdx.x == 0) {
         // Room for a packet per token; only the runs' packets are written.
         uint64_t dwords = 0;
-        for (int x = 0; x < P * (a.NR - 1); x++) {
+        for (int x = 0; x < P * ns; x++) {
             uint32_t lo, n;
-            slice(x / (a.NR - 1), (a.me + 1 + x % (a.NR - 1)) % a.NR, lo, n);
+            slice(x / ns, group_source(a, a.me, G, 1 + x % ns), lo, n);
             dwords +=
                 n ? (n + (a.gpp ? (n + pgmax - 1) / pgmax : 0)) * kCopyDwords + kFenceDwords : 0;
         }
@@ -1234,8 +1570,8 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
     // after waiting for the source to finish combine c - 2.
     const uint32_t etag = (uint32_t) a.cseq << 1;
     uint64_t       at   = 0; // dwords written after start_dw
-    for (int x = 0; x < P * (a.NR - 1); x++) {
-        const int  ph = x / (a.NR - 1), s = (a.me + 1 + x % (a.NR - 1)) % a.NR;
+    for (int x = 0; x < P * ns; x++) {
+        const int  ph = x / ns, s = group_source(a, a.me, G, 1 + x % ns);
         uint32_t   lo, n;
         const bool last = slice(ph, s, lo, n) && ph == P - 1;
         if (n == 0)
@@ -1254,9 +1590,13 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
                     spin_pause();
                 h = v & 1;
             }
-            const uint32_t bits = (uint32_t) __ballot(h);
+            // Word w of the step holds tokens r0 + 32 w .. + 31: the ballot of a wave32 is one
+            // word, of a wave64 two.
+            const uint64_t bits = __ballot(h);
             if (lane == 0)
-                words[wave] = bits;
+#pragma unroll
+                for (int u = 0; u < kWave / 32; u++)
+                    words[wave * (kWave / 32) + u] = (uint32_t) (bits >> (32 * u));
             __syncthreads();
             const bool     own    = threadIdx.x < kWords;
             const uint32_t m      = own ? words[threadIdx.x] : 0;
@@ -1291,13 +1631,13 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
                 }
             }
             at += (uint64_t) total * kCopyDwords;
-            // System scope: the partial rows are written back before the engine reads them.
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+            // The partial rows are written back (gfx1250) before the engine reads them.
+            zero_arch::release_to_engines();
             __syncthreads(); // also: words and wsum are rewritten by the next step
             if (threadIdx.x == 0 && total) {
                 const uint64_t w = (start_dw + at) * 4;
                 store_sys(q.wptr, w);
-                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+                zero_arch::release_to_engines();
                 store_sys(q.doorbell, w);
             }
         }
@@ -1316,22 +1656,22 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
                       (uint32_t) a.cseq);
         at += kFenceDwords;
         if (!last) {
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+            zero_arch::release_to_engines();
             __syncthreads();
             if (threadIdx.x == 0) {
                 const uint64_t w = (start_dw + at) * 4;
                 store_sys(q.wptr, w);
-                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+                zero_arch::release_to_engines();
                 store_sys(q.doorbell, w);
             }
         }
     }
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+    zero_arch::release_to_engines();
     __syncthreads();
     if (threadIdx.x == 0 && at) {
         const uint64_t w = (start_dw + at) * 4;
         store_sys(q.wptr, w);
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        zero_arch::release_to_engines();
         store_sys(q.doorbell, w);
         a.dq[i].w = w;
     }
@@ -1342,8 +1682,9 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
 // Q + c * Q + q, so that every queue's first tokens are tagged first; the rest reduce this rank's
 // own tokens. The post blocks wait for the reduce blocks, never the other way round.
 __host__ __device__ __forceinline__ int reduce_chunks(int NR, int Q, int Tmax) {
-    const int len = (int) (((int64_t) (NR - 1) * ((Tmax + 1) / 2) + Q - 1) / Q); // per phase
-    return NR > 1 ? 2 * ((len + kRedTok - 1) / kRedTok + NR - 2) : 0;
+    const int ns = group_sources(NR), Qg = Q / num_groups(NR);
+    const int len = (int) (((int64_t) ns * ((Tmax + 1) / 2) + Qg - 1) / Qg); // per phase
+    return NR > 1 ? 2 * ((len + kRedTok - 1) / kRedTok + ns - 1) : 0;
 }
 // Reduce block L (after the post blocks): source s, tokens [t0, T); false if it has none.
 __device__ __forceinline__ bool reduce_block(const Args &a, int L, int &s, int &t0, int &T) {
@@ -1352,16 +1693,16 @@ __device__ __forceinline__ bool reduce_block(const Args &a, int L, int &s, int &
         s = a.me, t0 = (L - nq * kc) * kRedTok, T = (int) a.ctok[a.me];
         return t0 < T;
     }
-    const int q = L % a.Q;
+    const int q = L % a.Q, G = group_of(a, q);
     int       c = L / a.Q;
     const int P = cphases(a);
     for (int h = 0; h < P; h++) {
         uint64_t N, S = 0;
-        cseg(a, P, a.me, h, a.me, &N);
+        cseg(a, P, a.me, G, h, -1, &N);
         const int      k   = cslice(a, h, q);
-        const uint64_t qlo = N * k / a.Q, qhi = N * (k + 1) / a.Q;
-        for (int j = 1; j < a.NR; j++) {
-            const int      x  = (a.me + j) % a.NR;
+        const uint64_t qlo = N * k / qg(a), qhi = N * (k + 1) / qg(a);
+        for (int j = 1; j <= group_sources(a.NR); j++) {
+            const int      x  = group_source(a, a.me, G, j);
             const uint64_t Tx = a.ctok[x], cx = ccut(P, Tx), base = h ? cx : 0;
             const uint64_t n = h ? Tx - cx : cx, b = max(qlo, S), e = min(qhi, S + n);
             const int      ch = e > b ? (int) ((e - b + kRedTok - 1) / kRedTok) : 0;
@@ -1384,29 +1725,75 @@ __global__ void __launch_bounds__(kThreads) combine_kernel(Args a, const uint4 *
         combine_reduce(a, y, s, t0, T);
 }
 
+// Sums the rows of the N ranks in `ranks` (wave-uniform) into one output row: C chunks x N rows in
+// flight per lane (the reads are uncached and latency-bound). Lanes past the end redo the last
+// chunk.
+template <int N>
+__device__ __forceinline__ void final_sum(uint32_t ranks, const u32x4 *in, size_t stride,
+                                          uint4 *out, int vec) {
+    constexpr int C    = N <= 4 ? 4 : 2;
+    const int     lane = lane_id();
+    int           rk[N > 0 ? N : 1];
+#pragma unroll
+    for (int j = 0; j < N; j++) {
+        rk[j] = __builtin_ctz(ranks);
+        ranks &= ranks - 1;
+    }
+    for (int c0 = lane; c0 < vec; c0 += C * kWave) {
+        u32x4 v[C][N > 0 ? N : 1];
+        // The rows land from the engines while other waves of the CU read their neighbors: past
+        // the L1.
+#pragma unroll
+        for (int k = 0; k < C; k++)
+#pragma unroll
+            for (int j = 0; j < N; j++)
+                v[k][j] = zero_arch::EngineRows(in + (size_t) rk[j] * stride,
+                                                vec * 16)[min(c0 + k * kWave, vec - 1)];
+#pragma unroll
+        for (int k = 0; k < C; k++) {
+            float acc[8] = {};
+#pragma unroll
+            for (int j = 0; j < N; j++)
+                fma8(acc, 1.f, v[k][j]);
+            out[min(c0 + k * kWave, vec - 1)] = pack8(acc);
+        }
+    }
+}
+// final_sum for n = popcount(ranks) <= R ranks.
+template <int R, int N = 0>
+__device__ __forceinline__ void final_rows(int n, uint32_t ranks, const u32x4 *in, size_t stride,
+                                           uint4 *out, int vec) {
+    if constexpr (N < R) {
+        if (n != N)
+            return final_rows<R, N + 1>(n, ranks, in, stride, out, vec);
+    }
+    final_sum<N>(ranks, in, stride, out, vec);
+}
+
 // Combine stage 2, one wave per token of this rank; R = a.NR. After an overflow the outputs are
 // zero, still once the engines are through: the next writer of these buffers waits only for this.
 template <int R>
-__device__ __forceinline__ void combine_final_tokens(const Args &a, uint4 *out, int T) {
+__device__ __forceinline__ void combine_final_tokens(const Args &a, uint4 *out, int T, int b) {
     __shared__ uint2 meta[kTokPerBlk * kMaxTopk];
-    const int        t0 = blockIdx.x * kTokPerBlk;
+    const int        t0 = b * kTokPerBlk;
     if (t0 >= T)
         return;
     const uint2 *tm = block_meta(a, meta, meta_of(a, a.me), t0, T);
     // Thread r waits for the queues of rank r that carry this block's tokens, in their phases.
     if (threadIdx.x < a.NR && threadIdx.x != a.me) {
         const int r = threadIdx.x, tl = min(t0 + kTokPerBlk, T) - 1;
-        const int P = cphases(a), hm = (int) ccut(P, a.ctok[a.me]);
+        const int P = cphases(a), hm = (int) ccut(P, a.ctok[a.me]), G = group_to(a, r, a.me);
         for (int h = t0 >= hm; h <= (tl >= hm); h++) {
             uint64_t       N;
-            const uint64_t S  = cseg(a, P, r, h, a.me, &N);
+            const uint64_t S  = cseg(a, P, r, G, h, a.me, &N);
             const int      lo = h ? max(t0, hm) - hm : t0, hi = h ? tl - hm : min(tl, hm - 1);
-            const int      k0 = min(queue_of((uint32_t) N, a.Q, (uint32_t) (S + lo)), a.Q - 1);
-            const int      k1 = min(queue_of((uint32_t) N, a.Q, (uint32_t) (S + hi)), a.Q - 1);
+            const int      k0 = min(queue_of((uint32_t) N, qg(a), (uint32_t) (S + lo)), qg(a) - 1);
+            const int      k1 = min(queue_of((uint32_t) N, qg(a), (uint32_t) (S + hi)), qg(a) - 1);
             for (int k = k0; k <= k1; k++) {
-                if (N * k / a.Q == N * (k + 1) / a.Q)
-                    continue; // an empty slice (N < Q) signals nothing
-                const uint32_t *w = (const uint32_t *) carrive_of(a, a.me, r, h, cqueue(a, h, k));
+                if (N * k / qg(a) == N * (k + 1) / qg(a))
+                    continue; // an empty slice (N < Qg) signals nothing
+                const uint32_t *w =
+                    (const uint32_t *) carrive_of(a, a.me, r, h, cqueue(a, G, h, k));
                 while (
                     (int32_t) (__hip_atomic_load(w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) -
                                (uint32_t) a.cseq) < 0)
@@ -1415,8 +1802,8 @@ __device__ __forceinline__ void combine_final_tokens(const Args &a, uint4 *out, 
         }
     }
     __syncthreads();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    const int t = t0 + kittens::warpid(), lane = kittens::laneid();
+    zero_arch::acquire_from_engines();
+    const int t = t0 + wave_id(), lane = lane_id();
     if (t >= T)
         return;
     uint32_t ranks = 0;
@@ -1430,12 +1817,18 @@ __device__ __forceinline__ void combine_final_tokens(const Args &a, uint4 *out, 
         const uint32_t m = tm[lane].x;
         a.gprobs[(size_t) t * a.K + lane] =
             m != kNoExpert && ranks
-                ? pgrad_of(a, a.crecv, (m >> kPosBits) / a.El)[(size_t) t * a.K + lane]
+                ? zero_arch::load_engine(pgrad_of(a, a.crecv, (m >> kPosBits) / a.El) +
+                                         (size_t) t * a.K + lane)
                 : 0.f;
     }
     const int    vec    = a.row / 16;
     const auto   in     = (const u32x4 *) crow_of(a, a.crecv, 0, t);
     const size_t stride = (size_t) a.Tmax * vec;
+    if constexpr (zero_arch::kGfx950) {
+        // gfx950: only the rows of the token's ranks (about half of them at EP8), through a loop
+        // unrolled for their count, so no load sits under a branch.
+        return final_rows<R>(__popc(ranks), ranks, in, stride, out + (size_t) t * vec, vec);
+    }
     // Every rank's row is loaded and only the token's ranks are added: a load under a branch waits
     // for the one before it. Lanes past the end redo the last chunk (the same value). The reads are
     // uncached and latency-bound: C chunks x R rows in flight per lane.
@@ -1465,7 +1858,16 @@ __device__ __forceinline__ void combine_final_tokens(const Args &a, uint4 *out, 
 template <int R>
 __global__ void __launch_bounds__(kThreads) combine_final_kernel(Args a, uint4 *out, int T) {
     __shared__ bool last;
-    combine_final_tokens<R>(a, out, T);
+    if constexpr (kPeerQueues) {
+        // gfx950: fewer blocks than token groups (waiting_cus), each taking groups b,
+        // b + gridDim.x, ... in order.
+        for (int b = blockIdx.x; b < (T + kTokPerBlk - 1) / kTokPerBlk; b += gridDim.x) {
+            combine_final_tokens<R>(a, out, T, b);
+            __syncthreads(); // the next group rewrites meta
+        }
+    } else {
+        combine_final_tokens<R>(a, out, T, blockIdx.x);
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();
@@ -1500,7 +1902,8 @@ public:
         uint64_t gen = 0;
     };
 
-    Engine(const Config &c, const uint64_t *crecv_ptrs, const uint64_t *cctrl_ptrs, uint64_t part)
+    Engine(const Config &c, const uint64_t *crecv_ptrs, const uint64_t *cctrl_ptrs, uint64_t part,
+           const int *kfd_nodes)
         : cfg(c), L(c.num_ranks, c.num_experts, c.max_tokens, c.num_topk),
           LL(c.num_ranks, c.num_experts, c.max_tokens) {
         PRIMUS_TURBO_CHECK(c.num_ranks >= 1 && c.num_ranks <= kMaxRanks, "num_ranks ", c.num_ranks);
@@ -1511,21 +1914,45 @@ public:
         PRIMUS_TURBO_CHECK(c.num_experts <= kMaxExperts && c.num_experts % c.num_ranks == 0,
                            "num_experts ", c.num_experts);
         PRIMUS_TURBO_CHECK(c.num_topk >= 1 && c.num_topk <= kMaxTopk, "num_topk ", c.num_topk);
-        PRIMUS_TURBO_CHECK(c.num_queues >= 1 && c.num_queues <= kMaxQueues, "num_queues ",
-                           c.num_queues);
+        // gfx1250: num_queues queues in one group; gfx950: num_queues per other rank (see serves).
+        const int groups = num_groups(c.num_ranks),
+                  Q      = kPeerQueues ? c.num_queues * groups : c.num_queues;
+        PRIMUS_TURBO_CHECK(c.num_queues >= 1 && Q <= kMaxQueues, "num_queues ", c.num_queues,
+                           kPeerQueues ? " per peer" : "", ": at most ", kMaxQueues,
+                           " queues per rank");
         PRIMUS_TURBO_CHECK(c.row_bytes > 0 && c.row_bytes <= (1 << 30), "row_bytes ", c.row_bytes);
         int device;
         PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device));
         PRIMUS_TURBO_CHECK_HIP(
             hipDeviceGetAttribute(&num_cus, hipDeviceAttributeMultiprocessorCount, device));
-        // Room for one epoch of one queue: its share of every expert plus the arrival atomics.
+        // Room for one epoch of one queue: its share of every expert plus the arrival atomics (on
+        // gfx950 every row of the receiver it serves, its group's share of them).
+        const int      El = c.num_experts / c.num_ranks;
         const uint64_t rows_per_queue =
-            (uint64_t) c.max_tokens * c.num_topk / c.num_queues + c.num_experts;
+            kPeerQueues
+                ? (uint64_t) c.max_tokens * std::min(c.num_topk, El) / c.num_queues + c.num_experts
+                : (uint64_t) c.max_tokens * c.num_topk / c.num_queues + c.num_experts;
         const uint64_t ring_bytes = std::max<uint64_t>(
             4ull << 20, 1ull << (64 - __builtin_clzll(rows_per_queue * kCopyDwords * 8)));
         // The engines of a device share its SDMA queues: they post on one stream, so the write
         // pointer of each queue advances in order.
-        pool = queue_pool("zero_ep", device, c.num_queues, ring_bytes);
+        if (kPeerQueues) {
+            // The queues of group G on the even engine KFD recommends for the link to the rank G
+            // serves; engine 0 (PCIe) to a rank on this GPU or with one rank.
+            const uint32_t node = kfd_node_of(device);
+            PRIMUS_TURBO_CHECK(kfd_nodes && kfd_nodes[c.rank] == (int) node,
+                               "gfx950 needs every rank's KFD node (this rank's is ", node, ")");
+            std::vector<int> engines;
+            for (int G = 0; G < groups; G++) {
+                const int peer = (c.rank + 1 + G) % c.num_ranks;
+                const int e    = peer == c.rank ? -1 : link_engine(node, kfd_nodes[peer]);
+                for (int j = 0; j < c.num_queues; j++)
+                    engines.push_back(e < 0 ? 0 : e);
+            }
+            pool = queue_pool("zero_ep", device, engines, ring_bytes);
+        } else {
+            pool = queue_pool("zero_ep", device, c.num_queues, ring_bytes);
+        }
         a.dq = pool->dq;
         PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.cnt, (2 * c.num_experts + 2) * 4));
         PRIMUS_TURBO_CHECK_HIP(hipMemset(a.cnt, 0, (2 * c.num_experts + 2) * 4));
@@ -1542,7 +1969,7 @@ public:
         a.crecv = crecv_ptrs[c.rank], a.part = part;
         for (int g = 0; g < c.num_ranks; g++)
             a.crecv_peer[g] = crecv_ptrs[g], a.cctrl_peer[g] = cctrl_ptrs[g];
-        a.Q = c.num_queues, a.me = c.rank, a.NR = c.num_ranks, a.E = c.num_experts;
+        a.Q = Q, a.Qg = Q / groups, a.me = c.rank, a.NR = c.num_ranks, a.E = c.num_experts;
         a.El = c.num_experts / c.num_ranks, a.K = c.num_topk, a.Tmax = c.max_tokens;
         a.row = (uint32_t) c.row_bytes, a.cap = c.capacity;
         PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
@@ -1643,6 +2070,14 @@ public:
 
 namespace {
 
+// gfx950: the CUs the kernels that wait for rows (wait's expand, combine_final) may hold. The rows
+// land at link speed (one engine per peer, ~60 GB/s each), for most of an operation, and half the
+// CUs copy them out as fast as all of them (MI355X, EP8 T=8192: the four operations take the same
+// time with 128 and 256 CUs, and 40% less CU time; 64 CUs are 7% slower).
+int waiting_cus(const Engine *engine) {
+    return std::max(1, engine->num_cus / 2);
+}
+
 void launch_local_copy(const Engine *engine, const Args &a, uint64_t max_rows, hipStream_t stream) {
     const uint64_t grid = std::min<uint64_t>(engine->num_cus, (max_rows + kWaves - 1) / kWaves);
     local_copy_kernel<<<std::max<uint64_t>(1, grid), kThreads, 0, stream>>>(a);
@@ -1674,8 +2109,16 @@ size_t combine_ctrl_bytes() {
 }
 
 Engine *create(const Config &config, const uint64_t *crecv_ptrs, const uint64_t *cctrl_ptrs,
-               uint64_t part) {
-    return new Engine(config, crecv_ptrs, cctrl_ptrs, part);
+               uint64_t part, const int *kfd_nodes) {
+    return new Engine(config, crecv_ptrs, cctrl_ptrs, part, kfd_nodes);
+}
+
+int kfd_node(int device) {
+    return (int) kfd_node_of(device);
+}
+
+const char *arch() {
+    return zero_arch::kArchName;
 }
 
 void destroy(Engine *engine) {
@@ -1766,10 +2209,10 @@ void wait(Engine *engine, Buffer routing, Buffer staging, uint64_t epoch, uint64
     PRIMUS_TURBO_CHECK((x || rs.tokens == 0) && a.src % 16 == 0 && a.out % 16 == 0,
                        "wait needs x and out, 16-byte aligned");
     launch_local_copy(engine, a, (uint64_t) rs.tokens * a.K, stream);
-    // The expand blocks stay resident while rows land: at most one per CU.
+    // The expand blocks stay resident while rows land: at most one per CU (gfx950: waiting_cus).
     const int64_t items = (int64_t) (a.NR - 1) * a.Tmax;
-    const int     nx =
-        a.NR > 1 ? (int) std::min<int64_t>(engine->num_cus, (items + kWaves - 1) / kWaves) : 0;
+    const int64_t cus   = kPeerQueues ? waiting_cus(engine) : engine->num_cus;
+    const int     nx = a.NR > 1 ? (int) std::min<int64_t>(cus, (items + kWaves - 1) / kWaves) : 0;
     wait_kernel<<<1 + nx, kThreads, 0, stream>>>(a, staging.gen, group_lens, group_offs);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
@@ -1824,7 +2267,9 @@ void combine_final(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_
     a.epoch = a.rtag = route_epoch;
     a.cseq           = seq;
     a.gprobs         = grad_probs;
-    const int nb     = std::max(1, (num_tokens + kTokPerBlk - 1) / kTokPerBlk);
+    int nb           = std::max(1, (num_tokens + kTokPerBlk - 1) / kTokPerBlk);
+    if (kPeerQueues)
+        nb = std::min(nb, waiting_cus(engine));
     launch_combine_final(a, nb, (uint4 *) out, num_tokens, stream);
 }
 

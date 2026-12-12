@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""ZeroEP: MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250).
+"""ZeroEP: MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250 / MI455X, gfx950 / MI355X).
 
 Zero: no CU moves a row between ranks, the SDMA copy engines do. The CUs still route the tokens, write the
 SDMA packets, wait for the arrivals and sum the combine partials (the name is unrelated to DeepSpeed's
@@ -44,6 +44,14 @@ autograd and release the buffers at the end of the dispatch's backward; ``zero_e
 ``zero_ep_dispatch_wait`` and ``zero_ep_combine_post`` / ``zero_ep_combine_final`` split them so that
 work issued in between (e.g. a shared expert) runs on the CUs while the copy engines move the rows.
 
+SDMA queues. On gfx1250 a rank's ``num_queues`` queues (default 16) run on engines i % 16 and each sends to
+every rank. On gfx950 each rank sends to each other rank over ``num_queues`` queues (default 1) on the even SDMA
+engine KFD recommends for that xGMI link: one engine fills a link (two or four on the same link do not add
+bandwidth, and more queues on one engine slow it), a kernel's doorbell does not start the queues of odd
+engines, and KFD gives each engine only a few user queues (8 on MI355X) for every process on the GPU. There the
+staging rows and the combine partial buffer are uncached: the engines read and write memory, not the L2 of
+each of the 8 XCDs.
+
 Capacity. A staging buffer holds ``capacity`` rows, by default 1.5x the mean rows per rank
 (``max_tokens * num_topk``). A dispatch that would deliver more to some rank is dropped on every rank
 of the group alike: nothing is sent, the received row counts are zero, combine returns zeros and the
@@ -70,6 +78,7 @@ __all__ = [
     "ZeroEPPool",
     "ZeroEPRecv",
     "ZeroEPTransfer",
+    "zero_ep_arch",
     "zero_ep_available",
     "zero_ep_combine",
     "zero_ep_combine_final",
@@ -96,8 +105,19 @@ def _module():
 
 
 def zero_ep_available() -> bool:
-    """Whether primus_turbo.zero._C is built (gfx1250 builds, or zero/build.sh)."""
+    """Whether primus_turbo.zero._C is built (gfx1250 / gfx950 builds, or zero/build.sh)."""
     return _module() is not None
+
+
+def zero_ep_arch() -> Optional[str]:
+    """The architecture primus_turbo.zero._C is built for ("gfx1250" or "gfx950"), None if not built."""
+    module = _module()
+    return None if module is None else module.Engine.arch()
+
+
+def default_num_queues() -> int:
+    """gfx1250: 16 queues per rank (one per engine); gfx950: one queue per peer link."""
+    return 1 if zero_ep_arch() == "gfx950" else 16
 
 
 @dataclass
@@ -192,7 +212,7 @@ class ZeroEPPool:
         dtype: torch.dtype = torch.bfloat16,
         capacity_factor: float = 1.5,
         recv_rows: Optional[int] = None,
-        num_queues: int = 16,
+        num_queues: Optional[int] = None,
     ) -> "ZeroEPPool":
         """The process's pool for this group and shape, created on first use (collective).
 
@@ -200,6 +220,7 @@ class ZeroEPPool:
         (rows per staging buffer) directly, else ``capacity_factor`` (see ``default_capacity``); a request
         for more than the existing pool's capacity grows it while it is idle."""
         world = group.size()
+        num_queues = default_num_queues() if num_queues is None else num_queues
         capacity = (
             recv_rows
             if recv_rows is not None
@@ -241,7 +262,7 @@ class ZeroEPPool:
         max_tokens: int,
         dtype: torch.dtype = torch.bfloat16,
         capacity: Optional[int] = None,
-        num_queues: int = 16,
+        num_queues: Optional[int] = None,
     ):
         """
         Args:
@@ -251,9 +272,12 @@ class ZeroEPPool:
             dtype: bfloat16 only (combine sums bf16 rows).
             capacity: rows of a staging buffer, the most one dispatch may deliver to a rank (default:
                 ``default_capacity``, at most the worst case).
-            num_queues: SDMA queues of this rank; rows of every expert are split across them.
-                Queue i runs on SDMA engine i % 16. Queues sharing an engine add no throughput (the
-                engine serves them by priority), so more than 16 queues is slower.
+            num_queues: gfx1250: SDMA queues of this rank (default 16); rows of every expert are split
+                across them. Queue i runs on SDMA engine i % 16. Queues sharing an engine add no
+                throughput (the engine serves them by priority), so more than 16 queues is slower.
+                gfx950: queues per peer (default 1), on the engine of the link to that peer; the rows
+                to a peer are split across its queues. More than one is slower (they share the
+                engine).
 
         Besides the routing and staging buffers, a pool holds every rank's combine receive buffer (2 * world * max_tokens rows
         plus fp32 prob gradients, uncached) and a partial buffer of the same size.
@@ -272,7 +296,7 @@ class ZeroEPPool:
             )
         module = _module()
         if module is None:
-            raise RuntimeError("primus_turbo was built without ZeroEP (gfx1250 only)")
+            raise RuntimeError("primus_turbo was built without ZeroEP (gfx1250 / gfx950 builds)")
         world, rank = group.size(), group.rank()
         if num_experts % world:
             raise ValueError(f"num_experts {num_experts} is not a multiple of the group size {world}")
@@ -291,6 +315,14 @@ class ZeroEPPool:
             raise ValueError(f"capacity {capacity} < 1")
         self.capacity = min(capacity, self.worst_rows)
         self.device = torch.device("cuda", torch.cuda.current_device())
+        if num_queues is None:
+            num_queues = default_num_queues()
+        self.num_queues = num_queues
+        # gfx950: the staging rows and the partial buffer bypass the XCDs' L2s (the engines do).
+        self._rows_uncached = module.Engine.rows_uncached()
+        # gfx950 picks each link's SDMA engine from the KFD nodes of both ends.
+        nodes = [None] * world
+        dist.all_gather_object(nodes, module.Engine.kfd_node(), group=group)
         self._combine_bytes = 2 * world * max_tokens * (self.row_bytes + num_topk * 4)
         self._csymm = SymmetricMemory(
             group,
@@ -299,7 +331,15 @@ class ZeroEPPool:
             uncached_signal_pad=True,
             uncached_buffer=True,
         )
-        self._part = torch.empty(self._combine_bytes, dtype=torch.uint8, device=self.device)
+        self._part_mem = None
+        if self._rows_uncached:
+            from primus_turbo.pytorch.core.pyhip_runtime_wrapper import get_hip_runtime_lib
+
+            self._part_mem = get_hip_runtime_lib().hipMallocUncached(self._combine_bytes)
+            self._part_ptr = SymmetricMemory._c_void_p_to_int(self._part_mem)
+        else:
+            self._part = torch.empty(self._combine_bytes, dtype=torch.uint8, device=self.device)
+            self._part_ptr = self._part.data_ptr()
         self._impl = module.Engine(
             rank,
             world,
@@ -311,7 +351,8 @@ class ZeroEPPool:
             self.capacity,
             self._csymm.buffer_ptrs,
             self._csymm.signal_pad_ptrs,
-            self._part.data_ptr(),
+            self._part_ptr,
+            nodes,
         )
         self._routing_bytes = module.Engine.routing_buffer_bytes(world, num_experts, max_tokens, num_topk)
         self._signal_bytes = module.Engine.staging_signal_bytes()
@@ -351,6 +392,7 @@ class ZeroEPPool:
             _STAGING_CHUNK * self.capacity * self.row_bytes,
             signal_pad_size=_STAGING_CHUNK * self._signal_bytes,
             uncached_signal_pad=True,
+            uncached_buffer=self._rows_uncached,
         )
         self._zeroed()
         first = len(self._sgen)
@@ -631,6 +673,11 @@ class ZeroEPPool:
         for symm in [*self._rchunks, *self._schunks, self._csymm]:
             symm.destroy(barrier=True)
         self._rchunks, self._schunks = [], []
+        if self._part_mem is not None:
+            from primus_turbo.pytorch.core.pyhip_runtime_wrapper import get_hip_runtime_lib
+
+            get_hip_runtime_lib().hipFree(self._part_mem)
+            self._part_mem = None
         for key, pool in list(_SHARED.items()):
             if pool is self:
                 del _SHARED[key]
@@ -641,6 +688,15 @@ class ZeroEPPool:
                 self._impl.destroy()
             except Exception:
                 pass
+            # gfx950's uncached partial buffer is not torch's: free it once the engine is gone.
+            if getattr(self, "_part_mem", None) is not None:
+                try:
+                    from primus_turbo.pytorch.core.pyhip_runtime_wrapper import get_hip_runtime_lib
+
+                    get_hip_runtime_lib().hipFree(self._part_mem)
+                except Exception:
+                    pass
+                self._part_mem = None
 
 
 def zero_ep_overflow_check(group: Optional[dist.ProcessGroup] = None) -> bool:

@@ -4,9 +4,10 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// ZeroEP: MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250). Zero: no CU moves a
-// row between ranks, the copy engines do. The CUs still route the tokens, write the SDMA packets,
-// wait for the arrivals and sum the combine partials (the name is unrelated to DeepSpeed's ZeRO).
+// ZeroEP: MoE expert-parallel dispatch over user-mode SDMA queues (gfx1250, gfx950). Zero: no CU
+// moves a row between ranks, the copy engines do. The CUs still route the tokens, write the SDMA
+// packets, wait for the arrivals and sum the combine partials (the name is unrelated to DeepSpeed's
+// ZeRO).
 //
 // The GPU writes one SDMA COPY_LINEAR per (token, other rank) row straight from the token buffer
 // into the receiver's staging buffer; the receiver's wait copies each row as
@@ -70,14 +71,34 @@ size_t combine_ctrl_bytes();
 
 // crecv_ptrs: every rank's combine receive buffer (2 * num_ranks * max_tokens rows then
 // 2 * num_ranks * max_tokens * num_topk fp32, uncached); cctrl_ptrs: every rank's combine control
-// words; part: this rank's partial buffer (the size of a combine receive buffer). Pointers are as
-// mapped in this process, indexed by rank.
+// words; part: this rank's partial buffer (the size of a combine receive buffer; uncached where
+// rows_uncached()); kfd_nodes: every rank's kfd_node() (gfx950 picks each link's engine from them).
+// Pointers are as mapped in this process, indexed by rank.
+// Queues: on gfx1250 num_queues queues, queue i on SDMA engine i % 16, each sending to every rank;
+// on gfx950 num_queues per other rank, on the even engine KFD recommends for the link to it (one
+// engine fills a link, and a kernel's doorbell does not start the queues of odd engines).
 // The engines of a device share its SDMA queues, so all of them must be driven from one stream.
-// ROCr's SDMA copies run on the same hardware engines; one waiting on its stream polls its engine
-// and slows the queue there, so run with HSA_ENABLE_SDMA=0 (ROCr copies with kernels).
+// ROCr's SDMA copies run on the same hardware engines (and on gfx950 take some of the few user
+// queues KFD gives each engine); one waiting on its stream polls its engine and slows the queue
+// there, so run with HSA_ENABLE_SDMA=0 (ROCr copies with kernels).
 Engine *create(const Config &config, const uint64_t *crecv_ptrs, const uint64_t *cctrl_ptrs,
-               uint64_t part);
+               uint64_t part, const int *kfd_nodes);
 void    destroy(Engine *engine);
+
+// The KFD topology node of HIP device `device` and the architecture of this build ("gfx1250" or
+// "gfx950").
+int         kfd_node(int device);
+const char *arch();
+// Whether the staging rows and the combine partial buffer must be uncached: on gfx950 the SDMA
+// engines read and write memory, not the L2 of each of the 8 XCDs, so a CU must not read a stale
+// line of a staging row the engine rewrote, nor leave a partial row in an L2 the engine skips.
+constexpr bool rows_uncached() {
+#if defined(PRIMUS_TURBO_GFX950)
+    return true;
+#else
+    return false;
+#endif
+}
 
 // Append `count` buffers, numbered on from the current ones. Routing: ctrl_ptrs[g] holds rank g's
 // shared blocks of the new buffers, routing_buffer_bytes apart. Staging: rows_ptrs[g] their rows

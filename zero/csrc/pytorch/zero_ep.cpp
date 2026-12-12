@@ -6,7 +6,7 @@
 
 #include "zero_ep.hpp"
 
-#ifdef PRIMUS_TURBO_GFX1250
+#if defined(PRIMUS_TURBO_GFX1250) || defined(PRIMUS_TURBO_GFX950)
 
 #include <ATen/cuda/CUDAContext.h>
 
@@ -32,16 +32,18 @@ ep::Buffer buffer(int64_t index, int64_t gen) {
 Engine::Engine(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
                int64_t max_tokens, int64_t num_queues, int64_t row_bytes, int64_t capacity,
                const std::vector<int64_t> &crecv_ptrs, const std::vector<int64_t> &cctrl_ptrs,
-               int64_t part_ptr) {
+               int64_t part_ptr, const std::vector<int64_t> &kfd_nodes) {
     PRIMUS_TURBO_CHECK((int64_t) crecv_ptrs.size() == num_ranks &&
-                           (int64_t) cctrl_ptrs.size() == num_ranks && part_ptr != 0,
-                       "needs every rank's combine receive buffer and control words and a "
-                       "partial buffer");
+                           (int64_t) cctrl_ptrs.size() == num_ranks && part_ptr != 0 &&
+                           (int64_t) kfd_nodes.size() == num_ranks,
+                       "needs every rank's combine receive buffer, control words and KFD node "
+                       "and a partial buffer");
     config_ = {(int) rank,       (int) num_ranks,  (int) num_experts, (int) num_topk,
                (int) max_tokens, (int) num_queues, row_bytes,         capacity};
     std::vector<uint64_t> crecv = as_ptrs(crecv_ptrs), cctrl = as_ptrs(cctrl_ptrs);
     PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device_));
-    engine_ = ep::create(config_, crecv.data(), cctrl.data(), (uint64_t) part_ptr);
+    const std::vector<int> nodes(kfd_nodes.begin(), kfd_nodes.end());
+    engine_ = ep::create(config_, crecv.data(), cctrl.data(), (uint64_t) part_ptr, nodes.data());
 }
 
 Engine::~Engine() {
@@ -244,6 +246,20 @@ int64_t Engine::combine_ctrl_bytes() {
     return (int64_t) ep::combine_ctrl_bytes();
 }
 
+int64_t Engine::kfd_node() {
+    int device;
+    PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device));
+    return ep::kfd_node(device);
+}
+
+std::string Engine::arch() {
+    return ep::arch();
+}
+
+bool Engine::rows_uncached() {
+    return ep::rows_uncached();
+}
+
 } // namespace primus_turbo::pytorch::zero_ep
 
-#endif // PRIMUS_TURBO_GFX1250
+#endif // PRIMUS_TURBO_GFX1250 || PRIMUS_TURBO_GFX950

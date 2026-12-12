@@ -25,9 +25,10 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 from primus_turbo.zero.ep import (
     ZeroEPPool,
+    zero_ep_arch,
     zero_ep_available,
     zero_ep_combine,
     zero_ep_dispatch,
@@ -39,7 +40,11 @@ _max_queues = 8
 
 
 def _queues(n):
-    """n SDMA queues per pool, fewer when the ranks share GPU 0: 32 queues open on one GPU, 64 do not."""
+    """gfx1250: n SDMA queues per pool, fewer when the ranks share GPU 0: 32 queues open on one GPU, 64 do
+    not. gfx950: queues per peer link, ZERO_EP_TEST_QUEUES_PER_PEER (default 1): KFD gives each engine 8
+    user queues for every process on the GPU."""
+    if zero_ep_arch() == "gfx950":
+        return int(os.environ.get("ZERO_EP_TEST_QUEUES_PER_PEER", "1"))
     return min(n, _max_queues)
 
 
@@ -554,8 +559,8 @@ def _torchrun(nproc, *extra):
 
 
 _needs_zero_ep = pytest.mark.skipif(
-    not (torch.cuda.is_available() and is_gfx1250() and zero_ep_available()),
-    reason="ZeroEP needs a gfx1250 build",
+    not (torch.cuda.is_available() and (is_gfx1250() or is_gfx950()) and zero_ep_available()),
+    reason="ZeroEP needs a gfx1250 or gfx950 build",
 )
 
 

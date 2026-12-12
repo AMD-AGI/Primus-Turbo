@@ -22,7 +22,7 @@ __all__ = ["ZeroEPTokenDispatcher"]
 
 
 class ZeroEPTokenDispatcher(TokenDispatcher):
-    """Dispatch tokens to experts over the SDMA copy engines (gfx1250; autograd combines gradients
+    """Dispatch tokens to experts over the SDMA copy engines (gfx1250, gfx950; autograd combines gradients
     on backward). See ``primus_turbo.zero.ep``.
 
     The received rows are already expert-contiguous, so there is no permute: the dispatched input
@@ -36,7 +36,8 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
     Args:
         hidden_size: row width of the dispatched tokens.
         max_tokens: most tokens of one dispatch on any rank.
-        num_queues: SDMA queues (shared by every instance in the process).
+        num_queues: SDMA queues (shared by every instance in the process): gfx1250 per rank
+            (default 16), gfx950 per peer link (default 1); see ``ZeroEPPool``.
         recv_rows: rows of a staging buffer, overriding capacity_factor.
         overflow_check_interval: 0 (default): a dispatch that does not fit delivers nothing on every
             rank, and the training loop finds it with ``zero_ep_overflow_check`` (skip the step,
@@ -53,7 +54,7 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
         ep_group: dist.ProcessGroup,
         hidden_size: int,
         max_tokens: int,
-        num_queues: int = 16,
+        num_queues: Optional[int] = None,
         recv_rows: Optional[int] = None,
         overflow_check_interval: int = 0,
         capacity_factor: float = 1.5,

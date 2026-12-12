@@ -6,10 +6,11 @@
 
 #pragma once
 
-#ifdef PRIMUS_TURBO_GFX1250
+#if defined(PRIMUS_TURBO_GFX1250) || defined(PRIMUS_TURBO_GFX950)
 
 #include <ATen/ATen.h>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "ep/zero_ep.h"
@@ -26,7 +27,7 @@ public:
     Engine(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
            int64_t max_tokens, int64_t num_queues, int64_t row_bytes, int64_t capacity,
            const std::vector<int64_t> &crecv_ptrs, const std::vector<int64_t> &cctrl_ptrs,
-           int64_t part_ptr);
+           int64_t part_ptr, const std::vector<int64_t> &kfd_nodes);
     ~Engine();
 
     void    add_routing_buffers(int64_t count, const std::vector<int64_t> &ctrl_ptrs);
@@ -62,6 +63,11 @@ public:
                                         int64_t num_topk);
     static int64_t staging_signal_bytes();
     static int64_t combine_ctrl_bytes();
+    // The KFD node of the current device, the build's architecture, and whether the staging rows
+    // and the partial buffer must be uncached (see zero_ep.h).
+    static int64_t     kfd_node();
+    static std::string arch();
+    static bool        rows_uncached();
 
 private:
     void                           check() const;
@@ -72,4 +78,4 @@ private:
 
 } // namespace primus_turbo::pytorch::zero_ep
 
-#endif // PRIMUS_TURBO_GFX1250
+#endif // PRIMUS_TURBO_GFX1250 || PRIMUS_TURBO_GFX950

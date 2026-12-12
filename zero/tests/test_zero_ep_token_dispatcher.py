@@ -25,9 +25,10 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 from primus_turbo.zero import (
     ZeroEPTokenDispatcher,
+    zero_ep_arch,
     zero_ep_available,
     zero_ep_grow_capacity,
     zero_ep_overflow_check,
@@ -57,6 +58,14 @@ def _routing(mode, num_tokens, num_experts, topk, gen, device):
     return probs.to(device), routing_map.to(device), kw
 
 
+def _queues():
+    """gfx1250: 8 SDMA queues per rank; gfx950: queues per peer link, ZERO_EP_TEST_QUEUES_PER_PEER (default
+    1)."""
+    if zero_ep_arch() == "gfx950":
+        return int(os.environ.get("ZERO_EP_TEST_QUEUES_PER_PEER", "1"))
+    return 8
+
+
 class _Model:
     """MoE layers on ZeroEPTokenDispatcher, each with a two-matrix linear "shared expert" computed
     while the rows move: both halves while the tokens are dispatched ("dispatch"), or the first
@@ -67,7 +76,7 @@ class _Model:
         self.dev = torch.device("cuda", torch.cuda.current_device())
         self.num_experts, self.hidden, self.shared = num_experts, hidden, shared
         self.layers = [
-            ZeroEPTokenDispatcher(num_experts, topk, group, hidden, max_tokens, num_queues=8, **kw)
+            ZeroEPTokenDispatcher(num_experts, topk, group, hidden, max_tokens, num_queues=_queues(), **kw)
             for _ in range(layers)
         ]
         self.num_local = num_experts // world
@@ -294,8 +303,8 @@ def _torchrun(nproc, *extra):
 
 
 _needs_zero_ep = pytest.mark.skipif(
-    not (torch.cuda.is_available() and is_gfx1250() and zero_ep_available()),
-    reason="ZeroEP needs a gfx1250 build",
+    not (torch.cuda.is_available() and (is_gfx1250() or is_gfx950()) and zero_ep_available()),
+    reason="ZeroEP needs a gfx1250 or gfx950 build",
 )
 
 

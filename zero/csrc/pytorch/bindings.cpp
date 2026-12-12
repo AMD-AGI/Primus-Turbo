@@ -5,22 +5,25 @@
  **************************************************************************************************/
 
 // primus_turbo.zero._C: ZeroEP and the Zero* collective GEMMs. An extension of its own, built for
-// gfx1250 alone, so zero/build.sh rebuilds it without the rest of Primus-Turbo.
+// one of gfx1250 and gfx950 (ZeroEP on both, the collective GEMMs on gfx1250 only), so
+// zero/build.sh rebuilds it without the rest of Primus-Turbo.
 
 #include <torch/extension.h>
 
-#include "zero_collective.hpp"
 #include "zero_ep.hpp"
+#ifdef PRIMUS_TURBO_GFX1250
+#include "zero_collective.hpp"
+#endif
 
-namespace zero_ep         = primus_turbo::pytorch::zero_ep;
-namespace zero_collective = primus_turbo::pytorch::zero_collective;
+namespace zero_ep = primus_turbo::pytorch::zero_ep;
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // ********* ZeroEP (SDMA expert-parallel dispatch) *********
     auto ep_module = m.def_submodule("ep", "ZeroEP: MoE dispatch over user-mode SDMA queues");
     pybind11::class_<zero_ep::Engine>(ep_module, "Engine")
         .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                            const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t>())
+                            const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t,
+                            const std::vector<int64_t> &>())
         .def("add_routing_buffers", &zero_ep::Engine::add_routing_buffers)
         .def("add_staging_buffers", &zero_ep::Engine::add_staging_buffers)
         .def("reset_staging_buffers", &zero_ep::Engine::reset_staging_buffers)
@@ -38,7 +41,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("destroy", &zero_ep::Engine::destroy)
         .def_static("routing_buffer_bytes", &zero_ep::Engine::routing_buffer_bytes)
         .def_static("staging_signal_bytes", &zero_ep::Engine::staging_signal_bytes)
-        .def_static("combine_ctrl_bytes", &zero_ep::Engine::combine_ctrl_bytes);
+        .def_static("combine_ctrl_bytes", &zero_ep::Engine::combine_ctrl_bytes)
+        .def_static("kfd_node", &zero_ep::Engine::kfd_node)
+        .def_static("arch", &zero_ep::Engine::arch)
+        .def_static("rows_uncached", &zero_ep::Engine::rows_uncached);
+
+#ifdef PRIMUS_TURBO_GFX1250
+    namespace zero_collective = primus_turbo::pytorch::zero_collective;
 
     // ********* Zero* collective GEMMs (device-issued SDMA pushes) *********
     auto collective_module =
@@ -63,4 +72,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                           pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("counters"),
                           pybind11::arg("epoch"), pybind11::arg("num_ranks"), pybind11::arg("rank"),
                           pybind11::arg("chunks"), pybind11::arg("tile"));
+#endif // PRIMUS_TURBO_GFX1250
 }
