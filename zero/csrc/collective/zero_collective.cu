@@ -211,6 +211,10 @@ int link_engine(int node, int peer) {
     return sdma::link_engine((uint32_t) node, (uint32_t) peer);
 }
 
+int num_engines(int node) {
+    return sdma::num_engines((uint32_t) node);
+}
+
 void destroy(Poster *poster) {
     delete poster;
 }

@@ -90,12 +90,13 @@ void gemm_a2a(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
               int64_t rank, int64_t chunks, const std::vector<int64_t> &tile);
 
 // The architecture the extension is built for ("gfx1250" / "gfx950"), the most bytes one
-// COPY_LINEAR moves, the KFD node of a HIP device and the SDMA engine KFD recommends for the link
-// from node to peer (-1: none).
+// COPY_LINEAR moves, the KFD node of a HIP device, the SDMA engine KFD recommends for the link
+// from node to peer (-1: none) and the node's number of SDMA engines.
 std::string arch();
 int64_t     max_copy_bytes();
 int64_t     kfd_node(int64_t device);
 int64_t     link_engine(int64_t node, int64_t peer);
+int64_t     num_engines(int64_t node);
 
 } // namespace primus_turbo::pytorch::zero_collective
 

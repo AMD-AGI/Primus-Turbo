@@ -153,6 +153,13 @@ inline int link_engine(uint32_t node, uint32_t peer) {
     return -1;
 }
 
+// The SDMA engines of KFD node `node` (ids 0 .. n - 1: the PCIe ones, then the xGMI ones).
+inline int num_engines(uint32_t node) {
+    HsaNodeProperties np{};
+    PRIMUS_TURBO_CHECK_HSAKMT(hsaKmtGetNodeProperties(node, &np));
+    return (int) (np.NumSdmaEngines + np.NumSdmaXgmiEngines);
+}
+
 // SDMA queues of a device, queue i on engine engines[i], with their DeviceQueue array in device
 // memory. The kernels posting on a pool must run in one stream order, so that the write pointer of
 // each queue (in dq) advances in order.

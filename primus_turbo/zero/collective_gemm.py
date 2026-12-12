@@ -231,22 +231,25 @@ class ZeroPusher:
 
     def _poster(self, owner: str, first_engine: int):
         """A poster of ``num_queues`` queues. gfx1250: queue i on engine (first_engine + i) % 16, any queue
-        reaching any peer. gfx950: queue i on the even engine KFD recommends for the link to peer i % P
-        (P peers); a push's piece (j, c) goes to queue (c P + j) % num_queues, so with num_queues a
-        multiple of P every piece travels on its own link's engine."""
+        reaching any peer. gfx950: queue i (i < P, P peers) on the even engine KFD recommends for the link
+        to peer i; a push's piece (j, c) goes to queue (c P + j) % num_queues, so with the default
+        num_queues = P every piece travels on its own link's engine. More queues (any engine reaches any
+        peer): queue i on the even engine r steps after peer i % P's, r = i // P, as KFD gives an engine
+        only 8 user queues for all the processes on the GPU."""
         module = _require_module()
         if _arch() != "gfx950":
             return module.Poster(owner, self.num_queues, first_engine)
         if not self.peers:
             return None
         P = len(self.peers)
-        assert self.num_queues % P == 0, f"gfx950 needs num_queues a multiple of the {P} peers"
         nodes = self.ws.kfd_nodes
-        engines = []
+        even = module.num_engines(nodes[self.rank]) // 2  # engines 0, 2, .., 2 (even - 1)
+        links = []
         for p in self.peers:
             engine = module.link_engine(nodes[self.rank], nodes[p])
-            engines.append(engine if engine >= 0 else 0)  # no link (same GPU): the PCIe engine 0
-        return module.Poster(owner, [engines[i % P] for i in range(self.num_queues)])
+            links.append(engine if engine >= 0 else 0)  # no link (same GPU): the PCIe engine 0
+        engines = [2 * ((links[i % P] // 2 + i // P) % even) for i in range(self.num_queues)]
+        return module.Poster(owner, engines)
 
     def bank_addr(self, rank: int, epoch: int) -> int:
         return self.ws.bank_addr(rank, epoch)

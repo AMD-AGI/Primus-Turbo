@@ -4,11 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""gfx1250 Zero* collective GEMMs, whose SDMA pushes the GPU posts itself, against fp32 references with
-the checks of tests/pytorch/ops/test_ag_gemm_gfx1250.py and test_gemm_rs_gfx1250.py: fresh seeded rows
-on every call, NaN outputs, poisoned banks. ``--backend`` picks the GEMM: ``hip``
+"""gfx1250 / gfx950 Zero* collective GEMMs, whose SDMA pushes the GPU posts itself, against fp32 references
+with the checks of tests/pytorch/ops/test_ag_gemm_gfx1250.py and test_gemm_rs_gfx1250.py: fresh seeded
+rows on every call, NaN outputs, poisoned banks. ``--backend`` picks the GEMM: ``hip``
 (``primus_turbo.zero.collective_gemm``), ``flydsl`` (``fused_collective_gemm.gfx1250.zero_collective_gemm``)
-or ``mixed``, alternating the two call by call over their shared workspace and epochs.
+or ``mixed``, alternating the two call by call over their shared workspace and epochs (gfx950: ``hip``
+only).
 
 The pytest entry launches this file under torchrun for every world size the node has GPUs for, and
 with two ranks on GPU 0, once per backend. Ranks sharing a GPU (``--share-gpu``, gloo for the host
@@ -32,7 +33,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 from primus_turbo.zero.collective_gemm import zero_collective_available
 
 BACKENDS = ("hip", "flydsl", "mixed")
@@ -296,20 +297,22 @@ def _torchrun(nproc, *extra):
 
 
 _needs_zero = pytest.mark.skipif(
-    not (torch.cuda.is_available() and is_gfx1250() and zero_collective_available()),
-    reason="the Zero* collective GEMMs need primus_turbo.zero._C and a gfx1250 GPU",
+    not (torch.cuda.is_available() and (is_gfx1250() or is_gfx950()) and zero_collective_available()),
+    reason="the Zero* collective GEMMs need primus_turbo.zero._C and a gfx1250 or gfx950 GPU",
 )
+# the FlyDSL backend is gfx1250's
+_BACKENDS_HERE = BACKENDS if torch.cuda.is_available() and is_gfx1250() else ("hip",)
 
 
 @_needs_zero
-@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("backend", _BACKENDS_HERE)
 def test_zero_collective_gemm_gfx1250_one_gpu(backend):
     assert _torchrun(2, "--share-gpu", "--backend", backend) == 0
 
 
 @pytest.mark.multigpu
 @_needs_zero
-@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("backend", _BACKENDS_HERE)
 @pytest.mark.parametrize("world_size", [2, 4, 8])
 def test_zero_collective_gemm_gfx1250(world_size, backend):
     if torch.cuda.device_count() < world_size:

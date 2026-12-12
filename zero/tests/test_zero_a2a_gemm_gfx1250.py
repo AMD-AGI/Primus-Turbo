@@ -5,8 +5,8 @@
 ###############################################################################
 
 """zero_a2a_gemm / zero_gemm_a2a against an all_gather reference, several shapes and chunk counts (for
-zero_a2a_gemm also uneven chunks and the staggered order), then back-to-back calls of both ops without
-a host sync (banks, epochs and chunk counts alternate).
+zero_a2a_gemm also uneven chunks and the staggered order), every call over banks poisoned with bf16 NaN,
+then back-to-back calls of both ops without a host sync (banks, epochs and chunk counts alternate).
 
     HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/test_zero_a2a_gemm_gfx1250.py
 """
@@ -30,6 +30,22 @@ def err(x, ref):
     return ((x.float() - ref).abs().max() / ref.abs().max().clamp_min(1e-6)).item()
 
 
+def poison_banks():
+    """Both banks of every Zero* workspace filled with bf16 NaN, then read back (so the poisoned lines
+    also sit clean in this GPU's caches when the copies land): a read of a bank row the copies have
+    not written, or of a stale cache line, shows as NaN."""
+    from primus_turbo.zero.collective_gemm import _WORKSPACES
+
+    torch.cuda.synchronize()
+    dist.barrier()
+    for ws in _WORKSPACES.values():
+        banks = ws.banks().view(torch.int16)
+        banks.fill_(0x7FC0)
+        assert banks.eq(0x7FC0).all().item()
+    torch.cuda.synchronize()
+    dist.barrier()
+
+
 def main():
     rank, R = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
@@ -48,6 +64,7 @@ def main():
         torch.manual_seed(100 + it * 10 + rank)
         a = torch.randn(R * M, K, device="cuda", dtype=torch.bfloat16)
         b = torch.randn(N, R * K, device="cuda", dtype=torch.bfloat16) / (R * K) ** 0.5
+        poison_banks()
         y = zero_a2a_gemm(a, b, g, chunks=chunks)
         A = torch.cat([x[rank * M : (rank + 1) * M] for x in gather(a)], dim=1)
         e = err(y, A.float() @ b.float().T)
@@ -59,6 +76,7 @@ def main():
         a2 = torch.randn(M, K2, device="cuda", dtype=torch.bfloat16)
         torch.manual_seed(300 + it)
         b2 = torch.randn(R * Nr, K2, device="cuda", dtype=torch.bfloat16) / K2**0.5
+        poison_banks()
         o = zero_gemm_a2a(a2, b2, g, chunks=chunks)
         ref = torch.cat([x.float() @ b2[rank * Nr : (rank + 1) * Nr].float().T for x in gather(a2)])
         e2 = err(o, ref)
@@ -80,6 +98,7 @@ def main():
         torch.manual_seed(400 + it * 10 + rank)
         a = torch.randn(R * M, K, device="cuda", dtype=torch.bfloat16)
         b = torch.randn(N, R * K, device="cuda", dtype=torch.bfloat16) / (R * K) ** 0.5
+        poison_banks()
         y = zero_a2a_gemm(a, b, g, chunks=chunks, stagger=stagger)
         A = torch.cat([x[rank * M : (rank + 1) * M] for x in gather(a)], dim=1)
         e = err(y, A.float() @ b.float().T)

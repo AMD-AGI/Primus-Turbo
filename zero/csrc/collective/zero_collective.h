@@ -70,10 +70,11 @@ Poster *create(const std::string &owner, const std::vector<int> &engines);
 // COPY_LINEAR packet moves (gfx1250: 64 MiB, gfx950: 4 MiB); a piece above it goes as several.
 const char *arch();
 uint64_t    max_copy_bytes();
-// The KFD node of a HIP device, and the SDMA engine KFD recommends for the link from node to peer
-// (gfx950: an even one; -1: none, e.g. node == peer).
+// The KFD node of a HIP device, the SDMA engine KFD recommends for the link from node to peer
+// (gfx950: an even one; -1: none, e.g. node == peer) and the node's number of SDMA engines.
 int  kfd_node(int device);
 int  link_engine(int node, int peer);
+int  num_engines(int node);
 void destroy(Poster *poster);
 int  num_queues(const Poster *poster);
 

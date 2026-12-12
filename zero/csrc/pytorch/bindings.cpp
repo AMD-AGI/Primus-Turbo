@@ -66,6 +66,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     collective_module.def("kfd_node", &zero_collective::kfd_node, pybind11::arg("device"));
     collective_module.def("link_engine", &zero_collective::link_engine, pybind11::arg("node"),
                           pybind11::arg("peer"));
+    collective_module.def("num_engines", &zero_collective::num_engines, pybind11::arg("node"));
     collective_module.def("gemm_tiles", &zero_collective::gemm_tiles);
     collective_module.def("gemm", &zero_collective::gemm, pybind11::arg("a"), pybind11::arg("b"),
                           pybind11::arg("c"), pybind11::arg("tile"));

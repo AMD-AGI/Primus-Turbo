@@ -221,6 +221,10 @@ int64_t link_engine(int64_t node, int64_t peer) {
     return zc::link_engine((int) node, (int) peer);
 }
 
+int64_t num_engines(int64_t node) {
+    return zc::num_engines((int) node);
+}
+
 Poster::~Poster() {
     destroy();
 }
