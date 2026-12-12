@@ -537,9 +537,10 @@ def build_zero_extension():
 
     rdc_only = {"-fgpu-rdc", "--hip-link", "-Xoffload-linker", "--allow-multiple-definition"}
     extra_flags = get_common_flags(archs=(["--offload-arch=gfx1250"], ["-DPRIMUS_TURBO_GFX1250"]))
-    # gfx1250 is CDNA5 to HipKittens; kittens.cuh picks CDNA4 first when both are defined
+    # zero/csrc carries its own copy of the HipKittens CDNA5 headers (zero/csrc/hipkittens) and
+    # includes them directly, so the 3rdparty/hipkittens architecture define does not apply
     extra_flags["extra_compile_args"] = {
-        key: ["-DKITTENS_CDNA5" if f == "-DKITTENS_CDNA4" else f for f in flags if f not in rdc_only]
+        key: [f for f in flags if f not in rdc_only and f != "-DKITTENS_CDNA4"]
         for key, flags in extra_flags["extra_compile_args"].items()
     }
     extra_flags["extra_link_args"] = [
@@ -558,7 +559,6 @@ def build_zero_extension():
         include_dirs=[
             ZERO_CSRC,
             Path(PROJECT_ROOT / "csrc" / "include"),
-            Path(PROJECT_ROOT / "3rdparty" / "hipkittens" / "include"),
         ],
         **extra_flags,
     )

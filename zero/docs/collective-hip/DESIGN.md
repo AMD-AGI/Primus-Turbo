@@ -4,7 +4,7 @@ ZeroAG + GEMM（`out = all_gather(a) @ b.T`）和 GEMM + ZeroRS（`out = reduce_
 
 ## 状态
 
-- 容器 `xiaompen_zero103`（镜像 `amdprimus/amdprimus:gfx1250-minimax-poc-rocm10.3.0a20261117-bkc.20261130`，HIP 7.18 / clang 24）里编译通过，478 VGPR，无溢出，LDS 278528 B。HipKittens 头文件直接 include（`3rdparty/hipkittens` @aa66af16，CDNA5）。
+- 容器 `xiaompen_zero103`（镜像 `amdprimus/amdprimus:gfx1250-minimax-poc-rocm10.3.0a20261117-bkc.20261130`，HIP 7.18 / clang 24）里编译通过，478 VGPR，无溢出，LDS 278528 B。HipKittens CDNA5 头文件原样拷贝在 `zero/csrc/hipkittens`（上游 @aa66af16 的 `include/cdna5`，MIT），不再依赖 `3rdparty/hipkittens`。
 - 单卡正确性：`zero/tests/test_zero_gemm_gfx1250.py` + `test_zero_collective_poster.py` 53 passed。2 卡测试目前在 GPU 2、3 上卡住（SDMA / P2P 路径，待查）。
 - 单卡性能（`bench_zero_gemm_tile.py --tp 4`，20 个 TP4 训练 GEMM，TFLOPS geomean）：HIP op 2441.9、HIP tile 2498.8、FlyDSL Zero* op 2474.4、hipBLASLt 1973.7。和上游 HK rung 12（带 4×4 cluster）在它能跑的形状上持平（llama3-70b gate_up 1398 vs 1412 us，o_proj 81.2 vs 81.4 us）。RS op 比 plain tile 慢 2–8%。
 - 优化按 `.cursor/rules/iteration_rules.mdc` 逐轮做，记录在 `agent/workspace/zero_gemm_hip_gfx1250_20261212/`。
@@ -17,7 +17,8 @@ ZeroAG + GEMM（`out = all_gather(a) @ b.T`）和 GEMM + ZeroRS（`out = reduce_
 
 | 层 | 文件 | 内容 |
 |---|---|---|
-| 原语 | `gemm/hk_gfx1250.cuh` | include `kittens.cuh`（CDNA5）；tile 类型别名，以及唯一自加的原语 `tdm_load`（从 tile 自己的基址发 TDM） |
+| HipKittens | `hipkittens/` | 上游 `include/cdna5` @aa66af16 的原样拷贝，不改；更新时整目录重新拷贝。pre-commit 和 license 检查跳过它 |
+| 原语 | `gemm/hk_gfx1250.cuh` | include `hipkittens/cdna5/includes.cuh`；tile 类型别名，以及唯一自加的原语 `tdm_load`（从 tile 自己的基址发 TDM） |
 | TileConfig | `gemm/tile_config.cuh` | rung 12 的几何和 tile 类型；`Operand`、`TileWork` |
 | Mainloop | `gemm/mainloop_gfx1250.cuh` | rung 12 的 K 循环 |
 | Schedule | `gemm/schedule.cuh` | `GroupedSchedule`、`AgSchedule`、`RsSchedule`：workgroup→tile、A 的来源、等什么 |
@@ -91,7 +92,7 @@ __global__ __launch_bounds__(Cfg::kThreads, 1) void zero_gemm_kernel(const bf16 
 
 ## HipKittens 移植说明
 
-- 直接 include 上游头文件（`3rdparty/hipkittens` @aa66af16，`-DKITTENS_CDNA5`），K 循环照搬 `kernels/cdna5/gemm/bf16fp32/gfx1250/12_gemm_two_waves.cpp`。和上游的不同只有：
+- 用拷贝过来的上游头文件（`zero/csrc/hipkittens`，@aa66af16 的 `include/cdna5`），K 循环照搬 `kernels/cdna5/gemm/bf16fp32/gfx1250/12_gemm_two_waves.cpp`。和上游的不同只有：
   1. 没有 4×4 cluster 和 TDM multicast（上游要求 M、N 是 1024 的倍数；这里任意 tile 数都能跑）。开头的 `cluster::sync` 换成 workgroup barrier，循环里去掉 `cluster::arrive / wait`。
   2. TDM 从每个 tile 自己的 A / B 基址发（AG 的 peer tile 从 bank 读），不经过 `gl`。
   3. 转置计算（见上），因为 Zero 的 C 是行优先。

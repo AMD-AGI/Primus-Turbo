@@ -67,8 +67,8 @@
 // expects means a slot was reused under it, and traps.
 #include "ep/zero_ep.h"
 
+#include "hipkittens/cdna5/common/common.cuh"
 #include "sdma/sdma_queue.cuh"
-#include "cdna5/common/common.cuh"
 
 #include <algorithm>
 #include <memory>

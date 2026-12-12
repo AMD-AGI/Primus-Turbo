@@ -4,15 +4,18 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// The HipKittens (3rdparty/hipkittens, CDNA5) tile types the Zero* GEMM builds on, as the gfx1250
-// GEMM ladder (kernels/cdna5/gemm/bf16fp32/gfx1250) uses them, and the one primitive added here: a
-// TDM fill from a tile's own base address. A Zero* schedule hands each workgroup the address of its
-// A rows, which may lie in this rank's bank rather than in one global layout.
+// The HipKittens CDNA5 tile types the Zero* GEMM builds on, as the gfx1250 GEMM ladder
+// (kernels/cdna5/gemm/bf16fp32/gfx1250) uses them, and the one primitive added here: a TDM fill
+// from a tile's own base address. A Zero* schedule hands each workgroup the address of its A rows,
+// which may lie in this rank's bank rather than in one global layout.
+//
+// zero/csrc/hipkittens is an unmodified copy of HipKittens include/cdna5 at aa66af16 (MIT, see its
+// LICENSE); refresh it by copying that directory again, not by editing it.
 #pragma once
 
 #include <cstdint>
 
-#include "kittens.cuh"
+#include "hipkittens/cdna5/includes.cuh"
 
 namespace primus_turbo::zero_collective::hk {
 

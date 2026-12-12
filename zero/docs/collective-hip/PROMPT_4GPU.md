@@ -10,7 +10,7 @@
 
 - Zero* 系列（ZeroEP 和 Zero* collective GEMM）都在仓库顶层的 `zero/` 下：C++ 在 `zero/csrc`，测试在 `zero/tests`，bench 在 `zero/benchmark`，文档在 `zero/docs`；Python 在 `primus_turbo/zero/`。它们编进独立扩展 `primus_turbo.zero._C`，`zero/build.sh` 可以只重编这个扩展。
 - `zero_ag_gemm`：`all_gather(a) @ b.T`；`zero_gemm_rs`：`reduce_scatter(a @ b.T)`。集合通信由 GPU 自己往 SDMA 用户态队列下发（`zero/csrc/collective` 的 post / join kernel），GEMM 的 tile 等 flag（AG）或者给 counter 计数、再等 peer 的 partial（RS）。
-- GEMM 是新的分层 HIP tile 框架（从 HipKittens gfx1250 GEMM 移植）：`zero/csrc/gemm/`，设计见 `zero/docs/collective-hip/DESIGN.md`。默认 tile 256×256×32、4×2 个 wave；另有 64×64×32、2×2 的调试 tile。
+- GEMM 是 HipKittens gfx1250 rung 12（`12_gemm_two_waves`，不带 cluster）的移植：`zero/csrc/gemm/`，设计见 `zero/docs/collective-hip/DESIGN.md`。唯一的 tile 是 256×256、BLOCK_K 128、2×4 个 wave（每 SIMD 2 个），K 需为 8 的倍数。HipKittens CDNA5 头文件原样拷贝在 `zero/csrc/hipkittens`（@aa66af16），不依赖 `3rdparty/hipkittens`。
 - Python 入口 `primus_turbo/zero/collective_gemm.py`（不依赖 FlyDSL）。FlyDSL 版 `primus_turbo/flydsl/fused_collective_gemm/gfx1250/zero_collective_gemm.py` 保留作对照，两者共用同一个 workspace、pusher 和 epoch。
 - 这次还修了 `ZeroPusher` 的一个潜在死锁：同一个 group 上 RS 的 `chunks` 前后不同时，旧代码的 counter 目标值会对不上，SDMA POLL 永远等不到。现在每种 `chunks` 一组独立 counter。FlyDSL 版也用这个 pusher，所以它的行为也变了。
 - 编译时的资源使用（无溢出）：256 tile 325–330 VGPR、100352 B LDS；64 tile 71–82 VGPR、74240 B LDS。
