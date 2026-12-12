@@ -22,8 +22,8 @@ std::vector<uint64_t> as_ptrs(const std::vector<int64_t> &v) {
     return std::vector<uint64_t>(v.begin(), v.end());
 }
 
-ep::Slot slot(int64_t index, int64_t gen) {
-    PRIMUS_TURBO_CHECK(index >= 0 && gen >= 1, "slot ", index, " generation ", gen);
+ep::Buffer buffer(int64_t index, int64_t gen) {
+    PRIMUS_TURBO_CHECK(index >= 0 && gen >= 1, "buffer ", index, " generation ", gen);
     return {(int) index, (uint64_t) gen};
 }
 
@@ -32,19 +32,16 @@ ep::Slot slot(int64_t index, int64_t gen) {
 Engine::Engine(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
                int64_t max_tokens, int64_t num_queues, int64_t row_bytes, int64_t capacity,
                const std::vector<int64_t> &crecv_ptrs, const std::vector<int64_t> &cctrl_ptrs,
-               int64_t part_ptr, bool buffered) {
-    const bool combine = !crecv_ptrs.empty();
-    PRIMUS_TURBO_CHECK(!combine || ((int64_t) crecv_ptrs.size() == num_ranks &&
-                                    (int64_t) cctrl_ptrs.size() == num_ranks && part_ptr != 0),
-                       "combine needs every rank's combine receive buffer and control words and "
-                       "a partial buffer");
+               int64_t part_ptr) {
+    PRIMUS_TURBO_CHECK((int64_t) crecv_ptrs.size() == num_ranks &&
+                           (int64_t) cctrl_ptrs.size() == num_ranks && part_ptr != 0,
+                       "needs every rank's combine receive buffer and control words and a "
+                       "partial buffer");
     config_ = {(int) rank,       (int) num_ranks,  (int) num_experts, (int) num_topk,
-               (int) max_tokens, (int) num_queues, row_bytes,         capacity,
-               combine,          buffered};
+               (int) max_tokens, (int) num_queues, row_bytes,         capacity};
     std::vector<uint64_t> crecv = as_ptrs(crecv_ptrs), cctrl = as_ptrs(cctrl_ptrs);
     PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device_));
-    engine_ = ep::create(config_, combine ? crecv.data() : nullptr,
-                         combine ? cctrl.data() : nullptr, (uint64_t) part_ptr);
+    engine_ = ep::create(config_, crecv.data(), cctrl.data(), (uint64_t) part_ptr);
 }
 
 Engine::~Engine() {
@@ -62,42 +59,41 @@ void Engine::check() const {
     PRIMUS_TURBO_CHECK(engine_ != nullptr, "ZeroEP engine destroyed");
 }
 
-void Engine::add_routing_slots(int64_t count, const std::vector<int64_t> &ctrl_ptrs) {
+void Engine::add_routing_buffers(int64_t count, const std::vector<int64_t> &ctrl_ptrs) {
     check();
     PRIMUS_TURBO_CHECK((int64_t) ctrl_ptrs.size() == config_.num_ranks, "one block per rank");
     const std::vector<uint64_t> ctrl = as_ptrs(ctrl_ptrs);
-    ep::add_routing_slots(engine_, (int) count, ctrl.data());
+    ep::add_routing_buffers(engine_, (int) count, ctrl.data());
 }
 
-void Engine::add_payload_slots(int64_t count, const std::vector<int64_t> &recv_ptrs,
-                               const std::vector<int64_t> &signal_ptrs) {
+void Engine::add_staging_buffers(int64_t count, const std::vector<int64_t> &rows_ptrs,
+                                 const std::vector<int64_t> &signal_ptrs) {
     check();
-    PRIMUS_TURBO_CHECK((int64_t) recv_ptrs.size() == config_.num_ranks &&
+    PRIMUS_TURBO_CHECK((int64_t) rows_ptrs.size() == config_.num_ranks &&
                            (int64_t) signal_ptrs.size() == config_.num_ranks,
-                       "one receive buffer and one signal block per rank");
-    const std::vector<uint64_t> recv = as_ptrs(recv_ptrs), sig = as_ptrs(signal_ptrs);
-    ep::add_payload_slots(engine_, (int) count, recv.data(), sig.data());
+                       "one staging block and one signal block per rank");
+    const std::vector<uint64_t> rows = as_ptrs(rows_ptrs), sig = as_ptrs(signal_ptrs);
+    ep::add_staging_buffers(engine_, (int) count, rows.data(), sig.data());
 }
 
-void Engine::reset_payload_slots(int64_t capacity) {
+void Engine::reset_staging_buffers(int64_t capacity) {
     check();
-    ep::reset_payload_slots(engine_, capacity);
+    ep::reset_staging_buffers(engine_, capacity);
     config_.capacity = capacity;
 }
 
-int64_t Engine::num_routing_slots() const {
+int64_t Engine::num_routing_buffers() const {
     check();
-    return ep::num_routing_slots(engine_);
+    return ep::num_routing_buffers(engine_);
 }
 
-int64_t Engine::num_payload_slots() const {
+int64_t Engine::num_staging_buffers() const {
     check();
-    return ep::num_payload_slots(engine_);
+    return ep::num_staging_buffers(engine_);
 }
 
-void Engine::dispatch(const at::Tensor &x, const at::Tensor &topk_idx,
-                      const std::optional<at::Tensor> &probs, int64_t epoch, int64_t rslot,
-                      int64_t rgen, int64_t pslot, int64_t pgen) {
+void Engine::dispatch(const at::Tensor &x, const at::Tensor &topk_idx, const at::Tensor &probs,
+                      int64_t epoch, int64_t rbuf, int64_t rgen, int64_t sbuf, int64_t sgen) {
     check();
     PRIMUS_TURBO_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous(), "x: contiguous [T, H]");
     PRIMUS_TURBO_CHECK(x.size(1) * x.element_size() == config_.row_bytes, "x row is ",
@@ -107,25 +103,21 @@ void Engine::dispatch(const at::Tensor &x, const at::Tensor &topk_idx,
                            topk_idx.dim() == 2 && topk_idx.is_contiguous() &&
                            topk_idx.size(0) == x.size(0) && topk_idx.size(1) == config_.num_topk,
                        "topk_idx: contiguous int64 [T, num_topk]");
-    const float *p = nullptr;
-    if (config_.combine) {
-        PRIMUS_TURBO_CHECK(probs.has_value() && probs->is_cuda() &&
-                               probs->scalar_type() == at::kFloat && probs->is_contiguous() &&
-                               probs->sizes() == topk_idx.sizes(),
-                           "combine needs probs: contiguous fp32 [T, num_topk]");
-        p = probs->data_ptr<float>();
-    }
-    ep::dispatch(engine_, slot(rslot, rgen), slot(pslot, pgen), topk_idx.data_ptr<int64_t>(), p,
-                 x.data_ptr(), (int) x.size(0), (uint64_t) epoch, at::cuda::getCurrentCUDAStream());
+    PRIMUS_TURBO_CHECK(probs.is_cuda() && probs.scalar_type() == at::kFloat &&
+                           probs.is_contiguous() && probs.sizes() == topk_idx.sizes(),
+                       "probs: contiguous fp32 [T, num_topk]");
+    ep::dispatch(engine_, buffer(rbuf, rgen), buffer(sbuf, sgen), topk_idx.data_ptr<int64_t>(),
+                 probs.data_ptr<float>(), x.data_ptr(), (int) x.size(0), (uint64_t) epoch,
+                 at::cuda::getCurrentCUDAStream());
 }
 
-void Engine::replay(const at::Tensor &x, int64_t epoch, int64_t route_epoch, int64_t rslot,
-                    int64_t rgen, int64_t pslot, int64_t pgen) {
+void Engine::replay(const at::Tensor &x, int64_t epoch, int64_t route_epoch, int64_t rbuf,
+                    int64_t rgen, int64_t sbuf, int64_t sgen) {
     check();
     PRIMUS_TURBO_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous() &&
                            x.size(1) * x.element_size() == config_.row_bytes,
                        "x: contiguous [T, H] rows of the engine's row size");
-    ep::replay(engine_, slot(rslot, rgen), slot(pslot, pgen), x.data_ptr(), (int) x.size(0),
+    ep::replay(engine_, buffer(rbuf, rgen), buffer(sbuf, sgen), x.data_ptr(), (int) x.size(0),
                (uint64_t) epoch, (uint64_t) route_epoch, at::cuda::getCurrentCUDAStream());
 }
 
@@ -142,49 +134,40 @@ void check_counts(const at::Tensor &group_lens, const at::Tensor &group_offs, in
 
 } // namespace
 
-void Engine::wait(int64_t epoch, int64_t route_epoch, int64_t rslot, int64_t rgen, int64_t pslot,
-                  int64_t pgen, at::Tensor &group_lens, at::Tensor &group_offs,
-                  const std::optional<at::Tensor> &out, const std::optional<at::Tensor> &x) {
+void Engine::wait(int64_t epoch, int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t sbuf,
+                  int64_t sgen, at::Tensor &group_lens, at::Tensor &group_offs, at::Tensor &out,
+                  const at::Tensor &x) {
     check();
     check_counts(group_lens, group_offs, config_.num_experts / config_.num_ranks);
-    void       *o = nullptr;
-    const void *s = nullptr;
-    if (config_.buffered) {
-        PRIMUS_TURBO_CHECK(out.has_value() && out->is_cuda() && out->dim() == 2 &&
-                               out->is_contiguous() &&
-                               out->size(1) * out->element_size() == config_.row_bytes,
-                           "a buffered wait needs out: contiguous [rows received, H]");
-        PRIMUS_TURBO_CHECK(x.has_value() && x->is_cuda() && x->dim() == 2 && x->is_contiguous() &&
-                               x->size(1) * x->element_size() == config_.row_bytes,
-                           "a buffered wait needs x: the contiguous [T, H] rows it moves");
-        o = out->data_ptr(), s = x->data_ptr();
-    } else {
-        PRIMUS_TURBO_CHECK(!out.has_value() && !x.has_value(),
-                           "out and x are for buffered engines");
-    }
-    ep::wait(engine_, slot(rslot, rgen), slot(pslot, pgen), (uint64_t) epoch,
+    PRIMUS_TURBO_CHECK(out.is_cuda() && out.dim() == 2 && out.is_contiguous() &&
+                           out.size(1) * out.element_size() == config_.row_bytes,
+                       "out: contiguous [rows received, H]");
+    PRIMUS_TURBO_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous() &&
+                           x.size(1) * x.element_size() == config_.row_bytes,
+                       "x: the contiguous [T, H] rows of the dispatch or replay");
+    ep::wait(engine_, buffer(rbuf, rgen), buffer(sbuf, sgen), (uint64_t) epoch,
              (uint64_t) route_epoch, group_lens.data_ptr<int64_t>(), group_offs.data_ptr<int64_t>(),
-             o, s, at::cuda::getCurrentCUDAStream());
+             out.data_ptr(), x.data_ptr(), at::cuda::getCurrentCUDAStream());
 }
 
-void Engine::counts(int64_t route_epoch, int64_t rslot, int64_t rgen, at::Tensor &group_lens,
+void Engine::counts(int64_t route_epoch, int64_t rbuf, int64_t rgen, at::Tensor &group_lens,
                     at::Tensor &group_offs) {
     check();
     check_counts(group_lens, group_offs, config_.num_experts / config_.num_ranks);
-    ep::counts(engine_, slot(rslot, rgen), (uint64_t) route_epoch, group_lens.data_ptr<int64_t>(),
+    ep::counts(engine_, buffer(rbuf, rgen), (uint64_t) route_epoch, group_lens.data_ptr<int64_t>(),
                group_offs.data_ptr<int64_t>(), at::cuda::getCurrentCUDAStream());
 }
 
-void Engine::permuted_probs(int64_t route_epoch, int64_t rslot, int64_t rgen, at::Tensor &out) {
+void Engine::permuted_probs(int64_t route_epoch, int64_t rbuf, int64_t rgen, at::Tensor &out) {
     check();
     PRIMUS_TURBO_CHECK(out.is_cuda() && out.scalar_type() == at::kFloat && out.is_contiguous() &&
                            out.numel() >= config_.capacity,
                        "out: contiguous fp32 [capacity]");
-    ep::permuted_probs(engine_, slot(rslot, rgen), (uint64_t) route_epoch, out.data_ptr<float>(),
+    ep::permuted_probs(engine_, buffer(rbuf, rgen), (uint64_t) route_epoch, out.data_ptr<float>(),
                        at::cuda::getCurrentCUDAStream());
 }
 
-void Engine::combine_post(const at::Tensor &y, int64_t route_epoch, int64_t rslot, int64_t rgen,
+void Engine::combine_post(const at::Tensor &y, int64_t route_epoch, int64_t rbuf, int64_t rgen,
                           int64_t seq, bool weighted,
                           const std::optional<at::Tensor> &grad_permuted_probs) {
     check();
@@ -200,11 +183,11 @@ void Engine::combine_post(const at::Tensor &y, int64_t route_epoch, int64_t rslo
             "grad_permuted_probs: contiguous fp32, one per received row");
         gpp = grad_permuted_probs->data_ptr<float>();
     }
-    ep::combine_post(engine_, slot(rslot, rgen), (uint64_t) route_epoch, (uint64_t) seq,
+    ep::combine_post(engine_, buffer(rbuf, rgen), (uint64_t) route_epoch, (uint64_t) seq,
                      y.data_ptr(), weighted, gpp, at::cuda::getCurrentCUDAStream());
 }
 
-void Engine::combine_final(int64_t route_epoch, int64_t rslot, int64_t rgen, int64_t seq,
+void Engine::combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t seq,
                            at::Tensor &out, const std::optional<at::Tensor> &grad_probs) {
     check();
     const int64_t hidden = config_.row_bytes / 2;
@@ -220,23 +203,23 @@ void Engine::combine_final(int64_t route_epoch, int64_t rslot, int64_t rgen, int
                            "grad_probs: contiguous fp32 [T, num_topk]");
         gp = grad_probs->data_ptr<float>();
     }
-    ep::combine_final(engine_, slot(rslot, rgen), (uint64_t) route_epoch, (uint64_t) seq,
+    ep::combine_final(engine_, buffer(rbuf, rgen), (uint64_t) route_epoch, (uint64_t) seq,
                       (int) out.size(0), out.data_ptr(), gp, at::cuda::getCurrentCUDAStream());
 }
 
-void Engine::release(const std::vector<int64_t> &routing_slots,
+void Engine::release(const std::vector<int64_t> &routing_buffers,
                      const std::vector<int64_t> &routing_gens,
-                     const std::vector<int64_t> &payload_slots,
-                     const std::vector<int64_t> &payload_gens) {
+                     const std::vector<int64_t> &staging_buffers,
+                     const std::vector<int64_t> &staging_gens) {
     check();
-    PRIMUS_TURBO_CHECK(routing_slots.size() == routing_gens.size() &&
-                           payload_slots.size() == payload_gens.size(),
-                       "one generation per slot");
-    std::vector<ep::Slot> r, p;
-    for (size_t j = 0; j < routing_slots.size(); j++)
-        r.push_back(slot(routing_slots[j], routing_gens[j]));
-    for (size_t j = 0; j < payload_slots.size(); j++)
-        p.push_back(slot(payload_slots[j], payload_gens[j]));
+    PRIMUS_TURBO_CHECK(routing_buffers.size() == routing_gens.size() &&
+                           staging_buffers.size() == staging_gens.size(),
+                       "one generation per buffer");
+    std::vector<ep::Buffer> r, p;
+    for (size_t j = 0; j < routing_buffers.size(); j++)
+        r.push_back(buffer(routing_buffers[j], routing_gens[j]));
+    for (size_t j = 0; j < staging_buffers.size(); j++)
+        p.push_back(buffer(staging_buffers[j], staging_gens[j]));
     ep::release(engine_, r.data(), (int) r.size(), p.data(), (int) p.size(),
                 at::cuda::getCurrentCUDAStream());
 }
@@ -247,14 +230,14 @@ at::Tensor Engine::overflow_flag() const {
                          at::TensorOptions().dtype(at::kInt).device(at::kCUDA, device_));
 }
 
-int64_t Engine::routing_slot_bytes(int64_t num_ranks, int64_t num_experts, int64_t max_tokens,
-                                   int64_t num_topk, bool combine) {
-    return (int64_t) ep::routing_slot_bytes((int) num_ranks, (int) num_experts, (int) max_tokens,
-                                            (int) num_topk, combine);
+int64_t Engine::routing_buffer_bytes(int64_t num_ranks, int64_t num_experts, int64_t max_tokens,
+                                     int64_t num_topk) {
+    return (int64_t) ep::routing_buffer_bytes((int) num_ranks, (int) num_experts, (int) max_tokens,
+                                              (int) num_topk);
 }
 
-int64_t Engine::payload_signal_bytes() {
-    return (int64_t) ep::payload_signal_bytes();
+int64_t Engine::staging_signal_bytes() {
+    return (int64_t) ep::staging_signal_bytes();
 }
 
 int64_t Engine::combine_ctrl_bytes() {

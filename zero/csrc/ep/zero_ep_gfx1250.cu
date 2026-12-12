@@ -4,47 +4,46 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// Slots. A dispatch takes a routing slot (its count matrix, token lists and combine metadata) and a
-// payload slot (cap receive rows and their arrival counters); a replay takes a payload slot and
-// follows the routing slot of its dispatch. The host picks the same slots on every rank, and a
-// slot's generation counts its uses from 1. Using generation n of a slot needs every rank to have
-// released generation n - 1 (release_kernel writes n - 1 into the slot's word of that rank on every
-// rank), so a slot is never written while some rank still reads its previous use; slots are held
-// as long as their readers need them, any number at a time.
+// Buffers. A dispatch uses a routing buffer (its count matrix, token lists and combine metadata,
+// kept until its backward is done) and a staging buffer (cap rows where the other ranks' rows land,
+// and their arrival counters; free again once the wait copied the rows out); a replay uses a
+// staging buffer and the routing buffer of its dispatch. The host picks the same buffers on every
+// rank, and a buffer's generation counts its uses from 1. Using generation n of a buffer needs
+// every rank to have released generation n - 1 (release_kernel writes n - 1 into that rank's word
+// of the buffer on every rank), so a buffer is never written while some rank still reads its
+// previous use.
 //
-// Per dispatch (epoch e, routing slot generation rgen, payload slot generation pgen), one kernel on
-// the caller's stream:
-//   route  token-parallel: claim a slot per (token, expert); the last block to claim waits until
-//          every rank released rgen - 1 of the routing slot and pgen - 1 of the payload slot, then
-//          stores this rank's per-expert counts into the count matrix of every rank (word =
-//          e << 32 | count). Then every block records its tokens in the experts' lists.
+// Per dispatch (epoch e, routing generation rgen, staging generation sgen), one kernel on the
+// caller's stream:
+//   route  token-parallel: claim a position per (token, expert); the last block to claim waits
+//          until every rank released rgen - 1 of the routing buffer and sgen - 1 of the staging
+//          buffer, then stores this rank's per-expert counts into the count matrix of every rank
+//          (word = e << 32 | count). Then every block records its tokens in the experts' lists.
 //   post   one block per SDMA queue: wait for the whole count matrix, place this rank's rows of
-//          each expert in the receiver's region (experts in order, sources stacked in rank order
-//          inside an expert), wait for the lists, write a share of the rows as COPY_LINEAR (queue i
-//          walking the receivers from me + i), then one ATOMIC add per receiver into the payload
-//          slot's word of (me, i) there (with dedup, each other receiver's right after its rows,
-//          so that it expands them as they land); write pointer and doorbell after the first
-//          kThreads rows and again at the end.
-// When some receiver would get more than cap rows, every rank sees it in the same count matrix: no
-// rank sends a row, the arrivals still go out, and the epoch's routing slot is marked overflowed
-// (rovf), so its wait reports no rows, its combine sums nothing and every output is zero.
-// When rows and x are 16-byte aligned, the rows this rank receives from itself are not packets: a
-// second kernel copies them with the CUs while the engines move the others.
-// With combine (dedup: 16-byte rows), a token's row goes to another rank once, to its first entry
-// there; the blocks of that rank's wait after the first copy it into the token's other entries
-// there as each (source, queue)'s rows land. wait spins until the payload slot's word of every
-// (source, queue) holds pgen: one arrival per use, exact because generation pgen + 1 cannot post
-// before every rank released pgen.
-// Buffered, the payload slot only stages the rows: the expand blocks copy every row from another
-// rank, as it lands, into each of the token's entries in the wait's out (laid out as the slot), and
-// local_copy_kernel, launched by the wait, copies this rank's rows to itself there from x (the
-// dispatch or replay leaves them out of the slot).
+//          each expert in the receiver's layout (experts in order, sources stacked in rank order
+//          inside an expert), wait for the lists, write a share of the rows as COPY_LINEAR into the
+//          receivers' staging buffers (queue i walking the receivers from me + i), then one ATOMIC
+//          add per receiver into the staging buffer's word of (me, i) there (with 256-byte rows,
+//          each other receiver's right after its rows, so that its wait copies them out as they
+//          land); write pointer and doorbell after the first kThreads rows and again at the end.
+// A token's row goes to another rank once, to its first entry there; the rows a rank sends to
+// itself are not packets. When some receiver would get more than cap rows, every rank sees it in
+// the same count matrix: no rank sends a row, the arrivals still go out, and the epoch's routing
+// buffer is marked overflowed (rovf), so its wait reports no rows, its combine sums nothing and
+// every output is zero.
 //
-// With combine, route also stores (expert << 22 | slot, prob) of every (token, k) in this rank's
-// slot of the routing slot's shared block (after the lists, so off the path to the first rows),
-// the publishing block sends the token count to every rank, and queue (g - me) % NR % Q copies the
-// metadata to rank g right before its arrival there. wait keeps the token counts and the
-// receive-region row of slot 0 and the rows of every (source, local expert), in the routing slot.
+// wait writes the caller's out ([rows][row], in the layout above): local_copy_kernel copies this
+// rank's rows to itself from x, and the blocks of wait_kernel after the first copy every row from
+// another rank, as each (source, queue)'s rows land, from the staging buffer into all of the
+// token's entries in out. wait spins until the staging buffer's word of every (source, queue)
+// holds sgen: one arrival per use, exact because generation sgen + 1 cannot post before every rank
+// released sgen. The staging buffer is released right after the wait.
+//
+// Route also stores (expert << 22 | position, prob) of every (token, k) in this rank's part of the
+// routing buffer's shared block (after the lists, so off the path to the first rows), the
+// publishing block sends the token count to every rank, and queue (g - me) % NR % Q copies the
+// metadata to rank g right before its arrival there. wait keeps the token counts, the row of
+// position 0 and the rows of every (source, local expert), in the routing buffer.
 // Combines are numbered c = 1, 2, ... in issue order and use the combine buffers of c & 1; the
 // partial rows of c may be written once every rank finished combine c - 2 (cdone), which the last
 // block of each final publishes. Combine c, two kernels:
@@ -61,14 +60,15 @@
 //           its tokens, add the partial rows of the ranks each token went to.
 // The combine receive buffer is uncached, so final reads what the engines wrote.
 //
-// Backward. A replay (a later epoch over the routing slot of an unreleased dispatch) runs post
-// alone: rows of a [T][H] gradient go to the rows of a fresh payload slot where the dispatch put
-// the same (token, k). Its wait reads the dispatch's counts. A combine over the replay reduces the
-// expert-input gradients into the token gradients, and with the permuted-prob gradients also sends
-// each (token, k)'s back to the source (after its rows, before the arrival word).
+// Backward. A replay (a later epoch over the routing buffer of an unreleased dispatch) runs post
+// alone: rows of a [T][H] gradient go through a staging buffer to the rows of its wait's out where
+// the dispatch's wait put the same (token, k). Its wait reads the dispatch's counts. A combine over
+// the replay reduces the expert-input gradients into the token gradients, and with the
+// permuted-prob gradients also sends each (token, k)'s back to the source (after its rows, before
+// the arrival word).
 //
 // The control words carry the epoch or generation they belong to; one ahead of what a reader
-// expects means a slot was reused under it, and traps.
+// expects means a buffer was reused under it, and traps.
 #include "ep/zero_ep.h"
 
 #include "sdma/sdma_queue.cuh"
@@ -87,10 +87,10 @@ namespace {
 constexpr int      kThreads      = 256;
 constexpr int      kMaxTopk      = 16;
 constexpr int      kPerThread    = (kMaxExperts + kThreads - 1) / kThreads;
-constexpr uint64_t kSlot         = 64;
+constexpr uint64_t kWordStride   = 64;
 constexpr int      kWave         = kittens::WARP_THREADS;
 constexpr int      kTokPerBlk    = kThreads / kWave;
-constexpr uint32_t kSlotBits     = 22;
+constexpr uint32_t kPosBits      = 22;
 constexpr uint32_t kNoExpert     = ~0u;
 constexpr uint32_t kRepeat       = 1u << 31; // idx: not the token's first entry on that rank
 constexpr uint64_t kMaxCopyBytes = 4ull << 20;
@@ -106,40 +106,39 @@ constexpr int      kPhaseTok     = 2048; // mean tokens per rank from which comb
 // For arrays of loaded rows: an array of HIP's uint4 (a struct with a union) stays in scratch.
 using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 
-// A routing slot's shared block (one per rank, zeroed, uncached), byte offsets: mat [ranks][E] of
-// uint64 (epoch << 32 | rows of source s for expert e), rcons [ranks] words kSlot apart (the last
-// generation of the slot each rank released). Combine only: ntok [ranks] (epoch << 32 | tokens of
-// that source); meta [ranks][max_tokens * topk] of uint2 (expert << 22 | slot or kNoExpert, prob
-// bits), written by each source into its own slot here and copied by its engines into the same
-// slot of every other rank.
+// A routing buffer's shared block (one per rank, zeroed, uncached), byte offsets: mat [ranks][E] of
+// uint64 (epoch << 32 | rows of source s for expert e), rcons [ranks] words kWordStride apart (the
+// last generation of the buffer each rank released), ntok [ranks] (epoch << 32 | tokens of that
+// source), meta [ranks][max_tokens * topk] of uint2 (expert << 22 | position or kNoExpert, prob
+// bits), written by each source into its own part here and copied by its engines into the same
+// part of every other rank.
 struct RoutingLayout {
     uint64_t mat = 0, rcons = 0, ntok = 0, meta = 0, bytes = 0;
     RoutingLayout() = default;
-    RoutingLayout(int nr, int e, int tmax, int k, bool combine) {
-        rcons        = ((uint64_t) nr * e * 8 + 255) / 256 * 256;
-        uint64_t end = rcons + nr * kSlot;
-        if (combine) {
-            ntok = end;
-            meta = ntok + ((uint64_t) nr * 8 + 255) / 256 * 256;
-            end  = meta + (uint64_t) nr * tmax * k * 8;
-        }
-        bytes = (end + 4095) / 4096 * 4096;
+    RoutingLayout(int nr, int e, int tmax, int k) {
+        rcons              = ((uint64_t) nr * e * 8 + 255) / 256 * 256;
+        ntok               = rcons + nr * kWordStride;
+        meta               = ntok + ((uint64_t) nr * 8 + 255) / 256 * 256;
+        const uint64_t end = meta + (uint64_t) nr * tmax * k * 8;
+        bytes              = (end + 4095) / 4096 * 4096;
     }
 };
 
-// A payload slot's shared signals (zeroed, uncached): arrive [kMaxRanks][kMaxQueues] of uint64
-// (one per use of the slot from each (source, queue)), then pcons [kMaxRanks] words kSlot apart.
-constexpr uint64_t kPayloadCons   = (uint64_t) kMaxRanks * kMaxQueues * 8;
-constexpr uint64_t kPayloadSignal = (kPayloadCons + kMaxRanks * kSlot + 4095) / 4096 * 4096;
+// A staging buffer's shared signals (zeroed, uncached): arrive [kMaxRanks][kMaxQueues] of uint64
+// (one per use of the buffer from each (source, queue)), then scons [kMaxRanks] words kWordStride
+// apart (the last generation each rank released).
+constexpr uint64_t kStagingCons   = (uint64_t) kMaxRanks * kMaxQueues * 8;
+constexpr uint64_t kStagingSignal = (kStagingCons + kMaxRanks * kWordStride + 4095) / 4096 * 4096;
 // The combine control words (zeroed, uncached): carrive [kMaxRanks][2][kMaxQueues] of uint32 (the
-// last combine each (rank, phase, queue) signaled here), then cdone [kMaxRanks] words kSlot apart
-// (the last combine each rank finished).
+// last combine each (rank, phase, queue) signaled here), then cdone [kMaxRanks] words kWordStride
+// apart (the last combine each rank finished).
 constexpr uint64_t kCombineDone = (uint64_t) kMaxRanks * 2 * kMaxQueues * 4;
-constexpr uint64_t kCombineCtrl = (kCombineDone + kMaxRanks * kSlot + 4095) / 4096 * 4096;
+constexpr uint64_t kCombineCtrl = (kCombineDone + kMaxRanks * kWordStride + 4095) / 4096 * 4096;
 
-// A routing slot's local state, byte offsets: idx [E][Tmax]; cbase [ranks][El] (receive row of slot
-// 0 of (source, local expert)); ccnt [ranks][El] (its rows); ctok [ranks] (tokens of each source);
-// ready (the dispatch epoch whose wait wrote those); rovf (the epoch overflowed: nothing sent).
+// A routing buffer's local state, byte offsets: idx [E][Tmax]; cbase [ranks][El] (row in out of
+// position 0 of (source, local expert)); ccnt [ranks][El] (its rows); ctok [ranks] (tokens of each
+// source); ready (the dispatch epoch whose wait wrote those); rovf (the epoch overflowed: nothing
+// sent).
 struct LocalLayout {
     uint64_t idx = 0, cbase = 0, ccnt = 0, ctok = 0, ready = 0, rovf = 0, bytes = 0;
     LocalLayout() = default;
@@ -157,17 +156,17 @@ struct Args {
     DeviceQueue   *dq;
     int            Q, me, NR, E, El, K, T, Tmax;
     uint32_t       row;
-    int            local_cu; // this rank's own rows go by local_copy_kernel, not by the engines
     uint64_t       epoch;
     int64_t        cap;
     const int64_t *topk;
-    uint64_t       src;
-    uint32_t      *cnt;    // [2][E] slot counters, then [2] finished-block counters
+    uint64_t       src;    // the rows of the dispatch or replay
+    uint64_t       out;    // wait: where the received rows go
+    uint32_t      *cnt;    // [2][E] position counters, then [2] finished-block counters
     uint64_t      *listed; // route blocks of all epochs so far whose idx entries are written
     uint64_t       routed; // value of listed once this epoch's route blocks are done
     uint64_t      *stored; // as listed, for the combine metadata
     int           *overflow;
-    // The routing slot: its generation, its shared block on every rank and its local state.
+    // The routing buffer: its generation, its shared block on every rank and its local state.
     uint64_t      rgen;
     uint64_t      ctrl_peer[kMaxRanks];
     RoutingLayout L;
@@ -177,15 +176,11 @@ struct Args {
     uint32_t     *ctok;  // [NR]
     uint64_t     *ready;
     uint32_t     *rovf;
-    // The payload slot: its generation, its rows and its signals on every rank.
-    uint64_t pgen;
-    uint64_t recv_peer[kMaxRanks];
-    uint64_t psig_peer[kMaxRanks];
-    // Combine (combine == 0: unused).
-    int combine;
-    int dedup; // one row per (token, other rank) on the wire; the receiver's wait fills the rest
-    int buffered;
-    uint64_t     out;   // buffered wait: where the rows go (0: in the payload slot)
+    // The staging buffer: its generation, its rows and its signals on every rank.
+    uint64_t sgen;
+    uint64_t stage_peer[kMaxRanks];
+    uint64_t ssig_peer[kMaxRanks];
+    // Combine.
     const float *probs; // this dispatch's [T][K]
     uint32_t    *hits;  // [NR][Tmax]: combine reduce's tag per token, c << 1 | (expert here)
     uint32_t    *fdone; // blocks of the running combine final that are done
@@ -215,16 +210,16 @@ __device__ __forceinline__ uint64_t crow_of(const Args &a, uint64_t buf, int s, 
     return buf + (((a.cseq & 1) * a.NR + s) * a.Tmax + t) * a.row;
 }
 
-// Source s's metadata in this rank's block of the routing slot.
+// Source s's metadata in this rank's block of the routing buffer.
 __device__ __forceinline__ uint2 *meta_of(const Args &a, int s) {
     return (uint2 *) (a.ctrl_peer[a.me] + a.L.meta) + (size_t) s * a.Tmax * a.K;
 }
 __device__ __forceinline__ const uint64_t *mat_of(const Args &a) {
     return (const uint64_t *) (a.ctrl_peer[a.me] + a.L.mat);
 }
-// This rank's arrival words of the payload slot, [kMaxRanks][kMaxQueues].
+// This rank's arrival words of the staging buffer, [kMaxRanks][kMaxQueues].
 __device__ __forceinline__ const uint64_t *arrive_of(const Args &a) {
-    return (const uint64_t *) a.psig_peer[a.me];
+    return (const uint64_t *) a.ssig_peer[a.me];
 }
 
 // Combine phases: two from kPhaseTok mean tokens per rank, else one. The second phase's arrival
@@ -271,14 +266,14 @@ __device__ __forceinline__ uint64_t carrive_of(const Args &a, int s, int r, int 
 __device__ __forceinline__ int queue_of(uint32_t T, int Q, uint32_t t) {
     return (int) ((((uint64_t) t + 1) * Q - 1) / T);
 }
-// Address of (source me, queue i)'s arrival counter in rank g's signals of the payload slot.
+// Address of (source me, queue i)'s arrival counter in rank g's signals of the staging buffer.
 __device__ __forceinline__ uint64_t arrive_peer(const Args &a, int g, int i) {
-    return a.psig_peer[g] + ((uint64_t) a.me * kMaxQueues + i) * 8;
+    return a.ssig_peer[g] + ((uint64_t) a.me * kMaxQueues + i) * 8;
 }
-// With dedup, a receiver copies a row into the token's other entries as the row lands, unless rows
-// may share a cache line (one read before its neighbor landed would keep a stale copy of it).
+// A receiver copies a row out as the row lands, unless rows may share a cache line (one read before
+// its neighbor landed would keep a stale copy of it).
 __device__ __forceinline__ bool expands_early(const Args &a) {
-    return a.dedup && a.row % 256 == 0;
+    return a.row % 256 == 0;
 }
 
 __device__ __forceinline__ uint64_t load_sys(const uint64_t *p) {
@@ -287,20 +282,20 @@ __device__ __forceinline__ uint64_t load_sys(const uint64_t *p) {
 __device__ __forceinline__ void store_sys(uint64_t *p, uint64_t v) {
     __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
-// Back off in spin loops: a waiting kernel otherwise takes issue slots from the GEMM on its CUs.
+// Back off in spin loops: a waiting kernel otherwise takes issue cycles from the GEMM on its CUs.
 __device__ __forceinline__ void spin_pause() {
     __builtin_amdgcn_s_sleep(8);
 }
-// Thread r < NR spins until rank r's word (kSlot apart from `words`) holds at least `need`; the
-// caller syncs the block after.
+// Thread r < NR spins until rank r's word (kWordStride apart from `words`) holds at least `need`;
+// the caller syncs the block after.
 __device__ __forceinline__ void wait_released(const Args &a, uint64_t words, uint64_t need) {
     if (need && threadIdx.x < a.NR)
-        while (load_sys((const uint64_t *) (words + threadIdx.x * kSlot)) < need)
+        while (load_sys((const uint64_t *) (words + threadIdx.x * kWordStride)) < need)
             spin_pause();
 }
-// Thread r < NR spins until every rank released the previous generation of the payload slot.
-__device__ __forceinline__ void wait_payload_free(const Args &a) {
-    wait_released(a, a.psig_peer[a.me] + kPayloadCons, a.pgen - 1);
+// Thread r < NR spins until every rank released the previous generation of the staging buffer.
+__device__ __forceinline__ void wait_staging_free(const Args &a) {
+    wait_released(a, a.ssig_peer[a.me] + kStagingCons, a.sgen - 1);
 }
 __device__ __forceinline__ void wait_routing_free(const Args &a) {
     wait_released(a, a.ctrl_peer[a.me] + a.L.rcons, a.rgen - 1);
@@ -308,12 +303,12 @@ __device__ __forceinline__ void wait_routing_free(const Args &a) {
 // Thread 0 spins until rank s finished combine c - 2, whose buffers combine c reuses.
 __device__ __forceinline__ void wait_combine_free(const Args &a, int s) {
     if (a.cseq > 2 && threadIdx.x == 0)
-        while (load_sys((const uint64_t *) (a.cctrl_peer[a.me] + kCombineDone + s * kSlot)) <
+        while (load_sys((const uint64_t *) (a.cctrl_peer[a.me] + kCombineDone + s * kWordStride)) <
                a.cseq - 2)
             spin_pause();
 }
 // An epoch-tagged control word (tag << 32 | value): spin until its tag reaches `tag`. A later tag
-// means its slot was reused while this reader still needed it.
+// means its buffer was reused while this reader still needed it.
 __device__ __forceinline__ uint64_t check_tag(uint64_t v, uint64_t tag) {
     if ((v >> 32) != tag)
         __builtin_trap();
@@ -389,28 +384,28 @@ __device__ void route(const Args &a, const int b, const int nb) {
     __syncthreads();
     if (last) {
         __threadfence();
-        // Every rank is done with the previous uses of both slots: it no longer reads the count
+        // Every rank is done with the previous uses of both buffers: it no longer reads the count
         // matrix, the token counts or the metadata, and it consumed the rows.
         wait_routing_free(a);
-        wait_payload_free(a);
+        wait_staging_free(a);
         __syncthreads();
         for (int e = threadIdx.x; e < a.E; e += kThreads) {
             const uint32_t c =
                 __hip_atomic_load(&cnt[e], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             cnt[e]              = 0;
             const uint64_t word = (a.epoch << 32) | c;
-            const size_t   slot = (size_t) a.me * a.E + e;
+            const size_t   at   = (size_t) a.me * a.E + e;
             for (int g = 0; g < a.NR; g++)
-                store_sys((uint64_t *) (a.ctrl_peer[g] + a.L.mat) + slot, word);
+                store_sys((uint64_t *) (a.ctrl_peer[g] + a.L.mat) + at, word);
         }
-        if (a.combine && threadIdx.x < a.NR)
+        if (threadIdx.x < a.NR)
             store_sys((uint64_t *) (a.ctrl_peer[threadIdx.x] + a.L.ntok) + a.me,
                       (a.epoch << 32) | (uint32_t) a.T);
         if (threadIdx.x == 0)
             *done = 0;
     }
-    // An entry after the token's first on the same rank is marked (kRepeat): with dedup, post does
-    // not send it and the receiver's wait copies the first one's row into it.
+    // An entry after the token's first on the same rank is marked (kRepeat): post does not send it
+    // and the receiver's wait copies the first one's row into it.
     uint32_t seen = 0;
 #pragma unroll
     for (int k = 0; k < kMaxTopk; k++)
@@ -424,8 +419,6 @@ __device__ void route(const Args &a, const int b, const int nb) {
     __syncthreads();
     if (threadIdx.x == 0)
         atomicAdd((unsigned long long *) a.listed, 1ull);
-    if (!a.combine)
-        return;
     // The engines copied the previous use's metadata to every rank before their arrivals there,
     // and every rank read its copy before it released that use.
     wait_routing_free(a);
@@ -436,7 +429,7 @@ __device__ void route(const Args &a, const int b, const int nb) {
         for (int k = 0; k < kMaxTopk; k++) {
             if (k < a.K)
                 meta[k] = {expert[k] >= 0
-                               ? ((uint32_t) expert[k] << kSlotBits) | (bbase[expert[k]] + off[k])
+                               ? ((uint32_t) expert[k] << kPosBits) | (bbase[expert[k]] + off[k])
                                : kNoExpert,
                            __float_as_uint(a.probs[(size_t) t * a.K + k])};
         }
@@ -455,10 +448,10 @@ __device__ void post(const Args &a, const int i) {
     __shared__ uint64_t start_dw;
     __shared__ bool     ovf;
     const uint64_t     *mat = mat_of(a);
-    // A replay writes its payload slot without a route (whose publishing block holds this gate for
-    // a dispatch).
+    // A replay writes its staging buffer without a route (whose publishing block holds this gate
+    // for a dispatch).
     if (a.replay) {
-        wait_payload_free(a);
+        wait_staging_free(a);
         __syncthreads();
     }
     // One pass over the count matrix: expert e = threadIdx.x + u * kThreads keeps its total, the
@@ -516,22 +509,22 @@ __device__ void post(const Args &a, const int i) {
         if (e >= a.E)
             break;
         const int      g = e / a.El;
-        const uint32_t c = ovf || (g == a.me && a.local_cu) ? 0 : mine[u];
+        const uint32_t c = ovf || g == a.me ? 0 : mine[u]; // the wait copies the own rows
         // Slice (i + e) % Q of the expert's rows: the last slice is the largest, so it rotates over
         // the queues instead of always landing on queue Q - 1.
         const uint32_t slice       = (i + e) % a.Q;
         lo[e]                      = (uint32_t) ((uint64_t) c * slice / a.Q);
         n[(e + a.E - shift) % a.E] = (uint32_t) ((uint64_t) c * (slice + 1) / a.Q) - lo[e];
-        dst[e] = a.recv_peer[g] + ((uint64_t) base[e] - base[g * a.El] + below[u] + lo[e]) * a.row;
+        dst[e] = a.stage_peer[g] + ((uint64_t) base[e] - base[g * a.El] + below[u] + lo[e]) * a.row;
     }
     __syncthreads();
     block_exclusive_scan(n, pre, a.E);
     const uint32_t     rows  = pre[a.E];
     const DeviceQueue &q     = a.dq[i];
     const bool         early = expands_early(a);
-    // With combine, queue i also copies this rank's metadata to the receivers g with
+    // A dispatch's queue i also copies this rank's metadata to the receivers g with
     // (g - me) % NR % Q == i (for Q >= NR, its first receiver).
-    const uint64_t mbytes      = a.combine && !a.replay ? (uint64_t) a.T * a.K * sizeof(uint2) : 0;
+    const uint64_t mbytes      = !a.replay ? (uint64_t) a.T * a.K * sizeof(uint2) : 0;
     const uint32_t mchunks     = (uint32_t) ((mbytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
     auto           meta_chunks = [&](int w) { // of walk position w
         const int g = (a.me + i + w) % a.NR;
@@ -541,7 +534,7 @@ __device__ void post(const Args &a, const int i) {
     for (int w = 0; w < a.NR; w++)
         nmeta += meta_chunks(w);
     if (threadIdx.x == 0) {
-        // Room for every row; with dedup fewer are written and w advances past those only.
+        // Room for every row; fewer are written (repeats) and w advances past those only.
         const uint64_t bytes =
             (uint64_t) (rows + nmeta) * kCopyDwords * 4 + (uint64_t) a.NR * kAtomicDwords * 4;
         const uint64_t w = q.w;
@@ -550,7 +543,7 @@ __device__ void post(const Args &a, const int i) {
         while (__hip_atomic_load(a.listed, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < a.routed)
             spin_pause();
         // Route stores the metadata right after the lists, so this rarely waits.
-        if (a.combine && !a.replay)
+        if (!a.replay)
             while (__hip_atomic_load(a.stored, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
                    a.routed)
                 spin_pause();
@@ -591,7 +584,7 @@ __device__ void post(const Args &a, const int i) {
         const uint64_t at = meta_copies(w, start_dw + (uint64_t) kept * kCopyDwords + xoff[w]);
         put_atomic_add64(q.ring, at, mask, arrive_peer(a, g, i), 1);
     };
-    // kThreads rows per step; with dedup a token's repeated entries on another rank are dropped and
+    // kThreads rows per step; a token's repeated entries on another rank are dropped and
     // the packets of the rest packed. The first step gets its own doorbell: the engine copies it
     // (~0.15 us per row) while the block writes the rest.
     uint32_t packets = 0;
@@ -613,7 +606,7 @@ __device__ void post(const Args &a, const int i) {
             wj   = l / a.El;
             k    = j - pre[l];
             t    = a.idx[(size_t) e * a.Tmax + lo[e] + k];
-            keep = !(a.dedup && (t & kRepeat) && e / a.El != a.me);
+            keep = !(t & kRepeat);
             t &= ~kRepeat;
         }
         const uint64_t kept = __ballot(keep);
@@ -694,9 +687,10 @@ __global__ void __launch_bounds__(kThreads) replay_kernel(Args a) {
     post(a, blockIdx.x);
 }
 
-// This rank's rows to itself, after the dispatch or replay kernel: its post blocks saw the whole
-// count matrix and the lists (and the gate on the payload slot), so nothing here waits. Wave w of
-// block b copies rows b * kWaves + w, + gridDim.x * kWaves, ... of the local experts in order.
+// The wait's copy of this rank's rows to itself, from a.src into a.out, after the dispatch or
+// replay kernel: its post blocks saw the whole count matrix and the lists, so nothing here waits.
+// Wave w of block b copies rows b * kWaves + w, + gridDim.x * kWaves, ... of the local experts in
+// order.
 __global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
     __shared__ uint32_t mine[kMaxExperts], mpre[kMaxExperts + 1], tot[kMaxExperts],
         toff[kMaxExperts + 1], below[kMaxExperts];
@@ -732,7 +726,7 @@ __global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
         const uint32_t k = j - mpre[l];
         const uint32_t t = a.idx[(size_t) (a.me * a.El + l) * a.Tmax + k] & ~kRepeat;
         const u32x4   *s = (const u32x4 *) (a.src + (uint64_t) t * a.row);
-        u32x4 *d = (u32x4 *) (a.recv_peer[a.me] + ((uint64_t) toff[l] + below[l] + k) * a.row);
+        u32x4         *d = (u32x4 *) (a.out + ((uint64_t) toff[l] + below[l] + k) * a.row);
         // Branch-free: lanes past the end load and store the row's last chunk again (the same
         // value); guarded loads or stores compile to a wait and a scratch spill per chunk.
         for (int c0 = lane; c0 < vec; c0 += kCopyUnroll * kWave) {
@@ -747,9 +741,9 @@ __global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
     }
 }
 
-// With dedup, the blocks of wait_kernel after the first: other ranks sent a token's row once (to
-// its first entry here); copy it into the token's later entries here (buffered: into all of them in
-// a.out, the first too, also for a token with a single entry here). Item j of the other sources'
+// The blocks of wait_kernel after the first: other ranks sent a token's row once (to its first
+// entry here, in the staging buffer); copy it into all of the token's entries here in a.out. Item j
+// of the other sources'
 // tokens (sources from me + 1 on) goes to lane j / W % kWave of wave j % W, W waves. The lanes find
 // their tokens' entries here and the queue that carried each row; then the wave copies the rows in
 // the order a queue reaches this rank among its receivers, each once its (source, queue) word holds
@@ -775,7 +769,7 @@ __device__ void expand(const Args &a, uint64_t expected) {
         n += a.ctok[(a.me + x) % a.NR];
     const uint32_t W  = (gridDim.x - 1) * kWaves;
     const uint32_t gw = (blockIdx.x - 1) * kWaves + kittens::warpid();
-    // Words seen to hold this use of the payload slot.
+    // Words seen to hold this use of the staging buffer.
     const uint64_t *words = arrive_of(a);
     Mask            seen  = {};
     auto            set   = [](Mask &m, int b) {
@@ -816,10 +810,8 @@ __device__ void expand(const Args &a, uint64_t expected) {
                 set(all, (a.me + x) % a.NR * kMaxQueues + i);
         wait_for(all);
     }
-    const int      vec   = a.row / 16;
-    const uint64_t base  = a.recv_peer[a.me];
-    const uint64_t dbase = a.out ? a.out : base;
-    const int      nmin  = a.out ? 1 : 2; // entries here from which a token's row is copied
+    const int      vec  = a.row / 16;
+    const uint64_t base = a.stage_peer[a.me];
     for (uint32_t j0 = 0; j0 < n; j0 += W * kWave) {
         const uint32_t j = j0 + lane * W + gw;
         int            s = -1;
@@ -841,8 +833,7 @@ __device__ void expand(const Args &a, uint64_t expected) {
             }
             wait_for(need);
         }
-        // dst[k]: the row of entry k if it is here and not the first here (src; buffered, the first
-        // too), else kNoRow.
+        // dst[k]: the row of entry k if it is here, else kNoRow; src: the row of the first here.
         uint32_t src  = 0, dst[kMaxTopk];
         int      widx = -1, grp = 0;
 #pragma unroll
@@ -859,16 +850,16 @@ __device__ void expand(const Args &a, uint64_t expected) {
             uint32_t ef = 0, sf = 0;
 #pragma unroll
             for (int k = 0; k < kMaxTopk; k++) {
-                const bool     here = m[k] != kNoExpert && (int) (m[k] >> kSlotBits) / a.El == a.me;
-                const uint32_t slot = m[k] & ((1u << kSlotBits) - 1);
-                const uint32_t row  = here ? cb[(m[k] >> kSlotBits) % a.El] + slot : kNoRow;
-                dst[k]              = nh || a.out ? row : kNoRow;
+                const bool     here = m[k] != kNoExpert && (int) (m[k] >> kPosBits) / a.El == a.me;
+                const uint32_t pos  = m[k] & ((1u << kPosBits) - 1);
+                const uint32_t row  = here ? cb[(m[k] >> kPosBits) % a.El] + pos : kNoRow;
+                dst[k]              = row;
                 if (here && !nh)
-                    src = row, ef = m[k] >> kSlotBits, sf = slot;
+                    src = row, ef = m[k] >> kPosBits, sf = pos;
                 nh += here;
             }
             // The sender's queue i took slice (i + e) % Q of expert e's rows (post).
-            if (nh >= nmin) {
+            if (nh) {
                 const uint32_t c     = a.ccnt[(size_t) s * a.El + ef % a.El];
                 const int      slice = queue_of(c, a.Q, sf);
                 const int      qi    = (slice - (int) (ef % a.Q) + a.Q) % a.Q;
@@ -903,7 +894,7 @@ __device__ void expand(const Args &a, uint64_t expected) {
                         v[u] = sp[min(c0 + u * kWave, vec - 1)];
                     for (uint64_t r = rest; r; r &= r - 1) {
                         auto *d =
-                            (u32x4 *) (dbase + (uint64_t) __shfl(row, __builtin_ctzll(r)) * a.row);
+                            (u32x4 *) (a.out + (uint64_t) __shfl(row, __builtin_ctzll(r)) * a.row);
 #pragma unroll
                         for (int u = 0; u < kCopyUnroll; u++)
                             d[min(c0 + u * kWave, vec - 1)] = v[u];
@@ -915,9 +906,9 @@ __device__ void expand(const Args &a, uint64_t expected) {
 }
 
 // wait, block 0: this rank's column of the counts gives group_lens / offs (all zero if the epoch
-// overflowed) and, with combine, the receive row of slot 0 and the rows of every (source, local
-// expert) and each source's token count; then it spins until the payload slot's word of every
-// (source, queue) holds its use count. With dedup, the other blocks expand meanwhile.
+// overflowed) and the row of position 0 and the rows of every (source, local expert) and each
+// source's token count; then it spins until the staging buffer's word of every
+// (source, queue) holds its use count. The other blocks copy the rows out meanwhile.
 __global__ void __launch_bounds__(kThreads)
     wait_kernel(Args a, uint64_t expected, int64_t *group_lens, int64_t *group_offs) {
     static_assert(kThreads >= kMaxRanks * kMaxQueues, "a thread per arrival word");
@@ -950,7 +941,7 @@ __global__ void __launch_bounds__(kThreads)
     }
     // A replay's rows follow its dispatch's layout, for which wait already kept these. Combine
     // needs them even after an overflow: it still signals every rank, with nothing to add.
-    if (a.combine && !a.replay) {
+    if (!a.replay) {
         for (int x = threadIdx.x; x < a.El; x += kThreads) {
             uint32_t r = offs[x];
             for (int s = 0; s < a.NR; s++) {
@@ -1063,7 +1054,7 @@ __device__ __forceinline__ void combine_reduce_rows(const Args &a, const uint4 *
         const uint32_t m  = tm[lane].x;
         float         *pg = pgrad_of(a, s == a.me ? a.crecv : a.part, s);
         __hip_atomic_store(&pg[(size_t) t * a.K + lane],
-                           a.gpp[base[(m >> kSlotBits) % a.El] + (m & ((1u << kSlotBits) - 1))],
+                           a.gpp[base[(m >> kPosBits) % a.El] + (m & ((1u << kPosBits) - 1))],
                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
     // Rows and weights of the local entries; up to the next multiple of kReduceRows the last row
@@ -1079,8 +1070,8 @@ __device__ __forceinline__ void combine_reduce_rows(const Args &a, const uint4 *
             k              = has ? __ffs(local) - 1 : k;
             local &= local - 1;
             const uint2 e = tm[k];
-            rows[j]       = __builtin_amdgcn_readfirstlane(base[(e.x >> kSlotBits) % a.El] +
-                                                           (e.x & ((1u << kSlotBits) - 1)));
+            rows[j]       = __builtin_amdgcn_readfirstlane(base[(e.x >> kPosBits) % a.El] +
+                                                           (e.x & ((1u << kPosBits) - 1)));
             ws[j]         = !has         ? 0.f
                             : a.weighted ? __uint_as_float(__builtin_amdgcn_readfirstlane(e.y))
                                          : 1.f;
@@ -1153,7 +1144,7 @@ __device__ __forceinline__ void combine_reduce(const Args &a, const uint4 *y, in
     if (t < T && !*a.rovf)
         for (int k = 0; k < a.K; k++) {
             const uint32_t m = tm[k].x;
-            local |= m != kNoExpert && (int) (m >> kSlotBits) / a.El == a.me ? 1u << k : 0u;
+            local |= m != kNoExpert && (int) (m >> kPosBits) / a.El == a.me ? 1u << k : 0u;
         }
     local = __builtin_amdgcn_readfirstlane(local);
     // The post blocks copy the token once its tag holds c: rows first, then the tag.
@@ -1178,9 +1169,9 @@ __global__ void __launch_bounds__(kThreads) permuted_probs_kernel(Args a, float 
     if (*a.rovf || j >= (size_t) a.ctok[s] * a.K)
         return;
     const uint2 e = meta_of(a, s)[j];
-    if (e.x == kNoExpert || (int) (e.x >> kSlotBits) / a.El != a.me)
+    if (e.x == kNoExpert || (int) (e.x >> kPosBits) / a.El != a.me)
         return;
-    out[a.cbase[(size_t) s * a.El + (e.x >> kSlotBits) % a.El] + (e.x & ((1u << kSlotBits) - 1))] =
+    out[a.cbase[(size_t) s * a.El + (e.x >> kPosBits) % a.El] + (e.x & ((1u << kPosBits) - 1))] =
         __uint_as_float(e.y);
 }
 
@@ -1432,14 +1423,14 @@ __device__ __forceinline__ void combine_final_tokens(const Args &a, uint4 *out, 
     if (!*a.rovf)
         for (int k = 0; k < a.K; k++) {
             const uint32_t m = tm[k].x;
-            ranks |= m != kNoExpert ? 1u << ((m >> kSlotBits) / a.El) : 0u;
+            ranks |= m != kNoExpert ? 1u << ((m >> kPosBits) / a.El) : 0u;
         }
     ranks = __builtin_amdgcn_readfirstlane(ranks);
     if (a.gprobs && lane < a.K) {
         const uint32_t m = tm[lane].x;
         a.gprobs[(size_t) t * a.K + lane] =
             m != kNoExpert && ranks
-                ? pgrad_of(a, a.crecv, (m >> kSlotBits) / a.El)[(size_t) t * a.K + lane]
+                ? pgrad_of(a, a.crecv, (m >> kPosBits) / a.El)[(size_t) t * a.K + lane]
                 : 0.f;
     }
     const int    vec    = a.row / 16;
@@ -1487,36 +1478,35 @@ __global__ void __launch_bounds__(kThreads) combine_final_kernel(Args a, uint4 *
         *a.fdone = 0;
     __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "");
     if (threadIdx.x < a.NR)
-        store_sys((uint64_t *) (a.cctrl_peer[threadIdx.x] + kCombineDone + a.me * kSlot), a.cseq);
+        store_sys((uint64_t *) (a.cctrl_peer[threadIdx.x] + kCombineDone + a.me * kWordStride),
+                  a.cseq);
 }
 
 } // namespace
 
 class Engine {
 public:
-    // A routing slot: its shared block on every rank, its local state, and (host side) the
+    // A routing buffer: its shared block on every rank, its local state, and (host side) the
     // generation and epoch of its latest dispatch.
-    struct RoutingSlot {
+    struct RoutingBuffer {
         uint64_t ctrl[kMaxRanks] = {};
         uint8_t *local           = nullptr;
         uint64_t gen = 0, epoch = 0;
         int      tokens = 0;
     };
-    // A payload slot: its rows and signals on every rank, and its latest generation.
-    struct PayloadSlot {
+    // A staging buffer: its rows and signals on every rank, and its latest generation.
+    struct StagingBuffer {
         uint64_t recv[kMaxRanks] = {}, sig[kMaxRanks] = {};
         uint64_t gen = 0;
     };
 
     Engine(const Config &c, const uint64_t *crecv_ptrs, const uint64_t *cctrl_ptrs, uint64_t part)
-        : cfg(c), L(c.num_ranks, c.num_experts, c.max_tokens, c.num_topk, c.combine),
+        : cfg(c), L(c.num_ranks, c.num_experts, c.max_tokens, c.num_topk),
           LL(c.num_ranks, c.num_experts, c.max_tokens) {
         PRIMUS_TURBO_CHECK(c.num_ranks >= 1 && c.num_ranks <= kMaxRanks, "num_ranks ", c.num_ranks);
-        PRIMUS_TURBO_CHECK(!c.combine ||
-                               (c.max_tokens < (1 << kSlotBits) && c.row_bytes % 16 == 0 &&
-                                crecv_ptrs && cctrl_ptrs && part),
-                           "combine needs max_tokens < 2^22, row_bytes % 16 == 0 and its buffers");
-        PRIMUS_TURBO_CHECK(!c.buffered || c.combine, "buffered needs combine");
+        PRIMUS_TURBO_CHECK(c.max_tokens < (1 << kPosBits) && c.row_bytes % 16 == 0 && crecv_ptrs &&
+                               cctrl_ptrs && part,
+                           "needs max_tokens < 2^22, row_bytes % 16 == 0 and the combine buffers");
         PRIMUS_TURBO_CHECK(c.capacity > 0, "capacity ", c.capacity);
         PRIMUS_TURBO_CHECK(c.num_experts <= kMaxExperts && c.num_experts % c.num_ranks == 0,
                            "num_experts ", c.num_experts);
@@ -1544,21 +1534,17 @@ public:
         a.stored = a.listed + 1;
         PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.overflow, sizeof(int)));
         PRIMUS_TURBO_CHECK_HIP(hipMemset(a.overflow, 0, sizeof(int)));
-        a.L = L, a.combine = c.combine;
-        if (c.combine) {
-            PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.hits, (size_t) c.num_ranks * c.max_tokens * 4));
-            PRIMUS_TURBO_CHECK_HIP(hipMemset(a.hits, 0, (size_t) c.num_ranks * c.max_tokens * 4));
-            PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.fdone, sizeof(uint32_t)));
-            PRIMUS_TURBO_CHECK_HIP(hipMemset(a.fdone, 0, sizeof(uint32_t)));
-            a.crecv = crecv_ptrs[c.rank], a.part = part;
-            for (int g = 0; g < c.num_ranks; g++)
-                a.crecv_peer[g] = crecv_ptrs[g], a.cctrl_peer[g] = cctrl_ptrs[g];
-        }
+        a.L = L;
+        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.hits, (size_t) c.num_ranks * c.max_tokens * 4));
+        PRIMUS_TURBO_CHECK_HIP(hipMemset(a.hits, 0, (size_t) c.num_ranks * c.max_tokens * 4));
+        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.fdone, sizeof(uint32_t)));
+        PRIMUS_TURBO_CHECK_HIP(hipMemset(a.fdone, 0, sizeof(uint32_t)));
+        a.crecv = crecv_ptrs[c.rank], a.part = part;
+        for (int g = 0; g < c.num_ranks; g++)
+            a.crecv_peer[g] = crecv_ptrs[g], a.cctrl_peer[g] = cctrl_ptrs[g];
         a.Q = c.num_queues, a.me = c.rank, a.NR = c.num_ranks, a.E = c.num_experts;
         a.El = c.num_experts / c.num_ranks, a.K = c.num_topk, a.Tmax = c.max_tokens;
         a.row = (uint32_t) c.row_bytes, a.cap = c.capacity;
-        a.dedup    = c.combine && c.row_bytes % 16 == 0; // the receiver needs the metadata
-        a.buffered = c.buffered;
         PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
     }
 
@@ -1580,51 +1566,51 @@ public:
         PRIMUS_TURBO_CHECK_HIP(hipMemset(local, 0, (size_t) count * LL.bytes));
         local_chunks.push_back(local);
         for (int j = 0; j < count; j++) {
-            RoutingSlot r;
+            RoutingBuffer r;
             for (int g = 0; g < cfg.num_ranks; g++)
                 r.ctrl[g] = ctrl_ptrs[g] + (uint64_t) j * L.bytes;
             r.local = local + (size_t) j * LL.bytes;
-            rslots.push_back(r);
+            routings.push_back(r);
         }
         PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
     }
 
-    void add_payload(int count, const uint64_t *recv_ptrs, const uint64_t *sig_ptrs) {
+    void add_staging(int count, const uint64_t *recv_ptrs, const uint64_t *sig_ptrs) {
         PRIMUS_TURBO_CHECK(count > 0, "count ", count);
         for (int j = 0; j < count; j++) {
-            PayloadSlot p;
+            StagingBuffer p;
             for (int g = 0; g < cfg.num_ranks; g++) {
                 p.recv[g] = recv_ptrs[g] + (uint64_t) j * cfg.capacity * cfg.row_bytes;
-                p.sig[g]  = sig_ptrs[g] + (uint64_t) j * kPayloadSignal;
+                p.sig[g]  = sig_ptrs[g] + (uint64_t) j * kStagingSignal;
             }
-            pslots.push_back(p);
+            stagings.push_back(p);
         }
     }
 
-    RoutingSlot &routing(Slot s) {
-        PRIMUS_TURBO_CHECK(s.index >= 0 && s.index < (int) rslots.size(), "routing slot ", s.index,
-                           " of ", rslots.size());
-        return rslots[s.index];
+    RoutingBuffer &routing(Buffer s) {
+        PRIMUS_TURBO_CHECK(s.index >= 0 && s.index < (int) routings.size(), "routing buffer ",
+                           s.index, " of ", routings.size());
+        return routings[s.index];
     }
-    PayloadSlot &payload(Slot s) {
-        PRIMUS_TURBO_CHECK(s.index >= 0 && s.index < (int) pslots.size(), "payload slot ", s.index,
-                           " of ", pslots.size());
-        return pslots[s.index];
+    StagingBuffer &staging(Buffer s) {
+        PRIMUS_TURBO_CHECK(s.index >= 0 && s.index < (int) stagings.size(), "staging buffer ",
+                           s.index, " of ", stagings.size());
+        return stagings[s.index];
     }
-    // The routing slot of the dispatch route_epoch, still at generation s.gen.
-    RoutingSlot &routed_by(Slot s, uint64_t route_epoch) {
-        RoutingSlot &r = routing(s);
-        PRIMUS_TURBO_CHECK(r.gen == s.gen && r.epoch == route_epoch, "routing slot ", s.index,
+    // The routing buffer of the dispatch route_epoch, still at generation s.gen.
+    RoutingBuffer &routed_by(Buffer s, uint64_t route_epoch) {
+        RoutingBuffer &r = routing(s);
+        PRIMUS_TURBO_CHECK(r.gen == s.gen && r.epoch == route_epoch, "routing buffer ", s.index,
                            " holds generation ", r.gen, " (epoch ", r.epoch, "), not ", s.gen,
                            " (epoch ", route_epoch, ")");
         return r;
     }
 
-    // Args over routing slot r and, unless p.index < 0, payload slot p.
-    Args bind(Slot r, Slot p) {
-        Args               x  = a;
-        const RoutingSlot &rs = routing(r);
-        x.rgen                = r.gen;
+    // Args over routing buffer r and, unless p.index < 0, staging buffer p.
+    Args bind(Buffer r, Buffer p) {
+        Args                 x  = a;
+        const RoutingBuffer &rs = routing(r);
+        x.rgen                  = r.gen;
         for (int g = 0; g < cfg.num_ranks; g++)
             x.ctrl_peer[g] = rs.ctrl[g];
         x.idx   = (uint32_t *) (rs.local + LL.idx);
@@ -1634,10 +1620,10 @@ public:
         x.ready = (uint64_t *) (rs.local + LL.ready);
         x.rovf  = (uint32_t *) (rs.local + LL.rovf);
         if (p.index >= 0) {
-            const PayloadSlot &ps = payload(p);
-            x.pgen                = p.gen;
+            const StagingBuffer &ps = staging(p);
+            x.sgen                  = p.gen;
             for (int g = 0; g < cfg.num_ranks; g++)
-                x.recv_peer[g] = ps.recv[g], x.psig_peer[g] = ps.sig[g];
+                x.stage_peer[g] = ps.recv[g], x.ssig_peer[g] = ps.sig[g];
         }
         return x;
     }
@@ -1650,16 +1636,12 @@ public:
     uint64_t                   posted = 0, finished = 0; // last combine posted and finished
     int                        num_cus = 1;
     std::shared_ptr<QueuePool> pool;
-    std::vector<RoutingSlot>   rslots;
-    std::vector<PayloadSlot>   pslots;
+    std::vector<RoutingBuffer> routings;
+    std::vector<StagingBuffer> stagings;
     std::vector<uint8_t *>     local_chunks;
 };
 
 namespace {
-
-bool local_cu(const Args &a, const void *x) {
-    return a.row % 16 == 0 && (uintptr_t) x % 16 == 0;
-}
 
 void launch_local_copy(const Engine *engine, const Args &a, uint64_t max_rows, hipStream_t stream) {
     const uint64_t grid = std::min<uint64_t>(engine->num_cus, (max_rows + kWaves - 1) / kWaves);
@@ -1679,13 +1661,12 @@ void launch_combine_final(const Args &a, int nb, uint4 *out, int T, hipStream_t 
 
 } // namespace
 
-size_t routing_slot_bytes(int num_ranks, int num_experts, int max_tokens, int num_topk,
-                          bool combine) {
-    return RoutingLayout(num_ranks, num_experts, max_tokens, num_topk, combine).bytes;
+size_t routing_buffer_bytes(int num_ranks, int num_experts, int max_tokens, int num_topk) {
+    return RoutingLayout(num_ranks, num_experts, max_tokens, num_topk).bytes;
 }
 
-size_t payload_signal_bytes() {
-    return kPayloadSignal;
+size_t staging_signal_bytes() {
+    return kStagingSignal;
 }
 
 size_t combine_ctrl_bytes() {
@@ -1701,45 +1682,44 @@ void destroy(Engine *engine) {
     delete engine;
 }
 
-void add_routing_slots(Engine *engine, int count, const uint64_t *ctrl_ptrs) {
+void add_routing_buffers(Engine *engine, int count, const uint64_t *ctrl_ptrs) {
     engine->add_routing(count, ctrl_ptrs);
 }
 
-void add_payload_slots(Engine *engine, int count, const uint64_t *recv_ptrs,
-                       const uint64_t *signal_ptrs) {
-    engine->add_payload(count, recv_ptrs, signal_ptrs);
+void add_staging_buffers(Engine *engine, int count, const uint64_t *recv_ptrs,
+                         const uint64_t *signal_ptrs) {
+    engine->add_staging(count, recv_ptrs, signal_ptrs);
 }
 
-void reset_payload_slots(Engine *engine, int64_t capacity) {
+void reset_staging_buffers(Engine *engine, int64_t capacity) {
     PRIMUS_TURBO_CHECK(capacity > 0, "capacity ", capacity);
     PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
-    engine->pslots.clear();
+    engine->stagings.clear();
     engine->cfg.capacity = engine->a.cap = capacity;
 }
 
-int num_routing_slots(const Engine *engine) {
-    return (int) engine->rslots.size();
+int num_routing_buffers(const Engine *engine) {
+    return (int) engine->routings.size();
 }
 
-int num_payload_slots(const Engine *engine) {
-    return (int) engine->pslots.size();
+int num_staging_buffers(const Engine *engine) {
+    return (int) engine->stagings.size();
 }
 
-void dispatch(Engine *engine, Slot routing, Slot payload, const int64_t *topk_idx,
+void dispatch(Engine *engine, Buffer routing, Buffer staging, const int64_t *topk_idx,
               const float *probs, const void *x, int num_tokens, uint64_t epoch,
               hipStream_t stream) {
     PRIMUS_TURBO_CHECK(num_tokens >= 0 && num_tokens <= engine->cfg.max_tokens, "num_tokens ",
                        num_tokens, " > max_tokens ", engine->cfg.max_tokens);
     PRIMUS_TURBO_CHECK(epoch >= 1 && epoch < (1ull << 32), "epoch ", epoch);
-    PRIMUS_TURBO_CHECK(!engine->cfg.combine || probs || num_tokens == 0,
-                       "combine needs the probs at dispatch");
-    Engine::RoutingSlot &rs = engine->routing(routing);
-    Engine::PayloadSlot &ps = engine->payload(payload);
-    PRIMUS_TURBO_CHECK(routing.gen == rs.gen + 1 && payload.gen == ps.gen + 1 && epoch > rs.epoch,
-                       "a dispatch takes the next generation of each slot");
+    PRIMUS_TURBO_CHECK(probs || num_tokens == 0, "a dispatch needs the probs");
+    Engine::RoutingBuffer &rs = engine->routing(routing);
+    Engine::StagingBuffer &ps = engine->staging(staging);
+    PRIMUS_TURBO_CHECK(routing.gen == rs.gen + 1 && staging.gen == ps.gen + 1 && epoch > rs.epoch,
+                       "a dispatch takes the next generation of each buffer");
     rs.gen = routing.gen, rs.epoch = epoch, rs.tokens = num_tokens;
-    ps.gen  = payload.gen;
-    Args a  = engine->bind(routing, payload);
+    ps.gen  = staging.gen;
+    Args a  = engine->bind(routing, staging);
     a.topk  = topk_idx;
     a.probs = probs;
     a.src   = (uint64_t) x;
@@ -1747,68 +1727,54 @@ void dispatch(Engine *engine, Slot routing, Slot payload, const int64_t *topk_id
     a.epoch = a.rtag = epoch;
     const int nb     = std::max(1, (num_tokens + kThreads - 1) / kThreads);
     a.routed         = engine->routed += nb;
-    a.local_cu       = local_cu(a, x);
-    PRIMUS_TURBO_CHECK(a.local_cu || !a.buffered, "buffered needs 16-byte aligned x");
     dispatch_kernel<<<std::max(nb, a.Q), kThreads, 0, stream>>>(a, nb);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
-    if (a.local_cu && !a.buffered)
-        launch_local_copy(engine, a, (uint64_t) num_tokens * a.K, stream);
 }
 
-void replay(Engine *engine, Slot routing, Slot payload, const void *x, int num_tokens,
+void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int num_tokens,
             uint64_t epoch, uint64_t route_epoch, hipStream_t stream) {
-    const Engine::RoutingSlot &rs = engine->routed_by(routing, route_epoch);
-    Engine::PayloadSlot       &ps = engine->payload(payload);
+    const Engine::RoutingBuffer &rs = engine->routed_by(routing, route_epoch);
+    Engine::StagingBuffer       &ps = engine->staging(staging);
     PRIMUS_TURBO_CHECK(num_tokens == rs.tokens, "a replay of ", route_epoch, " moves ", rs.tokens,
                        " rows, got ", num_tokens);
     PRIMUS_TURBO_CHECK(epoch > route_epoch && epoch < (1ull << 32), "epoch ", epoch);
-    PRIMUS_TURBO_CHECK(payload.gen == ps.gen + 1,
-                       "a replay takes the next generation of its payload slot");
-    ps.gen     = payload.gen;
-    Args a     = engine->bind(routing, payload);
-    a.src      = (uint64_t) x;
-    a.T        = num_tokens;
-    a.epoch    = epoch;
-    a.rtag     = route_epoch;
-    a.replay   = 1;
-    a.local_cu = local_cu(a, x);
-    PRIMUS_TURBO_CHECK(a.local_cu || !a.buffered, "buffered needs 16-byte aligned x");
+    PRIMUS_TURBO_CHECK(staging.gen == ps.gen + 1,
+                       "a replay takes the next generation of its staging buffer");
+    ps.gen   = staging.gen;
+    Args a   = engine->bind(routing, staging);
+    a.src    = (uint64_t) x;
+    a.T      = num_tokens;
+    a.epoch  = epoch;
+    a.rtag   = route_epoch;
+    a.replay = 1;
     replay_kernel<<<a.Q, kThreads, 0, stream>>>(a);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
-    if (a.local_cu && !a.buffered)
-        launch_local_copy(engine, a, (uint64_t) num_tokens * a.K, stream);
 }
 
-void wait(Engine *engine, Slot routing, Slot payload, uint64_t epoch, uint64_t route_epoch,
+void wait(Engine *engine, Buffer routing, Buffer staging, uint64_t epoch, uint64_t route_epoch,
           int64_t *group_lens, int64_t *group_offs, void *out, const void *x, hipStream_t stream) {
-    const Engine::RoutingSlot &rs = engine->routed_by(routing, route_epoch);
-    PRIMUS_TURBO_CHECK(engine->payload(payload).gen == payload.gen, "payload slot ", payload.index,
-                       " moved on from generation ", payload.gen);
+    const Engine::RoutingBuffer &rs = engine->routed_by(routing, route_epoch);
+    PRIMUS_TURBO_CHECK(engine->staging(staging).gen == staging.gen, "staging buffer ",
+                       staging.index, " moved on from generation ", staging.gen);
     PRIMUS_TURBO_CHECK(epoch >= route_epoch, "epoch ", epoch, " of ", route_epoch);
-    Args a   = engine->bind(routing, payload);
+    Args a   = engine->bind(routing, staging);
     a.epoch  = epoch;
     a.rtag   = route_epoch;
     a.replay = epoch != route_epoch;
-    if (a.buffered) {
-        PRIMUS_TURBO_CHECK((x || rs.tokens == 0) && local_cu(a, x) && (uintptr_t) out % 16 == 0,
-                           "a buffered wait needs x and out, 16-byte aligned");
-        // This rank's rows to itself, from x straight into out.
-        Args l            = a;
-        l.src             = (uint64_t) x;
-        l.recv_peer[a.me] = (uint64_t) out;
-        launch_local_copy(engine, l, (uint64_t) rs.tokens * a.K, stream);
-        a.out = (uint64_t) out;
-    }
+    a.src    = (uint64_t) x;
+    a.out    = (uint64_t) out;
+    PRIMUS_TURBO_CHECK((x || rs.tokens == 0) && a.src % 16 == 0 && a.out % 16 == 0,
+                       "wait needs x and out, 16-byte aligned");
+    launch_local_copy(engine, a, (uint64_t) rs.tokens * a.K, stream);
     // The expand blocks stay resident while rows land: at most one per CU.
     const int64_t items = (int64_t) (a.NR - 1) * a.Tmax;
-    const int     nx    = a.dedup && a.NR > 1
-                              ? (int) std::min<int64_t>(engine->num_cus, (items + kWaves - 1) / kWaves)
-                              : 0;
-    wait_kernel<<<1 + nx, kThreads, 0, stream>>>(a, payload.gen, group_lens, group_offs);
+    const int     nx =
+        a.NR > 1 ? (int) std::min<int64_t>(engine->num_cus, (items + kWaves - 1) / kWaves) : 0;
+    wait_kernel<<<1 + nx, kThreads, 0, stream>>>(a, staging.gen, group_lens, group_offs);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
-void counts(Engine *engine, Slot routing, uint64_t route_epoch, int64_t *group_lens,
+void counts(Engine *engine, Buffer routing, uint64_t route_epoch, int64_t *group_lens,
             int64_t *group_offs, hipStream_t stream) {
     engine->routed_by(routing, route_epoch);
     Args a = engine->bind(routing, {-1, 0});
@@ -1817,9 +1783,8 @@ void counts(Engine *engine, Slot routing, uint64_t route_epoch, int64_t *group_l
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
-void permuted_probs(Engine *engine, Slot routing, uint64_t route_epoch, float *out,
+void permuted_probs(Engine *engine, Buffer routing, uint64_t route_epoch, float *out,
                     hipStream_t stream) {
-    PRIMUS_TURBO_CHECK(engine->cfg.combine, "the engine was created without combine");
     engine->routed_by(routing, route_epoch);
     Args a  = engine->bind(routing, {-1, 0});
     a.epoch = a.rtag = route_epoch;
@@ -1828,9 +1793,8 @@ void permuted_probs(Engine *engine, Slot routing, uint64_t route_epoch, float *o
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
-void combine_post(Engine *engine, Slot routing, uint64_t route_epoch, uint64_t seq, const void *y,
+void combine_post(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t seq, const void *y,
                   bool weighted, const float *grad_permuted_probs, hipStream_t stream) {
-    PRIMUS_TURBO_CHECK(engine->cfg.combine, "the engine was created without combine");
     engine->routed_by(routing, route_epoch);
     PRIMUS_TURBO_CHECK(seq == engine->posted + 1 && engine->finished == engine->posted &&
                            seq < (1ull << 31),
@@ -1848,10 +1812,9 @@ void combine_post(Engine *engine, Slot routing, uint64_t route_epoch, uint64_t s
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
-void combine_final(Engine *engine, Slot routing, uint64_t route_epoch, uint64_t seq, int num_tokens,
-                   void *out, float *grad_probs, hipStream_t stream) {
-    PRIMUS_TURBO_CHECK(engine->cfg.combine, "the engine was created without combine");
-    const Engine::RoutingSlot &rs = engine->routed_by(routing, route_epoch);
+void combine_final(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t seq,
+                   int num_tokens, void *out, float *grad_probs, hipStream_t stream) {
+    const Engine::RoutingBuffer &rs = engine->routed_by(routing, route_epoch);
     PRIMUS_TURBO_CHECK(num_tokens == rs.tokens, "combine of ", route_epoch, " returns ", rs.tokens,
                        " tokens, got room for ", num_tokens);
     PRIMUS_TURBO_CHECK(seq == engine->posted && engine->finished + 1 == seq, "combine_final ", seq,
@@ -1865,15 +1828,15 @@ void combine_final(Engine *engine, Slot routing, uint64_t route_epoch, uint64_t 
     launch_combine_final(a, nb, (uint4 *) out, num_tokens, stream);
 }
 
-void combine(Engine *engine, Slot routing, uint64_t route_epoch, uint64_t seq, const void *y,
+void combine(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t seq, const void *y,
              int num_tokens, void *out, bool weighted, const float *grad_permuted_probs,
              float *grad_probs, hipStream_t stream) {
     combine_post(engine, routing, route_epoch, seq, y, weighted, grad_permuted_probs, stream);
     combine_final(engine, routing, route_epoch, seq, num_tokens, out, grad_probs, stream);
 }
 
-void release(Engine *engine, const Slot *routing, int num_routing, const Slot *payload,
-             int num_payload, hipStream_t stream) {
+void release(Engine *engine, const Buffer *routing, int num_routing, const Buffer *staging,
+             int num_staging, hipStream_t stream) {
     const Config &c = engine->cfg;
     ReleaseArgs   r{};
     r.NR       = c.num_ranks;
@@ -1888,20 +1851,20 @@ void release(Engine *engine, const Slot *routing, int num_routing, const Slot *p
         if (r.n == kMaxRelease)
             flush();
         for (int g = 0; g < c.num_ranks; g++)
-            r.word[r.n][g] = words[g] + offset + (uint64_t) c.rank * kSlot;
+            r.word[r.n][g] = words[g] + offset + (uint64_t) c.rank * kWordStride;
         r.value[r.n++] = gen;
     };
     for (int j = 0; j < num_routing; j++) {
-        const Engine::RoutingSlot &rs = engine->routing(routing[j]);
-        PRIMUS_TURBO_CHECK(rs.gen == routing[j].gen, "release of routing slot ", routing[j].index,
+        const Engine::RoutingBuffer &rs = engine->routing(routing[j]);
+        PRIMUS_TURBO_CHECK(rs.gen == routing[j].gen, "release of routing buffer ", routing[j].index,
                            " generation ", routing[j].gen, ", which holds ", rs.gen);
         add(rs.ctrl, engine->L.rcons, rs.gen);
     }
-    for (int j = 0; j < num_payload; j++) {
-        const Engine::PayloadSlot &ps = engine->payload(payload[j]);
-        PRIMUS_TURBO_CHECK(ps.gen == payload[j].gen, "release of payload slot ", payload[j].index,
-                           " generation ", payload[j].gen, ", which holds ", ps.gen);
-        add(ps.sig, kPayloadCons, ps.gen);
+    for (int j = 0; j < num_staging; j++) {
+        const Engine::StagingBuffer &ps = engine->staging(staging[j]);
+        PRIMUS_TURBO_CHECK(ps.gen == staging[j].gen, "release of staging buffer ", staging[j].index,
+                           " generation ", staging[j].gen, ", which holds ", ps.gen);
+        add(ps.sig, kStagingCons, ps.gen);
     }
     flush();
 }

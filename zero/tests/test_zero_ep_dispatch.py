@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""ZeroEP dispatch and combine (primus_turbo.zero.ep) through the shared slot pool.
+"""ZeroEP dispatch and combine (primus_turbo.zero.ep) through the shared pool.
 
 The pytest entry launches this file under torchrun on one rank, on two ranks sharing GPU 0, and for
 every world size the node has GPUs for. Ranks sharing a GPU (``--share-gpu``, gloo for the host
@@ -78,7 +78,9 @@ def _key(rows):
 def _rows_error(recv, xs, topks, rank, num_local):
     """None if recv holds exactly the rows every rank's (x, topk) sends to this rank's experts."""
     lens, offs = recv.group_lens.cpu(), recv.group_offs.cpu()
-    got = recv.x[: int(offs[-1])].cpu()
+    if recv.x.shape[0] != int(offs[-1]):
+        return f"{recv.x.shape[0]} rows returned, group_offs[-1] {int(offs[-1])}"
+    got = recv.x.cpu()
     lo = rank * num_local
     for xl in range(num_local):
         want = torch.cat([x[(topk == lo + xl).any(dim=1)] for x, topk in zip(xs, topks)])
@@ -102,11 +104,10 @@ def _combine_reference(x, topk, probs):
 
 
 def _scaled_rows(recv, lo, num_local):
-    rows = int(recv.group_offs[-1])
     scale = torch.repeat_interleave(
         torch.arange(lo + 1, lo + num_local + 1, device=recv.x.device, dtype=torch.float32), recv.group_lens
     )
-    return (recv.x[:rows].float() * scale[:, None]).to(torch.bfloat16)
+    return (recv.x.float() * scale[:, None]).to(torch.bfloat16)
 
 
 def _combine_error(out, x, topk, probs):
@@ -130,9 +131,7 @@ class _Experts:
         self.scale = torch.arange(rank * num_local + 1, (rank + 1) * num_local + 1, device=device) * 0.01
 
     def __call__(self, recv_x, permuted_probs, group_lens):
-        rows = int(group_lens.sum())
-        w = torch.zeros_like(permuted_probs)
-        w[:rows] = torch.repeat_interleave(self.scale.float(), group_lens)
+        w = torch.repeat_interleave(self.scale.float(), group_lens)
         return (recv_x.float() * (w * permuted_probs)[:, None]).to(torch.bfloat16)
 
 
@@ -160,16 +159,18 @@ def _same_on_every_rank(group, failures, tag, value):
 
 
 def check_dispatch_in_flight(group, failures, E, K, H, max_tokens, epochs=7, ahead=3):
-    """Dispatches up to ``ahead`` epochs before their wait, each holding its slots; rows exact."""
+    """Dispatches up to ``ahead`` epochs before their wait, each holding a staging buffer until it;
+    rows exact."""
     world, rank, dev = group.size(), group.rank(), torch.device("cuda", torch.cuda.current_device())
     tag = f"dispatch E={E} K={K} H={H}"
-    pool = ZeroEPPool(group, E, K, H, max_tokens, num_queues=_queues(8), combine=False)
+    pool = ZeroEPPool(group, E, K, H, max_tokens, num_queues=_queues(8))
     num_local = E // world
     inputs = {}
 
     def post(e):
         inputs[e] = [_tokens(r, e, _num_tokens(r, e, world, max_tokens), H, E, K, dev) for r in range(world)]
-        return pool.dispatch(*inputs[e][rank])
+        x, topk = inputs[e][rank]
+        return pool.dispatch(x, topk, _probs(rank, e, x.shape[0], K, dev))
 
     held = {e: post(e) for e in range(1, ahead + 2)}
     for e in range(1, epochs + 1):
@@ -187,8 +188,10 @@ def check_dispatch_in_flight(group, failures, E, K, H, max_tokens, epochs=7, ahe
         if e + ahead + 1 <= epochs:
             held[e + ahead + 1] = post(e + ahead + 1)
     stats = pool.memory()
-    if stats["payload_slots"] != 4 or stats["routing_slots"] != 4 or not pool.idle():
-        failures.append(f"{tag}: {ahead + 1} in flight should fit one chunk of 4 slots, got {stats}")
+    if stats["staging_buffers"] != 4 or stats["routing_buffers"] != 4 or not pool.idle():
+        failures.append(
+            f"{tag}: {ahead + 1} in flight should fit 4 staging and 4 routing buffers, got {stats}"
+        )
     if pool.overflowed():
         failures.append(f"{tag}: overflowed at capacity {pool.capacity}")
     _same_on_every_rank(group, failures, f"{tag} memory", stats)
@@ -225,8 +228,8 @@ def check_combine_in_flight(group, failures, E, K, H, max_tokens, epochs=6, ahea
 
 
 def check_replay_not_latest(group, failures, E, K, H, max_tokens):
-    """Replay of a dispatch with a later dispatch in flight: its rows land where the dispatch's did,
-    and the two routings combine independently."""
+    """Replay of a dispatch with a later dispatch in flight: its wait puts the rows where the dispatch's
+    did, and the two routings combine independently."""
     world, rank, dev = group.size(), group.rank(), torch.device("cuda", torch.cuda.current_device())
     tag = f"replay E={E} K={K} H={H}"
     pool = ZeroEPPool(group, E, K, H, max_tokens, num_queues=_queues(8))
@@ -239,14 +242,13 @@ def check_replay_not_latest(group, failures, E, K, H, max_tokens):
     a = pool.dispatch(*ins[0])
     b = pool.dispatch(*ins[1])
     ra = pool.replay(ins[0][0] * 2, a)
-    if (a.slot, b.slot, ra.slot) != (0, 1, 2) or ra.routing is not a.routing:
-        failures.append(f"{tag}: slots {(a.slot, b.slot, ra.slot)}")
+    if (a.buf, b.buf, ra.buf) != (0, 1, 2) or ra.routing is not a.routing:
+        failures.append(f"{tag}: staging buffers {(a.buf, b.buf, ra.buf)}")
     recv_a, recv_b, recv_ra = pool.wait(a), pool.wait(b), pool.wait(ra)
-    rows = int(recv_a.group_offs[-1])
     torch.cuda.synchronize()
     if not torch.equal(recv_ra.group_lens, recv_a.group_lens):
         failures.append(f"{tag}: replay lens {recv_ra.group_lens.tolist()} vs {recv_a.group_lens.tolist()}")
-    elif not torch.equal(recv_ra.x[:rows], recv_a.x[:rows] * 2):
+    elif not torch.equal(recv_ra.x, recv_a.x * 2):
         failures.append(f"{tag}: replay rows are not where the dispatch put them")
     for t, recv, inp, name in ((b, recv_b, ins[1], "later dispatch"), (ra, recv_ra, ins[0], "replay")):
         out = pool.combine(_scaled_rows(recv, lo, num_local), t)
@@ -264,11 +266,12 @@ def check_replay_not_latest(group, failures, E, K, H, max_tokens):
 
 
 def check_growth_and_reuse(group, failures, E, K, H, max_tokens):
-    """The pool grows while dispatches are in flight, reuses the lowest free slots with the next
-    generation, and resizes its payload slots."""
+    """The pool grows while dispatches are in flight, reuses the lowest free buffers with the next
+    generation (staging buffers after the wait, routing buffers after the release), and resizes its
+    staging buffers."""
     world, rank, dev = group.size(), group.rank(), torch.device("cuda", torch.cuda.current_device())
     tag = f"growth E={E} K={K} H={H}"
-    pool = ZeroEPPool(group, E, K, H, max_tokens, num_queues=_queues(8), combine=False)
+    pool = ZeroEPPool(group, E, K, H, max_tokens, num_queues=_queues(8))
     num_local = E // world
 
     def inputs(epochs):
@@ -287,7 +290,9 @@ def check_growth_and_reuse(group, failures, E, K, H, max_tokens):
 
     def run(epochs, first, ins=None):
         ins = ins or inputs(epochs)
-        held = [pool.dispatch(*ins[e][rank]) for e in epochs]
+        held = [
+            pool.dispatch(*ins[e][rank], _probs(rank, e, ins[e][rank][0].shape[0], K, dev)) for e in epochs
+        ]
         for e, t in zip(epochs, held):
             recv = pool.wait(t)
             torch.cuda.synchronize()
@@ -299,19 +304,26 @@ def check_growth_and_reuse(group, failures, E, K, H, max_tokens):
         return held
 
     held = run(range(1, 7), "6 in flight")
-    if [t.slot for t in held] != list(range(6)) or pool.memory()["payload_slots"] != 8:
-        failures.append(f"{tag}: slots {[t.slot for t in held]}, memory {pool.memory()}")
+    mem = pool.memory()
+    if (
+        [t.buf for t in held] != list(range(6))
+        or [t.routing.buf for t in held] != list(range(6))
+        or mem["staging_buffers"] != 6
+        or mem["routing_buffers"] != 8
+    ):
+        failures.append(f"{tag}: buffers {[(t.buf, t.routing.buf) for t in held]}, memory {mem}")
     pool.release(held[3], held[1])
     again = run(range(7, 9), "reuse")
-    if [(t.slot, t.gen) for t in again] != [(1, 2), (3, 2)]:
-        failures.append(f"{tag}: reuse took {[(t.slot, t.gen) for t in again]}, want [(1, 2), (3, 2)]")
+    took = [((t.buf, t.gen), (t.routing.buf, t.routing.gen)) for t in again]
+    if took != [((0, 2), (1, 2)), ((1, 2), (3, 2))]:
+        failures.append(f"{tag}: reuse took (staging, routing) {took}")
     pool.release(*held, *again)
     if pool.overflowed():
         failures.append(f"{tag}: overflowed at capacity {pool.capacity}")
-    # Exactly the rows the next epochs need: a full slot is no overflow.
+    # Exactly the rows the next epochs need: a full staging buffer is no overflow.
     old, ins = pool.capacity, inputs(range(9, 12))
     pool.resize_capacity(most_rows(ins))
-    if pool.memory()["payload_slots"] != 0 or pool.capacity == old:
+    if pool.memory()["staging_buffers"] != 0 or pool.capacity == old:
         failures.append(f"{tag}: resize {old} -> {most_rows(ins)}: {pool.memory()}")
     pool.release(*run(range(9, 12), f"capacity {old} -> {pool.capacity}", ins))
     if pool.overflowed():
@@ -371,7 +383,7 @@ def check_overflow(group, failures, E, K, H, max_tokens):
 
 def check_pipeline(group, failures, E, K, H, max_tokens, layers=3, microbatches=4, warmup=3):
     """Pipeline-parallel 1F1B: several micro-batches through several layers sharing one pool, each
-    backward replaying routings with later micro-batches' slots held; plus a no-grad forward."""
+    backward replaying routings with later micro-batches' routing buffers held; plus a no-grad forward."""
     world, rank, dev = group.size(), group.rank(), torch.device("cuda", torch.cuda.current_device())
     tag = f"1F1B E={E} K={K} H={H}"
     pools = [ZeroEPPool.get(group, E, K, H, max_tokens, num_queues=_queues(8)) for _ in range(layers)]
@@ -430,6 +442,9 @@ def check_pipeline(group, failures, E, K, H, max_tokens, layers=3, microbatches=
             forward(mb + warmup)
     if not pool.idle() or pool.overflowed():
         failures.append(f"{tag}: idle {pool.idle()} overflowed {pool.overflowed()} after the schedule")
+    # every wait follows its dispatch or replay right away
+    if pool.memory()["staging_buffers"] != 2:
+        failures.append(f"{tag}: {pool.memory()['staging_buffers']} staging buffers, want 2")
     _same_on_every_rank(group, failures, f"{tag} memory", pool.memory())
     pool.destroy()
 

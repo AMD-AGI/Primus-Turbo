@@ -7,7 +7,7 @@
 """
 Primus Turbo ZeroEP overflow guard
 
-A ZeroEP dispatch that needs more rows than its pool's receive capacity delivers nothing on every
+A ZeroEP dispatch that needs more rows than its pool's staging capacity delivers nothing on every
 rank of the expert-parallel group: that layer's output and gradients are zero for the micro-batch,
 and the pool's overflow flag is set. Before every optimizer step one all-reduce over the world finds
 whether any rank overflowed. If so the step is skipped the way Megatron skips an fp16 overflow

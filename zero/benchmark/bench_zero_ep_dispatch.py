@@ -12,9 +12,9 @@ Per configuration, per epoch (max over ranks, mean over iterations):
   dispatch          dispatch alone, until the expert-contiguous operand and group_lens are ready
   dispatch+gemm     dispatch, then the FC1 grouped GEMM on what arrived (one layer step)
   gemm              the grouped GEMM alone on the same operand (lower bound of dispatch+gemm)
-ZeroEP pipelines consecutive epochs (dispatch e + 1 is queued before the GEMM of e); "zeroep serial" runs
-them back to back. "(dedup)" is the training path (one row per token and receiving rank, expanded
-there), alone and with the combine back; the pool's per-slot and total memory are printed too. "deepep overlap" runs dispatch e + 1 on a second stream beside the GEMM of e.
+ZeroEP "pipelined" queues dispatch e + 1 before the wait of e; "serial" runs them back to back, alone and
+with the combine back. The pool's per-buffer and total memory are printed too. "deepep overlap" runs
+dispatch e + 1 on a second stream beside the GEMM of e.
 """
 
 import argparse
@@ -138,72 +138,53 @@ class Bench:
     def zeroep(self, T, Q, x, topk, probs):
         a = self.args
         mib = 2**-20
-        pool = ZeroEPPool(self.group, a.experts, a.topk, a.hidden, max(a.tokens), num_queues=Q, combine=False)
-        t = pool.dispatch(x, topk)
+        pool = ZeroEPPool(self.group, a.experts, a.topk, a.hidden, max(a.tokens), num_queues=Q)
+        t = pool.dispatch(x, topk, probs)
         r = pool.wait(t)
         torch.cuda.synchronize()
         M = int(r.group_offs[-1])
-        lens, offs, a_exact = r.group_lens.clone(), r.group_offs.clone(), r.x[:M].clone()
+        lens, offs, a_exact = r.group_lens.clone(), r.group_offs.clone(), r.x.clone()
         pool.release(t)
         if self.rank == 0:
             mem = pool.memory()
             print(
-                f"T={T:5d} zeroep operand rows {M} (slot capacity {pool.capacity}, worst case {pool.worst_rows}; "
-                f"{mem['payload_slot_bytes'] * mib:.1f} MiB per payload slot, "
-                f"{mem['routing_slot_bytes'] * mib:.2f} MiB per routing slot)",
+                f"T={T:5d} zeroep operand rows {M} (staging capacity {pool.capacity}, worst case "
+                f"{pool.worst_rows}; {mem['staging_buffer_bytes'] * mib:.1f} MiB per staging buffer, "
+                f"{mem['routing_buffer_bytes'] * mib:.2f} MiB per routing buffer)",
                 flush=True,
             )
-        # What a tighter capacity would give: rows of 1.1x the mean load per rank.
-        cap = int(1.1 * T * a.topk)
         held = {}
 
-        def step(rows, pipelined=True):
+        def step(gemm, pipelined=True, combine=False):
             def fn(i):
-                new = pool.dispatch(x, topk)
+                new = pool.dispatch(x, topk, probs)
                 t, held["t"] = (held["t"], new) if pipelined else (new, None)
                 rr = pool.wait(t)
-                if rows is not None:
-                    self.gemm(rr.x[:rows], rr.group_lens, rr.group_offs)
+                if gemm:
+                    self.gemm(rr.x, rr.group_lens, rr.group_offs)
+                if combine:
+                    pool.combine(rr.x, t)
                 pool.release(t)
 
             return fn
 
         tag = f"zeroep q{Q}"
-        self.report(f"{tag} dispatch serial", T, step(None, pipelined=False))
-        held["t"] = pool.dispatch(x, topk)
-        self.report(f"{tag} dispatch pipelined", T, step(None))
-        self.report(f"{tag} dispatch+gemm (exact M)", T, step(M))
-        self.report(f"{tag} dispatch+gemm (whole slot)", T, step(pool.capacity))
-        self.report(f"{tag} dispatch+gemm (cap 1.1x)", T, step(min(cap, pool.capacity)))
+        self.report(f"{tag} dispatch serial", T, step(False, pipelined=False))
+        self.report(f"{tag} dispatch+combine serial", T, step(False, pipelined=False, combine=True))
+        held["t"] = pool.dispatch(x, topk, probs)
+        self.report(f"{tag} dispatch pipelined", T, step(False))
+        self.report(f"{tag} dispatch+gemm pipelined", T, step(True))
         pool.wait(held["t"])
         pool.release(held.pop("t"))
-        total = pool.memory()["total_bytes"]
-        pool.destroy()
-
-        # The training path: one row per (token, receiving rank), expanded there, and the combine back.
-        cpool = ZeroEPPool(self.group, a.experts, a.topk, a.hidden, max(a.tokens), num_queues=Q)
-
-        def round_trip(combine):
-            def fn(i):
-                t = cpool.dispatch(x, topk, probs)
-                rr = cpool.wait(t)
-                if combine:
-                    cpool.combine(rr.x, t)
-                cpool.release(t)
-
-            return fn
-
-        self.report(f"{tag} dispatch (dedup)", T, round_trip(False))
-        self.report(f"{tag} dispatch+combine (dedup)", T, round_trip(True))
         if self.rank == 0:
-            mem = cpool.memory()
+            mem = pool.memory()
             print(
-                f"T={T:5d} zeroep pool memory per rank: {total * mib:.0f} MiB dispatch-only, "
-                f"{mem['total_bytes'] * mib:.0f} MiB with combine ({mem['payload_slots']} payload slots, "
-                f"{mem['combine_bytes'] * mib:.0f} MiB combine buffers)",
+                f"T={T:5d} zeroep pool memory per rank: {mem['total_bytes'] * mib:.0f} MiB "
+                f"({mem['staging_buffers']} staging buffers, {mem['combine_bytes'] * mib:.0f} MiB combine "
+                f"buffers)",
                 flush=True,
             )
-        cpool.destroy()
+        pool.destroy()
         if Q == a.queues[-1]:
             self.report("gemm alone (exact M)", T, lambda i: self.gemm(a_exact, lens, offs))
 

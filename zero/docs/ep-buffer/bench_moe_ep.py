@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""MoE layers as Primus trains them, on ZeroEP (slot pool) or on Turbo DeepEP: time and device memory.
+"""MoE layers as Primus trains them, on ZeroEP or on Turbo DeepEP: time and device memory.
 
 A stack of DeepSeek-V3-style MoE layers, each
 
@@ -93,7 +93,6 @@ def make_dispatcher(a, group, T):
             max_tokens=T,
             num_queues=a.queues,
             capacity_factor=a.capacity_factor,
-            buffered=a.zeroep_buffered,
         )
     # As PrimusTurboDeepEPTokenDispatcher (Primus primus_turbo.py) builds it for BF16 with Turbo
     # grouped GEMM, turbo_deepep_use_comm_stream = false.
@@ -139,9 +138,8 @@ def main():
     p.add_argument("--dispatcher", choices=["zeroep", "deepep"], required=True)
     p.add_argument("--deepep-cu", type=int, default=32)
     p.add_argument("--sync-free-stage", type=int, default=0, help="Primus turbo_sync_free_moe_stage (DeepEP)")
-    p.add_argument("--capacity-factor", type=float, default=1.5, help="ZeroEP payload slot rows / mean")
+    p.add_argument("--capacity-factor", type=float, default=1.5, help="ZeroEP staging buffer rows / mean")
     p.add_argument("--queues", type=int, default=16, help="ZeroEP SDMA queues")
-    p.add_argument("--zeroep-buffered", action="store_true", help="ZeroEP copies the rows out of the slots")
     p.add_argument("--tokens", type=int, default=8192, help="tokens per rank (seq_length * micro_batch_size)")
     p.add_argument("--hidden", type=int, default=7168)
     p.add_argument("--experts", type=int, default=128)
@@ -231,7 +229,7 @@ def main():
         overflow = int(zero_ep_overflow_check(group))
         pools = {id(d.pool): d.pool for d in disps}.values()
         comm = sum(pl.memory()["total_bytes"] for pl in pools)
-        slots = "+".join(f"{pl.memory()['payload_slots']}x{pl.memory()['capacity_rows']}" for pl in pools)
+        held = "+".join(f"{pl.memory()['staging_buffers']}x{pl.memory()['capacity_rows']}" for pl in pools)
     else:
         from primus_turbo.pytorch.kernels.moe import moe_dispatch_combine_impl as impl
 
@@ -239,7 +237,7 @@ def main():
             b._buffer for b in impl._backend_instances.values() if getattr(b, "_buffer", None) is not None
         ]
         comm = sum(b.num_nvl_bytes + b.num_rdma_bytes for b in bufs)
-        slots = f"{len(bufs)} buffer"
+        held = f"{len(bufs)} buffer"
 
     device = free0 - torch.cuda.mem_get_info()[0]
     reserved = torch.cuda.memory_reserved() - reserved0
@@ -252,7 +250,7 @@ def main():
     dist.all_reduce(csum)
 
     if a.dispatcher == "zeroep":
-        label = f"zeroep{'-buf' if a.zeroep_buffered else ''} cap{a.capacity_factor:g} q{a.queues}"
+        label = f"zeroep cap{a.capacity_factor:g} q{a.queues}"
     else:
         label = f"deepep cu{a.deepep_cu} stage{a.sync_free_stage}"
     routing = a.routing + (f" hot{a.hot_bias:g}" if a.hot_bias else "")
@@ -261,7 +259,7 @@ def main():
         print(
             f"RESULT {label:24s} T={T} L={a.layers} EP{world} {routing}: "
             f"step {tot:7.2f} ms (fwd {fwd:6.2f} bwd {bwd:6.2f})  "
-            f"device {d / GiB:6.2f} GiB  outside torch {outside / GiB:6.2f} GiB (comm {c / GiB:5.2f}, {slots})  "
+            f"device {d / GiB:6.2f} GiB  outside torch {outside / GiB:6.2f} GiB (comm {c / GiB:5.2f}, {held})  "
             f"torch peak {pk / GiB:6.2f} GiB  rows {int(r)}/{int(n)} (max/mean {r / (T * a.topk):.2f})  "
             f"overflow {overflow} (warmup steps skipped {skipped})  "
             f"check {csum[0].item():.6e} {csum[1].item():.6e}",

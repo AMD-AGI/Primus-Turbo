@@ -26,27 +26,24 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
     on backward). See ``primus_turbo.zero.ep``.
 
     The received rows are already expert-contiguous, so there is no permute: the dispatched input
-    is a payload slot of the group's shared ``ZeroEPPool``, [capacity, hidden] with rows past
-    ``sum(tokens_per_expert)`` stale; ``tokens_per_expert`` (int64) stays on the device and
-    ``permuted_probs`` is fp32 [capacity]. The experts must apply the probs and leave the trailing
-    rows alone (as with DeepEP's worst-case token counts). Expert-parallel only (no TP) and bf16.
-    Every instance with the same shape on the group shares one pool, and any number of dispatches
-    may be in flight (layers, pipeline micro-batches); each holds its slots until its backward.
+    is [sum(tokens_per_expert), hidden], copied out of a staging buffer of the group's shared
+    ``ZeroEPPool`` (one host sync per dispatch to size it); ``tokens_per_expert`` (int64) stays on
+    the device and ``permuted_probs`` is fp32 [sum(tokens_per_expert)]. The experts must apply the
+    probs. Expert-parallel only (no TP) and bf16. Every instance with the same shape on the group
+    shares one pool, and any number of dispatches may be in flight (layers, pipeline
+    micro-batches); each holds a small routing buffer until its backward.
 
     Args:
         hidden_size: row width of the dispatched tokens.
         max_tokens: most tokens of one dispatch on any rank.
         num_queues: SDMA queues (shared by every instance in the process).
-        recv_rows: rows of a payload slot, overriding capacity_factor.
+        recv_rows: rows of a staging buffer, overriding capacity_factor.
         overflow_check_interval: 0 (default): a dispatch that does not fit delivers nothing on every
             rank, and the training loop finds it with ``zero_ep_overflow_check`` (skip the step,
             ``zero_ep_grow_capacity``). n > 0: also raise at every n-th dispatch if one overflowed
             (one host sync each).
-        capacity_factor: rows of a payload slot, as a multiple of the mean rows per rank
+        capacity_factor: rows of a staging buffer, as a multiple of the mean rows per rank
             (max_tokens * router_topk).
-        buffered: the payload slots only stage the rows: the dispatched input is a copy of exactly
-            ``sum(tokens_per_expert)`` rows and ``permuted_probs`` as many (one host sync per
-            dispatch), and the pool keeps two payload slots instead of one per dispatch in flight.
     """
 
     def __init__(
@@ -60,7 +57,6 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
         recv_rows: Optional[int] = None,
         overflow_check_interval: int = 0,
         capacity_factor: float = 1.5,
-        buffered: bool = False,
     ):
         super().__init__(num_experts, router_topk, ep_group, None, None)
         self.num_experts = num_experts
@@ -73,8 +69,6 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
             capacity_factor=capacity_factor,
             recv_rows=recv_rows,
             num_queues=num_queues,
-            combine=True,
-            buffered=buffered,
         )
         self.dispatcher = self.pool
         self.overflow_check_interval = overflow_check_interval

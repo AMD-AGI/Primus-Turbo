@@ -20,13 +20,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     auto ep_module = m.def_submodule("ep", "ZeroEP: MoE dispatch over user-mode SDMA queues");
     pybind11::class_<zero_ep::Engine>(ep_module, "Engine")
         .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                            const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t,
-                            bool>())
-        .def("add_routing_slots", &zero_ep::Engine::add_routing_slots)
-        .def("add_payload_slots", &zero_ep::Engine::add_payload_slots)
-        .def("reset_payload_slots", &zero_ep::Engine::reset_payload_slots)
-        .def("num_routing_slots", &zero_ep::Engine::num_routing_slots)
-        .def("num_payload_slots", &zero_ep::Engine::num_payload_slots)
+                            const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t>())
+        .def("add_routing_buffers", &zero_ep::Engine::add_routing_buffers)
+        .def("add_staging_buffers", &zero_ep::Engine::add_staging_buffers)
+        .def("reset_staging_buffers", &zero_ep::Engine::reset_staging_buffers)
+        .def("num_routing_buffers", &zero_ep::Engine::num_routing_buffers)
+        .def("num_staging_buffers", &zero_ep::Engine::num_staging_buffers)
         .def("dispatch", &zero_ep::Engine::dispatch)
         .def("replay", &zero_ep::Engine::replay)
         .def("wait", &zero_ep::Engine::wait)
@@ -37,8 +36,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("release", &zero_ep::Engine::release)
         .def("overflow_flag", &zero_ep::Engine::overflow_flag)
         .def("destroy", &zero_ep::Engine::destroy)
-        .def_static("routing_slot_bytes", &zero_ep::Engine::routing_slot_bytes)
-        .def_static("payload_signal_bytes", &zero_ep::Engine::payload_signal_bytes)
+        .def_static("routing_buffer_bytes", &zero_ep::Engine::routing_buffer_bytes)
+        .def_static("staging_signal_bytes", &zero_ep::Engine::staging_signal_bytes)
         .def_static("combine_ctrl_bytes", &zero_ep::Engine::combine_ctrl_bytes);
 
     // ********* Zero* collective GEMMs (device-issued SDMA pushes) *********

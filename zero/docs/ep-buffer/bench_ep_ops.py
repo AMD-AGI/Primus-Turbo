@@ -10,7 +10,7 @@ Each of --layers layers is h = h + combine(expert(dispatch(h))) through the toke
 (DeepEP: dispatch + permute, unpermute + combine, as bench_moe_ep.py configures it; ZeroEP: rows land
 expert-grouped, so the same module calls). The expert is y = recv * permuted_probs, untimed. Routing is
 DeepSeek-V3 group-limited top-8 on fixed random scores (the same on every run). Holding each layer's
-dispatch until its backward, as training does, keeps ZeroEP's slot use realistic.
+dispatch until its backward, as training does, keeps ZeroEP's buffer use realistic.
 
 Timed with CUDA events around each op in the forward, and with identity autograd nodes recording
 events in the backward:
@@ -60,7 +60,6 @@ def main():
     p.add_argument("--sync-free-stage", type=int, default=0)
     p.add_argument("--capacity-factor", type=float, default=1.5)
     p.add_argument("--queues", type=int, default=16)
-    p.add_argument("--zeroep-buffered", action="store_true")
     p.add_argument("--tokens", type=int, default=8192)
     p.add_argument("--hidden", type=int, default=7168)
     p.add_argument("--experts", type=int, default=128)
@@ -157,7 +156,7 @@ def main():
         from primus_turbo.zero import zero_ep_overflow_check
 
         overflow = int(zero_ep_overflow_check(group))
-        label = f"zeroep{'-buf' if a.zeroep_buffered else ''} cap{a.capacity_factor:g} q{a.queues}"
+        label = f"zeroep cap{a.capacity_factor:g} q{a.queues}"
     else:
         label = f"deepep cu{a.deepep_cu} stage{a.sync_free_stage}"
     if rank == 0:
