@@ -8,7 +8,7 @@
 // previous post (the FENCE that ends every post writes the post's sequence number into done[i]),
 // then writes the packets of its pieces, (j, c) = piece i, i + Q, ... of the chunk-major list:
 //   [POLL_REGMEM poll[j] + 8 c == / >= poll_ref]             with polls
-//   COPY_LINEAR x ceil(chunk_bytes / kMaxCopyBytes)          src[j] -> dst[j]
+//   COPY_LINEAR x ceil(chunk_bytes / kMaxCopyBytes)          src[j] -> dst[j] (none: a signal)
 //   [FENCE flag value -> flag[j] + 8 c]                      with flags
 // then a FENCE of the sequence number into done[i], the write pointer and the doorbell. Every queue
 // gets the done FENCE, also without pieces, so join waits on all of them.
@@ -158,8 +158,9 @@ void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t str
     PRIMUS_TURBO_CHECK(push.num_peers >= 1 && push.num_peers <= kMaxPeers, "num_peers ",
                        push.num_peers);
     PRIMUS_TURBO_CHECK(push.chunks >= 1 && push.chunks <= kMaxChunks, "chunks ", push.chunks);
-    PRIMUS_TURBO_CHECK(push.chunk_bytes > 0, "chunk_bytes ", push.chunk_bytes);
     const bool poll = push.poll[0] != 0, fence = push.flag[0] != 0;
+    PRIMUS_TURBO_CHECK(push.chunk_bytes > 0 || fence, "chunk_bytes ", push.chunk_bytes,
+                       " without a flag to raise");
     for (int j = 0; j < push.num_peers; j++)
         PRIMUS_TURBO_CHECK((push.poll[j] != 0) == poll && (push.flag[j] != 0) == fence,
                            "every peer of a push polls (and raises a flag) or none does");

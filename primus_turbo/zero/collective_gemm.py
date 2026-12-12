@@ -21,13 +21,14 @@ GEMM on the current stream writes the SDMA packets into user-mode queues and rin
     ``zero_a2a_gemm`` ``all_to_all(a) @ b.T`` (Ulysses attention out -> o_proj): each peer's row block
                       of ``a`` goes to that peer's bank in pieces, each raising a flag; a GEMM tile walks
                       K from its own columns on and waits for a peer's piece before its columns.
-    ``zero_gemm_a2a`` ``all_to_all(a @ b.T)`` (Ulysses qkv_proj -> attention in): each row chunk of the
-                      staged peer columns goes to its peer's bank once the GEMM's tiles have bumped the
-                      chunk's counter; on the receiving side a second set of engines copies each landed
-                      piece from the bank into the output, held by a POLL_REGMEM on its flag.
+    ``zero_gemm_a2a`` ``all_to_all(a @ b.T)`` (Ulysses qkv_proj -> attention in): the GEMM stages the
+                      peer columns in this rank's bank; once its tiles have bumped a row chunk's
+                      counter, an engine raises the chunk's flag on every peer (no data), and each
+                      receiver's own engines, held by a POLL_REGMEM on that flag, copy the piece from
+                      the sender's bank straight into the output.
 
 A join kernel after the GEMM waits until this rank's copies have completed, so the caller may reuse
-``a`` and the staging buffer is free once the stream moves on. On every rank, issue all calls on one
+``a`` and the output is complete once the stream moves on. On every rank, issue all calls on one
 group in the same stream order. Set ``HSA_ENABLE_SDMA=0``: ROCr's own SDMA copies share the engines.
 
 The FlyDSL backend (``primus_turbo.flydsl.fused_collective_gemm.gfx1250.zero_collective_gemm``) runs
@@ -127,6 +128,15 @@ class ZeroWorkspace:
     def flag_addr(self, rank: int, region: int) -> int:
         return self.heaps[rank] + region * FLAG_REGION_BYTES
 
+    def bank(self, epoch: int, rows: int, cols: int) -> torch.Tensor:
+        """This rank's bank ``epoch & 1`` as a bf16 ``[rows, cols]`` tensor (a staging buffer peers read)."""
+        return self.symm_mem.get_buffer(
+            self.rank,
+            (rows, cols),
+            torch.bfloat16,
+            storage_offset=(FLAG_BYTES + (epoch & 1) * self.bank_bytes) // EB,
+        )
+
     def flags(self, rank: int, region: int) -> torch.Tensor:
         """Host view of one flag region of ``rank``'s heap (tests and diagnostics)."""
         return self.symm_mem.get_buffer(
@@ -184,8 +194,8 @@ class ZeroPusher:
         self.epoch = 0
         self.num_queues = num_queues
         self.poster = _require_module().Poster(f"zero_collective/{ws.group.group_name}", num_queues)
-        # The local copies out of the bank (zero_gemm_a2a), on engines of their own: their polls wait
-        # for the peers and must not hold the pushes queued behind them. Created on first use.
+        # The pulls of zero_gemm_a2a, on engines of their own: their polls wait for the peers and must
+        # not hold the signals queued behind them. Created on first use.
         self._recv_poster = None
         self._recv_posted = False
         # chunks -> [counters, total]: the int64 [chunks] tile counters a GEMM of that many chunks
@@ -261,11 +271,32 @@ class ZeroPusher:
             self.epoch,
         )
 
-    def receive(self, chunk_bytes: int, chunks: int, src_off: int, peer_stride: int, out: int, region: int):
-        """Post, on the current stream, the local copies of the pieces this call's peers push into this
-        rank's bank: piece ``c`` of peer ``p`` from the bank at ``src_off + p * peer_stride + c *
-        chunk_bytes`` to ``out + p * peer_stride + c * chunk_bytes``, each held in its engine until the
-        piece's flag ``p * MAX_CHUNKS + c`` of ``region`` has reached this call's epoch."""
+    def notify(self, chunks: int, region: int, counter_add: int = 0) -> None:
+        """Post, on the current stream, a signal per piece ``c`` and peer: the epoch into the peer's flag
+        ``rank * MAX_CHUNKS + c`` of ``region``, once ``counters(chunks)[c]`` has grown by
+        ``counter_add`` (> 0; the GEMM after this post must do so for every chunk), else at once."""
+        assert 1 <= chunks <= MAX_CHUNKS
+        if not self.peers:
+            return
+        counters, target = self._gate(chunks, counter_add)
+        n = len(self.peers)
+        self.poster.post_pieces(
+            chunks,
+            0,
+            [0] * n,
+            [0] * n,
+            [self.flag_addr(p, region) + self.rank * MAX_CHUNKS * 8 for p in self.peers],
+            [counters] * n,
+            target,
+            False,
+            self.epoch,
+        )
+
+    def pull(self, chunk_bytes: int, chunks: int, srcs: Sequence[int], dsts: Sequence[int], region: int):
+        """Post, on the current stream and engines of their own, ``chunks`` copies of ``chunk_bytes`` per
+        peer ``j``: piece ``c`` from ``srcs[j] + c * chunk_bytes`` (the peer's heap) to ``dsts[j] + c *
+        chunk_bytes``, held until this rank's flag ``peer * MAX_CHUNKS + c`` of ``region`` has reached
+        this call's epoch."""
         assert 1 <= chunks <= MAX_CHUNKS
         if not self.peers:
             return
@@ -273,12 +304,11 @@ class ZeroPusher:
             self._recv_poster = _require_module().Poster(
                 f"zero_collective_recv/{self.ws.group.group_name}", self.num_queues, self.num_queues % 16
             )
-        bank = self.bank_addr(self.rank, self.epoch) + src_off
         self._recv_poster.post_pieces(
             chunks,
             chunk_bytes,
-            [bank + p * peer_stride for p in self.peers],
-            [out + p * peer_stride for p in self.peers],
+            list(srcs),
+            list(dsts),
             [0] * len(self.peers),
             [self.flag_addr(self.rank, region) + p * MAX_CHUNKS * 8 for p in self.peers],
             self.epoch,
@@ -605,8 +635,8 @@ def zero_gemm_a2a(
     sequence for this rank's heads): ``a`` ``[M, K]`` per rank, ``b`` ``[R * N, K]`` whose row block ``d``
     makes the columns bound for rank ``d``. The result ``[R * M, N]`` holds rank ``src``'s
     ``(a @ b.T)[:, rank * N:(rank + 1) * N]`` at row ``src * M``. ``chunks`` copies per peer (``M`` a
-    multiple of ``chunks * tile_m``; None picks ``default_gemm_a2a_chunks``), each started by its engine
-    as soon as the GEMM has finished that row chunk of every peer's columns.
+    multiple of ``chunks * tile_m``; None picks ``default_gemm_a2a_chunks``), each pulled by the receiver
+    as soon as the sender's GEMM has finished that row chunk of every peer's columns.
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the GEMM alone with no counting and no
     receiving, ``"comm"`` only the copies, not gated on the GEMM, ``"nowait"`` both, the copies not gated
@@ -626,23 +656,21 @@ def zero_gemm_a2a(
     if out is None:
         out = torch.empty(R * M, N, dtype=a.dtype, device=a.device)
 
-    pusher = get_zero_pusher(group, R * M * N * EB, num_queues)
-    if parts != "gemm":
-        pusher.begin()
-    stage = torch.empty((R - 1) * M, N, dtype=a.dtype, device=a.device) if R > 1 else None
+    pusher = get_zero_pusher(group, (R - 1) * M * N * EB, num_queues)
+    epoch = pusher.begin() if parts != "gemm" else pusher.epoch
+    # peer d's columns at slot (d - rank - 1) % R of the bank; peers read it until they finish this call
+    stage = pusher.ws.bank(epoch, (R - 1) * M, N) if R > 1 else None
     block, chunk_bytes = M * N * EB, M // chunks * N * EB
     if parts != "gemm" and stage is not None:
         tiles_per_chunk = (R - 1) * (M // chunks // tile_m) * ((N + tile_n - 1) // tile_n)
-        pusher.push(
-            stage.data_ptr(),
-            block,
+        pusher.notify(chunks, GEMM_A2A_FLAG_REGION, tiles_per_chunk if parts == "all" else 0)
+        pusher.pull(
             chunk_bytes,
             chunks,
-            rank * block,
+            [pusher.bank_addr(p, epoch) + (rank - p - 1) % R * block for p in pusher.peers],
+            [out.data_ptr() + p * block for p in pusher.peers],
             GEMM_A2A_FLAG_REGION,
-            counter_add=tiles_per_chunk if parts == "all" else 0,
         )
-        pusher.receive(chunk_bytes, chunks, 0, block, out.data_ptr(), GEMM_A2A_FLAG_REGION)
     if parts != "comm":
         _require_module().gemm_a2a(
             a,

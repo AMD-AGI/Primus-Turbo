@@ -25,3 +25,13 @@
 - (2026-12-12) In the rocm10.3.0a20261117 gfx1250 image, `rocprofv3 --kernel-trace` aborts at start-up
   under torch ("api registration failed with error code 16"). `torch.profiler` with
   `ProfilerActivity.CUDA` and `key_averages()` gives per-kernel device times instead.
+- (2026-12-12) Device-posted SDMA a2a where the receiver's output is not in the symmetric heap: do not
+  push into the peer's bank and copy bank -> out on the receiver (2 copies, fcomm 1.1-1.6x RCCL). Stage
+  in the sender's own bank, have the sender's engine POLL its tile counter and FENCE the epoch into the
+  receiver's flag with no COPY (signal-only piece), and let the receiver's engines POLL that flag and COPY
+  from the peer's bank into the local output. Remote-read SDMA copies run at link speed on MI455X:
+  zero_gemm_a2a fcomm -20..30%, op geomean +7%.
+- (2026-12-12) The Zero* post kernel deals the chunk-major (chunk, peer) list round-robin over the
+  queues, so with (R-1) * chunks <= Q every piece runs concurrently on its own engine; a per-link piece
+  order only exists if a link's pieces share one queue, and each extra sequential piece costs ~4-6 us
+  (copy drain before its FENCE). One engine per link already saturates the link (chunks 1 vs 2: same fcomm).

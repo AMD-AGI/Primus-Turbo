@@ -47,7 +47,7 @@
 
 **可直接复用（尽量不改，或做成架构无关）**
 
-- Python 层：workspace、pusher、epoch、flag 布局、counter、`receive`。
+- Python 层：workspace、pusher、epoch、flag 布局、counter、`notify` / `pull`（gemm_a2a：发送方引擎只发信号，接收方引擎从对端 bank 直接拉到 out）。
 - `Push` 结构和 post/join 的协议逻辑。
 - Schedule（tile 顺序和等待逻辑）、Operand 的 K 段遍历逻辑。
 - 测试的检查逻辑（改文件名和 arch 判断即可）。
