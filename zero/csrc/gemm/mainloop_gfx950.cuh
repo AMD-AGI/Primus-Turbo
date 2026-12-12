@@ -87,17 +87,42 @@ template <class Cfg> struct Mainloop {
                     kittens::warpid() * kElemPerWarp * (int) sizeof(bf16));
     }
 
+    // The last K step whose address an operand walk computed (load_half), per operand.
+    struct StepState {
+        int         t    = -1;
+        const bf16 *p    = nullptr;
+        int         cols = 0;
+    };
+
     // Rows h * kHalf .. + kHalf of K step t of op into this wave's part of the LDS half at `lds`;
     // rows past op.rows read as zero. kMasked: also the columns past K (a step past K: all of it),
     // which costs the K loop a few instructions per load, so only kernels for K tails have it.
     template <bool kMasked, class Op>
-    __device__ __forceinline__ static void load_half(const Op &op, int h, int t, int K,
-                                                     const uint32_t (&off)[kLoads],
+    __device__ __forceinline__ static void load_half(const Op &op, StepState &ss, int h, int t,
+                                                     int K, const uint32_t (&off)[kLoads],
                                                      const int (&col)[kLoads], uint32_t lds) {
         const int      k = t * kKStep;
         kittens::i32x4 srd;
         int            cols = kKStep;
-        if constexpr (kMasked) {
+        if constexpr (!std::is_same_v<Op, Operand>) {
+            // a walk over segments (the a2a operands): wait / at / cols cost a division each, so
+            // once per K step, at the step's first half (the loop loads a step's halves back to
+            // back)
+            if (t != ss.t) {
+                ss.t            = t;
+                const bool in_k = !kMasked || k < K;
+                if (in_k)
+                    op.wait(k);
+                ss.cols = in_k ? op.cols(k, K) : 0;
+                ss.p    = op.at(in_k ? k : 0);
+            }
+            cols               = ss.cols;
+            const bf16   *p    = uniform(ss.p + (int64_t) h * kHalf * op.ld);
+            const int     rows = op.rows - h * kHalf;
+            const int64_t span =
+                rows <= 0 || cols <= 0 ? 0 : ((int64_t) (rows - 1) * op.ld + cols) * 2;
+            srd = kittens::make_srsrc(p, (uint32_t) (span < kOutside ? span : kOutside));
+        } else if constexpr (kMasked) {
             const bool in_k = k < K;
             if (in_k)
                 op.wait(k);
@@ -166,11 +191,12 @@ template <class Cfg> struct Mainloop {
         int      cols_A[kLoads], cols_B[kLoads];
         offsets(ka.ld, swizzled_offsets_A, cols_A);
         offsets(kb.ld, swizzled_offsets_B, cols_B);
+        StepState sa, sb;
 
-        load_half<kMasked>(kb, 0, 0, K, swizzled_offsets_B, cols_B, b_lds_00);
-        load_half<kMasked>(ka, 0, 0, K, swizzled_offsets_A, cols_A, a_lds_00);
-        load_half<kMasked>(kb, 1, 0, K, swizzled_offsets_B, cols_B, b_lds_01);
-        load_half<kMasked>(ka, 1, 0, K, swizzled_offsets_A, cols_A, a_lds_01);
+        load_half<kMasked>(kb, sb, 0, 0, K, swizzled_offsets_B, cols_B, b_lds_00);
+        load_half<kMasked>(ka, sa, 0, 0, K, swizzled_offsets_A, cols_A, a_lds_00);
+        load_half<kMasked>(kb, sb, 1, 0, K, swizzled_offsets_B, cols_B, b_lds_01);
+        load_half<kMasked>(ka, sa, 1, 0, K, swizzled_offsets_A, cols_A, a_lds_01);
 
         if (warp_row == 1) {
             __builtin_amdgcn_s_barrier();
@@ -179,9 +205,9 @@ template <class Cfg> struct Mainloop {
         asm volatile("s_waitcnt vmcnt(4)");
         __builtin_amdgcn_s_barrier();
 
-        load_half<kMasked>(kb, 0, 1, K, swizzled_offsets_B, cols_B, b_lds_10);
-        load_half<kMasked>(ka, 0, 1, K, swizzled_offsets_A, cols_A, a_lds_10);
-        load_half<kMasked>(kb, 1, 1, K, swizzled_offsets_B, cols_B, b_lds_11);
+        load_half<kMasked>(kb, sb, 0, 1, K, swizzled_offsets_B, cols_B, b_lds_10);
+        load_half<kMasked>(ka, sa, 0, 1, K, swizzled_offsets_A, cols_A, a_lds_10);
+        load_half<kMasked>(kb, sb, 1, 1, K, swizzled_offsets_B, cols_B, b_lds_11);
 
         asm volatile("s_waitcnt vmcnt(6)");
         __builtin_amdgcn_s_barrier();
@@ -193,7 +219,7 @@ template <class Cfg> struct Mainloop {
             load(B_tile_0, st_subtile_b);
             auto st_subtile_a = subtile_inplace<64, kKStep>(As[0][0], {warp_row, 0});
             load(A_tile, st_subtile_a);
-            load_half<kMasked>(ka, 1, tile + 1, K, swizzled_offsets_A, cols_A, a_lds_11);
+            load_half<kMasked>(ka, sa, 1, tile + 1, K, swizzled_offsets_A, cols_A, a_lds_11);
             asm volatile("s_waitcnt lgkmcnt(8)");
             __builtin_amdgcn_s_barrier();
 
@@ -206,7 +232,7 @@ template <class Cfg> struct Mainloop {
 
             st_subtile_b = subtile_inplace<32, kKStep>(Bs[0][1], {warp_col, 0});
             load(B_tile_1, st_subtile_b);
-            load_half<kMasked>(kb, 0, tile + 2, K, swizzled_offsets_B, cols_B, b_lds_00);
+            load_half<kMasked>(kb, sb, 0, tile + 2, K, swizzled_offsets_B, cols_B, b_lds_00);
             __builtin_amdgcn_s_barrier();
 
             asm volatile("s_waitcnt lgkmcnt(0)");
@@ -217,7 +243,7 @@ template <class Cfg> struct Mainloop {
 
             st_subtile_a = subtile_inplace<64, kKStep>(As[0][1], {warp_row, 0});
             load(A_tile, st_subtile_a);
-            load_half<kMasked>(ka, 0, tile + 2, K, swizzled_offsets_A, cols_A, a_lds_00);
+            load_half<kMasked>(ka, sa, 0, tile + 2, K, swizzled_offsets_A, cols_A, a_lds_00);
             __builtin_amdgcn_s_barrier();
 
             asm volatile("s_waitcnt lgkmcnt(0)");
@@ -229,7 +255,7 @@ template <class Cfg> struct Mainloop {
 
             st_subtile_b = subtile_inplace<32, kKStep>(Bs[1][0], {warp_col, 0});
             load(B_tile_0, st_subtile_b);
-            load_half<kMasked>(kb, 1, tile + 2, K, swizzled_offsets_B, cols_B, b_lds_01);
+            load_half<kMasked>(kb, sb, 1, tile + 2, K, swizzled_offsets_B, cols_B, b_lds_01);
             asm volatile("s_waitcnt vmcnt(6)");
             __builtin_amdgcn_s_barrier();
 
@@ -240,7 +266,7 @@ template <class Cfg> struct Mainloop {
 
             st_subtile_a = subtile_inplace<64, kKStep>(As[1][0], {warp_row, 0});
             load(A_tile, st_subtile_a);
-            load_half<kMasked>(ka, 1, tile + 2, K, swizzled_offsets_A, cols_A, a_lds_01);
+            load_half<kMasked>(ka, sa, 1, tile + 2, K, swizzled_offsets_A, cols_A, a_lds_01);
             asm volatile("s_waitcnt lgkmcnt(8)");
             __builtin_amdgcn_s_barrier();
 
@@ -253,7 +279,7 @@ template <class Cfg> struct Mainloop {
 
             st_subtile_b = subtile_inplace<32, kKStep>(Bs[1][1], {warp_col, 0});
             load(B_tile_1, st_subtile_b);
-            load_half<kMasked>(kb, 0, tile + 3, K, swizzled_offsets_B, cols_B, b_lds_10);
+            load_half<kMasked>(kb, sb, 0, tile + 3, K, swizzled_offsets_B, cols_B, b_lds_10);
             __builtin_amdgcn_s_barrier();
 
             asm volatile("s_waitcnt lgkmcnt(0)");
@@ -264,7 +290,7 @@ template <class Cfg> struct Mainloop {
 
             st_subtile_a = subtile_inplace<64, kKStep>(As[1][1], {warp_row, 0});
             load(A_tile, st_subtile_a);
-            load_half<kMasked>(ka, 0, tile + 3, K, swizzled_offsets_A, cols_A, a_lds_10);
+            load_half<kMasked>(ka, sa, 0, tile + 3, K, swizzled_offsets_A, cols_A, a_lds_10);
             __builtin_amdgcn_s_barrier();
 
             asm volatile("s_waitcnt lgkmcnt(0)");
@@ -274,7 +300,7 @@ template <class Cfg> struct Mainloop {
             __builtin_amdgcn_s_barrier();
             __builtin_amdgcn_sched_barrier(0);
 
-            load_half<kMasked>(kb, 1, tile + 3, K, swizzled_offsets_B, cols_B, b_lds_11);
+            load_half<kMasked>(kb, sb, 1, tile + 3, K, swizzled_offsets_B, cols_B, b_lds_11);
             asm volatile("s_waitcnt vmcnt(6)");
             __builtin_amdgcn_s_barrier();
 
@@ -291,7 +317,7 @@ template <class Cfg> struct Mainloop {
             load(B_tile_0, st_subtile_b);
             auto st_subtile_a = subtile_inplace<64, kKStep>(As[tic][0], {warp_row, 0});
             load(A_tile, st_subtile_a);
-            load_half<kMasked>(ka, 1, tile + 1, K, swizzled_offsets_A, cols_A, a_lds_11);
+            load_half<kMasked>(ka, sa, 1, tile + 1, K, swizzled_offsets_A, cols_A, a_lds_11);
             __builtin_amdgcn_s_barrier();
             asm volatile("s_waitcnt lgkmcnt(0)");
 
