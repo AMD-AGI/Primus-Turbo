@@ -101,10 +101,14 @@ before the routing weight scales it (Muse Spark's latent MoE):
 `y = sum_k p_k RMSNorm((act_k @ w2ᵀ) * (1 + w))`, with `act` unweighted. The routing weight cannot ride
 the activation here as it does without the norm, since the norm would cancel it. The norm runs in
 the combine's fold, which already reads each routed row whole: it normalizes the row, keeps its
-rstd for the backward and applies `p` before summing the token's rows. The backward dispatches dy,
-runs the norm's backward (giving the routing-weight gradient and the norm weight's) and the L2
-dgrad. MI455X BF16 only, without expert biases. With it, `wgrad_accum_fp32=True` on both stages also
-lets the expert wgrads accumulate into an fp32 `main_grad`.
+rstd for the backward and applies `p` before summing the token's rows. The communication hides
+behind the L2 GEMMs as without the norm: the forward's combine shares the L2 GEMM's launch, and on a
+balanced pool the backward's dy dispatch shares the dgrad's, whose tiles run the norm's backward on
+their rows first. A rank with a skewed pool (more than 1.5x an even split's rows) runs the
+dispatch, the norm's backward and the dgrad one after another, where that is faster.
+`post_norm_overlap=False` runs every step on its own in both directions. MI455X BF16 only, without
+expert biases. With it, `wgrad_accum_fp32=True` on both stages also lets the expert wgrads
+accumulate into an fp32 `main_grad`.
 
 ### Gradient accumulation into `main_grad`
 

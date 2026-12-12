@@ -420,6 +420,7 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
         activation: Optional[GLUActivation],
         fuse_wgrad_accum_pattern: Optional[str],
         wgrad_accum_fp32: bool,
+        overlap: bool,
         *handle,
     ) -> torch.Tensor:
         from primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_impl import (
@@ -434,12 +435,21 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
             assert norm_weight.shape == (w2.shape[1],), f"norm_weight must be [{w2.shape[1]}]"
             handle = DispatchHandle(*handle)
             y, act, l2, rstd = stage2_post_norm_forward(
-                l1_out, w2, handle, topk_idx.to(torch.int64), dispatch_weights, norm_weight, eps, activation
+                l1_out,
+                w2,
+                handle,
+                topk_idx.to(torch.int64),
+                dispatch_weights,
+                norm_weight,
+                eps,
+                activation,
+                overlap=overlap,
             )
             ctx.set_materialize_grads(False)
             if any(ctx.needs_input_grad):
                 ctx.activation = activation
                 ctx.handle = handle
+                ctx.overlap = overlap
                 ctx.w2_main_grad = _wgrad_accum_target(
                     w2, fuse_wgrad_accum_pattern, ctx.needs_input_grad[3], allow_fp32=wgrad_accum_fp32
                 )
@@ -472,15 +482,17 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
                 ctx.activation,
                 need_norm_weight_grad=ctx.needs_input_grad[4],
                 dw2_out=ctx.w2_main_grad,
+                overlap=ctx.overlap,
             )
             # grads for (l1_out, dispatch_weights, topk_idx, w2, norm_weight, eps, group, activation,
-            # fuse_wgrad_accum_pattern, wgrad_accum_fp32, *handle)
+            # fuse_wgrad_accum_pattern, wgrad_accum_fp32, overlap, *handle)
             return (
                 grad_l1,
                 grad_gate,
                 None,
                 _fused_wgrad(dW2, ctx.w2_main_grad, w2),
                 d_norm_weight,
+                None,
                 None,
                 None,
                 None,
@@ -527,6 +539,7 @@ def fused_mega_moe_stage2(
     post_norm_weight: Optional[torch.Tensor] = None,
     post_norm_eps: float = 1e-5,
     wgrad_accum_fp32: bool = False,
+    post_norm_overlap: bool = True,
 ) -> torch.Tensor:
     """Stage2 gate-down. Consumes stage1's ``(l1_out, dispatch_weights, handle)``; returns y.
 
@@ -541,6 +554,10 @@ def fused_mega_moe_stage2(
     it, ``y = sum_k round(n_k * p_k)`` with ``n = round(RMSNorm(round((act @ w2^T) * (1 + post_norm_weight)),
     post_norm_eps))`` and ``act`` unweighted; the norm weight gets its gradient. ``wgrad_accum_fp32`` (post norm
     only, as for :func:`fused_mega_moe_stage1`) lets dW2 accumulate into an fp32 ``main_grad`` too.
+    ``post_norm_overlap`` (default) hides the communication behind the L2 GEMMs as the standard stage2 does: the
+    forward's combine shares the L2 GEMM's launch, and on a balanced pool the backward's dy dispatch shares the
+    dgrad's, with the norm's backward in the dgrad tiles. ``False`` runs each step on its own (the standalone
+    grouped GEMM, then the combine; the dispatch, the norm's backward, then the dgrad).
     """
     if post_norm_weight is not None:
         if fc1_bias is not None or fc2_bias is not None:
@@ -556,6 +573,7 @@ def fused_mega_moe_stage2(
             activation,
             fuse_wgrad_accum_pattern,
             wgrad_accum_fp32,
+            post_norm_overlap,
             *handle,
         )
     if wgrad_accum_fp32:
