@@ -56,8 +56,9 @@ GEMM_FP8_SHAPES = [
 ]
 GEMM_FP8_SHAPES_SMALL = [(512, 1024, 512), (1024, 512, 1024)]
 
-# FP8 BLOCKWISE (block_size=128).
-GEMM_FP8_BLOCKWISE_SHAPES = [(512, 1024, 256), (1024, 4096, 1024), (512, 4096, 4096)]
+# FP8 BLOCKWISE (block_size=128). k = 128 is a single K tile, which CK declines (its
+# blockwise pipeline needs at least two).
+GEMM_FP8_BLOCKWISE_SHAPES = [(512, 512, 128), (512, 1024, 256), (1024, 4096, 1024), (512, 4096, 4096)]
 GEMM_FP8_BLOCKWISE_SHAPES_SMALL = [(256, 4096, 1024), (1024, 256, 256), (512, 512, 1024)]
 
 # MXFP8 and MXFP4 (NT, m / n / k multiples of 16). Shapes 128-aligned nowhere run on

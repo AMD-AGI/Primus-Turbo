@@ -206,9 +206,17 @@ class GEMMFP8CKBackend(KernelBackend):
         # multiple of 32.
         if not trans_lhs:
             supported &= k % 32 == 0
-            # BLOCKWISE additionally requires k, n multiples of 128 and k >= 128.
+            # BLOCKWISE additionally requires k, n multiples of 128.
             if granularity == ScalingGranularity.BLOCKWISE:
-                supported &= (k % 128 == 0) and (n % 128 == 0) and (k >= 128)
+                supported &= (k % 128 == 0) and (n % 128 == 0)
+
+        # BLOCKWISE runs CK's ABQuant CompV3 pipeline built with its default
+        # HasHotLoop = true, TailNum = Full variant, which computes at least two
+        # K tiles (K_Tile = 128 in every BLOCKWISE tile config). With a single
+        # K tile (k <= 128) it adds a second, out-of-range tile: wrong results
+        # in the NT layout. Leave those shapes to another backend.
+        if granularity == ScalingGranularity.BLOCKWISE:
+            supported &= k > 128
 
         return supported
 
