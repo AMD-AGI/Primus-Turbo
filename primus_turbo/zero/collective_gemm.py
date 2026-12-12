@@ -222,6 +222,10 @@ class ZeroPusher:
         # not hold the signals queued behind them. Created on first use.
         self._recv_poster = None
         self._recv_posted = False
+        # gfx950: the copies of what the peers pushed into this rank's bank, out of it (zero_gemm_a2a),
+        # on engines that are no peer's link engine. Created on first use.
+        self._local_poster = None
+        self._local_posted = False
         self._notify_deferred = False
         # chunks -> [counters, total]: the int64 [chunks] tile counters a GEMM of that many chunks
         # bumps and the engines poll, and the host's running total of every bump queued on each (the
@@ -229,35 +233,34 @@ class ZeroPusher:
         # counters of a set grow in step whatever chunk counts the calls in between used.
         self._counters: dict = {}
 
-    def _poster(self, owner: str, first_engine: int, second: bool = False):
-        """A poster of ``num_queues`` queues. gfx1250: queue i on engine (first_engine + i) % 16, any queue
-        reaching any peer. gfx950: queue i (i < P, P peers) on the even engine KFD recommends for the link
-        to peer i; a push's piece (j, c) goes to queue (c P + j) % num_queues, so with the default
-        num_queues = P every piece travels on its own link's engine. More queues (any engine reaches any
-        peer): queue i on the even engine r steps after peer i % P's, r = i // P, as KFD gives an engine
-        only 8 user queues for all the processes on the GPU.
-
-        ``second`` (gfx950, the receiver's pulls): twice the queues, queue num_queues + i on a second
-        engine for peer i % P, an even engine that is no peer's link engine (the same as queue i's once
-        those run out). With num_queues = P, peer j's even chunks then pull on its link engine and its
-        odd ones on the second: an engine reads a peer's memory at ~43 GB/s on MI355X, below what the
-        link carries (two engines: llama3.1-8b exchange 573 -> 485 us); writes need no second engine."""
+    def _engines(self):
+        """gfx950: (the even engine KFD recommends for the link to each peer, the number of even engines,
+        the even engines that are no peer's link engine, engine 0 last)."""
         module = _require_module()
-        if _arch() != "gfx950":
-            return module.Poster(owner, self.num_queues, first_engine)
-        if not self.peers:
-            return None
-        P = len(self.peers)
         nodes = self.ws.kfd_nodes
         even = module.num_engines(nodes[self.rank]) // 2  # engines 0, 2, .., 2 (even - 1)
         links = []
         for p in self.peers:
             engine = module.link_engine(nodes[self.rank], nodes[p])
             links.append(engine if engine >= 0 else 0)  # no link (same GPU): the PCIe engine 0
+        free = [e for e in range(2, 2 * even, 2) if e not in links] + ([0] if 0 not in links else [])
+        return links, even, free
+
+    def _poster(self, owner: str, first_engine: int):
+        """A poster of ``num_queues`` queues. gfx1250: queue i on engine (first_engine + i) % 16, any queue
+        reaching any peer. gfx950: queue i (i < P, P peers) on the even engine KFD recommends for the link
+        to peer i; a push's piece (j, c) goes to queue (c P + j) % num_queues, so with the default
+        num_queues = P every piece travels on its own link's engine. More queues (any engine reaches any
+        peer): queue i on the even engine r steps after peer i % P's, r = i // P, as KFD gives an engine
+        only 8 user queues for all the processes on the GPU."""
+        module = _require_module()
+        if _arch() != "gfx950":
+            return module.Poster(owner, self.num_queues, first_engine)
+        if not self.peers:
+            return None
+        P = len(self.peers)
+        links, even, _ = self._engines()
         engines = [2 * ((links[i % P] // 2 + i // P) % even) for i in range(self.num_queues)]
-        if second:
-            free = [e for e in range(2, 2 * even, 2) if e not in links] + ([0] if 0 not in links else [])
-            engines += [free[i % P] if i % P < len(free) else engines[i] for i in range(self.num_queues)]
         return module.Poster(owner, engines)
 
     def bank_addr(self, rank: int, epoch: int) -> int:
@@ -304,6 +307,8 @@ class ZeroPusher:
         srcs: Optional[Sequence[int]] = None,
         blocks: int = 0,
         order_rot: Optional[Sequence[int]] = None,
+        dst_offs: Optional[Sequence[int]] = None,
+        defer: bool = False,
     ) -> None:
         """Post, on the current stream, ``chunks`` pieces of ``chunk_bytes`` to every peer: piece ``c`` for
         peer ``j`` (rank + 1 + j) from ``src + j * src_peer_stride + c * chunk_bytes`` (``srcs[j] + c *
@@ -312,7 +317,9 @@ class ZeroPusher:
         ``counters(chunks)[c]`` has grown by that much, which the GEMM after this post must do for every
         chunk. ``blocks`` > 0: piece ``c`` is instead blocks ``[ceil(c * blocks / chunks), ceil((c + 1) *
         blocks / chunks))`` of ``chunk_bytes`` each. ``order_rot``: every piece of peer ``j`` on queue
-        ``j`` in the order of the receiver's staggered tiles (``Push::per_link``)."""
+        ``j`` in the order of the receiver's staggered tiles (``Push::per_link``). ``dst_offs``: peer ``j``'s
+        pieces at ``dst_offs[j]`` of its bank instead of ``dst_off``. ``defer``: launched together with the
+        next ``pull`` (one kernel for both posts)."""
         assert 1 <= chunks <= MAX_CHUNKS
         if not self.peers:
             return
@@ -323,7 +330,10 @@ class ZeroPusher:
             chunks,
             chunk_bytes,
             list(srcs),
-            [self.bank_addr(p, self.epoch) + dst_off for p in self.peers],
+            [
+                self.bank_addr(p, self.epoch) + (dst_offs[j] if dst_offs is not None else dst_off)
+                for j, p in enumerate(self.peers)
+            ],
             [self.flag_addr(p, region) + self.rank * MAX_CHUNKS * 8 for p in self.peers],
             [counters] * len(self.peers),
             target,
@@ -331,7 +341,9 @@ class ZeroPusher:
             self.epoch,
             blocks,
             list(order_rot or []),
+            defer=defer,
         )
+        self._notify_deferred = defer
 
     def notify(self, chunks: int, region: int, counter_add: int = 0, defer: bool = False) -> None:
         """Post, on the current stream, a signal per piece ``c`` and peer: the epoch into the peer's flag
@@ -357,19 +369,41 @@ class ZeroPusher:
         )
         self._notify_deferred = defer
 
-    def pull(self, chunk_bytes: int, chunks: int, srcs: Sequence[int], dsts: Sequence[int], region: int):
+    def pull(
+        self,
+        chunk_bytes: int,
+        chunks: int,
+        srcs: Sequence[int],
+        dsts: Sequence[int],
+        region: int,
+        local: bool = False,
+    ):
         """Post, on the current stream and engines of their own, ``chunks`` copies of ``chunk_bytes`` per
         peer ``j``: piece ``c`` from ``srcs[j] + c * chunk_bytes`` (the peer's heap) to ``dsts[j] + c *
         chunk_bytes``, held until this rank's flag ``peer * MAX_CHUNKS + c`` of ``region`` has reached
-        this call's epoch."""
+        this call's epoch. ``local`` (gfx950): the sources are this rank's bank, where the peers pushed
+        the pieces; the copies run on engines that are no peer's link engine (those push), peer ``j``'s
+        on queue ``j``."""
         assert 1 <= chunks <= MAX_CHUNKS
         if not self.peers:
             return
-        if self._recv_poster is None:
-            self._recv_poster = self._poster(
-                f"zero_collective_recv/{self.ws.group.group_name}", self.num_queues % 16, second=True
-            )
-        self._recv_poster.post_pieces(
+        if local and _arch() == "gfx950":
+            if self._local_poster is None:
+                links, _, free = self._engines()
+                engines = [free[j] if j < len(free) else links[j] for j in range(len(self.peers))]
+                self._local_poster = _require_module().Poster(
+                    f"zero_collective_local/{self.ws.group.group_name}", engines
+                )
+            poster = self._local_poster
+            self._local_posted = True
+        else:
+            if self._recv_poster is None:
+                self._recv_poster = self._poster(
+                    f"zero_collective_recv/{self.ws.group.group_name}", self.num_queues % 16
+                )
+            poster = self._recv_poster
+            self._recv_posted = True
+        poster.post_pieces(
             chunks,
             chunk_bytes,
             list(srcs),
@@ -382,7 +416,6 @@ class ZeroPusher:
             pair=self.poster if self._notify_deferred else None,
         )
         self._notify_deferred = False
-        self._recv_posted = True
 
     def join(self) -> None:
         """The current stream waits until every copy of the latest push (and receive) has completed."""
@@ -391,12 +424,17 @@ class ZeroPusher:
         if self._recv_posted:
             self._recv_poster.join()
             self._recv_posted = False
+        if self._local_posted:
+            self._local_poster.join()
+            self._local_posted = False
 
     def destroy(self) -> None:
         if self.poster is not None:
             self.poster.destroy()
         if self._recv_poster is not None:
             self._recv_poster.destroy()
+        if self._local_poster is not None:
+            self._local_poster.destroy()
 
 
 _PUSHERS: dict = {}
@@ -518,9 +556,11 @@ def default_a2a_gemm_chunks(M: int, N: int, K: int, tile: Sequence[int], num_ran
 
 
 def default_gemm_a2a_chunks(M: int, tile_m: int = 256) -> int:
-    """Copies per peer of ``zero_gemm_a2a``: 4, lowered until ``M`` splits into whole ``tile_m`` blocks
-    per chunk."""
-    return _fit_chunks(4, M, tile_m)
+    """Copies per peer of ``zero_gemm_a2a``: 4 (gfx950: 8), lowered until ``M`` splits into whole ``tile_m``
+    blocks per chunk. gfx950 pushes and then copies each chunk out of the receiver's bank, so the op ends
+    one chunk's local copy after the last piece lands: 8 chunks halve that tail for ~5 us more per piece
+    (fwd QKV, 4 ranks: op geomean 905 -> 842 us against 4 chunks)."""
+    return _fit_chunks(8 if _arch() == "gfx950" else 4, M, tile_m)
 
 
 def zero_ag_gemm(
@@ -748,8 +788,9 @@ def zero_gemm_a2a(
     sequence for this rank's heads): ``a`` ``[M, K]`` per rank, ``b`` ``[R * N, K]`` whose row block ``d``
     makes the columns bound for rank ``d``. The result ``[R * M, N]`` holds rank ``src``'s
     ``(a @ b.T)[:, rank * N:(rank + 1) * N]`` at row ``src * M``. ``chunks`` copies per peer (``M`` a
-    multiple of ``chunks * tile_m``; None picks ``default_gemm_a2a_chunks``), each pulled by the receiver
-    as soon as the sender's GEMM has finished that row chunk of every peer's columns.
+    multiple of ``chunks * tile_m``; None picks ``default_gemm_a2a_chunks``), each moved as soon as the
+    sender's GEMM has finished that row chunk of every peer's columns: pulled by the receiver (gfx1250),
+    or pushed into the receiver's bank and copied out of it there (gfx950).
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the GEMM alone with no counting and no
     receiving, ``"comm"`` only the copies, not gated on the GEMM, ``"nowait"`` both, the copies not gated
@@ -771,19 +812,52 @@ def zero_gemm_a2a(
 
     pusher = get_zero_pusher(group, (R - 1) * M * N * EB, num_queues)
     epoch = pusher.begin() if parts != "gemm" else pusher.epoch
-    # peer d's columns at slot (d - rank - 1) % R of the bank; peers read it until they finish this call
-    stage = pusher.ws.bank(epoch, (R - 1) * M, N) if R > 1 else None
+    # gfx1250: the receivers pull (an engine reads a peer at link speed there). gfx950: an engine reads a
+    # peer slowly and the reads slow the GEMMs beside them, so the senders push and the receivers copy
+    # out of their own banks (two copies, the second local).
+    push = _arch() == "gfx950"
+    if R == 1:
+        stage = None
+    elif push:
+        # peer d's columns, pushed into slot (rank - d - 1) % R of d's bank
+        stage = torch.empty((R - 1) * M, N, dtype=a.dtype, device=a.device)
+    else:
+        # peer d's columns at slot (d - rank - 1) % R of the bank; peers read it until they finish this call
+        stage = pusher.ws.bank(epoch, (R - 1) * M, N)
     block, chunk_bytes = M * N * EB, M // chunks * N * EB
     if parts != "gemm" and stage is not None:
         tiles_per_chunk = (R - 1) * (M // chunks // tile_m) * ((N + tile_n - 1) // tile_n)
-        pusher.notify(chunks, GEMM_A2A_FLAG_REGION, tiles_per_chunk if parts == "all" else 0, defer=True)
-        pusher.pull(
-            chunk_bytes,
-            chunks,
-            [pusher.bank_addr(p, epoch) + (rank - p - 1) % R * block for p in pusher.peers],
-            [out.data_ptr() + p * block for p in pusher.peers],
-            GEMM_A2A_FLAG_REGION,
-        )
+        gate = tiles_per_chunk if parts == "all" else 0
+        if push:
+            pusher.push(
+                0,
+                0,
+                chunk_bytes,
+                chunks,
+                0,
+                GEMM_A2A_FLAG_REGION,
+                counter_add=gate,
+                srcs=[stage.data_ptr() + j * block for j in range(R - 1)],
+                dst_offs=[(rank - p - 1) % R * block for p in pusher.peers],
+                defer=True,
+            )
+            pusher.pull(
+                chunk_bytes,
+                chunks,
+                [pusher.bank_addr(rank, epoch) + j * block for j in range(R - 1)],
+                [out.data_ptr() + p * block for p in pusher.peers],
+                GEMM_A2A_FLAG_REGION,
+                local=True,
+            )
+        else:
+            pusher.notify(chunks, GEMM_A2A_FLAG_REGION, gate, defer=True)
+            pusher.pull(
+                chunk_bytes,
+                chunks,
+                [pusher.bank_addr(p, epoch) + (rank - p - 1) % R * block for p in pusher.peers],
+                [out.data_ptr() + p * block for p in pusher.peers],
+                GEMM_A2A_FLAG_REGION,
+            )
     if parts != "comm":
         _require_module().gemm_a2a(
             a,
