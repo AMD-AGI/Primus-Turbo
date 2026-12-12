@@ -54,6 +54,8 @@ PIECE_ALIGN = 256
 # a segment boundary drains the pipeline (the next segment's pushes wait for this one's reduce / copies),
 # so cover reduce-scatters up to 1 GiB per rank at R = 4 in one segment; the banks grow only on demand
 DEFAULT_BANK_CAP = 1 << 30
+# per-peer block bytes from which a symmetric out takes the one-hop path
+ONE_HOP_MIN_BYTES = 2 << 20
 MODES = ("push", "pull")
 
 
@@ -186,7 +188,8 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
     def src_of(d):  # this rank's block for rank d
         return xp + (d * M if blocks_in else 0)
 
-    peer_out = _symmetric(group, out) if R > 1 else None
+    # small blocks: the one-hop path's READY round trip costs more than the receiver's copy out of the bank
+    peer_out = _symmetric(group, out) if R > 1 and M > ONE_HOP_MIN_BYTES else None
     if M == 0:
         return out
     if peer_out is not None:
@@ -237,7 +240,8 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
                 [bank(p, e) + _slot(p, rank, R) * S, op + p * M + s0, b, _flag(pusher, rank, sub, p), 8, 0]
                 for p in peers
             ]
-        send.append([src_of(rank) + s0, op + rank * M + s0, b, 0, 0, 0])
+        if src_of(rank) != op + rank * M:
+            send.append([src_of(rank) + s0, op + rank * M + s0, b, 0, 0, 0])
         pusher.xfers(_chunks(chunks, b), send, recv)
         pusher.join()
     return out
