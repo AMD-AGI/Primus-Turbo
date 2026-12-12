@@ -51,7 +51,9 @@ __all__ = [
 # at its base + src * MAX_CHUNKS + c
 AG_SUB, RS_SUB, A2A_SUB, READY_SUB = 0, 1024, 2048, 3072
 PIECE_ALIGN = 256
-DEFAULT_BANK_CAP = 256 << 20
+# a segment boundary drains the pipeline (the next segment's pushes wait for this one's reduce / copies),
+# so cover reduce-scatters up to 1 GiB per rank at R = 4 in one segment; the banks grow only on demand
+DEFAULT_BANK_CAP = 1 << 30
 MODES = ("push", "pull")
 
 
