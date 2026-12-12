@@ -111,14 +111,14 @@
   <tr><td class="l"><code>ep/dispatch.cuh</code></td><td class="l">route；post 的公共部分（count 矩阵、overflow），再调用 <code>post_rows</code>；wait 的 local copy</td></tr>
   <tr><td class="l"><code>ep/wait.cuh</code></td><td class="l">wait_kernel（expand 的公共部分，再调用 <code>expand_rows</code>）、counts、permuted probs</td></tr>
   <tr><td class="l"><code>ep/combine.cuh</code></td><td class="l">combine reduce + post、combine final</td></tr>
-  <tr><td class="l"><code>ep/&lt;arch&gt;/tuning.cuh</code></td><td class="l">该架构的全部调参项：<code>kWaitThreads</code>，wait 的 expand / local copy / combine_final 占多少 CU，<code>kFinalLoops</code>、<code>kFinalTokenRanks</code>、<code>kCopyUnroll</code>、<code>kReduceChunks</code>、<code>kReduceRows</code>、<code>kRedTok</code>、<code>kPostWin</code>、<code>kPhaseTok</code>（gfx950 另有 <code>kProgressFences</code>）</td></tr>
+  <tr><td class="l"><code>ep/&lt;arch&gt;/tuning.cuh</code></td><td class="l">该架构的全部调参项：<code>kWaitThreads</code>，wait 的 expand / local copy / combine_final 占多少 CU，<code>kFinalLoops</code>、<code>kFinalTokenRanks</code>、<code>kCopyUnroll</code>、<code>kReduceChunks</code>、<code>kReduceRows</code>、<code>kRedTok</code>、<code>kPostWin</code>、<code>kPhaseTok</code>、<code>kFinalThreads</code>（gfx950 另有 <code>kProgressFences</code>、<code>kProgressTail</code>）</td></tr>
   <tr><td class="l"><code>ep/&lt;arch&gt;/queues.cuh</code></td><td class="l">队列模型（哪些 queue 服务哪些 rank）和建队列；gfx950 的进度字</td></tr>
   <tr><td class="l"><code>ep/&lt;arch&gt;/post.cuh</code></td><td class="l"><code>post_rows</code>：一个 queue 发哪些行、按什么顺序、怎么通知到达</td></tr>
   <tr><td class="l"><code>ep/&lt;arch&gt;/expand.cuh</code></td><td class="l"><code>expand_rows</code>：wait 怎么判断行已到、怎么拷出</td></tr>
   <tr><td class="l"><code>sdma/arch.cuh</code>、<code>sdma/&lt;arch&gt;/arch.cuh</code></td><td class="l">wave 宽度、等 store、doorbell 前的 release、等待后的 acquire、读写 engine 数据的 load / store</td></tr>
   <tr><td class="l"><code>sdma/&lt;arch&gt;/packets.cuh</code></td><td class="l">SDMA packet 编码（<code>sdma_queue.cuh</code> 按架构 include）</td></tr>
 </table></div>
-<p>基线后来的两个 CU 优化（<code>c8d66b67</code>、<code>fe028ab3</code>：wait 的 expand 和 local copy 用 512 线程的 block，只占 5/8 的 CU）是按 wave32 下每个 CU 16 个 wave 调出来的，合入后只放在 <code>ep/gfx1250/tuning.cuh</code>。gfx950 仍用本报告测过的值（256 线程，wait 和 final 占一半 CU，local copy 不设上限），在 MI355X 上重新调是下一步。合入和拆分之后在 MI355X 上重跑了单测（1、2、4、8 卡和两 rank 共用一张卡全部通过）和 campaign4 的全部 op 级、端到端配置：端到端校验和逐位一致，显存不变，延迟在噪声范围内（±1%），所以本报告的数字仍然适用。调参从 <code>ep/&lt;arch&gt;/tuning.cuh</code> 开始，试过什么记在 <code>agent/historical_experience/&lt;arch&gt;/zero_ep/hip/tips.md</code>。</p>
+<p>基线后来的两个 CU 优化（<code>c8d66b67</code>、<code>fe028ab3</code>：wait 的 expand 和 local copy 用 512 线程的 block，只占 5/8 的 CU）是按 wave32 下每个 CU 16 个 wave 调出来的，合入后只放在 <code>ep/gfx1250/tuning.cuh</code>；gfx950 在 MI355X 上另外调过，见 6.4。合入和拆分之后（调参之前）在 MI355X 上重跑了单测（1、2、4、8 卡和两 rank 共用一张卡全部通过）和 campaign4 的全部 op 级、端到端配置：端到端校验和逐位一致，显存不变，延迟在噪声范围内（±1%），所以本报告的数字仍然适用。调参从 <code>ep/&lt;arch&gt;/tuning.cuh</code> 开始，试过什么记在 <code>agent/historical_experience/&lt;arch&gt;/zero_ep/hip/tips.md</code>。</p>
 <div class="scroll"><table>
   <tr><th class="l">差异</th><th class="l">gfx1250（不变）</th><th class="l">gfx950</th></tr>
   <tr><td>packet</td><td class="l">SDMA 7.x：COPY_LINEAR 带 npd 和 src/dst cache policy，FENCE / POLL 带 L2 policy 和 cpv，ATOMIC 带 cache policy</td><td class="l">SDMA 4.4（vega10 / sdma_v4_4_2 头文件）：COPY_LINEAR 头 <code>op=1</code>、DW2=0；FENCE 头 <code>op=5</code>；POLL_REGMEM <code>op=8 | func&lt;&lt;28 | mem_poll</code>；ATOMIC <code>op=10 | ADD64(47)&lt;&lt;25</code>；都没有 cache-policy 位。仍然是紧凑排列，不用 0 dword 填充</td></tr>
@@ -162,11 +162,11 @@
   <div class="arrow">→</div>
   <div class="step"><span class="who sdma">SDMA · 每 peer 1 个 queue</span><b>按 token 顺序发行</b>按 token 顺序走本 queue 负责的 token，每个 token 发给它在 g 上的第一个 entry，位置取自本 rank 的元数据。每走 256 个 token 敲一次 doorbell</div>
   <div class="arrow">→</div>
-  <div class="step"><span class="who sdma">SDMA · 4 次</span><b>进度 FENCE</b>每走完约 1/4 的 token，FENCE 写 <code>gen&lt;&lt;24 | 已走过的 token 数</code>；最后一次一定写，所以每次使用都会覆盖进度字</div>
+  <div class="step"><span class="who sdma">SDMA · 4 + 3 次</span><b>进度 FENCE</b>每走完约 1/4 的 token，FENCE 写 <code>gen&lt;&lt;24 | 已走过的 token 数</code>；最后 1/4 里在剩余步数减半处再写 3 次（<code>kProgressTail</code>，见 6.4）。最后一次一定写，所以每次使用都会覆盖进度字</div>
   <div class="arrow">→</div>
   <div class="step"><span class="who cu">CU · wait</span><b>边收边拷</b>各来源的 token 交错分给各个 wave；某个 token 的 queue 进度越过它之后，就把它拷进所有 entry</div>
 </div>
-<p>进度 FENCE 很贵：每个约占 engine 4–7 µs。实测每个 queue 2/4/8/32 次时，四个算子合计分别为 5322/5314/5387/5577 µs，所以选 4 次。按 expert 顺序发送时，进度字无法对应到接收方的处理顺序，所以 gfx950 改为按 token 顺序发送；gfx1250 仍按原来的 expert 顺序加 walk 分组。</p>
+<p>进度 FENCE 很贵：每个约占 engine 4–7 µs。实测每个 queue 2/4/8/32 次时，四个算子合计分别为 5322/5314/5387/5577 µs，所以选 4 次；调参时又在最后一段加了 3 次（6.4）。按 expert 顺序发送时，进度字无法对应到接收方的处理顺序，所以 gfx950 改为按 token 顺序发送；gfx1250 仍按原来的 expert 顺序加 walk 分组。</p>
 
 <h3>3.5 一致性：验证了什么</h3>
 <p>MI355X 有 8 个 XCD，每个 XCD 一个 L2。我写了针对性的实验（都在 <code>sdma_smoke.cu</code> 或附带的测试脚本里），确认了哪些行为成立：</p>
@@ -220,7 +220,7 @@
   <tr><td>ZeroEP vs DeepEP 80 CU</td><td class="good">−25.7%</td><td class="good">−26.1%</td><td class="good">−20.7%</td><td class="good">−20.5%</td></tr>
   <tr><td>SDMA 全互发下限（4 × 每算子）</td><td>3860</td><td>1950</td><td>≈ 6090*</td><td>≈ 3040*</td></tr>
 </table></div>
-<p class="note">* EP4 的下限按实测的 59.6 GB/s/链路和每链路约 90.7 MB（T=8192）估算。</p>
+<p class="note">* EP4 的下限按实测的 59.6 GB/s/链路和每链路约 90.7 MB（T=8192）估算。本节和第 5 节的 ZeroEP 数字是调参前测的；调参后每个配置都不慢（6.4）。</p>
 <p>EP8、T=8192 时每个算子的耗时（µs）：</p>
 <div class="legend"><span style="--sw: var(--zero)">ZeroEP</span><span style="--sw: var(--deep)">DeepEP 80 CU</span></div>
 <div class="bars">
@@ -319,7 +319,7 @@
 </table></div>
 <p>结论：</p>
 <ul>
-  <li><b>gfx950 上 ZeroEP 的 CU 用量与 DeepEP 80 CU 持平，时间短约 25%。</b>DeepEP 的 dispatch / combine kernel 在搬运期间占 80 个 CU（128 CU 配置下占 128 个），permute / unpermute 铺满整卡。ZeroEP 的发包 kernel（dispatch_kernel 占 32 个 block，replay_kernel 占 7 个）几乎不占 CU；它的 CU 时间几乎全花在等待加拷出和 combine 的规约上。</li>
+  <li><b>调参前，gfx950 上 ZeroEP 的 CU 用量与 DeepEP 80 CU 持平，时间短约 25%；调参后少 11%（6.4）。</b>DeepEP 的 dispatch / combine kernel 在搬运期间占 80 个 CU（128 CU 配置下占 128 个），permute / unpermute 铺满整卡。ZeroEP 的发包 kernel（dispatch_kernel 占 32 个 block，replay_kernel 占 7 个）几乎不占 CU；它的 CU 时间几乎全花在等待加拷出和 combine 的规约上。</li>
   <li><b>wait 和 final 大部分时间在自旋。</b>上限降到 64 时只慢 7%，说明一半 CU 就够；剩下的 CU 理论上可以让给另一条 stream 上的 GEMM，但这一点没有测过。</li>
 </ul>
 
@@ -347,8 +347,8 @@
   <tr><th class="l"></th><th class="l">MI455X（gfx1250，EP4）</th><th class="l">MI355X（gfx950，EP8 / EP4）</th></tr>
   <tr><td>SDMA engine</td><td class="l">每条链路都推荐全部 16 个 engine，16 个 queue 都发给所有接收方</td><td class="l">每条链路 1 个推荐的偶数 engine；奇数 engine 用不了；每个 engine 8 个用户 queue，所有进程共享；每个 peer 1 个 queue</td></tr>
   <tr><td>带宽</td><td class="l">一个算子约 300 µs（T=8192），搬运不是主要瓶颈</td><td class="l">每链路约 60 GB/s，一个算子 ≥ 965 µs（EP8 T=8192 的下限），两边都受链路限制</td></tr>
-  <tr><td>wait</td><td class="l">按 queue 的 walk 顺序到达，边收边拷；行宽不是 256 B 整数倍时等全部到齐再拷</td><td class="l">按 token 顺序发送，每个 queue 4 次进度 FENCE；读 engine 写入的数据走 <code>sc1</code>，行宽不对齐也能边收边拷</td></tr>
-  <tr><td>CU</td><td class="l">ZeroEP 每层 268 CU·ms，DeepEP 160 CU 为 311（−14%）</td><td class="l">ZeroEP 706 CU·ms，DeepEP 80 CU 为 703、128 CU 为 963；等待 kernel 只占一半 CU</td></tr>
+  <tr><td>wait</td><td class="l">按 queue 的 walk 顺序到达，边收边拷；行宽不是 256 B 整数倍时等全部到齐再拷</td><td class="l">按 token 顺序发送，每个 queue 4 + 3 次进度 FENCE；读 engine 写入的数据走 <code>sc1</code>，行宽不对齐也能边收边拷</td></tr>
+  <tr><td>CU</td><td class="l">ZeroEP 每层 268 CU·ms，DeepEP 160 CU 为 311（−14%）</td><td class="l">ZeroEP 626 CU·ms（调参前 706），DeepEP 80 CU 为 703、128 CU 为 963；wait 用 16 个 wave 的 block 占 3/8 的 CU，final 占一半</td></tr>
   <tr><td>DeepEP 配置</td><td class="l">160 CU，stage 0（MI455X 上最快）</td><td class="l">80 CU，stage 1（Primus 的 MI355X DeepSeek-V3 配置）；160 CU 在 EP8 上 fault；128 CU 只快 1.7%</td></tr>
   <tr><td>收益</td><td class="l">op 级 −33%，整步 −2.3%</td><td class="l">op 级 −25.7%，整步 −7.9%：EP 通信在 step 里占比更大</td></tr>
   <tr><td>显存</td><td class="l">+1.4–2.0 GiB（combine 1.75 GiB）</td><td class="l">+5 GiB（EP8 时 combine 为 3.5 GiB）</td></tr>
