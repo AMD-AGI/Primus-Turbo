@@ -18,8 +18,17 @@ import flydsl.expr.math as fmath
 from flydsl._mlir.dialects import vector as _vector
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import arith, const_expr, range_constexpr
+from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.utils.arith import ArithValue
 
+from primus_turbo.flydsl.deep_ep.common import SYS_STORE, _uniform_i64
+from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
+    TDM_REDO_MAX,
+    TDM_REDO_TICKS,
+    _tdm_load_checked,
+    _tdm_pass_done,
+    _tdm_store,
+)
 from primus_turbo.flydsl.mega.gfx1250.prims import (
     CPOL_DEVICE_STREAM,
     CPOL_SYSTEM_STREAM,
@@ -98,6 +107,24 @@ def same_rank_order(expert_ids, topk_position, num_experts_per_rank):
     return same_rank_position, num_same_rank_routes
 
 
+@ASTRewriter.transform
+def _tdm_send_row(row_lds, src_addr, dst_addr, num_bytes: int):
+    """One row from ``src_addr`` to a peer's ``dst_addr`` through the warp's LDS row buffer ``row_lds`` with TDM, a
+    load then a system-scope store, both done on return. A queue eviction can drop queued TDM ops, so a pass that
+    took long enough to have been evicted moves the row again (DeepEP's ``TDM_REDO_TICKS``): nobody reads the row
+    before its expert's flag, so moving it twice is harmless."""
+    moved = fx.Int32(0)
+    passes = fx.Int32(0)
+    while moved == fx.Int32(0):
+        start = read_clock()
+        tdm_ops.tensor_wait(0)
+        _tdm_load_checked(row_lds, src_addr, num_bytes, False, False)
+        _tdm_store(row_lds, dst_addr, num_bytes, cache_policy=SYS_STORE)
+        tdm_ops.tensor_wait(0)
+        passes = passes + fx.Int32(1)
+        moved = _tdm_pass_done(start, passes, TDM_REDO_TICKS, TDM_REDO_MAX, True)
+
+
 def is_primary_route(expert_ids, topk_position, num_experts_per_rank):
     """Return whether the route is first to its rank; only ids < 0 count as invalid, callers bound the top."""
     same_rank_position, _ = same_rank_order(expert_ids, topk_position, num_experts_per_rank)
@@ -125,8 +152,14 @@ def dispatch_bf16_tile(
     block_threads: int = _BLOCK_THREADS,
     experts_per_publish: int = 1,
     scale_res: Optional[ArithValue] = None,
+    input_ptr: Optional[ArithValue] = None,
+    row_lds: Optional[ArithValue] = None,
 ):
     """Push this block's chunk of every expert's task to one dst rank, in ascending expert order.
+
+    With ``row_lds`` (the LDS address of one ``hidden_bytes`` row buffer per warp) and ``input_ptr`` (the input's
+    address), the token rows move with TDM (:func:`_tdm_send_row`) instead of a warp copy: on gfx1250 a CU copy
+    to a peer GPU is much slower.
 
     ``experts_per_publish`` experts share one store retire + barrier before their flags go out (in
     ascending order, so the single-flag wait still holds); it must divide ``num_experts_per_rank``.
@@ -154,9 +187,22 @@ def dispatch_bf16_tile(
     )
     dispatch_flag_ptr = workspace.get_dispatch_flag_ptr()
 
+    tdm = row_lds is not None
+    assert not tdm or input_ptr is not None, "the TDM path reads the input by address"
+    if tdm:
+        # TDM ops are issued and waited per hardware wave, so each wave is a copy unit with its own LDS row buffer:
+        # the two waves of a 64-lane warp sharing one would store a row the other had already overwritten
+        num_warps = block_threads // WAVE
+        row_stride = num_chunks * num_warps
     block_dst_rank = block_index % fx.Int32(num_ranks)
     chunk_index = block_index // fx.Int32(num_ranks)
-    warp_id = chunk_index * fx.Int32(num_warps) + thread_index // fx.Int32(_WARP)
+    unit_lanes = WAVE if tdm else _WARP
+    warp_id = chunk_index * fx.Int32(num_warps) + thread_index // fx.Int32(unit_lanes)
+    warp_row_lds = (
+        _readfirstlane_i32(row_lds + (thread_index // fx.Int32(unit_lanes)) * fx.Int32(hidden_bytes))
+        if const_expr(tdm)
+        else None
+    )
 
     # ascending expert order: flag[g] complete implies every expert <= g landed (single-flag wait)
     for expert_group in range(fx.Int32(num_experts_per_rank // experts_per_publish)):
@@ -178,16 +224,27 @@ def dispatch_bf16_tile(
                     vec_width=1,
                     dtype=fx.T.i32,
                 )
-                # dst = peer dispatch_token_buffer row of this recv token, src = local input; offsets in i32 words
-                copy_warp(
-                    token_buffer_address,
-                    input_res,
-                    hidden_bytes,
-                    dst_off=(fx.Int32(recv_token_base) + token_idx) * fx.Int32(hidden_i32),
-                    src_off=token_idx * fx.Int32(hidden_i32),
-                    load_cache_modifier=CPOL_DEVICE_STREAM,  # read data produced by the same agent
-                    store_cache_modifier=CPOL_SYSTEM_STREAM,
-                )
+                # dst = peer dispatch_token_buffer row of this recv token, src = local input
+                if const_expr(tdm):
+                    _tdm_send_row(
+                        warp_row_lds,
+                        _uniform_i64(input_ptr + cast(token_idx, fx.T.i64) * fx.Int64(hidden_bytes)),
+                        _uniform_i64(
+                            token_buffer_address
+                            + cast(fx.Int32(recv_token_base) + token_idx, fx.T.i64) * fx.Int64(hidden_bytes)
+                        ),
+                        hidden_bytes,
+                    )
+                else:
+                    copy_warp(
+                        token_buffer_address,
+                        input_res,
+                        hidden_bytes,
+                        dst_off=(fx.Int32(recv_token_base) + token_idx) * fx.Int32(hidden_i32),
+                        src_off=token_idx * fx.Int32(hidden_i32),
+                        load_cache_modifier=CPOL_DEVICE_STREAM,  # read data produced by the same agent
+                        store_cache_modifier=CPOL_SYSTEM_STREAM,
+                    )
                 if const_expr(mx):
                     copy_warp(
                         scale_buffer_address,
@@ -197,8 +254,11 @@ def dispatch_bf16_tile(
                         src_off=token_idx * fx.Int32(scale_i32),
                         load_cache_modifier=CPOL_DEVICE_STREAM,
                         store_cache_modifier=CPOL_SYSTEM_STREAM,
+                        warp=unit_lanes,
                     )
 
+        if const_expr(tdm):
+            tdm_ops.tensor_wait(0)
         wait_mem_all()
         fx.gpu.barrier()
         if thread_index == fx.Int32(0):
