@@ -74,17 +74,17 @@ __global__ __launch_bounds__(Cfg::kThreads, 1) void zero_gemm_kernel(const bf16 
 - `for_each_chunk` 是唯一的遍历：每个线程每次取一行里的 8 列（16 B），一个 wave 覆盖一整行 512 B，写回连续。
 - 行对齐 16 B（`ldc % 8 == 0`、基址 16 B 对齐）且 8 列都在 `n_valid` 内时整块写，否则按 bf16x2 逐对写（N 是偶数）。
 - `StageSignalEpilogue`（RS peer tile）：system scope 写 staging（每块两次 8 B）→ `wait_mem_all` → barrier → thread 0 对该 chunk 的 counter 做 system scope `atomic_add 1`（counters 为空则不计数）。
-- `AddPartialsEpilogue`（RS own tile）：前 `R-1` 个线程各等一个 peer 的 flag `flags[src * chunks + chunk] >= epoch`（epoch 为 0 不等）→ barrier → system scope 读 bank 里每个 peer 的 partial（每块两次 8 B），fp32 相加后写 out。本 rank 的 partial 先取整成 bf16（和 peer 的 partial 一样）。
+- `AddPartialsEpilogue`（RS own tile）：前 `R-1` 个线程各等一个 peer 的 flag `flags[src * 64 + chunk] >= epoch`（epoch 为 0 不等）→ barrier → system scope 读 bank 里每个 peer 的 partial（每块两次 8 B），fp32 相加后写 out。本 rank 的 partial 先取整成 bf16（和 peer 的 partial 一样）。
 
 ### Schedule（tile 顺序，照搬 FlyDSL）
 
 - `GroupedSchedule`：GROUP_M 超块（`group_m` 个 m-block 一组，组内 m 最快）。
-- `AgSchedule`（FlyDSL `ag_gemm_kernel.py` 的 `HEAD == 0` 分支）：先算本 rank 的 m-block，再按 chunk 依次算 peer `rank+1, rank+2, ...`。`seg_swizzle`（N ≤ 8192 时默认开）让 GROUP_M 不跨到达段。peer tile 的 A 行来自 bank 的 `src * M + row`，等 `flags[src * chunks + chunk] >= epoch`（thread 0 spin + barrier）。C 行是 `src * M + row`。
+- `AgSchedule`（FlyDSL `ag_gemm_kernel.py` 的 `HEAD == 0` 分支）：先算本 rank 的 m-block，再按 chunk 依次算 peer `rank+1, rank+2, ...`。`seg_swizzle`（N ≤ 8192 时默认开）让 GROUP_M 不跨到达段。peer tile 的 A 行来自 bank 的 `src * M + row`，等 `flags[src * 64 + chunk] >= epoch`（thread 0 spin + barrier）。C 行是 `src * M + row`。
 - `RsSchedule`（FlyDSL `_launch_rs_sdma`）：先按 chunk 算所有 peer 的 tile（staging slot s 对应 rank `rank+1+s`），再按 chunk 算自己的 tile，每个 chunk 内 GROUP_M。A 行是 `dst * M + row`。
 
 ### Python 层
 
-- Heap 布局（每个 rank 相同）：`[6 × 2^15 个 int64 flag][bank 0][bank 1]`；`AG_FLAG_REGION = 0`、`RS_FLAG_REGION = 1`、`AG_HEAD_FLAG_REGION = 2`；bank 按 64 KB 对齐。第 e 次调用用 bank `e & 1`，flag 写成 e，等待条件 `flag >= e`。SymmetricMemory 创建时清零。
+- Heap 布局（每个 rank 相同）：`[6 × 2^15 个 int64 flag][bank 0][bank 1]`；`AG_FLAG_REGION = 0`、`RS_FLAG_REGION = 1`、`AG_HEAD_FLAG_REGION = 2`；bank 按 64 KB 对齐。第 e 次调用用 bank `e & 1`，flag 写成 e，等待条件 `flag >= e`。SymmetricMemory 创建时清零。piece `(src, c)` 的 flag 在 `src * MAX_CHUNKS + c`（`MAX_CHUNKS = 64`，C++ 里是 `kMaxChunks` / `flag_slot`），与本次调用的 `chunks` 无关：以前是 `src * chunks + c`，R ≥ 3 时领先一次调用、`chunks` 不同的 rank 会写到慢 rank 正在等的另一个 `(src, c)` 上，让它提前读 bank（`check_flag_alias` 在 4 卡上确定性复现过，hip 和 flydsl 都中）。HIP、FlyDSL（`_ag_tile`、`gemm_rs_sdma`，以及共用这两个 kernel 的 host `sdma` 路径）一起改。
 - `get_zero_workspace` 按需几何扩容（先分配新的再释放旧的），graph capture 期间扩容会报错。
 - `ZeroPusher` 记录 epoch，并负责 post / join。HIP 和 FlyDSL 两个后端共用同一个 pusher，所以可以在一个 group 上混用（测试 `--backend mixed`）。
 - **计数器修复**：SDMA 的 POLL 判断的是 counter 的低 32 位 `== counter_target`，一次 post 的所有 chunk 用同一个目标值。原 FlyDSL pusher 的 64 个 counter 共用一份累计值，且目标取 `counts[0]`。同一个 group 上前后两次 RS 的 `chunks` 不同（例如测试里先 1 后 2）时，各个 counter 的累计值不再相等，后面的 POLL 永远等不到。现在每种 `chunks` 一组独立的 counter（`ZeroPusher.counters(chunks)`），同组内每次调用每个 counter 加同样的数，所以始终相等；累计值接近 2^32 时换一组新的。FlyDSL 的 RS kernel 不管 `parts` 都会给 counter 加数，所以 FlyDSL 的 `parts="gemm"` 改为传一个临时 counter。

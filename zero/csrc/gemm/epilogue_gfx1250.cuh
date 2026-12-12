@@ -130,16 +130,16 @@ struct StageSignalEpilogue {
 // to bf16, like the peers' partials.
 struct AddPartialsEpilogue {
     const bf16     *bank;  // [R * M, N]: rank src's partial of this rank's rows at row src * M
-    const uint64_t *flags; // flag (src, chunk) at src * chunks + chunk
+    const uint64_t *flags; // flag (src, chunk) at flag_slot(src, chunk)
     uint64_t        epoch; // the call's flag value; 0: no waiting
-    int             M, N, R, rank, chunks;
+    int             M, N, R, rank;
 
     template <class Cfg>
     __device__ __forceinline__ void apply(const typename Cfg::CStage &cs, const TileWork &w) const {
         const int peers = R - 1;
         if (epoch != 0 && (int) threadIdx.x < peers)
-            sdma::spin_until_ge(flags, (rank + 1 + (int) threadIdx.x) % R * chunks + w.chunk, epoch,
-                                "zero_gemm_rs");
+            sdma::spin_until_ge(flags, flag_slot((rank + 1 + (int) threadIdx.x) % R, w.chunk),
+                                epoch, "zero_gemm_rs");
         __syncthreads();
         const bool vec = rows_vec_aligned(w.c, w.ldc) && rows_vec_aligned(bank, N);
         for_each_chunk<Cfg>(cs, [&](int r, int c, const u32x4 &v) {

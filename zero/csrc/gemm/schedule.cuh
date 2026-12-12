@@ -66,7 +66,7 @@ template <class Cfg> struct GroupedSchedule {
 template <class Cfg> struct AgSchedule {
     const bf16     *a;     // [M, K] this rank's rows
     const bf16     *bank;  // [R * M, K] this rank's bank
-    const uint64_t *flags; // flag (src, chunk) at src * chunks + chunk
+    const uint64_t *flags; // flag (src, chunk) at flag_slot(src, chunk)
     uint64_t        epoch; // the call's flag value; 0: no waiting
     bf16           *c;
     int             M, N, K, R, rank, chunks, group_m;
@@ -122,7 +122,7 @@ template <class Cfg> struct AgSchedule {
         if (w.own || epoch == 0)
             return;
         if (threadIdx.x == 0)
-            sdma::spin_until_ge(flags, w.rank * chunks + w.chunk, epoch, "zero_ag_gemm");
+            sdma::spin_until_ge(flags, flag_slot(w.rank, w.chunk), epoch, "zero_ag_gemm");
         __syncthreads();
     }
 };

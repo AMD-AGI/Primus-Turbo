@@ -136,7 +136,7 @@ void gemm_rs(const RsGemmArgs &g, const GemmTile &tile, hipStream_t stream) {
                                 tile.group_m};
         const RsEpilogue      e{
                  {g.counters},
-                 {static_cast<const bf16 *>(g.bank), g.flags, g.epoch, g.M, g.N, g.R, g.rank, g.chunks}};
+                 {static_cast<const bf16 *>(g.bank), g.flags, g.epoch, g.M, g.N, g.R, g.rank}};
         launch<Cfg>(s, e, g.b, g.N, g.K, stream);
     });
 }

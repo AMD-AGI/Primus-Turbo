@@ -20,6 +20,7 @@ import pytest
 import torch
 
 from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.zero.collective_gemm import MAX_CHUNKS
 
 
 def _module():
@@ -151,8 +152,11 @@ def test_gemm_rejects(M, N, K, tile, match):
 
 
 def _flags(R, chunks, epoch):
-    """Every (src, chunk) flag already raised to ``epoch``: the launch must not wait."""
-    return torch.full((R * chunks,), epoch, dtype=torch.int64, device="cuda")
+    """Every (src, chunk) flag, at src * MAX_CHUNKS + chunk, already raised to ``epoch`` and the other
+    slots 0: the launch must not wait, and waits forever on a slot of another layout."""
+    flags = torch.zeros(R, MAX_CHUNKS, dtype=torch.int64, device="cuda")
+    flags[:, :chunks] = epoch
+    return flags.view(-1)
 
 
 @pytest.mark.parametrize("tile", TILES, ids=TILE_IDS)

@@ -24,6 +24,9 @@ namespace primus_turbo::zero_collective {
 
 constexpr int kMaxPeers  = 7;
 constexpr int kMaxQueues = 16;
+// Also the stride of the GEMMs' flags, (src, c) at src * kMaxChunks + c: a slot depends on no
+// call's chunk count, so a call raising its flags while a peer still waits in an earlier call with
+// another chunk count cannot raise the flag of a different piece the peer waits for.
 constexpr int kMaxChunks = 64;
 
 struct Push {
@@ -88,7 +91,7 @@ void gemm(const void *a, const void *b, void *c, int M, int N, int K, const Gemm
 
 // ZeroAG + GEMM: out [R * M, N] = all_gather(a) @ b^T, rank-major rows. Rank src's rows arrive in
 // this rank's bank at row src * M in `chunks` pieces (post: chunk_bytes = M / chunks rows), piece
-// (src, c) followed by its flag at flags[src * chunks + c]; a tile on rank src's piece c waits
+// (src, c) followed by its flag at flags[src * kMaxChunks + c]; a tile on rank src's piece c waits
 // until that flag is at least `epoch` (0: no waiting, for benchmarks).
 struct AgGemmArgs {
     const void     *a;    // [M, K] this rank's rows
@@ -106,8 +109,8 @@ void ag_gemm(const AgGemmArgs &args, const GemmTile &tile, hipStream_t stream);
 // rank rank + 1 + s go to stage slot s; the tiles of row chunk c (M / chunks rows) of every peer
 // add 1 each to counters[c] once visible at system scope (a post gated on counters copies the
 // chunk). The partial of rank src arrives in this rank's bank at row src * M, chunk c followed by
-// its flag at flags[src * chunks + c]; an own tile of chunk c waits until those flags are at least
-// `epoch` (0: no waiting) and adds the partials.
+// its flag at flags[src * kMaxChunks + c]; an own tile of chunk c waits until those flags are at
+// least `epoch` (0: no waiting) and adds the partials.
 struct RsGemmArgs {
     const void     *a;     // [R * M, K]
     const void     *b;     // [N, K]

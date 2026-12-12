@@ -18,6 +18,7 @@
 // and an Epilogue.
 #pragma once
 
+#include "collective/zero_collective.h"
 #include "gemm/hk_gfx1250.cuh"
 
 namespace primus_turbo::zero_collective::gemm_tile {
@@ -77,5 +78,10 @@ struct TileWork {
     int     rank;  // ag: whose rows it multiplies; rs: on which rank its rows are reduced
     bool    own;   // ag / rs: the rows are this rank's
 };
+
+// The flag of rank src's piece `chunk` (the post's flag[j] + 8 c with flag[j] at src * kMaxChunks).
+__host__ __device__ __forceinline__ int flag_slot(int src, int chunk) {
+    return src * kMaxChunks + chunk;
+}
 
 } // namespace primus_turbo::zero_collective::gemm_tile

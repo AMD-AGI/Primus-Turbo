@@ -48,7 +48,9 @@ EB = 2  # bf16
 # Heap layout, identical on every rank: [NUM_FLAG_REGIONS x FLAGS_PER_REGION int64 flags][bank 0][bank 1].
 # Call e uses bank e & 1 and raises flags to e; waiters spin until flag >= e. A rank's call e cannot
 # finish before every peer has produced its call-e data, so when a rank starts call e + 2 every peer
-# has finished call e and bank e & 1 is free again.
+# has finished call e and bank e & 1 is free again. The flag of piece (src, c) is at
+# src * MAX_CHUNKS + c whatever the call's chunk count: a peer one call ahead with another count must
+# not raise the flag of a different piece than the one it sends.
 FLAGS_PER_REGION = 1 << 15
 NUM_FLAG_REGIONS = 6
 FLAG_REGION_BYTES = FLAGS_PER_REGION * 8
@@ -203,9 +205,10 @@ class ZeroPusher:
     ) -> None:
         """Post, on the current stream, ``chunks`` pieces of ``chunk_bytes`` to every peer: piece ``c`` for
         peer ``j`` (rank + 1 + j) from ``src + j * src_peer_stride + c * chunk_bytes`` to the peer's bank at
-        ``dst_off + c * chunk_bytes``, then the epoch into the peer's flag ``rank * chunks + c`` of
+        ``dst_off + c * chunk_bytes``, then the epoch into the peer's flag ``rank * MAX_CHUNKS + c`` of
         ``region``. ``counter_add`` > 0: piece ``c`` waits until ``counters(chunks)[c]`` has grown by that
         much, which the GEMM after this post must do for every chunk."""
+        assert 1 <= chunks <= MAX_CHUNKS
         if not self.peers:
             return
         counters, target = 0, 0
@@ -224,7 +227,7 @@ class ZeroPusher:
             src_peer_stride,
             chunk_bytes,
             [self.bank_addr(p, self.epoch) + dst_off for p in self.peers],
-            [self.flag_addr(p, region) + self.rank * chunks * 8 for p in self.peers],
+            [self.flag_addr(p, region) + self.rank * MAX_CHUNKS * 8 for p in self.peers],
             counters,
             target,
             self.epoch,
@@ -329,7 +332,7 @@ def zero_ag_gemm(
     R, rank = group.size(), group.rank()
     tile = _tile(tile, group_m)
     assert M % (chunks * tile[0]) == 0, f"M={M} must be a multiple of chunks * tile_m = {chunks * tile[0]}"
-    assert R * chunks <= FLAGS_PER_REGION and chunks <= MAX_CHUNKS
+    assert 1 <= chunks <= MAX_CHUNKS and R * MAX_CHUNKS <= FLAGS_PER_REGION
     if out is None:
         out = torch.empty(R * M, N, dtype=a.dtype, device=a.device)
 
@@ -387,7 +390,7 @@ def zero_gemm_rs(
     if chunks is None:
         chunks = default_rs_chunks(M, K, tile_m)
     assert M % (chunks * tile_m) == 0, f"M={M} must be a multiple of chunks * tile_m = {chunks * tile_m}"
-    assert R * chunks <= FLAGS_PER_REGION and chunks <= MAX_CHUNKS
+    assert 1 <= chunks <= MAX_CHUNKS and R * MAX_CHUNKS <= FLAGS_PER_REGION
     if out is None:
         out = torch.empty(M, N, dtype=a.dtype, device=a.device)
 
