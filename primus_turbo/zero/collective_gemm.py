@@ -34,12 +34,15 @@ The FlyDSL backend (``primus_turbo.flydsl.fused_collective_gemm.gfx1250.zero_col
 its GEMM over the same workspace and pusher, so both backends may be mixed on one group.
 """
 
+import functools
 from typing import Optional, Sequence
 
 import torch
 import torch.distributed as dist
 
 __all__ = [
+    "default_a2a_gemm_chunks",
+    "default_gemm_a2a_chunks",
     "default_rs_chunks",
     "gemm_tiles",
     "get_zero_pusher",
@@ -331,6 +334,15 @@ def _tile(tile: Optional[Sequence[int]], group_m: int) -> list:
     return [*tile, group_m]
 
 
+@functools.lru_cache(maxsize=None)
+def _device_cus(device: int) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _num_cus() -> int:
+    return _device_cus(torch.cuda.current_device())
+
+
 def _check_operands(a: torch.Tensor, b: torch.Tensor):
     assert a.dtype == b.dtype == torch.bfloat16, f"bf16 operands expected, got {a.dtype} and {b.dtype}"
     assert a.dim() == b.dim() == 2 and a.shape[1] == b.shape[1], f"a {tuple(a.shape)}, b {tuple(b.shape)}"
@@ -363,6 +375,27 @@ def default_rs_chunks(M: int, K: int, tile_m: int = 256) -> int:
     while chunks > 1 and M % (chunks * tile_m):
         chunks -= 1
     return chunks
+
+
+def _fit_chunks(chunks: int, M: int, tile_m: int) -> int:
+    chunks = min(chunks, MAX_CHUNKS)
+    while chunks > 1 and M % (chunks * tile_m):
+        chunks -= 1
+    return chunks
+
+
+def default_a2a_gemm_chunks(M: int, N: int, tile: Sequence[int]) -> int:
+    """Pieces per peer of ``zero_a2a_gemm``: 2 when the tiles fit one wave on the device (every tile needs
+    every peer's piece, so more pieces only add per-piece fences), else 8 so the first wave starts on an
+    early piece; lowered until ``M`` splits into whole ``tile_m`` blocks per chunk."""
+    tiles = (M // tile[0]) * -(-N // tile[1])
+    return _fit_chunks(2 if tiles <= _num_cus() else 8, M, tile[0])
+
+
+def default_gemm_a2a_chunks(M: int, tile_m: int = 256) -> int:
+    """Copies per peer of ``zero_gemm_a2a``: 4, lowered until ``M`` splits into whole ``tile_m`` blocks
+    per chunk."""
+    return _fit_chunks(4, M, tile_m)
 
 
 def zero_ag_gemm(
@@ -505,7 +538,7 @@ def zero_a2a_gemm(
     for rank ``d``; ``b`` ``[N, R * K]`` with rank ``src``'s columns at ``src * K``. The result ``[M, N]``
     is ``A @ b.T`` where ``A``'s columns ``[src * K, (src + 1) * K)`` are rank ``src``'s rows
     ``[rank * M, (rank + 1) * M)``. ``chunks`` pieces per peer (``M`` a multiple of ``chunks * tile_m``,
-    ``K`` of ``tile_k``; None picks ``default_rs_chunks``).
+    ``K`` of ``tile_k``; None picks ``default_a2a_gemm_chunks``).
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the GEMM alone with no waiting (the peers'
     columns are whatever the bank holds), ``"comm"`` only the pushes, ``"nowait"`` both with no waiting
@@ -519,7 +552,7 @@ def zero_a2a_gemm(
     M = rows // R
     tile = _tile(tile, group_m)
     if chunks is None:
-        chunks = default_rs_chunks(M, K, tile[0])
+        chunks = default_a2a_gemm_chunks(M, N, tile)
     assert M % (chunks * tile[0]) == 0, f"M={M} must be a multiple of chunks * tile_m = {chunks * tile[0]}"
     assert 1 <= chunks <= MAX_CHUNKS and R * MAX_CHUNKS <= FLAGS_PER_REGION
     if out is None:
@@ -572,8 +605,8 @@ def zero_gemm_a2a(
     sequence for this rank's heads): ``a`` ``[M, K]`` per rank, ``b`` ``[R * N, K]`` whose row block ``d``
     makes the columns bound for rank ``d``. The result ``[R * M, N]`` holds rank ``src``'s
     ``(a @ b.T)[:, rank * N:(rank + 1) * N]`` at row ``src * M``. ``chunks`` copies per peer (``M`` a
-    multiple of ``chunks * tile_m``; None picks ``default_rs_chunks``), each started by its engine as
-    soon as the GEMM has finished that row chunk of every peer's columns.
+    multiple of ``chunks * tile_m``; None picks ``default_gemm_a2a_chunks``), each started by its engine
+    as soon as the GEMM has finished that row chunk of every peer's columns.
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the GEMM alone with no counting and no
     receiving, ``"comm"`` only the copies, not gated on the GEMM, ``"nowait"`` both, the copies not gated
@@ -581,13 +614,13 @@ def zero_gemm_a2a(
     assert parts in ("all", "gemm", "comm", "nowait")
     a, b = _check_operands(a, b)
     R, rank = group.size(), group.rank()
-    (M, K), NR = a.shape, b.shape[0]
+    M, NR = a.shape[0], b.shape[0]
     assert NR % R == 0, f"b has {NR} rows, not a multiple of {R} ranks"
     N = NR // R
     tile = _tile(tile, group_m)
     tile_m, tile_n = tile[0], tile[1]
     if chunks is None:
-        chunks = default_rs_chunks(M, K, tile_m)
+        chunks = default_gemm_a2a_chunks(M, tile_m)
     assert M % (chunks * tile_m) == 0, f"M={M} must be a multiple of chunks * tile_m = {chunks * tile_m}"
     assert 1 <= chunks <= MAX_CHUNKS and R * MAX_CHUNKS <= FLAGS_PER_REGION
     if out is None:

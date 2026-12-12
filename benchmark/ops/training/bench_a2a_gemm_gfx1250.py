@@ -85,7 +85,7 @@ def bench_a2a_gemm(cfg, seq, group, chunks):
     def zero(parts="all"):
         zero_a2a_gemm(o, w, group, out=y, chunks=chunks, parts=parts)
 
-    return (M, N, n * Kr), gemm, a2a, serial, zero
+    return (M, N, n * Kr), gemm, a2a, serial, zero, y
 
 
 def bench_gemm_a2a(cfg, seq, group, chunks):
@@ -109,7 +109,16 @@ def bench_gemm_a2a(cfg, seq, group, chunks):
     def zero(parts="all"):
         zero_gemm_a2a(x, w, group, out=out, chunks=chunks, parts=parts)
 
-    return (M, n * Nr, K), gemm, a2a, serial, zero
+    return (M, n * Nr, K), gemm, a2a, serial, zero, out
+
+
+def check(serial, zero, result):
+    """Relative max error of the Zero* op against the unfused sequence (both leave it in ``result``)."""
+    zero()
+    got = result.clone()
+    serial()
+    torch.cuda.synchronize()
+    return ((got.float() - result.float()).abs().max() / result.float().abs().max().clamp_min(1e-6)).item()
 
 
 def main():
@@ -119,6 +128,7 @@ def main():
     parser.add_argument("--seq", nargs="+", type=int, default=[32768])
     parser.add_argument("--chunks", type=int, default=None)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--check", action="store_true", help="also compare the Zero* op with the unfused one")
     args = parser.parse_args()
     dist.init_process_group("nccl")
     rank = dist.get_rank()
@@ -127,7 +137,11 @@ def main():
     n = group.size()
     if rank == 0:
         print(f"{args.op}, n={n}")
-        print(f"{'model':<18}{'seq':>7}{'M':>7}{'N':>7}{'K':>7}" + "".join(f"{c:>9}" for c in COLS))
+        print(
+            f"{'model':<18}{'seq':>7}{'M':>7}{'N':>7}{'K':>7}"
+            + "".join(f"{c:>9}" for c in COLS)
+            + (f"{'err':>9}" if args.check else "")
+        )
     for model in args.models:
         cfg = MODELS[model]
         if args.op == "gemm_a2a" and not cfg["hkv"]:
@@ -136,7 +150,8 @@ def main():
             if seq % (n * 256) or cfg["hq"] % n or cfg["hkv"] % n:
                 continue
             build = bench_a2a_gemm if args.op == "a2a_gemm" else bench_gemm_a2a
-            (M, N, K), gemm, a2a, serial, zero = build(cfg, seq, group, args.chunks)
+            (M, N, K), gemm, a2a, serial, zero, result = build(cfg, seq, group, args.chunks)
+            err = check(serial, zero, result) if args.check else 0.0
             t = dict(
                 gemm=timeit(gemm, group),
                 a2a=timeit(a2a, group),
@@ -146,9 +161,13 @@ def main():
                 fcomm=timeit(lambda z=zero: z("comm"), group),
             )
             t["speedup"] = t["serial"] / t["zero"]
+            e = torch.tensor([err], device="cuda")
+            dist.all_reduce(e, op=dist.ReduceOp.MAX, group=group)
+            t["err"] = e.item()
             if rank == 0:
                 row = "".join(f"{t[c]:>9.3f}" if c == "speedup" else f"{t[c]:>9.1f}" for c in COLS)
-                print(f"{model:<18}{seq:>7}{M:>7}{N:>7}{K:>7}" + row, flush=True)
+                tail = f"{t['err']:>9.2e}" if args.check else ""
+                print(f"{model:<18}{seq:>7}{M:>7}{N:>7}{K:>7}" + row + tail, flush=True)
                 if args.json:
                     print(
                         "JSON " + json.dumps(dict(op=args.op, model=model, seq=seq, n=n, M=M, N=N, K=K, **t))
