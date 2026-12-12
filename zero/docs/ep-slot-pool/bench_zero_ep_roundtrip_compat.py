@@ -17,6 +17,7 @@ Per token count (median over iterations, then the max over ranks):
 """
 
 import argparse
+import importlib
 import os
 
 import torch
@@ -25,7 +26,8 @@ import torch.distributed as dist
 try:
     from primus_turbo.zero import ep as zed
 except ImportError:  # trees before ZeroEP moved to primus_turbo.zero
-    from primus_turbo.pytorch.ops.moe import zero_ep_dispatch as zed
+    # The package re-exports the function zero_ep_dispatch, which shadows the module attribute.
+    zed = importlib.import_module("primus_turbo.pytorch.ops.moe.zero_ep_dispatch")
 
 
 def make(group, E, K, H, T, Q):
