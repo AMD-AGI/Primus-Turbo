@@ -87,8 +87,9 @@ template <class Cfg> struct Mainloop {
     }
 
     // acc = (A[0 .. 256) @ B[0 .. 256)^T)^T over K, this wave's part. Every wave calls it; `lds`
-    // holds Cfg::kLdsBytes.
-    __device__ static void run(char *lds, const Operand &a, const Operand &b, int K, Acc &acc) {
+    // holds Cfg::kLdsBytes. AOp / BOp: Operand or a walk of their own (tile_config.cuh).
+    template <class AOp, class BOp>
+    __device__ static void run(char *lds, const AOp &a, const BOp &b, int K, Acc &acc) {
         kittens::sched::lock_simd();
         kittens::zero(acc);
 
@@ -100,9 +101,12 @@ template <class Cfg> struct Mainloop {
         auto fill = [&](int stage, int kb, uint32_t count) {
             const int k = kb * kTileK;
             if (wid == 0)
-                hk::tdm_load(deep_a(lds, stage), b.base + k, b.rows, K - k, b.ld, count);
-            if (wid == 1)
-                hk::tdm_load(deep_b(lds, stage), a.base + k, a.rows, K - k, a.ld, count);
+                hk::tdm_load(deep_a(lds, stage), b.at(k), b.rows, b.cols(k, K), b.ld, count);
+            if (wid == 1) {
+                if (count)
+                    a.wait(k);
+                hk::tdm_load(deep_b(lds, stage), a.at(k), a.rows, a.cols(k, K), a.ld, count);
+            }
         };
 
         fill(0, 0, 1);

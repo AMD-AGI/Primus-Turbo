@@ -141,4 +141,47 @@ void gemm_rs(const RsGemmArgs &g, const GemmTile &tile, hipStream_t stream) {
     });
 }
 
+void a2a_gemm(const A2aGemmArgs &g, const GemmTile &tile, hipStream_t stream) {
+    check_shape("zero_a2a_gemm", tile, g.M, g.N, g.R * g.K);
+    check_group("zero_a2a_gemm", tile, g.M, g.R, g.rank, g.chunks);
+    PRIMUS_TURBO_CHECK(g.K % tile.tile_k == 0, "zero_a2a_gemm: K=", g.K,
+                       " (per rank) must be a multiple of tile_k=", tile.tile_k);
+    PRIMUS_TURBO_CHECK(g.R == 1 || g.bank != nullptr, "zero_a2a_gemm: no bank");
+    PRIMUS_TURBO_CHECK(g.epoch == 0 || g.flags != nullptr, "zero_a2a_gemm: no flags");
+    Tiles::dispatch(tile, [&]<class Cfg>() {
+        const A2aSchedule<Cfg> s{static_cast<const bf16 *>(g.a),
+                                 static_cast<const bf16 *>(g.bank),
+                                 g.flags,
+                                 g.epoch,
+                                 static_cast<bf16 *>(g.out),
+                                 g.M,
+                                 g.N,
+                                 g.K,
+                                 g.R,
+                                 g.rank,
+                                 g.chunks,
+                                 tile.group_m};
+        launch<Cfg>(s, StoreEpilogue{}, g.b, g.N, g.R * g.K, stream);
+    });
+}
+
+void gemm_a2a(const GemmA2aArgs &g, const GemmTile &tile, hipStream_t stream) {
+    check_shape("zero_gemm_a2a", tile, g.M, g.N, g.K, g.R);
+    check_group("zero_gemm_a2a", tile, g.M, g.R, g.rank, g.chunks);
+    PRIMUS_TURBO_CHECK(g.R == 1 || g.stage != nullptr, "zero_gemm_a2a: no staging buffer");
+    Tiles::dispatch(tile, [&]<class Cfg>() {
+        const GemmA2aSchedule<Cfg> s{static_cast<const bf16 *>(g.a),
+                                     static_cast<bf16 *>(g.out),
+                                     static_cast<bf16 *>(g.stage),
+                                     g.M,
+                                     g.N,
+                                     g.K,
+                                     g.R,
+                                     g.rank,
+                                     g.chunks,
+                                     tile.group_m};
+        launch<Cfg>(s, GemmA2aEpilogue{{g.counters}}, g.b, g.R * g.N, g.K, stream);
+    });
+}
+
 } // namespace primus_turbo::zero_collective

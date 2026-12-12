@@ -94,8 +94,8 @@ __device__ __forceinline__ bool rows_vec_aligned(const bf16 *p, int64_t ld) {
 }
 
 // The tile into C; kSystem: system-scope stores, for a buffer the copy engines read.
-template <class Cfg, bool kSystem>
-__device__ __forceinline__ void store_tile(const typename Cfg::CStage &cs, const TileWork &w) {
+template <class Cfg, bool kSystem, class W>
+__device__ __forceinline__ void store_tile(const typename Cfg::CStage &cs, const W &w) {
     const bool vec = rows_vec_aligned(w.c, w.ldc);
     for_each_chunk<Cfg>(cs, [&](int r, int c, const u32x4 &v) {
         store_chunk<kSystem>(w.c + r * w.ldc + c, v, w.n_valid - c, vec);
@@ -103,8 +103,8 @@ __device__ __forceinline__ void store_tile(const typename Cfg::CStage &cs, const
 }
 
 struct StoreEpilogue {
-    template <class Cfg>
-    __device__ __forceinline__ void apply(const typename Cfg::CStage &cs, const TileWork &w) const {
+    template <class Cfg, class W>
+    __device__ __forceinline__ void apply(const typename Cfg::CStage &cs, const W &w) const {
         store_tile<Cfg, false>(cs, w);
     }
 };
@@ -175,6 +175,19 @@ struct RsEpilogue {
     __device__ __forceinline__ void apply(const typename Cfg::CStage &cs, const TileWork &w) const {
         if (w.own)
             own.template apply<Cfg>(cs, w);
+        else
+            peer.template apply<Cfg>(cs, w);
+    }
+};
+
+// GEMM + ZeroA2A: the own columns straight into the output, the peers' into staging + signal.
+struct GemmA2aEpilogue {
+    StageSignalEpilogue peer;
+
+    template <class Cfg>
+    __device__ __forceinline__ void apply(const typename Cfg::CStage &cs, const TileWork &w) const {
+        if (w.own)
+            store_tile<Cfg, false>(cs, w);
         else
             peer.template apply<Cfg>(cs, w);
     }

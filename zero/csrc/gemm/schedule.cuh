@@ -183,4 +183,103 @@ template <class Cfg> struct RsSchedule {
     __device__ __forceinline__ void wait(const TileWork &) const {}
 };
 
+// ZeroA2A + GEMM: c [M, N] = A @ b^T, A's column segment src being rank src's rows of this rank
+// (A2aOperand). Every tile needs every source's piece of its row chunk: tiles chunk by chunk,
+// GROUP_M inside each; a tile waits for a peer's piece in its K walk, after the own segment.
+template <class Cfg> struct A2aSchedule {
+    const bf16     *a;     // [R * M, K] this rank's columns of every rank's rows
+    const bf16     *bank;  // [R * M, K]: rank src's columns of this rank's rows at row src * M
+    const uint64_t *flags; // flag (src, chunk) at flag_slot(src, chunk)
+    uint64_t        epoch; // the call's flag value; 0: no waiting
+    bf16           *c;     // [M, N]
+    int             M, N, K, R, rank, chunks, group_m;
+
+    __host__ __device__ int tiles() const { return M / Cfg::kTileM * ceil_div(N, Cfg::kTileN); }
+
+    __device__ __forceinline__ TileWorkOf<A2aOperand> tile(int pid) const {
+        const int n_blocks  = ceil_div(N, Cfg::kTileN);
+        const int mb_chunk  = M / Cfg::kTileM / chunks;
+        const int seg_tiles = mb_chunk * n_blocks;
+        int       lm, nb;
+        group_mn(pid % seg_tiles, mb_chunk, n_blocks, group_m, lm, nb);
+        TileWorkOf<A2aOperand> w{};
+        w.chunk   = pid / seg_tiles;
+        w.row     = (w.chunk * mb_chunk + lm) * Cfg::kTileM;
+        w.rank    = rank;
+        w.own     = true;
+        w.a       = {a + ((int64_t) rank * M + w.row) * K,
+                     bank + (int64_t) w.row * K,
+                     (int64_t) M * K,
+                     K,
+                     M - w.row,
+                     K,
+                     R,
+                     rank,
+                     w.chunk,
+                     flags,
+                     epoch};
+        w.n0      = nb * Cfg::kTileN;
+        w.n_valid = N - w.n0;
+        w.c       = c + (int64_t) w.row * N + w.n0;
+        w.ldc     = N;
+        return w;
+    }
+
+    __device__ __forceinline__ void wait(const TileWorkOf<A2aOperand> &) const {}
+};
+
+// GEMM + ZeroA2A: C = a @ b^T [M, R * N], column block d bound for rank d. Tiles: chunk 0 of the
+// columns bound for ranks rank + 1, rank + 2, ..., chunk 1 of them, ..., then the own columns chunk
+// by chunk, GROUP_M inside each chunk (its tiles share A rows across the peers' columns), so a
+// chunk's tiles finish (and its copies start) before the next chunk's. Peer columns go to staging
+// slot s (rank + 1 + s's), own columns to out at row rank * M; GemmA2aEpilogue does the rest. A
+// tile never straddles two ranks' columns: each block of N columns starts a new tile column.
+template <class Cfg> struct GemmA2aSchedule {
+    const bf16 *a;     // [M, K]
+    bf16       *out;   // [R * M, N]
+    bf16       *stage; // [(R - 1) * M, N]
+    int         M, N, K, R, rank, chunks, group_m;
+
+    __host__ __device__ int tiles() const {
+        return R * (M / Cfg::kTileM) * ceil_div(N, Cfg::kTileN);
+    }
+
+    __device__ __forceinline__ TileWork tile(int pid) const {
+        const int nbr        = ceil_div(N, Cfg::kTileN); // tile columns per rank's block
+        const int mb_local   = M / Cfg::kTileM;
+        const int mb_chunk   = mb_local / chunks;
+        const int peers      = R - 1;
+        const int peer_tiles = peers * mb_local * nbr;
+        TileWork  w{};
+        w.own = pid >= peer_tiles;
+        int lm, nb, slot = 0;
+        if (!w.own) {
+            const int seg_tiles = mb_chunk * peers * nbr;
+            int       nq;
+            group_mn(pid % seg_tiles, mb_chunk, peers * nbr, group_m, lm, nq);
+            w.chunk = pid / seg_tiles;
+            slot    = nq / nbr;
+            nb      = nq % nbr;
+            w.rank  = (rank + 1 + slot) % R;
+        } else {
+            const int q       = pid - peer_tiles;
+            const int own_seg = mb_chunk * nbr;
+            group_mn(q % own_seg, mb_chunk, nbr, group_m, lm, nb);
+            w.chunk = q / own_seg;
+            w.rank  = rank;
+        }
+        w.row        = (w.chunk * mb_chunk + lm) * Cfg::kTileM;
+        w.a          = {a + (int64_t) w.row * K, K, M - w.row};
+        const int nc = nb * Cfg::kTileN; // within the rank's block
+        w.n0         = w.rank * N + nc;
+        w.n_valid    = N - nc;
+        w.c          = w.own ? out + ((int64_t) rank * M + w.row) * N + nc
+                             : stage + ((int64_t) slot * M + w.row) * N + nc;
+        w.ldc        = N;
+        return w;
+    }
+
+    __device__ __forceinline__ void wait(const TileWork &) const {}
+};
+
 } // namespace primus_turbo::zero_collective::gemm_tile

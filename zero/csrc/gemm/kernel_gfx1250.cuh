@@ -21,10 +21,10 @@ template <class Cfg, class Schedule, class Epilogue>
 __global__ __launch_bounds__(Cfg::kThreads, 1) void zero_gemm_kernel(const bf16 *b, int N, int K,
                                                                      Schedule s, Epilogue e) {
     __shared__ __attribute__((aligned(1024))) char smem[Cfg::kLdsBytes];
-    const TileWork                                 w = s.tile(blockIdx.x);
+    const auto                                     w = s.tile(blockIdx.x);
     s.wait(w);
     typename Cfg::Acc acc;
-    Mainloop<Cfg>::run(smem, w.a, Operand{b + (int64_t) w.n0 * K, K, N - w.n0}, K, acc);
+    Mainloop<Cfg>::run(smem, w.a, w.a.b_for(b + (int64_t) w.n0 * K, K, N - w.n0), K, acc);
 
     auto     &cs  = *reinterpret_cast<typename Cfg::CStage *>(smem);
     const int wid = kittens::warpid();
