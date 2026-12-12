@@ -119,6 +119,11 @@ constexpr int kRedTok     = 2;                // tokens per combine reduce block
 constexpr int kRedParts   = kWaves / kRedTok; // waves per token in a reduce block
 constexpr int kPhaseTok   = 2048; // mean tokens per rank from which combine has two phases
 
+// wait_kernel's and local_copy_kernel's blocks have twice the waves, so fewer CUs keep the rows
+// in flight (and spin for arrivals); wait's block 0 uses the first kThreads.
+constexpr int kWaitThreads = 2 * kThreads;
+constexpr int kWaitWaves   = kWaitThreads / kWave;
+
 // For arrays of loaded rows: an array of HIP's uint4 (a struct with a union) stays in scratch.
 using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 
@@ -425,9 +430,10 @@ __device__ __forceinline__ uint64_t load_tagged(const uint64_t *p, uint64_t tag)
     return check_tag(v, tag);
 }
 
-// Exclusive prefix of v[0, n) into out[0, n], out[n] = total; n <= kMaxExperts, kThreads threads.
+// Exclusive prefix of v[0, n) into out[0, n], out[n] = total; n <= kMaxExperts, kThreads or
+// kWaitThreads threads.
 __device__ void block_exclusive_scan(const uint32_t *v, uint32_t *out, int n) {
-    __shared__ uint32_t warp_sum[kThreads / kWave];
+    __shared__ uint32_t warp_sum[kWaitThreads / kWave];
     const int           lo = threadIdx.x * kPerThread;
     uint32_t            local[kPerThread], sum = 0;
 #pragma unroll
@@ -950,15 +956,15 @@ __global__ void __launch_bounds__(kThreads) replay_kernel(Args a) {
 
 // The wait's copy of this rank's rows to itself, from a.src into a.out, after the dispatch or
 // replay kernel: its post blocks saw the whole count matrix and the lists, so nothing here waits.
-// Wave w of block b copies rows b * kWaves + w, + gridDim.x * kWaves, ... of the local experts in
-// order.
-__global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
+// Wave w of block b copies rows b * kWaitWaves + w, + gridDim.x * kWaitWaves, ... of the local
+// experts in order.
+__global__ void __launch_bounds__(kWaitThreads) local_copy_kernel(Args a) {
     __shared__ uint32_t mine[kMaxExperts], mpre[kMaxExperts + 1], tot[kMaxExperts],
         toff[kMaxExperts + 1], below[kMaxExperts];
     if (*a.rovf) // overflow: post flagged it, nothing is copied
         return;
     const uint64_t *mat = mat_of(a) + a.me * a.El;
-    for (int x = threadIdx.x; x < a.El; x += kThreads) {
+    for (int x = threadIdx.x; x < a.El; x += kWaitThreads) {
         uint32_t t = 0, b = 0;
         for (int s = 0; s < a.NR; s++) {
             const uint64_t v = load_tagged(mat + (size_t) s * a.E + x, a.rtag);
@@ -975,7 +981,7 @@ __global__ void __launch_bounds__(kThreads) local_copy_kernel(Args a) {
     block_exclusive_scan(tot, toff, a.El);
     const uint32_t rows = mpre[a.El];
     const int      lane = lane_id(), vec = a.row / 16;
-    for (uint32_t j = blockIdx.x * kWaves + wave_id(); j < rows; j += gridDim.x * kWaves) {
+    for (uint32_t j = blockIdx.x * kWaitWaves + wave_id(); j < rows; j += gridDim.x * kWaitWaves) {
         int l = 0, h = a.El; // last local expert with mpre[l] <= j
         while (h - l > 1) {
             const int m = (l + h) / 2;
@@ -1029,8 +1035,8 @@ __device__ void expand(const Args &a, uint64_t expected) {
     uint32_t n = 0;
     for (int x = 1; x < a.NR; x++)
         n += a.ctok[(a.me + x) % a.NR];
-    const uint32_t W  = (gridDim.x - 1) * kWaves;
-    const uint32_t gw = (blockIdx.x - 1) * kWaves + wave_id();
+    const uint32_t W  = (gridDim.x - 1) * kWaitWaves;
+    const uint32_t gw = (blockIdx.x - 1) * kWaitWaves + wave_id();
     // Words seen to hold this use of the staging buffer.
     const uint64_t *words = arrive_of(a);
     Mask            seen  = {};
@@ -1247,11 +1253,13 @@ __device__ void expand(const Args &a, uint64_t expected) {
 // overflowed) and the row of position 0 and the rows of every (source, local expert) and each
 // source's token count; then it spins until the staging buffer's word of every
 // (source, queue) holds its use count. The other blocks copy the rows out meanwhile.
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kWaitThreads)
     wait_kernel(Args a, uint64_t expected, int64_t *group_lens, int64_t *group_offs) {
     static_assert(kThreads >= kMaxRanks * kMaxQueues, "a thread per arrival word");
     if (blockIdx.x)
         return expand(a, expected);
+    if (threadIdx.x >= kThreads)
+        return;
     __shared__ uint32_t lens[kMaxExperts], offs[kMaxExperts + 1], cnt[kMaxExperts];
     // Thread s * kMaxQueues + i checks the word of (source s, queue i) last; its first load is in
     // flight meanwhile.
@@ -2079,8 +2087,9 @@ int waiting_cus(const Engine *engine) {
 }
 
 void launch_local_copy(const Engine *engine, const Args &a, uint64_t max_rows, hipStream_t stream) {
-    const uint64_t grid = std::min<uint64_t>(engine->num_cus, (max_rows + kWaves - 1) / kWaves);
-    local_copy_kernel<<<std::max<uint64_t>(1, grid), kThreads, 0, stream>>>(a);
+    const uint64_t grid =
+        std::min<uint64_t>(engine->num_cus * 5 / 8, (max_rows + kWaitWaves - 1) / kWaitWaves);
+    local_copy_kernel<<<std::max<uint64_t>(1, grid), kWaitThreads, 0, stream>>>(a);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
@@ -2209,11 +2218,12 @@ void wait(Engine *engine, Buffer routing, Buffer staging, uint64_t epoch, uint64
     PRIMUS_TURBO_CHECK((x || rs.tokens == 0) && a.src % 16 == 0 && a.out % 16 == 0,
                        "wait needs x and out, 16-byte aligned");
     launch_local_copy(engine, a, (uint64_t) rs.tokens * a.K, stream);
-    // The expand blocks stay resident while rows land: at most one per CU (gfx950: waiting_cus).
+    // The expand blocks stay resident while rows land: on 5/8 of the CUs (gfx950: waiting_cus).
     const int64_t items = (int64_t) (a.NR - 1) * a.Tmax;
-    const int64_t cus   = kPeerQueues ? waiting_cus(engine) : engine->num_cus;
-    const int     nx = a.NR > 1 ? (int) std::min<int64_t>(cus, (items + kWaves - 1) / kWaves) : 0;
-    wait_kernel<<<1 + nx, kThreads, 0, stream>>>(a, staging.gen, group_lens, group_offs);
+    const int64_t cus   = kPeerQueues ? waiting_cus(engine) : engine->num_cus * 5 / 8;
+    const int     nx =
+        a.NR > 1 ? (int) std::min<int64_t>(cus, (items + kWaitWaves - 1) / kWaitWaves) : 0;
+    wait_kernel<<<1 + nx, kWaitThreads, 0, stream>>>(a, staging.gen, group_lens, group_offs);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
