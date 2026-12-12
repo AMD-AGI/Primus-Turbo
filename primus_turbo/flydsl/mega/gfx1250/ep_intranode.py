@@ -554,12 +554,12 @@ class _PostNormBwdRows:
                     acc = self.dw_sums[k]
                     fx.memref_store_vec(fx.arith.addf(fx.memref_load_vec(acc), fx.arith.mulf(ds, y)), acc)
 
-    def store_dw_partial(self, dw_partial_ptr, partial_row):
+    def store_dw_partial(self, dw_partial_ptr, partial_row, partial_live):
         if not self.has_dw:
             return
         partial_res = create_buffer_resource_from_addr(
             dw_partial_ptr + cast(partial_row, fx.T.i64) * fx.Int64(self.hidden * 4),
-            num_records_bytes=self.hidden * 4,
+            num_records_bytes=arith.select(partial_live, fx.Int32(self.hidden * 4), fx.Int32(0)),
         )
         f32x4 = fx.T.vec(4, fx.T.f32)
         for col, acc in zip(self.cols, self.dw_sums):
@@ -589,6 +589,7 @@ def post_norm_bwd_rows(
     dw_partial_ptr: ArithValue,
     hidden: int,
     has_dw: bool,
+    partial_live,
 ):
     """The post norm's backward over pool rows ``[first_row, first_row + num_rows)`` (``mega_post_norm_bwd_kernel``'s
     math and roundings), the whole workgroup on ``POST_NORM_BWD_ROWS_PER_PASS`` rows at a time, once their dy rows
@@ -599,8 +600,9 @@ def post_norm_bwd_rows(
     ``p`` its routing weight: ``grad_gate = sum(g * n)``, and ``dl2 = round(round(r * gn - s * c) * (1 + w))``
     with ``s = round(y * (1 + w))``, ``n = round(s * r)``, ``gn = round(g * p)``, ``c = r^3 * sum(gn * s) / hidden``.
     A padding row (receive index ``num_recv``) reads 0 and writes 0. With ``has_dw`` the workgroup stores its f32
-    partial of ``sum(ds * y)`` as row ``partial_row`` of ``dw_partial_ptr`` (summed on the host). ``num_rows`` may
-    be a runtime count."""
+    partial of ``sum(ds * y)`` as row ``partial_row`` of ``dw_partial_ptr`` (summed on the host), unless
+    ``partial_live`` is false: a masked tile shares its ``partial_row`` with a real one, whose partial its zeros
+    would overwrite. ``num_rows`` may be a runtime count."""
     rows = _PostNormBwdRows(
         thread_index,
         lds,
@@ -620,7 +622,7 @@ def post_norm_bwd_rows(
     count = fx.Int32(num_rows) if isinstance(num_rows, int) else num_rows
     R = POST_NORM_BWD_ROWS_PER_PASS
     emit_for((count + fx.Int32(R - 1)) // fx.Int32(R), lambda it: rows.rows_pass(it, first_row, count))
-    rows.store_dw_partial(dw_partial_ptr, partial_row)
+    rows.store_dw_partial(dw_partial_ptr, partial_row, partial_live)
 
 
 @ASTRewriter.transform
