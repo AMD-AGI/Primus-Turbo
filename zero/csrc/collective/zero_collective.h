@@ -69,13 +69,13 @@ struct QueueState {
 };
 std::vector<QueueState> queue_state(const Poster *poster);
 
-// ---- The GEMMs (HIP, HipKittens gfx1250 tiles; zero/csrc/gemm) ----
+// ---- The GEMMs (HIP, HipKittens gfx1250 rung 12; zero/csrc/gemm) ----
 //
 // bf16 in and out, fp32 accumulation, row-major, C = A @ B^T with B [N, K]. One workgroup per
-// tile_m x tile_n tile. Shapes: M a multiple of tile_m, K of tile_k, N even.
+// tile_m x tile_n tile. Shapes: M a multiple of tile_m, K of 8, N even.
 
 struct GemmTile {
-    int tile_m = 256, tile_n = 256, tile_k = 32, warps_m = 4, warps_n = 2;
+    int tile_m = 256, tile_n = 256, tile_k = 128, warps_m = 2, warps_n = 4;
     int group_m = 16; // m-blocks per GROUP_M super-tile of the launch order
 };
 

@@ -4,15 +4,16 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// The K loop of a Zero* GEMM tile, after the HipKittens gfx1250 GEMM ladder
-// (3rdparty/hipkittens/kernels/udna1/gemm/bf16fp32/gfx1250: gemm_expert, gemm_tdm_arrive):
+// The K loop of the Zero* GEMM tile: HipKittens rung 12 (12_gemm_two_waves) without its cluster,
+// on a tile's own A and B base addresses.
 //
-//   - wave 0 moves A's slabs of a K step into LDS with the Tensor Data Mover, wave 1 B's;
-//   - kStages K steps in flight: the transfers of step k + kStages - 1 run under step k's WMMAs;
-//   - one workgroup barrier per K step: the producers have drained their transfers of the step
-//     about to be read, and every wave is done reading the stage about to be refilled;
-//   - each wave loads its WMMA operands from the padded slabs and accumulates with mma_ABt
-//     (wmma_f32_16x16x32_bf16) into an fp32 register tile.
+//   - wave 0 moves one 256 x 128 block of kernel A (our B) per K block into LDS with the Tensor
+//   Data
+//     Mover, wave 1 one of kernel B (our A); two stages, the next block's transfer under this one;
+//   - a block is four 32-wide sub-steps over two register slots: sub-step s multiplies slot s & 1
+//     while the other slot loads sub-step s + 1, the reads interleaved with the WMMAs in groups;
+//   - the first kPreBar WMMAs of the last sub-step go out before the stage flip (a split barrier),
+//     the other ones after it, beside the next block's first reads.
 #pragma once
 
 #include "gemm/tile_config.cuh"
@@ -20,96 +21,152 @@
 namespace primus_turbo::zero_collective::gemm_tile {
 
 template <class Cfg> struct Mainloop {
-    using Acc = typename Cfg::Acc;
+    using Deep  = typename Cfg::Deep;
+    using ARegs = typename Cfg::ARegs;
+    using BRegs = typename Cfg::BRegs;
+    using Acc   = typename Cfg::Acc;
 
     static constexpr int kStages = Cfg::kStages;
-    static constexpr int kSlabs  = Cfg::kSlabs;
+    static constexpr int kKStep  = Cfg::kKStep;
+    static constexpr int kTileK  = Cfg::kTileK;
 
-    __device__ __forceinline__ static hk::lds_char *a_slab(hk::lds_char *lds, int stage, int slab) {
-        return lds + (stage * kSlabs + slab) * Cfg::ASlab::kBytes;
+    static constexpr int kAFrags   = Acc::height;               // 4
+    static constexpr int kBFrags   = Acc::width;                // 8
+    static constexpr int kDsStep   = 2 * kAFrags + 2 * kBFrags; // ds_load_b128 per sub-step
+    static constexpr int kWmmaStep = kAFrags * kBFrags;         // WMMAs per sub-step
+    // Interleave group: kPinWmma WMMAs and kPinDs reads, kPinRep times per sub-step. Upstream's
+    // tuning at two waves per SIMD.
+    static constexpr int kPinWmma = 8;
+    static constexpr int kPinRep  = kWmmaStep / kPinWmma;
+    static constexpr int kPinDs   = kDsStep / kPinRep;
+    // WMMAs of the last sub-step issued before the stage flip (upstream's tuning).
+    static constexpr int kPreBar = 12;
+
+    static_assert(Cfg::kSubSteps == 4, "the slot sequence below is written for four sub-steps");
+    static_assert(kWmmaStep % kPinWmma == 0 && kDsStep % kPinRep == 0 &&
+                      (kWmmaStep - kPreBar) % kPinRep == 0,
+                  "both halves of the last sub-step must divide into interleave groups");
+    static_assert(kBFrags >= kAFrags, "the WMMA order holds a kernel A fragment along a row");
+
+    struct Slot {
+        ARegs a;
+        BRegs b;
+    };
+
+    // Stage i of kernel A and of kernel B: A0, B0, A1, B1 from LDS address 0, as upstream.
+    __device__ __forceinline__ static Deep &deep_a(char *lds, int stage) {
+        return *reinterpret_cast<Deep *>(lds + 2 * stage * sizeof(Deep));
     }
-    __device__ __forceinline__ static hk::lds_char *b_slab(hk::lds_char *lds, int stage, int slab) {
-        return lds + Cfg::kBOffset + (stage * kSlabs + slab) * Cfg::BSlab::kBytes;
+    __device__ __forceinline__ static Deep &deep_b(char *lds, int stage) {
+        return *reinterpret_cast<Deep *>(lds + (2 * stage + 1) * sizeof(Deep));
     }
 
-    // Wave 0 issues A's slabs of K step `step` into `stage`, wave 1 B's.
-    __device__ __forceinline__ static void issue(hk::lds_char *lds, int stage, int step,
-                                                 const Operand &a, const Operand &b, int K,
-                                                 int wid) {
-        const int k0 = step * Cfg::kTileK;
-        if (wid == 0) {
+    // Asks the scheduler for nd reads, then nw WMMAs, kPinRep times. Kept in a function: written
+    // out inline four times the kernel spills (upstream).
+    template <int NW = kPinWmma, int ND = kPinDs> __device__ __forceinline__ static void pin() {
 #pragma unroll
-            for (int j = 0; j < kSlabs; ++j) {
-                const int k = k0 + j * Cfg::kSlabK;
-                hk::tdm_load_slab<Cfg::kTileM>(a_slab(lds, stage, j), a.base + k, a.rows, K - k,
-                                               a.ld);
-            }
-        } else if (wid == 1) {
-#pragma unroll
-            for (int j = 0; j < kSlabs; ++j) {
-                const int k = k0 + j * Cfg::kSlabK;
-                hk::tdm_load_slab<Cfg::kTileN>(b_slab(lds, stage, j), b.base + k, b.rows, K - k,
-                                               b.ld);
-            }
+        for (int i = 0; i < kPinRep; i++) {
+            __builtin_amdgcn_sched_group_barrier(0x100, ND, 0);
+            __builtin_amdgcn_sched_group_barrier(0x008, NW, 0);
         }
     }
 
-    // acc = A[0 .. kTileM) @ B[0 .. kTileN)^T over K (a multiple of kTileK), this wave's part of
-    // the tile. Every wave of the workgroup calls it; `lds` holds Cfg::kLdsBytes.
-    __device__ static void run(hk::lds_char *lds, const Operand &a, const Operand &b, int K,
-                               Acc &acc) {
-        const int wid   = hk::warpid();
-        const int a_r0  = wid / Cfg::kWarpsN * Cfg::kWarpM;
-        const int b_r0  = wid % Cfg::kWarpsN * Cfg::kWarpN;
-        const int steps = K / Cfg::kTileK;
-
-        hk::zero(acc);
-#pragma unroll
-        for (int p = 0; p < kStages - 1; ++p)
-            if (p < steps)
-                issue(lds, p, p, a, b, K, wid);
-
-        if constexpr (Cfg::kExpert)
-            hk::set_expert(true);
-        for (int k = 0; k < steps; ++k) {
-            // this wave's transfers of step k have landed; later steps' may stay in flight
-            if (wid < 2) {
-                if (k + kStages - 2 < steps)
-                    hk::wait_tensorcnt<(kStages - 2) * kSlabs>();
-                else
-                    hk::wait_tensorcnt<0>();
-            }
-            hk::wg_sync();
-            if (k + kStages - 1 < steps)
-                issue(lds, (k + kStages - 1) % kStages, k + kStages - 1, a, b, K, wid);
-
-            const int stage = k % kStages;
-#pragma unroll
-            for (int j = 0; j < kSlabs; ++j) {
-                // the previous WMMAs have read their operands before these loads overwrite them
-                if constexpr (Cfg::kExpert)
-                    hk::wait_alu();
-                typename Cfg::AFrag af;
-                typename Cfg::BFrag bf;
-                const hk::lds_char *as = a_slab(lds, stage, j);
-                const hk::lds_char *bs = b_slab(lds, stage, j);
-#pragma unroll
-                for (int i = 0; i < Cfg::kWarpM / 16; ++i)
-                    af.t[i] = hk::load_operand<Cfg::kTileM>(as, a_r0 + 16 * i);
-#pragma unroll
-                for (int i = 0; i < Cfg::kWarpN / 16; ++i)
-                    bf.t[i] = hk::load_operand<Cfg::kTileN>(bs, b_r0 + 16 * i);
-                // all of the slab's operand reads go out ahead of its WMMAs: left alone, the
-                // scheduler sinks each B read to just before its four WMMAs, into one register,
-                // and every four WMMAs wait out a full LDS round trip
-                __builtin_amdgcn_sched_barrier(0);
-                hk::mma_ABt<Cfg::kReuse>(acc, af, bf);
-            }
+    // WMMAs [FROM, TO) of a sub-step in kittens::mma_ABt's order: kernel A fragment i held along a
+    // row, rows alternating direction, the A operand marked reused within a row.
+    template <int FROM, int TO>
+    __device__ __forceinline__ static void mma_part(Acc &acc, const Slot &s) {
+        if constexpr (FROM < TO) {
+            constexpr int  i     = FROM / kBFrags;
+            constexpr int  t     = FROM % kBFrags;
+            constexpr int  j     = (i & 1) ? kBFrags - 1 - t : t;
+            constexpr bool reuse = t > 0;
+            kittens::mma_ABt_base<reuse, false>(acc.tiles[i][j], s.a.tiles[i][0], s.b.tiles[j][0],
+                                                acc.tiles[i][j]);
+            mma_part<FROM + 1, TO>(acc, s);
         }
-        if constexpr (Cfg::kExpert) {
-            hk::wait_alu();
-            hk::set_expert(false);
+    }
+
+    // acc = (A[0 .. 256) @ B[0 .. 256)^T)^T over K, this wave's part. Every wave calls it; `lds`
+    // holds Cfg::kLdsBytes.
+    __device__ static void run(char *lds, const Operand &a, const Operand &b, int K, Acc &acc) {
+        kittens::sched::lock_simd();
+        kittens::zero(acc);
+
+        const int wid      = kittens::warpid();
+        const int off_a    = wid / 2 * Cfg::kWarpN * kTileK; // kernel A rows: our n
+        const int off_b    = wid % 2 * Cfg::kWarpM * kTileK; // kernel B rows: our m
+        const int k_blocks = (K + kTileK - 1) / kTileK;
+
+        auto fill = [&](int stage, int kb, uint32_t count) {
+            const int k = kb * kTileK;
+            if (wid == 0)
+                hk::tdm_load(deep_a(lds, stage), b.base + k, b.rows, K - k, b.ld, count);
+            if (wid == 1)
+                hk::tdm_load(deep_b(lds, stage), a.base + k, a.rows, K - k, a.ld, count);
+        };
+
+        fill(0, 0, 1);
+        kittens::sync::wait_tdm<0>();
+        kittens::sched::compiler_fence();
+        kittens::sync::sync();
+        kittens::sched::compiler_fence();
+
+        Slot slot0, slot1;
+        kittens::load(slot0.a, deep_a(lds, 0), off_a);
+        kittens::load(slot0.b, deep_b(lds, 0), off_b);
+
+        for (int kb = 0; kb < k_blocks; ++kb) {
+            const int  cur  = kb % kStages;
+            const int  nxt  = (kb + 1) % kStages;
+            const bool more = kb + 1 < k_blocks;
+            // the tail transfer is a NULL one on block 0's address, not one past the end
+            fill(nxt, more ? kb + 1 : 0, more ? 1u : 0u);
+            kittens::sched::compiler_fence();
+
+            // K+0: slot0, prefetch K+32 into slot1
+            kittens::load(slot1.a, deep_a(lds, cur), off_a + 1 * kKStep);
+            kittens::load(slot1.b, deep_b(lds, cur), off_b + 1 * kKStep);
+            kittens::mma_ABt(acc, slot0.a, slot0.b, acc);
+            pin();
+            kittens::sched::compiler_fence();
+
+            // K+32: slot1, prefetch K+64 into slot0
+            kittens::load(slot0.a, deep_a(lds, cur), off_a + 2 * kKStep);
+            kittens::load(slot0.b, deep_b(lds, cur), off_b + 2 * kKStep);
+            kittens::mma_ABt(acc, slot1.a, slot1.b, acc);
+            pin();
+            kittens::sched::compiler_fence();
+
+            // K+64: slot0, prefetch K+96 into slot1
+            kittens::load(slot1.a, deep_a(lds, cur), off_a + 3 * kKStep);
+            kittens::load(slot1.b, deep_b(lds, cur), off_b + 3 * kKStep);
+            kittens::mma_ABt(acc, slot0.a, slot0.b, acc);
+            pin();
+            kittens::sched::compiler_fence();
+
+            // K+96: slot1, split across the stage flip. These WMMAs read registers loaded a
+            // sub-step earlier, so the first kPreBar overlap the TDM wait and the barrier.
+            mma_part<0, kPreBar>(acc, slot1);
+            kittens::sched::compiler_fence();
+
+            kittens::sync::wait_ds<0>();
+            kittens::sync::wait_tdm<0>();
+            kittens::sched::compiler_fence();
+            kittens::sync::arrive();
+            kittens::sched::compiler_fence();
+            kittens::sync::wait();
+            kittens::sched::compiler_fence();
+
+            // after the flip: the rest of K+96 beside the next block's first reads
+            kittens::load(slot0.a, deep_a(lds, nxt), off_a);
+            kittens::load(slot0.b, deep_b(lds, nxt), off_b);
+            mma_part<kPreBar, kWmmaStep>(acc, slot1);
+            pin<(kWmmaStep - kPreBar) / kPinRep, kDsStep / kPinRep>();
+            kittens::sched::compiler_fence();
         }
+
+        kittens::sync::wait_tdm<0>();
+        kittens::sync::wait_ds<0>();
     }
 };
 

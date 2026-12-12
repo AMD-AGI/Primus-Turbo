@@ -36,8 +36,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 # the compiled geometries; test_tiles_compiled fails when they change
-TILES = [(256, 256, 32, 4, 2), (64, 64, 32, 2, 2)]
-TILE_IDS = ["256x256", "64x64"]
+TILES = [(256, 256, 128, 2, 4)]
+TILE_IDS = ["256x256"]
+K_MULTIPLE = 8  # K tails read as zero
 
 
 def _randn(*shape, seed, scale=1.0):
@@ -68,8 +69,8 @@ def _ulp_slack(parts):
 
 
 def _skip_unless_fits(tile, M, K):
-    if M % tile[0] or K % tile[2]:
-        pytest.skip(f"M={M}, K={K} not whole {tile[0]} x {tile[2]} tiles")
+    if M % tile[0] or K % K_MULTIPLE:
+        pytest.skip(f"M={M} not whole {tile[0]}-row tiles or K={K} not a multiple of {K_MULTIPLE}")
 
 
 def test_tiles_compiled():
@@ -83,13 +84,13 @@ def test_tiles_compiled():
 @pytest.mark.parametrize(
     "M, N, K",
     [
-        (256, 256, 32),  # one tile, one K step
-        (512, 1000, 576),  # N tail, K not a multiple of 64
+        (256, 256, 32),  # one tile, a quarter of one K block
+        (512, 1000, 576),  # N tail, K tail
         (256, 130, 64),  # N tail under one tile
         (1024, 2048, 1024),
         (768, 1536, 4096),
         (512, 512, 16384),  # long K
-        (64, 2, 32),  # the narrowest N
+        (256, 2, 32),  # the narrowest N
         (2304, 4096, 7168),  # a DeepSeek-V3-like projection
     ],
 )
@@ -125,7 +126,7 @@ def test_gemm_back_to_back():
     work = []
     for it in range(16):
         a, b = _randn(M, K, seed=100 + it), _randn(N, K, seed=200 + it, scale=K**-0.5)
-        work.append((a, b, zero_gemm(a, b, tile=TILES[it % 2])))
+        work.append((a, b, zero_gemm(a, b, tile=TILES[it % len(TILES)])))
     torch.cuda.synchronize()
     for it, (a, b, out) in enumerate(work):
         _assert_close(out, a.float() @ b.float().t(), f"back-to-back call {it}")
@@ -135,7 +136,7 @@ def test_gemm_back_to_back():
     "M, N, K, tile, match",
     [
         (300, 256, 256, TILES[0], "multiple of tile_m"),
-        (256, 256, 48, TILES[0], "multiple of tile_k"),
+        (256, 256, 44, TILES[0], "multiple of 8"),
         (256, 255, 256, TILES[0], "even"),
         (256, 256, 256, (128, 128, 32, 2, 2), "no compiled Zero\\* GEMM tile"),
     ],
@@ -234,7 +235,7 @@ def test_gemm_rs_bank(tile, R, rank, chunks, epoch):
 
 def test_gemm_rs_no_counters():
     """counters = 0 (a ``parts="gemm"`` launch): the peer tiles count nothing."""
-    tile, R, rank, chunks = TILES[1], 2, 0, 2
+    tile, R, rank, chunks = TILES[0], 2, 0, 2
     M, N, K = 4 * tile[0], 256, 128
     a, b = _randn(R * M, K, seed=40), _randn(N, K, seed=41, scale=K**-0.5)
     bank = torch.zeros(R * M, N, dtype=torch.bfloat16, device="cuda")

@@ -17,11 +17,6 @@ namespace {
 
 using namespace gemm_tile;
 
-// The first is the default, FlyDSL gemm_nt_tile's geometry; the second the HipKittens ladder's,
-// for small shapes and debugging.
-using Tile256 = TileConfig<256, 256, 32, 4, 2>;
-using Tile64  = TileConfig<64, 64, 32, 2, 2>;
-
 template <class Cfg> GemmTile tile_of() {
     return {Cfg::kTileM, Cfg::kTileN, Cfg::kTileK, Cfg::kWarpsM, Cfg::kWarpsN};
 }
@@ -53,10 +48,12 @@ template <class... Cfgs> struct Registry {
     }
 };
 
-using Tiles = Registry<Tile256, Tile64>;
+using Tiles = Registry<TileConfig>;
 
 template <class Cfg, class Schedule, class Epilogue>
 void launch(const Schedule &s, const Epilogue &e, const void *b, int N, int K, hipStream_t stream) {
+    PRIMUS_TURBO_CHECK(K % Cfg::kKMultiple == 0, "zero GEMM: K=", K, " must be a multiple of ",
+                       Cfg::kKMultiple);
     zero_gemm_kernel<Cfg, Schedule, Epilogue>
         <<<s.tiles(), Cfg::kThreads, 0, stream>>>(static_cast<const bf16 *>(b), N, K, s, e);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
@@ -67,8 +64,6 @@ void check_shape(const char *op, const GemmTile &t, int M, int N, int K, int R =
     PRIMUS_TURBO_CHECK(M > 0 && N > 0 && K > 0, op, ": empty shape M=", M, " N=", N, " K=", K);
     PRIMUS_TURBO_CHECK(M % t.tile_m == 0, op, ": M=", M,
                        " must be a multiple of tile_m=", t.tile_m);
-    PRIMUS_TURBO_CHECK(K % t.tile_k == 0, op, ": K=", K,
-                       " must be a multiple of tile_k=", t.tile_k);
     PRIMUS_TURBO_CHECK(N % 2 == 0, op, ": N=", N, " must be even");
     PRIMUS_TURBO_CHECK(t.group_m >= 1, op, ": group_m=", t.group_m);
     const int64_t tiles = (int64_t) R * (M / t.tile_m) * ((N + t.tile_n - 1) / t.tile_n);

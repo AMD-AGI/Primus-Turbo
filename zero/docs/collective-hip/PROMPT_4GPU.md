@@ -50,7 +50,7 @@ python3 -c "import primus_turbo.zero._C.collective as z; print(z.gemm_tiles())"
 ```bash
 export HSA_ENABLE_SDMA=0
 # 先跑最小的用例，再跑全部
-pytest -x -q "zero/tests/test_zero_gemm_gfx1250.py::test_gemm[256-256-32-64x64]"
+pytest -x -q "zero/tests/test_zero_gemm_gfx1250.py::test_gemm[256-256-32-256x256]"
 pytest -x -q zero/tests/test_zero_gemm_gfx1250.py
 pytest -x -q zero/tests/test_zero_collective_poster.py
 # ZeroEP 也搬进了这个扩展（不再用 -fgpu-rdc 编），顺带回归一次
@@ -61,9 +61,9 @@ pytest -x -q zero/tests/test_zero_ep_dispatch.py zero/tests/test_zero_ep_token_d
 
 **失败时的排查顺序**：
 
-1. **所有 GEMM 都错**：先看 TDM 描述符（`gemm/hk_prims_gfx1250.cuh` 的 `tdm_load_slab`：stride 单位是元素，pad interval 编码是 `log2(dwords) - 1`，word 0 = `0x7510000`），再看 `load_operand` 的 lane 布局，最后看 `for_each_pair` 的行列映射。把 64 tile、M = N = 64、K = 32 的输出和参考打出来，看错的模式：按行错、按列错，还是只在 16×16 块内部错。
+1. **所有 GEMM 都错**：先看 `gemm/hk_gfx1250.cuh` 的 `tdm_load`（上游 `build_tdm_descriptor_2d`，从 tile 自己的基址发），再看 kernel 的转置（kernel A = 我们的 B）和 `CStage` 的列优先暂存，最后看 `for_each_chunk` 的行列映射。把 M = N = 256、K = 32 的输出和参考打出来，看错的模式：按行错、按列错，还是只在 16×16 块内部错。
 2. **只在 N tail 错**（N = 1000、130、2）：看 epilogue 的列遮罩，以及 B 超出 N 的行 TDM 是否读成 0 或其他值（这些列本来就被遮掉，只要不 fault 就行）。
-3. **只在长 K 或多个 K 步时错**：看 mainloop 的 `wait_tensorcnt` / `wg_sync` 和 stage 轮转。
+3. **只在长 K 或多个 K block 时错**：看 mainloop 的 `wait_tdm` / split barrier 和 stage 轮转；K tail（K = 576）错时看最后一个 block 的 TDM 边界。
 4. **launch 挂住**：`sys_sync.cuh` 的 `spin_until_ge` 大约每 10 s 打印一次 `flag wait timeout`。单卡测试里所有 flag 都预先置好了，正常不会等。
 5. **AG / RS 单卡测试错，但 plain GEMM 对**：看 `schedule.cuh` 的 tile 顺序和行地址，以及 `AddPartialsEpilogue` 的 bank 行号 `src * M + row`。
 
@@ -92,7 +92,6 @@ done
 ```bash
 # 单卡：HIP tile vs hipBLASLt vs FlyDSL grouped NT，shape 是 AG / RS bench 在 TP4 下的 GEMM
 python3 zero/benchmark/bench_zero_gemm_tile.py --tp 4 --json | tee zero_gemm_tile_tp4.txt
-python3 zero/benchmark/bench_zero_gemm_tile.py --tp 4 --tile 64 64 32 2 2 --layers "llama3-8b" | tee zero_gemm_tile_tp4_t64.txt
 
 # 4 卡：同一时段、同一容器，三个 op 对比
 for op in sdma zero zero_hip; do
@@ -101,7 +100,7 @@ for op in sdma zero zero_hip; do
 done
 ```
 
-第一版 HIP tile 预计比 FlyDSL 慢：tile_k 是 32（FlyDSL 是 128），没有 split_bar、fragment ring、lds_cosched，epilogue 每 lane 只写 4 B。差距清单见 DESIGN.md。这一步只记录数字，不要开始优化。
+HIP tile 是 HK rung 12（去掉 cluster），单卡上和 FlyDSL Zero* op 持平（见 DESIGN.md 的状态）。这一步只记录数字。
 
 ## 交回
 

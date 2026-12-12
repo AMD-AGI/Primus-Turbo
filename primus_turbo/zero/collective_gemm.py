@@ -284,7 +284,7 @@ def zero_gemm(
     group_m: int = 16,
 ) -> torch.Tensor:
     """``a @ b.T`` on the Zero* GEMM tile alone (tests and the tile benchmark): ``a`` ``[M, K]``, ``b``
-    ``[N, K]``, bf16; ``M`` a multiple of ``tile_m``, ``K`` of ``tile_k``, ``N`` even."""
+    ``[N, K]``, bf16; ``M`` a multiple of ``tile_m``, ``K`` of 8, ``N`` even."""
     a, b = _check_operands(a, b)
     if out is None:
         out = torch.empty(a.shape[0], b.shape[0], dtype=a.dtype, device=a.device)
