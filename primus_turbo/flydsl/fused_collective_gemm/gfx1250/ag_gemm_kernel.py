@@ -126,8 +126,9 @@ def _ag_tile(
     seg_swizzle: int = 0,
     HEAD: int = 0,
     i64_head_flags=None,
+    FLAG_STRIDE: int = MAX_CHUNKS,
 ):
-    """Tile ``pid`` of the gathered GEMM. A peer's rows wait for flags ``(src * MAX_CHUNKS + chunk) * SPLIT +
+    """Tile ``pid`` of the gathered GEMM. A peer's rows wait for flags ``(src * FLAG_STRIDE + chunk) * SPLIT +
     [0, SPLIT)`` to reach ``i64_epoch`` (``CHUNKS`` pieces of ``M / CHUNKS`` rows per rank, each
     published in ``SPLIT`` parts), then come from ``i64_bank``. ``seg_swizzle`` keeps the GROUP_M
     super-tiles inside each arrival segment (the own rows, then each chunk of every peer): a group
@@ -187,7 +188,7 @@ def _ag_tile(
         mb_src = own.select(lm, head.select(r // fx.Int32(peers), mb_t))
         flag_base = head.select(i64_head_flags, i64_flags)
         flag_idx = head.select(
-            (src * fx.Int32(HEAD) + mb_src) * fx.Int32(SPLIT) + tid, src * fx.Int32(MAX_CHUNKS) + chunk
+            (src * fx.Int32(HEAD) + mb_src) * fx.Int32(SPLIT) + tid, src * fx.Int32(FLAG_STRIDE) + chunk
         )
         waiters = head.select(fx.Int32(SPLIT), fx.Int32(1))
         if (tid < waiters) & (lm >= fx.Int32(mb_local)):
@@ -202,7 +203,7 @@ def _ag_tile(
         if (tid < fx.Int32(SPLIT)) & (lm >= fx.Int32(mb_local)):
             spin_until_flag_reaches(
                 i64_flags,
-                (src * fx.Int32(MAX_CHUNKS) + chunk) * fx.Int32(SPLIT) + tid,
+                (src * fx.Int32(FLAG_STRIDE) + chunk) * fx.Int32(SPLIT) + tid,
                 i64_epoch,
                 "sys",
                 RANK,
@@ -541,6 +542,7 @@ def _launch_ag_gemm_cu(
                 issue_first,
                 lds_cosched,
                 "ag_gemm_cu",
+                FLAG_STRIDE=M // tile_m,
             )
 
     ag_gemm_cu(arg_c, arg_a, arg_b, i64_heaps, i64_bank_off, i64_bank, i64_flags, i64_epoch).launch(
