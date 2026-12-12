@@ -279,7 +279,7 @@ void launch_combine_final(const Args &a, int nb, uint4 *out, int T, hipStream_t 
         if (a.NR != R)
             return launch_combine_final<R + 1>(a, nb, out, T, stream);
     }
-    combine_final_kernel<R><<<nb, kThreads, 0, stream>>>(a, out, T);
+    combine_final_kernel<R><<<nb, kFinalThreads, 0, stream>>>(a, out, T);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
@@ -457,7 +457,7 @@ void combine_final(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_
     a.epoch = a.rtag = route_epoch;
     a.cseq           = seq;
     a.gprobs         = grad_probs;
-    int nb           = std::max(1, (num_tokens + kTokPerBlk - 1) / kTokPerBlk);
+    int nb           = std::max(1, (num_tokens + kFinalTok - 1) / kFinalTok);
     if (kFinalLoops)
         nb = std::min(nb, final_cus(engine->num_cus));
     launch_combine_final(a, nb, (uint4 *) out, num_tokens, stream);

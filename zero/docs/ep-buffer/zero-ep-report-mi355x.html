@@ -75,7 +75,7 @@
 <div class="kpis">
   <div class="kpi"><div class="v">−25.7%</div><div class="t">EP 通信算子耗时（每层 4 个算子合计，EP8、T=8192）<br>5299 µs vs DeepEP 80 CU 7128 µs（128 CU：7030 µs）</div></div>
   <div class="kpi"><div class="v">−7.9%</div><div class="t">整步时间（EP8、T=8192、4 层）<br>108.8 ms vs 118.2 ms；8 层 218.6 vs 236.6 ms（−7.6%）</div></div>
-  <div class="kpi"><div class="v">≈ 持平</div><div class="t">每层通信的 CU·时间<br>706 vs DeepEP 80 CU 703 CU·ms（128 CU：963），时间短 26%</div></div>
+  <div class="kpi"><div class="v">−11%</div><div class="t">每层通信的 CU·时间<br>626 vs DeepEP 80 CU 703 CU·ms（128 CU：963），时间短 26%（调参前 706，见 6.4）</div></div>
   <div class="kpi"><div class="v neg">+5.0 GiB</div><div class="t">设备显存（EP8、T=8192、4 层）<br>27.5 vs 22.4 GiB；torch peak 相同（16.1 GiB）</div></div>
 </div>
 <ul>
@@ -313,7 +313,7 @@
 <div class="scroll"><table>
   <tr><th class="l">wait / final 的 CU 上限</th><th>四个算子合计 µs/层</th><th>CU·ms/层</th><th>运行期间平均占用 CU</th></tr>
   <tr><td>256 / 不限（MI455X 的做法）</td><td>5379</td><td>1178</td><td>237</td></tr>
-  <tr class="z"><td><b>128 / 128（默认：<code>wait_expand_cus</code> / <code>final_cus</code> = CU 数的一半，<code>ep/gfx950/tuning.cuh</code>）</b></td><td><b>5274</b></td><td><b>704</b></td><td><b>143</b></td></tr>
+  <tr class="z"><td><b>128 / 128（调参前的默认：CU 数的一半，256 线程的 block；现在的设置见 6.4）</b></td><td><b>5274</b></td><td><b>704</b></td><td><b>143</b></td></tr>
   <tr><td>64 / 64</td><td>5628</td><td>492</td><td>94</td></tr>
   <tr><td>32 / 32</td><td>6076</td><td>382</td><td>68</td></tr>
 </table></div>
@@ -322,6 +322,25 @@
   <li><b>gfx950 上 ZeroEP 的 CU 用量与 DeepEP 80 CU 持平，时间短约 25%。</b>DeepEP 的 dispatch / combine kernel 在搬运期间占 80 个 CU（128 CU 配置下占 128 个），permute / unpermute 铺满整卡。ZeroEP 的发包 kernel（dispatch_kernel 占 32 个 block，replay_kernel 占 7 个）几乎不占 CU；它的 CU 时间几乎全花在等待加拷出和 combine 的规约上。</li>
   <li><b>wait 和 final 大部分时间在自旋。</b>上限降到 64 时只慢 7%，说明一半 CU 就够；剩下的 CU 理论上可以让给另一条 stream 上的 GEMM，但这一点没有测过。</li>
 </ul>
+
+<h3>6.4 合入基线 CU 优化之后的调参（<code>ep/gfx950/tuning.cuh</code>）</h3>
+<p>基线 <code>f315ea83</code> 在 MI455X 上把 wait 的 expand 和 local copy 改成 512 线程的 block、只占 5/8 的 CU，这是按 wave32（每 CU 16 个 wave）调出来的。gfx950 上重新调了这几项，约束是<b>任何配置下 EP 算子的延迟都不能增加</b>：EP8 T=8192 / 4096、EP4 T=8192、rank 0 收到 1.23× 行数、以及 op 级 bench 的 4.5× 极端倾斜。每个候选测 3 次（4.5× 测 2 次），同一批次里前后各测一组调参前的设置作对照；单次之间的波动约 0.5%，批次之间约 0.7%。</p>
+<div class="scroll"><table>
+  <tr><th class="l">配置（四个算子合计 µs/层）</th><th>调参前</th><th>调参后</th><th>变化</th><th>CU·ms/层 调参前 → 后</th></tr>
+  <tr><td>EP8 T=8192</td><td>5337</td><td>5309</td><td>−0.5%</td><td>707 → 626（−11.5%）</td></tr>
+  <tr><td>EP8 T=4096</td><td>2793</td><td>2791</td><td>−0.1%</td><td>367 → 323（−12%）</td></tr>
+  <tr><td>EP4 T=8192</td><td>7137</td><td>7046</td><td>−1.3%</td><td>946 → 817（−13.6%）</td></tr>
+  <tr><td>EP8 T=8192，rank 0 1.23×</td><td>8439</td><td>8337</td><td>−1.2%</td><td>899 → 805（−10.4%）</td></tr>
+  <tr><td>EP8 T=8192，rank 0 4.5×</td><td>30115</td><td>29921</td><td>−0.6%</td><td>—</td></tr>
+</table></div>
+<p>最终设置和依据：</p>
+<ul>
+  <li><b>wait 的 expand：1024 线程（16 个 wave）的 block，占 3/8 的 CU（96 个）。</b>块小或 CU 少都会变慢：4 个 wave 的 block 放在 96 / 64 个 CU 上，EP8 T=8192 慢 3.1% / 3.7%。16 个 wave 的 block 放在 64 个 CU 上，均衡路由下不慢，但 EP4 和倾斜路由下变慢（4.5× 时 +2.1%）。一个 wave 的 64 个 lane 每轮各取一个 token，一轮的 token 全部到齐才进入下一轮，所以最后一轮几乎空着时最慢（16 wave × 48 个 CU：+3.5%）。</li>
+  <li><b>进度信号在最后一段加密（<code>kProgressTail = 3</code>）。</b>原来每个 queue 每用一次 staging buffer 发 4 次进度 FENCE，最后一次之后还剩 1/4 的行要拷出。现在在最后一段剩余步数减半处各多发一次（每个 queue 多 3 个 FENCE），4.5× 倾斜快 2.1%，其余配置不变。</li>
+  <li><b>local copy 占 1/4 的 CU。</b>它变慢了（46 → 96 µs），但紧接着的 wait 少空转同样的时间，CU 少 4%，延迟不变。只占 1/8 时，自己的行很多的 rank（4.5×）会被它拖慢 2%。</li>
+  <li><b>combine_final 不变</b>（一半 CU，4 个 wave 的 block）。所有少用 CU 的变体（含 1024 线程的大 block）kernel 时间不变或变长，算子耗时都多 0.9%–4.4%。</li>
+</ul>
+<p>调参的经验另记在 <code>agent/historical_experience/gfx950/zero_ep/hip/tips.md</code>。新增的两个调参项 <code>kProgressTail</code>（仅 gfx950）和 <code>kFinalThreads</code>（两种架构都有，都等于 256）不改变 gfx1250 生成的代码：16 个 kernel 的 ISA 与 <code>fa040e56</code> 逐字节相同。</p>
 
 <h2>7. 与 MI455X 的差异</h2>
 <div class="scroll"><table>

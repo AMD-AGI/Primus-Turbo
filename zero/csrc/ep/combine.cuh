@@ -94,12 +94,17 @@ __device__ __forceinline__ uint4 pack8(const float *acc) {
             pack_bf16(acc[6], acc[7])};
 }
 
-// Copies the metadata of tokens [t0, t0 + kTokPerBlk) of a source into LDS.
+// combine_final's tokens per block: one per wave.
+constexpr int kFinalTok = kFinalThreads / kWave;
+static_assert(kFinalThreads % kWave == 0 && kFinalThreads >= kMaxRanks && kFinalThreads <= 1024,
+              "kFinalThreads: whole waves, at most 1024");
+
+// Copies the metadata of tokens [t0, t0 + kFinalTok) of a source into LDS (combine_final).
 __device__ __forceinline__ const uint2 *block_meta(const Args &a, uint2 *lds, const uint2 *src,
                                                    int t0, int T) {
-    const int n = min(kTokPerBlk, T - t0) * a.K;
+    const int n = min(kFinalTok, T - t0) * a.K;
     src += (size_t) t0 * a.K;
-    for (int j = threadIdx.x; j < n; j += kThreads)
+    for (int j = threadIdx.x; j < n; j += kFinalThreads)
         lds[j] = src[j];
     return lds + wave_id() * a.K;
 }
@@ -480,14 +485,14 @@ __device__ __forceinline__ void final_rows(int n, uint32_t ranks, const u32x4 *i
 // zero, still once the engines are through: the next writer of these buffers waits only for this.
 template <int R>
 __device__ __forceinline__ void combine_final_tokens(const Args &a, uint4 *out, int T, int b) {
-    __shared__ uint2 meta[kTokPerBlk * kMaxTopk];
-    const int        t0 = b * kTokPerBlk;
+    __shared__ uint2 meta[kFinalTok * kMaxTopk];
+    const int        t0 = b * kFinalTok;
     if (t0 >= T)
         return;
     const uint2 *tm = block_meta(a, meta, meta_of(a, a.me), t0, T);
     // Thread r waits for the queues of rank r that carry this block's tokens, in their phases.
     if (threadIdx.x < a.NR && threadIdx.x != a.me) {
-        const int r = threadIdx.x, tl = min(t0 + kTokPerBlk, T) - 1;
+        const int r = threadIdx.x, tl = min(t0 + kFinalTok, T) - 1;
         const int P = cphases(a), hm = (int) ccut(P, a.ctok[a.me]), G = group_to(a, r, a.me);
         for (int h = t0 >= hm; h <= (tl >= hm); h++) {
             uint64_t       N;
@@ -562,12 +567,12 @@ __device__ __forceinline__ void combine_final_tokens(const Args &a, uint4 *out, 
 // The last block to finish tells every rank this one is done with combine c: its buffers c & 1
 // may take combine c + 2.
 template <int R>
-__global__ void __launch_bounds__(kThreads) combine_final_kernel(Args a, uint4 *out, int T) {
+__global__ void __launch_bounds__(kFinalThreads) combine_final_kernel(Args a, uint4 *out, int T) {
     __shared__ bool last;
     if constexpr (kFinalLoops) {
         // At most final_cus blocks (tuning), each taking token groups b, b + gridDim.x, ... in
         // order.
-        for (int b = blockIdx.x; b < (T + kTokPerBlk - 1) / kTokPerBlk; b += gridDim.x) {
+        for (int b = blockIdx.x; b < (T + kFinalTok - 1) / kFinalTok; b += gridDim.x) {
             combine_final_tokens<R>(a, out, T, b);
             __syncthreads(); // the next group rewrites meta
         }

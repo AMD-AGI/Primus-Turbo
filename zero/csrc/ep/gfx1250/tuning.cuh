@@ -31,9 +31,11 @@ inline int wait_expand_cus(int num_cus) {
 inline int local_copy_cus(int num_cus) {
     return num_cus * 5 / 8;
 }
-// combine_final: one block per kTokPerBlk tokens (kFinalLoops false), or at most final_cus blocks
-// that take the token groups in turn. Its 32 waves per CU of latency-bound reads lose 23-60% on
-// fewer CUs (tips, round 7).
+// Threads of combine_final's blocks: a wave per token.
+constexpr int kFinalThreads = kThreads;
+// combine_final: one block per kFinalThreads / kWave tokens (kFinalLoops false), or at most
+// final_cus blocks that take the token groups in turn. Its 32 waves per CU of latency-bound reads
+// lose 23-60% on fewer CUs (tips, round 7).
 constexpr bool kFinalLoops = false;
 inline int     final_cus(int num_cus) {
     return num_cus;

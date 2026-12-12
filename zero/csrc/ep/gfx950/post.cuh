@@ -26,7 +26,8 @@ namespace {
 // [T j / Qg, T (j + 1) / Qg), j = qloc(i), in order: a token's row goes to the first of
 // its entries on g, in g's layout (as gfx1250 places it), at the position route claimed
 // (this rank's metadata). A dispatch's queue meta_queue(me, g) first copies the routing
-// metadata. After the metadata and every few steps, a FENCE writes progress_gen(sgen) |
+// metadata. After the metadata and every few steps (closer together towards the end:
+// kProgressTail), a FENCE writes progress_gen(sgen) |
 // tokens walked into g's progress word of (me, i), so that g's wait copies the rows out
 // as they land; at the end the arrivals at g and here.
 __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint32_t *base,
@@ -58,9 +59,12 @@ __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint
     const uint32_t     mch    = (uint32_t) ((mbytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
     const uint64_t     prog   = progress_peer(a, g, i);
     const uint32_t     gen    = progress_gen(a.sgen);
+    // The last stretch of `every` steps (or fewer) also fences where the steps left halve, so that
+    // few rows land after the last fence: kProgressTail halvings.
+    const uint32_t tail = steps - (steps - 1) / every * every;
     if (threadIdx.x == 0) {
         const uint64_t bytes = ((uint64_t) nt + mch) * kCopyDwords * 4 +
-                               ((uint64_t) steps / every + 3) * kFenceDwords * 4 +
+                               ((uint64_t) steps / every + 3 + kProgressTail) * kFenceDwords * 4 +
                                2 * kAtomicDwords * 4;
         const uint64_t w = q.w;
         while (w + bytes - load_sys(q.rptr) > q.ring_bytes)
@@ -121,8 +125,13 @@ __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint
             put_copy_linear(q.ring, at + (uint64_t) before * kCopyDwords, mask,
                             a.src + (uint64_t) t * a.row, d, a.row);
         at += (uint64_t) total * kCopyDwords;
-        const bool last  = s0 + kThreads >= nt;
-        const bool fence = other && ((step + 1) % every == 0 || last);
+        const bool     last  = s0 + kThreads >= nt;
+        const uint32_t left  = steps - step - 1; // steps after this one
+        bool           halve = false;
+#pragma unroll
+        for (uint32_t k = 1; k <= kProgressTail; k++)
+            halve |= left && left == tail >> k;
+        const bool fence = other && ((step + 1) % every == 0 || last || halve);
         if (fence) {
             if (threadIdx.x == 0)
                 put_fence(q.ring, at, mask, prog, gen | min(s0 + kThreads, nt));
