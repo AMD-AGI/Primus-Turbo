@@ -94,6 +94,22 @@ MXFP8 kernels raise an error for it. Only the ops that own the activation take i
 `y = sum_k p_k (act(x @ w1ᵀ + fc1_bias) @ w2ᵀ + fc2_bias)`, the fc1 bias added before the
 activation's clamp (GPT-OSS).
 
+### Per-expert post norm
+
+`fused_mega_moe_stage2(..., post_norm_weight=w, post_norm_eps=eps)` normalizes each expert's output
+before the routing weight scales it (Muse Spark's latent MoE):
+`y = sum_k p_k RMSNorm((act_k @ w2ᵀ) * (1 + w))`, with `act` unweighted. The routing weight cannot ride
+the activation here as it does without the norm, since the norm would cancel it. The norm runs in
+the combine's fold, which already reads each routed row whole: it normalizes the row, keeps its
+rstd for the backward and applies `p` before summing the token's rows. The communication hides
+behind the L2 GEMMs as without the norm: the forward's combine shares the L2 GEMM's launch, and on a
+balanced pool the backward's dy dispatch shares the dgrad's, whose tiles run the norm's backward on
+their rows first. A rank with a skewed pool (more than 1.5x an even split's rows) runs the
+dispatch, the norm's backward and the dgrad one after another, where that is faster.
+`post_norm_overlap=False` runs every step on its own in both directions. MI455X BF16 only, without
+expert biases. With it, `wgrad_accum_fp32=True` on both stages also lets the expert wgrads
+accumulate into an fp32 `main_grad`.
+
 ### Gradient accumulation into `main_grad`
 
 `fused_mega_moe_stage1` / `fused_mega_moe_stage2` take `fuse_wgrad_accum_pattern="megatron"`. On
