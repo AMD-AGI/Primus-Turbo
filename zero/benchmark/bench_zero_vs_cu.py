@@ -1,0 +1,209 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The Zero* collective GEMMs (SDMA copies the GPU posts itself, HIP GEMM) on every op of the gfx950 CU
+fused collective GEMMs (benchmark/ops/training/bench_{ag_gemm,gemm_rs,a2a_gemm,gemm_a2a}.py, the copies on
+compute units), Ulysses over the group, one JSON line per (op, model) to compare with theirs.
+
+    ag_gemm  fwd latent up-proj   MLA: zero_ag_gemm of q (K = cq) and of kv (K = ckv), back to back
+    gemm_rs  bwd dgrad            MLA: zero_gemm_rs of d_q_latent and d_kv_latent, back to back
+             bwd dgrad + wgrad    the same, then d_w_q and d_w_kv on the HIP GEMM (the CU op fuses them)
+    a2a_gemm fwd o_proj (+res)    zero_a2a_gemm (no residual)
+             bwd QKV (+dW)        zero_a2a_gemm, then dW_qkv on the HIP GEMM
+    gemm_a2a fwd QKV              zero_gemm_a2a
+             bwd o_proj (+dW)     zero_gemm_a2a, then dW_o on the HIP GEMM
+
+Fields (us, the launch queued behind a GPU sleep, median of iterations, max over ranks): ``zero`` the op
+(and its separate wgrad GEMMs), ``zgemm`` the GEMM part of the op's own fused kernels (``parts="gemm"``:
+no waiting, no copies) plus the wgrad GEMMs, ``zcomm`` the copies alone (``parts="comm"``), ``wgrad`` the
+wgrad GEMMs alone, ``hgemm`` the op's GEMMs (and wgrad GEMMs) as plain HIP GEMMs (``zero_gemm``) on
+unsplit operands.
+
+    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/benchmark/bench_zero_vs_cu.py [--seq 32768]
+"""
+
+import argparse
+import json
+import os
+import statistics
+import sys
+
+import torch
+import torch.distributed as dist
+
+from primus_turbo.zero.collective_gemm import (
+    zero_a2a_gemm,
+    zero_ag_gemm,
+    zero_gemm,
+    zero_gemm_a2a,
+    zero_gemm_rs,
+)
+
+DSV3 = dict(heads=128, cq=1536, ckv=512, dn=128, dr=64, dv=128)
+MLA = {"deepseek-v3": DSV3, "kimi-k2": dict(DSV3, heads=64)}
+ULYSSES = {
+    "llama3.1-8b": dict(hidden=4096, hq=32, hkv=8, d=128),
+    "llama3.1-70b": dict(hidden=8192, hq=64, hkv=8, d=128),
+    "qwen3-30b-a3b": dict(hidden=2048, hq=32, hkv=4, d=128),
+    "qwen3-235b-a22b": dict(hidden=4096, hq=64, hkv=4, d=128),
+    "glm-4.7": dict(hidden=5120, hq=96, hkv=8, d=128),
+    "minimax-m2.5": dict(hidden=3072, hq=48, hkv=8, d=128),
+    "deepseek-v3": dict(hidden=7168, hq=128, hkv=0, d=128),
+}
+
+
+def timeit(fn, group, warmup=5, iters=30):
+    times = []
+    for it in range(warmup + iters):
+        torch.cuda.synchronize()
+        dist.barrier(group=group, device_ids=[torch.cuda.current_device()])
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        torch.cuda._sleep(2_000_000)
+        start.record()
+        fn()
+        end.record()
+        torch.cuda.synchronize()
+        if it >= warmup:
+            times.append(start.elapsed_time(end) * 1e3)
+    t = torch.tensor([statistics.median(times)], device="cuda")
+    dist.all_reduce(t, op=dist.ReduceOp.MAX, group=group)
+    return t.item()
+
+
+def rnd(*shape):
+    return (torch.randn(*shape, device="cuda") * 0.02).bfloat16()
+
+
+def bf16(*shape):
+    return torch.empty(*shape, dtype=torch.bfloat16, device="cuda")
+
+
+def gemm_fn(M, N, K):
+    """A plain HIP GEMM c [M, N] = a [M, K] @ b [N, K]^T."""
+    a, b, c = rnd(M, K), rnd(N, K), bf16(M, N)
+    return lambda: zero_gemm(a, b, out=c)
+
+
+def measure(group, ops, wgrads, hgemms):
+    """ops: parts -> None callables run back to back; wgrads / hgemms: plain GEMM callables."""
+    seq = lambda fns: (lambda: [f() for f in fns])
+    run = lambda parts: seq([lambda o=o: o(parts) for o in ops])
+    zgemm = sum(timeit(lambda o=o: o("gemm"), group) for o in ops)
+    zcomm = sum(timeit(lambda o=o: o("comm"), group) for o in ops)
+    wgrad = timeit(seq(wgrads), group) if wgrads else 0.0
+    return dict(
+        zero=timeit(lambda: (run("all")(), seq(wgrads)()), group),
+        zgemm=zgemm + wgrad,
+        zcomm=zcomm,
+        wgrad=wgrad,
+        hgemm=timeit(seq(hgemms + wgrads), group),
+    )
+
+
+def mla_rows(name, c, seq, group):
+    n = group.size()
+    hl, M = c["heads"] // n, seq // n
+    nq, nkv = hl * (c["dn"] + c["dr"]), hl * (c["dn"] + c["dv"])
+    rows = []
+    # ag_gemm: the q and kv up-projections of the gathered latents
+    ops = []
+    for N, K in ((nq, c["cq"]), (nkv, c["ckv"])):
+        a, w, out = rnd(M, K), rnd(N, K), bf16(n * M, N)
+        ops.append(lambda parts, a=a, w=w, out=out: zero_ag_gemm(a, w, group, out=out, parts=parts))
+    hg = [gemm_fn(seq, nq, c["cq"]), gemm_fn(seq, nkv, c["ckv"])]
+    rows.append(("ag_gemm", "fwd latent up-proj", dict(M=M), measure(group, ops, [], hg)))
+    # gemm_rs: d_q_latent and d_kv_latent of the whole sequence, reduce-scattered; wgrad d_w = g^T @ latent
+    ops = []
+    for N, K in ((c["cq"], nq), (c["ckv"], nkv)):
+        a, w, out = rnd(seq, K), rnd(N, K), bf16(M, N)
+        ops.append(lambda parts, a=a, w=w, out=out: zero_gemm_rs(a, w, group, out=out, parts=parts))
+    hg = [gemm_fn(seq, c["cq"], nq), gemm_fn(seq, c["ckv"], nkv)]
+    wg = [gemm_fn(nq, c["cq"], seq), gemm_fn(nkv, c["ckv"], seq)]
+    rows.append(("gemm_rs", "bwd dgrad", dict(S=seq), measure(group, ops, [], hg)))
+    rows.append(("gemm_rs", "bwd dgrad + wgrad", dict(S=seq), measure(group, ops, wg, hg)))
+    return rows
+
+
+def ulysses_rows(name, c, seq, group):
+    n = group.size()
+    T, hidden, hq, hkv, d = seq // n, c["hidden"], c["hq"], c["hkv"], c["d"]
+    rows = []
+
+    def a2a_gemm_op(K_total, N):
+        # a [n * T, K_total / n] (the full sequence, own heads) -> the sequence owners, @ b [N, K_total]^T
+        a, b, out = rnd(n * T, K_total // n), rnd(N, K_total), bf16(T, N)
+        return lambda parts: zero_a2a_gemm(a, b, group, out=out, parts=parts)
+
+    def gemm_a2a_op(K, N_total):
+        # a [T, K] @ b [N_total, K]^T, column block d bound for rank d
+        a, b, out = rnd(T, K), rnd(N_total, K), bf16(n * T, N_total // n)
+        return lambda parts: zero_gemm_a2a(a, b, group, out=out, parts=parts)
+
+    kqkv, ko = (hq + 2 * hkv) * d, hq * d
+    rows.append(
+        (
+            "a2a_gemm",
+            "fwd o_proj (+res)",
+            dict(T=T),
+            measure(group, [a2a_gemm_op(ko, hidden)], [], [gemm_fn(T, hidden, ko)]),
+        )
+    )
+    if hkv:
+        rows.append(
+            (
+                "a2a_gemm",
+                "bwd QKV (+dW)",
+                dict(T=T),
+                measure(
+                    group, [a2a_gemm_op(kqkv, hidden)], [gemm_fn(kqkv, hidden, T)], [gemm_fn(T, hidden, kqkv)]
+                ),
+            )
+        )
+        rows.append(
+            (
+                "gemm_a2a",
+                "fwd QKV",
+                dict(T=T),
+                measure(group, [gemm_a2a_op(hidden, kqkv)], [], [gemm_fn(T, kqkv, hidden)]),
+            )
+        )
+    rows.append(
+        (
+            "gemm_a2a",
+            "bwd o_proj (+dW)",
+            dict(T=T),
+            measure(group, [gemm_a2a_op(hidden, ko)], [gemm_fn(hidden, ko, T)], [gemm_fn(T, ko, hidden)]),
+        )
+    )
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--seq", type=int, default=32768)
+    args = parser.parse_args()
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
+    dist.init_process_group("nccl")
+    group = dist.group.WORLD
+    n = group.size()
+    work = [(m, c, mla_rows) for m, c in MLA.items()] + [(m, c, ulysses_rows) for m, c in ULYSSES.items()]
+    for model, cfg, build in work:
+        for kind, op, shape, t in build(model, cfg, args.seq, group):
+            if group.rank() == 0:
+                rec = dict(kind=kind, op=op, model=model, seq=args.seq, n=n, **shape, **t)
+                print("JSON " + json.dumps(rec), flush=True)
+        torch.cuda.empty_cache()
+    dist.barrier()
+    torch.cuda.synchronize()
+    sys.stdout.flush()
+    # destroy_process_group can segfault in this image's RCCL; skip the teardown
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()
