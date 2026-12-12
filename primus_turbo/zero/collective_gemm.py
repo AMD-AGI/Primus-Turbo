@@ -508,8 +508,9 @@ def zero_a2a_gemm(
     ``K`` of ``tile_k``; None picks ``default_rs_chunks``).
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the GEMM alone with no waiting (the peers'
-    columns are whatever the bank holds), ``"comm"`` only the pushes; either leaves ``out`` wrong."""
-    assert parts in ("all", "gemm", "comm")
+    columns are whatever the bank holds), ``"comm"`` only the pushes, ``"nowait"`` both with no waiting
+    (what the overlap costs without the dependencies); all but ``"all"`` leave ``out`` wrong."""
+    assert parts in ("all", "gemm", "comm", "nowait")
     assert a.dtype == b.dtype == torch.bfloat16 and a.dim() == b.dim() == 2
     a, b = a.contiguous(), b.contiguous()
     R, rank = group.size(), group.rank()
@@ -575,8 +576,9 @@ def zero_gemm_a2a(
     soon as the GEMM has finished that row chunk of every peer's columns.
 
     ``parts`` splits the op for benchmarks: ``"gemm"`` runs the GEMM alone with no counting and no
-    receiving, ``"comm"`` only the copies, not gated on the GEMM; either leaves ``out`` wrong."""
-    assert parts in ("all", "gemm", "comm")
+    receiving, ``"comm"`` only the copies, not gated on the GEMM, ``"nowait"`` both, the copies not gated
+    (what the overlap costs without the dependencies); all but ``"all"`` leave ``out`` wrong."""
+    assert parts in ("all", "gemm", "comm", "nowait")
     a, b = _check_operands(a, b)
     R, rank = group.size(), group.rank()
     (M, K), NR = a.shape, b.shape[0]
