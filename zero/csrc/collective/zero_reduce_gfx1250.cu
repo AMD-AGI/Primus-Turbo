@@ -4,14 +4,14 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// The reduce of zero_reduce_scatter: the peers' engines push their partials of this rank's rows into
-// this rank's bank, each piece followed by a FENCE raising its flag; this kernel adds the own rows
-// and the bank slots, in src order 0 .. R - 1 and in fp32, and writes out. It reads and writes this
-// GPU's memory only. Workgroups take tiles in address order (tile t on workgroup t mod G), so the
-// pieces that land first are reduced first and the reduce trails the arrivals by about a tile per
-// workgroup. The bank is read with plain loads after the flags are seen at system scope: on gfx1250
-// a system-scope acquire only invalidates the caches below the L2 (the engines' writes reach the
-// L2), and the poisoned-bank tests check it.
+// The reduce of zero_reduce_scatter: the peers' engines push their partials of this rank's rows
+// into this rank's bank, each piece followed by a FENCE raising its flag; this kernel adds the own
+// rows and the bank slots, in src order 0 .. R - 1 and in fp32, and writes out. It reads and writes
+// this GPU's memory only. Workgroups take tiles in address order (tile t on workgroup t mod G), so
+// the pieces that land first are reduced first and the reduce trails the arrivals by about a tile
+// per workgroup. The bank is read with plain loads after the flags are seen at system scope: on
+// gfx1250 a system-scope acquire only invalidates the caches below the L2 (the engines' writes
+// reach the L2), and the poisoned-bank tests check it.
 #include "collective/zero_collective.h"
 
 #include "sdma/sys_sync.cuh"
@@ -29,7 +29,7 @@ namespace {
 constexpr int kThreads = 512;
 
 template <class T> __device__ __forceinline__ float to_f32(T v);
-template <> __device__ __forceinline__ float to_f32<uint16_t>(uint16_t v) {
+template <> __device__ __forceinline__ float        to_f32<uint16_t>(uint16_t v) {
     return __uint_as_float((uint32_t) v << 16);
 }
 template <> __device__ __forceinline__ float to_f32<float>(float v) {
@@ -59,7 +59,8 @@ template <> struct Word<16> {
     using type = __attribute__((ext_vector_type(4))) uint32_t;
 };
 
-template <class T, int W> __device__ __forceinline__ void add_word(float *acc, typename Word<W>::type w) {
+template <class T, int W>
+__device__ __forceinline__ void add_word(float *acc, typename Word<W>::type w) {
     constexpr int E = W / (int) sizeof(T);
 #pragma unroll
     for (int e = 0; e < E; e++) {
@@ -69,8 +70,9 @@ template <class T, int W> __device__ __forceinline__ void add_word(float *acc, t
     }
 }
 
-template <class T, int W> __device__ __forceinline__ typename Word<W>::type pack_word(const float *acc) {
-    constexpr int E = W / (int) sizeof(T);
+template <class T, int W>
+__device__ __forceinline__ typename Word<W>::type pack_word(const float *acc) {
+    constexpr int          E = W / (int) sizeof(T);
     typename Word<W>::type w;
 #pragma unroll
     for (int e = 0; e < E; e++) {
@@ -81,7 +83,8 @@ template <class T, int W> __device__ __forceinline__ typename Word<W>::type pack
 }
 
 // Waits until chunks [known, c1] have landed from every peer.
-template <int R> __device__ __forceinline__ void wait_chunks(const ReduceArgs &a, int &known, int c1) {
+template <int R>
+__device__ __forceinline__ void wait_chunks(const ReduceArgs &a, int &known, int c1) {
     if (!a.epoch || c1 < known)
         return;
     const int src = threadIdx.x;
@@ -93,26 +96,28 @@ template <int R> __device__ __forceinline__ void wait_chunks(const ReduceArgs &a
     known = c1 + 1;
 }
 
-// T elements (uint16_t: bf16 bits), W bytes per lane access, R ranks, UN accesses per lane and source
-// per tile, kThreads * W apart (each access instruction of a wave is contiguous).
+// T elements (uint16_t: bf16 bits), W bytes per lane access, R ranks, UN accesses per lane and
+// source per tile, kThreads * W apart (each access instruction of a wave is contiguous).
 template <class T, int W, int R>
 __global__ void __launch_bounds__(kThreads) reduce_kernel(ReduceArgs a) {
-    using U          = typename Word<W>::type;
-    constexpr int E  = W / (int) sizeof(T);
-    constexpr int UN = W == 16 ? (R <= 4 ? 4 : 2) : 4;
-    constexpr int kTile = kThreads * W * UN;
+    using U              = typename Word<W>::type;
+    constexpr int  E     = W / (int) sizeof(T);
+    constexpr int  UN    = W == 16 ? (R <= 4 ? 4 : 2) : 4;
+    constexpr int  kTile = kThreads * W * UN;
     const uint64_t bytes = a.n * sizeof(T);
     uint64_t       P, off0;
     xfer_piece(bytes, a.chunks, 0, off0, P);
     const char *src[R];
 #pragma unroll
     for (int r = 0; r < R; r++)
-        src[r] = r == a.rank ? (const char *) a.own
-                             : (const char *) a.bank + (uint64_t) ((r - a.rank - 1 + R) % R) * a.slot_bytes;
+        src[r] = r == a.rank
+                     ? (const char *) a.own
+                     : (const char *) a.bank + (uint64_t) ((r - a.rank - 1 + R) % R) * a.slot_bytes;
     char          *out   = (char *) a.out;
     int            known = 0;
     const uint64_t full  = bytes / kTile * kTile;
-    for (uint64_t t0 = (uint64_t) blockIdx.x * kTile; t0 < full; t0 += (uint64_t) gridDim.x * kTile) {
+    for (uint64_t t0 = (uint64_t) blockIdx.x * kTile; t0 < full;
+         t0 += (uint64_t) gridDim.x * kTile) {
         wait_chunks<R>(a, known, (int) ((t0 + kTile - 1) / P));
         U v[R][UN];
 #pragma unroll

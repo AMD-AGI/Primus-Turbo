@@ -172,13 +172,13 @@ __host__ __device__ __forceinline__ uint32_t xfer_item_dwords(const Xfer &x, uin
 __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
     __shared__ uint64_t start_dw;
     __shared__ uint32_t at[kMaxQueueItems + 1];
-    const XferPost    &p     = a.p;
-    const int          total = p.num_xfers * p.chunks;
-    const int          n     = total > i ? (total - i + a.Q - 1) / a.Q : 0;
-    const DeviceQueue &q     = a.dq[i];
+    const XferPost     &p     = a.p;
+    const int           total = p.num_xfers * p.chunks;
+    const int           n     = total > i ? (total - i + a.Q - 1) / a.Q : 0;
+    const DeviceQueue  &q     = a.dq[i];
     for (int k = threadIdx.x; k < n; k += kThreads) {
-        const int  it = i + k * a.Q;
-        const Xfer &x = p.x[it % p.num_xfers];
+        const int   it = i + k * a.Q;
+        const Xfer &x  = p.x[it % p.num_xfers];
         uint64_t    off, size;
         xfer_piece(x.bytes, p.chunks, it / p.num_xfers, off, size);
         at[k + 1] = xfer_item_dwords(x, size);
@@ -207,7 +207,7 @@ __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
     const uint64_t mask = q.ring_bytes / 4 - 1;
     for (int k = threadIdx.x; k < n; k += kThreads) {
         const int   it = i + k * a.Q, c = it / p.num_xfers;
-        const Xfer &x  = p.x[it % p.num_xfers];
+        const Xfer &x = p.x[it % p.num_xfers];
         uint64_t    off, size;
         xfer_piece(x.bytes, p.chunks, c, off, size);
         if (!size)
@@ -450,9 +450,8 @@ void post_xfers(Poster *poster, const XferPost &post, uint32_t flag_value, hipSt
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
-void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_flag,
-                     Poster *second, const XferPost &second_post, uint32_t second_flag,
-                     hipStream_t stream) {
+void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_flag, Poster *second,
+                     const XferPost &second_post, uint32_t second_flag, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(first != second, "a pair posts on two posters");
     XferArgs a = xfer_args(first, first_post, first_flag);
     XferArgs b = xfer_args(second, second_post, second_flag);

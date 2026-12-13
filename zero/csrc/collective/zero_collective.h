@@ -135,9 +135,8 @@ struct XferPost {
 void post_xfers(Poster *poster, const XferPost &post, uint32_t flag_value, hipStream_t stream);
 
 // post_xfers(first, ...) and post_xfers(second, ...) in one kernel launch.
-void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_flag,
-                     Poster *second, const XferPost &second_post, uint32_t second_flag,
-                     hipStream_t stream);
+void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_flag, Poster *second,
+                     const XferPost &second_post, uint32_t second_flag, hipStream_t stream);
 
 // The reduce of zero_reduce_scatter (CU, this GPU's memory only): out [n] = the sum over src = 0 ..
 // R - 1, in that order and in fp32, of own (src == rank) or bank slot (src - rank - 1) mod R
