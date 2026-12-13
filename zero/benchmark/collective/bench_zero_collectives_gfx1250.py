@@ -15,7 +15,7 @@ Paths: ``push`` / ``pull`` the general path (any ``out``, two hops through the Z
 ``out`` in a ``zero_symmetric_empty`` buffer (one hop), ``inplace`` AG with ``x`` its own block of a
 symmetric ``out`` (no own copy).
 
-    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 benchmark/ops/training/bench_zero_collectives_gfx1250.py \
+    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/benchmark/collective/bench_zero_collectives_gfx1250.py \
         [--suite sweep shapes concurrent reduce] [--sizes-mib 1 4 16 ...] [--json out.json]
 """
 
@@ -25,8 +25,7 @@ import statistics
 
 import torch
 import torch.distributed as dist
-
-from primus_turbo.zero import (
+from primus_zero.collective import (
     zero_all_gather,
     zero_all_to_all,
     zero_reduce_scatter,
@@ -89,7 +88,7 @@ class Bench:
 
     def fns(self, op, m, paths):
         """{name: fn} for RCCL and the Zero* paths at send bytes ``m`` (bf16)."""
-        R, rank, g = self.R, self.rank, self.g
+        rank, g = self.rank, self.g
         x, out_n = self.tensors(op, m)
         out = torch.empty(out_n, dtype=torch.bfloat16, device="cuda")
         sym_out = self.sym[: out_n * 2].view(torch.bfloat16)
@@ -184,7 +183,7 @@ def concurrent(b, op, m, gemm_mnk, zero_fn_name):
 
 def reduce_alone(b, m, num_cus):
     """The reduce kernel of zero_reduce_scatter alone (no waiting): its time on ``num_cus`` workgroups."""
-    from primus_turbo.zero.collective_gemm import _require_module
+    from primus_zero.runtime import require as _require_module
 
     R, rank = b.R, b.rank
     B = m // R
@@ -209,7 +208,9 @@ def reduce_alone(b, m, num_cus):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--suite", nargs="+", default=["sweep", "shapes", "concurrent", "reduce"])
-    p.add_argument("--sizes-mib", nargs="+", type=float, default=[1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024])
+    p.add_argument(
+        "--sizes-mib", nargs="+", type=float, default=[1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
+    )
     p.add_argument("--ops", nargs="+", default=["ag", "rs", "a2a"])
     p.add_argument("--paths", nargs="+", default=["push", "pull", "sym", "inplace"])
     p.add_argument("--rs-cus", type=int, help="zero_reduce_scatter num_cus (default: the op's)")
@@ -228,7 +229,7 @@ def main():
         for op in args.ops:
             for mib in args.sizes_mib:
                 m = int(mib * 2**20)
-                b.point(f"sweep", op, m, [q for q in args.paths if op == "ag" or q != "inplace"])
+                b.point("sweep", op, m, [q for q in args.paths if op == "ag" or q != "inplace"])
     if "shapes" in args.suite:
         for name, H in SP_MODELS.items():
             for s in SEQS:
@@ -245,16 +246,29 @@ def main():
         if "a2a" in args.ops:
             for name, c in ULYSSES_MODELS.items():
                 for s in SEQS:
-                    b.point(f"ulysses o {name} s={s}", "a2a", s * c["hq"] // R * c["d"] * 2,
-                            [q for q in args.paths if q != "inplace"])
+                    b.point(
+                        f"ulysses o {name} s={s}",
+                        "a2a",
+                        s * c["hq"] // R * c["d"] * 2,
+                        [q for q in args.paths if q != "inplace"],
+                    )
                     if c["hkv"]:
-                        b.point(f"ulysses qkv {name} s={s}", "a2a", s // R * (c["hq"] + 2 * c["hkv"]) * c["d"] * 2,
-                                [q for q in args.paths if q != "inplace"])
+                        b.point(
+                            f"ulysses qkv {name} s={s}",
+                            "a2a",
+                            s // R * (c["hq"] + 2 * c["hkv"]) * c["d"] * 2,
+                            [q for q in args.paths if q != "inplace"],
+                        )
     if "concurrent" in args.suite:
         # llama3.1-70b TP4 MLP up projection, 16K tokens
         mnk = (16384, 7168, 8192)
-        for op, m, path in (("ag", 64 << 20, "push"), ("ag", 64 << 20, "sym"), ("rs", 256 << 20, None),
-                            ("a2a", 64 << 20, "push"), ("a2a", 64 << 20, "sym")):
+        for op, m, path in (
+            ("ag", 64 << 20, "push"),
+            ("ag", 64 << 20, "sym"),
+            ("rs", 256 << 20, None),
+            ("a2a", 64 << 20, "push"),
+            ("a2a", 64 << 20, "sym"),
+        ):
             if op in args.ops:
                 concurrent(b, op, m, mnk, path)
     if "reduce" in args.suite and R > 1:

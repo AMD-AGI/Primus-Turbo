@@ -14,7 +14,7 @@
 // Build in the container from the repository root (gfx950; gfx1250 with -DPRIMUS_TURBO_GFX1250
 // --offload-arch=gfx1250), HSAKMT = the ROCm lib directory holding libhsakmt.a:
 //   hipcc -O2 -std=c++20 --offload-arch=gfx950 -DPRIMUS_TURBO_GFX950 -Izero/csrc \
-//       zero/tests/sdma_smoke.cu -L$HSAKMT -l:libhsakmt.a -L$HSAKMT/rocm_sysdeps/lib \
+//       zero/tests/runtime/sdma_smoke.cu -L$HSAKMT -l:libhsakmt.a -L$HSAKMT/rocm_sysdeps/lib \
 //       -Wl,-rpath,$HSAKMT/rocm_sysdeps/lib -ldrm -ldrm_amdgpu -lnuma -o /tmp/sdma_smoke
 //   HSA_ENABLE_SDMA=0 /tmp/sdma_smoke <src gpu> <dst gpu> [rows] [row bytes] [queues] [engine]
 //   HSA_ENABLE_SDMA=0 /tmp/sdma_smoke a2a [gpus] [rows per link] [row bytes]   (all-to-all time)

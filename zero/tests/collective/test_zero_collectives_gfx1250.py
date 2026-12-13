@@ -14,8 +14,8 @@ host sync, chunks and queue counts switching, banks poisoned.
 Every rank derives every rank's input from a seed, so the references need no communication, which
 also lets two ranks share one GPU (``--share-gpu``, gloo host collectives).
 
-    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/test_zero_collectives_gfx1250.py [--quick]
-    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 2 zero/tests/test_zero_collectives_gfx1250.py --share-gpu
+    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/collective/test_zero_collectives_gfx1250.py [--quick]
+    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 2 zero/tests/collective/test_zero_collectives_gfx1250.py --share-gpu
 """
 
 import argparse
@@ -320,14 +320,14 @@ def main():
 
 
 def _torchrun(nproc, *extra):
-    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    zero_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     cmd = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={nproc}", __file__, *extra]
     env = {
         **os.environ,
         "PYTHONPATH": os.pathsep.join(map(os.path.abspath, sys.path)),
         "HSA_ENABLE_SDMA": "0",
     }
-    return subprocess.run(cmd, cwd=repo_root, env=env, timeout=1800).returncode
+    return subprocess.run(cmd, cwd=zero_root, env=env, timeout=1800).returncode
 
 
 _needs_zero = pytest.mark.skipif(

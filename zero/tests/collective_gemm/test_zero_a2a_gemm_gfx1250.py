@@ -8,7 +8,7 @@
 zero_a2a_gemm also uneven chunks and the staggered order), every call over banks poisoned with bf16 NaN,
 then back-to-back calls of both ops without a host sync (banks, epochs and chunk counts alternate).
 
-    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/test_zero_a2a_gemm_gfx1250.py
+    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/collective_gemm/test_zero_a2a_gemm_gfx1250.py
 """
 
 import os

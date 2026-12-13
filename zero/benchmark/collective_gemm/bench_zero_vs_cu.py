@@ -24,7 +24,7 @@ Fields (us, the launch queued behind a GPU sleep, median of iterations, max over
 the wgrad included), ``zcomm`` the copies alone (``parts="comm"``), ``wgrad`` the wgrads alone, ``hgemm``
 the op's GEMMs as plain HIP GEMMs (``zero_gemm``) on unsplit operands plus the wgrads.
 
-    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/benchmark/bench_zero_vs_cu.py [--seq 32768]
+    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/benchmark/collective_gemm/bench_zero_vs_cu.py [--seq 32768]
 """
 
 import argparse

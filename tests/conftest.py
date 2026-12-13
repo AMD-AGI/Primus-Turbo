@@ -47,6 +47,8 @@ _GFX1250_ENABLED_TESTS = (
     "tests/pytorch/deep_ep/test_intranode.py",
     # Source-only: the imports between the FlyDSL DeepEP modules, the same on every GPU.
     "tests/pytorch/deep_ep/test_module_layering.py",
+    # ZeroEPTokenDispatcher over ZeroEP (primus_zero.ep): Zero's integration test in Primus-Turbo.
+    "tests/pytorch/modules/test_zero_ep_token_dispatcher.py",
     # bf16 grouped GEMM through the backend registry: Triton, plus the FlyDSL
     # WMMA/TDM kernels in grouped_gemm_bf16_kernel_gfx1250.py.
     "tests/pytorch/ops/test_grouped_gemm.py",

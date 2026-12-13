@@ -13,7 +13,7 @@ Columns (us, the launch queued behind a GPU sleep, median of iterations, max ove
 ``gemm`` and ``comm`` of each op (``parts=``), and ``pair``, the two ops of a direction back to back in
 one timed region (compare it with the CU op's ``fused``).
 
-    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/benchmark/bench_zero_mla_shapes.py [--seq 32768]
+    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/benchmark/collective_gemm/bench_zero_mla_shapes.py [--seq 32768]
 """
 
 import argparse

@@ -92,7 +92,7 @@ void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t str
 void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poster *second,
                const Push &second_push, uint32_t second_flag, hipStream_t stream);
 
-// ---- Xfer posts (the standalone collectives, primus_turbo.zero.collectives) ----
+// ---- Xfer posts (the standalone collectives, primus_zero.collective) ----
 //
 // An Xfer moves `bytes` from src to dst in the post's `chunks` pieces: piece c is bytes
 // [c P, min((c + 1) P, bytes)) with P = ceil(bytes / chunks) rounded up to kXferAlign, and an empty

@@ -7,9 +7,9 @@
 """The Zero* GEMM tile (``zero/csrc/gemm``) alone on one GPU: the baseline metric of its optimization,
 on the GEMMs the Zero* collective GEMMs run in training.
 
-For every layer of benchmark/ops/training/bench_ag_gemm_gfx1250.py (``all_gather(a) @ w.T``: ``seq``
-gathered rows, this rank's ``N / tp`` weight rows) and of bench_gemm_rs_gfx1250.py (``a @ w.T`` before
-the reduce-scatter: ``seq`` rows, ``K / tp`` input features) and every ``--seq``, columns (us, the
+For every layer of Primus-Turbo's benchmark/ops/training/bench_ag_gemm_gfx1250.py (``all_gather(a) @
+w.T``: ``seq`` gathered rows, this rank's ``N / tp`` weight rows) and bench_gemm_rs_gfx1250.py (``a @ w.T``
+before the reduce-scatter: ``seq`` rows, ``K / tp`` input features), AG_LAYERS and RS_LAYERS here, and every ``--seq``, columns (us, the
 launch queued behind a GPU sleep so host time is hidden, median of iterations; TFLOPS from the median):
 
     hip       ``zero_gemm`` on the default tile (or ``--tile``)
@@ -23,28 +23,41 @@ launch queued behind a GPU sleep so host time is hidden, median of iterations; T
     err       max abs difference of ``hip`` and ``hip_op`` from ``blaslt``
     ferr      the same of ``fly_op``
 
-The FlyDSL columns are skipped with ``--no-flydsl``. A column whose op fails on a shape shows nan.
+The FlyDSL columns (Primus-Turbo's backend) are skipped with ``--no-flydsl`` or without Primus-Turbo. A column whose op fails on a shape shows nan.
 ``--json`` prints one JSON line per shape, the record a kernel-optimize campaign compares rounds by;
 ``geomean`` closes the table (hip us and TFLOPS, hip_op, fly_op and fly/hip).
 
-    python zero/benchmark/bench_zero_gemm_tile.py [--tp 4] [--seq 16384 32768] [--json]
+    python zero/benchmark/gemm/bench_zero_gemm_tile.py [--tp 4] [--seq 16384 32768] [--json]
 """
 
 import argparse
+import importlib.util
 import json
 import math
 import statistics
-import sys
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmark" / "ops" / "training"))
-from bench_ag_gemm_gfx1250 import LAYERS as AG_LAYERS
-from bench_gemm_rs_gfx1250 import LAYERS as RS_LAYERS
 from primus_zero.collective_gemm import zero_ag_gemm, zero_gemm_rs
 from primus_zero.gemm import gemm_tiles, zero_gemm
+
+# the layers of Primus-Turbo's gfx1250 AG / RS benches; keep them the same
+# (name, hidden, column-parallel output features before the TP split)
+AG_LAYERS = {
+    "llama3-70b qkv": (8192, (64 + 2 * 8) * 128),
+    "llama3-70b gate_up": (8192, 2 * 28672),
+    "llama3-8b qkv": (4096, (32 + 2 * 8) * 128),
+    "llama3-8b gate_up": (4096, 2 * 14336),
+    "qwen2.5-32b gate_up": (5120, 2 * 27648),
+}
+# (name, hidden = output features, row-parallel input features before the TP split)
+RS_LAYERS = {
+    "llama3-70b o_proj": (8192, 8192),
+    "llama3-70b down": (8192, 28672),
+    "llama3-8b o_proj": (4096, 4096),
+    "llama3-8b down": (4096, 14336),
+    "qwen2.5-32b down": (5120, 27648),
+}
 
 
 def timeit(fn, warmup=5, iters=30):
@@ -153,6 +166,7 @@ def main():
     parser.add_argument("--no-flydsl", action="store_true", help="skip the FlyDSL column")
     parser.add_argument("--json", action="store_true", help="also print one JSON line per shape")
     args = parser.parse_args()
+    flydsl = not args.no_flydsl and importlib.util.find_spec("primus_turbo") is not None
     tile = tuple(args.tile) if args.tile else gemm_tiles()[0]
     group = one_rank_group()
     print(f"tile {tile}, tp {args.tp}")
@@ -161,7 +175,7 @@ def main():
     for layer, seq, M, N, K in shapes(args.tp, args.seq):
         if args.layers and not any(s in layer for s in args.layers):
             continue
-        t = bench_shape(layer[:2], M, N, K, tile, group, not args.no_flydsl)
+        t = bench_shape(layer[:2], M, N, K, tile, group, flydsl)
         t["hip/blaslt"] = t["hip"] / t["blaslt"]
         row = "".join(f"{t[c]:>9{FORMATS.get(c, '.1f')}}" for c in COLS)
         print(f"{layer:<26}{seq:>7}{M:>7}{N:>7}{K:>6}" + row, flush=True)

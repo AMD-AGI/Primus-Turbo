@@ -8,7 +8,7 @@
 earlier ones) against fp32 references: the MLA q / kv pattern and three ops, every call over banks
 poisoned with bf16 NaN, then back-to-back calls alternating with zero_ag_gemm without a host sync.
 
-    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/test_zero_ag_group.py
+    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/collective_gemm/test_zero_ag_group.py
 """
 
 import os

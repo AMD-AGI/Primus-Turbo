@@ -9,7 +9,8 @@ with the checks of tests/pytorch/ops/test_ag_gemm_gfx1250.py and test_gemm_rs_gf
 rows on every call, NaN outputs, poisoned banks. ``--backend`` picks the GEMM: ``hip``
 (``primus_zero.collective_gemm``), ``flydsl`` (``fused_collective_gemm.gfx1250.zero_collective_gemm``)
 or ``mixed``, alternating the two call by call over their shared workspace and epochs (gfx950: ``hip``
-only).
+only). The FlyDSL backend is Primus-Turbo's: its cases are Turbo integration cases, run only when
+Primus-Turbo is installed.
 
 The pytest entry launches this file under torchrun for every world size the node has GPUs for, and
 with two ranks on GPU 0, once per backend. Ranks sharing a GPU (``--share-gpu``, gloo for the host
@@ -17,12 +18,13 @@ collectives) only run shapes small enough that both ranks' launches are resident
 whose tiles wait for a peer's pushes cannot hold every compute unit while the peer's poster waits for
 one.
 
-    pytest zero/tests/test_zero_collective_gemm_gfx1250.py
-    torchrun --nproc_per_node 4 zero/tests/test_zero_collective_gemm_gfx1250.py [--quick] [--backend hip]
-    torchrun --nproc_per_node 2 zero/tests/test_zero_collective_gemm_gfx1250.py --share-gpu
+    pytest zero/tests/collective_gemm/test_zero_collective_gemm_gfx1250.py
+    torchrun --nproc_per_node 4 zero/tests/collective_gemm/test_zero_collective_gemm_gfx1250.py [--quick] [--backend hip]
+    torchrun --nproc_per_node 2 zero/tests/collective_gemm/test_zero_collective_gemm_gfx1250.py --share-gpu
 """
 
 import argparse
+import importlib.util
 import os
 import subprocess
 import sys
@@ -289,22 +291,25 @@ def main():
 
 
 def _torchrun(nproc, *extra):
-    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    zero_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     cmd = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={nproc}", __file__, *extra]
     env = {
         **os.environ,
         "PYTHONPATH": os.pathsep.join(map(os.path.abspath, sys.path)),
         "HSA_ENABLE_SDMA": "0",
     }
-    return subprocess.run(cmd, cwd=repo_root, env=env, timeout=1800).returncode
+    return subprocess.run(cmd, cwd=zero_root, env=env, timeout=1800).returncode
 
 
 _needs_zero = pytest.mark.skipif(
     not (torch.cuda.is_available() and (is_gfx1250() or is_gfx950()) and zero_collective_available()),
     reason="the Zero* collective GEMMs need primus_zero._C and a gfx1250 or gfx950 GPU",
 )
-# the FlyDSL backend is gfx1250's
-_BACKENDS_HERE = BACKENDS if torch.cuda.is_available() and is_gfx1250() else ("hip",)
+# the FlyDSL backend is gfx1250's and Primus-Turbo's
+_HAS_FLYDSL = (
+    torch.cuda.is_available() and is_gfx1250() and importlib.util.find_spec("primus_turbo") is not None
+)
+_BACKENDS_HERE = BACKENDS if _HAS_FLYDSL else ("hip",)
 
 
 @_needs_zero

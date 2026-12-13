@@ -14,3 +14,6 @@
     collective_gemm  ZeroAG + GEMM, GEMM + ZeroRS and the all-to-all GEMMs
 
 Their kernels live in zero/csrc and build into ``primus_zero._C``, loaded with the first op."""
+
+# primus_zero._C links libc10 / libtorch without a path to them: torch has to be loaded first.
+import torch  # noqa: F401

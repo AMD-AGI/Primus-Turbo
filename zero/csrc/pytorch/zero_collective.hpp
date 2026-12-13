@@ -20,7 +20,7 @@ namespace primus_turbo::pytorch::zero_collective {
 
 // Posts the SDMA pushes of the Zero* collective GEMMs on the current stream; the buffers and flags
 // it copies between are allocated and mapped by the caller
-// (primus_turbo.zero.collective_gemm).
+// (primus_zero.collective_gemm).
 class Poster {
 public:
     Poster(const std::string &owner, int64_t num_queues, int64_t first_engine);

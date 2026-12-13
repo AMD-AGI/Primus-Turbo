@@ -6,8 +6,8 @@
 
 // The architecture layer of the Zero* kernels: the few things gfx1250 (MI455X) and gfx950 (MI355X)
 // do differently, so that the rest of zero/csrc is one source for both. A build targets one of them
-// (setup.py passes PRIMUS_TURBO_GFX1250 or PRIMUS_TURBO_GFX950 to the host and device passes alike,
-// so host code sizes its launches with the same wave width as the kernels).
+// (build_config.py passes PRIMUS_TURBO_GFX1250 or PRIMUS_TURBO_GFX950 to the host and device passes
+// alike, so host code sizes its launches with the same wave width as the kernels).
 // runtime/arch/<arch>/arch.cuh defines, in primus_turbo::zero_arch, the same names for each:
 //   - kWave (32 / 64), kGfx950, kArchName;
 //   - wait_stores(): the wait for a wave's own stores (s_wait_storecnt on gfx12, vmcnt on gfx9);

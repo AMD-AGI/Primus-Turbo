@@ -17,7 +17,7 @@ Columns (us, median, max over ranks): ``gemm`` hipBLASLt alone, ``a2a`` RCCL alo
 unfused sequence, ``zero`` the Zero* op, ``fgemm`` its GEMM alone (no waiting, no copies), ``fcomm``
 its copies alone, ``speedup`` serial / zero. Set HSA_ENABLE_SDMA=0.
 
-    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 benchmark/ops/training/bench_a2a_gemm_gfx1250.py
+    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/benchmark/collective_gemm/bench_a2a_gemm_gfx1250.py
 """
 
 import argparse
@@ -26,8 +26,7 @@ import statistics
 
 import torch
 import torch.distributed as dist
-
-from primus_turbo.zero.collective_gemm import zero_a2a_gemm, zero_gemm_a2a
+from primus_zero.collective_gemm import zero_a2a_gemm, zero_gemm_a2a
 
 MODELS = {
     "llama3.1-8b": dict(hidden=4096, hq=32, hkv=8, d=128),

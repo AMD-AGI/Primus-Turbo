@@ -8,7 +8,7 @@
 split count of a few shapes, the default split, strided operands (slices of wider activations), and
 bitwise determinism of the split-K sum.
 
-    pytest zero/tests/test_zero_wgrad.py
+    pytest zero/tests/gemm/test_zero_wgrad.py
 """
 
 import pytest

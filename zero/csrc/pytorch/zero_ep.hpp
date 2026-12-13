@@ -19,7 +19,7 @@ namespace primus_turbo::pytorch::zero_ep {
 
 // Owns this rank's scratch (the SDMA queues are shared by the engines of a device); the routing,
 // staging and combine buffers of all ranks are allocated and mapped by the caller
-// (primus_turbo.zero.ep.ZeroEPPool) and handed over with add_routing_buffers / add_staging_buffers,
+// (primus_zero.ep.ZeroEPPool) and handed over with add_routing_buffers / add_staging_buffers,
 // and the combine buffers (every rank's receive buffer and control words, this rank's partial
 // buffer) at construction.
 class Engine {

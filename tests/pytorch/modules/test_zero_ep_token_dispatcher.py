@@ -6,13 +6,16 @@
 
 """ZeroEPTokenDispatcher forward and backward through two layers sharing one ZeroEP pool.
 
+A Primus-Turbo integration test: Turbo's TokenDispatcher over ZeroEP (primus_zero.ep, through
+primus_turbo.zero); the ZeroEP tests themselves are zero/tests/ep.
+
 The pytest entry launches this file under torchrun on two ranks sharing GPU 0 and for every world
 size the node has GPUs for (``--share-gpu``: every rank on GPU 0, gloo for the host collectives,
 small shapes only).
 
-    pytest zero/tests/test_zero_ep_token_dispatcher.py
-    torchrun --nproc_per_node 4 zero/tests/test_zero_ep_token_dispatcher.py
-    torchrun --nproc_per_node 2 zero/tests/test_zero_ep_token_dispatcher.py --share-gpu
+    pytest tests/pytorch/modules/test_zero_ep_token_dispatcher.py
+    torchrun --nproc_per_node 4 tests/pytorch/modules/test_zero_ep_token_dispatcher.py
+    torchrun --nproc_per_node 2 tests/pytorch/modules/test_zero_ep_token_dispatcher.py --share-gpu
 """
 
 import argparse
@@ -296,7 +299,7 @@ def main():
 
 
 def _torchrun(nproc, *extra):
-    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     cmd = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={nproc}", __file__, *extra]
     env = {
         **os.environ,

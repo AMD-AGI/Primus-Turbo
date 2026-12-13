@@ -9,8 +9,8 @@ peers' banks), the counter-gated push and notify + pull (the receiver's engines 
 sender's bank once its flag is up). Every epoch first poisons this rank's bank, and every byte that
 lands is checked against what its source sent.
 
-    torchrun --nproc_per_node 4 zero/tests/test_zero_collective_push.py [--iters 6]
-    pytest zero/tests/test_zero_collective_push.py      (2 ranks and every GPU count the node has)
+    torchrun --nproc_per_node 4 zero/tests/collective/test_zero_collective_push.py [--iters 6]
+    pytest zero/tests/collective/test_zero_collective_push.py      (2 ranks and every GPU count the node has)
 """
 
 import argparse

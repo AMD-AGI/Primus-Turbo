@@ -8,7 +8,7 @@
 with ``dw = wa.T @ wb``, zero_a2a_gemm with ``dw = A.T @ x`` (A the exchanged operand), against fp32
 references, every call over banks poisoned with bf16 NaN, then back-to-back calls without a host sync.
 
-    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/test_zero_wgrad_ops.py
+    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/collective_gemm/test_zero_wgrad_ops.py
 """
 
 import os

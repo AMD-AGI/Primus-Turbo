@@ -6,7 +6,7 @@
 
 """MoE dispatch into the FC1 grouped GEMM: ZeroEP vs Turbo DeepEP + permute vs RCCL all-to-all.
 
-    torchrun --nproc-per-node 4 zero/benchmark/bench_zero_ep_dispatch.py [--tokens 1024 2048 4096]
+    torchrun --nproc-per-node 4 zero/benchmark/ep/bench_zero_ep_dispatch.py [--tokens 1024 2048 4096]
 
 Per configuration, per epoch (max over ranks, mean over iterations):
   dispatch          dispatch alone, until the expert-contiguous operand and group_lens are ready
@@ -14,7 +14,8 @@ Per configuration, per epoch (max over ranks, mean over iterations):
   gemm              the grouped GEMM alone on the same operand (lower bound of dispatch+gemm)
 ZeroEP "pipelined" queues dispatch e + 1 before the wait of e; "serial" runs them back to back, alone and
 with the combine back. The pool's per-buffer and total memory are printed too. "deepep overlap" runs
-dispatch e + 1 on a second stream beside the GEMM of e.
+dispatch e + 1 on a second stream beside the GEMM of e. The grouped GEMM and DeepEP are Primus-Turbo's:
+without it only the dispatch / combine rows run.
 """
 
 import argparse
@@ -22,10 +23,13 @@ import os
 
 import torch
 import torch.distributed as dist
+from primus_zero.ep import ZeroEPPool
 
-import primus_turbo.pytorch as turbo
-from primus_turbo.pytorch.modules.moe.token_dispatcher import DeepEPTokenDispatcher
-from primus_turbo.zero.ep import ZeroEPPool
+try:
+    import primus_turbo.pytorch as turbo
+    from primus_turbo.pytorch.modules.moe.token_dispatcher import DeepEPTokenDispatcher
+except ImportError:
+    turbo = None
 
 
 def timed(fn, iters, warmup, repeats=3):
@@ -98,6 +102,8 @@ def main():
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--skip", nargs="*", default=[], help="paths to skip: zeroep deepep rccl")
     args = p.parse_args()
+    if turbo is None:
+        args.skip.append("deepep")
 
     local = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local)
@@ -173,7 +179,8 @@ class Bench:
         self.report(f"{tag} dispatch+combine serial", T, step(False, pipelined=False, combine=True))
         held["t"] = pool.dispatch(x, topk, probs)
         self.report(f"{tag} dispatch pipelined", T, step(False))
-        self.report(f"{tag} dispatch+gemm pipelined", T, step(True))
+        if turbo is not None:
+            self.report(f"{tag} dispatch+gemm pipelined", T, step(True))
         pool.wait(held["t"])
         pool.release(held.pop("t"))
         if self.rank == 0:
@@ -185,7 +192,7 @@ class Bench:
                 flush=True,
             )
         pool.destroy()
-        if Q == a.queues[-1]:
+        if Q == a.queues[-1] and turbo is not None:
             self.report("gemm alone (exact M)", T, lambda i: self.gemm(a_exact, lens, offs))
 
     def deepep(self, T, x, topk, probs):
@@ -223,6 +230,8 @@ class Bench:
 
     def rccl(self, T, x, topk):
         self.report("rccl a2a+regroup dispatch", T, lambda i: self.rccl_dispatch(x, topk))
+        if turbo is None:
+            return
 
         def rc_gemm(i):
             a, lens = self.rccl_dispatch(x, topk)

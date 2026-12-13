@@ -13,7 +13,7 @@ are checked for several ranks without a second GPU or the SDMA pushes; the full 
 test_zero_collective_gemm_gfx1250.py's. Outputs start as NaN, so an element the kernel does not
 write fails.
 
-    pytest zero/tests/test_zero_gemm_gfx1250.py
+    pytest zero/tests/gemm/test_zero_gemm_gfx1250.py
 """
 
 import pytest

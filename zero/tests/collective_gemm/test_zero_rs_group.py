@@ -9,7 +9,7 @@ the weight gradients, then the own tiles) against fp32 references: the MLA dq / 
 without wgrads and three ops, every call over banks poisoned with bf16 NaN, then back-to-back calls
 alternating with zero_gemm_rs without a host sync.
 
-    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/test_zero_rs_group.py
+    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/collective_gemm/test_zero_rs_group.py
 """
 
 import os

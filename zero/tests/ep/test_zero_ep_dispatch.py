@@ -10,9 +10,9 @@ The pytest entry launches this file under torchrun on one rank, on two ranks sha
 every world size the node has GPUs for. Ranks sharing a GPU (``--share-gpu``, gloo for the host
 collectives) run only small shapes, so that every rank's waiting kernels fit on the GPU at once.
 
-    pytest zero/tests/test_zero_ep_dispatch.py
-    torchrun --nproc_per_node 4 zero/tests/test_zero_ep_dispatch.py
-    torchrun --nproc_per_node 2 zero/tests/test_zero_ep_dispatch.py --share-gpu
+    pytest zero/tests/ep/test_zero_ep_dispatch.py
+    torchrun --nproc_per_node 4 zero/tests/ep/test_zero_ep_dispatch.py
+    torchrun --nproc_per_node 2 zero/tests/ep/test_zero_ep_dispatch.py --share-gpu
 """
 
 import argparse
@@ -551,14 +551,14 @@ def main():
 
 
 def _torchrun(nproc, *extra):
-    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    zero_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     cmd = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={nproc}", __file__, *extra]
     env = {
         **os.environ,
         "PYTHONPATH": os.pathsep.join(map(os.path.abspath, sys.path)),
         "HSA_ENABLE_SDMA": "0",
     }
-    return subprocess.run(cmd, cwd=repo_root, env=env, timeout=1800).returncode
+    return subprocess.run(cmd, cwd=zero_root, env=env, timeout=1800).returncode
 
 
 _needs_zero_ep = pytest.mark.skipif(
