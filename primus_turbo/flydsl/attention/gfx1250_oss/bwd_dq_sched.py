@@ -508,11 +508,16 @@ def ring_g0(ops, tile_off, stage, live=None, tmp="s96"):
         if tile_off is None:
             out += [f"s_mov_b32 s{g0 + 2}, {ga[0]}", f"s_mov_b32 s{g0 + 3}, {ga[1]}"]
         else:
+            # 64-bit address + the signed offset (gs < 0: dQ's tiles run down). The carry of the low word must reach
+            # the high word before anything else writes SCC: an s_ashr_i32 between the two adds sets SCC to
+            # (result != 0), and tile 1's address then came out 4 GiB too high whenever tile 0's low word was below
+            # 32 KiB (garbage K / V tiles, sporadic bad dQ). The sign extension is added after the carry.
             out += [
                 f"s_mul_i32 {tmp}, {tile_off}, {ops['gs0' if o == 0 else 'gs1']}",
                 f"s_add_co_u32 s{g0 + 2}, {ga[0]}, {tmp}",
+                f"s_add_co_ci_u32 s{g0 + 3}, {ga[1]}, 0",
                 f"s_ashr_i32 {tmp}, {tmp}, 31",
-                f"s_add_co_ci_u32 s{g0 + 3}, {ga[1]}, {tmp}",
+                f"s_add_co_i32 s{g0 + 3}, s{g0 + 3}, {tmp}",
             ]
         if o == 2:
             out += [f"s_add_co_u32 s{g0 + 2}, s{g0 + 2}, 256", f"s_add_co_ci_u32 s{g0 + 3}, s{g0 + 3}, 0"]
