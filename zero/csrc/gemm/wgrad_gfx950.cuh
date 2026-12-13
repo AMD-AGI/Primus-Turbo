@@ -8,13 +8,14 @@
 // N] row-major (K the tokens: the activations and gradients as they are, no transposes), split over
 // K.
 //
-// The tile is 256 x 256, eight waves, K steps of 64 rows through two LDS stages, as the NT tile
-// (mainloop_gfx950.cuh), with the operands K-major: every K step loads two 64 x 128 halves of a and
-// of b (buffer loads straight into LDS, st_16x32_s), the waves read them transposed
-// (ds_read_b64_tr_b16, col_l register tiles, as HipKittens' CDNA4 attention backward does for its
-// A^T B products) and run mma_AtB (32x32x16 MFMA). Transposed like the NT tile: the kernel computes
-// dw^T = b^T a, so a lane holds 4 consecutive columns of a row of dw and the shared epilogue stores
-// whole rows.
+// HipKittens' CDNA4 bf16 GEMM (the NT tile, mainloop_gfx950.cuh: 256 x 256, eight waves in two
+// groups one barrier apart, K steps of 64 through two LDS stages, its schedule of reads, MFMAs,
+// barriers and loads as is) with the operands K-major, as HipKittens' MXFP8 8_wave_NT kernel takes
+// A [K, M] and B [K, N]: every K step loads two 64 x 128 halves of a and of b (buffer loads
+// straight into LDS, st_16x32_s), the waves read them transposed into col_l register tiles
+// (ds_read_b64_tr_b16) and run mma_AtB (32x32x16 MFMA). Transposed like the NT tile: the kernel
+// computes dw^T = b^T a (kernel A = b, kernel B = a), so a lane holds 4 consecutive columns of a
+// row of dw and the shared epilogue stores whole rows.
 //
 // Split K: workgroup (tile, slice) runs K steps [slice * steps / S, (slice + 1) * steps / S). With
 // S > 1 every slice stores its fp32 partial (system scope: the slices of a tile run on any XCD),
@@ -33,22 +34,21 @@ template <class Cfg> struct Wgrad {
     static constexpr int kHalf = 128; // columns of one operand half
     using Half                 = kittens::st_bf<kStep, kHalf, kittens::st_16x32_s>;
     using Halves               = Half[2][2]; // [stage][half]
-    // per 16-row K slice of a step: b's 128 columns of this wave (dw^T rows), a's 64 (dw^T columns)
-    using XRegs  = kittens::rt_bf<16, kHalf, kittens::col_l, kittens::rt_16x32_s>;
-    using YRegs  = kittens::rt_bf<16, 64, kittens::col_l, kittens::rt_16x32_s>;
-    using Acc    = kittens::rt_fl<kHalf, 64, kittens::col_l, kittens::rt_32x32_s>;
-    using CStage = typename Cfg::CStage;
+    // a K step of the wave's 64 columns of a kernel A half (b: dw^T rows) and 32 of a kernel B half
+    // (a: dw^T columns); C part [i][j]: kernel A half i x kernel B half j, 64 x 32
+    using ARegs   = kittens::rt_bf<kStep, 64, kittens::col_l, kittens::rt_16x32_s>;
+    using BRegs   = kittens::rt_bf<kStep, 32, kittens::col_l, kittens::rt_16x32_s>;
+    using AccPart = kittens::rt_fl<64, 32, kittens::col_l, kittens::rt_32x32_s>;
+    using Acc     = AccPart[2][2];
+    using CStage  = typename Cfg::CStage;
 
     static constexpr int kLoads = kStep * kHalf * (int) sizeof(bf16) / (16 * Cfg::kThreads);
     static_assert(kLoads * 16 * Cfg::kThreads == kStep * kHalf * (int) sizeof(bf16));
     static_assert(2 * sizeof(Halves) <= (size_t) Cfg::kLdsBytes, "the operand stages do not fit");
     static_assert(Cfg::kThreads == 512 && Cfg::kTileM == 256 && Cfg::kTileN == 256);
     // float2 registers of a lane's accumulator
-    static constexpr int kAccPairs = Acc::height * Acc::width * 8;
-    // LDS reads of a 16-row K slice (both operands); lgkmcnt counts up to 15
-    static constexpr int kSliceReads =
-        2 * (XRegs::height * XRegs::width + YRegs::height * YRegs::width);
-    static_assert(kSliceReads <= 15);
+    static constexpr int kPartPairs = AccPart::height * AccPart::width * 8;
+    static constexpr int kAccPairs  = 4 * kPartPairs;
 
     // This lane's byte offsets of a half within rows `ld` elements apart (mainloop_gfx950.cuh's
     // offsets, for a K-major half).
@@ -83,16 +83,19 @@ template <class Cfg> struct Wgrad {
     }
 
     // K rows k .. k + 63, columns col .. col + 127 of op (rows ld apart, `bytes` from op to its
-    // end) into this wave's part of the half at `lds`.
+    // end) into this wave's part of the half at `lds`; zeros when !valid.
     __device__ __forceinline__ static void load_half(const bf16 *op, int64_t ld, int64_t bytes,
                                                      int k, int col, const uint32_t (&off)[kLoads],
-                                                     uint32_t lds) {
-        const int64_t        first = (int64_t) k * ld + col;
-        const bf16          *p     = Mainloop<Cfg>::uniform(op + first);
-        const int64_t        left  = bytes - first * (int64_t) sizeof(bf16);
-        const kittens::i32x4 srd =
-            kittens::make_srsrc(p, (uint32_t) (left < 0xffffffffll ? left : 0xffffffffll));
-        uint32_t m0 = lds;
+                                                     uint32_t lds, bool valid) {
+        const int64_t  first = (int64_t) k * ld + col;
+        const bf16    *p     = Mainloop<Cfg>::uniform(op + first);
+        const int64_t  left  = valid ? bytes - first * (int64_t) sizeof(bf16) : 0;
+        const uint32_t range =
+            Mainloop<Cfg>::sgpr((uint32_t) (left <= 0             ? 0
+                                            : left < 0xffffffffll ? left
+                                                                  : 0xffffffffll));
+        const kittens::i32x4 srd = kittens::make_srsrc(p, range);
+        uint32_t             m0  = lds;
 #pragma unroll
         for (int i = 0; i < kLoads; i++) {
             kittens::llvm_amdgcn_raw_buffer_load_lds(srd, (kittens::as3_uint32_ptr) (uintptr_t) m0,
@@ -145,65 +148,214 @@ template <class Cfg> struct Wgrad {
             }
     }
 
-    // acc = (a [k0 .. k0 + 64 steps, m0 .. m0 + 256)^T @ b [.., n0 .. n0 + 256))^T, this wave's
-    // part: wave (wn, wm) holds dw^T rows n0 + wn * 128 .. + 128 by columns m0 + wm * 64 .. + 64.
+    // C (dw^T over the tile) of K steps first_step .. first_step + steps: Mainloop::run's schedule
+    // (HipKittens' 8-wave loop, two K steps per iteration, then the last two), reading col_l tiles
+    // from K-major halves. Wave (warp_row, warp_col): C part [i][j] is dw^T rows
+    // n0 + 128 i + 64 warp_row .. + 64 by columns m0 + 128 j + 32 warp_col .. + 32. An odd number
+    // of steps gets one more that loads zeros (the loop takes pairs).
     __device__ __forceinline__ static void run(char *smem, const bf16 *a, int64_t lda,
                                                int64_t a_bytes, const bf16 *b, int64_t ldb,
                                                int64_t b_bytes, int m0, int n0, int first_step,
-                                               int steps, Acc &acc) {
+                                               int steps, Acc &C_accum) {
         using namespace kittens;
-        Halves(&Xs) = *reinterpret_cast<Halves *>(smem);                  // b
-        Halves(&Ys) = *reinterpret_cast<Halves *>(smem + sizeof(Halves)); // a
-        zero(acc);
-        const int warp = warpid(), wn = warp / 4, wm = warp % 4;
+        Halves(&As) = *reinterpret_cast<Halves *>(smem);                  // kernel A = b
+        Halves(&Bs) = *reinterpret_cast<Halves *>(smem + sizeof(Halves)); // kernel B = a
 
-        uint32_t off_x[kLoads], off_y[kLoads];
-        offsets(ldb, off_x);
-        offsets(lda, off_y);
-        const uint32_t x_lds[2][2] = {{lds_of(Xs[0][0]), lds_of(Xs[0][1])},
-                                      {lds_of(Xs[1][0]), lds_of(Xs[1][1])}};
-        const uint32_t y_lds[2][2] = {{lds_of(Ys[0][0]), lds_of(Ys[0][1])},
-                                      {lds_of(Ys[1][0]), lds_of(Ys[1][1])}};
-        auto           issue       = [&](int t, int st) {
-            const int k = (first_step + t) * kStep;
-            load_half(b, ldb, b_bytes, k, n0, off_x, x_lds[st][0]);
-            load_half(b, ldb, b_bytes, k, n0 + kHalf, off_x, x_lds[st][1]);
-            load_half(a, lda, a_bytes, k, m0, off_y, y_lds[st][0]);
-            load_half(a, lda, a_bytes, k, m0 + kHalf, off_y, y_lds[st][1]);
+        ARegs A_tile;
+        BRegs B_tile_0;
+        BRegs B_tile_1;
+        zero(C_accum[0][0]);
+        zero(C_accum[0][1]);
+        zero(C_accum[1][0]);
+        zero(C_accum[1][1]);
+
+        const int warp_id   = kittens::warpid();
+        const int warp_row  = warp_id / 4;
+        const int warp_col  = warp_id % 4;
+        const int num_tiles = (steps + 1) / 2 * 2;
+
+        const uint32_t a_lds_00 = lds_of(As[0][0]), a_lds_01 = lds_of(As[0][1]);
+        const uint32_t a_lds_10 = lds_of(As[1][0]), a_lds_11 = lds_of(As[1][1]);
+        const uint32_t b_lds_00 = lds_of(Bs[0][0]), b_lds_01 = lds_of(Bs[0][1]);
+        const uint32_t b_lds_10 = lds_of(Bs[1][0]), b_lds_11 = lds_of(Bs[1][1]);
+
+        uint32_t off_a[kLoads], off_b[kLoads];
+        offsets(ldb, off_a);
+        offsets(lda, off_b);
+        // half h of K step t of kernel A (b, columns n0 + 128 h ..) / kernel B (a, m0 + 128 h ..)
+        auto load_a = [&](int h, int t, uint32_t lds) {
+            load_half(b, ldb, b_bytes, (first_step + t) * kStep, n0 + h * kHalf, off_a, lds,
+                      t < steps);
+        };
+        auto load_b = [&](int h, int t, uint32_t lds) {
+            load_half(a, lda, a_bytes, (first_step + t) * kStep, m0 + h * kHalf, off_b, lds,
+                      t < steps);
+        };
+        // the wave's register tiles of stage st
+        auto read_a = [&](int st, int h) {
+            load_col(A_tile, subtile_inplace<kStep, 64>(As[st][h], {0, warp_row}));
+        };
+        auto read_b = [&](BRegs &dst, int st, int h) {
+            load_col(dst, subtile_inplace<kStep, 32>(Bs[st][h], {0, warp_col}));
+        };
+        // the waits are asm (the reads are), and the MFMAs must not be scheduled above them
+        auto mma = [&](AccPart &c, const BRegs &bt) {
+            __builtin_amdgcn_sched_barrier(0);
+            __builtin_amdgcn_s_setprio(1);
+            mma_AtB(c, A_tile, bt, c);
+            __builtin_amdgcn_s_setprio(0);
+            __builtin_amdgcn_sched_barrier(0);
         };
 
-        // One barrier per K step: once step t is in LDS (and every wave is past step t - 1), the
-        // loads of step t + 1 go into the other stage and run under step t's MFMAs. Inside a step
-        // the reads of 16-row slice kk + 1 are issued ahead of the MFMAs of slice kk (two register
-        // sets), which wait for slice kk's reads only.
-        XRegs x[2];
-        YRegs y[2];
-        auto  read = [&](int st, int kk, int r) {
-            load_col(x[r], subtile_inplace<16, kHalf>(Xs[st][wn], {kk, 0}));
-            load_col(y[r], subtile_inplace<16, 64>(Ys[st][wm / 2], {kk, wm % 2}));
-        };
-        issue(0, 0);
-        for (int t = 0; t < steps; t++) {
-            const int st = t & 1;
-            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-            __syncthreads();
-            if (t + 1 < steps)
-                issue(t + 1, st ^ 1);
-            read(st, 0, 0);
-#pragma unroll
-            for (int kk = 0; kk < kStep / 16; kk++) {
-                // all of slice kk + 1's reads ahead of slice kk's MFMAs (the scheduler would sink
-                // each read to its first use, and every MFMA would wait for its operands)
-                if (kk + 1 < kStep / 16) {
-                    read(st, kk + 1, (kk + 1) & 1);
-                    asm volatile("s_waitcnt lgkmcnt(%0)" ::"n"(kSliceReads));
-                } else {
-                    asm volatile("s_waitcnt lgkmcnt(0)");
-                }
-                __builtin_amdgcn_sched_barrier(0);
-                mma_AtB(acc, x[kk & 1], y[kk & 1], acc);
-                __builtin_amdgcn_sched_barrier(0);
-            }
+        load_b(0, 0, b_lds_00);
+        load_a(0, 0, a_lds_00);
+        load_b(1, 0, b_lds_01);
+        load_a(1, 0, a_lds_01);
+
+        if (warp_row == 1) {
+            __builtin_amdgcn_s_barrier();
+        }
+
+        asm volatile("s_waitcnt vmcnt(4)");
+        __builtin_amdgcn_s_barrier();
+
+        load_b(0, 1, b_lds_10);
+        load_a(0, 1, a_lds_10);
+        load_b(1, 1, b_lds_11);
+
+        asm volatile("s_waitcnt vmcnt(6)");
+        __builtin_amdgcn_s_barrier();
+
+        for (int tile = 0; tile < num_tiles - 2; tile += 2) {
+            read_b(B_tile_0, 0, 0);
+            read_a(0, 0);
+            load_a(1, tile + 1, a_lds_11);
+            asm volatile("s_waitcnt lgkmcnt(8)");
+            __builtin_amdgcn_s_barrier();
+
+            asm volatile("s_waitcnt lgkmcnt(0)");
+            mma(C_accum[0][0], B_tile_0);
+            __builtin_amdgcn_s_barrier();
+            __builtin_amdgcn_sched_barrier(0);
+
+            read_b(B_tile_1, 0, 1);
+            load_b(0, tile + 2, b_lds_00);
+            __builtin_amdgcn_s_barrier();
+
+            asm volatile("s_waitcnt lgkmcnt(0)");
+            mma(C_accum[0][1], B_tile_1);
+            __builtin_amdgcn_s_barrier();
+
+            read_a(0, 1);
+            load_a(0, tile + 2, a_lds_00);
+            __builtin_amdgcn_s_barrier();
+
+            asm volatile("s_waitcnt lgkmcnt(0)");
+            mma(C_accum[1][0], B_tile_0);
+            __builtin_amdgcn_s_barrier();
+            __builtin_amdgcn_sched_barrier(0);
+
+            read_b(B_tile_0, 1, 0);
+            load_b(1, tile + 2, b_lds_01);
+            asm volatile("s_waitcnt vmcnt(6)");
+            __builtin_amdgcn_s_barrier();
+
+            mma(C_accum[1][1], B_tile_1);
+            __builtin_amdgcn_s_barrier();
+
+            read_a(1, 0);
+            load_a(1, tile + 2, a_lds_01);
+            asm volatile("s_waitcnt lgkmcnt(8)");
+            __builtin_amdgcn_s_barrier();
+
+            asm volatile("s_waitcnt lgkmcnt(0)");
+            mma(C_accum[0][0], B_tile_0);
+            __builtin_amdgcn_s_barrier();
+            __builtin_amdgcn_sched_barrier(0);
+
+            read_b(B_tile_1, 1, 1);
+            load_b(0, tile + 3, b_lds_10);
+            __builtin_amdgcn_s_barrier();
+
+            asm volatile("s_waitcnt lgkmcnt(0)");
+            mma(C_accum[0][1], B_tile_1);
+            __builtin_amdgcn_s_barrier();
+
+            read_a(1, 1);
+            load_a(0, tile + 3, a_lds_10);
+            __builtin_amdgcn_s_barrier();
+
+            asm volatile("s_waitcnt lgkmcnt(0)");
+            mma(C_accum[1][0], B_tile_0);
+            __builtin_amdgcn_s_barrier();
+            __builtin_amdgcn_sched_barrier(0);
+
+            load_b(1, tile + 3, b_lds_11);
+            asm volatile("s_waitcnt vmcnt(6)");
+            __builtin_amdgcn_s_barrier();
+
+            mma(C_accum[1][1], B_tile_1);
+            __builtin_amdgcn_s_barrier();
+        }
+
+        {
+            const int tile = num_tiles - 2;
+
+            read_b(B_tile_0, 0, 0);
+            read_a(0, 0);
+            load_a(1, tile + 1, a_lds_11);
+            __builtin_amdgcn_s_barrier();
+            asm volatile("s_waitcnt lgkmcnt(0)");
+
+            mma(C_accum[0][0], B_tile_0);
+            __builtin_amdgcn_s_barrier();
+
+            read_b(B_tile_1, 0, 1);
+            __builtin_amdgcn_s_barrier();
+
+            asm volatile("s_waitcnt lgkmcnt(0)");
+            mma(C_accum[0][1], B_tile_1);
+            __builtin_amdgcn_s_barrier();
+
+            read_a(0, 1);
+            asm volatile("s_waitcnt vmcnt(4)");
+            __builtin_amdgcn_s_barrier();
+
+            asm volatile("s_waitcnt lgkmcnt(0)");
+            mma(C_accum[1][0], B_tile_0);
+            mma(C_accum[1][1], B_tile_1);
+            __builtin_amdgcn_s_barrier();
+        }
+
+        {
+            read_b(B_tile_0, 1, 0);
+            read_a(1, 0);
+            asm volatile("s_waitcnt vmcnt(2)");
+            __builtin_amdgcn_s_barrier();
+
+            asm volatile("s_waitcnt lgkmcnt(0)");
+            mma(C_accum[0][0], B_tile_0);
+            __builtin_amdgcn_s_barrier();
+
+            read_b(B_tile_1, 1, 1);
+            asm volatile("s_waitcnt vmcnt(0)");
+            __builtin_amdgcn_s_barrier();
+
+            asm volatile("s_waitcnt lgkmcnt(0)");
+            mma(C_accum[0][1], B_tile_1);
+            __builtin_amdgcn_s_barrier();
+
+            read_a(1, 1);
+            __builtin_amdgcn_s_barrier();
+
+            asm volatile("s_waitcnt lgkmcnt(0)");
+            mma(C_accum[1][0], B_tile_0);
+            mma(C_accum[1][1], B_tile_1);
+            __builtin_amdgcn_s_barrier();
+        }
+
+        if (warp_row == 0) {
+            __builtin_amdgcn_s_barrier();
         }
         __syncthreads(); // every wave is done with the stages (the epilogue reuses the LDS)
     }
@@ -214,26 +366,30 @@ template <class Cfg> struct Wgrad {
         using u32x2     = uint32_t __attribute__((ext_vector_type(2)));
         using lds_u32x2 = u32x2 __attribute__((address_space(3)));
         const int lane = kittens::laneid(), warp = kittens::warpid();
-        const int wn = warp / 4, wm = warp % 4;
+        const int warp_row = warp / 4, warp_col = warp % 4;
 #pragma unroll
-        for (int i = 0; i < Acc::height; i++)
+        for (int i = 0; i < 2; i++)
 #pragma unroll
-            for (int j = 0; j < Acc::width; j++)
+            for (int j = 0; j < 2; j++)
 #pragma unroll
-                for (int k = 0; k < 4; k++) {
-                    const int   n = wn * kHalf + 32 * i + 8 * k + 4 * (lane / 32);
-                    const int   m = wm * 64 + 32 * j + lane % 32;
-                    const auto &d = acc.tiles[i][j].data;
-                    *reinterpret_cast<lds_u32x2 *>(
-                        reinterpret_cast<uintptr_t>(&cs.data[CStage::idx(n, m)])) =
-                        u32x2{pack_bf16x2(d[2 * k].x, d[2 * k].y),
-                              pack_bf16x2(d[2 * k + 1].x, d[2 * k + 1].y)};
-                }
+                for (int ti = 0; ti < AccPart::height; ti++)
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        const int n = i * kHalf + warp_row * 64 + 32 * ti + 8 * k + 4 * (lane / 32);
+                        const int m = j * kHalf + warp_col * 32 + lane % 32;
+                        const auto &d = acc[i][j].tiles[ti][0].data;
+                        *reinterpret_cast<lds_u32x2 *>(
+                            reinterpret_cast<uintptr_t>(&cs.data[CStage::idx(n, m)])) =
+                            u32x2{pack_bf16x2(d[2 * k].x, d[2 * k].y),
+                                  pack_bf16x2(d[2 * k + 1].x, d[2 * k + 1].y)};
+                    }
     }
 
     // The lane's accumulator pair q, the same register order for every slice.
     __device__ __forceinline__ static float2 &pair(Acc &acc, int q) {
-        return acc.tiles[q / 8 / Acc::width][q / 8 % Acc::width].data[q % 8];
+        AccPart  &c = acc[q / kPartPairs / 2][q / kPartPairs % 2];
+        const int r = q % kPartPairs;
+        return c.tiles[r / 8 / AccPart::width][r / 8 % AccPart::width].data[r % 8];
     }
 };
 
