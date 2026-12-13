@@ -38,3 +38,29 @@
   reads through `__builtin_amdgcn_ds_read_tr16_b64_v4i16` (same HK address math), and the compiler also
   places the lgkmcnt waits and keeps the register sets apart. Pin read/MFMA order with sched_barrier(0)
   (reads of slice k + 1 ahead of slice k's MFMAs), else the scheduler sinks each read to its first use.
+- (2026-12-13, correction of the entry above) Do not read LDS through the `ds_read_tr16_b64` builtin (or any
+  LDS builtin) in a loop that also fills LDS with buffer loads straight into LDS (LDS DMA): the compiler cannot
+  tell the reads from the DMA's destination and puts `s_waitcnt vmcnt(0)` before the first read after the
+  loads, so the next step's loads are waited for right after issue and never overlap the MFMAs (find it in the
+  ISA: a vmcnt(0) at the top of the K loop body). Issue each `ds_read_b64_tr_b16` as its own one-instruction
+  asm (`"=v"` output, `"n"` offset: no address/result aliasing) and wait for the reads yourself
+  (`s_waitcnt lgkmcnt(N)` + sched_barrier(0) before the MFMAs, and before a loop back edge, so the compiler
+  never copies a register still in flight). TN wgrad: 1.440 -> 1.286 x hipBLASLt.
+- (2026-12-13) The TN wgrad on HipKittens' 8-wave NT schedule (Mainloop::run as is, col_l reads, mma_AtB):
+  1.286 -> 1.211 x hipBLASLt (12 shapes). What remains is LDS read rate: `ds_read_b64_tr_b16` moves 8 bytes
+  per lane, ~138 B/clk per CU measured (half of the b128 reads the NT tile uses), and eight 128 x 64 waves
+  read 192 KB per K step per CU (+64 KB of DMA writes) against 2048 MFMA clocks. hipBLASLt's kernel for this
+  layout (MT256x256x64_MI16x16x1_MIWT8_8_WG32_8_1, DTLA1/DTLB1) uses four 128 x 128 waves: 128 KB of reads.
+  Measured on the 8-wave kernel at the start: no MFMA -15%, no LDS reads -11%, no global loads -40%.
+- (2026-12-13) Four 128 x 128 waves: 256 fp32 accumulators per lane. With rt_fl + MFMA builtins the compiler
+  picks VGPR-form MFMAs and uses the AGPRs as spill slots (~400 v_accvgpr_mov/read/write per K step, 2.25 x
+  hipBLASLt). Pinning the accumulators works: asm `v_mfma ... a[%2:%3], %0, %1, a[%2:%3]` with "n" register
+  numbers, `asm volatile("" ::: "a255")` in the kernel so the descriptor allocates all AGPRs, s_nop before
+  the first v_accvgpr_read. With a schedule of my own (reads interleaved one base tile per MFMA, one barrier
+  per K step) it reached only 1.295 (the 8-wave plain loop then: 1.286): the global loads / barrier waits
+  dominated with one wave per SIMD. Not yet tried: HipKittens' 4-wave schedule (MXFP8_4wave) on it.
+- (2026-12-13) A kernel parameter captured by reference in a lambda (`[&]` using `p.split`) is copied to
+  scratch, and every value read back from private memory counts as divergent: the K loop became an exec-mask
+  loop, buffer resources were built in VALU and the loads became waterfall loops. Copy the fields to locals.
+- (2026-12-13) K-major halves with 128-byte rows (16 x 64 bf16 blocks, a load fills 8 whole cache lines, as
+  HipKittens' fp8 st_16x128_s) instead of st_16x32_s (16 half lines per load): no change (1.211 both).
