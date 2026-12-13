@@ -43,7 +43,7 @@ benchmark/runtime/run_first_batch.sh /tmp/rt_out newpkt     # 未验证的新 pa
 | E05 CU 拷贝对照的有效性 | 没有测到 GEMM 期间 CU 拷贝的实际吞吐（可能根本没并发） | 在拷贝 kernel 里记录时间窗，或用 rocprofv3 trace 确认重叠 |
 | E05 "整个操作不占 CU" | 本轮只测 payload（独立进程投递） | 用真实 Zero AG-GEMM / GEMM-RS，按"仅投递 kernel"和"投递 + join + reduce"分别计 CU 时间 |
 | POLL 超时语义 | 故意让 retry 耗尽可能让队列进入异常状态 | 在空闲节点、单独进程里测 retry=1、interval 很大的情况 |
-| 2.8 ms 同引擎卡顿复现 | 隔离实验未复现 | 用 collective `num_queues=9..16` 加 rocprofv3 / debugfs `kfd/hqds` 抓现场 |
+| 2.8 ms 同引擎卡顿复现 | 已由 E12 在真实 AG/A2A 上复现（`queue_limit.py`） | 机制见下面的 E12 后续 |
 | E06 RCCL 与 Zero 并发 | 时间限制 | `torch.distributed` all_reduce 与 sdma_probe load 并发，看双方带宽 |
 | E07 epoch 回绕、rank 偏斜、init/destroy 竞争 | 需要接到 Zero 真实算子 | 统一 Runtime 原型阶段做（[09](09-implementation-roadmap.md)） |
 | 优先级参数是否生效 | — | 同引擎两个队列分别用 NORMAL / MAXIMUM，比较带宽份额 |
@@ -59,7 +59,8 @@ benchmark/runtime/run_first_batch.sh /tmp/rt_out newpkt     # 未验证的新 pa
 | E09 阻塞队列的全局代价 | 4–6 个阻塞队列使其他引擎慢 ~1.5×（初步）。规律是否稳定？与阻塞队列分布在几个引擎上有没有关系？WAIT-SIGNAL 阻塞是否一样？ | `hol` 改为 256 MiB 拷贝测带宽；阻塞队列 0–16 个，集中在 1 个引擎或分散到 16 个引擎；POLL 与 WAIT-SIGNAL 两种 | 每卡阻塞队列预算的默认值；计划里"预投递等待"的上限 |
 | E10 分块流水模型 | 每块一个远端信号时，块大小 × 队列数 × 引擎数对有效带宽的影响是否符合 [06](06-proposed-runtime.md) §8 的模型 | 新子命令：总量 64–512 MiB，块 64 KiB–16 MiB，每块 COPY + FENCE（对端），1/2/4/8/16 个队列 | 计划构建时选择块大小和队列数的规则 |
 | E11 IB 重放投递 | 一个 INDIRECT 包执行预构建的 N 包计划，相比 CU 写 N 包，投递开销和首包延迟差多少？IB 能否重复执行（plan 复用）？ | `post` 扩展：N = 16–4096，IB 放显存；同一 IB 连续投递 100 次，数据校验 | 静态计划用 IB 还是直接写 ring |
-| E12 真实 collective 上的 2.8 ms | 隔离实验未复现 | 见上表"2.8 ms 同引擎卡顿复现" | 是否保留 `num_queues ≤ 8` 和收发引擎分组 |
+| E12 真实 collective 上的 2.8 ms | 隔离实验未复现 | **已完成**：`queue_limit.py` 关掉断言跑 `num_queues` 4/8/9/12/16，结果见 [04](04-experiment-results.md) E12。卡顿复现，收发引擎分组保留 | 是否保留 `num_queues ≤ 8` 和收发引擎分组：保留 |
+| E12 后续 | 2.7 ms 的机制；收发不相交时的 2–13 ms 偶发长尾 | 单进程复现：同一引擎上一个 POLL 队列和一个拷贝队列，改变两者 doorbell 的先后（同时 / 拷贝晚 0.5–20 µs / 拷贝先），扫 POLL 的 interval 和 retry；长尾用更长的 GPU sleep 区分主机与设备侧 | 有没有不依赖引擎分组的规避方法 |
 | E13 完整算子的 CU 成本 | E05 只测了 payload | 见上表"整个操作不占 CU"，加上有效的 CU 拷贝对照 | 第 [08](08-research-opportunities.md) 节"减少稳态 CU 占用"能拿多少 |
 | E14 原子信号分散 | 16 个队列的原子 signal 打在相邻字上只有 1.22 M/s | `rate s` 改为每队列一条 cache line | signal 池的布局（每个 signal 独占 cache line 还是可以紧排） |
 | E15 SDMA→SDMA 链的数据正确性与 acquire | pingpong 没有校验数据；AG-GEMM 消费侧缺 acquire | pingpong 加数据校验；AG-GEMM 去掉 / 加上 acquire 的压力测试（多 epoch，随机延迟） | 内存序模型里"SDMA→SDMA"和"SDMA→GEMM"两条边的规则 |

@@ -9,6 +9,7 @@
 3. **依赖驱动执行在硬件上可行**。POLL、WAIT-SIGNAL 拷贝、COND_EXE、INDIRECT IB、间接地址拷贝都能在用户队列上工作；预投递的 SDMA 链跨卡推进不需要 CU。边界：
    - 没有分支、循环、多地址等待；
    - POLL 没有可用的超时；
+   - 会预投递等待的队列不能和纯发送队列共用引擎：真实 AG/A2A 里收发共用引擎时每次调用多 ~2.7 ms（E12），机制未查清；
    - 同时阻塞的队列有全局代价（初步：4–6 个阻塞队列使其他引擎上的拷贝慢 ~1.5×）。
 4. **反方向也不需要 CU 自旋**：`hipStreamWaitValue64` 可以在 SDMA 写 flag 后 ~2.2 µs 内放行一个未修改的 kernel。这为"GEMM 零修改的 chunk 级重叠"提供了依据。
 5. **SDMA payload 对 GEMM 的干扰在噪声到 ~3% 之间**（FP8 大 M 形状最敏感）。但"整个通信操作不占 CU"不成立：投递、reduce、消费端等待仍然需要 CU 或 CP。
@@ -51,6 +52,7 @@
 | --- | --- |
 | `sdma_probe.cu` | 独立的 hsakmt 微基准，覆盖 E01–E04、E06、E07 和 streamwait |
 | `gemm_interference.py` | E05 |
+| `queue_limit.py` | E12（需要已构建的 `primus_zero`，4 卡 torchrun） |
 | `run_first_batch.sh` | 一键运行全部阶段 |
 | `summarize.py` | 生成 04 中的表格 |
 

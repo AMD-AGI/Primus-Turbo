@@ -21,7 +21,7 @@
 
 **2. 新 Runtime 怎么支持**
 
-- 每个 `(device, group, stream)` 一个 EP context，lease 8 个队列（引擎 0..7；EP 单独运行时可以借 16 个），`may_block = 0`。EP 的包在投递时数据已经就绪，不需要预投递等待。
+- 每个 `(device, group, stream)` 一个 EP context，lease 8 个发送类队列（引擎 0..7；没有任何等待类队列存在时可以借 16 个，见 06 §3.2 的 E12 规则），`may_block = 0`。EP 的包在投递时数据已经就绪，不需要预投递等待。
 - post 块改用 `reserve → emit → commit`，EP 在 gfx1250 路径上的 5 个位点（`post.cuh` 2 个、两种架构共用的 `combine.cuh` 3 个）收敛为一个 commit。
 - 到达字改为 Runtime 的 Signal（ATOMIC 带 CPV，每个 signal 独占 cache line）。
 - ring 空间沿用 rptr 约定（EP 现在就是这种），不再需要第二套。
@@ -75,7 +75,7 @@ EP 本身不与 GEMM 融合；与 grouped GEMM 的衔接见 Scenario C。
 
 **2. 新 Runtime 怎么支持**
 
-- 一个 collective context（lease 8 个队列，引擎 8..15）。每个算子按形状键缓存一个静态计划。
+- 一个 collective context。队列按 [06](06-proposed-runtime.md) §3.2 的类分配：AG-GEMM、A2A-GEMM 的队列里没有等待，属于发送类（S，引擎 0..7）；GEMM-RS 和 GEMM-A2A 的队列预投递了等待，属于等待类（W，引擎 8..15）。两类不能共用引擎（E12）。每个算子按形状键缓存一个静态计划。
 - 条目的写法：
 
 | 算子 | 等待 | 拷贝 | 通知 |

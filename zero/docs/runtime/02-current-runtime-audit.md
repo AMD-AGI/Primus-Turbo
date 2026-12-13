@@ -143,7 +143,7 @@ EP 和 collective 在 `runtime/` 之上**不共享任何代码**，Python 侧也
 
 | 注释 / 设计假设 | 位置 | 实验结果 |
 | --- | --- | --- |
-| "a queue polling for a peer holds its engine until the scheduler's time slice ends"，并据此限制 `num_queues ≤ 8`、收发分到两组引擎 | `collectives.py:171-172` | **隔离实验不成立**：1–4 个队列 POLL（本卡或对端 flag）时，同引擎其他队列 2.7–4.6 µs 内开始执行（E04 hol）。但 4–6 个阻塞队列会让全卡并发拷贝慢 ~1.5×，与 interval 无关（初步）。DESIGN.md 记录的 2.8 ms 卡顿原因【未知】，需要在真实 collective 上复现后再决定是否保留这条限制 |
+| "a queue polling for a peer holds its engine until the scheduler's time slice ends"，并据此限制 `num_queues ≤ 8`、收发分到两组引擎 | `collectives.py:171-172` | **现象成立，限制要保留**。隔离实验里 1–4 个队列 POLL 时，同引擎其他队列 2.7–4.6 µs 内开始执行（E04 hol，被测队列晚 20 µs 敲 doorbell）；但真实 AG/A2A 关掉断言后，收发共用引擎时每次调用多 ~2.7 ms，`num_queues = 16` 时几乎每次都卡（E12）。"占到 time slice 结束"这个机制没有被证实（E12 后续）。另外 4–6 个阻塞队列会让全卡并发拷贝慢 ~1.5×（初步） |
 | "Queues sharing an engine add no throughput" | `pool.py:275-276` | 成立，而且更强：**单个引擎就是整卡上限**（E01） |
 | "Polling rptr (host memory) would add a PCIe round trip to every post" | `zero_collective.cu:23` | 方向正确，但实测代价不大：rtt 实验里完成字放主存（引擎写主存、CU 读主存）比放显存只慢 ~0.4 µs。CU 轮询 rptr 本身没有单独测 |
 | 远端 FENCE "holds the engine for a round trip (~4 us)" | `packets.cuh:48` | 成立：远端拷贝后接 FENCE/signal/POLL 均 ~4.5–5 µs/个（E02 rate） |

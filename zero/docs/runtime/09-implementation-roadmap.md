@@ -15,8 +15,8 @@
 
 | 优先级 | 实验 | 决定什么 |
 | --- | --- | --- |
-| 1 | E09 阻塞队列的全局代价 | 阻塞预算的默认值；GEMM-RS 现有模式是否需要改 |
-| 1 | E12 2.8 ms 卡顿复现 | 是否保留 `num_queues ≤ 8` 和收发引擎分组 |
+| 1 | E12 后续：2.7 ms 的机制；收发不相交时的偶发长尾 | 有没有不依赖引擎分组的规避方法。E12 本身已完成：卡顿在真实 AG/A2A 上复现，`num_queues ≤ 8` 和收发引擎分组保留为硬规则 |
+| 1 | E09 阻塞队列的全局代价 | 阻塞预算的默认值；GEMM-RS 现有模式是否需要改；与"多队列掩盖远端信号"的取舍 |
 | 2 | E10 分块流水模型 | 计划构建器选块大小和队列数的规则 |
 | 2 | E15 SDMA→SDMA 数据校验、消费侧 acquire | 内存序模型的两条边 |
 | 2 | E17 WS 的比较函数 | WS 能否承载 `≥` 语义 |
@@ -58,13 +58,13 @@
 - 检查初始化顺序：Registry 必须在 ROCr 首次 SDMA 拷贝之前创建，否则给出明确错误（E06 的行为）。
 - Lease 独占、绑定 stream、`may_block` 计入全卡预算。
 - EP 改为每个 `(device, group, stream)` 一个 context（修复键里没有进程组的问题）；collective 和 collective GEMM 使用自己的 context。
-- 按 E12 的结论保留或去掉 `num_queues ≤ 8` 的断言。
+- 按 E12 的结论按类分配引擎：会预投递等待的队列（W）和纯发送队列（S）不共用引擎，每类最多 8 个引擎；`num_queues ≤ 8` 的断言改由 Registry 的分类检查代替，语义不放宽。
 - 调试 watchdog：读 rptr/wptr 和 signal，停滞时解码 rptr 处的包并打印。
 
 验证：
 
 - EP 与 collective GEMM 在不同 stream 上同时运行，lease 不相交，结果正确；
-- 预算超出时报错；
+- 预算超出时报错；W / S 两类队列落到同一引擎时报错；
 - watchdog 能在人为制造的挂起（等待一个永远不会写的 flag）中给出正确诊断。
 
 **退出条件**：`queue_pool` 的进程级 map 被 Registry 替代；没有两个 context 共享同一个队列。
