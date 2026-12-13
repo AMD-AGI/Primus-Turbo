@@ -170,9 +170,11 @@ void gemm_rs_multi(const std::vector<at::Tensor> &a, const std::vector<at::Tenso
     zc::gemm_rs_multi(args, (int) n, to_tile(tile), at::cuda::getCurrentCUDAStream());
 }
 
-void a2a_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,
-              int64_t flags, int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
-              bool stagger, const std::vector<int64_t> &tile) {
+namespace {
+
+zc::A2aGemmArgs a2a_args(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
+                         int64_t bank, int64_t flags, int64_t epoch, int64_t num_ranks,
+                         int64_t rank, int64_t chunks, bool stagger) {
     PRIMUS_TURBO_CHECK(num_ranks >= 1 && num_ranks <= zc::kMaxPeers + 1, "num_ranks=", num_ranks);
     PRIMUS_TURBO_CHECK(a.dim() == 2 && b.dim() == 2, "a and b must be matrices");
     const int64_t rows = a.size(0), K = a.size(1), N = b.size(0);
@@ -199,7 +201,16 @@ void a2a_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, i
     args.rank    = (int) rank;
     args.chunks  = (int) chunks;
     args.stagger = stagger;
-    zc::a2a_gemm(args, to_tile(tile), at::cuda::getCurrentCUDAStream());
+    return args;
+}
+
+} // namespace
+
+void a2a_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,
+              int64_t flags, int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
+              bool stagger, const std::vector<int64_t> &tile) {
+    zc::a2a_gemm(a2a_args(a, b, out, bank, flags, epoch, num_ranks, rank, chunks, stagger),
+                 to_tile(tile), at::cuda::getCurrentCUDAStream());
 }
 
 void gemm_a2a(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
@@ -256,10 +267,13 @@ void check_rows(const at::Tensor &t, const char *name, int64_t rows, int64_t col
 }
 } // namespace
 
-void gemm_wgrad(const at::Tensor &a, const at::Tensor &b, const at::Tensor &dw, int64_t split,
-                const std::optional<at::Tensor> &workspace,
-                const std::optional<at::Tensor> &counters, const std::vector<int64_t> &segments,
-                const std::vector<int64_t> &arrival, const std::vector<int64_t> &seg_range) {
+namespace {
+
+zc::WgradArgs wgrad_args(const at::Tensor &a, const at::Tensor &b, const at::Tensor &dw,
+                         int64_t split, const std::optional<at::Tensor> &workspace,
+                         const std::optional<at::Tensor> &counters,
+                         const std::vector<int64_t> &segments, const std::vector<int64_t> &arrival,
+                         const std::vector<int64_t> &seg_range) {
     PRIMUS_TURBO_CHECK(a.dim() == 2 && b.dim() == 2, "zero wgrad: 2-D a and b expected");
     const int64_t nseg = segments.empty() ? 1 : (int64_t) segments.size();
     PRIMUS_TURBO_CHECK(nseg <= zc::kMaxPeers + 1, "zero wgrad: ", nseg, " segments");
@@ -317,7 +331,29 @@ void gemm_wgrad(const at::Tensor &a, const at::Tensor &b, const at::Tensor &dw, 
         args.first_seg = (int) seg_range[0];
         args.num_segs  = (int) seg_range[1];
     }
-    zc::gemm_wgrad(args, at::cuda::getCurrentCUDAStream());
+    return args;
+}
+
+} // namespace
+
+void gemm_wgrad(const at::Tensor &a, const at::Tensor &b, const at::Tensor &dw, int64_t split,
+                const std::optional<at::Tensor> &workspace,
+                const std::optional<at::Tensor> &counters, const std::vector<int64_t> &segments,
+                const std::vector<int64_t> &arrival, const std::vector<int64_t> &seg_range) {
+    zc::gemm_wgrad(wgrad_args(a, b, dw, split, workspace, counters, segments, arrival, seg_range),
+                   at::cuda::getCurrentCUDAStream());
+}
+
+void a2a_gemm_wgrad(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,
+                    int64_t flags, int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
+                    bool stagger, const std::vector<int64_t> &tile, const at::Tensor &wa,
+                    const at::Tensor &wb, const at::Tensor &dw,
+                    const std::vector<int64_t> &segments, const std::vector<int64_t> &arrival,
+                    const std::vector<int64_t> &seg_range, int64_t w_first) {
+    zc::a2a_gemm_wgrad(
+        a2a_args(a, b, out, bank, flags, epoch, num_ranks, rank, chunks, stagger),
+        wgrad_args(wa, wb, dw, 1, std::nullopt, std::nullopt, segments, arrival, seg_range),
+        (int) w_first, to_tile(tile), at::cuda::getCurrentCUDAStream());
 }
 
 Poster::Poster(const std::string &owner, int64_t num_queues, int64_t first_engine) {

@@ -105,4 +105,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                           pybind11::arg("segments")  = std::vector<int64_t>{},
                           pybind11::arg("arrival")   = std::vector<int64_t>{},
                           pybind11::arg("seg_range") = std::vector<int64_t>{});
+    collective_module.def(
+        "a2a_gemm_wgrad", &zero_collective::a2a_gemm_wgrad, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("epoch"),
+        pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
+        pybind11::arg("stagger"), pybind11::arg("tile"), pybind11::arg("wa"), pybind11::arg("wb"),
+        pybind11::arg("dw"), pybind11::arg("segments"), pybind11::arg("arrival"),
+        pybind11::arg("seg_range"), pybind11::arg("w_first"));
 }

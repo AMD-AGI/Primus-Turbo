@@ -6,6 +6,7 @@
 
 // The Zero* GEMMs on gfx950 (MI355X): HipKittens' CDNA4 bf16 GEMM (gemm/kernel_gfx950.cuh),
 // launched by the shared host side (collective/zero_gemm_launch.cuh).
+#include "gemm/a2a_wgrad_gfx950.cuh"
 #include "gemm/kernel_gfx950.cuh"
 #include "gemm/wgrad_gfx950.cuh"
 
@@ -46,7 +47,10 @@ void gemm_a2a(const GemmA2aArgs &args, const GemmTile &tile, hipStream_t stream)
     Ops::gemm_a2a(args, tile, stream);
 }
 
-void gemm_wgrad(const WgradArgs &p, hipStream_t stream) {
+namespace {
+
+// gemm_wgrad's argument checks; the launch's work items.
+int64_t check_wgrad(const WgradArgs &p) {
     using Cfg = gemm_tile::TileConfig;
     PRIMUS_TURBO_CHECK(p.M > 0 && p.N > 0 && p.K > 0 && p.M % Cfg::kTileM == 0 &&
                            p.N % Cfg::kTileN == 0 && p.K % 64 == 0,
@@ -77,8 +81,54 @@ void gemm_wgrad(const WgradArgs &p, hipStream_t stream) {
                             p.own_seg >= 0 && p.own_seg < nseg),
                        "zero wgrad: arrival of ", p.chunks, " pieces of ", p.chunk_unit,
                        "-row blocks over K=", p.K, ", own segment ", p.own_seg);
-    gemm_tile::zero_wgrad_kernel<Cfg>
-        <<<(unsigned) (tiles * p.split), Cfg::kThreads, 0, stream>>>(p);
+    return tiles * p.split;
+}
+
+} // namespace
+
+void gemm_wgrad(const WgradArgs &p, hipStream_t stream) {
+    using Cfg         = gemm_tile::TileConfig;
+    const int64_t num = check_wgrad(p);
+    gemm_tile::zero_wgrad_kernel<Cfg><<<(unsigned) num, Cfg::kThreads, 0, stream>>>(p);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void a2a_gemm_wgrad(const A2aGemmArgs &g, const WgradArgs &w, int w_first, const GemmTile &tile,
+                    hipStream_t stream) {
+    using Cfg = gemm_tile::TileConfig;
+    PRIMUS_TURBO_CHECK(matches<Cfg>(tile), "zero_a2a_gemm wgrad: tile ", tile.tile_m, "x",
+                       tile.tile_n, "x", tile.tile_k, " (one launch needs the 256x256x64 tile)");
+    check_shape("zero_a2a_gemm", tile, g.M, g.N, g.R * g.K);
+    check_group("zero_a2a_gemm", tile, g.M, g.R, g.rank, g.chunks, true);
+    PRIMUS_TURBO_CHECK(g.K % tile.tile_k == 0, "zero_a2a_gemm: K=", g.K,
+                       " (per rank) must be a multiple of tile_k=", tile.tile_k);
+    PRIMUS_TURBO_CHECK(g.R == 1 || g.bank != nullptr, "zero_a2a_gemm: no bank");
+    PRIMUS_TURBO_CHECK(g.epoch == 0 || g.flags != nullptr, "zero_a2a_gemm: no flags");
+    const int64_t items = check_wgrad(w);
+    PRIMUS_TURBO_CHECK(w.split == 1 && w_first >= 0 && w_first <= items,
+                       "zero_a2a_gemm wgrad: split ", w.split, ", first ", w_first, " of ", items);
+    const gemm_tile::A2aSchedule<Cfg> s{static_cast<const bf16 *>(g.a),
+                                        static_cast<const bf16 *>(g.bank),
+                                        g.flags,
+                                        g.epoch,
+                                        static_cast<bf16 *>(g.out),
+                                        g.M,
+                                        g.N,
+                                        g.K,
+                                        g.R,
+                                        g.rank,
+                                        g.chunks,
+                                        tile.group_m,
+                                        g.stagger};
+    const int                         K    = g.R * g.K;
+    const auto                        grid = (unsigned) (s.tiles() + items);
+    const auto                       *b    = static_cast<const bf16 *>(g.b);
+    if (K % Cfg::kKPair == 0)
+        gemm_tile::zero_a2a_gemm_wgrad_kernel<Cfg, false>
+            <<<grid, Cfg::kThreads, 0, stream>>>(b, g.N, K, s, w, w_first);
+    else
+        gemm_tile::zero_a2a_gemm_wgrad_kernel<Cfg, true>
+            <<<grid, Cfg::kThreads, 0, stream>>>(b, g.N, K, s, w, w_first);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 

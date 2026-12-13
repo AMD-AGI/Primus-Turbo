@@ -112,6 +112,14 @@ void gemm_wgrad(const at::Tensor &a, const at::Tensor &b, const at::Tensor &dw, 
                 const std::optional<at::Tensor> &counters,
                 const std::vector<int64_t> &segments = {}, const std::vector<int64_t> &arrival = {},
                 const std::vector<int64_t> &seg_range = {});
+// zero_a2a_gemm with its wgrad (dw = wa^T wb over `segments`, split 1) in one launch: wgrad items
+// [0, w_first), the GEMM's tiles, the remaining wgrad items (gfx950).
+void a2a_gemm_wgrad(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,
+                    int64_t flags, int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
+                    bool stagger, const std::vector<int64_t> &tile, const at::Tensor &wa,
+                    const at::Tensor &wb, const at::Tensor &dw,
+                    const std::vector<int64_t> &segments, const std::vector<int64_t> &arrival,
+                    const std::vector<int64_t> &seg_range, int64_t w_first);
 
 // The architecture the extension is built for ("gfx1250" / "gfx950"), the most bytes one
 // COPY_LINEAR moves, the KFD node of a HIP device, the SDMA engine KFD recommends for the link

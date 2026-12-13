@@ -423,35 +423,51 @@ template <class Cfg> struct Wgrad {
 
 constexpr int kWgradXcdChunk = 32, kWgradGroupM = 4;
 
-// dw [M, N] = a^T @ b; one workgroup per (256 x 256 tile, K slice).
+// The (tile, K slice) work items of a wgrad launch.
+template <class Cfg> __host__ __device__ __forceinline__ int wgrad_tiles(const WgradArgs &p) {
+    const int tiles_m = p.seg_cols > 0 && p.num_segs > 0 ? p.num_segs * (p.seg_cols / Cfg::kTileM)
+                                                         : p.M / Cfg::kTileM;
+    return tiles_m * (p.N / Cfg::kTileN);
+}
+
+// Work item pid of a wgrad launch (p the kernel argument itself: a copy indexed by segment would go
+// to scratch). Order: slice-major (the tiles in flight read the same K rows), then GROUP_M blocks
+// of kWgradGroupM m-blocks (tiles near in the order share a and b columns in an L2); with segments,
+// one segment after the other from first_seg on, GROUP_M inside each, so that a segment's tiles are
+// consecutive items (zero_a2a_gemm puts the own segment's first). Counters and partials are per
+// tile id.
 template <class Cfg>
-__global__ __launch_bounds__(Cfg::kThreads, 2) void zero_wgrad_kernel(WgradArgs p) {
+__device__ __forceinline__ void wgrad_item(const WgradArgs &p, int pid, char *smem) {
     using W = Wgrad<Cfg>;
-    __shared__ __attribute__((aligned(1024))) char smem[Cfg::kLdsBytes];
-    __shared__ uint64_t                            arrived;
-    const int                                      seg_blocks = p.seg_cols / Cfg::kTileM;
-    const int                                      tiles_m =
-        p.seg_cols > 0 && p.num_segs > 0 ? p.num_segs * seg_blocks : p.M / Cfg::kTileM;
-    const int tiles_n = p.N / Cfg::kTileN;
-    const int tiles   = tiles_m * tiles_n;
-    // Order: slice-major (the tiles in flight read the same K rows), XCD-renumbered (kWgradXcdChunk
-    // consecutive ids on one XCD), GROUP_M blocks of kWgradGroupM m-blocks (an XCD's tiles share a
-    // and b columns in its L2). Counters and partials are per tile id.
-    const int pid =
-        kittens::chiplet_transform_chunked(blockIdx.x, tiles * p.split, Cfg::kXcds, kWgradXcdChunk);
-    const int slice = pid / tiles, tile = pid % tiles;
-    int       mb, nb;
-    group_mn(tile, tiles_m, tiles_n, kWgradGroupM, mb, nb);
-    // segment first_seg's m-blocks first, then the next ones
-    if (p.seg_cols > 0 && p.first_seg > 0)
-        mb = (mb + p.first_seg * seg_blocks) % (p.M / Cfg::kTileM);
+    __shared__ uint64_t arrived;
+    const int           tiles_n = p.N / Cfg::kTileN;
+    const int           tiles   = wgrad_tiles<Cfg>(p);
+    const int           slice = pid / tiles, tile = pid % tiles;
+    int                 mb, nb;
+    if (p.seg_cols > 0) {
+        const int seg_blocks = p.seg_cols / Cfg::kTileM, seg_tiles = seg_blocks * tiles_n;
+        const int nseg = p.M / p.seg_cols;
+        group_mn(tile % seg_tiles, seg_blocks, tiles_n, kWgradGroupM, mb, nb);
+        mb += (p.first_seg + tile / seg_tiles) % nseg * seg_blocks;
+    } else {
+        group_mn(tile, p.M / Cfg::kTileM, tiles_n, kWgradGroupM, mb, nb);
+    }
     const int m0 = mb * Cfg::kTileM, n0 = nb * Cfg::kTileN;
     const int steps = p.K / W::kStep;
     const int s0    = (int) ((int64_t) slice * steps / p.split);
     const int s1    = (int) ((int64_t) (slice + 1) * steps / p.split);
 
     // a segmented a: the tile's columns lie in one segment (seg_cols a multiple of the tile)
-    const bf16  *a    = static_cast<const bf16 *>(p.seg_cols ? p.segs[m0 / p.seg_cols] : p.a);
+    // (selects, not p.segs[i]: an index into the argument would copy it to scratch)
+    const void *seg = p.a;
+    if (p.seg_cols) {
+        const int i = m0 / p.seg_cols;
+#pragma unroll
+        for (int j = 0; j <= kMaxPeers; j++)
+            if (i == j)
+                seg = p.segs[j];
+    }
+    const bf16  *a    = static_cast<const bf16 *>(seg);
     const int    am0  = p.seg_cols ? m0 % p.seg_cols : m0;
     const int    cols = p.seg_cols ? p.seg_cols : p.M;
     WgradArrival arrival;
@@ -539,6 +555,16 @@ __global__ __launch_bounds__(Cfg::kThreads, 2) void zero_wgrad_kernel(WgradArgs 
     w.ldc     = p.ldd;
     w.n_valid = p.N - n0;
     store_tile<Cfg, false>(cs, w);
+}
+
+// dw [M, N] = a^T @ b; one workgroup per (256 x 256 tile, K slice), XCD-renumbered (kWgradXcdChunk
+// consecutive items on one XCD).
+template <class Cfg>
+__global__ __launch_bounds__(Cfg::kThreads, 2) void zero_wgrad_kernel(WgradArgs p) {
+    __shared__ __attribute__((aligned(1024))) char smem[Cfg::kLdsBytes];
+    const int pid = kittens::chiplet_transform_chunked(blockIdx.x, wgrad_tiles<Cfg>(p) * p.split,
+                                                       Cfg::kXcds, kWgradXcdChunk);
+    wgrad_item<Cfg>(p, pid, smem);
 }
 
 } // namespace primus_turbo::zero_collective::gemm_tile

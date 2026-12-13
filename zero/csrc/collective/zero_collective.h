@@ -241,4 +241,12 @@ struct WgradArgs {
 };
 void gemm_wgrad(const WgradArgs &args, hipStream_t stream);
 
+// zero_a2a_gemm and its wgrad (w: split 1, the exchanged operand's segments) as one launch
+// (gfx950): wgrad items [0, w_first) (wgrad_item order: from w.first_seg on, a segment's tiles
+// consecutive), then the GEMM's tiles, then the remaining wgrad items; no launch boundary between
+// them, so the compute units a part frees go to the next one at once. The GEMM's tiles and the
+// wgrad tiles of segments still arriving (w.flags) wait for their pieces in the kernel.
+void a2a_gemm_wgrad(const A2aGemmArgs &g, const WgradArgs &w, int w_first, const GemmTile &tile,
+                    hipStream_t stream);
+
 } // namespace primus_turbo::zero_collective

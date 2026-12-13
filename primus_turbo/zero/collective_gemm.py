@@ -1070,13 +1070,13 @@ def zero_a2a_gemm(
     (what the overlap costs without the dependencies); all but ``"all"`` leave ``out`` wrong.
 
     ``wgrad=(x, dw)`` (gfx950) also computes the weight gradient ``dw = A.T @ x`` (``x`` ``[M, Nx]``, ``dw``
-    ``[R * K, Nx]``; ``K`` a multiple of 256) in the op, ``zero_gemm_wgrad`` over the segments of ``A``
-    (this rank's rows of ``a``, the peers' in the bank). The GEMM is the better consumer of the arriving
-    pieces (a tile needs its row chunk only, a wgrad tile every chunk), so when the GEMM and the wgrad
-    outlast the exchange the own segment's wgrad (no waiting) runs first, filling the GEMM's wait for the
-    first pieces, then the GEMM, then the peers' segments. When the exchange is the longer
-    (``_a2a_wgrad_first``), the whole wgrad runs first, its peers' tiles loading each piece once it is in,
-    and the GEMM after it finds every piece there."""
+    ``[R * K, Nx]``; ``K``, ``Nx`` multiples of 256) in the op, over the segments of ``A`` (this rank's rows
+    of ``a``, the peers' in the bank), in the same launch as the GEMM (``a2a_gemm_wgrad``: no drained
+    launch between the parts). The GEMM is the better consumer of the arriving pieces (a tile needs its
+    row chunk only, a wgrad tile every chunk), so when the GEMM and the wgrad outlast the exchange the own
+    segment's wgrad tiles (no waiting) go first, filling the GEMM's wait for the first pieces, then the
+    GEMM's, then the peers' wgrad tiles. When the exchange is the longer (``_a2a_wgrad_first``), the whole
+    wgrad goes first and the GEMM after it. The peers' wgrad tiles load each piece once it is in."""
     assert parts in ("all", "gemm", "comm", "nowait")
     assert a.dtype == b.dtype == torch.bfloat16 and a.dim() == b.dim() == 2
     a, b = a.contiguous(), b.contiguous()
@@ -1119,20 +1119,7 @@ def zero_a2a_gemm(
         )
     if parts != "comm":
         flags = pusher.flag_addr(rank, A2A_GEMM_FLAG_REGION)
-        later = None
-        if wgrad is not None:
-            x, dw = wgrad
-            assert dw.shape[0] == R * K and x.shape[0] == M, f"wgrad x {tuple(x.shape)}, dw {tuple(dw.shape)}"
-            bank = pusher.ws.bank(epoch, R * M, K)  # rank src's rows of this rank at row src * M
-            segs = [(a if s == rank else bank)[s * M : (s + 1) * M] for s in range(R)]
-            if R > 1 and _a2a_wgrad_first(M, N, K, x.shape[1], R):
-                # the pieces: whole tile[0]-row blocks of M, as pushed (blocks given when uneven)
-                arrival = (flags, epoch, chunks, tile[0], rank) if parts == "all" else None
-                zero_gemm_wgrad(segs, x, out=dw, arrival=arrival, seg_range=(rank, R))
-            else:
-                zero_gemm_wgrad(segs, x, out=dw, seg_range=(rank, 1))
-                later = (segs, x, dw) if R > 1 else None
-        _require_module().a2a_gemm(
+        gemm_args = (
             a,
             b,
             out,
@@ -1145,10 +1132,21 @@ def zero_a2a_gemm(
             bool(stagger),
             tile,
         )
-        if later is not None:
-            # the GEMM has waited for every piece
-            segs, x, dw = later
-            zero_gemm_wgrad(segs, x, out=dw, seg_range=((rank + 1) % R, R - 1))
+        if wgrad is None:
+            _require_module().a2a_gemm(*gemm_args)
+        else:
+            x, dw = wgrad
+            assert dw.shape[0] == R * K and x.shape[0] == M, f"wgrad x {tuple(x.shape)}, dw {tuple(dw.shape)}"
+            bank = pusher.ws.bank(epoch, R * M, K)  # rank src's rows of this rank at row src * M
+            segs = [(a if s == rank else bank)[s * M : (s + 1) * M] for s in range(R)]
+            # one launch: wgrad items [0, w_first) (own segment first), the GEMM, the other wgrad items;
+            # the peers' wgrad tiles load each piece (whole tile[0]-row blocks of M) once it is in
+            seg_tiles = (K // 256) * (x.shape[1] // 256)
+            w_first = R * seg_tiles if R > 1 and _a2a_wgrad_first(M, N, K, x.shape[1], R) else seg_tiles
+            arrival = [flags, epoch, chunks, tile[0], rank] if parts == "all" and R > 1 else []
+            _require_module().a2a_gemm_wgrad(
+                *gemm_args, segs[0], x, dw, [t.data_ptr() for t in segs], arrival, [rank, R], w_first
+            )
     if parts != "gemm":
         pusher.join()
     return out
