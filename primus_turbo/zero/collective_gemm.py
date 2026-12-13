@@ -1073,10 +1073,9 @@ def zero_a2a_gemm(
     ``[R * K, Nx]``; ``K``, ``Nx`` multiples of 256) in the op, over the segments of ``A`` (this rank's rows
     of ``a``, the peers' in the bank), in the same launch as the GEMM (``a2a_gemm_wgrad``: no drained
     launch between the parts). The GEMM is the better consumer of the arriving pieces (a tile needs its
-    row chunk only, a wgrad tile every chunk), so when the GEMM and the wgrad outlast the exchange the own
-    segment's wgrad tiles (no waiting) go first, filling the GEMM's wait for the first pieces, then the
-    GEMM's, then the peers' wgrad tiles. When the exchange is the longer (``_a2a_wgrad_first``), the whole
-    wgrad goes first and the GEMM after it. The peers' wgrad tiles load each piece once it is in."""
+    row chunk only, a wgrad tile every chunk), so the own segment's wgrad tiles (no waiting) go first,
+    filling the GEMM's wait for the first pieces, then the GEMM's, then the peers' wgrad tiles
+    (``_a2a_wgrad_order``), which load each piece once it is in."""
     assert parts in ("all", "gemm", "comm", "nowait")
     assert a.dtype == b.dtype == torch.bfloat16 and a.dim() == b.dim() == 2
     a, b = a.contiguous(), b.contiguous()
@@ -1142,7 +1141,8 @@ def zero_a2a_gemm(
             # one launch: wgrad items [0, w_first) (own segment first), the GEMM, the other wgrad items;
             # the peers' wgrad tiles load each piece (whole tile[0]-row blocks of M) once it is in
             seg_tiles = (K // 256) * (x.shape[1] // 256)
-            w_first = R * seg_tiles if R > 1 and _a2a_wgrad_first(M, N, K, x.shape[1], R) else seg_tiles
+            order = _a2a_wgrad_order(M, N, K, x.shape[1], R)
+            w_first = {"gemm": 0, "own": seg_tiles, "all": R * seg_tiles}[order]
             arrival = [flags, epoch, chunks, tile[0], rank] if parts == "all" and R > 1 else []
             _require_module().a2a_gemm_wgrad(
                 *gemm_args, segs[0], x, dw, [t.data_ptr() for t in segs], arrival, [rank, R], w_first
@@ -1152,18 +1152,12 @@ def zero_a2a_gemm(
     return out
 
 
-# zero_a2a_gemm's wgrad order: an estimate of the exchange (a peer's [M, K] block over its link,
-# pushes at ~58 GB/s on gfx950) against the GEMM and the wgrad (2 M R K (N + Nx) flops at ~1.2
-# PFLOP/s, what the HIP GEMM and wgrad reach on these shapes). On the Ulysses bwd QKV shapes the
-# ratio is ~2600 / hidden: exchange-bound below hidden ~2600 (qwen3-30b-a3b, 2048).
-_A2A_LINK_BYTES_PER_S = 58e9
-_A2A_GEMM_FLOPS_PER_S = 1.2e15
-
-
-def _a2a_wgrad_first(M: int, N: int, K: int, Nx: int, R: int) -> bool:
-    exchange = M * K * EB / _A2A_LINK_BYTES_PER_S
-    compute = 2 * M * R * K * (N + Nx) / _A2A_GEMM_FLOPS_PER_S
-    return exchange > compute
+def _a2a_wgrad_order(M: int, N: int, K: int, Nx: int, R: int) -> str:
+    """Which wgrad tiles of zero_a2a_gemm's launch go before the GEMM's: "gemm" (none), "own" (the own
+    segment's), "all". In one launch "own" was the fastest on all six Ulysses bwd QKV shapes (4 ranks):
+    "gemm" +1 .. +15%, "all" +1 .. +33% (the peers' wgrad tiles hold compute units while they wait,
+    which the GEMM's tiles need); as separate launches "all" had won the exchange-bound one."""
+    return "own"
 
 
 def zero_gemm_a2a(

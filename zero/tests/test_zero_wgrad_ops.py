@@ -7,8 +7,8 @@
 """The Zero* ops with their weight gradient in the op (``wgrad=``, gfx950): zero_gemm_rs and zero_gemm_a2a
 with ``dw = wa.T @ wb``, zero_a2a_gemm with ``dw = A.T @ x`` (A the exchanged operand), against fp32
 references, every call over banks poisoned with bf16 NaN, then back-to-back calls without a host sync.
-zero_a2a_gemm runs in both wgrad orders (the whole wgrad first, waiting for each piece; the own segment
-first and the peers' after the GEMM).
+zero_a2a_gemm runs in its three wgrad orders in the one launch (no wgrad tiles before the GEMM's, the own
+segment's, all; the peers' wgrad tiles wait for each piece).
 
     HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/test_zero_wgrad_ops.py
 """
@@ -100,21 +100,21 @@ def main():
         (case_a2a_gemm, 1024, 768, 512, 512),
         (case_a2a_gemm, 2048, 512, 256, 1024),
     ]
-    heuristic = cg._a2a_wgrad_first
+    heuristic = cg._a2a_wgrad_order
     for it, (case, M, N, K, Nw) in enumerate(cases):
-        for first in (True, False) if case is case_a2a_gemm else (None,):
+        for first in ("gemm", "own", "all") if case is case_a2a_gemm else (None,):
             if first is not None:
-                cg._a2a_wgrad_first = lambda *args, f=first: f
+                cg._a2a_wgrad_order = lambda *args, f=first: f
             for rep in range(2):
                 poison_banks()
                 out, ref, dw, dw_ref = case(rank, R, M, N, K, Nw, seed=1000 * it + 10 * rep)
                 e, ew = err(out, ref), err(dw, dw_ref)
-                tag = f"{case.__name__} {(M, N, K, Nw)}" + ("" if first is None else f" wgrad_first={first}")
+                tag = f"{case.__name__} {(M, N, K, Nw)}" + ("" if first is None else f" wgrad_order={first}")
                 if not (e < 2e-2 and ew < 2e-2):
                     fails.append(f"{tag} rep {rep}: out err {e:.3g}, dw err {ew:.3g}")
                 if rank == 0:
                     print(f"{tag} rep {rep}: out err {e:.3g}, dw err {ew:.3g}", flush=True)
-            cg._a2a_wgrad_first = heuristic
+            cg._a2a_wgrad_order = heuristic
     # back to back, no host sync: the three ops alternate over the banks and epochs
     results = []
     for i in range(6):
