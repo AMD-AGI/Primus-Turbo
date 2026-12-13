@@ -204,7 +204,9 @@ void a2a_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, i
 
 void gemm_a2a(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
               const std::optional<at::Tensor> &stage, int64_t counters, int64_t num_ranks,
-              int64_t rank, int64_t chunks, const std::vector<int64_t> &tile) {
+              int64_t rank, int64_t chunks, const std::vector<int64_t> &tile,
+              const std::optional<at::Tensor> &split_ws,
+              const std::optional<at::Tensor> &split_counters) {
     int64_t M, NR, K;
     check_operands(a, b, M, NR, K);
     PRIMUS_TURBO_CHECK(num_ranks >= 1 && num_ranks <= zc::kMaxPeers + 1, "num_ranks=", num_ranks);
@@ -230,6 +232,14 @@ void gemm_a2a(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
     args.R        = (int) num_ranks;
     args.rank     = (int) rank;
     args.chunks   = (int) chunks;
+    if (split_ws.has_value()) {
+        PRIMUS_TURBO_CHECK(split_counters.has_value() && split_ws->is_cuda() &&
+                               split_ws->scalar_type() == at::kFloat &&
+                               split_counters->scalar_type() == at::kLong,
+                           "zero_gemm_a2a: split workspace (fp32) and counters (int64)");
+        args.split_ws       = split_ws->data_ptr<float>();
+        args.split_counters = reinterpret_cast<uint64_t *>(split_counters->data_ptr<int64_t>());
+    }
     zc::gemm_a2a(args, to_tile(tile), at::cuda::getCurrentCUDAStream());
 }
 

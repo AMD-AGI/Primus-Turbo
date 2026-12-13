@@ -97,7 +97,9 @@ void a2a_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, i
 // `stage` [(R - 1) * M, N] (unused when R == 1).
 void gemm_a2a(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
               const std::optional<at::Tensor> &stage, int64_t counters, int64_t num_ranks,
-              int64_t rank, int64_t chunks, const std::vector<int64_t> &tile);
+              int64_t rank, int64_t chunks, const std::vector<int64_t> &tile,
+              const std::optional<at::Tensor> &split_ws       = std::nullopt,
+              const std::optional<at::Tensor> &split_counters = std::nullopt);
 
 // dw [M, N] = a^T @ b, a [K, M], b [K, N] (bf16, unit column stride), on `split` K slices; split >
 // 1 needs `workspace` (fp32, split * tiles * 65536) and `counters` (int64, one per 256 x 256 tile,

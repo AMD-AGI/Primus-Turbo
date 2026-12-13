@@ -242,6 +242,17 @@ template <class Tiles> struct GemmOps {
                                          g.rank,
                                          g.chunks,
                                          tile.group_m};
+            if (g.split_ws != nullptr) {
+                PRIMUS_TURBO_CHECK(g.split_counters != nullptr && g.K % 256 == 0,
+                                   "zero_gemm_a2a: chunk-0 split needs counters and K % 256 == 0");
+                const bool launched =
+                    launch_gemm_a2a_split0<Cfg>(s, GemmA2aEpilogue{{g.counters}}, g.b, g.R * g.N,
+                                                g.K, g.split_ws, g.split_counters, stream);
+                PRIMUS_TURBO_CHECK(launched,
+                                   "zero_gemm_a2a: no chunk-0 split on this architecture");
+                PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+                return;
+            }
             launch<Cfg>(s, GemmA2aEpilogue{{g.counters}}, g.b, g.R * g.N, g.K, stream);
         });
     }

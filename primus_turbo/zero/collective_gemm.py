@@ -671,6 +671,41 @@ def default_a2a_gemm_chunks(M: int, N: int, K: int, tile: Sequence[int], num_ran
     return _a2a_gemm_stagger_chunks(M, N, K, tile, num_ranks) or _fit_chunks(8, M, tile[0])
 
 
+# zero_gemm_a2a's chunk-0 split pays when the exchange (an [M, N] block per link, ~48 GB/s with the
+# local copy, as measured on gfx950) is at least 1.5 x the op's compute (2 M R N K flops, plus a wgrad
+# in the op, at ~1.4 PFLOP/s): on the Ulysses fwd QKV shapes (4 ranks) that picked the four that
+# gained (-1.6 .. -4.5%) and none of the three that lost (+0.5 .. +3.9%); with the bwd o_proj wgrad in
+# the op none.
+_GEMM_A2A_LINK_BYTES_PER_S = 48e9
+_GEMM_A2A_GEMM_FLOPS_PER_S = 1.4e15
+
+
+def _gemm_a2a_split_pays(M: int, N: int, K: int, R: int, wgrad=None) -> bool:
+    """The exchange at least 1.5 x the op's compute: the GEMM, and the wgrad that follows it in the op
+    (``dw = wa.T @ wb``), whose time the GEMM's extra half tile would delay."""
+    exchange = M * N * EB / _GEMM_A2A_LINK_BYTES_PER_S
+    flops = 2 * M * R * N * K
+    if wgrad is not None:
+        wa, wb = wgrad[0], wgrad[1]
+        flops += 2 * wa.shape[0] * wa.shape[1] * wb.shape[1]
+    return exchange >= 1.5 * flops / _GEMM_A2A_GEMM_FLOPS_PER_S
+
+
+_SPLIT0_WS: dict = {}
+
+
+def _split0_workspace(tiles: int, device: torch.device):
+    """(fp32 partials of two halves of ``tiles`` tiles, int64 counters of ``tiles``) for zero_gemm_a2a's
+    chunk-0 split, grown on demand; the launches leave the counters zero. One stream at a time."""
+    ws, counters = _SPLIT0_WS.get(device, (None, None))
+    if ws is None or ws.numel() < 2 * tiles * 65536:
+        ws = torch.empty(2 * tiles * 65536, dtype=torch.float32, device=device)
+    if counters is None or counters.numel() < tiles:
+        counters = torch.zeros(tiles, dtype=torch.int64, device=device)
+    _SPLIT0_WS[device] = (ws, counters)
+    return ws, counters
+
+
 def default_gemm_a2a_chunks(M: int, tile_m: int = 256) -> int:
     """Copies per peer of ``zero_gemm_a2a``: 4 (gfx950: 8), lowered until ``M`` splits into whole ``tile_m``
     blocks per chunk. gfx950 pushes and then copies each chunk out of the receiver's bank, so the op ends
@@ -1145,6 +1180,7 @@ def zero_gemm_a2a(
     group_m: int = 16,
     parts: str = "all",
     wgrad: Optional[Sequence[torch.Tensor]] = None,
+    split_first: Optional[bool] = None,
 ) -> torch.Tensor:
     """``all_to_all(a @ b.T)`` over ``group`` (Ulysses: qkv_proj on this rank's sequence -> the full
     sequence for this rank's heads): ``a`` ``[M, K]`` per rank, ``b`` ``[R * N, K]`` whose row block ``d``
@@ -1159,7 +1195,13 @@ def zero_gemm_a2a(
     (what the overlap costs without the dependencies); all but ``"all"`` leave ``out`` wrong.
 
     ``wgrad=(wa, wb, dw)`` (gfx950) also computes the weight gradient ``dw = wa.T @ wb``
-    (``zero_gemm_wgrad``) in the op, after the GEMM, while the copies of its last chunks are in flight."""
+    (``zero_gemm_wgrad``) in the op, after the GEMM, while the copies of its last chunks are in flight.
+
+    ``split_first`` (gfx950, pushing): the peer tiles of chunk 0 run as two K halves each at the front of
+    the launch, so the first pieces can go after half a tile's time (a wave's tiles all finish together,
+    one tile time in). The halves cost the GEMM about half a tile time (their compute units then run whole
+    tiles one half-tile later), so None splits only when the exchange is well the longer
+    (``_gemm_a2a_split_pays``), the halves fit one wave of compute units and ``K % 256 == 0``."""
     assert parts in ("all", "gemm", "comm", "nowait")
     a, b = _check_operands(a, b)
     R, rank = group.size(), group.rank()
@@ -1224,6 +1266,15 @@ def zero_gemm_a2a(
                 GEMM_A2A_FLAG_REGION,
             )
     if parts != "comm":
+        split = None
+        if push and stage is not None and split_first is not False:
+            split_tiles = (R - 1) * (M // chunks // tile_m) * -(-N // tile_n)
+            if split_first or (
+                2 * split_tiles <= _num_cus()
+                and a.shape[1] % 256 == 0
+                and _gemm_a2a_split_pays(M, N, a.shape[1], R, wgrad)
+            ):
+                split = _split0_workspace(split_tiles, a.device)
         _require_module().gemm_a2a(
             a,
             b,
@@ -1234,6 +1285,7 @@ def zero_gemm_a2a(
             rank,
             chunks,
             tile,
+            *(split or (None, None)),
         )
         if wgrad is not None:
             zero_gemm_wgrad(wgrad[0], wgrad[1], out=wgrad[2])

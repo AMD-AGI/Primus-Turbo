@@ -96,7 +96,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     collective_module.def("gemm_a2a", &zero_collective::gemm_a2a, pybind11::arg("a"),
                           pybind11::arg("b"), pybind11::arg("out"), pybind11::arg("stage"),
                           pybind11::arg("counters"), pybind11::arg("num_ranks"),
-                          pybind11::arg("rank"), pybind11::arg("chunks"), pybind11::arg("tile"));
+                          pybind11::arg("rank"), pybind11::arg("chunks"), pybind11::arg("tile"),
+                          pybind11::arg("split_ws")       = std::nullopt,
+                          pybind11::arg("split_counters") = std::nullopt);
     collective_module.def("gemm_wgrad", &zero_collective::gemm_wgrad, pybind11::arg("a"),
                           pybind11::arg("b"), pybind11::arg("dw"), pybind11::arg("split"),
                           pybind11::arg("workspace"), pybind11::arg("counters"),

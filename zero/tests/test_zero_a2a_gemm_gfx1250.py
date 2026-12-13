@@ -5,8 +5,9 @@
 ###############################################################################
 
 """zero_a2a_gemm / zero_gemm_a2a against an all_gather reference, several shapes and chunk counts (for
-zero_a2a_gemm also uneven chunks and the staggered order), every call over banks poisoned with bf16 NaN,
-then back-to-back calls of both ops without a host sync (banks, epochs and chunk counts alternate).
+zero_a2a_gemm also uneven chunks and the staggered order; zero_gemm_a2a with and without chunk 0's split
+over K), every call over banks poisoned with bf16 NaN, then back-to-back calls of both ops without a host
+sync (banks, epochs and chunk counts alternate).
 
     HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/test_zero_a2a_gemm_gfx1250.py
 """
@@ -76,12 +77,14 @@ def main():
         a2 = torch.randn(M, K2, device="cuda", dtype=torch.bfloat16)
         torch.manual_seed(300 + it)
         b2 = torch.randn(R * Nr, K2, device="cuda", dtype=torch.bfloat16) / K2**0.5
-        poison_banks()
-        o = zero_gemm_a2a(a2, b2, g, chunks=chunks)
         ref = torch.cat([x.float() @ b2[rank * Nr : (rank + 1) * Nr].float().T for x in gather(a2)])
-        e2 = err(o, ref)
-        if not e2 < 2e-2:
-            fails.append(f"gemm_a2a case {it} {(M, K2, Nr, chunks)} err {e2:.3g}")
+        # gfx950: chunk 0's peer tiles split over K in two halves, and not (gfx1250 ignores it)
+        for split_first in (True, False):
+            poison_banks()
+            o = zero_gemm_a2a(a2, b2, g, chunks=chunks, split_first=split_first)
+            e2 = err(o, ref)
+            if not e2 < 2e-2:
+                fails.append(f"gemm_a2a case {it} {(M, K2, Nr, chunks)} split_first={split_first} err {e2:.3g}")
         torch.cuda.synchronize()
         if rank == 0:
             print(f"case {it}: a2a_gemm err {e:.3g}, gemm_a2a err {e2:.3g}", flush=True)

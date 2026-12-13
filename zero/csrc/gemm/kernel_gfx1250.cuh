@@ -53,4 +53,11 @@ bool launch_rs_multi(const RsSchedule<Cfg> *, const RsEpilogue *, const void *co
     return false;
 }
 
+// zero_gemm_a2a's chunk-0 split (gfx950's kernel_gfx950.cuh): not here.
+template <class Cfg>
+bool launch_gemm_a2a_split0(const GemmA2aSchedule<Cfg> &, const GemmA2aEpilogue &, const void *,
+                            int, int, float *, uint64_t *, hipStream_t) {
+    return false;
+}
+
 } // namespace primus_turbo::zero_collective::gemm_tile

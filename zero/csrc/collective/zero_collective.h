@@ -197,6 +197,13 @@ struct GemmA2aArgs {
     void       *stage;    // [(R - 1) * M, N]
     uint64_t   *counters; // [chunks]; nullptr: no counting
     int         M, N, K, R, rank, chunks;
+    // gfx950: split_ws non-null splits the peer tiles of chunk 0 over K in two halves (two
+    // workgroups each, at the front of the launch): their fp32 partials (256 KB per tile half) at
+    // split_ws, one counter per tile at split_counters (zero before, left zero), the second half to
+    // finish adds the first's and stores the tile. Chunk 0's pieces are then ready after half a
+    // tile's K instead of a whole one, which is when the pushes can start. K a multiple of 256.
+    float    *split_ws       = nullptr;
+    uint64_t *split_counters = nullptr;
 };
 void gemm_a2a(const GemmA2aArgs &args, const GemmTile &tile, hipStream_t stream);
 

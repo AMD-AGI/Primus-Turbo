@@ -163,4 +163,120 @@ bool launch_rs_multi(const RsSchedule<Cfg> *s, const RsEpilogue *e, const void *
     return true;
 }
 
+// zero_gemm_a2a with the peer tiles of chunk 0 split over K (GemmA2aArgs::split_ws): positions
+// [0, 2 T) of the XCD-renumbered order are (half, tile) of chunk 0's T peer tiles (the schedule's
+// first T), the rest its tiles T .. in order. A half runs K / 2 steps from k0 = half K / 2, stores
+// its fp32 partial at system scope (the halves run on any XCD), and bumps the tile's counter; the
+// half that comes second adds the other's partial (an fp32 sum of two: the same either way round),
+// resets the counter and runs the epilogue (staging store, chunk counter). All of a wave's tiles
+// finish together, so unsplit the first pieces are ready only after one tile time.
+template <class Cfg> struct SplitPartial {
+    // fp32 quads of a lane's accumulator (Cfg::Acc: 2 x 2 parts of rt_16x16 base tiles)
+    using Part = typename Cfg::AccPart;
+    static_assert(sizeof(std::declval<Part &>().tiles[0][0].data) == 2 * sizeof(float2),
+                  "two float2 per rt_16x16 base tile");
+    static constexpr int                      kPairs = 4 * Part::height * Part::width * 2;
+    static constexpr int                      kQuads = kPairs / 2;
+    __device__ __forceinline__ static float2 &pair(typename Cfg::Acc &acc, int q) {
+        constexpr int kPartPairs = Part::height * Part::width * 2;
+        Part         &c          = acc[q / kPartPairs / 2][q / kPartPairs % 2];
+        const int     r          = q % kPartPairs;
+        return c.tiles[r / 2 / Part::width][r / 2 % Part::width].data[r % 2];
+    }
+};
+
+template <class Cfg, bool kMasked>
+__global__ __launch_bounds__(Cfg::kThreads,
+                             2) void zero_gemm_a2a_split0_kernel(const bf16 *b, int N, int K,
+                                                                 GemmA2aSchedule<Cfg> s,
+                                                                 GemmA2aEpilogue e, int split_tiles,
+                                                                 float *ws, uint64_t *counters) {
+    using P     = SplitPartial<Cfg>;
+    using f32x4 = float __attribute__((ext_vector_type(4)));
+    __shared__ __attribute__((aligned(1024))) char smem[Cfg::kLdsBytes];
+    __shared__ uint64_t                            arrived;
+
+    const int         pid = kittens::chiplet_transform_chunked(blockIdx.x, s.tiles() + split_tiles,
+                                                               Cfg::kXcds, Cfg::kXcdChunk);
+    typename Cfg::Acc acc;
+    if (pid < 2 * split_tiles) {
+        const int     half = pid / split_tiles, t = pid % split_tiles;
+        const auto    w  = s.tile(t);
+        const int     k0 = half * (K / 2);
+        const Operand a{w.a.base + k0, w.a.ld, w.a.rows};
+        Mainloop<Cfg>::template run<kMasked>(
+            smem, a, a.b_for(b + (int64_t) w.n0 * K + k0, K, N - w.n0), K / 2, acc);
+        constexpr int kSys = 1 | 16;                                   // sc0 | sc1
+        const int64_t per  = (int64_t) P::kQuads * Cfg::kThreads * 16; // bytes of a partial
+        auto          rsrc = [&](int h) {
+            return __builtin_amdgcn_make_buffer_rsrc(
+                (void *) Mainloop<Cfg>::uniform(reinterpret_cast<const bf16 *>(
+                    reinterpret_cast<char *>(ws) + (2 * t + h) * per)),
+                (short) 0, (int) per, 0x00020000);
+        };
+        {
+            const auto r = rsrc(half);
+#pragma unroll
+            for (int j = 0; j < P::kQuads; j++) {
+                const float2 lo = P::pair(acc, 2 * j), hi = P::pair(acc, 2 * j + 1);
+                __builtin_amdgcn_raw_buffer_store_b128(
+                    __builtin_bit_cast(u32x4, f32x4{lo.x, lo.y, hi.x, hi.y}), r,
+                    (j * Cfg::kThreads + (int) threadIdx.x) * 16, 0, kSys);
+            }
+        }
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __syncthreads();
+        if (threadIdx.x == 0)
+            arrived = sdma::atomic_add_sys(counters + t, 1);
+        __syncthreads();
+        if (arrived == 0)
+            return;
+        if (threadIdx.x == 0)
+            sdma::store_sys(counters + t, 0);
+        {
+            const auto r = rsrc(half ^ 1);
+#pragma unroll
+            for (int j = 0; j < P::kQuads; j++) {
+                const f32x4 v = __builtin_bit_cast(
+                    f32x4, __builtin_amdgcn_raw_buffer_load_b128(
+                               r, (j * Cfg::kThreads + (int) threadIdx.x) * 16, 0, kSys));
+                float2 &lo = P::pair(acc, 2 * j), &hi = P::pair(acc, 2 * j + 1);
+                lo = float2{lo.x + v.x, lo.y + v.y};
+                hi = float2{hi.x + v.z, hi.y + v.w};
+            }
+        }
+        auto &cs = *reinterpret_cast<typename Cfg::CStage *>(smem);
+        __syncthreads();
+        stage_c<Cfg>(acc, cs);
+        __syncthreads();
+        e.template apply<Cfg>(cs, w);
+        return;
+    }
+    const auto w = s.tile(pid - split_tiles);
+    Mainloop<Cfg>::template run<kMasked>(smem, w.a, w.a.b_for(b + (int64_t) w.n0 * K, K, N - w.n0),
+                                         K, acc);
+    auto &cs = *reinterpret_cast<typename Cfg::CStage *>(smem);
+    __syncthreads();
+    stage_c<Cfg>(acc, cs);
+    __syncthreads();
+    e.template apply<Cfg>(cs, w);
+}
+
+// The chunk-0 split launch of zero_gemm_a2a (zero_gemm_launch.cuh); false: not on this
+// architecture.
+template <class Cfg>
+bool launch_gemm_a2a_split0(const GemmA2aSchedule<Cfg> &s, const GemmA2aEpilogue &e, const void *b,
+                            int N, int K, float *ws, uint64_t *counters, hipStream_t stream) {
+    const int split_tiles = (s.R - 1) * (s.M / Cfg::kTileM / s.chunks) * ceil_div(s.N, Cfg::kTileN);
+    const int grid        = s.tiles() + split_tiles;
+    const auto *bb        = static_cast<const bf16 *>(b);
+    if ((K / 2) % Cfg::kKPair == 0)
+        zero_gemm_a2a_split0_kernel<Cfg, false>
+            <<<grid, Cfg::kThreads, 0, stream>>>(bb, N, K, s, e, split_tiles, ws, counters);
+    else
+        zero_gemm_a2a_split0_kernel<Cfg, true>
+            <<<grid, Cfg::kThreads, 0, stream>>>(bb, N, K, s, e, split_tiles, ws, counters);
+    return true;
+}
+
 } // namespace primus_turbo::zero_collective::gemm_tile
