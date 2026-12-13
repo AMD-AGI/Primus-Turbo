@@ -56,6 +56,7 @@ __all__ = [
     "zero_gemm",
     "zero_gemm_a2a",
     "zero_gemm_rs",
+    "zero_gemm_rs_group",
     "zero_gemm_wgrad",
 ]
 
@@ -276,21 +277,23 @@ class ZeroPusher:
         self.epoch += 1
         return self.epoch
 
-    def counters(self, chunks: int) -> torch.Tensor:
-        """The tile counters a GEMM of ``chunks`` row chunks bumps (one per chunk)."""
+    def counters(self, chunks: int, slot: int = 0) -> torch.Tensor:
+        """The tile counters a GEMM of ``chunks`` row chunks bumps (one per chunk); ``slot``: a set of its
+        own, for each of several GEMMs of one call."""
         assert 1 <= chunks <= MAX_CHUNKS
-        entry = self._counters.get(chunks)
+        key = (chunks, slot)
+        entry = self._counters.get(key)
         if entry is None:
-            entry = self._counters[chunks] = [torch.zeros(chunks, dtype=torch.int64, device="cuda"), 0]
+            entry = self._counters[key] = [torch.zeros(chunks, dtype=torch.int64, device="cuda"), 0]
         return entry[0]
 
-    def _gate(self, chunks: int, counter_add: int):
-        """(counters, target) of a push whose piece ``c`` waits until ``counters(chunks)[c]`` has grown by
-        ``counter_add``; (0, 0) for none."""
+    def _gate(self, chunks: int, counter_add: int, slot: int = 0):
+        """(counters, target) of a push whose piece ``c`` waits until ``counters(chunks, slot)[c]`` has grown
+        by ``counter_add``; (0, 0) for none."""
         if not counter_add:
             return 0, 0
-        self.counters(chunks)
-        entry = self._counters[chunks]
+        self.counters(chunks, slot)
+        entry = self._counters[(chunks, slot)]
         # the engines compare the counter's low dword; restart the set before it wraps (the
         # previous call's copies, which poll the old set, are joined on this stream)
         if entry[1] + counter_add >= 1 << 32:
@@ -314,6 +317,7 @@ class ZeroPusher:
         defer: bool = False,
         flag_chunk: int = 0,
         chain: bool = False,
+        counter_slot: int = 0,
     ) -> None:
         """Post, on the current stream, ``chunks`` pieces of ``chunk_bytes`` to every peer: piece ``c`` for
         peer ``j`` (rank + 1 + j) from ``src + j * src_peer_stride + c * chunk_bytes`` (``srcs[j] + c *
@@ -325,15 +329,16 @@ class ZeroPusher:
         ``j`` in the order of the receiver's staggered tiles (``Push::per_link``). ``dst_offs``: peer ``j``'s
         pieces at ``dst_offs[j]`` of its bank instead of ``dst_off``. ``defer``: launched together with the
         next ``pull`` (one kernel for both posts). ``flag_chunk``: piece ``c``'s flag is
-        ``rank * MAX_CHUNKS + flag_chunk + c`` (several pushes of one call in one region). ``chain``: the
-        next of one call's pushes; its post does not wait for the previous push's copies (for pushes
-        that poll no counters)."""
+        ``rank * MAX_CHUNKS + flag_chunk + c`` (several pushes of one call in one region). ``chain``: one
+        of a call's pushes after its first; its post does not wait for the call's earlier pushes (their
+        pieces may poll counters that GEMMs later on the stream bump). ``counter_slot``: the counter set
+        (``counters(chunks, counter_slot)``)."""
         assert 1 <= chunks <= MAX_CHUNKS
         if not self.peers:
             return
         if srcs is None:
             srcs = [src + j * src_peer_stride for j in range(len(self.peers))]
-        counters, target = self._gate(chunks, counter_add)
+        counters, target = self._gate(chunks, counter_add, counter_slot)
         self.poster.post_pieces(
             chunks,
             chunk_bytes,
@@ -842,6 +847,102 @@ def zero_gemm_rs(
     if parts != "gemm":
         pusher.join()
     return out
+
+
+def zero_gemm_rs_group(
+    ops: Sequence[Sequence[Optional[torch.Tensor]]],
+    group: dist.ProcessGroup,
+    *,
+    chunks: Optional[int] = None,
+    num_queues: Optional[int] = DEFAULT_NUM_QUEUES,
+    tile: Optional[Sequence[int]] = None,
+    group_m: int = 16,
+    parts: str = "all",
+    wgrads: Optional[Sequence[Optional[Sequence[torch.Tensor]]]] = None,
+    by_size: bool = True,
+) -> list:
+    """Several ``zero_gemm_rs`` over ``group`` as one op: ``ops`` a list of ``(a, b)`` or ``(a, b, out)``,
+    each ``out = reduce_scatter(a @ b.T)`` (e.g. the MLA q and kv latent gradients); returns the outputs in
+    the order of ``ops``. Every op's pushes are posted first (chained: none waits for the previous one's
+    copies), then the tiles of the peers' rows of every op, then the weight gradients (``wgrads``: per op
+    ``(wa, wb, dw)``, ``dw = wa.T @ wb``, or None), then the own tiles of every op, which wait for the
+    peers' partials: every op's copies run behind every op's peer tiles. ``by_size`` takes the ops with
+    the smallest outputs first. One epoch; each op its own bank offset, flags (after the earlier ops'
+    chunks) and counter set. ``chunks`` per op (None: ``default_rs_chunks``)."""
+    assert parts in ("all", "gemm", "comm")
+    R, rank = group.size(), group.rank()
+    tile = _tile(tile, group_m)
+    tile_m, tile_n = tile[0], tile[1]
+    wgrads = list(wgrads) if wgrads is not None else [None] * len(ops)
+    assert len(wgrads) == len(ops)
+    order = list(range(len(ops)))
+    if by_size:
+        order.sort(key=lambda i: ops[i][0].shape[0] * ops[i][1].shape[0])
+    entries, bank_bytes, base = [], 0, 0
+    for i in order:
+        a, b = _check_operands(ops[i][0], ops[i][1])
+        (rows, K), N = a.shape, b.shape[0]
+        assert rows % R == 0, f"a has {rows} rows, not a multiple of {R} ranks"
+        M = rows // R
+        ch = default_rs_chunks(M, K, tile_m) if chunks is None else chunks
+        assert M % (ch * tile_m) == 0, f"M={M} must be a multiple of chunks * tile_m = {ch * tile_m}"
+        out = ops[i][2] if len(ops[i]) > 2 and ops[i][2] is not None else None
+        if out is None:
+            out = torch.empty(M, N, dtype=a.dtype, device=a.device)
+        stage = torch.empty((R - 1) * M, N, dtype=a.dtype, device=a.device) if R > 1 else None
+        entries.append(dict(a=a, b=b, out=out, stage=stage, M=M, N=N, K=K, ch=ch, off=bank_bytes, base=base))
+        bank_bytes += _align(R * M * N * EB, 256)
+        base += ch
+    assert base <= MAX_CHUNKS and R * MAX_CHUNKS <= FLAGS_PER_REGION, f"{base} chunks in all"
+    pusher = get_zero_pusher(group, bank_bytes, num_queues)
+    epoch = pusher.begin() if parts != "gemm" else pusher.epoch
+    if parts != "gemm" and R > 1:
+        for slot, e in enumerate(entries):
+            chunk_rows = e["M"] // e["ch"]
+            pusher.push(
+                e["stage"].data_ptr(),
+                e["M"] * e["N"] * EB,
+                chunk_rows * e["N"] * EB,
+                e["ch"],
+                e["off"] + rank * e["M"] * e["N"] * EB,
+                RS_FLAG_REGION,
+                counter_add=(R - 1) * (chunk_rows // tile_m) * -(-e["N"] // tile_n) if parts == "all" else 0,
+                flag_chunk=e["base"],
+                chain=slot > 0,
+                counter_slot=slot,
+            )
+    if parts != "comm":
+        mod = _require_module()
+        for slot, e in enumerate(entries):
+            e["args"] = (
+                e["a"],
+                e["b"],
+                e["out"],
+                e["stage"],
+                pusher.bank_addr(rank, epoch) + e["off"],
+                pusher.flag_addr(rank, RS_FLAG_REGION) + e["base"] * 8,
+                pusher.counters(e["ch"], slot).data_ptr() if parts == "all" else 0,
+                epoch if parts == "all" else 0,
+                R,
+                rank,
+                e["ch"],
+                tile,
+            )
+            e["peer_tiles"] = (R - 1) * (e["M"] // tile_m) * -(-e["N"] // tile_n)
+        for e in entries:
+            if e["peer_tiles"]:
+                mod.gemm_rs(*e["args"], first_tile=0, num_tiles=e["peer_tiles"])
+        for i in order:
+            if wgrads[i] is not None:
+                zero_gemm_wgrad(wgrads[i][0], wgrads[i][1], out=wgrads[i][2])
+        for e in entries:
+            mod.gemm_rs(*e["args"], first_tile=e["peer_tiles"], num_tiles=0)
+    if parts != "gemm" and R > 1:
+        pusher.join()
+    outs = [None] * len(ops)
+    for i, e in zip(order, entries):
+        outs[i] = e["out"]
+    return outs
 
 
 def zero_a2a_gemm(

@@ -9,7 +9,7 @@
 //
 // One post: a kernel with one block per SDMA queue. Block i waits until its engine finished the
 // previous post (the FENCE that ends every post writes the post's sequence number into done[i];
-// a chained post, the next of one call's pushes, waits for the one before the previous instead),
+// a chained post, one of a call's pushes after its first, waits for the post before the call),
 // then writes the packets of its pieces, (j, c) = piece i, i + Q, ... of the chunk-major list
 // (per_link: every piece of peer i, in the Push's order):
 //   [POLL_REGMEM poll[j] + 8 c == / >= poll_ref]             with polls
@@ -19,9 +19,10 @@
 // gets the done FENCE, also without pieces, so join waits on all of them.
 //
 // The done wait also covers ring space: the engine consumed the whole previous post, so the ring
-// is empty, and the host checks that one post fits (two, for a chained one). Polling rptr (host
-// memory) would add a PCIe round trip to every post. A Poster that shares its pool with an earlier
-// one starts after the constructor's device sync, which drains the earlier one's joined posts.
+// is empty, and the host checks that one post fits (all of a call's chained posts together).
+// Polling rptr (host memory) would add a PCIe round trip to every post. A Poster that shares its
+// pool with an earlier one starts after the constructor's device sync, which drains the earlier
+// one's joined posts.
 //
 // Counters (equality polls): the host tracks the absolute target (every call adds the same tile
 // count per chunk); the poll does not read the counter itself. The GEMM that bumps them runs after
@@ -179,9 +180,13 @@ public:
         (void) hipFree(done);
     }
 
-    int                        Q;
-    uint32_t                   seq  = 0;
-    uint32_t                  *done = nullptr;
+    int      Q;
+    uint32_t seq = 0;
+    // chained posts (one call's pushes after its first): the post they wait for (the one before the
+    // call) and the ring bytes of the call's posts so far
+    uint32_t                   chain_wait  = 0;
+    uint64_t                   chain_bytes = 0;
+    uint32_t                  *done        = nullptr;
     std::shared_ptr<QueuePool> pool;
 };
 
@@ -228,7 +233,8 @@ int num_queues(const Poster *poster) {
 namespace {
 
 // The post's kernel arguments, after checking the push; seq is left to the launch.
-PostArgs post_args(Poster *poster, const Push &push, uint32_t flag_value) {
+PostArgs post_args(Poster *poster, const Push &push, uint32_t flag_value,
+                   uint64_t *ring_bytes = nullptr) {
     PRIMUS_TURBO_CHECK(push.num_peers >= 1 && push.num_peers <= kMaxPeers, "num_peers ",
                        push.num_peers);
     PRIMUS_TURBO_CHECK(push.chunks >= 1 && push.chunks <= kMaxChunks, "chunks ", push.chunks);
@@ -261,23 +267,29 @@ PostArgs post_args(Poster *poster, const Push &push, uint32_t flag_value) {
     const uint64_t bytes = (per_queue * piece_dwords(poll, fence, a.pieces) + kFenceDwords) * 4;
     PRIMUS_TURBO_CHECK(bytes <= kRingBytes, "a post needs ", bytes, " bytes of a ", kRingBytes,
                        "-byte SDMA ring; use more queues or fewer pieces");
+    if (ring_bytes != nullptr)
+        *ring_bytes = bytes;
     return a;
 }
 
 } // namespace
 
 void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream, bool chain) {
-    PostArgs a = post_args(poster, push, flag_value);
+    uint64_t bytes;
+    PostArgs a = post_args(poster, push, flag_value, &bytes);
+    a.seq      = ++poster->seq;
     if (chain) {
-        const bool     poll = push.poll[0] != 0, fence = push.flag[0] != 0;
-        const uint64_t per_queue =
-            push.per_link ? push.chunks : (push.num_peers * push.chunks + a.Q - 1) / a.Q;
-        PRIMUS_TURBO_CHECK(
-            2 * (per_queue * piece_dwords(poll, fence, a.pieces) + kFenceDwords) * 4 <= kRingBytes,
-            "a chained post needs room for two posts in the SDMA ring");
+        // wait for the post before the call, not for any of the call's own: their pieces may poll
+        // counters that GEMMs later on the stream bump
+        poster->chain_bytes += bytes;
+        PRIMUS_TURBO_CHECK(poster->chain_bytes <= kRingBytes, "a call's chained posts need ",
+                           poster->chain_bytes, " bytes of a ", kRingBytes, "-byte SDMA ring");
+        a.wait = poster->chain_wait;
+    } else {
+        a.wait              = a.seq - 1;
+        poster->chain_wait  = a.wait;
+        poster->chain_bytes = bytes;
     }
-    a.seq  = ++poster->seq;
-    a.wait = a.seq - (chain ? 2 : 1);
     post_kernel<<<a.Q, kThreads, 0, stream>>>(a, PostArgs{});
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
@@ -285,12 +297,14 @@ void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t str
 void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poster *second,
                const Push &second_push, uint32_t second_flag, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(first != second, "a pair posts on two posters");
-    PostArgs a = post_args(first, first_push, first_flag);
-    PostArgs b = post_args(second, second_push, second_flag);
-    a.seq      = ++first->seq;
-    b.seq      = ++second->seq;
-    a.wait     = a.seq - 1;
-    b.wait     = b.seq - 1;
+    PostArgs a        = post_args(first, first_push, first_flag);
+    PostArgs b        = post_args(second, second_push, second_flag);
+    a.seq             = ++first->seq;
+    b.seq             = ++second->seq;
+    a.wait            = a.seq - 1;
+    b.wait            = b.seq - 1;
+    first->chain_wait = a.wait, first->chain_bytes = 0;
+    second->chain_wait = b.wait, second->chain_bytes = 0;
     post_kernel<<<a.Q + b.Q, kThreads, 0, stream>>>(a, b);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }

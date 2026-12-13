@@ -10,8 +10,8 @@ compute units), Ulysses over the group, one JSON line per (op, model) to compare
 
     ag_gemm  fwd latent up-proj   MLA: zero_ag_gemm_group of q (K = cq) and kv (K = ckv): both gathers
                                   first (kv, the smaller, first), then the two GEMMs
-    gemm_rs  bwd dgrad            MLA: zero_gemm_rs of d_q_latent and d_kv_latent, back to back
-             bwd dgrad + wgrad    the same, each with its d_w (d_w_q, d_w_kv) in the op (wgrad=)
+    gemm_rs  bwd dgrad            MLA: zero_gemm_rs_group of d_q_latent and d_kv_latent
+             bwd dgrad + wgrad    the same with d_w_q and d_w_kv in the op (wgrads=)
     a2a_gemm fwd o_proj (+res)    zero_a2a_gemm (no residual)
              bwd QKV (+dW)        zero_a2a_gemm with dW_qkv = A^T @ x in the op
     gemm_a2a fwd QKV              zero_gemm_a2a
@@ -43,6 +43,7 @@ from primus_turbo.zero.collective_gemm import (
     zero_gemm,
     zero_gemm_a2a,
     zero_gemm_rs,
+    zero_gemm_rs_group,
     zero_gemm_wgrad,
 )
 
@@ -123,22 +124,23 @@ def mla_rows(name, c, seq, group):
     ops = [lambda parts: zero_ag_gemm_group(pairs, group, parts=parts)]
     hg = [gemm_fn(seq, nq, c["cq"]), gemm_fn(seq, nkv, c["ckv"])]
     rows.append(("ag_gemm", "fwd latent up-proj", dict(M=M), measure(group, ops, [], hg)))
-    # gemm_rs: d_q_latent and d_kv_latent of the whole sequence, reduce-scattered; with wgrad also
-    # d_w = g^T @ latent (g the op's input [seq, K], the latent [seq, N]) inside each op
+    # gemm_rs: d_q_latent and d_kv_latent of the whole sequence, reduce-scattered, one grouped op (both
+    # pushes posted first, the peer tiles of both, then the own tiles); with wgrad also d_w = g^T @ latent
+    # (g the op's input [seq, K], the latent [seq, N]) between the peer and the own tiles
     hg = [gemm_fn(seq, c["cq"], nq), gemm_fn(seq, c["ckv"], nkv)]
     for op_name, with_wgrad in (("bwd dgrad", False), ("bwd dgrad + wgrad", True)):
-        ops, wgs = [], []
+        trip, wgs = [], []
         for N, K in ((c["cq"], nq), (c["ckv"], nkv)):
-            a, w, out = rnd(seq, K), rnd(N, K), bf16(M, N)
-            wg = (a, rnd(seq, N), bf16(K, N)) if with_wgrad else None
-            ops.append(
-                lambda parts, a=a, w=w, out=out, wg=wg: zero_gemm_rs(
-                    a, w, group, out=out, parts=parts, wgrad=wg
-                )
+            a = rnd(seq, K)
+            trip.append((a, rnd(N, K), bf16(M, N)))
+            wgs.append((a, rnd(seq, N), bf16(K, N)) if with_wgrad else None)
+        ops = [
+            lambda parts, trip=trip, wgs=wgs: zero_gemm_rs_group(
+                trip, group, parts=parts, wgrads=wgs if with_wgrad else None
             )
-            if wg is not None:
-                wgs.append(wgrad_fn(*wg))
-        rows.append(("gemm_rs", op_name, dict(S=seq), measure(group, ops, wgs, hg)))
+        ]
+        alone = [wgrad_fn(*w) for w in wgs if w is not None]
+        rows.append(("gemm_rs", op_name, dict(S=seq), measure(group, ops, alone, hg)))
     return rows
 
 
