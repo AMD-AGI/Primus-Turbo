@@ -180,8 +180,15 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
 
     @skip_if_lt_x_gpu(2)
     def test_skewed(self):
-        # the hot rank takes the separate backward while the others take the fused launch, in the same call
+        # rank 0's pool is past the fused backward's limit: every rank takes the separate backward with it
         self._run(1024, 4096, 4096, 8, 8, skew=True)
+
+    @skip_if_lt_x_gpu(2)
+    def test_skewed_then_separate(self):
+        # several skewed calls, then the separate-steps setting: ranks that took different backward paths once left
+        # the Mega state inconsistent, and the next launches deadlocked
+        self._run(1024, 4096, 4096, 8, 8, skew=True, calls=4)
+        self._run(1024, 4096, 4096, 8, 8, skew=True, calls=2, overlap=False)
 
     @skip_if_lt_x_gpu(2)
     def test_ragged(self):
