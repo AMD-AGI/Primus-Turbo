@@ -305,12 +305,14 @@ def stage2_post_norm_backward(
     need_norm_weight_grad: bool = True,
     dw2_out: Optional[torch.Tensor] = None,
     overlap: bool = True,
+    group=None,
 ):
     """dy dispatch + post-norm backward + L2 dgrad + activation backward + dW2. With ``overlap``, on a balanced pool
     the dispatch, the norm's backward (in the dgrad tiles) and the dgrad are one launch, so the dispatch hides
     behind the dgrad as in the standard stage2; on a skewed pool (many more rows than an even split gives), or
-    without ``overlap``, the dispatch, the norm's backward in Triton and the dgrad run one after another. Ranks
-    may pick differently: both paths dispatch the same way.
+    without ``overlap``, the dispatch, the norm's backward in Triton and the dgrad run one after another. Every
+    rank of ``group`` takes the same path (fused only if every rank's pool qualifies): ranks mixing the two paths
+    left the Mega state inconsistent and a later launch deadlocked.
 
     Returns ``(grad_l1, grad_gate, dW2, d_norm_weight)``: ``grad_gate`` (f32 per pool row) is the routing-weight
     gradient stage1's backward combines into ``grad_topk_weights``. With ``dw2_out`` (bf16, w2's shape) dW2 is
@@ -319,8 +321,15 @@ def stage2_post_norm_backward(
     prefix, counts = handle.num_tokens_per_expert_prefix, handle.num_tokens_per_expert
     # an even split gives each rank its tokens x topk routes plus up to a block of padding per expert
     balanced_rows = dy.shape[0] * int(get_symm_buffer_for_mega_moe().num_topk) + w2.shape[0] * BLOCK_M
-    fused = overlap and l2.shape[0] <= _POST_NORM_FUSED_DGRAD_MAX_ROWS_RATIO * balanced_rows
-    if fused and dispatch_post_norm_dgrad_fits(w2.shape[2], dy.device):
+    fused = overlap and dispatch_post_norm_dgrad_fits(w2.shape[2], dy.device)
+    if fused:
+        fits = l2.shape[0] <= _POST_NORM_FUSED_DGRAD_MAX_ROWS_RATIO * balanced_rows
+        if group is not None and torch.distributed.get_world_size(group) > 1:
+            flag = torch.tensor([int(fits)], dtype=torch.int32, device=dy.device)
+            torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=group)
+            fits = bool(flag.item())
+        fused = fits
+    if fused:
         grad_act, dl2, grad_gate, d_norm_weight = dispatch_post_norm_dgrad_gfx1250(
             dy, handle, l2, rstd, dispatch_weights, norm_weight, w2, need_norm_weight_grad
         )
