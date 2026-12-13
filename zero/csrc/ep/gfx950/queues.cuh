@@ -82,11 +82,11 @@ __device__ __forceinline__ const uint32_t *progress_of(const Args &a) {
     return (const uint32_t *) (a.ssig_peer[a.me] + kStagingProgress);
 }
 
-// Rows one queue carries in an epoch at most, which its ring has room for: every row of the
-// receiver it serves, its group's share of them, plus the arrival atomics.
+// Packets one queue writes for one operation at most, which its ring has room for: a copy per
+// token of its slice (a dispatch sends a token to the receiver once, a combine returns one partial
+// row per token), plus the metadata and prob-gradient copies, FENCEs and arrival atomics.
 inline uint64_t queue_rows(const Config &c) {
-    const int El = c.num_experts / c.num_ranks;
-    return (uint64_t) c.max_tokens * std::min(c.num_topk, El) / c.num_queues + c.num_experts;
+    return ((uint64_t) c.max_tokens + c.num_queues - 1) / c.num_queues + c.num_experts;
 }
 // The queues of this rank: those of group G on the even engine KFD recommends for the link to the
 // rank G serves; engine 0 (PCIe) to a rank on this GPU or with one rank.

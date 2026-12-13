@@ -104,9 +104,17 @@ def _module():
     return module
 
 
+def _device_arch() -> Optional[str]:
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
+
+
 def zero_ep_available() -> bool:
-    """Whether primus_turbo.zero._C is built (gfx1250 / gfx950 builds, or zero/build.sh)."""
-    return _module() is not None
+    """Whether primus_turbo.zero._C is built (gfx1250 / gfx950 builds, or zero/build.sh) for the
+    architecture of the current device."""
+    arch = zero_ep_arch()
+    return arch is not None and arch == _device_arch()
 
 
 def zero_ep_arch() -> Optional[str]:
@@ -297,6 +305,10 @@ class ZeroEPPool:
         module = _module()
         if module is None:
             raise RuntimeError("primus_turbo was built without ZeroEP (gfx1250 / gfx950 builds)")
+        if module.Engine.arch() != _device_arch():
+            raise RuntimeError(
+                f"primus_turbo.zero._C is built for {module.Engine.arch()}, the device is {_device_arch()}"
+            )
         world, rank = group.size(), group.rank()
         if num_experts % world:
             raise ValueError(f"num_experts {num_experts} is not a multiple of the group size {world}")
@@ -332,6 +344,8 @@ class ZeroEPPool:
             uncached_buffer=True,
         )
         self._part_mem = None
+        # gfx950's partial buffer is outside the torch allocator (memory() counts it, the torch
+        # allocator's statistics do not).
         if self._rows_uncached:
             from primus_turbo.pytorch.core.pyhip_runtime_wrapper import get_hip_runtime_lib
 

@@ -29,7 +29,9 @@ __device__ __forceinline__ void wait_stores() {
 // Before a doorbell: makes the writes an SDMA engine is about to read visible to it. Everything a
 // kernel writes for the engines is uncached (rings, routing metadata, partial rows), so the stores
 // only have to be complete; a system-scope release would write back the whole L2 of the XCD
-// (buffer_wbl2), per doorbell.
+// (buffer_wbl2), per doorbell. The cached rows the engines read (dispatch and replay sources) were
+// written by earlier kernels, whose end writes the L2 back: cached data a kernel writes for an
+// engine itself needs that system-scope release.
 __device__ __forceinline__ void release_to_engines() {
     wait_stores();
 }

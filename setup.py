@@ -415,7 +415,7 @@ def zero_link_args():
     """The Zero* ops (zero/csrc/sdma) create their SDMA queues through the KFD thunk.
 
     The static libhsakmt is linked with its symbols hidden: ROCr carries its own copy, and an exported
-    one here would interpose on it.
+    one here would interpose on it. None if no ROCm lib directory holds libhsakmt.a.
     """
     from tools.build_utils import rocm_sdk_devel_library_home
 
@@ -435,7 +435,8 @@ def zero_link_args():
                 "-lnuma",
                 "-Wl,--exclude-libs,libhsakmt.a",
             ]
-    raise RuntimeError(f"the Zero* ops need libhsakmt.a (looked in {[str(c) for c in candidates]})")
+    print(f"[Primus-Turbo Setup] libhsakmt.a not found (looked in {[str(c) for c in candidates]})")
+    return None
 
 
 def build_kernels_extension():
@@ -527,10 +528,12 @@ def build_torch_extension():
 
 def zero_arch(offload_arch_list):
     """The one architecture primus_turbo.zero._C is built for: gfx1250 if the build has it, else gfx950."""
-    for arch in ("gfx1250", "gfx950"):
-        if f"--offload-arch={arch}" in offload_arch_list:
-            return arch
-    return None
+    archs = [arch for arch in ("gfx1250", "gfx950") if f"--offload-arch={arch}" in offload_arch_list]
+    if len(archs) > 1:
+        print(
+            f"[Primus-Turbo Setup] primus_turbo.zero._C builds for one architecture: {archs[0]}, not {archs[1:]}"
+        )
+    return archs[0] if archs else None
 
 
 def build_zero_extension(arch):
@@ -541,9 +544,16 @@ def build_zero_extension(arch):
     rebuilt alone (ZERO_ONLY). Its translation units make no device calls into each other, so it is
     built without -fgpu-rdc: every object carries its finished device code, an edit recompiles that
     file only, and the link generates no device code. Sources named *_gfx1250.cu (the collective GEMMs)
-    build for gfx1250 only.
+    build for gfx1250 only. Without libhsakmt.a a full build skips it (None); a ZERO_ONLY build fails.
     """
     from torch.utils.cpp_extension import CUDAExtension
+
+    link_args = zero_link_args()
+    if link_args is None:
+        if ZERO_ONLY:
+            raise RuntimeError("the Zero* ops need libhsakmt.a")
+        print(f"[Primus-Turbo Setup] WARNING: primus_turbo.zero._C ({arch}) not built: no libhsakmt.a")
+        return None
 
     rdc_only = {"-fgpu-rdc", "--hip-link", "-Xoffload-linker", "--allow-multiple-definition"}
     extra_flags = get_common_flags(archs=([f"--offload-arch={arch}"], [f"-DPRIMUS_TURBO_{arch.upper()}"]))
@@ -553,7 +563,7 @@ def build_zero_extension(arch):
     }
     extra_flags["extra_link_args"] = [
         f for f in extra_flags["extra_link_args"] if f not in rdc_only and not f.startswith("--offload-arch=")
-    ] + zero_link_args()
+    ] + link_args
 
     sources = sorted(
         Path(dirname, name)
