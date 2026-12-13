@@ -109,6 +109,13 @@
 
 **退出条件**：`zero_collective.cu` 中只剩一套投递实现；主机侧不再持有 epoch。
 
+**进度（2026-12-13）**：先做了不依赖 P0 数据的两项正确性修复（各自单独提交，只改 gfx1250）：
+
+- GEMM-RS 的 push 和 GEMM-A2A 的 notify 等 tile 计数器时改用 `≥`（与 flag 的轮询相同）。计数器只增不减，低 32 位回绕前整组重新开始，主机与设备一致时条件不变；计数器越过目标时不再永久挂住队列。测试 `test_counter_gate_at_least`。
+- `ZeroWorkspace.destroy` 用 `symm_mem.destroy(barrier=True)`：等所有 rank 关掉映射再释放本地 heap，否则下一次扩容可能复用不能导出的内存。调用方本来就是集合式的（destroy 先做 barrier），没有新增要求。扩容路径由 `test_zero_collective_gemm_gfx1250` 的多次扩容覆盖。gfx950 有同样的隐患，按约束未改。
+- 复核：GEMM-RS 每次调用分配的 stage 目前没有正确性问题——`pusher.join()` 让 stream 等到所有拷贝完成，stage 的回收在 stream 序之后。`retain` 只在去掉 join（异步完成）之后才需要，留给计划构建器。
+- 计划构建器、去掉 done FENCE、设备侧 epoch、Push/Xfer 合并、INDIRECT 依赖 E09/E10/E11/E14/E17 的数据和 P1/P2 的 GPU 验证，GPU 可用前未开始。
+
 ## P4 · 研究原型（按 P0 的结论选择）
 
 每个原型都对比明确的基线，并报告实测收益，包括没有收益的情况：

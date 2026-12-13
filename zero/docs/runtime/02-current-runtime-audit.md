@@ -169,6 +169,6 @@ EP 和 collective 在 `runtime/` 之上**不共享任何代码**，Python 侧也
 5. **完成信号五花八门**（EP 原子到达字、EP combine FENCE ≥ cseq、collective FENCE 写 int64 槽的低 32 位、done FENCE seq、gfx950 进度字），消费侧至少 4 种自旋写法。需要统一的 signal 描述（地址、位宽、比较、epoch 语义、scope）。
 6. **生产者 → SDMA 门控依赖主机算出的相等比较目标**：契约应由 Runtime 持有（设备侧计算目标、≥ 比较、带 epoch 的计数、引擎侧等待的超时诊断）。
 7. **主机侧 epoch/generation** 阻碍 graph capture，并强制各 rank 锁步。
-8. **两套对称内存体制**加生命周期漏洞（无 barrier 销毁、永不释放、集合式扩容、每次调用的 stage）。
+8. **两套对称内存体制**加生命周期漏洞（无 barrier 销毁、永不释放、集合式扩容、每次调用的 stage）。P3 已修 gfx1250 的 workspace 销毁（`barrier=True`）；stage 复核后不是正确性问题（`join` 等到拷贝完成），见 09 的 P3 进度。
 9. **Push / Xfer 重复**：一个扩展了 `blocks`、`per_link`、chain 的 Xfer 描述可以替代两者，EP 投递也可以建在同一个 reserve/commit 核心上。
 10. **融合 kernel 里的隐含调度/驻留假设**（同 grid 内的块互相自旋、EP wait 占 5/8 CU 忙等），CU 侧等待应成为显式、有预算的资源。
