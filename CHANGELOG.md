@@ -133,8 +133,10 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - The Zero* ops of MI455X (ZeroEP and the Zero* collective GEMMs) live in `zero/` and import from
   `primus_turbo.zero` (`ep`, `collective_gemm`, `ZeroEPTokenDispatcher`);
   `primus_turbo.pytorch.ops.moe.zero_ep_dispatch` and `primus_turbo.pytorch.modules.ZeroEPTokenDispatcher`
-  are gone. Their kernels build into an extension of their own, `primus_turbo.zero._C`, which
-  `zero/build.sh` rebuilds without the rest of Primus-Turbo.
+  are gone. `zero/` is a subproject of its own, the `primus_zero` package and its extension
+  `primus_zero._C`, which builds and installs without Primus-Turbo (`zero/build.sh`,
+  `pip install ./zero`); Primus-Turbo's build includes it, and `primus_turbo.zero` re-exports it.
+  `PRIMUS_TURBO_ZERO_ONLY` is gone.
 
 ## v0.7.0 — 2026/11/18
 
