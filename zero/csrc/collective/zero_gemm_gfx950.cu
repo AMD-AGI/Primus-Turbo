@@ -51,7 +51,10 @@ void gemm_wgrad(const WgradArgs &p, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(p.lda >= (p.seg_cols ? p.seg_cols : p.M) && p.ldb >= p.N && p.ldd >= p.N &&
                            p.lda % 8 == 0 && p.ldb % 8 == 0 && p.ldd % 8 == 0,
                        "zero wgrad: row strides ", p.lda, " ", p.ldb, " ", p.ldd);
-    const int64_t tiles = (int64_t) (p.M / Cfg::kTileM) * (p.N / Cfg::kTileN);
+    const int64_t m_blocks = p.seg_cols > 0 && p.num_segs > 0
+                                 ? (int64_t) p.num_segs * (p.seg_cols / Cfg::kTileM)
+                                 : p.M / Cfg::kTileM;
+    const int64_t tiles    = m_blocks * (p.N / Cfg::kTileN);
     PRIMUS_TURBO_CHECK(p.split >= 1 && p.split <= p.K / 64 && tiles * p.split < (1ll << 31),
                        "zero wgrad: split=", p.split);
     PRIMUS_TURBO_CHECK(p.split == 1 || (p.workspace != nullptr && p.counters != nullptr),
@@ -59,6 +62,17 @@ void gemm_wgrad(const WgradArgs &p, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(p.seg_cols == 0 || (p.seg_cols % Cfg::kTileM == 0 && p.M % p.seg_cols == 0 &&
                                            p.M / p.seg_cols <= kMaxPeers + 1),
                        "zero wgrad: segments of ", p.seg_cols, " columns over M=", p.M);
+    const int nseg = p.seg_cols > 0 ? p.M / p.seg_cols : 1;
+    PRIMUS_TURBO_CHECK(p.first_seg >= 0 && p.first_seg < nseg && p.num_segs >= 0 &&
+                           p.num_segs <= nseg && (p.seg_cols > 0 || p.num_segs == 0),
+                       "zero wgrad: segments ", p.first_seg, " + ", p.num_segs, " of ", nseg);
+    PRIMUS_TURBO_CHECK(p.flags == nullptr ||
+                           (p.seg_cols > 0 && p.epoch > 0 && p.chunk_unit > 0 &&
+                            p.chunk_unit % 64 == 0 && p.K % p.chunk_unit == 0 && p.chunks >= 1 &&
+                            p.chunks <= p.K / p.chunk_unit && p.chunks <= kMaxChunks &&
+                            p.own_seg >= 0 && p.own_seg < nseg),
+                       "zero wgrad: arrival of ", p.chunks, " pieces of ", p.chunk_unit,
+                       "-row blocks over K=", p.K, ", own segment ", p.own_seg);
     gemm_tile::zero_wgrad_kernel<Cfg>
         <<<(unsigned) (tiles * p.split), Cfg::kThreads, 0, stream>>>(p);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());

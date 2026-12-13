@@ -214,6 +214,19 @@ struct WgradArgs {
     // exchanged operand of zero_a2a_gemm, one segment per source rank, in its own rows or a bank
     int         seg_cols            = 0;
     const void *segs[kMaxPeers + 1] = {};
+    // segments: num_segs > 0 computes only segments first_seg, first_seg + 1, ... (mod the count),
+    // num_segs of them, in that order; num_segs 0: all, from first_seg on.
+    int first_seg = 0;
+    int num_segs  = 0;
+    // segments still arriving (zero_a2a_gemm's bank): flags non-null makes the tiles of segment s
+    // != own_seg wait, before loading K rows of piece c, for flag_slot(s, c) to reach epoch; piece
+    // c is the K blocks [ceil(c * blocks / chunks), ceil((c + 1) * blocks / chunks)) of chunk_unit
+    // rows (blocks = K / chunk_unit; chunk_unit a multiple of 64).
+    const uint64_t *flags      = nullptr;
+    uint64_t        epoch      = 0;
+    int             chunks     = 1;
+    int             chunk_unit = 256;
+    int             own_seg    = 0;
 };
 void gemm_wgrad(const WgradArgs &args, hipStream_t stream);
 

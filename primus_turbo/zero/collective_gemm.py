@@ -558,13 +558,20 @@ def zero_gemm_wgrad(
     *,
     out: Optional[torch.Tensor] = None,
     split_k: Optional[int] = None,
+    arrival: Optional[Sequence[int]] = None,
+    seg_range: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
     """The weight gradient ``a.T @ b`` on the Zero* HIP GEMM (gfx950): ``a`` ``[K, M]``, ``b`` ``[K, N]``
     bf16 with unit column stride (K the tokens; slices of wider activations are fine), ``M`` and ``N``
     multiples of 256, ``K`` of 64. ``a`` may also be a list of segments of the same shape and strides
     (columns side by side, each a multiple of 256 wide), e.g. an exchanged operand that lives in several
     buffers. ``split_k`` K slices (None: ``default_wgrad_split``), summed in a fixed order
-    (deterministic)."""
+    (deterministic). Segments only: ``seg_range=(first, count)`` computes the rows of segments ``first``,
+    ``first + 1``, ... (mod their number), ``count`` of them, in that order (None: all, from 0);
+    ``arrival=(flags, epoch, chunks, chunk_unit, own_seg)``: the segments other than ``own_seg`` are still
+    arriving in ``chunks`` pieces of whole ``chunk_unit``-row blocks of K, piece ``c`` of segment ``s``
+    complete once flag ``s * MAX_CHUNKS + c`` (8-byte words from ``flags``) reaches ``epoch``; their tiles
+    wait for each piece before loading it."""
     segs = list(a) if isinstance(a, (list, tuple)) else None
     if segs is not None:
         a = segs[0]
@@ -573,11 +580,23 @@ def zero_gemm_wgrad(
     K, M, N = a.shape[0], a.shape[1] * (len(segs) if segs else 1), b.shape[1]
     if out is None:
         out = torch.empty(M, N, dtype=a.dtype, device=a.device)
-    split = default_wgrad_split(M, N, K) if split_k is None else split_k
+    assert (arrival is None and seg_range is None) or segs is not None, "arrival / seg_range need segments"
+    rows = M if seg_range is None else a.shape[1] * seg_range[1]
+    split = default_wgrad_split(rows, N, K) if split_k is None else split_k
     ws = counters = None
     if split > 1:
         ws, counters = _wgrad_workspace(split, (M // 256) * (N // 256), a.device)
-    _require_module().gemm_wgrad(a, b, out, split, ws, counters, [t.data_ptr() for t in segs] if segs else [])
+    _require_module().gemm_wgrad(
+        a,
+        b,
+        out,
+        split,
+        ws,
+        counters,
+        [t.data_ptr() for t in segs] if segs else [],
+        list(arrival or []),
+        list(seg_range or []),
+    )
     return out
 
 
@@ -975,8 +994,13 @@ def zero_a2a_gemm(
     (what the overlap costs without the dependencies); all but ``"all"`` leave ``out`` wrong.
 
     ``wgrad=(x, dw)`` (gfx950) also computes the weight gradient ``dw = A.T @ x`` (``x`` ``[M, Nx]``, ``dw``
-    ``[R * K, Nx]``; ``K`` a multiple of 256) in the op, after the GEMM: one ``zero_gemm_wgrad`` over the
-    segments of ``A`` (this rank's rows of ``a``, the peers' in the bank)."""
+    ``[R * K, Nx]``; ``K`` a multiple of 256) in the op, ``zero_gemm_wgrad`` over the segments of ``A``
+    (this rank's rows of ``a``, the peers' in the bank). The GEMM is the better consumer of the arriving
+    pieces (a tile needs its row chunk only, a wgrad tile every chunk), so when the GEMM and the wgrad
+    outlast the exchange the own segment's wgrad (no waiting) runs first, filling the GEMM's wait for the
+    first pieces, then the GEMM, then the peers' segments. When the exchange is the longer
+    (``_a2a_wgrad_first``), the whole wgrad runs first, its peers' tiles loading each piece once it is in,
+    and the GEMM after it finds every piece there."""
     assert parts in ("all", "gemm", "comm", "nowait")
     assert a.dtype == b.dtype == torch.bfloat16 and a.dim() == b.dim() == 2
     a, b = a.contiguous(), b.contiguous()
@@ -1018,12 +1042,26 @@ def zero_a2a_gemm(
             order_rot=[(rank - p) % R - 1 for p in pusher.peers] if stagger else None,
         )
     if parts != "comm":
+        flags = pusher.flag_addr(rank, A2A_GEMM_FLAG_REGION)
+        later = None
+        if wgrad is not None:
+            x, dw = wgrad
+            assert dw.shape[0] == R * K and x.shape[0] == M, f"wgrad x {tuple(x.shape)}, dw {tuple(dw.shape)}"
+            bank = pusher.ws.bank(epoch, R * M, K)  # rank src's rows of this rank at row src * M
+            segs = [(a if s == rank else bank)[s * M : (s + 1) * M] for s in range(R)]
+            if R > 1 and _a2a_wgrad_first(M, N, K, x.shape[1], R):
+                # the pieces: whole tile[0]-row blocks of M, as pushed (blocks given when uneven)
+                arrival = (flags, epoch, chunks, tile[0], rank) if parts == "all" else None
+                zero_gemm_wgrad(segs, x, out=dw, arrival=arrival, seg_range=(rank, R))
+            else:
+                zero_gemm_wgrad(segs, x, out=dw, seg_range=(rank, 1))
+                later = (segs, x, dw) if R > 1 else None
         _require_module().a2a_gemm(
             a,
             b,
             out,
             pusher.bank_addr(rank, epoch),
-            pusher.flag_addr(rank, A2A_GEMM_FLAG_REGION),
+            flags,
             epoch if parts == "all" else 0,
             R,
             rank,
@@ -1031,15 +1069,27 @@ def zero_a2a_gemm(
             bool(stagger),
             tile,
         )
-        if wgrad is not None:
-            x, dw = wgrad
-            assert dw.shape[0] == R * K and x.shape[0] == M, f"wgrad x {tuple(x.shape)}, dw {tuple(dw.shape)}"
-            bank = pusher.ws.bank(epoch, R * M, K)  # rank src's rows of this rank at row src * M
-            segs = [(a if s == rank else bank)[s * M : (s + 1) * M] for s in range(R)]
-            zero_gemm_wgrad(segs, x, out=dw)
+        if later is not None:
+            # the GEMM has waited for every piece
+            segs, x, dw = later
+            zero_gemm_wgrad(segs, x, out=dw, seg_range=((rank + 1) % R, R - 1))
     if parts != "gemm":
         pusher.join()
     return out
+
+
+# zero_a2a_gemm's wgrad order: an estimate of the exchange (a peer's [M, K] block over its link,
+# pushes at ~58 GB/s on gfx950) against the GEMM and the wgrad (2 M R K (N + Nx) flops at ~1.2
+# PFLOP/s, what the HIP GEMM and wgrad reach on these shapes). On the Ulysses bwd QKV shapes the
+# ratio is ~2600 / hidden: exchange-bound below hidden ~2600 (qwen3-30b-a3b, 2048).
+_A2A_LINK_BYTES_PER_S = 58e9
+_A2A_GEMM_FLOPS_PER_S = 1.2e15
+
+
+def _a2a_wgrad_first(M: int, N: int, K: int, Nx: int, R: int) -> bool:
+    exchange = M * K * EB / _A2A_LINK_BYTES_PER_S
+    compute = 2 * M * R * K * (N + Nx) / _A2A_GEMM_FLOPS_PER_S
+    return exchange > compute
 
 
 def zero_gemm_a2a(

@@ -29,6 +29,32 @@
 
 namespace primus_turbo::zero_collective::gemm_tile {
 
+// The pieces of a segment of `a` still on their way (zero_a2a_gemm's exchanged operand): before K
+// step `step` is loaded, piece c of segment src, the K blocks [ceil(c * blocks / chunks),
+// ceil((c + 1) * blocks / chunks)) of `unit_steps` K steps, must have its flag at epoch. A wave
+// waits once per piece (every lane spins on the same flag, one request); between pieces the check
+// is one compare. All inline: a call (sdma::spin_until_ge's report) anywhere in the kernel costs
+// the main loop its registers.
+struct WgradArrival {
+    const uint64_t *flags = nullptr;
+    uint64_t        epoch = 0;
+    int             src = 0, chunks = 1, blocks = 1, unit_steps = 1;
+    int             next      = 0;       // the first piece not known to be in
+    int             next_step = INT_MAX; // its first K step; INT_MAX: nothing to wait for
+
+    __device__ __forceinline__ int first_step(int c) const {
+        return (c * blocks + chunks - 1) / chunks * unit_steps;
+    }
+    __device__ __forceinline__ void wait(int step) {
+        while (step >= next_step) {
+            while (sdma::load_sys(flags + flag_slot(src, next)) < epoch)
+                __builtin_amdgcn_s_sleep(1);
+            next++;
+            next_step = next < chunks ? first_step(next) : INT_MAX;
+        }
+    }
+};
+
 template <class Cfg> struct Wgrad {
     static constexpr int kStep = 64;  // K rows per step
     static constexpr int kHalf = 128; // columns of one operand half
@@ -156,7 +182,7 @@ template <class Cfg> struct Wgrad {
     __device__ __forceinline__ static void run(char *smem, const bf16 *a, int64_t lda,
                                                int64_t a_bytes, const bf16 *b, int64_t ldb,
                                                int64_t b_bytes, int m0, int n0, int first_step,
-                                               int steps, Acc &C_accum) {
+                                               int steps, Acc &C_accum, WgradArrival arrival) {
         using namespace kittens;
         Halves(&As) = *reinterpret_cast<Halves *>(smem);                  // kernel A = b
         Halves(&Bs) = *reinterpret_cast<Halves *>(smem + sizeof(Halves)); // kernel B = a
@@ -188,6 +214,8 @@ template <class Cfg> struct Wgrad {
                       t < steps);
         };
         auto load_b = [&](int h, int t, uint32_t lds) {
+            if (t < steps)
+                arrival.wait(first_step + t);
             load_half(a, lda, a_bytes, (first_step + t) * kStep, m0 + h * kHalf, off_b, lds,
                       t < steps);
         };
@@ -401,9 +429,11 @@ __global__ __launch_bounds__(Cfg::kThreads, 2) void zero_wgrad_kernel(WgradArgs 
     using W = Wgrad<Cfg>;
     __shared__ __attribute__((aligned(1024))) char smem[Cfg::kLdsBytes];
     __shared__ uint64_t                            arrived;
-    const int                                      tiles_m = p.M / Cfg::kTileM;
-    const int                                      tiles_n = p.N / Cfg::kTileN;
-    const int                                      tiles   = tiles_m * tiles_n;
+    const int                                      seg_blocks = p.seg_cols / Cfg::kTileM;
+    const int                                      tiles_m =
+        p.seg_cols > 0 && p.num_segs > 0 ? p.num_segs * seg_blocks : p.M / Cfg::kTileM;
+    const int tiles_n = p.N / Cfg::kTileN;
+    const int tiles   = tiles_m * tiles_n;
     // Order: slice-major (the tiles in flight read the same K rows), XCD-renumbered (kWgradXcdChunk
     // consecutive ids on one XCD), GROUP_M blocks of kWgradGroupM m-blocks (an XCD's tiles share a
     // and b columns in its L2). Counters and partials are per tile id.
@@ -412,18 +442,32 @@ __global__ __launch_bounds__(Cfg::kThreads, 2) void zero_wgrad_kernel(WgradArgs 
     const int slice = pid / tiles, tile = pid % tiles;
     int       mb, nb;
     group_mn(tile, tiles_m, tiles_n, kWgradGroupM, mb, nb);
+    // segment first_seg's m-blocks first, then the next ones
+    if (p.seg_cols > 0 && p.first_seg > 0)
+        mb = (mb + p.first_seg * seg_blocks) % (p.M / Cfg::kTileM);
     const int m0 = mb * Cfg::kTileM, n0 = nb * Cfg::kTileN;
     const int steps = p.K / W::kStep;
     const int s0    = (int) ((int64_t) slice * steps / p.split);
     const int s1    = (int) ((int64_t) (slice + 1) * steps / p.split);
 
     // a segmented a: the tile's columns lie in one segment (seg_cols a multiple of the tile)
-    const bf16     *a    = static_cast<const bf16 *>(p.seg_cols ? p.segs[m0 / p.seg_cols] : p.a);
-    const int       am0  = p.seg_cols ? m0 % p.seg_cols : m0;
-    const int       cols = p.seg_cols ? p.seg_cols : p.M;
+    const bf16  *a    = static_cast<const bf16 *>(p.seg_cols ? p.segs[m0 / p.seg_cols] : p.a);
+    const int    am0  = p.seg_cols ? m0 % p.seg_cols : m0;
+    const int    cols = p.seg_cols ? p.seg_cols : p.M;
+    WgradArrival arrival;
+    if (p.flags != nullptr && p.seg_cols > 0 && m0 / p.seg_cols != p.own_seg) {
+        arrival.flags      = p.flags;
+        arrival.epoch      = p.epoch;
+        arrival.src        = m0 / p.seg_cols;
+        arrival.chunks     = p.chunks;
+        arrival.unit_steps = p.chunk_unit / W::kStep;
+        arrival.blocks     = p.K / p.chunk_unit;
+        arrival.next       = s0 / arrival.unit_steps * p.chunks / arrival.blocks;
+        arrival.next_step  = s0;
+    }
     typename W::Acc acc;
     W::run(smem, a, p.lda, ((int64_t) (p.K - 1) * p.lda + cols) * 2, static_cast<const bf16 *>(p.b),
-           p.ldb, ((int64_t) (p.K - 1) * p.ldb + p.N) * 2, am0, n0, s0, s1 - s0, acc);
+           p.ldb, ((int64_t) (p.K - 1) * p.ldb + p.N) * 2, am0, n0, s0, s1 - s0, acc, arrival);
 
     if (p.split > 1) {
         // partial (tile, slice): pairs 2 j, 2 j + 1 of thread t, 16 bytes at

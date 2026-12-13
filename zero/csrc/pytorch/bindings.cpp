@@ -94,5 +94,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     collective_module.def("gemm_wgrad", &zero_collective::gemm_wgrad, pybind11::arg("a"),
                           pybind11::arg("b"), pybind11::arg("dw"), pybind11::arg("split"),
                           pybind11::arg("workspace"), pybind11::arg("counters"),
-                          pybind11::arg("segments") = std::vector<int64_t>{});
+                          pybind11::arg("segments")  = std::vector<int64_t>{},
+                          pybind11::arg("arrival")   = std::vector<int64_t>{},
+                          pybind11::arg("seg_range") = std::vector<int64_t>{});
 }

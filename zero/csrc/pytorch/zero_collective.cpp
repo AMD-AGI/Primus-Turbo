@@ -214,7 +214,8 @@ void check_rows(const at::Tensor &t, const char *name, int64_t rows, int64_t col
 
 void gemm_wgrad(const at::Tensor &a, const at::Tensor &b, const at::Tensor &dw, int64_t split,
                 const std::optional<at::Tensor> &workspace,
-                const std::optional<at::Tensor> &counters, const std::vector<int64_t> &segments) {
+                const std::optional<at::Tensor> &counters, const std::vector<int64_t> &segments,
+                const std::vector<int64_t> &arrival, const std::vector<int64_t> &seg_range) {
     PRIMUS_TURBO_CHECK(a.dim() == 2 && b.dim() == 2, "zero wgrad: 2-D a and b expected");
     const int64_t nseg = segments.empty() ? 1 : (int64_t) segments.size();
     PRIMUS_TURBO_CHECK(nseg <= zc::kMaxPeers + 1, "zero wgrad: ", nseg, " segments");
@@ -255,6 +256,22 @@ void gemm_wgrad(const at::Tensor &a, const at::Tensor &b, const at::Tensor &dw, 
                            "zero wgrad: counters below one int64 per tile");
         args.workspace = workspace->data_ptr<float>();
         args.counters  = reinterpret_cast<uint64_t *>(counters->data_ptr<int64_t>());
+    }
+    if (!arrival.empty()) {
+        // (flags, epoch, chunks, chunk_unit, own_seg) of the segments still arriving
+        PRIMUS_TURBO_CHECK(arrival.size() == 5 && !segments.empty(),
+                           "zero wgrad: arrival is (flags, epoch, chunks, chunk_unit, own_seg)");
+        args.flags      = reinterpret_cast<const uint64_t *>(arrival[0]);
+        args.epoch      = (uint64_t) arrival[1];
+        args.chunks     = (int) arrival[2];
+        args.chunk_unit = (int) arrival[3];
+        args.own_seg    = (int) arrival[4];
+    }
+    if (!seg_range.empty()) {
+        PRIMUS_TURBO_CHECK(seg_range.size() == 2 && !segments.empty(),
+                           "zero wgrad: seg_range is (first, count) of the segments");
+        args.first_seg = (int) seg_range[0];
+        args.num_segs  = (int) seg_range[1];
     }
     zc::gemm_wgrad(args, at::cuda::getCurrentCUDAStream());
 }
