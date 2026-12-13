@@ -31,6 +31,7 @@
 // call's bumps. Flags raised by peers can be, hence at-least polls on them.
 #include "collective/zero_collective.h"
 
+#include "runtime/sdma/ring.cuh"
 #include "runtime/sdma/sdma_queue.cuh"
 #include "runtime/sync/sys_sync.cuh"
 
@@ -91,8 +92,7 @@ __device__ __forceinline__ void post_block(const PostArgs &a, int i) {
     const bool          poll  = p.poll[0] != 0;
     const bool          fence = p.flag[0] != 0;
     const uint64_t      item  = piece_dwords(poll, fence, a.pieces);
-    const uint64_t      bytes = (n * item + kFenceDwords) * 4;
-    const DeviceQueue  &q     = a.dq[i];
+    DeviceQueue        &q     = a.dq[i];
     if (threadIdx.x == 0) {
         while (!reached(load_sys(a.done + i), a.wait))
             __builtin_amdgcn_s_sleep(8);
@@ -130,15 +130,7 @@ __device__ __forceinline__ void post_block(const PostArgs &a, int i) {
     }
     if (threadIdx.x == 0)
         put_fence(q.ring, s + n * item, mask, (uint64_t) (a.done + i), a.seq);
-    zero_arch::release_to_engines();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const uint64_t w = s * 4 + bytes;
-        store_sys(q.wptr, w);
-        zero_arch::release_to_engines();
-        store_sys(q.doorbell, w);
-        a.dq[i].w = w;
-    }
+    commit(q, s + n * item + kFenceDwords, true, true);
 }
 
 // Blocks [0, a.Q) post a, the next b.Q blocks b (b.Q = 0: none).
@@ -175,7 +167,7 @@ __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
     const XferPost     &p     = a.p;
     const int           total = p.num_xfers * p.chunks;
     const int           n     = total > i ? (total - i + a.Q - 1) / a.Q : 0;
-    const DeviceQueue  &q     = a.dq[i];
+    DeviceQueue        &q     = a.dq[i];
     for (int k = threadIdx.x; k < n; k += kThreads) {
         const int   it = i + k * a.Q;
         const Xfer &x  = p.x[it % p.num_xfers];
@@ -227,15 +219,7 @@ __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
     }
     if (threadIdx.x == 0)
         put_fence(q.ring, s + at[n], mask, (uint64_t) (a.done + i), a.seq);
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const uint64_t w = (s + at[n] + kFenceDwords) * 4;
-        store_sys(q.wptr, w);
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
-        store_sys(q.doorbell, w);
-        a.dq[i].w = w;
-    }
+    commit<Release::System>(q, s + at[n] + kFenceDwords, true, true);
 }
 
 // Blocks [0, a.Q) post a, the next b.Q blocks b (b.Q = 0: none).

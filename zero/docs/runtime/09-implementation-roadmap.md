@@ -50,6 +50,12 @@
 
 **退出条件**：gfx1250 上没有手写的 wptr/doorbell 序列；两项修复各自有测试。
 
+**进度（2026-12-13）**：
+
+- 编码、L1 `reserve / commit`（`runtime/sdma/ring.cuh`）和 7 个位点已完成；`csrc` 中写 wptr/doorbell 的只剩 `commit` 和 `ep/gfx950/post.cuh` 的 2 个位点。
+- 静态验证：gfx1250 构建的 52 个 kernel 的 VGPR/SGPR/LDS/scratch 与改动前逐项相同；投递 kernel 的反汇编只有寄存器重命名和调度差异（指令数 ±2，end 改由各线程在 barrier 前算出，少了 barrier 后的 LDS 读）；gfx950 编译通过。
+- 待 GPU：`zero/tests` 与 EP、collective、collective GEMM 基准（改动前后对比）；两项正确性修复。
+
 ## P2 · QueueRegistry、Lease、Context
 
 交付：

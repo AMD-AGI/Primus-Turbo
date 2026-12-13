@@ -13,6 +13,7 @@
 #include "ep/zero_ep.h"
 
 #include "runtime/arch/arch.cuh"
+#include "runtime/sdma/ring.cuh"
 #include "runtime/sdma/sdma_queue.cuh"
 #include "runtime/sync/sys_sync.cuh"
 

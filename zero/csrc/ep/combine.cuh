@@ -245,7 +245,7 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
     __shared__ uint32_t words[kThreads / 32], wsum[kWaves];
     __shared__ uint64_t start_dw;
     const int           lane = lane_id(), wave = wave_id();
-    const DeviceQueue  &q      = a.dq[i];
+    DeviceQueue        &q      = a.dq[i];
     const uint64_t      mask   = q.ring_bytes / 4 - 1;
     const uint32_t      maxrun = (uint32_t) max<uint64_t>(1, kMaxCopyBytes / a.row);
     const uint64_t      pgmax  = kMaxCopyBytes / (a.K * 4); // tokens per prob-gradient copy
@@ -272,10 +272,7 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
             dwords +=
                 n ? (n + (a.gpp ? (n + pgmax - 1) / pgmax : 0)) * kCopyDwords + kFenceDwords : 0;
         }
-        const uint64_t w = q.w;
-        while (w + dwords * 4 - load_sys(q.rptr) > q.ring_bytes)
-            spin_pause();
-        start_dw = w / 4;
+        start_dw = reserve(q, dwords * 4);
     }
     // No gate of its own: every packet follows the tags of its slice's tokens, which reduce wrote
     // after waiting for the source to finish combine c - 2.
@@ -342,15 +339,9 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
                 }
             }
             at += (uint64_t) total * kCopyDwords;
-            // The partial rows are written back (gfx1250) before the engine reads them.
-            zero_arch::release_to_engines();
-            __syncthreads(); // also: words and wsum are rewritten by the next step
-            if (threadIdx.x == 0 && total) {
-                const uint64_t w = (start_dw + at) * 4;
-                store_sys(q.wptr, w);
-                zero_arch::release_to_engines();
-                store_sys(q.doorbell, w);
-            }
+            // The partial rows are written back (gfx1250) before the engine reads them. The
+            // barrier also orders words and wsum before the next step rewrites them.
+            commit(q, start_dw + at, total != 0);
         }
         if (a.gpp) {
             const uint64_t pfrom = (uint64_t) (pgrad_of(a, a.part, s) + (size_t) lo * a.K);
@@ -366,26 +357,10 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
             put_fence(q.ring, start_dw + at, mask, carrive_of(a, s, a.me, ph, i),
                       (uint32_t) a.cseq);
         at += kFenceDwords;
-        if (!last) {
-            zero_arch::release_to_engines();
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                const uint64_t w = (start_dw + at) * 4;
-                store_sys(q.wptr, w);
-                zero_arch::release_to_engines();
-                store_sys(q.doorbell, w);
-            }
-        }
+        if (!last)
+            commit(q, start_dw + at);
     }
-    zero_arch::release_to_engines();
-    __syncthreads();
-    if (threadIdx.x == 0 && at) {
-        const uint64_t w = (start_dw + at) * 4;
-        store_sys(q.wptr, w);
-        zero_arch::release_to_engines();
-        store_sys(q.doorbell, w);
-        a.dq[i].w = w;
-    }
+    commit(q, start_dw + at, at != 0, true);
 }
 
 // Combine stage 1 kernel. Blocks [0, Q) post (combine_post); the next Q * reduce_chunks reduce the

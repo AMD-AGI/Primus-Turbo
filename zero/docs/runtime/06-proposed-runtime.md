@@ -155,6 +155,14 @@ DEV void wait_acquire(const Signal &s, uint64_t target);         // spin (>=), t
 - 只用 8 B LDS 广播起点；单 wave 写者用 `readfirstlane`，连 LDS 也不用。
 - 不新增 kernel：EP 的 dispatch/combine kernel、collective 的 post kernel 继续自己写包，只是改用这套接口。
 
+**P1 的实现**（`csrc/runtime/sdma/ring.cuh`，行为不变；与上面接口的差别在 P3 收敛）：
+
+- `reserve(const DeviceQueue &q, uint64_t bytes)`：thread 0 等 `q.w + bytes - rptr ≤ ring_bytes`，返回起点 dword。沿用现有 `DeviceQueue`，没有新 `Queue` 结构，也还没有 `free_upto` 缓存（它会改变读 rptr 的频率，属于性能改动）。
+- `commit<Release R>(DeviceQueue &q, uint64_t end, bool doorbell = true, bool last = false)`：全 block 调用，各线程 release、`__syncthreads`，然后 thread 0 写 wptr、release、写 doorbell，`last` 时推进 `q.w`。7 个位点原来都是这个序列，所以 barrier 放在 commit 里。只读 thread 0 的 `end`。
+- `Release::Engines` 为 `zero_arch::release_to_engines()`；`Release::System` 为裸的 system-scope release，只给 `Xfer`（`xfer_block`）用。gfx1250 上两者是同一条指令，gfx950 上后者是 L2 回写：为保持 gfx950 行为不变，`Xfer` 的裸 fence 没有消除，只是挪进了 commit。
+- 新包编码（WS、FENCE_64B、MULTICAST、COND_EXE、INDIRECT）在 `gfx1250/packets.cuh`，和 `sdma_probe.cu` 在 MI455X 上跑通的编码逐字一致；INDIRECT 前的 8 dword 对齐和 IB 尾部补齐照 amdgpu 做，是否必需未测。
+- collective 的 done FENCE 约定保留（去掉它属于 P3）。
+
 ### 4.3 统一 Push、Xfer 和 EP 投递
 
 三者的共同核心是"条目 → 包"：

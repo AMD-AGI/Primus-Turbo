@@ -54,9 +54,9 @@ __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint
     }
     __syncthreads();
     block_exclusive_scan(n, pre, a.E);
-    const uint32_t     rows  = pre[a.E];
-    const DeviceQueue &q     = a.dq[i];
-    const bool         early = expands_early(a);
+    const uint32_t rows  = pre[a.E];
+    DeviceQueue   &q     = a.dq[i];
+    const bool     early = expands_early(a);
     // A dispatch's queue i also copies this rank's metadata to the receivers g with
     // meta_queue(me, g) == i.
     const uint64_t mbytes      = !a.replay ? (uint64_t) a.T * a.K * sizeof(uint2) : 0;
@@ -70,11 +70,8 @@ __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint
         nmeta += meta_chunks(w);
     if (threadIdx.x == 0) {
         // Room for every row; fewer are written (repeats) and w advances past those only.
-        const uint64_t bytes =
-            (uint64_t) (rows + nmeta) * kCopyDwords * 4 + (uint64_t) a.NR * kAtomicDwords * 4;
-        const uint64_t w = q.w;
-        while (w + bytes - load_sys(q.rptr) > q.ring_bytes)
-            spin_pause();
+        start_dw = reserve(q, (uint64_t) (rows + nmeta) * kCopyDwords * 4 +
+                                  (uint64_t) a.NR * kAtomicDwords * 4);
         while (__hip_atomic_load(a.listed, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < a.routed)
             spin_pause();
         // Route stores the metadata right after the lists, so this rarely waits.
@@ -82,7 +79,6 @@ __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint
             while (__hip_atomic_load(a.stored, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
                    a.routed)
                 spin_pause();
-        start_dw = w / 4;
         // When the receivers expand rows as they land, each served receiver's packets end with its
         // metadata copies (if this queue carries them) and its arrival: xoff[w] dwords of those
         // precede the rows of walk position w, and this rank's own arrival goes last. Otherwise
@@ -166,17 +162,10 @@ __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint
                 arrival(threadIdx.x);
         }
         if (j0 == 0 && rows > kThreads) {
-            zero_arch::release_to_engines();
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                int done = 0; // walk positions whose arrival is written (early)
-                while (early && pre[(done + 1) * a.El] <= kThreads)
-                    done++;
-                const uint64_t w = (start_dw + (uint64_t) packets * kCopyDwords + xoff[done]) * 4;
-                store_sys(q.wptr, w);
-                zero_arch::release_to_engines();
-                store_sys(q.doorbell, w);
-            }
+            int done = 0; // walk positions whose arrival is written (early)
+            while (early && pre[(done + 1) * a.El] <= kThreads)
+                done++;
+            commit(q, start_dw + (uint64_t) packets * kCopyDwords + xoff[done]);
         } else {
             __syncthreads(); // step_kept is rewritten by the next step
         }
@@ -200,15 +189,7 @@ __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint
                              arrive_peer(a, threadIdx.x, i), 1);
         end += (uint64_t) a.NR * kAtomicDwords;
     }
-    zero_arch::release_to_engines();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const uint64_t neww = end * 4;
-        store_sys(q.wptr, neww);
-        zero_arch::release_to_engines();
-        store_sys(q.doorbell, neww);
-        a.dq[i].w = neww;
-    }
+    commit(q, end, true, true);
 }
 
 } // namespace
