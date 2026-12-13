@@ -64,3 +64,19 @@
   loop, buffer resources were built in VALU and the loads became waterfall loops. Copy the fields to locals.
 - (2026-12-13) K-major halves with 128-byte rows (16 x 64 bf16 blocks, a load fills 8 whole cache lines, as
   HipKittens' fp8 st_16x128_s) instead of st_16x32_s (16 half lines per load): no change (1.211 both).
+- (2026-12-13) Overlapping a wgrad with an exchange it depends on: a GEMM tile of row chunk c needs piece c
+  only, a wgrad tile (reducing over the tokens) needs every piece, and all peers' pieces arrive in parallel
+  over the whole exchange. So the GEMM is the better consumer of arriving pieces: running the whole wgrad
+  first (tiles waiting per piece) wins only when the exchange outlasts GEMM + wgrad (qwen3-30b-a3b -16%) and
+  loses on the compute-bound shapes (+4..11%: its waves of waiting tiles hold the CUs). When compute-bound,
+  run the own segment's wgrad first (no waiting; fills the GEMM's wait for the first piece), the GEMM, then
+  the peers' segments. zero_a2a_gemm bwd QKV + dW: 1.268 -> 1.164 x CU.
+- (2026-12-13) Several long-K GEMMs launched as row-range pieces (RS peer tiles, then own tiles, per op) pay
+  one partial last wave per launch: MLA dgrads 576 + 192 + 192 + 64 tiles instead of 768 + 256 cost +30% on
+  plain GEMMs. One launch over all ops' ranges (prefix sums over XCD-renumbered positions, per-problem
+  fields picked with uniform selects, not an indexed kernel argument) removes it: RS GEMM part 1.485 ->
+  1.124 x the plain GEMMs, gemm_rs dgrad + wgrad 1.146 -> 0.997 x CU.
+- (2026-12-13) A spin wait that can call a function (sdma::spin_until_ge's report) inside a GEMM main loop
+  turns the whole kernel into one with calls: 24 s_swappc, scratch, all 256 VGPRs, the loop split into
+  blocks, -10..15% even when the wait is never taken. Keep in-loop waits inline (load_sys + s_sleep) and
+  the fast path to one compare (the next piece's first K step).
