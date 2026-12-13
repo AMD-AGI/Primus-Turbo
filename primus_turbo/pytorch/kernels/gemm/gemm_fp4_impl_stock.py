@@ -43,6 +43,7 @@ from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import (
     gemm_mxfp4_dglu_quant_flydsl_kernel,
     gemm_mxfp4_flydsl_kernel,
     gemm_mxfp4_glu_quant_flydsl_kernel,
+    mxfp4_packed_scale_block_m,
     mxfp4_packed_scale_block_n,
 )
 from primus_turbo.pytorch.core.backend import (
@@ -351,12 +352,19 @@ class GEMMFP4FlyDSLBackend(KernelBackend):
         supported &= k % GEMMFP4FlyDSLBackend.FLYDSL_FP4_K_MULTIPLE == 0
 
         if preshuffled:
-            # ceil256(dim) * K/128 dwords, and no longer carrying the contraction -- hence the
-            # explicit `k=` at the call below, taken off the fp4 data.
-            def _packed_ok(s, dim):
-                return s.dtype == torch.int32 and s.numel() == (dim + 255) // 256 * 256 * (k // 128)
+            # One 256-row region per tile of the launch's own tile pick, K rounded up to 256 and
+            # K/128 dwords per row -- the extent `_check_packed_scale_tile` enforces -- and no
+            # longer carrying the contraction, hence the explicit `k=` at the call below, taken
+            # off the fp4 data.
+            allow_narrow = kwargs.get("allow_narrow_n_tile", True)
+            k128 = (k + 255) // 256 * 2
 
-            supported &= _packed_ok(a_scale_inv, m) and _packed_ok(b_scale_inv, n)
+            def _packed_ok(s, dim, tile):
+                return s.dtype == torch.int32 and s.numel() == (dim + tile - 1) // tile * 256 * k128
+
+            supported &= _packed_ok(a_scale_inv, m, mxfp4_packed_scale_block_m(m, n, k)) and _packed_ok(
+                b_scale_inv, n, mxfp4_packed_scale_block_n(m, n, k, allow_narrow_n_tile=allow_narrow)
+            )
             return supported
 
         # Raw E8M0 block scales, 1 byte/elem, [DIM, K//32] (the GEMM wrapper preshuffles
