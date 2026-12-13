@@ -80,3 +80,12 @@
   turns the whole kernel into one with calls: 24 s_swappc, scratch, all 256 VGPRs, the loop split into
   blocks, -10..15% even when the wait is never taken. Keep in-loop waits inline (load_sys + s_sleep) and
   the fast path to one compare (the next piece's first K step).
+- (2026-12-13) a2a_gemm stagger on gfx950: the rule "(R - 1) * waves pieces, else 8 unstaggered" gave up
+  whenever those uneven pieces exceeded one COPY_LINEAR (4 MiB on gfx950, 64 MiB on gfx1250), which on gfx950
+  is most shapes; unstaggered, every peer's last piece lands at the end and the last chunk's tiles still owe
+  (R - 1) / R of their K. The smallest multiple of R - 1 (from (R - 1) * waves) whose pieces fit was the best
+  of a 6..24 sweep on all seven Ulysses shapes: fwd o_proj 1.013 -> 0.944 x CU.
+- (2026-12-13) Splitting only the first chunk's tiles over K (two halves) gets the first pushed piece out at
+  half a tile time, but costs the GEMM ~half a tile time overall (those CUs run whole tiles half a tile
+  later). Pays only when the exchange is well the longer (>= 1.5 x the op's compute incl. an in-op wgrad):
+  gemm_a2a fwd QKV -1.6..-4.5% on four shapes, +0.5..+3.9% where compute-bound.
