@@ -67,6 +67,7 @@ def k_dq(
     ND: fx.Tensor,
     DQ: fx.Tensor,
     TBL: fx.Tensor,
+    CNT: fx.Tensor,
     scale: fx.Float32,
     Hq: fx.Int32,
     Hk: fx.Int32,
@@ -149,7 +150,7 @@ def k_dq(
         "q": addr(K),  # ring op 1 (k_dkdv's Q): K tiles
         "k": addr(Q),  # resident "K" staging: the wave's Q rows
         "v": addr(DO),  # resident "V" staging: the wave's dO rows
-        "ds": addr(DQ),  # (no dS scratch)
+        "ds": addr(CNT),  # (no dS scratch) the dQ guard's counters and bound (int32 [4])
         "dv": addr(DQ),  # (no dV)
         "dk": addr(DQ),  # FINAL's dK path: dQ
         "kvst": [Hq * fx.Int32(D_QK)],  # resident row stride
@@ -171,6 +172,7 @@ def launch_dq(
     ND,
     DQ,
     TBL,
+    CNT,
     scale: fx.Float32,
     Hq: fx.Int32,
     Hk: fx.Int32,
@@ -181,7 +183,7 @@ def launch_dq(
 ):
     _ = SOURCE_DIGEST  # FlyDSL disk-cache key
     # grid = the persistent workgroups (bwd_dkdv_items: at most one per CU), each running its list of TBL
-    k_dq(Q, K, V, DO, NL, ND, DQ, TBL, scale, Hq, Hk, nl_bytes, nslot).launch(
+    k_dq(Q, K, V, DO, NL, ND, DQ, TBL, CNT, scale, Hq, Hk, nl_bytes, nslot).launch(
         grid=(nwg, 1, 1), block=(32 * NW, 1, 1), stream=stream
     )
 
