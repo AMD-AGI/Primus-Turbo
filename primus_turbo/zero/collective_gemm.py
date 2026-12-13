@@ -624,7 +624,12 @@ def _a2a_gemm_stagger_chunks(M: int, N: int, K: int, tile: Sequence[int], num_ra
     together, so each wave gets its own round of ``num_ranks - 1`` need-ordered pieces per link; beyond
     two waves the start-up wait it removes is amortised and the serial pieces only cost. A wave's tiles
     then read up to ``num_ranks - 1`` peers' ``[N, K]`` weight segments at once, which stops paying
-    above 32 MiB per segment."""
+    above 32 MiB per segment.
+
+    gfx950 (``_a2a_gemm_stagger_chunks_gfx950``): the smallest multiple of ``num_ranks - 1`` from
+    ``(num_ranks - 1) * waves`` on whose pieces fit one COPY_LINEAR."""
+    if _arch() == "gfx950":
+        return _a2a_gemm_stagger_chunks_gfx950(M, N, K, tile, num_ranks)
     if num_ranks <= 2 or N * K * EB > 32 << 20:
         return 0
     blocks = M // tile[0]
@@ -638,6 +643,25 @@ def _a2a_gemm_stagger_chunks(M: int, N: int, K: int, tile: Sequence[int], num_ra
     ):
         return 0
     return chunks
+
+
+def _a2a_gemm_stagger_chunks_gfx950(M: int, N: int, K: int, tile: Sequence[int], num_ranks: int) -> int:
+    """gfx950's staggered chunks: a COPY_LINEAR moves at most 4 MiB there, so ``(num_ranks - 1) * waves``
+    uneven pieces often do not fit one (the rule above then gave up and the op took 8 pieces in a
+    single order: the last pieces of every peer land together at the end, and the last chunk's tiles
+    still have ``(R - 1) / R`` of their K to do). Take the smallest multiple of ``num_ranks - 1`` from
+    there whose pieces fit, at any number of waves and segment size. On the Ulysses fwd o_proj shapes (4
+    ranks) that was the best of 6 .. 24 staggered and 8 plain for all seven: op -2 .. -15%."""
+    if num_ranks <= 2:
+        return 0
+    blocks = M // tile[0]
+    waves = -(-blocks * -(-N // tile[1]) // _num_cus())
+    chunks = (num_ranks - 1) * waves
+    while chunks <= min(blocks, MAX_CHUNKS):
+        if blocks % chunks == 0 or -(-blocks // chunks) * tile[0] * K * EB <= _max_copy_bytes():
+            return chunks
+        chunks += num_ranks - 1
+    return 0
 
 
 def default_a2a_gemm_chunks(M: int, N: int, K: int, tile: Sequence[int], num_ranks: int) -> int:
