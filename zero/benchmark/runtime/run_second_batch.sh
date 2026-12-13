@@ -1,12 +1,12 @@
 #!/bin/bash
-# The second batch of zero/docs/runtime/03-experiment-plan.md (E08-E17) on one 4-GPU MI455X node,
+# The second batch of zero/docs/runtime/03-experiment-plan.md (E08-E18) on one 4-GPU MI455X node,
 # in the container, from zero/. Usage: benchmark/runtime/run_second_batch.sh <out dir> [stage ...]
-# Stages: e12 e12xpair e12tail e16 e09 e10 e11 e14 e08 e15 e17. Default: all. e17 runs unverified
-# packet encodings (each in its own process); e12tail needs torch and primus_zero.
+# Stages: e12 e12xpair e12tail e16 e09 e10 e11 e14 e08 e15 e17 e18. Default: all. e17 and e18 run
+# unverified packet encodings (each in its own process); e12tail needs torch and primus_zero.
 set -u
 OUT=${1:?out dir}
 shift
-STAGES=${*:-e12 e12xpair e16 e09 e10 e11 e14 e08 e15 e17 e12tail}
+STAGES=${*:-e12 e12xpair e16 e09 e10 e11 e14 e08 e15 e17 e18 e12tail}
 mkdir -p "$OUT"
 H=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel/lib
 BIN=$OUT/sdma_probe
@@ -117,6 +117,13 @@ for s in $STAGES; do
         ;;
     e17)
         for t in ws_ge ws_gt ws_ge_pre ws_ge64 ws_eq_over; do run e17 "$BIN" newpkt 0 0 "$t"; done
+        ;;
+    e18)
+        # ATOMIC / FENCE / POLL memory fields: Zero's, ROCr's, the "CPV fix", none; local (S and W
+        # engines) and to a peer.
+        run e18 "$BIN" enc 0 -1 0,1,2,3,4,5,6,7 100 64
+        run e18 "$BIN" enc 0 -1 8,9,10,11,12,13,14,15 100 64
+        run e18 "$BIN" enc 0 1 0,1,2,3,4,5,6,7 100 64
         ;;
     esac
 done

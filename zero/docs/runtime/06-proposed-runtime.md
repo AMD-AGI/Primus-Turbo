@@ -110,7 +110,7 @@ constexpr int ws_dwords(bool wait, bool signal) { return 7 + (wait ? 7 : 0) + (s
 ```
 
 - 编码集中在一处，并带有从 ROCr `sdma_registers.h` 移植的字段说明。所有新包都已经在固件 36150 上通过功能测试【实验 E04 newpkt】。
-- `atomic_add64` 统一设置 CPV（现在 EP 的 ATOMIC 没有 CPV，02 §7 第 2 条）。
+- ~~`atomic_add64` 统一设置 CPV~~：待 E18。ROCr 在 gfx12.5 上的 ATOMIC 头没有 CPV（scope [21:20]、temporal_hint [24:22]），Zero 现在的编码就是 scope = SYS，和 ROCr 一致；FENCE、POLL 的字段和 ROCr 不一致（02 §7 第 2 条）。E18 之前编码保持不变。
 - 默认 scope 为 SYS：实测 DEV scope 的 signal 并不更快【实验 E02 rate s_dev】。
 
 ### 4.2 设备侧（L1，内联）

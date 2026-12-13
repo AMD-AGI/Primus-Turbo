@@ -20,6 +20,7 @@
 | 2 | E10 分块流水模型 | 计划构建器选块大小和队列数的规则 |
 | 2 | E15 SDMA→SDMA 数据校验、消费侧 acquire | 内存序模型的两条边 |
 | 2 | E17 WS 的比较函数 | WS 能否承载 `≥` 语义 |
+| 2 | E18 ATOMIC / FENCE / POLL 的内存字段（P1 时发现 Zero 与 ROCr 的写法不同） | P1 第一项修复改哪个包、怎么改 |
 | 3 | E11 IB 重放 | 静态计划用 IB 还是直接写 ring |
 | 3 | E08 同引擎远端同步、E14 原子信号分散 | lease 的引擎规则；signal 池布局 |
 | 3 | E13 完整算子 CU 成本（含有效的 CU 拷贝对照） | 候选 4、5 的收益上限 |
@@ -55,6 +56,7 @@
 - 编码、L1 `reserve / commit`（`runtime/sdma/ring.cuh`）和 7 个位点已完成；`csrc` 中写 wptr/doorbell 的只剩 `commit` 和 `ep/gfx950/post.cuh` 的 2 个位点。
 - 静态验证：gfx1250 构建的 52 个 kernel 的 VGPR/SGPR/LDS/scratch 与改动前逐项相同；投递 kernel 的反汇编只有寄存器重命名和调度差异（指令数 ±2，end 改由各线程在 barrier 前算出，少了 barrier 后的 LDS 读）；gfx950 编译通过。
 - 待 GPU：`zero/tests` 与 EP、collective、collective GEMM 基准（改动前后对比）；两项正确性修复。
+- 第一项修复（`put_atomic_add64` 设置 CPV）改为先跑 E18：按 ROCr 在 gfx12.5 上的包布局，ATOMIC 没有 CPV 位，Zero 现在的编码已经是 scope = SYS，置位 24 是写 temporal hint；反倒是 FENCE、POLL 和 ROCr 的写法不同（02 §7 第 2 条）。E18 的结果决定改哪个包、怎么改。
 
 ## P2 · QueueRegistry、Lease、Context
 
@@ -127,4 +129,4 @@ flowchart LR
   P3 --> P4
 ```
 
-P1 只依赖 P0 中的 E15（acquire 修复是否必要），其余部分可以与 P0 并行。P4 的候选 4 只需要 Runtime 的 signal，可以在 P2 之后提前开始。
+P1 只依赖 P0 中的 E15（acquire 修复是否必要）和 E18（编码修复改什么），其余部分可以与 P0 并行。P4 的候选 4 只需要 Runtime 的 signal，可以在 P2 之后提前开始。

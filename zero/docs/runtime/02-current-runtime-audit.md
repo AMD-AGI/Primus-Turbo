@@ -153,7 +153,7 @@ EP 和 collective 在 `runtime/` 之上**不共享任何代码**，Python 侧也
 ## 7. 未明项
 
 1. rptr/wptr 是否就在传给 KFD 的主存页里：实验里主机直接读写这两个地址都生效（host_post、wrap），**基本确认**是。doorbell 由 thunk 映射，对 CPU 和 GPU 都可写。
-2. `put_atomic_add64` 不带 CPV 时 BYPASS 是否生效（EP 到达字用 system-scope load 读）。生产代码在用、没有报告错误，但没有专门验证。
+2. `put_atomic_add64` 不带 CPV 时 BYPASS 是否生效（EP 到达字用 system-scope load 读）。生产代码在用、没有报告错误，但没有专门验证。**补充（P1）**：上面的说法依据 amdgpu 的 7.1 头（cache_policy [22:20] + cpv [24]）。ROCr 在 gfx12.5 上用 `BlitSdmaV6`（scopeFields），ATOMIC 头是 scope [21:20]、temporal_hint [24:22]，没有 CPV，`BuildAtomicCommand` 只写 scope = SYS；Zero 的 `3 << 20` 正好就是 scope = SYS，和 ROCr 一致，按这个布局置位 24 反而是写 temporal hint【源码】`amd_blit_sdma.cpp:3199-3213`、`sdma_registers.h:1213-1278`。同样按 ROCr：FENCE 的 cpv 位 28 是 temporal hint，ROCr 另写 mtype = 3、sys = 1；POLL_REGMEM 的 scope 在 DW5 [29:28]，Zero 没写，头里的 cache_policy / cpv 是保留位。哪种布局对，由 E18 实测（EP 的到达字在 uncached 的 signal pad 里，所以现状不受影响）。
 3. AG-GEMM / A2A-GEMM 消费侧在 `spin_until_ge` 之后没有 acquire fence 就发 TDM load，正确性依赖 SDMA 写绕过 L2 和 TDM 不命中旧行。
 4. EP combine 是否可能超出 EP ring（主机侧没有上界检查）。
 5. 有包在途时销毁队列是否安全：只有 `hipDeviceSynchronize`，没有排空检查。实验里异常退出的进程留下卡住的队列，KFD 回收干净（E07）。

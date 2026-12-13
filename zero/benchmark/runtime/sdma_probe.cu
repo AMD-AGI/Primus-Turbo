@@ -47,6 +47,7 @@
 //   sdma_probe chain    <gpu a> <gpu b> <bytes> <rounds> <fence | ws>             (E15)
 //   sdma_probe acqtest  <writer gpu> <reader gpu> <bytes> <rounds> <none | agent | system>
 //                       [blocks]                                                  (E15)
+//   sdma_probe enc      <gpu> <target gpu or -1> [engines] [rounds] [reader blocks] (E18)
 
 #include "runtime/sdma/sdma_queue.cuh"
 #include "runtime/sync/sys_sync.cuh"
@@ -2328,6 +2329,263 @@ void acqtest(int w, int r, uint32_t bytes, int rounds, const std::string &acq, i
            ((double) t[1] - (double) t[0]) * gw.tick_us / rounds);
 }
 
+// E18: the memory fields of ATOMIC, FENCE and POLL_REGMEM. Zero's encoders (gfx1250/packets.cuh)
+// follow amdgpu's sdma_v7_1_0_pkt_open.h: cache policy + CPV. ROCr on gfx12.5 (BlitSdmaV6,
+// scopeFields) writes scope fields, partly at the same bits, and no CPV: ATOMIC scope [21:20]
+// (Zero's cache-policy value 3 is scope SYS there; bit 24, the header's cpv, is a temporal-hint
+// bit); FENCE mtype [17:16] = 3, sys [20], scope [25:24] (Zero's l2_policy bits; its cpv bit 28 is
+// a temporal-hint bit); POLL_REGMEM scope in DW5 [29:28] (Zero's header cache_policy / cpv bits are
+// reserved). Variants: zero (as packets.cuh), rocr (as BlitSdmaV6), cpv (ATOMIC: zero + bit 24, the
+// planned "CPV fix"), none (no scope / policy bits).
+void enc_atomic(Prog &p, uint64_t a, uint64_t v, const std::string &var) {
+    uint32_t h = 10 | (47u << 25); // ATOMIC, ADD64
+    if (var != "none")
+        h |= 3u << 20;
+    if (var == "cpv")
+        h |= 1u << 24;
+    p.put(h);
+    p.addr(a);
+    p.addr(v);
+    p.addr(0);
+    p.put(0);
+}
+void enc_fence(Prog &p, uint64_t a, uint32_t v, const std::string &var) {
+    uint32_t h = 5;
+    if (var == "zero")
+        h |= (3u << 24) | (1u << 28);
+    else if (var == "rocr")
+        h |= (3u << 16) | (1u << 20) | (3u << 24);
+    p.put(h);
+    p.addr(a);
+    p.put(v);
+}
+void enc_poll(Prog &p, uint64_t a, uint32_t ref, const std::string &var) {
+    uint32_t h = 8 | (3u << 28) | (1u << 31), dw5 = (0xfffu << 16) | 0x10; // ==, memory, forever
+    if (var == "zero")
+        h |= (3u << 20) | (1u << 24);
+    else if (var == "rocr")
+        dw5 |= 3u << 28;
+    p.put(h);
+    p.put((uint32_t) a & ~3u);
+    p.put((uint32_t) (a >> 32));
+    p.put(ref);
+    p.put(~0u);
+    p.put(dw5);
+}
+
+// A load at SCOPE_DEV: served by the XCD's L2. (gfx1250 compiles agent-scope atomics to
+// SCOPE_SYS, the scope every Zero flag load uses.)
+__device__ __forceinline__ uint64_t load_scope_dev(const uint64_t *p) {
+    uint64_t v;
+    asm volatile("global_load_b64 %0, %1, off scope:SCOPE_DEV\n\ts_wait_loadcnt 0x0"
+                 : "=v"(v)
+                 : "v"(p)
+                 : "memory");
+    return v;
+}
+
+// Thread 0 of each block loads *p once (even blocks at SCOPE_SYS; odd blocks at SCOPE_DEV, which
+// leaves the line in the XCD's L2), counts itself into *ready, then reloads at the same scope until
+// *p >= v or `timeout` ticks. seen[b] = the wall clock it saw v (0: timed out).
+__global__ void enc_reader(const uint64_t *p, uint64_t v, uint32_t *ready, uint64_t *seen,
+                           uint64_t timeout) {
+    if (threadIdx.x)
+        return;
+    const bool sys = (blockIdx.x & 1) == 0;
+    auto       ld  = [&] { return sys ? load_sys(p) : load_scope_dev(p); };
+    uint64_t   x   = ld();
+    __hip_atomic_fetch_add(ready, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t t0 = wall_clock64();
+    while (x < v && wall_clock64() - t0 < timeout)
+        x = ld();
+    seen[blockIdx.x] = x >= v ? wall_clock64() : 0;
+}
+
+// Waits `delay` ticks, stores v into *flag (SCOPE_SYS; plain: a plain store, no release, so the
+// line may stay dirty in the XCD's L2 while the kernel runs), then spins until *done == expect or
+// `timeout` ticks. out[0] = the wall clock of the store, out[1] = 1 if done reached expect while
+// the kernel still ran.
+__global__ void enc_setter(uint32_t *flag, uint32_t v, int plain, uint64_t delay,
+                           const uint32_t *done, uint32_t expect, uint64_t timeout, uint64_t *out) {
+    uint64_t t0 = wall_clock64();
+    while (wall_clock64() - t0 < delay) {
+    }
+    out[0] = wall_clock64();
+    if (plain) {
+        *flag = v;
+        primus_turbo::zero_arch::wait_stores();
+    } else {
+        store_sys(flag, v);
+    }
+    t0      = wall_clock64();
+    bool ok = false;
+    while (!(ok = load_sys(done) == expect) && wall_clock64() - t0 < timeout) {
+    }
+    out[1] = ok;
+}
+
+// Per variant, `rounds` rounds of one engine write to a word in device memory of GPU tgt (cached
+// and uncached; each variant its own 128-byte line): atomic adds 1, fence writes the round number;
+// `blocks` reader blocks on tgt (half SCOPE_SYS, half SCOPE_DEV loads) must see it. Then the
+// atomics of all queues (engines[0..]) adding to one word, 256 each: the sum must be exact. Then
+// (tgt local only) POLL_REGMEM released by a CU store of the flag, SCOPE_SYS or plain.
+void enc(int dev, int tgt, const std::vector<int> &engines, int rounds, int blocks) {
+    const bool local = tgt < 0 || tgt == dev;
+    const int  td    = local ? dev : tgt;
+    Gpu        g(dev);
+    g.open(engines);
+    if (!local) {
+        enable_peer(dev, td);
+        enable_peer(td, dev);
+    }
+    uint32_t *ready = nullptr;
+    PRIMUS_TURBO_CHECK_HIP(hipHostMalloc((void **) &ready, 4096, hipHostMallocCoherent));
+    uint64_t   *seen = (uint64_t *) dev_alloc(td, (size_t) blocks * 8);
+    hipStream_t sr;
+    PRIMUS_TURBO_CHECK_HIP(hipSetDevice(td));
+    PRIMUS_TURBO_CHECK_HIP(hipStreamCreateWithFlags(&sr, hipStreamNonBlocking));
+    const uint64_t timeout = (uint64_t) (5000 / g.tick_us); // 5 ms
+    uint32_t       seq     = 0;
+    auto           stuck   = [&](const char *what) {
+        printf("RESULT {\"exp\":\"enc\",\"stuck\":\"%s\"}\n", what);
+        fflush(stdout);
+        std::_Exit(3);
+    };
+    for (int unc = 0; unc < 2; unc++) {
+        const char *mem  = unc ? "uncached" : "cached";
+        uint64_t   *word = (uint64_t *) dev_alloc(td, 4096, unc);
+        int         line = 0;
+        for (const std::string kind : {"atomic", "fence"})
+            for (const std::string var : {"zero", kind == "atomic" ? "cpv" : "rocr", "none"}) {
+                uint64_t           *w = word + 16 * line++;
+                std::vector<double> lat[2];
+                int                 nseen[2] = {0, 0}, total[2] = {0, 0};
+                for (int r = 0; r < rounds; r++) {
+                    const uint64_t v = r + 1;
+                    __atomic_store_n(ready, 0u, __ATOMIC_SEQ_CST);
+                    PRIMUS_TURBO_CHECK_HIP(hipSetDevice(td));
+                    hipLaunchKernelGGL(enc_reader, blocks, 64, 0, sr, w, v, ready, seen, timeout);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    while (__atomic_load_n(ready, __ATOMIC_ACQUIRE) < (uint32_t) blocks)
+                        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5))
+                            stuck("readers did not start");
+                    g.clear_ts(1);
+                    Prog p;
+                    p.ts(g.tsa(0));
+                    if (kind == "atomic")
+                        enc_atomic(p, (uint64_t) w, 1, var);
+                    else
+                        enc_fence(p, (uint64_t) w, (uint32_t) v, var);
+                    p.fence(g.donea(0), ++seq);
+                    g.post({0}, {p});
+                    if (!g.wait({0}, seq, 5))
+                        stuck(kind.c_str());
+                    PRIMUS_TURBO_CHECK_HIP(hipSetDevice(td));
+                    PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(sr));
+                    std::vector<uint64_t> s(blocks);
+                    PRIMUS_TURBO_CHECK_HIP(
+                        hipMemcpy(s.data(), seen, blocks * 8, hipMemcpyDeviceToHost));
+                    const uint64_t ts = g.read_ts(1)[0];
+                    for (int b = 0; b < blocks; b++) {
+                        const int k = b & 1; // 0: SCOPE_SYS, 1: SCOPE_DEV
+                        total[k]++;
+                        if (!s[b])
+                            continue;
+                        nseen[k]++;
+                        if (local)
+                            lat[k].push_back(((double) s[b] - (double) ts) * g.tick_us);
+                    }
+                }
+                uint64_t fin = 0;
+                PRIMUS_TURBO_CHECK_HIP(hipSetDevice(td));
+                PRIMUS_TURBO_CHECK_HIP(hipMemcpy(&fin, w, 8, hipMemcpyDeviceToHost));
+                printf("RESULT {\"exp\":\"enc\",\"kind\":\"%s\",\"variant\":\"%s\",\"mem\":\"%s\","
+                       "\"gpu\":%d,\"target\":%d,\"engine\":%d,\"rounds\":%d,\"sys_seen\":%d,"
+                       "\"sys_reads\":%d,\"dev_seen\":%d,\"dev_reads\":%d,"
+                       "\"sys_ts_to_seen_us_median\":%.3f,\"dev_ts_to_seen_us_median\":%.3f,"
+                       "\"final\":%llu,\"final_ok\":%s}\n",
+                       kind.c_str(), var.c_str(), mem, dev, td, engines[0], rounds, nseen[0],
+                       total[0], nseen[1], total[1], local ? median(lat[0]) : -1.0,
+                       local ? median(lat[1]) : -1.0, (unsigned long long) fin,
+                       fin == (uint64_t) rounds ? "true" : "false");
+                fflush(stdout);
+            }
+        for (const std::string var : {"zero", "cpv", "none"}) {
+            uint64_t         *w = word + 16 * line++;
+            const int         K = 256;
+            std::vector<int>  idx;
+            std::vector<Prog> progs(engines.size());
+            ++seq;
+            for (size_t q = 0; q < engines.size(); q++) {
+                for (int k = 0; k < K; k++)
+                    enc_atomic(progs[q], (uint64_t) w, 1, var);
+                progs[q].fence(g.donea((int) q), seq);
+                idx.push_back((int) q);
+            }
+            g.post(idx, progs);
+            if (!g.wait(idx, seq, 10))
+                stuck("atomic_multi");
+            uint64_t fin = 0;
+            PRIMUS_TURBO_CHECK_HIP(hipSetDevice(td));
+            PRIMUS_TURBO_CHECK_HIP(hipMemcpy(&fin, w, 8, hipMemcpyDeviceToHost));
+            const uint64_t want = (uint64_t) K * engines.size();
+            printf("RESULT {\"exp\":\"enc\",\"kind\":\"atomic_multi\",\"variant\":\"%s\","
+                   "\"mem\":\"%s\",\"gpu\":%d,\"target\":%d,\"queues\":%zu,\"adds_per_queue\":%d,"
+                   "\"final\":%llu,\"final_ok\":%s}\n",
+                   var.c_str(), mem, dev, td, engines.size(), K, (unsigned long long) fin,
+                   fin == want ? "true" : "false");
+            fflush(stdout);
+        }
+    }
+    if (!local)
+        return;
+    uint64_t *out = (uint64_t *) dev_alloc(dev, 64);
+    for (int unc = 0; unc < 2; unc++) {
+        const char *mem  = unc ? "uncached" : "cached";
+        uint32_t   *flag = (uint32_t *) dev_alloc(dev, 4096, unc);
+        int         line = 0;
+        for (const std::string var : {"zero", "rocr", "none"})
+            for (int plain = 0; plain < 2; plain++) {
+                uint32_t           *f       = flag + 32 * line++;
+                int                 running = 0, host_unblocked = 0;
+                std::vector<double> lat;
+                for (int r = 0; r < rounds; r++) {
+                    const uint32_t v = r + 1;
+                    g.clear_ts(1);
+                    Prog p;
+                    enc_poll(p, (uint64_t) f, v, var);
+                    p.ts(g.tsa(0));
+                    p.fence(g.donea(0), ++seq);
+                    g.post({0}, {p});
+                    PRIMUS_TURBO_CHECK_HIP(hipSetDevice(dev));
+                    hipLaunchKernelGGL(enc_setter, 1, 64, 0, g.s2, f, v, plain,
+                                       (uint64_t) (20 / g.tick_us), g.done, seq, timeout, out);
+                    PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(g.s2));
+                    if (!g.wait({0}, seq, 1)) {
+                        PRIMUS_TURBO_CHECK_HIP(hipMemcpy(f, &v, 4, hipMemcpyHostToDevice));
+                        if (!g.wait({0}, seq, 5))
+                            stuck("poll");
+                        host_unblocked++;
+                        continue;
+                    }
+                    uint64_t o[2];
+                    PRIMUS_TURBO_CHECK_HIP(hipMemcpy(o, out, 16, hipMemcpyDeviceToHost));
+                    running += (int) o[1];
+                    if (o[1])
+                        lat.push_back(((double) g.read_ts(1)[0] - (double) o[0]) * g.tick_us);
+                }
+                printf(
+                    "RESULT {\"exp\":\"enc\",\"kind\":\"poll\",\"variant\":\"%s\",\"mem\":\"%s\","
+                    "\"store\":\"%s\",\"gpu\":%d,\"engine\":%d,\"rounds\":%d,"
+                    "\"released_while_storer_ran\":%d,\"released_after_kernel\":%d,"
+                    "\"host_unblocked\":%d,\"store_to_ts_us_median\":%.3f}\n",
+                    var.c_str(), mem, plain ? "plain" : "system", dev, engines[0], rounds, running,
+                    rounds - running - host_unblocked, host_unblocked, median(lat));
+                fflush(stdout);
+            }
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2404,6 +2662,9 @@ int main(int argc, char **argv) {
     else if (cmd == "acqtest")
         acqtest(dev, std::stoi(arg(3, "1")), (uint32_t) std::stoul(arg(4, "1048576")),
                 std::stoi(arg(5, "2000")), arg(6, "none"), std::stoi(arg(7, "256")));
+    else if (cmd == "enc")
+        enc(dev, std::stoi(arg(3, "-1")), parse_list(arg(4, "0,1,2,3,4,5,6,7")),
+            std::stoi(arg(5, "100")), std::stoi(arg(6, "64")));
     else {
         fprintf(stderr, "unknown command %s\n", cmd.c_str());
         return 2;
