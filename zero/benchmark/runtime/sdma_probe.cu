@@ -7,7 +7,7 @@
 // SDMA runtime microbenchmarks for MI455X (gfx1250), no torch: user-mode SDMA queues created
 // through the KFD thunk, packet programs built on the host, copied into the rings and started by a
 // kernel (or by the host), timed with the engines' own TIMESTAMP_GET_GLOBAL packets. Experiments
-// E01-E04 of zero/docs/runtime/03-experiment-plan.md; every result is a line "RESULT {json}".
+// of zero/docs/runtime/03-experiment-plan.md; every result is a line "RESULT {json}".
 //
 // Build in the container from zero/ (HSAKMT = the ROCm lib directory holding libhsakmt.a):
 //   hipcc -O2 -std=c++20 --offload-arch=gfx1250 -DPRIMUS_TURBO_GFX1250 -Icsrc \
@@ -21,6 +21,7 @@
 //   sdma_probe bwcheck  <gpu> <dst gpu or -1> <MiB per queue> <queues>
 //   sdma_probe mcastbw  <gpu> <peers e.g. 1,2,3> <MiB>
 //   sdma_probe rate     <gpu> <dst gpu or -1> <bytes> <queues> <messages per queue> <packet>
+//                       [engines]
 //   sdma_probe pingpong <gpu a> <gpu b> <bytes> <rounds> <fence | ws> <local | remote>
 //   sdma_probe gran     <gpu> <dst gpu or -1> <engine>
 //   sdma_probe post     <gpu> <engine>
@@ -32,9 +33,20 @@
 //   sdma_probe qcap     <gpu> <engine> <warm: 0 | 1 | 2>
 //   sdma_probe wrap     <gpu> <posts>
 //   sdma_probe load     <gpu> <dsts> <engines> <MiB> <seconds>
-//   sdma_probe newpkt   <gpu> <engine> <test: ws | wsind | ib | mcast | ts64>   (unverified
-//   packets) sdma_probe streamwait <gpu> <engine>   (hipStreamWaitValue64 gated on a CU or engine
-//   write)
+//   sdma_probe newpkt   <gpu> <engine> <test: ws | wsind | ib | mcast | ts64 | ws_ge | ws_gt |
+//                       ws_ge_pre | ws_ge64 | ws_eq_over>                   (unverified packets)
+//   sdma_probe streamwait <gpu> <engine>   (hipStreamWaitValue64 gated on a CU or engine write)
+//   sdma_probe yield    <gpu> <poll engine> <copy engine> <after | same | before | same_rering>
+//                       <delay ticks> <interval> <retry> [MiB] [reps] [flag us]   (E12, E16)
+//   sdma_probe xpair    <gpu a> <gpu b> <shared engine: 0 | 1> <MiB> <iters> <interval> <retry>
+//   sdma_probe blockcost <gpu> <dst gpu or -1> <copy engines> <blockers> <pack | spread | same>
+//                       <poll | ws> [MiB] [iters]                                 (E09)
+//   sdma_probe chunkpipe <gpu> <dst gpu or -1> <total MiB> <chunk KiB> <queues> <fence | none>
+//                       [iters]                                                   (E10)
+//   sdma_probe ibpost   <gpu> <engine> <copies> [reps]                            (E11)
+//   sdma_probe chain    <gpu a> <gpu b> <bytes> <rounds> <fence | ws>             (E15)
+//   sdma_probe acqtest  <writer gpu> <reader gpu> <bytes> <rounds> <none | agent | system>
+//                       [blocks]                                                  (E15)
 
 #include "runtime/sdma/sdma_queue.cuh"
 #include "runtime/sync/sys_sync.cuh"
@@ -119,17 +131,18 @@ struct Prog {
         put((uint32_t) (a >> 32));
         addr(v);
     }
-    // COPY_LINEAR with WAIT / SIGNAL (gfx1250): wait until the u64 at wait == ref, copy, then
-    // u64 at sig -= sub (ROCr's only signal op, 0x70: 64-bit sub). ind_src / ind_dst: src / dst
-    // are the addresses of the addresses.
+    // COPY_LINEAR with WAIT / SIGNAL (gfx1250): wait until (u64 at wait) wait_func ref (3: ==, the
+    // only function ROCr uses; others as POLL_REGMEM's, unverified), copy, then u64 at sig -= sub
+    // (ROCr's only signal op, 0x70: 64-bit sub). ind_src / ind_dst: src / dst are the addresses of
+    // the addresses.
     void copy_ws(uint64_t src, uint64_t dst, uint32_t bytes, uint64_t wait, uint64_t ref,
                  uint64_t sig, uint64_t sub, bool ind_src = false, bool ind_dst = false,
-                 uint32_t sig_scope = 3, uint32_t wait_scope = 3) {
+                 uint32_t sig_scope = 3, uint32_t wait_scope = 3, uint32_t wait_func = 3) {
         const bool w = wait != 0, s = sig != 0;
         put(1 | (0 << 8) | ((uint32_t) ind_src << 20) | ((uint32_t) ind_dst << 21) |
             ((uint32_t) w << 30) | ((uint32_t) s << 31));
         if (w) {
-            put(3 | (wait_scope << 18)); // equal
+            put(wait_func | (wait_scope << 18));
             put((uint32_t) wait & ~7u);
             put((uint32_t) (wait >> 32));
             addr(ref);
@@ -229,7 +242,9 @@ struct ProbeQueue {
 
 // Device posting: block b copies program b (dwords [off[b], off[b + 1]) of prog) into queue q[b]'s
 // ring, then a system release, the wptr and (doorbell != 0) the doorbell; t_db[b] = the wall clock
-// just before the doorbell. delay_ticks: the block first spins that long (staggered posts).
+// just before the doorbell, t_start[b] = before the ring writes. delay_ticks: the block first spins
+// that long (staggered posts). go: the blocks first wait for the host to set *go (posts on several
+// GPUs at once). rering[b] != 0: the doorbell is written again (same value) that many ticks later.
 struct PostArgs {
     DeviceQueue    *dq;
     const uint32_t *prog;
@@ -237,17 +252,25 @@ struct PostArgs {
     uint64_t       *t_db;
     uint64_t       *delay;
     int             doorbell;
+    const uint32_t *go;
+    uint64_t       *t_start;
+    const uint64_t *rering;
 };
 
 __global__ void post_kernel(PostArgs a) {
     const int    b = blockIdx.x;
     DeviceQueue &q = a.dq[b];
+    if (threadIdx.x == 0 && a.go)
+        while (__hip_atomic_load(a.go, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == 0) {
+        }
     if (threadIdx.x == 0 && a.delay && a.delay[b]) {
         const uint64_t t0 = wall_clock64();
         while (wall_clock64() - t0 < a.delay[b]) {
         }
     }
     __syncthreads();
+    if (threadIdx.x == 0)
+        a.t_start[b] = wall_clock64();
     const uint64_t s = q.w / 4, mask = q.ring_bytes / 4 - 1, n = a.off[b + 1] - a.off[b];
     for (uint64_t i = threadIdx.x; i < n; i += blockDim.x)
         q.ring[(s + i) & mask] = a.prog[a.off[b] + i];
@@ -261,6 +284,12 @@ __global__ void post_kernel(PostArgs a) {
         if (a.doorbell)
             store_sys(q.doorbell, w);
         q.w = w;
+        if (a.doorbell && a.rering && a.rering[b]) {
+            const uint64_t t0 = wall_clock64();
+            while (wall_clock64() - t0 < a.rering[b]) {
+            }
+            store_sys(q.doorbell, w);
+        }
     }
 }
 
@@ -377,55 +406,88 @@ struct Gpu {
     }
     uint64_t tsa(int i) const { return (uint64_t) (ts + i); }
     uint64_t donea(int i) const { return (uint64_t) (done + i); }
+    // A post kernel in flight (launch) until finish() collects it.
+    struct Job {
+        std::vector<int>         qidx;
+        std::vector<DeviceQueue> cur, sel;
+        DeviceQueue             *bq    = nullptr;
+        uint32_t                *dprog = nullptr;
+        uint64_t                *doff = nullptr, *dt = nullptr, *ddelay = nullptr;
+        uint64_t                *dt0 = nullptr, *drering = nullptr;
+        hipStream_t              st{};
+        std::vector<uint64_t>    t_start; // filled by finish()
+    };
     // Posts progs[b] on queue qidx[b] (all in one kernel, one block each). Returns t_db per block.
     std::vector<uint64_t> post(const std::vector<int> &qidx, const std::vector<Prog> &progs,
                                const std::vector<uint64_t> &delay = {}, bool doorbell = true,
-                               hipStream_t st = nullptr) {
+                               hipStream_t st = nullptr, const std::vector<uint64_t> &rering = {}) {
+        Job j = launch(qidx, progs, delay, doorbell, st, nullptr, rering);
+        return finish(j);
+    }
+    Job launch(const std::vector<int> &qidx, const std::vector<Prog> &progs,
+               const std::vector<uint64_t> &delay = {}, bool doorbell = true,
+               hipStream_t st = nullptr, const uint32_t *go = nullptr,
+               const std::vector<uint64_t> &rering = {}) {
         PRIMUS_TURBO_CHECK_HIP(hipSetDevice(dev));
-        std::vector<uint32_t>    all;
-        std::vector<uint64_t>    off{0};
-        std::vector<DeviceQueue> sel;
-        std::vector<DeviceQueue> cur(qs.size());
+        Job                   j;
+        std::vector<uint32_t> all;
+        std::vector<uint64_t> off{0};
+        j.qidx = qidx;
+        j.st   = st ? st : s;
+        j.cur.resize(qs.size());
         PRIMUS_TURBO_CHECK_HIP(
-            hipMemcpy(cur.data(), dq, sizeof(DeviceQueue) * qs.size(), hipMemcpyDeviceToHost));
+            hipMemcpy(j.cur.data(), dq, sizeof(DeviceQueue) * qs.size(), hipMemcpyDeviceToHost));
         for (size_t b = 0; b < progs.size(); b++) {
             all.insert(all.end(), progs[b].dw.begin(), progs[b].dw.end());
             off.push_back(all.size());
         }
         // The blocks post on copies of the DeviceQueues (one block per queue: the same queue
-        // twice would race); the advanced w is written back below.
-        DeviceQueue *bq;
-        uint32_t    *dprog;
-        uint64_t    *doff, *dt, *ddelay = nullptr;
+        // twice would race); the advanced w is written back by finish().
         for (int i : qidx)
-            sel.push_back(cur[i]);
-        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&bq, sizeof(DeviceQueue) * sel.size()));
-        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&dprog, std::max<size_t>(all.size(), 1) * 4));
-        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&doff, off.size() * 8));
-        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&dt, sel.size() * 8));
+            j.sel.push_back(j.cur[i]);
+        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&j.bq, sizeof(DeviceQueue) * j.sel.size()));
+        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&j.dprog, std::max<size_t>(all.size(), 1) * 4));
+        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&j.doff, off.size() * 8));
+        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&j.dt, j.sel.size() * 8));
+        PRIMUS_TURBO_CHECK_HIP(hipMalloc(&j.dt0, j.sel.size() * 8));
+        PRIMUS_TURBO_CHECK_HIP(hipMemcpy(j.bq, j.sel.data(), sizeof(DeviceQueue) * j.sel.size(),
+                                         hipMemcpyHostToDevice));
         PRIMUS_TURBO_CHECK_HIP(
-            hipMemcpy(bq, sel.data(), sizeof(DeviceQueue) * sel.size(), hipMemcpyHostToDevice));
-        PRIMUS_TURBO_CHECK_HIP(hipMemcpy(dprog, all.data(), all.size() * 4, hipMemcpyHostToDevice));
-        PRIMUS_TURBO_CHECK_HIP(hipMemcpy(doff, off.data(), off.size() * 8, hipMemcpyHostToDevice));
+            hipMemcpy(j.dprog, all.data(), all.size() * 4, hipMemcpyHostToDevice));
+        PRIMUS_TURBO_CHECK_HIP(
+            hipMemcpy(j.doff, off.data(), off.size() * 8, hipMemcpyHostToDevice));
         if (!delay.empty()) {
-            PRIMUS_TURBO_CHECK_HIP(hipMalloc(&ddelay, delay.size() * 8));
+            PRIMUS_TURBO_CHECK_HIP(hipMalloc(&j.ddelay, delay.size() * 8));
             PRIMUS_TURBO_CHECK_HIP(
-                hipMemcpy(ddelay, delay.data(), delay.size() * 8, hipMemcpyHostToDevice));
+                hipMemcpy(j.ddelay, delay.data(), delay.size() * 8, hipMemcpyHostToDevice));
         }
-        PostArgs a{bq, dprog, doff, dt, ddelay, doorbell ? 1 : 0};
-        hipLaunchKernelGGL(post_kernel, dim3(sel.size()), dim3(256), 0, st ? st : s, a);
-        PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(st ? st : s));
-        std::vector<uint64_t> t(sel.size());
-        PRIMUS_TURBO_CHECK_HIP(hipMemcpy(t.data(), dt, t.size() * 8, hipMemcpyDeviceToHost));
+        if (!rering.empty()) {
+            PRIMUS_TURBO_CHECK_HIP(hipMalloc(&j.drering, rering.size() * 8));
+            PRIMUS_TURBO_CHECK_HIP(
+                hipMemcpy(j.drering, rering.data(), rering.size() * 8, hipMemcpyHostToDevice));
+        }
+        PostArgs a{j.bq, j.dprog, j.doff, j.dt, j.ddelay, doorbell ? 1 : 0, go, j.dt0, j.drering};
+        hipLaunchKernelGGL(post_kernel, dim3(j.sel.size()), dim3(256), 0, j.st, a);
+        return j;
+    }
+    std::vector<uint64_t> finish(Job &j) {
+        PRIMUS_TURBO_CHECK_HIP(hipSetDevice(dev));
+        PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(j.st));
+        std::vector<uint64_t> t(j.sel.size());
+        PRIMUS_TURBO_CHECK_HIP(hipMemcpy(t.data(), j.dt, t.size() * 8, hipMemcpyDeviceToHost));
+        j.t_start.resize(j.sel.size());
         PRIMUS_TURBO_CHECK_HIP(
-            hipMemcpy(sel.data(), bq, sizeof(DeviceQueue) * sel.size(), hipMemcpyDeviceToHost));
-        for (size_t b = 0; b < qidx.size(); b++) {
-            cur[qidx[b]].w = sel[b].w;
-            qs[qidx[b]]->w = sel[b].w;
+            hipMemcpy(j.t_start.data(), j.dt0, t.size() * 8, hipMemcpyDeviceToHost));
+        PRIMUS_TURBO_CHECK_HIP(hipMemcpy(j.sel.data(), j.bq, sizeof(DeviceQueue) * j.sel.size(),
+                                         hipMemcpyDeviceToHost));
+        for (size_t b = 0; b < j.qidx.size(); b++) {
+            j.cur[j.qidx[b]].w = j.sel[b].w;
+            qs[j.qidx[b]]->w   = j.sel[b].w;
         }
         PRIMUS_TURBO_CHECK_HIP(
-            hipMemcpy(dq, cur.data(), sizeof(DeviceQueue) * qs.size(), hipMemcpyHostToDevice));
-        for (void *p : {(void *) bq, (void *) dprog, (void *) doff, (void *) dt, (void *) ddelay})
+            hipMemcpy(dq, j.cur.data(), sizeof(DeviceQueue) * qs.size(), hipMemcpyHostToDevice));
+        for (void *p : {(void *) j.bq, (void *) j.dprog, (void *) j.doff, (void *) j.dt,
+                        (void *) j.ddelay, (void *) j.dt0, (void *) j.drering})
             if (p)
                 PRIMUS_TURBO_CHECK_HIP(hipFree(p));
         return t;
@@ -789,17 +851,25 @@ void mcastbw(int dev, const std::vector<int> &peers, double mib) {
 //   fence         COPY_LINEAR + FENCE (counter in local device memory)
 //   fence_remote  COPY_LINEAR + FENCE into the destination GPU's memory
 //   poll          COPY_LINEAR + POLL_REGMEM (already satisfied, local device memory)
-void rate(int dev, int dst_dev, uint32_t bytes, int Q, int K, const std::string &pkt) {
+//   s_line / fence_line / fence_remote_line   as s / fence / fence_remote, each queue's counter on
+//                 its own 256-byte line (the others: 8-byte words side by side)
+// eng: queue i's engine (default i % 16).
+void rate(int dev, int dst_dev, uint32_t bytes, int Q, int K, const std::string &pkt,
+          const std::vector<int> &eng = {}) {
     Gpu              g(dev);
     std::vector<int> engines;
     for (int i = 0; i < Q; i++)
-        engines.push_back(i % 16);
+        engines.push_back(eng.empty() ? i % 16 : eng[i % eng.size()]);
     g.open(engines);
     const uint64_t span = (uint64_t) K * bytes;
     if (dst_dev >= 0)
         enable_peer(dev, dst_dev);
-    uint64_t *words  = (uint64_t *) dev_alloc(dev, 4096); // words[0] == 0: the wait is satisfied
-    uint64_t *rwords = (uint64_t *) dev_alloc(dst_dev >= 0 ? dst_dev : dev, 4096);
+    // words[0] == 0: the wait is satisfied; queue i's counter at words[cidx(i)]
+    uint64_t             *words  = (uint64_t *) dev_alloc(dev, 65536);
+    uint64_t             *rwords = (uint64_t *) dev_alloc(dst_dev >= 0 ? dst_dev : dev, 65536);
+    const bool            line   = pkt.size() > 5 && pkt.compare(pkt.size() - 5, 5, "_line") == 0;
+    const auto            cidx   = [&](int i) { return line ? 32 * (i + 1) : 8 + i; };
+    const std::string     base   = line ? pkt.substr(0, pkt.size() - 5) : pkt;
     std::vector<uint64_t> src(Q), dst(Q);
     for (int i = 0; i < Q; i++) {
         src[i] = (uint64_t) dev_alloc(dev, span);
@@ -815,27 +885,27 @@ void rate(int dev, int dst_dev, uint32_t bytes, int Q, int K, const std::string 
             progs[i].ts(g.tsa(2 * i));
             for (int k = 0; k < K; k++) {
                 const uint64_t s = src[i] + (uint64_t) k * bytes, d = dst[i] + (uint64_t) k * bytes;
-                const uint64_t w = (uint64_t) words, c = (uint64_t) (words + 8 + i);
+                const uint64_t w = (uint64_t) words, c = (uint64_t) (words + cidx(i));
                 Prog          &p = progs[i];
-                if (pkt == "linear")
+                if (base == "linear")
                     p.copy(s, d, bytes);
-                else if (pkt == "ws")
+                else if (base == "ws")
                     p.copy_ws(s, d, bytes, w, 0, c, ~0ull);
-                else if (pkt == "w")
+                else if (base == "w")
                     p.copy_ws(s, d, bytes, w, 0, 0, 0);
-                else if (pkt == "s")
+                else if (base == "s")
                     p.copy_ws(s, d, bytes, 0, 0, c, ~0ull);
-                else if (pkt == "s_dev")
+                else if (base == "s_dev")
                     p.copy_ws(s, d, bytes, 0, 0, c, ~0ull, false, false, 2);
-                else if (pkt == "w_dev")
+                else if (base == "w_dev")
                     p.copy_ws(s, d, bytes, w, 0, 0, 0, false, false, 3, 2);
-                else if (pkt == "fence") {
+                else if (base == "fence") {
                     p.copy(s, d, bytes);
-                    p.fence((uint64_t) (words + 8 + i), k + 1);
-                } else if (pkt == "fence_remote") {
+                    p.fence(c, k + 1);
+                } else if (base == "fence_remote") {
                     p.copy(s, d, bytes);
-                    p.fence((uint64_t) (rwords + 8 + i), k + 1);
-                } else if (pkt == "poll") {
+                    p.fence((uint64_t) (rwords + cidx(i)), k + 1);
+                } else if (base == "poll") {
                     p.copy(s, d, bytes);
                     p.poll(w, 0, 3, 1);
                 } else
@@ -857,12 +927,16 @@ void rate(int dev, int dst_dev, uint32_t bytes, int Q, int K, const std::string 
         mps.push_back((double) Q * K / us);
         gbps.push_back((double) Q * K * bytes / (us * 1e3));
     }
-    std::vector<uint64_t> cnt(Q);
-    PRIMUS_TURBO_CHECK_HIP(hipMemcpy(cnt.data(), words + 8, Q * 8, hipMemcpyDeviceToHost));
+    uint64_t cnt0 = 0;
+    PRIMUS_TURBO_CHECK_HIP(hipMemcpy(&cnt0, words + cidx(0), 8, hipMemcpyDeviceToHost));
+    std::string es;
+    for (int e : engines)
+        es += (es.empty() ? "" : ",") + std::to_string(e);
     printf("RESULT {\"exp\":\"rate\",\"gpu\":%d,\"dst\":%d,\"bytes\":%u,\"queues\":%d,\"k\":%d,"
-           "\"packet\":\"%s\",\"mmsg_per_s\":%.2f,\"gbps\":%.1f,\"signal_count_q0\":%llu}\n",
-           dev, dst_dev, bytes, Q, K, pkt.c_str(), median(mps), median(gbps),
-           (unsigned long long) cnt[0]);
+           "\"packet\":\"%s\",\"engines\":\"%s\",\"mmsg_per_s\":%.2f,\"gbps\":%.1f,"
+           "\"signal_count_q0\":%llu}\n",
+           dev, dst_dev, bytes, Q, K, pkt.c_str(), es.c_str(), median(mps), median(gbps),
+           (unsigned long long) cnt0);
 }
 
 // SDMA <-> SDMA ping-pong across two GPUs, no CU: queue A (GPU a) and queue B (GPU b) are both
@@ -1483,7 +1557,33 @@ void newpkt(int dev, int engine, const std::string &test) {
     g.clear_ts(4);
     Prog p;
     bool deferred_set = false;
-    if (test == "ts64") {
+    // E17: the WAIT/SIGNAL copy's wait with other compare functions. ws_ge / ws_gt: wait words[0]
+    // >= 5 / > 5, a CU sets 7 after 100 us. ws_ge_pre: words[0] = 9 before the post. ws_ge64: wait
+    // >= 2^32 + 5; the CU sets 7 (low half above, high half below) after 100 us, then 2^32 + 7
+    // after another 1 ms. ws_eq_over (control): wait == 5, the CU sets 7; after 1 s, 5.
+    const bool     e17       = test.rfind("ws_", 0) == 0;
+    const uint64_t hi        = 1ull << 32;
+    uint64_t       first_set = 7, second_set = 0, second_delay = 0;
+    if (e17) {
+        uint32_t func = 5;
+        uint64_t ref  = 5;
+        if (test == "ws_gt")
+            func = 6;
+        else if (test == "ws_ge64")
+            ref = hi + 5, second_set = hi + 7, second_delay = 100000;
+        else if (test == "ws_eq_over")
+            func = 3;
+        else if (test == "ws_ge_pre") {
+            const uint64_t v = 9;
+            PRIMUS_TURBO_CHECK_HIP(hipMemcpy(words, &v, 8, hipMemcpyHostToDevice));
+        } else if (test != "ws_ge")
+            PRIMUS_TURBO_ERROR("unknown test ", test);
+        p.ts(g.tsa(0));
+        p.copy_ws((uint64_t) src, (uint64_t) dst, bytes, (uint64_t) words, ref,
+                  (uint64_t) (words + 1), ~0ull, false, false, 3, 3, func);
+        p.ts(g.tsa(1));
+        deferred_set = test != "ws_ge_pre";
+    } else if (test == "ts64") {
         p.fence64((uint64_t) words, 0x1122334455667788ull);
     } else if (test == "ws") {
         // wait words[0] == 5 (set by a CU 100 us later), copy, words[1] -= -1 (i.e. += 1)
@@ -1491,6 +1591,7 @@ void newpkt(int dev, int engine, const std::string &test) {
         p.copy_ws((uint64_t) src, (uint64_t) dst, bytes, (uint64_t) words, 5,
                   (uint64_t) (words + 1), ~0ull);
         p.ts(g.tsa(1));
+        first_set    = 5;
         deferred_set = true;
     } else if (test == "wsind") {
         // indirect src / dst: words[2] holds src, words[3] holds dst; no wait, signal words[1]
@@ -1518,15 +1619,38 @@ void newpkt(int dev, int engine, const std::string &test) {
     p.fence(g.donea(0), 77);
     g.post({0}, {p});
     if (deferred_set) {
-        hipLaunchKernelGGL(set_flag64_kernel, 1, 1, 0, g.s, words, 5ull, 10000ull, tset);
+        hipLaunchKernelGGL(set_flag64_kernel, 1, 1, 0, g.s, words, first_set, 10000ull, tset);
+        if (second_set)
+            hipLaunchKernelGGL(set_flag64_kernel, 1, 1, 0, g.s, words, second_set, second_delay,
+                               tset + 1);
         PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(g.s));
     }
-    const bool            ok = g.wait({0}, 77, 3);
+    bool       ok          = g.wait({0}, 77, test == "ws_eq_over" ? 1 : 3);
+    const bool ok_first    = ok; // ws_eq_over: done before the exact value was stored
+    bool       ok_released = true;
+    if (test == "ws_eq_over" && !ok) {
+        hipLaunchKernelGGL(set_flag64_kernel, 1, 1, 0, g.s, words, 5ull, 0ull, tset + 1);
+        PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(g.s));
+        ok = ok_released = g.wait({0}, 77, 3);
+    }
     std::vector<uint64_t> w(4);
     PRIMUS_TURBO_CHECK_HIP(hipMemcpy(w.data(), words, 32, hipMemcpyDeviceToHost));
     const auto  t = g.read_ts(2);
     std::string detail;
-    if (test == "ts64")
+    if (e17) {
+        uint64_t ts_set[2] = {0, 0};
+        PRIMUS_TURBO_CHECK_HIP(hipMemcpy(ts_set, tset, 16, hipMemcpyDeviceToHost));
+        auto us = [&](uint64_t x, uint64_t ref) { return ((double) x - (double) ref) * g.tick_us; };
+        detail  = std::string("\"copy_ok\":") + (check(dst) ? "true" : "false") +
+                 ",\"signal_word\":" + std::to_string((long long) w[1]);
+        if (deferred_set)
+            detail += ",\"copy_end_after_first_set_us\":" + std::to_string(us(t[1], ts_set[0]));
+        if (ts_set[1])
+            detail += ",\"copy_end_after_second_set_us\":" + std::to_string(us(t[1], ts_set[1]));
+        if (test == "ws_eq_over")
+            detail += std::string(",\"done_on_overshoot\":") + (ok_first ? "true" : "false") +
+                      ",\"done_on_exact\":" + (ok_released ? "true" : "false");
+    } else if (test == "ts64")
         detail = std::string("\"word_ok\":") + (w[0] == 0x1122334455667788ull ? "true" : "false");
     else if (test == "ws" || test == "wsind") {
         uint64_t ts_set = 0;
@@ -1613,6 +1737,597 @@ void streamwait(int dev, int engine) {
     PRIMUS_TURBO_CHECK_HIP(hipStreamDestroy(sw));
 }
 
+// E12 follow-up: when does a queue on the engine of a polling queue get to run? P (engine ep) polls
+// flag >= k with `interval` and `retry`; a CU sets the flag `flag_us` after the posts. C (engine
+// ec) copies `mib` MiB locally between two timestamps. order:
+//   after   P posted, then C posted `delay` ticks later in a second kernel (E04 hol's timing)
+//   same    one kernel, C's doorbell `delay` ticks after P's (0: both at once, as xfer_kernel)
+//   before  one kernel, P's doorbell `delay` ticks after C's
+//   same_rering  one kernel, both at once, and C's doorbell written again `delay` ticks later
+// Per rep: C's start after its doorbell, P's poll start after its doorbell, the poll's duration,
+// P's end after the flag (negative: the poll ended before the flag was set, i.e. it timed out).
+void yield(int dev, int ep, int ec, const std::string &order, uint64_t delay, uint32_t interval,
+           uint32_t retry, double mib, int reps, double flag_us) {
+    Gpu g(dev);
+    g.open({ep, ec});
+    const uint64_t bytes = (uint64_t) (mib * (1 << 20));
+    const uint64_t src = (uint64_t) dev_alloc(dev, bytes), dst = (uint64_t) dev_alloc(dev, bytes);
+    uint32_t      *flag   = (uint32_t *) dev_alloc(dev, 4096);
+    uint64_t      *tstore = (uint64_t *) dev_alloc(dev, 64);
+    std::vector<double> c_start, c_copy, p_start, p_poll, p_end_after_flag;
+    int                 early = 0, timeouts = 0;
+    for (int rep = 1; rep <= reps; rep++) {
+        g.clear_ts(4);
+        Prog p, c;
+        p.ts(g.tsa(0));
+        p.poll((uint64_t) flag, rep, kPollGreaterEqual, interval, retry);
+        p.ts(g.tsa(1));
+        p.fence(g.donea(0), rep);
+        c.ts(g.tsa(2));
+        c.copy(src, dst, bytes);
+        c.ts(g.tsa(3));
+        c.fence(g.donea(1), rep);
+        uint64_t tp, tc;
+        if (order == "after") {
+            tp = g.post({0}, {p})[0];
+            tc = g.post({1}, {c}, {delay})[0];
+        } else if (order == "same") {
+            const auto t = g.post({0, 1}, {p, c}, {0, delay});
+            tp = t[0], tc = t[1];
+        } else if (order == "before") {
+            const auto t = g.post({0, 1}, {p, c}, {delay, 0});
+            tp = t[0], tc = t[1];
+        } else if (order == "same_rering") {
+            const auto t = g.post({0, 1}, {p, c}, {}, true, nullptr, {0, delay});
+            tp = t[0], tc = t[1];
+        } else {
+            PRIMUS_TURBO_ERROR("unknown order ", order);
+        }
+        PRIMUS_TURBO_CHECK_HIP(hipSetDevice(dev));
+        hipLaunchKernelGGL(set_flag_kernel, 1, 1, 0, g.s2, flag, (uint32_t) rep,
+                           (uint64_t) (flag_us / g.tick_us), tstore);
+        const bool ok = g.wait({0, 1}, rep, 10);
+        PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(g.s2));
+        if (!ok) {
+            timeouts++;
+            break;
+        }
+        const auto t = g.read_ts(4);
+        uint64_t   tf;
+        PRIMUS_TURBO_CHECK_HIP(hipMemcpy(&tf, tstore, 8, hipMemcpyDeviceToHost));
+        auto us = [&](uint64_t x, uint64_t ref) { return ((double) x - (double) ref) * g.tick_us; };
+        c_start.push_back(us(t[2], tc));
+        c_copy.push_back(us(t[3], t[2]));
+        p_start.push_back(us(t[0], tp));
+        p_poll.push_back(us(t[1], t[0]));
+        p_end_after_flag.push_back(us(t[1], tf));
+        early += t[1] < tf;
+    }
+    auto mx = [](const std::vector<double> &v) {
+        return v.empty() ? 0.0 : *std::max_element(v.begin(), v.end());
+    };
+    auto mn = [](const std::vector<double> &v) {
+        return v.empty() ? 0.0 : *std::min_element(v.begin(), v.end());
+    };
+    printf("RESULT {\"exp\":\"yield\",\"gpu\":%d,\"poll_engine\":%d,\"copy_engine\":%d,"
+           "\"order\":\"%s\",\"delay_ticks\":%llu,\"interval\":%u,\"retry\":%u,\"mib\":%.0f,"
+           "\"reps\":%zu,\"timeouts\":%d,\"c_start_after_db_us\":{\"median\":%.1f,\"min\":%.1f,"
+           "\"max\":%.1f},\"c_copy_us_median\":%.1f,\"p_start_after_db_us_median\":%.1f,"
+           "\"p_poll_us\":{\"median\":%.1f,\"min\":%.1f,\"max\":%.1f},"
+           "\"p_end_after_flag_us\":{\"median\":%.1f,\"min\":%.1f,\"max\":%.1f},"
+           "\"poll_ended_before_flag\":%d}\n",
+           dev, ep, ec, order.c_str(), (unsigned long long) delay, interval, retry, mib,
+           c_start.size(), timeouts, median(c_start), mn(c_start), mx(c_start), median(c_copy),
+           median(p_start), median(p_poll), mn(p_poll), mx(p_poll), median(p_end_after_flag),
+           mn(p_end_after_flag), mx(p_end_after_flag), early);
+}
+
+// E12 follow-up without torch: the push all-gather's two hops between GPUs a and b. On each GPU a
+// send queue S (engine 0) copies `mib` MiB into the peer's bank and FENCEs the peer's flag = k; a
+// receive queue R (engine 0 when `shared`, else 8) polls its own flag >= k (`interval`, `retry`),
+// copies the bank into out, then a timestamp. One kernel posts both queues of a GPU (S's block
+// first, as xfer_kernel's pair); the two GPUs' kernels wait for one host flag. Per iteration: from
+// the GPU's first doorbell to its R timestamp, the larger of the two GPUs; stalls are > 1 ms.
+void xpair(int a, int b, int shared, double mib, int iters, uint32_t interval, uint32_t retry) {
+    const int        dev[2] = {a, b};
+    const uint64_t   bytes  = (uint64_t) (mib * (1 << 20));
+    std::vector<Gpu> g;
+    g.reserve(2);
+    for (int i = 0; i < 2; i++) {
+        g.emplace_back(dev[i]);
+        g[i].open({0, shared ? 0 : 8});
+    }
+    enable_peer(a, b);
+    enable_peer(b, a);
+    uint64_t  src[2], bank[2], out[2];
+    uint32_t *flag[2];
+    for (int i = 0; i < 2; i++) {
+        src[i]  = (uint64_t) dev_alloc(dev[i], bytes);
+        bank[i] = (uint64_t) dev_alloc(dev[i], bytes);
+        out[i]  = (uint64_t) dev_alloc(dev[i], bytes);
+        flag[i] = (uint32_t *) dev_alloc(dev[i], 4096);
+    }
+    uint32_t *go;
+    PRIMUS_TURBO_CHECK_HIP(hipHostMalloc((void **) &go, 64, hipHostMallocCoherent));
+    std::vector<double> span;
+    int                 stalls = 0, timeouts = 0;
+    for (int k = 1; k <= iters; k++) {
+        __atomic_store_n(go, 0u, __ATOMIC_SEQ_CST);
+        std::vector<Gpu::Job> jobs;
+        for (int i = 0; i < 2; i++) {
+            const int o = 1 - i;
+            g[i].clear_ts(2);
+            Prog s, r;
+            s.copy(src[i], bank[o], bytes);
+            s.fence((uint64_t) flag[o], k);
+            s.fence(g[i].donea(0), k);
+            r.poll((uint64_t) flag[i], k, kPollGreaterEqual, interval, retry);
+            r.copy(bank[i], out[i], bytes);
+            r.ts(g[i].tsa(0));
+            r.fence(g[i].donea(1), k);
+            jobs.push_back(g[i].launch({0, 1}, {s, r}, {}, true, nullptr, go));
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+        __atomic_store_n(go, 1u, __ATOMIC_SEQ_CST);
+        double worst = 0;
+        bool   ok    = true;
+        for (int i = 0; i < 2; i++) {
+            const auto t       = g[i].finish(jobs[i]);
+            ok                 = g[i].wait({0, 1}, k, 10) && ok;
+            const uint64_t end = g[i].read_ts(1)[0], db = std::min(t[0], t[1]);
+            worst = std::max(worst, ((double) end - (double) db) * g[i].tick_us);
+        }
+        if (!ok) {
+            timeouts++;
+            break;
+        }
+        span.push_back(worst);
+        stalls += worst > 1000;
+    }
+    std::vector<double> sorted = span;
+    std::sort(sorted.begin(), sorted.end());
+    printf("RESULT {\"exp\":\"xpair\",\"a\":%d,\"b\":%d,\"shared_engine\":%d,\"mib\":%.0f,"
+           "\"interval\":%u,\"retry\":%u,\"iters\":%zu,\"timeouts\":%d,\"median_us\":%.1f,"
+           "\"min_us\":%.1f,\"max_us\":%.1f,\"stalls_over_1ms\":%d}\n",
+           a, b, shared, mib, interval, retry, span.size(), timeouts, median(span),
+           sorted.empty() ? 0.0 : sorted.front(), sorted.empty() ? 0.0 : sorted.back(), stalls);
+}
+
+// E09: the global cost of blocked queues. B queues block for the whole measurement: kind poll = 64
+// POLL_REGMEMs in a row on a flag nobody sets (the block outlasts a POLL that times out), kind ws =
+// one WAIT/SIGNAL copy of 4 KiB waiting for that flag. place: pack = 6 per engine from the highest
+// engine without a copy queue down; spread = one per engine over the engines without a copy queue,
+// round-robin; same = on the copy engines, round-robin. The copy queues (engines `cengines`) each
+// copy `mib` MiB to dst (local or a peer) between two timestamps, `iters` times (the first is a
+// warm-up), first with no blocker, then with the B blockers posted. Aggregate bandwidth and the
+// copies' start after their doorbells; then the flag is set and the blockers must finish.
+void blockcost(int dev, int dst_dev, const std::vector<int> &cengines, int B,
+               const std::string &place, const std::string &kind, double mib, int iters) {
+    const int        C = (int) cengines.size();
+    std::vector<int> free_eng, bl;
+    for (int e = 15; e >= 0; e--)
+        if (std::find(cengines.begin(), cengines.end(), e) == cengines.end())
+            free_eng.push_back(e);
+    PRIMUS_TURBO_CHECK(place != "same" || B <= 5 * C, "same: at most 5 blockers per copy engine");
+    for (int i = 0; i < B; i++) {
+        if (place == "pack")
+            bl.push_back(free_eng[(i / 6) % free_eng.size()]);
+        else if (place == "spread")
+            bl.push_back(free_eng[i % free_eng.size()]);
+        else if (place == "same")
+            bl.push_back(cengines[i % C]);
+        else
+            PRIMUS_TURBO_ERROR("unknown placement ", place);
+    }
+    std::vector<int> engines = cengines;
+    engines.insert(engines.end(), bl.begin(), bl.end());
+    Gpu g(dev);
+    g.open(engines);
+    const uint64_t bytes = (uint64_t) (mib * (1 << 20));
+    const int      ddev  = dst_dev >= 0 ? dst_dev : dev;
+    if (dst_dev >= 0)
+        enable_peer(dev, dst_dev);
+    std::vector<uint64_t> src(C), dst(C);
+    for (int i = 0; i < C; i++) {
+        src[i] = (uint64_t) dev_alloc(dev, bytes);
+        dst[i] = (uint64_t) dev_alloc(ddev, bytes);
+    }
+    uint64_t        *flag    = (uint64_t *) dev_alloc(dev, 4096);
+    const uint64_t   scratch = (uint64_t) dev_alloc(dev, 8192 * (size_t) std::max(B, 1));
+    uint64_t        *tstore  = (uint64_t *) dev_alloc(dev, 64);
+    uint32_t         seq     = 0;
+    std::vector<int> cq(C);
+    for (int i = 0; i < C; i++)
+        cq[i] = i;
+    auto measure = [&](double &gbps, double &start_us) {
+        std::vector<double> agg, st;
+        for (int it = 0; it < iters; it++) {
+            ++seq;
+            g.clear_ts(2 * C);
+            std::vector<Prog> progs(C);
+            for (int i = 0; i < C; i++) {
+                progs[i].ts(g.tsa(2 * i));
+                progs[i].copy(src[i], dst[i], bytes);
+                progs[i].ts(g.tsa(2 * i + 1));
+                progs[i].fence(g.donea(i), seq);
+            }
+            const auto tdb = g.post(cq, progs);
+            PRIMUS_TURBO_CHECK(g.wait(cq, seq, 30), "blockcost copy timeout");
+            if (it == 0)
+                continue;
+            const auto t  = g.read_ts(2 * C);
+            uint64_t   lo = ~0ull, hi = 0;
+            for (int i = 0; i < C; i++) {
+                lo = std::min(lo, t[2 * i]);
+                hi = std::max(hi, t[2 * i + 1]);
+                st.push_back(((double) t[2 * i] - (double) tdb[i]) * g.tick_us);
+            }
+            agg.push_back(C * bytes / ((hi - lo) * g.tick_us * 1e3));
+        }
+        gbps     = median(agg);
+        start_us = median(st);
+    };
+    double base_gbps = 0, base_start = 0, gbps = 0, start = 0;
+    measure(base_gbps, base_start);
+    std::vector<Prog> bp(B);
+    std::vector<int>  bq, bdone;
+    for (int i = 0; i < B; i++) {
+        Prog &p = bp[i];
+        if (kind == "poll")
+            for (int k = 0; k < 64; k++)
+                p.poll((uint64_t) flag, 1, kPollGreaterEqual);
+        else if (kind == "ws")
+            p.copy_ws(scratch + 8192 * i, scratch + 8192 * i + 4096, 4096, (uint64_t) flag, 1, 0,
+                      0);
+        else
+            PRIMUS_TURBO_ERROR("unknown kind ", kind);
+        p.ts(g.tsa(1000 + i));
+        p.fence(g.donea(1000 + i), 1);
+        bq.push_back(C + i);
+        bdone.push_back(1000 + i);
+    }
+    if (B)
+        g.post(bq, bp);
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+    measure(gbps, start);
+    PRIMUS_TURBO_CHECK_HIP(hipSetDevice(dev));
+    hipLaunchKernelGGL(set_flag64_kernel, 1, 1, 0, g.s2, flag, 1ull, 0ull, tstore);
+    PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(g.s2));
+    const bool released = g.wait(bdone, 1, 10);
+    uint64_t   tf       = 0;
+    PRIMUS_TURBO_CHECK_HIP(hipMemcpy(&tf, tstore, 8, hipMemcpyDeviceToHost));
+    const auto t    = g.read_ts(1000 + std::max(B, 1));
+    int        fell = 0;
+    for (int i = 0; i < B; i++)
+        fell += t[1000 + i] && t[1000 + i] < tf;
+    std::string ce, be;
+    for (int e : cengines)
+        ce += (ce.empty() ? "" : ",") + std::to_string(e);
+    for (int e : bl)
+        be += (be.empty() ? "" : ",") + std::to_string(e);
+    printf("RESULT {\"exp\":\"blockcost\",\"gpu\":%d,\"dst\":%d,\"copy_engines\":\"%s\","
+           "\"blockers\":%d,\"place\":\"%s\",\"kind\":\"%s\",\"blocker_engines\":\"%s\","
+           "\"mib\":%.0f,\"base_agg_gbps\":%.1f,\"agg_gbps\":%.1f,\"slowdown\":%.3f,"
+           "\"base_start_us\":%.2f,\"start_us\":%.2f,\"released\":%s,"
+           "\"blockers_done_before_flag\":%d}\n",
+           dev, dst_dev, ce.c_str(), B, place.c_str(), kind.c_str(), be.c_str(), mib, base_gbps,
+           gbps, gbps > 0 ? base_gbps / gbps : 0.0, base_start, start, released ? "true" : "false",
+           fell);
+    if (!released) {
+        fflush(stdout);
+        std::_Exit(3);
+    }
+}
+
+// E10: chunked transfer with a signal per chunk. `total_mib` MiB from this GPU to dst (a peer, or
+// local) in chunks of `chunk_kib` KiB; queue q (engine q % 16) takes chunks q, q + Q, ...: COPY,
+// then (sig fence) a FENCE of its chunk count into its own 256-byte line of a flag array in the
+// destination's memory, or (none) nothing. Aggregate bandwidth from the first queue's first
+// timestamp to the last queue's last, median of `iters` (after a warm-up).
+void chunkpipe(int dev, int dst_dev, double total_mib, uint32_t chunk_kib, int Q,
+               const std::string &sig, int iters) {
+    Gpu              g(dev);
+    std::vector<int> engines, qi;
+    for (int i = 0; i < Q; i++) {
+        engines.push_back(i % 16);
+        qi.push_back(i);
+    }
+    g.open(engines);
+    const uint64_t total = (uint64_t) (total_mib * (1 << 20)), chunk = (uint64_t) chunk_kib << 10;
+    const uint64_t n    = (total + chunk - 1) / chunk;
+    const int      ddev = dst_dev >= 0 ? dst_dev : dev;
+    if (dst_dev >= 0)
+        enable_peer(dev, dst_dev);
+    const uint64_t src = (uint64_t) dev_alloc(dev, total), dst = (uint64_t) dev_alloc(ddev, total);
+    const uint64_t flags = (uint64_t) dev_alloc(ddev, 256 * (size_t) Q);
+    PRIMUS_TURBO_CHECK(sig == "fence" || sig == "none", "unknown signal ", sig);
+    std::vector<double> gbps;
+    uint32_t            base = 0;
+    for (int it = 0; it <= iters; it++) {
+        g.clear_ts(2 * Q);
+        std::vector<Prog>     progs(Q);
+        std::vector<uint32_t> cnt(Q, 0);
+        for (int q = 0; q < Q; q++)
+            progs[q].ts(g.tsa(2 * q));
+        for (uint64_t c = 0; c < n; c++) {
+            const int      q = (int) (c % Q);
+            const uint64_t o = c * chunk, b = std::min(chunk, total - o);
+            progs[q].copy(src + o, dst + o, b);
+            if (sig == "fence")
+                progs[q].fence(flags + 256 * q, base + ++cnt[q]);
+        }
+        base += (uint32_t) n;
+        for (int q = 0; q < Q; q++) {
+            progs[q].ts(g.tsa(2 * q + 1));
+            progs[q].fence(g.donea(q), it + 1);
+        }
+        g.post(qi, progs);
+        PRIMUS_TURBO_CHECK(g.wait(qi, it + 1, 60), "chunkpipe timeout");
+        if (it == 0)
+            continue;
+        const auto t  = g.read_ts(2 * Q);
+        uint64_t   lo = ~0ull, hi = 0;
+        for (int q = 0; q < Q; q++) {
+            lo = std::min(lo, t[2 * q]);
+            hi = std::max(hi, t[2 * q + 1]);
+        }
+        gbps.push_back(total / ((hi - lo) * g.tick_us * 1e3));
+    }
+    printf("RESULT {\"exp\":\"chunkpipe\",\"gpu\":%d,\"dst\":%d,\"total_mib\":%.0f,"
+           "\"chunk_kib\":%u,\"queues\":%d,\"signal\":\"%s\",\"chunks\":%llu,\"agg_gbps\":%.1f}\n",
+           dev, dst_dev, total_mib, chunk_kib, Q, sig.c_str(), (unsigned long long) n,
+           median(gbps));
+}
+
+// E11: a static plan run from an indirect buffer vs written into the ring. The plan: TS a, N copies
+// of 4 KiB (distinct offsets, local), TS b. direct: the post kernel copies the plan into the ring;
+// ib: the plan sits in device memory once and the kernel writes one INDIRECT (+ alignment NOPs).
+// `reps` posts, each followed by a FENCE and a check of the destination (cleared before each post).
+// Reports the post kernel's time from its start to the doorbell, doorbell -> TS a (first packet),
+// TS a -> TS b (execution), ring bytes per post, posts whose TS a did not advance, bad posts.
+void ibpost(int dev, int engine, int N, int reps) {
+    Gpu g(dev);
+    g.open({engine});
+    const uint64_t chunk = 4096, bytes = (uint64_t) N * chunk;
+    uint32_t *src = (uint32_t *) dev_alloc(dev, bytes), *dst = (uint32_t *) dev_alloc(dev, bytes);
+    unsigned *bad = (unsigned *) dev_alloc(dev, 64);
+    hipLaunchKernelGGL(fill_kernel, 1024, 256, 0, nullptr, src, bytes / 4, 9u);
+    PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
+    Prog plan;
+    plan.ts(g.tsa(0));
+    for (int k = 0; k < N; k++)
+        plan.copy((uint64_t) src + k * chunk, (uint64_t) dst + k * chunk, chunk);
+    plan.ts(g.tsa(1));
+    while (plan.dw.size() % 8)
+        plan.nop();
+    uint32_t *ib = (uint32_t *) dev_alloc(dev, plan.dw.size() * 4);
+    PRIMUS_TURBO_CHECK_HIP(
+        hipMemcpy(ib, plan.dw.data(), plan.dw.size() * 4, hipMemcpyHostToDevice));
+    uint32_t seq = 0;
+    for (int mode = 0; mode < 2; mode++) {
+        std::vector<double> post_us, first_us, exec_us;
+        size_t              ring_bytes = 0;
+        int                 stale = 0, bad_posts = 0, timeouts = 0;
+        uint64_t            prev_a = 0;
+        for (int r = 0; r < reps; r++) {
+            PRIMUS_TURBO_CHECK_HIP(hipMemset(dst, 0, bytes));
+            PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
+            Prog p;
+            if (mode == 0) {
+                p = plan;
+            } else {
+                while ((g.qs[0]->w / 4 + p.dw.size() + 6) % 8)
+                    p.nop();
+                p.indirect((uint64_t) ib, (uint32_t) plan.dw.size());
+            }
+            p.fence(g.donea(0), ++seq);
+            ring_bytes     = p.dw.size() * 4;
+            Gpu::Job   j   = g.launch({0}, {p});
+            const auto tdb = g.finish(j);
+            if (!g.wait({0}, seq, 10)) {
+                timeouts++;
+                break;
+            }
+            const auto t = g.read_ts(2);
+            if (r > 0) { // the first post warms up
+                post_us.push_back(((double) tdb[0] - (double) j.t_start[0]) * g.tick_us);
+                first_us.push_back(((double) t[0] - (double) tdb[0]) * g.tick_us);
+                exec_us.push_back(((double) t[1] - (double) t[0]) * g.tick_us);
+            }
+            stale += t[0] <= prev_a;
+            prev_a      = t[0];
+            unsigned nb = 0;
+            PRIMUS_TURBO_CHECK_HIP(hipMemset(bad, 0, 4));
+            hipLaunchKernelGGL(check_kernel, 1024, 256, 0, nullptr, dst, bytes / 4, 9u, bad);
+            PRIMUS_TURBO_CHECK_HIP(hipMemcpy(&nb, bad, 4, hipMemcpyDeviceToHost));
+            bad_posts += nb != 0;
+        }
+        printf("RESULT {\"exp\":\"ibpost\",\"gpu\":%d,\"engine\":%d,\"copies\":%d,\"mode\":\"%s\","
+               "\"reps\":%d,\"ring_bytes_per_post\":%zu,\"post_kernel_us_median\":%.2f,"
+               "\"db_to_first_packet_us_median\":%.2f,\"exec_us_median\":%.2f,"
+               "\"posts_not_run\":%d,\"bad_posts\":%d,\"timeouts\":%d}\n",
+               dev, engine, N, mode ? "ib" : "direct", reps, ring_bytes, median(post_us),
+               median(first_us), median(exec_us), stale, bad_posts, timeouts);
+        if (timeouts) {
+            fflush(stdout);
+            std::_Exit(3);
+        }
+    }
+}
+
+// E15: SDMA -> SDMA chains with the data checked. GPU a's queue sends round i's source (one of 8
+// patterned buffers) into a landing buffer on GPU b and signals b's flag = i; b's queue waits for
+// it (POLL >= i), copies the landing buffer into a's out[i] and signals a's ack = i; a waits for
+// ack >= i - 1 before it overwrites the landing buffer. fused: the signals are the WAIT/SIGNAL
+// copy's (64-bit += 1) instead of COPY + FENCE. Every out[i] is checked.
+void chain(int a, int b, uint32_t bytes, int rounds, bool fused) {
+    Gpu ga(a), gb(b);
+    ga.open({0});
+    gb.open({0});
+    enable_peer(a, b);
+    enable_peer(b, a);
+    const uint64_t          n = bytes / 4;
+    std::vector<uint32_t *> src(8);
+    for (int k = 0; k < 8; k++) {
+        src[k] = (uint32_t *) dev_alloc(a, bytes);
+        hipLaunchKernelGGL(fill_kernel, 256, 256, 0, nullptr, src[k], n, 300u + k);
+    }
+    PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
+    const uint64_t land = (uint64_t) dev_alloc(b, bytes);
+    uint8_t       *out  = (uint8_t *) dev_alloc(a, (uint64_t) bytes * (rounds + 1));
+    uint64_t      *fb = (uint64_t *) dev_alloc(b, 4096), *fa = (uint64_t *) dev_alloc(a, 4096);
+    unsigned      *bad  = (unsigned *) dev_alloc(a, 64);
+    auto           send = [&](Prog &p, uint64_t s, uint64_t d, uint64_t *flag, uint32_t v) {
+        if (fused) {
+            p.copy_ws(s, d, bytes, 0, 0, (uint64_t) flag, ~0ull);
+        } else {
+            p.copy(s, d, bytes);
+            p.fence((uint64_t) flag, v);
+        }
+    };
+    Prog pa, pb;
+    for (int i = 1; i <= rounds; i++) {
+        if (i > 1)
+            pa.poll((uint64_t) fa, i - 1, kPollGreaterEqual);
+        pa.ts(ga.tsa(i));
+        send(pa, (uint64_t) src[i % 8], land, fb, i);
+        pb.poll((uint64_t) fb, i, kPollGreaterEqual);
+        send(pb, land, (uint64_t) (out + (uint64_t) i * bytes), fa, i);
+    }
+    pa.poll((uint64_t) fa, rounds, kPollGreaterEqual);
+    pa.fence(ga.donea(0), 1);
+    pb.fence(gb.donea(0), 1);
+    gb.post({0}, {pb});
+    ga.post({0}, {pa});
+    const bool ok         = ga.wait({0}, 1, 30) && gb.wait({0}, 1, 30);
+    int        bad_rounds = 0;
+    unsigned   bad_words  = 0;
+    if (ok) {
+        PRIMUS_TURBO_CHECK_HIP(hipSetDevice(a));
+        for (int i = 1; i <= rounds; i++) {
+            unsigned nb = 0;
+            PRIMUS_TURBO_CHECK_HIP(hipMemset(bad, 0, 4));
+            hipLaunchKernelGGL(check_kernel, 256, 256, 0, nullptr,
+                               (const uint32_t *) (out + (uint64_t) i * bytes), n, 300u + i % 8,
+                               bad);
+            PRIMUS_TURBO_CHECK_HIP(hipMemcpy(&nb, bad, 4, hipMemcpyDeviceToHost));
+            bad_rounds += nb != 0;
+            bad_words += nb;
+        }
+    }
+    const auto          t = ga.read_ts(rounds + 1);
+    std::vector<double> rt;
+    for (int i = 2; i <= rounds; i++)
+        rt.push_back(((double) t[i] - (double) t[i - 1]) * ga.tick_us);
+    printf("RESULT {\"exp\":\"chain\",\"a\":%d,\"b\":%d,\"bytes\":%u,\"rounds\":%d,"
+           "\"signal\":\"%s\",\"ok\":%s,\"bad_rounds\":%d,\"bad_words\":%u,"
+           "\"round_us_median\":%.2f}\n",
+           a, b, bytes, rounds, fused ? "copy_waitsignal" : "copy+fence", ok ? "true" : "false",
+           bad_rounds, bad_words, median(rt));
+    if (!ok) {
+        fflush(stdout);
+        std::_Exit(3);
+    }
+}
+
+// E15: does a CU see an engine's writes after waiting for its flag, with no acquire (as the AG-GEMM
+// consumer, collective_gemm/schedule.cuh), a device-scope or a system-scope acquire? Per round i
+// the reader kernel's blocks: thread 0 spins until flag >= i, __syncthreads, the acquire under
+// test, plain loads of the block's slice of D compared with round i's pattern, then an ack (+1 at
+// system scope). D is read every round, so a cache that kept round i - 1's lines returns stale
+// data.
+__global__ void acq_reader(const uint32_t *D, uint64_t n, const uint64_t *flag, uint32_t *ack,
+                           unsigned *bad, unsigned *bad_rounds, int rounds, int acq) {
+    const uint64_t      per = n / gridDim.x, lo = blockIdx.x * per;
+    __shared__ unsigned sbad;
+    for (int i = 1; i <= rounds; i++) {
+        if (threadIdx.x == 0) {
+            sbad = 0;
+            while (load_sys(flag) < (uint64_t) i)
+                __builtin_amdgcn_s_sleep(1);
+        }
+        __syncthreads();
+        if (acq == 1)
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        else if (acq == 2)
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+        const uint32_t seed = 400u + (uint32_t) (i % 8);
+        unsigned       nb   = 0;
+        for (uint64_t k = lo + threadIdx.x; k < lo + per; k += blockDim.x)
+            nb += D[k] != ((uint32_t) (k * 2654435761u) ^ seed);
+        if (nb)
+            atomicAdd(&sbad, nb);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            if (sbad) {
+                atomicAdd(bad, sbad);
+                atomicAdd(bad_rounds, 1u);
+            }
+            __hip_atomic_fetch_add(ack, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+// The writer: GPU w's engine 0, per round i: POLL until every reader block acked round i - 1, COPY
+// round i's data (one of 8 patterned buffers) into D on GPU r, FENCE r's flag = i. w == r: a local
+// engine.
+void acqtest(int w, int r, uint32_t bytes, int rounds, const std::string &acq, int blocks) {
+    const int acq_id = acq == "none" ? 0 : acq == "agent" ? 1 : acq == "system" ? 2 : -1;
+    PRIMUS_TURBO_CHECK(acq_id >= 0, "acquire: none | agent | system");
+    Gpu gw(w);
+    gw.open({0});
+    if (w != r) {
+        enable_peer(w, r);
+        enable_peer(r, w);
+    }
+    const uint64_t          n = bytes / 4;
+    std::vector<uint32_t *> src(8);
+    for (int k = 0; k < 8; k++) {
+        src[k] = (uint32_t *) dev_alloc(w, bytes);
+        hipLaunchKernelGGL(fill_kernel, 256, 256, 0, nullptr, src[k], n, 400u + k);
+    }
+    PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
+    uint32_t *D    = (uint32_t *) dev_alloc(r, bytes);
+    uint64_t *flag = (uint64_t *) dev_alloc(r, 4096);
+    uint32_t *ack  = (uint32_t *) dev_alloc(r, 4096);
+    unsigned *bad  = (unsigned *) dev_alloc(r, 64);
+    Prog      p;
+    p.ts(gw.tsa(0));
+    for (int i = 1; i <= rounds; i++) {
+        if (i > 1)
+            p.poll((uint64_t) ack, (uint32_t) ((i - 1) * blocks), kPollGreaterEqual);
+        p.copy((uint64_t) src[i % 8], (uint64_t) D, bytes);
+        p.fence((uint64_t) flag, i);
+    }
+    p.poll((uint64_t) ack, (uint32_t) (rounds * blocks), kPollGreaterEqual);
+    p.ts(gw.tsa(1));
+    p.fence(gw.donea(0), 1);
+    hipStream_t sr;
+    PRIMUS_TURBO_CHECK_HIP(hipSetDevice(r));
+    PRIMUS_TURBO_CHECK_HIP(hipStreamCreateWithFlags(&sr, hipStreamNonBlocking));
+    hipLaunchKernelGGL(acq_reader, blocks, 256, 0, sr, D, n, flag, ack, bad, bad + 1, rounds,
+                       acq_id);
+    gw.post({0}, {p});
+    const bool ok = gw.wait({0}, 1, 60);
+    if (!ok) {
+        printf("RESULT {\"exp\":\"acqtest\",\"writer\":%d,\"reader\":%d,\"acquire\":\"%s\","
+               "\"ok\":false}\n",
+               w, r, acq.c_str());
+        fflush(stdout);
+        std::_Exit(3);
+    }
+    PRIMUS_TURBO_CHECK_HIP(hipSetDevice(r));
+    PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(sr));
+    unsigned nb[2];
+    PRIMUS_TURBO_CHECK_HIP(hipMemcpy(nb, bad, 8, hipMemcpyDeviceToHost));
+    const auto t = gw.read_ts(2);
+    printf("RESULT {\"exp\":\"acqtest\",\"writer\":%d,\"reader\":%d,\"bytes\":%u,\"rounds\":%d,"
+           "\"blocks\":%d,\"acquire\":\"%s\",\"ok\":true,\"bad_words\":%u,\"bad_block_rounds\":%u,"
+           "\"round_us\":%.2f}\n",
+           w, r, bytes, rounds, blocks, acq.c_str(), nb[0], nb[1],
+           ((double) t[1] - (double) t[0]) * gw.tick_us / rounds);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1634,7 +2349,8 @@ int main(int argc, char **argv) {
         mcastbw(dev, parse_list(arg(3, "1,2,3")), std::stod(arg(4, "256")));
     else if (cmd == "rate")
         rate(dev, std::stoi(arg(3, "-1")), (uint32_t) std::stoul(arg(4, "4096")),
-             std::stoi(arg(5, "1")), std::stoi(arg(6, "4096")), arg(7, "linear"));
+             std::stoi(arg(5, "1")), std::stoi(arg(6, "4096")), arg(7, "linear"),
+             argc > 8 ? parse_list(argv[8]) : std::vector<int>{});
     else if (cmd == "pingpong")
         pingpong(dev, std::stoi(arg(3, "1")), (uint32_t) std::stoul(arg(4, "4096")),
                  std::stoi(arg(5, "200")), arg(6, "fence") == "ws", arg(7, "local") == "remote");
@@ -1664,6 +2380,30 @@ int main(int argc, char **argv) {
         newpkt(dev, std::stoi(arg(3, "0")), arg(4, "ts64"));
     else if (cmd == "streamwait")
         streamwait(dev, std::stoi(arg(3, "0")));
+    else if (cmd == "yield")
+        yield(dev, std::stoi(arg(3, "0")), std::stoi(arg(4, "0")), arg(5, "same"),
+              std::stoull(arg(6, "0")), (uint32_t) std::stoul(arg(7, "16"), nullptr, 0),
+              (uint32_t) std::stoul(arg(8, "0xfff"), nullptr, 0), std::stod(arg(9, "4")),
+              std::stoi(arg(10, "10")), std::stod(arg(11, "10000")));
+    else if (cmd == "xpair")
+        xpair(dev, std::stoi(arg(3, "1")), std::stoi(arg(4, "1")), std::stod(arg(5, "64")),
+              std::stoi(arg(6, "30")), (uint32_t) std::stoul(arg(7, "16"), nullptr, 0),
+              (uint32_t) std::stoul(arg(8, "0xfff"), nullptr, 0));
+    else if (cmd == "blockcost")
+        blockcost(dev, std::stoi(arg(3, "-1")), parse_list(arg(4, "0")), std::stoi(arg(5, "0")),
+                  arg(6, "pack"), arg(7, "poll"), std::stod(arg(8, "256")), std::stoi(arg(9, "6")));
+    else if (cmd == "chunkpipe")
+        chunkpipe(dev, std::stoi(arg(3, "1")), std::stod(arg(4, "256")),
+                  (uint32_t) std::stoul(arg(5, "1024")), std::stoi(arg(6, "1")), arg(7, "fence"),
+                  std::stoi(arg(8, "5")));
+    else if (cmd == "ibpost")
+        ibpost(dev, std::stoi(arg(3, "0")), std::stoi(arg(4, "64")), std::stoi(arg(5, "100")));
+    else if (cmd == "chain")
+        chain(dev, std::stoi(arg(3, "1")), (uint32_t) std::stoul(arg(4, "1048576")),
+              std::stoi(arg(5, "200")), arg(6, "fence") == "ws");
+    else if (cmd == "acqtest")
+        acqtest(dev, std::stoi(arg(3, "1")), (uint32_t) std::stoul(arg(4, "1048576")),
+                std::stoi(arg(5, "2000")), arg(6, "none"), std::stoi(arg(7, "256")));
     else {
         fprintf(stderr, "unknown command %s\n", cmd.c_str());
         return 2;

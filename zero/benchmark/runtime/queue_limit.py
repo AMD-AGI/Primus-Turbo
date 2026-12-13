@@ -11,7 +11,9 @@ engines with the send queues (0 ..), and docs/collectives/DESIGN.md recorded ~2.
 Run with PYTHONOPTIMIZE=1 (asserts off) to lift the limit without changing the op; one process per
 ``--num-queues`` so the queue pools of different settings never coexist (6 queues per engine).
 Prints one ``RESULT {json}`` per (op, mode, size) with the per-iteration times (us, max over ranks),
-after checking the output against RCCL.
+after checking the output against RCCL. Each timed call is queued behind a GPU sleep of
+``--sleep-cycles``; ``host_us`` is the host time of the call itself (max over ranks): a device time
+tail with host_us beyond the sleep is the host's, not the engines'.
 
     PYTHONOPTIMIZE=1 HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 \
         zero/benchmark/runtime/queue_limit.py --num-queues 16 [--sizes-mib 4 64 256] [--iters 30]
@@ -21,28 +23,32 @@ import argparse
 import functools
 import json
 import statistics
+import time
 
 import torch
 import torch.distributed as dist
 from primus_zero.collective import zero_all_gather, zero_all_to_all
 
 
-def times_us(fn, group, warmup, iters):
-    out = []
+def times_us(fn, group, warmup, iters, sleep_cycles):
+    out, host = [], []
     for it in range(warmup + iters):
         torch.cuda.synchronize()
         dist.barrier(group=group, device_ids=[torch.cuda.current_device()])
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        torch.cuda._sleep(2_000_000)
+        torch.cuda._sleep(sleep_cycles)
         start.record()
+        h0 = time.perf_counter()
         fn()
+        h1 = time.perf_counter()
         end.record()
         torch.cuda.synchronize()
         if it >= warmup:
             out.append(start.elapsed_time(end) * 1e3)
-    t = torch.tensor(out, device="cuda")
+            host.append((h1 - h0) * 1e6)
+    t = torch.tensor([out, host], device="cuda")
     dist.all_reduce(t, op=dist.ReduceOp.MAX, group=group)
-    return t.tolist()
+    return t[0].tolist(), t[1].tolist()
 
 
 def main():
@@ -52,6 +58,7 @@ def main():
     p.add_argument("--modes", nargs="+", default=["push", "pull"])
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--iters", type=int, default=30)
+    p.add_argument("--sleep-cycles", type=int, default=2_000_000)
     a = p.parse_args()
     dist.init_process_group("nccl")
     rank, R = dist.get_rank(), dist.get_world_size()
@@ -76,7 +83,7 @@ def main():
                 ok = torch.equal(fn(), ref)
                 okt = torch.tensor([int(ok)], device="cuda")
                 dist.all_reduce(okt, op=dist.ReduceOp.MIN, group=group)
-                t = times_us(fn, group, a.warmup, a.iters)
+                t, host = times_us(fn, group, a.warmup, a.iters, a.sleep_cycles)
                 if rank == 0:
                     s = sorted(t)
                     r = {
@@ -87,12 +94,16 @@ def main():
                         "send_engines": f"0..{nq - 1}",
                         "recv_first_engine": nq % 16,
                         "mib_per_rank": mib,
+                        "sleep_cycles": a.sleep_cycles,
                         "correct": bool(okt.item()),
                         "median_us": round(statistics.median(t), 1),
                         "p90_us": round(s[int(0.9 * (len(s) - 1))], 1),
                         "max_us": round(s[-1], 1),
                         "over_1ms": sum(v > 1000 for v in t),
                         "times_us": [round(v, 1) for v in t],
+                        "host_us_median": round(statistics.median(host), 1),
+                        "host_us_max": round(max(host), 1),
+                        "host_us": [round(v, 1) for v in host],
                     }
                     print("RESULT " + json.dumps(r), flush=True)
     dist.destroy_process_group()
