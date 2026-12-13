@@ -1,12 +1,13 @@
 #!/bin/bash
 # The second batch of zero/docs/runtime/03-experiment-plan.md (E08-E18) on one 4-GPU MI455X node,
 # in the container, from zero/. Usage: benchmark/runtime/run_second_batch.sh <out dir> [stage ...]
-# Stages: e12 e12xpair e12tail e16 e09 e10 e11 e14 e08 e15 e17 e18. Default: all. e17 and e18 run
-# unverified packet encodings (each in its own process); e12tail needs torch and primus_zero.
+# Stages: e12 e12xpair e12tail e16 e09 e10 e11 e14 e08 e15 e17 e18 e13. Default: all. e17 and e18
+# run unverified packet encodings (each in its own process); e12tail and e13 need torch and
+# primus_zero, e13 also rocprofv3.
 set -u
 OUT=${1:?out dir}
 shift
-STAGES=${*:-e12 e12xpair e16 e09 e10 e11 e14 e08 e15 e17 e18 e12tail}
+STAGES=${*:-e12 e12xpair e16 e09 e10 e11 e14 e08 e15 e17 e18 e12tail e13}
 mkdir -p "$OUT"
 H=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel/lib
 BIN=$OUT/sdma_probe
@@ -124,6 +125,23 @@ for s in $STAGES; do
         run e18 "$BIN" enc 0 -1 0,1,2,3,4,5,6,7 100 64
         run e18 "$BIN" enc 0 -1 8,9,10,11,12,13,14,15 100 64
         run e18 "$BIN" enc 0 1 0,1,2,3,4,5,6,7 100 64
+        ;;
+    e13)
+        # Every kernel of each Zero* collective GEMM under a kernel trace: the op, its GEMM alone,
+        # hipBLASLt alone, and hipBLASLt with RCCL on a second stream.
+        for op in ag_gemm gemm_rs a2a_gemm gemm_a2a; do
+            for v in zero zgemm hgemm rccl; do
+                d=$OUT/e13/$op.$v
+                {
+                    echo "CMD e13 $op $v"
+                    PYTHONOPTIMIZE=1 timeout 600 torchrun --nproc_per_node 4 --no-python rocprofv3 \
+                        --kernel-trace --output-format csv -d "$d" -- \
+                        python3 "$HERE/op_cu_cost.py" run --op "$op" --variant "$v" --meta "$d" 2>&1
+                    echo "EXIT $?"
+                } >>"$OUT/e13.log"
+            done
+        done
+        python3 "$HERE/op_cu_cost.py" summarize "$OUT/e13" >>"$OUT/e13.log" 2>&1
         ;;
     esac
 done

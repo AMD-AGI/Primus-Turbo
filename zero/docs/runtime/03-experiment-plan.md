@@ -61,7 +61,7 @@ benchmark/runtime/run_first_batch.sh /tmp/rt_out newpkt     # 未验证的新 pa
 | E11 IB 重放投递 | 一个 INDIRECT 包执行预构建的 N 包计划，相比 CU 写 N 包，投递开销和首包延迟差多少？IB 能否重复执行（plan 复用）？ | `post` 扩展：N = 16–4096，IB 放显存；同一 IB 连续投递 100 次，数据校验 | 静态计划用 IB 还是直接写 ring |
 | E12 真实 collective 上的 2.8 ms | 隔离实验未复现 | **已完成**：`queue_limit.py` 关掉断言跑 `num_queues` 4/8/9/12/16，结果见 [04](04-experiment-results.md) E12。卡顿复现，收发引擎分组保留 | 是否保留 `num_queues ≤ 8` 和收发引擎分组：保留 |
 | E12 后续 | 2.7 ms 的机制；收发不相交时的 2–13 ms 偶发长尾 | 单进程复现：同一引擎上一个 POLL 队列和一个拷贝队列，改变两者 doorbell 的先后（同时 / 拷贝晚 0.5–20 µs / 拷贝先），扫 POLL 的 interval 和 retry；长尾用更长的 GPU sleep 区分主机与设备侧 | 有没有不依赖引擎分组的规避方法 |
-| E13 完整算子的 CU 成本 | E05 只测了 payload | 见上表"整个操作不占 CU"，加上有效的 CU 拷贝对照 | 第 [08](08-research-opportunities.md) 节"减少稳态 CU 占用"能拿多少 |
+| E13 完整算子的 CU 成本 | E05 只测了 payload | 见上表"整个操作不占 CU"，加上有效的 CU 拷贝对照；探针 `op_cu_cost.py`（rocprofv3 kernel trace，`run_second_batch.sh e13`），待跑 | 第 [08](08-research-opportunities.md) 节"减少稳态 CU 占用"能拿多少 |
 | E14 原子信号分散 | 16 个队列的原子 signal 打在相邻字上只有 1.22 M/s | `rate s` 改为每队列一条 cache line | signal 池的布局（每个 signal 独占 cache line 还是可以紧排） |
 | E15 SDMA→SDMA 链的数据正确性与 acquire | pingpong 没有校验数据；AG-GEMM 消费侧缺 acquire | pingpong 加数据校验；AG-GEMM 去掉 / 加上 acquire 的压力测试（多 epoch，随机延迟） | 内存序模型里"SDMA→SDMA"和"SDMA→GEMM"两条边的规则 |
 | E16 POLL 超时与 watchdog | retry 0xfff 时 >2 ms 不返回；超时后的行为未知 | 单独进程：retry 1–16、interval 大；超时后看包是否继续执行、队列是否可用 | 调试 watchdog 能否依赖硬件超时 |
