@@ -30,7 +30,6 @@ from . import bwd_delta
 from . import bwd_dkdv_items as _items
 from . import bwd_dkdv_kernel as _dkdv
 from . import bwd_dq_items as _qitems
-from . import bwd_dq_fallback as _dqfb
 from . import bwd_dq_kernel as _dq
 from .common import num_cus
 
@@ -61,34 +60,6 @@ def _launch(launcher, args):
         _COMPILED[key] = fn
 
 
-# the k_dq guard (bwd_dq_sched): per device, int32 [8] on the GPU (CNT): items redone, items stored failed in all calls,
-# c = 256 scale (fp32), items stored failed in this call (the gate of the Triton repair, bwd_dq_fallback), max |dO|,
-# |K|, |V| (k_delta). GUARD_SYNC (debug): a sync after every call and a warning when it needed the repair.
-GUARD_SYNC = os.environ.get("PRIMUS_GPTOSS_FLY_DQ_GUARD_SYNC", "0") == "1"
-_GUARD = {}
-
-
-def _guard_buf(device, scale):
-    g = _GUARD.get(device.index)
-    if g is None:
-        g = _GUARD[device.index] = dict(buf=torch.zeros(8, dtype=torch.int32, device=device), scale=None, seen=0)
-    if g["scale"] != scale:  # words 2..6 for a call: c, then zeros (once per scale: an H2D copy)
-        w = torch.zeros(5, dtype=torch.int32)
-        w[:1] = torch.tensor([256.0 * scale], dtype=torch.float32).view(torch.int32)
-        g["init"], g["scale"] = w.to(device), scale
-    return g
-
-
-def guard_counts(device=None):
-    """k_dq's guard on `device` so far (synchronizes): items redone, items stored failed (their calls' dQ came from
-    the Triton repair)."""
-    g = _GUARD.get((device or torch.device("cuda", torch.cuda.current_device())).index)
-    if g is None:
-        return dict(redo=0, failed=0)
-    c = g["buf"].tolist()
-    return dict(redo=c[0], failed=c[1])
-
-
 def flash_attn_oss_bwd(dout, q, k, v, out, lse, sink, softmax_scale, hs, skip=""):
     """(dq, dk, dv, dsink) on the kernels' layout: q [B, S, H, 64], k / v [B, S, Hk, 64] contiguous bf16, out / dout
     [B, S, H, 64] any batch / seq / head strides (a strided dout is copied to q's layout by the delta kernel),
@@ -98,14 +69,7 @@ def flash_attn_oss_bwd(dout, q, k, v, out, lse, sink, softmax_scale, hs, skip=""
     g = h // hk
     scale = float(softmax_scale)
     stream = torch.cuda.current_stream()
-    # the k_dq guard: this call's words (c, the gate 0, the maxima 0), the maxima from k_delta; dout0: the caller's
-    # dO (the repair reads it, not the delta kernel's copy)
-    G = _guard_buf(q.device, scale) if skip != "dq" else None
-    if G is not None:
-        G["buf"][2:7].copy_(G["init"])
-    dout0 = dout
-    nl, nd, dsink, dout = bwd_delta.delta(out, dout, lse, sink, scale, hs, *(
-        (G["buf"][4:7], k, v) if G is not None else ()))
+    nl, nd, dsink, dout = bwd_delta.delta(out, dout, lse, sink, scale, hs)
     ncu = num_cus(q.device)
     dq = torch.empty_like(q)
     if skip != "dq":
@@ -137,7 +101,7 @@ def flash_attn_oss_bwd(dout, q, k, v, out, lse, sink, softmax_scale, hs, skip=""
                 side = _SIDE[key] = torch.cuda.Stream(device=q.device)
             side.wait_event(ev)
         args = _positional(
-            _dq.launch_dq, Q=q, K=k, V=v, DO=dout, NL=nl, ND=nd, DQ=dq, TBL=qtable, CNT=G["buf"], scale=scale, Hq=h, Hk=hk,
+            _dq.launch_dq, Q=q, K=k, V=v, DO=dout, NL=nl, ND=nd, DQ=dq, TBL=qtable, scale=scale, Hq=h, Hk=hk,
             nl_bytes=nl_bytes, nslot=qnslot, nwg=qnwg, stream=side if side is not None else stream,
         )
         _launch(_dq.launch_dq, args)
@@ -145,16 +109,6 @@ def flash_attn_oss_bwd(dout, q, k, v, out, lse, sink, softmax_scale, hs, skip=""
             for t in (q, k, v, dout, nl, nd, dq, qtable):
                 t.record_stream(side)
             stream.wait_stream(side)
-        # the repair: the call's dQ from the Triton sink bwd's kernels, run only if k_dq stored a failed item (their
-        # gate: no host sync); from the call's own inputs (out / lse / the caller's dout), not k_delta's outputs
-        _dqfb.gated_dq(G["buf"][3:4], dout0, q, k, v, out, lse, dq, scale)
-        if GUARD_SYNC:
-            n_ = int(G["buf"][1])
-            if n_ > G["seen"]:
-                import warnings
-                warnings.warn(f"k_oss_bwd_dq: {n_ - G['seen']} dQ item(s) failed the guard; the call's dQ came from "
-                              "the Triton repair")
-                G["seen"] = n_
     if g > 1 and not native:
         dk = dke.view(b, skv, hk, g, d).sum(3)
         dv = dve.view(b, skv, hk, g, d).sum(3)

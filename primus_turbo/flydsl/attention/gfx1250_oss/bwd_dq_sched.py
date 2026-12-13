@@ -508,11 +508,16 @@ def ring_g0(ops, tile_off, stage, live=None, tmp="s96"):
         if tile_off is None:
             out += [f"s_mov_b32 s{g0 + 2}, {ga[0]}", f"s_mov_b32 s{g0 + 3}, {ga[1]}"]
         else:
+            # 64-bit address + the signed offset (gs < 0: dQ's tiles run down). The carry of the low word must reach
+            # the high word before anything else writes SCC: an s_ashr_i32 between the two adds sets SCC to
+            # (result != 0), and tile 1's address then came out 4 GiB too high whenever tile 0's low word was below
+            # 32 KiB (garbage K / V tiles, sporadic bad dQ). The sign extension is added after the carry.
             out += [
                 f"s_mul_i32 {tmp}, {tile_off}, {ops['gs0' if o == 0 else 'gs1']}",
                 f"s_add_co_u32 s{g0 + 2}, {ga[0]}, {tmp}",
+                f"s_add_co_ci_u32 s{g0 + 3}, {ga[1]}, 0",
                 f"s_ashr_i32 {tmp}, {tmp}, 31",
-                f"s_add_co_ci_u32 s{g0 + 3}, {ga[1]}, {tmp}",
+                f"s_add_co_i32 s{g0 + 3}, s{g0 + 3}, {tmp}",
             ]
         if o == 2:
             out += [f"s_add_co_u32 s{g0 + 2}, s{g0 + 2}, 256", f"s_add_co_ci_u32 s{g0 + 3}, s{g0 + 3}, 0"]
@@ -733,151 +738,6 @@ def region_init(L, ops):
     # tile 0 landed in every wave
     out += [f"s_wait_tensorcnt {hex(TW)}", "s_barrier_signal -1", "s_barrier_wait -1"]
     return out
-
-
-# ---- the dQ guard (detect + repair). A rare corruption in k_dq (seen only in training on MI455X, ~1e-3 of the calls:
-# one (batch, q block) of all 64 heads gets non-finite or ~1e20+ dQ; inputs bitwise intact before and after; not
-# reproduced by replaying the inputs; unaffected by TDM waits, cache invalidates or queue evictions; persists through
-# re-runs of the item and a second launch; cause unknown) is caught before FINAL stores the item: each wave's max |dQ
-# accumulator| over its rows inside the sequence (NaN propagates) against the call's bound B = c max|dO| max|K| max|V|
-# (|dQ| <= 128 scale max|K| max|V| max|dO|; c = 256 scale: twice that; the maxima from k_delta, which reads the
-# caller's dO / K / V; a non-finite B fails closed: every item to the repair), a vote of the four waves (one LDS dword each, in the hole between wave 3's image area and the hh1 halves). A
-# failed item runs again from ITEM (its table row read again: nothing of it was stored, so a redo is bit-identical), at
-# most GUARD_MAX times; then it is stored as is and counted. CNT (int32 [8]; bwd writes words 2..6 per call): 0 items
-# redone, 1 items stored failed in all calls, 2 c (fp32), 3 items stored failed in this call (the gate of bwd's Triton
-# repair kernels), 4..6 max |dO|, |K|, |V| (fp32 bits, k_delta's per-program maxima reduced by _amax_kernel). SGPRs no other generated code uses:
-# SG_BD the bound, SG_RC the item's redo count, SG_FL / SG_WV / SG_VA / SG_T temporaries, s[70:71] the counters'
-# address (temporaries).
-GUARD_MAX = 1  # (in training no redo ever recovered an item: 0 of 3 hits, 3 redos per launch)
-GUARD_FORCE = _flag("GUARD_FORCE", False)  # tests only: every item runs twice (exercises the redo path)
-GUARD_FAIL = _flag("GUARD_FAIL", False)  # tests only: every check fails (exercises the Triton repair)
-GUARD_BOUND_INF = _flag("GUARD_BOUND_INF", False)  # tests only: the bound is +inf (must fail closed)
-SG_BD, SG_RC, SG_FL, SG_WV, SG_VA, SG_T = "s66", "s67", "s68", "s69", "s64", "s65"
-SG_CA = "s[70:71]"
-EPI_W_ = 16 * NKV * (XV + XK)
-STG0_ = HH_OFF + DEPTH * STAGE_B
-VOTE_OFF = HH_OFF - 64
-assert DEPTH * STAGE_B + EPI_W_ <= VOTE_OFF
-
-
-def guard_init(ops):
-    """Once per workgroup: the bound B = c max|dO| max|K| max|V| (CNT words 2, 4..6), the redo count 0."""
-    return [
-        f"v_readlane_b32 s70, {ops['pool']}, {POOL['ds']}",
-        f"v_readlane_b32 s71, {ops['pool']}, {POOL['ds'] + 1}",
-        f"s_load_b32 {SG_BD}, {SG_CA}, 0x8",
-        f"s_load_b32 {SG_VA}, {SG_CA}, 0x10",
-        f"s_load_b32 {SG_T}, {SG_CA}, 0x14",
-        f"s_load_b32 {SG_FL}, {SG_CA}, 0x18",
-        "s_wait_kmcnt 0x0",
-        f"s_mul_f32 {SG_BD}, {SG_BD}, {SG_VA}",
-        f"s_mul_f32 {SG_BD}, {SG_BD}, {SG_T}",
-        f"s_mul_f32 {SG_BD}, {SG_BD}, {SG_FL}",
-        f"s_mov_b32 {SG_RC}, 0",
-    ] + ([f"s_mov_b32 {SG_BD}, 0x7f800000"] if GUARD_BOUND_INF else [])
-
-
-def guard_count(ops, v0, words):
-    """CNT[w] += 1 for w in words, by lane 0 of wave 0 (SG_WV holds the wave index)."""
-    out = [
-        f"v_readlane_b32 s70, {ops['pool']}, {POOL['ds']}",
-        f"v_readlane_b32 s71, {ops['pool']}, {POOL['ds'] + 1}",
-        f"s_mov_b32 {SG_T}, exec_lo",
-        f"s_cmp_eq_u32 {SG_WV}, 0",
-        "s_cselect_b32 exec_lo, 1, 0",
-        f"v_mov_b32 {vr(v0)}, 1",
-        # (a no-op that puts every s_set_vgpr_msb field on D[0]'s block: asm.msb_field has no global_* entry, so the
-        # emitter maps the atomic's vaddr / vdata to dst / src0 only, whatever fields the hardware reads them with)
-        f"v_max3_u32 {vr(v0)}, {vr(v0)}, {vr(v0)}, {vr(v0)}",
-    ]
-    for w in words:
-        out += [
-            f"v_mov_b32 {vr(v0 + 1)}, {4 * w}",
-            f"v_max3_u32 {vr(v0 + 1)}, {vr(v0 + 1)}, {vr(v0 + 1)}, {vr(v0 + 1)}",
-            f"global_atomic_add_u32 {vr(v0 + 1)}, {vr(v0)}, {SG_CA}",
-        ]
-    return out + [f"s_mov_b32 exec_lo, {SG_T}", "s_wait_alu depctr_vm_vsrc(0)"]
-
-
-def guard_check(L, ops, lp):
-    """After the item's last TDM op landed: the wave's flag (max |dQ accumulator| not <= B, or B non-finite), the vote, a
-    failed item to {lp}_REDO while it has redos left. Falls through (to the stored-failed count) when the vote
-    failed and no redo is left; branches to {lp}_GOK otherwise. Scratch VGPRs: D[0] (FINAL's voffsets, written
-    by FINAL before it reads them)."""
-    v0 = L.D[0]
-    # dQ^T fragments: L.dk(kh, d) holds the wave's q rows kh * 16 + (lane & 15); only rows below the wave's extent
-    # (ext: rows past the sequence end are never stored, their accumulators hold whatever stale LDS rows gave) count.
-    # v0 + 3 = 4 ext - nlv (nlv = 4 (lane & 15)): row kh * 16 + (lane & 15) is in iff 64 kh < v0 + 3
-    frags = {kh: [L.dk(kh, dd) for dd in range(NDO_QK)] for kh in range(NKV)}
-    assert sorted(a for f in frags.values() for a in f) == sorted(L.acc), "dQ fragment map"
-    out = [
-        f"v_mov_b32 {vr(v0)}, 0",
-        f"s_lshl_b32 {SG_T}, {ops['ext']}, 2",
-        f"v_sub_nc_u32 {vr(v0 + 3)}, {SG_T}, {ops['nlv']}",
-    ]
-    for kh, fr in frags.items():
-        out.append(f"v_mov_b32 {vr(v0 + 2)}, 0")
-        for a in fr:
-            out += [f"v_maximum_f32 {vr(v0 + 2)}, {vr(v0 + 2)}, |{vr(a + i)}|" for i in range(8)]
-        out += [
-            f"v_cmp_lt_i32 {SG_T}, {64 * kh}, {vr(v0 + 3)}",
-            f"v_cndmask_b32 {vr(v0 + 2)}, 0, {vr(v0 + 2)}, {SG_T}",
-            f"v_maximum_f32 {vr(v0)}, {vr(v0)}, {vr(v0 + 2)}",
-        ]
-    out += [
-        f"v_cmp_nle_f32 {SG_FL}, {vr(v0)}, {SG_BD}",
-        f"s_cmp_lg_u32 {SG_FL}, 0",
-        f"s_cselect_b32 {SG_FL}, 1, 0",
-        # a non-finite bound (inf / NaN inputs, or the product overflowed) fails closed: every item to the repair
-        f"s_and_b32 {SG_T}, {SG_BD}, 0x7f800000",
-        f"s_cmp_eq_u32 {SG_T}, 0x7f800000",
-        f"s_cselect_b32 {SG_FL}, 1, {SG_FL}",
-    ]
-    if GUARD_FORCE:
-        out += [f"s_cmp_eq_u32 {SG_RC}, 0", f"s_cselect_b32 {SG_FL}, 1, {SG_FL}"]
-    if GUARD_FAIL:
-        out += [f"s_mov_b32 {SG_FL}, 1"]
-    out += [
-        f"v_readlane_b32 {SG_WV}, {ops['pool']}, {POOL['wv']}",
-        f"s_mul_i32 {SG_VA}, {SG_WV}, {EPI_W_}",
-        f"s_sub_co_i32 {SG_VA}, {ops['kvl']}, {SG_VA}",
-        f"s_add_co_i32 {SG_VA}, {SG_VA}, {VOTE_OFF - STG0_}",
-        f"s_lshl_b32 {SG_T}, {SG_WV}, 2",
-        f"s_add_co_i32 {SG_T}, {SG_T}, {SG_VA}",
-        f"v_mov_b32 {vr(v0)}, {SG_FL}",
-        f"v_mov_b32 {vr(v0 + 1)}, {SG_T}",
-        f"ds_store_b32 {vr(v0 + 1)}, {vr(v0)}",
-        "s_wait_dscnt 0x0",
-        "s_barrier_signal -1",
-        "s_barrier_wait -1",
-        f"v_mov_b32 {vr(v0 + 1)}, {SG_VA}",
-        f"ds_load_b128 {vr(v0 + 4, 4)}, {vr(v0 + 1)}",
-        "s_wait_dscnt 0x0",
-        f"v_or3_b32 {vr(v0 + 4)}, {vr(v0 + 4)}, {vr(v0 + 5)}, {vr(v0 + 6)}",
-        f"v_or_b32 {vr(v0 + 4)}, {vr(v0 + 4)}, {vr(v0 + 7)}",
-        f"v_readfirstlane_b32 {SG_FL}, {vr(v0 + 4)}",
-        f"s_cmp_eq_u32 {SG_FL}, 0",
-        f"s_cbranch_scc1 {lp}_GOK",
-        f"s_cmp_lt_u32 {SG_RC}, {GUARD_MAX}",
-        f"s_cbranch_scc1 {lp}_REDO",
-    ]
-    return out
-
-
-def region_redo(L, ops, lp):
-    """An item to run again: count it, drain everything in flight, the table pointer back by one row, to ITEM (which
-    reads the row again and rebuilds the item's addresses)."""
-    return guard_count(ops, L.D[0], (0,)) + [
-        f"s_add_co_i32 {SG_RC}, {SG_RC}, 1",
-        "s_wait_alu depctr_va_vdst(0) depctr_vm_vsrc(0)",
-        "s_wait_loadcnt 0x0",
-        "s_wait_storecnt 0x0",
-        "s_wait_dscnt 0x0",
-        "s_wait_xcnt 0x0",
-        "s_wait_tensorcnt 0x0",
-        f"s_sub_co_u32 {ops['tpl']}, {ops['tpl']}, {4 * ROW_DW * 4}",
-        f"s_sub_co_ci_u32 {ops['tph']}, {ops['tph']}, 0",
-    ] + ["v_nop"] * 8 + [f"s_branch {lp}_ITEM"]
 
 
 def fold_fragments(L):
@@ -1329,7 +1189,7 @@ def _body(L, ops, lp, entry_x, pieces):
     # the warm-up block (skipped by waves 1..: its label is a block start), then the setup from unknown code again
     warm = region_warm(ops, lp, pieces)
     k = warm.index(f"{lp}_PC:")
-    main, _ = A.emit(guard_init(ops) + warm[:k], _unknown())  # first: the dQ guard's bound
+    main, _ = A.emit(warm[:k], _unknown())
     main.append(warm[k])
     lines_w, wfl0 = A.emit(warm[k + 1 :], _unknown())
     main += lines_w + [f"{lp}_WARM:"]
@@ -1379,15 +1239,8 @@ def _body(L, ops, lp, entry_x, pieces):
     main += ex + ["\ts_wait_xcnt 0x0"]
     for x in xfl.xs:
         x.unknown, x.regs = False, set()
-    # the dQ guard: the check and vote (to REDO while redos are left), else the stored-failed counts, then FINAL
-    chk, cfl = A.emit(guard_check(L, ops, lp), xfl)
-    unr, ufl = A.emit(guard_count(ops, L.D[0], (1, 3)), cfl)
-    main += chk + unr + [f"{lp}_GOK:"]
-    xfl = A.Flow.join([cfl, ufl])
-    final, ffl = A.emit([f"s_mov_b32 {SG_RC}, 0"] + region_final(L, ops) + [f"s_branch {lp}_ITEM"], xfl)
+    final, ffl = A.emit(region_final(L, ops) + [f"s_branch {lp}_ITEM"], xfl)
     main += final
-    main.append(f"{lp}_REDO:")
-    main += A.emit(region_redo(L, ops, lp), _unknown())[0]
     main.append(f"{lp}_EXIT:")
     main.append("\ts_wait_loadcnt 0x0")  # (a workgroup without an item: the warm-up loads)
     if any(x.unknown for x in wfl.xs + ffl.xs):
