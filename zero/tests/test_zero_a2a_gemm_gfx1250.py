@@ -16,8 +16,7 @@ import sys
 
 import torch
 import torch.distributed as dist
-
-from primus_turbo.zero.collective_gemm import zero_a2a_gemm, zero_gemm_a2a
+from primus_zero.collective_gemm import zero_a2a_gemm, zero_gemm_a2a
 
 
 def gather(x):
@@ -34,7 +33,7 @@ def poison_banks():
     """Both banks of every Zero* workspace filled with bf16 NaN, then read back (so the poisoned lines
     also sit clean in this GPU's caches when the copies land): a read of a bank row the copies have
     not written, or of a stale cache line, shows as NaN."""
-    from primus_turbo.zero.collective_gemm import _WORKSPACES
+    from primus_zero.collective.workspace import _WORKSPACES
 
     torch.cuda.synchronize()
     dist.barrier()

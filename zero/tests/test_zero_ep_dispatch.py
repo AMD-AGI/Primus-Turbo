@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""ZeroEP dispatch and combine (primus_turbo.zero.ep) through the shared pool.
+"""ZeroEP dispatch and combine (primus_zero.ep) through the shared pool.
 
 The pytest entry launches this file under torchrun on one rank, on two ranks sharing GPU 0, and for
 every world size the node has GPUs for. Ranks sharing a GPU (``--share-gpu``, gloo for the host
@@ -24,9 +24,7 @@ from datetime import timedelta
 import pytest
 import torch
 import torch.distributed as dist
-
-from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
-from primus_turbo.zero.ep import (
+from primus_zero.ep import (
     ZeroEPPool,
     zero_ep_arch,
     zero_ep_available,
@@ -35,6 +33,7 @@ from primus_turbo.zero.ep import (
     zero_ep_grow_capacity,
     zero_ep_overflow_check,
 )
+from primus_zero.runtime import is_gfx950, is_gfx1250
 
 _max_queues = 8
 
@@ -554,7 +553,11 @@ def main():
 def _torchrun(nproc, *extra):
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     cmd = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={nproc}", __file__, *extra]
-    env = {**os.environ, "PYTHONPATH": repo_root, "HSA_ENABLE_SDMA": "0"}
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(map(os.path.abspath, sys.path)),
+        "HSA_ENABLE_SDMA": "0",
+    }
     return subprocess.run(cmd, cwd=repo_root, env=env, timeout=1800).returncode
 
 

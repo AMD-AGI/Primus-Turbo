@@ -68,7 +68,7 @@ BUILD_VARIABLES = (
     (
         "PRIMUS_TURBO_ZERO_ONLY",
         "off",
-        "`1`, `true` or `on`: build only `primus_turbo.zero._C`, the Zero* kernels of `zero/csrc` "
+        "`1`, `true` or `on`: build only `primus_zero._C`, the Zero* kernels of `zero/csrc` "
         "(gfx1250), and nothing else; `zero/build.sh` sets it. A gfx1250 build without it builds "
         "that extension too.",
     ),

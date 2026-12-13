@@ -39,7 +39,7 @@ BUILD_TORCH = "PYTORCH" in PRIMUS_TURBO_FRAMEWORK
 BUILD_JAX = "JAX" in PRIMUS_TURBO_FRAMEWORK
 
 # -------- Zero* (zero/) --------
-# PRIMUS_TURBO_ZERO_ONLY=1 builds primus_turbo.zero._C (zero/csrc) and nothing else, for iterating on
+# PRIMUS_TURBO_ZERO_ONLY=1 builds primus_zero._C (zero/csrc) and nothing else, for iterating on
 # the Zero* kernels without the rest of the build; zero/build.sh sets it.
 ZERO_ONLY = os.environ.get("PRIMUS_TURBO_ZERO_ONLY", "0").strip().lower() in ("1", "true", "on")
 ZERO_CSRC = PROJECT_ROOT / "zero" / "csrc"
@@ -527,17 +527,15 @@ def build_torch_extension():
 
 
 def zero_arch(offload_arch_list):
-    """The one architecture primus_turbo.zero._C is built for: gfx1250 if the build has it, else gfx950."""
+    """The one architecture primus_zero._C is built for: gfx1250 if the build has it, else gfx950."""
     archs = [arch for arch in ("gfx1250", "gfx950") if f"--offload-arch={arch}" in offload_arch_list]
     if len(archs) > 1:
-        print(
-            f"[Primus-Turbo Setup] primus_turbo.zero._C builds for one architecture: {archs[0]}, not {archs[1:]}"
-        )
+        print(f"[Primus-Turbo Setup] primus_zero._C builds for one architecture: {archs[0]}, not {archs[1:]}")
     return archs[0] if archs else None
 
 
 def build_zero_extension(arch):
-    """primus_turbo.zero._C: ZeroEP and the Zero* collective GEMMs (gfx1250 and gfx950), from zero/csrc,
+    """primus_zero._C: ZeroEP and the Zero* collective GEMMs (gfx1250 and gfx950), from zero/csrc,
     for one architecture (zero/csrc/runtime/arch/arch.cuh).
 
     An extension of its own that links neither libprimus_turbo_kernels nor the torch _C, so it can be
@@ -553,7 +551,7 @@ def build_zero_extension(arch):
     if link_args is None:
         if ZERO_ONLY:
             raise RuntimeError("the Zero* ops need libhsakmt.a")
-        print(f"[Primus-Turbo Setup] WARNING: primus_turbo.zero._C ({arch}) not built: no libhsakmt.a")
+        print(f"[Primus-Turbo Setup] WARNING: primus_zero._C ({arch}) not built: no libhsakmt.a")
         return None
 
     rdc_only = {"-fgpu-rdc", "--hip-link", "-Xoffload-linker", "--allow-multiple-definition"}
@@ -578,7 +576,7 @@ def build_zero_extension(arch):
         and other_arch not in Path(dirname).relative_to(ZERO_CSRC).parts
     )
     return CUDAExtension(
-        name="primus_turbo.zero._C",
+        name="primus_zero._C",
         sources=sources,
         include_dirs=[
             ZERO_CSRC,
@@ -705,7 +703,8 @@ if __name__ == "__main__":
         description="High-performance acceleration library for large-scale model training on AMD GPUs",
         long_description=(PROJECT_ROOT / "README.md").read_text(encoding="utf-8"),
         long_description_content_type="text/markdown",
-        packages=find_packages(exclude=["tests", "tests.*"]),
+        packages=find_packages(exclude=["tests", "tests.*"]) + find_packages("zero/python"),
+        package_dir={"primus_zero": "zero/python/primus_zero"},
         package_data={"primus_turbo": ["lib/*.so", *hk_mla_package_data]},
         ext_modules=ext_modules,
         cmdclass={"build_ext": TurboBuildExt.with_options(use_ninja=True)},

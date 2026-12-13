@@ -43,8 +43,8 @@ import torch.distributed as dist
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmark" / "ops" / "training"))
 from bench_ag_gemm_gfx1250 import LAYERS as AG_LAYERS
 from bench_gemm_rs_gfx1250 import LAYERS as RS_LAYERS
-
-from primus_turbo.zero.collective_gemm import gemm_tiles, zero_ag_gemm, zero_gemm, zero_gemm_rs
+from primus_zero.collective_gemm import zero_ag_gemm, zero_gemm_rs
+from primus_zero.gemm import gemm_tiles, zero_gemm
 
 
 def timeit(fn, warmup=5, iters=30):

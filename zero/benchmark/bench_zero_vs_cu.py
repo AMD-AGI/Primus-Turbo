@@ -35,17 +35,13 @@ import sys
 
 import torch
 import torch.distributed as dist
-
-from primus_turbo.zero.collective_gemm import (
+from primus_zero.collective_gemm import (
     zero_a2a_gemm,
-    zero_ag_gemm,
     zero_ag_gemm_group,
-    zero_gemm,
     zero_gemm_a2a,
-    zero_gemm_rs,
     zero_gemm_rs_group,
-    zero_gemm_wgrad,
 )
+from primus_zero.gemm import zero_gemm, zero_gemm_wgrad
 
 DSV3 = dict(heads=128, cq=1536, ckv=512, dn=128, dr=64, dv=128)
 MLA = {"deepseek-v3": DSV3, "kimi-k2": dict(DSV3, heads=64)}
@@ -100,7 +96,7 @@ def wgrad_fn(wa, wb, dw):
 def measure(group, ops, wgrads, hgemms):
     """ops: parts -> None callables (their wgrad in the op) run back to back; wgrads: the same wgrads
     alone; hgemms: the ops' GEMMs as plain HIP GEMMs."""
-    seq = lambda fns: (lambda: [f() for f in fns])
+    seq = lambda fns: lambda: [f() for f in fns]
     wgrad = timeit(seq(wgrads), group) if wgrads else 0.0
     return dict(
         zero=timeit(lambda: [o("all") for o in ops], group),
@@ -136,7 +132,10 @@ def mla_rows(name, c, seq, group):
             wgs.append((a, rnd(seq, N), bf16(K, N)) if with_wgrad else None)
         ops = [
             lambda parts, trip=trip, wgs=wgs: zero_gemm_rs_group(
-                trip, group, parts=parts, wgrads=wgs if with_wgrad else None
+                trip,
+                group,
+                parts=parts,
+                wgrads=wgs if with_wgrad else None,  # noqa: B023
             )
         ]
         alone = [wgrad_fn(*w) for w in wgs if w is not None]

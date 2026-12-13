@@ -7,7 +7,7 @@
 """gfx1250 / gfx950 Zero* collective GEMMs, whose SDMA pushes the GPU posts itself, against fp32 references
 with the checks of tests/pytorch/ops/test_ag_gemm_gfx1250.py and test_gemm_rs_gfx1250.py: fresh seeded
 rows on every call, NaN outputs, poisoned banks. ``--backend`` picks the GEMM: ``hip``
-(``primus_turbo.zero.collective_gemm``), ``flydsl`` (``fused_collective_gemm.gfx1250.zero_collective_gemm``)
+(``primus_zero.collective_gemm``), ``flydsl`` (``fused_collective_gemm.gfx1250.zero_collective_gemm``)
 or ``mixed``, alternating the two call by call over their shared workspace and epochs (gfx950: ``hip``
 only).
 
@@ -32,9 +32,8 @@ from datetime import timedelta
 import pytest
 import torch
 import torch.distributed as dist
-
-from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
-from primus_turbo.zero.collective_gemm import zero_collective_available
+from primus_zero.runtime import available as zero_collective_available
+from primus_zero.runtime import is_gfx950, is_gfx1250
 
 BACKENDS = ("hip", "flydsl", "mixed")
 _BACKEND = "hip"
@@ -81,7 +80,7 @@ def _ops(call=0):
     """The Zero* op module of the selected backend for the ``call``-th call of a case."""
     backend = _BACKEND if _BACKEND != "mixed" else ("hip", "flydsl")[call % 2]
     if backend == "hip":
-        from primus_turbo.zero import collective_gemm
+        from primus_zero import collective_gemm
     else:
         from primus_turbo.flydsl.fused_collective_gemm.gfx1250 import zero_collective_gemm as collective_gemm
     return collective_gemm
@@ -90,7 +89,7 @@ def _ops(call=0):
 def _poison_banks(group):
     """Both banks of every Zero* workspace (the backends share them) filled with bf16 NaN, then read
     back, so the poisoned lines also sit clean in this GPU's caches when the copies land."""
-    from primus_turbo.zero.collective_gemm import _WORKSPACES
+    from primus_zero.collective.workspace import _WORKSPACES
 
     torch.cuda.synchronize()
     dist.barrier(group=group)
@@ -292,13 +291,17 @@ def main():
 def _torchrun(nproc, *extra):
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     cmd = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={nproc}", __file__, *extra]
-    env = {**os.environ, "PYTHONPATH": repo_root, "HSA_ENABLE_SDMA": "0"}
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(map(os.path.abspath, sys.path)),
+        "HSA_ENABLE_SDMA": "0",
+    }
     return subprocess.run(cmd, cwd=repo_root, env=env, timeout=1800).returncode
 
 
 _needs_zero = pytest.mark.skipif(
     not (torch.cuda.is_available() and (is_gfx1250() or is_gfx950()) and zero_collective_available()),
-    reason="the Zero* collective GEMMs need primus_turbo.zero._C and a gfx1250 or gfx950 GPU",
+    reason="the Zero* collective GEMMs need primus_zero._C and a gfx1250 or gfx950 GPU",
 )
 # the FlyDSL backend is gfx1250's
 _BACKENDS_HERE = BACKENDS if torch.cuda.is_available() and is_gfx1250() else ("hip",)

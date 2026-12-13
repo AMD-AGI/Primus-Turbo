@@ -13,17 +13,13 @@ bitwise determinism of the split-K sum.
 
 import pytest
 import torch
-
-from primus_turbo.pytorch.core.utils import is_gfx950
-from primus_turbo.zero.collective_gemm import (
-    default_wgrad_split,
-    zero_collective_available,
-    zero_gemm_wgrad,
-)
+from primus_zero.gemm import default_wgrad_split, zero_gemm_wgrad
+from primus_zero.runtime import available as zero_collective_available
+from primus_zero.runtime import is_gfx950
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and is_gfx950() and zero_collective_available()),
-    reason="zero_gemm_wgrad needs primus_turbo.zero._C on a gfx950 GPU",
+    reason="zero_gemm_wgrad needs primus_zero._C on a gfx950 GPU",
 )
 
 

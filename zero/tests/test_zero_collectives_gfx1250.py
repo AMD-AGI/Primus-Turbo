@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Zero* standalone collectives (``primus_turbo.zero.collectives``) on gfx1250: all-gather and all-to-all
+"""Zero* standalone collectives (``primus_zero.collective``) on gfx1250: all-gather and all-to-all
 bitwise against the exact gathered data (and RCCL), reduce-scatter against an fp64 reference and
 bitwise against itself; every path (push, pull, symmetric one-hop, in-place), bf16 / fp32 / uint8,
 odd sizes, chunk counts that do not divide, pieces above 64 MiB, segments past the bank cap, GiB
@@ -27,9 +27,8 @@ from datetime import timedelta
 import pytest
 import torch
 import torch.distributed as dist
-
-from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.zero.collective_gemm import zero_collective_available
+from primus_zero.runtime import available as zero_collective_available
+from primus_zero.runtime import is_gfx1250
 
 MODES = ("push", "pull", "sym", "inplace")
 
@@ -44,7 +43,7 @@ def _data(shape, dtype, seed):
 def _poison(group, extra=()):
     """Both banks of the Zero* workspace and ``extra`` filled with NaN bytes and read back, so stale
     poisoned lines sit in this GPU's caches when the copies land."""
-    from primus_turbo.zero.collective_gemm import _WORKSPACES
+    from primus_zero.collective.workspace import _WORKSPACES
 
     torch.cuda.synchronize()
     dist.barrier(group=group)
@@ -69,7 +68,7 @@ class Suite:
 
     def sym(self, shape, dtype):
         """A symmetric buffer of at least ``shape``, reused per (numel, dtype) (allocation is collective)."""
-        from primus_turbo.zero.collectives import zero_symmetric_empty
+        from primus_zero.collective import zero_symmetric_empty
 
         numel = 1
         for s in shape:
@@ -81,7 +80,7 @@ class Suite:
 
     # all-gather / all-to-all: pure data movement, so bitwise equality
     def gather_like(self, op, rows, cols, dtype, mode, seed, poison=False, check_rccl=True, **kw):
-        from primus_turbo.zero.collectives import zero_all_gather, zero_all_to_all
+        from primus_zero.collective import zero_all_gather, zero_all_to_all
 
         R, rank = self.R, self.rank
         a2a = op == "a2a"
@@ -119,7 +118,7 @@ class Suite:
                 self.fail(f"{tag}: differs from RCCL")
 
     def rs(self, rows, cols, dtype, seed, poison=False, repeat=True, **kw):
-        from primus_turbo.zero.collectives import zero_reduce_scatter
+        from primus_zero.collective import zero_reduce_scatter
 
         R, rank = self.R, self.rank
         xs = [_data((R * rows, cols), dtype, seed + r) for r in range(R)]
@@ -132,7 +131,11 @@ class Suite:
         self.cases += 1
         # one rounding of an fp32 sum of R terms: fp32 ulps plus the output's rounding
         eps = 2.0**-8 if dtype == torch.bfloat16 else 2.0**-23
-        tol = eps * ref.abs() + R * 2.0**-23 * sum(x[rank * rows : (rank + 1) * rows].double().abs() for x in xs) + 1e-30
+        tol = (
+            eps * ref.abs()
+            + R * 2.0**-23 * sum(x[rank * rows : (rank + 1) * rows].double().abs() for x in xs)
+            + 1e-30
+        )
         err = (y.double() - ref).abs()
         if not torch.isfinite(y).all() or (err > tol).any():
             i = (err - tol).nan_to_num(float("inf")).argmax().item()
@@ -150,8 +153,8 @@ class Suite:
     def back_to_back(self, calls=16, M=512, sym=True):
         """AG, RS, A2A, zero_ag_gemm, zero_gemm_rs alternating, no host sync, chunks and queue counts
         switching, banks poisoned first."""
-        from primus_turbo.zero.collective_gemm import zero_ag_gemm, zero_gemm_rs
-        from primus_turbo.zero.collectives import zero_all_gather, zero_all_to_all, zero_reduce_scatter
+        from primus_zero.collective import zero_all_gather, zero_all_to_all, zero_reduce_scatter
+        from primus_zero.collective_gemm import zero_ag_gemm, zero_gemm_rs
 
         R, rank, g = self.R, self.rank, self.group
         N = K = 1024
@@ -167,8 +170,9 @@ class Suite:
             if kind == 0:
                 xs = [_data((M, 768), torch.bfloat16, seed + r) for r in range(R)]
                 out = self.sym((R * M, 768), torch.bfloat16) if mode == "sym" else None
-                y = zero_all_gather(xs[rank], g, out=out, chunks=chunks, num_queues=nq,
-                                    mode=None if mode == "sym" else mode)
+                y = zero_all_gather(
+                    xs[rank], g, out=out, chunks=chunks, num_queues=nq, mode=None if mode == "sym" else mode
+                )
                 work.append(("ag", torch.cat(xs), y.clone() if mode == "sym" else y, None))
             elif kind == 1:
                 xs = [_data((R * M, 640), torch.float32, seed + r) for r in range(R)]
@@ -178,8 +182,9 @@ class Suite:
             elif kind == 2:
                 xs = [_data((R * M, 384), torch.uint8, seed + r) for r in range(R)]
                 out = self.sym((R * M, 384), torch.uint8) if mode == "sym" else None
-                y = zero_all_to_all(xs[rank], g, out=out, chunks=chunks, num_queues=nq,
-                                    mode=None if mode == "sym" else mode)
+                y = zero_all_to_all(
+                    xs[rank], g, out=out, chunks=chunks, num_queues=nq, mode=None if mode == "sym" else mode
+                )
                 ref = torch.cat([xs[s][rank * M : (rank + 1) * M] for s in range(R)])
                 work.append(("a2a", ref, y.clone() if mode == "sym" else y, None))
             elif kind == 3:
@@ -200,12 +205,14 @@ class Suite:
                 if not torch.equal(y.view(torch.uint8), ref.view(torch.uint8)):
                     self.fail(f"{tag}: data differs")
             else:
-                e = ((y.double() - ref.double()).abs().max() / ref.double().abs().max().clamp_min(1e-6)).item()
+                e = (
+                    (y.double() - ref.double()).abs().max() / ref.double().abs().max().clamp_min(1e-6)
+                ).item()
                 if not e < tol:
                     self.fail(f"{tag}: rel err {e:.3g}")
 
     def graph_capture_rejected(self):
-        from primus_turbo.zero.collectives import zero_all_gather
+        from primus_zero.collective import zero_all_gather
 
         x = torch.ones(16, device="cuda")
         g = torch.cuda.CUDAGraph()
@@ -315,13 +322,17 @@ def main():
 def _torchrun(nproc, *extra):
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     cmd = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={nproc}", __file__, *extra]
-    env = {**os.environ, "PYTHONPATH": repo_root, "HSA_ENABLE_SDMA": "0"}
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(map(os.path.abspath, sys.path)),
+        "HSA_ENABLE_SDMA": "0",
+    }
     return subprocess.run(cmd, cwd=repo_root, env=env, timeout=1800).returncode
 
 
 _needs_zero = pytest.mark.skipif(
     not (torch.cuda.is_available() and is_gfx1250() and zero_collective_available()),
-    reason="the Zero* collectives need primus_turbo.zero._C and a gfx1250 GPU",
+    reason="the Zero* collectives need primus_zero._C and a gfx1250 GPU",
 )
 
 

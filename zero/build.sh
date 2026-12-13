@@ -5,7 +5,7 @@
 # See LICENSE for license information.
 ###############################################################################
 #
-# Builds primus_turbo.zero._C (zero/csrc: ZeroEP and the Zero* collective GEMMs) alone, in place,
+# Builds primus_zero._C (zero/csrc: ZeroEP and the Zero* collective GEMMs) alone, in place,
 # for gfx1250 (MI455X) or gfx950 (MI355X): GPU_ARCHS, else gfx1250. The rest of
 # Primus-Turbo must have been built once from a tree that has zero/ (MAX_JOBS=64 GPU_ARCHS=gfx1250
 # python3 setup.py build_ext --inplace): a primus_turbo.pytorch._C built before still binds the

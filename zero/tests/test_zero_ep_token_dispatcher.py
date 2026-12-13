@@ -298,7 +298,11 @@ def main():
 def _torchrun(nproc, *extra):
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     cmd = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={nproc}", __file__, *extra]
-    env = {**os.environ, "PYTHONPATH": repo_root, "HSA_ENABLE_SDMA": "0"}
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(map(os.path.abspath, sys.path)),
+        "HSA_ENABLE_SDMA": "0",
+    }
     return subprocess.run(cmd, cwd=repo_root, env=env, timeout=1800).returncode
 
 

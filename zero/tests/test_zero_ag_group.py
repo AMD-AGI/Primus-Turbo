@@ -16,12 +16,8 @@ import sys
 
 import torch
 import torch.distributed as dist
-
-from primus_turbo.zero.collective_gemm import (
-    _WORKSPACES,
-    zero_ag_gemm,
-    zero_ag_gemm_group,
-)
+from primus_zero.collective.workspace import _WORKSPACES
+from primus_zero.collective_gemm import zero_ag_gemm, zero_ag_gemm_group
 
 
 def rnd(*shape, seed, scale=1.0):

@@ -13,21 +13,12 @@ import time
 
 import pytest
 import torch
-
-from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
-
-
-def _module():
-    try:
-        import primus_turbo.zero._C.collective as module
-    except ImportError:
-        return None
-    return module
-
+from primus_zero.runtime import is_gfx950, is_gfx1250
+from primus_zero.runtime import module as _module
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and (is_gfx1250() or is_gfx950()) and _module() is not None),
-    reason="the Zero* SDMA poster needs primus_turbo.zero._C and a gfx1250 or gfx950 GPU",
+    reason="the Zero* SDMA poster needs primus_zero._C and a gfx1250 or gfx950 GPU",
 )
 
 

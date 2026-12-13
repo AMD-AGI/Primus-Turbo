@@ -33,26 +33,26 @@ A join kernel after the GEMM waits until this rank's copies have completed, so t
 group in the same stream order, as for the other fused collective GEMMs. Set ``HSA_ENABLE_SDMA=0``:
 ROCr's own SDMA copies share the engines (see ``ZeroEPPool``).
 
-The workspace, epochs and pushes are the HIP backend's (``primus_turbo.zero.collective_gemm``), so
+The workspace, epochs and pushes are the HIP backend's (``primus_zero.collective``), so
 the two backends may be mixed on one group.
 """
 
 import torch
 import torch.distributed as dist
+from primus_zero.collective import get_zero_pusher
+from primus_zero.collective.pusher import DEFAULT_NUM_QUEUES
+from primus_zero.collective.workspace import (
+    AG_FLAG_REGION,
+    AG_HEAD_FLAG_REGION,
+    MAX_CHUNKS,
+    RS_FLAG_REGION,
+)
+from primus_zero.runtime import available as zero_collective_available
 
 from primus_turbo.flydsl.fused_collective_gemm.gfx1250 import ag_gemm_kernel as _ag
 from primus_turbo.flydsl.fused_collective_gemm.gfx1250 import gemm_rs_kernel as _rs
 from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import _as_ptr
 from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_nt_tile import EB, resolve_lds_cosched
-from primus_turbo.zero.collective_gemm import (
-    AG_FLAG_REGION,
-    AG_HEAD_FLAG_REGION,
-    DEFAULT_NUM_QUEUES,
-    MAX_CHUNKS,
-    RS_FLAG_REGION,
-    get_zero_pusher,
-    zero_collective_available,
-)
 
 __all__ = ["zero_ag_gemm", "zero_collective_available", "zero_gemm_rs"]
 

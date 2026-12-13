@@ -16,13 +16,8 @@ import sys
 
 import torch
 import torch.distributed as dist
-
-from primus_turbo.zero.collective_gemm import (
-    _WORKSPACES,
-    zero_a2a_gemm,
-    zero_gemm_a2a,
-    zero_gemm_rs,
-)
+from primus_zero.collective.workspace import _WORKSPACES
+from primus_zero.collective_gemm import zero_a2a_gemm, zero_gemm_a2a, zero_gemm_rs
 
 
 def gather(x):

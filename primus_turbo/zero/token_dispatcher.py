@@ -8,15 +8,15 @@ from typing import Optional
 
 import torch
 import torch.distributed as dist
-
-from primus_turbo.pytorch.modules.moe.token_dispatcher import TokenDispatcher
-from primus_turbo.zero.ep import (
+from primus_zero.ep import (
     ZeroEPPool,
     zero_ep_combine_final,
     zero_ep_combine_post,
     zero_ep_dispatch_post,
     zero_ep_dispatch_wait,
 )
+
+from primus_turbo.pytorch.modules.moe.token_dispatcher import TokenDispatcher
 
 __all__ = ["ZeroEPTokenDispatcher"]
 

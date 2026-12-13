@@ -18,22 +18,13 @@ write fails.
 
 import pytest
 import torch
-
-from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
-from primus_turbo.zero.collective_gemm import MAX_CHUNKS
-
-
-def _module(sub: str = "collective"):
-    try:
-        import primus_turbo.zero._C as ext
-    except ImportError:
-        return None
-    return getattr(ext, sub)
-
+from primus_zero.collective.workspace import MAX_CHUNKS
+from primus_zero.runtime import is_gfx950, is_gfx1250
+from primus_zero.runtime import module as _module
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and (is_gfx1250() or is_gfx950()) and _module() is not None),
-    reason="the Zero* GEMMs need primus_turbo.zero._C and a gfx1250 or gfx950 GPU",
+    reason="the Zero* GEMMs need primus_zero._C and a gfx1250 or gfx950 GPU",
 )
 
 # the compiled geometries per architecture; test_tiles_compiled fails when they change
@@ -97,7 +88,7 @@ def test_tiles_compiled():
     ],
 )
 def test_gemm(tile, M, N, K):
-    from primus_turbo.zero.collective_gemm import zero_gemm
+    from primus_zero.gemm import zero_gemm
 
     _skip_unless_fits(tile, M, K)
     a = _randn(M, K, seed=1)
@@ -110,7 +101,7 @@ def test_gemm(tile, M, N, K):
 @pytest.mark.parametrize("tile", TILES, ids=TILE_IDS)
 @pytest.mark.parametrize("group_m", [1, 3, 16, 64])
 def test_gemm_group_m(tile, group_m):
-    from primus_turbo.zero.collective_gemm import zero_gemm
+    from primus_zero.gemm import zero_gemm
 
     M, N, K = 2560, 1280, 256
     a = _randn(M, K, seed=3)
@@ -122,7 +113,7 @@ def test_gemm_group_m(tile, group_m):
 
 def test_gemm_back_to_back():
     """Many launches queued without a host sync, each on fresh operands."""
-    from primus_turbo.zero.collective_gemm import zero_gemm
+    from primus_zero.gemm import zero_gemm
 
     M, N, K = 1024, 1024, 512
     work = []

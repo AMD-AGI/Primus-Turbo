@@ -22,8 +22,7 @@ import time
 import pytest
 import torch
 import torch.distributed as dist
-
-from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
+from primus_zero.runtime import is_gfx950, is_gfx1250
 
 POISON = 0xA5
 
@@ -55,13 +54,14 @@ def _check(got, want, what):
 
 
 def run(iters):
-    from primus_turbo.zero import collective_gemm as zc
+    from primus_zero.collective import get_zero_pusher
+    from primus_zero.collective import workspace as zc
 
     rank, R = dist.get_rank(), dist.get_world_size()
     group = dist.group.WORLD
     chunks, chunk = 4, (3 << 20) + 4096  # pieces just under 3 MiB, odd sizes: one COPY each on gfx950
     per_src = chunks * chunk
-    pusher = zc.get_zero_pusher(group, R * per_src)
+    pusher = get_zero_pusher(group, R * per_src)
     ws = pusher.ws
     peers = pusher.peers
     region = zc.AG_FLAG_REGION
@@ -177,7 +177,11 @@ def main():
 def _torchrun(nproc):
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     cmd = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={nproc}", __file__]
-    env = {**os.environ, "PYTHONPATH": root, "HSA_ENABLE_SDMA": "0"}
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(map(os.path.abspath, sys.path)),
+        "HSA_ENABLE_SDMA": "0",
+    }
     return subprocess.run(cmd, cwd=root, env=env, timeout=600).returncode
 
 

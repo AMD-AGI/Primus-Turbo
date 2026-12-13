@@ -23,8 +23,7 @@ import sys
 
 import torch
 import torch.distributed as dist
-
-from primus_turbo.zero.collective_gemm import zero_ag_gemm, zero_gemm_rs
+from primus_zero.collective_gemm import zero_ag_gemm, zero_gemm_rs
 
 DSV3 = dict(heads=128, cq=1536, ckv=512, dn=128, dr=64, dv=128)
 MODELS = {"deepseek-v3": DSV3, "kimi-k2": dict(DSV3, heads=64)}
@@ -87,8 +86,8 @@ def main():
                 a, w, out = rnd(M, K), rnd(N, K), bf16(n * M, N)
                 op = lambda parts, a=a, w=w, out=out: zero_ag_gemm(a, w, g, out=out, parts=parts)
                 ops.append(op)
-                rows.append((name, M, N, K, [timeit(lambda: op(p), g) for p in ("all", "gemm", "comm")]))
-            pairs[1] = timeit(lambda: (ops[0]("all"), ops[1]("all")), g)
+                rows.append((name, M, N, K, [timeit(lambda: op(p), g) for p in ("all", "gemm", "comm")]))  # noqa: B023
+            pairs[1] = timeit(lambda: (ops[0]("all"), ops[1]("all")), g)  # noqa: B023
             # RS: d_q_latent (N = cq) and d_kv_latent (N = ckv) of the whole sequence, reduce-scattered
             ops = []
             for name, N, K in (
@@ -98,8 +97,8 @@ def main():
                 a, w, out = rnd(seq, K), rnd(N, K), bf16(M, N)
                 op = lambda parts, a=a, w=w, out=out: zero_gemm_rs(a, w, g, out=out, parts=parts)
                 ops.append(op)
-                rows.append((name, seq, N, K, [timeit(lambda: op(p), g) for p in ("all", "gemm", "comm")]))
-            pairs[3] = timeit(lambda: (ops[0]("all"), ops[1]("all")), g)
+                rows.append((name, seq, N, K, [timeit(lambda: op(p), g) for p in ("all", "gemm", "comm")]))  # noqa: B023
+            pairs[3] = timeit(lambda: (ops[0]("all"), ops[1]("all")), g)  # noqa: B023
             if g.rank() == 0:
                 for i, (name, m, N, K, t) in enumerate(rows):
                     pair = f"{pairs[i]:>9.1f}" if i in pairs else ""
