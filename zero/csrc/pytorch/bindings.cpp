@@ -4,16 +4,20 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// primus_turbo.zero._C: ZeroEP and the Zero* collective GEMMs. An extension of its own, built for
-// one of gfx1250 and gfx950, so zero/build.sh rebuilds it without the rest of Primus-Turbo.
+// primus_zero._C: ZeroEP, the Zero* SDMA collectives, the Zero GEMM tile and the Zero* collective
+// GEMMs, one submodule each. Built for one of gfx1250 and gfx950.
 
 #include <torch/extension.h>
 
 #include "zero_collective.hpp"
+#include "zero_collective_gemm.hpp"
 #include "zero_ep.hpp"
+#include "zero_gemm.hpp"
 
 namespace zero_collective = primus_turbo::pytorch::zero_collective;
 namespace zero_ep         = primus_turbo::pytorch::zero_ep;
+namespace zero_gemm       = primus_turbo::pytorch::zero_gemm;
+namespace zero_cgemm      = primus_turbo::pytorch::zero_collective_gemm;
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // ********* ZeroEP (SDMA expert-parallel dispatch) *********
@@ -44,9 +48,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_static("arch", &zero_ep::Engine::arch)
         .def_static("rows_uncached", &zero_ep::Engine::rows_uncached);
 
-    // ********* Zero* collective GEMMs (device-issued SDMA pushes) *********
+    // ********* Zero* SDMA collectives (device-issued SDMA pushes) *********
     auto collective_module =
-        m.def_submodule("collective", "Zero* collective GEMMs: SDMA pushes posted by the GPU");
+        m.def_submodule("collective", "Zero* collectives: SDMA pushes posted by the GPU");
     pybind11::class_<zero_collective::Poster>(collective_module, "Poster")
         .def(pybind11::init<const std::string &, int64_t, int64_t>(), pybind11::arg("owner"),
              pybind11::arg("num_queues"), pybind11::arg("first_engine") = 0)
@@ -79,31 +83,38 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                           pybind11::arg("epoch"), pybind11::arg("slot_bytes"),
                           pybind11::arg("num_ranks"), pybind11::arg("rank"),
                           pybind11::arg("chunks"), pybind11::arg("num_blocks"));
-    collective_module.def("gemm_tiles", &zero_collective::gemm_tiles);
-    collective_module.def("gemm", &zero_collective::gemm, pybind11::arg("a"), pybind11::arg("b"),
-                          pybind11::arg("c"), pybind11::arg("tile"));
-    collective_module.def(
-        "ag_gemm", &zero_collective::ag_gemm, pybind11::arg("a"), pybind11::arg("b"),
+
+    // ********* Zero GEMM tile *********
+    auto gemm_module = m.def_submodule("gemm", "Zero GEMM tile: plain and weight-gradient GEMMs");
+    gemm_module.def("gemm_tiles", &zero_gemm::gemm_tiles);
+    gemm_module.def("gemm", &zero_gemm::gemm, pybind11::arg("a"), pybind11::arg("b"),
+                    pybind11::arg("c"), pybind11::arg("tile"));
+    gemm_module.def("gemm_wgrad", &zero_gemm::gemm_wgrad, pybind11::arg("a"), pybind11::arg("b"),
+                    pybind11::arg("dw"), pybind11::arg("split"), pybind11::arg("workspace"),
+                    pybind11::arg("counters"), pybind11::arg("segments") = std::vector<int64_t>{});
+
+    // ********* Zero* collective GEMMs (GEMM tiles fused with the SDMA pushes) *********
+    auto collective_gemm_module =
+        m.def_submodule("collective_gemm", "Zero* collective GEMMs: AG/RS/A2A fused with GEMM");
+    collective_gemm_module.def(
+        "ag_gemm", &zero_cgemm::ag_gemm, pybind11::arg("a"), pybind11::arg("b"),
         pybind11::arg("out"), pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("epoch"),
         pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
         pybind11::arg("seg_swizzle"), pybind11::arg("tile"));
-    collective_module.def("gemm_rs", &zero_collective::gemm_rs, pybind11::arg("a"),
-                          pybind11::arg("b"), pybind11::arg("out"), pybind11::arg("stage"),
-                          pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("counters"),
-                          pybind11::arg("epoch"), pybind11::arg("num_ranks"), pybind11::arg("rank"),
-                          pybind11::arg("chunks"), pybind11::arg("tile"),
-                          pybind11::arg("first_tile") = 0, pybind11::arg("num_tiles") = 0);
-    collective_module.def("a2a_gemm", &zero_collective::a2a_gemm, pybind11::arg("a"),
-                          pybind11::arg("b"), pybind11::arg("out"), pybind11::arg("bank"),
-                          pybind11::arg("flags"), pybind11::arg("epoch"),
-                          pybind11::arg("num_ranks"), pybind11::arg("rank"),
-                          pybind11::arg("chunks"), pybind11::arg("stagger"), pybind11::arg("tile"));
-    collective_module.def("gemm_a2a", &zero_collective::gemm_a2a, pybind11::arg("a"),
-                          pybind11::arg("b"), pybind11::arg("out"), pybind11::arg("stage"),
-                          pybind11::arg("counters"), pybind11::arg("num_ranks"),
-                          pybind11::arg("rank"), pybind11::arg("chunks"), pybind11::arg("tile"));
-    collective_module.def("gemm_wgrad", &zero_collective::gemm_wgrad, pybind11::arg("a"),
-                          pybind11::arg("b"), pybind11::arg("dw"), pybind11::arg("split"),
-                          pybind11::arg("workspace"), pybind11::arg("counters"),
-                          pybind11::arg("segments") = std::vector<int64_t>{});
+    collective_gemm_module.def(
+        "gemm_rs", &zero_cgemm::gemm_rs, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("stage"), pybind11::arg("bank"), pybind11::arg("flags"),
+        pybind11::arg("counters"), pybind11::arg("epoch"), pybind11::arg("num_ranks"),
+        pybind11::arg("rank"), pybind11::arg("chunks"), pybind11::arg("tile"),
+        pybind11::arg("first_tile") = 0, pybind11::arg("num_tiles") = 0);
+    collective_gemm_module.def(
+        "a2a_gemm", &zero_cgemm::a2a_gemm, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("epoch"),
+        pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
+        pybind11::arg("stagger"), pybind11::arg("tile"));
+    collective_gemm_module.def("gemm_a2a", &zero_cgemm::gemm_a2a, pybind11::arg("a"),
+                               pybind11::arg("b"), pybind11::arg("out"), pybind11::arg("stage"),
+                               pybind11::arg("counters"), pybind11::arg("num_ranks"),
+                               pybind11::arg("rank"), pybind11::arg("chunks"),
+                               pybind11::arg("tile"));
 }

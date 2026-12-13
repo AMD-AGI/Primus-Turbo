@@ -10,7 +10,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 
-#include "primus_turbo/macros.h"
+#include "runtime/macros.h"
 
 namespace primus_turbo::pytorch::zero_ep {
 

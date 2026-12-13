@@ -4,16 +4,16 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// Minimal check of the SDMA packets and kernel-driven user queues of zero/csrc/sdma on one link,
-// with no torch: a kernel on GPU `src` writes COPY_LINEAR packets (one per row) into queues on the
-// engine KFD recommends for the src -> dst link, then per queue a FENCE and an ATOMIC add64 into
-// words on GPU dst and a FENCE into a word of its own, advances the write pointer and rings the
-// doorbell, and spins on its own word. The host then checks every row and word. A second kernel
+// Minimal check of the SDMA packets and kernel-driven user queues of zero/csrc/runtime/sdma on one
+// link, with no torch: a kernel on GPU `src` writes COPY_LINEAR packets (one per row) into queues
+// on the engine KFD recommends for the src -> dst link, then per queue a FENCE and an ATOMIC add64
+// into words on GPU dst and a FENCE into a word of its own, advances the write pointer and rings
+// the doorbell, and spins on its own word. The host then checks every row and word. A second kernel
 // checks POLL_REGMEM: the engine holds a FENCE until the kernel stores the polled value.
 //
 // Build in the container from the repository root (gfx950; gfx1250 with -DPRIMUS_TURBO_GFX1250
 // --offload-arch=gfx1250), HSAKMT = the ROCm lib directory holding libhsakmt.a:
-//   hipcc -O2 -std=c++20 --offload-arch=gfx950 -DPRIMUS_TURBO_GFX950 -Izero/csrc -Icsrc/include \
+//   hipcc -O2 -std=c++20 --offload-arch=gfx950 -DPRIMUS_TURBO_GFX950 -Izero/csrc \
 //       zero/tests/sdma_smoke.cu -L$HSAKMT -l:libhsakmt.a -L$HSAKMT/rocm_sysdeps/lib \
 //       -Wl,-rpath,$HSAKMT/rocm_sysdeps/lib -ldrm -ldrm_amdgpu -lnuma -o /tmp/sdma_smoke
 //   HSA_ENABLE_SDMA=0 /tmp/sdma_smoke <src gpu> <dst gpu> [rows] [row bytes] [queues] [engine]
@@ -32,8 +32,8 @@
 // rows = 0 skips the row copies (signals only); engine -1 (default) = the link's, or a comma
 // list of engines for the queues.
 
-#include "sdma/sdma_queue.cuh"
-#include "sdma/sys_sync.cuh"
+#include "runtime/sdma/sdma_queue.cuh"
+#include "runtime/sync/sys_sync.cuh"
 
 #include <cstdio>
 #include <cstdlib>

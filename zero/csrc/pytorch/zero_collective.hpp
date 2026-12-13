@@ -67,51 +67,6 @@ void reduce(int64_t own, int64_t bank, const at::Tensor &out, int64_t flags, int
             int64_t slot_bytes, int64_t num_ranks, int64_t rank, int64_t chunks,
             int64_t num_blocks);
 
-// The Zero* GEMMs on the current stream, bf16 in and out, b [N, K]. `tile` is
-// [tile_m, tile_n, tile_k, warps_m, warps_n, group_m]; the first four or five must be one of
-// gemm_tiles(). bank, flags and counters are device addresses in the caller's symmetric heap
-// (0: none); see collective/zero_collective.h for what each op reads and writes.
-
-// [tile_m, tile_n, tile_k, warps_m, warps_n] of each compiled tile, the default first.
-std::vector<std::vector<int64_t>> gemm_tiles();
-
-// c [M, N] = a [M, K] @ b^T.
-void gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &c,
-          const std::vector<int64_t> &tile);
-
-// out [R * M, N] = all_gather(a [M, K]) @ b^T, the peers' rows from `bank`.
-void ag_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,
-             int64_t flags, int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
-             bool seg_swizzle, const std::vector<int64_t> &tile);
-
-// out [M, N] = this rank's rows of reduce_scatter(a [R * M, K] @ b^T); the peers' rows go to
-// `stage` [(R - 1) * M, N] (unused when R == 1), their partials of these rows come from `bank`.
-void gemm_rs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
-             const std::optional<at::Tensor> &stage, int64_t bank, int64_t flags, int64_t counters,
-             int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
-             const std::vector<int64_t> &tile, int64_t first_tile = 0, int64_t num_tiles = 0);
-
-// out [M, N] = a2a(a [R * M, K]) @ b [N, R * K]^T, the peers' columns from `bank`.
-void a2a_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,
-              int64_t flags, int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
-              bool stagger, const std::vector<int64_t> &tile);
-
-// a [M, K] @ b [R * N, K]^T: the own columns into out [R * M, N] at row rank * M, the peers' into
-// `stage` [(R - 1) * M, N] (unused when R == 1).
-void gemm_a2a(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
-              const std::optional<at::Tensor> &stage, int64_t counters, int64_t num_ranks,
-              int64_t rank, int64_t chunks, const std::vector<int64_t> &tile);
-
-// dw [M, N] = a^T @ b, a [K, M], b [K, N] (bf16, unit column stride), on `split` K slices; split >
-// 1 needs `workspace` (fp32, split * tiles * 65536) and `counters` (int64, one per 256 x 256 tile,
-// zero). gfx950 only.
-// `segments` (data pointers, each a matrix shaped and strided as a): a is their columns side by
-// side.
-void gemm_wgrad(const at::Tensor &a, const at::Tensor &b, const at::Tensor &dw, int64_t split,
-                const std::optional<at::Tensor> &workspace,
-                const std::optional<at::Tensor> &counters,
-                const std::vector<int64_t>      &segments = {});
-
 // The architecture the extension is built for ("gfx1250" / "gfx950"), the most bytes one
 // COPY_LINEAR moves, the KFD node of a HIP device, the SDMA engine KFD recommends for the link
 // from node to peer (-1: none) and the node's number of SDMA engines.

@@ -6,7 +6,7 @@
 # 2. pre-commit install(the first time you download the repo, it will be cached for future use)
 
 # Vendored copies kept byte-identical to upstream.
-exclude: ^zero/csrc/hipkittens/
+exclude: ^zero/third_party/hipkittens/
 
 repos:
   - repo: local

@@ -23,12 +23,12 @@ from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 from primus_turbo.zero.collective_gemm import MAX_CHUNKS
 
 
-def _module():
+def _module(sub: str = "collective"):
     try:
-        import primus_turbo.zero._C.collective as module
+        import primus_turbo.zero._C as ext
     except ImportError:
         return None
-    return module
+    return getattr(ext, sub)
 
 
 pytestmark = pytest.mark.skipif(
@@ -76,7 +76,7 @@ def _skip_unless_fits(tile, M, K):
 
 
 def test_tiles_compiled():
-    assert [tuple(t) for t in _module().gemm_tiles()] == TILES
+    assert [tuple(t) for t in _module("gemm").gemm_tiles()] == TILES
 
 
 # ---- the tile alone ----
@@ -146,7 +146,7 @@ def test_gemm_back_to_back():
 def test_gemm_rejects(M, N, K, tile, match):
     a, b = _randn(M, K, seed=5), _randn(N, K, seed=6)
     with pytest.raises(RuntimeError, match=match):
-        _module().gemm(a, b, _nan(M, N), [*tile, 16])
+        _module("gemm").gemm(a, b, _nan(M, N), [*tile, 16])
 
 
 # ---- ZeroAG / ZeroRS launches over a hand-filled bank ----
@@ -176,7 +176,7 @@ def test_ag_gemm_bank(tile, R, rank, chunks, seg_swizzle, epoch):
             bank[src * M : (src + 1) * M] = rows[src]
     flags = _flags(R, chunks, epoch)
     out = _nan(R * M, N)
-    _module().ag_gemm(
+    _module("collective_gemm").ag_gemm(
         rows[rank],
         b,
         out,
@@ -212,7 +212,7 @@ def test_gemm_rs_bank(tile, R, rank, chunks, epoch):
     counters = torch.zeros(chunks, dtype=torch.int64, device="cuda")
     stage = _nan((R - 1) * M, N) if R > 1 else None
     out = _nan(M, N)
-    _module().gemm_rs(
+    _module("collective_gemm").gemm_rs(
         a,
         b,
         out,
@@ -246,7 +246,9 @@ def test_gemm_rs_no_counters():
     bank = torch.zeros(R * M, N, dtype=torch.bfloat16, device="cuda")
     out, stage = _nan(M, N), _nan(M, N)
     flags = _flags(R, chunks, 0)
-    _module().gemm_rs(a, b, out, stage, bank.data_ptr(), flags.data_ptr(), 0, 0, R, rank, chunks, [*tile, 16])
+    _module("collective_gemm").gemm_rs(
+        a, b, out, stage, bank.data_ptr(), flags.data_ptr(), 0, 0, R, rank, chunks, [*tile, 16]
+    )
     torch.cuda.synchronize()
     full = a.float() @ b.float().t()
     _assert_close(out, full[:M], "gemm_rs no counters")

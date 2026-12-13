@@ -5,7 +5,7 @@
  **************************************************************************************************/
 
 // The SDMA poster of the Zero* collective GEMMs, for gfx1250 and gfx950 alike (the packets, the
-// engines' and CUs' memory ordering and the largest COPY_LINEAR come from sdma/<arch>/).
+// engines' and CUs' memory ordering and the largest COPY_LINEAR come from runtime/*/<arch>/).
 //
 // One post: a kernel with one block per SDMA queue. Block i waits until its engine finished the
 // previous post (the FENCE that ends every post writes the post's sequence number into done[i];
@@ -31,8 +31,8 @@
 // call's bumps. Flags raised by peers can be, hence at-least polls on them.
 #include "collective/zero_collective.h"
 
-#include "sdma/sdma_queue.cuh"
-#include "sdma/sys_sync.cuh"
+#include "runtime/sdma/sdma_queue.cuh"
+#include "runtime/sync/sys_sync.cuh"
 
 #include <algorithm>
 #include <memory>

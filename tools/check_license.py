@@ -26,7 +26,7 @@ SKIP_RELATIVE_PATHS = {
 
 # Vendored copies kept byte-identical to upstream.
 SKIP_RELATIVE_DIRS = {
-    Path("zero/csrc/hipkittens"),
+    Path("zero/third_party/hipkittens"),
 }
 
 SKIP_DIR_NAMES = {

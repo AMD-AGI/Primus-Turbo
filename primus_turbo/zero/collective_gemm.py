@@ -89,16 +89,17 @@ GFX1250_NUM_QUEUES = 8
 MAX_CHUNKS = 64
 
 
-def _module():
+def _module(sub: str = "collective"):
+    """The submodule `sub` of primus_turbo.zero._C: collective, gemm or collective_gemm."""
     try:
-        import primus_turbo.zero._C.collective as module
+        import primus_turbo.zero._C as ext
     except ImportError:
         return None
-    return module
+    return getattr(ext, sub)
 
 
-def _require_module():
-    module = _module()
+def _require_module(sub: str = "collective"):
+    module = _module(sub)
     if module is None:
         raise RuntimeError(
             "the Zero* collective GEMMs need primus_turbo.zero._C (zero/build.sh, gfx1250 or gfx950)"
@@ -511,7 +512,7 @@ def get_zero_pusher(group, bank_bytes: int, num_queues: Optional[int] = DEFAULT_
 
 def gemm_tiles() -> list:
     """``(tile_m, tile_n, tile_k, warps_m, warps_n)`` of each compiled tile, the default first."""
-    return [tuple(t) for t in _require_module().gemm_tiles()]
+    return [tuple(t) for t in _require_module("gemm").gemm_tiles()]
 
 
 def _tile(tile: Optional[Sequence[int]], group_m: int) -> list:
@@ -548,7 +549,7 @@ def zero_gemm(
     a, b = _check_operands(a, b)
     if out is None:
         out = torch.empty(a.shape[0], b.shape[0], dtype=a.dtype, device=a.device)
-    _require_module().gemm(a, b, out, _tile(tile, group_m))
+    _require_module("gemm").gemm(a, b, out, _tile(tile, group_m))
     return out
 
 
@@ -606,7 +607,9 @@ def zero_gemm_wgrad(
     ws = counters = None
     if split > 1:
         ws, counters = _wgrad_workspace(split, (M // 256) * (N // 256), a.device)
-    _require_module().gemm_wgrad(a, b, out, split, ws, counters, [t.data_ptr() for t in segs] if segs else [])
+    _require_module("gemm").gemm_wgrad(
+        a, b, out, split, ws, counters, [t.data_ptr() for t in segs] if segs else []
+    )
     return out
 
 
@@ -699,7 +702,7 @@ def zero_ag_gemm(
     if parts != "gemm":
         pusher.push(a.data_ptr(), 0, M // chunks * K * EB, chunks, rank * M * K * EB, AG_FLAG_REGION)
     if parts != "comm":
-        _require_module().ag_gemm(
+        _require_module("collective_gemm").ag_gemm(
             a,
             b,
             out,
@@ -774,7 +777,7 @@ def zero_ag_gemm_group(
             )
     if parts != "comm":
         for a, b, out, M, N, K, off, base in entries:
-            _require_module().ag_gemm(
+            _require_module("collective_gemm").ag_gemm(
                 a,
                 b,
                 out,
@@ -866,13 +869,13 @@ def zero_gemm_rs(
             tile,
         )
         if wgrad is None:
-            _require_module().gemm_rs(*args)
+            _require_module("collective_gemm").gemm_rs(*args)
         else:
             peer_tiles = (R - 1) * (M // tile_m) * ((N + tile_n - 1) // tile_n)
             if peer_tiles:
-                _require_module().gemm_rs(*args, first_tile=0, num_tiles=peer_tiles)
+                _require_module("collective_gemm").gemm_rs(*args, first_tile=0, num_tiles=peer_tiles)
             zero_gemm_wgrad(wgrad[0], wgrad[1], out=wgrad[2])
-            _require_module().gemm_rs(*args, first_tile=peer_tiles, num_tiles=0)
+            _require_module("collective_gemm").gemm_rs(*args, first_tile=peer_tiles, num_tiles=0)
     if parts != "gemm":
         pusher.join()
     return out
@@ -941,7 +944,7 @@ def zero_gemm_rs_group(
                 counter_slot=slot,
             )
     if parts != "comm":
-        mod = _require_module()
+        mod = _require_module("collective_gemm")
         for slot, e in enumerate(entries):
             e["args"] = (
                 e["a"],
@@ -1047,7 +1050,7 @@ def zero_a2a_gemm(
             order_rot=[(rank - p) % R - 1 for p in pusher.peers] if stagger else None,
         )
     if parts != "comm":
-        _require_module().a2a_gemm(
+        _require_module("collective_gemm").a2a_gemm(
             a,
             b,
             out,
@@ -1162,7 +1165,7 @@ def zero_gemm_a2a(
                 GEMM_A2A_FLAG_REGION,
             )
     if parts != "comm":
-        _require_module().gemm_a2a(
+        _require_module("collective_gemm").gemm_a2a(
             a,
             b,
             out,

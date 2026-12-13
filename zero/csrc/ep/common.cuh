@@ -12,8 +12,9 @@
 
 #include "ep/zero_ep.h"
 
-#include "sdma/arch.cuh"
-#include "sdma/sdma_queue.cuh"
+#include "runtime/arch/arch.cuh"
+#include "runtime/sdma/sdma_queue.cuh"
+#include "runtime/sync/sys_sync.cuh"
 
 namespace primus_turbo::zero_ep {
 
@@ -207,15 +208,6 @@ __device__ __forceinline__ uint64_t arrive_peer(const Args &a, int g, int i) {
     return a.ssig_peer[g] + ((uint64_t) a.me * kMaxQueues + i) * 8;
 }
 
-__device__ __forceinline__ uint64_t load_sys(const uint64_t *p) {
-    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-}
-__device__ __forceinline__ uint32_t load_sys(const uint32_t *p) {
-    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-}
-__device__ __forceinline__ void store_sys(uint64_t *p, uint64_t v) {
-    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-}
 // Back off in spin loops: a waiting kernel otherwise takes issue cycles from the GEMM on its CUs.
 __device__ __forceinline__ void spin_pause() {
     __builtin_amdgcn_s_sleep(8);

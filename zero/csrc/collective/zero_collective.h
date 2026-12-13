@@ -4,9 +4,10 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// Zero* collective GEMMs (gfx1250): the SDMA copy engines move the collective's data between the
-// ranks, and the GPU writes their packets into user-mode queues itself, so neither the host nor a
-// CU copies a byte and nothing waits on the host. A small kernel ahead of the GEMM on the same
+// The Zero* SDMA collective layer, under the collective GEMMs (collective_gemm/) and the standalone
+// collectives: the SDMA copy engines move the collective's data between the ranks, and the GPU
+// writes their packets into user-mode queues itself, so neither the host nor a CU copies a byte and
+// nothing waits on the host. A small kernel ahead of the GEMM on the same
 // stream posts one push: `chunks` pieces of `chunk_bytes` to each peer, each piece followed by a
 // FENCE that writes the call's flag value into the peer's flag of that piece. With polls, the
 // copies of piece c first wait in the engine (POLL_REGMEM) until a GEMM tile counter reaches the
@@ -165,120 +166,5 @@ struct QueueState {
     uint32_t done;
 };
 std::vector<QueueState> queue_state(const Poster *poster);
-
-// ---- The GEMMs (HIP, HipKittens gfx1250 rung 12; zero/csrc/gemm) ----
-//
-// bf16 in and out, fp32 accumulation, row-major, C = A @ B^T with B [N, K]. One workgroup per
-// tile_m x tile_n tile. Shapes: M a multiple of tile_m, K of 8, N even.
-
-struct GemmTile {
-    int tile_m = 256, tile_n = 256, tile_k = 128, warps_m = 2, warps_n = 4;
-    int group_m = 16; // m-blocks per GROUP_M super-tile of the launch order
-};
-
-// The compiled tile geometries (group_m is free).
-std::vector<GemmTile> gemm_tiles();
-
-// c [M, N] = a [M, K] @ b [N, K]^T.
-void gemm(const void *a, const void *b, void *c, int M, int N, int K, const GemmTile &tile,
-          hipStream_t stream);
-
-// ZeroAG + GEMM: out [R * M, N] = all_gather(a) @ b^T, rank-major rows. Rank src's rows arrive in
-// this rank's bank at row src * M in `chunks` pieces (post: chunk_bytes = M / chunks rows), piece
-// (src, c) followed by its flag at flags[src * kMaxChunks + c]; a tile on rank src's piece c waits
-// until that flag is at least `epoch` (0: no waiting, for benchmarks).
-struct AgGemmArgs {
-    const void     *a;    // [M, K] this rank's rows
-    const void     *b;    // [N, K]
-    void           *out;  // [R * M, N]
-    const void     *bank; // [R * M, K]
-    const uint64_t *flags;
-    uint64_t        epoch;
-    int             M, N, K, R, rank, chunks;
-    bool            seg_swizzle; // GROUP_M super-tiles inside each arrival segment
-};
-void ag_gemm(const AgGemmArgs &args, const GemmTile &tile, hipStream_t stream);
-
-// GEMM + ZeroRS: out [M, N] = this rank's rows of the sum over ranks of a @ b^T. Rows reduced on
-// rank rank + 1 + s go to stage slot s; the tiles of row chunk c (M / chunks rows) of every peer
-// add 1 each to counters[c] once visible at system scope (a post gated on counters copies the
-// chunk). The partial of rank src arrives in this rank's bank at row src * M, chunk c followed by
-// its flag at flags[src * kMaxChunks + c]; an own tile of chunk c waits until those flags are at
-// least `epoch` (0: no waiting) and adds the partials.
-struct RsGemmArgs {
-    const void     *a;     // [R * M, K]
-    const void     *b;     // [N, K]
-    void           *out;   // [M, N]
-    void           *stage; // [(R - 1) * M, N]
-    const void     *bank;  // [R * M, N]
-    const uint64_t *flags;
-    uint64_t       *counters; // [chunks]; nullptr: no counting
-    uint64_t        epoch;
-    int             M, N, K, R, rank, chunks;
-    // gfx950: launch only the schedule's tiles [first_tile, first_tile + num_tiles) (num_tiles 0:
-    // to the end), e.g. the peer tiles, then other work, then the own tiles. gfx1250: whole
-    // launches.
-    int first_tile = 0, num_tiles = 0;
-};
-void gemm_rs(const RsGemmArgs &args, const GemmTile &tile, hipStream_t stream);
-
-// ZeroA2A + GEMM (Ulysses, attention out -> o_proj): out [M, N] = A @ b^T with A [M, R * K] whose
-// columns [src * K, (src + 1) * K) are rank src's a rows [rank * M, (rank + 1) * M). Rank src's
-// rows arrive in this rank's bank at row src * M (a [M, K] block per source) in `chunks` pieces of
-// M / chunks rows, piece (src, c) followed by its flag at flags[src * kMaxChunks + c]. A tile walks
-// K from its own source's columns on and waits for a peer's piece just before its first K block of
-// that source (0 epoch: no waiting). K a multiple of tile_k. Chunk c is row blocks
-// [ceil(c B / chunks), ceil((c + 1) B / chunks)) (B = M / tile_m, chunks <= B).
-// stagger: chunk c's tiles visit the peers in the order rank + 1 + (c + i) mod (R - 1), i = 0, 1,
-// ... after the own segment, so that at each K step the tiles of R - 1 consecutive chunks need R -
-// 1 different peers; Push::per_link sends each link's pieces in that order.
-struct A2aGemmArgs {
-    const void     *a;    // [R * M, K] this rank's columns, row block d bound for rank d
-    const void     *b;    // [N, R * K]
-    void           *out;  // [M, N]
-    const void     *bank; // [R * M, K]
-    const uint64_t *flags;
-    uint64_t        epoch;
-    int             M, N, K, R, rank, chunks;
-    bool            stagger;
-};
-void a2a_gemm(const A2aGemmArgs &args, const GemmTile &tile, hipStream_t stream);
-
-// GEMM + ZeroA2A (Ulysses, qkv_proj -> attention in): C = a @ b^T [M, R * N]; rank d gets columns
-// [d * N, (d + 1) * N) of every rank's C, out [R * M, N] with rank src's rows at src * M. Columns
-// bound for rank rank + 1 + s go to stage slot s ([M, N]); the tiles of row chunk c (M / chunks
-// rows) of every peer add 1 each to counters[c] once visible at system scope (a post gated on
-// counters copies the chunk into the peer's bank). The own columns go to out directly; the peers'
-// rows are copied from the bank into out by the engines.
-struct GemmA2aArgs {
-    const void *a;        // [M, K]
-    const void *b;        // [R * N, K]
-    void       *out;      // [R * M, N]
-    void       *stage;    // [(R - 1) * M, N]
-    uint64_t   *counters; // [chunks]; nullptr: no counting
-    int         M, N, K, R, rank, chunks;
-};
-void gemm_a2a(const GemmA2aArgs &args, const GemmTile &tile, hipStream_t stream);
-
-// Weight gradient: dw [M, N] = a^T @ b with a [K, M] and b [K, N] (K the tokens), rows lda / ldb /
-// ldd elements apart (multiples of 8), M and N multiples of 256, K of 64. K is cut into `split`
-// slices, one workgroup per (256 x 256 tile, slice); with split > 1 the slices leave fp32 partials
-// in `workspace` (split * tiles * 256 KiB) and count on `counters` (one per tile, zero before the
-// first launch; the launch leaves them zero). gfx950 only.
-struct WgradArgs {
-    const void *a;
-    const void *b;
-    void       *dw;
-    int64_t     lda, ldb, ldd;
-    int         M, N, K, split;
-    float      *workspace;
-    uint64_t   *counters;
-    // seg_cols > 0: a is M / seg_cols segments of [K, seg_cols] (rows lda apart), columns
-    // [s * seg_cols, (s + 1) * seg_cols) at segs[s] (seg_cols a multiple of 256), e.g. the
-    // exchanged operand of zero_a2a_gemm, one segment per source rank, in its own rows or a bank
-    int         seg_cols            = 0;
-    const void *segs[kMaxPeers + 1] = {};
-};
-void gemm_wgrad(const WgradArgs &args, hipStream_t stream);
 
 } // namespace primus_turbo::zero_collective

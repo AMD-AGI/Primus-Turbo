@@ -412,7 +412,7 @@ def get_common_flags(archs=None):
 
 
 def zero_link_args():
-    """The Zero* ops (zero/csrc/sdma) create their SDMA queues through the KFD thunk.
+    """The Zero* ops (zero/csrc/runtime/sdma) create their SDMA queues through the KFD thunk.
 
     The static libhsakmt is linked with its symbols hidden: ROCr carries its own copy, and an exported
     one here would interpose on it. None if no ROCm lib directory holds libhsakmt.a.
@@ -538,13 +538,13 @@ def zero_arch(offload_arch_list):
 
 def build_zero_extension(arch):
     """primus_turbo.zero._C: ZeroEP and the Zero* collective GEMMs (gfx1250 and gfx950), from zero/csrc,
-    for one architecture (zero/csrc/sdma/arch.cuh).
+    for one architecture (zero/csrc/runtime/arch/arch.cuh).
 
     An extension of its own that links neither libprimus_turbo_kernels nor the torch _C, so it can be
     rebuilt alone (ZERO_ONLY). Its translation units make no device calls into each other, so it is
     built without -fgpu-rdc: every object carries its finished device code, an edit recompiles that
-    file only, and the link generates no device code. Sources named *_gfx1250.cu build for gfx1250
-    only, *_gfx950.cu for gfx950 only. Without libhsakmt.a a full build skips it (None); a ZERO_ONLY
+    file only, and the link generates no device code. Sources under a gfx1250/ directory build for
+    gfx1250 only, under gfx950/ for gfx950 only. Without libhsakmt.a a full build skips it (None); a ZERO_ONLY
     build fails.
     """
     from torch.utils.cpp_extension import CUDAExtension
@@ -558,7 +558,7 @@ def build_zero_extension(arch):
 
     rdc_only = {"-fgpu-rdc", "--hip-link", "-Xoffload-linker", "--allow-multiple-definition"}
     extra_flags = get_common_flags(archs=([f"--offload-arch={arch}"], [f"-DPRIMUS_TURBO_{arch.upper()}"]))
-    # zero/csrc carries its own copies of the HipKittens headers (zero/csrc/hipkittens: cdna5, cdna4)
+    # zero/csrc carries its own copies of the HipKittens headers (zero/third_party/hipkittens: cdna5, cdna4)
     # and includes them directly, so the 3rdparty/hipkittens architecture define does not apply.
     extra_flags["extra_compile_args"] = {
         key: [f for f in flags if f not in rdc_only and f != "-DKITTENS_CDNA4"]
@@ -568,20 +568,21 @@ def build_zero_extension(arch):
         f for f in extra_flags["extra_link_args"] if f not in rdc_only and not f.startswith("--offload-arch=")
     ] + link_args
 
+    other_arch = {"gfx1250": "gfx950", "gfx950": "gfx1250"}[arch]
     sources = sorted(
         Path(dirname, name)
         for dirname, _, names in os.walk(ZERO_CSRC)
         for name in names
         if Path(name).suffix in (".cpp", ".cu")
         and "_hip." not in name
-        and (arch == "gfx1250" or not name.endswith("_gfx1250.cu"))
-        and (arch == "gfx950" or not name.endswith("_gfx950.cu"))
+        and other_arch not in Path(dirname).relative_to(ZERO_CSRC).parts
     )
     return CUDAExtension(
         name="primus_turbo.zero._C",
         sources=sources,
         include_dirs=[
             ZERO_CSRC,
+            PROJECT_ROOT / "zero" / "third_party",
             Path(PROJECT_ROOT / "csrc" / "include"),
         ],
         **extra_flags,

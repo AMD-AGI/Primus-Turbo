@@ -18,10 +18,10 @@
 //   ep/<arch>/queues.cuh   the queue model (which queues serve which ranks) and queue creation
 //   ep/<arch>/post.cuh     how a queue sends its rows and signals them (dispatch, replay)
 //   ep/<arch>/expand.cuh   how the wait finds the rows that landed and copies them out
-//   sdma/arch.cuh, sdma/<arch>/arch.cuh, sdma/<arch>/packets.cuh: wave width, waits, cache
-//                          behavior, SDMA packets
-// A change under ep/<arch>/ or sdma/<arch>/ affects that architecture only; a change to a shared
-// file affects both (gfx1250 is tested on MI455X, gfx950 on MI355X). Tuning starts from
+//   runtime/arch/arch.cuh, runtime/arch/<arch>/arch.cuh, runtime/sdma/<arch>/packets.cuh:
+//                          wave width, waits, cache behavior, SDMA packets
+// A change under ep/<arch>/ or runtime/*/<arch>/ affects that architecture only; a change to a
+// shared file affects both (gfx1250 is tested on MI455X, gfx950 on MI355X). Tuning starts from
 // ep/<arch>/tuning.cuh: latency from zero/docs/ep-buffer/bench_ep_ops.py, CU time from cu_ops.py
 // and cu_report.py there; what was tried is in
 // agent/historical_experience/<arch>/zero_ep/hip/tips.md.
