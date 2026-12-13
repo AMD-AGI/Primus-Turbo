@@ -41,6 +41,7 @@ from flydsl.expr.typing import Constexpr, T
 
 from primus_turbo.flydsl.fused_collective_gemm.gfx1250 import ag_gemm_kernel as _ag
 from primus_turbo.flydsl.fused_collective_gemm.gfx1250.ag_gemm_kernel import (
+    MAX_CHUNKS,
     _addr,
     _check_arena,
     _launch,
@@ -219,7 +220,7 @@ def _launch_rs_sdma(
                 if (tid < fx.Int32(peers)) & own:
                     src = (fx.Int32(RANK + 1) + tid) % fx.Int32(NUM_RANKS)
                     spin_until_flag_reaches(
-                        i64_flags, src * fx.Int32(CHUNKS) + chunk, i64_epoch, "sys", RANK, "gemm_rs_sdma"
+                        i64_flags, src * fx.Int32(MAX_CHUNKS) + chunk, i64_epoch, "sys", RANK, "gemm_rs_sdma"
                     )
                 fx.gpu.barrier()
 
@@ -458,7 +459,7 @@ def gemm_rs_sdma(
     if chunks is None:
         chunks = default_rs_chunks(M, K, tile_m)
     assert M % (chunks * tile_m) == 0, f"M={M} must be a multiple of chunks * tile_m = {chunks * tile_m}"
-    assert R * chunks <= FLAGS_PER_REGION and chunks <= NUM_COUNTERS
+    assert 1 <= chunks <= min(MAX_CHUNKS, NUM_COUNTERS) and R * MAX_CHUNKS <= FLAGS_PER_REGION
 
     pusher = get_sdma_pusher(group, gemm_rs_bank_bytes(M, N, R))
     epoch = pusher.begin() if parts != "gemm" else pusher.epoch
@@ -495,7 +496,7 @@ def gemm_rs_sdma(
                 [pusher.bank_addr(p, epoch) + off for p in pusher.peers],
                 [stage.data_ptr() + (s * M + c * chunk_rows) * N * EB for s in range(R - 1)],
                 chunk_rows * N * EB,
-                [pusher.flag_addr(p, RS_FLAG_REGION) + (rank * chunks + c) * 8 for p in pusher.peers],
+                [pusher.flag_addr(p, RS_FLAG_REGION) + (rank * MAX_CHUNKS + c) * 8 for p in pusher.peers],
             )
         pusher.join()
     return out

@@ -28,7 +28,9 @@ constexpr uint32_t kOpCopy = 1, kSubopCopyLinear = 0, kOpFence = 5, kOpPollRegme
 // sees. COPY_LINEAR's npd DW carries the same codes in its src / dst cache-policy fields.
 constexpr uint32_t kCacheBypass = 3;
 constexpr uint32_t kCopyDwords = 7, kFenceDwords = 4, kPollDwords = 6, kAtomicDwords = 8;
-constexpr uint32_t kPollEqual = 3;
+constexpr uint32_t kPollEqual = 3, kPollGreaterEqual = 5;
+// The most bytes one COPY_LINEAR moves (its count field is bytes - 1).
+constexpr uint64_t kMaxCopyLinearBytes = 64ull << 20;
 
 // Packets are written at dword index `at` of the ring modulo its size (`mask` = ring dwords - 1): a
 // packet may straddle the end of the ring, so the ring never needs NOP padding.

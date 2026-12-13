@@ -25,7 +25,10 @@ namespace primus_turbo::sdma {
 constexpr uint32_t kOpCopy = 1, kSubopCopyLinear = 0, kOpFence = 5, kOpPollRegmem = 8,
                    kOpAtomic = 10, kAtomicAdd64 = 47;
 constexpr uint32_t kCopyDwords = 7, kFenceDwords = 4, kPollDwords = 6, kAtomicDwords = 8;
-constexpr uint32_t kPollEqual = 3;
+constexpr uint32_t kPollEqual = 3, kPollGreaterEqual = 5;
+// The most bytes one COPY_LINEAR moves: its count field (bytes - 1) has 22 bits on SDMA 4.4 (the
+// Linux driver's copy_max_bytes for sdma_v4_4_2 is 0x400000).
+constexpr uint64_t kMaxCopyLinearBytes = 4ull << 20;
 
 // Packets are written at dword index `at` of the ring modulo its size (`mask` = ring dwords - 1): a
 // packet may straddle the end of the ring, so the ring never needs NOP padding (a zero dword is a

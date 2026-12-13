@@ -5,17 +5,15 @@
  **************************************************************************************************/
 
 // primus_turbo.zero._C: ZeroEP and the Zero* collective GEMMs. An extension of its own, built for
-// one of gfx1250 and gfx950 (ZeroEP on both, the collective GEMMs on gfx1250 only), so
-// zero/build.sh rebuilds it without the rest of Primus-Turbo.
+// one of gfx1250 and gfx950, so zero/build.sh rebuilds it without the rest of Primus-Turbo.
 
 #include <torch/extension.h>
 
-#include "zero_ep.hpp"
-#ifdef PRIMUS_TURBO_GFX1250
 #include "zero_collective.hpp"
-#endif
+#include "zero_ep.hpp"
 
-namespace zero_ep = primus_turbo::pytorch::zero_ep;
+namespace zero_collective = primus_turbo::pytorch::zero_collective;
+namespace zero_ep         = primus_turbo::pytorch::zero_ep;
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // ********* ZeroEP (SDMA expert-parallel dispatch) *********
@@ -46,19 +44,32 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_static("arch", &zero_ep::Engine::arch)
         .def_static("rows_uncached", &zero_ep::Engine::rows_uncached);
 
-#ifdef PRIMUS_TURBO_GFX1250
-    namespace zero_collective = primus_turbo::pytorch::zero_collective;
-
     // ********* Zero* collective GEMMs (device-issued SDMA pushes) *********
     auto collective_module =
         m.def_submodule("collective", "Zero* collective GEMMs: SDMA pushes posted by the GPU");
     pybind11::class_<zero_collective::Poster>(collective_module, "Poster")
-        .def(pybind11::init<const std::string &, int64_t>())
+        .def(pybind11::init<const std::string &, int64_t, int64_t>(), pybind11::arg("owner"),
+             pybind11::arg("num_queues"), pybind11::arg("first_engine") = 0)
+        .def(pybind11::init<const std::string &, const std::vector<int64_t> &>(),
+             pybind11::arg("owner"), pybind11::arg("engines"))
         .def("post", &zero_collective::Poster::post)
+        .def("post_pieces", &zero_collective::Poster::post_pieces, pybind11::arg("chunks"),
+             pybind11::arg("chunk_bytes"), pybind11::arg("srcs"), pybind11::arg("dsts"),
+             pybind11::arg("flags"), pybind11::arg("polls"), pybind11::arg("poll_ref"),
+             pybind11::arg("poll_ge"), pybind11::arg("flag_value"), pybind11::arg("blocks") = 0,
+             pybind11::arg("order_rot") = std::vector<int64_t>{}, pybind11::arg("defer") = false,
+             pybind11::arg("pair")  = static_cast<zero_collective::Poster *>(nullptr),
+             pybind11::arg("chain") = false)
         .def("join", &zero_collective::Poster::join)
         .def("queue_state", &zero_collective::Poster::queue_state)
         .def("num_queues", &zero_collective::Poster::num_queues)
         .def("destroy", &zero_collective::Poster::destroy);
+    collective_module.def("arch", &zero_collective::arch);
+    collective_module.def("max_copy_bytes", &zero_collective::max_copy_bytes);
+    collective_module.def("kfd_node", &zero_collective::kfd_node, pybind11::arg("device"));
+    collective_module.def("link_engine", &zero_collective::link_engine, pybind11::arg("node"),
+                          pybind11::arg("peer"));
+    collective_module.def("num_engines", &zero_collective::num_engines, pybind11::arg("node"));
     collective_module.def("gemm_tiles", &zero_collective::gemm_tiles);
     collective_module.def("gemm", &zero_collective::gemm, pybind11::arg("a"), pybind11::arg("b"),
                           pybind11::arg("c"), pybind11::arg("tile"));
@@ -71,6 +82,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                           pybind11::arg("b"), pybind11::arg("out"), pybind11::arg("stage"),
                           pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("counters"),
                           pybind11::arg("epoch"), pybind11::arg("num_ranks"), pybind11::arg("rank"),
-                          pybind11::arg("chunks"), pybind11::arg("tile"));
-#endif // PRIMUS_TURBO_GFX1250
+                          pybind11::arg("chunks"), pybind11::arg("tile"),
+                          pybind11::arg("first_tile") = 0, pybind11::arg("num_tiles") = 0);
+    collective_module.def("a2a_gemm", &zero_collective::a2a_gemm, pybind11::arg("a"),
+                          pybind11::arg("b"), pybind11::arg("out"), pybind11::arg("bank"),
+                          pybind11::arg("flags"), pybind11::arg("epoch"),
+                          pybind11::arg("num_ranks"), pybind11::arg("rank"),
+                          pybind11::arg("chunks"), pybind11::arg("stagger"), pybind11::arg("tile"));
+    collective_module.def("gemm_a2a", &zero_collective::gemm_a2a, pybind11::arg("a"),
+                          pybind11::arg("b"), pybind11::arg("out"), pybind11::arg("stage"),
+                          pybind11::arg("counters"), pybind11::arg("num_ranks"),
+                          pybind11::arg("rank"), pybind11::arg("chunks"), pybind11::arg("tile"));
+    collective_module.def("gemm_wgrad", &zero_collective::gemm_wgrad, pybind11::arg("a"),
+                          pybind11::arg("b"), pybind11::arg("dw"), pybind11::arg("split"),
+                          pybind11::arg("workspace"), pybind11::arg("counters"),
+                          pybind11::arg("segments") = std::vector<int64_t>{});
 }

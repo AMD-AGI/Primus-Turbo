@@ -47,6 +47,26 @@ struct EngineRows {
     __device__ __forceinline__ u32x4 operator[](int c) const { return p[c]; }
 };
 
+// 16-byte loads and stores at system scope of rows, `bytes` from q (sdma/gfx950/arch.cuh); the
+// shared code takes it on gfx950 only.
+struct SysRows {
+    char                           *p;
+    __device__ __forceinline__      SysRows(const void *q, uint32_t) : p((char *) q) {}
+    __device__ __forceinline__ void store(uint32_t off, const u32x4 &v) const {
+        uint64_t *o = (uint64_t *) (p + off);
+        __hip_atomic_store(o, (uint64_t) v.y << 32 | v.x, __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(o + 1, (uint64_t) v.w << 32 | v.z, __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __device__ __forceinline__ u32x4 load(uint32_t off) const {
+        const uint64_t *o  = (const uint64_t *) (p + off);
+        const uint64_t  lo = __hip_atomic_load(o, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        const uint64_t  hi = __hip_atomic_load(o + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        return u32x4{(uint32_t) lo, (uint32_t) (lo >> 32), (uint32_t) hi, (uint32_t) (hi >> 32)};
+    }
+};
+
 __device__ __forceinline__ uint32_t load_engine(const uint32_t *p) {
     return *p;
 }

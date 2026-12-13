@@ -64,6 +64,23 @@ struct EngineRows {
     }
 };
 
+// 16-byte loads and stores at system scope (sc0 sc1: through to memory, past the XCDs' L2s) of rows
+// at a buffer resource, `bytes` from q (the same in every lane): rows a copy engine reads or wrote,
+// or another XCD. Plain memory operations, which the compiler batches; 8-byte system-scope atomics
+// (sdma::store_sys / load_sys) make it issue a loop of them one chunk at a time.
+struct SysRows {
+    __amdgpu_buffer_rsrc_t     r;
+    __device__ __forceinline__ SysRows(const void *q, uint32_t bytes)
+        : r(__builtin_amdgcn_make_buffer_rsrc((void *) uniform64((uint64_t) q), (short) 0,
+                                              (int) bytes, 0x00020000)) {}
+    __device__ __forceinline__ void store(uint32_t off, const u32x4 &v) const {
+        __builtin_amdgcn_raw_buffer_store_b128(v, r, (int) off, 0, 1 | 16 /* sc0 sc1 */);
+    }
+    __device__ __forceinline__ u32x4 load(uint32_t off) const {
+        return __builtin_amdgcn_raw_buffer_load_b128(r, (int) off, 0, 1 | 16 /* sc0 sc1 */);
+    }
+};
+
 __device__ __forceinline__ uint32_t load_engine(const uint32_t *p) {
     return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }

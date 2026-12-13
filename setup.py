@@ -537,14 +537,15 @@ def zero_arch(offload_arch_list):
 
 
 def build_zero_extension(arch):
-    """primus_turbo.zero._C: ZeroEP (gfx1250 and gfx950) and the Zero* collective GEMMs (gfx1250 only),
-    from zero/csrc, for one architecture (zero/csrc/sdma/arch.cuh).
+    """primus_turbo.zero._C: ZeroEP and the Zero* collective GEMMs (gfx1250 and gfx950), from zero/csrc,
+    for one architecture (zero/csrc/sdma/arch.cuh).
 
     An extension of its own that links neither libprimus_turbo_kernels nor the torch _C, so it can be
     rebuilt alone (ZERO_ONLY). Its translation units make no device calls into each other, so it is
     built without -fgpu-rdc: every object carries its finished device code, an edit recompiles that
-    file only, and the link generates no device code. Sources named *_gfx1250.cu (the collective GEMMs)
-    build for gfx1250 only. Without libhsakmt.a a full build skips it (None); a ZERO_ONLY build fails.
+    file only, and the link generates no device code. Sources named *_gfx1250.cu build for gfx1250
+    only, *_gfx950.cu for gfx950 only. Without libhsakmt.a a full build skips it (None); a ZERO_ONLY
+    build fails.
     """
     from torch.utils.cpp_extension import CUDAExtension
 
@@ -557,8 +558,10 @@ def build_zero_extension(arch):
 
     rdc_only = {"-fgpu-rdc", "--hip-link", "-Xoffload-linker", "--allow-multiple-definition"}
     extra_flags = get_common_flags(archs=([f"--offload-arch={arch}"], [f"-DPRIMUS_TURBO_{arch.upper()}"]))
+    # zero/csrc carries its own copies of the HipKittens headers (zero/csrc/hipkittens: cdna5, cdna4)
+    # and includes them directly, so the 3rdparty/hipkittens architecture define does not apply.
     extra_flags["extra_compile_args"] = {
-        key: [f for f in flags if f not in rdc_only]
+        key: [f for f in flags if f not in rdc_only and f != "-DKITTENS_CDNA4"]
         for key, flags in extra_flags["extra_compile_args"].items()
     }
     extra_flags["extra_link_args"] = [
@@ -572,6 +575,7 @@ def build_zero_extension(arch):
         if Path(name).suffix in (".cpp", ".cu")
         and "_hip." not in name
         and (arch == "gfx1250" or not name.endswith("_gfx1250.cu"))
+        and (arch == "gfx950" or not name.endswith("_gfx950.cu"))
     )
     return CUDAExtension(
         name="primus_turbo.zero._C",
@@ -579,7 +583,6 @@ def build_zero_extension(arch):
         include_dirs=[
             ZERO_CSRC,
             Path(PROJECT_ROOT / "csrc" / "include"),
-            Path(PROJECT_ROOT / "3rdparty" / "hipkittens" / "include"),
         ],
         **extra_flags,
     )

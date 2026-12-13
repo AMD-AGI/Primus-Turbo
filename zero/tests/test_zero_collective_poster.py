@@ -14,7 +14,7 @@ import time
 import pytest
 import torch
 
-from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 
 
 def _module():
@@ -26,8 +26,8 @@ def _module():
 
 
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and is_gfx1250() and _module() is not None),
-    reason="the Zero* SDMA poster needs primus_turbo.zero._C and a gfx1250 GPU",
+    not (torch.cuda.is_available() and (is_gfx1250() or is_gfx950()) and _module() is not None),
+    reason="the Zero* SDMA poster needs primus_turbo.zero._C and a gfx1250 or gfx950 GPU",
 )
 
 
@@ -35,8 +35,13 @@ class _Poster:
     """The poster with its post count, so that a wait can time out with the queues' state instead of
     hanging the stream."""
 
-    def __init__(self, name, num_queues=8):
-        self.poster = _module().Poster(f"test_zero_collective_poster/{name}", num_queues)
+    def __init__(self, name, num_queues=8, first_engine=0):
+        owner = f"test_zero_collective_poster/{name}"
+        if _module().arch() == "gfx950":
+            # a kernel's doorbell starts the queues of even engines only
+            self.poster = _module().Poster(owner, [2 * (first_engine + i) % 16 for i in range(num_queues)])
+        else:
+            self.poster = _module().Poster(owner, num_queues, first_engine)
         self.posts = 0
 
     def post(self, src, chunks, chunk_bytes, dst, flags, value, src_peer_stride=0, counters=None, add=0):
@@ -139,6 +144,43 @@ def test_counter_gate():
     assert (flags == 9).all()
 
 
+def test_flag_gate_at_least():
+    """POLL_REGMEM >=: piece (j, c) waits in its engine until flag (j, c) is at least the reference,
+    and a flag past it releases the piece as well (the receivers' pulls of zero_gemm_a2a)."""
+    peers, chunks, chunk, ref = 3, 2, 1 << 20, 5
+    src = _bytes(peers, chunks * chunk, seed=6)
+    dst = torch.zeros_like(src)
+    gates = torch.zeros(peers, chunks, dtype=torch.int64, device="cuda")
+    flags = torch.zeros(peers, chunks, dtype=torch.int64, device="cuda")
+    poster = _Poster("gate_ge", 3)
+    poster.poster.post_pieces(
+        chunks,
+        chunk,
+        [s.data_ptr() for s in src],
+        [d.data_ptr() for d in dst],
+        [f.data_ptr() for f in flags],
+        [g.data_ptr() for g in gates],
+        ref,
+        True,
+        4,
+    )
+    poster.posts += 1
+    torch.cuda.synchronize()
+    time.sleep(0.05)
+    assert not flags.any() and not dst.any(), "pieces started before their gates were set"
+    # peer j's pieces wait in order on queue j: a held piece holds the ones behind it
+    gates[0, 0] = ref - 1
+    gates[1, 0], gates[1, 1] = ref, ref - 1
+    gates[2, 0], gates[2, 1] = ref + 4, ref
+    torch.cuda.synchronize()
+    time.sleep(0.05)
+    assert flags.cpu().tolist() == [[0, 0], [4, 0], [4, 4]]
+    gates.fill_(ref + 7)
+    poster.join()
+    assert torch.equal(dst, src)
+    assert (flags == 4).all()
+
+
 def test_ring_wraps():
     """Enough posts to go round each queue's ring several times, without a host sync in between."""
     peers, chunks, chunk = 7, 64, 256
@@ -167,6 +209,46 @@ def test_join_orders_source_reuse():
     src.zero_()
     poster.join()
     assert torch.equal(dst, want.expand(3, -1))
+
+
+def test_pair():
+    """A deferred post and another poster's post that names it as pair go in one launch, each on its
+    own queues and with its own post count; single posts before and after keep the counts in step."""
+    chunk = 65_552
+    first = _Poster("pair_first", 3)
+    second = _Poster("pair_second", 2, first_engine=3)
+
+    def pieces(poster, peers, chunks, seed, value, **kw):
+        src = _bytes(peers, chunks * chunk, seed=seed)
+        dst = torch.zeros_like(src)
+        flags = torch.zeros(peers, chunks, dtype=torch.int64, device="cuda")
+        poster.poster.post_pieces(
+            chunks,
+            chunk,
+            [s.data_ptr() for s in src],
+            [d.data_ptr() for d in dst],
+            [f.data_ptr() for f in flags],
+            [0] * peers,
+            0,
+            False,
+            value,
+            **kw,
+        )
+        poster.posts += 1
+        return src, dst, flags, value
+
+    landed = [pieces(first, 2, 3, 300, 1)]
+    for i in range(3):
+        landed.append(pieces(first, 3, 2, 301 + i, 2 + i, defer=True))
+        with pytest.raises(RuntimeError):
+            first.poster.join()
+        landed.append(pieces(second, 3, 4, 311 + i, 12 + i, pair=first.poster))
+    landed.append(pieces(second, 1, 1, 320, 20))
+    first.join()
+    second.join()
+    for src, dst, flags, value in landed:
+        assert torch.equal(dst, src)
+        assert (flags == value).all()
 
 
 def test_stream_join():

@@ -1,0 +1,334 @@
+/***************************************************************************************************
+ * Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+ *
+ * See LICENSE for license information.
+ **************************************************************************************************/
+
+// The SDMA poster of the Zero* collective GEMMs, for gfx1250 and gfx950 alike (the packets, the
+// engines' and CUs' memory ordering and the largest COPY_LINEAR come from sdma/<arch>/).
+//
+// One post: a kernel with one block per SDMA queue. Block i waits until its engine finished the
+// previous post (the FENCE that ends every post writes the post's sequence number into done[i];
+// a chained post, one of a call's pushes after its first, waits for the post before the call),
+// then writes the packets of its pieces, (j, c) = piece i, i + Q, ... of the chunk-major list
+// (per_link: every piece of peer i, in the Push's order):
+//   [POLL_REGMEM poll[j] + 8 c == / >= poll_ref]             with polls
+//   COPY_LINEAR x ceil(chunk_bytes / kMaxCopyBytes)          src[j] -> dst[j] (none: a signal)
+//   [FENCE flag value -> flag[j] + 8 c]                      with flags
+// then a FENCE of the sequence number into done[i], the write pointer and the doorbell. Every queue
+// gets the done FENCE, also without pieces, so join waits on all of them.
+//
+// The done wait also covers ring space: the engine consumed the whole previous post, so the ring
+// is empty, and the host checks that one post fits (all of a call's chained posts together).
+// Polling rptr (host memory) would add a PCIe round trip to every post. A Poster that shares its
+// pool with an earlier one starts after the constructor's device sync, which drains the earlier
+// one's joined posts.
+//
+// Counters (equality polls): the host tracks the absolute target (every call adds the same tile
+// count per chunk); the poll does not read the counter itself. The GEMM that bumps them runs after
+// the post kernel on the stream. The previous-post wait keeps the next post, and with it the next
+// GEMM, behind every still-running poll, so a poll's equality target is not passed by a later
+// call's bumps. Flags raised by peers can be, hence at-least polls on them.
+#include "collective/zero_collective.h"
+
+#include "sdma/sdma_queue.cuh"
+#include "sdma/sys_sync.cuh"
+
+#include <algorithm>
+#include <memory>
+
+namespace primus_turbo::zero_collective {
+
+using namespace primus_turbo::sdma;
+
+namespace {
+
+constexpr int      kThreads      = 64;
+constexpr uint64_t kMaxCopyBytes = kMaxCopyLinearBytes;
+constexpr uint64_t kRingBytes    = 4ull << 20;
+constexpr uint32_t kPollInterval = 0x10;
+
+struct PostArgs {
+    DeviceQueue *dq;
+    uint32_t    *done;
+    int          Q;
+    uint32_t     seq;
+    uint32_t     wait; // the post to wait for: seq - 1, or seq - 2 for a chained one
+    uint32_t     flag;
+    uint32_t     pieces; // COPY_LINEAR packets per (peer, chunk)
+    Push         p;
+};
+
+// Dwords of one piece's packets.
+__host__ __device__ __forceinline__ uint64_t piece_dwords(bool poll, bool fence, uint32_t pieces) {
+    return (poll ? kPollDwords : 0) + (uint64_t) pieces * kCopyDwords + (fence ? kFenceDwords : 0);
+}
+
+// The k-th piece (chunk c, peer j) of queue i.
+__device__ __forceinline__ void piece_of(const Push &p, int i, int k, int Q, int &c, int &j) {
+    if (p.per_link) {
+        const int P = p.num_peers, r = (p.order_rot[i] - k % P) % P;
+        c = k / P * P + (r < 0 ? r + P : r);
+        j = i;
+    } else {
+        const int it = i + k * Q;
+        c            = it / p.num_peers;
+        j            = it % p.num_peers;
+    }
+}
+
+__device__ __forceinline__ uint64_t block_start(const Push &p, int c) {
+    return ((uint64_t) c * p.blocks + p.chunks - 1) / p.chunks;
+}
+
+// Block i of a post's kernel.
+__device__ __forceinline__ void post_block(const PostArgs &a, int i) {
+    __shared__ uint64_t start_dw;
+    const Push         &p     = a.p;
+    const int           total = p.num_peers * p.chunks;
+    const int           n     = p.per_link ? (i < p.num_peers ? p.chunks : 0)
+                                           : (total > i ? (total - i + a.Q - 1) / a.Q : 0);
+    const bool          poll  = p.poll[0] != 0;
+    const bool          fence = p.flag[0] != 0;
+    const uint64_t      item  = piece_dwords(poll, fence, a.pieces);
+    const uint64_t      bytes = (n * item + kFenceDwords) * 4;
+    const DeviceQueue  &q     = a.dq[i];
+    if (threadIdx.x == 0) {
+        while (!reached(load_sys(a.done + i), a.wait))
+            __builtin_amdgcn_s_sleep(8);
+        start_dw = q.w / 4;
+    }
+    __syncthreads();
+    const uint64_t s    = start_dw;
+    const uint64_t mask = q.ring_bytes / 4 - 1;
+    for (uint64_t x = threadIdx.x; x < (uint64_t) n * a.pieces; x += kThreads) {
+        const int      k  = (int) (x / a.pieces);
+        const uint64_t pc = x % a.pieces;
+        int            c, j;
+        piece_of(p, i, k, a.Q, c, j);
+        uint64_t off = c * p.chunk_bytes + pc * kMaxCopyBytes, piece;
+        if (p.blocks) {
+            const uint64_t b0 = block_start(p, c);
+            off               = b0 * p.chunk_bytes;
+            piece             = (block_start(p, c + 1) - b0) * p.chunk_bytes;
+        } else {
+            const uint64_t left = p.chunk_bytes - pc * kMaxCopyBytes;
+            piece               = left < kMaxCopyBytes ? left : kMaxCopyBytes;
+        }
+        put_copy_linear(q.ring, s + k * item + (poll ? kPollDwords : 0) + pc * kCopyDwords, mask,
+                        p.src[j] + off, p.dst[j] + off, (uint32_t) piece);
+    }
+    for (int k = threadIdx.x; k < n; k += kThreads) {
+        int c, j;
+        piece_of(p, i, k, a.Q, c, j);
+        const uint64_t at = s + k * item;
+        if (poll)
+            put_poll_regmem(q.ring, at, mask, p.poll[j] + c * 8ull, p.poll_ref, ~0u,
+                            p.poll_ge ? kPollGreaterEqual : kPollEqual, kPollInterval);
+        if (fence)
+            put_fence(q.ring, at + item - kFenceDwords, mask, p.flag[j] + c * 8ull, a.flag);
+    }
+    if (threadIdx.x == 0)
+        put_fence(q.ring, s + n * item, mask, (uint64_t) (a.done + i), a.seq);
+    zero_arch::release_to_engines();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint64_t w = s * 4 + bytes;
+        store_sys(q.wptr, w);
+        zero_arch::release_to_engines();
+        store_sys(q.doorbell, w);
+        a.dq[i].w = w;
+    }
+}
+
+// Blocks [0, a.Q) post a, the next b.Q blocks b (b.Q = 0: none).
+__global__ void __launch_bounds__(kThreads) post_kernel(PostArgs a, PostArgs b) {
+    if ((int) blockIdx.x < a.Q)
+        post_block(a, blockIdx.x);
+    else
+        post_block(b, blockIdx.x - a.Q);
+}
+
+__global__ void join_kernel(const uint32_t *done, int Q, uint32_t seq) {
+    if ((int) threadIdx.x < Q)
+        while (!reached(load_sys(done + threadIdx.x), seq))
+            __builtin_amdgcn_s_sleep(8);
+}
+
+} // namespace
+
+class Poster {
+public:
+    Poster(const std::string &owner, const std::vector<int> &engines) : Q((int) engines.size()) {
+        PRIMUS_TURBO_CHECK(Q >= 1 && Q <= kMaxQueues, "num_queues ", Q);
+        for (const int e : engines)
+            PRIMUS_TURBO_CHECK(
+                e >= 0 && e < 16 && (!zero_arch::kGfx950 || e % 2 == 0), "engine ", e,
+                zero_arch::kGfx950 ? ": gfx950 starts the user queues of even engines only" : "");
+        int device;
+        PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device));
+        pool = queue_pool(owner, device, engines, kRingBytes);
+        // The engines write it and the kernels poll it: uncached, so a CU load does not keep a
+        // stale line of an earlier post. The FENCE that writes it uses L2 BYPASS (see put_fence).
+        PRIMUS_TURBO_CHECK_HIP(
+            hipExtMallocWithFlags((void **) &done, kMaxQueues * 4, hipDeviceMallocUncached));
+        PRIMUS_TURBO_CHECK_HIP(hipMemset(done, 0, kMaxQueues * 4));
+        PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
+    }
+    ~Poster() {
+        (void) hipDeviceSynchronize();
+        (void) hipFree(done);
+    }
+
+    int      Q;
+    uint32_t seq = 0;
+    // chained posts (one call's pushes after its first): the post they wait for (the one before the
+    // call) and the ring bytes of the call's posts so far
+    uint32_t                   chain_wait  = 0;
+    uint64_t                   chain_bytes = 0;
+    uint32_t                  *done        = nullptr;
+    std::shared_ptr<QueuePool> pool;
+};
+
+Poster *create(const std::string &owner, int num_queues, int first_engine) {
+    PRIMUS_TURBO_CHECK(first_engine >= 0 && first_engine < 16, "first_engine ", first_engine);
+    std::vector<int> engines;
+    for (int i = 0; i < num_queues; i++)
+        engines.push_back((first_engine + i) % 16);
+    return new Poster(owner, engines);
+}
+
+Poster *create(const std::string &owner, const std::vector<int> &engines) {
+    return new Poster(owner, engines);
+}
+
+const char *arch() {
+    return zero_arch::kArchName;
+}
+
+uint64_t max_copy_bytes() {
+    return kMaxCopyBytes;
+}
+
+int kfd_node(int device) {
+    return (int) kfd_node_of(device);
+}
+
+int link_engine(int node, int peer) {
+    return sdma::link_engine((uint32_t) node, (uint32_t) peer);
+}
+
+int num_engines(int node) {
+    return sdma::num_engines((uint32_t) node);
+}
+
+void destroy(Poster *poster) {
+    delete poster;
+}
+
+int num_queues(const Poster *poster) {
+    return poster->Q;
+}
+
+namespace {
+
+// The post's kernel arguments, after checking the push; seq is left to the launch.
+PostArgs post_args(Poster *poster, const Push &push, uint32_t flag_value,
+                   uint64_t *ring_bytes = nullptr) {
+    PRIMUS_TURBO_CHECK(push.num_peers >= 1 && push.num_peers <= kMaxPeers, "num_peers ",
+                       push.num_peers);
+    PRIMUS_TURBO_CHECK(push.chunks >= 1 && push.chunks <= kMaxChunks, "chunks ", push.chunks);
+    const bool poll = push.poll[0] != 0, fence = push.flag[0] != 0;
+    PRIMUS_TURBO_CHECK(push.chunk_bytes > 0 || fence, "chunk_bytes ", push.chunk_bytes,
+                       " without a flag to raise");
+    for (int j = 0; j < push.num_peers; j++)
+        PRIMUS_TURBO_CHECK((push.poll[j] != 0) == poll && (push.flag[j] != 0) == fence,
+                           "every peer of a push polls (and raises a flag) or none does");
+    PRIMUS_TURBO_CHECK(!poll || push.poll_ref > 0, "a polling push needs poll_ref > 0");
+    if (push.blocks)
+        PRIMUS_TURBO_CHECK(
+            push.chunks <= (int) push.blocks &&
+                (push.blocks + push.chunks - 1) / push.chunks * push.chunk_bytes <= kMaxCopyBytes,
+            "blocks ", push.blocks, " of ", push.chunk_bytes, " bytes in ", push.chunks,
+            " pieces: at least a block and at most ", kMaxCopyBytes, " bytes each");
+    if (push.per_link)
+        PRIMUS_TURBO_CHECK(poster->Q >= push.num_peers && push.chunks % push.num_peers == 0,
+                           "per-link pieces need a queue per peer and chunks a multiple of peers");
+    PostArgs a{};
+    a.dq   = poster->pool->dq;
+    a.done = poster->done;
+    a.Q    = poster->Q;
+    a.flag = flag_value;
+    a.pieces =
+        push.blocks ? 1u : (uint32_t) ((push.chunk_bytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
+    a.p = push;
+    const uint64_t per_queue =
+        push.per_link ? push.chunks : (push.num_peers * push.chunks + a.Q - 1) / a.Q;
+    const uint64_t bytes = (per_queue * piece_dwords(poll, fence, a.pieces) + kFenceDwords) * 4;
+    PRIMUS_TURBO_CHECK(bytes <= kRingBytes, "a post needs ", bytes, " bytes of a ", kRingBytes,
+                       "-byte SDMA ring; use more queues or fewer pieces");
+    if (ring_bytes != nullptr)
+        *ring_bytes = bytes;
+    return a;
+}
+
+} // namespace
+
+void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream, bool chain) {
+    uint64_t bytes;
+    PostArgs a = post_args(poster, push, flag_value, &bytes);
+    a.seq      = ++poster->seq;
+    if (chain) {
+        // wait for the post before the call, not for any of the call's own: their pieces may poll
+        // counters that GEMMs later on the stream bump
+        poster->chain_bytes += bytes;
+        PRIMUS_TURBO_CHECK(poster->chain_bytes <= kRingBytes, "a call's chained posts need ",
+                           poster->chain_bytes, " bytes of a ", kRingBytes, "-byte SDMA ring");
+        a.wait = poster->chain_wait;
+    } else {
+        a.wait              = a.seq - 1;
+        poster->chain_wait  = a.wait;
+        poster->chain_bytes = bytes;
+    }
+    post_kernel<<<a.Q, kThreads, 0, stream>>>(a, PostArgs{});
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poster *second,
+               const Push &second_push, uint32_t second_flag, hipStream_t stream) {
+    PRIMUS_TURBO_CHECK(first != second, "a pair posts on two posters");
+    PostArgs a        = post_args(first, first_push, first_flag);
+    PostArgs b        = post_args(second, second_push, second_flag);
+    a.seq             = ++first->seq;
+    b.seq             = ++second->seq;
+    a.wait            = a.seq - 1;
+    b.wait            = b.seq - 1;
+    first->chain_wait = a.wait, first->chain_bytes = 0;
+    second->chain_wait = b.wait, second->chain_bytes = 0;
+    post_kernel<<<a.Q + b.Q, kThreads, 0, stream>>>(a, b);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void join(Poster *poster, hipStream_t stream) {
+    join_kernel<<<1, kMaxQueues, 0, stream>>>(poster->done, poster->Q, poster->seq);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+std::vector<QueueState> queue_state(const Poster *poster) {
+    uint32_t    done[kMaxQueues];
+    hipStream_t side;
+    PRIMUS_TURBO_CHECK_HIP(hipStreamCreateWithFlags(&side, hipStreamNonBlocking));
+    PRIMUS_TURBO_CHECK_HIP(
+        hipMemcpyAsync(done, poster->done, poster->Q * 4, hipMemcpyDefault, side));
+    PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(side));
+    PRIMUS_TURBO_CHECK_HIP(hipStreamDestroy(side));
+    std::vector<QueueState> out;
+    for (int i = 0; i < poster->Q; i++) {
+        const DeviceQueue q = poster->pool->queues[i]->device_queue();
+        out.push_back({__atomic_load_n(q.rptr, __ATOMIC_ACQUIRE),
+                       __atomic_load_n(q.wptr, __ATOMIC_ACQUIRE), done[i]});
+    }
+    return out;
+}
+
+} // namespace primus_turbo::zero_collective

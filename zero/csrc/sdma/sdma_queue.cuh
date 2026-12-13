@@ -153,6 +153,13 @@ inline int link_engine(uint32_t node, uint32_t peer) {
     return -1;
 }
 
+// The SDMA engines of KFD node `node` (ids 0 .. n - 1: the PCIe ones, then the xGMI ones).
+inline int num_engines(uint32_t node) {
+    HsaNodeProperties np{};
+    PRIMUS_TURBO_CHECK_HSAKMT(hsaKmtGetNodeProperties(node, &np));
+    return (int) (np.NumSdmaEngines + np.NumSdmaXgmiEngines);
+}
+
 // SDMA queues of a device, queue i on engine engines[i], with their DeviceQueue array in device
 // memory. The kernels posting on a pool must run in one stream order, so that the write pointer of
 // each queue (in dq) advances in order.
@@ -200,12 +207,13 @@ inline std::shared_ptr<QueuePool> queue_pool(const std::string &owner, int devic
     return pool;
 }
 
-// As above with queue i on engine i % 16 (gfx1250: KFD recommends every engine for every link).
+// As above with queue i on engine (first_engine + i) % 16 (gfx1250: KFD recommends every engine for
+// every link).
 inline std::shared_ptr<QueuePool> queue_pool(const std::string &owner, int device, int num_queues,
-                                             uint64_t ring_bytes) {
+                                             uint64_t ring_bytes, int first_engine = 0) {
     std::vector<int> engines;
     for (int i = 0; i < num_queues; i++)
-        engines.push_back(i % 16);
+        engines.push_back((first_engine + i) % 16);
     return queue_pool(owner, device, engines, ring_bytes);
 }
 
