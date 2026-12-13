@@ -89,3 +89,9 @@
   half a tile time, but costs the GEMM ~half a tile time overall (those CUs run whole tiles half a tile
   later). Pays only when the exchange is well the longer (>= 1.5 x the op's compute incl. an in-op wgrad):
   gemm_a2a fwd QKV -1.6..-4.5% on four shapes, +0.5..+3.9% where compute-bound.
+- (2026-12-13) A GEMM and a wgrad that depend on the same exchange: put them in ONE launch (work items in
+  the order own-segment wgrad, GEMM tiles, peers' wgrad; the waits inside the kernel). Three launches each
+  waited for the one before to drain and left a partial wave each (own segment = 1/R of the tiles): a2a bwd
+  QKV + dW 1.153 -> 1.092 x CU. In one launch, putting waiting work (the peers' wgrad tiles) early holds CUs
+  the GEMM needs: own-first beat all-first by 1..33%. Splitting the wgrad over K in that launch helped two
+  shapes by ~12% and hurt the rest (fp32 partial traffic): shape-specific, not adopted.
