@@ -17,7 +17,8 @@ compute units), Ulysses over the group, one JSON line per (op, model) to compare
     gemm_a2a fwd QKV              zero_gemm_a2a
              bwd o_proj (+dW)     zero_gemm_a2a with dW_o = dY^T @ O in the op
 
-The wgrads run on zero_gemm_wgrad (token-major operands as in training, split over K).
+The wgrads run on the Zero* wgrad kernel (token-major operands as in training): zero_gemm_wgrad (split over
+K) alone and in gemm_rs / gemm_a2a, in the same launch as the GEMM in zero_a2a_gemm.
 
 Fields (us, the launch queued behind a GPU sleep, median of iterations, max over ranks): ``zero`` the op
 (its wgrad in it), ``zgemm`` the GEMM part of the op's own kernels (``parts="gemm"``: no waiting, no copies,
