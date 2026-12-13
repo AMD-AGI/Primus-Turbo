@@ -15,6 +15,8 @@ from typing import Optional
 
 import flydsl.expr as fx
 import flydsl.expr.math as fmath
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm
 from flydsl._mlir.dialects import vector as _vector
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import arith, const_expr, range_constexpr
@@ -28,6 +30,7 @@ from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
     _tdm_load_checked,
     _tdm_pass_done,
     _tdm_store,
+    _wait_lds,
 )
 from primus_turbo.flydsl.mega.gfx1250.prims import (
     CPOL_DEVICE_STREAM,
@@ -38,6 +41,7 @@ from primus_turbo.flydsl.mega.gfx1250.prims import (
     cast,
     ceildiv,
     copy_warp,
+    elem_ptr,
     ld,
     read_clock,
     spin_timed_out,
@@ -123,6 +127,34 @@ def _tdm_send_row(row_lds, src_addr, dst_addr, num_bytes: int):
         tdm_ops.tensor_wait(0)
         passes = passes + fx.Int32(1)
         moved = _tdm_pass_done(start, passes, TDM_REDO_TICKS, TDM_REDO_MAX, True)
+
+
+@ASTRewriter.transform
+def _tdm_store_row(row_lds, dst_addr, num_bytes: int):
+    """The row in the wave's LDS row buffer ``row_lds`` to a peer's ``dst_addr`` with a system-scope TDM store, done
+    on return; stored again if the pass took long enough to have been evicted (see :func:`_tdm_send_row`)."""
+    moved = fx.Int32(0)
+    passes = fx.Int32(0)
+    while moved == fx.Int32(0):
+        start = read_clock()
+        _tdm_store(row_lds, dst_addr, num_bytes, cache_policy=SYS_STORE)
+        tdm_ops.tensor_wait(0)
+        passes = passes + fx.Int32(1)
+        moved = _tdm_pass_done(start, passes, TDM_REDO_TICKS, TDM_REDO_MAX, True)
+
+
+def _st_lds_bf16x8(row_lds, col, value):
+    """Eight bf16 at column ``col`` (a multiple of 8) of the LDS row at ``row_lds``, one 16-byte store."""
+    word = llvm.BitcastOp(ir.IntegerType.get_signless(128), fx.as_ir_value(value)).result
+    # a plain store: st() emits an atomic one, and atomics stop at 8 bytes
+    llvm.StoreOp(word, elem_ptr(row_lds, col // fx.Int32(_PVEC), 3, 16), alignment=16)
+
+
+def _finish_row(tdm_row, num_bytes: int):
+    """Send the row the wave just wrote to its LDS buffer: ``tdm_row`` = ``(row_lds, dst_addr)``."""
+    row_lds, dst_addr = tdm_row
+    _wait_lds()
+    _tdm_store_row(row_lds, dst_addr, num_bytes)
 
 
 def is_primary_route(expert_ids, topk_position, num_experts_per_rank):
@@ -287,9 +319,21 @@ def _pool_row_resource(l2_ptr, pool_row, row_bytes, is_present=True):
 
 
 def _sum_pool_rows(
-    pool_rows, l2_ptr, combine_token_res, dst_base, dropped_base, lane_col, hidden, bias=None, warp=_WARP
+    pool_rows,
+    l2_ptr,
+    combine_token_res,
+    dst_base,
+    dropped_base,
+    lane_col,
+    hidden,
+    bias=None,
+    warp=_WARP,
+    tdm_row=None,
 ):
     """Store the f32 sum of the present pool_rows (ascending, -1 absent) as one bf16 row at dst_base.
+
+    ``tdm_row`` = ``(row_lds, dst_addr)``: the row goes through the wave's LDS row buffer and a TDM store to
+    ``dst_addr`` instead of per-lane stores (whole rows of ``warp * 8`` columns only).
 
     ``bias`` = ``(bias_ptr, tile_to_expert_res, weight_res)`` adds each present row's routing weight
     times its expert's bias row, the ``out + b * p`` Megatron applies to an expert's fc2 output."""
@@ -347,17 +391,23 @@ def _sum_pool_rows(
         1, min(num_full_chunks, ceildiv(loads_per_chunk * num_full_chunks, _MAX_LOADS_IN_FLIGHT))
     )
     chunks_per_pass = max(1, ceildiv(num_full_chunks, num_passes))
+    assert tdm_row is None or not tail_cols, "the TDM row store takes whole rows of warp * 8 columns"
     for first_chunk in range(0, num_full_chunks, chunks_per_pass):
         last_chunk = min(first_chunk + chunks_per_pass, num_full_chunks)
         cols = [fx.Int32(chunk * cols_per_step) + lane_col for chunk in range(first_chunk, last_chunk)]
         for col, row_sum in zip(cols, accumulate(cols)):
-            # publish to a remote agent
-            buffer_store(
-                fx.arith.trunc_f(bf16_vec, row_sum),
-                combine_token_res,
-                dst_base + col,
-                cache_modifier=CPOL_SYSTEM_STREAM,
-            )
+            if tdm_row is not None:
+                _st_lds_bf16x8(tdm_row[0], col, fx.arith.trunc_f(bf16_vec, row_sum))
+            else:
+                # publish to a remote agent
+                buffer_store(
+                    fx.arith.trunc_f(bf16_vec, row_sum),
+                    combine_token_res,
+                    dst_base + col,
+                    cache_modifier=CPOL_SYSTEM_STREAM,
+                )
+    if tdm_row is not None:
+        _finish_row(tdm_row, row_bytes)
     if tail_cols:
         col = fx.Int32(num_full_chunks * cols_per_step) + lane_col
         is_in_tail = lane_col < fx.Int32(tail_cols)
@@ -379,7 +429,7 @@ def _wave_sum_f32(value, warp):
 
 
 def _sum_pool_rows_post_norm(
-    pool_rows, l2_ptr, combine_token_res, dst_base, lane_col, hidden, post_norm, warp
+    pool_rows, l2_ptr, combine_token_res, dst_base, lane_col, hidden, post_norm, warp, tdm_row=None
 ):
     """:func:`_sum_pool_rows` of each present row's post norm with its routing weight, also storing its rstd.
 
@@ -444,13 +494,18 @@ def _sum_pool_rows_post_norm(
     for pool_row in pool_rows[1:]:
         emit_if_then(pool_row >= fx.Int32(0), later_row(pool_row))
     for col, acc in zip(cols, sums):
-        # publish to a remote agent
-        buffer_store(
-            fx.arith.trunc_f(bf16_vec, fx.memref_load_vec(acc)),
-            combine_token_res,
-            dst_base + col,
-            cache_modifier=CPOL_SYSTEM_STREAM,
-        )
+        if tdm_row is not None:
+            _st_lds_bf16x8(tdm_row[0], col, fx.arith.trunc_f(bf16_vec, fx.memref_load_vec(acc)))
+        else:
+            # publish to a remote agent
+            buffer_store(
+                fx.arith.trunc_f(bf16_vec, fx.memref_load_vec(acc)),
+                combine_token_res,
+                dst_base + col,
+                cache_modifier=CPOL_SYSTEM_STREAM,
+            )
+    if tdm_row is not None:
+        _finish_row(tdm_row, row_bytes)
 
 
 # rows the workgroup-wide norm backward keeps in flight per pass (their loads overlap; one barrier per pass)
@@ -705,8 +760,12 @@ def combine_bf16_tile(
     bias: Optional[tuple] = None,
     block_threads: int = _BLOCK_THREADS,
     post_norm: Optional[tuple] = None,
+    row_lds: Optional[ArithValue] = None,
 ):
     """Push each fold row in [first_fold_row, +num_fold_rows) as its recv token's sum to the primary route.
+
+    With ``row_lds`` (the LDS address of one ``hidden``-wide bf16 row buffer per wave) each pushed row is written to
+    the wave's buffer and moves to the peer with a TDM store: on gfx1250 a CU copy to a peer GPU is much slower.
 
     ``l2_ptr`` (i64) is this rank's L2 GEMM output, one row per pool row; only this rank reads it.
     ``bias``: the experts' fc2 bias, see :func:`_sum_pool_rows`. ``post_norm``: each row normalized and weighted
@@ -730,6 +789,9 @@ def combine_bf16_tile(
     lane_id = thread_index % fx.Int32(warp)
     lane_col = lane_id * fx.Int32(_PVEC)
     dropped_base = fx.Int32(num_max_routes * hidden)
+    tdm = row_lds is not None
+    assert not tdm or (tail_cols == 0 and bias is None), "the TDM push takes whole rows and no bias"
+    wave_row_lds = _readfirstlane_i32(row_lds + warp_id * fx.Int32(row_bytes)) if const_expr(tdm) else None
 
     dst_rank = buffer_load(recv_dst_rank_res, segment_idx, vec_width=1, dtype=fx.T.i32)
     # hoist workspace-derived values before the dynamic loop (rewriter can't carry Workspace)
@@ -777,15 +839,25 @@ def combine_bf16_tile(
         for u in range_constexpr(len(fold_rows)):
             push_payload(fold_rows[u], pool_rows_per_row[u], dst_routes[u])
         # payload and grad_gate stores retire before the flags that topk_reduce_bf16_tile waits on
+        if const_expr(tdm):
+            tdm_ops.tensor_wait(0)
         wait_mem_all()
         for u in range_constexpr(len(fold_rows)):
             st(reduce_flag_addr, reduce_bank + dst_routes[u], epoch, scope="sys")
 
     def push_payload(fold_row, pool_rows, dst_route):
         dst_base = dst_route * fx.Int32(hidden)
+        tdm_row = (
+            (
+                wave_row_lds,
+                _uniform_i64(combine_token_addr + cast(dst_route, fx.T.i64) * fx.Int64(row_bytes)),
+            )
+            if const_expr(tdm)
+            else None
+        )
         if const_expr(post_norm is not None):
             _sum_pool_rows_post_norm(
-                pool_rows, l2_ptr, combine_token_res, dst_base, lane_col, hidden, post_norm, warp
+                pool_rows, l2_ptr, combine_token_res, dst_base, lane_col, hidden, post_norm, warp, tdm_row
             )
         elif const_expr(bias is not None):
             # a bias term rides the sum, so with one the single-row copy has nothing to offer
@@ -793,7 +865,7 @@ def combine_bf16_tile(
                 pool_rows, l2_ptr, combine_token_res, dst_base, dropped_base, lane_col, hidden, bias, warp
             )
         else:
-            push_rows_sum(fold_row, pool_rows, dst_route, dst_base)
+            push_rows_sum(fold_row, pool_rows, dst_route, dst_base, tdm_row)
         if const_expr(has_grad_gate):
             # lane k pushes the grad_gate of pool_rows[k] to that row's own route
             lane_pool_row = pool_rows[0]
@@ -806,37 +878,59 @@ def combine_bf16_tile(
             gate_dst = arith.select(is_gate_lane, gate_route, fx.Int32(num_max_routes))
             buffer_store(gate_value, combine_gate_res, gate_dst, cache_modifier=CPOL_SYSTEM_STREAM)
 
-    def push_rows_sum(fold_row, pool_rows, dst_route, dst_base):
+    def push_rows_sum(fold_row, pool_rows, dst_route, dst_base, tdm_row):
         second_pool_row = pool_rows[1] if num_topk > 1 else fx.Int32(-1)
-        if second_pool_row < fx.Int32(0):
-            copy_warp(
-                combine_token_addr,
-                # i64 row base: fold_row * row_words overflows i32 on large pools
-                l2_ptr + cast(fold_row, fx.T.i64) * fx.Int64(row_bytes),
-                num_full_chunks * cols_per_step * 2,
-                dst_off=dst_route * fx.Int32(row_words),
-                load_cache_modifier=CPOL_DEVICE_STREAM,  # read the same-agent GEMM stage
-                store_cache_modifier=CPOL_SYSTEM_STREAM,  # publish to a remote agent
-                warp=warp,
-            )
-            if const_expr(tail_cols):
-                col = fx.Int32(num_full_chunks * cols_per_step) + lane_col
-                is_in_tail = lane_col < fx.Int32(tail_cols)
-                fold_row_res = _pool_row_resource(l2_ptr, fold_row, row_bytes)
-                safe_col = arith.select(is_in_tail, col, fx.Int32(hidden - _PVEC))
-                tail_value = buffer_load(
-                    fold_row_res,
-                    safe_col,
-                    vec_width=_PVEC,
-                    dtype=fx.T.bf16,
-                    cache_modifier=CPOL_DEVICE_STREAM,
+        if const_expr(tdm):
+            if second_pool_row < fx.Int32(0):
+                # one route: its L2 row as it is, through the wave's LDS row
+                _tdm_send_row(
+                    tdm_row[0],
+                    _uniform_i64(l2_ptr + cast(fold_row, fx.T.i64) * fx.Int64(row_bytes)),
+                    tdm_row[1],
+                    row_bytes,
                 )
-                dst = arith.select(is_in_tail, dst_base + col, dropped_base)
-                buffer_store(tail_value, combine_token_res, dst, cache_modifier=CPOL_SYSTEM_STREAM)
+            else:
+                _sum_pool_rows(
+                    pool_rows,
+                    l2_ptr,
+                    combine_token_res,
+                    dst_base,
+                    dropped_base,
+                    lane_col,
+                    hidden,
+                    warp=warp,
+                    tdm_row=tdm_row,
+                )
         else:
-            _sum_pool_rows(
-                pool_rows, l2_ptr, combine_token_res, dst_base, dropped_base, lane_col, hidden, warp=warp
-            )
+            if second_pool_row < fx.Int32(0):
+                copy_warp(
+                    combine_token_addr,
+                    # i64 row base: fold_row * row_words overflows i32 on large pools
+                    l2_ptr + cast(fold_row, fx.T.i64) * fx.Int64(row_bytes),
+                    num_full_chunks * cols_per_step * 2,
+                    dst_off=dst_route * fx.Int32(row_words),
+                    load_cache_modifier=CPOL_DEVICE_STREAM,  # read the same-agent GEMM stage
+                    store_cache_modifier=CPOL_SYSTEM_STREAM,  # publish to a remote agent
+                    warp=warp,
+                )
+                if const_expr(tail_cols):
+                    col = fx.Int32(num_full_chunks * cols_per_step) + lane_col
+                    is_in_tail = lane_col < fx.Int32(tail_cols)
+                    fold_row_res = _pool_row_resource(l2_ptr, fold_row, row_bytes)
+                    safe_col = arith.select(is_in_tail, col, fx.Int32(hidden - _PVEC))
+                    tail_value = buffer_load(
+                        fold_row_res,
+                        safe_col,
+                        vec_width=_PVEC,
+                        dtype=fx.T.bf16,
+                        cache_modifier=CPOL_DEVICE_STREAM,
+                    )
+                    dst = arith.select(is_in_tail, dst_base + col, dropped_base)
+                    buffer_store(tail_value, combine_token_res, dst, cache_modifier=CPOL_SYSTEM_STREAM)
+            else:
+                _sum_pool_rows(
+                    pool_rows, l2_ptr, combine_token_res, dst_base, dropped_base, lane_col, hidden, warp=warp
+                )
 
     local_count = (num_fold_rows - warp_id + fx.Int32(num_warps - 1)) // fx.Int32(num_warps)
     num_grouped = (local_count // fx.Int32(_ROW_UNROLL)) * fx.Int32(_ROW_UNROLL)

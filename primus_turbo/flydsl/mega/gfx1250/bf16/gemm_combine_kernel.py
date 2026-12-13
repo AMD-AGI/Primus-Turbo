@@ -38,6 +38,7 @@ role branches and is masked with ``live`` elsewhere -- no dynamic branch covers 
 from __future__ import annotations
 
 import functools
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -82,6 +83,10 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
     get_symm_buffer_for_mega_moe,
 )
 from primus_turbo.flydsl.utils.buffer_ops import create_buffer_resource_from_addr
+
+# the combine's rows move to the peers with TDM (a CU copy to a peer GPU is much slower on gfx1250); 0 keeps the
+# per-lane stores, for comparison
+_COMBINE_TDM = os.environ.get("PRIMUS_TURBO_MEGA_COMBINE_TDM", "1") == "1"
 
 # fold rows per combine work item: two rows for each wave of the default 8-wave workgroup
 _FOLD_CHUNK_ROWS = 16
@@ -150,11 +155,16 @@ def _launch_gemm_combine_nt(
     COMBINE_ONLY: Constexpr[bool],
     HAS_POST_NORM: Constexpr[bool] = False,
     POST_NORM_EPS: Constexpr[float] = 0.0,
+    COMBINE_TDM: Constexpr[bool] = False,
 ):
     block = m_warp * n_warp * WAVE
     # COMBINE_ONLY: the L2 output comes in through ``arg_l2``, computed elsewhere (the MXFP8 Mega's grouped
     # GEMM); every workgroup combines, and the LDS holds only the combine's chunk table
     arena_bytes = (NUM_EXPERTS + 3) * 4 if COMBINE_ONLY else tile_geometry(tile_m, tile_n, tile_k, B_NN)[3]
+    # the combine workgroups' TDM row buffers (one hidden-wide bf16 row per wave) after their chunk counters
+    row_lds_offset = ((NUM_EXPERTS + 3) * 4 + 255) // 256 * 256
+    if COMBINE_TDM:
+        arena_bytes = max(arena_bytes, row_lds_offset + m_warp * n_warp * N * EB)
     if arena_bytes > GFX1250_LDS_BYTES:
         raise ValueError(f"LDS arena {arena_bytes} B exceeds {GFX1250_LDS_BYTES} B")
     NUM_COMBINE = NUM_LEAD_COMBINE + NUM_TAIL_COMBINE
@@ -427,6 +437,7 @@ def _launch_gemm_combine_nt(
                         else None
                     ),
                     block_threads=block,
+                    row_lds=cast(lds, T.i32) + fx.Int32(row_lds_offset) if const_expr(COMBINE_TDM) else None,
                     post_norm=(
                         (
                             create_buffer_resource_from_addr(
@@ -721,6 +732,7 @@ def gemm_combine_nt_gfx1250(
         combine_only,
         has_post_norm,
         float(post_norm_eps) if has_post_norm else 0.0,
+        _COMBINE_TDM and N % (WAVE * 8) == 0 and not has_bias,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)
