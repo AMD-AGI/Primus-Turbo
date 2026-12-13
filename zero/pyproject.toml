@@ -1,0 +1,7 @@
+[build-system]
+# setup.py builds primus_zero._C against the installed PyTorch: pip install --no-build-isolation
+requires = ["setuptools==69.5.1", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

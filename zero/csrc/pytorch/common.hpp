@@ -10,7 +10,7 @@
 #if defined(PRIMUS_TURBO_GFX1250) || defined(PRIMUS_TURBO_GFX950)
 
 #include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <ATen/hip/HIPContext.h>
 #include <cstdint>
 
 #include "runtime/macros.h"

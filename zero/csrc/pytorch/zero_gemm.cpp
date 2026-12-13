@@ -8,7 +8,7 @@
 
 #if defined(PRIMUS_TURBO_GFX1250) || defined(PRIMUS_TURBO_GFX950)
 
-#include <ATen/cuda/CUDAContext.h>
+#include <ATen/hip/HIPContext.h>
 
 #include "common.hpp"
 

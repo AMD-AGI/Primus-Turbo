@@ -38,12 +38,6 @@ PRIMUS_TURBO_FRAMEWORK = [
 BUILD_TORCH = "PYTORCH" in PRIMUS_TURBO_FRAMEWORK
 BUILD_JAX = "JAX" in PRIMUS_TURBO_FRAMEWORK
 
-# -------- Zero* (zero/) --------
-# PRIMUS_TURBO_ZERO_ONLY=1 builds primus_zero._C (zero/csrc) and nothing else, for iterating on
-# the Zero* kernels without the rest of the build; zero/build.sh sets it.
-ZERO_ONLY = os.environ.get("PRIMUS_TURBO_ZERO_ONLY", "0").strip().lower() in ("1", "true", "on")
-ZERO_CSRC = PROJECT_ROOT / "zero" / "csrc"
-
 # -------- Supported GPU ARCHS --------
 SUPPORTED_GPU_ARCHS = ["gfx942", "gfx950", "gfx1250"]
 
@@ -411,34 +405,6 @@ def get_common_flags(archs=None):
     }
 
 
-def zero_link_args():
-    """The Zero* ops (zero/csrc/runtime/sdma) create their SDMA queues through the KFD thunk.
-
-    The static libhsakmt is linked with its symbols hidden: ROCr carries its own copy, and an exported
-    one here would interpose on it. None if no ROCm lib directory holds libhsakmt.a.
-    """
-    from tools.build_utils import rocm_sdk_devel_library_home
-
-    candidates = [Path(_join_rocm_home("lib"))]
-    sdk = rocm_sdk_devel_library_home()
-    if sdk:
-        candidates.insert(0, Path(sdk) / "lib")
-    for lib in candidates:
-        if (lib / "libhsakmt.a").exists():
-            sysdeps = lib / "rocm_sysdeps" / "lib"
-            return [
-                str(lib / "libhsakmt.a"),
-                f"-L{sysdeps}",
-                f"-Wl,-rpath,{sysdeps}",
-                "-ldrm",
-                "-ldrm_amdgpu",
-                "-lnuma",
-                "-Wl,--exclude-libs,libhsakmt.a",
-            ]
-    print(f"[Primus-Turbo Setup] libhsakmt.a not found (looked in {[str(c) for c in candidates]})")
-    return None
-
-
 def build_kernels_extension():
     extra_flags = get_common_flags()
     extra_flags["extra_link_args"] += [
@@ -526,65 +492,22 @@ def build_torch_extension():
     )
 
 
-def zero_arch(offload_arch_list):
-    """The one architecture primus_zero._C is built for: gfx1250 if the build has it, else gfx950."""
-    archs = [arch for arch in ("gfx1250", "gfx950") if f"--offload-arch={arch}" in offload_arch_list]
-    if len(archs) > 1:
-        print(f"[Primus-Turbo Setup] primus_zero._C builds for one architecture: {archs[0]}, not {archs[1:]}")
-    return archs[0] if archs else None
-
-
-def build_zero_extension(arch):
-    """primus_zero._C: ZeroEP and the Zero* collective GEMMs (gfx1250 and gfx950), from zero/csrc,
-    for one architecture (zero/csrc/runtime/arch/arch.cuh).
-
-    An extension of its own that links neither libprimus_turbo_kernels nor the torch _C, so it can be
-    rebuilt alone (ZERO_ONLY). Its translation units make no device calls into each other, so it is
-    built without -fgpu-rdc: every object carries its finished device code, an edit recompiles that
-    file only, and the link generates no device code. Sources under a gfx1250/ directory build for
-    gfx1250 only, under gfx950/ for gfx950 only. Without libhsakmt.a a full build skips it (None); a ZERO_ONLY
-    build fails.
+def build_zero_extension(offload_arch_list):
+    """primus_zero._C (zero/), built from Zero's own build config (zero/build_config.py) for gfx1250 if
+    the build has it, else gfx950; None for other architectures, without PyTorch, or (with a warning)
+    without libhsakmt.a. It links neither libprimus_turbo_kernels nor the torch _C, and zero/build.sh
+    builds the same extension without the rest of Primus-Turbo.
     """
-    from torch.utils.cpp_extension import CUDAExtension
-
-    link_args = zero_link_args()
-    if link_args is None:
-        if ZERO_ONLY:
-            raise RuntimeError("the Zero* ops need libhsakmt.a")
-        print(f"[Primus-Turbo Setup] WARNING: primus_zero._C ({arch}) not built: no libhsakmt.a")
+    if not BUILD_TORCH:
         return None
-
-    rdc_only = {"-fgpu-rdc", "--hip-link", "-Xoffload-linker", "--allow-multiple-definition"}
-    extra_flags = get_common_flags(archs=([f"--offload-arch={arch}"], [f"-DPRIMUS_TURBO_{arch.upper()}"]))
-    # zero/csrc carries its own copies of the HipKittens headers (zero/third_party/hipkittens: cdna5, cdna4)
-    # and includes them directly, so the 3rdparty/hipkittens architecture define does not apply.
-    extra_flags["extra_compile_args"] = {
-        key: [f for f in flags if f not in rdc_only and f != "-DKITTENS_CDNA4"]
-        for key, flags in extra_flags["extra_compile_args"].items()
-    }
-    extra_flags["extra_link_args"] = [
-        f for f in extra_flags["extra_link_args"] if f not in rdc_only and not f.startswith("--offload-arch=")
-    ] + link_args
-
-    other_arch = {"gfx1250": "gfx950", "gfx950": "gfx1250"}[arch]
-    sources = sorted(
-        Path(dirname, name)
-        for dirname, _, names in os.walk(ZERO_CSRC)
-        for name in names
-        if Path(name).suffix in (".cpp", ".cu")
-        and "_hip." not in name
-        and other_arch not in Path(dirname).relative_to(ZERO_CSRC).parts
+    spec = importlib.util.spec_from_file_location(
+        "primus_zero_build_config", PROJECT_ROOT / "zero" / "build_config.py"
     )
-    return CUDAExtension(
-        name="primus_zero._C",
-        sources=sources,
-        include_dirs=[
-            ZERO_CSRC,
-            PROJECT_ROOT / "zero" / "third_party",
-            Path(PROJECT_ROOT / "csrc" / "include"),
-        ],
-        **extra_flags,
-    )
+    config = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(config)
+    archs = [f.split("=", 1)[1] for f in offload_arch_list if f.startswith("--offload-arch=")]
+    arch = config.target_arch(";".join(archs))
+    return config.extension(arch) if arch else None
 
 
 def build_jax_extension():
@@ -634,25 +557,16 @@ if __name__ == "__main__":
     setup_cxx_env()
 
     # Build metadata
-    if not ZERO_ONLY:
-        write_build_info()
+    write_build_info()
 
     offload_arch_list, _ = get_offload_archs()
 
     # Extensions (hipified here; see keep_timestamps_of_unchanged_hipify_outputs)
-    with keep_timestamps_of_unchanged_hipify_outputs(
-        PROJECT_ROOT / "csrc", PROJECT_ROOT / "zero", PROJECT_ROOT / "3rdparty"
-    ):
-        if ZERO_ONLY:
-            kernels_ext = torch_ext = jax_ext = None
-        else:
-            kernels_ext = build_kernels_extension()
-            torch_ext = build_torch_extension()
-            jax_ext = build_jax_extension()
-        zero_target = zero_arch(offload_arch_list)
-        if ZERO_ONLY and zero_target is None:
-            raise ValueError("PRIMUS_TURBO_ZERO_ONLY builds for gfx1250 or gfx950 (GPU_ARCHS)")
-        zero_ext = build_zero_extension(zero_target) if BUILD_TORCH and zero_target else None
+    with keep_timestamps_of_unchanged_hipify_outputs(PROJECT_ROOT / "csrc", PROJECT_ROOT / "3rdparty"):
+        kernels_ext = build_kernels_extension()
+        torch_ext = build_torch_extension()
+        jax_ext = build_jax_extension()
+    zero_ext = build_zero_extension(offload_arch_list)
     ext_modules = [e for e in (kernels_ext, torch_ext, jax_ext, zero_ext) if e is not None]
 
     # Entry points and Install Requires
@@ -661,7 +575,7 @@ if __name__ == "__main__":
         "scipy",
     ]
 
-    hk_mla_package_data = [] if ZERO_ONLY else build_hk_mla_hsaco(offload_arch_list)
+    hk_mla_package_data = build_hk_mla_hsaco(offload_arch_list)
 
     # flydsl 0.3.4.1 does support gfx1250: the four symbols the gfx1250 kernels need
     # (rocdl.WMMA, rocdl.make_tdm_atom, rocdl.tdm_ops, rocdl.ds_load_tr16_b128) are all
