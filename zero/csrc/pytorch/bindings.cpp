@@ -82,6 +82,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                           pybind11::arg("epoch"), pybind11::arg("num_ranks"), pybind11::arg("rank"),
                           pybind11::arg("chunks"), pybind11::arg("tile"),
                           pybind11::arg("first_tile") = 0, pybind11::arg("num_tiles") = 0);
+    collective_module.def("gemm_rs_multi", &zero_collective::gemm_rs_multi, pybind11::arg("a"),
+                          pybind11::arg("b"), pybind11::arg("out"), pybind11::arg("stage"),
+                          pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("counters"),
+                          pybind11::arg("epoch"), pybind11::arg("num_ranks"), pybind11::arg("rank"),
+                          pybind11::arg("chunks"), pybind11::arg("tile"),
+                          pybind11::arg("first_tile"), pybind11::arg("num_tiles"));
     collective_module.def("a2a_gemm", &zero_collective::a2a_gemm, pybind11::arg("a"),
                           pybind11::arg("b"), pybind11::arg("out"), pybind11::arg("bank"),
                           pybind11::arg("flags"), pybind11::arg("epoch"),

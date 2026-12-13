@@ -98,10 +98,12 @@ void ag_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, in
     zc::ag_gemm(args, to_tile(tile), at::cuda::getCurrentCUDAStream());
 }
 
-void gemm_rs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
-             const std::optional<at::Tensor> &stage, int64_t bank, int64_t flags, int64_t counters,
-             int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
-             const std::vector<int64_t> &tile, int64_t first_tile, int64_t num_tiles) {
+namespace {
+
+zc::RsGemmArgs rs_args(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
+                       const std::optional<at::Tensor> &stage, int64_t bank, int64_t flags,
+                       int64_t counters, int64_t epoch, int64_t num_ranks, int64_t rank,
+                       int64_t chunks, int64_t first_tile, int64_t num_tiles) {
     int64_t rows, N, K;
     check_operands(a, b, rows, N, K);
     PRIMUS_TURBO_CHECK(num_ranks >= 1 && num_ranks <= zc::kMaxPeers + 1, "num_ranks=", num_ranks);
@@ -133,7 +135,39 @@ void gemm_rs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
     args.chunks     = (int) chunks;
     args.first_tile = (int) first_tile;
     args.num_tiles  = (int) num_tiles;
-    zc::gemm_rs(args, to_tile(tile), at::cuda::getCurrentCUDAStream());
+    return args;
+}
+
+} // namespace
+
+void gemm_rs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
+             const std::optional<at::Tensor> &stage, int64_t bank, int64_t flags, int64_t counters,
+             int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
+             const std::vector<int64_t> &tile, int64_t first_tile, int64_t num_tiles) {
+    zc::gemm_rs(rs_args(a, b, out, stage, bank, flags, counters, epoch, num_ranks, rank, chunks,
+                        first_tile, num_tiles),
+                to_tile(tile), at::cuda::getCurrentCUDAStream());
+}
+
+void gemm_rs_multi(const std::vector<at::Tensor> &a, const std::vector<at::Tensor> &b,
+                   const std::vector<at::Tensor>                &out,
+                   const std::vector<std::optional<at::Tensor>> &stage,
+                   const std::vector<int64_t> &bank, const std::vector<int64_t> &flags,
+                   const std::vector<int64_t> &counters, int64_t epoch, int64_t num_ranks,
+                   int64_t rank, const std::vector<int64_t> &chunks,
+                   const std::vector<int64_t> &tile, const std::vector<int64_t> &first_tile,
+                   const std::vector<int64_t> &num_tiles) {
+    const size_t n = a.size();
+    PRIMUS_TURBO_CHECK(n >= 1 && n <= (size_t) zc::kMaxRsMulti && b.size() == n &&
+                           out.size() == n && stage.size() == n && bank.size() == n &&
+                           flags.size() == n && counters.size() == n && chunks.size() == n &&
+                           first_tile.size() == n && num_tiles.size() == n,
+                       "zero_gemm_rs_multi: ", n, " ops, unequal argument lists");
+    zc::RsGemmArgs args[zc::kMaxRsMulti];
+    for (size_t i = 0; i < n; i++)
+        args[i] = rs_args(a[i], b[i], out[i], stage[i], bank[i], flags[i], counters[i], epoch,
+                          num_ranks, rank, chunks[i], first_tile[i], num_tiles[i]);
+    zc::gemm_rs_multi(args, (int) n, to_tile(tile), at::cuda::getCurrentCUDAStream());
 }
 
 void a2a_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,

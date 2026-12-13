@@ -157,6 +157,10 @@ struct RsGemmArgs {
     int first_tile = 0, num_tiles = 0;
 };
 void gemm_rs(const RsGemmArgs &args, const GemmTile &tile, hipStream_t stream);
+// Up to kMaxRsMulti of them (each its tile range) as one launch where the architecture has one
+// (gfx950), so that their tiles fill whole waves together; else one launch each, in order.
+constexpr int kMaxRsMulti = 4;
+void gemm_rs_multi(const RsGemmArgs *args, int n, const GemmTile &tile, hipStream_t stream);
 
 // ZeroA2A + GEMM (Ulysses, attention out -> o_proj): out [M, N] = A @ b^T with A [M, R * K] whose
 // columns [src * K, (src + 1) * K) are rank src's a rows [rank * M, (rank + 1) * M). Rank src's

@@ -46,4 +46,11 @@ void launch_tiles(const Schedule &s, const Epilogue &e, const bf16 *b, int N, in
         <<<s.tiles(), Cfg::kThreads, 0, stream>>>(b, N, K, s, e);
 }
 
+// The grouped RS launch (gfx950's kernel_gfx950.cuh): not here, the caller launches each.
+template <class Cfg>
+bool launch_rs_multi(const RsSchedule<Cfg> *, const RsEpilogue *, const void *const *, const int *,
+                     const int *, const int *, int, hipStream_t) {
+    return false;
+}
+
 } // namespace primus_turbo::zero_collective::gemm_tile

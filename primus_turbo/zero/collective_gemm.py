@@ -85,6 +85,7 @@ WORKSPACE_NAME = "gfx1250_zero"
 DEFAULT_NUM_QUEUES = None
 GFX1250_NUM_QUEUES = 8
 MAX_CHUNKS = 64
+MAX_RS_MULTI = 4  # zero_collective.h kMaxRsMulti: RS GEMMs per grouped launch
 
 
 def _module():
@@ -948,14 +949,30 @@ def zero_gemm_rs_group(
                 tile,
             )
             e["peer_tiles"] = (R - 1) * (e["M"] // tile_m) * -(-e["N"] // tile_n)
-        for e in entries:
-            if e["peer_tiles"]:
-                mod.gemm_rs(*e["args"], first_tile=0, num_tiles=e["peer_tiles"])
+
+        def launch(es, ranges):
+            # the ops' tile ranges as one launch (gfx950: their tiles fill whole waves together)
+            for k in range(0, len(es), MAX_RS_MULTI):
+                part = list(zip(es[k : k + MAX_RS_MULTI], ranges[k : k + MAX_RS_MULTI]))
+                cols = list(zip(*[e["args"][:10] for e, _ in part]))
+                mod.gemm_rs_multi(
+                    *[list(c) for c in cols[:7]],
+                    epoch if parts == "all" else 0,
+                    R,
+                    rank,
+                    [e["ch"] for e, _ in part],
+                    tile,
+                    [r[0] for _, r in part],
+                    [r[1] for _, r in part],
+                )
+
+        peers = [e for e in entries if e["peer_tiles"]]
+        if peers:
+            launch(peers, [(0, e["peer_tiles"]) for e in peers])
         for i in order:
             if wgrads[i] is not None:
                 zero_gemm_wgrad(wgrads[i][0], wgrads[i][1], out=wgrads[i][2])
-        for e in entries:
-            mod.gemm_rs(*e["args"], first_tile=e["peer_tiles"], num_tiles=0)
+        launch(entries, [(e["peer_tiles"], 0) for e in entries])
     if parts != "gemm" and R > 1:
         pusher.join()
     outs = [None] * len(ops)

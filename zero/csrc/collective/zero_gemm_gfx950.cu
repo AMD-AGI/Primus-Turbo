@@ -34,6 +34,10 @@ void gemm_rs(const RsGemmArgs &args, const GemmTile &tile, hipStream_t stream) {
     Ops::gemm_rs(args, tile, stream);
 }
 
+void gemm_rs_multi(const RsGemmArgs *args, int n, const GemmTile &tile, hipStream_t stream) {
+    Ops::gemm_rs_multi(args, n, tile, stream);
+}
+
 void a2a_gemm(const A2aGemmArgs &args, const GemmTile &tile, hipStream_t stream) {
     Ops::a2a_gemm(args, tile, stream);
 }

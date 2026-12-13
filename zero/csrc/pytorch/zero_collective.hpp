@@ -78,6 +78,15 @@ void gemm_rs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out,
              const std::optional<at::Tensor> &stage, int64_t bank, int64_t flags, int64_t counters,
              int64_t epoch, int64_t num_ranks, int64_t rank, int64_t chunks,
              const std::vector<int64_t> &tile, int64_t first_tile = 0, int64_t num_tiles = 0);
+// Several gemm_rs launches (each its tile range) as one where the architecture has it (gfx950).
+void gemm_rs_multi(const std::vector<at::Tensor> &a, const std::vector<at::Tensor> &b,
+                   const std::vector<at::Tensor>                &out,
+                   const std::vector<std::optional<at::Tensor>> &stage,
+                   const std::vector<int64_t> &bank, const std::vector<int64_t> &flags,
+                   const std::vector<int64_t> &counters, int64_t epoch, int64_t num_ranks,
+                   int64_t rank, const std::vector<int64_t> &chunks,
+                   const std::vector<int64_t> &tile, const std::vector<int64_t> &first_tile,
+                   const std::vector<int64_t> &num_tiles);
 
 // out [M, N] = a2a(a [R * M, K]) @ b [N, R * K]^T, the peers' columns from `bank`.
 void a2a_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &out, int64_t bank,

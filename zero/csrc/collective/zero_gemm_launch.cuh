@@ -153,6 +153,55 @@ template <class Tiles> struct GemmOps {
         });
     }
 
+    static void gemm_rs_multi(const RsGemmArgs *g, int n, const GemmTile &tile,
+                              hipStream_t stream) {
+        PRIMUS_TURBO_CHECK(n >= 1 && n <= kMaxRsMulti, "zero_gemm_rs_multi: ", n, " ops");
+        bool launched = false;
+        Tiles::dispatch(tile, [&]<class Cfg>() {
+            RsSchedule<Cfg> s[kMaxRsMulti];
+            RsEpilogue      e[kMaxRsMulti];
+            const void     *b[kMaxRsMulti];
+            int             K[kMaxRsMulti], first[kMaxRsMulti], count[kMaxRsMulti];
+            for (int i = 0; i < n; i++) {
+                check_shape("zero_gemm_rs", tile, g[i].M, g[i].N, g[i].K, g[i].R);
+                check_group("zero_gemm_rs", tile, g[i].M, g[i].R, g[i].rank, g[i].chunks);
+                PRIMUS_TURBO_CHECK(g[i].R == 1 || (g[i].bank != nullptr && g[i].stage != nullptr),
+                                   "zero_gemm_rs: no bank or staging buffer");
+                PRIMUS_TURBO_CHECK(g[i].epoch == 0 || g[i].flags != nullptr,
+                                   "zero_gemm_rs: no flags");
+                PRIMUS_TURBO_CHECK(g[i].K % Cfg::kKMultiple == 0, "zero GEMM: K=", g[i].K,
+                                   " must be a multiple of ", Cfg::kKMultiple);
+                s[i]            = RsSchedule<Cfg>{static_cast<const bf16 *>(g[i].a),
+                                                  static_cast<bf16 *>(g[i].out),
+                                                  static_cast<bf16 *>(g[i].stage),
+                                                  g[i].M,
+                                                  g[i].N,
+                                                  g[i].K,
+                                                  g[i].R,
+                                                  g[i].rank,
+                                                  g[i].chunks,
+                                                  tile.group_m};
+                e[i]            = RsEpilogue{{g[i].counters},
+                                             {static_cast<const bf16 *>(g[i].bank), g[i].flags, g[i].epoch,
+                                              g[i].M, g[i].N, g[i].R, g[i].rank}};
+                b[i]            = g[i].b;
+                K[i]            = g[i].K;
+                first[i]        = g[i].first_tile;
+                const int tiles = s[i].tiles();
+                count[i]        = g[i].num_tiles ? g[i].num_tiles : tiles - first[i];
+                PRIMUS_TURBO_CHECK(first[i] >= 0 && count[i] > 0 && first[i] + count[i] <= tiles,
+                                   "zero GEMM: tiles [", first[i], ", ", first[i] + count[i],
+                                   ") of ", tiles);
+            }
+            launched = launch_rs_multi<Cfg>(s, e, b, K, first, count, n, stream);
+            if (launched)
+                PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+        });
+        if (!launched)
+            for (int i = 0; i < n; i++)
+                gemm_rs(g[i], tile, stream);
+    }
+
     static void a2a_gemm(const A2aGemmArgs &g, const GemmTile &tile, hipStream_t stream) {
         check_shape("zero_a2a_gemm", tile, g.M, g.N, g.R * g.K);
         check_group("zero_a2a_gemm", tile, g.M, g.R, g.rank, g.chunks, true);
