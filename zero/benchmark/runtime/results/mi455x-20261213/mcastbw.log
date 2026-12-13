@@ -1,0 +1,15 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe mcastbw 0 1 256
+RESULT {"exp":"mcastbw","gpu":0,"peers":"1","mib":256,"mode":"multicast_one_queue","delivered_gbps":1417.3,"bad_words":0}
+RESULT {"exp":"mcastbw","gpu":0,"peers":"1","mib":256,"mode":"copy_per_peer_one_queue","delivered_gbps":1569.1,"bad_words":0}
+RESULT {"exp":"mcastbw","gpu":0,"peers":"1","mib":256,"mode":"copy_per_peer_queue_per_engine","delivered_gbps":1569.4,"bad_words":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe mcastbw 0 1,2 256
+RESULT {"exp":"mcastbw","gpu":0,"peers":"1,2","mib":256,"mode":"multicast_one_queue","delivered_gbps":1511.6,"bad_words":0}
+RESULT {"exp":"mcastbw","gpu":0,"peers":"1,2","mib":256,"mode":"copy_per_peer_one_queue","delivered_gbps":1617.3,"bad_words":0}
+RESULT {"exp":"mcastbw","gpu":0,"peers":"1,2","mib":256,"mode":"copy_per_peer_queue_per_engine","delivered_gbps":1615.7,"bad_words":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe mcastbw 0 1,2,3 256
+RESULT {"exp":"mcastbw","gpu":0,"peers":"1,2,3","mib":256,"mode":"multicast_one_queue","delivered_gbps":1546.5,"bad_words":0}
+RESULT {"exp":"mcastbw","gpu":0,"peers":"1,2,3","mib":256,"mode":"copy_per_peer_one_queue","delivered_gbps":1601.6,"bad_words":0}
+RESULT {"exp":"mcastbw","gpu":0,"peers":"1,2,3","mib":256,"mode":"copy_per_peer_queue_per_engine","delivered_gbps":1629.0,"bad_words":0}
+EXIT 0

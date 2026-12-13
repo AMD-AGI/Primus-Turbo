@@ -1,0 +1,36 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe pingpong 0 1 64 200 fence local
+RESULT {"exp":"pingpong","a":0,"b":1,"bytes":64,"rounds":200,"signal":"copy+fence64","flag_side":"reader_local_poll","ok":true,"round_trip_us_median":12.040,"min":11.960}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe pingpong 0 1 4096 200 fence local
+RESULT {"exp":"pingpong","a":0,"b":1,"bytes":4096,"rounds":200,"signal":"copy+fence64","flag_side":"reader_local_poll","ok":true,"round_trip_us_median":13.400,"min":13.120}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe pingpong 0 1 65536 200 fence local
+RESULT {"exp":"pingpong","a":0,"b":1,"bytes":65536,"rounds":200,"signal":"copy+fence64","flag_side":"reader_local_poll","ok":true,"round_trip_us_median":14.200,"min":13.680}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe pingpong 0 1 64 200 fence remote
+RESULT {"exp":"pingpong","a":0,"b":1,"bytes":64,"rounds":200,"signal":"copy+fence64","flag_side":"writer_remote_poll","ok":true,"round_trip_us_median":13.920,"min":13.840}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe pingpong 0 1 4096 200 fence remote
+RESULT {"exp":"pingpong","a":0,"b":1,"bytes":4096,"rounds":200,"signal":"copy+fence64","flag_side":"writer_remote_poll","ok":true,"round_trip_us_median":14.600,"min":14.520}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe pingpong 0 1 65536 200 fence remote
+RESULT {"exp":"pingpong","a":0,"b":1,"bytes":65536,"rounds":200,"signal":"copy+fence64","flag_side":"writer_remote_poll","ok":true,"round_trip_us_median":15.280,"min":14.800}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe pingpong 0 1 64 200 ws local
+RESULT {"exp":"pingpong","a":0,"b":1,"bytes":64,"rounds":200,"signal":"copy_waitsignal","flag_side":"reader_local_poll","ok":true,"round_trip_us_median":11.760,"min":11.520}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe pingpong 0 1 4096 200 ws local
+RESULT {"exp":"pingpong","a":0,"b":1,"bytes":4096,"rounds":200,"signal":"copy_waitsignal","flag_side":"reader_local_poll","ok":true,"round_trip_us_median":13.160,"min":12.880}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe pingpong 0 1 65536 200 ws local
+RESULT {"exp":"pingpong","a":0,"b":1,"bytes":65536,"rounds":200,"signal":"copy_waitsignal","flag_side":"reader_local_poll","ok":true,"round_trip_us_median":13.720,"min":13.320}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe pingpong 0 1 64 200 ws remote
+RESULT {"exp":"pingpong","a":0,"b":1,"bytes":64,"rounds":200,"signal":"copy_waitsignal","flag_side":"writer_remote_poll","ok":true,"round_trip_us_median":13.800,"min":13.720}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe pingpong 0 1 4096 200 ws remote
+RESULT {"exp":"pingpong","a":0,"b":1,"bytes":4096,"rounds":200,"signal":"copy_waitsignal","flag_side":"writer_remote_poll","ok":true,"round_trip_us_median":14.400,"min":14.280}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe pingpong 0 1 65536 200 ws remote
+RESULT {"exp":"pingpong","a":0,"b":1,"bytes":65536,"rounds":200,"signal":"copy_waitsignal","flag_side":"writer_remote_poll","ok":true,"round_trip_us_median":14.720,"min":14.520}
+EXIT 0

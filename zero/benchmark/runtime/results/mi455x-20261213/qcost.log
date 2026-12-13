@@ -1,0 +1,5 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe qcost 0 16
+RESULT {"exp":"qcost","queues":16,"create_us_per_queue":7782.8,"destroy_us_per_queue":4418.4}
+RESULT {"exp":"qcost","queues":16,"create_us_per_queue":6737.2,"destroy_us_per_queue":4396.9}
+RESULT {"exp":"qcost","queues":16,"create_us_per_queue":6810.0,"destroy_us_per_queue":4478.0}
+EXIT 0

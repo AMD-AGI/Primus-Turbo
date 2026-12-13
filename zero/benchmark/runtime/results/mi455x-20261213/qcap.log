@@ -1,0 +1,18 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe qcap 0 0 0
+INFO queue 6 on engine 0: benchmark/runtime/sdma_probe.cu:196 in function ProbeQueue: hsakmt error 6 from hsaKmtCreateQueueExt(node, HSA_QUEUE_SDMA_BY_ENG_ID, 100, HSA_QUEUE_PRIORITY_NORMAL, e, ring, kRingBytes, nullptr, &res)
+RESULT {"exp":"qcap","gpu":0,"hsa_enable_sdma":"0","warm":0,"queues_on_engine_0":6,"queues_total":96,"per_engine":"6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6"}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe qcap 0 0 0
+INFO queue 6 on engine 0: benchmark/runtime/sdma_probe.cu:196 in function ProbeQueue: hsakmt error 6 from hsaKmtCreateQueueExt(node, HSA_QUEUE_SDMA_BY_ENG_ID, 100, HSA_QUEUE_PRIORITY_NORMAL, e, ring, kRingBytes, nullptr, &res)
+RESULT {"exp":"qcap","gpu":0,"hsa_enable_sdma":"1","warm":0,"queues_on_engine_0":6,"queues_total":96,"per_engine":"6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6"}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe qcap 0 0 1
+INFO queue 0 on engine 0: benchmark/runtime/sdma_probe.cu:196 in function ProbeQueue: hsakmt error 3 from hsaKmtCreateQueueExt(node, HSA_QUEUE_SDMA_BY_ENG_ID, 100, HSA_QUEUE_PRIORITY_NORMAL, e, ring, kRingBytes, nullptr, &res)
+RESULT {"exp":"qcap","gpu":0,"hsa_enable_sdma":"1","warm":1,"queues_on_engine_0":0,"queues_total":0,"per_engine":"0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe qcap 0 0 2
+INFO early queue created on engine 15
+INFO early queue still executes after ROCr copies: true
+INFO queue 6 on engine 0: benchmark/runtime/sdma_probe.cu:196 in function ProbeQueue: hsakmt error 6 from hsaKmtCreateQueueExt(node, HSA_QUEUE_SDMA_BY_ENG_ID, 100, HSA_QUEUE_PRIORITY_NORMAL, e, ring, kRingBytes, nullptr, &res)
+RESULT {"exp":"qcap","gpu":0,"hsa_enable_sdma":"1","warm":2,"queues_on_engine_0":6,"queues_total":95,"per_engine":"6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,5"}
+EXIT 0

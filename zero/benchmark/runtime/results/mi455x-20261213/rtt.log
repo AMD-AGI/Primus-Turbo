@@ -1,0 +1,10 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe rtt 0 0
+RESULT {"exp":"rtt","engine":0,"ring":"dev","fence_word":"device_uncached","device_round_trip_us_median":4.520,"min":4.320}
+RESULT {"exp":"rtt","engine":0,"ring":"dev","fence_word":"host","device_round_trip_us_median":4.680,"min":4.560}
+RESULT {"exp":"rtt","what":"device_post_db_to_ts_us","ring":"dev","median":3.100}
+RESULT {"exp":"rtt","what":"k_doorbells_one_kernel","ring":"dev","k":64,"engine_span_us":77.760}
+RESULT {"exp":"rtt","engine":0,"ring":"host","fence_word":"device_uncached","device_round_trip_us_median":4.720,"min":4.360}
+RESULT {"exp":"rtt","engine":0,"ring":"host","fence_word":"host","device_round_trip_us_median":5.160,"min":4.440}
+RESULT {"exp":"rtt","what":"device_post_db_to_ts_us","ring":"host","median":3.230}
+RESULT {"exp":"rtt","what":"k_doorbells_one_kernel","ring":"host","k":64,"engine_span_us":90.640}
+EXIT 0

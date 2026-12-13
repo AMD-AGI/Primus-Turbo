@@ -1,0 +1,3 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe wrap 0 400
+RESULT {"exp":"wrap","posts":400,"ring_bytes":4194304,"bytes_posted":16715036,"ring_wraps":3.99,"bad_words":0}
+EXIT 0

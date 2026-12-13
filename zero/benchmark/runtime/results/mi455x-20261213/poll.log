@@ -1,0 +1,10 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe poll 0 0
+RESULT {"exp":"poll","engine":0,"flag":"device_cached","interval":1,"store_to_ts_us_median":1.220,"min":1.140,"max":1.500}
+RESULT {"exp":"poll","engine":0,"flag":"device_cached","interval":16,"store_to_ts_us_median":1.300,"min":1.180,"max":1.460}
+RESULT {"exp":"poll","engine":0,"flag":"device_cached","interval":256,"store_to_ts_us_median":1.940,"min":1.140,"max":5.020}
+RESULT {"exp":"poll","engine":0,"flag":"device_cached","interval":4096,"store_to_ts_us_median":43.020,"min":38.020,"max":44.460}
+RESULT {"exp":"poll","engine":0,"flag":"device_uncached","interval":1,"store_to_ts_us_median":1.260,"min":1.180,"max":1.940}
+RESULT {"exp":"poll","engine":0,"flag":"device_uncached","interval":16,"store_to_ts_us_median":1.380,"min":1.140,"max":1.540}
+RESULT {"exp":"poll","engine":0,"flag":"device_uncached","interval":256,"store_to_ts_us_median":3.300,"min":1.180,"max":5.340}
+RESULT {"exp":"poll","engine":0,"flag":"device_uncached","interval":4096,"store_to_ts_us_median":42.820,"min":37.820,"max":44.260}
+EXIT 0

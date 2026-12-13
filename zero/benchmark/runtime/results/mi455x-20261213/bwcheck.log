@@ -1,0 +1,40 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bwcheck 0 -1 1024 1
+RESULT {"exp":"bwcheck","gpu":0,"dst":-1,"queues":1,"mib_per_queue":1024,"iter":0,"ts_span_us":975.6,"cu_seen_fence_us":979.3,"gbps_by_ts":1100.6,"gbps_by_fence":1096.5,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":-1,"queues":1,"mib_per_queue":1024,"iter":1,"ts_span_us":974.0,"cu_seen_fence_us":976.3,"gbps_by_ts":1102.4,"gbps_by_fence":1099.8,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":-1,"queues":1,"mib_per_queue":1024,"iter":2,"ts_span_us":975.0,"cu_seen_fence_us":976.8,"gbps_by_ts":1101.2,"gbps_by_fence":1099.2,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":-1,"queues":1,"mib_per_queue":1024,"iter":3,"ts_span_us":974.0,"cu_seen_fence_us":976.3,"gbps_by_ts":1102.4,"gbps_by_fence":1099.8,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":-1,"queues":1,"mib_per_queue":1024,"iter":4,"ts_span_us":974.0,"cu_seen_fence_us":975.8,"gbps_by_ts":1102.4,"gbps_by_fence":1100.4,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":-1,"queues":1,"mib_per_queue":1024,"iter":5,"ts_span_us":973.5,"cu_seen_fence_us":975.8,"gbps_by_ts":1102.9,"gbps_by_fence":1100.4,"bad_words":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bwcheck 0 1 1024 1
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":1,"mib_per_queue":1024,"iter":0,"ts_span_us":658.8,"cu_seen_fence_us":662.2,"gbps_by_ts":1629.8,"gbps_by_fence":1621.5,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":1,"mib_per_queue":1024,"iter":1,"ts_span_us":663.6,"cu_seen_fence_us":665.5,"gbps_by_ts":1618.1,"gbps_by_fence":1613.4,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":1,"mib_per_queue":1024,"iter":2,"ts_span_us":665.0,"cu_seen_fence_us":667.2,"gbps_by_ts":1614.6,"gbps_by_fence":1609.3,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":1,"mib_per_queue":1024,"iter":3,"ts_span_us":656.3,"cu_seen_fence_us":658.0,"gbps_by_ts":1636.1,"gbps_by_fence":1631.9,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":1,"mib_per_queue":1024,"iter":4,"ts_span_us":665.2,"cu_seen_fence_us":667.5,"gbps_by_ts":1614.2,"gbps_by_fence":1608.6,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":1,"mib_per_queue":1024,"iter":5,"ts_span_us":668.7,"cu_seen_fence_us":670.8,"gbps_by_ts":1605.7,"gbps_by_fence":1600.8,"bad_words":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bwcheck 0 -1 512 4
+RESULT {"exp":"bwcheck","gpu":0,"dst":-1,"queues":4,"mib_per_queue":512,"iter":0,"ts_span_us":1942.9,"cu_seen_fence_us":1951.8,"gbps_by_ts":1105.3,"gbps_by_fence":1100.3,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":-1,"queues":4,"mib_per_queue":512,"iter":1,"ts_span_us":1944.5,"cu_seen_fence_us":1952.1,"gbps_by_ts":1104.4,"gbps_by_fence":1100.1,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":-1,"queues":4,"mib_per_queue":512,"iter":2,"ts_span_us":1946.0,"cu_seen_fence_us":1953.4,"gbps_by_ts":1103.5,"gbps_by_fence":1099.3,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":-1,"queues":4,"mib_per_queue":512,"iter":3,"ts_span_us":1944.4,"cu_seen_fence_us":1951.7,"gbps_by_ts":1104.5,"gbps_by_fence":1100.3,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":-1,"queues":4,"mib_per_queue":512,"iter":4,"ts_span_us":1943.6,"cu_seen_fence_us":1951.6,"gbps_by_ts":1104.9,"gbps_by_fence":1100.4,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":-1,"queues":4,"mib_per_queue":512,"iter":5,"ts_span_us":1946.0,"cu_seen_fence_us":1953.5,"gbps_by_ts":1103.5,"gbps_by_fence":1099.3,"bad_words":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bwcheck 0 1 512 4
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":4,"mib_per_queue":512,"iter":0,"ts_span_us":1310.6,"cu_seen_fence_us":1318.6,"gbps_by_ts":1638.6,"gbps_by_fence":1628.6,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":4,"mib_per_queue":512,"iter":1,"ts_span_us":1312.4,"cu_seen_fence_us":1319.9,"gbps_by_ts":1636.3,"gbps_by_fence":1627.1,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":4,"mib_per_queue":512,"iter":2,"ts_span_us":1312.5,"cu_seen_fence_us":1320.6,"gbps_by_ts":1636.1,"gbps_by_fence":1626.2,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":4,"mib_per_queue":512,"iter":3,"ts_span_us":1312.9,"cu_seen_fence_us":1319.5,"gbps_by_ts":1635.7,"gbps_by_fence":1627.4,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":4,"mib_per_queue":512,"iter":4,"ts_span_us":1310.5,"cu_seen_fence_us":1317.8,"gbps_by_ts":1638.7,"gbps_by_fence":1629.6,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":4,"mib_per_queue":512,"iter":5,"ts_span_us":1311.6,"cu_seen_fence_us":1318.8,"gbps_by_ts":1637.3,"gbps_by_fence":1628.4,"bad_words":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bwcheck 0 1 256 8
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":8,"mib_per_queue":256,"iter":0,"ts_span_us":1309.7,"cu_seen_fence_us":1324.9,"gbps_by_ts":1639.6,"gbps_by_fence":1620.9,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":8,"mib_per_queue":256,"iter":1,"ts_span_us":1311.9,"cu_seen_fence_us":1327.5,"gbps_by_ts":1636.9,"gbps_by_fence":1617.7,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":8,"mib_per_queue":256,"iter":2,"ts_span_us":1310.4,"cu_seen_fence_us":1326.1,"gbps_by_ts":1638.9,"gbps_by_fence":1619.4,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":8,"mib_per_queue":256,"iter":3,"ts_span_us":1312.6,"cu_seen_fence_us":1328.4,"gbps_by_ts":1636.1,"gbps_by_fence":1616.6,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":8,"mib_per_queue":256,"iter":4,"ts_span_us":1312.3,"cu_seen_fence_us":1326.5,"gbps_by_ts":1636.4,"gbps_by_fence":1618.9,"bad_words":0}
+RESULT {"exp":"bwcheck","gpu":0,"dst":1,"queues":8,"mib_per_queue":256,"iter":5,"ts_span_us":1311.2,"cu_seen_fence_us":1325.2,"gbps_by_ts":1637.8,"gbps_by_fence":1620.4,"bad_words":0}
+EXIT 0

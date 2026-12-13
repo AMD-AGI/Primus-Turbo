@@ -1,0 +1,124 @@
+# 09 · 分阶段实现路线
+
+原则：
+
+- **先测、再统一、后优化。** 每个阶段都有可以检查的退出条件。
+- 正确性修复与性能改动分开提交。
+- 每个阶段结束时，现有测试和基准不能回退（基准波动在噪声内，噪声由同一机器上的重复运行确定）。
+- 只改 gfx1250 路径；gfx950 路径保持原样并继续能编译。
+- 现有 GEMM kernel 的 mainloop 不改。
+- 所有工作在独立分支上进行，不自行合并。
+
+## P0 · 第二批实验（不改生产代码）
+
+在 `zero/benchmark/runtime/` 中完成 [03](03-experiment-plan.md) 的 E08–E17，结果追加到 [04](04-experiment-results.md)。
+
+| 优先级 | 实验 | 决定什么 |
+| --- | --- | --- |
+| 1 | E09 阻塞队列的全局代价 | 阻塞预算的默认值；GEMM-RS 现有模式是否需要改 |
+| 1 | E12 2.8 ms 卡顿复现 | 是否保留 `num_queues ≤ 8` 和收发引擎分组 |
+| 2 | E10 分块流水模型 | 计划构建器选块大小和队列数的规则 |
+| 2 | E15 SDMA→SDMA 数据校验、消费侧 acquire | 内存序模型的两条边 |
+| 2 | E17 WS 的比较函数 | WS 能否承载 `≥` 语义 |
+| 3 | E11 IB 重放 | 静态计划用 IB 还是直接写 ring |
+| 3 | E08 同引擎远端同步、E14 原子信号分散 | lease 的引擎规则；signal 池布局 |
+| 3 | E13 完整算子 CU 成本（含有效的 CU 拷贝对照） | 候选 4、5 的收益上限 |
+| 4 | E16 POLL 超时 | watchdog 能否依赖硬件超时 |
+
+**退出条件**：[06](06-proposed-runtime.md) 中标注"待 E0x"的默认值全部确定，或者明确记录为仍然未知并给出原因。
+
+## P1 · 硬件抽象层与统一投递（行为不变）
+
+交付：
+
+- `csrc/runtime/sdma/gfx1250/packets.cuh` 增加 WS、FENCE_64B、COND_EXE、INDIRECT、MULTICAST 的编码，字段注释对应 ROCr `sdma_registers.h`。
+- 新增 L1 `reserve / emit / commit`（header-only）。commit 是唯一写 wptr 和 doorbell 的地方，arch 层的 release 只在这里。
+- gfx1250 路径上的 7 个 doorbell 位点改用 commit：
+  - `ep/gfx1250/post.cuh` 2 个；
+  - `ep/combine.cuh` 3 个（两种架构共用，commit 要能在 gfx950 上展开为原来的序列）；
+  - `collective/zero_collective.cu` 2 个。
+- `ep/gfx950/post.cuh` 的 2 个位点保持原样。
+- 两项正确性修复，**单独提交**：
+  - `put_atomic_add64` 设置 CPV；
+  - AG-GEMM、A2A-GEMM 消费侧在自旋后加 acquire（E15 先确认必要性，并测量每个 tile 的开销）。
+
+验证：
+
+- `zero/tests` 全部通过；
+- EP、collective、collective GEMM 的现有基准在噪声内不变；
+- 用反汇编或 `--save-temps` 检查投递路径的 VGPR/SGPR/LDS 用量不增加。
+
+**退出条件**：gfx1250 上没有手写的 wptr/doorbell 序列；两项修复各自有测试。
+
+## P2 · QueueRegistry、Lease、Context
+
+交付：
+
+- 每进程每卡一个 Registry，初始化时一次建好预算内的队列，按引擎创建，失败时报告。
+- 检查初始化顺序：Registry 必须在 ROCr 首次 SDMA 拷贝之前创建，否则给出明确错误（E06 的行为）。
+- Lease 独占、绑定 stream、`may_block` 计入全卡预算。
+- EP 改为每个 `(device, group, stream)` 一个 context（修复键里没有进程组的问题）；collective 和 collective GEMM 使用自己的 context。
+- 按 E12 的结论保留或去掉 `num_queues ≤ 8` 的断言。
+- 调试 watchdog：读 rptr/wptr 和 signal，停滞时解码 rptr 处的包并打印。
+
+验证：
+
+- EP 与 collective GEMM 在不同 stream 上同时运行，lease 不相交，结果正确；
+- 预算超出时报错；
+- watchdog 能在人为制造的挂起（等待一个永远不会写的 flag）中给出正确诊断。
+
+**退出条件**：`queue_pool` 的进程级 map 被 Registry 替代；没有两个 context 共享同一个队列。
+
+## P3 · Signal、静态计划、Push/Xfer 合并
+
+交付：
+
+- 统一 Signal：64 位，`≥` 比较，每个 signal 独占 cache line，放在读端，设备侧 epoch。
+- GEMM-RS 的相等比较改为 `≥`（修复永久挂起风险）。
+- 去掉每次投递的 done FENCE：ring 空间统一用 rptr，完成只用显式 signal。
+- `ctx.retain(tensor, until=signal)`，覆盖 GEMM-RS 每次调用分配的 stage。
+- 计划构建器：Item + Policy（`per_link`、`blocks`、`order_rot`、轮转）；构建时检查无环、阻塞预算、ring 容量。按形状缓存。
+- Push 和 Xfer 合并到同一套 Item 投递，删除平行实现。
+- E11 结论为正时，`launch` 改为补丁 + INDIRECT。
+- 对称注册的销毁带 barrier，被计划引用时禁止销毁。
+
+验证：
+
+- 4 个 collective GEMM 和 AG/RS/A2A 的正确性测试；
+- 至少一个算子在 CUDA graph capture 下正确运行多次（验证设备侧 epoch）；
+- 端到端时间不劣于 P2；如果有提升（done FENCE、阻塞预算），按 E09/E10 的预测解释差异。
+
+**退出条件**：`zero_collective.cu` 中只剩一套投递实现；主机侧不再持有 epoch。
+
+## P4 · 研究原型（按 P0 的结论选择）
+
+每个原型都对比明确的基线，并报告实测收益，包括没有收益的情况：
+
+| 原型 | 基线 | 度量 |
+| --- | --- | --- |
+| 候选 4：AG + hipBLASLt GEMM，chunk 级 launch + CP stream wait | 串行 AG → GEMM；Zero 融合 AG-GEMM | 端到端时间、GEMM 效率损失、多 stream 等待的影响 |
+| 候选 5：EP dispatch 去掉 `wait_kernel` 忙等 | 现有 dispatch | dispatch 延迟；同期另一 stream 上 GEMM 的吞吐 |
+| ZeroMoE expert 级流水（dispatch + GEMM1；GEMM2 + combine） | dispatch → 全量等待 → grouped GEMM → combine | MoE 层时间；各 expert 到达时间分布；信号数量的开销 |
+| 候选 2：按模型选块大小和队列数 | 现有手调参数 | 小块流水的有效带宽 |
+
+**最终验证**：任何被采纳的性能改动，都要在真实 LLM 训练步（例如 Primus-Turbo 的 MoE 模型配置）中确认端到端收益，而不只是在单算子基准上。
+
+## 范围外（本路线不做）
+
+- gfx950 路径的统一（等 gfx1250 设计稳定后再评估）；
+- 全局调度器、常驻 kernel；
+- 多节点（RDMA）；
+- Runtime 管理数据缓冲的分配。
+
+## 依赖关系
+
+```mermaid
+flowchart LR
+  P0["P0 第二批实验"] --> P1["P1 HAL + 统一投递"]
+  P1 --> P2["P2 Registry / Lease"]
+  P2 --> P3["P3 Signal / 计划 / Push-Xfer 合并"]
+  P0 --> P4["P4 研究原型"]
+  P3 --> P4
+```
+
+P1 只依赖 P0 中的 E15（acquire 修复是否必要），其余部分可以与 P0 并行。P4 的候选 4 只需要 Runtime 的 signal，可以在 P2 之后提前开始。

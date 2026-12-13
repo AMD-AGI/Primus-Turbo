@@ -1,0 +1,15 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe newpkt 0 0 ts64
+RESULT {"exp":"newpkt","test":"ts64","engine":0,"completed":true,"word_ok":true}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe newpkt 0 0 mcast
+RESULT {"exp":"newpkt","test":"mcast","engine":0,"completed":true,"dst1_ok":true,"dst2_ok":true}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe newpkt 0 0 ib
+RESULT {"exp":"newpkt","test":"ib","engine":0,"completed":true,"ib_ts_written":true,"after_ts_written":true}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe newpkt 0 0 ws
+RESULT {"exp":"newpkt","test":"ws","engine":0,"completed":true,"copy_ok":true,"signal_word":1,"copy_end_after_flag_us":7.620000,"waited":true}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe newpkt 0 0 wsind
+RESULT {"exp":"newpkt","test":"wsind","engine":0,"completed":true,"copy_ok":true,"signal_word":1}
+EXIT 0

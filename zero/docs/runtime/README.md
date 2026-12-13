@@ -1,0 +1,65 @@
+# Zero Runtime for MI455X · 架构探索
+
+这是一个研究目录，目标是为 ZeroEP、ZeroMoE、ZeroCollectiveGEMM、ZeroAttention 设计一个统一、低开销、可组合、由 SDMA 驱动的通信 Runtime。只考虑 MI455X（gfx1250），不重新实现 RCCL。本阶段只做研究，不改生产代码。基线是 `refactor/zero-subproject` 09661555，工作分支是 `research/zero-runtime-gfx1250`。
+
+## 结论摘要
+
+1. **一个 SDMA 引擎就能跑满整卡带宽**（本卡 ~1.10 TB/s、出卡 ~1.62 TB/s）。所有引擎、所有进程、本卡和出卡流量共享 ~1.65 TB/s 的上限。多引擎提供的是包处理能力（每引擎 ~12.5 M 包/s，线性叠加）和互相独立的 FIFO，不是带宽。
+2. **同步包是细粒度通信的一阶成本**：远端写后的每个 FENCE/signal/POLL 要 ~4.5–5 µs。信号必须按批，块大小和队列数要按代价模型联合选择。
+3. **依赖驱动执行在硬件上可行**。POLL、WAIT-SIGNAL 拷贝、COND_EXE、INDIRECT IB、间接地址拷贝都能在用户队列上工作；预投递的 SDMA 链跨卡推进不需要 CU。边界：
+   - 没有分支、循环、多地址等待；
+   - POLL 没有可用的超时；
+   - 同时阻塞的队列有全局代价（初步：4–6 个阻塞队列使其他引擎上的拷贝慢 ~1.5×）。
+4. **反方向也不需要 CU 自旋**：`hipStreamWaitValue64` 可以在 SDMA 写 flag 后 ~2.2 µs 内放行一个未修改的 kernel。这为"GEMM 零修改的 chunk 级重叠"提供了依据。
+5. **SDMA payload 对 GEMM 的干扰在噪声到 ~3% 之间**（FP8 大 M 形状最敏感）。但"整个通信操作不占 CU"不成立：投递、reduce、消费端等待仍然需要 CU 或 CP。
+6. **现有 Zero 已经实现了 tile 级依赖驱动传输**（collective GEMM）。它的问题是：
+   - 9 个手写 doorbell 位点、两套 ring 约定、五种完成信号；
+   - 没有资源仲裁；
+   - 契约隐患：相等比较的 POLL、缺失的 acquire、无 barrier 的销毁。
+7. **推荐方案 B**：统一 Runtime 管理资源（独占 lease / context），以静态计划为主，EP 保留设备侧动态投递。**不推荐全局动态调度器**：它最主要的收益来源（跨引擎带宽均衡）在这块硬件上不存在，反而会增加延迟、占用 CU，并破坏预投递链。
+8. **统一 Runtime 的性能收益目前没有被证明**。它在组合性和正确性上的收益是明确的；性能项（去掉每次投递的 done FENCE、阻塞预算、去掉 EP 忙等、chunk 级外部 GEMM 重叠）要用第二批实验和原型来测量。
+
+## 文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [01-mi455x-hardware.md](01-mi455x-hardware.md) | 硬件机制：引擎/队列、packet 能力、内存序、代价模型、能力矩阵 |
+| [02-current-runtime-audit.md](02-current-runtime-audit.md) | 现有 Zero 的 9 个算子调用链、资源、技术债核实、对统一 Runtime 的启示 |
+| [03-experiment-plan.md](03-experiment-plan.md) | 实验工具、E01–E07（已做）、E08–E17（待做） |
+| [04-experiment-results.md](04-experiment-results.md) | 实验结果与结论，与既有数据的差异 |
+| [05-architecture-options.md](05-architecture-options.md) | A / B / C 三种架构的比较与选择依据 |
+| [06-proposed-runtime.md](06-proposed-runtime.md) | 推荐设计：分层、队列/引擎归属、API 草案、内存序、依赖与推进、内存管理、代价模型、风险 |
+| [07-application-mapping.md](07-application-mapping.md) | ZeroEP、Collective GEMM、ZeroMoE 三个场景的推演 |
+| [08-research-opportunities.md](08-research-opportunities.md) | Phase 6 问题的回答，10 个候选方向（假设、证据、实验、收益、边界、风险） |
+| [09-implementation-roadmap.md](09-implementation-roadmap.md) | P0–P4 分阶段路线与退出条件 |
+
+## 证据等级
+
+文中每条结论都带标记：
+
+- 【源码】驱动、ROCr 或 Zero 源码中写明的事实；
+- 【实验】本研究在 4×MI455X 上测得；
+- 【既有】已有文档中的测量；
+- 【假设】由上面推出、尚未验证；
+- 【未知】没有依据，不假设硬件支持。
+
+## 复现
+
+实验代码在 `zero/benchmark/runtime/`：
+
+| 文件 | 内容 |
+| --- | --- |
+| `sdma_probe.cu` | 独立的 hsakmt 微基准，覆盖 E01–E04、E06、E07 和 streamwait |
+| `gemm_interference.py` | E05 |
+| `run_first_batch.sh` | 一键运行全部阶段 |
+| `summarize.py` | 生成 04 中的表格 |
+
+原始日志、环境信息和每条命令都在 `zero/benchmark/runtime/results/mi455x-20261213/`。
+
+```bash
+# in the container, from zero/
+HSA_ENABLE_SDMA=0 benchmark/runtime/run_first_batch.sh /tmp/rt_out
+python3 benchmark/runtime/summarize.py /tmp/rt_out/results.jsonl
+```
+
+环境：4×MI455X，SDMA 固件 36150，amdgpu 7.2.4，HIP 7.18，内核 7.0.0-38。结论只覆盖这一组版本和单节点 4 卡。

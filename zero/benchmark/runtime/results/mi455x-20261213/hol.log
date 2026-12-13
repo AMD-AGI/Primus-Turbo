@@ -1,0 +1,33 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe hol 0 0 0 1 16
+RESULT {"exp":"hol","pollers":1,"engines":[0,0,1],"flag_gpu":-1,"interval":16,"ok":true,"flag_set_after_b_post_us":2052.8,"last_poller_done_after_flag_us":1.5,"b_start_after_post_us":2.3,"b_end_after_post_us":9.3,"c_start_after_post_us":3.7,"c_end_after_post_us":11.4}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe hol 0 0 1 2 16
+RESULT {"exp":"hol","pollers":1,"engines":[0,1,2],"flag_gpu":-1,"interval":16,"ok":true,"flag_set_after_b_post_us":2050.4,"last_poller_done_after_flag_us":1.6,"b_start_after_post_us":2.1,"b_end_after_post_us":10.1,"c_start_after_post_us":3.5,"c_end_after_post_us":12.1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe hol 0 0 2 8 16
+RESULT {"exp":"hol","pollers":1,"engines":[0,2,8],"flag_gpu":-1,"interval":16,"ok":true,"flag_set_after_b_post_us":2050.7,"last_poller_done_after_flag_us":1.6,"b_start_after_post_us":2.2,"b_end_after_post_us":10.1,"c_start_after_post_us":3.7,"c_end_after_post_us":12.3}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe hol 0 0 0 1 4096
+RESULT {"exp":"hol","pollers":1,"engines":[0,0,1],"flag_gpu":-1,"interval":4096,"ok":true,"flag_set_after_b_post_us":2052.5,"last_poller_done_after_flag_us":52.5,"b_start_after_post_us":2.1,"b_end_after_post_us":8.8,"c_start_after_post_us":3.7,"c_end_after_post_us":10.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe hol 0 0 1 2 4096
+RESULT {"exp":"hol","pollers":1,"engines":[0,1,2],"flag_gpu":-1,"interval":4096,"ok":true,"flag_set_after_b_post_us":2051.8,"last_poller_done_after_flag_us":53.7,"b_start_after_post_us":2.2,"b_end_after_post_us":9.0,"c_start_after_post_us":3.8,"c_end_after_post_us":10.5}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe hol 0 0 2 8 4096
+RESULT {"exp":"hol","pollers":1,"engines":[0,2,8],"flag_gpu":-1,"interval":4096,"ok":true,"flag_set_after_b_post_us":2050.8,"last_poller_done_after_flag_us":53.4,"b_start_after_post_us":2.1,"b_end_after_post_us":9.4,"c_start_after_post_us":3.7,"c_end_after_post_us":11.9}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe hol 0 0 0 1 16 1 1
+RESULT {"exp":"hol","pollers":1,"engines":[0,0,1],"flag_gpu":1,"interval":16,"ok":true,"flag_set_after_b_post_us":2052.1,"last_poller_done_after_flag_us":7.8,"b_start_after_post_us":2.2,"b_end_after_post_us":8.8,"c_start_after_post_us":3.1,"c_end_after_post_us":10.4}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe hol 0 0 0 1 16 -1 4
+RESULT {"exp":"hol","pollers":4,"engines":[0,0,1],"flag_gpu":-1,"interval":16,"ok":true,"flag_set_after_b_post_us":2050.9,"last_poller_done_after_flag_us":1.6,"b_start_after_post_us":3.4,"b_end_after_post_us":14.0,"c_start_after_post_us":3.6,"c_end_after_post_us":13.8}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe hol 0 0 0 1 16 1 4
+RESULT {"exp":"hol","pollers":4,"engines":[0,0,1],"flag_gpu":1,"interval":16,"ok":true,"flag_set_after_b_post_us":2051.6,"last_poller_done_after_flag_us":7.3,"b_start_after_post_us":4.4,"b_end_after_post_us":18.9,"c_start_after_post_us":4.2,"c_end_after_post_us":17.8}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe hol 0 0 0 1 1 1 4
+RESULT {"exp":"hol","pollers":4,"engines":[0,0,1],"flag_gpu":1,"interval":1,"ok":true,"flag_set_after_b_post_us":2057.4,"last_poller_done_after_flag_us":7.7,"b_start_after_post_us":4.4,"b_end_after_post_us":17.4,"c_start_after_post_us":4.0,"c_end_after_post_us":15.9}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe hol 0 0 1 2 16 1 4
+RESULT {"exp":"hol","pollers":4,"engines":[0,1,2],"flag_gpu":1,"interval":16,"ok":true,"flag_set_after_b_post_us":2055.5,"last_poller_done_after_flag_us":7.4,"b_start_after_post_us":4.8,"b_end_after_post_us":17.8,"c_start_after_post_us":4.6,"c_end_after_post_us":17.4}
+EXIT 0

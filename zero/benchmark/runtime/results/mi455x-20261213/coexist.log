@@ -1,0 +1,38 @@
+CMD together: /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 0 -1 0 256 3 ;; /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 0 -1 1 256 3
+LOAD_READY
+LOAD_READY
+RESULT {"exp":"load","gpu":0,"queues":1,"seconds":3.00,"gbps":549.4}
+RESULT {"exp":"load","gpu":0,"queues":1,"seconds":3.00,"gbps":549.4}
+CMD together: /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 0 -1 0 256 3 ;; /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 0 -1 0 256 3
+LOAD_READY
+LOAD_READY
+RESULT {"exp":"load","gpu":0,"queues":1,"seconds":3.00,"gbps":550.1}
+RESULT {"exp":"load","gpu":0,"queues":1,"seconds":3.00,"gbps":549.0}
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 0 -1 0 256 3
+LOAD_READY
+RESULT {"exp":"load","gpu":0,"queues":1,"seconds":3.00,"gbps":1049.8}
+EXIT 0
+CMD together: /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 0 1 0 256 3 ;; /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 1 0 0 256 3
+LOAD_READY
+LOAD_READY
+RESULT {"exp":"load","gpu":0,"queues":1,"seconds":3.00,"gbps":1486.9}
+RESULT {"exp":"load","gpu":1,"queues":1,"seconds":3.00,"gbps":1494.3}
+CMD together: /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 0 1 0 256 3 ;; /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 2 1 0 256 3
+LOAD_READY
+LOAD_READY
+RESULT {"exp":"load","gpu":0,"queues":1,"seconds":3.00,"gbps":821.7}
+RESULT {"exp":"load","gpu":2,"queues":1,"seconds":3.00,"gbps":824.9}
+CMD together: /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 0 1,2,3 0,2,4 256 3 ;; /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 1 0,2,3 0,2,4 256 3 ;; /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 2 0,1,3 0,2,4 256 3 ;; /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 3 0,1,2 0,2,4 256 3
+LOAD_READY
+LOAD_READY
+LOAD_READY
+LOAD_READY
+RESULT {"exp":"load","gpu":1,"queues":3,"seconds":3.00,"gbps":1536.4}
+RESULT {"exp":"load","gpu":2,"queues":3,"seconds":3.00,"gbps":1529.1}
+RESULT {"exp":"load","gpu":3,"queues":3,"seconds":3.00,"gbps":1523.3}
+RESULT {"exp":"load","gpu":0,"queues":3,"seconds":3.00,"gbps":1532.5}
+CMD together: /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 0 -1 0 256 3 ;; /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe load 0 1 8 256 3
+LOAD_READY
+LOAD_READY
+RESULT {"exp":"load","gpu":0,"queues":1,"seconds":3.00,"gbps":858.4}
+RESULT {"exp":"load","gpu":0,"queues":1,"seconds":3.00,"gbps":789.5}

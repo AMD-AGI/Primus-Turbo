@@ -1,0 +1,4 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe condexe 0 0
+RESULT {"exp":"condexe","word":1,"completed":true,"guarded_ts_written":true,"next_ts_written":true}
+RESULT {"exp":"condexe","word":0,"completed":true,"guarded_ts_written":false,"next_ts_written":true}
+EXIT 0

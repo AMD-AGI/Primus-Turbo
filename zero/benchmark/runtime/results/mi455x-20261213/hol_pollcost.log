@@ -1,0 +1,38 @@
+CMD hol 0 0 4 8 16 -1 1
+RESULT {"exp":"hol","pollers":1,"engines":[0,4,8],"flag_gpu":-1,"interval":16,"ok":true,"flag_set_after_b_post_us":2051.4,"last_poller_done_after_flag_us":1.4,"b_start_after_post_us":2.2,"b_end_after_post_us":10.4,"c_start_after_post_us":4.1,"c_end_after_post_us":12.7}
+CMD hol 0 0 4 8 16 -1 2
+RESULT {"exp":"hol","pollers":2,"engines":[0,4,8],"flag_gpu":-1,"interval":16,"ok":true,"flag_set_after_b_post_us":2051.5,"last_poller_done_after_flag_us":1.4,"b_start_after_post_us":2.4,"b_end_after_post_us":9.8,"c_start_after_post_us":3.1,"c_end_after_post_us":12.1}
+CMD hol 0 0 4 8 16 -1 4
+RESULT {"exp":"hol","pollers":4,"engines":[0,4,8],"flag_gpu":-1,"interval":16,"ok":true,"flag_set_after_b_post_us":2052.6,"last_poller_done_after_flag_us":1.6,"b_start_after_post_us":3.8,"b_end_after_post_us":14.3,"c_start_after_post_us":3.5,"c_end_after_post_us":13.2}
+CMD hol 0 0 4 8 16 -1 6
+RESULT {"exp":"hol","pollers":6,"engines":[0,4,8],"flag_gpu":-1,"interval":16,"ok":true,"flag_set_after_b_post_us":2051.8,"last_poller_done_after_flag_us":1.9,"b_start_after_post_us":3.4,"b_end_after_post_us":13.8,"c_start_after_post_us":3.6,"c_end_after_post_us":12.9}
+CMD hol 0 0 4 8 256 -1 1
+RESULT {"exp":"hol","pollers":1,"engines":[0,4,8],"flag_gpu":-1,"interval":256,"ok":true,"flag_set_after_b_post_us":2056.1,"last_poller_done_after_flag_us":2.7,"b_start_after_post_us":2.1,"b_end_after_post_us":8.7,"c_start_after_post_us":3.6,"c_end_after_post_us":10.1}
+CMD hol 0 0 4 8 256 -1 2
+RESULT {"exp":"hol","pollers":2,"engines":[0,4,8],"flag_gpu":-1,"interval":256,"ok":true,"flag_set_after_b_post_us":2051.7,"last_poller_done_after_flag_us":4.0,"b_start_after_post_us":2.5,"b_end_after_post_us":10.1,"c_start_after_post_us":3.3,"c_end_after_post_us":12.5}
+CMD hol 0 0 4 8 256 -1 4
+RESULT {"exp":"hol","pollers":4,"engines":[0,4,8],"flag_gpu":-1,"interval":256,"ok":true,"flag_set_after_b_post_us":2051.4,"last_poller_done_after_flag_us":5.1,"b_start_after_post_us":3.6,"b_end_after_post_us":14.7,"c_start_after_post_us":3.3,"c_end_after_post_us":13.9}
+CMD hol 0 0 4 8 256 -1 6
+RESULT {"exp":"hol","pollers":6,"engines":[0,4,8],"flag_gpu":-1,"interval":256,"ok":true,"flag_set_after_b_post_us":2053.3,"last_poller_done_after_flag_us":4.8,"b_start_after_post_us":3.6,"b_end_after_post_us":14.6,"c_start_after_post_us":3.3,"c_end_after_post_us":13.8}
+CMD hol 0 0 4 8 4096 -1 1
+RESULT {"exp":"hol","pollers":1,"engines":[0,4,8],"flag_gpu":-1,"interval":4096,"ok":true,"flag_set_after_b_post_us":2053.4,"last_poller_done_after_flag_us":40.6,"b_start_after_post_us":2.1,"b_end_after_post_us":9.4,"c_start_after_post_us":3.7,"c_end_after_post_us":11.6}
+CMD hol 0 0 4 8 4096 -1 2
+RESULT {"exp":"hol","pollers":2,"engines":[0,4,8],"flag_gpu":-1,"interval":4096,"ok":true,"flag_set_after_b_post_us":2052.8,"last_poller_done_after_flag_us":45.6,"b_start_after_post_us":2.5,"b_end_after_post_us":8.7,"c_start_after_post_us":3.2,"c_end_after_post_us":11.5}
+CMD hol 0 0 4 8 4096 -1 4
+RESULT {"exp":"hol","pollers":4,"engines":[0,4,8],"flag_gpu":-1,"interval":4096,"ok":true,"flag_set_after_b_post_us":2050.9,"last_poller_done_after_flag_us":51.2,"b_start_after_post_us":3.3,"b_end_after_post_us":13.9,"c_start_after_post_us":3.8,"c_end_after_post_us":14.4}
+CMD hol 0 0 4 8 4096 -1 6
+RESULT {"exp":"hol","pollers":6,"engines":[0,4,8],"flag_gpu":-1,"interval":4096,"ok":true,"flag_set_after_b_post_us":2052.2,"last_poller_done_after_flag_us":43.3,"b_start_after_post_us":3.4,"b_end_after_post_us":11.7,"c_start_after_post_us":3.4,"c_end_after_post_us":13.5}
+CMD hol 0 0 4 8 65535 -1 1
+RESULT {"exp":"hol","pollers":1,"engines":[0,4,8],"flag_gpu":-1,"interval":65535,"ok":true,"flag_set_after_b_post_us":2055.4,"last_poller_done_after_flag_us":961.2,"b_start_after_post_us":2.2,"b_end_after_post_us":8.8,"c_start_after_post_us":3.9,"c_end_after_post_us":10.1}
+CMD hol 0 0 4 8 65535 -1 2
+RESULT {"exp":"hol","pollers":2,"engines":[0,4,8],"flag_gpu":-1,"interval":65535,"ok":true,"flag_set_after_b_post_us":2049.4,"last_poller_done_after_flag_us":971.4,"b_start_after_post_us":2.2,"b_end_after_post_us":10.2,"c_start_after_post_us":3.7,"c_end_after_post_us":13.8}
+CMD hol 0 0 4 8 65535 -1 4
+RESULT {"exp":"hol","pollers":4,"engines":[0,4,8],"flag_gpu":-1,"interval":65535,"ok":true,"flag_set_after_b_post_us":2053.0,"last_poller_done_after_flag_us":967.6,"b_start_after_post_us":3.4,"b_end_after_post_us":14.0,"c_start_after_post_us":3.7,"c_end_after_post_us":14.0}
+CMD hol 0 0 4 8 65535 -1 6
+RESULT {"exp":"hol","pollers":6,"engines":[0,4,8],"flag_gpu":-1,"interval":65535,"ok":true,"flag_set_after_b_post_us":2052.8,"last_poller_done_after_flag_us":962.7,"b_start_after_post_us":3.8,"b_end_after_post_us":14.2,"c_start_after_post_us":3.5,"c_end_after_post_us":14.2}
+CMD hol 0 0 4 8 16 1 1
+RESULT {"exp":"hol","pollers":1,"engines":[0,4,8],"flag_gpu":1,"interval":16,"ok":true,"flag_set_after_b_post_us":2053.6,"last_poller_done_after_flag_us":6.5,"b_start_after_post_us":2.9,"b_end_after_post_us":11.1,"c_start_after_post_us":4.5,"c_end_after_post_us":12.3}
+CMD hol 0 0 4 8 16 1 4
+RESULT {"exp":"hol","pollers":4,"engines":[0,4,8],"flag_gpu":1,"interval":16,"ok":true,"flag_set_after_b_post_us":2053.4,"last_poller_done_after_flag_us":7.2,"b_start_after_post_us":4.3,"b_end_after_post_us":14.5,"c_start_after_post_us":4.0,"c_end_after_post_us":14.8}
+CMD hol 0 0 4 8 16 1 6
+RESULT {"exp":"hol","pollers":6,"engines":[0,4,8],"flag_gpu":1,"interval":16,"ok":true,"flag_set_after_b_post_us":2050.7,"last_poller_done_after_flag_us":7.9,"b_start_after_post_us":4.1,"b_end_after_post_us":14.5,"c_start_after_post_us":4.3,"c_end_after_post_us":14.1}

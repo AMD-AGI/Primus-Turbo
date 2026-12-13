@@ -1,0 +1,26 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe gran 0 -1 0
+RESULT {"exp":"gran","gpu":0,"dst":-1,"engine":0,"bytes":64,"k":512,"us_per_copy":0.0823,"gbps":0.8,"db_to_done_us":4.020}
+RESULT {"exp":"gran","gpu":0,"dst":-1,"engine":0,"bytes":256,"k":512,"us_per_copy":0.0825,"gbps":3.1,"db_to_done_us":4.020}
+RESULT {"exp":"gran","gpu":0,"dst":-1,"engine":0,"bytes":1024,"k":512,"us_per_copy":0.0823,"gbps":12.4,"db_to_done_us":4.020}
+RESULT {"exp":"gran","gpu":0,"dst":-1,"engine":0,"bytes":4096,"k":512,"us_per_copy":0.0834,"gbps":49.1,"db_to_done_us":4.060}
+RESULT {"exp":"gran","gpu":0,"dst":-1,"engine":0,"bytes":16384,"k":512,"us_per_copy":0.0833,"gbps":196.7,"db_to_done_us":4.220}
+RESULT {"exp":"gran","gpu":0,"dst":-1,"engine":0,"bytes":65536,"k":512,"us_per_copy":0.0859,"gbps":762.6,"db_to_done_us":4.500}
+RESULT {"exp":"gran","gpu":0,"dst":-1,"engine":0,"bytes":262144,"k":512,"us_per_copy":0.2441,"gbps":1073.7,"db_to_done_us":4.660}
+RESULT {"exp":"gran","gpu":0,"dst":-1,"engine":0,"bytes":1048576,"k":256,"us_per_copy":0.9634,"gbps":1088.4,"db_to_done_us":5.580}
+RESULT {"exp":"gran","gpu":0,"dst":-1,"engine":0,"bytes":4194304,"k":64,"us_per_copy":3.8550,"gbps":1088.0,"db_to_done_us":8.380}
+RESULT {"exp":"gran","gpu":0,"dst":-1,"engine":0,"bytes":16777216,"k":16,"us_per_copy":15.4200,"gbps":1088.0,"db_to_done_us":19.660}
+RESULT {"exp":"gran","gpu":0,"dst":-1,"engine":0,"bytes":67108864,"k":4,"us_per_copy":62.1900,"gbps":1079.1,"db_to_done_us":65.460}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe gran 0 1 0
+RESULT {"exp":"gran","gpu":0,"dst":1,"engine":0,"bytes":64,"k":512,"us_per_copy":0.0877,"gbps":0.7,"db_to_done_us":6.940}
+RESULT {"exp":"gran","gpu":0,"dst":1,"engine":0,"bytes":256,"k":512,"us_per_copy":0.0879,"gbps":2.9,"db_to_done_us":6.820}
+RESULT {"exp":"gran","gpu":0,"dst":1,"engine":0,"bytes":1024,"k":512,"us_per_copy":0.0884,"gbps":11.6,"db_to_done_us":7.060}
+RESULT {"exp":"gran","gpu":0,"dst":1,"engine":0,"bytes":4096,"k":512,"us_per_copy":0.0916,"gbps":44.7,"db_to_done_us":7.420}
+RESULT {"exp":"gran","gpu":0,"dst":1,"engine":0,"bytes":16384,"k":512,"us_per_copy":0.0891,"gbps":183.8,"db_to_done_us":7.500}
+RESULT {"exp":"gran","gpu":0,"dst":1,"engine":0,"bytes":65536,"k":512,"us_per_copy":0.0895,"gbps":732.0,"db_to_done_us":7.620}
+RESULT {"exp":"gran","gpu":0,"dst":1,"engine":0,"bytes":262144,"k":512,"us_per_copy":0.1739,"gbps":1507.4,"db_to_done_us":7.820}
+RESULT {"exp":"gran","gpu":0,"dst":1,"engine":0,"bytes":1048576,"k":256,"us_per_copy":0.6713,"gbps":1562.1,"db_to_done_us":8.340}
+RESULT {"exp":"gran","gpu":0,"dst":1,"engine":0,"bytes":4194304,"k":64,"us_per_copy":2.6744,"gbps":1568.3,"db_to_done_us":10.500}
+RESULT {"exp":"gran","gpu":0,"dst":1,"engine":0,"bytes":16777216,"k":16,"us_per_copy":10.7125,"gbps":1566.1,"db_to_done_us":19.540}
+RESULT {"exp":"gran","gpu":0,"dst":1,"engine":0,"bytes":67108864,"k":4,"us_per_copy":42.8000,"gbps":1568.0,"db_to_done_us":50.460}
+EXIT 0

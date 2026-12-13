@@ -1,0 +1,150 @@
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 0
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"0","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1087.1,"per_queue_gbps":1087.1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 1
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"1","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1098.7,"per_queue_gbps":1098.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 2
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"2","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1086.6,"per_queue_gbps":1086.6}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 3
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"3","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1087.5,"per_queue_gbps":1087.5}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 4
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"4","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1087.5,"per_queue_gbps":1087.5}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 5
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"5","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1088.0,"per_queue_gbps":1088.0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 6
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"6","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1085.2,"per_queue_gbps":1085.2}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 7
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"7","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1087.7,"per_queue_gbps":1087.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 8
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"8","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1086.6,"per_queue_gbps":1086.6}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 9
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"9","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1089.1,"per_queue_gbps":1089.1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 10
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"10","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1094.9,"per_queue_gbps":1094.9}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 11
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"11","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1094.0,"per_queue_gbps":1094.0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 12
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"12","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1084.5,"per_queue_gbps":1084.5}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 13
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"13","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1088.7,"per_queue_gbps":1088.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 14
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"14","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1085.6,"per_queue_gbps":1085.6}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 15
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"15","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1088.4,"per_queue_gbps":1088.4}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 256 0
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"0","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1569.1,"per_queue_gbps":1569.1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 256 1
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"1","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1572.7,"per_queue_gbps":1572.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 256 2
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"2","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1592.1,"per_queue_gbps":1592.1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 256 3
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"3","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1570.2,"per_queue_gbps":1570.2}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 256 8
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"8","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1570.2,"per_queue_gbps":1570.2}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 256 15
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"15","queues":1,"mib_per_queue":256.000,"ring":"dev","agg_gbps":1571.3,"per_queue_gbps":1571.3}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 128 0,1
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"0,1","queues":2,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1091.9,"per_queue_gbps":546.4}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 128 0,1
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"0,1","queues":2,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1576.8,"per_queue_gbps":789.4}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1,2,3 128 0,1
+RESULT {"exp":"bw","gpu":0,"dst":"1,2,3","engines":"0,1","queues":2,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1582.4,"per_queue_gbps":791.6}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 128 0,2
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"0,2","queues":2,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1088.7,"per_queue_gbps":545.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 128 0,2
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"0,2","queues":2,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1583.9,"per_queue_gbps":793.0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1,2,3 128 0,2
+RESULT {"exp":"bw","gpu":0,"dst":"1,2,3","engines":"0,2","queues":2,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1591.0,"per_queue_gbps":797.1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 128 0,8
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"0,8","queues":2,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1092.8,"per_queue_gbps":547.2}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 128 0,8
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"0,8","queues":2,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1583.1,"per_queue_gbps":794.2}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1,2,3 128 0,8
+RESULT {"exp":"bw","gpu":0,"dst":"1,2,3","engines":"0,8","queues":2,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1574.2,"per_queue_gbps":787.5}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 128 0,1,2,3
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"0,1,2,3","queues":4,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1098.1,"per_queue_gbps":275.2}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 128 0,1,2,3
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"0,1,2,3","queues":4,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1615.6,"per_queue_gbps":405.4}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1,2,3 128 0,1,2,3
+RESULT {"exp":"bw","gpu":0,"dst":"1,2,3","engines":"0,1,2,3","queues":4,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1607.4,"per_queue_gbps":402.9}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 128 0,2,4,6,8,10,12,14
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"0,2,4,6,8,10,12,14","queues":8,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1103.9,"per_queue_gbps":138.2}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 128 0,2,4,6,8,10,12,14
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"0,2,4,6,8,10,12,14","queues":8,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1628.6,"per_queue_gbps":203.9}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1,2,3 128 0,2,4,6,8,10,12,14
+RESULT {"exp":"bw","gpu":0,"dst":"1,2,3","engines":"0,2,4,6,8,10,12,14","queues":8,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1632.1,"per_queue_gbps":204.4}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 128 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15","queues":16,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1105.1,"per_queue_gbps":69.2}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 128 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15","queues":16,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1639.8,"per_queue_gbps":102.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1,2,3 128 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+RESULT {"exp":"bw","gpu":0,"dst":"1,2,3","engines":"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15","queues":16,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1642.5,"per_queue_gbps":102.9}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 128 0,0
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"0,0","queues":2,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1091.9,"per_queue_gbps":546.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 128 0,0
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"0,0","queues":2,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1586.9,"per_queue_gbps":793.9}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 128 0,0,0
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"0,0,0","queues":3,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1089.9,"per_queue_gbps":364.1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 128 0,0,0
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"0,0,0","queues":3,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1598.4,"per_queue_gbps":535.6}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 128 0,0,0,0
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"0,0,0,0","queues":4,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1096.1,"per_queue_gbps":274.5}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 128 0,0,0,0
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"0,0,0,0","queues":4,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1620.8,"per_queue_gbps":406.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 128 0,0,0,0,0,0
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"0,0,0,0,0,0","queues":6,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1099.7,"per_queue_gbps":183.6}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 128 0,0,0,0,0,0
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"0,0,0,0,0,0","queues":6,"mib_per_queue":128.000,"ring":"dev","agg_gbps":1625.2,"per_queue_gbps":271.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 -1 256 0 host
+RESULT {"exp":"bw","gpu":0,"dst":"-1","engines":"0","queues":1,"mib_per_queue":256.000,"ring":"host","agg_gbps":1092.6,"per_queue_gbps":1092.6}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/research/runs/final/sdma_probe bw 0 1 256 0 host
+RESULT {"exp":"bw","gpu":0,"dst":"1","engines":"0","queues":1,"mib_per_queue":256.000,"ring":"host","agg_gbps":1555.2,"per_queue_gbps":1555.2}
+EXIT 0

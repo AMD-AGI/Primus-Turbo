@@ -1,0 +1,16 @@
+CMD /tmp/rt_sw/sdma_probe streamwait 0 0
+RESULT {"exp":"streamwait","gpu":0,"engine":0,"producer":"cu_store","flag_to_kernel_us_median":1.26,"min":1.18,"max":1.54,"kernel_before_flag":0}
+RESULT {"exp":"streamwait","gpu":0,"engine":0,"producer":"sdma_fence64","flag_to_kernel_us_median":2.22,"min":2.18,"max":2.42,"kernel_before_flag":0}
+EXIT 0
+CMD /tmp/rt_sw/sdma_probe streamwait 0 8
+RESULT {"exp":"streamwait","gpu":0,"engine":8,"producer":"cu_store","flag_to_kernel_us_median":1.26,"min":1.18,"max":1.42,"kernel_before_flag":0}
+RESULT {"exp":"streamwait","gpu":0,"engine":8,"producer":"sdma_fence64","flag_to_kernel_us_median":2.18,"min":2.18,"max":2.38,"kernel_before_flag":0}
+EXIT 0
+CMD /tmp/rt_sw/sdma_probe streamwait 0 15
+RESULT {"exp":"streamwait","gpu":0,"engine":15,"producer":"cu_store","flag_to_kernel_us_median":1.26,"min":1.22,"max":1.50,"kernel_before_flag":0}
+RESULT {"exp":"streamwait","gpu":0,"engine":15,"producer":"sdma_fence64","flag_to_kernel_us_median":2.26,"min":2.22,"max":2.46,"kernel_before_flag":0}
+EXIT 0
+CMD /tmp/rt_sw/sdma_probe streamwait 2 0
+RESULT {"exp":"streamwait","gpu":2,"engine":0,"producer":"cu_store","flag_to_kernel_us_median":1.26,"min":1.14,"max":2.90,"kernel_before_flag":0}
+RESULT {"exp":"streamwait","gpu":2,"engine":0,"producer":"sdma_fence64","flag_to_kernel_us_median":2.33,"min":2.25,"max":3.65,"kernel_before_flag":0}
+EXIT 0
