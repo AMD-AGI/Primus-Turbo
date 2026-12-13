@@ -100,7 +100,9 @@ class ZeroWorkspace:
             # peers may still read this heap until every rank is past its last Zero* call
             torch.cuda.synchronize()
             dist.barrier(group=self.group, device_ids=[torch.cuda.current_device()])
-            self.symm_mem.destroy()
+            # gfx1250: free the heap only once every peer closed its mapping, or a later heap of the
+            # group (a regrowth) may reuse memory that cannot be exported
+            self.symm_mem.destroy(barrier=_arch() != "gfx950")
         self.symm_mem = None
 
 
