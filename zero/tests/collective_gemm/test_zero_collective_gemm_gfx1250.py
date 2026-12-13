@@ -249,8 +249,8 @@ def run_suite(quick, share_gpu):
         rs(M=4096, N=4096, K=2048, repeats=2)
         ag(M=1024, N=1536, K=2048, poison=True, repeats=4)
         rs(M=1024, N=1536, K=2048, poison=True, repeats=4)
-        ag(M=2048, N=3072, K=1024, chunks=8, poison=True, repeats=4, num_queues=16)
-        rs(M=2048, N=3072, K=1024, chunks=8, poison=True, repeats=4, num_queues=16)
+        ag(M=2048, N=3072, K=1024, chunks=8, poison=True, repeats=4, num_queues=5)
+        rs(M=2048, N=3072, K=1024, chunks=8, poison=True, repeats=4, num_queues=5)
         # default chunks: four 2048-row chunks; M = 3 m-blocks falls back to one chunk
         rs(M=8192, N=512, K=2048, repeats=2)
         rs(M=768, N=512, K=2048, repeats=2)

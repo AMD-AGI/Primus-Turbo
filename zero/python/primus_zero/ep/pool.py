@@ -44,7 +44,8 @@ autograd and release the buffers at the end of the dispatch's backward; ``zero_e
 ``zero_ep_dispatch_wait`` and ``zero_ep_combine_post`` / ``zero_ep_combine_final`` split them so that
 work issued in between (e.g. a shared expert) runs on the CUs while the copy engines move the rows.
 
-SDMA queues. On gfx1250 a rank's ``num_queues`` queues (default 16) run on engines i % 16 and each sends to
+SDMA queues. On gfx1250 a rank's ``num_queues`` queues (default 8) run on engines i % 8, the queue registry's
+send engines (queues that wait, as the receives of the Zero* collectives, take the other 8), and each sends to
 every rank. On gfx950 each rank sends to each other rank over ``num_queues`` queues (default 1) on the even SDMA
 engine KFD recommends for that xGMI link: one engine fills a link (two or four on the same link do not add
 bandwidth, and more queues on one engine slow it), a kernel's doorbell does not start the queues of odd
@@ -115,8 +116,8 @@ def zero_ep_arch() -> Optional[str]:
 
 
 def default_num_queues() -> int:
-    """gfx1250: 16 queues per rank (one per engine); gfx950: one queue per peer link."""
-    return 1 if zero_ep_arch() == "gfx950" else 16
+    """gfx1250: 8 queues per rank (one per send engine); gfx950: one queue per peer link."""
+    return 1 if zero_ep_arch() == "gfx950" else 8
 
 
 @dataclass
@@ -271,9 +272,10 @@ class ZeroEPPool:
             dtype: bfloat16 only (combine sums bf16 rows).
             capacity: rows of a staging buffer, the most one dispatch may deliver to a rank (default:
                 ``default_capacity``, at most the worst case).
-            num_queues: gfx1250: SDMA queues of this rank (default 16); rows of every expert are split
-                across them. Queue i runs on SDMA engine i % 16. Queues sharing an engine add no
-                throughput (the engine serves them by priority), so more than 16 queues is slower.
+            num_queues: gfx1250: SDMA queues of this rank (default 8); rows of every expert are split
+                across them. Queue i runs on SDMA engine i % 8 (the send engines). Queues sharing an
+                engine add no throughput (the engine serves them by priority), so more than 8 queues is
+                slower.
                 gfx950: queues per peer (default 1), on the engine of the link to that peer; the rows
                 to a peer are split across its queues. More than one is slower (they share the
                 engine).

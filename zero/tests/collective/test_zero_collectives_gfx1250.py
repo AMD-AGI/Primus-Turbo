@@ -165,7 +165,7 @@ class Suite:
             seed = 5000 + 100 * it
             kind = it % 5
             chunks = (1, 3, 2, 8)[it % 4]
-            nq = (8, 3, 8, 6)[(it // 3) % 4] if kind in (0, 2) else (8, 3, 16, 6)[(it // 3) % 4]
+            nq = (8, 3, 8, 6)[(it // 3) % 4] if kind in (0, 2) else (8, 3, 5, 6)[(it // 3) % 4]
             mode = ("push", "pull", "sym")[it % 3] if sym else ("push", "pull")[it % 2]
             if kind == 0:
                 xs = [_data((M, 768), torch.bfloat16, seed + r) for r in range(R)]
@@ -229,6 +229,26 @@ class Suite:
         if not raised:
             self.fail("capture: zero_all_gather did not raise")
 
+    def too_many_queues_rejected(self):
+        """Past 8 queues the sends would reach the receives' engines: the queue registry refuses the lease,
+        and the next call (default queues) still gathers correctly."""
+        from primus_zero.collective import zero_all_gather
+
+        x = torch.full((64,), float(self.rank), device="cuda")
+        raised = False
+        try:
+            zero_all_gather(x, self.group, num_queues=9)
+        except RuntimeError as e:
+            raised = "send queues run on engines 0..7" in str(e)
+        self.cases += 1
+        if not raised:
+            self.fail("num_queues=9: not refused by the queue registry")
+        y = zero_all_gather(x, self.group)
+        want = torch.arange(self.R, device="cuda", dtype=x.dtype).repeat_interleave(64)
+        self.cases += 1
+        if not torch.equal(y, want):
+            self.fail("all-gather after a refused num_queues=9: wrong data")
+
 
 def run_suite(quick, share_gpu):
     group = dist.group.WORLD
@@ -261,6 +281,7 @@ def run_suite(quick, share_gpu):
         s.rs(2048, 1536, dt, nxt(), poison=True, num_cus=4)
         s.rs(4096, 4096, dt, nxt(), chunks=16, num_cus=64)
     s.graph_capture_rejected()
+    s.too_many_queues_rejected()
     s.back_to_back(sym=True)
     s.back_to_back(sym=False, M=1024)
     if not quick and not share_gpu:

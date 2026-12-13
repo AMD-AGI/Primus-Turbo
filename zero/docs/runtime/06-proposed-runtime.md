@@ -52,7 +52,7 @@ flowchart TB
 ### 3.1 QueueRegistry
 
 - 每个进程、每张卡一个。第一次使用时一次性创建预算内的全部队列（创建 ~7 ms/个，只能放在初始化阶段【实验 E01 qcost】）。
-- 预算默认为 **每引擎 1 个，共 16 个**，可配置，上限为每引擎 6 个、每卡 96 个【源码/实验 E06】。位图在所有进程之间共享，多进程（例如每卡多个 rank）时要按进程分摊。
+- 预算默认为 **每引擎 1 个，共 16 个**，可配置，上限为每引擎 6 个、每卡 96 个【源码/实验 E06】。（P2 实现时，EP、collective 的 send / receive / gated poster 同时存在需要每引擎 2–3 个，默认上限取 4。）位图在所有进程之间共享，多进程（例如每卡多个 rank）时要按进程分摊。
 - 创建按 `SDMA_BY_ENG_ID` 指定引擎。某引擎满了（ENOMEM）就记录下来，并换到别的引擎，不静默失败。
 - **ROCr 共存**：Registry 必须在任何 ROCr SDMA 拷贝之前创建，否则一个队列都建不出来【实验 E06】。先创建时 ROCr 会退回 blit kernel，也就是说 `hipMemcpy` 的 D2D/P2P 改用 CU 执行，需要在文档中说明。长期方案见 [08](08-research-opportunities.md)（共用 thunk）。
 - 每个队列：4 MiB ring（uncached 显存，或者主机投递用的主存 ring），rptr/wptr 页，doorbell，以及显存里的写游标。
@@ -87,6 +87,12 @@ Lease   = 一组独占的 Queue，带属性 { engines: spread | 指定, may_bloc
 | W | 8..15 | AG/A2A 的 recv；GEMM-RS；GEMM-A2A 的 notify / pull | 多队列是为了掩盖每块的远端信号（§8）；阻塞数受 `may_block` 预算约束 |
 
 现有代码不满足这个划分：GEMM-RS 的先等后拷队列在 send poster（引擎 0..7）上，EP 用 0..15。P2 的 Registry 按类强制。
+
+**P2 的实现**（`csrc/runtime/sdma/registry.cuh`，gfx1250）：
+
+- Registry 按引擎区间强制分类（S 0..7，W 8..15）。EP 用 S 引擎，默认 8 个队列；GEMM-RS 的 gated push 用自己的 W poster；AG/A2A 和 GEMM-A2A 的 receive 用 W。
+- 与上表的差别：GEMM-A2A 的 notify 和单跳 AG/A2A 的 send（等 READY）也会等待，但它们与 receive 在同一次 launch 中投递，放到 W 引擎会让同一次 launch 的两个等待队列共用引擎（E12 的时序），所以暂留 S 引擎。这条规则比"W/S 不共用"更细：**同一次 launch 中会等待的队列不共用引擎**。E12 后续实验确认机制后再定最终划分。
+- 队列按需创建、归还后复用，而不是初始化时一次建好；EP 的 context 按 `(device, group)`，stream 切换由 lease 用 event 串行（见 09 P2 进度）。
 
 ## 4. 传输执行接口
 

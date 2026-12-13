@@ -19,6 +19,8 @@ from .workspace import MAX_CHUNKS, ZeroWorkspace, get_zero_workspace
 # gfx950: one per peer, on the engine KFD recommends for the link to it).
 DEFAULT_NUM_QUEUES = None
 GFX1250_NUM_QUEUES = 8
+# gfx1250: the SDMA queue registry's wait engines start here (send engines 0 .. 7, wait 8 .. 15)
+GFX1250_WAIT_ENGINE = 8
 
 
 class ZeroPusher:
@@ -33,11 +35,15 @@ class ZeroPusher:
         self.peers = [(self.rank + i) % self.num_ranks for i in range(1, self.num_ranks)]
         self.epoch = 0
         self.num_queues = num_queues
+        self._destroyed = False
         self.poster = self._poster(f"zero_collective/{ws.group.group_name}", 0)
         # The pulls of zero_gemm_a2a, on engines of their own: their polls wait for the peers and must
         # not hold the signals queued behind them. Created on first use.
         self._recv_poster = None
         self._recv_posted = False
+        # gfx1250: the pushes that wait for GEMM tiles (zero_gemm_rs), on wait engines. Created on first use.
+        self._gated_poster = None
+        self._gated_posted = False
         # gfx950: the copies of what the peers pushed into this rank's bank, out of it (zero_gemm_a2a),
         # on engines that are no peer's link engine. Created on first use.
         self._local_poster = None
@@ -115,6 +121,19 @@ class ZeroPusher:
         entry[1] += counter_add
         return entry[0].data_ptr(), entry[1]
 
+    def _gated_or_send(self, gated: bool, defer: bool):
+        """The poster of a push or notify. gfx1250: one that waits for GEMM tiles goes to the wait engines,
+        unless it is deferred into one launch with a pull: the pull's waits hold the wait engines, and two
+        queues of one launch that wait must not share an engine either (E12)."""
+        if not gated or defer or _arch() == "gfx950":
+            return self.poster
+        if self._gated_poster is None:
+            self._gated_poster = self._poster(
+                f"zero_collective_gated/{self.ws.group.group_name}", GFX1250_WAIT_ENGINE, wait=True
+            )
+        self._gated_posted = True
+        return self._gated_poster
+
     def push(
         self,
         src: int,
@@ -153,7 +172,7 @@ class ZeroPusher:
         if srcs is None:
             srcs = [src + j * src_peer_stride for j in range(len(self.peers))]
         counters, target = self._gate(chunks, counter_add, counter_slot)
-        self.poster.post_pieces(
+        self._gated_or_send(counters != 0, defer).post_pieces(
             chunks,
             chunk_bytes,
             list(srcs),
@@ -183,7 +202,7 @@ class ZeroPusher:
             return
         counters, target = self._gate(chunks, counter_add)
         n = len(self.peers)
-        self.poster.post_pieces(
+        self._gated_or_send(counters != 0, defer).post_pieces(
             chunks,
             0,
             [0] * n,
@@ -242,11 +261,11 @@ class ZeroPusher:
         self._notify_deferred = False
 
     def _recv_poster_get(self):
-        """The receive poster (gfx1250: engines ``num_queues .. 2 num_queues - 1``; gfx950: see ``_poster``),
+        """The receive poster (gfx1250: wait engines ``8 .. 7 + num_queues``; gfx950: see ``_poster``),
         created on first use: its polls wait for the peers and must not hold the sends queued behind them."""
         if self._recv_poster is None:
             self._recv_poster = self._poster(
-                f"zero_collective_recv/{self.ws.group.group_name}", self.num_queues % 16, wait=True
+                f"zero_collective_recv/{self.ws.group.group_name}", GFX1250_WAIT_ENGINE, wait=True
             )
         return self._recv_poster
 
@@ -278,6 +297,9 @@ class ZeroPusher:
         if self._recv_posted:
             self._recv_poster.join()
             self._recv_posted = False
+        if self._gated_posted:
+            self._gated_poster.join()
+            self._gated_posted = False
         if self._local_posted:
             self._local_poster.join()
             self._local_posted = False
@@ -287,8 +309,11 @@ class ZeroPusher:
             self.poster.destroy()
         if self._recv_poster is not None:
             self._recv_poster.destroy()
+        if self._gated_poster is not None:
+            self._gated_poster.destroy()
         if self._local_poster is not None:
             self._local_poster.destroy()
+        self._destroyed = True
 
 
 _PUSHERS: dict = {}
@@ -304,9 +329,10 @@ def get_zero_pusher(group, bank_bytes: int, num_queues: Optional[int] = DEFAULT_
         num_queues = default_num_queues(group.size())
     ws = get_zero_workspace(group, bank_bytes)
     old = _PUSHERS.get(group.group_name)
-    if old is not None and old.ws is ws and old.num_queues == num_queues:
+    if old is not None and not old._destroyed and old.ws is ws and old.num_queues == num_queues:
         return old
-    # gfx1250: the old queues go back first, the new ones may take their engines in the other class.
+    # gfx1250: the old queues go back first (a refused new pusher leaves the old one destroyed, its epoch
+    # and counters still carried over by the next).
     if old is not None and _arch() != "gfx950":
         old.destroy()
     pusher = ZeroPusher(ws, num_queues)

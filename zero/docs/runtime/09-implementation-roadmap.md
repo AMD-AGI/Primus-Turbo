@@ -77,6 +77,17 @@
 
 **退出条件**：`queue_pool` 的进程级 map 被 Registry 替代；没有两个 context 共享同一个队列。
 
+**进度（2026-12-13）**：代码完成（`csrc/runtime/sdma/registry.cuh`），只改 gfx1250；gfx950 保留 `queue_pool`，行为不变。与上面交付的差别：
+
+- 队列不在初始化时一次建好，而是第一次 lease 时按需创建，归还后留给下一个 lease 复用（稳态下不再创建）。原因：EP 的 ring 大小随配置变化，初始化时不知道。
+- EP 的 context 按 `(device, group)` 划分，不按 stream：同一 group 的所有 pool 共用一个 lease，换 stream 投递时由 `Lease::order` 用 event 等待上一个 stream（capture 时跳过）。EP 的 staging/epoch 协议本身依赖单一的 stream 序，每个 stream 一组队列并不能让它并发。
+- `may_block` 按整个 W lease 计（W lease 的每个队列都可能等待）。默认预算：每引擎 4 个队列，全卡 16 个 W 队列，环境变量可调（`PRIMUS_TURBO_ZERO_SDMA_*`）。E09 之后再定。
+- 分类按引擎区间强制：S 在引擎 0..7，W 在 8..15，越界的 lease 被拒绝。EP 改到 S 引擎，默认 8 个队列（原来 16 个，引擎 i % 16）；collective 的 send poster 为 S，receive poster 改从引擎 8 开始（原来从 `num_queues % 16` 开始；8 个队列时相同）；GEMM-RS 的 gated push 移到新的 W poster。`num_queues ≤ 8` 的 Python 断言删除，由 Registry 拒绝。
+- 例外：与 receive poster 在同一次 launch 中投递的等待——GEMM-A2A 的 notify、单跳 AG/A2A 的 send 等 READY——仍在 S 引擎上。把它们移到 W 引擎，会让同一次 launch 里两个等待的队列共用引擎，这正是 E12 卡顿的时序（两个 doorbell 同时敲响，引擎停在其中一个的 POLL 上）。另一个与它们同时运行的 EP（不同 stream）只在 doorbell 恰好早于 POLL 开始时受影响（E04）。彻底消除要等 P3（notify 并入计划）或 E12 后续实验给出机制。
+- 测试：`tests/runtime/test_zero_sdma_registry.py`（分类、预算、复用、EP 按 group 的 context、watchdog），`test_zero_ep_collective_interleave` 加上 EP 在独立 stream 上与 collective 并发的轮次，collective 测试加上 `num_queues=9` 被拒绝的用例；`num_queues=16` 的用例改为 5。
+- 静态验证：gfx1250 构建的 52 个 kernel 的资源与 P1 相同（只改了主机侧）；gfx950 编译通过。
+- 待 GPU：上述测试；EP 8 队列（S 引擎）对比原 16 队列的基准；GEMM-RS（W poster）与 collective 基准对比。EP 的 `kPostWin` 是按 16 个队列调的，需要重新确认。
+
 ## P3 · Signal、静态计划、Push/Xfer 合并
 
 交付：

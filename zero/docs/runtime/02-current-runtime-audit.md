@@ -164,8 +164,8 @@ EP 和 collective 在 `runtime/` 之上**不共享任何代码**，Python 侧也
 
 1. **只有队列原语，没有投递 API**：9 个位点手写"预留 → 写包 → release → wptr → fence → doorbell → 更新 w"，应收敛成一个设备侧 `reserve / commit` 接口，arch fence 放在里面。
 2. **两套互不兼容的 ring 空间约定**：要么每个队列只用一套，要么让队列自己持有完成字，所有使用者都能看到。
-3. **没有引擎/队列仲裁**：需要每卡一个队列分配器，知道哪些队列会阻塞，遵守每引擎 6 个、整卡 96 个的预算（跨进程共享），键里要有进程组。
-4. **单 stream 不变量到处依赖、无处强制**：要么把队列集绑定到 stream，要么改为设备侧原子预留。
+3. **没有引擎/队列仲裁**：需要每卡一个队列分配器，知道哪些队列会阻塞，遵守每引擎 6 个、整卡 96 个的预算（跨进程共享），键里要有进程组。（P2 在 gfx1250 上以 Registry 实现，预算是进程内的；跨进程分摊未做。）
+4. **单 stream 不变量到处依赖、无处强制**：要么把队列集绑定到 stream，要么改为设备侧原子预留。（P2：lease 记录上一次投递的 stream，换 stream 时用 event 等待。）
 5. **完成信号五花八门**（EP 原子到达字、EP combine FENCE ≥ cseq、collective FENCE 写 int64 槽的低 32 位、done FENCE seq、gfx950 进度字），消费侧至少 4 种自旋写法。需要统一的 signal 描述（地址、位宽、比较、epoch 语义、scope）。
 6. **生产者 → SDMA 门控依赖主机算出的相等比较目标**：契约应由 Runtime 持有（设备侧计算目标、≥ 比较、带 epoch 的计数、引擎侧等待的超时诊断）。
 7. **主机侧 epoch/generation** 阻碍 graph capture，并强制各 rank 锁步。

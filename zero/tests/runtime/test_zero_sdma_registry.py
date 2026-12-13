@@ -61,18 +61,17 @@ def _run(body, **env):
     return r.stdout + r.stderr
 
 
-def test_classes_never_share_an_engine():
+def test_classes_keep_their_engines():
+    """Send queues on engines 0..7, wait queues on 8..15; one class may stack queues on an engine."""
     _run(
         """
-        send = P("t/send", 2, 0)  # engines 0, 1
-        refused(lambda: P("t/wait", 2, 1, wait=True), "share the engine")  # engines 1, 2
-        wait = P("t/wait", 2, 2, wait=True)  # engines 2, 3
-        refused(lambda: P("t/send2", 1, 3), "share the engine")
-        more = P("t/send2", 2, 0)  # one class may stack on an engine
-        send.destroy()
-        refused(lambda: P("t/wait2", 1, 0, wait=True), "share the engine")
-        more.destroy()
-        P("t/wait2", 1, 0, wait=True)  # engine 0 is free again
+        send = [P("t/send", 8, 0), P("t/send2", 8, 0)]
+        wait = [P("t/wait", 8, 8, wait=True), P("t/wait2", 3, 13, wait=True)]
+        msg = "send queues run on engines 0..7, wait queues on 8..15"
+        refused(lambda: P("t/wide", 9, 0), msg)
+        refused(lambda: P("t/late", 1, 8), msg)
+        refused(lambda: P("t/early", 1, 7, wait=True), msg)
+        refused(lambda: P("t/wrap", 3, 14, wait=True), msg)  # engines 14, 15, 0
         """
     )
 
@@ -88,10 +87,41 @@ def test_budgets():
         w = P("t/w", 2, 8, wait=True)
         refused(lambda: P("t/w2", 1, 10, wait=True), "PRIMUS_TURBO_ZERO_SDMA_WAIT_QUEUES=2")
         w.destroy()
-        P("t/w2", 2, 10, wait=True)
+        w2 = P("t/w2", 2, 10, wait=True)
+        refused(lambda: P("t/w3", 1, 12, wait=True), "PRIMUS_TURBO_ZERO_SDMA_WAIT_QUEUES=2")
         """,
         PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE=3,
         PRIMUS_TURBO_ZERO_SDMA_WAIT_QUEUES=2,
+    )
+
+
+def test_ep_context_per_group():
+    """ZeroEP: the pools of one process group share one lease, another group's pools get their own (with
+    one queue per engine allowed, the second group fits only once the first gave its queues back)."""
+    _run(
+        """
+        import os, socket
+        import torch.distributed as dist
+        from primus_zero.ep import ZeroEPPool
+
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK="0", WORLD_SIZE="1")
+        torch.cuda.set_device(0)
+        dist.init_process_group("nccl")
+        world, other = dist.group.WORLD, dist.new_group([0])
+        a = ZeroEPPool(world, 8, 2, 256, 64, num_queues=8)
+        b = ZeroEPPool(world, 8, 2, 512, 64, num_queues=8)
+        refused(lambda: ZeroEPPool(other, 8, 2, 256, 64, num_queues=8),
+                "PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE=1")
+        a.destroy()
+        b.destroy()
+        ZeroEPPool(other, 8, 2, 256, 64, num_queues=8).destroy()
+        torch.cuda.synchronize()
+        os._exit(0)
+        """,
+        PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE=1,
     )
 
 

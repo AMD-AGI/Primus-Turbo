@@ -168,11 +168,8 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
     _check_eager(name)
     assert x.is_contiguous(), f"{name}: x must be contiguous"
     assert mode in (None,) + MODES, f"{name}: mode {mode!r}"
-    # the receive queues run on engines num_queues .. 2 num_queues - 1; past 8 they share engines with
-    # the sends, and a queue polling for a peer holds its engine until the scheduler's time slice ends
-    assert 1 <= num_queues <= 8, (
-        f"{name}: num_queues={num_queues}, at most 8 (the receive queues take the other 8 engines)"
-    )
+    # at most 8 queues: the SDMA queue registry keeps the sends on engines 0 .. 7 and the receives, whose
+    # polls hold their engine, on 8 .. 15 (a lease past them is refused)
     mode = mode or "push"
     R, rank = group.size(), group.rank()
     sub = A2A_SUB if blocks_in else AG_SUB

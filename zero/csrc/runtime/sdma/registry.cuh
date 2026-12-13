@@ -10,10 +10,10 @@
 //
 // Classes (06 §3.2, E12): a wait queue may hold packets that wait (POLL_REGMEM, COPY with wait), a
 // send queue posts data that is ready. An engine runs one queue at a time and leaves a waiting one
-// only on a new doorbell or once the POLL's retries run out (~2.7 ms), so the registry refuses an
-// engine that would host both. Budgets: at most PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE queues
-// (default 4, KFD allows 6) on an engine and PRIMUS_TURBO_ZERO_SDMA_WAIT_QUEUES (default 16) wait
-// queues leased at once.
+// only on a new doorbell or once the POLL's retries run out (~2.7 ms), so each class has engines of
+// its own: send the lower half, wait the upper half. Budgets: at most
+// PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE queues (default 4, KFD allows 6) on an engine and
+// PRIMUS_TURBO_ZERO_SDMA_WAIT_QUEUES (default 16) wait queues leased at once.
 //
 // Queues are created on first use and kept for the next lease (creating one takes ~7 ms); a lease
 // gives its queues back drained (rptr == wptr) or destroys them. PRIMUS_TURBO_ZERO_SDMA_WATCHDOG=s
@@ -26,7 +26,6 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -127,24 +126,30 @@ public:
         return *r;
     }
 
+    // The engines of a class: send the lower half, wait the upper half (MI455X: 0..7, 8..15).
+    std::vector<int> class_engines(QueueClass c) const {
+        const int        half = engines_ / 2;
+        std::vector<int> out;
+        for (int i = 0; i < half; i++)
+            out.push_back(c == QueueClass::Send ? i : half + i);
+        return out;
+    }
+
     std::shared_ptr<Lease> lease(const LeaseRequest &r) {
         std::lock_guard<std::mutex> lock(mu_);
-        const int                   c = (int) r.cls, other = 1 - c;
+        const int                   half = engines_ / 2;
         PRIMUS_TURBO_CHECK(!r.engines.empty(), r.owner, ": a lease of no queues");
         std::vector<int> wanted(engines_, 0);
         for (int e : r.engines) {
-            PRIMUS_TURBO_CHECK(e >= 0 && e < engines_, r.owner, ": SDMA engine ", e, " of ",
-                               engines_);
-            PRIMUS_TURBO_CHECK(users_[e][other] == 0, r.owner, ": a ", class_name(r.cls),
-                               " queue on SDMA engine ", e, " would share the engine with ",
-                               class_name(QueueClass(other)), " queues (", owners_on(e),
-                               "); queues that wait and queues that do not need separate engines");
+            PRIMUS_TURBO_CHECK(e >= 0 && e < engines_ && (e < half) == (r.cls == QueueClass::Send),
+                               r.owner, ": a ", class_name(r.cls), " queue on SDMA engine ", e,
+                               "; send queues run on engines 0..", half - 1, ", wait queues on ",
+                               half, "..", engines_ - 1, " (an engine never hosts both)");
             wanted[e]++;
         }
         for (int e = 0; e < engines_; e++)
-            PRIMUS_TURBO_CHECK(users_[e][0] + users_[e][1] + wanted[e] <= per_engine_, r.owner,
-                               ": ", wanted[e], " more queues on SDMA engine ", e, " (",
-                               owners_on(e),
+            PRIMUS_TURBO_CHECK(users_[e] + wanted[e] <= per_engine_, r.owner, ": ", wanted[e],
+                               " more queues on SDMA engine ", e, " (", owners_on(e),
                                ") exceed PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE=", per_engine_);
         const int n = (int) r.engines.size();
         if (r.cls == QueueClass::Wait)
@@ -174,7 +179,7 @@ public:
             throw;
         }
         for (int e : r.engines)
-            users_[e][c]++;
+            users_[e]++;
         if (r.cls == QueueClass::Wait)
             wait_leased_ += n;
         live_.push_back(l.get());
@@ -270,7 +275,7 @@ private:
                 sl.q.reset();
             }
             sl.leased = false;
-            users_[sl.engine][(int) l.cls]--;
+            users_[sl.engine]--;
         }
         if (l.cls == QueueClass::Wait)
             wait_leased_ -= (int) l.slots_.size();
@@ -392,7 +397,7 @@ private:
     std::map<std::tuple<std::string, int, std::vector<int>>, std::weak_ptr<Lease>> shared_;
     std::vector<Slot>                                                              slots_;
     std::vector<Lease *>                                                           live_;
-    std::vector<std::array<int, 2>> users_; // leased queues per engine and class
+    std::vector<int>                users_; // leased queues per engine
     int                             wait_leased_ = 0;
     static inline std::atomic<bool> created_{false};
 };
