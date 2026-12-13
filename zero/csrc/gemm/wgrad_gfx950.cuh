@@ -24,6 +24,7 @@
 
 #include "gemm/epilogue.cuh"
 #include "gemm/mainloop_gfx950.cuh"
+#include "gemm/schedule.cuh"
 
 namespace primus_turbo::zero_collective::gemm_tile {
 
@@ -44,6 +45,10 @@ template <class Cfg> struct Wgrad {
     static_assert(Cfg::kThreads == 512 && Cfg::kTileM == 256 && Cfg::kTileN == 256);
     // float2 registers of a lane's accumulator
     static constexpr int kAccPairs = Acc::height * Acc::width * 8;
+    // LDS reads of a 16-row K slice (both operands); lgkmcnt counts up to 15
+    static constexpr int kSliceReads =
+        2 * (XRegs::height * XRegs::width + YRegs::height * YRegs::width);
+    static_assert(kSliceReads <= 15);
 
     // This lane's byte offsets of a half within rows `ld` elements apart (mainloop_gfx950.cuh's
     // offsets, for a K-major half).
@@ -97,15 +102,24 @@ template <class Cfg> struct Wgrad {
         }
     }
 
+    // One ds_read_b64_tr_b16 as its own asm statement. Not the builtin: the compiler cannot tell
+    // these reads from the LDS the buffer loads of the next K step are writing, and waits for those
+    // loads (vmcnt(0)) before the first read, so the loads would not overlap the MFMAs. Not
+    // upstream's two-instruction asm either: it has no early-clobber output, and the compiler gives
+    // the second read's address register to the first read's result. The caller waits for the
+    // results (lgkmcnt) before using them: the compiler does not know they arrive later.
+    template <int kOffset> __device__ __forceinline__ static auto read_tr(uint32_t at) {
+        using v4i16 = short __attribute__((ext_vector_type(4)));
+        v4i16 v;
+        asm volatile("ds_read_b64_tr_b16 %0, %1 offset:%2" : "=v"(v) : "v"(at), "n"(kOffset));
+        return v;
+    }
+
     // HipKittens' col_l load of a register tile from a shared one (shared_to_register.cuh, a base
-    // tile per st_16x32 subtile, stride 8: two ds_read_b64_tr_b16 per base tile), through the
-    // ds_read_tr16_b64 builtin instead of inline asm: the compiler then sees the reads, places its
-    // own waits before the MFMAs that use them and does not give a read's address register to an
-    // earlier read's result (the upstream two-instruction asm has no early-clobber outputs).
+    // tile per st_16x32 subtile, stride 8: two ds_read_b64_tr_b16 per base tile).
     template <class RT, class ST>
     __device__ __forceinline__ static void load_col(RT &dst, const ST &src) {
-        using v4i16     = short __attribute__((ext_vector_type(4)));
-        using lds_v4i16 = v4i16 __attribute__((address_space(3)));
+        using v4i16 = short __attribute__((ext_vector_type(4)));
         static_assert(RT::rows == ST::rows && RT::cols == ST::cols);
         static_assert(ST::underlying_subtile_rows == RT::base_tile_rows &&
                           ST::underlying_subtile_cols == RT::base_tile_cols,
@@ -123,11 +137,9 @@ template <class Cfg> struct Wgrad {
             for (int jj = 0; jj < ST::subtiles_per_row; jj++) {
                 const uint32_t at = addr + (ii * ST::underlying_subtiles_per_row + jj) *
                                                ST::underlying_subtile_bytes;
-                const v4i16 lo =
-                    __builtin_amdgcn_ds_read_tr16_b64_v4i16((lds_v4i16 *) (uintptr_t) at);
-                const v4i16 hi = __builtin_amdgcn_ds_read_tr16_b64_v4i16(
-                    (lds_v4i16 *) (uintptr_t) (at + 4 * ST::underlying_subtile_row_bytes));
-                auto &d                           = dst.tiles[ii][jj].data;
+                const v4i16 lo = read_tr<0>(at);
+                const v4i16 hi = read_tr<4 * ST::underlying_subtile_row_bytes>(at);
+                auto       &d  = dst.tiles[ii][jj].data;
                 *reinterpret_cast<v4i16 *>(&d[0]) = lo;
                 *reinterpret_cast<v4i16 *>(&d[2]) = hi;
             }
@@ -163,7 +175,7 @@ template <class Cfg> struct Wgrad {
         // One barrier per K step: once step t is in LDS (and every wave is past step t - 1), the
         // loads of step t + 1 go into the other stage and run under step t's MFMAs. Inside a step
         // the reads of 16-row slice kk + 1 are issued ahead of the MFMAs of slice kk (two register
-        // sets); the compiler places the waits (load_col).
+        // sets), which wait for slice kk's reads only.
         XRegs x[2];
         YRegs y[2];
         auto  read = [&](int st, int kk, int r) {
@@ -182,8 +194,12 @@ template <class Cfg> struct Wgrad {
             for (int kk = 0; kk < kStep / 16; kk++) {
                 // all of slice kk + 1's reads ahead of slice kk's MFMAs (the scheduler would sink
                 // each read to its first use, and every MFMA would wait for its operands)
-                if (kk + 1 < kStep / 16)
+                if (kk + 1 < kStep / 16) {
                     read(st, kk + 1, (kk + 1) & 1);
+                    asm volatile("s_waitcnt lgkmcnt(%0)" ::"n"(kSliceReads));
+                } else {
+                    asm volatile("s_waitcnt lgkmcnt(0)");
+                }
                 __builtin_amdgcn_sched_barrier(0);
                 mma_AtB(acc, x[kk & 1], y[kk & 1], acc);
                 __builtin_amdgcn_sched_barrier(0);
@@ -221,16 +237,26 @@ template <class Cfg> struct Wgrad {
     }
 };
 
-// dw [M, N] = a^T @ b; workgroup pid: output tile pid / split (row-major tiles), K slice pid %
-// split.
+constexpr int kWgradXcdChunk = 32, kWgradGroupM = 4;
+
+// dw [M, N] = a^T @ b; one workgroup per (256 x 256 tile, K slice).
 template <class Cfg>
 __global__ __launch_bounds__(Cfg::kThreads, 2) void zero_wgrad_kernel(WgradArgs p) {
     using W = Wgrad<Cfg>;
     __shared__ __attribute__((aligned(1024))) char smem[Cfg::kLdsBytes];
     __shared__ uint64_t                            arrived;
+    const int                                      tiles_m = p.M / Cfg::kTileM;
     const int                                      tiles_n = p.N / Cfg::kTileN;
-    const int tile = blockIdx.x / p.split, slice = blockIdx.x % p.split;
-    const int m0 = tile / tiles_n * Cfg::kTileM, n0 = tile % tiles_n * Cfg::kTileN;
+    const int                                      tiles   = tiles_m * tiles_n;
+    // Order: slice-major (the tiles in flight read the same K rows), XCD-renumbered (kWgradXcdChunk
+    // consecutive ids on one XCD), GROUP_M blocks of kWgradGroupM m-blocks (an XCD's tiles share a
+    // and b columns in its L2). Counters and partials are per tile id.
+    const int pid =
+        kittens::chiplet_transform_chunked(blockIdx.x, tiles * p.split, Cfg::kXcds, kWgradXcdChunk);
+    const int slice = pid / tiles, tile = pid % tiles;
+    int       mb, nb;
+    group_mn(tile, tiles_m, tiles_n, kWgradGroupM, mb, nb);
+    const int m0 = mb * Cfg::kTileM, n0 = nb * Cfg::kTileN;
     const int steps = p.K / W::kStep;
     const int s0    = (int) ((int64_t) slice * steps / p.split);
     const int s1    = (int) ((int64_t) (slice + 1) * steps / p.split);
