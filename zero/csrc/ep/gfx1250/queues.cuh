@@ -14,6 +14,7 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 
 #if !defined(PRIMUS_TURBO_ZERO_GFX1250)
 #error "included by ep/common.cuh, for gfx1250 builds only"
@@ -79,10 +80,15 @@ __device__ __forceinline__ bool expands_early(const Args &a) {
 inline uint64_t queue_rows(const Config &c) {
     return (uint64_t) c.max_tokens * c.num_topk / c.num_queues + c.num_experts;
 }
-// The queues of this rank, queue i on engine i % 16 (the KFD nodes are not needed).
-inline std::shared_ptr<QueuePool> make_queues(const Config &c, int device, const int *,
-                                              uint64_t ring_bytes) {
-    return queue_pool("zero_ep", device, c.num_queues, ring_bytes);
+// The queues of this rank, queue i on engine i % 16 (the KFD nodes are not needed): the context of
+// the process group, shared by its engines.
+inline std::shared_ptr<Lease> make_queues(const Config &c, int device, const int *,
+                                          uint64_t ring_bytes) {
+    std::vector<int> engines;
+    for (int i = 0; i < c.num_queues; i++)
+        engines.push_back(i % 16);
+    return Registry::of(device).shared(
+        {"zero_ep/" + c.group, QueueClass::Send, std::move(engines), ring_bytes});
 }
 
 } // namespace

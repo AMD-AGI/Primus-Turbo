@@ -98,6 +98,15 @@ public:
                 rptr,
                 __atomic_load_n(rptr, __ATOMIC_ACQUIRE)};
     }
+    uint64_t        ring_bytes() const { return ring_bytes_; }
+    const uint32_t *ring() const { return ring_; }
+    // Bytes the engine has read / the posts have written (host memory).
+    uint64_t rptr() const {
+        return __atomic_load_n((const uint64_t *) res_.Queue_read_ptr_aql, __ATOMIC_ACQUIRE);
+    }
+    uint64_t wptr() const {
+        return __atomic_load_n((const uint64_t *) res_.Queue_write_ptr_aql, __ATOMIC_ACQUIRE);
+    }
 
 private:
     uint64_t         ring_bytes_;

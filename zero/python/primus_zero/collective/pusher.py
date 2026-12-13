@@ -63,16 +63,17 @@ class ZeroPusher:
         free = [e for e in range(2, 2 * even, 2) if e not in links] + ([0] if 0 not in links else [])
         return links, even, free
 
-    def _poster(self, owner: str, first_engine: int):
+    def _poster(self, owner: str, first_engine: int, wait: bool = False):
         """A poster of ``num_queues`` queues. gfx1250: queue i on engine (first_engine + i) % 16, any queue
-        reaching any peer. gfx950: queue i (i < P, P peers) on the even engine KFD recommends for the link
+        reaching any peer, of the registry's wait class with ``wait`` (its posts poll peers' flags) and of
+        the send class otherwise. gfx950: queue i (i < P, P peers) on the even engine KFD recommends for the link
         to peer i; a push's piece (j, c) goes to queue (c P + j) % num_queues, so with the default
         num_queues = P every piece travels on its own link's engine. More queues (any engine reaches any
         peer): queue i on the even engine r steps after peer i % P's, r = i // P, as KFD gives an engine
         only 8 user queues for all the processes on the GPU."""
         module = _require_module()
         if _arch() != "gfx950":
-            return module.Poster(owner, self.num_queues, first_engine)
+            return module.Poster(owner, self.num_queues, first_engine, wait=wait)
         if not self.peers:
             return None
         P = len(self.peers)
@@ -245,7 +246,7 @@ class ZeroPusher:
         created on first use: its polls wait for the peers and must not hold the sends queued behind them."""
         if self._recv_poster is None:
             self._recv_poster = self._poster(
-                f"zero_collective_recv/{self.ws.group.group_name}", self.num_queues % 16
+                f"zero_collective_recv/{self.ws.group.group_name}", self.num_queues % 16, wait=True
             )
         return self._recv_poster
 
@@ -305,6 +306,9 @@ def get_zero_pusher(group, bank_bytes: int, num_queues: Optional[int] = DEFAULT_
     old = _PUSHERS.get(group.group_name)
     if old is not None and old.ws is ws and old.num_queues == num_queues:
         return old
+    # gfx1250: the old queues go back first, the new ones may take their engines in the other class.
+    if old is not None and _arch() != "gfx950":
+        old.destroy()
     pusher = ZeroPusher(ws, num_queues)
     # Same heap, new queue count: keep the epoch and counter totals. A reset would make the GEMM
     # see the previous call's flags (still >= the new epoch) and consume a stale bank.

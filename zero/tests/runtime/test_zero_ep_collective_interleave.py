@@ -8,7 +8,8 @@
 posts an EP dispatch, runs zero_ag_gemm and zero_gemm_rs (on gfx1250 also zero_all_gather and
 zero_reduce_scatter) while that epoch is in flight, then waits for it and combines. Both keep their own
 queues, buffers and flags (the EP pool, the collective pusher and workspace); the case checks that
-neither disturbs the other: every result against a reference, every round.
+neither disturbs the other: every result against a reference, every round. On gfx1250 the second half
+of the rounds runs EP on a stream of its own, concurrent with the collectives.
 
 The pytest entry launches this file under torchrun for every world size the node has GPUs for.
 
@@ -16,6 +17,7 @@ The pytest entry launches this file under torchrun for every world size the node
     torchrun --nproc_per_node 4 zero/tests/runtime/test_zero_ep_collective_interleave.py
 """
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -65,12 +67,17 @@ def _close(failures, tag, out, ref, slack=0.0):
         failures.append(f"{tag}: {int((~(excess <= 0)).sum())} elements out of tolerance")
 
 
-def run_round(group, failures, pool, rnd, dev):
+def run_round(group, failures, pool, rnd, dev, ep_stream=None):
+    """``ep_stream``: EP runs there, the collectives on the current stream, at the same time."""
     world, rank = group.size(), group.rank()
     num_local = E // world
-    tag = f"round {rnd}"
+    tag = f"round {rnd}" + (" (ep on its own stream)" if ep_stream is not None else "")
+    ep = torch.cuda.stream(ep_stream) if ep_stream is not None else contextlib.nullcontext()
     x, topk, probs = _ep_inputs(rank, rnd, dev)
-    transfer = pool.dispatch(x, topk, probs)
+    if ep_stream is not None:
+        ep_stream.wait_stream(torch.cuda.current_stream())
+    with ep:
+        transfer = pool.dispatch(x, topk, probs)
 
     # with the EP epoch in flight: the collective GEMMs, and on gfx1250 the standalone collectives
     b = _bf16((N, KG), 7 * rnd + 1, KG**-0.5).to(dev)
@@ -86,13 +93,14 @@ def run_round(group, failures, pool, rnd, dev):
         gathered = zero_all_gather(xs[rank].to(dev), group)
         reduced = zero_reduce_scatter(ys[rank].to(dev), group)
 
-    recv = pool.wait(transfer)
-    lo = rank * num_local
-    scale = torch.repeat_interleave(
-        torch.arange(lo + 1, lo + num_local + 1, device=dev, dtype=torch.float32), recv.group_lens
-    )
-    out = pool.combine((recv.x.float() * scale[:, None]).to(torch.bfloat16), transfer)
-    pool.release(transfer)
+    with ep:
+        recv = pool.wait(transfer)
+        lo = rank * num_local
+        scale = torch.repeat_interleave(
+            torch.arange(lo + 1, lo + num_local + 1, device=dev, dtype=torch.float32), recv.group_lens
+        )
+        out = pool.combine((recv.x.float() * scale[:, None]).to(torch.bfloat16), transfer)
+        pool.release(transfer)
     torch.cuda.synchronize()
 
     err = _combine_error(out, x, topk, probs)
@@ -118,6 +126,11 @@ def run_suite(rounds=6):
     pool = ZeroEPPool(group, E, K, H, T, num_queues=1 if zero_ep_arch() == "gfx950" else 8)
     for rnd in range(rounds):
         run_round(group, failures, pool, rnd, dev)
+    if is_gfx1250():
+        # EP and the collectives on queues of their own (registry leases): concurrent streams
+        side = torch.cuda.Stream()
+        for rnd in range(rounds, 2 * rounds):
+            run_round(group, failures, pool, rnd, dev, ep_stream=side)
     if pool.overflowed():
         failures.append(f"ep pool overflowed at capacity {pool.capacity}")
     pool.destroy()

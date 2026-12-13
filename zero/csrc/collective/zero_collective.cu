@@ -20,9 +20,10 @@
 //
 // The done wait also covers ring space: the engine consumed the whole previous post, so the ring
 // is empty, and the host checks that one post fits (all of a call's chained posts together).
-// Polling rptr (host memory) would add a PCIe round trip to every post. A Poster that shares its
-// pool with an earlier one starts after the constructor's device sync, which drains the earlier
-// one's joined posts.
+// Polling rptr (host memory) would add a PCIe round trip to every post. gfx1250: a Poster's queues
+// are its own and come drained (runtime/sdma/registry.cuh). gfx950: a Poster that shares its pool
+// with an earlier one starts after the constructor's device sync, which drains the earlier one's
+// joined posts.
 //
 // Counters (equality polls): the host tracks the absolute target (every call adds the same tile
 // count per chunk); the poll does not read the counter itself. The GEMM that bumps them runs after
@@ -31,12 +32,14 @@
 // call's bumps. Flags raised by peers can be, hence at-least polls on them.
 #include "collective/zero_collective.h"
 
+#include "runtime/sdma/registry.cuh"
 #include "runtime/sdma/ring.cuh"
 #include "runtime/sdma/sdma_queue.cuh"
 #include "runtime/sync/sys_sync.cuh"
 
 #include <algorithm>
 #include <memory>
+#include <type_traits>
 
 namespace primus_turbo::zero_collective {
 
@@ -236,11 +239,25 @@ __global__ void join_kernel(const uint32_t *done, int Q, uint32_t seq) {
             __builtin_amdgcn_s_sleep(8);
 }
 
+// gfx1250: a lease of the registry, of the class asked for; gfx950: a pool shared by owner.
+using Queues = std::conditional_t<zero_arch::kGfx950, QueuePool, Lease>;
+
+void take_queues(std::shared_ptr<QueuePool> &pool, const std::string &owner, int device,
+                 const std::vector<int> &engines, bool) {
+    pool = queue_pool(owner, device, engines, kRingBytes);
+}
+void take_queues(std::shared_ptr<Lease> &pool, const std::string &owner, int device,
+                 const std::vector<int> &engines, bool wait) {
+    pool = Registry::of(device).lease(
+        {owner, wait ? QueueClass::Wait : QueueClass::Send, engines, kRingBytes});
+}
+
 } // namespace
 
 class Poster {
 public:
-    Poster(const std::string &owner, const std::vector<int> &engines) : Q((int) engines.size()) {
+    Poster(const std::string &owner, const std::vector<int> &engines, bool wait)
+        : Q((int) engines.size()) {
         PRIMUS_TURBO_CHECK(Q >= 1 && Q <= kMaxQueues, "num_queues ", Q);
         for (const int e : engines)
             PRIMUS_TURBO_CHECK(
@@ -248,7 +265,7 @@ public:
                 zero_arch::kGfx950 ? ": gfx950 starts the user queues of even engines only" : "");
         int device;
         PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device));
-        pool = queue_pool(owner, device, engines, kRingBytes);
+        take_queues(pool, owner, device, engines, wait);
         // The engines write it and the kernels poll it: uncached, so a CU load does not keep a
         // stale line of an earlier post. The FENCE that writes it uses L2 BYPASS (see put_fence).
         PRIMUS_TURBO_CHECK_HIP(
@@ -265,22 +282,22 @@ public:
     uint32_t seq = 0;
     // chained posts (one call's pushes after its first): the post they wait for (the one before the
     // call) and the ring bytes of the call's posts so far
-    uint32_t                   chain_wait  = 0;
-    uint64_t                   chain_bytes = 0;
-    uint32_t                  *done        = nullptr;
-    std::shared_ptr<QueuePool> pool;
+    uint32_t                chain_wait  = 0;
+    uint64_t                chain_bytes = 0;
+    uint32_t               *done        = nullptr;
+    std::shared_ptr<Queues> pool;
 };
 
-Poster *create(const std::string &owner, int num_queues, int first_engine) {
+Poster *create(const std::string &owner, int num_queues, int first_engine, bool wait) {
     PRIMUS_TURBO_CHECK(first_engine >= 0 && first_engine < 16, "first_engine ", first_engine);
     std::vector<int> engines;
     for (int i = 0; i < num_queues; i++)
         engines.push_back((first_engine + i) % 16);
-    return new Poster(owner, engines);
+    return new Poster(owner, engines, wait);
 }
 
-Poster *create(const std::string &owner, const std::vector<int> &engines) {
-    return new Poster(owner, engines);
+Poster *create(const std::string &owner, const std::vector<int> &engines, bool wait) {
+    return new Poster(owner, engines, wait);
 }
 
 const char *arch() {
@@ -371,6 +388,7 @@ void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t str
         poster->chain_wait  = a.wait;
         poster->chain_bytes = bytes;
     }
+    order(*poster->pool, stream);
     post_kernel<<<a.Q, kThreads, 0, stream>>>(a, PostArgs{});
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
@@ -386,6 +404,8 @@ void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poste
     b.wait            = b.seq - 1;
     first->chain_wait = a.wait, first->chain_bytes = 0;
     second->chain_wait = b.wait, second->chain_bytes = 0;
+    order(*first->pool, stream);
+    order(*second->pool, stream);
     post_kernel<<<a.Q + b.Q, kThreads, 0, stream>>>(a, b);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
@@ -430,6 +450,7 @@ XferArgs xfer_args(Poster *poster, const XferPost &post, uint32_t flag_value) {
 void post_xfers(Poster *poster, const XferPost &post, uint32_t flag_value, hipStream_t stream) {
     XferArgs a = xfer_args(poster, post, flag_value);
     a.seq      = ++poster->seq;
+    order(*poster->pool, stream);
     xfer_kernel<<<a.Q, kThreads, 0, stream>>>(a, XferArgs{});
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
@@ -441,6 +462,8 @@ void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_f
     XferArgs b = xfer_args(second, second_post, second_flag);
     a.seq      = ++first->seq;
     b.seq      = ++second->seq;
+    order(*first->pool, stream);
+    order(*second->pool, stream);
     xfer_kernel<<<a.Q + b.Q, kThreads, 0, stream>>>(a, b);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }

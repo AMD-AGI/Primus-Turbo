@@ -32,14 +32,15 @@ ep::Buffer buffer(int64_t index, int64_t gen) {
 Engine::Engine(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
                int64_t max_tokens, int64_t num_queues, int64_t row_bytes, int64_t capacity,
                const std::vector<int64_t> &crecv_ptrs, const std::vector<int64_t> &cctrl_ptrs,
-               int64_t part_ptr, const std::vector<int64_t> &kfd_nodes) {
+               int64_t part_ptr, const std::vector<int64_t> &kfd_nodes, const std::string &group) {
     PRIMUS_TURBO_CHECK((int64_t) crecv_ptrs.size() == num_ranks &&
                            (int64_t) cctrl_ptrs.size() == num_ranks && part_ptr != 0 &&
                            (int64_t) kfd_nodes.size() == num_ranks,
                        "needs every rank's combine receive buffer, control words and KFD node "
                        "and a partial buffer");
-    config_ = {(int) rank,       (int) num_ranks,  (int) num_experts, (int) num_topk,
-               (int) max_tokens, (int) num_queues, row_bytes,         capacity};
+    config_                     = {(int) rank,     (int) num_ranks,  (int) num_experts,
+                                   (int) num_topk, (int) max_tokens, (int) num_queues,
+                                   row_bytes,      capacity,         group};
     std::vector<uint64_t> crecv = as_ptrs(crecv_ptrs), cctrl = as_ptrs(cctrl_ptrs);
     PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device_));
     const std::vector<int> nodes(kfd_nodes.begin(), kfd_nodes.end());

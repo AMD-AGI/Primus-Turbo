@@ -23,9 +23,10 @@ namespace primus_turbo::pytorch::zero_collective {
 // (primus_zero.collective_gemm).
 class Poster {
 public:
-    Poster(const std::string &owner, int64_t num_queues, int64_t first_engine);
+    // `wait` (gfx1250): the posts may wait (polls), so the queues are of the wait class.
+    Poster(const std::string &owner, int64_t num_queues, int64_t first_engine, bool wait);
     // Queue i on SDMA engine engines[i] (gfx950: even engines; the link's, see link_engine).
-    Poster(const std::string &owner, const std::vector<int64_t> &engines);
+    Poster(const std::string &owner, const std::vector<int64_t> &engines, bool wait);
     ~Poster();
 
     // Piece c of peer j from src + j * src_peer_stride + c * chunk_bytes, gated on counters

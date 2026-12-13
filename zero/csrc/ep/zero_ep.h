@@ -31,6 +31,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 #include <hip/hip_runtime.h>
 
@@ -50,6 +51,9 @@ struct Config {
     int64_t row_bytes; // a multiple of 16; combine needs bf16 rows
     // Rows of one staging buffer: the most one dispatch or replay may deliver to a rank.
     int64_t capacity;
+    // The process group; on gfx1250 the engines of one group share their queues (and post in one
+    // stream order), other groups get their own.
+    std::string group;
 };
 
 // A buffer and the generation an operation uses it at. Generations count the uses of a buffer from

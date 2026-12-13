@@ -146,8 +146,8 @@ public:
         // Room for one epoch of one queue.
         const uint64_t ring_bytes = std::max<uint64_t>(
             4ull << 20, 1ull << (64 - __builtin_clzll(queue_rows(c) * kCopyDwords * 8)));
-        // The engines of a device share its SDMA queues: they post on one stream, so the write
-        // pointer of each queue advances in order.
+        // The engines of a device (gfx1250: of a process group) share their SDMA queues: they post
+        // in one stream order, so the write pointer of each queue advances in order.
         pool = make_queues(c, device, kfd_nodes, ring_bytes);
         a.dq = pool->dq;
         PRIMUS_TURBO_CHECK_HIP(hipMalloc(&a.cnt, (2 * c.num_experts + 2) * 4));
@@ -251,17 +251,17 @@ public:
         return x;
     }
 
-    Config                     cfg;
-    RoutingLayout              L;
-    LocalLayout                LL;
-    Args                       a{};
-    uint64_t                   routed = 0;
-    uint64_t                   posted = 0, finished = 0; // last combine posted and finished
-    int                        num_cus = 1;
-    std::shared_ptr<QueuePool> pool;
-    std::vector<RoutingBuffer> routings;
-    std::vector<StagingBuffer> stagings;
-    std::vector<uint8_t *>     local_chunks;
+    Config        cfg;
+    RoutingLayout L;
+    LocalLayout   LL;
+    Args          a{};
+    uint64_t      routed = 0;
+    uint64_t      posted = 0, finished = 0; // last combine posted and finished
+    int           num_cus = 1;
+    decltype(make_queues(Config{}, 0, nullptr, 0)) pool; // a QueuePool (gfx950) or Lease
+    std::vector<RoutingBuffer>                     routings;
+    std::vector<StagingBuffer>                     stagings;
+    std::vector<uint8_t *>                         local_chunks;
 };
 
 namespace {
@@ -359,6 +359,7 @@ void dispatch(Engine *engine, Buffer routing, Buffer staging, const int64_t *top
     a.epoch = a.rtag = epoch;
     const int nb     = std::max(1, (num_tokens + kThreads - 1) / kThreads);
     a.routed         = engine->routed += nb;
+    order(*engine->pool, stream);
     dispatch_kernel<<<std::max(nb, a.Q), kThreads, 0, stream>>>(a, nb);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
@@ -379,6 +380,7 @@ void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int n
     a.epoch  = epoch;
     a.rtag   = route_epoch;
     a.replay = 1;
+    order(*engine->pool, stream);
     replay_kernel<<<a.Q, kThreads, 0, stream>>>(a);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
@@ -441,6 +443,7 @@ void combine_post(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t
     a.gpp            = grad_permuted_probs;
     const int nq     = a.NR > 1 ? a.Q : 0;
     const int nb = nq * (1 + reduce_chunks(a.NR, a.Q, a.Tmax)) + (a.Tmax + kRedTok - 1) / kRedTok;
+    order(*engine->pool, stream);
     combine_kernel<<<nb, kThreads, 0, stream>>>(a, (const uint4 *) y);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }

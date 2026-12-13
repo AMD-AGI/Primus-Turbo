@@ -25,7 +25,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     pybind11::class_<zero_ep::Engine>(ep_module, "Engine")
         .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                             const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t,
-                            const std::vector<int64_t> &>())
+                            const std::vector<int64_t> &, const std::string &>())
         .def("add_routing_buffers", &zero_ep::Engine::add_routing_buffers)
         .def("add_staging_buffers", &zero_ep::Engine::add_staging_buffers)
         .def("reset_staging_buffers", &zero_ep::Engine::reset_staging_buffers)
@@ -52,10 +52,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     auto collective_module =
         m.def_submodule("collective", "Zero* collectives: SDMA pushes posted by the GPU");
     pybind11::class_<zero_collective::Poster>(collective_module, "Poster")
-        .def(pybind11::init<const std::string &, int64_t, int64_t>(), pybind11::arg("owner"),
-             pybind11::arg("num_queues"), pybind11::arg("first_engine") = 0)
-        .def(pybind11::init<const std::string &, const std::vector<int64_t> &>(),
-             pybind11::arg("owner"), pybind11::arg("engines"))
+        .def(pybind11::init<const std::string &, int64_t, int64_t, bool>(), pybind11::arg("owner"),
+             pybind11::arg("num_queues"), pybind11::arg("first_engine") = 0,
+             pybind11::arg("wait") = false)
+        .def(pybind11::init<const std::string &, const std::vector<int64_t> &, bool>(),
+             pybind11::arg("owner"), pybind11::arg("engines"), pybind11::arg("wait") = false)
         .def("post", &zero_collective::Poster::post)
         .def("post_pieces", &zero_collective::Poster::post_pieces, pybind11::arg("chunks"),
              pybind11::arg("chunk_bytes"), pybind11::arg("srcs"), pybind11::arg("dsts"),

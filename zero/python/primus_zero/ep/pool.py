@@ -356,6 +356,7 @@ class ZeroEPPool:
             self._csymm.signal_pad_ptrs,
             self._part_ptr,
             nodes,
+            group.group_name,
         )
         self._routing_bytes = module.Engine.routing_buffer_bytes(world, num_experts, max_tokens, num_topk)
         self._signal_bytes = module.Engine.staging_signal_bytes()
