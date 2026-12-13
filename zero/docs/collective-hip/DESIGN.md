@@ -7,7 +7,19 @@ ZeroAG + GEMM（`out = all_gather(a) @ b.T`）和 GEMM + ZeroRS（`out = reduce_
 - 容器 `xiaompen_zero103`（镜像 `amdprimus/amdprimus:gfx1250-minimax-poc-rocm10.3.0a20261117-bkc.20261130`，HIP 7.18 / clang 24）里编译通过，478 VGPR，无溢出，LDS 278528 B。HipKittens CDNA5 头文件原样拷贝在 `zero/csrc/hipkittens`（上游 @aa66af16 的 `include/cdna5`，MIT），不再依赖 `3rdparty/hipkittens`。
 - 单卡正确性：`zero/tests/test_zero_gemm_gfx1250.py` + `test_zero_collective_poster.py` 53 passed。两个 rank 共用一张卡（`--share-gpu`）时 hip、flydsl、mixed 三个后端全部通过。真正的 2 卡测试在开发机（ctheliosr-rck-g02-e15-01）的 GPU 2、3 上跑不了：这对卡 2→3 方向的 P2P 是坏的（单进程拷贝结果错误或者卡死，RCCL 4 KB 的 all_reduce 也卡住），3→2 方向正常；和代码无关，需要换一台机器测。
 - 单卡性能（`bench_zero_gemm_tile.py --tp 4`，20 个 TP4 训练 GEMM，TFLOPS geomean）：HIP op 2441.9、HIP tile 2498.8、FlyDSL Zero* op 2474.4、hipBLASLt 1973.7。和上游 HK rung 12（带 4×4 cluster）在它能跑的形状上持平（llama3-70b gate_up 1398 vs 1412 us，o_proj 81.2 vs 81.4 us）。RS op 比 plain tile 慢 2–8%。
-- 优化按 `.cursor/rules/iteration_rules.mdc` 逐轮做，记录在 `agent/workspace/zero_gemm_hip_gfx1250_20261212/`。
+- 优化按 `.cursor/rules/iteration_rules.mdc` 逐轮做，记录在 `agent/workspace/zero_gemm_hip_gfx1250_20261212/`（GEMM tile）和 `agent/workspace/zero_a2a_gemm_hip_gfx1250_20261212/`（a2a 两个 op）。
+- 4 卡回归（MI455X，容器 `rccl-test`，2026-12-12，本分支 merge 了 `optimize/zero_gemm_hip_gfx1250_20261212` 之后）：`test_zero_a2a_gemm_gfx1250.py` n = 4 / 3 / 2，`test_zero_collective_gemm_gfx1250.py` 的 share / quick / full × hip / flydsl / mixed 全部通过。性能（us，fused geomean，16K / 32K token；speedup 是对 RCCL + hipBLASLt 串行，overlap = (fgemm + fcomm − fused) / min(fgemm, fcomm)）：
+
+  | op | 条目 | fused | speedup | overlap |
+  |---|---|---|---|---|
+  | a2a_gemm | 14 | 196.6 | 1.64 | 83% |
+  | gemm_a2a | 12 | 218.9 | 1.69 | 69% |
+  | ag_gemm `zero_hip` | 10 | 680.7 | 1.39 | 66% |
+  | ag_gemm `zero`（FlyDSL GEMM） | 10 | 677.8 | 1.40 | 67% |
+  | gemm_rs `zero_hip` | 10 | 528.3 | 1.33 | 75% |
+  | gemm_rs `zero`（FlyDSL GEMM） | 10 | 438.7 | 1.61 | 74% |
+
+  a2a 两个 op 和优化 round 8 持平（+0.4%，跨 session 漂移）；ag_gemm / gemm_rs 和当天早上的基线差 ±0.3%。ag_gemm 比 CU 版（`--op cu`，648.0 us）慢约 5%。
 
 ## 文件
 
