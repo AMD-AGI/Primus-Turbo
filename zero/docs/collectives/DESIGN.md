@@ -58,7 +58,7 @@ void post_xfers_pair(Poster *, const XferPost &, uint32_t, Poster *, const XferP
 ```
 
 - piece `c` 是 `[c·P, min((c+1)·P, bytes))`，`P = roundup(ceil(bytes / chunks), 256)`；空 piece 什么都不发（发送端和接收端、reduce kernel 用同一个公式，所以空 piece 两边都跳过）。单片超过 64 MiB 拆成多个 COPY_LINEAR。
-- item `it = c · num_xfers + x`（chunk 优先）放在队列 `it % Q`。每个队列一个 block：等本队列上一个 post 完成（和 `post` 共用 `done` / `seq`，所以和融合算子的 post 在同一个 poster 上自然串行），算出每个 item 的 dword 数并做前缀和，再并行写包，最后 done FENCE、wptr、doorbell。
+- item `it = c · num_xfers + x`（chunk 优先）放在队列 `it % Q`。每个队列一个 block：等本队列上一个 post 完成（和 `post` 共用 `done` / `seq`，所以和融合算子的 post 在同一个 poster 上自然串行），算出每个 item 的 dword 数并做前缀和，再并行写包，最后 done FENCE、wptr、doorbell。分到 0 个 dword 的队列不敲 doorbell：block 在等到 `done[i] >= seq−1` 之后直接用 CU 写 `done[i] = seq`（此时引擎在这个队列上没有未完成的包，done 仍然单调；融合算子等 `seq−1` 的条件不变）。小消息只用到部分引擎，join 不再等空闲引擎走一遍 doorbell → FENCE（第 7 轮，1–4 MiB +3–8%）。
 - `post_xfers_pair` 把发送端（`ZeroPusher.poster`，引擎 `0..Q−1`）和接收端（`ZeroPusher._recv_poster`，引擎 `Q..2Q−1`）的 post 合进一次 launch。接收端的 POLL 会等 peer，必须在自己的引擎上，不能堵住发送端排在后面的包。
 
 ## 3. 每个 op 的包序列
@@ -84,7 +84,7 @@ void post_xfers_pair(Poster *, const XferPost &, uint32_t, Poster *, const XferP
 ### ReduceScatter（`x` R 块，每块 M 个元素；`out` M 个元素）
 
 - 发送端：每个 peer p：`x[p] → bank(p) + slot_p(rank)·S`，FENCE `F_RS(rank, c)@p`。没有接收端的 SDMA。
-- reduce kernel（CU，`zero_reduce_gfx1250.cu`）：G 个 workgroup 按地址顺序轮流取 16 KiB 的 tile（tile t 给 workgroup `t mod G`，所以先到的 chunk 先被处理，和到达流水）。tile 覆盖的每个 chunk c，线程 `src` 自旋等 `F_RS(src, c) >= e`，barrier 后每个线程读 R 份 16 B：本 rank 那份从 `x[rank]`（普通 load），peer 那份从 bank 槽位（`scope:SCOPE_SYS` 的 buffer load，不会命中本卡 L2 里的旧行），按 src `0..R−1` 用 fp32 依次相加，写 `out`。只读写本卡内存。
+- reduce kernel（CU，`zero_reduce_gfx1250.cu`）：G 个 workgroup 按地址顺序轮流取 16 KiB 的 tile（tile t 给 workgroup `t mod G`，所以先到的 chunk 先被处理，和到达流水）。tile 覆盖的每个 chunk c，线程 `src` 自旋等 `F_RS(src, c) >= e`，barrier 后每个线程读 R 份 16 B：本 rank 那份从 `x[rank]`，peer 那份从 bank 槽位，都是普通 load：flag 是在 system scope 下看到的，之后的 acquire fence 只让 L2 以下的 cache 失效，而引擎的写会到达 L2（bank 先填毒再跑的测试验证过），按 src `0..R−1` 用 fp32 依次相加，写 `out`。只读写本卡内存。
 - 顺序：post → reduce → join。reduce 结束时所有 peer 的部分和已经到达并被读完；join 结束时本 rank 发出的拷贝完成，`x` 可复用。
 
 ## 4. 快速路径（零拷贝）
@@ -128,25 +128,29 @@ void post_xfers_pair(Poster *, const XferPost &, uint32_t, Poster *, const XferP
 |---|---|---|
 | 一跳路径 chunks | 1（每 peer 一片，各占一个引擎） | 第 2 轮：AG sym 64 MiB ch 1/2/8 = 185/199/215 µs；一跳路径接收端不会提前消费分片，多片只增加串行的 drain |
 | 一跳路径门槛 | 每 peer 块 > 2 MiB | 第 6 轮：更小的块 READY 往返比 bank→out 的本卡拷贝贵，走 push 两跳（A2A 1–4 MiB +21–35%） |
-| 通用路径 mode | push | push 和 pull 在 AG 上互有胜负（大消息 pull 好 5–8%，小消息 push 好），A2A 上 push 一直更好（64 MiB 107 vs 132 µs）；默认 push |
+| 通用路径 mode | push | push 和 pull 在 AG 上互有胜负（≥ 64 MiB pull 好 1–4%，≤ 1 MiB push 好 ~13%），A2A 上 push 一直更好（64 MiB 107 vs 132 µs）；默认 push |
 | 通用路径 / RS chunks | `clamp(per_peer // 8 MiB, 1, 8)` | RS 1/2/4/8/16 片扫描：默认值离最优 ≤ 3%；通用路径对 chunks 不敏感（受引擎总字节数限制） |
 | num_queues | 8（AG / A2A 最多 8） | > 8 时接收队列和发送队列落在同一引擎上，每次 call 卡 ~2.8 ms（轮询中的队列占着引擎，peer 之间循环等待） |
-| RS reduce workgroup | 128 | 第 4 轮：每个 workgroup ~66 GB/s 本卡流量，128 个才能跑在到达速度前面且尾巴短；并发 GEMM 的减速反而比 32 个小（13.7% vs 16.9%，RCCL ~20%） |
+| RS reduce workgroup | 192 | 每个 workgroup ~66 GB/s 本卡流量。第 4 轮 32 → 128：跑在到达速度前面，并发 GEMM 的减速反而更小（13.7% vs 16.9%，RCCL ~20%）。第 8 轮 128 → 192：最后一批分片落地后的 reduce 尾巴缩短，RS ≥ 64 MiB +2–6%，并发总时间不变；256 再快 1–2% 但并发 GEMM 多慢 ~3% |
 | bank 上限 | 1 GiB | 第 5 轮，见 §6 |
 
-### 和 RCCL 对比（第 6 轮代码，RCCL µs / Zero µs，> 1 表示 Zero 快）
+### 和 RCCL 对比（第 8 轮代码，RCCL µs / Zero µs，> 1 表示 Zero 快；两个进程逐行取最小）
 
-| 类别 | 几何平均 | 范围 | 说明 |
+| 类别 | 几何平均 | 范围 | 说明（sweep，每 rank 发送量） |
 |---|---|---|---|
-| AG 原地（x 是对称 out 的本 rank 块） | 1.072 | 0.75–1.31 | ≥ 16 MiB 全部 ≥ RCCL（64 MiB 1.20–1.31，1 GiB 1.08） |
-| AG 对称 out | 0.972 | 0.74–1.14 | ≥ 32 MiB 时 1.0–1.15；1 GiB 0.91（本卡那份拷贝和 push 抢引擎总带宽） |
-| A2A 对称 out | 0.989 | 0.71–1.16 | 32–80 MiB 1.0–1.16，≥ 128 MiB 0.95–1.0 |
-| RS | 0.923 | 0.74–1.09 | ≥ 128 MiB ≈ 1.0–1.09；16–64 MiB 0.85–0.9 |
-| AG 通用（任意 out） | 0.628 | 0.49–0.75 | 两跳，受引擎总字节数限制 |
-| A2A 通用 | 0.656 | 0.53–0.88 | 同上 |
-| 全部（主指标） | 0.851 | | 第 1 轮 0.784 |
+| AG 原地（x 是对称 out 的本 rank 块） | 1.088 | 0.75–1.32 | ≥ 16 MiB 全部 ≥ RCCL（64 MiB 1.30，1 GiB 1.11）；≤ 8 MiB 0.75–0.91 |
+| AG 对称 out | 0.978 | 0.72–1.15 | 32–128 MiB 1.05–1.13，16 / 256 MiB 0.98，512 MiB–1 GiB 0.94–0.92（本卡那份拷贝和 push 合计已到引擎总吞吐，见下）；≤ 8 MiB 0.72–0.91 |
+| A2A 对称 out | 0.998 | 0.71–1.20 | 32–128 MiB 1.07–1.20，256 MiB–1 GiB 0.99–1.03；≤ 16 MiB 0.71–0.81 |
+| RS | 0.944 | 0.74–1.12 | ≥ 256 MiB 1.01–1.10（TP4-SP 形状 1.05–1.11），128 MiB 0.95，16–64 MiB 0.88–0.92，≤ 8 MiB 0.74–0.81 |
+| AG 通用（任意 out） | 0.630 | 0.49–0.80 | 两跳，受引擎总字节数限制；push / pull 差 ≤ 4%（≥ 64 MiB pull 略好，≤ 1 MiB push 好） |
+| A2A 通用 | 0.663 | 0.53–0.89 | 同上；push 一直比 pull 好 |
+| 全部（主指标） | 0.860 | | 第 1 轮 0.784，第 6 轮 0.851 |
 
-小消息（≤ 4 MiB）所有路径都在 RCCL 的 0.75–0.85：SDMA 的固定延迟（空 post + join ~10 µs，其中 post kernel ~4 µs、引擎从 doorbell 到写完 done ~2.6 µs；远端写 + FENCE ~18.5 µs；两跳或往返 ~25 µs）高于 RCCL 1 MiB 的 ~21 µs。试过且无效：POLL interval（0x1 / 0x4 / 0x10）、post kernel 的 done 等待挪到写包之后、把 join 合进 post kernel（launch 间隙已被隐藏）。少用队列（4 个）能省 ~1.5 µs，但队列数在 pusher 里是固定的，不能按 call 改。
+小消息（≤ 4 MiB）所有路径都在 RCCL 的 0.70–0.85：SDMA 的固定延迟（空 post + join ~10 µs，其中 post kernel ~4 µs、引擎从 doorbell 到写完 done ~2.6 µs；远端写 + FENCE ~18.5 µs；两跳或往返 ~25 µs）高于 RCCL 1 MiB 的 ~21 µs。第 7 轮让空队列不敲 doorbell，省掉了大部分「少用队列」能省的时间（~1–2 µs）。试过且无效：POLL interval（0x1 / 0x4 / 0x10）、post kernel 的 done 等待挪到写包之后、把 join 合进 post kernel（launch 间隙已被隐藏）、用 `hipStreamWaitValue32` 代替 join kernel（单次 3.25 µs，和一次最小 kernel 3.20 µs 一样，等 4 个值要 7.2 µs）。
+
+一跳 AG / A2A 的大消息：把本卡那份拷贝拆到空闲队列上反而慢 7–8%（AG 1 GiB 2484 → 2684 µs）。本卡拷贝并不受单引擎限制，并发的本卡流越多越抢 push 的吞吐；3 份 push 加 1 份本卡拷贝合计 ~1.7 TB/s，已是引擎总吞吐。RCCL 用 CU 做本卡那份拷贝，不占这部分。
+
+RS 中等消息（16–128 MiB）：分片按链路串行（`num_queues` = peer 数）每多一片 +~7 µs；每条链路两个队列交错（`num_queues` 6，chunks 4）也不比默认好。剩下的差距是最后一批分片落地后的 reduce 尾巴，只能靠更多 workgroup 缩短（第 8 轮）。
 
 ### 和计算并发（另一条 stream 上的 hipBLASLt 16384×7168×8192，llama3.1-70b TP4 MLP）
 
@@ -154,12 +158,35 @@ void post_xfers_pair(Poster *, const XferPost &, uint32_t, Poster *, const XferP
 |---|---|---|
 | AG 64 MiB（push 通用路径） | +20.8% / 1097 µs | +1.1% / 920 µs（不同进程间有 +2% 和 +16% 两种情况） |
 | AG 64 MiB（对称 out） | +20.3% / 1096 µs | +10.2% / 1003 µs |
-| RS 256 MiB | +19.7% / 1090 µs | +14.8% / 1046 µs |
+| RS 256 MiB | +20.4% / 1086 µs | +15.5% / 1040 µs（第 8 轮，192 个 workgroup；128 个时 +15.2% / 1040 µs） |
 | A2A 64 MiB（push） | +5.2% / 959 µs | +1.8% / 929 µs |
 | A2A 64 MiB（对称 out） | +5.4% / 959 µs | +2.7% / 933 µs |
 
-RCCL 的 AG / RS 是 256 个 workgroup × 256 线程、A2A 是 224 × 512，几乎占满所有 CU；Zero 的 AG / A2A 只有 post kernel（8–16 个 64 线程的 block，几 µs）和 1 个 join block，RS 的 reduce 128 个 workgroup。
+RCCL 的 AG / RS 是 256 个 workgroup × 256 线程、A2A 是 224 × 512，几乎占满所有 CU；Zero 的 AG / A2A 只有 post kernel（8–16 个 64 线程的 block，几 µs）和 1 个 join block，RS 的 reduce 192 个 workgroup。
 
 ### RS 的 reduce kernel
 
-单独跑（256 MiB 输入、无等待）：16 / 32 / 64 / 128 个 workgroup = 311 / 167 / 95 / 57 µs，即每个 workgroup ~66 GB/s 本卡流量（R + 1 个流），线性扩展。每 lane 在飞的访存加倍反而慢 25–30%（256 VGPR + spill，第 3 轮）。
+单独跑（256 MiB 输入、无等待）：16 / 32 / 64 / 128 个 workgroup = 311 / 167 / 95 / 57 µs，即每个 workgroup ~66 GB/s 本卡流量（R + 1 个流），线性扩展。每 lane 在飞的访存加倍反而慢 25–30%（256 VGPR + spill，第 3 轮）。ISA：主循环先连续发 16 条 `global_load_b128`（4 个源 × 4 组）再等，没有 spill（bf16 R=4 144 VGPR）；每个 CU 的上限不是在飞的访存数。
+
+## 8. 改过的共享文件与回归
+
+共享文件（都是新增，不改已有的协议、flag 下标、heap 布局；没有动 `sys_sync.cuh` 和 `zero/csrc/hipkittens/`）：
+
+| 文件 | 改动 |
+|---|---|
+| `zero/csrc/collective/zero_collective.h` | `Xfer` / `XferPost` / `xfer_piece`、`post_xfers`、`post_xfers_pair`、`ReduceArgs` / `reduce` 的声明 |
+| `zero/csrc/collective/zero_collective_gfx1250.cu` | Xfer post kernel（`xfer_block` / `xfer_kernel`）和两个 host 入口；融合算子用的 `post_block` 不变。第 7 轮：空队列由 post kernel 写 done |
+| `zero/csrc/pytorch/zero_collective.{hpp,cpp}`、`bindings.cpp` | `Poster.post_xfers`（单个或成对）、`reduce` 绑定 |
+| `primus_turbo/zero/collective_gemm.py` | `ZeroPusher.xfers`、接收端 poster（`_recv_poster_get`）、`COLLECTIVES_FLAG_REGION = 5` |
+| `primus_turbo/zero/__init__.py` | 导出 `zero_all_gather`、`zero_reduce_scatter`、`zero_all_to_all`、`zero_symmetric_empty` |
+
+回归（`agent/workspace/zero_collectives_gfx1250_20261212/regress.sh`，容器 `rccl-test`，`HSA_ENABLE_SDMA=0`）：改共享文件的轮次（第 7 轮）跑完整回归，只改新文件的轮次跑 quick。
+
+| 回归 | 结果（第 7 轮代码） |
+|---|---|
+| `test_zero_collectives_gfx1250.py` n = 4 / 3 / 2，`--share-gpu` | 136 / 136 / 136 / 89 例全过（含与 `zero_ag_gemm` / `zero_gemm_rs` 背靠背混合、毒化 bank、RS 逐位确定、graph capture 报错） |
+| `test_zero_a2a_gemm_gfx1250.py` n = 4 / 3 / 2 | 通过 |
+| `zero/tests/` 单卡 pytest | 61 passed，2 skipped |
+| `test_zero_collective_gemm_gfx1250.py` share / quick / full × hip / flydsl / mixed | 全过 |
+
+第 8 轮只改 `zero_reduce_gfx1250.cu` 的默认 workgroup 数：collectives n = 4 quick（89 例）通过。

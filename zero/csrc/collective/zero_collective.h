@@ -82,7 +82,9 @@ void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poste
 //   [POLL_REGMEM poll + c * poll_stride == / >= poll_ref]   unless poll is 0
 //   COPY_LINEAR x ceil(piece / 64 MiB)                       unless nocopy
 //   FENCE flag value -> fence[k] + 8 c, k < num_fences
-// Item it = c * num_xfers + x (chunk-major) goes to queue it % num_queues.
+// Item it = c * num_xfers + x (chunk-major) goes to queue it % num_queues. A queue left without
+// packets is not rung: the post kernel writes its done value once the previous post is done (the
+// engine has nothing outstanding then, so done stays monotonic).
 constexpr int      kMaxXfers  = kMaxPeers + 3;
 constexpr uint64_t kXferAlign = 256;
 

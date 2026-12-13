@@ -192,6 +192,11 @@ __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
         }
     }
     __syncthreads();
+    if (at[n] == 0) {
+        if (threadIdx.x == 0)
+            store_sys(a.done + i, a.seq);
+        return;
+    }
     const uint64_t s    = start_dw;
     const uint64_t mask = q.ring_bytes / 4 - 1;
     for (int k = threadIdx.x; k < n; k += kThreads) {
