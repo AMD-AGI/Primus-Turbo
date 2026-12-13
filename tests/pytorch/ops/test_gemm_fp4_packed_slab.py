@@ -11,7 +11,8 @@ per row, and its N tile is 192 on the shapes where that fills the dispatch round
 refuses a slab of any other size (``_check_packed_scale_tile``); ``can_handle`` must agree, or the
 dispatch finds no backend for a correctly packed slab.
 
-* CPU (FlyDSL needed, the CU count is pinned): ``can_handle`` takes the extent the launch reads and
+* CPU (FlyDSL and the MXFP4 dtype needed, the CU count is pinned; skipped on gfx942, where the dtype is
+  None): ``can_handle`` takes the extent the launch reads and
   refuses the ``ceil256(dim) * K/128`` slab where it is short; it follows ``allow_narrow_n_tile``;
   the tuning slab passes both ``can_handle`` and the launch's own size check.
 * gfx950: the tuning slab, with NaN scales right behind it, still gives a finite product.
@@ -32,6 +33,8 @@ B = S.GEMMFP4FlyDSLBackend
 @pytest.fixture
 def ncu_256(monkeypatch):
     """Pin the CU count the tile pick reads (MI355X: 256) so the shape tests need no device."""
+    if S.float4_e2m1fn_x2 is None:
+        pytest.skip("the MXFP4 dtype is unavailable on this arch (gfx942): can_handle cannot be probed")
     monkeypatch.setattr(G, "_MXFP4_NCU", [256])
     monkeypatch.setattr(S, "is_gfx950", lambda: True)
 
@@ -125,7 +128,9 @@ def test_tuning_slab_passes_can_handle_and_the_launch_check(ncu_256, M, N, K, bn
     G._check_packed_scale_tile(a_sp, b_sp, M, N, K, 256, tile, None, narrow)
 
 
-@pytest.mark.skipif(not _is_gfx950(), reason="FlyDSL MXFP4 GEMM requires gfx950")
+@pytest.mark.skipif(
+    not _is_gfx950() or S.float4_e2m1fn_x2 is None, reason="FlyDSL MXFP4 GEMM requires gfx950"
+)
 @pytest.mark.parametrize("M,N,K,bn", [(3072, 12288, 8192, 192), (4096, 4096, 3200, 256)])
 def test_tuning_slab_is_read_inside_its_extent(M, N, K, bn):
     """The auto-tuner's tuning slab, with NaN scales right behind it, must give a finite product.
