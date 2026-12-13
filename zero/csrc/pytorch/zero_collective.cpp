@@ -322,10 +322,11 @@ void Poster::post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<
                          const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags,
                          const std::vector<int64_t> &polls, int64_t poll_ref, bool poll_ge,
                          int64_t flag_value, int64_t blocks, const std::vector<int64_t> &order_rot,
-                         bool defer, Poster *pair) {
+                         bool defer, Poster *pair, bool chain) {
     PRIMUS_TURBO_CHECK(poster_ != nullptr, "poster destroyed");
     PRIMUS_TURBO_CHECK(!deferred_, "this poster holds a deferred post");
     PRIMUS_TURBO_CHECK(!(defer && pair), "a deferred post cannot take a pair");
+    PRIMUS_TURBO_CHECK(!(chain && (defer || pair)), "a chained post goes out on its own");
     PRIMUS_TURBO_CHECK(pair == nullptr || (pair != this && pair->deferred_ && pair->poster_),
                        "pair: another poster holding a deferred post");
     PRIMUS_TURBO_CHECK(srcs.size() == dsts.size() && flags.size() == dsts.size() &&
@@ -365,7 +366,7 @@ void Poster::post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<
         zc::post_pair(pair->poster_, pair->pending_, pair->pending_flag_, poster_, p,
                       (uint32_t) flag_value, at::cuda::getCurrentCUDAStream());
     } else {
-        zc::post(poster_, p, (uint32_t) flag_value, at::cuda::getCurrentCUDAStream());
+        zc::post(poster_, p, (uint32_t) flag_value, at::cuda::getCurrentCUDAStream(), chain);
     }
 }
 

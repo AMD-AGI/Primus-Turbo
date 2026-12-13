@@ -8,7 +8,8 @@
 fused collective GEMMs (benchmark/ops/training/bench_{ag_gemm,gemm_rs,a2a_gemm,gemm_a2a}.py, the copies on
 compute units), Ulysses over the group, one JSON line per (op, model) to compare with theirs.
 
-    ag_gemm  fwd latent up-proj   MLA: zero_ag_gemm of q (K = cq) and of kv (K = ckv), back to back
+    ag_gemm  fwd latent up-proj   MLA: zero_ag_gemm_group of q (K = cq) and kv (K = ckv): both gathers
+                                  first (kv, the smaller, first), then the two GEMMs
     gemm_rs  bwd dgrad            MLA: zero_gemm_rs of d_q_latent and d_kv_latent, back to back
              bwd dgrad + wgrad    the same, each with its d_w (d_w_q, d_w_kv) in the op (wgrad=)
     a2a_gemm fwd o_proj (+res)    zero_a2a_gemm (no residual)
@@ -38,6 +39,7 @@ import torch.distributed as dist
 from primus_turbo.zero.collective_gemm import (
     zero_a2a_gemm,
     zero_ag_gemm,
+    zero_ag_gemm_group,
     zero_gemm,
     zero_gemm_a2a,
     zero_gemm_rs,
@@ -113,11 +115,12 @@ def mla_rows(name, c, seq, group):
     hl, M = c["heads"] // n, seq // n
     nq, nkv = hl * (c["dn"] + c["dr"]), hl * (c["dn"] + c["dv"])
     rows = []
-    # ag_gemm: the q and kv up-projections of the gathered latents
-    ops = []
+    # ag_gemm: the q and kv up-projections of the gathered latents, one grouped op (both gathers out
+    # first, the smaller first)
+    pairs = []
     for N, K in ((nq, c["cq"]), (nkv, c["ckv"])):
-        a, w, out = rnd(M, K), rnd(N, K), bf16(n * M, N)
-        ops.append(lambda parts, a=a, w=w, out=out: zero_ag_gemm(a, w, group, out=out, parts=parts))
+        pairs.append((rnd(M, K), rnd(N, K), bf16(n * M, N)))
+    ops = [lambda parts: zero_ag_gemm_group(pairs, group, parts=parts)]
     hg = [gemm_fn(seq, nq, c["cq"]), gemm_fn(seq, nkv, c["ckv"])]
     rows.append(("ag_gemm", "fwd latent up-proj", dict(M=M), measure(group, ops, [], hg)))
     # gemm_rs: d_q_latent and d_kv_latent of the whole sequence, reduce-scattered; with wgrad also

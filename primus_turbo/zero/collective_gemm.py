@@ -51,6 +51,7 @@ __all__ = [
     "get_zero_workspace",
     "zero_a2a_gemm",
     "zero_ag_gemm",
+    "zero_ag_gemm_group",
     "zero_collective_available",
     "zero_gemm",
     "zero_gemm_a2a",
@@ -311,6 +312,8 @@ class ZeroPusher:
         order_rot: Optional[Sequence[int]] = None,
         dst_offs: Optional[Sequence[int]] = None,
         defer: bool = False,
+        flag_chunk: int = 0,
+        chain: bool = False,
     ) -> None:
         """Post, on the current stream, ``chunks`` pieces of ``chunk_bytes`` to every peer: piece ``c`` for
         peer ``j`` (rank + 1 + j) from ``src + j * src_peer_stride + c * chunk_bytes`` (``srcs[j] + c *
@@ -321,7 +324,10 @@ class ZeroPusher:
         blocks / chunks))`` of ``chunk_bytes`` each. ``order_rot``: every piece of peer ``j`` on queue
         ``j`` in the order of the receiver's staggered tiles (``Push::per_link``). ``dst_offs``: peer ``j``'s
         pieces at ``dst_offs[j]`` of its bank instead of ``dst_off``. ``defer``: launched together with the
-        next ``pull`` (one kernel for both posts)."""
+        next ``pull`` (one kernel for both posts). ``flag_chunk``: piece ``c``'s flag is
+        ``rank * MAX_CHUNKS + flag_chunk + c`` (several pushes of one call in one region). ``chain``: the
+        next of one call's pushes; its post does not wait for the previous push's copies (for pushes
+        that poll no counters)."""
         assert 1 <= chunks <= MAX_CHUNKS
         if not self.peers:
             return
@@ -336,7 +342,7 @@ class ZeroPusher:
                 self.bank_addr(p, self.epoch) + (dst_offs[j] if dst_offs is not None else dst_off)
                 for j, p in enumerate(self.peers)
             ],
-            [self.flag_addr(p, region) + self.rank * MAX_CHUNKS * 8 for p in self.peers],
+            [self.flag_addr(p, region) + (self.rank * MAX_CHUNKS + flag_chunk) * 8 for p in self.peers],
             [counters] * len(self.peers),
             target,
             False,
@@ -344,6 +350,7 @@ class ZeroPusher:
             blocks,
             list(order_rot or []),
             defer=defer,
+            chain=chain,
         )
         self._notify_deferred = defer
 
@@ -676,6 +683,84 @@ def zero_ag_gemm(
     return out
 
 
+def zero_ag_gemm_group(
+    ops: Sequence[Sequence[Optional[torch.Tensor]]],
+    group: dist.ProcessGroup,
+    *,
+    chunks: int = 2,
+    num_queues: Optional[int] = DEFAULT_NUM_QUEUES,
+    tile: Optional[Sequence[int]] = None,
+    group_m: int = 16,
+    seg_swizzle: int = -1,
+    parts: str = "all",
+    by_size: bool = True,
+) -> list:
+    """Several ``zero_ag_gemm`` over ``group`` as one op: ``ops`` a list of ``(a, b)`` or ``(a, b, out)``,
+    each ``out = all_gather(a) @ b.T`` (e.g. the MLA q and kv up-projections of the gathered latents);
+    returns the outputs in the order of ``ops``. Every op's pushes go out first, one after the other on
+    each link (a push's post does not wait for the previous push's copies), then the GEMMs in the same
+    order, so the later ops' rows arrive while the earlier GEMMs run. ``by_size`` takes the ops with the
+    fewest bytes to gather first (MLA, 4 x MI355X: kv then q 826 us, q then kv 943, two zero_ag_gemm 963),
+    else in the order given. One epoch: each op's rows at its own offset of the bank, its flags after the
+    earlier ops' chunks (``len(ops) * chunks <= MAX_CHUNKS``). ``parts`` as ``zero_ag_gemm``."""
+    assert parts in ("all", "gemm", "comm")
+    R, rank = group.size(), group.rank()
+    tile = _tile(tile, group_m)
+    assert 1 <= chunks and len(ops) * chunks <= MAX_CHUNKS, f"{len(ops)} ops of {chunks} chunks"
+    order = list(range(len(ops)))
+    if by_size:
+        order.sort(key=lambda i: ops[i][0].shape[0] * ops[i][0].shape[1])
+    entries, bank_bytes = [], 0
+    for op in (ops[i] for i in order):
+        a, b = _check_operands(op[0], op[1])
+        (M, K), N = a.shape, b.shape[0]
+        assert (
+            M % (chunks * tile[0]) == 0
+        ), f"M={M} must be a multiple of chunks * tile_m = {chunks * tile[0]}"
+        out = (
+            op[2]
+            if len(op) > 2 and op[2] is not None
+            else torch.empty(R * M, N, dtype=a.dtype, device=a.device)
+        )
+        entries.append((a, b, out, M, N, K, bank_bytes, len(entries) * chunks))
+        bank_bytes += _align(R * M * K * EB, 256)
+    pusher = get_zero_pusher(group, bank_bytes, num_queues)
+    epoch = pusher.begin() if parts != "gemm" else pusher.epoch
+    if parts != "gemm":
+        for i, (a, b, out, M, N, K, off, base) in enumerate(entries):
+            pusher.push(
+                a.data_ptr(),
+                0,
+                M // chunks * K * EB,
+                chunks,
+                off + rank * M * K * EB,
+                AG_FLAG_REGION,
+                flag_chunk=base,
+                chain=i > 0,
+            )
+    if parts != "comm":
+        for a, b, out, M, N, K, off, base in entries:
+            _require_module().ag_gemm(
+                a,
+                b,
+                out,
+                pusher.bank_addr(rank, epoch) + off,
+                pusher.flag_addr(rank, AG_FLAG_REGION) + base * 8,
+                epoch if parts == "all" else 0,
+                R,
+                rank,
+                chunks,
+                bool(N <= 8192 if seg_swizzle < 0 else seg_swizzle),
+                tile,
+            )
+    if parts != "gemm":
+        pusher.join()
+    outs = [None] * len(ops)
+    for i, e in zip(order, entries):
+        outs[i] = e[2]
+    return outs
+
+
 def zero_gemm_rs(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -807,9 +892,9 @@ def zero_a2a_gemm(
     blocks = M // tile[0]
     even = blocks % chunks == 0
     assert 1 <= chunks <= min(blocks, MAX_CHUNKS) and R * MAX_CHUNKS <= FLAGS_PER_REGION, f"chunks={chunks}"
-    assert even or -(-blocks // chunks) * tile[0] * K * EB <= _max_copy_bytes(), (
-        "uneven pieces above one COPY_LINEAR"
-    )
+    assert (
+        even or -(-blocks // chunks) * tile[0] * K * EB <= _max_copy_bytes()
+    ), "uneven pieces above one COPY_LINEAR"
     assert not stagger or chunks % (R - 1) == 0, f"stagger needs chunks a multiple of {R - 1}"
     if out is None:
         out = torch.empty(M, N, dtype=a.dtype, device=a.device)

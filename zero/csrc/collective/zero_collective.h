@@ -81,7 +81,11 @@ int  num_queues(const Poster *poster);
 // Enqueued on `stream`; returns before any byte moves. Piece (j, c) goes to queue (c * num_peers +
 // j) % num_queues. Before writing its queue, the kernel waits until the engine finished the
 // previous post there (so counters and source buffers of earlier posts are no longer read).
-void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream);
+// chain: the next of one call's pushes on this poster; its post waits for the post before the
+// previous one, so the previous one's copies need not finish first (the queue still runs them in
+// order). For pushes that do not poll counters the call's own GEMMs have yet to bump.
+void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream,
+          bool chain = false);
 
 // post(first, ...) and post(second, ...) in one kernel launch (two posters, so two queue sets).
 void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poster *second,

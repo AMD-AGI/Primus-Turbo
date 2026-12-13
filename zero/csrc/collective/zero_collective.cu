@@ -8,7 +8,8 @@
 // engines' and CUs' memory ordering and the largest COPY_LINEAR come from sdma/<arch>/).
 //
 // One post: a kernel with one block per SDMA queue. Block i waits until its engine finished the
-// previous post (the FENCE that ends every post writes the post's sequence number into done[i]),
+// previous post (the FENCE that ends every post writes the post's sequence number into done[i];
+// a chained post, the next of one call's pushes, waits for the one before the previous instead),
 // then writes the packets of its pieces, (j, c) = piece i, i + Q, ... of the chunk-major list
 // (per_link: every piece of peer i, in the Push's order):
 //   [POLL_REGMEM poll[j] + 8 c == / >= poll_ref]             with polls
@@ -18,9 +19,9 @@
 // gets the done FENCE, also without pieces, so join waits on all of them.
 //
 // The done wait also covers ring space: the engine consumed the whole previous post, so the ring
-// is empty, and the host checks that one post fits. Polling rptr (host memory) would add a PCIe
-// round trip to every post. A Poster that shares its pool with an earlier one starts after the
-// constructor's device sync, which drains the earlier one's joined posts.
+// is empty, and the host checks that one post fits (two, for a chained one). Polling rptr (host
+// memory) would add a PCIe round trip to every post. A Poster that shares its pool with an earlier
+// one starts after the constructor's device sync, which drains the earlier one's joined posts.
 //
 // Counters (equality polls): the host tracks the absolute target (every call adds the same tile
 // count per chunk); the poll does not read the counter itself. The GEMM that bumps them runs after
@@ -51,6 +52,7 @@ struct PostArgs {
     uint32_t    *done;
     int          Q;
     uint32_t     seq;
+    uint32_t     wait; // the post to wait for: seq - 1, or seq - 2 for a chained one
     uint32_t     flag;
     uint32_t     pieces; // COPY_LINEAR packets per (peer, chunk)
     Push         p;
@@ -91,7 +93,7 @@ __device__ __forceinline__ void post_block(const PostArgs &a, int i) {
     const uint64_t      bytes = (n * item + kFenceDwords) * 4;
     const DeviceQueue  &q     = a.dq[i];
     if (threadIdx.x == 0) {
-        while (!reached(load_sys(a.done + i), a.seq - 1))
+        while (!reached(load_sys(a.done + i), a.wait))
             __builtin_amdgcn_s_sleep(8);
         start_dw = q.w / 4;
     }
@@ -264,9 +266,18 @@ PostArgs post_args(Poster *poster, const Push &push, uint32_t flag_value) {
 
 } // namespace
 
-void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream) {
+void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream, bool chain) {
     PostArgs a = post_args(poster, push, flag_value);
-    a.seq      = ++poster->seq;
+    if (chain) {
+        const bool     poll = push.poll[0] != 0, fence = push.flag[0] != 0;
+        const uint64_t per_queue =
+            push.per_link ? push.chunks : (push.num_peers * push.chunks + a.Q - 1) / a.Q;
+        PRIMUS_TURBO_CHECK(
+            2 * (per_queue * piece_dwords(poll, fence, a.pieces) + kFenceDwords) * 4 <= kRingBytes,
+            "a chained post needs room for two posts in the SDMA ring");
+    }
+    a.seq  = ++poster->seq;
+    a.wait = a.seq - (chain ? 2 : 1);
     post_kernel<<<a.Q, kThreads, 0, stream>>>(a, PostArgs{});
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
@@ -278,6 +289,8 @@ void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poste
     PostArgs b = post_args(second, second_push, second_flag);
     a.seq      = ++first->seq;
     b.seq      = ++second->seq;
+    a.wait     = a.seq - 1;
+    b.wait     = b.seq - 1;
     post_kernel<<<a.Q + b.Q, kThreads, 0, stream>>>(a, b);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
