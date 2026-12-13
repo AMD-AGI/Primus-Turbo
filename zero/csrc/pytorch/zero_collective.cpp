@@ -393,15 +393,16 @@ void Poster::post_xfers(int64_t chunks, const std::vector<std::vector<int64_t>> 
         PRIMUS_TURBO_CHECK(v.size() >= 6 && v.size() <= 6 + (size_t) zc::kMaxPeers,
                            "xfer is [src, dst, bytes, poll, poll_stride, nocopy, fence...], got ",
                            v.size(), " values");
-        PRIMUS_TURBO_CHECK(v[2] >= 0 && v[4] >= 0 && v[4] < (1ll << 32), "bad bytes or poll_stride");
-        zc::Xfer &t     = p.x[x];
-        t.src           = (uint64_t) v[0];
-        t.dst           = (uint64_t) v[1];
-        t.bytes         = (uint64_t) v[2];
-        t.poll          = (uint64_t) v[3];
-        t.poll_stride   = (uint32_t) v[4];
-        t.nocopy        = v[5] != 0;
-        t.num_fences    = (int) v.size() - 6;
+        PRIMUS_TURBO_CHECK(v[2] >= 0 && v[4] >= 0 && v[4] < (1ll << 32),
+                           "bad bytes or poll_stride");
+        zc::Xfer &t   = p.x[x];
+        t.src         = (uint64_t) v[0];
+        t.dst         = (uint64_t) v[1];
+        t.bytes       = (uint64_t) v[2];
+        t.poll        = (uint64_t) v[3];
+        t.poll_stride = (uint32_t) v[4];
+        t.nocopy      = v[5] != 0;
+        t.num_fences  = (int) v.size() - 6;
         for (int f = 0; f < t.num_fences; f++)
             t.fence[f] = (uint64_t) v[6 + f];
     }

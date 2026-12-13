@@ -748,9 +748,9 @@ def zero_ag_gemm_group(
     for op in (ops[i] for i in order):
         a, b = _check_operands(op[0], op[1])
         (M, K), N = a.shape, b.shape[0]
-        assert (
-            M % (chunks * tile[0]) == 0
-        ), f"M={M} must be a multiple of chunks * tile_m = {chunks * tile[0]}"
+        assert M % (chunks * tile[0]) == 0, (
+            f"M={M} must be a multiple of chunks * tile_m = {chunks * tile[0]}"
+        )
         out = (
             op[2]
             if len(op) > 2 and op[2] is not None
@@ -1022,9 +1022,9 @@ def zero_a2a_gemm(
     blocks = M // tile[0]
     even = blocks % chunks == 0
     assert 1 <= chunks <= min(blocks, MAX_CHUNKS) and R * MAX_CHUNKS <= FLAGS_PER_REGION, f"chunks={chunks}"
-    assert (
-        even or -(-blocks // chunks) * tile[0] * K * EB <= _max_copy_bytes()
-    ), "uneven pieces above one COPY_LINEAR"
+    assert even or -(-blocks // chunks) * tile[0] * K * EB <= _max_copy_bytes(), (
+        "uneven pieces above one COPY_LINEAR"
+    )
     assert not stagger or chunks % (R - 1) == 0, f"stagger needs chunks a multiple of {R - 1}"
     if out is None:
         out = torch.empty(M, N, dtype=a.dtype, device=a.device)

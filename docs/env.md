@@ -133,6 +133,7 @@ JAX hipBLASLt grouped GEMM (csrc/jax/grouped_gemm/hipblaslt_grouped_gemm.cpp).
 | `PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE` | `bool` | `True` | Whether the Triton flex kernels autotune over their config tables and the first call per mask and shape times the candidate paths: on unless set to something other than 1 / true / yes / on. The test conftest sets it to 0. Read when the Triton flex kernels are imported. |
 | `PRIMUS_TURBO_FLEX_ATTENTION_FWD_CONFIG_JSON` | `str \| None` | unset | JSON of one Triton forward config (block sizes, waves_per_eu, num_stages, num_warps) that replaces the flex forward's table when autotuning is off. Read at import, like the above. |
 | `PRIMUS_TURBO_FLEX_ATTENTION_DEBUG` | `int` | `0` | Flex attention (Triton) debug level: 0 off, 1 shapes / stats / kernel parameters and the autotune results, 2 also the Triton interpreter's in-kernel prints. Read at import. |
+| `PRIMUS_TURBO_ZERO_BANK_MB` | `int \| None` | unset | MiB of the bank one segment of a Zero* standalone collective call may use (primus_turbo.zero.collectives); unset: 1 GiB. |
 
 ## Build-time variables
 

@@ -26,11 +26,12 @@ the peers' engines write straight into it (one hop), after this rank's engines h
 the call (``READY``).
 """
 
-import os
 from typing import Optional, Sequence
 
 import torch
 import torch.distributed as dist
+
+import primus_turbo.common.envs as envs
 
 from .collective_gemm import (
     COLLECTIVES_FLAG_REGION,
@@ -61,8 +62,8 @@ MODES = ("push", "pull")
 
 
 def _bank_cap() -> int:
-    mb = os.environ.get("PRIMUS_TURBO_ZERO_BANK_MB")
-    return int(mb) << 20 if mb else DEFAULT_BANK_CAP
+    mb = envs.PRIMUS_TURBO_ZERO_BANK_MB
+    return mb << 20 if mb else DEFAULT_BANK_CAP
 
 
 def _align(value: int, alignment: int) -> int:
@@ -175,7 +176,9 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
     assert mode in (None,) + MODES, f"{name}: mode {mode!r}"
     # the receive queues run on engines num_queues .. 2 num_queues - 1; past 8 they share engines with
     # the sends, and a queue polling for a peer holds its engine until the scheduler's time slice ends
-    assert 1 <= num_queues <= 8, f"{name}: num_queues={num_queues}, at most 8 (the receive queues take the other 8 engines)"
+    assert 1 <= num_queues <= 8, (
+        f"{name}: num_queues={num_queues}, at most 8 (the receive queues take the other 8 engines)"
+    )
     mode = mode or "push"
     R, rank = group.size(), group.rank()
     sub = A2A_SUB if blocks_in else AG_SUB
@@ -232,11 +235,23 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
                 for p in peers
             ]
         elif not blocks_in:  # pull all-gather: x once into this rank's bank, every peer told
-            send = [[xp + s0, bank(rank, e), b, 0, 0, 0, *[_flag(pusher, p, sub, rank) for p in peers]]] if peers else []
+            send = (
+                [[xp + s0, bank(rank, e), b, 0, 0, 0, *[_flag(pusher, p, sub, rank) for p in peers]]]
+                if peers
+                else []
+            )
             recv = [[bank(p, e), op + p * M + s0, b, _flag(pusher, rank, sub, p), 8, 0] for p in peers]
         else:  # pull all-to-all: block p into this rank's bank slot p, peer p told
             send = [
-                [src_of(p) + s0, bank(rank, e) + _slot(rank, p, R) * S, b, 0, 0, 0, _flag(pusher, p, sub, rank)]
+                [
+                    src_of(p) + s0,
+                    bank(rank, e) + _slot(rank, p, R) * S,
+                    b,
+                    0,
+                    0,
+                    0,
+                    _flag(pusher, p, sub, rank),
+                ]
                 for p in peers
             ]
             recv = [
@@ -322,7 +337,15 @@ def zero_reduce_scatter(
         e = pusher.begin()
         c = _chunks(chunks, b)
         send = [
-            [xp + p * B + s0, pusher.bank_addr(p, e) + _slot(p, rank, R) * S, b, 0, 0, 0, _flag(pusher, p, RS_SUB, rank)]
+            [
+                xp + p * B + s0,
+                pusher.bank_addr(p, e) + _slot(p, rank, R) * S,
+                b,
+                0,
+                0,
+                0,
+                _flag(pusher, p, RS_SUB, rank),
+            ]
             for p in pusher.peers
         ]
         pusher.xfers(c, send, [])

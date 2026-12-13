@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE: bool = True
     PRIMUS_TURBO_FLEX_ATTENTION_FWD_CONFIG_JSON: str | None = None
     PRIMUS_TURBO_FLEX_ATTENTION_DEBUG: int = 0
+    PRIMUS_TURBO_ZERO_BANK_MB: int | None = None
 
 
 def backend_spec(name: str) -> Callable[[], str | None]:
@@ -452,6 +453,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Flex attention (Triton) debug level: 0 off, 1 shapes / stats / kernel parameters and the
     # autotune results, 2 also the Triton interpreter's in-kernel prints. Read at import.
     "PRIMUS_TURBO_FLEX_ATTENTION_DEBUG": lambda: int(os.getenv("PRIMUS_TURBO_FLEX_ATTENTION_DEBUG", "0")),
+    # MiB of the bank one segment of a Zero* standalone collective call may use
+    # (primus_turbo.zero.collectives); unset: 1 GiB.
+    "PRIMUS_TURBO_ZERO_BANK_MB": env_positive_int("PRIMUS_TURBO_ZERO_BANK_MB", None),
 }
 
 

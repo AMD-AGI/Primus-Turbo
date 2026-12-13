@@ -53,11 +53,11 @@ public:
     void                              destroy();
 
 private:
-    primus_turbo::zero_collective::Poster *poster_   = nullptr;
-    bool                                   deferred_ = false;
-    primus_turbo::zero_collective::Push    pending_{};
-    uint32_t                               pending_flag_ = 0;
-    bool                                   deferred_xfers_ = false;
+    primus_turbo::zero_collective::Poster  *poster_   = nullptr;
+    bool                                    deferred_ = false;
+    primus_turbo::zero_collective::Push     pending_{};
+    uint32_t                                pending_flag_   = 0;
+    bool                                    deferred_xfers_ = false;
     primus_turbo::zero_collective::XferPost pending_xfers_{};
 };
 
