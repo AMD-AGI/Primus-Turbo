@@ -121,6 +121,14 @@ class ZeroPusher:
         entry[1] += counter_add
         return entry[0].data_ptr(), entry[1]
 
+    @staticmethod
+    def _counter_ge() -> bool:
+        """Whether a gated piece waits for its counter to reach the target (gfx1250) or to equal it (gfx950).
+        The counters only grow and a set restarts before its low dword wraps, so at-least is exact, and a
+        counter bumped past the target (a stray or repeated GEMM) releases the piece instead of holding its
+        queue forever."""
+        return _arch() != "gfx950"
+
     def _gated_or_send(self, gated: bool, defer: bool):
         """The poster of a push or notify. gfx1250: one that waits for GEMM tiles goes to the wait engines,
         unless it is deferred into one launch with a pull: the pull's waits hold the wait engines, and two
@@ -183,7 +191,7 @@ class ZeroPusher:
             [self.flag_addr(p, region) + (self.rank * MAX_CHUNKS + flag_chunk) * 8 for p in self.peers],
             [counters] * len(self.peers),
             target,
-            False,
+            self._counter_ge(),
             self.epoch,
             blocks,
             list(order_rot or []),
@@ -210,7 +218,7 @@ class ZeroPusher:
             [self.flag_addr(p, region) + self.rank * MAX_CHUNKS * 8 for p in self.peers],
             [counters] * n,
             target,
-            False,
+            self._counter_ge(),
             self.epoch,
             defer=defer,
         )

@@ -135,6 +135,47 @@ def test_counter_gate():
     assert (flags == 9).all()
 
 
+def test_counter_gate_at_least():
+    """gfx1250's gated pushes (zero_gemm_rs, zero_gemm_a2a): piece c waits until counter c has reached the
+    absolute target; a counter bumped past it releases the piece, where an equality gate would hold its
+    queue forever."""
+    from primus_zero.collective.pusher import ZeroPusher
+
+    if _module().arch() == "gfx950":
+        pytest.skip("gfx950 gates on equality (test_counter_gate)")
+    assert ZeroPusher._counter_ge()
+    peers, chunks, chunk, target = 2, 2, 1 << 20, 1000
+    src = _bytes(peers, chunks * chunk, seed=7)
+    dst = torch.zeros_like(src)
+    flags = torch.zeros(peers, chunks, dtype=torch.int64, device="cuda")
+    counters = torch.full((chunks,), target - 10, dtype=torch.int64, device="cuda")
+    poster = _Poster("gate_counter_ge", 2)
+    poster.poster.post_pieces(
+        chunks,
+        chunk,
+        [s.data_ptr() for s in src],
+        [d.data_ptr() for d in dst],
+        [f.data_ptr() for f in flags],
+        [counters.data_ptr()] * peers,
+        target,
+        True,
+        3,
+    )
+    poster.posts += 1
+    torch.cuda.synchronize()
+    time.sleep(0.05)
+    assert not flags.any(), "pieces started below their counter target"
+    counters[0] += 9
+    torch.cuda.synchronize()
+    time.sleep(0.05)
+    assert not flags.any(), "a piece started one below its counter target"
+    counters[0] += 50  # past the target
+    counters[1] += 10  # at the target
+    poster.join()
+    assert torch.equal(dst, src)
+    assert (flags == 3).all()
+
+
 def test_flag_gate_at_least():
     """POLL_REGMEM >=: piece (j, c) waits in its engine until flag (j, c) is at least the reference,
     and a flag past it releases the piece as well (the receivers' pulls of zero_gemm_a2a)."""

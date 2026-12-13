@@ -25,11 +25,12 @@
 // with an earlier one starts after the constructor's device sync, which drains the earlier one's
 // joined posts.
 //
-// Counters (equality polls): the host tracks the absolute target (every call adds the same tile
-// count per chunk); the poll does not read the counter itself. The GEMM that bumps them runs after
-// the post kernel on the stream. The previous-post wait keeps the next post, and with it the next
-// GEMM, behind every still-running poll, so a poll's equality target is not passed by a later
-// call's bumps. Flags raised by peers can be, hence at-least polls on them.
+// Counters: the host tracks the absolute target (every call adds the same tile count per chunk);
+// the poll does not read the counter itself. The GEMM that bumps them runs after the post kernel on
+// the stream. gfx950 polls for equality: the previous-post wait keeps the next post, and with it
+// the next GEMM, behind every still-running poll, so a poll's equality target is not passed by a
+// later call's bumps. gfx1250 polls for at least the target (primus_zero.collective.pusher), which
+// nothing can pass. Flags raised by peers can be passed, hence at-least polls on them.
 #include "collective/zero_collective.h"
 
 #include "runtime/sdma/registry.cuh"
