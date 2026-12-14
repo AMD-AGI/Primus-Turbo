@@ -1,0 +1,18 @@
+# rank 0, NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL,TUNING, bench defaults, KINDS=solo (probes/probe/path_tune)
+    210 Launch COLL kernel: gridDim.x=256 blockDim.x=256 (p2pnChannels=256, p2pnChannelsPerPeer=64, nChannels=256, nWorkBatches=256)
+    105 ReduceScatter: 67108864 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..255} cgaClusterSize 0
+    105 RS DDA disqualified: totalBytes=268435456 > entryThreshold=234881024
+    105 AllGather: 67108864 Bytes -> Algo RING proto SIMPLE channel{Lo..Hi}={0..255} cgaClusterSize 0
+    105 AG DDA disqualified: totalBytes=268435456 > entryThreshold=134217728
+    105 AG CE-scratch disqualified: ceScratch=1 hasSysmem=0 ddaScratch=0x totalBytes=268435456 ddaScratchBytes=572686336 forceCeScratch=0 agCeNonRegWindow=0
+    105 AG CE-registered disqualified: ceAvailable=0 hasSysmem=0 symEligible=0 ceRegWindow=0
+
+# rank 0, the same with FIX=1 (comm_mode=ce rs_mode=a2a), NCCL_DEBUG_SUBSYS=COLL
+    105 CE: rank 0 -> Batch path without intraBatchSync (hipMemcpyBatchAsync), numOps=4
+    105 AlltoAll impl selected: algo DDA
+    105 AllGather impl selected: algo CE
+
+# rank 0, FIX=1 RS_MODE=ce RCCL_CE_REDUCESCATTER=1 (probes/probe2/rsce_on)
+    209 AllGather impl selected: algo CE
+    208 ReduceScatter impl selected: algo CE2
+      1 ReduceScatter impl selected: algo CE

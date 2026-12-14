@@ -1,0 +1,21 @@
+CHECK PASS comm_mode=default rs_mode=rccl ag_inplace=0 copy_path=hip gemm=hipblaslt (AG=ok RS=ok)
+PROG solo       AG               AG=968.4GB/s 100.0%
+PROG solo       RS               RS=1010.9GB/s 100.0%
+PROG solo       H2D              H2D=89.8GB/s 100.0%
+PROG solo       D2H              D2H=96.7GB/s 100.0%
+PROG solo       GEMM             GEMM=2201.0TF 100.0%
+PROG comm+copy  AG+H2D           AG=921.6GB/s 95.2%  H2D=89.6GB/s 99.8%
+PROG comm+copy  AG+D2H           AG=961.1GB/s 99.2%  D2H=96.6GB/s 99.9%
+PROG comm+copy  RS+H2D           RS=965.3GB/s 95.5%  H2D=89.8GB/s 100.0%
+PROG comm+copy  RS+D2H           RS=1000.4GB/s 99.0%  D2H=96.7GB/s 100.0%
+PROG copy+comm  H2D+AG           H2D=89.5GB/s 99.7%  AG=926.2GB/s 95.6%
+PROG copy+comm  D2H+AG           D2H=96.5GB/s 99.8%  AG=964.8GB/s 99.6%
+PROG copy+comm  H2D+RS           H2D=89.4GB/s 99.6%  RS=958.3GB/s 94.8%
+PROG copy+comm  D2H+RS           D2H=96.4GB/s 99.7%  RS=1002.2GB/s 99.1%
+PROG comm+comp  AG+GEMM          AG=625.1GB/s 64.5%  GEMM=1297.7TF 59.0%
+PROG comm+comp  RS+GEMM          RS=653.5GB/s 64.6%  GEMM=1352.4TF 61.4%
+PROG comp+copy  GEMM+H2D         GEMM=2252.0TF 102.3%  H2D=89.6GB/s 99.8%
+PROG comp+copy  GEMM+D2H         GEMM=2260.6TF 102.7%  D2H=96.8GB/s 100.1%
+PROG triple     AG+GEMM+D2H      AG=617.7GB/s 63.8%  GEMM=1306.8TF 59.4%  D2H=96.9GB/s 100.2%
+PROG triple     RS+GEMM+D2H      RS=649.5GB/s 64.2%  GEMM=1355.0TF 61.6%  D2H=96.8GB/s 100.1%
+PROG triple     RS+GEMM+H2D      RS=654.7GB/s 64.8%  GEMM=1375.8TF 62.5%  H2D=89.6GB/s 99.8%

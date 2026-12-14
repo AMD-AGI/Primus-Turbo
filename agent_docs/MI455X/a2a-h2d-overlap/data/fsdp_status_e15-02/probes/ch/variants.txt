@@ -1,0 +1,5 @@
+def bench.py KINDS=solo,comm+comp
+ch128 bench.py NCCL_MAX_NCHANNELS=128 KINDS=solo,comm+comp
+ch64 bench.py NCCL_MAX_NCHANNELS=64 KINDS=solo,comm+comp
+ch32 bench.py NCCL_MAX_NCHANNELS=32 KINDS=solo,comm+comp
+ch16 bench.py NCCL_MAX_NCHANNELS=16 KINDS=solo,comm+comp

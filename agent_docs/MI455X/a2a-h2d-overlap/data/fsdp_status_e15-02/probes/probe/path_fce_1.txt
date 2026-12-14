@@ -1,0 +1,6 @@
+CHECK PASS comm_mode=ce rs_mode=a2a ag_inplace=0 copy_path=hsa engine=3 gemm=hipblaslt (AG=ok RS=ok H2D=ok D2H=ok)
+PROG solo       AG               AG=519.3GB/s 100.0%
+PROG solo       RS               RS=867.4GB/s 100.0%
+PROG solo       H2D              H2D=89.7GB/s 100.0%
+PROG solo       D2H              D2H=97.5GB/s 100.0%
+PROG solo       GEMM             GEMM=2199.5TF 100.0%

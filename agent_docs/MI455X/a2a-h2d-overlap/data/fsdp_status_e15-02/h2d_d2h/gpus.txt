@@ -1,0 +1,8 @@
+pinned, 256 MiB per copy, GB/s, median of 5 runs
+device                  PCI        H2D        D2H    H2D+D2H
+0                0001:01:00      101.5       97.6      150.4
+1                0002:01:00      101.6       97.8      178.9
+2                0003:01:00      101.4       96.9      150.9
+3                0004:01:00      101.6       97.1      177.7
+all 4                 (sum)      330.3      386.4      565.8
+data check: pass

@@ -1,0 +1,5 @@
+path_tune bench.py NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL,TUNING KINDS=solo
+path_fce bench.py FIX=1 RCCL_FORCE_CE=1 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=COLL KINDS=solo
+fce bench.py FIX=1 RCCL_FORCE_CE=1 KINDS=solo,comm+copy,comm+comp
+ms bench.py FIX=1 RCCL_CE_MULTI_STREAMS=1 KINDS=solo
+nodda bench.py RCCL_DDA_ENABLE=0 KINDS=solo,comm+copy,copy+comm,comm+comp

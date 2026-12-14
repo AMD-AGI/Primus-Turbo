@@ -1,0 +1,8 @@
+CHECK PASS comm_mode=default rs_mode=rccl ag_inplace=0 copy_path=hip gemm=hipblaslt (AG=ok RS=ok)
+PROG solo       AG               AG=391.7GB/s 100.0%
+PROG solo       RS               RS=478.6GB/s 100.0%
+PROG solo       H2D              H2D=89.2GB/s 100.0%
+PROG solo       D2H              D2H=96.5GB/s 100.0%
+PROG solo       GEMM             GEMM=2206.6TF 100.0%
+PROG comm+comp  AG+GEMM          AG=372.5GB/s 95.1%  GEMM=1406.9TF 63.8%
+PROG comm+comp  RS+GEMM          RS=449.1GB/s 93.8%  GEMM=1453.6TF 65.9%
