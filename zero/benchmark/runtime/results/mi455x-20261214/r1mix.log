@@ -1,0 +1,63 @@
+CMD process A holds 12 queues, process B copies on 0 with 0 blockers
+B from 1797215878.649418191
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":0,"place":"spread","kind":"poll","blocker_engines":"","mib":64,"iters":50,"base_agg_gbps":1062.5,"agg_gbps":1073.4,"slowdown":0.990,"base_start_us":2.72,"start_us":2.68,"base_start_p90_us":2.88,"base_start_max_us":3.3,"base_starts_over_1ms":0,"start_p90_us":2.88,"start_max_us":3.0,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215878.954562290
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":12,"from":1797215876.880,"to":1797215884.880,"released":true}
+CMD process A holds 14 queues, process B copies on 0 with 0 blockers
+B from 1797215886.990571416
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":0,"place":"spread","kind":"poll","blocker_engines":"","mib":64,"iters":50,"base_agg_gbps":1055.8,"agg_gbps":1059.2,"slowdown":0.997,"base_start_us":2.70,"start_us":2.70,"base_start_p90_us":2.78,"base_start_max_us":2.9,"base_starts_over_1ms":0,"start_p90_us":2.78,"start_max_us":2.9,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215887.315449452
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":14,"from":1797215885.236,"to":1797215893.236,"released":true}
+CMD process A holds 15 queues, process B copies on 0 with 0 blockers
+B from 1797215895.357902852
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":0,"place":"spread","kind":"poll","blocker_engines":"","mib":64,"iters":50,"base_agg_gbps":1065.9,"agg_gbps":1058.5,"slowdown":1.007,"base_start_us":2.46,"start_us":2.42,"base_start_p90_us":2.58,"base_start_max_us":2.7,"base_starts_over_1ms":0,"start_p90_us":2.54,"start_max_us":2.7,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215895.723583136
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":15,"from":1797215893.601,"to":1797215901.601,"released":true}
+CMD process A holds 16 queues, process B copies on 0 with 0 blockers
+B from 1797215903.726040453
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":0,"place":"spread","kind":"poll","blocker_engines":"","mib":64,"iters":50,"base_agg_gbps":1066.6,"agg_gbps":1067.9,"slowdown":0.999,"base_start_us":2576.86,"start_us":2577.02,"base_start_p90_us":2579.78,"base_start_max_us":2581.8,"base_starts_over_1ms":49,"start_p90_us":2580.86,"start_max_us":2583.3,"starts_over_1ms":49,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215904.360700406
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":16,"from":1797215901.976,"to":1797215909.976,"released":true}
+CMD process A holds 12 queues, process B copies on 0 with 4 blockers
+B from 1797215912.104853264
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":4,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12","mib":64,"iters":50,"base_agg_gbps":1069.3,"agg_gbps":1061.8,"slowdown":1.007,"base_start_us":2.73,"start_us":2.45,"base_start_p90_us":2.81,"base_start_max_us":5.7,"base_starts_over_1ms":0,"start_p90_us":2.61,"start_max_us":2.7,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215912.456025381
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":12,"from":1797215910.336,"to":1797215918.336,"released":true}
+CMD process A holds 12 queues, process B copies on 0 with 5 blockers
+B from 1797215920.447631141
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":5,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11","mib":64,"iters":50,"base_agg_gbps":1063.2,"agg_gbps":1057.8,"slowdown":1.005,"base_start_us":2.73,"start_us":2.45,"base_start_p90_us":2.93,"base_start_max_us":4.2,"base_starts_over_1ms":0,"start_p90_us":2.65,"start_max_us":3.2,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215920.959819431
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":12,"from":1797215918.676,"to":1797215926.677,"released":true}
+CMD process A holds 8 queues, process B copies on 0 with 9 blockers
+B from 1797215928.786530203
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":9,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8,7","mib":64,"iters":50,"base_agg_gbps":1061.2,"agg_gbps":1058.5,"slowdown":1.003,"base_start_us":2.67,"start_us":2.43,"base_start_p90_us":2.83,"base_start_max_us":6.5,"base_starts_over_1ms":0,"start_p90_us":2.51,"start_max_us":2.6,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215929.267760363
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":8,"from":1797215926.981,"to":1797215934.981,"released":true}
+CMD process A holds 8 queues, process B copies on 0 with 12 blockers
+B from 1797215937.073589335
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":12,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8,7,6,5,4","mib":64,"iters":50,"base_agg_gbps":1063.2,"agg_gbps":1058.5,"slowdown":1.004,"base_start_us":2.68,"start_us":2.40,"base_start_p90_us":2.84,"base_start_max_us":3.0,"base_starts_over_1ms":0,"start_p90_us":2.48,"start_max_us":2.6,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215937.606956367
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":8,"from":1797215935.274,"to":1797215943.274,"released":true}
+CMD process A holds 8 queues, process B copies on 0 with 15 blockers
+B from 1797215945.366471492
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":15,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8,7,6,5,4,3,2,1","mib":64,"iters":50,"base_agg_gbps":1063.2,"agg_gbps":1065.9,"slowdown":0.997,"base_start_us":2.68,"start_us":2.40,"base_start_p90_us":2.84,"base_start_max_us":3.1,"base_starts_over_1ms":0,"start_p90_us":2.56,"start_max_us":2.8,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215946.033052609
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":8,"from":1797215943.568,"to":1797215951.568,"released":true}

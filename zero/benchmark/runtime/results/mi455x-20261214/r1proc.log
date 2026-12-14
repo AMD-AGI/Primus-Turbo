@@ -1,8 +1,42 @@
-CMD two processes on GPU 0, 9 active queues each
-RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"1","blockers":8,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8","mib":64,"iters":300,"base_agg_gbps":1063.9,"agg_gbps":1064.5,"slowdown":0.999,"base_start_us":3.05,"start_us":2.73,"base_start_p90_us":3.21,"base_start_max_us":3.7,"base_starts_over_1ms":0,"start_p90_us":2.89,"start_max_us":3.2,"starts_over_1ms":0,"starts":299,"released":true,"blockers_done_before_flag":0}
+CMD process A holds engines 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15, process B copies on 0 with 0 blockers
+B from 1797215777.452651741
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":0,"place":"spread","kind":"poll","blocker_engines":"","mib":64,"iters":50,"base_agg_gbps":1063.2,"agg_gbps":1070.7,"slowdown":0.993,"base_start_us":2573.97,"start_us":2573.45,"base_start_p90_us":2577.97,"base_start_max_us":2579.5,"base_starts_over_1ms":49,"start_p90_us":2577.33,"start_max_us":2580.2,"starts_over_1ms":49,"starts":49,"released":true,"blockers_done_before_flag":0}
 EXIT B 0
+B to 1797215778.039626259
 EXIT A 0
-RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":8,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8","mib":64,"iters":3000,"base_agg_gbps":1063.2,"agg_gbps":1063.2,"slowdown":1.000,"base_start_us":2.97,"start_us":2.69,"base_start_p90_us":3.09,"base_start_max_us":6.2,"base_starts_over_1ms":0,"start_p90_us":2.81,"start_max_us":5.5,"starts_over_1ms":0,"starts":2999,"released":true,"blockers_done_before_flag":0}
-CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 1 8 spread poll 64 300
-RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"1","blockers":8,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8","mib":64,"iters":300,"base_agg_gbps":1062.5,"agg_gbps":1062.5,"slowdown":1.000,"base_start_us":2.97,"start_us":2.73,"base_start_p90_us":3.13,"base_start_max_us":3.7,"base_starts_over_1ms":0,"start_p90_us":2.89,"start_max_us":3.5,"starts_over_1ms":0,"starts":299,"released":true,"blockers_done_before_flag":0}
-EXIT 0
+RESULT {"exp":"hold","gpu":0,"blockers":16,"from":1797215775.709,"to":1797215783.710,"released":true}
+CMD process A holds engines 8,9,10,11,12,13,14,15, process B copies on 0 with 8 blockers
+B from 1797215785.837628886
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":8,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8","mib":64,"iters":50,"base_agg_gbps":1072.0,"agg_gbps":1068.6,"slowdown":1.003,"base_start_us":2.68,"start_us":2.40,"base_start_p90_us":2.88,"base_start_max_us":3.0,"base_starts_over_1ms":0,"start_p90_us":2.60,"start_max_us":2.6,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215786.347951610
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":8,"from":1797215784.030,"to":1797215792.030,"released":true}
+CMD process A holds engines 0, process B copies on 0 with 0 blockers
+B from 1797215794.122627298
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":0,"place":"spread","kind":"poll","blocker_engines":"","mib":64,"iters":50,"base_agg_gbps":1066.6,"agg_gbps":1063.2,"slowdown":1.003,"base_start_us":2.61,"start_us":2.57,"base_start_p90_us":2.77,"base_start_max_us":2.9,"base_starts_over_1ms":0,"start_p90_us":2.69,"start_max_us":2.8,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215794.342808742
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":1,"from":1797215792.268,"to":1797215800.268,"released":true}
+CMD process A holds engines 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,1, process B copies on 0 with 0 blockers
+B from 1797215802.329707342
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":0,"place":"spread","kind":"poll","blocker_engines":"","mib":64,"iters":50,"base_agg_gbps":1063.9,"agg_gbps":1067.3,"slowdown":0.997,"base_start_us":2572.33,"start_us":2572.05,"base_start_p90_us":2575.77,"base_start_max_us":2578.6,"base_starts_over_1ms":49,"start_p90_us":2576.25,"start_max_us":2578.2,"starts_over_1ms":49,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215802.922830374
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":16,"from":1797215800.576,"to":1797215808.576,"released":true}
+CMD process A holds engines 8, process B copies on 8 with 0 blockers
+B from 1797215810.704683820
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"8","blockers":0,"place":"spread","kind":"poll","blocker_engines":"","mib":64,"iters":50,"base_agg_gbps":1067.3,"agg_gbps":1067.9,"slowdown":0.999,"base_start_us":2.61,"start_us":2.61,"base_start_p90_us":2.73,"base_start_max_us":2.9,"base_starts_over_1ms":0,"start_p90_us":2.73,"start_max_us":2.9,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215810.929721702
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":1,"from":1797215808.881,"to":1797215816.881,"released":true}
+CMD process A holds engines 0, process B copies on 1 with 0 blockers
+B from 1797215818.942555588
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"1","blockers":0,"place":"spread","kind":"poll","blocker_engines":"","mib":64,"iters":50,"base_agg_gbps":1067.9,"agg_gbps":1066.6,"slowdown":1.001,"base_start_us":2.61,"start_us":2.61,"base_start_p90_us":2.69,"base_start_max_us":2.8,"base_starts_over_1ms":0,"start_p90_us":2.69,"start_max_us":2.8,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+B to 1797215819.161679528
+EXIT A 0
+RESULT {"exp":"hold","gpu":0,"blockers":1,"from":1797215817.093,"to":1797215825.093,"released":true}

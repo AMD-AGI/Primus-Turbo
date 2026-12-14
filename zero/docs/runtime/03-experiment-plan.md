@@ -53,7 +53,7 @@ benchmark/runtime/run_first_batch.sh /tmp/rt_out newpkt     # 未验证的新 pa
 
 这些实验决定 [06](06-proposed-runtime.md) 里几个默认值和规则，按优先级排列。E08–E18 和 R1–R3 都已完成，结果见 [04](04-experiment-results.md)。仍然未知的是：
 
-- 16 个活跃队列的上限按进程算还是按卡算（R1 的双进程实验无效）；
+- 为什么某个进程占满 16 个活跃队列时，同卡其他进程新投递的队列也要等轮转（R1 双进程只查清了现象）；
 - 4/8 队列下真实算子里的长尾来源；
 - E14 里 FENCE 信号紧排更快的原因。
 
@@ -65,7 +65,7 @@ benchmark/runtime/run_first_batch.sh /tmp/rt_out newpkt     # 未验证的新 pa
 | E11 IB 重放投递 | 一个 INDIRECT 包执行预构建的 N 包计划，相比 CU 写 N 包，投递开销和首包延迟差多少？IB 能否重复执行（plan 复用）？ | `post` 扩展：N = 16–4096，IB 放显存；同一 IB 连续投递 100 次，数据校验 | 静态计划用 IB 还是直接写 ring |
 | E12 真实 collective 上的 2.8 ms | 隔离实验未复现 | **已完成**：`queue_limit.py` 关掉断言跑 `num_queues` 4/8/9/12/16，结果见 [04](04-experiment-results.md) E12。卡顿复现，收发引擎分组保留 | 是否保留 `num_queues ≤ 8` 和收发引擎分组：保留 |
 | E12 后续 | 2.7 ms 的机制；收发不相交时的 2–13 ms 偶发长尾 | 单进程复现：同一引擎上一个 POLL 队列和一个拷贝队列，改变两者 doorbell 的先后（同时 / 拷贝晚 0.5–20 µs / 拷贝先），扫 POLL 的 interval 和 retry；长尾用更长的 GPU sleep 区分主机与设备侧 | 有没有不依赖引擎分组的规避方法。单进程同引擎没有复现，于是改做下面的 R1–R3 |
-| R1 活跃队列数 | 卡顿是否由同时活跃的队列数决定 | `blockcost`：1 个拷贝加 14–31 个阻塞队列（POLL / WAIT-SIGNAL）；16、17、32 个拷贝队列；两个进程各 9 个活跃队列 | Registry 的预算是什么 |
+| R1 活跃队列数 | 卡顿是否由同时活跃的队列数决定 | `blockcost`：1 个拷贝加 14–31 个阻塞队列（POLL / WAIT-SIGNAL）；16、17、32 个拷贝队列；两个进程同时运行：一个用 `hold` 挂 1–16 个阻塞队列，另一个跑 1 个拷贝加 0–15 个阻塞队列 | Registry 的预算是什么 |
 | R2 不经过 torch 的长尾 | 4/8 队列的长尾是否是硬件或驱动本身的行为 | `blockcost` 8+8、4+4 各 3000 次；`xpair` 2000 次；同时用 `amd-smi event` 记录 KFD 事件 | 长尾要在哪一层查 |
 | R3 收发共用引擎 | 总数不超过 16 时，收发共用引擎是否还会卡 | `queue_limit.py --recv-first-engine`：nq 8 / 4 时 recv 与 send 共用或不共用引擎，nq 9 作为对照 | 是否保留按收发分引擎 |
 | E13 完整算子的 CU 成本 | E05 只测了 payload | 见上表"整个操作不占 CU"，加上有效的 CU 拷贝对照；探针 `op_cu_cost.py`（torch.profiler kernel trace，`run_second_batch.sh e13`） | 第 [08](08-research-opportunities.md) 节"减少稳态 CU 占用"能拿多少 |

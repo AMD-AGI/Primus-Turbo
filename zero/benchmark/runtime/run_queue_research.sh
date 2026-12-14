@@ -5,6 +5,7 @@
 #   r1count   copy-start delays against the number of active queues in one process (16..32), with
 #             blocked (polling) queues and with copying queues only
 #   r1proc    two processes on one GPU, at most 16 active queues each, more than 16 together
+#   r1mix     the same against the number of active queues in each process
 #   r2probe   the 4 / 8 queue tails without torch: thousands of posts with 8 and 16 active queues,
 #             and the two-GPU send / receive pair
 #   r3engines real all-gather / all-to-all (P1-era primus_zero on PYTHONPATH): receive queues on the
@@ -48,14 +49,37 @@ for s in $STAGES; do
         for n in 16 17 32; do run r1count "$BIN" blockcost 0 -1 "$(engines 0 "$n")" 0 spread poll 64 50; done
         ;;
     r1proc)
-        # process A holds blocked queues on GPU 0 for 8 s; 2 s in, process B measures its copy with
-        # B blockers of its own: 16 + (1 + 0) and 8 + (1 + 8) active queues on the GPU, at most 16
-        # in each process. Both print their wall-clock windows.
-        for cfg in "16 0" "8 8"; do
+        # process A holds blocked queues on GPU 0 for 8 s; 2 s in, process B measures a copy with
+        # blockers of its own. Per config: A's engines, B's copy engine, B's blocker count. At most
+        # 16 active queues in each process; 17 on the GPU in the first, second and fourth, with
+        # B's copy engine shared with A in the first, third and fifth. Both print their windows.
+        for cfg in "$(engines 0 16) 0 0" "$(engines 8 8) 0 8" "0 0 0" "$(engines 1 15),1 0 0" \
+            "8 8 0" "0 1 0"; do
+            read -r held copy own <<<"$cfg"
+            {
+                echo "CMD process A holds engines $held, process B copies on $copy with $own blockers"
+                timeout 60 "$BIN" hold 0 "$held" 8 >"$OUT/r1proc_a.txt" 2>&1 &
+                a=$!
+                sleep 2
+                echo "B from $(date +%s.%N)"
+                timeout 60 "$BIN" blockcost 0 -1 "$copy" "$own" spread poll 64 50 2>&1
+                echo "EXIT B $?"
+                echo "B to $(date +%s.%N)"
+                wait "$a"
+                echo "EXIT A $?"
+                cat "$OUT/r1proc_a.txt"
+            } >>"$OUT/r1proc.log"
+        done
+        ;;
+    r1mix)
+        # the same with the copy on engine 0 and A's queues off it: A holds 12..16 against B's copy
+        # alone, A holds 8 or 12 against B's copy and 4..15 blockers
+        for cfg in "12 0" "14 0" "15 0" "16 0" "12 4" "12 5" "8 9" "8 12" "8 15"; do
             read -r held own <<<"$cfg"
             {
-                echo "CMD process A holds $held queues, process B copies with $own blockers"
-                timeout 60 "$BIN" hold 0 "$held" 8 >"$OUT/r1proc_a.txt" 2>&1 &
+                echo "CMD process A holds $held queues, process B copies on 0 with $own blockers"
+                timeout 60 "$BIN" hold 0 "$(engines 1 "$held" | sed 's/\b0\b/1/')" 8 \
+                    >"$OUT/r1mix_a.txt" 2>&1 &
                 a=$!
                 sleep 2
                 echo "B from $(date +%s.%N)"
@@ -64,8 +88,8 @@ for s in $STAGES; do
                 echo "B to $(date +%s.%N)"
                 wait "$a"
                 echo "EXIT A $?"
-                cat "$OUT/r1proc_a.txt"
-            } >>"$OUT/r1proc.log"
+                cat "$OUT/r1mix_a.txt"
+            } >>"$OUT/r1mix.log"
         done
         ;;
     r2probe)
