@@ -73,6 +73,14 @@ FEATURES = {
     # gemm_fp8 / grouped_gemm_fp8 / grouped_mlp_fp8 in MXFP8: the GEMMs, their configs and the quantizers
     "gemm.flydsl.mxfp8": ("gemm.mxfp8", "gemm.mxfp8.configs", "quantization.mxfp8"),
     "mega_moe.mxfp8": ("mega_moe", "gemm.mxfp8", "quantization.mxfp8", "mega_moe.mxfp8"),
+    # the MXFP8 stages with an alpha in the gate's sigmoid and an offset on up: Megatron's quick_geglu
+    # (``GLUActivation.swigluoai``, MiniMax-M3's activation)
+    "mega_moe.mxfp8.glu_alpha_offset": (
+        "mega_moe",
+        "gemm.mxfp8",
+        "quantization.mxfp8:grouped_dglu_quant_mxfp8",
+        "mega_moe.mxfp8:glu_form",
+    ),
     "grouped_gemm.flydsl.bf16.wgrad_accum": (
         "grouped_gemm.bf16:grouped_gemm_bf16_variable_k_accum_supported",
         "grouped_gemm.bf16.internals",

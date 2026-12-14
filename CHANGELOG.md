@@ -17,6 +17,8 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   packages and implementation modules and which `tools/check_arch_layout.py` (pre-commit) checks
   the tree against. A test opts in to gfx1250 by a `gfx1250` name tag or `pytest.mark.gfx1250`
   instead of the list in `tests/conftest.py` ([#743](https://github.com/AMD-AGI/Primus-Turbo/pull/743)).
+- MXFP8 MegaMoE on MI455X computes `GLUActivation.swigluoai` (Megatron's `quick_geglu`, MiniMax-M3's
+  expert activation) ([#787](https://github.com/AMD-AGI/Primus-Turbo/pull/787)).
 
 ### Performance
 

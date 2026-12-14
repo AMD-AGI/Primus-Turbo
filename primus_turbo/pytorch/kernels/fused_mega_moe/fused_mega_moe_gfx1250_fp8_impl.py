@@ -71,20 +71,27 @@ def check(w1: torch.Tensor, *activation) -> None:
         glu_form(*activation)
 
 
-def glu_form(activation) -> tuple:
-    """``(activation, clamp_limit)`` of the quantizers' GLU for a Mega ``GLUActivation``: SiLU-SwiGLU, plain or with
-    Megatron's clamp (``GLUActivation.swiglu``). Any other spec raises -- the stages compute the model's activation
-    exactly or not at all -- and so does ``None``, the bf16 kernels' default (gate clamped on both sides)."""
+def glu_form(activation) -> dict:
+    """The quantizers' GLU keywords (``activation``, ``clamp_limit``, ``alpha``, ``glu_offset``) for a Mega
+    ``GLUActivation``: ``g * sigmoid(alpha * g) * (u + glu_offset)``, alpha > 0 and glu_offset >= 0, with
+    Megatron's clamp, the gate from above and up on both sides by one limit, or none. That is SiLU-SwiGLU
+    (``GLUActivation.swiglu``) and Megatron's
+    ``quick_geglu`` (``GLUActivation.swigluoai``, MiniMax-M3's activation). Any other spec raises -- the stages
+    compute the model's activation exactly or not at all -- and so does ``None``, the bf16 kernels' default (gate
+    clamped on both sides)."""
     a = GLUActivation() if activation is None else GLUActivation(*activation)
     lo, hi, up, g_tanh, u_tanh = (None if v is None or math.isinf(v) else float(v) for v in a[2:])
     no_tanh = g_tanh is None and u_tanh is None
-    if a.alpha == 1.0 and a.glu_offset == 0.0 and lo is None and hi == up and no_tanh:
+    scaled = math.isfinite(a.alpha) and a.alpha > 0 and 0 <= a.glu_offset < math.inf
+    if lo is None and hi == up and no_tanh and scaled:
         if up is not None and up <= 0:
-            raise ValueError(f"MXFP8 MegaMoE on gfx1250: the SwiGLU clamp limit must be positive, got {up}")
-        return "silu", up
+            raise ValueError(f"MXFP8 MegaMoE on gfx1250: the GLU clamp limit must be positive, got {up}")
+        return dict(activation="silu", clamp_limit=up, alpha=float(a.alpha), glu_offset=float(a.glu_offset))
     raise NotImplementedError(
-        f"MXFP8 MegaMoE on gfx1250 computes SiLU-SwiGLU, plain or with Megatron's clamp "
-        f"(GLUActivation.swiglu(limit)); got {a}"
+        f"MXFP8 MegaMoE on gfx1250 computes the SiLU-SwiGLU forms g * sigmoid(alpha * g) * (u + glu_offset), "
+        f"alpha > 0 and glu_offset >= 0, with Megatron's clamp (the gate from above, up on both sides, one limit) "
+        f"or none, and without a tanh: GLUActivation.swiglu(limit) or "
+        f"GLUActivation.swigluoai(alpha, limit, glu_offset); got {a}"
     )
 
 
@@ -166,17 +173,16 @@ def stage1_forward(x, w1, group, topk_idx, topk_weights, save_bwd: bool = True):
 def stage2_forward(l1, w2, handle, topk_idx, dispatch_weights, activation, save_bwd: bool = True):
     """GLU (routing weight inside) + quant, fc2, combine -> ``(y [T, H], act_col)``, ``act_col`` (the activation's
     column copy and its scales) dW2's operand, None (and not built) without ``save_bwd``."""
-    act, clamp = glu_form(activation)
+    glu = glu_form(activation)
     handle = DispatchHandle(*handle)
     ar, sar, ac, sac, *_ = Q.grouped_glu_quant_mxfp8(
         l1,
         dispatch_weights,
         handle.num_tokens_per_expert,
         handle.num_tokens_per_expert_prefix,
-        act,
-        clamp,
         layout=_LAYOUT,
         cols=save_bwd,
+        **glu,
     )
     W2, sW2, _, _ = _weights(w2)
     y = combine_only_gfx1250(_grouped(ar, sar, W2, sW2, handle), handle, topk_idx)
@@ -187,7 +193,7 @@ def stage2_backward(grad_y, l1, dispatch_weights, w2, handle, act_col, activatio
     """dy dispatch + fc2 dgrad + GLU backward + quant + dW2 -> ``(grad_l1 rows, grad_l1 columns, grad_gate [P],
     dW2)``, each copy with its scales; dW2 None when added into ``dw2_out``, or when ``act_col`` is None (the
     forward kept no column copy: w2 needs no gradient), and then no dy column copy is built either."""
-    act, clamp = glu_form(activation)
+    glu = glu_form(activation)
     handle = DispatchHandle(*handle)
     dw2 = act_col is not None
     dr, sdr, dc, sdc = _send(grad_y.to(torch.bfloat16), handle, cols=dw2)
@@ -198,9 +204,8 @@ def stage2_backward(grad_y, l1, dispatch_weights, w2, handle, act_col, activatio
         dispatch_weights,
         handle.num_tokens_per_expert,
         handle.num_tokens_per_expert_prefix,
-        act,
-        clamp,
         layout=_LAYOUT,
+        **glu,
     )
     return (gr, sgr), (gc, sgc), grad_gate, (_wgrad((dc, sdc), act_col, handle, dw2_out) if dw2 else None)
 

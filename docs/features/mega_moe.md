@@ -210,8 +210,10 @@ Source: [#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582), Primus-Turbo `
   - BF16 on MI455X: NT weights, hidden and intermediate multiples of 64 and at least 128.
   - MXFP8 on MI355X: the kernels need hidden % 1024 == 0 and intermediate % 256 == 0. Other shapes
     run zero-padded up to that grid (2880 runs as 3072), which is exact but does the padded work.
-  - MXFP8 on MI455X: hidden % 512 == 0 and intermediate % 128 == 0, not padded; SiLU-SwiGLU given
-    explicitly as the activation, no expert biases, at most 256 experts per rank.
+  - MXFP8 on MI455X: hidden % 512 == 0 and intermediate % 128 == 0, not padded; the activation given
+    explicitly, `GLUActivation.swiglu(limit)` or `GLUActivation.swigluoai(alpha, limit, glu_offset)`
+    (alpha > 0, glu_offset >= 0; the gate clamped from above and up on both sides by one limit, or
+    unclamped); no expert biases, at most 256 experts per rank.
   - MI455X, BF16 and MXFP8: the token count of a call, rounded up to 128, times top-k times hidden
     stays below 2^31 per rank (37,376 tokens for DeepSeek-V3's top-8 at hidden 7168); a larger call
     raises `ValueError`.
