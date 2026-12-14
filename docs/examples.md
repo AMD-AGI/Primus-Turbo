@@ -321,9 +321,13 @@ FP8 (including **MXFP8**) quantization is configured through `Float8QuantConfig`
   - This parameter must be explicitly specified in BLOCKWISE and MX_BLOCKWISE mode; otherwise, an error will be raised.
   - For `MX_BLOCKWISE`, only `block_size=32` is supported.
 - **default_backend** (optional, default `None`)
-  - The backend `gemm_fp8` tries first for its forward and backward GEMMs, e.g. `BackendType.FLYDSL` from `primus_turbo.pytorch.core.backend`. `None` keeps each GEMM's own default.
+  - The backend `gemm_fp8` tries first for its forward and backward GEMMs (with an MXFP4 backward, the forward GEMM only: see `fp4_backward`), e.g. `BackendType.FLYDSL` from `primus_turbo.pytorch.core.backend`. `None` keeps each GEMM's own default.
   - A backend set with `set_gemm_backend()` / `PRIMUS_TURBO_GEMM_BACKEND`, or chosen by auto-tune, still takes precedence, and a shape the backend cannot run falls back to another backend.
   - Dense GEMMs only: `grouped_gemm_fp8` and `grouped_mlp_fp8` reject a config that sets it.
+- **dgrad_format**, **wgrad_format** (optional, default `None`)
+  - `None` keeps the MX backward in the forward's format. `Format.E2M1_X2` runs the backward GEMMs of `gemm_fp8` in MXFP4 (with the MXFP8 forward unchanged); both fields must be equal, they need `MX_BLOCKWISE` on gfx950, and `format=HYBRID` is refused. Only the dense `gemm_fp8` reads them: `grouped_gemm_fp8` and `grouped_mlp_fp8` reject a config that sets them. Inputs are bfloat16 / float16; M is a multiple of 16 and N a multiple of 32 when a gradient is needed.
+- **fp4_backward** (optional, default `None`)
+  - The `Float4QuantConfig` of the MXFP4 backward (gradient SR, scale rounding, preshuffle, `default_backend`, which is the backend of the backward GEMMs); `None` means `Float4QuantConfig()`. Only with an `E2M1_X2` backward format. See [MXFP4 training](./features/mxfp4.md#mxfp8-forward-with-an-mxfp4-backward).
 
 FP4 (i.e. **MXFP4**) quantization is configured through `Float4QuantConfig`:
 
