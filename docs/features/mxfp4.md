@@ -141,20 +141,29 @@ Constraints of this mode:
   raises on a non-contiguous operand instead of copying it.
 - `Float8QuantConfig.default_backend` covers the forward GEMM only; the backward GEMMs read
   `fp4_backward.default_backend`.
-- `K` is a multiple of 32 (checked by the quantizer), `M` a multiple of 16 (no MXFP4 GEMM backend runs the backward
-  otherwise) and `N` a multiple of 32 (the gradient quantizer works in blocks of 32 along it). `M` and `N` are
-  checked in forward when a gradient is needed, so a shape such as `M = 1000` or `N = 272` raises `ValueError`
+- `K` is a multiple of 32 (checked by the quantizer) and `N` a multiple of 32 (the gradient quantizer works in
+  blocks of 32 along it). `N` is checked in forward when a gradient is needed, so `N = 272` raises `ValueError`
   there and not in backward; under `torch.no_grad()` or when no input requires a gradient, the check is not
   applied. The remaining limits are the MXFP4 backends' own, as in `gemm_fp4`: a shape `gemm_fp4` cannot run
   fails in the backward with "No compatible backend".
-- Size limit: `x` (`M * K`) and the gradient (`M * N`) must each have fewer than 2**31 elements, because the MXFP4
-  kernels index a whole operand with int32. Checked in forward (same conditions as above), with either
+- Any token count `M` runs. The MXFP4 backends need `M` in multiples of 16 (hipBLASLt, AITER) or 64 (FlyDSL), and
+  the weight gradient sums over it, so the op pads the tokens with zero rows to a multiple of 256 before it
+  quantizes them, and drops them from the output and from dX. The forward rows and dX rows are computed row by
+  row and the zero rows add nothing to dW, so the result is byte-identical to the unpadded call wherever that
+  call runs. A call whose `M` is already a multiple of 256 is not copied.
+- Size limit: `x` (`M * K`) and the gradient (`M * N`), with `M` rounded up to 256, must each have fewer than
+  2**31 elements, because the MXFP4 kernels index a whole operand with int32. Checked in forward (same conditions as above), with either
   `use_preshuffle` value: a larger call raises `ValueError` before any kernel runs. There is no setting that avoids
   it; split the micro-batch (fewer tokens per call). For example `M = 131072` with `K = 16384` is refused and
   `M = 130048` is accepted.
 - Only the dense `gemm_fp8` reads these fields. `grouped_gemm_fp8` and `grouped_mlp_fp8` raise `ValueError` for a
   config that sets them, so a config shared with grouped layers cannot give MXFP4 gradients on dense layers and
   MXFP8 on experts.
+- `torch.compile`: on plain tensors the forward and the backward are traced into the caller's graph, as for
+  `gemm_fp8`'s MXFP8 path, and `mode="reduce-overhead"` captures them in CUDA graphs. Gradient stochastic
+  rounding keeps the untraced path (a graph break), as in `gemm_fp4`: its seed is host state drawn per call.
+  The backward GEMMs choose their library through `gemm_fp4`'s dispatcher when they run, so
+  `PRIMUS_TURBO_STRICT_DISPATCH=1` holds compiled as well.
 - `gemm_fp4` and this path skip a gradient that autograd does not need (a frozen weight or input). With
   `fuse_bgrad_accum_pattern="megatron"`, a weight with `requires_grad=False` that carries `main_grad` is still
   flagged `grad_added_to_main_grad` in forward, but its `main_grad` is no longer accumulated into (it was
