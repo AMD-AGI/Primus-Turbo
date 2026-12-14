@@ -24,6 +24,7 @@ from tools.build_ext import TurboBuildExt, _join_rocm_home
 from tools.build_utils import (
     HIPExtension,
     build_ck_backend,
+    find_rocm_home,
     find_rocshmem_library,
     get_gpu_arch,
     is_package_installed,
@@ -525,6 +526,62 @@ def build_torch_extension():
     )
 
 
+def _hipblaslt_a2a_rocm_roots():
+    """ROCm trees that may hold the HSA / thunk headers and libraries: the ROCm home and, for a
+    TheRock wheel install, the devel SDK next to it."""
+    roots = []
+    rocm_home = find_rocm_home()
+    if rocm_home:
+        roots.append(Path(rocm_home))
+    spec = importlib.util.find_spec("_rocm_sdk_devel")
+    if spec is not None and spec.origin is not None:
+        roots.append(Path(spec.origin).parent.resolve())
+    return roots
+
+
+def build_hipblaslt_a2a_extension():
+    """``primus_turbo.pytorch._hipblaslt_a2a``: the hipBLASLt GEMM_A2A backend of the fused Ulysses
+    projections. Built only when the build-time variable ``PRIMUS_TURBO_HIPBLASLT_A2A_PREFIX`` names
+    the install prefix of a hipBLASLt with experimental GEMM_A2A revision 3 whose shared object is
+    renamed ``lib/libhipblaslt-a2a.so``; without it the build is unchanged. The module links that
+    library by absolute RUNPATH and is imported with RTLD_DEEPBIND, so PyTorch keeps its own
+    hipBLASLt."""
+    prefix = os.environ.get("PRIMUS_TURBO_HIPBLASLT_A2A_PREFIX", "").strip()
+    if not BUILD_TORCH or not prefix:
+        return None
+
+    import pybind11
+
+    prefix = Path(prefix).resolve()
+    lib = prefix / "lib" / "libhipblaslt-a2a.so"
+    header = prefix / "include" / "hipblaslt" / "hipblaslt-experimental.h"
+    for path in (lib, header):
+        if not path.is_file():
+            raise RuntimeError(f"PRIMUS_TURBO_HIPBLASLT_A2A_PREFIX={prefix}: {path} not found")
+
+    roots = _hipblaslt_a2a_rocm_roots()
+    include_dirs = [prefix / "include", PROJECT_ROOT / "csrc" / "hipblaslt_a2a"]
+    include_dirs += [r / "include" for r in roots if (r / "include").is_dir()]
+    include_dirs.append(pybind11.get_include())
+    library_dirs = [d for r in roots for d in (r / "lib", r / "lib" / "rocm_sysdeps" / "lib") if d.is_dir()]
+
+    extra_flags = get_common_flags()
+    extra_flags["extra_link_args"] = [
+        str(lib),
+        f"-Wl,-rpath,{prefix / 'lib'}",
+        *extra_flags["extra_link_args"],
+    ]
+    src = PROJECT_ROOT / "csrc" / "hipblaslt_a2a"
+    return HIPExtension(
+        name="primus_turbo.pytorch._hipblaslt_a2a",
+        sources=[str(src / "hipblaslt_a2a.cpp"), str(src / "epoch_barrier.cu")],
+        include_dirs=include_dirs,
+        library_dirs=[str(d) for d in library_dirs],
+        libraries=["hsa-runtime64", "hsakmt", "numa"],
+        **extra_flags,
+    )
+
+
 def build_jax_extension():
     if not BUILD_JAX:
         return None
@@ -579,7 +636,8 @@ if __name__ == "__main__":
         kernels_ext = build_kernels_extension()
         torch_ext = build_torch_extension()
         jax_ext = build_jax_extension()
-    ext_modules = [kernels_ext] + [e for e in (torch_ext, jax_ext) if e is not None]
+        hipblaslt_a2a_ext = build_hipblaslt_a2a_extension()
+    ext_modules = [kernels_ext] + [e for e in (torch_ext, jax_ext, hipblaslt_a2a_ext) if e is not None]
 
     # Entry points and Install Requires
     entry_points = {}
