@@ -80,7 +80,6 @@ from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import (
     SCHED_NO_XDL_ARB_STALL,
     SCHED_NP_FIRST_SETS_C,
     SCHED_NT_STORES,
-    SCHED_ONE_ORDER,
     SCHED_P384,
     SCHED_PIN_LOADS,
     SCHED_PROLOGUE_CLUSTER,
@@ -276,7 +275,6 @@ def _launch_gemm_mxfp8(
     assert not sched & SCHED_EXPERT_GROUPS or sched & SCHED_B_SPANS
     assert not sched & SCHED_N_FIRST or (persist and mode == GROUPED_M)
     # (the plain steady loop only: the dead-wave paths keep their per-parity orders)
-    assert not (sched & SCHED_ONE_ORDER and sched & SCHED_IDLE_DEAD_WAVES)
     assert not sched & SCHED_EPI_TDM or (tile_n == 384 and not (persist or out_f32 or beta1))
     assert not sched & SCHED_NP_FIRST_SETS_C or not (persist or sched & SCHED_IDLE_DEAD_WAVES)
     G, NB, KPAIR = n_groups, num_buffers, kpair
@@ -1471,20 +1469,15 @@ def _launch_gemm_mxfp8(
                     else:
                         _run_steady_idle()
                 else:
-                    if const_expr(sched & SCHED_ONE_ORDER):
+                    if wave_parity == 0:
                         _run_steady(0)
                     else:
-                        if wave_parity == 0:
-                            _run_steady(0)
-                        else:
-                            _run_steady(1)
+                        _run_steady(1)
                 rocdl.s_wait_dscnt(0)
                 rocdl.sched_barrier(0)
 
             def _steady_first_rev():  # (SCHED_FIRST_REV_SETS_C, n_full > 0)
-                if const_expr(sched & SCHED_ONE_ORDER):  # (one peel and one loop for every wave)
-                    _run_steady_peeled(0)
-                elif wave_parity == 0:
+                if wave_parity == 0:
                     _run_steady_peeled(0)
                 else:
                     _run_steady_peeled(1)
@@ -1493,7 +1486,7 @@ def _launch_gemm_mxfp8(
 
             # (SCHED_NP_FIRST_SETS_C, n_full > 0) _steady's orders, the first revolution peeled
             def _steady_peeled_np():
-                if const_expr(GA is not None or GB is not None or sched & SCHED_ONE_ORDER):
+                if const_expr(GA is not None or GB is not None):
                     _run_steady_peeled(0)
                 else:
                     if wave_parity == 0:

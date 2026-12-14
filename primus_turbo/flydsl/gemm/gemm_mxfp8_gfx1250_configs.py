@@ -78,9 +78,6 @@ SCHED_DRAIN_NO_FENCE = (
 SCHED_FIRST_STEP_SETS_C = 1 << 21  # refill_next: a tile without a steady loop writes C in its first K step
 SCHED_CARRY_DECODE = 1 << 22  # persistent: the next tile's decode is carried into its iteration
 SCHED_N_FIRST = 1 << 24  # persistent grouped-M: a cluster row's tiles along N are consecutive cluster tiles
-# the steady loop of every wave runs the quadrants in the even waves' order (A0B0, A0B1, A1B1, A1B0) instead of the odd
-# waves reading the A half first
-SCHED_ONE_ORDER = 1 << 25
 SCHED_PROLOGUE_CLUSTER = 1 << 27  # clusters: the prologue meets the cluster instead of the workgroup
 SCHED_NT_STORES = 1 << 28  # epi_priv: C stores with the non-temporal hint
 # non-persistent: a tile with steady revolutions runs the first one out of the loop, its first K step writing C (no
