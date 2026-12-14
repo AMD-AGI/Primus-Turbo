@@ -71,6 +71,7 @@ from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import (
     SCHED_EXPERT_GROUPS,
     SCHED_FIRST_REV_SETS_C,
     SCHED_FIRST_STEP_SETS_C,
+    SCHED_GRID_SPANS,
     SCHED_HALF_GRID,
     SCHED_IDLE_DEAD_HALVES,
     SCHED_IDLE_DEAD_WAVES,
@@ -80,6 +81,7 @@ from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import (
     SCHED_NO_XDL_ARB_STALL,
     SCHED_NP_FIRST_SETS_C,
     SCHED_NT_STORES,
+    SCHED_ONE_ORDER,
     SCHED_P384,
     SCHED_PIN_LOADS,
     SCHED_PROLOGUE_CLUSTER,
@@ -270,11 +272,16 @@ def _launch_gemm_mxfp8(
     )
     # (the entry point clears both where they do not apply; the remainder groups need the spans)
     assert not sched & (SCHED_B_SPANS | SCHED_EXPERT_GROUPS) or (
-        persist and mode == GROUPED_M and cluster_m > 1 and cluster_m & (cluster_m - 1) == 0
+        (persist or sched & SCHED_GRID_SPANS)
+        and mode == GROUPED_M
+        and cluster_m > 1
+        and cluster_m & (cluster_m - 1) == 0
     )
     assert not sched & SCHED_EXPERT_GROUPS or sched & SCHED_B_SPANS
+    assert not sched & SCHED_GRID_SPANS or (not persist and sched & SCHED_B_SPANS)
     assert not sched & SCHED_N_FIRST or (persist and mode == GROUPED_M)
     # (the plain steady loop only: the dead-wave paths keep their per-parity orders)
+    assert not (sched & SCHED_ONE_ORDER and sched & SCHED_IDLE_DEAD_WAVES)
     assert not sched & SCHED_EPI_TDM or (tile_n == 384 and not (persist or out_f32 or beta1))
     assert not sched & SCHED_NP_FIRST_SETS_C or not (persist or sched & SCHED_IDLE_DEAD_WAVES)
     G, NB, KPAIR = n_groups, num_buffers, kpair
@@ -556,11 +563,12 @@ def _launch_gemm_mxfp8(
             return dec
 
         def _decode_gm_run(tab, xg, lx, blk_n):
-            """grouped-M, persistent clusters along M (SCHED_B_SPANS): ``_decode_gm``'s tuple of the m tile that
-            the workgroup at x position ``lx`` takes in cluster row ``xg``, and the x positions of the cluster's
-            m tiles of the same expert as bits (they multicast B; 0: B alone). The rows take the m tiles
-            cluster_m at a time in order; SCHED_EXPERT_GROUPS: the first rows take every expert's whole groups
-            of cluster_m m tiles, the others the experts' remaining m tiles, packed in order."""
+            """grouped-M clusters along M (SCHED_B_SPANS: persistent, or SCHED_GRID_SPANS): ``_decode_gm``'s
+            tuple of the m tile that the workgroup at x position ``lx`` takes in cluster row ``xg``, and the x
+            positions of the cluster's m tiles of the same expert as bits (they multicast B; 0: B alone). The
+            rows take the m tiles cluster_m at a time in order; SCHED_EXPERT_GROUPS: the first rows take every
+            expert's whole groups of cluster_m m tiles, the others the experts' remaining m tiles, packed in
+            order."""
             chunks, acc = tab[0], tab[1]
             if const_expr(sched & SCHED_EXPERT_GROUPS):
                 n_w = tab[2]
@@ -627,7 +635,11 @@ def _launch_gemm_mxfp8(
             t = fx.Int32(bid_z) * fx.Int32(fx.grid_dim.x) + fx.Int32(bid_x)
             gm_tab = _gm_table()
             acc = gm_tab[1]
-            if const_expr(cluster_m > 1):  # (consecutive m tiles: grid.x is a multiple of cluster_m)
+            if const_expr(sched & SCHED_GRID_SPANS):  # cluster row t // cluster_m, as a persistent cluster's
+                dec_t, spans = _decode_gm_run(gm_tab, t // cluster_m, t % cluster_m, fx.Int32(bid_y) * tile_n)
+                dec = (*dec_t, spans)
+                t_end = t // cluster_m * cluster_m
+            elif const_expr(cluster_m > 1):  # (consecutive m tiles: grid.x is a multiple of cluster_m)
                 dec, gm_same = _decode_gm(gm_tab, t, fx.Int32(bid_y) * tile_n, pair=True)
                 t_end = t // cluster_m * cluster_m
             else:
@@ -644,8 +656,10 @@ def _launch_gemm_mxfp8(
             # flat id in the cluster = x + y * cluster_m; A is shared along y (same M tile), B along x
             a_mask = fx.Int32(sum(1 << (y * cluster_m) for y in range(cluster_n))) << lx
             b_mask = fx.Int32((1 << cluster_m) - 1) << (ly * cluster_m)
-            # m tiles of two experts: B per workgroup (persistent: per tile, from the decode)
-            if const_expr(mode == GROUPED_M and cluster_m > 1 and not persist):
+            # m tiles of two experts: B per workgroup (persistent, SCHED_GRID_SPANS: per tile, from the decode)
+            if const_expr(
+                mode == GROUPED_M and cluster_m > 1 and not persist and not sched & SCHED_GRID_SPANS
+            ):
                 b_mask = gm_same.select(b_mask, zero)
 
         arena = fx.SharedAllocator(static=False)
@@ -1469,15 +1483,20 @@ def _launch_gemm_mxfp8(
                     else:
                         _run_steady_idle()
                 else:
-                    if wave_parity == 0:
+                    if const_expr(sched & SCHED_ONE_ORDER):
                         _run_steady(0)
                     else:
-                        _run_steady(1)
+                        if wave_parity == 0:
+                            _run_steady(0)
+                        else:
+                            _run_steady(1)
                 rocdl.s_wait_dscnt(0)
                 rocdl.sched_barrier(0)
 
             def _steady_first_rev():  # (SCHED_FIRST_REV_SETS_C, n_full > 0)
-                if wave_parity == 0:
+                if const_expr(sched & SCHED_ONE_ORDER):  # (one peel and one loop for every wave)
+                    _run_steady_peeled(0)
+                elif wave_parity == 0:
                     _run_steady_peeled(0)
                 else:
                     _run_steady_peeled(1)
@@ -1486,7 +1505,7 @@ def _launch_gemm_mxfp8(
 
             # (SCHED_NP_FIRST_SETS_C, n_full > 0) _steady's orders, the first revolution peeled
             def _steady_peeled_np():
-                if const_expr(GA is not None or GB is not None):
+                if const_expr(GA is not None or GB is not None or sched & SCHED_ONE_ORDER):
                     _run_steady_peeled(0)
                 else:
                     if wave_parity == 0:
@@ -2488,8 +2507,11 @@ def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1) -> tuple:
         ep and mode == VARIABLE_K and M % cfg.tile_m == 0 and N % cfg.tile_n == 0
     ):
         sched &= ~(SCHED_ASYNC_STORES | SCHED_TDM_STORES | SCHED_TDM_COUNT)  # (no row / column mask)
-    if not (persist and mode == GROUPED_M and cm > 1 and cm & (cm - 1) == 0):
-        sched &= ~(SCHED_B_SPANS | SCHED_EXPERT_GROUPS)  # (persistent grouped-M clusters along M only)
+    grid_spans = not persist and sched & SCHED_GRID_SPANS and sched & SCHED_B_SPANS
+    if not ((persist or grid_spans) and mode == GROUPED_M and cm > 1 and cm & (cm - 1) == 0):
+        sched &= ~(SCHED_B_SPANS | SCHED_EXPERT_GROUPS)  # (grouped-M clusters along M only)
+    if persist or not sched & SCHED_B_SPANS:
+        sched &= ~SCHED_GRID_SPANS
     if not (persist and mode == GROUPED_M):
         sched &= ~SCHED_N_FIRST
     if not (rn and sched & SCHED_FIRST_STEP_SETS_C) or sched & (SCHED_SPLIT_STEP | SCHED_IDLE_DEAD_WAVES):

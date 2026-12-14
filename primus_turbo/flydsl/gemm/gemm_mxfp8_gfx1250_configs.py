@@ -59,8 +59,8 @@ SCHED_RING_SYNC = 1 << 8  # refill_next in clusters: meet at the drain start, mu
 SCHED_IDLE_DEAD_WAVES = 1 << 9  # a wave with no valid row runs the loads and barriers only
 SCHED_SPLIT_STEP = 1 << 10  # a K step of three A groups x two B halves: fewer live fragments
 SCHED_IDLE_DEAD_HALVES = 1 << 11  # (with SCHED_IDLE_DEAD_WAVES) also a wave's dead second m half
-# persistent grouped-M clusters along M: B multicast among the cluster's workgroups whose m tiles are one expert's
-# (a run of them), not only when all of them are
+# grouped-M clusters along M (persistent, or non-persistent with SCHED_GRID_SPANS): B multicast among the cluster's
+# workgroups whose m tiles are one expert's (a run of them), not only when all of them are
 SCHED_B_SPANS = 1 << 12
 # (with SCHED_B_SPANS) the clusters take each expert's whole groups of cluster_m m tiles first, then the experts'
 # remaining m tiles packed in order (a permutation of the tiles)
@@ -77,7 +77,13 @@ SCHED_DRAIN_NO_FENCE = (
 )  # refill_next: the last drain step leaves the next tile's loads to its prologue
 SCHED_FIRST_STEP_SETS_C = 1 << 21  # refill_next: a tile without a steady loop writes C in its first K step
 SCHED_CARRY_DECODE = 1 << 22  # persistent: the next tile's decode is carried into its iteration
+# (with SCHED_B_SPANS) non-persistent grouped-M clusters along M: the grid's cluster rows take the m tiles as the
+# persistent clusters do (B multicast within each expert's run; SCHED_EXPERT_GROUPS: the whole groups first)
+SCHED_GRID_SPANS = 1 << 23
 SCHED_N_FIRST = 1 << 24  # persistent grouped-M: a cluster row's tiles along N are consecutive cluster tiles
+# the steady loop of every wave runs the quadrants in the even waves' order (A0B0, A0B1, A1B1, A1B0) instead of the odd
+# waves reading the A half first
+SCHED_ONE_ORDER = 1 << 25
 SCHED_PROLOGUE_CLUSTER = 1 << 27  # clusters: the prologue meets the cluster instead of the workgroup
 SCHED_NT_STORES = 1 << 28  # epi_priv: C stores with the non-temporal hint
 # non-persistent: a tile with steady revolutions runs the first one out of the loop, its first K step writing C (no
@@ -181,9 +187,9 @@ def _or(c, bits):
 
 # Routed experts with a measured config: (GROUPED_M, N, K) with b [G, N, K], keyed by rows = m_out // G, or
 # (VARIABLE_K, M, N) with out [G, M, N], keyed by rows = T // G (T: the column copies' 128-padded tokens) ->
-# [(row bound, config), ...], the first bound at or above the call's rows (a None config: the rule's pick), for any
-# expert count G (the configs follow the rows per expert, not G). The row copies put m_out up to 32 rows per expert
-# above the routed rows, and T up to 127 tokens per expert.
+# [(row bound, config), ...], the first bound at or above the call's rows (no bound above them: the rule's pick),
+# for any expert count G up to the key's ``_MAX_EXPERTS`` (the configs follow the rows per expert, not G). The row
+# copies put m_out up to 32 rows per expert above the routed rows, and T up to 127 tokens per expert.
 _ANY_ROWS = 1 << 30
 # Kimi K3.1 Pro: fc1 (6144, 3584), fc2 (3584, 3072); measured at 224 local experts (896 at EP 4), 293 / 585 /
 # 1170 rows per expert at micro-batch 1 / 2 / 4. The experts' m tiles are few and the mainloop is bound by its
@@ -230,29 +236,46 @@ _R320_C44 = _or(_R320._replace(cluster_m=4, cluster_n=4), _EG)
 _W3_C24 = _W3._replace(cluster_n=4)
 _W3_NT_P = _or(_W3, SCHED_NT_STORES | _PEEL)
 _W3_C24_NT_P = _or(_W3_C24, SCHED_NT_STORES | _PEEL)
-# MiniMax-M3: fc1 (6144, 6144), fc2 (6144, 3072); measured at 32 local experts, 512 rows per expert (micro-batch 1,
-# whole 256-row tiles). Above 768 rows, and with more than 32 local experts (not measured there; SCHED_P384 runs with
-# at most 32), the calls keep the rule's pick.
+# MiniMax-M3: fc1 (6144, 6144), fc2 (6144, 3072); measured at 32 local experts, 512 and 1024 rows per expert at
+# micro-batch 1 and 2 (whole 256-row tiles). Above 1536 rows, and with more than 32 local experts (not measured
+# there; SCHED_P384 runs with at most 32), the calls keep the rule's pick.
 # - fwd / dgrad on 256 x 384 tiles (2 x 2 waves of 128 x 192, 3 slots of kpair 1): per FLOP a sixth fewer LDS reads
 #   and global -> LDS loads than on 256 x 256; the K step streams B in three groups past the two A halves;
-# - fc1: persistent workgroups whose C write-back (192 KiB a tile, bound by the stores) overlaps the next tile's
-#   first K steps (SCHED_P384);
-# - fc2 fwd / dgrad: non-persistent, the C tile out of the LDS by TDM stores (SCHED_EPI_TDM), a tile of <= 128 rows
-#   (an expert's last under skewed routing) on a 1 x 4 row of waves (SCHED_HALF_GRID); the fwd with the B scale VGPRs
-#   double-buffered (SCHED_SB_GROUPS) and the WMMAs issued without the arbitration stall (SCHED_NO_XDL_ARB_STALL),
-#   the dgrad's first K step writing C (SCHED_NP_FIRST_SETS_C);
-# - the wgrad (4 K steps a tile): persistent on the slot ring in 4 slots and 4 x 4 clusters, the C write-back
-#   overlapped with the next tile, the fragment loads pinned between the WMMAs (SCHED_PIN_LOADS), with the 293-row
-#   Kimi wgrad's cuts of the fixed costs; fc1 sends a wave's last C blocks in one TDM store (SCHED_TDM_STORES,
-#   SCHED_TDM_COUNT) and its multicast loads wait out the standard timeout (SCHED_MC_STD_TIMEOUT).
+# - from 1024 rows the tiles run in clusters of 4 along M (B multicast to an expert's 4 m tiles) that take the
+#   experts' whole groups of 4 first (SCHED_EXPERT_GROUPS), so under skewed routing too most clusters hold one
+#   expert's m tiles, and the rest share B within each expert's run (SCHED_B_SPANS);
+# - fc1 at 512 rows, fc1 fwd / dgrad and fc2 fwd at 1024: persistent workgroups whose C write-back (192 KiB a
+#   tile, bound by the stores) overlaps the next tile's first K steps (SCHED_P384), at 1024 rows with the B scale
+#   VGPRs double-buffered (SCHED_SB_GROUPS) and the WMMAs issued without the arbitration stall
+#   (SCHED_NO_XDL_ARB_STALL);
+# - fc2 fwd / dgrad at 512 rows and fc2 dgrad at 1024: non-persistent, the C tile out of the LDS by TDM stores
+#   (SCHED_EPI_TDM); at 512 rows a tile of <= 128 rows (an expert's last under skewed routing) runs on a 1 x 4 row
+#   of waves (SCHED_HALF_GRID), the fwd with SCHED_SB_GROUPS and SCHED_NO_XDL_ARB_STALL, the dgrad with its first
+#   K step writing C (SCHED_NP_FIRST_SETS_C); at 1024 rows the grid's cluster rows take the m tiles as the
+#   persistent clusters do (SCHED_GRID_SPANS), with all three of those on top;
+# - the wgrad (4 / 8 K steps a tile at 512 / 1024 rows): persistent on the slot ring in 4 slots and 4 x 4 clusters,
+#   the C write-back overlapped with the next tile, the fragment loads pinned between the WMMAs (SCHED_PIN_LOADS);
+#   at 512 rows with the 293-row Kimi wgrad's cuts of the fixed costs, at 1024 rows with the first revolution out of
+#   the loop, non-temporal C stores and one quadrant order for every wave (SCHED_ONE_ORDER); the 512-row fc1 wgrad
+#   and both at 1024 rows send a wave's last C blocks in one TDM store (SCHED_TDM_STORES, SCHED_TDM_COUNT) and their
+#   multicast loads wait out the standard timeout (SCHED_MC_STD_TIMEOUT), the 1024-row fc1 wgrad also with
+#   SCHED_NO_XDL_ARB_STALL.
 _T384 = C(256, 384, 3, 1, 2, 4)
 _T384_P = C(256, 384, 3, 1, 2, 4, persist=True, sched=SCHED_P384 | SCHED_PROLOGUE_CLUSTER)
+_T384_P_C44 = _or(_T384_P._replace(cluster_m=4), _EG | SCHED_SB_GROUPS | SCHED_NO_XDL_ARB_STALL)
 _T384_TDM = _or(_T384, SCHED_EPI_TDM | SCHED_HALF_GRID)
 _T384_TDM_SB = _or(_T384_TDM, SCHED_SB_GROUPS | SCHED_NO_XDL_ARB_STALL)
 _T384_TDM_F = _or(_T384_TDM, SCHED_NP_FIRST_SETS_C)
+_T384_TDM_F_C44 = _or(
+    _T384._replace(cluster_m=4, cluster_n=4),
+    SCHED_GRID_SPANS | _EG | SCHED_EPI_TDM | SCHED_NP_FIRST_SETS_C | SCHED_SB_GROUPS | SCHED_NO_XDL_ARB_STALL,
+)
 _W4_C44 = C(256, 256, 4, 1, 4, 4, **_RING, sched=SCHED_ASYNC_STORES | SCHED_STAGE_AHEAD | SCHED_PIN_LOADS)
+_TDM_MC = SCHED_TDM_STORES | SCHED_TDM_COUNT | SCHED_MC_STD_TIMEOUT
 _W4_SHORT = _or(_W4_C44, SCHED_KEEP_STORE_REGS | _SHORT | SCHED_RING_NO_BARRIER | SCHED_CARRY_DECODE)
-_W4_SHORT_TDM = _or(_W4_SHORT, SCHED_TDM_STORES | SCHED_TDM_COUNT | SCHED_MC_STD_TIMEOUT)
+_W4_SHORT_TDM = _or(_W4_SHORT, _TDM_MC)
+_W4_LONG = _or(_W4_C44, SCHED_RING_SYNC | SCHED_NT_STORES | SCHED_ONE_ORDER | _PEEL | _TDM_MC)
+_W4_LONG_FC1 = _or(_W4_LONG, SCHED_NO_XDL_ARB_STALL)
 _GROUPED_TABLE: dict = {
     # Kimi K3.1 Pro: fc1 fwd
     (GROUPED_M, 6144, 3584): [(384, _R192), (768, _R320), (1536, _R320_C44), (_ANY_ROWS, _S320)],
@@ -262,11 +285,11 @@ _GROUPED_TABLE: dict = {
     (VARIABLE_K, 6144, 3584): [(512, _W293_FC1), (768, _W3_NT_P), (_ANY_ROWS, _W4_C42)],  # fc1 wgrad
     (VARIABLE_K, 3584, 3072): [(512, _W293_FC2), (1536, _W3_C24_NT_P), (_ANY_ROWS, _W3_C24)],  # fc2 wgrad
     # MiniMax-M3
-    (GROUPED_M, 6144, 6144): [(768, _T384_P)],  # fc1 fwd and dgrad
-    (GROUPED_M, 6144, 3072): [(768, _T384_TDM_SB)],  # fc2 fwd
-    (GROUPED_M, 3072, 6144): [(768, _T384_TDM_F)],  # fc2 dgrad
-    (VARIABLE_K, 6144, 6144): [(768, _W4_SHORT_TDM)],  # fc1 wgrad
-    (VARIABLE_K, 6144, 3072): [(768, _W4_SHORT)],  # fc2 wgrad
+    (GROUPED_M, 6144, 6144): [(768, _T384_P), (1536, _T384_P_C44)],  # fc1 fwd and dgrad
+    (GROUPED_M, 6144, 3072): [(768, _T384_TDM_SB), (1536, _T384_P_C44)],  # fc2 fwd
+    (GROUPED_M, 3072, 6144): [(768, _T384_TDM_F), (1536, _T384_TDM_F_C44)],  # fc2 dgrad
+    (VARIABLE_K, 6144, 6144): [(768, _W4_SHORT_TDM), (1536, _W4_LONG_FC1)],  # fc1 wgrad
+    (VARIABLE_K, 6144, 3072): [(768, _W4_SHORT), (1536, _W4_LONG)],  # fc2 wgrad
 }
 # keys whose entries serve at most so many local experts (MiniMax-M3's: measured at 32, and SCHED_P384 runs with <= 32)
 _MAX_EXPERTS = dict.fromkeys(
@@ -287,7 +310,7 @@ def pick_grouped_config(
     """Routed experts, ``N`` x ``K`` the entry point's (grouped-M: ``M`` = m_out; variable-K: ``K`` = the token
     bound T, ``M`` = the out rows, 0 = unknown), ``G`` experts. A shape in ``_GROUPED_TABLE`` takes its entry when
     the call writes bf16 without accumulating, as the entries were measured (the row bounds are host values: no
-    sync); else, or where the entry is None or ``G`` is above the key's ``_MAX_EXPERTS``, the rule.
+    sync); else, or where the rows are past the key's last bound or ``G`` is above its ``_MAX_EXPERTS``, the rule.
     ``GROUPED_M`` (fwd / dgrad, ``N`` x ``K`` per expert): from K = 2048 the deep kpair-1 pipeline in clusters of
     2 m x 4 n tiles (B multicast inside an expert), else persistent kpair 2. ``VARIABLE_K`` (wgrad into
     ``[G, M, N]``): persistent, in 2x2 clusters except a narrow N into bf16 (N <= 2048: 1x1)."""

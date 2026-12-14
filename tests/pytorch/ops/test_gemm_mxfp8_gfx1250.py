@@ -268,13 +268,13 @@ def test_grouped_gemm_mxfp8_variable_k(G, N, kinds):
 
 # The routed experts with tuned configs in ``pick_grouped_config``, at micro-batch 1 / 2 / 4: Kimi K3.1 Pro's 224
 # local experts (896 at EP 4), fc1 (6144, 3584), fc2 (3584, 3072), 293 / 585 / 1170 rows per expert; MiniMax-M3's 32
-# local experts, fc1 (6144, 6144), fc2 (6144, 3072), 512 / 2048 rows per expert (1024 rows take the rule's pick).
+# local experts, fc1 (6144, 6144), fc2 (6144, 3072), 512 / 1024 rows per expert (2048 rows take the rule's pick).
 KIMI_G = 224
 KIMI_LINEARS = ((6144, 3584), (3584, 3072))
 KIMI_ROWS = (293, 585, 1170)
 MINIMAX_G = 32
 MINIMAX_LINEARS = ((6144, 6144), (6144, 3072))
-MINIMAX_ROWS = (512,)
+MINIMAX_ROWS = (512, 1024)
 
 
 def _table_kernels(G, linears, all_rows, k):
