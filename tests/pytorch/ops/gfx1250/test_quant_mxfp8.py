@@ -216,11 +216,16 @@ def _ulp_close(got, ref, what):
     assert (a == b).float().mean() > 0.995, f"{what}: only {float((a == b).float().mean()):.4f} exact"
 
 
+# (group lengths, I, activation, clamp limit, alpha, glu_offset): the last three are Megatron's quick_geglu,
+# as MiniMax-M3 has it (alpha 1.702, up + 1, clamp 7, its experts' width), each of the two alone, unclamped
 GLU_CASES = [
-    ([0, 5, 0], 128, "silu", None),
-    (RAGGED, 2048, "silu", 7.0),
-    ("random", 256, "gelu", 7.0),
-    ("skew", 2048, "gelu", None),
+    ([0, 5, 0], 128, "silu", None, 1.0, 0.0),
+    (RAGGED, 2048, "silu", 7.0, 1.0, 0.0),
+    ("random", 256, "gelu", 7.0, 1.0, 0.0),
+    ("skew", 2048, "gelu", None, 1.0, 0.0),
+    (RAGGED, 3072, "silu", 7.0, 1.702, 1.0),
+    ("skew", 256, "silu", None, 1.702, 0.0),
+    ("random", 256, "gelu", None, 1.0, 0.5),
 ]
 
 
@@ -236,41 +241,61 @@ def _glu_inputs(case, I, seed):
 
 
 @gpu
-@pytest.mark.parametrize("case,I,act,clamp", GLU_CASES)
-def test_glu(case, I, act, clamp):
+@pytest.mark.parametrize("case,I,act,clamp,alpha,offset", GLU_CASES)
+def test_glu(case, I, act, clamp, alpha, offset):
     """The activation (taken out by ``act_out``) is the torch math's within an ulp, and what the kernel made of it
     is its quantization bit for bit; without ``act_out`` (the kernel training runs) the outputs are the same."""
     lens, lens_d, offs, l1, _, probs = _glu_inputs(case, I, I)
+    glu = dict(alpha=alpha, glu_offset=offset)
     act_v = torch.full((l1.shape[0], I), float("nan"), dtype=torch.bfloat16, device="cuda")
-    out = Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, act_out=act_v, layout=OPND)
-    _ulp_close(act_v, R.glu_ref(l1.cpu(), probs.cpu(), act, clamp), "act")
+    out = Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, act_out=act_v, layout=OPND, **glu)
+    _ulp_close(act_v, R.glu_ref(l1.cpu(), probs.cpu(), act, clamp, alpha, offset), "act")
     R.check_grouped(out, act_v, lens, **_flags(OPND))
-    _same(
-        Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, layout=OPND), out, OPND, "no act_out"
-    )
+    plain = Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, layout=OPND, **glu)
+    _same(plain, out, OPND, "no act_out")
     if case == "skew":  # MegaMoE's forward when no backward follows: no column copy
-        rows = Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, cols=False, layout=OPND)
+        rows = Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, cols=False, layout=OPND, **glu)
         assert rows[2:4] == (None, None)
         _same(rows, out, OPND, "rows only")
 
 
 # both copies in blocks (the GEMM layout); once with row-major rows (COLS16), for both of the kernel's row stores
 @gpu
-@pytest.mark.parametrize("case,I,act,clamp", GLU_CASES)
-def test_dglu(case, I, act, clamp):
+@pytest.mark.parametrize("case,I,act,clamp,alpha,offset", GLU_CASES)
+def test_dglu(case, I, act, clamp, alpha, offset):
     lens, lens_d, offs, l1, dact, probs = _glu_inputs(case, I, I + 1)
     lay = COLS16 if case == "random" else OPND
+    glu = dict(alpha=alpha, glu_offset=offset)
     grad_v = torch.full((l1.shape[0], 2 * I), float("nan"), dtype=torch.bfloat16, device="cuda")
     gp, *out = Q.grouped_dglu_quant_mxfp8(
-        dact, l1, probs, lens_d, offs, act, clamp, grad_out=grad_v, layout=lay
+        dact, l1, probs, lens_d, offs, act, clamp, grad_out=grad_v, layout=lay, **glu
     )
-    ref_grad, ref_gp = R.dglu_ref(dact.cpu(), l1.cpu(), probs.cpu(), act, clamp)
+    ref_grad, ref_gp = R.dglu_ref(dact.cpu(), l1.cpu(), probs.cpu(), act, clamp, alpha, offset)
     _ulp_close(grad_v, ref_grad, "grad_l1")
     torch.testing.assert_close(gp.cpu(), ref_gp, rtol=1e-4, atol=1e-4 * float(ref_gp.abs().max() + 1))
     R.check_grouped(out, grad_v, lens, **_flags(lay))
-    gp2, *plain = Q.grouped_dglu_quant_mxfp8(dact, l1, probs, lens_d, offs, act, clamp, layout=lay)
+    gp2, *plain = Q.grouped_dglu_quant_mxfp8(dact, l1, probs, lens_d, offs, act, clamp, layout=lay, **glu)
     _same(plain, out, lay, "no grad_out")
     assert torch.equal(gp2, gp), "no grad_out: grad_probs"
+
+
+@gpu
+def test_glu_alpha_offset_rejected():
+    """alpha is the silu gate's (a positive finite number) and the offset is finite and not negative (the zero
+    padding rows would become -0): anything else raises before a kernel is built."""
+    _, lens_d, offs, l1, dact, probs = _glu_inputs([0, 5, 0], 128, 1)
+    bad = (
+        dict(activation="gelu", alpha=1.702),
+        dict(alpha=0.0),
+        dict(alpha=float("nan")),
+        dict(glu_offset=float("inf")),
+        dict(glu_offset=-0.5),
+    )
+    for kw in bad:
+        with pytest.raises(ValueError, match="alpha"):
+            Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, **kw)
+        with pytest.raises(ValueError, match="alpha"):
+            Q.grouped_dglu_quant_mxfp8(dact, l1, probs, lens_d, offs, **kw)
 
 
 @gpu

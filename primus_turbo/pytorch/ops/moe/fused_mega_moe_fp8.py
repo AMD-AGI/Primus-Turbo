@@ -29,9 +29,11 @@ wire and the grouped path's MX kernels), with a narrower contract:
   * 32-bit buffer offsets (ValueError in stage1): ``align(tokens, 128) x topk x hidden < 2**31`` (the combine
     buffer, as in the bf16 ops on gfx1250: 37,376 tokens per rank for DeepSeek-V3's top-8 and hidden 7168) and
     ``ranks x align(tokens, 128) x hidden < 2**31`` (the dispatched MX rows);
-  * the ``activation`` given explicitly as the model has it, ``GLUActivation.swiglu(limit)`` (plain SiLU-SwiGLU
-    for ``limit=None``); ``None``, the bf16 kernels' gate-clamped default, raises NotImplementedError (in stage1
-    already when it is passed there);
+  * the ``activation`` given explicitly as the model has it: ``GLUActivation.swiglu(limit)`` (plain SiLU-SwiGLU
+    for ``limit=None``) or ``GLUActivation.swigluoai(alpha, limit, glu_offset)`` (Megatron's ``quick_geglu``,
+    MiniMax-M3's activation), i.e. ``alpha`` > 0 and ``glu_offset`` >= 0 with the gate clamped from above and up
+    on both sides by one limit, or unclamped; ``None``, the bf16 kernels' gate-clamped default, and any other clamp raise
+    NotImplementedError (in stage1 already when it is passed there);
   * no fc1 or fc2 bias (NotImplementedError);
   * ``fuse_wgrad_accum_pattern`` as the bf16 ops take it: the wgrads add into a bf16 ``main_grad``.
 
@@ -506,8 +508,9 @@ def fused_mega_moe_fp8_stage2(
     """Stage2 gate-down (MXFP8). Consumes stage1's forward state; returns y.
 
     Stage2 owns the gated activation, so ``activation`` (``None`` = SiLU-SwiGLU) is given here only. On gfx1250
-    it must be given as the model has it, ``GLUActivation.swiglu(limit)``: ``None`` raises NotImplementedError
-    there (pass it to stage1 too to fail before any cross-rank work). ``fuse_wgrad_accum_pattern`` as in stage1,
+    it must be given as the model has it, ``GLUActivation.swiglu(limit)`` or ``GLUActivation.swigluoai(...)``:
+    ``None`` raises NotImplementedError there (pass it to stage1 too to fail before any cross-rank work).
+    ``fuse_wgrad_accum_pattern`` as in stage1,
     for dW2.
     The optional expert biases follow Megatron's TEGroupedMLP, as in the bf16 ``fused_mega_moe_stage2``:
     ``fc1_bias`` [E_local, 2I] before the activation, ``fc2_bias`` [E_local, H] scaled by the routing
