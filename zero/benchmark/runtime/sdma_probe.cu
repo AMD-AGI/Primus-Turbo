@@ -42,6 +42,7 @@
 //   sdma_probe blockcost <gpu> <dst gpu or -1> <copy engines> <blockers> <pack | spread | same>
 //                       <poll | ws> [MiB] [iters]                                 (E09)
 //   sdma_probe hold     <gpu> <engines> <seconds>                                 (R1)
+//   sdma_probe idle     <gpu> <dst|-1> <engines> <KiB> <host | cu> [gaps us] [iters]  (R4)
 //   sdma_probe chunkpipe <gpu> <dst gpu or -1> <total MiB> <chunk KiB> <queues> <fence | none>
 //                       [iters]                                                   (E10)
 //   sdma_probe ibpost   <gpu> <engine> <copies> [reps]                            (E11)
@@ -2036,6 +2037,73 @@ void blockcost(int dev, int dst_dev, const std::vector<int> &cengines, int B,
     }
 }
 
+// R4: the start of copies posted after the engines were idle for a gap: the host sleeps (host) or
+// the posting kernel spins on the CUs (cu) for the gap first. One queue per entry of `engines`,
+// each copying `kib` to `dst_dev` (-1: this GPU). Prints per gap the starts after the doorbells.
+void idle(int dev, int dst_dev, const std::vector<int> &engines, double kib,
+          const std::string &during, const std::vector<int> &gaps_us, int iters) {
+    PRIMUS_TURBO_CHECK(during == "host" || during == "cu", "idle: host | cu");
+    const int C = (int) engines.size();
+    Gpu       g(dev);
+    g.open(engines);
+    const int ddev = dst_dev >= 0 ? dst_dev : dev;
+    if (dst_dev >= 0)
+        enable_peer(dev, dst_dev);
+    const uint64_t        bytes = (uint64_t) (kib * 1024);
+    std::vector<uint64_t> src(C), dst(C);
+    std::vector<int>      cq(C);
+    for (int i = 0; i < C; i++) {
+        src[i] = (uint64_t) dev_alloc(dev, bytes);
+        dst[i] = (uint64_t) dev_alloc(ddev, bytes);
+        cq[i]  = i;
+    }
+    uint32_t seq = 0;
+    for (int gap : gaps_us) {
+        std::vector<double> st;
+        int                 slow = 0;
+        for (int it = 0; it <= iters; it++) {
+            ++seq;
+            g.clear_ts(2 * C);
+            std::vector<Prog> progs(C);
+            for (int i = 0; i < C; i++) {
+                progs[i].ts(g.tsa(2 * i));
+                progs[i].copy(src[i], dst[i], bytes);
+                progs[i].ts(g.tsa(2 * i + 1));
+                progs[i].fence(g.donea(i), seq);
+            }
+            std::vector<uint64_t> delay;
+            if (during == "host")
+                std::this_thread::sleep_for(std::chrono::microseconds(gap));
+            else
+                delay.assign(C, (uint64_t) (gap / g.tick_us));
+            const auto tdb = g.post(cq, progs, delay);
+            PRIMUS_TURBO_CHECK(g.wait(cq, seq, 30), "idle copy timeout");
+            if (it == 0)
+                continue;
+            const auto t     = g.read_ts(2 * C);
+            double     worst = 0;
+            for (int i = 0; i < C; i++) {
+                const double s = ((double) t[2 * i] - (double) tdb[i]) * g.tick_us;
+                st.push_back(s);
+                worst = std::max(worst, s);
+            }
+            slow += worst > 1000;
+        }
+        std::sort(st.begin(), st.end());
+        auto        q = [&](double p) { return st[(size_t) (p * (double) (st.size() - 1))]; };
+        std::string es;
+        for (int e : engines)
+            es += (es.empty() ? "" : ",") + std::to_string(e);
+        printf("RESULT {\"exp\":\"idle\",\"gpu\":%d,\"dst\":%d,\"engines\":\"%s\",\"kib\":%.0f,"
+               "\"during\":\"%s\",\"gap_us\":%d,\"iters\":%d,\"start_med_us\":%.2f,"
+               "\"start_p90_us\":%.2f,\"start_p99_us\":%.2f,\"start_max_us\":%.1f,"
+               "\"slow_iters\":%d}\n",
+               dev, dst_dev, es.c_str(), kib, during.c_str(), gap, iters, q(0.5), q(0.9), q(0.99),
+               st.back(), slow);
+        fflush(stdout);
+    }
+}
+
 // R1: whether the active-queue limit is per process or per GPU. Holds one queue per entry of
 // `engines` blocked on POLLs that never time out for `seconds`, for another process's blockcost to
 // run against; prints the wall-clock window (seconds since the epoch) they were blocked in.
@@ -2703,6 +2771,9 @@ int main(int argc, char **argv) {
     else if (cmd == "blockcost")
         blockcost(dev, std::stoi(arg(3, "-1")), parse_list(arg(4, "0")), std::stoi(arg(5, "0")),
                   arg(6, "pack"), arg(7, "poll"), std::stod(arg(8, "256")), std::stoi(arg(9, "6")));
+    else if (cmd == "idle")
+        idle(dev, std::stoi(arg(3, "-1")), parse_list(arg(4, "0")), std::stod(arg(5, "64")),
+             arg(6, "host"), parse_list(arg(7, "100,2000,20000,200000")), std::stoi(arg(8, "100")));
     else if (cmd == "hold")
         hold(dev, parse_list(arg(3, "15")), std::stod(arg(4, "10")));
     else if (cmd == "chunkpipe")

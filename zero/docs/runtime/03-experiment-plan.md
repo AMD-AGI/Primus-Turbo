@@ -54,7 +54,7 @@ benchmark/runtime/run_first_batch.sh /tmp/rt_out newpkt     # 未验证的新 pa
 这些实验决定 [06](06-proposed-runtime.md) 里几个默认值和规则，按优先级排列。E08–E18 和 R1–R3 都已完成，结果见 [04](04-experiment-results.md)。仍然未知的是：
 
 - 为什么某个进程占满 16 个活跃队列时，同卡其他进程新投递的队列也要等轮转（R1 双进程只查清了现象）；
-- 4/8 队列下真实算子里的长尾来源；
+- SDMA 闲置后第一次投递偶发启动延迟的机制，以及定期投极小的包能不能规避（R4 只查清了来源和触发条件）；
 - E14 里 FENCE 信号紧排更快的原因。
 
 | 编号 | 问题 | 方法 | 决定什么 |
@@ -68,6 +68,7 @@ benchmark/runtime/run_first_batch.sh /tmp/rt_out newpkt     # 未验证的新 pa
 | R1 活跃队列数 | 卡顿是否由同时活跃的队列数决定 | `blockcost`：1 个拷贝加 14–31 个阻塞队列（POLL / WAIT-SIGNAL）；16、17、32 个拷贝队列；两个进程同时运行：一个用 `hold` 挂 1–16 个阻塞队列，另一个跑 1 个拷贝加 0–15 个阻塞队列 | Registry 的预算是什么 |
 | R2 不经过 torch 的长尾 | 4/8 队列的长尾是否是硬件或驱动本身的行为 | `blockcost` 8+8、4+4 各 3000 次；`xpair` 2000 次；同时用 `amd-smi event` 记录 KFD 事件 | 长尾要在哪一层查 |
 | R3 收发共用引擎 | 总数不超过 16 时，收发共用引擎是否还会卡 | `queue_limit.py --recv-first-engine`：nq 8 / 4 时 recv 与 send 共用或不共用引擎，nq 9 作为对照 | 是否保留按收发分引擎 |
+| R4 长尾的来源 | 4/8 队列下真实算子的长尾来自主机、rank 偏差还是设备 | `queue_limit.py` 记录每个 rank 的时间和提交时刻；换 gloo barrier、缩短 sleep、计时前预热；`sdma_probe idle`：SDMA 闲置 0.1–200 ms 后投递，闲置期间整卡空闲或 CU 自旋 | 训练步要不要看尾延迟；Runtime 是否需要防闲置 |
 | E13 完整算子的 CU 成本 | E05 只测了 payload | 见上表"整个操作不占 CU"，加上有效的 CU 拷贝对照；探针 `op_cu_cost.py`（torch.profiler kernel trace，`run_second_batch.sh e13`） | 第 [08](08-research-opportunities.md) 节"减少稳态 CU 占用"能拿多少 |
 | E14 原子信号分散 | 16 个队列的原子 signal 打在相邻字上只有 1.22 M/s | `rate s` 改为每队列一条 cache line | signal 池的布局（每个 signal 独占 cache line 还是可以紧排） |
 | E15 SDMA→SDMA 链的数据正确性与 acquire | pingpong 没有校验数据；AG-GEMM 消费侧缺 acquire | pingpong 加数据校验；AG-GEMM 去掉 / 加上 acquire 的压力测试（多 epoch，随机延迟） | 内存序模型里"SDMA→SDMA"和"SDMA→GEMM"两条边的规则 |

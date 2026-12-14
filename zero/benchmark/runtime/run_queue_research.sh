@@ -6,6 +6,9 @@
 #             blocked (polling) queues and with copying queues only
 #   r1proc    two processes on one GPU, at most 16 active queues each, more than 16 together
 #   r1mix     the same against the number of active queues in each process
+#   r4idle    the start delay of the first copies after the engines sat idle (0.1 to 200 ms)
+#   r4tail    the 4 / 8 queue tails of real all-gather / all-to-all with per-rank times (P1-era
+#             primus_zero on PYTHONPATH)
 #   r2probe   the 4 / 8 queue tails without torch: thousands of posts with 8 and 16 active queues,
 #             and the two-GPU send / receive pair
 #   r3engines real all-gather / all-to-all (P1-era primus_zero on PYTHONPATH): receive queues on the
@@ -92,6 +95,13 @@ for s in $STAGES; do
             } >>"$OUT/r1mix.log"
         done
         ;;
+    r4idle)
+        # copies after the engines sat idle for 0.1 / 2 / 20 / 200 ms, 8 queues (engines 0..7),
+        # 64 KiB each to this GPU and to GPU 1, the gap spent on the host or spinning on the CUs
+        for d in -1 1; do
+            for w in host cu; do run r4idle "$BIN" idle 0 "$d" "$(engines 0 8)" 64 "$w"; done
+        done
+        ;;
     r2probe)
         run r2probe "$BIN" blockcost 0 1 "$(engines 0 8)" 8 spread poll 4 3000
         run r2probe "$BIN" blockcost 0 1 "$(engines 0 4)" 4 spread poll 4 3000
@@ -106,6 +116,22 @@ for s in $STAGES; do
                     --num-queues "$nq" --recv-first-engine "$recv" --sizes-mib 4 64 --iters 100 2>&1
                 echo "EXIT $?"
             } >>"$OUT/r3engines.log"
+        done
+        ;;
+    r4tail)
+        # the tails with per-rank times: the sleep before each call (2M cycles = 20 ms, 200k =
+        # 2 ms), an RCCL or a gloo barrier, and an untimed 4 KiB call right before the timed one
+        for cfg in "8 rccl 2000000" "4 rccl 2000000" "8 rccl 200000" "8 gloo 2000000" \
+            "8 gloo 200000" "8 rccl 2000000 --prewarm" "8 rccl 2000000"; do
+            read -r nq bar sl pre <<<"$cfg"
+            {
+                echo "CMD queue_limit nq=$nq barrier=$bar sleep=$sl $pre"
+                # shellcheck disable=SC2086 # $pre is an optional flag
+                PYTHONOPTIMIZE=1 timeout 900 torchrun --nproc_per_node 4 "$HERE/queue_limit.py" \
+                    --num-queues "$nq" --barrier "$bar" --sleep-cycles "$sl" $pre \
+                    --sizes-mib 4 64 --iters 100 2>&1
+                echo "EXIT $?"
+            } >>"$OUT/r4tail.log"
         done
         ;;
     esac
