@@ -1,0 +1,83 @@
+#!/bin/bash
+# The queue-scheduling follow-ups of E09 / E12 (zero/docs/runtime/04) on one 4-GPU MI455X node, in
+# the container, from zero/. Usage: benchmark/runtime/run_queue_research.sh <out dir> [stage ...]
+# Stages:
+#   r1count   copy-start delays against the number of active queues in one process (16..32), with
+#             blocked (polling) queues and with copying queues only
+#   r1proc    9 active queues in each of two processes on one GPU
+#   r2probe   the 4 / 8 queue tails without torch: thousands of posts with 8 and 16 active queues,
+#             and the two-GPU send / receive pair
+#   r3engines real all-gather / all-to-all (P1-era primus_zero on PYTHONPATH): receive queues on the
+#             send queues' engines vs on their own, at 8 and 4 queues, and 9 queues
+# Default: all.
+set -u
+OUT=${1:?out dir}
+shift
+STAGES=${*:-r1count r1proc r2probe r3engines}
+mkdir -p "$OUT"
+H=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel/lib
+BIN=$OUT/sdma_probe
+HERE=$(cd "$(dirname "$0")" && pwd)
+if [ ! -x "$BIN" ]; then
+    hipcc -O2 -std=c++20 --offload-arch=gfx1250 -DPRIMUS_TURBO_GFX1250 -Icsrc \
+        benchmark/runtime/sdma_probe.cu -L$H -l:libhsakmt.a -L$H/rocm_sysdeps/lib \
+        -Wl,-rpath,$H/rocm_sysdeps/lib -ldrm -ldrm_amdgpu -lnuma -o "$BIN" || exit 1
+fi
+export HSA_ENABLE_SDMA=${HSA_ENABLE_SDMA:-0}
+run() { # stage, command...
+    local stage=$1
+    shift
+    {
+        echo "CMD $*"
+        timeout 300 "$@" 2>&1
+        echo "EXIT $?"
+    } >>"$OUT/$stage.log"
+}
+engines() { # first count: "first,first+1,..." modulo 16
+    local s="" i
+    for ((i = 0; i < $2; i++)); do s+="${s:+,}$((($1 + i) % 16))"; done
+    echo "$s"
+}
+cd / || exit 1
+for s in $STAGES; do
+    case $s in
+    r1count)
+        for b in 14 15 16 17 19 23 31; do run r1count "$BIN" blockcost 0 -1 0 "$b" spread poll 64 50; done
+        run r1count "$BIN" blockcost 0 -1 0 16 spread ws 64 50
+        # copying queues only: 16, 17 and 32 of them
+        for n in 16 17 32; do run r1count "$BIN" blockcost 0 -1 "$(engines 0 "$n")" 0 spread poll 64 50; done
+        ;;
+    r1proc)
+        # process A holds 9 active queues on GPU 0 while process B measures with 9 more
+        {
+            echo "CMD two processes on GPU 0, 9 active queues each"
+            timeout 300 "$BIN" blockcost 0 -1 0 8 spread poll 64 3000 >"$OUT/r1proc_a.txt" 2>&1 &
+            a=$!
+            sleep 1
+            timeout 120 "$BIN" blockcost 0 -1 1 8 spread poll 64 300 2>&1
+            echo "EXIT B $?"
+            wait "$a"
+            echo "EXIT A $?"
+            cat "$OUT/r1proc_a.txt"
+        } >>"$OUT/r1proc.log"
+        run r1proc "$BIN" blockcost 0 -1 1 8 spread poll 64 300
+        ;;
+    r2probe)
+        run r2probe "$BIN" blockcost 0 1 "$(engines 0 8)" 8 spread poll 4 3000
+        run r2probe "$BIN" blockcost 0 1 "$(engines 0 4)" 4 spread poll 4 3000
+        for sh in 0 1; do run r2probe "$BIN" xpair 0 1 "$sh" 4 2000 16 0xfff; done
+        ;;
+    r3engines)
+        for cfg in "8 0" "8 8" "4 0" "4 4" "9 9"; do
+            read -r nq recv <<<"$cfg"
+            {
+                echo "CMD queue_limit nq=$nq recv_first=$recv"
+                PYTHONOPTIMIZE=1 timeout 900 torchrun --nproc_per_node 4 "$HERE/queue_limit.py" \
+                    --num-queues "$nq" --recv-first-engine "$recv" --sizes-mib 4 64 --iters 100 2>&1
+                echo "EXIT $?"
+            } >>"$OUT/r3engines.log"
+        done
+        ;;
+    esac
+done
+grep -h RESULT "$OUT"/*.log >"$OUT/results.jsonl"

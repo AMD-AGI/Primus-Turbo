@@ -3,7 +3,7 @@
 # in the container, from zero/. Usage: benchmark/runtime/run_second_batch.sh <out dir> [stage ...]
 # Stages: e12 e12xpair e12tail e16 e09 e10 e11 e14 e08 e15 e17 e18 e13. Default: all. e17 and e18
 # run unverified packet encodings (each in its own process); e12tail and e13 need torch and
-# primus_zero, e13 also rocprofv3.
+# primus_zero.
 set -u
 OUT=${1:?out dir}
 shift
@@ -134,9 +134,8 @@ for s in $STAGES; do
                 d=$OUT/e13/$op.$v
                 {
                     echo "CMD e13 $op $v"
-                    PYTHONOPTIMIZE=1 timeout 600 torchrun --nproc_per_node 4 --no-python rocprofv3 \
-                        --kernel-trace --output-format csv -d "$d" -- \
-                        python3 "$HERE/op_cu_cost.py" run --op "$op" --variant "$v" --meta "$d" 2>&1
+                    PYTHONOPTIMIZE=1 timeout 600 torchrun --nproc_per_node 4 "$HERE/op_cu_cost.py" run \
+                        --op "$op" --variant "$v" --meta "$d" 2>&1
                     echo "EXIT $?"
                 } >>"$OUT/e13.log"
             done

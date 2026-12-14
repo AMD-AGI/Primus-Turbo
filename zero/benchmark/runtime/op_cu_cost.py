@@ -7,29 +7,29 @@
 """E13: the compute-unit cost of whole Zero* collective GEMMs (zero/docs/runtime/03).
 
 E05 measured only the SDMA payload. This counts every kernel an op launches (the GEMM, whose tiles
-may spin on flags; the post, transfer and join kernels; reductions) from a rocprofv3 kernel trace,
-next to the same GEMM alone and to RCCL on a second stream concurrent with a hipBLASLt GEMM (the
-CU-copy control; the summary reports how much of RCCL actually overlapped the GEMM).
+may spin on flags; the post, transfer and join kernels; reductions) from a kernel trace
+(torch.profiler: rocprofv3 1.5.1 aborts at start under this torch), next to the same GEMM alone and
+to RCCL on a second stream concurrent with a hipBLASLt GEMM (the CU-copy control; the summary
+reports how much of RCCL actually overlapped the GEMM).
 
 Variants: ``zero`` the op, ``zgemm`` its GEMM alone (``parts="gemm"``), ``hgemm`` the hipBLASLt GEMM
 alone, ``rccl`` that GEMM with the op's collective on a second stream.
 
-  run (one op and variant per job, every rank traced):
-    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 --no-python rocprofv3 --kernel-trace \\
-        --output-format csv -d <dir>/<op>.<variant> -- python3 op_cu_cost.py run --op <op> \\
-        --variant <variant> --meta <dir>/<op>.<variant>
+  run (one op and variant per job; every rank writes <dir>/<op>.<variant>/trace_rank<r>.json):
+    HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 op_cu_cost.py run --op <op> --variant <variant> \\
+        --meta <dir>/<op>.<variant>
   summarize (one RESULT line per op and variant):
     python3 op_cu_cost.py summarize <dir>
 
 Per iteration (the kernels between a GPU sleep's end and the next sleep): ``span_us`` first start to
 last end; per kernel class, the summed duration and ``cu_us`` = duration x min(workgroups, CUs), an
-upper bound that counts a one-workgroup kernel as one CU. Medians over iterations; ``span_us`` the
+upper bound that counts a one-workgroup kernel as one CU and a kernel without a recorded grid
+(hipBLASLt) as every CU (``unknown_grid`` counts those). Medians over iterations; ``span_us`` the
 maximum over ranks, the rest the mean. ``comm_cu_us`` = zero - zgemm (the waiting inside the GEMM
 included); for rccl, the RCCL kernels' cu_us.
 """
 
 import argparse
-import csv
 import glob
 import json
 import os
@@ -103,15 +103,23 @@ def run(args):
         "hgemm": gemm,
         "rccl": rccl,
     }[args.variant]
-    for _ in range(WARMUP + ITERS):
+
+    def iteration():
         torch.cuda.synchronize()
         dist.barrier(group=cpu)
         torch.cuda._sleep(2_000_000)
         fn()
-    torch.cuda._sleep(1000)  # closes the last iteration
-    torch.cuda.synchronize()
+
+    for _ in range(WARMUP):
+        iteration()
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        for _ in range(ITERS):
+            iteration()
+        torch.cuda._sleep(1000)  # closes the last iteration
+        torch.cuda.synchronize()
+    os.makedirs(args.meta, exist_ok=True)
+    prof.export_chrome_trace(os.path.join(args.meta, f"trace_rank{rank}.json"))
     if rank == 0:
-        os.makedirs(args.meta, exist_ok=True)
         meta = dict(
             op=args.op,
             variant=args.variant,
@@ -120,7 +128,6 @@ def run(args):
             N=N,
             K=K,
             cus=torch.cuda.get_device_properties(0).multi_processor_count,
-            warmup=WARMUP,
             iters=ITERS,
         )
         with open(os.path.join(args.meta, "meta.json"), "w") as f:
@@ -137,6 +144,7 @@ def kernel_class(name: str) -> str:
         ("join_kernel", "join"),
         ("nccl", "rccl"),
         ("rccl", "rccl"),
+        ("dda::", "rccl"),  # torch's collectives on this stack: dda::common::dda*Fabric*
         ("gemm", "gemm"),
         ("cijk", "gemm"),
         ("reduce", "reduce"),
@@ -146,37 +154,46 @@ def kernel_class(name: str) -> str:
     return "other"
 
 
-def workgroups(row: dict) -> int:
-    total = 1
-    for axis in "XYZ":
-        grid = int(row.get(f"Grid_Size_{axis}", 1) or 1)
-        wg = max(1, int(row.get(f"Workgroup_Size_{axis}", 1) or 1))
-        total *= max(1, -(-grid // wg))
-    return total
-
-
-def iterations(path: str, cus: int, warmup: int):
-    """Per iteration of one rank's trace: (span_us, {class: (us, cu_us, count)})."""
-    with open(path) as f:
-        rows = sorted(csv.DictReader(f), key=lambda r: int(r["Start_Timestamp"]))
-    sleeps = [r for r in rows if SLEEP_KERNEL in r["Kernel_Name"]]
+def kernels(path: str):
+    """One rank's kernels from a chrome trace: (name, start_us, end_us, workgroups or None), by start."""
     out = []
-    for i in range(warmup, len(sleeps) - 1):
-        lo, hi = int(sleeps[i]["End_Timestamp"]), int(sleeps[i + 1]["Start_Timestamp"])
-        ks = [
-            r for r in rows if lo <= int(r["Start_Timestamp"]) < hi and SLEEP_KERNEL not in r["Kernel_Name"]
-        ]
+    for e in json.load(open(path))["traceEvents"]:
+        if e.get("cat") != "kernel":
+            continue
+        grid = (e.get("args") or {}).get("grid")
+        wgs = None
+        if grid:
+            wgs = 1
+            for g in grid:
+                wgs *= max(1, int(g))
+        out.append((e["name"], float(e["ts"]), float(e["ts"]) + float(e["dur"]), wgs))
+    return sorted(out, key=lambda k: k[1])
+
+
+def iterations(path: str, cus: int):
+    """Per iteration of one rank's trace: (span_us, {class: (us, cu_us, count, unknown_grid)},
+    {class: [(start, end)]})."""
+    ks_all = kernels(path)
+    sleeps = [k for k in ks_all if SLEEP_KERNEL in k[0]]
+    out = []
+    for i in range(len(sleeps) - 1):
+        lo, hi = sleeps[i][2], sleeps[i + 1][1]
+        ks = [k for k in ks_all if lo <= k[1] < hi and SLEEP_KERNEL not in k[0]]
         if not ks:
             continue
-        span = (max(int(r["End_Timestamp"]) for r in ks) - min(int(r["Start_Timestamp"]) for r in ks)) / 1e3
+        span = max(k[2] for k in ks) - min(k[1] for k in ks)
         classes: dict = {}
         intervals: dict = {}
-        for r in ks:
-            cls = kernel_class(r["Kernel_Name"])
-            start, end = int(r["Start_Timestamp"]), int(r["End_Timestamp"])
-            us = (end - start) / 1e3
-            t, c, n = classes.get(cls, (0.0, 0.0, 0))
-            classes[cls] = (t + us, c + us * min(workgroups(r), cus), n + 1)
+        for name, start, end, wgs in ks:
+            cls = kernel_class(name)
+            us = end - start
+            t, c, n, u = classes.get(cls, (0.0, 0.0, 0, 0))
+            classes[cls] = (
+                t + us,
+                c + us * (cus if wgs is None else min(wgs, cus)),
+                n + 1,
+                u + (wgs is None),
+            )
             intervals.setdefault(cls, []).append((start, end))
         out.append((span, classes, intervals))
     return out
@@ -196,18 +213,18 @@ def summarize(args):
         if not os.path.exists(meta_path):
             continue
         meta = json.load(open(meta_path))
-        traces = sorted(glob.glob(os.path.join(d, "**", "*kernel_trace.csv"), recursive=True))
+        traces = sorted(glob.glob(os.path.join(d, "trace_rank*.json")))
         spans, per_class, overlaps = [], {}, []
         for path in traces:
-            its = iterations(path, meta["cus"], meta["warmup"])
+            its = iterations(path, meta["cus"])
             if not its:
                 continue
             spans.append(statistics.median(s for s, _, _ in its))
             for cls in {c for _, cl, _ in its for c in cl}:
-                us = statistics.median(cl.get(cls, (0, 0, 0))[0] for _, cl, _ in its)
-                cu = statistics.median(cl.get(cls, (0, 0, 0))[1] for _, cl, _ in its)
-                n = statistics.median(cl.get(cls, (0, 0, 0))[2] for _, cl, _ in its)
-                per_class.setdefault(cls, []).append((us, cu, n))
+                vals = [cl.get(cls, (0, 0, 0, 0)) for _, cl, _ in its]
+                per_class.setdefault(cls, []).append(
+                    tuple(statistics.median(v[i] for v in vals) for i in range(4))
+                )
             if meta["variant"] == "rccl":
                 overlaps.append(
                     statistics.median(
@@ -222,6 +239,8 @@ def summarize(args):
             res[f"{cls}_us"] = round(statistics.mean(v[0] for v in vals), 1)
             res[f"{cls}_cu_us"] = round(statistics.mean(v[1] for v in vals), 1)
             res[f"{cls}_kernels"] = statistics.mean(v[2] for v in vals)
+            if any(v[3] for v in vals):
+                res[f"{cls}_unknown_grid"] = statistics.mean(v[3] for v in vals)
         res["cu_us"] = round(sum(v for k, v in res.items() if k.endswith("_cu_us")), 1)
         if overlaps:
             res["rccl_overlap"] = round(statistics.mean(overlaps), 3)

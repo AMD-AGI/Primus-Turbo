@@ -59,6 +59,7 @@
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using namespace primus_turbo::sdma;
@@ -1940,8 +1941,10 @@ void blockcost(int dev, int dst_dev, const std::vector<int> &cengines, int B,
     std::vector<int> cq(C);
     for (int i = 0; i < C; i++)
         cq[i] = i;
-    auto measure = [&](double &gbps, double &start_us) {
-        std::vector<double> agg, st;
+    std::vector<double> st; // the copies' starts after their doorbells, of the last measure()
+    auto                measure = [&](double &gbps, double &start_us) {
+        std::vector<double> agg;
+        st.clear();
         for (int it = 0; it < iters; it++) {
             ++seq;
             g.clear_ts(2 * C);
@@ -1970,6 +1973,14 @@ void blockcost(int dev, int dst_dev, const std::vector<int> &cengines, int B,
     };
     double base_gbps = 0, base_start = 0, gbps = 0, start = 0;
     measure(base_gbps, base_start);
+    std::vector<double> base_st = st;
+    auto                tail    = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        const double p90 = v.empty() ? 0.0 : v[(size_t) (0.9 * (double) (v.size() - 1))];
+        const double mx = v.empty() ? 0.0 : v.back();
+        const int ms = (int) std::count_if(v.begin(), v.end(), [](double x) { return x > 1000; });
+        return std::make_tuple(p90, mx, ms);
+    };
     std::vector<Prog> bp(B);
     std::vector<int>  bq, bdone;
     for (int i = 0; i < B; i++) {
@@ -2006,14 +2017,18 @@ void blockcost(int dev, int dst_dev, const std::vector<int> &cengines, int B,
         ce += (ce.empty() ? "" : ",") + std::to_string(e);
     for (int e : bl)
         be += (be.empty() ? "" : ",") + std::to_string(e);
+    const auto [bp90, bmax, bms] = tail(base_st);
+    const auto [p90, smax, sms]  = tail(st);
     printf("RESULT {\"exp\":\"blockcost\",\"gpu\":%d,\"dst\":%d,\"copy_engines\":\"%s\","
            "\"blockers\":%d,\"place\":\"%s\",\"kind\":\"%s\",\"blocker_engines\":\"%s\","
-           "\"mib\":%.0f,\"base_agg_gbps\":%.1f,\"agg_gbps\":%.1f,\"slowdown\":%.3f,"
-           "\"base_start_us\":%.2f,\"start_us\":%.2f,\"released\":%s,"
+           "\"mib\":%.0f,\"iters\":%d,\"base_agg_gbps\":%.1f,\"agg_gbps\":%.1f,\"slowdown\":%.3f,"
+           "\"base_start_us\":%.2f,\"start_us\":%.2f,\"base_start_p90_us\":%.2f,"
+           "\"base_start_max_us\":%.1f,\"base_starts_over_1ms\":%d,\"start_p90_us\":%.2f,"
+           "\"start_max_us\":%.1f,\"starts_over_1ms\":%d,\"starts\":%zu,\"released\":%s,"
            "\"blockers_done_before_flag\":%d}\n",
-           dev, dst_dev, ce.c_str(), B, place.c_str(), kind.c_str(), be.c_str(), mib, base_gbps,
-           gbps, gbps > 0 ? base_gbps / gbps : 0.0, base_start, start, released ? "true" : "false",
-           fell);
+           dev, dst_dev, ce.c_str(), B, place.c_str(), kind.c_str(), be.c_str(), mib, iters,
+           base_gbps, gbps, gbps > 0 ? base_gbps / gbps : 0.0, base_start, start, bp90, bmax, bms,
+           p90, smax, sms, st.size(), released ? "true" : "false", fell);
     if (!released) {
         fflush(stdout);
         std::_Exit(3);

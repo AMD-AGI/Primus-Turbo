@@ -59,12 +59,32 @@ def main():
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--iters", type=int, default=30)
     p.add_argument("--sleep-cycles", type=int, default=2_000_000)
+    p.add_argument(
+        "--recv-first-engine",
+        type=int,
+        default=None,
+        help="the receive queues' first engine instead of num_queues %% 16 (the P1-era pusher only)",
+    )
     a = p.parse_args()
     dist.init_process_group("nccl")
     rank, R = dist.get_rank(), dist.get_world_size()
     torch.cuda.set_device(rank)
     group = dist.group.WORLD
     nq = a.num_queues
+    recv_first = nq % 16
+    if a.recv_first_engine is not None:
+        from primus_zero.collective import pusher
+
+        recv_first = a.recv_first_engine
+
+        def recv_poster_get(self):
+            if self._recv_poster is None:
+                self._recv_poster = self._poster(
+                    f"zero_collective_recv/{self.ws.group.group_name}", recv_first
+                )
+            return self._recv_poster
+
+        pusher.ZeroPusher._recv_poster_get = recv_poster_get
     for op in ("ag", "a2a"):
         for mode in a.modes:
             for mib in a.sizes_mib:
@@ -92,7 +112,7 @@ def main():
                         "mode": mode,
                         "num_queues": nq,
                         "send_engines": f"0..{nq - 1}",
-                        "recv_first_engine": nq % 16,
+                        "recv_first_engine": recv_first,
                         "mib_per_rank": mib,
                         "sleep_cycles": a.sleep_cycles,
                         "correct": bool(okt.item()),
