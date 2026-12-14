@@ -4,6 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import dataclasses
 import importlib
 
 import pytest
@@ -1043,6 +1044,32 @@ def test_float8_linear_mx_captures_and_replays_under_cuda_graphs():
             _mx_linear_fwd_bwd(compiled, x0, grad), eager, names=("out", "x.grad", "weight.grad")
         )
     assert counters["inductor"]["cudagraph_skips"] == 0
+
+
+@pytest.mark.parametrize("mode", [None, "reduce-overhead"])
+def test_gemm_fp8_mx_strict_dispatch_under_compile(monkeypatch, mode):
+    """A compiled MX call still picks its GEMM backend through the dispatcher, at run time: with a default backend
+    that refuses MX, PRIMUS_TURBO_STRICT_DISPATCH=1 raises instead of falling back, under CUDA graphs too (the
+    refusal comes before anything is recorded). Without it the call falls back, and the dispatch report shows it."""
+    _skip_unless_traced_mx()
+    m, n, k = 256, 512, 512
+    a = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+    config = dataclasses.replace(_mx_config(), default_backend=BackendType.CK)  # CK has no MX GEMM
+
+    torch._dynamo.reset()
+    monkeypatch.setenv("PRIMUS_TURBO_STRICT_DISPATCH", "1")
+    envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
+    with pytest.raises(RuntimeError, match="STRICT_DISPATCH"):
+        torch.compile(gemm_fp8, fullgraph=True, mode=mode)(a, b, False, True, torch.bfloat16, config)
+
+    torch._dynamo.reset()
+    monkeypatch.delenv("PRIMUS_TURBO_STRICT_DISPATCH")
+    envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
+    reset_dispatch_report()
+    torch.compile(gemm_fp8, fullgraph=True, mode=mode)(a, b, False, True, torch.bfloat16, config)
+    picks = [r for r in dispatch_report() if r["dispatcher"] == "GEMMFP8KernelDispatcher"]
+    assert picks and all(r["source"] == "fallback" and r["backend"] != "CK" for r in picks)
 
 
 @pytest.mark.parametrize("layout", ["NT", "NN"])
