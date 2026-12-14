@@ -12,12 +12,20 @@ Usage: ``python tools/check_arch_layout.py [--list]`` from anywhere in the repos
 For every architecture that has a manifest:
 
   * everything the manifest lists exists: the modules of ``KERNELS`` and ``IMPLS``, the paths of
-    ``SOURCES`` (build products under ``primus_turbo/lib`` excepted), and every name and symbol
-    ``FEATURES`` refers to;
+    ``SOURCES`` (a file, or a directory with what is under it; build products under
+    ``primus_turbo/lib`` excepted), and every name and symbol ``FEATURES`` refers to;
   * every tracked path under ``primus_turbo/`` and ``csrc/`` whose name carries the architecture's
     tag is listed: the tag is a whole segment of a file or directory name, segments being
-    separated by ``_`` or ``.`` (``attention/gfx1250_mla/``, ``grouped_gemm_bf16_kernel_gfx1250.py``);
-  * the tag is spelled one way: no path under those two trees has the gfx ID glued to other text
+    separated by ``_`` or ``.`` (``gemm/gfx1250/``, ``attention_flydsl_gfx1250_mha_impl.py``).
+    The ``__init__.py`` of a directory named after the architecture goes with what the manifest
+    lists under that directory;
+  * the architecture is a directory of its own: no directory name carries the tag next to other
+    text (``hipkittens/gfx1250/mla/``, not ``hipkittens/gfx1250_mla/``), and under
+    ``primus_turbo/flydsl/`` no file name carries it either (``<op>/<arch>/...``). The names that
+    still do are the manifest's ``LEGACY_TAGGED``, one entry per name, a list that only gets
+    shorter: an entry that is not such a name (its code moved, or it names a directory above
+    one) is reported as well;
+  * the tag is spelled one way: no name under those two trees has the gfx ID glued to other text
     or uses the product name (``mi455x``, ``mi455``) as a name segment instead.
 
 So a new architecture-specific file is registered in the pull request that adds it, and the
@@ -42,6 +50,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG = "primus_turbo"
 CHECKED_TREES = ("primus_turbo/", "csrc/")
+FLYDSL_TREE = "primus_turbo/flydsl/"  # here no file name carries the tag either: <op>/<arch>/...
 BUILD_PRODUCTS = ("primus_turbo/lib/",)
 # Not source when the tree is walked instead of read from git: caches at any depth, build output
 # and vendored code at the top only (primus_turbo/pytorch/dist/ is a source directory).
@@ -83,16 +92,17 @@ def tracked_paths() -> list[str]:
     """Tracked files when REPO_ROOT is the top of a git checkout, otherwise (an unpacked sdist, also
     one that sits inside some other repository) every file of the two trees."""
     try:
-        top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
-        ).stdout.strip()
-        if Path(top).resolve() == REPO_ROOT:
-            out = subprocess.run(
-                ["git", "ls-files"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
-            ).stdout
-            paths = [p for p in out.splitlines() if p]
-            if paths:
-                return paths
+        # Its own .git: under a GIT_DIR that git exports (a hook, rebase --exec in a linked worktree)
+        # git takes any directory for the top of that repository and lists that repository's files.
+        if (REPO_ROOT / ".git").exists():
+            run = {"cwd": REPO_ROOT, "capture_output": True, "check": True, "text": True}
+            top = subprocess.run(["git", "rev-parse", "--show-toplevel"], **run).stdout.strip()
+            if Path(top).resolve() == REPO_ROOT:
+                # -z: the names as they are (git quotes a non-ASCII one otherwise), whatever their bytes
+                out = subprocess.run(["git", "ls-files", "-z"], errors="surrogateescape", **run).stdout
+                paths = [p for p in out.split("\0") if p]
+                if paths:
+                    return paths
     except (OSError, subprocess.CalledProcessError):
         pass
     return [
@@ -158,7 +168,8 @@ def claims(manifest) -> tuple[list[str], list[str]]:
     for source in manifest.SOURCES:
         if not (REPO_ROOT / source).exists() and not source.startswith(BUILD_PRODUCTS):
             errors.append(f"SOURCES: no path {source}")
-        prefixes.append(source.rstrip("/") + "/")
+        # a file is claimed by its path, a directory (or a build product that is not there) with what is under it
+        prefixes.append(source if (REPO_ROOT / source).is_file() else source.rstrip("/") + "/")
     for feature, needs in manifest.FEATURES.items():
         for need in needs:
             if need.startswith("files:"):  # build products: not in the source tree
@@ -174,6 +185,41 @@ def claims(manifest) -> tuple[list[str], list[str]]:
                 if not defines(source, symbol):
                     errors.append(f"FEATURES[{feature!r}]: {module} does not define {symbol}")
     return prefixes, errors
+
+
+def arch_dir_init(path: str, arch: str, prefixes: list[str]) -> bool:
+    """``<...>/<arch>/__init__.py`` when the manifest claims something else under that directory: the
+    package file of an architecture directory, which only holds the kernel families below it."""
+    head, _, name = path.rpartition("/")
+    return (
+        name == "__init__.py"
+        and head.rpartition("/")[2] == arch
+        and any(c.startswith(head + "/") for c in prefixes)
+    )
+
+
+def tagged_names(path: str, arch: str) -> list[str]:
+    """The names of a path that carry the tag without being exactly ``<arch>`` where they must not,
+    each as its own path: a directory name (``.../gfx1250_mla/``, with the slash), and under
+    FLYDSL_TREE the file name as well (``.../x_kernel_gfx1250.py``). Elsewhere a file name is where
+    the tag goes (``x_flydsl_gfx1250_impl.py``, ``x_gfx1250.cu``)."""
+    names = path.split("/")
+    last = len(names) - 1
+    return [
+        "/".join(names[: i + 1]) + ("/" if i < last else "")
+        for i, name in enumerate(names)
+        if name != arch and arch in re.split(r"[_.]", name) and (i < last or path.startswith(FLYDSL_TREE))
+    ]
+
+
+def glued_tag(path: str, arch: str) -> bool:
+    """Whether a name of the path has the gfx ID in a segment that is not exactly ``<arch>``
+    (``x_kernelgfx1250.py``, ``GFX1250/``, ``gfx1250-mla/``)."""
+    return any(
+        arch in segment.lower() and segment != arch
+        for name in path.split("/")
+        for segment in re.split(r"[_.]", name)
+    )
 
 
 def check() -> tuple[list[str], dict]:
@@ -192,26 +238,54 @@ def check() -> tuple[list[str], dict]:
         errors += [f"primus_turbo/arch/{arch}.py: {e}" for e in found]
         listing[arch] = sorted(prefixes)
         aliases = {a for p in manifest.PRODUCTS for a in (p.lower(), p.lower().rstrip("x"))}
+        legacy = {entry: False for entry in getattr(manifest, "LEGACY_TAGGED", ())}  # entry -> exempts a path
         for path in paths:
             if path.startswith(BUILD_PRODUCTS) or path == f"primus_turbo/arch/{arch}.py":
                 continue
             names = [part for part in path.split("/")]
             tagged = any(arch in re.split(r"[_.]", part) for part in names)
             # a directory claim covers what is under it, a file claim that file only
-            claimed = any(path.startswith(c) if c.endswith("/") else path == c for c in prefixes)
+            claimed = any(
+                path.startswith(c) if c.endswith("/") else path == c for c in prefixes
+            ) or arch_dir_init(path, arch, prefixes)
             if tagged and not claimed:
                 errors.append(
                     f"{path}: carries the {arch} tag but primus_turbo/arch/{arch}.py does not list it"
                 )
-            if not tagged and arch in path.lower():
+            for odd in tagged_names(path, arch):
+                name = odd.rstrip("/").rpartition("/")[2]
+                if odd in legacy:  # an entry is the name itself: one above it exempts nothing
+                    legacy[odd] = True
+                elif not path.startswith(FLYDSL_TREE):
+                    errors.append(
+                        f"{path}: a directory for the {arch} code is named '{arch}' "
+                        f"(.../{arch}/<variant>/), not '{name}'"
+                    )
+                elif odd.endswith("/"):
+                    errors.append(
+                        f"{path}: under {FLYDSL_TREE} the {arch} code goes in a directory named '{arch}' "
+                        f"(<op>/{arch}/...), not in '{name}/'"
+                    )
+                else:
+                    errors.append(
+                        f"{path}: under {FLYDSL_TREE} the {arch} code goes in a directory named '{arch}' "
+                        f"(<op>/{arch}/...) and no file name carries the tag, as '{name}' does"
+                    )
+            if glued_tag(path, arch):
                 errors.append(
                     f"{path}: '{arch}' must be a whole name segment (separated by '_', '.' or '/'), "
-                    f"as in attention/{arch}_mla/ or grouped_gemm_bf16_kernel_{arch}.py"
+                    f"as in gemm/{arch}/ or attention_flydsl_{arch}_mha_impl.py"
                 )
             for alias in sorted(aliases):
                 if any(alias in re.split(r"[_.]", part.lower()) for part in names):
                     errors.append(f"{path}: use the gfx ID '{arch}' in paths, not the product name '{alias}'")
                     break
+        errors += [
+            f"primus_turbo/arch/{arch}.py: LEGACY_TAGGED: {entry} exempts nothing (an entry is one tagged "
+            "name: a file by its path, a directory by its path and a slash), remove the entry"
+            for entry, used in legacy.items()
+            if not used
+        ]
     return errors, listing
 
 

@@ -126,12 +126,12 @@ def check_stages(group, T, H, I, E, topk, seed, skew=False, activation=SWIGLU):
         if (message := _diff(got, want, what)) is not None:
             mismatches.append(message)
 
-    from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import (
+    from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
         grouped_gemm_mxfp8_gfx1250,
         grouped_gemm_mxfp8_variable_k_gfx1250,
     )
     from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import DispatchHandle
-    from primus_turbo.flydsl.quantization import mxfp8_quant_gfx1250 as Q
+    from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
     from primus_turbo.pytorch.kernels.fused_mega_moe import advance_weight_generation
     from primus_turbo.pytorch.kernels.fused_mega_moe import fused_mega_moe_gfx1250_fp8_impl as MX
 

@@ -9,7 +9,8 @@
 Data only; importing it imports nothing else. ``tools/check_arch_layout.py`` (pre-commit) checks
 that everything listed exists and that every path under ``primus_turbo/`` and ``csrc/`` whose name
 carries the ``gfx1250`` tag is listed here, so this file stays the complete answer to "where is the
-gfx1250 code". Register a new gfx1250 kernel here in the pull request that adds it.
+gfx1250 code". A new gfx1250 FlyDSL kernel goes in ``primus_turbo/flydsl/<op>/gfx1250/``; register
+it here in the pull request that adds it.
 """
 
 ARCH = "gfx1250"
@@ -18,9 +19,9 @@ PRODUCTS = ("MI455X",)
 # FlyDSL kernel packages and modules, by kernel family.
 KERNELS = {
     # dense multi-head / grouped-query attention, bf16, head dim 128 or 64, causal sliding window
-    "attention.mha": "primus_turbo.flydsl.attention.gfx1250",
+    "attention.mha": "primus_turbo.flydsl.attention.gfx1250.mha",
     # multi-head latent attention at the DeepSeek-V3 head dims (qk 192, v 128)
-    "attention.mla": "primus_turbo.flydsl.attention.gfx1250_mla",
+    "attention.mla": "primus_turbo.flydsl.attention.gfx1250.mla",
     # DeepSeek-V4 sparse MLA
     "attention.sparse_mla": "primus_turbo.flydsl.attention.gfx1250_sparse_mla",
     # bf16 grouped GEMM: NT, NN and the variable-K weight gradient (the public module: entry points and shape keys)
@@ -28,11 +29,11 @@ KERNELS = {
     # its internals, which that module re-exports: the kernel bodies, the one-launch tile / expert tables, constants
     "grouped_gemm.bf16.internals": "primus_turbo.flydsl.grouped_gemm.gfx1250",
     # MXFP8 GEMMs: dense and the routed experts' grouped-M and variable-K modes, one mainloop
-    "gemm.mxfp8": "primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250",
+    "gemm.mxfp8": "primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel",
     # their static configs per shape (no runtime autotune)
-    "gemm.mxfp8.configs": "primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs",
+    "gemm.mxfp8.heuristic": "primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic",
     # MXFP8 quantizers: the operands of the MX GEMMs, and MegaMoE's wire format
-    "quantization.mxfp8": "primus_turbo.flydsl.quantization.mxfp8_quant_gfx1250",
+    "quantization.mxfp8": "primus_turbo.flydsl.quantization.gfx1250.mxfp8_quant_kernel",
     # MegaMoE: dispatch + GEMM + combine in fused kernels (shared infrastructure and bf16/)
     "mega_moe": "primus_turbo.flydsl.mega.gfx1250",
     # FlyDSL intranode DeepEP (V2). One source for every architecture, parameterized by
@@ -42,7 +43,7 @@ KERNELS = {
 
 # Implementation-layer modules (primus_turbo/pytorch/kernels): what the ops call on gfx1250.
 IMPLS = {
-    "attention.mha.flydsl": "primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_impl",
+    "attention.mha.flydsl": "primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_mha_impl",
     "attention.mla.flydsl": "primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_mla_impl",
     "attention.mla.hipkittens": "primus_turbo.pytorch.kernels.attention.attention_hipkittens_gfx1250_mla_impl",
     "mega_moe.bf16": "primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_impl",
@@ -50,12 +51,23 @@ IMPLS = {
     "mega_moe.mxfp8": "primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_fp8_impl",
 }
 
-# Tagged paths that are not Python modules of the package: sources and build products.
+# Tagged paths that are not Python modules of the package: sources and build products (a file, or a
+# directory with what is under it).
 SOURCES = (
-    "csrc/kernels/attention/hipkittens/gfx1250_mla",  # HipKittens kernels of the MLA backward
+    "csrc/kernels/attention/hipkittens/gfx1250/mla",  # HipKittens kernels of the MLA backward
     "primus_turbo/lib/hk_gfx1250_mla",  # their code objects (built, not tracked)
     # ZeroEP: MoE dispatch and combine over user-mode SDMA queues (primus_turbo.pytorch.ops.moe.zero_ep_dispatch)
     "csrc/kernels/moe/zero_ep",
+)
+
+# Names that still carry the tag where the layout wants a gfx1250/ directory: a file or directory name
+# under primus_turbo/flydsl/, a directory name elsewhere under primus_turbo/ and csrc/. One entry per
+# name, as its path (a directory ends with "/"); a tagged name below a listed directory needs its own
+# entry. Other code imports these two by their names; an entry goes when its code moves, and nothing is
+# added here (tests/pytorch/core/test_arch.py holds the list): new gfx1250 kernels go in <op>/gfx1250/.
+LEGACY_TAGGED = (
+    "primus_turbo/flydsl/attention/gfx1250_sparse_mla/",
+    "primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py",
 )
 
 # Features other code may ask for (primus_turbo.capabilities): the kernel families and
@@ -71,7 +83,7 @@ FEATURES = {
     "attention.hipkittens.mla": ("attention.mla.hipkittens", "files:lib/hk_gfx1250_mla/*.hsaco"),
     "mega_moe.bf16": ("mega_moe", "mega_moe.bf16"),
     # gemm_fp8 / grouped_gemm_fp8 / grouped_mlp_fp8 in MXFP8: the GEMMs, their configs and the quantizers
-    "gemm.flydsl.mxfp8": ("gemm.mxfp8", "gemm.mxfp8.configs", "quantization.mxfp8"),
+    "gemm.flydsl.mxfp8": ("gemm.mxfp8", "gemm.mxfp8.heuristic", "quantization.mxfp8"),
     "mega_moe.mxfp8": ("mega_moe", "gemm.mxfp8", "quantization.mxfp8", "mega_moe.mxfp8"),
     # the MXFP8 stages with an alpha in the gate's sigmoid and an offset on up: Megatron's quick_geglu
     # (``GLUActivation.swigluoai``, MiniMax-M3's activation)

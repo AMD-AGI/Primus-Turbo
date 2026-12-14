@@ -64,7 +64,7 @@ def _gfx1250_mxfp8(
             f"gfx1250 MXFP8: the MX GEMM layout (shuffle_scale and shuffle_out on every copy) is "
             f"written from bf16 to E4M3 without SR / RHT, got {x.dtype} -> {out_dtype}, {row}, {col}"
         )
-    from primus_turbo.flydsl.quantization import mxfp8_quant_gfx1250 as Q
+    from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
 
     return Q, Q.SHUF_ROW * row.shuffle_out | Q.SHUF_COL * col.shuffle_out
 
