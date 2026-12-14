@@ -33,6 +33,14 @@ from flydsl.expr.typing import Vector as Vec
 from ._consts import *  # noqa: F401,F403
 from ._device_helpers import *  # noqa: F401,F403
 
+# What `xcd_band_skew`'s gate asks of the narrow band: it is taken only where the walk model says it
+# takes at least 3% off the busiest walk slot's k-tiles. Measured on the DeepSeek-V3 wgrad fc2 key
+# (MI455X, G 32), the narrow band wins at a modelled 5.98% (lognorm30 2048, +2.25%), 7.48%
+# (adv 1024, +1.47%) and 14.6% - 15.2% (lognorm170, +6.07% to +8.05%), and loses at a modelled
+# 1.45% (adv 2048, -1.57%) and 2.05% (adv 4096, +0.11%, noise); even routing models 0.00% and is
+# within noise. Any threshold in (2.05%, 5.98%] classifies all of them; 3% is the round number in it.
+VK_BAND_GAIN_NUM, VK_BAND_GAIN_DEN = 3, 100
+
 
 @flyc.jit
 def _launch_grouped_bf16_variable_k(
@@ -220,11 +228,15 @@ def _launch_grouped_bf16_variable_k(
     # whole during the last k-tile. 2 = the operand dtype, the accumulators rounded to it before the add, which
     # reproduces a separate dW and `out.add_(dW)` bit for bit (the entry's `_round_first` test hook).
     accum_c16: Constexpr[int] = 0,
-    # > 0: the XCD band (in tiles, like xcd_band) the walk takes when an expert holds more than 1.25x the mean rows,
-    # xcd_band otherwise. Under skewed routing a cluster's time is the rows of the experts its walk visits, and a
-    # band of B / mc cluster tiles keeps a cluster on B / (2 mc) consecutive tiles per span, so a wide band hands the
-    # heavy experts to a few clusters; at near-balanced routing the wide band's L2 locality wins. The test reads the
-    # expert table, the same for every workgroup. Bit-identical to 0: both bands permute the same tiles.
+    # > 0: the XCD band (in tiles, like xcd_band) the walk takes when an expert holds more than 1.25x the mean rows
+    # *and* the walk model says the narrow band takes at least VK_BAND_GAIN_NUM / VK_BAND_GAIN_DEN off the busiest
+    # walk slot, xcd_band otherwise. Under skewed routing a cluster's time is the rows of the experts its walk
+    # visits, and a band of B / mc cluster tiles keeps a cluster on B / (2 mc) consecutive tiles per span, so a wide
+    # band hands the heavy experts to a few clusters; at near-balanced routing the wide band's L2 locality wins. The
+    # rows test alone cannot tell the two apart -- it fires on routings the narrow band loses on -- so the gate also
+    # replays the walk: `n[slot][expert]` is a trace-time matrix (`_vk_band_gate_plan`), and the k-tiles of the
+    # busiest slot under each band come out of a bucket sum of the expert table, the same for every workgroup.
+    # Bit-identical to 0 whichever band is picked: both bands permute the same tiles.
     xcd_band_skew: Constexpr[int] = 0,
     # 1 (needs persist): when an expert holds more than 1.25x the mean rows (the `xcd_band_skew` test), the walk's
     # expert slots are dealt longest first. The band taken then must keep every walk on one position per round
@@ -307,6 +319,22 @@ def _launch_grouped_bf16_variable_k(
         # classes, 32 members per class or 256 experts the walk keeps its plain order.
         if lpt_p <= 32 and G // lpt_p <= 32 and G <= 256:
             LPT_P = lpt_p
+    # The narrow band's gate (see `xcd_band_skew`): the k-tile floor of the k-loop's `K_TILES`, the row
+    # cap that keeps a walk slot's k-tiles inside Int32, and the walk plan the two bands are weighed on.
+    # No plan (a walk the closed form does not cover) leaves the rows test alone, i.e. today's rule.
+    GATE_KT_MIN = NB1 + 3 if vk_seam & 16384 else (NB1 + 1 if vk_ovl & 2 else NB1)
+    GATE_RMAX = ((1 << 15) - 1) * tile_k
+    gate_plan = (
+        _vk_band_gate_plan(
+            *((C_TOTAL, C_PER_EXPERT, C_STEP) if MC > 1 else (TOTAL_TILES, TILES_PER_EXPERT, PERSIST)),
+            num_xcd,
+            xcd_band // MC,
+            xcd_band_skew // MC,
+            G,
+        )
+        if xcd_band_skew
+        else None
+    )
     # Peer patterns at lx = ly = 0: A is shared down a column of the cluster (stride mc_m), B
     # along a row.
     MC_A_PAT = (
@@ -598,6 +626,22 @@ def _launch_grouped_bf16_variable_k(
                 s_max = (v_m > s_max).select(v_m, s_max)
                 s_sum = s_sum + fx.Int32(rocdl.readlane(T.i32, l_sum, fx.Int32(i_s)))
             band_skewed = fx.Int64(s_max) * fx.Int64(4 * G) > fx.Int64(s_sum) * fx.Int64(5)
+            if const_expr(gate_plan is not None):
+                # The narrow band also has to pay for itself on the walk, not only on the rows: the
+                # k-tiles of the busiest walk slot under each band, from the same expert table, with the
+                # narrow band taken only where it takes at least VK_BAND_GAIN_NUM / VK_BAND_GAIN_DEN of
+                # them off. The rows are capped so that a slot's k-tiles stay inside Int32; past the cap
+                # the heaviest experts weigh the same, which can only make the imbalance look smaller.
+                if const_expr(k_tiles_const):
+                    kt_l = [zero_s + fx.Int32(max(k_tiles_const, GATE_KT_MIN)) for _ in rows_s]
+                else:
+                    kt_l = []
+                    for v_k in rows_s:
+                        v_c = (v_k > fx.Int32(GATE_RMAX)).select(fx.Int32(GATE_RMAX), v_k)
+                        k_k = (v_c + fx.Int32(tile_k - 1)) // fx.Int32(tile_k)
+                        kt_l.append((k_k < fx.Int32(GATE_KT_MIN)).select(fx.Int32(GATE_KT_MIN), k_k))
+                gate_w, gate_n = _vk_band_gate_loads(gate_plan, kt_l, lane)
+                band_skewed = _vk_band_skewed(band_skewed, gate_w, gate_n, VK_BAND_GAIN_NUM, VK_BAND_GAIN_DEN)
 
             def _band_consts(total, mc):
                 # Power-of-two bands: the remap's span, last whole span and band shift, picked once per launch.
