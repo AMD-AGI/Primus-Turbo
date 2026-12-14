@@ -16,7 +16,9 @@ import importlib
 
 import pytest
 import torch
+import torch._dynamo.testing
 
+import primus_turbo.common.envs as _envs
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -51,6 +53,7 @@ from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fi
 )
 
 _gemm_fp8_module = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
+_gemm_fp4_impl_module = importlib.import_module("primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl")
 _low_precision_module = importlib.import_module("primus_turbo.pytorch.core.low_precision")
 
 _SHAPES = [(512, 768, 1024), (256, 1536, 512), (1024, 512, 2048)]  # M, N, K: non-square on purpose
@@ -282,13 +285,13 @@ def test_non_contiguous_operands_are_refused_not_copied(op, operand):
 
 @pytest.mark.parametrize(
     "m, n",
-    [(1000, 512), (512, 1000), (512, 272), (512, 1008)],
-    ids=["M1000", "N1000", "N272", "N1008"],
+    [(512, 1000), (512, 272), (512, 1008)],
+    ids=["N1000", "N272", "N1008"],
 )
 def test_unservable_shape_raises_in_forward_not_in_backward(m, n):
-    """No MXFP4 backend can run the backward of M off a multiple of 16, and the gradient quantizer needs N
-    in multiples of 32 (N = 272 and N = 1008 pass a multiple-of-16 check and then fail in backward): the new
-    path says so in forward, before any activation is saved."""
+    """The gradient quantizer needs N in multiples of 32 (N = 272 and N = 1008 pass a multiple-of-16 check and
+    then fail in backward): the new path says so in forward, before any activation is saved. (M needs no
+    check: the path pads it, see the token-padding tests.)"""
     require_mxfp4()
     require_mxfp8()
     x0, w0, _ = _inputs(m, n, 512)
@@ -417,14 +420,19 @@ def _runs(fn, config, m, n, k):
 
 @pytest.mark.parametrize("m, n, k", _ALIGNMENT_GRID)
 def test_the_new_path_serves_the_shapes_gemm_fp4_serves(m, n, k):
-    """The same shapes run in forward + backward in ``gemm_fp4`` and in the MXFP4 backward of ``gemm_fp8``
-    (and fail in both otherwise), so the limits stated for this mode are ``gemm_fp4``'s. Printed for ``-rP``."""
+    """Every shape ``gemm_fp4`` runs in forward + backward, the MXFP4 backward of ``gemm_fp8`` runs too, and
+    it also runs any token count (M) with N and K that ``gemm_fp4`` serves, since it pads the tokens. Otherwise
+    it fails where ``gemm_fp4`` fails, so the N / K limits stated for this mode are ``gemm_fp4``'s. Printed for
+    ``-rP``."""
     require_mxfp4()
     require_mxfp8()
     oracle = _runs(gemm_fp4, Float4QuantConfig(), m, n, k)
     got = _runs(gemm_fp8, _mx8_fp4_bwd(), m, n, k)
+    aligned = _runs(gemm_fp4, Float4QuantConfig(), 1024, n, k)  # the same N and K at an aligned M
     print(f"alignment M={m} N={n} K={k}: gemm_fp4 {oracle or 'runs'}, gemm_fp8 fp4 backward {got or 'runs'}")
-    assert (oracle is None) == (got is None)
+    assert (got is None) == (aligned is None)
+    if oracle is None:
+        assert got is None
 
 
 @pytest.mark.parametrize("m, n, k", _SHAPES)
@@ -665,6 +673,194 @@ def test_default_mx_path_is_untouched_by_the_new_fields():
     b = _fwd_bwd(gemm_fp8, _mx8(dgrad_format=None, wgrad_format=None, fp4_backward=None), x0, w0, dy)
     for x, y in zip(a, b):
         assert torch.equal(x, y)
+
+
+# ---------------------------------------------------------------------------
+# Token padding
+# ---------------------------------------------------------------------------
+def _padded(t, rows):
+    return torch.nn.functional.pad(t, (0, 0, 0, rows - t.shape[0]))
+
+
+@pytest.mark.parametrize(
+    "fp4_kwargs",
+    [dict(), dict(default_backend=BackendType.FLYDSL), dict(use_preshuffle=True)],
+    ids=["default", "FLYDSL", "preshuffle"],
+)
+@pytest.mark.parametrize("m", [1000, 1040, 272, 2000])
+def test_unaligned_tokens_are_padded_inside_the_op(dispatch_state, monkeypatch, m, fp4_kwargs):
+    """A token count off a multiple of 256 runs: the op pads the tokens with zero rows and drops them again,
+    so the output, dX and dW are byte-identical to the same call on explicitly zero-padded operands, sliced.
+    Under strict dispatch, so the backward GEMMs run on the configured backend at the padded size (FlyDSL
+    takes M in multiples of 64 only, so M = 1040 would fall back unpadded)."""
+    require_mxfp4()
+    require_mxfp8()
+    if fp4_kwargs.get("default_backend") == BackendType.FLYDSL:
+        require_gfx950("FlyDSL MXFP4 GEMM")
+    monkeypatch.setenv("PRIMUS_TURBO_STRICT_DISPATCH", "1")
+    _envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
+    config = _mx8_fp4_bwd(Float4QuantConfig(**fp4_kwargs))
+    n, k = 512, 768
+    x0, w0, dy = _inputs(m, n, k, seed=31)
+    m_pad = (m + 255) // 256 * 256
+
+    out, dx, dw = _fwd_bwd(gemm_fp8, config, x0, w0, dy)
+    ref_out, ref_dx, ref_dw = _fwd_bwd(gemm_fp8, config, _padded(x0, m_pad), w0, _padded(dy, m_pad))
+
+    assert out.shape == (m, n) and dx.shape == (m, k) and dw.shape == (n, k)
+    assert torch.equal(out, ref_out[:m])
+    assert torch.equal(dx, ref_dx[:m])
+    assert torch.equal(dw, ref_dw)
+    assert torch.isfinite(dx.float()).all() and torch.isfinite(dw.float()).all()
+
+
+def test_aligned_tokens_are_not_copied(monkeypatch):
+    """A token count that is a multiple of 256 is not padded (no copy of the activation or the gradient); an
+    unaligned one pads x in forward and grad_out in backward."""
+    require_mxfp4()
+    require_mxfp8()
+    pads = []
+    real = _gemm_fp8_module._pad_tokens
+
+    def spy(t, m_pad):
+        out = real(t, m_pad)
+        pads.append(out is not t)
+        return out
+
+    monkeypatch.setattr(_gemm_fp8_module, "_pad_tokens", spy)
+    x0, w0, dy = _inputs(512, 512, 512, seed=37)
+    _fwd_bwd(gemm_fp8, _mx8_fp4_bwd(), x0, w0, dy)
+    assert pads == [False, False]
+    pads.clear()
+    _fwd_bwd(gemm_fp8, _mx8_fp4_bwd(), x0[:500], w0, dy[:500])
+    assert pads == [True, True]  # x in forward, grad_out in backward
+
+
+# ---------------------------------------------------------------------------
+# torch.compile, CUDA graphs, strict dispatch
+# ---------------------------------------------------------------------------
+def _require_traced():
+    require_mxfp4()
+    require_mxfp8()
+    if _gemm_fp8_module.is_gfx1250():
+        pytest.skip("gfx1250 has no MXFP4 backward")
+
+
+@pytest.mark.parametrize(
+    "fp4_kwargs",
+    [
+        dict(),
+        dict(default_backend=BackendType.FLYDSL),
+        dict(use_preshuffle=True),
+        dict(scale_rounding_mode=1),
+    ],
+    ids=["default", "FLYDSL", "preshuffle", "srm1"],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_compiles_as_one_graph_bit_identical_to_eager(dtype, fp4_kwargs):
+    """The MXFP8 forward / MXFP4 backward traces like the all-MXFP8 path: one graph and no break, and a
+    fullgraph compile of forward and backward gives the eager bytes."""
+    _require_traced()
+    if fp4_kwargs.get("default_backend") == BackendType.FLYDSL:
+        require_gfx950("FlyDSL MXFP4 GEMM")
+    if fp4_kwargs.get("use_preshuffle") and dtype == torch.float16:
+        pytest.skip("the preshuffled (AITER) MXFP4 GEMM writes bf16 only, eager as well")
+    torch._dynamo.reset()
+    config = _mx8_fp4_bwd(Float4QuantConfig(**fp4_kwargs))
+    x0, w0, dy = _inputs(512, 768, 1024, seed=41, dtype=dtype)
+
+    def fn(x, w):
+        return gemm_fp8(x, w, trans_b=True, out_dtype=dtype, config=config)
+
+    explained = torch._dynamo.explain(fn)(x0.clone().requires_grad_(), w0.clone().requires_grad_())
+    assert explained.graph_break_count == 0 and explained.graph_count == 1
+    eager = _fwd_bwd(gemm_fp8, config, x0, w0, dy)
+    compiled = _fwd_bwd(torch.compile(gemm_fp8, fullgraph=True), config, x0, w0, dy)
+    for name, got, want in zip(("out", "dX", "dW"), compiled, eager):
+        assert torch.equal(got, want), f"{name} differs from eager"
+
+
+def test_dynamic_tokens_compile_once_and_pad():
+    """With a dynamic M, aligned and unaligned token counts (padded inside the op) give the eager bytes, from two
+    graphs at most: one for token counts that are a multiple of 256, one for those the op pads. (K is not one
+    of the token counts, so the dynamic M is not tied to it.)"""
+    _require_traced()
+    torch._dynamo.reset()
+    counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+    config = _mx8_fp4_bwd()
+    compiled = torch.compile(gemm_fp8, backend=counter, dynamic=True, fullgraph=True)
+    for m in (512, 1024, 1000, 2000, 272):
+        x0, w0, dy = _inputs(m, 768, 1024, seed=43 + m)
+        eager = _fwd_bwd(gemm_fp8, config, x0, w0, dy)
+        got = _fwd_bwd(compiled, config, x0, w0, dy)
+        for name, g, e in zip(("out", "dX", "dW"), got, eager):
+            assert torch.equal(g, e), f"M={m}: {name} differs from eager"
+    assert counter.frame_count <= 2
+
+
+def test_stochastic_rounding_stays_untraced():
+    """Gradient stochastic rounding draws a host-side seed per call, so (as in ``gemm_fp4``) that case keeps
+    the untraced path: no op of it in a graph, and the eager bytes under the same seed."""
+    _require_traced()
+    torch._dynamo.reset()
+    config = _mx8_fp4_bwd(Float4QuantConfig(use_gradient_sr=True))
+    x0, w0, dy = _inputs(512, 768, 1024, seed=47)
+    explained = torch._dynamo.explain(lambda x, w: gemm_fp8(x, w, trans_b=True, config=config))(
+        x0.clone().requires_grad_(), w0.clone().requires_grad_()
+    )
+    assert explained.graph_count == 0 and explained.op_count == 0
+    eager = _fwd_bwd(gemm_fp8, config, x0, w0, dy, sr_seed=_SR_SEED)
+    compiled = _fwd_bwd(torch.compile(gemm_fp8), config, x0, w0, dy, sr_seed=_SR_SEED)
+    for got, want in zip(compiled, eager):
+        assert torch.equal(got, want)
+
+
+def test_captures_and_replays_under_cuda_graphs():
+    """``mode="reduce-overhead"``: the MXFP8 forward and the MXFP4 backward are captured (no cudagraph skip),
+    and every replay on fresh inputs, including an unaligned token count, gives the eager bytes."""
+    from torch._dynamo.utils import counters
+
+    _require_traced()
+    torch._dynamo.reset()
+    counters.clear()
+    config = _mx8_fp4_bwd()
+    compiled = torch.compile(gemm_fp8, mode="reduce-overhead", fullgraph=True)
+    for m in (512, 1000):
+        for step in range(4):  # warm-up, record, then replays
+            x0, w0, dy = _inputs(m, 768, 1024, seed=100 + step)
+            eager = _fwd_bwd(gemm_fp8, config, x0, w0, dy)
+            got = _fwd_bwd(compiled, config, x0, w0, dy)
+            for name, g, e in zip(("out", "dX", "dW"), got, eager):
+                assert torch.equal(g, e), f"M={m} step {step}: {name} differs from eager"
+    assert counters["inductor"]["cudagraph_skips"] == 0
+
+
+@pytest.mark.parametrize("mode", [None, "reduce-overhead"])
+def test_strict_dispatch_holds_for_the_backward_under_compile(dispatch_state, monkeypatch, mode):
+    """The backward GEMMs pick their library through ``gemm_fp4``'s dispatcher when they run, compiled too:
+    with ``fp4_backward.default_backend`` refusing the shape, ``PRIMUS_TURBO_STRICT_DISPATCH=1`` raises instead
+    of running them on another library (under CUDA graphs as well, before anything is recorded); without it
+    they fall back and the dispatch report records it."""
+    _require_traced()
+    require_gfx950("FlyDSL MXFP4 GEMM")
+    flydsl = _gemm_fp4_impl_module.GEMMFP4KernelDispatcher._backends[BackendType.FLYDSL].impl
+    monkeypatch.setattr(flydsl, "can_handle", staticmethod(lambda **kwargs: False))
+    config = _mx8_fp4_bwd(Float4QuantConfig(default_backend=BackendType.FLYDSL))
+    x0, w0, dy = _inputs(512, 768, 1024, seed=53)
+
+    torch._dynamo.reset()
+    monkeypatch.setenv("PRIMUS_TURBO_STRICT_DISPATCH", "1")
+    _envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
+    with pytest.raises(RuntimeError, match="STRICT_DISPATCH"):
+        _fwd_bwd(torch.compile(gemm_fp8, fullgraph=True, mode=mode), config, x0, w0, dy)
+
+    torch._dynamo.reset()
+    monkeypatch.delenv("PRIMUS_TURBO_STRICT_DISPATCH")
+    _envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
+    reset_dispatch_report()
+    _fwd_bwd(torch.compile(gemm_fp8, fullgraph=True, mode=mode), config, x0, w0, dy)
+    picks = [r for r in dispatch_report() if r["dispatcher"] == "GEMMFP4KernelDispatcher"]
+    assert picks and all(r["source"] == "fallback" and r["backend"] != "FLYDSL" for r in picks)
 
 
 # ---------------------------------------------------------------------------
