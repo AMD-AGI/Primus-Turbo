@@ -4,6 +4,22 @@
 
 ## 1. 范围与非目标
 
+**定位。** Runtime 是一层 SDMA 传输底座加统一的同步约定，不是通信库。
+
+- 它只管四样东西及其生命周期：SDMA 队列、包的编码与写入、信号、对称内存。
+- 对外有三个入口：
+  - 设备侧内联写包：EP，以及 MoE 的动态部分；
+  - 静态计划：collective、融合 GEMM、MoE 的 GEMM 侧依赖；
+  - GEMM 钩子与 CP 等待：融合 GEMM、grouped GEMM、不能修改的外部 kernel。
+- 通信算法、路由、chunk 划分、数据缓冲都留在算子层。
+- 它必须是进程里唯一的 SDMA 队列所有者。每个进程同时最多 16 个活跃队列（§3.1），EP 和 collective GEMM 各自都不超，组合起来就会超。只有统一的所有者才能在组合使用时守住这条线。
+
+| 级别 | 内容 | 使用者 | 状态 |
+| --- | --- | --- | --- |
+| 基础层 | Registry、队列组（lane）与活跃队列预算；包编码与 `commit`；信号约定与 CU 钩子；对称内存的生命周期；watchdog | 全部 | P1、P2 已完成大部分；lane 和活跃预算替换按类分引擎（§3.2） |
+| 计划层 | 条目 + 分配策略；构建时检查；IB 重放；设备侧 epoch；去掉 done FENCE | collective、融合 GEMM | P3 |
+| 设备侧补全的计划 | 主机先建计划模板，路由之后由一个小 kernel 在设备上补全大小、地址和 target，再重放 IB | ZeroMoE 的 expert 级流水 | 只有设计（07 场景 C）；等原型证明有收益再实现 |
+
 **Runtime 负责：**
 
 - gfx1250 SDMA 的硬件抽象：包编码、ring、doorbell、内存序；
@@ -12,7 +28,8 @@
 - 设备侧和主机侧的投递接口；
 - 静态传输计划的构建与校验；
 - 对称内存的注册与生命周期；
-- 调试用的 watchdog。
+- 调试用的 watchdog；
+- 与语言无关的内存约定：信号的地址、位宽、比较语义和 release/acquire 规则写成内存级约定。FlyDSL、Triton 写的 kernel 不需要包含 C++ 头文件也能参与。
 
 **Runtime 不负责：**
 
@@ -52,28 +69,44 @@ flowchart TB
 ### 3.1 QueueRegistry
 
 - 每个进程、每张卡一个。第一次使用时一次性创建预算内的全部队列（创建 ~7 ms/个，只能放在初始化阶段【实验 E01 qcost】）。
-- 预算默认为 **每引擎 1 个，共 16 个**，可配置，上限为每引擎 6 个、每卡 96 个【源码/实验 E06】。（P2 实现时，EP、collective 的 send / receive / gated poster 同时存在需要每引擎 2–3 个，默认上限取 4。）位图在所有进程之间共享，多进程（例如每卡多个 rank）时要按进程分摊。
+- **活跃队列上限：一个进程同时最多 16 个活跃队列**【实验 R1、R3、E12】。
+  - 活跃指队列里有没执行完的包，包括阻塞在 POLL / WAIT-SIGNAL 上的；建好但空闲的队列不算。
+  - 超出时，多出来的队列要等某个活跃队列变空闲，或者等一次约 2.57 ms 的轮转才开始执行：
+    - 17、18、20、24、32 个活跃队列时，最后一个队列每次都晚 2571–2580 µs 开始；
+    - 32 个都在拷贝时，它们分成两波执行，总带宽不变。
+  - 阻塞的队列不会自己变空闲，所以只要超出就必然卡 2.57 ms，这就是 E12 的卡顿。
+  - 不超过 16 时，引擎布局基本没有影响：收发共用引擎与分开引擎的中位数相同，长尾次数相近（R3）。
+  - 上限按进程算还是按卡算【未知】：双进程实验的两个进程没有重叠，需要重做。
+- KFD 的数量限制（每引擎 6 个、每卡 96 个）【源码/实验 E06】仍然存在，但 16 个活跃队列的上限先到。位图在所有进程之间共享，多进程（例如每卡多个 rank）时要按进程分摊。
 - 创建按 `SDMA_BY_ENG_ID` 指定引擎。某引擎满了（ENOMEM）就记录下来，并换到别的引擎，不静默失败。
 - **ROCr 共存**：Registry 必须在任何 ROCr SDMA 拷贝之前创建，否则一个队列都建不出来【实验 E06】。先创建时 ROCr 会退回 blit kernel，也就是说 `hipMemcpy` 的 D2D/P2P 改用 CU 执行，需要在文档中说明。长期方案见 [08](08-research-opportunities.md)（共用 thunk）。
 - 每个队列：4 MiB ring（uncached 显存，或者主机投递用的主存 ring），rptr/wptr 页，doorbell，以及显存里的写游标。
 
-### 3.2 Lease 与 Context
+### 3.2 队列组（lane）、Lease 与 Context
 
 ```text
-Context = { device, process group, stream, Lease, signal 区间, epoch 字, 名字 }
-Lease   = 一组独占的 Queue，带属性 { engines: spread | 指定, may_block: k }
+Lane    = { 名字, 一组独占的 Queue（≤ 16）, 设备侧游标数组, 最后投递的 stream }
+Context = { device, process group, Lane, 在 lane 中用哪几个队列, signal 区间, epoch 字, 名字 }
 ```
 
 规则：
 
-1. **独占。** 一个队列同一时间只属于一个 lease，所以每个队列只有一个写者，不需要设备侧原子预留。它替代现在"所有使用者必须在同一 stream 投递"的未强制约定（02 §8 第 4 条）。
-2. **lease 绑定 stream。** 同一 context 的投递按 stream 序发生。需要并发的两个算子使用两个 context。
-3. **分散到不同引擎。** 包速率按引擎线性增长【实验 E02 rate】，并且不同引擎的队列有互不影响的 FIFO 序。带宽不需要分散：单引擎即满【实验 E01】。
-4. **阻塞预算。** `may_block` 声明这个 lease 中最多有几个队列会预投递等待。Registry 统计全卡的总数。初步数据显示 1–2 个阻塞队列与基线接近，4–6 个使其他引擎慢 ~1.5×【实验 E04 hol_pollcost，初步】。默认预算暂定为保守的每卡 2，由 E09 最终确定。
-   - 这与 §8 的"用 ≥ 8 个队列掩盖每块的远端信号"冲突：GEMM-RS 这类每个队列都先等待再拷贝的计划需要 8 个阻塞队列。
-   - E09 要回答的正是两者的取舍：阻塞队列的代价是否大于信号掩盖的收益。因此它被排在第二批实验的第一优先级。
-5. **lease 的生命周期 ≥ 使用它的所有在途投递。** 释放 lease 前要等待它的完成信号，或者做一次 stream 同步。
-6. **等待队列与发送队列不得共用引擎（硬规则）。** 每个引擎只承载一类队列：
+1. **独占。** 一个队列同一时间只属于一个 lane。lane 上的投递是串行的，所以每个队列在任一时刻只有一个写者，不需要设备侧原子预留。它替代现在"所有使用者必须在同一 stream 投递"的未强制约定（02 §8 第 4 条）。
+2. **同一 lane 上的投递串行。** 同一 stream 上本来就串行；换 stream 投递时，lane 用 event 等上一个 stream（现在 `Lease::order` 的做法，capture 时跳过）。因此同一 lane 上的算子可以复用同一组队列，每个算子都能用满这组队列。
+3. **会并发的算子放在不同 lane，所有 lane 的队列数之和不超过 16。** 这是活跃队列预算，在创建 lane 时检查，超出就报错，不静默降级。
+   - 默认只有一个 lane，16 个队列，所有 Zero 算子共用。这样永远不会卡，代价是不同 stream 上的 Zero 通信互相串行。
+   - 需要并发时显式配置多个 lane，例如通信 stream 上的 EP dispatch 与计算 stream 上的 TP collective GEMM 重叠，可以配成 12 + 4。
+4. **算子在 lane 内自己划分队列。** 例如 collective 的 send 用前 8 个、receive 用后 8 个，EP 用全部 16 个。一次 launch 同时活跃的队列数不超过 lane 的大小，由构造保证。
+5. **引擎只用来分散。** lane 的队列分到不同引擎上（每引擎 1 个）。
+   - 小拷贝的包速率随队列数增长，与队列是否在同一引擎无关【实验 E08 linear】；带宽单引擎即满【实验 E01】。
+   - 不再按等待/发送分引擎【实验 R3】。
+   - 也不再单独限制阻塞队列数：0–12 个阻塞队列对并发拷贝的带宽和启动延迟都没有影响【实验 E09】，它们只计入 16 个活跃队列。
+6. **共用 ring 的前提。** 同一 lane 的所有使用者要用同一种 ring 空间约定（读 rptr）和同一个设备侧游标。collective 现在用"上一次投递的 done FENCE 已执行"判断 ring 有空间，要先去掉（P3）。在那之前，lane 只能在 EP 内部或 collective 内部共用。
+7. **lane 的生命周期不短于它的在途投递。** 释放之前要等完成信号，或者做一次 stream 同步。
+
+**被取代的规则（P2 的按类分引擎）。** 下面保留原文作为记录。它把 E12 的卡顿归因于收发共用引擎；R1、R3 证明真正的原因是活跃队列数超过 16，所以 P2 的修正改为 lane 加活跃预算（09 P2）。
+
+6. ~~**等待队列与发送队列不得共用引擎（硬规则）。**~~ 每个引擎只承载一类队列：
    - **W（等待）**：队列里预投递了等待跨 rank 或 CU 信号的 POLL / WS，例如 AG/A2A 的 recv、GEMM-RS 这类"先等 tile 计数再拷"的队列、GEMM-A2A 的 notify / pull；
    - **S（发送）**：投递时数据已就绪，队列里没有等待，例如 EP dispatch/combine、AG-GEMM、A2A-GEMM、AG/A2A 的 send。
 
@@ -116,7 +149,13 @@ constexpr int ws_dwords(bool wait, bool signal) { return 7 + (wait ? 7 : 0) + (s
 ```
 
 - 编码集中在一处，并带有从 ROCr `sdma_registers.h` 移植的字段说明。所有新包都已经在固件 36150 上通过功能测试【实验 E04 newpkt】。
-- ~~`atomic_add64` 统一设置 CPV~~：待 E18。ROCr 在 gfx12.5 上的 ATOMIC 头没有 CPV（scope [21:20]、temporal_hint [24:22]），Zero 现在的编码就是 scope = SYS，和 ROCr 一致；FENCE、POLL 的字段和 ROCr 不一致（02 §7 第 2 条）。E18 之前编码保持不变。
+- ~~`atomic_add64` 统一设置 CPV~~：不改。ROCr 在 gfx12.5 上的 ATOMIC 头没有 CPV（scope [21:20]、temporal_hint [24:22]），Zero 现在的编码就是 scope = SYS，和 ROCr 一致。E18 比较了 Zero 现有写法、ROCr 写法、加 CPV 位、全部不写，在 ATOMIC、FENCE、POLL 上都没有可观测差别【实验 E18】：
+  - 缓存和非缓存显存、本卡和对端，CU 一次都没有读不到；
+  - 8 个队列各对同一个字做 256 次原子加，总和正确；
+  - 可见延迟都在 1.7–1.9 µs；
+  - POLL 被普通 store 或 system-scope store 放行，都约 1.3 µs。
+
+  所以编码保持不变。
 - 默认 scope 为 SYS：实测 DEV scope 的 signal 并不更快【实验 E02 rate s_dev】。
 
 ### 4.2 设备侧（L1，内联）
@@ -197,9 +236,9 @@ template <class Policy> DEV void post_items(Lease &, const Policy &, int n_items
 
 ```python
 rt  = primus_zero.runtime.sdma(device)                       # QueueRegistry, created on first use
-ctx = rt.context("collective_gemm", group, stream,
-                 queues=8, engines="spread", may_block=8)    # Lease + signal range + epoch word; 8 waiting queues exceed the default budget (§3.2)
-sig = ctx.signals(64)                                        # 64-bit counters, one per cache line (E14)
+ctx = rt.context("collective_gemm", group, lane="main",
+                 queues=range(8, 16))                        # queues 8..15 of the lane + signal range + epoch word (§3.2)
+sig = ctx.signals(64)                                        # 64-bit counters; one per cache line where SDMA adds atomically (E14)
 win = rt.register(heap)                                      # symmetric registration: per-rank bases
 
 plan = ctx.plan()                                            # static plan builder
@@ -215,7 +254,9 @@ ctx.wait(stream, plan.done)    # stream-ordered completion (CU wait on the plan'
 ctx.retain(tensor, until=plan.done)  # keep op-owned buffers alive until the engines are done
 ```
 
-- `launch` 的默认实现等同于现在的 post kernel：写完整的包序列。E11 证实 IB 重放更便宜后，改为"补丁 + INDIRECT"。
+- `launch` 的默认实现等同于现在的 post kernel：写完整的包序列。几百个包以上的计划改为"补丁 + INDIRECT"【实验 E11】：
+  - IB 重放时，每次投递写进 ring 的只有 64 B，投递 kernel 固定约 1.5 µs；直接写 ring 时，256 个包要 3.8 µs，4096 个包要 36 µs。
+  - 代价是首包延迟多约 1.9 µs（4.9 对 3.0 µs）。执行时间相同，同一个 IB 重放 100 次都正确。
 - 不支持主机投递的 graph capture；设备侧 launch 可以被 capture（epoch 在设备上，见 §6.4）。
 - **主机投递**（主存 ring，主机写 wptr 和 doorbell）延迟最低（往返 ~1.5 µs，CU 路径 ~4.5 µs）【实验 E03】，但需要主机知道 GPU 侧的就绪时刻。只用于两种情况：启动时就已就绪的传输（例如 AG 的本地输入），以及 eager 模式下的小消息。
 
@@ -233,9 +274,9 @@ ctx.retain(tensor, until=plan.done)  # keep op-owned buffers alive until the eng
 | --- | --- | --- |
 | CU 写数据 → SDMA 读（启动时就绪） | 投递前 system-scope release，然后写 wptr、release、写 doorbell；全部在 `commit` 里完成 | 【源码】`release_to_engines`；【实验】所有测试数据正确 |
 | CU tile 写数据 → 预投递的 SDMA 读 | 每个产生数据的 wave：存储 → 等存储完成 → system-scope release → 原子加 tile 计数（`signal_release`）；SDMA 用 `≥` 比较等待 | 【源码】collective GEMM epilogue；【实验】E04 ws、newpkt 数据正确 |
-| SDMA 写 → 本卡或远端 CU 读 | SDMA 拷贝（dst SYS scope）→ FENCE / signal（SYS、CPV）；CU 用 system-scope load 看到信号后 **必须 acquire** 再读数据，包括 TDM load | 【实验】bwcheck；现有 AG-GEMM / A2A-GEMM 消费侧缺 acquire（02 §7 第 3 条），按此规则需要补上；E15 验证 |
+| SDMA 写 → 本卡或远端 CU 读 | SDMA 拷贝（dst SYS scope）→ FENCE / signal（SYS、CPV）；CU 用 system-scope load 看到信号后 **必须 acquire** 再读数据，包括 TDM load | 【实验】bwcheck；E15：常驻的读者 kernel 看到信号后不 acquire 直接读，87–93% 的轮次读到旧数据，加 agent 或 system scope 的 acquire 后为 0。现有 AG-GEMM / A2A-GEMM 消费侧缺 acquire（02 §7 第 3 条），需要补上 |
 | 同队列 SDMA → SDMA | 同一队列内的包按 FIFO 开始执行；sync 包（FENCE、signal、POLL）等前面的写完成后才执行。两个 COPY 之间是否会重叠执行【未知】：需要顺序时插 sync 包 | 【实验】E02（远端写后的 sync 包要 ~4.5 µs，说明在等写完成）、bwcheck |
-| SDMA（rank A）→ SDMA（rank B） | A：COPY 到 B → signal 到 B 本地的字；B：预投递的 POLL / WS 等待该字 → 读数据。信号放在读端（B 本地）：比放在写端快 ~2 µs | 【实验】pingpong（功能和延迟）；数据校验待 E15 |
+| SDMA（rank A）→ SDMA（rank B） | A：COPY 到 B → signal 到 B 本地的字；B：预投递的 POLL / WS 等待该字 → 读数据。信号放在读端（B 本地）：比放在写端快 ~2 µs | 【实验】pingpong（功能和延迟）；E15：SDMA → SDMA 的链数据全部正确 |
 | 主机 → SDMA | 主存 ring：写包 → `sfence` → wptr → doorbell | 【实验】E03 host_post、E07 |
 | 不同队列之间 | **没有任何顺序保证**，只能通过 signal 建立 | 【源码】独立 HQD |
 
@@ -255,14 +296,19 @@ Signal = { addr (64-bit word, own cache line), owner GPU, producers: CU | SDMA, 
 
 - **用 `≥`，不用 `==`。** 相等比较一旦错过目标值就会永久挂起（POLL 没有可用的超时【实验 E04】），现在 GEMM-RS 就存在这个风险（02 §3(f)）。
   - POLL_REGMEM 的 `≥` 比较已在生产代码中使用【源码】。
-  - WS 包的 wait 段在本研究中只验证过相等比较（函数 3）。其他比较函数【未知】，待验证；在验证之前，WS 只用于"恰好 N 个生产者、每个只信号一次"的计数。
+  - WS 包的 wait 段支持 `≥`、`>`、等待开始前已满足的值和 64 位比较【实验 E17】，可以承载同一套 signal。相等比较在值越过目标时会挂住，E17 也复现了这一点。
 - **放在读端。** 消费者在本卡轮询：本卡放行 ~1.2 µs，远端 6–8 µs【实验 E04】。
 - 生产者的写法：
   - CU：原子加，带 release。
   - SDMA 单生产者：FENCE / FENCE_64B 写绝对值（epoch_base + k）。
-  - SDMA 多生产者：ATOMIC add（CPV）。
+  - SDMA 多生产者：ATOMIC add（现有编码，E18）。
   - WS 包的 signal 段是原子减，只用于"倒数到 0"的计数，作为单独的一种 signal 类型。
-- 一个 signal 独占一条 cache line。16 个相邻字上的原子只有 1.22 M/s【实验 E02，待 E14 确认】。
+- **布局按生产者区分**【实验 E14，单次运行】。16 个队列各写一个 signal 时：
+  - SDMA 用原子操作写的 signal 要独占 cache line：相邻排列 1.23 M/s，独占 cache line 3.53 M/s，快 2.9 倍。
+  - SDMA 用 FENCE 写的 signal 反而是相邻排列更快：本卡 3.23 对 1.23 M/s，对端 2.09 对 1.03 M/s。原因【未知】。
+  - 4 个队列时两种布局没有差别。
+  - 所以 signal 池按生产者分成两段：原子段每个 signal 一条 cache line，FENCE 段紧排。
+- **消费者看到信号后必须 acquire 再读数据**（§5，E15）。CU 侧的 `wait_acquire` 把自旋和 acquire 绑在一起；FlyDSL、Triton 的 kernel 按同样的内存约定实现。
 
 ### 6.2 各类依赖由谁执行
 
@@ -290,7 +336,7 @@ Signal = { addr (64-bit word, own cache line), owner GPU, producers: CU | SDMA, 
 **队列阻塞风险：**
 
 1. **FIFO。** 一个队列卡在等待上时，它后面已经就绪的条目也不能执行。计划必须按预期的就绪顺序排每个队列（与 GEMM 的 tile 顺序一致），互相独立的流放进不同队列。
-2. **阻塞队列的全局代价。** 同时阻塞的队列过多会拖慢全卡拷贝（初步 ~1.5×）。现在的 GEMM-RS 在 GEMM 运行期间有 8 个队列阻塞在 POLL 上，按初步数据这可能正在拖慢它自己的拷贝，需要用 E09 确认。计划构建器统计每个时刻最多有几个队列处于阻塞状态，超过 `may_block` 时拒绝或重排。
+2. **阻塞队列的全局代价。** E09 证明阻塞本身没有全局代价：0–12 个阻塞队列对并发拷贝的带宽和启动延迟都没有影响，E04 的初步 ~1.5× 没有复现。但阻塞的队列计入 16 个活跃队列，而且不会自己变空闲（§3.1）。所以计划构建器检查的是"同时活跃的队列不超过 lane 的大小"，不单独统计阻塞队列数。
 3. **挂起。** 没有可用的硬件超时。Runtime 用 `≥` 和设备侧 target 避免错过目标值；调试模式下 watchdog 检测停滞（§6.6）。
 
 **实际收益（不夸大）：**
@@ -316,7 +362,7 @@ Signal = { addr (64-bit word, own cache line), owner GPU, producers: CU | SDMA, 
 1. **图必须无环。** 计划在各 rank 上由同一份描述生成，所以在一个 rank 上就可以检查整个跨 rank 的图。
 2. **外部生产者不能依赖本计划中排在后面的条目。** 例如 GEMM tile 不能等待一个排在它的输入 signal 之后的传输。
 3. **同一 grid 内的 tile 之间存在等待时**（GEMM-RS 的本 tile 等对端 partial），被等待的 tile 必须 pid 更小，而且 launch 要保证前进性（pid 顺序派发，或者 grid 不超过驻留上限）。这一条 Runtime 无法静态验证，作为算子契约写入文档（02 §8 第 10 条）。
-4. 阻塞预算（§3.2 第 4 条）和 ring 容量（计划的总 DW 不超过 ring）在构建时检查。
+4. 活跃队列数（同时活跃的队列不超过 lane 的大小，§3.2 第 3、4 条）和 ring 容量（计划的总 DW 不超过 ring）在构建时检查。
 
 ### 6.6 推进与 watchdog
 
@@ -358,20 +404,26 @@ Signal = { addr (64-bit word, own cache line), owner GPU, producers: CU | SDMA, 
 
 **单队列时间**：`T_q = Σ t_pkt + Σ bytes / B_share + n_sync · t_sync + Σ wait`。整卡时间不小于 `max_q T_q`，也不小于 `总字节 / 1.65 TB/s`。
 
-**分块流水**（每块一个远端信号，Q 个队列在不同引擎上）：一个队列在信号上占用 `t_sync_r` 时，其他队列可以使用带宽。【假设】利用率约为：
+**分块流水**（每块后面跟一个远端信号，Q 个队列）：一个队列在信号上停住时，其他队列可以使用带宽。利用率约为：
 
 ```text
-U ≈ min(1, Q · (c / B_out) / (c / B_out + t_sync_r))
+U ≈ min(1, Q · (c / B) / (c / B + t_chunk))
 ```
 
-| 块大小 c | c / B_out | 达到 U ≈ 1 需要的 Q |
-| --- | --- | --- |
-| 256 KiB | 0.16 µs | > 16（16 个队列只有 ~0.5） |
-| 1 MiB | 0.65 µs | ~8 |
-| 4 MiB | 2.6 µs | ~3 |
-| 16 MiB | 10.4 µs | ~2 |
+- E10 拟合出 `t_chunk` ≈ 8 µs：单队列时，64 KiB 到 1 MiB 的块每块都多占约 7.9–8.0 µs。这比 E02 的 `t_sync_r` = 4.7 µs 大，差别的来源【未知】。
+- 同一引擎上的多个队列可以互相重叠这段时间（E08：1/2/4 个队列的远端 FENCE 速率分别是 0.13/0.26/0.52 M/s，同引擎和不同引擎相同）。
+- 模型是上界，实测比它低 10–20%。
 
-这个模型由 E10 验证。在验证之前，计划构建器的默认规则是：每块 ≥ 1 MiB，并且使用 ≥ 8 个队列；块更小时合并信号（多个块共用一个 signal）。
+E10 实测：256 MiB 发往一个对端，每块一个远端 FENCE，单位 GB/s；没有 FENCE 时约 1570 GB/s。
+
+| 队列数 \ 块大小 | 64 KiB | 256 KiB | 1 MiB | 4 MiB | 16 MiB |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 8.3 | 32.2 | 121 | 387 | 840 |
+| 4 | 33.1 | 129 | 472 | 1099 | 1373 |
+| 8 | 64.9 | 250 | 862 | 1274 | 1482 |
+| 16 | 128 | 481 | 1232 | 1489 | 1517 |
+
+计划构建器的默认规则：每个远端信号覆盖的数据不少于约 `B · t_chunk / (Q − 1)`。8 个队列时约 1.7 MiB，16 个队列时约 0.8 MiB；块更小时让多个块共用一个 signal。要接近满带宽，需要 4 MiB 块配 8 个以上队列，或 1 MiB 块配 16 个队列。
 
 **小消息**：消息速率 ≤ 引擎数 × 12.5 M/s；字节速率 = min(B_out, 速率 × 大小)。带每条消息一个远端信号时，速率 ≤ 0.2 M/s/引擎【实验 E02】，所以 **signal 必须按批**，一个 signal 覆盖的数据至少约 `t_sync_r × B_out / Q` 字节。
 
@@ -384,14 +436,15 @@ U ≈ min(1, Q · (c / B_out) / (c / B_out + t_sync_r))
 
 | 风险 | 影响 | 缓解 |
 | --- | --- | --- |
-| 阻塞队列的全局代价（初步） | 预投递计划拖慢并发拷贝 ~1.5× | 预算 + 构建时检查；E09 定量；必要时减少同时等待的队列数 |
-| POLL 无可用超时 | 契约错误 → 永久挂起 | `≥` 比较、设备侧 target、watchdog；E16 |
-| 收发共用引擎的 ~2.7 ms 卡顿（E12 已在真实 AG/A2A 上复现），机制未查清 | 每次调用多 ~2.7 ms | W / S 引擎分类硬规则，每类 ≤ 8 个引擎（§3.2）；E12 后续查机制 |
-| 收发不相交时的偶发长尾（4 / 8 队列，2–13 ms） | 尾延迟 | 来源未查清（可能是主机侧），E12 后续 |
+| ~~阻塞队列的全局代价~~ | E09：0–12 个阻塞队列没有全局代价 | 只计入活跃队列预算 |
+| POLL 无可用超时 | 契约错误 → 永久挂起 | `≥` 比较、设备侧 target、软件 watchdog。E16：retry 设为 0xfff 表示不超时；设成会超时的值时，POLL 并不会被跳过，队列约 200 ms 后（最长约 950 ms）从 POLL 之前重新执行，所以硬件超时不能用 |
+| 活跃队列超过 16 时约 2.57 ms 的卡顿（E12 的卡顿，机制由 R1、R3 查清） | 每次调用多约 2.6 ms；组合使用时最容易触发：EP 16 个队列加 collective 收发各 8 个 | lane 加活跃预算（§3.2），创建时检查。上限按进程还是按卡算未知 |
+| 4/8 队列下的偶发长尾（2–20 ms，2–9% 的迭代） | 尾延迟 | 不是硬件或驱动本身的问题：不经过 torch 的 SDMA 测试里，2.4 万次队列启动没有一次超过 1 ms；amd-smi 的事件监听（GPU 0）没有记到队列驱逐；与引擎布局无关（R2、R3）。来源在真实算子的运行环境里，待查 |
 | ROCr SDMA 同进程互斥 | 必须先建 Registry；ROCr 退回 CU blit | 初始化顺序；长期共用 thunk（[08](08-research-opportunities.md)） |
+| Registry 之外的 SDMA 使用者（Primus-Turbo FlyDSL 融合 GEMM 的 `hipMemcpyBatchAsync` 投递） | `HSA_ENABLE_SDMA=0` 下这些拷贝改由占 CU 的 blit kernel 执行；打开 ROCr SDMA 时，它的队列不经过 Registry，会和 Zero 抢 KFD 的队列位（E06），是否计入 16 个活跃队列【未知】 | 改用 Runtime 的主机投递入口（E03） |
 | 跨进程共享队列位图 | 多 rank 同卡时预算冲突 | 预算按进程分摊；创建失败时报告，不静默降级 |
 | 两个 COPY 之间是否保序未知 | 依赖隐含顺序的协议可能出错 | 需要顺序时显式插 sync 包 |
-| 消费侧 acquire 缺失（现有代码） | 偶发读到旧数据 | 统一 `wait_acquire`；E15 |
+| 消费侧 acquire 缺失（现有代码） | 读到旧数据：E15 的常驻读者 87–93% 的轮次读到旧数据 | 统一 `wait_acquire`，单独提交修复 |
 | 同 grid tile 互等依赖派发顺序 | 驻留不足时死锁 | 写入契约；ZeroMoE 场景下要重新审视 |
 | 带宽数字与既有文档不一致 | 代价模型参数可能随驱动或固件变化 | 代价模型参数化；版本记录在 env.log |
 | 本研究只有单节点 4 卡 | 结论不覆盖更多 rank 或多节点 | 范围声明 |

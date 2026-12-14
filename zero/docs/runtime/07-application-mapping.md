@@ -10,6 +10,17 @@
 
 现状的细节见 [02](02-current-runtime-audit.md)，Runtime 的接口见 [06](06-proposed-runtime.md)。
 
+各使用者复用 Runtime 的哪个入口（06 §1），以及哪些部分留在算子里：
+
+| 使用者 | 用到的入口 | 留在算子里的部分 |
+| --- | --- | --- |
+| AG / RS / A2A | 静态计划（发送条目，加接收端的预投递等待），按信号判断完成 | chunk 划分、bank 布局、reduce |
+| Collective GEMM（Zero 的 HIP GEMM、Primus-Turbo 的 FlyDSL GEMM） | 静态计划：GEMM-RS、GEMM-A2A 的条目要等 tile 计数；两个 GEMM 钩子 | tile 顺序、epilogue；mainloop 不动 |
+| ZeroEP | 在 dispatch/combine kernel 里直接写包；到达计数和释放字用统一信号 | 路由、计数交换、slot/generation、扩容 |
+| ZeroMoE | 以上三者组合：EP 的写包、grouped GEMM 按 expert 的钩子、路由后在设备侧补全的计划 | expert 分组和顺序、top-k 加权求和 |
+
+所有使用者共用一套队列：默认一个 16 个队列的 lane，各算子在其中自己划分；会并发的算子放在不同 lane，所有 lane 合计不超过 16（06 §3.2）。
+
 ## Scenario A · ZeroEP
 
 **1. 现状**
@@ -21,7 +32,9 @@
 
 **2. 新 Runtime 怎么支持**
 
-- 每个 `(device, group, stream)` 一个 EP context，lease 8 个发送类队列（引擎 0..7；没有任何等待类队列存在时可以借 16 个，见 06 §3.2 的 E12 规则），`may_block = 0`。EP 的包在投递时数据已经就绪，不需要预投递等待。
+- 每个 `(device, group)` 一个 EP context，使用所在 lane 的全部 16 个队列。EP 的包在投递时数据已经就绪，不需要预投递等待。
+  - EP 受包速率和队列数限制，不受引擎数限制：P2 把它限制在 8 个队列（引擎 0..7）后慢了 13–37%，16 个队列放在 8 个引擎上则与基线相同。
+  - 和 collective 共用默认 lane 时，两者按 stream 序串行，各自都能用满 16 个队列。需要和另一 stream 上的 collective GEMM 并发时，EP 放进自己的 lane，队列数按配置减少。
 - post 块改用 `reserve → emit → commit`，EP 在 gfx1250 路径上的 5 个位点（`post.cuh` 2 个、两种架构共用的 `combine.cuh` 3 个）收敛为一个 commit。
 - 到达字改为 Runtime 的 Signal（ATOMIC 带 CPV，每个 signal 独占 cache line）。
 - ring 空间沿用 rptr 约定（EP 现在就是这种），不再需要第二套。
@@ -75,7 +88,9 @@ EP 本身不与 GEMM 融合；与 grouped GEMM 的衔接见 Scenario C。
 
 **2. 新 Runtime 怎么支持**
 
-- 一个 collective context。队列按 [06](06-proposed-runtime.md) §3.2 的类分配：AG-GEMM、A2A-GEMM 的队列里没有等待，属于发送类（S，引擎 0..7）；GEMM-RS 和 GEMM-A2A 的队列预投递了等待，属于等待类（W，引擎 8..15）。两类不能共用引擎（E12）。每个算子按形状键缓存一个静态计划。
+- 一个 collective context，在 lane 里自己划分队列：发送用前 8 个，接收和 GEMM-RS 那种先等后拷的条目用后 8 个。
+  - 收发是否共用引擎没有影响（R3），要守住的只有"同时活跃的队列不超过 lane 的大小"（06 §3.2）。
+  - 每个算子按形状缓存一个静态计划。
 - 条目的写法：
 
 | 算子 | 等待 | 拷贝 | 通知 |
@@ -86,7 +101,7 @@ EP 本身不与 GEMM 融合；与 grouped GEMM 的衔接见 Scenario C。
 | GEMM-A2A | 对端：本地计数 → notify；接收端：本地 flag → 从对端 bank 拉取 | 两个序列放在同一 context 的不同队列上（同一 lease 即可，不再需要两组 Poster） | — |
 
 - GEMM 侧改两处：
-  - `Schedule::wait` 改为调用 `zero_rt::wait_acquire(sig, target)`，补上 acquire（修复 AG/A2A-GEMM 的隐患，E15 验证）；
+  - `Schedule::wait` 改为调用 `zero_rt::wait_acquire(sig, target)`，补上 acquire（修复 AG/A2A-GEMM 的隐患；E15 中不加 acquire 时 87–93% 的轮次读到旧数据）；
   - epilogue 的计数改为调用 `signal_release`。
 - join 改为 `ctx.wait(stream, plan.done)`。只在需要完成信号的地方发 signal，不再每次投递都写 done FENCE。
 - stage 的生命周期：`ctx.retain(stage, until=plan.done)`。stage 仍由 torch 分配，只是不会在 SDMA 读完之前被复用。
@@ -112,10 +127,10 @@ EP 本身不与 GEMM 融合；与 grouped GEMM 的衔接见 Scenario C。
 | 项 | 方向 | 量级 |
 | --- | --- | --- |
 | 计划构建 | 一次性，按形状缓存，主机侧 | — |
-| launch | 与现在的 post kernel 相同；E11 证实后可以改为 IB 重放 | 待 E11 |
+| launch | 与现在的 post kernel 相同；几百个包以上的计划改为 IB 重放 | E11：投递 kernel 固定约 1.5 µs（直接写 ring 时 256 个包 3.8 µs、4096 个包 36 µs），首包多约 1.9 µs |
 | 去掉每次投递的 done FENCE | 每个队列每次投递省一个同步包 | 远端写后 ~4.5 µs 的队列占用（不一定在关键路径上） |
 | 消费侧 acquire | 每个对端 tile 多一次 agent-scope acquire | 小，但不是零，需要测 |
-| GEMM-RS 的阻塞队列 | 现在 8 个队列在 GEMM 期间都阻塞在 POLL 上 | 按 E04 初步数据可能使并发拷贝慢 ~1.5×；E09 确认后，计划构建器会限制同时阻塞的队列数 |
+| GEMM-RS 的阻塞队列 | 现在 8 个队列在 GEMM 期间都阻塞在 POLL 上 | E09：阻塞本身没有全局代价；这 8 个队列计入 lane 的活跃预算 |
 
 **6. 能否更低侵入**
 
@@ -128,6 +143,20 @@ EP 本身不与 GEMM 融合；与 grouped GEMM 的衔接见 Scenario C。
 - 消费方向（传输 → GEMM）：每个 chunk 的 launch 之前用 `hipStreamWaitValue64` 在 CP 上等 SDMA 的到达 signal。实测 SDMA 写后 ~2.2 µs 放行，不占 CU（[04](04-experiment-results.md) streamwait，08 候选 4）。
 
 代价是多次 launch 的开销和每个 chunk 的尾部效应，换来 GEMM 零修改。
+
+**7. Primus-Turbo 的 FlyDSL 融合 GEMM**
+
+- `primus_turbo/flydsl/fused_collective_gemm/gfx1250/` 里的 GEMM kernel 是用 FlyDSL（Python DSL）写的，有两条投递路径：
+  - `zero_collective_gemm.py` 走 Zero 的 HIP 后端（`get_zero_pusher`），GEMM 侧按地址等 flag、加计数器；
+  - `sdma.py` 自己做主机侧投递：用 `hipMemcpyBatchAsync` 走 ROCr，用 `hipStreamWaitValue64` 等计数器，epoch 在主机上。
+- 两件事说明信号约定必须写成与语言无关的内存级约定（06 §1），而不只是 C++ 头文件：
+  - FlyDSL kernel 不能包含 C++ 头文件；
+  - 它们只依赖信号的地址、位宽、`≥` 语义和 release/acquire 规则。
+- `sdma.py` 是 Registry 之外的 SDMA 使用者（06 §9）：
+  - 在 `HSA_ENABLE_SDMA=0` 下，这些拷贝改由占 CU 的 blit kernel 执行；
+  - 打开 ROCr SDMA 时，它的队列不经过 Registry。
+
+  它应该改用 Runtime 的主机投递入口和设备侧 epoch。这一项在计划层完成之后做。
 
 ## Scenario C · ZeroMoE（规划中，未实现）
 
@@ -180,7 +209,7 @@ ZeroEP 的路由、计数交换和 slot 协议；Zero GEMM tile；Runtime 的 wr
 **5. 额外开销**
 
 - 信号数量：(源 × expert 组) 个远端信号，需要按批控制，见上文的估算。
-- combine 的动态计划同时有多个队列处于阻塞等待状态，受全局阻塞预算约束（E09）。
+- combine 的动态计划同时有多个队列处于阻塞等待状态。E09 证明阻塞本身没有全局代价，但它们计入 16 个活跃队列，要和同一时段的 dispatch 一起放进 lane 的预算（06 §3.2）。
 - 接收端按 expert 分段写入，可能需要改变 staging 布局：从按源排列改为按 expert 排列，这是算子协议的变化。
 - 现有"wait 阶段 CU 忙等"可以被 GEMM tile 的按需等待替代：等待从整个传输期间缩短到 tile 开始前。
 
@@ -196,5 +225,15 @@ ZeroEP 的路由、计数交换和 slot 协议；Zero GEMM tile；Runtime 的 wr
 
 - Runtime 的 signal 和动态计划；
 - grouped GEMM 上的两个钩子，或者按 expert 组拆分 launch。
+
+"动态计划"在 Runtime 里就是"设备侧补全的计划"（06 §1 的第三级）：
+
+- 主机按最大容量建好计划模板，包括每个 expert 组一个条目序列：等待、拷贝、通知。
+- 路由完成后，一个小 kernel 把行数、地址和 target 补进 IB。
+- 再用一个 INDIRECT 包重放，投递成本与计划大小无关（E11）。
+
+这样 EP 的设备侧写包和 collective 的静态计划，在 MoE 里合成一种形态，不需要第三套投递路径。
+
+仓库里还有一个相关但独立的实现：`benchmark/ops/training/bench_mega_moe_gfx1250.py` 测的 FlyDSL 融合 Mega MoE（dispatch + GEMM、GEMM + combine）。它有自己的对称内存（`primus_turbo/flydsl/mega/*/symm_buffer.py`），对端拷贝不经过 Zero Runtime。要不要让它复用 Runtime，等 ZeroMoE 原型的结果出来再看。
 
 最大的未知是 expert 级流水的实际收益：要看真实路由分布下各 expert 的到达时间差，以及 GEMM 能否用早到的 expert 填满 CU。这需要一个原型来测量，见 [09](09-implementation-roadmap.md)。

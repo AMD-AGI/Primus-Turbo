@@ -28,6 +28,14 @@
 
 **退出条件**：[06](06-proposed-runtime.md) 中标注"待 E0x"的默认值全部确定，或者明确记录为仍然未知并给出原因。
 
+**进度（2026-12-14）**：完成。E08–E18 和追加的 R1–R3 都已运行，结果在 [04](04-experiment-results.md)，06 中的默认值已更新。对设计影响最大的三项：
+
+- R1、R3：卡顿来自活跃队列超过 16，取消按收发分引擎，改为 lane 加活跃预算（见下面 P2 的修正）；
+- E09：阻塞本身没有全局代价，取消 `may_block`；
+- E15：消费侧必须 acquire。
+
+仍然未知的三项见 [03](03-experiment-plan.md) 第二批开头。
+
 ## P1 · 硬件抽象层与统一投递（行为不变）
 
 交付：
@@ -57,6 +65,7 @@
 - 静态验证：gfx1250 构建的 52 个 kernel 的 VGPR/SGPR/LDS/scratch 与改动前逐项相同；投递 kernel 的反汇编只有寄存器重命名和调度差异（指令数 ±2，end 改由各线程在 barrier 前算出，少了 barrier 后的 LDS 读）；gfx950 编译通过。
 - 待 GPU：`zero/tests` 与 EP、collective、collective GEMM 基准（改动前后对比）；两项正确性修复。
 - 第一项修复（`put_atomic_add64` 设置 CPV）改为先跑 E18：按 ROCr 在 gfx12.5 上的包布局，ATOMIC 没有 CPV 位，Zero 现在的编码已经是 scope = SYS，置位 24 是写 temporal hint；反倒是 FENCE、POLL 和 ROCr 的写法不同（02 §7 第 2 条）。E18 的结果决定改哪个包、怎么改。
+- 2026-12-14：GPU 验证通过，P1 的性能与基线相同（EP、collective；T=1024 有一次长尾）。E18 显示四种编码没有可观测差别，第一项修复取消，编码不改。E15 证实第二项修复（AG-GEMM、A2A-GEMM 消费侧加 acquire）必要，单独提交。
 
 ## P2 · QueueRegistry、Lease、Context
 
@@ -88,6 +97,24 @@
 - 静态验证：gfx1250 构建的 52 个 kernel 的资源与 P1 相同（只改了主机侧）；gfx950 编译通过。
 - 待 GPU：上述测试；EP 8 队列（S 引擎）对比原 16 队列的基准；GEMM-RS（W poster）与 collective 基准对比。EP 的 `kPostWin` 是按 16 个队列调的，需要重新确认。
 
+**GPU 验证与修正（2026-12-14）**：
+
+- GPU 验证：P2 测试通过。
+- 性能：EP 默认 8 个队列比基线慢 13–37%；16 个队列放在 8 个 S 引擎上与基线相同。所以 EP 受队列数限制，不受引擎数限制。
+- R1、R3 推翻了按类分引擎的依据：E12 的卡顿来自活跃队列超过 16，与收发是否共用引擎无关（06 §3.1）。
+- 修正后的交付（替换上面的分类和 `may_block`）：
+  - **lane**（06 §3.2）：一组独占的队列，带名字和设备侧游标。同一 lane 上的投递串行，换 stream 时用 event 等待，即现在的 `Lease::order`。
+  - **活跃预算**：所有 lane 的队列数之和不超过 16，创建时检查，超出报错。默认一个 16 个队列的 lane。
+  - 删除按引擎区间分类（S 0..7、W 8..15）和 W 队列预算；队列分散到 16 个引擎上，每引擎 1 个。
+  - EP 默认恢复 16 个队列。
+  - collective 在 lane 里自己划分队列：send 用前 8 个，receive 和 gated 用后 8 个。
+  - EP 与 collective 共用同一个 lane 需要统一的 ring 空间约定，collective 的 done FENCE 要先去掉。在那之前，两者各用自己的 lane，默认各 8 个，或者在 EP 不与 collective 同时存在时给 EP 16 个。具体按训练步里的实测选。
+- 验证：
+  - EP 16 个队列的基准回到基线；
+  - 两个 lane 合计超过 16 时报错；
+  - EP 与 collective 在不同 stream 上并发时没有 2.5 ms 的卡顿；
+  - 训练步时间不劣于基线。
+
 ## P3 · Signal、静态计划、Push/Xfer 合并
 
 交付：
@@ -96,9 +123,10 @@
 - GEMM-RS 的相等比较改为 `≥`（修复永久挂起风险）。
 - 去掉每次投递的 done FENCE：ring 空间统一用 rptr，完成只用显式 signal。
 - `ctx.retain(tensor, until=signal)`，覆盖 GEMM-RS 每次调用分配的 stage。
-- 计划构建器：Item + Policy（`per_link`、`blocks`、`order_rot`、轮转）；构建时检查无环、阻塞预算、ring 容量。按形状缓存。
+- 计划构建器：Item + Policy（`per_link`、`blocks`、`order_rot`、轮转）；构建时检查无环、同时活跃的队列不超过 lane、ring 容量。按形状缓存。默认的块和信号粒度按 E10 的实测（06 §8）。
 - Push 和 Xfer 合并到同一套 Item 投递，删除平行实现。
-- E11 结论为正时，`launch` 改为补丁 + INDIRECT。
+- 几百个包以上的计划，`launch` 改为补丁 + INDIRECT（E11）。
+- 去掉 done FENCE 之后，EP 和 collective 可以共用同一个 lane（06 §3.2 第 6 条）。
 - 对称注册的销毁带 barrier，被计划引用时禁止销毁。
 
 验证：
@@ -127,7 +155,23 @@
 | ZeroMoE expert 级流水（dispatch + GEMM1；GEMM2 + combine） | dispatch → 全量等待 → grouped GEMM → combine | MoE 层时间；各 expert 到达时间分布；信号数量的开销 |
 | 候选 2：按模型选块大小和队列数 | 现有手调参数 | 小块流水的有效带宽 |
 
-**最终验证**：任何被采纳的性能改动，都要在真实 LLM 训练步（例如 Primus-Turbo 的 MoE 模型配置）中确认端到端收益，而不只是在单算子基准上。
+**最终验证**：任何被采纳的性能改动，都要在真实 LLM 训练步中确认端到端收益，而不只是在单算子基准上。
+
+- 训练步基线：`zero/docs/ep-buffer/bench_moe_ep.py`。它是按 Primus 训练方式搭的 DSV3 结构 MoE 层堆叠，EP4，测一次前向加反向的完整步时间，主要覆盖 EP。
+- collective GEMM 还没有端到端训练脚本，这部分暂时只有算子级基准，结论里要写明这个缺口。
+
+## 2026-12-14 起的安排（4×MI455X，3–4 天独占）
+
+优先级依次是：研究（队列机制）、真实训练步上的收益、生产可用。
+
+| 天 | 内容 |
+| --- | --- |
+| 1 | 队列机制研究（R1–R3）；离线分析 E08–E18；P0 结论写入文档 |
+| 2 | P2 修正（lane、活跃预算、EP 16 个队列）；acquire 的正确性修复；训练步基线 |
+| 3 | 计划层中和训练步相关的部分：去掉 done FENCE、统一 Signal、设备侧 epoch。每项都在训练步里测 |
+| 4 | 计划构建器和 IB、合并 Push/Xfer；文档与研究结论 |
+
+范围：基础层和计划层（06 §1）。设备侧补全的计划和 FlyDSL 主机投递的迁移只出设计。
 
 ## 范围外（本路线不做）
 

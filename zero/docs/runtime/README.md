@@ -9,16 +9,25 @@
 3. **依赖驱动执行在硬件上可行**。POLL、WAIT-SIGNAL 拷贝、COND_EXE、INDIRECT IB、间接地址拷贝都能在用户队列上工作；预投递的 SDMA 链跨卡推进不需要 CU。边界：
    - 没有分支、循环、多地址等待；
    - POLL 没有可用的超时；
-   - 会预投递等待的队列不能和纯发送队列共用引擎：真实 AG/A2A 里收发共用引擎时每次调用多 ~2.7 ms（E12），机制未查清；
-   - 同时阻塞的队列有全局代价（初步：4–6 个阻塞队列使其他引擎上的拷贝慢 ~1.5×）。
+   - **一个进程同时最多 16 个活跃队列**（R1、R3）：
+     - 活跃指有没执行完的包，阻塞在 POLL / WAIT-SIGNAL 上的也算；
+     - 超出时多出的队列要等约 2.57 ms 的轮转，E12 在真实 AG/A2A 上的卡顿就是这个原因；
+     - 不超过 16 时，收发是否共用引擎对中位数没有影响（R3）；
+   - 阻塞本身没有全局代价（E09，0–12 个阻塞队列）。
 4. **反方向也不需要 CU 自旋**：`hipStreamWaitValue64` 可以在 SDMA 写 flag 后 ~2.2 µs 内放行一个未修改的 kernel。这为"GEMM 零修改的 chunk 级重叠"提供了依据。
 5. **SDMA payload 对 GEMM 的干扰在噪声到 ~3% 之间**（FP8 大 M 形状最敏感）。但"整个通信操作不占 CU"不成立：投递、reduce、消费端等待仍然需要 CU 或 CP。
 6. **现有 Zero 已经实现了 tile 级依赖驱动传输**（collective GEMM）。它的问题是：
    - 9 个手写 doorbell 位点、两套 ring 约定、五种完成信号；
    - 没有资源仲裁；
    - 契约隐患：相等比较的 POLL、缺失的 acquire、无 barrier 的销毁。
-7. **推荐方案 B**：统一 Runtime 管理资源（独占 lease / context），以静态计划为主，EP 保留设备侧动态投递。**不推荐全局动态调度器**：它最主要的收益来源（跨引擎带宽均衡）在这块硬件上不存在，反而会增加延迟、占用 CU，并破坏预投递链。
-8. **统一 Runtime 的性能收益目前没有被证明**。它在组合性和正确性上的收益是明确的；性能项（去掉每次投递的 done FENCE、阻塞预算、去掉 EP 忙等、chunk 级外部 GEMM 重叠）要用第二批实验和原型来测量。
+7. **推荐方案 B**：统一 Runtime 管理资源（独占的队列组 lane / context），以静态计划为主，EP 保留设备侧动态投递。**不推荐全局动态调度器**：它最主要的收益来源（跨引擎带宽均衡）在这块硬件上不存在，反而会增加延迟、占用 CU，并破坏预投递链。
+   - Runtime 的定位是 SDMA 传输底座加统一的同步约定，不是通信库（06 §1）。
+   - 它对外有三个入口：设备侧写包、静态计划、GEMM 钩子与 CP 等待。collective、collective GEMM、EP、MoE 都通过这三个入口复用它（07）。
+8. **统一 Runtime 的性能收益目前没有被证明**。它在正确性和组合性上的收益是明确的：
+   - 消费侧缺失的 acquire 会读到旧数据（E15）；
+   - 组合使用时活跃队列会超过 16。
+
+   性能项（去掉每次投递的 done FENCE、IB 重放、去掉 EP 忙等、chunk 级外部 GEMM 重叠）要在真实训练步里测量。
 
 ## 文档
 
@@ -26,7 +35,7 @@
 | --- | --- |
 | [01-mi455x-hardware.md](01-mi455x-hardware.md) | 硬件机制：引擎/队列、packet 能力、内存序、代价模型、能力矩阵 |
 | [02-current-runtime-audit.md](02-current-runtime-audit.md) | 现有 Zero 的 9 个算子调用链、资源、技术债核实、对统一 Runtime 的启示 |
-| [03-experiment-plan.md](03-experiment-plan.md) | 实验工具、E01–E07（已做）、E08–E17（待做） |
+| [03-experiment-plan.md](03-experiment-plan.md) | 实验工具、E01–E07、第二批 E08–E18 与 R1–R3（都已完成） |
 | [04-experiment-results.md](04-experiment-results.md) | 实验结果与结论，与既有数据的差异 |
 | [05-architecture-options.md](05-architecture-options.md) | A / B / C 三种架构的比较与选择依据 |
 | [06-proposed-runtime.md](06-proposed-runtime.md) | 推荐设计：分层、队列/引擎归属、API 草案、内存序、依赖与推进、内存管理、代价模型、风险 |
@@ -52,11 +61,14 @@
 | --- | --- |
 | `sdma_probe.cu` | 独立的 hsakmt 微基准，覆盖 E01–E04、E06、E07 和 streamwait |
 | `gemm_interference.py` | E05 |
-| `queue_limit.py` | E12（需要已构建的 `primus_zero`，4 卡 torchrun） |
-| `run_first_batch.sh` | 一键运行全部阶段 |
-| `summarize.py` | 生成 04 中的表格 |
+| `queue_limit.py` | E12、R3（需要已构建的 `primus_zero`，4 卡 torchrun） |
+| `op_cu_cost.py` | E13（4 卡 torchrun，torch.profiler） |
+| `run_first_batch.sh` | 一键运行第一批 |
+| `run_second_batch.sh` | 第二批 E08–E18 |
+| `run_queue_research.sh` | R1–R3 |
+| `summarize.py` | 生成 04 中第一批的表格 |
 
-原始日志、环境信息和每条命令都在 `zero/benchmark/runtime/results/mi455x-20261213/`。
+原始日志、环境信息和每条命令在 `zero/benchmark/runtime/results/mi455x-20261213/`（第一批、E12）和 `results/mi455x-20261214/`（第二批、R1–R3）。
 
 ```bash
 # in the container, from zero/
