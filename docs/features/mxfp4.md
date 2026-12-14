@@ -101,6 +101,7 @@ run on the optimizer's FP32 shard, between steps:
 | `use_gradient_sr` | `False` | Quantize gradients with stochastic rounding. |
 | `scale_rounding_mode` | `0` | Bias of the E8M0 scale exponent: 0 = half ULP, 1 = one ULP, 2 = three-eighths ULP ([arXiv:2607.24377](https://arxiv.org/abs/2607.24377)). |
 | `use_preshuffle` | `False` | Keep operands and scales in AITER's shuffled layout. Not accepted by `mlp_fp4` / `grouped_mlp_fp4`. |
+| `default_backend` | `None` | The backend `gemm_fp4` tries first for its forward and backward GEMMs: `BackendType.AITER`, `HIPBLASLT` or `FLYDSL`. `None` keeps today's default (AITER with `use_preshuffle=True`, otherwise HIPBLASLT). A default, not a pin: `set_gemm_backend()` / `PRIMUS_TURBO_GEMM_BACKEND` and auto-tune still take precedence, and a shape the backend cannot run falls back. `HIPBLASLT` or `FLYDSL` with `use_preshuffle=True` raises (the preshuffled scales are AITER's layout). Read by `gemm_fp4` only: `grouped_gemm_fp4`, `mlp_fp4` and `grouped_mlp_fp4` raise `ValueError` when it is set. |
 
 The format (`E2M1_X2`), granularity (`MX_BLOCKWISE`), scale type (`E8M0`) and block size (32) are
 the only supported values; other values raise.

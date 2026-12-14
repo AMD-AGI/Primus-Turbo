@@ -68,6 +68,13 @@ def _fp4_recipes(preshuffle: bool, gradient_sr: bool) -> dict:
 _FP4_RECIPES = {(p, sr): _fp4_recipes(p, sr) for p in (False, True) for sr in (False, True)}
 
 
+def _fp4_gemm_backend(config: Float4QuantConfig) -> int:
+    """The ``BackendType`` value ``gemm_fp4``'s GEMMs try first: ``config.default_backend``, else AITER
+    for preshuffled operands and HIPBLASLT otherwise."""
+    builtin = BackendType.AITER if config.use_preshuffle else BackendType.HIPBLASLT
+    return (config.default_backend or builtin).value
+
+
 def _bgrad_gemm_fp4_impl_wrapper(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
@@ -216,7 +223,7 @@ class FP4GemmMXFunction(torch.autograd.Function):
             out_dtype,
             False,
             granularity=config.granularity.value,
-            default_backend=(BackendType.AITER if preshuffle else BackendType.HIPBLASLT).value,
+            default_backend=_fp4_gemm_backend(config),
             preshuffled=preshuffle,
             allow_narrow_n_tile=not config.use_contention_aware_launch,
         )
@@ -242,7 +249,7 @@ class FP4GemmMXFunction(torch.autograd.Function):
         grad_out = grad_out.view(grad_out.shape[0], -1).contiguous()
 
         preshuffle = ctx.config.use_preshuffle
-        default_backend = (BackendType.AITER if preshuffle else BackendType.HIPBLASLT).value
+        default_backend = _fp4_gemm_backend(ctx.config)
 
         recipes = _FP4_RECIPES[(preshuffle, bool(ctx.config.use_gradient_sr))]
         grad_out_scaling_recipe, grad_out_t_scaling_recipe = recipes["g"], recipes["g_t"]

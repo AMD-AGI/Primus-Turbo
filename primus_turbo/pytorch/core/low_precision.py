@@ -275,8 +275,26 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
         return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0
 
 
+# The backends ``gemm_fp4`` registers: ``Float4QuantConfig.default_backend`` is one of them.
+MXFP4_DEFAULT_BACKENDS = (BackendType.AITER, BackendType.HIPBLASLT, BackendType.FLYDSL)
+
+
 @dataclass(unsafe_hash=True)  # hashable so it can be an opaque custom-op argument
 class Float4QuantConfig(metaclass=_OpaqueMeta):
+    """MXFP4 quantization settings.
+
+    ``default_backend`` (opt-in, ``None`` keeps ``gemm_fp4``'s built-in default: AITER when
+    ``use_preshuffle`` is set, otherwise HIPBLASLT): the backend ``gemm_fp4`` tries first for
+    every GEMM it runs, forward and backward. It is a default, not a pin: a backend set with
+    ``set_gemm_backend()`` / ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still takes
+    precedence, and a shape the backend cannot run falls back to another one as any default
+    does. Only ``gemm_fp4`` reads it: ``grouped_gemm_fp4``, ``mlp_fp4`` and ``grouped_mlp_fp4``
+    choose their own backends and raise ``ValueError`` when it is set (as the grouped FP8 ops do
+    for ``Float8QuantConfig.default_backend``), so a shared config cannot silently ignore it.
+    ``use_preshuffle=True`` accepts ``AITER`` (or ``None``) only: the preshuffled scales are
+    AITER's layout, which hipBLASLt and FlyDSL always refuse.
+    """
+
     format: Format = Format.E2M1_X2
     granularity: ScalingGranularity = ScalingGranularity.MX_BLOCKWISE
     strategy: ScalingStrategy = ScalingStrategy.DYNAMIC
@@ -294,6 +312,7 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
     # Same bits either way; the other backends ignore it. The Flux P3 variant has no narrow N
     # tile; both options are ignored there.
     use_contention_aware_launch: bool = False
+    default_backend: Optional[BackendType] = None
 
     def __fx_repr__(self) -> Tuple[str, dict]:
         return _quant_config_fx_repr(self)
@@ -309,6 +328,19 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
         )
         assert self.format == Format.E2M1_X2, "Format must be E2M1_X2 for Float4QuantConfig"
         assert self.scale_rounding_mode in (0, 1, 2), "scale_rounding_mode must be 0, 1, or 2"
+        if self.default_backend is not None and not isinstance(self.default_backend, BackendType):
+            raise ValueError(f"default_backend must be a BackendType or None, got {self.default_backend!r}")
+        if self.default_backend is not None and self.default_backend not in MXFP4_DEFAULT_BACKENDS:
+            raise ValueError(
+                f"Float4QuantConfig default_backend must be None or one of "
+                f"{[b.name for b in MXFP4_DEFAULT_BACKENDS]}, got {self.default_backend!r}"
+            )
+        if self.use_preshuffle and self.default_backend in (BackendType.HIPBLASLT, BackendType.FLYDSL):
+            raise ValueError(
+                f"Float4QuantConfig default_backend={self.default_backend.name} cannot be combined with "
+                "use_preshuffle=True: the preshuffled operands are in AITER's layout, which "
+                "hipBLASLt and FlyDSL always refuse"
+            )
 
         mx_support_scale_dtype = ScaleDtype.E8M0
         assert self.scale_dtype == mx_support_scale_dtype, (
