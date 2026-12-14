@@ -106,6 +106,60 @@ run on the optimizer's FP32 shard, between steps:
 The format (`E2M1_X2`), granularity (`MX_BLOCKWISE`), scale type (`E8M0`) and block size (32) are
 the only supported values; other values raise.
 
+### MXFP8 forward with an MXFP4 backward
+
+`gemm_fp8` can keep its MXFP8 forward and run the two backward GEMMs (dgrad and wgrad) in MXFP4:
+
+```python
+from primus_turbo.pytorch.core.low_precision import (
+    Float4QuantConfig, Float8QuantConfig, Format, ScaleDtype, ScalingGranularity,
+)
+
+config = Float8QuantConfig(
+    granularity=ScalingGranularity.MX_BLOCKWISE, block_size=32, scale_dtype=ScaleDtype.E8M0,
+    dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2,
+    fp4_backward=Float4QuantConfig(use_gradient_sr=True),  # optional; None = Float4QuantConfig()
+)
+c = turbo.ops.gemm_fp8(a, b, trans_b=True, config=config)  # a [M, K], b [N, K]
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `dgrad_format`, `wgrad_format` | `None` | `None`: the backward runs in the forward's format. `Format.E2M1_X2`: MXFP4. Only with `MX_BLOCKWISE`, both must be equal, and `format=HYBRID` is refused (its E5M2 gradients would be ignored). |
+| `fp4_backward` | `None` | The `Float4QuantConfig` of the MXFP4 backward: gradient stochastic rounding, scale rounding, preshuffle and `default_backend`. Only with an `E2M1_X2` backward format. |
+
+The backward is `gemm_fp4`'s own: the same recipes (RHT on the activation's columns, 2-D weight blocks, the
+gradient's stochastic rounding) and the same kernels, so the gradients are `gemm_fp4`'s bytes. The forward
+quantizes each operand once into an MXFP8 row copy for the GEMM and an MXFP4 column copy, and only the
+MXFP4 copies are kept for backward. The op raises where MXFP4 is not supported instead of falling back to an
+MXFP8 backward (on gfx942 through the MXFP8 support assert).
+
+Constraints of this mode:
+
+- Operands are plain `bfloat16` / `float16` tensors, as for `gemm_fp4` (the all-MXFP8 path also takes `float32`),
+  and not `QuantizedTensor`. They must be contiguous: like `gemm_fp4` (and unlike the all-MXFP8 path, which copies), the op
+  raises on a non-contiguous operand instead of copying it.
+- `Float8QuantConfig.default_backend` covers the forward GEMM only; the backward GEMMs read
+  `fp4_backward.default_backend`.
+- `K` is a multiple of 32 (checked by the quantizer), `M` a multiple of 16 (no MXFP4 GEMM backend runs the backward
+  otherwise) and `N` a multiple of 32 (the gradient quantizer works in blocks of 32 along it). `M` and `N` are
+  checked in forward when a gradient is needed, so a shape such as `M = 1000` or `N = 272` raises `ValueError`
+  there and not in backward; under `torch.no_grad()` or when no input requires a gradient, the check is not
+  applied. The remaining limits are the MXFP4 backends' own, as in `gemm_fp4`: a shape `gemm_fp4` cannot run
+  fails in the backward with "No compatible backend".
+- Size limit: `x` (`M * K`) and the gradient (`M * N`) must each have fewer than 2**31 elements, because the MXFP4
+  kernels index a whole operand with int32. Checked in forward (same conditions as above), with either
+  `use_preshuffle` value: a larger call raises `ValueError` before any kernel runs. There is no setting that avoids
+  it; split the micro-batch (fewer tokens per call). For example `M = 131072` with `K = 16384` is refused and
+  `M = 130048` is accepted.
+- Only the dense `gemm_fp8` reads these fields. `grouped_gemm_fp8` and `grouped_mlp_fp8` raise `ValueError` for a
+  config that sets them, so a config shared with grouped layers cannot give MXFP4 gradients on dense layers and
+  MXFP8 on experts.
+- `gemm_fp4` and this path skip a gradient that autograd does not need (a frozen weight or input). With
+  `fuse_bgrad_accum_pattern="megatron"`, a weight with `requires_grad=False` that carries `main_grad` is still
+  flagged `grad_added_to_main_grad` in forward, but its `main_grad` is no longer accumulated into (it was
+  before, in `gemm_fp4`).
+
 ### Gradient accumulation into `main_grad`
 
 `fuse_bgrad_accum_pattern="megatron"` (`gemm_fp4`, `grouped_gemm_fp4`) and
