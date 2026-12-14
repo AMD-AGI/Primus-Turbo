@@ -17,6 +17,7 @@ import torch
 from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import (
     DENSE,
     GROUPED_M,
+    SCHED_P384,
     VARIABLE_K,
     pick_config,
     pick_grouped_config,
@@ -265,72 +266,77 @@ def test_grouped_gemm_mxfp8_variable_k(G, N, kinds):
         check()
 
 
-# Kimi K3.1 Pro's routed experts: 224 local experts (896 at EP 4), fc1 (6144, 3584), fc2 (3584, 3072), 293 / 585 /
-# 1170 rows per expert at micro-batch 1 / 2 / 4, the tuned configs of ``pick_grouped_config``.
+# The routed experts with tuned configs in ``pick_grouped_config``, at micro-batch 1 / 2 / 4: Kimi K3.1 Pro's 224
+# local experts (896 at EP 4), fc1 (6144, 3584), fc2 (3584, 3072), 293 / 585 / 1170 rows per expert; MiniMax-M3's 32
+# local experts, fc1 (6144, 6144), fc2 (6144, 3072), 512 / 2048 rows per expert (1024 rows take the rule's pick).
 KIMI_G = 224
 KIMI_LINEARS = ((6144, 3584), (3584, 3072))
 KIMI_ROWS = (293, 585, 1170)
+MINIMAX_G = 32
+MINIMAX_LINEARS = ((6144, 6144), (6144, 3072))
+MINIMAX_ROWS = (512,)
 
 
-def _kimi_kernels():
-    """{constexprs: (mode, config, N, K / out rows, rows per expert)}: the distinct kernels the Kimi configs
-    compile to, each with the smallest whole-tile N (variable-K: and out rows) that compiles to the production
-    call's constexprs. Grouped-M K is cut to 1024 (8 K steps: past the slot ring, so the refills carry over to the
-    next tile)."""
+def _table_kernels(G, linears, all_rows, k):
+    """[(mode, config, N, K / out rows, rows per expert)]: the distinct kernels (by constexprs) the configs of G
+    experts' ``linears`` compile to at ``all_rows``, each with the smallest whole-tile N (variable-K: and out rows)
+    that compiles to the production call's constexprs. Grouped-M K is cut to ``k`` K steps of 128, past the slot
+    ring, so the refills carry over to the next tile (a multiple of 3 for the 256 x 384 tiles: whole revolutions of
+    their 3 slots, as in production)."""
     kernels = {}
-    for rows in KIMI_ROWS:
-        for n_out, k_in in KIMI_LINEARS:
+    for rows in all_rows:
+        for n_out, k_in in linears:
             for N, K in ((n_out, k_in), (k_in, n_out)):  # fwd, dgrad
-                cfg = pick_grouped_config(GROUPED_M, N, K, True, KIMI_G * rows, G=KIMI_G)
-                const = KM.constexprs(GROUPED_M, cfg, KIMI_G * rows, N, KIMI_G, False, False, False)
+                cfg = pick_grouped_config(GROUPED_M, N, K, True, G * rows, G=G)
+                const = KM.constexprs(GROUPED_M, cfg, G * rows, N, G, False, False, False)
                 n = next(
                     t * 256
                     for t in range(1, N // 256 + 1)
-                    if KM.constexprs(GROUPED_M, cfg, 0, t * 256, KIMI_G, False, False, False) == const
+                    if KM.constexprs(GROUPED_M, cfg, 0, t * 256, G, False, False, False) == const
                 )
-                kernels.setdefault(const, (GROUPED_M, cfg, n, 1024, rows))
+                kernels.setdefault(const, (GROUPED_M, cfg, n, k * 128, rows))
             # wgrad into [G, n_out, k_in] over the column copies' 128-padded tokens (the table's rows: T // G)
-            T = KIMI_G * (-(-rows // 128) * 128)
-            cfg = pick_grouped_config(VARIABLE_K, k_in, T, True, n_out, G=KIMI_G)
-            const = KM.constexprs(VARIABLE_K, cfg, n_out, k_in, KIMI_G, True, False, False)
+            T = G * (-(-rows // 128) * 128)
+            cfg = pick_grouped_config(VARIABLE_K, k_in, T, True, n_out, G=G)
+            const = KM.constexprs(VARIABLE_K, cfg, n_out, k_in, G, True, False, False)
             m, n = next(
                 (mt * 256, nt * 256)
                 for mt in range(1, n_out // 256 + 1)
                 for nt in range(1, k_in // 256 + 1)
-                if KM.constexprs(VARIABLE_K, cfg, mt * 256, nt * 256, KIMI_G, True, False, False) == const
+                if KM.constexprs(VARIABLE_K, cfg, mt * 256, nt * 256, G, True, False, False) == const
             )
             kernels.setdefault(const, (VARIABLE_K, cfg, n, m, rows))
-    return kernels
+    return sorted(kernels.values(), key=lambda c: (c[0], c[4], c[2], c[3], c[1]))
 
 
-KIMI = sorted(_kimi_kernels().values(), key=lambda c: (c[0], c[4], c[2], c[3])) if is_gfx1250() else []
+KIMI = _table_kernels(KIMI_G, KIMI_LINEARS, KIMI_ROWS, 8) if is_gfx1250() else []
+MINIMAX = _table_kernels(MINIMAX_G, MINIMAX_LINEARS, MINIMAX_ROWS, 12) if is_gfx1250() else []
 
 
-def _kimi_lens(rows, seed):
-    """224 ragged row counts around ``rows``: every 7th expert empty, every 13th one row, the rest 0.25 to 1.75
-    times ``rows``."""
+def _table_kernel_ids(kernels):
+    return [
+        f"{('vark', 'grouped')[c[0] == GROUPED_M]}{c[4]}_t{c[1].tile_m}x{c[1].tile_n}_c{c[1].cluster_m}x"
+        f"{c[1].cluster_n}{'_p' * c[1].persist}_x{c[1].sched:x}_n{c[2]}_{'mk'[c[0] == GROUPED_M]}{c[3]}"
+        for c in kernels
+    ]
+
+
+def _ragged_lens(G, rows, seed):
+    """G ragged row counts around ``rows``: every 7th expert empty, every 13th one row, the rest 0.25 to 1.75 times
+    ``rows``."""
     g = torch.Generator().manual_seed(seed)
-    lens = ((torch.rand(KIMI_G, generator=g) * 1.5 + 0.25) * rows).round().int().tolist()
-    for e in range(0, KIMI_G, 7):
+    lens = ((torch.rand(G, generator=g) * 1.5 + 0.25) * rows).round().int().tolist()
+    for e in range(0, G, 7):
         lens[e] = 0
-    for e in range(3, KIMI_G, 13):
+    for e in range(3, G, 13):
         lens[e] = 1
     return lens
 
 
-@pytest.mark.parametrize(
-    "mode, cfg, N, km, rows",
-    KIMI,
-    ids=[
-        f"{('vark', 'grouped')[c[0] == GROUPED_M]}{c[4]}_t{c[1].tile_m}_n{c[2]}_{'mk'[c[0] == GROUPED_M]}{c[3]}"
-        for c in KIMI
-    ],
-)
-def test_grouped_gemm_mxfp8_kimi(mode, cfg, N, km, rows):
-    """Every kernel the Kimi K3.1 Pro configs compile to, at its production constexprs: 224 ragged experts (empty
-    ones, one row, partial tiles; wgrad: odd counts of 128 tokens), bitwise against the exact result in a guarded
-    out, and again bit for bit into a NaN-filled out."""
-    lens = _kimi_lens(rows, seed=rows + N + km)
+def _run_table_kernel(G, mode, cfg, N, km, rows):
+    """G ragged experts (empty ones, one row, partial tiles; wgrad: odd counts of 128 tokens) through one kernel,
+    bitwise against the exact result in a guarded out, and again bit for bit into a NaN-filled out."""
+    lens = _ragged_lens(G, rows, seed=rows + N + km)
     if mode == GROUPED_M:
         a, sa, b, sb, offs, offs_p, ref = _grouped(lens, N, km, seed=rows)
 
@@ -344,7 +350,7 @@ def test_grouped_gemm_mxfp8_kimi(mode, cfg, N, km, rows):
         def call(out):
             return grouped_gemm_mxfp8_variable_k_gfx1250(a, sa, b, sb, offs, out=out, config=cfg)
 
-        shape = (KIMI_G, km, N)
+        shape = (G, km, N)
     out, check = _guarded(shape, BF16)
     call(out)
     _eq(out, ref)
@@ -353,6 +359,28 @@ def test_grouped_gemm_mxfp8_kimi(mode, cfg, N, km, rows):
     call(again)
     assert torch.equal(again, out)
     check()
+
+
+@pytest.mark.parametrize("mode, cfg, N, km, rows", KIMI, ids=_table_kernel_ids(KIMI))
+def test_grouped_gemm_mxfp8_kimi(mode, cfg, N, km, rows):
+    """Every kernel the Kimi K3.1 Pro configs compile to, at its production constexprs (224 experts)."""
+    _run_table_kernel(KIMI_G, mode, cfg, N, km, rows)
+
+
+@pytest.mark.parametrize("mode, cfg, N, km, rows", MINIMAX, ids=_table_kernel_ids(MINIMAX))
+def test_grouped_gemm_mxfp8_minimax(mode, cfg, N, km, rows):
+    """Every kernel the MiniMax-M3 configs compile to, at its production constexprs (32 experts)."""
+    _run_table_kernel(MINIMAX_G, mode, cfg, N, km, rows)
+
+
+def test_grouped_gemm_mxfp8_384_non_persistent():
+    """A persistent 256 x 384 config (``SCHED_P384``) on a K that is not whole revolutions of its 3 slots (8 K steps)
+    runs non-persistent: the 256 x 384 tile with its plain staged epilogue (three column blocks a row)."""
+    cfg = pick_grouped_config(GROUPED_M, 6144, 6144, True, MINIMAX_G * 512, G=MINIMAX_G)
+    assert cfg.persist and cfg.sched & SCHED_P384
+    plain = cfg._replace(persist=False, sched=cfg.sched & ~SCHED_P384)
+    _run_table_kernel(MINIMAX_G, GROUPED_M, cfg, 1280, 1024, 512)
+    assert KM.constexprs(GROUPED_M, plain, 0, 1280, MINIMAX_G, False, False, False) in KM._COMPILED
 
 
 def test_gemm_mxfp8_deterministic():
