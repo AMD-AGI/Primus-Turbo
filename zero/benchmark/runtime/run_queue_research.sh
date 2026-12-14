@@ -4,7 +4,7 @@
 # Stages:
 #   r1count   copy-start delays against the number of active queues in one process (16..32), with
 #             blocked (polling) queues and with copying queues only
-#   r1proc    9 active queues in each of two processes on one GPU
+#   r1proc    two processes on one GPU, at most 16 active queues each, more than 16 together
 #   r2probe   the 4 / 8 queue tails without torch: thousands of posts with 8 and 16 active queues,
 #             and the two-GPU send / receive pair
 #   r3engines real all-gather / all-to-all (P1-era primus_zero on PYTHONPATH): receive queues on the
@@ -48,19 +48,25 @@ for s in $STAGES; do
         for n in 16 17 32; do run r1count "$BIN" blockcost 0 -1 "$(engines 0 "$n")" 0 spread poll 64 50; done
         ;;
     r1proc)
-        # process A holds 9 active queues on GPU 0 while process B measures with 9 more
-        {
-            echo "CMD two processes on GPU 0, 9 active queues each"
-            timeout 300 "$BIN" blockcost 0 -1 0 8 spread poll 64 3000 >"$OUT/r1proc_a.txt" 2>&1 &
-            a=$!
-            sleep 1
-            timeout 120 "$BIN" blockcost 0 -1 1 8 spread poll 64 300 2>&1
-            echo "EXIT B $?"
-            wait "$a"
-            echo "EXIT A $?"
-            cat "$OUT/r1proc_a.txt"
-        } >>"$OUT/r1proc.log"
-        run r1proc "$BIN" blockcost 0 -1 1 8 spread poll 64 300
+        # process A holds blocked queues on GPU 0 for 8 s; 2 s in, process B measures its copy with
+        # B blockers of its own: 16 + (1 + 0) and 8 + (1 + 8) active queues on the GPU, at most 16
+        # in each process. Both print their wall-clock windows.
+        for cfg in "16 0" "8 8"; do
+            read -r held own <<<"$cfg"
+            {
+                echo "CMD process A holds $held queues, process B copies with $own blockers"
+                timeout 60 "$BIN" hold 0 "$held" 8 >"$OUT/r1proc_a.txt" 2>&1 &
+                a=$!
+                sleep 2
+                echo "B from $(date +%s.%N)"
+                timeout 60 "$BIN" blockcost 0 -1 0 "$own" spread poll 64 50 2>&1
+                echo "EXIT B $?"
+                echo "B to $(date +%s.%N)"
+                wait "$a"
+                echo "EXIT A $?"
+                cat "$OUT/r1proc_a.txt"
+            } >>"$OUT/r1proc.log"
+        done
         ;;
     r2probe)
         run r2probe "$BIN" blockcost 0 1 "$(engines 0 8)" 8 spread poll 4 3000

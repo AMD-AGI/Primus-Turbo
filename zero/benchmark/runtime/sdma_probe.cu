@@ -41,6 +41,7 @@
 //   sdma_probe xpair    <gpu a> <gpu b> <shared engine: 0 | 1> <MiB> <iters> <interval> <retry>
 //   sdma_probe blockcost <gpu> <dst gpu or -1> <copy engines> <blockers> <pack | spread | same>
 //                       <poll | ws> [MiB] [iters]                                 (E09)
+//   sdma_probe hold     <gpu> <blockers> <seconds>                                (R1)
 //   sdma_probe chunkpipe <gpu> <dst gpu or -1> <total MiB> <chunk KiB> <queues> <fence | none>
 //                       [iters]                                                   (E10)
 //   sdma_probe ibpost   <gpu> <engine> <copies> [reps]                            (E11)
@@ -2035,6 +2036,45 @@ void blockcost(int dev, int dst_dev, const std::vector<int> &cengines, int B,
     }
 }
 
+// R1: whether the active-queue limit is per process or per GPU. Holds B queues (engines 15, 14, ..)
+// blocked on POLLs that never time out for `seconds`, for another process's blockcost to run
+// against; prints the wall-clock window (seconds since the epoch) they were blocked in.
+void hold(int dev, int B, double seconds) {
+    std::vector<int> engines;
+    for (int i = 0; i < B; i++)
+        engines.push_back(15 - i % 16);
+    Gpu g(dev);
+    g.open(engines);
+    uint64_t         *flag   = (uint64_t *) dev_alloc(dev, 4096);
+    uint64_t         *tstore = (uint64_t *) dev_alloc(dev, 64);
+    std::vector<Prog> bp(B);
+    std::vector<int>  bq;
+    for (int i = 0; i < B; i++) {
+        bp[i].poll((uint64_t) flag, 1, kPollGreaterEqual);
+        bp[i].fence(g.donea(i), 1);
+        bq.push_back(i);
+    }
+    auto wall = [] {
+        return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    };
+    g.post(bq, bp);
+    const double from = wall();
+    std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+    const double to = wall();
+    PRIMUS_TURBO_CHECK_HIP(hipSetDevice(dev));
+    hipLaunchKernelGGL(set_flag64_kernel, 1, 1, 0, g.s2, flag, 1ull, 0ull, tstore);
+    PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(g.s2));
+    const bool released = g.wait(bq, 1, 10);
+    printf("RESULT {\"exp\":\"hold\",\"gpu\":%d,\"blockers\":%d,\"from\":%.3f,\"to\":%.3f,"
+           "\"released\":%s}\n",
+           dev, B, from, to, released ? "true" : "false");
+    if (!released) {
+        fflush(stdout);
+        std::_Exit(3);
+    }
+}
+
 // E10: chunked transfer with a signal per chunk. `total_mib` MiB from this GPU to dst (a peer, or
 // local) in chunks of `chunk_kib` KiB; queue q (engine q % 16) takes chunks q, q + Q, ...: COPY,
 // then (sig fence) a FENCE of its chunk count into its own 256-byte line of a flag array in the
@@ -2665,6 +2705,8 @@ int main(int argc, char **argv) {
     else if (cmd == "blockcost")
         blockcost(dev, std::stoi(arg(3, "-1")), parse_list(arg(4, "0")), std::stoi(arg(5, "0")),
                   arg(6, "pack"), arg(7, "poll"), std::stod(arg(8, "256")), std::stoi(arg(9, "6")));
+    else if (cmd == "hold")
+        hold(dev, std::stoi(arg(3, "16")), std::stod(arg(4, "10")));
     else if (cmd == "chunkpipe")
         chunkpipe(dev, std::stoi(arg(3, "1")), std::stod(arg(4, "256")),
                   (uint32_t) std::stoul(arg(5, "1024")), std::stoi(arg(6, "1")), arg(7, "fence"),
