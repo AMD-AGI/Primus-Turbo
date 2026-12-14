@@ -350,6 +350,9 @@ FP4 (i.e. **MXFP4**) quantization is configured through `Float4QuantConfig`:
   - `ScaleDtype.E8M0` (default)
 - **block_size**
   - Specifies the size of each block when using `MX_BLOCKWISE` granularity. Only `block_size=32` is supported.
+- **default_backend** (optional, default `None`)
+  - The backend `gemm_fp4` tries first for its forward and backward GEMMs: `BackendType.AITER`, `HIPBLASLT` or `FLYDSL`. `None` keeps the built-in default (AITER with `use_preshuffle=True`, otherwise HIPBLASLT); `HIPBLASLT` and `FLYDSL` cannot be combined with `use_preshuffle=True` (AITER's layout). Only `gemm_fp4` reads it: `grouped_gemm_fp4`, `mlp_fp4` and `grouped_mlp_fp4` raise `ValueError` when it is set.
+  - A backend set with `set_gemm_backend()` / `PRIMUS_TURBO_GEMM_BACKEND`, or chosen by auto-tune, still takes precedence, and a shape the backend cannot run falls back to another backend.
 
 ### 3.2 FP8 GEMM
 
