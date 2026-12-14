@@ -201,19 +201,26 @@ def _quant_config_fx_repr(config) -> Tuple[str, dict]:
 
     Required by ``register_opaque_type(typ="value")``: torch.compile bakes the config
     into the graph as a constant, guarded on ``__eq__``, and regenerates it from this
-    string. Enum fields have no evaluable ``repr``, so they are spelled out by name.
+    string. Enum fields have no evaluable ``repr``, so they are spelled out by name, and a
+    field that is itself a config (it has ``__fx_repr__``) is nested the same way.
 
     Takes dataclasses and NamedTuples alike; the latter carry their fields in
     ``_asdict`` rather than ``__dict__``.
     """
     values = config._asdict() if hasattr(config, "_asdict") else config.__dict__
-    fields = ", ".join(
-        f"{name}={type(value).__name__}.{value.name}" if isinstance(value, Enum) else f"{name}={value!r}"
-        for name, value in values.items()
-    )
     globals_ = {type(config).__name__: type(config)}
-    globals_.update({type(v).__name__: type(v) for v in values.values() if isinstance(v, Enum)})
-    return f"{type(config).__name__}({fields})", globals_
+    parts = []
+    for name, value in values.items():
+        if isinstance(value, Enum):
+            parts.append(f"{name}={type(value).__name__}.{value.name}")
+            globals_[type(value).__name__] = type(value)
+        elif hasattr(value, "__fx_repr__"):
+            nested_source, nested_globals = value.__fx_repr__()
+            parts.append(f"{name}={nested_source}")
+            globals_.update(nested_globals)
+        else:
+            parts.append(f"{name}={value!r}")
+    return f"{type(config).__name__}({', '.join(parts)})", globals_
 
 
 @dataclass(unsafe_hash=True)  # hashable so it can be an opaque custom-op argument
@@ -227,6 +234,23 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
     takes precedence, and a shape the backend cannot run falls back to another one as any
     default does (an error under ``PRIMUS_TURBO_STRICT_DISPATCH=1``). Only the dense FP8
     GEMMs read it; ``grouped_gemm_fp8`` and ``grouped_mlp_fp8`` reject a config that sets it.
+    With an MXFP4 backward (below) it covers the forward GEMM only; the backward GEMMs read
+    ``fp4_backward.default_backend``.
+
+    ``dgrad_format`` / ``wgrad_format`` (``None`` keeps the backward in the forward's format; the
+    mirror of :class:`Float6QuantConfig`'s fields): ``Format.E2M1_X2`` runs ``gemm_fp8``'s MX
+    backward GEMMs in MXFP4 while the forward stays MXFP8. Only with ``MX_BLOCKWISE``, only on
+    gfx950, and both fields must be equal for now. The MXFP4 backward is ``gemm_fp4``'s own (same
+    recipes, same kernels), configured by ``fp4_backward``: the :class:`Float4QuantConfig` a user
+    passes to ``gemm_fp4`` (gradient stochastic rounding, scale rounding, preshuffle,
+    ``default_backend``). ``None`` means ``Float4QuantConfig()``; it is accepted only together
+    with an ``E2M1_X2`` backward format. ``format=Format.HYBRID`` (E5M2 gradients) is refused with
+    an MXFP4 backward: the gradients are MXFP4, so the E5M2 part would be silently ignored.
+    The MXFP4 backward is read by the dense ``gemm_fp8`` only: ``grouped_gemm_fp8`` and
+    ``grouped_mlp_fp8`` raise ``ValueError`` for a config that sets any of the three fields, so a
+    config shared between dense and grouped layers cannot give MXFP4 gradients on one and MXFP8 on
+    the other. The operands of the MXFP4 path are bfloat16 or float16 (as for ``gemm_fp4``), where
+    the all-MXFP8 path also takes float32.
     """
 
     format: Format = Format.E4M3
@@ -235,6 +259,9 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
     scale_dtype: ScaleDtype = ScaleDtype.FP32
     block_size: Optional[int] = None  # Default: not used for tensorwise/rowwise
     default_backend: Optional[BackendType] = None
+    dgrad_format: Optional[Format] = None
+    wgrad_format: Optional[Format] = None
+    fp4_backward: Optional["Float4QuantConfig"] = None
 
     def __fx_repr__(self) -> Tuple[str, dict]:
         return _quant_config_fx_repr(self)
@@ -243,6 +270,31 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
         assert self.default_backend is None or isinstance(self.default_backend, BackendType), (
             f"default_backend must be a BackendType or None, got {self.default_backend!r}"
         )
+
+        for name in ("dgrad_format", "wgrad_format"):
+            value = getattr(self, name)
+            if value is not None and value != Format.E2M1_X2:
+                raise ValueError(f"Float8QuantConfig {name} must be None or E2M1_X2, got {value!r}")
+        if self.dgrad_format != self.wgrad_format:
+            raise ValueError(
+                "Float8QuantConfig needs dgrad_format == wgrad_format for now, got "
+                f"dgrad_format={self.dgrad_format!r}, wgrad_format={self.wgrad_format!r}"
+            )
+        if self.fp4_backward is not None and not isinstance(self.fp4_backward, Float4QuantConfig):
+            raise ValueError(f"fp4_backward must be a Float4QuantConfig or None, got {self.fp4_backward!r}")
+        if self.mxfp4_backward():
+            if self.granularity != ScalingGranularity.MX_BLOCKWISE:
+                raise ValueError(
+                    "an E2M1_X2 dgrad_format / wgrad_format needs granularity MX_BLOCKWISE, got "
+                    f"{self.granularity!r}"
+                )
+            if self.format == Format.HYBRID:
+                raise ValueError(
+                    "an E2M1_X2 dgrad_format / wgrad_format cannot be combined with format=HYBRID: the "
+                    "backward is MXFP4, so HYBRID's E5M2 gradients would be ignored. Use E4M3 or E5M2."
+                )
+        elif self.fp4_backward is not None:
+            raise ValueError("fp4_backward is only read when dgrad_format and wgrad_format are E2M1_X2")
 
         if self.granularity == ScalingGranularity.BLOCKWISE:
             assert self.block_size is not None, "block_size must be set when granularity is BLOCKWISE"
@@ -273,6 +325,10 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
 
     def mxfp8_scaling(self) -> bool:
         return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0
+
+    def mxfp4_backward(self) -> bool:
+        """True when the backward GEMMs run in MXFP4 (``dgrad_format`` / ``wgrad_format`` are ``E2M1_X2``)."""
+        return self.dgrad_format == Format.E2M1_X2 and self.wgrad_format == Format.E2M1_X2
 
 
 # The backends ``gemm_fp4`` registers: ``Float4QuantConfig.default_backend`` is one of them.

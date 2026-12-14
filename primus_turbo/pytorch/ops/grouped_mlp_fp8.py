@@ -881,6 +881,12 @@ def grouped_mlp_fp8(
             "Float8QuantConfig.default_backend is read by the dense FP8 GEMMs only; "
             "grouped_mlp_fp8 picks its backends per stage."
         )
+    if config.dgrad_format is not None or config.wgrad_format is not None or config.fp4_backward is not None:
+        raise ValueError(
+            "Float8QuantConfig.dgrad_format / wgrad_format / fp4_backward (the MXFP4 backward) are read by "
+            "the dense gemm_fp8 only; grouped_mlp_fp8 would run an MXFP8 backward. Use a config without them for "
+            "the grouped layers."
+        )
 
     clamp_limit = _check_activation(activation, clamp_limit)
 
