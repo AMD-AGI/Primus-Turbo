@@ -14,6 +14,7 @@ hardware-independent and run everywhere.
 import pytest
 import torch
 
+from primus_turbo.pytorch.core import low_precision
 from primus_turbo.pytorch.core.low_precision import (
     MXFP6_GUARD_K_TILES,
     MXFP6_PACKED_TILE_BYTES,
@@ -295,6 +296,21 @@ def test_quantize_mxfp6_fakes_on_meta(axis, rows_first):
 def test_check_mxfp6_support_rejects_a_cpu_device():
     supported, reason = check_mxfp6_support(torch.device("cpu"))
     assert not supported and reason
+
+
+@pytest.mark.parametrize("device", [None, "cpu"])
+def test_public_check_mxfp6_support_matches_the_kernel_module(device):
+    device = None if device is None else torch.device(device)
+    assert low_precision.check_mxfp6_support(device) == check_mxfp6_support(device)
+
+
+def test_public_check_mxfp6_support_reports_a_missing_aiter(monkeypatch):
+    if not torch.cuda.is_available() or not quantization_fp6_impl.is_gfx950_device(torch.device("cuda")):
+        pytest.skip("the aiter check is reached on gfx950 only")
+    if not hasattr(torch.ops.primus_turbo_cpp_extension, "quantize_mxfp6_dual"):
+        pytest.skip("the extension has no MXFP6 packer")
+    monkeypatch.setattr(quantization_fp6_impl, "_check_aiter_a6w6", lambda: (False, "no aiter"))
+    assert low_precision.check_mxfp6_support() == (False, "no aiter")
 
 
 def test_check_aiter_a6w6(monkeypatch):
