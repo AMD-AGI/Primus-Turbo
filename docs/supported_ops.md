@@ -73,7 +73,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 
 | Op | Precision | gfx942 | gfx950 | gfx1250 | Notes |
 |---|---|:-:|:-:|:-:|---|
-| `flash_attn_func` | BF16 / FP16 | ✅ | ✅ | ✅ | GQA / MQA, causal, sliding window, attention sink; MLA head dims (q / k 192, v 128) on gfx950 and gfx1250 |
+| `flash_attn_func` | BF16 / FP16 | ✅ | ✅ | ✅ | GQA / MQA, causal, sliding window, attention sink; MLA head dims (q / k 192, v 128) on gfx950 and gfx1250. gfx950, AITER backend: opt-in MHA v4 bf16 forward for non-causal hd128 self-attention (`AttentionConfig.v4_bf16_fwd`), taken only with a known-good aiter `fwd_hd128_bf16.co` (aiter >= v0.1.28), else v3 |
 | `flash_attn_varlen_func` | BF16 / FP16 | ✅ | ✅ | — | Packed variable-length sequences |
 | `flash_attn_fp8_func` | FP8 | ✅ | ✅ | — | |
 | `flash_attn_usp_func`, `flash_attn_varlen_usp_func`, `flash_attn_fp8_usp_func` | BF16 / FP8 | ✅ | ✅ | — | Context parallelism: ring + all-to-all (USP) |
