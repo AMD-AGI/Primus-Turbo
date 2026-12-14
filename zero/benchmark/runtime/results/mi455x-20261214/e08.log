@@ -1,0 +1,27 @@
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 1 1024 fence_remote 0
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":1,"k":1024,"packet":"fence_remote","engines":"0","mmsg_per_s":0.13,"gbps":0.5,"signal_count_q0":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 2 1024 fence_remote_line 0,0
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":2,"k":1024,"packet":"fence_remote_line","engines":"0,0","mmsg_per_s":0.26,"gbps":1.1,"signal_count_q0":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 2 1024 linear 0,0
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":2,"k":1024,"packet":"linear","engines":"0,0","mmsg_per_s":23.62,"gbps":96.7,"signal_count_q0":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 2 1024 fence_remote_line 0,1
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":2,"k":1024,"packet":"fence_remote_line","engines":"0,1","mmsg_per_s":0.26,"gbps":1.1,"signal_count_q0":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 2 1024 linear 0,1
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":2,"k":1024,"packet":"linear","engines":"0,1","mmsg_per_s":23.85,"gbps":97.7,"signal_count_q0":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 4 1024 fence_remote_line 0,0,0,0
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":4,"k":1024,"packet":"fence_remote_line","engines":"0,0,0,0","mmsg_per_s":0.52,"gbps":2.1,"signal_count_q0":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 4 1024 linear 0,0,0,0
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":4,"k":1024,"packet":"linear","engines":"0,0,0,0","mmsg_per_s":47.35,"gbps":193.9,"signal_count_q0":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 4 1024 fence_remote_line 0,1,2,3
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":4,"k":1024,"packet":"fence_remote_line","engines":"0,1,2,3","mmsg_per_s":0.52,"gbps":2.1,"signal_count_q0":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 4 1024 linear 0,1,2,3
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":4,"k":1024,"packet":"linear","engines":"0,1,2,3","mmsg_per_s":47.02,"gbps":192.6,"signal_count_q0":0}
+EXIT 0

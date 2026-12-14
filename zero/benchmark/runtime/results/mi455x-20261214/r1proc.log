@@ -1,0 +1,8 @@
+CMD two processes on GPU 0, 9 active queues each
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"1","blockers":8,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8","mib":64,"iters":300,"base_agg_gbps":1063.9,"agg_gbps":1064.5,"slowdown":0.999,"base_start_us":3.05,"start_us":2.73,"base_start_p90_us":3.21,"base_start_max_us":3.7,"base_starts_over_1ms":0,"start_p90_us":2.89,"start_max_us":3.2,"starts_over_1ms":0,"starts":299,"released":true,"blockers_done_before_flag":0}
+EXIT B 0
+EXIT A 0
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":8,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8","mib":64,"iters":3000,"base_agg_gbps":1063.2,"agg_gbps":1063.2,"slowdown":1.000,"base_start_us":2.97,"start_us":2.69,"base_start_p90_us":3.09,"base_start_max_us":6.2,"base_starts_over_1ms":0,"start_p90_us":2.81,"start_max_us":5.5,"starts_over_1ms":0,"starts":2999,"released":true,"blockers_done_before_flag":0}
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 1 8 spread poll 64 300
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"1","blockers":8,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8","mib":64,"iters":300,"base_agg_gbps":1062.5,"agg_gbps":1062.5,"slowdown":1.000,"base_start_us":2.97,"start_us":2.73,"base_start_p90_us":3.13,"base_start_max_us":3.7,"base_starts_over_1ms":0,"start_p90_us":2.89,"start_max_us":3.5,"starts_over_1ms":0,"starts":299,"released":true,"blockers_done_before_flag":0}
+EXIT 0

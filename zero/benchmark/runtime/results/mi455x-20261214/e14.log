@@ -1,0 +1,36 @@
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 4 1024 s
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":4,"k":1024,"packet":"s","engines":"0,1,2,3","mmsg_per_s":0.88,"gbps":3.6,"signal_count_q0":5120}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 4 1024 s_line
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":4,"k":1024,"packet":"s_line","engines":"0,1,2,3","mmsg_per_s":0.88,"gbps":3.6,"signal_count_q0":5120}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 4 1024 fence
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":4,"k":1024,"packet":"fence","engines":"0,1,2,3","mmsg_per_s":0.80,"gbps":3.3,"signal_count_q0":1024}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 4 1024 fence_line
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":4,"k":1024,"packet":"fence_line","engines":"0,1,2,3","mmsg_per_s":0.80,"gbps":3.3,"signal_count_q0":1024}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 4 1024 fence_remote
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":4,"k":1024,"packet":"fence_remote","engines":"0,1,2,3","mmsg_per_s":0.51,"gbps":2.1,"signal_count_q0":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 4 1024 fence_remote_line
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":4,"k":1024,"packet":"fence_remote_line","engines":"0,1,2,3","mmsg_per_s":0.52,"gbps":2.1,"signal_count_q0":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 16 1024 s
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":16,"k":1024,"packet":"s","engines":"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15","mmsg_per_s":1.23,"gbps":5.0,"signal_count_q0":5120}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 16 1024 s_line
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":16,"k":1024,"packet":"s_line","engines":"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15","mmsg_per_s":3.53,"gbps":14.5,"signal_count_q0":5120}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 16 1024 fence
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":16,"k":1024,"packet":"fence","engines":"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15","mmsg_per_s":3.23,"gbps":13.2,"signal_count_q0":1024}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 16 1024 fence_line
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":16,"k":1024,"packet":"fence_line","engines":"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15","mmsg_per_s":1.23,"gbps":5.0,"signal_count_q0":1024}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 16 1024 fence_remote
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":16,"k":1024,"packet":"fence_remote","engines":"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15","mmsg_per_s":2.09,"gbps":8.6,"signal_count_q0":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe rate 0 1 4096 16 1024 fence_remote_line
+RESULT {"exp":"rate","gpu":0,"dst":1,"bytes":4096,"queues":16,"k":1024,"packet":"fence_remote_line","engines":"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15","mmsg_per_s":1.03,"gbps":4.2,"signal_count_q0":0}
+EXIT 0

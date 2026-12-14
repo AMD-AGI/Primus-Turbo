@@ -1,0 +1,39 @@
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chain 0 1 1048576 200 fence
+RESULT {"exp":"chain","a":0,"b":1,"bytes":1048576,"rounds":200,"signal":"copy+fence","ok":true,"bad_rounds":0,"bad_words":0,"round_us_median":15.64}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chain 0 1 4096 500 fence
+RESULT {"exp":"chain","a":0,"b":1,"bytes":4096,"rounds":500,"signal":"copy+fence","ok":true,"bad_rounds":0,"bad_words":0,"round_us_median":13.92}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chain 0 1 1048576 200 ws
+RESULT {"exp":"chain","a":0,"b":1,"bytes":1048576,"rounds":200,"signal":"copy_waitsignal","ok":true,"bad_rounds":0,"bad_words":0,"round_us_median":15.48}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chain 0 1 4096 500 ws
+RESULT {"exp":"chain","a":0,"b":1,"bytes":4096,"rounds":500,"signal":"copy_waitsignal","ok":true,"bad_rounds":0,"bad_words":0,"round_us_median":13.80}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe acqtest 1 0 1048576 2000 none 256
+RESULT {"exp":"acqtest","writer":1,"reader":0,"bytes":1048576,"rounds":2000,"blocks":256,"acquire":"none","ok":true,"bad_words":430080000,"bad_block_rounds":448000,"round_us":12.42}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe acqtest 0 0 1048576 2000 none 256
+RESULT {"exp":"acqtest","writer":0,"reader":0,"bytes":1048576,"rounds":2000,"blocks":256,"acquire":"none","ok":true,"bad_words":457430624,"bad_block_rounds":474906,"round_us":5.51}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe acqtest 1 0 65536 5000 none 64
+RESULT {"exp":"acqtest","writer":1,"reader":0,"bytes":65536,"rounds":5000,"blocks":64,"acquire":"none","ok":true,"bad_words":67200000,"bad_block_rounds":280000,"round_us":11.56}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe acqtest 1 0 1048576 2000 agent 256
+RESULT {"exp":"acqtest","writer":1,"reader":0,"bytes":1048576,"rounds":2000,"blocks":256,"acquire":"agent","ok":true,"bad_words":0,"bad_block_rounds":0,"round_us":12.79}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe acqtest 0 0 1048576 2000 agent 256
+RESULT {"exp":"acqtest","writer":0,"reader":0,"bytes":1048576,"rounds":2000,"blocks":256,"acquire":"agent","ok":true,"bad_words":0,"bad_block_rounds":0,"round_us":6.79}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe acqtest 1 0 65536 5000 agent 64
+RESULT {"exp":"acqtest","writer":1,"reader":0,"bytes":65536,"rounds":5000,"blocks":64,"acquire":"agent","ok":true,"bad_words":0,"bad_block_rounds":0,"round_us":11.62}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe acqtest 1 0 1048576 2000 system 256
+RESULT {"exp":"acqtest","writer":1,"reader":0,"bytes":1048576,"rounds":2000,"blocks":256,"acquire":"system","ok":true,"bad_words":0,"bad_block_rounds":0,"round_us":12.75}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe acqtest 0 0 1048576 2000 system 256
+RESULT {"exp":"acqtest","writer":0,"reader":0,"bytes":1048576,"rounds":2000,"blocks":256,"acquire":"system","ok":true,"bad_words":0,"bad_block_rounds":0,"round_us":7.39}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe acqtest 1 0 65536 5000 system 64
+RESULT {"exp":"acqtest","writer":1,"reader":0,"bytes":65536,"rounds":5000,"blocks":64,"acquire":"system","ok":true,"bad_words":0,"bad_block_rounds":0,"round_us":11.48}
+EXIT 0

@@ -1,0 +1,33 @@
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 0 14 spread poll 64 50
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":14,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8,7,6,5,4,3,2","mib":64,"iters":50,"base_agg_gbps":1055.8,"agg_gbps":1060.5,"slowdown":0.996,"base_start_us":3.01,"start_us":2.69,"base_start_p90_us":3.21,"base_start_max_us":3.4,"base_starts_over_1ms":0,"start_p90_us":2.77,"start_max_us":2.9,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 0 15 spread poll 64 50
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":15,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8,7,6,5,4,3,2,1","mib":64,"iters":50,"base_agg_gbps":1064.5,"agg_gbps":1070.0,"slowdown":0.995,"base_start_us":2.97,"start_us":2.73,"base_start_p90_us":3.09,"base_start_max_us":3.2,"base_starts_over_1ms":0,"start_p90_us":2.81,"start_max_us":2.9,"starts_over_1ms":0,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 0 16 spread poll 64 50
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":16,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,15","mib":64,"iters":50,"base_agg_gbps":1060.5,"agg_gbps":1058.5,"slowdown":1.002,"base_start_us":3.05,"start_us":2571.37,"base_start_p90_us":3.21,"base_start_max_us":3.5,"base_starts_over_1ms":0,"start_p90_us":2573.69,"start_max_us":2574.8,"starts_over_1ms":49,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 0 17 spread poll 64 50
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":17,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,15,14","mib":64,"iters":50,"base_agg_gbps":1061.2,"agg_gbps":1067.3,"slowdown":0.994,"base_start_us":3.01,"start_us":2572.17,"base_start_p90_us":3.13,"base_start_max_us":3.3,"base_starts_over_1ms":0,"start_p90_us":2574.41,"start_max_us":2575.2,"starts_over_1ms":49,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 0 19 spread poll 64 50
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":19,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,15,14,13,12","mib":64,"iters":50,"base_agg_gbps":1061.2,"agg_gbps":1063.9,"slowdown":0.997,"base_start_us":3.05,"start_us":2572.65,"base_start_p90_us":3.25,"base_start_max_us":3.3,"base_starts_over_1ms":0,"start_p90_us":2574.65,"start_max_us":2575.6,"starts_over_1ms":49,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 0 23 spread poll 64 50
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":23,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,15,14,13,12,11,10,9,8","mib":64,"iters":50,"base_agg_gbps":1061.8,"agg_gbps":1069.3,"slowdown":0.993,"base_start_us":3.09,"start_us":2572.09,"base_start_p90_us":3.21,"base_start_max_us":3.5,"base_starts_over_1ms":0,"start_p90_us":2574.05,"start_max_us":2577.9,"starts_over_1ms":49,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 0 31 spread poll 64 50
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":31,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,15","mib":64,"iters":50,"base_agg_gbps":1060.5,"agg_gbps":1055.8,"slowdown":1.004,"base_start_us":3.05,"start_us":2571.81,"base_start_p90_us":3.21,"base_start_max_us":3.3,"base_starts_over_1ms":0,"start_p90_us":2574.29,"start_max_us":2580.2,"starts_over_1ms":49,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 0 16 spread ws 64 50
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0","blockers":16,"place":"spread","kind":"ws","blocker_engines":"15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,15","mib":64,"iters":50,"base_agg_gbps":1058.5,"agg_gbps":1064.5,"slowdown":0.994,"base_start_us":3.09,"start_us":2572.21,"base_start_p90_us":3.25,"base_start_max_us":3.3,"base_starts_over_1ms":0,"start_p90_us":2574.37,"start_max_us":2575.2,"starts_over_1ms":49,"starts":49,"released":true,"blockers_done_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 0 spread poll 64 50
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15","blockers":0,"place":"spread","kind":"poll","blocker_engines":"","mib":64,"iters":50,"base_agg_gbps":1102.9,"agg_gbps":1102.6,"slowdown":1.000,"base_start_us":3.98,"start_us":3.97,"base_start_p90_us":4.50,"base_start_max_us":6.5,"base_starts_over_1ms":0,"start_p90_us":4.46,"start_max_us":4.9,"starts_over_1ms":0,"starts":784,"released":true,"blockers_done_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,0 0 spread poll 64 50
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,0","blockers":0,"place":"spread","kind":"poll","blocker_engines":"","mib":64,"iters":50,"base_agg_gbps":1092.5,"agg_gbps":1092.6,"slowdown":1.000,"base_start_us":4.04,"start_us":3.97,"base_start_p90_us":4.74,"base_start_max_us":987.1,"base_starts_over_1ms":0,"start_p90_us":4.66,"start_max_us":987.5,"starts_over_1ms":0,"starts":833,"released":true,"blockers_done_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 -1 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 0 spread poll 64 50
+RESULT {"exp":"blockcost","gpu":0,"dst":-1,"copy_engines":"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15","blockers":0,"place":"spread","kind":"poll","blocker_engines":"","mib":64,"iters":50,"base_agg_gbps":1105.1,"agg_gbps":1105.2,"slowdown":1.000,"base_start_us":953.76,"start_us":952.52,"base_start_p90_us":985.70,"base_start_max_us":988.7,"base_starts_over_1ms":0,"start_p90_us":985.44,"start_max_us":988.6,"starts_over_1ms":0,"starts":1568,"released":true,"blockers_done_before_flag":0}
+EXIT 0

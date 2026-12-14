@@ -1,0 +1,45 @@
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 0 after 2000 16 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":0,"order":"after","delay_ticks":2000,"interval":16,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":2.7,"min":2.6,"max":3.5},"c_copy_us_median":63.6,"p_start_after_db_us_median":3.4,"p_poll_us":{"median":10194.2,"min":10191.9,"max":10232.4},"p_end_after_flag_us":{"median":1.1,"min":0.9,"max":1.4},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 0 same 0 16 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":0,"order":"same","delay_ticks":0,"interval":16,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":3.0,"min":2.8,"max":4.0},"c_copy_us_median":63.4,"p_start_after_db_us_median":3.3,"p_poll_us":{"median":10053.4,"min":10050.9,"max":10086.7},"p_end_after_flag_us":{"median":1.0,"min":0.8,"max":1.2},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 0 same 5000 16 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":0,"order":"same","delay_ticks":5000,"interval":16,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":2.8,"min":2.7,"max":3.4},"c_copy_us_median":63.1,"p_start_after_db_us_median":3.4,"p_poll_us":{"median":10103.4,"min":10100.6,"max":10135.0},"p_end_after_flag_us":{"median":1.0,"min":0.8,"max":1.2},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 0 before 5000 16 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":0,"order":"before","delay_ticks":5000,"interval":16,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":3.1,"min":2.5,"max":3.4},"c_copy_us_median":63.4,"p_start_after_db_us_median":3.2,"p_poll_us":{"median":10051.4,"min":10049.6,"max":10084.8},"p_end_after_flag_us":{"median":1.0,"min":0.8,"max":1.3},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 0 same_rering 2000 16 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":0,"order":"same_rering","delay_ticks":2000,"interval":16,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":3.1,"min":3.0,"max":3.5},"c_copy_us_median":63.3,"p_start_after_db_us_median":3.2,"p_poll_us":{"median":10073.0,"min":10070.3,"max":10105.8},"p_end_after_flag_us":{"median":1.1,"min":0.8,"max":1.3},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 after 2000 16 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"after","delay_ticks":2000,"interval":16,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":2.8,"min":2.3,"max":3.0},"c_copy_us_median":62.8,"p_start_after_db_us_median":3.4,"p_poll_us":{"median":10193.6,"min":10190.4,"max":10235.0},"p_end_after_flag_us":{"median":1.0,"min":0.9,"max":1.3},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 same 0 16 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"same","delay_ticks":0,"interval":16,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":3.0,"min":2.9,"max":3.2},"c_copy_us_median":63.2,"p_start_after_db_us_median":3.4,"p_poll_us":{"median":10052.0,"min":10051.2,"max":10085.8},"p_end_after_flag_us":{"median":1.1,"min":0.8,"max":1.2},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 same 5000 16 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"same","delay_ticks":5000,"interval":16,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":2.7,"min":2.7,"max":3.7},"c_copy_us_median":63.2,"p_start_after_db_us_median":3.4,"p_poll_us":{"median":10102.0,"min":10099.7,"max":10135.8},"p_end_after_flag_us":{"median":1.0,"min":0.8,"max":1.2},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 before 5000 16 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"before","delay_ticks":5000,"interval":16,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":3.1,"min":2.4,"max":4.4},"c_copy_us_median":62.8,"p_start_after_db_us_median":3.2,"p_poll_us":{"median":10052.3,"min":10050.0,"max":10084.9},"p_end_after_flag_us":{"median":1.0,"min":0.8,"max":1.1},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 same_rering 2000 16 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"same_rering","delay_ticks":2000,"interval":16,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":3.0,"min":2.4,"max":3.2},"c_copy_us_median":64.4,"p_start_after_db_us_median":3.3,"p_poll_us":{"median":10072.7,"min":10071.2,"max":10102.0},"p_end_after_flag_us":{"median":0.9,"min":0.8,"max":1.1},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 0 same 0 1 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":0,"order":"same","delay_ticks":0,"interval":1,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":3.1,"min":2.4,"max":3.2},"c_copy_us_median":63.7,"p_start_after_db_us_median":3.4,"p_poll_us":{"median":10052.8,"min":10051.6,"max":10086.1},"p_end_after_flag_us":{"median":0.9,"min":0.8,"max":1.0},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 0 same 0 256 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":0,"order":"same","delay_ticks":0,"interval":256,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":3.0,"min":2.4,"max":3.1},"c_copy_us_median":63.5,"p_start_after_db_us_median":3.3,"p_poll_us":{"median":10056.3,"min":10052.3,"max":10091.8},"p_end_after_flag_us":{"median":2.6,"min":1.3,"max":4.3},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 0 same 0 4096 0xfff 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":0,"order":"same","delay_ticks":0,"interval":4096,"retry":4095,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":3.1,"min":2.4,"max":3.2},"c_copy_us_median":63.2,"p_start_after_db_us_median":3.2,"p_poll_us":{"median":10092.5,"min":10060.6,"max":10119.8},"p_end_after_flag_us":{"median":34.5,"min":6.4,"max":60.1},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 0 same 0 16 0x100 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":0,"order":"same","delay_ticks":0,"interval":16,"retry":256,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":2.0,"min":1.9,"max":3.6},"c_copy_us_median":65.5,"p_start_after_db_us_median":210110.5,"p_poll_us":{"median":0.7,"min":0.7,"max":2.3},"p_end_after_flag_us":{"median":200006.1,"min":196341.7,"max":947164.4},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 0 same 0 16 0x10 64 10 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":0,"order":"same","delay_ticks":0,"interval":16,"retry":16,"mib":64,"reps":10,"timeouts":0,"c_start_after_db_us":{"median":2.2,"min":2.0,"max":3.2},"c_copy_us_median":65.5,"p_start_after_db_us_median":208974.5,"p_poll_us":{"median":0.7,"min":0.7,"max":2.8},"p_end_after_flag_us":{"median":198879.0,"min":198581.2,"max":952573.7},"poll_ended_before_flag":0}
+EXIT 0

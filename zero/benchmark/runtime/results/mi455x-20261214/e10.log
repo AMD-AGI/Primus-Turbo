@@ -1,0 +1,105 @@
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 64 1 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":64,"queues":1,"signal":"fence","chunks":4096,"agg_gbps":8.3}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 256 1 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":256,"queues":1,"signal":"fence","chunks":1024,"agg_gbps":32.2}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 1024 1 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":1024,"queues":1,"signal":"fence","chunks":256,"agg_gbps":121.3}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 4096 1 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":4096,"queues":1,"signal":"fence","chunks":64,"agg_gbps":386.8}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 16384 1 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":16384,"queues":1,"signal":"fence","chunks":16,"agg_gbps":840.0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 64 1 none 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":64,"queues":1,"signal":"none","chunks":4096,"agg_gbps":809.5}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 1024 1 none 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":1024,"queues":1,"signal":"none","chunks":256,"agg_gbps":1570.9}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 64 2 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":64,"queues":2,"signal":"fence","chunks":4096,"agg_gbps":16.5}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 256 2 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":256,"queues":2,"signal":"fence","chunks":1024,"agg_gbps":64.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 1024 2 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":1024,"queues":2,"signal":"fence","chunks":256,"agg_gbps":235.1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 4096 2 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":4096,"queues":2,"signal":"fence","chunks":64,"agg_gbps":732.1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 16384 2 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":16384,"queues":2,"signal":"fence","chunks":16,"agg_gbps":1138.8}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 64 2 none 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":64,"queues":2,"signal":"none","chunks":4096,"agg_gbps":1392.0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 1024 2 none 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":1024,"queues":2,"signal":"none","chunks":256,"agg_gbps":1591.4}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 64 4 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":64,"queues":4,"signal":"fence","chunks":4096,"agg_gbps":33.1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 256 4 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":256,"queues":4,"signal":"fence","chunks":1024,"agg_gbps":129.1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 1024 4 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":1024,"queues":4,"signal":"fence","chunks":256,"agg_gbps":472.3}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 4096 4 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":4096,"queues":4,"signal":"fence","chunks":64,"agg_gbps":1099.3}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 16384 4 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":16384,"queues":4,"signal":"fence","chunks":16,"agg_gbps":1373.0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 64 4 none 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":64,"queues":4,"signal":"none","chunks":4096,"agg_gbps":1584.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 1024 4 none 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":1024,"queues":4,"signal":"none","chunks":256,"agg_gbps":1577.5}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 64 8 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":64,"queues":8,"signal":"fence","chunks":4096,"agg_gbps":64.9}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 256 8 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":256,"queues":8,"signal":"fence","chunks":1024,"agg_gbps":250.2}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 1024 8 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":1024,"queues":8,"signal":"fence","chunks":256,"agg_gbps":861.8}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 4096 8 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":4096,"queues":8,"signal":"fence","chunks":64,"agg_gbps":1274.1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 16384 8 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":16384,"queues":8,"signal":"fence","chunks":16,"agg_gbps":1481.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 64 8 none 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":64,"queues":8,"signal":"none","chunks":4096,"agg_gbps":1573.0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 1024 8 none 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":1024,"queues":8,"signal":"none","chunks":256,"agg_gbps":1584.3}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 64 16 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":64,"queues":16,"signal":"fence","chunks":4096,"agg_gbps":127.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 256 16 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":256,"queues":16,"signal":"fence","chunks":1024,"agg_gbps":481.0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 1024 16 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":1024,"queues":16,"signal":"fence","chunks":256,"agg_gbps":1231.7}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 4096 16 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":4096,"queues":16,"signal":"fence","chunks":64,"agg_gbps":1489.4}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 16384 16 fence 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":16384,"queues":16,"signal":"fence","chunks":16,"agg_gbps":1517.0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 64 16 none 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":64,"queues":16,"signal":"none","chunks":4096,"agg_gbps":1572.9}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe chunkpipe 0 1 256 1024 16 none 5
+RESULT {"exp":"chunkpipe","gpu":0,"dst":1,"total_mib":256,"chunk_kib":1024,"queues":16,"signal":"none","chunks":256,"agg_gbps":1586.6}
+EXIT 0

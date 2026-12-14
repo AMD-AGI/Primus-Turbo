@@ -1,0 +1,12 @@
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 1 0,1,2,3,4,5,6,7 8 spread poll 4 3000
+RESULT {"exp":"blockcost","gpu":0,"dst":1,"copy_engines":"0,1,2,3,4,5,6,7","blockers":8,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12,11,10,9,8","mib":4,"iters":3000,"base_agg_gbps":1219.7,"agg_gbps":1219.7,"slowdown":1.000,"base_start_us":3.09,"start_us":3.08,"base_start_p90_us":3.41,"base_start_max_us":7.0,"base_starts_over_1ms":0,"start_p90_us":3.37,"start_max_us":6.8,"starts_over_1ms":0,"starts":23992,"released":true,"blockers_done_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe blockcost 0 1 0,1,2,3 4 spread poll 4 3000
+RESULT {"exp":"blockcost","gpu":0,"dst":1,"copy_engines":"0,1,2,3","blockers":4,"place":"spread","kind":"poll","blocker_engines":"15,14,13,12","mib":4,"iters":3000,"base_agg_gbps":969.2,"agg_gbps":969.2,"slowdown":1.000,"base_start_us":2.95,"start_us":2.93,"base_start_p90_us":3.19,"base_start_max_us":6.8,"base_starts_over_1ms":0,"start_p90_us":3.17,"start_max_us":6.1,"starts_over_1ms":0,"starts":11996,"released":true,"blockers_done_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe xpair 0 1 0 4 2000 16 0xfff
+RESULT {"exp":"xpair","a":0,"b":1,"shared_engine":0,"mib":4,"interval":16,"retry":4095,"iters":2000,"timeouts":0,"median_us":19.2,"min_us":18.4,"max_us":25.6,"stalls_over_1ms":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/research/q1/sdma_probe xpair 0 1 1 4 2000 16 0xfff
+RESULT {"exp":"xpair","a":0,"b":1,"shared_engine":1,"mib":4,"interval":16,"retry":4095,"iters":2000,"timeouts":0,"median_us":19.4,"min_us":18.7,"max_us":26.6,"stalls_over_1ms":0}
+EXIT 0

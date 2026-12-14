@@ -1,0 +1,15 @@
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe xpair 0 1 1 4 30 16 0xfff
+RESULT {"exp":"xpair","a":0,"b":1,"shared_engine":1,"mib":4,"interval":16,"retry":4095,"iters":30,"timeouts":0,"median_us":19.4,"min_us":18.9,"max_us":22.7,"stalls_over_1ms":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe xpair 0 1 1 64 30 16 0xfff
+RESULT {"exp":"xpair","a":0,"b":1,"shared_engine":1,"mib":64,"interval":16,"retry":4095,"iters":30,"timeouts":0,"median_us":118.0,"min_us":115.7,"max_us":123.2,"stalls_over_1ms":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe xpair 0 1 0 4 30 16 0xfff
+RESULT {"exp":"xpair","a":0,"b":1,"shared_engine":0,"mib":4,"interval":16,"retry":4095,"iters":30,"timeouts":0,"median_us":19.1,"min_us":18.5,"max_us":23.1,"stalls_over_1ms":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe xpair 0 1 0 64 30 16 0xfff
+RESULT {"exp":"xpair","a":0,"b":1,"shared_engine":0,"mib":64,"interval":16,"retry":4095,"iters":30,"timeouts":0,"median_us":117.8,"min_us":115.7,"max_us":121.2,"stalls_over_1ms":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe xpair 0 1 1 64 30 16 0x10
+RESULT {"exp":"xpair","a":0,"b":1,"shared_engine":1,"mib":64,"interval":16,"retry":16,"iters":30,"timeouts":0,"median_us":331885.8,"min_us":259235.8,"max_us":7323345.4,"stalls_over_1ms":30}
+EXIT 0

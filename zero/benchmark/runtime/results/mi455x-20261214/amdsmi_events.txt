@@ -1,0 +1,13 @@
+EVENT LISTENING:
+
+Press q and hit ENTER when you want to stop.
+GPU: 0
+    TIMESTAMP: 1797214211
+    EVENT: UNMAP_FROM_GPU
+    MESSAGE:
+        NS: 85692349333525
+        PID: 166181
+        ADDR: 0xf3e3ec00
+        SIZE: 0x1400
+        NODE: 0xdb73
+        UNMAP_TRIGGER: 2

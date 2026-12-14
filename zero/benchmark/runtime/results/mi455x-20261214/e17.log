@@ -1,0 +1,15 @@
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe newpkt 0 0 ws_ge
+RESULT {"exp":"newpkt","test":"ws_ge","engine":0,"completed":true,"copy_ok":true,"signal_word":1,"copy_end_after_first_set_us":3.530000}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe newpkt 0 0 ws_gt
+RESULT {"exp":"newpkt","test":"ws_gt","engine":0,"completed":true,"copy_ok":true,"signal_word":1,"copy_end_after_first_set_us":3.890000}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe newpkt 0 0 ws_ge_pre
+RESULT {"exp":"newpkt","test":"ws_ge_pre","engine":0,"completed":true,"copy_ok":true,"signal_word":1}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe newpkt 0 0 ws_ge64
+RESULT {"exp":"newpkt","test":"ws_ge64","engine":0,"completed":true,"copy_ok":true,"signal_word":1,"copy_end_after_first_set_us":1004.730000,"copy_end_after_second_set_us":3.450000}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe newpkt 0 0 ws_eq_over
+RESULT {"exp":"newpkt","test":"ws_eq_over","engine":0,"completed":true,"copy_ok":true,"signal_word":1,"copy_end_after_first_set_us":998548.250000,"copy_end_after_second_set_us":4.530000,"done_on_overshoot":false,"done_on_exact":true}
+EXIT 0

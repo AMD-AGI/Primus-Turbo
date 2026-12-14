@@ -1,0 +1,20 @@
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe ibpost 0 0 16 100
+RESULT {"exp":"ibpost","gpu":0,"engine":0,"copies":16,"mode":"direct","reps":100,"ring_bytes_per_post":496,"post_kernel_us_median":1.64,"db_to_first_packet_us_median":3.01,"exec_us_median":3.52,"posts_not_run":0,"bad_posts":0,"timeouts":0}
+RESULT {"exp":"ibpost","gpu":0,"engine":0,"copies":16,"mode":"ib","reps":100,"ring_bytes_per_post":64,"post_kernel_us_median":1.40,"db_to_first_packet_us_median":4.89,"exec_us_median":4.20,"posts_not_run":0,"bad_posts":0,"timeouts":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe ibpost 0 0 64 100
+RESULT {"exp":"ibpost","gpu":0,"engine":0,"copies":64,"mode":"direct","reps":100,"ring_bytes_per_post":1840,"post_kernel_us_median":2.00,"db_to_first_packet_us_median":3.05,"exec_us_median":7.32,"posts_not_run":0,"bad_posts":0,"timeouts":0}
+RESULT {"exp":"ibpost","gpu":0,"engine":0,"copies":64,"mode":"ib","reps":100,"ring_bytes_per_post":64,"post_kernel_us_median":1.52,"db_to_first_packet_us_median":4.85,"exec_us_median":7.96,"posts_not_run":0,"bad_posts":0,"timeouts":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe ibpost 0 0 256 100
+RESULT {"exp":"ibpost","gpu":0,"engine":0,"copies":256,"mode":"direct","reps":100,"ring_bytes_per_post":7216,"post_kernel_us_median":3.80,"db_to_first_packet_us_median":3.05,"exec_us_median":22.32,"posts_not_run":0,"bad_posts":0,"timeouts":0}
+RESULT {"exp":"ibpost","gpu":0,"engine":0,"copies":256,"mode":"ib","reps":100,"ring_bytes_per_post":64,"post_kernel_us_median":1.44,"db_to_first_packet_us_median":5.01,"exec_us_median":22.76,"posts_not_run":0,"bad_posts":0,"timeouts":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe ibpost 0 0 1024 100
+RESULT {"exp":"ibpost","gpu":0,"engine":0,"copies":1024,"mode":"direct","reps":100,"ring_bytes_per_post":28720,"post_kernel_us_median":9.96,"db_to_first_packet_us_median":3.01,"exec_us_median":82.68,"posts_not_run":0,"bad_posts":0,"timeouts":0}
+RESULT {"exp":"ibpost","gpu":0,"engine":0,"copies":1024,"mode":"ib","reps":100,"ring_bytes_per_post":64,"post_kernel_us_median":1.52,"db_to_first_packet_us_median":4.77,"exec_us_median":81.16,"posts_not_run":0,"bad_posts":0,"timeouts":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe ibpost 0 0 4096 100
+RESULT {"exp":"ibpost","gpu":0,"engine":0,"copies":4096,"mode":"direct","reps":100,"ring_bytes_per_post":114736,"post_kernel_us_median":36.28,"db_to_first_packet_us_median":3.09,"exec_us_median":324.60,"posts_not_run":0,"bad_posts":0,"timeouts":0}
+RESULT {"exp":"ibpost","gpu":0,"engine":0,"copies":4096,"mode":"ib","reps":100,"ring_bytes_per_post":64,"post_kernel_us_median":1.52,"db_to_first_packet_us_median":4.93,"exec_us_median":314.76,"posts_not_run":0,"bad_posts":0,"timeouts":0}
+EXIT 0

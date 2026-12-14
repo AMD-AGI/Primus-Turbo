@@ -1,0 +1,24 @@
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 after 2000 16 1 4 5 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"after","delay_ticks":2000,"interval":16,"retry":1,"mib":4,"reps":5,"timeouts":0,"c_start_after_db_us":{"median":3.1,"min":2.5,"max":3.9},"c_copy_us_median":7.6,"p_start_after_db_us_median":208956.1,"p_poll_us":{"median":0.7,"min":0.7,"max":2.8},"p_end_after_flag_us":{"median":198706.2,"min":198676.7,"max":948918.8},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 after 2000 0xffff 1 4 5 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"after","delay_ticks":2000,"interval":65535,"retry":1,"mib":4,"reps":5,"timeouts":0,"c_start_after_db_us":{"median":2.8,"min":2.1,"max":3.6},"c_copy_us_median":7.3,"p_start_after_db_us_median":209405.3,"p_poll_us":{"median":0.7,"min":0.7,"max":3.0},"p_end_after_flag_us":{"median":199147.1,"min":198688.2,"max":948714.7},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 after 2000 16 16 4 5 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"after","delay_ticks":2000,"interval":16,"retry":16,"mib":4,"reps":5,"timeouts":0,"c_start_after_db_us":{"median":3.5,"min":2.4,"max":4.4},"c_copy_us_median":7.2,"p_start_after_db_us_median":209690.0,"p_poll_us":{"median":0.7,"min":0.7,"max":2.7},"p_end_after_flag_us":{"median":199480.5,"min":198641.6,"max":951597.7},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 after 2000 0xffff 16 4 5 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"after","delay_ticks":2000,"interval":65535,"retry":16,"mib":4,"reps":5,"timeouts":0,"c_start_after_db_us":{"median":2.7,"min":2.1,"max":2.7},"c_copy_us_median":5.8,"p_start_after_db_us_median":3.4,"p_poll_us":{"median":10294.2,"min":10210.5,"max":10540.8},"p_end_after_flag_us":{"median":96.2,"min":15.9,"max":302.2},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 after 2000 16 256 4 5 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"after","delay_ticks":2000,"interval":16,"retry":256,"mib":4,"reps":5,"timeouts":0,"c_start_after_db_us":{"median":2.9,"min":2.1,"max":3.7},"c_copy_us_median":7.4,"p_start_after_db_us_median":208747.0,"p_poll_us":{"median":0.7,"min":0.7,"max":2.7},"p_end_after_flag_us":{"median":198505.1,"min":169075.0,"max":952902.7},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 after 2000 0xffff 256 4 5 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"after","delay_ticks":2000,"interval":65535,"retry":256,"mib":4,"reps":5,"timeouts":0,"c_start_after_db_us":{"median":2.8,"min":2.1,"max":2.9},"c_copy_us_median":5.7,"p_start_after_db_us_median":3.5,"p_poll_us":{"median":10302.0,"min":10204.1,"max":10550.0},"p_end_after_flag_us":{"median":114.3,"min":14.8,"max":326.3},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 after 2000 16 0xfff 4 5 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"after","delay_ticks":2000,"interval":16,"retry":4095,"mib":4,"reps":5,"timeouts":0,"c_start_after_db_us":{"median":2.8,"min":2.1,"max":2.8},"c_copy_us_median":5.8,"p_start_after_db_us_median":3.5,"p_poll_us":{"median":10196.8,"min":10193.2,"max":10233.6},"p_end_after_flag_us":{"median":0.9,"min":0.8,"max":1.1},"poll_ended_before_flag":0}
+EXIT 0
+CMD /home/xiaompen/zeroep_runs/rt_tmp/gpu_1213/batch2/sdma_probe yield 0 0 1 after 2000 0xffff 0xfff 4 5 10000
+RESULT {"exp":"yield","gpu":0,"poll_engine":0,"copy_engine":1,"order":"after","delay_ticks":2000,"interval":65535,"retry":4095,"mib":4,"reps":5,"timeouts":0,"c_start_after_db_us":{"median":2.7,"min":2.2,"max":3.1},"c_copy_us_median":5.9,"p_start_after_db_us_median":3.3,"p_poll_us":{"median":10252.5,"min":10209.3,"max":10562.4},"p_end_after_flag_us":{"median":58.3,"min":13.0,"max":326.4},"poll_ended_before_flag":0}
+EXIT 0

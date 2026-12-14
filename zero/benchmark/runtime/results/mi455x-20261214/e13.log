@@ -1,0 +1,272 @@
+CMD e13 ag_gemm zero
+W1214 01:49:40.998000 160991 torch/distributed/run.py:982]
+W1214 01:49:40.998000 160991 torch/distributed/run.py:982] *****************************************
+W1214 01:49:40.998000 160991 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:49:40.998000 160991 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:49:46 161143:161143 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:49:46 161146:161146 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:49:46 161145:161145 SyncActivityProfilerHandler.cpp:39] profiler_startUSDT:2026-12-14 01:49:46 161144:161144 SyncActivityProfilerHandler.cpp:39] profiler_start
+
+USDT:2026-12-14 01:49:46 161143:161143 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:49:46 161146:161146 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:49:46 161144:161144 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+USDT:2026-12-14 01:49:46 161145:161145 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+EXIT 0
+CMD e13 ag_gemm zgemm
+W1214 01:49:49.779000 161225 torch/distributed/run.py:982]
+W1214 01:49:49.779000 161225 torch/distributed/run.py:982] *****************************************
+W1214 01:49:49.779000 161225 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:49:49.779000 161225 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:49:53 161380:161380 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:49:53 161378:161378 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:49:53 161379:161379 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:49:53 161377:161377 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:49:53 161377:161377 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:49:53 161379:161379 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:49:53 161378:161378 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:49:53 161380:161380 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+
+EXIT 0
+CMD e13 ag_gemm hgemm
+W1214 01:49:56.982000 161459 torch/distributed/run.py:982]
+W1214 01:49:56.982000 161459 torch/distributed/run.py:982] *****************************************
+W1214 01:49:56.982000 161459 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:49:56.982000 161459 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:50:01 161614:161614 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:01 161612:161612 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:01 161611:161611 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:01 161613:161613 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:02 161611:161611 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:02 161614:161614 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:02 161612:161612 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:02 161613:161613 SyncActivityProfilerHandler.cpp:46] profiler_stop
+EXIT 0
+CMD e13 ag_gemm rccl
+W1214 01:50:03.865000 161668 torch/distributed/run.py:982]
+W1214 01:50:03.865000 161668 torch/distributed/run.py:982] *****************************************
+W1214 01:50:03.865000 161668 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:50:03.865000 161668 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+USDT:2026-12-14 01:50:09 161823:161823 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:09 161821:161821 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:09 161822:161822 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:09 161820:161820 SyncActivityProfilerHandler.cpp:39] profiler_start
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+USDT:2026-12-14 01:50:10 161823:161823 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:10 161821:161821 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:10 161820:161820 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:10 161822:161822 SyncActivityProfilerHandler.cpp:46] profiler_stop
+EXIT 0
+CMD e13 gemm_rs zero
+W1214 01:50:12.909000 161894 torch/distributed/run.py:982]
+W1214 01:50:12.909000 161894 torch/distributed/run.py:982] *****************************************
+W1214 01:50:12.909000 161894 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:50:12.909000 161894 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:50:16 162049:162049 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:16 162048:162048 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:16 162047:162047 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:16 162046:162046 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:17 162047:162047 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:50:17 162046:162046 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+USDT:2026-12-14 01:50:17 162049:162049 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:17 162048:162048 SyncActivityProfilerHandler.cpp:46] profiler_stop
+EXIT 0
+CMD e13 gemm_rs zgemm
+W1214 01:50:20.095000 162128 torch/distributed/run.py:982]
+W1214 01:50:20.095000 162128 torch/distributed/run.py:982] *****************************************
+W1214 01:50:20.095000 162128 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:50:20.095000 162128 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:50:23 162283:162283 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:23 162282:162282 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:23 162281:162281 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:23 162280:162280 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:24 162283:162283 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:24 162281:162281 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:24 162280:162280 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:24 162282:162282 SyncActivityProfilerHandler.cpp:46] profiler_stop
+EXIT 0
+CMD e13 gemm_rs hgemm
+W1214 01:50:27.153000 162362 torch/distributed/run.py:982]
+W1214 01:50:27.153000 162362 torch/distributed/run.py:982] *****************************************
+W1214 01:50:27.153000 162362 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:50:27.153000 162362 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:50:31 162517:162517 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:31 162514:162514 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:31 162515:162515 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:31 162516:162516 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:32 162517:162517 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:32 162516:162516 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:32 162515:162515 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:32 162514:162514 SyncActivityProfilerHandler.cpp:46] profiler_stop
+EXIT 0
+CMD e13 gemm_rs rccl
+W1214 01:50:34.081000 162571 torch/distributed/run.py:982]
+W1214 01:50:34.081000 162571 torch/distributed/run.py:982] *****************************************
+W1214 01:50:34.081000 162571 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:50:34.081000 162571 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+USDT:2026-12-14 01:50:40 162726:162726 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:40 162725:162725 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:40 162724:162724 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:40 162723:162723 SyncActivityProfilerHandler.cpp:39] profiler_start
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+USDT:2026-12-14 01:50:40 162726:162726 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:40 162725:162725 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:50:40 162724:162724 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+USDT:2026-12-14 01:50:40 162723:162723 SyncActivityProfilerHandler.cpp:46] profiler_stop
+EXIT 0
+CMD e13 a2a_gemm zero
+W1214 01:50:43.305000 162797 torch/distributed/run.py:982]
+W1214 01:50:43.305000 162797 torch/distributed/run.py:982] *****************************************
+W1214 01:50:43.305000 162797 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:50:43.305000 162797 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:50:46 162950:162950 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:46 162949:162949 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:46 162952:162952 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:46 162951:162951 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:47 162951:162951 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:50:47 162952:162952 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+USDT:2026-12-14 01:50:47 162950:162950 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:47 162949:162949 SyncActivityProfilerHandler.cpp:46] profiler_stop
+EXIT 0
+CMD e13 a2a_gemm zgemm
+W1214 01:50:50.274000 163031 torch/distributed/run.py:982]
+W1214 01:50:50.274000 163031 torch/distributed/run.py:982] *****************************************
+W1214 01:50:50.274000 163031 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:50:50.274000 163031 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:50:53 163184:163184 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:53 163186:163186 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:53 163185:163185 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:53 163183:163183 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:54 163184:163184 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:54 163186:163186 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:54 163183:163183 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:50:54 163185:163185 SyncActivityProfilerHandler.cpp:46] profiler_stop
+EXIT 0
+CMD e13 a2a_gemm hgemm
+W1214 01:50:57.373000 163265 torch/distributed/run.py:982]
+W1214 01:50:57.373000 163265 torch/distributed/run.py:982] *****************************************
+W1214 01:50:57.373000 163265 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:50:57.373000 163265 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:50:59 163418:163418 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:59 163419:163419 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:59 163417:163417 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:50:59 163420:163420 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:00 163418:163418 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:51:00 163419:163419 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+USDT:2026-12-14 01:51:00 163417:163417 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:51:00 163420:163420 SyncActivityProfilerHandler.cpp:46] profiler_stop
+EXIT 0
+CMD e13 a2a_gemm rccl
+W1214 01:51:01.747000 163474 torch/distributed/run.py:982]
+W1214 01:51:01.747000 163474 torch/distributed/run.py:982] *****************************************
+W1214 01:51:01.747000 163474 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:51:01.747000 163474 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:51:05 163628:163628 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:05 163626:163626 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:05 163629:163629 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:05 163627:163627 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:05 163628:163628 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:51:05 163626:163626 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:51:05 163627:163627 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+USDT:2026-12-14 01:51:05 163629:163629 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+EXIT 0
+CMD e13 gemm_a2a zero
+W1214 01:51:07.610000 163700 torch/distributed/run.py:982]
+W1214 01:51:07.610000 163700 torch/distributed/run.py:982] *****************************************
+W1214 01:51:07.610000 163700 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:51:07.610000 163700 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:51:11 163853:163853 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:11 163852:163852 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:11 163855:163855 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:11 163854:163854 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:11 163853:163853 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:51:11 163855:163855 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:51:11 163854:163854 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:51:11 163852:163852 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+
+
+EXIT 0
+CMD e13 gemm_a2a zgemm
+W1214 01:51:15.111000 163934 torch/distributed/run.py:982]
+W1214 01:51:15.111000 163934 torch/distributed/run.py:982] *****************************************
+W1214 01:51:15.111000 163934 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:51:15.111000 163934 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:51:18 164088:164088 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:18 164087:164087 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:18 164086:164086 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:18 164089:164089 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:19 164088:164088 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:51:19 164086:164086 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:51:19 164087:164087 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:51:19 164089:164089 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+EXIT 0
+CMD e13 gemm_a2a hgemm
+W1214 01:51:22.324000 164168 torch/distributed/run.py:982]
+W1214 01:51:22.324000 164168 torch/distributed/run.py:982] *****************************************
+W1214 01:51:22.324000 164168 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:51:22.324000 164168 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:51:24 164321:164321 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:24 164322:164322 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:24 164323:164323 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:24 164320:164320 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:24 164321:164321 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:51:24 164322:164322 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+USDT:2026-12-14 01:51:24 164323:164323 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:51:24 164320:164320 SyncActivityProfilerHandler.cpp:46] profiler_stop
+EXIT 0
+CMD e13 gemm_a2a rccl
+W1214 01:51:26.636000 164377 torch/distributed/run.py:982]
+W1214 01:51:26.636000 164377 torch/distributed/run.py:982] *****************************************
+W1214 01:51:26.636000 164377 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1214 01:51:26.636000 164377 torch/distributed/run.py:982] *****************************************
+USDT:2026-12-14 01:51:30 164532:164532 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:30 164531:164531 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:30 164530:164530 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:30 164529:164529 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-14 01:51:30 164530:164530 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:51:30 164529:164529 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-14 01:51:30 164531:164531 SyncActivityProfilerHandler.cpp:46] profiler_stopUSDT:2026-12-14 01:51:30 164532:164532 SyncActivityProfilerHandler.cpp:46] profiler_stop
+
+EXIT 0
+RESULT {"op": "a2a_gemm", "variant": "hgemm", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 180.1, "gemm_us": 179.7, "gemm_cu_us": 45991.2, "gemm_kernels": 1.0, "gemm_unknown_grid": 1.0, "cu_us": 45991.2}
+RESULT {"op": "a2a_gemm", "variant": "rccl", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 310.7, "gemm_us": 179.5, "gemm_cu_us": 45961.9, "gemm_kernels": 1.0, "gemm_unknown_grid": 1.0, "other_us": 157.7, "other_cu_us": 35316.0, "other_kernels": 1.0, "cu_us": 81277.9, "rccl_overlap": 0.0, "comm_cu_us": 0}
+RESULT {"op": "a2a_gemm", "variant": "zero", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 226.6, "gemm_us": 214.6, "gemm_cu_us": 54949.4, "gemm_kernels": 1.0, "join_us": 1.6, "join_cu_us": 1.6, "join_kernels": 1.0, "post_us": 5.0, "post_cu_us": 39.8, "post_kernels": 1.0, "cu_us": 54990.8, "comm_cu_us": 4375.700000000004}
+RESULT {"op": "a2a_gemm", "variant": "zgemm", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 199.1, "gemm_us": 197.7, "gemm_cu_us": 50615.1, "gemm_kernels": 1.0, "cu_us": 50615.1}
+RESULT {"op": "ag_gemm", "variant": "hgemm", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 253.5, "gemm_us": 251.9, "gemm_cu_us": 64484.3, "gemm_kernels": 1.0, "cu_us": 64484.3}
+RESULT {"op": "ag_gemm", "variant": "rccl", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 575.8, "gemm_us": 370.6, "gemm_cu_us": 94872.3, "gemm_kernels": 1.0, "other_us": 356.9, "other_cu_us": 91001.6, "other_kernels": 1.0, "cu_us": 185873.9, "rccl_overlap": 0.0, "comm_cu_us": 0}
+RESULT {"op": "ag_gemm", "variant": "zero", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 257.6, "gemm_us": 241.4, "gemm_cu_us": 61802.5, "gemm_kernels": 1.0, "join_us": 1.4, "join_cu_us": 1.4, "join_kernels": 1.0, "post_us": 4.7, "post_cu_us": 37.7, "post_kernels": 1.0, "cu_us": 61841.6, "comm_cu_us": 10000.900000000001}
+RESULT {"op": "ag_gemm", "variant": "zgemm", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 204.2, "gemm_us": 202.5, "gemm_cu_us": 51840.7, "gemm_kernels": 1.0, "cu_us": 51840.7}
+RESULT {"op": "gemm_a2a", "variant": "hgemm", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 188.1, "gemm_us": 187.1, "gemm_cu_us": 47889.6, "gemm_kernels": 1.0, "gemm_unknown_grid": 1.0, "cu_us": 47889.6}
+RESULT {"op": "gemm_a2a", "variant": "rccl", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 486.1, "gemm_us": 385.9, "gemm_cu_us": 98779.5, "gemm_kernels": 1.0, "gemm_unknown_grid": 1.0, "other_us": 322.3, "other_cu_us": 72199.1, "other_kernels": 1.0, "cu_us": 170978.6, "rccl_overlap": 0.0, "comm_cu_us": 0}
+RESULT {"op": "gemm_a2a", "variant": "zero", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 267.2, "gemm_us": 239.4, "gemm_cu_us": 61298.8, "gemm_kernels": 1.0, "join_us": 8.4, "join_cu_us": 8.4, "join_kernels": 2.0, "post_us": 4.9, "post_cu_us": 78.9, "post_kernels": 1.0, "cu_us": 61386.1, "comm_cu_us": 3151.199999999997}
+RESULT {"op": "gemm_a2a", "variant": "zgemm", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 231.5, "gemm_us": 227.5, "gemm_cu_us": 58234.9, "gemm_kernels": 1.0, "cu_us": 58234.9}
+RESULT {"op": "gemm_rs", "variant": "hgemm", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 254.7, "gemm_us": 252.8, "gemm_cu_us": 64715.1, "gemm_kernels": 1.0, "cu_us": 64715.1}
+RESULT {"op": "gemm_rs", "variant": "rccl", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 485.0, "gemm_us": 301.6, "gemm_cu_us": 77197.1, "gemm_kernels": 1.0, "reduce_us": 477.6, "reduce_cu_us": 122260.7, "reduce_kernels": 1.0, "cu_us": 199457.8, "rccl_overlap": 0.0, "comm_cu_us": 0}
+RESULT {"op": "gemm_rs", "variant": "zero", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 301.1, "gemm_us": 289.1, "gemm_cu_us": 73997.4, "gemm_kernels": 1.0, "join_us": 1.5, "join_cu_us": 1.5, "join_kernels": 1.0, "post_us": 4.7, "post_cu_us": 37.8, "post_kernels": 1.0, "cu_us": 74036.7, "comm_cu_us": 4905.5}
+RESULT {"op": "gemm_rs", "variant": "zgemm", "ranks": 4, "M": 4096, "N": 4096, "K": 4096, "cus": 256, "iters": 20, "traces": 4, "span_us": 271.0, "gemm_us": 270.0, "gemm_cu_us": 69131.2, "gemm_kernels": 1, "cu_us": 69131.2}
