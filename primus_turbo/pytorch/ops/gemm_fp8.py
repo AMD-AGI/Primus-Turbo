@@ -833,6 +833,11 @@ class FP8GemmMXFunction(torch.autograd.Function):
         assert supported_mxfp8_backend, reason
 
         assert trans_a == False and trans_b == True, "trans_a has to be False and trans_b has to be True"
+        # Sign schemes: on gfx1250 this generic path falls back to hipBLASLt MXFP8, which the sign schemes do not
+        # instrument; the runs must take the dsv4up path (gemm_mxfp8_gfx1250 / gemm_fp8_pad) instead.
+        assert __import__("os").environ.get("NUMBUG_ALLOW_GENERIC_MX", "0") == "1", (
+            "numbug: generic dense MX path (hipBLASLt fallback on gfx1250) reached"
+        )
 
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 

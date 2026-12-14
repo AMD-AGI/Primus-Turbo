@@ -955,6 +955,9 @@ def grouped_gemm_fp8_impl(
     n_real: int | None = None,
     b_k_blocked: bool = False,
 ) -> torch.Tensor:
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.guard("grouped_gemm_fp8_impl")
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
     user_backend_choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
     granularity_enum = ScalingGranularity(granularity)
@@ -1006,6 +1009,9 @@ def grouped_gemm_fp8_variable_k_impl(
     m_real: int | None = None,
     n_real: int | None = None,
 ) -> torch.Tensor:
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.guard("grouped_gemm_fp8_variable_k_impl")
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
     user_backend_choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
     granularity_enum = ScalingGranularity(granularity)
@@ -1055,6 +1061,9 @@ def grouped_gemm_fp8_variable_k_accum_impl(
     m_real: int | None = None,
     n_real: int | None = None,
 ) -> None:
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.guard("grouped_gemm_fp8_variable_k_accum_impl")
     """Variable-K grouped FP8 GEMM that accumulates into ``out`` instead of returning.
 
     Computes ``out += A^T @ B`` per group, folding the accumulation into the GEMM

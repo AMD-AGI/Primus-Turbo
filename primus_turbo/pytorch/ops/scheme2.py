@@ -1,0 +1,1141 @@
+###############################################################################
+# Sign schemes for the gfx1250 FP8/MXFP8 GEMMs (numerics-validation instrumentation): random operand signs and
+# sign alternation along K, undone exactly on the output.
+#
+# NUMBUG_SCHEME:
+#   s2  Scheme 2: per FP8 GEMM call C = A . B^T (A [M,K], B [N,K], quantized) fresh random signs r_m (rows of A)
+#       and r_n (rows of B) are XORed into the FP8 sign bits (exact; MX scales untouched), the GEMM runs unchanged,
+#       C is multiplied by r_m r_n^T (XOR of the output sign bit: exact). Signs only on M / N, never on K.
+#   s1  Scheme 1: sigma(k) = (-1)^(k//128) XORed into A along K, the C-negate bit set on every 16x16x128 WMMA of the
+#       kernel (acc_b = A_b.B_b - acc_{b-1}), output sign (-1)^(nblocks-1) (per group for the variable-K wgrad).
+#   s3  Scheme 3 = s1 + s2.
+# Every FP8 GEMM of the model runs on a Triton / Gluon kernel with one 16x16x128 WMMA per K step and output chain
+# (dense: Gluon dsv4up; grouped MoE fwd / dgrad: Triton _grouped_mxfp8_persistent_gemm_kernel; grouped wgrad: Triton
+# _grouped_mxfp8_variable_k_gemm_kernel), so all three schemes apply to all of them.
+# Signs: counter-based hash of (seed, iteration, call index within the iteration, side A/B, row index); the call
+# index enumerates (layer, fwd/dgrad/wgrad, micro-batch) in execution order.
+#
+# Verification hooks (all cheap unless a log / probe step is active):
+#   guard(): every FP8 GEMM kernel entry raises unless reached through an instrumented wrapper (COUNT mode);
+#   set_type(): the dense ops declare fwd / dgrad / wgrad before each gemm_nt (missing -> raise);
+#   record(): per-call log (type, backend, M N K, scheme applied, sign-vector length / hash / fraction +1) on
+#             log steps; check_step() validates it against the model's expected GEMM list;
+#   probe: on probe steps the first dense fwd, dense dgrad and grouped wgrad are re-run on a 256-row subset as plain
+#          and as the active scheme and compared with the FP64 exact product of the dequantized operands.
+###############################################################################
+import hashlib
+import os
+import re as _re
+import zlib
+
+import torch
+import triton
+import triton.language as tl
+
+SCHEME = os.environ.get("NUMBUG_SCHEME", "s2" if os.environ.get("NUMBUG_S2", "0") == "1" else "")
+assert SCHEME in ("", "s1", "s2", "s3"), SCHEME
+ON = SCHEME != ""
+DENSE_ROWS = SCHEME in ("s2", "s3")  # random row signs r_m, r_n
+DENSE_ALT = SCHEME in ("s1", "s3")   # sigma(k//128) on A + C-neg on every WMMA
+GROUPED_ROWS = DENSE_ROWS
+GROUPED_ALT = DENSE_ALT
+P = 128                              # alternation period = K of one v_wmma_scale_f32_16x16x128_f8f6f4
+COUNT = os.environ.get("NUMBUG_COUNT", "0") == "1" or ON
+SEED = int(os.environ.get("NUMBUG_SEED", "0"))
+FIXED_SIGNS = os.environ.get("NUMBUG_NEG_FIXED_SIGNS", "0") == "1"  # negative control only (unit test)
+M32 = 0xFFFFFFFF
+# NUMBUG_S3_FUSED=1: same scheme, same sign draws, but every sign is applied inside the GEMM kernels (A / B rows and
+# sigma(k // 128) XORed into the FP8 sign bits in registers after the load, the output sign XORed into the stored
+# bits in the epilogue, hash bits computed in-kernel). No flip_rows / unsign_ / pad_row_map / wgrad_gglob launches.
+# Production fused path (default): operand signs written by the producing quantizers (see "fused S3: producer-side
+# operand signs" below), kernels run with NB_OPS=0 (epilogue output sign only); NUMBUG_S3_INKERNEL=1 signs operands
+# that arrive unsigned inside the GEMM instead (slow: spills). Bit-identical to the unfused path; the unfused path stays the reference (NUMBUG_S3_FUSED unset).
+FUSED = os.environ.get("NUMBUG_S3_FUSED", "0") == "1"
+INKERNEL = os.environ.get("NUMBUG_S3_INKERNEL", "0") == "1"  # fused: sign un-presigned operands inside the GEMM (slow)
+assert not FUSED or SCHEME in ("s1", "s2", "s3"), "NUMBUG_S3_FUSED needs NUMBUG_SCHEME=s1|s2|s3"
+
+# ------------------------------------------------------------------ optional output perturbation for sensitivity tests (s3 only)
+# NUMBUG_INJECT=k (float, 0 = off): after the s3 output is unsigned, every FP8 GEMM output C (dense + grouped,
+# fwd / dgrad / wgrad, train + eval) becomes  SR_out( C - k * gamma[gemm][pass] * (|A| . |B|^T) ).
+# |A| . |B|^T: same kernel and output dtype as the training GEMM (plain compile, i.e. the plain-arm kernel), on copies
+# of the FP8 operands with the sign bit cleared (AND 0x7F), same scales / group layout. The perturbation is far below
+# one bf16 ulp, so it is applied in fp32 and rounded back to bf16 with stochastic rounding (unbiased: E[out] =
+# C + perturbation); the SR bits come from a counter hash keyed by (seed, iteration, injection call index) with its
+# own counter -- no torch RNG, s3's sign call counter untouched, so s3's sign draws are unchanged.
+# (A first version ran the GEMMs with fp32 outputs; it hung the GPU after 85 steps -> only kernel configs that the
+# plain / s3 arms already run are used now.)  gamma: JSON {"qkv": {"fwd": g, "dgrad": g, "wgrad": g}, "proj": ...,
+# "fc1": ..., "fc2": ...} at NUMBUG_INJECT_GAMMA.
+INJ = float(os.environ.get("NUMBUG_INJECT", "0"))
+GAMMA = {}
+if INJ != 0.0:
+    import json as _json
+
+    assert SCHEME == "s3", f"NUMBUG_INJECT needs NUMBUG_SCHEME=s3 (got {SCHEME!r})"
+    with open(os.environ["NUMBUG_INJECT_GAMMA"]) as _f:
+        GAMMA = {g: {p: float(v) for p, v in d.items()} for g, d in _json.load(_f).items() if g in ("qkv", "proj", "fc1", "fc2")}
+    for _g in ("qkv", "proj", "fc1", "fc2"):
+        for _p in ("fwd", "dgrad", "wgrad"):
+            assert _p in GAMMA.get(_g, {}), ("gamma missing", _g, _p)
+    print(f"[numbug] INJECT k={INJ} gamma={GAMMA}", flush=True)
+INJ_STATS = {"calls": 0}
+
+
+def abs8(x8: torch.Tensor) -> torch.Tensor:
+    """New tensor: FP8 x8 with every sign bit cleared (AND 0x7F per byte; exact |x|)."""
+    assert x8.element_size() == 1 and x8.is_contiguous(), (x8.dtype, x8.shape, x8.stride())
+    return (x8.view(torch.uint8) & 0x7F).view(x8.dtype)
+
+
+@triton.jit
+def _inj_sr_kernel(out_ptr, abs_ptr, n, alpha, key, BLOCK: tl.constexpr):
+    """out (bf16, in place) = SR_bf16(float(out) - alpha * float(abs)); SR bits = 16-bit counter hash of (key, index)."""
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    o = tl.load(out_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    ab = tl.load(abs_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    v = o - alpha * ab
+    x = (offs & 0xFFFFFFFF).to(tl.uint32) + key.to(tl.uint32)
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = (x >> 16) ^ x
+    r = x & 0xFFFF
+    bits = v.to(tl.uint32, bitcast=True)
+    bits = (bits + r) & 0xFFFF0000  # add uniform [0, 2^16) to the magnitude bits, truncate: unbiased SR to bf16
+    res = bits.to(tl.float32, bitcast=True).to(tl.bfloat16)  # exact (low 16 bits are zero)
+    tl.store(out_ptr + offs, res, mask=m)
+
+
+def inject_(out: torch.Tensor, ab: torch.Tensor, gname: str, gtype: str) -> torch.Tensor:
+    """out (bf16) <- SR(out + perturbation(k, gamma, ab)), in place; ab in the same shape / dtype as out."""
+    assert out.dtype == torch.bfloat16 and ab.dtype == torch.bfloat16 and out.shape == ab.shape, (out.dtype, ab.dtype, out.shape, ab.shape)
+    c = _state["icall"]
+    _state["icall"] = c + 1
+    k = (zlib.crc32(f"{SEED}/{_state['it']}/{c}/inject".encode()) * 0x9E3779B1) & M32
+    o = out if out.is_contiguous() else out.contiguous()
+    a = ab.contiguous()
+    n = o.numel()
+    if n:
+        BLOCK = 4096
+        _inj_sr_kernel[(triton.cdiv(n, BLOCK),)](o, a, n, INJ * GAMMA[gname][gtype], k, BLOCK=BLOCK, num_warps=8)
+    if o is not out:
+        out.copy_(o)
+    INJ_STATS["calls"] += 1
+    return out
+
+
+def dense_gemm_inj(raw_fn, a, b, ap, bp, out_dtype, c, gtype, gname, out=None):
+    """dense_gemm (s3, unchanged) followed by the injection; |A||B|^T on the plain kernel, same output dtype."""
+    res = dense_gemm(raw_fn, a, b, ap, bp, out_dtype, c, out=out)
+    with raw():
+        ab = raw_fn(abs8(a), abs8(b), ap, bp, res.dtype)
+    inject_(res, ab, gname, gtype)
+    return res
+
+
+_state = {"it": 0, "call": 0, "icall": 0}
+counts = {}  # (kind, shapes) -> calls in the current iteration
+CNEG_NOW = False     # set around dsv4up launches that must use the C-neg compile
+_CNEG_COMPILING = 0
+LOG = {"on": False, "calls": []}
+PROBE = {"on": False, "done": set(), "out": []}
+
+
+def set_iteration(it: int):
+    _state["bwd_seen"] = False
+    _WK.clear()
+    _CT.clear()
+    _state["fpos"], _state["phase"], _state["last_wpos"], _state["mb_start"] = 0, "fwd", None, 0
+    _state.pop("dgrad_wpos", None)
+    _WSTASH.clear()
+    if PRE_STATS["miss"] or PRE_STATS["fallback"]:
+        print(f"[numbug] fused-S3 producer signs, step {_state['it']}: {dict(PRE_STATS)}", flush=True)
+    for _k in PRE_STATS:
+        PRE_STATS[_k] = 0
+    _state["it"] = int(it)
+    _state["call"] = 0
+    _state["icall"] = 0
+    counts.clear()
+    LOG["calls"] = []
+    PROBE["done"] = set()
+    _pos.clear()
+
+
+def note(kind, *shapes):
+    if COUNT:
+        k = (kind,) + tuple(tuple(s) for s in shapes)
+        counts[k] = counts.get(k, 0) + 1
+
+
+def next_call() -> int:
+    c = _state["call"]
+    _state["call"] = c + 1
+    return c
+
+
+def peek_call() -> int:
+    return _state["call"]
+
+
+WKEY_STEP = os.environ.get("NUMBUG_S3_WKEY", "step") == "step"
+_WK = {}  # call index -> weight-side ("B") key of a fwd / dgrad call (WKEY_STEP)
+_CT = {}  # call index -> fwd / dgrad / wgrad (registered calls of this iteration)
+DPKEY = os.environ.get("NUMBUG_S3_DPKEY", "1") == "1"
+DP_RANK = [int(os.environ.get("NUMBUG_DP_RANK", "0"))]  # data-parallel rank (set by the Primus numerics-validation patch)
+
+
+def set_dp_rank(r: int):
+    DP_RANK[0] = int(r)
+
+
+def wkey(wpos: int, pas: str) -> int:
+    """Weight-side key of the GEMM at forward position wpos of its micro-batch, pass fwd / dgrad (WKEY_STEP)."""
+    it = 0 if FIXED_SIGNS else _state["it"]
+    return (zlib.crc32(f"{SEED}/{it}/w{wpos}/{pas}/B".encode()) * 0x9E3779B1) & M32
+
+
+def peek_wpos() -> int:
+    """Forward position the next forward GEMM gets (0 after a backward: new micro-batch)."""
+    return 0 if _state.get("phase") == "bwd" else _state.get("fpos", 0)
+
+
+def peek_mb_start() -> int:
+    """Start call of the micro-batch the next forward GEMM belongs to."""
+    return _state["call"] if _state.get("phase") == "bwd" else _state.get("mb_start", 0)
+
+
+def set_dgrad_wpos(p):
+    """Forward position of the GEMM whose dgrad is the next dense dgrad call (from the autograd ctx)."""
+    _state["dgrad_wpos"] = p
+
+
+def reg_call(c: int, gtype: str, wpos=None):
+    """Register call c (type fwd / dgrad / wgrad) for the weight-key policy; returns the forward position (fwd, dgrad)."""
+    _CT[c] = gtype
+    if gtype == "fwd":
+        p = peek_wpos()
+        if _state.get("phase") == "bwd":
+            _state["mb_start"] = c
+        _state["phase"], _state["fpos"], _state["last_wpos"] = "fwd", p + 1, p
+        if WKEY_STEP:
+            _WK[c] = wkey(p, "fwd")
+        return p
+    if gtype == "dgrad":
+        p = _state.pop("dgrad_wpos", None) if wpos is None else wpos
+        if p is not None and WKEY_STEP:
+            _WK[c] = wkey(p, "dgrad")
+        return p
+    return None
+
+
+def fwd_bkeys(c0, pr, R):
+    """Forward-time weight keys for the producer: (row copy key, colwise (dgrad B) key, colwise hash flag)."""
+    if WKEY_STEP:
+        p = peek_wpos()
+        return wkey(p, "fwd"), wkey(p, "dgrad"), bool(R)
+    return key(c0, "B", weight=True), (key(pr[0], "B", weight=True) if pr else None), bool(R and pr)
+
+
+def key(call: int, side: str, weight=None) -> int:
+    """Sign key of operand side A / B of GEMM call `call`. weight (default: B side of a registered fwd / dgrad call):
+    weight-side key, rank-independent (WKEY_STEP: per step and forward position); activation-side keys carry the DP
+    rank (DPKEY; rank 0 = the rank-free key)."""
+    if weight is None:
+        weight = side == "B" and _CT.get(call) in ("fwd", "dgrad")
+    if weight and WKEY_STEP:
+        k = _WK.get(call)
+        if k is not None:
+            return k
+    it = 0 if FIXED_SIGNS else _state["it"]
+    r = DP_RANK[0] if (DPKEY and not weight) else 0
+    sfx = f"/dp{r}" if r else ""
+    return (zlib.crc32(f"{SEED}/{it}/{call}/{side}{sfx}".encode()) * 0x9E3779B1) & M32
+
+
+def bits(n: int, call: int, side: str, device) -> torch.Tensor:
+    """Reference (torch) version of the in-kernel hash: n bits (int64 0/1), 1 = negate."""
+    return bits_k(n, key(call, side), device)
+
+
+def bits_k(n, k, device):
+    x = (torch.arange(n, device=device, dtype=torch.int64) + k) & M32
+    for _ in range(2):
+        x = (((x >> 16) ^ x) * 0x45D9F3B) & M32
+    x = (x >> 16) ^ x
+    return x & 1
+
+
+# ------------------------------------------------------------------ coverage guards
+_inside = [0]
+
+
+class raw:
+    """Context for an instrumented FP8 GEMM kernel launch."""
+
+    def __enter__(self):
+        _inside[0] += 1
+
+    def __exit__(self, *a):
+        _inside[0] -= 1
+
+
+def guard(name, always=False):
+    """always=True: this entry point is never part of an instrumented path (raise whenever COUNT)."""
+    if COUNT and (always or _inside[0] == 0):
+        raise RuntimeError(f"numbug: FP8 GEMM entry '{name}' reached outside the instrumented wrappers "
+                           f"(scheme {SCHEME or 'plain'})")
+
+
+_type = {"t": None, "backend": None}
+
+
+def set_type(t, backend):
+    _type["t"], _type["backend"] = t, backend
+
+
+def take_type():
+    t, b = _type["t"], _type["backend"]
+    if COUNT and t is None:
+        raise RuntimeError("numbug: dense FP8 GEMM without a declared type (fwd/dgrad/wgrad)")
+    _type["t"] = None
+    return t, b
+
+
+def _vec_info(n, k, dev):
+    b = bits_k(n, k, dev)
+    h = hashlib.blake2b(b.to(torch.uint8).cpu().numpy().tobytes(), digest_size=8).hexdigest()
+    return dict(n=n, hash=h, frac_plus=float(1 - b.double().mean()))
+
+
+NANCHK = os.environ.get("NUMBUG_NANCHK", "0") == "1"  # debug only: host-synced non-finite check per FP8 GEMM
+
+
+def _bad8(x):
+    """count of FP8 E4M3 NaN bytes (0x7F / 0xFF) per row of a 2D/3D uint8-viewable tensor -> (n_bad, first rows)"""
+    u = x.view(torch.uint8)
+    m = (u & 0x7F) == 0x7F
+    r = m.reshape(-1, u.shape[-1]).any(1)
+    return int(m.sum()), r.nonzero().flatten()[:8].tolist()
+
+
+def nanchk(where, out, ops=(), scales=(), extra=""):
+    """NUMBUG_NANCHK=1: raise with details if the GEMM output has non-finite entries (and report NaN bytes in the
+    FP8 operands / 0xFF E8M0 scales, which may sit in padding rows)."""
+    if not NANCHK:
+        return
+    nf = ~torch.isfinite(out)
+    n = int(nf.sum())
+    if n == 0:
+        return
+    rows = nf.reshape(-1, out.shape[-1]).any(1).nonzero().flatten()[:8].tolist()
+    info = [f"{where}: out {tuple(out.shape)} {out.dtype} non-finite {n} (rows {rows}) {extra}"]
+    for i, x in enumerate(ops):
+        info.append(f"  op{i} {tuple(x.shape)} nan-bytes {_bad8(x)}")
+    for i, x in enumerate(scales):
+        u = x.view(torch.uint8)
+        info.append(f"  scale{i} {tuple(x.shape)} 0xFF {int((u == 0xFF).sum())}")
+    raise RuntimeError("numbug NANCHK\n" + "\n".join(info))
+
+
+def nanchk_quant(where, x, x8, sc):
+    """NUMBUG_NANCHK=1: bf16 input x of an MX quantization vs its FP8 output x8 (NaN bytes) and E8M0 scales sc."""
+    if not NANCHK:
+        return
+    nx = int((~torch.isfinite(x)).sum())
+    nb, rows = _bad8(x8)
+    if nx == 0 and nb == 0:
+        return
+    info = [f"{where}: bf16 in {tuple(x.shape)} non-finite {nx}; fp8 out {tuple(x8.shape)} NaN bytes {nb} rows {rows}"]
+    if nx == 0 and rows:
+        r = rows[0]
+        xr = x[r].float()
+        u = x8.view(torch.uint8)[r]
+        bad = ((u & 0x7F) == 0x7F).nonzero().flatten()[:8].tolist()
+        info.append(f"  row {r}: amax {float(xr.abs().max()):.6g}; bad cols {bad}; x at bad {[float(xr[c]) for c in bad]}")
+        su = sc.view(torch.uint8)
+        info.append(f"  scales shape {tuple(sc.shape)} dtype {sc.dtype} 0xFF {int((su == 0xFF).sum())} min {int(su.min())} max {int(su.max())}")
+    raise RuntimeError("numbug NANCHK quant\n" + "\n".join(info))
+
+
+def record(kind, gtype, backend, M, N, K, rows, alt, call=None, nA=None, nB=None, dev=None, layer=None, gemm=None):
+    """kind dense|grouped; rows / alt: scheme pieces applied; nA / nB: sign-vector lengths (must be M / N)."""
+    if rows:
+        assert nA == M and nB == N, ("sign vector length != M / N", kind, gtype, nA, nB, M, N, K)
+    want_rows = DENSE_ROWS if kind == "dense" else GROUPED_ROWS
+    want_alt = DENSE_ALT if kind == "dense" else GROUPED_ALT
+    if alt:
+        assert int(K) % P == 0, ("alternation needs K % 128 == 0", kind, gtype, K)
+    if COUNT and (bool(rows) != want_rows or bool(alt) != want_alt):
+        raise RuntimeError(f"numbug: {kind} {gtype} GEMM ran with rows={rows} alt={alt}, scheme {SCHEME} wants "
+                           f"rows={want_rows} alt={want_alt}")
+    if LOG["on"]:
+        r = dict(i=len(LOG["calls"]), kind=kind, type=gtype, backend=backend, M=int(M), N=int(N), K=int(K),
+                 rows=bool(rows), alt=bool(alt), call=call, layer_pos=layer, gemm=gemm)
+        if alt:
+            r["kblocks"] = int(K) // P
+        if rows:
+            r["A"] = _vec_info(nA, key(call, "A"), dev)
+            r["B"] = _vec_info(nB, key(call, "B"), dev)
+            r["A"]["key"] = key(call, "A")
+        LOG["calls"].append(r)
+
+
+EXPECTED = {  # per transformer layer and step (1 micro-batch): (kind, type) -> calls
+    ("dense", "fwd"): 2, ("dense", "dgrad"): 2, ("dense", "wgrad"): 2,
+    ("grouped", "fwd"): 2, ("grouped", "dgrad"): 2, ("grouped", "wgrad"): 2,
+}
+
+
+def check_step(calls, n_layers):
+    """Validate one logged step: counts per (kind, type), scheme flags, sign-vector uniqueness; assign layers by the
+    execution order (forward: layer 0..L-1, 4 calls each; backward: L-1..0, 8 calls each). Raises on failure."""
+    errs = []
+    cnt = {}
+    for c in calls:
+        cnt[(c["kind"], c["type"])] = cnt.get((c["kind"], c["type"]), 0) + 1
+    for k, v in EXPECTED.items():
+        if cnt.get(k, 0) != v * n_layers:
+            errs.append(f"{k}: {cnt.get(k, 0)} calls, expected {v * n_layers}")
+    if len(calls) != 12 * n_layers:
+        errs.append(f"total {len(calls)} != {12 * n_layers}")
+    fw = [c for c in calls if c["type"] == "fwd"]
+    bw = [c for c in calls if c["type"] != "fwd"]
+    pat_f = [("dense", "fwd"), ("dense", "fwd"), ("grouped", "fwd"), ("grouped", "fwd")]
+    for li in range(n_layers):
+        seg = fw[4 * li:4 * li + 4]
+        if [(c["kind"], c["type"]) for c in seg] != pat_f:
+            errs.append(f"forward pattern of layer {li}: {[(c['kind'], c['type']) for c in seg]}")
+        for c in seg:
+            c["layer"] = li
+    for j, li in enumerate(range(n_layers - 1, -1, -1)):
+        for c in bw[8 * j:8 * j + 8]:
+            c["layer"] = li
+    hs = [c[s]["hash"] for c in calls if c.get("rows") for s in ("A", "B")]
+    wk = None
+    if WKEY_STEP:  # weight-side vectors of fwd / dgrad repeat once per micro-batch, everything else unique
+        wk = wkey_report(calls)
+        hs = ([c["A"]["hash"] for c in calls if c.get("rows")]
+              + [c["B"]["hash"] for c in calls if c.get("rows") and c["type"] == "wgrad"]
+              + sorted({c["B"]["hash"] for c in calls if c.get("rows") and c["type"] != "wgrad"}))
+        ga = int(os.environ.get("NUMBUG_GA", "1"))
+        if wk["mult"] and wk["mult"] != [ga]:
+            errs.append(f"weight sign vectors repeat {wk['mult']} times per step, expected {ga}")
+        if wk["prod_diff_min"] is not None and not (0.45 <= wk["prod_diff_min"] <= wk["prod_diff_max"] <= 0.55):
+            errs.append(f"sign products of micro-batches differ in {wk['prod_diff_min']:.3f}..{wk['prod_diff_max']:.3f}")
+    dup = len(hs) - len(set(hs))
+    fr = [c[s]["frac_plus"] for c in calls if c.get("rows") for s in ("A", "B")]
+    sch = {}
+    for c in calls:
+        lab = {(False, False): "plain", (True, False): "s2", (False, True): "s1", (True, True): "s3"}[(c["rows"], c["alt"])]
+        sch[lab] = sch.get(lab, 0) + 1
+        c["scheme"] = lab
+    want = SCHEME or "plain"
+    if set(sch) != {want}:
+        errs.append(f"per-call schemes {sch}, expected all {want}")
+    if any(c["alt"] and c.get("kblocks") is None for c in calls):
+        errs.append("alt call without kblocks")
+    return errs, dict(counts={f"{k[0]}/{k[1]}": v for k, v in sorted(cnt.items())}, total=len(calls), per_call_scheme=sch,
+                      backends=sorted({c["backend"] for c in calls}),
+                      sign_vectors=len(hs), duplicate_hashes=dup, wkey=wk,
+                      frac_plus_min=min(fr) if fr else None, frac_plus_max=max(fr) if fr else None)
+
+
+def wkey_report(calls):
+    """WKEY_STEP: multiplicity of each fwd / dgrad weight sign vector in a step, and for consecutive micro-batches using
+    the same weight vector the fraction of output elements whose sign product r_m s_n differs (= fraction of rows m
+    whose activation / gradient sign differs; ~0.5 for independent keys)."""
+    grp = {}
+    for c in calls:
+        if c.get("rows") and c["type"] != "wgrad":
+            grp.setdefault(c["B"]["hash"], []).append(c)
+    fr = []
+    for cs in grp.values():
+        for c1, c2 in zip(cs, cs[1:]):
+            n = min(c1["A"]["n"], c2["A"]["n"])
+            fr.append(float((bits_k(n, c1["A"]["key"], "cpu") != bits_k(n, c2["A"]["key"], "cpu")).double().mean()))
+    return dict(mult=sorted({len(v) for v in grp.values()}), pairs=len(fr),
+                prod_diff_min=min(fr) if fr else None, prod_diff_max=max(fr) if fr else None)
+
+
+# ------------------------------------------------------------------ Triton sign-flip kernels
+@triton.jit
+def _hash_bit(idx, k):
+    x = idx.to(tl.uint32) + k
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = (x >> 16) ^ x
+    return (x & 1).to(tl.int32)
+
+
+@triton.jit
+def _xor_kernel(x_ptr, y_ptr, R, C, stride_x, stride_y, nr, map_ptr, key_r, key_c, mask_val, alt_div, glob,
+                gglob_ptr, HAS_GGLOB: tl.constexpr,
+                HAS_ROW: tl.constexpr, HAS_COL: tl.constexpr, HAS_MAP: tl.constexpr, HAS_ALT: tl.constexpr,
+                BR: tl.constexpr, BC: tl.constexpr):
+    pr = tl.program_id(0)
+    pc = tl.program_id(1)
+    rows = pr * BR + tl.arange(0, BR)
+    cols = pc * BC + tl.arange(0, BC)
+    rm = rows < R
+    cm = cols < C
+    kr = key_r.to(tl.uint32)
+    kc = key_c.to(tl.uint32)
+    flip = tl.zeros((BR, BC), dtype=tl.int32) + glob
+    if HAS_GGLOB:  # per-group sign (3D [G, nr, C] output viewed as [G * nr, C])
+        gg = tl.load(gglob_ptr + rows // nr, mask=rm, other=0)
+        flip = flip ^ gg[:, None]
+    if HAS_ALT:  # sigma(k // P): columns are in view units, alt_div = view columns per P-block
+        flip = flip ^ ((cols // alt_div) & 1)[None, :]
+    if HAS_ROW:
+        if HAS_MAP:
+            ri = tl.load(map_ptr + rows, mask=rm, other=-1)
+            br = tl.where(ri >= 0, _hash_bit(tl.maximum(ri, 0), kr), 0)
+        else:
+            br = _hash_bit(rows % nr, kr)
+        flip = flip ^ br[:, None]
+    if HAS_COL:
+        bc = _hash_bit(cols, kc)
+        flip = flip ^ bc[None, :]
+    m = rm[:, None] & cm[None, :]
+    r64 = rows[:, None].to(tl.int64)
+    v = tl.load(x_ptr + r64 * stride_x + cols[None, :], mask=m)
+    v = v ^ tl.where(flip != 0, mask_val, 0).to(v.dtype)
+    tl.store(y_ptr + r64 * stride_y + cols[None, :], v, mask=m)
+
+
+def _launch(x2, y2, nr, kr, kc, mask_val, has_row, has_col, row_map=None, alt_div=0, glob=0, gglob=None):
+    R, C = x2.shape
+    BR, BC = 32, 256
+    grid = (triton.cdiv(R, BR), triton.cdiv(C, BC))
+    _xor_kernel[grid](x2, y2, R, C, x2.stride(0), y2.stride(0), nr, row_map if row_map is not None else x2,
+                      kr, kc, mask_val, max(alt_div, 1), int(glob), gglob if gglob is not None else x2,
+                      HAS_GGLOB=gglob is not None, HAS_ROW=has_row, HAS_COL=has_col,
+                      HAS_MAP=row_map is not None, HAS_ALT=alt_div > 0, BR=BR, BC=BC, num_warps=4)
+
+
+def flip_rows(x8: torch.Tensor, k: int, row_dim: int, row_map=None, rows=True, alt=False) -> torch.Tensor:
+    """New tensor: FP8 x8 ([R, C] with row_dim 0, or [G, N, C] with row_dim 1) with the sign bit flipped on every
+    row whose hash bit is 1 (rows=True) XOR on every column in an odd 128-block (alt=True).
+    row_map (int32 [R], optional, 2D only): hash index per row, -1 = no row flip."""
+    assert x8.element_size() == 1 and x8.is_contiguous(), (x8.dtype, x8.shape, x8.stride())
+    C = x8.shape[-1]
+    nr = x8.shape[row_dim]
+    assert (x8.dim() == 2 and row_dim == 0) or (x8.dim() == 3 and row_dim == 1), (x8.shape, row_dim)
+    y = torch.empty_like(x8)
+    if C % 4 == 0:
+        xv, yv, mv, w = x8.view(torch.int32).view(-1, C // 4), y.view(torch.int32).view(-1, C // 4), -0x7F7F7F80, 4
+    else:
+        xv, yv, mv, w = x8.view(torch.int8).view(-1, C), y.view(torch.int8).view(-1, C), -0x80, 1
+    if xv.shape[0] and xv.shape[1]:
+        _launch(xv, yv, nr, k, 0, mv, rows, False, row_map, alt_div=(P // w) if alt else 0)
+    return y
+
+
+def unsign_(out: torch.Tensor, k_rows: int, k_cols: int, rows=True, glob=0, gglob=None) -> torch.Tensor:
+    """out[..., m, n] *= glob_sign * r_m r_n in place (sign-bit XOR, exact). out [M, N] (row stride arbitrary,
+    unit column stride) or contiguous [G, M, N] (same r_m / r_n for every g)."""
+    if NEG_NO_UNSIGN:
+        return out
+    assert out.element_size() in (2, 4) and out.stride(-1) == 1, (out.dtype, out.stride())
+    it = torch.int16 if out.element_size() == 2 else torch.int32
+    mv = -0x8000 if out.element_size() == 2 else -0x80000000
+    if out.dim() == 3:
+        assert out.is_contiguous()
+        o2 = out.view(it).view(-1, out.shape[-1])
+        nr = out.shape[1]
+    else:
+        o2 = out.view(it)
+        nr = out.shape[0]
+    if gglob is not None:
+        assert out.dim() == 3 and gglob.numel() == out.shape[0] and gglob.dtype == torch.int32
+    if o2.numel() and (rows or glob or gglob is not None):
+        _launch(o2, o2, nr, k_rows, k_cols, mv, rows, rows, glob=glob, gglob=gglob)
+    return out
+
+
+NEG_NO_UNSIGN = os.environ.get("NUMBUG_NEG_NO_UNSIGN", "0") == "1"       # negative control only
+NEG_NO_EPI_SIGN = os.environ.get("NUMBUG_NEG_NO_EPI_SIGN", "0") == "1"   # negative control only
+
+
+def pad_row_map(total_m: int, m_pad: int, offs_pad: torch.Tensor, offs: torch.Tensor, lens: torch.Tensor):
+    """int32 [m_pad]: for each row of the rowwise-padded grouped layout (group g starts at offs_pad[g]) the tight
+    token index (group g at offs[g]), -1 for padding rows. No host sync."""
+    dev = offs_pad.device
+    p = torch.arange(m_pad, device=dev, dtype=torch.int64)
+    G = lens.numel()
+    g = torch.searchsorted(offs_pad[1:G + 1].to(torch.int64).contiguous(), p, right=True).clamp_(max=G - 1)
+    local = p - offs_pad.to(torch.int64)[g]
+    valid = (local >= 0) & (local < lens.to(torch.int64)[g])
+    return torch.where(valid, offs.to(torch.int64)[g] + local, torch.full_like(p, -1)).to(torch.int32)
+
+
+# ------------------------------------------------------------------ dense dsv4up GEMM (C = A . B^T, A [M,K], B [N,K])
+def dense_flip_a(a, c, rows=None, alt=None):
+    rows = DENSE_ROWS if rows is None else rows
+    alt = DENSE_ALT if alt is None else alt
+    if not (rows or alt):
+        return a
+    return flip_rows(a, key(c, "A"), 0, rows=rows, alt=alt)
+
+
+def dense_flip_b(b, c, rows=None):
+    rows = DENSE_ROWS if rows is None else rows
+    return flip_rows(b, key(c, "B"), 0) if rows else b
+
+
+def dense_unsign_(res, c, K, rows=None, alt=None):
+    rows = DENSE_ROWS if rows is None else rows
+    alt = DENSE_ALT if alt is None else alt
+    glob = 0
+    if alt:
+        assert K % P == 0, K
+        glob = 0 if NEG_NO_EPI_SIGN else (K // P - 1) & 1
+    return unsign_(res, key(c, "A"), key(c, "B"), rows=rows, glob=glob)
+
+
+def i32(k: int) -> int:
+    """uint32 key -> the int32 with the same bits (one kernel signature for every key)."""
+    k &= M32
+    return k - (1 << 32) if k >= (1 << 31) else k
+
+
+def dense_nb(c, K, rows, alt):
+    """Kernel arguments of the fused dense signs for call c (same keys / bits as dense_flip_a / _b / dense_unsign_)."""
+    glob = 0
+    if alt:
+        assert K % P == 0, K
+        glob = 0 if NEG_NO_EPI_SIGN else (K // P - 1) & 1
+    out = (not NEG_NO_UNSIGN) and bool(rows or glob)
+    return dict(nb_key_a=i32(key(c, "A")), nb_key_b=i32(key(c, "B")), nb_glob=int(glob), NB_ROWS=int(bool(rows)),
+                NB_ALT=int(bool(alt)), NB_OUT=int(out))
+
+
+def dense_gemm(raw_fn, a, b, ap, bp, out_dtype, c, rows=None, alt=None, out=None, fused=None):
+    """One dense dsv4up GEMM with the given scheme pieces (default: the active scheme). fused (default FUSED): signs
+    inside the kernel (raw_fn must accept nb=)."""
+    global CNEG_NOW
+    alt = DENSE_ALT if alt is None else alt
+    fused = FUSED if fused is None else fused
+    if fused:
+        rows = DENSE_ROWS if rows is None else rows
+        if not (rows or alt):
+            with raw():
+                return raw_fn(a, b, ap, bp, out_dtype, out=out)
+        nb = dense_nb(c, a.shape[1], rows, alt)
+        pre = PRESIGNED[0]
+        PRESIGNED[0] = None
+        if pre is not None or not INKERNEL:  # operands signed by the producer (or re-signed here), output sign in the epilogue
+            pa, pb = pre if pre is not None else (None, None)
+            a = resign(a, pa, tag(key(c, "A"), rows, alt))
+            b = resign(b, pb, tag(key(c, "B"), rows, False))
+            nb["NB_OPS"] = 0
+        CNEG_NOW = bool(alt)
+        try:
+            with raw():
+                res = raw_fn(a, b, ap, bp, out_dtype, out=out, nb=nb)
+        finally:
+            CNEG_NOW = False
+        return res
+    CNEG_NOW = bool(alt)
+    try:
+        with raw():
+            res = raw_fn(dense_flip_a(a, c, rows, alt), dense_flip_b(b, c, rows), ap, bp, out_dtype, out=out)
+    finally:
+        CNEG_NOW = False
+    return dense_unsign_(res, c, a.shape[1], rows, alt)
+
+
+# ------------------------------------------------------------------ grouped (Triton MX) launches
+KERNEL_HIT = []  # names appended by the instrumented Triton grouped launchers
+
+
+def epi_glob(K):
+    """Output sign bit of Scheme 1 for a chain of K // 128 WMMAs: (-1)^(nb - 1)."""
+    assert K % P == 0, K
+    return 0 if NEG_NO_EPI_SIGN else (K // P - 1) & 1
+
+
+def wgrad_gglob(offs_pad, G):
+    """Per-group output sign bit of Scheme 1 for the variable-K wgrad (sigma by global 128-block of the colwise-padded
+    token axis; group g's chain covers blocks offs[g]/128 .. offs[g+1]/128 - 1): parity of its last block."""
+    if NEG_NO_EPI_SIGN:
+        return None
+    o = offs_pad.to(torch.int64)
+    return ((o[1:G + 1] // P - 1) & 1).to(torch.int32).contiguous()
+
+
+FUSE_NOW = [None]  # fused-sign arguments for the next instrumented Triton grouped launch (set by grouped_launch)
+
+
+def grouped_nb(kc_a, kc_b, rows, alt, glob=0, gglob=False, ops=1):
+    """Fused grouped-launch signs: keys of the call, scheme pieces, output global sign bit (fwd / dgrad: epi_glob) or
+    per-group sign (wgrad: gglob=True -> parity of each group's last 128-block, computed in-kernel)."""
+    gg = bool(gglob) and bool(alt) and not NEG_NO_EPI_SIGN
+    out = (not NEG_NO_UNSIGN) and bool(rows or glob or gg)
+    return dict(ka=i32(kc_a), kb=i32(kc_b), rows=bool(rows), alt=bool(alt), glob=int(glob), gglob=gg, out=out,
+                ops=int(ops))
+
+
+# ------------------------------------------------------------------ fused S3: producer-side operand signs
+# The quantizers write the signed fp8 operands directly (same bits as flip_rows on their outputs): the dense Gluon
+# mx_quant_dual (nb=) and the HIP MXFP8 dual quantizers (one-shot host parameters via primus_turbo_nb_set_sign).
+# Copies consumed by a later backward GEMM are signed at forward time with the key of the predicted backward call
+# (bwd_calls); the consumer checks the prediction and re-signs exactly (resign) when it is wrong or missing.
+FWD_CALLS = [int(os.environ.get("NUMBUG_FWD_CALLS", "0")) or None]  # forward calls per micro-batch (learned)
+_FWD_FIXED = FWD_CALLS[0] is not None
+PRE_STATS = {"hit": 0, "miss": 0, "fallback": 0, "wstash": 0}
+PRESIGNED = [None]  # (tag_a, tag_b) of the operands of the next dense gemm_nt (set by gemm_fp8_pad)
+
+
+def note_backward():
+    """Called at the start of every FP8 backward wrapper (before its call indices are taken): the first one of a step
+    learns F = forward calls of a micro-batch (= calls made before the first backward). Micro-batch j then spans calls
+    [3 F j, 3 F (j + 1)) (forward F, backward 2 F), so the prediction also holds with gradient accumulation."""
+    if _state.get("phase") != "bwd":  # first backward wrapper of this micro-batch: F = its forward calls
+        F = _state["call"] - _state.get("mb_start", 0)
+        if FUSED and not _FWD_FIXED and F > 0:
+            FWD_CALLS[0] = F
+    _state["phase"] = "bwd"  # the next forward GEMM starts a new micro-batch (weight-key positions)
+
+
+def bwd_calls(c):
+    """Predicted (dgrad, wgrad) call indices of forward call c: the backward replays the forward GEMMs in reverse,
+    two calls each, after all F forward calls of the micro-batch (3 F calls per micro-batch). None = unknown."""
+    F = FWD_CALLS[0]
+    if not F:
+        return None
+    s = peek_mb_start() if c == _state["call"] else _state.get("mb_start", 0)  # start call of c's micro-batch
+    if not 0 <= c - s < F:
+        return None
+    cd = s + F + 2 * (F - 1 - (c - s))
+    return cd, cd + 1
+
+
+def tag(k, rows, alt):
+    """Sign content of a stored operand: (row-hash key or None, sigma applied)."""
+    return (k if rows else None, bool(alt))
+
+
+def resign(x, have, want, row_dim=0, row_map=None, stat=None):
+    """x (fp8) carries the signs `have` (tag, None = no signs); return a tensor carrying `want` (exact XOR).
+    stat: counter for a needed re-sign (default miss / fallback)."""
+    hk, ha = have if have is not None else (None, False)
+    wk, wa = want
+    if (hk, ha) == (wk, wa):
+        PRE_STATS["hit"] += 1
+        return x
+    PRE_STATS[stat or ("miss" if have is not None else "fallback")] += 1
+    if hk != wk:
+        if hk is not None:
+            x = flip_rows(x, hk, row_dim, row_map)
+        if wk is not None:
+            x = flip_rows(x, wk, row_dim, row_map)
+    if ha != wa:
+        x = flip_rows(x, 0, row_dim, rows=False, alt=True)
+    return x
+
+
+# Expert-weight stash (gradient accumulation): the grouped forward quantizes a bf16 expert weight Parameter with the
+# producer signs of its call on the first micro-batch of a step and keeps both fp8 copies; later micro-batches of the
+# same step (same iteration: weights only change in the optimizer step) re-sign that copy exactly to their own keys
+# (one XOR pass per copy) instead of quantizing again. Primus then skips its own quantized-weight cache (WSTASH_ON).
+WSTASH_ON = FUSED and os.environ.get("NUMBUG_S3_WSTASH", "1") == "1"
+WSTASH_GA = [os.environ.get("NUMBUG_S3_WSTASH_GA", "0") == "1"]  # set by Primus when a step has > 1 micro-batch
+_WSTASH = {}
+
+
+def _wkey(b):
+    return (b.data_ptr(), tuple(b.shape), tuple(b.stride()), b.dtype, b.device)
+
+
+def wstash_take(b, hs, row_dim=1):
+    """Stashed (row, row_scale, col, col_scale) of weight b re-signed to the signs hs asks for (sets hs.row_tag /
+    hs.col_tag), or None (not stashed in this iteration -> quantize and wstash_put)."""
+    if not (WSTASH_ON and WSTASH_GA[0] and hs is not None and isinstance(b, torch.nn.Parameter)):
+        return None
+    it = _state["it"]
+    for k_ in [k_ for k_, v_ in _WSTASH.items() if v_[0] != it]:
+        del _WSTASH[k_]
+    e = _WSTASH.get(_wkey(b))
+    if e is None:
+        return None
+    _, (row, srow, col, scol), rt, ct = e
+    (rk, rh, ra), (ck, ch, ca) = hs.row, hs.col
+    wr, wc = tag(rk, rh, ra), tag(ck, ch, ca)
+    row = resign(row, rt, wr, row_dim, stat="wstash")
+    col = resign(col, ct, wc, row_dim, stat="wstash")
+    hs.row_tag, hs.col_tag = wr, wc
+    out = (row, srow, col, scol)
+    _WSTASH[_wkey(b)] = (it, out, wr, wc)
+    return out
+
+
+def wstash_put(b, out, hs):
+    """Stash the quantized copies of weight b (signs: hs.row_tag / hs.col_tag) for the rest of this iteration."""
+    if WSTASH_ON and WSTASH_GA[0] and hs is not None and isinstance(b, torch.nn.Parameter):
+        _WSTASH[_wkey(b)] = (_state["it"], tuple(out), tag_of(hs, "row"), tag_of(hs, "col"))
+
+
+_HIPLIB = [None]
+
+
+def _hiplib():
+    if _HIPLIB[0] is None:
+        import ctypes
+        import primus_turbo
+
+        p = os.path.join(os.path.dirname(primus_turbo.__file__), "lib", "libprimus_turbo_kernels.so")
+        lib = ctypes.CDLL(p)
+        lib.primus_turbo_nb_set_sign.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int, ctypes.c_int]
+        lib.primus_turbo_nb_pending.restype = ctypes.c_int
+        _HIPLIB[0] = lib
+    return _HIPLIB[0]
+
+
+class hip_signs:
+    """Signs for the next HIP MXFP8 dual quantization (rowwise / colwise output): row=(key, hash, alt),
+    col=(key, hash, alt). .row_tag / .col_tag = what was applied (None = nothing, launch did not take them)."""
+
+    def __init__(self, row, col):
+        self.row, self.col = row, col
+
+    def __enter__(self):
+        (rk, rh, ra), (ck, ch, ca) = self.row, self.col
+        self.rm = int(bool(rh)) | (int(bool(ra)) << 1)
+        self.cm = int(bool(ch)) | (int(bool(ca)) << 1)
+        _hiplib().primus_turbo_nb_set_sign((rk or 0) & M32, (ck or 0) & M32, self.rm, self.cm)
+        return self
+
+    def __exit__(self, et, *a):
+        lib = _hiplib()
+        taken = not lib.primus_turbo_nb_pending()
+        if not taken:
+            lib.primus_turbo_nb_set_sign(0, 0, 0, 0)
+        (rk, rh, ra), (ck, ch, ca) = self.row, self.col
+        ok = taken or (self.rm == 0 and self.cm == 0)
+        self.row_tag = tag(rk, rh, ra) if ok else None
+        self.col_tag = tag(ck, ch, ca) if ok else None
+
+
+def signed_call(hs, fn, *a, **kw):
+    """fn(*a, **kw) (one HIP MXFP8 dual quantization) under the hip_signs hs (None = unsigned)."""
+    if hs is None:
+        return fn(*a, **kw)
+    with hs:
+        return fn(*a, **kw)
+
+
+def tag_of(hs, side):
+    """Sign tag of the rowwise ("row") / colwise ("col") output of a hip_signs quantization (None = unsigned)."""
+    return None if hs is None else getattr(hs, side + "_tag", None)
+
+
+def mxq_nb(kr, rh, ra, kt, th, ta):
+    """mx_quant_dual nb= argument (row copy: key kr, hash rh, sigma ra; transposed copy: kt, th, ta)."""
+    return dict(kr=i32(kr or 0), kt=i32(kt or 0), rs=int(bool(rh)) | (int(bool(ra)) << 1),
+                ts=int(bool(th)) | (int(bool(ta)) << 1))
+
+
+def fused_kernel_args(name, K=None, beta_is_one=False):
+    """Called by the instrumented Triton grouped launchers: extra kernel kwargs (empty = plain launch)."""
+    f = FUSE_NOW[0]
+    if f is None:
+        return {}
+    FUSE_NOW[0] = None  # exactly one launch per wrapped call
+    assert not beta_is_one, "numbug fused signs: no beta-1 epilogue"
+    if f["alt"] and K is not None:
+        assert K % P == 0, K
+    kw = dict(nb_key_a=f["ka"], nb_key_b=f["kb"], NB_ROWS=int(f["rows"]), NB_ALT=int(f["alt"]), NB_OUT=int(f["out"]),
+              NB_OPS=int(f.get("ops", 1)))
+    if name == "_grouped_mxfp8_persistent_gemm_kernel":
+        kw["nb_glob"] = f["glob"]
+    else:
+        assert name == "_grouped_mxfp8_variable_k_gemm_kernel", name
+        assert f["glob"] == 0
+        kw["NB_GGLOB"] = int(f["gglob"])
+    return kw
+
+
+class grouped_launch:
+    """raw() + C-neg compile selection + check that the expected Triton kernel ran (the C-neg hook only covers it).
+    nb (grouped_nb): fused signs for this launch (NUMBUG_S3_FUSED)."""
+
+    def __init__(self, alt, expect, nb=None):
+        self.alt, self.expect, self.backend, self.nb = bool(alt), expect, None, nb
+
+    def __enter__(self):
+        global CNEG_NOW
+        _inside[0] += 1
+        CNEG_NOW = self.alt
+        KERNEL_HIT.clear()
+        FUSE_NOW[0] = self.nb
+        return self
+
+    def __exit__(self, et, *a):
+        global CNEG_NOW
+        _inside[0] -= 1
+        CNEG_NOW = False
+        if et is None and self.nb is not None and FUSE_NOW[0] is not None:
+            FUSE_NOW[0] = None
+            raise RuntimeError(f"numbug: fused signs for {self.expect} were not consumed by a kernel launch")
+        FUSE_NOW[0] = None
+        if et is None:
+            hit = list(KERNEL_HIT)
+            self.backend = "triton/" + ",".join(hit) if hit else "unknown"
+            if (COUNT or self.alt) and hit != [self.expect]:
+                raise RuntimeError(f"numbug: grouped FP8 GEMM ran {hit}, expected [{self.expect}]")
+
+
+def launch_hit(name):
+    """Called by the instrumented Triton launchers; returns the NUMBUG_CNEG constexpr for this launch."""
+    global _CNEG_COMPILING
+    KERNEL_HIT.append(name)
+    _CNEG_COMPILING = int(CNEG_NOW)
+    return int(CNEG_NOW)
+
+
+# ------------------------------------------------------------------ C-neg on every dsv4up WMMA (Triton LLVM-IR hook)
+# Sets the C-negate bit (modC bit 0 -> VOP3P neg_lo[2]) on every v_wmma(_scale)_f32_16x16x128 fp8 WMMA of the dsv4up
+# compile with NUMBUG_CNEG=1. Each output chain runs its 128-K WMMAs in K order (BK 256 = two WMMAs per step, no
+# split-K), so with sigma(b) = (-1)^b folded into A: stored acc_b = (-1)^b * sum_{j<=b} A_j.B_j, and the
+# epilogue multiplies by (-1)^(nb-1).
+_WMMA = _re.compile(r"(call <8 x float> @llvm\.amdgcn\.wmma\.(?:scale\.)?f32\.16x16x128\.(?:(?:fp8|bf8)\.(?:fp8|bf8)|f8f6f4)"
+                    r"[^(]*\((?:i32 \d+, )?<16 x i32> [^,]+, (?:i32 \d+, )?<16 x i32> [^,]+, )i16 (\d+), ")
+CNEG_STATS = {"kernels": 0, "wmma": 0, "already": 0, "plain_kernels": 0, "plain_wmma": 0}
+ASM = {}  # variant (0 / 1) -> last amdgcn text of a dsv4up compile (for the ISA check)
+CNEG_KERNELS = ("dsv4up_gemm_kernel", "_grouped_mxfp8_persistent_gemm_kernel", "_grouped_mxfp8_variable_k_gemm_kernel")
+
+
+def _cneg(ll: str) -> str:
+    names = [n for n in CNEG_KERNELS if f"@{n}" in ll]
+    if not names:
+        return ll
+    n = len(_WMMA.findall(ll))
+    if not _CNEG_COMPILING:
+        CNEG_STATS["plain_kernels"] += 1
+        CNEG_STATS["plain_wmma"] += n
+        return ll
+    CNEG_STATS["kernels"] += 1
+    out = []
+    for line in ll.split("\n"):
+        m = _WMMA.search(line)
+        if m:
+            mod = int(m.group(2))
+            if mod & 1:
+                CNEG_STATS["already"] += 1
+            CNEG_STATS["wmma"] += 1
+            line = line[:m.start()] + m.group(1) + f"i16 {mod | 1}, " + line[m.end():]
+        out.append(line)
+    CNEG_STATS.setdefault("by_kernel", {}).setdefault(names[0], 0)
+    CNEG_STATS["by_kernel"][names[0]] += n
+    assert n > 0, f"C-neg compile of {names[0]} has no matching WMMA call in the LLVM IR"
+    print(f"[numbug] C-neg hook: {names[0]} compile #{CNEG_STATS['kernels']}: {n} WMMA calls in LLVM IR negated "
+          f"(already negated before: {CNEG_STATS['already']})", flush=True)
+    return "\n".join(out)
+
+
+def _asm_tap(src):
+    for n in CNEG_KERNELS:
+        if n in src:
+            ASM[(n, _CNEG_COMPILING)] = src
+            if n == "dsv4up_gemm_kernel":
+                ASM[_CNEG_COMPILING] = src
+    return src
+
+
+def _hook(*args):
+    if not args:
+        return "numbug_cneg", "numbug-cneg-all-v3"
+    self, stages, options, language, capability = args
+    orig = stages["llir"]
+    stages["llir"] = lambda src, metadata: _cneg(orig(src, metadata))
+    if "amdgcn" in stages:
+        orig_a = stages["amdgcn"]
+        stages["amdgcn"] = lambda src, metadata: _asm_tap(orig_a(src, metadata))
+
+
+def isa_counts(asm: str):
+    """(WMMA instructions, those with C-neg) in a dsv4up amdgcn listing."""
+    w = [l for l in asm.split("\n") if _re.search(r"\bv_wmma", l)]
+    neg = [l for l in w if "neg_lo:[0,0,1]" in l or _re.search(r"neg_lo:\[\d,\d,1\]", l)]
+    return len(w), len(neg)
+
+
+def unpack_scales(packed, R, K):
+    """dsv4up packed MX scales [R/128, K*4] uint8 -> E8M0 codes [R, K/32]
+    (packed[c, kc*512 + j*16 + i*4 + s] = code[c*128 + i*32 + j, kc*4 + s])."""
+    p = packed.view(torch.uint8).reshape(R // 128, K // 128, 32, 4, 4)  # c, kc, j, i, s
+    return p.permute(0, 3, 2, 1, 4).reshape(R, K // 32)              # c, i, j | kc, s
+
+
+if DENSE_ALT or os.environ.get("NUMBUG_CNEG_HOOK", "0") == "1":
+    from triton import knobs as _knobs
+
+    assert _knobs.runtime.add_stages_inspection_hook is None, "another stages hook is installed"
+    _knobs.runtime.add_stages_inspection_hook = _hook
+
+
+# ------------------------------------------------------------------ in-situ accuracy probe (live training tensors)
+# On probe iterations, for the FP8 GEMMs of layers PROBE["layers"] (default first / middle / last), the training
+# kernel output (after the scheme's output sign) is compared with the FP64 product of the same quantized operands
+# (sign flips undone, same scales; fused S3: the operands arrive producer-signed -> the probe undoes the `have` tags
+# that training's resign() sees, see _probe_unsign) on a sub-block: rows [:R] x cols [:C] (dense / grouped fwd + dgrad: the largest
+# group's first tokens; wgrad: [:256] x [:256] of every expert). "plain_rerun" re-runs the plain kernel on the same
+# sub-block. Nothing here touches training state: no RNG, no call counter, outputs discarded.
+_pos = {}
+
+
+def gemm_id(kind, gtype):
+    """(layer, gemm name) of the current call from its position in the step (forward: per layer qkv, proj, fc1, fc2;
+    backward: layers in reverse, fc2 / fc1 / proj / qkv dgrad + wgrad)."""
+    n = _pos.get((kind, gtype), 0)
+    _pos[(kind, gtype)] = n + 1
+    L = PROBE.get("L", 0)
+    names = {("dense", True): ("qkv", "proj"), ("grouped", True): ("fc1", "fc2"),
+             ("dense", False): ("proj", "qkv"), ("grouped", False): ("fc2", "fc1")}[(kind, gtype == "fwd")]
+    layer = n // 2 if gtype == "fwd" else (L - 1 - n // 2 if L else -1 - n // 2)
+    return layer, names[n % 2]
+
+
+def peek_gemm_id(kind, gtype):
+    """gemm_id of the next call of (kind, gtype) without advancing the position counter."""
+    n = _pos.get((kind, gtype), 0)
+    r = gemm_id(kind, gtype)
+    _pos[(kind, gtype)] = n
+    return r
+
+
+def _want(layer):
+    return PROBE["on"] and layer in PROBE.get("layers", ())
+
+
+def _stats(out, ref):
+    out = out.to(torch.float64)
+    m = ~((ref == 0) & (out == 0))  # drop exact-zero padding entries
+    o, r = out[m], ref[m]
+    e = o - r
+    rr = r.pow(2).mean().sqrt()
+    eb = o - r.to(torch.bfloat16).to(torch.float64)
+    nz = eb != 0
+    return dict(bias=float(e.mean() / rr), ci95=float(1.96 * e.std() / e.numel() ** 0.5 / rr),
+                below=float((eb[nz] < 0).double().mean()) if nz.any() else float("nan"),
+                rms=float(e.pow(2).mean().sqrt() / rr), snr_db=float(10 * torch.log10(r.pow(2).sum() / e.pow(2).sum())),
+                n=int(e.numel()))
+
+
+def _hbits_t(idx, k):
+    """torch twin of the Triton _hash_bit (same as bits_k) for arbitrary int64 hash indices."""
+    x = (idx + (k & M32)) & M32
+    for _ in range(2):
+        x = (((x >> 16) ^ x) * 0x45D9F3B) & M32
+    x = (x >> 16) ^ x
+    return x & 1
+
+
+def _probe_unsign(x8, have, rows_idx):
+    """Probe only: copy of the fp8 sub-block x8 [r, K] (all K columns, global column 0 first) with the signs `have`
+    removed (tag(): (row-hash key or None, sigma applied); None = unsigned). rows_idx: int64 [r] global hash index of
+    each row (tight token index for the padded grouped layouts, -1 = no row sign). Exact sign-bit XOR, same bits as
+    flip_rows; touches no training state (no PRE_STATS, no call / key counters)."""
+    if have is None:
+        return x8
+    hk, ha = have
+    if hk is None and not ha:
+        return x8
+    r, K = x8.shape
+    flip = torch.zeros(r, K, dtype=torch.uint8, device=x8.device)
+    if hk is not None:
+        rb = torch.where(rows_idx >= 0, _hbits_t(rows_idx.clamp(min=0), hk), torch.zeros_like(rows_idx))
+        flip ^= rb.to(torch.uint8)[:, None]
+    if ha:
+        flip ^= ((torch.arange(K, device=x8.device) // P) & 1).to(torch.uint8)[None, :]
+    return (x8.contiguous().view(torch.uint8) ^ (flip << 7)).view(x8.dtype)
+
+
+def _deq(x8, codes):
+    return x8.to(torch.float64) * torch.exp2(codes.to(torch.float64) - 127.0).repeat_interleave(32, dim=1)
+
+
+def _emit(kind, gtype, layer, name, K, kernel, plain, ref, absref=None, **kw):
+    """absref: FP64 |A|.|B|^T on the sub-block -> abs_ratio = mean(|A||B|^T) / rms(exact) (perturbation calibration)."""
+    if absref is not None:
+        m = ~((ref == 0) & (absref == 0))
+        kw["abs_ratio"] = float(absref[m].mean() / ref[m].pow(2).mean().sqrt())
+        if INJ != 0.0:
+            kw["inject"] = dict(k=INJ, gamma=GAMMA[name][gtype], expected_bias=-INJ * GAMMA[name][gtype] * kw["abs_ratio"])
+    PROBE["out"].append(dict(kind=kind, type=gtype, layer=int(layer), gemm=name, K=int(K), scheme=SCHEME or "plain",
+                             kernel=_stats(kernel, ref), plain_rerun=_stats(plain, ref), **kw))
+
+
+def probe_dense(raw_fn, a, b, ap, bp, res, gtype, layer, name, R=256, C=512, have=None):
+    """a [M, K], b [N, K] quantized operands as given to gemm_nt, ap / bp packed scales, res = training output [M, N].
+    have: (tag_a, tag_b) signs a / b carry (fused S3 producer signs = PRESIGNED of the call; None = unsigned)."""
+    if not _want(layer):
+        return
+    Kp = a.shape[1]
+    R, C = min(R, a.shape[0]), min(C, b.shape[0])
+    ha, hb = have if have is not None else (None, None)
+    a1 = _probe_unsign(a[:R].contiguous(), ha, torch.arange(R, device=a.device))
+    b1 = _probe_unsign(b[:C].contiguous(), hb, torch.arange(C, device=b.device))
+    ap1, bp1 = ap[:R // 128].contiguous(), bp[:C // 128].contiguous()
+    Ad, Bd = _deq(a1, unpack_scales(ap1, R, Kp)), _deq(b1, unpack_scales(bp1, C, Kp))
+    ref = Ad @ Bd.T
+    absref = Ad.abs() @ Bd.abs().T
+    with raw():
+        plain = raw_fn(a1, b1, ap1, bp1, res.dtype)
+    kw = {"absref": absref}
+    if gtype == "wgrad":  # K = tokens: where the large-magnitude tokens sit relative to the 128-blocks / sequences
+        cm = Ad.abs().amax(0) * Bd.abs().amax(0)  # per-token max |a| * max |b| over the sub-block
+        top = cm.topk(8).indices.tolist()
+        e = (cm ** 2).view(-1, P).sum(1)
+        kw.update(top_tokens=top, top_tokens_mod_8192=[k % 8192 for k in top],
+                  top_tokens_block_parity=[(k // P) & 1 for k in top],
+                  even_block_share_of_token_energy=float(e[0::2].sum() / e.sum()))
+    _emit("dense", gtype, layer, name, Kp, res[:R, :C], plain, ref, M=int(a.shape[0]), N=int(b.shape[0]), **kw)
+
+
+def probe_gnt(impl, a, a_s, b, b_s, out, group_lens, offs_pad, kw, gtype, layer, name, R=256, C=512, have=None):
+    """grouped fwd / dgrad: a [M_pad, K] rowwise-padded, b [G, N, K] as quantized (have = (tag_a, tag_b): signs they
+    carry, a's row hash indexed by tight token; None = unsigned); out = training output, tight rows.
+    Sub-block: the largest group's first R tokens (padded row offs_pad[g], tight row sum(lens[:g])) x first C columns."""
+    if not _want(layer):
+        return
+    gl = [int(x) for x in group_lens.tolist()]
+    g = max(range(len(gl)), key=gl.__getitem__)  # largest group (group 0 is often empty in deep layers)
+    n0 = min(R, gl[g])
+    if n0 == 0:
+        return
+    p0, t0 = int(offs_pad[g]), sum(gl[:g])  # padded-layout row of the group start / tight token index
+    C = min(C, b.shape[1])
+    ha, hb = have if have is not None else (None, None)
+    a1, as1 = a[p0:p0 + n0].contiguous(), a_s[p0:p0 + n0].contiguous()
+    a1 = _probe_unsign(a1, ha, torch.arange(t0, t0 + n0, device=a.device))
+    b1, bs1 = b[g:g + 1, :C].contiguous(), b_s[g:g + 1, :C].contiguous()
+    b1 = _probe_unsign(b1[0], hb, torch.arange(C, device=b.device)).unsqueeze(0)
+    Ad, Bd = _deq(a1, as1.view(torch.uint8)), _deq(b1[0], bs1[0].view(torch.uint8))
+    ref = Ad @ Bd.T
+    absref = Ad.abs() @ Bd.abs().T
+    lens1 = torch.tensor([n0], device=a.device, dtype=group_lens.dtype)
+    offs1 = torch.tensor([0, n0], device=a.device, dtype=torch.int64)
+    with grouped_launch(False, "_grouped_mxfp8_persistent_gemm_kernel"):
+        plain = impl(a1, b1, as1, bs1, lens1, offs1, group_offs_out=offs1, **kw)[:n0]
+    _emit("grouped", gtype, layer, name, a.shape[1], out[t0:t0 + n0, :C], plain, ref, absref, M=int(out.shape[0]),
+          N=int(b.shape[1]), group=g, rows=n0)
+
+
+def probe_gwg(fn, got, ac, gs, as_, lens, offs, kw, grad_b, layer, name, R=256, C=256, have=None):
+    """grouped wgrad: got [OUT_M, T_pad], ac [OUT_N, T_pad] as quantized (have = (tag_got, tag_ac), None = unsigned);
+    grad_b = training output [G, OUT_M, OUT_N]."""
+    if not _want(layer):
+        return
+    hg, ha = have if have is not None else (None, None)
+    g1 = _probe_unsign(got[:R].contiguous(), hg, torch.arange(min(R, got.shape[0]), device=got.device))
+    a1 = _probe_unsign(ac[:C].contiguous(), ha, torch.arange(min(C, ac.shape[0]), device=ac.device))
+    gs1, as1 = gs[:R].contiguous(), as_[:C].contiguous()
+    G1, A1 = _deq(g1, gs1.view(torch.uint8)), _deq(a1, as1.view(torch.uint8))
+    op = offs.tolist()
+    ref = torch.stack([G1[:, op[g]:op[g + 1]] @ A1[:, op[g]:op[g + 1]].T for g in range(len(op) - 1)])
+    absref = torch.stack([G1[:, op[g]:op[g + 1]].abs() @ A1[:, op[g]:op[g + 1]].abs().T for g in range(len(op) - 1)])
+    with grouped_launch(False, "_grouped_mxfp8_variable_k_gemm_kernel"):
+        plain = fn(g1, a1, gs1, as1, lens, offs, **kw)
+    _emit("grouped", "wgrad", layer, name, got.shape[1], grad_b[:, :R, :C], plain, ref, absref, M=int(got.shape[0]),
+          N=int(ac.shape[0]), groups=len(op) - 1)

@@ -2143,10 +2143,39 @@ def grouped_gemm_fp8_blockwise_variable_k_triton_kernel(
 # ###########################################################################
 
 
-VEC_SIZE = 32
+
+# NUMBUG_S3_FUSED: in-kernel scheme signs (ops/scheme2.py). Same counter hash as scheme2._hash_bit; the
+# FP8 sign bit of A rows (hash(m) [^ sigma(k // 128)]) and B rows (hash(n)) is XORed in registers right after the
+# load, the output sign hash(m) ^ hash(n) ^ glob is XORed into the stored bits (exactly scheme2.flip_rows / unsign_).
+@triton.jit
+def _nb_hash_bit(idx, k):
+    x = idx.to(tl.uint32) + k.to(tl.uint32, bitcast=True)
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = (x >> 16) ^ x
+    return (x & 1).to(tl.int32)
 
 
 @triton.jit
+def _nb_xor8(x, bit):
+    """FP8 tensor x with its sign bit XORed by bit (int32 0/1, broadcastable)."""
+    m = (bit * 0x80).to(tl.uint8)
+    return (x.to(tl.uint8, bitcast=True) ^ m).to(x.dtype, bitcast=True)
+
+
+@triton.jit
+def _nb_out_sign(c, bit):
+    """16- or 32-bit float tensor c with its sign bit XORed by bit (int32 0/1, broadcastable)."""
+    if c.dtype.primitive_bitwidth == 16:
+        return (c.to(tl.int16, bitcast=True) ^ (bit * -32768).to(tl.int16)).to(c.dtype, bitcast=True)
+    else:
+        return (c.to(tl.int32, bitcast=True) ^ (bit << 31)).to(c.dtype, bitcast=True)
+
+
+VEC_SIZE = 32
+
+
+@triton.jit(do_not_specialize=["nb_key_a", "nb_key_b", "nb_glob"])
 def _grouped_mxfp8_persistent_gemm_kernel(
     A,
     B,
@@ -2182,6 +2211,14 @@ def _grouped_mxfp8_persistent_gemm_kernel(
     EVEN_K: tl.constexpr,
     A_FMT: tl.constexpr,  # "e4m3"/"e5m2" — A and B formats are independent (HYBRID
     B_FMT: tl.constexpr,  # uses e4m3 weights with e5m2 grad_out in the bwd GEMMs)
+    NUMBUG_CNEG: tl.constexpr = 0,  # sign scheme: compile variant with C-neg on every WMMA (ops/scheme2.py)
+    nb_key_a=0,  # sign-scheme fused signs (int32 bit patterns of scheme2.key(c, "A" / "B")), output global sign bit
+    nb_key_b=0,
+    nb_glob=0,
+    NB_ROWS: tl.constexpr = 0,  # A rows hash(tight token index) / B rows hash(n)
+    NB_ALT: tl.constexpr = 0,  # sigma(k // 128) on A (BLOCK_SIZE_K == 128: one K-block per iteration)
+    NB_OUT: tl.constexpr = 0,  # output sign (rows: hash(m) ^ hash(n)) ^ nb_glob
+    NB_OPS: tl.constexpr = 1,  # 1: XOR the operand signs in-kernel; 0: operands arrive signed (producer-fused)
 ):
     pid = tl.program_id(0)
     if NUM_XCDS != 1:
@@ -2249,9 +2286,20 @@ def _grouped_mxfp8_persistent_gemm_kernel(
         loop_k = tl.cdiv(K, BLOCK_SIZE_K)
         if not EVEN_K:
             loop_k -= 1  # last partial K-block handled separately (masked)
+        if NB_ROWS:
+            nb_ra = _nb_hash_bit(m_out + rm, nb_key_a)  # tight token index (rm < M_g: never a padding row)
+            nb_rb = _nb_hash_bit(rn, nb_key_b)
+        else:
+            nb_ra = tl.zeros((BLOCK_SIZE_M,), dtype=tl.int32)
         for ki in range(0, loop_k):
             a = tl.load(tl.multiple_of(A_BASE, (1, 16)), cache_modifier=CACHE_MODIFIER)  # (BM, BK)
             b = tl.load(tl.multiple_of(B_BASE, (16, 1)), cache_modifier=CACHE_MODIFIER)  # (BK, BN)
+            if NB_OPS and NB_ALT:
+                a = _nb_xor8(a, (nb_ra ^ (ki & 1))[:, None])
+            elif NB_OPS and NB_ROWS:
+                a = _nb_xor8(a, nb_ra[:, None])
+            if NB_OPS and NB_ROWS:
+                b = _nb_xor8(b, nb_rb[None, :])
             a_s = tl.trans(tl.load(AS_BASE))  # (BK//VEC, BM) -> (BM, BK//VEC)
             b_s = tl.trans(tl.load(BS_BASE))  # (BK//VEC, BN) -> (BN, BK//VEC)
             acc = tl.dot_scaled(a, a_s, A_FMT, b, b_s, B_FMT, acc)
@@ -2276,6 +2324,9 @@ def _grouped_mxfp8_persistent_gemm_kernel(
                 other=0.0,
                 cache_modifier=CACHE_MODIFIER,
             )
+            if NB_OPS and NB_ROWS:  # only the in-range K entries (the reference flips the tensor; masked loads stay +0)
+                a = _nb_xor8(a, nb_ra[:, None] & k_mask[None, :].to(tl.int32))
+                b = _nb_xor8(b, nb_rb[None, :] & k_mask[:, None].to(tl.int32))
             a_s = tl.trans(tl.load(AS_BASE))
             b_s = tl.trans(tl.load(BS_BASE))
             acc = tl.dot_scaled(a, a_s, A_FMT, b, b_s, B_FMT, acc)
@@ -2283,6 +2334,12 @@ def _grouped_mxfp8_persistent_gemm_kernel(
         c = acc.to(C.type.element_ty)
         rm_s = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M_g
         rn_s = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+        if NB_OUT:
+            if NB_ROWS:
+                nb_o = (_nb_hash_bit(m_out + rm_s, nb_key_a)[:, None] ^ _nb_hash_bit(rn_s, nb_key_b)[None, :]) ^ nb_glob
+            else:
+                nb_o = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.int32) + nb_glob
+            c = _nb_out_sign(c, nb_o)
         rn_s = tl.max_contiguous(tl.multiple_of(rn_s, BLOCK_SIZE_N), BLOCK_SIZE_N)
         c_mask = (rm_s[:, None] < M_g) & (rn_s[None, :] < N)
         C_ = C + (m_out + rm_s[:, None]) * stride_cm + rn_s[None, :] * stride_cn
@@ -2332,6 +2389,9 @@ def grouped_gemm_mxfp8_triton_kernel(
     num_sms = min(total_tiles, cu)
     chunk = 64 if num_sms >= NUM_XCDS * 64 else 32
     grid = (num_sms,)
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _cn = _s2.launch_hit("_grouped_mxfp8_persistent_gemm_kernel")
     _grouped_mxfp8_persistent_gemm_kernel[grid](
         a,
         b,
@@ -2372,7 +2432,10 @@ def grouped_gemm_mxfp8_triton_kernel(
         waves_per_eu=0,
         matrix_instr_nonkdim=16,
         kpack=1,
+        NUMBUG_CNEG=_cn,
+        **_s2.fused_kernel_args("_grouped_mxfp8_persistent_gemm_kernel", K=K, beta_is_one=False),
     )
+    _s2._CNEG_COMPILING = 0
     return c
 
 
@@ -2385,7 +2448,7 @@ def grouped_gemm_mxfp8_triton_kernel(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nb_key_a", "nb_key_b"])
 def _grouped_mxfp8_variable_k_gemm_kernel(
     LHS,
     RHS,
@@ -2419,6 +2482,14 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
     LHS_FMT: tl.constexpr,  # "e4m3"/"e5m2" — independent (HYBRID wgrad is
     RHS_FMT: tl.constexpr,  # e5m2 grad_out x e4m3 activation)
     BETA_IS_ONE: tl.constexpr = False,
+    NUMBUG_CNEG: tl.constexpr = 0,  # sign scheme: compile variant with C-neg on every WMMA (ops/scheme2.py)
+    nb_key_a=0,  # sign-scheme fused signs: LHS rows hash(out feature m), RHS rows hash(in feature n)
+    nb_key_b=0,
+    NB_ROWS: tl.constexpr = 0,
+    NB_ALT: tl.constexpr = 0,  # sigma(global 128-block of the colwise-padded token axis) on LHS
+    NB_OUT: tl.constexpr = 0,  # output sign (rows: hash(m) ^ hash(n)) [^ NB_GGLOB parity of the group's last block]
+    NB_GGLOB: tl.constexpr = 0,
+    NB_OPS: tl.constexpr = 1,  # 1: XOR the operand signs in-kernel; 0: operands arrive signed (producer-fused)
 ):
     """With ``BETA_IS_ONE=True`` the kernel computes ``C = C + LHS[g] @ RHS[g]^T``,
     folding a gradient accumulation into the epilogue."""
@@ -2472,9 +2543,21 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
         acc_dtype = tl.float32
         acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype)
         loop_k = M_g // BLOCK_SIZE_K  # padded → no mask
-        for _ in range(loop_k):
+        if NB_ROWS:
+            nb_ra = _nb_hash_bit(rm, nb_key_a)
+            nb_rb = _nb_hash_bit(rn, nb_key_b)
+        else:
+            nb_ra = tl.zeros((BLOCK_SIZE_M,), dtype=tl.int32)
+        nb_blk0 = (m_start // BLOCK_SIZE_K).to(tl.int32)  # global 128-block of this group's first token
+        for _ki in range(loop_k):
             l = tl.load(tl.multiple_of(L_BASE, (1, 16)), cache_modifier=CACHE_MODIFIER)  # (BM, BK)
             r = tl.load(tl.multiple_of(R_BASE, (16, 1)), cache_modifier=CACHE_MODIFIER)  # (BK, BN)
+            if NB_OPS and NB_ALT:
+                l = _nb_xor8(l, (nb_ra ^ ((nb_blk0 + _ki) & 1))[:, None])
+            elif NB_OPS and NB_ROWS:
+                l = _nb_xor8(l, nb_ra[:, None])
+            if NB_OPS and NB_ROWS:
+                r = _nb_xor8(r, nb_rb[None, :])
             ls = tl.trans(tl.load(LS_BASE))  # (BK//VEC, BM) -> (BM, BK//VEC)
             rs = tl.trans(tl.load(RS_BASE))
             acc = tl.dot_scaled(l, ls, LHS_FMT, r, rs, RHS_FMT, acc)
@@ -2490,6 +2573,13 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
         if BETA_IS_ONE:
             acc += tl.load(C_, mask=cmask, other=0.0).to(acc_dtype)
         c = acc.to(C.type.element_ty)
+        if NB_OUT:
+            nb_o = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.int32)
+            if NB_ROWS:
+                nb_o = nb_o ^ _nb_hash_bit(rm_s, nb_key_a)[:, None] ^ _nb_hash_bit(rn_s, nb_key_b)[None, :]
+            if NB_GGLOB:  # (-1)^(nb - 1): parity of the group's last global 128-block (empty group: -1 & 1 = 1)
+                nb_o = nb_o ^ (((m_start + M_g) // BLOCK_SIZE_K - 1) & 1).to(tl.int32)
+            c = _nb_out_sign(c, nb_o)
         tl.store(C_, c, cmask)
 
 
@@ -2531,6 +2621,9 @@ def grouped_gemm_mxfp8_variable_k_triton_kernel(
     total_tiles = G * tiles_m * tiles_n
     num_sms = min(total_tiles, cu)
     chunk = 64 if num_sms >= NUM_XCDS * 64 else 32
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _cn = _s2.launch_hit("_grouped_mxfp8_variable_k_gemm_kernel")
     _grouped_mxfp8_variable_k_gemm_kernel[(num_sms,)](
         lhs,
         rhs,
@@ -2569,5 +2662,8 @@ def grouped_gemm_mxfp8_variable_k_triton_kernel(
         waves_per_eu=2,
         matrix_instr_nonkdim=16,
         kpack=1,
+        NUMBUG_CNEG=_cn,
+        **_s2.fused_kernel_args("_grouped_mxfp8_variable_k_gemm_kernel", K=None, beta_is_one=(beta == 1.0)),
     )
+    _s2._CNEG_COMPILING = 0
     return c

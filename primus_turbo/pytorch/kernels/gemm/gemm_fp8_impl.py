@@ -528,6 +528,9 @@ def gemm_fp8_impl(
     granularity: int,
     default_backend: int,
 ) -> torch.Tensor:
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.guard("gemm_fp8_impl", always=True)
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
     user_backend_choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP8)
     granularity_enum = ScalingGranularity(granularity)
@@ -561,6 +564,9 @@ def gemm_fp8_accum_impl(
     out: torch.Tensor,
     default_backend: int,
 ) -> None:
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.guard("gemm_fp8_accum_impl", always=True)
     """Dense FP8 GEMM that accumulates into ``out`` instead of returning.
 
     Computes ``out += op(A) @ op(B)``, folding the accumulation into the GEMM

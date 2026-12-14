@@ -36,6 +36,22 @@ GROUP_SIZE_M = 4
 
 
 @gluon.jit
+def _nb_hash_bit(idx, k):
+    """Sign scheme (ops/scheme2.py _hash_bit): counter-hash bit (int32 0/1) of row index idx under key k (int32 bits)."""
+    x = idx.to(gl.uint32) + k.to(gl.uint32, bitcast=True)
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = (x >> 16) ^ x
+    return (x & 1).to(gl.int32)
+
+
+@gluon.jit
+def _nb_xor8(x, m8):
+    """FP8 tensor x XOR the per-row / per-column byte mask m8 (uint8 0x00 / 0x80, broadcastable): sign-bit flip."""
+    return (x.to(gl.uint8, bitcast=True) ^ m8).to(x.dtype, bitcast=True)
+
+
+@gluon.jit
 def _chiplet_transform(pid, num_workgroups, num_xcds: gl.constexpr):
     xcd = pid % num_xcds
     pos_in_xcd = pid // num_xcds
@@ -184,6 +200,12 @@ def _consume_tail(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     CTA_N: gl.constexpr,
+    nb_a0=0,
+    nb_a1=0,
+    nb_b_lo=0,
+    nb_b_hi=0,
+    NB_A: gl.constexpr = 0,
+    NB_B: gl.constexpr = 0,
 ):
     with gl.amd.warp_pipeline_stage("b2_tail_load_low"):
         a0 = a_buf.index(data_slot).slice(0, BLOCK_M, 0).slice(0, 128, 1).load(layout=DOT_A)
@@ -202,6 +224,11 @@ def _consume_tail(
         )
         b0_lo = _mxfp8_load_b2_parent(b_buf, data_slot, 0, 0, B2_LOAD_LAYOUT, DOT_B)
         b0_hi = _mxfp8_load_b2_parent(b_buf, data_slot, 128, 0, B2_LOAD_LAYOUT, DOT_B)
+        if NB_A:
+            a0 = _nb_xor8(a0, gl.expand_dims(nb_a0, 1))
+        if NB_B:
+            b0_lo = _nb_xor8(b0_lo, gl.expand_dims(nb_b_lo, 0))
+            b0_hi = _nb_xor8(b0_hi, gl.expand_dims(nb_b_hi, 0))
     with gl.amd.warp_pipeline_stage("b2_tail_compute_low"):
         acc0 = gl.amd.cdna5.wmma_scaled(a0, as0, "e4m3", b0_lo, bs0_lo, "e4m3", acc0)
         acc1 = gl.amd.cdna5.wmma_scaled(a0, as0, "e4m3", b0_hi, bs0_hi, "e4m3", acc1)
@@ -222,6 +249,11 @@ def _consume_tail(
         )
         b1_lo = _mxfp8_load_b2_parent(b_buf, data_slot, 0, 128, B2_LOAD_LAYOUT, DOT_B)
         b1_hi = _mxfp8_load_b2_parent(b_buf, data_slot, 128, 128, B2_LOAD_LAYOUT, DOT_B)
+        if NB_A:
+            a1 = _nb_xor8(a1, gl.expand_dims(nb_a1, 1))
+        if NB_B:
+            b1_lo = _nb_xor8(b1_lo, gl.expand_dims(nb_b_lo, 0))
+            b1_hi = _nb_xor8(b1_hi, gl.expand_dims(nb_b_hi, 0))
     with gl.amd.warp_pipeline_stage("b2_tail_compute_high"):
         acc0 = gl.amd.cdna5.wmma_scaled(a1, as1, "e4m3", b1_lo, bs1_lo, "e4m3", acc0)
         acc1 = gl.amd.cdna5.wmma_scaled(a1, as1, "e4m3", b1_hi, bs1_hi, "e4m3", acc1)
@@ -256,6 +288,12 @@ def _consume_and_refill(
     REFILL_SCALE: gl.constexpr,
     DATA_SCALE_WAITCNT: gl.constexpr,
     CLUSTERED: gl.constexpr = False,
+    nb_a0=0,
+    nb_a1=0,
+    nb_b_lo=0,
+    nb_b_hi=0,
+    NB_A: gl.constexpr = 0,
+    NB_B: gl.constexpr = 0,
 ):
     # upstream _mxfp8_bk256_b2_consume_and_refill; cluster arrive/wait only for a CTA cluster (CLUSTERED)
     tdm.async_wait(DATA_SCALE_WAITCNT)
@@ -280,6 +318,11 @@ def _consume_and_refill(
         a0 = a_buf.index(data_slot).slice(0, BLOCK_M, 0).slice(0, 128, 1).load(layout=DOT_A)
         b0_lo = _mxfp8_load_b2_parent(b_buf, data_slot, 0, 0, B2_LOAD_LAYOUT, DOT_B)
         b0_hi = _mxfp8_load_b2_parent(b_buf, data_slot, 128, 0, B2_LOAD_LAYOUT, DOT_B)
+        if NB_A:
+            a0 = _nb_xor8(a0, gl.expand_dims(nb_a0, 1))
+        if NB_B:
+            b0_lo = _nb_xor8(b0_lo, gl.expand_dims(nb_b_lo, 0))
+            b0_hi = _nb_xor8(b0_hi, gl.expand_dims(nb_b_hi, 0))
     with gl.amd.warp_pipeline_stage("mxfp8_stage1_compute_low"):
         acc0 = gl.amd.cdna5.wmma_scaled(a0, as0, "e4m3", b0_lo, bs0_lo, "e4m3", acc0)
         acc1 = gl.amd.cdna5.wmma_scaled(a0, as0, "e4m3", b0_hi, bs0_hi, "e4m3", acc1)
@@ -300,6 +343,11 @@ def _consume_and_refill(
         )
         b1_lo = _mxfp8_load_b2_parent(b_buf, data_slot, 0, 128, B2_LOAD_LAYOUT, DOT_B)
         b1_hi = _mxfp8_load_b2_parent(b_buf, data_slot, 128, 128, B2_LOAD_LAYOUT, DOT_B)
+        if NB_A:
+            a1 = _nb_xor8(a1, gl.expand_dims(nb_a1, 1))
+        if NB_B:
+            b1_lo = _nb_xor8(b1_lo, gl.expand_dims(nb_b_lo, 0))
+            b1_hi = _nb_xor8(b1_hi, gl.expand_dims(nb_b_hi, 0))
         if CLUSTERED:
             gl.amd.cdna5.cluster.arrive()
         next_a_desc = tdm.update_tensor_descriptor(a_desc, add_offsets=[0, 256])
@@ -343,6 +391,8 @@ def _store_half(
     ACCUM: gl.constexpr,
     CTA_M: gl.constexpr = 1,
     CTA_N: gl.constexpr = 1,
+    nb_flip=0,
+    NB_OUT: gl.constexpr = 0,
 ):
     # (pid_m, pid_n): coordinates of the cluster's first 256x256 tile (in 256-tile units)
     cta_m: gl.constexpr = 256
@@ -360,7 +410,15 @@ def _store_half(
         if ACCUM == 2:  # round the product to C's dtype first (= torch's bf16 add of two bf16 tensors)
             out = out.to(c_ptr.type.element_ty).to(gl.float32)
         out = out + old.to(gl.float32)
-    shared.store(out.to(c_ptr.type.element_ty))
+    if NB_OUT:  # sign-scheme fused output sign: XOR of the sign bit of the rounded value (= scheme2.unsign_)
+        cv = acc.to(c_ptr.type.element_ty)
+        if c_ptr.type.element_ty.primitive_bitwidth == 16:
+            cv = (cv.to(gl.int16, bitcast=True) ^ (nb_flip * -32768).to(gl.int16)).to(c_ptr.type.element_ty, bitcast=True)
+        else:
+            cv = (cv.to(gl.int32, bitcast=True) ^ (nb_flip << 31)).to(c_ptr.type.element_ty, bitcast=True)
+        shared.store(cv.reshape((CTA_M, cta_m, CTA_N, half_n)).permute((0, 2, 1, 3)))
+    else:
+        shared.store(out.to(c_ptr.type.element_ty))
     tdm.async_store(desc, [pid_m, pid_n, 0, half * half_n], shared)
 
 
@@ -467,6 +525,13 @@ def _gemm_tile(
     stride_c1m: gl.constexpr = 0,
     SPLIT_AXIS: gl.constexpr = 0,
     SPLIT0: gl.constexpr = 0,
+    nb_key_a=0,
+    nb_key_b=0,
+    nb_glob=0,
+    NB_ROWS: gl.constexpr = 0,
+    NB_ALT: gl.constexpr = 0,
+    NB_OUT: gl.constexpr = 0,
+    NB_OPS: gl.constexpr = 1,
 ):
     # One 256x256 output tile (pid_m, pid_n) of C[M,N] = A[M,K] . B[N,K]^T, static shapes: K-contiguous A/B
     # (stride_ak = stride_bk = 1), row-major C (stride_cn = 1).
@@ -526,6 +591,22 @@ def _gemm_tile(
     as_desc, bs_desc = _mxfp8_issue_leading4_scale(as_desc, bs_desc, as_buf, bs_buf, 2)
     acc0 = gl.zeros((BLOCK_M, BLOCK_N // 2), dtype=gl.float32, layout=WMMA_LAYOUT)
     acc1 = gl.zeros((BLOCK_M, BLOCK_N // 2), dtype=gl.float32, layout=WMMA_LAYOUT)
+    # sign-scheme fused signs. A row i <-> m = pid_m * BLOCK_M + i; each 256-K iteration holds K-blocks 2t (a0, sigma +1)
+    # and 2t + 1 (a1, sigma -1). B: b*_lo / b*_hi column j <-> n = pid_n * BLOCK_N + (j // 128) * 256 + j % 128
+    # (+ 128 for hi); the accumulators acc0 / acc1 use the same column map.
+    NB_A: gl.constexpr = NB_OPS and (NB_ROWS or NB_ALT)
+    NB_B: gl.constexpr = NB_OPS and NB_ROWS
+    nb_ia = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, dot_a))
+    if NB_ROWS:
+        nb_ra = _nb_hash_bit(nb_ia, nb_key_a)
+    else:
+        nb_ra = nb_ia * 0
+    nb_a0 = (nb_ra * 0x80).to(gl.uint8)
+    nb_a1 = ((nb_ra ^ NB_ALT) * 0x80).to(gl.uint8)
+    nb_jb = gl.arange(0, BLOCK_N // 2, layout=gl.SliceLayout(0, dot_b))
+    nb_nb = pid_n * BLOCK_N + (nb_jb // 128) * 256 + nb_jb % 128
+    nb_b_lo = (_nb_hash_bit(nb_nb, nb_key_b) * 0x80).to(gl.uint8)
+    nb_b_hi = (_nb_hash_bit(nb_nb + 128, nb_key_b) * 0x80).to(gl.uint8)
     iter_max: gl.constexpr = K // 256
     data_scale_waitcnt: gl.constexpr = 4
     for _ in range(0, (iter_max - 4) // 6):
@@ -557,6 +638,12 @@ def _gemm_tile(
                 True,
                 data_scale_waitcnt,
                 CLUSTERED,
+                nb_a0,
+                nb_a1,
+                nb_b_lo,
+                nb_b_hi,
+                NB_A,
+                NB_B,
             )
     for cleanup_pair in range(0, (iter_max - 4) % 6 // 2):
         cleanup_tile = cleanup_pair * 2
@@ -589,6 +676,12 @@ def _gemm_tile(
             True,
             data_scale_waitcnt,
             CLUSTERED,
+            nb_a0,
+            nb_a1,
+            nb_b_lo,
+            nb_b_hi,
+            NB_A,
+            NB_B,
         )
         a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
             a_buf,
@@ -617,6 +710,12 @@ def _gemm_tile(
             True,
             data_scale_waitcnt,
             CLUSTERED,
+            nb_a0,
+            nb_a1,
+            nb_b_lo,
+            nb_b_hi,
+            NB_A,
+            NB_B,
         )
     residual = iter_max - 4
     s0 = residual % 3
@@ -648,6 +747,12 @@ def _gemm_tile(
         True,
         data_scale_waitcnt,
         CLUSTERED,
+        nb_a0,
+        nb_a1,
+        nb_b_lo,
+        nb_b_hi,
+        NB_A,
+        NB_B,
     )
     a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
         a_buf,
@@ -676,6 +781,12 @@ def _gemm_tile(
         False,
         data_scale_waitcnt,
         CLUSTERED,
+        nb_a0,
+        nb_a1,
+        nb_b_lo,
+        nb_b_hi,
+        NB_A,
+        NB_B,
     )
     tdm.async_wait(3)
     acc0, acc1 = _consume_tail(
@@ -697,6 +808,12 @@ def _gemm_tile(
         BLOCK_M,
         BLOCK_N,
         CTA_N,
+        nb_a0,
+        nb_a1,
+        nb_b_lo,
+        nb_b_hi,
+        NB_A,
+        NB_B,
     )
     tdm.async_wait(0)
     acc0, acc1 = _consume_tail(
@@ -718,6 +835,12 @@ def _gemm_tile(
         BLOCK_M,
         BLOCK_N,
         CTA_N,
+        nb_a0,
+        nb_a1,
+        nb_b_lo,
+        nb_b_hi,
+        NB_A,
+        NB_B,
     )
     if CLUSTERED:
         gl.amd.cdna5.cluster.arrive()
@@ -774,13 +897,30 @@ def _gemm_tile(
         shared1 = gl.allocate_shared_memory(
             c_ptr.type.element_ty, [CTA_M, CTA_N, cta_m, half_n], shared_layout
         )
-        _store_half(c_ptr, desc, shared, tm, tn, 0, stride_cm, stride_cn, acc0, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N)
-        _store_half(c_ptr, desc, shared1, tm, tn, 1, stride_cm, stride_cn, acc1, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N)
+        if NB_OUT:
+            gl.static_assert(ACCUM == 0, "numbug fused output sign: no beta-1 epilogue")
+            nb_im = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, WMMA_LAYOUT))
+            nb_jo = gl.arange(0, BLOCK_N // 2, layout=gl.SliceLayout(0, WMMA_LAYOUT))
+            nb_no = pid_n * BLOCK_N + (nb_jo // 128) * 256 + nb_jo % 128
+            if NB_ROWS:
+                nb_rm = gl.expand_dims(_nb_hash_bit(nb_im, nb_key_a) ^ nb_glob, 1)
+                nb_f0 = nb_rm ^ gl.expand_dims(_nb_hash_bit(nb_no, nb_key_b), 0)
+                nb_f1 = nb_rm ^ gl.expand_dims(_nb_hash_bit(nb_no + 128, nb_key_b), 0)
+            else:
+                nb_f0 = gl.expand_dims(nb_im * 0 + nb_glob, 1) ^ gl.expand_dims(nb_no * 0, 0)
+                nb_f1 = nb_f0
+            _store_half(c_ptr, desc, shared, tm, tn, 0, stride_cm, stride_cn, acc0, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N,
+                        nb_f0, NB_OUT)
+            _store_half(c_ptr, desc, shared1, tm, tn, 1, stride_cm, stride_cn, acc1, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N,
+                        nb_f1, NB_OUT)
+        else:
+            _store_half(c_ptr, desc, shared, tm, tn, 0, stride_cm, stride_cn, acc0, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N)
+            _store_half(c_ptr, desc, shared1, tm, tn, 1, stride_cm, stride_cn, acc1, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N)
         tdm.async_wait(0)
         shared1._keep_alive()
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["nb_key_a", "nb_key_b", "nb_glob"])
 def dsv4up_gemm_kernel(
     a_ptr,
     b_ptr,
@@ -810,6 +950,14 @@ def dsv4up_gemm_kernel(
     CTA_N: gl.constexpr,
     ACCUM: gl.constexpr,
     GROUP_M: gl.constexpr = 4,
+    NUMBUG_CNEG: gl.constexpr = 0,  # sign scheme: selects the compile that gets C-neg on every WMMA (ops/scheme2.py)
+    nb_key_a=0,  # sign-scheme fused signs (NUMBUG_S3_FUSED): int32 bits of scheme2.key(c, "A" / "B"), output sign bit
+    nb_key_b=0,
+    nb_glob=0,
+    NB_ROWS: gl.constexpr = 0,
+    NB_ALT: gl.constexpr = 0,
+    NB_OUT: gl.constexpr = 0,
+    NB_OPS: gl.constexpr = 1,  # 1: XOR the operand signs in-kernel; 0: operands arrive signed (producer-fused)
 ):
     pid_m, pid_n = _get_xcd_swizzled_pids(M, N, BLOCK_M, BLOCK_N, GRID_MN, 8, GROUP_M)
     _gemm_tile(
@@ -841,6 +989,13 @@ def dsv4up_gemm_kernel(
         BLOCK_N,
         CTA_M,
         CTA_N,
+        nb_key_a=nb_key_a,
+        nb_key_b=nb_key_b,
+        nb_glob=nb_glob,
+        NB_ROWS=NB_ROWS,
+        NB_ALT=NB_ALT,
+        NB_OUT=NB_OUT,
+        NB_OPS=NB_OPS,
     )
 
 
@@ -1091,7 +1246,8 @@ def _plan(M, N, K, sam, sbn, scm, cdt, accum, cluster=1, group_m=4):
     return p
 
 
-def dsv4up_gemm(a, b, a_packed, b_packed, out=None, out_dtype=torch.bfloat16, accumulate=False, cluster=None, group_m=4):
+def dsv4up_gemm(a, b, a_packed, b_packed, out=None, out_dtype=torch.bfloat16, accumulate=False, cluster=None, group_m=4,
+                nb=None):
     """C[M,N] = A[M,K] . B[N,K]^T; a/b fp8 e4m3 K-contiguous; *_packed from gemm_fp8blk_utils (contiguous
     [rows/128, K*4] uint8). accumulate=True: out += A.B^T (fp32 add, one rounding into out's dtype)."""
     M, K = a.shape
@@ -1108,7 +1264,17 @@ def dsv4up_gemm(a, b, a_packed, b_packed, out=None, out_dtype=torch.bfloat16, ac
     assert tuple(out.shape) == (M, N) and out.stride(1) == 1
     cl = cluster_of(M, N, K, cluster=cluster)
     grid, kw = _plan(M, N, K, a.stride(0), b.stride(0), out.stride(0), out.dtype, acc_mode, cl, group_m)
-    dsv4up_gemm_kernel[grid](a, b, out, a_packed, b_packed, **kw)
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.guard("dsv4up_gemm")
+    cn = int(_s2.CNEG_NOW)
+    _s2._CNEG_COMPILING = cn  # read by the LLVM-IR hook if this launch compiles
+    if nb:  # sign-scheme fused signs (scheme2.dense_gemm_fused): runtime keys / glob + constexpr flags
+        assert not accumulate, "numbug fused signs: no beta-1 epilogue"
+        dsv4up_gemm_kernel[grid](a, b, out, a_packed, b_packed, NUMBUG_CNEG=cn, **nb, **kw)
+    else:
+        dsv4up_gemm_kernel[grid](a, b, out, a_packed, b_packed, NUMBUG_CNEG=cn, **kw)
+    _s2._CNEG_COMPILING = 0
     return out
 
 
@@ -1116,6 +1282,9 @@ _SPLIT_PLANS = {}
 
 
 def dsv4up_gemm_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=False, cluster=None):
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.guard("dsv4up_gemm_split", always=True)
     """One dsv4up GEMM C[M,N] = A[M,K] . B[N,K]^T whose C is two separate row-major outputs (split-output
     epilogue): axis "n" -> out0 [M, N0], out1 [M, N - N0] (columns); axis "m" -> out0 [M0, N], out1 [M - M0, N]
     (rows). The split point (N0 / M0) is a multiple of 256, so every 256x256 tile is stored whole into one output; the

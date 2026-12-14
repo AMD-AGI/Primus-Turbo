@@ -663,6 +663,19 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
 
         a_dtype = b_dtype = _get_fp8_dtype(config.format, True)
 
+        from primus_turbo.pytorch.ops import scheme2 as _s2
+
+        _hs_a = _hs_b = None
+        if _s2.FUSED and (_s2.GROUPED_ROWS or _s2.GROUPED_ALT):  # sign-scheme fused S3: signs written by the quantizers
+            _R, _A = _s2.GROUPED_ROWS, _s2.GROUPED_ALT
+            _c0 = _s2.peek_call()
+            _pr = _s2.bwd_calls(_c0)
+            _kw = _s2.key(_pr[1], "B") if _pr else None  # a colwise = wgrad B operand
+            _th = bool(_R and _pr)
+            _kb, _kd, _thd = _s2.fwd_bkeys(_c0, _pr, _R)  # b rowwise (fwd B) / b colwise (dgrad B) keys
+            _hs_a = _s2.hip_signs((_s2.key(_c0, "A"), _R, _A), (_kw, _th, False))
+            _hs_b = _s2.hip_signs((_kb, _R, False), (_kd, _thd, False))
+
         a_scaling_recipe = ScalingRecipe()
         if not isinstance(a, QuantizedTensor):
             # NOTE: If a is not a QuantizedTensor use grouped_quantize_fp8_with_trans to avoid call dequantize.
@@ -675,7 +688,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
                 group_offs_padded_rowwise,
                 _,
                 _,
-            ) = grouped_quantize_fp8_with_trans(
+            ) = _s2.signed_call(_hs_a, grouped_quantize_fp8_with_trans,
                 a,
                 a_dtype,
                 config.granularity,
@@ -714,14 +727,19 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         if not isinstance(b, QuantizedTensor):
             # NOTE: If b is not a QuantizedTensor use quantize_fp8_with_trans to avoid call dequantize.
 
-            b_fp8_row, b_scale_row, b_fp8_col, b_scale_col = quantize_fp8_with_trans(
-                b,
-                b_dtype,
-                config.granularity,
-                block_size=config.block_size,
-                scaling_recipe=ScalingRecipe(use_2d_block=True),
-                scaling_recipe_for_trans=ScalingRecipe(use_2d_block=True),
-            )
+            _wst = _s2.wstash_take(b, _hs_b)  # sign-scheme fused S3: later micro-batch of the step -> re-signed stash
+            if _wst is not None:
+                b_fp8_row, b_scale_row, b_fp8_col, b_scale_col = _wst
+            else:
+                b_fp8_row, b_scale_row, b_fp8_col, b_scale_col = _s2.signed_call(_hs_b, quantize_fp8_with_trans,
+                    b,
+                    b_dtype,
+                    config.granularity,
+                    block_size=config.block_size,
+                    scaling_recipe=ScalingRecipe(use_2d_block=True),
+                    scaling_recipe_for_trans=ScalingRecipe(use_2d_block=True),
+                )
+                _s2.wstash_put(b, (b_fp8_row, b_scale_row, b_fp8_col, b_scale_col), _hs_b)
             b_row_k_blocked = b_col_k_blocked = False
         else:
             quantized_b = b
@@ -748,12 +766,39 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             b_col_k_blocked = quantized_b_t.k_blocked
 
         total_m = int(a.size(0))
+
+        _s2.note("grouped_fwd", a_fp8_row.shape, b_fp8_row.shape)
+        a_g, b_g = a_fp8_row, b_fp8_row
+        _GR, _GA = _s2.GROUPED_ROWS, _s2.GROUPED_ALT
+        _c = None
+        # Sign schemes. rows (S2): M = tokens (padded rowwise layout -> tight token index), N = expert out features
+        # (same signs for all experts). alt (S1): sigma(k // 128) on A along K + C-neg compile of the Triton kernel.
+        _nb = None
+        if _GR or _GA:
+            assert not b_row_k_blocked, "numbug schemes: k-blocked weight layout not supported"
+            _c = _s2.next_call()
+            ctx.nb_wpos = _s2.reg_call(_c, "fwd")  # weight-key policy (NUMBUG_S3_WKEY=step)
+            _bm, _bn = _s2.key(_c, "A"), _s2.key(_c, "B")
+            if _s2.FUSED:  # operands signed by the quantizers (re-signed here if not), output sign in the epilogue
+                _nb = _s2.grouped_nb(_bm, _bn, _GR, _GA, glob=_s2.epi_glob(a_fp8_row.shape[1]) if _GA else 0, ops=0)
+                _wa = _s2.tag(_bm, _GR, _GA)
+                _ha = _s2.tag_of(_hs_a, "row")
+                _map = (_s2.pad_row_map(total_m, a_fp8_row.shape[0], group_offs_padded_rowwise, group_offs, group_lens)
+                        if (_GR and _ha != _wa) else None)
+                a_g = _s2.resign(a_fp8_row, _ha, _wa, 0, _map)
+                b_g = _s2.resign(b_fp8_row, _s2.tag_of(_hs_b, "row"), _s2.tag(_bn, _GR, False), 1)
+            else:
+                _map = (_s2.pad_row_map(total_m, a_fp8_row.shape[0], group_offs_padded_rowwise, group_offs, group_lens)
+                        if _GR else None)
+                a_g = _s2.flip_rows(a_fp8_row, _bm, 0, _map, rows=_GR, alt=_GA)
+                b_g = _s2.flip_rows(b_fp8_row, _bn, 1) if _GR else b_fp8_row
         # fwd: read rowwise-padded layout (group_offs_padded_rowwise); the output
         # is over-allocated to the padded rows, group_offs_out packs each group
         # tight, then slice [:total_m] back to the user-visible shape.
-        out = grouped_gemm_fp8_impl(
-            a_fp8_row,
-            b_fp8_row,
+        with _s2.grouped_launch(_GA, "_grouped_mxfp8_persistent_gemm_kernel", _nb) as _kh:
+          out = grouped_gemm_fp8_impl(
+            a_g,
+            b_g,
             a_scale_row,
             b_scale_row,
             group_lens,
@@ -768,6 +813,28 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             b_k_blocked=b_row_k_blocked,
         )
         out = out[:total_m]
+        if (_GR or _GA) and _nb is None:
+            _s2.unsign_(out, _bm, _bn, rows=_GR, glob=_s2.epi_glob(a_fp8_row.shape[1]) if _GA else 0)
+        _lay, _gn = _s2.gemm_id("grouped", "fwd")
+        if _s2.INJ != 0.0:  # optional output perturbation for sensitivity tests (same kernel / layout / out dtype, plain compile)
+            with _s2.grouped_launch(False, "_grouped_mxfp8_persistent_gemm_kernel"):
+                _ab = grouped_gemm_fp8_impl(
+                    _s2.abs8(a_fp8_row), _s2.abs8(b_fp8_row), a_scale_row, b_scale_row, group_lens,
+                    group_offs_padded_rowwise, trans_a=False, trans_b=True, out_dtype=out_dtype,
+                    granularity=ScalingGranularity.MX_BLOCKWISE.value, num_cu=num_cu,
+                    default_backend=BackendType.FLYDSL.value, group_offs_out=group_offs, b_k_blocked=b_row_k_blocked,
+                )[:total_m]
+            _s2.inject_(out, _ab, _gn, "fwd")
+            del _ab
+        _s2.nanchk("grouped/fwd", out, (a_fp8_row, b_fp8_row), (a_scale_row, b_scale_row), f"lens {group_lens.tolist()}")
+        _s2.record("grouped", "fwd", _kh.backend, total_m, b_fp8_row.shape[1], a_fp8_row.shape[1], _GR, _GA,
+                   _c, total_m, b_fp8_row.shape[1], a_fp8_row.device, layer=_lay, gemm=_gn)
+        _s2.probe_gnt(grouped_gemm_fp8_impl, a_fp8_row, a_scale_row, b_fp8_row, b_scale_row, out, group_lens,
+                      group_offs_padded_rowwise,
+                      dict(trans_a=False, trans_b=True, out_dtype=out_dtype,
+                           granularity=ScalingGranularity.MX_BLOCKWISE.value, num_cu=num_cu,
+                           default_backend=BackendType.FLYDSL.value), "fwd", _lay, _gn,
+                      have=(_s2.tag_of(_hs_a, "row"), _s2.tag_of(_hs_b, "row")))
 
         ctx.save_for_backward(
             a_fp8_col,
@@ -781,6 +848,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         ctx.out_dtype = out_dtype
         ctx.num_cu = num_cu
         ctx.total_m = total_m
+        ctx.nb_tags = ((_s2.tag_of(_hs_a, "col"), _s2.tag_of(_hs_b, "col")) if (_s2.FUSED and (_GR or _GA)) else None)
         ctx.b_col_k_blocked = b_col_k_blocked
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
@@ -791,6 +859,14 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         grad_out = _ensure_contiguous_grad_out(grad_out)
         (a_fp8_col, a_scale_col, b_fp8_col, b_scale_col, group_lens, group_offs) = ctx.saved_tensors
         grad_out_dtype = _get_fp8_dtype(ctx.config.format, False)
+        from primus_turbo.pytorch.ops import scheme2 as _s2
+
+        _s2.note_backward()
+        _hs_g = None
+        if _s2.FUSED and (_s2.GROUPED_ROWS or _s2.GROUPED_ALT):
+            _R, _A = _s2.GROUPED_ROWS, _s2.GROUPED_ALT
+            _cd0 = _s2.peek_call()
+            _hs_g = _s2.hip_signs((_s2.key(_cd0, "A"), _R, _A), (_s2.key(_cd0 + 1, "A"), _R, _A))
 
         (
             grad_out_fp8_row,
@@ -801,7 +877,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             group_offs_padded_rowwise,
             group_lens_padded_colwise,
             group_offs_padded_colwise,
-        ) = grouped_quantize_fp8_with_trans(
+        ) = _s2.signed_call(_hs_g, grouped_quantize_fp8_with_trans,
             grad_out,
             grad_out_dtype,
             ctx.config.granularity,
@@ -812,10 +888,49 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             scaling_recipe_for_trans=ScalingRecipe(),
         )
 
+        _s2.note("grouped_dgrad", grad_out_fp8_row.shape, b_fp8_col.shape)
+        _s2.note("grouped_wgrad", grad_out_t_fp8.shape, a_fp8_col.shape)
+        go_g, bc_g, got_g, ac_g = grad_out_fp8_row, b_fp8_col, grad_out_t_fp8, a_fp8_col
+        _GR, _GA = _s2.GROUPED_ROWS, _s2.GROUPED_ALT
+        _cd = _cw = None
+        _nbd = _nbw = None
+        # Sign schemes. dgrad: M = tokens, N = expert in features, K = expert out features; wgrad: M = out, N = in
+        # features, K = tokens (colwise-padded, each group a multiple of 128; sigma by global 128-block, per-group
+        # output sign).
+        if _GR or _GA:
+            assert not ctx.b_col_k_blocked, "numbug schemes: k-blocked weight layout not supported"
+            assert not ctx.fuse_bgrad_accum, "numbug schemes: fused wgrad accumulation not supported"
+            _cd = _s2.next_call()
+            _s2.reg_call(_cd, "dgrad", wpos=getattr(ctx, "nb_wpos", None))
+            _dm, _dn = _s2.key(_cd, "A"), _s2.key(_cd, "B")
+            _cw = _s2.next_call()
+            _wm, _wn = _s2.key(_cw, "A"), _s2.key(_cw, "B")
+            if _s2.FUSED:  # operands signed by the quantizers (re-signed here if not), output signs in the epilogues
+                _nbd = _s2.grouped_nb(_dm, _dn, _GR, _GA, glob=_s2.epi_glob(grad_out_fp8_row.shape[1]) if _GA else 0,
+                                      ops=0)
+                _nbw = _s2.grouped_nb(_wm, _wn, _GR, _GA, gglob=True, ops=0)
+                _tg = ctx.nb_tags if getattr(ctx, "nb_tags", None) is not None else (None, None)
+                _wd = _s2.tag(_dm, _GR, _GA)
+                _hd = _s2.tag_of(_hs_g, "row")
+                _map = (_s2.pad_row_map(ctx.total_m, grad_out_fp8_row.shape[0], group_offs_padded_rowwise, group_offs,
+                                        group_lens) if (_GR and _hd != _wd) else None)
+                go_g = _s2.resign(grad_out_fp8_row, _hd, _wd, 0, _map)
+                bc_g = _s2.resign(b_fp8_col, _tg[1], _s2.tag(_dn, _GR, False), 1)
+                got_g = _s2.resign(grad_out_t_fp8, _s2.tag_of(_hs_g, "col"), _s2.tag(_wm, _GR, _GA), 0)
+                ac_g = _s2.resign(a_fp8_col, _tg[0], _s2.tag(_wn, _GR, False), 0)
+            else:
+                _map = (_s2.pad_row_map(ctx.total_m, grad_out_fp8_row.shape[0], group_offs_padded_rowwise, group_offs,
+                                        group_lens) if _GR else None)
+                go_g = _s2.flip_rows(grad_out_fp8_row, _dm, 0, _map, rows=_GR, alt=_GA)
+                bc_g = _s2.flip_rows(b_fp8_col, _dn, 1) if _GR else b_fp8_col
+                got_g = _s2.flip_rows(grad_out_t_fp8, _wm, 0, rows=_GR, alt=_GA)
+                ac_g = _s2.flip_rows(a_fp8_col, _wn, 0) if _GR else a_fp8_col
+        _dev = grad_out_fp8_row.device
         # dgrad: grad_a = grad_out @ b_col^T  (same single NT op as fwd)
-        grad_a = grouped_gemm_fp8_impl(
-            grad_out_fp8_row,
-            b_fp8_col,
+        with _s2.grouped_launch(_GA, "_grouped_mxfp8_persistent_gemm_kernel", _nbd) as _kh:
+          grad_a = grouped_gemm_fp8_impl(
+            go_g,
+            bc_g,
             grad_out_scale_row,
             b_scale_col,
             group_lens,
@@ -830,13 +945,40 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             b_k_blocked=ctx.b_col_k_blocked,
         )
         grad_a = grad_a[: ctx.total_m]
+        if (_GR or _GA) and _nbd is None:
+            _s2.unsign_(grad_a, _dm, _dn, rows=_GR, glob=_s2.epi_glob(grad_out_fp8_row.shape[1]) if _GA else 0)
+        _lay, _gn = _s2.gemm_id("grouped", "dgrad")
+        if _s2.INJ != 0.0:  # output perturbation
+            with _s2.grouped_launch(False, "_grouped_mxfp8_persistent_gemm_kernel"):
+                _ab = grouped_gemm_fp8_impl(
+                    _s2.abs8(grad_out_fp8_row), _s2.abs8(b_fp8_col), grad_out_scale_row, b_scale_col, group_lens,
+                    group_offs_padded_rowwise, trans_a=False, trans_b=True, out_dtype=ctx.out_dtype,
+                    granularity=ScalingGranularity.MX_BLOCKWISE.value, num_cu=ctx.num_cu,
+                    default_backend=BackendType.FLYDSL.value, group_offs_out=group_offs,
+                    b_k_blocked=ctx.b_col_k_blocked,
+                )[: ctx.total_m]
+            _s2.inject_(grad_a, _ab, _gn, "dgrad")
+            del _ab
+        _s2.nanchk("grouped/dgrad", grad_a, (grad_out_fp8_row, b_fp8_col), (grad_out_scale_row, b_scale_col), f"lens {group_lens.tolist()}")
+        _s2.record("grouped", "dgrad", _kh.backend, ctx.total_m, b_fp8_col.shape[1], grad_out_fp8_row.shape[1], _GR,
+                   _GA, _cd, ctx.total_m, b_fp8_col.shape[1], _dev, layer=_lay, gemm=_gn)
+        _s2.probe_gnt(grouped_gemm_fp8_impl, grad_out_fp8_row, grad_out_scale_row, b_fp8_col, b_scale_col, grad_a,
+                      group_lens, group_offs_padded_rowwise,
+                      dict(trans_a=False, trans_b=True, out_dtype=ctx.out_dtype,
+                           granularity=ScalingGranularity.MX_BLOCKWISE.value, num_cu=ctx.num_cu,
+                           default_backend=BackendType.FLYDSL.value), "dgrad", _lay, _gn,
+                      have=(_s2.tag_of(_hs_g, "row"), (getattr(ctx, "nb_tags", None) or (None, None))[1]))
 
         # wgrad: grad_b[g] = grad_out_col[g] @ a_col[g]^T  (variable-K over colwise-128 M_g)
         # FlyDSL on both paths: its beta=1 epilogue accumulates into a bf16/fp16/fp32
         # main_grad (fp32 is what Megatron allocates by default).
-        grad_b = _grouped_gemm_fp8_variable_k_impl_wrapper(
-            grad_out_t_fp8,
-            a_fp8_col,
+        _wkw = dict(trans_a=False, trans_b=False, trans_c=False, out_dtype=ctx.out_dtype,
+                    granularity=ScalingGranularity.MX_BLOCKWISE.value, num_cu=ctx.num_cu,
+                    default_backend=BackendType.FLYDSL.value)
+        with _s2.grouped_launch(_GA, "_grouped_mxfp8_variable_k_gemm_kernel", _nbw) as _kh:
+          grad_b = _grouped_gemm_fp8_variable_k_impl_wrapper(
+            got_g,
+            ac_g,
             grad_out_t_scale,
             a_scale_col,
             group_lens_padded_colwise,
@@ -851,6 +993,29 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             inplace_add_to_out=ctx.fuse_bgrad_accum,
             out=ctx.main_grad,
         )
+        if (_GR or _GA) and _nbw is None:
+            _s2.unsign_(grad_b, _wm, _wn, rows=_GR,
+                        gglob=_s2.wgrad_gglob(group_offs_padded_colwise, grad_b.shape[0]) if _GA else None)
+        if _s2.INJ != 0.0:  # output perturbation (name from the position counter, without consuming it)
+            assert not ctx.fuse_bgrad_accum
+            _gn_w = _s2.peek_gemm_id("grouped", "wgrad")[1]
+            with _s2.grouped_launch(False, "_grouped_mxfp8_variable_k_gemm_kernel"):
+                _ab = _grouped_gemm_fp8_variable_k_impl_wrapper(
+                    _s2.abs8(grad_out_t_fp8), _s2.abs8(a_fp8_col), grad_out_t_scale, a_scale_col,
+                    group_lens_padded_colwise, group_offs_padded_colwise, trans_a=False, trans_b=False,
+                    trans_c=False, out_dtype=ctx.out_dtype, granularity=ScalingGranularity.MX_BLOCKWISE.value,
+                    num_cu=ctx.num_cu, default_backend=BackendType.FLYDSL.value,
+                )
+            _s2.inject_(grad_b, _ab, _gn_w, "wgrad")
+            del _ab
+        _s2.nanchk("grouped/wgrad", grad_b, (grad_out_t_fp8, a_fp8_col), (grad_out_t_scale, a_scale_col), f"lens {group_lens.tolist()} padlens {group_lens_padded_colwise.tolist()}")
+        _lay, _gn = _s2.gemm_id("grouped", "wgrad")
+        _s2.record("grouped", "wgrad", _kh.backend, grad_out_t_fp8.shape[0], a_fp8_col.shape[0],
+                   grad_out_t_fp8.shape[1], _GR, _GA, _cw, grad_out_t_fp8.shape[0], a_fp8_col.shape[0], _dev,
+                   layer=_lay, gemm=_gn)
+        _s2.probe_gwg(_grouped_gemm_fp8_variable_k_impl_wrapper, grad_out_t_fp8, a_fp8_col, grad_out_t_scale,
+                      a_scale_col, group_lens_padded_colwise, group_offs_padded_colwise, _wkw, grad_b, _lay, _gn,
+                      have=(_s2.tag_of(_hs_g, "col"), (getattr(ctx, "nb_tags", None) or (None, None))[0]))
         # NT-only: wgrad already produces grad_b as (G, N, K) matching b.
         return (
             grad_a,  # a

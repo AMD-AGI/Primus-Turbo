@@ -100,6 +100,9 @@ class MXFP8GemmGfx1250Function(torch.autograd.Function):
         ctx.fuse_bgrad_accum, ctx.main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
         ctx.wparam = b if ctx.fuse_bgrad_accum else None
         a = a.contiguous()
+        from primus_turbo.pytorch.ops import scheme2 as _s2
+
+        _s2.set_type("fwd", "dense_mx")
         a_row, a_sc, a_t, a_tsc = mx_quant_dual(a, fp8_dtype)
         w, w_sc, wt, wt_sc = quant_weight(b, fp8_dtype)
         out = g.gemm_nt(a_row, w, a_sc, w_sc, out_dtype)
@@ -116,7 +119,11 @@ class MXFP8GemmGfx1250Function(torch.autograd.Function):
         a_t, a_tsc, wt, wt_sc = ctx.saved_tensors
         g_dtype = _get_fp8_dtype(ctx.config.format, False)
         g_row, g_sc, g_t, g_tsc = mx_quant_dual(grad_out.contiguous(), g_dtype)
+        from primus_turbo.pytorch.ops import scheme2 as _s2
+
+        _s2.set_type("dgrad", "dense_mx")
         grad_a = g.gemm_nt(g_row, wt, g_sc, wt_sc, ctx.out_dtype)
+        _s2.set_type("wgrad", "dense_mx")
         if ctx.fuse_bgrad_accum:
             mg = ctx.main_grad
             overwrite = main_grad_first_write(ctx.wparam)

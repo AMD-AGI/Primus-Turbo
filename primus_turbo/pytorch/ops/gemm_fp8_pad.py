@@ -123,6 +123,9 @@ class PaddedFP8GemmFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, a, b, out_dtype, config, fuse_bgrad_accum_pattern, split=False):
         from primus_turbo.pytorch.kernels.gemm import gemm_fp8_gluon_gfx1250_impl as g
+        from primus_turbo.pytorch.ops import scheme2 as _s2
+
+        _s2.set_type("fwd", "dense_pad")
 
         mode = _mode(config)
         M, K = a.shape
@@ -145,9 +148,27 @@ class PaddedFP8GemmFunction(torch.autograd.Function):
         else:
             from primus_turbo.gluon.quantization.quant_mxfp8_dual_kernel import mx_quant_dual
 
-            a_row, a_sc, a_t, a_tsc = mx_quant_dual(a, fp8, pad_to=(M, Kp))
-            wq, w_sc, wt, wt_sc = mx_quant_dual(w, fp8, pad_to=(Np, Kp))
+            _nbt = _nba = _nbw = None
+            if _s2.FUSED and (_s2.DENSE_ROWS or _s2.DENSE_ALT):  # sign-scheme fused S3: signs written by the quantizer
+                assert not (split or _SPLIT), "numbug fused S3: split epilogue not supported"
+                _R, _A = _s2.DENSE_ROWS, _s2.DENSE_ALT
+                _c = _s2.peek_call()
+                _pr = _s2.bwd_calls(_c)
+                _kw = _s2.key(_pr[1], "B") if _pr else None  # a^T = wgrad B operand
+                _th = bool(_R and _pr)
+                _kb, _kd, _thd = _s2.fwd_bkeys(_c, _pr, _R)  # W (fwd B) / W^T (dgrad B) keys
+                _nba = _s2.mxq_nb(_s2.key(_c, "A"), _R, _A, _kw, _th, False)
+                _nbw = _s2.mxq_nb(_kb, _R, False, _kd, _thd, False)
+                _nbt = ((_s2.tag(_s2.key(_c, "A"), _R, _A), _s2.tag(_kb, _R, False)),
+                        (_s2.tag(_kw, _th, False), _s2.tag(_kd, _thd, False)))
+            a_row, a_sc, a_t, a_tsc = mx_quant_dual(a, fp8, pad_to=(M, Kp), nb=_nba)
+            wq, w_sc, wt, wt_sc = mx_quant_dual(w, fp8, pad_to=(Np, Kp), nb=_nbw)
+            if _nbt is not None:
+                _s2.PRESIGNED[0] = _nbt[0]
             out_p = g.gemm_nt(a_row, wq, a_sc, w_sc, out_dtype)
+            ctx.nb_wpos = _s2._state.get("last_wpos")  # forward position (weight-key policy)
+            assert _s2.PRESIGNED[0] is None
+            ctx.nb_tags = _nbt[1] if _nbt is not None else None
             ctx.save_for_backward(a_t, a_tsc, wt, wt_sc)
         ctx.mode, ctx.dims, ctx.out_dtype, ctx.config = mode, (M, N, K, Np, Kp), out_dtype, config
         ctx.split = bool(split or _SPLIT)
@@ -158,9 +179,13 @@ class PaddedFP8GemmFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         from primus_turbo.pytorch.kernels.gemm import gemm_fp8_gluon_gfx1250_impl as g
+        from primus_turbo.pytorch.ops import scheme2 as _s2
 
+        _s2.set_type("dgrad", "dense_pad")
         M, N, K, Np, Kp = ctx.dims
         g_p = grad_out.contiguous()
+        _pre_d = _pre_w = None
+        _s2.note_backward()
         if ctx.mode == "tw":
             from primus_turbo.pytorch.ops import tw_gemm as _tw
 
@@ -174,17 +199,33 @@ class PaddedFP8GemmFunction(torch.autograd.Function):
             from primus_turbo.gluon.quantization.quant_mxfp8_dual_kernel import mx_quant_dual
 
             a_t, a_tsc, wt, wt_sc = ctx.saved_tensors
-            g_row, g_sc, g_t, g_tsc = mx_quant_dual(g_p, _get_fp8_dtype(ctx.config.format, False), pad_to=(M, Np))
+            _nbg = None
+            if getattr(ctx, "nb_tags", None) is not None:  # sign-scheme fused S3 (dgrad call cd, wgrad call cd + 1)
+                _R, _A = _s2.DENSE_ROWS, _s2.DENSE_ALT
+                _cd = _s2.peek_call()
+                _nbg = _s2.mxq_nb(_s2.key(_cd, "A"), _R, _A, _s2.key(_cd + 1, "A"), _R, _A)
+                _pre_d = (_s2.tag(_s2.key(_cd, "A"), _R, _A), ctx.nb_tags[1])
+                _pre_w = (_s2.tag(_s2.key(_cd + 1, "A"), _R, _A), ctx.nb_tags[0])
+            g_row, g_sc, g_t, g_tsc = mx_quant_dual(g_p, _get_fp8_dtype(ctx.config.format, False), pad_to=(M, Np),
+                                                    nb=_nbg)
+            _s2.nanchk_quant("dense/grad_out", g_p, g_row, g_sc)
             dg = (g_row, wt, g_sc, wt_sc)
             wg = (g_t, a_t, g_tsc, a_tsc)
             del g_row
+        if _pre_d is not None:
+            assert not ctx.split, "numbug fused S3: split epilogue not supported"
         grad_a = _gemm_into(g, *dg, M, K, ctx.out_dtype) if (ctx.split and Kp != K) else None
         if grad_a is None:
+            _s2.set_dgrad_wpos(getattr(ctx, "nb_wpos", None))
+            _s2.PRESIGNED[0] = _pre_d
             grad_a = g.gemm_nt(*dg, ctx.out_dtype)
+            assert _s2.PRESIGNED[0] is None
             if Kp != K:
                 grad_a = grad_a[:, :K] if (_VIEW and not ctx.split) else grad_a[:, :K].contiguous()
         del dg  # the row-quantized grad (M x Np fp8) is dead before the wgrad GEMM
         padded_w = (Np, Kp) != (N, K)
+        _s2.set_type("wgrad", "dense_pad")
+        _s2.PRESIGNED[0] = _pre_w  # sign-scheme fused S3: consumed by the one wgrad gemm_nt below
         if ctx.fuse_bgrad_accum:
             mg = ctx.main_grad
             overwrite = main_grad_first_write(ctx.wparam)
@@ -205,6 +246,7 @@ class PaddedFP8GemmFunction(torch.autograd.Function):
             grad_b = g.gemm_nt(*wg, ctx.out_dtype)
             if padded_w:
                 grad_b = grad_b[:N, :K].contiguous()
+        assert _s2.PRESIGNED[0] is None, "numbug fused S3: wgrad presigned operands not consumed"
         return grad_a, grad_b, None, None, None, None
 
 

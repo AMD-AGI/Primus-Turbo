@@ -24,6 +24,48 @@
 #include "primus_turbo/memory_pack.h"
 #include "primus_turbo/quantization.h"
 
+// ---- fused Scheme 3 (producer-side operand signs) ----
+struct NbSign {
+    uint32_t row_key;
+    uint32_t col_key;
+    int      row_mode; // bit0: row hash, bit1: alternation by 128-column block
+    int      col_mode;
+};
+static NbSign g_nb_sign = {0u, 0u, 0, 0};
+extern "C" __attribute__((visibility("default"))) void primus_turbo_nb_set_sign(uint32_t row_key, uint32_t col_key,
+                                                                                int row_mode, int col_mode) {
+    g_nb_sign = NbSign{row_key, col_key, row_mode, col_mode};
+}
+extern "C" __attribute__((visibility("default"))) int primus_turbo_nb_pending() {
+    return g_nb_sign.row_mode | g_nb_sign.col_mode;
+}
+static inline NbSign nb_take() {
+    NbSign s  = g_nb_sign;
+    g_nb_sign = NbSign{0u, 0u, 0, 0};
+    return s;
+}
+__device__ __forceinline__ uint32_t nb_hash_bit(uint32_t idx, uint32_t k) {
+    uint32_t x = idx + k;
+    x          = ((x >> 16) ^ x) * 0x45D9F3Bu;
+    x          = ((x >> 16) ^ x) * 0x45D9F3Bu;
+    x          = (x >> 16) ^ x;
+    return x & 1u;
+}
+// sign bits of the 32 rows (columns) of one 32x32 chunk: lane l hashes index base + l, one ballot per chunk
+// (8x fewer hashes than one per stored fp8x4 word); wave-uniform call sites only
+__device__ __forceinline__ uint32_t nb_chunk_bits(int mode, uint32_t key, uint32_t base, int lane) {
+    if (!(mode & 1))
+        return 0u;
+    return static_cast<uint32_t>(__ballot(nb_hash_bit(base + static_cast<uint32_t>(lane), key)));
+}
+__device__ __forceinline__ uint32_t nb_alt_bit(int mode, int idx) {
+    return (mode & 2) ? ((static_cast<uint32_t>(idx) >> 7) & 1u) : 0u;
+}
+__device__ __forceinline__ uint32_t nb_sel4(uint32_t b) {
+    return (0u - (b & 1u)) & 0x80808080u;
+}
+// ---- end fused Scheme 3 ----
+
 namespace primus_turbo {
 
 using namespace primus_turbo::dtype;
@@ -565,7 +607,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_kern
     const int64_t input_per_group_stride = 0, const int64_t rowwise_fp8_per_group_stride = 0,
     const int64_t rowwise_scale_per_group_stride = 0,
     const int64_t colwise_fp8_per_group_stride   = 0,
-    const int64_t colwise_scale_per_group_stride = 0) {
+    const int64_t colwise_scale_per_group_stride = 0, const NbSign nb = NbSign{0u, 0u, 0, 0}) {
     // Per-group offsets (no-op when launched with grid_z == 1).
     const int    g             = blockIdx.z;
     const IType *input         = input_base + (int64_t) g * input_per_group_stride;
@@ -737,6 +779,8 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_kern
             const int global_col = tile_n + col_base;
 
 // Repeat PASSES_PER_TILE times for each warp
+            const uint32_t nb_ralt  = nb_alt_bit(nb.row_mode, global_col);
+            const uint32_t nb_rbits = nb_chunk_bits(nb.row_mode, nb.row_key, static_cast<uint32_t>(tile_m), lane_id);
 #pragma unroll
             for (int pass = 0; pass < PASSES_PER_TILE; pass++) {
                 const int local_row  = pass * ROWS_PER_PASS + row_in_warp;
@@ -747,6 +791,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_kern
                     fp8x4 = cvt_f32x4_to_fp8x4<OType>(
                         r_rowwise_vals[pass][0], r_rowwise_vals[pass][1], r_rowwise_vals[pass][2],
                         r_rowwise_vals[pass][3], r_rowwise_scale_native[pass]);
+                    fp8x4 ^= nb_sel4((nb_rbits >> local_row) ^ nb_ralt); // sign-scheme rowwise sign
 
                     if (global_col < N_pad) {
                         if (shuffle_rowwise) {
@@ -858,6 +903,8 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_kern
             const int global_row_base = tile_m + row_base;
 
 // Repeat PASSES_PER_TILE times for each warp
+            const uint32_t nb_calt  = nb_alt_bit(nb.col_mode, global_row_base);
+            const uint32_t nb_cbits = nb_chunk_bits(nb.col_mode, nb.col_key, static_cast<uint32_t>(tile_n), lane_id);
 #pragma unroll
             for (int pass = 0; pass < PASSES_PER_TILE; pass++) {
                 const int local_col  = pass * ROWS_PER_PASS + row_in_warp;
@@ -868,6 +915,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_kern
                     uint32_t fp8x4 = cvt_f32x4_to_fp8x4<OType>(
                         r_colwise_vals[pass][0], r_colwise_vals[pass][1], r_colwise_vals[pass][2],
                         r_colwise_vals[pass][3], r_colwise_scale_native[pass]);
+                    fp8x4 ^= nb_sel4((nb_cbits >> local_col) ^ nb_calt); // sign-scheme colwise sign
 
                     if (global_row_base < M_pad) {
                         if (shuffle_colwise) {
@@ -1309,7 +1357,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void grouped_quantize_mxfp8_d
     const int rowwise_scale_N_pad, const int colwise_scale_M, const int colwise_scale_N,
     const int colwise_scale_M_pad, const int colwise_scale_N_pad, const bool shuffle_rowwise,
     const bool shuffle_colwise, const bool shuffle_rowwise_scale,
-    const bool shuffle_colwise_scale) {
+    const bool shuffle_colwise_scale, const NbSign nb) {
     constexpr bool kIshalf = std::is_same_v<IType, dtype::float16>;
 
     const int tid           = threadIdx.x;
@@ -1493,6 +1541,10 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void grouped_quantize_mxfp8_d
             const int col_base   = thread_in_row * ELEMS_PER_THREAD;
             const int global_col = tile_n + col_base;
 
+            const uint32_t nb_ralt  = nb_alt_bit(nb.row_mode, global_col);
+            const uint32_t nb_rbits = nb_chunk_bits(
+                nb.row_mode, nb.row_key,
+                static_cast<uint32_t>(group_offs_orig + (static_cast<int64_t>(tile_m) - group_offs_pad)), lane_id);
 #pragma unroll
             for (int pass = 0; pass < PASSES_PER_TILE; pass++) {
                 const int local_row  = pass * ROWS_PER_PASS + row_in_warp;
@@ -1504,6 +1556,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void grouped_quantize_mxfp8_d
                     uint32_t fp8x4 = cvt_f32x4_to_fp8x4<OType>(
                         r_rowwise_vals[pass][0], r_rowwise_vals[pass][1], r_rowwise_vals[pass][2],
                         r_rowwise_vals[pass][3], r_rowwise_scale_native[pass]);
+                    fp8x4 ^= nb_sel4((nb_rbits >> local_row) ^ nb_ralt); // sign-scheme rowwise sign
 
                     if (global_col < N_pad) {
                         if (shuffle_rowwise) {
@@ -1610,6 +1663,8 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void grouped_quantize_mxfp8_d
             const int row_base        = thread_in_row * ELEMS_PER_THREAD;
             const int global_row_base = tile_m + row_base;
 
+            const uint32_t nb_calt  = nb_alt_bit(nb.col_mode, global_row_base);
+            const uint32_t nb_cbits = nb_chunk_bits(nb.col_mode, nb.col_key, static_cast<uint32_t>(tile_n), lane_id);
 #pragma unroll
             for (int pass = 0; pass < PASSES_PER_TILE; pass++) {
                 const int local_col  = pass * ROWS_PER_PASS + row_in_warp;
@@ -1619,6 +1674,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void grouped_quantize_mxfp8_d
                     uint32_t fp8x4 = cvt_f32x4_to_fp8x4<OType>(
                         r_colwise_vals[pass][0], r_colwise_vals[pass][1], r_colwise_vals[pass][2],
                         r_colwise_vals[pass][3], r_colwise_scale_native[pass]);
+                    fp8x4 ^= nb_sel4((nb_cbits >> local_col) ^ nb_calt); // sign-scheme colwise sign
 
                     if (global_row_base < M_pad) {
                         if (shuffle_colwise) {
@@ -1728,6 +1784,7 @@ void grouped_quantize_mxfp8_dual_impl(
 
     dim3 grid((total_M_padded + BLOCK_M - 1) / BLOCK_M, (N_pad + BLOCK_N - 1) / BLOCK_N);
     dim3 block(warp_size() * WARPS_PER_BLOCK);
+    const NbSign nb = nb_take();
 
 #define QUANTIZE_MXFP8_DUAL_GROUPED                                                                \
     input, rowwise_output, rowwise_scale, colwise_output, colwise_scale, group_offs,               \
@@ -1735,7 +1792,7 @@ void grouped_quantize_mxfp8_dual_impl(
         rowwise_scale_stride, colwise_scale_stride, rowwise_scale_N, rowwise_scale_M_pad,          \
         rowwise_scale_N_pad, colwise_scale_M, colwise_scale_N, colwise_scale_M_pad,                \
         colwise_scale_N_pad, rowwise_recipe.shuffle_out, colwise_recipe.shuffle_out,               \
-        rowwise_recipe.shuffle_scale, colwise_recipe.shuffle_scale
+        rowwise_recipe.shuffle_scale, colwise_recipe.shuffle_scale, nb
 
 #define QUANTIZE_MXFP8_DUAL_GROUPED_LAUNCH(ROWWISE_USE_2D_BLOCK, COLWISE_USE_2D_BLOCK)             \
     grouped_quantize_mxfp8_dual_kernel<IType, OType, ROWWISE_USE_2D_BLOCK, COLWISE_USE_2D_BLOCK>   \
@@ -1881,6 +1938,8 @@ void quantize_mxfp8_dual_impl(const IType *input, OType *rowwise_output, uint8_t
         (int64_t) (colwise_recipe.shuffle_scale ? colwise_scale_M_pad : colwise_scale_M) *
         colwise_scale_stride;
 
+    const NbSign nb = nb_take();
+
 #define QUANTIZE_MXFP8_DUAL                                                                        \
     input, rowwise_output, rowwise_scale, colwise_output, colwise_scale, M, N, M_pad, N_pad,       \
         rowwise_scale_stride, colwise_scale_stride, rowwise_scale_N, rowwise_scale_M_pad,          \
@@ -1888,7 +1947,7 @@ void quantize_mxfp8_dual_impl(const IType *input, OType *rowwise_output, uint8_t
         colwise_scale_N_pad, rowwise_recipe.shuffle_out, colwise_recipe.shuffle_out,               \
         rowwise_recipe.shuffle_scale, colwise_recipe.shuffle_scale, input_per_group_stride,        \
         rowwise_fp8_per_group_stride, rowwise_scale_per_group_stride,                              \
-        colwise_fp8_per_group_stride, colwise_scale_per_group_stride
+        colwise_fp8_per_group_stride, colwise_scale_per_group_stride, nb
 
 #define QUANTIZE_MXFP8_DUAL_LAUNCH_KERNEL(ROWWISE_USE_2D_BLOCK, COLWISE_USE_2D_BLOCK)              \
     quantize_mxfp8_dual_kernel<IType, OType, ROWWISE_USE_2D_BLOCK, COLWISE_USE_2D_BLOCK>           \

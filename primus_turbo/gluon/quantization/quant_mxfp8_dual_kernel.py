@@ -39,6 +39,16 @@ from primus_turbo.triton.quantization.quantization_fp8blk_utils import fp8_max_e
 
 
 @gluon.jit
+def _nb_hash_bit(idx, k):
+    """Sign scheme (ops/scheme2.py _hash_bit): counter-hash bit (int32 0/1) of index idx under key k (int32 bits)."""
+    x = idx.to(gl.uint32) + k.to(gl.uint32, bitcast=True)
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = (x >> 16) ^ x
+    return (x & 1).to(gl.int32)
+
+
+@gluon.jit
 def _store_word(S, r, kb, w, KB):
     """packed int32 word of row r, 128-chunk kb (4 E8M0 bytes, byte s = 32-block 4*kb + s)."""
     r64 = r.to(gl.int64)
@@ -48,7 +58,8 @@ def _store_word(S, r, kb, w, KB):
 
 @gluon.jit
 def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
-             ROW: gl.constexpr, COL: gl.constexpr, CLAMP: gl.constexpr = True):
+             ROW: gl.constexpr, COL: gl.constexpr, CLAMP: gl.constexpr = True, kr=0, kt=0, RS: gl.constexpr = 0,
+             TS: gl.constexpr = 0):
     LR: gl.constexpr = gl.DistributedLinearLayout(  # lane = half a row (64 contiguous columns)
         reg_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]],
         lane_bases=[[0, 64], [1, 0], [2, 0], [4, 0], [8, 0]],
@@ -80,7 +91,19 @@ def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: 
     if ROW:
         x = gl.reshape(src.load(LR).to(gl.float32), (128, 4, 32))
         e = _e_g90(gl.max(gl.abs(x), axis=2), MAX_EXP)  # [128, 4]
-        q = x * gl.expand_dims(_p2neg_g90(e), 2)
+        if RS != 0:  # sign scheme: sign of row m = hash(m) ^ sigma(n // 128) (= tn & 1) folded into the block scale (exact:
+            # x * -2^-e == -(x * 2^-e), clamp / RNE symmetric -> the fp8 bytes of the unsigned path with bit 7 flipped)
+            mr = tm * 128 + gl.arange(0, 128, layout=gl.SliceLayout(1, e.type.layout))
+            if RS & 1:
+                fr = _nb_hash_bit(mr, kr)
+            else:
+                fr = mr * 0
+            if RS & 2:
+                fr = fr ^ (tn & 1)
+            sc = (_p2neg_g90(e).to(gl.int32, bitcast=True) ^ gl.expand_dims(fr << 31, 1)).to(gl.float32, bitcast=True)
+        else:
+            sc = _p2neg_g90(e)
+        q = x * gl.expand_dims(sc, 2)
         if CLAMP:
             q = gl.clamp(q, -FP8_MAX, FP8_MAX)
         # regroup in-warp to 16 B x 8 lanes per row (storing the 64 B per lane of LR directly runs at ~5 TB/s)
@@ -95,7 +118,18 @@ def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: 
     if COL:
         x = gl.reshape(src.load(LC).to(gl.float32), (4, 32, 128))
         e = _e_g90(gl.max(gl.abs(x), axis=1), MAX_EXP)  # [4, 128]
-        q = x * gl.expand_dims(_p2neg_g90(e), 1)
+        if TS != 0:  # sign scheme: sign of qt row n = hash(n) ^ sigma(m // 128) (= tm & 1), folded into the block scale
+            mc = tn * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, e.type.layout))
+            if TS & 1:
+                ft = _nb_hash_bit(mc, kt)
+            else:
+                ft = mc * 0
+            if TS & 2:
+                ft = ft ^ (tm & 1)
+            sc = (_p2neg_g90(e).to(gl.int32, bitcast=True) ^ gl.expand_dims(ft << 31, 0)).to(gl.float32, bitcast=True)
+        else:
+            sc = _p2neg_g90(e)
+        q = x * gl.expand_dims(sc, 1)
         if CLAMP:
             q = gl.clamp(q, -FP8_MAX, FP8_MAX)
         q = gl.convert_layout(gl.reshape(q, (128, 128)).to(QT.dtype.element_ty), LSC)
@@ -108,10 +142,10 @@ def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: 
         _store_word(ET, r, tm, w, M // 128)
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["kr", "kt"])
 def _mx_dual_kernel(X, QR, ER, QT, ET, M, N, MV, NV, stride_x, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
                     ROW: gl.constexpr, COL: gl.constexpr, NPROG: gl.constexpr, NS: gl.constexpr,
-                    CLAMP: gl.constexpr = True):
+                    CLAMP: gl.constexpr = True, kr=0, kt=0, RS: gl.constexpr = 0, TS: gl.constexpr = 0):
     SH: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[128, 8]], [128, 128], [1, 0])
     pid = gl.program_id(0)
     nbm = M // 128
@@ -125,7 +159,7 @@ def _mx_dual_kernel(X, QR, ER, QT, ET, M, N, MV, NV, stride_x, FP8_MAX: gl.const
             tdm.async_load(xd, [(t % nbm) * 128, (t // nbm) * 128], bufs.index(0))
             tdm.async_wait(0)
             gl.barrier()
-            _mx_tile(bufs.index(0), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP)
+            _mx_tile(bufs.index(0), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP, kr, kt, RS, TS)
             gl.barrier()
     else:
         for s in gl.static_range(NS - 1):
@@ -137,7 +171,7 @@ def _mx_dual_kernel(X, QR, ER, QT, ET, M, N, MV, NV, stride_x, FP8_MAX: gl.const
             tdm.async_wait(NS - 2)
             gl.barrier()
             tdm.async_load(xd, [(tl_ % nbm) * 128, (tl_ // nbm) * 128], bufs.index((it + NS - 1) % NS))
-            _mx_tile(bufs.index(it % NS), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP)
+            _mx_tile(bufs.index(it % NS), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP, kr, kt, RS, TS)
             gl.barrier()
     tdm.async_wait(0)
 
@@ -155,7 +189,7 @@ _WPC = int(os.environ.get("PRIMUS_TURBO_MXQ_WPC", "3"))
 
 
 def mx_quant_dual(x, dtype=torch.float8_e4m3fn, row=True, col=True, ns=None, wpc=None, nprog=None, clamp=None,
-                  pad_to=None):
+                  pad_to=None, nb=None):
     """x bf16 [M, N] -> (qr [M, N], er packed [M/128, N*4], qt [N, M], et packed [N/128, M*4]); a disabled
     direction returns (None, None)."""
     assert x.dim() == 2 and x.stride(1) == 1 and x.dtype == torch.bfloat16
@@ -192,6 +226,7 @@ def mx_quant_dual(x, dtype=torch.float8_e4m3fn, row=True, col=True, ns=None, wpc
         NS=ns,
         CLAMP=_CLAMP if clamp is None else bool(clamp),
         num_warps=8,
+        **(dict(kr=nb["kr"], kt=nb["kt"], RS=nb["rs"] if row else 0, TS=nb["ts"] if col else 0) if nb else {}),
     )
     return qr, er, qt, et
 

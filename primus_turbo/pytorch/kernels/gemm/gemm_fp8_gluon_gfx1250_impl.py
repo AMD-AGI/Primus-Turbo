@@ -122,11 +122,47 @@ def small_tile_of(M, N, K, accumulate) -> str:
 
 
 def gemm_nt(a, b, a_packed, b_packed, out_dtype=None, out=None, accumulate=False):
+    """Sign-scheme wrapper around the dsv4up FP8 GEMM (see ops/scheme2.py): s2 / s3 random row signs on a (M) and
+    b (N), s1 / s3 sigma(k//128) on a + C-neg compile; output sign undone exactly. Plain otherwise."""
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.note("dsv4up", a.shape, b.shape)
+    t, be = _s2.take_type()
+    M, N, K = a.shape[0], b.shape[0], a.shape[1]
+    layer, gname = _s2.gemm_id("dense", t)
+    if not (_s2.DENSE_ROWS or _s2.DENSE_ALT):
+        _s2.record("dense", t, be + "/dsv4up", M, N, K, False, False, layer=layer, gemm=gname)
+        with _s2.raw():
+            res = _gemm_nt_raw(a, b, a_packed, b_packed, out_dtype, out=out, accumulate=accumulate)
+    else:
+        assert not accumulate, "numbug schemes: beta-1 accumulate epilogue not supported (PRIMUS_TURBO_MXFP8_WGRAD_FUSE=0)"
+        assert not small_tile_of(M, N, K, accumulate), "numbug schemes cover dsv4up only (unset PRIMUS_TURBO_DSV4UP_SMALLTILE)"
+        c = _s2.next_call()
+        _pre = _s2.PRESIGNED[0]  # probe: signs a / b carry (fused S3 producer tags; consumed by dense_gemm)
+        _s2.reg_call(c, t)  # weight-key policy (NUMBUG_S3_WKEY=step)
+        _s2.record("dense", t, be + "/dsv4up", M, N, K, _s2.DENSE_ROWS, _s2.DENSE_ALT, c, M, N, a.device,
+                   layer=layer, gemm=gname)
+        if _s2.INJ != 0.0:  # optional output perturbation (sensitivity tests, s3 only), in fp32 before the output cast
+            res = _s2.dense_gemm_inj(_gemm_nt_raw, a, b, a_packed, b_packed, out_dtype, c, t, gname, out=out)
+        else:
+            res = _s2.dense_gemm(_gemm_nt_raw, a, b, a_packed, b_packed, out_dtype, c, out=out)
+    _s2.nanchk(f"dense/{t}", res, (a, b), (a_packed, b_packed), f"M{M} N{N} K{K} layer {layer} {gname}")
+    if not accumulate:
+        _s2.probe_dense(_gemm_nt_raw, a, b, a_packed, b_packed, res, t, layer, gname,
+                        have=_pre if (_s2.DENSE_ROWS or _s2.DENSE_ALT) else None)
+    return res
+
+
+def _gemm_nt_raw(a, b, a_packed, b_packed, out_dtype=None, out=None, accumulate=False, nb=None):
     """C[M,N] = A[M,K] . B[N,K]^T on dsv4up, or on the dsv4s tile that PRIMUS_TURBO_DSV4UP_SMALLTILE assigns to these
-    dims; a / b fp8 e4m3, *_packed from pack_scales. accumulate: beta 1 into ``out`` (2: bf16 product + bf16 old C)."""
+    dims; a / b fp8 e4m3, *_packed from pack_scales. accumulate: beta 1 into ``out`` (2: bf16 product + bf16 old C).
+    nb: sign-scheme fused-sign kernel arguments (scheme2.dense_nb; dsv4up only)."""
     from primus_turbo.gluon.gemm.gemm_fp8blk_kernel import dsv4up_gemm
 
     tile = small_tile_of(a.shape[0], b.shape[0], a.shape[1], accumulate)
+    if nb:
+        assert not tile, "numbug fused signs cover dsv4up only"
+        return dsv4up_gemm(a, b, a_packed, b_packed, out=out, out_dtype=out_dtype, accumulate=accumulate, nb=nb)
     if tile:
         from primus_turbo.gluon.gemm.gemm_fp8blk_smalltile_kernel import dsv4s_gemm
 
@@ -139,6 +175,9 @@ def gemm_nt(a, b, a_packed, b_packed, out_dtype=None, out=None, accumulate=False
 def gemm_nt_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=False):
     """See gemm_fp8blk_kernel.dsv4up_gemm_split. PRIMUS_TURBO_DSV4UP_SMALLTILE entries also apply (dsv4s split epilogue) when
     the split point is a multiple of the tile edge."""
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    assert not _s2.COUNT, "numbug: gemm_nt_split is not instrumented (unset PRIMUS_TURBO_FP8_PAD_SPLIT / lm_head FP8)"
     from primus_turbo.gluon.gemm.gemm_fp8blk_kernel import dsv4up_gemm_split
 
     tile = small_tile_of(a.shape[0], b.shape[0], a.shape[1], accumulate)

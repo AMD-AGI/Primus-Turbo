@@ -63,6 +63,9 @@ def accum_supported(main_grad, N, K) -> bool:
 
 def gemm_nt(a, b, ea, eb, out_dtype=torch.bfloat16, out=None, accumulate=False):
     """C[M,N] = A[M,K] . B[N,K]^T with E8M0 scales ea [M,K/128] and eb [N/128,K/128] (block) or [N,K/128] (row)."""
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.guard("flydsl_gemm_nt", always=True)
     M, K = a.shape
     N = b.shape[0]
     rowb = tuple(eb.shape) == (N, K // 128)
