@@ -493,3 +493,252 @@ def rmsnorm_bwd_residual_kernel_multi_row(
     dgp_block = (dy * x_hat) * row_mask[:, None].to(tl.float32)
     dgp_row = tl.sum(dgp_block, axis=0)
     tl.store(dgp_ptrs, dgp_row, mask=h_mask)
+
+
+# ---------------------------------------------------------------------------
+# Backward — persistent fused-residual kernel for unit-hidden-stride rows.
+#
+# Each program walks rows ``pid, pid + NPROG, ...`` with an explicit two-slot
+# (ping-pong) software pipeline: the loads of the next row are issued before
+# the current row is reduced and stored, and a slot is only reloaded after it
+# has been consumed, so no loop-carried register copy forces the compiler to
+# drain the in-flight loads at the loop header. The xpr / dxpr loads are
+# streaming (``.cg`` -> ``sc0 nt``), dy is a default load, and the dx store is
+# non-temporal (``.cs``);
+# on gfx950 both raise the achieved HBM bandwidth of this 3-read / 1-write
+# stream. dgamma is accumulated in fp32 registers and written as one fp32
+# partial row per program (``(NPROG, H)``), reduced by the finalize kernel.
+# ---------------------------------------------------------------------------
+@triton.jit
+def _bwd_res_load_tile(
+    XPR_ptr,
+    DY_ptr,
+    DXPR_ptr,
+    RSTD_ptr,
+    t,
+    r_offs,
+    h_offs,
+    h_mask,
+    stride_xprb,
+    stride_dyb,
+    stride_dxprb,
+    B,
+    ROWS: tl.constexpr,
+):
+    rows = t * ROWS + r_offs
+    rm = rows < B
+    m2 = rm[:, None] & h_mask[None, :]
+    r64 = rows[:, None].to(tl.int64)
+    xpr = tl.load(XPR_ptr + r64 * stride_xprb + h_offs[None, :], mask=m2, other=0.0, cache_modifier=".cg")
+    # dy takes a default (cache-allocating) load, the other two stay streaming: one
+    # regular input stream measured ~3 us faster than all-``.cg`` (bwd 85.2 vs 88.2
+    # us in the driver); a second regular stream costs ~+15 us.
+    dy = tl.load(DY_ptr + r64 * stride_dyb + h_offs[None, :], mask=m2, other=0.0)
+    dxpr = tl.load(DXPR_ptr + r64 * stride_dxprb + h_offs[None, :], mask=m2, other=0.0, cache_modifier=".cg")
+    rstd = tl.load(RSTD_ptr + rows, mask=rm, other=0.0)
+    return xpr, dy, dxpr, rstd
+
+
+@triton.jit
+def _bwd_res_compute_tile(
+    xpr,
+    dy,
+    dxpr,
+    rstd,
+    g,
+    DX_ptr,
+    t,
+    r_offs,
+    h_offs,
+    h_mask,
+    stride_dxb,
+    B,
+    H: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    rows = t * ROWS + r_offs
+    m2 = (rows < B)[:, None] & h_mask[None, :]
+    xf = xpr.to(tl.float32)
+    dyf = dy.to(tl.float32)
+    rs = rstd.to(tl.float32)
+    x_hat = xf * rs[:, None]
+    dxhat = dyf * g[None, :]
+    m = tl.sum(dxhat * x_hat, axis=1) / H
+    dx = (dxhat - x_hat * m[:, None]) * rs[:, None] + dxpr.to(tl.float32)
+    # Non-temporal (``.cs``) dx store: with dy cache-allocating, it keeps the dx
+    # stream from evicting dy (bwd 84.5 vs 85.6 us with ``.wt`` in the driver).
+    tl.store(
+        DX_ptr + rows[:, None].to(tl.int64) * stride_dxb + h_offs[None, :],
+        dx.to(DX_ptr.dtype.element_ty),
+        mask=m2,
+        cache_modifier=".cs",
+    )
+    # Out-of-range rows load rstd = 0 and dy = 0, so they contribute nothing.
+    return dyf * x_hat
+
+
+@triton.jit
+def rmsnorm_bwd_residual_kernel_prefetch(
+    DY_ptr,
+    DXPR_ptr,
+    XPR_ptr,
+    G_ptr,
+    RSTD_ptr,
+    DX_ptr,
+    DG_PART_ptr,
+    stride_xprb,
+    stride_dyb,
+    stride_dxprb,
+    stride_dxb,
+    stride_dgp,
+    B,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    ROWS: tl.constexpr,
+    NPROG: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    h_offs = tl.arange(0, BLOCK_H)
+    h_mask = h_offs < H
+    r_offs = tl.arange(0, ROWS)
+    n_tiles = tl.cdiv(B, ROWS)
+
+    g = tl.load(G_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+    dg_acc = tl.zeros((ROWS, BLOCK_H), dtype=tl.float32)
+
+    xa, dya, dxa, ra = _bwd_res_load_tile(
+        XPR_ptr,
+        DY_ptr,
+        DXPR_ptr,
+        RSTD_ptr,
+        pid,
+        r_offs,
+        h_offs,
+        h_mask,
+        stride_xprb,
+        stride_dyb,
+        stride_dxprb,
+        B,
+        ROWS,
+    )
+    # Consume slot A once before the loop (a non-pure no-op the compiler cannot drop or sink). Without it the
+    # waitcnt pass merges the preheader's and the back edge's differently ordered slot-A loads into a full
+    # ``s_waitcnt vmcnt(0)`` at the loop header, which drains the prefetch and the dx stores every 2 rows; with
+    # it the header waits only for the oldest in-flight load. Numerics are untouched.
+    tl.inline_asm_elementwise(
+        "v_mov_b32 $0, 0", "=v,v,v,v,v", [xa, dya, dxa, ra[:, None]], dtype=tl.int32, is_pure=False, pack=1
+    )
+    for t in range(pid, n_tiles, 2 * NPROG):
+        xb, dyb, dxb, rb = _bwd_res_load_tile(
+            XPR_ptr,
+            DY_ptr,
+            DXPR_ptr,
+            RSTD_ptr,
+            t + NPROG,
+            r_offs,
+            h_offs,
+            h_mask,
+            stride_xprb,
+            stride_dyb,
+            stride_dxprb,
+            B,
+            ROWS,
+        )
+        dg_acc += _bwd_res_compute_tile(
+            xa, dya, dxa, ra, g, DX_ptr, t, r_offs, h_offs, h_mask, stride_dxb, B, H, ROWS
+        )
+        xa, dya, dxa, ra = _bwd_res_load_tile(
+            XPR_ptr,
+            DY_ptr,
+            DXPR_ptr,
+            RSTD_ptr,
+            t + 2 * NPROG,
+            r_offs,
+            h_offs,
+            h_mask,
+            stride_xprb,
+            stride_dyb,
+            stride_dxprb,
+            B,
+            ROWS,
+        )
+        dg_acc += _bwd_res_compute_tile(
+            xb, dyb, dxb, rb, g, DX_ptr, t + NPROG, r_offs, h_offs, h_mask, stride_dxb, B, H, ROWS
+        )
+
+    dg_row = tl.sum(dg_acc, axis=0)
+    # Write-through partial row (bwd 84.15 vs 84.82 us with a plain store).
+    tl.store(DG_PART_ptr + pid * stride_dgp + h_offs, dg_row, mask=h_mask, cache_modifier=".wt")
+
+
+# ---------------------------------------------------------------------------
+# Backward finalize, wide variant — reduces (n_parts, H) fp32 partials to
+# dgamma[H]. One program per BLOCK_H-wide column slab (BLOCK_H=32 -> 256
+# programs at H=8192, one per CU, instead of the stock 128 x 2-wave grid); the
+# BLOCK_N x BLOCK_H fp32 accumulator is carried across the n_parts loop and
+# reduced once at the end. The summation order depends only on n_parts and
+# the constexprs, so dgamma is deterministic.
+# ---------------------------------------------------------------------------
+@triton.jit
+def rmsnorm_bwd_finalize_wide_kernel(
+    DGP_ptr,
+    DG_ptr,
+    n_parts,
+    stride_p,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    h_offs = pid * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offs < H
+    n_offs = tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_N, BLOCK_H), dtype=tl.float32)
+    for p in range(0, n_parts, BLOCK_N):
+        rows = p + n_offs
+        ptrs = DGP_ptr + rows[:, None] * stride_p + h_offs[None, :]
+        acc += tl.load(ptrs, mask=(rows < n_parts)[:, None] & h_mask[None, :], other=0.0)
+    tl.store(DG_ptr + h_offs, tl.sum(acc, axis=0).to(DG_ptr.dtype.element_ty), mask=h_mask)
+
+
+# ---------------------------------------------------------------------------
+# Forward — fused residual add, unit hidden stride, one row per program.
+# Same math as ``rmsnorm_fwd_residual_kernel`` (x_plus_r is the identical fp32
+# add + one bf16 round), with gamma loaded ahead of the reduction, streaming
+# (``.cg`` -> ``sc0 nt``) loads of x / residual, and write-through (``.wt``)
+# stores of x_plus_r / y, which raise the achieved HBM bandwidth on gfx950.
+# ---------------------------------------------------------------------------
+@triton.jit
+def rmsnorm_fwd_residual_kernel_stream(
+    X_ptr,
+    R_ptr,
+    G_ptr,
+    Y_ptr,
+    XPR_ptr,
+    RSTD_ptr,
+    stride_xb,
+    stride_rb,
+    stride_yb,
+    stride_xprb,
+    H: tl.constexpr,
+    eps,
+    BLOCK_H: tl.constexpr,
+    SKIP_Y_STORE: tl.constexpr = False,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+    if not SKIP_Y_STORE:
+        g = tl.load(G_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(X_ptr + row * stride_xb + offs, mask=mask, other=0.0, cache_modifier=".cg").to(tl.float32)
+    r = tl.load(R_ptr + row * stride_rb + offs, mask=mask, other=0.0, cache_modifier=".cg").to(tl.float32)
+    xpr = x + r
+    tl.store(
+        XPR_ptr + row * stride_xprb + offs, xpr.to(XPR_ptr.dtype.element_ty), mask=mask, cache_modifier=".wt"
+    )
+    var = tl.sum(xpr * xpr, axis=0) / H
+    rstd = tl.rsqrt(var + eps)
+    if not SKIP_Y_STORE:
+        y = (xpr * rstd * g).to(Y_ptr.dtype.element_ty)
+        tl.store(Y_ptr + row * stride_yb + offs, y, mask=mask, cache_modifier=".wt")
+    tl.store(RSTD_ptr + row, rstd)
