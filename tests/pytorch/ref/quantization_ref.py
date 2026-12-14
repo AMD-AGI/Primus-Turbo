@@ -317,3 +317,40 @@ def mxfp6_gate_mul_ref(x: torch.Tensor, gate: torch.Tensor, rows: str = "sbhd") 
     if rows == "bshd":
         return (x.float().view(b, -1, x.shape[1]) * gate.float().unsqueeze(1)).view_as(x).to(x.dtype)
     return (x.float().view(-1, b, x.shape[1]) * gate.float().unsqueeze(0)).view_as(x).to(x.dtype)
+
+
+def quantize_fp8_with_fp4_trans_ref(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_recipe=None,
+    col_recipe=None,
+    scale_rounding_mode: int = 0,
+):
+    """Oracle of ``quantize_fp8_with_fp4_trans``: the two public calls it replaces.
+
+    Rows: the HIP single-direction MXFP8 quantizer. Columns: the col-wise half of ``quantize_fp4_with_trans``
+    (its row half, quantized with a default recipe, is discarded).
+    """
+    from primus_turbo.pytorch.core.low_precision import ScalingRecipe, float4_e2m1fn_x2
+    from primus_turbo.pytorch.ops.quantization import quantize_fp4_with_trans, quantize_fp8
+
+    row_recipe = ScalingRecipe() if row_recipe is None else row_recipe
+    col_recipe = ScalingRecipe() if col_recipe is None else col_recipe
+    x_fp8, s_row = quantize_fp8(
+        x,
+        out_dtype,
+        ScalingGranularity.MX_BLOCKWISE,
+        block_size=32,
+        axis=1,
+        scaling_recipe=row_recipe,
+    )
+    _, _, x_fp4_col, s_col = quantize_fp4_with_trans(
+        x,
+        float4_e2m1fn_x2,
+        ScalingGranularity.MX_BLOCKWISE,
+        block_size=32,
+        scaling_recipe=ScalingRecipe(),
+        scaling_recipe_for_trans=col_recipe,
+        scale_rounding_mode=scale_rounding_mode,
+    )
+    return x_fp8, s_row, x_fp4_col, s_col
