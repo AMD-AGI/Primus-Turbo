@@ -20,7 +20,12 @@ from tests.jax.ref.gemm_ref import (
     generate_grouped_gemm_group_lens,
     grouped_gemm_ref_fwd_bwd,
 )
-from tests.jax.test_utils import assert_allclose, compute_snr, get_tolerances
+from tests.jax.test_utils import (
+    assert_allclose,
+    compute_snr,
+    get_tolerances,
+    hipblaslt_grouped_gemm_skip_reason,
+)
 
 
 def _fwd_bwd(a, b, group_lens, trans_b):
@@ -49,6 +54,8 @@ def _check(got, ref, dtype):
 def test_grouped_gemm_hipblaslt(B, M, N_K, dtype, balance, trans_b):
     if B == 1 and not balance:
         pytest.skip("a single group is always balanced")
+    if reason := hipblaslt_grouped_gemm_skip_reason(grouped_gemm_hipblaslt, dtype, trans_b):
+        pytest.skip(reason)
     N, K = N_K
     group_lens = generate_grouped_gemm_group_lens(B, M, balance=balance)
     b_shape = (B, N, K) if trans_b else (B, K, N)
@@ -67,6 +74,8 @@ def test_grouped_gemm_hipblaslt(B, M, N_K, dtype, balance, trans_b):
 def test_grouped_gemm_hipblaslt_empty_groups_and_padding(trans_b, lens_dtype):
     """Empty groups and rows past sum(group_lens): those output and input-gradient rows are zero."""
     dtype = jnp.bfloat16
+    if reason := hipblaslt_grouped_gemm_skip_reason(grouped_gemm_hipblaslt, dtype, trans_b):
+        pytest.skip(reason)
     N, K = 2048, 1024
     lens = [700, 0, 1300, 0, 512, 900, 0, 588]
     valid, M = sum(lens), 4096  # 96 padding rows
