@@ -49,10 +49,12 @@ from primus_turbo.flydsl.utils.prims import _lds_barrier, ceildiv
 # isort: on
 
 
-def _make_shared_storage(BLOCK_M, BLOCK_N, chunk_stride=1024, num_lds_row_idx_entries=0):
+def _make_shared_storage(BLOCK_M, BLOCK_N, chunk_stride=1024, num_lds_row_idx_entries=0, num_red_floats=0):
+    """``num_red_floats``: an f32 array ``red`` (a row reduction's cross-wave sums, e.g. ``post_norm_bwd_rows``)."""
     a_lds_size = (BLOCK_M // 16) * chunk_stride // 2
     b_lds_size = (BLOCK_N // 16) * chunk_stride // 2
-    assert 8 * (a_lds_size + b_lds_size) + 4 * num_lds_row_idx_entries <= 163840, "exceeds the 160 KiB LDS"
+    lds_bytes = 8 * (a_lds_size + b_lds_size) + 4 * num_lds_row_idx_entries + 4 * num_red_floats
+    assert lds_bytes <= 163840, "exceeds the 160 KiB LDS"
 
     @fx.struct
     class SharedStorage:
@@ -66,6 +68,8 @@ def _make_shared_storage(BLOCK_M, BLOCK_N, chunk_stride=1024, num_lds_row_idx_en
         B_lds_next_1: fx.Array[fx.BFloat16, b_lds_size, 16]
         if num_lds_row_idx_entries:
             lds_row_idx: fx.Array[fx.Int32, num_lds_row_idx_entries, 16]
+        if num_red_floats:
+            red: fx.Array[fx.Float32, num_red_floats, 16]
 
     return SharedStorage
 

@@ -70,6 +70,8 @@ _ACTIVATIONS = {
     "quick_geglu_unclamped": GLUActivation(
         alpha=1.702, glu_offset=1.0, gate_clamp_lo=None, gate_clamp_hi=None, up_clamp=None
     ),
+    # Kimi K3: SiLU with its linear factor soft-clamped to +-4, up soft-clamped to +-25 (bf16 kernels only)
+    "situ": GLUActivation.situ(),
 }
 
 
@@ -109,8 +111,16 @@ def _clamp(x, lo, hi):
     return x if lo is None and hi is None else x.clamp(min=lo, max=hi)
 
 
+def _soft(x, bound):
+    return x if bound is None else bound * torch.tanh(x / bound)
+
+
+def _soft_slope(soft_x, bound):
+    return torch.ones_like(soft_x) if bound is None else 1 - (soft_x / bound) ** 2
+
+
 def _reference(l1, dact, scale, activation):
-    """fp32 forward / backward of ``g * sigmoid(alpha g) * (u + offset)``, torch.clamp semantics."""
+    """fp32 forward / backward of ``soft(g) * sigmoid(alpha g) * (soft(u) + offset)``, torch.clamp semantics."""
     a = _spec(activation)
     gate, up = l1.float().chunk(2, dim=-1)
     up_lo = None if a.up_clamp is None else -a.up_clamp
@@ -120,19 +130,20 @@ def _reference(l1, dact, scale, activation):
     g_mask = (g == gate).float()
     u_mask = (u == up).float()
     s = torch.sigmoid(a.alpha * g)
-    uo = u + a.glu_offset
-    act = g * s * uo
+    gl, us = _soft(g, a.gate_soft_clamp), _soft(u, a.up_soft_clamp)
+    uo = us + a.glu_offset
+    act = gl * s * uo
     w = scale.unsqueeze(-1)
     d = dact.float() * w
-    dgate = d * uo * s * (1 + a.alpha * g * (1 - s)) * g_mask
-    dup = d * g * s * u_mask
+    dgate = d * uo * s * (_soft_slope(gl, a.gate_soft_clamp) + a.alpha * gl * (1 - s)) * g_mask
+    dup = d * gl * s * _soft_slope(us, a.up_soft_clamp) * u_mask
     return {
         "act": act,
         "act_scaled": act * w,
         "dx": torch.cat([dgate, dup], dim=-1),
         # 1 + alpha g (1 - s) has a root, where a few fp32 ulp are a large relative error; this is
         # dgate's size without that cancellation.
-        "dx_mag": torch.cat([(d * uo * s).abs() * (1 + (a.alpha * g).abs()), dup.abs()], dim=-1),
+        "dx_mag": torch.cat([(d * uo * s).abs() * (1 + (a.alpha * gl).abs()), dup.abs()], dim=-1),
         "grad_gate": (dact.float() * act).sum(-1),
         "grad_gate_abs": (dact.float() * act).abs().sum(-1),
         "act_w": act * w,
@@ -235,6 +246,10 @@ def test_bf16_activation_kernels(I, act_name):
 @pytest.mark.parametrize("act_name", list(_ACTIVATIONS))
 def test_mxfp8_activation_kernels(I, act_name):
     activation = _ACTIVATIONS[act_name]
+    if activation is not None and (
+        activation.gate_soft_clamp is not None or activation.up_soft_clamp is not None
+    ):
+        pytest.skip("the MXFP8 activation has no soft clamp")
     l1, dact, scale, ntb, lens, offs, regime = _make_pool(I)
     P = l1.shape[0]
     ref = _reference(l1, dact, scale, activation)

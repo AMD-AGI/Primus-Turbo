@@ -97,7 +97,10 @@ def _load_gate_up(acc_rsrc, bias_rsrc, t2e_rsrc, m, row_base, col, I: int, BM: i
 def _make_swiglu(
     I: int, with_scale: bool, BM: int, grid_x: int, block_threads: int, act: tuple, with_bias: bool = False
 ):
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp, gate_soft, up_soft = act
+    assert math.isinf(gate_soft) and math.isinf(up_soft), (
+        "the gfx1250 Mega activation has no soft clamp (situ)"
+    )
     two_I = 2 * I
     cols_per_block = _VEC * block_threads
     assert I % _VEC == 0, f"I={I} not divisible by vec width {_VEC}"
@@ -166,7 +169,10 @@ def _make_swiglu_bwd(
     act: tuple,
     with_bias: bool = False,
 ):
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp, gate_soft, up_soft = act
+    assert math.isinf(gate_soft) and math.isinf(up_soft), (
+        "the gfx1250 Mega activation has no soft clamp (situ)"
+    )
     two_I = 2 * I
     # Gate reduction folds all I columns per row; block spans multiple hardware waves.
     wave = WAVE
