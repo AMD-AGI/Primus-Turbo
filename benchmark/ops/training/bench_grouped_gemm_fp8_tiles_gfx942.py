@@ -10,7 +10,8 @@
 For fc1 (N 5760) and fc2 (N 2880), K 2944, four local experts: times the forward kernel with the
 default tile (the table emptied), with the table's tile and with a few other tiles, in interleaved
 rounds; checks that the outputs are bitwise equal; and checks that forward and backward through
-``grouped_gemm_fp8`` are bitwise equal with and without the table. Writes a JSON to --out.
+``grouped_gemm_fp8`` are bitwise equal with and without the table. The candidate tiles run with the grid the
+kernel sizes for them. Needs gfx942 and --rows of at least MIN_ROWS_PER_GROUP. Writes a JSON to --out.
 """
 
 import argparse
@@ -27,12 +28,14 @@ from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     Format,
     ScalingGranularity,
+    float8_e4m3,
 )
 from primus_turbo.pytorch.core.utils import is_gfx942
 from primus_turbo.triton.grouped_gemm import grouped_gemm_fp8_heuristic_gfx942 as heuristic
 from primus_turbo.triton.grouped_gemm import grouped_gemm_fp8_kernel as kernel
 
 SHAPES = {"fc1": (5760, 2944), "fc2": (2880, 2944)}
+HIDDEN = 2880  # GPT-OSS-20B's hidden size; K 2944 once padded to 128
 CANDIDATES = [
     (256, 256, 128),
     (256, 256, 64),
@@ -49,6 +52,16 @@ def use_tiles(tiles):
     kernel._get_gg_fp8_tw_fwd_config.cache_clear()
 
 
+def median(xs):
+    return sorted(xs)[len(xs) // 2]
+
+
+def ragged_lens(groups, rows):
+    """Uneven group sizes around ``rows``, none below zero."""
+    offsets = [1000, -3000, 1500, 500]
+    return [max(0, rows + offsets[g % len(offsets)]) for g in range(groups)]
+
+
 def time_ms(fn, iters, warmup=5):
     for _ in range(warmup):
         fn()
@@ -61,8 +74,7 @@ def time_ms(fn, iters, warmup=5):
         end.record()
         torch.cuda.synchronize()
         times.append(start.elapsed_time(end))
-    times.sort()
-    return times[len(times) // 2]
+    return median(times)
 
 
 def main():
@@ -85,9 +97,24 @@ def main():
         "shapes": {},
     }
     if not is_gfx942():
-        print("not gfx942: the table does not apply here; timing the tiles anyway")
+        raise SystemExit("not gfx942: the table does not apply here")
+    if args.rows < heuristic.MIN_ROWS_PER_GROUP:
+        raise SystemExit(f"--rows below {heuristic.MIN_ROWS_PER_GROUP}: the table does not apply")
+    try:
+        run(args, res)
+    finally:
+        use_tiles(TABLE)
+        GlobalBackendManager.reset()
+    parent = os.path.dirname(os.path.abspath(args.out))
+    os.makedirs(parent, exist_ok=True)
+    with open(args.out, "w") as f:
+        json.dump(res, f, indent=1)
+    print(f"wrote {args.out}")
+
+
+def run(args, res):
     G, R = args.groups, args.rows
-    fp8 = torch.float8_e4m3fnuz if is_gfx942() else torch.float8_e4m3fn
+    fp8 = float8_e4m3
     gen = torch.Generator(device="cuda").manual_seed(0)
     for name, (N, K) in SHAPES.items():
         a = (torch.randn(G * R, K, device="cuda", generator=gen) * 2).to(fp8)
@@ -109,7 +136,9 @@ def main():
             try:
                 outs[k] = call()
                 time_ms(call, 3, warmup=20)
-            except Exception as e:  # a tile that does not compile or fit is reported, not fatal
+            except Exception as e:  # a candidate tile that does not compile or fit is reported, not fatal
+                if k in ("default", "table"):
+                    raise
                 errors[k] = repr(e)[:300]
         for _ in range(args.rounds):
             for k, tiles in arms.items():
@@ -119,15 +148,12 @@ def main():
                 times[k].append(time_ms(call, args.iters, warmup=3))
         use_tiles(TABLE)
 
-        def med(xs):
-            return sorted(xs)[len(xs) // 2]
-
         cand = {
             k: (
                 {"error": errors[k]}
                 if k in errors
                 else {
-                    "ms": med(times[k]),
+                    "ms": median(times[k]),
                     "rounds": times[k],
                     "bitwise": bool(torch.equal(outs[k], outs["default"])),
                 }
@@ -154,15 +180,14 @@ def main():
         del a, b, outs, call
 
     # Through the public op on Triton, forward and backward, with uneven groups, HYBRID and E4M3.
-    lens = torch.tensor([R + 1000, R - 3000, R + 1500, R + 500][:G], device="cuda", dtype=torch.int64)
+    lens = torch.tensor(ragged_lens(G, R), device="cuda", dtype=torch.int64)
     e2e = {}
     GlobalBackendManager.set_grouped_gemm_backend(BackendType.TRITON)
     for fmt in (Format.E4M3, Format.HYBRID):
         cfg = Float8QuantConfig(format=fmt, granularity=ScalingGranularity.TENSORWISE)
         for name, (N, _) in SHAPES.items():
-            K_real = 2880
-            x = torch.randn(int(lens.sum()), K_real, device="cuda", dtype=torch.bfloat16, generator=gen)
-            w = torch.randn(G, N, K_real, device="cuda", dtype=torch.bfloat16, generator=gen) / K_real**0.5
+            x = torch.randn(int(lens.sum()), HIDDEN, device="cuda", dtype=torch.bfloat16, generator=gen)
+            w = torch.randn(G, N, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=gen) / HIDDEN**0.5
             dy = torch.randn(int(lens.sum()), N, device="cuda", dtype=torch.bfloat16, generator=gen)
             outs = []
             for tiles in ({}, TABLE):
@@ -178,15 +203,7 @@ def main():
                 "wgrad_bitwise": bool(torch.equal(outs[0][2], outs[1][2])),
             }
             print(f"{fmt.name}/{name}", e2e[f"{fmt.name}/{name}"], flush=True)
-    GlobalBackendManager.reset()
-    use_tiles(TABLE)
     res["public_op"] = e2e
-
-    parent = os.path.dirname(os.path.abspath(args.out))
-    os.makedirs(parent, exist_ok=True)
-    with open(args.out, "w") as f:
-        json.dump(res, f, indent=1)
-    print(f"wrote {args.out}")
 
 
 if __name__ == "__main__":

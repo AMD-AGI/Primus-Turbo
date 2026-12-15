@@ -194,10 +194,17 @@ def _get_gg_fp8_tw_fwd_config(
                 cache_a = oca
                 cache_b = ocb
 
-        # gfx942: measured tiles for some forward shapes; the rest of the config stays as selected above.
-        tile = gfx942_gg_fp8_tw_fwd_tile(N, K, a_dtype, b_dtype, trans_b, stride_bk) if is_gfx942() else None
+        # gfx942: measured tiles for some forward shapes. The persistent grid and its chunk are sized for the tile
+        # that runs, as offline_select_gg_fp8 sizes them; the group size and cache hints stay as selected above.
+        tile = (
+            gfx942_gg_fp8_tw_fwd_tile(N, K, avg_m, a_dtype, b_dtype, trans_b, stride_bk)
+            if is_gfx942()
+            else None
+        )
         if tile is not None:
             blk_m, blk_n, blk_k = tile
+            grid_sms = min(triton.cdiv(M_total, blk_m) * triton.cdiv(N, blk_n), get_num_cus())
+            chunk_size = 64 if grid_sms >= NUM_XCDS * 64 else 32
 
     return blk_m, blk_n, blk_k, group_m, cache_a, cache_b, num_stages_val, chunk_size, grid_sms
 
@@ -207,8 +214,9 @@ def _get_gg_fp8_tw_vk_config(OUT_M, OUT_N, avg_k, a_dtype, b_dtype, G, num_sms):
     """Cached kernel config for FP8 tensorwise grouped GEMM variable-K backward."""
     # Mixed fp8 operands (HYBRID) need BLOCK_K=128. Below it Triton selects an MFMA whose
     # opcode bakes one fp8 format for both operands, so the e4m3 side is decoded as e5m2 and
-    # its large codes read back as Inf/NaN. The forward config is pinned at 128 already,
-    # which is why only the variable-K (wgrad) pass ever hit this.
+    # its large codes read back as Inf/NaN. The forward config keeps 128 for them (the gfx942
+    # tile table in grouped_gemm_fp8_heuristic_gfx942 takes only one-format calls), which is
+    # why only the variable-K (wgrad) pass ever hit this.
     hybrid = a_dtype != b_dtype
     if is_gfx950():
         blk_m, blk_n = 256, 256
