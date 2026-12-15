@@ -43,7 +43,10 @@ import torch
 import triton
 import triton.language as tl
 
-from primus_turbo.pytorch.core.utils import get_num_cus, is_gfx950
+from primus_turbo.pytorch.core.utils import get_num_cus, is_gfx942, is_gfx950
+from primus_turbo.triton.grouped_gemm.grouped_gemm_fp8_heuristic_gfx942 import (
+    gfx942_gg_fp8_tw_fwd_tile,
+)
 from primus_turbo.triton.grouped_gemm.grouped_gemm_kernel import (
     NUM_XCDS,
     _chiplet_transform_chunked,
@@ -190,6 +193,11 @@ def _get_gg_fp8_tw_fwd_config(
                 group_m = ogm
                 cache_a = oca
                 cache_b = ocb
+
+        # gfx942: measured tiles for some forward shapes; the rest of the config stays as selected above.
+        tile = gfx942_gg_fp8_tw_fwd_tile(N, K, a_dtype, b_dtype, trans_b, stride_bk) if is_gfx942() else None
+        if tile is not None:
+            blk_m, blk_n, blk_k = tile
 
     return blk_m, blk_n, blk_k, group_m, cache_a, cache_b, num_stages_val, chunk_size, grid_sms
 
