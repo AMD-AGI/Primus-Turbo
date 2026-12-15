@@ -341,14 +341,16 @@ def test_gemm_fp6_out_matches_allocating_gemm(m, n, k):
 
 @pytest.mark.parametrize("m,n,k", SMALL_SHAPES)
 def test_gemm_fp6_bias(m, n, k):
-    """With a bias the result is the bias-free GEMM plus the bias, to within the one extra
-    bf16 rounding a separate add makes; the out-variant agrees with the allocating one."""
+    """With a bias the result is the bias-free GEMM plus the bias, to within the two bf16 roundings
+    a separate add makes: of the bias-free result before the add (up to half an ulp of it, which
+    can exceed the sum when the bias cancels it) and of the sum. rtol covers the first case, atol
+    the cancellation case; the out-variant agrees with the allocating one."""
     _skip_if_unsupported()
     blobs = _packed_pair(m, n, k)
     bias = torch.randn(n, dtype=torch.bfloat16, device="cuda")
     plain = gemm_fp6_impl(*blobs, m, n, k, torch.bfloat16, MX)
     biased = gemm_fp6_impl(*blobs, m, n, k, torch.bfloat16, MX, bias)
-    torch.testing.assert_close(biased.float(), plain.float() + bias.float(), rtol=8e-3, atol=1e-2)
+    torch.testing.assert_close(biased.float(), plain.float() + bias.float(), rtol=2**-6, atol=2e-2)
     out = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
     gemm_fp6_out_impl(*blobs, out, m, n, k, MX, bias)
     assert torch.equal(out, biased)
