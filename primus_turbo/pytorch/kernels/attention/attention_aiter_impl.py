@@ -18,6 +18,7 @@ from typing import Any, Optional, Tuple
 
 import torch
 
+import primus_turbo.common.envs as envs
 from primus_turbo.common.aiter_utils import (
     check_aiter_version_once,
     raise_aiter_missing,
@@ -476,6 +477,27 @@ def _gfx942_gqa_hd64_bf16_atomic_bwd(
     )
 
 
+def _gfx942_gqa_hd64_strided_call_fits(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    out: torch.Tensor,
+    dq: torch.Tensor,
+    dk: torch.Tensor,
+    dv: torch.Tensor,
+) -> bool:
+    """Whether ``fmha_v3_bwd`` can take q, out, dout and dq as they are (one shared layout with a unit
+    last stride) and dk, dv as they are (one shared layout with a unit last stride).
+
+    Megatron hands Primus-Turbo sbhd tensors as strided bshd views; q, out, dout and dq then share
+    one layout, and dk and dv share another."""
+    return (
+        q.stride(-1) == 1
+        and dk.stride(-1) == 1
+        and q.stride() == out.stride() == dout.stride() == dq.stride()
+        and dk.stride() == dv.stride()
+    )
+
+
 def _gfx942_gqa_hd64_bf16_atomic_backward(
     dout: torch.Tensor,
     q: torch.Tensor,
@@ -492,13 +514,28 @@ def _gfx942_gqa_hd64_bf16_atomic_backward(
     rng_state: Optional[torch.Tensor],
 ) -> None:
     """The backward of :func:`_gfx942_gqa_hd64_bf16_atomic_bwd`'s problems on ``fmha_v3_bwd``, written into dq/dk/dv.
-    The kernel reads and writes contiguous bshd; dq starts at zero, since it accumulates into it."""
+    dq starts at zero, since the kernel accumulates into it.
+
+    By default the kernel reads and writes contiguous bshd copies. With
+    ``PRIMUS_TURBO_ATTN_GFX942_GQA_BWD_STRIDED=1`` and strides that fit
+    (:func:`_gfx942_gqa_hd64_strided_call_fits`), it reads q, out and dout and writes dq, dk and dv in
+    place; only k and v (an eighth of q's size with 8 key/value groups) are still made contiguous.
+    The same kernels run the same arithmetic: dk and dv are bitwise equal, and dq differs only in the
+    order of its bf16 atomic adds, which already varies from run to run."""
     from aiter.ops.mha import fmha_v3_bwd
 
-    qc, kc, vc, oc, doc = (t.contiguous() for t in (q, k, v, out, dout))
-    dq_c = torch.zeros_like(qc)
-    dk_c = dk if dk.is_contiguous() else torch.empty_like(kc)
-    dv_c = dv if dv.is_contiguous() else torch.empty_like(vc)
+    strided = envs.PRIMUS_TURBO_ATTN_GFX942_GQA_BWD_STRIDED and _gfx942_gqa_hd64_strided_call_fits(
+        dout, q, out, dq, dk, dv
+    )
+    if strided:
+        qc, oc, doc = q, out, dout
+        kc, vc = k.contiguous(), v.contiguous()
+        dq_c, dk_c, dv_c = dq.zero_(), dk, dv
+    else:
+        qc, kc, vc, oc, doc = (t.contiguous() for t in (q, k, v, out, dout))
+        dq_c = torch.zeros_like(qc)
+        dk_c = dk if dk.is_contiguous() else torch.empty_like(kc)
+        dv_c = dv if dv.is_contiguous() else torch.empty_like(vc)
     fmha_v3_bwd(
         doc,
         qc,
@@ -521,7 +558,8 @@ def _gfx942_gqa_hd64_bf16_atomic_backward(
         rng_state,
         None,
     )
-    dq.copy_(dq_c)
+    if dq_c is not dq:
+        dq.copy_(dq_c)
     if dk_c is not dk:
         dk.copy_(dk_c)
     if dv_c is not dv:
