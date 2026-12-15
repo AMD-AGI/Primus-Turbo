@@ -15,6 +15,7 @@ def swiglu_with_mask_fwd_kernel(
     probs_ptr,
     row_mask_ptr,
     out_ptr,
+    amax_ptr,
     # sizes
     num_tokens,
     # strides
@@ -27,14 +28,19 @@ def swiglu_with_mask_fwd_kernel(
     HIDDEN_SIZE: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HAS_CLAMP: tl.constexpr,
+    STORE_AMAX: tl.constexpr = False,
 ):
     # A persistent grid strides over the rows; each row is walked in BLOCK_N-wide column chunks, so a row of any
     # width never has to sit in registers at once. Rows row_mask leaves out are not written.
+    # STORE_AMAX: each program also stores amax_ptr[pid], the abs-max of the values it stored (after the
+    # rounding to the output dtype), for quantize_fp8_tensorwise's amax_partials.
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
 
     compute_type = tl.float32
     data_type = x_ptr.dtype.element_ty
+    if STORE_AMAX:
+        amax = tl.zeros([BLOCK_N], dtype=compute_type)
 
     for row in range(pid, num_tokens, num_programs):
         row_idx = row.to(tl.int64)
@@ -58,6 +64,12 @@ def swiglu_with_mask_fwd_kernel(
                 out = up * down * probs
 
                 tl.store(out_ptr + row_idx * stride_out_token + col_off, out.to(data_type), mask=mask)
+                if STORE_AMAX:
+                    stored = tl.abs(out.to(data_type).to(compute_type))
+                    amax = tl.maximum(amax, tl.where(mask, stored, 0.0))
+
+    if STORE_AMAX:
+        tl.store(amax_ptr + pid, tl.max(amax, axis=0))
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -69,6 +81,7 @@ def swiglu_with_mask_bwd_kernel(
     row_mask_ptr,
     grad_x_ptr,
     grad_probs_ptr,
+    amax_ptr,
     # sizes
     num_tokens,
     # strides
@@ -83,15 +96,18 @@ def swiglu_with_mask_bwd_kernel(
     HIDDEN_SIZE: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HAS_CLAMP: tl.constexpr,
+    STORE_AMAX: tl.constexpr = False,
 ):
     # The layout of swiglu_with_mask_fwd_kernel. A row row_mask leaves out gets a zero probs gradient and no input
-    # gradient.
+    # gradient. STORE_AMAX: as in the forward, over the input gradient it stores.
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
 
     compute_type = tl.float32
     grad_x_data_type = grad_x_ptr.dtype.element_ty
     grad_probs_data_type = grad_probs_ptr.dtype.element_ty
+    if STORE_AMAX:
+        amax = tl.zeros([BLOCK_N], dtype=compute_type)
 
     for row in range(pid, num_tokens, num_programs):
         row_idx = row.to(tl.int64)
@@ -136,11 +152,20 @@ def swiglu_with_mask_bwd_kernel(
 
                 tl.store(grad_up_ptr + col_off, grad_up.to(grad_x_data_type), mask=mask)
                 tl.store(grad_down_ptr + col_off, grad_down.to(grad_x_data_type), mask=mask)
+                if STORE_AMAX:
+                    stored = tl.maximum(
+                        tl.abs(grad_up.to(grad_x_data_type).to(compute_type)),
+                        tl.abs(grad_down.to(grad_x_data_type).to(compute_type)),
+                    )
+                    amax = tl.maximum(amax, tl.where(mask, stored, 0.0))
 
         tl.store(
             grad_probs_ptr + row_idx * stride_grad_probs_token,
             tl.sum(grad_probs_acc, dtype=compute_type).to(grad_probs_data_type),
         )
+
+    if STORE_AMAX:
+        tl.store(amax_ptr + pid, tl.max(amax, axis=0))
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
