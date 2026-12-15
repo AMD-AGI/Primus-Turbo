@@ -29,7 +29,7 @@ KERNELS = {
     # its internals, which that module re-exports: the kernel bodies, the one-launch tile / expert tables, constants
     "grouped_gemm.bf16.internals": "primus_turbo.flydsl.grouped_gemm.gfx1250",
     # bf16 dense GEMM, NT (gemm's FLYDSL backend): TDM + WMMA tiles on a GROUP_M grid
-    "gemm.bf16": "primus_turbo.flydsl.gemm.gemm_bf16_kernel_gfx1250",
+    "gemm.bf16": "primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel",
     # MXFP8 GEMMs: dense and the routed experts' grouped-M and variable-K modes, one mainloop
     "gemm.mxfp8": "primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel",
     # their static configs per shape (no runtime autotune)
