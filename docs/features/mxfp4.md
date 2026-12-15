@@ -146,12 +146,15 @@ Constraints of this mode:
   there and not in backward; under `torch.no_grad()` or when no input requires a gradient, the check is not
   applied. The remaining limits are the MXFP4 backends' own, as in `gemm_fp4`: a shape `gemm_fp4` cannot run
   fails in the backward with "No compatible backend".
-- Any token count `M` runs. The MXFP4 backends need `M` in multiples of 16 (hipBLASLt, AITER) or 64 (FlyDSL), and
-  the weight gradient sums over it, so the op pads the tokens with zero rows to a multiple of 256 before it
-  quantizes them, and drops them from the output and from dX. The forward rows and dX rows are computed row by
-  row and the zero rows add nothing to dW, so the result is byte-identical to the unpadded call wherever that
-  call runs. A call whose `M` is already a multiple of 256 is not copied.
-- Size limit: `x` (`M * K`) and the gradient (`M * N`), with `M` rounded up to 256, must each have fewer than
+- Any token count `M` of at least 1 runs (`M = 0` raises `ValueError`). The MXFP4 backends need `M` in multiples
+  of 16 (hipBLASLt, AITER) or 64 (FlyDSL), and the weight gradient sums over it, so the op pads the tokens with
+  zero rows to a multiple of 128 before it quantizes them, and drops them again from the output and from dX
+  (both copied, not views). The zero rows contribute exactly zero, and 128 is the length the column quantizer
+  pads the weight gradient's sum to anyway, so the gradients are `gemm_fp4`'s bytes at the same `M` (with
+  gradient stochastic rounding, under the same seed). A call whose `M` is already a multiple of 128 is not copied; an
+  unaligned one copies `x`, the output gradient and the output, and runs the GEMMs on up to 127 extra rows, which
+  matters only for small `M`.
+- Size limit: `x` (`M * K`) and the gradient (`M * N`), with `M` rounded up to 128, must each have fewer than
   2**31 elements, because the MXFP4 kernels index a whole operand with int32. Checked in forward (same conditions as above), with either
   `use_preshuffle` value: a larger call raises `ValueError` before any kernel runs. There is no setting that avoids
   it; split the micro-batch (fewer tokens per call). For example `M = 131072` with `K = 16384` is refused and

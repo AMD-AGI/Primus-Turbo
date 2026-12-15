@@ -50,7 +50,7 @@ notes; the kernel backend behind each cell is in
 | | FP8 rowwise | ✅ | ✅ | ✅ | |
 | | FP8 blockwise | ✅ | ✅ | ✅ | |
 | | MXFP8 | — | ✅ | ✅ | gfx1250: E4M3, BF16 inputs and output, weight dims multiples of 16. gfx950: torch.compile traceable for plain BF16 / FP16 inputs and output |
-| | MXFP8 forward, MXFP4 backward | — | ✅ | — | `Float8QuantConfig(dgrad_format=E2M1_X2, wgrad_format=E2M1_X2)`; plain contiguous bf16 / fp16 operands, N a multiple of 32 when a gradient is needed, any M (padded inside the op); torch.compile traceable without stochastic rounding; dense only (the grouped ops reject it); the backward is `gemm_fp4`'s. See [MXFP4 training](./features/mxfp4.md#mxfp8-forward-with-an-mxfp4-backward) |
+| | MXFP8 forward, MXFP4 backward | — | ✅ | — | `Float8QuantConfig(dgrad_format=E2M1_X2, wgrad_format=E2M1_X2)`; plain contiguous bf16 / fp16 operands, N a multiple of 32 when a gradient is needed, any M of at least 1 (padded inside the op); torch.compile traceable without stochastic rounding; dense only (the grouped ops reject it); the backward is `gemm_fp4`'s. See [MXFP4 training](./features/mxfp4.md#mxfp8-forward-with-an-mxfp4-backward) |
 | `gemm_fp4` | MXFP4 | — | ✅ | — | torch.compile traceable for plain BF16 / FP16 inputs and output, without stochastic rounding or a fused gradient accumulation. See [MXFP4 training](./features/mxfp4.md) |
 | `gemm_fp6` | MXFP6 (E2M3) | — | ✅ | — | M, N, K multiples of 256 |
 | `mlp_fp4` | MXFP4 | — | ✅ | — | Dense GLU MLP with fused activation. See [MXFP4 training](./features/mxfp4.md) |
