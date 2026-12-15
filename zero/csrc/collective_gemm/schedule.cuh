@@ -82,6 +82,8 @@ template <class Cfg> struct AgSchedule {
         if (threadIdx.x == 0)
             sdma::spin_until_ge(flags, flag_slot(w.rank, w.chunk), epoch, "zero_ag_gemm");
         __syncthreads();
+        if constexpr (!zero_arch::kGfx950)
+            zero_arch::acquire_from_engines();
     }
 };
 

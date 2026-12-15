@@ -90,8 +90,11 @@ struct A2aOperand {
     __device__ __forceinline__ void wait(int k) const {
         int src, kk;
         seg(k, src, kk);
-        if (kk == 0 && src != walk.rank && epoch != 0)
+        if (kk == 0 && src != walk.rank && epoch != 0) {
             sdma::spin_until_ge(flags, flag_slot(src, chunk), epoch, "zero_a2a_gemm");
+            if constexpr (!zero_arch::kGfx950)
+                zero_arch::acquire_from_engines();
+        }
     }
     __device__ __forceinline__ A2aBOperand b_for(const bf16 *b, int64_t ld_b, int rows_b) const {
         return {b, ld_b, rows_b, walk};
