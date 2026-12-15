@@ -111,6 +111,33 @@ Context = { device, process group, Lane, 在 lane 中用哪几个队列, signal 
 6. **共用 ring 的前提。** 同一 lane 的所有使用者要用同一种 ring 空间约定（读 rptr）和同一个设备侧游标。collective 现在用"上一次投递的 done FENCE 已执行"判断 ring 有空间，要先去掉（P3）。在那之前，lane 只能在 EP 内部或 collective 内部共用。
 7. **lane 的生命周期不短于它的在途投递。** 释放之前要等完成信号，或者做一次 stream 同步。
 
+**P2 修正的实现**（`csrc/runtime/sdma/registry.cuh`，gfx1250，2026-12-15）：先把 lane 做成"投递顺序域 + 队列预算"，物理队列暂不共用。
+
+- **lane = 名字 + 大小 + 投递顺序。** `Lane::order` 就是原来的 `Lease::order` 上移到 lane：同一 lane 上所有 lease 的投递按投递顺序串行，换 stream 时用 event 等上一个 stream（capture 时跳过）。
+- **lease 仍然各有自己的队列。** EP 16 个；collective 的 send、receive、gated 各 `num_queues` 个。所以 EP 和 collective 可以放在同一个 lane 上，不需要先统一 ring 空间约定（第 6 条）。物理共用队列留给 P3。
+- **检查**，都在创建或投递时报错，不静默降级：
+  - Registry 创建时检查所有 lane 合计不超过活跃预算；
+  - 每个 lease 不超过所在 lane；
+  - 一次 launch 的两个 poster（send 加 receive）合计不超过 lane。
+- **配置。**
+  - `PRIMUS_TURBO_ZERO_SDMA_LANES`，格式 `名字:队列数,...`，默认 `main:16`。
+  - lane 按 owner 选：ZeroEP 用 `ep`，collective 用 `collective`（配置里有这两个 lane 时），其余都用 `main`。
+  - `PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES` 是活跃预算，默认 16，最多 16。同卡还有别的 SDMA 使用者时可以调成 15（§3.1）。
+- **默认值。**
+  - EP：`min(16, lane)` 个队列，第 i 个在引擎 i % 16。
+  - collective：`min(8, lane / 2)` 个队列，send 从引擎 0 起，receive 和 gated 从引擎 8 起。引擎位置只用来分散。
+  - 新增绑定 `collective.lane_queues(owner)`，Python 用它取默认值。
+- **删除**：`QueueClass`、按引擎区间分类（S 0..7、W 8..15）、`PRIMUS_TURBO_ZERO_SDMA_WAIT_QUEUES`，以及 `Poster` 的 `wait` 参数。每引擎的 KFD 预算（`QUEUES_PER_ENGINE`，默认 4）和 watchdog 保留。
+- **"lane 内会阻塞的队列不超过 lane 大小"成立的前提。** lane 本身只排序投递，不等上一个算子的队列执行完。所以这一条依赖使用者的约定：
+  - 一次调用的队列放得进 lane；
+  - 会等待的队列在调用返回前 join：collective 每次调用在一个 send poster 加一个 receive 或 gated poster 上投递，结束时 join；
+  - ZeroEP 的队列只拷贝和发信号，从不等待，会自己变空闲。
+  - 因此下一个算子投递时，上一个 EP 的拷贝队列可能还在执行。这时新队列等的是某个拷贝队列变空闲，等待时长受这次拷贝限制，不会是阻塞队列造成的 2.57 ms 轮转。
+- **新增的约定：同一 group 的各 rank 按同一顺序在 lane 上投递**，与同一个 communicator 的要求相同。
+  - 原因：投递要等 lane 上更早的投递。如果两个算子都要等其他 rank（例如 EP dispatch 的计数交换和一个 collective），而两个 rank 以相反顺序发起它们，就会互相等待，永远完成不了。
+  - 这只在跨 stream 时才是新约束。原来 EP 和 collective 各用各的队列，互不排序，所以没有这个要求。
+  - 正常的 SPMD 训练按程序顺序发起，满足这条。多线程发起（例如在别的线程里做预取）时要注意。
+
 **被取代的规则（P2 的按类分引擎）。** 下面保留原文作为记录。它把 E12 的卡顿归因于收发共用引擎；R1、R3 证明真正的原因是活跃队列数超过 16，所以 P2 的修正改为 lane 加活跃预算（09 P2）。
 
 6. ~~**等待队列与发送队列不得共用引擎（硬规则）。**~~ 每个引擎只承载一类队列：

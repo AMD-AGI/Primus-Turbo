@@ -240,25 +240,23 @@ __global__ void join_kernel(const uint32_t *done, int Q, uint32_t seq) {
             __builtin_amdgcn_s_sleep(8);
 }
 
-// gfx1250: a lease of the registry, of the class asked for; gfx950: a pool shared by owner.
+// gfx1250: a lease of the registry; gfx950: a pool shared by owner.
 using Queues = std::conditional_t<zero_arch::kGfx950, QueuePool, Lease>;
 
 void take_queues(std::shared_ptr<QueuePool> &pool, const std::string &owner, int device,
-                 const std::vector<int> &engines, bool) {
+                 const std::vector<int> &engines) {
     pool = queue_pool(owner, device, engines, kRingBytes);
 }
 void take_queues(std::shared_ptr<Lease> &pool, const std::string &owner, int device,
-                 const std::vector<int> &engines, bool wait) {
-    pool = Registry::of(device).lease(
-        {owner, wait ? QueueClass::Wait : QueueClass::Send, engines, kRingBytes});
+                 const std::vector<int> &engines) {
+    pool = Registry::of(device).lease({owner, engines, kRingBytes});
 }
 
 } // namespace
 
 class Poster {
 public:
-    Poster(const std::string &owner, const std::vector<int> &engines, bool wait)
-        : Q((int) engines.size()) {
+    Poster(const std::string &owner, const std::vector<int> &engines) : Q((int) engines.size()) {
         PRIMUS_TURBO_CHECK(Q >= 1 && Q <= kMaxQueues, "num_queues ", Q);
         for (const int e : engines)
             PRIMUS_TURBO_CHECK(
@@ -266,7 +264,7 @@ public:
                 zero_arch::kGfx950 ? ": gfx950 starts the user queues of even engines only" : "");
         int device;
         PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device));
-        take_queues(pool, owner, device, engines, wait);
+        take_queues(pool, owner, device, engines);
         // The engines write it and the kernels poll it: uncached, so a CU load does not keep a
         // stale line of an earlier post. The FENCE that writes it uses L2 BYPASS (see put_fence).
         PRIMUS_TURBO_CHECK_HIP(
@@ -289,16 +287,24 @@ public:
     std::shared_ptr<Queues> pool;
 };
 
-Poster *create(const std::string &owner, int num_queues, int first_engine, bool wait) {
+Poster *create(const std::string &owner, int num_queues, int first_engine) {
     PRIMUS_TURBO_CHECK(first_engine >= 0 && first_engine < 16, "first_engine ", first_engine);
     std::vector<int> engines;
     for (int i = 0; i < num_queues; i++)
         engines.push_back((first_engine + i) % 16);
-    return new Poster(owner, engines, wait);
+    return new Poster(owner, engines);
 }
 
-Poster *create(const std::string &owner, const std::vector<int> &engines, bool wait) {
-    return new Poster(owner, engines, wait);
+Poster *create(const std::string &owner, const std::vector<int> &engines) {
+    return new Poster(owner, engines);
+}
+
+int lane_queues(const std::string &owner) {
+    if (zero_arch::kGfx950)
+        return kMaxQueues;
+    int device;
+    PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device));
+    return Registry::of(device).lane_of(owner).size;
 }
 
 const char *arch() {
@@ -397,6 +403,7 @@ void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t str
 void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poster *second,
                const Push &second_push, uint32_t second_flag, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(first != second, "a pair posts on two posters");
+    check_together(*first->pool, *second->pool);
     PostArgs a        = post_args(first, first_push, first_flag);
     PostArgs b        = post_args(second, second_push, second_flag);
     a.seq             = ++first->seq;
@@ -459,6 +466,7 @@ void post_xfers(Poster *poster, const XferPost &post, uint32_t flag_value, hipSt
 void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_flag, Poster *second,
                      const XferPost &second_post, uint32_t second_flag, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(first != second, "a pair posts on two posters");
+    check_together(*first->pool, *second->pool);
     XferArgs a = xfer_args(first, first_post, first_flag);
     XferArgs b = xfer_args(second, second_post, second_flag);
     a.seq      = ++first->seq;

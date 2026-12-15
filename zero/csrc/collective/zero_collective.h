@@ -61,13 +61,17 @@ struct Push {
 class Poster;
 
 // `owner` names the SDMA queues. Queue i runs on SDMA engine (first_engine + i) % 16, or
-// engines[i]. gfx1250: the queues are the poster's own (a lease of runtime/sdma/registry.cuh), of
-// the wait class if its posts may wait (`wait`), else of the send class; an engine never hosts
-// both. gfx950: posters with the same owner and engines share them and must post on one stream; a
-// kernel's doorbell starts the queues of even engines only, and each xGMI link has the even engine
-// KFD recommends for it (link_engine); the Zero* ops put queue i on the link to peer i % peers.
-Poster *create(const std::string &owner, int num_queues, int first_engine = 0, bool wait = false);
-Poster *create(const std::string &owner, const std::vector<int> &engines, bool wait = false);
+// engines[i]. gfx1250: the queues are the poster's own, a lease of runtime/sdma/registry.cuh on
+// the lane the owner picks: posts on one lane run in post order across streams, and the queues
+// of one launch (a pair's two posters together) fit the lane. gfx950: posters with the same owner
+// and engines share them and must post on one stream; a kernel's doorbell starts the queues of
+// even engines only, and each xGMI link has the even engine KFD recommends for it (link_engine);
+// the Zero* ops put queue i on the link to peer i % peers.
+Poster *create(const std::string &owner, int num_queues, int first_engine = 0);
+Poster *create(const std::string &owner, const std::vector<int> &engines);
+// gfx1250: the queues of the registry lane `owner`'s leases go on, on the current device;
+// gfx950 (no lanes): kMaxQueues.
+int lane_queues(const std::string &owner);
 
 // The architecture the code is built for ("gfx1250" / "gfx950"), and the most bytes one
 // COPY_LINEAR packet moves (gfx1250: 64 MiB, gfx950: 4 MiB); a piece above it goes as several.

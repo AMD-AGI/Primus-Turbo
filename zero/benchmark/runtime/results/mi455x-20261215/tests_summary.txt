@@ -1,0 +1,9 @@
+unit_registry.log                  8 passed in 20.15s | EXIT 0 06:50:16
+t_cgemm.log                        3 passed, 1 skipped in 16.30s | EXIT 0 06:52:32
+t_collective.log                   24 passed, 2 skipped in 41.34s | EXIT 0 06:51:45
+t_ep.log                           4 passed, 1 skipped in 29.61s | EXIT 0 06:52:16
+t_runtime.log                      16 passed, 2 skipped in 46.57s | EXIT 0 06:51:04
+t4_a2a_gemm_gfx1250.log            rank 0: OK | EXIT 0 06:52:39
+t4_ag_group.log                    rank 0: OKrank 3: OKrank 1: OK | EXIT 0 06:52:44
+t4_collective_gemm_gfx1250.log     zero collective gemm gfx1250 (hip): all cases passed (n=4) | EXIT 0 06:53:08
+t4_rs_group.log                    [rank3]: RuntimeError: /home/xiaompen/zeroep_runs/rt_tmp/zlanes/zero/csrc/gemm/gfx1250/kernel.cuh:44 in functi | EXIT 1 06:53:01

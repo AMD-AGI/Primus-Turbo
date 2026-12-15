@@ -27,7 +27,7 @@
    - 它对外有三个入口：设备侧写包、静态计划、GEMM 钩子与 CP 等待。collective、collective GEMM、EP、MoE 都通过这三个入口复用它（07）。
 8. **统一 Runtime 的性能收益目前没有被证明**。它在正确性和组合性上的收益是明确的：
    - 消费侧缺失的 acquire 会读到旧数据（E15）；
-   - 组合使用时活跃队列会超过 16。
+   - 组合使用时活跃队列会超过 16。EP 与 64 MiB all-gather 在两个 stream 上同时跑时，32 个活跃队列比先后跑慢 33%；改成一个 16 队列的 lane 后，只比先后跑多 3%（R5）。
 
    性能项（去掉每次投递的 done FENCE、IB 重放、去掉 EP 忙等、chunk 级外部 GEMM 重叠）要在真实训练步里测量。
 
@@ -37,7 +37,7 @@
 | --- | --- |
 | [01-mi455x-hardware.md](01-mi455x-hardware.md) | 硬件机制：引擎/队列、packet 能力、内存序、代价模型、能力矩阵 |
 | [02-current-runtime-audit.md](02-current-runtime-audit.md) | 现有 Zero 的 9 个算子调用链、资源、技术债核实、对统一 Runtime 的启示 |
-| [03-experiment-plan.md](03-experiment-plan.md) | 实验工具、E01–E07、第二批 E08–E18 与 R1–R3（都已完成） |
+| [03-experiment-plan.md](03-experiment-plan.md) | 实验工具、E01–E07、第二批 E08–E18 与 R1–R5（都已完成） |
 | [04-experiment-results.md](04-experiment-results.md) | 实验结果与结论，与既有数据的差异 |
 | [05-architecture-options.md](05-architecture-options.md) | A / B / C 三种架构的比较与选择依据 |
 | [06-proposed-runtime.md](06-proposed-runtime.md) | 推荐设计：分层、队列/引擎归属、API 草案、内存序、依赖与推进、内存管理、代价模型、风险 |
@@ -67,10 +67,11 @@
 | `op_cu_cost.py` | E13（4 卡 torchrun，torch.profiler） |
 | `run_first_batch.sh` | 一键运行第一批 |
 | `run_second_batch.sh` | 第二批 E08–E18 |
-| `run_queue_research.sh` | R1–R3 |
+| `run_queue_research.sh` | R1–R4 |
+| `ep_collective_overlap.py` | R5：EP 与 all-gather 同时跑（4 卡 torchrun） |
 | `summarize.py` | 生成 04 中第一批的表格 |
 
-原始日志、环境信息和每条命令在 `zero/benchmark/runtime/results/mi455x-20261213/`（第一批、E12）和 `results/mi455x-20261214/`（第二批、R1–R3）。
+原始日志、环境信息和每条命令在 `zero/benchmark/runtime/results/mi455x-20261213/`（第一批、E12）、`results/mi455x-20261214/`（第二批、R1–R4）和 `results/mi455x-20261215/`（R5）。
 
 ```bash
 # in the container, from zero/

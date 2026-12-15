@@ -78,15 +78,14 @@ size_t combine_ctrl_bytes();
 // words; part: this rank's partial buffer (the size of a combine receive buffer; uncached where
 // rows_uncached()); kfd_nodes: every rank's kfd_node() (gfx950 picks each link's engine from them).
 // Pointers are as mapped in this process, indexed by rank.
-// Queues: on gfx1250 num_queues queues, queue i on SDMA engine i % 8 (the queue registry's send
-// engines), each sending to every rank; on gfx950 num_queues per other rank, on the even engine KFD
-// recommends for the link to it (one engine fills a link, and a kernel's doorbell does not start
-// the queues of odd engines). The engines of a device (gfx1250: of a process group) share their
-// SDMA queues; posts on another stream wait for the last one's work (gfx1250), gfx950 needs one
-// stream.
-// ROCr's SDMA copies run on the same hardware engines (and on gfx950 take some of the few user
-// queues KFD gives each engine); one waiting on its stream polls its engine and slows the queue
-// there, so run with HSA_ENABLE_SDMA=0 (ROCr copies with kernels).
+// Queues: on gfx1250 num_queues queues, queue i on SDMA engine i % 16 (a lease of the queue
+// registry), each sending to every rank; on gfx950 num_queues per other rank, on the even engine
+// KFD recommends for the link to it (one engine fills a link, and a kernel's doorbell does not
+// start the queues of odd engines). The engines of a device (gfx1250: of a process group) share
+// their SDMA queues; posts on another stream wait for the last one's work (gfx1250), gfx950 needs
+// one stream. ROCr's SDMA copies run on the same hardware engines (and on gfx950 take some of the
+// few user queues KFD gives each engine); one waiting on its stream polls its engine and slows the
+// queue there, so run with HSA_ENABLE_SDMA=0 (ROCr copies with kernels).
 Engine *create(const Config &config, const uint64_t *crecv_ptrs, const uint64_t *cctrl_ptrs,
                uint64_t part, const int *kfd_nodes);
 void    destroy(Engine *engine);

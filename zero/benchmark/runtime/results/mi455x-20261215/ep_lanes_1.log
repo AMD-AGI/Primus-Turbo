@@ -1,0 +1,37 @@
+CMD [/home/xiaompen/zeroep_runs/rt_tmp/zlanes] torchrun --nproc_per_node 4 benchmark/ep/bench_zero_ep_dispatch.py --queues 8 16 --skip deepep rccl
+START 06:53:16
+W1215 06:53:16.988000 10904 torch/distributed/run.py:982]
+W1215 06:53:16.988000 10904 torch/distributed/run.py:982] *****************************************
+W1215 06:53:16.988000 10904 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1215 06:53:16.988000 10904 torch/distributed/run.py:982] *****************************************
+T= 1024 zeroep operand rows 8104 (staging capacity 49152, worst case 131072; 672.0 MiB per staging buffer, 1.01 MiB per routing buffer)
+T= 1024 zeroep q8 dispatch serial              106.9 us
+T= 1024 zeroep q8 dispatch+combine serial      186.6 us
+T= 1024 zeroep q8 dispatch pipelined            91.9 us
+T= 1024 zeroep pool memory per rank: 2246 MiB (2 staging buffers, 898 MiB combine buffers)
+T= 1024 zeroep operand rows 8104 (staging capacity 49152, worst case 131072; 672.0 MiB per staging buffer, 1.01 MiB per routing buffer)
+T= 1024 zeroep q16 dispatch serial              94.4 us
+T= 1024 zeroep q16 dispatch+combine serial     169.5 us
+T= 1024 zeroep q16 dispatch pipelined           89.8 us
+T= 1024 zeroep pool memory per rank: 2246 MiB (2 staging buffers, 898 MiB combine buffers)
+T= 2048 zeroep operand rows 16283 (staging capacity 49152, worst case 131072; 672.0 MiB per staging buffer, 1.01 MiB per routing buffer)
+T= 2048 zeroep q8 dispatch serial              164.7 us
+T= 2048 zeroep q8 dispatch+combine serial      274.7 us
+T= 2048 zeroep q8 dispatch pipelined           119.9 us
+T= 2048 zeroep pool memory per rank: 2246 MiB (2 staging buffers, 898 MiB combine buffers)
+T= 2048 zeroep operand rows 16283 (staging capacity 49152, worst case 131072; 672.0 MiB per staging buffer, 1.01 MiB per routing buffer)
+T= 2048 zeroep q16 dispatch serial             130.6 us
+T= 2048 zeroep q16 dispatch+combine serial     268.0 us
+T= 2048 zeroep q16 dispatch pipelined          112.4 us
+T= 2048 zeroep pool memory per rank: 2246 MiB (2 staging buffers, 898 MiB combine buffers)
+T= 4096 zeroep operand rows 32974 (staging capacity 49152, worst case 131072; 672.0 MiB per staging buffer, 1.01 MiB per routing buffer)
+T= 4096 zeroep q8 dispatch serial              273.5 us
+T= 4096 zeroep q8 dispatch+combine serial      441.0 us
+T= 4096 zeroep q8 dispatch pipelined           263.1 us
+T= 4096 zeroep pool memory per rank: 2246 MiB (2 staging buffers, 898 MiB combine buffers)
+T= 4096 zeroep operand rows 32974 (staging capacity 49152, worst case 131072; 672.0 MiB per staging buffer, 1.01 MiB per routing buffer)
+T= 4096 zeroep q16 dispatch serial             200.5 us
+T= 4096 zeroep q16 dispatch+combine serial     357.7 us
+T= 4096 zeroep q16 dispatch pipelined          161.3 us
+T= 4096 zeroep pool memory per rank: 2246 MiB (2 staging buffers, 898 MiB combine buffers)
+EXIT 0 06:53:23

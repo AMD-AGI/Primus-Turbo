@@ -130,7 +130,7 @@ void post_xfers_pair(Poster *, const XferPost &, uint32_t, Poster *, const XferP
 | 一跳路径门槛 | 每 peer 块 > 2 MiB | 第 6 轮：更小的块 READY 往返比 bank→out 的本卡拷贝贵，走 push 两跳（A2A 1–4 MiB +21–35%） |
 | 通用路径 mode | push | push 和 pull 在 AG 上互有胜负（≥ 64 MiB pull 好 1–4%，≤ 1 MiB push 好 ~13%），A2A 上 push 一直更好（64 MiB 107 vs 132 µs）；默认 push |
 | 通用路径 / RS chunks | `clamp(per_peer // 8 MiB, 1, 8)` | RS 1/2/4/8/16 片扫描：默认值离最优 ≤ 3%；通用路径对 chunks 不敏感（受引擎总字节数限制） |
-| num_queues | 8（AG / A2A 最多 8） | > 8 时接收队列和发送队列落在同一引擎上，每次 call 卡 ~2.8 ms（轮询中的队列占着引擎，peer 之间循环等待） |
+| num_queues | 8，lane 小于 16 时取 lane 的一半（AG / A2A 最多 lane 的一半） | 一次 launch 投递 send 和 receive 各 num_queues 个队列。> 8 时合计超过 16 个活跃队列，多出来的队列等 ~2.6 ms 轮转，每次 call 卡 ~2.8 ms（原来归因于收发共用引擎，docs/runtime/04 R1、R3 更正）；队列 registry 拒绝超过 lane 的 launch |
 | RS reduce workgroup | 192 | 每个 workgroup ~66 GB/s 本卡流量。第 4 轮 32 → 128：跑在到达速度前面，并发 GEMM 的减速反而更小（13.7% vs 16.9%，RCCL ~20%）。第 8 轮 128 → 192：最后一批分片落地后的 reduce 尾巴缩短，RS ≥ 64 MiB +2–6%，并发总时间不变；256 再快 1–2% 但并发 GEMM 多慢 ~3% |
 | bank 上限 | 1 GiB | 第 5 轮，见 §6 |
 

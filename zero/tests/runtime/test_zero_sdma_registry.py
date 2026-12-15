@@ -5,9 +5,10 @@
 ###############################################################################
 
 """The gfx1250 SDMA queue registry (``zero/csrc/runtime/sdma/registry.cuh``) on one GPU, through the
-collective poster: wait and send queues never share an engine, the budgets hold, a queue given back
-is reused and posts correctly, and the watchdog names the packet a stalled queue waits on. Each case
-runs in a fresh process: the registry reads its budgets once per process and GPU.
+collective poster: the lanes fit the active-queue budget, a lease and one launch's queues fit their lane,
+posts on one lane run in post order across streams (another lane's do not wait), the per-engine budget
+holds, a queue given back is reused and posts correctly, and the watchdog names the packet a stalled queue
+waits on. Each case runs in a fresh process: the registry reads its settings once per process and GPU.
 """
 
 import os
@@ -45,6 +46,17 @@ def push(poster, src, value, counters=0, target=0):
     poster.post(1, src.data_ptr(), 0, src.numel(), [dst.data_ptr()], [flag.data_ptr()], counters,
                 target, value)
     return dst, flag
+
+def init_dist():
+    import os, socket
+    import torch.distributed as dist
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK="0", WORLD_SIZE="1")
+    torch.cuda.set_device(0)
+    dist.init_process_group("nccl")
+    return dist
 """
 
 
@@ -61,22 +73,87 @@ def _run(body, **env):
     return r.stdout + r.stderr
 
 
-def test_classes_keep_their_engines():
-    """Send queues on engines 0..7, wait queues on 8..15; one class may stack queues on an engine."""
+def test_lanes_fit_the_budget():
     _run(
         """
-        send = [P("t/send", 8, 0), P("t/send2", 8, 0)]
-        wait = [P("t/wait", 8, 8, wait=True), P("t/wait2", 3, 13, wait=True)]
-        msg = "send queues run on engines 0..7, wait queues on 8..15"
-        refused(lambda: P("t/wide", 9, 0), msg)
-        refused(lambda: P("t/late", 1, 8), msg)
-        refused(lambda: P("t/early", 1, 7, wait=True), msg)
-        refused(lambda: P("t/wrap", 3, 14, wait=True), msg)  # engines 14, 15, 0
+        refused(lambda: P("t/a", 1, 0), "main:12,ep:8: 20 queues exceed the 16 a process may have active")
+        """,
+        PRIMUS_TURBO_ZERO_SDMA_LANES="main:12,ep:8",
+    )
+    _run(
         """
+        refused(lambda: P("t/a", 1, 0), "main:16: 16 queues exceed the 15 a process may have active")
+        """,
+        PRIMUS_TURBO_ZERO_SDMA_LANES="main:16",
+        PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES=15,
+    )
+    _run(
+        """
+        refused(lambda: P("t/a", 1, 0), "lanes are name:queues")
+        """,
+        PRIMUS_TURBO_ZERO_SDMA_LANES="main:8,main:8",
+    )
+    # every owner but ZeroEP's and the collectives' goes on "main"
+    _run(
+        """
+        refused(lambda: P("t/a", 1, 0), 'needs a "main" lane')
+        assert module().lane_queues("zero_ep/g") == 10 and module().lane_queues("zero_collective/g") == 6
+        """,
+        PRIMUS_TURBO_ZERO_SDMA_LANES="ep:10,collective:6",
     )
 
 
-def test_budgets():
+def test_launch_fits_its_lane():
+    """A lease fits its lane, and so do the two posters of one launch together (each alone may fill it)."""
+    _run(
+        """
+        assert module().lane_queues("t/x") == 6
+        a = P("t/a", 6, 0)
+        refused(lambda: P("t/b", 7, 0), "t/b: 7 queues exceed lane main (6 queues")
+        b = P("t/b", 6, 8)
+        a.post_xfers(1, [], 1, True, 1, defer=True)
+        refused(lambda: b.post_xfers(1, [], 1, True, 1, pair=a), "12 queues in one launch exceed lane main")
+        c = P("zero_collective/t", 4, 0)
+        d = P("zero_collective_recv/t", 4, 8)
+        c.post_xfers(1, [], 1, True, 1, defer=True)
+        d.post_xfers(1, [], 1, True, 1, pair=c)
+        c.join()
+        d.join()
+        torch.cuda.synchronize()
+        """,
+        PRIMUS_TURBO_ZERO_SDMA_LANES="main:6,collective:8",
+    )
+
+
+def test_lanes_order_posts_across_streams():
+    """A copy posted on one lane from another stream starts after what the lane's last stream had queued
+    (here a ~200 ms sleep, then a fill of the copy's source); a copy on another lane does not wait."""
+    _run(
+        """
+        src = torch.zeros(1 << 20, dtype=torch.uint8, device="cuda")
+        a, b = P("t/a", 4, 0), P("t/b", 4, 4)
+        other = P("zero_collective/t", 4, 8)
+        s1, s2, s3 = torch.cuda.Stream(), torch.cuda.Stream(), torch.cuda.Stream()
+        torch.cuda.synchronize()
+        with torch.cuda.stream(s1):
+            push(a, src, 1)
+            torch.cuda._sleep(20_000_000)
+            src.fill_(7)
+        with torch.cuda.stream(s2):
+            dst_b, flag_b = push(b, src, 1)
+            b.join()
+        with torch.cuda.stream(s3):
+            dst_o, flag_o = push(other, src, 1)
+            other.join()
+        torch.cuda.synchronize()
+        assert int(flag_b) == 1 and bool((dst_b == 7).all()), "same lane: the copy did not wait"
+        assert int(flag_o) == 1 and bool((dst_o == 0).all()), "another lane: the copy waited"
+        """,
+        PRIMUS_TURBO_ZERO_SDMA_LANES="main:8,collective:8",
+    )
+
+
+def test_engine_budget():
     _run(
         """
         held = [P(f"t/q{i}", 1, 5) for i in range(3)]
@@ -84,14 +161,8 @@ def test_budgets():
         refused(lambda: P("t/q3", 2, 4), "PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE=3")
         held.pop().destroy()
         held.append(P("t/q3", 1, 5))
-        w = P("t/w", 2, 8, wait=True)
-        refused(lambda: P("t/w2", 1, 10, wait=True), "PRIMUS_TURBO_ZERO_SDMA_WAIT_QUEUES=2")
-        w.destroy()
-        w2 = P("t/w2", 2, 10, wait=True)
-        refused(lambda: P("t/w3", 1, 12, wait=True), "PRIMUS_TURBO_ZERO_SDMA_WAIT_QUEUES=2")
         """,
         PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE=3,
-        PRIMUS_TURBO_ZERO_SDMA_WAIT_QUEUES=2,
     )
 
 
@@ -100,28 +171,41 @@ def test_ep_context_per_group():
     one queue per engine allowed, the second group fits only once the first gave its queues back)."""
     _run(
         """
-        import os, socket
-        import torch.distributed as dist
+        import os
         from primus_zero.ep import ZeroEPPool
 
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK="0", WORLD_SIZE="1")
-        torch.cuda.set_device(0)
-        dist.init_process_group("nccl")
+        dist = init_dist()
         world, other = dist.group.WORLD, dist.new_group([0])
-        a = ZeroEPPool(world, 8, 2, 256, 64, num_queues=8)
-        b = ZeroEPPool(world, 8, 2, 512, 64, num_queues=8)
-        refused(lambda: ZeroEPPool(other, 8, 2, 256, 64, num_queues=8),
-                "PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE=1")
+        a = ZeroEPPool(world, 8, 2, 256, 64)
+        b = ZeroEPPool(world, 8, 2, 512, 64)
+        assert a.num_queues == 16, a.num_queues
+        refused(lambda: ZeroEPPool(other, 8, 2, 256, 64), "PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE=1")
         a.destroy()
         b.destroy()
-        ZeroEPPool(other, 8, 2, 256, 64, num_queues=8).destroy()
+        ZeroEPPool(other, 8, 2, 256, 64).destroy()
         torch.cuda.synchronize()
         os._exit(0)
         """,
         PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE=1,
+    )
+
+
+def test_ep_lane():
+    """ZeroEP on an "ep" lane: its default queues are the lane's, and more are refused."""
+    _run(
+        """
+        import os
+        from primus_zero.ep import ZeroEPPool
+
+        dist = init_dist()
+        pool = ZeroEPPool(dist.group.WORLD, 8, 2, 256, 64)
+        assert pool.num_queues == 6, pool.num_queues
+        pool.destroy()
+        refused(lambda: ZeroEPPool(dist.group.WORLD, 8, 2, 256, 64, num_queues=8), "8 queues exceed lane ep")
+        torch.cuda.synchronize()
+        os._exit(0)
+        """,
+        PRIMUS_TURBO_ZERO_SDMA_LANES="ep:6,main:10",
     )
 
 
@@ -152,7 +236,7 @@ def test_watchdog_names_the_stalled_poll():
         """
         src = torch.ones(4096, dtype=torch.uint8, device="cuda")
         counters = torch.zeros(1, dtype=torch.int64, device="cuda")
-        p = P("t/stalled", 1, 9, wait=True)
+        p = P("t/stalled", 1, 9)
         dst, flag = push(p, src, 1, counters.data_ptr(), 77)
         time.sleep(3)
         counters.fill_(77)

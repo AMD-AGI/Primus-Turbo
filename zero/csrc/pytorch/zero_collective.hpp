@@ -23,10 +23,9 @@ namespace primus_turbo::pytorch::zero_collective {
 // (primus_zero.collective_gemm).
 class Poster {
 public:
-    // `wait` (gfx1250): the posts may wait (polls), so the queues are of the wait class.
-    Poster(const std::string &owner, int64_t num_queues, int64_t first_engine, bool wait);
+    Poster(const std::string &owner, int64_t num_queues, int64_t first_engine);
     // Queue i on SDMA engine engines[i] (gfx950: even engines; the link's, see link_engine).
-    Poster(const std::string &owner, const std::vector<int64_t> &engines, bool wait);
+    Poster(const std::string &owner, const std::vector<int64_t> &engines);
     ~Poster();
 
     // Piece c of peer j from src + j * src_peer_stride + c * chunk_bytes, gated on counters
@@ -76,6 +75,9 @@ int64_t     max_copy_bytes();
 int64_t     kfd_node(int64_t device);
 int64_t     link_engine(int64_t node, int64_t peer);
 int64_t     num_engines(int64_t node);
+// gfx1250: the queues of the SDMA queue registry's lane for `owner` on the current device;
+// gfx950: 16 (no lanes).
+int64_t lane_queues(const std::string &owner);
 
 } // namespace primus_turbo::pytorch::zero_collective
 

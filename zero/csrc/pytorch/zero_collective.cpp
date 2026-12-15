@@ -19,12 +19,12 @@ namespace zc = primus_turbo::zero_collective;
 
 using namespace primus_turbo::pytorch::zero;
 
-Poster::Poster(const std::string &owner, int64_t num_queues, int64_t first_engine, bool wait) {
-    poster_ = zc::create(owner, (int) num_queues, (int) first_engine, wait);
+Poster::Poster(const std::string &owner, int64_t num_queues, int64_t first_engine) {
+    poster_ = zc::create(owner, (int) num_queues, (int) first_engine);
 }
 
-Poster::Poster(const std::string &owner, const std::vector<int64_t> &engines, bool wait) {
-    poster_ = zc::create(owner, std::vector<int>(engines.begin(), engines.end()), wait);
+Poster::Poster(const std::string &owner, const std::vector<int64_t> &engines) {
+    poster_ = zc::create(owner, std::vector<int>(engines.begin(), engines.end()));
 }
 
 std::string arch() {
@@ -45,6 +45,10 @@ int64_t link_engine(int64_t node, int64_t peer) {
 
 int64_t num_engines(int64_t node) {
     return zc::num_engines((int) node);
+}
+
+int64_t lane_queues(const std::string &owner) {
+    return zc::lane_queues(owner);
 }
 
 Poster::~Poster() {

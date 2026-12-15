@@ -230,8 +230,8 @@ class Suite:
             self.fail("capture: zero_all_gather did not raise")
 
     def too_many_queues_rejected(self):
-        """Past 8 queues the sends would reach the receives' engines: the queue registry refuses the lease,
-        and the next call (default queues) still gathers correctly."""
+        """Past 8 queues one launch's sends and receives exceed the lane's 16: the queue registry refuses the
+        post, and the next call (default queues) still gathers correctly."""
         from primus_zero.collective import zero_all_gather
 
         x = torch.full((64,), float(self.rank), device="cuda")
@@ -239,7 +239,7 @@ class Suite:
         try:
             zero_all_gather(x, self.group, num_queues=9)
         except RuntimeError as e:
-            raised = "send queues run on engines 0..7" in str(e)
+            raised = "18 queues in one launch exceed lane main" in str(e)
         self.cases += 1
         if not raised:
             self.fail("num_queues=9: not refused by the queue registry")

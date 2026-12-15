@@ -19,8 +19,9 @@ from .workspace import MAX_CHUNKS, ZeroWorkspace, get_zero_workspace
 # gfx950: one per peer, on the engine KFD recommends for the link to it).
 DEFAULT_NUM_QUEUES = None
 GFX1250_NUM_QUEUES = 8
-# gfx1250: the SDMA queue registry's wait engines start here (send engines 0 .. 7, wait 8 .. 15)
-GFX1250_WAIT_ENGINE = 8
+# gfx1250: the receive and gated queues start at this engine, the sends at 0, so that a launch's
+# sends and receives spread over the 16 engines
+GFX1250_RECV_ENGINE = 8
 
 
 class ZeroPusher:
@@ -41,7 +42,8 @@ class ZeroPusher:
         # not hold the signals queued behind them. Created on first use.
         self._recv_poster = None
         self._recv_posted = False
-        # gfx1250: the pushes that wait for GEMM tiles (zero_gemm_rs), on wait engines. Created on first use.
+        # gfx1250: the pushes that wait for GEMM tiles (zero_gemm_rs), on queues of their own: their polls
+        # hold the queue until the tiles land. Created on first use.
         self._gated_poster = None
         self._gated_posted = False
         # gfx950: the copies of what the peers pushed into this rank's bank, out of it (zero_gemm_a2a),
@@ -69,17 +71,18 @@ class ZeroPusher:
         free = [e for e in range(2, 2 * even, 2) if e not in links] + ([0] if 0 not in links else [])
         return links, even, free
 
-    def _poster(self, owner: str, first_engine: int, wait: bool = False):
+    def _poster(self, owner: str, first_engine: int):
         """A poster of ``num_queues`` queues. gfx1250: queue i on engine (first_engine + i) % 16, any queue
-        reaching any peer, of the registry's wait class with ``wait`` (its posts poll peers' flags) and of
-        the send class otherwise. gfx950: queue i (i < P, P peers) on the even engine KFD recommends for the link
-        to peer i; a push's piece (j, c) goes to queue (c P + j) % num_queues, so with the default
-        num_queues = P every piece travels on its own link's engine. More queues (any engine reaches any
-        peer): queue i on the even engine r steps after peer i % P's, r = i // P, as KFD gives an engine
-        only 8 user queues for all the processes on the GPU."""
+        reaching any peer, a lease of the SDMA queue registry on its "collective" lane (else "main"): posts
+        on the lane run in post order across streams, and the queues of one launch (a send and a receive
+        post launched together) must fit it. gfx950: queue i (i < P, P peers) on the even engine KFD
+        recommends for the link to peer i; a push's piece (j, c) goes to queue (c P + j) % num_queues, so
+        with the default num_queues = P every piece travels on its own link's engine. More queues (any
+        engine reaches any peer): queue i on the even engine r steps after peer i % P's, r = i // P, as KFD
+        gives an engine only 8 user queues for all the processes on the GPU."""
         module = _require_module()
         if _arch() != "gfx950":
-            return module.Poster(owner, self.num_queues, first_engine, wait=wait)
+            return module.Poster(owner, self.num_queues, first_engine)
         if not self.peers:
             return None
         P = len(self.peers)
@@ -130,14 +133,14 @@ class ZeroPusher:
         return _arch() != "gfx950"
 
     def _gated_or_send(self, gated: bool, defer: bool):
-        """The poster of a push or notify. gfx1250: one that waits for GEMM tiles goes to the wait engines,
-        unless it is deferred into one launch with a pull: the pull's waits hold the wait engines, and two
-        queues of one launch that wait must not share an engine either (E12)."""
+        """The poster of a push or notify. gfx1250: one that waits for GEMM tiles goes to the gated poster,
+        unless it is deferred into one launch with a pull: that launch's send and receive queues already
+        fill the lane."""
         if not gated or defer or _arch() == "gfx950":
             return self.poster
         if self._gated_poster is None:
             self._gated_poster = self._poster(
-                f"zero_collective_gated/{self.ws.group.group_name}", GFX1250_WAIT_ENGINE, wait=True
+                f"zero_collective_gated/{self.ws.group.group_name}", GFX1250_RECV_ENGINE
             )
         self._gated_posted = True
         return self._gated_poster
@@ -269,11 +272,11 @@ class ZeroPusher:
         self._notify_deferred = False
 
     def _recv_poster_get(self):
-        """The receive poster (gfx1250: wait engines ``8 .. 7 + num_queues``; gfx950: see ``_poster``),
-        created on first use: its polls wait for the peers and must not hold the sends queued behind them."""
+        """The receive poster (gfx1250: engines ``8 .. 7 + num_queues``; gfx950: see ``_poster``), created
+        on first use: its polls wait for the peers and must not hold the sends queued behind them."""
         if self._recv_poster is None:
             self._recv_poster = self._poster(
-                f"zero_collective_recv/{self.ws.group.group_name}", GFX1250_WAIT_ENGINE, wait=True
+                f"zero_collective_recv/{self.ws.group.group_name}", GFX1250_RECV_ENGINE
             )
         return self._recv_poster
 
@@ -328,8 +331,11 @@ _PUSHERS: dict = {}
 
 
 def default_num_queues(num_ranks: int) -> int:
-    """The SDMA queues of a pusher on this architecture: gfx1250 8, gfx950 one per peer."""
-    return max(1, num_ranks - 1) if _arch() == "gfx950" else GFX1250_NUM_QUEUES
+    """The SDMA queues of a pusher on this architecture: gfx1250 8, or half the queues of its lane if
+    fewer (a launch posts the sends and the receives); gfx950 one per peer."""
+    if _arch() == "gfx950":
+        return max(1, num_ranks - 1)
+    return max(1, min(GFX1250_NUM_QUEUES, _require_module().lane_queues("zero_collective/") // 2))
 
 
 def get_zero_pusher(group, bank_bytes: int, num_queues: Optional[int] = DEFAULT_NUM_QUEUES) -> ZeroPusher:

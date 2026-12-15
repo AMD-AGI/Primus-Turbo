@@ -8,12 +8,22 @@
 // queues and lends them out in leases: a lease holds its queues alone until it is destroyed, so
 // two users never write one ring (the ring cursors live with the user, docs/runtime/06 §2.3).
 //
-// Classes (06 §3.2, E12): a wait queue may hold packets that wait (POLL_REGMEM, COPY with wait), a
-// send queue posts data that is ready. An engine runs one queue at a time and leaves a waiting one
-// only on a new doorbell or once the POLL's retries run out (~2.7 ms), so each class has engines of
-// its own: send the lower half, wait the upper half. Budgets: at most
-// PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE queues (default 4, KFD allows 6) on an engine and
-// PRIMUS_TURBO_ZERO_SDMA_WAIT_QUEUES (default 16) wait queues leased at once.
+// Lanes (06 §3.2): a process runs at most 16 SDMA queues with packets pending at once, blocked
+// ones included; one more waits until one of them goes idle, or up to ~2.57 ms (docs/runtime/04
+// R1). Every lease is on a lane; posts on one lane run in post order across streams, and the
+// queues of one launch fit the lane. With the users' rule that one call's queues fit the lane and
+// the ones that may wait are joined before the call returns (a collective call posts on a send and
+// a receive or gated poster and joins them; ZeroEP's queues only copy and signal, and go idle on
+// their own), a lane has at most its size in queues that may wait, and the lanes of a process add
+// up to the budget. As a post waits for the lane's earlier ones, the ranks of a group post on a
+// lane in one order, as on one communicator: two ops that each wait for the other ranks, posted in
+// opposite orders on two ranks, would never finish. Which lane: PRIMUS_TURBO_ZERO_SDMA_LANES,
+// "name:queues,..." (default "main:16"), the ZeroEP leases on "ep" and the collective ones on
+// "collective" if those exist, everything else on "main". PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES
+// (default and at most 16) is the budget: less leaves room for another SDMA user on the GPU, whose
+// next queue waits too while this process has 16 active. At most
+// PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE queues (default 4, KFD allows 6) are leased on one
+// engine; which engine a queue runs on matters little (R3, E08).
 //
 // Queues are created on first use and kept for the next lease (creating one takes ~7 ms); a lease
 // gives its queues back drained (rptr == wptr) or destroys them. PRIMUS_TURBO_ZERO_SDMA_WATCHDOG=s
@@ -41,11 +51,8 @@
 
 namespace primus_turbo::sdma {
 
-enum class QueueClass { Send = 0, Wait = 1 };
-
-inline const char *class_name(QueueClass c) {
-    return c == QueueClass::Send ? "send" : "wait";
-}
+// Active queues a process may have at once (docs/runtime/04 R1).
+constexpr int kActiveQueues = 16;
 
 inline int env_int(const char *name, int dflt) {
     const char *v = std::getenv(name);
@@ -58,24 +65,24 @@ inline int env_int(const char *name, int dflt) {
 }
 
 struct LeaseRequest {
-    std::string      owner; // for errors and watchdog reports
-    QueueClass       cls;
+    std::string      owner;   // for errors and watchdog reports; picks the lane
     std::vector<int> engines; // queue i runs on engines[i]
     uint64_t         ring_bytes;
 };
 
 class Registry;
 
-class Lease {
+class Lane {
 public:
-    ~Lease();
-    Lease(const Lease &)            = delete;
-    Lease &operator=(const Lease &) = delete;
+    Lane(std::string name, int size) : name(std::move(name)), size(size) {}
+    Lane(const Lane &)            = delete;
+    Lane &operator=(const Lane &) = delete;
 
-    // Call before posting on `stream`. Posts on one lease run in post order; a post on another
+    // Call before posting on `stream`. Posts on one lane run in post order; a post on another
     // stream than the last waits for the last stream's work so far (not while capturing a graph:
     // the capture fixes the order). The last stream must outlive the switch.
     void order(hipStream_t stream) {
+        std::lock_guard<std::mutex> lock(mu_);
         if (!posted_) {
             stream_ = stream, posted_ = true;
             return;
@@ -93,8 +100,27 @@ public:
         stream_ = stream;
     }
 
+    const std::string name;
+    const int         size; // queues active at once at most
+
+private:
+    std::mutex  mu_;
+    bool        posted_ = false;
+    hipStream_t stream_ = nullptr;
+    hipEvent_t  event_  = nullptr;
+};
+
+class Lease {
+public:
+    ~Lease();
+    Lease(const Lease &)            = delete;
+    Lease &operator=(const Lease &) = delete;
+
+    // Call before posting on `stream` (Lane::order).
+    void order(hipStream_t stream) { lane.order(stream); }
+
     const std::string        owner;
-    const QueueClass         cls;
+    Lane                    &lane;
     const std::vector<int>   engines;
     const uint64_t           ring_bytes; // requested; the queues' rings may be larger
     std::vector<SdmaQueue *> queues;
@@ -102,15 +128,12 @@ public:
 
 private:
     friend class Registry;
-    Lease(Registry &registry, const LeaseRequest &r)
-        : owner(r.owner), cls(r.cls), engines(r.engines), ring_bytes(r.ring_bytes),
+    Lease(Registry &registry, Lane &lane, const LeaseRequest &r)
+        : owner(r.owner), lane(lane), engines(r.engines), ring_bytes(r.ring_bytes),
           registry_(registry) {}
 
     Registry           &registry_;
     std::vector<size_t> slots_;
-    bool                posted_ = false;
-    hipStream_t         stream_ = nullptr;
-    hipEvent_t          event_  = nullptr;
 };
 
 class Registry {
@@ -126,38 +149,43 @@ public:
         return *r;
     }
 
-    // The engines of a class: send the lower half, wait the upper half (MI455X: 0..7, 8..15).
-    std::vector<int> class_engines(QueueClass c) const {
-        const int        half = engines_ / 2;
-        std::vector<int> out;
-        for (int i = 0; i < half; i++)
-            out.push_back(c == QueueClass::Send ? i : half + i);
-        return out;
+    int num_engines() const { return engines_; }
+
+    // The lane of `owner`'s leases.
+    Lane &lane_of(const std::string &owner) {
+        Lane *l = nullptr;
+        if (owner.rfind("zero_ep/", 0) == 0)
+            l = lane("ep");
+        else if (owner.rfind("zero_collective", 0) == 0)
+            l = lane("collective");
+        if (l == nullptr)
+            l = lane("main");
+        PRIMUS_TURBO_CHECK(
+            l != nullptr, owner, ": no lane; PRIMUS_TURBO_ZERO_SDMA_LANES=", lanes_spec_,
+            " needs a \"main\" lane (\"ep\" for ZeroEP, \"collective\" ", "for the collectives)");
+        return *l;
     }
 
     std::shared_ptr<Lease> lease(const LeaseRequest &r) {
         std::lock_guard<std::mutex> lock(mu_);
-        const int                   half = engines_ / 2;
         PRIMUS_TURBO_CHECK(!r.engines.empty(), r.owner, ": a lease of no queues");
+        Lane     &lane = lane_of(r.owner);
+        const int n    = (int) r.engines.size();
+        PRIMUS_TURBO_CHECK(n <= lane.size, r.owner, ": ", n, " queues exceed lane ", lane.name,
+                           " (", lane.size, " queues; PRIMUS_TURBO_ZERO_SDMA_LANES=", lanes_spec_,
+                           ")");
         std::vector<int> wanted(engines_, 0);
         for (int e : r.engines) {
-            PRIMUS_TURBO_CHECK(e >= 0 && e < engines_ && (e < half) == (r.cls == QueueClass::Send),
-                               r.owner, ": a ", class_name(r.cls), " queue on SDMA engine ", e,
-                               "; send queues run on engines 0..", half - 1, ", wait queues on ",
-                               half, "..", engines_ - 1, " (an engine never hosts both)");
+            PRIMUS_TURBO_CHECK(e >= 0 && e < engines_, r.owner, ": SDMA engine ", e, " of ",
+                               engines_);
             wanted[e]++;
         }
         for (int e = 0; e < engines_; e++)
             PRIMUS_TURBO_CHECK(users_[e] + wanted[e] <= per_engine_, r.owner, ": ", wanted[e],
                                " more queues on SDMA engine ", e, " (", owners_on(e),
                                ") exceed PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE=", per_engine_);
-        const int n = (int) r.engines.size();
-        if (r.cls == QueueClass::Wait)
-            PRIMUS_TURBO_CHECK(wait_leased_ + n <= wait_budget_, r.owner, ": ", n,
-                               " more wait queues exceed PRIMUS_TURBO_ZERO_SDMA_WAIT_QUEUES=",
-                               wait_budget_, " (", wait_leased_, " leased)");
 
-        std::unique_ptr<Lease> l(new Lease(*this, r));
+        std::unique_ptr<Lease> l(new Lease(*this, lane, r));
         try {
             for (int e : r.engines) {
                 const size_t s = take(e, r.ring_bytes);
@@ -180,17 +208,15 @@ public:
         }
         for (int e : r.engines)
             users_[e]++;
-        if (r.cls == QueueClass::Wait)
-            wait_leased_ += n;
         live_.push_back(l.get());
         return std::shared_ptr<Lease>(l.release());
     }
 
-    // One lease for every user of a context (owner, class and engines), who must post in one
-    // stream order: the ZeroEP engines of a process group, say. Its rings are the first user's.
+    // One lease for every user of a context (owner and engines), who must post in one stream
+    // order: the ZeroEP engines of a process group, say. Its rings are the first user's.
     std::shared_ptr<Lease> shared(const LeaseRequest &r) {
         std::lock_guard<std::mutex> lock(shared_mu_);
-        std::weak_ptr<Lease>       &slot = shared_[{r.owner, (int) r.cls, r.engines}];
+        std::weak_ptr<Lease>       &slot = shared_[{r.owner, r.engines}];
         if (auto l = slot.lock()) {
             PRIMUS_TURBO_CHECK(l->ring_bytes >= r.ring_bytes, "the ", r.owner,
                                " SDMA queues of device ", device_, " have ", l->ring_bytes,
@@ -212,12 +238,46 @@ private:
     };
 
     explicit Registry(int device)
-        : device_(device), node_(kfd_node_of(device)), engines_((int) num_engines(node_)),
+        : device_(device), node_(kfd_node_of(device)), engines_((int) sdma::num_engines(node_)),
           per_engine_(std::min(env_int("PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE", 4), 6)),
-          wait_budget_(env_int("PRIMUS_TURBO_ZERO_SDMA_WAIT_QUEUES", 16)), users_(engines_) {
+          budget_(std::min(env_int("PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES", kActiveQueues),
+                           kActiveQueues)),
+          users_(engines_) {
+        add_lanes();
         const int watchdog = env_int("PRIMUS_TURBO_ZERO_SDMA_WATCHDOG", 0);
         if (watchdog > 0)
             std::thread([this, watchdog] { watch(watchdog); }).detach();
+    }
+
+    void add_lanes() {
+        const char *raw         = std::getenv("PRIMUS_TURBO_ZERO_SDMA_LANES");
+        lanes_spec_             = raw != nullptr && *raw ? raw : "main:" + std::to_string(budget_);
+        const std::string  what = "PRIMUS_TURBO_ZERO_SDMA_LANES=" + lanes_spec_;
+        std::istringstream in(lanes_spec_);
+        std::string        item;
+        int                total = 0;
+        while (std::getline(in, item, ',')) {
+            const size_t colon = item.find(':');
+            const char  *size  = colon == std::string::npos ? "" : item.c_str() + colon + 1;
+            char        *end;
+            const long   n    = std::strtol(size, &end, 10);
+            const auto   name = item.substr(0, colon);
+            PRIMUS_TURBO_CHECK(!name.empty() && *size != 0 && *end == 0 && n >= 1 &&
+                                   lane(name) == nullptr,
+                               what, ": lanes are name:queues, names distinct, queues >= 1");
+            lanes_.push_back(std::make_unique<Lane>(name, (int) n));
+            total += (int) n;
+        }
+        PRIMUS_TURBO_CHECK(!lanes_.empty() && total <= budget_, what, ": ", total,
+                           " queues exceed the ", budget_, " a process may have active ",
+                           "(PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES, at most ", kActiveQueues, ")");
+    }
+
+    Lane *lane(const std::string &name) {
+        for (auto &l : lanes_)
+            if (l->name == name)
+                return l.get();
+        return nullptr;
     }
 
     // A free queue on `engine` with a ring of at least `ring_bytes`, created if there is none.
@@ -277,12 +337,8 @@ private:
             sl.leased = false;
             users_[sl.engine]--;
         }
-        if (l.cls == QueueClass::Wait)
-            wait_leased_ -= (int) l.slots_.size();
         live_.erase(std::find(live_.begin(), live_.end(), &l));
         (void) hipFree(l.dq);
-        if (l.event_ != nullptr)
-            (void) hipEventDestroy(l.event_);
     }
 
     std::string owners_on(int engine) const {
@@ -291,7 +347,7 @@ private:
         for (const Lease *l : live_)
             for (int e : l->engines)
                 if (e == engine) {
-                    out << sep << l->owner << " (" << class_name(l->cls) << ")";
+                    out << sep << l->owner;
                     sep = ", ";
                     break;
                 }
@@ -390,15 +446,16 @@ private:
         }
     }
 
-    const int      device_;
-    const uint32_t node_;
-    const int      engines_, per_engine_, wait_budget_;
-    std::mutex     mu_, shared_mu_;
-    std::map<std::tuple<std::string, int, std::vector<int>>, std::weak_ptr<Lease>> shared_;
-    std::vector<Slot>                                                              slots_;
-    std::vector<Lease *>                                                           live_;
+    const int                          device_;
+    const uint32_t                     node_;
+    const int                          engines_, per_engine_, budget_;
+    std::mutex                         mu_, shared_mu_;
+    std::vector<std::unique_ptr<Lane>> lanes_;
+    std::string                        lanes_spec_;
+    std::map<std::pair<std::string, std::vector<int>>, std::weak_ptr<Lease>> shared_;
+    std::vector<Slot>                                                        slots_;
+    std::vector<Lease *>                                                     live_;
     std::vector<int>                users_; // leased queues per engine
-    int                             wait_leased_ = 0;
     static inline std::atomic<bool> created_{false};
 };
 
@@ -412,5 +469,14 @@ inline void order(Lease &l, hipStream_t stream) {
     l.order(stream);
 }
 inline void order(QueuePool &, hipStream_t) {}
+
+// Two leases one launch posts on: their queues are active together.
+inline void check_together(const Lease &a, const Lease &b) {
+    const size_t n = a.queues.size() + b.queues.size();
+    PRIMUS_TURBO_CHECK(&a.lane != &b.lane || n <= (size_t) a.lane.size, a.owner, " and ", b.owner,
+                       ": ", n, " queues in one launch exceed lane ", a.lane.name, " (",
+                       a.lane.size, " queues)");
+}
+inline void check_together(const QueuePool &, const QueuePool &) {}
 
 } // namespace primus_turbo::sdma

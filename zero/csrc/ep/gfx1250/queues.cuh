@@ -7,8 +7,8 @@
 // The queue model of ZeroEP on gfx1250 (MI455X). A rank's Q queues form groups of Qg, and a group
 // serves its own set of the other ranks: the receivers of its dispatch rows and the sources whose
 // combine partial rows it returns. KFD recommends all 16 SDMA engines for every xGMI link, so here
-// one group of all Q queues serves every other rank, queue i on engine i % 8: the send engines of
-// the queue registry (runtime/sdma/registry.cuh; the other 8 host queues that wait).
+// one group of all Q queues serves every other rank, queue i on engine i % 16, leased from the
+// queue registry (runtime/sdma/registry.cuh) on its "ep" lane, else "main".
 // Every architecture's queues.cuh defines the same names: num_groups, qg, group_of, qloc,
 // group_sources, group_source, group_to, serves, meta_queue (device), queue_rows, make_queues
 // (host). Included by ep/common.cuh, after Args.
@@ -81,17 +81,15 @@ __device__ __forceinline__ bool expands_early(const Args &a) {
 inline uint64_t queue_rows(const Config &c) {
     return (uint64_t) c.max_tokens * c.num_topk / c.num_queues + c.num_experts;
 }
-// The queues of this rank, queue i on send engine i % 8 (the KFD nodes are not needed): the context
-// of the process group, shared by its engines.
+// The queues of this rank, queue i on engine i % 16 (the KFD nodes are not needed): the context of
+// the process group, shared by its engines.
 inline std::shared_ptr<Lease> make_queues(const Config &c, int device, const int *,
                                           uint64_t ring_bytes) {
-    Registry              &registry = Registry::of(device);
-    const std::vector<int> send     = registry.class_engines(QueueClass::Send);
-    std::vector<int>       engines;
+    Registry        &registry = Registry::of(device);
+    std::vector<int> engines;
     for (int i = 0; i < c.num_queues; i++)
-        engines.push_back(send[i % send.size()]);
-    return registry.shared(
-        {"zero_ep/" + c.group, QueueClass::Send, std::move(engines), ring_bytes});
+        engines.push_back(i % registry.num_engines());
+    return registry.shared({"zero_ep/" + c.group, std::move(engines), ring_bytes});
 }
 
 } // namespace

@@ -35,7 +35,7 @@ from primus_zero.runtime import SymmetricMemory, envs
 from primus_zero.runtime.extension import arch as _arch
 from primus_zero.runtime.extension import require as _require_module
 
-from .pusher import GFX1250_NUM_QUEUES, get_zero_pusher
+from .pusher import get_zero_pusher
 from .workspace import COLLECTIVES_FLAG_REGION, MAX_CHUNKS
 
 __all__ = [
@@ -168,8 +168,8 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
     _check_eager(name)
     assert x.is_contiguous(), f"{name}: x must be contiguous"
     assert mode in (None,) + MODES, f"{name}: mode {mode!r}"
-    # at most 8 queues: the SDMA queue registry keeps the sends on engines 0 .. 7 and the receives, whose
-    # polls hold their engine, on 8 .. 15 (a lease past them is refused)
+    # num_queues at most half the lane's (8 by default): one launch posts the sends and the receives,
+    # num_queues queues each, and the registry refuses a launch whose queues exceed the lane
     mode = mode or "push"
     R, rank = group.size(), group.rank()
     sub = A2A_SUB if blocks_in else AG_SUB
@@ -262,12 +262,13 @@ def zero_all_gather(
     *,
     out: Optional[torch.Tensor] = None,
     chunks: Optional[int] = None,
-    num_queues: int = GFX1250_NUM_QUEUES,
+    num_queues: Optional[int] = None,
     mode: Optional[str] = None,
 ) -> torch.Tensor:
     """``all_gather_into_tensor``: ``x [M, ...]`` per rank -> ``[R * M, ...]``, rank ``src``'s rows at
     ``src * M``; any dtype (moved as bytes). ``chunks`` pieces per peer (None: ``default_chunks``) over
-    ``num_queues`` (<= 8) SDMA queues; ``mode`` ``"push"`` / ``"pull"`` picks the general path (None: push).
+    ``num_queues`` SDMA queues (None: ``default_num_queues``; at most half the lane's, 8 by default, as a
+    launch posts the sends and the receives); ``mode`` ``"push"`` / ``"pull"`` picks the general path (None: push).
     An ``out`` in a ``zero_symmetric_empty`` buffer takes the one-hop path (chunks None: 1; and no copy of
     the own rows when ``x`` is ``out``'s own block)."""
     return _gather_like("zero_all_gather", x, group, out, chunks, num_queues, mode, False)
@@ -279,7 +280,7 @@ def zero_all_to_all(
     *,
     out: Optional[torch.Tensor] = None,
     chunks: Optional[int] = None,
-    num_queues: int = GFX1250_NUM_QUEUES,
+    num_queues: Optional[int] = None,
     mode: Optional[str] = None,
 ) -> torch.Tensor:
     """``all_to_all_single`` with even splits: ``x [R * M, ...]``, row block ``d`` for rank ``d``; ``out``
@@ -294,7 +295,7 @@ def zero_reduce_scatter(
     *,
     out: Optional[torch.Tensor] = None,
     chunks: Optional[int] = None,
-    num_queues: int = GFX1250_NUM_QUEUES,
+    num_queues: Optional[int] = None,
     num_cus: Optional[int] = None,
 ) -> torch.Tensor:
     """``reduce_scatter_tensor`` (sum): ``x [R * M, ...]`` per rank -> this rank's ``[M, ...]`` of the sum;

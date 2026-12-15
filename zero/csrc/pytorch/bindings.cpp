@@ -52,11 +52,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     auto collective_module =
         m.def_submodule("collective", "Zero* collectives: SDMA pushes posted by the GPU");
     pybind11::class_<zero_collective::Poster>(collective_module, "Poster")
-        .def(pybind11::init<const std::string &, int64_t, int64_t, bool>(), pybind11::arg("owner"),
-             pybind11::arg("num_queues"), pybind11::arg("first_engine") = 0,
-             pybind11::arg("wait") = false)
-        .def(pybind11::init<const std::string &, const std::vector<int64_t> &, bool>(),
-             pybind11::arg("owner"), pybind11::arg("engines"), pybind11::arg("wait") = false)
+        .def(pybind11::init<const std::string &, int64_t, int64_t>(), pybind11::arg("owner"),
+             pybind11::arg("num_queues"), pybind11::arg("first_engine") = 0)
+        .def(pybind11::init<const std::string &, const std::vector<int64_t> &>(),
+             pybind11::arg("owner"), pybind11::arg("engines"))
         .def("post", &zero_collective::Poster::post)
         .def("post_pieces", &zero_collective::Poster::post_pieces, pybind11::arg("chunks"),
              pybind11::arg("chunk_bytes"), pybind11::arg("srcs"), pybind11::arg("dsts"),
@@ -79,6 +78,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     collective_module.def("link_engine", &zero_collective::link_engine, pybind11::arg("node"),
                           pybind11::arg("peer"));
     collective_module.def("num_engines", &zero_collective::num_engines, pybind11::arg("node"));
+    collective_module.def("lane_queues", &zero_collective::lane_queues, pybind11::arg("owner"));
     collective_module.def("reduce", &zero_collective::reduce, pybind11::arg("own"),
                           pybind11::arg("bank"), pybind11::arg("out"), pybind11::arg("flags"),
                           pybind11::arg("epoch"), pybind11::arg("slot_bytes"),

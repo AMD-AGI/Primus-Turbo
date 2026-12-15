@@ -115,6 +115,29 @@
   - EP 与 collective 在不同 stream 上并发时没有 2.5 ms 的卡顿；
   - 训练步时间不劣于基线。
 
+**lane 修正的进度（2026-12-15）**：代码完成，已在 4 卡上验证，实现见 06 §3.2 "P2 修正的实现"。与上面计划的差别：
+
+- lane 先做成投递顺序域加预算，lease 仍各有自己的队列。所以 EP 和 collective 不必等 P3 就能放在同一个 lane 上，默认就是一个 `main:16`。不再采用"各用一个 8 队列 lane"的过渡方案。
+- collective 的队列数按 lane 取默认值（`min(8, lane / 2)`）。超过 lane 的检查放在投递时：同一次 launch 的两个 poster 合计不超过 lane。原来是创建时按引擎区间拒绝。
+- 测试：
+  - `test_zero_sdma_registry.py` 改为：lane 合计超过预算时报错（包括 `ACTIVE_QUEUES=15`）；lease 和成对 launch 都要放得进 lane；同一 lane 跨 stream 按投递顺序执行，不同 lane 互不等待；EP 的默认队列数跟随 lane；每引擎预算、复用、watchdog 保留原样。
+  - collective 测试里 `num_queues=9` 改为在成对投递时被拒绝（18 > 16）。
+- 新基准 `benchmark/runtime/ep_collective_overlap.py`：EP 一层的 dispatch + wait + combine 和 `zero_all_gather` 分别跑在两个 stream 上，与各自单独跑对比。三个循环都是连续迭代，避开 R4 的闲置启动延迟。
+- 编译：gfx1250 和 gfx950 都通过，警告数与修正前相同（e15-01）。
+- 测试（e15-02，4 卡，`results/mi455x-20261215/tests_summary.txt`）：
+  - registry 8 个；
+  - `tests/runtime` 16 个，其中 EP 与 collective 在两个 stream 上同时跑的交错测试在 2 卡、4 卡上都通过；
+  - `tests/collective` 24 个，`tests/ep` 4 个；
+  - collective GEMM：pytest 3 个，4 卡的 A2A-GEMM、AG group、collective GEMM 都通过；
+  - 跳过的都是需要 8 卡的用例；
+  - 唯一的失败是 `test_zero_rs_group` 的 `launch_tiles` 断言，从 P1 起就有，与本修正无关。
+- 性能（04 R5）：
+  - EP 改回 16 个队列，dispatch 比 P2 默认的 8 个队列快 12–27%，与 P2 下 16 个队列放在 8 个引擎上的结果相同；
+  - EP 与 64 MiB all-gather 同时跑时，lanes 默认配置比两者先后跑只多 3%，而且很稳；
+  - P2 下 EP 用 16 个队列时有 32 个活跃队列，同时跑反而比先后跑慢 33%；
+  - 拆成两个 lane 并发时有快、慢两种稳态，暂不作为默认。
+- 待做：训练步对比（`bench_moe_ep.py`），P2 对 lanes。
+
 ## P3 · Signal、静态计划、Push/Xfer 合并
 
 交付：

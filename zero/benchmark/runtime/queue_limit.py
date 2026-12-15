@@ -6,9 +6,10 @@
 
 """E12: the standalone all-gather / all-to-all (two-hop push and pull paths) with more than 8 queues.
 
-The ops assert ``num_queues <= 8``: past 8 the receive queues (engines ``num_queues % 16`` ..) share
-engines with the send queues (0 ..), and docs/collectives/DESIGN.md recorded ~2.8 ms per call there.
-Run with PYTHONOPTIMIZE=1 (asserts off) to lift the limit without changing the op; one process per
+The P1 ops assert ``num_queues <= 8``: past 8 the receive queues (engines ``num_queues % 16`` ..) share
+engines with the send queues (0 ..), and docs/collectives/DESIGN.md recorded ~2.8 ms per call there
+(docs/runtime/04 R1: more than 16 active queues). Run on a P1 build with PYTHONOPTIMIZE=1 (asserts off)
+to lift the limit without changing the op (the lanes registry refuses such a launch); one process per
 ``--num-queues`` so the queue pools of different settings never coexist (6 queues per engine).
 Prints one ``RESULT {json}`` per (op, mode, size) with the per-iteration times (us, max over ranks),
 after checking the output against RCCL. Each timed call is queued behind a GPU sleep of
