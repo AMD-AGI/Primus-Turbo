@@ -207,6 +207,7 @@ def test_v_is_a_view_of_the_projection():
         (lambda a: (a[0][:, :100],) + a[1:], "multiple of S"),
         (lambda a: (a[0].cpu(),) + a[1:], "one device"),
         (lambda a: (a[0].transpose(0, 1),) + a[1:], r"x\.shape\[-2\] must be the sequence length"),
+        (lambda a: (a[0][..., :0], a[1][:, :0]) + a[2:], "K = 0"),
     ],
 )
 def test_refusals_raise_before_the_gemm(mutate, match, monkeypatch):
@@ -219,6 +220,18 @@ def test_refusals_raise_before_the_gemm(mutate, match, monkeypatch):
     args = mutate(tuple(t.detach() if t is not None else None for t in _inputs(2, 128, 1536, 1536)))
     with pytest.raises(ValueError, match=match):
         linear_qk_norm_rope(*args)
+
+
+def test_zero_k_is_refused_by_the_check():
+    """K = 0 raises ``ValueError``, not ``ZeroDivisionError`` from the row count; checked before the norm inputs."""
+    from primus_turbo.pytorch.kernels.rope.linear_qk_norm_rope_impl import (
+        linear_qk_norm_rope_check,
+    )
+
+    x = torch.empty(2, 128, 0, dtype=torch.bfloat16)
+    w = torch.empty(3 * 1536, 0, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="K = 0"):
+        linear_qk_norm_rope_check(x, w, None, None, None, None, None, 1e-6)
 
 
 def test_quantized_or_sharded_weights_are_refused():

@@ -52,6 +52,8 @@ def linear_qk_norm_rope_check(x, weight, bias, gamma_q, gamma_k, freqs_cos, freq
             f"linear_qk_norm_rope: expected x [..., K] and weight [3 * N, K], got {tuple(x.shape)} and "
             f"{tuple(weight.shape)}"
         )
+    if x.shape[-1] == 0:
+        raise ValueError(f"linear_qk_norm_rope: K = 0 (x {tuple(x.shape)}): there is nothing to project")
     if bias is not None and bias.shape != (weight.shape[0],):
         raise ValueError(f"linear_qk_norm_rope: bias must be [{weight.shape[0]}], got {tuple(bias.shape)}")
     if weight.device != x.device or (bias is not None and bias.device != x.device):
