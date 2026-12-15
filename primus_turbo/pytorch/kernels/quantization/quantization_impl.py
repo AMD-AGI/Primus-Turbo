@@ -592,6 +592,8 @@ def _check_mxfp8_dual_flydsl_operands(x, out_dtype):
         )
     if x.device.type not in ("cuda", "meta"):  # meta: the fake called on meta tensors
         raise ValueError(f"quantize_mxfp8_dual_flydsl_impl: x must be on a GPU, got device {x.device}")
+    if not x.is_contiguous():  # the caller makes the copy, so a traced graph shows it
+        raise ValueError("quantize_mxfp8_dual_flydsl_impl: x must be contiguous")
 
 
 @torch.library.custom_op(
@@ -696,7 +698,7 @@ def quantize_mxfp8_impl(
             row_2d, col_2d = scaling_recipe.use_2d_block, scaling_recipe_for_trans.use_2d_block
             if torch.compiler.is_compiling():
                 # the registered op, so torch.compile traces through the FlyDSL launch
-                return quantize_mxfp8_dual_flydsl_impl(x, out_dtype, row_2d, col_2d)
+                return quantize_mxfp8_dual_flydsl_impl(x.contiguous(), out_dtype, row_2d, col_2d)
             return _quantize_mxfp8_dual_flydsl_eager(x, out_dtype, row_2d, col_2d)
         return torch.ops.primus_turbo_cpp_extension.quantize_mxfp8_dual(
             x,
@@ -1156,6 +1158,8 @@ def _check_mxfp4_dual_flydsl_operands(x, out_dtype):
         )
     if x.device.type not in ("cuda", "meta"):  # meta: the fake called on meta tensors
         raise ValueError(f"quantize_mxfp4_dual_flydsl_impl: x must be on a GPU, got device {x.device}")
+    if not x.is_contiguous():  # the caller makes the copy, so a traced graph shows it
+        raise ValueError("quantize_mxfp4_dual_flydsl_impl: x must be contiguous")
 
 
 @torch.library.custom_op(
@@ -1186,7 +1190,7 @@ def quantize_mxfp4_dual_flydsl_impl(
     R, C = x.shape
     CP, RP, DP = _mxfp4_dual_extents(R, C)
     row, row_scale, col, col_scale = flydsl_dual_quant(
-        x.contiguous(),
+        x,
         out_dtype,
         row_use_rht,
         col_use_rht,
@@ -1297,7 +1301,7 @@ def quantize_mxfp4_impl(
                     # the registered op, so torch.compile traces through the FlyDSL launch; it returns the row
                     # output's whole pitched buffer, sliced here to the view the eager call returns
                     row_full, row_scale, col, col_scale = quantize_mxfp4_dual_flydsl_impl(
-                        x,
+                        x.contiguous(),
                         out_dtype,
                         scaling_recipe.use_rht,
                         scaling_recipe_for_trans.use_rht,

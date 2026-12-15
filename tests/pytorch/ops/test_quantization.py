@@ -1596,6 +1596,20 @@ def test_quantize_mxfp8_dual_flydsl_refuses_inputs_it_cannot_take(shape, dtype, 
         torch.ops.primus_turbo.quantize_mxfp8_dual_flydsl_impl(x, out_dtype, False, False)
 
 
+@pytest.mark.parametrize("device", ["meta", "cuda"])
+def test_quantize_mxfp8_dual_flydsl_refuses_a_non_contiguous_input(device):
+    """The op does not copy: the caller makes ``x`` contiguous, so the copy shows in a traced graph."""
+    from primus_turbo.pytorch.core.utils import is_gfx1250
+
+    if device == "cuda" and not (torch.cuda.is_available() and check_mxfp8_support()[0]):
+        pytest.skip("needs an MXFP8 device")
+    if torch.cuda.is_available() and is_gfx1250():
+        pytest.skip("both refuse gfx1250 first")
+    x = torch.zeros((256, 128), dtype=torch.bfloat16, device=device).t()
+    with pytest.raises(ValueError, match="contiguous"):
+        torch.ops.primus_turbo.quantize_mxfp8_dual_flydsl_impl(x, torch.float8_e4m3fn, False, False)
+
+
 # ---- primus_turbo::quantize_mxfp4_dual_flydsl_impl: the FlyDSL dual-cast MXFP4 quantize as a registered op ---------------
 # The row output comes back as its whole row-pitched buffer (the pitch is C padded to 256 columns), the rest contiguous;
 # the fake must describe the real outputs exactly, and quantize_mxfp4_impl must give the kernel's bytes, with the eager
@@ -1731,6 +1745,22 @@ def test_quantize_mxfp4_dual_flydsl_refuses_inputs_it_cannot_take(shape, dtype, 
     x = torch.zeros(shape, device="cuda", dtype=dtype)
     with pytest.raises(ValueError, match=match):
         torch.ops.primus_turbo.quantize_mxfp4_dual_flydsl_impl(x, out_dtype, False, True, False, False, 0)
+
+
+@pytest.mark.parametrize("device", ["meta", "cuda"])
+def test_quantize_mxfp4_dual_flydsl_refuses_a_non_contiguous_input(device):
+    """The op does not copy: the caller makes ``x`` contiguous, so the copy shows in a traced graph."""
+    from primus_turbo.pytorch.core.utils import is_gfx1250
+
+    if device == "cuda" and not (torch.cuda.is_available() and check_mxfp4_support()[0]):
+        pytest.skip("needs an MXFP4 device")
+    if torch.cuda.is_available() and is_gfx1250():
+        pytest.skip("both refuse gfx1250 first")
+    x = torch.zeros((256, 128), dtype=torch.bfloat16, device=device).t()
+    with pytest.raises(ValueError, match="contiguous"):
+        torch.ops.primus_turbo.quantize_mxfp4_dual_flydsl_impl(
+            x, torch.float4_e2m1fn_x2, False, True, False, False, 0
+        )
 
 
 @mxfp4_dual_gpu
