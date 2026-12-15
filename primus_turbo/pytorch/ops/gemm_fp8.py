@@ -995,7 +995,7 @@ def gemm_fp8(
     of 32, ``M * K`` and ``M * N`` below 2**31 elements with M rounded up to 128 (checked in forward as well;
     split the micro-batch). Any M of at least 1 runs: a token count off a multiple of 128 is padded with zero
     rows inside the op and the output and dX are copied back without them; the zero rows contribute exactly
-    zero, and the gradients equal ``gemm_fp4``'s bytes (without stochastic rounding).
+    zero, and the gradients equal ``gemm_fp4``'s bytes (with stochastic rounding, only for M a multiple of 32).
     Other shapes ``gemm_fp4`` cannot run still fail in backward with the dispatcher's
     "No compatible backend". ``config.default_backend`` then covers the forward
     GEMM only; the backward GEMMs read ``config.fp4_backward.default_backend``. An unsupported device

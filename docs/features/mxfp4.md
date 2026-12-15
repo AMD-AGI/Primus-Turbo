@@ -150,8 +150,10 @@ Constraints of this mode:
   of 16 (hipBLASLt, AITER) or 64 (FlyDSL), and the weight gradient sums over it, so the op pads the tokens with
   zero rows to a multiple of 128 before it quantizes them, and drops them again from the output and from dX
   (both copied, not views). The zero rows contribute exactly zero, and 128 is the length the column quantizer
-  pads the weight gradient's sum to anyway, so the gradients are `gemm_fp4`'s bytes at the same `M` (with
-  gradient stochastic rounding, under the same seed). A call whose `M` is already a multiple of 128 is not copied; an
+  pads the weight gradient's sum to anyway, so the gradients are `gemm_fp4`'s bytes at the same `M`. With
+  gradient stochastic rounding they are `gemm_fp4`'s bytes under the same seed when `M` is a multiple of 32;
+  otherwise the rounding draws differ from `gemm_fp4`'s, and the gradients are another stochastic rounding of
+  the same values. A call whose `M` is already a multiple of 128 is not copied; an
   unaligned one copies `x`, the output gradient and the output, and runs the GEMMs on up to 127 extra rows, which
   matters only for small `M`.
 - Size limit: `x` (`M * K`) and the gradient (`M * N`), with `M` rounded up to 128, must each have fewer than
