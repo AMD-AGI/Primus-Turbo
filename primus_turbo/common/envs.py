@@ -287,9 +287,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32": lambda: os.getenv("PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32", "1") != "0",
     # "1" runs the gfx942 GQA head-dim-64 attention backward with bf16 atomics (aiter's
     # ``fmha_v3_bwd``) on q, out, dout and dq in their own strides, and dk, dv in theirs, instead of
-    # contiguous copies; only k and v are still copied. dk and dv are bitwise the same, dq differs
-    # only in the order of its bf16 atomic adds. Calls whose strides do not fit keep the copies.
-    # Unset and any other value keep the copies. Read at the first such backward.
+    # contiguous copies; only k and v are still copied. With the aiter it was measured with, dk and
+    # dv are bitwise the same and dq differs only in the order of its bf16 atomic adds. Calls whose
+    # strides do not fit keep the copies. Unset and any other value (also "true") keep the copies.
+    # Read at the first such backward and cached (``envs.set_env`` changes it at run time).
     "PRIMUS_TURBO_ATTN_GFX942_GQA_BWD_STRIDED": lambda: (
         os.getenv("PRIMUS_TURBO_ATTN_GFX942_GQA_BWD_STRIDED", "0") == "1"
     ),

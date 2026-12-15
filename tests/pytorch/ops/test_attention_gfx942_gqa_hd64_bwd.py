@@ -7,8 +7,8 @@
 """The gfx942 GQA head-dim-64 attention backward with bf16 atomics (PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32=0), which runs
 aiter's assembly kernel, against the PyTorch reference and against the CK backward it replaces, at GPT-OSS-20B's
 attention shapes (64 query heads, 8 key/value heads, head dim 64, causal), in the sbhd layout Megatron hands
-Primus-Turbo and in bshd; and its strided variant (PRIMUS_TURBO_ATTN_GFX942_GQA_BWD_STRIDED=1) against the
-default, on the GPU and, with a stand-in for aiter's kernel, without one."""
+Primus-Turbo and in bshd; and its strided variant (PRIMUS_TURBO_ATTN_GFX942_GQA_BWD_STRIDED=1): against the
+default on gfx942, and its routing with a stand-in for aiter's kernel (no aiter kernel runs)."""
 
 import sys
 import types
@@ -91,16 +91,21 @@ def test_gfx942_gqa_hd64_bf16_atomic_backward(layout, causal, batch, seq, monkey
 @pytest.mark.parametrize("layout", ["sbhd", "bshd"])
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("batch,seq", [(1, 4096), (2, 1024)])
-def test_gfx942_gqa_hd64_strided_backward_matches_default(layout, causal, batch, seq, monkeypatch):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("heads_q,heads_kv", [(HEADS_Q, HEADS_KV), (16, 4)])
+def test_gfx942_gqa_hd64_strided_backward_matches_default(
+    layout, causal, batch, seq, dtype, heads_q, heads_kv, monkeypatch
+):
     """The strided backward gives the default's dk and dv bit for bit; dq only differs in the order of
-    its bf16 atomic adds."""
+    its atomic adds."""
     torch.manual_seed(1234)
-    q = _tensor(batch, seq, HEADS_Q, layout)
-    k = _tensor(batch, seq, HEADS_KV, layout)
-    v = _tensor(batch, seq, HEADS_KV, layout)
-    dout = torch.randn((batch, seq, HEADS_Q, HEAD_DIM), device="cuda", dtype=torch.bfloat16)
-    if layout == "sbhd":
-        dout = dout.transpose(0, 1).contiguous().transpose(0, 1)
+
+    def tensor(heads):
+        shape = (seq, batch, heads, HEAD_DIM) if layout == "sbhd" else (batch, seq, heads, HEAD_DIM)
+        t = torch.randn(shape, device="cuda", dtype=dtype)
+        return t.permute(1, 0, 2, 3) if layout == "sbhd" else t
+
+    q, k, v, dout = tensor(heads_q), tensor(heads_kv), tensor(heads_kv), tensor(heads_q)
 
     fits = []
     check = attention_aiter_impl._gfx942_gqa_hd64_strided_call_fits
@@ -122,7 +127,7 @@ def test_gfx942_gqa_hd64_strided_backward_matches_default(layout, causal, batch,
     assert compute_snr(dq, dq_s) > 40, f"dq: SNR {compute_snr(dq, dq_s)}"
 
 
-# Without a GPU: the strided call's routing, with a stand-in for aiter's fmha_v3_bwd.
+# The strided call's routing, with a stand-in for aiter's fmha_v3_bwd (no aiter kernel runs).
 B, S, HQ, HK, D = 2, 128, 8, 2, 64
 
 
@@ -199,3 +204,46 @@ def test_backward_copies_unless_strided_call_fits(fake_fmha, monkeypatch, contig
         assert call[name].is_contiguous(), name
     assert call["q"] is not args[1] and call["dq"] is not dq
     _expect_written(dq, dk, dv)
+
+
+def _fit_args():
+    q, out, dout = _sbhd(HQ), _sbhd(HQ), _sbhd(HQ)
+    dq = torch.empty(S, B, HQ, D).permute(1, 0, 2, 3)
+    dk, dv = (torch.empty(S, B, HK, D).permute(1, 0, 2, 3) for _ in range(2))
+    return dict(dout=dout, q=q, out=out, dq=dq, dk=dk, dv=dv)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "out_bshd",  # out in another layout than q
+        "q_bshd",
+        "dk_bshd",  # dk in another layout than dv
+        "last_stride",  # q, out, dout, dq without a unit last stride
+        "dq_is_q",  # dq aliases an input
+        "dq_expanded",  # a zero stride in dq
+        "dv_shares_dk",  # dk and dv in one storage
+    ],
+)
+def test_strided_call_fits_declines(change):
+    args = _fit_args()
+    assert attention_aiter_impl._gfx942_gqa_hd64_strided_call_fits(**args)
+    if change == "out_bshd":
+        args["out"] = args["out"].contiguous()
+    elif change == "q_bshd":
+        args["q"] = args["q"].contiguous()
+    elif change == "dk_bshd":
+        args["dk"] = args["dk"].contiguous()
+    elif change == "last_stride":
+        for name in ("q", "out", "dout", "dq"):
+            args[name] = torch.empty(B, S, HQ, 2 * D)[..., ::2]
+    elif change == "dq_is_q":
+        args["dq"] = args["q"]
+    elif change == "dq_expanded":
+        args["dq"] = torch.empty(1, S, HQ, D).expand(B, S, HQ, D)
+        for name in ("q", "out", "dout"):  # the same strides as dq, in their own memory
+            args[name] = torch.empty_strided((B, S, HQ, D), args["dq"].stride())
+    elif change == "dv_shares_dk":
+        both = torch.empty(2, S, B, HK, D).permute(0, 2, 1, 3, 4)
+        args["dk"], args["dv"] = both[0], both[1]
+    assert not attention_aiter_impl._gfx942_gqa_hd64_strided_call_fits(**args)
