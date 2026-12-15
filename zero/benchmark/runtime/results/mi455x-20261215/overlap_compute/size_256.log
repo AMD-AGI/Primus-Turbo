@@ -1,0 +1,22 @@
+CMD [zlanes] collective_compute_overlap.py --comms zero_ag_sym zero_ag_push --gemms 8192x8192x8192 --shard-mib 256
+START 10:22:20
+W1215 10:22:21.747000 3779 torch/distributed/run.py:982]
+W1215 10:22:21.747000 3779 torch/distributed/run.py:982] *****************************************
+W1215 10:22:21.747000 3779 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1215 10:22:21.747000 3779 torch/distributed/run.py:982] *****************************************
+ROW {"kind": "solo", "name": "zero_ag_sym", "calls": 92, "ms": 58.534257888793945, "rate": 1265.7235015562358, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "zero_ag_push", "calls": 50, "ms": 59.849111557006836, "rate": 672.7805535032363, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "gemm_8192x8192x8192", "calls": 133, "ms": 67.33090591430664, "rate": 2171.8859193774133, "unit": "TFLOP/s"}
+ROW {"kind": "solo", "name": "add", "calls": 1043, "ms": 57.89790344238281, "rate": 14507.166786442658, "unit": "GB/s"}
+ROW {"kind": "pair", "comm": "zero_ag_sym", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 70.45743942260742, "rate": 1051.5310585105879, "pct": 83.07746970153487}, "comp_at_once": {"ms": 77.95123672485352, "rate": 1875.9810958532653, "pct": 86.37567374583968}}
+ROW {"kind": "pair", "comm": "zero_ag_sym", "comp": "add", "comm_at_once": {"ms": 121.79646301269531, "rate": 608.2950524456322, "pct": 48.059078597949686}, "comp_at_once": {"ms": 78.04487228393555, "rate": 10762.20022204955, "pct": 74.18540353521765}}
+ROW {"kind": "pair", "comm": "zero_ag_push", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 64.58519744873047, "rate": 623.4449996373199, "pct": 92.66691737610114}, "comp_at_once": {"ms": 78.60252380371094, "rate": 1860.437037103178, "pct": 85.65997967501376}}
+ROW {"kind": "pair", "comm": "zero_ag_push", "comp": "add", "comm_at_once": {"ms": 111.71446228027344, "rate": 360.43066920897724, "pct": 53.573288843171575}, "comp_at_once": {"ms": 79.45888137817383, "rate": 10570.681681591323, "pct": 72.865238521073}}
+
+R=4, collectives 256 MiB shard (busbw GB/s), loops ~60 ms alone, median of 10; at once: rate (% of alone)
+collective       alone | compute                  alone |      collective         compute
+zero_ag_sym     1265.7 | gemm_8192x8192x8192     2171.9 |  1051.5 ( 83.1%)  1876.0 ( 86.4%)
+zero_ag_sym     1265.7 | add                    14507.2 |   608.3 ( 48.1%) 10762.2 ( 74.2%)
+zero_ag_push     672.8 | gemm_8192x8192x8192     2171.9 |   623.4 ( 92.7%)  1860.4 ( 85.7%)
+zero_ag_push     672.8 | add                    14507.2 |   360.4 ( 53.6%) 10570.7 ( 72.9%)
+EXIT 0 10:22:46

@@ -1,0 +1,50 @@
+CMD [zlanes] collective_compute_overlap.py --comms rccl_ag rccl_rs rccl_a2a
+START 08:55:25
+W1215 08:55:25.853000 172 torch/distributed/run.py:982]
+W1215 08:55:25.853000 172 torch/distributed/run.py:982] *****************************************
+W1215 08:55:25.853000 172 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1215 08:55:25.853000 172 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+ROW {"kind": "solo", "name": "rccl_ag", "calls": 281, "ms": 57.65025329589844, "rate": 981.310039725791, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "rccl_rs", "calls": 297, "ms": 58.61080741882324, "rate": 1020.1872394748272, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "rccl_a2a", "calls": 338, "ms": 58.051055908203125, "rate": 1172.216198850987, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "gemm_8192x8192x8192", "calls": 138, "ms": 70.7048454284668, "rate": 2146.0000897194277, "unit": "TFLOP/s"}
+ROW {"kind": "solo", "name": "gemm_16384x7168x2048", "calls": 195, "ms": 65.63066482543945, "rate": 1429.241742318613, "unit": "TFLOP/s"}
+ROW {"kind": "solo", "name": "add", "calls": 1061, "ms": 59.183340072631836, "rate": 14437.00297075856, "unit": "GB/s"}
+ROW {"kind": "pair", "comm": "rccl_ag", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 111.83092880249023, "rate": 505.8776937453125, "pct": 51.55126038317826}, "comp_at_once": {"ms": 107.35220336914062, "rate": 1413.4093187760775, "pct": 65.86250045128699}}
+ROW {"kind": "pair", "comm": "rccl_ag", "comp": "gemm_16384x7168x2048", "comm_at_once": {"ms": 137.40139770507812, "rate": 411.7336016728829, "pct": 41.957545016856685}, "comp_at_once": {"ms": 93.85782623291016, "rate": 999.4061178432597, "pct": 69.92561777701478}}
+ROW {"kind": "pair", "comm": "rccl_ag", "comp": "add", "comm_at_once": {"ms": 64.10653686523438, "rate": 882.480556872508, "pct": 89.92882179408875}, "comp_at_once": {"ms": 131.0370864868164, "rate": 6520.520864404016, "pct": 45.165335752933004}}
+ROW {"kind": "pair", "comm": "rccl_rs", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 114.95230865478516, "rate": 520.1635228011659, "pct": 50.987064204894004}, "comp_at_once": {"ms": 106.11236572265625, "rate": 1429.9238698500837, "pct": 66.63205079534897}}
+ROW {"kind": "pair", "comm": "rccl_rs", "comp": "gemm_16384x7168x2048", "comm_at_once": {"ms": 133.3775634765625, "rate": 448.3062688014028, "pct": 43.94352834997056}, "comp_at_once": {"ms": 88.91772079467773, "rate": 1054.9312882326446, "pct": 73.81055681464099}}
+ROW {"kind": "pair", "comm": "rccl_rs", "comp": "add", "comm_at_once": {"ms": 64.42351913452148, "rate": 928.1392669522652, "pct": 90.97734524008098}, "comp_at_once": {"ms": 130.62801361083984, "rate": 6540.9404371215, "pct": 45.30677489205934}}
+ROW {"kind": "pair", "comm": "rccl_a2a", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 111.42242813110352, "rate": 610.7243329496633, "pct": 52.09997384000484}, "comp_at_once": {"ms": 101.94934463500977, "rate": 1488.3136833915703, "pct": 69.35291804140397}}
+ROW {"kind": "pair", "comm": "rccl_a2a", "comp": "gemm_16384x7168x2048", "comm_at_once": {"ms": 101.10094451904297, "rate": 673.0737128097026, "pct": 57.41890561395187}, "comp_at_once": {"ms": 116.69321823120117, "rate": 803.8349371665491, "pct": 56.24205572547256}}
+ROW {"kind": "pair", "comm": "rccl_a2a", "comp": "add", "comm_at_once": {"ms": 69.84272766113281, "rate": 974.3088561225917, "pct": 83.1168223982585}, "comp_at_once": {"ms": 107.67821502685547, "rate": 7935.031763248499, "pct": 54.96315114238403}}
+
+R=4, collectives 64 MiB shard (busbw GB/s), loops ~60 ms alone, median of 10; at once: rate (% of alone)
+collective       alone | compute                  alone |      collective         compute
+rccl_ag          981.3 | gemm_8192x8192x8192     2146.0 |   505.9 ( 51.6%)  1413.4 ( 65.9%)
+rccl_ag          981.3 | gemm_16384x7168x2048    1429.2 |   411.7 ( 42.0%)   999.4 ( 69.9%)
+rccl_ag          981.3 | add                    14437.0 |   882.5 ( 89.9%)  6520.5 ( 45.2%)
+rccl_rs         1020.2 | gemm_8192x8192x8192     2146.0 |   520.2 ( 51.0%)  1429.9 ( 66.6%)
+rccl_rs         1020.2 | gemm_16384x7168x2048    1429.2 |   448.3 ( 43.9%)  1054.9 ( 73.8%)
+rccl_rs         1020.2 | add                    14437.0 |   928.1 ( 91.0%)  6540.9 ( 45.3%)
+rccl_a2a        1172.2 | gemm_8192x8192x8192     2146.0 |   610.7 ( 52.1%)  1488.3 ( 69.4%)
+rccl_a2a        1172.2 | gemm_16384x7168x2048    1429.2 |   673.1 ( 57.4%)   803.8 ( 56.2%)
+rccl_a2a        1172.2 | add                    14437.0 |   974.3 ( 83.1%)  7935.0 ( 55.0%)
+EXIT 0 08:56:15

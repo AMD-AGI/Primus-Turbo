@@ -1,0 +1,48 @@
+CMD [zlanes] collective_compute_overlap.py --comms zero_ag_push zero_ag_sym zero_rs zero_a2a_push zero_a2a_sym
+START 08:58:17
+W1215 08:58:18.233000 862 torch/distributed/run.py:982]
+W1215 08:58:18.233000 862 torch/distributed/run.py:982] *****************************************
+W1215 08:58:18.233000 862 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1215 08:58:18.233000 862 torch/distributed/run.py:982] *****************************************
+ROW {"kind": "solo", "name": "zero_ag_push", "calls": 185, "ms": 58.59286308288574, "rate": 635.6647816870196, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "zero_ag_sym", "calls": 329, "ms": 57.95117950439453, "rate": 1142.9698124259437, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "zero_rs", "calls": 322, "ms": 58.1227970123291, "rate": 1115.3482963018585, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "zero_a2a_push", "calls": 186, "ms": 58.85471725463867, "rate": 636.2573445045072, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "zero_a2a_sym", "calls": 332, "ms": 58.46867561340332, "rate": 1143.183556712503, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "gemm_8192x8192x8192", "calls": 138, "ms": 72.04825210571289, "rate": 2105.98592191325, "unit": "TFLOP/s"}
+ROW {"kind": "solo", "name": "gemm_16384x7168x2048", "calls": 193, "ms": 65.04776000976562, "rate": 1427.2591870403826, "unit": "TFLOP/s"}
+ROW {"kind": "solo", "name": "add", "calls": 1086, "ms": 60.42198181152344, "rate": 14474.247441536367, "unit": "GB/s"}
+ROW {"kind": "pair", "comm": "zero_ag_push", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 77.9462776184082, "rate": 477.83448623855674, "pct": 75.17082902884914}, "comp_at_once": {"ms": 76.4749526977539, "rate": 1984.082360047598, "pct": 94.21156805479}}
+ROW {"kind": "pair", "comm": "zero_ag_push", "comp": "gemm_16384x7168x2048", "comm_at_once": {"ms": 76.84492874145508, "rate": 484.68285585002343, "pct": 76.24818454841899}, "comp_at_once": {"ms": 83.53354263305664, "rate": 1111.4099814748731, "pct": 77.8702278861861}}
+ROW {"kind": "pair", "comm": "zero_ag_push", "comp": "add", "comm_at_once": {"ms": 89.72891998291016, "rate": 415.08824052595077, "pct": 65.29986440720047}, "comp_at_once": {"ms": 74.43380355834961, "rate": 11749.536821162432, "pct": 81.17545916373584}}
+ROW {"kind": "pair", "comm": "zero_ag_sym", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 94.73611831665039, "rate": 699.1678564094026, "pct": 61.17115682394312}, "comp_at_once": {"ms": 73.92528915405273, "rate": 2052.512832474592, "pct": 97.46089995748505}}
+ROW {"kind": "pair", "comm": "zero_ag_sym", "comp": "gemm_16384x7168x2048", "comm_at_once": {"ms": 98.00736618041992, "rate": 675.8313313518349, "pct": 59.129412168584636}, "comp_at_once": {"ms": 70.07367324829102, "rate": 1324.8914858705543, "pct": 92.82767264002682}}
+ROW {"kind": "pair", "comm": "zero_ag_sym", "comp": "add", "comm_at_once": {"ms": 101.35735321044922, "rate": 653.49426233016, "pct": 57.17511129564516}, "comp_at_once": {"ms": 71.58220672607422, "rate": 12217.599256121222, "pct": 84.40921923899614}}
+ROW {"kind": "pair", "comm": "zero_rs", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 101.88624954223633, "rate": 636.2699865316595, "pct": 57.04675289694969}, "comp_at_once": {"ms": 88.20287704467773, "rate": 1720.2682011861168, "pct": 81.68469614570283}}
+ROW {"kind": "pair", "comm": "zero_rs", "comp": "gemm_16384x7168x2048", "comm_at_once": {"ms": 98.87546157836914, "rate": 655.6446016954136, "pct": 58.78384392295423}, "comp_at_once": {"ms": 93.06661987304688, "rate": 997.5651119271337, "pct": 69.89376008121704}}
+ROW {"kind": "pair", "comm": "zero_rs", "comp": "add", "comm_at_once": {"ms": 68.79169464111328, "rate": 942.3690310611437, "pct": 84.49100914806081}, "comp_at_once": {"ms": 81.43471145629883, "rate": 10739.434081710056, "pct": 74.19683907635422}}
+ROW {"kind": "pair", "comm": "zero_a2a_push", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 77.87906265258789, "rate": 480.83200845709797, "pct": 75.57193840042059}, "comp_at_once": {"ms": 75.30938720703125, "rate": 2014.790058189738, "pct": 95.6696831268149}}
+ROW {"kind": "pair", "comm": "zero_a2a_push", "comp": "gemm_16384x7168x2048", "comm_at_once": {"ms": 76.90102767944336, "rate": 486.94727810523136, "pct": 76.53306988298064}, "comp_at_once": {"ms": 76.21332550048828, "rate": 1218.1598488277643, "pct": 85.34958891060184}}
+ROW {"kind": "pair", "comm": "zero_a2a_push", "comp": "add", "comm_at_once": {"ms": 86.83553695678711, "rate": 431.2375719014097, "pct": 67.77722499018711}, "comp_at_once": {"ms": 72.33218383789062, "rate": 12090.920932348063, "pct": 83.53402124141574}}
+ROW {"kind": "pair", "comm": "zero_a2a_sym", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 95.38671493530273, "rate": 700.7310042004841, "pct": 61.2964558566258}, "comp_at_once": {"ms": 72.75362396240234, "rate": 2085.5676510561243, "pct": 99.03046498817162}}
+ROW {"kind": "pair", "comm": "zero_a2a_sym", "comp": "gemm_16384x7168x2048", "comm_at_once": {"ms": 99.23116302490234, "rate": 673.5830409165537, "pct": 58.921687331962886}, "comp_at_once": {"ms": 70.18160629272461, "rate": 1322.8539210559545, "pct": 92.68491196746635}}
+ROW {"kind": "pair", "comm": "zero_a2a_sym", "comp": "add", "comm_at_once": {"ms": 100.18296432495117, "rate": 667.1835775112214, "pct": 58.36189416771064}, "comp_at_once": {"ms": 72.73214721679688, "rate": 12024.431411891921, "pct": 83.0746569758489}}
+
+R=4, collectives 64 MiB shard (busbw GB/s), loops ~60 ms alone, median of 10; at once: rate (% of alone)
+collective       alone | compute                  alone |      collective         compute
+zero_ag_push     635.7 | gemm_8192x8192x8192     2106.0 |   477.8 ( 75.2%)  1984.1 ( 94.2%)
+zero_ag_push     635.7 | gemm_16384x7168x2048    1427.3 |   484.7 ( 76.2%)  1111.4 ( 77.9%)
+zero_ag_push     635.7 | add                    14474.2 |   415.1 ( 65.3%) 11749.5 ( 81.2%)
+zero_ag_sym     1143.0 | gemm_8192x8192x8192     2106.0 |   699.2 ( 61.2%)  2052.5 ( 97.5%)
+zero_ag_sym     1143.0 | gemm_16384x7168x2048    1427.3 |   675.8 ( 59.1%)  1324.9 ( 92.8%)
+zero_ag_sym     1143.0 | add                    14474.2 |   653.5 ( 57.2%) 12217.6 ( 84.4%)
+zero_rs         1115.3 | gemm_8192x8192x8192     2106.0 |   636.3 ( 57.0%)  1720.3 ( 81.7%)
+zero_rs         1115.3 | gemm_16384x7168x2048    1427.3 |   655.6 ( 58.8%)   997.6 ( 69.9%)
+zero_rs         1115.3 | add                    14474.2 |   942.4 ( 84.5%) 10739.4 ( 74.2%)
+zero_a2a_push    636.3 | gemm_8192x8192x8192     2106.0 |   480.8 ( 75.6%)  2014.8 ( 95.7%)
+zero_a2a_push    636.3 | gemm_16384x7168x2048    1427.3 |   486.9 ( 76.5%)  1218.2 ( 85.3%)
+zero_a2a_push    636.3 | add                    14474.2 |   431.2 ( 67.8%) 12090.9 ( 83.5%)
+zero_a2a_sym    1143.2 | gemm_8192x8192x8192     2106.0 |   700.7 ( 61.3%)  2085.6 ( 99.0%)
+zero_a2a_sym    1143.2 | gemm_16384x7168x2048    1427.3 |   673.6 ( 58.9%)  1322.9 ( 92.7%)
+zero_a2a_sym    1143.2 | add                    14474.2 |   667.2 ( 58.4%) 12024.4 ( 83.1%)
+EXIT 0 08:59:22

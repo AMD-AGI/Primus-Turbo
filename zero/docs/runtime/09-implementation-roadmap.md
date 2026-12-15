@@ -170,6 +170,20 @@
 - 复核：GEMM-RS 每次调用分配的 stage 目前没有正确性问题——`pusher.join()` 让 stream 等到所有拷贝完成，stage 的回收在 stream 序之后。`retain` 只在去掉 join（异步完成）之后才需要，留给计划构建器。
 - 计划构建器、去掉 done FENCE、设备侧 epoch、Push/Xfer 合并、INDIRECT 依赖 E09/E10/E11/E14/E17 的数据和 P1/P2 的 GPU 验证，GPU 可用前未开始。
 
+**进度（2026-12-15）**：
+
+- **P3a 去掉每次投递的 done FENCE**（26194da9，只改 gfx1250）：
+  - ring 空间只用 rptr。投递不再等上一次投递完成。rptr 在主机内存里，`DeviceQueue::r` 记住上次读到的值（不会超过引擎的实际位置），这个值还够用时 `reserve` 不再读 rptr。
+  - `post(..., signal)`：collective GEMM 的 group 算子里，最后一个 push 之前的那些不带 done FENCE；join 检查最近一次投递带了 signal。
+  - 带 signal 的投递里没有包的队列：引擎已经空闲（done 已到 seq − 1）时由 kernel 直接写 done，不敲 doorbell；否则给它 done FENCE。
+  - 第一版的空队列也拿 done FENCE、敲 doorbell，3 轮里 1 MiB 以下中位数慢 0.4 µs，AG 1 MiB 慢 1.5–3 µs。提交的版本见下面的验证。
+  - 验证（e15-02，与 HEAD 交替跑）：
+    - 正确性测试通过，新增 `test_chain_signals_last`。4 卡 rs_group 失败，但 HEAD 上也是同一个 `launch_tiles` 断言，与本改动无关；
+    - collective AG/RS/A2A 与 HEAD 相同：1 MiB 以下 7 轮，中位数 +0.5%，每个点都在 HEAD 自身 7 轮的范围内；4–64 MiB 3 轮，中位数 −0.2%；
+    - EP 训练步（`bench_moe_ep.py`，T=8192，2 轮）76.92 ms 对 76.95 ms。
+  - 定位是统一和正确性，不声称训练步收益。
+- **R7（04）**：在持续跑的 GEMM 旁边，Zero 的 join 驻留一个 wave，约让 GEMM 慢 10%；Zero 自己的投递 kernel 要排队等 CU 槽位，数据量小时这部分固定延迟占比大。join 和投递改到 CP 侧（`hipStreamWaitValue`、主机或 CP 投递）列为 P4 候选，要在训练步上验证。- 接下来：统一 Signal（64 位、`≥`、独占 cache line、放在读端）和设备侧 epoch，然后是计划构建器、IB 和 Push/Xfer 合并。
+
 ## P4 · 研究原型（按 P0 的结论选择）
 
 每个原型都对比明确的基线，并报告实测收益，包括没有收益的情况：
@@ -178,6 +192,7 @@
 | --- | --- | --- |
 | 候选 4：AG + hipBLASLt GEMM，chunk 级 launch + CP stream wait | 串行 AG → GEMM；Zero 融合 AG-GEMM | 端到端时间、GEMM 效率损失、多 stream 等待的影响 |
 | 候选 5：EP dispatch 去掉 `wait_kernel` 忙等 | 现有 dispatch | dispatch 延迟；同期另一 stream 上 GEMM 的吞吐 |
+| collective 的 join 换成 CP 等待（R7） | 现有 join kernel | 持续跑的 GEMM 在 collective 旁边的速度（R7：约 10% 来自驻留的 join wave）；collective 自身的延迟 |
 | ZeroMoE expert 级流水（dispatch + GEMM1；GEMM2 + combine） | dispatch → 全量等待 → grouped GEMM → combine | MoE 层时间；各 expert 到达时间分布；信号数量的开销 |
 | 候选 2：按模型选块大小和队列数 | 现有手调参数 | 小块流水的有效带宽 |
 

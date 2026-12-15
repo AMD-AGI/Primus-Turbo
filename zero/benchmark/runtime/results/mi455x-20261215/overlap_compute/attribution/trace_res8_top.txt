@@ -1,0 +1,13 @@
+== res8_top
+rank0.json
+  alone: post     4.8 us (p90     5.0)  join    85.3  call span   177.2  period   178.1
+   gemm: post   380.0 us (p90   509.0)  join   400.9  call span  1357.4  period  1526.5  | gemm   850.1 us x171 grid [96512, 1, 1] block [128, 1, 1]
+rank1.json
+  alone: post     5.0 us (p90     5.3)  join    84.7  call span   177.6  period   178.0
+   gemm: post   438.7 us (p90   566.2)  join   430.8  call span  1451.3  period  1487.8  | gemm   889.4 us x162 grid [96512, 1, 1] block [128, 1, 1]
+rank2.json
+  alone: post     4.8 us (p90     5.1)  join    87.0  call span   177.7  period   178.1
+   gemm: post   213.7 us (p90   528.7)  join   435.5  call span  1441.1  period  1661.7  | gemm   880.8 us x169 grid [96512, 1, 1] block [128, 1, 1]
+rank3.json
+  alone: post     4.9 us (p90     5.2)  join    87.5  call span   177.1  period   178.1
+   gemm: post   401.2 us (p90   540.1)  join   411.4  call span  1386.0  period  1482.7  | gemm   903.5 us x161 grid [96512, 1, 1] block [128, 1, 1]

@@ -1,0 +1,13 @@
+== sym_add
+rank0.json
+  alone: post     4.8 us (p90     5.2)  join    84.5  call span   177.5  period   177.9
+   gemm: post    11.8 us (p90    12.9)  join   117.7  call span   287.6  period   287.7
+rank1.json
+  alone: post     4.9 us (p90     5.2)  join    84.5  call span   176.9  period   177.7
+   gemm: post    12.1 us (p90    13.3)  join    89.6  call span   286.8  period   287.2
+rank2.json
+  alone: post     4.8 us (p90     5.1)  join    84.9  call span   176.9  period   177.8
+   gemm: post    12.1 us (p90    13.0)  join   171.0  call span   290.5  period   292.8
+rank3.json
+  alone: post     4.8 us (p90     5.2)  join    84.3  call span   176.8  period   177.8
+   gemm: post    12.1 us (p90    12.9)  join   120.5  call span   289.8  period   291.3

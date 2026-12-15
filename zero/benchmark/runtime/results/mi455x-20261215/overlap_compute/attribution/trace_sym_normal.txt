@@ -1,0 +1,13 @@
+== sym_normal
+rank0.json
+  alone: post     4.7 us (p90     5.1)  join    85.0  call span   177.5  period   177.9
+   gemm: post    24.0 us (p90   121.1)  join   115.9  call span   287.7  period   287.1  | gemm   439.7 us x63 grid [96512, 1, 1] block [128, 1, 1]
+rank1.json
+  alone: post     4.9 us (p90     5.3)  join    84.5  call span   176.9  period   177.9
+   gemm: post    21.9 us (p90   108.2)  join   118.5  call span   303.6  period   306.2  | gemm   479.7 us x66 grid [96512, 1, 1] block [128, 1, 1]
+rank2.json
+  alone: post     4.9 us (p90     5.3)  join    85.8  call span   177.4  period   177.9
+   gemm: post    31.9 us (p90   137.8)  join   114.8  call span   293.3  period   293.0  | gemm   460.0 us x67 grid [96512, 1, 1] block [128, 1, 1]
+rank3.json
+  alone: post     5.0 us (p90     5.3)  join    85.2  call span   177.5  period   177.9
+   gemm: post    25.0 us (p90   133.2)  join   120.7  call span   290.8  period   292.6  | gemm   472.6 us x66 grid [96512, 1, 1] block [128, 1, 1]

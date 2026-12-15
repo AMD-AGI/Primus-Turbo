@@ -10,7 +10,7 @@
   - E08–E18 由 `run_second_batch.sh` 生成，汇总为 `results_batch2.jsonl`；
   - R1–R3 由 `run_queue_research.sh` 生成，汇总为 `results_queue.jsonl`；
   - E13 的 kernel trace 没有入库，`e13_summary.txt` 是它的汇总。
-- R5（lane 修正的验证）和 R6（训练步、长尾）的日志在 `results/mi455x-20261215/`，同一台机器，2026-12-15 运行。
+- R5（lane 修正的验证）、R6（训练步、长尾）和 R7（collective 与计算同时跑）的日志在 `results/mi455x-20261215/`，同一台机器，2026-12-15 运行。R7 的 torch.profiler trace 没有入库，`overlap_compute/attribution/` 是它们的汇总。
 
 ## E01 引擎 / 队列映射与带宽
 
@@ -188,6 +188,7 @@ SDMA 负载类型：本卡 1 引擎、→1 peer 1 引擎、→3 peer 3 引擎、
 - 4096×7168×2048 在 SDMA 负载下两轮都略快（−0.2…−1.9%），原因不明（可能是功耗或频率行为），所以只把它当作噪声范围的参考。
 - **CU blit 拷贝对照组无效**：没有测到 GEMM 期间拷贝 kernel 的实际吞吐，可能根本没有并发，不能据此说"CU 拷贝不影响 GEMM"。
 - 本实验只隔离了"payload 不占 CU"。完整算子（投递 kernel、join、reduce、消费侧自旋）的 CU 占用要用真实 collective GEMM 再测；【既有】AG-GEMM 64 MiB 下 Zero 使 GEMM 慢 1.1%、RCCL 慢 20.8%。
+- R7 修正：这里每次只测 40 个 GEMM，GEMM 还没到功耗上限。持续跑、卡在功耗上限的 GEMM 8192³ 上，SDMA 流量本身就让它慢 9–10%（R7）。
 
 ## E06 共存
 
@@ -524,6 +525,103 @@ SDMA 负载类型：本卡 1 引擎、→1 peer 1 引擎、→3 peer 3 引擎、
    - 16 个队列时，长尾让 ZeroEP 的平均步时比中位数多 0.4–2.7 ms（0.5–3.5%），这个值得交给平台或固件团队。
    - 比较实现时要看中位数，并跑足够多的步，同时报告长尾比例。
 
+## R7 · collective 与计算同时跑：各自的速度，以及互相拖慢的原因
+
+日志在 `results/mi455x-20261215/overlap_compute/`，2026-12-15 运行，lanes 构建（b50af125），`HSA_ENABLE_SDMA=0`（下文 dma 对照组除外）。
+
+**方法**（`collective_compute_overlap.py`）：
+
+- collective 在一个 stream 上，计算在另一个 stream 上。
+  - collective：RCCL 和 Zero 的 all-gather（每 rank 输入 64 MiB）、reduce-scatter、all-to-all（输入 256 MiB）。Zero 的 AG、A2A 有两条路径：push（`out` 任意，经 bank 两跳）和 sym（`out` 在对称 buffer 里，一跳）。Zero 的 RS 在 CU 上做 reduce。
+  - 计算：hipBLASLt bf16 GEMM 8192³、16384×7168×2048，以及 HBM 带宽型的逐元素 add（每个操作数 256 MiB）。
+- 每个组件单独跑约 60 ms 的循环。一对组件测两次，每次测其中一方，另一方的循环长 1.5 倍，保证被测的循环全程重叠。
+- 两个 stream 等同一个 event，event 前面放一个覆盖主机下发时间的 GPU sleep。每次取各 rank 的最大值，10 次取中位数，3 轮再取中位数。
+- 第 1 轮 RCCL 和 Zero 在同一个进程里跑（`full_1`）。第 2 轮同样跑时挂了卡（`full_2.log`，见本节最后），之后第 2、3 轮把 RCCL（`rccl_*`）和 Zero（`zero_*`）分进程跑。每个日志开头的 `CMD` 行是命令。
+
+**同时跑时的速度**（各自单独跑 = 100%；每格是"通信 / 计算"）：
+
+| collective | 单独跑 | GEMM 8192³ | GEMM 16384×7168×2048 | add |
+| --- | --- | --- | --- | --- |
+| RCCL AG | 981 GB/s | 52 / 66 | 42 / 70 | 90 / 45 |
+| Zero AG push | 636 GB/s | 75 / 92 | 77 / 85 | 65 / 82 |
+| Zero AG sym | 1142 GB/s | 61 / 97.5 | 58 / 93 | 57 / 83 |
+| RCCL RS | 1026 GB/s | 49 / 62 | 44 / 72 | 91 / 45 |
+| Zero RS | 1112 GB/s | 57 / 82 | 59 / 70 | 84 / 73 |
+| RCCL A2A | 1171 GB/s | 52 / 69 | 58 / 56 | 83 / 55 |
+| Zero A2A push | 636 GB/s | 75 / 95 | 77 / 85 | 68 / 82 |
+| Zero A2A sym | 1142 GB/s | 61 / 97 | 59 / 92 | 58 / 82 |
+
+计算单独跑：GEMM 8192³ 2136 TFLOP/s，16384×7168×2048 1431 TFLOP/s，add 14475 GB/s。
+
+![collective 与计算同时跑](../../benchmark/runtime/results/mi455x-20261215/overlap_compute/overlap_compute.png)
+
+**数据量的影响**（GEMM 8192³ 和 add；每格是"Zero / 计算"）：
+
+| 每 rank 输入 | Zero AG sym 单独跑 | sym 与 GEMM | sym 与 add | push 与 GEMM |
+| --- | --- | --- | --- | --- |
+| 16 MiB | 824 GB/s | 41 / 107 | 79 / 94 | 49 / 106 |
+| 64 MiB | 1142 GB/s | 61 / 97 | 57 / 83 | 75 / 92 |
+| 256 MiB | 1266 GB/s | 83 / 86 | 48 / 74 | 93 / 86 |
+| 1024 MiB | 1301 GB/s | 94 / 82 | 49 / 74 | 93 / 86 |
+
+结论【实验】：
+
+1. GEMM 一侧，Zero 比 RCCL 好得多。64 MiB 时：
+   - Zero sym 路径让 GEMM 保持 92–97.5%，push 路径 85–95%，RS（reduce 在 CU 上）70–82%；
+   - RCCL 让 GEMM 降到 56–72%。
+2. 通信一侧，两者在 GEMM 旁边都变慢：64 MiB 时 Zero 只有单独跑的 57–77%，RCCL 是 42–58%。
+3. add（HBM 带宽型）旁边情况相反：RCCL 保持 83–91%，add 降到 45–55%；Zero 只有 57–85%，add 保持 73–83%。
+4. 数据量越大，Zero 在 GEMM 旁边越接近单独跑（16 MiB 时 41%，1024 MiB 时 94%），GEMM 则越慢（1024 MiB 时 82–86%）。
+   - 16 MiB 时 GEMM 超过 100%，原因没有查。【推断】60 ms 的循环有一部分在功耗上限生效之前（见下），单独跑和同时跑时的功耗状态不同。
+
+**Zero 自己为什么在 GEMM 旁边变慢**（`attribution/trace_*.txt`，torch.profiler，64 MiB，100 次调用）：
+
+- 每次调用的周期从 178 µs 变成 287–306 µs。其中：
+  - 投递 kernel 从单独跑的 4.7–5.0 µs 变成中位数 22–32 µs（p90 108–138 µs）。GEMM 占满 CU 槽位，投递 kernel 要等槽位；
+  - join 从发起到传输完成一直驻留，单独跑时 85 µs，GEMM 旁边 115–121 µs：传输本身也变慢了；
+  - 剩下约 50–60 µs 在 kernel 之间【推断：后面的 kernel 同样在等 CU 槽位】。
+- 提高通信 stream 的优先级没有用。用 CU mask 给通信留出 8 个 CU，GEMM 反而从 450 µs 变成 730–880 µs，不可行。
+- 与 add 同时跑时投递 kernel 只要 12 µs，但周期同样是约 287 µs：这时是 HBM 争用。
+- 【推断】数据量小时，每次调用的这些固定延迟占比大，所以 16 MiB 时只剩 41%，1024 MiB 时有 94%。
+
+**GEMM 为什么在 Zero 旁边变慢**（`attribution/`；`overlap_phases.py` 分阶段跑，每段约 3–4 s，同时在主机上用 `gpu_metrics.py` 每 20 ms 采样）：
+
+- 持续跑的 GEMM 一直卡在功耗上限：socket 功耗 2500 W，等于 PPT 上限，PPT 驻留 100%，实际 GFXCLK 约 1340 MHz（空闲和 boost 时 2230 MHz）。
+  - 单卡（2118 TFLOP/s）和四卡同时（2030–2050 TFLOP/s）都是这样。
+  - 功耗控制大约要 0.4 s 才把频率压下来。
+  - GEMM 运行时 hwmon 的 `power1_input` 读不出来，所以改读 gpu_metrics。
+- 下表比较几种负载。GEMM 速度是相对同一次运行里单跑 GEMM 的比例，2 轮；频率取 GEMM 实际在跑的时段（`overlap_window.txt`）；所有情况的功耗都是 2500 W。
+
+| 和 GEMM 同时跑的负载 | GEMM 速度 | GEMM 频率（相对单跑） | UMC 活跃度 |
+| --- | --- | --- | --- |
+| Zero AG sym，每 rank 1024 MiB（约 1190 GB/s） | 82.3%、81.6% | ×0.99–1.00 | 10% → 22% |
+| 一个驻留的 wave，大部分时间在 `s_sleep`（与 join 一样），没有流量 | 90.4%、89.8% | ×1.10 | 11% → 10% |
+| 一个忙等的 wave（`torch.cuda._sleep`），没有流量 | 89.5% | — | — |
+| 纯 SDMA 流量、没有 CU kernel（ROCr 的 peer `copy_`，`HSA_ENABLE_SDMA=1`，约 800 GB/s） | 90.4%、91.4% | ×0.955 | 11% → 17% |
+
+Zero 那一行的 GEMM 最后约 0.3 s 是在 Zero 跑完之后单独跑的，全程重叠时约 80%。
+
+结论【实验】：
+
+1. **不是降频**：与 Zero 同时跑时，GEMM 的频率和功耗与单跑时相同。
+2. **一个驻留的 wave 就让这个 GEMM 慢 10%**，与它是否在忙等无关。而且这是在频率高 10% 的情况下：部分 CU 在空等，每 MHz 的功耗下降。同频率下的损失约 19%。
+   - 【推断】原因是每个 XCD 内的 wave 量化。GEMM 有 754 个 WG，8 个 XCD 各分到 94–95 个，而每个 XCD 3 轮 × 32 CU = 96 个槽位，只余 1 个。一个 CU 被别的 wave 占住（或者那里的 GEMM WG 变慢），这个 XCD 就要多跑一轮。
+   - Zero 的 join 在整个传输期间驻留：1024 MiB 时一次调用约 2.8 ms，比一个 GEMM 还长。64 MiB 时 join 只驻留约 116 µs，短于 GEMM 的一轮（约 150 µs），GEMM 保持 97.5%。
+3. **SDMA 流量本身也让 GEMM 慢 9–10%**：在功耗上限下它分走功耗，GEMM 频率低 4.5%，剩下的【推断】来自 HBM 和 fabric 的争用（UMC 活跃度升高）。
+4. Zero 两样都有，频率与单跑相同。0.90 × 0.91 ≈ 0.82，与实测一致【推断：不是严格的可加分解】。
+5. **与 E05 的差别**：E05 每次只测 40 个 GEMM（约 20 ms），GEMM 还在 boost 频率（2386 TFLOP/s，持续跑是 2118），功耗没有到上限，SDMA 的功耗不会挤掉 GEMM 的频率。所以 E05 的"≤ 3%"只适用于短时的 GEMM【推断：没有单独复测 E05】。
+
+**挂卡**：第 2 轮 RCCL 和 Zero 在同一个进程里跑到 RCCL RS + GEMM 时（`full_2.log`），0003:01:00.0 出现 MES REMOVE_QUEUE 超时，随后 GPU reset，健康检查挂住，机器重启。第 1 轮同样的跑法没有出问题。之后 RCCL 和 Zero 分进程跑，没有再出现。原因没有查【未知】。
+
+对设计和评估的含义：
+
+1. "payload 不占 CU"成立，但在持续跑的 GEMM 旁边，"整个算子不占 CU"的差距很大：一个驻留的 join wave 就是约 10%。
+   - 把 join 换成 CP 等待（`hipStreamWaitValue`，08 候选 4 的机制）可以去掉这部分；
+   - 小数据量时投递 kernel 排队的代价，要靠 CP 侧投递或在 GEMM 之前投完来去掉；
+   - 两项都是候选，没有实现。
+2. SDMA 流量在功耗上限下本身就有约 9% 的代价，Runtime 消除不了。
+3. 评估重叠收益要用持续跑的 GEMM。60 ms 的循环有一部分落在功耗上限生效之前，GEMM 一侧的比例会偏离持续运行的情况。
+
 ## E08 · 同一引擎上的远端同步
 
 `rate`，GPU 0，每条消息 4 KiB（`e08.log`）：
@@ -655,3 +753,4 @@ SDMA 负载类型：本卡 1 引擎、→1 peer 1 引擎、→3 peer 3 引擎、
 | push 3 peer | ~1410 GB/s，每链路 ~470 | ~1630 GB/s，与 peer 数无关 | 同上；本研究单 peer 也是 ~1620 |
 | 同引擎收发卡 2.8 ms | 观察到 | 真实 AG/A2A 上复现，~2.6–2.9 ms（E12）；原因是活跃队列超过 16，与引擎无关（R1、R3） | 见 R1–R3 |
 | 空 post + join | ~10 µs（post kernel ~4 µs，doorbell → done ~2.6 µs） | 单 kernel 内往返 4.5 µs，doorbell → 首包 3.0 µs | 本研究不含 kernel launch |
+| SDMA 对 GEMM 的干扰 | E05：噪声到 ~3% | 持续跑的 GEMM 8192³ 上 9–10%（R7） | E05 的 GEMM 只跑约 20 ms，没到功耗上限【推断】 |

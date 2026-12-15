@@ -1,0 +1,71 @@
+CMD [zlanes] collective_compute_overlap.py
+START 08:06:27
+W1215 08:06:28.106000 495 torch/distributed/run.py:982]
+W1215 08:06:28.106000 495 torch/distributed/run.py:982] *****************************************
+W1215 08:06:28.106000 495 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1215 08:06:28.106000 495 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+ROW {"kind": "solo", "name": "rccl_ag", "calls": 279, "ms": 56.88739013671875, "rate": 987.391389075946, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "zero_ag_push", "calls": 181, "ms": 57.24851417541504, "rate": 636.5250465775222, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "zero_ag_sym", "calls": 330, "ms": 58.19110679626465, "rate": 1141.7169910963905, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "rccl_rs", "calls": 295, "ms": 57.670785903930664, "rate": 1029.8341475515087, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "zero_rs", "calls": 327, "ms": 61.89718437194824, "rate": 1063.5991968293122, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "rccl_a2a", "calls": 339, "ms": 59.54525375366211, "rate": 1146.1822796212798, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "zero_a2a_push", "calls": 186, "ms": 58.95722198486328, "rate": 635.1511290951617, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "zero_a2a_sym", "calls": 327, "ms": 57.63894081115723, "rate": 1142.1756655746265, "unit": "GB/s"}
+ROW {"kind": "solo", "name": "gemm_8192x8192x8192", "calls": 136, "ms": 70.96075820922852, "rate": 2107.2714716017367, "unit": "TFLOP/s"}
+ROW {"kind": "solo", "name": "gemm_16384x7168x2048", "calls": 191, "ms": 64.78026580810547, "rate": 1418.301380056023, "unit": "TFLOP/s"}
+ROW {"kind": "solo", "name": "add", "calls": 1048, "ms": 58.26652526855469, "rate": 14484.49293610905, "unit": "GB/s"}
+ROW {"kind": "pair", "comm": "rccl_ag", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 116.30816268920898, "rate": 482.9421931295922, "pct": 48.91091804857196}, "comp_at_once": {"ms": 105.81251907348633, "rate": 1413.1936625919052, "pct": 67.06272455336459}}
+ROW {"kind": "pair", "comm": "rccl_ag", "comp": "gemm_16384x7168x2048", "comm_at_once": {"ms": 142.5057601928711, "rate": 394.1603419537418, "pct": 39.91936189788107}, "comp_at_once": {"ms": 91.72040176391602, "rate": 1001.7175964026136, "pct": 70.62797868553479}}
+ROW {"kind": "pair", "comm": "rccl_ag", "comp": "add", "comm_at_once": {"ms": 63.272966384887695, "rate": 887.7427814324167, "pct": 89.90789176956608}, "comp_at_once": {"ms": 129.47034454345703, "rate": 6518.566677489009, "pct": 45.00376165214991}}
+ROW {"kind": "pair", "comm": "zero_ag_push", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 77.21685409545898, "rate": 471.91916297122225, "pct": 74.13992041768735}, "comp_at_once": {"ms": 74.64783477783203, "rate": 2003.1871228761022, "pct": 95.0607052708534}}
+ROW {"kind": "pair", "comm": "zero_ag_push", "comp": "gemm_16384x7168x2048", "comm_at_once": {"ms": 74.93397903442383, "rate": 486.29625200150946, "pct": 76.39860436226898}, "comp_at_once": {"ms": 75.54483413696289, "rate": 1216.2041448056816, "pct": 85.7507552278939}}
+ROW {"kind": "pair", "comm": "zero_ag_push", "comp": "add", "comm_at_once": {"ms": 84.79304504394531, "rate": 429.7535621360731, "pct": 67.5155776582208}, "comp_at_once": {"ms": 69.71551132202148, "rate": 12105.786182441907, "pct": 83.57756281728608}}
+ROW {"kind": "pair", "comm": "zero_ag_sym", "comp": "gemm_8192x8192x8192", "comm_at_once": {"ms": 95.07969665527344, "rate": 698.758806529229, "pct": 61.202453145434156}, "comp_at_once": {"ms": 72.59746551513672, "rate": 2059.76311041269, "pct": 97.74550351820899}}
+ROW {"kind": "pair", "comm": "zero_ag_sym", "comp": "gemm_16384x7168x2048", "comm_at_once": {"ms": 99.0200080871582, "rate": 670.9530391223655, "pct": 58.76701882819922}, "comp_at_once": {"ms": 69.66739273071289, "rate": 1318.808366364019, "pct": 92.98505838807871}}
+ROW {"kind": "pair", "comm": "zero_ag_sym", "comp": "add", "comm_at_once": {"ms": 99.89375686645508, "rate": 665.0843600648501, "pct": 58.252996605241876}, "comp_at_once": {"ms": 69.41036987304688, "rate": 12159.005566569143, "pct": 83.94498599434851}}
+HW Exception by GPU node-4 (Agent handle: 0x37f0ac40) reason :GPU Hang
+HW Exception by GPU node-4 (Agent handle: 0x1f8a3530) reason :GPU Hang
+HW Exception by GPU node-4 (Agent handle: 0x38895db0) reason :GPU Hang
+HW Exception by GPU node-4 (Agent handle: 0x18f564b0) reason :GPU Hang
+HW Exception by GPU node-4 (Agent handle: 0x373c8210) reason :GPU Hang
+Fatal Python error: Aborted
+
+Thread 0x00007a81f6bfe6c0 (most recent call first):
+  File "/usr/lib/python3.12/threading.py", line 359 in wait
+  File "/usr/lib/python3.12/threading.py", line 655 in wait
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/rendezvous/utils.py", line 278 in _run
+  File "/usr/lib/python3.12/threading.py", line 1010 in run
+  File "/usr/lib/python3.12/threading.py", line 1073 in _bootstrap_inner
+  File "/usr/lib/python3.12/threading.py", line 1030 in _bootstrap
+
+Thread 0x00007ac61622e540 (most recent call first):
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/agent/server/api.py", line 923 in _invoke_run
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/agent/server/api.py", line 745 in run
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/metrics/api.py", line 134 in wrapper
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 377 in launch_agent
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 197 in __call__
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1129 in run
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1138 in main
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 380 in wrapper
+  File "/opt/venv/bin/torchrun", line 10 in <module>
+
+Extension modules: numpy._core._multiarray_umath, numpy.linalg._umath_linalg, torch._C, torch._C._dynamo.autograd_compiler, torch._C._dynamo.eval_frame, torch._C._dynamo.guards, torch._C._dynamo.utils, torch._C._fft, torch._C._linalg, torch._C._nested, torch._C._nn, torch._C._sparse, torch._C._special (total: 13)
+timeout: the monitored command dumped core
+EXIT 134 08:07:24

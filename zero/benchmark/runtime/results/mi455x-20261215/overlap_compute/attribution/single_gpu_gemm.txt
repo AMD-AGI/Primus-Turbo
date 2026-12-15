@@ -1,0 +1,8 @@
+PHASE line and gpu_metrics.py phases output of a single-GPU GEMM 8192^3 loop (7000 GEMMs on GPU 0 only):
+PHASE gemm1 1797333003.714 1797333007.348 gemm 2118.2 TFLOP/s (3633 ms)
+samples 560 slowest read round 2.5 ms
+gemm1      n=124
+   gpu0: clk  1339 MHz  power  2501 W  ppt 1.00  umc  11%
+   gpu1: clk  2235 MHz  power  1075 W  ppt 0.00  umc   0%
+   gpu2: clk  2235 MHz  power  1116 W  ppt 0.00  umc   0%
+   gpu3: clk  2240 MHz  power  1127 W  ppt 0.00  umc   0%

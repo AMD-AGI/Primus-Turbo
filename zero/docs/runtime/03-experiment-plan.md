@@ -56,7 +56,8 @@ benchmark/runtime/run_first_batch.sh /tmp/rt_out newpkt     # 未验证的新 pa
 - 为什么某个进程占满 16 个活跃队列时，同卡其他进程新投递的队列也要等轮转（R1 双进程只查清了现象）；
 - 整卡周期性停顿（R6）由哪个 SMU 功能引起，以及为什么 ZeroEP 训练步碰到它的比例高于 DeepEP。R4 的启动延迟【推断】是同一个现象；
 - EP 与 collective 真正并发时，为什么会出现快、慢两种稳态（R5）；
-- E14 里 FENCE 信号紧排更快的原因。
+- E14 里 FENCE 信号紧排更快的原因；
+- 一个驻留 wave 让 GEMM 8192³ 慢 10% 的机制（R7【推断】是每个 XCD 内的 wave 量化），以及 RCCL 与 Zero 放在同一进程里跑时的挂卡原因。
 
 | 编号 | 问题 | 方法 | 决定什么 |
 | --- | --- | --- | --- |
@@ -71,6 +72,7 @@ benchmark/runtime/run_first_batch.sh /tmp/rt_out newpkt     # 未验证的新 pa
 | R3 收发共用引擎 | 总数不超过 16 时，收发共用引擎是否还会卡 | `queue_limit.py --recv-first-engine`：nq 8 / 4 时 recv 与 send 共用或不共用引擎，nq 9 作为对照 | 是否保留按收发分引擎 |
 | R4 长尾的来源 | 4/8 队列下真实算子的长尾来自主机、rank 偏差还是设备 | `queue_limit.py` 记录每个 rank 的时间和提交时刻；换 gloo barrier、缩短 sleep、计时前预热；`sdma_probe idle`：SDMA 闲置 0.1–200 ms 后投递，闲置期间整卡空闲或 CU 自旋 | 训练步要不要看尾延迟；Runtime 是否需要防闲置 |
 | R6 训练步与长尾 | lane 修正在训练步上的收益；训练步长尾从哪来 | `bench_moe_ep.py` 比较原始基线、P2、lanes；`--print-steps` 加 torch.profiler 定位长尾步；`stall_probe.hip` 在没有通信时测整卡停顿；固定 FCLK、SCLK 档位对照 | 训练步怎么评估；长尾算不算 Runtime 的问题 |
+| R7 collective 与计算同时跑 | RCCL 和 Zero 的 AG/RS/A2A 与 GEMM、add 同时跑时各自的速度；双方变慢的原因 | `collective_compute_overlap.py`（8 种 collective × 3 种计算，加数据量扫描）；torch.profiler 看投递、join 的排队；`overlap_phases.py` 分阶段跑，`gpu_metrics.py` 采样频率和功耗；对照组：一个驻留 wave（无流量）、纯 SDMA 流量（ROCr peer 拷贝，无 CU kernel） | 整个算子的 CU 占用能拿回多少（join、投递换成 CP 侧）；重叠收益怎么评估 |
 | R5 lane 修正的验证 | EP 改回 16 个队列能否回到基线；EP 与 collective 在不同 stream 上同时跑时，lane 能否避免活跃队列超过 16 的代价 | `bench_zero_ep_dispatch.py --queues 8 16`，P2 与 lanes 两个构建对比；`ep_collective_overlap.py`：EP 一层的 dispatch + wait + combine 与 64 MiB `zero_all_gather` 同时跑，对比各自单独跑，覆盖 P2、P2 加 EP 16 个队列、lanes 默认、拆成两个 lane（8 + 8、12 + 4） | lane 的默认配置 |
 | E13 完整算子的 CU 成本 | E05 只测了 payload | 见上表"整个操作不占 CU"，加上有效的 CU 拷贝对照；探针 `op_cu_cost.py`（torch.profiler kernel trace，`run_second_batch.sh e13`） | 第 [08](08-research-opportunities.md) 节"减少稳态 CU 占用"能拿多少 |
 | E14 原子信号分散 | 16 个队列的原子 signal 打在相邻字上只有 1.22 M/s | `rate s` 改为每队列一条 cache line | signal 池的布局（每个 signal 独占 cache line 还是可以紧排） |

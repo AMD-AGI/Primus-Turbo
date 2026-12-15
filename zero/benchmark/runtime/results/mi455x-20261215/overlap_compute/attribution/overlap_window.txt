@@ -1,0 +1,7 @@
+# GEMM-running bins (200 ms, 4-GPU mean power > 2300 W, first and last bin dropped) of each phase: mean actual GFXCLK, power, UMC
+zero_1  gemm alone 0.4-3.6 s:  1349 MHz  2500 W umc  10% | with load 1.4-5.6 s:  1335 MHz  2499 W umc  22% | clock ratio 0.989
+zero_2  gemm alone 0.4-3.6 s:  1341 MHz  2500 W umc  10% | with load 1.4-5.4 s:  1338 MHz  2498 W umc  22% | clock ratio 0.998
+nap_1   gemm alone 0.4-3.4 s:  1337 MHz  2500 W umc  11% | with load 0.4-3.8 s:  1479 MHz  2500 W umc  10% | clock ratio 1.106
+nap_2   gemm alone 0.4-3.6 s:  1341 MHz  2500 W umc  11% | with load 0.4-3.8 s:  1480 MHz  2500 W umc  10% | clock ratio 1.104
+dma_1   gemm alone 0.4-3.4 s:  1331 MHz  2500 W umc  11% | with load 0.2-3.6 s:  1277 MHz  2499 W umc  17% | clock ratio 0.959
+dma_2   gemm alone 0.4-3.6 s:  1344 MHz  2500 W umc  10% | with load 0.2-3.8 s:  1282 MHz  2499 W umc  17% | clock ratio 0.954

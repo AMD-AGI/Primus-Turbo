@@ -1,0 +1,124 @@
+{
+ "R": 4,
+ "args": {
+  "shard_mib": 16,
+  "gemms": [
+   "8192x8192x8192"
+  ],
+  "add_mib": 256,
+  "comms": [
+   "zero_ag_sym",
+   "zero_ag_push"
+  ],
+  "target_ms": 60.0,
+  "iters": 10,
+  "warmup": 2,
+  "json": "/home/xiaompen/zeroep_runs/rt_tmp/overlap_compute/size_16.json"
+ },
+ "calls": {
+  "zero_ag_sym": 812,
+  "zero_ag_push": 559,
+  "gemm_8192x8192x8192": 138,
+  "add": 1070
+ },
+ "host_ms_per_call": {
+  "zero_ag_sym": 0.023615999998582993,
+  "zero_ag_push": 0.022646199977316428,
+  "gemm_8192x8192x8192": 0.020479999875533395,
+  "add": 0.00559820000489708
+ },
+ "rows": [
+  {
+   "kind": "solo",
+   "name": "zero_ag_sym",
+   "calls": 812,
+   "ms": 49.59376907348633,
+   "rate": 824.0813098000534,
+   "unit": "GB/s"
+  },
+  {
+   "kind": "solo",
+   "name": "zero_ag_push",
+   "calls": 559,
+   "ms": 56.28055191040039,
+   "rate": 499.9132076172961,
+   "unit": "GB/s"
+  },
+  {
+   "kind": "solo",
+   "name": "gemm_8192x8192x8192",
+   "calls": 138,
+   "ms": 70.91575241088867,
+   "rate": 2139.6177784865527,
+   "unit": "TFLOP/s"
+  },
+  {
+   "kind": "solo",
+   "name": "add",
+   "calls": 1070,
+   "ms": 59.51471138000488,
+   "rate": 14478.400277506802,
+   "unit": "GB/s"
+  },
+  {
+   "kind": "pair",
+   "comm": "zero_ag_sym",
+   "comp": "gemm_8192x8192x8192",
+   "comm_at_once": {
+    "ms": 121.1269416809082,
+    "rate": 337.4088176325328,
+    "pct": 40.94363185040542
+   },
+   "comp_at_once": {
+    "ms": 66.17281341552734,
+    "rate": 2292.974966627068,
+    "pct": 107.16750391974176
+   }
+  },
+  {
+   "kind": "pair",
+   "comm": "zero_ag_sym",
+   "comp": "add",
+   "comm_at_once": {
+    "ms": 62.6024055480957,
+    "rate": 652.8391012802415,
+    "pct": 79.22022906194046
+   },
+   "comp_at_once": {
+    "ms": 63.117767333984375,
+    "rate": 13651.905796991785,
+    "pct": 94.29153452954996
+   }
+  },
+  {
+   "kind": "pair",
+   "comm": "zero_ag_push",
+   "comp": "gemm_8192x8192x8192",
+   "comm_at_once": {
+    "ms": 114.5009994506836,
+    "rate": 245.721796027799,
+    "pct": 49.15289139868235
+   },
+   "comp_at_once": {
+    "ms": 66.99504089355469,
+    "rate": 2264.8333758638773,
+    "pct": 105.85224139733478
+   }
+  },
+  {
+   "kind": "pair",
+   "comm": "zero_ag_push",
+   "comp": "add",
+   "comm_at_once": {
+    "ms": 69.35433578491211,
+    "rate": 405.6760246288855,
+    "pct": 81.14929120645418
+   },
+   "comp_at_once": {
+    "ms": 65.9705924987793,
+    "rate": 13061.544259678192,
+    "pct": 90.21400161156069
+   }
+  }
+ ]
+}

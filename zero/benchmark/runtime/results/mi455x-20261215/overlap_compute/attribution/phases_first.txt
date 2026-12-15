@@ -1,0 +1,53 @@
+== power3_sym1024
+PHASE gemm 1797330596.169 1797330599.837 gemm 2035.9 TFLOP/s (3750 ms)
+PHASE gemm+zero 1797330599.920 1797330604.062 gemm 1787.9 TFLOP/s (4270 ms)  zero 1153.9 GB/s (2323 ms)
+PHASE zero 1797330604.203 1797330606.355 zero 1245.3 GB/s (2152 ms)
+PHASE idle 1797330606.356 1797330609.356
+samples 2036 slowest read round 108.1 ms
+gemm       n=117
+   gpu0: clk  1359 MHz  pw  2499 W (E  2500)  ppt 1.00  umc  11%
+   gpu1: clk  1364 MHz  pw  2500 W (E  2502)  ppt 1.00  umc  11%
+   gpu2: clk  1323 MHz  pw  2501 W (E  2501)  ppt 1.00  umc  10%
+   gpu3: clk  1315 MHz  pw  2500 W (E  2500)  ppt 1.00  umc  10%
+gemm+zero  n=141
+   gpu0: clk  1334 MHz  pw  2500 W (E  2500)  ppt 1.00  umc  17%
+   gpu1: clk  1363 MHz  pw  2499 W (E  2500)  ppt 1.00  umc  17%
+   gpu2: clk  1328 MHz  pw  2501 W (E  2501)  ppt 1.00  umc  16%
+   gpu3: clk  1306 MHz  pw  2499 W (E  2500)  ppt 1.00  umc  16%
+zero       n= 74
+   gpu0: clk  2296 MHz  pw  1573 W (E  1574)  ppt 0.00  umc  15%
+   gpu1: clk  2242 MHz  pw  1579 W (E  1579)  ppt 0.00  umc  15%
+   gpu2: clk  2195 MHz  pw  1613 W (E  1613)  ppt 0.00  umc  15%
+   gpu3: clk  2198 MHz  pw  1620 W (E  1619)  ppt 0.00  umc  15%
+idle       n=102
+   gpu0: clk  2233 MHz  pw  1081 W (E  1080)  ppt 0.00  umc   0%
+   gpu1: clk  2233 MHz  pw  1087 W (E  1086)  ppt 0.00  umc   0%
+   gpu2: clk  2232 MHz  pw  1134 W (E  1133)  ppt 0.00  umc   0%
+   gpu3: clk  2233 MHz  pw  1138 W (E  1137)  ppt 0.00  umc   0%
+
+== power3_spin
+PHASE gemm 1797330732.875 1797330734.776 gemm 2050.5 TFLOP/s (1935 ms)
+PHASE gemm+zero 1797330734.810 1797330737.807 gemm 1835.9 TFLOP/s (2161 ms)  zero 319.2 GB/s (2997 ms)
+PHASE zero 1797330737.809 1797330740.785 zero 320.1 GB/s (2989 ms)
+PHASE idle 1797330740.799 1797330743.799
+samples 2140 slowest read round 1.1 ms
+gemm       n= 68
+   gpu0: clk  1397 MHz  pw  2499 W (E  2503)  ppt 1.00  umc  11%
+   gpu1: clk  1380 MHz  pw  2499 W (E  2507)  ppt 1.00  umc  11%
+   gpu2: clk  1355 MHz  pw  2500 W (E  2503)  ppt 1.00  umc  10%
+   gpu3: clk  1334 MHz  pw  2500 W (E  2502)  ppt 1.00  umc  10%
+gemm+zero  n=107
+   gpu0: clk  1745 MHz  pw  2113 W (E  2055)  ppt 0.67  umc   7%
+   gpu1: clk  1722 MHz  pw  2111 W (E  2053)  ppt 0.67  umc   7%
+   gpu2: clk  1656 MHz  pw  2160 W (E  2103)  ppt 0.71  umc   7%
+   gpu3: clk  1673 MHz  pw  2160 W (E  2105)  ppt 0.70  umc   7%
+zero       n=106
+   gpu0: clk  2324 MHz  pw  1116 W (E  1115)  ppt 0.00  umc   0%
+   gpu1: clk  2251 MHz  pw  1105 W (E  1104)  ppt 0.00  umc   0%
+   gpu2: clk  2242 MHz  pw  1139 W (E  1138)  ppt 0.00  umc   0%
+   gpu3: clk  2243 MHz  pw  1147 W (E  1146)  ppt 0.00  umc   0%
+idle       n=107
+   gpu0: clk  2234 MHz  pw  1071 W (E  1071)  ppt 0.00  umc   0%
+   gpu1: clk  2233 MHz  pw  1078 W (E  1078)  ppt 0.00  umc   0%
+   gpu2: clk  2234 MHz  pw  1124 W (E  1124)  ppt 0.00  umc   0%
+   gpu3: clk  2233 MHz  pw  1128 W (E  1128)  ppt 0.00  umc   0%

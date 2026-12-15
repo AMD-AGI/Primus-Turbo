@@ -19,7 +19,10 @@
   - 消费端等待。
 - 消费端等待有两种不占 CU 的形式：GEMM tile 只在数据晚到时自旋；或者由 CP 在 kernel 边界等待（`hipStreamWaitValue64`，SDMA 写后 ~2.2 µs 放行【实验 streamwait】）。
 - 现在最明显、可以去掉的 CU 占用是 EP 的 `wait_kernel`：它在整个传输期间忙等，最多占 5/8 的 CU。
-- 定量结果要等 E13（完整算子的 CU 成本）。
+- 定量结果（E13、R7）：
+  - 融合算子里投递约 5 µs、join 1.4–1.6 µs（E13）；
+  - 但在持续跑的 GEMM 旁边，standalone collective 的 join 在整个传输期间驻留一个 wave，这一个 wave 就让 GEMM 8192³ 慢约 10%；投递 kernel 要排队等 CU 槽位（64 MiB 时中位数 4.7 → 22–32 µs），加上传输本身变慢，16–64 MiB 时 Zero sym 只剩单独跑的 41–61%（R7）；
+  - 所以 join 改成 CP 等待（候选 4 的机制）和 CP 侧投递，在重叠场景里有可测量的收益空间。
 
 **能否通过预提交 packet sequence 实现自主的通信流水线？**
 

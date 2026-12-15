@@ -1,0 +1,47 @@
+Attribution of the overlap results (2026-12-15, 4x MI455X, the lanes build = b50af125, HSA_ENABLE_SDMA=0 unless noted)
+GEMM 8192^3 bf16 (hipBLASLt MT320x288x128): 754 WGs x 128 threads; 256 CUs = 8 XCDs x 32.
+
+Files
+  trace_<tag>.txt       prof_analyze.py over the torch.profiler traces of prof_zero_gemm.py (traces not kept):
+                        100 Zero AG sym calls (64 MiB per rank) alone, then 100 under a GEMM loop; per call the
+                        post (xfer) kernel, the joins, the period. Tags: sym_normal; sym_high (PRIO=high: comm
+                        stream at high priority); res8_top / res8_spread (CU_RESERVE=8: the GEMM stream's CU mask
+                        leaves 8 CUs, the top 8 / 1 in 32, SPREAD=1); sym_add (COMP=add: the HBM-bound add).
+  *.phases, phases_*.txt  phase runs (overlap_phases.py, then named phase_power.py: its phases "gemm+zero" and
+                        "zero" are "gemm+load" and "load" now) with gpu_metrics.py samples on the host;
+                        phases_first.txt: COMM=zero (power3_sym1024) and COMM=spin, before the 1.6x overlap was
+                        added (the load loop did not cover the whole GEMM loop); phases_decomp.txt: COMM=zero /
+                        nap / dma, 2 rounds each, with the 1.6x overlap (dma with the GEMMs enqueued first).
+  timeseries_power3_sym1024.txt  200 ms bins of the first COMM=zero run: per GPU actual GFXCLK and socket power.
+  overlap_window.txt    the decomp runs over the bins where the GEMM runs (4-GPU mean power > 2300 W): the GEMM
+                        does not start with its phase when the load's loop is enqueued first (COMM=zero: 1.6x
+                        calls x 3 kernels fill the stream's queue and block the host for ~1.1 s; COMM=nap
+                        likewise), and the load runs alone after the GEMM; phases_*.txt average over the middle
+                        of the phase, which mixes both in.
+  single_gpu_gemm.txt   a GEMM loop on GPU 0 alone: at the PPT cap as well.
+
+Zero's own loss under the GEMM (64 MiB, trace_sym_normal): post kernel 4.7-5.0 us alone -> 22-32 us median
+  (p90 108-138 us) under the GEMM; joins 85 -> 115-121 us; period 178 -> 287-306 us. With the add instead
+  (trace_sym_add) the post kernel takes 12 us (p90 13 us) and the period is the same ~287 us (HBM contention).
+  High priority does not help (sym_high); CU masks cost the GEMM far more (res8_*: 450 -> 730-880 us).
+
+A sustained GEMM runs at the power cap, on one GPU (single_gpu_gemm.txt: 2118 TFLOP/s) or on all four
+(2030-2050): socket power 2500 W = the PPT cap, PPT residency 1.00, actual GFXCLK ~1340 MHz (idle and
+boost 2230). The cap takes ~0.4 s to pull the clock down (timeseries), so a short burst of GEMMs (E05: 40)
+runs at higher clocks (E05: 2386 TFLOP/s).
+(hwmon freq1_input agrees under the GEMM, 1320-1390 MHz; power1_input fails to read under the GEMM.)
+
+GEMM speed while overlapped (phases_decomp.txt, % of the GEMM alone in the same run) and, over the bins where
+the GEMM runs (overlap_window.txt), its clock against the GEMM alone; power 2500 W in every case:
+  Zero AG sym 1024 MiB (~1190 GB/s)                          82.3  81.6 *  clock x0.99-1.00, UMC 10 -> 22 %
+  one resident wave, no traffic (nap: s_sleep, like a join)   90.4  89.8    clock x1.10, UMC 11 -> 10 %
+  one busy wave, no traffic (spin, phases_first.txt)          89.5
+  SDMA traffic, no CU kernel (dma: ROCr peer copy_ on SDMA, HSA_ENABLE_SDMA=1, ~800 GB/s)  90.4  91.4    clock x0.955, UMC 11 -> 17 %
+  * the GEMM ran its last ~0.3 s after the Zero loop had ended, so overlapped all the way it is ~80 %.
+  The resident wave costs the GEMM 10 % at a 10 % higher clock (fewer busy CUs, less power per MHz): ~19 % at
+  the same clock. The traffic costs it ~4.5 % of clock (its power, at the cap) and ~5 % more (HBM / fabric,
+  UMC up). Zero has both, at the clock of the GEMM alone; 0.90 x 0.91 = 0.82 [inference: not additive in a
+  strict sense].
+  [inference] per-XCD quantization: 754 WGs / 8 XCDs = 94-95 per XCD against 3 x 32 = 96 slots, so one CU held
+  by another wave (or one GEMM WG slowed there) costs that XCD a 4th wave.
+  At 64 MiB the joins last ~116 us, less than a GEMM wave (~150 us), and the GEMM keeps 97.5 %.

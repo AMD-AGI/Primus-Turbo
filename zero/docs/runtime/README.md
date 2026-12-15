@@ -18,7 +18,11 @@
    - 每张卡在干活时都有周期性的整卡停顿：空闲时 4–9 ms，有负载时 10–22 ms，同时让同一 hive 的其他卡停约 1 ms。没有 SDMA、没有通信时也存在，固定 FCLK、SCLK 档位也消除不了（R6）。训练步的长尾就是它，R4 的启动延迟【推断】也是它；
    - 阻塞本身没有全局代价（E09，0–12 个阻塞队列）。
 4. **反方向也不需要 CU 自旋**：`hipStreamWaitValue64` 可以在 SDMA 写 flag 后 ~2.2 µs 内放行一个未修改的 kernel。这为"GEMM 零修改的 chunk 级重叠"提供了依据。
-5. **SDMA payload 对 GEMM 的干扰在噪声到 ~3% 之间**（FP8 大 M 形状最敏感）。但"整个通信操作不占 CU"不成立：投递、reduce、消费端等待仍然需要 CU 或 CP。
+5. **SDMA 对 GEMM 的干扰取决于 GEMM 是否卡在功耗上限**：
+   - 短时的 GEMM（约 20 ms，还在 boost 频率）上，SDMA payload 的干扰在噪声到 ~3% 之间（E05）；
+   - 持续跑的 GEMM 一直卡在 2500 W 的 PPT 上限，SDMA 流量本身就让 GEMM 8192³ 慢 9–10%，一半是降频（R7）；
+   - "整个通信操作不占 CU"不成立：投递、reduce、消费端等待仍然需要 CU 或 CP。Zero 的 join 在整个传输期间驻留一个 wave，这一个 wave 就让持续跑的 GEMM 再慢约 10%；投递 kernel 在 GEMM 旁边要排队等 CU 槽位，传输本身也变慢，每 rank 16–64 MiB 时 Zero sym 只有单独跑的 41–61%（R7）；
+   - 与 RCCL 相比仍然好得多：64 MiB 时 Zero sym 让 GEMM 保持 92–97.5%，RCCL 让它降到 56–72%（R7）。
 6. **现有 Zero 已经实现了 tile 级依赖驱动传输**（collective GEMM）。它的问题是：
    - 9 个手写 doorbell 位点、两套 ring 约定、五种完成信号；
    - 没有资源仲裁；
@@ -30,7 +34,7 @@
    - 消费侧缺失的 acquire 会读到旧数据（E15）；
    - 组合使用时活跃队列会超过 16。EP 与 64 MiB all-gather 在两个 stream 上同时跑时，32 个活跃队列比先后跑慢 33%；改成一个 16 队列的 lane 后，只比先后跑多 3%（R5）。
 
-   性能项（去掉每次投递的 done FENCE、IB 重放、去掉 EP 忙等、chunk 级外部 GEMM 重叠）要在真实训练步里测量。
+   性能项（IB 重放、去掉 EP 忙等、chunk 级外部 GEMM 重叠、把 join 换成 CP 等待）要在真实训练步里测量。去掉每次投递的 done FENCE（P3a）已经测过：单算子和 EP 训练步都没有变化（09 P3）。
 
 ## 文档
 
@@ -38,7 +42,7 @@
 | --- | --- |
 | [01-mi455x-hardware.md](01-mi455x-hardware.md) | 硬件机制：引擎/队列、packet 能力、内存序、代价模型、能力矩阵 |
 | [02-current-runtime-audit.md](02-current-runtime-audit.md) | 现有 Zero 的 9 个算子调用链、资源、技术债核实、对统一 Runtime 的启示 |
-| [03-experiment-plan.md](03-experiment-plan.md) | 实验工具、E01–E07、第二批 E08–E18 与 R1–R6（都已完成） |
+| [03-experiment-plan.md](03-experiment-plan.md) | 实验工具、E01–E07、第二批 E08–E18 与 R1–R7（都已完成） |
 | [04-experiment-results.md](04-experiment-results.md) | 实验结果与结论，与既有数据的差异 |
 | [05-architecture-options.md](05-architecture-options.md) | A / B / C 三种架构的比较与选择依据 |
 | [06-proposed-runtime.md](06-proposed-runtime.md) | 推荐设计：分层、队列/引擎归属、API 草案、内存序、依赖与推进、内存管理、代价模型、风险 |
@@ -71,9 +75,12 @@
 | `run_queue_research.sh` | R1–R4 |
 | `ep_collective_overlap.py` | R5：EP 与 all-gather 同时跑（4 卡 torchrun） |
 | `stall_probe.hip` | R6：没有通信时测整卡停顿（每卡一个进程） |
+| `collective_compute_overlap.py` | R7：RCCL / Zero collective 与 GEMM、add 同时跑（4 卡 torchrun） |
+| `overlap_phases.py` | R7：GEMM 与各种负载分阶段同时跑，配合 `gpu_metrics.py` 归因 |
+| `gpu_metrics.py` | R7：在主机上读 amdgpu gpu_metrics（各 XCD 频率、功耗、PPT 驻留） |
 | `summarize.py` | 生成 04 中第一批的表格 |
 
-原始日志、环境信息和每条命令在 `zero/benchmark/runtime/results/mi455x-20261213/`（第一批、E12）、`results/mi455x-20261214/`（第二批、R1–R4）和 `results/mi455x-20261215/`（R5、R6）。
+原始日志、环境信息和每条命令在 `zero/benchmark/runtime/results/mi455x-20261213/`（第一批、E12）、`results/mi455x-20261214/`（第二批、R1–R4）和 `results/mi455x-20261215/`（R5–R7）。
 
 ```bash
 # in the container, from zero/
