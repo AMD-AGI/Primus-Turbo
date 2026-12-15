@@ -4,11 +4,13 @@
 # See LICENSE for license information.
 ###############################################################################
 
+from functools import partial
 from typing import Optional, Tuple, Union
 
 import torch
 
 from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.deferred_wgrad import WgradDefer, prepare_wgrad_sink
 from primus_turbo.pytorch.core.low_precision import (
     Float4QuantConfig,
     Format,
@@ -119,6 +121,37 @@ def _bgrad_gemm_fp4_impl_wrapper(
     return _get_dummy_wgrad(out.shape, out_dtype)
 
 
+def _fp4_wgrad(
+    g_col,
+    g_col_scale,
+    a_col,
+    a_col_scale,
+    *,
+    out_dtype,
+    config: Float4QuantConfig,
+    fuse_bgrad_accum=False,
+    main_grad=None,
+):
+    """The MXFP4 wgrad GEMM of ``_fp4_mx_backward``, shared by the immediate backward and a deferred task."""
+    # NOTE: convert TN layout to NT layout because MXFP4 only supports NT layout on hipblaslt.
+    return _bgrad_gemm_fp4_impl_wrapper(
+        g_col,
+        g_col_scale,
+        False,
+        a_col,
+        a_col_scale,
+        True,
+        out_dtype,
+        False,
+        granularity=config.granularity.value,
+        default_backend=_fp4_gemm_backend(config),
+        preshuffled=config.use_preshuffle,
+        inplace_add_to_out=fuse_bgrad_accum,
+        out=main_grad,
+        allow_narrow_n_tile=not config.use_contention_aware_launch,
+    )
+
+
 def _fp4_mx_backward(
     grad_out: torch.Tensor,
     a_col: torch.Tensor,
@@ -131,13 +164,15 @@ def _fp4_mx_backward(
     need_b: bool = True,
     fuse_bgrad_accum: bool = False,
     main_grad: Optional[torch.Tensor] = None,
+    defer: Optional[WgradDefer] = None,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """The MXFP4 backward shared by ``gemm_fp4`` and the MXFP8-forward / MXFP4-backward path of ``gemm_fp8``.
 
     ``a_col`` / ``b_col`` (and their scales) are the column copies the forward saved, quantized with
     ``_FP4_RECIPES[...]["a_t"]`` / ``["b_t"]``. ``grad_out`` is quantized once (rows plain, columns with the
     RHT, stochastic rounding with ``config.use_gradient_sr``); dgrad runs when ``need_a``, wgrad when
-    ``need_b``. Returns ``(grad_a, grad_b)``, ``None`` for a gradient that is not needed.
+    ``need_b``. Returns ``(grad_a, grad_b)``, ``None`` for a gradient that is not needed. With ``defer``
+    the wgrad GEMM is not run: its operands go to ``defer.sink`` as a task and ``grad_b`` is ``None``.
     """
     grad_out_dtype = FP4GemmMXFunction.get_fp4_dtype(config.format)
 
@@ -177,23 +212,14 @@ def _fp4_mx_backward(
         )
 
     if need_b:
-        # NOTE: convert TN layout to NT layout because MXFP4 only supports NT layout on hipblaslt.
-        grad_b = _bgrad_gemm_fp4_impl_wrapper(
-            g_col,
-            g_col_scale,
-            False,
-            a_col,
-            a_col_scale,
-            True,
-            out_dtype,
-            False,
-            granularity=config.granularity.value,
-            default_backend=default_backend,
-            preshuffled=preshuffle,
-            allow_narrow_n_tile=not config.use_contention_aware_launch,
-            inplace_add_to_out=fuse_bgrad_accum,
-            out=main_grad,
-        )
+        wgrad = partial(_fp4_wgrad, out_dtype=out_dtype, config=config)
+        if defer is not None:
+            operands = (g_col, g_col_scale, a_col, a_col_scale)
+            defer.push(wgrad, operands, "gemm_fp4 " + " ".join(str(tuple(t.shape)) for t in operands))
+        else:
+            grad_b = wgrad(
+                g_col, g_col_scale, a_col, a_col_scale, fuse_bgrad_accum=fuse_bgrad_accum, main_grad=main_grad
+            )
 
     return grad_a, grad_b
 
@@ -222,9 +248,11 @@ class FP4GemmMXFunction(torch.autograd.Function):
         out_dtype: torch.dtype,
         config: Float4QuantConfig,
         fuse_bgrad_accum_pattern: Union[None, str] = None,
+        defer: Optional[WgradDefer] = None,
     ):
         supported_mxfp4_backend, reason = check_mxfp4_support()
         assert supported_mxfp4_backend, reason
+        ctx.defer = defer
 
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 
@@ -334,6 +362,7 @@ class FP4GemmMXFunction(torch.autograd.Function):
             need_b=ctx.needs_input_grad[1],
             fuse_bgrad_accum=ctx.fuse_bgrad_accum,
             main_grad=ctx.main_grad,
+            defer=ctx.defer,
         )
 
         return (
@@ -346,6 +375,7 @@ class FP4GemmMXFunction(torch.autograd.Function):
             None,  # out_dtype
             None,  # config
             None,  # fuse_bgrad_accum_pattern
+            None,  # defer
         )
 
 
@@ -358,8 +388,18 @@ class FP4GemmMXFunction(torch.autograd.Function):
         "gfx1250 also stay outside the graph."
     ),
 )
-def _gemm_fp4_untraced(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern) -> torch.Tensor:
-    return _gemm_fp4_dispatch(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
+def _gemm_fp4_untraced(
+    a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern, wgrad_sink=None
+) -> torch.Tensor:
+    # With a sink: validate first (before anything is quantized) and apply to a detached weight.
+    b, defer = prepare_wgrad_sink(
+        wgrad_sink,
+        b,
+        op="gemm_fp4",
+        fuse_bgrad_accum_pattern=fuse_bgrad_accum_pattern,
+        quantized_weight=isinstance(b, (QuantizedTensor, QuantizedTensorPair)),
+    )
+    return _gemm_fp4_dispatch(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern, defer)
 
 
 def gemm_fp4(
@@ -370,6 +410,8 @@ def gemm_fp4(
     out_dtype: Union[torch.dtype, None] = None,
     config: Union[Float4QuantConfig, None] = None,
     fuse_bgrad_accum_pattern: Union[None, str] = None,
+    *,
+    wgrad_sink=None,
 ) -> torch.Tensor:
     """General matrix multiplication (GEMM) with FP4 quantization, supporting autograd.
 
@@ -418,6 +460,13 @@ def gemm_fp4(
             ``use_preshuffle=False``. hipBLASLt accumulates into an fp32 / bf16 / fp16
             ``main_grad``; FlyDSL needs it in the weight's own dtype (its store is
             16-bit). Defaults to None (no fusion).
+        wgrad_sink: Defers the weight gradient (keyword-only). An object with ``push(task)``: backward quantizes
+            the output gradient and runs the dX GEMM as usual but, instead of the dW GEMM, pushes a
+            :class:`~primus_turbo.pytorch.core.deferred_wgrad.WgradTask` and returns no gradient for ``b``;
+            the task's ``compute()`` runs the same dW call later and the caller hands the result to ``b``.
+            ``b`` must be a leaf ``Parameter`` (``ValueError`` otherwise, also for a ``QuantizedTensor`` /
+            ``QuantizedTensorPair`` weight and with ``fuse_bgrad_accum_pattern``). The call runs outside
+            ``torch.compile`` (a graph break). Defaults to None: the ordinary autograd path, unchanged.
 
     Returns:
         torch.Tensor: Output matrix with shape (M, N)
@@ -456,6 +505,7 @@ def gemm_fp4(
         plain
         and config.granularity == ScalingGranularity.MX_BLOCKWISE
         and fuse_bgrad_accum_pattern is None
+        and wgrad_sink is None
         and not config.use_gradient_sr
         and not is_gfx1250()
         and a.dtype in half
@@ -466,10 +516,12 @@ def gemm_fp4(
         # are registered ops (the FlyDSL dual quantize under compile, the HIP one, gemm_fp4_impl), so it stays in the
         # caller's graph.
         return _gemm_fp4_dispatch(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
-    return _gemm_fp4_untraced(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
+    return _gemm_fp4_untraced(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern, wgrad_sink)
 
 
-def _gemm_fp4_dispatch(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern) -> torch.Tensor:
+def _gemm_fp4_dispatch(
+    a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern, defer=None
+) -> torch.Tensor:
     if isinstance(a, QuantizedTensorPair):
         a_data, a_data_t = a.data, a.data_t
     else:
@@ -494,7 +546,16 @@ def _gemm_fp4_dispatch(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_acc
 
     if config.granularity == ScalingGranularity.MX_BLOCKWISE:
         return FP4GemmMXFunction.apply(
-            a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern
+            a_data,
+            b_data,
+            a_data_t,
+            b_data_t,
+            trans_a,
+            trans_b,
+            out_dtype,
+            config,
+            fuse_bgrad_accum_pattern,
+            defer,
         )
     else:
         raise ValueError(f"Unsupported FP4 ScalingGranularity: {config.granularity}")
