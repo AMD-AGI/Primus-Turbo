@@ -914,6 +914,24 @@ def test_gemm_fp8_mx_blockwise_compile_out_dtype():
             fn(a0, b0, False, True, torch.float32, config)
 
 
+def test_gemm_fp8_mx_blockwise_compile_large_operand():
+    """An activation of more than 2^30 elements through the traced path (the dual-cast quantize op): forward and both
+    gradients bit-identical to eager, whose quantize is checked against row slices in test_mxfp8_quant_dual_large.py."""
+    _skip_unless_traced_mx()
+    if torch.cuda.mem_get_info()[0] < (24 << 30):
+        pytest.skip("needs about 24 GiB of free device memory")
+    torch._dynamo.reset()
+    m, n, k = 65536, 512, 17408  # a: 1.06 x 2^30 elements
+    torch.manual_seed(0)
+    a0 = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    b0 = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+    grad_c = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+    config = _mx_config()
+    eager = _gemm_fp8_fwd_bwd(gemm_fp8, a0, b0, grad_c, False, True, config)
+    compiled = _gemm_fp8_fwd_bwd(torch.compile(gemm_fp8, fullgraph=True), a0, b0, grad_c, False, True, config)
+    _assert_bitwise_equal(compiled, eager)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_gemm_fp8_mx_blockwise_compile_dynamic_m(dtype):
     """With M dynamic, each token count is bit-identical to eager, including M not a multiple of the MX alignments;
