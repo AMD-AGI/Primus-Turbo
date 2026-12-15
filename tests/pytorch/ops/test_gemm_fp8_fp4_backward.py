@@ -464,15 +464,22 @@ def _fp4_cases():
     return cases
 
 
+# Token counts the op pads (to a multiple of 128) and gemm_fp4 runs as they are: 272 and 1040 are not multiples
+# of FlyDSL's 64, so gemm_fp4 would take another library there; 320 is, so FlyDSL serves both sides.
+_PADDED_SHAPES = [(272, 768, 1024), (1040, 512, 1024), (320, 768, 1024)]
+
+
 @pytest.mark.parametrize("fp4_kwargs", _fp4_cases())
-@pytest.mark.parametrize("m, n, k", _SHAPES[:2])
+@pytest.mark.parametrize("m, n, k", _SHAPES[:2] + _PADDED_SHAPES)
 def test_gradient_bytes_equal_gemm_fp4(dispatch_state, m, n, k, fp4_kwargs):
     """dX and dW are ``torch.autograd.grad`` of ``gemm_fp4`` under the same recipe, byte for byte
-    (stochastic rounding: under the same seed)."""
+    (stochastic rounding: under the same seed), also at token counts the op pads and gemm_fp4 does not."""
     require_mxfp4()
     require_mxfp8()
     if fp4_kwargs["default_backend"] == BackendType.FLYDSL:
         require_gfx950("FlyDSL MXFP4 GEMM")
+        if m % 64:
+            pytest.skip("gemm_fp4 cannot run FlyDSL at this M, so the two sides would use different libraries")
     fp4 = Float4QuantConfig(**fp4_kwargs)
     x0, w0, dy = _inputs(m, n, k, seed=3)
     sr_seed = _SR_SEED if fp4.use_gradient_sr else None
@@ -687,9 +694,9 @@ def _padded(t, rows):
     [dict(), dict(default_backend=BackendType.FLYDSL), dict(use_preshuffle=True)],
     ids=["default", "FLYDSL", "preshuffle"],
 )
-@pytest.mark.parametrize("m", [1000, 1040, 272, 2000])
+@pytest.mark.parametrize("m", [1000, 1040, 272, 2000, 1, 17])
 def test_unaligned_tokens_are_padded_inside_the_op(dispatch_state, monkeypatch, m, fp4_kwargs):
-    """A token count off a multiple of 256 runs: the op pads the tokens with zero rows and drops them again,
+    """A token count off a multiple of 128 (down to one token) runs: the op pads the tokens with zero rows and drops them again,
     so the output, dX and dW are byte-identical to the same call on explicitly zero-padded operands, sliced.
     Under strict dispatch, so the backward GEMMs run on the configured backend at the padded size (FlyDSL
     takes M in multiples of 64 only, so M = 1040 would fall back unpadded)."""
@@ -702,7 +709,7 @@ def test_unaligned_tokens_are_padded_inside_the_op(dispatch_state, monkeypatch, 
     config = _mx8_fp4_bwd(Float4QuantConfig(**fp4_kwargs))
     n, k = 512, 768
     x0, w0, dy = _inputs(m, n, k, seed=31)
-    m_pad = (m + 255) // 256 * 256
+    m_pad = (m + 127) // 128 * 128
 
     out, dx, dw = _fwd_bwd(gemm_fp8, config, x0, w0, dy)
     ref_out, ref_dx, ref_dw = _fwd_bwd(gemm_fp8, config, _padded(x0, m_pad), w0, _padded(dy, m_pad))
@@ -714,8 +721,46 @@ def test_unaligned_tokens_are_padded_inside_the_op(dispatch_state, monkeypatch, 
     assert torch.isfinite(dx.float()).all() and torch.isfinite(dw.float()).all()
 
 
+def test_no_tokens_is_refused():
+    require_mxfp4()
+    require_mxfp8()
+    x0, w0, _ = _inputs(0, 512, 768)
+    with pytest.raises(ValueError, match="at least one token"):
+        gemm_fp8(x0.requires_grad_(), w0.requires_grad_(), trans_b=True, config=_mx8_fp4_bwd())
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+def test_unaligned_output_takes_in_place_ops(compiled):
+    """The output of a padded call is a tensor of its own, not a view of the padded one: an in-place op on it
+    (a bias add, an in-place activation) works and gives the same gradients as the out-of-place one."""
+    require_mxfp4()
+    require_mxfp8()
+    if compiled:
+        _require_traced()
+    torch._dynamo.reset()
+    config = _mx8_fp4_bwd()
+    x0, w0, dy = _inputs(272, 768, 1024, seed=59)
+    bias = torch.randn(768, dtype=x0.dtype, device=x0.device)
+
+    def in_place(x, w):
+        y = gemm_fp8(x, w, trans_b=True, config=config)
+        y += bias
+        return y.relu_()
+
+    def out_of_place(x, w):
+        return torch.relu(gemm_fp8(x, w, trans_b=True, config=config) + bias)
+
+    fn = torch.compile(in_place, fullgraph=True) if compiled else in_place
+    got = _fwd_bwd(lambda x, w, **_: fn(x, w), config, x0, w0, dy)
+    want = _fwd_bwd(lambda x, w, **_: out_of_place(x, w), config, x0, w0, dy)
+    for name, g, e in zip(("out", "dX", "dW"), got, want):
+        assert torch.equal(g, e), f"{name} differs from the out-of-place call"
+    y = gemm_fp8(x0.clone().requires_grad_(), w0.clone().requires_grad_(), trans_b=True, config=config)
+    assert y._base is None
+
+
 def test_aligned_tokens_are_not_copied(monkeypatch):
-    """A token count that is a multiple of 256 is not padded (no copy of the activation or the gradient); an
+    """A token count that is a multiple of 128 is not padded (no copy of the activation or the gradient); an
     unaligned one pads x in forward and grad_out in backward."""
     require_mxfp4()
     require_mxfp8()
@@ -782,7 +827,7 @@ def test_compiles_as_one_graph_bit_identical_to_eager(dtype, fp4_kwargs):
 
 def test_dynamic_tokens_compile_once_and_pad():
     """With a dynamic M, aligned and unaligned token counts (padded inside the op) give the eager bytes, from two
-    graphs at most: one for token counts that are a multiple of 256, one for those the op pads. (K is not one
+    graphs at most: one for token counts that are a multiple of 128, one for those the op pads. (K is not one
     of the token counts, so the dynamic M is not tied to it.)"""
     _require_traced()
     torch._dynamo.reset()

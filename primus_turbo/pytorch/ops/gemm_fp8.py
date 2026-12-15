@@ -572,13 +572,16 @@ _MX_TILES = ScalingRecipe(use_2d_block=True)
 _DEFAULT_FP4_BACKWARD = Float4QuantConfig()
 
 
-# The output dimensions of the MXFP4 backward GEMMs are M and K (dgrad) and N and K (wgrad), and wgrad sums over
-# M. The MXFP4 backends need M in multiples of 16 (hipBLASLt, AITER) or 64 (FlyDSL), and the FlyDSL MX GEMMs run
-# 256-wide tiles. So the MXFP4 backward pads the tokens (M) to a multiple of 256 with zero rows before the forward
-# quantizes them, and returns the first M rows: the MXFP8 forward rows and the dgrad rows are computed row by row,
-# and the zero rows add nothing to wgrad, so every real row and dW are the bytes of the unpadded call wherever
-# that call runs. Aligned calls are not copied. (K % 32 is checked by the quantizer.)
-_FP4_BACKWARD_TOKEN_ALIGN = 256
+# M is a row dimension of the forward and dgrad GEMMs and the contraction of wgrad. The MXFP4 backends need it in
+# multiples of 16 (hipBLASLt, AITER) or 64 (FlyDSL) as a row dimension, and the column quantizer zero-pads the
+# activation's and the gradient's columns to a multiple of 128 itself, which is the wgrad contraction every
+# backend gets. So the MXFP4 backward pads the tokens (M) to a multiple of 128 with zero rows before the forward
+# quantizes them, and returns the first M rows. The forward rows and the dgrad rows are computed row by row, the
+# zero rows add nothing to wgrad, and wgrad contracts over the same 128-padded length as in ``gemm_fp4``. 128
+# rather than the 64 FlyDSL needs keeps that length, and so wgrad's summation, the one ``gemm_fp4`` runs.
+# Aligned calls are not copied; an unaligned one copies x in forward, grad_out in backward and the output, and
+# runs the GEMMs on up to 127 extra rows. (K % 32 is checked by the quantizer.)
+_FP4_BACKWARD_TOKEN_ALIGN = 128
 # N is the contraction size of dgrad, and the quantizer of the gradient (``grad_out [M, N]``) takes MXFP4
 # blocks of 32 along it (a multiple of 32, not 16: N = 272 and N = 1008 fail in the backward).
 _FP4_BACKWARD_N_MULTIPLE = 32
@@ -686,6 +689,8 @@ def _mx_forward_fp4_backward(
     # Pad only a contiguous operand: like gemm_fp4, this path refuses a non-contiguous one (the quantizer
     # raises) rather than copying it, and padding would copy it.
     m = a.shape[0]
+    if m == 0:
+        raise ValueError("gemm_fp8 with an MXFP4 backward needs at least one token, got a [0, K] activation")
     m_pad = _padded_tokens(m) if a.is_contiguous() else m
     a = _pad_tokens(a, m_pad)
 
@@ -735,7 +740,9 @@ def _mx_forward_fp4_backward(
     ctx.main_grad = main_grad
     ctx.tokens, ctx.tokens_padded = m, m_pad
 
-    return out if m_pad == m else out[:m]
+    # A copy, not a view: an in-place op on a view made inside a custom Function raises in autograd, and the
+    # padded buffer would otherwise stay alive as long as the output.
+    return out if m_pad == m else out[:m].clone()
 
 
 class FP8GemmMXFunction(torch.autograd.Function):
@@ -985,9 +992,10 @@ def gemm_fp8(
     quantizer (``ValueError`` here, ``AssertionError`` in ``gemm_fp4``) and is not copied, unlike in the
     all-MXFP8 path), N a multiple of 32
     (checked in forward when a gradient is needed; the MXFP4 backward cannot run other sizes), K a multiple
-    of 32, ``M * K`` and ``M * N`` below 2**31 elements with M rounded up to 256 (checked in forward as well;
-    split the micro-batch). Any M runs: a token count off a multiple of 256 is padded with zero rows inside the
-    op and the output and dX are sliced back, which leaves every real row and dW byte-identical.
+    of 32, ``M * K`` and ``M * N`` below 2**31 elements with M rounded up to 128 (checked in forward as well;
+    split the micro-batch). Any M of at least 1 runs: a token count off a multiple of 128 is padded with zero
+    rows inside the op and the output and dX are copied back without them; the zero rows contribute exactly
+    zero, and the gradients equal ``gemm_fp4``'s bytes (without stochastic rounding).
     Other shapes ``gemm_fp4`` cannot run still fail in backward with the dispatcher's
     "No compatible backend". ``config.default_backend`` then covers the forward
     GEMM only; the backward GEMMs read ``config.fp4_backward.default_backend``. An unsupported device
