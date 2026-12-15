@@ -1,5 +1,5 @@
 ###############################################################################
-# Copyright (c) 2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 #
 # See LICENSE for license information.
 ###############################################################################
@@ -7,7 +7,8 @@
 """Deferred weight gradients: ``wgrad_sink`` on ``gemm`` / ``gemm_fp8`` / ``gemm_fp4``.
 
 The bar is bitwise: a call with a sink must give the same output, dX and dW as the call without one
-(``test_deferred_bitwise``; the call without a sink is the default path every existing caller still takes).
+(``test_deferred_bitwise``). The call without a sink is the default path every existing caller still takes;
+``test_bf16_default_path_stays_in_one_graph`` checks that it is still traced into one compiled graph.
 """
 
 import gc
@@ -210,9 +211,7 @@ def _deferred(case, a0, w0, g, grad_mode, sentinel, seed=7):
         assert _same_bits(w.grad, prior)
     poison_allocator(sentinel ^ 0x55)
     poison_workspaces(sentinel ^ 0x55)
-    raw = sink.tasks[0].compute()[0]
-    raw = raw.clone()
-    run_tasks(sink.tasks)
+    raw = run_tasks(sink.tasks)[0][0]
     torch.cuda.synchronize()
     return out.detach(), a.grad, w.grad, len(hooks), raw
 
@@ -372,6 +371,28 @@ def test_inplace_write_to_user_activation_raises():
         sink.tasks[0].compute()
 
 
+def test_compute_twice_raises():
+    a0, w0, g = make_inputs(31, 512, 384, torch.bfloat16, seed=24)
+    sink = ListSink()
+    CASES["bf16"].call(a0.clone().requires_grad_(True), torch.nn.Parameter(w0.clone()), sink).backward(g)
+    sink.tasks[0].compute()
+    with pytest.raises(RuntimeError, match="already called"):
+        sink.tasks[0].compute()
+
+
+def test_bf16_data_swap_between_forward_and_backward_raises():
+    """The bf16 path saves a detach() alias of the weight; after `w.data = other` dX would read the old storage."""
+    a0, w0, g = make_inputs(31, 512, 384, torch.bfloat16, seed=25)
+    a = a0.clone().requires_grad_(True)
+    w = torch.nn.Parameter(w0.clone())
+    sink = ListSink()
+    out = CASES["bf16"].call(a, w, sink)
+    w.data = w0.clone() * 2
+    with pytest.raises(RuntimeError, match="storage changed"):
+        out.backward(g)
+    assert sink.tasks == []
+
+
 def test_compute_after_release_raises():
     a0, w0, g = make_inputs(31, 512, 384, torch.bfloat16, seed=23)
     sink = ListSink()
@@ -428,7 +449,9 @@ def test_push_on_engine_thread_compute_on_main():
     _, _, i_dw, _ = _immediate(CASES["mxfp8"], a0, w0, g, "fresh", 0x7D)
     assert _same_bits(dw, i_dw)
 
-    # compute from another thread, too
+    # compute from another thread, too (a fresh task: a task computes once)
+    sink = ListSink()
+    CASES["mxfp8"].call(a0.clone().requires_grad_(True), torch.nn.Parameter(w0.clone()), sink).backward(g)
     box = []
     t = threading.Thread(target=lambda: box.append(sink.tasks[0].compute()[0]))
     t.start()
@@ -517,3 +540,14 @@ def test_sink_under_torch_compile(case_name):
     compiled = run(torch.compile(body, backend="aot_eager", fullgraph=False))
     for x, y in zip(eager, compiled):
         assert _same_bits(x, y)
+
+
+def test_bf16_default_path_stays_in_one_graph():
+    """gemm without a sink is still traced into the caller's graph: one graph, no breaks."""
+    a0, w0, _ = make_inputs(257, 512, 384, torch.bfloat16, seed=62)
+    a = a0.clone().requires_grad_(True)
+    w = torch.nn.Parameter(w0.clone())
+    torch._dynamo.reset()
+    explanation = torch._dynamo.explain(lambda a, w: CASES["bf16"].call_plain(a, w))(a, w)
+    assert explanation.graph_count == 1, explanation.break_reasons
+    assert explanation.graph_break_count == 0, explanation.break_reasons

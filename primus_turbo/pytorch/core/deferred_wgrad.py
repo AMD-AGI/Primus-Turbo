@@ -1,5 +1,5 @@
 ###############################################################################
-# Copyright (c) 2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 #
 # See LICENSE for license information.
 ###############################################################################
@@ -38,6 +38,18 @@ class WgradTask:
         operands: The tensors ``fn`` reads. Their version counters are snapshotted: an in-place write between
             the backward and :meth:`compute` raises instead of silently changing the gradient.
         label: Op name and shapes, for error messages.
+
+    Contract for the caller (the framework's weight step):
+
+    - The operands must not live in buffers that are reused or written behind autograd's back before
+      ``compute()``: the version-counter check only sees in-place writes that go through autograd (an
+      optimizer step, ``add_``); it does not see c10d collectives into a reused buffer, ``out=`` / raw
+      ``data_ptr`` kernels, or ``.data`` swaps. The task keeps the tensors alive, it does not copy them.
+    - ``compute()`` runs once per task; a second call raises (a cached dW would keep a weight-sized tensor
+      alive, and a second accumulation would be a bug).
+    - A weight used by tasks and by ordinary (sink-less) calls in one backward gets its post-accumulate-grad
+      hook fired once for the immediate gradient and once more when the executor feeds the deferred one.
+      Use the sink on every call that shares a weight, or accept the extra hook call.
     """
 
     def __init__(
@@ -59,6 +71,7 @@ class WgradTask:
         # The stream the backward ran on, which produced every operand.
         self._stream = torch.cuda.current_stream() if torch.cuda.is_available() else None
         self._lock = threading.Lock()
+        self._computed = False
 
     @property
     def released(self) -> bool:
@@ -72,6 +85,9 @@ class WgradTask:
         """
         with self._lock:
             operands, fn = self._operands, self._fn
+            if self._computed and operands is not None:
+                raise RuntimeError(f"deferred wgrad task {self.label!r}: compute() was already called")
+            self._computed = True
         if operands is None or fn is None:
             raise RuntimeError(f"deferred wgrad task {self.label!r} was released before compute()")
         for i, (t, v) in enumerate(zip(operands, self._versions)):
@@ -125,6 +141,16 @@ class WgradDefer:
     def __init__(self, sink: WgradSink, param: torch.nn.Parameter):
         self.sink = sink
         self.param = param
+
+    def check_alias(self, alias: torch.Tensor) -> None:
+        """Backward of a call that saved ``alias`` (a ``detach()`` of the parameter): refuse if the parameter
+        no longer shares its storage, e.g. after ``param.data = other`` between forward and backward. dX
+        would be computed from the old storage while the deferred dW goes to the new parameter."""
+        if self.param.untyped_storage().data_ptr() != alias.untyped_storage().data_ptr():
+            raise RuntimeError(
+                "deferred wgrad: the parameter's storage changed between forward and backward (a `.data` "
+                "swap); the saved weight no longer aliases it"
+            )
 
     def push(self, fn: Callable[..., Any], operands: Tuple[torch.Tensor, ...], label: str) -> None:
         """Called in backward: wrap the dW computation in a task and give it to the sink."""

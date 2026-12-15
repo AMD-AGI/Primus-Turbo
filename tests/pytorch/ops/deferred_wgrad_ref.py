@@ -1,5 +1,5 @@
 ###############################################################################
-# Copyright (c) 2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 #
 # See LICENSE for license information.
 ###############################################################################
@@ -39,11 +39,17 @@ class ListSink:
         return tasks
 
 
-def run_tasks(tasks, release: bool = True) -> None:
-    """Weight step: dW of every task in push order, summed per parameter, fed through ``AccumulateGrad``."""
+def run_tasks(tasks, release: bool = True) -> list:
+    """Weight step: dW of every task in push order, summed per parameter, fed through ``AccumulateGrad``.
+
+    Returns a copy of each task's raw dW tuple (the accumulator may take over the tensors it is fed).
+    """
     per_param: "OrderedDict[int, list]" = OrderedDict()
+    raws = []
     for task in tasks:
-        for p, dw in zip(task.params, task.compute()):
+        dws = task.compute()
+        raws.append(tuple(d.clone() for d in dws))
+        for p, dw in zip(task.params, dws):
             # The engine casts every gradient to the accumulator's dtype (FSDP2's grad_dtype, else the
             # parameter's) before its input buffer adds them, so a shared weight is summed in that dtype.
             dw = dw.to(getattr(p, "grad_dtype", None) or p.dtype)
@@ -54,3 +60,4 @@ def run_tasks(tasks, release: bool = True) -> None:
     if per_param:
         params = [e[0] for e in per_param.values()]
         torch.autograd.backward([get_gradient_edge(p) for p in params], [e[1] for e in per_param.values()])
+    return raws
