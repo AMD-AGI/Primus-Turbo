@@ -4,12 +4,17 @@
 # See LICENSE for license information.
 ###############################################################################
 
+from functools import partial
 from typing import Optional, Union
 
 import torch
 
 from primus_turbo.pytorch.core.backend import (
     BackendType,
+)
+from primus_turbo.pytorch.core.deferred_wgrad import (
+    WgradDefer,
+    prepare_wgrad_sink,
 )
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
@@ -95,6 +100,51 @@ def _grouped_gemm_fp8_variable_k_impl_wrapper(
     return _get_dummy_wgrad(out.shape, out_dtype)
 
 
+def _grouped_row_wgrad(
+    a_fp8_col: torch.Tensor,
+    a_scale_inv_col: torch.Tensor,
+    grad_out: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor,
+    *,
+    grad_out_dtype: torch.dtype,
+    config: Float8QuantConfig,
+    trans_a: bool,
+    trans_c: bool,
+    out_dtype: torch.dtype,
+    num_cu: Optional[int],
+    inplace_add_to_out: bool = False,
+    out: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """The wgrad of ``FP8GroupedGemmRowFunc``: grad_out quantized along axis -2, then the variable-K GEMM. The
+    immediate backward and a deferred ``WgradTask`` both call this, with the same operands."""
+    quantized_grad_out_t = QuantizedTensor.quantize(
+        grad_out,
+        grad_out_dtype,
+        config.granularity,
+        axis=-2,
+        block_size=config.block_size,
+        group_lens=group_lens,
+    )
+    return _grouped_gemm_fp8_variable_k_impl_wrapper(
+        a_fp8_col,
+        quantized_grad_out_t.qdata,
+        a_scale_inv_col,
+        quantized_grad_out_t.scale_inv,
+        group_lens,
+        group_offs,
+        trans_a=trans_a,
+        trans_b=False,
+        trans_c=trans_c,
+        out_dtype=out_dtype,
+        granularity=config.granularity.value,
+        num_cu=num_cu,
+        default_backend=BackendType.TRITON.value,
+        inplace_add_to_out=inplace_add_to_out,
+        out=out,
+    )
+
+
 class FP8GroupedGemmBlockFunc(torch.autograd.Function):
     """BLOCKWISE grouped GEMM autograd"""
 
@@ -112,6 +162,7 @@ class FP8GroupedGemmBlockFunc(torch.autograd.Function):
         config: Float8QuantConfig,
         num_cu: int | None,
         fuse_bgrad_accum_pattern: Union[None, str] = None,
+        defer: Optional[WgradDefer] = None,
     ):
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 
@@ -175,6 +226,7 @@ class FP8GroupedGemmBlockFunc(torch.autograd.Function):
         ctx.num_cu = num_cu
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
+        ctx.defer = defer  # set: dW is handed to defer.sink as a task, not computed in backward
 
         return out
 
@@ -222,13 +274,8 @@ class FP8GroupedGemmBlockFunc(torch.autograd.Function):
             default_backend=BackendType.TRITON.value,
         )
 
-        grad_b = _grouped_gemm_fp8_variable_k_impl_wrapper(
-            a_fp8_col,
-            grad_out_fp8_col,
-            a_scale_col,
-            grad_out_scale_col,
-            var_k_group_lens,
-            var_k_group_offs,
+        wgrad = partial(
+            _grouped_gemm_fp8_variable_k_impl_wrapper,
             trans_a=not ctx.trans_a,
             trans_b=False,
             trans_c=ctx.trans_b,
@@ -236,9 +283,20 @@ class FP8GroupedGemmBlockFunc(torch.autograd.Function):
             granularity=ctx.config.granularity.value,
             num_cu=ctx.num_cu,
             default_backend=BackendType.TRITON.value,
-            inplace_add_to_out=ctx.fuse_bgrad_accum,
-            out=ctx.main_grad,
         )
+        operands = (
+            a_fp8_col,
+            grad_out_fp8_col,
+            a_scale_col,
+            grad_out_scale_col,
+            var_k_group_lens,
+            var_k_group_offs,
+        )
+        if ctx.defer is not None:
+            ctx.defer.push(wgrad, operands, f"grouped_gemm_fp8 blockwise grad_out{tuple(grad_out.shape)}")
+            grad_b = None
+        else:
+            grad_b = wgrad(*operands, inplace_add_to_out=ctx.fuse_bgrad_accum, out=ctx.main_grad)
 
         return (
             grad_a,  # a
@@ -252,6 +310,7 @@ class FP8GroupedGemmBlockFunc(torch.autograd.Function):
             None,  # config
             None,  # num_cu
             None,  # fuse_bgrad_accum_pattern
+            None,  # defer
         )
 
 
@@ -270,6 +329,7 @@ class FP8GroupedGemmRowFunc(torch.autograd.Function):
         config: Float8QuantConfig,
         num_cu: int | None,
         fuse_bgrad_accum_pattern: Union[None, str] = None,
+        defer: Optional[WgradDefer] = None,
     ):
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 
@@ -368,6 +428,7 @@ class FP8GroupedGemmRowFunc(torch.autograd.Function):
         ctx.num_cu = num_cu
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
+        ctx.defer = defer  # set: dW is handed to defer.sink as a task, not computed in backward
         return out
 
     @staticmethod
@@ -402,33 +463,34 @@ class FP8GroupedGemmRowFunc(torch.autograd.Function):
             default_backend=BackendType.TRITON.value,
         )
 
-        # grad_out col-wise (axis=-2) for grad_b
-        quantized_grad_out_t = QuantizedTensor.quantize(
-            grad_out,
-            grad_out_dtype,
-            ctx.config.granularity,
-            axis=-2,
-            block_size=ctx.config.block_size,
-            group_lens=group_lens,
-        )
-
-        grad_b = _grouped_gemm_fp8_variable_k_impl_wrapper(
-            a_fp8_col,
-            quantized_grad_out_t.qdata,
-            a_scale_inv_col,
-            quantized_grad_out_t.scale_inv,
-            group_lens,
-            group_offs,
+        # grad_out col-wise (axis=-2) for grad_b: in the task, when the weight gradient is deferred (the
+        # quantization is deterministic and draws no random numbers)
+        wgrad = partial(
+            _grouped_row_wgrad,
+            grad_out_dtype=grad_out_dtype,
+            config=ctx.config,
             trans_a=not ctx.trans_a,
-            trans_b=False,
             trans_c=ctx.trans_b,
             out_dtype=ctx.out_dtype,
-            granularity=ctx.config.granularity.value,
             num_cu=ctx.num_cu,
-            default_backend=BackendType.TRITON.value,
-            inplace_add_to_out=ctx.fuse_bgrad_accum,
-            out=ctx.main_grad,
         )
+        if ctx.defer is not None:
+            ctx.defer.push(
+                wgrad,
+                (a_fp8_col, a_scale_inv_col, grad_out, group_lens, group_offs),
+                f"grouped_gemm_fp8 rowwise grad_out{tuple(grad_out.shape)}",
+            )
+            grad_b = None
+        else:
+            grad_b = wgrad(
+                a_fp8_col,
+                a_scale_inv_col,
+                grad_out,
+                group_lens,
+                group_offs,
+                inplace_add_to_out=ctx.fuse_bgrad_accum,
+                out=ctx.main_grad,
+            )
 
         return (
             grad_a,  # a
@@ -442,6 +504,7 @@ class FP8GroupedGemmRowFunc(torch.autograd.Function):
             None,  # config
             None,  # num_cu
             None,  # fuse_bgrad_accum_pattern
+            None,  # defer
         )
 
 
@@ -460,6 +523,7 @@ class FP8GroupedGemmTensorFunc(torch.autograd.Function):
         config: Float8QuantConfig,
         num_cu: int | None,
         fuse_bgrad_accum_pattern: Union[None, str] = None,
+        defer: Optional[WgradDefer] = None,
     ):
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 
@@ -544,6 +608,7 @@ class FP8GroupedGemmTensorFunc(torch.autograd.Function):
         # buffer in place, which would bump the version counter that saved tensors
         # are checked against.
         ctx.main_grad = main_grad
+        ctx.defer = defer  # set: dW is handed to defer.sink as a task, not computed in backward
 
         return out
 
@@ -587,13 +652,8 @@ class FP8GroupedGemmTensorFunc(torch.autograd.Function):
             n_real=(k_real if k_real != k_pitch else None),
         )
 
-        grad_b = _grouped_gemm_fp8_variable_k_impl_wrapper(
-            a_fp8,
-            go_qdata,
-            a_scale_inv,
-            go_scale_inv,
-            group_lens,
-            group_offs,
+        wgrad = partial(
+            _grouped_gemm_fp8_variable_k_impl_wrapper,
             trans_a=not ctx.trans_a,
             trans_b=False,
             trans_c=ctx.trans_b,
@@ -601,11 +661,15 @@ class FP8GroupedGemmTensorFunc(torch.autograd.Function):
             granularity=ctx.config.granularity.value,
             num_cu=ctx.num_cu,
             default_backend=default_backend,
-            inplace_add_to_out=ctx.fuse_bgrad_accum,
-            out=ctx.main_grad,
             m_real=(n_real if n_real != n_pitch else None),
             n_real=(k_real if k_real != k_pitch else None),
         )
+        operands = (a_fp8, go_qdata, a_scale_inv, go_scale_inv, group_lens, group_offs)
+        if ctx.defer is not None:
+            ctx.defer.push(wgrad, operands, f"grouped_gemm_fp8 tensorwise grad_out{tuple(grad_out.shape)}")
+            grad_b = None
+        else:
+            grad_b = wgrad(*operands, inplace_add_to_out=ctx.fuse_bgrad_accum, out=ctx.main_grad)
 
         return (
             grad_a,  # a
@@ -619,6 +683,7 @@ class FP8GroupedGemmTensorFunc(torch.autograd.Function):
             None,  # config
             None,  # num_cu
             None,  # fuse_bgrad_accum_pattern
+            None,  # defer
         )
 
 
@@ -649,6 +714,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         config: Float8QuantConfig,
         num_cu: int | None,
         fuse_bgrad_accum_pattern: Union[None, str] = None,
+        defer: Optional[WgradDefer] = None,
     ):
         # gfx1250: a call its FlyDSL MX GEMMs take (with a fuse pattern: one they can add into b's main_grad) runs
         # in their operand layout, these recipes; any other one as below, on raw operands and the Triton kernels.
@@ -656,6 +722,11 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         mx1250 = is_gfx1250() and mx1250_recipes(
             who, config, out_dtype, a, a_t, b, b_t, fuse=fuse, strict=False
         )
+        if defer is not None and mx1250:
+            raise ValueError(
+                "grouped_gemm_fp8 (MX_BLOCKWISE): wgrad_sink is not supported on the gfx1250 operand layout "
+                "(not validated for a deferred weight gradient)"
+            )
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 
         supported_mxfp8_backend, reason = check_mxfp8_support()
@@ -790,6 +861,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         ctx.b_col_k_blocked = b_col_k_blocked
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
+        ctx.defer = defer  # set: dW is handed to defer.sink as a task, not computed in backward
         ctx.mx1250 = bool(mx1250)
         return out
 
@@ -843,13 +915,8 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         # wgrad: grad_b[g] = grad_out_col[g] @ a_col[g]^T  (variable-K over colwise-128 M_g)
         # FlyDSL on both paths: its beta=1 epilogue accumulates into a bf16/fp16/fp32
         # main_grad (fp32 is what Megatron allocates by default).
-        grad_b = _grouped_gemm_fp8_variable_k_impl_wrapper(
-            grad_out_t_fp8,
-            a_fp8_col,
-            grad_out_t_scale,
-            a_scale_col,
-            group_lens_padded_colwise,
-            group_offs_padded_colwise,
+        wgrad = partial(
+            _grouped_gemm_fp8_variable_k_impl_wrapper,
             trans_a=False,
             trans_b=False,
             trans_c=False,
@@ -857,9 +924,20 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             granularity=ScalingGranularity.MX_BLOCKWISE.value,
             num_cu=ctx.num_cu,
             default_backend=BackendType.FLYDSL.value,
-            inplace_add_to_out=ctx.fuse_bgrad_accum,
-            out=ctx.main_grad,
         )
+        operands = (
+            grad_out_t_fp8,
+            a_fp8_col,
+            grad_out_t_scale,
+            a_scale_col,
+            group_lens_padded_colwise,
+            group_offs_padded_colwise,
+        )
+        if ctx.defer is not None:
+            ctx.defer.push(wgrad, operands, f"grouped_gemm_fp8 mxfp8 grad_out{tuple(grad_out.shape)}")
+            grad_b = None
+        else:
+            grad_b = wgrad(*operands, inplace_add_to_out=ctx.fuse_bgrad_accum, out=ctx.main_grad)
         # NT-only: wgrad already produces grad_b as (G, N, K) matching b.
         return (
             grad_a,  # a
@@ -873,6 +951,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             None,  # config
             None,  # num_cu
             None,  # fuse_bgrad_accum_pattern
+            None,  # defer
         )
 
 
@@ -896,6 +975,8 @@ def grouped_gemm_fp8(
     config: Union[Float8QuantConfig, None] = None,
     num_cu: int | None = None,
     fuse_bgrad_accum_pattern: Union[None, str] = None,
+    *,
+    wgrad_sink=None,
 ) -> torch.Tensor:
     """Grouped GEMM with FP8 quantization.
 
@@ -916,6 +997,14 @@ def grouped_gemm_fp8(
         num_cu: Cap on the number of compute units the grouped GEMM may use
             (limits the persistent-kernel grid). If None, uses all CUs on the device.
             Not used by gfx1250's MXFP8 kernels, which run on every CU.
+        wgrad_sink: Defers the weight gradient (keyword-only). An object with ``push(task)``: backward then
+            computes dX as usual but, instead of dW, pushes one
+            :class:`~primus_turbo.pytorch.core.deferred_wgrad.WgradTask` for the whole stacked ``b`` and returns
+            no gradient for it; the task's ``compute()`` runs the same variable-K wgrad GEMM later (for ROWWISE
+            including the axis -2 quantization of grad_out) and the caller hands the result to ``b``. ``b`` must
+            be a leaf ``Parameter`` (not a quantized tensor or pair); not combinable with
+            ``fuse_bgrad_accum_pattern``; not supported on gfx1250's MX operand layout. Defaults to None: the
+            ordinary autograd path, unchanged.
 
     Returns:
         Output tensor with shape [m, n] (same dtype as input)
@@ -950,6 +1039,16 @@ def grouped_gemm_fp8(
     if out_dtype is None:
         out_dtype = torch.promote_types(a_data.dtype, b_data.dtype)
 
+    defer = None
+    if wgrad_sink is not None:
+        b_data, defer = prepare_wgrad_sink(
+            wgrad_sink,
+            b_data,
+            op="grouped_gemm_fp8",
+            fuse_bgrad_accum_pattern=fuse_bgrad_accum_pattern,
+            quantized_weight=isinstance(b, (QuantizedTensor, QuantizedTensorPair)),
+        )
+
     if config.granularity == ScalingGranularity.TENSORWISE:
         # TENSORWISE has a single scalar scale (no col-wise trans cache needed);
         # the inner ``data_t`` is ignored if provided.
@@ -965,6 +1064,7 @@ def grouped_gemm_fp8(
             config,
             num_cu,
             fuse_bgrad_accum_pattern,
+            defer,
         )
     elif config.granularity == ScalingGranularity.ROWWISE:
         return FP8GroupedGemmRowFunc.apply(
@@ -979,6 +1079,7 @@ def grouped_gemm_fp8(
             config,
             num_cu,
             fuse_bgrad_accum_pattern,
+            defer,
         )
     elif config.granularity == ScalingGranularity.BLOCKWISE:
         # BLOCKWISE accepts a pre-quantized 2D-block weight (``b``); the activation
@@ -996,6 +1097,7 @@ def grouped_gemm_fp8(
             config,
             num_cu,
             fuse_bgrad_accum_pattern,
+            defer,
         )
     elif config.granularity == ScalingGranularity.MX_BLOCKWISE:
         return FP8GroupedGemmMXFunc.apply(
@@ -1010,6 +1112,7 @@ def grouped_gemm_fp8(
             config,
             num_cu,
             fuse_bgrad_accum_pattern,
+            defer,
         )
     else:
         raise ValueError(f"Unsupported FP8 ScalingGranularity: {config.granularity}")

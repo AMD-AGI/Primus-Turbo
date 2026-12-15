@@ -11,6 +11,10 @@ import torch
 
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.deferred_wgrad import (
+    WgradDefer,
+    prepare_wgrad_sink_group,
+)
 from primus_turbo.pytorch.core.low_precision import (
     MXFP8_BLOCK_SIZE,
     Float8QuantConfig,
@@ -177,6 +181,14 @@ def _grouped_gemm_fp8_variable_k_impl_wrapper(
     return _get_dummy_wgrad(out.shape, out_dtype)
 
 
+def _wgrad_w1_w2(w1_fn, w2_fn, n_w1: int, *operands):
+    """The body of a deferred MLP wgrad task: ``operands`` are w1's operands, then w2's. dW2 runs first, as in the
+    immediate backward; returns ``(dW1, dW2)``, the order of the task's parameters."""
+    grad_w2 = w2_fn(*operands[n_w1:])
+    grad_w1 = w1_fn(*operands[:n_w1])
+    return grad_w1, grad_w2
+
+
 class FP8GroupedMLPTensorFunc(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -198,6 +210,7 @@ class FP8GroupedMLPTensorFunc(torch.autograd.Function):
         config: Float8QuantConfig,
         num_cu: int | None,
         fuse_wgrad_accum_pattern: Union[None, str] = None,
+        defer: Optional[WgradDefer] = None,
     ):
         clamp_limit = _check_activation(activation, clamp_limit)
 
@@ -338,6 +351,7 @@ class FP8GroupedMLPTensorFunc(torch.autograd.Function):
         # are checked against.
         ctx.w1_main_grad = w1_main_grad
         ctx.w2_main_grad = w2_main_grad
+        ctx.defer = defer  # set: dW1 and dW2 are handed to defer.sink as one task, not computed in backward
 
         return fc2_out
 
@@ -389,13 +403,8 @@ class FP8GroupedMLPTensorFunc(torch.autograd.Function):
         go_pitch = quantized_grad_out.qdata.shape[-1]
 
         # grad_w2 = act^T @ grad_out, both operands already in hand.
-        grad_w2 = _grouped_gemm_fp8_variable_k_impl_wrapper(
-            act_fp8,
-            quantized_grad_out.qdata,
-            act_scale_inv,
-            quantized_grad_out.scale_inv,
-            group_lens,
-            group_offs,
+        wgrad_w2 = partial(
+            _grouped_gemm_fp8_variable_k_impl_wrapper,
             trans_a=True,
             trans_b=False,
             trans_c=ctx.trans_w2,
@@ -403,12 +412,22 @@ class FP8GroupedMLPTensorFunc(torch.autograd.Function):
             granularity=ctx.config.granularity.value,
             num_cu=ctx.num_cu,
             default_backend=default_backend,
-            inplace_add_to_out=ctx.fuse_w2_accum,
-            out=ctx.w2_main_grad,
             m_real=h_real if h_real != go_pitch else None,
             # a = act, padded on its I axis; n_real recovers the tight I (grad_w2 N).
             n_real=i_real if i_real != act_fp8.shape[-1] else None,
         )
+        w2_operands = (
+            act_fp8,
+            quantized_grad_out.qdata,
+            act_scale_inv,
+            quantized_grad_out.scale_inv,
+            group_lens,
+            group_offs,
+        )
+        if ctx.defer is None:
+            grad_w2 = wgrad_w2(*w2_operands, inplace_add_to_out=ctx.fuse_w2_accum, out=ctx.w2_main_grad)
+        else:
+            grad_w2 = None  # deferred with dW1, below
 
         # fc2 dgrad (grad_out @ w2^T) with the activation gradient fused into its
         # epilogue, giving the pre-activation gradient directly, quantised. The probs
@@ -457,13 +476,8 @@ class FP8GroupedMLPTensorFunc(torch.autograd.Function):
         )
 
         # grad_w1 = x^T @ grad_fc1_out
-        grad_w1 = _grouped_gemm_fp8_variable_k_impl_wrapper(
-            x_fp8,
-            grad_fc1_out_fp8,
-            x_scale_inv,
-            grad_fc1_out_scale_inv,
-            group_lens,
-            group_offs,
+        wgrad_w1 = partial(
+            _grouped_gemm_fp8_variable_k_impl_wrapper,
             trans_a=True,
             trans_b=False,
             trans_c=ctx.trans_w1,
@@ -471,11 +485,26 @@ class FP8GroupedMLPTensorFunc(torch.autograd.Function):
             granularity=ctx.config.granularity.value,
             num_cu=ctx.num_cu,
             default_backend=default_backend,
-            inplace_add_to_out=ctx.fuse_w1_accum,
-            out=ctx.w1_main_grad,
             m_real=None,
             n_real=h_real if h_real != x_fp8.shape[-1] else None,
         )
+        w1_operands = (
+            x_fp8,
+            grad_fc1_out_fp8,
+            x_scale_inv,
+            grad_fc1_out_scale_inv,
+            group_lens,
+            group_offs,
+        )
+        if ctx.defer is None:
+            grad_w1 = wgrad_w1(*w1_operands, inplace_add_to_out=ctx.fuse_w1_accum, out=ctx.w1_main_grad)
+        else:
+            ctx.defer.push(
+                partial(_wgrad_w1_w2, wgrad_w1, wgrad_w2, len(w1_operands)),
+                (*w1_operands, *w2_operands),
+                f"grouped_mlp_fp8 tensorwise x{tuple(x_fp8.shape)} grad_out{tuple(quantized_grad_out.shape)}",
+            )
+            grad_w1 = None
 
         return (
             grad_x,  # x
@@ -495,6 +524,7 @@ class FP8GroupedMLPTensorFunc(torch.autograd.Function):
             None,  # config
             None,  # num_cu
             None,  # fuse_wgrad_accum_pattern
+            None,  # defer
         )
 
 
@@ -565,6 +595,7 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
         config: Float8QuantConfig,
         num_cu: int | None,
         fuse_wgrad_accum_pattern: Union[None, str] = None,
+        defer: Optional[WgradDefer] = None,
     ):
         clamp_limit = _check_activation(activation, clamp_limit)
         # Both flags set is what w1 [G, 2I, K] / w2 [G, K_out, I] means.
@@ -597,6 +628,11 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
         mx1250 = is_gfx1250() and mx1250_recipes(
             who, config, out_dtype, x, x_t, w1, w1_t, w2, w2_t, fuse=fuse, glu_width=I
         )
+        if defer is not None and mx1250:
+            raise ValueError(
+                "grouped_mlp_fp8 (MX_BLOCKWISE): wgrad_sink is not supported on the gfx1250 operand layout "
+                "(the lazy permute / backward-gather handoff is not validated for a deferred weight gradient)"
+            )
         # Each weight has its own accumulation buffer, so these cannot be shared.
         fuse_w1_accum, w1_main_grad = _setup_fused_grad_accum(w1, fuse_wgrad_accum_pattern)
         fuse_w2_accum, w2_main_grad = _setup_fused_grad_accum(w2, fuse_wgrad_accum_pattern)
@@ -721,6 +757,7 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
         # version counter saved tensors are checked against.
         ctx.w1_main_grad = w1_main_grad
         ctx.w2_main_grad = w2_main_grad
+        ctx.defer = defer  # set: dW1 and dW2 are handed to defer.sink as one task, not computed in backward
         if mx1250:
             enroll_backward_gather_output(out, ctx.backward_gather_plan, ctx)
         return out
@@ -784,13 +821,16 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
         merge = merge_group() if is_gfx1250() else 1
 
         # grad_w2 = gradO_col @ act_col^T, contracting M.
-        grad_w2 = _mx_wgrad(
-            ctx.fuse_w2_accum,
-            ctx.w2_main_grad,
-            (go_col, go_col_scale, act_col, act_col_scale, go_lens_col, go_offs_col),
-            wgrad,
-            merge,
-        )
+        if ctx.defer is None:
+            grad_w2 = _mx_wgrad(
+                ctx.fuse_w2_accum,
+                ctx.w2_main_grad,
+                (go_col, go_col_scale, act_col, act_col_scale, go_lens_col, go_offs_col),
+                wgrad,
+                merge,
+            )
+        else:
+            grad_w2 = None  # deferred with dW1, below
 
         # dgrad against w2_col, contracting K_out; the epilogue turns it into the
         # pre-activation gradient and quantises that, so neither reaches HBM.
@@ -834,13 +874,25 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
         )[:M]
 
         # grad_w1 = grad_l1_col @ x_col^T, contracting M.
-        grad_w1 = _mx_wgrad(
-            ctx.fuse_w1_accum,
-            ctx.w1_main_grad,
-            (gl_col, gl_col_scale, x_col, x_col_scale, go_lens_col, go_offs_col),
-            wgrad,
-            merge,
-        )
+        if ctx.defer is None:
+            grad_w1 = _mx_wgrad(
+                ctx.fuse_w1_accum,
+                ctx.w1_main_grad,
+                (gl_col, gl_col_scale, x_col, x_col_scale, go_lens_col, go_offs_col),
+                wgrad,
+                merge,
+            )
+        else:
+            # one task for both weights, in the wrapper's operand order (a, b, a_scales, b_scales, lens, offs)
+            wgrad_fn = partial(_grouped_gemm_fp8_variable_k_impl_wrapper, **wgrad)
+            w1_operands = (gl_col, x_col, gl_col_scale, x_col_scale, go_lens_col, go_offs_col)
+            w2_operands = (go_col, act_col, go_col_scale, act_col_scale, go_lens_col, go_offs_col)
+            ctx.defer.push(
+                partial(_wgrad_w1_w2, wgrad_fn, wgrad_fn, len(w1_operands)),
+                (*w1_operands, *w2_operands),
+                f"grouped_mlp_fp8 mxfp8 grad_out{tuple(grad_out.shape)}",
+            )
+            grad_w1 = None
 
         return (
             grad_x,  # x
@@ -860,6 +912,7 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
             None,  # config
             None,  # num_cu
             None,  # fuse_wgrad_accum_pattern
+            None,  # defer
         )
 
 
@@ -888,6 +941,8 @@ def grouped_mlp_fp8(
     fuse_wgrad_accum_pattern: Union[None, str] = None,
     activation: Union[None, str] = None,
     clamp_limit: Union[None, float] = None,
+    *,
+    wgrad_sink=None,
 ) -> torch.Tensor:
     """Grouped FP8 MLP: ``fc2(f(gate) * up * probs)`` with fc1's GLU fused into its epilogue.
 
@@ -897,6 +952,13 @@ def grouped_mlp_fp8(
         clamp_limit: DeepSeek-V4's pre-multiplication clamp bound ``L``, or None for no
             clamp. With it the activation is ``f(min(gate, L)) * clamp(up, -L, L)``,
             whose backward is straight-through.
+        wgrad_sink: Defers the weight gradients (keyword-only). An object with ``push(task)``: backward then
+            computes dX and grad_probs as usual but, instead of dW1 and dW2, pushes one
+            :class:`~primus_turbo.pytorch.core.deferred_wgrad.WgradTask` for both stacked weights (its
+            ``params`` are ``(w1, w2)``, ``compute()`` returns ``(dW1, dW2)``) and returns no gradient for
+            them. ``w1`` and ``w2`` must be leaf ``Parameter`` s that both require grad (or neither), not
+            quantized tensors or pairs; not combinable with ``fuse_wgrad_accum_pattern``; not supported on
+            gfx1250's MX operand layout. Defaults to None: the ordinary autograd path, unchanged.
     """
     if config is None:
         config = Float8QuantConfig()
@@ -938,6 +1000,17 @@ def grouped_mlp_fp8(
         assert w1_data.dtype == w2_data.dtype, "w1 and w2 must have the same dtype"
         out_dtype = torch.promote_types(x_data.dtype, w1_data.dtype)
 
+    defer = None
+    if wgrad_sink is not None:
+        (w1_data, w2_data), defer = prepare_wgrad_sink_group(
+            wgrad_sink,
+            (w1_data, w2_data),
+            op="grouped_mlp_fp8",
+            fuse_bgrad_accum_pattern=fuse_wgrad_accum_pattern,
+            quantized_weight=any(isinstance(w, (QuantizedTensor, QuantizedTensorPair)) for w in (w1, w2)),
+            fuse_name="fuse_wgrad_accum_pattern",
+        )
+
     if config.granularity == ScalingGranularity.TENSORWISE:
         # TENSORWISE has a single scalar scale (no col-wise trans cache needed);
         # the inner ``data_t`` is ignored if provided.
@@ -959,6 +1032,7 @@ def grouped_mlp_fp8(
             config,
             num_cu,
             fuse_wgrad_accum_pattern,
+            defer,
         )
     elif config.granularity == ScalingGranularity.MX_BLOCKWISE:
         return FP8GroupedMLPMXFunc.apply(
@@ -979,6 +1053,7 @@ def grouped_mlp_fp8(
             config,
             num_cu,
             fuse_wgrad_accum_pattern,
+            defer,
         )
     else:
         raise ValueError(f"Unsupported FP8 ScalingGranularity: {config.granularity}")
