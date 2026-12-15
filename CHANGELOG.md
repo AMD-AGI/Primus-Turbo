@@ -25,6 +25,9 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   NN / TN GEMMs are not taken.
 - MXFP8 MegaMoE on MI455X computes `GLUActivation.swigluoai` (Megatron's `quick_geglu`, MiniMax-M3's
   expert activation) ([#787](https://github.com/AMD-AGI/Primus-Turbo/pull/787)).
+- BF16 MegaMoE on MI455X computes `GLUActivation.situ(beta, linear_beta)`, Kimi K3's expert
+  activation (each half's linear factor soft-clamped to `b * tanh(x / b)`), forward and backward;
+  the gfx950 and MXFP8 kernels raise `NotImplementedError` for it ([#793](https://github.com/AMD-AGI/Primus-Turbo/pull/793)).
 
 ### Performance
 
@@ -42,6 +45,22 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - BF16 grouped GEMM on MI455X under uneven routing: the six MiniMax-M3 / M3.1 operators together
   (32 experts) are 5.6% / 6.1% / 7.2% faster at 512 / 1024 / 2048 rows per expert under lognormal
   routing and 0.3% to 0.4% on balanced routing, with bit-identical outputs ([#786](https://github.com/AMD-AGI/Primus-Turbo/pull/786)).
+- BF16 grouped GEMM on MI455X: the NT / NN launches round their M tile count up to a bucket, so
+  micro-batches with nearby routed row totals share one compiled kernel: 228 -> 12 launcher
+  variants in 12 iterations of the Kimi K3.1 Pro recipe on 4x MI455X, 35,906 -> 38,891
+  tokens/s/GPU, with bitwise the same outputs ([#793](https://github.com/AMD-AGI/Primus-Turbo/pull/793)).
+- BF16 MegaMoE on MI455X: the expert weight gradients run on the shared grouped variable-K GEMM,
+  on a pool-order copy of the dispatched operand: 39,967 -> 41,100 tokens/s/GPU (+2.8%) in Kimi
+  K3.1 training on 4x MI455X, for one more `[pool rows, hidden]` bf16 buffer per weight gradient
+  ([#793](https://github.com/AMD-AGI/Primus-Turbo/pull/793)).
+- BF16 grouped GEMM on MI455X under skewed routing, DeepSeek-V3 shapes (32 experts): the overwrite
+  wgrad fc2 goes from 0.842 to 0.777 ms at 2048 rows per expert under lognormal(1.7) routing, the
+  wgrad fused into a bf16 `main_grad` is faster in all 24 measured cells (fc2, same routing: 0.984
+  -> 0.845 ms) and the dgrads are 1.6% to 3.6% faster, with bit-identical results ([#822](https://github.com/AMD-AGI/Primus-Turbo/pull/822)).
+- MXFP8 grouped GEMM on MI455X: measured configs for the routed experts of MiniMax-M3 (the six
+  expert GEMMs together, 32 local experts, uniform routing: 4,396 -> 5,029 TFLOPS at 512 rows per
+  expert, 5,256 -> 6,133 at 1024) and more for Kimi K3.1 Pro (+1.9% at 585 rows, +5.6% at 1170),
+  with bitwise the same outputs ([#824](https://github.com/AMD-AGI/Primus-Turbo/pull/824)).
 
 ### Bug fixes
 
@@ -50,6 +69,23 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   for the whole mixed build ([#790](https://github.com/AMD-AGI/Primus-Turbo/pull/790)).
 - BF16 grouped GEMM on MI455X: the NT launcher raises on `nt_half=1` with `nt_c1=0`, which wrote
   wrong output under skewed routing; no shipped key uses that combination ([#786](https://github.com/AMD-AGI/Primus-Turbo/pull/786)).
+- BF16 MegaMoE on MI455X: the dispatch + GEMM tiles wait for their gathered A loads to read their
+  operands before the compiler switches the VGPR MSBs; without the wait a tile could read wrong
+  rows in some runs ([#793](https://github.com/AMD-AGI/Primus-Turbo/pull/793)).
+- BF16 MegaMoE on MI455X: the activation kernels address the rows of a pool past 4 GiB, where
+  they read and wrote the wrong rows with no error ([#793](https://github.com/AMD-AGI/Primus-Turbo/pull/793)).
+
+### Compatibility
+
+- The gfx1250 kernels sit in per-op `gfx1250/` directories: `primus_turbo.flydsl.attention.gfx1250.mha`
+  and `.mla` (were `attention.gfx1250` and `attention.gfx1250_mla`),
+  `primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel` and `.gemm_mxfp8_heuristic` (were
+  `gemm.gemm_mxfp8_kernel_gfx1250` and `gemm.gemm_mxfp8_gfx1250_configs`),
+  `primus_turbo.flydsl.quantization.gfx1250.mxfp8_quant_kernel` (was
+  `quantization.mxfp8_quant_gfx1250`), and the frontend module `attention_flydsl_gfx1250_mha_impl`
+  (was `attention_flydsl_gfx1250_impl`). Ops, entry points, kernel names, environment variables and
+  feature names are unchanged; the manifest `primus_turbo/arch/gfx1250.py` lists the current paths
+  ([#825](https://github.com/AMD-AGI/Primus-Turbo/pull/825)).
 
 ## v0.8.0 — 2026/12/08
 
