@@ -108,6 +108,8 @@ class GemmFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         a, b = ctx.saved_tensors
+        if ctx.defer is not None:
+            ctx.defer.check_alias(b)
 
         # AGrad
         # grad_a = grad_out * b^T
