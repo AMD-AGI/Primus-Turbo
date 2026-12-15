@@ -54,7 +54,8 @@ def _kernel_deps(name: str) -> set:
 
 
 class KernelModuleLayeringTestCase(unittest.TestCase):
-    """V1 and V2 build on ``arch`` / ``common`` / ``notify_kernel``, which build on neither."""
+    """V1 and V2 build on ``arch`` / ``common`` / ``notify_kernel`` (V2 also on ``sdma``), which build on
+    neither."""
 
     ALLOWED_DEPS = {
         "arch": set(),
@@ -62,7 +63,7 @@ class KernelModuleLayeringTestCase(unittest.TestCase):
         "notify_kernel": {"common"},
         "sdma": {"arch", "common"},
         "intranode_v1_kernel": {"arch", "common"},
-        "intranode_v2_kernel": {"arch", "common", "notify_kernel"},
+        "intranode_v2_kernel": {"arch", "common", "notify_kernel", "sdma"},
     }
 
     def test_kernel_modules_import_only_the_shared_ones(self):

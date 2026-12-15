@@ -134,6 +134,7 @@ _TRAITS = {
         # a trapped one has no waves left
         spin_timeout_cycles=30_000_000_000,
         trap_on_timeout=True,
+        sdma_packets="sdma7",
     ),
 }
 

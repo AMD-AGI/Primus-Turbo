@@ -18,13 +18,21 @@ The queues are the process's V2 pool of the device (``primus_turbo.pytorch.deep_
 of ``sdma::DeviceQueue`` (``csrc/kernels/zero/common/sdma/sdma_queue.cuh``) that also holds each queue's
 write cursor ``w`` (monotonic bytes). One producer at a time: one wave of a kernel drives a queue, and
 every kernel that posts on the pool runs on one stream, so the cursor needs no reservation. The wave
-reads it when it starts and writes it back when it is done.
+reads it when it starts and writes it back when it is done. Every kernel that posts also waits, before it
+ends, for the fence that closes its packets, so when a wave starts on a queue the engine has read every
+packet before the cursor. A kernel stopped by the watchdog trap leaves the cursor behind the packets it
+posted; the trap ends the process, so no later kernel starts from it.
 
 A packet is written a dword at a time at ``(w / 4 + k) mod ring dwords``: it may straddle the end of the
 ring, so nothing pads it. Before it writes, a producer waits for the engine to have read far enough for
 the ring to hold the packets (``wait_room``); the engine only reads up to the write pointer, so every
-packet written before has to be submitted by then, and a wait spans at most one batch of packets. A queue runs its packets in order, so a FENCE queued after copies writes its
-value once their data has landed; a receiver polls that value.
+packet written before has to be submitted by then, and a wait spans at most one batch of packets. A
+queue runs its packets in order, so a FENCE queued after copies writes its value once their data has
+landed; a receiver polls that value.
+
+Packets up to a ring's worth past where the wave started always fit (see the cursor above), so
+``wait_room`` reads the read pointer only beyond that: a producer reads neither the host-memory read
+pointer nor the realtime counter while its call stays within one ring.
 
 The packet layout belongs to the engine: ``TRAITS.sdma_packets`` names one of ``ENCODINGS``.
 """
@@ -79,7 +87,33 @@ def hi32(value):
     return cast(value >> fx.Int64(32), fx.T.i32)
 
 
-ENCODINGS = {}
+# SDMA 7.x (gfx12.5), as ZeroEP writes them (csrc/kernels/zero/common/sdma/gfx1250/packets.cuh):
+# COPY_LINEAR with npd set, so that its third dword carries the scopes (system for the destination in
+# bits 19:18 and the source in 27:26), and a 4-dword FENCE
+_SDMA7_OP_COPY = 1
+_SDMA7_OP_FENCE = 5
+_SDMA7_NPD = 1 << 28
+_SDMA7_SCOPE_SYS = 3
+_SDMA7_COPY_SCOPES = (_SDMA7_SCOPE_SYS << 18) | (_SDMA7_SCOPE_SYS << 26)
+
+
+def _sdma7_copy(src, dst, num_bytes):
+    return [
+        _SDMA7_OP_COPY | _SDMA7_NPD,
+        num_bytes - fx.Int32(1),
+        _SDMA7_COPY_SCOPES,
+        lo32(src),
+        hi32(src),
+        lo32(dst),
+        hi32(dst),
+    ]
+
+
+def _sdma7_fence(addr, value):
+    return [_SDMA7_OP_FENCE, lo32(addr), hi32(addr), value]
+
+
+ENCODINGS = {"sdma7": Encoding(7, 4, _sdma7_copy, _sdma7_fence)}
 
 
 def encoding() -> Encoding:
@@ -111,13 +145,15 @@ class Queue:
         self.wptr = self._field(_WPTR)
         self.doorbell = self._field(_DOORBELL)
         self.rptr = self._field(_RPTR)
+        # the engine has read every packet before it (see the module docstring)
+        self.start = self._field(_CURSOR)
 
     def _field(self, word):
         return _uniform_i64(_ld_sys(self.entry, word, dtype=fx.T.i64))
 
     def cursor(self):
-        """Where the next packet goes (monotonic bytes)."""
-        return self._field(_CURSOR)
+        """Where the next packet goes (monotonic bytes), when the wave starts on the queue."""
+        return self.start
 
     def set_cursor(self, end):
         _st_sys(self.entry, _CURSOR, end)
@@ -163,7 +199,15 @@ def put_copies(q, at, src, dst, num_bytes):
 def wait_room(q, end, tag):
     """One lane: spin until the engine has read far enough for the ring to hold every packet up to byte
     ``end`` with ROOM_MARGIN to spare. Every packet the queue has before them must have been submitted.
-    ``tag`` names the producer in the watchdog's report."""
+    Up to a ring's worth past ``q.start`` there is room without looking. ``tag`` names the producer in
+    the watchdog's report."""
+    if end - q.start > q.ring_bytes - fx.Int64(ROOM_MARGIN):
+        _poll_room(q, end, tag)
+
+
+@ASTRewriter.transform
+def _poll_room(q, end, tag):
+    """``wait_room`` past a ring's worth: poll the engine's read pointer."""
     spin_start = read_clock()
     read = _ld_sys(q.rptr, 0, dtype=fx.T.i64)
     while end - read > q.ring_bytes - fx.Int64(ROOM_MARGIN):

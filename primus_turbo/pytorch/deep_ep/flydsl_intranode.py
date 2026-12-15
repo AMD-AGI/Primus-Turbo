@@ -48,6 +48,7 @@ from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
     DATA_OFFSET,
     MAX_EPOCH,
     META_BYTES,
+    SDMA_MAX_RANKS,
     TAIL_DONE_BIT,
     combine_v2_grabs,
     combine_v2_layout,
@@ -57,13 +58,16 @@ from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
     launch_barrier,
     launch_combine_v2,
     launch_dispatch_v2,
+    v2_sdma_table_words,
 )
 from primus_turbo.flydsl.deep_ep.launch_cache import run_launcher
 from primus_turbo.flydsl.deep_ep.layout_kernel import get_dispatch_layout_flydsl
 from primus_turbo.flydsl.deep_ep.notify_kernel import launch_cached_notify_dispatch, launch_notify_dispatch
+from primus_turbo.flydsl.deep_ep.sdma import MAX_COPY_BYTES as SDMA_MAX_COPY_BYTES
 from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
 
 from ._compat import NUM_MAX_NVL_PEERS, EventHandle
+from .v2_sdma import V2SdmaConfig, checked_v2_sdma_config, kfd_node, v2_sdma_queues
 
 NUM_MAX_LOCAL_EXPERTS = 1024
 SUPPORTED_NUM_RANKS = (2, 4, 8)
@@ -810,28 +814,40 @@ def v2_heap_bytes(num_max_tokens_per_rank: int, num_ranks: int, hidden_bytes: in
     )
     dispatch_row = hidden_bytes + dispatch_v2_meta_bytes(num_topk, _V2_TOPK_IDX_BYTES, 0)
     row = max(dispatch_row, combine_v2_slot_bytes(hidden_bytes, num_topk))
-    # a region starts 16-byte aligned (each half has one); halves are whole 4 KiB pages
-    half = -(-(rows * row + 16) // 4096) * 4096
+    # a region starts 16-byte aligned (each half has one, or two: the SDMA combine's rows, then their
+    # weights, whether or not the buffer takes SDMA); halves are whole 4 KiB pages
+    half = -(-(rows * row + 32) // 4096) * 4096
     num_bytes = DATA_OFFSET + 2 * half
     assert dispatch_v2_layout(num_bytes, hidden_bytes, num_topk, _V2_TOPK_IDX_BYTES, 0)[1] >= rows
-    assert combine_v2_layout(num_bytes, hidden_bytes, num_topk)[1] >= rows
+    for sdma in (False, True):
+        assert combine_v2_layout(num_bytes, hidden_bytes, num_topk, sdma)[1] >= rows
     return num_bytes
 
 
 class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
     """``v2``: the V2 kernels of ``intranode_v2_kernel``, direct writes into fixed slots
     instead of channel rings. Its outputs match V1's; its handles are its own (``send_head`` holds
-    stream indices, and a channel is one block, ``num_sms`` of them)."""
+    stream indices, and a channel is one block, ``num_sms`` of them). With ``sdma`` (``V2SdmaConfig``) the
+    combine's rows to the other ranks move with the SDMA engines (and the dispatch's, if it sets
+    ``dispatch_chunk_rows``), and every launch that uses them has to be on one stream
+    (``v2_sdma.V2SdmaQueues.check_stream``)."""
 
     FULL_RANK_MATRIX = True
 
-    def __init__(self, group: dist.ProcessGroup, num_nvl_bytes: int, comm_stream: torch.cuda.Stream) -> None:
+    def __init__(
+        self,
+        group: dist.ProcessGroup,
+        num_nvl_bytes: int,
+        comm_stream: torch.cuda.Stream,
+        sdma: Optional[V2SdmaConfig] = None,
+    ) -> None:
         # V2 moves rows with TDM, which gfx942 / gfx950 lack; its non-TDM path has never run there
         _check(
             default_intranode_backend() != "v1",
             f"DeepEP v2 does not run on {' / '.join(CPP_DEEPEP_ARCHS)}; "
             f"leave intranode_backend unset, which takes this GPU's '{default_intranode_backend()}'",
         )
+        self.sdma_config = checked_v2_sdma_config(sdma)
         super().__init__(group, num_nvl_bytes, comm_stream)
 
     def _init_state(self) -> None:
@@ -849,6 +865,37 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         # a combine may push into a peer's combine region only once that peer is done reducing
         # the previous combine: the notify of a dispatch in between is a barrier that ensures it
         self.combine_needs_barrier = False
+        # V2SdmaConfig: the engines carry the rows to the peers, through a pool with a queue per peer,
+        # whose address the kernels find behind the heaps in their pointer table
+        self.sdma = None
+        self.kernel_ptrs = self.buffer_ptrs
+        if self.sdma_config.enabled:
+            _check(
+                1 < self.num_ranks <= SDMA_MAX_RANKS,
+                f"DeepEP v2 SDMA takes 2 to {SDMA_MAX_RANKS} ranks (a warp of one block per peer), "
+                f"got {self.num_ranks}",
+            )
+            device = torch.cuda.current_device()
+            # an engine is chosen from the KFD nodes of both ends; and every rank has to run the same
+            # SDMA kernels, or a receiver waits for flags its peers raise elsewhere
+            mine = (kfd_node(device), tuple(self.sdma_config))
+            ranks = [None] * self.num_ranks
+            dist.all_gather_object(ranks, mine, group=self.group)
+            _check(
+                all(config == mine[1] for _, config in ranks),
+                "the DeepEP v2 SDMA settings (Buffer's v2_sdma, as (combine, dispatch) chunk rows) "
+                f"differ between ranks: {[config for _, config in ranks]}",
+            )
+            nodes = [node for node, _ in ranks]
+            # queue p serves the p-th peer: the ranks in order, without our own
+            self.sdma = v2_sdma_queues(
+                device, [nodes[p + (p >= self.rank)] for p in range(self.num_ranks - 1)]
+            )
+            queues = torch.tensor(
+                [self.sdma.device_queues], dtype=torch.int64, device=self.buffer_ptrs.device
+            )
+            self.kernel_ptrs = torch.cat([self.buffer_ptrs, queues])
+            assert self.kernel_ptrs.numel() == v2_sdma_table_words(self.num_ranks)
 
     @staticmethod
     def _check_not_capturing() -> None:
@@ -880,6 +927,12 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             (args.num_tokens + args.num_channels - 1) // args.num_channels < TAIL_DONE_BIT,
             f"V2 dispatch takes fewer than {TAIL_DONE_BIT} tokens per channel",
         )
+        if self.sdma_config.dispatch_chunk_rows:
+            self.sdma.check_stream(launch_stream)
+            # a landed count covers a source's whole stream to a rank
+            _check(
+                args.num_tokens < TAIL_DONE_BIT, f"V2 SDMA dispatch takes fewer than {TAIL_DONE_BIT} tokens"
+            )
         self.dispatch_epoch = self.dispatch_epoch % MAX_EPOCH + 1
         self.combine_needs_barrier = False
         dummy_i32 = args.rank_prefix_matrix
@@ -900,7 +953,7 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.is_token_in_rank_u8,
             args.channel_prefix_matrix,
             args.rank_prefix_matrix,
-            self.buffer_ptrs,
+            self.kernel_ptrs,
             args.num_tokens,
             args.num_worst_tokens,
             args.scale_token_stride,
@@ -915,12 +968,22 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.num_scales,
             args.topk_idx_bytes,
             self.num_nvl_bytes,
+            self.sdma_config.dispatch_chunk_rows,
             launch_stream,
         )
 
     def _launch_combine(self, args: _CombineArgs, launch_stream: torch.cuda.Stream) -> None:
         num_ranks, num_recv_tokens, num_channels = self.num_ranks, args.num_recv_tokens, args.num_channels
-        _, capacity = combine_v2_layout(self.num_nvl_bytes, args.hidden_bytes, args.num_topk)
+        chunk_rows = self.sdma_config.combine_chunk_rows
+        _, capacity = combine_v2_layout(self.num_nvl_bytes, args.hidden_bytes, args.num_topk, chunk_rows > 0)
+        if chunk_rows:
+            self.sdma.check_stream(launch_stream)
+            # a chunk's rows are one copy of i32 bytes, cut into packets
+            _check(
+                chunk_rows * args.hidden_bytes < 2**31 - SDMA_MAX_COPY_BYTES,
+                f"V2SdmaConfig.combine_chunk_rows={chunk_rows} is too large for "
+                f"{args.hidden_bytes}-byte rows",
+            )
         # a token comes back from at most every rank
         _check(
             num_recv_tokens * num_ranks <= capacity,
@@ -948,7 +1011,7 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.bias_1 if args.bias_1 is not None else args.x,
             args.rank_prefix_matrix,
             args.send_head,
-            self.buffer_ptrs,
+            self.kernel_ptrs,
             self.reduce_counter,
             args.num_tokens,
             num_recv_tokens,
@@ -963,5 +1026,6 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.bias_0 is not None,
             args.bias_1 is not None,
             self.num_nvl_bytes,
+            chunk_rows,
             launch_stream,
         )

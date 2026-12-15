@@ -100,6 +100,23 @@ See [Environment variables](../env.md):
 - `PRIMUS_TURBO_DEEPEP_DISABLE_CHEAP_FENCE`: use the full memory fence in the intranode channels.
 - `PRIMUS_TURBO_JAX_DEEPEP_MODE`: JAX launch mode.
 
+### V2 peer copies on the SDMA engines (experimental, MI455X)
+
+Off by default. `Buffer(..., v2_sdma=V2SdmaConfig())` (`primus_turbo.pytorch.deep_ep.V2SdmaConfig`;
+through `moe_dispatch` / `moe_combine`, `set_buffer_global_config(v2_sdma=...)`) makes the V2 combine
+send its rows to the other ranks with the SDMA engines instead of the CUs; with `dispatch_chunk_rows`
+set, the dispatch does too. The kernels write the copy packets into one KFD SDMA queue per peer
+themselves, so there is no host round trip.
+
+- `combine_chunk_rows` (default 1024) and `dispatch_chunk_rows` (default 0, the dispatch stays on
+  the CUs) are the rows per completion fence: a receiver sees a peer's rows a chunk at a time. Small
+  chunks mean more fences and a slower kernel. The combine alone, at the default chunk, is the
+  recommended setting.
+- gfx1250 builds only: the queues are created through the KFD thunk that these builds link for
+  ZeroEP. Elsewhere, or on a buffer that does not run `v2`, `v2_sdma` raises.
+- Every rank passes the same config, and the calls that use the queues come from one stream; see
+  [Known limitations](#known-limitations).
+
 ## Performance
 
 Against the RCCL all-to-all of Megatron's alltoall token dispatcher, which sends a token once per
@@ -167,8 +184,16 @@ training-step gain not recorded yet.
 - V2 (MI455X), token counts that change per step without a known maximum (packed THD sequences,
   dynamic context parallelism): the buffer holds whole batches, and a larger dispatch grows it only
   once every rank of the group grows it.
+- V2 SDMA peer copies (`v2_sdma`), which are experimental:
+  - Every DeepEP call of a process that uses the queues has to come from one stream: the queues
+    have one producer each, and a launch from another stream raises. A second buffer has a comm
+    stream of its own, so with `moe_dispatch` set `num_max_tokens_per_rank` to the largest dispatch
+    (the buffer is then made once), or set `PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM=1`.
+  - Every rank passes the same config: a buffer whose ranks pass different configs raises when it
+    is made, and one that passes a config on only some ranks hangs there.
+  - Here the way out is to leave `v2_sdma` unset.
 
-In these cases use the all-to-all (RCCL) token dispatcher; in Primus, `use_turbo_deepep: false`.
+In the other cases use the all-to-all (RCCL) token dispatcher; in Primus, `use_turbo_deepep: false`.
 
 ## Further reading
 
