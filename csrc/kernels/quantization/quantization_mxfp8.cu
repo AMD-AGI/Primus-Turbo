@@ -433,7 +433,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_kernel(
                     if (global_row < M) {
                         if (global_col < N_pad) {
                             if (shuffle_out) {
-                                int shuffled_index = compute_shuffled_index<OType>(
+                                int64_t shuffled_index = compute_shuffled_index<OType>(
                                     global_row, global_col, output_packed_stride);
                                 *reinterpret_cast<uint32_t *>(out_fp8 + shuffled_index) = fp8x4;
                             } else {
@@ -487,7 +487,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_kernel(
                     if (global_col < N) {
                         if (global_row_base < M_pad) {
                             if (shuffle_out) {
-                                int shuffled_index = compute_shuffled_index<OType>(
+                                int64_t shuffled_index = compute_shuffled_index<OType>(
                                     global_col, global_row_base, output_packed_stride);
                                 *reinterpret_cast<uint32_t *>(out_fp8 + shuffled_index) = fp8x4;
                             } else {
@@ -750,7 +750,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_kern
 
                     if (global_col < N_pad) {
                         if (shuffle_rowwise) {
-                            int shuffled_idx =
+                            int64_t shuffled_idx =
                                 compute_shuffled_index<OType>(global_row, global_col, K_packed);
                             *reinterpret_cast<uint32_t *>(rowwise_fp8 + shuffled_idx) = fp8x4;
                         } else {
@@ -871,7 +871,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp8_dual_kern
 
                     if (global_row_base < M_pad) {
                         if (shuffle_colwise) {
-                            int shuffled_idx = compute_shuffled_index<OType>(
+                            int64_t shuffled_idx = compute_shuffled_index<OType>(
                                 global_col, global_row_base, M_packed);
                             *reinterpret_cast<uint32_t *>(colwise_fp8 + shuffled_idx) = fp8x4;
                         } else {
@@ -1197,7 +1197,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void grouped_quantize_mxfp8_k
                                                 (static_cast<int64_t>(global_row) - group_offs_pad);
                         if (global_col < N_pad) {
                             if (shuffle_out) {
-                                int shuffled_index = compute_shuffled_index<OType>(
+                                int64_t shuffled_index = compute_shuffled_index<OType>(
                                     static_cast<int>(row_out), global_col, output_packed_stride);
                                 *reinterpret_cast<uint32_t *>(out_fp8 + shuffled_index) = fp8x4;
                             } else {
@@ -1234,7 +1234,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void grouped_quantize_mxfp8_k
                     if (global_col < N) {
                         if (global_row_base < M_pad) {
                             if (shuffle_out) {
-                                int shuffled_index = compute_shuffled_index<OType>(
+                                int64_t shuffled_index = compute_shuffled_index<OType>(
                                     global_col, global_row_base, output_packed_stride);
                                 *reinterpret_cast<uint32_t *>(out_fp8 + shuffled_index) = fp8x4;
                             } else {
@@ -1507,7 +1507,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void grouped_quantize_mxfp8_d
 
                     if (global_col < N_pad) {
                         if (shuffle_rowwise) {
-                            int shuffled_idx = compute_shuffled_index<OType>(
+                            int64_t shuffled_idx = compute_shuffled_index<OType>(
                                 static_cast<int>(row_out), global_col, K_packed);
                             *reinterpret_cast<uint32_t *>(rowwise_fp8 + shuffled_idx) = fp8x4;
                         } else {
@@ -1622,7 +1622,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void grouped_quantize_mxfp8_d
 
                     if (global_row_base < M_pad) {
                         if (shuffle_colwise) {
-                            int shuffled_idx = compute_shuffled_index<OType>(
+                            int64_t shuffled_idx = compute_shuffled_index<OType>(
                                 global_col, global_row_base, M_packed);
                             *reinterpret_cast<uint32_t *>(colwise_fp8 + shuffled_idx) = fp8x4;
                         } else {
