@@ -41,11 +41,35 @@ _AMAX_FWD_NUM_WARPS, _AMAX_FWD_BLOCK_N = 4, 1024
 
 
 @functools.lru_cache(maxsize=None)
-def _amax_num_programs(device: torch.device) -> int:
+def _amax_num_programs_on(index: int) -> int:
     return min(
         AMAX_PARTIALS_MAX,
-        torch.cuda.get_device_properties(device).multi_processor_count * _AMAX_PROGRAMS_PER_CU,
+        torch.cuda.get_device_properties(index).multi_processor_count * _AMAX_PROGRAMS_PER_CU,
     )
+
+
+def _amax_num_programs(device: torch.device) -> int:
+    return _amax_num_programs_on(device.index if device.index is not None else torch.cuda.current_device())
+
+
+def _check_amax_inputs(x: torch.Tensor, probs: torch.Tensor, row_mask: torch.Tensor) -> None:
+    """The checks ``GLUWithProbs`` makes before the kernels, for the entry points that skip it."""
+    if x.dim() != 2 or x.size(1) % 2 or x.stride(1) != 1:
+        raise ValueError(
+            f"x must be 2-D with an even, unit-stride last dim, got {tuple(x.shape)} {x.stride()}"
+        )
+    if probs.dtype != torch.float32 or probs.dim() != 1 or probs.numel() != x.size(0):
+        raise ValueError(
+            f"probs must be 1-D float32 with x's {x.size(0)} rows, got {probs.dtype} {tuple(probs.shape)}"
+        )
+    if (
+        row_mask is None
+        or not row_mask.is_cuda
+        or row_mask.dtype != torch.int64
+        or row_mask.dim() != 1
+        or row_mask.numel() != x.size(0)
+    ):
+        raise ValueError("row_mask must be a 1-D int64 CUDA tensor with one entry per row of x")
 
 
 def swiglu_fwd_with_probs(
@@ -93,7 +117,6 @@ def swiglu_fwd_with_probs(
             HIDDEN_SIZE=double_hidden_size // 2,
             BLOCK_N=_with_mask_block_n(double_hidden_size // 2),
             HAS_CLAMP=has_clamp,
-            amax_ptr=None,
             num_warps=_WITH_MASK_NUM_WARPS,
         )
 
@@ -133,7 +156,7 @@ def swiglu_bwd_with_probs(
             HAS_CLAMP=has_clamp,
         )
     else:
-        assert row_mask.is_cuda, "tokens_per_expert must be a CUDA tensor"
+        assert row_mask.is_cuda, "row_mask must be a CUDA tensor"
 
         grid = (_with_mask_num_programs(x.device),)
         swiglu_with_mask_bwd_kernel[grid](
@@ -153,7 +176,6 @@ def swiglu_bwd_with_probs(
             HIDDEN_SIZE=hidden_size,
             BLOCK_N=_with_mask_block_n(hidden_size),
             HAS_CLAMP=has_clamp,
-            amax_ptr=None,
             num_warps=_WITH_MASK_NUM_WARPS,
         )
 
@@ -173,13 +195,14 @@ def swiglu_fwd_with_probs_amax(
     ``AMAX_PARTIALS_MAX`` non-negative values whose max is the abs-max of those rows of ``out``, after rounding to
     its dtype. Pass it as ``amax_partials`` to ``quantize_fp8_tensorwise_pad_impl`` to cast ``out`` to FP8
     without reading it again for its scale: a max is exact and order-independent, so when the mask keeps every
-    row, the scale and the FP8 bytes are bitwise those of the cast that reads ``out``. Rows the mask skips are
-    not written (as with :func:`swiglu_fwd_with_probs`) and not counted, so with such rows the scale covers the
-    written rows only, where a cast that reads ``out`` would also read whatever those rows hold.
+    row and the values are finite, the scale and the FP8 bytes are bitwise those of the cast that reads ``out``.
+    Rows the mask skips are not written (as with :func:`swiglu_fwd_with_probs`) and not counted: with such rows
+    the scale covers the written rows only, and a cast of the whole of ``out`` would also convert whatever the
+    unwritten rows hold. Cast only the written rows, or keep every row (exact token counts).
     """
+    _check_amax_inputs(x, probs, row_mask)
     num_tokens, double_hidden_size = x.size()
     hidden_size = double_hidden_size // 2
-    assert row_mask is not None and row_mask.is_cuda, "row_mask must be a CUDA tensor"
 
     probs = probs.unsqueeze(-1)
     out = torch.empty(num_tokens, hidden_size, dtype=x.dtype, device=x.device)
@@ -190,7 +213,6 @@ def swiglu_fwd_with_probs_amax(
         probs,
         row_mask,
         out,
-        amax,
         num_tokens=num_tokens,
         stride_x_token=x.stride(0),
         stride_probs_token=probs.stride(0),
@@ -200,6 +222,7 @@ def swiglu_fwd_with_probs_amax(
         BLOCK_N=min(_AMAX_FWD_BLOCK_N, triton.next_power_of_2(hidden_size)),
         HAS_CLAMP=clamp_limit is not None,
         STORE_AMAX=True,
+        amax_ptr=amax,
         num_warps=_AMAX_FWD_NUM_WARPS,
     )
     return out, amax
@@ -214,12 +237,14 @@ def swiglu_bwd_with_probs_amax(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """:func:`swiglu_bwd_with_probs` with a row mask, which also returns the abs-max partials of the input gradient.
 
-    Returns ``(grad_x, grad_probs, amax_partials)``; ``grad_x`` and ``grad_probs`` are bitwise those of
-    :func:`swiglu_bwd_with_probs`, and ``amax_partials`` covers ``grad_x``'s rows that ``row_mask`` keeps, as in
-    :func:`swiglu_fwd_with_probs_amax`.
+    Returns ``(grad_x, grad_probs, amax_partials)``. ``grad_probs`` and the rows of ``grad_x`` that ``row_mask``
+    keeps are bitwise those of :func:`swiglu_bwd_with_probs` (the other rows of ``grad_x`` are not written), and
+    ``amax_partials`` covers the kept rows, with the same caveats as :func:`swiglu_fwd_with_probs_amax`.
     """
+    _check_amax_inputs(x, probs, row_mask)
+    if grad_out.shape != (x.size(0), x.size(1) // 2) or grad_out.stride(1) != 1:
+        raise ValueError(f"grad_out must be [{x.size(0)}, {x.size(1) // 2}] with a unit-stride last dim")
     num_tokens, hidden_size = grad_out.size()
-    assert row_mask is not None and row_mask.is_cuda, "row_mask must be a CUDA tensor"
 
     grad_x = torch.empty_like(x)
     grad_probs = torch.empty_like(probs)
@@ -232,7 +257,6 @@ def swiglu_bwd_with_probs_amax(
         row_mask,
         grad_x,
         grad_probs,
-        amax,
         num_tokens=num_tokens,
         stride_grad_out_token=grad_out.stride(0),
         stride_x_token=x.stride(0),
@@ -244,6 +268,7 @@ def swiglu_bwd_with_probs_amax(
         BLOCK_N=_with_mask_block_n(hidden_size),
         HAS_CLAMP=clamp_limit is not None,
         STORE_AMAX=True,
+        amax_ptr=amax,
         num_warps=_WITH_MASK_NUM_WARPS,
     )
     return grad_x, grad_probs, amax

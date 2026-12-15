@@ -27,36 +27,58 @@ from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
-def _inputs(counts, ffn, pad_rows=0, seed=0):
+def _inputs(counts, ffn, pad_rows=0, interleave=False, seed=0):
+    """Rows the mask skips hold values a thousand times larger, so counting them would show in the amax."""
     torch.manual_seed(seed)
     rows = sum(counts) + pad_rows
     x = torch.randn(rows, 2 * ffn, device="cuda", dtype=torch.bfloat16)
     probs = torch.rand(rows, device="cuda", dtype=torch.float32)
     row_mask = torch.zeros(rows, device="cuda", dtype=torch.int64)
-    row_mask[: sum(counts)] = 1
+    kept = torch.randperm(rows, device="cuda")[: sum(counts)] if interleave else torch.arange(sum(counts))
+    row_mask[kept] = 1
+    x[row_mask == 0] *= 1000
     return x, probs, row_mask
 
 
 @pytest.mark.parametrize("ffn", [2880, 14336])
 @pytest.mark.parametrize("clamp", [None, 7.0])
-@pytest.mark.parametrize("counts, pad_rows", [([700, 0, 333, 1024], 0), ([1, 2, 3, 4], 0), ([300, 211], 77)])
-def test_amax_kernels_store_the_same_values(ffn, clamp, counts, pad_rows):
-    x, probs, row_mask = _inputs(counts, ffn, pad_rows)
-    n = sum(counts)
+@pytest.mark.parametrize(
+    "counts, pad_rows, interleave",
+    [
+        ([700, 0, 333, 1024], 0, False),
+        ([1, 2, 3, 4], 0, False),
+        ([300, 211], 77, False),
+        ([300, 211], 77, True),
+    ],
+)
+def test_amax_kernels_store_the_same_values(ffn, clamp, counts, pad_rows, interleave):
+    x, probs, row_mask = _inputs(counts, ffn, pad_rows, interleave)
+    kept = row_mask.bool()
 
     ref = swiglu_fwd_with_probs(x, probs, row_mask, clamp)
     out, amax = swiglu_fwd_with_probs_amax(x, probs, row_mask, clamp)
-    assert torch.equal(out[:n], ref[:n])
+    assert torch.equal(out[kept], ref[kept])
     assert amax.dtype == torch.float32 and 1 <= amax.numel() <= AMAX_PARTIALS_MAX
     assert bool((amax >= 0).all())
-    assert amax.max() == ref[:n].abs().max().float()
+    assert amax.max() == ref[kept].abs().max().float()
 
     grad = torch.randn_like(ref)
+    grad[~kept] *= 1000
     ref_gx, ref_gp = swiglu_bwd_with_probs(grad, x, probs, row_mask, clamp)
     gx, gp, gamax = swiglu_bwd_with_probs_amax(grad, x, probs, row_mask, clamp)
-    assert torch.equal(gx[:n], ref_gx[:n])
+    assert torch.equal(gx[kept], ref_gx[kept])
     assert torch.equal(gp, ref_gp)
-    assert gamax.max() == ref_gx[:n].abs().max().float()
+    assert gamax.max() == ref_gx[kept].abs().max().float()
+
+
+def test_amax_entry_points_check_their_inputs():
+    x, probs, row_mask = _inputs([64], 2880)
+    with pytest.raises(ValueError):
+        swiglu_fwd_with_probs_amax(x, probs, row_mask.int())
+    with pytest.raises(ValueError):
+        swiglu_fwd_with_probs_amax(x[:, :-1], probs, row_mask)
+    with pytest.raises(ValueError):
+        swiglu_bwd_with_probs_amax(torch.zeros(64, 2879, device="cuda", dtype=x.dtype), x, probs, row_mask)
 
 
 @pytest.mark.parametrize("dtype", [float8_e4m3, float8_e5m2])
