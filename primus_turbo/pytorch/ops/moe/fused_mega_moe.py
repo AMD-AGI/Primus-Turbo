@@ -49,6 +49,7 @@ from torch.distributed import ProcessGroup
 from primus_turbo.flydsl.mega.bf16.dispatch_prologue_kernel import DispatchHandle
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
 from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.deferred_wgrad import refuse_wgrad_sink
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.fused_mega_moe import (
     fused_mega_moe_backward_impl,
@@ -176,6 +177,12 @@ class FusedMegaMoEFunction(torch.autograd.Function):
             )
 
 
+_WGRAD_SINK_REASON = (
+    "the mega-MoE backward re-dispatches x across ranks for dW1 through a symmetric buffer that the next call "
+    "reuses, so the weight gradient cannot run later"
+)
+
+
 def fused_mega_moe(
     group: ProcessGroup,
     x: torch.Tensor,
@@ -184,11 +191,16 @@ def fused_mega_moe(
     w1: torch.Tensor,
     w2: torch.Tensor,
     activation: Optional[GLUActivation] = None,
+    *,
+    wgrad_sink=None,
 ) -> torch.Tensor:
     """One fully fused mega MoE forward; the symmetric buffer is fetched (and cached) internally.
 
     ``activation`` is the gated activation between the two GEMMs; ``None`` is SiLU-SwiGLU.
+    ``wgrad_sink`` is refused (``ValueError``): the fused backward re-dispatches x across ranks for dW1, so the
+    weight gradient cannot be deferred.
     """
+    refuse_wgrad_sink(wgrad_sink, op="fused_mega_moe", reason=_WGRAD_SINK_REASON)
     return FusedMegaMoEFunction.apply(x, topk_idx, topk_weights, w1, w2, group, activation)
 
 
@@ -381,13 +393,18 @@ def fused_mega_moe_stage1(
     w1: torch.Tensor,
     group: ProcessGroup,
     fuse_wgrad_accum_pattern: Optional[str] = None,
+    *,
+    wgrad_sink=None,
 ):
     """Stage1 gate-up. Returns ``(l1_out, dispatch_weights, handle)`` to feed stage2.
+
+    ``wgrad_sink`` is refused (``ValueError``): dW1 re-dispatches x across ranks, so it cannot be deferred.
 
     ``dispatch_weights`` and ``handle`` are opaque forward state; pass them straight into
     :func:`fused_mega_moe_stage2`. ``fuse_wgrad_accum_pattern="megatron"`` accumulates dW1 into
     ``w1.main_grad`` (see the module docstring).
     """
+    refuse_wgrad_sink(wgrad_sink, op="fused_mega_moe_stage1", reason=_WGRAD_SINK_REASON)
     l1_out, dispatch_weights, *handle = FusedMegaMoEStage1Function.apply(
         x, topk_idx, topk_weights, w1, group, fuse_wgrad_accum_pattern
     )
@@ -406,6 +423,8 @@ def fused_mega_moe_stage2(
     fc1_bias: Optional[torch.Tensor] = None,
     fc2_bias: Optional[torch.Tensor] = None,
     fuse_wgrad_accum_pattern: Optional[str] = None,
+    *,
+    wgrad_sink=None,
 ) -> torch.Tensor:
     """Stage2 gate-down. Consumes stage1's ``(l1_out, dispatch_weights, handle)``; returns y.
 
@@ -416,6 +435,7 @@ def fused_mega_moe_stage2(
     ``fuse_wgrad_accum_pattern="megatron"`` accumulates dW2 into ``w2.main_grad`` (see the module
     docstring).
     """
+    refuse_wgrad_sink(wgrad_sink, op="fused_mega_moe_stage2", reason=_WGRAD_SINK_REASON)
     # topk_weights stays for API compatibility; stage2 gets the routing weights through dispatch_weights
     return FusedMegaMoEStage2Function.apply(
         l1_out,

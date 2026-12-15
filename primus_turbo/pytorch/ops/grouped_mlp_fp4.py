@@ -16,11 +16,16 @@ wgrad operands only, and every GEMM is NT.
          wgrad              : the col-wise (rht=T) operands, contract M
 """
 
+from functools import partial
 from typing import Optional, Union
 
 import torch
 
 from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.deferred_wgrad import (
+    WgradDefer,
+    prepare_wgrad_sink_group,
+)
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
     Float4QuantConfig,
@@ -153,6 +158,14 @@ def _quantize_weight(
     return w.qdata, w.scale_inv, w_t.qdata, w_t.scale_inv
 
 
+def _wgrad_w1_w2(w1_fn, w2_fn, n_w1: int, *operands):
+    """The body of a deferred MLP wgrad task: ``operands`` are w1's operands, then w2's. dW2 runs first, as in the
+    immediate backward; returns ``(dW1, dW2)``, the order of the task's parameters."""
+    grad_w2 = w2_fn(*operands[n_w1:])
+    grad_w1 = w1_fn(*operands[:n_w1])
+    return grad_w1, grad_w2
+
+
 class FP4GroupedMLPMXFunc(torch.autograd.Function):
     """MXFP4 grouped MoE MLP autograd (MX_BLOCKWISE, NT-only, FlyDSL backend)."""
 
@@ -176,6 +189,7 @@ class FP4GroupedMLPMXFunc(torch.autograd.Function):
         config: Float4QuantConfig,
         num_cu: int | None,
         fuse_wgrad_accum_pattern: Union[None, str] = None,
+        defer: Optional[WgradDefer] = None,
     ):
         clamp_limit = _check_activation(activation, clamp_limit)
         # MXFP4 has no non-NT layout, so the weights can only be given as
@@ -209,6 +223,11 @@ class FP4GroupedMLPMXFunc(torch.autograd.Function):
         x_scaling_recipe = ScalingRecipe()
         x_t_scaling_recipe = ScalingRecipe(use_rht=True)
         _seam = _lookup_permuted_activation_seam(x, include_plan=True)
+        if defer is not None and _seam is not None:
+            raise ValueError(
+                "grouped_mlp_fp4: wgrad_sink is not supported with a lazy permuted activation (the "
+                "gather / backward-gather handoff is not validated for a deferred weight gradient)"
+            )
         ctx.backward_gather_plan = None
         if _seam is not None:
             # H1 fusion hit: x is a lazy placeholder for the permuted activation.
@@ -327,6 +346,7 @@ class FP4GroupedMLPMXFunc(torch.autograd.Function):
         # the version counter saved tensors are checked against.
         ctx.w1_main_grad = w1_main_grad
         ctx.w2_main_grad = w2_main_grad
+        ctx.defer = defer  # set: dW1 and dW2 are handed to defer.sink as one task, not computed in backward
         enroll_backward_gather_output(out, ctx.backward_gather_plan, ctx)
         return out
 
@@ -373,18 +393,18 @@ class FP4GroupedMLPMXFunc(torch.autograd.Function):
         )
 
         # grad_w2 = gradO_col(rht=T) @ act_col(rht=T)^T, contracting M.
-        grad_w2 = _wgrad_grouped_gemm_fp4_impl_wrapper(
-            go_col,
-            act_col,
-            go_col_scale,
-            act_col_scale,
-            go_lens_col,
-            go_offs_col,
-            ctx.out_dtype,
-            ctx.num_cu,
-            ctx.fuse_w2_accum,
-            ctx.w2_main_grad,
+        wgrad_w2 = partial(
+            _wgrad_grouped_gemm_fp4_impl_wrapper,
+            out_dtype=ctx.out_dtype,
+            num_cu=ctx.num_cu,
+            inplace_add_to_out=False,
+            out=None,
         )
+        w2_operands = (go_col, act_col, go_col_scale, act_col_scale, go_lens_col, go_offs_col)
+        if ctx.defer is None:
+            grad_w2 = wgrad_w2(*w2_operands, inplace_add_to_out=ctx.fuse_w2_accum, out=ctx.w2_main_grad)
+        else:
+            grad_w2 = None  # deferred with dW1, below
 
         # dgrad against w2_col, contracting K_out; the epilogue turns it into the
         # pre-activation gradient and quantizes that, so neither the gradient wrt act
@@ -430,18 +450,23 @@ class FP4GroupedMLPMXFunc(torch.autograd.Function):
         )
 
         # grad_w1 = grad_l1_col(rht=T) @ x_col(rht=T)^T, contracting M.
-        grad_w1 = _wgrad_grouped_gemm_fp4_impl_wrapper(
-            gl_col,
-            x_col,
-            gl_col_scale,
-            x_col_scale,
-            gl_lens_col,
-            gl_offs_col,
-            ctx.out_dtype,
-            ctx.num_cu,
-            ctx.fuse_w1_accum,
-            ctx.w1_main_grad,
+        wgrad_w1 = partial(
+            _wgrad_grouped_gemm_fp4_impl_wrapper,
+            out_dtype=ctx.out_dtype,
+            num_cu=ctx.num_cu,
+            inplace_add_to_out=False,
+            out=None,
         )
+        w1_operands = (gl_col, x_col, gl_col_scale, x_col_scale, gl_lens_col, gl_offs_col)
+        if ctx.defer is None:
+            grad_w1 = wgrad_w1(*w1_operands, inplace_add_to_out=ctx.fuse_w1_accum, out=ctx.w1_main_grad)
+        else:
+            ctx.defer.push(
+                partial(_wgrad_w1_w2, wgrad_w1, wgrad_w2, len(w1_operands)),
+                (*w1_operands, *w2_operands),
+                f"grouped_mlp_fp4 grad_out{tuple(grad_out.shape)}",
+            )
+            grad_w1 = None
 
         return (
             grad_x,  # x
@@ -461,6 +486,7 @@ class FP4GroupedMLPMXFunc(torch.autograd.Function):
             None,  # config
             None,  # num_cu
             None,  # fuse_wgrad_accum_pattern
+            None,  # defer
         )
 
 
@@ -487,6 +513,8 @@ def grouped_mlp_fp4(
     fuse_wgrad_accum_pattern: Union[None, str] = None,
     activation: Union[None, str] = None,
     clamp_limit: Union[None, float] = None,
+    *,
+    wgrad_sink=None,
 ) -> torch.Tensor:
     """MoE expert MLP in MXFP4: ``fc2(f(gate) * up * probs)`` over ``group_lens``.
 
@@ -508,6 +536,14 @@ def grouped_mlp_fp4(
         clamp_limit: DeepSeek-V4's pre-multiplication clamp bound ``L``, or None for no
             clamp. With it the activation is ``f(min(gate, L)) * clamp(up, -L, L)``,
             whose backward is straight-through.
+        wgrad_sink: Defers the weight gradients (keyword-only). An object with ``push(task)``: backward then
+            computes dX and grad_probs as usual (the stochastic-rounding quantizations of grad_out and of the
+            pre-activation gradient stay there, so the seed stream is unchanged) but, instead of dW1 and dW2,
+            pushes one :class:`~primus_turbo.pytorch.core.deferred_wgrad.WgradTask` for both stacked weights
+            (its ``params`` are ``(w1, w2)``, ``compute()`` returns ``(dW1, dW2)``) and returns no gradient for
+            them. ``w1`` and ``w2`` must be leaf ``Parameter`` s that both require grad (or neither), not
+            quantized tensors or pairs; not combinable with ``fuse_wgrad_accum_pattern``; not supported with a
+            lazy permuted activation. Defaults to None: the ordinary autograd path, unchanged.
 
     Returns:
         [total_m, K_out] in ``out_dtype``.
@@ -546,6 +582,17 @@ def grouped_mlp_fp4(
         assert w1_data.dtype == w2_data.dtype, "w1 and w2 must have the same dtype"
         out_dtype = torch.promote_types(x_data.dtype, w1_data.dtype)
 
+    defer = None
+    if wgrad_sink is not None:
+        (w1_data, w2_data), defer = prepare_wgrad_sink_group(
+            wgrad_sink,
+            (w1_data, w2_data),
+            op="grouped_mlp_fp4",
+            fuse_bgrad_accum_pattern=fuse_wgrad_accum_pattern,
+            quantized_weight=any(isinstance(w, (QuantizedTensor, QuantizedTensorPair)) for w in (w1, w2)),
+            fuse_name="fuse_wgrad_accum_pattern",
+        )
+
     if config.granularity != ScalingGranularity.MX_BLOCKWISE:
         raise ValueError(f"Unsupported FP4 ScalingGranularity: {config.granularity}")
 
@@ -567,4 +614,5 @@ def grouped_mlp_fp4(
         config,
         num_cu,
         fuse_wgrad_accum_pattern,
+        defer,
     )
