@@ -19,7 +19,15 @@ from typing import Any, Callable, Optional, Protocol, Tuple, Union, runtime_chec
 
 import torch
 
-__all__ = ["WgradTask", "WgradSink", "WgradDefer", "check_wgrad_sink_call", "prepare_wgrad_sink"]
+__all__ = [
+    "WgradTask",
+    "WgradSink",
+    "WgradDefer",
+    "check_wgrad_sink_call",
+    "prepare_wgrad_sink",
+    "prepare_wgrad_sink_group",
+    "refuse_wgrad_sink",
+]
 
 
 def _storage_key(t: torch.Tensor) -> Tuple[int, int]:
@@ -45,6 +53,8 @@ class WgradTask:
       ``compute()``: the version-counter check only sees in-place writes that go through autograd (an
       optimizer step, ``add_``); it does not see c10d collectives into a reused buffer, ``out=`` / raw
       ``data_ptr`` kernels, or ``.data`` swaps. The task keeps the tensors alive, it does not copy them.
+      The grouped ops also hold ``group_lens`` / ``group_offs``: pass tensors that are not rewritten before the
+      task runs (a router's fresh per-micro-batch counts are; a counts buffer reused in place is not).
     - ``compute()`` runs once per task; a second call raises (a cached dW would keep a weight-sized tensor
       alive, and a second accumulation would be a bug).
     - A weight used by tasks and by ordinary (sink-less) calls in one backward gets its post-accumulate-grad
@@ -135,17 +145,22 @@ class WgradSink(Protocol):
 
 
 class WgradDefer:
-    """What a Function keeps when its weight gradient is deferred: the sink and the real parameter.
+    """What a Function keeps when its weight gradient is deferred: the sink and the real parameter(s).
 
     The Function itself is applied to ``param.detach()``, so the parameter has no edge in the backward graph and
-    no gradient accumulator runs there; the executor feeds the gradient to the parameter later.
+    no gradient accumulator runs there; the executor feeds the gradient to the parameter later. A fused MLP
+    owns two parameters (``w1``, ``w2``) and pushes one task for both.
     """
 
-    __slots__ = ("sink", "param")
+    __slots__ = ("sink", "params")
 
-    def __init__(self, sink: WgradSink, param: torch.nn.Parameter):
+    def __init__(self, sink: WgradSink, param: torch.nn.Parameter, *more: torch.nn.Parameter):
         self.sink = sink
-        self.param = param
+        self.params = (param, *more)
+
+    @property
+    def param(self) -> torch.nn.Parameter:
+        return self.params[0]
 
     def check_alias(self, alias: torch.Tensor) -> None:
         """Backward of a call that saved ``alias`` (a ``detach()`` of the parameter): refuse if the parameter
@@ -161,7 +176,13 @@ class WgradDefer:
         """Called in backward: wrap the dW computation in a task and give it to the sink."""
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise RuntimeError("deferred wgrad: a task cannot be pushed while a CUDA graph is being captured")
-        self.sink.push(WgradTask((self.param,), fn, operands, label))
+        self.sink.push(WgradTask(self.params, fn, operands, label))
+
+
+def refuse_wgrad_sink(wgrad_sink: Any, *, op: str, reason: str) -> None:
+    """``ValueError`` when an op that cannot defer its weight gradient is given a sink."""
+    if wgrad_sink is not None:
+        raise ValueError(f"{op}: wgrad_sink is not supported: {reason}")
 
 
 def check_wgrad_sink_call(
@@ -171,6 +192,7 @@ def check_wgrad_sink_call(
     op: str,
     fuse_bgrad_accum_pattern: Optional[str] = None,
     quantized_weight: bool = False,
+    fuse_name: str = "fuse_bgrad_accum_pattern",
 ) -> None:
     """Refuse, before anything is quantized or flagged, a call whose weight gradient cannot be deferred.
 
@@ -180,7 +202,7 @@ def check_wgrad_sink_call(
         raise ValueError(f"{op}: wgrad_sink must have a push(task) method, got {type(wgrad_sink).__name__}")
     if fuse_bgrad_accum_pattern is not None:
         raise ValueError(
-            f"{op}: wgrad_sink cannot be combined with fuse_bgrad_accum_pattern (the fused wgrad writes "
+            f"{op}: wgrad_sink cannot be combined with {fuse_name} (the fused wgrad writes "
             "main_grad inside the backward)"
         )
     if quantized_weight:
@@ -206,6 +228,7 @@ def prepare_wgrad_sink(
     op: str,
     fuse_bgrad_accum_pattern: Optional[str] = None,
     quantized_weight: bool = False,
+    fuse_name: str = "fuse_bgrad_accum_pattern",
 ) -> Tuple[torch.Tensor, Optional[WgradDefer]]:
     """Validate a ``wgrad_sink`` call and return ``(weight to apply the Function to, WgradDefer or None)``.
 
@@ -223,7 +246,38 @@ def prepare_wgrad_sink(
         op=op,
         fuse_bgrad_accum_pattern=fuse_bgrad_accum_pattern,
         quantized_weight=quantized_weight,
+        fuse_name=fuse_name,
     )
     if not (torch.is_grad_enabled() and b.requires_grad):
         return b, None
     return b.detach().requires_grad_(True), WgradDefer(wgrad_sink, b)
+
+
+def prepare_wgrad_sink_group(
+    wgrad_sink: Any,
+    weights: Tuple[torch.Tensor, ...],
+    *,
+    op: str,
+    fuse_bgrad_accum_pattern: Optional[str] = None,
+    quantized_weight: bool = False,
+    fuse_name: str = "fuse_bgrad_accum_pattern",
+) -> Tuple[Tuple[torch.Tensor, ...], Optional[WgradDefer]]:
+    """:func:`prepare_wgrad_sink` for an op with several weights (a fused MLP: ``w1``, ``w2``) that pushes one
+    task for all of them. Either every weight gets a gradient or none does; a mix is refused."""
+    if wgrad_sink is None:
+        return tuple(weights), None
+    for w in weights:
+        check_wgrad_sink_call(
+            wgrad_sink,
+            w,
+            op=op,
+            fuse_bgrad_accum_pattern=fuse_bgrad_accum_pattern,
+            quantized_weight=quantized_weight,
+            fuse_name=fuse_name,
+        )
+    wants = [torch.is_grad_enabled() and w.requires_grad for w in weights]
+    if not any(wants):
+        return tuple(weights), None
+    if not all(wants):
+        raise ValueError(f"{op}: wgrad_sink needs every weight to require grad, or none of them")
+    return tuple(w.detach().requires_grad_(True) for w in weights), WgradDefer(wgrad_sink, *weights)
