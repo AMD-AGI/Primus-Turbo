@@ -72,16 +72,16 @@ def _wcache_on() -> bool:
     return os.environ.get("PRIMUS_TURBO_MXFP8_WCACHE", "0").strip().lower() in ("1", "true")
 
 
-def quant_weight(b: torch.Tensor, dtype):
-    """(w [N,K], w_sc, wt [K,N], wt_sc) MX copies of weight b, cached per weight version."""
+def quant_weight(b: torch.Tensor, dtype, nb=None):
+    """(w [N,K], w_sc, wt [K,N], wt_sc) MX copies of weight b, cached per weight version (and sign arguments nb)."""
     from primus_turbo.gluon.quantization.quant_mxfp8_dual_kernel import mx_quant_dual
 
-    key = (b.data_ptr(), tuple(b.shape), b._version, dtype)
+    key = (b.data_ptr(), tuple(b.shape), b._version, dtype, tuple(sorted(nb.items())) if nb else None)
     if _wcache_on():
         c = getattr(b, "_primus_mxfp8_cache", None)
         if c is not None and c[0] == key:
             return c[1]
-    out = mx_quant_dual(b.detach(), dtype)
+    out = mx_quant_dual(b.detach(), dtype, nb=nb)
     if _wcache_on():
         try:
             b._primus_mxfp8_cache = (key, out)
@@ -103,9 +103,28 @@ class MXFP8GemmGfx1250Function(torch.autograd.Function):
         from primus_turbo.pytorch.ops import scheme2 as _s2
 
         _s2.set_type("fwd", "dense_mx")
-        a_row, a_sc, a_t, a_tsc = mx_quant_dual(a, fp8_dtype)
-        w, w_sc, wt, wt_sc = quant_weight(b, fp8_dtype)
+        _nba = _nbw = _nbt = None
+        if _s2.FUSED and (_s2.DENSE_ROWS or _s2.DENSE_ALT):  # sign-scheme fused S3: signs written by the quantizers
+            _R, _A = _s2.DENSE_ROWS, _s2.DENSE_ALT
+            _s2.dense_mb_fwd()
+            _c = _s2.peek_call()
+            _pr = _s2.dense_bwd_calls(_c)  # predicted (dgrad, wgrad) calls of this GEMM
+            _ka = _s2.key(_c, "A")
+            _kw = _s2.key(_pr[1], "B") if _pr else None  # a^T = wgrad B operand
+            _kb = _s2.fwd_bkeys(_c, _pr, _R)[0]  # W = fwd B operand
+            _kd = _s2.key(_pr[0], "B", weight=True) if _pr else None  # W^T = dgrad B operand
+            _th = bool(_R and _pr)
+            _nba = _s2.mxq_nb(_ka, _R, _A, _kw, _th, False)
+            _nbw = _s2.mxq_nb(_kb, _R, False, _kd, _th, False)
+            _nbt = ((_s2.tag(_ka, _R, _A), _s2.tag(_kb, _R, False)),
+                    (_s2.tag(_kw, _th, False), _s2.tag(_kd, _th, False)))
+        a_row, a_sc, a_t, a_tsc = mx_quant_dual(a, fp8_dtype, nb=_nba)
+        w, w_sc, wt, wt_sc = quant_weight(b, fp8_dtype, nb=_nbw)
+        if _nbt is not None:
+            _s2.PRESIGNED[0] = _nbt[0]
         out = g.gemm_nt(a_row, w, a_sc, w_sc, out_dtype)
+        assert _s2.PRESIGNED[0] is None, "numbug fused S3: fwd presigned operands not consumed"
+        ctx.nb_tags = _nbt[1] if _nbt is not None else None
         ctx.save_for_backward(a_t, a_tsc, wt, wt_sc)
         ctx.out_dtype, ctx.config = out_dtype, config
         return out
@@ -118,12 +137,25 @@ class MXFP8GemmGfx1250Function(torch.autograd.Function):
 
         a_t, a_tsc, wt, wt_sc = ctx.saved_tensors
         g_dtype = _get_fp8_dtype(ctx.config.format, False)
-        g_row, g_sc, g_t, g_tsc = mx_quant_dual(grad_out.contiguous(), g_dtype)
         from primus_turbo.pytorch.ops import scheme2 as _s2
 
+        _nbg = _pre_d = _pre_w = None
+        if getattr(ctx, "nb_tags", None) is not None:  # sign-scheme fused S3 (dgrad call cd, wgrad call cd + 1)
+            _R, _A = _s2.DENSE_ROWS, _s2.DENSE_ALT
+            _s2.dense_mb_bwd()
+            _cd = _s2.peek_call()
+            _kgd, _kgw = _s2.key(_cd, "A"), _s2.key(_cd + 1, "A")
+            _nbg = _s2.mxq_nb(_kgd, _R, _A, _kgw, _R, _A)
+            _pre_d = (_s2.tag(_kgd, _R, _A), ctx.nb_tags[1])
+            _pre_w = (_s2.tag(_kgw, _R, _A), ctx.nb_tags[0])
+        g_row, g_sc, g_t, g_tsc = mx_quant_dual(grad_out.contiguous(), g_dtype, nb=_nbg)
+
         _s2.set_type("dgrad", "dense_mx")
+        _s2.PRESIGNED[0] = _pre_d
         grad_a = g.gemm_nt(g_row, wt, g_sc, wt_sc, ctx.out_dtype)
+        assert _s2.PRESIGNED[0] is None, "numbug fused S3: dgrad presigned operands not consumed"
         _s2.set_type("wgrad", "dense_mx")
+        _s2.PRESIGNED[0] = _pre_w  # consumed by the one wgrad gemm_nt below
         if ctx.fuse_bgrad_accum:
             mg = ctx.main_grad
             overwrite = main_grad_first_write(ctx.wparam)
@@ -136,4 +168,5 @@ class MXFP8GemmGfx1250Function(torch.autograd.Function):
             grad_b = _get_dummy_wgrad(list(mg.shape), ctx.out_dtype)
         else:
             grad_b = g.gemm_nt(g_t, a_t, g_tsc, a_tsc, ctx.out_dtype)
+        assert _s2.PRESIGNED[0] is None, "numbug fused S3: wgrad presigned operands not consumed"
         return grad_a, grad_b, None, None, None

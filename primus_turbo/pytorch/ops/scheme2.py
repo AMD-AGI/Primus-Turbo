@@ -147,11 +147,13 @@ def set_iteration(it: int):
     _state["fpos"], _state["phase"], _state["last_wpos"], _state["mb_start"] = 0, "fwd", None, 0
     _state.pop("dgrad_wpos", None)
     _WSTASH.clear()
+    _DMB["start"], _DMB["bwd"] = 0, False
     if PRE_STATS["miss"] or PRE_STATS["fallback"]:
         print(f"[numbug] fused-S3 producer signs, step {_state['it']}: {dict(PRE_STATS)}", flush=True)
     for _k in PRE_STATS:
         PRE_STATS[_k] = 0
     _state["it"] = int(it)
+    _KC.clear()
     _state["call"] = 0
     _state["icall"] = 0
     counts.clear()
@@ -187,10 +189,17 @@ def set_dp_rank(r: int):
     DP_RANK[0] = int(r)
 
 
+_KC = {}  # memo of key() / wkey() (keyed by iteration too; cleared in set_iteration)
+
+
 def wkey(wpos: int, pas: str) -> int:
     """Weight-side key of the GEMM at forward position wpos of its micro-batch, pass fwd / dgrad (WKEY_STEP)."""
     it = 0 if FIXED_SIGNS else _state["it"]
-    return (zlib.crc32(f"{SEED}/{it}/w{wpos}/{pas}/B".encode()) * 0x9E3779B1) & M32
+    ck = ("w", it, wpos, pas)
+    k = _KC.get(ck)
+    if k is None:
+        k = _KC[ck] = (zlib.crc32(f"{SEED}/{it}/w{wpos}/{pas}/B".encode()) * 0x9E3779B1) & M32
+    return k
 
 
 def peek_wpos() -> int:
@@ -245,10 +254,14 @@ def key(call: int, side: str, weight=None) -> int:
         k = _WK.get(call)
         if k is not None:
             return k
-    it = 0 if FIXED_SIGNS else _state["it"]
     r = DP_RANK[0] if (DPKEY and not weight) else 0
-    sfx = f"/dp{r}" if r else ""
-    return (zlib.crc32(f"{SEED}/{it}/{call}/{side}{sfx}".encode()) * 0x9E3779B1) & M32
+    it = 0 if FIXED_SIGNS else _state["it"]
+    ck = (it, call, side, r)
+    k = _KC.get(ck)
+    if k is None:
+        sfx = f"/dp{r}" if r else ""
+        k = _KC[ck] = (zlib.crc32(f"{SEED}/{it}/{call}/{side}{sfx}".encode()) * 0x9E3779B1) & M32
+    return k
 
 
 def bits(n: int, call: int, side: str, device) -> torch.Tensor:
@@ -705,6 +718,36 @@ def bwd_calls(c):
         return None
     s = peek_mb_start() if c == _state["call"] else _state.get("mb_start", 0)  # start call of c's micro-batch
     if not 0 <= c - s < F:
+        return None
+    cd = s + F + 2 * (F - 1 - (c - s))
+    return cd, cd + 1
+
+
+# Dense MX path (ops/gemm_mxfp8_gfx1250.py): micro-batch boundaries for the backward-call prediction, tracked here
+# without touching the weight-key phase (_state["phase"] / fpos / mb_start), so the keys of every call stay the same.
+_DMB = {"start": 0, "bwd": False}
+
+
+def dense_mb_fwd():
+    """Forward of the dense MX path: a forward after a backward starts a new micro-batch."""
+    if _DMB["bwd"]:
+        _DMB["start"], _DMB["bwd"] = _state["call"], False
+
+
+def dense_mb_bwd():
+    """Backward of the dense MX path: the first one of a micro-batch learns F (forward calls of the micro-batch)."""
+    if not _DMB["bwd"]:
+        F = _state["call"] - _DMB["start"]
+        if FUSED and not _FWD_FIXED and F > 0:
+            FWD_CALLS[0] = F
+        _DMB["bwd"] = True
+
+
+def dense_bwd_calls(c):
+    """bwd_calls for the dense MX path (micro-batch start from dense_mb_fwd)."""
+    F = FWD_CALLS[0]
+    s = _DMB["start"]
+    if not F or not 0 <= c - s < F:
         return None
     cd = s + F + 2 * (F - 1 - (c - s))
     return cd, cd + 1

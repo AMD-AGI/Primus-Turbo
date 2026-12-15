@@ -391,7 +391,8 @@ def _store_half(
     ACCUM: gl.constexpr,
     CTA_M: gl.constexpr = 1,
     CTA_N: gl.constexpr = 1,
-    nb_flip=0,
+    nb_r=0,
+    nb_c=0,
     NB_OUT: gl.constexpr = 0,
 ):
     # (pid_m, pid_n): coordinates of the cluster's first 256x256 tile (in 256-tile units)
@@ -411,11 +412,17 @@ def _store_half(
             out = out.to(c_ptr.type.element_ty).to(gl.float32)
         out = out + old.to(gl.float32)
     if NB_OUT:  # sign-scheme fused output sign: XOR of the sign bit of the rounded value (= scheme2.unsign_)
+        # nb_r [rows] / nb_c [cols] (int32 0/1, slices of the accumulator layout): sign bit of row m XOR column n,
+        # applied as two broadcast XORs of output-width masks (no per-element flip tensor)
         cv = acc.to(c_ptr.type.element_ty)
         if c_ptr.type.element_ty.primitive_bitwidth == 16:
-            cv = (cv.to(gl.int16, bitcast=True) ^ (nb_flip * -32768).to(gl.int16)).to(c_ptr.type.element_ty, bitcast=True)
+            mr = gl.expand_dims((nb_r << 15).to(gl.int16), 1)
+            mc = gl.expand_dims((nb_c << 15).to(gl.int16), 0)
+            cv = ((cv.to(gl.int16, bitcast=True) ^ mr) ^ mc).to(c_ptr.type.element_ty, bitcast=True)
         else:
-            cv = (cv.to(gl.int32, bitcast=True) ^ (nb_flip << 31)).to(c_ptr.type.element_ty, bitcast=True)
+            mr = gl.expand_dims(nb_r << 31, 1)
+            mc = gl.expand_dims(nb_c << 31, 0)
+            cv = ((cv.to(gl.int32, bitcast=True) ^ mr) ^ mc).to(c_ptr.type.element_ty, bitcast=True)
         shared.store(cv.reshape((CTA_M, cta_m, CTA_N, half_n)).permute((0, 2, 1, 3)))
     else:
         shared.store(out.to(c_ptr.type.element_ty))
@@ -903,16 +910,19 @@ def _gemm_tile(
             nb_jo = gl.arange(0, BLOCK_N // 2, layout=gl.SliceLayout(0, WMMA_LAYOUT))
             nb_no = pid_n * BLOCK_N + (nb_jo // 128) * 256 + nb_jo % 128
             if NB_ROWS:
-                nb_rm = gl.expand_dims(_nb_hash_bit(nb_im, nb_key_a) ^ nb_glob, 1)
-                nb_f0 = nb_rm ^ gl.expand_dims(_nb_hash_bit(nb_no, nb_key_b), 0)
-                nb_f1 = nb_rm ^ gl.expand_dims(_nb_hash_bit(nb_no + 128, nb_key_b), 0)
+                nb_r = _nb_hash_bit(nb_im, nb_key_a) ^ nb_glob
+                nb_c0 = _nb_hash_bit(nb_no, nb_key_b)
             else:
-                nb_f0 = gl.expand_dims(nb_im * 0 + nb_glob, 1) ^ gl.expand_dims(nb_no * 0, 0)
-                nb_f1 = nb_f0
+                nb_r = nb_im * 0 + nb_glob
+                nb_c0 = nb_no * 0
             _store_half(c_ptr, desc, shared, tm, tn, 0, stride_cm, stride_cn, acc0, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N,
-                        nb_f0, NB_OUT)
+                        nb_r, nb_c0, NB_OUT)
+            if NB_ROWS:
+                nb_c1 = _nb_hash_bit(nb_no + 128, nb_key_b)
+            else:
+                nb_c1 = nb_c0
             _store_half(c_ptr, desc, shared1, tm, tn, 1, stride_cm, stride_cn, acc1, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N,
-                        nb_f1, NB_OUT)
+                        nb_r, nb_c1, NB_OUT)
         else:
             _store_half(c_ptr, desc, shared, tm, tn, 0, stride_cm, stride_cn, acc0, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N)
             _store_half(c_ptr, desc, shared1, tm, tn, 1, stride_cm, stride_cn, acc1, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N)
