@@ -60,12 +60,12 @@ python benchmark/ops/training/bench_mega_moe_gfx1250.py --num-processes 4 --num-
 
 ### FP8 tensorwise wgrad and dgrad on per-expert hipBLASLt
 
-Checks `PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_WGRAD` and `PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_DGRAD`
+Measures `PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_WGRAD` and `PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_DGRAD`
 (`primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp8_scaled_mm_impl.py`) on one GPU at the
 GPT-OSS-20B expert shapes: the Triton wgrad and dgrad against the per-expert `torch._scaled_mm` paths and
 their parts, a sweep of the wgrad row chunk and transpose tile, the outputs against Triton and FP32, and
 forward/backward through `grouped_gemm_fp8` with the switches off and on (five micro-batches of one
-pre-quantized weight). Writes a JSON to `--out`.
+pre-quantized weight). It reports and asserts nothing; the tests check correctness. Writes a JSON to `--out`.
 
 ```bash
 python benchmark/ops/training/bench_grouped_gemm_fp8_hipblaslt_wgrad_dgrad.py --out grouped_gemm_fp8_hipblaslt.json

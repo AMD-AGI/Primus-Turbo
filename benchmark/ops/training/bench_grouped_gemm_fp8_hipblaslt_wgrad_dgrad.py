@@ -9,14 +9,15 @@
 GPT-OSS-20B expert shapes: fc1 (N 5760) and fc2 (N 2880, pitch 2944), K 2880 (pitch 2944), four
 experts with ragged rows around 32768 and 40960, HYBRID and E4M3.
 
-- wgrad: the Triton variable-K kernel at beta=0 against the path and its parts (transposes,
-  ``torch._scaled_mm``), outputs against Triton and FP32, the extra bytes; a sweep of the row chunk
-  and the transpose tile.
-- dgrad: the Triton kernel against the path with the transposed weight cached and made per call.
+- wgrad: the Triton variable-K kernel at beta=0 against the path (with its host read of the group
+  sizes) and its parts (transposes, ``torch._scaled_mm``), outputs against Triton and FP32, the extra
+  bytes; a sweep of the row chunk and the transpose tile.
+- dgrad: the Triton kernel against the path (with its host read) with the transposed weight cached,
+  and the cost of making the copy.
 - public op: forward and backward through ``grouped_gemm_fp8`` with both switches off and on, one
   pre-quantized weight over five micro-batches: outputs, gradients, weight copies, peak memory, time.
 
-Writes a JSON to --out.
+It reports numbers and asserts nothing. Writes a JSON to --out.
 """
 
 import argparse
@@ -124,10 +125,12 @@ def wgrad(args):
                         return impl.GroupedGEMMFP8VariableKTritonBackend.execute(**kw)
 
                     def path_call(
-                        out_dtype=out_dtype, N=N, g8=g8, a8=a8, gs=gs, as_=as_, lens=lens, offs=offs
+                        out_dtype=out_dtype, N=N, g8=g8, a8=a8, gs=gs, as_=as_, lens_t=lens_t, offs=offs
                     ):
+                        # with the host read of the group sizes the op pays
+                        host_lens = sm.host_group_lens(lens_t, offs)
                         return sm.grouped_gemm_fp8_wgrad_scaled_mm(
-                            g8, a8, gs, as_, lens, offs, N, K, out_dtype
+                            g8, a8, gs, as_, host_lens, offs, N, K, out_dtype
                         )
 
                     def transposes(N=N, poffs=poffs, pd=pd, g8=g8, a8=a8, offs=offs):
@@ -231,9 +234,11 @@ def wgrad_sweep(args):
                     )
 
                 arms[k] = run
-            rels = {k: rel(f(), ref) for k, f in arms.items()}
-            ms = {k: time_ms(f, rounds=args.rounds) for k, f in arms.items()}
-            sm.ROW_CHUNK, tk.TRANSPOSE_TILE = default
+            try:
+                rels = {k: rel(f(), ref) for k, f in arms.items()}
+                ms = {k: time_ms(f, rounds=args.rounds) for k, f in arms.items()}
+            finally:
+                sm.ROW_CHUNK, tk.TRANSPOSE_TILE = default
             out[f"{ln}/{name}"] = {
                 "ms": ms,
                 "ratio": {k: v / ms["triton"] for k, v in ms.items()},
@@ -252,6 +257,7 @@ def dgrad(args):
     out = {}
     for ln, lens in LENS.items():
         offs = offsets(lens)
+        lens_t = torch.tensor(lens, device="cuda", dtype=torch.int64)
         T, G = sum(lens), len(lens)
         for name, (N, NP) in SHAPES.items():
             r = {"measured_shape": (NP, K) in sm.DGRAD_SHAPES}
@@ -274,8 +280,10 @@ def dgrad(args):
                     lambda w=w: w[:, :, :K].transpose(1, 2).contiguous(), rounds=args.rounds
                 )
 
-                def path(go=go, w=w, lens=lens):
-                    return sm.grouped_gemm_fp8_dgrad_scaled_mm(go, w, sa, sb, lens, K, torch.bfloat16)
+                def path(go=go, w=w, lens_t=lens_t, offs=offs):
+                    # with the host read of the group sizes the op pays
+                    host_lens = sm.host_group_lens(lens_t, offs)
+                    return sm.grouped_gemm_fp8_dgrad_scaled_mm(go, w, sa, sb, host_lens, K, torch.bfloat16)
 
                 o = path()  # makes the copy once
                 r[f"{gname}_path_cached_ms"] = time_ms(path, rounds=args.rounds)

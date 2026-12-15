@@ -8,9 +8,9 @@
 (``grouped_gemm_fp8_scaled_mm_impl``; PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_WGRAD / _DGRAD).
 
 Which calls take the paths, the grouped transpose, the numerics against an FP32 reference and against
-the default backend (equal up to FP32 accumulation order), and the transposed-weight cache. The
-kernel tests run on a GPU, or on the CPU under TRITON_INTERPRET=1 (``torch._scaled_mm`` has a CPU
-implementation); the op-level tests need a GPU."""
+the default backend (equal up to FP32 accumulation order), and the transposed-weight cache. The kernel
+and op tests need a GPU (``DEVICE``); the kernel tests also run on the CPU under TRITON_INTERPRET=1 where
+the package imports without one."""
 
 import os
 
@@ -18,7 +18,11 @@ import pytest
 import torch
 
 import primus_turbo.common.envs as envs
-from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.backend import (
+    BackendChoice,
+    BackendType,
+    GlobalBackendManager,
+)
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     Format,
@@ -49,7 +53,7 @@ elif os.environ.get("TRITON_INTERPRET") == "1":
     DEVICE = "cpu"
 else:
     DEVICE = None
-kernels_run = pytest.mark.skipif(DEVICE is None, reason="needs a GPU, or TRITON_INTERPRET=1 on the CPU")
+kernels_run = pytest.mark.skipif(DEVICE is None, reason="needs a GPU")
 gpu_only = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
@@ -101,6 +105,17 @@ def _wgrad_call(**over):
     return call
 
 
+def test_backend_left_to_default(monkeypatch):
+    default = BackendChoice(backend=BackendType.TRITON)
+    assert sm.backend_left_to_default(default, None)
+    assert sm.backend_left_to_default(default, BackendChoice(backend=None))
+    assert not sm.backend_left_to_default(default, BackendChoice(backend=BackendType.CK))
+    assert not sm.backend_left_to_default(default, BackendChoice(backend=None, auto_tune=True))
+    assert not sm.backend_left_to_default(BackendChoice(backend=BackendType.TRITON, auto_tune=True), None)
+    monkeypatch.setattr(sm.GlobalBackendManager, "auto_tune_enabled", classmethod(lambda cls: True))
+    assert not sm.backend_left_to_default(default, None)
+
+
 @pytest.mark.parametrize(
     "over, expected",
     [
@@ -112,6 +127,16 @@ def _wgrad_call(**over):
         ({"a": torch.randn(64, 2944, dtype=torch.bfloat16)}, False),
         ({"a_scales": torch.ones(64)}, False),
         ({"group_lens": torch.ones(sm.MAX_GROUPS + 1, dtype=torch.int64)}, False),
+        # torch._scaled_mm takes no E5M2 x E5M2 product, nor two FP8 families
+        ({"a": _fp8(64, 2944, dtype=float8_e5m2), "b": _fp8(64, 5760, dtype=float8_e5m2)}, False),
+        (
+            {
+                "a": _fp8(64, 2944, dtype=torch.float8_e4m3fn),
+                "b": _fp8(64, 5760, dtype=torch.float8_e5m2fnuz),
+            },
+            False,
+        ),
+        ({"m_real": 5776}, False),  # wider than the operand
     ],
 )
 def test_takes_wgrad(monkeypatch, over, expected):
@@ -128,6 +153,7 @@ def _dgrad_call(**over):
         b=_fp8(4, 5760, 2944),
         a_scales=_scale(1.0),
         b_scales=_scale(1.0),
+        group_lens=torch.tensor([16, 16, 16, 16]),
         trans_a=False,
         trans_b=False,
         out_dtype=torch.bfloat16,
@@ -149,6 +175,8 @@ def _dgrad_call(**over):
         ({"granularity": ScalingGranularity.BLOCKWISE}, False),
         ({"group_offs_out": torch.zeros(5, dtype=torch.int64)}, False),
         ({"b_k_blocked": True}, False),
+        ({"group_lens": torch.tensor([16, 16, 16, 8, 8])}, False),  # more groups than experts
+        ({"a": _fp8(64, 5760, dtype=float8_e5m2), "b": _fp8(4, 5760, 2944, dtype=float8_e5m2)}, False),
     ],
 )
 def test_takes_dgrad(monkeypatch, over, expected):
@@ -180,6 +208,14 @@ def test_transposed_weight_cache():
     torch.autograd.graph.increment_version(w)
     wt3 = sm.transposed_weight(w, 4)
     assert wt3 is not wt2 and torch.equal(wt3, w[:, :, :4].transpose(1, 2))
+
+
+def test_transposed_weight_inference_tensor_is_not_cached():
+    with torch.inference_mode():
+        w = torch.randn(2, 6, 5)
+    wt = sm.transposed_weight(w, 4)
+    assert torch.equal(wt, w[:, :, :4].transpose(1, 2))
+    assert sm.transposed_weight(w, 4) is not wt
 
 
 def test_transposed_weight_new_tensor_same_storage_is_not_stale():
@@ -255,6 +291,27 @@ def test_dgrad_scaled_mm_matches_fp32(lens):
 # ── through the ops, against the default backend (GPU) ──
 
 
+def _rel(got, ref):
+    return ((got.float() - ref.float()).norm() / ref.float().norm()).item()
+
+
+@pytest.fixture
+def path_calls(monkeypatch):
+    """Counts the calls the ops hand to the wgrad and dgrad paths."""
+    calls = {"wgrad": 0, "dgrad": 0}
+    for name, fn in (
+        ("wgrad", grouped_gemm_fp8_impl.grouped_gemm_fp8_wgrad_scaled_mm),
+        ("dgrad", grouped_gemm_fp8_impl.grouped_gemm_fp8_dgrad_scaled_mm),
+    ):
+
+        def counted(*args, _name=name, _fn=fn, **kwargs):
+            calls[_name] += 1
+            return _fn(*args, **kwargs)
+
+        monkeypatch.setattr(grouped_gemm_fp8_impl, f"grouped_gemm_fp8_{name}_scaled_mm", counted)
+    return calls
+
+
 def _wgrad_operands(lens, N, K, pitch_n, pitch_k, fmt, device="cuda"):
     gen = torch.Generator(device=device).manual_seed(1)
     T = sum(lens)
@@ -268,7 +325,7 @@ def _wgrad_operands(lens, N, K, pitch_n, pitch_k, fmt, device="cuda"):
 @pytest.mark.parametrize("fmt", [Format.E4M3, Format.HYBRID])
 @pytest.mark.parametrize("N, pitch_n", [(5760, 5760), (2880, 2944)], ids=["fc1", "fc2"])
 @pytest.mark.parametrize("lens", [[4000, 0, 3100, 1], [2048, 2048, 2048, 2048]])
-def test_wgrad_op_matches_default_backend(monkeypatch, fmt, N, pitch_n, lens):
+def test_wgrad_op_matches_default_backend(monkeypatch, path_calls, fmt, N, pitch_n, lens):
     K, pitch_k = 2880, 2944
     a, go = _wgrad_operands(lens, N, K, pitch_n, pitch_k, fmt)
     s_a, s_go = _scale(0.02, "cuda"), _scale(0.03, "cuda")
@@ -280,12 +337,14 @@ def test_wgrad_op_matches_default_backend(monkeypatch, fmt, N, pitch_n, lens):
         monkeypatch.setenv(WGRAD, on)
         envs.reset_cache(WGRAD)
         outs[on] = grouped_gemm_fp8_impl.grouped_gemm_fp8_variable_k_impl(*args, TRITON, **kw)
+        assert path_calls["wgrad"] == (1 if on == "1" else 0)
     assert outs["1"].shape == outs["0"].shape == (len(lens), N, K)
-    torch.testing.assert_close(outs["1"].float(), outs["0"].float(), rtol=2e-2, atol=2e-2)
+    # FP32 accumulation order, then one bf16 rounding
+    assert _rel(outs["1"], outs["0"]) < 1e-3
 
 
 @gpu_only
-def test_wgrad_op_with_gaps_keeps_default_backend(monkeypatch):
+def test_wgrad_op_with_gaps_keeps_default_backend(monkeypatch, path_calls):
     """Offsets with a gap between groups are not packed: the default backend runs, bit for bit."""
     lens = [256, 256]
     a, go = _wgrad_operands([256, 256, 128], 2880, 2880, 2944, 2944, Format.E4M3)
@@ -297,11 +356,35 @@ def test_wgrad_op_with_gaps_keeps_default_backend(monkeypatch):
         monkeypatch.setenv(WGRAD, on)
         envs.reset_cache(WGRAD)
         outs[on] = grouped_gemm_fp8_impl.grouped_gemm_fp8_variable_k_impl(*args, m_real=2880, n_real=2880)
+    assert path_calls["wgrad"] == 0
     assert torch.equal(outs["0"], outs["1"])
 
 
 @gpu_only
-def test_variable_k_wrapper_out_contract_is_the_default_backends(monkeypatch):
+def test_explicit_backend_keeps_the_dispatchers_choice(monkeypatch, path_calls):
+    """A backend chosen in code keeps the dispatcher's choice with the switch on."""
+    lens = [512, 512]
+    a, go = _wgrad_operands(lens, 2880, 2880, 2944, 2944, Format.E4M3)
+    args = (
+        a,
+        go,
+        _scale(1.0, "cuda"),
+        _scale(1.0, "cuda"),
+        torch.tensor(lens, device="cuda"),
+        _offs(lens, "cuda"),
+    )
+    args += (True, False, True, torch.bfloat16, TW.value, None, TRITON)
+    monkeypatch.setenv(WGRAD, "1")
+    GlobalBackendManager.set_grouped_gemm_backend(BackendType.TRITON)
+    try:
+        grouped_gemm_fp8_impl.grouped_gemm_fp8_variable_k_impl(*args, m_real=2880, n_real=2880)
+    finally:
+        GlobalBackendManager.reset()
+    assert path_calls["wgrad"] == 0
+
+
+@gpu_only
+def test_variable_k_wrapper_out_contract_is_the_default_backends(monkeypatch, path_calls):
     """Without accumulation the wrapper returns the gradient and leaves a passed ``out`` alone, with
     the path as without it."""
     lens = [512, 512]
@@ -331,12 +414,13 @@ def test_variable_k_wrapper_out_contract_is_the_default_backends(monkeypatch):
         )
         assert grad is not out and grad.shape == out.shape
         assert torch.equal(out, torch.full_like(out, 7.0))
+        assert path_calls["wgrad"] == (1 if on == "1" else 0)
 
 
 @gpu_only
 @pytest.mark.parametrize("fmt", [Format.E4M3, Format.HYBRID])
 @pytest.mark.parametrize("N", [5760, 2880], ids=["fc1", "fc2"])
-def test_grouped_gemm_fp8_forward_backward(monkeypatch, fmt, N):
+def test_grouped_gemm_fp8_forward_backward(monkeypatch, path_calls, fmt, N):
     """Through the public op, both paths on: the forward is bitwise the default's, the gradients equal
     up to FP32 accumulation order; with one pre-quantized weight over three micro-batches the dgrad
     makes its transposed weight once (fc1 only: fc2's dgrad is not a measured shape)."""
@@ -374,10 +458,13 @@ def test_grouped_gemm_fp8_forward_backward(monkeypatch, fmt, N):
         results[on] = steps
     for (y0, dx0, dw0), (y1, dx1, dw1) in zip(results["0"], results["1"]):
         assert torch.equal(y0, y1)
-        torch.testing.assert_close(dx1.float(), dx0.float(), rtol=2e-2, atol=2e-2)
+        assert _rel(dx1, dx0) < 1e-3
         if dw0 is not None:
-            torch.testing.assert_close(dw1.float(), dw0.float(), rtol=2e-2, atol=2e-2)
+            assert _rel(dw1, dw0) < 1e-3
+    # the wgrad (at least the step with a BF16 weight); the dgrad of every step at fc1's shape
+    assert path_calls["wgrad"] >= 1
     if N == 5760:
+        assert path_calls["dgrad"] == 4
         assert len(copies) == 4 and len({id(c) for c in copies[1:]}) == 1
     else:
-        assert not copies
+        assert path_calls["dgrad"] == 0 and not copies

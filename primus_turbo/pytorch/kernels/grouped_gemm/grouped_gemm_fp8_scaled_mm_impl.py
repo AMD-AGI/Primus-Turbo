@@ -12,8 +12,9 @@ which runs the same ops), each behind its own switch in ``primus_turbo.common.en
 - **wgrad** (``PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_WGRAD=1``). ``dW_g = dY_g^T X_g`` contracts
   over each expert's token rows of the row-major FP8 operands the backward already holds (``dY``
   [T, N], ``X`` [T, K]). :func:`grouped_gemm_fp8_wgrad_scaled_mm` copies those FP8 bytes (no
-  requantization: same values, same scales) into K-contiguous ``[N, Tp]`` and ``[K, Tp]`` layouts
-  where each expert's rows start at a multiple of ``ALIGN`` and the gap is zero, then runs
+  requantization: same values, same scales) into ``[N, Tp]`` and ``[K, Tp]`` layouts, contiguous
+  along the tokens (the contraction), where each expert's rows start at a multiple of ``ALIGN`` and
+  the gap is zero, then runs
   ``torch._scaled_mm`` (hipBLASLt, TN) per expert, in ``ROW_CHUNK``-row pieces of the output. The
   zero padding adds nothing, so the result differs from the Triton kernel's only by FP32
   accumulation order. Only the overwriting wgrad (beta=0) takes it; the accumulating one
@@ -26,9 +27,11 @@ which runs the same ops), each behind its own switch in ``primus_turbo.common.en
   one quantized weight make it once. Only the shapes in ``DGRAD_SHAPES`` take it, where it was
   measured faster than the Triton kernel; the result differs by FP32 accumulation order.
 
-Both read the group sizes on the host (one synchronization per call) and decline under CUDA-graph
-capture, where the default backend runs. They were measured on gfx942 (MI325X) at the GPT-OSS-20B
-expert shapes.
+Both read the group sizes on the host (one synchronization per call). They run only when the backend is
+left to the default: an explicit backend (``GlobalBackendManager`` or ``PRIMUS_TURBO_GROUPED_GEMM_BACKEND``)
+or auto-tuning keeps the dispatcher's choice, as does CUDA-graph capture. A call they take is recorded in
+the dispatch report as HIPBLASLT, chosen by the user. They were measured on gfx942 (MI325X) at the
+GPT-OSS-20B expert shapes; on other architectures they are untested for speed.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ from __future__ import annotations
 import torch
 
 import primus_turbo.common.envs as envs
+from primus_turbo.pytorch.core.backend import BackendChoice, GlobalBackendManager
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity
 from primus_turbo.triton.grouped_gemm.grouped_gemm_fp8_transpose_kernel import (
     grouped_transpose_fp8,
@@ -47,12 +51,22 @@ ALIGN = 128
 ROW_CHUNK = 2880
 # The transpose kernel unrolls over the experts; more than this keeps the default backend.
 MAX_GROUPS = 64
+# torch._scaled_mm (hipBLASLt FP8) needs the output dimensions to be multiples of this.
+SCALED_MM_ALIGN = 16
 # (contraction pitch, output columns) of the dgrad calls that run on hipBLASLt: GPT-OSS-20B's fc1
 # dgrad, 0.93 of the Triton kernel's time on one MI325X (0.95 with the weight copy shared by five
 # micro-batches). Its fc2 dgrad (2944, 2880) measured 0.94-0.96 and stays on Triton.
 DGRAD_SHAPES = {(5760, 2880)}
 
-_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.float8_e5m2, torch.float8_e5m2fnuz)
+# Operand dtype pairs torch._scaled_mm takes: both of one FP8 family (OCP or fnuz), not both E5M2.
+_SCALED_MM_PAIRS = {
+    (x, y)
+    for e4m3, e5m2 in (
+        (torch.float8_e4m3fn, torch.float8_e5m2),
+        (torch.float8_e4m3fnuz, torch.float8_e5m2fnuz),
+    )
+    for x, y in ((e4m3, e4m3), (e4m3, e5m2), (e5m2, e4m3))
+}
 _OUT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _WT_ATTR = "_primus_turbo_scaled_mm_wt"
 
@@ -61,11 +75,22 @@ def _capturing() -> bool:
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
+def backend_left_to_default(
+    default_backend_choice: BackendChoice, user_backend_choice: BackendChoice | None
+) -> bool:
+    """Whether the dispatcher would run its default backend: no backend set in code or the environment,
+    and no auto-tuning. Only then do the paths here take a call."""
+    if user_backend_choice is not None and (
+        user_backend_choice.backend is not None or user_backend_choice.auto_tune
+    ):
+        return False
+    return not (default_backend_choice.auto_tune or GlobalBackendManager.auto_tune_enabled())
+
+
 def _fp8_tensorwise(a, b, a_scales, b_scales, granularity, out_dtype) -> bool:
     return (
         ScalingGranularity(granularity) == ScalingGranularity.TENSORWISE
-        and a.dtype in _FP8_DTYPES
-        and b.dtype in _FP8_DTYPES
+        and (a.dtype, b.dtype) in _SCALED_MM_PAIRS
         and a_scales.numel() == 1
         and b_scales.numel() == 1
         and a_scales.dtype == torch.float32
@@ -74,9 +99,14 @@ def _fp8_tensorwise(a, b, a_scales, b_scales, granularity, out_dtype) -> bool:
     )
 
 
-def _wgrad_dims(a, b, m_real, n_real) -> tuple[int, int]:
+def wgrad_dims(a, b, m_real, n_real) -> tuple[int, int]:
     """Output rows and columns of a ``trans_c`` variable-K call: ``out[g] = b_g^T a_g``."""
     return (b.shape[1] if m_real is None else m_real), (a.shape[1] if n_real is None else n_real)
+
+
+def dgrad_width(b, n_real) -> int:
+    """Output columns of an NN grouped call on ``b`` [G, Np, Kp]."""
+    return b.shape[-1] if n_real is None else n_real
 
 
 def takes_wgrad(
@@ -87,33 +117,50 @@ def takes_wgrad(
         return False
     if not (trans_a and not trans_b and trans_c and a.dim() == 2 and b.dim() == 2):
         return False
-    rows, cols = _wgrad_dims(a, b, m_real, n_real)
+    rows, cols = wgrad_dims(a, b, m_real, n_real)
     return (
         _fp8_tensorwise(a, b, a_scales, b_scales, granularity, out_dtype)
         and a.stride(1) == 1
         and b.stride(1) == 1
-        and rows % 16 == 0
-        and cols % 16 == 0
+        and a.device == b.device
+        and rows <= b.shape[1]
+        and cols <= a.shape[1]
+        and rows % SCALED_MM_ALIGN == 0
+        and cols % SCALED_MM_ALIGN == 0
         and 0 < group_lens.numel() <= MAX_GROUPS
         and not _capturing()
     )
 
 
 def takes_dgrad(
-    a, b, a_scales, b_scales, trans_a, trans_b, out_dtype, granularity, n_real, group_offs_out, b_k_blocked
+    a,
+    b,
+    a_scales,
+    b_scales,
+    group_lens,
+    trans_a,
+    trans_b,
+    out_dtype,
+    granularity,
+    n_real,
+    group_offs_out,
+    b_k_blocked,
 ) -> bool:
-    """Whether a grouped call is a tensorwise dgrad at a shape this path runs (the switch is on, no
+    """Whether an NN grouped call is a tensorwise dgrad at a shape this path runs (the switch is on, no
     capture)."""
     if not envs.PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_DGRAD:
         return False
     if trans_a or trans_b or a.dim() != 2 or b.dim() != 3 or group_offs_out is not None or b_k_blocked:
         return False
-    n_out = b.shape[-1] if n_real is None else n_real
+    n_out = dgrad_width(b, n_real)
     return (
         (a.shape[1], n_out) in DGRAD_SHAPES
         and _fp8_tensorwise(a, b, a_scales, b_scales, granularity, out_dtype)
         and a.stride(1) == 1
+        and a.device == b.device
         and b.shape[1] == a.shape[1]
+        and n_out <= b.shape[-1]
+        and group_lens.numel() == b.shape[0] <= MAX_GROUPS
         and not _capturing()
     )
 
@@ -155,7 +202,8 @@ def grouped_gemm_fp8_wgrad_scaled_mm(
 
     ``go`` [T, >=n_out] and ``a`` [T, >=k_out] are row-major FP8 with tensorwise scales; ``lens`` are
     the packed group sizes on the host (:func:`host_group_lens`) and ``group_offs`` their offsets on
-    the device. Extra memory while it runs: (n_out + k_out) bytes per padded token row.
+    the device. Extra memory while it runs: (n_out + k_out) bytes per token row, each group's rows
+    rounded up to ``ALIGN``.
     """
     G = len(lens)
     poffs = padded_offsets(lens)
@@ -189,12 +237,17 @@ def transposed_weight(b: torch.Tensor, n_out: int) -> torch.Tensor:
     """``b`` [G, Np, >=n_out] -> contiguous [G, n_out, Np], kept on ``b`` while ``b`` is unchanged.
 
     The copy lives as an attribute of the tensor object, so it goes when the weight goes: one copy per
-    live FP8 weight, and a weight quantized again into a new tensor (even at the same address) never
-    sees an old copy. It is made again when ``b``'s address, layout or version changes. A caller that
-    rewrites an FP8 weight in place with a kernel PyTorch does not see (a collective, a raw pointer
-    write) must bump its version (``torch.autograd.graph.increment_version``), as for any cached
-    derivative of a tensor.
+    live FP8 weight (G * n_out * Np bytes), and a weight quantized again into a new tensor (even at the
+    same address) never sees an old copy. A weight quantized inside the op, from a BF16 weight, is a new
+    tensor at every call and gets a new copy each time; the reuse is for a caller that quantizes once and
+    passes the same FP8 weight to several micro-batches. The copy is made again when ``b``'s address,
+    layout or version changes. A caller that rewrites an FP8 weight in place in a way PyTorch's version
+    counter does not see (a collective, a raw pointer write, a write through ``.data``) must bump its
+    version (``torch.autograd.graph.increment_version``), as for any cached derivative of a tensor.
+    Inference tensors have no version counter: their copy is made at every call and not kept.
     """
+    if b.is_inference():
+        return b[:, :, :n_out].transpose(1, 2).contiguous()
     key = (b.data_ptr(), tuple(b.shape), tuple(b.stride()), b._version, n_out)
     hit = getattr(b, _WT_ATTR, None)
     if hit is not None and hit[0] == key:
@@ -216,8 +269,9 @@ def grouped_gemm_fp8_dgrad_scaled_mm(
     """``out[rows_g] = (a[rows_g] @ b[g][:, :n_out]) * a_scale_inv * b_scale_inv``, [a.shape[0], n_out].
 
     ``a`` [T, Np] and ``b`` [G, Np, Kp] are row-major FP8 with tensorwise scales; ``lens`` are the
-    packed group sizes on the host. Rows past the last group are zero, as the default backend leaves
-    them. Extra memory: the transposed weight, G * n_out * Np bytes, while ``b`` lives.
+    packed group sizes on the host. Rows past the last group are zero, as ``grouped_gemm_fp8_impl``'s
+    tail pass leaves them for the default backend. Extra memory: the transposed weight, G * n_out * Np
+    bytes, while ``b`` lives (:func:`transposed_weight`).
     """
     wt = transposed_weight(b, n_out)
     out = torch.empty(a.shape[0], n_out, device=a.device, dtype=out_dtype)

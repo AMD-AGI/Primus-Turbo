@@ -10,10 +10,12 @@ from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendEntry,
     BackendType,
+    DispatchSource,
     GlobalBackendManager,
     KernelBackend,
     PrecisionType,
     TuneCache,
+    _record_dispatch,
 )
 from primus_turbo.pytorch.core.low_precision import (
     MXFP8_BLOCK_SIZE,
@@ -34,11 +36,14 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import (
     mx1250_out_ok,
 )
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp8_scaled_mm_impl import (
+    backend_left_to_default,
+    dgrad_width,
     grouped_gemm_fp8_dgrad_scaled_mm,
     grouped_gemm_fp8_wgrad_scaled_mm,
     host_group_lens,
     takes_dgrad,
     takes_wgrad,
+    wgrad_dims,
 )
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
     BaseGroupedGEMMKernelDispatcher,
@@ -1042,6 +1047,7 @@ def grouped_gemm_fp8_impl(
         b,
         a_scales,
         b_scales,
+        group_lens,
         trans_a,
         trans_b,
         out_dtype,
@@ -1049,11 +1055,30 @@ def grouped_gemm_fp8_impl(
         n_real,
         group_offs_out,
         b_k_blocked,
-    ):
+    ) and backend_left_to_default(default_backend_choice, user_backend_choice):
         lens = host_group_lens(group_lens, group_offs)
         if lens is not None and sum(lens) <= a.shape[0]:
-            n_out = b.shape[-1] if n_real is None else n_real
-            return grouped_gemm_fp8_dgrad_scaled_mm(a, b, a_scales, b_scales, lens, n_out, out_dtype)
+            _record_dispatch(
+                GroupedGEMMFP8KernelDispatcher,
+                BackendType.HIPBLASLT,
+                DispatchSource.USER,
+                lambda: dict(
+                    a=a,
+                    b=b,
+                    a_scales=a_scales,
+                    b_scales=b_scales,
+                    group_lens=group_lens,
+                    group_offs=group_offs,
+                    trans_a=trans_a,
+                    trans_b=trans_b,
+                    out_dtype=out_dtype,
+                    granularity=granularity_enum,
+                    num_cu=num_cu,
+                ),
+            )
+            return grouped_gemm_fp8_dgrad_scaled_mm(
+                a, b, a_scales, b_scales, lens, dgrad_width(b, n_real), out_dtype
+            )
 
     kwargs = dict(
         a=a,
@@ -1121,11 +1146,29 @@ def grouped_gemm_fp8_variable_k_impl(
         granularity_enum,
         m_real,
         n_real,
-    ):
+    ) and backend_left_to_default(default_backend_choice, user_backend_choice):
         lens = host_group_lens(group_lens, group_offs)
         if lens is not None and sum(lens) <= min(a.shape[0], b.shape[0]):
-            n_out = b.shape[1] if m_real is None else m_real
-            k_out = a.shape[1] if n_real is None else n_real
+            _record_dispatch(
+                GroupedGEMMFP8VariableKKernelDispatcher,
+                BackendType.HIPBLASLT,
+                DispatchSource.USER,
+                lambda: dict(
+                    a=a,
+                    b=b,
+                    a_scales=a_scales,
+                    b_scales=b_scales,
+                    group_lens=group_lens,
+                    group_offs=group_offs,
+                    trans_a=trans_a,
+                    trans_b=trans_b,
+                    trans_c=trans_c,
+                    out_dtype=out_dtype,
+                    granularity=granularity_enum,
+                    num_cu=num_cu,
+                ),
+            )
+            n_out, k_out = wgrad_dims(a, b, m_real, n_real)
             return grouped_gemm_fp8_wgrad_scaled_mm(
                 b, a, b_scales, a_scales, lens, group_offs, n_out, k_out, out_dtype
             )

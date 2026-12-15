@@ -72,10 +72,18 @@ def grouped_transpose_fp8(
     ``padded_offs[g]``, and zeros in each group's pad.
 
     ``group_offs`` and ``padded_offs`` are int64 device tensors of G + 1 entries; each group's padded
-    slot (``padded_offs[g+1] - padded_offs[g]``) must hold its rows. ``x`` needs a unit column stride.
+    slot (``padded_offs[g+1] - padded_offs[g]``) must hold its rows, and ``Tp`` must be at least
+    ``padded_offs[G]`` (not checked: it would need the offsets on the host). ``x`` needs a unit column
+    stride. G is a compile-time constant of the kernel, so each expert count compiles once.
     """
     assert x.dim() == 2 and x.stride(1) == 1, "x must be 2-D with a unit column stride"
+    assert x.element_size() == 1, f"x must be an FP8 (one-byte) tensor, got {x.dtype}"
     C = x.shape[1] if C is None else C
+    assert 0 <= C <= x.shape[1], f"C={C} must be within x's {x.shape[1]} columns"
+    assert padded_offs.numel() == group_offs.numel(), (
+        "group_offs and padded_offs must have G + 1 entries each"
+    )
+    assert group_offs.device == padded_offs.device == x.device, "x and the offsets must be on one device"
     G = group_offs.numel() - 1
     out = torch.empty(C, Tp, device=x.device, dtype=x.dtype)
     BLOCK_T, BLOCK_C, num_warps = TRANSPOSE_TILE
