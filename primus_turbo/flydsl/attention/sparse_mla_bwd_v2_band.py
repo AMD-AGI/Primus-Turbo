@@ -20,6 +20,8 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from primus_turbo.flydsl.utils import buffer_ops
+
 
 def build_band_kernels(H: int, D_V: int, D_QK: int):
     """The window (swa) and pool dkv kernels and their launchers."""
@@ -80,23 +82,15 @@ def build_band_kernels(H: int, D_V: int, D_QK: int):
         k0 = bid_kv * 64
         d_chunk_off = bid_d * D_HALF
 
-        q_base = fx.get_iter(Q)
-        do_base = fx.get_iter(dO)
-        ds_base = fx.get_iter(dS_in)
-        p_base = fx.get_iter(P_in)
         dkv_base = fx.get_iter(dKV_out)
 
         zero_v4f = fx.full(4, 0.0, fx.Float32)
         zero_v8bf = fx.full(8, 0.0, fx.BFloat16)
 
         h_sub = lane // 32
-        c_in_256 = (lane % 32) * 8
 
         kl_ld0 = wave * 8 + (lane // 8)
         kl_ld1 = 32 + kl_ld0
-        hc_ld = (lane % 8) * 8
-        dsp_w_off0 = kl_ld0 * 64 + (hc_ld ^ (((kl_ld0 >> 1) & 7) * 8))
-        dsp_w_off1 = kl_ld1 * 64 + (hc_ld ^ (((kl_ld1 >> 1) & 7) * 8))
 
         dsp_r_swz = ((lane_row >> 1) & 7) * 8
         dsp_r0_c = (lane_grp * 8) ^ dsp_r_swz
@@ -121,6 +115,31 @@ def build_band_kernels(H: int, D_V: int, D_QK: int):
             fx.copy(tr_atom, s1_v, d1_v)
             return Vec(d0_v.load()).shuffle(Vec(d1_v.load()), list(range(8)))
 
+        # LDS byte bases + per-lane loop-invariant DMA source offsets (bytes).
+        q_lds_i32 = fx.Int32(fx.ptrtoint(q_lds_ptr))
+        do_lds_i32 = fx.Int32(fx.ptrtoint(do_lds_ptr))
+        ds_lds_i32 = fx.Int32(fx.ptrtoint(ds_lds_ptr))
+        p_lds_i32 = fx.Int32(fx.ptrtoint(p_lds_ptr))
+        c_chunk = lane % 32
+
+        def _swz_chunk(h):
+            return ((h & 3) * 2) ^ ((((h >> 2) ^ (h >> 3)) & 1) * 8) ^ ((h >> 4) & 1)
+
+        q_voffs = []
+        do_voffs = []
+        for r_step in range_constexpr(8):
+            h_row = r_step * 8 + wave * 2 + h_sub
+            ch = c_chunk ^ _swz_chunk(h_row)
+            q_voffs.append(fx.Int32((h_row * D_QK + d_chunk_off + ch * 8) * 2))
+            do_voffs.append(fx.Int32((h_row * D_V + d_chunk_off + ch * 8) * 2))
+        dsp_col0 = ((lane % 8) ^ ((kl_ld0 >> 1) & 7)) * 8
+        dsp_col1 = ((lane % 8) ^ ((kl_ld1 >> 1) & 7)) * 8
+
+        def _dma(rsrc, lds_addr_i32, voff_bytes, soff_bytes, aux=0):
+            lds_lane0 = rocdl.readfirstlane(T.i64, fx.Int64(lds_addr_i32).ir_value())
+            lds_p = buffer_ops.create_llvm_ptr(lds_lane0, address_space=3)
+            rocdl.raw_ptr_buffer_load_lds(rsrc, lds_p, fx.Int32(16), voff_bytes, soff_bytes, fx.Int32(0), aux)
+
         b_mod3 = bid_kv % 3
         acc_start = [zero_v4f for _ in range_constexpr(16)]
 
@@ -135,58 +154,68 @@ def build_band_kernels(H: int, D_V: int, D_QK: int):
 
             cur_acc = [acc_in[i] for i in range_constexpr(16)]
             if n_tok > 0:
+                q_rsrc = buffer_ops.create_buffer_resource(
+                    Q,
+                    max_size=False,
+                    num_records_bytes=fx.Int64(n_tok) * fx.Int64(H * D_QK * 2),
+                    base_byte_offset=fx.Int64(t_chunk_start) * fx.Int64(H * D_QK * 2),
+                )
+                do_rsrc = buffer_ops.create_buffer_resource(
+                    dO,
+                    max_size=False,
+                    num_records_bytes=fx.Int64(n_tok) * fx.Int64(H * D_V * 2),
+                    base_byte_offset=fx.Int64(t_chunk_start) * fx.Int64(H * D_V * 2),
+                )
+                ds_rsrc = buffer_ops.create_buffer_resource(
+                    dS_in,
+                    max_size=False,
+                    num_records_bytes=fx.Int64(n_tok) * fx.Int64(K_len * H * 2),
+                    base_byte_offset=fx.Int64(t_chunk_start) * fx.Int64(K_len * H * 2),
+                )
+                p_rsrc = buffer_ops.create_buffer_resource(
+                    P_in,
+                    max_size=False,
+                    num_records_bytes=fx.Int64(n_tok) * fx.Int64(K_len * H * 2),
+                    base_byte_offset=fx.Int64(t_chunk_start) * fx.Int64(K_len * H * 2),
+                )
                 for dt, st in range(0, n_tok, 1, init=cur_acc):
                     dkv_acc = [
                         [st[kb * 4 + d_blk] for d_blk in range_constexpr(4)] for kb in range_constexpr(4)
                     ]
                     t = t_chunk_start + fx.Int32(dt)
+                    t_loc = fx.Int32(dt)
                     r0 = 127 - t + k0
 
-                    q_tok = q_base + fx.Int64(t) * (H * D_QK) + fx.Int64(d_chunk_off + c_in_256)
-                    do_tok = do_base + fx.Int64(t) * (H * D_V) + fx.Int64(d_chunk_off + c_in_256)
-                    ds_tok = ds_base + fx.Int64(t) * fx.Int64(K_len) * H + fx.Int64(hc_ld)
-                    p_tok = p_base + fx.Int64(t) * fx.Int64(K_len) * H + fx.Int64(hc_ld)
-
-                    qvs = [
-                        fx.ptr_load(
-                            q_tok + fx.Int64((r_step * 8 + wave * 2 + h_sub) * D_QK), result_type=v8bf_ty
+                    # 20 async global->LDS DMAs (buffer_load_lds) through bounded per-chunk buffer
+                    # resources: no load VGPRs, no ds_write, and OOB rows are hardware zero-filled.
+                    for r_step in range_constexpr(8):
+                        _dma(
+                            q_rsrc,
+                            q_lds_i32 + (r_step * 8 + wave * 2) * 512,
+                            q_voffs[r_step],
+                            t_loc * fx.Int32(H * D_QK * 2),
+                            1,
                         )
-                        for r_step in range_constexpr(8)
-                    ]
-                    dovs = [
-                        fx.ptr_load(
-                            do_tok + fx.Int64((r_step * 8 + wave * 2 + h_sub) * D_V), result_type=v8bf_ty
+                    for r_step in range_constexpr(8):
+                        _dma(
+                            do_rsrc,
+                            do_lds_i32 + (r_step * 8 + wave * 2) * 512,
+                            do_voffs[r_step],
+                            t_loc * fx.Int32(H * D_V * 2),
+                            1,
                         )
-                        for r_step in range_constexpr(8)
-                    ]
                     r_a = r0 + kl_ld0
                     r_b = r0 + kl_ld1
-                    dsv0 = zero_v8bf
-                    pv0 = zero_v8bf
-                    if (r_a >= 0) & (r_a < 128):
-                        dsv0 = fx.ptr_load(ds_tok + fx.Int64(r_a * H), result_type=v8bf_ty)
-                        pv0 = fx.ptr_load(p_tok + fx.Int64(r_a * H), result_type=v8bf_ty)
-                    dsv1 = zero_v8bf
-                    pv1 = zero_v8bf
-                    if (r_b >= 0) & (r_b < 128):
-                        dsv1 = fx.ptr_load(ds_tok + fx.Int64(r_b * H), result_type=v8bf_ty)
-                        pv1 = fx.ptr_load(p_tok + fx.Int64(r_b * H), result_type=v8bf_ty)
-
-                    for r_step in range_constexpr(8):
-                        h_row = r_step * 8 + wave * 2 + h_sub
-                        swz_h = (
-                            ((h_row & 3) * 16)
-                            ^ ((((h_row >> 2) ^ (h_row >> 3)) & 1) * 64)
-                            ^ (((h_row >> 4) & 1) * 8)
-                        )
-                        swz_col = c_in_256 ^ swz_h
-                        fx.ptr_store(qvs[r_step], q_lds_ptr + (h_row * D_HALF + swz_col))
-                        fx.ptr_store(dovs[r_step], do_lds_ptr + (h_row * D_HALF + swz_col))
-
-                    fx.ptr_store(dsv0, ds_lds_ptr + dsp_w_off0)
-                    fx.ptr_store(pv0, p_lds_ptr + dsp_w_off0)
-                    fx.ptr_store(dsv1, ds_lds_ptr + dsp_w_off1)
-                    fx.ptr_store(pv1, p_lds_ptr + dsp_w_off1)
+                    ok_a = (r_a >= 0) & (r_a < 128)
+                    ok_b = (r_b >= 0) & (r_b < 128)
+                    voff_a = ok_a.select(fx.Int32((r_a * H + dsp_col0) * 2), fx.Int32(0x40000000))
+                    voff_b = ok_b.select(fx.Int32((r_b * H + dsp_col1) * 2), fx.Int32(0x40000000))
+                    dsp_soff = t_loc * fx.Int32(K_len * H * 2)
+                    _dma(ds_rsrc, ds_lds_i32 + wave * 1024, voff_a, dsp_soff, 1)
+                    _dma(p_rsrc, p_lds_i32 + wave * 1024, voff_a, dsp_soff, 1)
+                    _dma(ds_rsrc, ds_lds_i32 + 4096 + wave * 1024, voff_b, dsp_soff, 1)
+                    _dma(p_rsrc, p_lds_i32 + 4096 + wave * 1024, voff_b, dsp_soff, 1)
+                    rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
                     gpu.barrier()
 
                     ds0 = [
@@ -341,10 +370,6 @@ def build_band_kernels(H: int, D_V: int, D_QK: int):
         k0 = bid_kv * 64
         d_chunk_off = bid_d * D_QUART
 
-        q_base = fx.get_iter(Q)
-        do_base = fx.get_iter(dO)
-        ds_base = fx.get_iter(dS_in)
-        p_base = fx.get_iter(P_in)
         dkv_base = fx.get_iter(dKV_out)
 
         zero_v4f = fx.full(4, 0.0, fx.Float32)
@@ -355,9 +380,6 @@ def build_band_kernels(H: int, D_V: int, D_QK: int):
 
         kl_ld0 = wave * 8 + (lane // 8)
         kl_ld1 = 32 + kl_ld0
-        hc_ld = (lane % 8) * 8
-        dsp_w_off0 = kl_ld0 * 64 + (hc_ld ^ (((kl_ld0 >> 1) & 7) * 8))
-        dsp_w_off1 = kl_ld1 * 64 + (hc_ld ^ (((kl_ld1 >> 1) & 7) * 8))
 
         dsp_r_swz = ((lane_row >> 1) & 7) * 8
         dsp_r0_c = (lane_grp * 8) ^ dsp_r_swz
@@ -382,47 +404,30 @@ def build_band_kernels(H: int, D_V: int, D_QK: int):
             fx.copy(tr_atom, s1_v, d1_v)
             return Vec(d0_v.load()).shuffle(Vec(d1_v.load()), list(range(8)))
 
-        def _issue_loads(t_val, r0_val):
-            q_tok = q_base + fx.Int64(t_val) * (H * D_QK) + fx.Int64(d_chunk_off + c_in_128)
-            do_tok = do_base + fx.Int64(t_val) * (H * D_V) + fx.Int64(d_chunk_off + c_in_128)
-            ds_tok = ds_base + fx.Int64(t_val) * fx.Int64(K_len) * H + fx.Int64(hc_ld)
-            p_tok = p_base + fx.Int64(t_val) * fx.Int64(K_len) * H + fx.Int64(hc_ld)
+        # LDS byte bases + per-lane loop-invariant DMA source offsets (bytes).
+        q_lds_i32 = fx.Int32(fx.ptrtoint(q_lds_ptr))
+        do_lds_i32 = fx.Int32(fx.ptrtoint(do_lds_ptr))
+        ds_lds_i32 = fx.Int32(fx.ptrtoint(ds_lds_ptr))
+        p_lds_i32 = fx.Int32(fx.ptrtoint(p_lds_ptr))
+        c_chunk = lane % 16
 
-            qvs = [
-                fx.ptr_load(q_tok + fx.Int64((r_step * 16 + wave * 4 + h_sub) * D_QK), result_type=v8bf_ty)
-                for r_step in range_constexpr(4)
-            ]
-            dovs = [
-                fx.ptr_load(do_tok + fx.Int64((r_step * 16 + wave * 4 + h_sub) * D_V), result_type=v8bf_ty)
-                for r_step in range_constexpr(4)
-            ]
-            r_a = r0_val + kl_ld0
-            r_b = r0_val + kl_ld1
-            dsv0 = zero_v8bf
-            pv0 = zero_v8bf
-            if (r_a >= 0) & (r_a < 128):
-                dsv0 = fx.ptr_load(ds_tok + fx.Int64(r_a * H), result_type=v8bf_ty)
-                pv0 = fx.ptr_load(p_tok + fx.Int64(r_a * H), result_type=v8bf_ty)
-            dsv1 = zero_v8bf
-            pv1 = zero_v8bf
-            if (r_b >= 0) & (r_b < 128):
-                dsv1 = fx.ptr_load(ds_tok + fx.Int64(r_b * H), result_type=v8bf_ty)
-                pv1 = fx.ptr_load(p_tok + fx.Int64(r_b * H), result_type=v8bf_ty)
-            return qvs, dovs, dsv0, pv0, dsv1, pv1
+        def _swz_chunk(h):
+            return ((h & 3) * 2) ^ ((((h >> 2) ^ (h >> 3)) & 1) * 8) ^ ((h >> 4) & 1)
 
-        def _store_to_lds(qvs, dovs, dsv0, pv0, dsv1, pv1):
-            for r_step in range_constexpr(4):
-                h_row = r_step * 16 + wave * 4 + h_sub
-                swz_h = (
-                    ((h_row & 3) * 16) ^ ((((h_row >> 2) ^ (h_row >> 3)) & 1) * 64) ^ (((h_row >> 4) & 1) * 8)
-                )
-                swz_col = c_in_128 ^ swz_h
-                fx.ptr_store(qvs[r_step], q_lds_ptr + (h_row * D_QUART + swz_col))
-                fx.ptr_store(dovs[r_step], do_lds_ptr + (h_row * D_QUART + swz_col))
-            fx.ptr_store(dsv0, ds_lds_ptr + dsp_w_off0)
-            fx.ptr_store(pv0, p_lds_ptr + dsp_w_off0)
-            fx.ptr_store(dsv1, ds_lds_ptr + dsp_w_off1)
-            fx.ptr_store(pv1, p_lds_ptr + dsp_w_off1)
+        q_voffs = []
+        do_voffs = []
+        for r_step in range_constexpr(4):
+            h_row = r_step * 16 + wave * 4 + h_sub
+            ch = c_chunk ^ _swz_chunk(h_row)
+            q_voffs.append(fx.Int32((h_row * D_QK + d_chunk_off + ch * 8) * 2))
+            do_voffs.append(fx.Int32((h_row * D_V + d_chunk_off + ch * 8) * 2))
+        dsp_col0 = ((lane % 8) ^ ((kl_ld0 >> 1) & 7)) * 8
+        dsp_col1 = ((lane % 8) ^ ((kl_ld1 >> 1) & 7)) * 8
+
+        def _dma(rsrc, lds_addr_i32, voff_bytes, soff_bytes, aux=0):
+            lds_lane0 = rocdl.readfirstlane(T.i64, fx.Int64(lds_addr_i32).ir_value())
+            lds_p = buffer_ops.create_llvm_ptr(lds_lane0, address_space=3)
+            rocdl.raw_ptr_buffer_load_lds(rsrc, lds_p, fx.Int32(16), voff_bytes, soff_bytes, fx.Int32(0), aux)
 
         b_mod3 = bid_kv % 3
         acc_start = [zero_v4f for _ in range_constexpr(8)]
@@ -438,20 +443,70 @@ def build_band_kernels(H: int, D_V: int, D_QK: int):
 
             cur_acc = [acc_in[i] for i in range_constexpr(8)]
             if n_tok > 0:
-                qvs0, dovs0, dsv0_0, pv0_0, dsv1_0, pv1_0 = _issue_loads(
-                    t_chunk_start, 127 - t_chunk_start + k0
+                q_rsrc = buffer_ops.create_buffer_resource(
+                    Q,
+                    max_size=False,
+                    num_records_bytes=fx.Int64(n_tok) * fx.Int64(H * D_QK * 2),
+                    base_byte_offset=fx.Int64(t_chunk_start) * fx.Int64(H * D_QK * 2),
                 )
-                _store_to_lds(qvs0, dovs0, dsv0_0, pv0_0, dsv1_0, pv1_0)
-                gpu.barrier()
-
+                do_rsrc = buffer_ops.create_buffer_resource(
+                    dO,
+                    max_size=False,
+                    num_records_bytes=fx.Int64(n_tok) * fx.Int64(H * D_V * 2),
+                    base_byte_offset=fx.Int64(t_chunk_start) * fx.Int64(H * D_V * 2),
+                )
+                ds_rsrc = buffer_ops.create_buffer_resource(
+                    dS_in,
+                    max_size=False,
+                    num_records_bytes=fx.Int64(n_tok) * fx.Int64(K_len * H * 2),
+                    base_byte_offset=fx.Int64(t_chunk_start) * fx.Int64(K_len * H * 2),
+                )
+                p_rsrc = buffer_ops.create_buffer_resource(
+                    P_in,
+                    max_size=False,
+                    num_records_bytes=fx.Int64(n_tok) * fx.Int64(K_len * H * 2),
+                    base_byte_offset=fx.Int64(t_chunk_start) * fx.Int64(K_len * H * 2),
+                )
+                # 2-stage software pipeline: preload every LDS fragment of the current token
+                # into registers, barrier, then issue the NEXT token's 12 global->LDS DMAs
+                # before the 32 MFMAs so the DMA latency overlaps the MFMA block.  The DMAs
+                # are OOB-safe at t_loc == n_tok: the per-chunk buffer resources are sized
+                # exactly n_tok tokens, so the hardware zero-fills the past-the-end row.
+                for r_step in range_constexpr(4):
+                    _dma(
+                        q_rsrc,
+                        q_lds_i32 + (r_step * 16 + wave * 4) * 256,
+                        q_voffs[r_step],
+                        fx.Int32(0),
+                        1,
+                    )
+                for r_step in range_constexpr(4):
+                    _dma(
+                        do_rsrc,
+                        do_lds_i32 + (r_step * 16 + wave * 4) * 256,
+                        do_voffs[r_step],
+                        fx.Int32(0),
+                        1,
+                    )
+                r0_p = 127 - t_chunk_start + k0
+                r_a_p = r0_p + kl_ld0
+                r_b_p = r0_p + kl_ld1
+                ok_a_p = (r_a_p >= 0) & (r_a_p < 128)
+                ok_b_p = (r_b_p >= 0) & (r_b_p < 128)
+                voff_a_p = ok_a_p.select(fx.Int32((r_a_p * H + dsp_col0) * 2), fx.Int32(0x40000000))
+                voff_b_p = ok_b_p.select(fx.Int32((r_b_p * H + dsp_col1) * 2), fx.Int32(0x40000000))
+                _dma(ds_rsrc, ds_lds_i32 + wave * 1024, voff_a_p, fx.Int32(0), 1)
+                _dma(p_rsrc, p_lds_i32 + wave * 1024, voff_a_p, fx.Int32(0), 1)
+                _dma(ds_rsrc, ds_lds_i32 + 4096 + wave * 1024, voff_b_p, fx.Int32(0), 1)
+                _dma(p_rsrc, p_lds_i32 + 4096 + wave * 1024, voff_b_p, fx.Int32(0), 1)
+                h_off = 32 * D_QUART
                 for dt, st in range(0, n_tok, 1, init=cur_acc):
                     dkv_acc = [
                         [st[kb * 2 + d_blk] for d_blk in range_constexpr(2)] for kb in range_constexpr(4)
                     ]
-                    t = t_chunk_start + fx.Int32(dt)
-                    r0 = 127 - t + k0
-                    has_next = (fx.Int32(dt) + 1) < n_tok
-
+                    rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
+                    gpu.barrier()
+                    # preload all LDS fragments (q/dO tr16 + dS/P rows) of this token
                     ds0 = [
                         fx.ptr_load(ds_lds_ptr + ((kb * 16 + lane_row) * 64 + dsp_r0_c), result_type=v8bf_ty)
                         for kb in range_constexpr(4)
@@ -460,33 +515,6 @@ def build_band_kernels(H: int, D_V: int, D_QK: int):
                         fx.ptr_load(p_lds_ptr + ((kb * 16 + lane_row) * 64 + dsp_r0_c), result_type=v8bf_ty)
                         for kb in range_constexpr(4)
                     ]
-                    q_frag = _load_tr(q_lds_ptr, 0, 0)
-                    for d_blk in range_constexpr(2):
-                        do_frag = _load_tr(do_lds_ptr, d_blk, 0)
-                        for kb in range_constexpr(4):
-                            dkv_acc[kb][d_blk] = fx.Vector(
-                                rocdl.mfma_f32_16x16x32_bf16(
-                                    T.vec(4, T.f32), [ds0[kb], q_frag, dkv_acc[kb][d_blk]]
-                                )
-                            )
-                        if const_expr(d_blk < 1):
-                            q_frag = _load_tr(q_lds_ptr, 1, 0)
-                        for kb in range_constexpr(4):
-                            dkv_acc[kb][d_blk] = fx.Vector(
-                                rocdl.mfma_f32_16x16x32_bf16(
-                                    T.vec(4, T.f32), [p0[kb], do_frag, dkv_acc[kb][d_blk]]
-                                )
-                            )
-
-                    nqvs = [zero_v8bf for _ in range_constexpr(4)]
-                    ndovs = [zero_v8bf for _ in range_constexpr(4)]
-                    ndsv0 = zero_v8bf
-                    npv0 = zero_v8bf
-                    ndsv1 = zero_v8bf
-                    npv1 = zero_v8bf
-                    if has_next:
-                        nqvs, ndovs, ndsv0, npv0, ndsv1, npv1 = _issue_loads(t + 1, r0 - 1)
-
                     ds1 = [
                         fx.ptr_load(ds_lds_ptr + ((kb * 16 + lane_row) * 64 + dsp_r1_c), result_type=v8bf_ty)
                         for kb in range_constexpr(4)
@@ -495,34 +523,83 @@ def build_band_kernels(H: int, D_V: int, D_QK: int):
                         fx.ptr_load(p_lds_ptr + ((kb * 16 + lane_row) * 64 + dsp_r1_c), result_type=v8bf_ty)
                         for kb in range_constexpr(4)
                     ]
-                    h_off = 32 * D_QUART
-                    q_frag = _load_tr(q_lds_ptr, 0, h_off)
+                    qf0 = _load_tr(q_lds_ptr, 0, 0)
+                    qf1 = _load_tr(q_lds_ptr, 1, 0)
+                    df0 = _load_tr(do_lds_ptr, 0, 0)
+                    df1 = _load_tr(do_lds_ptr, 1, 0)
+                    qf0h = _load_tr(q_lds_ptr, 0, h_off)
+                    qf1h = _load_tr(q_lds_ptr, 1, h_off)
+                    df0h = _load_tr(do_lds_ptr, 0, h_off)
+                    df1h = _load_tr(do_lds_ptr, 1, h_off)
+                    gpu.barrier()  # all waves finished reading this token's LDS
+                    # issue the NEXT token's 12 DMAs (OOB-safe at t_loc == n_tok)
+                    t_loc_n = fx.Int32(dt) + fx.Int32(1)
+                    for r_step in range_constexpr(4):
+                        _dma(
+                            q_rsrc,
+                            q_lds_i32 + (r_step * 16 + wave * 4) * 256,
+                            q_voffs[r_step],
+                            t_loc_n * fx.Int32(H * D_QK * 2),
+                            1,
+                        )
+                    for r_step in range_constexpr(4):
+                        _dma(
+                            do_rsrc,
+                            do_lds_i32 + (r_step * 16 + wave * 4) * 256,
+                            do_voffs[r_step],
+                            t_loc_n * fx.Int32(H * D_V * 2),
+                            1,
+                        )
+                    r0_n = 127 - (t_chunk_start + t_loc_n) + k0
+                    r_a_n = r0_n + kl_ld0
+                    r_b_n = r0_n + kl_ld1
+                    ok_a_n = (r_a_n >= 0) & (r_a_n < 128)
+                    ok_b_n = (r_b_n >= 0) & (r_b_n < 128)
+                    voff_a_n = ok_a_n.select(fx.Int32((r_a_n * H + dsp_col0) * 2), fx.Int32(0x40000000))
+                    voff_b_n = ok_b_n.select(fx.Int32((r_b_n * H + dsp_col1) * 2), fx.Int32(0x40000000))
+                    dsp_soff_n = t_loc_n * fx.Int32(K_len * H * 2)
+                    _dma(ds_rsrc, ds_lds_i32 + wave * 1024, voff_a_n, dsp_soff_n, 1)
+                    _dma(p_rsrc, p_lds_i32 + wave * 1024, voff_a_n, dsp_soff_n, 1)
+                    _dma(ds_rsrc, ds_lds_i32 + 4096 + wave * 1024, voff_b_n, dsp_soff_n, 1)
+                    _dma(p_rsrc, p_lds_i32 + 4096 + wave * 1024, voff_b_n, dsp_soff_n, 1)
                     for d_blk in range_constexpr(2):
-                        do_frag = _load_tr(do_lds_ptr, d_blk, h_off)
+                        q_frag = qf0 if const_expr(d_blk == 0) else qf1
+                        do_frag = df0 if const_expr(d_blk == 0) else df1
+                        for kb in range_constexpr(4):
+                            dkv_acc[kb][d_blk] = fx.Vector(
+                                rocdl.mfma_f32_16x16x32_bf16(
+                                    T.vec(4, T.f32), [ds0[kb], q_frag, dkv_acc[kb][d_blk]]
+                                )
+                            )
+                        for kb in range_constexpr(4):
+                            dkv_acc[kb][d_blk] = fx.Vector(
+                                rocdl.mfma_f32_16x16x32_bf16(
+                                    T.vec(4, T.f32), [p0[kb], do_frag, dkv_acc[kb][d_blk]]
+                                )
+                            )
+                    for d_blk in range_constexpr(2):
+                        q_frag = qf0h if const_expr(d_blk == 0) else qf1h
+                        do_frag = df0h if const_expr(d_blk == 0) else df1h
                         for kb in range_constexpr(4):
                             dkv_acc[kb][d_blk] = fx.Vector(
                                 rocdl.mfma_f32_16x16x32_bf16(
                                     T.vec(4, T.f32), [ds1[kb], q_frag, dkv_acc[kb][d_blk]]
                                 )
                             )
-                        if const_expr(d_blk < 1):
-                            q_frag = _load_tr(q_lds_ptr, 1, h_off)
                         for kb in range_constexpr(4):
                             dkv_acc[kb][d_blk] = fx.Vector(
                                 rocdl.mfma_f32_16x16x32_bf16(
                                     T.vec(4, T.f32), [p1[kb], do_frag, dkv_acc[kb][d_blk]]
                                 )
                             )
-
-                    gpu.barrier()
-                    if has_next:
-                        _store_to_lds(nqvs, ndovs, ndsv0, npv0, ndsv1, npv1)
-                        gpu.barrier()
-
                     acc_next = [
                         dkv_acc[kb][d_blk] for kb in range_constexpr(4) for d_blk in range_constexpr(2)
                     ]
                     acc_dt_out = yield acc_next
+                # drain the last (OOB zero-fill) DMAs of this chunk before the next chunk's
+                # prologue DMAs or the epilogue reuse the LDS buffer
+                rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
+                gpu.barrier()
                 cur_acc = [acc_dt_out[i] for i in range_constexpr(8)]
             acc_final = yield cur_acc
 

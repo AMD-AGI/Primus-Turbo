@@ -471,21 +471,27 @@ def _build_launcher(has_sink: bool, d_qk: int, xcd_chunk: int):
 
                 mv = _fmax(s_lo, s_hi)
                 m_loc = _fmax(_fmax(mv[0], mv[1]), _fmax(mv[2], mv[3]))
-                m_tile = _reduce4_max(m_loc)
 
-                # Wave-uniform lazy rescale (skip Tile-0 multiply on zeros)
-                need_rescale = rocdl.ballot(T.i64, (m_tile > (m_cur + THRESH)).ir_value()) != i64(0)
+                # Wave-uniform lazy rescale (skip Tile-0 multiply on zeros). The cross-grp max
+                # reduction is only needed when some lane's own max exceeds the threshold: if no
+                # lane does, the reduced max cannot either, so the common no-rescale path skips
+                # the two permlane swaps on the QK -> softmax critical path (bit-exact: m_new
+                # stays m_cur and the original reduction/test runs whenever any lane is over).
                 m_new = m_cur
                 l_scaled = l_cur
-                if need_rescale:
-                    m_new = _fmax(m_cur, m_tile)
-                    has_prev = rocdl.ballot(T.i64, (l_cur > f32(0.0)).ir_value()) != i64(0)
-                    if has_prev:
-                        alpha = _hw_exp2((m_cur - m_new) * scale_log2e)
-                        l_scaled = l_cur * alpha
-                        alpha_v4 = fx.full(4, alpha, f32)
-                        for dt in range_constexpr(32):
-                            o_acc[dt] = o_acc[dt] * alpha_v4
+                any_over = rocdl.ballot(T.i64, (m_loc > (m_cur + THRESH)).ir_value()) != i64(0)
+                if any_over:
+                    m_tile = _reduce4_max(m_loc)
+                    need_rescale = rocdl.ballot(T.i64, (m_tile > (m_cur + THRESH)).ir_value()) != i64(0)
+                    if need_rescale:
+                        m_new = _fmax(m_cur, m_tile)
+                        has_prev = rocdl.ballot(T.i64, (l_cur > f32(0.0)).ir_value()) != i64(0)
+                        if has_prev:
+                            alpha = _hw_exp2((m_cur - m_new) * scale_log2e)
+                            l_scaled = l_cur * alpha
+                            alpha_v4 = fx.full(4, alpha, f32)
+                            for dt in range_constexpr(32):
+                                o_acc[dt] = o_acc[dt] * alpha_v4
 
                 scale_v4 = fx.full(4, scale_log2e, f32)
                 m_neg_v4 = fx.full(4, f32(0.0) - m_new * scale_log2e, f32)
@@ -504,7 +510,10 @@ def _build_launcher(has_sink: bool, d_qk: int, xcd_chunk: int):
                 # Single-pass grouped-2 pipelined PV GEMM: 32 MFMAs (16x16x32), depth 2, 0-BC
                 for p in range_constexpr(_PV_EARLY, _PV_DEPTH):
                     v_pipe.append(_load_v32(p))
-                rocdl.sched_barrier(0)
+                # No sched_barrier here: let LLVM interleave the softmax tail (exp2/sum/bf16 pack) with
+                # the first PV ds_read_b64_tr_b16 loads and MFMAs. Balanced glm53 A/B (20 sessions,
+                # 5x interleaved, v0-vs-v0 control) = 0.9964 at 8k and 0.9931 at 32k; ISA unchanged
+                # 256 VGPR / 0 spills / 73728 B LDS, QK and PV sched_dsrd/sched_mfma hints kept.
                 for dt2 in range_constexpr((32 - _PV_DEPTH) // 2):
                     dt = dt2 * 2
                     vn0 = _load_v32(dt + _PV_DEPTH)

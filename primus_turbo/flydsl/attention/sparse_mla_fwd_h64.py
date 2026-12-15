@@ -35,6 +35,8 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import Vector as Vec
 
+from primus_turbo.flydsl.utils import buffer_ops
+
 try:
     from flydsl.expr.typing import T
 except ImportError:
@@ -142,11 +144,13 @@ def _build_launcher(has_sink: bool, d_qk: int):
 
         # 64-bit rebased per-token buffer descriptors (safe past 4 GiB tensors)
         tok64 = i64(tok)
-        q_ptr = fx.add_offset(fx.get_iter(Q), tok64 * i64(STRIDE_Q_T))
-        q_view = fx.make_view(q_ptr, fx.make_layout(STRIDE_Q_T, 1))
-        q_buf = fx.logical_divide(
-            rocdl.make_buffer_tensor(q_view, num_records_bytes=Q_TOK_BYTES),
-            fx.make_layout(1, 1),
+        # Q is streaming (read once per token): a non-temporal buffer resource keeps the
+        # shared MLA latent resident in L2/MALL instead of evicting it with the Q stream.
+        q_rsrc = buffer_ops.create_buffer_resource(
+            Q,
+            max_size=False,
+            num_records_bytes=i64(Q_TOK_BYTES),
+            base_byte_offset=tok64 * i64(Q_TOK_BYTES),
         )
 
         o_ptr = fx.add_offset(fx.get_iter(O), tok64 * i64(STRIDE_O_T))
@@ -174,22 +178,16 @@ def _build_launcher(has_sink: bool, d_qk: int):
 
         kv_total_elems = i64(num_kv) * i64(D_QK)
         kv_total_bytes = kv_total_elems * i64(2)
-        kv_view = fx.make_view(fx.get_iter(KV), fx.make_layout(kv_total_elems, 1))
-        kv_buf = fx.logical_divide(
-            rocdl.make_buffer_tensor(kv_view, num_records_bytes=kv_total_bytes.ir_value()),
-            fx.make_layout(1, 1),
-        )
+        kv_rsrc = buffer_ops.create_buffer_resource(KV, max_size=False, num_records_bytes=kv_total_bytes)
 
         # Copy & MMA atoms (non-temporal stores for streaming O/LSE to avoid evicting KV from L2)
         load_32_i32 = fx.make_copy_atom(rocdl.BufferCopy32b(), i32)
         load_32_f32 = fx.make_copy_atom(rocdl.BufferCopy32b(), f32)
         store_128_bf16 = fx.make_copy_atom(rocdl.BufferCopy128b(cache_modifier=2), bf16)
         store_32_f32 = fx.make_copy_atom(rocdl.BufferCopy32b(cache_modifier=2), f32)
-        dma_128 = fx.make_copy_atom(rocdl.BufferCopyLDS128b(), 128)
         tr16_atom = fx.make_copy_atom(rocdl.cdna4.LDSReadTrans16_64b(), bf16)
         mma_atom = fx.make_mma_atom(rocdl.MFMA(16, 16, 32, bf16))
 
-        lds_ptr_ty = fx.PointerType.get(bf16.ir_type, fx.AddressSpace.Shared, 16)
         pair_i32_ty = ir.Type.parse("!llvm.struct<(i32, i32)>")
         tr_layout = fx.make_layout(4, 1)
         k_layout = fx.make_layout(8, 1)
@@ -252,6 +250,14 @@ def _build_launcher(has_sink: bool, d_qk: int):
         lane_k32 = lid & i32(31)
         grp_sh2 = grp * i32(4)
 
+        def _raw_dma_16(rsrc, lds_addr_i32, voff_elems, soff_elems, aux_val):
+            lds_lane0 = rocdl.readfirstlane(i64.ir_type, i64(lds_addr_i32).ir_value())
+            lds_p = buffer_ops.create_llvm_ptr(lds_lane0, address_space=3)
+            # aux: 0 = cached (L1/L2/MALL), 1 = sc0 (L1 bypass), 3 = sc0 + non-temporal
+            rocdl.raw_ptr_buffer_load_lds(
+                rsrc, lds_p, i32(16), voff_elems << i32(1), soff_elems << i32(1), i32(0), int(aux_val)
+            )
+
         def _issue_kv_dma(idx_vec, lds_stage_base):
             dma_src_base = lid * i32(8)
             soffs = []
@@ -263,9 +269,7 @@ def _build_launcher(has_sink: bool, d_qk: int):
             for r_loc in range_constexpr(8):
                 src_elem = dma_src_base ^ i32(r_loc * 16)
                 lds_addr = lds_stage_base + i32(r_loc * D_V * 2)
-                dst_view = fx.make_view(fx.inttoptr(lds_ptr_ty, lds_addr), fx.make_layout(1, 1))
-                src_view = fx.slice(kv_buf, (None, src_elem))
-                fx.copy(dma_128, src_view, dst_view, soffset=soffs[r_loc])
+                _raw_dma_16(kv_rsrc, lds_addr, src_elem, soffs[r_loc], 0)
 
         # 1. Single-pass 100%-coalesced 128-bit Q DMA into 64 KB kv LDS (overlapped with tile-0 topk)
         idx_tmp = fx.make_rmem_tensor(fx.make_layout(1, 1), i32)
@@ -280,8 +284,7 @@ def _build_launcher(has_sink: bool, d_qk: int):
             soff_q = (q_dma_row0 + r_loc) * i32(D_QK)
             src_q = (lid ^ sw_q) * i32(8)
             lds_q = q_dma_lds_base + r_loc * i32(D_V * 2)
-            dst_q = fx.make_view(fx.inttoptr(lds_ptr_ty, lds_q), fx.make_layout(1, 1))
-            fx.copy(dma_128, fx.slice(q_buf, (None, src_q)), dst_q, soffset=soff_q)
+            _raw_dma_16(q_rsrc, lds_q, src_q, soff_q, 3)
 
         rocdl.s_waitcnt(_VMCNT_0_ONLY)
         fx.gpu.barrier()
@@ -425,21 +428,27 @@ def _build_launcher(has_sink: bool, d_qk: int):
 
                 mv = _fmax(s_lo, s_hi)
                 m_loc = _fmax(_fmax(mv[0], mv[1]), _fmax(mv[2], mv[3]))
-                m_tile = _reduce4_max(m_loc)
 
-                # Wave-uniform lazy rescale (skip Tile-0 multiply on zeros)
-                need_rescale = rocdl.ballot(T.i64, (m_tile > (m_cur + THRESH)).ir_value()) != i64(0)
+                # Wave-uniform lazy rescale (skip Tile-0 multiply on zeros). The cross-grp max
+                # reduction is only needed when some lane's own max exceeds the threshold: if no
+                # lane does, the reduced max cannot either, so the common no-rescale path skips
+                # the two permlane swaps on the QK -> softmax critical path (bit-exact: m_new
+                # stays m_cur and the original reduction/test runs whenever any lane is over).
                 m_new = m_cur
                 l_scaled = l_cur
-                if need_rescale:
-                    m_new = _fmax(m_cur, m_tile)
-                    has_prev = rocdl.ballot(T.i64, (l_cur > f32(0.0)).ir_value()) != i64(0)
-                    if has_prev:
-                        alpha = _hw_exp2((m_cur - m_new) * scale_log2e)
-                        l_scaled = l_cur * alpha
-                        alpha_v4 = fx.full(4, alpha, f32)
-                        for dt in range_constexpr(32):
-                            o_acc[dt] = o_acc[dt] * alpha_v4
+                any_over = rocdl.ballot(T.i64, (m_loc > (m_cur + THRESH)).ir_value()) != i64(0)
+                if any_over:
+                    m_tile = _reduce4_max(m_loc)
+                    need_rescale = rocdl.ballot(T.i64, (m_tile > (m_cur + THRESH)).ir_value()) != i64(0)
+                    if need_rescale:
+                        m_new = _fmax(m_cur, m_tile)
+                        has_prev = rocdl.ballot(T.i64, (l_cur > f32(0.0)).ir_value()) != i64(0)
+                        if has_prev:
+                            alpha = _hw_exp2((m_cur - m_new) * scale_log2e)
+                            l_scaled = l_cur * alpha
+                            alpha_v4 = fx.full(4, alpha, f32)
+                            for dt in range_constexpr(32):
+                                o_acc[dt] = o_acc[dt] * alpha_v4
 
                 m_neg_v4 = fx.full(4, f32(0.0) - m_new * scale_log2e, f32)
                 d_lo = fmath.fma(s_lo, scale_v4, m_neg_v4)
@@ -572,17 +581,6 @@ _COMPILED_CACHE: dict = {}
 _DUMMY_SINK_CACHE: dict = {}
 
 
-def _arg_signatures(args):
-    from flydsl.compiler import JitArgumentRegistry
-    from flydsl.compiler.protocol import cache_signature
-
-    sigs = []
-    for v in args:
-        adapter, _ = JitArgumentRegistry.get(type(v))
-        sigs.append(cache_signature(adapter(v) if adapter else v))
-    return tuple(sigs)
-
-
 def sparse_mla_fwd_h64(q, kv, topk_indices, attn_sink=None, kv_lora_rank=512, scale=None):
     """64-head sparse-MLA forward on gfx950. Returns (o, lse)."""
     total_tokens, num_heads, d_qk = q.shape
@@ -621,7 +619,27 @@ def sparse_mla_fwd_h64(q, kv, topk_indices, attn_sink=None, kv_lora_rank=512, sc
         fx.Stream(torch.cuda.current_stream()),
     )
 
-    key = (has_sink, d_qk, _arg_signatures(args))
+    # Cheap cache key: every tensor is contiguous (asserted for q/kv/topk, .contiguous() for
+    # sink, freshly allocated for o/lse), so the FlyDSL dynamic-layout signature is fully
+    # determined by (dtype, ndim); shapes are symbolic (-1, ...) and the scalars/stream are
+    # runtime args.  Building the real per-arg signature with JitArgumentRegistry costs ~39 us
+    # per call here (measured), which is exposed in the cold forward timing; dtype+ndim is ~1 us.
+    key = (
+        has_sink,
+        d_qk,
+        args[0].dtype,
+        args[1].dtype,
+        args[2].dtype,
+        args[3].dtype,
+        args[4].dtype,
+        args[5].dtype,
+        args[0].ndim,
+        args[1].ndim,
+        args[2].ndim,
+        args[3].ndim,
+        args[4].ndim,
+        args[5].ndim,
+    )
     compiled = _COMPILED_CACHE.get(key)
     if compiled is None:
         launcher = _build_launcher(has_sink, d_qk)

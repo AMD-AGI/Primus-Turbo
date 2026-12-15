@@ -707,16 +707,17 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                                             r7 = r7 + v0_r[7].to(fx.Float32)
                                     pos = pos + 1
                             else:
-                                can8 = fx.Int32(0)
-                                if pos + 8 <= end:
-                                    if load_kv(pos + 7) == cur_kv:
-                                        can8 = fx.Int32(1)
-                                if can8 != 0:
+                                can16 = fx.Int32(0)
+                                if pos + 16 <= end:
+                                    if load_kv(pos + 15) == cur_kv:
+                                        can16 = fx.Int32(1)
+                                if can16 != 0:
                                     s_lane = fx.Int32(0)
-                                    if lane < 8:
+                                    if lane < 16:
                                         s_lane = fx.ptr_load(id_base + fx.Int64(pos + lane))
                                     ss = [
-                                        fx.Int32(rocdl.readlane(T.i32, s_lane, u)) for u in range_constexpr(8)
+                                        fx.Int32(rocdl.readlane(T.i32, s_lane, u))
+                                        for u in range_constexpr(16)
                                     ]
                                     rs = [
                                         fx.generic_load(
@@ -725,7 +726,7 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                                             count=8,
                                             nontemporal=True,
                                         )
-                                        for u in range_constexpr(8)
+                                        for u in range_constexpr(16)
                                     ]
                                     rocdl.sched_barrier(0)
                                     if lane < 8:
@@ -736,9 +737,9 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                                                 count=8,
                                                 nontemporal=True,
                                             )
-                                            for u in range_constexpr(8)
+                                            for u in range_constexpr(16)
                                         ]
-                                        for u in range_constexpr(8):
+                                        for u in range_constexpr(16):
                                             r0 = r0 + rs_r[u][0].to(fx.Float32)
                                             r1 = r1 + rs_r[u][1].to(fx.Float32)
                                             r2 = r2 + rs_r[u][2].to(fx.Float32)
@@ -747,7 +748,7 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                                             r5 = r5 + rs_r[u][5].to(fx.Float32)
                                             r6 = r6 + rs_r[u][6].to(fx.Float32)
                                             r7 = r7 + rs_r[u][7].to(fx.Float32)
-                                    for u in range_constexpr(8):
+                                    for u in range_constexpr(16):
                                         a0 = a0 + rs[u][0].to(fx.Float32)
                                         a1 = a1 + rs[u][1].to(fx.Float32)
                                         a2 = a2 + rs[u][2].to(fx.Float32)
@@ -756,19 +757,19 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                                         a5 = a5 + rs[u][5].to(fx.Float32)
                                         a6 = a6 + rs[u][6].to(fx.Float32)
                                         a7 = a7 + rs[u][7].to(fx.Float32)
-                                    pos = pos + 8
+                                    pos = pos + 16
                                 else:
-                                    can4 = fx.Int32(0)
-                                    if pos + 4 <= end:
-                                        if load_kv(pos + 3) == cur_kv:
-                                            can4 = fx.Int32(1)
-                                    if can4 != 0:
+                                    can8 = fx.Int32(0)
+                                    if pos + 8 <= end:
+                                        if load_kv(pos + 7) == cur_kv:
+                                            can8 = fx.Int32(1)
+                                    if can8 != 0:
                                         s_lane = fx.Int32(0)
-                                        if lane < 4:
+                                        if lane < 8:
                                             s_lane = fx.ptr_load(id_base + fx.Int64(pos + lane))
                                         ss = [
                                             fx.Int32(rocdl.readlane(T.i32, s_lane, u))
-                                            for u in range_constexpr(4)
+                                            for u in range_constexpr(8)
                                         ]
                                         rs = [
                                             fx.generic_load(
@@ -777,8 +778,9 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                                                 count=8,
                                                 nontemporal=True,
                                             )
-                                            for u in range_constexpr(4)
+                                            for u in range_constexpr(8)
                                         ]
+                                        rocdl.sched_barrier(0)
                                         if lane < 8:
                                             rs_r = [
                                                 fx.generic_load(
@@ -787,9 +789,9 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                                                     count=8,
                                                     nontemporal=True,
                                                 )
-                                                for u in range_constexpr(4)
+                                                for u in range_constexpr(8)
                                             ]
-                                            for u in range_constexpr(4):
+                                            for u in range_constexpr(8):
                                                 r0 = r0 + rs_r[u][0].to(fx.Float32)
                                                 r1 = r1 + rs_r[u][1].to(fx.Float32)
                                                 r2 = r2 + rs_r[u][2].to(fx.Float32)
@@ -798,7 +800,7 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                                                 r5 = r5 + rs_r[u][5].to(fx.Float32)
                                                 r6 = r6 + rs_r[u][6].to(fx.Float32)
                                                 r7 = r7 + rs_r[u][7].to(fx.Float32)
-                                        for u in range_constexpr(4):
+                                        for u in range_constexpr(8):
                                             a0 = a0 + rs[u][0].to(fx.Float32)
                                             a1 = a1 + rs[u][1].to(fx.Float32)
                                             a2 = a2 + rs[u][2].to(fx.Float32)
@@ -807,39 +809,90 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                                             a5 = a5 + rs[u][5].to(fx.Float32)
                                             a6 = a6 + rs[u][6].to(fx.Float32)
                                             a7 = a7 + rs[u][7].to(fx.Float32)
-                                        pos = pos + 4
+                                        pos = pos + 8
                                     else:
-                                        s0 = fx.ptr_load(id_base + fx.Int64(pos))
-                                        v0 = fx.generic_load(
-                                            inope_base + fx.Int64(s0) * D_V + d_off,
-                                            dtype=fx.BFloat16,
-                                            count=8,
-                                            nontemporal=True,
-                                        )
-                                        a0 = a0 + v0[0].to(fx.Float32)
-                                        a1 = a1 + v0[1].to(fx.Float32)
-                                        a2 = a2 + v0[2].to(fx.Float32)
-                                        a3 = a3 + v0[3].to(fx.Float32)
-                                        a4 = a4 + v0[4].to(fx.Float32)
-                                        a5 = a5 + v0[5].to(fx.Float32)
-                                        a6 = a6 + v0[6].to(fx.Float32)
-                                        a7 = a7 + v0[7].to(fx.Float32)
-                                        if lane < 8:
-                                            v0_r = fx.generic_load(
-                                                irope_base + fx.Int64(s0) * D_ROPE + d_off,
+                                        can4 = fx.Int32(0)
+                                        if pos + 4 <= end:
+                                            if load_kv(pos + 3) == cur_kv:
+                                                can4 = fx.Int32(1)
+                                        if can4 != 0:
+                                            s_lane = fx.Int32(0)
+                                            if lane < 4:
+                                                s_lane = fx.ptr_load(id_base + fx.Int64(pos + lane))
+                                            ss = [
+                                                fx.Int32(rocdl.readlane(T.i32, s_lane, u))
+                                                for u in range_constexpr(4)
+                                            ]
+                                            rs = [
+                                                fx.generic_load(
+                                                    inope_base + fx.Int64(ss[u]) * D_V + d_off,
+                                                    dtype=fx.BFloat16,
+                                                    count=8,
+                                                    nontemporal=True,
+                                                )
+                                                for u in range_constexpr(4)
+                                            ]
+                                            if lane < 8:
+                                                rs_r = [
+                                                    fx.generic_load(
+                                                        irope_base + fx.Int64(ss[u]) * D_ROPE + d_off,
+                                                        dtype=fx.BFloat16,
+                                                        count=8,
+                                                        nontemporal=True,
+                                                    )
+                                                    for u in range_constexpr(4)
+                                                ]
+                                                for u in range_constexpr(4):
+                                                    r0 = r0 + rs_r[u][0].to(fx.Float32)
+                                                    r1 = r1 + rs_r[u][1].to(fx.Float32)
+                                                    r2 = r2 + rs_r[u][2].to(fx.Float32)
+                                                    r3 = r3 + rs_r[u][3].to(fx.Float32)
+                                                    r4 = r4 + rs_r[u][4].to(fx.Float32)
+                                                    r5 = r5 + rs_r[u][5].to(fx.Float32)
+                                                    r6 = r6 + rs_r[u][6].to(fx.Float32)
+                                                    r7 = r7 + rs_r[u][7].to(fx.Float32)
+                                            for u in range_constexpr(4):
+                                                a0 = a0 + rs[u][0].to(fx.Float32)
+                                                a1 = a1 + rs[u][1].to(fx.Float32)
+                                                a2 = a2 + rs[u][2].to(fx.Float32)
+                                                a3 = a3 + rs[u][3].to(fx.Float32)
+                                                a4 = a4 + rs[u][4].to(fx.Float32)
+                                                a5 = a5 + rs[u][5].to(fx.Float32)
+                                                a6 = a6 + rs[u][6].to(fx.Float32)
+                                                a7 = a7 + rs[u][7].to(fx.Float32)
+                                            pos = pos + 4
+                                        else:
+                                            s0 = fx.ptr_load(id_base + fx.Int64(pos))
+                                            v0 = fx.generic_load(
+                                                inope_base + fx.Int64(s0) * D_V + d_off,
                                                 dtype=fx.BFloat16,
                                                 count=8,
                                                 nontemporal=True,
                                             )
-                                            r0 = r0 + v0_r[0].to(fx.Float32)
-                                            r1 = r1 + v0_r[1].to(fx.Float32)
-                                            r2 = r2 + v0_r[2].to(fx.Float32)
-                                            r3 = r3 + v0_r[3].to(fx.Float32)
-                                            r4 = r4 + v0_r[4].to(fx.Float32)
-                                            r5 = r5 + v0_r[5].to(fx.Float32)
-                                            r6 = r6 + v0_r[6].to(fx.Float32)
-                                            r7 = r7 + v0_r[7].to(fx.Float32)
-                                        pos = pos + 1
+                                            a0 = a0 + v0[0].to(fx.Float32)
+                                            a1 = a1 + v0[1].to(fx.Float32)
+                                            a2 = a2 + v0[2].to(fx.Float32)
+                                            a3 = a3 + v0[3].to(fx.Float32)
+                                            a4 = a4 + v0[4].to(fx.Float32)
+                                            a5 = a5 + v0[5].to(fx.Float32)
+                                            a6 = a6 + v0[6].to(fx.Float32)
+                                            a7 = a7 + v0[7].to(fx.Float32)
+                                            if lane < 8:
+                                                v0_r = fx.generic_load(
+                                                    irope_base + fx.Int64(s0) * D_ROPE + d_off,
+                                                    dtype=fx.BFloat16,
+                                                    count=8,
+                                                    nontemporal=True,
+                                                )
+                                                r0 = r0 + v0_r[0].to(fx.Float32)
+                                                r1 = r1 + v0_r[1].to(fx.Float32)
+                                                r2 = r2 + v0_r[2].to(fx.Float32)
+                                                r3 = r3 + v0_r[3].to(fx.Float32)
+                                                r4 = r4 + v0_r[4].to(fx.Float32)
+                                                r5 = r5 + v0_r[5].to(fx.Float32)
+                                                r6 = r6 + v0_r[6].to(fx.Float32)
+                                                r7 = r7 + v0_r[7].to(fx.Float32)
+                                            pos = pos + 1
 
                     if cur_kv >= 0:
                         row_base = dkv_base + fx.Int64(cur_kv) * D_QK

@@ -16,14 +16,23 @@ gather-reduce of the per-slot contributions per kv row, its boundary merge, and 
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
+
+# Slots a gather block stages in LDS; the driver's g_tile must not exceed it.
+_GATHER_LDS_SLOTS = 1024
 
 
 def build_dkv_kernels(H: int, D_V: int, D_QK: int):
     """The gather-reduce, boundary-merge and cast kernels and their launchers."""
     assert H == 64 and D_V == 512 and D_QK >= D_V
     D_ROPE = D_QK - D_V
+
+    @fx.struct
+    class GatherShared:
+        sv: fx.Array[fx.Int32, _GATHER_LDS_SLOTS, 16]  # this block's sorted keys
+        ids: fx.Array[fx.Int32, _GATHER_LDS_SLOTS, 16]  # this block's slot indices
 
     @flyc.kernel(known_block_size=[64, 1, 1])
     def _dkv_segmented_gather_kernel(
@@ -68,14 +77,39 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
             bf_val_base = fx.get_iter(BFirstVal)
             bl_val_base = fx.get_iter(BLastVal)
 
-            last_kv = fx.ptr_load(sv_base + fx.Int64(end - 1))
+            lds = fx.SharedAllocator().allocate(GatherShared).peek()
+            sv_lds = lds.sv.ptr
+            id_lds = lds.ids.ptr
+            # Stage this block's sorted keys and slot indices in LDS once, so the main loop does
+            # not serialize two dependent HBM loads before each batch of interm rows.
+            nlocal = end - start
+            it = fx.Int32(0)
+            while it * 64 < nlocal:
+                p_ld = it * 64 + lane
+                if p_ld < nlocal:
+                    gidx = fx.Int64(start + p_ld)
+                    fx.ptr_store(fx.ptr_load(sv_base + gidx), sv_lds + p_ld)
+                    fx.ptr_store(fx.ptr_load(id_base + gidx), id_lds + p_ld)
+                it = it + 1
+            gpu.barrier()
+
+            def load_kv_global(idx_i32):
+                return fx.ptr_load(sv_base + fx.Int64(idx_i32))
+
+            def load_kv(idx_i32):
+                return fx.ptr_load(sv_lds + (idx_i32 - start))
+
+            def load_id(idx_i32):
+                return fx.ptr_load(id_lds + (idx_i32 - start))
+
+            last_kv = load_kv(end - 1)
             if last_kv >= 0:
                 prev_kv = fx.Int32(-1)
                 if start > 0:
-                    prev_kv = fx.ptr_load(sv_base + fx.Int64(start - 1))
+                    prev_kv = load_kv_global(start - 1)
                 next_kv = fx.Int32(-1)
                 if end < N_total:
-                    next_kv = fx.ptr_load(sv_base + fx.Int64(end))
+                    next_kv = load_kv_global(end)
 
                 zero_f = fx.Float32(0.0)
                 d_off = fx.Int64(lane * 8)
@@ -86,7 +120,7 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                 a4, a5, a6, a7 = zero_f, zero_f, zero_f, zero_f
 
                 while pos < end:
-                    kv0 = fx.ptr_load(sv_base + fx.Int64(pos))
+                    kv0 = load_kv(pos)
                     if kv0 < 0:
                         pos = pos + 1
                     else:
@@ -127,12 +161,15 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                             a0, a1, a2, a3 = zero_f, zero_f, zero_f, zero_f
                             a4, a5, a6, a7 = zero_f, zero_f, zero_f, zero_f
 
-                        can16 = fx.Int32(0)
-                        if pos + 16 <= end:
-                            if fx.ptr_load(sv_base + fx.Int64(pos + 15)) == cur_kv:
-                                can16 = fx.Int32(1)
-                        if can16 != 0:
-                            ss = [fx.ptr_load(id_base + fx.Int64(pos + u)) for u in range_constexpr(16)]
+                        can8 = fx.Int32(0)
+                        if pos + 8 <= end:
+                            if load_kv(pos + 7) == cur_kv:
+                                can8 = fx.Int32(1)
+                        if can8 != 0:
+                            # 8-row body: one coalesced 32B index load + 8 v_readlane_b32 into
+                            # SGPRs and 8 independent 1KB rows in flight.
+                            idv = load_id(pos + (lane & 7))
+                            ss = [fx.Int32(rocdl.readlane(T.i32, idv, u)) for u in range_constexpr(8)]
                             rs = [
                                 fx.generic_load(
                                     interm_base + fx.Int64(ss[u]) * D_V + d_off,
@@ -140,9 +177,9 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                                     count=8,
                                     nontemporal=True,
                                 )
-                                for u in range_constexpr(16)
+                                for u in range_constexpr(8)
                             ]
-                            for u in range_constexpr(16):
+                            for u in range_constexpr(8):
                                 a0 = a0 + rs[u][0].to(fx.Float32)
                                 a1 = a1 + rs[u][1].to(fx.Float32)
                                 a2 = a2 + rs[u][2].to(fx.Float32)
@@ -151,14 +188,14 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                                 a5 = a5 + rs[u][5].to(fx.Float32)
                                 a6 = a6 + rs[u][6].to(fx.Float32)
                                 a7 = a7 + rs[u][7].to(fx.Float32)
-                            pos = pos + 16
+                            pos = pos + 8
                         else:
                             can4 = fx.Int32(0)
                             if pos + 4 <= end:
-                                if fx.ptr_load(sv_base + fx.Int64(pos + 3)) == cur_kv:
+                                if load_kv(pos + 3) == cur_kv:
                                     can4 = fx.Int32(1)
                             if can4 != 0:
-                                ss = [fx.ptr_load(id_base + fx.Int64(pos + u)) for u in range_constexpr(4)]
+                                ss = [load_id(pos + u) for u in range_constexpr(4)]
                                 rs = [
                                     fx.generic_load(
                                         interm_base + fx.Int64(ss[u]) * D_V + d_off,
@@ -179,7 +216,7 @@ def build_dkv_kernels(H: int, D_V: int, D_QK: int):
                                     a7 = a7 + rs[u][7].to(fx.Float32)
                                 pos = pos + 4
                             else:
-                                s0 = fx.ptr_load(id_base + fx.Int64(pos))
+                                s0 = load_id(pos)
                                 r0 = fx.generic_load(
                                     interm_base + fx.Int64(s0) * D_V + d_off,
                                     dtype=fx.BFloat16,

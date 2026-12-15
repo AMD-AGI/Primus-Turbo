@@ -33,16 +33,23 @@ import math
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
+from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from primus_turbo.flydsl.attention.sparse_mla_bwd_v2_band import build_band_kernels
 from primus_turbo.flydsl.attention.sparse_mla_bwd_v2_dkv import build_dkv_kernels
 from primus_turbo.flydsl.attention.sparse_mla_bwd_v2_fused import build_fused_kernels
+from primus_turbo.flydsl.attention.sparse_mla_bwd_v2_swa import build_swa_kernels
 
 _LOG2E = 1.4426950408889634
 _KERNEL_CACHE: dict = {}
 _AUX_STREAMS: dict = {}
+# FP contraction only (no reassociation/unsafe-math): contracts mul+add into FMA in the dQ/P/dS kernels.
+_COMPILE_HINTS: dict = {
+    "dq_swa": {"fastmath": "contract"},
+    "dq_swa_dsp": {"fastmath": "contract"},
+}
 
 # Cap intermediate workspace to ~68M slots (~68 GiB fused / ~87 GiB split on MI355X).
 _MAX_INTERM_SLOTS = 68 * 1024 * 1024
@@ -62,7 +69,8 @@ def supports_v2_flydsl() -> bool:
 def _build_split_kernels(H: int, D_V: int, D_QK: int):
     assert H == 64 and D_V == 512 and D_QK >= D_V
 
-    launch_dq, launch_fused, launch_dkv = build_fused_kernels(H, D_V, D_QK)
+    launch_dq, launch_dq_swa, launch_fused, launch_dkv = build_fused_kernels(H, D_V, D_QK)
+    launch_dq_swa_dsp, launch_dq_swa_dq = build_swa_kernels(H, D_V, D_QK)
     launch_gather, launch_bmerge, launch_cast = build_dkv_kernels(H, D_V, D_QK)
     launch_dkv_swa_d256, launch_dkv_swa_d128, launch_dkv_pool_d256, launch_dkv_pool_reduce = (
         build_band_kernels(H, D_V, D_QK)
@@ -113,20 +121,49 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
             )
             fx.ptr_store(psum, fx.get_iter(Partial) + fx.Int64(b) * H + fx.Int64(tid))
 
-    @flyc.kernel(known_block_size=[64, 1, 1])
+    @fx.struct
+    class SinkP2Shared:
+        red: fx.Array[fx.Float32, 512, 16]
+
+    @flyc.kernel(known_block_size=[512, 1, 1])
     def _dsink_final_kernel(
         Partial: fx.Tensor,
         dSink: fx.Tensor,
         n_blk: fx.Int32,
     ):
-        """Pass 2: reduce Partial[0..n_blk-1, h] -> dSink[h] = -sum."""
-        h = fx.Int32(gpu.thread_idx.x)
+        """Pass 2: deterministic 8-way-per-head reduction of Partial[0..n_blk-1, h] -> dSink[h] = -sum.
+
+        Eight 64-lane groups (sub = tid // H) each sum every 8th row (64-head coalesced loads) and
+        group 0 combines them through LDS; the split and add order are fixed, so it is deterministic.
+        """
+        lds = fx.SharedAllocator().allocate(SinkP2Shared).peek()
+        red_ptr = lds.red.ptr
+        tid = fx.Int32(gpu.thread_idx.x)
+        h = tid % H
+        sub = tid // H  # 0..7
         part_base = fx.get_iter(Partial)
+        nb8 = (n_blk + 7) // 8
         acc_init = [fx.Float32(0.0)]
-        for b, st in range(0, n_blk, 1, init=acc_init):
-            v = fx.ptr_load(part_base + fx.Int64(b) * H + fx.Int64(h))
-            acc_final = yield [st[0] + v]
-        fx.ptr_store(fx.Float32(0.0) - acc_final, fx.get_iter(dSink) + fx.Int64(h))
+        for j, st in range(0, nb8, 1, init=acc_init):
+            b = fx.Int32(j) * 8 + sub
+            inb = b < n_blk
+            b_c = inb.select(b, fx.Int32(0))
+            v = fx.ptr_load(part_base + fx.Int64(b_c) * H + fx.Int64(h))
+            acc_final = yield [st[0] + inb.select(v, fx.Float32(0.0))]
+        fx.ptr_store(acc_final, red_ptr + tid)
+        gpu.barrier()
+        if sub == 0:
+            total = (
+                fx.ptr_load(red_ptr + tid)
+                + fx.ptr_load(red_ptr + (tid + H))
+                + fx.ptr_load(red_ptr + (tid + 2 * H))
+                + fx.ptr_load(red_ptr + (tid + 3 * H))
+                + fx.ptr_load(red_ptr + (tid + 4 * H))
+                + fx.ptr_load(red_ptr + (tid + 5 * H))
+                + fx.ptr_load(red_ptr + (tid + 6 * H))
+                + fx.ptr_load(red_ptr + (tid + 7 * H))
+            )
+            fx.ptr_store(fx.Float32(0.0) - total, fx.get_iter(dSink) + fx.Int64(h))
 
     @flyc.jit
     def launch_dsink_p1(
@@ -149,10 +186,13 @@ def _build_split_kernels(H: int, D_V: int, D_QK: int):
         n_blk: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
-        _dsink_final_kernel(Partial, dSink, n_blk).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
+        _dsink_final_kernel(Partial, dSink, n_blk).launch(grid=(1, 1, 1), block=(512, 1, 1), stream=stream)
 
     return (
         launch_dq,
+        launch_dq_swa,
+        launch_dq_swa_dsp,
+        launch_dq_swa_dq,
         launch_fused,
         launch_dkv,
         launch_dkv_swa_d256,
@@ -173,6 +213,9 @@ def _get_entry(H: int, D_V: int, D_QK: int):
     if entry is None:
         (
             launch_dq,
+            launch_dq_swa,
+            launch_dq_swa_dsp,
+            launch_dq_swa_dq,
             launch_fused,
             launch_dkv,
             launch_dkv_swa_d256,
@@ -187,6 +230,9 @@ def _get_entry(H: int, D_V: int, D_QK: int):
         ) = _build_split_kernels(H, D_V, D_QK)
         entry = {
             "launch_dq": launch_dq,
+            "launch_dq_swa": launch_dq_swa,
+            "launch_dq_swa_dsp": launch_dq_swa_dsp,
+            "launch_dq_swa_dq": launch_dq_swa_dq,
             "launch_fused": launch_fused,
             "launch_dkv": launch_dkv,
             "launch_dkv_swa_d256": launch_dkv_swa_d256,
@@ -199,6 +245,9 @@ def _get_entry(H: int, D_V: int, D_QK: int):
             "launch_dsink_p1": launch_dsink_p1,
             "launch_dsink_p2": launch_dsink_p2,
             "dq": None,
+            "dq_swa": None,
+            "dq_swa_dsp": None,
+            "dq_swa_dq": None,
             "fused": None,
             "dkv": None,
             "dkv_swa_d256": None,
@@ -218,7 +267,12 @@ def _get_entry(H: int, D_V: int, D_QK: int):
 def _run_or_compile(entry: dict, name: str, args: tuple):
     fn = entry[name]
     if fn is None:
-        fn = flyc.compile(entry["launch_" + name], *args)
+        hints = _COMPILE_HINTS.get(name)
+        if hints:
+            with CompilationContext.compile_hints(hints):
+                fn = flyc.compile(entry["launch_" + name], *args)
+        else:
+            fn = flyc.compile(entry["launch_" + name], *args)
         entry[name] = fn
     fn(*args)
 
@@ -258,28 +312,67 @@ def sparse_mla_bwd_v2_swa(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
     stream = fx.Stream(torch.cuda.current_stream(dev))
     entry = _get_entry(H, D_V, D_QK)
 
-    _run_or_compile(
-        entry,
-        "dq",
-        (
-            q,
-            kv_2d,
-            o,
-            do_lora,
-            topk_indices,
-            lse,
-            delta,
-            dq,
-            ds_buf,
-            p_buf,
-            0,
-            T_len,
-            K_len,
-            float(scale),
-            1,
-            stream,
-        ),
-    )
+    if K_len <= 128:
+        # Two-kernel 2-WG/CU split: P/dS/delta first, then dQ = dS @ K.
+        num_kv = int(kv_2d.shape[0])
+        _run_or_compile(
+            entry,
+            "dq_swa_dsp",
+            (
+                q,
+                kv_2d,
+                do_lora,
+                topk_indices,
+                lse,
+                delta,
+                ds_buf,
+                p_buf,
+                0,
+                T_len,
+                K_len,
+                num_kv,
+                float(scale),
+                stream,
+            ),
+        )
+        _run_or_compile(
+            entry,
+            "dq_swa_dq",
+            (
+                kv_2d,
+                topk_indices,
+                ds_buf,
+                dq,
+                0,
+                T_len,
+                K_len,
+                num_kv,
+                stream,
+            ),
+        )
+    else:
+        _run_or_compile(
+            entry,
+            "dq",
+            (
+                q,
+                kv_2d,
+                o,
+                do_lora,
+                topk_indices,
+                lse,
+                delta,
+                dq,
+                ds_buf,
+                p_buf,
+                0,
+                T_len,
+                K_len,
+                float(scale),
+                1,
+                stream,
+            ),
+        )
     swa_name = "dkv_swa_d128" if T_len <= 10240 else "dkv_swa_d256"
     _run_or_compile(entry, swa_name, (q, do_lora, ds_buf, p_buf, dkv_2d, T_len, K_len, stream))
 
@@ -394,6 +487,7 @@ def run_fused_dq_interm(q, kv, o, do, topk_indices, lse, delta, dq, interm, scal
             K_len,
             float(scale),
             1,
+            int(kv_2d.shape[0]),
             fx.Stream(stream),
         ),
     )
@@ -437,7 +531,7 @@ def sparse_mla_bwd_v2_split(
     use_i16_sort = num_kv <= 32767
 
     max_n_total = t_chunk_max * K_len
-    max_g_tile = 2048 if max_n_total >= 4 * 1024 * 1024 else (1024 if max_n_total >= 1024 * 1024 else 256)
+    max_g_tile = 1024 if max_n_total >= 8 * 1024 * 1024 else (512 if max_n_total >= 1024 * 1024 else 256)
     max_n_blocks = (max_n_total + max_g_tile - 1) // max_g_tile
     b_first_kv = torch.empty((max_n_blocks,), dtype=torch.int32, device=dev)
     b_last_kv = torch.empty((max_n_blocks,), dtype=torch.int32, device=dev)
@@ -487,6 +581,7 @@ def sparse_mla_bwd_v2_split(
                     K_len,
                     float(scale),
                     0,
+                    num_kv,
                     stream,
                 ),
             )
@@ -534,7 +629,7 @@ def sparse_mla_bwd_v2_split(
                 sorted_kv, si64 = torch.sort(flat_topk, stable=True)
             inv_data = si64.to(torch.int32)
 
-        g_tile = 2048 if n_total >= 4 * 1024 * 1024 else (1024 if n_total >= 1024 * 1024 else 256)
+        g_tile = 1024 if n_total >= 8 * 1024 * 1024 else (512 if n_total >= 1024 * 1024 else 256)
         n_blocks = (n_total + g_tile - 1) // g_tile
         if n_blocks > b_first_kv.shape[0]:
             b_first_kv = torch.empty((n_blocks,), dtype=torch.int32, device=dev)

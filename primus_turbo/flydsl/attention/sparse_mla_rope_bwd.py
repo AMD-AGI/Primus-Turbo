@@ -210,6 +210,11 @@ def sparse_mla_rope_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, 
 
     scratch_bytes = envs.PRIMUS_TURBO_SPARSE_MLA_BWD_SCRATCH_MB << 20
     t_chunk_max = max(1, min(T_len, scratch_bytes // (K_len * _SLOT_SCRATCH_BYTES)))
+    # Round a scratch-capped chunk down to whole 256-CU block waves: the dq and dkv_interm grids launch one
+    # 1-WG/CU block per token, so a chunk that is not a multiple of the 256 CUs ends with a partial tail wave
+    # (16 GiB / 1408 B per slot / 2048 slots -> 5957 -> 5888 tokens: 24 -> 23 waves for every full chunk).
+    if t_chunk_max < T_len and t_chunk_max >= 512:
+        t_chunk_max = (t_chunk_max // 256) * 256
     num_k64_buf = (K_len + 63) // 64
     interm_nope = torch.empty((t_chunk_max, K_len, D_V), dtype=torch.bfloat16, device=dev)
     interm_rope = torch.empty((t_chunk_max, K_len, D_ROPE), dtype=torch.bfloat16, device=dev)
@@ -263,9 +268,9 @@ def sparse_mla_rope_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, 
 
         n_total = t_chunk * K_len
         flat_topk = topk_indices[t_start : t_start + t_chunk].reshape(-1)
-        if 20 * 1024 * 1024 <= n_total < 100 * 1024 * 1024:
-            ovl_mode = "dkv"
-        elif n_total >= 512 * 1024:
+        # The sort is HBM-bound while dq is LDS/compute-bound: overlap it with dq (not with the
+        # HBM-write-bound dkv kernel) at every chunk size where a side stream pays off.
+        if n_total >= 512 * 1024:
             ovl_mode = "dq"
         else:
             ovl_mode = "none"
