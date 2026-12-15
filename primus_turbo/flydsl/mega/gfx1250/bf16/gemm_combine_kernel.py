@@ -38,6 +38,7 @@ role branches and is masked with ``live`` elsewhere -- no dynamic branch covers 
 from __future__ import annotations
 
 import functools
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -83,6 +84,10 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
 )
 from primus_turbo.flydsl.utils.buffer_ops import create_buffer_resource_from_addr
 
+# the combine's rows move to the peers with TDM (a CU copy to a peer GPU is much slower on gfx1250); 0 keeps the
+# per-lane stores, for comparison
+_COMBINE_TDM = os.environ.get("PRIMUS_TURBO_MEGA_COMBINE_TDM", "1") == "1"
+
 # fold rows per combine work item: two rows for each wave of the default 8-wave workgroup
 _FOLD_CHUNK_ROWS = 16
 # reduce work item: this many workgroup-sized token groups per counter take
@@ -118,6 +123,9 @@ def _launch_gemm_combine_nt(
     arg_grad_topk_weights: fx.Pointer,
     arg_bias: fx.Pointer,
     arg_bias_scale: fx.Pointer,
+    arg_norm_weight: fx.Pointer,
+    arg_route_weight: fx.Pointer,
+    arg_rstd: fx.Pointer,
     sym_buffer,
     stream: fx.Stream,
     grid_size: fx.Int32,
@@ -145,11 +153,18 @@ def _launch_gemm_combine_nt(
     wmma_b2b: Constexpr[int],
     lds_cosched: Constexpr[int],
     COMBINE_ONLY: Constexpr[bool],
+    HAS_POST_NORM: Constexpr[bool] = False,
+    POST_NORM_EPS: Constexpr[float] = 0.0,
+    COMBINE_TDM: Constexpr[bool] = False,
 ):
     block = m_warp * n_warp * WAVE
     # COMBINE_ONLY: the L2 output comes in through ``arg_l2``, computed elsewhere (the MXFP8 Mega's grouped
     # GEMM); every workgroup combines, and the LDS holds only the combine's chunk table
     arena_bytes = (NUM_EXPERTS + 3) * 4 if COMBINE_ONLY else tile_geometry(tile_m, tile_n, tile_k, B_NN)[3]
+    # the combine workgroups' TDM row buffers (one hidden-wide bf16 row per wave) after their chunk counters
+    row_lds_offset = ((NUM_EXPERTS + 3) * 4 + 255) // 256 * 256
+    if COMBINE_TDM:
+        arena_bytes = max(arena_bytes, row_lds_offset + m_warp * n_warp * N * EB)
     if arena_bytes > GFX1250_LDS_BYTES:
         raise ValueError(f"LDS arena {arena_bytes} B exceeds {GFX1250_LDS_BYTES} B")
     NUM_COMBINE = NUM_LEAD_COMBINE + NUM_TAIL_COMBINE
@@ -213,6 +228,9 @@ def _launch_gemm_combine_nt(
         arg_grad_topk_weights: fx.Pointer,
         arg_bias: fx.Pointer,
         arg_bias_scale: fx.Pointer,
+        arg_norm_weight: fx.Pointer,
+        arg_route_weight: fx.Pointer,
+        arg_rstd: fx.Pointer,
         sym_buffer,
     ):
         if const_expr(wmma_b2b):
@@ -419,6 +437,22 @@ def _launch_gemm_combine_nt(
                         else None
                     ),
                     block_threads=block,
+                    row_lds=cast(lds, T.i32) + fx.Int32(row_lds_offset) if const_expr(COMBINE_TDM) else None,
+                    post_norm=(
+                        (
+                            create_buffer_resource_from_addr(
+                                _addr(arg_norm_weight), num_records_bytes=N * EB
+                            ),
+                            create_buffer_resource_from_addr(_addr(arg_route_weight)),
+                            create_buffer_resource_from_addr(
+                                _addr(arg_rstd), num_records_bytes=MAX_TILES * BLOCK_M * 4
+                            ),
+                            fx.Int32(MAX_TILES * BLOCK_M),
+                            POST_NORM_EPS,
+                        )
+                        if HAS_POST_NORM
+                        else None
+                    ),
                 )
                 chunk = rocdl.readfirstlane(T.i32, ld(lds, fx.Int32(1), scope="workgroup", space=3))
                 fx.gpu.barrier()  # every wave has the chunk before thread 0 takes the next one
@@ -507,6 +541,9 @@ def _launch_gemm_combine_nt(
         arg_grad_topk_weights,
         arg_bias,
         arg_bias_scale,
+        arg_norm_weight,
+        arg_route_weight,
+        arg_rstd,
         sym_buffer,
     ).launch(grid=(grid_size, 1, 1), block=(block, 1, 1), stream=stream)
 
@@ -522,7 +559,7 @@ def _chunk_counter(device: torch.device) -> torch.Tensor:
     return torch.zeros(2, dtype=torch.int32, device=device)
 
 
-_CONSTEXPR0 = 26
+_CONSTEXPR0 = 29
 
 
 def gemm_combine_nt_gfx1250(
@@ -546,6 +583,7 @@ def gemm_combine_nt_gfx1250(
     issue_first: int = 1,
     wmma_b2b: int | None = None,
     lds_cosched: int = -1,
+    post_norm: tuple | None = None,
 ):
     """``act`` [pool rows, K] (pool order, as the L1 + activation left it) -> ``[tokens, N]`` combined,
     ``tokens = topk_idx.shape[0]``.
@@ -564,7 +602,12 @@ def gemm_combine_nt_gfx1250(
     off with ``b_nn``).
 
     ``w2`` None (``combine_only_gfx1250``): ``act`` is the L2 output already, ``[pool rows, N]`` computed
-    elsewhere, and the launch is the combine and the reduce alone."""
+    elsewhere, and the launch is the combine and the reduce alone.
+
+    ``post_norm`` = ``(norm_weight [N] bf16, route_weight [pool rows] f32, eps)``: every pool row is normalized
+    and scaled by its routing weight before the sum (Muse Spark's post-expert norm, see
+    ``ep_intranode._sum_pool_rows_post_norm``); the call returns ``(out, l2, rstd)``, the L2 output and the
+    per-pool-row f32 rstd the norm's backward reads (padding rows' rstd unset)."""
     if wmma_b2b is None:
         wmma_b2b = 0 if b_nn else 1
     lds_cosched = resolve_lds_cosched(lds_cosched, issue_first, tile_m, tile_n, m_warp, n_warp)
@@ -613,6 +656,19 @@ def gemm_combine_nt_gfx1250(
         assert bias.dtype == torch.bfloat16 and tuple(bias.shape) == (G, N), f"bias must be bf16 [{G}, {N}]"
         assert bias_scale is not None and bias_scale.dtype == torch.float32 and bias_scale.numel() == rows
         bias, bias_scale = bias.contiguous(), bias_scale.contiguous()
+    has_post_norm = post_norm is not None
+    if has_post_norm:
+        norm_weight, route_weight, post_norm_eps = post_norm
+        assert not (has_bias or has_grad_gate or b_nn), "the post norm is a forward-only, bias-free combine"
+        assert norm_weight.dtype == torch.bfloat16 and norm_weight.shape == (N,), (
+            f"norm_weight must be bf16 [{N}]"
+        )
+        assert route_weight.dtype == torch.float32 and route_weight.numel() >= rows, (
+            "one f32 weight per pool row"
+        )
+        assert N % 256 == 0, "the post norm reads whole rows of 256 columns"
+        norm_weight, route_weight = norm_weight.contiguous(), route_weight.contiguous()
+        rstd = torch.empty(int(symm.num_max_pool_tokens), dtype=torch.float32, device=act.device)
     # local stage of the L2 output: only this rank's combine workgroups read it
     l2 = act if combine_only else torch.empty(rows, N, dtype=torch.bfloat16, device=act.device)
     args = (
@@ -640,6 +696,9 @@ def gemm_combine_nt_gfx1250(
         _as_ptr(grad_topk_weights if has_grad_gate else out),
         _as_ptr(bias if has_bias else out),
         _as_ptr(bias_scale if has_bias else out),
+        _as_ptr(norm_weight if has_post_norm else out),
+        _as_ptr(route_weight if has_post_norm else out),
+        _as_ptr(rstd if has_post_norm else out),
         symm.get_sym_buffer(),
         torch.cuda.current_stream(),
         # GEMM tiles of this call's pool (the prologue's num_tile_blocks), then the combine
@@ -671,6 +730,9 @@ def gemm_combine_nt_gfx1250(
         wmma_b2b,
         lds_cosched,
         combine_only,
+        has_post_norm,
+        float(post_norm_eps) if has_post_norm else 0.0,
+        _COMBINE_TDM and N % (WAVE * 8) == 0 and not has_bias,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)
@@ -682,11 +744,16 @@ def gemm_combine_nt_gfx1250(
         fn(*args)
     if has_grad_gate:
         return out[:num_tokens], grad_topk_weights[: num_tokens * topk_idx.shape[1]].view(num_tokens, -1)
+    if has_post_norm:
+        return out[:num_tokens], l2, rstd[:rows]
     return out[:num_tokens]
 
 
-def combine_only_gfx1250(l2: torch.Tensor, handle: DispatchHandle, topk_idx: torch.Tensor, *, grad_gate=None):
+def combine_only_gfx1250(
+    l2: torch.Tensor, handle: DispatchHandle, topk_idx: torch.Tensor, *, grad_gate=None, post_norm=None
+):
     """The combine and reduce of ``gemm_combine_nt_gfx1250`` over an L2 output computed elsewhere: ``l2`` [pool rows,
     hidden] bf16 in pool order (padding rows unread) -> ``out [tokens, hidden]``, and with ``grad_gate`` (f32 per
-    pool row) also ``grad_topk_weights [tokens, topk]``, as that call returns them."""
-    return gemm_combine_nt_gfx1250(l2, None, handle, topk_idx, grad_gate=grad_gate)
+    pool row) also ``grad_topk_weights [tokens, topk]``, and with ``post_norm`` ``(out, l2, rstd)``, as that call
+    returns them."""
+    return gemm_combine_nt_gfx1250(l2, None, handle, topk_idx, grad_gate=grad_gate, post_norm=post_norm)

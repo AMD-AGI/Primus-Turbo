@@ -96,7 +96,7 @@ class _StagedFp8Harness:
     """The staged mxfp8 op vs turbo DeepEP on one EP8 shape; shared by the test classes below."""
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device=None) -> str:  # torch >= 2.17 passes the device type
         return "nccl"
 
     @property
