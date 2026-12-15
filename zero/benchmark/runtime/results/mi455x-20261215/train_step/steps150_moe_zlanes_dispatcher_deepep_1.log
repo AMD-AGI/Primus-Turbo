@@ -1,0 +1,57 @@
+CMD [zlanes] env  bench_moe_ep.py --dispatcher zeroep --iters 150 --warmup 5 --print-steps --dispatcher deepep
+START 07:06:21
+W1215 07:06:22.641000 6166 torch/distributed/run.py:982]
+W1215 07:06:22.641000 6166 torch/distributed/run.py:982] *****************************************
+W1215 07:06:22.641000 6166 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1215 07:06:22.641000 6166 torch/distributed/run.py:982] *****************************************
+W1215 07:06:24.150000 6318 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1215 07:06:24.151000 6319 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1215 07:06:24.152000 6321 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1215 07:06:24.153000 6320 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1215 07:06:24.313000 6319 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1215 07:06:24.313000 6319 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1215 07:06:24.313000 6319 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1215 07:06:24.313000 6319 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1215 07:06:24.313000 6319 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1215 07:06:24.313000 6319 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1215 07:06:24.319000 6321 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1215 07:06:24.320000 6321 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1215 07:06:24.320000 6321 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1215 07:06:24.320000 6321 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1215 07:06:24.320000 6321 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1215 07:06:24.320000 6321 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1215 07:06:24.319000 6318 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1215 07:06:24.319000 6320 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1215 07:06:24.320000 6318 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1215 07:06:24.320000 6320 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1215 07:06:24.320000 6318 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1215 07:06:24.320000 6320 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1215 07:06:24.320000 6318 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1215 07:06:24.320000 6320 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1215 07:06:24.320000 6318 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1215 07:06:24.320000 6318 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+W1215 07:06:24.320000 6320 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1215 07:06:24.320000 6320 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+/opt/venv/lib/python3.12/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+primus_zero from /home/xiaompen/zeroep_runs/rt_tmp/zlanes/zero/python/primus_zero
+primus_zero from /home/xiaompen/zeroep_runs/rt_tmp/zlanes/zero/python/primus_zero
+primus_zero from /home/xiaompen/zeroep_runs/rt_tmp/zlanes/zero/python/primus_zero
+primus_zero from /home/xiaompen/zeroep_runs/rt_tmp/zlanes/zero/python/primus_zero
+/opt/venv/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+/opt/venv/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+/opt/venv/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+/opt/venv/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+RESULT deepep cu32 stage0       T=8192 L=4 EP4 group: step   81.67 ms (fwd  27.01 bwd  54.76; p90   81.99 max  738.95)  device  29.74 GiB  outside torch   7.49 GiB (comm  0.89, 1 buffer)  torch peak  22.21 GiB  rows 65958/65958 (max/mean 1.01)  overflow 0 (warmup steps skipped 0)  check 8.482694e+08 9.774076e+05
+STEPS 79.81 79.90 80.19 80.29 81.07 80.76 80.80 80.83 80.93 80.87 81.46 80.98 81.82 81.24 81.00 81.07 81.42 81.13 81.16 81.32 81.46 81.29 81.19 81.46 81.47 81.79 81.43 81.46 81.44 81.45 81.53 81.32 81.60 81.38 81.62 81.56 81.56 81.40 81.60 81.47 81.61 81.60 81.71 81.64 81.58 81.62 81.72 81.76 81.63 81.66 81.57 81.77 81.70 81.57 81.91 81.70 81.81 81.78 81.82 81.83 81.45 81.78 81.57 82.12 81.59 82.06 81.82 81.76 81.64 82.06 81.52 81.81 81.95 81.84 81.63 81.75 82.11 87.66 80.18 81.86 81.79 81.87 81.67 81.90 81.67 81.82 81.89 81.76 81.81 81.77 81.82 81.74 81.87 82.08 81.93 88.47 80.09 81.80 81.73 86.59 81.56 81.82 81.85 83.20 738.95 77.88 79.27 80.54 80.67 80.84 81.36 81.24 81.38 81.39 81.61 81.74 81.60 81.62 81.69 81.71 81.59 81.71 87.77 81.27 81.54 81.68 81.74 81.89 81.61 81.99 81.94 81.68 81.83 81.93 81.68 81.91 81.75 81.83 81.86 82.01 81.74 82.09 81.87 81.75 81.52 82.19 81.69 89.29 81.27 81.75
+EXIT 0 07:06:55

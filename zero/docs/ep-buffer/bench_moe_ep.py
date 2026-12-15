@@ -21,6 +21,7 @@ forward of every layer and the backward from the last; weight gradients accumula
 
 Printed per run (rank 0; times are the per-step median of the slowest rank, memory the max over ranks):
   step / fwd / bwd     ms per step and its forward and backward parts
+  p90 / max            of the step times (the slowest rank of each step)
   device               device memory the run took on top of the weights and inputs (mem_get_info)
   outside torch        the part of it the torch allocator does not hold (DeepEP buffer, ZeroEP pool)
   torch peak           peak bytes the torch allocator handed out (activations, gradients, temporaries)
@@ -159,6 +160,7 @@ def main():
     p.add_argument("--layers", type=int, default=4)
     p.add_argument("--iters", type=int, default=20)
     p.add_argument("--warmup", type=int, default=5)
+    p.add_argument("--print-steps", action="store_true", help="also print every step time (slowest rank)")
     a = p.parse_args()
 
     local = int(os.environ["LOCAL_RANK"])
@@ -212,14 +214,15 @@ def main():
         evs.append(e)
     torch.cuda.synchronize()
 
-    def worst_median(vals):
+    def worst(vals):
         t = torch.tensor(vals, device=dev, dtype=torch.float64)
         dist.all_reduce(t, op=dist.ReduceOp.MAX)  # the slowest rank of each step
-        return float(t.median())
+        return t
 
-    fwd = worst_median([e[0].elapsed_time(e[1]) for e in evs])
-    bwd = worst_median([e[1].elapsed_time(e[2]) for e in evs])
-    tot = worst_median([e[0].elapsed_time(e[2]) for e in evs])
+    fwd = float(worst([e[0].elapsed_time(e[1]) for e in evs]).median())
+    bwd = float(worst([e[1].elapsed_time(e[2]) for e in evs]).median())
+    steps = worst([e[0].elapsed_time(e[2]) for e in evs])
+    tot, p90, worst_step = float(steps.median()), float(steps.quantile(0.9)), float(steps.max())
 
     stats = []
     with torch.no_grad():
@@ -263,13 +266,15 @@ def main():
         d, outside, pk, r, n, c = mem.tolist()
         print(
             f"RESULT {label:24s} T={T} L={a.layers} EP{world} {routing}: "
-            f"step {tot:7.2f} ms (fwd {fwd:6.2f} bwd {bwd:6.2f})  "
+            f"step {tot:7.2f} ms (fwd {fwd:6.2f} bwd {bwd:6.2f}; p90 {p90:7.2f} max {worst_step:7.2f})  "
             f"device {d / GiB:6.2f} GiB  outside torch {outside / GiB:6.2f} GiB (comm {c / GiB:5.2f}, {held})  "
             f"torch peak {pk / GiB:6.2f} GiB  rows {int(r)}/{int(n)} (max/mean {r / (T * a.topk):.2f})  "
             f"overflow {overflow} (warmup steps skipped {skipped})  "
             f"check {csum[0].item():.6e} {csum[1].item():.6e}",
             flush=True,
         )
+        if a.print_steps:
+            print("STEPS " + " ".join(f"{v:.2f}" for v in steps.tolist()), flush=True)
     torch.cuda.synchronize()
     dist.barrier()
     os._exit(0)

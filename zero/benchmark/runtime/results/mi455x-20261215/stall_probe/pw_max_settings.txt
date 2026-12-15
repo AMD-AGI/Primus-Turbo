@@ -1,0 +1,4 @@
+0001:01:00.0 level=manual fclk=[0: 500Mhz  1: 1950Mhz * ] sclk=[0: 250Mhz * 1: 2400Mhz  ]
+0002:01:00.0 level=manual fclk=[0: 500Mhz  1: 1950Mhz * ] sclk=[0: 250Mhz * 1: 2400Mhz  ]
+0003:01:00.0 level=manual fclk=[0: 500Mhz  1: 1950Mhz * ] sclk=[0: 250Mhz * 1: 2400Mhz  ]
+0004:01:00.0 level=manual fclk=[0: 500Mhz  1: 1950Mhz * ] sclk=[0: 250Mhz * 1: 2400Mhz  ]

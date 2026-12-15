@@ -1,0 +1,30 @@
+features high: 0x12805ab2 low: 0xc54f601e
+No. Feature               Bit : State
+00. DATA_CALCULATIONS    ( 1) : enabled
+01. DPM_GFXCLK           ( 2) : enabled
+02. DPM_FCLK             ( 3) : enabled
+03. DPM_UCLK             ( 6) : disabled
+04. DS_FCLK              ( 9) : disabled
+05. DS_GFXCLK            (10) : disabled
+06. DS_LCLK              (11) : disabled
+07. DS_MP0CLK            (12) : disabled
+08. DS_MP1CLK            (13) : enabled
+09. DS_MPIOCLK           (14) : enabled
+10. DS_SOCCLK            (15) : disabled
+11. DS_VCN               (16) : enabled
+12. PPT                  (17) : enabled
+13. TDC                  (18) : enabled
+14. THERMAL              (19) : enabled
+15. SOC_PCC              (20) : disabled
+16. FW_CTF               (26) : enabled
+17. XGMI_PER_LINK_PWR_DWN (29) : disabled
+18. PIT                  (35) : disabled
+19. DPM_GL2CLK           (39) : enabled
+20. DS_DMABECLK          (41) : enabled
+21. DS_MPIFOECLK         (42) : disabled
+22. DS_MPRASCLK          (43) : enabled
+23. DS_MPNHTCLK          (44) : enabled
+24. DS_FIOCLK            (45) : disabled
+25. DS_DXIOCLK           (46) : enabled
+26. DS_GL2CLK            (54) : disabled
+27. POWER_STABILIZATION  (60) : enabled

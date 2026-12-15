@@ -14,7 +14,8 @@
      - 超出时多出的队列要等约 2.57 ms 的轮转，E12 在真实 AG/A2A 上的卡顿就是这个原因；
      - 不超过 16 时，收发是否共用引擎对中位数没有影响（R3）；
      - 上限不按卡算（两个进程合计 24 个没有延迟），但某个进程占满 16 个时，同卡其他进程新投递的队列也要等这次轮转（R1 双进程）；
-   - SDMA 闲置约 20–50 ms、期间 CU 在忙时，下一次投递偶尔要过 1–13 ms 才开始执行（每次约 0.3–2%）。4/8 队列下真实 AG/A2A 的长尾就是这个，与主机无关（R4），机制未知；
+   - SDMA 闲置约 20–50 ms、期间 CU 在忙时，下一次投递偶尔要过 1–13 ms 才开始执行（每次约 0.3–2%）。4/8 队列下真实 AG/A2A 的长尾就是这个，与主机无关（R4）；
+   - 每张卡在干活时都有周期性的整卡停顿：空闲时 4–9 ms，有负载时 10–22 ms，同时让同一 hive 的其他卡停约 1 ms。没有 SDMA、没有通信时也存在，固定 FCLK、SCLK 档位也消除不了（R6）。训练步的长尾就是它，R4 的启动延迟【推断】也是它；
    - 阻塞本身没有全局代价（E09，0–12 个阻塞队列）。
 4. **反方向也不需要 CU 自旋**：`hipStreamWaitValue64` 可以在 SDMA 写 flag 后 ~2.2 µs 内放行一个未修改的 kernel。这为"GEMM 零修改的 chunk 级重叠"提供了依据。
 5. **SDMA payload 对 GEMM 的干扰在噪声到 ~3% 之间**（FP8 大 M 形状最敏感）。但"整个通信操作不占 CU"不成立：投递、reduce、消费端等待仍然需要 CU 或 CP。
@@ -37,7 +38,7 @@
 | --- | --- |
 | [01-mi455x-hardware.md](01-mi455x-hardware.md) | 硬件机制：引擎/队列、packet 能力、内存序、代价模型、能力矩阵 |
 | [02-current-runtime-audit.md](02-current-runtime-audit.md) | 现有 Zero 的 9 个算子调用链、资源、技术债核实、对统一 Runtime 的启示 |
-| [03-experiment-plan.md](03-experiment-plan.md) | 实验工具、E01–E07、第二批 E08–E18 与 R1–R5（都已完成） |
+| [03-experiment-plan.md](03-experiment-plan.md) | 实验工具、E01–E07、第二批 E08–E18 与 R1–R6（都已完成） |
 | [04-experiment-results.md](04-experiment-results.md) | 实验结果与结论，与既有数据的差异 |
 | [05-architecture-options.md](05-architecture-options.md) | A / B / C 三种架构的比较与选择依据 |
 | [06-proposed-runtime.md](06-proposed-runtime.md) | 推荐设计：分层、队列/引擎归属、API 草案、内存序、依赖与推进、内存管理、代价模型、风险 |
@@ -69,9 +70,10 @@
 | `run_second_batch.sh` | 第二批 E08–E18 |
 | `run_queue_research.sh` | R1–R4 |
 | `ep_collective_overlap.py` | R5：EP 与 all-gather 同时跑（4 卡 torchrun） |
+| `stall_probe.hip` | R6：没有通信时测整卡停顿（每卡一个进程） |
 | `summarize.py` | 生成 04 中第一批的表格 |
 
-原始日志、环境信息和每条命令在 `zero/benchmark/runtime/results/mi455x-20261213/`（第一批、E12）、`results/mi455x-20261214/`（第二批、R1–R4）和 `results/mi455x-20261215/`（R5）。
+原始日志、环境信息和每条命令在 `zero/benchmark/runtime/results/mi455x-20261213/`（第一批、E12）、`results/mi455x-20261214/`（第二批、R1–R4）和 `results/mi455x-20261215/`（R5、R6）。
 
 ```bash
 # in the container, from zero/

@@ -1,0 +1,32 @@
+LAUNCH_MONO_NS 6319280261615
+RESULT dev 0 pci 0001:01 load 0 secs 10.0 thr_us 200 gaps 30
+GAP 0 at_ms 1021.069 len_us 751.7
+GAP 0 at_ms 1021.875 len_us 6577.8
+GAP 0 at_ms 1261.677 len_us 619.4
+GAP 0 at_ms 1262.479 len_us 5611.8
+GAP 0 at_ms 1502.315 len_us 618.9
+GAP 0 at_ms 1503.116 len_us 5615.3
+GAP 0 at_ms 1742.955 len_us 622.8
+GAP 0 at_ms 1743.759 len_us 5626.8
+GAP 0 at_ms 1983.592 len_us 620.6
+GAP 0 at_ms 1984.394 len_us 5502.0
+GAP 0 at_ms 2224.245 len_us 620.0
+GAP 0 at_ms 2225.047 len_us 5711.0
+GAP 0 at_ms 2464.871 len_us 621.4
+GAP 0 at_ms 2465.674 len_us 5067.5
+GAP 0 at_ms 2750.450 len_us 623.9
+GAP 0 at_ms 2751.255 len_us 7744.6
+GAP 0 at_ms 3337.566 len_us 642.8
+GAP 0 at_ms 3338.391 len_us 4039.6
+GAP 0 at_ms 3680.062 len_us 622.6
+GAP 0 at_ms 3680.867 len_us 6047.6
+GAP 0 at_ms 4269.178 len_us 619.7
+GAP 0 at_ms 4269.980 len_us 5045.0
+GAP 0 at_ms 5007.061 len_us 622.6
+GAP 0 at_ms 5007.867 len_us 6131.0
+GAP 0 at_ms 5938.666 len_us 620.2
+GAP 0 at_ms 5939.468 len_us 5692.3
+GAP 0 at_ms 7121.892 len_us 619.1
+GAP 0 at_ms 7122.694 len_us 4603.2
+GAP 0 at_ms 8633.635 len_us 620.2
+GAP 0 at_ms 8634.437 len_us 4067.1

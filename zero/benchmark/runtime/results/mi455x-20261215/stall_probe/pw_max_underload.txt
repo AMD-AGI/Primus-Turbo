@@ -1,0 +1,2 @@
+GPU 0 under load pp_dpm_sclk: 0: 250Mhz  1: 2301Mhz * 2: 2400Mhz
+GPU 0 under load pp_dpm_fclk: 0: 500Mhz  1: 1950Mhz *

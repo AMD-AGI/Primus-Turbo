@@ -1,0 +1,14 @@
+median 77.09 ms, 12 tail steps
+step 55 88.0: rank 2 kernel #226 _grouped_bf16_persistent_gemm_kernel.kd +11.8 ms (after zep:ReleaseArgs) [clone .kd]); all: [(2, 226, 'kernel', 11.8), (0, 236, 'kernel', 11.0), (1, 236, 'kernel', 10.9), (3, 236, 'kernel', 9.7)]
+step 58 87.4: rank 2 gap #30 zep:Args) [clone .kd] +13.7 ms (after zep:Args, long*, long*) [clone .kd]); all: [(2, 30, 'gap', 13.7), (0, 46, 'kernel', 12.0), (1, 46, 'kernel', 11.2), (3, 46, 'kernel', 13.4)]
+step 63 87.9: rank 2 kernel #333 _grouped_bf16_persistent_gemm_kernel.kd +11.9 ms (after swiglu_with_mask_bwd_kernel.kd); all: [(2, 333, 'kernel', 11.9), (0, 338, 'kernel', 9.8), (1, 338, 'kernel', 10.0), (3, 338, 'kernel', 9.8)]
+step 65 86.1: rank 2 kernel #231 _grouped_bf16_persistent_gemm_kernel.kd +11.3 ms (after swiglu_with_mask_bwd_kernel.kd); all: [(2, 231, 'kernel', 11.3), (0, 236, 'kernel', 9.4), (1, 236, 'kernel', 9.3), (3, 236, 'kernel', 9.5)]
+step 77 86.0: rank 0 kernel #46 zep:Args, HIP_vector_type +7.8 ms (after zep:Args, HIP_vector_type); all: [(0, 46, 'kernel', 7.8), (1, 46, 'kernel', 7.8), (2, 46, 'kernel', 11.7), (3, 46, 'kernel', 8.6), (3, 81, 'kernel', 3.2)]
+step 82 86.1: rank 2 kernel #335 _grouped_variable_k_gemm_kernel.kd +10.1 ms (after _grouped_gemm_output_tail_kernel.kd); all: [(2, 335, 'kernel', 10.1), (0, 338, 'kernel', 8.5), (1, 338, 'kernel', 8.1), (3, 338, 'kernel', 8.5)]
+step 85 85.0: rank 2 kernel #98 zep:Args, HIP_vector_type +10.4 ms (after _grouped_gemm_output_tail_kernel.kd); all: [(2, 98, 'kernel', 10.4), (0, 99, 'kernel', 8.1), (1, 99, 'kernel', 7.0), (3, 99, 'kernel', 9.6)]
+step 86 87.0: rank 0 gap #136 zep:Args) [clone .kd] +13.1 ms (after zep:Args, long*, long*) [clone .kd]); all: [(0, 136, 'gap', 13.1), (1, 137, 'kernel', 9.3), (2, 137, 'kernel', 9.2), (3, 137, 'kernel', 9.1), (1, 152, 'kernel', 3.7), (2, 152, 'kernel', 3.8), (3, 152, 'kernel', 3.8)]
+step 88 89.6: rank 0 kernel #381 _grouped_variable_k_gemm_kernel.kd +13.0 ms (after _grouped_gemm_output_tail_kernel.kd); all: [(0, 381, 'kernel', 13.0), (1, 389, 'kernel', 11.6), (2, 389, 'kernel', 10.3), (3, 389, 'kernel', 10.9)]
+step 90 86.6: rank 2 kernel #43 _grouped_bf16_persistent_gemm_kernel.kd +12.2 ms (after swiglu_with_mask_fwd_kernel.kd); all: [(2, 43, 'kernel', 12.2), (0, 46, 'kernel', 10.7), (1, 46, 'kernel', 10.5), (3, 46, 'kernel', 12.1)]
+step 92 87.8: rank 2 kernel #386 _grouped_variable_k_gemm_kernel.kd +10.8 ms (after _grouped_gemm_output_tail_kernel.kd); all: [(2, 386, 'kernel', 10.8), (0, 389, 'kernel', 8.6), (1, 389, 'kernel', 9.1), (3, 389, 'kernel', 10.5)]
+step 98 87.5: rank 2 kernel #226 _grouped_bf16_persistent_gemm_kernel.kd +11.5 ms (after zep:ReleaseArgs) [clone .kd]); all: [(2, 226, 'kernel', 11.5), (0, 236, 'kernel', 10.6), (1, 236, 'kernel', 10.7), (3, 236, 'kernel', 9.1)]
+culprit ranks: {2: 9, 0: 3}
