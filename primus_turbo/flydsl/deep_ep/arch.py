@@ -80,6 +80,9 @@ class ArchTraits(NamedTuple):
     # prints and keeps spinning
     spin_timeout_cycles: int
     trap_on_timeout: bool
+    # packet encoding of the SDMA engines the V2 kernels write to (deep_ep/sdma.py ENCODINGS); empty
+    # where V2 has no SDMA path
+    sdma_packets: str = ""
 
     def copy_piece_bytes(self, op: str, num_channels: int) -> int:
         for max_channels, piece in dict(self.copy_piece_table)[op]:

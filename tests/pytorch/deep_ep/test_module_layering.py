@@ -60,6 +60,7 @@ class KernelModuleLayeringTestCase(unittest.TestCase):
         "arch": set(),
         "common": {"arch"},
         "notify_kernel": {"common"},
+        "sdma": {"arch", "common"},
         "intranode_v1_kernel": {"arch", "common"},
         "intranode_v2_kernel": {"arch", "common", "notify_kernel"},
     }
