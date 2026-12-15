@@ -56,6 +56,8 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
+    PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_WGRAD: bool = False
+    PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_DGRAD: bool = False
     PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM: bool = False
     PRIMUS_TURBO_JAX_DEEPEP_MODE: str | None = None
     PT_MEGA_FP8_COMBINE_AUTOTUNE: bool = True
@@ -290,6 +292,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bf16 ``main_grad``.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
+    ),
+    # "1" runs the overwriting (beta=0) wgrad of the FP8 tensorwise grouped GEMM as one hipBLASLt GEMM
+    # per expert (``torch._scaled_mm``) on K-contiguous copies of the FP8 operands, instead of the
+    # variable-K kernel of the selected backend. Equal up to FP32 accumulation order. Extra memory
+    # while it runs: (N + K) bytes per token row. One host synchronization per call (the group sizes);
+    # CUDA-graph capture and other calls keep the backend. Read at the first such call.
+    "PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_WGRAD": lambda: (
+        os.getenv("PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_WGRAD", "0") == "1"
+    ),
+    # "1" runs the FP8 tensorwise grouped GEMM's NN calls (the dgrad of a ``trans_b=True`` layer) at
+    # the measured shapes (GPT-OSS-20B's fc1 dgrad) as one hipBLASLt GEMM per expert on a transposed
+    # copy of the FP8 weight, kept on the weight tensor while it is unchanged (G * N * K bytes per
+    # live weight). Equal up to FP32 accumulation order. One host synchronization per call; CUDA-graph
+    # capture and other calls keep the backend. Read at the first such call.
+    "PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_DGRAD": lambda: (
+        os.getenv("PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_DGRAD", "0") == "1"
     ),
     # ================== Expert parallel ==================
     # A non-zero integer runs the EP dispatch/combine kernels on the caller's current stream

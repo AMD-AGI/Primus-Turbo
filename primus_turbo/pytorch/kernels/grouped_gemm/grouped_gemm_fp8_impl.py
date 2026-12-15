@@ -33,6 +33,13 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import (
     mx1250_operands_ok,
     mx1250_out_ok,
 )
+from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp8_scaled_mm_impl import (
+    grouped_gemm_fp8_dgrad_scaled_mm,
+    grouped_gemm_fp8_wgrad_scaled_mm,
+    host_group_lens,
+    takes_dgrad,
+    takes_wgrad,
+)
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
     BaseGroupedGEMMKernelDispatcher,
     BaseGroupedGEMMVariableKKernelDispatcher,
@@ -1028,6 +1035,26 @@ def grouped_gemm_fp8_impl(
     user_backend_choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
     granularity_enum = ScalingGranularity(granularity)
 
+    # Opt-in (PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_DGRAD): the tensorwise dgrad at measured shapes
+    # as one hipBLASLt GEMM per expert, see grouped_gemm_fp8_scaled_mm_impl.
+    if takes_dgrad(
+        a,
+        b,
+        a_scales,
+        b_scales,
+        trans_a,
+        trans_b,
+        out_dtype,
+        granularity_enum,
+        n_real,
+        group_offs_out,
+        b_k_blocked,
+    ):
+        lens = host_group_lens(group_lens, group_offs)
+        if lens is not None and sum(lens) <= a.shape[0]:
+            n_out = b.shape[-1] if n_real is None else n_real
+            return grouped_gemm_fp8_dgrad_scaled_mm(a, b, a_scales, b_scales, lens, n_out, out_dtype)
+
     kwargs = dict(
         a=a,
         b=b,
@@ -1078,6 +1105,30 @@ def grouped_gemm_fp8_variable_k_impl(
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
     user_backend_choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
     granularity_enum = ScalingGranularity(granularity)
+
+    # Opt-in (PRIMUS_TURBO_GROUPED_GEMM_FP8_HIPBLASLT_WGRAD): the overwriting tensorwise wgrad as one
+    # hipBLASLt GEMM per expert, see grouped_gemm_fp8_scaled_mm_impl.
+    if takes_wgrad(
+        a,
+        b,
+        a_scales,
+        b_scales,
+        group_lens,
+        trans_a,
+        trans_b,
+        trans_c,
+        out_dtype,
+        granularity_enum,
+        m_real,
+        n_real,
+    ):
+        lens = host_group_lens(group_lens, group_offs)
+        if lens is not None and sum(lens) <= min(a.shape[0], b.shape[0]):
+            n_out = b.shape[1] if m_real is None else m_real
+            k_out = a.shape[1] if n_real is None else n_real
+            return grouped_gemm_fp8_wgrad_scaled_mm(
+                b, a, b_scales, a_scales, lens, group_offs, n_out, k_out, out_dtype
+            )
 
     kwargs = dict(
         a=a,
