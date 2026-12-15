@@ -39,6 +39,23 @@ from primus_turbo.triton.quantization.quantization_fp8blk_utils import fp8_max_e
 
 
 @gluon.jit
+def _e_mx(amax, MAX_EXP: gl.constexpr, FLOOR: gl.constexpr):
+    """Block exponent e (scale 2^e, E8M0 byte e + 127) of the MX quantization.
+    FLOOR=1 (default): _e_g90, the existing rule with the 1e-4 block-amax floor (unchanged).
+    FLOOR=0: OCP MX exponent rule without the amax floor: the smallest power of two with amax / 2^e <= FP8_MAX,
+    e clamped to the E8M0 range (>= -127); an all-zero block gets e = 0; inf amax -> 128 as in _e_g90."""
+    if FLOOR:
+        e = _e_g90(amax, MAX_EXP)
+    else:
+        bits = amax.to(gl.int32, bitcast=True)
+        fld = (bits >> 23) & 0xFF
+        e = fld - (127 + MAX_EXP) + ((bits & 0x7FFFFF) > 0x600000).to(gl.int32)
+        e = gl.where(amax == 0, 0, gl.maximum(e, -127))
+        e = gl.where(fld == 0xFF, 128, e)
+    return e
+
+
+@gluon.jit
 def _nb_hash_bit(idx, k):
     """Sign scheme (ops/scheme2.py _hash_bit): counter-hash bit (int32 0/1) of index idx under key k (int32 bits)."""
     x = idx.to(gl.uint32) + k.to(gl.uint32, bitcast=True)
@@ -59,7 +76,7 @@ def _store_word(S, r, kb, w, KB):
 @gluon.jit
 def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
              ROW: gl.constexpr, COL: gl.constexpr, CLAMP: gl.constexpr = True, kr=0, kt=0, RS: gl.constexpr = 0,
-             TS: gl.constexpr = 0):
+             TS: gl.constexpr = 0, FLOOR: gl.constexpr = 1):
     LR: gl.constexpr = gl.DistributedLinearLayout(  # lane = half a row (64 contiguous columns)
         reg_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]],
         lane_bases=[[0, 64], [1, 0], [2, 0], [4, 0], [8, 0]],
@@ -90,7 +107,7 @@ def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: 
     )
     if ROW:
         x = gl.reshape(src.load(LR).to(gl.float32), (128, 4, 32))
-        e = _e_g90(gl.max(gl.abs(x), axis=2), MAX_EXP)  # [128, 4]
+        e = _e_mx(gl.max(gl.abs(x), axis=2), MAX_EXP, FLOOR)  # [128, 4]
         if RS != 0:  # sign scheme: sign of row m = hash(m) ^ sigma(n // 128) (= tn & 1) folded into the block scale (exact:
             # x * -2^-e == -(x * 2^-e), clamp / RNE symmetric -> the fp8 bytes of the unsigned path with bit 7 flipped)
             mr = tm * 128 + gl.arange(0, 128, layout=gl.SliceLayout(1, e.type.layout))
@@ -117,7 +134,7 @@ def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: 
         _store_word(ER, r, tn, w, N // 128)
     if COL:
         x = gl.reshape(src.load(LC).to(gl.float32), (4, 32, 128))
-        e = _e_g90(gl.max(gl.abs(x), axis=1), MAX_EXP)  # [4, 128]
+        e = _e_mx(gl.max(gl.abs(x), axis=1), MAX_EXP, FLOOR)  # [4, 128]
         if TS != 0:  # sign scheme: sign of qt row n = hash(n) ^ sigma(m // 128) (= tm & 1), folded into the block scale
             mc = tn * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, e.type.layout))
             if TS & 1:
@@ -145,7 +162,8 @@ def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: 
 @gluon.jit(do_not_specialize=["kr", "kt"])
 def _mx_dual_kernel(X, QR, ER, QT, ET, M, N, MV, NV, stride_x, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
                     ROW: gl.constexpr, COL: gl.constexpr, NPROG: gl.constexpr, NS: gl.constexpr,
-                    CLAMP: gl.constexpr = True, kr=0, kt=0, RS: gl.constexpr = 0, TS: gl.constexpr = 0):
+                    CLAMP: gl.constexpr = True, kr=0, kt=0, RS: gl.constexpr = 0, TS: gl.constexpr = 0,
+                    FLOOR: gl.constexpr = 1):
     SH: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[128, 8]], [128, 128], [1, 0])
     pid = gl.program_id(0)
     nbm = M // 128
@@ -159,7 +177,7 @@ def _mx_dual_kernel(X, QR, ER, QT, ET, M, N, MV, NV, stride_x, FP8_MAX: gl.const
             tdm.async_load(xd, [(t % nbm) * 128, (t // nbm) * 128], bufs.index(0))
             tdm.async_wait(0)
             gl.barrier()
-            _mx_tile(bufs.index(0), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP, kr, kt, RS, TS)
+            _mx_tile(bufs.index(0), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP, kr, kt, RS, TS, FLOOR)
             gl.barrier()
     else:
         for s in gl.static_range(NS - 1):
@@ -171,7 +189,7 @@ def _mx_dual_kernel(X, QR, ER, QT, ET, M, N, MV, NV, stride_x, FP8_MAX: gl.const
             tdm.async_wait(NS - 2)
             gl.barrier()
             tdm.async_load(xd, [(tl_ % nbm) * 128, (tl_ // nbm) * 128], bufs.index((it + NS - 1) % NS))
-            _mx_tile(bufs.index(it % NS), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP, kr, kt, RS, TS)
+            _mx_tile(bufs.index(it % NS), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP, kr, kt, RS, TS, FLOOR)
             gl.barrier()
     tdm.async_wait(0)
 
@@ -186,6 +204,12 @@ def packed_scale_buf(R, K, dev):
 _CLAMP = os.environ.get("PRIMUS_TURBO_MXQ_CLAMP", "0").strip().lower() in ("1", "true")
 _NS = int(os.environ.get("PRIMUS_TURBO_MXQ_NS", "0")) or None
 _WPC = int(os.environ.get("PRIMUS_TURBO_MXQ_WPC", "3"))
+# PRIMUS_TURBO_MXQ_AMAX_FLOOR: OCP MX exponent rule option. Unset or "1e-4" (default) keeps the existing 1e-4
+# block-amax floor; "0" uses the OCP MX rule without the floor (see _e_mx). Read at import.
+_FLOOR_ENV = os.environ.get("PRIMUS_TURBO_MXQ_AMAX_FLOOR", "").strip().lower()
+if _FLOOR_ENV not in ("", "1e-4", "0"):
+    raise ValueError(f"PRIMUS_TURBO_MXQ_AMAX_FLOOR={_FLOOR_ENV!r}: supported values are unset, 1e-4 or 0")
+_FLOOR = 0 if _FLOOR_ENV == "0" else 1
 
 
 def mx_quant_dual(x, dtype=torch.float8_e4m3fn, row=True, col=True, ns=None, wpc=None, nprog=None, clamp=None,
@@ -225,6 +249,7 @@ def mx_quant_dual(x, dtype=torch.float8_e4m3fn, row=True, col=True, ns=None, wpc
         NPROG=nprog,
         NS=ns,
         CLAMP=_CLAMP if clamp is None else bool(clamp),
+        FLOOR=_FLOOR,
         num_warps=8,
         **(dict(kr=nb["kr"], kt=nb["kt"], RS=nb["rs"] if row else 0, TS=nb["ts"] if col else 0) if nb else {}),
     )
