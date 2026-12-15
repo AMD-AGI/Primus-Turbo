@@ -227,18 +227,30 @@ def test_gemm_fp8_rowwise(m, n, k, layout, format, dtype, backend, auto_tune):
 @pytest.mark.parametrize("block_size", [128])
 @pytest.mark.parametrize("backend, auto_tune", TRITON_CK_BACKEND_CONFIGS)
 def test_gemm_fp8_blockwise(m, n, k, layout, format, dtype, block_size, backend, auto_tune):
-    _run_gemm_fp8_test(
-        m=m,
-        n=n,
-        k=k,
-        layout=layout,
-        format=format,
-        dtype=dtype,
-        granularity=ScalingGranularity.BLOCKWISE,
-        backend=backend,
-        auto_tune=auto_tune,
-        block_size=block_size,
-    )
+    def run():
+        _run_gemm_fp8_test(
+            m=m,
+            n=n,
+            k=k,
+            layout=layout,
+            format=format,
+            dtype=dtype,
+            granularity=ScalingGranularity.BLOCKWISE,
+            backend=backend,
+            auto_tune=auto_tune,
+            block_size=block_size,
+        )
+
+    if backend == BackendType.CK and k <= 128:
+        # CK's blockwise pipeline computes at least two K tiles; with one it used to add an
+        # out-of-range second tile (wrong NT results). A pinned CK must refuse, not run.
+        try:
+            with pytest.raises(ValueError, match="cannot handle the given inputs"):
+                run()
+        finally:
+            GlobalBackendManager.reset()
+        return
+    run()
 
 
 @pytest.mark.parametrize("m, n, k", GEMM_MX_SHAPES)
@@ -729,6 +741,24 @@ def test_gemm_fp8_config_default_backend_falls_back(dispatch_state, monkeypatch)
     envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
     with pytest.raises(RuntimeError, match="STRICT_DISPATCH"):
         _run_nt_fwd_bwd(512, 1024, 64, config)
+
+
+def test_gemm_fp8_blockwise_ck_single_k_tile_falls_back(dispatch_state):
+    """CK declines BLOCKWISE with a single K tile (k = 128): the config's CK default falls back to
+    Triton for that GEMM only, and the result matches a pinned Triton run bitwise."""
+    if not build_ck():
+        pytest.skip("the CK backend is not built")
+    m, n, k = 512, 512, 128
+    kwargs = dict(granularity=ScalingGranularity.BLOCKWISE, block_size=128)
+    torch.manual_seed(0)
+    got = _run_nt_fwd_bwd(m, n, k, Float8QuantConfig(default_backend=BackendType.CK, **kwargs))
+    # forward NT (k = 128) falls back; dgrad NN (k' = n) and wgrad TN (k' = m) stay on CK
+    assert _fp8_gemm_choices() == {("TRITON", "fallback"): 1, ("CK", "default"): 2}
+
+    torch.manual_seed(0)
+    GlobalBackendManager.set_gemm_backend(BackendType.TRITON, PrecisionType.FP8)
+    expected = _run_nt_fwd_bwd(m, n, k, Float8QuantConfig(**kwargs))
+    assert torch.equal(got[0], expected[0]), "out differs"
 
 
 def test_gemm_fp8_user_backend_overrides_config_default(dispatch_state):

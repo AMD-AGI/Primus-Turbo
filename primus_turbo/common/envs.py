@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB: int = 5120
     PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND: str | None = None
     PRIMUS_TURBO_AUTO_TUNE: bool = False
+    PRIMUS_TURBO_FUSED_GEMM_CONFIG: str | None = None
     PRIMUS_TURBO_DISPATCH_REPORT: str | None = None
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
@@ -221,7 +222,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_LOG_LEVEL": lambda: os.getenv("PRIMUS_TURBO_LOG_LEVEL", "WARNING").upper(),
     # ================== Backend selection ==================
     # GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a
-    # per-precision list: "FP4:HIPBLASLT,FP8:AITER", with "other:<backend>" for the rest. Any slot
+    # per-precision list: "FP4:HIPBLASLT,FP6:FLYDSL,FP8:AITER", with "other:<backend>" for the rest. Any slot
     # also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT".
     # Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no
     # code-level setting (``GlobalBackendManager.set_gemm_backend``); the five backend variables
@@ -261,6 +262,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel-level tuners with it. An explicit per-op backend still wins over it, and so does
     # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch.
     "PRIMUS_TURBO_AUTO_TUNE": lambda: os.getenv("PRIMUS_TURBO_AUTO_TUNE", "0") == "1",
+    # ================== Fused collective GEMMs ==================
+    # Path of a JSON file of launch-knob rules for the fused collective GEMMs (GemmA2A, A2AGemm,
+    # AgGemm, GemmRS) behind the Ulysses ops; format in
+    # ``primus_turbo/flydsl/fused_collective_gemm/launch_config.py``. Unset: the kernels' shape
+    # heuristics. Every rank of a group must read the same file: the ranks launch one kernel
+    # together, and ranks with different rules can hang. Read at the first fused launch.
+    "PRIMUS_TURBO_FUSED_GEMM_CONFIG": lambda: os.getenv("PRIMUS_TURBO_FUSED_GEMM_CONFIG") or None,
     # ================== Dispatch diagnostics ==================
     # A file path: record which backend every dispatcher picked for every input shape, and why
     # (user, autotune, default or fallback), log each new choice at INFO, and write the report
@@ -277,7 +285,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ``is_v3_atomic_fp32`` explicitly.
     "PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32": lambda: os.getenv("PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32", "1") != "0",
     # "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite ``out`` with beta=0 instead of
-    # accumulating into it, when the caller allows it and no CUDA graph is being captured.
+    # accumulating into it, when the caller allows it and no CUDA graph is being captured. The
+    # dense MXFP6 wgrad (``gemm_fp6`` with a fused ``main_grad``) follows the same switch for a
+    # bf16 ``main_grad``.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),

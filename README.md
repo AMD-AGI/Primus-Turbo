@@ -20,7 +20,7 @@ Each operator registers several kernel backends, either Primus-Turbo's own kerne
 
 | Area | What you get |
 |---|---|
-| GEMM | Dense GEMM in BF16 / FP16, FP8 (tensorwise, rowwise, blockwise, MXFP8) and MXFP4; `Linear` and `Float8Linear` layers; a fused MXFP4 MLP |
+| GEMM | Dense GEMM in BF16 / FP16, FP8 (tensorwise, rowwise, blockwise, MXFP8), MXFP4 and MXFP6; `Linear` and `Float8Linear` layers; a fused MXFP4 MLP |
 | Grouped GEMM | Per-expert GEMM for MoE with a variable-K weight-gradient kernel, and expert MLPs with SwiGLU / GeGLU fused in; BF16, FP8, MXFP8 and MXFP4 |
 | Attention | Flash attention (fixed and variable length, FP8, MLA head dims), sparse MLA, [flex attention](./docs/flex_attention.md) with custom score and mask functions, and ring + all-to-all context parallelism |
 | MoE & expert parallel | Top-k routing, permute / unpermute, expert-parallel dispatch / combine on [DeepEP](./docs/features/deep_ep.md) or ZeroEP (SDMA engines), and the fused [MegaMoE](./docs/features/mega_moe.md) layer |

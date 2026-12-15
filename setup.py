@@ -385,6 +385,10 @@ def get_common_flags():
     if "--offload-arch=gfx950" in offload_arch_list:
         cxx_flags.append("-DBUILD_HIPKITTENS_BACKEND")
         nvcc_flags.append("-DBUILD_HIPKITTENS_BACKEND")
+        # Same for the MXFP6 packer (quantization_mxfp6_gfx950.cu): its body is guarded on
+        # __gfx950__, and its torch entry points need this to exist at all.
+        cxx_flags.append("-DBUILD_MXFP6_BACKEND")
+        nvcc_flags.append("-DBUILD_MXFP6_BACKEND")
 
     # Max Jobs
     max_jobs = int(os.getenv("MAX_JOBS", "64"))

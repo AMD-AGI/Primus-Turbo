@@ -172,3 +172,24 @@ def test_dump_and_exit_hook(monkeypatch, tmp_path):
 
 def test_dispatch_source_values():
     assert [s.value for s in DispatchSource] == ["user", "autotune", "default", "fallback"]
+
+
+def test_record_pick_records_a_callers_own_fast_path(monkeypatch, tmp_path):
+    """``record_pick`` counts like ``dispatch`` does; a callable ``kwargs`` is only called when the by-shape report
+    is on (so a fast path builds no dict per call for a report nobody asked for)."""
+    built = []
+
+    def kwargs():
+        built.append(1)
+        return {"x": 5}
+
+    _FakeDispatcher.record_pick(BackendType.CK, DispatchSource.DEFAULT, kwargs)
+    assert _totals() == {("_FakeDispatcher", "CK", "default"): 1} and not built
+    _set_env(monkeypatch, "PRIMUS_TURBO_DISPATCH_REPORT", str(tmp_path / "unused.json"))
+    _FakeDispatcher.record_pick(BackendType.CK, DispatchSource.DEFAULT, kwargs)
+    _FakeDispatcher.record_pick(BackendType.CK, DispatchSource.DEFAULT, {"x": 5})
+    assert built == [1] and _totals() == {("_FakeDispatcher", "CK", "default"): 3}
+    assert (
+        dispatch_report(by_shape=True)[0]["shape"] == "(5,)"
+        and dispatch_report(by_shape=True)[0]["calls"] == 2
+    )
