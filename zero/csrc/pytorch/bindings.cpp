@@ -63,7 +63,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              pybind11::arg("poll_ge"), pybind11::arg("flag_value"), pybind11::arg("blocks") = 0,
              pybind11::arg("order_rot") = std::vector<int64_t>{}, pybind11::arg("defer") = false,
              pybind11::arg("pair")  = static_cast<zero_collective::Poster *>(nullptr),
-             pybind11::arg("chain") = false)
+             pybind11::arg("chain") = false, pybind11::arg("signal") = true)
         .def("post_xfers", &zero_collective::Poster::post_xfers, pybind11::arg("chunks"),
              pybind11::arg("xfers"), pybind11::arg("poll_ref"), pybind11::arg("poll_ge"),
              pybind11::arg("flag_value"), pybind11::arg("defer") = false,

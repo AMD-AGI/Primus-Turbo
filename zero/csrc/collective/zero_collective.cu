@@ -7,30 +7,36 @@
 // The SDMA poster of the Zero* collective GEMMs, for gfx1250 and gfx950 alike (the packets, the
 // engines' and CUs' memory ordering and the largest COPY_LINEAR come from runtime/*/<arch>/).
 //
-// One post: a kernel with one block per SDMA queue. Block i waits until its engine finished the
-// previous post (the FENCE that ends every post writes the post's sequence number into done[i];
-// a chained post, one of a call's pushes after its first, waits for the post before the call),
-// then writes the packets of its pieces, (j, c) = piece i, i + Q, ... of the chunk-major list
-// (per_link: every piece of peer i, in the Push's order):
+// One post: a kernel with one block per SDMA queue. Block i writes the packets of its pieces,
+// (j, c) = piece i, i + Q, ... of the chunk-major list (per_link: every piece of peer i, in the
+// Push's order):
 //   [POLL_REGMEM poll[j] + 8 c == / >= poll_ref]             with polls
 //   COPY_LINEAR x ceil(chunk_bytes / kMaxCopyBytes)          src[j] -> dst[j] (none: a signal)
 //   [FENCE flag value -> flag[j] + 8 c]                      with flags
-// then a FENCE of the sequence number into done[i], the write pointer and the doorbell. Every queue
-// gets the done FENCE, also without pieces, so join waits on all of them.
+// then, if the post signals, a FENCE of its sequence number into done[i] (the completion signal
+// join waits for), the write pointer and the doorbell. A signalling post gives every queue its done
+// value, also without pieces, so join waits on all of them; a queue without pieces whose engine has
+// finished every earlier post gets it from the CU and is not rung (gfx1250: when done[i] already
+// shows that; gfx950: Xfer posts, after the wait below).
 //
-// The done wait also covers ring space: the engine consumed the whole previous post, so the ring
-// is empty, and the host checks that one post fits (all of a call's chained posts together).
-// Polling rptr (host memory) would add a PCIe round trip to every post. gfx1250: a Poster's queues
-// are its own and come drained (runtime/sdma/registry.cuh). gfx950: a Poster that shares its pool
-// with an earlier one starts after the constructor's device sync, which drains the earlier one's
-// joined posts.
+// Ring space. gfx1250: the rptr convention of every queue user (runtime/sdma/ring.cuh reserve), so
+// posts need no done FENCE of their own: only a call's last post signals (a chained post before it
+// does not), and posts do not wait for the previous one's copies; a Poster's queues are its own and
+// come drained (runtime/sdma/registry.cuh). gfx950: block i first waits until its engine finished
+// the previous post (every post signals; a chained post, one of a call's pushes after its first,
+// waits for the post before the call), so the ring is empty; a Poster that shares its pool with an
+// earlier one starts after the constructor's device sync, which drains the earlier one's joined
+// posts. Both: the host checks that one post fits the ring, and all of a call's chained posts
+// together (their polls may wait for GEMMs behind the posts on the stream, so the ring must not
+// fill up with them).
 //
 // Counters: the host tracks the absolute target (every call adds the same tile count per chunk);
 // the poll does not read the counter itself. The GEMM that bumps them runs after the post kernel on
 // the stream. gfx950 polls for equality: the previous-post wait keeps the next post, and with it
 // the next GEMM, behind every still-running poll, so a poll's equality target is not passed by a
 // later call's bumps. gfx1250 polls for at least the target (primus_zero.collective.pusher), which
-// nothing can pass. Flags raised by peers can be passed, hence at-least polls on them.
+// nothing can pass. Flags raised by peers can be passed, hence at-least polls on them. Sources and
+// counters of a call are free again after its join, which every Zero* op ends with.
 #include "collective/zero_collective.h"
 
 #include "runtime/sdma/registry.cuh"
@@ -58,11 +64,37 @@ struct PostArgs {
     uint32_t    *done;
     int          Q;
     uint32_t     seq;
-    uint32_t     wait; // the post to wait for: seq - 1, or seq - 2 for a chained one
+    uint32_t     wait;   // gfx950: the post to wait for: seq - 1, or seq - 2 for a chained one
+    bool         signal; // end with the done FENCE (gfx950: always)
     uint32_t     flag;
     uint32_t     pieces; // COPY_LINEAR packets per (peer, chunk)
     Push         p;
 };
+
+// Thread 0 of block i of a post: the dword where the block's `bytes` of packets start. gfx950:
+// once the engine has finished post `wait` (done[i]), so the ring is empty; gfx1250: once they
+// fit in the ring (rptr).
+__device__ __forceinline__ uint64_t post_start(DeviceQueue &q, const uint32_t *done, uint32_t wait,
+                                               uint64_t bytes) {
+    if constexpr (zero_arch::kGfx950) {
+        while (!reached(load_sys(done), wait))
+            __builtin_amdgcn_s_sleep(8);
+        return q.w / 4;
+    } else {
+        return reserve(q, bytes);
+    }
+}
+
+// gfx1250, thread 0 of a signalling block without packets: if the engine has finished every
+// earlier post on the queue (done already at seq - 1; a post that did not signal leaves it below),
+// writes done = seq itself and returns true, so the queue is not rung; else the queue needs the
+// done FENCE.
+__device__ __forceinline__ bool store_done_if_idle(uint32_t *done, uint32_t seq) {
+    if (!reached(load_sys(done), seq - 1))
+        return false;
+    store_sys(done, seq);
+    return true;
+}
 
 // Dwords of one piece's packets.
 __host__ __device__ __forceinline__ uint64_t piece_dwords(bool poll, bool fence, uint32_t pieces) {
@@ -89,6 +121,7 @@ __device__ __forceinline__ uint64_t block_start(const Push &p, int c) {
 // Block i of a post's kernel.
 __device__ __forceinline__ void post_block(const PostArgs &a, int i) {
     __shared__ uint64_t start_dw;
+    __shared__ bool     stored;
     const Push         &p     = a.p;
     const int           total = p.num_peers * p.chunks;
     const int           n     = p.per_link ? (i < p.num_peers ? p.chunks : 0)
@@ -96,13 +129,17 @@ __device__ __forceinline__ void post_block(const PostArgs &a, int i) {
     const bool          poll  = p.poll[0] != 0;
     const bool          fence = p.flag[0] != 0;
     const uint64_t      item  = piece_dwords(poll, fence, a.pieces);
+    const bool          sig   = zero_arch::kGfx950 || a.signal;
+    const uint64_t      dw    = n * item + (sig ? kFenceDwords : 0);
     DeviceQueue        &q     = a.dq[i];
     if (threadIdx.x == 0) {
-        while (!reached(load_sys(a.done + i), a.wait))
-            __builtin_amdgcn_s_sleep(8);
-        start_dw = q.w / 4;
+        stored = !zero_arch::kGfx950 && n == 0 && sig && store_done_if_idle(a.done + i, a.seq);
+        if (!stored)
+            start_dw = post_start(q, a.done + i, a.wait, dw * 4);
     }
     __syncthreads();
+    if (stored)
+        return;
     const uint64_t s    = start_dw;
     const uint64_t mask = q.ring_bytes / 4 - 1;
     for (uint64_t x = threadIdx.x; x < (uint64_t) n * a.pieces; x += kThreads) {
@@ -132,9 +169,9 @@ __device__ __forceinline__ void post_block(const PostArgs &a, int i) {
         if (fence)
             put_fence(q.ring, at + item - kFenceDwords, mask, p.flag[j] + c * 8ull, a.flag);
     }
-    if (threadIdx.x == 0)
+    if (threadIdx.x == 0 && sig)
         put_fence(q.ring, s + n * item, mask, (uint64_t) (a.done + i), a.seq);
-    commit(q, s + n * item + kFenceDwords, true, true);
+    commit(q, s + dw, dw != 0, true);
 }
 
 // Blocks [0, a.Q) post a, the next b.Q blocks b (b.Q = 0: none).
@@ -168,6 +205,7 @@ __host__ __device__ __forceinline__ uint32_t xfer_item_dwords(const Xfer &x, uin
 __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
     __shared__ uint64_t start_dw;
     __shared__ uint32_t at[kMaxQueueItems + 1];
+    __shared__ bool     stored;
     const XferPost     &p     = a.p;
     const int           total = p.num_xfers * p.chunks;
     const int           n     = total > i ? (total - i + a.Q - 1) / a.Q : 0;
@@ -179,11 +217,6 @@ __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
         xfer_piece(x.bytes, p.chunks, it / p.num_xfers, off, size);
         at[k + 1] = xfer_item_dwords(x, size);
     }
-    if (threadIdx.x == 0) {
-        while (!reached(load_sys(a.done + i), a.seq - 1))
-            __builtin_amdgcn_s_sleep(8);
-        start_dw = q.w / 4;
-    }
     __syncthreads();
     if (threadIdx.x == 0) {
         uint32_t sum = 0;
@@ -192,13 +225,22 @@ __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
             sum += at[k];
             at[k] = sum;
         }
+        // A queue without packets is not rung if its engine has finished the previous post: gfx950
+        // waits for that, then the CU writes the done value; gfx1250 only checks for it.
+        if constexpr (zero_arch::kGfx950) {
+            start_dw = post_start(q, a.done + i, a.seq - 1, 0);
+            stored   = at[n] == 0;
+            if (stored)
+                store_sys(a.done + i, a.seq);
+        } else {
+            stored = at[n] == 0 && store_done_if_idle(a.done + i, a.seq);
+            if (!stored)
+                start_dw = post_start(q, a.done + i, a.seq - 1, (at[n] + kFenceDwords) * 4ull);
+        }
     }
     __syncthreads();
-    if (at[n] == 0) {
-        if (threadIdx.x == 0)
-            store_sys(a.done + i, a.seq);
+    if (stored)
         return;
-    }
     const uint64_t s    = start_dw;
     const uint64_t mask = q.ring_bytes / 4 - 1;
     for (int k = threadIdx.x; k < n; k += kThreads) {
@@ -279,6 +321,8 @@ public:
 
     int      Q;
     uint32_t seq = 0;
+    // the latest post that signals (join waits for it; must be the latest)
+    uint32_t signaled = 0;
     // chained posts (one call's pushes after its first): the post they wait for (the one before the
     // call) and the ring bytes of the call's posts so far
     uint32_t                chain_wait  = 0;
@@ -379,10 +423,14 @@ PostArgs post_args(Poster *poster, const Push &push, uint32_t flag_value,
 
 } // namespace
 
-void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream, bool chain) {
+void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream, bool chain,
+          bool signal) {
     uint64_t bytes;
     PostArgs a = post_args(poster, push, flag_value, &bytes);
     a.seq      = ++poster->seq;
+    a.signal   = signal || zero_arch::kGfx950;
+    if (a.signal)
+        poster->signaled = a.seq;
     if (chain) {
         // wait for the post before the call, not for any of the call's own: their pieces may poll
         // counters that GEMMs later on the stream bump
@@ -404,12 +452,15 @@ void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poste
                const Push &second_push, uint32_t second_flag, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(first != second, "a pair posts on two posters");
     check_together(*first->pool, *second->pool);
-    PostArgs a        = post_args(first, first_push, first_flag);
-    PostArgs b        = post_args(second, second_push, second_flag);
-    a.seq             = ++first->seq;
-    b.seq             = ++second->seq;
-    a.wait            = a.seq - 1;
-    b.wait            = b.seq - 1;
+    PostArgs a = post_args(first, first_push, first_flag);
+    PostArgs b = post_args(second, second_push, second_flag);
+    a.seq      = ++first->seq;
+    b.seq      = ++second->seq;
+    a.wait     = a.seq - 1;
+    b.wait     = b.seq - 1;
+    a.signal = b.signal = true;
+    first->signaled     = a.seq;
+    second->signaled    = b.seq;
     first->chain_wait = a.wait, first->chain_bytes = 0;
     second->chain_wait = b.wait, second->chain_bytes = 0;
     order(*first->pool, stream);
@@ -456,8 +507,9 @@ XferArgs xfer_args(Poster *poster, const XferPost &post, uint32_t flag_value) {
 } // namespace
 
 void post_xfers(Poster *poster, const XferPost &post, uint32_t flag_value, hipStream_t stream) {
-    XferArgs a = xfer_args(poster, post, flag_value);
-    a.seq      = ++poster->seq;
+    XferArgs a       = xfer_args(poster, post, flag_value);
+    a.seq            = ++poster->seq;
+    poster->signaled = a.seq;
     order(*poster->pool, stream);
     xfer_kernel<<<a.Q, kThreads, 0, stream>>>(a, XferArgs{});
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
@@ -467,10 +519,12 @@ void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_f
                      const XferPost &second_post, uint32_t second_flag, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(first != second, "a pair posts on two posters");
     check_together(*first->pool, *second->pool);
-    XferArgs a = xfer_args(first, first_post, first_flag);
-    XferArgs b = xfer_args(second, second_post, second_flag);
-    a.seq      = ++first->seq;
-    b.seq      = ++second->seq;
+    XferArgs a       = xfer_args(first, first_post, first_flag);
+    XferArgs b       = xfer_args(second, second_post, second_flag);
+    a.seq            = ++first->seq;
+    b.seq            = ++second->seq;
+    first->signaled  = a.seq;
+    second->signaled = b.seq;
     order(*first->pool, stream);
     order(*second->pool, stream);
     xfer_kernel<<<a.Q + b.Q, kThreads, 0, stream>>>(a, b);
@@ -478,6 +532,8 @@ void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_f
 }
 
 void join(Poster *poster, hipStream_t stream) {
+    PRIMUS_TURBO_CHECK(poster->signaled == poster->seq, "join after post ", poster->seq,
+                       ", which does not signal (the latest that does: ", poster->signaled, ")");
     join_kernel<<<1, kMaxQueues, 0, stream>>>(poster->done, poster->Q, poster->seq);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }

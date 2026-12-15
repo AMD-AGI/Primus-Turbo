@@ -162,6 +162,7 @@ class ZeroPusher:
         flag_chunk: int = 0,
         chain: bool = False,
         counter_slot: int = 0,
+        signal: bool = True,
     ) -> None:
         """Post, on the current stream, ``chunks`` pieces of ``chunk_bytes`` to every peer: piece ``c`` for
         peer ``j`` (rank + 1 + j) from ``src + j * src_peer_stride + c * chunk_bytes`` (``srcs[j] + c *
@@ -176,7 +177,8 @@ class ZeroPusher:
         ``rank * MAX_CHUNKS + flag_chunk + c`` (several pushes of one call in one region). ``chain``: one
         of a call's pushes after its first; its post does not wait for the call's earlier pushes (their
         pieces may poll counters that GEMMs later on the stream bump). ``counter_slot``: the counter set
-        (``counters(chunks, counter_slot)``)."""
+        (``counters(chunks, counter_slot)``). ``signal=False`` (a call's pushes before its last, on the
+        same poster): no completion signal for ``join`` (gfx950 signals anyway)."""
         assert 1 <= chunks <= MAX_CHUNKS
         if not self.peers:
             return
@@ -200,6 +202,7 @@ class ZeroPusher:
             list(order_rot or []),
             defer=defer,
             chain=chain,
+            signal=signal,
         )
         self._notify_deferred = defer
 

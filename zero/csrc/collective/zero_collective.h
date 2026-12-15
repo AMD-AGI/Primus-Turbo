@@ -86,13 +86,17 @@ void destroy(Poster *poster);
 int  num_queues(const Poster *poster);
 
 // Enqueued on `stream`; returns before any byte moves. Piece (j, c) goes to queue (c * num_peers +
-// j) % num_queues. Before writing its queue, the kernel waits until the engine finished the
-// previous post there (so counters and source buffers of earlier posts are no longer read).
-// chain: one of a call's pushes on this poster after its first; its post waits for the post before
-// the call, not for the call's earlier ones (the queue still runs them in order), so the call's
-// pushes can all go out before the GEMMs whose tiles their polls wait for.
+// j) % num_queues. gfx1250: the kernel writes its queues once the packets fit in their rings;
+// gfx950: once the engines finished the previous post there (so counters and source buffers of
+// earlier posts are no longer read). chain: one of a call's pushes on this poster after its first;
+// all of a call's pushes fit the rings together, and gfx950 waits for the post before the call, not
+// for the call's earlier ones (the queue still runs them in order), so the call's pushes can all go
+// out before the GEMMs whose tiles their polls wait for. signal = false (gfx1250; gfx950 always
+// signals): no completion signal for join, for a call's pushes before its last. gfx1250: a queue
+// without pieces of a signalling post is not rung if its engine has nothing outstanding (the
+// kernel writes the done value), as in post_xfers.
 void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream,
-          bool chain = false);
+          bool chain = false, bool signal = true);
 
 // post(first, ...) and post(second, ...) in one kernel launch (two posters, so two queue sets).
 void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poster *second,
@@ -107,8 +111,9 @@ void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poste
 //   COPY_LINEAR x ceil(piece / 64 MiB)                       unless nocopy
 //   FENCE flag value -> fence[k] + 8 c, k < num_fences
 // Item it = c * num_xfers + x (chunk-major) goes to queue it % num_queues. A queue left without
-// packets is not rung: the post kernel writes its done value once the previous post is done (the
-// engine has nothing outstanding then, so done stays monotonic).
+// packets is not rung once its engine has nothing outstanding (so done stays monotonic): the post
+// kernel writes its done value (gfx950 waits for the previous post; gfx1250 checks for it, and an
+// engine still busy gets the done FENCE instead).
 constexpr int      kMaxXfers  = kMaxPeers + 3;
 constexpr uint64_t kXferAlign = 256;
 
@@ -137,8 +142,8 @@ struct XferPost {
     Xfer     x[kMaxXfers];
 };
 
-// Like post: enqueued on `stream`, each queue first waits until its engine finished the poster's
-// previous post (of either kind).
+// Like post (signalling): enqueued on `stream`; gfx950: each queue first waits until its engine
+// finished the poster's previous post (of either kind).
 void post_xfers(Poster *poster, const XferPost &post, uint32_t flag_value, hipStream_t stream);
 
 // post_xfers(first, ...) and post_xfers(second, ...) in one kernel launch.
@@ -162,11 +167,13 @@ struct ReduceArgs {
 };
 void reduce(const ReduceArgs &args, hipStream_t stream);
 
-// Waits on `stream` until every copy of the latest post has completed: its sources may be reused.
+// Waits on `stream` until every copy of the latest post, and of the posts before it, has completed:
+// their sources may be reused. The latest post must signal.
 void join(Poster *poster, hipStream_t stream);
 
 // For diagnosis, without waiting on any stream: per queue, the engine's read pointer, the write
-// pointer the kernels published (bytes) and the last post sequence number the engine completed.
+// pointer the kernels published (bytes) and the sequence number of the last signalling post the
+// engine completed.
 struct QueueState {
     uint64_t rptr, wptr;
     uint32_t done;

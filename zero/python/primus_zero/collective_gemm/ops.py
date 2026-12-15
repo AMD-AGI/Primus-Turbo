@@ -230,6 +230,7 @@ def zero_ag_gemm_group(
                 AG_FLAG_REGION,
                 flag_chunk=base,
                 chain=i > 0,
+                signal=i == len(entries) - 1,
             )
     if parts != "comm":
         for a, b, out, M, N, K, off, base in entries:
@@ -398,6 +399,7 @@ def zero_gemm_rs_group(
                 flag_chunk=e["base"],
                 chain=slot > 0,
                 counter_slot=slot,
+                signal=slot == len(entries) - 1,
             )
     if parts != "comm":
         mod = _require_module("collective_gemm")

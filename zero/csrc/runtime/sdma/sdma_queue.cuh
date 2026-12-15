@@ -35,7 +35,8 @@
 namespace primus_turbo::sdma {
 
 // Everything a kernel needs to post on one queue. `w` (bytes, monotonic) lives in device memory
-// and only the posting kernels advance it. ring_bytes is a power of two.
+// and only the posting kernels advance it; `r` is the last rptr value reserve read (gfx1250), which
+// the engine has reached. ring_bytes is a power of two.
 struct DeviceQueue {
     uint32_t *ring;
     uint64_t  ring_bytes;
@@ -43,6 +44,7 @@ struct DeviceQueue {
     uint64_t *doorbell;
     uint64_t *rptr;
     uint64_t  w;
+    uint64_t  r;
 };
 
 #define PRIMUS_TURBO_CHECK_HSAKMT(expr)                                                            \
@@ -90,13 +92,15 @@ public:
     SdmaQueue &operator=(const SdmaQueue &) = delete;
 
     DeviceQueue device_queue() const {
-        auto *rptr = (uint64_t *) res_.Queue_read_ptr_aql;
+        auto          *rptr = (uint64_t *) res_.Queue_read_ptr_aql;
+        const uint64_t r    = __atomic_load_n(rptr, __ATOMIC_ACQUIRE);
         return {ring_,
                 ring_bytes_,
                 (uint64_t *) res_.Queue_write_ptr_aql,
                 res_.Queue_DoorBell_aql,
                 rptr,
-                __atomic_load_n(rptr, __ATOMIC_ACQUIRE)};
+                r,
+                r};
     }
     uint64_t        ring_bytes() const { return ring_bytes_; }
     const uint32_t *ring() const { return ring_; }

@@ -228,6 +228,48 @@ def test_ring_wraps():
     assert torch.equal(dst, srcs[posts % 2].expand(peers, -1))
 
 
+def test_chain_signals_last():
+    """gfx1250: a call's pushes before its last post no completion signal; join refuses to follow one,
+    and after the last push (which signals on every queue, also those it has no pieces for) waits for
+    the earlier pushes' copies as well."""
+    if _module().arch() == "gfx950":
+        pytest.skip("gfx950 signals every post (its ring-space convention)")
+    chunk = 8 << 20
+    poster = _Poster("chain_signal", 3)
+
+    def pieces(peers, chunks, seed, value, **kw):
+        src = _bytes(peers, chunks * chunk, seed=seed)
+        dst = torch.zeros_like(src)
+        flags = torch.zeros(peers, chunks, dtype=torch.int64, device="cuda")
+        poster.poster.post_pieces(
+            chunks,
+            chunk,
+            [s.data_ptr() for s in src],
+            [d.data_ptr() for d in dst],
+            [f.data_ptr() for f in flags],
+            [0] * peers,
+            0,
+            False,
+            value,
+            **kw,
+        )
+        poster.posts += 1
+        return src, dst, flags, value
+
+    for i in range(3):
+        # the first push fills all 3 queues, the second only queue 0
+        landed = [pieces(3, 4, 400 + 2 * i, 5 + i, chain=False, signal=False)]
+        with pytest.raises(RuntimeError):
+            poster.poster.join()
+        landed.append(pieces(1, 1, 401 + 2 * i, 9 + i, chain=True))
+        poster.poster.join()
+        torch.cuda.synchronize()
+        for src, dst, flags, value in landed:
+            assert torch.equal(dst, src)
+            assert (flags == value).all()
+        assert all(done == poster.posts for _, _, done, *_ in poster.state())
+
+
 def test_join_orders_source_reuse():
     """After join, the stream may overwrite the source: the copies have read it."""
     chunk = 32 << 20

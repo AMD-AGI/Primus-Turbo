@@ -31,11 +31,19 @@ template <Release R> __device__ __forceinline__ void release() {
 
 // Thread 0 of the posting block: waits until `bytes` more fit in q's ring after its cursor q.w
 // (the engine has read everything before rptr), then returns the cursor in dwords, where the
-// block's packets start.
-__device__ __forceinline__ uint64_t reserve(const DeviceQueue &q, uint64_t bytes) {
+// block's packets start. gfx1250: rptr is in host memory, so it is read only when the last value
+// read (q.r, never ahead of the engine) leaves too little room.
+__device__ __forceinline__ uint64_t reserve(DeviceQueue &q, uint64_t bytes) {
     const uint64_t w = q.w;
-    while (w + bytes - load_sys(q.rptr) > q.ring_bytes)
-        __builtin_amdgcn_s_sleep(8);
+    if constexpr (zero_arch::kGfx950) {
+        while (w + bytes - load_sys(q.rptr) > q.ring_bytes)
+            __builtin_amdgcn_s_sleep(8);
+    } else if (w + bytes - q.r > q.ring_bytes) {
+        uint64_t r;
+        while (w + bytes - (r = load_sys(q.rptr)) > q.ring_bytes)
+            __builtin_amdgcn_s_sleep(8);
+        q.r = r;
+    }
     return w / 4;
 }
 

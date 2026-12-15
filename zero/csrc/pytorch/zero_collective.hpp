@@ -36,12 +36,13 @@ public:
     // A zero_collective::Push with one entry per peer in each list. defer: kept for the next
     // post_pieces of another poster that names this one as `pair`, which launches both at once
     // (this one's first). chain: the next of one call's pushes on this poster (zero_collective.h
-    // post), not waiting for the previous one's copies.
+    // post), not waiting for the previous one's copies. signal = false: no completion signal for
+    // join (zero_collective.h post), for one call's pushes before its last; on its own only.
     void post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<int64_t> &srcs,
                      const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags,
                      const std::vector<int64_t> &polls, int64_t poll_ref, bool poll_ge,
                      int64_t flag_value, int64_t blocks, const std::vector<int64_t> &order_rot,
-                     bool defer, Poster *pair, bool chain = false);
+                     bool defer, Poster *pair, bool chain = false, bool signal = true);
     // A zero_collective::XferPost; each xfer is [src, dst, bytes, poll, poll_stride, nocopy,
     // fence...]. defer / pair as in post_pieces (an xfer post pairs with a deferred xfer post).
     void post_xfers(int64_t chunks, const std::vector<std::vector<int64_t>> &xfers,
