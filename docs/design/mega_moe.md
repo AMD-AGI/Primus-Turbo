@@ -175,6 +175,32 @@ six GEMM stages of one step:
   with a scalar select. The Mega variable-K wgrad writes each segment into its own output the same
   way, so a wgrad added into the segments' `main_grad` runs it rather than the shared grouped
   variable-K kernel; without `main_grad` the shared kernel's result is split by segment.
+- **In-kernel expert balance** (`fused_mega_moe(..., balance=BalanceConfig(...))`): each MoE layer
+  has its own symmetric heap (not the Mega MoE buffer) with `slots` bf16 weight slots per rank, their
+  fp32 gradient slots, the plan and per-slot tickets. The weights become two segments, this rank's
+  own experts and its slots, so the GEMMs read a lent expert in place.
+  - *Plan.* A balance kernel counts this rank's routes per expert, exchanges the counts with the
+    peers, and the first wave of block 0 plans while every other thread waits at a grid sync: the
+    smallest per-rank load `tau` (bisection) at which the overloaded ranks can shed rows to free
+    slots, at most `max_lend` lends. Every rank computes the same plan from the same counts; the CPU
+    reference `plan_ref` (tests) gives the same plan bit for bit. A plan that does not lower the
+    busiest rank by `min_gain_permille` of the mean load is replaced by the identity. Then the
+    kernel relabels the routes to physical experts (own expert or a slot) before the dispatch.
+  - *Once per weight generation.* The first forward after `advance_weight_generation()` plans and
+    pushes the lent weights into the borrowers' slots; the GEMMs wait on the slot's ready ticket
+    (the generation number), and later micro-batches of the step re-split their rows by the first
+    plan. Only a heap's first call barriers the host and syncs the device.
+  - *Backward.* dgrad reads the same slots. The borrower's wgrad of a slot goes into its fp32
+    gradient slot (overwritten by the first micro-batch, accumulated after), the owner's own rows of
+    a lent expert into an fp32 share buffer or straight into an fp32 `main_grad`. A host copy of the
+    plan, taken asynchronously in the forward, lets the backward skip the slot wgrad, the owner share
+    and the gather when nothing is lent.
+  - *Gather.* In the backward of the micro-batch marked `gather=True` (or at `gather_balance_grads()`)
+    each borrower publishes a grad-ready ticket, each owner waits for it, adds the slot into its
+    `main_grad` / `.grad` with one rounding, and writes a received ticket that the borrower's next
+    generation waits for before it overwrites the slot. Tickets are generation numbers and every
+    wait is "at least", so there is no host barrier. A wait that exceeds its timeout prints a message
+    and increments a counter in the heap, then keeps waiting.
 
 Validated at EP1 / EP2 / EP4 ([#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582)).
 Performance: [MI455X](#mi455x-gfx1250).
