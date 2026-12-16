@@ -148,12 +148,19 @@ Constraints of this mode:
   fails in the backward with "No compatible backend".
 - Any token count `M` of at least 1 runs (`M = 0` raises `ValueError`). The MXFP4 backends need `M` in multiples
   of 16 (hipBLASLt, AITER) or 64 (FlyDSL), and the weight gradient sums over it, so the op pads the tokens with
-  zero rows to a multiple of 128 before it quantizes them, and drops them again from the output and from dX
-  (both copied, not views). The zero rows contribute exactly zero, and 128 is the length the column quantizer
-  pads the weight gradient's sum to anyway, so the gradients are `gemm_fp4`'s bytes at the same `M`. With
-  gradient stochastic rounding they are `gemm_fp4`'s bytes under the same seed when `M` is a multiple of 32;
-  otherwise the rounding draws differ from `gemm_fp4`'s, and the gradients are another stochastic rounding of
-  the same values. A call whose `M` is already a multiple of 128 is not copied; an
+  zero rows to a multiple of 128 before it quantizes them, and drops them again: the output is copied without
+  them, and dX is a view of the padded gradient's first `M` rows. The zero rows contribute exactly zero, and 128
+  is the length the column quantizer pads the weight gradient's sum to anyway, so the gradients are `gemm_fp4`'s
+  bytes at the same `M` wherever both run the same library. With `default_backend=FLYDSL` and `M` off a multiple
+  of 64 they do not: `gemm_fp4` cannot run FlyDSL there (it falls back, or raises under strict dispatch), while
+  the padded op can.
+- With gradient stochastic rounding, the rounding draws depend on which quantizer kernel runs, not on the padding.
+  With `use_preshuffle` both sides quantize the output gradient with the same kernel, so the gradients are
+  `gemm_fp4`'s bytes under the same seed at any `M`. Without it, `gemm_fp4` quantizes a bf16 output gradient with
+  the FlyDSL kernel only when `M` and `N` are multiples of 64, and the op's padded `M` always is one. So the bytes
+  match when `M` is a multiple of 64; otherwise the gradients can be another stochastic rounding of the same
+  values.
+- A call whose `M` is already a multiple of 128 is not copied; an
   unaligned one copies `x`, the output gradient and the output, and runs the GEMMs on up to 127 extra rows, which
   matters only for small `M`.
 - Size limit: `x` (`M * K`) and the gradient (`M * N`), with `M` rounded up to 128, must each have fewer than
