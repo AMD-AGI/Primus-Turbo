@@ -212,6 +212,11 @@ if _FLOOR_ENV not in ("", "1e-4", "0"):
 _FLOOR = 0 if _FLOOR_ENV == "0" else 1
 
 
+from primus_turbo import triton_fast_launch as _FL
+
+_FL_Q = []
+
+
 def mx_quant_dual(x, dtype=torch.float8_e4m3fn, row=True, col=True, ns=None, wpc=None, nprog=None, clamp=None,
                   pad_to=None, nb=None):
     """x bf16 [M, N] -> (qr [M, N], er packed [M/128, N*4], qt [N, M], et packed [N/128, M*4]); a disabled
@@ -231,6 +236,18 @@ def mx_quant_dual(x, dtype=torch.float8_e4m3fn, row=True, col=True, ns=None, wpc
     fmax = float(torch.finfo(dtype).max)
     dummy_q = qr if row else qt
     dummy_e = er if row else et
+    if _FL.ENABLED:
+        kwq = dict(FP8_MAX=fmax, MAX_EXP=fp8_max_exp(fmax), ROW=bool(row), COL=bool(col), NPROG=nprog, NS=ns,
+                   CLAMP=_CLAMP if clamp is None else bool(clamp), FLOOR=_FLOOR, num_warps=8)
+        skey = tuple(kwq.values())
+        if nb:
+            kwq.update(kr=nb["kr"], kt=nb["kt"], RS=nb["rs"] if row else 0, TS=nb["ts"] if col else 0)
+            skey = skey + (kwq["RS"], kwq["TS"])
+        if not _FL_Q:
+            _FL_Q.append(_FL.FastLaunch(_mx_dual_kernel, runtime=("kr", "kt")))
+        _FL_Q[0]((nprog,), skey, (x, qr if row else dummy_q, er if row else dummy_e, qt if col else dummy_q,
+                                  et if col else dummy_e, M, N, MV, NV, x.stride(0)), kwq)
+        return qr, er, qt, et
     _mx_dual_kernel[(nprog,)](
         x,
         qr if row else dummy_q,

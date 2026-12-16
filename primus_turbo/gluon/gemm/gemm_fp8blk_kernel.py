@@ -1256,6 +1256,20 @@ def _plan(M, N, K, sam, sbn, scm, cdt, accum, cluster=1, group_m=4):
     return p
 
 
+from primus_turbo import triton_fast_launch as _FL
+
+_FL_GEMM = []
+_FL_GEMM_RUNTIME = ("nb_key_a", "nb_key_b", "nb_glob")  # do_not_specialize ints of dsv4up_gemm_kernel
+
+
+def _fl_gemm(grid, skey, args, kwargs):
+    # PRIMUS_TURBO_FAST_LAUNCH=1 launch. _PLANS entries are never removed, so id(kw) is a stable identity of the
+    # constexpr / layout kwargs of a plan.
+    if not _FL_GEMM:
+        _FL_GEMM.append(_FL.FastLaunch(dsv4up_gemm_kernel, runtime=_FL_GEMM_RUNTIME))
+    _FL_GEMM[0](grid, skey, args, kwargs)
+
+
 def dsv4up_gemm(a, b, a_packed, b_packed, out=None, out_dtype=torch.bfloat16, accumulate=False, cluster=None, group_m=4,
                 nb=None):
     """C[M,N] = A[M,K] . B[N,K]^T; a/b fp8 e4m3 K-contiguous; *_packed from gemm_fp8blk_utils (contiguous
@@ -1281,7 +1295,14 @@ def dsv4up_gemm(a, b, a_packed, b_packed, out=None, out_dtype=torch.bfloat16, ac
     _s2._CNEG_COMPILING = cn  # read by the LLVM-IR hook if this launch compiles
     if nb:  # sign-scheme fused signs (scheme2.dense_gemm_fused): runtime keys / glob + constexpr flags
         assert not accumulate, "numbug fused signs: no beta-1 epilogue"
-        dsv4up_gemm_kernel[grid](a, b, out, a_packed, b_packed, NUMBUG_CNEG=cn, **nb, **kw)
+        if _FL.ENABLED:
+            # static key: every nb entry except the per-call runtime ints (all constexpr flags, e.g. NB_OPS)
+            skey = (id(kw), cn) + tuple((k, v) for k, v in nb.items() if k not in _FL_GEMM_RUNTIME)
+            _fl_gemm(grid, skey, (a, b, out, a_packed, b_packed), dict(NUMBUG_CNEG=cn, **nb, **kw))
+        else:
+            dsv4up_gemm_kernel[grid](a, b, out, a_packed, b_packed, NUMBUG_CNEG=cn, **nb, **kw)
+    elif _FL.ENABLED:
+        _fl_gemm(grid, (id(kw), cn), (a, b, out, a_packed, b_packed), dict(NUMBUG_CNEG=cn, **kw))
     else:
         dsv4up_gemm_kernel[grid](a, b, out, a_packed, b_packed, NUMBUG_CNEG=cn, **kw)
     _s2._CNEG_COMPILING = 0
