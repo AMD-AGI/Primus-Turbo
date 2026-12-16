@@ -475,6 +475,9 @@ class FP8GroupedGemmRowFunc(torch.autograd.Function):
             num_cu=ctx.num_cu,
         )
         if ctx.defer is not None:
+            # Trade-off: the task keeps the bf16 grad_out (2x the bytes of an FP8 column copy) and quantizes it along
+            # axis -2 inside the deferred dW. Deterministic, no RNG, so it is bitwise the immediate path; the memory
+            # is held until the dW runs.
             ctx.defer.push(
                 wgrad,
                 (a_fp8_col, a_scale_inv_col, grad_out, group_lens, group_offs),
