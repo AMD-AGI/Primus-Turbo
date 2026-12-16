@@ -528,7 +528,9 @@ def sparse_mla_bwd_v2_split(
     stream = fx.Stream(main_s)
     entry = _get_entry(H, D_V, D_QK)
 
-    use_i16_sort = num_kv <= 32767
+    # 16-bit sort keys while num_kv fits them: kv - bias, with -1 slots on -32768 - bias (sorted first, as before)
+    use_i16_sort = num_kv <= 65535
+    sort_bias = 0 if num_kv <= 32767 else 32767
 
     max_n_total = t_chunk_max * K_len
     max_g_tile = 1024 if max_n_total >= 8 * 1024 * 1024 else (512 if max_n_total >= 1024 * 1024 else 256)
@@ -552,8 +554,11 @@ def sparse_mla_bwd_v2_split(
                     dkv_f32.zero_()
                 flat_topk = topk_indices[t_start : t_start + t_chunk].reshape(-1)
                 if use_i16_sort:
-                    sv16, si64 = torch.sort(flat_topk.to(torch.int16), stable=True)
+                    keys = (flat_topk - sort_bias) if sort_bias else flat_topk
+                    sv16, si64 = torch.sort(keys.to(torch.int16), stable=True)
                     sorted_kv = sv16.to(torch.int32)
+                    if sort_bias:
+                        sorted_kv += sort_bias
                 else:
                     sorted_kv, si64 = torch.sort(flat_topk, stable=True)
                 inv_data = si64.to(torch.int32)
@@ -623,8 +628,11 @@ def sparse_mla_bwd_v2_split(
         else:
             flat_topk = topk_indices[t_start : t_start + t_chunk].reshape(-1)
             if use_i16_sort:
-                sv16, si64 = torch.sort(flat_topk.to(torch.int16), stable=True)
+                keys = (flat_topk - sort_bias) if sort_bias else flat_topk
+                sv16, si64 = torch.sort(keys.to(torch.int16), stable=True)
                 sorted_kv = sv16.to(torch.int32)
+                if sort_bias:
+                    sorted_kv += sort_bias
             else:
                 sorted_kv, si64 = torch.sort(flat_topk, stable=True)
             inv_data = si64.to(torch.int32)

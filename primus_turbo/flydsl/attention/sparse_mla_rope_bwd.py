@@ -49,6 +49,8 @@ _AUX_STREAMS = {}
 
 # Scratch bytes of one (token, slot) pair: interm (576 bf16) and one P and one dS value per head (64 bf16 each).
 _SLOT_SCRATCH_BYTES = 576 * 2 + 2 * 64 * 2
+# Token chunks are whole multiples of this (the 256 CUs of MI350X and MI355X)
+_CHUNK_GRAIN = 256
 
 
 def _build_bwd_kernels(H: int, D_V: int, D_QK: int):
@@ -210,11 +212,13 @@ def sparse_mla_rope_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, 
 
     scratch_bytes = envs.PRIMUS_TURBO_SPARSE_MLA_BWD_SCRATCH_MB << 20
     t_chunk_max = max(1, min(T_len, scratch_bytes // (K_len * _SLOT_SCRATCH_BYTES)))
-    # Round a scratch-capped chunk down to whole 256-CU block waves: the dq and dkv_interm grids launch one
-    # 1-WG/CU block per token, so a chunk that is not a multiple of the 256 CUs ends with a partial tail wave
-    # (16 GiB / 1408 B per slot / 2048 slots -> 5957 -> 5888 tokens: 24 -> 23 waves for every full chunk).
-    if t_chunk_max < T_len and t_chunk_max >= 512:
-        t_chunk_max = (t_chunk_max // 256) * 256
+    if t_chunk_max < T_len and t_chunk_max >= _CHUNK_GRAIN:
+        # The dq and interm kernels run one block per token and one block per CU: chunks of whole waves of the grid,
+        # of nearly equal size, within the budget (8k: 2 x 4096 instead of 5957 + 2235 tokens)
+        cap = t_chunk_max // _CHUNK_GRAIN * _CHUNK_GRAIN
+        n_chunks = -(-T_len // cap)
+        per_chunk = -(-T_len // n_chunks)
+        t_chunk_max = min(cap, -(-per_chunk // _CHUNK_GRAIN) * _CHUNK_GRAIN)
     num_k64_buf = (K_len + 63) // 64
     interm_nope = torch.empty((t_chunk_max, K_len, D_V), dtype=torch.bfloat16, device=dev)
     interm_rope = torch.empty((t_chunk_max, K_len, D_ROPE), dtype=torch.bfloat16, device=dev)
