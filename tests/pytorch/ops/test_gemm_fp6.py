@@ -47,7 +47,13 @@ from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fi
 from tests.pytorch.ref.quantization_ref import dequantize_mxfp6_ref
 from tests.pytorch.test_utils import compute_snr
 
-torch.manual_seed(42)
+
+@pytest.fixture(autouse=True)
+def _seed_each_test():
+    """Seed before every test, not once at import: the operands come from the global generator, so a test's
+    inputs (and whether a tolerance holds) would otherwise depend on which tests ran before it."""
+    torch.manual_seed(42)
+
 
 # MXFP6 keeps three mantissa bits, so its GEMM error sits near 30 dB SNR against a bf16
 # reference on Gaussian data; 24 dB leaves room for shape-to-shape variation while still
