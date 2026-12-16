@@ -450,7 +450,7 @@ def _require_gfx1250(device: torch.device) -> None:
     arch = _gcn_arch(index)
     if "gfx1250" not in arch:
         raise RuntimeError(
-            f"gemm_bf16_kernel_gfx1250 is built for gfx1250 only (wave32, WMMA, the TDM engine), but device "
+            f"gemm_bf16_nt_gfx1250 is built for gfx1250 only (wave32, WMMA, the TDM engine), but device "
             f"{index} reports gcnArchName={arch!r}. Dispatch through gemm / BackendType.FLYDSL instead."
         )
 

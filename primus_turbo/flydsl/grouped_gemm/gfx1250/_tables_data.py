@@ -12,9 +12,10 @@
 ###############################################################################
 
 """Keyed-kwargs tuning data for the gfx1250 bf16 grouped GEMM: the Muse Spark / MiniMax-M3 /
-Kimi K3.1 key sets and the ``_KWARGS_KEYS`` whole-argument table, plus ``_KWARGS_PASSTHROUGH``,
-``_VK_ACCUM_WALK`` and ``_AVG_M_REACH``. Pure host data, read only by the nearest-matching group in
-the kernel module and never by a ``@flyc.jit``, so it is in no kernel's FlyDSL cache key."""
+Kimi K3.1 key sets, DeepSeek-V3's accumulating-wgrad sets and the ``_KWARGS_KEYS`` whole-argument
+table, plus ``_KWARGS_PASSTHROUGH``, ``_VK_ACCUM_WALK``, ``_VK_ACCUM_WALK_ONLY`` and
+``_AVG_M_REACH``. Pure host data, read only by the nearest-matching group in the kernel module and
+never by a ``@flyc.jit``, so it is in no kernel's FlyDSL cache key."""
 
 # Shapes tuned as a whole set of entry-point arguments rather than through `_STACK_KEYS`: per (N, K, avg_m),
 # keyed like `_STACK_KEYS` (avg_m = TOTAL_M // G; NN by its output N and reduction K, variable-K by
@@ -216,8 +217,45 @@ _KIMI_VK_ACCUM = {
 }
 _KIMI_VK_ACCUM_FC1 = dict(_KIMI_VK_ACCUM, mc_m=4, mc_n=2, persist=256, vk_ovl=7, xcd_band=256)
 _KIMI_VK_ACCUM_FC2 = dict(_KIMI_VK_ACCUM, mc_m=2, mc_n=4, persist=256, vk_ovl=7, xcd_band=128)
+# DeepSeek-V3's wgrad with accumulate=1 into its bf16 main_grad (G 32 at EP4; 1024 / 2048 / 4096 rows at MBS 1 / 2 / 4).
+# Accumulating sets persist=0, a member of the `_STACK_KEYS` group, so the overwrite keys of these shapes never reach
+# it: these are those keys' sets, tile included, without the chunked epilogue the accumulate path does not build.
+_DSV3_VK_ACCUM = {
+    "BLOCK_K": 64,
+    "lds_cosched": 2,
+    "mc_early": 0,
+    "mc_m": 4,
+    "mc_n": 4,
+    "mc_tile_sync": 1,
+    "num_buffers": 4,
+    "num_xcd": 8,
+    "persist": 256,
+    "split_bar": 1,
+    "tdm_deal": 3,
+    "vk_ovl": 7,
+    "wmma_b2b": 1,
+}
+_DSV3_VK_ACCUM_FC1 = dict(_DSV3_VK_ACCUM, head_pipe=16, xcd_band=32)
+_DSV3_VK_ACCUM_FC2 = dict(_DSV3_VK_ACCUM, head_pipe=8, xcd_band=64, xcd_band_skew=32)
 # The persistent walk's members of a `vk_accum` set: dropped where the walk cannot run (`_keyed_kwargs`).
 _VK_ACCUM_WALK = frozenset({"persist", "vk_ovl", "vk_seam", "vk_stagger"})
+# (OUT_M, OUT_N) whose `vk_accum` keys apply only where their walk runs, as the `_STACK_KEYS` group they come from
+# does (`_vk_stack_cluster_ok`); elsewhere the call keeps the untuned accumulate.
+_VK_ACCUM_WALK_ONLY = frozenset({(4096, 7168), (7168, 2048)})
+# DeepSeek-V3 dgrad fc1 / fc2: on top of their `_STACK_KEYS` set, the knobs outside the group that the MiniMax-M3
+# dgrad sets run (k-tile deal, persistent tile seam, C staging in the k-tile 1 job regions, issue_first and the TDM
+# assignment), and the half-height wave grid. These rows share the group's keys but hold none of its members, so
+# the group still resolves its own. On this set the half-height grid writes correct output only with `nt_c1`.
+_DSV3_NN = {
+    "issue_first": 1,
+    "lds_cosched": 3,
+    "nt_c1": 3,
+    "nt_deal": 1,
+    "nt_half": 1,
+    "nt_seam": 13,
+    "tdm_assign": 1,
+    "tdm_nn": 1,
+}
 
 _KWARGS_KEYS = {
     "nt": {
@@ -381,6 +419,13 @@ _KWARGS_KEYS = {
         (3584, 3072, 1170): _KIMI_NT_FC2,
     },
     "nn": {
+        # DeepSeek-V3 dgrad fc1 (output 7168, reduction 4096) and fc2 (2048, 7168) at the group's three tiers.
+        (7168, 4096, 1024): _DSV3_NN,
+        (7168, 4096, 2048): _DSV3_NN,
+        (7168, 4096, 4096): _DSV3_NN,
+        (2048, 7168, 1024): _DSV3_NN,
+        (2048, 7168, 2048): _DSV3_NN,
+        (2048, 7168, 4096): _DSV3_NN,
         # Muse Spark: the MiniMax-M3 dgrad fc1 set. dgrad fc1 and fc2 at 1024 / 2048 rows per expert.
         (4096, 8192, 1024): _MUSE_NN,
         (4096, 8192, 2048): _MUSE_NN,
@@ -696,6 +741,13 @@ _KWARGS_KEYS = {
         (3584, 3072, 293): _KIMI_VK_ACCUM_FC2,
         (3584, 3072, 585): _KIMI_VK_ACCUM_FC2,
         (3584, 3072, 1170): dict(_KIMI_VK_ACCUM_FC2, vk_seam=14),
+        # DeepSeek-V3 wgrad fc1 (OUT 4096 x 7168) and fc2 (OUT 7168 x 2048), into its bf16 main_grad
+        (4096, 7168, 1024): _DSV3_VK_ACCUM_FC1,
+        (4096, 7168, 2048): _DSV3_VK_ACCUM_FC1,
+        (4096, 7168, 4096): _DSV3_VK_ACCUM_FC1,
+        (7168, 2048, 1024): _DSV3_VK_ACCUM_FC2,
+        (7168, 2048, 2048): _DSV3_VK_ACCUM_FC2,
+        (7168, 2048, 4096): _DSV3_VK_ACCUM_FC2,
     },
 }
 _KWARGS_PASSTHROUGH = {
@@ -733,7 +785,11 @@ __all__ = [
     "_KIMI_VK_ACCUM",
     "_KIMI_VK_ACCUM_FC1",
     "_KIMI_VK_ACCUM_FC2",
+    "_DSV3_VK_ACCUM",
+    "_DSV3_VK_ACCUM_FC1",
+    "_DSV3_VK_ACCUM_FC2",
     "_VK_ACCUM_WALK",
+    "_VK_ACCUM_WALK_ONLY",
     "_KWARGS_KEYS",
     "_KWARGS_PASSTHROUGH",
     "_AVG_M_REACH",

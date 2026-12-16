@@ -81,7 +81,10 @@ Full example: [Examples § MegaMoE](../examples.md#14-megamoe).
 The gated activation between the two GEMMs defaults to SiLU-SwiGLU, with both halves clamped to
 ±10. Other gated activations are passed as `activation=GLUActivation(...)`, which computes
 `g * sigmoid(alpha * g) * (u + glu_offset)` on the clamped gate / up halves; for example
-`GLUActivation.swigluoai()` (GPT-OSS). Only the ops that own the activation take it:
+`GLUActivation.swigluoai()` (GPT-OSS). `GLUActivation.situ(beta, linear_beta)` is Kimi's SiTU,
+`beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta)`: a tanh bound soft-clamps a
+half's linear factor instead of a hard clamp. SiTU runs on the gfx1250 BF16 kernels only; the gfx950 and
+MXFP8 kernels raise an error for it. Only the ops that own the activation take it:
 `fused_mega_moe`, `fused_mega_moe_stage2` and `fused_mega_moe_fp8_stage2`.
 
 ### Expert biases
@@ -150,7 +153,9 @@ grouped GEMM.
 
 The outputs and gradients of the two paths agree to an SNR of 47 dB or more.
 
-- Source: [#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582), Primus-Turbo `68821ec6`.
+- Source: [#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582), Primus-Turbo `68821ec6`, measured before
+  the gathered tiles waited for their loads' operand reads ([design § gfx1250](../design/mega_moe.md#gfx1250-mi455x));
+  the waits add 0.04% to a fused step (EP1, DeepSeek-V3 layer, 8192 tokens).
 - Per-stage times on MI455X: `python benchmark/ops/training/bench_mega_moe_gfx1250.py --num-processes 4`.
 
 Other benchmarks: [Benchmarks § MegaMoE](../../benchmark/README.md#megamoe).
@@ -205,8 +210,10 @@ Source: [#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582), Primus-Turbo `
   - BF16 on MI455X: NT weights, hidden and intermediate multiples of 64 and at least 128.
   - MXFP8 on MI355X: the kernels need hidden % 1024 == 0 and intermediate % 256 == 0. Other shapes
     run zero-padded up to that grid (2880 runs as 3072), which is exact but does the padded work.
-  - MXFP8 on MI455X: hidden % 512 == 0 and intermediate % 128 == 0, not padded; SiLU-SwiGLU given
-    explicitly as the activation, no expert biases, at most 256 experts per rank.
+  - MXFP8 on MI455X: hidden % 512 == 0 and intermediate % 128 == 0, not padded; the activation given
+    explicitly, `GLUActivation.swiglu(limit)` or `GLUActivation.swigluoai(alpha, limit, glu_offset)`
+    (alpha > 0, glu_offset >= 0; the gate clamped from above and up on both sides by one limit, or
+    unclamped); no expert biases, at most 256 experts per rank.
   - MI455X, BF16 and MXFP8: the token count of a call, rounded up to 128, times top-k times hidden
     stays below 2^31 per rank (37,376 tokens for DeepSeek-V3's top-8 at hidden 7168); a larger call
     raises `ValueError`.

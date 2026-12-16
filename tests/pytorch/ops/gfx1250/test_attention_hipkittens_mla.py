@@ -5,7 +5,7 @@
 ###############################################################################
 
 """HipKittens kernels of the gfx1250 (MI455X) MLA attention backward: ``attention_hipkittens_gfx1250_mla_impl``,
-built from csrc/kernels/attention/hipkittens/gfx1250_mla.
+built from csrc/kernels/attention/hipkittens/gfx1250/mla.
 
 The setting, the gate, the routing, the launch plan and the build run on meta / CPU tensors with stand-in kernels.
 The numeric tests need a gfx1250 card and the built code objects; their fp32 reference runs on the CPU.
@@ -20,13 +20,15 @@ from pathlib import Path
 import pytest
 import torch
 
+import primus_turbo
 import primus_turbo.common.envs as envs
+from primus_turbo.arch import gfx1250
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.attention import (
     attention_hipkittens_gfx1250_mla_impl as hk,
 )
 from primus_turbo.pytorch.ops import flash_attn_func
-from tests.pytorch.ops.test_attention_flydsl_gfx1250_mla import (
+from tests.pytorch.ops.gfx1250.test_attention_flydsl_mla import (
     D_QK,
     D_V,
     MLA_SCALE,
@@ -43,9 +45,8 @@ from tests.pytorch.ops.test_attention_flydsl_gfx1250_mla import (
 )
 from tests.pytorch.test_utils import compute_snr
 
-KERNEL_DIR = (
-    Path(__file__).resolve().parents[3] / "csrc" / "kernels" / "attention" / "hipkittens" / "gfx1250_mla"
-)
+_ROOT = Path(__file__).resolve().parents[4]
+KERNEL_DIR = _ROOT / "csrc" / "kernels" / "attention" / "hipkittens" / "gfx1250" / "mla"
 
 
 def _hsaco():
@@ -441,6 +442,28 @@ def test_kernel_table_matches_the_sources_and_the_pins():
         assert _kernel_signature((KERNEL_DIR / k["src"]).read_text(), name) == (block, expanded), name
 
 
+def test_build_paths_agree():
+    """The build script writes into <repository>/primus_turbo/lib/<name>; the runtime loads from lib/<name> of the
+    package and the manifest's feature asks for the code objects there; setup.py loads the build script from this
+    directory and ships lib/<name>. A build that misses one of them only warns, and the backward then runs on FlyDSL."""
+    # the root as the test file sees it: counted up from KERNEL_DIR it would follow the build script's count
+    root, bin_dir = _ROOT, _hsaco().BIN_DIR
+    assert bin_dir.parent == root / "primus_turbo" / "lib"
+    assert hk._MLA_HSACO_DIR == Path(primus_turbo.__file__).resolve().parent / "lib" / bin_dir.name
+    assert f"files:lib/{bin_dir.name}/*.hsaco" in gfx1250.FEATURES["attention.hipkittens.mla"]
+    setup_py = root / "setup.py"
+    if not setup_py.is_file():
+        pytest.skip("no setup.py next to the tests")
+    text = setup_py.read_text()
+    # on one line, or wrapped in parentheses
+    path = re.search(r'^HK_MLA_HSACO = \(?\s*PROJECT_ROOT((?:\s*/ "[^"]+")+)', text, re.M)
+    assert path, "setup.py does not name the build script as HK_MLA_HSACO = PROJECT_ROOT / ..."
+    assert root.joinpath(*re.findall(r'"([^"]+)"', path[1])) == KERNEL_DIR / "hsaco.py"
+    assert f'"lib/{bin_dir.name}/*.hsaco"' in text, (
+        "setup.py does not ship the code objects of that directory"
+    )
+
+
 def test_build_reproduces_the_pinned_code_objects(tmp_path):
     """With the pinned toolchain (the amdprimus/amdprimus:tas-20261019 image), a clean build gives every pinned code
     object byte for byte. CPU only."""
@@ -682,8 +705,8 @@ def _delta_inputs(b, s, h, special, seed=0):
 def test_hk_delta_matches_flydsl(dims, special):
     """k_delta's NL / ND bitwise equal the FlyDSL k_delta's, also for denormals, underflowing products, signed zeros
     and overflowing NL."""
-    from primus_turbo.flydsl.attention.gfx1250_mla import bwd as fly
-    from primus_turbo.flydsl.attention.gfx1250_mla import bwd_delta_kernel
+    from primus_turbo.flydsl.attention.gfx1250.mla import bwd as fly
+    from primus_turbo.flydsl.attention.gfx1250.mla import bwd_delta_kernel
 
     do, o, lse = _delta_inputs(*dims, special)
     b, s, h, _ = do.shape

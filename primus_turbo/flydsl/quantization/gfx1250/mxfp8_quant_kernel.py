@@ -72,6 +72,9 @@ from primus_turbo.flydsl.utils.gemm_epilogue_helper import (
     _glu_act_grad,
     _glu_clamp,
     _glu_kept,
+    _sigmoid_rcp,
+    _splat_f32,
+    _sub_f32,
 )
 from primus_turbo.flydsl.utils.prims import _row16_sum_f32
 
@@ -227,14 +230,16 @@ def _group_scan(arg_go, mc0, G, lane):
     return in0, nreal, rb32, per
 
 
-def _act8(g, u, prob, act, clamp):
+def _act8(g, u, prob, act, clamp, alpha=1.0, offset=0.0):
     """GLU forward on 8 columns (f32), the gfx950 phase-2 math: clamp, silu as g / (1 + exp2(-g log2 e))
-    (gelu via its sigmoid form), times up, times the row's prob; the caller rounds to bf16."""
+    (gelu via its sigmoid form), times up, times the row's prob; the caller rounds to bf16. ``alpha`` (silu
+    only) scales the sigmoid's argument, g / (1 + exp2(-alpha g log2 e)), and ``offset`` is added to the
+    clamped up: 1 and 0 emit the instructions of the plain form."""
     gc, uc, _, _ = _glu_clamp(g, u, clamp if clamp else None, lanes=8)
     if const_expr(act == "silu"):
         ex = Vec.from_elements(
             [
-                fx.Float32(rocdl.exp2(T.f32, _raw(v * fx.Float32(-1.4426950408889634))))
+                fx.Float32(rocdl.exp2(T.f32, _raw(v * fx.Float32(-1.4426950408889634 * alpha))))
                 for v in [gc[i] for i in range(8)]
             ],
             fx.Float32,
@@ -242,13 +247,24 @@ def _act8(g, u, prob, act, clamp):
         gate = gc / (ex + fx.Float32(1.0))
     else:
         gate = _glu_act(gc, act, lanes=8)
+    if const_expr(offset != 0.0):
+        uc = uc + fx.Float32(offset)
     return (gate * uc) * prob
 
 
-def _dact8(d, g, u, prob, act, clamp):
-    """GLU backward on 8 columns, the gfx950 phase-2 math: (dgate, dup, sum of d * f(g) * up)."""
+def _dact8(d, g, u, prob, act, clamp, alpha=1.0, offset=0.0):
+    """GLU backward on 8 columns, the gfx950 phase-2 math: (dgate, dup, sum of d * f(g) * up), with ``alpha`` and
+    ``offset`` as in ``_act8``: f(g) = g s, f'(g) = s (1 + alpha g - alpha g s) for s = sigmoid(alpha g), and
+    up + offset in up's place (its clamp mask is the clamp's own)."""
     gc, uc, kept_g, kept_u = _glu_clamp(g, u, clamp if clamp else None, lanes=8)
-    a, da = _glu_act_grad(gc, act, lanes=8)
+    if const_expr(act == "silu" and alpha != 1.0):
+        ag = gc * fx.Float32(alpha)
+        s = _sigmoid_rcp(ag, 8)
+        a, da = s * gc, s * _sub_f32(_splat_f32(fx.Float32(1.0), 8) + ag, s * ag, 8)
+    else:
+        a, da = _glu_act_grad(gc, act, lanes=8)
+    if const_expr(offset != 0.0):
+        uc = uc + fx.Float32(offset)
     gp = fx.Float32(0.0)
     for i in range_constexpr(8):
         gp = gp + d[i] * a[i] * uc[i]
@@ -291,6 +307,8 @@ def _launch(
     DBG: Constexpr[int],
     ZPROB: Constexpr[int],
     LAY: Constexpr[int],
+    ALPHA: Constexpr[float],
+    OFFSET: Constexpr[float],
 ):
     NKT = (K + BK - 1) // BK
     # A TDM load addresses whole BK-column tile rows (its inner extent bounds the data, not the addressing): in a
@@ -446,10 +464,10 @@ def _launch(
                         for w in range(2)
                     ]
                     if const_expr(PROD == P_GLU):
-                        res = [_bf8(_act8(gv, uv, prob, ACT, CLAMP))]
+                        res = [_bf8(_act8(gv, uv, prob, ACT, CLAMP, ALPHA, OFFSET))]
                     else:
                         dv = Vec(_lds_v4(off + I32(2 * TILE))).bitcast(fx.BFloat16).to(fx.Float32)
-                        dg, du, gsum = _dact8(dv, gv, uv, prob, ACT, CLAMP)
+                        dg, du, gsum = _dact8(dv, gv, uv, prob, ACT, CLAMP, ALPHA, OFFSET)
                         res = [_bf8(dg), _bf8(du)]
                         # lane 15 of each 16-lane row: the row's sum over the tile
                         gsum = _row16_sum_f32(gsum)
@@ -654,6 +672,8 @@ def _run(
     t=0,
     act="silu",
     clamp=0.0,
+    alpha=1.0,
+    offset=0.0,
 ):
     """Launch one kernel of the family: ``mc`` / 128 token tiles x ceil(``k`` / 128). ``outs`` = (q_row, s_row,
     q_col, s_col, lens / offs of the column copy, of the row copy (int64 [2, G + 1]: lens, offsets)), any None. The
@@ -668,7 +688,8 @@ def _run(
             f"mxfp8_quant_gfx1250: 128 x {mc} tokens overflow the column copy's 32-bit byte offsets"
         )
     G, zprob = 0 if go is None else go.shape[0] - 1, int(prod == P_GATHER and p is not None)
-    tail = (k, prod, out, b2d, G, act, float(clamp or 0.0), int(dbg is not None), zprob, lay)
+    glu = (float(alpha), float(offset))
+    tail = (k, prod, out, b2d, G, act, float(clamp or 0.0), int(dbg is not None), zprob, lay, *glu)
     dev = torch.cuda.current_device()
     # one device (the outputs are on x's), so the compiling call and the later ones launch on the same stream
     for a in (x, x2, go, p, gp, dbg):
@@ -833,7 +854,7 @@ def grouped_quant_mxfp8(
     return _grouped(P_GROUPED, x, group_lens, group_offs, x.shape[1], x.shape[0], layout, rows, cols)
 
 
-def _glu_args(l1, M, I, probs, vals, width, activation, clamp_limit):
+def _glu_args(l1, M, I, probs, vals, width, activation, clamp_limit, alpha, glu_offset):
     """The fused GLU / dGLU's inputs checked (what bounds the kernel's loads and stores) -> its ``_run`` keywords."""
     if tuple(l1.shape) != (M, 2 * I) or I % BK:
         raise ValueError(
@@ -850,7 +871,16 @@ def _glu_args(l1, M, I, probs, vals, width, activation, clamp_limit):
             f"{tuple(v.shape)}"
         )
     act, clamp = _check_activation(activation), _check_clamp_limit(clamp_limit)
-    return dict(p=probs.contiguous(), dbg=vals, act=act, clamp=clamp)
+    alpha, glu_offset = float(alpha), float(glu_offset)
+    # a negative offset would make the zero padding rows -0 (0 * (0 + offset)): codes 0x80 where the layout has 0
+    if not (math.isfinite(alpha) and alpha > 0.0 and math.isfinite(glu_offset) and glu_offset >= 0.0):
+        raise ValueError(
+            f"mxfp8_quant_gfx1250: alpha must be positive and glu_offset non-negative (both finite), got "
+            f"{alpha}, {glu_offset}"
+        )
+    if alpha != 1.0 and act != "silu":
+        raise ValueError(f"mxfp8_quant_gfx1250: alpha scales the silu gate's sigmoid only, got {act!r}")
+    return dict(p=probs.contiguous(), dbg=vals, act=act, clamp=clamp, alpha=alpha, offset=glu_offset)
 
 
 def grouped_glu_quant_mxfp8(
@@ -864,14 +894,18 @@ def grouped_glu_quant_mxfp8(
     act_out=None,
     layout=0,
     cols=True,
+    alpha=1.0,
+    glu_offset=0.0,
 ):
-    """GLU forward + MoE dual cast: act = bf16(f(min(gate, L)) * clamp(up, -L, L) * probs[row]) from
-    l1 [M, 2I] bf16 (gate | up, Turbo's fc1 layout; I % 128 == 0; probs [M] fp32), quantized as
+    """GLU forward + MoE dual cast: act = bf16(f(min(gate, L)) * (clamp(up, -L, L) + glu_offset) * probs[row])
+    from l1 [M, 2I] bf16 (gate | up, Turbo's fc1 layout; I % 128 == 0; probs [M] fp32), quantized as
     ``grouped_quant_mxfp8`` would quantize it (the 8-tuple, act [M, I]). ``cols`` False leaves the column copy out
-    (None). ``act_out`` [M, I] bf16: also receives act (the tests check the quantization against it)."""
+    (None). ``act_out`` [M, I] bf16: also receives act (the tests check the quantization against it).
+    ``alpha`` (> 0, silu only): f(g) = g * sigmoid(alpha * g); with ``glu_offset`` (>= 0) this is Megatron's
+    ``quick_geglu`` (alpha 1.702, offset 1: ``swigluoai``). The defaults are the plain GLU."""
     l1 = _check(l1, out_dtype, (2,))
     M, I = l1.shape[0], l1.shape[1] // 2
-    kw = _glu_args(l1, M, I, probs, act_out, I, activation, clamp_limit)
+    kw = _glu_args(l1, M, I, probs, act_out, I, activation, clamp_limit, alpha, glu_offset)
     return _grouped(P_GLU, l1, group_lens, group_offs, I, M, layout, cols=cols, **kw)
 
 
@@ -886,15 +920,18 @@ def grouped_dglu_quant_mxfp8(
     out_dtype=torch.float8_e4m3fn,
     grad_out=None,
     layout=0,
+    alpha=1.0,
+    glu_offset=0.0,
 ):
     """GLU backward + MoE dual cast: from grad_act [M, I] bf16 (the fc2 dgrad; I % 128 == 0), l1 [M, 2I] and
     probs [M]: grad_l1 = [dgate | dup] [M, 2I] (bf16, then quantized like ``grouped_quant_mxfp8``; the column
-    copy [2I, Mp]) and grad_probs [M] fp32 = sum_j grad_act * f(gate) * up (per-128-column partials,
-    summed in a fixed order). Returns (grad_probs, *the 8-tuple). ``grad_out`` [M, 2I] bf16: also receives
-    grad_l1 (the tests check the quantization against it)."""
+    copy [2I, Mp]) and grad_probs [M] fp32 = sum_j grad_act * f(gate) * (up + glu_offset) (per-128-column
+    partials, summed in a fixed order). Returns (grad_probs, *the 8-tuple). ``grad_out`` [M, 2I] bf16: also
+    receives grad_l1 (the tests check the quantization against it). ``alpha`` and ``glu_offset`` as in
+    ``grouped_glu_quant_mxfp8``."""
     grad_act, l1 = _check(grad_act, out_dtype, (2,)), _check(l1, out_dtype, (2,))
     M, I = grad_act.shape
-    kw = _glu_args(l1, M, I, probs, grad_out, 2 * I, activation, clamp_limit)
+    kw = _glu_args(l1, M, I, probs, grad_out, 2 * I, activation, clamp_limit, alpha, glu_offset)
     part = torch.zeros(I // BK, M, dtype=torch.float32, device=l1.device)
     out = _grouped(P_DGLU, grad_act, group_lens, group_offs, I, M, layout, x2=l1, gp=part, **kw)
     return (part.sum(0), *out)
