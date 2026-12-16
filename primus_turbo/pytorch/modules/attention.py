@@ -35,8 +35,13 @@ class TurboAttention(torch.nn.Module):
         ring_group=None,
         ulysses_relay_group=None,
         ulysses_relay_chunk_bytes=None,
+        ulysses_copy_light=False,
     ):
         super().__init__()
+        if ulysses_copy_light and fp8_config is not None:
+            raise ValueError(
+                "ulysses_copy_light applies to flash_attn_usp_func only, not to the FP8 attention"
+            )
 
         self.dropout_p = dropout_p
         self.softmax_scale = softmax_scale
@@ -51,6 +56,7 @@ class TurboAttention(torch.nn.Module):
         self.ring_group = ring_group
         self.ulysses_relay_group = ulysses_relay_group
         self.ulysses_relay_chunk_bytes = ulysses_relay_chunk_bytes
+        self.ulysses_copy_light = ulysses_copy_light
 
         self.attention_fn = self.get_attention_func()
 
@@ -81,6 +87,8 @@ class TurboAttention(torch.nn.Module):
             if self.ulysses_relay_group is not None:
                 kwargs["ulysses_relay_group"] = self.ulysses_relay_group
                 kwargs["ulysses_relay_chunk_bytes"] = self.ulysses_relay_chunk_bytes
+            if self.ulysses_copy_light:
+                kwargs["ulysses_copy_light"] = True
 
         return self.attention_fn(q, k, v, **kwargs)
 
