@@ -465,16 +465,26 @@ def _fp4_cases():
 
 
 # Token counts the op pads (to a multiple of 128) and gemm_fp4 runs as they are: 272 and 1040 are not multiples
-# of FlyDSL's 64, so gemm_fp4 would take another library there; 320 is, so FlyDSL serves both sides.
-_PADDED_SHAPES = [(272, 768, 1024), (1040, 512, 1024), (320, 768, 1024)]
+# of FlyDSL's 64, so gemm_fp4 would take another library there; 320 is, so FlyDSL serves both sides. 288 is a
+# multiple of 32 but not of 64, which tells the stochastic-rounding boundary (64, the FlyDSL dual quantizer's)
+# from a 32-row block size.
+_PADDED_SHAPES = [(272, 768, 1024), (1040, 512, 1024), (320, 768, 1024), (288, 768, 1024)]
+
+
+def _same_gradient_quantizer(m, fp4_kwargs):
+    """Whether gemm_fp4 at ``m`` and the op (at ``m`` padded to 128) quantize the bf16 output gradient with the
+    same kernel, which is what fixes the stochastic-rounding draws. Preshuffled recipes take the HIP quantizer on
+    both sides; otherwise gemm_fp4 takes the FlyDSL dual only at M a multiple of 64 (N is, in these shapes), and
+    the padded M always is one."""
+    return fp4_kwargs["use_preshuffle"] or m % 64 == 0
 
 
 @pytest.mark.parametrize("fp4_kwargs", _fp4_cases())
 @pytest.mark.parametrize("m, n, k", _SHAPES[:2] + _PADDED_SHAPES)
 def test_gradient_bytes_equal_gemm_fp4(dispatch_state, m, n, k, fp4_kwargs):
-    """dX and dW are ``torch.autograd.grad`` of ``gemm_fp4`` under the same recipe, byte for byte
-    (stochastic rounding: under the same seed, for M a multiple of 32), also at token counts the op pads and
-    gemm_fp4 does not."""
+    """dX and dW are ``torch.autograd.grad`` of ``gemm_fp4`` under the same recipe, byte for byte, also at token
+    counts the op pads and gemm_fp4 does not (stochastic rounding: under the same seed, where both sides quantize
+    the gradient with the same kernel)."""
     require_mxfp4()
     require_mxfp8()
     if fp4_kwargs["default_backend"] == BackendType.FLYDSL:
@@ -483,9 +493,10 @@ def test_gradient_bytes_equal_gemm_fp4(dispatch_state, m, n, k, fp4_kwargs):
             pytest.skip(
                 "gemm_fp4 cannot run FlyDSL at this M, so the two sides would use different libraries"
             )
-    if fp4_kwargs["use_gradient_sr"] and m % 32:
+    if fp4_kwargs["use_gradient_sr"] and not _same_gradient_quantizer(m, fp4_kwargs):
         pytest.skip(
-            "with stochastic rounding, a token count off a multiple of 32 draws differently from gemm_fp4's"
+            "with stochastic rounding and no preshuffle, gemm_fp4 quantizes a gradient of this M with another "
+            "kernel than the padded op, so the rounding draws differ (see test_sr_draws_differ_off_a_multiple_of_64)"
         )
     fp4 = Float4QuantConfig(**fp4_kwargs)
     x0, w0, dy = _inputs(m, n, k, seed=3)
@@ -500,6 +511,21 @@ def test_gradient_bytes_equal_gemm_fp4(dispatch_state, m, n, k, fp4_kwargs):
     # Forward on MXFP8, dgrad + wgrad on MXFP4.
     assert _calls("GEMMFP8KernelDispatcher") == 1
     assert _calls("GEMMFP4KernelDispatcher") == 2
+
+
+@pytest.mark.parametrize("m", [272, 288])
+def test_sr_draws_differ_off_a_multiple_of_64(dispatch_state, m):
+    """The other side of the skip above: without preshuffle, at an M off a multiple of 64 (288 is a multiple of
+    32), gemm_fp4 quantizes the gradient with the HIP kernel and the padded op with the FlyDSL one, so under the
+    same seed the stochastically rounded gradients differ. If this starts failing, the two sides quantize alike
+    there and the docs' condition (M a multiple of 64) can be widened."""
+    require_mxfp4()
+    require_mxfp8()
+    fp4 = Float4QuantConfig(use_gradient_sr=True)
+    x0, w0, dy = _inputs(m, 768, 1024, seed=3)
+    _, ref_dx, ref_dw = _fwd_bwd(gemm_fp4, fp4, x0, w0, dy, sr_seed=_SR_SEED)
+    _, dx, dw = _fwd_bwd(gemm_fp8, _mx8_fp4_bwd(fp4), x0, w0, dy, sr_seed=_SR_SEED)
+    assert not (torch.equal(dx, ref_dx) and torch.equal(dw, ref_dw))
 
 
 def test_byte_comparison_is_sensitive_to_the_recipe():

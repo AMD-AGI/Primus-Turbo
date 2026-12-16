@@ -994,8 +994,12 @@ def gemm_fp8(
     (checked in forward when a gradient is needed; the MXFP4 backward cannot run other sizes), K a multiple
     of 32, ``M * K`` and ``M * N`` below 2**31 elements with M rounded up to 128 (checked in forward as well;
     split the micro-batch). Any M of at least 1 runs: a token count off a multiple of 128 is padded with zero
-    rows inside the op and the output and dX are copied back without them; the zero rows contribute exactly
-    zero, and the gradients equal ``gemm_fp4``'s bytes (with stochastic rounding, only for M a multiple of 32).
+    rows inside the op; the output is copied back without them, and dX is a view of the padded gradient's
+    first M rows. The zero rows contribute exactly zero, and the gradients equal ``gemm_fp4``'s bytes where
+    both run the same library (not with ``default_backend=FLYDSL`` at M off a multiple of 64, which
+    ``gemm_fp4`` cannot run on FlyDSL). With stochastic rounding they match under the same seed with
+    ``use_preshuffle``, and without it for M a multiple of 64: below that ``gemm_fp4`` quantizes a bf16
+    gradient with another kernel than the padded op, and the rounding draws differ.
     Other shapes ``gemm_fp4`` cannot run still fail in backward with the dispatcher's
     "No compatible backend". ``config.default_backend`` then covers the forward
     GEMM only; the backward GEMMs read ``config.fp4_backward.default_backend``. An unsupported device
