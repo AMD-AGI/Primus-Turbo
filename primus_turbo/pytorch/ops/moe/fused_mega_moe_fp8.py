@@ -247,9 +247,9 @@ class FusedMegaMoEFP8Stage1Function(torch.autograd.Function):
                 ctx.num_topk = topk_idx.shape[-1]
                 ctx.hidden, ctx.inter = hidden, inter
                 ctx.w1_main_grad = _wgrad_accum_target(
-                    w1,
+                    [w1],
                     state.w1_wgrad_accum_pattern,
-                    ctx.needs_input_grad[3],
+                    [ctx.needs_input_grad[3]],
                     supported=_mx_wgrad_accum_supported,
                 )
                 ctx.save_for_backward(w1)
@@ -288,7 +288,7 @@ class FusedMegaMoEFP8Stage1Function(torch.autograd.Function):
                     dw1_out=ctx.w1_main_grad,
                 )
                 # grads for (x, topk_idx, topk_weights, w1, group, state)
-                return dx, None, grad_topk_weights, _fused_wgrad(dW1, ctx.w1_main_grad, w1), None, None
+                return dx, None, grad_topk_weights, _fused_wgrad(dW1, ctx.w1_main_grad, [w1])[0], None, None
 
             dx, grad_topk_weights, dW1 = fused_mega_moe_stage1_backward_fp8_impl(
                 grad_l1_rowwise_fp8,
@@ -364,9 +364,9 @@ class FusedMegaMoEFP8Stage2Function(torch.autograd.Function):
                 ctx.handle = handle
                 ctx.hidden, ctx.inter = hidden, inter
                 ctx.w2_main_grad = _wgrad_accum_target(
-                    w2,
+                    [w2],
                     state.w2_wgrad_accum_pattern,
-                    ctx.needs_input_grad[4],
+                    [ctx.needs_input_grad[4]],
                     supported=_mx_wgrad_accum_supported,
                 )
                 # dispatch_weights scales the activation (gfx1250) or is saved only as its gradient's scale
@@ -408,7 +408,7 @@ class FusedMegaMoEFP8Stage2Function(torch.autograd.Function):
                 dW2 = (
                     None
                     if dW2 is None and ctx.w2_main_grad is None
-                    else _fused_wgrad(dW2, ctx.w2_main_grad, w2)
+                    else _fused_wgrad(dW2, ctx.w2_main_grad, [w2])[0]
                 )
                 return (None, grad_gate, None, None, dW2, None, None, None, None) + (None,) * len(handle)
 

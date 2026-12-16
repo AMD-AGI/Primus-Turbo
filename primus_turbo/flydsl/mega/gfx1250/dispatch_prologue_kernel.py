@@ -860,7 +860,9 @@ def dispatch_prologue_flydsl_kernel(symm, topk_idx, topk_weight):
 def launch_run_dispatch_prologue(num_tokens, hidden, w1, group, topk_idx, topk_weights):
     """Activate the symm buffer for ``num_tokens`` rows of ``hidden`` and launch the prologue on it: the prologue
     needs the routing and the shapes, not the tokens, so it can run ahead of the work that makes them."""
-    num_experts_per_rank = w1.shape[0]
+    segs = [w1] if isinstance(w1, torch.Tensor) else list(w1)
+    num_experts_per_rank = sum(s.shape[0] for s in segs)
+    w1 = segs[0]
     symm = get_symm_buffer_for_mega_moe(
         group,
         num_experts=num_experts_per_rank * group.size(),

@@ -43,9 +43,14 @@ That is Megatron DDP's contract: ``main_grad`` is a persistent buffer, and ``gra
 is cleared once per step (``zero_grad_buffer``), so setting it in forward holds until the grad hook.
 Megatron-FSDP clears the flag before every backward and may overwrite or swap ``main_grad``, so under
 FSDP the pattern must stay None: its hook would add the dummy gradient into ``main_grad``.
+
+On gfx1250 the staged ops also take ``w1`` / ``w2`` as a sequence of up to four weight segments holding
+consecutive experts, e.g. this rank's own experts and its replica slots: every GEMM reads them in place,
+each segment gets its own gradient, and the wgrad accumulates into the segments' ``main_grad`` only when
+every segment's can take it.
 """
 
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple, Union
 
 import torch
 from torch.distributed import ProcessGroup
@@ -91,6 +96,9 @@ class FusedMegaMoEFunction(torch.autograd.Function):
             # Validate at the op boundary so failures point here, not deep in FlyDSL.
             assert x.dim() == 2 and x.is_cuda and x.dtype == torch.bfloat16, (
                 f"x must be 2D bf16 CUDA, got {x.shape}/{x.dtype}"
+            )
+            assert isinstance(w1, torch.Tensor) and isinstance(w2, torch.Tensor), (
+                "fused_mega_moe takes one tensor per weight; weight segments go through the staged ops"
             )
             assert w1.is_cuda and w2.is_cuda, "w1/w2 must be CUDA tensors"
             assert x.device == w1.device == w2.device == topk_idx.device == topk_weights.device, (
@@ -196,18 +204,11 @@ def fused_mega_moe(
     return FusedMegaMoEFunction.apply(x, topk_idx, topk_weights, w1, w2, group, activation)
 
 
-def _wgrad_accum_target(
-    w: torch.Tensor, pattern: Optional[str], needs_grad: bool, supported=None, allow_fp32: bool = False
-) -> Optional[torch.Tensor]:
-    """``w.main_grad`` when this op's wgrad can accumulate into it, else None (ordinary gradient).
-    ``supported(w)``: whether the wgrad kernel can (default: the bf16 gfx1250 variable-K's check).
-    ``allow_fp32``: an fp32 ``main_grad`` qualifies too (the generic gfx1250 variable-K accumulates into it).
-
-    Checked BEFORE ``_setup_fused_grad_accum``, which marks the weight as already accumulated as a
-    side effect: marking a weight whose gradient then takes the ordinary path would drop it.
-    """
+def _wgrad_accum_ok(w: torch.Tensor, pattern: Optional[str], needs_grad: bool, supported=None, allow_fp32=False) -> bool:
+    """Whether this op's wgrad can accumulate straight into ``w.main_grad``. ``supported(w)``: whether
+    the wgrad kernel can (default: the bf16 gfx1250 variable-K's check)."""
     if pattern is None or not needs_grad or not is_gfx1250():
-        return None
+        return False
     main_grad = getattr(w, "main_grad", None)
     if not (
         isinstance(main_grad, torch.Tensor)
@@ -216,35 +217,50 @@ def _wgrad_accum_target(
         and main_grad.device == w.device
         and main_grad.is_contiguous()
     ):
-        return None
+        return False
     if main_grad.dtype == torch.float32 and allow_fp32:
         from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
             grouped_gemm_bf16_variable_k_supported,
         )
 
-        if not grouped_gemm_bf16_variable_k_supported(w.shape[1], w.shape[2]):
-            return None
-        _, main_grad = _setup_fused_grad_accum(w, pattern)
-        return main_grad
+        return grouped_gemm_bf16_variable_k_supported(w.shape[1], w.shape[2])
     if main_grad.dtype != torch.bfloat16:
-        return None
+        return False
     if supported is None:
         from primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_impl import (
             wgrad_accum_supported as supported,
         )
 
-    if not supported(w):
+    return supported(w)
+
+
+def _wgrad_accum_target(segs, pattern: Optional[str], needs_grad, supported=None, allow_fp32=False):
+    """The ``main_grad`` this op's wgrad accumulates into: one tensor, or one per weight segment, or None
+    (ordinary gradients) unless every segment can take it.
+
+    Checked BEFORE ``_setup_fused_grad_accum``, which marks the weight as already accumulated as a
+    side effect: marking a weight whose gradient then takes the ordinary path would drop it.
+    """
+    if not all(_wgrad_accum_ok(w, pattern, n, supported, allow_fp32 and len(segs) == 1) for w, n in zip(segs, needs_grad)):
         return None
-    _, main_grad = _setup_fused_grad_accum(w, pattern)
-    return main_grad
+    main_grads = [_setup_fused_grad_accum(w, pattern)[1] for w in segs]
+    return main_grads[0] if len(segs) == 1 else main_grads
 
 
-def _fused_wgrad(dW: Optional[torch.Tensor], main_grad: Optional[torch.Tensor], w: torch.Tensor):
-    """The gradient autograd gets for ``w``: dW itself, or with ``main_grad`` a dummy after dW went in."""
+def _fused_wgrad(dW, main_grad, segs):
+    """The gradients autograd gets for the weight segments: dW (one tensor, or one per segment), or
+    with ``main_grad`` dummies after dW went in."""
     if main_grad is None:
-        return dW.to(w.dtype)
+        return [dW.to(segs[0].dtype)] if len(segs) == 1 else list(dW)
     assert dW is None, "a stage given main_grad writes dW into it and returns none"
-    return _get_dummy_wgrad(list(w.shape), w.dtype)
+    return [_get_dummy_wgrad(list(w.shape), w.dtype) for w in segs]
+
+
+def _weight_segments(w: Union[torch.Tensor, Sequence[torch.Tensor]], name: str):
+    """``w`` as its list of segments; each a 3D CUDA tensor."""
+    segs = [w] if isinstance(w, torch.Tensor) else list(w)
+    assert segs and all(s.is_cuda and s.dim() == 3 for s in segs), f"{name} must be 3D CUDA tensors"
+    return segs
 
 
 class FusedMegaMoEStage1Function(torch.autograd.Function):
@@ -261,16 +277,18 @@ class FusedMegaMoEStage1Function(torch.autograd.Function):
         fuse_wgrad_accum_pattern: Optional[str],
         wgrad_accum_fp32: bool = False,
         prologue=None,
+        *w1_rest: torch.Tensor,
     ):
         with torch.profiler.record_function("fused_mega_moe_stage1_forward"):
             assert x.dim() == 2 and x.is_cuda and x.dtype == torch.bfloat16, (
                 f"x must be 2D bf16 CUDA, got {tuple(x.shape)}/{x.dtype}"
             )
-            assert w1.is_cuda and w1.dim() == 3, "w1 must be a 3D CUDA tensor"
+            segs = _weight_segments([w1, *w1_rest], "w1")
+            w = segs if w1_rest else w1
             topk_idx = topk_idx.to(torch.int64)
 
             l1_out, dispatch_weights, handle = fused_mega_moe_stage1_forward_impl(
-                x, w1, group, topk_idx, topk_weights, prologue=prologue
+                x, w, group, topk_idx, topk_weights, prologue=prologue
             )
 
             ctx.set_materialize_grads(False)
@@ -280,10 +298,9 @@ class FusedMegaMoEStage1Function(torch.autograd.Function):
                 ctx.num_tokens = x.shape[0]
                 ctx.num_topk = topk_idx.shape[-1]
                 ctx.topk_idx = topk_idx
-                ctx.w1_main_grad = _wgrad_accum_target(
-                    w1, fuse_wgrad_accum_pattern, ctx.needs_input_grad[3], allow_fp32=wgrad_accum_fp32
-                )
-                ctx.save_for_backward(x, w1)
+                needs = (ctx.needs_input_grad[3], *ctx.needs_input_grad[8:])
+                ctx.w1_main_grad = _wgrad_accum_target(segs, fuse_wgrad_accum_pattern, needs, allow_fp32=wgrad_accum_fp32)
+                ctx.save_for_backward(x, *segs)
             # handle tensors are non-differentiable index/table tensors
             ctx.mark_non_differentiable(*handle)
             return (l1_out, dispatch_weights, *handle)
@@ -297,8 +314,9 @@ class FusedMegaMoEStage1Function(torch.autograd.Function):
         with torch.profiler.record_function("fused_mega_moe_stage1_backward"):
             if grad_l1 is None:
                 return (None,) * len(ctx.needs_input_grad)
-            x, w1 = ctx.saved_tensors
-            if ctx.w1_main_grad is not None and ctx.w1_main_grad.dtype == torch.float32:
+            x, *segs = ctx.saved_tensors
+            w1 = segs[0] if len(segs) == 1 else segs
+            if len(segs) == 1 and ctx.w1_main_grad is not None and ctx.w1_main_grad.dtype == torch.float32:
                 from primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_impl import (
                     stage1_backward_fp32_accum,
                 )
@@ -320,17 +338,9 @@ class FusedMegaMoEStage1Function(torch.autograd.Function):
                     ctx.num_topk,
                     dw1_out=ctx.w1_main_grad,
                 )
-            # grads for (x, topk_idx, topk_weights, w1, group, fuse_wgrad_accum_pattern, wgrad_accum_fp32, prologue)
-            return (
-                dx,
-                None,
-                grad_topk_weights,
-                _fused_wgrad(dW1, ctx.w1_main_grad, w1),
-                None,
-                None,
-                None,
-                None,
-            )
+            # grads for (x, topk_idx, topk_weights, w1, group, fuse_wgrad_accum_pattern, wgrad_accum_fp32, prologue, *w1_rest)
+            grad_w1, *grad_w1_rest = _fused_wgrad(dW1, ctx.w1_main_grad, segs)
+            return dx, None, grad_topk_weights, grad_w1, None, None, None, None, *grad_w1_rest
 
 
 class FusedMegaMoEStage2Function(torch.autograd.Function):
@@ -351,15 +361,17 @@ class FusedMegaMoEStage2Function(torch.autograd.Function):
         group: ProcessGroup,
         activation: Optional[GLUActivation],
         fuse_wgrad_accum_pattern: Optional[str],
-        *handle,
+        num_w2_rest: int,
+        *w2_rest_and_handle,
     ) -> torch.Tensor:
         with torch.profiler.record_function("fused_mega_moe_stage2_forward"):
-            assert w2.is_cuda and w2.dim() == 3, "w2 must be a 3D CUDA tensor"
+            segs = _weight_segments([w2, *w2_rest_and_handle[:num_w2_rest]], "w2")
+            w = segs if num_w2_rest else w2
             topk_idx = topk_idx.to(torch.int64)
-            handle = DispatchHandle(*handle)
+            handle = DispatchHandle(*w2_rest_and_handle[num_w2_rest:])
 
             y = fused_mega_moe_stage2_forward_impl(
-                l1_out, w2, handle, topk_idx, dispatch_weights, activation, fc1_bias, fc2_bias
+                l1_out, w, handle, topk_idx, dispatch_weights, activation, fc1_bias, fc2_bias
             )
 
             ctx.set_materialize_grads(False)
@@ -367,9 +379,10 @@ class FusedMegaMoEStage2Function(torch.autograd.Function):
                 ctx.group = group
                 ctx.activation = activation
                 ctx.handle = handle
-                ctx.w2_main_grad = _wgrad_accum_target(w2, fuse_wgrad_accum_pattern, ctx.needs_input_grad[4])
+                needs = (ctx.needs_input_grad[4], *ctx.needs_input_grad[11 : 11 + num_w2_rest])
+                ctx.w2_main_grad = _wgrad_accum_target(segs, fuse_wgrad_accum_pattern, needs)
                 # dispatch_weights scales the SwiGLU output in forward and is its SwiGLU^T scale in backward
-                ctx.save_for_backward(l1_out, dispatch_weights, w2, fc1_bias, fc2_bias)
+                ctx.save_for_backward(l1_out, dispatch_weights, fc1_bias, fc2_bias, *segs)
             return y
 
     @staticmethod
@@ -380,13 +393,13 @@ class FusedMegaMoEStage2Function(torch.autograd.Function):
             if grad_y is None:
                 return (None,) * len(ctx.needs_input_grad)
             handle = ctx.handle
-            l1_out, dispatch_weights, w2, fc1_bias, fc2_bias = ctx.saved_tensors
+            l1_out, dispatch_weights, fc1_bias, fc2_bias, *segs = ctx.saved_tensors
 
             grad_l1, grad_gate, dW2, d_fc1_bias, d_fc2_bias = fused_mega_moe_stage2_backward_impl(
                 grad_y,
                 l1_out,
                 dispatch_weights,
-                w2,
+                segs[0] if len(segs) == 1 else segs,
                 handle,
                 ctx.group,
                 ctx.activation,
@@ -396,19 +409,22 @@ class FusedMegaMoEStage2Function(torch.autograd.Function):
             )
 
             # grads for (l1_out, dispatch_weights, topk_idx, topk_weights, w2, fc1_bias, fc2_bias, group,
-            # activation, fuse_wgrad_accum_pattern, *handle). The dispatch_weights slot carries grad_gate
-            # back to stage1.backward.
+            # activation, fuse_wgrad_accum_pattern, num_w2_rest, *w2_rest, *handle). The dispatch_weights
+            # slot carries grad_gate back to stage1.backward.
+            grad_w2, *grad_w2_rest = _fused_wgrad(dW2, ctx.w2_main_grad, segs)
             return (
                 grad_l1,
                 grad_gate,
                 None,
                 None,
-                _fused_wgrad(dW2, ctx.w2_main_grad, w2),
+                grad_w2,
                 d_fc1_bias,
                 d_fc2_bias,
                 None,
                 None,
                 None,
+                None,
+                *grad_w2_rest,
                 *((None,) * len(handle)),
             )
 
@@ -461,7 +477,7 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
                 ctx.handle = handle
                 ctx.overlap = overlap
                 ctx.w2_main_grad = _wgrad_accum_target(
-                    w2, fuse_wgrad_accum_pattern, ctx.needs_input_grad[3], allow_fp32=wgrad_accum_fp32
+                    [w2], fuse_wgrad_accum_pattern, [ctx.needs_input_grad[3]], allow_fp32=wgrad_accum_fp32
                 )
                 ctx.save_for_backward(l1_out, act, l2, rstd, dispatch_weights, norm_weight, w2)
             return y
@@ -500,7 +516,7 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
                 grad_l1,
                 grad_gate,
                 None,
-                _fused_wgrad(dW2, ctx.w2_main_grad, w2),
+                _fused_wgrad(dW2, ctx.w2_main_grad, [w2])[0],
                 d_norm_weight,
                 None,
                 None,
@@ -541,7 +557,7 @@ def fused_mega_moe_stage1(
     x: torch.Tensor,
     topk_idx: torch.Tensor,
     topk_weights: torch.Tensor,
-    w1: torch.Tensor,
+    w1: Union[torch.Tensor, Sequence[torch.Tensor]],
     group: ProcessGroup,
     fuse_wgrad_accum_pattern: Optional[str] = None,
     wgrad_accum_fp32: bool = False,
@@ -554,9 +570,11 @@ def fused_mega_moe_stage1(
     ``w1.main_grad`` (see the module docstring): a bf16 one, or with ``wgrad_accum_fp32`` also an fp32 one
     (gfx1250, through the generic variable-K grouped GEMM). ``prologue``: the
     :func:`fused_mega_moe_dispatch_prologue` of the same ``topk_idx`` / ``topk_weights``, launched ahead.
+    On gfx1250, w1 may also hold consecutive weight segments (bf16 accumulation only).
     """
+    segs = _weight_segments(w1, "w1")
     l1_out, dispatch_weights, *handle = FusedMegaMoEStage1Function.apply(
-        x, topk_idx, topk_weights, w1, group, fuse_wgrad_accum_pattern, wgrad_accum_fp32, prologue
+        x, topk_idx, topk_weights, segs[0], group, fuse_wgrad_accum_pattern, wgrad_accum_fp32, prologue, *segs[1:]
     )
     return l1_out, dispatch_weights, DispatchHandle(*handle)
 
@@ -567,7 +585,7 @@ def fused_mega_moe_stage2(
     handle: DispatchHandle,
     topk_idx: torch.Tensor,
     topk_weights: torch.Tensor,
-    w2: torch.Tensor,
+    w2: Union[torch.Tensor, Sequence[torch.Tensor]],
     group: ProcessGroup,
     activation: Optional[GLUActivation] = None,
     fc1_bias: Optional[torch.Tensor] = None,
@@ -596,7 +614,11 @@ def fused_mega_moe_stage2(
     dgrad's, with the norm's backward in the dgrad tiles. ``False`` runs each step on its own (the standalone
     grouped GEMM, then the combine; the dispatch, the norm's backward, then the dgrad).
     """
+    segs = _weight_segments(w2, "w2")
     if post_norm_weight is not None:
+        if len(segs) != 1:
+            raise ValueError("post norm requires one weight tensor")
+        w2 = segs[0]
         if fc1_bias is not None or fc2_bias is not None:
             raise ValueError("fused_mega_moe_stage2: post_norm_weight takes no expert biases")
         return _FusedMegaMoEStage2PostNormFunction.apply(
@@ -615,17 +637,21 @@ def fused_mega_moe_stage2(
         )
     if wgrad_accum_fp32:
         raise ValueError("fused_mega_moe_stage2: wgrad_accum_fp32 needs post_norm_weight")
+    # the biases are [E_local, ...]: the activation would read fc1_bias for the slots' experts too
+    assert len(segs) == 1 or (fc1_bias is None and fc2_bias is None), "weight segments take no expert bias"
     # topk_weights stays for API compatibility; stage2 gets the routing weights through dispatch_weights
     return FusedMegaMoEStage2Function.apply(
         l1_out,
         dispatch_weights,
         topk_idx,
         topk_weights,
-        w2,
+        segs[0],
         fc1_bias,
         fc2_bias,
         group,
         activation,
         fuse_wgrad_accum_pattern,
+        len(segs) - 1,
+        *segs[1:],
         *handle,
     )
