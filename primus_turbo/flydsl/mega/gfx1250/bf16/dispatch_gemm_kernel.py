@@ -58,7 +58,14 @@ from primus_turbo.flydsl.mega.gfx1250.ep_intranode import (
     dispatch_bf16_tile,
     spin_until_flag_reaches,
 )
-from primus_turbo.flydsl.mega.gfx1250.prims import CPOL_DEVICE, CPOL_SYSTEM, cast, ld, st
+from primus_turbo.flydsl.mega.gfx1250.prims import (
+    CPOL_DEVICE,
+    CPOL_SYSTEM,
+    _segments,
+    cast,
+    ld,
+    st,
+)
 from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
     BLOCK_M,
     EPOCH_SLOT_WORDS,
@@ -95,6 +102,14 @@ def _launch_dispatch_gemm_nt(
     sym_buffer,
     stream: fx.Stream,
     grid_size: fx.Int32,
+    # Weight segments 1..3 (see `_segments`): first expert, and the byte offset added to that
+    # expert's slab. Runtime so that a new segment address does not compile a new kernel.
+    seg_first1: fx.Int32,
+    seg_first2: fx.Int32,
+    seg_first3: fx.Int32,
+    seg_delta1: fx.Int64,
+    seg_delta2: fx.Int64,
+    seg_delta3: fx.Int64,
     N: Constexpr[int],
     HIDDEN: Constexpr[int],
     N_BLOCKS_N: Constexpr[int],
@@ -119,6 +134,8 @@ def _launch_dispatch_gemm_nt(
     wmma_b2b: Constexpr[int],
     lds_cosched: Constexpr[int],
     MX: Constexpr[int],
+    # 1 = one weight tensor; the segment arguments above are then never read.
+    n_segs: Constexpr[int],
 ):
     block = m_warp * n_warp * WAVE
     if MX and not DISPATCH_ONLY:
@@ -170,6 +187,12 @@ def _launch_dispatch_gemm_nt(
         arg_expected: fx.Pointer,
         arg_epoch: fx.Pointer,
         sym_buffer,
+        seg_first1: fx.Int32,
+        seg_first2: fx.Int32,
+        seg_first3: fx.Int32,
+        seg_delta1: fx.Int64,
+        seg_delta2: fx.Int64,
+        seg_delta3: fx.Int64,
     ):
         if const_expr(wmma_b2b):
             rocdl.disable_xdl_arb_stall()
@@ -271,6 +294,16 @@ def _launch_dispatch_gemm_nt(
         c_addr = _addr(fx.recast_iter(fx.Int8, arg_out)) + (
             fx.Int64(m_row) * fx.Int64(N) + fx.Int64(blk_n)
         ) * fx.Int64(EB)
+        # Byte offset of the expert's weight slab from `arg_w`; the expert is workgroup-uniform, so
+        # the segment pick stays scalar.
+        w_slab = fx.Int64(expert) * fx.Int64(N * HIDDEN * EB)
+        if const_expr(n_segs > 1):
+            delta = (expert >= seg_first1).select(seg_delta1, fx.Int64(0))
+            if const_expr(n_segs > 2):
+                delta = (expert >= seg_first2).select(seg_delta2, delta)
+            if const_expr(n_segs > 3):
+                delta = (expert >= seg_first3).select(seg_delta3, delta)
+            w_slab = w_slab + delta
         nt_gemm_tile(
             arena.base_ptr,
             gA_base=fx.recast_iter(fx.Int8, arg_token_buffer),
@@ -281,7 +314,7 @@ def _launch_dispatch_gemm_nt(
             row_idx_base=m_row,
             gB_base=fx.recast_iter(fx.Int8, arg_w),
             ldb=N if B_NN else HIDDEN,
-            b_slab=fx.Int64(expert) * fx.Int64(N * HIDDEN * EB),
+            b_slab=w_slab,
             blk_n=blk_n,
             c_addr=c_addr,
             ldc=N,
@@ -327,13 +360,19 @@ def _launch_dispatch_gemm_nt(
         arg_expected,
         arg_epoch,
         sym_buffer,
+        seg_first1,
+        seg_first2,
+        seg_first3,
+        seg_delta1,
+        seg_delta2,
+        seg_delta3,
     ).launch(grid=(grid_size, 1, 1), block=(block, 1, 1), stream=stream)
 
 
 _launch_dispatch_gemm_nt.compile_hints["llvm_options"] = {"amdgpu-expert-scheduling-mode": True}
 
 _COMPILED: dict = {}
-_CONSTEXPR0 = 19
+_CONSTEXPR0 = 25
 
 
 def dispatch_gemm_nt_gfx1250(
@@ -357,7 +396,9 @@ def dispatch_gemm_nt_gfx1250(
 
     ``handle`` comes from ``dispatch_prologue_flydsl_kernel`` on the active Mega symmetric
     buffer; the output is ``[pool rows, N]`` in pool order, padding rows undefined. ``w1`` is
-    ``[experts, N, hidden]``, or ``[experts, hidden, N]`` with ``b_nn`` (``out = x @ w1[e]``).
+    ``[experts, N, hidden]``, or ``[experts, hidden, N]`` with ``b_nn`` (``out = x @ w1[e]``), or a
+    sequence of up to ``MAX_SEGMENTS`` such tensors holding consecutive experts (``_segments``), e.g.
+    this rank's own experts and its replica slots.
     ``tile_k`` 0 is 128 when it divides hidden, else 64. ``issue_first`` issues each k-tile's prefetch
     at the top of the previous one, ``lds_cosched`` interleaves the fragment reads with the matrix ops
     (``nt_gemm_tile``; -1: wherever the tile and ``issue_first`` allow it) and ``wmma_b2b`` turns the
@@ -444,7 +485,9 @@ def _run(
 ):
     _require_gfx1250(x.device)
     symm = get_symm_buffer_for_mega_moe()
-    G, N, K = w1.shape
+    segs = [w1] if isinstance(w1, torch.Tensor) else list(w1)
+    w1, G, seg_args, n_segs = _segments(w1, "dispatch_gemm_nt_gfx1250", "weight")
+    _, N, K = w1.shape
     if b_nn:
         K, N = N, K
         assert N >= tile_n, "an NN block backs its B read off into the row, so N >= tile_n"
@@ -468,7 +511,7 @@ def _run(
             )
     else:
         assert x.dtype == w1.dtype == torch.bfloat16
-    assert x.is_contiguous() and (dispatch_only or w1.is_contiguous())
+    assert x.is_contiguous() and (dispatch_only or all(s.is_contiguous() for s in segs))
     assert K == x.shape[1] == int(symm.hidden), "w1 K, x hidden and the symmetric buffer's hidden must agree"
     assert tile_m == BLOCK_M, "a GEMM tile is one Mega pool block"
     assert K % tile_k == 0 and K // tile_k >= NUM_BUFFERS, "K must be a whole number of >= 2 k-tiles"
@@ -504,6 +547,7 @@ def _run(
         # the comm workgroups, then the GEMM tiles of this call's pool (the prologue's
         # num_tile_blocks), or dispatch-only's one waiter: masked worst-case tiles would drain last
         num_dispatch_cu + (1 if dispatch_only else handle.pool_row_to_route.numel() // BLOCK_M * n_blocks_n),
+        *seg_args,
         N,
         K,
         n_blocks_n,
@@ -530,6 +574,7 @@ def _run(
         wmma_b2b,
         lds_cosched,
         int(mx),
+        n_segs,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)

@@ -52,6 +52,8 @@ def fused_mega_moe_stage2_forward_impl(
         return gfx1250.stage2_forward(
             l1_out, w2, handle, topk_idx, dispatch_weights, activation, fc1_bias, fc2_bias
         )
+    if not isinstance(w2, torch.Tensor):
+        raise NotImplementedError("w2 as weight segments needs the gfx1250 Mega MoE kernels")
     # bound swiglu by THIS handle's tile count (per-forward, not shared symm)
     act = swiglu_flydsl_kernel(
         l1_out,
@@ -99,6 +101,8 @@ def fused_mega_moe_stage2_backward_impl(
         return gfx1250.stage2_backward(
             grad_y, l1_out, dispatch_weights, w2, handle, activation, fc1_bias, fc2_bias, dw2_out=dw2_out
         )
+    if not isinstance(w2, torch.Tensor):
+        raise NotImplementedError("w2 as weight segments needs the gfx1250 Mega MoE kernels")
     dy = grad_y.contiguous().to(torch.bfloat16)
 
     # L2 dgrad: cross-rank dispatch PUSH + grouped GEMM (nn)

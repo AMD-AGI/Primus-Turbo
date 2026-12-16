@@ -25,6 +25,7 @@ Shared tile helpers and the dense / non-gather variable-K path stay in
 from __future__ import annotations
 
 import functools
+from collections.abc import Sequence
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -62,6 +63,7 @@ from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
     build_expert_table,
     check_prebuilt,
 )
+from primus_turbo.flydsl.mega.gfx1250.prims import _segments
 
 # ---------------------------------------------------------------------------
 # Gathered operand (variable-K)
@@ -135,6 +137,14 @@ def _launch_grouped_bf16_variable_k(
     stream: fx.Stream,
     i32_n: fx.Int32,
     i32_k: fx.Int32,
+    # Output segments 1..3 (see `_segments`): first group, and the offset in C elements added to that
+    # group's span. Runtime so that a new segment address does not compile a new kernel.
+    seg_first1: fx.Int32,
+    seg_first2: fx.Int32,
+    seg_first3: fx.Int32,
+    seg_delta1: fx.Int64,
+    seg_delta2: fx.Int64,
+    seg_delta3: fx.Int64,
     G: Constexpr[int],
     N_BLOCKS_N: Constexpr[int],
     N_BLOCKS_K: Constexpr[int],
@@ -221,6 +231,8 @@ def _launch_grouped_bf16_variable_k(
     # accumulators to the operand dtype first and then add, which reproduces that separate path bit
     # for bit (the entry's `_round_first` test hook).
     accum: Constexpr[int] = 0,
+    # 1 = one output tensor; the segment arguments above are then never read.
+    n_segs: Constexpr[int] = 1,
 ):
     """``out[g][n, k] = sum_{m in g} A[m, n] * B[m, k]`` (``+=`` with ``accum``).
 
@@ -354,6 +366,12 @@ def _launch_grouped_bf16_variable_k(
         arg_ridx: fx.Pointer,
         i32_n: fx.Int32,
         i32_k: fx.Int32,
+        seg_first1: fx.Int32,
+        seg_first2: fx.Int32,
+        seg_first3: fx.Int32,
+        seg_delta1: fx.Int64,
+        seg_delta2: fx.Int64,
+        seg_delta3: fx.Int64,
     ):
         if const_expr(wmma_b2b):
             rocdl.disable_xdl_arb_stall()
@@ -367,6 +385,20 @@ def _launch_grouped_bf16_variable_k(
         # C's row stride normally IS OUT_N, which is also `b`'s. `out_ldc` separates
         # them; see the parameter comment for why and for the bounds obligation.
         ldc64 = fx.Int64(out_ldc) if const_expr(out_ldc) else fx.Int64(i32_k)
+
+        def _c_grp(g):
+            # Offset in C elements of expert g's output from `arg_c`. g is workgroup-uniform, so the
+            # segment pick stays scalar.
+            off = fx.Int64(g) * fx.Int64(C_GRP_ELEMS)
+            if const_expr(n_segs > 1):
+                gi = fx.Int32(g)
+                delta = (gi >= seg_first1).select(seg_delta1, fx.Int64(0))
+                if const_expr(n_segs > 2):
+                    delta = (gi >= seg_first2).select(seg_delta2, delta)
+                if const_expr(n_segs > 3):
+                    delta = (gi >= seg_first3).select(seg_delta3, delta)
+                off = off + delta
+            return off
 
         tid = fx.Int32(fx.thread_idx.x)
         wave = rocdl.readfirstlane(T.i32, tid // WAVE)
@@ -511,9 +543,7 @@ def _launch_grouped_bf16_variable_k(
                     """
                     if wave == num_waves - 1:
                         c_off_b = (
-                            fx.Int64(g_idx) * fx.Int64(C_GRP_ELEMS)
-                            + fx.Int64(blk_n + row0) * ldc64
-                            + fx.Int64(blk_k)
+                            _c_grp(g_idx) + fx.Int64(blk_n + row0) * ldc64 + fx.Int64(blk_k)
                         ) * fx.Int64(EB)
                         gt = _gv(gC8_base, c_off_b, (rows, tile_n * EB), (ldc_b, 1))
                         atom = _tdm(gt, fx.Int32(rows), fx.Int32(tile_n * EB), ldc_b, tile_n * EB)
@@ -1012,9 +1042,7 @@ def _launch_grouped_bf16_variable_k(
                 # store side bounds addressing on dim 1 too (see below).
                 for hh in range_constexpr(2):
                     c_off_b = (
-                        fx.Int64(g_idx) * fx.Int64(C_GRP_ELEMS)
-                        + fx.Int64(blk_n + hh * C_HALF) * ldc64
-                        + fx.Int64(blk_k)
+                        _c_grp(g_idx) + fx.Int64(blk_n + hh * C_HALF) * ldc64 + fx.Int64(blk_k)
                     ) * fx.Int64(EB)
                     gt_h = _gv(gC8_base, c_off_b, (C_HALF, C_LDS_ROW), (ldc_b, 1))
                     atom_h = fx.rocdl.make_tdm_atom(
@@ -1028,7 +1056,7 @@ def _launch_grouped_bf16_variable_k(
                     src = fx.add_offset(base_ptr, _slot(K_TILES + hh) * PITCH)
                     fx.copy(atom_h, _lv(src, (C_HALF, C_LDS_ROW), (C_LDS_ROW, 1)), gt_h)
             else:
-                c_off = fx.Int64(g_idx) * fx.Int64(C_GRP_ELEMS) + fx.Int64(blk_n) * ldc64 + fx.Int64(blk_k)
+                c_off = _c_grp(g_idx) + fx.Int64(blk_n) * ldc64 + fx.Int64(blk_k)
                 gtC = _gv(gC_base, c_off, (tile_m, tile_n), (tile_n, 1))
                 # Store side: dim-0 bounds addressing and dim-1 bounds a store's addressing
                 # too (sentinel-verified), so the backed-off rows written above are dropped
@@ -1078,9 +1106,21 @@ def _launch_grouped_bf16_variable_k(
         else:
             _one_output_tile(pid)
 
-    kernel_grouped_variable_k(arg_c, arg_a, arg_b, arg_etab, arg_ridx, i32_n, i32_k).launch(
-        grid=(PERSIST, 1, 1), block=(block, 1, 1), stream=stream
-    )
+    kernel_grouped_variable_k(
+        arg_c,
+        arg_a,
+        arg_b,
+        arg_etab,
+        arg_ridx,
+        i32_n,
+        i32_k,
+        seg_first1,
+        seg_first2,
+        seg_first3,
+        seg_delta1,
+        seg_delta2,
+        seg_delta3,
+    ).launch(grid=(PERSIST, 1, 1), block=(block, 1, 1), stream=stream)
 
 
 # The LLVM-level gfx1250 expert scheduler, NOT triton's
@@ -1092,10 +1132,10 @@ _launch_grouped_bf16_variable_k.compile_hints["llvm_options"] = {
     "amdgpu-expert-scheduling-mode": True,
 }
 
-# Slots 0-7 (five pointers, the stream, i32_n, i32_k) are the only runtime
-# arguments; the constexpr tail starts here. See `_nt_launch` for why the tail is
-# the right cache key.
-_VK_CONSTEXPR0 = 8
+# Slots 0-13 (five pointers, the stream, i32_n, i32_k, the six output-segment arguments) are the
+# only runtime arguments; the constexpr tail starts here. See `_nt_launch` for why the tail is the
+# right cache key.
+_VK_CONSTEXPR0 = 14
 
 _VK_COMPILED: dict = {}
 
@@ -1262,7 +1302,8 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
     # back removes one of the two builds. Provenance-checked -- a table from a
     # different call raises rather than silently computing the wrong thing.
     expert_table: torch.Tensor | None = None,
-    out: torch.Tensor | None = None,
+    # Or up to ``MAX_SEGMENTS`` output segments (see ``_segments``), e.g. each weight segment's main_grad.
+    out: torch.Tensor | Sequence[torch.Tensor] | None = None,
     # gfx950 parameters accepted for signature compatibility; see below.
     trans_c: bool = False,
     cap_cu: int = 0,
@@ -1401,6 +1442,22 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
     if group_m == -1:
         group_m = _vk_group_m(OUT_M, OUT_N, (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers))
 
+    out_segs = None if out is None or isinstance(out, torch.Tensor) else list(out)
+    out_seg_args, out_n_segs = (0, 0, 0, 0, 0, 0), 1
+    if out_segs is not None:
+        who = "grouped_gemm_bf16_variable_k_flydsl_kernel"
+        if out_ldc:
+            raise ValueError(f"{who}: out_ldc is not taken with output segments")
+        out, out_g, out_seg_args, out_n_segs = _segments(out_segs, who, "output", unit=0)
+        if (
+            out_g != G
+            or tuple(out.shape[1:]) != (OUT_M, OUT_N)
+            or not all(s.is_contiguous() for s in out_segs)
+        ):
+            raise ValueError(
+                f"{who}: output segments must hold {G} groups of contiguous [{OUT_M}, {OUT_N}], got "
+                f"{[tuple(s.shape) for s in out_segs]}"
+            )
     # The store walks `g*OUT_M*ldc + blk_n*ldc + blk_k`, so the allocation has to be
     # OUT_M*ldc per expert, not OUT_M*OUT_N. Checked rather than assumed: this is the
     # one place in this entry where a mismatch is an out-of-bounds device write.
@@ -1422,6 +1479,9 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
         if accumulate:
             raise ValueError("accumulate needs out=, the tensor to add into")
         out = torch.empty(G, OUT_M, OUT_N, device=a.device, dtype=out_dtype)
+    elif out_segs is not None:
+        if out.dtype != a.dtype:
+            raise ValueError(f"output segments must be {a.dtype}, got {out.dtype}")
     elif out.dtype != a.dtype or tuple(out.shape) != (G, OUT_M, OUT_N) or not out.is_contiguous():
         # the kernel writes rows of OUT_N elements of the operand dtype, whatever `out` is
         raise ValueError(
@@ -1457,6 +1517,7 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
             torch.cuda.current_stream(),
             OUT_M,
             OUT_N,
+            *out_seg_args,
             G,
             (OUT_M + tile_m - 1) // tile_m,
             (OUT_N + tile_n - 1) // tile_n,
@@ -1485,7 +1546,10 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
             gather,
             gather_rows,
             2 if _round_first else accumulate,
+            out_n_segs,
         )
     )
+    if out_segs is not None:
+        return out_segs
     # The caller asked for [G, OUT_M, OUT_N]; the padding is this function's business.
     return out[:, :, :OUT_N] if out_ldc else out

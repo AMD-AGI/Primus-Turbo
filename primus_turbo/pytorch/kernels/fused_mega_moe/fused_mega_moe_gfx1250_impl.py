@@ -12,6 +12,12 @@ lands in the weight's own layout. The dispatched operand (dy in the dispatch tok
 second receive buffer of ``x_redispatch_kernel``) is copied into pool order through the pool's row
 table for the shared grouped variable-K kernel and its tuned tables; shapes that kernel does not
 serve run the Mega variable-K kernel, which reads the operand through the row table itself.
+
+``w1`` / ``w2`` may each be a sequence of weight segments holding consecutive experts (e.g. this
+rank's own experts and its replica slots, see ``dispatch_gemm_nt_gfx1250``): every GEMM reads them in
+place, and a wgrad goes into one output per segment (``dw*_out`` a sequence of the segments'
+``main_grad``) or comes back split by segment. Only the Mega variable-K kernel writes one output per
+segment, so a wgrad added into the segments' ``main_grad`` runs it.
 """
 
 from typing import Optional
@@ -56,6 +62,13 @@ from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
 _MIN_TILE_K = 64
 
 
+def _wgrad_by_segment(dW: torch.Tensor, w):
+    """dW for ``w`` (one tensor or its segments): converted to the weight dtype, split by segment."""
+    if isinstance(w, torch.Tensor):
+        return dW.to(w.dtype)
+    return [part.to(s.dtype) for part, s in zip(dW.split([s.shape[0] for s in w]), w)]
+
+
 def gfx1250_supports(w1: torch.Tensor, w2: torch.Tensor, layout: str = "nt") -> bool:
     """Whether the gfx1250 stages serve these ``[E, 2I, H]`` / ``[E, H, I]`` weights."""
     hidden, inter = w1.shape[2], w2.shape[2]
@@ -74,7 +87,8 @@ def _wgrad(a, b, handle, out, gathered):
     prefix, counts = handle.num_tokens_per_expert_prefix, handle.num_tokens_per_expert
     rows = handle.pool_row_to_recv_token.numel() - BLOCK_M
     shared = GroupedGEMMVariableKFlyDSLBackend
-    if 0 < rows and counts.numel() <= shared.MAX_G_GFX1250:
+    one_out = out is None or isinstance(out, torch.Tensor)
+    if one_out and 0 < rows and counts.numel() <= shared.MAX_G_GFX1250:
         src = a if gathered == "a" else b
         # padding rows hold an out-of-range sentinel; masked_k keeps the kernel off them, so any row will do
         row = handle.pool_row_to_recv_token[:rows].clamp(0, src.shape[0] - 1)
@@ -84,9 +98,10 @@ def _wgrad(a, b, handle, out, gathered):
         kw = dict(inplace_add_to_out=out is not None, out=out)
         if shared.can_handle(*args, **kw):
             return shared.execute(*args, **kw)
+    reason = "a main_grad per weight segment" if not one_out else "a shape the shared kernel does not serve"
     logger.debug(
         f"mega MoE wgrad: [{a.shape[1]}, {b.shape[1]}] over {counts.numel()} experts runs the Mega "
-        "variable-K kernel, not the shared one",
+        f"variable-K kernel, not the shared one ({reason})",
         once=True,
     )
     index = {f"{gathered}_index": handle.pool_row_to_recv_token}
@@ -135,7 +150,8 @@ def stage2_backward(
     """dispatch dy + L2 dgrad + activation backward + dW2 (+ the bias grads).
 
     Returns ``(grad_l1, grad_gate, dW2, d_fc1_bias, d_fc2_bias)``, a bias grad None without its bias.
-    With ``dw2_out`` (bf16, w2's shape, e.g. its ``main_grad``) dW2 is added into it and returned as None."""
+    With ``dw2_out`` (bf16, w2's shape, e.g. its ``main_grad``; one per segment) dW2 is added into it and
+    returned as None."""
     dy = grad_y.contiguous().to(torch.bfloat16)
     grad_act = dispatch_gemm_nt_gfx1250(dy, w2, handle, b_nn=True)
     grad_l1, grad_gate, act_weighted = swiglu_backward_flydsl_kernel(
@@ -159,14 +175,20 @@ def stage2_backward(
         else fc2_bias_backward(token_buffer, handle, dispatch_weights, fc2_bias, grad_gate)
     )
     d_fc1_bias = None if fc1_bias is None else fc1_bias_backward(grad_l1, handle, fc1_bias.dtype)
-    return grad_l1, grad_gate, None if dw2_out is not None else dW2.to(w2.dtype), d_fc1_bias, d_fc2_bias
+    return (
+        grad_l1,
+        grad_gate,
+        None if dw2_out is not None else _wgrad_by_segment(dW2, w2),
+        d_fc1_bias,
+        d_fc2_bias,
+    )
 
 
 def stage1_backward(grad_l1, saved_x, w1, handle, topk_idx, grad_gate, dw1_out=None):
     """L1 dgrad + combine + reduce with the routing-weight gradient, then dW1.
 
     Returns ``(dx, grad_topk_weights [tokens, topk], dW1)``. With ``dw1_out`` (bf16, w1's shape, e.g.
-    its ``main_grad``) dW1 is added into it and returned as None."""
+    its ``main_grad``; one per segment) dW1 is added into it and returned as None."""
     # dW1 reads x again, at every rank: peer copies on a side stream land it in a second receive
     # buffer while the L1 dgrad + combine below runs, instead of a dispatch exposed after it
     x_redispatch = get_x_redispatch(get_symm_buffer_for_mega_moe())
@@ -177,4 +199,4 @@ def stage1_backward(grad_l1, saved_x, w1, handle, topk_idx, grad_gate, dw1_out=N
     # dW1[e] = grad_l1[e].T @ x_pool[e] -> [E, 2 * inter, hidden]
     x_recv = x_redispatch.wait()
     dW1 = _wgrad(grad_l1, x_recv, handle, dw1_out, gathered="b")
-    return dx, grad_topk_weights, None if dw1_out is not None else dW1.to(w1.dtype)
+    return dx, grad_topk_weights, None if dw1_out is not None else _wgrad_by_segment(dW1, w1)

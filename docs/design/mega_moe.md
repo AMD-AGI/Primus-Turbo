@@ -168,6 +168,13 @@ six GEMM stages of one step:
   waits cost +0.04% on a fused step at EP1 (DeepSeek-V3 shape, 8192 tokens).
 - **`main_grad`:** with `fuse_wgrad_accum_pattern="megatron"` the variable-K GEMMs add into the
   bf16 `main_grad` directly, for weights whose output shape is a whole number of their output tiles.
+- **Weight segments:** the weights may come as up to four segments of consecutive experts (an MoE
+  layer's own experts and its replica slots). The GEMM tiles take one segment's address and, per
+  segment after the first, its first expert and a 64-bit offset (runtime arguments, so new segment
+  addresses compile nothing new); a tile adds the offset of its expert's segment to the expert's slab
+  with a scalar select. The Mega variable-K wgrad writes each segment into its own output the same
+  way, so a wgrad added into the segments' `main_grad` runs it rather than the shared grouped
+  variable-K kernel; without `main_grad` the shared kernel's result is split by segment.
 
 Validated at EP1 / EP2 / EP4 ([#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582)).
 Performance: [MI455X](#mi455x-gfx1250).

@@ -820,8 +820,11 @@ def dispatch_prologue_flydsl_kernel(symm, topk_idx, topk_weight):
 
 
 def run_dispatch_prologue(x, w1, group, topk_idx, topk_weights):
-    """Activate the symm buffer for this shape and run the prologue on it."""
-    num_experts_per_rank = w1.shape[0]
+    """Activate the symm buffer for this shape and run the prologue on it. ``w1`` may be a sequence of
+    weight segments holding consecutive experts (see ``dispatch_gemm_nt_gfx1250``)."""
+    segs = [w1] if isinstance(w1, torch.Tensor) else list(w1)
+    num_experts_per_rank = sum(s.shape[0] for s in segs)
+    w1 = segs[0]
     symm = get_symm_buffer_for_mega_moe(
         group,
         num_experts=num_experts_per_rank * group.size(),
