@@ -84,11 +84,11 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   `@flyc.jit` launcher on every direct call (an autotuner's call included): on MI355X the RoPE took 9 / 18 ms
   of host time per forward / backward call, which made the MLPerf Llama 2 70B LoRA and Llama 3.1 8B recipes
   1.6-3.4x slower to train, and a BF16 / MXFP8 MegaMoE step (8 ranks, 4096 tokens) took 5.6 s / 250 ms of
-  host time; now 9.8 / 9.3 ms. Outputs are bitwise unchanged.
+  host time; now 9.8 / 9.3 ms. Outputs are bitwise unchanged ([#847](https://github.com/AMD-AGI/Primus-Turbo/pull/847)).
 - BF16 MegaMoE on MI355X: with FlyDSL 0.5 the first call no longer fails with "'fly.inttoptr' op result #0
   type from a different MLIRContext than this operation": the dispatch GEMM builds its row-index pointer type
   in the trace's MLIR context, since its kernel builder is cached across traces and FlyDSL 0.5 traces every
-  launch and every tuning config in a fresh context.
+  launch and every tuning config in a fresh context ([#847](https://github.com/AMD-AGI/Primus-Turbo/pull/847)).
 
 ### Compatibility
 
