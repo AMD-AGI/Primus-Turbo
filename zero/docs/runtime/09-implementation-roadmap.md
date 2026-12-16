@@ -184,7 +184,19 @@
   - 定位是统一和正确性，不声称训练步收益。
 - **R7（04）**：在持续跑的 GEMM 旁边，Zero 的 join 驻留一个 wave，约让 GEMM 慢 10%；Zero 自己的投递 kernel 要排队等 CU 槽位，数据量小时这部分固定延迟占比大。join 和投递改到 CP 侧（`hipStreamWaitValue`、主机或 CP 投递）列为 P4 候选，要在训练步上验证。
 - **P3b 统一 Signal：以审计收尾，不改代码**（06 §6.1 "现状"）。gfx1250 上所有完成信号都已经用 `≥` 或带回绕处理的 `≥`；"每个都独占 cache line"按 E14 修正为按写端区分（原子写的独占，FENCE 写的紧排），只有 EP 到达字是原子写却紧排，影响【未知】；信号放在读端；CU 读数据前先 acquire。只有"64 位"没做到：SDMA POLL 只比较 32 位，每处都由主机检查上限、整组重新开始或回绕处理兜底。改成 64 位 SDMA 等待和统一成一个类型都没有正确性或性能收益，暂不做。
-- 接下来：设备侧 epoch（collective 可以被 CUDA graph 捕获），然后是计划构建器、IB 和 Push/Xfer 合并。
+
+**进度（2026-12-16）**：
+
+- **Push/Xfer 合并**（只改 `zero_collective.cu`，主机 API 和 binding 不变）：两套 block 函数和两个 kernel 合成一个 `post_block<Items>`。`PushItems` 和 `XferItems` 只回答"队列 i 的第 k 个条目搬什么"（06 §4.3 的 Policy），每个条目是 `[POLL] → COPY×n → FENCE×m`。两种投递原有的四处差别作为 Items 的常量保留，所以两个架构写出的包按代码应逐字相同（未做 ring 内容比对）：
+  - Push 的条目大小一致，直接按 k 算偏移；Xfer 的条目大小不一，用前缀和；
+  - gfx950 上没有条目的队列：Xfer 由 CU 写 done，Push 照旧发 done FENCE；
+  - commit 的 release：Push 用 `Engines`，Xfer 用 `System`（gfx950 上后者是 L2 回写）。
+
+  主机侧四个入口共用一个 launch。新增一个检查：`blocks` 模式要求 `chunk_bytes > 0`（原来允许，但会发出 0 字节的 COPY）。Push 的 post kernel VGPR 从 32 到 44，没有 scratch。gfx950 只验证了能编译。
+  - 验证（e15-02，重启后）：正确性测试与 HEAD 相同（4 卡 `rs_group` 照旧是 `launch_tiles` 断言）。CP join 下 RS=5 时 `test_chain_signals_last` 失败，HEAD 一样：这个测试数投递次数，没考虑编号清零，RS=7 时两边都通过。
+  - 性能（与 HEAD 交替）：A2A collective GEMM（Push）3 轮 26 个点，中位数 +0.1%，范围 −1.4% 到 +1.1%。collective（Xfer）3 轮 36 个点，中位数 +0.7%。其中 a2a 1/4 MiB 在三条路径上高 4–6.6%，来自 3 轮里的 2 轮，呈两种稳态（R5）。0.25–4 MiB 加跑 8 轮后，中位数 −1.2%，18 个点里只有 1 个在 HEAD 的范围外。结论是没有退化，结果见 `results/mi455x-20261216/push_xfer_merge`。
+  - P3 退出条件里的"`zero_collective.cu` 中只剩一套投递实现"已经满足；"主机侧不再持有 epoch"还没有。
+- 接下来：设备侧 epoch（collective 可以被 CUDA graph 捕获）、计划构建器、IB。
 
 ## P4 · 研究原型（按 P0 的结论选择）
 

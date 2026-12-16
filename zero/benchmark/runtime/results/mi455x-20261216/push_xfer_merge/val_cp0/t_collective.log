@@ -1,0 +1,8 @@
+CMD [cp=0 restart=0] python3 -m pytest tests/collective -q -rs
+START 02:20:07
+......................s....s                                             [100%]
+=========================== short test summary info ============================
+SKIPPED [1] tests/collective/test_zero_collective_push.py:195: needs 8 GPUs
+SKIPPED [1] tests/collective/test_zero_collectives_gfx1250.py:370: needs 8 GPUs
+26 passed, 2 skipped in 43.81s
+EXIT 0 02:20:51

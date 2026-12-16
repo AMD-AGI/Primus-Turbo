@@ -1,0 +1,89 @@
+# python3 scripts/mrg_cmp.py ab   (3 rounds alternating, 02:22-02:33 UTC, fresh boot)
+== collectives (Xfer), us: rounds HEAD 3, merge 3
+('a2a', 'pull', 0.0625)                          head      25.4 [    24.9,    25.7]  merge      25.3   -0.5%
+('a2a', 'pull', 0.25)                            head      26.0 [    25.4,    26.1]  merge      25.1   -3.2%  *
+('a2a', 'pull', 1.0)                             head      26.2 [    26.2,    26.4]  merge      28.0   +6.6%  *
+('a2a', 'pull', 4.0)                             head      31.4 [    29.2,    31.8]  merge      32.0   +1.9%  *
+('a2a', 'pull', 16.0)                            head      52.3 [    51.2,    52.9]  merge      51.9   -0.7%
+('a2a', 'pull', 64.0)                            head     130.1 [   129.8,   133.1]  merge     129.8   -0.2%
+('a2a', 'push', 0.0625)                          head      25.7 [    25.7,    26.0]  merge      25.9   +0.8%
+('a2a', 'push', 0.25)                            head      26.0 [    25.0,    26.4]  merge      25.4   -2.4%
+('a2a', 'push', 1.0)                             head      25.6 [    25.2,    26.8]  merge      27.0   +5.8%  *
+('a2a', 'push', 4.0)                             head      29.2 [    29.1,    29.7]  merge      30.8   +5.6%  *
+('a2a', 'push', 16.0)                            head      43.9 [    43.5,    44.8]  merge      44.4   +1.2%
+('a2a', 'push', 64.0)                            head     108.3 [   107.5,   108.3]  merge     107.8   -0.4%
+('a2a', 'sym', 0.0625)                           head      25.8 [    24.4,    26.1]  merge      25.6   -0.8%
+('a2a', 'sym', 0.25)                             head      25.4 [    24.9,    25.8]  merge      25.8   +1.7%
+('a2a', 'sym', 1.0)                              head      26.3 [    25.6,    27.1]  merge      27.4   +4.2%  *
+('a2a', 'sym', 4.0)                              head      29.2 [    29.0,    29.4]  merge      30.6   +4.9%  *
+('a2a', 'sym', 16.0)                             head      39.5 [    38.8,    40.1]  merge      39.6   +0.3%
+('a2a', 'sym', 64.0)                             head      68.9 [    68.4,    69.2]  merge      69.0   +0.1%
+('ag', 'pull', 0.0625)                           head      28.3 [    28.2,    31.8]  merge      29.4   +3.9%
+('ag', 'pull', 0.25)                             head      29.5 [    29.3,    29.7]  merge      30.0   +1.9%  *
+('ag', 'pull', 1.0)                              head      31.7 [    30.9,    33.6]  merge      31.8   +0.4%
+('ag', 'pull', 4.0)                              head      45.3 [    44.4,    46.9]  merge      47.9   +5.8%  *
+('ag', 'pull', 16.0)                             head     106.2 [   104.5,   107.2]  merge     105.8   -0.3%
+('ag', 'pull', 64.0)                             head     315.5 [   313.5,   316.8]  merge     315.3   -0.1%
+('ag', 'push', 0.0625)                           head      25.1 [    24.3,    26.6]  merge      25.2   +0.6%
+('ag', 'push', 0.25)                             head      26.4 [    25.6,    28.5]  merge      27.4   +3.9%
+('ag', 'push', 1.0)                              head      29.6 [    28.4,    30.5]  merge      29.9   +1.2%
+('ag', 'push', 4.0)                              head      43.5 [    43.4,    44.6]  merge      44.5   +2.3%
+('ag', 'push', 16.0)                             head     106.9 [   106.0,   107.3]  merge     107.3   +0.3%
+('ag', 'push', 64.0)                             head     327.7 [   326.7,   329.9]  merge     326.2   -0.4%  *
+('ag', 'sym', 0.0625)                            head      25.7 [    25.1,    26.2]  merge      26.6   +3.5%  *
+('ag', 'sym', 0.25)                              head      26.6 [    24.6,    27.5]  merge      26.8   +0.5%
+('ag', 'sym', 1.0)                               head      28.3 [    27.6,    29.2]  merge      28.7   +1.2%
+('ag', 'sym', 4.0)                               head      39.5 [    39.1,    40.6]  merge      40.0   +1.4%
+('ag', 'sym', 16.0)                              head      68.4 [    68.4,    69.0]  merge      68.9   +0.7%
+('ag', 'sym', 64.0)                              head     183.6 [   183.4,   186.5]  merge     183.8   +0.1%
+-- 36 points: median ratio +0.74%, min -3.2%, max +6.6%; outside HEAD's range: 11
+== A2A collective GEMMs (Push), us: rounds HEAD 3, merge 3
+('a2a_gemm', 'deepseek-v3', 'fcomm')             head     167.7 [   167.0,   169.3]  merge     167.3   -0.3%
+('a2a_gemm', 'deepseek-v3', 'zero')              head     806.3 [   804.6,   807.7]  merge     807.4   +0.1%
+('a2a_gemm', 'glm-4.7', 'fcomm')                 head     133.9 [   133.7,   134.1]  merge     134.8   +0.7%  *
+('a2a_gemm', 'glm-4.7', 'zero')                  head     463.6 [   463.5,   464.0]  merge     466.0   +0.5%  *
+('a2a_gemm', 'llama3.1-70b', 'fcomm')            head     100.2 [    99.4,   100.6]  merge      99.8   -0.3%
+('a2a_gemm', 'llama3.1-70b', 'zero')             head     438.6 [   435.9,   440.8]  merge     438.3   -0.1%
+('a2a_gemm', 'llama3.1-8b', 'fcomm')             head      89.3 [    88.8,    89.6]  merge      89.0   -0.3%
+('a2a_gemm', 'llama3.1-8b', 'zero')              head     131.6 [   131.0,   131.8]  merge     131.8   +0.1%
+('a2a_gemm', 'minimax-m2.5', 'fcomm')            head     107.3 [   107.2,   107.4]  merge     107.1   -0.1%  *
+('a2a_gemm', 'minimax-m2.5', 'zero')             head     166.0 [   165.4,   166.0]  merge     166.1   +0.1%  *
+('a2a_gemm', 'qwen3-235b-a22b', 'fcomm')         head     124.5 [   124.4,   124.7]  merge     124.5   -0.0%
+('a2a_gemm', 'qwen3-235b-a22b', 'zero')          head     225.5 [   224.5,   225.9]  merge     224.6   -0.4%
+('a2a_gemm', 'qwen3-30b-a3b', 'fcomm')           head      69.9 [    69.7,    70.3]  merge      70.4   +0.7%  *
+('a2a_gemm', 'qwen3-30b-a3b', 'zero')            head      93.5 [    91.4,    95.2]  merge      94.4   +1.0%
+('gemm_a2a', 'glm-4.7', 'fcomm')                 head     197.6 [   197.3,   198.1]  merge     198.8   +0.6%  *
+('gemm_a2a', 'glm-4.7', 'zero')                  head     512.0 [   511.9,   512.7]  merge     512.3   +0.1%
+('gemm_a2a', 'llama3.1-70b', 'fcomm')            head     151.0 [   149.5,   151.1]  merge     151.2   +0.1%  *
+('gemm_a2a', 'llama3.1-70b', 'zero')             head     553.9 [   552.2,   555.7]  merge     554.8   +0.2%
+('gemm_a2a', 'llama3.1-8b', 'fcomm')             head      99.9 [    98.9,   102.2]  merge     101.0   +1.1%
+('gemm_a2a', 'llama3.1-8b', 'zero')              head     209.9 [   209.3,   211.0]  merge     210.5   +0.3%
+('gemm_a2a', 'minimax-m2.5', 'fcomm')            head     124.9 [   124.3,   125.7]  merge     125.7   +0.7%  *
+('gemm_a2a', 'minimax-m2.5', 'zero')             head     206.6 [   206.6,   206.6]  merge     206.1   -0.3%  *
+('gemm_a2a', 'qwen3-235b-a22b', 'fcomm')         head     136.6 [   135.9,   136.8]  merge     136.9   +0.2%  *
+('gemm_a2a', 'qwen3-235b-a22b', 'zero')          head     281.6 [   281.0,   282.6]  merge     281.8   +0.1%
+('gemm_a2a', 'qwen3-30b-a3b', 'fcomm')           head      88.7 [    87.0,    89.2]  merge      88.9   +0.2%
+('gemm_a2a', 'qwen3-30b-a3b', 'zero')            head     124.0 [   122.7,   124.1]  merge     122.4   -1.4%  *
+-- 26 points: median ratio +0.11%, min -1.4%, max +1.1%; outside HEAD's range: 11
+
+# python3 scripts/mrg_cmp.py ab_small   (8 more rounds, collectives 0.25-4 MiB)
+== collectives (Xfer), us: rounds HEAD 8, merge 8
+('a2a', 'pull', 0.25)                            head      25.2 [    24.8,    26.8]  merge      25.0   -0.7%
+('a2a', 'pull', 1.0)                             head      25.8 [    25.1,    26.9]  merge      25.8   -0.1%
+('a2a', 'pull', 4.0)                             head      32.0 [    29.2,    33.7]  merge      30.8   -3.8%
+('a2a', 'push', 0.25)                            head      25.7 [    24.6,    26.6]  merge      25.8   +0.7%
+('a2a', 'push', 1.0)                             head      26.0 [    25.3,    26.7]  merge      25.5   -2.1%
+('a2a', 'push', 4.0)                             head      29.7 [    28.2,    30.8]  merge      28.9   -2.6%
+('a2a', 'sym', 0.25)                             head      25.7 [    24.4,    27.1]  merge      25.6   -0.3%
+('a2a', 'sym', 1.0)                              head      25.9 [    24.8,    27.0]  merge      25.9   -0.1%
+('a2a', 'sym', 4.0)                              head      29.3 [    28.1,    30.8]  merge      28.9   -1.4%
+('ag', 'pull', 0.25)                             head      30.1 [    28.8,    30.7]  merge      29.6   -1.5%
+('ag', 'pull', 1.0)                              head      32.2 [    30.4,    33.7]  merge      32.2   +0.1%
+('ag', 'pull', 4.0)                              head      47.3 [    44.6,    49.0]  merge      46.8   -1.0%
+('ag', 'push', 0.25)                             head      26.4 [    24.3,    27.4]  merge      26.1   -0.8%
+('ag', 'push', 1.0)                              head      29.7 [    28.7,    31.5]  merge      29.2   -1.8%
+('ag', 'push', 4.0)                              head      43.9 [    43.2,    45.1]  merge      43.6   -0.7%
+('ag', 'sym', 0.25)                              head      26.8 [    26.3,    27.5]  merge      25.9   -3.0%  *
+('ag', 'sym', 1.0)                               head      29.7 [    28.4,    30.7]  merge      28.9   -2.7%
+('ag', 'sym', 4.0)                               head      39.9 [    38.6,    40.8]  merge      38.6   -3.1%
+-- 18 points: median ratio -1.19%, min -3.8%, max +0.7%; outside HEAD's range: 1

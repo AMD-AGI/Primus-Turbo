@@ -266,6 +266,12 @@ template <class Policy> DEV void post_items(Lease &, const Policy &, int n_items
 
 `Item` 可以按配置编码为 `POLL + COPY + FENCE`，或编码为一个 `COPY_WS` 包（wait 和 signal 合在一起，少两个包头）。远端 signal 的代价与单独的 FENCE 相同（~4.5 µs）【实验 E02】，所以合并只节省包数，不节省信号时间。
 
+**P3 的实现（2026-12-16，09）**：
+- Push 和 Xfer 已经合成一个 `post_block<Items>`（`zero_collective.cu`），Items 就是上表的 Policy。
+- 编码仍是 `POLL + COPY + FENCE`。
+- chain 仍由主机选择 gfx950 要等哪一次投递。
+- EP 投递没有并进来：它和 gfx950 共用代码，而且 Item 是在 dispatch kernel 里动态生成的。
+
 ### 4.4 主机侧（L2/L3）
 
 ```python
