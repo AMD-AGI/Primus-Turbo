@@ -119,7 +119,8 @@ def test_dsv4up_vs_fp32_reference_and_accumulate():
 
 @requires_gluon
 @requires_flydsl
-@pytest.mark.parametrize("m, n, k", [(512, 512, 1024), (256, 768, 1536)])
+# K 2048 / 3584: 0 / 1 main-loop trips + 2 cleanup pairs (K = 3584 used to fail to compile)
+@pytest.mark.parametrize("m, n, k", [(512, 512, 1024), (256, 768, 1536), (256, 512, 2048), (256, 512, 3584)])
 def test_dsv4up_bits_equal_flydsl(m, n, k):
     from primus_turbo.gluon.gemm.gemm_fp8blk_kernel import dsv4up_gemm
     from primus_turbo.pytorch.kernels.gemm import gemm_fp8_flydsl_gfx1250_impl
