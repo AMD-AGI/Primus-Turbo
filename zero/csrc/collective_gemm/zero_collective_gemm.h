@@ -55,9 +55,8 @@ struct RsGemmArgs {
     uint64_t       *counters; // [chunks]; nullptr: no counting
     uint64_t        epoch;
     int             M, N, K, R, rank, chunks;
-    // gfx950: launch only the schedule's tiles [first_tile, first_tile + num_tiles) (num_tiles 0:
-    // to the end), e.g. the peer tiles, then other work, then the own tiles. gfx1250: whole
-    // launches.
+    // Launch only the schedule's tiles [first_tile, first_tile + num_tiles) (num_tiles 0: to the
+    // end), e.g. the peer tiles, then other work, then the own tiles.
     int first_tile = 0, num_tiles = 0;
 };
 void gemm_rs(const RsGemmArgs &args, const GemmTile &tile, hipStream_t stream);

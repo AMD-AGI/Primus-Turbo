@@ -5,8 +5,8 @@
 ###############################################################################
 
 """zero_gemm_rs_group (several GEMM + reduce-scatters as one op: chained posts, the peer tiles of every op,
-the weight gradients, then the own tiles) against fp32 references: the MLA dq / dkv pattern with and
-without wgrads and three ops, every call over banks poisoned with bf16 NaN, then back-to-back calls
+the weight gradients, then the own tiles) against fp32 references: the MLA dq / dkv pattern without and
+(gfx950) with wgrads and three ops, every call over banks poisoned with bf16 NaN, then back-to-back calls
 alternating with zero_gemm_rs without a host sync.
 
     HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/tests/collective_gemm/test_zero_rs_group.py
@@ -19,6 +19,10 @@ import torch
 import torch.distributed as dist
 from primus_zero.collective.workspace import _WORKSPACES
 from primus_zero.collective_gemm import zero_gemm_rs, zero_gemm_rs_group
+from primus_zero.runtime.extension import arch
+
+# zero_gemm_wgrad is gfx950 only
+WGRAD = arch() == "gfx950"
 
 
 def rnd(*shape, seed, scale=1.0):
@@ -86,7 +90,7 @@ def main():
         [(512, 1000, 1024, 256), (1024, 512, 768, 512), (512, 256, 512, 768)],
     ]
     for it, shapes in enumerate(cases):
-        for with_wgrad in (False, True):
+        for with_wgrad in (False, True) if WGRAD else (False,):
             for chunks in (None, 1, 2):
                 poison_banks()
                 ops, wgrads = make(rank, R, shapes, 100 * it + 7 * with_wgrad + (chunks or 0), with_wgrad)
@@ -97,7 +101,7 @@ def main():
     # back to back, no host sync: groups and single ops alternate over the banks, epochs and counters
     results = []
     for i in range(6):
-        ops, wgrads = make(rank, R, cases[i % 2], 5000 + 10 * i, i % 3 == 0)
+        ops, wgrads = make(rank, R, cases[i % 2], 5000 + 10 * i, WGRAD and i % 3 == 0)
         results.append((ops, wgrads, zero_gemm_rs_group(ops, g, wgrads=wgrads)))
         single, _ = make(rank, R, [(1024, 512, 1024, 256)], 7000 + i, False)
         results.append((single, [None], [zero_gemm_rs(single[0][0], single[0][1], g)]))

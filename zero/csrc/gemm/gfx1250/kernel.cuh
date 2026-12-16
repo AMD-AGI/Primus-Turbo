@@ -20,9 +20,10 @@ namespace primus_turbo::zero_gemm::gemm_tile {
 // touches a cache line per lane; staged, a wave stores 512 contiguous bytes of one row.
 template <class Cfg, class Schedule, class Epilogue>
 __global__ __launch_bounds__(Cfg::kThreads, 1) void zero_gemm_kernel(const bf16 *b, int N, int K,
-                                                                     Schedule s, Epilogue e) {
+                                                                     Schedule s, Epilogue e,
+                                                                     int first) {
     __shared__ __attribute__((aligned(1024))) char smem[Cfg::kLdsBytes];
-    const auto                                     w = s.tile(blockIdx.x);
+    const auto                                     w = s.tile(first + (int) blockIdx.x);
     s.wait(w);
     typename Cfg::Acc acc;
     Mainloop<Cfg>::run(smem, w.a, w.a.b_for(b + (int64_t) w.n0 * K, K, N - w.n0), K, acc);
@@ -36,14 +37,13 @@ __global__ __launch_bounds__(Cfg::kThreads, 1) void zero_gemm_kernel(const bf16 
     e.template apply<Cfg>(cs, w);
 }
 
-// The launch of one tile per workgroup (gemm/launch.cuh); tiles [first, first + count) of the
-// schedule, here always all of them.
+// The launch of one tile per workgroup (gemm/launch.cuh): tiles [first, first + count) of the
+// schedule (zero_gemm_rs_group and the wgrad in the op launch the peers' tiles apart from the own).
 template <class Cfg, class Schedule, class Epilogue>
 void launch_tiles(const Schedule &s, const Epilogue &e, const bf16 *b, int N, int K,
                   hipStream_t stream, int first, int count) {
-    PRIMUS_TURBO_CHECK(first == 0 && count == s.tiles(), "zero GEMM: gfx1250 launches every tile");
     zero_gemm_kernel<Cfg, Schedule, Epilogue>
-        <<<s.tiles(), Cfg::kThreads, 0, stream>>>(b, N, K, s, e);
+        <<<count, Cfg::kThreads, 0, stream>>>(b, N, K, s, e, first);
 }
 
 } // namespace primus_turbo::zero_gemm::gemm_tile
