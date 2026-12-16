@@ -17,6 +17,7 @@ with no tokens gets an all-zero slice exactly as on the immediate path.
 
 import dataclasses
 import gc
+import importlib
 import inspect
 import threading
 import weakref
@@ -136,11 +137,14 @@ class GCase:
     # an expert without tokens has a defined (all +0) dW slice. The FP4 variable-K kernels do not promise it.
     empty_defined: bool = True
     bf16_only: bool = False
+    sr: bool = False  # stochastic rounding: the seed is reset before each call
 
     def call(self, a, w, lens, sink=None, **extra):
         kw = dict(extra)
         if sink is not None:
             kw["wgrad_sink"] = sink
+        if self.sr:
+            set_sr_seed(7)
         return self.op(a, w, lens, **kw)
 
     def call_plain(self, a, w, lens):  # never mentions wgrad_sink: runs on the base revision too
@@ -190,6 +194,24 @@ GCASES = {
     ]
 }
 GCASE_PARAMS = [pytest.param(n, id=n) for n in GCASES]
+# grouped FP4 with stochastic rounding of the gradient quantization. Not in GCASES: its calls draw from the SR stream, so
+# only the tests that reset the seed (GCase.call does) can compare two calls.
+GSR_CASE = GCase(
+    "fp4_mx_sr",
+    lambda a, w, lens, **kw: grouped_gemm_fp4(
+        a,
+        w,
+        lens,
+        trans_b=True,
+        out_dtype=a.dtype,
+        config=dataclasses.replace(fp4_config(), use_gradient_sr=True),
+        **kw,
+    ),
+    needs=require_mxfp4,
+    shapes=((512, 384), (704, 352)),
+    empty_defined=False,
+    sr=True,
+)
 # one representative per implementation (Function), for the cheaper tests
 GCASE_REPS = [
     pytest.param(n, id=n)
@@ -307,6 +329,38 @@ def check_bitwise(case, e, k, n, dtype, dist, grad_mode, total, seed=0):
 @pytest.mark.parametrize("case_name", GCASE_PARAMS)
 def test_grouped_deferred_bitwise_distributions(case_name, dist):
     check_bitwise(GCASES[case_name], 8, 512, 384, torch.bfloat16, dist, "fresh", total=8 * 80 + 13)
+
+
+@pytest.mark.parametrize("grad_mode", ["fresh", "fp32_accum"])
+@pytest.mark.parametrize("dist", ["ragged", "zero_mid", "one_expert"])
+def test_grouped_fp4_sr_deferred_bitwise(dist, grad_mode):
+    """grouped_gemm_fp4 with SR: the stochastic grad_out quantization stays in backward, so the bits match."""
+    check_bitwise(GSR_CASE, 8, 512, 384, torch.bfloat16, dist, grad_mode, total=8 * 80 + 13)
+
+
+def test_grouped_fp4_sr_seed_counter_matches_immediate():
+    """The seed stream after a deferred call continues exactly as after an immediate one (grouped_gemm_fp4.py docstring)."""
+    GSR_CASE.skip_unless_supported()
+    lens = make_lens("ragged", 4, 4 * 64 + 5)
+    a0, w0, g = make_inputs(GSR_CASE, lens, 512, 384, torch.bfloat16, seed=71)
+    gen = make_generator(78)
+    a_next = randn((256, 512), torch.bfloat16, gen)
+    w_next = randn((2, 384, 512), torch.bfloat16, gen, scale=0.05)
+    l_next = torch.tensor([128, 128], device="cuda")
+    sr_config = dataclasses.replace(fp4_config(), use_gradient_sr=True)
+
+    def after(sink):
+        a = a0.clone().requires_grad_(True)
+        w = torch.nn.Parameter(w0.clone())
+        GSR_CASE.call(a, w, lens, sink).backward(g)  # GSR_CASE.call seeds the stream
+        if sink is not None:
+            run_tasks(sink.tasks)
+        an = a_next.clone().requires_grad_(True)  # the next SR draw continues the stream
+        out = grouped_gemm_fp4(an, w_next, l_next, trans_b=True, config=sr_config)
+        out.backward(torch.ones_like(out))
+        return an.grad
+
+    assert _same_bits(after(None), after(ListSink()))
 
 
 # expert counts: an EP shard has few local experts (2), a flat layer many (32); E=1 is the single-expert branch
@@ -725,6 +779,68 @@ def test_mega_moe_refuses_wgrad_sink(name):
         fn(*([None] * required), wgrad_sink=ListSink())
 
 
+def test_wgrad_sink_refuses_weight_segments():
+    """``b`` as a sequence of more than one segment runs ``GroupedGemmSegmentsFunc``, which has no deferred path: a sink is
+    refused up front, before any operand is looked at. A one-element sequence is the plain tensor and is not refused."""
+    sink = ListSink()
+    a = torch.empty(8, 16, dtype=torch.bfloat16)
+    segments = [torch.empty(2, 16, 16, dtype=torch.bfloat16), torch.empty(2, 16, 16, dtype=torch.bfloat16)]
+    lens = torch.tensor([2, 2, 2, 2], dtype=torch.int64)
+    offs = torch.tensor([0, 2, 4, 6, 8], dtype=torch.int64)
+    with pytest.raises(ValueError, match="wgrad_sink does not take weight segments"):
+        grouped_gemm(a, segments, lens, offs, wgrad_sink=sink)
+    assert sink.tasks == []
+
+
+@pytest.mark.parametrize("op", ["grouped_gemm_fp8", "grouped_mlp_fp8"])
+def test_gfx1250_mx_layout_refuses_a_sink(op, monkeypatch):
+    """On gfx1250 the MX GEMMs read their own operand layout, not validated for a deferred dW: refused, before any
+    quantization. Run here on gfx950 with the arch query and the recipe lookup replaced."""
+    require_mxfp8()
+    mod = importlib.import_module(f"primus_turbo.pytorch.ops.{op}")
+    recipes = ("a", "a_t", "w")
+    monkeypatch.setattr(mod, "is_gfx1250", lambda: True)
+    monkeypatch.setattr(mod, "mx1250_recipes", lambda *a, **kw: recipes)
+    sink = ListSink()
+    if op == "grouped_gemm_fp8":
+        case = GCASES["fp8_mx"]
+        lens = make_lens("ragged", 4, 4 * 64 + 5)
+        a0, w0, _ = make_inputs(case, lens, 512, 384, torch.bfloat16, seed=15)
+        w = torch.nn.Parameter(w0.clone())
+        with pytest.raises(ValueError, match="gfx1250 operand layout"):
+            case.call(a0.clone().requires_grad_(True), w, lens, sink)
+    else:
+        case = MCASES["fp8_mx"]
+        lens, x0, w10, w20, probs0, _ = make_mlp_inputs(case, "ragged")
+        w1, w2 = torch.nn.Parameter(w10.clone()), torch.nn.Parameter(w20.clone())
+        with pytest.raises(ValueError, match="gfx1250 operand layout"):
+            case.call(x0.clone().requires_grad_(True), w1, w2, probs0, lens, sink)
+    assert sink.tasks == []
+
+
+def test_grouped_mlp_fp4_refuses_a_sink_with_a_lazy_permuted_activation():
+    """The H1 gather fusion hands the MLP a placeholder plus the un-permuted source; the handoff is not validated for a
+    deferred dW, so the sink is refused (and the handoff entry is consumed, not leaked)."""
+    moe_gather = importlib.import_module("primus_turbo.pytorch.ops.moe_gather")
+    case = MCASES["fp4_mx"]
+    case.skip_unless_supported()
+    lens, x0, w10, w20, probs0, _ = make_mlp_inputs(case, "ragged")
+    m, k = x0.shape
+    src = x0.clone()
+    dest2src = torch.arange(m, device="cuda", dtype=torch.int32)
+    placeholder = torch.empty(1, k, dtype=x0.dtype, device="cuda").expand(m, k)
+    w1, w2 = torch.nn.Parameter(w10.clone()), torch.nn.Parameter(w20.clone())
+    sink = ListSink()
+    try:
+        moe_gather.register_permuted_activation_seam(placeholder, src, dest2src, probs0)
+        with pytest.raises(ValueError, match="lazy permuted activation"):
+            case.call(placeholder, w1, w2, probs0, lens, sink)
+        assert not moe_gather._PERMUTED_ACTIVATION_SEAM_TABLE
+    finally:
+        moe_gather._PERMUTED_ACTIVATION_SEAM_TABLE.clear()
+    assert sink.tasks == []
+
+
 # ---------------------------------------------------------------------------
 # T-5: mutation guard
 # ---------------------------------------------------------------------------
@@ -935,28 +1051,52 @@ def test_grouped_mlp_release_frees_operands():
 # ---------------------------------------------------------------------------
 # T-9: compile (graph break around the sink call)
 # ---------------------------------------------------------------------------
+def _compile_body(case, lens):
+    def body(a, w, sink):
+        return case.call(a * 1.0, w, lens, sink) + 0.0
+
+    return body
+
+
+def _compile_run(case, a0, w0, g, fn):
+    a = a0.clone().requires_grad_(True)
+    w = torch.nn.Parameter(w0.clone())
+    sink = ListSink()
+    out = fn(a, w, sink)
+    out.backward(g)
+    assert len(sink.tasks) == 1
+    run_tasks(sink.tasks)
+    return out.detach(), a.grad, w.grad
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
 @pytest.mark.parametrize("case_name", ["bf16_nt", "fp8_tensorwise", "fp8_mx"])
-def test_grouped_sink_under_torch_compile(case_name):
+def test_grouped_sink_under_torch_compile(case_name, backend):
     case = GCASES[case_name]
     case.skip_unless_supported()
     lens = make_lens("ragged", 4, 4 * 64 + 5)
     a0, w0, g = make_inputs(case, lens, 512, 384, torch.bfloat16, seed=61)
-
-    def run(fn):
-        a = a0.clone().requires_grad_(True)
-        w = torch.nn.Parameter(w0.clone())
-        sink = ListSink()
-        out = fn(a, w, sink)
-        out.backward(g)
-        assert len(sink.tasks) == 1
-        run_tasks(sink.tasks)
-        return out.detach(), a.grad, w.grad
-
-    def body(a, w, sink):
-        return case.call(a * 1.0, w, lens, sink) + 0.0
-
-    eager = run(body)
+    body = _compile_body(case, lens)
+    eager = _compile_run(case, a0, w0, g, body)
     torch._dynamo.reset()
-    compiled = run(torch.compile(body, backend="aot_eager", fullgraph=False))
+    compiled = _compile_run(case, a0, w0, g, torch.compile(body, backend=backend, fullgraph=False))
     for x, y in zip(eager, compiled):
         assert _same_bits(x, y)
+
+
+@pytest.mark.parametrize("case_name", ["bf16_nt", "fp8_tensorwise", "fp8_mx"])
+def test_grouped_sink_graph_break_count(case_name):
+    """The sink call runs untraced: exactly one graph break, at the op (T-9)."""
+    case = GCASES[case_name]
+    case.skip_unless_supported()
+    lens = make_lens("ragged", 4, 4 * 64 + 5)
+    a0, w0, g = make_inputs(case, lens, 512, 384, torch.bfloat16, seed=62)
+    body = _compile_body(case, lens)
+    torch._dynamo.reset()
+    a = a0.clone().requires_grad_(True)
+    w = torch.nn.Parameter(w0.clone())
+    explanation = torch._dynamo.explain(body)(a, w, ListSink())
+    torch._dynamo.reset()
+    assert explanation.graph_break_count == 1, (
+        f"{case_name}: {explanation.graph_break_count} graph breaks: {explanation.break_reasons}"
+    )
