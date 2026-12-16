@@ -5,8 +5,8 @@ of it (the dsv4up warp-pipeline lockstep transform, the sign-scheme C-negate fol
 transform here and one hook applies all of them. A hook that was installed by someone else before ``install()`` is
 chained (called first), not replaced.
 
-The hook's hash enters Triton's cache key (and FastLaunch's key), so it is built from the registered transform names
-(which carry a version suffix): changing a transform means changing its name.
+The hook's key enters Triton's on-disk cache key and its hash the in-memory one (and FastLaunch's key), so both are
+built from the registered transform names (which carry a version suffix): changing a transform means changing its name.
 """
 from triton import knobs
 
@@ -16,9 +16,14 @@ _PREV = []  # foreign hook found at install time
 
 
 def _key():
+    # Triton reads the no-argument call as (key, hash): the key is appended to the on-disk cache key
+    # (compiler.compile), the hash to the in-memory specialization (JITFunction.run) and FastLaunch's key. Both must
+    # name the registered transforms, or a binary built under one transform set is reused from the disk cache under
+    # another (e.g. a PRIMUS_TURBO_GEMM_EVICT_SAFE=1 run loading a kernel compiled without the lockstep transform).
     names = sorted(_LLIR) + sorted("asm:" + n for n in _AMDGCN)
     prev = _PREV[0]() if _PREV and _PREV[0] is not None else None
-    return "primus_turbo_stages", "+".join(names) + (f"|{prev[0]}:{prev[1]}" if prev else "")
+    ident = "+".join(names) + (f"|{prev[0]}:{prev[1]}" if prev else "")
+    return "primus_turbo_stages:" + ident, ident
 
 
 def _hook(*args):
