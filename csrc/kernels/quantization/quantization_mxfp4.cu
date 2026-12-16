@@ -359,22 +359,23 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_kernel(
                 if (global_row < M) {
                     if (global_col + ELEMS_PER_THREAD - 1 < N) {
                         packed = __ldg(reinterpret_cast<const uint64_t *>(
-                            &input_as_uint16[global_row * N + global_col]));
+                            &input_as_uint16[(int64_t) global_row * N + global_col]));
                     } else {
-                        uint16_t elem0 = (global_col < N)
-                                             ? __ldg(&input_as_uint16[global_row * N + global_col])
-                                             : 0;
+                        uint16_t elem0 =
+                            (global_col < N)
+                                ? __ldg(&input_as_uint16[(int64_t) global_row * N + global_col])
+                                : 0;
                         uint16_t elem1 =
                             (global_col + 1 < N)
-                                ? __ldg(&input_as_uint16[global_row * N + global_col + 1])
+                                ? __ldg(&input_as_uint16[(int64_t) global_row * N + global_col + 1])
                                 : 0;
                         uint16_t elem2 =
                             (global_col + 2 < N)
-                                ? __ldg(&input_as_uint16[global_row * N + global_col + 2])
+                                ? __ldg(&input_as_uint16[(int64_t) global_row * N + global_col + 2])
                                 : 0;
                         uint16_t elem3 =
                             (global_col + 3 < N)
-                                ? __ldg(&input_as_uint16[global_row * N + global_col + 3])
+                                ? __ldg(&input_as_uint16[(int64_t) global_row * N + global_col + 3])
                                 : 0;
                         packed = (uint64_t) elem0 | ((uint64_t) elem1 << 16) |
                                  ((uint64_t) elem2 << 32) | ((uint64_t) elem3 << 48);
@@ -528,14 +529,15 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_kernel(
                     if (global_row < M) {
                         if (global_col < N_pad) {
                             if (shuffle_out) {
-                                int packed_col     = global_col / 2;
-                                int shuffled_index = compute_shuffled_index<dtype::float4x2_e2m1>(
-                                    global_row, packed_col, output_packed_stride);
+                                int     packed_col = global_col / 2;
+                                int64_t shuffled_index =
+                                    compute_shuffled_index<dtype::float4x2_e2m1>(
+                                        global_row, packed_col, output_packed_stride);
                                 *reinterpret_cast<uint16_t *>(out_fp4 + shuffled_index) = fp4x4;
                             } else {
                                 *reinterpret_cast<uint16_t *>(
-                                    out_fp4 + global_row * output_packed_stride + global_col / 2) =
-                                    fp4x4;
+                                    out_fp4 + (int64_t) global_row * output_packed_stride +
+                                    global_col / 2) = fp4x4;
                             }
                         }
 
@@ -578,14 +580,15 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_kernel(
                     if (global_col < N) {
                         if (global_row_base < M_pad) {
                             if (shuffle_out) {
-                                int packed_col     = global_row_base / 2;
-                                int shuffled_index = compute_shuffled_index<dtype::float4x2_e2m1>(
-                                    global_col, packed_col, output_packed_stride);
+                                int     packed_col = global_row_base / 2;
+                                int64_t shuffled_index =
+                                    compute_shuffled_index<dtype::float4x2_e2m1>(
+                                        global_col, packed_col, output_packed_stride);
                                 *reinterpret_cast<uint16_t *>(out_fp4 + shuffled_index) = fp4x4;
                             } else {
-                                *reinterpret_cast<uint16_t *>(out_fp4 +
-                                                              global_col * output_packed_stride +
-                                                              global_row_base / 2) = fp4x4;
+                                *reinterpret_cast<uint16_t *>(
+                                    out_fp4 + (int64_t) global_col * output_packed_stride +
+                                    global_row_base / 2) = fp4x4;
                             }
                         }
 
@@ -751,19 +754,23 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_dual_kern
                 if (global_row < M) {
                     if (global_col + ELEMS_PER_THREAD - 1 < N) {
                         packed = __ldg(reinterpret_cast<const uint64_t *>(
-                            &input_u16[global_row * N + global_col]));
+                            &input_u16[(int64_t) global_row * N + global_col]));
                     } else {
-                        uint16_t s0 =
-                            (global_col < N) ? __ldg(&input_u16[global_row * N + global_col]) : 0;
-                        uint16_t s1 = (global_col + 1 < N)
-                                          ? __ldg(&input_u16[global_row * N + global_col + 1])
+                        uint16_t s0 = (global_col < N)
+                                          ? __ldg(&input_u16[(int64_t) global_row * N + global_col])
                                           : 0;
-                        uint16_t s2 = (global_col + 2 < N)
-                                          ? __ldg(&input_u16[global_row * N + global_col + 2])
-                                          : 0;
-                        uint16_t s3 = (global_col + 3 < N)
-                                          ? __ldg(&input_u16[global_row * N + global_col + 3])
-                                          : 0;
+                        uint16_t s1 =
+                            (global_col + 1 < N)
+                                ? __ldg(&input_u16[(int64_t) global_row * N + global_col + 1])
+                                : 0;
+                        uint16_t s2 =
+                            (global_col + 2 < N)
+                                ? __ldg(&input_u16[(int64_t) global_row * N + global_col + 2])
+                                : 0;
+                        uint16_t s3 =
+                            (global_col + 3 < N)
+                                ? __ldg(&input_u16[(int64_t) global_row * N + global_col + 3])
+                                : 0;
                         packed = (uint64_t) s0 | ((uint64_t) s1 << 16) | ((uint64_t) s2 << 32) |
                                  ((uint64_t) s3 << 48);
                     }
@@ -879,13 +886,14 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_dual_kern
 
                     if (global_col < N_pad) {
                         if (shuffle_rowwise) {
-                            int packed_col   = global_col / 2;
-                            int shuffled_idx = compute_shuffled_index<dtype::float4x2_e2m1>(
+                            int     packed_col   = global_col / 2;
+                            int64_t shuffled_idx = compute_shuffled_index<dtype::float4x2_e2m1>(
                                 global_row, packed_col, K_packed);
                             *reinterpret_cast<uint16_t *>(rowwise_fp4 + shuffled_idx) = fp4x4;
                         } else {
-                            *reinterpret_cast<uint16_t *>(rowwise_fp4 + global_row * K_packed +
-                                                          global_col / 2) = fp4x4;
+                            *reinterpret_cast<uint16_t *>(
+                                rowwise_fp4 + (int64_t) global_row * K_packed + global_col / 2) =
+                                fp4x4;
                         }
                     }
 
@@ -1024,7 +1032,7 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_dual_kern
                         // than staging into LDS and replaying.
                         if (global_row_base < M_pad) {
                             const int packed_col   = global_row_base / 2;
-                            int       shuffled_idx = compute_shuffled_index<dtype::float4x2_e2m1>(
+                            int64_t   shuffled_idx = compute_shuffled_index<dtype::float4x2_e2m1>(
                                 global_col, packed_col, M_packed);
                             *reinterpret_cast<uint16_t *>(colwise_fp4 + shuffled_idx) = fp4x4;
                         }
@@ -1112,7 +1120,8 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK, 4) void quantize_mxfp4_dual_kern
                     if (row_start < M_pad) {
                         // Make sure the colwise store bypass L2 cache
                         __builtin_nontemporal_store(
-                            data, reinterpret_cast<uint64_t *>(colwise_fp4 + global_col * M_packed +
+                            data, reinterpret_cast<uint64_t *>(colwise_fp4 +
+                                                               (int64_t) global_col * M_packed +
                                                                base_m / 2 + seg * 8));
                     }
                 }
