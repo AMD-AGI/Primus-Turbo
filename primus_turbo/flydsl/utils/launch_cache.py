@@ -28,14 +28,19 @@ for a launch whose key the caller already holds.
 
 Both still trace each specialization once per process. A launcher defined at module level under
 ``primus_turbo/flydsl`` skips that too: its first launch in a process loads the object exported
-for it by aiter's ``FlyDSLAotCache`` (``primus_turbo`` under ``AITER_FLYDSL_AOT_CACHE_DIR``,
+for it by aiter's ``FlyDSLAotCache`` (one per module, under ``AITER_FLYDSL_AOT_CACHE_DIR``,
 default ``aot`` in ``FLYDSL_RUNTIME_CACHE_DIR``), exporting it first if no process has. The disk
 key is the launcher's module and name with the rest of the in-process key, plus the contents of
-every source under ``primus_turbo/flydsl`` and the values of the variables they read. A launcher a
-factory builds stays in-process: the values it closes over are in no key. ``AITER_FLYDSL_AOT_CACHE``
-sets the mode (``0`` off, ``verify`` re-traces each hit and fails on a stale entry).
+that module and of the primus_turbo sources it imports, transitively (read from their text; one
+that imports by a computed name stands for every source in its directory), and the values of the
+variables they read. A launcher a factory builds stays in-process: the values it closes over are
+in no key. ``AITER_FLYDSL_AOT_CACHE`` sets the mode (``0`` off, ``verify`` re-traces each hit and
+fails on a stale entry).
 """
 
+import ast
+import functools
+import glob
 import inspect
 import os
 import sys
@@ -55,14 +60,14 @@ from primus_turbo.common.logger import logger
 __all__ = ["bind_args", "launch_key", "run_compiled", "run_launcher", "run_launcher_cached"]
 
 _COMPILED = {}
-# aiter's FlyDSLAotCache, made at the first launch that misses in-process; False without one
-_AOT = None
+# module -> aiter's FlyDSLAotCache for its launchers, made at their first in-process miss; None without one
+_AOT = {}
 _FLYDSL_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-# the kernels, and the switches that pick between their implementations at import
-_AOT_SOURCES = (
-    _FLYDSL_DIR,
-    os.path.join(os.path.dirname(_FLYDSL_DIR), "common", "envs.py"),
-    os.path.join(os.path.dirname(_FLYDSL_DIR), "common", "flux.py"),
+_ROOT = os.path.dirname(os.path.dirname(_FLYDSL_DIR))
+# the switches that pick between implementations at import, whether or not a module imports them
+_AOT_SWITCHES = (
+    os.path.join(_ROOT, "primus_turbo", "common", "envs.py"),
+    os.path.join(_ROOT, "primus_turbo", "common", "flux.py"),
 )
 # flux.enabled(name) reads switches by a name no source spells out
 _AOT_ENV_PREFIXES = ("FLUX_", "PRIMUS_", "PT_")
@@ -177,27 +182,80 @@ def _aot_key(launcher, args):
         return None
 
 
-def _aot_cache():
-    global _AOT
-    if _AOT is None:
-        _AOT = False
+def _module_file(name):
+    """The source of module ``name`` if it is primus_turbo's, else None."""
+    if name.partition(".")[0] != "primus_turbo":
+        return None
+    base = os.path.join(_ROOT, *name.split("."))
+    for path in (base + ".py", os.path.join(base, "__init__.py")):
+        if os.path.isfile(path):
+            return os.path.realpath(path)
+    return None
+
+
+@functools.cache
+def _imports(path):
+    """The primus_turbo sources ``path`` imports, anywhere in it; every source in its directory if
+    it imports by a computed name."""
+    module = ".".join(os.path.relpath(path, _ROOT)[: -len(".py")].split(os.sep))
+    found = set()
+    with open(path, "rb") as f:
+        tree = ast.parse(f.read())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = module.rsplit(".", node.level)[0] if node.level else ""
+            target = ".".join(part for part in (base, node.module) if part)
+            names = [target, *(f"{target}.{alias.name}" for alias in node.names)]
+        elif isinstance(node, ast.Call) and ast.unparse(node.func).endswith(
+            ("import_module", "__import__", "spec_from_file_location")
+        ):
+            pattern = os.path.join(os.path.dirname(path), "**", "*.py")
+            found.update(os.path.realpath(f) for f in glob.glob(pattern, recursive=True))
+            continue
+        else:
+            continue
+        found.update(f for f in map(_module_file, names) if f is not None)
+    return frozenset(found)
+
+
+def _sources_of(path):
+    """``path`` and the primus_turbo sources it imports, transitively."""
+    seen, todo = set(), [os.path.realpath(path)]
+    while todo:
+        f = todo.pop()
+        if f not in seen:
+            seen.add(f)
+            todo.extend(_imports(f))
+    return sorted(seen)
+
+
+def _aot_cache(module):
+    """aiter's ``FlyDSLAotCache`` for the launchers of ``module``, None without one."""
+    if module not in _AOT:
+        _AOT[module] = None
         try:
             from aiter.ops.flydsl import aot_cache
 
+            sources = (*_sources_of(sys.modules[module].__file__), *_AOT_SWITCHES)
             # every variable the sources read by name: the cache refuses to build without them
-            env = set(aot_cache._undeclared_env(aot_cache._source_files(_AOT_SOURCES), ()))
+            env = set(aot_cache._undeclared_env(aot_cache._source_files(sources), ()))
             env.update(k for k in os.environ if k.startswith(_AOT_ENV_PREFIXES))  # envs: allow
-            _AOT = aot_cache.FlyDSLAotCache("primus_turbo", sources=_AOT_SOURCES, env=sorted(env))
+            name = module.replace(".", "__")
+            _AOT[module] = aot_cache.FlyDSLAotCache(name, sources=sources, env=sorted(env))
         except Exception as e:  # noqa: BLE001 -- no aiter, or one without the cache
-            logger.warning(f"FlyDSL AOT cache unavailable, launchers trace in every process: {e!r}")
-    return _AOT or None
+            if "unavailable" not in _AOT_FAILED:
+                _AOT_FAILED.add("unavailable")
+                logger.warning(f"FlyDSL AOT cache unavailable, launchers trace in every process: {e!r}")
+    return _AOT[module]
 
 
 def _aot_load(launcher, args):
     """The persistent cache's object for ``launcher(*args)``, exported first if no process has;
     None to compile it in-process instead."""
     key = _aot_key(launcher, args)
-    cache = None if key is None else _aot_cache()
+    cache = None if key is None else _aot_cache(key[0])
     if cache is None:
         return None
     # the cache keys runtime arguments by FlyDSL's signature, which a torch stream has not
