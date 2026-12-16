@@ -125,7 +125,7 @@ class GEMMFlyDSLBackend(KernelBackend):
         supported &= not inplace_add_to_out and out_dtype == torch.bfloat16
         if not supported:
             return False
-        from primus_turbo.flydsl.gemm.gemm_bf16_kernel_gfx1250 import (
+        from primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel import (
             gemm_bf16_nt_gfx1250_supported,
         )
 
@@ -143,7 +143,7 @@ class GEMMFlyDSLBackend(KernelBackend):
         out: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        from primus_turbo.flydsl.gemm.gemm_bf16_kernel_gfx1250 import gemm_bf16_nt_gfx1250
+        from primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel import gemm_bf16_nt_gfx1250
 
         return gemm_bf16_nt_gfx1250(a, b)
 

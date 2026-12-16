@@ -108,10 +108,10 @@ def check_submodules():
 
 
 # -------- gfx1250 MLA attention backward HipKittens code objects --------
-# csrc/kernels/attention/hipkittens/gfx1250_mla/hsaco.py builds them into primus_turbo/lib/hk_gfx1250_mla with
+# csrc/kernels/attention/hipkittens/gfx1250/mla/hsaco.py builds them into primus_turbo/lib/hk_gfx1250_mla with
 # the flags its manifest.json pins (not the extension's); output that is not the pinned bytes is dropped, and
 # the backward stays on FlyDSL. PRIMUS_TURBO_BUILD_HK_MLA=0 (or false, off, empty) skips the step.
-HK_MLA_HSACO = PROJECT_ROOT / "csrc" / "kernels" / "attention" / "hipkittens" / "gfx1250_mla" / "hsaco.py"
+HK_MLA_HSACO = PROJECT_ROOT / "csrc" / "kernels" / "attention" / "hipkittens" / "gfx1250" / "mla" / "hsaco.py"
 
 
 def build_hk_mla_hsaco(offload_arch_list):
@@ -603,7 +603,7 @@ if __name__ == "__main__":
     # 0.4.* is excluded because the kernels here were never ported to or validated on
     # that line (0.2.4 -> 0.3.4.1 was #544; aiter itself skipped 0.4.2 -> 0.5.0).
     # NOTE: the gfx1250 attention kernels carry their own requirement in
-    # primus_turbo/flydsl/attention/gfx1250/flydsl_version.py and decline (letting the
+    # primus_turbo/flydsl/attention/gfx1250/mha/flydsl_version.py and decline (letting the
     # dispatcher fall back) on a flydsl outside it. It is this range today, validated on
     # MI455X; widen either one only after re-validating those kernels on gfx1250 hardware.
     install_requires.append("flydsl>=0.3.4.1,!=0.4.*,<0.6")

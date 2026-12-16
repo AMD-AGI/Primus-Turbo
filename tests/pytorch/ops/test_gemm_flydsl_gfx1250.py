@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""gfx1250's FlyDSL bf16 dense GEMM (``primus_turbo.flydsl.gemm.gemm_bf16_kernel_gfx1250``) and its place in
+"""gfx1250's FlyDSL bf16 dense GEMM (``primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel``) and its place in
 ``gemm``'s dispatch (``BackendType.FLYDSL``).
 
 The kernel against an exact reference, bitwise: small-integer operands keep every product and partial sum exact
@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 if is_gfx1250():
-    from primus_turbo.flydsl.gemm.gemm_bf16_kernel_gfx1250 import gemm_bf16_nt_gfx1250
+    from primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel import gemm_bf16_nt_gfx1250
 
 DEV, BF16 = "cuda", torch.bfloat16
 GUARD = 3  # NaN rows on either side of ``out``

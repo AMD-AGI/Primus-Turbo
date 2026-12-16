@@ -1011,7 +1011,7 @@ def test_no_launch_reads_a_mutable_global():
 # which is how the gfx1250 kernels came to read plain dicts unnoticed. So every flydsl module is
 # imported here and each of those launches is held to the same rule; in a fresh interpreter,
 # because some of these packages must not be imported into this one
-# (see test_attention_flydsl_gfx1250.py). flydsl 0.5 no longer tracks the globals a launch reads,
+# (see test_attention_flydsl_mha.py). flydsl 0.5 no longer tracks the globals a launch reads,
 # so the sweep walks them itself: the launch, the launches and kernels it calls and the
 # primus_turbo.flydsl helpers among them, through nested functions (flydsl's AST rewrite turns loop
 # bodies into some) and closures.

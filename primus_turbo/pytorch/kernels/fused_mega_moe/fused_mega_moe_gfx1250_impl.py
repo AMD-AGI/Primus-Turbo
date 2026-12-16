@@ -7,16 +7,18 @@
 """The Mega MoE stages on the gfx1250 kernels (``primus_turbo.flydsl.mega.gfx1250.bf16``).
 
 Same contracts as the gfx950 stage1 / stage2 compositions. The GEMMs read the weights as stored:
-NT for the forward, NN (``b_nn``) for the dgrads. The wgrads run the gfx1250 variable-K kernel in
-pool order, the dispatched operand (dy in the dispatch token buffer, x in the second receive buffer
-of ``x_redispatch_kernel``) read through the pool's row table, ordered so the result lands in the
-weight's own layout.
+NT for the forward, NN (``b_nn``) for the dgrads. The wgrads run in pool order, ordered so the result
+lands in the weight's own layout. The dispatched operand (dy in the dispatch token buffer, x in the
+second receive buffer of ``x_redispatch_kernel``) is copied into pool order through the pool's row
+table for the shared grouped variable-K kernel and its tuned tables; shapes that kernel does not
+serve run the Mega variable-K kernel, which reads the operand through the row table itself.
 """
 
 from typing import Optional
 
 import torch
 
+from primus_turbo.common.logger import logger
 from primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel import (
     dispatch_gemm_nt_gfx1250,
 )
@@ -38,10 +40,16 @@ from primus_turbo.flydsl.mega.gfx1250.swiglu_kernel import (
     swiglu_backward_flydsl_kernel,
     swiglu_flydsl_kernel,
 )
-from primus_turbo.flydsl.mega.gfx1250.symm_buffer import get_symm_buffer_for_mega_moe
+from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
+    BLOCK_M,
+    get_symm_buffer_for_mega_moe,
+)
 from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_bias_impl import (
     fc1_bias_backward,
     fc2_bias_backward,
+)
+from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
+    GroupedGEMMVariableKFlyDSLBackend,
 )
 
 # the tiles take K in whole k-tiles of 128, or of 64 when 128 does not divide it, at least two
@@ -58,6 +66,31 @@ def wgrad_accum_supported(w: torch.Tensor) -> bool:
     """Whether the wgrad of this ``[E, out, in]`` expert weight can accumulate straight into a bf16
     ``main_grad`` (whole output tiles at any routing; see ``variable_k``'s ``accumulate``)."""
     return grouped_gemm_bf16_variable_k_accum_supported(w.shape[1], w.shape[2])
+
+
+def _wgrad(a, b, handle, out, gathered):
+    """``dW[e] = a_pool[e].T @ b_pool[e]`` over each expert's routed pool rows, added into ``out`` when given.
+    The ``gathered`` operand (``"a"`` or ``"b"``) is indexed by recv token, the other one is in pool order."""
+    prefix, counts = handle.num_tokens_per_expert_prefix, handle.num_tokens_per_expert
+    rows = handle.pool_row_to_recv_token.numel() - BLOCK_M
+    shared = GroupedGEMMVariableKFlyDSLBackend
+    if 0 < rows and counts.numel() <= shared.MAX_G_GFX1250:
+        src = a if gathered == "a" else b
+        # padding rows hold an out-of-range sentinel; masked_k keeps the kernel off them, so any row will do
+        row = handle.pool_row_to_recv_token[:rows].clamp(0, src.shape[0] - 1)
+        pooled = src.index_select(0, row)
+        pa, pb = (pooled, b[:rows].contiguous()) if gathered == "a" else (a[:rows].contiguous(), pooled)
+        args = (pa, pb, counts, prefix, True, False, False, None)
+        kw = dict(inplace_add_to_out=out is not None, out=out)
+        if shared.can_handle(*args, **kw):
+            return shared.execute(*args, **kw)
+    logger.debug(
+        f"mega MoE wgrad: [{a.shape[1]}, {b.shape[1]}] over {counts.numel()} experts runs the Mega "
+        "variable-K kernel, not the shared one",
+        once=True,
+    )
+    index = {f"{gathered}_index": handle.pool_row_to_recv_token}
+    return _variable_k(a, b, prefix, masked_k=counts, out=out, accumulate=int(out is not None), **index)
 
 
 def stage1_forward(x, w1, group, topk_idx, topk_weights):
@@ -118,17 +151,8 @@ def stage2_backward(
     )
     # the dispatched dy lives in the symm buffer until the next dispatch into it
     token_buffer = get_symm_buffer_for_mega_moe().dispatch_token_buffer
-    prefix, counts = handle.num_tokens_per_expert_prefix, handle.num_tokens_per_expert
     # dW2[e] = dy_pool[e].T @ act_w[e] -> [E, hidden, inter]
-    dW2 = _variable_k(
-        token_buffer,
-        act_weighted,
-        prefix,
-        masked_k=counts,
-        a_index=handle.pool_row_to_recv_token,
-        out=dw2_out,
-        accumulate=int(dw2_out is not None),
-    )
+    dW2 = _wgrad(token_buffer, act_weighted, handle, dw2_out, gathered="a")
     d_fc2_bias = (
         None
         if fc2_bias is None
@@ -152,14 +176,5 @@ def stage1_backward(grad_l1, saved_x, w1, handle, topk_idx, grad_gate, dw1_out=N
     )
     # dW1[e] = grad_l1[e].T @ x_pool[e] -> [E, 2 * inter, hidden]
     x_recv = x_redispatch.wait()
-    prefix, counts = handle.num_tokens_per_expert_prefix, handle.num_tokens_per_expert
-    dW1 = _variable_k(
-        grad_l1,
-        x_recv,
-        prefix,
-        masked_k=counts,
-        b_index=handle.pool_row_to_recv_token,
-        out=dw1_out,
-        accumulate=int(dw1_out is not None),
-    )
+    dW1 = _wgrad(grad_l1, x_recv, handle, dw1_out, gathered="b")
     return dx, grad_topk_weights, None if dw1_out is not None else dW1.to(w1.dtype)

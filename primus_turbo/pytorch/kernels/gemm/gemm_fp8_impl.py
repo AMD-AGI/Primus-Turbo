@@ -509,7 +509,7 @@ class GEMMFP8FlyDSLBackend(KernelBackend):
         **kwargs,
     ):
         if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-            from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import (
+            from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
                 gemm_mxfp8_gfx1250,
             )
 
@@ -588,7 +588,7 @@ def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None):
     accumulate = out is not None
     if not _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, accumulate, out):
         return None
-    from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import gemm_mxfp8_gfx1250
+    from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import gemm_mxfp8_gfx1250
 
     mx = ScalingGranularity.MX_BLOCKWISE
     key = dict(a=a, b=b, trans_a=False, trans_b=True, trans_c=False, out_dtype=out_dtype, granularity=mx)
