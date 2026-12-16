@@ -10,6 +10,8 @@ tuple that determines Triton's specialization (same kernel binary, same argument
   * positional ints: their exact value (shapes / strides: a small finite set);
   * "runtime" ints (sign keys that change every call): Triton's int specialization classes only (== 1, % 16 == 0,
     int32 range), so a new key value hits the same binary exactly as JITFunction.run would.
+  * the stages-inspection hook's hash, if one is installed: JITFunction.run selects the binary by exactly this hash
+    (its "custom_pipeline" specialization entry), so a hit reuses the binary the hook already produced.
 A miss (or any launch hook / pre-run hook / debug knob) goes through the normal fn[grid](...) path, which compiles or
 finds the binary; its bound-argument order is then recorded. PRIMUS_TURBO_FAST_LAUNCH_CHECK=1: every hit also runs
 Triton's own binder + cache-key computation and asserts it selects the very same compiled kernel (validation mode).
@@ -43,8 +45,10 @@ class FastLaunch:
         self.misses = 0
 
     def __call__(self, grid, static_key, args, kwargs):
-        # Any hook / debug / stage-inspection knob: normal path (an empty HookChain is a no-op; the launch metadata
-        # only feeds hooks, so it is not built here).
+        # Any launch hook / pre-run hook / debug knob: normal path (an empty HookChain is a no-op; the launch metadata
+        # only feeds hooks, so it is not built here). A stages-inspection hook only acts at compile time and enters
+        # Triton's cache key through its hash alone, so it joins this key instead of forcing the slow path (the
+        # Scheme 3 C-negate fold installs one for the whole run).
         eh = knobs.runtime.launch_enter_hook
         xh = knobs.runtime.launch_exit_hook
         if (
@@ -52,9 +56,10 @@ class FastLaunch:
             or (xh is not None and getattr(xh, "calls", True))
             or self.fn.pre_run_hooks
             or knobs.runtime.debug
-            or knobs.runtime.add_stages_inspection_hook is not None
         ):
             return self.fn[grid](*args, **kwargs)
+        sh = knobs.runtime.add_stages_inspection_hook
+        shash = sh()[1] if sh is not None else None
         sig = []
         for a in args:
             if isinstance(a, int):  # bool is an int: exact value either way
@@ -65,7 +70,7 @@ class FastLaunch:
                 sig.append(_tsig(a))
         rt = tuple(_rsig(kwargs[n]) if n in kwargs else None for n in self.runtime)
         dev = driver.active.get_current_device()
-        key = (dev, grid, static_key, tuple(sig), rt, tuple(kwargs))
+        key = (dev, grid, static_key, tuple(sig), rt, tuple(kwargs), shash)
         ent = self.cache.get(key)
         if ent is None:
             self.misses += 1
@@ -100,6 +105,8 @@ class FastLaunch:
             kw2["instrumentation_mode"] = knobs.compilation.instrumentation_mode
             kw2["fpsan_homomorphic_casts"] = knobs.compilation.fpsan_homomorphic_casts
             bound, spec, opts = binder(*args, **kw2)
+            if shash is not None:  # as JITFunction.run
+                spec.append(f'("custom_pipeline", {shash})')
             ref = kc.get(compute_cache_key(kkc, spec, opts))
             if ref is not kernel:
                 extra = {k: kw2[k] for k in ("debug", "instrumentation_mode", "fpsan_homomorphic_casts")}
