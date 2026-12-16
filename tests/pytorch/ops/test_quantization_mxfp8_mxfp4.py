@@ -304,9 +304,8 @@ def test_large_offset_past_2e30(shape, r8, r4):
     "shape", [(131072, 16384), (65536, 32768), (69632, 32768)], ids=lambda s: f"{s[0]}x{s[1]}"
 )
 def test_2e31_elements(shape):
-    """t8: 2**31 elements and more (the last shape has 2**31 + 2**27). The HIP MXFP4 kernels are not used
-    here (the guard refuses 2**31), so the oracle is the reference on eight row slices (no pad inside), compared region by region with
-    the whole-tensor call."""
+    """t8: 2**31 elements and more (the last shape has 2**31 + 2**27), on the FlyDSL column copy: the oracle is
+    the reference on eight row slices (no pad inside), compared region by region with the whole-tensor call."""
     _require_gfx950()
     if _free_gib() < 30:
         pytest.skip("needs about 30 GiB free")
@@ -317,19 +316,17 @@ def test_2e31_elements(shape):
     _check_against_row_slices(x, out, shape[0] // 8, r8, r4)
 
 
-def test_guard_at_2e31_when_hip_fp4_would_run():
-    """t9: at 2**31 elements a column copy that would run a HIP MXFP4 kernel (int32 indexing) is refused."""
+def test_hip_column_copy_at_2e31():
+    """t9: 2**31 elements on the HIP column copy (an fp16 input, which the FlyDSL dual does not take): equal to
+    the reference on eight row slices. The HIP MXFP4 kernels' own 64-bit offsets, shuffled layouts included, are
+    tested in test_quantization_int64_index.py."""
     _require_gfx950()
-    if _free_gib() < 24:
-        pytest.skip("needs about 24 GiB free")
-    for dtype, r4 in (
-        (torch.float16, ScalingRecipe()),
-        (torch.bfloat16, ScalingRecipe(shuffle_scale=True, shuffle_out=True)),
-    ):
-        x = torch.empty((65536, 32768), dtype=dtype, device="cuda")
-        with pytest.raises(ValueError, match="int32"):
-            _fused(x, float8_e4m3, ScalingRecipe(), r4, 0)
-        del x
+    if _free_gib() < 30:
+        pytest.skip("needs about 30 GiB free")
+    x = _data((65536, 32768), seed=12, dtype=torch.float16)
+    r8, r4 = ScalingRecipe(), ScalingRecipe()
+    out = _fused(x, float8_e4m3, r8, r4, 0)
+    _check_against_row_slices(x, out, 65536 // 8, r8, r4)
 
 
 @pytest.mark.parametrize(

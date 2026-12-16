@@ -585,10 +585,11 @@ _FP4_BACKWARD_TOKEN_ALIGN = 128
 # N is the contraction size of dgrad, and the quantizer of the gradient (``grad_out [M, N]``) takes MXFP4
 # blocks of 32 along it (a multiple of 32, not 16: N = 272 and N = 1008 fail in the backward).
 _FP4_BACKWARD_N_MULTIPLE = 32
-# The MXFP4 kernels of the dual quantizer and of the backward GEMMs index a whole operand with int32: the HIP
-# quantizer (preshuffle on) refuses it and hipBLASLt (preshuffle off) finds no FP4 algorithm for it. Both
-# operands the column touches are bounded: x [M, K] in the forward and grad_out [M, N] in the backward. This
-# limit is the same for both ``use_preshuffle`` values, so no setting avoids it: split the micro-batch.
+# x [M, K] (M rounded up to 128) must have fewer than 2**31 elements: at that size the backward GEMMs on x's side
+# fail. hipBLASLt finds no FP4 algorithm, and AITER's FP4 GEMM writes wrong rows into dX [M, K]; FlyDSL is
+# correct, but default dispatch can pick either of the others, and no ``use_preshuffle`` value avoids them, so
+# the op refuses the call: split the micro-batch. The output gradient grad_out [M, N] has no such limit: the
+# quantizers take 64-bit offsets, and every backend reads it correctly past 2**31 elements.
 _FP4_BACKWARD_MAX_ELEMS = 1 << 31
 
 
@@ -629,8 +630,8 @@ def _check_fp4_backward_servable(a: torch.Tensor, b: torch.Tensor) -> None:
 
     Only checked when a gradient is needed (the caller decides: grad mode is off inside ``Function.forward``).
     M is padded to a multiple of ``_FP4_BACKWARD_TOKEN_ALIGN`` (see there), so it needs no check; N must be a
-    multiple of 32, and the padded operands (x and grad_out) must stay below 2**31 elements. The dispatcher
-    judges the rest, and raises "No compatible backend" in backward.
+    multiple of 32, and the padded x must stay below 2**31 elements (see ``_FP4_BACKWARD_MAX_ELEMS``). The
+    dispatcher judges the rest, and raises "No compatible backend" in backward.
     """
     m, n = a.shape[0], b.shape[0]
     if n % _FP4_BACKWARD_N_MULTIPLE:
@@ -639,17 +640,14 @@ def _check_fp4_backward_servable(a: torch.Tensor, b: torch.Tensor) -> None:
             f"(its backward cannot run otherwise), got N={n}"
         )
     m_pad = _padded_tokens(m)
-    for name, shape, elems in (
-        ("a [M, K]", (m_pad, a.shape[1]), m_pad * a.shape[1]),
-        ("grad_out [M, N]", (m_pad, n), m_pad * n),
-    ):
-        if elems >= _FP4_BACKWARD_MAX_ELEMS:
-            raise ValueError(
-                f"gemm_fp8 with an MXFP4 backward cannot run {name} = {shape}: {elems} elements, and the "
-                f"MXFP4 kernels need fewer than {_FP4_BACKWARD_MAX_ELEMS} (2**31) per operand, with either "
-                "use_preshuffle setting. Split the micro-batch (fewer tokens per call) so that M * K and "
-                "M * N stay below the limit."
-            )
+    elems = m_pad * a.shape[1]
+    if elems >= _FP4_BACKWARD_MAX_ELEMS:
+        raise ValueError(
+            f"gemm_fp8 with an MXFP4 backward cannot run a [M, K] = {(m_pad, a.shape[1])}: {elems} elements, "
+            f"and its backward GEMMs need fewer than {_FP4_BACKWARD_MAX_ELEMS} (2**31) there, with either "
+            "use_preshuffle setting. Split the micro-batch (fewer tokens per call) so that M * K stays below "
+            "the limit."
+        )
 
 
 def _mx_forward_fp4_backward(
@@ -992,8 +990,8 @@ def gemm_fp8(
     quantizer (``ValueError`` here, ``AssertionError`` in ``gemm_fp4``) and is not copied, unlike in the
     all-MXFP8 path), N a multiple of 32
     (checked in forward when a gradient is needed; the MXFP4 backward cannot run other sizes), K a multiple
-    of 32, ``M * K`` and ``M * N`` below 2**31 elements with M rounded up to 128 (checked in forward as well;
-    split the micro-batch). Any M of at least 1 runs: a token count off a multiple of 128 is padded with zero
+    of 32, ``M * K`` below 2**31 elements with M rounded up to 128 (checked in forward as well; split the
+    micro-batch). Any M of at least 1 runs: a token count off a multiple of 128 is padded with zero
     rows inside the op; the output is copied back without them, and dX is a view of the padded gradient's
     first M rows. The zero rows contribute exactly zero, and the gradients equal ``gemm_fp4``'s bytes where
     both run the same library (not with ``default_backend=FLYDSL`` at M off a multiple of 64, which

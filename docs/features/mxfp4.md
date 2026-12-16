@@ -163,11 +163,12 @@ Constraints of this mode:
 - A call whose `M` is already a multiple of 128 is not copied; an
   unaligned one copies `x`, the output gradient and the output, and runs the GEMMs on up to 127 extra rows, which
   matters only for small `M`.
-- Size limit: `x` (`M * K`) and the gradient (`M * N`), with `M` rounded up to 128, must each have fewer than
-  2**31 elements, because the MXFP4 kernels index a whole operand with int32. Checked in forward (same conditions as above), with either
-  `use_preshuffle` value: a larger call raises `ValueError` before any kernel runs. There is no setting that avoids
-  it; split the micro-batch (fewer tokens per call). For example `M = 131072` with `K = 16384` is refused and
-  `M = 130048` is accepted.
+- Size limit: `x` (`M * K`, with `M` rounded up to 128) must have fewer than 2**31 elements. At that size the
+  backward GEMMs on `x`'s side fail: hipBLASLt finds no FP4 algorithm, and AITER's FP4 GEMM writes wrong rows into
+  dX (FlyDSL is correct, but default dispatch can pick either of the others). Checked in forward (same conditions
+  as above), with either `use_preshuffle` value: a larger call raises `ValueError` before any kernel runs. There is
+  no setting that avoids it; split the micro-batch (fewer tokens per call). For example `M = 131072` with
+  `K = 16384` is refused and `M = 130048` is accepted. The gradient (`M * N`) has no such limit.
 - Only the dense `gemm_fp8` reads these fields. `grouped_gemm_fp8` and `grouped_mlp_fp8` raise `ValueError` for a
   config that sets them, so a config shared with grouped layers cannot give MXFP4 gradients on dense layers and
   MXFP8 on experts.

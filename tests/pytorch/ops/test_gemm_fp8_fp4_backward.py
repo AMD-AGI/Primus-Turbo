@@ -301,16 +301,11 @@ def test_unservable_shape_raises_in_forward_not_in_backward(m, n):
 
 
 @pytest.mark.parametrize("use_preshuffle", [False, True])
-@pytest.mark.parametrize(
-    "m, n, k, operand",
-    [(131072, 2048, 16384, "a [M, K]"), (131072, 16384, 2048, "grad_out [M, N]")],
-    ids=["x_2p31", "dY_2p31"],
-)
-def test_operand_of_2p31_elements_is_refused_in_forward(m, n, k, operand, use_preshuffle):
-    """x [M, K] or the backward's grad_out [M, N] of 2**31 elements: the MXFP4 kernels index it with int32
-    (the quantizer raises with preshuffle on, hipBLASLt finds no algorithm with it off). The forward raises a
-    ValueError first, with either setting, before any kernel runs (meta tensors: no kernel could), and the
-    message does not suggest turning the preshuffle off."""
+def test_x_of_2p31_elements_is_refused_in_forward(use_preshuffle):
+    """x [M, K] of 2**31 elements: the backward GEMMs on x's side cannot run it (hipBLASLt finds no algorithm,
+    AITER writes wrong dX rows). The forward raises a ValueError first, with either setting, before any kernel
+    runs (meta tensors: no kernel could), and the message does not suggest turning the preshuffle off."""
+    m, n, k, operand = 131072, 2048, 16384, "a [M, K]"
     x = torch.empty((m, k), dtype=torch.bfloat16, device="meta", requires_grad=True)
     w = torch.empty((n, k), dtype=torch.bfloat16, device="meta", requires_grad=True)
     config = _mx8_fp4_bwd(Float4QuantConfig(use_preshuffle=use_preshuffle))
@@ -323,13 +318,40 @@ def test_operand_of_2p31_elements_is_refused_in_forward(m, n, k, operand, use_pr
 
 
 @pytest.mark.parametrize(
-    "m, n, k", [(130048, 2048, 16384), (130048, 16384, 2048)], ids=["x_below", "dY_below"]
+    "m, n, k",
+    [(130048, 2048, 16384), (130048, 16384, 2048), (131072, 16384, 2048)],
+    ids=["x_below", "dY_below", "dY_2p31"],
 )
-def test_operand_below_2p31_elements_passes_the_size_check(m, n, k):
-    """130048 x 16384 = 2,130,706,432 elements is below 2**31: the size guard raises nothing (shape-only)."""
+def test_shapes_the_size_check_accepts(m, n, k):
+    """130048 x 16384 = 2,130,706,432 elements is below 2**31, and grad_out [M, N] has no limit: the size guard
+    raises nothing (shape-only)."""
     x = torch.empty((m, k), dtype=torch.bfloat16, device="meta")
     w = torch.empty((n, k), dtype=torch.bfloat16, device="meta")
     _gemm_fp8_module._check_fp4_backward_servable(x, w)
+
+
+def test_grad_out_past_2p31_elements_runs():
+    """grad_out [M, N] past 2**31 elements, on the default backends: the output and dX equal the same call on
+    the two row halves byte for byte (rows are independent), and dW the sum of the halves' dW to within the
+    summation order."""
+    require_mxfp4()
+    require_mxfp8()
+    free, _ = torch.cuda.mem_get_info()
+    if free < 48 * 2**30:
+        pytest.skip("needs about 48 GiB of free GPU memory")
+    m, n, k = 262144 + 1024, 8192, 1024  # 2**31 + 2**23 elements in grad_out; halves of 131584 rows
+    assert m * n > 2**31
+    x0, w0, dy = _inputs(m, n, k, seed=5)
+    config = _mx8_fp4_bwd()
+    out, dx, dw = _fwd_bwd(gemm_fp8, config, x0, w0, dy)
+    h = m // 2
+    dw_sum = torch.zeros_like(dw, dtype=torch.float32)
+    for rows in (slice(0, h), slice(h, m)):
+        out_h, dx_h, dw_h = _fwd_bwd(gemm_fp8, config, x0[rows], w0, dy[rows])
+        assert torch.equal(out[rows], out_h) and torch.equal(dx[rows], dx_h)
+        dw_sum += dw_h.float()
+        del out_h, dx_h, dw_h
+    assert ((dw.float() - dw_sum).norm() / dw_sum.norm()).item() < 1e-2
 
 
 def test_shape_limits_do_not_apply_without_a_backward():
