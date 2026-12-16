@@ -220,7 +220,29 @@
     - gfx950 能编译；与 HEAD 的 ISA 只差 kernel 参数偏移和分支布局，没有新增访存指令。EP 代码没改。
   - 已知问题（与本改动无关）：`test_zero_collective_gemm_gfx1250` 的 `zero_gemm_rs` 偶发结果错误。3 卡 CP=0 各跑 20 次：HEAD 19/20，新代码 20/20；新代码在验证里也遇到过一次，同样约 10 万个元素超差。待单独查。
   - P3 退出条件"主机侧不再持有 epoch"按上面的方式部分满足：capture 之后主机不再持有，但 eager 路径保留主机值，否则单算子会退化。
-- 接下来：计划构建器、IB；查 `zero_gemm_rs` 的偶发错误。
+- **计划构建器**（`primus_zero.collective.plan`。设计和差别见 06 §4.4 "现状"，检查见 06 §6.5 "现状"）：
+  - 范围：AG/RS/A2A collective 和 4 个 collective GEMM，每个算子一个 describe 函数。计划按形状为全组建一次，检查后缓存。launch 调用原来的 pusher 投递，packet 不变。
+  - 检查：
+    - 每个被轮询的信号都有生产者，而且只有一个；
+    - 等待图无环，跨 rank 一起检查；
+    - 同一段字节的两次访问（至少一次是写）必须由信号排序。
+    ring 容量和 lane 的检查留在 C++ 的每次投递里。
+  - Python 改动对 gfx950 也生效，但输出不变：按投递、join、kernel 调用逐项比对，gfx1250 的 1472 例、gfx950 的 448 例与 HEAD 完全相同。
+  - 主机开销（4 rank，eager）：collective 每次调用少 0.6–1.6 µs，collective GEMM 多 0.3–0.4 µs。
+    - 第一版每次调用都建计划对象、按关键字投递，collective GEMM 多 0.5–1.1 µs。
+    - 改成模块级 describe 函数、按 pusher 缓存解析好的位置参数之后，降到上面的数。
+  - 验证（4 卡：GPU 0 在别人重启机器后恢复，torch 拷贝比对 0 字节错误）：
+    - CP=0 和 CP=1 下正确性测试全过，其中新增 42 个主机侧计划测试；
+    - 与 HEAD 交替跑 4 轮（GPU 与 3c 相同）：collective 36 个点中位数 +0.02%，A2A GEMM 26 个点 +0.00%，AG/RS GEMM 28 个点 +0.00%；
+    - dmesg 里 GPU 1 有 gfx block 的已纠正错误（CE），出现在验证之前，验证和 A/B 期间没有新增，也没有 reset；
+    - 结果在 `results/mi455x-20261216/plan`。
+  - 没做：
+    - IB/INDIRECT；
+    - EP（条目在设备上动态生成）；
+    - `retain`（join 仍是同步的）；
+    - 跨调用的复用由 epoch 和 join 保证，计划不检查；
+    - 全局计划缓存没有上限，形状多的话会一直增长。
+- 接下来：IB；查 `zero_gemm_rs` 的偶发错误。
 
 ## P4 · 研究原型（按 P0 的结论选择）
 

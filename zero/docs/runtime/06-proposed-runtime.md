@@ -298,6 +298,24 @@ ctx.retain(tensor, until=plan.done)  # keep op-owned buffers alive until the eng
   - IB 重放时，每次投递写进 ring 的只有 64 B，投递 kernel 固定约 1.5 µs；直接写 ring 时，256 个包要 3.8 µs，4096 个包要 36 µs。
   - 代价是首包延迟多约 1.9 µs（4.9 对 3.0 µs）。执行时间相同，同一个 IB 重放 100 次都正确。
 - 不支持主机投递的 graph capture；设备侧 launch 可以被 capture（epoch 在设备上，见 §6.4）。
+- **现状（2026-12-16，P3 计划构建器）**：`primus_zero.collective.plan`。覆盖的算子：
+  - AG/RS/A2A collective，包括一跳、bank 的三种模式、RS 和单卡 RS 的本地拷贝；
+  - 4 个 collective GEMM，包括 group 版。
+  - 计划的组成：每个算子一个 describe 函数 `describe(rank, R, *形状)`，返回这个 rank 一次调用的 `Plan`，里面有两部分：
+    - ZeroPusher 投递的列表，每项是方法加参数。地址写成符号：本次调用的 buffer、某 rank 的 bank、某 rank 的 flag 槽、tile 计数器。
+    - kernel 的 step，例如 GEMM 的 tile 组和 reduce。每个 step 写明它等哪个信号、读写哪些字节、产生哪个信号。
+  - 和上面草图的差别：
+    - 不逐个写 `plan.item(...)`，而是沿用 pusher 现有的投递（push、xfers、notify、pull）和它们的 Policy（`per_link`、`blocks`、`order_rot`）。检查时（§6.5）按 post kernel 的映射把每个投递展开成各队列上的条目。packet 仍由原来的代码写出，所以和直接调用逐字相同（见下面的 trace 比对）。
+    - `launch` 仍由 post kernel 直接写 ring，IB/INDIRECT 没做。`ctx.wait` 就是原来的 `join`。`retain` 没做，因为 join 是同步的，stage 没有回收问题。
+  - 两级缓存：
+    - 全局按（describe，形状，R，rank，队列数）缓存。各 rank 的计划一起建、一起检查，每个形状只做一次。
+    - 每个 pusher 按（describe，形状，bank 变体）缓存已经解析好 flag 和 bank 地址的位置参数。每次调用只填 buffer 地址，再调用原来的投递方法。
+  - 等价性：新旧代码的投递、join 和 kernel 调用逐项比对，gfx1250 1472 例、gfx950 448 例完全相同。所以 gfx950 的行为不变。
+  - 主机开销（4 rank，eager）：
+    - collective 每次调用少 0.6–1.6 µs，因为不再每次重建 xfer 列表；
+    - collective GEMM 多 0.3–0.4 µs，花在查缓存和填地址上；gemm_a2a 持平。
+  - GPU 上与 HEAD 交替跑 4 轮，三组中位数分别为 +0.02%、+0.00%、+0.00%。见 `results/mi455x-20261216/plan`。
+  - 没覆盖 EP：它的条目是 dispatch kernel 在设备上动态生成的。
 - **主机投递**（主存 ring，主机写 wptr 和 doorbell）延迟最低（往返 ~1.5 µs，CU 路径 ~4.5 µs）【实验 E03】，但需要主机知道 GPU 侧的就绪时刻。只用于两种情况：启动时就已就绪的传输（例如 AG 的本地输入），以及 eager 模式下的小消息。
 
 ### 4.5 哪些内联，哪些由 Runtime 管理
@@ -424,6 +442,24 @@ Signal = { addr (64-bit word, own cache line), owner GPU, producers: CU | SDMA, 
 2. **外部生产者不能依赖本计划中排在后面的条目。** 例如 GEMM tile 不能等待一个排在它的输入 signal 之后的传输。
 3. **同一 grid 内的 tile 之间存在等待时**（GEMM-RS 的本 tile 等对端 partial），被等待的 tile 必须 pid 更小，而且 launch 要保证前进性（pid 顺序派发，或者 grid 不超过驻留上限）。这一条 Runtime 无法静态验证，作为算子契约写入文档（02 §8 第 10 条）。
 4. 活跃队列数（同时活跃的队列不超过 lane 的大小，§3.2 第 3、4 条）和 ring 容量（计划的总 DW 不超过 ring）在构建时检查。
+
+现状（2026-12-16，`plan.check`，collective 与 collective GEMM）：
+
+- 建图方式：每个 rank 建出全组所有 rank 的计划，一起检查（每个形状一次）。节点是各 rank 的队列条目和 kernel step。按 post kernel 的映射展开：
+  - 条目所在的队列按角色区分（send、gated、recv、local）；
+  - 空的 piece 不产生条目，也不带 fence。
+- 检查五条：
+  - 每个被轮询的 flag 或计数器，在本次调用里都有生产者；否则那个队列会永远等下去。
+  - 没有信号有两个生产者。轮询用 `≥`，第一个生产者就会放行。
+  - 第 1 条：等待图无环。边有两种：同一队列上相邻的条目，信号的生产者到轮询者。
+  - 第 2 条：GEMM 的 tile 组作为 step 参与建图，所以由无环检查覆盖。
+  - 新增一条：同一段字节的两次访问，只要其中一次是写，就必须有一条信号路径把它们排序。只靠队列顺序不算：同一队列上前一个拷贝的写，不保证在后一个拷贝开始前完成，所以按保守处理。
+- 第 3 条仍然只是算子契约。
+- 第 4 条没有放进计划：ring 容量和 lane 内的队列数，由 post kernel 的主机检查在每次投递时做（C++）。
+- 范围只限一次调用之内。跨调用的复用（两次调用之后重用同一个 bank，join 之后重用 `x`/`out`）由 epoch 和 join 保证，不在计划里检查。
+- 测试：`test_zero_plan.py`（只在主机上跑）。
+  - 所有算子在 2、3、4、8 rank 和两种架构下都通过；
+  - 故意改坏的计划都被拒绝：缺生产者、同一 flag 被写两次、等待环、跨 rank 的环、读的时候没有信号、GEMM 读错 chunk、两次写重叠。
 
 ### 6.6 推进与 watchdog
 

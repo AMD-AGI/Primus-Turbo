@@ -1,0 +1,32 @@
+== zep round 1
+ag push 64K      5.41 us
+a2a pull 64K     5.50 us
+rs 64K           5.64 us
+ag_gemm          1.86 us
+gemm_rs          2.68 us
+a2a_gemm         2.12 us
+gemm_a2a         2.88 us
+== zplan round 1
+ag push 64K      4.41 us
+a2a pull 64K     4.38 us
+rs 64K           5.35 us
+ag_gemm          2.81 us
+gemm_rs          3.73 us
+a2a_gemm         3.02 us
+gemm_a2a         3.36 us
+== zep round 2
+ag push 64K      5.32 us
+a2a pull 64K     5.36 us
+rs 64K           5.70 us
+ag_gemm          1.85 us
+gemm_rs          2.66 us
+a2a_gemm         2.10 us
+gemm_a2a         2.85 us
+== zplan round 2
+ag push 64K      4.41 us
+a2a pull 64K     4.35 us
+rs 64K           5.35 us
+ag_gemm          2.85 us
+gemm_rs          3.78 us
+a2a_gemm         3.10 us
+gemm_a2a         3.30 us

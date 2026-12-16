@@ -1,0 +1,18 @@
+CMD [/home/xiaompen/zeroep_runs/rt_tmp/zep gpus=3,2] torchrun --nproc_per_node 2 benchmark/collective_gemm/bench_zero_mla_shapes.py
+START 08:19:43
+W1216 08:19:44.635000 9910 torch/distributed/run.py:982]
+W1216 08:19:44.635000 9910 torch/distributed/run.py:982] *****************************************
+W1216 08:19:44.635000 9910 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1216 08:19:44.635000 9910 torch/distributed/run.py:982] *****************************************
+model          seq op           M     N     K      all     gemm     comm     pair
+deepseek-v3  32768 ag q     16384 12288  1536    546.0    538.0     52.0
+deepseek-v3  32768 ag kv    16384 16384   512    361.2    351.8     30.6    903.2
+deepseek-v3  32768 rs dq    32768  1536 12288    501.2    489.7     51.9
+deepseek-v3  32768 rs dkv   32768   512 16384    258.8    229.0     31.2    757.0
+kimi-k2      32768 ag q     16384  6144  1536    286.8    275.3     51.9
+kimi-k2      32768 ag kv    16384  8192   512    189.9    182.2     30.5    475.1
+kimi-k2      32768 rs dq    32768  1536  6144    288.7    276.7     52.0
+kimi-k2      32768 rs dkv   32768   512  8192    162.0    129.8     31.0    448.6
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+EXIT 0 08:20:08

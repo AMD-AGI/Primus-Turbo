@@ -1,0 +1,25 @@
+CMD [/home/xiaompen/zeroep_runs/rt_tmp/zplan gpus=3,2] torchrun --nproc_per_node 2 benchmark/collective_gemm/bench_a2a_gemm_gfx1250.py --op a2a_gemm --json
+START 08:29:28
+W1216 08:29:28.888000 13392 torch/distributed/run.py:982]
+W1216 08:29:28.888000 13392 torch/distributed/run.py:982] *****************************************
+W1216 08:29:28.888000 13392 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1216 08:29:28.888000 13392 torch/distributed/run.py:982] *****************************************
+a2a_gemm, n=2
+model                 seq      M      N      K     gemm      a2a   serial     zero    fgemm    fcomm  speedup
+llama3.1-8b         32768  16384   4096   4096    258.1     92.0    437.9    258.6    223.7     62.3    1.693
+JSON {"op": "a2a_gemm", "model": "llama3.1-8b", "seq": 32768, "n": 2, "M": 16384, "N": 4096, "K": 4096, "gemm": 258.0674743652344, "a2a": 91.99850463867188, "serial": 437.87701416015625, "zero": 258.64849853515625, "fgemm": 223.71600341796875, "fcomm": 62.333499908447266, "speedup": 1.6929424166003375, "err": 0.0}
+llama3.1-70b        32768  16384   8192   8192    862.7    136.0   1162.5    881.9    828.9    104.4    1.318
+JSON {"op": "a2a_gemm", "model": "llama3.1-70b", "seq": 32768, "n": 2, "M": 16384, "N": 8192, "K": 8192, "gemm": 862.7355346679688, "a2a": 136.04449462890625, "serial": 1162.5450439453125, "zero": 881.9239501953125, "fgemm": 828.9044799804688, "fcomm": 104.37699890136719, "speedup": 1.318191941252818, "err": 0.0}
+qwen3-30b-a3b       32768  16384   2048   4096    108.3    232.3    283.9    149.5    116.6     62.3    1.899
+JSON {"op": "a2a_gemm", "model": "qwen3-30b-a3b", "seq": 32768, "n": 2, "M": 16384, "N": 2048, "K": 4096, "gemm": 108.32250213623047, "a2a": 232.2689971923828, "serial": 283.94598388671875, "zero": 149.54449462890625, "fgemm": 116.63500213623047, "fcomm": 62.33399963378906, "speedup": 1.898739131730185, "err": 0.0}
+qwen3-235b-a22b     32768  16384   4096   8192    439.0    274.8    741.1    467.0    416.5    104.0    1.587
+JSON {"op": "a2a_gemm", "model": "qwen3-235b-a22b", "seq": 32768, "n": 2, "M": 16384, "N": 4096, "K": 8192, "gemm": 438.9989929199219, "a2a": 274.75250244140625, "serial": 741.0530395507812, "zero": 466.96099853515625, "fgemm": 416.5455017089844, "fcomm": 103.97599792480469, "speedup": 1.5869698794448448, "err": 0.0}
+glm-4.7             32768  16384   5120  12288    975.3    231.9   1457.1    834.5    762.9    145.3    1.746
+JSON {"op": "a2a_gemm", "model": "glm-4.7", "seq": 32768, "n": 2, "M": 16384, "N": 5120, "K": 12288, "gemm": 975.344482421875, "a2a": 231.92849731445312, "serial": 1457.1480712890625, "zero": 834.532958984375, "fgemm": 762.865478515625, "fcomm": 145.31800842285156, "speedup": 1.7460641375535473, "err": 0.0}
+minimax-m2.5        32768  16384   3072   6144    223.6    253.7    461.3    286.0    245.5     83.2    1.613
+JSON {"op": "a2a_gemm", "model": "minimax-m2.5", "seq": 32768, "n": 2, "M": 16384, "N": 3072, "K": 6144, "gemm": 223.5749969482422, "a2a": 253.66050720214844, "serial": 461.2925109863281, "zero": 285.968994140625, "fgemm": 245.468505859375, "fcomm": 83.16500091552734, "speedup": 1.6130857555819074, "err": 0.0}
+deepseek-v3         32768  16384   7168  16384   1708.4    298.0   2312.7   1496.2   1409.5    187.7    1.546
+JSON {"op": "a2a_gemm", "model": "deepseek-v3", "seq": 32768, "n": 2, "M": 16384, "N": 7168, "K": 16384, "gemm": 1708.446044921875, "a2a": 298.02801513671875, "serial": 2312.652099609375, "zero": 1496.2259521484375, "fgemm": 1409.5360107421875, "fcomm": 187.68150329589844, "speedup": 1.545656988697882, "err": 0.0}
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+EXIT 0 08:30:05

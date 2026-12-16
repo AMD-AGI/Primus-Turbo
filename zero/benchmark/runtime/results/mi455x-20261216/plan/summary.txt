@@ -1,0 +1,138 @@
+# Plan builder (P3), gfx1250 and gfx950 (host only). base = 544bdd48, new = 1b64cb9b. GPU 0 was
+# healthy again after a machine reboot (not ours), so the validation ran on 4 GPUs; the A/B kept the device
+# epoch's GPUs (collectives on 3,2,1, collective GEMMs on 3,2) to compare with ../device_epoch.
+
+# Equivalence: python3 scripts/plan_trace.py <tree> <arch> <out.json> on both trees. Every post, join and kernel
+# call (GEMM, reduce) for 1472 cases on gfx1250 (9400 calls) and 448 on gfx950 (1648 calls): 2, 3, 4 and 8
+# ranks, ranks 0 and R - 1, both banks, shapes, chunks, paths, parts, eager and device epoch (gfx1250). The
+# single-rank RS (a local copy) is not traced. Traces byte-identical:
+#   gfx1250 a61ae481dd24c3c2af7bb8d778a3f0f9992537e23bee6ddc4fb2fbccf8cdaa57 (base and new)
+#   gfx950  05f9ca63ef4b75627f900adb6f0e4a6e3829294115136c4ed92614890a0be1ed (base and new)
+
+# Host time per call (python3 scripts/plan_host.py <tree> 5, taskset -c 100-103, 4 ranks, eager; the ops'
+# Python up to the pusher, posts and kernels doing nothing). Median of 3 alternating runs, us; host.txt
+# (zep = base, zplan = new):
+#                  base   new
+#   ag push 64K    5.43   4.03
+#   a2a pull 64K   5.52   3.93
+#   rs 64K         5.67   5.09
+#   ag_gemm        1.88   2.30
+#   gemm_rs        2.71   3.03
+#   a2a_gemm       2.10   2.53
+#   gemm_a2a       2.88   2.86
+# The collectives no longer rebuild their xfer lists per call; the collective GEMMs pay the plan lookup (key
+# hash ~0.13 us) and the buffer patches. host_v1.txt: the first version (plan object built per call, posts
+# by keyword), collective GEMMs +0.5-1.1 us.
+
+# Validation (val_cp0, scripts in ../device_epoch/scripts: BUILD=<new> NPROC=4 bash cpj_val.sh val_cp0 0):
+#   t_collective 68 passed (26 + the 42 host-only plan tests), 2 skipped (8 GPUs); t_cgemm 3 passed;
+#   4 ranks a2a_gemm, ag_group, rs_group, collective_gemm: pass; collective bench: EXIT 0.
+# val_cp1 (CP join, ... cpj_val.sh val_cp1 1): the same.
+# dmesg: corrected errors (CE, "no action required") in the gfx block of 0002:01:00.0 (GPU 1) at 2304 s and
+# 2456 s of uptime, before the validation; none added during the validations or the A/B; no reset or timeout.
+
+# A/B (ab/, BASE=<base> NEW=<new> ROUNDS=4 bash ../device_epoch/scripts/ep3c_ab.sh ab;
+# python3 ../device_epoch/scripts/ep3c_cmp.py ab), 4 rounds alternating:
+#   collectives        36 points: median ratio +0.02%, min -3.4%, max +4.2%; outside base's range: 6
+#   A2A coll. GEMMs    26 points: median ratio +0.00%, min -0.2%, max +0.5%; outside base's range: 1
+#   AG/RS coll. GEMMs  28 points: median ratio +0.00%, min -0.7%, max +0.5%; outside base's range: 6
+# The collectives' points outside base's range go both ways (-2.9% to +3.6%) and lie within the round-to-round
+# spread seen in ../device_epoch and ../push_xfer_merge (small messages, R5). No regression.
+
+# python3 ../device_epoch/scripts/ep3c_cmp.py ab
+== collectives, us: rounds base 4, new 4
+('a2a', 'pull', 0.0625)                          base      22.0 [    21.7,    22.5]  new      22.1   +0.4%
+('a2a', 'pull', 0.25)                            base      21.7 [    21.0,    22.7]  new      22.6   +4.2%
+('a2a', 'pull', 1.0)                             base      22.8 [    22.6,    23.3]  new      23.3   +2.3%
+('a2a', 'pull', 4.0)                             base      27.0 [    26.2,    28.2]  new      27.5   +1.9%
+('a2a', 'pull', 16.0)                            base      47.4 [    46.7,    48.1]  new      47.2   -0.4%
+('a2a', 'pull', 64.0)                            base     123.0 [   122.4,   124.9]  new     124.3   +1.1%
+('a2a', 'push', 0.0625)                          base      22.0 [    21.9,    22.4]  new      21.7   -1.5%  *
+('a2a', 'push', 0.25)                            base      21.7 [    21.3,    22.4]  new      22.4   +3.0%  *
+('a2a', 'push', 1.0)                             base      22.3 [    21.7,    23.6]  new      23.0   +3.1%
+('a2a', 'push', 4.0)                             base      26.7 [    25.8,    27.3]  new      26.7   +0.3%
+('a2a', 'push', 16.0)                            base      42.4 [    41.9,    42.6]  new      42.2   -0.4%
+('a2a', 'push', 64.0)                            base     101.4 [   101.1,   101.6]  new     101.2   -0.3%
+('a2a', 'sym', 0.0625)                           base      22.1 [    21.1,    22.5]  new      22.3   +0.8%
+('a2a', 'sym', 0.25)                             base      21.9 [    21.1,    22.7]  new      22.2   +1.1%
+('a2a', 'sym', 1.0)                              base      22.5 [    22.2,    23.1]  new      23.3   +3.6%  *
+('a2a', 'sym', 4.0)                              base      26.2 [    25.5,    27.3]  new      26.1   -0.4%
+('a2a', 'sym', 16.0)                             base      34.0 [    32.8,    34.4]  new      33.4   -1.8%
+('a2a', 'sym', 64.0)                             base      63.8 [    63.7,    64.4]  new      63.8   +0.1%
+('ag', 'pull', 0.0625)                           base      24.5 [    23.0,    25.3]  new      23.8   -2.8%
+('ag', 'pull', 0.25)                             base      25.0 [    23.6,    26.0]  new      24.2   -3.4%
+('ag', 'pull', 1.0)                              base      27.3 [    27.2,    27.7]  new      27.9   +1.9%  *
+('ag', 'pull', 4.0)                              base      39.0 [    37.5,    39.5]  new      38.4   -1.4%
+('ag', 'pull', 16.0)                             base      87.6 [    86.5,    88.8]  new      85.0   -2.9%  *
+('ag', 'pull', 64.0)                             base     251.5 [   249.9,   252.8]  new     250.9   -0.2%
+('ag', 'push', 0.0625)                           base      22.4 [    20.6,    24.6]  new      22.0   -1.6%
+('ag', 'push', 0.25)                             base      23.0 [    21.6,    24.6]  new      22.4   -2.5%
+('ag', 'push', 1.0)                              base      24.9 [    24.1,    26.1]  new      25.8   +3.7%
+('ag', 'push', 4.0)                              base      37.1 [    36.3,    38.2]  new      36.2   -2.5%  *
+('ag', 'push', 16.0)                             base      82.9 [    82.4,    84.8]  new      83.0   +0.0%
+('ag', 'push', 64.0)                             base     247.1 [   246.5,   248.3]  new     247.2   +0.0%
+('ag', 'sym', 0.0625)                            base      21.8 [    21.0,    22.8]  new      22.3   +2.3%
+('ag', 'sym', 0.25)                              base      22.2 [    21.3,    24.1]  new      23.0   +3.9%
+('ag', 'sym', 1.0)                               base      25.4 [    25.1,    26.6]  new      25.4   -0.0%
+('ag', 'sym', 4.0)                               base      31.8 [    30.6,    33.5]  new      31.4   -1.3%
+('ag', 'sym', 16.0)                              base      55.2 [    53.8,    55.8]  new      54.5   -1.3%
+('ag', 'sym', 64.0)                              base     142.5 [   141.9,   142.6]  new     142.4   -0.1%
+-- 36 points: median ratio +0.02%, min -3.4%, max +4.2%; outside base's range: 6
+== A2A collective GEMMs, us: rounds base 4, new 4
+('a2a_gemm', 'deepseek-v3', 'fcomm')             base     187.2 [   187.0,   187.6]  new     187.5   +0.1%
+('a2a_gemm', 'deepseek-v3', 'zero')              base    1498.1 [  1492.0,  1499.7]  new    1496.5   -0.1%
+('a2a_gemm', 'glm-4.7', 'fcomm')                 base     145.7 [   145.6,   146.6]  new     145.7   -0.0%
+('a2a_gemm', 'glm-4.7', 'zero')                  base     834.1 [   829.8,   841.6]  new     834.3   +0.0%
+('a2a_gemm', 'llama3.1-70b', 'fcomm')            base     104.2 [   104.1,   104.4]  new     104.4   +0.2%
+('a2a_gemm', 'llama3.1-70b', 'zero')             base     882.3 [   879.1,   884.0]  new     882.1   -0.0%
+('a2a_gemm', 'llama3.1-8b', 'fcomm')             base      62.5 [    62.2,    62.7]  new      62.4   -0.2%
+('a2a_gemm', 'llama3.1-8b', 'zero')              base     257.5 [   257.0,   259.1]  new     257.8   +0.1%
+('a2a_gemm', 'minimax-m2.5', 'fcomm')            base      83.2 [    83.0,    83.4]  new      83.2   -0.0%
+('a2a_gemm', 'minimax-m2.5', 'zero')             base     285.7 [   285.2,   287.1]  new     286.5   +0.3%
+('a2a_gemm', 'qwen3-235b-a22b', 'fcomm')         base     104.2 [   104.0,   104.5]  new     104.0   -0.2%
+('a2a_gemm', 'qwen3-235b-a22b', 'zero')          base     468.4 [   465.1,   470.5]  new     468.0   -0.1%
+('a2a_gemm', 'qwen3-30b-a3b', 'fcomm')           base      62.3 [    62.2,    62.4]  new      62.3   +0.1%
+('a2a_gemm', 'qwen3-30b-a3b', 'zero')            base     150.1 [   149.3,   152.2]  new     150.0   -0.0%
+('gemm_a2a', 'glm-4.7', 'fcomm')                 base     237.7 [   236.9,   240.1]  new     237.4   -0.1%
+('gemm_a2a', 'glm-4.7', 'zero')                  base     935.1 [   930.9,   940.1]  new     937.9   +0.3%
+('gemm_a2a', 'llama3.1-70b', 'fcomm')            base     175.7 [   175.0,   176.4]  new     175.7   +0.0%
+('gemm_a2a', 'llama3.1-70b', 'zero')             base    1041.8 [  1040.9,  1047.1]  new    1045.0   +0.3%
+('gemm_a2a', 'llama3.1-8b', 'fcomm')             base     113.3 [   112.5,   115.0]  new     113.9   +0.5%
+('gemm_a2a', 'llama3.1-8b', 'zero')              base     341.4 [   340.9,   342.0]  new     340.9   -0.1%
+('gemm_a2a', 'minimax-m2.5', 'fcomm')            base     143.9 [   143.3,   145.1]  new     143.9   -0.0%
+('gemm_a2a', 'minimax-m2.5', 'zero')             base     353.2 [   351.7,   353.5]  new     352.8   -0.1%
+('gemm_a2a', 'qwen3-235b-a22b', 'fcomm')         base     159.5 [   158.0,   161.9]  new     159.8   +0.2%
+('gemm_a2a', 'qwen3-235b-a22b', 'zero')          base     505.7 [   505.1,   507.4]  new     507.0   +0.3%
+('gemm_a2a', 'qwen3-30b-a3b', 'fcomm')           base      97.9 [    96.8,    99.4]  new      97.7   -0.2%
+('gemm_a2a', 'qwen3-30b-a3b', 'zero')            base     163.1 [   162.9,   163.8]  new     163.9   +0.4%  *
+-- 26 points: median ratio +0.00%, min -0.2%, max +0.5%; outside base's range: 1
+== AG/RS collective GEMMs, us: rounds base 4, new 4
+('deepseek-v3', 'ag kv', 'all')                  base     362.4 [   361.2,   363.6]  new     362.0   -0.1%
+('deepseek-v3', 'ag kv', 'comm')                 base      30.6 [    30.5,    30.8]  new      30.6   +0.0%
+('deepseek-v3', 'ag kv', 'gemm')                 base     351.8 [   351.7,   353.8]  new     353.6   +0.5%
+('deepseek-v3', 'ag kv', 'pair')                 base     903.5 [   902.3,   905.1]  new     906.4   +0.3%  *
+('deepseek-v3', 'ag q', 'all')                   base     545.5 [   544.8,   546.0]  new     545.5   +0.0%
+('deepseek-v3', 'ag q', 'comm')                  base      52.0 [    51.9,    52.0]  new      51.9   -0.1%
+('deepseek-v3', 'ag q', 'gemm')                  base     535.8 [   534.6,   538.0]  new     535.8   +0.0%
+('deepseek-v3', 'rs dkv', 'all')                 base     259.6 [   258.8,   262.6]  new     258.9   -0.3%
+('deepseek-v3', 'rs dkv', 'comm')                base      31.2 [    31.1,    31.3]  new      31.1   -0.5%  *
+('deepseek-v3', 'rs dkv', 'gemm')                base     228.8 [   227.4,   230.2]  new     228.9   +0.1%
+('deepseek-v3', 'rs dkv', 'pair')                base     757.9 [   755.9,   759.2]  new     758.5   +0.1%
+('deepseek-v3', 'rs dq', 'all')                  base     501.1 [   500.4,   501.7]  new     502.3   +0.2%  *
+('deepseek-v3', 'rs dq', 'comm')                 base      51.9 [    51.8,    52.0]  new      51.8   -0.1%
+('deepseek-v3', 'rs dq', 'gemm')                 base     488.5 [   487.7,   489.7]  new     488.5   +0.0%
+('kimi-k2', 'ag kv', 'all')                      base     190.2 [   189.7,   190.7]  new     190.3   +0.1%
+('kimi-k2', 'ag kv', 'comm')                     base      30.8 [    30.5,    31.1]  new      30.6   -0.5%
+('kimi-k2', 'ag kv', 'gemm')                     base     182.1 [   181.9,   182.2]  new     182.1   +0.1%
+('kimi-k2', 'ag kv', 'pair')                     base     473.1 [   471.7,   475.1]  new     471.8   -0.3%
+('kimi-k2', 'ag q', 'all')                       base     286.7 [   285.2,   288.2]  new     284.9   -0.6%  *
+('kimi-k2', 'ag q', 'comm')                      base      52.0 [    51.8,    52.3]  new      51.9   -0.2%
+('kimi-k2', 'ag q', 'gemm')                      base     275.5 [   274.9,   277.0]  new     275.5   +0.0%
+('kimi-k2', 'rs dkv', 'all')                     base     162.3 [   161.6,   164.1]  new     162.8   +0.3%
+('kimi-k2', 'rs dkv', 'comm')                    base      31.1 [    30.9,    31.4]  new      30.9   -0.5%
+('kimi-k2', 'rs dkv', 'gemm')                    base     130.6 [   129.8,   131.2]  new     130.7   +0.1%
+('kimi-k2', 'rs dkv', 'pair')                    base     448.4 [   447.3,   449.0]  new     445.4   -0.7%  *
+('kimi-k2', 'rs dq', 'all')                      base     289.9 [   288.7,   290.3]  new     289.5   -0.1%
+('kimi-k2', 'rs dq', 'comm')                     base      52.0 [    51.9,    52.3]  new      51.8   -0.3%  *
+('kimi-k2', 'rs dq', 'gemm')                     base     276.8 [   274.9,   278.4]  new     277.0   +0.1%
+-- 28 points: median ratio +0.00%, min -0.7%, max +0.5%; outside base's range: 6
