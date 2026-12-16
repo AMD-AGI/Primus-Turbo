@@ -24,6 +24,8 @@ epilogue that stores each tile into one of two outputs. Requires Triton >= 3.9 (
 primus_turbo.gluon.gate); imported lazily by gemm_fp8_gluon_gfx1250_impl.
 """
 
+import re as _re
+
 import torch
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
@@ -1097,17 +1099,83 @@ def _layouts(cluster):
     return lay
 
 
+_LS_LABEL = _re.compile(r"^(\d+|[A-Za-z_.$][\w.$]*):")
+_LS_BR2 = _re.compile(r"^(\s*)br i1 (%[\w.]+), label %([\w.]+), label %([\w.]+)(.*)$")
+_LS_BR1 = _re.compile(r"^\s*br label %([\w.]+)")
+LOCKSTEP_STATS = {"kernels": 0, "sites": 0}
+
+
+def _lockstep_llir(ll: str) -> str:
+    """Drop the warp-pipeline phase shift of the dsv4up kernels (LLVM IR, before codegen).
+
+    Triton lowers a warp-pipelined loop with a conditional extra s_barrier for warps 4-7 in front of it (and one for
+    warps 0-3 after it), so the two warp groups run one barrier phase apart. On gfx1250, a KFD queue eviction (CWSR
+    context save / restore) of such a kernel while TDM loads are in flight corrupts results (stale LDS stages, rarely a
+    single accumulator VGPR). With the shift removed, all 8 warps pass the same barriers in lockstep; the per-output K
+    order and WMMA sequence are unchanged, so the bits are identical. Each conditional barrier is a branch around a
+    block holding only ``llvm.amdgcn.s.barrier`` and is replaced by an unconditional branch past it."""
+    if "@dsv4up_gemm_kernel" not in ll and "@dsv4up_split_kernel" not in ll:
+        return ll
+    lines = ll.split("\n")
+    blocks, cur = {}, None
+    for line in lines:
+        m = _LS_LABEL.match(line)
+        if m:
+            cur = m.group(1)
+            blocks[cur] = []
+            continue
+        if line.startswith("}"):
+            cur = None
+        elif cur is not None and line.strip() and not line.strip().startswith(";"):
+            blocks[cur].append(line.strip())
+    lone = {}
+    for b, ins in blocks.items():
+        if len(ins) == 2 and ins[0].startswith("tail call void @llvm.amdgcn.s.barrier()") and _LS_BR1.match(ins[1]):
+            lone[b] = _LS_BR1.match(ins[1]).group(1)
+    n = 0
+    for i, line in enumerate(lines):
+        m = _LS_BR2.match(line)
+        if not m:
+            continue
+        ind, _c, t, f, rest = m.groups()
+        for bar, other in ((t, f), (f, t)):
+            if lone.get(bar) == other:
+                lines[i] = f"{ind}br label %{other}{rest}"
+                n += 1
+                break
+    LOCKSTEP_STATS["kernels"] += 1
+    LOCKSTEP_STATS["sites"] += n
+    if n == 0 or n % 2:
+        import warnings
+
+        warnings.warn(f"dsv4up lockstep: found {n} warp-pipeline phase-shift barriers (expected a positive even count);"
+                      " the kernel may not be eviction-safe with this Triton")
+    return "\n".join(lines)
+
+
+def _install_lockstep():
+    import primus_turbo.common.envs as envs
+
+    if envs.PRIMUS_TURBO_GEMM_EVICT_SAFE:
+        from primus_turbo import triton_stage_hooks
+
+        triton_stage_hooks.register_llir("dsv4up_lockstep_v1", _lockstep_llir)
+
+
+_install_lockstep()
+
+
 def cluster_of(M, N, K, split_axis=0, s0=0, cluster=None):
     """CTA cluster edge c (1, 2 or 4) for a dsv4up launch: c x c CTAs of 256x256 share one (256c)x(256c) output tile
     and TDM-multicast A across a cluster row / B across a cluster column (less L2 traffic). Needs M, N (and a split
     point) % 256c and at least PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS (256) 256x256 tiles, otherwise the next smaller edge
     (small grids lose more to the coarser tile than they gain from the multicast). Same per-output K order and WMMA
     sequence for every c, so the bits are identical. ``cluster`` / PRIMUS_TURBO_DSV4UP_CLUSTER (default 2): preferred
-    edge, 1 = one CTA per tile (the old kernel)."""
+    edge, 1 = one CTA per tile (the old kernel). PRIMUS_TURBO_GEMM_EVICT_SAFE=1 forces 1."""
     import primus_turbo.common.envs as envs
 
     c = int(envs.PRIMUS_TURBO_DSV4UP_CLUSTER) if cluster is None else cluster
-    c = c if c in (1, 2, 4) else 1
+    c = c if c in (1, 2, 4) and not envs.PRIMUS_TURBO_GEMM_EVICT_SAFE else 1
     min_ctas = envs.PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS
     while c > 1:
         e = TILE * c

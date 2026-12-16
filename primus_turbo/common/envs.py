@@ -99,6 +99,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_FP8_WCACHE_VERIFY: bool = False
     PRIMUS_TURBO_FP8_WCACHE_FUSED_REFRESH: bool = True
     PRIMUS_TURBO_DSV4UP_CLUSTER: str = "2"
+    PRIMUS_TURBO_GEMM_EVICT_SAFE: bool = False
     PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS: int = 256
     PRIMUS_TURBO_DSV4UP_SMALLTILE: str = "4096x1024x32768:256x128s3,4096x1536x4096:256x128s3,1536x4096x4096:256x128s3,1536x4096x4096a:256x128s3,1536x4096x16384:256x128s3,1536x4096x16384a:256x128s3"
     PRIMUS_MB_QDUAL: str = "f1024:t2w8,f2048:t2w8,f4096:t2w8,f8192:t2w8,c4096:t2w8"
@@ -453,6 +454,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TDM multicast of A / B (bit-identical to 1); 1 = one CTA per 256x256 tile. Shapes whose M / N are not multiples
     # of 256c or with fewer than PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS 256x256 tiles use a smaller edge.
     "PRIMUS_TURBO_DSV4UP_CLUSTER": env_choice("PRIMUS_TURBO_DSV4UP_CLUSTER", "2", ("1", "2", "4")),
+    # "1": eviction-safe dsv4up GEMMs (default "0"). A gfx1250 queue eviction (CWSR save / restore) that lands while
+    # the warp-pipelined kernel has TDM loads in flight can corrupt its output (cluster 1, phase-shifted warp groups)
+    # or fault it (cluster > 1, multicast TDM). "1" forces cluster edge 1 and drops the one-barrier phase shift between
+    # the two warp groups at compile time (gemm_fp8blk_kernel._lockstep_llir); bit-identical results, slower.
+    "PRIMUS_TURBO_GEMM_EVICT_SAFE": lambda: os.getenv("PRIMUS_TURBO_GEMM_EVICT_SAFE", "0") == "1",
     "PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS": env_non_negative_int("PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS", 256),
     # dsv4up GEMMs that run on the dsv4s smaller-output-tile kernel (bit-identical, more CUs busy):
     # comma-separated "MxNxK[a]:tile", the GEMM dims of the call, "a" for the beta-1 accumulate

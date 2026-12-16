@@ -985,17 +985,6 @@ def _asm_tap(src):
     return src
 
 
-def _hook(*args):
-    if not args:
-        return "numbug_cneg", "numbug-cneg-all-v3"
-    self, stages, options, language, capability = args
-    orig = stages["llir"]
-    stages["llir"] = lambda src, metadata: _cneg(orig(src, metadata))
-    if "amdgcn" in stages:
-        orig_a = stages["amdgcn"]
-        stages["amdgcn"] = lambda src, metadata: _asm_tap(orig_a(src, metadata))
-
-
 def isa_counts(asm: str):
     """(WMMA instructions, those with C-neg) in a dsv4up amdgcn listing."""
     w = [l for l in asm.split("\n") if _re.search(r"\bv_wmma", l)]
@@ -1011,10 +1000,11 @@ def unpack_scales(packed, R, K):
 
 
 if DENSE_ALT or os.environ.get("NUMBUG_CNEG_HOOK", "0") == "1":
-    from triton import knobs as _knobs
+    # shared with the other Turbo IR transforms (dsv4up lockstep): one Triton stages hook applies all of them
+    from primus_turbo import triton_stage_hooks as _tsh
 
-    assert _knobs.runtime.add_stages_inspection_hook is None, "another stages hook is installed"
-    _knobs.runtime.add_stages_inspection_hook = _hook
+    _tsh.register_llir("numbug_cneg_all_v3", _cneg)
+    _tsh.register_amdgcn("numbug_asm_tap", _asm_tap)
 
 
 # ------------------------------------------------------------------ in-situ accuracy probe (live training tensors)
