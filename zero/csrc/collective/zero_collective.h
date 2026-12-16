@@ -168,7 +168,10 @@ struct ReduceArgs {
 void reduce(const ReduceArgs &args, hipStream_t stream);
 
 // Waits on `stream` until every copy of the latest post, and of the posts before it, has completed:
-// their sources may be reused. The latest post must signal.
+// their sources may be reused. The latest post must signal. gfx1250 with ROCclr's
+// GPU_STREAMOPS_CP_WAIT=1 (in the environment when HIP starts and when the poster is created): the
+// CP waits (one hipStreamWaitValue32 on the poster's signal, which queue 0 raises once every queue
+// is done) and no wave stays resident while the copies run; else (and gfx950) a join kernel polls.
 void join(Poster *poster, hipStream_t stream);
 
 // For diagnosis, without waiting on any stream: per queue, the engine's read pointer, the write

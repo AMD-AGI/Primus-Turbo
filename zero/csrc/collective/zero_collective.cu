@@ -37,6 +37,14 @@
 // later call's bumps. gfx1250 polls for at least the target (primus_zero.collective.pusher), which
 // nothing can pass. Flags raised by peers can be passed, hence at-least polls on them. Sources and
 // counters of a call are free again after its join, which every Zero* op ends with.
+//
+// CP join (gfx1250, ROCclr's GPU_STREAMOPS_CP_WAIT=1): join is one CP wait on the poster's signal
+// (HSA signal memory, the only memory the CP wait takes), so no wave stays resident on a CU while
+// the copies run (docs/runtime/04 R7, R8). Queue 0 of a signalling post, after its own done FENCE,
+// polls until every other queue's done value has reached the post and then writes it into the
+// signal: a CP wait costs ~3 us, too much for one per queue. Queue 0 is rung for every signalling
+// post (no done value from the CU for it), and the numbering starts again before the unsigned
+// compares of the polls and the CP wait could meet a wrapped value.
 #include "collective/zero_collective.h"
 
 #include "runtime/sdma/registry.cuh"
@@ -45,7 +53,10 @@
 #include "runtime/sync/sys_sync.cuh"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <strings.h>
 #include <type_traits>
 
 namespace primus_turbo::zero_collective {
@@ -62,6 +73,7 @@ constexpr uint32_t kPollInterval = 0x10;
 struct PostArgs {
     DeviceQueue *dq;
     uint32_t    *done;
+    uint32_t    *cp_signal; // CP join: the poster's signal; else nullptr
     int          Q;
     uint32_t     seq;
     uint32_t     wait;   // gfx950: the post to wait for: seq - 1, or seq - 2 for a chained one
@@ -94,6 +106,20 @@ __device__ __forceinline__ bool store_done_if_idle(uint32_t *done, uint32_t seq)
         return false;
     store_sys(done, seq);
     return true;
+}
+
+// CP join, queue 0 of a signalling post, behind its done FENCE: a poll per other queue until its
+// done value has reached seq, then seq into the poster's signal.
+__host__ __device__ __forceinline__ uint64_t cp_tail_dwords(int Q) {
+    return (uint64_t) (Q - 1) * kPollDwords + kFenceDwords;
+}
+__device__ __forceinline__ void put_cp_tail(uint32_t *ring, uint64_t at, uint64_t mask,
+                                            const uint32_t *done, int Q, uint32_t seq,
+                                            uint32_t *signal) {
+    for (int j = 1; j < Q; j++, at += kPollDwords)
+        put_poll_regmem(ring, at, mask, (uint64_t) (done + j), seq, ~0u, kPollGreaterEqual,
+                        kPollInterval);
+    put_fence(ring, at, mask, (uint64_t) signal, seq);
 }
 
 // Dwords of one piece's packets.
@@ -130,10 +156,12 @@ __device__ __forceinline__ void post_block(const PostArgs &a, int i) {
     const bool          fence = p.flag[0] != 0;
     const uint64_t      item  = piece_dwords(poll, fence, a.pieces);
     const bool          sig   = zero_arch::kGfx950 || a.signal;
-    const uint64_t      dw    = n * item + (sig ? kFenceDwords : 0);
-    DeviceQueue        &q     = a.dq[i];
+    const bool          tail  = sig && i == 0 && a.cp_signal != nullptr;
+    const uint64_t      dw = n * item + (sig ? kFenceDwords : 0) + (tail ? cp_tail_dwords(a.Q) : 0);
+    DeviceQueue        &q  = a.dq[i];
     if (threadIdx.x == 0) {
-        stored = !zero_arch::kGfx950 && n == 0 && sig && store_done_if_idle(a.done + i, a.seq);
+        stored =
+            !zero_arch::kGfx950 && n == 0 && sig && !tail && store_done_if_idle(a.done + i, a.seq);
         if (!stored)
             start_dw = post_start(q, a.done + i, a.wait, dw * 4);
     }
@@ -169,8 +197,11 @@ __device__ __forceinline__ void post_block(const PostArgs &a, int i) {
         if (fence)
             put_fence(q.ring, at + item - kFenceDwords, mask, p.flag[j] + c * 8ull, a.flag);
     }
-    if (threadIdx.x == 0 && sig)
+    if (threadIdx.x == 0 && sig) {
         put_fence(q.ring, s + n * item, mask, (uint64_t) (a.done + i), a.seq);
+        if (tail)
+            put_cp_tail(q.ring, s + n * item + kFenceDwords, mask, a.done, a.Q, a.seq, a.cp_signal);
+    }
     commit(q, s + dw, dw != 0, true);
 }
 
@@ -187,6 +218,7 @@ constexpr int kMaxQueueItems = kMaxChunks * kMaxXfers;
 struct XferArgs {
     DeviceQueue *dq;
     uint32_t    *done;
+    uint32_t    *cp_signal; // as PostArgs
     int          Q;
     uint32_t     seq;
     uint32_t     flag;
@@ -209,6 +241,8 @@ __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
     const XferPost     &p     = a.p;
     const int           total = p.num_xfers * p.chunks;
     const int           n     = total > i ? (total - i + a.Q - 1) / a.Q : 0;
+    const bool          tail  = i == 0 && a.cp_signal != nullptr;
+    const uint64_t      tdw   = tail ? cp_tail_dwords(a.Q) : 0;
     DeviceQueue        &q     = a.dq[i];
     for (int k = threadIdx.x; k < n; k += kThreads) {
         const int   it = i + k * a.Q;
@@ -233,9 +267,10 @@ __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
             if (stored)
                 store_sys(a.done + i, a.seq);
         } else {
-            stored = at[n] == 0 && store_done_if_idle(a.done + i, a.seq);
+            stored = at[n] == 0 && !tail && store_done_if_idle(a.done + i, a.seq);
             if (!stored)
-                start_dw = post_start(q, a.done + i, a.seq - 1, (at[n] + kFenceDwords) * 4ull);
+                start_dw =
+                    post_start(q, a.done + i, a.seq - 1, (at[n] + kFenceDwords + tdw) * 4ull);
         }
     }
     __syncthreads();
@@ -263,9 +298,12 @@ __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
         for (int f = 0; f < x.num_fences; f++, w += kFenceDwords)
             put_fence(q.ring, w, mask, x.fence[f] + 8ull * c, a.flag);
     }
-    if (threadIdx.x == 0)
+    if (threadIdx.x == 0) {
         put_fence(q.ring, s + at[n], mask, (uint64_t) (a.done + i), a.seq);
-    commit<Release::System>(q, s + at[n] + kFenceDwords, true, true);
+        if (tail)
+            put_cp_tail(q.ring, s + at[n] + kFenceDwords, mask, a.done, a.Q, a.seq, a.cp_signal);
+    }
+    commit<Release::System>(q, s + at[n] + kFenceDwords + tdw, true, true);
 }
 
 // Blocks [0, a.Q) post a, the next b.Q blocks b (b.Q = 0: none).
@@ -280,6 +318,21 @@ __global__ void join_kernel(const uint32_t *done, int Q, uint32_t seq) {
     if ((int) threadIdx.x < Q)
         while (!reached(load_sys(done + threadIdx.x), seq))
             __builtin_amdgcn_s_sleep(8);
+}
+
+// ROCclr reads GPU_STREAMOPS_CP_WAIT once: with it on, hipStreamWaitValue32 is a CP wait, else a
+// blit kernel that spins on a CU.
+bool cp_join_enabled() {
+    if (zero_arch::kGfx950)
+        return false;
+    const char *v = std::getenv("GPU_STREAMOPS_CP_WAIT");
+    return v != nullptr && (std::strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0);
+}
+
+// 2^30, or env PRIMUS_TURBO_ZERO_SEQ_RESTART (tests)
+uint32_t seq_restart() {
+    const int n = env_int("PRIMUS_TURBO_ZERO_SEQ_RESTART", 0);
+    return n > 0 ? (uint32_t) n : 1u << 30;
 }
 
 // gfx1250: a lease of the registry; gfx950: a pool shared by owner.
@@ -312,15 +365,26 @@ public:
         PRIMUS_TURBO_CHECK_HIP(
             hipExtMallocWithFlags((void **) &done, kMaxQueues * 4, hipDeviceMallocUncached));
         PRIMUS_TURBO_CHECK_HIP(hipMemset(done, 0, kMaxQueues * 4));
+        if (cp_join) {
+            // an HSA signal's value, in host memory: the CP wait takes 8 bytes of it, nothing else
+            PRIMUS_TURBO_CHECK_HIP(
+                hipExtMallocWithFlags((void **) &cp_signal, 8, hipMallocSignalMemory));
+            PRIMUS_TURBO_CHECK_HIP(hipMemset(cp_signal, 0, 8));
+        }
         PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
     }
     ~Poster() {
         (void) hipDeviceSynchronize();
         (void) hipFree(done);
+        if (cp_signal != nullptr)
+            (void) hipFree(cp_signal);
     }
 
-    int      Q;
-    uint32_t seq = 0;
+    int        Q;
+    const bool cp_join = cp_join_enabled();
+    // CP join: the numbering starts again once a join reaches it
+    const uint32_t restart_seq = seq_restart();
+    uint32_t       seq         = 0;
     // the latest post that signals (join waits for it; must be the latest)
     uint32_t signaled = 0;
     // chained posts (one call's pushes after its first): the post they wait for (the one before the
@@ -328,6 +392,7 @@ public:
     uint32_t                chain_wait  = 0;
     uint64_t                chain_bytes = 0;
     uint32_t               *done        = nullptr;
+    uint32_t               *cp_signal   = nullptr;
     std::shared_ptr<Queues> pool;
 };
 
@@ -404,16 +469,19 @@ PostArgs post_args(Poster *poster, const Push &push, uint32_t flag_value,
         PRIMUS_TURBO_CHECK(poster->Q >= push.num_peers && push.chunks % push.num_peers == 0,
                            "per-link pieces need a queue per peer and chunks a multiple of peers");
     PostArgs a{};
-    a.dq   = poster->pool->dq;
-    a.done = poster->done;
-    a.Q    = poster->Q;
-    a.flag = flag_value;
+    a.dq        = poster->pool->dq;
+    a.done      = poster->done;
+    a.cp_signal = poster->cp_signal;
+    a.Q         = poster->Q;
+    a.flag      = flag_value;
     a.pieces =
         push.blocks ? 1u : (uint32_t) ((push.chunk_bytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
     a.p = push;
     const uint64_t per_queue =
         push.per_link ? push.chunks : (push.num_peers * push.chunks + a.Q - 1) / a.Q;
-    const uint64_t bytes = (per_queue * piece_dwords(poll, fence, a.pieces) + kFenceDwords) * 4;
+    const uint64_t bytes = (per_queue * piece_dwords(poll, fence, a.pieces) + kFenceDwords +
+                            (a.cp_signal ? cp_tail_dwords(a.Q) : 0)) *
+                           4;
     PRIMUS_TURBO_CHECK(bytes <= kRingBytes, "a post needs ", bytes, " bytes of a ", kRingBytes,
                        "-byte SDMA ring; use more queues or fewer pieces");
     if (ring_bytes != nullptr)
@@ -493,14 +561,16 @@ XferArgs xfer_args(Poster *poster, const XferPost &post, uint32_t flag_value) {
         xfer_piece(post.x[x].bytes, post.chunks, 0, off, size);
         worst = std::max(worst, xfer_item_dwords(post.x[x], size));
     }
-    PRIMUS_TURBO_CHECK((items * worst + kFenceDwords) * 4 <= kRingBytes,
+    const uint64_t tail = poster->cp_signal ? cp_tail_dwords(poster->Q) : 0;
+    PRIMUS_TURBO_CHECK((items * worst + kFenceDwords + tail) * 4 <= kRingBytes,
                        "an xfer post does not fit a ", kRingBytes, "-byte SDMA ring");
     XferArgs a{};
-    a.dq   = poster->pool->dq;
-    a.done = poster->done;
-    a.Q    = poster->Q;
-    a.flag = flag_value;
-    a.p    = post;
+    a.dq        = poster->pool->dq;
+    a.done      = poster->done;
+    a.cp_signal = poster->cp_signal;
+    a.Q         = poster->Q;
+    a.flag      = flag_value;
+    a.p         = post;
     return a;
 }
 
@@ -534,8 +604,22 @@ void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_f
 void join(Poster *poster, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(poster->signaled == poster->seq, "join after post ", poster->seq,
                        ", which does not signal (the latest that does: ", poster->signaled, ")");
-    join_kernel<<<1, kMaxQueues, 0, stream>>>(poster->done, poster->Q, poster->seq);
-    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    if (!poster->cp_join) {
+        join_kernel<<<1, kMaxQueues, 0, stream>>>(poster->done, poster->Q, poster->seq);
+        PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+        return;
+    }
+    PRIMUS_TURBO_CHECK_HIP(hipStreamWaitValue32(stream, poster->cp_signal, poster->seq,
+                                                hipStreamWaitValueGte, 0xffffffffu));
+    if (poster->seq >= poster->restart_seq) {
+        // past the wait every queue has finished the poster's posts; the next post, on any stream,
+        // comes after the reset
+        order(*poster->pool, stream);
+        PRIMUS_TURBO_CHECK_HIP(hipMemsetAsync(poster->done, 0, poster->Q * 4, stream));
+        PRIMUS_TURBO_CHECK_HIP(hipMemsetD32Async(poster->cp_signal, 0, 1, stream));
+        poster->seq = poster->signaled = poster->chain_wait = 0;
+        poster->chain_bytes                                 = 0;
+    }
 }
 
 std::vector<QueueState> queue_state(const Poster *poster) {

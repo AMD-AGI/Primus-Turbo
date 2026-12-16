@@ -21,6 +21,13 @@ PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES      the lanes' queues together at most; un
 PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE  queues leased on one engine at most; unset: 4 (KFD: 6).
 PRIMUS_TURBO_ZERO_SDMA_WATCHDOG           seconds: report every leased queue whose engine has not
                                           moved that long, with the packet it stopped at; unset: off.
+
+Read by every gfx1250 poster of the collectives when it is created (csrc/collective/zero_collective.cu):
+GPU_STREAMOPS_CP_WAIT          ROCclr's, read when HIP starts; 1: join is one CP wait
+                               (hipStreamWaitValue32), with no wave resident on a CU while the copies run
+                               (docs/runtime/04 R7). Unset: a join kernel.
+PRIMUS_TURBO_ZERO_SEQ_RESTART  with CP join, the sequence number at which a poster's numbering starts
+                               again; unset: 2^30 (for tests).
 """
 
 import os
