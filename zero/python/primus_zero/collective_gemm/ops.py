@@ -40,6 +40,7 @@ from typing import Optional, Sequence
 import torch
 import torch.distributed as dist
 
+from primus_zero.collective.plan import Plan, bank, buf, counter, flag, launch
 from primus_zero.collective.pusher import DEFAULT_NUM_QUEUES, get_zero_pusher
 from primus_zero.collective.workspace import (
     A2A_GEMM_FLAG_REGION,
@@ -156,15 +157,14 @@ def zero_ag_gemm(
     pusher = get_zero_pusher(group, R * M * K * EB, num_queues)
     if parts != "gemm":
         pusher.start()
-    bank, epoch, dev = pusher.gemm_args(parts == "all")
-    if parts != "gemm":
-        pusher.push(a.data_ptr(), 0, M // chunks * K * EB, chunks, rank * M * K * EB, AG_FLAG_REGION)
+        launch(pusher, {0: a.data_ptr()}, _ag_plan, ((M, K, 0, 0),), chunks, parts == "all")
+    bank_addr, epoch, dev = pusher.gemm_args(parts == "all")
     if parts != "comm":
         _require_module("collective_gemm").ag_gemm(
             a,
             b,
             out,
-            bank,
+            bank_addr,
             pusher.flag_addr(rank, AG_FLAG_REGION),
             epoch,
             R,
@@ -223,27 +223,23 @@ def zero_ag_gemm_group(
     pusher = get_zero_pusher(group, bank_bytes, num_queues)
     if parts != "gemm":
         pusher.start()
-    bank, epoch, dev = pusher.gemm_args(parts == "all")
-    if parts != "gemm":
-        for i, (a, b, out, M, N, K, off, base) in enumerate(entries):
-            pusher.push(
-                a.data_ptr(),
-                0,
-                M // chunks * K * EB,
-                chunks,
-                off + rank * M * K * EB,
-                AG_FLAG_REGION,
-                flag_chunk=base,
-                chain=i > 0,
-                signal=i == len(entries) - 1,
-            )
+        spec = tuple((e[3], e[5], e[6], e[7]) for e in entries)
+        launch(
+            pusher,
+            {i: e[0].data_ptr() for i, e in enumerate(entries)},
+            _ag_plan,
+            spec,
+            chunks,
+            parts == "all",
+        )
+    bank_addr, epoch, dev = pusher.gemm_args(parts == "all")
     if parts != "comm":
         for a, b, out, M, N, K, off, base in entries:
             _require_module("collective_gemm").ag_gemm(
                 a,
                 b,
                 out,
-                bank + off,
+                bank_addr + off,
                 pusher.flag_addr(rank, AG_FLAG_REGION) + base * 8,
                 epoch,
                 R,
@@ -304,19 +300,11 @@ def zero_gemm_rs(
     pusher = get_zero_pusher(group, R * M * N * EB, num_queues)
     if parts != "gemm":
         pusher.start()
-    bank, epoch, dev = pusher.gemm_args(parts == "all")
+    bank_addr, epoch, dev = pusher.gemm_args(parts == "all")
     stage = torch.empty((R - 1) * M, N, dtype=a.dtype, device=a.device) if R > 1 else None
-    chunk_rows = M // chunks
     if parts != "gemm" and stage is not None:
-        tiles_per_chunk = (R - 1) * (chunk_rows // tile_m) * ((N + tile_n - 1) // tile_n)
-        pusher.push(
-            stage.data_ptr(),
-            M * N * EB,
-            chunk_rows * N * EB,
-            chunks,
-            rank * M * N * EB,
-            RS_FLAG_REGION,
-            counter_add=tiles_per_chunk if parts == "all" else 0,
+        launch(
+            pusher, {0: stage.data_ptr()}, _rs_plan, ((M, N, chunks, 0, 0),), tile_m, tile_n, parts == "all"
         )
     if parts != "comm":
         args = (
@@ -324,7 +312,7 @@ def zero_gemm_rs(
             b,
             out,
             stage,
-            bank,
+            bank_addr,
             pusher.flag_addr(rank, RS_FLAG_REGION),
             pusher.counters(chunks).data_ptr() if parts == "all" else 0,
             epoch,
@@ -394,23 +382,11 @@ def zero_gemm_rs_group(
     pusher = get_zero_pusher(group, bank_bytes, num_queues)
     if parts != "gemm":
         pusher.start()
-    bank, epoch, dev = pusher.gemm_args(parts == "all")
+    bank_addr, epoch, dev = pusher.gemm_args(parts == "all")
     if parts != "gemm" and R > 1:
-        for slot, e in enumerate(entries):
-            chunk_rows = e["M"] // e["ch"]
-            pusher.push(
-                e["stage"].data_ptr(),
-                e["M"] * e["N"] * EB,
-                chunk_rows * e["N"] * EB,
-                e["ch"],
-                e["off"] + rank * e["M"] * e["N"] * EB,
-                RS_FLAG_REGION,
-                counter_add=(R - 1) * (chunk_rows // tile_m) * -(-e["N"] // tile_n) if parts == "all" else 0,
-                flag_chunk=e["base"],
-                chain=slot > 0,
-                counter_slot=slot,
-                signal=slot == len(entries) - 1,
-            )
+        spec = tuple((e["M"], e["N"], e["ch"], e["off"], e["base"]) for e in entries)
+        bufs = {slot: e["stage"].data_ptr() for slot, e in enumerate(entries)}
+        launch(pusher, bufs, _rs_plan, spec, tile_m, tile_n, parts == "all")
     if parts != "comm":
         mod = _require_module("collective_gemm")
         for slot, e in enumerate(entries):
@@ -419,7 +395,7 @@ def zero_gemm_rs_group(
                 e["b"],
                 e["out"],
                 e["stage"],
-                bank + e["off"],
+                bank_addr + e["off"],
                 pusher.flag_addr(rank, RS_FLAG_REGION) + e["base"] * 8,
                 pusher.counters(e["ch"], slot).data_ptr() if parts == "all" else 0,
                 epoch,
@@ -503,28 +479,14 @@ def zero_a2a_gemm(
     pusher = get_zero_pusher(group, R * M * K * EB, num_queues)
     if parts != "gemm":
         pusher.start()
-    bank, epoch, dev = pusher.gemm_args(parts == "all")
-    if parts != "gemm":
-        block = M * K * EB
-        pusher.push(
-            0,
-            0,
-            block // chunks if even else tile[0] * K * EB,
-            chunks,
-            rank * block,
-            A2A_GEMM_FLAG_REGION,
-            srcs=[a.data_ptr() + p * block for p in pusher.peers],
-            blocks=0 if even else blocks,
-            # the receiver p sees this rank at offset (rank - p) % R, needed first by its chunks c
-            # with c % (R - 1) == that offset - 1
-            order_rot=[(rank - p) % R - 1 for p in pusher.peers] if stagger else None,
-        )
+        launch(pusher, {0: a.data_ptr()}, _a2a_plan, M, K, chunks, tile[0], bool(stagger), parts == "all")
+    bank_addr, epoch, dev = pusher.gemm_args(parts == "all")
     if parts != "comm":
         _require_module("collective_gemm").a2a_gemm(
             a,
             b,
             out,
-            bank,
+            bank_addr,
             pusher.flag_addr(rank, A2A_GEMM_FLAG_REGION),
             epoch,
             R,
@@ -590,7 +552,7 @@ def zero_gemm_a2a(
     pusher = get_zero_pusher(group, (R - 1) * M * N * EB, num_queues)
     if parts != "gemm":
         pusher.start()
-    bank, epoch, dev = pusher.gemm_args(parts == "all")
+    _, epoch, dev = pusher.gemm_args(parts == "all")
     # gfx1250: the receivers pull (an engine reads a peer at link speed there). gfx950: an engine reads a
     # peer slowly and the reads slow the GEMMs beside them, so the senders push and the receivers copy
     # out of their own banks (two copies, the second local).
@@ -604,40 +566,11 @@ def zero_gemm_a2a(
         # peer d's columns at slot (d - rank - 1) % R of the bank; peers read it until they finish this call
         # (gfx1250 waiting: bank 0, the kernel picks the call's)
         stage = pusher.ws.bank(0 if dev else pusher.epoch, (R - 1) * M, N)
-    block, chunk_bytes = M * N * EB, M // chunks * N * EB
     if parts != "gemm" and stage is not None:
         tiles_per_chunk = (R - 1) * (M // chunks // tile_m) * ((N + tile_n - 1) // tile_n)
         gate = tiles_per_chunk if parts == "all" else 0
-        if push:
-            pusher.push(
-                0,
-                0,
-                chunk_bytes,
-                chunks,
-                0,
-                GEMM_A2A_FLAG_REGION,
-                counter_add=gate,
-                srcs=[stage.data_ptr() + j * block for j in range(R - 1)],
-                dst_offs=[(rank - p - 1) % R * block for p in pusher.peers],
-                defer=True,
-            )
-            pusher.pull(
-                chunk_bytes,
-                chunks,
-                [pusher.call_bank(rank) + j * block for j in range(R - 1)],
-                [out.data_ptr() + p * block for p in pusher.peers],
-                GEMM_A2A_FLAG_REGION,
-                local=True,
-            )
-        else:
-            pusher.notify(chunks, GEMM_A2A_FLAG_REGION, gate, defer=True)
-            pusher.pull(
-                chunk_bytes,
-                chunks,
-                [pusher.call_bank(p) + (rank - p - 1) % R * block for p in pusher.peers],
-                [out.data_ptr() + p * block for p in pusher.peers],
-                GEMM_A2A_FLAG_REGION,
-            )
+        bufs = {"out": out.data_ptr(), "stage": stage.data_ptr()}
+        launch(pusher, bufs, _gemm_a2a_plan, M, N, chunks, gate, push)
     if parts != "comm":
         _require_module("collective_gemm").gemm_a2a(
             a,
@@ -656,3 +589,152 @@ def zero_gemm_a2a(
     if parts != "gemm":
         pusher.join()
     return out
+
+
+# ---- the plans of the collective GEMMs' posts (primus_zero.collective.plan) ----
+
+
+def _ag_plan(r: int, R: int, entries: tuple, chunks: int, wait: bool) -> Plan:
+    """``zero_ag_gemm(_group)``: per op ``i`` (``entries[i] = (M, K, bank offset, first flag chunk)``, rows
+    from buffer ``i``) each chunk of rank ``r``'s rows to every peer's bank, chained after the first op;
+    ``wait``: the GEMM tiles of a chunk of rank ``src``'s rows wait for its flag and read it from the bank."""
+    plan = Plan(r, R)
+    for i, (M, K, off, base) in enumerate(entries):
+        cb = M // chunks * K * EB
+        plan.push(
+            src=buf(i, r),
+            src_peer_stride=0,
+            chunk_bytes=cb,
+            chunks=chunks,
+            dst_off=off + r * M * K * EB,
+            region=AG_FLAG_REGION,
+            flag_chunk=base,
+            chain=i > 0,
+            signal=i == len(entries) - 1,
+        )
+        if wait:
+            for c in range(chunks):
+                for src in plan.peers:
+                    plan.step(
+                        f"ag_gemm {i} tiles of rank {src}'s chunk {c}",
+                        waits=[flag(r, AG_FLAG_REGION, src * MAX_CHUNKS + base + c)],
+                        reads=[(bank(r, off + src * M * K * EB + c * cb), cb)],
+                    )
+    return plan
+
+
+def _rs_plan(r: int, R: int, entries: tuple, tile_m: int, tile_n: int, wait: bool) -> Plan:
+    """``zero_gemm_rs(_group)``: per op ``slot`` (``entries[slot] = (M, N, chunks, bank offset, first flag
+    chunk)``, peer partials staged in buffer ``slot``) each row chunk of every peer's partial to that peer's
+    bank, chained after the first op; ``wait``: once the GEMM's peer tiles of the chunk have bumped its
+    counter (set ``slot``), and the own tiles of a chunk wait for each peer's partial and read it."""
+    plan = Plan(r, R)
+    for slot, (M, N, ch, off, base) in enumerate(entries):
+        cr = M // ch
+        cb = cr * N * EB
+        plan.push(
+            src=buf(slot, r),
+            src_peer_stride=M * N * EB,
+            chunk_bytes=cb,
+            chunks=ch,
+            dst_off=off + r * M * N * EB,
+            region=RS_FLAG_REGION,
+            counter_add=(R - 1) * (cr // tile_m) * -(-N // tile_n) if wait else 0,
+            flag_chunk=base,
+            chain=slot > 0,
+            counter_slot=slot,
+            signal=slot == len(entries) - 1,
+        )
+        if wait:
+            for c in range(ch):
+                plan.step(
+                    f"gemm_rs {slot} peer tiles of chunk {c}",
+                    writes=[(buf(slot, r, j * M * N * EB + c * cb), cb) for j in range(R - 1)],
+                    produces=[counter(r, ch, slot) + 8 * c],
+                )
+                for src in plan.peers:
+                    plan.step(
+                        f"gemm_rs {slot} own tiles of chunk {c}, rank {src}'s partial",
+                        waits=[flag(r, RS_FLAG_REGION, src * MAX_CHUNKS + base + c)],
+                        reads=[(bank(r, off + src * M * N * EB + c * cb), cb)],
+                    )
+    return plan
+
+
+def _a2a_plan(r: int, R: int, M: int, K: int, chunks: int, tile_m: int, stagger: bool, wait: bool) -> Plan:
+    """``zero_a2a_gemm``: row block ``p`` of ``a`` (buffer 0) to peer ``p``'s bank in ``chunks`` pieces (whole
+    ``tile_m`` blocks each, uneven when they do not split evenly; ``stagger``: each link's pieces in the
+    receiver's order of need); ``wait``: the GEMM tiles of a chunk wait for each peer's piece and read it."""
+    plan = Plan(r, R)
+    block, blocks = M * K * EB, M // tile_m
+    even = blocks % chunks == 0
+    cb = block // chunks if even else tile_m * K * EB
+    plan.push(
+        src=0,
+        src_peer_stride=0,
+        chunk_bytes=cb,
+        chunks=chunks,
+        dst_off=r * block,
+        region=A2A_GEMM_FLAG_REGION,
+        srcs=[buf(0, r, p * block) for p in plan.peers],
+        blocks=0 if even else blocks,
+        # the receiver p sees this rank at offset (r - p) % R, needed first by its chunks c with
+        # c % (R - 1) == that offset - 1
+        order_rot=[(r - p) % R - 1 for p in plan.peers] if stagger else None,
+    )
+    if wait:
+        for c in range(chunks):
+            if even:
+                off, size = c * cb, cb
+            else:
+                b0, b1 = -(-c * blocks // chunks), -(-(c + 1) * blocks // chunks)
+                off, size = b0 * cb, (b1 - b0) * cb
+            for src in plan.peers:
+                plan.step(
+                    f"a2a_gemm tiles of chunk {c}, rank {src}'s columns",
+                    waits=[flag(r, A2A_GEMM_FLAG_REGION, src * MAX_CHUNKS + c)],
+                    reads=[(bank(r, src * block + off), size)],
+                )
+    return plan
+
+
+def _gemm_a2a_plan(r: int, R: int, M: int, N: int, chunks: int, gate: int, push: bool) -> Plan:
+    """``zero_gemm_a2a``: once the GEMM's tiles have bumped a row chunk's counter by ``gate`` (0: at once),
+    gfx1250 raises the chunk's flag on every peer and each receiver pulls the piece from the sender's bank
+    (where the GEMM staged it) into ``out``; ``push`` (gfx950) pushes the piece from buffer ``stage`` into
+    the receiver's bank, which the receiver copies into ``out``."""
+    plan = Plan(r, R)
+    peers = plan.peers
+    block, cb = M * N * EB, M // chunks * N * EB
+    dsts = [buf("out", r, p * block) for p in peers]
+    if push:
+        plan.push(
+            src=0,
+            src_peer_stride=0,
+            chunk_bytes=cb,
+            chunks=chunks,
+            dst_off=0,
+            region=GEMM_A2A_FLAG_REGION,
+            counter_add=gate,
+            srcs=[buf("stage", r, j * block) for j in range(R - 1)],
+            dst_offs=[(r - p - 1) % R * block for p in peers],
+            defer=True,
+        )
+        srcs = [bank(r, j * block) for j in range(R - 1)]
+        plan.pull(
+            chunk_bytes=cb, chunks=chunks, srcs=srcs, dsts=dsts, region=GEMM_A2A_FLAG_REGION, local=True
+        )
+        staged = [buf("stage", r, j * block) for j in range(R - 1)]
+    else:
+        plan.notify(chunks=chunks, region=GEMM_A2A_FLAG_REGION, counter_add=gate, defer=True)
+        srcs = [bank(p, (r - p - 1) % R * block) for p in peers]
+        plan.pull(chunk_bytes=cb, chunks=chunks, srcs=srcs, dsts=dsts, region=GEMM_A2A_FLAG_REGION)
+        staged = [bank(r, j * block) for j in range(R - 1)]
+    if gate:
+        for c in range(chunks):
+            plan.step(
+                f"gemm_a2a tiles of chunk {c}",
+                writes=[(s + c * cb, cb) for s in staged],
+                produces=[counter(r, chunks) + 8 * c],
+            )
+    return plan

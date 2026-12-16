@@ -38,6 +38,7 @@ from primus_zero.runtime import SymmetricMemory, envs
 from primus_zero.runtime.extension import arch as _arch
 from primus_zero.runtime.extension import require as _require_module
 
+from .plan import Plan, bank, buf, flag, launch, piece
 from .pusher import get_zero_pusher
 from .workspace import COLLECTIVES_FLAG_REGION, MAX_CHUNKS
 
@@ -83,14 +84,9 @@ def _slot(owner: int, src: int, R: int) -> int:
     return (src - owner - 1) % R
 
 
-def _flag(pusher, owner: int, sub: int, src: int = 0) -> int:
-    """Address of ``src``'s piece-0 flag of sub-region ``sub`` in ``owner``'s heap (piece c: + 8 c)."""
-    return pusher.flag_addr(owner, COLLECTIVES_FLAG_REGION) + (sub + src * MAX_CHUNKS) * 8
-
-
-def _ready(pusher, owner: int, src: int) -> int:
-    """Address of ``src``'s piece-0 READY flag in ``owner``'s heap (piece c: + 8 c)."""
-    return _flag(pusher, owner, READY_SUB, src)
+def _flag(owner: int, sub: int, src: int):
+    """``src``'s piece-0 flag of sub-region ``sub`` in ``owner``'s heap (piece c: + 8 c); READY_SUB: READY."""
+    return flag(owner, COLLECTIVES_FLAG_REGION, sub + src * MAX_CHUNKS)
 
 
 def default_chunks(per_peer_bytes: int) -> int:
@@ -183,9 +179,8 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
         out = _out(out, (R * x.shape[0], *x.shape[1:]), x, name)
         M = _nbytes(x)
     xp, op = x.data_ptr(), out.data_ptr()
-
-    def src_of(d):  # this rank's block for rank d
-        return xp + (d * M if blocks_in else 0)
+    # the own block moves unless x already is out's (the same on every rank, SPMD)
+    own = xp + (rank * M if blocks_in else 0) != op + rank * M
 
     # small blocks: the one-hop path's READY round trip costs more than the receiver's copy out of the bank
     peer_out = _symmetric(group, out) if R > 1 and M > ONE_HOP_MIN_BYTES else None
@@ -196,17 +191,9 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
         chunks = _chunks(chunks or 1, M)
         pusher = get_zero_pusher(group, 1, num_queues)
         pusher.start()
-        peers = pusher.peers
-        # READY: no copy, but one piece per chunk (empty pieces are skipped with their fences)
-        send = [[0, 0, chunks * PIECE_ALIGN, 0, 0, 1, *[_ready(pusher, p, rank) for p in peers]]]
-        send += [
-            [src_of(p), peer_out[p] + rank * M, M, _ready(pusher, rank, p), 8, 0, _flag(pusher, p, sub, rank)]
-            for p in peers
-        ]
-        if src_of(rank) != op + rank * M:
-            send.append([src_of(rank), op + rank * M, M, 0, 0, 0])
-        recv = [[0, 0, M, _flag(pusher, rank, sub, p), 8, 1] for p in peers]
-        pusher.xfers(chunks, send, recv)
+        bufs = {"x": xp, "out": op}
+        bufs.update({("out", p): peer_out[p] for p in pusher.peers})
+        launch(pusher, bufs, _one_hop_plan, M, chunks, sub, blocks_in, own)
         pusher.join()
         return out
     cap = _bank_cap()
@@ -216,46 +203,70 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
         bank_need = S if (mode == "pull" and not blocks_in) else (R - 1) * S
         pusher = get_zero_pusher(group, max(bank_need, 1), num_queues)
         pusher.start()
-        peers = pusher.peers
-        bank = pusher.call_bank
-        if mode == "push":
-            send = [
-                [src_of(p) + s0, bank(p) + _slot(p, rank, R) * S, b, 0, 0, 0, _flag(pusher, p, sub, rank)]
-                for p in peers
-            ]
-            recv = [
-                [bank(rank) + _slot(rank, p, R) * S, op + p * M + s0, b, _flag(pusher, rank, sub, p), 8, 0]
-                for p in peers
-            ]
-        elif not blocks_in:  # pull all-gather: x once into this rank's bank, every peer told
-            send = (
-                [[xp + s0, bank(rank), b, 0, 0, 0, *[_flag(pusher, p, sub, rank) for p in peers]]]
-                if peers
-                else []
-            )
-            recv = [[bank(p), op + p * M + s0, b, _flag(pusher, rank, sub, p), 8, 0] for p in peers]
-        else:  # pull all-to-all: block p into this rank's bank slot p, peer p told
-            send = [
-                [
-                    src_of(p) + s0,
-                    bank(rank) + _slot(rank, p, R) * S,
-                    b,
-                    0,
-                    0,
-                    0,
-                    _flag(pusher, p, sub, rank),
-                ]
-                for p in peers
-            ]
-            recv = [
-                [bank(p) + _slot(p, rank, R) * S, op + p * M + s0, b, _flag(pusher, rank, sub, p), 8, 0]
-                for p in peers
-            ]
-        if src_of(rank) != op + rank * M:
-            send.append([src_of(rank) + s0, op + rank * M + s0, b, 0, 0, 0])
-        pusher.xfers(_chunks(chunks, b), send, recv)
+        launch(
+            pusher,
+            {"x": xp + s0, "out": op + s0},
+            _bank_plan,
+            M,
+            b,
+            _chunks(chunks, b),
+            mode,
+            sub,
+            blocks_in,
+            own,
+        )
         pusher.join()
     return out
+
+
+def _one_hop_plan(r: int, R: int, M: int, chunks: int, sub: int, blocks_in: bool, own: bool) -> Plan:
+    """The one-hop all-gather / all-to-all of rank ``r``: every peer's engines write their blocks straight
+    into ``r``'s ``out`` once ``r``'s engines have raised READY (``r`` entered the call)."""
+    plan = Plan(r, R)
+
+    def x(d):  # r's block for rank d
+        return buf("x", r, d * M if blocks_in else 0)
+
+    # READY: no copy, but one piece per chunk (empty pieces are skipped with their fences)
+    send = [[0, 0, chunks * PIECE_ALIGN, 0, 0, 1, *[_flag(p, READY_SUB, r) for p in plan.peers]]]
+    send += [
+        [x(p), buf("out", p, r * M), M, _flag(r, READY_SUB, p), 8, 0, _flag(p, sub, r)] for p in plan.peers
+    ]
+    if own:
+        send.append([x(r), buf("out", r, r * M), M, 0, 0, 0])
+    recv = [[0, 0, M, _flag(r, sub, p), 8, 1] for p in plan.peers]
+    plan.xfers(chunks, send, recv)
+    return plan
+
+
+def _bank_plan(
+    r: int, R: int, M: int, b: int, chunks: int, mode: str, sub: int, blocks_in: bool, own: bool
+) -> Plan:
+    """One segment (``b`` bytes per block, buffers at the segment) of the two-hop all-gather / all-to-all
+    of rank ``r``."""
+    plan = Plan(r, R)
+    S = _align(b, PIECE_ALIGN)
+
+    def x(d):
+        return buf("x", r, d * M if blocks_in else 0)
+
+    def out(d):
+        return buf("out", r, d * M)
+
+    peers = plan.peers
+    if mode == "push":
+        send = [[x(p), bank(p, _slot(p, r, R) * S), b, 0, 0, 0, _flag(p, sub, r)] for p in peers]
+        recv = [[bank(r, _slot(r, p, R) * S), out(p), b, _flag(r, sub, p), 8, 0] for p in peers]
+    elif not blocks_in:  # pull all-gather: x once into this rank's bank, every peer told
+        send = [[x(r), bank(r), b, 0, 0, 0, *[_flag(p, sub, r) for p in peers]]] if peers else []
+        recv = [[bank(p), out(p), b, _flag(r, sub, p), 8, 0] for p in peers]
+    else:  # pull all-to-all: block p into this rank's bank slot p, peer p told
+        send = [[x(p), bank(r, _slot(r, p, R) * S), b, 0, 0, 0, _flag(p, sub, r)] for p in peers]
+        recv = [[bank(p, _slot(p, r, R) * S), out(p), b, _flag(r, sub, p), 8, 0] for p in peers]
+    if own:
+        send.append([x(r), out(r), b, 0, 0, 0])
+    plan.xfers(chunks, send, recv)
+    return plan
 
 
 def zero_all_gather(
@@ -319,7 +330,7 @@ def zero_reduce_scatter(
     if R == 1:
         pusher = get_zero_pusher(group, 1, num_queues)
         pusher.start()
-        pusher.xfers(1, [[xp, out.data_ptr(), B, 0, 0, 0]], [])
+        launch(pusher, {"x": xp, "out": out.data_ptr()}, _local_copy_plan, B)
         pusher.join()
         return out
     module = _require_module()
@@ -330,24 +341,12 @@ def zero_reduce_scatter(
         pusher = get_zero_pusher(group, (R - 1) * S, num_queues)
         pusher.start()
         c = _chunks(chunks, b)
-        send = [
-            [
-                xp + p * B + s0,
-                pusher.call_bank(p) + _slot(p, rank, R) * S,
-                b,
-                0,
-                0,
-                0,
-                _flag(pusher, p, RS_SUB, rank),
-            ]
-            for p in pusher.peers
-        ]
-        pusher.xfers(c, send, [])
+        launch(pusher, {"x": xp + s0}, _rs_plan, B, b, c)
         module.reduce(
             xp + rank * B + s0,
             pusher.call_bank(rank),
             flat[s0 // eb : (s0 + b) // eb],
-            _flag(pusher, rank, RS_SUB),
+            pusher.flag_addr(rank, COLLECTIVES_FLAG_REGION) + RS_SUB * 8,
             pusher.call_epoch(),
             S,
             R,
@@ -358,3 +357,30 @@ def zero_reduce_scatter(
         )
         pusher.join()
     return out
+
+
+def _local_copy_plan(r: int, R: int, nbytes: int) -> Plan:
+    plan = Plan(r, R)
+    plan.xfers(1, [[buf("x", r), buf("out", r), nbytes, 0, 0, 0]], [])
+    return plan
+
+
+def _rs_plan(r: int, R: int, B: int, b: int, chunks: int) -> Plan:
+    """One segment (``b`` bytes per block, ``x`` at the segment) of the reduce-scatter of rank ``r``: its
+    block for every peer into that peer's bank slot, and the reduce reading the peers' slots."""
+    plan = Plan(r, R)
+    S = _align(b, PIECE_ALIGN)
+    send = [
+        [buf("x", r, p * B), bank(p, _slot(p, r, R) * S), b, 0, 0, 0, _flag(p, RS_SUB, r)] for p in plan.peers
+    ]
+    plan.xfers(chunks, send, [])
+    for src in plan.peers:
+        for c in range(chunks):
+            off, size = piece(b, chunks, c)
+            if size:
+                plan.step(
+                    f"reduce of rank {src}'s piece {c}",
+                    waits=[_flag(r, RS_SUB, src) + 8 * c],
+                    reads=[(bank(r, _slot(r, src, R) * S + off), size)],
+                )
+    return plan

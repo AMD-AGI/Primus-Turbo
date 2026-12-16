@@ -93,6 +93,8 @@ class ZeroPusher:
         # call's join zeroes the sets the call used (_call_counters), so a target is one call's bumps.
         self._counters: dict = {}
         self._call_counters: dict = {}
+        # (describe, args, bank_variant) -> a plan's posts resolved on this pusher (plan.launch)
+        self.plans: dict = {}
 
     def _engines(self):
         """gfx950: (the even engine KFD recommends for the link to each peer, the number of even engines,
@@ -142,6 +144,10 @@ class ZeroPusher:
         """``rank``'s bank of the current call as the posts, reduces and GEMMs take it: bank 0 marked ``BANKED``
         (``device``: the kernels pick the bank by the device epoch), else the host epoch's."""
         return self.ws.bank_addr(rank, 0) | BANKED if self.device else self.ws.bank_addr(rank, self._epoch)
+
+    def bank_variant(self) -> int:
+        """Which banks ``call_bank`` gives for the current call: 2 when ``device``, else the epoch's parity."""
+        return 2 if self.device else self._epoch & 1
 
     def call_epoch(self) -> int:
         """The current call's epoch as the posts and reduces take it (flag value, poll reference): 0
