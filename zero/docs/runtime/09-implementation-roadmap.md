@@ -218,7 +218,7 @@
     - reset 之后 GPU 0 在纯 torch 的 clone/compare 里也有随机字节错误，所以之后的验证都在 GPU 3、2、1 上（3 卡）。collective GEMM 的基准用 2 卡，因为模型头数不能被 3 整除。
     - CP=0、CP=1、CP=1 + RS=7 三种模式的正确性测试全过。
     - gfx950 能编译；与 HEAD 的 ISA 只差 kernel 参数偏移和分支布局，没有新增访存指令。EP 代码没改。
-  - 已知问题（与本改动无关）：`test_zero_collective_gemm_gfx1250` 的 `zero_gemm_rs` 偶发结果错误。3 卡 CP=0 各跑 20 次：HEAD 19/20，新代码 20/20；新代码在验证里也遇到过一次，同样约 10 万个元素超差。待单独查。
+  - 已知问题（与本改动无关）：`test_zero_collective_gemm_gfx1250` 的 `zero_gemm_rs` 偶发结果错误。3 卡 CP=0 各跑 20 次：HEAD 19/20，新代码 20/20；新代码在验证里也遇到过一次，同样约 10 万个元素超差。后来查明不是 Zero 的问题，见下面的"`zero_gemm_rs` 偶发错误"。
   - P3 退出条件"主机侧不再持有 epoch"按上面的方式部分满足：capture 之后主机不再持有，但 eager 路径保留主机值，否则单算子会退化。
 - **计划构建器**（`primus_zero.collective.plan`。设计和差别见 06 §4.4 "现状"，检查见 06 §6.5 "现状"）：
   - 范围：AG/RS/A2A collective 和 4 个 collective GEMM，每个算子一个 describe 函数。计划按形状为全组建一次，检查后缓存。launch 调用原来的 pusher 投递，packet 不变。
@@ -242,7 +242,18 @@
     - `retain`（join 仍是同步的）；
     - 跨调用的复用由 epoch 和 join 保证，计划不检查；
     - 全局计划缓存没有上限，形状多的话会一直增长。
-- 接下来：IB；查 `zero_gemm_rs` 的偶发错误。
+- **`zero_gemm_rs` 偶发错误：错的是测试的 torch 参考值，平台的 GEMM 当时不可靠**（结果在 `results/mi455x-20261216/gemm_rs_flake`）：
+  - 复现：把 back-to-back 的 AG/RS 序列在一个进程里重复 300 次，4 卡约一分钟就会出现几次"错误"。
+  - 每一次都是参考值错了，Zero 的输出是对的：
+    - AG：bank 里收到的数据和输入逐字相同，用 bank 快照乘 b 重算，与 Zero 的输出一致；每次失败都伴随"同一个参考值连算两次结果不同"。
+    - RS：出错时重新算参考值，第二次与第一次相差 12–15 万个元素，Zero 的输出与第二次完全一致。
+  - 不用 Zero 也能复现：
+    - 单进程 torch fp32 GEMM 连算两次，偶尔结果不同，最大误差 3–6，按 32 行成块；
+    - 4 卡并发时进程频繁因 GPU 页错误（`HSA_STATUS_ERROR_MEMORY_FAULT`）崩溃，4 张卡都有；
+    - 只做显存拷贝和比较、不做 GEMM，则没有错误。
+    - 是硬件还是 gfx1250 上的 BLAS 库没有确定。同一天早些时候的验证和 A/B 没有遇到，问题时有时无。
+  - 影响：平台修好之前，拿 torch GEMM 做参考值的正确性测试可能误报，Zero 自己的 GEMM 也可能受影响（这次没观察到）。在这台机器上的结论要先复核平台状态。
+- 接下来：IB/INDIRECT 不做——现有算子每次调用的包数大概率不到 E11 的几百个包门槛，用了反而首包多约 1.9 µs。
 
 ## P4 · 研究原型（按 P0 的结论选择）
 

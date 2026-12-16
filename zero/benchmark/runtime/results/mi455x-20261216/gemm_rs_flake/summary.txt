@@ -1,0 +1,45 @@
+# The intermittent zero_gemm_rs failures of test_zero_collective_gemm_gfx1250 (09, P3c known issue), 4 GPUs,
+# e15-02, 2026-12-16 after the plan builder (1b64cb9b). Every failure examined was the test's torch reference
+# being wrong; Zero's output was right each time. The platform's GEMMs were unreliable at the time, without Zero.
+
+# Earlier signatures: HEAD 3 ranks, back-to-back call 7 (rs, M=N=K=2048, chunks=2), 103723 elements out of
+# tolerance; val_cp0 of the device epoch, rank 2, M=8192 N=512 K=2048 call 0, 103829 elements.
+
+# 1. Zero, the back-to-back AG/RS sequence repeated (scripts/flake_rs.py <seqs> <snap>, 4 ranks, CP=0)
+#    300 sequences x 12 calls take about a minute and show a few "wrong" outputs per run.
+#    AG, snap=1 (bank copied after the join): the bank rows equal the inputs, and bank @ b equals Zero's
+#      output at every wrong element (1774/1774, 8355/8355, 2879/2879): the reference A @ b was wrong.
+#    AG, the reference computed twice: every AG failure came with the two references differing
+#      (e.g. 24336 elements, rows 1584..2463; 161280 elements, rows 0..1535; 512 elements, rows 7136..7151).
+#    RS, the reference computed again on a failure:
+#      rank 1 seq 25 call 1: 125380 wrong; the second reference differs from the first at 155488 elements;
+#        the output is wrong against the second at 0
+#      rank 0 seq 62 call 5: 98944 wrong; second reference differs at 122624; output wrong against it at 0
+#    BARRIER=1 (a barrier before the checks) did not remove the failures.
+#    Runs also ended in HSA_STATUS_ERROR_MEMORY_FAULT (GPU page faults, see 3).
+
+# 2. No Zero
+#    scripts/flake_mm.py 2000 (4 GPUs, whole vs four row slices, 1e-3): first run clean on all 4; rerun an hour
+#      later: 3 of 4 processes MEMORY_FAULT, GPU 2 one wrong product (3557 elements, max diff 3.85, rows
+#      1760..2415); a third run clean.
+#    scripts/flake_sdma.py <gpu> <iters> 0 (one process, no copies; the product computed twice, exact compare):
+#      GPU 0, 1500 iters: one pair differing (45616 elements, rows 32..1535); GPU 0, 3000 iters x 3 runs:
+#      MEMORY_FAULT each time; GPUs 1-3, 3000 iters each, one at a time: clean.
+#      4 GPUs at once, 6000 iters: all 4 MEMORY_FAULT (logs/mm_v*.log).
+#      The same with TORCH_BLAS_PREFER_HIPBLASLT=0: GPUs 0, 2, 3 MEMORY_FAULT; GPU 1 finished with 4 differing
+#      pairs, up to 161536 elements, max diff 4.3, 32-row blocks (logs/mmr_v*.log). Whether this torch build
+#      honours the variable was not checked.
+#    scripts/flake_copy.py <gpu> 400 (4 GPUs at once, 256 MiB clone + compare, no GEMM): no byte errors
+#      (logs/cp_v*.log).
+#    flake_sdma.py with traffic (the other three GPUs copying into GPU 0 through SDMA): no differing pair in
+#      1500 iters; traffic is not what triggers it.
+
+# 3. dmesg: 23 "no-retry page fault" by the end, on all four GPUs (0001:01 GPU 0 most, 0002:01 GPU 1,
+#    0003:01 GPU 2, 0004:01 GPU 3), each from a python3 process: UTCL2 client TCP (CU memory accesses),
+#    PERMISSION_FAULTS 0x3, MAPPING_ERROR 0. No GPU reset, no ring timeout. The logs' GPU HANG ANALYSIS shows
+#    the queue's current dispatch (grid 16384, workgroup 128, 13312 bytes of LDS). Corrected errors in the gfx
+#    block of GPU 1 were logged earlier the same day (2304 s and 2456 s of uptime, 267 in total).
+
+# Not determined: hardware or the gfx1250 BLAS libraries. The failures need GEMM work; plain copies are clean.
+# Until the platform is fixed, correctness tests that take a torch GEMM as reference can fail spuriously, and
+# Zero's own GEMM may be hit as well (not observed here).
