@@ -343,6 +343,19 @@ Signal = { addr (64-bit word, own cache line), owner GPU, producers: CU | SDMA, 
   - 4 个队列时两种布局没有差别。
   - 所以 signal 池按生产者分成两段：原子段每个 signal 一条 cache line，FENCE 段紧排。
 - **消费者看到信号后必须 acquire 再读数据**（§5，E15）。CU 侧的 `wait_acquire` 把自旋和 acquire 绑在一起；FlyDSL、Triton 的 kernel 按同样的内存约定实现。
+- **现状（2026-12-15 审计，gfx1250）**：除 64 位和 EP 到达字的布局以外，上面的规则现有代码都已满足，没有另建 Signal 类型【源码】：
+
+  | 信号 | 写端 | 读端 | 宽度与回绕 | 布局 |
+  | --- | --- | --- | --- | --- |
+  | collective flag（int64 槽，`src·64 + chunk`） | SDMA FENCE，写到读端 | SDMA POLL `≥`；CU `spin_until_ge` 后 `acquire_from_engines` | FENCE 只写低 32 位；binding 检查 epoch < 2^32 | 紧排 |
+  | collective GEMM tile 计数（int64） | CU：tile 用 system scope 写，`wait_mem_all` 等写完成后 `atomic_add_sys` | SDMA POLL `≥`（12-13 起） | POLL 只比低 32 位；回绕前整组重新开始（`pusher._gate`） | 紧排，一个 GEMM 一组 |
+  | poster 的 done（uint32） | SDMA FENCE / CU store | join kernel 处理回绕的 `reached()`；CP join 用 `hipStreamWaitValue32 ≥` | CP join 到 2^30 重新编号（04 R8） | 每个队列一个 |
+  | EP 到达字（uint64，`arrive[rank][queue]`） | SDMA ATOMIC add64 | CU `≥`，越过目标则 trap | 64 位 | **紧排**（8 B 间隔） |
+  | EP combine 到达字（uint32） | SDMA FENCE（cseq 低 32 位） | CU 带回绕处理的 `≥`，然后 acquire | 有符号差比较 | 紧排 |
+
+  - **没做到的只有"全部 64 位"**：SDMA 的 POLL 只能比较 32 位，所以凡是由 SDMA 等待的信号，都要靠主机检查上限、整组重新开始或处理回绕来兜底，现在每一处都有兜底。改成 64 位要把 SDMA 等待换成 WS 拷贝的 wait 段（E17）或 POLL_MEM_64B（未测），这会改动 collective GEMM 的门控包，换来的只是去掉一个已有检查的上限，暂不做。
+  - EP 到达字由 SDMA 原子写，却是紧排的，和 E14 的建议（原子写的独占 cache line）不一致。每个字每次 dispatch 只加一次，E14 测的是每秒信号吞吐，所以对 EP 是否有影响【未知】；这部分代码和 gfx950 共用，没改。
+  - 统一成一个 Signal 类型是纯重构，行为不变，还要动和 gfx950 共用的 EP 代码，所以没做。
 
 ### 6.2 各类依赖由谁执行
 
