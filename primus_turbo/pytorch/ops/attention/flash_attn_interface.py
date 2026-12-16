@@ -735,6 +735,7 @@ class TritonFlashAttnFunc(torch.autograd.Function):
             int(ctx.window_size[1]),
             alibi_slopes,
             ctx.use_fp8,
+            None,
         )
 
         return dq, dk, dv, None, None, None, None, None, None, None, None, None, None
