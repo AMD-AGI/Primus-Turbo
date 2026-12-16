@@ -27,6 +27,10 @@ from tests.pytorch.test_utils import compute_snr
 # loosen timeout for this test to avoid timeout failures
 common_distributed.TIMEOUT_DEFAULT = 600
 
+# FP8 attention scales q, k and v per block of 64 tokens after the all-to-all (block_scaling_node), so
+# the FP8 path needs every global length to be a multiple of 64.
+FP8_BLOCK = 64
+
 # q != kv (joint text + image keys): both lengths divisible by every Ulysses degree
 test_cases_q_ne_kv = [
     AttnConfig(seqlen_q=2040, seqlen_kv=2072, num_head_q=16, num_head_kv=16, head_dim_qk=128, head_dim_v=128),
@@ -131,6 +135,10 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
             if causal and config.seqlen_q > config.seqlen_kv:
                 # Bottom-right causal masking leaves the first q - kv query rows with no key. That
                 # edge case has no single-GPU coverage, so it is not tested here.
+                continue
+            if fp8 and (config.seqlen_q % FP8_BLOCK or config.seqlen_kv % FP8_BLOCK):
+                # The 2040 / 2072 (Nucleus-like) config is not a multiple of 64: bf16 only. The same
+                # limit holds for the single-GPU flash_attn_fp8_func.
                 continue
             func = pt.ops.flash_attn_fp8_usp_func if fp8 else pt.ops.flash_attn_usp_func
             self.run_attn_with_cp(func, batch, config, causal, qkv_format, self.world_size, 1, device, dtype)

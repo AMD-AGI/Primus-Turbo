@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from primus_turbo.pytorch.ops.attention.usp.attention_a2a_helper import (
+    check_usp_fp8_seqlens,
     check_usp_qkv_shapes,
     get_attention_cp_a2a_helper,
 )
@@ -154,3 +155,42 @@ def test_shape_check_rejects(mutate):
 def test_shape_check_rejects_missing_group():
     with pytest.raises(ValueError, match="ulysses_group"):
         check_usp_qkv_shapes(*_qkv(), None)
+
+
+@pytest.mark.parametrize("s_q,s_kv", [(64, 64), (1024, 2048), (2048, 1024)])
+def test_fp8_seqlen_check_accepts_aligned(s_q, s_kv):
+    check_usp_fp8_seqlens(s_q, s_kv, 64)
+
+
+@pytest.mark.parametrize(
+    "s_q,s_kv,bad",
+    [(2040, 2048, "q"), (2048, 2072, "kv"), (32760, 33272, "q"), (100, 100, "q")],
+)
+def test_fp8_seqlen_check_rejects_unaligned(s_q, s_kv, bad):
+    with pytest.raises(ValueError, match=rf"global {bad} sequence length .* FP8 block size 64"):
+        check_usp_fp8_seqlens(s_q, s_kv, 64)
+
+
+class _Group:
+    """Stands in for a Ulysses group of 2 ranks; any communication on it would fail."""
+
+    def size(self):
+        return 2
+
+
+def test_fp8_usp_func_rejects_unaligned_global_length_before_communication():
+    import torch.distributed as dist
+
+    import primus_turbo.pytorch as pt
+
+    owns_group = not dist.is_initialized()
+    if owns_group:  # the ring group (None = default world) only needs a size of 1
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        # local 1020 tokens x 2 ranks = 2040 global (not a multiple of 64); kv 1056 x 2 = 2112 (aligned)
+        q, k, v = _qkv(b=1, s_q=1020, s_kv=1056, h_q=4, h_kv=4)
+        with pytest.raises(ValueError, match="global q sequence length 2040"):
+            pt.ops.flash_attn_fp8_usp_func(q, k, v, ulysses_group=_Group())
+    finally:
+        if owns_group:
+            dist.destroy_process_group()

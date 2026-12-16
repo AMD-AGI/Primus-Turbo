@@ -39,6 +39,21 @@ def check_usp_qkv_shapes(q, k, v, ulysses_group):
         raise ValueError(f"flash_attn_usp: q heads {q.shape[2]} not a multiple of kv heads {k.shape[2]}")
 
 
+def check_usp_fp8_seqlens(s, s_kv, block_size):
+    """Validate the global q / kv sequence lengths of the FP8 Ulysses path.
+
+    FP8 attention scales q, k and v per block of ``block_size`` tokens after the all-to-all, where
+    every rank holds the full sequence, so each global length (local length times the Ulysses
+    size) must be a multiple of ``block_size``. Raises before any communication.
+    """
+    for name, val in (("q", s), ("kv", s_kv)):
+        if val % block_size != 0:
+            raise ValueError(
+                f"flash_attn_fp8_usp: global {name} sequence length {val} (local length times the "
+                f"Ulysses size) is not divisible by the FP8 block size {block_size}"
+            )
+
+
 class AttentionCPA2AHelper:
     """AttentionCPA2AHelper: a helper to transpose tensor for CP A2A"""
 

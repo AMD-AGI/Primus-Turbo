@@ -31,8 +31,10 @@ from primus_turbo.pytorch.ops.attention.attention_utils import (
     block_scaling_node,
     get_p_scale,
 )
+from primus_turbo.triton.attention.attention_kernel import FIXED_BLOCK_M
 
 from .usp.attention_a2a_helper import (
+    check_usp_fp8_seqlens,
     check_usp_qkv_shapes,
     get_attention_cp_a2a_helper,
     get_attention_varlen_cp_a2a_helper,
@@ -357,6 +359,9 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
         _, s_kv, h_kv, d_v = v.shape
         s = s * n
         s_kv = s_kv * n
+        if use_fp8:
+            # block_scaling_node splits each (global, post all-to-all) length into FIXED_BLOCK_M blocks
+            check_usp_fp8_seqlens(s, s_kv, FIXED_BLOCK_M)
         # bshd only
         seq_dim = 1
         attn_helper = get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n, s_kv)
@@ -863,6 +868,10 @@ def flash_attn_fp8_usp_func(
     divisible by the Ulysses group size (``ValueError`` otherwise). The global kv is the
     rank-ordered concatenation of the local kv shards (exact for non-causal attention; causal
     needs contiguous chunks). ``ring_group`` must have size 1.
+
+    q and kv are scaled per block of 64 tokens after the all-to-all, so each global length must
+    also be a multiple of 64 (``ValueError`` otherwise, before any communication); the same limit
+    holds for the single-GPU ``flash_attn_fp8_func``.
     """
     # q/k/v are logically [b, s, h, d] in every layout; only their storage differs.
     # The A2A packing (combine_qkv_before_a2a) copies any storage into contiguous buffers.
