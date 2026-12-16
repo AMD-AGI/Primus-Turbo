@@ -29,6 +29,7 @@ from primus_turbo.flydsl.mega.gfx1250.prims import (
     ceildiv,
     copy_warp,
     ld,
+    memory_fence,
     read_clock,
     spin_timed_out,
     st,
@@ -70,6 +71,36 @@ def spin_until_flag_reaches(
         fx.rocdl.s_sleep(fx.Int32(1))
         if spin_timed_out(spin_start):
             fx.printf(message, flag_idx, flag, expected)
+            spin_start = read_clock()
+        wait_mem_all()
+        flag = ld(flag_base, flag_idx, scope=scope, dtype=fx.T.i64)
+
+
+@ASTRewriter.transform
+def spin_until_ticket(
+    flag_base: ArithValue,
+    flag_idx: fx.Int32,
+    ticket: fx.Int64,
+    scope: str,
+    rank: int,
+    tag: str,
+    tag_id: int,
+    timeouts_ptr: ArithValue,
+):
+    """Spin until an i64 flag reaches ``ticket``, and count each timeout print.
+
+    ``tag_id`` selects ``timeouts[tag_id]``. The grid and xgmi barriers keep their own prints;
+    this is for the waits added with the balance path.
+    """
+    message = f"[MEGA rank={rank} {tag}] flag wait timeout: flag_idx={{}} flag={{}} expected={{}}\n"
+    spin_start = read_clock()
+    wait_mem_all()
+    flag = ld(flag_base, flag_idx, scope=scope, dtype=fx.T.i64)
+    while flag < ticket:
+        fx.rocdl.s_sleep(fx.Int32(1))
+        if spin_timed_out(spin_start):
+            fx.printf(message, flag_idx, flag, ticket)
+            atomic_add(timeouts_ptr, fx.Int32(tag_id), fx.Int64(1), scope="agent")
             spin_start = read_clock()
         wait_mem_all()
         flag = ld(flag_base, flag_idx, scope=scope, dtype=fx.T.i64)
@@ -213,6 +244,158 @@ def dispatch_bf16_tile(
                     st(dispatch_chunk_counter_ptr, task_index, fx.Int64(0), scope="agent")
                     bank = dispatch_parity * fx.Int32(num_max_pool_blocks)
                     atomic_add(dispatch_flag_address, bank + local_expert, fx.Int64(1), scope="sys")
+
+
+@ASTRewriter.transform
+def _push_one_plane(
+    sym,
+    thread_index: fx.Int32,
+    block_dst_rank: fx.Int32,
+    chunk_index: fx.Int32,
+    rank: int,
+    num_chunks: int,
+    slots: int,
+    owned: int,
+    block_threads: int,
+    which: int,
+    nrows: int,
+    row_bytes: int,
+    src_base: ArithValue,
+    dst_base: ArithValue,
+    ready_base: ArithValue,
+    slot_expert_base: ArithValue,
+    chunk_cnt_base: ArithValue,
+    push_count_base: ArithValue,
+    push_seq: fx.Int64,
+):
+    """Copy this chunk of one weight plane into each slot this rank owns, then publish that plane.
+
+    Rows are split as evenly as ``num_chunks`` allows: the first ``nrows % num_chunks`` chunks take one
+    extra row, and a chunk with no row still counts. Every thread of the block enters the barriers.
+    """
+    assert num_chunks > 0 and owned > 0, "the push needs a destination chunk and an owned expert"
+    assert row_bytes % 16 == 0, "a weight row is whole 16-byte words"
+    assert block_threads % _WARP == 0, "a block is a whole number of copy warps"
+    nwarps = block_threads // _WARP
+    base_rows = nrows // num_chunks
+    extra = nrows % num_chunks
+    # A zero-row chunk still enters the loop once and copies nothing, so the counter add stays reached.
+    trip = base_rows + (1 if extra else 0) or 1
+    row_words = row_bytes // 4
+    for slot in range(slots):
+        expert = ld(slot_expert_base, block_dst_rank * fx.Int32(slots) + fx.Int32(slot), dtype=fx.T.i32)
+        mine = (expert >= fx.Int32(0)) & (expert // fx.Int32(owned) == fx.Int32(rank))
+        local = expert % fx.Int32(owned)
+        ahead = chunk_index < fx.Int32(extra)
+        row0 = chunk_index * fx.Int32(base_rows) + fx.arith.select(ahead, chunk_index, fx.Int32(extra))
+        rows_here = fx.Int32(base_rows) + fx.arith.select(ahead, fx.Int32(1), fx.Int32(0))
+        dst_plane = sym.map(dst_base, block_dst_rank)
+        warp = thread_index // fx.Int32(_WARP)
+        for row in range(trip):
+            # One copy warp per row. Every warp calling copy_warp on the same row writes it again.
+            mine_row = mine & (fx.Int32(row) < rows_here) & (fx.Int32(row) % fx.Int32(nwarps) == warp)
+            if mine_row:
+                at = row0 + fx.Int32(row)
+                copy_warp(
+                    dst_plane,
+                    src_base,
+                    row_bytes,
+                    dst_off=(fx.Int32(slot * nrows) + at) * fx.Int32(row_words),
+                    src_off=(local * fx.Int32(nrows) + at) * fx.Int32(row_words),
+                    load_cache_modifier=CPOL_DEVICE_STREAM,
+                    store_cache_modifier=CPOL_SYSTEM_STREAM,
+                )
+        wait_mem_all()
+        fx.gpu.barrier()
+        if thread_index == fx.Int32(0):
+            if mine:
+                counter = (block_dst_rank * fx.Int32(slots) + fx.Int32(slot)) * fx.Int32(2) + fx.Int32(which)
+                before = atomic_add(chunk_cnt_base, counter, fx.Int64(1), scope="agent")
+                if before == fx.Int64(num_chunks - 1):
+                    st(chunk_cnt_base, counter, fx.Int64(0), scope="agent")
+                    # A compile-and-run of the same launch can execute this twice. The ticket is the
+                    # generation, so a repeat must not count or publish again.
+                    ready = sym.map(ready_base, block_dst_rank)
+                    have = ld(ready, fx.Int32(slot), scope="sys", dtype=fx.T.i64)
+                    if have < push_seq:
+                        # W2 publishes its own ticket but does not count. One lent slot adds one.
+                        if which == 0:
+                            atomic_add(push_count_base, fx.Int32(0), fx.Int64(1), scope="agent")
+                        memory_fence(order="release", scope="sys")
+                        st(ready, fx.Int32(slot), push_seq, scope="sys", order="release")
+        # The next slot's copy uses the whole warp, so meet again after lane 0's atomic.
+        fx.gpu.barrier()
+
+
+@ASTRewriter.transform
+def push_slot_weights(
+    sym,
+    thread_index: fx.Int32,
+    block_dst_rank: fx.Int32,
+    chunk_index: fx.Int32,
+    rank: int,
+    num_chunks: int,
+    slots: int,
+    owned: int,
+    block_threads: int,
+    w1_rows: int,
+    w1_row_bytes: int,
+    w2_rows: int,
+    w2_row_bytes: int,
+    w1_base: ArithValue,
+    w2_base: ArithValue,
+    slot_expert_base: ArithValue,
+    w1_slots_base: ArithValue,
+    w2_slots_base: ArithValue,
+    w1_ready_base: ArithValue,
+    w2_ready_base: ArithValue,
+    chunk_cnt_base: ArithValue,
+    push_count_base: ArithValue,
+    push_seq: fx.Int64,
+):
+    """Push this chunk of W1 and then W2. The two planes do not share a chunk counter."""
+    _push_one_plane(
+        sym,
+        thread_index,
+        block_dst_rank,
+        chunk_index,
+        rank,
+        num_chunks,
+        slots,
+        owned,
+        block_threads,
+        0,
+        w1_rows,
+        w1_row_bytes,
+        w1_base,
+        w1_slots_base,
+        w1_ready_base,
+        slot_expert_base,
+        chunk_cnt_base,
+        push_count_base,
+        push_seq,
+    )
+    _push_one_plane(
+        sym,
+        thread_index,
+        block_dst_rank,
+        chunk_index,
+        rank,
+        num_chunks,
+        slots,
+        owned,
+        block_threads,
+        1,
+        w2_rows,
+        w2_row_bytes,
+        w2_base,
+        w2_slots_base,
+        w2_ready_base,
+        slot_expert_base,
+        chunk_cnt_base,
+        push_count_base,
+        push_seq,
+    )
 
 
 def _pool_row_resource(l2_ptr, pool_row, row_bytes, is_present=True):

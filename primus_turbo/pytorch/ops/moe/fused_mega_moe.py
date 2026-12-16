@@ -46,11 +46,12 @@ each segment gets its own gradient, and the wgrad accumulates into the segments'
 every segment's can take it.
 """
 
-from typing import Optional, Sequence, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
 from torch.distributed import ProcessGroup
 
+from primus_turbo.flydsl.mega.balance_config import BalanceConfig
 from primus_turbo.flydsl.mega.bf16.dispatch_prologue_kernel import DispatchHandle
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
 from primus_turbo.pytorch.core.backend import BackendType
@@ -63,12 +64,45 @@ from primus_turbo.pytorch.kernels.fused_mega_moe import (
     fused_mega_moe_stage2_backward_impl,
     fused_mega_moe_stage2_forward_impl,
 )
+from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import (
+    weight_generation,
+)
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
+
+def gather_balance_grads(
+    group: Optional[ProcessGroup] = None, layers: Optional[Sequence[int]] = None
+) -> None:
+    """Adds the lent experts' gradient shares to their owners; see ``balance_heap.gather_balance_grads``.
+    The balance runs only on gfx1250, so its module loads on first use."""
+    from primus_turbo.flydsl.mega.gfx1250.balance_heap import (
+        gather_balance_grads as _gather,
+    )
+
+    _gather(group, layers)
+
+
+def pack_balance(balance: Optional[BalanceConfig]) -> Optional[List[int]]:
+    """The custom op takes plain ints. ``None`` leaves the forward on its existing path."""
+    if balance is None:
+        return None
+    return [
+        int(balance.layer),
+        int(balance.slots),
+        int(balance.max_lend),
+        int(balance.min_rows),
+        int(balance.block),
+        int(balance.min_gain_permille),
+        int(balance.replica_cost),
+    ]
+
+
 __all__ = [
+    "BalanceConfig",
     "FusedMegaMoEFunction",
     "GLUActivation",
     "fused_mega_moe",
+    "gather_balance_grads",
     "fused_mega_moe_stage1",
     "fused_mega_moe_stage2",
 ]
@@ -87,12 +121,21 @@ class FusedMegaMoEFunction(torch.autograd.Function):
         w2: torch.Tensor,
         group: ProcessGroup,
         activation: Optional[GLUActivation],
+        balance: Optional[List[int]] = None,
+        gather: bool = False,
     ) -> torch.Tensor:
         with torch.profiler.record_function("fused_mega_moe_forward"):
             # Validate at the op boundary so failures point here, not deep in FlyDSL.
             assert x.dim() == 2 and x.is_cuda and x.dtype == torch.bfloat16, (
                 f"x must be 2D bf16 CUDA, got {x.shape}/{x.dtype}"
             )
+            if balance is not None:
+                if not is_gfx1250():
+                    raise NotImplementedError("balance: only the gfx1250 forward")
+                if not isinstance(w1, torch.Tensor) or not isinstance(w2, torch.Tensor):
+                    raise ValueError("balance: w1 and w2 must each be one tensor")
+                if w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
+                    raise NotImplementedError("balance: MXFP8 and FP8 land later")
             assert isinstance(w1, torch.Tensor) and isinstance(w2, torch.Tensor), (
                 "fused_mega_moe takes one tensor per weight; weight segments go through the staged ops"
             )
@@ -115,7 +158,7 @@ class FusedMegaMoEFunction(torch.autograd.Function):
             ctx.set_materialize_grads(False)
 
             # fused MoE forward: dispatch grouped L1 GEMM (NT) + SwiGLU + grouped L2 GEMM combine (NT)
-            y, l1_out, dispatch_weights, handle = fused_mega_moe_forward_impl(
+            y, l1_out, dispatch_weights, handle, route = fused_mega_moe_forward_impl(
                 x,
                 w1,
                 w2,
@@ -125,6 +168,7 @@ class FusedMegaMoEFunction(torch.autograd.Function):
                 "nt",
                 BackendType.FLYDSL.value,
                 activation,
+                balance,
             )
 
             # stash everything backward needs
@@ -133,13 +177,16 @@ class FusedMegaMoEFunction(torch.autograd.Function):
                 ctx.activation = activation
                 ctx.num_tokens = num_tokens
                 ctx.num_topk = num_topk
+                ctx.balance = balance
+                ctx.gather = gather and balance is not None
+                ctx.weight_generation = weight_generation()
                 ctx.save_for_backward(
                     x,
                     l1_out,
                     dispatch_weights,
                     w1,
                     w2,
-                    topk_idx,
+                    route,
                     *handle,
                 )
             return y
@@ -151,9 +198,14 @@ class FusedMegaMoEFunction(torch.autograd.Function):
         with torch.profiler.record_function("fused_mega_moe_backward"):
             # grad_y is None when the output got no grad
             if grad_y is None:
-                return (None,) * 7
+                return (None,) * 9
             saved_x, l1_out, dispatch_weights, w1, w2, topk_idx, *handle = ctx.saved_tensors
             handle = DispatchHandle(*handle)
+            if ctx.balance is not None and ctx.weight_generation != weight_generation():
+                raise RuntimeError(
+                    f"balance: the forward ran in weight generation {ctx.weight_generation} but the backward "
+                    f"in {weight_generation()}; the lent weights in the helper slots are stale"
+                )
 
             # fused MoE backward: L2 dgrad (nn) + SwiGLU^T + dW2 + L1 dgrad combine (nn) + dW1 (tn)
             dx, grad_topk_weights, dW1, dW2 = fused_mega_moe_backward_impl(
@@ -170,15 +222,22 @@ class FusedMegaMoEFunction(torch.autograd.Function):
                 ctx.num_topk,
                 BackendType.FLYDSL.value,
                 ctx.activation,
+                ctx.balance,
             )
+            if ctx.gather:
+                # the step's last micro-batch: its wgrad is on this stream, so the owners' gradients are
+                # complete before the autograd engine hands dW to the optimizer's hooks
+                gather_balance_grads(ctx.group, (ctx.balance[0],))
 
-            # grads for (x, topk_idx, topk_weights, w1, w2, group, activation)
+            # grads for (x, topk_idx, topk_weights, w1, w2, group, activation, balance, gather)
             return (
                 dx,
                 None,
                 grad_topk_weights,
                 dW1,
                 dW2,
+                None,
+                None,
                 None,
                 None,
             )
@@ -192,12 +251,20 @@ def fused_mega_moe(
     w1: torch.Tensor,
     w2: torch.Tensor,
     activation: Optional[GLUActivation] = None,
+    balance: Optional[BalanceConfig] = None,
+    gather: bool = False,
 ) -> torch.Tensor:
     """One fully fused mega MoE forward; the symmetric buffer is fetched (and cached) internally.
 
     ``activation`` is the gated activation between the two GEMMs; ``None`` is SiLU-SwiGLU.
+    ``balance`` None is the existing forward. This op has no bias argument; a biased or quantized
+    forward does not take ``balance``. ``gather`` marks the step's last micro-batch: its backward then
+    gathers this layer's gradient slots to the owners, before it returns dW (``gather_balance_grads`` does
+    the same for callers that cannot mark the micro-batch).
     """
-    return FusedMegaMoEFunction.apply(x, topk_idx, topk_weights, w1, w2, group, activation)
+    return FusedMegaMoEFunction.apply(
+        x, topk_idx, topk_weights, w1, w2, group, activation, pack_balance(balance), gather
+    )
 
 
 def _wgrad_accum_ok(w: torch.Tensor, pattern: Optional[str], needs_grad: bool, supported=None) -> bool:
