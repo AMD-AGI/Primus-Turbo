@@ -1490,14 +1490,10 @@ def _sig(t):
     return t.shape, t.is_contiguous(), t.dtype, t.get_device()
 
 
-def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, None), m_out=None):
-    """The entry points' shared body: the plan of the call's signature where there is one, else every check, the
-    config (``config`` or the static pick, made safe for the K tail), the compiled launcher of the call's
-    constexprs and the plan for the next call. ``tabs``: the mode's two offset tables, ``m_out``: grouped-M's."""
+def _plan_key(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs, m_out):
     g0, g1 = tabs
-    dev = a.get_device()
-    key = (
-        (mode, config, out_dtype, accumulate, m_out, dev, a.shape, a.stride(), a.dtype),
+    return (
+        (mode, config, out_dtype, accumulate, m_out, a.get_device(), a.shape, a.stride(), a.dtype),
         (b.shape, b.is_contiguous(), b.dtype, b.get_device()),
         (sa.shape, sa.is_contiguous(), sa.dtype, sa.get_device()),
         (sb.shape, sb.is_contiguous(), sb.dtype, sb.get_device()),
@@ -1505,25 +1501,52 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
         g0 is not None and _sig(g0),
         g1 is not None and _sig(g1),
     )
+
+
+def _planned(key, a, sa, b, sb, out_dtype, out, tabs):
+    """The call through the plan of its signature ``key``, or None: no plan, or a per-call condition the plan
+    does not cover fails (the full path then decides)."""
     plan = _PLANS.get(key)
+    if plan is None:
+        return None
+    g0, g1 = tabs
     cur = torch._C._cuda_getDevice()
-    if plan is not None:
-        fn, ints, const, slack, shape = plan
-        res = torch.empty(shape, dtype=out_dtype, device=a.device) if out is None else out
-        o, pa, pb = res.data_ptr(), a.data_ptr(), b.data_ptr()
-        # launched if out, a and b are 16-byte aligned, a (so every tensor: the key has their devices) is on the
-        # current device, a's storage holds its last 16-row block, and a and b have the storage slack the plan's
-        # config relies on (else the full path); an unused offset table: any valid pointer
-        if (
-            not (o | pa | pb) & 15
-            and dev == cur
-            and _a_slack(a) >= slack
-            and not (slack and _slack(b) < slack)
-        ):
-            p0, p1 = o if g0 is None else g0.data_ptr(), o if g1 is None else g1.data_ptr()
-            stream = torch._C._cuda_getCurrentRawStream(cur)  # (the raw handle: no Stream object per launch)
-            fn(o, pa, pb, sa.data_ptr(), sb.data_ptr(), p0, p1, *ints, stream, *const)
-            return res
+    fn, ints, const, slack, shape = plan
+    res = torch.empty(shape, dtype=out_dtype, device=a.device) if out is None else out
+    o, pa, pb = res.data_ptr(), a.data_ptr(), b.data_ptr()
+    # launched if out, a and b are 16-byte aligned, a (so every tensor: the key has their devices) is on the
+    # current device, a's storage holds its last 16-row block, and a and b have the storage slack the plan's
+    # config relies on (else the full path); an unused offset table: any valid pointer
+    if (
+        not (o | pa | pb) & 15
+        and a.get_device() == cur
+        and _a_slack(a) >= slack
+        and not (slack and _slack(b) < slack)
+    ):
+        p0, p1 = o if g0 is None else g0.data_ptr(), o if g1 is None else g1.data_ptr()
+        stream = torch._C._cuda_getCurrentRawStream(cur)  # (the raw handle: no Stream object per launch)
+        fn(o, pa, pb, sa.data_ptr(), sb.data_ptr(), p0, p1, *ints, stream, *const)
+        return res
+    return None
+
+
+def gemm_mxfp8_gfx1250_planned(a, a_scale, b, b_scale, out_dtype=torch.bfloat16, out=None, accumulate=False):
+    """``gemm_mxfp8_gfx1250`` for a call whose signature already has a plan (an earlier call passed every check
+    with it), else None without checking anything: lets a caller skip its own checks on the plan's calls."""
+    key = _plan_key(DENSE, a, a_scale, b, b_scale, out_dtype, out, accumulate, None, (None, None), None)
+    return _planned(key, a, a_scale, b, b_scale, out_dtype, out, (None, None))
+
+
+def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, None), m_out=None):
+    """The entry points' shared body: the plan of the call's signature where there is one, else every check, the
+    config (``config`` or the static pick, made safe for the K tail), the compiled launcher of the call's
+    constexprs and the plan for the next call. ``tabs``: the mode's two offset tables, ``m_out``: grouped-M's."""
+    g0, g1 = tabs
+    key = _plan_key(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs, m_out)
+    res = _planned(key, a, sa, b, sb, out_dtype, out, tabs)
+    if res is not None:
+        return res
+    cur = torch._C._cuda_getDevice()
     who = _WHO[mode]
     if not is_gfx1250():
         raise RuntimeError(f"{who}: runs on gfx1250 only")

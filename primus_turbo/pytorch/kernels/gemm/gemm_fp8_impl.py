@@ -578,15 +578,22 @@ def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None):
     if GlobalBackendManager.auto_tune_enabled():
         return None
     accumulate = out is not None
-    if not _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, accumulate, out):
-        return None
-    from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import gemm_mxfp8_gfx1250
+    from primus_turbo.flydsl.gemm import gemm_mxfp8_kernel_gfx1250 as mx_gemm
 
+    # a signature with a plan passed every check below before (the plan re-checks what varies per call)
+    res = None
+    if accumulate or out_dtype == torch.bfloat16:
+        res = mx_gemm.gemm_mxfp8_gfx1250_planned(
+            a, a_scale_inv, b, b_scale_inv, out.dtype if accumulate else out_dtype, out, accumulate
+        )
+    if res is None:
+        if not _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, accumulate, out):
+            return None
+        acc = dict(out_dtype=out.dtype, out=out, accumulate=True) if accumulate else {}
+        res = mx_gemm.gemm_mxfp8_gfx1250(a, a_scale_inv, b, b_scale_inv, **acc)
     mx = ScalingGranularity.MX_BLOCKWISE
     key = dict(a=a, b=b, trans_a=False, trans_b=True, trans_c=False, out_dtype=out_dtype, granularity=mx)
     _record_dispatch(GEMMFP8KernelDispatcher, BackendType.FLYDSL, DispatchSource.DEFAULT, key)
-    acc = dict(out_dtype=out.dtype, out=out, accumulate=True) if accumulate else {}
-    res = gemm_mxfp8_gfx1250(a, a_scale_inv, b, b_scale_inv, **acc)
     if accumulate:
         torch.autograd.graph.increment_version(out)  # as the custom op's mutation of ``out`` does
     return res
