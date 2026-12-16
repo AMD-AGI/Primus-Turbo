@@ -77,7 +77,8 @@ def fused_moe_router_fwd_triton(
     INNER_GROUP_K_ALIGNED = triton.next_power_of_2(topk // selected_groups)
 
     raw_topk_logits = torch.empty((s, topk), device="cuda", dtype=logits.dtype)
-    output_topk_indices = torch.ones((s, topk), device="cuda", dtype=torch.int64)
+    # Every row writes all ``topk`` indices, so no fill is needed.
+    output_topk_indices = torch.empty((s, topk), device="cuda", dtype=torch.int64)
     output_scores = torch.empty((s, e), device="cuda", dtype=logits.dtype)
 
     output_probs = torch.zeros((s, e), device="cuda", dtype=logits.dtype)

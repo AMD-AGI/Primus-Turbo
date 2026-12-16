@@ -203,8 +203,16 @@ def grouped_gemm_bf16_variable_k_tile(
         )
 
     def _gathered_offsets(k):
-        ring_byte_offset = (k % (LDS_ROW_IDX_CHUNKS * CHUNK)) * 32 + ((lane_id // 2) % 8) * 4
-        row = read_row_idx_from_lds(lds_row_idx_base + ring_byte_offset) * gathered_row_stride
+        row_in_step = (lane_id // 2) % 8
+        ring_byte_offset = (k % (LDS_ROW_IDX_CHUNKS * CHUNK)) * 32 + row_in_step * 4
+        row = read_row_idx_from_lds(lds_row_idx_base + ring_byte_offset)
+        # The pipeline fetches up to two K steps past the group, i.e. other experts' rows. The dense operand
+        # reads 0 there, but a real gathered load would still pull rows a peer may not have written yet into
+        # this XCD's L2, where that expert's own tile can later hit the stale line. Past the group the row is
+        # out of the gathered span instead, so the buffer bounds check drops the load.
+        k_row = k * fx.Int32(BLOCK_K) + wave_id * fx.Int32(8) + row_in_step
+        row = arith.select(k_row < group_tokens, row, fx.Int32(num_gathered_rows))
+        row = row * gathered_row_stride
         return [row + col for col in gathered_cols]
 
     a_feed = (a_g2s, has_a_row_idx, a_k_step)

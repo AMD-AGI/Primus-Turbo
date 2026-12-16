@@ -1092,7 +1092,8 @@ def test_mxfp4_scale_rounding_dense_special_recipes_match_hip():
 
 
 def test_mxfp4_scale_rounding_batched_3d_padding_and_cache():
-    """Padded 3D quant caches distinct compiled variants for modes 0 and 2."""
+    """Padded 3D 2D-block quant (the one-pass wq2d cast) caches distinct compiled
+    variants for modes 0 and 2."""
     kernel = _load_mxfp4_flydsl_kernel(require_gfx950=True)
     recipe = ScalingRecipe(use_2d_block=True)
     assert kernel.dual3_eligible(192, 64, recipe, recipe)
@@ -1115,6 +1116,32 @@ def test_mxfp4_scale_rounding_batched_3d_padding_and_cache():
         results[mode] = tuple(tensor.clone() for tensor in fly)
 
     assert not torch.equal(results[0][1].view(torch.uint8), results[2][1].view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(2, 5760, 2880), (2, 2880, 2880), (5760, 2880), (2880, 2880)],
+    ids=["batched-fc1", "batched-fc2", "2d-fc1", "2d-fc2"],
+)
+def test_mxfp4_2d_block_weight_one_pass_matches_hip(shape):
+    """The one-pass 2D-block weight cast (wq2d) is byte-exact with HIP at MoE expert
+    weight shapes, including K = 2880, whose padded tile (Kp = 2944) is partly pad."""
+    _load_mxfp4_flydsl_kernel(require_gfx950=True)
+    # The stock module directly: it is the one that dispatches 2D-block weights to wq2d.
+    from primus_turbo.flydsl.quantization import mxfp4_quant_kernel_stock as kernel
+
+    recipe = ScalingRecipe(use_2d_block=True)
+    N, K = shape[-2], shape[-1]
+    assert kernel.wq2d_eligible(N, K, True, True, False, False, False, False)
+    torch.manual_seed(0)
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    # Poison the caching allocator: the outputs are torch.empty, so a pad byte the
+    # kernel fails to write reads back as 0xFF instead of a lucky zero.
+    poison = torch.full((4 * x.numel(),), 0xFF, dtype=torch.uint8, device="cuda")
+    del poison
+    quant = kernel.flydsl_dual_quant_batched if len(shape) == 3 else kernel.flydsl_dual_quant
+    fly = quant(x, turbo.float4_e2m1fn_x2, False, False, row_2d=True, col_2d=True, scale_rounding_mode=0)
+    _assert_byte_exact(fly, _hip_quantize_mxfp4_dual(x, recipe, recipe, 0))
 
 
 def test_mxfp4_scale_rounding_hip_rejects_invalid_mode():

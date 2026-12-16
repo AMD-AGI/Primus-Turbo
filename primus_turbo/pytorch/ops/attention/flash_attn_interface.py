@@ -566,8 +566,11 @@ class FlashAttnFunc(torch.autograd.Function):
         _, seq_len_kv, num_heads_k, head_dim_k = k.size()
         _, _, num_heads_v, head_dim_v = v.size()
 
+        # dq is not filled here: aiter zeroes it before the backwards that accumulate into it, the
+        # others write every element, and the sink backward's one gap (causal query rows that see no
+        # key) is zeroed in AttnBwdAiterBackend. A fill here would be a wasted pass over dq.
         if qkv_format == "sbhd":
-            dq = torch.ones(
+            dq = torch.empty(
                 (seq_len_q, batch_size, num_heads_q, head_dim_qk), dtype=q.dtype, device=q.device
             ).permute(1, 0, 2, 3)
             dk = torch.empty(
@@ -577,7 +580,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 (seq_len_kv, batch_size, num_heads_v, head_dim_v), dtype=v.dtype, device=v.device
             ).permute(1, 0, 2, 3)
         elif qkv_format == "bhsd":
-            dq = torch.ones(
+            dq = torch.empty(
                 (batch_size, num_heads_q, seq_len_q, head_dim_qk), dtype=q.dtype, device=q.device
             ).permute(0, 2, 1, 3)
             dk = torch.empty(
@@ -587,7 +590,9 @@ class FlashAttnFunc(torch.autograd.Function):
                 (batch_size, num_heads_v, seq_len_kv, head_dim_v), dtype=v.dtype, device=v.device
             ).permute(0, 2, 1, 3)
         else:
-            dq = torch.ones((batch_size, seq_len_q, num_heads_q, head_dim_qk), dtype=q.dtype, device=q.device)
+            dq = torch.empty(
+                (batch_size, seq_len_q, num_heads_q, head_dim_qk), dtype=q.dtype, device=q.device
+            )
             dk = torch.empty(
                 (batch_size, seq_len_kv, num_heads_k, head_dim_k), dtype=k.dtype, device=k.device
             )
@@ -686,6 +691,7 @@ class TritonFlashAttnFunc(torch.autograd.Function):
             ctx.sm_scale = softmax_scale
             ctx.p_scale = p_scale
             ctx.causal = causal
+            ctx.window_size = window_size
             ctx.use_fp8 = use_fp8
             ctx.cu_seqlens_q = None
             ctx.cu_seqlens_k = None
@@ -725,8 +731,8 @@ class TritonFlashAttnFunc(torch.autograd.Function):
             ctx.max_seqlens_k,
             ctx.sm_scale,
             ctx.causal,
-            -1,
-            -1,
+            int(ctx.window_size[0]),
+            int(ctx.window_size[1]),
             alibi_slopes,
             ctx.use_fp8,
         )

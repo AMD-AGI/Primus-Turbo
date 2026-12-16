@@ -1797,6 +1797,73 @@ def test_attention_16bit(
         )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("seqlen_kv", [512, 128], ids=["self", "fewer-keys"])
+@pytest.mark.parametrize("qkv_format", ["bshd", "sbhd", "bhsd"])
+@pytest.mark.parametrize("enable_sink", [False, True])
+@pytest.mark.parametrize("causal", [True, False])
+def test_attention_backward_does_not_read_the_dq_buffer(qkv_format, enable_sink, causal, seqlen_kv):
+    """The AITER backward allocates dq without a fill: whatever the allocator hands back must not reach the gradient.
+
+    Freed NaN blocks of the gradients' sizes are left in the caching allocator so the backward's dq, dk
+    and dv allocations reuse them; a kernel that read dq before writing it, or left part of it unwritten,
+    would return NaN (and, before this change, dq off by the ones it was filled with). With fewer keys
+    than queries and a causal mask, the first seqlen_q - seqlen_kv query rows see no key, so their dq
+    must be exactly zero; aiter's sink backward skips those rows.
+    """
+    device, dtype = "cuda", torch.bfloat16
+    batch, seqlen_q, num_heads, head_dim = 2, 512, 4, 128
+    torch.manual_seed(7)
+
+    def layout(seqlen):
+        if qkv_format == "sbhd":
+            return (seqlen, batch, num_heads, head_dim)
+        if qkv_format == "bhsd":
+            return (batch, num_heads, seqlen, head_dim)
+        return (batch, seqlen, num_heads, head_dim)
+
+    q0, dout = (torch.randn(layout(seqlen_q), device=device, dtype=dtype) for _ in range(2))
+    k0, v0 = (torch.randn(layout(seqlen_kv), device=device, dtype=dtype) for _ in range(2))
+    sink0 = torch.randn((num_heads,), device=device, dtype=torch.float32) if enable_sink else None
+
+    def to_call(t):
+        if qkv_format == "sbhd":
+            return t.permute(1, 0, 2, 3)
+        if qkv_format == "bhsd":
+            return t.transpose(1, 2)
+        return t
+
+    def grads(poison):
+        q, k, v = (t.clone().requires_grad_() for t in (q0, k0, v0))
+        sink = sink0.clone().requires_grad_() if enable_sink else None
+        # The AITER backend is the one that allocates dq here; the sink path does not take deterministic=True.
+        GlobalBackendManager.set_attn_backend(BackendType.AITER, PrecisionType.BF16_FP16_FP32)
+        try:
+            o = flash_attn_func(
+                to_call(q), to_call(k), to_call(v), causal=causal, deterministic=not enable_sink, sink=sink
+            )
+        finally:
+            GlobalBackendManager.set_attn_backend(None, PrecisionType.BF16_FP16_FP32)
+        if poison:
+            blocks = [
+                torch.full(layout(seqlen), float("nan"), device=device, dtype=dtype)
+                for seqlen in (seqlen_q, seqlen_q, seqlen_kv, seqlen_kv, seqlen_kv, seqlen_kv)
+            ]
+            del blocks
+        o.backward(to_call(dout))
+        torch.cuda.synchronize()
+        return to_call(q.grad), k.grad, v.grad
+
+    clean, poisoned = grads(False), grads(True)
+    for name, a, b in zip(("dq", "dk", "dv"), clean, poisoned):
+        assert torch.isfinite(b).all(), f"{name} read or left uninitialised memory"
+        assert compute_snr(a, b) > 40, f"{name} differs"
+    rows_without_keys = seqlen_q - seqlen_kv
+    if causal and rows_without_keys > 0:
+        # to_call() gives the [b, s, h, d] view: the rows that see no key come first.
+        assert torch.all(poisoned[0][:, :rows_without_keys] == 0), "dq of query rows that see no key"
+
+
 @pytest.mark.parametrize("batch", [1, 2, 3, 4])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("config", test_cases)
@@ -2533,6 +2600,54 @@ def test_sparse_mla_op(variant, cr, seqlen, backend, auto_tune):
             assert len(SparseMlaBwdDispatcher._cache) == 1, "backward was not auto-tuned"
     finally:
         GlobalBackendManager.reset()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
+    reason="the closed-form gathers under test belong to the gfx950 flydsl kernels",
+)
+@pytest.mark.parametrize("variant", ["flash", "pro"])
+@pytest.mark.parametrize(
+    "cr, seqlen, order",
+    [
+        (0, 1024, "valid_first"),
+        (0, 8192, "valid_first"),
+        (0, 8192, "shuffled"),
+        (0, 8192, "other_tokens"),
+        (128, 8192, "shuffled"),
+        (128, 8192, "pool_swapped"),
+    ],
+)
+def test_sparse_mla_bwd_window_slot_order(variant, cr, seqlen, order):
+    """A row of ``topk_indices`` is a set: the order of its slots has no meaning. The gfx950 closed-form
+    gathers take the window and the cr=128 pool from the tensor shapes, so the backward first puts the
+    window slots in the order they expect, and uses the index-driven gather for rows that are not such a
+    window. ``valid_first`` is the order of the DeepSeek-V4.1 reference for the first 127 tokens."""
+    from primus_turbo.flydsl.attention.sparse_mla_bwd import sparse_mla_bwd_flydsl
+
+    d, w = SPARSE_MLA_HEAD_DIM, SPARSE_MLA_SWA_WINDOW
+    num_heads = SPARSE_MLA_VARIANTS[variant][0]
+    pool, topk_pool, _ = _sparse_mla_topk(variant, cr, seqlen)
+    q, kv, topk_idx, sink, grad_out = _build_sparse_mla(cr, num_heads, seqlen, pool, topk_pool)
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    win = topk_idx[:, :w]
+    if order == "valid_first":
+        win = torch.gather(win, 1, torch.argsort((win < 0).to(torch.int8), dim=1, stable=True))
+    elif order == "shuffled":
+        win = torch.gather(win, 1, torch.argsort(torch.rand(win.shape, generator=gen, device="cuda"), dim=1))
+    elif order == "other_tokens":
+        tok = torch.arange(seqlen, device="cuda").view(seqlen, 1)
+        win = (torch.rand(win.shape, generator=gen, device="cuda") * (tok + 1)).to(torch.int32)
+    topk_idx = torch.cat([win, topk_idx[:, w:]], 1).contiguous()
+    if order == "pool_swapped":
+        topk_idx[:, [w, w + 1]] = topk_idx[:, [w + 1, w]]
+
+    kw = {"attn_sink": sink, "kv_lora_rank": d, "scale": 1.0 / math.sqrt(d)}
+    out_ref, lse_ref = sparse_mla_fwd_triton(q, kv, topk_idx, **kw)
+    refs = sparse_mla_bwd_triton(q, kv, out_ref, grad_out, topk_idx, lse_ref, **kw)
+    outs = sparse_mla_bwd_flydsl(q, kv, out_ref, grad_out, topk_idx, lse_ref, **kw)
+    for name, ref, got in zip(("dq", "dkv", "dsink"), refs, outs):
+        assert compute_snr(ref, got) > 40.0, f"{name} SNR <= 40 with the {order} slot order"
 
 
 def _sparse_mla_snr_blocked(ref, out, block_elems=1 << 26):

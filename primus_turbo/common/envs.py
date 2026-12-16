@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB: int = 5120
     PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND: str | None = None
     PRIMUS_TURBO_AUTO_TUNE: bool = False
+    PRIMUS_TURBO_FUSED_GEMM_CONFIG: str | None = None
     PRIMUS_TURBO_DISPATCH_REPORT: str | None = None
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
@@ -261,6 +262,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel-level tuners with it. An explicit per-op backend still wins over it, and so does
     # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch.
     "PRIMUS_TURBO_AUTO_TUNE": lambda: os.getenv("PRIMUS_TURBO_AUTO_TUNE", "0") == "1",
+    # ================== Fused collective GEMMs ==================
+    # Path of a JSON file of launch-knob rules for the fused collective GEMMs (GemmA2A, A2AGemm,
+    # AgGemm, GemmRS) behind the Ulysses ops; format in
+    # ``primus_turbo/flydsl/fused_collective_gemm/launch_config.py``. Unset: the kernels' shape
+    # heuristics. Every rank of a group must read the same file: the ranks launch one kernel
+    # together, and ranks with different rules can hang. Read at the first fused launch.
+    "PRIMUS_TURBO_FUSED_GEMM_CONFIG": lambda: os.getenv("PRIMUS_TURBO_FUSED_GEMM_CONFIG") or None,
     # ================== Dispatch diagnostics ==================
     # A file path: record which backend every dispatcher picked for every input shape, and why
     # (user, autotune, default or fallback), log each new choice at INFO, and write the report

@@ -412,9 +412,11 @@ def compile_qdual(
         # per-batch scale byte bases (dword-aligned; keeps the dword-packing invariant)
         base_row_b = batch * I32(PB_A_BYTES)
         base_col_b = batch * I32(PB_AT_BYTES)
-        # input band rebased to batch's [M, K] slot: rows past M (padding) read OOB -> 0.
+        # input band rebased to this workgroup's rows of the batch's [M, K] slot: rows past M (padding) read OOB -> 0,
+        # and the 32-bit load offsets span only the band (based at the batch's first row, the byte offset of a 2-byte
+        # input wrapped once M*K reached 2^30).
         rx = make_row_band_resource(
-            bo.extract_base_index(X), batch * I32(M), (batch + I32(1)) * I32(M), I32(K), 2
+            bo.extract_base_index(X), batch * I32(M) + br * I32(BMv), (batch + I32(1)) * I32(M), I32(K), 2
         )
         half = t // I32(HALF)
         lt = t - half * I32(HALF)
@@ -426,7 +428,7 @@ def compile_qdual(
         # Walk krun consecutive K-tiles of one M-block; existing barriers order the reuse.
         for kr in range_constexpr(krun):
             bk = bkg * I32(krun) + I32(kr)
-            gbase = (br * I32(BMv)) * I32(K) + bk * I32(BKv)
+            gbase = bk * I32(BKv)  # rx starts at this workgroup's row band
             if USE_V8:
                 VPR8 = BKv // 8
                 ITERS8 = BMv * BKv // 8 // NTHv
@@ -809,6 +811,13 @@ def quant_mxfp8_raw_batched(x_3d, out_dtype, row_2d=False, col_2d=False, kblk=Fa
     assert "float8" in str(out_dtype), f"out_dtype must be an fp8 dtype, got {out_dtype}"
     B, M, K = int(x_3d.shape[0]), int(x_3d.shape[1]), int(x_3d.shape[2])
     Mp, Kp = _ceil128(M), _ceil128(K)
+    # The fp8 outputs are stored with 32-bit byte offsets from each batch's first row (one byte per element): refuse
+    # a batch whose padded output reaches 2^31 elements instead of writing it wrong.
+    if max(M * Kp, K * Mp) >= 2**31:
+        raise ValueError(
+            f"quant_mxfp8_raw: one batch of [{M}, {K}] has a padded fp8 output of 2^31 elements or more "
+            f"([{M}, {Kp}] / [{K}, {Mp}]), above what the dual-cast kernel addresses; split the rows"
+        )
     out_fp8 = "e5m2" if out_dtype == torch.float8_e5m2 else "e4m3"
 
     # Real-dim (unpadded-row) buffers: the kernel writes exactly the consumer-read regions,
