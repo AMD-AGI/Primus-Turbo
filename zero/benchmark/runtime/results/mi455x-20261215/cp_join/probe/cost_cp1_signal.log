@@ -1,0 +1,8 @@
+/opt/venv/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+COST waits  0:     8.1 us (p90     8.7) incl. one tiny kernel
+COST waits  1:    10.1 us (p90    10.8) incl. one tiny kernel
+COST waits  2:    11.8 us (p90    12.7) incl. one tiny kernel
+COST waits  4:    18.4 us (p90    19.0) incl. one tiny kernel
+COST waits  8:    32.9 us (p90    33.7) incl. one tiny kernel
+COST waits 16:    62.4 us (p90    63.5) incl. one tiny kernel

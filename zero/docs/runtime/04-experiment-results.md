@@ -10,7 +10,7 @@
   - E08–E18 由 `run_second_batch.sh` 生成，汇总为 `results_batch2.jsonl`；
   - R1–R3 由 `run_queue_research.sh` 生成，汇总为 `results_queue.jsonl`；
   - E13 的 kernel trace 没有入库，`e13_summary.txt` 是它的汇总。
-- R5（lane 修正的验证）、R6（训练步、长尾）和 R7（collective 与计算同时跑）的日志在 `results/mi455x-20261215/`，同一台机器，2026-12-15 运行。R7 的 torch.profiler trace 没有入库，`overlap_compute/attribution/` 是它们的汇总。
+- R5（lane 修正的验证）、R6（训练步、长尾）、R7（collective 与计算同时跑）和 R8（CP join）的日志在 `results/mi455x-20261215/`，同一台机器，2026-12-15 运行。R7 的 torch.profiler trace 没有入库，`overlap_compute/attribution/` 是它们的汇总。
 
 ## E01 引擎 / 队列映射与带宽
 
@@ -621,6 +621,88 @@ Zero 那一行的 GEMM 最后约 0.3 s 是在 Zero 跑完之后单独跑的，�
    - 两项都是候选，没有实现。
 2. SDMA 流量在功耗上限下本身就有约 9% 的代价，Runtime 消除不了。
 3. 评估重叠收益要用持续跑的 GEMM。60 ms 的循环有一部分落在功耗上限生效之前，GEMM 一侧的比例会偏离持续运行的情况。
+
+## R8 · collective 的 join 换成 CP 等待（P4）
+
+日志在 `results/mi455x-20261215/cp_join/`，2026-12-15 运行，dd30df89 加本改动，`HSA_ENABLE_SDMA=0`。
+
+**机制**（`cp_wait_probe.py`，单卡，`probe/`）：
+
+- ROCclr 的 `hipStreamWaitValue32` 默认是一个 blit kernel（`__amd_rocclr_streamOpsWait`），等待期间驻留一个 wave。
+- `GPU_STREAMOPS_CP_WAIT=1`（HIP 启动时读）把它变成 AQL barrier-value 包，由 CP 轮询，不占 CU。
+- CP 路径只接受 `hipExtMallocWithFlags(…, 8, hipMallocSignalMemory)`，也就是 HSA signal 的值，在主机内存里。
+  - uncached、device、普通 host 内存都返回 `hipErrorInvalidValue`；
+  - 这个错误会留给 torch 的下一个调用。
+- GEMM 8192³ 持续跑时（相对单跑）：
+  - 旁边挂一个未满足的 CP 等待：98.6–99.4%；
+  - 旁边是一个大部分时间在 sleep 的驻留 wave：88.9–89.9%（3 轮）。
+- 已满足的等待，每个约 3 µs GPU 时间，CP 和 kernel 两种实现差不多。k 个等待背靠背的时间（含一个很小的 kernel，200 次的中位数）：
+
+| k | 0 | 1 | 2 | 4 | 8 | 16 |
+| --- | --- | --- | --- | --- | --- | --- |
+| CP 等待（signal 内存） | 8.1 µs | 10.1 | 11.8 | 18.4 | 32.9 | 62.4 |
+| blit kernel（uncached 内存） | 8.4 µs | 11.0 | 13.4 | 18.6 | 28.8 | 49.0 |
+
+  - 所以每个队列一个等待（Q = 8–16）时，每次 join 多 25–55 µs。
+
+**实现**（只改 gfx1250；没有这个变量时，以及 gfx950，join 仍是 kernel）：
+
+- v1（未采用）：每个队列的 done 是一个独立的 signal，join 对每个队列各排一个 CP 等待。
+- v2（提交）：
+  - done 仍在 uncached 显存。每个 poster 只多一个 signal。
+  - 带 signal 的投递里，队列 0 在自己的 done FENCE 后面，对其他每个队列放一个 `POLL_REGMEM`（等 done ≥ seq），然后用 FENCE 把 seq 写进 signal。
+  - join 是这个 signal 上的一个 CP 等待。
+  - 打开时队列 0 每次都敲 doorbell，不走"kernel 直接写 done"的空队列路径。
+  - CP 的 `≥` 和 SDMA 的 POLL 都按无符号比较。seq 到 2^30 时，在 join 之后把 done 和 signal 清零，从头编号。
+
+**正确性**（`val_*`）：
+
+- CP 关闭、打开、打开并且每 7 次就重新编号（`PRIMUS_TURBO_ZERO_SEQ_RESTART=7`），三种情况下 collective 和 collective GEMM 的测试都通过。
+- 新增 `test_zero_collective_cp_join`：17 轮、每 5 次重新编号；检查数据、flag，以及 profiler 里既没有 join kernel 也没有 streamOpsWait。
+- 4 卡 rs_group 失败，和 HEAD 上是同一个 `launch_tiles` 断言（P3a 验证里已记录）。
+- 提交前审查，补了一处：重新编号时 join 先让 lane 的 stream 顺序改到 join 的 stream。这样下一次投递换了 stream 时，也排在清零之后。补完后在 2026-12-16 重启后的机器上重跑了 CP 打开（每 7 次重新编号）和关闭两组（`val3_*`），结果相同。
+- v1 期间，collective GEMM 测试出过一次数据错误（CP 打开、每 3 次重新编号）。之后 v1 的 24 次重复和 15 次交替都没有复现，原因没查清【未知】；v1 没有采用。
+
+**GEMM 旁边**（`overlap_phases.py`：持续跑的 GEMM 8192³，旁边跑 Zero AG sym；4 卡；三种 join 在同一时段交替跑 3 轮，`ab/`）：
+
+| join | 1024 MiB：GEMM（相对单跑） | 1024 MiB：Zero 同时跑 | 64 MiB：GEMM | 64 MiB：Zero 单独跑 |
+| --- | --- | --- | --- | --- |
+| kernel（现有） | 81.2–82.0% | 1166–1185 GB/s | 97.4–98.7% | 1079–1097 GB/s |
+| v2：一个 CP 等待 | 85.5–86.1% | 1125–1165 GB/s | 97.9–98.6% | 1025–1044 GB/s |
+| v1：每个队列一个 CP 等待 | 90.4–91.8% | 1154–1166 GB/s | 98.7–99.0% | 816–832 GB/s |
+
+`phases/` 是更早的一组 kernel 对 v2（3 轮）：82%、86–88%，与上表一致。
+
+**单独跑时每次调用的时间**（bench_zero_collectives，AG/RS/A2A 的各条路径，64 KiB–64 MiB）：
+
+- `coll/`，HEAD、CP 关闭、CP 打开，交替跑 3 轮：
+  - CP 打开比关闭每次多 1.2–8.6 µs，中位数 4.7 µs；
+  - 1 MiB 以下慢 11–22%，64 MiB 慢 1–12%。
+- CP 关闭时与 HEAD 相同。3 轮的中位数是 +0.9%，于是在 1 MiB 以下补了 7 轮（`coll7/`）：中位数 −1.2%，21 个点都在 HEAD 自身 7 轮的范围内。
+
+**v1 为什么比 v2 多拿回约 5 个点**【未知】。排除了两种解释（各 3 轮，与 v1、v2 交替跑）：
+
+- 队列 0 的 POLL 轮询太密：间隔从 0x10 改成 0x100、0x1000（`ab_interval/`），1024 MiB 的 GEMM 仍是 86–87%。间隔越大，64 MiB 的延迟越差（0x1000：约 800 GB/s）。
+- done 放在显存还是主机内存：done 改成主机 coherent 内存（`ab_hostdone/`），1024 MiB 的 GEMM 85.9–87.1%。同一时段 v2 是 85.9–88.3%，v1 是 90.1–90.9%。
+- 剩下的差别：v1 的 join 有 Q 个 CP 等待；v2 由队列 0 用 POLL 汇总，join 只有一个等待。【未知】为什么前者对 GEMM 更友好。可以用 rocprof 看 GEMM 的 WG 分布和 CP 的行为，这次没有做。
+
+结论：
+
+1. 【实验】CP join 去掉了驻留的 join wave。在 1024 MiB 的 Zero 旁边，持续跑的 GEMM 从 82% 到 86%，只拿回 R7 估计的约 10% 中的一半。
+2. 【实验】代价是延迟：单独跑时每次调用多约 5 µs（1 MiB 以下慢 11–22%），64 MiB 的 Zero AG sym 单独跑慢约 5%。每个队列一个 CP 等待的代价太大（约 60 µs/次）。
+3. 所以默认关闭，只在 collective 和长时间的 GEMM 重叠时才有意义。
+   - 打开的是 ROCclr 的进程级行为：同一进程里所有 `hipStreamWaitValue` 都变成 CP 等待，并且只接受 signal 内存。
+   - EP 训练步打开后正常（`train/`，`bench_moe_ep.py` T=8192，150 步，2 轮）：中位数 76.76、76.83 ms，关闭时 76.69、76.75 ms。p90 和最大值两边都有 R6 的长尾。
+4. collective GEMM 没有端到端训练脚本，这里的收益只在算子级。EP 训练步不经过 poster 的 join。
+
+**挂卡**：2026-12-15 又出现了两次与 R7 同类的挂卡，两次都没有用 CP join。
+
+- 13:29，0003:01:00.0，CP 关闭时反复起停进程的压力循环里：MES REMOVE_QUEUE 超时，GPU reset，随后机器被重启。
+- 15:02，0001:01:00.0，一组 collective 基准（HEAD 和 CP 关闭）的最后一个进程退出时：
+  - 先是内核 SDMA 环 `sdma3.1` 超时，然后 MES 不响应，GPU reset；
+  - 之后 40 分钟里 reset 了 17 次，有几次发生在这张卡上没有任何任务的时候；
+  - reset "成功"之后，测试照样失败，直到第二天机器重启。
+- 三次的共同点是 SDMA 用户队列加上进程退出，但不能排除 Zero 的 SDMA 用法与此有关【未知】。
 
 ## E08 · 同一引擎上的远端同步
 

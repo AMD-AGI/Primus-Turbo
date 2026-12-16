@@ -1,0 +1,2 @@
+GPU_STREAMOPS_CP_WAIT=1
+CHECK signal    ran early: False  marker 7  raise -> marker done 39 us (host side)

@@ -1,0 +1,2 @@
+GPU_STREAMOPS_CP_WAIT=1
+CHECK host      wait: hip error 1

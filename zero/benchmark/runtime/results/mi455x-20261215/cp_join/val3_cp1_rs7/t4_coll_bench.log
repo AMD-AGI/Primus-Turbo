@@ -1,0 +1,35 @@
+CMD [cp=1 restart=7] torchrun --nproc_per_node 4 benchmark/collective/bench_zero_collectives_gfx1250.py --suite sweep --sizes-mib 0.0625 4 64 --paths push pull sym --json /home/xiaompen/zeroep_runs/rt_tmp/cpj2_e15_02/val3_cp1_rs7/coll.json
+START 00:46:34
+W1216 00:46:35.431000 3504 torch/distributed/run.py:982]
+W1216 00:46:35.431000 3504 torch/distributed/run.py:982] *****************************************
+W1216 00:46:35.431000 3504 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1216 00:46:35.431000 3504 torch/distributed/run.py:982] *****************************************
+R=4, bf16, us (median, max over ranks); paths ['push', 'pull', 'sym']
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+sweep                              ag        0.06 MiB  rccl=    23.7 push=    34.1 pull=    35.1 sym=    34.7  best/rccl=0.695  busbw rccl=    8.3 zero=    5.8 GB/s
+sweep                              ag        4.00 MiB  rccl=    32.7 push=    49.8 pull=    53.6 sym=    47.9  best/rccl=0.683  busbw rccl=  384.5 zero=  262.5 GB/s
+sweep                              ag       64.00 MiB  rccl=   208.7 push=   331.7 pull=   319.2 sym=   191.4  best/rccl=1.091  busbw rccl=  964.5 zero= 1051.9 GB/s
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+sweep                              rs        0.06 MiB  rccl=    20.0 zero=    34.9  best/rccl=0.575  busbw rccl=    2.5 zero=    1.4 GB/s
+sweep                              rs        4.00 MiB  rccl=    21.8 zero=    31.6  best/rccl=0.690  busbw rccl=  144.2 zero=   99.5 GB/s
+sweep                              rs       64.00 MiB  rccl=    59.0 zero=    68.1  best/rccl=0.867  busbw rccl=  853.0 zero=  739.5 GB/s
+sweep                              a2a       0.06 MiB  rccl=    21.3 push=    32.1 pull=    30.0 sym=    34.3  best/rccl=0.709  busbw rccl=    2.3 zero=    1.6 GB/s
+sweep                              a2a       4.00 MiB  rccl=    21.9 push=    35.3 pull=    39.8 sym=    35.4  best/rccl=0.620  busbw rccl=  143.9 zero=   89.2 GB/s
+sweep                              a2a      64.00 MiB  rccl=    77.1 push=   114.9 pull=   138.2 sym=    76.9  best/rccl=1.003  busbw rccl=  652.5 zero=  654.4 GB/s
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+EXIT 0 00:46:54

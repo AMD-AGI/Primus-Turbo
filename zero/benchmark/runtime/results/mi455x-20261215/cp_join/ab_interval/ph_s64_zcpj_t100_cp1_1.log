@@ -1,0 +1,8 @@
+W1215 14:28:37.062000 33974 torch/distributed/run.py:982]
+W1215 14:28:37.062000 33974 torch/distributed/run.py:982] *****************************************
+W1215 14:28:37.062000 33974 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1215 14:28:37.062000 33974 torch/distributed/run.py:982] *****************************************
+PHASE gemm 1797344922.841 1797344924.361 gemm 2039.1 TFLOP/s (1589 ms)
+PHASE gemm+load 1797344924.430 1797344926.845 gemm 1968.6 TFLOP/s (1646 ms)  zero 878.1 GB/s (1410 ms)
+PHASE load 1797344926.927 1797344927.647 zero 1074.5 GB/s (720 ms)
+PHASE idle 1797344927.647 1797344930.647

@@ -1,0 +1,123 @@
+CMD [cp=1 restart=0] torchrun --nproc_per_node 4 tests/collective_gemm/test_zero_rs_group.py
+START 14:03:28
+W1215 14:03:28.865000 17601 torch/distributed/run.py:982]
+W1215 14:03:28.865000 17601 torch/distributed/run.py:982] *****************************************
+W1215 14:03:28.865000 17601 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1215 14:03:28.865000 17601 torch/distributed/run.py:982] *****************************************
+[rank1]: Traceback (most recent call last):
+[rank1]:   File "/home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/tests/collective_gemm/test_zero_rs_group.py", line 114, in <module>
+[rank1]:     main()
+[rank1]:   File "/home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/tests/collective_gemm/test_zero_rs_group.py", line 93, in main
+[rank1]:     outs = zero_gemm_rs_group(ops, g, chunks=chunks, wgrads=wgrads)
+[rank1]:            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank1]:   File "/home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/python/primus_zero/collective_gemm/ops.py", line 424, in zero_gemm_rs_group
+[rank1]:     mod.gemm_rs(*e["args"], first_tile=0, num_tiles=e["peer_tiles"])
+[rank1]: RuntimeError: /home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/csrc/gemm/gfx1250/kernel.cuh:44 in function launch_tiles: Assertion failed: first == 0 && count == s.tiles(). zero GEMM: gfx1250 launches every tile
+[rank0]: Traceback (most recent call last):
+[rank0]:   File "/home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/tests/collective_gemm/test_zero_rs_group.py", line 114, in <module>
+[rank0]:     main()
+[rank0]:   File "/home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/tests/collective_gemm/test_zero_rs_group.py", line 93, in main
+[rank0]:     outs = zero_gemm_rs_group(ops, g, chunks=chunks, wgrads=wgrads)
+[rank0]:            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank0]:   File "/home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/python/primus_zero/collective_gemm/ops.py", line 424, in zero_gemm_rs_group
+[rank0]:     mod.gemm_rs(*e["args"], first_tile=0, num_tiles=e["peer_tiles"])
+[rank0]: RuntimeError: /home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/csrc/gemm/gfx1250/kernel.cuh:44 in function launch_tiles: Assertion failed: first == 0 && count == s.tiles(). zero GEMM: gfx1250 launches every tile
+[rank3]: Traceback (most recent call last):
+[rank3]:   File "/home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/tests/collective_gemm/test_zero_rs_group.py", line 114, in <module>
+[rank3]:     main()
+[rank3]:   File "/home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/tests/collective_gemm/test_zero_rs_group.py", line 93, in main
+[rank3]:     outs = zero_gemm_rs_group(ops, g, chunks=chunks, wgrads=wgrads)
+[rank3]:            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank3]:   File "/home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/python/primus_zero/collective_gemm/ops.py", line 424, in zero_gemm_rs_group
+[rank3]:     mod.gemm_rs(*e["args"], first_tile=0, num_tiles=e["peer_tiles"])
+[rank3]: RuntimeError: /home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/csrc/gemm/gfx1250/kernel.cuh:44 in function launch_tiles: Assertion failed: first == 0 && count == s.tiles(). zero GEMM: gfx1250 launches every tile
+[rank2]: Traceback (most recent call last):
+[rank2]:   File "/home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/tests/collective_gemm/test_zero_rs_group.py", line 114, in <module>
+[rank2]:     main()
+[rank2]:   File "/home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/tests/collective_gemm/test_zero_rs_group.py", line 93, in main
+[rank2]:     outs = zero_gemm_rs_group(ops, g, chunks=chunks, wgrads=wgrads)
+[rank2]:            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank2]:   File "/home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/python/primus_zero/collective_gemm/ops.py", line 424, in zero_gemm_rs_group
+[rank2]:     mod.gemm_rs(*e["args"], first_tile=0, num_tiles=e["peer_tiles"])
+[rank2]: RuntimeError: /home/xiaompen/zeroep_runs/rt_tmp/zcpj/zero/csrc/gemm/gfx1250/kernel.cuh:44 in function launch_tiles: Assertion failed: first == 0 && count == s.tiles(). zero GEMM: gfx1250 launches every tile
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 8 did not drain (rptr 0, wptr 336); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 8 did not drain (rptr 0, wptr 336); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 8 did not drain (rptr 0, wptr 336); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 8 did not drain (rptr 0, wptr 336); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 9 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 9 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 9 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 9 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 10 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 10 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 10 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 10 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 11 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 11 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 11 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 11 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 12 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 12 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 12 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 12 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 13 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 13 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 13 did not drain (rptr 0, wptr 152); destroying it
+[primus_zero] zero_collective_gated/0: the SDMA queue on engine 13 did not drain (rptr 0, wptr 152); destroying it
+W1215 14:03:44.957000 17601 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 17753 closing signal SIGTERM
+W1215 14:03:44.958000 17601 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 17754 closing signal SIGTERM
+W1215 14:03:44.958000 17601 torch/distributed/elastic/multiprocessing/api.py:1028] Sending process 17755 closing signal SIGTERM
+E1215 14:03:45.121000 17601 torch/distributed/elastic/multiprocessing/api.py:1002] failed (exitcode: 1) local_rank: 3 (pid: 17756) of binary: /opt/venv/bin/python3
+Traceback (most recent call last):
+  File "/opt/venv/bin/torchrun", line 10, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 380, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1138, in main
+    run(args)
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/run.py", line 1129, in run
+    elastic_launch(
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 197, in __call__
+    return launch_agent(
+           ^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/torch/distributed/launcher/api.py", line 386, in launch_agent
+    raise ChildFailedError(
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError:
+============================================================
+tests/collective_gemm/test_zero_rs_group.py FAILED
+------------------------------------------------------------
+Failures:
+[1]:
+  time      : 2026-12-15_14:03:45
+  host      : ctheliosr-rck-g02-e15-02.rck.dcgpu
+  rank      : 0 (local_rank: 0)
+  exitcode  : 1 (pid: 17753)
+  error_file: <N/A>
+  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html
+[2]:
+  time      : 2026-12-15_14:03:45
+  host      : ctheliosr-rck-g02-e15-02.rck.dcgpu
+  rank      : 1 (local_rank: 1)
+  exitcode  : 1 (pid: 17754)
+  error_file: <N/A>
+  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html
+[3]:
+  time      : 2026-12-15_14:03:45
+  host      : ctheliosr-rck-g02-e15-02.rck.dcgpu
+  rank      : 2 (local_rank: 2)
+  exitcode  : 1 (pid: 17755)
+  error_file: <N/A>
+  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html
+------------------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  time      : 2026-12-15_14:03:44
+  host      : ctheliosr-rck-g02-e15-02.rck.dcgpu
+  rank      : 3 (local_rank: 3)
+  exitcode  : 1 (pid: 17756)
+  error_file: <N/A>
+  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html
+============================================================
+EXIT 1 14:03:45

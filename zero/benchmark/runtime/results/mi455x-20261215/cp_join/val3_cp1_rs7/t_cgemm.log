@@ -1,0 +1,7 @@
+CMD [cp=1 restart=7] python3 -m pytest tests/collective_gemm -q -rs
+START 00:45:42
+...s                                                                     [100%]
+=========================== short test summary info ============================
+SKIPPED [1] tests/collective_gemm/test_zero_collective_gemm_gfx1250.py:327: needs 8 GPUs
+3 passed, 1 skipped in 15.78s
+EXIT 0 00:45:58

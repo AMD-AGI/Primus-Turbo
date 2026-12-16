@@ -182,7 +182,8 @@
     - collective AG/RS/A2A 与 HEAD 相同：1 MiB 以下 7 轮，中位数 +0.5%，每个点都在 HEAD 自身 7 轮的范围内；4–64 MiB 3 轮，中位数 −0.2%；
     - EP 训练步（`bench_moe_ep.py`，T=8192，2 轮）76.92 ms 对 76.95 ms。
   - 定位是统一和正确性，不声称训练步收益。
-- **R7（04）**：在持续跑的 GEMM 旁边，Zero 的 join 驻留一个 wave，约让 GEMM 慢 10%；Zero 自己的投递 kernel 要排队等 CU 槽位，数据量小时这部分固定延迟占比大。join 和投递改到 CP 侧（`hipStreamWaitValue`、主机或 CP 投递）列为 P4 候选，要在训练步上验证。- 接下来：统一 Signal（64 位、`≥`、独占 cache line、放在读端）和设备侧 epoch，然后是计划构建器、IB 和 Push/Xfer 合并。
+- **R7（04）**：在持续跑的 GEMM 旁边，Zero 的 join 驻留一个 wave，约让 GEMM 慢 10%；Zero 自己的投递 kernel 要排队等 CU 槽位，数据量小时这部分固定延迟占比大。join 和投递改到 CP 侧（`hipStreamWaitValue`、主机或 CP 投递）列为 P4 候选，要在训练步上验证。
+- 接下来：统一 Signal（64 位、`≥`、独占 cache line、放在读端）和设备侧 epoch，然后是计划构建器、IB 和 Push/Xfer 合并。
 
 ## P4 · 研究原型（按 P0 的结论选择）
 
@@ -195,6 +196,18 @@
 | collective 的 join 换成 CP 等待（R7） | 现有 join kernel | 持续跑的 GEMM 在 collective 旁边的速度（R7：约 10% 来自驻留的 join wave）；collective 自身的延迟 |
 | ZeroMoE expert 级流水（dispatch + GEMM1；GEMM2 + combine） | dispatch → 全量等待 → grouped GEMM → combine | MoE 层时间；各 expert 到达时间分布；信号数量的开销 |
 | 候选 2：按模型选块大小和队列数 | 现有手调参数 | 小块流水的有效带宽 |
+
+**进度（2026-12-15）**：collective 的 join 换成 CP 等待（04 R8），只改 gfx1250，默认关闭：
+
+- 打开方式：`GPU_STREAMOPS_CP_WAIT=1`。这是 ROCclr 的变量，作用于整个进程：所有 `hipStreamWaitValue` 都变成 CP 等待，而且只接受 signal 内存。
+- 打开后，join 是 poster signal 上的一个 `hipStreamWaitValue32`，传输期间 CU 上没有驻留的 wave。带 signal 的投递里，队列 0 在自己的 done FENCE 后面轮询其他队列的 done，然后写 signal。2^30 处重新编号。
+- 4 卡、持续跑的 GEMM 8192³ 旁边跑 Zero AG sym（每 rank 1024 MiB）：GEMM 从 82% 到 86%，只拿回 R7 估计的约 10% 中的一半。
+- 代价：
+  - 单独跑时每次调用多约 5 µs，1 MiB 以下慢 11–22%；
+  - 64 MiB 的 Zero AG sym 单独跑慢约 5%；
+  - 关闭时与 HEAD 相同（7 轮）。
+- 每个队列一个 CP 等待的版本，GEMM 能到 91%，但每次调用多约 60 µs（64 MiB 慢 25%），没有采用。两版差距的原因没有查清，见 R8。
+- 训练步：collective GEMM 没有端到端脚本，收益只在算子级。EP 训练步不经过 poster 的 join，只验证了打开变量后训练步正常、时间相同（中位数 76.8 对 76.7 ms）。
 
 **最终验证**：任何被采纳的性能改动，都要在真实 LLM 训练步中确认端到端收益，而不只是在单算子基准上。
 

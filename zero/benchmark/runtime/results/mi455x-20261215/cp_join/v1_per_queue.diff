@@ -1,0 +1,212 @@
+diff --git a/zero/csrc/collective/zero_collective.cu b/zero/csrc/collective/zero_collective.cu
+index 11950fb8..d6b894cd 100644
+--- a/zero/csrc/collective/zero_collective.cu
++++ b/zero/csrc/collective/zero_collective.cu
+@@ -45,7 +45,10 @@
+ #include "runtime/sync/sys_sync.cuh"
+
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <memory>
++#include <strings.h>
+ #include <type_traits>
+
+ namespace primus_turbo::zero_collective {
+@@ -59,9 +62,15 @@ constexpr uint64_t kMaxCopyBytes = kMaxCopyLinearBytes;
+ constexpr uint64_t kRingBytes    = 4ull << 20;
+ constexpr uint32_t kPollInterval = 0x10;
+
++// Queue i's done value: done[i] of one uncached allocation, or (CP join) the value of an HSA signal
++// of its own, in host memory: hipStreamWaitValue32 on the CP takes signal memory only, 8 bytes each.
++struct DoneSlots {
++    uint32_t *at[kMaxQueues];
++};
++
+ struct PostArgs {
+     DeviceQueue *dq;
+-    uint32_t    *done;
++    DoneSlots    done;
+     int          Q;
+     uint32_t     seq;
+     uint32_t     wait;   // gfx950: the post to wait for: seq - 1, or seq - 2 for a chained one
+@@ -133,9 +142,9 @@ __device__ __forceinline__ void post_block(const PostArgs &a, int i) {
+     const uint64_t      dw    = n * item + (sig ? kFenceDwords : 0);
+     DeviceQueue        &q     = a.dq[i];
+     if (threadIdx.x == 0) {
+-        stored = !zero_arch::kGfx950 && n == 0 && sig && store_done_if_idle(a.done + i, a.seq);
++        stored = !zero_arch::kGfx950 && n == 0 && sig && store_done_if_idle(a.done.at[i], a.seq);
+         if (!stored)
+-            start_dw = post_start(q, a.done + i, a.wait, dw * 4);
++            start_dw = post_start(q, a.done.at[i], a.wait, dw * 4);
+     }
+     __syncthreads();
+     if (stored)
+@@ -170,7 +179,7 @@ __device__ __forceinline__ void post_block(const PostArgs &a, int i) {
+             put_fence(q.ring, at + item - kFenceDwords, mask, p.flag[j] + c * 8ull, a.flag);
+     }
+     if (threadIdx.x == 0 && sig)
+-        put_fence(q.ring, s + n * item, mask, (uint64_t) (a.done + i), a.seq);
++        put_fence(q.ring, s + n * item, mask, (uint64_t) a.done.at[i], a.seq);
+     commit(q, s + dw, dw != 0, true);
+ }
+
+@@ -186,7 +195,7 @@ constexpr int kMaxQueueItems = kMaxChunks * kMaxXfers;
+
+ struct XferArgs {
+     DeviceQueue *dq;
+-    uint32_t    *done;
++    DoneSlots    done;
+     int          Q;
+     uint32_t     seq;
+     uint32_t     flag;
+@@ -228,14 +237,14 @@ __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
+         // A queue without packets is not rung if its engine has finished the previous post: gfx950
+         // waits for that, then the CU writes the done value; gfx1250 only checks for it.
+         if constexpr (zero_arch::kGfx950) {
+-            start_dw = post_start(q, a.done + i, a.seq - 1, 0);
++            start_dw = post_start(q, a.done.at[i], a.seq - 1, 0);
+             stored   = at[n] == 0;
+             if (stored)
+-                store_sys(a.done + i, a.seq);
++                store_sys(a.done.at[i], a.seq);
+         } else {
+-            stored = at[n] == 0 && store_done_if_idle(a.done + i, a.seq);
++            stored = at[n] == 0 && store_done_if_idle(a.done.at[i], a.seq);
+             if (!stored)
+-                start_dw = post_start(q, a.done + i, a.seq - 1, (at[n] + kFenceDwords) * 4ull);
++                start_dw = post_start(q, a.done.at[i], a.seq - 1, (at[n] + kFenceDwords) * 4ull);
+         }
+     }
+     __syncthreads();
+@@ -264,7 +273,7 @@ __device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
+             put_fence(q.ring, w, mask, x.fence[f] + 8ull * c, a.flag);
+     }
+     if (threadIdx.x == 0)
+-        put_fence(q.ring, s + at[n], mask, (uint64_t) (a.done + i), a.seq);
++        put_fence(q.ring, s + at[n], mask, (uint64_t) a.done.at[i], a.seq);
+     commit<Release::System>(q, s + at[n] + kFenceDwords, true, true);
+ }
+
+@@ -276,12 +285,27 @@ __global__ void __launch_bounds__(kThreads) xfer_kernel(XferArgs a, XferArgs b)
+         xfer_block(b, blockIdx.x - a.Q);
+ }
+
+-__global__ void join_kernel(const uint32_t *done, int Q, uint32_t seq) {
++__global__ void join_kernel(DoneSlots done, int Q, uint32_t seq) {
+     if ((int) threadIdx.x < Q)
+-        while (!reached(load_sys(done + threadIdx.x), seq))
++        while (!reached(load_sys(done.at[threadIdx.x]), seq))
+             __builtin_amdgcn_s_sleep(8);
+ }
+
++// gfx1250 with ROCclr's GPU_STREAMOPS_CP_WAIT on: join is a CP wait per queue, with no wave resident
++// while the copies run (docs/runtime/04 R7). Without it hipStreamWaitValue32 is a blit kernel that
++// spins on a CU, and it takes no other memory than signal memory with it.
++bool cp_join_enabled() {
++    if (zero_arch::kGfx950)
++        return false;
++    const char *v = std::getenv("GPU_STREAMOPS_CP_WAIT");
++    return v != nullptr && (std::strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0);
++}
++
++uint32_t seq_restart() {
++    const int n = env_int("PRIMUS_TURBO_ZERO_SEQ_RESTART", 0);
++    return n > 0 ? (uint32_t) n : 1u << 30;
++}
++
+ // gfx1250: a lease of the registry; gfx950: a pool shared by owner.
+ using Queues = std::conditional_t<zero_arch::kGfx950, QueuePool, Lease>;
+
+@@ -307,27 +331,47 @@ public:
+         int device;
+         PRIMUS_TURBO_CHECK_HIP(hipGetDevice(&device));
+         take_queues(pool, owner, device, engines);
+-        // The engines write it and the kernels poll it: uncached, so a CU load does not keep a
+-        // stale line of an earlier post. The FENCE that writes it uses L2 BYPASS (see put_fence).
+-        PRIMUS_TURBO_CHECK_HIP(
+-            hipExtMallocWithFlags((void **) &done, kMaxQueues * 4, hipDeviceMallocUncached));
+-        PRIMUS_TURBO_CHECK_HIP(hipMemset(done, 0, kMaxQueues * 4));
++        if (cp_join) {
++            for (int i = 0; i < Q; i++) {
++                PRIMUS_TURBO_CHECK_HIP(
++                    hipExtMallocWithFlags((void **) &done.at[i], 8, hipMallocSignalMemory));
++                PRIMUS_TURBO_CHECK_HIP(hipMemset(done.at[i], 0, 8));
++            }
++        } else {
++            // The engines write it and the kernels poll it: uncached, so a CU load does not keep a
++            // stale line of an earlier post. The FENCE that writes it uses L2 BYPASS (see
++            // put_fence).
++            PRIMUS_TURBO_CHECK_HIP(
++                hipExtMallocWithFlags((void **) &block, kMaxQueues * 4, hipDeviceMallocUncached));
++            PRIMUS_TURBO_CHECK_HIP(hipMemset(block, 0, kMaxQueues * 4));
++            for (int i = 0; i < kMaxQueues; i++)
++                done.at[i] = block + i;
++        }
+         PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
+     }
+     ~Poster() {
+         (void) hipDeviceSynchronize();
+-        (void) hipFree(done);
++        if (cp_join)
++            for (int i = 0; i < Q; i++)
++                (void) hipFree(done.at[i]);
++        else
++            (void) hipFree(block);
+     }
+
+-    int      Q;
+-    uint32_t seq = 0;
++    int        Q;
++    const bool cp_join = cp_join_enabled();
++    // CP join: the numbering starts again once join reaches this sequence number, as the CP's
++    // >= compares the done values unsigned (2^30; env PRIMUS_TURBO_ZERO_SEQ_RESTART, for tests)
++    const uint32_t restart_seq = seq_restart();
++    uint32_t       seq         = 0;
+     // the latest post that signals (join waits for it; must be the latest)
+     uint32_t signaled = 0;
+     // chained posts (one call's pushes after its first): the post they wait for (the one before the
+     // call) and the ring bytes of the call's posts so far
+     uint32_t                chain_wait  = 0;
+     uint64_t                chain_bytes = 0;
+-    uint32_t               *done        = nullptr;
++    DoneSlots               done{};
++    uint32_t               *block = nullptr; // the done values without CP join
+     std::shared_ptr<Queues> pool;
+ };
+
+@@ -534,16 +578,30 @@ void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_f
+ void join(Poster *poster, hipStream_t stream) {
+     PRIMUS_TURBO_CHECK(poster->signaled == poster->seq, "join after post ", poster->seq,
+                        ", which does not signal (the latest that does: ", poster->signaled, ")");
+-    join_kernel<<<1, kMaxQueues, 0, stream>>>(poster->done, poster->Q, poster->seq);
+-    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
++    if (!poster->cp_join) {
++        join_kernel<<<1, kMaxQueues, 0, stream>>>(poster->done, poster->Q, poster->seq);
++        PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
++        return;
++    }
++    for (int i = 0; i < poster->Q; i++)
++        PRIMUS_TURBO_CHECK_HIP(hipStreamWaitValue32(stream, poster->done.at[i], poster->seq,
++                                                    hipStreamWaitValueGte, 0xffffffffu));
++    if (poster->seq >= poster->restart_seq) {
++        // past the waits every engine has finished the poster's posts (done = seq everywhere)
++        for (int i = 0; i < poster->Q; i++)
++            PRIMUS_TURBO_CHECK_HIP(hipMemsetD32Async(poster->done.at[i], 0, 1, stream));
++        poster->seq = poster->signaled = poster->chain_wait = 0;
++        poster->chain_bytes                                 = 0;
++    }
+ }
+
+ std::vector<QueueState> queue_state(const Poster *poster) {
+     uint32_t    done[kMaxQueues];
+     hipStream_t side;
+     PRIMUS_TURBO_CHECK_HIP(hipStreamCreateWithFlags(&side, hipStreamNonBlocking));
+-    PRIMUS_TURBO_CHECK_HIP(
+-        hipMemcpyAsync(done, poster->done, poster->Q * 4, hipMemcpyDefault, side));
++    for (int i = 0; i < poster->Q; i++)
++        PRIMUS_TURBO_CHECK_HIP(
++            hipMemcpyAsync(done + i, poster->done.at[i], 4, hipMemcpyDefault, side));
+     PRIMUS_TURBO_CHECK_HIP(hipStreamSynchronize(side));
+     PRIMUS_TURBO_CHECK_HIP(hipStreamDestroy(side));
+     std::vector<QueueState> out;

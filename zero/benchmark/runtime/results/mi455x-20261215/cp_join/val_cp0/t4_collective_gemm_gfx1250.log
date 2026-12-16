@@ -1,0 +1,10 @@
+CMD [cp=0 restart=0] torchrun --nproc_per_node 4 tests/collective_gemm/test_zero_collective_gemm_gfx1250.py
+START 14:05:41
+W1215 14:05:42.657000 21389 torch/distributed/run.py:982]
+W1215 14:05:42.657000 21389 torch/distributed/run.py:982] *****************************************
+W1215 14:05:42.657000 21389 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1215 14:05:42.657000 21389 torch/distributed/run.py:982] *****************************************
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+zero collective gemm gfx1250 (hip): all cases passed (n=4)
+EXIT 0 14:05:49

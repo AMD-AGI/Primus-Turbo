@@ -1,0 +1,101 @@
+R8 (docs/runtime/04): collective join as a CP wait (GPU_STREAMOPS_CP_WAIT=1), 2026-12-15, 4x MI455X, HSA_ENABLE_SDMA=0.
+Builds: zp3a = HEAD (dd30df89 code), zcpj = HEAD + this change (CP join v2: one CP wait, queue 0 polls the
+other queues' done and writes the poster's signal), zcpj1 = v1 (v1_per_queue.diff: a signal per queue,
+one CP wait per queue), zcpj_t100 / zcpj_t1000 = v2 with the tail polls' interval 0x100 / 0x1000 (0x10 in
+v2), zcpj_hd = v2 with done in hipHostMallocCoherent memory instead of uncached VRAM.
+
+probe/        cp_wait_probe.py: memory kinds the CP wait takes (check_*), cost of k waits (CP: signal memory;
+              kernel: uncached), sustained GEMM 8192^3 next to a pending CP wait or a nap wave
+phases/       overlap_phases.py, zcpj CP 0/1, 3 rounds (cpj_bench.sh phases)
+ab/           zcpj1 CP1, zcpj CP1, zcpj CP0 alternating, 3 rounds (cpj_ab.sh)
+ab_interval/  zcpj1, zcpj, zcpj_t100, zcpj_t1000 (all CP1)
+ab_hostdone/  zcpj1, zcpj, zcpj_hd (all CP1)
+val_cp0/ val_cp1/ val_cp1_rs7/  tests on zcpj, CP 0 / 1 / 1 with PRIMUS_TURBO_ZERO_SEQ_RESTART=7 (cpj_val.sh)
+val3_cp0/ val3_cp1_rs7/         the same on the committed code (join orders the lane before the reset),
+                                2026-12-16 after the machine's reboot
+coll/         bench_zero_collectives alone, zp3a / zcpj CP0 / zcpj CP1, 3 rounds alternating
+coll7/        the same <= 1 MiB, zp3a / zcpj CP0, 7 rounds
+train/        bench_moe_ep.py (EP training step), zcpj CP 0/1, 2 rounds (train_run.sh)
+scripts/      the run scripts
+
+overlap_phases, GEMM next to Zero AG sym = gemm+load / gemm alone; load = Zero alone
+
+phases:
+  ph_s1024_cp0_1             gemm  82.4%  zero next to gemm 1193.8 GB/s  zero alone 1252.9 GB/s
+  ph_s1024_cp0_2             gemm  82.0%  zero next to gemm 1160.5 GB/s  zero alone 1205.6 GB/s
+  ph_s1024_cp0_3             gemm  81.9%  zero next to gemm 1167.9 GB/s  zero alone 1235.3 GB/s
+  ph_s1024_cp1_1             gemm  86.9%  zero next to gemm 1164.0 GB/s  zero alone 1277.7 GB/s
+  ph_s1024_cp1_2             gemm  85.9%  zero next to gemm 1159.6 GB/s  zero alone 1237.7 GB/s
+  ph_s1024_cp1_3             gemm  88.1%  zero next to gemm 1137.7 GB/s  zero alone 1229.8 GB/s
+  ph_s64_cp0_1               gemm  97.3%  zero next to gemm 1035.5 GB/s  zero alone 1094.1 GB/s
+  ph_s64_cp0_2               gemm  98.5%  zero next to gemm 1044.2 GB/s  zero alone 1085.5 GB/s
+  ph_s64_cp0_3               gemm  99.5%  zero next to gemm 1052.7 GB/s  zero alone 1076.1 GB/s
+  ph_s64_cp1_1               gemm  99.0%  zero next to gemm  995.8 GB/s  zero alone 1025.0 GB/s
+  ph_s64_cp1_2               gemm  97.8%  zero next to gemm  977.9 GB/s  zero alone 1028.6 GB/s
+  ph_s64_cp1_3               gemm  98.6%  zero next to gemm  996.6 GB/s  zero alone 1030.0 GB/s
+
+ab:
+  ph_s1024_zcpj1_cp1_1       gemm  91.8%  zero next to gemm 1165.8 GB/s  zero alone 1202.7 GB/s
+  ph_s1024_zcpj1_cp1_2       gemm  90.4%  zero next to gemm 1154.1 GB/s  zero alone 1223.4 GB/s
+  ph_s1024_zcpj1_cp1_3       gemm  91.3%  zero next to gemm 1165.3 GB/s  zero alone 1212.7 GB/s
+  ph_s1024_zcpj_cp0_1        gemm  81.2%  zero next to gemm 1173.9 GB/s  zero alone 1236.3 GB/s
+  ph_s1024_zcpj_cp0_2        gemm  82.0%  zero next to gemm 1185.0 GB/s  zero alone 1249.1 GB/s
+  ph_s1024_zcpj_cp0_3        gemm  81.6%  zero next to gemm 1166.2 GB/s  zero alone 1236.1 GB/s
+  ph_s1024_zcpj_cp1_1        gemm  86.1%  zero next to gemm 1164.8 GB/s  zero alone 1238.7 GB/s
+  ph_s1024_zcpj_cp1_2        gemm  85.5%  zero next to gemm 1124.5 GB/s  zero alone 1233.3 GB/s
+  ph_s1024_zcpj_cp1_3        gemm  86.1%  zero next to gemm 1163.2 GB/s  zero alone 1240.3 GB/s
+  ph_s64_zcpj1_cp1_1         gemm  99.0%  zero next to gemm  805.6 GB/s  zero alone  817.8 GB/s
+  ph_s64_zcpj1_cp1_2         gemm  98.7%  zero next to gemm  793.5 GB/s  zero alone  832.4 GB/s
+  ph_s64_zcpj1_cp1_3         gemm  98.9%  zero next to gemm  802.6 GB/s  zero alone  816.3 GB/s
+  ph_s64_zcpj_cp0_1          gemm  98.7%  zero next to gemm 1040.9 GB/s  zero alone 1097.2 GB/s
+  ph_s64_zcpj_cp0_2          gemm  98.0%  zero next to gemm 1047.3 GB/s  zero alone 1085.4 GB/s
+  ph_s64_zcpj_cp0_3          gemm  97.4%  zero next to gemm 1058.5 GB/s  zero alone 1078.8 GB/s
+  ph_s64_zcpj_cp1_1          gemm  98.6%  zero next to gemm  898.7 GB/s  zero alone 1044.0 GB/s
+  ph_s64_zcpj_cp1_2          gemm  97.9%  zero next to gemm 1007.0 GB/s  zero alone 1024.8 GB/s
+  ph_s64_zcpj_cp1_3          gemm  98.5%  zero next to gemm  984.2 GB/s  zero alone 1025.8 GB/s
+
+ab_interval:
+  ph_s1024_zcpj1_cp1_1       gemm  90.6%  zero next to gemm 1164.0 GB/s  zero alone 1201.9 GB/s
+  ph_s1024_zcpj1_cp1_2       gemm  91.0%  zero next to gemm 1157.7 GB/s  zero alone 1228.4 GB/s
+  ph_s1024_zcpj1_cp1_3       gemm  88.8%  zero next to gemm 1157.3 GB/s  zero alone 1243.6 GB/s
+  ph_s1024_zcpj_cp1_1        gemm  86.2%  zero next to gemm 1166.4 GB/s  zero alone 1262.3 GB/s
+  ph_s1024_zcpj_cp1_2        gemm  85.9%  zero next to gemm 1160.7 GB/s  zero alone 1254.2 GB/s
+  ph_s1024_zcpj_cp1_3        gemm  86.4%  zero next to gemm 1152.9 GB/s  zero alone 1248.2 GB/s
+  ph_s1024_zcpj_t1000_cp1_1  gemm  87.3%  zero next to gemm 1136.0 GB/s  zero alone 1227.4 GB/s
+  ph_s1024_zcpj_t1000_cp1_2  gemm  86.3%  zero next to gemm 1140.3 GB/s  zero alone 1202.1 GB/s
+  ph_s1024_zcpj_t1000_cp1_3  gemm  86.5%  zero next to gemm 1118.9 GB/s  zero alone 1194.6 GB/s
+  ph_s1024_zcpj_t100_cp1_1   gemm  86.6%  zero next to gemm 1149.5 GB/s  zero alone 1231.4 GB/s
+  ph_s1024_zcpj_t100_cp1_2   gemm  86.8%  zero next to gemm 1169.0 GB/s  zero alone 1248.4 GB/s
+  ph_s1024_zcpj_t100_cp1_3   gemm  86.1%  zero next to gemm 1161.0 GB/s  zero alone 1262.9 GB/s
+  ph_s64_zcpj1_cp1_1         gemm  98.9%  zero next to gemm  798.0 GB/s  zero alone  805.9 GB/s
+  ph_s64_zcpj1_cp1_2         gemm  97.8%  zero next to gemm  805.0 GB/s  zero alone  826.2 GB/s
+  ph_s64_zcpj1_cp1_3         gemm  98.7%  zero next to gemm  787.1 GB/s  zero alone  823.7 GB/s
+  ph_s64_zcpj_cp1_1          gemm  98.4%  zero next to gemm 1004.2 GB/s  zero alone 1036.5 GB/s
+  ph_s64_zcpj_cp1_2          gemm  99.1%  zero next to gemm  997.7 GB/s  zero alone 1050.2 GB/s
+  ph_s64_zcpj_cp1_3          gemm  99.2%  zero next to gemm 1000.6 GB/s  zero alone 1056.1 GB/s
+  ph_s64_zcpj_t1000_cp1_1    gemm  97.5%  zero next to gemm  739.1 GB/s  zero alone  812.2 GB/s
+  ph_s64_zcpj_t1000_cp1_2    gemm  98.4%  zero next to gemm  761.1 GB/s  zero alone  796.9 GB/s
+  ph_s64_zcpj_t1000_cp1_3    gemm  98.7%  zero next to gemm  762.9 GB/s  zero alone  794.7 GB/s
+  ph_s64_zcpj_t100_cp1_1     gemm  96.5%  zero next to gemm  878.1 GB/s  zero alone 1074.5 GB/s
+  ph_s64_zcpj_t100_cp1_2     gemm  98.1%  zero next to gemm  963.4 GB/s  zero alone 1000.3 GB/s
+  ph_s64_zcpj_t100_cp1_3     gemm  98.9%  zero next to gemm  962.3 GB/s  zero alone 1016.4 GB/s
+
+ab_hostdone:
+  ph_s1024_zcpj1_cp1_1       gemm  90.1%  zero next to gemm 1161.5 GB/s  zero alone 1227.2 GB/s
+  ph_s1024_zcpj1_cp1_2       gemm  90.2%  zero next to gemm 1173.3 GB/s  zero alone 1195.0 GB/s
+  ph_s1024_zcpj1_cp1_3       gemm  90.9%  zero next to gemm 1159.3 GB/s  zero alone 1223.2 GB/s
+  ph_s1024_zcpj_cp1_1        gemm  88.3%  zero next to gemm 1149.6 GB/s  zero alone 1229.6 GB/s
+  ph_s1024_zcpj_cp1_2        gemm  86.8%  zero next to gemm 1161.1 GB/s  zero alone 1209.7 GB/s
+  ph_s1024_zcpj_cp1_3        gemm  85.9%  zero next to gemm 1161.9 GB/s  zero alone 1244.6 GB/s
+  ph_s1024_zcpj_hd_cp1_1     gemm  87.1%  zero next to gemm 1162.7 GB/s  zero alone 1227.3 GB/s
+  ph_s1024_zcpj_hd_cp1_2     gemm  86.5%  zero next to gemm 1167.1 GB/s  zero alone 1241.4 GB/s
+  ph_s1024_zcpj_hd_cp1_3     gemm  85.9%  zero next to gemm 1151.6 GB/s  zero alone 1250.3 GB/s
+  ph_s64_zcpj1_cp1_1         gemm  99.1%  zero next to gemm  813.8 GB/s  zero alone  816.1 GB/s
+  ph_s64_zcpj1_cp1_2         gemm  98.1%  zero next to gemm  805.5 GB/s  zero alone  815.8 GB/s
+  ph_s64_zcpj1_cp1_3         gemm  98.9%  zero next to gemm  792.8 GB/s  zero alone  786.8 GB/s
+  ph_s64_zcpj_cp1_1          gemm  97.7%  zero next to gemm  988.6 GB/s  zero alone 1032.1 GB/s
+  ph_s64_zcpj_cp1_2          gemm  98.0%  zero next to gemm  997.0 GB/s  zero alone 1029.3 GB/s
+  ph_s64_zcpj_cp1_3          gemm  97.5%  zero next to gemm  976.1 GB/s  zero alone 1020.9 GB/s
+  ph_s64_zcpj_hd_cp1_1       gemm  98.2%  zero next to gemm  972.4 GB/s  zero alone 1015.1 GB/s
+  ph_s64_zcpj_hd_cp1_2       gemm  98.0%  zero next to gemm  967.3 GB/s  zero alone 1019.6 GB/s
+  ph_s64_zcpj_hd_cp1_3       gemm  97.5%  zero next to gemm  940.5 GB/s  zero alone 1000.3 GB/s

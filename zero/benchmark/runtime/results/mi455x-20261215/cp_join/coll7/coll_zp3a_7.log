@@ -1,0 +1,32 @@
+W1215 14:58:54.278000 49467 torch/distributed/run.py:982]
+W1215 14:58:54.278000 49467 torch/distributed/run.py:982] *****************************************
+W1215 14:58:54.278000 49467 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1215 14:58:54.278000 49467 torch/distributed/run.py:982] *****************************************
+R=4, bf16, us (median, max over ranks); paths ['push', 'pull', 'sym']
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated. Please use `torch.distributed.all_gather_single` instead.
+  return func(*args, **kwargs)
+sweep                              ag        0.06 MiB  rccl=    22.2 push=    26.3 pull=    28.5 sym=    26.9  best/rccl=0.843  busbw rccl=    8.9 zero=    7.5 GB/s
+sweep                              ag        0.25 MiB  rccl=    22.6 push=    28.0 pull=    30.3 sym=    28.0  best/rccl=0.806  busbw rccl=   34.8 zero=   28.1 GB/s
+sweep                              ag        1.00 MiB  rccl=    22.6 push=    30.2 pull=    32.4 sym=    29.8  best/rccl=0.760  busbw rccl=  139.0 zero=  105.7 GB/s
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: FutureWarning: `torch.distributed.reduce_scatter_tensor` is deprecated. Please use `torch.distributed.reduce_scatter_single` instead.
+  return func(*args, **kwargs)
+sweep                              rs        0.06 MiB  rccl=    21.6 zero=    35.2  best/rccl=0.614  busbw rccl=    2.3 zero=    1.4 GB/s
+sweep                              rs        0.25 MiB  rccl=    21.6 zero=    27.6  best/rccl=0.782  busbw rccl=    9.1 zero=    7.1 GB/s
+sweep                              rs        1.00 MiB  rccl=    23.1 zero=    28.4  best/rccl=0.813  busbw rccl=   34.1 zero=   27.7 GB/s
+sweep                              a2a       0.06 MiB  rccl=    21.7 push=    26.1 pull=    26.7 sym=    27.9  best/rccl=0.829  busbw rccl=    2.3 zero=    1.9 GB/s
+sweep                              a2a       0.25 MiB  rccl=    22.4 push=    25.8 pull=    25.9 sym=    25.5  best/rccl=0.881  busbw rccl=    8.8 zero=    7.7 GB/s
+sweep                              a2a       1.00 MiB  rccl=    20.6 push=    27.0 pull=    25.9 sym=    26.1  best/rccl=0.793  busbw rccl=   38.2 zero=   30.3 GB/s
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)

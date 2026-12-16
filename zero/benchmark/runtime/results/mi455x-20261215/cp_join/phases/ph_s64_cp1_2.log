@@ -1,0 +1,11 @@
+CMD [/home/xiaompen/zeroep_runs/rt_tmp/zcpj GPU_STREAMOPS_CP_WAIT=1] env COMM=zero SHARD=64 SECS=3 torchrun --nproc_per_node 4 /home/xiaompen/zeroep_runs/wt_research/zero/benchmark/runtime/overlap_phases.py
+START 14:14:24
+W1215 14:14:24.992000 26061 torch/distributed/run.py:982]
+W1215 14:14:24.992000 26061 torch/distributed/run.py:982] *****************************************
+W1215 14:14:24.992000 26061 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed.
+W1215 14:14:24.992000 26061 torch/distributed/run.py:982] *****************************************
+PHASE gemm 1797344070.827 1797344074.470 gemm 2031.9 TFLOP/s (3742 ms)
+PHASE gemm+load 1797344074.570 1797344082.698 gemm 1986.4 TFLOP/s (3828 ms)  zero 977.9 GB/s (4976 ms)
+PHASE load 1797344082.816 1797344085.772 zero 1028.6 GB/s (2957 ms)
+PHASE idle 1797344085.773 1797344088.774
+EXIT 0 14:14:51
