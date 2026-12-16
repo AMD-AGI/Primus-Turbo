@@ -202,7 +202,25 @@
   - 测试 `test_zero_rs_group.py` 在 gfx1250 上跳过 wgrad 用例（`zero_gemm_wgrad` 只有 gfx950 有）。
   - 验证：修复后测试全部通过（同一个测试在 HEAD 上仍报断言），其余正确性测试不变。`bench_zero_gemm_tile.py` 单卡 3 轮交替，几何平均 432.7–434.1 µs，HEAD 是 432.3–434.4 µs。
   - `bench_zero_vs_cu.py` 的每个算子都带 wgrad，是 gfx950 的基准，在 gfx1250 上仍然跑不通。
-- 接下来：设备侧 epoch（collective 可以被 CUDA graph 捕获）、计划构建器、IB。
+- **P3c 设备侧 epoch**（只改 gfx1250；设计见 06 §6.4 "现状"）：
+  - AG/RS/A2A 和 4 个 collective GEMM 可以被 CUDA graph capture。从第一次被 capture 的调用起，post、reduce、GEMM kernel 从 workspace 的 epoch 字读 epoch（以主机值为下限），`join_call`（一个 kernel：等各 poster、清零本次的计数器、推进 epoch）把它存回。poster 被 capture 后在设备上给投递编号；CP join 对它永久关闭。
+  - gfx1250 的 tile 计数器改成按次目标，由 `join_call` 清零，不再由主机累计。
+  - capture 前提：每个形状先 eager 跑一次。capture 中建队列、建计数器、扩 workspace 都会报 "run one eager step before CUDA graph capture"。
+  - 测试：`test_zero_collectives_gfx1250.py` 的 `graph_capture` 替换原来的 `graph_capture_rejected`。它把 AG（push、一跳）、RS、A2A（pull）、ag_gemm、gemm_rs、a2a_gemm、gemm_a2a 捕获进一个 graph，每次 replay 换输入，replay 之间插 eager 调用，两次 replay 之间不同步，最后检查设备 epoch 正好前进了调用次数。首次调用在 capture 中被拒。
+  - 性能（与 HEAD 交替 4 轮）：collective 36 个点中位数 −0.5%，A2A GEMM 26 个点 +0.1%，AG/RS GEMM 28 个点 +0.2%（其中 comm 部分稳定慢 0.3–0.4 µs）。
+    - 第一版每个 kernel 都读设备 epoch 和 seqs：collective +5.5%（小消息约慢 2 µs），GEMM +0.7–0.8%。
+    - 改成 eager 用主机值、首次 capture 才切到设备：+2.9%。
+    - 去掉 eager join 写 epoch：+2.4%。
+    - 再去掉 eager post kernel 写 seqs，`join_call` 改成静态下标读 kernel 参数（动态下标会变成串行的 global load）：持平。
+    - 结果和逐步的对比在 `results/mi455x-20261216/device_epoch`。
+  - 验证：
+    - GPU 0 在第一次验证时（CP join 下的 `test_ring_wraps`）出现 SDMA ring 超时，连带 7 次 GPU reset。之后在 GPU 0 上单独重跑，HEAD 和新代码都能通过，GPU 3 上 10/10 也没有复现。
+    - reset 之后 GPU 0 在纯 torch 的 clone/compare 里也有随机字节错误，所以之后的验证都在 GPU 3、2、1 上（3 卡）。collective GEMM 的基准用 2 卡，因为模型头数不能被 3 整除。
+    - CP=0、CP=1、CP=1 + RS=7 三种模式的正确性测试全过。
+    - gfx950 能编译；与 HEAD 的 ISA 只差 kernel 参数偏移和分支布局，没有新增访存指令。EP 代码没改。
+  - 已知问题（与本改动无关）：`test_zero_collective_gemm_gfx1250` 的 `zero_gemm_rs` 偶发结果错误。3 卡 CP=0 各跑 20 次：HEAD 19/20，新代码 20/20；新代码在验证里也遇到过一次，同样约 10 万个元素超差。待单独查。
+  - P3 退出条件"主机侧不再持有 epoch"按上面的方式部分满足：capture 之后主机不再持有，但 eager 路径保留主机值，否则单算子会退化。
+- 接下来：计划构建器、IB；查 `zero_gemm_rs` 的偶发错误。
 
 ## P4 · 研究原型（按 P0 的结论选择）
 

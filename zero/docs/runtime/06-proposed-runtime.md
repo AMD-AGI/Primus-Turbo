@@ -408,6 +408,14 @@ Signal = { addr (64-bit word, own cache line), owner GPU, producers: CU | SDMA, 
 - 主机不再持有 epoch，所以设备侧 launch 可以进入 CUDA graph，各 rank 也不需要在主机侧锁步（02 §8 第 7 条）。
 - 用 32 位比较时，计数按 epoch 推进，每次启动的增量有上界，`≥` 比较在 2^31 次启动内不会回绕。更长的生命周期需要用 64 位等待（WS），或者定期在同步点上重置。
 
+现状（2026-12-16，gfx1250 的 collective 与 collective GEMM，P3 3c）：
+
+- epoch 字是每个 workspace 的 `EPOCH_FLAG` 槽（`ZeroWorkspace.epoch_addr`）。设备侧模式下，一次调用的所有 kernel（post、reduce、GEMM）用 `e = max(E + 1, floor)`，调用结尾的 `join_call` 存回 e；bank 由 e 的奇偶在设备上选（地址带 `BANKED` 标记）。flag 值和 poll 目标为 0 时代表 e。
+- 和原设计的差别：主机仍然持有 epoch，直到第一次被 capture 的调用。此前 eager 调用把 epoch 和投递编号作为值传给 kernel，join 不读写设备字。原因是设备侧读写在每次调用的关键路径上多出约两个内存往返：每个 kernel 都读设备字的版本，小 collective 慢约 2 µs（4 轮中位数 +5.5%，64 KiB–1 MiB 慢 6–15%）。`floor` 是主机对这次调用的 epoch，capture 期间不前进。所以第一次设备侧调用正好接上最后一个 eager 调用，之后 E 总是 ≥ 主机的值，每次调用恰好 +1，bank 奇偶交替不变。
+- 投递编号同理：poster 第一次被 capture 后，post kernel 用 `max(seqs[i] + 1, seq)` 编号，join 等设备上的 `seqs`；编号可能跳号，不会重复。CP join 对被 capture 过的 poster 永久关闭（replay 时主机不知道编号）。
+- 计数器：gfx1250 的目标改为一次调用的增量，`join_call` 在拷贝完成后清零本次用到的计数器组，不再需要主机累计目标。gfx950 不变（主机累计、相等比较）。
+- 限制：capture 前每个形状要先 eager 跑一次；capture 中扩 workspace 或新建队列直接报错；workspace 重建（扩容）后之前捕获的 graph 失效；replay 要在 eager 调用所用的 stream 上；FlyDSL 后端仍按值取 epoch，capture 过之后每次调用会读设备字（同步 stream）。
+
 ### 6.5 无死锁规则（计划构建时检查）
 
 建图：节点是计划里的每个条目，以及外部生产者（GEMM tile 组、其他计划）。边有两类：同一队列内的前后顺序，以及 signal 的生产者 → 等待者。

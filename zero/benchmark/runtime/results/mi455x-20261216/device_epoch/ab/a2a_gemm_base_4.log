@@ -1,0 +1,25 @@
+CMD [/home/xiaompen/zeroep_runs/rt_tmp/zrsg gpus=3,2] torchrun --nproc_per_node 2 benchmark/collective_gemm/bench_a2a_gemm_gfx1250.py --op a2a_gemm --json
+START 06:07:12
+W1216 06:07:13.529000 110818 torch/distributed/run.py:982] 
+W1216 06:07:13.529000 110818 torch/distributed/run.py:982] *****************************************
+W1216 06:07:13.529000 110818 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1216 06:07:13.529000 110818 torch/distributed/run.py:982] *****************************************
+a2a_gemm, n=2
+model                 seq      M      N      K     gemm      a2a   serial     zero    fgemm    fcomm  speedup
+llama3.1-8b         32768  16384   4096   4096    256.8    165.2    442.4    256.9    222.0     62.1    1.722
+JSON {"op": "a2a_gemm", "model": "llama3.1-8b", "seq": 32768, "n": 2, "M": 16384, "N": 4096, "K": 4096, "gemm": 256.82598876953125, "a2a": 165.1685028076172, "serial": 442.4444885253906, "zero": 256.906005859375, "fgemm": 222.01348876953125, "fcomm": 62.072998046875, "speedup": 1.722203757149903, "err": 0.0}
+llama3.1-70b        32768  16384   8192   8192    856.6    275.2   1164.7    880.6    833.8    104.0    1.323
+JSON {"op": "a2a_gemm", "model": "llama3.1-70b", "seq": 32768, "n": 2, "M": 16384, "N": 8192, "K": 8192, "gemm": 856.6259765625, "a2a": 275.1725158691406, "serial": 1164.728515625, "zero": 880.5814819335938, "fgemm": 833.7515258789062, "fcomm": 103.95600128173828, "speedup": 1.322681136863646, "err": 0.0}
+qwen3-30b-a3b       32768  16384   2048   4096    109.9     90.3    280.6    150.6    114.4     61.9    1.863
+JSON {"op": "a2a_gemm", "model": "qwen3-30b-a3b", "seq": 32768, "n": 2, "M": 16384, "N": 2048, "K": 4096, "gemm": 109.90499877929688, "a2a": 90.27549743652344, "serial": 280.60101318359375, "zero": 150.62599182128906, "fgemm": 114.39199829101562, "fcomm": 61.852500915527344, "speedup": 1.8628990242036991, "err": 0.0}
+qwen3-235b-a22b     32768  16384   4096   8192    438.8    137.3    744.9    467.6    416.6    104.2    1.593
+JSON {"op": "a2a_gemm", "model": "qwen3-235b-a22b", "seq": 32768, "n": 2, "M": 16384, "N": 4096, "K": 8192, "gemm": 438.77850341796875, "a2a": 137.30650329589844, "serial": 744.8779907226562, "zero": 467.5820007324219, "fgemm": 416.58551025390625, "fcomm": 104.19650268554688, "speedup": 1.5930424814382869, "err": 0.0}
+glm-4.7             32768  16384   5120  12288    983.4    231.8   1458.7    833.8    768.4    145.4    1.749
+JSON {"op": "a2a_gemm", "model": "glm-4.7", "seq": 32768, "n": 2, "M": 16384, "N": 5120, "K": 12288, "gemm": 983.39599609375, "a2a": 231.80850219726562, "serial": 1458.6500244140625, "zero": 833.79150390625, "fgemm": 768.4135131835938, "fcomm": 145.3780059814453, "speedup": 1.7494181909750792, "err": 0.0}
+minimax-m2.5        32768  16384   3072   6144    222.3    257.0    601.2    285.5    243.3     82.9    2.106
+JSON {"op": "a2a_gemm", "model": "minimax-m2.5", "seq": 32768, "n": 2, "M": 16384, "N": 3072, "K": 6144, "gemm": 222.2935028076172, "a2a": 257.0260009765625, "serial": 601.2030029296875, "zero": 285.4884948730469, "fgemm": 243.28500366210938, "fcomm": 82.88399505615234, "speedup": 2.105874715536382, "err": 0.0}
+deepseek-v3         32768  16384   7168  16384   1714.9    295.8   2321.9   1497.5   1410.1    187.1    1.551
+JSON {"op": "a2a_gemm", "model": "deepseek-v3", "seq": 32768, "n": 2, "M": 16384, "N": 7168, "K": 16384, "gemm": 1714.89599609375, "a2a": 295.843994140625, "serial": 2321.907958984375, "zero": 1497.5079345703125, "fgemm": 1410.0965576171875, "fcomm": 187.0605010986328, "speedup": 1.5505146285923432, "err": 0.0}
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+EXIT 0 06:07:50

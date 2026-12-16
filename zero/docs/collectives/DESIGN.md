@@ -37,7 +37,7 @@ zero_symmetric_empty(shape, dtype, group) -> Tensor
 - 所有工作排在当前 stream：post kernel →（RS：reduce kernel）→ join kernel。stream 越过 join 时 `out` 完整、`x` 可复用。所有 rank 在同一个 group 上按相同顺序调用；和融合算子共用 `ZeroPusher` 的 epoch。
 - AG / A2A 按字节搬运，任意 dtype；RS 支持 bf16、fp32，fp32 累加，按 src rank `0..R−1` 的固定顺序相加，结果按位可复现。
 - `mode`：通用路径用 `"push"` 还是 `"pull"`（None：push，见 §7）。`out` 位于 `zero_symmetric_empty` 分配的 buffer 里、且每 peer 块 > 2 MiB 时自动走一跳快速路径（所有 rank 的选择必须一致，见 §4；SPMD 下天然一致）。`num_queues` 对 AG / A2A 最多 8。
-- CUDA graph capture 中调用直接 `RuntimeError`（epoch 由 host 记录，replay 会复用同一个 epoch，flag 已经 ≥ 它，会读到旧数据）。
+- 可以被 CUDA graph capture（gfx1250，2026-12-16 起）：每个形状先 eager 调用一次（第一次调用建 SDMA 队列、扩 workspace，capture 中会 `RuntimeError`）。从第一次被 capture 的调用起，epoch 和投递编号在设备上读和推进（以 host 的值为下限），replay 与 eager 调用可以在同一个 stream 上交替；此前 eager 调用照旧用 host 的值，不读写设备字。见 `docs/runtime/06` §6.4。
 
 ## 2. SDMA 原语：`Xfer` post（`zero_collective.h`）
 

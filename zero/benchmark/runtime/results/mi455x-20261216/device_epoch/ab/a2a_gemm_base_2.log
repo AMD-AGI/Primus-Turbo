@@ -1,0 +1,25 @@
+CMD [/home/xiaompen/zeroep_runs/rt_tmp/zrsg gpus=3,2] torchrun --nproc_per_node 2 benchmark/collective_gemm/bench_a2a_gemm_gfx1250.py --op a2a_gemm --json
+START 05:58:27
+W1216 05:58:28.120000 107730 torch/distributed/run.py:982] 
+W1216 05:58:28.120000 107730 torch/distributed/run.py:982] *****************************************
+W1216 05:58:28.120000 107730 torch/distributed/run.py:982] Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+W1216 05:58:28.120000 107730 torch/distributed/run.py:982] *****************************************
+a2a_gemm, n=2
+model                 seq      M      N      K     gemm      a2a   serial     zero    fgemm    fcomm  speedup
+llama3.1-8b         32768  16384   4096   4096    259.3    231.2    445.1    258.9    223.1     62.2    1.719
+JSON {"op": "a2a_gemm", "model": "llama3.1-8b", "seq": 32768, "n": 2, "M": 16384, "N": 4096, "K": 4096, "gemm": 259.3089904785156, "a2a": 231.20750427246094, "serial": 445.0885009765625, "zero": 258.90899658203125, "fgemm": 223.0749969482422, "fcomm": 62.23350143432617, "speedup": 1.7190924489004507, "err": 0.0}
+llama3.1-70b        32768  16384   8192   8192    862.8    138.1   1165.4    880.7    829.4    104.1    1.323
+JSON {"op": "a2a_gemm", "model": "llama3.1-70b", "seq": 32768, "n": 2, "M": 16384, "N": 8192, "K": 8192, "gemm": 862.8355102539062, "a2a": 138.14700317382812, "serial": 1165.3699951171875, "zero": 880.6820068359375, "fgemm": 829.4254760742188, "fcomm": 104.11599731445312, "speedup": 1.3232585497051998, "err": 0.0}
+qwen3-30b-a3b       32768  16384   2048   4096    109.7     90.3    286.8    151.4    115.9     62.2    1.894
+JSON {"op": "a2a_gemm", "model": "qwen3-30b-a3b", "seq": 32768, "n": 2, "M": 16384, "N": 2048, "K": 4096, "gemm": 109.74500274658203, "a2a": 90.29550170898438, "serial": 286.81048583984375, "zero": 151.40699768066406, "fgemm": 115.8740005493164, "fcomm": 62.23299789428711, "speedup": 1.8943013878708714, "err": 0.0}
+qwen3-235b-a22b     32768  16384   4096   8192    438.0    277.2    744.3    466.7    419.9    104.0    1.595
+JSON {"op": "a2a_gemm", "model": "qwen3-235b-a22b", "seq": 32768, "n": 2, "M": 16384, "N": 4096, "K": 8192, "gemm": 437.9574890136719, "a2a": 277.2165222167969, "serial": 744.3170166015625, "zero": 466.6805114746094, "fgemm": 419.8905029296875, "fcomm": 104.03600311279297, "speedup": 1.594917718440142, "err": 0.0}
+glm-4.7             32768  16384   5120  12288    984.7    232.1   1462.5    837.9    765.8    145.5    1.745
+JSON {"op": "a2a_gemm", "model": "glm-4.7", "seq": 32768, "n": 2, "M": 16384, "N": 5120, "K": 12288, "gemm": 984.698486328125, "a2a": 232.12899780273438, "serial": 1462.5155029296875, "zero": 837.9180297851562, "fgemm": 765.8295288085938, "fcomm": 145.49850463867188, "speedup": 1.745415960681356, "err": 0.0}
+minimax-m2.5        32768  16384   3072   6144    220.5    256.8    599.9    288.2    245.9     82.9    2.082
+JSON {"op": "a2a_gemm", "model": "minimax-m2.5", "seq": 32768, "n": 2, "M": 16384, "N": 3072, "K": 6144, "gemm": 220.4709930419922, "a2a": 256.7655029296875, "serial": 599.9204711914062, "zero": 288.2130126953125, "fgemm": 245.88900756835938, "fcomm": 82.92400360107422, "speedup": 2.0815176441239265, "err": 0.0}
+deepseek-v3         32768  16384   7168  16384   1720.8    297.9   2327.0   1503.4   1415.4    187.2    1.548
+JSON {"op": "a2a_gemm", "model": "deepseek-v3", "seq": 32768, "n": 2, "M": 16384, "N": 7168, "K": 16384, "gemm": 1720.7850341796875, "a2a": 297.9070129394531, "serial": 2326.975830078125, "zero": 1503.41748046875, "fgemm": 1415.445068359375, "fcomm": 187.2010040283203, "speedup": 1.5477908567037535, "err": 0.0}
+/opt/venv/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+EXIT 0 05:59:05
