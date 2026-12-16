@@ -545,7 +545,11 @@ def _gemm_tile(
                 True,
                 data_scale_waitcnt,
             )
-    for cleanup_pair in range(0, (iter_max - 4) % 6 // 2):
+    # Cleanup (0-2 pairs) unrolled at trace time, as in the small-tile kernel: a scf.for here would sit between the
+    # flat warp-pipeline stages of a 1-trip main loop (canonicalized away) and the residual below, which the
+    # TritonAMDGPUWarpPipeline pass rejects ("loop op cannot appear inside a warp_pipeline_stage region"; iter_max 14,
+    # K = 3584). Same tiles, slots and WMMA order as the loop form.
+    for cleanup_pair in gl.static_range((iter_max - 4) % 6 // 2):
         cleanup_tile = cleanup_pair * 2
         s0 = cleanup_tile % 3
         s1 = (cleanup_tile + 1) % 3
