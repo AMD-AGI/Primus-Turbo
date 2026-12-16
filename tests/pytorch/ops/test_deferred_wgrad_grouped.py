@@ -1084,19 +1084,42 @@ def test_grouped_sink_under_torch_compile(case_name, backend):
         assert _same_bits(x, y)
 
 
-@pytest.mark.parametrize("case_name", ["bf16_nt", "fp8_tensorwise", "fp8_mx"])
-def test_grouped_sink_graph_break_count(case_name):
-    """The sink call runs untraced: exactly one graph break, at the op (T-9)."""
-    case = GCASES[case_name]
-    case.skip_unless_supported()
-    lens = make_lens("ragged", 4, 4 * 64 + 5)
-    a0, w0, g = make_inputs(case, lens, 512, 384, torch.bfloat16, seed=62)
-    body = _compile_body(case, lens)
+def _break_reasons(case, lens, a0, w0, with_sink):
     torch._dynamo.reset()
     a = a0.clone().requires_grad_(True)
     w = torch.nn.Parameter(w0.clone())
-    explanation = torch._dynamo.explain(body)(a, w, ListSink())
+    if with_sink:
+        explanation = torch._dynamo.explain(_compile_body(case, lens))(a, w, ListSink())
+    else:
+        explanation = torch._dynamo.explain(lambda a, w: case.call_plain(a * 1.0, w, lens) + 0.0)(a, w)
     torch._dynamo.reset()
-    assert explanation.graph_break_count == 1, (
-        f"{case_name}: {explanation.graph_break_count} graph breaks: {explanation.break_reasons}"
+    return explanation
+
+
+@pytest.mark.parametrize("case_name", ["bf16_nt", "fp8_tensorwise", "fp8_mx"])
+def test_grouped_sink_graph_break_count(case_name):
+    """The sink call runs untraced (T-9). Dynamo reports one graph break per frame of the ``torch.compiler.disable``d
+    call it skips (two here: the op's own frame and its caller's), so the count is not a bare 1. It is pinned against
+    the immediate path, measured in the same test: the FP8 ops are already disabled, so the sink must add no break;
+    the bf16 op is traceable, so its sink path adds exactly the breaks one disabled call costs (measured on fp8)."""
+    case = GCASES[case_name]
+    case.skip_unless_supported()
+    lens = make_lens("ragged", 4, 4 * 64 + 5)
+    a0, w0, _ = make_inputs(case, lens, 512, 384, torch.bfloat16, seed=62)
+    immediate = _break_reasons(case, lens, a0, w0, with_sink=False)
+    sink = _break_reasons(case, lens, a0, w0, with_sink=True)
+    if case_name == "bf16_nt":
+        ref = GCASES["fp8_tensorwise"]
+        ref.skip_unless_supported()
+        a1, w1, _ = make_inputs(ref, lens, 512, 384, torch.bfloat16, seed=62)
+        one_disabled_call = _break_reasons(ref, lens, a1, w1, with_sink=False).graph_break_count
+        assert one_disabled_call >= 1
+        assert immediate.graph_break_count == 0, f"bf16 immediate: {immediate.break_reasons}"
+        expected = one_disabled_call
+    else:
+        expected = immediate.graph_break_count
+    assert sink.graph_break_count == expected, (
+        f"{case_name}: sink {sink.graph_break_count} graph breaks, expected {expected} "
+        f"(immediate {immediate.graph_break_count}): {sink.break_reasons}"
     )
+    assert all("torch.compiler.disable" in r.reason for r in sink.break_reasons), sink.break_reasons
