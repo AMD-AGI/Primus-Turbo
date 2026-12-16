@@ -74,6 +74,10 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   rows in some runs ([#793](https://github.com/AMD-AGI/Primus-Turbo/pull/793)).
 - BF16 MegaMoE on MI455X: the activation kernels address the rows of a pool past 4 GiB, where
   they read and wrote the wrong rows with no error ([#793](https://github.com/AMD-AGI/Primus-Turbo/pull/793)).
+- Grouped GEMM, PyTorch hipBLASLt backend (BF16 / FP16 and tensorwise FP8): an empty group (an
+  expert with no tokens) no longer shifts the weights of the groups after it. The forward and the
+  input gradient of every later group used the previous group's weights; the weight gradient and
+  the JAX hipBLASLt backend were not affected.
 
 ### Compatibility
 

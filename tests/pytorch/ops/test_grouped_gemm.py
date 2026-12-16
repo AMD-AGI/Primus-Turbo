@@ -311,6 +311,59 @@ def test_grouped_gemm_with_zero_length_groups(B, M, N_K, dtype, trans_b, backend
     GlobalBackendManager.reset()
 
 
+# Empty groups before non-empty ones: a backend that skips an empty group must still step past
+# its weight slice, or every later group runs with a neighbour's weights.
+EMPTY_GROUP_LENS = [
+    [256, 0, 256, 256],  # empty in the middle
+    [0, 256, 256, 256],  # empty first
+    [256, 256, 256, 0],  # empty last
+    [300, 0, 17, 0, 0, 211, 0, 496],  # ragged, several empty
+]
+
+
+@pytest.mark.parametrize("group_lens_list", EMPTY_GROUP_LENS)
+@pytest.mark.parametrize("trans_b", [True, False])
+@pytest.mark.parametrize("backend", [BackendType.HIPBLASLT, BackendType.TRITON, BackendType.CK])
+def test_grouped_gemm_empty_groups_match_reference(group_lens_list, trans_b, backend):
+    """Forward and both gradients of every group against a per-group fp32 reference,
+    with empty groups anywhere in ``group_lens``."""
+    if backend is BackendType.CK and get_device_compute_capability() == (12, 5):
+        pytest.skip("CK has no gfx1250 support")
+    dtype, device = torch.bfloat16, "cuda"
+    N, K = 512, 256
+    G = len(group_lens_list)
+    group_lens = torch.tensor(group_lens_list, dtype=torch.int64, device=device)
+    M = sum(group_lens_list)
+
+    torch.manual_seed(0)
+    b_shape = (G, N, K) if trans_b else (G, K, N)
+    a = torch.randn((M, K), dtype=dtype, device=device, requires_grad=True)
+    b = torch.randn(b_shape, dtype=dtype, device=device, requires_grad=True)
+    a_ref = a.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(True)
+
+    GlobalBackendManager.set_grouped_gemm_backend(backend)
+    GlobalBackendManager.set_auto_tune(False)
+    try:
+        out = grouped_gemm(a, b, group_lens, trans_b=trans_b)
+        grad_out = torch.randn_like(out)
+        out.backward(grad_out)
+    finally:
+        GlobalBackendManager.reset()
+    out_ref = grouped_gemm_ref(a_ref, b_ref, group_lens, trans_b)
+    out_ref.backward(grad_out)
+
+    tol = get_tolerances(dtype)
+    start = 0
+    for g, n in enumerate(group_lens_list):
+        rows = slice(start, start + n)
+        msg = f"{backend.name} group {g} of group_lens={group_lens_list}, trans_b={trans_b}"
+        torch.testing.assert_close(out[rows], out_ref[rows], **tol, msg=f"out: {msg}")
+        torch.testing.assert_close(a.grad[rows], a_ref.grad[rows], **tol, msg=f"a.grad: {msg}")
+        torch.testing.assert_close(b.grad[g], b_ref.grad[g], **tol, msg=f"b.grad: {msg}")
+        start += n
+
+
 # ---------------------------------------------------------------------------
 # Work-stealing tests
 #
