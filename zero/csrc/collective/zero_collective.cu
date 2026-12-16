@@ -7,17 +7,17 @@
 // The SDMA poster of the Zero* collective GEMMs, for gfx1250 and gfx950 alike (the packets, the
 // engines' and CUs' memory ordering and the largest COPY_LINEAR come from runtime/*/<arch>/).
 //
-// One post: a kernel with one block per SDMA queue. Block i writes the packets of its pieces,
-// (j, c) = piece i, i + Q, ... of the chunk-major list (per_link: every piece of peer i, in the
-// Push's order):
-//   [POLL_REGMEM poll[j] + 8 c == / >= poll_ref]             with polls
-//   COPY_LINEAR x ceil(chunk_bytes / kMaxCopyBytes)          src[j] -> dst[j] (none: a signal)
-//   [FENCE flag value -> flag[j] + 8 c]                      with flags
+// One post: a kernel with one block per SDMA queue. Push and Xfer posts (zero_collective.h) differ
+// only in their items (PushItems, XferItems: what item k of queue i moves). Block i writes the
+// packets of its items:
+//   [POLL_REGMEM poll == / >= poll_ref]               with a poll
+//   COPY_LINEAR x ceil(bytes / kMaxCopyBytes)         src -> dst (none: a signal)
+//   FENCE flag value -> fence, per fence
 // then, if the post signals, a FENCE of its sequence number into done[i] (the completion signal
 // join waits for), the write pointer and the doorbell. A signalling post gives every queue its done
-// value, also without pieces, so join waits on all of them; a queue without pieces whose engine has
-// finished every earlier post gets it from the CU and is not rung (gfx1250: when done[i] already
-// shows that; gfx950: Xfer posts, after the wait below).
+// value, also without items, so join waits on all of them; a queue without packets whose engine
+// has finished every earlier post gets it from the CU and is not rung (gfx1250: when done[i]
+// already shows that; gfx950: Xfer posts, after the wait below).
 //
 // Ring space. gfx1250: the rptr convention of every queue user (runtime/sdma/ring.cuh reserve), so
 // posts need no done FENCE of their own: only a call's last post signals (a chained post before it
@@ -70,7 +70,8 @@ constexpr uint64_t kMaxCopyBytes = kMaxCopyLinearBytes;
 constexpr uint64_t kRingBytes    = 4ull << 20;
 constexpr uint32_t kPollInterval = 0x10;
 
-struct PostArgs {
+// A post of either kind on one poster; Items (PushItems, XferItems) lists each queue's items.
+template <class Items> struct PostArgs {
     DeviceQueue *dq;
     uint32_t    *done;
     uint32_t    *cp_signal; // CP join: the poster's signal; else nullptr
@@ -79,8 +80,7 @@ struct PostArgs {
     uint32_t     wait;   // gfx950: the post to wait for: seq - 1, or seq - 2 for a chained one
     bool         signal; // end with the done FENCE (gfx950: always)
     uint32_t     flag;
-    uint32_t     pieces; // COPY_LINEAR packets per (peer, chunk)
-    Push         p;
+    Items        items;
 };
 
 // Thread 0 of block i of a post: the dword where the block's `bytes` of packets start. gfx950:
@@ -144,174 +144,176 @@ __device__ __forceinline__ uint64_t block_start(const Push &p, int c) {
     return ((uint64_t) c * p.blocks + p.chunks - 1) / p.chunks;
 }
 
+// One item: [POLL poll] COPY_LINEAR x ceil(bytes / kMaxCopyBytes) src -> dst, then a FENCE into
+// the item's fence f (f < num_fences; the Items say where) plus fence_off. An absent item (an
+// empty Xfer piece) has no packets.
+struct Item {
+    bool     present;
+    uint64_t src, dst, bytes;
+    uint64_t poll; // 0: none
+    int      num_fences;
+    uint64_t fence_off;
+    int      idx; // the Items' index of the item's fences
+};
+
+__host__ __device__ __forceinline__ uint64_t item_dwords(const Item &t) {
+    if (!t.present)
+        return 0;
+    return (t.poll ? kPollDwords : 0) +
+           (t.bytes + kMaxCopyBytes - 1) / kMaxCopyBytes * kCopyDwords +
+           (uint64_t) t.num_fences * kFenceDwords;
+}
+
+// A Push's items: piece (j, c) to peer j. kUniform: every item has `dwords` dwords. kCuDone
+// (gfx950): a queue without packets gets its done value from the CU instead of the done FENCE.
+// kRelease: commit's release (see runtime/sdma/ring.cuh).
+struct PushItems {
+    static constexpr bool    kUniform = true;
+    static constexpr bool    kCuDone  = false;
+    static constexpr Release kRelease = Release::Engines;
+    Push                     p;
+    uint64_t                 dwords;
+
+    __device__ int count(int i, int Q) const {
+        const int total = p.num_peers * p.chunks;
+        return p.per_link ? (i < p.num_peers ? p.chunks : 0)
+                          : (total > i ? (total - i + Q - 1) / Q : 0);
+    }
+    __device__ Item item(int i, int k, int Q) const {
+        int c, j;
+        piece_of(p, i, k, Q, c, j);
+        uint64_t off = c * p.chunk_bytes, bytes = p.chunk_bytes;
+        if (p.blocks) {
+            const uint64_t b0 = block_start(p, c);
+            off               = b0 * p.chunk_bytes;
+            bytes             = (block_start(p, c + 1) - b0) * p.chunk_bytes;
+        }
+        return {true,
+                p.src[j] + off,
+                p.dst[j] + off,
+                bytes,
+                p.poll[j] ? p.poll[j] + c * 8ull : 0,
+                p.flag[0] != 0,
+                c * 8ull,
+                j};
+    }
+    __device__ uint64_t fence(const Item &t, int) const { return p.flag[t.idx]; }
+};
+
+constexpr int kMaxQueueItems = kMaxChunks * kMaxXfers;
+
+// Piece c of xfer x of a post (absent when empty).
+__host__ __device__ __forceinline__ Item xfer_item(const XferPost &p, int x, int c) {
+    const Xfer &t = p.x[x];
+    uint64_t    off, size;
+    xfer_piece(t.bytes, p.chunks, c, off, size);
+    return {size != 0,
+            t.src + off,
+            t.dst + off,
+            t.nocopy ? 0 : size,
+            t.poll ? t.poll + (uint64_t) c * t.poll_stride : 0,
+            t.num_fences,
+            8ull * c,
+            x};
+}
+
+// An Xfer post's items: i, i + Q, ... of the chunk-major list.
+struct XferItems {
+    static constexpr bool    kUniform = false;
+    static constexpr bool    kCuDone  = true;
+    static constexpr Release kRelease = Release::System;
+    XferPost                 p;
+
+    __device__ int count(int i, int Q) const {
+        const int total = p.num_xfers * p.chunks;
+        return total > i ? (total - i + Q - 1) / Q : 0;
+    }
+    __device__ Item item(int i, int k, int Q) const {
+        const int it = i + k * Q;
+        return xfer_item(p, it % p.num_xfers, it / p.num_xfers);
+    }
+    __device__ uint64_t fence(const Item &t, int f) const { return p.x[t.idx].fence[f]; }
+};
+
 // Block i of a post's kernel.
-__device__ __forceinline__ void post_block(const PostArgs &a, int i) {
-    __shared__ uint64_t start_dw;
+template <class Items> __device__ __forceinline__ void post_block(const PostArgs<Items> &a, int i) {
+    __shared__ uint64_t start_dw, body_dw;
+    __shared__ uint32_t at[Items::kUniform ? 1 : kMaxQueueItems + 1];
     __shared__ bool     stored;
-    const Push         &p     = a.p;
-    const int           total = p.num_peers * p.chunks;
-    const int           n     = p.per_link ? (i < p.num_peers ? p.chunks : 0)
-                                           : (total > i ? (total - i + a.Q - 1) / a.Q : 0);
-    const bool          poll  = p.poll[0] != 0;
-    const bool          fence = p.flag[0] != 0;
-    const uint64_t      item  = piece_dwords(poll, fence, a.pieces);
-    const bool          sig   = zero_arch::kGfx950 || a.signal;
-    const bool          tail  = sig && i == 0 && a.cp_signal != nullptr;
-    const uint64_t      dw = n * item + (sig ? kFenceDwords : 0) + (tail ? cp_tail_dwords(a.Q) : 0);
-    DeviceQueue        &q  = a.dq[i];
+    const Items        &items = a.items;
+    const int           n     = items.count(i, a.Q);
+    const bool          tail  = a.signal && i == 0 && a.cp_signal != nullptr;
+    const uint64_t      extra = (a.signal ? kFenceDwords : 0) + (tail ? cp_tail_dwords(a.Q) : 0);
+    DeviceQueue        &q     = a.dq[i];
+    if constexpr (!Items::kUniform) {
+        for (int k = threadIdx.x; k < n; k += kThreads)
+            at[k + 1] = (uint32_t) item_dwords(items.item(i, k, a.Q));
+        __syncthreads();
+    }
     if (threadIdx.x == 0) {
-        stored =
-            !zero_arch::kGfx950 && n == 0 && sig && !tail && store_done_if_idle(a.done + i, a.seq);
-        if (!stored)
-            start_dw = post_start(q, a.done + i, a.wait, dw * 4);
+        uint64_t body;
+        if constexpr (Items::kUniform) {
+            body = (uint64_t) n * items.dwords;
+        } else {
+            uint32_t sum = 0;
+            at[0]        = 0;
+            for (int k = 1; k <= n; k++) {
+                sum += at[k];
+                at[k] = sum;
+            }
+            body = sum;
+        }
+        body_dw = body;
+        if constexpr (zero_arch::kGfx950) {
+            start_dw = post_start(q, a.done + i, a.wait, 0);
+            stored   = Items::kCuDone && body == 0;
+            if (stored)
+                store_sys(a.done + i, a.seq);
+        } else {
+            stored = body == 0 && a.signal && !tail && store_done_if_idle(a.done + i, a.seq);
+            if (!stored)
+                start_dw = post_start(q, a.done + i, a.wait, (body + extra) * 4);
+        }
     }
     __syncthreads();
     if (stored)
         return;
-    const uint64_t s    = start_dw;
-    const uint64_t mask = q.ring_bytes / 4 - 1;
-    for (uint64_t x = threadIdx.x; x < (uint64_t) n * a.pieces; x += kThreads) {
-        const int      k  = (int) (x / a.pieces);
-        const uint64_t pc = x % a.pieces;
-        int            c, j;
-        piece_of(p, i, k, a.Q, c, j);
-        uint64_t off = c * p.chunk_bytes + pc * kMaxCopyBytes, piece;
-        if (p.blocks) {
-            const uint64_t b0 = block_start(p, c);
-            off               = b0 * p.chunk_bytes;
-            piece             = (block_start(p, c + 1) - b0) * p.chunk_bytes;
-        } else {
-            const uint64_t left = p.chunk_bytes - pc * kMaxCopyBytes;
-            piece               = left < kMaxCopyBytes ? left : kMaxCopyBytes;
-        }
-        put_copy_linear(q.ring, s + k * item + (poll ? kPollDwords : 0) + pc * kCopyDwords, mask,
-                        p.src[j] + off, p.dst[j] + off, (uint32_t) piece);
-    }
+    const uint64_t s = start_dw, body = body_dw, mask = q.ring_bytes / 4 - 1;
     for (int k = threadIdx.x; k < n; k += kThreads) {
-        int c, j;
-        piece_of(p, i, k, a.Q, c, j);
-        const uint64_t at = s + k * item;
-        if (poll)
-            put_poll_regmem(q.ring, at, mask, p.poll[j] + c * 8ull, p.poll_ref, ~0u,
-                            p.poll_ge ? kPollGreaterEqual : kPollEqual, kPollInterval);
-        if (fence)
-            put_fence(q.ring, at + item - kFenceDwords, mask, p.flag[j] + c * 8ull, a.flag);
+        const Item t = items.item(i, k, a.Q);
+        if (!t.present)
+            continue;
+        uint64_t w = s;
+        if constexpr (Items::kUniform)
+            w += (uint64_t) k * items.dwords;
+        else
+            w += at[k];
+        if (t.poll) {
+            put_poll_regmem(q.ring, w, mask, t.poll, items.p.poll_ref, ~0u,
+                            items.p.poll_ge ? kPollGreaterEqual : kPollEqual, kPollInterval);
+            w += kPollDwords;
+        }
+        for (uint64_t o = 0; o < t.bytes; o += kMaxCopyBytes, w += kCopyDwords)
+            put_copy_linear(q.ring, w, mask, t.src + o, t.dst + o,
+                            (uint32_t) (t.bytes - o < kMaxCopyBytes ? t.bytes - o : kMaxCopyBytes));
+        for (int f = 0; f < t.num_fences; f++, w += kFenceDwords)
+            put_fence(q.ring, w, mask, items.fence(t, f) + t.fence_off, a.flag);
     }
-    if (threadIdx.x == 0 && sig) {
-        put_fence(q.ring, s + n * item, mask, (uint64_t) (a.done + i), a.seq);
+    if (threadIdx.x == 0 && a.signal) {
+        put_fence(q.ring, s + body, mask, (uint64_t) (a.done + i), a.seq);
         if (tail)
-            put_cp_tail(q.ring, s + n * item + kFenceDwords, mask, a.done, a.Q, a.seq, a.cp_signal);
+            put_cp_tail(q.ring, s + body + kFenceDwords, mask, a.done, a.Q, a.seq, a.cp_signal);
     }
-    commit(q, s + dw, dw != 0, true);
+    commit<Items::kRelease>(q, s + body + extra, body + extra != 0, true);
 }
 
 // Blocks [0, a.Q) post a, the next b.Q blocks b (b.Q = 0: none).
-__global__ void __launch_bounds__(kThreads) post_kernel(PostArgs a, PostArgs b) {
+template <class Items>
+__global__ void __launch_bounds__(kThreads) post_kernel(PostArgs<Items> a, PostArgs<Items> b) {
     if ((int) blockIdx.x < a.Q)
         post_block(a, blockIdx.x);
     else
         post_block(b, blockIdx.x - a.Q);
-}
-
-constexpr int kMaxQueueItems = kMaxChunks * kMaxXfers;
-
-struct XferArgs {
-    DeviceQueue *dq;
-    uint32_t    *done;
-    uint32_t    *cp_signal; // as PostArgs
-    int          Q;
-    uint32_t     seq;
-    uint32_t     flag;
-    XferPost     p;
-};
-
-// Dwords of a piece of `size` bytes of x (0 for an empty piece).
-__host__ __device__ __forceinline__ uint32_t xfer_item_dwords(const Xfer &x, uint64_t size) {
-    if (!size)
-        return 0;
-    const uint32_t copies = x.nocopy ? 0 : (uint32_t) ((size + kMaxCopyBytes - 1) / kMaxCopyBytes);
-    return (x.poll ? kPollDwords : 0) + copies * kCopyDwords + x.num_fences * kFenceDwords;
-}
-
-// Block i of an Xfer post's kernel: items i, i + Q, ... of the chunk-major list.
-__device__ __forceinline__ void xfer_block(const XferArgs &a, int i) {
-    __shared__ uint64_t start_dw;
-    __shared__ uint32_t at[kMaxQueueItems + 1];
-    __shared__ bool     stored;
-    const XferPost     &p     = a.p;
-    const int           total = p.num_xfers * p.chunks;
-    const int           n     = total > i ? (total - i + a.Q - 1) / a.Q : 0;
-    const bool          tail  = i == 0 && a.cp_signal != nullptr;
-    const uint64_t      tdw   = tail ? cp_tail_dwords(a.Q) : 0;
-    DeviceQueue        &q     = a.dq[i];
-    for (int k = threadIdx.x; k < n; k += kThreads) {
-        const int   it = i + k * a.Q;
-        const Xfer &x  = p.x[it % p.num_xfers];
-        uint64_t    off, size;
-        xfer_piece(x.bytes, p.chunks, it / p.num_xfers, off, size);
-        at[k + 1] = xfer_item_dwords(x, size);
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        uint32_t sum = 0;
-        at[0]        = 0;
-        for (int k = 1; k <= n; k++) {
-            sum += at[k];
-            at[k] = sum;
-        }
-        // A queue without packets is not rung if its engine has finished the previous post: gfx950
-        // waits for that, then the CU writes the done value; gfx1250 only checks for it.
-        if constexpr (zero_arch::kGfx950) {
-            start_dw = post_start(q, a.done + i, a.seq - 1, 0);
-            stored   = at[n] == 0;
-            if (stored)
-                store_sys(a.done + i, a.seq);
-        } else {
-            stored = at[n] == 0 && !tail && store_done_if_idle(a.done + i, a.seq);
-            if (!stored)
-                start_dw =
-                    post_start(q, a.done + i, a.seq - 1, (at[n] + kFenceDwords + tdw) * 4ull);
-        }
-    }
-    __syncthreads();
-    if (stored)
-        return;
-    const uint64_t s    = start_dw;
-    const uint64_t mask = q.ring_bytes / 4 - 1;
-    for (int k = threadIdx.x; k < n; k += kThreads) {
-        const int   it = i + k * a.Q, c = it / p.num_xfers;
-        const Xfer &x = p.x[it % p.num_xfers];
-        uint64_t    off, size;
-        xfer_piece(x.bytes, p.chunks, c, off, size);
-        if (!size)
-            continue;
-        uint64_t w = s + at[k];
-        if (x.poll) {
-            put_poll_regmem(q.ring, w, mask, x.poll + (uint64_t) c * x.poll_stride, p.poll_ref, ~0u,
-                            p.poll_ge ? kPollGreaterEqual : kPollEqual, kPollInterval);
-            w += kPollDwords;
-        }
-        if (!x.nocopy)
-            for (uint64_t o = 0; o < size; o += kMaxCopyBytes, w += kCopyDwords)
-                put_copy_linear(q.ring, w, mask, x.src + off + o, x.dst + off + o,
-                                (uint32_t) (size - o < kMaxCopyBytes ? size - o : kMaxCopyBytes));
-        for (int f = 0; f < x.num_fences; f++, w += kFenceDwords)
-            put_fence(q.ring, w, mask, x.fence[f] + 8ull * c, a.flag);
-    }
-    if (threadIdx.x == 0) {
-        put_fence(q.ring, s + at[n], mask, (uint64_t) (a.done + i), a.seq);
-        if (tail)
-            put_cp_tail(q.ring, s + at[n] + kFenceDwords, mask, a.done, a.Q, a.seq, a.cp_signal);
-    }
-    commit<Release::System>(q, s + at[n] + kFenceDwords + tdw, true, true);
-}
-
-// Blocks [0, a.Q) post a, the next b.Q blocks b (b.Q = 0: none).
-__global__ void __launch_bounds__(kThreads) xfer_kernel(XferArgs a, XferArgs b) {
-    if ((int) blockIdx.x < a.Q)
-        xfer_block(a, blockIdx.x);
-    else
-        xfer_block(b, blockIdx.x - a.Q);
 }
 
 __global__ void join_kernel(const uint32_t *done, int Q, uint32_t seq) {
@@ -446,9 +448,39 @@ int num_queues(const Poster *poster) {
 
 namespace {
 
+// A post's arguments on poster but its items; seq, wait and signal are left to the launch.
+template <class Items> PostArgs<Items> args_of(Poster *poster, uint32_t flag_value) {
+    PostArgs<Items> a{};
+    a.dq        = poster->pool->dq;
+    a.done      = poster->done;
+    a.cp_signal = poster->cp_signal;
+    a.Q         = poster->Q;
+    a.flag      = flag_value;
+    return a;
+}
+
+// The next post on poster signals (gfx950: and waits for the one before it).
+template <class Items> void signal_next(Poster *poster, PostArgs<Items> &a) {
+    a.seq            = ++poster->seq;
+    a.wait           = a.seq - 1;
+    a.signal         = true;
+    poster->signaled = a.seq;
+}
+
+// One kernel: a on first, then b on second (nullptr: none).
+template <class Items>
+void launch(Poster *first, const PostArgs<Items> &a, Poster *second, const PostArgs<Items> &b,
+            hipStream_t stream) {
+    order(*first->pool, stream);
+    if (second != nullptr)
+        order(*second->pool, stream);
+    post_kernel<Items><<<a.Q + b.Q, kThreads, 0, stream>>>(a, b);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
 // The post's kernel arguments, after checking the push; seq is left to the launch.
-PostArgs post_args(Poster *poster, const Push &push, uint32_t flag_value,
-                   uint64_t *ring_bytes = nullptr) {
+PostArgs<PushItems> post_args(Poster *poster, const Push &push, uint32_t flag_value,
+                              uint64_t *ring_bytes = nullptr) {
     PRIMUS_TURBO_CHECK(push.num_peers >= 1 && push.num_peers <= kMaxPeers, "num_peers ",
                        push.num_peers);
     PRIMUS_TURBO_CHECK(push.chunks >= 1 && push.chunks <= kMaxChunks, "chunks ", push.chunks);
@@ -461,27 +493,22 @@ PostArgs post_args(Poster *poster, const Push &push, uint32_t flag_value,
     PRIMUS_TURBO_CHECK(!poll || push.poll_ref > 0, "a polling push needs poll_ref > 0");
     if (push.blocks)
         PRIMUS_TURBO_CHECK(
-            push.chunks <= (int) push.blocks &&
+            push.chunks <= (int) push.blocks && push.chunk_bytes > 0 &&
                 (push.blocks + push.chunks - 1) / push.chunks * push.chunk_bytes <= kMaxCopyBytes,
             "blocks ", push.blocks, " of ", push.chunk_bytes, " bytes in ", push.chunks,
             " pieces: at least a block and at most ", kMaxCopyBytes, " bytes each");
     if (push.per_link)
         PRIMUS_TURBO_CHECK(poster->Q >= push.num_peers && push.chunks % push.num_peers == 0,
                            "per-link pieces need a queue per peer and chunks a multiple of peers");
-    PostArgs a{};
-    a.dq        = poster->pool->dq;
-    a.done      = poster->done;
-    a.cp_signal = poster->cp_signal;
-    a.Q         = poster->Q;
-    a.flag      = flag_value;
-    a.pieces =
+    PostArgs<PushItems> a = args_of<PushItems>(poster, flag_value);
+    const uint32_t      pieces =
         push.blocks ? 1u : (uint32_t) ((push.chunk_bytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
-    a.p = push;
+    a.items.p      = push;
+    a.items.dwords = piece_dwords(poll, fence, pieces);
     const uint64_t per_queue =
         push.per_link ? push.chunks : (push.num_peers * push.chunks + a.Q - 1) / a.Q;
-    const uint64_t bytes = (per_queue * piece_dwords(poll, fence, a.pieces) + kFenceDwords +
-                            (a.cp_signal ? cp_tail_dwords(a.Q) : 0)) *
-                           4;
+    const uint64_t bytes =
+        (per_queue * a.items.dwords + kFenceDwords + (a.cp_signal ? cp_tail_dwords(a.Q) : 0)) * 4;
     PRIMUS_TURBO_CHECK(bytes <= kRingBytes, "a post needs ", bytes, " bytes of a ", kRingBytes,
                        "-byte SDMA ring; use more queues or fewer pieces");
     if (ring_bytes != nullptr)
@@ -493,10 +520,10 @@ PostArgs post_args(Poster *poster, const Push &push, uint32_t flag_value,
 
 void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t stream, bool chain,
           bool signal) {
-    uint64_t bytes;
-    PostArgs a = post_args(poster, push, flag_value, &bytes);
-    a.seq      = ++poster->seq;
-    a.signal   = signal || zero_arch::kGfx950;
+    uint64_t            bytes;
+    PostArgs<PushItems> a = post_args(poster, push, flag_value, &bytes);
+    a.seq                 = ++poster->seq;
+    a.signal              = signal || zero_arch::kGfx950;
     if (a.signal)
         poster->signaled = a.seq;
     if (chain) {
@@ -511,35 +538,25 @@ void post(Poster *poster, const Push &push, uint32_t flag_value, hipStream_t str
         poster->chain_wait  = a.wait;
         poster->chain_bytes = bytes;
     }
-    order(*poster->pool, stream);
-    post_kernel<<<a.Q, kThreads, 0, stream>>>(a, PostArgs{});
-    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    launch(poster, a, nullptr, PostArgs<PushItems>{}, stream);
 }
 
 void post_pair(Poster *first, const Push &first_push, uint32_t first_flag, Poster *second,
                const Push &second_push, uint32_t second_flag, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(first != second, "a pair posts on two posters");
     check_together(*first->pool, *second->pool);
-    PostArgs a = post_args(first, first_push, first_flag);
-    PostArgs b = post_args(second, second_push, second_flag);
-    a.seq      = ++first->seq;
-    b.seq      = ++second->seq;
-    a.wait     = a.seq - 1;
-    b.wait     = b.seq - 1;
-    a.signal = b.signal = true;
-    first->signaled     = a.seq;
-    second->signaled    = b.seq;
+    PostArgs<PushItems> a = post_args(first, first_push, first_flag);
+    PostArgs<PushItems> b = post_args(second, second_push, second_flag);
+    signal_next(first, a);
+    signal_next(second, b);
     first->chain_wait = a.wait, first->chain_bytes = 0;
     second->chain_wait = b.wait, second->chain_bytes = 0;
-    order(*first->pool, stream);
-    order(*second->pool, stream);
-    post_kernel<<<a.Q + b.Q, kThreads, 0, stream>>>(a, b);
-    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    launch(first, a, second, b, stream);
 }
 
 namespace {
 
-XferArgs xfer_args(Poster *poster, const XferPost &post, uint32_t flag_value) {
+PostArgs<XferItems> xfer_args(Poster *poster, const XferPost &post, uint32_t flag_value) {
     PRIMUS_TURBO_CHECK(post.num_xfers >= 0 && post.num_xfers <= kMaxXfers, "num_xfers ",
                        post.num_xfers);
     PRIMUS_TURBO_CHECK(post.chunks >= 1 && post.chunks <= kMaxChunks, "chunks ", post.chunks);
@@ -555,50 +572,34 @@ XferArgs xfer_args(Poster *poster, const XferPost &post, uint32_t flag_value) {
     PRIMUS_TURBO_CHECK(!poll || post.poll_ref > 0, "a polling post needs poll_ref > 0");
     // ring space of the fullest queue: every item at its largest
     const uint64_t items = (post.num_xfers * post.chunks + poster->Q - 1) / poster->Q;
-    uint32_t       worst = 0;
-    for (int x = 0; x < post.num_xfers; x++) {
-        uint64_t off, size;
-        xfer_piece(post.x[x].bytes, post.chunks, 0, off, size);
-        worst = std::max(worst, xfer_item_dwords(post.x[x], size));
-    }
+    uint64_t       worst = 0;
+    for (int x = 0; x < post.num_xfers; x++)
+        worst = std::max(worst, item_dwords(xfer_item(post, x, 0)));
     const uint64_t tail = poster->cp_signal ? cp_tail_dwords(poster->Q) : 0;
     PRIMUS_TURBO_CHECK((items * worst + kFenceDwords + tail) * 4 <= kRingBytes,
                        "an xfer post does not fit a ", kRingBytes, "-byte SDMA ring");
-    XferArgs a{};
-    a.dq        = poster->pool->dq;
-    a.done      = poster->done;
-    a.cp_signal = poster->cp_signal;
-    a.Q         = poster->Q;
-    a.flag      = flag_value;
-    a.p         = post;
+    PostArgs<XferItems> a = args_of<XferItems>(poster, flag_value);
+    a.items.p             = post;
     return a;
 }
 
 } // namespace
 
 void post_xfers(Poster *poster, const XferPost &post, uint32_t flag_value, hipStream_t stream) {
-    XferArgs a       = xfer_args(poster, post, flag_value);
-    a.seq            = ++poster->seq;
-    poster->signaled = a.seq;
-    order(*poster->pool, stream);
-    xfer_kernel<<<a.Q, kThreads, 0, stream>>>(a, XferArgs{});
-    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    PostArgs<XferItems> a = xfer_args(poster, post, flag_value);
+    signal_next(poster, a);
+    launch(poster, a, nullptr, PostArgs<XferItems>{}, stream);
 }
 
 void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_flag, Poster *second,
                      const XferPost &second_post, uint32_t second_flag, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(first != second, "a pair posts on two posters");
     check_together(*first->pool, *second->pool);
-    XferArgs a       = xfer_args(first, first_post, first_flag);
-    XferArgs b       = xfer_args(second, second_post, second_flag);
-    a.seq            = ++first->seq;
-    b.seq            = ++second->seq;
-    first->signaled  = a.seq;
-    second->signaled = b.seq;
-    order(*first->pool, stream);
-    order(*second->pool, stream);
-    xfer_kernel<<<a.Q + b.Q, kThreads, 0, stream>>>(a, b);
-    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    PostArgs<XferItems> a = xfer_args(first, first_post, first_flag);
+    PostArgs<XferItems> b = xfer_args(second, second_post, second_flag);
+    signal_next(first, a);
+    signal_next(second, b);
+    launch(first, a, second, b, stream);
 }
 
 void join(Poster *poster, hipStream_t stream) {
