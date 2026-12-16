@@ -14,8 +14,11 @@ and both scale planes directly in the dsv4up packed layout (= upstream mxfp_gemm
 so the dsv4up Gluon GEMM (which issues wmma_scaled with block-32 E8M0 scales) consumes them as true MX scales.
 The same kernel quantizes weights W[N, K] into W (1x32 along K, fwd B operand) and W^T (1x32 along N, dgrad B).
 
-Exponent convention = G90 (quantization_fp8blk_utils.ue8m0_exp_g90): amax floored at 1e-4, the smallest power of two
-with amax / 2^e <= FP8_MAX (no saturation), q = clamp(x * 2^-e) with one RNE rounding.
+Exponent rule (default): OCP MX scaling without an amax floor: per 32-block, the smallest power of two with
+amax / 2^e <= FP8_MAX (no saturation), e clamped to the E8M0 range, an all-zero block gets e = 0; q = x * 2^-e with one
+RNE rounding. PRIMUS_TURBO_MXQ_AMAX_FLOOR=1e-4 selects the previous rule instead (G90,
+quantization_fp8blk_utils.ue8m0_exp_g90: the same with the block amax floored at 1e-4, i.e. the scale never goes below
+2^-22 and small blocks, e.g. backward gradients, are flushed to E4M3 subnormals or zero).
 
 Structure = the quant2 dense core (quantization_fp8blk_dual_kernel._q2_dense_kernel): persistent programs, TDM
 prefetch ring, lane = half a row (row pass) / half a column (column pass), each lane's 64 values cover two whole
@@ -41,9 +44,10 @@ from primus_turbo.triton.quantization.quantization_fp8blk_utils import fp8_max_e
 @gluon.jit
 def _e_mx(amax, MAX_EXP: gl.constexpr, FLOOR: gl.constexpr):
     """Block exponent e (scale 2^e, E8M0 byte e + 127) of the MX quantization.
-    FLOOR=1 (default): _e_g90, the existing rule with the 1e-4 block-amax floor (unchanged).
-    FLOOR=0: OCP MX exponent rule without the amax floor: the smallest power of two with amax / 2^e <= FP8_MAX,
-    e clamped to the E8M0 range (>= -127); an all-zero block gets e = 0; inf amax -> 128 as in _e_g90."""
+    FLOOR=0 (default): OCP MX exponent rule without the amax floor: the smallest power of two with
+    amax / 2^e <= FP8_MAX, e clamped to the E8M0 range (>= -127); an all-zero block gets e = 0; inf amax -> 128 as in
+    _e_g90.
+    FLOOR=1 (opt-in, PRIMUS_TURBO_MXQ_AMAX_FLOOR=1e-4): _e_g90, the previous rule with the 1e-4 block-amax floor."""
     if FLOOR:
         e = _e_g90(amax, MAX_EXP)
     else:
@@ -76,7 +80,7 @@ def _store_word(S, r, kb, w, KB):
 @gluon.jit
 def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
              ROW: gl.constexpr, COL: gl.constexpr, CLAMP: gl.constexpr = True, kr=0, kt=0, RS: gl.constexpr = 0,
-             TS: gl.constexpr = 0, FLOOR: gl.constexpr = 1):
+             TS: gl.constexpr = 0, FLOOR: gl.constexpr = 0):
     LR: gl.constexpr = gl.DistributedLinearLayout(  # lane = half a row (64 contiguous columns)
         reg_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]],
         lane_bases=[[0, 64], [1, 0], [2, 0], [4, 0], [8, 0]],
@@ -163,7 +167,7 @@ def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: 
 def _mx_dual_kernel(X, QR, ER, QT, ET, M, N, MV, NV, stride_x, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
                     ROW: gl.constexpr, COL: gl.constexpr, NPROG: gl.constexpr, NS: gl.constexpr,
                     CLAMP: gl.constexpr = True, kr=0, kt=0, RS: gl.constexpr = 0, TS: gl.constexpr = 0,
-                    FLOOR: gl.constexpr = 1):
+                    FLOOR: gl.constexpr = 0):
     SH: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[128, 8]], [128, 128], [1, 0])
     pid = gl.program_id(0)
     nbm = M // 128
@@ -204,12 +208,13 @@ def packed_scale_buf(R, K, dev):
 _CLAMP = os.environ.get("PRIMUS_TURBO_MXQ_CLAMP", "0").strip().lower() in ("1", "true")
 _NS = int(os.environ.get("PRIMUS_TURBO_MXQ_NS", "0")) or None
 _WPC = int(os.environ.get("PRIMUS_TURBO_MXQ_WPC", "3"))
-# PRIMUS_TURBO_MXQ_AMAX_FLOOR: OCP MX exponent rule option. Unset or "1e-4" (default) keeps the existing 1e-4
-# block-amax floor; "0" uses the OCP MX rule without the floor (see _e_mx). Read at import.
+# PRIMUS_TURBO_MXQ_AMAX_FLOOR: MX exponent rule. Unset or "0" (default): OCP MX rule without an amax floor; "1e-4":
+# the previous rule with the 1e-4 block-amax floor (opt-in, bit-identical to the old default). See _e_mx. Read at
+# import. _FLOOR (0 = OCP rule, 1 = 1e-4 floor) is the module's record of the active rule; callers may check it.
 _FLOOR_ENV = os.environ.get("PRIMUS_TURBO_MXQ_AMAX_FLOOR", "").strip().lower()
 if _FLOOR_ENV not in ("", "1e-4", "0"):
-    raise ValueError(f"PRIMUS_TURBO_MXQ_AMAX_FLOOR={_FLOOR_ENV!r}: supported values are unset, 1e-4 or 0")
-_FLOOR = 0 if _FLOOR_ENV == "0" else 1
+    raise ValueError(f"PRIMUS_TURBO_MXQ_AMAX_FLOOR={_FLOOR_ENV!r}: supported values are unset, 0 or 1e-4")
+_FLOOR = 1 if _FLOOR_ENV == "1e-4" else 0
 
 
 from primus_turbo import triton_fast_launch as _FL
