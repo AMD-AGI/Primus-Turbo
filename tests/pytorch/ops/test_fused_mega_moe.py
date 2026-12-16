@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import unittest
 
@@ -44,6 +45,26 @@ from primus_turbo.pytorch.ops.moe.fused_mega_moe import (  # noqa: E402
     fused_mega_moe_stage2,
 )
 from tests.pytorch.test_utils import compute_snr  # noqa: E402
+
+
+@contextlib.contextmanager
+def direct_jit_launches():
+    """The @flyc.jit functions called directly inside the block (an autotuner's launches included): FlyDSL 0.5
+    traces each such call; a launch through a cached compiled object does not show up here."""
+    from flydsl.compiler.jit_function import JitFunction
+
+    names, orig = [], JitFunction.__call__
+
+    def call(self, *args, **kwargs):
+        names.append(getattr(self.func, "__qualname__", repr(self)))
+        return orig(self, *args, **kwargs)
+
+    JitFunction.__call__ = call
+    try:
+        yield names
+    finally:
+        JitFunction.__call__ = orig
+
 
 # bf16 fused vs bf16 turbo ref; comm + split-role reduce add noise -> use MegaMoE-family SNR floor.
 _SNR_THRESHOLD_DB = 40.0
@@ -463,6 +484,36 @@ class FusedMegaMoETestBase(MultiProcContinuousTest):
                 scale = ref.float().norm().clamp_min(1e-30)
                 actual, ref = actual.float() / scale, ref.float() / scale
             self._assert_snr(actual, ref, tag=tag)
+
+    # ── a repeated step launches nothing through FlyDSL's per-call trace ──
+    # FlyDSL 0.5 traces a @flyc.jit launcher (or its autotuner) on every direct call: 1.2 s per dispatch GEMM
+    # call here. run_autotuned / run_jit compile once per call signature.
+    @skip_unless_gfx950
+    @skip_if_lt_x_gpu(8)
+    def test_repeated_step_launches_cached_compiled_objects(self):
+        self._setup_device()
+        group = dist.group.WORLD
+        hidden, inter, num_experts, num_topk, num_tokens = 2048, 1024, 64, 4, 1024
+        x, l1_weight, l2_weight, topk_idx, topk_weight = self._inputs(
+            num_tokens, hidden, inter, num_experts, num_topk
+        )
+        symm = self._symm(group, num_tokens, hidden, inter, num_experts, num_topk)
+        try:
+            leaves = [t.detach().requires_grad_(True) for t in (x, l1_weight, l2_weight, topk_weight)]
+
+            def step():
+                xm, l1m, l2m, twm = leaves
+                y = fused_mega_moe(group, xm, topk_idx, twm, l1m, l2m)
+                torch.autograd.grad(y, leaves, torch.ones_like(y) * 1e-3)
+
+            step()  # tunes and compiles
+            with direct_jit_launches() as names:
+                step()
+            torch.cuda.synchronize()
+            group.barrier()
+            self.assertEqual(names, [], "launched through a per-call trace")
+        finally:
+            symm.destroy()
 
 
 if __name__ == "__main__":

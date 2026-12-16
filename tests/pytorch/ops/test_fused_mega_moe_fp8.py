@@ -72,6 +72,7 @@ from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8 import (  # noqa: E402
 # re-run that suite from this module's namespace as well.
 from tests.pytorch.ops.test_fused_mega_moe import (  # noqa: E402
     baseline_reference,
+    direct_jit_launches,
     generate_inputs,
 )
 from tests.pytorch.test_utils import compute_snr  # noqa: E402
@@ -373,6 +374,53 @@ class FusedMegaMoEFp8Test(_StagedFp8Harness, MultiProcContinuousTest):
         and their wgrads must be exactly zero."""
         self._staged_forward_backward(7168, 2048, 256, 8, 8192, hot_topk=3)
         self._staged_forward_backward(7168, 2048, 256, 8, 8192, hot_topk=8)
+
+    @skip_unless_mxfp8
+    @skip_if_lt_x_gpu(8)
+    def test_repeated_step_launches_cached_compiled_objects(self):
+        """FlyDSL 0.5 traces a @flyc.jit launcher on every direct call (the colwise requant, SwiGLU backward,
+        colwise quant and gate reduce launchers cost ~245 ms of host time per step here); run_jit compiles
+        them once per call signature, so a repeated stage1 + stage2 step launches none directly."""
+        torch.cuda.set_device(self.device)
+        group = dist.group.WORLD
+        hidden, inter, num_experts, num_topk, num_tokens = 2048, 1024, 64, 4, 1024
+        x, l1_weight, l2_weight, topk_idx, topk_weight = generate_inputs(
+            self.rank,
+            self.world_size,
+            num_tokens=num_tokens,
+            hidden=hidden,
+            inter=inter,
+            num_experts=num_experts,
+            num_topk=num_topk,
+            device=self.device,
+        )
+        padded_hidden, padded_inter = fp8_padded_dims(hidden, inter)
+        symm = get_symm_buffer_for_mega_moe(
+            group,
+            num_experts=num_experts,
+            num_max_tokens_per_rank=num_tokens,
+            num_topk=num_topk,
+            hidden=padded_hidden,
+            intermediate_hidden=padded_inter,
+            use_mxfp8=True,
+        )
+        try:
+            leaves = [t.detach().requires_grad_(True) for t in (x, l1_weight, l2_weight, topk_weight)]
+
+            def step():
+                xm, l1m, l2m, twm = leaves
+                l1_out, dwib, handle, state = fused_mega_moe_fp8_stage1(xm, topk_idx, twm, l1m, group)
+                y = fused_mega_moe_fp8_stage2(l1_out, dwib, handle, state, topk_idx, twm, l2m, group)
+                torch.autograd.grad(y, leaves, torch.ones_like(y) * 1e-3)
+
+            step()  # tunes and compiles
+            with direct_jit_launches() as names:
+                step()
+            torch.cuda.synchronize()
+            group.barrier()
+            self.assertEqual(names, [], "launched through a per-call trace")
+        finally:
+            symm.destroy()
 
     @skip_unless_mxfp8
     @skip_if_lt_x_gpu(8)
