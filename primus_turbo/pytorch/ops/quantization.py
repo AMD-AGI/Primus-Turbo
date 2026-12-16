@@ -7,6 +7,7 @@
 from typing import Optional, Tuple
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
@@ -17,6 +18,7 @@ from primus_turbo.pytorch.core.low_precision import (
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
+    _check_mxfp8_mxfp4_dual_args,
     dequant_fp8_blockwise_for_weight_impl,
     dequant_fp8_blockwise_impl,
     dequantize_fp8_rowwise_impl,
@@ -33,6 +35,8 @@ from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
     quantize_fp8_tensorwise_pad_impl,
     quantize_mxfp4_impl,
     quantize_mxfp8_impl,
+    quantize_mxfp8_mxfp4_dual_eager,
+    quantize_mxfp8_mxfp4_dual_impl,
 )
 from primus_turbo.pytorch.ops.moe_gather import lookup_permuted_activation_seam
 
@@ -42,6 +46,7 @@ __all__ = [
     "dequantize_fp8",
     "quantize_fp4",
     "quantize_fp4_with_trans",
+    "quantize_fp8_with_fp4_trans",
     "dequantize_fp4",
     "grouped_quantize_fp8",
     "grouped_quantize_fp8_with_trans",
@@ -589,6 +594,80 @@ def quantize_fp4_with_trans(
         )
     else:
         raise NotImplementedError(f"Unknown granularity {granularity}")
+
+
+def quantize_fp8_with_fp4_trans(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    granularity: ScalingGranularity,
+    *,
+    block_size: Optional[int] = None,
+    scaling_recipe: Optional[ScalingRecipe] = None,
+    scaling_recipe_for_trans: Optional[ScalingRecipe] = None,
+    scale_rounding_mode: int = 0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    MXFP8 row-wise + MXFP4 col-wise quantize of ``x`` from one read of ``x``.
+
+    Serves a linear layer that runs its forward GEMM in MXFP8 and its backward GEMMs in MXFP4: the
+    row-wise MXFP8 copy (blocks along the last dimension) is the forward operand, the col-wise MXFP4 copy
+    (blocks along dim 0, K-contiguous) is saved for the backward ``wgrad`` / ``dgrad`` operand.
+
+    NOTE:
+        1. ``x`` is a 2D ``[R, C]`` bfloat16 (or float16) contiguous tensor with ``C % 32 == 0``.
+        2. Only ``MX_BLOCKWISE`` with block size 32 is supported. ``out_dtype`` is the FP8 dtype of the
+           row-wise copy; the col-wise copy is always ``float4_e2m1fn_x2``.
+        3. ``scaling_recipe`` is the row-wise MXFP8 recipe (``use_2d_block`` allowed; ``use_rht`` and
+           ``use_sr`` are not available for MXFP8 and raise); ``scaling_recipe_for_trans`` is the col-wise
+           MXFP4 recipe (all fields). ``scale_rounding_mode`` applies to the MXFP4 copy only.
+        4. The return value is x_fp8_rowwise ``[R, ceil128(C)]``, its scales, x_fp4_colwise
+           ``[C, ceil128(R) / 2]`` and its scales. The result is byte-identical to
+           ``quantize_fp8(x, out_dtype, MX_BLOCKWISE, block_size=32, axis=1, scaling_recipe=...)`` plus the col-wise
+           half of ``quantize_fp4_with_trans`` (SR excepted: the random bytes follow ``set_sr_seed``).
+        5. The one-read kernel runs on gfx950 for bfloat16, ``R % 64 == 0``, ``C % 64 == 0`` and
+           unshuffled recipes; every other input runs those two calls inside this op.
+        6. As in ``quantize_fp8(axis=1)``, a row block whose E8M0 scale byte is 0 (amax below about 2^-118)
+           is quantized to zeros.
+        7. NaN and Inf inputs are outside the byte-exact contract (the one-read kernel and the HIP kernel may
+           differ on them).
+        8. With ``use_sr`` on the column recipe the op advances a hidden seed counter: it is not safe under
+           ``torch.compile`` (identical calls may be merged) or CUDA graph capture (the seed is frozen).
+        9. ``x`` must be a CUDA tensor on the current device. Under ``torch.compile`` a CPU tensor is
+           rejected by the custom-op dispatcher instead of raising ``ValueError``.
+    """
+    if granularity != ScalingGranularity.MX_BLOCKWISE:
+        raise NotImplementedError(
+            f"quantize_fp8_with_fp4_trans supports only MX_BLOCKWISE granularity, got {granularity}"
+        )
+    if block_size != MXFP8_BLOCK_SIZE:
+        raise ValueError(f"The block size must be {MXFP8_BLOCK_SIZE} for MXFP8/MXFP4 quantization")
+    scaling_recipe = ScalingRecipe() if scaling_recipe is None else scaling_recipe
+    scaling_recipe_for_trans = (
+        ScalingRecipe() if scaling_recipe_for_trans is None else scaling_recipe_for_trans
+    )
+    if scaling_recipe.use_rht or scaling_recipe.use_sr:
+        raise ValueError("MXFP8 row-wise quantization supports neither use_rht nor use_sr")
+    _check_mxfp8_mxfp4_dual_args(x, out_dtype, scale_rounding_mode)  # before the device dispatch
+    # Eager calls skip the custom-op dispatch, whose host overhead dominates small inputs; tracing
+    # (torch.compile, fake tensors) goes through the registered op.
+    op = (
+        quantize_mxfp8_mxfp4_dual_impl
+        if torch.compiler.is_compiling() or is_fake(x) or x.is_meta
+        else quantize_mxfp8_mxfp4_dual_eager
+    )
+    return op(
+        x,
+        out_dtype,
+        scaling_recipe.use_2d_block,
+        scaling_recipe.shuffle_scale,
+        scaling_recipe.shuffle_out,
+        scaling_recipe_for_trans.use_2d_block,
+        scaling_recipe_for_trans.use_rht,
+        scaling_recipe_for_trans.use_sr,
+        scaling_recipe_for_trans.shuffle_scale,
+        scaling_recipe_for_trans.shuffle_out,
+        scale_rounding_mode,
+    )
 
 
 def dequantize_fp4(

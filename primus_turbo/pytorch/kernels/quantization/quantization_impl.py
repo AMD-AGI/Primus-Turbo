@@ -22,6 +22,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingRecipe,
     check_mxfp4_support,
     check_mxfp8_support,
+    float4_e2m1fn_x2,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.triton.quantization.quant_blockwise import (
@@ -1351,6 +1352,201 @@ def quantize_mxfp4_impl(
             scaling_recipe.shuffle_out,
             scale_rounding_mode,
         )
+
+
+_MXFP8_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
+def _check_mxfp8_mxfp4_dual_args(x: torch.Tensor, out_dtype: torch.dtype, scale_rounding_mode: int) -> None:
+    """Argument checks of ``quantize_mxfp8_mxfp4_dual_impl``; they do not look at the device, so they
+    also run on CPU / fake tensors."""
+    if x.ndim != 2:
+        raise ValueError(f"The input tensor must be 2D but got {x.ndim}D.")
+    if x.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"The input tensor must be bfloat16 or float16 but got {x.dtype}.")
+    if out_dtype not in _MXFP8_FP8_DTYPES:
+        raise ValueError(f"out_dtype must be float8_e4m3fn or float8_e5m2 but got {out_dtype}.")
+    if scale_rounding_mode not in (0, 1, 2):
+        raise ValueError(f"scale_rounding_mode must be 0, 1, or 2 but got {scale_rounding_mode}.")
+    rows, cols = x.shape
+    if rows == 0 or cols == 0:
+        raise ValueError(f"The input tensor must not be empty, got shape {tuple(x.shape)}.")
+    if cols % MXFP8_BLOCK_SIZE != 0:
+        raise ValueError(
+            f"The last dimension of the input must be divisible by {MXFP8_BLOCK_SIZE}, got {cols}."
+        )
+    if not x.is_contiguous():
+        raise ValueError("The input tensor must be contiguous.")
+
+
+def _mxfp8_mxfp4_dual_shapes(
+    rows: int, cols: int, row_shuffle_scale: bool, col_shuffle_scale: bool
+) -> Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int], Tuple[int, int]]:
+    """Output shapes ``(x_fp8, s_row, x_fp4_col, s_col)``; shuffled scales are padded to [256, 8] tiles as HIP does."""
+    cols_pad = ceil_div(cols, MXFP8_PADDING_ALIGN_SIZE) * MXFP8_PADDING_ALIGN_SIZE
+    rows_pad = ceil_div(rows, MXFP4_PADDING_ALIGN_SIZE) * MXFP4_PADDING_ALIGN_SIZE
+    s_row = (
+        (ceil_div(rows, 256) * 256, ceil_div(cols_pad // MXFP8_BLOCK_SIZE, 8) * 8)
+        if row_shuffle_scale
+        else (rows, cols_pad // MXFP8_BLOCK_SIZE)
+    )
+    s_col = (
+        (ceil_div(cols, 256) * 256, ceil_div(rows_pad // MXFP4_BLOCK_SIZE, 8) * 8)
+        if col_shuffle_scale
+        else (cols, rows_pad // MXFP4_BLOCK_SIZE)
+    )
+    return (rows, cols_pad), s_row, (cols, rows_pad // 2), s_col
+
+
+def _mxfp8_mxfp4_dual_fused_eligible(
+    x: torch.Tensor,
+    row_shuffle_scale: bool,
+    row_shuffle_out: bool,
+    col_shuffle_scale: bool,
+    col_shuffle_out: bool,
+) -> bool:
+    """True when the one-read FlyDSL kernel can produce all four tensors: bf16 on gfx950, both dims multiples
+    of 64 (the stock dual's tiling) and no shuffled (AITER-layout) output on either side."""
+    if (
+        x.dtype != torch.bfloat16
+        or is_gfx1250()
+        or row_shuffle_scale
+        or row_shuffle_out
+        or col_shuffle_scale
+        or col_shuffle_out
+    ):
+        return False
+    # The stock module itself, not the ``mxfp4_quant_kernel`` selector: ``FLUX_*`` settings must not swap the kernel.
+    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel_stock import dual_eligible
+
+    return dual_eligible(x.shape[0], x.shape[1], ScalingRecipe(), ScalingRecipe())
+
+
+def _mxfp8_mxfp4_dual_fused(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_2d: bool,
+    col_2d: bool,
+    col_rht: bool,
+    col_sr: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel_stock import flydsl_mxfp8_mxfp4_dual_quant
+
+    return flydsl_mxfp8_mxfp4_dual_quant(
+        x,
+        out_dtype,
+        row_2d=row_2d,
+        col_rht=col_rht,
+        col_2d=col_2d,
+        col_sr=col_sr,
+        scale_rounding_mode=scale_rounding_mode,
+    )
+
+
+def quantize_mxfp8_mxfp4_dual_eager(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_2d: bool,
+    row_shuffle_scale: bool,
+    row_shuffle_out: bool,
+    col_2d: bool,
+    col_rht: bool,
+    col_sr: bool,
+    col_shuffle_scale: bool,
+    col_shuffle_out: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """MXFP8 row-wise + MXFP4 col-wise quantization of ``x[R, C]`` from one read.
+
+    Returns ``(x_fp8 [R, C_pad], s_row, x_fp4_col [C, R_pad/2], s_col)``: byte-identical to
+    ``quantize_mxfp8_impl(x, out_dtype, 1, ...)`` and elements 2, 3 of ``quantize_mxfp4_impl(x, ..., True, ...)``
+    (the FP4 column copy; SR columns equal the FlyDSL dual's for the same seed). The fused FlyDSL kernel
+    runs when eligible, otherwise those two calls do; both give the same bytes.
+    """
+    _check_mxfp8_mxfp4_dual_args(x, out_dtype, scale_rounding_mode)
+    if not x.is_cuda:  # the eager entry skips the custom op's device_types="cuda" guard
+        raise ValueError(f"The input tensor must be a CUDA tensor but got device {x.device}.")
+    mxfp8_support, reason = check_mxfp8_support()
+    assert mxfp8_support, reason
+    mxfp4_support, reason = check_mxfp4_support()
+    assert mxfp4_support, reason
+
+    if _mxfp8_mxfp4_dual_fused_eligible(
+        x, row_shuffle_scale, row_shuffle_out, col_shuffle_scale, col_shuffle_out
+    ):
+        return _mxfp8_mxfp4_dual_fused(x, out_dtype, row_2d, col_2d, col_rht, col_sr, scale_rounding_mode)
+
+    col_recipe = ScalingRecipe(
+        use_2d_block=col_2d,
+        use_sr=col_sr,
+        use_rht=col_rht,
+        shuffle_scale=col_shuffle_scale,
+        shuffle_out=col_shuffle_out,
+    )
+    row_recipe = ScalingRecipe(
+        use_2d_block=row_2d, shuffle_scale=row_shuffle_scale, shuffle_out=row_shuffle_out
+    )
+    x_fp8, s_row = quantize_mxfp8_impl(x, out_dtype, 1, MXFP8_BLOCK_SIZE, False, row_recipe)
+    _, _, x_fp4_col, s_col = quantize_mxfp4_impl(
+        x, float4_e2m1fn_x2, None, MXFP4_BLOCK_SIZE, True, ScalingRecipe(), col_recipe, scale_rounding_mode
+    )
+    return x_fp8, s_row, x_fp4_col, s_col
+
+
+@torch.library.custom_op("primus_turbo::quantize_mxfp8_mxfp4_dual_impl", mutates_args=(), device_types="cuda")
+def quantize_mxfp8_mxfp4_dual_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_2d: bool,
+    row_shuffle_scale: bool,
+    row_shuffle_out: bool,
+    col_2d: bool,
+    col_rht: bool,
+    col_sr: bool,
+    col_shuffle_scale: bool,
+    col_shuffle_out: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The custom-op form of :func:`quantize_mxfp8_mxfp4_dual_eager` (for ``torch.compile`` and fake tracing)."""
+    return quantize_mxfp8_mxfp4_dual_eager(
+        x,
+        out_dtype,
+        row_2d,
+        row_shuffle_scale,
+        row_shuffle_out,
+        col_2d,
+        col_rht,
+        col_sr,
+        col_shuffle_scale,
+        col_shuffle_out,
+        scale_rounding_mode,
+    )
+
+
+@quantize_mxfp8_mxfp4_dual_impl.register_fake
+def _quantize_mxfp8_mxfp4_dual_impl_fake(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_2d: bool,
+    row_shuffle_scale: bool,
+    row_shuffle_out: bool,
+    col_2d: bool,
+    col_rht: bool,
+    col_sr: bool,
+    col_shuffle_scale: bool,
+    col_shuffle_out: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _check_mxfp8_mxfp4_dual_args(x, out_dtype, scale_rounding_mode)
+    rows, cols = x.shape
+    q8, s8, q4, s4 = _mxfp8_mxfp4_dual_shapes(rows, cols, row_shuffle_scale, col_shuffle_scale)
+    return (
+        x.new_empty(q8, dtype=out_dtype),
+        x.new_empty(s8, dtype=torch.float8_e8m0fnu),
+        x.new_empty(q4, dtype=torch.float4_e2m1fn_x2),
+        x.new_empty(s4, dtype=torch.float8_e8m0fnu),
+    )
 
 
 def dequantize_mxfp4_impl(

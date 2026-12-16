@@ -371,6 +371,12 @@ def grouped_gemm_fp4(
     """
     if config is None:
         config = Float4QuantConfig()
+    if config.default_backend is not None:
+        raise ValueError(
+            "Float4QuantConfig.default_backend is read by gemm_fp4 only; "
+            "grouped_gemm_fp4 picks its backends per stage. Use a config without it, or "
+            "set_grouped_gemm_backend() / PRIMUS_TURBO_GROUPED_GEMM_BACKEND."
+        )
     if group_offs is None:
         group_offs = group_offs_from_lens(group_lens)
 
