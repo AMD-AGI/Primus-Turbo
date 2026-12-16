@@ -37,6 +37,7 @@ from primus_turbo.pytorch.core.low_precision import (
     Float6QuantConfig,
     Format,
     ScalingGranularity,
+    check_mxfp4_support,
 )
 from primus_turbo.pytorch.core.utils import is_gfx950
 from primus_turbo.pytorch.kernels.gemm import gemm_fp6_impl as impl
@@ -51,6 +52,9 @@ MX = ScalingGranularity.MX_BLOCKWISE
 requires_gfx950 = pytest.mark.skipif(
     not (torch.cuda.is_available() and is_gfx950()), reason="the MXFP6 GEMMs require gfx950"
 )
+_MXFP4_OK, _MXFP4_REASON = check_mxfp4_support()
+# The fp4 host-logic tests view bytes as torch.float4_e2m1fn_x2, which Primus-Turbo aliases to None without MXFP4.
+requires_mxfp4 = pytest.mark.skipif(not _MXFP4_OK, reason=_MXFP4_REASON)
 
 
 HYBRID, NATIVE = BackendType.FLYDSL_HYBRID, BackendType.FLYDSL
@@ -446,6 +450,7 @@ def test_linear_plan_backward_precision_and_roles(fp4_tile):
     }
 
 
+@requires_mxfp4
 def test_fp4_gemms_use_the_contention_aware_n_tile(monkeypatch):
     """The ``layout="fp4"`` GEMMs launch without the 192-wide N tile (``allow_narrow_n_tile=False``, the launch
     ``Float4QuantConfig.use_contention_aware_launch`` asks for): the plan's tile check, the dispatch and the replay
@@ -1213,6 +1218,7 @@ def test_cuda_graph_capture_after_warm_up(auto_tune):
 # ── layout="fp4" through the MXFP4 dispatcher ────────────────────────────────────────────────────────────────
 
 
+@requires_mxfp4
 def test_fp4_layout_goes_through_the_mxfp4_dispatcher(monkeypatch):
     from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl_stock as fp4
 
@@ -1246,6 +1252,7 @@ def test_fp4_layout_goes_through_the_mxfp4_dispatcher(monkeypatch):
     assert seen == []
 
 
+@requires_mxfp4
 def test_only_flydsl_reads_a_tilescale_mxfp4_slab(monkeypatch):
     """Host logic on CPU tensors, with gfx950 and FlyDSL's tile choice pinned."""
     from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl_stock as fp4
