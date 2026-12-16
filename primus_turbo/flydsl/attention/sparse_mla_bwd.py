@@ -1678,80 +1678,110 @@ def build_band_order(row_chunk):
     """Put the window slots of every token in band order: slot s of token t holds token t - 127 + s, or -1.
 
     The closed-form gathers take that order from the tensor shapes. A row may name its window tokens in any
-    order; one workgroup per token moves each of them to its band slot through LDS. FLAG[0] becomes 1 when a row
-    cannot take that order: a window slot names a row outside the window, two slots name the same token, or
-    (row_chunk > 128) pool slot b names a row other than pool row b or a block the token cannot see yet.
+    order; one workgroup per token moves each of them to its band slot through LDS. FLAG[0] is set to GEN when a
+    row cannot take that order: a window slot names a row outside the window, two slots name the same token, or
+    (row_chunk > 128) pool slot b names a row other than pool row b or a block the token cannot see yet. GEN is a
+    per-call tag so a stale FLAG value from an earlier call is never mistaken for this call's verdict.
     """
     W = 128
     allocator = SmemAllocator(None, arch=get_hip_arch(), global_sym_name="mla_bwd_band_order_smem")
     lds_off = allocator._align(allocator.ptr, 16)
     allocator.ptr = (
-        lds_off + 2 * (W + 1) * 4
-    )  # band slot -> index, band slot -> source slot; entry W is unused
+        lds_off + 2 * 2 * (W + 1) * 4
+    )  # per-token wave slice: band slot -> index, band slot -> source slot; entry W is unused
 
-    @flyc.kernel(name="sparse_mla_bwd_band_order", known_block_size=[W, 1, 1])
-    def k_fn(TOPK: fx.Tensor, OUT: fx.Tensor, FLAG: fx.Tensor, T: fx.Int32, CR_POOL: fx.Int32):
+    NL = 64  # lanes per token (one wave); each lane moves SPL = W // NL adjacent window slots
+    SPL = W // NL
+    TPB = 2  # tokens per workgroup (two independent waves, one LDS slice each)
+
+    @flyc.kernel(name="sparse_mla_bwd_band_order", known_block_size=[NL * TPB, 1, 1])
+    def k_fn(TOPK: fx.Tensor, OUT: fx.Tensor, FLAG: fx.Tensor, T: fx.Int32, CR_POOL: fx.Int32, GEN: fx.Int32):
         i32_ty = Vec.make_type(1, fx.Int32)
-        lds = SmemPtr(allocator.get_base(), lds_off, fx.Int32.ir_type, shape=(2 * (W + 1),)).get()
-        token = fx.Index(gpu.block_idx.x)
-        slot = fx.Index(gpu.thread_idx.x)
+        lds = SmemPtr(allocator.get_base(), lds_off, fx.Int32.ir_type, shape=(TPB * 2 * (W + 1),)).get()
+        tid = fx.Index(gpu.thread_idx.x)
+        wave = tid // fx.Index(NL)
+        lane = tid % fx.Index(NL)
+        lds_w = wave * fx.Index(2 * (W + 1))
+        tok_c = fx.Int32(gpu.block_idx.x) * fx.Int32(TPB) + fx.Int32(wave)
+        in_tok = ArithValue(tok_c < T)
+        token_i = fx.Int32(in_tok.select(tok_c, fx.Int32(0)))
         nbytes = _raw(fx.Index(T) * fx.Index(row_chunk * 4))
         in_rsrc = buffer_ops.create_buffer_resource(TOPK, max_size=False, num_records_bytes=nbytes)
         out_rsrc = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=nbytes)
         flag_rsrc = buffer_ops.create_buffer_resource(
             FLAG, max_size=False, num_records_bytes=_raw(fx.Index(4))
         )
-        row = token * fx.Index(row_chunk)
-        token_i = fx.Int32(token)
-        slot_i = fx.Int32(slot)
-
-        idx = fx.Int32(buffer_ops.buffer_load(in_rsrc, row + slot, vec_width=1, dtype=fx.Int32))
-        Vec.from_elements([fx.Int32(-1)], fx.Int32).store(lds, [slot])
+        row = fx.Index(token_i) * fx.Index(row_chunk)
+        lane_e = lane * fx.Index(SPL)
+        vals = Vec(buffer_ops.buffer_load(in_rsrc, row + lane_e, vec_width=SPL, dtype=fx.Int32))
+        idxs = [fx.Int32(vals[i]) for i in range_constexpr(SPL)]
+        slots = [lane_e + fx.Index(i) for i in range_constexpr(SPL)]
+        for i in range_constexpr(SPL):
+            Vec.from_elements([fx.Int32(-1)], fx.Int32).store(lds, [lds_w + slots[i]])
         gpu.barrier()
-        pos = idx - (token_i - fx.Int32(W - 1))
-        valid = ArithValue(idx >= fx.Int32(0))
-        in_window = ArithValue(ArithValue(pos >= fx.Int32(0)) & ArithValue(pos < fx.Int32(W)))
-        in_band = ArithValue(valid & in_window)
-        dst = fx.Index(in_band.select(pos, fx.Int32(W)))
-        Vec.from_elements([idx], fx.Int32).store(lds, [dst])
-        Vec.from_elements([slot_i], fx.Int32).store(lds, [fx.Index(W + 1) + dst])
+        dsts = []
+        valids = []
+        outsides = []
+        for i in range_constexpr(SPL):
+            idx = idxs[i]
+            pos = idx - (token_i - fx.Int32(W - 1))
+            valid = ArithValue(idx >= fx.Int32(0))
+            in_window = ArithValue(ArithValue(pos >= fx.Int32(0)) & ArithValue(pos < fx.Int32(W)))
+            in_band = ArithValue(valid & in_window)
+            dst = fx.Index(in_band.select(pos, fx.Int32(W)))
+            Vec.from_elements([idx], fx.Int32).store(lds, [lds_w + dst])
+            Vec.from_elements([fx.Int32(slots[i])], fx.Int32).store(lds, [lds_w + fx.Index(W + 1) + dst])
+            dsts.append(dst)
+            valids.append(valid)
+            outsides.append(ArithValue(ArithValue(pos < fx.Int32(0)) | ArithValue(pos >= fx.Int32(W))))
         gpu.barrier()
-        owner = fx.Int32(Vec.load(i32_ty, lds, [fx.Index(W + 1) + dst])[0])
-        outside = ArithValue(ArithValue(pos < fx.Int32(0)) | ArithValue(pos >= fx.Int32(W)))
-        bad = ArithValue(valid & ArithValue(outside | ArithValue(owner != slot_i)))
-        buffer_ops.buffer_store(
-            fx.Int32(Vec.load(i32_ty, lds, [slot])[0]),
-            out_rsrc,
-            (row + slot) * fx.Index(4),
-            offset_is_bytes=True,
-        )
-        if const_expr(row_chunk > W):
-            # Pool slots keep their place. The closed-form pool gather takes slot W + b of token i as pool row b,
-            # and only for i >= (b + 1) * CR_POOL - 1.
-            in_row = ArithValue(slot < fx.Index(row_chunk - W))
-            pidx = fx.Int32(
-                buffer_ops.buffer_load(in_rsrc, row + fx.Index(W) + slot, vec_width=1, dtype=fx.Int32)
-            )
-            pidx = fx.Int32(in_row.select(pidx, fx.Int32(-1)))
-            pvalid = ArithValue(pidx >= fx.Int32(0))
-            first_token = (slot_i + fx.Int32(1)) * CR_POOL - fx.Int32(1)
-            misplaced = ArithValue(ArithValue(pidx != T + slot_i) | ArithValue(token_i < first_token))
-            bad = ArithValue(bad | ArithValue(pvalid & misplaced))
+        bad = None
+        for i in range_constexpr(SPL):
+            owner = fx.Int32(Vec.load(i32_ty, lds, [lds_w + fx.Index(W + 1) + dsts[i]])[0])
+            bi = ArithValue(valids[i] & ArithValue(outsides[i] | ArithValue(owner != fx.Int32(slots[i]))))
+            bad = bi if bad is None else ArithValue(bad | bi)
             buffer_ops.buffer_store(
-                pidx,
+                fx.Int32(Vec.load(i32_ty, lds, [lds_w + slots[i]])[0]),
                 out_rsrc,
-                (row + fx.Index(W) + slot) * fx.Index(4),
-                mask=_raw(in_row),
+                (row + slots[i]) * fx.Index(4),
+                mask=_raw(in_tok),
                 offset_is_bytes=True,
             )
-        buffer_ops.buffer_store(fx.Int32(1), flag_rsrc, fx.Index(0), mask=_raw(bad), offset_is_bytes=True)
+        bad = ArithValue(in_tok & bad)
+        if const_expr(row_chunk > W):
+            # Pool slots keep their place. The closed-form pool gather takes slot W + b of token i as pool
+            # row b, and only for i >= (b + 1) * CR_POOL - 1.
+            for i in range_constexpr(SPL):
+                slot = slots[i]
+                slot_i = fx.Int32(slot)
+                in_row = ArithValue(slot < fx.Index(row_chunk - W))
+                pidx = fx.Int32(
+                    buffer_ops.buffer_load(in_rsrc, row + fx.Index(W) + slot, vec_width=1, dtype=fx.Int32)
+                )
+                pidx = fx.Int32(in_row.select(pidx, fx.Int32(-1)))
+                pvalid = ArithValue(pidx >= fx.Int32(0))
+                first_token = (slot_i + fx.Int32(1)) * CR_POOL - fx.Int32(1)
+                misplaced = ArithValue(ArithValue(pidx != T + slot_i) | ArithValue(token_i < first_token))
+                bad = ArithValue(bad | ArithValue(pvalid & misplaced & in_tok))
+                buffer_ops.buffer_store(
+                    pidx,
+                    out_rsrc,
+                    (row + fx.Index(W) + slot) * fx.Index(4),
+                    mask=_raw(ArithValue(in_tok & in_row)),
+                    offset_is_bytes=True,
+                )
+        buffer_ops.buffer_store(GEN, flag_rsrc, fx.Index(0), mask=_raw(bad), offset_is_bytes=True)
 
     @flyc.jit
-    def launch(TOPK, OUT, FLAG, T, CR_POOL, stream):
+    def launch(TOPK, OUT, FLAG, T, CR_POOL, GEN, stream):
         allocator.finalized = False
         with ir.InsertionPoint(CompilationContext.get_current().gpu_module_body):
             allocator.finalize()
-        k_fn(TOPK, OUT, FLAG, T, CR_POOL).launch(grid=(fx.Index(T), 1, 1), block=(W, 1, 1), stream=stream)
+        k_fn(TOPK, OUT, FLAG, T, CR_POOL, GEN).launch(
+            grid=((fx.Index(T) + fx.Index(TPB - 1)) // fx.Index(TPB), 1, 1),
+            block=(NL * TPB, 1, 1),
+            stream=stream,
+        )
 
     return _attach(launch)
 
@@ -2474,21 +2504,62 @@ def _get_gather_banded(row_chunk=None):
     return fn
 
 
+# Per-(device, stream) band-order flag: a device int32, a pinned host mirror, the event that orders the
+# non-blocking copy after the kernel, and the generation tag the kernel writes when a row cannot take band order.
+_BAND_ORDER_STATE: dict = {}
+
+
+def _band_order_state(device):
+    dev = device.index if device.index is not None else torch.cuda.current_device()
+    stream = torch.cuda.current_stream(device)
+    key = (dev, stream.cuda_stream)
+    st = _BAND_ORDER_STATE.get(key)
+    if st is None:
+        st = {
+            "flag": torch.zeros(1, dtype=torch.int32, device=device),
+            "host": torch.empty(1, dtype=torch.int32, pin_memory=True),
+            "event": torch.cuda.Event(),
+            "gen": 0,
+        }
+        _BAND_ORDER_STATE[key] = st
+    return st
+
+
 def _band_order(topk_indices, total_tokens, num_kv):
-    """``topk_indices`` with every token's window slots in band order, and whether every row could take it."""
+    """Put every token's window slots in band order and start the non-blocking copy of the verdict flag.
+
+    Returns ``(out, token)``; ``_band_order_ok(token)`` must be called before the result is trusted. The
+    device-to-host copy is enqueued right after the kernel into pinned memory and ordered by an event, so the
+    caller can launch the whole closed-form backward before waiting on that early event (no blocking read on
+    the critical path).
+    """
     topk = int(topk_indices.shape[1])
     key = ("band_order", topk)
     fn = _GATHER_CACHE.get(key)
     if fn is None:
         fn = build_band_order(topk)
         _GATHER_CACHE[key] = fn
+    st = _band_order_state(topk_indices.device)
+    gen = st["gen"] + 1
+    if gen > 0x7FFFFFFF:
+        st["flag"].zero_()
+        gen = 1
+    st["gen"] = gen
     out = torch.empty_like(topk_indices)
-    flag = torch.zeros(1, dtype=torch.int32, device=topk_indices.device)
     npool = int(num_kv) - int(total_tokens)
     cr_pool = int(total_tokens) // npool if npool > 0 else 0
-    args = (topk_indices, out, flag, int(total_tokens), cr_pool, torch.cuda.current_stream())
+    args = (topk_indices, out, st["flag"], int(total_tokens), cr_pool, gen, torch.cuda.current_stream())
     _cached_run(_GATHER_CACHE, (key, "run"), fn, args)
-    return out, int(flag.item()) == 0
+    st["host"].copy_(st["flag"], non_blocking=True)
+    st["event"].record()
+    return out, (st, gen)
+
+
+def _band_order_ok(token):
+    """True when every row could take band order. Waits only for the flag's early event, not the backward."""
+    st, gen = token
+    st["event"].synchronize()
+    return int(st["host"][0]) != gen
 
 
 def _get_gather_pool():
@@ -2540,7 +2611,9 @@ def _get_interm(topk_len, num_heads):
     return fn
 
 
-def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lora_rank=512, scale=None):
+def sparse_mla_bwd_flydsl(
+    q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lora_rank=512, scale=None, _csr_fallback=False
+):
     # flydsl heads-split dQ + flydsl dKV-interm/gather.
     assert q.is_contiguous() and o.is_contiguous() and do.is_contiguous()
     assert topk_indices.is_contiguous() and lse.is_contiguous()
@@ -2572,21 +2645,114 @@ def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
     # The closed-form gathers take the window (and the cr128 pool) from the tensor shapes. Rows that name their
     # window tokens in another order are put in band order first; rows that cannot take it use the CSR gather.
     _npool_bwd = num_kv - total_tokens
-    is_cr0 = (num_kv == total_tokens) and (topk == 128)
+    is_cr0 = (not _csr_fallback) and (num_kv == total_tokens) and (topk == 128)
     is_cr128 = (
-        _npool_bwd > 0
+        (not _csr_fallback)
+        and _npool_bwd > 0
         and topk <= 256
         and topk >= 128 + _npool_bwd
         and total_tokens % _npool_bwd == 0
         and (total_tokens // _npool_bwd) >= 64
         and (total_tokens - total_tokens // _npool_bwd + 1) * topk * D * 2 < 2**32
     )
+    # The closed-form paths need the window slots in band order. Launch the band-order kernel and start a
+    # non-blocking copy of its verdict flag, then run the closed-form backward speculatively: the host read is
+    # off the critical path and the flag is checked only once every kernel is queued. A flagged row (a window
+    # index outside t-127..t, two slots naming one token, or a misplaced / not-yet-visible cr128 pool slot)
+    # falls back to the CSR path below with the original slot order, whose result it matches.
+    orig_topk_indices = topk_indices
+    _band_token = None
     if is_cr0 or is_cr128:
-        banded, in_band_order = _band_order(topk_indices, total_tokens, num_kv)
-        if in_band_order:
-            topk_indices = banded
-        else:
-            is_cr0 = is_cr128 = False
+        topk_indices, _band_token = _band_order(topk_indices, total_tokens, num_kv)
+
+    if int(num_heads) == 64:
+        from primus_turbo.flydsl.attention import sparse_mla_bwd_v2
+
+        if sparse_mla_bwd_v2.supports_v2_flydsl():
+            if is_cr0 and int(total_tokens) >= 6144:
+                res = sparse_mla_bwd_v2.sparse_mla_bwd_v2_swa(
+                    q,
+                    kv,
+                    o,
+                    do,
+                    topk_indices,
+                    lse,
+                    attn_sink=attn_sink,
+                    kv_lora_rank=D,
+                    scale=scale,
+                )
+                if _band_token is None or _band_order_ok(_band_token):
+                    return res
+                del res
+                return sparse_mla_bwd_flydsl(
+                    q,
+                    kv,
+                    o,
+                    do,
+                    orig_topk_indices,
+                    lse,
+                    attn_sink=attn_sink,
+                    kv_lora_rank=D,
+                    scale=scale,
+                    _csr_fallback=True,
+                )
+            # This path takes slot 128 + b of every token for pool row b without reading
+            # topk_indices, as the closed-form gathers below do: keep it to the rows they take.
+            if is_cr128 and int(total_tokens) >= 6144:
+                res = sparse_mla_bwd_v2.sparse_mla_bwd_v2_cr128(
+                    q,
+                    kv,
+                    o,
+                    do,
+                    topk_indices,
+                    lse,
+                    attn_sink=attn_sink,
+                    kv_lora_rank=D,
+                    scale=scale,
+                )
+                if _band_token is None or _band_order_ok(_band_token):
+                    return res
+                del res
+                return sparse_mla_bwd_flydsl(
+                    q,
+                    kv,
+                    o,
+                    do,
+                    orig_topk_indices,
+                    lse,
+                    attn_sink=attn_sink,
+                    kv_lora_rank=D,
+                    scale=scale,
+                    _csr_fallback=True,
+                )
+            if int(topk) > 256:
+                res = sparse_mla_bwd_v2.sparse_mla_bwd_v2_split(
+                    q,
+                    kv,
+                    o,
+                    do,
+                    topk_indices,
+                    lse,
+                    attn_sink=attn_sink,
+                    kv_lora_rank=D,
+                    scale=scale,
+                    use_fused=(int(topk) <= 1024 or int(num_kv) <= 40960),
+                )
+                if _band_token is None or _band_order_ok(_band_token):
+                    return res
+                del res
+                return sparse_mla_bwd_flydsl(
+                    q,
+                    kv,
+                    o,
+                    do,
+                    orig_topk_indices,
+                    lse,
+                    attn_sink=attn_sink,
+                    kv_lora_rank=D,
+                    scale=scale,
+                    _csr_fallback=True,
+                )
 
     # The CSR build is kept sequential (overlapping it on a side stream contends with the
     # compute kernels; the memory-bound sort + stream setup dominates the short flash path).
@@ -2678,23 +2844,33 @@ def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
     # ---- flydsl dKV-interm: register-transpose (regtr) for pro, 2D-blocked (blocked) for flash.
     if use_fused:
         # one kernel produced dq + interm already (dS/P via LDS, no chunk_dS/P HBM).
-        ffn = _get_fused(int(topk), float(scale), int(num_heads))
-        fargs = (
-            q,
-            kv,
-            do_lora,
-            topk_indices,
-            lse,
-            delta,
-            dq,
-            interm,
-            o,
-            int(total_tokens),
-            int(num_heads),
-            int(num_kv),
-            stream,
-        )
-        _cached_run(_DQ_CACHE, ("fc", int(topk), float(scale), int(num_heads)), ffn, fargs)
+        _used_v2_fused = False
+        if int(num_heads) == 64:
+            from primus_turbo.flydsl.attention import sparse_mla_bwd_v2
+
+            if sparse_mla_bwd_v2.supports_v2_flydsl():
+                sparse_mla_bwd_v2.run_fused_dq_interm(
+                    q, kv, o, do_lora, topk_indices, lse, delta, dq, interm, float(scale), stream
+                )
+                _used_v2_fused = True
+        if not _used_v2_fused:
+            ffn = _get_fused(int(topk), float(scale), int(num_heads))
+            fargs = (
+                q,
+                kv,
+                do_lora,
+                topk_indices,
+                lse,
+                delta,
+                dq,
+                interm,
+                o,
+                int(total_tokens),
+                int(num_heads),
+                int(num_kv),
+                stream,
+            )
+            _cached_run(_DQ_CACHE, ("fc", int(topk), float(scale), int(num_heads)), ffn, fargs)
     else:
         ifn = _get_interm(int(topk), int(num_heads))
         iargs = (q, do_lora, chunk_dS, chunk_P, interm, int(total_tokens), stream)
@@ -2783,5 +2959,18 @@ def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
         _dsc[0](*_p1args)
         _dsc[1](*_p2args)
 
+    if _band_token is not None and not _band_order_ok(_band_token):
+        return sparse_mla_bwd_flydsl(
+            q,
+            kv,
+            o,
+            do,
+            orig_topk_indices,
+            lse,
+            attn_sink=attn_sink,
+            kv_lora_rank=D,
+            scale=scale,
+            _csr_fallback=True,
+        )
     dkv = dkv.unsqueeze(1)
     return dq, dkv, d_sink
