@@ -1354,11 +1354,6 @@ def quantize_mxfp4_impl(
         )
 
 
-# The HIP MXFP4 quantizers index their input with ``int`` (``input[row * N + col]``), so they are valid up to
-# 2**31 elements (the largest index is 2**31 - 1). The guard stays conservative and also refuses exactly
-# 2**31. The FlyDSL dual re-bases its buffer descriptors in int64 per tile.
-_HIP_MXFP4_MAX_ELEMS = 1 << 31
-
 _MXFP8_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
@@ -1489,13 +1484,6 @@ def quantize_mxfp8_mxfp4_dual_eager(
         shuffle_scale=col_shuffle_scale,
         shuffle_out=col_shuffle_out,
     )
-    if x.numel() >= _HIP_MXFP4_MAX_ELEMS and not _mxfp4_dual_uses_flydsl(x, col_recipe):
-        raise ValueError(
-            f"quantize_fp8_with_fp4_trans: a {tuple(x.shape)} input has {x.numel()} elements and its FP4 "
-            f"column copy would run the HIP MXFP4 kernel, which indexes the input with int32 (only "
-            f"inputs below {_HIP_MXFP4_MAX_ELEMS} elements are accepted). Split the input into smaller pieces "
-            "(each below 2**31 elements) and call the function on each piece."
-        )
     row_recipe = ScalingRecipe(
         use_2d_block=row_2d, shuffle_scale=row_shuffle_scale, shuffle_out=row_shuffle_out
     )
@@ -1534,15 +1522,6 @@ def quantize_mxfp8_mxfp4_dual_impl(
         col_shuffle_out,
         scale_rounding_mode,
     )
-
-
-def _mxfp4_dual_uses_flydsl(x: torch.Tensor, col_recipe: ScalingRecipe) -> bool:
-    """True when ``quantize_mxfp4_impl(x, with_trans=True)`` takes the FlyDSL dual (else it runs HIP)."""
-    if x.dtype != torch.bfloat16 or is_gfx1250():
-        return False
-    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import dual_eligible
-
-    return dual_eligible(x.shape[0], x.shape[1], ScalingRecipe(), col_recipe)
 
 
 @quantize_mxfp8_mxfp4_dual_impl.register_fake
