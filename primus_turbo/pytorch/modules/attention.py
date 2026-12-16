@@ -33,6 +33,8 @@ class TurboAttention(torch.nn.Module):
         fp8_config: Optional[Float8QuantConfig] = None,
         ulysses_group=None,
         ring_group=None,
+        ulysses_relay_group=None,
+        ulysses_relay_chunk_bytes=None,
     ):
         super().__init__()
 
@@ -47,6 +49,8 @@ class TurboAttention(torch.nn.Module):
         self.fp8_config = fp8_config
         self.ulysses_group = ulysses_group
         self.ring_group = ring_group
+        self.ulysses_relay_group = ulysses_relay_group
+        self.ulysses_relay_chunk_bytes = ulysses_relay_chunk_bytes
 
         self.attention_fn = self.get_attention_func()
 
@@ -74,6 +78,9 @@ class TurboAttention(torch.nn.Module):
         if self.ulysses_group is not None:
             kwargs["ulysses_group"] = self.ulysses_group
             kwargs["ring_group"] = self.ring_group
+            if self.ulysses_relay_group is not None:
+                kwargs["ulysses_relay_group"] = self.ulysses_relay_group
+                kwargs["ulysses_relay_chunk_bytes"] = self.ulysses_relay_chunk_bytes
 
         return self.attention_fn(q, k, v, **kwargs)
 
