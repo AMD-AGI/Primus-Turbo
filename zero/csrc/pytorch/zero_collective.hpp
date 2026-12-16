@@ -33,7 +33,8 @@ public:
     void post(int64_t chunks, int64_t src, int64_t src_peer_stride, int64_t chunk_bytes,
               const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags, int64_t counters,
               int64_t counter_target, int64_t flag_value);
-    // A zero_collective::Push with one entry per peer in each list. defer: kept for the next
+    // A zero_collective::Push with one entry per peer in each list (epoch_word, bank_bytes,
+    // epoch_floor: its DeviceEpoch; 0: none). defer: kept for the next
     // post_pieces of another poster that names this one as `pair`, which launches both at once
     // (this one's first). chain: the next of one call's pushes on this poster (zero_collective.h
     // post), not waiting for the previous one's copies. signal = false: no completion signal for
@@ -42,11 +43,13 @@ public:
                      const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags,
                      const std::vector<int64_t> &polls, int64_t poll_ref, bool poll_ge,
                      int64_t flag_value, int64_t blocks, const std::vector<int64_t> &order_rot,
-                     bool defer, Poster *pair, bool chain = false, bool signal = true);
+                     bool defer, Poster *pair, bool chain = false, bool signal = true,
+                     int64_t epoch_word = 0, int64_t bank_bytes = 0, int64_t epoch_floor = 0);
     // A zero_collective::XferPost; each xfer is [src, dst, bytes, poll, poll_stride, nocopy,
     // fence...]. defer / pair as in post_pieces (an xfer post pairs with a deferred xfer post).
     void post_xfers(int64_t chunks, const std::vector<std::vector<int64_t>> &xfers,
-                    int64_t poll_ref, bool poll_ge, int64_t flag_value, bool defer, Poster *pair);
+                    int64_t poll_ref, bool poll_ge, int64_t flag_value, bool defer, Poster *pair,
+                    int64_t epoch_word = 0, int64_t bank_bytes = 0, int64_t epoch_floor = 0);
     void join();
     // (engine read pointer, published write pointer, completed post) per queue; waits on nothing.
     std::vector<std::vector<int64_t>> queue_state() const;
@@ -54,6 +57,8 @@ public:
     void                              destroy();
 
 private:
+    friend void join_call(const std::vector<Poster *> &, int64_t, int64_t,
+                          const std::vector<int64_t> &, const std::vector<int64_t> &);
     primus_turbo::zero_collective::Poster  *poster_   = nullptr;
     bool                                    deferred_ = false;
     primus_turbo::zero_collective::Push     pending_{};
@@ -62,11 +67,17 @@ private:
     primus_turbo::zero_collective::XferPost pending_xfers_{};
 };
 
+// gfx1250: the end of a call on the current stream (zero_collective::join_call); counters[k]: the
+// address of counts[k] int64 tile counters.
+void join_call(const std::vector<Poster *> &posters, int64_t epoch_word, int64_t epoch_floor,
+               const std::vector<int64_t> &counters, const std::vector<int64_t> &counts);
+
 // zero_reduce_scatter's reduce on the current stream: out (bf16 or fp32, n elements) = the sum of
-// the own rows at `own` and the bank slots (see zero_collective::ReduceArgs).
+// the own rows at `own` and the bank slots (see zero_collective::ReduceArgs; epoch_word,
+// bank_bytes, epoch_floor: its device_epoch, 0: none).
 void reduce(int64_t own, int64_t bank, const at::Tensor &out, int64_t flags, int64_t epoch,
-            int64_t slot_bytes, int64_t num_ranks, int64_t rank, int64_t chunks,
-            int64_t num_blocks);
+            int64_t slot_bytes, int64_t num_ranks, int64_t rank, int64_t chunks, int64_t num_blocks,
+            int64_t epoch_word = 0, int64_t bank_bytes = 0, int64_t epoch_floor = 0);
 
 // The architecture the extension is built for ("gfx1250" / "gfx950"), the most bytes one
 // COPY_LINEAR moves, the KFD node of a HIP device, the SDMA engine KFD recommends for the link

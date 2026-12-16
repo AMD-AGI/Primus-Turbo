@@ -211,23 +211,135 @@ class Suite:
                 if not e < tol:
                     self.fail(f"{tag}: rel err {e:.3g}")
 
-    def graph_capture_rejected(self):
-        from primus_zero.collective import zero_all_gather
+    def graph_capture(self, replays=6):
+        """AG (push, one-hop), RS, A2A (pull), zero_ag_gemm, zero_gemm_rs, zero_a2a_gemm and zero_gemm_a2a
+        captured into one CUDA graph after an eager warm-up of the same calls, then replayed with new inputs
+        each time (the epochs move on the device): eager calls between two replays, and two replays without
+        a host sync between them. Capturing a first call (no SDMA queues yet) is refused."""
+        import warnings
 
-        x = torch.ones(16, device="cuda")
-        g = torch.cuda.CUDAGraph()
-        s = torch.cuda.Stream()
-        raised = False
-        with torch.cuda.stream(s):
-            try:
-                with torch.cuda.graph(g, stream=s):
-                    zero_all_gather(x, self.group)
-            except RuntimeError as e:
-                raised = "CUDA graph" in str(e)
+        from primus_zero.collective import zero_all_gather, zero_all_to_all, zero_reduce_scatter
+        from primus_zero.collective.pusher import _PUSHERS
+        from primus_zero.collective.workspace import _WORKSPACES, COLLECTIVES_FLAG_REGION, EPOCH_FLAG
+        from primus_zero.collective_gemm import zero_a2a_gemm, zero_ag_gemm, zero_gemm_a2a, zero_gemm_rs
+
+        R, rank, g = self.R, self.rank, self.group
+        bf, f32, u8 = torch.bfloat16, torch.float32, torch.uint8
+        M, K, N, Nr = 1024, 512, 768, 384
+        shapes = {  # name: (shape, dtype, the same on every rank)
+            "ag": ((256, 768), bf, False),
+            "sym": ((4096, 512), bf, False),  # 4 MiB per peer: the one-hop path
+            "rs": ((R * 256, 640), f32, False),
+            "a2a": ((R * 256, 384), u8, False),
+            "ag_a": ((M, K), bf, False),
+            "ag_b": ((N, K), bf, True),
+            "rs_a": ((R * M, K), bf, False),
+            "rs_b": ((N, K), bf, False),
+            "a2a_a": ((R * M, K), bf, False),
+            "a2a_b": ((N, R * K), bf, False),
+            "ga_a": ((M, K), bf, False),
+            "ga_b": ((R * Nr, K), bf, True),
+        }
+        x = {k: torch.empty(shape, dtype=dt, device="cuda") for k, (shape, dt, _) in shapes.items()}
+        out_sym = self.sym((R * 4096, 512), bf)
+
+        def load(i):
+            """Every rank's inputs of round i, this rank's copied into the static inputs."""
+            d = {}
+            for j, (k, (shape, dt, same)) in enumerate(shapes.items()):
+                seed = 9000 + 1000 * i + 50 * j
+                d[k] = [_data(shape, dt, seed + (0 if same else r)) for r in range(R)]
+                if dt == bf and k not in ("ag", "sym"):
+                    d[k] = [t / shape[1] ** 0.5 for t in d[k]]
+                x[k].copy_(d[k][rank])
+            return d
+
+        def run():
+            return [
+                zero_all_gather(x["ag"], g, mode="push"),
+                zero_all_gather(x["sym"], g, out=out_sym),
+                zero_reduce_scatter(x["rs"], g),
+                zero_all_to_all(x["a2a"], g, mode="pull"),
+                zero_ag_gemm(x["ag_a"], x["ag_b"], g),
+                zero_gemm_rs(x["rs_a"], x["rs_b"], g),
+                zero_a2a_gemm(x["a2a_a"], x["a2a_b"], g),
+                zero_gemm_a2a(x["ga_a"], x["ga_b"], g),
+            ]
+
+        def check(outs, d, tag):
+            torch.cuda.synchronize()
+            rows = slice(rank * 256, (rank + 1) * 256)
+            mine = slice(rank * M, (rank + 1) * M)
+            refs = [
+                (torch.cat(d["ag"]), None),
+                (torch.cat(d["sym"]), None),
+                (sum(t[rows].double() for t in d["rs"]), 1e-5),
+                (torch.cat([t[rows] for t in d["a2a"]]), None),
+                (torch.cat(d["ag_a"]).float() @ d["ag_b"][0].float().t(), 2e-2),
+                (sum(a[mine].float() @ b.float().t() for a, b in zip(d["rs_a"], d["rs_b"])), 3e-2),
+                (
+                    torch.cat([a[mine] for a in d["a2a_a"]], dim=1).float() @ d["a2a_b"][rank].float().t(),
+                    2e-2,
+                ),
+                (
+                    torch.cat(
+                        [a.float() @ d["ga_b"][0][rank * Nr : (rank + 1) * Nr].float().t() for a in d["ga_a"]]
+                    ),
+                    2e-2,
+                ),
+            ]
+            names = ("ag", "ag one-hop", "rs", "a2a", "ag_gemm", "gemm_rs", "a2a_gemm", "gemm_a2a")
+            for name, y, (ref, tol) in zip(names, outs, refs):
+                self.cases += 1
+                if tol is None:
+                    ok = torch.equal(y.view(torch.uint8), ref.view(torch.uint8))
+                else:
+                    e = (y.double() - ref.double()).abs().max() / ref.double().abs().max().clamp_min(1e-6)
+                    ok = e.item() < tol
+                if not ok:
+                    self.fail(f"graph capture, {tag}: {name} wrong")
+
+        refused = False
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # the graph is empty
+                with torch.cuda.graph(graph):
+                    zero_all_gather(x["ag"], g, num_queues=5)  # a queue count not used yet: new SDMA queues
+        except RuntimeError as e:
+            refused = "eager step before CUDA graph capture" in str(e)
         torch.cuda.synchronize()
         self.cases += 1
-        if not raised:
-            self.fail("capture: zero_all_gather did not raise")
+        if not refused:
+            self.fail("graph capture: a first call (new SDMA queues) was not refused")
+        d = load(0)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            outs = run()
+        torch.cuda.current_stream().wait_stream(side)
+        check(outs, d, "eager warm-up")
+
+        def epoch():
+            return int(_WORKSPACES[g.group_name].flags(rank, COLLECTIVES_FLAG_REGION)[EPOCH_FLAG].item())
+
+        e0 = _PUSHERS[g.group_name].epoch  # the host's: the eager calls store no device epoch
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outs = run()
+        for i in range(1, replays):
+            d = load(i)
+            graph.replay()
+            check(outs, d, f"replay {i}")
+            if i == 2:
+                check(run(), d, "eager between replays")
+        graph.replay()
+        graph.replay()
+        check(outs, d, "two replays without a host sync")
+        self.cases += 1
+        if epoch() != e0 + len(outs) * (replays + 2):  # every call after the eager ones moves it by one
+            self.fail(f"graph capture: device epoch {epoch()}, expected {e0 + len(outs) * (replays + 2)}")
+        del graph
 
     def too_many_queues_rejected(self):
         """Past 8 queues one launch's sends and receives exceed the lane's 16: the queue registry refuses the
@@ -280,7 +392,7 @@ def run_suite(quick, share_gpu):
         s.rs(1024, 2048, dt, nxt(), chunks=2, num_queues=1, poison=True)
         s.rs(2048, 1536, dt, nxt(), poison=True, num_cus=4)
         s.rs(4096, 4096, dt, nxt(), chunks=16, num_cus=64)
-    s.graph_capture_rejected()
+    s.graph_capture()
     s.too_many_queues_rejected()
     s.back_to_back(sym=True)
     s.back_to_back(sym=False, M=1024)

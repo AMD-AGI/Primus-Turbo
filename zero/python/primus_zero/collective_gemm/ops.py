@@ -154,7 +154,9 @@ def zero_ag_gemm(
         out = torch.empty(R * M, N, dtype=a.dtype, device=a.device)
 
     pusher = get_zero_pusher(group, R * M * K * EB, num_queues)
-    epoch = pusher.begin() if parts != "gemm" else pusher.epoch
+    if parts != "gemm":
+        pusher.start()
+    bank, epoch, dev = pusher.gemm_args(parts == "all")
     if parts != "gemm":
         pusher.push(a.data_ptr(), 0, M // chunks * K * EB, chunks, rank * M * K * EB, AG_FLAG_REGION)
     if parts != "comm":
@@ -162,14 +164,15 @@ def zero_ag_gemm(
             a,
             b,
             out,
-            pusher.bank_addr(rank, epoch),
+            bank,
             pusher.flag_addr(rank, AG_FLAG_REGION),
-            epoch if parts == "all" else 0,
+            epoch,
             R,
             rank,
             chunks,
             bool(N <= 8192 if seg_swizzle < 0 else seg_swizzle),
             tile,
+            **dev,
         )
     if parts != "gemm":
         pusher.join()
@@ -218,7 +221,9 @@ def zero_ag_gemm_group(
         entries.append((a, b, out, M, N, K, bank_bytes, len(entries) * chunks))
         bank_bytes += _align(R * M * K * EB, 256)
     pusher = get_zero_pusher(group, bank_bytes, num_queues)
-    epoch = pusher.begin() if parts != "gemm" else pusher.epoch
+    if parts != "gemm":
+        pusher.start()
+    bank, epoch, dev = pusher.gemm_args(parts == "all")
     if parts != "gemm":
         for i, (a, b, out, M, N, K, off, base) in enumerate(entries):
             pusher.push(
@@ -238,14 +243,15 @@ def zero_ag_gemm_group(
                 a,
                 b,
                 out,
-                pusher.bank_addr(rank, epoch) + off,
+                bank + off,
                 pusher.flag_addr(rank, AG_FLAG_REGION) + base * 8,
-                epoch if parts == "all" else 0,
+                epoch,
                 R,
                 rank,
                 chunks,
                 bool(N <= 8192 if seg_swizzle < 0 else seg_swizzle),
                 tile,
+                **dev,
             )
     if parts != "gemm":
         pusher.join()
@@ -296,7 +302,9 @@ def zero_gemm_rs(
         out = torch.empty(M, N, dtype=a.dtype, device=a.device)
 
     pusher = get_zero_pusher(group, R * M * N * EB, num_queues)
-    epoch = pusher.begin() if parts != "gemm" else pusher.epoch
+    if parts != "gemm":
+        pusher.start()
+    bank, epoch, dev = pusher.gemm_args(parts == "all")
     stage = torch.empty((R - 1) * M, N, dtype=a.dtype, device=a.device) if R > 1 else None
     chunk_rows = M // chunks
     if parts != "gemm" and stage is not None:
@@ -316,23 +324,23 @@ def zero_gemm_rs(
             b,
             out,
             stage,
-            pusher.bank_addr(rank, epoch),
+            bank,
             pusher.flag_addr(rank, RS_FLAG_REGION),
             pusher.counters(chunks).data_ptr() if parts == "all" else 0,
-            epoch if parts == "all" else 0,
+            epoch,
             R,
             rank,
             chunks,
             tile,
         )
         if wgrad is None:
-            _require_module("collective_gemm").gemm_rs(*args)
+            _require_module("collective_gemm").gemm_rs(*args, **dev)
         else:
             peer_tiles = (R - 1) * (M // tile_m) * ((N + tile_n - 1) // tile_n)
             if peer_tiles:
-                _require_module("collective_gemm").gemm_rs(*args, first_tile=0, num_tiles=peer_tiles)
+                _require_module("collective_gemm").gemm_rs(*args, first_tile=0, num_tiles=peer_tiles, **dev)
             zero_gemm_wgrad(wgrad[0], wgrad[1], out=wgrad[2])
-            _require_module("collective_gemm").gemm_rs(*args, first_tile=peer_tiles, num_tiles=0)
+            _require_module("collective_gemm").gemm_rs(*args, first_tile=peer_tiles, num_tiles=0, **dev)
     if parts != "gemm":
         pusher.join()
     return out
@@ -384,7 +392,9 @@ def zero_gemm_rs_group(
         base += ch
     assert base <= MAX_CHUNKS and R * MAX_CHUNKS <= FLAGS_PER_REGION, f"{base} chunks in all"
     pusher = get_zero_pusher(group, bank_bytes, num_queues)
-    epoch = pusher.begin() if parts != "gemm" else pusher.epoch
+    if parts != "gemm":
+        pusher.start()
+    bank, epoch, dev = pusher.gemm_args(parts == "all")
     if parts != "gemm" and R > 1:
         for slot, e in enumerate(entries):
             chunk_rows = e["M"] // e["ch"]
@@ -409,10 +419,10 @@ def zero_gemm_rs_group(
                 e["b"],
                 e["out"],
                 e["stage"],
-                pusher.bank_addr(rank, epoch) + e["off"],
+                bank + e["off"],
                 pusher.flag_addr(rank, RS_FLAG_REGION) + e["base"] * 8,
                 pusher.counters(e["ch"], slot).data_ptr() if parts == "all" else 0,
-                epoch if parts == "all" else 0,
+                epoch,
                 R,
                 rank,
                 e["ch"],
@@ -421,12 +431,12 @@ def zero_gemm_rs_group(
             e["peer_tiles"] = (R - 1) * (e["M"] // tile_m) * -(-e["N"] // tile_n)
         for e in entries:
             if e["peer_tiles"]:
-                mod.gemm_rs(*e["args"], first_tile=0, num_tiles=e["peer_tiles"])
+                mod.gemm_rs(*e["args"], first_tile=0, num_tiles=e["peer_tiles"], **dev)
         for i in order:
             if wgrads[i] is not None:
                 zero_gemm_wgrad(wgrads[i][0], wgrads[i][1], out=wgrads[i][2])
         for e in entries:
-            mod.gemm_rs(*e["args"], first_tile=e["peer_tiles"], num_tiles=0)
+            mod.gemm_rs(*e["args"], first_tile=e["peer_tiles"], num_tiles=0, **dev)
     if parts != "gemm" and R > 1:
         pusher.join()
     outs = [None] * len(ops)
@@ -491,7 +501,9 @@ def zero_a2a_gemm(
         out = torch.empty(M, N, dtype=a.dtype, device=a.device)
 
     pusher = get_zero_pusher(group, R * M * K * EB, num_queues)
-    epoch = pusher.begin() if parts != "gemm" else pusher.epoch
+    if parts != "gemm":
+        pusher.start()
+    bank, epoch, dev = pusher.gemm_args(parts == "all")
     if parts != "gemm":
         block = M * K * EB
         pusher.push(
@@ -512,20 +524,21 @@ def zero_a2a_gemm(
             a,
             b,
             out,
-            pusher.bank_addr(rank, epoch),
+            bank,
             pusher.flag_addr(rank, A2A_GEMM_FLAG_REGION),
-            epoch if parts == "all" else 0,
+            epoch,
             R,
             rank,
             chunks,
             bool(stagger),
             tile,
+            **dev,
         )
         if wgrad is not None:
             x, dw = wgrad
             assert dw.shape[0] == R * K and x.shape[0] == M, f"wgrad x {tuple(x.shape)}, dw {tuple(dw.shape)}"
-            bank = pusher.ws.bank(epoch, R * M, K)  # rank src's rows of this rank at row src * M
-            segs = [(a if s == rank else bank)[s * M : (s + 1) * M] for s in range(R)]
+            rows = pusher.ws.bank(pusher.epoch, R * M, K)  # rank src's rows of this rank at row src * M
+            segs = [(a if s == rank else rows)[s * M : (s + 1) * M] for s in range(R)]
             zero_gemm_wgrad(segs, x, out=dw)
     if parts != "gemm":
         pusher.join()
@@ -575,7 +588,9 @@ def zero_gemm_a2a(
         out = torch.empty(R * M, N, dtype=a.dtype, device=a.device)
 
     pusher = get_zero_pusher(group, (R - 1) * M * N * EB, num_queues)
-    epoch = pusher.begin() if parts != "gemm" else pusher.epoch
+    if parts != "gemm":
+        pusher.start()
+    bank, epoch, dev = pusher.gemm_args(parts == "all")
     # gfx1250: the receivers pull (an engine reads a peer at link speed there). gfx950: an engine reads a
     # peer slowly and the reads slow the GEMMs beside them, so the senders push and the receivers copy
     # out of their own banks (two copies, the second local).
@@ -587,7 +602,8 @@ def zero_gemm_a2a(
         stage = torch.empty((R - 1) * M, N, dtype=a.dtype, device=a.device)
     else:
         # peer d's columns at slot (d - rank - 1) % R of the bank; peers read it until they finish this call
-        stage = pusher.ws.bank(epoch, (R - 1) * M, N)
+        # (gfx1250 waiting: bank 0, the kernel picks the call's)
+        stage = pusher.ws.bank(0 if dev else pusher.epoch, (R - 1) * M, N)
     block, chunk_bytes = M * N * EB, M // chunks * N * EB
     if parts != "gemm" and stage is not None:
         tiles_per_chunk = (R - 1) * (M // chunks // tile_m) * ((N + tile_n - 1) // tile_n)
@@ -608,7 +624,7 @@ def zero_gemm_a2a(
             pusher.pull(
                 chunk_bytes,
                 chunks,
-                [pusher.bank_addr(rank, epoch) + j * block for j in range(R - 1)],
+                [pusher.call_bank(rank) + j * block for j in range(R - 1)],
                 [out.data_ptr() + p * block for p in pusher.peers],
                 GEMM_A2A_FLAG_REGION,
                 local=True,
@@ -618,7 +634,7 @@ def zero_gemm_a2a(
             pusher.pull(
                 chunk_bytes,
                 chunks,
-                [pusher.bank_addr(p, epoch) + (rank - p - 1) % R * block for p in pusher.peers],
+                [pusher.call_bank(p) + (rank - p - 1) % R * block for p in pusher.peers],
                 [out.data_ptr() + p * block for p in pusher.peers],
                 GEMM_A2A_FLAG_REGION,
             )
@@ -633,6 +649,7 @@ def zero_gemm_a2a(
             rank,
             chunks,
             tile,
+            **dev,
         )
         if wgrad is not None:
             zero_gemm_wgrad(wgrad[0], wgrad[1], out=wgrad[2])

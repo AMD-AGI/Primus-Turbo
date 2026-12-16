@@ -44,11 +44,12 @@ template <class AOp> struct TileWorkOf {
     int     n_valid; // columns of C from the tile's first on (may be less than the tile)
     bf16   *c;       // its origin in C, row stride ldc
     int64_t ldc;
-    int     row;   // ag / rs / a2a: its first row within one rank's M rows
-    int     chunk; // ag / rs / a2a: the row chunk it belongs to
-    int     rank;  // ag: whose rows it multiplies; rs: on which rank its rows are reduced;
-                   // gemm_a2a: to which rank its columns go
-    bool own;      // ag / rs / gemm_a2a: the rows (columns) are this rank's
+    int     row;    // ag / rs / a2a: its first row within one rank's M rows
+    int     chunk;  // ag / rs / a2a: the row chunk it belongs to
+    int     rank;   // ag: whose rows it multiplies; rs: on which rank its rows are reduced;
+                    // gemm_a2a: to which rank its columns go
+    bool     own;   // ag / rs / gemm_a2a: the rows (columns) are this rank's
+    uint64_t epoch; // ag: the call's epoch, for a peer tile's wait
 };
 using TileWork = TileWorkOf<Operand>;
 

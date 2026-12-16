@@ -30,6 +30,20 @@ constexpr int kMaxQueues = 16;
 // another chunk count cannot raise the flag of a different piece the peer waits for.
 constexpr int kMaxChunks = 64;
 
+// A post's call epoch on the device (gfx1250, primus_zero.collective.workspace): with `word` set,
+// the call's epoch is max(*word + 1, floor), read by the post kernel (the call's join stores it
+// back), so a CUDA graph replays the post with the next epoch; floor, the host's epoch for the
+// call, carries the epochs of the calls before the first that read the device's (their joins store
+// none). A flag value or poll_ref of 0 then stands for the epoch, and a source or destination with
+// kBanked set for that address in bank 0, moved by bank_bytes when the epoch is odd. word null: the
+// values and addresses as given.
+constexpr uint64_t kBanked = 1ull << 62;
+struct DeviceEpoch {
+    const uint64_t *word;
+    uint64_t        bank_bytes;
+    uint64_t        floor;
+};
+
 struct Push {
     int num_peers;
     int chunks;
@@ -42,8 +56,9 @@ struct Push {
     uint64_t flag[kMaxPeers];
     // Unless every poll[j] is 0, the copies of piece (j, c) first wait in the engine until the low
     // dword of the int64 at poll[j] + 8 c equals poll_ref (poll_ge: is at least poll_ref,
-    // unsigned). Equality suits tile counters, whose absolute target the host tracks (the GEMM
-    // bumps each by the same amount every call), at least suits epoch flags. Whoever raises the
+    // unsigned). Equality suits tile counters, whose absolute target the host tracks (gfx950: the
+    // GEMM bumps each by the same amount every call; gfx1250 zeroes them at the end of each call,
+    // join_call), at least suits epoch flags and gfx1250's counters. Whoever raises the
     // polled value must make what the copies read visible at system scope first.
     uint64_t poll[kMaxPeers];
     uint32_t poll_ref;
@@ -54,8 +69,9 @@ struct Push {
     // per_link: every piece of peer j on queue j, one after the other, at position p chunk
     // (p / P) P + (order_rot[j] - p % P) mod P (P = num_peers, chunks a multiple of P): the order
     // in which the receiver's staggered tiles need them (see A2aGemmArgs::stagger).
-    bool per_link;
-    int  order_rot[kMaxPeers];
+    bool        per_link;
+    int         order_rot[kMaxPeers];
+    DeviceEpoch epoch;
 };
 
 class Poster;
@@ -135,11 +151,12 @@ __host__ __device__ inline void xfer_piece(uint64_t bytes, int chunks, int c, ui
 }
 
 struct XferPost {
-    int      num_xfers;
-    int      chunks;
-    uint32_t poll_ref;
-    bool     poll_ge;
-    Xfer     x[kMaxXfers];
+    int         num_xfers;
+    int         chunks;
+    uint32_t    poll_ref;
+    bool        poll_ge;
+    Xfer        x[kMaxXfers];
+    DeviceEpoch epoch;
 };
 
 // Like post (signalling): enqueued on `stream`; gfx950: each queue first waits until its engine
@@ -154,13 +171,15 @@ void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_f
 // R - 1, in that order and in fp32, of own (src == rank) or bank slot (src - rank - 1) mod R
 // (slot_bytes apart). Slot src's piece c (pieces of n * elem bytes as an Xfer of `chunks`) is read
 // once flags[src * kMaxChunks + c] >= epoch (0: no waiting), at system scope. dtype 0: bf16, 1:
-// fp32. num_blocks workgroups (0: a default).
+// fp32. num_blocks workgroups (0: a default). device_epoch.word set: the epoch is the call's
+// (DeviceEpoch) and `bank` bank 0's slots.
 struct ReduceArgs {
     const void     *own;
     const void     *bank;
     void           *out;
     const uint64_t *flags;
     uint64_t        epoch;
+    DeviceEpoch     device_epoch;
     uint64_t        n;
     uint64_t        slot_bytes;
     int             R, rank, chunks, dtype, num_blocks;
@@ -173,6 +192,16 @@ void reduce(const ReduceArgs &args, hipStream_t stream);
 // CP waits (one hipStreamWaitValue32 on the poster's signal, which queue 0 raises once every queue
 // is done) and no wave stays resident while the copies run; else (and gfx950) a join kernel polls.
 void join(Poster *poster, hipStream_t stream);
+
+// gfx1250, the end of a call on a group's posters: waits like join on each poster, then zeroes the
+// call's tile counters (counters[k], counts[k] int64 each; their polls are behind the posters'
+// latest posts, so the next call's targets start from zero) and stores the call's epoch,
+// max(*epoch + 1, floor), into *epoch (DeviceEpoch::word; null: none), in one kernel (a CP join's
+// CP waits come first). Capturable: a poster posted or joined under CUDA graph capture leaves the
+// CP join for good and numbers its posts on the device, as the host's count no longer follows them.
+void join_call(const std::vector<Poster *> &posters, uint64_t *epoch, uint64_t floor,
+               const std::vector<uint64_t *> &counters, const std::vector<int> &counts,
+               hipStream_t stream);
 
 // For diagnosis, without waiting on any stream: per queue, the engine's read pointer, the write
 // pointer the kernels published (bytes) and the sequence number of the last signalling post the

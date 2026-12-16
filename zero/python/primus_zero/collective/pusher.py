@@ -13,7 +13,14 @@ import torch
 from primus_zero.runtime.extension import arch as _arch
 from primus_zero.runtime.extension import require as _require_module
 
-from .workspace import MAX_CHUNKS, ZeroWorkspace, get_zero_workspace
+from .workspace import (
+    BANKED,
+    COLLECTIVES_FLAG_REGION,
+    EPOCH_FLAG,
+    MAX_CHUNKS,
+    ZeroWorkspace,
+    get_zero_workspace,
+)
 
 # SDMA queues per pusher, None: the architecture's default (gfx1250: 8, any queue reaching any peer;
 # gfx950: one per peer, on the engine KFD recommends for the link to it).
@@ -24,17 +31,44 @@ GFX1250_NUM_QUEUES = 8
 GFX1250_RECV_ENGINE = 8
 
 
+def _capturing() -> bool:
+    return torch.cuda.is_current_stream_capturing()
+
+
+def _no_capture(what: str) -> None:
+    if _capturing():
+        raise RuntimeError(
+            f"the Zero* ops create {what} on first use; run one eager step before CUDA graph capture"
+        )
+
+
 class ZeroPusher:
     """A group's device-issued SDMA pushes over its Zero* workspace, with the call epochs (a new workspace
     restarts them at 1). Every peer piece of a call lands in the peer's bank ``epoch & 1`` and raises
-    its flag to the epoch."""
+    its flag to the epoch.
+
+    gfx1250 can also keep the epoch on the device (``ZeroWorkspace.epoch_addr``), so that the calls can be
+    captured into a CUDA graph and replayed: from the first captured call on (``device``), the post, reduce
+    and GEMM kernels of a call read it, its join moves it on, and they find the call's bank from it
+    (``call_bank``); the host's epoch of the call is their floor (``DeviceEpoch``), which carries the epochs
+    of the calls before, and does not move under capture. A poster numbers its posts on the device from its
+    first captured post on. Before, the kernels take the host's epoch and post numbers as values and the
+    joins store nothing (no device load or store on a call's way). The tile counters restart from zero
+    every call (``join``). Once a call has been captured, replays move the device epoch without the host,
+    and reading ``epoch`` (kernels that take it as a value: the FlyDSL backend, tests) syncs the stream.
+    gfx950 keeps it on the host."""
 
     def __init__(self, ws: ZeroWorkspace, num_queues: int):
         self.ws = ws
         self.rank, self.num_ranks = ws.rank, ws.num_ranks
         self.heaps = ws.heaps
         self.peers = [(self.rank + i) % self.num_ranks for i in range(1, self.num_ranks)]
-        self.epoch = 0
+        self.device_epoch = _arch() != "gfx950"
+        self._epoch = 0
+        # the current call's epoch on the host (``device``: the floor of the device's)
+        self._floor = 0
+        # gfx1250, a call was captured: graph replays may have moved the device epoch past the host's
+        self._replayable = False
         self.num_queues = num_queues
         self._destroyed = False
         self.poster = self._poster(f"zero_collective/{ws.group.group_name}", 0)
@@ -52,11 +86,13 @@ class ZeroPusher:
         self._local_posted = False
         self._send_posted = False
         self._notify_deferred = False
-        # chunks -> [counters, total]: the int64 [chunks] tile counters a GEMM of that many chunks
-        # bumps and the engines poll, and the host's running total of every bump queued on each (the
-        # POLL target, one for all chunks of a call). Each chunk count has its own set, so the
-        # counters of a set grow in step whatever chunk counts the calls in between used.
+        # (chunks, slot) -> [counters, total]: the int64 [chunks] tile counters a GEMM of that many chunks
+        # bumps and the engines poll, and (gfx950) the host's running total of every bump queued on each
+        # (the POLL target, one for all chunks of a call). Each chunk count has its own set, so the
+        # counters of a set grow in step whatever chunk counts the calls in between used. gfx1250: the
+        # call's join zeroes the sets the call used (_call_counters), so a target is one call's bumps.
         self._counters: dict = {}
+        self._call_counters: dict = {}
 
     def _engines(self):
         """gfx950: (the even engine KFD recommends for the link to each peer, the number of even engines,
@@ -80,6 +116,7 @@ class ZeroPusher:
         with the default num_queues = P every piece travels on its own link's engine. More queues (any
         engine reaches any peer): queue i on the even engine r steps after peer i % P's, r = i // P, as KFD
         gives an engine only 8 user queues for all the processes on the GPU."""
+        _no_capture("their SDMA queues")
         module = _require_module()
         if _arch() != "gfx950":
             return module.Poster(owner, self.num_queues, first_engine)
@@ -96,9 +133,70 @@ class ZeroPusher:
     def flag_addr(self, rank: int, region: int) -> int:
         return self.ws.flag_addr(rank, region)
 
+    @property
+    def device(self) -> bool:
+        """Whether the kernels read the calls' epoch on the device (gfx1250, from the first captured call on)."""
+        return self._replayable
+
+    def call_bank(self, rank: int) -> int:
+        """``rank``'s bank of the current call as the posts, reduces and GEMMs take it: bank 0 marked ``BANKED``
+        (``device``: the kernels pick the bank by the device epoch), else the host epoch's."""
+        return self.ws.bank_addr(rank, 0) | BANKED if self.device else self.ws.bank_addr(rank, self._epoch)
+
+    def call_epoch(self) -> int:
+        """The current call's epoch as the posts and reduces take it (flag value, poll reference): 0
+        (``device``: the kernels read it), else the host's."""
+        return 0 if self.device else self._epoch
+
+    def epoch_args(self) -> dict:
+        """The device epoch arguments of the posts and reduces (none unless ``device``)."""
+        if not self.device:
+            return {}
+        return {
+            "epoch_word": self.ws.epoch_addr(),
+            "bank_bytes": self.ws.bank_bytes,
+            "epoch_floor": self._floor,
+        }
+
+    def gemm_args(self, wait: bool) -> tuple:
+        """(bank, epoch, kwargs) of a collective GEMM of the current call on this rank's bank: ``device`` and
+        waiting, bank 0 and the device epoch arguments (the kernel picks the call's bank); else the host
+        epoch's bank and the epoch to wait for (0 unless ``wait``: the benchmark ``parts`` that skip it)."""
+        if wait and self.device:
+            return self.ws.bank_addr(self.rank, 0), 0, self.epoch_args()
+        return self.ws.bank_addr(self.rank, self._epoch), self._epoch if wait else 0, {}
+
+    def _sync_epoch(self) -> None:
+        if self._replayable and not _capturing():
+            self._epoch = int(self.ws.flags(self.rank, COLLECTIVES_FLAG_REGION)[EPOCH_FLAG].item())
+
+    @property
+    def epoch(self) -> int:
+        """The latest call's epoch on the host (see the class)."""
+        self._sync_epoch()
+        return self._epoch
+
+    @epoch.setter
+    def epoch(self, value: int) -> None:
+        self._epoch = value
+
+    def start(self) -> None:
+        """Start a call whose kernels take the epoch from ``call_epoch``, ``call_bank`` and ``epoch_args``.
+        Every call ends with ``join``."""
+        if self.device_epoch and _capturing():
+            # the replays move the device's epoch; the host's stays at the latest eager call's
+            self._replayable = True
+            self._floor = self._epoch + 1
+            return
+        self._epoch += 1
+        self._floor = self._epoch
+
     def begin(self) -> int:
-        self.epoch += 1
-        return self.epoch
+        """Start a call and return its epoch, for kernels that take it as a value; after a capture this
+        syncs the stream (see the class)."""
+        self._sync_epoch()
+        self.start()
+        return self._floor
 
     def counters(self, chunks: int, slot: int = 0) -> torch.Tensor:
         """The tile counters a GEMM of ``chunks`` row chunks bumps (one per chunk); ``slot``: a set of its
@@ -107,7 +205,10 @@ class ZeroPusher:
         key = (chunks, slot)
         entry = self._counters.get(key)
         if entry is None:
+            _no_capture("their tile counters")
             entry = self._counters[key] = [torch.zeros(chunks, dtype=torch.int64, device="cuda"), 0]
+        if self.device_epoch:
+            self._call_counters[key] = entry[0]
         return entry[0]
 
     def _gate(self, chunks: int, counter_add: int, slot: int = 0):
@@ -115,7 +216,9 @@ class ZeroPusher:
         by ``counter_add``; (0, 0) for none."""
         if not counter_add:
             return 0, 0
-        self.counters(chunks, slot)
+        counters = self.counters(chunks, slot)
+        if self.device_epoch:
+            return counters.data_ptr(), counter_add
         entry = self._counters[(chunks, slot)]
         # the engines compare the counter's low dword; restart the set before it wraps (the
         # previous call's copies, which poll the old set, are joined on this stream)
@@ -190,19 +293,20 @@ class ZeroPusher:
             chunk_bytes,
             list(srcs),
             [
-                self.bank_addr(p, self.epoch) + (dst_offs[j] if dst_offs is not None else dst_off)
+                self.call_bank(p) + (dst_offs[j] if dst_offs is not None else dst_off)
                 for j, p in enumerate(self.peers)
             ],
             [self.flag_addr(p, region) + (self.rank * MAX_CHUNKS + flag_chunk) * 8 for p in self.peers],
             [counters] * len(self.peers),
             target,
             self._counter_ge(),
-            self.epoch,
+            self.call_epoch(),
             blocks,
             list(order_rot or []),
             defer=defer,
             chain=chain,
             signal=signal,
+            **self.epoch_args(),
         )
         self._notify_deferred = defer
 
@@ -225,8 +329,9 @@ class ZeroPusher:
             [counters] * n,
             target,
             self._counter_ge(),
-            self.epoch,
+            self.call_epoch(),
             defer=defer,
+            **self.epoch_args(),
         )
         self._notify_deferred = defer
 
@@ -240,7 +345,7 @@ class ZeroPusher:
         local: bool = False,
     ):
         """Post, on the current stream and engines of their own, ``chunks`` copies of ``chunk_bytes`` per
-        peer ``j``: piece ``c`` from ``srcs[j] + c * chunk_bytes`` (the peer's heap) to ``dsts[j] + c *
+        peer ``j``: piece ``c`` from ``srcs[j] + c * chunk_bytes`` (the peer's heap, e.g. ``call_bank``) to ``dsts[j] + c *
         chunk_bytes``, held until this rank's flag ``peer * MAX_CHUNKS + c`` of ``region`` has reached
         this call's epoch. ``local`` (gfx950): the sources are this rank's bank, where the peers pushed
         the pieces; the copies run on engines that are no peer's link engine (those push), peer ``j``'s
@@ -267,10 +372,11 @@ class ZeroPusher:
             list(dsts),
             [0] * len(self.peers),
             [self.flag_addr(self.rank, region) + p * MAX_CHUNKS * 8 for p in self.peers],
-            self.epoch,
+            self.call_epoch(),
             True,
-            self.epoch,
+            self.call_epoch(),
             pair=self.poster if self._notify_deferred else None,
+            **self.epoch_args(),
         )
         self._notify_deferred = False
 
@@ -286,25 +392,44 @@ class ZeroPusher:
     def xfers(self, chunks: int, send: Sequence[Sequence[int]], recv: Sequence[Sequence[int]]) -> None:
         """Post, on the current stream and in one launch, the ``send`` xfers on this pusher's engines and the
         ``recv`` xfers on the receive engines (``Poster.post_xfers``: ``[src, dst, bytes, poll,
-        poll_stride, nocopy, fence...]``, ``chunks`` pieces each). Polls wait until the polled flag has
-        reached this call's epoch; fences raise flags to it."""
+        poll_stride, nocopy, fence...]``, ``chunks`` pieces each; bank addresses from ``call_bank``). Polls
+        wait until the polled flag has reached this call's epoch; fences raise flags to it."""
         assert 1 <= chunks <= MAX_CHUNKS
-        e = self.epoch
+        e, kw = self.call_epoch(), self.epoch_args()
         if recv:
             rp = self._recv_poster_get()
             if send:
-                self.poster.post_xfers(chunks, list(send), e, True, e, defer=True)
-                rp.post_xfers(chunks, list(recv), e, True, e, pair=self.poster)
+                self.poster.post_xfers(chunks, list(send), e, True, e, defer=True, **kw)
+                rp.post_xfers(chunks, list(recv), e, True, e, pair=self.poster, **kw)
                 self._send_posted = True
             else:
-                rp.post_xfers(chunks, list(recv), e, True, e)
+                rp.post_xfers(chunks, list(recv), e, True, e, **kw)
             self._recv_posted = True
         elif send:
-            self.poster.post_xfers(chunks, list(send), e, True, e)
+            self.poster.post_xfers(chunks, list(send), e, True, e, **kw)
             self._send_posted = True
 
     def join(self) -> None:
-        """The current stream waits until every copy of the latest push (and receive) has completed."""
+        """The current stream waits until every copy of the latest push (and receive) has completed: the end
+        of a call (gfx1250: one kernel, which also zeroes the call's tile counters and, when ``device``,
+        moves the device epoch on)."""
+        if self.device_epoch:
+            posters = [self.poster] if self.peers or self._send_posted else []
+            if self._recv_posted:
+                posters.append(self._recv_poster)
+            if self._gated_posted:
+                posters.append(self._gated_poster)
+            counters = list(self._call_counters.values())
+            _require_module().join_call(
+                posters,
+                self.ws.epoch_addr() if self.device else 0,
+                self._floor if self.device else 0,
+                [c.data_ptr() for c in counters],
+                [c.numel() for c in counters],
+            )
+            self._send_posted = self._recv_posted = self._gated_posted = False
+            self._call_counters.clear()
+            return
         if self.peers or self._send_posted:
             self.poster.join()
             self._send_posted = False
@@ -348,6 +473,7 @@ def get_zero_pusher(group, bank_bytes: int, num_queues: Optional[int] = DEFAULT_
     old = _PUSHERS.get(group.group_name)
     if old is not None and not old._destroyed and old.ws is ws and old.num_queues == num_queues:
         return old
+    _no_capture("their SDMA queues")
     # gfx1250: the old queues go back first (a refused new pusher leaves the old one destroyed, its epoch
     # and counters still carried over by the next).
     if old is not None and _arch() != "gfx950":
@@ -356,7 +482,7 @@ def get_zero_pusher(group, bank_bytes: int, num_queues: Optional[int] = DEFAULT_
     # Same heap, new queue count: keep the epoch and counter totals. A reset would make the GEMM
     # see the previous call's flags (still >= the new epoch) and consume a stale bank.
     if old is not None and old.ws is ws:
-        pusher.epoch = old.epoch
+        pusher._epoch, pusher._replayable = old._epoch, old._replayable
         pusher._counters = old._counters
         old.destroy()
     _PUSHERS[group.group_name] = pusher

@@ -38,6 +38,19 @@ void check_group(const char *op, const GemmTile &t, int M, int R, int rank, int 
                            " must be a multiple of chunks * tile_m = ", chunks * t.tile_m);
 }
 
+void check_device_epoch(const char *op, const zero_collective::DeviceEpoch &d) {
+    PRIMUS_TURBO_CHECK(d.word == nullptr || !zero_arch::kGfx950, op,
+                       ": the device epoch is gfx1250's");
+}
+
+// An op that waits for the epoch (or the device epoch) needs the flags.
+void check_epoch(const char *op, uint64_t epoch, const zero_collective::DeviceEpoch &d,
+                 const uint64_t *flags) {
+    check_device_epoch(op, d);
+    PRIMUS_TURBO_CHECK(d.word == nullptr || epoch == 0, op, ": an epoch and the device epoch");
+    PRIMUS_TURBO_CHECK((epoch == 0 && d.word == nullptr) || flags != nullptr, op, ": no flags");
+}
+
 } // namespace
 
 // The entry points of zero_collective_gemm.h over the compiled tile configurations Tiles.
@@ -46,12 +59,13 @@ template <class Tiles> struct CollectiveGemmOps {
         check_shape("zero_ag_gemm", tile, g.M, g.N, g.K, g.R);
         check_group("zero_ag_gemm", tile, g.M, g.R, g.rank, g.chunks);
         PRIMUS_TURBO_CHECK(g.R == 1 || g.bank != nullptr, "zero_ag_gemm: no bank");
-        PRIMUS_TURBO_CHECK(g.epoch == 0 || g.flags != nullptr, "zero_ag_gemm: no flags");
+        check_epoch("zero_ag_gemm", g.epoch, g.device_epoch, g.flags);
         Tiles::dispatch(tile, [&]<class Cfg>() {
             const AgSchedule<Cfg> s{static_cast<const bf16 *>(g.a),
                                     static_cast<const bf16 *>(g.bank),
                                     g.flags,
                                     g.epoch,
+                                    g.device_epoch,
                                     static_cast<bf16 *>(g.out),
                                     g.M,
                                     g.N,
@@ -70,7 +84,7 @@ template <class Tiles> struct CollectiveGemmOps {
         check_group("zero_gemm_rs", tile, g.M, g.R, g.rank, g.chunks);
         PRIMUS_TURBO_CHECK(g.R == 1 || (g.bank != nullptr && g.stage != nullptr),
                            "zero_gemm_rs: no bank or staging buffer");
-        PRIMUS_TURBO_CHECK(g.epoch == 0 || g.flags != nullptr, "zero_gemm_rs: no flags");
+        check_epoch("zero_gemm_rs", g.epoch, g.device_epoch, g.flags);
         Tiles::dispatch(tile, [&]<class Cfg>() {
             const RsSchedule<Cfg> s{static_cast<const bf16 *>(g.a),
                                     static_cast<bf16 *>(g.out),
@@ -82,9 +96,9 @@ template <class Tiles> struct CollectiveGemmOps {
                                     g.rank,
                                     g.chunks,
                                     tile.group_m};
-            const RsEpilogue      e{
-                     {g.counters},
-                     {static_cast<const bf16 *>(g.bank), g.flags, g.epoch, g.M, g.N, g.R, g.rank}};
+            const RsEpilogue      e{{g.counters},
+                                    {static_cast<const bf16 *>(g.bank), g.flags, g.epoch, g.device_epoch,
+                                     g.M, g.N, g.R, g.rank}};
             launch<Cfg>(s, e, g.b, g.N, g.K, stream, g.first_tile, g.num_tiles);
         });
     }
@@ -95,12 +109,13 @@ template <class Tiles> struct CollectiveGemmOps {
         PRIMUS_TURBO_CHECK(g.K % tile.tile_k == 0, "zero_a2a_gemm: K=", g.K,
                            " (per rank) must be a multiple of tile_k=", tile.tile_k);
         PRIMUS_TURBO_CHECK(g.R == 1 || g.bank != nullptr, "zero_a2a_gemm: no bank");
-        PRIMUS_TURBO_CHECK(g.epoch == 0 || g.flags != nullptr, "zero_a2a_gemm: no flags");
+        check_epoch("zero_a2a_gemm", g.epoch, g.device_epoch, g.flags);
         Tiles::dispatch(tile, [&]<class Cfg>() {
             const A2aSchedule<Cfg> s{static_cast<const bf16 *>(g.a),
                                      static_cast<const bf16 *>(g.bank),
                                      g.flags,
                                      g.epoch,
+                                     g.device_epoch,
                                      static_cast<bf16 *>(g.out),
                                      g.M,
                                      g.N,
@@ -118,10 +133,12 @@ template <class Tiles> struct CollectiveGemmOps {
         check_shape("zero_gemm_a2a", tile, g.M, g.N, g.K, g.R);
         check_group("zero_gemm_a2a", tile, g.M, g.R, g.rank, g.chunks);
         PRIMUS_TURBO_CHECK(g.R == 1 || g.stage != nullptr, "zero_gemm_a2a: no staging buffer");
+        check_device_epoch("zero_gemm_a2a", g.device_epoch);
         Tiles::dispatch(tile, [&]<class Cfg>() {
             const GemmA2aSchedule<Cfg> s{static_cast<const bf16 *>(g.a),
                                          static_cast<bf16 *>(g.out),
                                          static_cast<bf16 *>(g.stage),
+                                         g.device_epoch,
                                          g.M,
                                          g.N,
                                          g.K,

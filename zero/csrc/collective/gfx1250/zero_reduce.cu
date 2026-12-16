@@ -82,15 +82,16 @@ __device__ __forceinline__ typename Word<W>::type pack_word(const float *acc) {
     return w;
 }
 
-// Waits until chunks [known, c1] have landed from every peer.
+// Waits until chunks [known, c1] have landed from every peer (the flags at epoch; 0: no waiting).
 template <int R>
-__device__ __forceinline__ void wait_chunks(const ReduceArgs &a, int &known, int c1) {
-    if (!a.epoch || c1 < known)
+__device__ __forceinline__ void wait_chunks(const ReduceArgs &a, uint64_t epoch, int &known,
+                                            int c1) {
+    if (!epoch || c1 < known)
         return;
     const int src = threadIdx.x;
     if (src < R && src != a.rank)
         for (int c = known; c <= c1; c++)
-            spin_until_ge(a.flags, src * kMaxChunks + c, a.epoch, "zero_reduce_scatter");
+            spin_until_ge(a.flags, src * kMaxChunks + c, epoch, "zero_reduce_scatter");
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     known = c1 + 1;
@@ -107,18 +108,24 @@ __global__ void __launch_bounds__(kThreads) reduce_kernel(ReduceArgs a) {
     const uint64_t bytes = a.n * sizeof(T);
     uint64_t       P, off0;
     xfer_piece(bytes, a.chunks, 0, off0, P);
+    uint64_t    epoch = a.epoch;
+    const char *bank  = (const char *) a.bank;
+    if (a.device_epoch.word != nullptr) {
+        epoch = std::max(load_sys(a.device_epoch.word) + 1, a.device_epoch.floor);
+        bank  = (const char *) (((uint64_t) a.bank & ~kBanked) +
+                               (epoch & 1) * a.device_epoch.bank_bytes);
+    }
     const char *src[R];
 #pragma unroll
     for (int r = 0; r < R; r++)
-        src[r] = r == a.rank
-                     ? (const char *) a.own
-                     : (const char *) a.bank + (uint64_t) ((r - a.rank - 1 + R) % R) * a.slot_bytes;
+        src[r] = r == a.rank ? (const char *) a.own
+                             : bank + (uint64_t) ((r - a.rank - 1 + R) % R) * a.slot_bytes;
     char          *out   = (char *) a.out;
     int            known = 0;
     const uint64_t full  = bytes / kTile * kTile;
     for (uint64_t t0 = (uint64_t) blockIdx.x * kTile; t0 < full;
          t0 += (uint64_t) gridDim.x * kTile) {
-        wait_chunks<R>(a, known, (int) ((t0 + kTile - 1) / P));
+        wait_chunks<R>(a, epoch, known, (int) ((t0 + kTile - 1) / P));
         U v[R][UN];
 #pragma unroll
         for (int r = 0; r < R; r++)
@@ -136,7 +143,7 @@ __global__ void __launch_bounds__(kThreads) reduce_kernel(ReduceArgs a) {
     }
     // the partial last tile, on the workgroup whose turn it is, element by element
     if (full < bytes && (int) ((full / kTile) % gridDim.x) == (int) blockIdx.x) {
-        wait_chunks<R>(a, known, (int) ((bytes - 1) / P));
+        wait_chunks<R>(a, epoch, known, (int) ((bytes - 1) / P));
         for (uint64_t b = full + threadIdx.x * sizeof(T); b < bytes; b += kThreads * sizeof(T)) {
             float f = 0.f;
 #pragma unroll
@@ -177,10 +184,13 @@ void reduce(const ReduceArgs &a, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(a.rank >= 0 && a.rank < a.R, "rank ", a.rank);
     PRIMUS_TURBO_CHECK(a.chunks >= 1 && a.chunks <= kMaxChunks, "chunks ", a.chunks);
     PRIMUS_TURBO_CHECK(a.dtype == 0 || a.dtype == 1, "dtype ", a.dtype);
+    PRIMUS_TURBO_CHECK(a.device_epoch.word || !((uint64_t) a.bank & kBanked),
+                       "a banked address needs the device epoch");
     if (a.n == 0)
         return;
-    const int      eb     = a.dtype == 0 ? 2 : 4;
-    const uint64_t align  = (uint64_t) a.own | (uint64_t) a.bank | (uint64_t) a.out | a.slot_bytes;
+    const int      eb    = a.dtype == 0 ? 2 : 4;
+    const uint64_t align = (uint64_t) a.own | (uint64_t) a.bank | (uint64_t) a.out | a.slot_bytes |
+                           a.device_epoch.bank_bytes;
     const bool     wide   = align % 16 == 0;
     const int      W      = wide ? 16 : eb;
     const uint64_t tile   = (uint64_t) kThreads * W * (wide ? (a.R <= 4 ? 4 : 2) : 4);

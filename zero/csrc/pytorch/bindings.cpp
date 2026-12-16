@@ -63,11 +63,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              pybind11::arg("poll_ge"), pybind11::arg("flag_value"), pybind11::arg("blocks") = 0,
              pybind11::arg("order_rot") = std::vector<int64_t>{}, pybind11::arg("defer") = false,
              pybind11::arg("pair")  = static_cast<zero_collective::Poster *>(nullptr),
-             pybind11::arg("chain") = false, pybind11::arg("signal") = true)
+             pybind11::arg("chain") = false, pybind11::arg("signal") = true,
+             pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+             pybind11::arg("epoch_floor") = 0)
         .def("post_xfers", &zero_collective::Poster::post_xfers, pybind11::arg("chunks"),
              pybind11::arg("xfers"), pybind11::arg("poll_ref"), pybind11::arg("poll_ge"),
              pybind11::arg("flag_value"), pybind11::arg("defer") = false,
-             pybind11::arg("pair") = static_cast<zero_collective::Poster *>(nullptr))
+             pybind11::arg("pair")       = static_cast<zero_collective::Poster *>(nullptr),
+             pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+             pybind11::arg("epoch_floor") = 0)
         .def("join", &zero_collective::Poster::join)
         .def("queue_state", &zero_collective::Poster::queue_state)
         .def("num_queues", &zero_collective::Poster::num_queues)
@@ -79,11 +83,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                           pybind11::arg("peer"));
     collective_module.def("num_engines", &zero_collective::num_engines, pybind11::arg("node"));
     collective_module.def("lane_queues", &zero_collective::lane_queues, pybind11::arg("owner"));
-    collective_module.def("reduce", &zero_collective::reduce, pybind11::arg("own"),
-                          pybind11::arg("bank"), pybind11::arg("out"), pybind11::arg("flags"),
-                          pybind11::arg("epoch"), pybind11::arg("slot_bytes"),
-                          pybind11::arg("num_ranks"), pybind11::arg("rank"),
-                          pybind11::arg("chunks"), pybind11::arg("num_blocks"));
+    collective_module.def(
+        "reduce", &zero_collective::reduce, pybind11::arg("own"), pybind11::arg("bank"),
+        pybind11::arg("out"), pybind11::arg("flags"), pybind11::arg("epoch"),
+        pybind11::arg("slot_bytes"), pybind11::arg("num_ranks"), pybind11::arg("rank"),
+        pybind11::arg("chunks"), pybind11::arg("num_blocks"), pybind11::arg("epoch_word") = 0,
+        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0);
+    collective_module.def("join_call", &zero_collective::join_call, pybind11::arg("posters"),
+                          pybind11::arg("epoch_word"), pybind11::arg("epoch_floor"),
+                          pybind11::arg("counters"), pybind11::arg("counts"));
 
     // ********* Zero GEMM tile *********
     auto gemm_module = m.def_submodule("gemm", "Zero GEMM tile: plain and weight-gradient GEMMs");
@@ -101,21 +109,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "ag_gemm", &zero_cgemm::ag_gemm, pybind11::arg("a"), pybind11::arg("b"),
         pybind11::arg("out"), pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("epoch"),
         pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
-        pybind11::arg("seg_swizzle"), pybind11::arg("tile"));
+        pybind11::arg("seg_swizzle"), pybind11::arg("tile"), pybind11::arg("epoch_word") = 0,
+        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0);
     collective_gemm_module.def(
         "gemm_rs", &zero_cgemm::gemm_rs, pybind11::arg("a"), pybind11::arg("b"),
         pybind11::arg("out"), pybind11::arg("stage"), pybind11::arg("bank"), pybind11::arg("flags"),
         pybind11::arg("counters"), pybind11::arg("epoch"), pybind11::arg("num_ranks"),
         pybind11::arg("rank"), pybind11::arg("chunks"), pybind11::arg("tile"),
-        pybind11::arg("first_tile") = 0, pybind11::arg("num_tiles") = 0);
+        pybind11::arg("first_tile") = 0, pybind11::arg("num_tiles") = 0,
+        pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+        pybind11::arg("epoch_floor") = 0);
     collective_gemm_module.def(
         "a2a_gemm", &zero_cgemm::a2a_gemm, pybind11::arg("a"), pybind11::arg("b"),
         pybind11::arg("out"), pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("epoch"),
         pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
-        pybind11::arg("stagger"), pybind11::arg("tile"));
+        pybind11::arg("stagger"), pybind11::arg("tile"), pybind11::arg("epoch_word") = 0,
+        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0);
     collective_gemm_module.def("gemm_a2a", &zero_cgemm::gemm_a2a, pybind11::arg("a"),
                                pybind11::arg("b"), pybind11::arg("out"), pybind11::arg("stage"),
                                pybind11::arg("counters"), pybind11::arg("num_ranks"),
                                pybind11::arg("rank"), pybind11::arg("chunks"),
-                               pybind11::arg("tile"));
+                               pybind11::arg("tile"), pybind11::arg("epoch_word") = 0,
+                               pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0);
 }

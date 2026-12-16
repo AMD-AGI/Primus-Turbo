@@ -21,6 +21,27 @@ __host__ __device__ __forceinline__ int flag_slot(int src, int chunk) {
     return src * zero_collective::kMaxChunks + chunk;
 }
 
+// The call's epoch: with the device epoch (gfx1250, zero_collective::DeviceEpoch) read from it,
+// else `epoch` as given (0: no waiting).
+__device__ __forceinline__ uint64_t call_epoch(uint64_t                            epoch,
+                                               const zero_collective::DeviceEpoch &d) {
+    if constexpr (zero_arch::kGfx950)
+        return epoch;
+    if (d.word == nullptr)
+        return epoch;
+    const uint64_t e = sdma::load_sys(d.word) + 1;
+    return e > d.floor ? e : d.floor;
+}
+
+// A bank address of the call of epoch e: with the device epoch `bank` is in bank 0.
+template <class T>
+__device__ __forceinline__ T *call_bank(T *bank, const zero_collective::DeviceEpoch &d,
+                                        uint64_t e) {
+    if constexpr (zero_arch::kGfx950)
+        return bank;
+    return d.word != nullptr ? (T *) ((uintptr_t) bank + (e & 1) * d.bank_bytes) : bank;
+}
+
 // The K walk of a ZeroA2A + GEMM tile over R segments of seg_k columns: column k -> segment src and
 // column kk within it. Step 0 is the own segment, step i > 0 peer rank + 1 + (i - 1 + rot) mod (R -
 // 1).

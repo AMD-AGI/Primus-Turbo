@@ -51,17 +51,21 @@ struct StageSignalEpilogue {
 // stores its tile plus the partials, summed in fp32. The staged tile is this rank's partial rounded
 // to bf16, like the peers' partials.
 struct AddPartialsEpilogue {
-    const bf16     *bank;  // [R * M, N]: rank src's partial of this rank's rows at row src * M
-    const uint64_t *flags; // flag (src, chunk) at flag_slot(src, chunk)
-    uint64_t        epoch; // the call's flag value; 0: no waiting
-    int             M, N, R, rank;
+    const bf16 *bank_in; // [R * M, N]: rank src's partial of this rank's rows at row src * M (with
+                         // dev: in bank 0)
+    const uint64_t              *flags; // flag (src, chunk) at flag_slot(src, chunk)
+    uint64_t                     epoch; // the call's flag value; 0 (and no dev): no waiting
+    zero_collective::DeviceEpoch dev;   // see call_epoch
+    int                          M, N, R, rank;
 
     template <class Cfg>
     __device__ __forceinline__ void apply(const typename Cfg::CStage &cs, const TileWork &w) const {
-        const int peers = R - 1;
-        if (epoch != 0 && (int) threadIdx.x < peers)
-            sdma::spin_until_ge(flags, flag_slot((rank + 1 + (int) threadIdx.x) % R, w.chunk),
-                                epoch, "zero_gemm_rs");
+        const int      peers = R - 1;
+        const uint64_t e     = call_epoch(epoch, dev);
+        const bf16    *bank  = call_bank(bank_in, dev, e);
+        if (e != 0 && (int) threadIdx.x < peers)
+            sdma::spin_until_ge(flags, flag_slot((rank + 1 + (int) threadIdx.x) % R, w.chunk), e,
+                                "zero_gemm_rs");
         __syncthreads();
         const bool vec = rows_vec_aligned(w.c, w.ldc) && rows_vec_aligned(bank, N);
         if constexpr (zero_arch::kGfx950) {

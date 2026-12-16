@@ -22,13 +22,14 @@ namespace primus_turbo::zero_collective_gemm::gemm_tile {
 // every peer), so no group holds compute units waiting for a later chunk while an earlier one's
 // tiles queue.
 template <class Cfg> struct AgSchedule {
-    const bf16     *a;     // [M, K] this rank's rows
-    const bf16     *bank;  // [R * M, K] this rank's bank
-    const uint64_t *flags; // flag (src, chunk) at flag_slot(src, chunk)
-    uint64_t        epoch; // the call's flag value; 0: no waiting
-    bf16           *c;
-    int             M, N, K, R, rank, chunks, group_m;
-    bool            seg_swizzle;
+    const bf16                  *a;     // [M, K] this rank's rows
+    const bf16                  *bank;  // [R * M, K] this rank's bank (with dev: bank 0)
+    const uint64_t              *flags; // flag (src, chunk) at flag_slot(src, chunk)
+    uint64_t                     epoch; // the call's flag value; 0 (and no dev): no waiting
+    zero_collective::DeviceEpoch dev;   // see call_epoch
+    bf16                        *c;
+    int                          M, N, K, R, rank, chunks, group_m;
+    bool                         seg_swizzle;
 
     __host__ __device__ int tiles() const {
         return R * (M / Cfg::kTileM) * ceil_div(N, Cfg::kTileN);
@@ -64,11 +65,13 @@ template <class Cfg> struct AgSchedule {
             w.chunk             = r / per_chunk;
             w.rank              = (rank + 1 + q / mb_chunk) % R;
             mb                  = w.chunk * mb_chunk + q % mb_chunk;
+            w.epoch             = call_epoch(epoch, dev);
         }
         w.row               = mb * Cfg::kTileM;
         const int64_t m_row = (int64_t) w.rank * M + w.row;
         w.a                 = w.own ? Operand{a + (int64_t) w.row * K, K, M - w.row}
-                                    : Operand{bank + m_row * K, K, (int) (R * (int64_t) M - m_row)};
+                                    : Operand{call_bank(bank, dev, w.epoch) + m_row * K, K,
+                              (int) (R * (int64_t) M - m_row)};
         w.n0                = nb * Cfg::kTileN;
         w.n_valid           = N - w.n0;
         w.c                 = c + m_row * N + w.n0;
@@ -77,10 +80,10 @@ template <class Cfg> struct AgSchedule {
     }
 
     __device__ __forceinline__ void wait(const TileWork &w) const {
-        if (w.own || epoch == 0)
+        if (w.own || w.epoch == 0)
             return;
         if (threadIdx.x == 0)
-            sdma::spin_until_ge(flags, flag_slot(w.rank, w.chunk), epoch, "zero_ag_gemm");
+            sdma::spin_until_ge(flags, flag_slot(w.rank, w.chunk), w.epoch, "zero_ag_gemm");
         __syncthreads();
         if constexpr (!zero_arch::kGfx950)
             zero_arch::acquire_from_engines();
@@ -147,13 +150,15 @@ template <class Cfg> struct RsSchedule {
 // (A2aOperand). Every tile needs every source's piece of its row chunk: tiles chunk by chunk,
 // GROUP_M inside each; a tile waits for a peer's piece in its K walk, after the own segment.
 template <class Cfg> struct A2aSchedule {
-    const bf16     *a;     // [R * M, K] this rank's columns of every rank's rows
-    const bf16     *bank;  // [R * M, K]: rank src's columns of this rank's rows at row src * M
-    const uint64_t *flags; // flag (src, chunk) at flag_slot(src, chunk)
-    uint64_t        epoch; // the call's flag value; 0: no waiting
-    bf16           *c;     // [M, N]
-    int             M, N, K, R, rank, chunks, group_m;
-    bool            stagger; // see A2aGemmArgs
+    const bf16 *a;    // [R * M, K] this rank's columns of every rank's rows
+    const bf16 *bank; // [R * M, K]: rank src's columns of this rank's rows at row src * M (with
+                      // dev: in bank 0)
+    const uint64_t              *flags; // flag (src, chunk) at flag_slot(src, chunk)
+    uint64_t                     epoch; // the call's flag value; 0 (and no dev): no waiting
+    zero_collective::DeviceEpoch dev;   // see call_epoch
+    bf16                        *c;     // [M, N]
+    int                          M, N, K, R, rank, chunks, group_m;
+    bool                         stagger; // see A2aGemmArgs
 
     __host__ __device__ int tiles() const { return M / Cfg::kTileM * ceil_div(N, Cfg::kTileN); }
 
@@ -170,22 +175,23 @@ template <class Cfg> struct A2aSchedule {
         int       lm, nb;
         group_mn(pid - start * n_blocks, chunk_start(w.chunk + 1) - start, n_blocks, group_m, lm,
                  nb);
-        w.row     = (start + lm) * Cfg::kTileM;
-        w.rank    = rank;
-        w.own     = true;
-        w.a       = {a + ((int64_t) rank * M + w.row) * K,
-                     bank + (int64_t) w.row * K,
-                     (int64_t) M * K,
-                     K,
-                     M - w.row,
-                     {K, R, rank, stagger && R > 1 ? w.chunk % (R - 1) : 0},
-                     w.chunk,
-                     flags,
-                     epoch};
-        w.n0      = nb * Cfg::kTileN;
-        w.n_valid = N - w.n0;
-        w.c       = c + (int64_t) w.row * N + w.n0;
-        w.ldc     = N;
+        w.row            = (start + lm) * Cfg::kTileM;
+        w.rank           = rank;
+        w.own            = true;
+        const uint64_t e = call_epoch(epoch, dev);
+        w.a              = {a + ((int64_t) rank * M + w.row) * K,
+                            call_bank(bank, dev, e) + (int64_t) w.row * K,
+                            (int64_t) M * K,
+                            K,
+                            M - w.row,
+                            {K, R, rank, stagger && R > 1 ? w.chunk % (R - 1) : 0},
+                            w.chunk,
+                            flags,
+                            e};
+        w.n0             = nb * Cfg::kTileN;
+        w.n_valid        = N - w.n0;
+        w.c              = c + (int64_t) w.row * N + w.n0;
+        w.ldc            = N;
         return w;
     }
 
@@ -199,10 +205,11 @@ template <class Cfg> struct A2aSchedule {
 // slot s (rank + 1 + s's), own columns to out at row rank * M; GemmA2aEpilogue does the rest. A
 // tile never straddles two ranks' columns: each block of N columns starts a new tile column.
 template <class Cfg> struct GemmA2aSchedule {
-    const bf16 *a;     // [M, K]
-    bf16       *out;   // [R * M, N]
-    bf16       *stage; // [(R - 1) * M, N]
-    int         M, N, K, R, rank, chunks, group_m;
+    const bf16                  *a;     // [M, K]
+    bf16                        *out;   // [R * M, N]
+    bf16                        *stage; // [(R - 1) * M, N] (with dev: in bank 0, the peers pull it)
+    zero_collective::DeviceEpoch dev;   // see call_epoch
+    int                          M, N, K, R, rank, chunks, group_m;
 
     __host__ __device__ int tiles() const {
         return R * (M / Cfg::kTileM) * ceil_div(N, Cfg::kTileN);
@@ -238,7 +245,8 @@ template <class Cfg> struct GemmA2aSchedule {
         w.n0         = w.rank * N + nc;
         w.n_valid    = N - nc;
         w.c          = w.own ? out + ((int64_t) rank * M + w.row) * N + nc
-                             : stage + ((int64_t) slot * M + w.row) * N + nc;
+                             : call_bank(stage, dev, call_epoch(0, dev)) + ((int64_t) slot * M + w.row) * N +
+                          nc;
         w.ldc        = N;
         return w;
     }

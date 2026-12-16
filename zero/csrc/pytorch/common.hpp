@@ -13,6 +13,7 @@
 #include <ATen/hip/HIPContext.h>
 #include <cstdint>
 
+#include "collective/zero_collective.h"
 #include "runtime/macros.h"
 
 namespace primus_turbo::pytorch::zero {
@@ -43,6 +44,15 @@ inline void check_operands(const at::Tensor &a, const at::Tensor &b, int64_t &ro
 
 template <class T> inline const T *addr(int64_t p) {
     return reinterpret_cast<const T *>(p);
+}
+
+// The device epoch arguments (word 0: none) of a post, reduce or collective GEMM.
+inline primus_turbo::zero_collective::DeviceEpoch device_epoch(int64_t word, int64_t bank_bytes,
+                                                               int64_t floor) {
+    PRIMUS_TURBO_CHECK(bank_bytes >= 0 && floor >= 0 &&
+                           (word != 0 || (bank_bytes == 0 && floor == 0)),
+                       "bad device epoch");
+    return {addr<uint64_t>(word), (uint64_t) bank_bytes, (uint64_t) floor};
 }
 
 } // namespace primus_turbo::pytorch::zero

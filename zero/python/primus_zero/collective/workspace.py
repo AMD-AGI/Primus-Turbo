@@ -36,6 +36,15 @@ A2A_GEMM_FLAG_REGION = 3
 GEMM_A2A_FLAG_REGION = 4
 # the standalone collectives (primus_zero.collective.collectives), in sub-regions of their own
 COLLECTIVES_FLAG_REGION = 5
+# gfx1250: the group's epoch on the device, the last int64 of this rank's COLLECTIVES_FLAG_REGION (no flag
+# uses it; peers never read it), from the first captured call on (ZeroPusher.device; 0 before). During a
+# call it holds the previous call's epoch: every kernel of the call uses it plus one (at least the host's,
+# DeviceEpoch::floor), and the call's join (ZeroPusher.join) stores that, so a CUDA graph replays each call
+# with the next epoch.
+EPOCH_FLAG = FLAGS_PER_REGION - 1
+# gfx1250: an address in bank 0 with this bit set stands for the same address in the call's bank, which
+# the kernels pick by the device epoch (zero_collective.h kBanked)
+BANKED = 1 << 62
 
 WORKSPACE_NAME = "gfx1250_zero"
 MAX_CHUNKS = 64
@@ -47,7 +56,8 @@ def _align(value: int, alignment: int) -> int:
 
 class ZeroWorkspace:
     """A group's symmetric heap for the Zero* GEMMs: the flag regions and two banks, zeroed at creation.
-    The epochs live in the group's ``ZeroPusher``."""
+    The epochs live in the group's ``ZeroPusher`` (gfx1250: and at ``epoch_addr``, which restarts with the
+    workspace)."""
 
     def __init__(self, group: dist.ProcessGroup, bank_bytes: int):
         self.group = group
@@ -73,6 +83,10 @@ class ZeroWorkspace:
 
     def flag_addr(self, rank: int, region: int) -> int:
         return self.heaps[rank] + region * FLAG_REGION_BYTES
+
+    def epoch_addr(self) -> int:
+        """This rank's device epoch (``EPOCH_FLAG``)."""
+        return self.flag_addr(self.rank, COLLECTIVES_FLAG_REGION) + EPOCH_FLAG * 8
 
     def bank(self, epoch: int, rows: int, cols: int) -> torch.Tensor:
         """This rank's bank ``epoch & 1`` as a bf16 ``[rows, cols]`` tensor (a staging buffer peers read)."""

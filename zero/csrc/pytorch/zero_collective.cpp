@@ -86,7 +86,8 @@ void Poster::post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<
                          const std::vector<int64_t> &dsts, const std::vector<int64_t> &flags,
                          const std::vector<int64_t> &polls, int64_t poll_ref, bool poll_ge,
                          int64_t flag_value, int64_t blocks, const std::vector<int64_t> &order_rot,
-                         bool defer, Poster *pair, bool chain, bool signal) {
+                         bool defer, Poster *pair, bool chain, bool signal, int64_t epoch_word,
+                         int64_t bank_bytes, int64_t epoch_floor) {
     PRIMUS_TURBO_CHECK(poster_ != nullptr, "poster destroyed");
     PRIMUS_TURBO_CHECK(!deferred_ && !deferred_xfers_, "this poster holds a deferred post");
     PRIMUS_TURBO_CHECK(!(defer && pair), "a deferred post cannot take a pair");
@@ -113,6 +114,7 @@ void Poster::post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<
     }
     p.poll_ref = (uint32_t) poll_ref;
     p.poll_ge  = poll_ge;
+    p.epoch    = device_epoch(epoch_word, bank_bytes, epoch_floor);
     PRIMUS_TURBO_CHECK(blocks >= 0 && blocks < (1ll << 31), "blocks=", blocks);
     PRIMUS_TURBO_CHECK(order_rot.empty() || order_rot.size() == dsts.size(),
                        "order_rot: one per peer or none");
@@ -138,7 +140,7 @@ void Poster::post_pieces(int64_t chunks, int64_t chunk_bytes, const std::vector<
 
 void Poster::post_xfers(int64_t chunks, const std::vector<std::vector<int64_t>> &xfers,
                         int64_t poll_ref, bool poll_ge, int64_t flag_value, bool defer,
-                        Poster *pair) {
+                        Poster *pair, int64_t epoch_word, int64_t bank_bytes, int64_t epoch_floor) {
     PRIMUS_TURBO_CHECK(poster_ != nullptr, "poster destroyed");
     PRIMUS_TURBO_CHECK(!deferred_ && !deferred_xfers_, "this poster holds a deferred post");
     PRIMUS_TURBO_CHECK(!(defer && pair), "a deferred post cannot take a pair");
@@ -154,6 +156,7 @@ void Poster::post_xfers(int64_t chunks, const std::vector<std::vector<int64_t>> 
     p.chunks    = (int) chunks;
     p.poll_ref  = (uint32_t) poll_ref;
     p.poll_ge   = poll_ge;
+    p.epoch     = device_epoch(epoch_word, bank_bytes, epoch_floor);
     for (size_t x = 0; x < xfers.size(); x++) {
         const std::vector<int64_t> &v = xfers[x];
         PRIMUS_TURBO_CHECK(v.size() >= 6 && v.size() <= 6 + (size_t) zc::kMaxPeers,
@@ -186,8 +189,8 @@ void Poster::post_xfers(int64_t chunks, const std::vector<std::vector<int64_t>> 
 }
 
 void reduce(int64_t own, int64_t bank, const at::Tensor &out, int64_t flags, int64_t epoch,
-            int64_t slot_bytes, int64_t num_ranks, int64_t rank, int64_t chunks,
-            int64_t num_blocks) {
+            int64_t slot_bytes, int64_t num_ranks, int64_t rank, int64_t chunks, int64_t num_blocks,
+            int64_t epoch_word, int64_t bank_bytes, int64_t epoch_floor) {
     PRIMUS_TURBO_CHECK(out.is_cuda() && out.get_device() == at::cuda::current_device() &&
                            out.is_contiguous() &&
                            (out.scalar_type() == at::kBFloat16 || out.scalar_type() == at::kFloat),
@@ -195,18 +198,19 @@ void reduce(int64_t own, int64_t bank, const at::Tensor &out, int64_t flags, int
                        "device");
     PRIMUS_TURBO_CHECK(epoch >= 0 && epoch < (1ll << 32) && slot_bytes >= 0, "bad epoch or slot");
     zc::ReduceArgs a{};
-    a.own        = addr<void>(own);
-    a.bank       = addr<void>(bank);
-    a.out        = out.data_ptr();
-    a.flags      = addr<uint64_t>(flags);
-    a.epoch      = (uint64_t) epoch;
-    a.n          = (uint64_t) out.numel();
-    a.slot_bytes = (uint64_t) slot_bytes;
-    a.R          = (int) num_ranks;
-    a.rank       = (int) rank;
-    a.chunks     = (int) chunks;
-    a.dtype      = out.scalar_type() == at::kBFloat16 ? 0 : 1;
-    a.num_blocks = (int) num_blocks;
+    a.own          = addr<void>(own);
+    a.bank         = addr<void>(bank);
+    a.out          = out.data_ptr();
+    a.flags        = addr<uint64_t>(flags);
+    a.epoch        = (uint64_t) epoch;
+    a.device_epoch = device_epoch(epoch_word, bank_bytes, epoch_floor);
+    a.n            = (uint64_t) out.numel();
+    a.slot_bytes   = (uint64_t) slot_bytes;
+    a.R            = (int) num_ranks;
+    a.rank         = (int) rank;
+    a.chunks       = (int) chunks;
+    a.dtype        = out.scalar_type() == at::kBFloat16 ? 0 : 1;
+    a.num_blocks   = (int) num_blocks;
 #ifdef PRIMUS_TURBO_GFX1250
     zc::reduce(a, at::cuda::getCurrentCUDAStream());
 #else
@@ -218,6 +222,26 @@ void Poster::join() {
     PRIMUS_TURBO_CHECK(poster_ != nullptr, "poster destroyed");
     PRIMUS_TURBO_CHECK(!deferred_ && !deferred_xfers_, "join with a deferred post outstanding");
     zc::join(poster_, at::cuda::getCurrentCUDAStream());
+}
+
+void join_call(const std::vector<Poster *> &posters, int64_t epoch_word, int64_t epoch_floor,
+               const std::vector<int64_t> &counters, const std::vector<int64_t> &counts) {
+    PRIMUS_TURBO_CHECK(counters.size() == counts.size(), "one count per counter set");
+    std::vector<zc::Poster *> ps;
+    for (const Poster *p : posters) {
+        PRIMUS_TURBO_CHECK(p != nullptr && p->poster_ != nullptr, "poster destroyed");
+        PRIMUS_TURBO_CHECK(!p->deferred_ && !p->deferred_xfers_,
+                           "join with a deferred post outstanding");
+        ps.push_back(p->poster_);
+    }
+    std::vector<uint64_t *> cs;
+    std::vector<int>        ns;
+    for (size_t k = 0; k < counters.size(); k++) {
+        cs.push_back(reinterpret_cast<uint64_t *>(counters[k]));
+        ns.push_back((int) counts[k]);
+    }
+    zc::join_call(ps, reinterpret_cast<uint64_t *>(epoch_word), (uint64_t) epoch_floor, cs, ns,
+                  at::cuda::getCurrentCUDAStream());
 }
 
 std::vector<std::vector<int64_t>> Poster::queue_state() const {
