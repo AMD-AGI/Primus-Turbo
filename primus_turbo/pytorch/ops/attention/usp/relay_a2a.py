@@ -23,12 +23,12 @@ otherwise the group's collectives hang.
 """
 
 from functools import lru_cache
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
-__all__ = ["MIN_RELAY_BYTES", "relay_plan", "relay_applies", "relayed_all_to_all"]
+__all__ = ["MIN_RELAY_BYTES", "RELAY_CHUNK_BYTES", "relay_plan", "relay_applies", "relayed_all_to_all"]
 
 _ALIGN = 64
 
@@ -105,32 +105,134 @@ def relay_applies(x: torch.Tensor, ulysses_group: dist.ProcessGroup, relay_group
 
 
 def _exchange(
-    send: torch.Tensor, sizes: List[int], group: dist.ProcessGroup, functional: bool
+    send: torch.Tensor,
+    sizes: List[int],
+    group: dist.ProcessGroup,
+    functional: bool,
+    recv: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if functional:
         out = torch.ops._c10d_functional.all_to_all_single(send, sizes, sizes, group.group_name)
         return torch.ops._c10d_functional.wait_tensor(out)
-    out = send.new_empty(sum(sizes))
+    out = send.new_empty(sum(sizes)) if recv is None else recv
     dist.all_to_all_single(out, send, sizes, sizes, group=group)
     return out
 
 
-def relayed_all_to_all(x: torch.Tensor, relay_group: dist.ProcessGroup, functional: bool) -> torch.Tensor:
+# Peak memory. The relay's temporaries (two send buffers, two receive buffers) scale with the chunk, not
+# with the input: the input's two blocks are relayed in chunks of at most RELAY_CHUNK_BYTES, every chunk's
+# pieces are copied straight into one output allocated up front, and the first receive buffer is released
+# before the second call. Eagerly (not under torch.compile), the send / receive buffers come from one
+# workspace per (device, dtype), reused by every chunk and every call; the collectives are synchronous, so
+# the current stream has waited for a chunk's exchange before the next chunk writes the buffers.
+#
+# Choosing the chunk size (``ulysses_relay_chunk_bytes`` of flash_attn_usp_func and TurboAttention, default
+# RELAY_CHUNK_BYTES; 0 or negative = one chunk, no chunking):
+#
+#   Exchange size per call and rank:
+#       S = MBS * (seq_len / cp) * heads * head_dim * element_size * t
+#   where seq_len is the full sequence, cp = 2 (the relay's pair), and t is the number of tensors exchanged in
+#   one call: 3 when Q, K and V go concatenated (the forward exchange of flash_attn_usp_func and its dQKV
+#   backward), 1 for the output and its gradient. The output of each call (S bytes) is needed anyway; the
+#   chunk sets what the relay adds on top:
+#       compiled or functional path: about 1 x chunk of temporaries while a call runs, freed afterwards;
+#       eager path (non-functional backward): a workspace of about 2 x chunk, held between calls.
+#   Number of chunks per call = ceil(S / chunk); each chunk costs two collectives and the copies around them.
+#
+#   1. Memory headroom H = device memory - peak reserved memory of the training step without the relay
+#      (torch.cuda.max_memory_reserved, not max_memory_allocated: the caching allocator's reserved blocks are
+#      what a new request has to fit next to).
+#   2. If 2 * S <= H, use one chunk (chunk >= S): fewest collectives and copies.
+#   3. Otherwise take the largest chunk with 2 * chunk <= H, and not below a few times MIN_RELAY_BYTES, so
+#      each chunk still moves enough bytes to keep the links busy. A chunk of S / t (one of Q, K, V) is a
+#      good first value when Q, K and V go concatenated.
+#   4. Check with torch.cuda.memory_stats(): "num_alloc_retries" growing step to step (or hipFree / cudaFree
+#      calls inside the step in a profiler trace) means the allocator frees and re-allocates device memory
+#      to serve the relay, which stalls the GPU and delays FSDP's prefetch; lower the chunk until it stops.
+#
+#   S grows with MBS * seq_len / cp, the same product that sets activation memory, so at the largest MBS that
+#   fits, a longer sequence comes with a smaller MBS and S stays about the same; headroom is what changes
+#   between recipes (recompute policy, kept activations, model size). Re-check step 1 when they change.
+RELAY_CHUNK_BYTES = 1 << 30
+_WORKSPACE = {}
+
+
+def _workspace(like: torch.Tensor, numel: int) -> torch.Tensor:
+    key = (like.device, like.dtype)
+    buf = _WORKSPACE.get(key)
+    if buf is None or buf.numel() < numel:
+        _WORKSPACE.pop(key, None)
+        buf = like.new_empty(numel)
+        _WORKSPACE[key] = buf
+    return buf[:numel]
+
+
+def _num_chunks(e: int, element_size: int, chunk_bytes: int) -> int:
+    if chunk_bytes <= 0:
+        return 1
+    c = -(-(2 * e * element_size) // chunk_bytes)
+    return max(1, min(c, e // _ALIGN or 1))
+
+
+def relayed_all_to_all(
+    x: torch.Tensor,
+    relay_group: dist.ProcessGroup,
+    functional: bool,
+    chunk_bytes: Optional[int] = None,
+) -> torch.Tensor:
     """The pair's equal-split all-to-all of ``x`` along dim 0, relayed through ``relay_group``.
 
     Call only when ``relay_applies`` holds. ``functional=True`` uses ``_c10d_functional.all_to_all_single``
     (activation checkpointing can keep both calls' outputs), otherwise ``dist.all_to_all_single``.
+    ``chunk_bytes``: the most bytes of the two blocks relayed per chunk (``None``: ``RELAY_CHUNK_BYTES``;
+    0 or negative: one chunk). All ranks of ``relay_group`` must pass the same value.
     """
     flat = x.view(-1)
-    sizes1, send1, sizes2, send2, out = relay_plan(
-        dist.get_rank(relay_group), relay_group.size(), flat.numel() // 2
-    )
-    bufs = {"x": flat}
+    me, n = dist.get_rank(relay_group), relay_group.size()
+    e = flat.numel() // 2
+    chunks = _num_chunks(e, flat.element_size(), RELAY_CHUNK_BYTES if chunk_bytes is None else chunk_bytes)
+    ec = -(-e // chunks)
+    ec = -(-ec // _ALIGN) * _ALIGN if chunks > 1 else ec
+    reuse = not functional and not torch.compiler.is_compiling()
+    result = torch.empty_like(flat)
+    peer_blk = (me ^ 1) & 1
 
-    def gather(segments):
-        parts = [bufs[b][o : o + k] for b, o, k in segments if k]
-        return torch.cat(parts) if parts else flat.new_empty(0)
+    for start in range(0, e, ec):
+        ce = min(ec, e - start)
+        sizes1, send1, sizes2, send2, out = relay_plan(me, n, ce)
 
-    bufs["r1"] = _exchange(gather(send1), sizes1, relay_group, functional)
-    bufs["r2"] = _exchange(gather(send2), sizes2, relay_group, functional)
-    return gather(out).view_as(x)
+        def src(b, o, k, bufs, ce=ce, start=start):
+            if b == "x":  # chunk-local offset in the two-block layout -> offset in the input
+                return flat[(o // ce) * e + start + o % ce :][:k]
+            return bufs[b][o : o + k]
+
+        def gather(segments, bufs, dst):
+            parts = [src(b, o, k, bufs) for b, o, k in segments if k]
+            if dst is None:
+                return torch.cat(parts) if parts else flat.new_empty(0)
+            return torch.cat(parts, out=dst) if parts else dst
+
+        n1, n2 = sum(sizes1), sum(sizes2)
+        ws = _workspace(flat, 2 * n1 + 2 * n2) if reuse else None
+        bufs = {}
+        s1 = gather(send1, bufs, ws[:n1] if reuse else None)
+        bufs["r1"] = _exchange(s1, sizes1, relay_group, functional, ws[n1 : 2 * n1] if reuse else None)
+        del s1
+        s2 = gather(send2, bufs, ws[2 * n1 : 2 * n1 + n2] if reuse else None)
+        # the output's pieces, in order: this rank's own block, then the partner's from r1 and r2
+        pos = peer_blk * e + start
+        _, o, k = next(seg for seg in out if seg[0] == "r1")  # one r1 piece, first in the partner's block
+        result[pos : pos + k].copy_(bufs["r1"][o : o + k])
+        bufs.pop("r1")
+        bufs["r2"] = _exchange(s2, sizes2, relay_group, functional, ws[2 * n1 + n2 :] if reuse else None)
+        del s2
+        for b, o, k in out:
+            if b == "x":  # own block: offset o is the block start
+                blk = o // ce
+                result[blk * e + start : blk * e + start + k].copy_(flat[blk * e + start :][:k])
+            elif b == "r2":
+                result[pos : pos + k].copy_(bufs["r2"][o : o + k])
+            if b != "x":
+                pos += k
+        bufs.clear()
+    return result.view_as(x)
