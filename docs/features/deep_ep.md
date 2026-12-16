@@ -103,10 +103,11 @@ See [Environment variables](../env.md):
 ### V2 peer copies on the SDMA engines (experimental, MI455X)
 
 Off by default. `Buffer(..., v2_sdma=V2SdmaConfig())` (`primus_turbo.pytorch.deep_ep.V2SdmaConfig`;
-through `moe_dispatch` / `moe_combine`, `set_buffer_global_config(v2_sdma=...)`) makes the V2 combine
-send its rows to the other ranks with the SDMA engines instead of the CUs; with `dispatch_chunk_rows`
-set, the dispatch does too. The kernels write the copy packets into one KFD SDMA queue per peer
-themselves, so there is no host round trip.
+through `moe_dispatch` / `moe_combine`, `set_buffer_global_config(v2_sdma=...)`; through the
+`DeepEPTokenDispatcher` module, `deepep_v2_sdma=...`) makes the V2 combine send its rows to the
+other ranks with the SDMA engines instead of the CUs; with `dispatch_chunk_rows` set, the dispatch
+does too. The kernels write the copy packets into one KFD SDMA queue per peer themselves, so there
+is no host round trip.
 
 - `combine_chunk_rows` (default 1024) and `dispatch_chunk_rows` (default 0, the dispatch stays on
   the CUs) are the rows per completion fence: a receiver sees a peer's rows a chunk at a time. Small
