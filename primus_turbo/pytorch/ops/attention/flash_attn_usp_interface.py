@@ -80,10 +80,10 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
 
+        check_usp_qkv_shapes(q, k, v, ulysses_group)
         n = ulysses_group.size()
         b, s, h_q, d_qk = q.shape
         _, s_kv, h_kv, d_v = v.shape
-        check_usp_qkv_shapes(q, k, v)
         if s != s_kv and dist.get_world_size(ring_group) > 1:
             raise NotImplementedError(
                 "flash_attn_usp: different q and kv sequence lengths are supported with Ulysses only "
@@ -351,10 +351,10 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
 
+        check_usp_qkv_shapes(q, k, v, ulysses_group)
         n = ulysses_group.size()
         b, s, h_q, d_qk = q.shape
         _, s_kv, h_kv, d_v = v.shape
-        check_usp_qkv_shapes(q, k, v)
         s = s * n
         s_kv = s_kv * n
         # bshd only
@@ -752,6 +752,18 @@ def flash_attn_usp_func(
     ring_group=None,
     qkv_format: Optional[str] = None,
 ):
+    """Ulysses (all-to-all) + ring context-parallel flash attention.
+
+    q, k, v are the local token shards, logically [b, s_local, h, d] (layout given by ``qkv_format``).
+
+    q and kv may have different sequence lengths. Each global length (local length times the
+    Ulysses size), the number of q heads and the number of kv heads must be divisible by the
+    Ulysses group size, otherwise a ``ValueError`` is raised. After the all-to-all the global kv is
+    the rank-ordered concatenation of the local kv shards: this is exact for non-causal attention;
+    causal attention with q != kv needs the shards to be contiguous chunks of one sequence.
+    q != kv requires a ring group of size 1 (``ring_group=None`` means the default world group,
+    so pass an explicit size-1 group); otherwise ``NotImplementedError`` is raised.
+    """
     if qkv_format is None:
         qkv_format = _infer_qkv_format(q, k, v)
 
@@ -845,6 +857,13 @@ def flash_attn_fp8_usp_func(
     ulysses_group=None,
     ring_group=None,
 ):
+    """Ulysses all-to-all FP8 flash attention (Triton, no ring).
+
+    q and kv may have different sequence lengths; each global length and each head count must be
+    divisible by the Ulysses group size (``ValueError`` otherwise). The global kv is the
+    rank-ordered concatenation of the local kv shards (exact for non-causal attention; causal
+    needs contiguous chunks). ``ring_group`` must have size 1.
+    """
     # q/k/v are logically [b, s, h, d] in every layout; only their storage differs.
     # The A2A packing (combine_qkv_before_a2a) copies any storage into contiguous buffers.
     qkv_format = _infer_qkv_format(q, k, v)

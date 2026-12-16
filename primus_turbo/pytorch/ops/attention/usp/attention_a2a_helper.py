@@ -10,15 +10,23 @@ from typing import Tuple
 import torch
 
 
-def check_usp_qkv_shapes(q, k, v):
+def check_usp_qkv_shapes(q, k, v, ulysses_group):
     """Validate logical [b, s, h, d] q/k/v for Ulysses attention.
 
     q and kv may have different sequence lengths (e.g. joint text + image keys),
     but k and v must agree with each other, and batch / head-dim must match q.
     """
+    if ulysses_group is None:
+        raise ValueError("flash_attn_usp: ulysses_group must be a process group, got None")
     for name, x in (("q", q), ("k", k), ("v", v)):
         if x.dim() != 4:
             raise ValueError(f"flash_attn_usp: {name} must be 4-D [b, s, h, d], got shape {tuple(x.shape)}")
+    if not (q.dtype == k.dtype == v.dtype):
+        raise ValueError(f"flash_attn_usp: q, k, v must share a dtype, got {q.dtype}, {k.dtype}, {v.dtype}")
+    if not (q.device == k.device == v.device):
+        raise ValueError(
+            f"flash_attn_usp: q, k, v must be on one device, got {q.device}, {k.device}, {v.device}"
+        )
     if k.shape[:3] != v.shape[:3]:
         raise ValueError(
             f"flash_attn_usp: k and v must share batch, sequence and heads, got {tuple(k.shape)} and {tuple(v.shape)}"

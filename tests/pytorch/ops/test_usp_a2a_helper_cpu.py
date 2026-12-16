@@ -38,11 +38,21 @@ def _from_layout(x, fmt):
 
 
 @pytest.mark.parametrize("fmt", ["bshd", "sbhd", "bhsd"])
-@pytest.mark.parametrize("n", [1, 2, 4])
+@pytest.mark.parametrize("n", [1, 2, 4, 8])
 @pytest.mark.parametrize("s_q,s_kv", [(24, 40), (40, 24), (32, 32)])
-@pytest.mark.parametrize("h_q,h_kv", [(8, 8), (8, 4)])
+@pytest.mark.parametrize("h_q,h_kv", [(16, 16), (16, 8)])
 def test_qkv_o_roundtrip_q_ne_kv(fmt, n, s_q, s_kv, h_q, h_kv):
-    b, d_qk, d_v = 2, 16, 8
+    _roundtrip(fmt, n, s_q, s_kv, h_q, h_kv)
+
+
+@pytest.mark.parametrize("fmt", ["bshd", "sbhd", "bhsd"])
+def test_qkv_o_roundtrip_nucleus_ratio(fmt):
+    # Nucleus-Image context parallel at n = 8: global q 32760 tokens (4095 per rank),
+    # global kv 33272 (4095 image + 64 text per rank).
+    _roundtrip(fmt, 8, 32760, 33272, 8, 8, b=1, d_qk=8, d_v=8)
+
+
+def _roundtrip(fmt, n, s_q, s_kv, h_q, h_kv, b=2, d_qk=16, d_v=8):
     g = torch.Generator().manual_seed(0)
     q = torch.randn(b, s_q, h_q, d_qk, generator=g)
     k = torch.randn(b, s_kv, h_kv, d_qk, generator=g)
@@ -121,7 +131,7 @@ def _qkv(b=1, s_q=8, s_kv=12, h_q=4, h_kv=2, d_qk=16, d_v=16, dtype=torch.bfloat
 
 
 def test_shape_check_accepts_q_ne_kv():
-    check_usp_qkv_shapes(*_qkv())
+    check_usp_qkv_shapes(*_qkv(), object())
 
 
 @pytest.mark.parametrize(
@@ -132,8 +142,15 @@ def test_shape_check_accepts_q_ne_kv():
         lambda q, k, v: (q.expand(2, -1, -1, -1), k, v),  # batch mismatch
         lambda q, k, v: (q[..., :8], k, v),  # q/k head dim mismatch
         lambda q, k, v: (q[:, :, :3], k, v),  # q heads not a multiple of kv heads
+        lambda q, k, v: (q.float(), k, v),  # dtype mismatch
+        lambda q, k, v: (q, k, torch.zeros_like(v, device="cpu")),  # device mismatch (meta vs cpu)
     ],
 )
 def test_shape_check_rejects(mutate):
     with pytest.raises(ValueError):
-        check_usp_qkv_shapes(*mutate(*_qkv()))
+        check_usp_qkv_shapes(*mutate(*_qkv()), object())
+
+
+def test_shape_check_rejects_missing_group():
+    with pytest.raises(ValueError, match="ulysses_group"):
+        check_usp_qkv_shapes(*_qkv(), None)
