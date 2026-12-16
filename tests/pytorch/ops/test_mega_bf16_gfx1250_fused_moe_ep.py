@@ -169,6 +169,42 @@ class FusedMegaMoEGfx1250EPTest(MultiProcContinuousTest):
         # Kimi's SiTU at its top-k 16; wide L1 weights put the gate past its tanh bound
         self._run(1024, 2048, 1408, 16, 16, activation="situ", l1_gain=5.0)
 
+    @skip_if_lt_x_gpu(2)
+    def test_symm_buffer_reuses_heap_across_shapes(self):
+        # the other tests' layouts after the largest one: each fits its heap, which is laid out anew and
+        # zeroed instead of freed and re-allocated
+        from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
+            get_symm_buffer_for_mega_moe,
+        )
+
+        torch.cuda.set_device(self.device)
+
+        def buffer(tokens, hidden, inter, experts_per_rank, num_topk):
+            return get_symm_buffer_for_mega_moe(
+                dist.group.WORLD,
+                num_experts=experts_per_rank * self.world_size,
+                num_max_tokens_per_rank=tokens,
+                num_topk=num_topk,
+                hidden=hidden,
+                intermediate_hidden=inter,
+            )
+
+        heap = buffer(1024, 7168, 2048, 32, 8).symm_mem
+        for shape in [
+            (1, 2048, 1408, 4, 4),
+            (333, 7168, 2048, 32, 8),
+            (1024, 2880, 2880, 8, 4),
+            (1024, 2048, 1408, 16, 16),
+        ]:
+            heap.get_buffer(self.rank, (heap.buffer_size,), torch.int8).fill_(1)
+            symm = buffer(*shape)
+            self.assertIs(symm.symm_mem, heap)
+            self.assertEqual(int(symm.buffer.count_nonzero()), 0)
+        # a layout larger than the heap frees it collectively and allocates a new one
+        symm = buffer(2048, 7168, 2048, 32, 8)
+        self.assertIsNot(symm.symm_mem, heap)
+        self.assertEqual(int(symm.buffer.count_nonzero()), 0)
+
 
 if __name__ == "__main__":
     run_tests()
