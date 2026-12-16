@@ -32,6 +32,10 @@ test_cases = [
     AttnConfig(seqlen_q=1024, seqlen_kv=1024, num_head_q=16, num_head_kv=16, head_dim_qk=192, head_dim_v=128),
     AttnConfig(seqlen_q=1024, seqlen_kv=1024, num_head_q=32, num_head_kv=32, head_dim_qk=192, head_dim_v=128),
     AttnConfig(seqlen_q=4096, seqlen_kv=4096, num_head_q=40, num_head_kv=40, head_dim_qk=192, head_dim_v=128),
+    # q != kv (joint text + image keys): both lengths divisible by every Ulysses degree
+    AttnConfig(seqlen_q=2040, seqlen_kv=2072, num_head_q=16, num_head_kv=16, head_dim_qk=128, head_dim_v=128),
+    AttnConfig(seqlen_q=1024, seqlen_kv=2048, num_head_q=32, num_head_kv=8, head_dim_qk=128, head_dim_v=128),
+    AttnConfig(seqlen_q=2048, seqlen_kv=1024, num_head_q=16, num_head_kv=16, head_dim_qk=192, head_dim_v=128),
 ]
 
 
@@ -96,6 +100,9 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
             ring_degree = self.world_size // ulysses_degree
             if fp8 and ring_degree != 1:
                 # Ring attention is currently not supported for FP8
+                continue
+            if config.seqlen_q != config.seqlen_kv and ring_degree != 1:
+                # q != kv is supported with Ulysses only
                 continue
             func = pt.ops.flash_attn_fp8_usp_func if fp8 else pt.ops.flash_attn_usp_func
             self.run_attn_with_cp(

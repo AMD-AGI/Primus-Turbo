@@ -33,6 +33,7 @@ from primus_turbo.pytorch.ops.attention.attention_utils import (
 )
 
 from .usp.attention_a2a_helper import (
+    check_usp_qkv_shapes,
     get_attention_cp_a2a_helper,
     get_attention_varlen_cp_a2a_helper,
 )
@@ -81,7 +82,13 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
 
         n = ulysses_group.size()
         b, s, h_q, d_qk = q.shape
-        _, _, h_kv, d_v = v.shape
+        _, s_kv, h_kv, d_v = v.shape
+        check_usp_qkv_shapes(q, k, v)
+        if s != s_kv and dist.get_world_size(ring_group) > 1:
+            raise NotImplementedError(
+                "flash_attn_usp: different q and kv sequence lengths are supported with Ulysses only "
+                f"(ring group size must be 1), got q={s} kv={s_kv} ring={dist.get_world_size(ring_group)}"
+            )
         # Shape is always [b, s, h, d];
         if qkv_format == "sbhd":
             # sbhd is encoded in strides.
@@ -102,9 +109,8 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
             seq_dim = 1
 
         s = s * n
-        assert h_q % n == 0
-        assert h_kv % n == 0
-        attn_helper = get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n)
+        s_kv = s_kv * n
+        attn_helper = get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n, s_kv)
 
         qkv = attn_helper.combine_qkv_before_a2a(q, k, v)
         qkv_out = torch.empty_like(qkv)
@@ -347,13 +353,13 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
 
         n = ulysses_group.size()
         b, s, h_q, d_qk = q.shape
-        _, _, h_kv, d_v = v.shape
+        _, s_kv, h_kv, d_v = v.shape
+        check_usp_qkv_shapes(q, k, v)
         s = s * n
-        assert h_q % n == 0
-        assert h_kv % n == 0
+        s_kv = s_kv * n
         # bshd only
         seq_dim = 1
-        attn_helper = get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n)
+        attn_helper = get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n, s_kv)
 
         qkv = attn_helper.combine_qkv_before_a2a(q, k, v)
         qkv_out = torch.empty_like(qkv)
