@@ -119,7 +119,7 @@ def _sparse_mla_fwd_tr_kernel(
     tl.store(LSE_ptr + tok.to(tl.int64) * num_heads + offs_h, lse, mask=mask_h)
 
 
-def sparse_mla_fwd_triton(q, kv, topk_indices, attn_sink=None, kv_lora_rank=512, scale=None):
+def sparse_mla_fwd_triton(q, kv, topk_indices, attn_sink=None, kv_lora_rank=512, scale=None, has_rope=False):
     """DeepSeek-V4 sparse-MLA forward (plain Triton / MFMA). API mirrors the gluon path.
 
     Args:
@@ -129,6 +129,7 @@ def sparse_mla_fwd_triton(q, kv, topk_indices, attn_sink=None, kv_lora_rank=512,
         attn_sink:    [num_heads] fp32 optional per-head learnable sink
         kv_lora_rank: int, default 512
         scale:        float, default 1/sqrt(d_qk)
+        has_rope:     the rope columns of q / kv take part in the score (DeepSeek-V3.2 / GLM-5.3 form)
 
     Returns:
         o:   [total_tokens, num_heads, kv_lora_rank] (q.dtype)
@@ -156,9 +157,9 @@ def sparse_mla_fwd_triton(q, kv, topk_indices, attn_sink=None, kv_lora_rank=512,
     o = torch.empty(total_tokens, num_heads, kv_lora_rank, dtype=q.dtype, device=q.device)
     lse = torch.empty(total_tokens, num_heads, dtype=torch.float32, device=q.device)
 
-    # V4 single-latent form: the D_ROPE block of q/kv is a zero pad (RoPE baked
+    # V4 single-latent form (has_rope False): the D_ROPE block of q/kv is a zero pad (RoPE baked
     # in-place over the 512 latent), so the rope QK term is provably zero — skip it.
-    has_rope = False
+    has_rope = bool(has_rope) and rope_rank > 0
 
     grid = lambda META: (total_tokens, triton.cdiv(num_heads, META["BLOCK_H"]))
     # The AMD ping-pong / async-copy knobs primus_turbo enables globally are a pessimization for
