@@ -25,9 +25,20 @@ of every other argument and, for a tensor, its dtype, rank and unit-stride axis 
 ``torch.Tensor`` compiles layout-dynamic), the ``__cache_signature__`` of an argument that has one
 (a ``flyc.from_torch_tensor`` wrapper, a custom ``JitArgument``), and the compile hints in effect. ``run_compiled`` takes a key from the caller,
 for a launch whose key the caller already holds.
+
+Both still trace each specialization once per process. A launcher defined at module level under
+``primus_turbo/flydsl`` skips that too: its first launch in a process loads the object exported
+for it by aiter's ``FlyDSLAotCache`` (``primus_turbo`` under ``AITER_FLYDSL_AOT_CACHE_DIR``,
+default ``aot`` in ``FLYDSL_RUNTIME_CACHE_DIR``), exporting it first if no process has. The disk
+key is the launcher's module and name with the rest of the in-process key, plus the contents of
+every source under ``primus_turbo/flydsl`` and the values of the variables they read. A launcher a
+factory builds stays in-process: the values it closes over are in no key. ``AITER_FLYDSL_AOT_CACHE``
+sets the mode (``0`` off, ``verify`` re-traces each hit and fails on a stale entry).
 """
 
 import inspect
+import os
+import sys
 
 import flydsl.compiler as flyc
 import torch
@@ -37,11 +48,25 @@ from flydsl.compiler.jit_function import (
     resolve_signature,
 )
 from flydsl.compiler.kernel_function import CompilationContext
-from flydsl.expr.typing import Constexpr
+from flydsl.expr.typing import Constexpr, Stream
+
+from primus_turbo.common.logger import logger
 
 __all__ = ["bind_args", "launch_key", "run_compiled", "run_launcher", "run_launcher_cached"]
 
 _COMPILED = {}
+# aiter's FlyDSLAotCache, made at the first launch that misses in-process; False without one
+_AOT = None
+_FLYDSL_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+# the kernels, and the switches that pick between their implementations at import
+_AOT_SOURCES = (
+    _FLYDSL_DIR,
+    os.path.join(os.path.dirname(_FLYDSL_DIR), "common", "envs.py"),
+    os.path.join(os.path.dirname(_FLYDSL_DIR), "common", "flux.py"),
+)
+# flux.enabled(name) reads switches by a name no source spells out
+_AOT_ENV_PREFIXES = ("FLUX_", "PRIMUS_", "PT_")
+_AOT_FAILED = set()
 # launcher -> (signature, positions of its trace-time arguments, default of each parameter)
 _SPECS = {}
 _EMPTY = inspect.Parameter.empty
@@ -101,6 +126,94 @@ def launch_key(launcher, args):
     return _hashable(key)
 
 
+def _plain(value):
+    """``value`` in the terms a ``FlyDSLAotCache`` key may hold; TypeError for anything else."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, torch.dtype):
+        return str(value)
+    if isinstance(value, (tuple, list)):
+        return tuple(map(_plain, value))
+    raise TypeError(type(value).__name__)
+
+
+def _plain_arg_key(a):
+    if isinstance(a, torch.Tensor):
+        stride = a.stride()
+        return (str(a.dtype), len(stride), stride.index(1) if 1 in stride else None)
+    if isinstance(a, (torch.cuda.Stream, Stream)):
+        return "stream"
+    if isinstance(a, (bool, int, float)):
+        return type(a).__name__
+    raise TypeError(type(a).__name__)
+
+
+def _aot_key(launcher, args):
+    """``launch_key`` with the launcher named by its module and qualified name, so that another
+    process finds the same entry; None for a launch the persistent cache must not serve."""
+    func = launcher.func
+    module = sys.modules.get(func.__module__)
+    path = getattr(module, "__file__", None)
+    if path is None or not os.path.realpath(path).startswith(_FLYDSL_DIR + os.sep):
+        return None
+    owner = module
+    for name in func.__qualname__.split("."):
+        owner = getattr(owner, name, None)
+    if owner is not launcher:  # built by a factory: the values it closes over are in no key
+        return None
+    _, baked, defaults = _spec(launcher)
+    if len(args) != len(defaults):
+        return None
+    hints = CompilationContext.get_compile_hints()
+    try:
+        return (
+            func.__module__,
+            func.__qualname__,
+            tuple(_plain(args[i]) for i in baked),
+            tuple(_plain_arg_key(a) for i, a in enumerate(args) if i not in baked),
+            _plain(sorted(hints.items())) if hints else None,
+        )
+    except TypeError:
+        return None
+
+
+def _aot_cache():
+    global _AOT
+    if _AOT is None:
+        _AOT = False
+        try:
+            from aiter.ops.flydsl import aot_cache
+
+            # every variable the sources read by name: the cache refuses to build without them
+            env = set(aot_cache._undeclared_env(aot_cache._source_files(_AOT_SOURCES), ()))
+            env.update(k for k in os.environ if k.startswith(_AOT_ENV_PREFIXES))  # envs: allow
+            _AOT = aot_cache.FlyDSLAotCache("primus_turbo", sources=_AOT_SOURCES, env=sorted(env))
+        except Exception as e:  # noqa: BLE001 -- no aiter, or one without the cache
+            logger.warning(f"FlyDSL AOT cache unavailable, launchers trace in every process: {e!r}")
+    return _AOT or None
+
+
+def _aot_load(launcher, args):
+    """The persistent cache's object for ``launcher(*args)``, exported first if no process has;
+    None to compile it in-process instead."""
+    key = _aot_key(launcher, args)
+    cache = None if key is None else _aot_cache()
+    if cache is None:
+        return None
+    # the cache keys runtime arguments by FlyDSL's signature, which a torch stream has not
+    aot_args = tuple(Stream(a) if isinstance(a, torch.cuda.Stream) else a for a in args)
+    try:
+        return cache.preload(key, lambda: launcher, *aot_args)
+    except Exception as e:  # noqa: BLE001 -- the launch goes on in-process
+        if type(e).__name__ == "_StaleEntryError":
+            raise
+        name = f"{key[0]}.{key[1]}"
+        if (name, type(e)) not in _AOT_FAILED:
+            _AOT_FAILED.add((name, type(e)))
+            logger.warning(f"FlyDSL AOT cache: {name} compiles in-process: {e!r}")
+        return None
+
+
 def run_launcher(launcher, *args, **kwargs):
     """Run ``launcher(*args, **kwargs)`` through a ``flyc.compile``'d object, one per
     ``launch_key``. A launcher that is not ``@flyc.jit`` (a plain Python closure) is called as is.
@@ -127,6 +240,11 @@ def run_launcher_cached(cache: dict, launcher, *args, **kwargs):
     key = launch_key(launcher, args)
     compiled = cache.get(key)
     if compiled is None:
+        compiled = _aot_load(launcher, args)
+        if compiled is not None:
+            cache[key] = compiled
+            compiled(*args)
+            return
         # the compile runs this launch; COMPILE_ONLY returns None and runs nothing
         compiled = flyc.compile(launcher, *args)
         if compiled is not None:
@@ -143,6 +261,11 @@ def run_compiled(cache: dict, key, launch, *args):
     builder's key."""
     compiled = cache.get(key)
     if compiled is None:
+        compiled = _aot_load(launch, args) if isinstance(launch, JitFunction) else None
+        if compiled is not None:
+            cache[key] = compiled
+            compiled(*args)
+            return
         compiled = flyc.compile(launch, *args)
         if compiled is not None:
             cache[key] = compiled
