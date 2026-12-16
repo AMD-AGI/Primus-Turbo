@@ -65,6 +65,7 @@ from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import DispatchHa
 from primus_turbo.flydsl.mega.gfx1250.ep_intranode import (
     combine_bf16_tile,
     spin_until_flag_reaches,
+    spin_until_ticket,
     topk_reduce_bf16_tile,
 )
 from primus_turbo.flydsl.mega.gfx1250.prims import (
@@ -139,6 +140,11 @@ def _launch_gemm_combine_nt(
     seg_delta1: fx.Int64,
     seg_delta2: fx.Int64,
     seg_delta3: fx.Int64,
+    # Slot-weight ticket. Runtime so a new heap does not compile a new kernel. Unused when BALANCE
+    # is false.
+    arg_push_seq: fx.Int64,
+    arg_w2_ready: fx.Pointer,
+    arg_timeouts: fx.Pointer,
     N: Constexpr[int],
     K: Constexpr[int],
     MAX_TILES: Constexpr[int],
@@ -165,6 +171,8 @@ def _launch_gemm_combine_nt(
     COMBINE_ONLY: Constexpr[bool],
     # 1 = one weight tensor; the segment arguments above are then never read.
     n_segs: Constexpr[int],
+    BALANCE: Constexpr[bool],
+    SLOTS: Constexpr[int],
     HAS_POST_NORM: Constexpr[bool] = False,
     POST_NORM_EPS: Constexpr[float] = 0.0,
     COMBINE_TDM: Constexpr[bool] = False,
@@ -251,6 +259,9 @@ def _launch_gemm_combine_nt(
         seg_delta1: fx.Int64,
         seg_delta2: fx.Int64,
         seg_delta3: fx.Int64,
+        arg_push_seq: fx.Int64,
+        arg_w2_ready: fx.Pointer,
+        arg_timeouts: fx.Pointer,
     ):
         if const_expr(wmma_b2b):
             rocdl.disable_xdl_arb_stall()
@@ -316,6 +327,22 @@ def _launch_gemm_combine_nt(
         block_n = rocdl.readfirstlane(T.i32, gemm_block_idx % fx.Int32(N_BLOCKS_N))
         expert = rocdl.readfirstlane(T.i32, _i32_table(arg_tile_to_expert)[block_m])
         expert = live.select(expert, fx.Int32(0))
+        if const_expr(BALANCE):
+            # Slot tiles wait for this generation's W2. A masked tile, or a real expert, waits for 0.
+            owned = num_experts_per_rank - SLOTS
+            if fx.Int32(tid) == fx.Int32(0):
+                is_slot = live & (expert >= fx.Int32(owned))
+                spin_until_ticket(
+                    _addr(arg_w2_ready),
+                    fx.arith.select(is_slot, expert - fx.Int32(owned), fx.Int32(0)),
+                    fx.arith.select(is_slot, arg_push_seq, fx.Int64(0)),
+                    "sys",
+                    RANK,
+                    "w2_ready",
+                    1,
+                    _addr(arg_timeouts),
+                )
+            fx.gpu.barrier()
         # Byte offset of the expert's weight slab from `arg_w`; the expert is workgroup-uniform, so
         # the segment pick stays scalar.
         w_slab = fx.Int64(expert) * fx.Int64(N * K * EB)
@@ -581,6 +608,9 @@ def _launch_gemm_combine_nt(
         seg_delta1,
         seg_delta2,
         seg_delta3,
+        arg_push_seq,
+        arg_w2_ready,
+        arg_timeouts,
     ).launch(grid=(grid_size, 1, 1), block=(block, 1, 1), stream=stream)
 
 
@@ -595,7 +625,7 @@ def _chunk_counter(device: torch.device) -> torch.Tensor:
     return torch.zeros(2, dtype=torch.int32, device=device)
 
 
-_CONSTEXPR0 = 35
+_CONSTEXPR0 = 38
 
 
 def gemm_combine_nt_gfx1250(
@@ -620,6 +650,7 @@ def gemm_combine_nt_gfx1250(
     wmma_b2b: int | None = None,
     lds_cosched: int = -1,
     post_norm: tuple | None = None,
+    balance=None,
 ):
     """``act`` [pool rows, K] (pool order, as the L1 + activation left it) -> ``[tokens, N]`` combined,
     ``tokens = topk_idx.shape[0]``.
@@ -712,6 +743,16 @@ def gemm_combine_nt_gfx1250(
         rstd = torch.empty(int(symm.num_max_pool_tokens), dtype=torch.float32, device=act.device)
     # local stage of the L2 output: only this rank's combine workgroups read it
     l2 = act if combine_only else torch.empty(rows, N, dtype=torch.bfloat16, device=act.device)
+    if balance is not None and combine_only:
+        raise ValueError("balance: a combine-only launch has no GEMM to wait on slot weights")
+    if balance is None:
+        bal_on, bal_slots, bal_seq = False, 0, 0
+        bal_ready = bal_time = out
+    else:
+        views = balance.heap.views()
+        bal_on, bal_slots, bal_seq = True, int(balance.slots), int(balance.push_seq)
+        # the NT forward reads W2, the NN dgrad reads W1
+        bal_ready, bal_time = views["w1_ready" if b_nn else "w2_ready"], views["timeouts"]
     args = (
         _as_ptr(out),
         _as_ptr(act),
@@ -748,6 +789,9 @@ def gemm_combine_nt_gfx1250(
         + num_lead_combine
         + num_tail_combine,
         *seg_args,
+        bal_seq,
+        _as_ptr(bal_ready),
+        _as_ptr(bal_time),
         N,
         K,
         int(symm.num_max_pool_tokens) // BLOCK_M,
@@ -773,6 +817,8 @@ def gemm_combine_nt_gfx1250(
         lds_cosched,
         combine_only,
         n_segs,
+        bal_on,
+        bal_slots,
         has_post_norm,
         float(post_norm_eps) if has_post_norm else 0.0,
         _COMBINE_TDM and N % (WAVE * 8) == 0 and not has_bias,

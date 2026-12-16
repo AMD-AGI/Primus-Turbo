@@ -18,6 +18,8 @@ The L1 dgrad combine and dW1 MUST stay on the default stream back-to-back; dual-
 unsupported.
 """
 
+import sys
+
 import torch
 
 from primus_turbo.flydsl.mega.fp8 import (
@@ -213,6 +215,11 @@ def advance_weight_generation() -> None:
     unless Megatron's own ``config.fp8``/``fp4``/``kitchen`` recipe is on, and MegaMoE selects mxfp8
     through ``turbo_mega_moe_precision`` while Megatron's recipe stays off.
     """
+    # The balance heap module loads on the first balanced forward (gfx1250 only); before that no layer
+    # can hold ungathered gradient slots, so probing sys.modules keeps this import-free on other GPUs.
+    balance_heap = sys.modules.get("primus_turbo.flydsl.mega.gfx1250.balance_heap")
+    if balance_heap is not None:
+        balance_heap.check_grads_gathered()
     _WEIGHT_GENERATION[0] += 1
 
 
