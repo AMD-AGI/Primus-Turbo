@@ -196,6 +196,12 @@
   - 验证（e15-02，重启后）：正确性测试与 HEAD 相同（4 卡 `rs_group` 照旧是 `launch_tiles` 断言）。CP join 下 RS=5 时 `test_chain_signals_last` 失败，HEAD 一样：这个测试数投递次数，没考虑编号清零，RS=7 时两边都通过。
   - 性能（与 HEAD 交替）：A2A collective GEMM（Push）3 轮 26 个点，中位数 +0.1%，范围 −1.4% 到 +1.1%。collective（Xfer）3 轮 36 个点，中位数 +0.7%。其中 a2a 1/4 MiB 在三条路径上高 4–6.6%，来自 3 轮里的 2 轮，呈两种稳态（R5）。0.25–4 MiB 加跑 8 轮后，中位数 −1.2%，18 个点里只有 1 个在 HEAD 的范围外。结论是没有退化，结果见 `results/mi455x-20261216/push_xfer_merge`。
   - P3 退出条件里的"`zero_collective.cu` 中只剩一套投递实现"已经满足；"主机侧不再持有 epoch"还没有。
+- **修复 4 卡 `zero_gemm_rs_group`**（只改 gfx1250）：
+  - 原因：它把 GEMM 拆成两次 launch，先算对端 tile `[0, peer_tiles)`，再算本卡 tile；gfx1250 的 `launch_tiles` 自 fa2fa991（12-12）起要求一次启动全部 tile，所以这个算子在 gfx1250 上一直失败，P1 以来记录的 `launch_tiles` 断言就是它。
+  - 修复：kernel 加一个 `first` 参数，grid 取 `count`，mainloop 不动。
+  - 测试 `test_zero_rs_group.py` 在 gfx1250 上跳过 wgrad 用例（`zero_gemm_wgrad` 只有 gfx950 有）。
+  - 验证：修复后测试全部通过（同一个测试在 HEAD 上仍报断言），其余正确性测试不变。`bench_zero_gemm_tile.py` 单卡 3 轮交替，几何平均 432.7–434.1 µs，HEAD 是 432.3–434.4 µs。
+  - `bench_zero_vs_cu.py` 的每个算子都带 wgrad，是 gfx950 的基准，在 gfx1250 上仍然跑不通。
 - 接下来：设备侧 epoch（collective 可以被 CUDA graph 捕获）、计划构建器、IB。
 
 ## P4 · 研究原型（按 P0 的结论选择）
