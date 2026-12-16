@@ -136,6 +136,41 @@ def test_single_copy(M, K, lay, blk_2d):
 
 
 @gpu
+def test_into():
+    """``into``: an input of the same shape is quantized into the tensors an earlier call returned (the same
+    objects, the same storage), with the bytes of a call of its own; a tuple of another shape or copy set, or
+    tensors without the operands' storage slack, are refused."""
+    for kw, shape in (
+        (dict(blk_2d=True, layout=OPND), (2, 64, 256)),
+        (dict(), (48, 300)),
+        (dict(cols=False), (40, 96)),
+    ):
+        a, b = _x(*shape, seed=5), _x(*shape, seed=6)
+        first = Q.quant_mxfp8(a, **kw)
+        ptrs = [None if t is None else t.data_ptr() for t in first]
+        want = [None if t is None else t.clone() for t in Q.quant_mxfp8(b, **kw)]
+        got = Q.quant_mxfp8(b, **kw, into=first)
+        for g, f, w, ptr, what in zip(got, first, want, ptrs, NAMES):
+            assert g is f, f"{kw} {what}: not the tensor handed in"
+            if g is not None:
+                assert g.data_ptr() == ptr, f"{kw} {what}: moved"
+                _eq(g, w, f"{kw} {what}")
+    w = _x(2, 64, 256, seed=7)
+    kw = dict(blk_2d=True, layout=OPND)
+    first = Q.quant_mxfp8(w, **kw)
+    refused = {
+        "another shape": lambda: Q.quant_mxfp8(_x(2, 64, 384, seed=8), **kw, into=first),
+        "a copy the call does not write": lambda: Q.quant_mxfp8(w, cols=False, **kw, into=first),
+        "a copy the tuple does not hold": lambda: Q.quant_mxfp8(w, **kw, into=(*first[:2], None, None)),
+        "no storage slack": lambda: Q.quant_mxfp8(w, **kw, into=tuple(t.clone() for t in first)),
+        "three tensors": lambda: Q.quant_mxfp8(w, **kw, into=first[:3]),
+    }
+    for what, call in refused.items():
+        with pytest.raises(ValueError, match="into"):
+            call()
+
+
+@gpu
 def test_special_blocks():
     """Hand-made blocks: zero, denormal, NaN, +-Inf, exact powers, the rule's boundary."""
     vals = [0.0, 2.0**-133, -(2.0**-130), 2.0**-126, 448.0, -448.0, 449.0, 1.9375 * 2**20, -1.875 * 2**-90,

@@ -796,27 +796,64 @@ def _copies(rows, cols, layout):
     return out, _PACK | (layout & ((SHUF_ROW if rows else 0) | (SHUF_COL if cols else 0)))
 
 
-def _dense(x, out_dtype, blk_2d, out, lay):
+def _reuse(into, want, x):
+    """``into``, the four tensors an earlier dense call returned, checked against the shapes this call writes
+    (``want``: (codes shape, scales shape) or None per copy): the kernel takes them as they are."""
+    if len(into) != 4:
+        raise ValueError(
+            f"mxfp8_quant_gfx1250: into is the (q_row, s_row, q_col, s_col) of an earlier call, got {len(into)} items"
+        )
+    for (q, s), shapes, copy in zip((into[:2], into[2:]), want, ("row", "column")):
+        if shapes is None:
+            if q is not None or s is not None:
+                raise ValueError(f"mxfp8_quant_gfx1250: into holds a {copy} copy this call does not write")
+            continue
+        for t, shape, dtype, what in zip((q, s), shapes, (torch.float8_e4m3fn, _E8), ("codes", "scales")):
+            ok = t is not None and tuple(t.shape) == shape and t.dtype == dtype and t.device == x.device
+            if not (ok and t.is_contiguous() and _slack(t) >= GEMM_SLACK):
+                got = None if t is None else (tuple(t.shape), t.dtype, t.device)
+                raise ValueError(
+                    f"mxfp8_quant_gfx1250: into's {copy} {what} must be the {shape} {dtype} tensor on {x.device} an "
+                    f"earlier call returned (contiguous, with the operands' storage slack), got {got}"
+                )
+    return into
+
+
+def _dense(x, out_dtype, blk_2d, out, lay, into=None):
     x = _check(x, out_dtype, (2, 3))
     *b, M, K = x.shape
     Mc = _ceil128(M)
     Mb = (
         -(-M // 16) * 16 if lay & SHUF_ROW and not b else M
     )  # (a 2-D row copy in blocks: whole 16-row blocks)
-    qr, sr = _bufs(b, Mb, _ceil128(K), lay & SHUF_ROW, x, not lay & _PACK) if out & O_ROWS else (None, None)
-    if qr is not None and Mb != M:
-        qr = qr[:M]
-    qc, sc = _bufs(b, K, Mc, lay & SHUF_COL, x) if out & O_COLS else (None, None)
+    if into is not None:
+        # the shapes ``_bufs`` gives below (a 2-D row copy in blocks is the [:M] view of its whole blocks)
+        Kc, lead = _ceil128(K), tuple(b)
+        srow = (-(-Mb // 32), Kc // BK, 32, 4) if lay & _PACK else (Mb, Kc // 32)
+        want = (
+            (lead + (M, Kc), lead + srow) if out & O_ROWS else None,
+            (lead + (K, Mc), lead + (-(-K // 32), Mc // BK, 32, 4)) if out & O_COLS else None,
+        )
+        qr, sr, qc, sc = _reuse(tuple(into), want, x)
+    else:
+        qr, sr = (
+            _bufs(b, Mb, _ceil128(K), lay & SHUF_ROW, x, not lay & _PACK) if out & O_ROWS else (None, None)
+        )
+        if qr is not None and Mb != M:
+            qr = qr[:M]
+        qc, sc = _bufs(b, K, Mc, lay & SHUF_COL, x) if out & O_COLS else (None, None)
     _run(P_DENSE, out, lay, x, (qr, sr, qc, sc, None, None), M, Mc, K, int(blk_2d))
     return qr, sr, qc, sc
 
 
-def quant_mxfp8(x, out_dtype=torch.float8_e4m3fn, blk_2d=False, rows=True, cols=True, layout=0):
+def quant_mxfp8(x, out_dtype=torch.float8_e4m3fn, blk_2d=False, rows=True, cols=True, layout=0, into=None):
     """Dual cast of x [M, K] or [B, M, K] bf16, read once: (q_row [.., M, K'], s_row, q_col [.., K, M'], s_col) in
     ``layout``, K' = ceil128(K), M' = ceil128(M). ``blk_2d``: 32 x 32 blocks (weights), one scale per block shared
     by both copies; otherwise 1 x 32 blocks along each copy's rows. ``rows`` / ``cols`` False leave that copy out
-    (None)."""
-    return _dense(x, out_dtype, blk_2d, *_copies(rows, cols, layout))
+    (None). ``into``: the tuple an earlier call with the same arguments returned for an input of this shape; the
+    copies are written there, with no allocation, and it is returned (a weight requantized once per step keeps
+    its operands' storage). Nothing else may still read the old contents."""
+    return _dense(x, out_dtype, blk_2d, *_copies(rows, cols, layout), into=into)
 
 
 def quant_mxfp8_rows(x, out_dtype=torch.float8_e4m3fn):
