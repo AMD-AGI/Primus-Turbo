@@ -30,7 +30,13 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 import primus_turbo.common.envs as envs
 from primus_turbo.pytorch.core import grad_ownership
-from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.backend import (
+    BackendType,
+    GlobalBackendManager,
+    PrecisionType,
+    dispatch_report,
+    reset_dispatch_report,
+)
 from primus_turbo.pytorch.core.low_precision import (
     Float6QuantConfig,
     Format,
@@ -1113,10 +1119,8 @@ def test_wgrad_overwrite_does_not_read_the_address_while_compiling(monkeypatch):
 # ── kernels (gfx950) ───────────────────────────────────────────────────────────────────────────────────────────
 
 # (M, K, F, H): a small MLP, and a Flux double-block feed-forward at 8192 tokens
-KERNEL_SHAPES = [
-    pytest.param((512, 1024, 2048, 1024), id="small"),
-    pytest.param((8192, 3072, 12288, 3072), id="flux_ff"),
-]
+SMALL_SHAPE, FLUX_SHAPE = (512, 1024, 2048, 1024), (8192, 3072, 12288, 3072)
+KERNEL_SHAPES = [pytest.param(SMALL_SHAPE, id="small"), pytest.param(FLUX_SHAPE, id="flux_ff")]
 KERNEL_CONFIGS = {
     "mxfp6_bwd": Float6QuantConfig(),
     "mxfp4_bwd": Float6QuantConfig(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2),
@@ -1254,6 +1258,179 @@ def test_torch_compile_forward_and_backward():
         ("out", "x", "w1", "b1", "w2", "b2"), (eager_out, *eager_grads), (comp_out, *comp_grads)
     ):
         assert relative_error(e, c) < 1e-2, name
+
+
+# ── the backend and the layouts the op uses, under strict dispatch (gfx950) ───────────────────────────────────
+
+# FLYDSL_HYBRID is raced or planned only where the MXFP6 setting names it (a pin, ``Float6QuantConfig.default_backend``
+# or an MXFP6 autotune request); the layout of ``"auto"`` is AITER's otherwise. The bit-identity tests below compare the
+# op with a reference that asks the same plan functions the same questions, so they would pass whichever backend and
+# layout the plan gave; these tests state them. ``PRIMUS_TURBO_STRICT_DISPATCH=1`` turns a warned fallback to another
+# backend into an error, so a call that did not get the backend and the layout asked for cannot pass.
+
+
+@pytest.fixture
+def strict_dispatch(monkeypatch):
+    """Strict dispatch with no backend pin, no process-wide autotune and an empty dispatch report."""
+    for name in ("PRIMUS_TURBO_GEMM_BACKEND", "PRIMUS_TURBO_AUTO_TUNE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PRIMUS_TURBO_STRICT_DISPATCH", "1")
+    envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
+    GlobalBackendManager.reset()
+    reset_dispatch_report()
+    yield
+    monkeypatch.undo()
+    GlobalBackendManager.reset()
+    envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
+    reset_dispatch_report()
+
+
+def _spy_the_gemms(monkeypatch):
+    """Call-through spies on the two GEMM entries the op calls: ``(entry, (m, n, k), layout, default_backend)``."""
+    log = []
+    real, real_out = impl.gemm_fp6_impl, impl.gemm_fp6_out_impl
+
+    def gemm(
+        a, a_s, b, b_s, m, n, k, out_dtype, granularity, bias=None, layout="aiter", default_backend=None
+    ):
+        log.append(("gemm", (m, n, k), layout, default_backend))
+        return real(a, a_s, b, b_s, m, n, k, out_dtype, granularity, bias, layout, default_backend)
+
+    def out_gemm(
+        a,
+        a_s,
+        b,
+        b_s,
+        out,
+        m,
+        n,
+        k,
+        granularity,
+        bias=None,
+        record_ownership=False,
+        layout="aiter",
+        default_backend=None,
+    ):
+        log.append(("out_gemm", (m, n, k), layout, default_backend))
+        return real_out(
+            a, a_s, b, b_s, out, m, n, k, granularity, bias, record_ownership, layout, default_backend
+        )
+
+    monkeypatch.setattr(impl, "gemm_fp6_impl", gemm)
+    monkeypatch.setattr(impl, "gemm_fp6_out_impl", out_gemm)
+    return log
+
+
+def _fp6_dispatch_rows():
+    return [r for r in dispatch_report() if r["dispatcher"] == "GEMMFP6KernelDispatcher"]
+
+
+def _run_and_describe(shape, config, monkeypatch, pattern="plain"):
+    """Forward and backward of ``mlp_fp6`` at ``shape`` with the GEMM entries spied: ``(plans, log, rows)``, the plans
+    of the two linears, the entries' calls in order, and the MXFP6 dispatcher's ``(backend, source)`` of every call."""
+    m, k, f, h = shape
+    log = _spy_the_gemms(monkeypatch)
+    ops, grads = _gpu_operands(shape, seed=23)
+    kwargs = {}
+    if pattern == "megatron_store":
+        for t in ops[1:4]:
+            t.main_grad = torch.zeros(t.shape, dtype=BF16, device="cuda")
+            t.grad_added_to_main_grad = False
+        kwargs = dict(fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=(True, True, True))
+    grad_ownership.begin_step()
+    grad_ownership.begin_step()
+    try:
+        out = mlp_fp6(*ops, config=config, **kwargs)
+        out.backward(grads[0])
+        torch.cuda.synchronize()
+    finally:
+        grad_ownership.begin_step()
+    if pattern == "megatron_store":
+        for name, t in zip(("w1", "b1", "w2"), ops[1:4]):
+            assert torch.isfinite(t.main_grad).all() and t.main_grad.abs().max() > 0, name
+    plans = tuple(
+        mxfp6_linear_plan(m, n, kk, trans_a=False, trans_b=True, config=config, device=ops[0].device)
+        for n, kk in ((f, k), (h, f))
+    )
+    rows = _fp6_dispatch_rows()
+    print(
+        f"DISPATCH {pattern} {shape}: plans={[tuple(p[:3]) for p in plans]} "
+        f"calls={[(c[0], c[1], c[2], c[3]) for c in log]} rows={[(r['backend'], r['source'], r['calls']) for r in rows]}"
+    )
+    return plans, log, rows
+
+
+def _assert_fp6_calls_were_dispatched_as(log, rows, backend, source):
+    """Every MXFP6 call of ``log`` (all but the MXFP4 ones) went through the dispatcher once, to ``backend``."""
+    assert {(r["backend"], r["source"]) for r in rows} == {(backend, source)}, rows
+    assert sum(r["calls"] for r in rows) == sum(c[2] != "fp4" for c in log), (log, rows)
+    assert [r for r in dispatch_report() if r["source"] == "fallback"] == []
+
+
+@requires_gfx950
+@pytest.mark.parametrize("pattern", ["plain", "megatron_store"])
+@pytest.mark.parametrize("config_name", list(KERNEL_CONFIGS))
+def test_backend_and_layouts_under_strict_dispatch(config_name, pattern, strict_dispatch, monkeypatch):
+    """At the Flux feed-forward shape, the configs that name FLYDSL_HYBRID by ``default_backend`` (``hybrid``, and the
+    Flux ``recipe`` with MXFP4 dgrad / wgrad) run every MXFP6 GEMM of the op on it, passed as the default backend (not
+    a pin: source ``default``), with the forward GEMMs in the tilescale layout; the configs that do not run them on
+    the native FLYDSL kernel on AITER's layout, with no tilescale operand anywhere. MXFP4 backward GEMMs plan ``fp4``.
+    Nothing falls back (strict dispatch raises), with the weight gradients computed into ``main_grad`` as well."""
+    shape = FLUX_SHAPE
+    config = KERNEL_CONFIGS[config_name]
+    m, k, f, h = shape
+    opted_in = config.default_backend == BackendType.FLYDSL_HYBRID
+    fp4_backward = config.dgrad_format == Format.E2M1_X2
+    plans, log, rows = _run_and_describe(shape, config, monkeypatch, pattern)
+
+    assert len(log) == 6
+    # the forward GEMMs run first, fc1's and then fc2's (the shapes of fc2's forward and fc1's dgrad coincide)
+    assert [(c[1], c[2]) for c in log[:2]] == [((m, f, k), plans[0].fwd), ((m, h, f), plans[1].fwd)]
+    assert {plan.fwd for plan in plans} == {"tilescale" if opted_in else "aiter"}
+    backward = {"fp4"} if fp4_backward else {"tilescale" if opted_in else "aiter"}
+    assert {plan.dgrad for plan in plans} | {plan.wgrad for plan in plans} == backward
+    assert {c[2] for c in log} == {"tilescale" if opted_in else "aiter"} | backward
+    hybrid = BackendType.FLYDSL_HYBRID.value if opted_in else None
+    assert {c[3] for c in log} == {hybrid}
+    if pattern == "megatron_store":
+        assert sorted(c[0] for c in log) == ["gemm"] * 4 + ["out_gemm"] * 2
+    _assert_fp6_calls_were_dispatched_as(log, rows, "FLYDSL_HYBRID" if opted_in else "FLYDSL", "default")
+
+
+@requires_gfx950
+@pytest.mark.parametrize("how", ["default_backend", "pin"])
+def test_the_flux_recipe_is_opted_in_by_the_config_or_by_a_pin(how, strict_dispatch, monkeypatch):
+    """The two explicit ways of naming the hybrid give the same plan and the same GEMMs: the config's
+    ``default_backend`` (source ``default``) or ``set_gemm_backend`` for MXFP6 (source ``user``)."""
+    shape = FLUX_SHAPE
+    if how == "pin":
+        config = Float6QuantConfig(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2)
+        GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL_HYBRID, PrecisionType.FP6)
+    else:
+        config = KERNEL_CONFIGS["recipe"]
+    plans, log, rows = _run_and_describe(shape, config, monkeypatch)
+    assert {plan.fwd for plan in plans} == {"tilescale"}
+    assert {plan.dgrad for plan in plans} | {plan.wgrad for plan in plans} == {"fp4"}
+    assert {c[2] for c in log} == {"tilescale", "fp4"}
+    expected_default = BackendType.FLYDSL_HYBRID.value if how == "default_backend" else None
+    assert {c[3] for c in log} == {expected_default}
+    _assert_fp6_calls_were_dispatched_as(
+        log, rows, "FLYDSL_HYBRID", "default" if how == "default_backend" else "user"
+    )
+
+
+@requires_gfx950
+def test_the_process_wide_autotune_alone_keeps_the_native_kernel_on_aiters_layout(
+    strict_dispatch, monkeypatch
+):
+    """``PRIMUS_TURBO_AUTO_TUNE`` with nothing MXFP6-specific is no opt-in: the default config's op plans AITER's
+    layout and times and runs the native FLYDSL kernel only, whatever the shape."""
+    GlobalBackendManager.set_auto_tune(True)
+    plans, log, rows = _run_and_describe(SMALL_SHAPE, KERNEL_CONFIGS["mxfp6_bwd"], monkeypatch)
+    assert {layout for plan in plans for layout in plan[:3]} == {"aiter"}
+    assert {c[2] for c in log} == {"aiter"} and {c[3] for c in log} == {None}
+    assert {r["backend"] for r in rows} == {"FLYDSL"}
+    assert {r["backend"] for r in dispatch_report()} == {"FLYDSL"}
 
 
 # ── A reference composition for the main_grad path (gfx950) ───────────────────────────────────────────────────
