@@ -54,6 +54,12 @@ from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
 )
 from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6
 from primus_turbo.pytorch.ops.mlp_fp6 import mlp_fp6
+from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
+    _det_seed,
+    check_determinism,
+    make_generator,
+    randn,
+)
 from tests.pytorch.ref.quantization_ref import (
     dequantize_mxfp6_ref,
     mxfp6_apply_prologue_ref,
@@ -1557,3 +1563,121 @@ def test_torch_compile_with_main_grad(monkeypatch):
         assert e.abs().max() > 0, name
         assert torch.equal(e, c), name
     envs.reset_cache(SWITCH)
+
+
+# ── determinism (``--deterministic-only``) ─────────────────────────────────────────────────────────────────────
+
+_DET_SHAPE = (512, 1024, 2048, 1024)  # (M, K, F, H)
+_DET_SNR_FLOOR = 20
+_DET_NAMES = ("x", "w1", "b1", "w2", "b2")
+
+
+def _det_inputs(seed, microbatches=1, main_grad_dtype=BF16):
+    """``(xs, (w1, b1, w2, b2), grad_outs, previous)``: the weights are shared by all microbatches, ``previous`` is the
+    non-zero starting ``main_grad`` of w1, b1 and w2."""
+    m, k, f, h = _DET_SHAPE
+    gen = make_generator(seed)
+    weights = (
+        randn((f, k), BF16, gen, normalize=True),
+        randn((f,), BF16, gen, scale=0.5),
+        randn((h, f), BF16, gen, normalize=True),
+        randn((h,), BF16, gen, scale=0.5),
+    )
+    xs = [randn((m, k), BF16, gen, normalize=True) for _ in range(microbatches)]
+    grad_outs = [randn((m, h), BF16, gen) for _ in range(microbatches)]
+    previous = {
+        n: randn(t.shape, main_grad_dtype, gen, scale=0.1) for n, t in zip(("w1", "b1", "w2"), weights)
+    }
+    return xs, weights, grad_outs, previous
+
+
+def _det_reference(xs, weights, grad_outs):
+    """fp32 references of every microbatch's output and input gradient, and of the gradients summed over them."""
+    ref, total = {}, None
+    for i, (x, g) in enumerate(zip(xs, grad_outs)):
+        out, grads = _fp32_reference(x, *weights, g)
+        ref[f"out{i}"], ref[f"dgrad{i}"] = out, grads[0]
+        total = grads[1:] if total is None else [a + b for a, b in zip(total, grads[1:])]
+    return ref, dict(zip(("w1", "b1", "w2", "b2"), total))
+
+
+@requires_gfx950
+@pytest.mark.deterministic
+def test_det_mlp_fp6(request, det_seed):
+    """Forward and backward on the default path: every repeat bit-identical to the first."""
+    xs, weights, grad_outs, _ = _det_inputs(det_seed)
+
+    def run_once(mid):
+        leaves = [t.clone().requires_grad_(True) for t in (xs[0], *weights)]
+        out = mlp_fp6(*leaves)
+        mid()
+        out.backward(grad_outs[0])
+        return {"out": out, **{f"grad_{n}": t.grad for n, t in zip(_DET_NAMES, leaves)}}
+
+    out, grads = _fp32_reference(xs[0], *weights, grad_outs[0])
+    ref = {"out": out, **{f"grad_{n}": g for n, g in zip(_DET_NAMES, grads)}}
+    check_determinism(request.node.nodeid, run_once, ref, snr_floor=_DET_SNR_FLOOR)
+
+
+def _det_main_grad_run(xs, weights, grad_outs, previous, microbatches, kwargs):
+    """``run_once`` for the Megatron pattern: ``previous`` main_grads, ``microbatches`` microbatches through one set of
+    weights (each flagged during the forward, as the op requires), the main_grads and b2's gradient returned."""
+    w1, b1, w2, b2 = weights
+
+    def run_once(mid):
+        params = [t.clone().requires_grad_(True) for t in (w1, b1, w2)]
+        for name, p in zip(("w1", "b1", "w2"), params):
+            p.main_grad, p.grad_added_to_main_grad = previous[name].clone(), False
+        b2_leaf = b2.clone().requires_grad_(True)
+        res = {}
+        for i in range(microbatches):
+            x = xs[i].clone().requires_grad_(True)
+            out = mlp_fp6(x, *params[:2], params[2], b2_leaf, fuse_bgrad_accum_pattern="megatron", **kwargs)
+            mid()
+            out.backward(grad_outs[i])
+            res[f"out{i}"], res[f"dgrad{i}"] = out, x.grad
+        assert all(p.grad_added_to_main_grad is True for p in params)
+        res.update({f"main_grad_{n}": p.main_grad for n, p in zip(("w1", "b1", "w2"), params)})
+        res["grad_b2"] = b2_leaf.grad
+        return res
+
+    return run_once
+
+
+@requires_gfx950
+@pytest.mark.parametrize("microbatches", [1, 2], ids=["mb1", "mb2"])
+@pytest.mark.parametrize("main_grad_dtype", [torch.float32, BF16], ids=["fp32", "bf16"])
+@pytest.mark.deterministic
+def test_det_mlp_fp6_fused_grad_accum(request, det_seed, overwrite_switch, main_grad_dtype, microbatches):
+    """The gradients added into ``main_grad`` (the default, no overwrite), one or two microbatches."""
+    overwrite_switch(False)
+    xs, weights, grad_outs, previous = _det_inputs(det_seed, microbatches, main_grad_dtype)
+    ref, wgrads = _det_reference(xs, weights, grad_outs)
+    ref.update({f"main_grad_{n}_delta": wgrads[n] for n in ("w1", "b1", "w2")})
+    ref["grad_b2"] = wgrads["b2"]
+    views = {
+        f"main_grad_{n}_delta": (lambda res, n=n: res[f"main_grad_{n}"].float() - previous[n].float())
+        for n in ("w1", "b1", "w2")
+    }
+    run_once = _det_main_grad_run(xs, weights, grad_outs, previous, microbatches, {})
+    check_determinism(request.node.nodeid, run_once, ref, snr_floor=_DET_SNR_FLOOR, snr_views=views)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("how", ["switch", "tuple"])
+@pytest.mark.deterministic
+def test_det_mlp_fp6_fused_grad_overwrite(request, det_seed, overwrite_switch, how):
+    """The gradients stored into a (NaN-poisoned) bf16 ``main_grad`` with beta = 0: by the switch, or by the caller's
+    ``wgrad_overwrite`` tuple."""
+    overwrite_switch(how == "switch")
+    xs, weights, grad_outs, _ = _det_inputs(det_seed)
+    previous = {
+        n: torch.full(t.shape, float("nan"), dtype=BF16, device="cuda")
+        for n, t in zip(("w1", "b1", "w2"), weights)
+    }
+    ref, wgrads = _det_reference(xs, weights, grad_outs)
+    ref.update({f"main_grad_{n}": wgrads[n] for n in ("w1", "b1", "w2")})
+    ref["grad_b2"] = wgrads["b2"]
+    kwargs = {"wgrad_overwrite": (True, True, True)} if how == "tuple" else {}
+    run_once = _det_main_grad_run(xs, weights, grad_outs, previous, 1, kwargs)
+    check_determinism(request.node.nodeid, run_once, ref, snr_floor=_DET_SNR_FLOOR)
