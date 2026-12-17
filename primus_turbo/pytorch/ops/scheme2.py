@@ -1607,3 +1607,43 @@ def probe_gwg(fn, got, ac, gs, as_, lens, offs, kw, grad_b, layer, name, R=256, 
         plain = fn(g1, a1, gs1, as1, lens, offs, **kw)
     _emit("grouped", "wgrad", layer, name, got.shape[1], grad_b[:, :R, :C], plain, ref, absref, M=int(got.shape[0]),
           N=int(ac.shape[0]), groups=len(op) - 1)
+
+
+# ------------------------------------------------------------------ provenance (what a run's signs depend on)
+# Bump KEY_VERSION whenever the sign bits of a given (SEED, step, call) change: key() / wkey() / dseed_value(), the
+# hash (bits_k, the in-kernel row and tile hashes), the call order, or the Scheme 4 tile map.
+KEY_VERSION = "nbkeys-1: crc32(SEED/it/call/side[/dpR]), crc32(SEED/it/wPOS/pass/B), crc32(SEED/it/dseed); fmix32 tiles"
+
+
+def provenance() -> dict:
+    """Everything the sign bits of a run depend on besides the operands, as a JSON-serializable dict, for the run log or
+    the checkpoint metadata. Under Scheme 4 a GEMM output is a function of (A, B, SEED, step, call index, DP rank on
+    the activation side, tile configuration incl. the dsv4up cluster mode and the dsv4s tile); the same dict and the
+    same call order reproduce it bit for bit. Fields:
+      scheme       "plain" or s1 / s2 / s3 / s4 (NUMBUG_SCHEME)
+      seed         NUMBUG_SEED
+      key_version  KEY_VERSION (derivation of the keys and hashes)
+      iteration    step of the last set_iteration() (None: never called)
+      call         GEMM calls taken in the current step so far
+      dseed        host copy of the Scheme 4 device seed (int32 bits; None before the first set_iteration)
+      fused, wkey, dpkey, dp_rank   NUMBUG_S3_FUSED (implied by Scheme 4), NUMBUG_S3_WKEY, NUMBUG_S3_DPKEY, DP rank
+      tile         dsv4up cluster setting, PRIMUS_TURBO_GEMM_EVICT_SAFE (forces cluster 1), the cluster minimum,
+                   the dsv4s small-tile map and NUMBUG_S4_GRAN (tile / step / call)
+      negative_controls   NUMBUG_NEG_* flags set (test mode only; must be empty in a real run)
+    Wiring this into a trainer is up to the trainer (e.g. log it once and store it with every checkpoint)."""
+    try:
+        from primus_turbo.common import envs
+
+        tile = dict(cluster=str(envs.PRIMUS_TURBO_DSV4UP_CLUSTER), evict_safe=bool(envs.PRIMUS_TURBO_GEMM_EVICT_SAFE),
+                    cluster_min_ctas=int(envs.PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS),
+                    smalltile=str(envs.PRIMUS_TURBO_DSV4UP_SMALLTILE))
+    except Exception:  # informational only: fall back to the raw environment
+        tile = dict(cluster=os.environ.get("PRIMUS_TURBO_DSV4UP_CLUSTER"),
+                    evict_safe=os.environ.get("PRIMUS_TURBO_GEMM_EVICT_SAFE", "0") == "1",
+                    cluster_min_ctas=os.environ.get("PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS"),
+                    smalltile=os.environ.get("PRIMUS_TURBO_DSV4UP_SMALLTILE"))
+    tile["s4_gran"] = os.environ.get("NUMBUG_S4_GRAN", "tile")
+    return dict(scheme=SCHEME or "plain", seed=SEED, key_version=KEY_VERSION, iteration=last_iteration(),
+                call=_state["call"], dseed=_state.get("dseed"), fused=bool(FUSED),
+                wkey="step" if WKEY_STEP else "call", dpkey=bool(DPKEY), dp_rank=DP_RANK[0], tile=tile,
+                negative_controls=list(_NEG_SET))
