@@ -135,7 +135,7 @@ JAX hipBLASLt grouped GEMM (csrc/jax/grouped_gemm/hipblaslt_grouped_gemm.cpp).
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PRIMUS_TURBO_DGATE_ACC_ATOMIC` | `bool` | `True` | "0" makes the Flux dgate epilogue accumulate without atomics. Unset and any other value keep the atomic path. Read once, when the MXFP4 quant kernel module is imported. |
+| `PRIMUS_TURBO_DGATE_ACC_ATOMIC` | `bool` | `True` | "0" makes the Flux dgate epilogue accumulate without atomics. Unset and any other value keep the atomic path. Read once, when the legacy MXFP4 quant kernel selector is imported (mxfp4_h16_legacy_env), and passed to the H16 packers as their `dgate_atomic` argument. |
 
 ### Flex attention
 

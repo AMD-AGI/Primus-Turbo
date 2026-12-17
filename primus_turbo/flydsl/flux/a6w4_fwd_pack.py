@@ -64,7 +64,7 @@ def _ln_stats_kernel(
     """
     Row LayerNorm stats only -- no modulate, no y store.
 
-    P2a's _ln_mod_kernel read x once and wrote a full bf16 y = (1+scale)*xn+shift that a6w4_act_dual then reread. This kernel keeps only the row reduction half: it emits rstd = 1/sqrt(var+eps) and nmr = -mean*rstd per row, nothing else. flydsl_quant_a6w4_act_dual_lnmod's own tile-load hook (mxfp4_quant_kernel_flux.py's _emit_dual_body, affine=True) consumes these directly from the SAME bf16 x it already has to read for the pack, computing xn = x*rstd + nmr then y = xn*(1+scale)+shift on the fly -- no y (and no xn) is ever written to or read from HBM. Same KP = next_power_of_2(K) masked-load idiom as the old _ln_mod_kernel for the non-power-of-2 K=3072 row width.
+    P2a's _ln_mod_kernel read x once and wrote a full bf16 y = (1+scale)*xn+shift that a6w4_act_dual then reread. This kernel keeps only the row reduction half: it emits rstd = 1/sqrt(var+eps) and nmr = -mean*rstd per row, nothing else. flydsl_quant_a6w4_act_dual_lnmod's own tile-load hook (mxfp4_h16_quant_kernel.py's _emit_dual_body, affine=True) consumes these directly from the SAME bf16 x it already has to read for the pack, computing xn = x*rstd + nmr then y = xn*(1+scale)+shift on the fly -- no y (and no xn) is ever written to or read from HBM. Same KP = next_power_of_2(K) masked-load idiom as the old _ln_mod_kernel for the non-power-of-2 K=3072 row width.
     """
     b = tl.program_id(0)
     j = tl.program_id(1)
