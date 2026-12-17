@@ -1493,6 +1493,85 @@ def test_main_grad_is_bit_identical_to_the_megatron_function(
         envs.reset_cache(SWITCH)
 
 
+# (main_grad dtype, how the weights' gradients are stored: "add" onto a prior, or by the caller's tuple or the switch)
+BGRAD_OFF_MODES = [
+    pytest.param(BF16, "add", id="accumulate_bf16"),
+    pytest.param(torch.float32, "add", id="accumulate_fp32"),
+    pytest.param(BF16, "tuple", id="overwrite_bf16_tuple"),
+    pytest.param(BF16, "switch", id="overwrite_bf16_switch"),
+]
+
+
+@requires_gfx950
+@pytest.mark.parametrize("main_dtype, how", BGRAD_OFF_MODES)
+@pytest.mark.parametrize("config_name", ["mxfp6_bwd", "recipe"])
+@pytest.mark.parametrize("shape", KERNEL_SHAPES)
+def test_bgrad_into_main_grad_false_is_bit_identical_to_the_megatron_function(
+    shape, config_name, main_dtype, how, overwrite_switch
+):
+    """A framework with its small-grads routing off: w1 and w2 go to ``main_grad`` (added onto a prior in bf16 or fp32
+    over two microbatches, or stored into a NaN-poisoned bf16 buffer by the caller's tuple or the switch), and b1's
+    gradient comes back through autograd, after which the framework's hook adds it to b1's ``main_grad`` (bf16 onto
+    bf16 or fp32). The output, ``x``'s and ``b2``'s gradients, b1's returned gradient and all three ``main_grad``s are
+    bit-identical to the reference Function in the same modes (weights accumulated or stored, b1 returned, then the
+    same add); b1 is not claimed and the slices reported are the two weights'."""
+    config = KERNEL_CONFIGS[config_name]
+    overwrite = how != "add"
+    overwrite_switch(how == "switch")
+    ops, grads = _gpu_operands(shape, seed=24)
+    steps = grads[:1] if overwrite else grads
+    weight_mode = _OVERWRITE if overwrite else _ACCUMULATE
+    flags = (True, False, True) if how == "tuple" else None
+
+    def setup():
+        leaves = _clone(*ops)
+        for pos in (1, 2, 3):  # w1, b1, w2
+            g = torch.Generator(device="cuda").manual_seed(9)  # the same prior in both copies
+            leaves[pos].main_grad = (
+                torch.full(leaves[pos].shape, float("nan"), dtype=main_dtype, device="cuda")
+                if overwrite and pos != 2  # b1's buffer always has contents: the hook adds to it
+                else (torch.randn(leaves[pos].shape, device="cuda", generator=g) * 0.1).to(main_dtype)
+            )
+            leaves[pos].grad_added_to_main_grad = False
+        return leaves
+
+    ref_ops, got_ops = setup(), setup()
+    for step, g_out in enumerate(steps):
+        ref_out = _megatron_reference(*ref_ops, config, (weight_mode, _RETURN, weight_mode))
+        ref_out.backward(g_out)
+        ref_written = grad_ownership.begin_step()
+        got_out = mlp_fp6(
+            *got_ops,
+            config=config,
+            fuse_bgrad_accum_pattern="megatron",
+            wgrad_overwrite=flags,
+            bgrad_into_main_grad=False,
+        )
+        got_out.backward(g_out)
+        got_written = grad_ownership.begin_step()
+        torch.cuda.synchronize()
+
+        assert torch.equal(got_out, ref_out), f"output, microbatch {step}"
+        assert torch.equal(got_ops[0].grad, ref_ops[0].grad), f"x gradient, microbatch {step}"
+        assert torch.equal(got_ops[4].grad, ref_ops[4].grad), f"b2 gradient, microbatch {step}"
+        assert got_ops[2].grad.dtype == BF16 and torch.equal(got_ops[2].grad, ref_ops[2].grad), "b1 gradient"
+        assert not got_ops[2].grad_added_to_main_grad  # b1 is not claimed: the hook adds its gradient
+        for ops_ in (ref_ops, got_ops):  # the framework's hook: .grad onto main_grad, then dropped
+            ops_[2].main_grad.add_(ops_[2].grad)
+            ops_[2].grad = None
+        for name, pos in (("w1", 1), ("b1", 2), ("w2", 3)):
+            ref, got = ref_ops[pos], got_ops[pos]
+            assert got.main_grad.dtype == main_dtype
+            assert torch.isfinite(got.main_grad.float()).all(), name
+            assert torch.equal(got.main_grad, ref.main_grad), f"{name}.main_grad, microbatch {step}"
+        for pos in (1, 3):
+            assert got_ops[pos].grad_added_to_main_grad
+            assert got_ops[pos].grad.shape == got_ops[pos].shape  # the placeholder
+        owned = {_slice_of(got_ops[pos].main_grad) for pos in (1, 3)} if overwrite else set()
+        assert got_written == owned
+        assert ref_written == ({_slice_of(ref_ops[pos].main_grad) for pos in (1, 3)} if overwrite else set())
+
+
 # (w1, b1, w2): the mode of each, and the dtype of its main_grad; and the process-wide switch the tuple must outrank
 MIXED_MODES = [
     pytest.param(
