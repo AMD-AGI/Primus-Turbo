@@ -479,7 +479,7 @@ def dsv4s_gemm_kernel(
         # Scheme 4 (as dsv4up): sigma per output tile from the canonical tile coordinates under nb_key_a ^ device seed;
         # unsigned A, in-kernel alternation; sigma = -1 tiles run the copy that XORs the even 128-K chunks (S1(-A)),
         # the epilogue sign is glob ^ sigma.
-        gl.static_assert(NB_TS == 1 and not NB_ROWS, "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
+        gl.static_assert(NB_TS == 1 and NB_ROWS == 0, "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
         gl.static_assert(NUMBUG_CNEG == 1, "sign scheme: NB_TS needs the C-neg compile")
         nb_sg = _nb_tile_bit(pid_m * 0, pid_m, pid_n, nb_key_a ^ gl.load(nb_seed_ptr))
         if nb_sg != 0:

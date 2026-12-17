@@ -2250,14 +2250,17 @@ def _grouped_mxfp8_persistent_gemm_kernel(
         pid = _chiplet_transform_chunked(pid, NUM_SMS, NUM_XCDS, CHUNK_SIZE)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
     if NB_TS:
-        tl.static_assert(NB_OPS and NB_ALT and not NB_ROWS, "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
+        tl.static_assert(NB_OPS == 1 and NB_ALT == 1 and NB_ROWS == 0,
+                         "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
         nb_tk = nb_key_a ^ tl.load(nb_seed_ptr)
     # Sign-scheme compile-time guards (no code emitted): the masked K tail below applies no K-block sign, so NB_ALT /
     # NB_TS need K % BLOCK_SIZE_K == 0; the K-block signs need the C-neg compile.
-    tl.static_assert(not (NB_ALT or NB_TS) or EVEN_K, "sign scheme: NB_ALT / NB_TS need EVEN_K (K % 128 == 0)")
-    tl.static_assert(not (NB_ALT or NB_TS) or BLOCK_SIZE_K == 128,
+    tl.static_assert((NB_ALT == 0 and NB_TS == 0) or EVEN_K == 1,
+                     "sign scheme: NB_ALT / NB_TS need EVEN_K (K % 128 == 0)")
+    tl.static_assert((NB_ALT == 0 and NB_TS == 0) or BLOCK_SIZE_K == 128,
                      "sign scheme: the K-block sign (ki & 1) needs BLOCK_SIZE_K == 128")
-    tl.static_assert(not (NB_ALT or NB_TS) or NUMBUG_CNEG, "sign scheme: NB_ALT / NB_TS need the C-neg compile")
+    tl.static_assert((NB_ALT == 0 and NB_TS == 0) or NUMBUG_CNEG == 1,
+                     "sign scheme: NB_ALT / NB_TS need the C-neg compile")
 
     total_tiles: tl.int32 = 0
     for _g in range(G):
@@ -2553,18 +2556,20 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
     tiles_per_group = tiles_m * tiles_n
     total_tiles = G * tiles_per_group
     if NB_TS:
-        tl.static_assert(NB_OPS and NB_ALT and not NB_ROWS, "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
+        tl.static_assert(NB_OPS == 1 and NB_ALT == 1 and NB_ROWS == 0,
+                         "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
         nb_tk = nb_key_a ^ tl.load(nb_seed_ptr)
     # NB_XB: a sign shared by a whole 128-K block of the tile commutes between the operands (the WMMA sees the same
     # products), so it can go on the smaller RHS tile: bit-identical, half the XORed bytes.
-    tl.static_assert(not NB_XB or (NB_OPS and NB_ALT and not NB_ROWS), "NB_XB: K-block signs only")
+    tl.static_assert(NB_XB == 0 or (NB_OPS == 1 and NB_ALT == 1 and NB_ROWS == 0), "NB_XB: K-block signs only")
     # Sign-scheme compile-time guards (no code emitted). BETA_IS_ONE adds the old C before the epilogue applies the
     # output sign, which would give P + sign * C_old on sign -1 tiles / groups. K-block signs need the C-neg compile.
-    tl.static_assert(not BETA_IS_ONE or not (NB_OUT or NB_ROWS or NB_ALT or NB_TS),
+    tl.static_assert(BETA_IS_ONE == 0 or (NB_OUT == 0 and NB_ROWS == 0 and NB_ALT == 0 and NB_TS == 0),
                      "sign scheme: BETA_IS_ONE (beta = 1 accumulate) with sign-scheme flags is not supported")
-    tl.static_assert(not (NB_ALT or NB_TS or NB_GGLOB) or BLOCK_SIZE_K == 128,
+    tl.static_assert((NB_ALT == 0 and NB_TS == 0 and NB_GGLOB == 0) or BLOCK_SIZE_K == 128,
                      "sign scheme: the K-block parities (nb_blk0 + _ki, NB_GGLOB) need BLOCK_SIZE_K == 128")
-    tl.static_assert(not (NB_ALT or NB_TS) or NUMBUG_CNEG, "sign scheme: NB_ALT / NB_TS need the C-neg compile")
+    tl.static_assert((NB_ALT == 0 and NB_TS == 0) or NUMBUG_CNEG == 1,
+                     "sign scheme: NB_ALT / NB_TS need the C-neg compile")
 
     tl.assume(stride_lm > 0)
     tl.assume(stride_rm > 0)

@@ -982,7 +982,7 @@ def _gemm_tile(
         # versioning: each copy has Scheme 1's XOR count).
         # NB_TS 2 / 3 are perf controls (not Scheme 4): 2 = both copies run Scheme 1 (same code, same sigma branch;
         # output = Scheme 1), 3 = one sigma for the whole grid (one copy live per launch, as a per-call sign).
-        gl.static_assert((NB_TS == 1 or NB_TS == 2 or NB_TS == 3) and NB_OPS and NB_ALT and not NB_ROWS,
+        gl.static_assert((NB_TS == 1 or NB_TS == 2 or NB_TS == 3) and NB_OPS == 1 and NB_ALT == 1 and NB_ROWS == 0,
                          "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
         if NB_TS == 3:
             nb_sg = _nb_tile_bit(pid_m * 0, pid_m * 0, pid_n * 0, nb_key_a ^ gl.load(nb_seed_ptr))
@@ -1392,7 +1392,8 @@ def dsv4up_gemm_kernel(
     NB_TS: gl.constexpr = 0,  # Scheme 4: 1 = random sign per program tile, loop-versioned in-kernel Scheme 1
     NB_XS: gl.constexpr = 0,  # A XOR site: 0 = load stage (default), 1 = compute stage (perf comparison)
 ):
-    gl.static_assert(not (NB_ALT or NB_TS) or NUMBUG_CNEG, "sign scheme: NB_ALT / NB_TS need the C-neg compile")
+    gl.static_assert((NB_ALT == 0 and NB_TS == 0) or NUMBUG_CNEG == 1,
+                     "sign scheme: NB_ALT / NB_TS need the C-neg compile")
     pid_m, pid_n = _get_xcd_swizzled_pids(M, N, BLOCK_M, BLOCK_N, GRID_MN, 8, GROUP_M)
     _gemm_tile(
         pid_m,
@@ -1483,7 +1484,8 @@ def dsv4up_split_kernel(
     NB_XS: gl.constexpr = 0,  # A XOR site: 0 = load stage (default), 1 = compute stage (perf comparison)
 ):
     # dsv4up_gemm_kernel (same tile order and main loop) whose C is split into two outputs, see _store_split.
-    gl.static_assert(not (NB_ALT or NB_TS) or NUMBUG_CNEG, "sign scheme: NB_ALT / NB_TS need the C-neg compile")
+    gl.static_assert((NB_ALT == 0 and NB_TS == 0) or NUMBUG_CNEG == 1,
+                     "sign scheme: NB_ALT / NB_TS need the C-neg compile")
     pid_m, pid_n = _get_xcd_swizzled_pids(M, N, BLOCK_M, BLOCK_N, GRID_MN, 8, GROUP_M)
     _gemm_tile(
         pid_m,

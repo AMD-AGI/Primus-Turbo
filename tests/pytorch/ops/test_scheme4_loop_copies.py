@@ -14,6 +14,10 @@
 3. The compile-time guards of the sign paths ("sign scheme: ..." static asserts) hold for every supported
    configuration and fail for the unsupported ones (beta = 1 variable-K with output signs, masked K tail, K-block
    size, missing C-neg compile).
+4. Every static_assert condition in these kernels is a real bool: Triton / Gluon evaluate ``a or b`` / ``a and b``
+   on constexprs like Python and return an operand, so a bare constexpr int operand (``... or NUMBUG_CNEG``) can make
+   the condition an int, which static_assert rejects ("Assertion condition could not be determined at
+   compile-time"). Each operand of an and / or chain must be a comparison, a ``not``, or a nested chain of those.
 """
 
 import ast
@@ -236,6 +240,55 @@ class TestStaticAsserts(unittest.TestCase):
             for cfg in (dict(XA=0, BK=128), dict(XA=0, BK=256), dict(XA=1, BK=256), dict(XA=2, BK=256)):
                 self.assertEqual(_holds(fn, cfg), [], (fn.name, cfg))
             self.assertTrue(_holds(fn, dict(XA=1, BK=128)), fn.name)
+
+
+
+def _non_bool_operands(cond):
+    """Operands of and / or chains (and the condition itself) that are not bool-valued expressions."""
+    bad = []
+
+    def check(node):
+        if isinstance(node, ast.BoolOp):
+            for v in node.values:
+                check(v)
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            if isinstance(node.operand, ast.BoolOp):  # `not (a or b)`: the chain inside must be bool as well
+                check(node.operand)
+        elif isinstance(node, ast.Compare):
+            return
+        elif isinstance(node, ast.Constant) and isinstance(node.value, bool):
+            return
+        else:
+            bad.append(ast.unparse(node))
+
+    check(cond)
+    return bad
+
+
+class TestStaticAssertTypes(unittest.TestCase):
+    def test_conditions_are_bool(self):
+        n, bad = 0, []
+        for path in (_DSV4UP, _DSV4S, _GROUPED):
+            with open(path) as f:
+                tree = ast.parse(f.read(), filename=path)
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "static_assert"
+                    and node.args
+                ):
+                    n += 1
+                    for op in _non_bool_operands(node.args[0]):
+                        bad.append(f"{os.path.basename(path)}:{node.lineno}: {op!r} in {ast.unparse(node.args[0])}")
+        self.assertGreater(n, 10)
+        self.assertEqual(bad, [], "\n".join(bad))
+
+    def test_detector(self):
+        bad = _non_bool_operands(ast.parse("not (NB_ALT or NB_TS) or NUMBUG_CNEG", mode="eval").body)
+        self.assertIn("NUMBUG_CNEG", bad)
+        self.assertIn("NB_ALT", bad)  # the chain inside `not (...)` is checked too
+        self.assertEqual(_non_bool_operands(ast.parse("(A == 0 and B == 0) or C == 1", mode="eval").body), [])
 
 
 if __name__ == "__main__":
