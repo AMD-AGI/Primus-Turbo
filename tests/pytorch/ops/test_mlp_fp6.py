@@ -1443,6 +1443,66 @@ def test_torch_compile_per_block_with_wgrad_overwrite(overwrite_switch):
 
 
 @requires_gfx950
+@pytest.mark.parametrize("weights", ["tensor", "parameter"])
+@pytest.mark.parametrize("how", ["tuple", "switch"])
+def test_torch_compile_flux_config_with_main_grads_in_one_flat_buffer(overwrite_switch, how, weights):
+    """The Flux config at the Flux feed-forward shape (its wgrad GEMMs are not in AITER's layout, so a store needs an
+    aligned buffer: the address must not be read in traced code), the three main_grads views of one flat gradient
+    buffer as Megatron's distributed optimizer provides them, ``fullgraph=True``, with the caller's claim made outside
+    the region, on plain tensors and on ``nn.Parameter``s. Stored by the caller's tuple or by the switch (``None``,
+    which the op body resolves at runtime): the flat buffer comes out finite and bit-identical to the eager call. The
+    three stores should be reported at the views' own addresses; with views of one buffer the record of two of them is
+    at another address (the compiler runs the backward op, which writes all three buffers, on a copy of the storage
+    for two of them), which this test reports as an expected failure (the separate-buffer block test above asserts
+    the records strictly)."""
+    config = KERNEL_CONFIGS["recipe"]
+    overwrite_switch(how == "switch")
+    m, k, f, h = 8192, 3072, 12288, 3072
+    torch.manual_seed(10)
+    dims = ((m, k), (f, k), (f,), (h, f))
+    scales = (1.0, k**-0.5, 0.5, f**-0.5)
+    ops = tuple((torch.randn(d, device="cuda") * sc).to(BF16) for d, sc in zip(dims, scales))
+    grad_out = torch.randn(m, h, device="cuda").to(BF16)
+    sizes = (f * k, f, h * f)  # w1, b1, w2 back to back: each a multiple of 8 elements, so 16-byte aligned
+    tuple_arg = (True, True, True) if how == "tuple" else None
+
+    def block(x, w1, b1, w2):
+        return x + mlp_fp6(
+            x, w1, b1, w2, config=config, fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=tuple_arg
+        )
+
+    def run(fn):
+        flat = torch.full((sum(sizes),), float("nan"), dtype=BF16, device="cuda")
+        x = ops[0].clone().requires_grad_(True)
+        w1, b1, w2 = (
+            torch.nn.Parameter(t.clone()) if weights == "parameter" else t.clone().requires_grad_(True)
+            for t in ops[1:]
+        )
+        offset = 0
+        for p, n in zip((w1, b1, w2), sizes):
+            p.main_grad, p.grad_added_to_main_grad = flat[offset : offset + n].view(p.shape), True
+            offset += n
+        fn(x, w1, b1, w2).backward(grad_out)
+        torch.cuda.synchronize()
+        return x.grad, flat, grad_ownership.begin_step(), (w1, b1, w2)
+
+    eager_x, eager_flat, eager_written, eager_params = run(block)
+    x_grad, flat, written, params = run(torch.compile(block, backend="inductor", fullgraph=True))
+    assert torch.isfinite(flat.float()).all()  # every element was stored, in the real buffer
+    assert torch.equal(x_grad, eager_x) and torch.equal(flat, eager_flat)
+    assert eager_written == {_slice_of(p.main_grad) for p in eager_params}
+    if written != {_slice_of(p.main_grad) for p in params}:
+        # MEASURED (MI355X): the data lands in the real buffer, but two of the three views are recorded at other
+        # addresses. The backward op mutates all three, which are views of one storage, and inductor reinplaces only
+        # one mutated argument per storage in an op: for the others it runs the op on a clone of the storage and
+        # copies the view back, so the record is at the clone's address. Only an op that mutates several buffers is
+        # affected (``gemm_fp6_out_impl`` writes one buffer per call and is not).
+        pytest.xfail(
+            "under torch.compile the ownership record of main_grad views of one buffer can be at a copy's address"
+        )
+
+
+@requires_gfx950
 def test_main_grad_ops_fake_matches_real():
     """The backward op's fake against its body on the GPU with all three buffers, accumulated and stored."""
     m, k, f, h = 512, 1024, 2048, 1024
