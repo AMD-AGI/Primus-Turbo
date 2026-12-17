@@ -1124,7 +1124,10 @@ def launch_hit(name):
 # epilogue multiplies by (-1)^(nb-1).
 _WMMA = _re.compile(r"(call <8 x float> @llvm\.amdgcn\.wmma\.(?:scale\.)?f32\.16x16x128\.(?:(?:fp8|bf8)\.(?:fp8|bf8)|f8f6f4)"
                     r"[^(]*\((?:i32 \d+, )?<16 x i32> [^,]+, (?:i32 \d+, )?<16 x i32> [^,]+, )i16 (\d+), ")
-CNEG_STATS = {"kernels": 0, "wmma": 0, "already": 0, "plain_kernels": 0, "plain_wmma": 0}
+# Any WMMA intrinsic call in the IR (_WMMA must match every one of them in a sign-scheme compile: fail closed).
+_WMMA_ANY = _re.compile(r"\bcall\b[^\n]*@llvm\.amdgcn\.wmma\.")
+CNEG_STATS = {"kernels": 0, "wmma": 0, "already": 0, "plain_kernels": 0, "plain_wmma": 0, "isa_kernels": 0,
+              "isa_wmma": 0}
 ASM = {}  # variant (0 / 1) -> last amdgcn text of a dsv4up compile (for the ISA check)
 CNEG_KERNELS = ("dsv4up_gemm_kernel", "dsv4up_split_kernel", "dsv4s_gemm_kernel", "_grouped_mxfp8_persistent_gemm_kernel",
                 "_grouped_mxfp8_variable_k_gemm_kernel")
@@ -1139,6 +1142,12 @@ def _cneg(ll: str) -> str:
         CNEG_STATS["plain_kernels"] += 1
         CNEG_STATS["plain_wmma"] += n
         return ll
+    n_any = len(_WMMA_ANY.findall(ll))
+    if n == 0 or n_any != n:
+        raise RuntimeError(
+            f"numbug C-neg hook: sign-scheme compile of {names[0]}: {n} of {n_any} WMMA calls in the LLVM IR match "
+            "the C-neg pattern. Every WMMA of a sign-scheme compile needs the C-negate bit (and there must be at "
+            "least one); the Triton / LLVM IR text format probably changed. Refusing to compile.")
     CNEG_STATS["kernels"] += 1
     out = []
     for line in ll.split("\n"):
@@ -1152,7 +1161,7 @@ def _cneg(ll: str) -> str:
         out.append(line)
     CNEG_STATS.setdefault("by_kernel", {}).setdefault(names[0], 0)
     CNEG_STATS["by_kernel"][names[0]] += n
-    assert n > 0, f"C-neg compile of {names[0]} has no matching WMMA call in the LLVM IR"
+    CNEG_STATS["last_ir"] = (names[0], n)  # cross-checked against the ISA by _asm_tap
     print(f"[numbug] C-neg hook: {names[0]} compile #{CNEG_STATS['kernels']}: {n} WMMA calls in LLVM IR negated "
           f"(already negated before: {CNEG_STATS['already']})", flush=True)
     return "\n".join(out)
@@ -1164,7 +1173,33 @@ def _asm_tap(src):
             ASM[(n, _CNEG_COMPILING)] = src
             if n == "dsv4up_gemm_kernel":
                 ASM[_CNEG_COMPILING] = src
+            if _CNEG_COMPILING:
+                _cneg_isa_check(n, src)
     return src
+
+
+_CNEG_WARNED = set()
+
+
+def _cneg_isa_check(name, src):
+    """Sign-scheme compile of a CNEG kernel: every v_wmma of the ISA must carry the C-negate bit (neg_lo[2]) and
+    there must be at least one; otherwise the compile fails (fail closed: a WMMA without C-neg breaks the Scheme 1
+    chain and gives wrong values). An ISA count that differs from the IR count of the C-neg hook is logged once
+    (codegen may legitimately duplicate a block; every copy still carries the bit)."""
+    w, neg = isa_counts(src)
+    CNEG_STATS["isa_kernels"] += 1
+    CNEG_STATS["isa_wmma"] += w
+    if w == 0 or neg != w:
+        raise RuntimeError(
+            f"numbug C-neg check: sign-scheme compile of {name}: {neg} of {w} v_wmma instructions in the ISA carry the "
+            "C-negate bit (neg_lo[2]); a sign-scheme compile needs all of them, and at least one. Refusing to use it.")
+    ir = CNEG_STATS.get("last_ir")
+    if ir is not None and ir[0] == name and ir[1] != w and name not in _CNEG_WARNED:
+        _CNEG_WARNED.add(name)
+        import warnings
+
+        warnings.warn(f"numbug C-neg check: {name}: {ir[1]} WMMA calls negated in the LLVM IR, {w} v_wmma in the ISA "
+                      "(all negated)", RuntimeWarning)
 
 
 def isa_counts(asm: str):
