@@ -1694,13 +1694,15 @@ FLAT_MODES = {
 
 
 def _flat_buffer_step(
-    fn, ops, grad_out, sizes, *, pad, stores, as_parameters, previous=None, steps=1, measure_peak=False
+    fn, ops, grad_out, sizes, *, pad, stores, as_parameters, previous=None, steps=1, b1_into_main_grad=True
 ):
     """One backward (or ``steps``) of ``fn`` with the main_grads of w1, b1 and w2 views of one flat bf16 buffer (as
     Megatron's distributed optimizer provides them), behind ``pad`` elements of zeros (so the views do not start at its
     first element), the caller's claim made outside the region. The views start NaN-poisoned (``stores``) or as
-    ``previous`` (an add). Returns ``(x.grad, flat, ownership records of the last step, params, peak growth)`` where the
-    growth is the allocator's peak above its level before the last step."""
+    ``previous`` (an add). With ``b1_into_main_grad=False`` b1 is not claimed and its view always holds ``previous``:
+    after each backward the framework's hook (here, eagerly) adds its returned ``.grad`` to it. Returns
+    ``(x.grad, flat, ownership records of the last step, params, peak growth)`` where the growth is the allocator's
+    peak above its level before the last step."""
     flat = torch.zeros(pad + sum(sizes), dtype=BF16, device="cuda")
     x = ops[0].clone().requires_grad_(True)
     w1, b1, w2 = (
@@ -1709,11 +1711,12 @@ def _flat_buffer_step(
     offset = pad
     for index, (p, n) in enumerate(zip((w1, b1, w2), sizes)):
         view = flat[offset : offset + n]
-        if stores:
+        b1_off = index == 1 and not b1_into_main_grad
+        if stores and not b1_off:
             view.fill_(float("nan"))
         else:
             view.copy_(previous[index].reshape(-1))
-        p.main_grad, p.grad_added_to_main_grad = view.view(p.shape), True
+        p.main_grad, p.grad_added_to_main_grad = view.view(p.shape), not b1_off
         offset += n
     peak = 0
     for _ in range(steps):
@@ -1725,21 +1728,37 @@ def _flat_buffer_step(
         out.backward(grad_out)
         torch.cuda.synchronize()
         peak = torch.cuda.max_memory_allocated() - before
+        if not b1_into_main_grad:  # the framework's hook adds the returned gradient to b1's main_grad
+            b1.main_grad.add_(b1.grad)
+            b1.grad = None
     return x.grad, flat, grad_ownership.begin_step(), (w1, b1, w2), peak
 
 
+# (mode, weights, whether b1's gradient goes to main_grad): b1 returned through autograd with the tuple's tensors only
+FLAT_CASES = [
+    pytest.param(mode, weights, True, id=f"{mode}-{weights}")
+    for weights in ("tensor", "parameter")
+    for mode in FLAT_MODES
+] + [pytest.param(mode, "tensor", False, id=f"{mode}-tensor-b1_autograd") for mode in FLAT_MODES]
+
+
 @requires_gfx950
-@pytest.mark.parametrize("weights", ["tensor", "parameter"])
-@pytest.mark.parametrize("mode", list(FLAT_MODES))
-def test_torch_compile_flux_config_with_main_grads_in_one_flat_buffer(overwrite_switch, mode, weights):
+@pytest.mark.parametrize("mode, weights, b1_into", FLAT_CASES)
+def test_torch_compile_flux_config_with_main_grads_in_one_flat_buffer(
+    overwrite_switch, mode, weights, b1_into
+):
     """The Flux config at the Flux feed-forward shape (its wgrad GEMMs are not in AITER's layout, so a store needs an
     aligned buffer: the address must not be read in traced code), the three main_grads views of one flat gradient
     buffer as Megatron's distributed optimizer provides them (behind a pad, so they are far from its start),
     ``fullgraph=True``, with the caller's claim made outside the region, on plain tensors and on ``nn.Parameter``s.
     Stored (beta = 0) or added into a non-zero prior, by the caller's tuple or by the switch: the flat buffer is
     bit-identical to the eager call, the pad untouched, and the ownership records are exactly the three views' own
-    addresses when storing (none when adding): the op writes each buffer in place, on the address it is given."""
+    addresses when storing (none when adding): the op writes each buffer in place, on the address it is given. With
+    ``bgrad_into_main_grad=False`` b1's gradient is returned (and added to its view by the framework's hook, eagerly,
+    after the backward): the buffer is bit-identical too, and the records are w1's and w2's views only."""
     wgrad_overwrite, switch, stores = FLAT_MODES[mode]
+    if wgrad_overwrite is not None and not b1_into:
+        wgrad_overwrite = (wgrad_overwrite[0], False, wgrad_overwrite[2])  # b1 is not stored into main_grad
     overwrite_switch(switch)
     config = KERNEL_CONFIGS["recipe"]
     m, k, f, h = 8192, 3072, 12288, 3072
@@ -1758,13 +1777,27 @@ def test_torch_compile_flux_config_with_main_grads_in_one_flat_buffer(overwrite_
 
     def block(x, w1, b1, w2):
         return x + mlp_fp6(
-            x, w1, b1, w2, config=config, fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=wgrad_overwrite
+            x,
+            w1,
+            b1,
+            w2,
+            config=config,
+            fuse_bgrad_accum_pattern="megatron",
+            wgrad_overwrite=wgrad_overwrite,
+            bgrad_into_main_grad=b1_into,
         )
 
-    kwargs = dict(pad=pad, stores=stores, as_parameters=weights == "parameter", previous=previous)
+    kwargs = dict(
+        pad=pad,
+        stores=stores,
+        as_parameters=weights == "parameter",
+        previous=previous,
+        b1_into_main_grad=b1_into,
+    )
     eager_x, eager_flat, eager_written, eager_params, _ = _flat_buffer_step(
         block, ops, grad_out, sizes, **kwargs
     )
+    torch._dynamo.reset()  # every case of this test compiles the same code object: keep clear of the recompile limit
     compiled = torch.compile(block, backend="inductor", fullgraph=True)
     x_grad, flat, written, params, _ = _flat_buffer_step(compiled, ops, grad_out, sizes, **kwargs)
 
@@ -1776,20 +1809,23 @@ def test_torch_compile_flux_config_with_main_grads_in_one_flat_buffer(overwrite_
         assert not torch.equal(
             views[: sizes[0]], previous[0].reshape(-1)
         )  # the add changed what the view held
-    expected = {_slice_of(p.main_grad) for p in params} if stores else set()
-    assert eager_written == ({_slice_of(p.main_grad) for p in eager_params} if stores else set())
-    assert len(written) == (3 if stores else 0)
+    recorded = (0, 1, 2) if b1_into else (0, 2)  # w1, (b1), w2: the views the ops write into main_grad
+    expected = {_slice_of(params[i].main_grad) for i in recorded} if stores else set()
+    assert eager_written == ({_slice_of(eager_params[i].main_grad) for i in recorded} if stores else set())
+    assert len(written) == (len(recorded) if stores else 0)
     assert written == expected
 
 
 @requires_gfx950
+@pytest.mark.parametrize("b1_into", [True, False], ids=["b1_main_grad", "b1_autograd"])
 @pytest.mark.parametrize("stores", [True, False], ids=["store", "add"])
-def test_torch_compile_does_not_clone_the_buffer_behind_a_main_grad(overwrite_switch, stores):
+def test_torch_compile_does_not_clone_the_buffer_behind_a_main_grad(overwrite_switch, stores, b1_into):
     """A compiled backward must not copy the gradient buffer: the ``main_grad``s sit behind a pad of 2^30 elements
     of a flat buffer, as Megatron's sit inside the whole model chunk's, and a clone of the storage up to
     the end of a view (what the compiler does for every mutated argument of an op after the first on one storage) would
-    take more than that. The second step's allocator peak stays below an eighth of the pad. (The records at the
-    buffers' own addresses, in the flat-buffer test above, say the same from the other side.)"""
+    take more than that. The second step's allocator peak stays below an eighth of the pad, with b1's gradient sent to
+    its ``main_grad`` or returned (``bgrad_into_main_grad=False``). (The records at the buffers' own addresses, in the
+    flat-buffer test above, say the same from the other side.)"""
     overwrite_switch(stores)
     config = KERNEL_CONFIGS["recipe"]
     m, k, f, h = 512, 1024, 2048, 1024
@@ -1802,16 +1838,22 @@ def test_torch_compile_does_not_clone_the_buffer_behind_a_main_grad(overwrite_sw
     sizes = (f * k, f, h * f)
 
     def block(x, w1, b1, w2):
-        return x + mlp_fp6(x, w1, b1, w2, config=config, fuse_bgrad_accum_pattern="megatron")
+        return x + mlp_fp6(
+            x, w1, b1, w2, config=config, fuse_bgrad_accum_pattern="megatron", bgrad_into_main_grad=b1_into
+        )
 
-    kwargs = dict(pad=pad, stores=stores, as_parameters=False, previous=previous, steps=2)
+    kwargs = dict(
+        pad=pad, stores=stores, as_parameters=False, previous=previous, steps=2, b1_into_main_grad=b1_into
+    )
     _, _, _, _, eager_peak = _flat_buffer_step(block, ops, grad_out, sizes, **kwargs)
+    torch._dynamo.reset()  # as above
     compiled = torch.compile(block, backend="inductor", fullgraph=True)
     x_grad, flat, written, params, peak = _flat_buffer_step(compiled, ops, grad_out, sizes, **kwargs)
     assert eager_peak < pad * 2 // 8 and peak < pad * 2 // 8, f"peak growth {peak} bytes (eager {eager_peak})"
     assert torch.isfinite(flat.float()).all() and flat[pad:].abs().max() > 0
-    assert written == ({_slice_of(p.main_grad) for p in params} if stores else set())
-    assert len(written) == (3 if stores else 0)
+    recorded = (0, 1, 2) if b1_into else (0, 2)
+    assert written == ({_slice_of(params[i].main_grad) for i in recorded} if stores else set())
+    assert len(written) == (len(recorded) if stores else 0)
 
 
 @requires_gfx950
