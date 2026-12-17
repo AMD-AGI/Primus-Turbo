@@ -34,6 +34,7 @@ from .mlp_fp4 import mlp_fp4
 from .mlp_fp6 import mlp_fp6
 from .moe import *
 from .normalization import *
+from .optimizer import *
 from .quantization import *
 from .rope import *
 from .utils import mx_wgrad_accum_supported
