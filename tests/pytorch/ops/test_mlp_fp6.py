@@ -1504,64 +1504,135 @@ def test_torch_compile_per_block_with_wgrad_overwrite(overwrite_switch):
     assert compiled_written == {_slice_of(p.main_grad) for p in params}
 
 
+# How the gradients go to main_grad in the flat-buffer tests: the caller's tuple or the switch (None, which the op body
+# resolves at runtime), storing (beta = 0, recorded) or adding.
+FLAT_MODES = {
+    "tuple_store": ((True, True, True), True, True),  # (wgrad_overwrite, switch, stores)
+    "switch_store": (None, True, True),
+    "tuple_add": ((False, False, False), False, False),
+    "switch_add": (None, False, False),
+}
+
+
+def _flat_buffer_step(
+    fn, ops, grad_out, sizes, *, pad, stores, as_parameters, previous=None, steps=1, measure_peak=False
+):
+    """One backward (or ``steps``) of ``fn`` with the main_grads of w1, b1 and w2 views of one flat bf16 buffer (as
+    Megatron's distributed optimizer provides them), behind ``pad`` elements of zeros (so the views do not start at its
+    first element), the caller's claim made outside the region. The views start NaN-poisoned (``stores``) or as
+    ``previous`` (an add). Returns ``(x.grad, flat, ownership records of the last step, params, peak growth)`` where the
+    growth is the allocator's peak above its level before the last step."""
+    flat = torch.zeros(pad + sum(sizes), dtype=BF16, device="cuda")
+    x = ops[0].clone().requires_grad_(True)
+    w1, b1, w2 = (
+        torch.nn.Parameter(t.clone()) if as_parameters else t.clone().requires_grad_(True) for t in ops[1:]
+    )
+    offset = pad
+    for index, (p, n) in enumerate(zip((w1, b1, w2), sizes)):
+        view = flat[offset : offset + n]
+        if stores:
+            view.fill_(float("nan"))
+        else:
+            view.copy_(previous[index].reshape(-1))
+        p.main_grad, p.grad_added_to_main_grad = view.view(p.shape), True
+        offset += n
+    peak = 0
+    for _ in range(steps):
+        out = fn(x, w1, b1, w2)
+        torch.cuda.synchronize()
+        grad_ownership.begin_step()  # only the last step's records are kept
+        before = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        out.backward(grad_out)
+        torch.cuda.synchronize()
+        peak = torch.cuda.max_memory_allocated() - before
+    return x.grad, flat, grad_ownership.begin_step(), (w1, b1, w2), peak
+
+
 @requires_gfx950
 @pytest.mark.parametrize("weights", ["tensor", "parameter"])
-@pytest.mark.parametrize("how", ["tuple", "switch"])
-def test_torch_compile_flux_config_with_main_grads_in_one_flat_buffer(overwrite_switch, how, weights):
+@pytest.mark.parametrize("mode", list(FLAT_MODES))
+def test_torch_compile_flux_config_with_main_grads_in_one_flat_buffer(overwrite_switch, mode, weights):
     """The Flux config at the Flux feed-forward shape (its wgrad GEMMs are not in AITER's layout, so a store needs an
     aligned buffer: the address must not be read in traced code), the three main_grads views of one flat gradient
-    buffer as Megatron's distributed optimizer provides them, ``fullgraph=True``, with the caller's claim made outside
-    the region, on plain tensors and on ``nn.Parameter``s. Stored by the caller's tuple or by the switch (``None``,
-    which the op body resolves at runtime): the flat buffer comes out finite and bit-identical to the eager call. The
-    three stores should be reported at the views' own addresses; with views of one buffer the record of two of them is
-    at another address (the compiler runs the backward op, which writes all three buffers, on a copy of the storage
-    for two of them), which this test reports as an expected failure (the separate-buffer block test above asserts
-    the records strictly)."""
+    buffer as Megatron's distributed optimizer provides them (behind a pad, so they are far from its start),
+    ``fullgraph=True``, with the caller's claim made outside the region, on plain tensors and on ``nn.Parameter``s.
+    Stored (beta = 0) or added into a non-zero prior, by the caller's tuple or by the switch: the flat buffer is
+    bit-identical to the eager call, the pad untouched, and the ownership records are exactly the three views' own
+    addresses when storing (none when adding): the op writes each buffer in place, on the address it is given."""
+    wgrad_overwrite, switch, stores = FLAT_MODES[mode]
+    overwrite_switch(switch)
     config = KERNEL_CONFIGS["recipe"]
-    overwrite_switch(how == "switch")
     m, k, f, h = 8192, 3072, 12288, 3072
+    pad = 256 * 2**20
     torch.manual_seed(10)
     dims = ((m, k), (f, k), (f,), (h, f))
     scales = (1.0, k**-0.5, 0.5, f**-0.5)
     ops = tuple((torch.randn(d, device="cuda") * sc).to(BF16) for d, sc in zip(dims, scales))
+    previous = [(torch.randn(d, device="cuda") * 0.1).to(BF16) for d in dims[1:]]
     grad_out = torch.randn(m, h, device="cuda").to(BF16)
-    sizes = (f * k, f, h * f)  # w1, b1, w2 back to back: each a multiple of 8 elements, so 16-byte aligned
-    tuple_arg = (True, True, True) if how == "tuple" else None
+    sizes = (
+        f * k,
+        f,
+        h * f,
+    )  # w1, b1, w2 back to back behind the pad: each a multiple of 8, so 16-byte aligned
 
     def block(x, w1, b1, w2):
         return x + mlp_fp6(
-            x, w1, b1, w2, config=config, fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=tuple_arg
+            x, w1, b1, w2, config=config, fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=wgrad_overwrite
         )
 
-    def run(fn):
-        flat = torch.full((sum(sizes),), float("nan"), dtype=BF16, device="cuda")
-        x = ops[0].clone().requires_grad_(True)
-        w1, b1, w2 = (
-            torch.nn.Parameter(t.clone()) if weights == "parameter" else t.clone().requires_grad_(True)
-            for t in ops[1:]
-        )
-        offset = 0
-        for p, n in zip((w1, b1, w2), sizes):
-            p.main_grad, p.grad_added_to_main_grad = flat[offset : offset + n].view(p.shape), True
-            offset += n
-        fn(x, w1, b1, w2).backward(grad_out)
-        torch.cuda.synchronize()
-        return x.grad, flat, grad_ownership.begin_step(), (w1, b1, w2)
+    kwargs = dict(pad=pad, stores=stores, as_parameters=weights == "parameter", previous=previous)
+    eager_x, eager_flat, eager_written, eager_params, _ = _flat_buffer_step(
+        block, ops, grad_out, sizes, **kwargs
+    )
+    compiled = torch.compile(block, backend="inductor", fullgraph=True)
+    x_grad, flat, written, params, _ = _flat_buffer_step(compiled, ops, grad_out, sizes, **kwargs)
 
-    eager_x, eager_flat, eager_written, eager_params = run(block)
-    x_grad, flat, written, params = run(torch.compile(block, backend="inductor", fullgraph=True))
-    assert torch.isfinite(flat.float()).all()  # every element was stored, in the real buffer
+    views = flat[pad:]
+    assert torch.isfinite(views.float()).all() and views.abs().max() > 0  # every element stored or added
+    assert not flat[:pad].any()  # the pad is untouched
     assert torch.equal(x_grad, eager_x) and torch.equal(flat, eager_flat)
-    assert eager_written == {_slice_of(p.main_grad) for p in eager_params}
-    if written != {_slice_of(p.main_grad) for p in params}:
-        # MEASURED (MI355X): the data lands in the real buffer, but two of the three views are recorded at other
-        # addresses. The backward op mutates all three, which are views of one storage, and inductor reinplaces only
-        # one mutated argument per storage in an op: for the others it runs the op on a clone of the storage and
-        # copies the view back, so the record is at the clone's address. Only an op that mutates several buffers is
-        # affected (``gemm_fp6_out_impl`` writes one buffer per call and is not).
-        pytest.xfail(
-            "under torch.compile the ownership record of main_grad views of one buffer can be at a copy's address"
-        )
+    if not stores:
+        assert not torch.equal(
+            views[: sizes[0]], previous[0].reshape(-1)
+        )  # the add changed what the view held
+    expected = {_slice_of(p.main_grad) for p in params} if stores else set()
+    assert eager_written == ({_slice_of(p.main_grad) for p in eager_params} if stores else set())
+    assert len(written) == (3 if stores else 0)
+    assert written == expected
+
+
+@requires_gfx950
+@pytest.mark.parametrize("stores", [True, False], ids=["store", "add"])
+def test_torch_compile_does_not_clone_the_buffer_behind_a_main_grad(overwrite_switch, stores):
+    """A compiled backward must not copy the gradient buffer: the ``main_grad``s sit behind a pad of 2^30 elements
+    of a flat buffer, as Megatron's sit inside the whole model chunk's, and a clone of the storage up to
+    the end of a view (what the compiler does for every mutated argument of an op after the first on one storage) would
+    take more than that. The second step's allocator peak stays below an eighth of the pad. (The records at the
+    buffers' own addresses, in the flat-buffer test above, say the same from the other side.)"""
+    overwrite_switch(stores)
+    config = KERNEL_CONFIGS["recipe"]
+    m, k, f, h = 512, 1024, 2048, 1024
+    pad = 2**30
+    torch.manual_seed(12)
+    dims = ((m, k), (f, k), (f,), (h, f))
+    ops = tuple((torch.randn(d, device="cuda") * 0.1).to(BF16) for d in dims)
+    previous = [(torch.randn(d, device="cuda") * 0.1).to(BF16) for d in dims[1:]]
+    grad_out = torch.randn(m, h, device="cuda").to(BF16)
+    sizes = (f * k, f, h * f)
+
+    def block(x, w1, b1, w2):
+        return x + mlp_fp6(x, w1, b1, w2, config=config, fuse_bgrad_accum_pattern="megatron")
+
+    kwargs = dict(pad=pad, stores=stores, as_parameters=False, previous=previous, steps=2)
+    _, _, _, _, eager_peak = _flat_buffer_step(block, ops, grad_out, sizes, **kwargs)
+    compiled = torch.compile(block, backend="inductor", fullgraph=True)
+    x_grad, flat, written, params, peak = _flat_buffer_step(compiled, ops, grad_out, sizes, **kwargs)
+    assert eager_peak < pad * 2 // 8 and peak < pad * 2 // 8, f"peak growth {peak} bytes (eager {eager_peak})"
+    assert torch.isfinite(flat.float()).all() and flat[pad:].abs().max() > 0
+    assert written == ({_slice_of(p.main_grad) for p in params} if stores else set())
+    assert len(written) == (3 if stores else 0)
 
 
 @requires_gfx950
