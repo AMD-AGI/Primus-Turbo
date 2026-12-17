@@ -285,6 +285,10 @@
 - collective GEMM 还没有端到端训练脚本，这部分暂时只有算子级基准，结论里要写明这个缺口。
 - 训练步要记录每步时间的分布和最大值，不只看中位数：R4 的闲置后启动延迟（1–13 ms）正好会在"CU 在算、SDMA 闲着"之后出现。
 
+## collective 补全：SDMA AllReduce（2026-12-17）
+
+独立 collective 原来只有 AG、RS、A2A。`zero_all_reduce` 分三步：AR-0 用 RS + 原地 AG 组合（只改 Python，已完成，≥ 128 MiB 对称 / 原地路径与 RCCL 持平，≤ 16 MiB 0.53–0.68）；AR-1 在一次调用里把 reduce kernel 的分片完成和 AG 的推送接成流水；AR-2 给小消息的 one-shot 路径。设计与数据见 `docs/collectives/DESIGN.md` §9。
+
 ## 2026-12-14 起的安排（4×MI455X，3–4 天独占）
 
 优先级依次是：研究（队列机制）、真实训练步上的收益、生产可用。

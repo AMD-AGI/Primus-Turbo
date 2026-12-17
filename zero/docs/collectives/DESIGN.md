@@ -1,6 +1,6 @@
-# Zero* 独立 collective（ZeroAllGather / ZeroReduceScatter / ZeroAll2All）设计说明
+# Zero* 独立 collective（ZeroAllGather / ZeroReduceScatter / ZeroAllReduce / ZeroAll2All）设计说明
 
-`zero_all_gather`、`zero_reduce_scatter`、`zero_all_to_all`（等长切分）：不带 GEMM 的 collective，数据只由 SDMA copy engine 搬运，SDMA 包由 GPU kernel 写进用户态队列并敲 doorbell。reduce-scatter 的加法由一个只读写本卡内存的 CU kernel 做。和融合算子（`collective_gemm.py`）共用 workspace、pusher、epoch，可以在一个 group 上混着调用。
+`zero_all_gather`、`zero_reduce_scatter`、`zero_all_reduce`、`zero_all_to_all`（等长切分）：不带 GEMM 的 collective，数据只由 SDMA copy engine 搬运，SDMA 包由 GPU kernel 写进用户态队列并敲 doorbell。reduce-scatter 的加法由一个只读写本卡内存的 CU kernel 做。和融合算子（`collective_gemm.py`）共用 workspace、pusher、epoch，可以在一个 group 上混着调用。
 
 ## 0. 硬件事实（决定了下面的选择）
 
@@ -30,6 +30,7 @@
 zero_all_gather(x, group, *, out=None, chunks=None, num_queues=8, mode=None) -> Tensor      # [M, ...] -> [R*M, ...]
 zero_reduce_scatter(x, group, *, out=None, chunks=None, num_queues=8, num_cus=None) -> Tensor  # [R*M, ...] -> [M, ...]
 zero_all_to_all(x, group, *, out=None, chunks=None, num_queues=8, mode=None) -> Tensor      # [R*M, ...] -> [R*M, ...]
+zero_all_reduce(x, group, *, out=None, chunks=None, num_queues=None, num_cus=None, mode=None) -> Tensor  # 同形状，见 §9
 zero_symmetric_empty(shape, dtype, group) -> Tensor
 ```
 
@@ -190,3 +191,42 @@ RCCL 的 AG / RS 是 256 个 workgroup × 256 线程、A2A 是 224 × 512，几�
 | `test_zero_collective_gemm_gfx1250.py` share / quick / full × hip / flydsl / mixed | 全过 |
 
 第 8 轮只改 `zero_reduce_gfx1250.cu` 的默认 workgroup 数：collectives n = 4 quick（89 例）通过。
+
+## 9. AllReduce（`zero_all_reduce`）
+
+语义同 `dist.all_reduce`（SUM），任意形状，contiguous，bf16 / fp32。`out` 可以是新分配的、给定的、`x` 本身（原地），也可以在 `zero_symmetric_empty` 的 buffer 里。fp32 累加，按 src `0..R−1` 的固定顺序相加，所以各 rank 结果逐位相同，重复调用逐位可复现。
+
+### AR-0：RS + 原地 AG 组合（当前实现，只改 Python）
+
+- 把 `x` 拉平，取每 rank 的块 `B = floor(n / R)`，向下对齐到 `PIECE_ALIGN`（256 B）。前 `R·B` 个元素先做 `zero_reduce_scatter`，结果直接写进 `out` 里本 rank 的块 `out[rank·B : (rank+1)·B]`；再用这块做 `zero_all_gather(own, out=out)`。这就是 §4 的原地 AG：`out` 在 symmetric buffer 里、每 peer 块 > 2 MiB 时走一跳，不需要本 rank 那份拷贝；否则走两跳通用路径（`mode` 只传给 AG）。
+- 尾部（`n − R·B` 个元素，不足 `R` 个对齐块）补零到 `R·ceil(tail / R)`，在一个临时 buffer 上原地做一次同样的 RS + AG，再拷回 `out`。尾部最多 `R · 128` 个 bf16 元素，只有 `n` 不是 `R · 128` 的整数倍时才有。
+- `x` 就是 `out`（原地）时也正确：RS 读完所有 rank 的 `x` 之后才结束（reduce 在 join 之前；peer 推给本 rank 的部分和在 RS 的 join 之前已经全部落地），之后 AG 才覆盖 `out` 的其余块。
+- 代价：两次 call 串行，各有一次 post + join 的固定延迟（~20 µs）；RS 的最后一片 reduce 完之前 AG 不能开始。
+
+### 数据（4 × MI455X，R = 4，bf16，`benchmark/collective/bench_zero_collectives_gfx1250.py --ops ar`，2026-12-17）
+
+尺寸是每 rank 的 `x`（m 字节），busbw `2 (R−1)/R · m / t`。µs：各迭代中位数、各 rank 最大值，单进程一次。
+
+| m | RCCL | push | pull | 对称 out | 原地（`x` 是对称 out） | RCCL / 最好 |
+|---|---|---|---|---|---|---|
+| 1 MiB | 26.5 | 44.8 | 50.1 | 45.3 | 44.2 | 0.60 |
+| 4 MiB | 29.3 | 49.8 | 54.7 | 49.8 | 50.3 | 0.59 |
+| 16 MiB | 45.9 | 72.9 | 71.6 | 67.1 | 67.1 | 0.68 |
+| 64 MiB | 107.9 | 156.6 | 151.6 | 120.9 | 123.2 | 0.89 |
+| 128 MiB | 193.0 | 266.3 | 254.7 | 196.2 | 197.4 | 0.98 |
+| 256 MiB | 357.4 | 470.0 | 461.9 | 339.5 | 346.0 | 1.05 |
+| 512 MiB | 621.0 | 879.4 | 857.1 | 616.5 | 618.4 | 1.01 |
+| 1 GiB | 1144.3 | 1678.8 | 1655.9 | 1150.2 | 1151.1 | 0.99 |
+| DDP bucket 25 MiB | 56.9 | 89.6 | 84.5 | 78.7 | 78.1 | 0.73 |
+| DDP bucket 160 MiB | 249.3 | 317.4 | 304.3 | 234.1 | 230.9 | 1.08 |
+
+- ≥ 128 MiB 的对称 / 原地路径和 RCCL 持平（0.98–1.08，busbw ~1.2–1.4 TB/s）。通用路径慢 ~1.4×：AG 那一半是两跳，受引擎总字节数限制（§0）。
+- ≤ 16 MiB 只有 RCCL 的 0.53–0.68：两次 call 的固定延迟（~2 × 20 µs）加上 RS → AG 之间没有流水。
+- 并发（另一条 stream 上的 hipBLASLt 16384×7168×8192）：AR 256 MiB 对称 out，RCCL GEMM +37.8% / 总 1244 µs，Zero GEMM +24.0% / 总 1119 µs。
+
+验证：`tests/collective/test_zero_collectives_gfx1250.py`（`Suite.ar`：fp64 参考、各 rank 结果 sha256 相同、第二次调用逐位相同；5 种 `out` × bf16 / fp32 × 1 个元素到 1 GiB，非对齐尾部，chunks / num_queues / num_cus 变化，out 毒化，pull，超过 8 MiB bank 上限的分段）。n = 4 完整 260 例、n = 4 / 3 / 2 quick 208 例、`--share-gpu` 208 例全过。
+
+### 下一步
+
+- **AR-1 融合流水**：一次调用里 RS 的 reduce kernel 每做完一个 chunk 就发布完成 flag（按 chunk 计数，最后一个 workgroup 写 epoch flag 并清计数），AG 的 xfer item POLL 这个 flag 再把这片推出去：对称 out 一跳直接写 peer 的 `out`（RS 已经在所有 rank 间同步过，不需要 READY），非对称走 bank 的第二个区域（`(R−1)·S`）两跳。省掉一次 post + join，并让 AG 和 RS 的尾巴重叠。只改 gfx1250 的 reduce kernel。
+- **AR-2 小消息 one-shot**：每个 rank 把整个 `x` 推进所有 peer 的 bank，各自 reduce 全部 `n` 个元素（每 rank 读 `R·n`，固定延迟只有一次远端写 + FENCE），用于 ≤ 4–8 MiB。
