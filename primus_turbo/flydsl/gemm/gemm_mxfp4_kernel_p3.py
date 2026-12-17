@@ -1196,6 +1196,9 @@ class MfmaScaleFp4:
                 L.append("s_barrier")
                 L += emit_sc_coop_ds(0, 0)
                 L.append("s_waitcnt lgkmcnt(0)")
+                # The loop's first phase refills buf 0 and SC_lds[0], which every wave just read: the
+                # barrier puts those reads before any wave's refill.
+                L.append("s_barrier")
             else:
                 # VGPR-direct scale prologue: set A = phase-A iter0 scales.
                 L += emit_sc_vgpr(0) + _scv_adv()
@@ -2268,6 +2271,10 @@ _MXFP4_LAUNCH_CACHE: dict = {}  # (K, gm, xcd, gn, wlv, elgk, coop, ksplit, tacc
 # (M, N, K, gm, xcd, gn, wlv, elgk, taccw, coop, out_fp16) -> [raw, compiled_or_None]
 _MXFP4_AT_CACHE: dict = {}
 _MXFP4_CFG_CACHE: dict = {}  # (M, N, K, row_bytes, out_fp16) -> (gm, gn, xcd, wlv, elgk, taccw, coop)
+# The dense GEMM's phase barrier drains every LDS read (lgkmcnt(0)). A non-zero value leaves the phase's
+# last refill reads in flight past the barrier. The next phase's MFMAs read those registers 9 to 15 MFMAs
+# later with no wait, and the next phase's LDS-DMA rewrites the bytes they read, so only latency orders them.
+_MXFP4_DENSE_ELGK = 0
 
 
 def _mxfp4_nt_config(M, N, K):
@@ -2323,43 +2330,41 @@ def _autotune_mxfp4_config(M, N, K, args, out_fp16=False, k_real=None, row_bytes
         cfg = (
             *_mxfp4_nt_config(M, N, K),
             10,
-            9,
+            _MXFP4_DENSE_ELGK,
             False,  # taccw: off outside the timed autotune
             False,  # coop
         )
         _MXFP4_CFG_CACHE[key] = cfg
         return cfg
 
-    _try_deepwl = K >= 8192
-    _wl_opts = ((10, 9), (16, 15)) if _try_deepwl else ((10, 9),)
+    _wlv, _elgk = 10, _MXFP4_DENSE_ELGK
     compiled_cands = []
-    for _wlv, _elgk in _wl_opts:
-        for gm, gn, xcd in _mxfp4_swizzle_candidates(M, N, K):
-            try:
-                at_key = (M, N, K, k_real, row_bytes, gm, xcd, gn, _wlv, _elgk, False, False, out_fp16, False)
-                entry = _MXFP4_AT_CACHE.get(at_key)
-                if entry is None:
-                    # has_bias intentionally omitted (defaults False): the timed racer
-                    # never fuses bias -- it only ranks tile configs, all bias-agnostic.
-                    raw, _ = _get_mxfp4_fused_launch(
-                        K,
-                        gm,
-                        xcd,
-                        gn,
-                        _wlv,
-                        _elgk,
-                        coop=False,
-                        out_fp16=out_fp16,
-                        n_tail=N % 256,
-                        k_real=k_real,
-                        row_bytes=row_bytes,
-                        mn=_mxfp4_mn_specialise(M, N),
-                    )
-                    entry = [raw, compile_with_scratch_out(raw, args)]
-                    _MXFP4_AT_CACHE[at_key] = entry
-                compiled_cands.append(((gm, gn, xcd, _wlv, _elgk), entry[1]))
-            except Exception:  # noqa: BLE001 -- a bad config must not break the GEMM
-                continue
+    for gm, gn, xcd in _mxfp4_swizzle_candidates(M, N, K):
+        try:
+            at_key = (M, N, K, k_real, row_bytes, gm, xcd, gn, _wlv, _elgk, False, False, out_fp16, False)
+            entry = _MXFP4_AT_CACHE.get(at_key)
+            if entry is None:
+                # has_bias intentionally omitted (defaults False): the timed racer
+                # never fuses bias -- it only ranks tile configs, all bias-agnostic.
+                raw, _ = _get_mxfp4_fused_launch(
+                    K,
+                    gm,
+                    xcd,
+                    gn,
+                    _wlv,
+                    _elgk,
+                    coop=False,
+                    out_fp16=out_fp16,
+                    n_tail=N % 256,
+                    k_real=k_real,
+                    row_bytes=row_bytes,
+                    mn=_mxfp4_mn_specialise(M, N),
+                )
+                entry = [raw, compile_with_scratch_out(raw, args)]
+                _MXFP4_AT_CACHE[at_key] = entry
+            compiled_cands.append(((gm, gn, xcd, _wlv, _elgk), entry[1]))
+        except Exception:  # noqa: BLE001 -- a bad config must not break the GEMM
+            continue
     for _ in range(5):
         for _, compiled in compiled_cands:
             compiled(*args)
@@ -2378,14 +2383,12 @@ def _autotune_mxfp4_config(M, N, K, args, out_fp16=False, k_real=None, row_bytes
             e1.record()
             torch.cuda.synchronize()
             cand_t[cfg] = min(cand_t[cfg], e0.elapsed_time(e1))
-    _WL_MARGIN = 1.02
     best, best_t = None, float("inf")
     for cfg, t in cand_t.items():
-        _teff = t * _WL_MARGIN if cfg[3:5] != (10, 9) else t
-        if _teff < best_t:
-            best_t, best = _teff, cfg
+        if t < best_t:
+            best_t, best = t, cfg
     if best is None:
-        best = (*_mxfp4_nt_config(M, N, K), 10, 9)
+        best = (*_mxfp4_nt_config(M, N, K), 10, _MXFP4_DENSE_ELGK)
     # Time the {TACCW,COOP,both} epilogue twins against the plain winner, keep the fastest.
     best = (*best, False, False)  # append (taccw, coop) = (False, False)
     _try_var = best_t < float("inf")
@@ -2441,9 +2444,8 @@ def _autotune_mxfp4_config(M, N, K, args, out_fp16=False, k_real=None, row_bytes
                 for _i, (_, _, _vc) in enumerate(variants):
                     vt[_i] = min(vt[_i], _time(_vc))
             # Keep the fastest twin only if it beats the plain winner by > the noise floor.
-            # Unlike the wl-depth axis (needs a wide 1% guard), COOP/TACCW are stable mechanism
-            # swaps whose small wins are real and stack, so a tight 0.5% guard is safe (worst
-            # case: pick a noise-equal twin -> no regression).
+            # COOP/TACCW are stable mechanism swaps whose small wins are real and stack, so a
+            # tight guard (the 0.995 below) is safe (worst case: pick a noise-equal twin -> no regression).
             _bi, _bt = -1, df_t * 0.995
             for _i in range(len(variants)):
                 if vt[_i] < _bt:
@@ -2958,7 +2960,7 @@ def gemm_mxfp4_flydsl_kernel(
         return _tune_args()[2]
 
     def _exec_plain(target=None, accum=False):
-        # default one-WG-per-tile path (autotuned swizzle / pipe depth / scale-load / wide store).
+        # default one-WG-per-tile path (autotuned swizzle / scale-load / wide store).
         target = out if target is None else target
         # The racer keys on the padded extent: keying on the true K would miss on every padded launch.
         cfg = _MXFP4_CFG_CACHE.get((M, N, Kw, _row_b, out_fp16))
@@ -3035,7 +3037,7 @@ def gemm_mxfp4_flydsl_kernel(
             xcd,
             gn,
             10,
-            9,
+            _MXFP4_DENSE_ELGK,
             ksplit=ksplit,
             out_fp16=out_fp16,
             n_tail=N % 256,
@@ -3044,7 +3046,7 @@ def gemm_mxfp4_flydsl_kernel(
             # unreduced partials, so bias can only be correct once, after the host reduce
             # below -- never inside the per-split kernel launch.
         )
-        sk_key = (M, N, K, _row_b, gm, xcd, gn, 10, 9, ksplit, out_fp16)
+        sk_key = (M, N, K, _row_b, gm, xcd, gn, 10, _MXFP4_DENSE_ELGK, ksplit, out_fp16)
         entry = _MXFP4_AT_CACHE.get(sk_key)
         if entry is None:
             entry = [launch, None]
