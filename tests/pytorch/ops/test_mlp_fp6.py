@@ -12,6 +12,13 @@ checked is the composition: which packer writes which operand in which layout, w
 the fused chain equals the unfused ``gemm_fp6`` -> bias -> GELU -> ``gemm_fp6`` chain it replaces. Kernel tests need
 gfx950 and skip elsewhere: the fused op against that unfused chain at real Flux shapes, error ratios against an
 fp32 reference for the output and every gradient.
+
+``fuse_bgrad_accum_pattern="megatron"`` (the weight and fc1 bias gradients go to ``main_grad``) is tested the same
+way: on the host that the gradients land in the buffers as the default path returns them, added (beta = 1) or stored
+(beta = 0), that each op argument has its fake, and that bad operands are refused; on gfx950 that the output, the
+input gradient and every ``main_grad`` are bit-identical to a reference composition, ported below as Primus's Megatron
+MXFP6 extension composes the block (its MLP Function with the weight-gradient and bias-gradient helpers) from the same
+Turbo packers and GEMMs, including a second microbatch accumulating on the first.
 """
 
 import importlib
@@ -21,12 +28,20 @@ import torch
 import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+import primus_turbo.common.envs as envs
+from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import BackendType
-from primus_turbo.pytorch.core.low_precision import Float6QuantConfig, Format
+from primus_turbo.pytorch.core.low_precision import (
+    Float6QuantConfig,
+    Format,
+    ScalingGranularity,
+)
 from primus_turbo.pytorch.core.utils import is_gfx950
 from primus_turbo.pytorch.kernels.gemm import mlp_fp6_impl as impl
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     Mxfp6Plan,
+    gemm_fp6_impl,
+    gemm_fp6_out_impl,
     mxfp6_linear_plan,
     mxfp6_pack_role,
 )
@@ -34,6 +49,8 @@ from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     MXFP6Prologue,
     mxfp6_col_sum_rows,
     mxfp6_pack_sizes,
+    quantize_mxfp6_dual,
+    quantize_mxfp6_fused_dual,
 )
 from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6
 from primus_turbo.pytorch.ops.mlp_fp6 import mlp_fp6
@@ -73,8 +90,8 @@ def _register_cpu_kernels():
         return impl._mlp_fp6_fwd(x, w1, b1, w2, fc1_layouts, fc2_layouts, want_grad, default_backend)
 
     def bwd(*args):
-        # the dispatcher passes the arguments positionally and may leave off a trailing default (default_backend)
-        return impl._mlp_fp6_bwd(*args, *(None,) * (16 - len(args)))
+        # the dispatcher passes the arguments positionally and may leave off trailing defaults (the body has them too)
+        return impl._mlp_fp6_bwd(*args)
 
     impl.mlp_fp6_fwd_impl.register_kernel("cpu")(fwd)
     impl.mlp_fp6_bwd_impl.register_kernel("cpu")(bwd)
@@ -89,7 +106,7 @@ _register_cpu_kernels()
 
 class _Stubs:
     """Stand-ins for ``quantize_mxfp6_dual`` / ``quantize_mxfp6_row`` / ``quantize_mxfp6_fused_dual`` /
-    ``gemm_fp6_impl``, logging each call. ``real=True``: AITER-layout reference packs and a dequantised GEMM, whose
+    ``gemm_fp6_impl`` / ``gemm_fp6_out_impl``, logging each call. ``real=True``: AITER-layout reference packs and a dequantised GEMM, whose
     results are those of the kernels (up to the GEMM's rounding). ``real=False``: zero blobs of exactly the sizes
     each layout has, and a GEMM that checks its operands are the sizes ``layout`` reads, so a pack written in the
     wrong layout, or saved or routed to the wrong GEMM, fails there."""
@@ -151,6 +168,9 @@ class _Stubs:
         default_backend=None,
     ):
         self.log.append(("gemm", (m, n, k), layout, default_backend))
+        return self._gemm(a, a_s, b, b_s, m, n, k, out_dtype, layout)
+
+    def _gemm(self, a, a_s, b, b_s, m, n, k, out_dtype, layout):
         if self.real:
             out = dequantize_mxfp6_ref(a, a_s, m, k) @ dequantize_mxfp6_ref(b, b_s, n, k).T
             return out.to(out_dtype)
@@ -163,11 +183,42 @@ class _Stubs:
             )
         return torch.zeros((m, n), dtype=out_dtype)
 
+    def out_gemm(
+        self,
+        a,
+        a_s,
+        b,
+        b_s,
+        out,
+        m,
+        n,
+        k,
+        granularity,
+        bias=None,
+        record_ownership=False,
+        layout="aiter",
+        default_backend=None,
+    ):
+        """``gemm_fp6_out_impl``: the GEMM stored into ``out`` with beta = 0, reported as overwritten on request."""
+        self.log.append(("out_gemm", (m, n, k), layout, record_ownership))
+        out.copy_(self._gemm(a, a_s, b, b_s, m, n, k, out.dtype, layout))
+        if record_ownership:
+            grad_ownership.record_overwrite(out)
+
 
 def _install(monkeypatch, real: bool) -> _Stubs:
     stubs = _Stubs(real)
     for module, names in (
-        (impl, ("quantize_mxfp6_dual", "quantize_mxfp6_row", "quantize_mxfp6_fused_dual", "gemm_fp6_impl")),
+        (
+            impl,
+            (
+                "quantize_mxfp6_dual",
+                "quantize_mxfp6_row",
+                "quantize_mxfp6_fused_dual",
+                "gemm_fp6_impl",
+                "gemm_fp6_out_impl",
+            ),
+        ),
         (OPS_GEMM, ("quantize_mxfp6_dual", "gemm_fp6_impl")),
     ):
         for name in names:
@@ -176,6 +227,7 @@ def _install(monkeypatch, real: bool) -> _Stubs:
                 "quantize_mxfp6_row": stubs.row,
                 "quantize_mxfp6_fused_dual": stubs.fused,
                 "gemm_fp6_impl": stubs.gemm,
+                "gemm_fp6_out_impl": stubs.out_gemm,
             }[name]
             monkeypatch.setattr(module, name, stub)
     for module in (OPS_MLP, OPS_GEMM):
@@ -377,6 +429,35 @@ def test_fakes_match_the_bodies(monkeypatch, plans, want_grad):
         assert real_bwd[2].shape == ((F_,) if want_b1_grad else (0,))
 
 
+@pytest.mark.parametrize("plans", PLANS)
+@pytest.mark.parametrize(
+    "fused", [(True, True, True), (True, False, False), (False, True, False), (False, False, True)]
+)
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_fakes_cover_the_main_grad_arguments(monkeypatch, overwrite_switch, plans, fused, overwrite):
+    """With a ``main_grad`` given for any of w1, w2 and b1 (stored or added into), the backward op's fake returns the
+    shapes and dtypes its body does: the gradient of a given buffer is empty, the others are what they were."""
+    _install(monkeypatch, real=False)
+    p1, p2 = plans
+    l1, l2 = impl.join_mlp_fp6_layouts(p1), impl.join_mlp_fp6_layouts(p2)
+    x, w1, b1, w2, _ = _operands(M, K, F_, H, b2=False, requires_grad=False)
+    real_fwd = torch.ops.primus_turbo.mlp_fp6_fwd_impl(x, w1, b1, w2, l1, l2, True, None)
+    buffers = [torch.zeros(t.shape, dtype=BF16) if on else None for t, on in zip((w1, w2, b1), fused)]
+    args = (torch.randn(M, H).to(BF16), *real_fwd[1:], b1, l1, l2, K, True, None, *buffers, *(overwrite,) * 3)
+
+    real_bwd = torch.ops.primus_turbo.mlp_fp6_bwd_impl(*args)
+    with FakeTensorMode() as mode:
+        fake_bwd = torch.ops.primus_turbo.mlp_fp6_bwd_impl(
+            *(mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args)
+        )
+    assert [(t.shape, t.dtype) for t in fake_bwd] == [(t.shape, t.dtype) for t in real_bwd]
+    grad_x, grad_w1, grad_b1, grad_w2 = real_bwd
+    assert grad_x.shape == (M, K)
+    assert grad_w1.shape == ((0,) if fused[0] else (F_, K))
+    assert grad_w2.shape == ((0,) if fused[1] else (H, F_))
+    assert grad_b1.shape == ((0,) if fused[2] else (F_,))
+
+
 # ── validation ────────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -447,6 +528,257 @@ def test_bodies_refuse_malformed_layout_strings():
     x, w1, b1, w2, _ = _good()
     with pytest.raises(ValueError, match="fwd,dgrad,wgrad"):
         impl._mlp_fp6_fwd(x, w1, b1, w2, "aiter", "aiter,aiter,aiter", False, None)
+
+
+# ── gradients into main_grad (fuse_bgrad_accum_pattern="megatron") ─────────────────────────────────────────────
+
+SWITCH = "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT"
+
+
+@pytest.fixture
+def overwrite_switch(monkeypatch):
+    """Sets ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`` (which the process reads once) for one test, and clears the
+    ownership log around it. No CUDA graph is being captured (asking needs a device, which the host tests lack)."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    def set_switch(on: bool):
+        monkeypatch.setenv(SWITCH, "1" if on else "0")
+        envs.reset_cache(SWITCH)
+
+    grad_ownership.begin_step()
+    grad_ownership.begin_step()
+    yield set_switch
+    monkeypatch.delenv(SWITCH, raising=False)
+    envs.reset_cache(SWITCH)
+    grad_ownership.begin_step()
+    grad_ownership.begin_step()
+
+
+def _with_main_grads(tensors, dtype=BF16, poison=False):
+    """Give each tensor of ``tensors`` that requires a gradient the ``main_grad`` and the ``grad_added_to_main_grad``
+    flag Megatron's distributed optimizer sets up: random contents (so an add shows), or NaN (``poison``, so an element
+    a store misses shows)."""
+    for t in tensors:
+        if t is not None and t.requires_grad:
+            t.main_grad = (
+                torch.full(t.shape, float("nan"), dtype=dtype)
+                if poison
+                else (torch.randn(t.shape) * 0.1).to(dtype)
+            )
+            t.grad_added_to_main_grad = False
+    return tensors
+
+
+def _slice_of(t):
+    return (t.data_ptr(), t.numel(), t.dtype)
+
+
+def _run_pair(ops, grad_out, config=AITER_CFG, main_dtype=BF16, poison=False):
+    """The default path on a copy of ``ops`` (gradients returned) and the Megatron path on another (gradients in
+    ``main_grad``, which starts as ``priors``); returns ``(ref_out, got_out, ref_ops, got_ops, priors)``."""
+    ref_ops = _clone(*ops)
+    ref_out = mlp_fp6(*ref_ops, config=config)
+    ref_out.backward(grad_out)
+    got_ops = _clone(*ops)
+    _with_main_grads(got_ops[1:4], main_dtype, poison)
+    priors = [None if t is None or not hasattr(t, "main_grad") else t.main_grad.clone() for t in got_ops]
+    got_out = mlp_fp6(*got_ops, config=config, fuse_bgrad_accum_pattern="megatron")
+    got_out.backward(grad_out)
+    return ref_out, got_out, ref_ops, got_ops, priors
+
+
+@pytest.mark.parametrize("main_dtype", [BF16, torch.float32])
+@pytest.mark.parametrize("with_b1", [True, False])
+def test_megatron_pattern_adds_the_gradients_into_main_grad(
+    monkeypatch, overwrite_switch, main_dtype, with_b1
+):
+    """Without the overwrite switch every gradient the default path returns is added into its ``main_grad`` (beta = 1,
+    in the buffer's dtype); autograd gets a placeholder for it, ``grad_added_to_main_grad`` is set, and ``x`` and
+    ``b2`` (not fused) get their gradients as before."""
+    _install(monkeypatch, real=True)
+    overwrite_switch(False)
+    torch.manual_seed(11)
+    ops = _operands(256, 256, 512, 256, b1=with_b1)
+    grad_out = torch.randn(256, 256).to(BF16)
+
+    ref_out, got_out, ref_ops, got_ops, priors = _run_pair(ops, grad_out, main_dtype=main_dtype)
+
+    assert torch.equal(got_out, ref_out)
+    for name, ref, got, prior in zip(("x", "w1", "b1", "w2", "b2"), ref_ops, got_ops, priors):
+        if ref is None:
+            continue
+        if name in ("x", "b2"):
+            assert torch.equal(got.grad, ref.grad), name
+            continue
+        assert got.grad_added_to_main_grad, name
+        assert got.grad.shape == got.shape  # the placeholder: never read
+        assert got.main_grad.dtype == main_dtype
+        assert torch.equal(got.main_grad, prior.add_(ref.grad)), name
+    assert not grad_ownership.begin_step()  # nothing was stored with beta = 0
+
+
+@pytest.mark.parametrize("main_dtype", [BF16, torch.float32])
+def test_megatron_pattern_overwrite_switch(monkeypatch, overwrite_switch, main_dtype):
+    """With the switch and a bf16 ``main_grad`` the gradients are stored with beta = 0 (a NaN-poisoned buffer comes
+    back finite and equal to the returned gradient) and each slice is reported as overwritten; an fp32 ``main_grad``
+    still takes the add."""
+    _install(monkeypatch, real=True)
+    overwrite_switch(True)
+    torch.manual_seed(12)
+    ops = _operands(256, 256, 512, 256)
+    grad_out = torch.randn(256, 256).to(BF16)
+
+    ref_out, got_out, ref_ops, got_ops, priors = _run_pair(
+        ops, grad_out, main_dtype=main_dtype, poison=main_dtype == BF16
+    )
+    assert torch.equal(got_out, ref_out)
+    if main_dtype == BF16:
+        for name, ref, got in zip(("x", "w1", "b1", "w2", "b2"), ref_ops, got_ops):
+            if name in ("w1", "b1", "w2"):
+                assert torch.isfinite(got.main_grad).all(), name
+                assert torch.equal(got.main_grad, ref.grad), name
+        owned = {_slice_of(t.main_grad) for t in got_ops[1:4]}
+        assert grad_ownership.begin_step() == owned
+    else:
+        for name, ref, got, prior in zip(("x", "w1", "b1", "w2", "b2"), ref_ops, got_ops, priors):
+            if name in ("w1", "b1", "w2"):
+                assert torch.equal(got.main_grad, prior.add_(ref.grad)), name
+        assert not grad_ownership.begin_step()
+
+
+def test_megatron_pattern_second_microbatch_accumulates(monkeypatch, overwrite_switch):
+    """Two backward passes through the same buffers sum their gradients (the second is beta = 1 on the first)."""
+    _install(monkeypatch, real=True)
+    overwrite_switch(False)
+    torch.manual_seed(13)
+    ops = _operands(256, 256, 512, 256)
+    grads = [torch.randn(256, 256).to(BF16) for _ in range(2)]
+    ref_ops = _clone(*ops)
+    for g in grads:
+        mlp_fp6(*ref_ops, config=AITER_CFG).backward(g)
+    got_ops = _with_main_grads(_clone(*ops)[1:4], poison=False)
+    for t in got_ops:
+        t.main_grad.zero_()
+    x, (w1, b1, w2), b2 = ops[0].detach().clone(), got_ops, ops[4]
+    for g in grads:
+        mlp_fp6(x, w1, b1, w2, b2, config=AITER_CFG, fuse_bgrad_accum_pattern="megatron").backward(g)
+    for ref, got in zip((ref_ops[1], ref_ops[2], ref_ops[3]), got_ops):
+        assert torch.equal(got.main_grad, ref.grad)
+
+
+def test_default_path_leaves_main_grad_alone(monkeypatch, overwrite_switch):
+    """Without the pattern the gradients are returned as always, and a ``main_grad`` on the weights is not touched
+    (nor ``grad_added_to_main_grad`` set), the overwrite switch notwithstanding."""
+    _install(monkeypatch, real=True)
+    overwrite_switch(True)
+    torch.manual_seed(14)
+    ops = _operands(256, 256, 512, 256)[:4] + (None,)
+    _with_main_grads(ops[1:4], poison=True)
+    mlp_fp6(*ops, config=AITER_CFG, fuse_bgrad_accum_pattern=None).backward(torch.randn(256, 256).to(BF16))
+    for t in ops[1:4]:
+        assert torch.isnan(t.main_grad).all() and not t.grad_added_to_main_grad  # the poison is still there
+        assert torch.isfinite(t.grad).all()  # the gradient came back instead
+    assert not grad_ownership.begin_step()
+
+
+def test_megatron_pattern_only_for_the_gradients_asked_for(monkeypatch, overwrite_switch):
+    """A parameter that does not require a gradient needs no ``main_grad`` and gets none; no-grad forwards claim
+    nothing."""
+    _install(monkeypatch, real=True)
+    overwrite_switch(False)
+    torch.manual_seed(15)
+    x, w1, b1, w2, b2 = _operands(256, 256, 512, 256)
+    b1.requires_grad_(False)
+    _with_main_grads((w1, w2))  # b1 has none
+    mlp_fp6(x, w1, b1, w2, b2, config=AITER_CFG, fuse_bgrad_accum_pattern="megatron").backward(
+        torch.randn(256, 256).to(BF16)
+    )
+    assert w1.grad_added_to_main_grad and w2.grad_added_to_main_grad and not hasattr(b1, "main_grad")
+    assert b1.grad is None and x.grad is not None
+
+    w1.grad_added_to_main_grad = False
+    before = w1.main_grad.clone()
+    with torch.no_grad():
+        mlp_fp6(x, w1, b1, w2, b2, config=AITER_CFG, fuse_bgrad_accum_pattern="megatron")
+    assert not w1.grad_added_to_main_grad and torch.equal(w1.main_grad, before)
+
+
+@pytest.mark.parametrize("plans", PLANS)
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_main_grad_stores_follow_the_plans(monkeypatch, overwrite_switch, plans, overwrite):
+    """Each weight gradient runs the wgrad GEMM of its linear's plan, in the layout it reads: ``gemm_fp6_out_impl``
+    storing into the buffer (and reporting it) with the switch, ``gemm_fp6_impl`` then an add without; the other
+    four GEMMs are those of the default path."""
+    stubs = _install(monkeypatch, real=False)
+    overwrite_switch(overwrite)
+    p1, p2 = plans
+    monkeypatch.setattr(OPS_MLP, "mxfp6_linear_plan", lambda m, n, k, **kw: p1 if (n, k) == (F_, K) else p2)
+    config = Float6QuantConfig(operand_layout="aiter", default_backend=BackendType.FLYDSL_HYBRID)
+    db = BackendType.FLYDSL_HYBRID.value
+    ops = _operands(M, K, F_, H, b2=False)
+    _with_main_grads(ops[1:4])
+    mlp_fp6(*ops, config=config, fuse_bgrad_accum_pattern="megatron").backward(torch.zeros(M, H, dtype=BF16))
+
+    wgrads = [
+        e for e in stubs.log if e[0] == "out_gemm" or (e[0] == "gemm" and e[1] in ((H, F_, M), (F_, K, M)))
+    ]
+    if overwrite:
+        assert wgrads == [("out_gemm", (H, F_, M), p2.wgrad, True), ("out_gemm", (F_, K, M), p1.wgrad, True)]
+    else:
+        assert wgrads == [("gemm", (H, F_, M), p2.wgrad, db), ("gemm", (F_, K, M), p1.wgrad, db)]
+    assert sum(e[0] == "gemm" for e in stubs.log) == 6 - 2 * overwrite  # fwd 2, dgrad 2 and the wgrads' adds
+    expect_owned = {_slice_of(t.main_grad) for t in ops[1:4]} if overwrite else set()
+    assert grad_ownership.begin_step() == expect_owned
+
+
+@pytest.mark.parametrize("wgrad", ["aiter", "tilescale", "fp4"])
+def test_overwrite_needs_an_aligned_buffer_off_aiters_layout(monkeypatch, overwrite_switch, wgrad):
+    """``gemm_fp6``'s rule: off AITER's layout the store needs a 16-byte aligned ``main_grad`` (a view at an odd offset
+    takes the add), on AITER's any contiguous bf16 one."""
+    stubs = _install(monkeypatch, real=False)
+    overwrite_switch(True)
+    plan = _plan("aiter", "aiter", wgrad)
+    monkeypatch.setattr(OPS_MLP, "mxfp6_linear_plan", lambda m, n, k, **kw: plan)
+    x, w1, b1, w2, _ = _operands(M, K, F_, H, b2=False)
+    base = torch.zeros(F_ * K + 8, dtype=BF16)
+    w1.main_grad, w1.grad_added_to_main_grad = (
+        base[1 : 1 + F_ * K].view(F_, K),
+        False,
+    )  # 2 bytes off alignment
+    assert w1.main_grad.data_ptr() % 16 != 0
+    _with_main_grads((w2, b1))
+    mlp_fp6(x, w1, b1, w2, config=AITER_CFG, fuse_bgrad_accum_pattern="megatron").backward(
+        torch.zeros(M, H, dtype=BF16)
+    )
+    w1_gemm = next(e for e in stubs.log if e[1] == (F_, K, M))
+    assert (w1_gemm[0] == "out_gemm") == (wgrad == "aiter")
+
+
+def test_megatron_pattern_refuses_bad_operands(monkeypatch):
+    _install(monkeypatch, real=False)
+    x, w1, b1, w2, b2 = _good()
+    x, w1, b1, w2, b2 = (t.requires_grad_(True) for t in (x, w1, b1, w2, b2))
+    with pytest.raises(ValueError, match="fuse_bgrad_accum_pattern must be None or 'megatron', got 'te'"):
+        mlp_fp6(x, w1, b1, w2, b2, config=AITER_CFG, fuse_bgrad_accum_pattern="te")
+    with pytest.raises(ValueError, match="fuse_bgrad_accum_pattern must be None or 'megatron'"):
+        with torch.no_grad():  # refused before the grad mode is looked at
+            mlp_fp6(x, w1, b1, w2, b2, config=AITER_CFG, fuse_bgrad_accum_pattern="")
+
+    pattern = dict(config=AITER_CFG, fuse_bgrad_accum_pattern="megatron")
+    with pytest.raises(AssertionError, match="grad_added_to_main_grad"):
+        mlp_fp6(x, w1, b1, w2, b2, **pattern)  # no main_grad machinery at all
+    for t in (w1, b1, w2):
+        t.grad_added_to_main_grad = False
+    with pytest.raises(AssertionError, match="main_grad must be set up"):
+        mlp_fp6(x, w1, b1, w2, b2, **pattern)  # flag set, buffer missing
+    w1.main_grad, b1.main_grad, w2.main_grad = (torch.zeros(t.shape, dtype=BF16) for t in (w1, b1, w2))
+    b1.main_grad = torch.zeros(b1.shape[0] + 256, dtype=BF16)
+    with pytest.raises(AssertionError, match="same shape"):
+        mlp_fp6(x, w1, b1, w2, b2, **pattern)
+    b1.main_grad = torch.zeros(b1.shape, dtype=BF16)
+    w2.main_grad = torch.zeros(w2.shape, dtype=BF16, device="meta")
+    with pytest.raises(ValueError, match=r"w2.main_grad must be on w2's device cpu"):
+        mlp_fp6(x, w1, b1, w2, b2, **pattern)
 
 
 # ── kernels (gfx950) ───────────────────────────────────────────────────────────────────────────────────────────
@@ -593,3 +925,294 @@ def test_torch_compile_forward_and_backward():
         ("out", "x", "w1", "b1", "w2", "b2"), (eager_out, *eager_grads), (comp_out, *comp_grads)
     ):
         assert relative_error(e, c) < 1e-2, name
+
+
+# ── A reference composition for the main_grad path (gfx950) ───────────────────────────────────────────────────
+
+# The composition Primus's Megatron MXFP6 extension uses for this block (its MLP Function with the weight-gradient and
+# bias-gradient helpers), call for call on the Turbo packers and GEMMs, with its per-weight modes as explicit
+# arguments. The layouts of the six GEMMs come from the linears' plans (``mxfp6_linear_plan``), which is what the
+# extension asks Turbo for GEMM by GEMM. Only what the test needs: a 2-D input, the layouts and the backend as
+# arguments, no no-grad path.
+_RETURN, _ACCUMULATE, _OVERWRITE = 0, 1, 2  # returned, added into main_grad, stored into it
+_GRAN = ScalingGranularity.MX_BLOCKWISE.value
+
+
+def _ref_wgrad(mode, weight, g_col, g_col_s, a_col, a_col_s, n, k, m, layout, backend):
+    """The reference's wgrad helper: the weight gradient ``[N, K] = g^T @ a`` returned, stored into
+    ``weight.main_grad`` with beta = 0 (and reported to the ownership log), or added into it."""
+    if mode == _RETURN:
+        return gemm_fp6_impl(
+            g_col, g_col_s, a_col, a_col_s, n, k, m, BF16, _GRAN, layout=layout, default_backend=backend
+        )
+    main_grad = weight.main_grad
+    if mode == _OVERWRITE:
+        gemm_fp6_out_impl(
+            g_col,
+            g_col_s,
+            a_col,
+            a_col_s,
+            main_grad,
+            n,
+            k,
+            m,
+            _GRAN,
+            None,
+            True,
+            layout=layout,
+            default_backend=backend,
+        )
+    else:
+        main_grad.add_(
+            gemm_fp6_impl(
+                g_col, g_col_s, a_col, a_col_s, n, k, m, BF16, _GRAN, layout=layout, default_backend=backend
+            )
+        )
+    return torch.empty_like(weight)
+
+
+def _ref_small_grad(mode, param, partial):
+    """The reference's bias helper: ``partial.sum(0)`` returned, copied into ``main_grad`` or added to it."""
+    if mode == _RETURN:
+        return partial.sum(0).to(BF16)
+    main_grad = param.main_grad
+    if mode == _OVERWRITE:
+        main_grad.copy_(partial.sum(0).to(main_grad.dtype))
+    else:
+        main_grad.add_(partial.sum(0).to(param.dtype))
+    return torch.empty_like(param)
+
+
+class _MegatronMLPReference(torch.autograd.Function):
+    """The reference MLP Function on a 2-D input: fc1 GEMM, the bias and GELU folded into the packer of fc2's
+    operand, fc2 GEMM; backward with ``y1`` and the column packs saved."""
+
+    @staticmethod
+    def forward(ctx, x, w1, b1, w2, fc1, fc2, w1_mode, w2_mode, b1_mode, backend):
+        (f1, d1, g1), (f2, d2, g2) = fc1, fc2  # each linear's (forward, dgrad, wgrad) GEMM layouts
+        role = mxfp6_pack_role
+        m, k = x.shape
+        f, h = w1.shape[0], w2.shape[0]
+        x_row, x_row_s, x_col, x_col_s = quantize_mxfp6_dual(x, role(f1, True), role(g1, False))
+        w1_row, w1_row_s, w1_col, w1_col_s = quantize_mxfp6_dual(w1, role(f1, False), role(d1, False))
+        y1 = gemm_fp6_impl(
+            x_row, x_row_s, w1_row, w1_row_s, m, f, k, BF16, _GRAN, None, layout=f1, default_backend=backend
+        )
+        a_row, a_row_s, a_col, a_col_s, _ = quantize_mxfp6_fused_dual(
+            y1, None, b1, MXFP6Prologue.BIAS_GELU, False, role(f2, True), role(g2, False)
+        )
+        w2_row, w2_row_s, w2_col, w2_col_s = quantize_mxfp6_dual(w2, role(f2, False), role(d2, False))
+        out = gemm_fp6_impl(
+            a_row, a_row_s, w2_row, w2_row_s, m, h, f, BF16, _GRAN, None, layout=f2, default_backend=backend
+        )
+        blobs = (x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s)
+        ctx.save_for_backward(y1, *blobs, b1, w1, w2)
+        ctx.cfg = (fc1, fc2, (w1_mode, w2_mode, b1_mode), (m, k, f, h), backend)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        y1, *rest = ctx.saved_tensors
+        blobs, (b1, w1, w2) = rest[:8], rest[8:]
+        x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s = blobs
+        (_, d1, g1), (_, d2, g2) = ctx.cfg[0], ctx.cfg[1]
+        w1_mode, w2_mode, b1_mode = ctx.cfg[2]
+        m, k, f, h = ctx.cfg[3]
+        backend = ctx.cfg[4]
+        role = mxfp6_pack_role
+        g2_row, g2_row_s, g2_col, g2_col_s = quantize_mxfp6_dual(
+            grad_out.contiguous(), role(d2, True), role(g2, True)
+        )
+        grad_act = gemm_fp6_impl(
+            g2_row, g2_row_s, w2_col, w2_col_s, m, f, h, BF16, _GRAN, layout=d2, default_backend=backend
+        )
+        grad_w2 = _ref_wgrad(w2_mode, w2, g2_col, g2_col_s, a_col, a_col_s, h, f, m, g2, backend)
+        g1_row, g1_row_s, g1_col, g1_col_s, b1_sum = quantize_mxfp6_fused_dual(
+            y1, grad_act, b1, MXFP6Prologue.BIAS_GELU_BACKWARD, True, role(d1, True), role(g1, True)
+        )
+        grad_x = gemm_fp6_impl(
+            g1_row, g1_row_s, w1_col, w1_col_s, m, k, f, BF16, _GRAN, layout=d1, default_backend=backend
+        )
+        grad_w1 = _ref_wgrad(w1_mode, w1, g1_col, g1_col_s, x_col, x_col_s, f, k, m, g1, backend)
+        grad_b1 = _ref_small_grad(b1_mode, b1, b1_sum)
+        return grad_x, grad_w1, grad_b1, grad_w2, None, None, None, None, None, None
+
+
+def _megatron_reference(x, w1, b1, w2, b2, config, mode):
+    """The reference composition on the layouts ``config`` plans for fc1 and fc2 (``mode``: ``_RETURN``,
+    ``_ACCUMULATE`` or ``_OVERWRITE``, for the two weights and fc1's bias alike); fc2's bias is added by the caller."""
+    m, k = x.shape
+    f, h = w1.shape[0], w2.shape[0]
+    fc1 = mxfp6_linear_plan(m, f, k, trans_a=False, trans_b=True, config=config, device=x.device)
+    fc2 = mxfp6_linear_plan(m, h, f, trans_a=False, trans_b=True, config=config, device=x.device)
+    backend = None if config.default_backend is None else config.default_backend.value
+    out = _MegatronMLPReference.apply(
+        x, w1, b1, w2, tuple(fc1[:3]), tuple(fc2[:3]), mode, mode, mode, backend
+    )
+    return out if b2 is None else out + b2
+
+
+def _gpu_operands(shape, seed):
+    """``(x, w1, b1, w2, b2)`` bf16 on the GPU as the error test builds them, and a gradient for the output."""
+    m, k, f, h = shape
+    torch.manual_seed(seed)
+
+    def make(*dims, scale=1.0):
+        return (torch.randn(dims, device="cuda") * scale).to(BF16)
+
+    ops = (
+        make(m, k),
+        make(f, k, scale=k**-0.5),
+        make(f, scale=0.5),
+        make(h, f, scale=f**-0.5),
+        make(h, scale=0.5),
+    )
+    return tuple(t.requires_grad_(True) for t in ops), [make(m, h) for _ in range(2)]
+
+
+@requires_gfx950
+@pytest.mark.parametrize("config_name", list(KERNEL_CONFIGS))
+@pytest.mark.parametrize("shape", KERNEL_SHAPES)
+def test_default_path_is_bit_identical_to_the_megatron_composition(config_name, shape):
+    """Without the pattern ``mlp_fp6`` returns the output and every gradient bit for bit as the reference composition
+    does when it returns them: the op is that composition, with the packers' column sums for fc1's
+    bias gradient."""
+    config = KERNEL_CONFIGS[config_name]
+    ops, grads = _gpu_operands(shape, seed=21)
+
+    def run(fn):
+        leaves = _clone(*ops)
+        out = fn(*leaves)
+        out.backward(grads[0])
+        torch.cuda.synchronize()
+        return out.detach(), [t.grad for t in leaves]
+
+    got_out, got_grads = run(lambda *a: mlp_fp6(*a, config=config))
+    ref_out, ref_grads = run(lambda *a: _megatron_reference(*a, config, _RETURN))
+    assert torch.equal(got_out, ref_out)
+    for name, ref, got in zip(("x", "w1", "b1", "w2", "b2"), ref_grads, got_grads):
+        assert torch.equal(got, ref), name
+
+
+MAIN_GRAD_MODES = [
+    pytest.param(BF16, False, id="accumulate_bf16"),
+    pytest.param(torch.float32, False, id="accumulate_fp32"),
+    pytest.param(BF16, True, id="overwrite_bf16"),
+]
+
+
+@requires_gfx950
+@pytest.mark.parametrize("main_dtype, overwrite", MAIN_GRAD_MODES)
+@pytest.mark.parametrize("config_name", ["mxfp6_bwd", "recipe"])
+@pytest.mark.parametrize("shape", KERNEL_SHAPES)
+def test_main_grad_is_bit_identical_to_the_megatron_function(
+    shape, config_name, main_dtype, overwrite, monkeypatch
+):
+    """``fuse_bgrad_accum_pattern="megatron"`` against the reference Function on identical inputs and identical starting
+    ``main_grad``s: the output, ``x``'s gradient and the ``main_grad`` of w1, w2 and b1 are bit-identical after each of
+    two microbatches (beta = 1 on a non-zero buffer, fp32 or bf16), or after the single store of the overwrite mode
+    (a NaN-poisoned bf16 buffer), whose slices are reported to the ownership log."""
+    config = KERNEL_CONFIGS[config_name]
+    monkeypatch.setenv(SWITCH, "1" if overwrite else "0")
+    envs.reset_cache(SWITCH)
+    grad_ownership.begin_step()
+    grad_ownership.begin_step()
+    try:
+        ops, grads = _gpu_operands(shape, seed=22)
+        steps = grads[:1] if overwrite else grads
+        mode = _OVERWRITE if overwrite else _ACCUMULATE
+
+        def setup():
+            leaves = _clone(*ops)
+            for t in leaves[1:4]:
+                g = torch.Generator(device="cuda").manual_seed(5)  # the same prior in both copies
+                t.main_grad = (
+                    torch.full(t.shape, float("nan"), dtype=main_dtype, device="cuda")
+                    if overwrite
+                    else (torch.randn(t.shape, device="cuda", generator=g) * 0.1).to(main_dtype)
+                )
+                t.grad_added_to_main_grad = False
+            return leaves
+
+        ref_ops, got_ops = setup(), setup()
+        for step, g_out in enumerate(steps):
+            ref_out = _megatron_reference(*ref_ops, config, mode)
+            ref_out.backward(g_out)
+            ref_written = grad_ownership.begin_step()
+            got_out = mlp_fp6(*got_ops, config=config, fuse_bgrad_accum_pattern="megatron")
+            got_out.backward(g_out)
+            got_written = grad_ownership.begin_step()
+            torch.cuda.synchronize()
+
+            assert torch.equal(got_out, ref_out), f"output, microbatch {step}"
+            assert torch.equal(got_ops[0].grad, ref_ops[0].grad), f"x gradient, microbatch {step}"
+            assert torch.equal(got_ops[4].grad, ref_ops[4].grad), f"b2 gradient, microbatch {step}"
+            for name, ref, got in zip(("w1", "b1", "w2"), ref_ops[1:4], got_ops[1:4]):
+                assert got.main_grad.dtype == main_dtype
+                assert torch.isfinite(got.main_grad.float()).all(), name
+                assert torch.equal(got.main_grad, ref.main_grad), f"{name}.main_grad, microbatch {step}"
+                assert got.grad_added_to_main_grad, name
+            owned = {_slice_of(t.main_grad) for t in got_ops[1:4]} if overwrite else set()
+            assert got_written == owned
+            # the reference Function records the weights' stores; fc1's bias is left to the framework's DDP hook
+            assert ref_written == ({_slice_of(t.main_grad) for t in ref_ops[1:4:2]} if overwrite else set())
+    finally:
+        monkeypatch.delenv(SWITCH, raising=False)
+        envs.reset_cache(SWITCH)
+
+
+@requires_gfx950
+def test_main_grad_ops_fake_matches_real():
+    """The backward op's fake against its body on the GPU with all three buffers, accumulated and stored."""
+    m, k, f, h = 512, 1024, 2048, 1024
+    config = KERNEL_CONFIGS["mxfp6_bwd"]
+    plan1 = mxfp6_linear_plan(m, f, k, trans_b=True, config=config, device=torch.device("cuda"))
+    plan2 = mxfp6_linear_plan(m, h, f, trans_b=True, config=config, device=torch.device("cuda"))
+    l1, l2 = impl.join_mlp_fp6_layouts(plan1), impl.join_mlp_fp6_layouts(plan2)
+    x, w1, b1, w2 = (torch.randn(dims, device="cuda").to(BF16) for dims in ((m, k), (f, k), (f,), (h, f)))
+    fwd = impl.mlp_fp6_fwd_impl(x, w1, b1, w2, l1, l2, True, None)
+    grad_out = torch.randn(m, h, device="cuda").to(BF16)
+    for overwrite in (False, True):
+        buffers = [torch.zeros(t.shape, dtype=BF16, device="cuda") for t in (w1, w2, b1)]
+        args = (grad_out, *fwd[1:], b1, l1, l2, k, True, None, *buffers, *(overwrite,) * 3)
+        real = impl.mlp_fp6_bwd_impl(*args)
+        with FakeTensorMode() as mode:
+            fake = impl.mlp_fp6_bwd_impl(
+                *(mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args)
+            )
+        assert [(t.shape, t.dtype) for t in fake] == [(t.shape, t.dtype) for t in real]
+        assert [t.numel() for t in real[1:]] == [0, 0, 0]
+        assert all(torch.isfinite(b.float()).all() and b.abs().max() > 0 for b in buffers)
+    grad_ownership.begin_step()
+    grad_ownership.begin_step()
+
+
+@requires_gfx950
+def test_torch_compile_with_main_grad(monkeypatch):
+    """The op with the pattern traces (the backward's fake takes the buffers, the mutation is functionalised) and a
+    compiled step leaves the same output, input gradient and ``main_grad`` as the eager one, accumulated twice."""
+    monkeypatch.setenv(SWITCH, "0")
+    envs.reset_cache(SWITCH)
+    m, k, f, h = 512, 1024, 2048, 1024
+    torch.manual_seed(6)
+    ops = tuple((torch.randn(dims, device="cuda") * 0.1).to(BF16) for dims in ((m, k), (f, k), (f,), (h, f)))
+    grads = [torch.randn(m, h, device="cuda").to(BF16) for _ in range(2)]
+
+    def run(fn):
+        x, w1, b1, w2 = (t.detach().clone().requires_grad_(True) for t in ops)
+        for p in (w1, b1, w2):
+            p.main_grad, p.grad_added_to_main_grad = torch.zeros_like(p), False
+        for g in grads:
+            fn(x, w1, b1, w2).backward(g)
+        torch.cuda.synchronize()
+        return [x.grad, w1.main_grad, b1.main_grad, w2.main_grad]
+
+    def step(x, w1, b1, w2):
+        return mlp_fp6(x, w1, b1, w2, fuse_bgrad_accum_pattern="megatron")
+
+    eager = run(step)
+    compiled = run(torch.compile(step, backend="inductor", fullgraph=True))
+    for name, e, c in zip(("x grad", "w1", "b1", "w2"), eager, compiled):
+        assert e.abs().max() > 0, name
+        assert torch.equal(e, c), name
+    envs.reset_cache(SWITCH)
