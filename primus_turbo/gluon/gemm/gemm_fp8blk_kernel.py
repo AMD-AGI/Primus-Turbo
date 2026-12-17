@@ -1015,7 +1015,7 @@ def dsv4up_gemm_kernel(
     )
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["nb_key_a", "nb_key_b", "nb_glob"])
 def dsv4up_split_kernel(
     a_ptr,
     b_ptr,
@@ -1049,6 +1049,9 @@ def dsv4up_split_kernel(
     SPLIT_AXIS: gl.constexpr,
     SPLIT0: gl.constexpr,
     GROUP_M: gl.constexpr = 4,
+    nb_key_a=0,  # runtime int32 args as in dsv4up_gemm_kernel (0 in a plain launch): _gemm_tile's sign-scheme
+    nb_key_b=0,  # setup calls .to() on them, so they must not be Python constants
+    nb_glob=0,
 ):
     # dsv4up_gemm_kernel (same tile order and main loop) whose C is split into two outputs, see _store_split.
     pid_m, pid_n = _get_xcd_swizzled_pids(M, N, BLOCK_M, BLOCK_N, GRID_MN, 8, GROUP_M)
@@ -1085,6 +1088,9 @@ def dsv4up_split_kernel(
         stride_c1m,
         SPLIT_AXIS,
         SPLIT0,
+        nb_key_a=nb_key_a,
+        nb_key_b=nb_key_b,
+        nb_glob=nb_glob,
     )
 
 
@@ -1392,7 +1398,7 @@ def dsv4up_gemm_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=Fal
     epilogue): axis "n" -> out0 [M, N0], out1 [M, N - N0] (columns); axis "m" -> out0 [M0, N], out1 [M - M0, N]
     (rows). The split point (N0 / M0) is a multiple of 256, so every 256x256 tile is stored whole into one output; the
     tiles' accumulators are exactly dsv4up_gemm's (same main loop), so each output has the bits of the GEMM restricted
-    to its rows / columns. accumulate: beta 1 into both outputs (same dtype)."""
+    to its rows / columns. accumulate: beta 1 into both outputs (same dtype; 2: as dsv4up_gemm)."""
     M, K = a.shape
     N = b.shape[0]
     assert shape_supported(M, N, K), (M, N, K)
@@ -1419,6 +1425,8 @@ def dsv4up_gemm_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=Fal
         )
         ax = 1
     assert 0 < s0 and s0 % TILE == 0, s0
+    # accumulate == 2: as dsv4up_gemm (product rounded to the outputs' dtype first, then the add of torch)
+    acc_mode = 2 if (not isinstance(accumulate, bool) and accumulate == 2) else bool(accumulate)
     for t in (a, b, a_packed, b_packed, out0, out1):  # never hand the kernel a null / foreign address
         assert t.is_cuda and t.data_ptr() != 0 and t.device == a.device, "dsv4up split: bad operand"
     cl = cluster_of(M, N, K, ax, s0, cluster=cluster)
@@ -1431,7 +1439,7 @@ def dsv4up_gemm_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=Fal
         out0.stride(0),
         out1.stride(0),
         out0.dtype,
-        bool(accumulate),
+        acc_mode,
         ax,
         s0,
         cl,
@@ -1453,7 +1461,7 @@ def dsv4up_gemm_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=Fal
                 stride_scale_a=K // 32 * 128,
                 stride_scale_b=K // 32 * 128,
                 GRID_MN=grid_mn,
-                ACCUM=bool(accumulate),
+                ACCUM=acc_mode,
                 SPLIT_AXIS=ax,
                 SPLIT0=s0,
                 num_warps=8,
