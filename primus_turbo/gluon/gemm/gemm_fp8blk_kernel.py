@@ -1808,19 +1808,23 @@ def dsv4up_gemm(a, b, a_packed, b_packed, out=None, out_dtype=torch.bfloat16, ac
     _s2.guard("dsv4up_gemm")
     cn = int(_s2.CNEG_NOW)
     _s2._CNEG_COMPILING = cn  # read by the LLVM-IR hook if this launch compiles
-    if nb:  # sign-scheme fused signs (scheme2.dense_gemm): runtime keys / glob + constexpr flags; with accumulate
-        # the epilogue unsigns the fp32 accumulator before the old C is added
-        if _FL.ENABLED:
-            # static key: every nb entry except the per-call runtime ints (all constexpr flags, e.g. NB_OPS)
-            skey = (id(kw), cn) + tuple((k, v) for k, v in nb.items() if k not in _FL_GEMM_RUNTIME + ("nb_seed_ptr",))
-            _fl_gemm(grid, skey, (a, b, out, a_packed, b_packed), dict(NUMBUG_CNEG=cn, **nb, **kw))
+    try:  # reset even when the compile / launch raises: a stale 1 would C-negate the next plain compile
+        if nb:  # sign-scheme fused signs (scheme2.dense_gemm): runtime keys / glob + constexpr flags; with
+            # accumulate the epilogue unsigns the fp32 accumulator before the old C is added
+            if _FL.ENABLED:
+                # static key: every nb entry except the per-call runtime ints (all constexpr flags, e.g. NB_OPS)
+                skey = (id(kw), cn) + tuple(
+                    (k, v) for k, v in nb.items() if k not in _FL_GEMM_RUNTIME + ("nb_seed_ptr",)
+                )
+                _fl_gemm(grid, skey, (a, b, out, a_packed, b_packed), dict(NUMBUG_CNEG=cn, **nb, **kw))
+            else:
+                dsv4up_gemm_kernel[grid](a, b, out, a_packed, b_packed, NUMBUG_CNEG=cn, **nb, **kw)
+        elif _FL.ENABLED:
+            _fl_gemm(grid, (id(kw), cn), (a, b, out, a_packed, b_packed), dict(NUMBUG_CNEG=cn, **kw))
         else:
-            dsv4up_gemm_kernel[grid](a, b, out, a_packed, b_packed, NUMBUG_CNEG=cn, **nb, **kw)
-    elif _FL.ENABLED:
-        _fl_gemm(grid, (id(kw), cn), (a, b, out, a_packed, b_packed), dict(NUMBUG_CNEG=cn, **kw))
-    else:
-        dsv4up_gemm_kernel[grid](a, b, out, a_packed, b_packed, NUMBUG_CNEG=cn, **kw)
-    _s2._CNEG_COMPILING = 0
+            dsv4up_gemm_kernel[grid](a, b, out, a_packed, b_packed, NUMBUG_CNEG=cn, **kw)
+    finally:
+        _s2._CNEG_COMPILING = 0
     return out
 
 
@@ -1913,8 +1917,10 @@ def dsv4up_gemm_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=Fal
     cn = int(_s2.CNEG_NOW)
     if cn or nb:
         _s2._CNEG_COMPILING = cn  # read by the LLVM-IR hook if this launch compiles
-        dsv4up_split_kernel[grid](a, b, out0, a_packed, b_packed, out1, NUMBUG_CNEG=cn, **(nb or {}), **kw)
-        _s2._CNEG_COMPILING = 0
+        try:  # reset even when the compile / launch raises (a stale 1 would C-negate the next plain compile)
+            dsv4up_split_kernel[grid](a, b, out0, a_packed, b_packed, out1, NUMBUG_CNEG=cn, **(nb or {}), **kw)
+        finally:
+            _s2._CNEG_COMPILING = 0
     else:
         dsv4up_split_kernel[grid](a, b, out0, a_packed, b_packed, out1, **kw)
     return out0, out1

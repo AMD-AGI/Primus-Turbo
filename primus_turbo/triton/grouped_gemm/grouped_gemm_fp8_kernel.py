@@ -2439,50 +2439,52 @@ def grouped_gemm_mxfp8_triton_kernel(
     from primus_turbo.pytorch.ops import scheme2 as _s2
 
     _cn = _s2.launch_hit("_grouped_mxfp8_persistent_gemm_kernel")
-    _grouped_mxfp8_persistent_gemm_kernel[grid](
-        a,
-        b,
-        c,
-        a_s,
-        b_s,
-        group_offs,
-        group_offs_out,
-        G,
-        N,
-        K,
-        a.stride(0),
-        a.stride(1),
-        b.stride(0),
-        b.stride(1),
-        b.stride(2),
-        c.stride(0),
-        c.stride(1),
-        a_s.stride(0),  # stride_asm (M);  a_s is (M, K/VEC)
-        a_s.stride(1),  # stride_ask (K/VEC, contiguous)
-        b_s.stride(0),  # stride_bsg
-        b_s.stride(1),  # stride_bsn (N);  b_s is (G, N, K/VEC)
-        b_s.stride(2),  # stride_bsk (K/VEC, contiguous)
-        BLOCK_SIZE_M=BM,
-        BLOCK_SIZE_N=BN,
-        BLOCK_SIZE_K=BK,
-        GROUP_SIZE_M=GM,
-        NUM_SMS=num_sms,
-        NUM_XCDS=NUM_XCDS,
-        CHUNK_SIZE=chunk,
-        CACHE_MODIFIER=".ca",
-        VEC=VEC_SIZE,
-        EVEN_K=(K % BK == 0),
-        A_FMT=a_fmt,
-        B_FMT=b_fmt,
-        num_warps=8,
-        num_stages=2,
-        waves_per_eu=0,
-        matrix_instr_nonkdim=16,
-        kpack=1,
-        NUMBUG_CNEG=_cn,
-        **_s2.fused_kernel_args("_grouped_mxfp8_persistent_gemm_kernel", K=K, beta_is_one=False),
-    )
-    _s2._CNEG_COMPILING = 0
+    try:  # reset even when the compile / launch raises (a stale 1 would C-negate the next plain compile)
+        _grouped_mxfp8_persistent_gemm_kernel[grid](
+            a,
+            b,
+            c,
+            a_s,
+            b_s,
+            group_offs,
+            group_offs_out,
+            G,
+            N,
+            K,
+            a.stride(0),
+            a.stride(1),
+            b.stride(0),
+            b.stride(1),
+            b.stride(2),
+            c.stride(0),
+            c.stride(1),
+            a_s.stride(0),  # stride_asm (M);  a_s is (M, K/VEC)
+            a_s.stride(1),  # stride_ask (K/VEC, contiguous)
+            b_s.stride(0),  # stride_bsg
+            b_s.stride(1),  # stride_bsn (N);  b_s is (G, N, K/VEC)
+            b_s.stride(2),  # stride_bsk (K/VEC, contiguous)
+            BLOCK_SIZE_M=BM,
+            BLOCK_SIZE_N=BN,
+            BLOCK_SIZE_K=BK,
+            GROUP_SIZE_M=GM,
+            NUM_SMS=num_sms,
+            NUM_XCDS=NUM_XCDS,
+            CHUNK_SIZE=chunk,
+            CACHE_MODIFIER=".ca",
+            VEC=VEC_SIZE,
+            EVEN_K=(K % BK == 0),
+            A_FMT=a_fmt,
+            B_FMT=b_fmt,
+            num_warps=8,
+            num_stages=2,
+            waves_per_eu=0,
+            matrix_instr_nonkdim=16,
+            kpack=1,
+            NUMBUG_CNEG=_cn,
+            **_s2.fused_kernel_args("_grouped_mxfp8_persistent_gemm_kernel", K=K, beta_is_one=False),
+        )
+    finally:
+        _s2._CNEG_COMPILING = 0
     return c
 
 
@@ -2697,46 +2699,48 @@ def grouped_gemm_mxfp8_variable_k_triton_kernel(
     from primus_turbo.pytorch.ops import scheme2 as _s2
 
     _cn = _s2.launch_hit("_grouped_mxfp8_variable_k_gemm_kernel")
-    _grouped_mxfp8_variable_k_gemm_kernel[(num_sms,)](
-        lhs,
-        rhs,
-        c,
-        ls,
-        rs,
-        go_pad,
-        G,
-        OUT_M,
-        OUT_N,
-        lhs.stride(0),
-        lhs.stride(1),
-        rhs.stride(0),
-        rhs.stride(1),
-        c.stride(0),
-        c.stride(1),
-        c.stride(2),
-        ls.stride(0),  # stride_lsm (OUT_M);  ls is (OUT_M, M/VEC)
-        ls.stride(1),  # stride_lsk (M/VEC, contiguous)
-        rs.stride(0),  # stride_rsm (OUT_N);  rs is (OUT_N, M/VEC)
-        rs.stride(1),  # stride_rsk (M/VEC, contiguous)
-        BLOCK_SIZE_M=BM,
-        BLOCK_SIZE_N=BN,
-        BLOCK_SIZE_K=BK,
-        GROUP_SIZE_M=GM,
-        NUM_SMS=num_sms,
-        NUM_XCDS=NUM_XCDS,
-        CHUNK_SIZE=chunk,
-        CACHE_MODIFIER=".ca",
-        VEC=VEC_SIZE,
-        LHS_FMT=lhs_fmt,
-        RHS_FMT=rhs_fmt,
-        BETA_IS_ONE=(beta == 1.0),
-        num_warps=8,
-        num_stages=3,
-        waves_per_eu=2,
-        matrix_instr_nonkdim=16,
-        kpack=1,
-        NUMBUG_CNEG=_cn,
-        **_s2.fused_kernel_args("_grouped_mxfp8_variable_k_gemm_kernel", K=None, beta_is_one=(beta == 1.0)),
-    )
-    _s2._CNEG_COMPILING = 0
+    try:  # reset even when the compile / launch raises (a stale 1 would C-negate the next plain compile)
+        _grouped_mxfp8_variable_k_gemm_kernel[(num_sms,)](
+            lhs,
+            rhs,
+            c,
+            ls,
+            rs,
+            go_pad,
+            G,
+            OUT_M,
+            OUT_N,
+            lhs.stride(0),
+            lhs.stride(1),
+            rhs.stride(0),
+            rhs.stride(1),
+            c.stride(0),
+            c.stride(1),
+            c.stride(2),
+            ls.stride(0),  # stride_lsm (OUT_M);  ls is (OUT_M, M/VEC)
+            ls.stride(1),  # stride_lsk (M/VEC, contiguous)
+            rs.stride(0),  # stride_rsm (OUT_N);  rs is (OUT_N, M/VEC)
+            rs.stride(1),  # stride_rsk (M/VEC, contiguous)
+            BLOCK_SIZE_M=BM,
+            BLOCK_SIZE_N=BN,
+            BLOCK_SIZE_K=BK,
+            GROUP_SIZE_M=GM,
+            NUM_SMS=num_sms,
+            NUM_XCDS=NUM_XCDS,
+            CHUNK_SIZE=chunk,
+            CACHE_MODIFIER=".ca",
+            VEC=VEC_SIZE,
+            LHS_FMT=lhs_fmt,
+            RHS_FMT=rhs_fmt,
+            BETA_IS_ONE=(beta == 1.0),
+            num_warps=8,
+            num_stages=3,
+            waves_per_eu=2,
+            matrix_instr_nonkdim=16,
+            kpack=1,
+            NUMBUG_CNEG=_cn,
+            **_s2.fused_kernel_args("_grouped_mxfp8_variable_k_gemm_kernel", K=None, beta_is_one=(beta == 1.0)),
+        )
+    finally:
+        _s2._CNEG_COMPILING = 0
     return c
