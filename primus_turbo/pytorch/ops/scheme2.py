@@ -726,6 +726,24 @@ def need_k128(K, what):
         raise ValueError(f"numbug sign scheme {SCHEME or '(kernel test)'}: {what} needs K % {P} == 0, got K = {K}")
 
 
+_FNUZ = tuple(d for d in (getattr(torch, "float8_e4m3fnuz", None), getattr(torch, "float8_e5m2fnuz", None)) if d)
+_OCP8 = tuple(d for d in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None)) if d)
+
+
+def need_ocp_fp8(what, *xs, e4m3=False):
+    """Sign-scheme operands: the signs are XORs of the FP8 sign bit (0x80). That is exact on the OCP formats (0x80 is
+    -0), but on the FNUZ formats 0x80 is NaN, so a signed zero would become NaN: raise unless every operand is OCP
+    float8_e4m3fn / float8_e5m2. e4m3=True: the dense dsv4up / dsv4s kernels decode E4M3 only (dense E5M2 is not
+    instrumented). Called on the sign-scheme branches only."""
+    for x in xs:
+        d = x.dtype
+        if d not in _OCP8 or (e4m3 and d is not _OCP8[0]):
+            why = ("FNUZ FP8 (0x80 is NaN there, so the sign XOR turns zeros into NaN)" if d in _FNUZ else
+                   "E5M2 on the dense path (dsv4up / dsv4s take E4M3 only)" if d in _OCP8 else "not an OCP FP8 dtype")
+            raise ValueError(f"numbug sign scheme {SCHEME or '(kernel test)'}: {what} operand dtype {d} is not "
+                             f"supported: {why}")
+
+
 def dense_nb(c, K, rows, alt, ts=False, dev=None):
     """Kernel arguments of the fused dense signs for call c (same keys / bits as dense_flip_a / _b / dense_unsign_).
     ts: Scheme 4 tile sign (in-kernel alternation, NB_OPS=1; seed of device dev)."""

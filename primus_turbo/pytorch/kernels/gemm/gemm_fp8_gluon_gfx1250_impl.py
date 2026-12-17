@@ -137,6 +137,7 @@ def gemm_nt(a, b, a_packed, b_packed, out_dtype=None, out=None, accumulate=False
         with _s2.raw():
             res = _gemm_nt_raw(a, b, a_packed, b_packed, out_dtype, out=out, accumulate=accumulate)
     else:
+        _s2.need_ocp_fp8("dense FP8 GEMM", a, b, e4m3=True)
         if small_tile_of(M, N, K, accumulate) and _s2.acc_mode(accumulate) == 2:
             raise ValueError("numbug sign schemes: dsv4s has no accumulate=2 epilogue")
         c = _s2.next_call()
@@ -191,6 +192,7 @@ def gemm_nt_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=False):
         _s2.record("dense", t, be, M, N, K, False, False, layer=layer, gemm=gname)
         with _s2.raw():
             return _gemm_nt_split_raw(a, b, a_packed, b_packed, out0, out1, axis, accumulate=accumulate)
+    _s2.need_ocp_fp8("dense FP8 split GEMM", a, b, e4m3=True)
     if _s2.INJ != 0.0:
         raise ValueError("numbug NUMBUG_INJECT: split-output GEMMs not supported (unset PRIMUS_TURBO_FP8_PAD_SPLIT)")
     if _split_tile(a, b, out0, axis, accumulate) and _s2.acc_mode(accumulate) == 2:

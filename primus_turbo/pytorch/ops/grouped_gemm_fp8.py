@@ -775,6 +775,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         # (same signs for all experts). alt (S1): sigma(k // 128) on A along K + C-neg compile of the Triton kernel.
         _nb = None
         if _GR or _GA:
+            _s2.need_ocp_fp8("grouped FP8 GEMM fwd", a_fp8_row, b_fp8_row)
             if b_row_k_blocked:
                 raise ValueError(f"numbug sign scheme {_s2.SCHEME}: the k-blocked expert-weight layout is not "
                                  "supported")
@@ -900,6 +901,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         # features, K = tokens (colwise-padded, each group a multiple of 128; sigma by global 128-block, per-group
         # output sign).
         if _GR or _GA:
+            _s2.need_ocp_fp8("grouped FP8 GEMM dgrad / wgrad", grad_out_fp8_row, b_fp8_col, grad_out_t_fp8, a_fp8_col)
             if ctx.b_col_k_blocked:
                 raise ValueError(f"numbug sign scheme {_s2.SCHEME}: the k-blocked expert-weight layout is not "
                                  "supported")
