@@ -49,6 +49,7 @@ from typing import Optional, Tuple
 
 import torch
 
+from primus_turbo.common import envs
 from primus_turbo.pytorch.core.low_precision import (
     Float6QuantConfig,
     ScalingGranularity,
@@ -63,7 +64,6 @@ from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import (
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     check_mxfp6_support,
 )
-from primus_turbo.pytorch.ops.gemm_fp6 import _wgrad_overwrite_enabled
 from primus_turbo.pytorch.ops.utils import _setup_fused_grad_accum
 
 __all__ = ["mlp_fp6"]
@@ -115,14 +115,9 @@ class FP6MLPMXFunction(torch.autograd.Function):
         w1_main_grad = w1.main_grad if ctx.fuse_w1 else None
         w2_main_grad = w2.main_grad if ctx.fuse_w2 else None
         b1_main_grad = b1.main_grad if ctx.fuse_b1 and want_b1_grad else None
-        if ctx.wgrad_overwrite is None:  # the switch decides, buffer by buffer
-            overwrite = (
-                w1_main_grad is not None
-                and _wgrad_overwrite_enabled(w1_main_grad, fc1_layouts.split(",")[2]),
-                w2_main_grad is not None
-                and _wgrad_overwrite_enabled(w2_main_grad, fc2_layouts.split(",")[2]),
-                b1_main_grad is not None and _wgrad_overwrite_enabled(b1_main_grad),
-            )
+        # No tuple: the switch decides, and with it on the op body asks each buffer (None) at runtime
+        if ctx.wgrad_overwrite is None:
+            overwrite = (None if envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT else False,) * 3
         else:  # the caller decided, in the operand order (mlp_fp6 checked it against the buffers)
             w1_overwrite, b1_overwrite, w2_overwrite = ctx.wgrad_overwrite
             overwrite = (w1_overwrite, w2_overwrite, b1_overwrite)  # the op's order
@@ -195,7 +190,8 @@ def _check_wgrad_overwrite(wgrad_overwrite, fuse_bgrad_accum_pattern: Optional[s
 def _check_overwrite_buffers(flags, w1, b1, w2, fc1_layouts: str, fc2_layouts: str) -> None:
     """Each ``True`` of ``wgrad_overwrite`` stores into the ``main_grad`` of a parameter whose gradient goes there: a
     bf16 contiguous buffer (``gemm_fp6_out_impl`` writes bf16 only), 16-byte aligned for a weight whose wgrad GEMM is
-    planned off AITER's layout (the readers there store with 16-byte accesses; the switch's path adds instead)."""
+    planned off AITER's layout (the readers there store with 16-byte accesses; the switch's path adds instead). The
+    address is not read while compiling (``data_ptr()`` is not available on a traced tensor); the GEMM raises at runtime."""
     wgrad_layouts = (fc1_layouts.split(",")[2], "aiter", fc2_layouts.split(",")[2])
     for index, (name, param) in enumerate((("w1", w1), ("b1", b1), ("w2", w2))):
         if not flags[index]:
@@ -212,7 +208,11 @@ def _check_overwrite_buffers(flags, w1, b1, w2, fc1_layouts: str, fc2_layouts: s
                 f"{'contiguous' if main_grad.is_contiguous() else 'non-contiguous'} buffer: a store needs a bf16 "
                 "contiguous one (accumulate into any other)."
             )
-        if wgrad_layouts[index] != "aiter" and main_grad.data_ptr() % 16:
+        if (
+            wgrad_layouts[index] != "aiter"
+            and not torch.compiler.is_compiling()
+            and main_grad.data_ptr() % 16
+        ):
             raise ValueError(
                 f"mlp_fp6: wgrad_overwrite[{index}] is True but {name}.main_grad is not 16-byte aligned, which the "
                 f"{wgrad_layouts[index]!r} wgrad layout needs for a store (accumulate into it instead)."

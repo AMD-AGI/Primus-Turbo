@@ -33,7 +33,8 @@ The backward op can send the weight gradients (fc1's and fc2's, and fc1's bias g
 instead of returning them: ``w1_main_grad`` / ``w2_main_grad`` / ``b1_main_grad`` (the gradient buffers a framework
 accumulates into, e.g. Megatron's ``main_grad``). Each is either stored with beta = 0 (``*_overwrite``, reported to
 ``core.grad_ownership``; the buffer's previous contents are replaced) or added into (beta = 1, ``add_`` of the
-gradient, which the A6W6 GEMM has no epilogue for). A weight whose buffer is given comes back as an empty tensor.
+gradient, which the A6W6 GEMM has no epilogue for). ``*_overwrite=None`` lets the body decide, at runtime, from the
+buffer (``_can_store``). A weight whose buffer is given comes back as an empty tensor.
 
 The bodies are plain functions (``_mlp_fp6_fwd`` / ``_mlp_fp6_bwd``) so that they are testable off-GPU with the
 packers and the GEMM stubbed; the custom ops are thin wrappers with fakes.
@@ -188,6 +189,19 @@ def _record_overwrite(main_grad: torch.Tensor) -> None:
         grad_ownership.record_overwrite(main_grad)
 
 
+def _can_store(main_grad: torch.Tensor, layout: str) -> bool:
+    """Whether a beta = 0 store into ``main_grad`` is possible: what ``gemm_fp6``'s ``_wgrad_overwrite_enabled`` asks of
+    the buffer (the switch aside): bf16, contiguous, 16-byte aligned off AITER's layout (the readers there store with
+    16-byte accesses), and no CUDA graph capture. Asked in the op body: ``data_ptr()`` is not readable on a traced
+    tensor, so a caller that is compiled cannot ask it."""
+    return (
+        main_grad.dtype == torch.bfloat16
+        and main_grad.is_contiguous()
+        and (layout == "aiter" or main_grad.data_ptr() % 16 == 0)
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
 def _wgrad(
     g_col: torch.Tensor,
     g_col_s: torch.Tensor,
@@ -199,15 +213,18 @@ def _wgrad(
     layout: str,
     default_backend: Optional[int],
     main_grad: Optional[torch.Tensor],
-    overwrite: bool,
+    overwrite: Optional[bool],
 ) -> torch.Tensor:
     """A weight gradient ``[N, K] = g^T @ a`` from the packs contracting M. Without ``main_grad`` it is returned. With
-    one it is stored into it with beta = 0 (``overwrite``) or added into it, and an empty tensor is returned."""
+    one it is stored into it with beta = 0 (``overwrite``; ``None``: when ``_can_store`` says it can) or added into it,
+    and an empty tensor is returned."""
     out_dtype = torch.bfloat16
     if main_grad is None:
         return gemm_fp6_impl(
             g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, _MX, None, layout, default_backend
         )
+    if overwrite is None:
+        overwrite = _can_store(main_grad, layout)
     if overwrite:
         gemm_fp6_out_impl(
             g_col, g_col_s, a_col, a_col_s, main_grad, n, k, m, _MX, None, True, layout, default_backend
@@ -241,9 +258,9 @@ def _mlp_fp6_bwd(
     w1_main_grad: Optional[torch.Tensor] = None,
     w2_main_grad: Optional[torch.Tensor] = None,
     b1_main_grad: Optional[torch.Tensor] = None,
-    w1_overwrite: bool = False,
-    w2_overwrite: bool = False,
-    b1_overwrite: bool = False,
+    w1_overwrite: Optional[bool] = False,
+    w2_overwrite: Optional[bool] = False,
+    b1_overwrite: Optional[bool] = False,
 ):
     """Body of ``mlp_fp6_bwd_impl``; returns ``(grad_x, grad_w1, grad_b1, grad_w2)``, ``grad_b1`` empty unless
     ``want_b1_grad``, and a gradient whose ``*_main_grad`` buffer was given empty (it went into the buffer)."""
@@ -274,6 +291,8 @@ def _mlp_fp6_bwd(
     elif b1_main_grad is None:
         grad_b1 = b1_partials.sum(0).to(out_dtype)
     else:
+        if b1_overwrite is None:
+            b1_overwrite = _can_store(b1_main_grad, "aiter")
         if b1_overwrite:
             b1_main_grad.copy_(b1_partials.sum(0).to(b1_main_grad.dtype))
             _record_overwrite(b1_main_grad)
@@ -373,9 +392,9 @@ def mlp_fp6_bwd_impl(
     w1_main_grad: Optional[torch.Tensor] = None,
     w2_main_grad: Optional[torch.Tensor] = None,
     b1_main_grad: Optional[torch.Tensor] = None,
-    w1_overwrite: bool = False,
-    w2_overwrite: bool = False,
-    b1_overwrite: bool = False,
+    w1_overwrite: Optional[bool] = False,
+    w2_overwrite: Optional[bool] = False,
+    b1_overwrite: Optional[bool] = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Backward of ``mlp_fp6_fwd_impl`` from ``grad_out [M, H]`` (bf16, contiguous) and what the forward saved.
     Returns ``(grad_x [M, K], grad_w1 [F, K], grad_b1 [F], grad_w2 [H, F])``; ``grad_b1`` is empty unless
@@ -387,7 +406,8 @@ def mlp_fp6_bwd_impl(
     gradient in place of the return value, which is then an empty tensor. The buffer is added into (``add_`` of the
     bf16 gradient) or, with its ``*_overwrite`` flag, stored with beta = 0 and reported to ``core.grad_ownership``:
     that replaces what the buffer held, so the caller sets it only for a bf16 buffer ``gemm_fp6_out_impl`` can write
-    (a contiguous one, 16-byte aligned off AITER's layout) that has no other contribution this step.
+    (a contiguous one, 16-byte aligned off AITER's layout) that has no other contribution this step. ``None`` stores
+    when the buffer allows it (``_can_store``, asked here at runtime) and adds otherwise.
     ``b1_main_grad`` is used only with ``want_b1_grad``."""
     return _mlp_fp6_bwd(
         grad_out,
@@ -436,9 +456,9 @@ def _mlp_fp6_bwd_impl_fake(
     w1_main_grad: Optional[torch.Tensor] = None,
     w2_main_grad: Optional[torch.Tensor] = None,
     b1_main_grad: Optional[torch.Tensor] = None,
-    w1_overwrite: bool = False,
-    w2_overwrite: bool = False,
-    b1_overwrite: bool = False,
+    w1_overwrite: Optional[bool] = False,
+    w2_overwrite: Optional[bool] = False,
+    b1_overwrite: Optional[bool] = False,
 ):
     m, f = y1.shape
     h = grad_out.shape[1]
