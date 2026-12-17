@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="766" viewBox="0 0 960 766" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, 'Liberation Sans', sans-serif" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="724" viewBox="0 0 960 724" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, 'Liberation Sans', sans-serif" role="img" aria-labelledby="title desc">
 <title id="title">Primus-Turbo architecture</title>
 <desc id="desc">PyTorch and JAX frontends over forward and backward training operators (GEMM, grouped GEMM, attention, MoE and expert parallelism, communication overlap, fused elementwise ops) in BF16, FP8, MXFP8 and MXFP4, dispatched per operator to kernels written in this repo (HIP C++, FlyDSL, Triton, Gluon) or to the hipBLASLt, CK, AITER and HipKittens libraries, on ROCm for MI300X, MI325X, MI350X, MI355X and MI455X.</desc>
-<rect x="1" y="1" width="958" height="764" rx="16" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<rect x="1" y="1" width="958" height="722" rx="16" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
 <g id="header">
 <text x="480" y="56" font-size="30" text-anchor="middle" font-weight="700">Primus-Turbo</text>
 <text x="480" y="84" font-size="15" text-anchor="middle" fill="#59636e">Training operators for AMD Instinct GPUs, each with forward and backward</text>
@@ -79,22 +79,17 @@
 <rect x="807.124" y="542" width="104.876" height="32" rx="6" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
 <text x="859.562" y="563" font-size="13" text-anchor="middle" font-weight="600">HipKittens</text>
 </g>
-<g id="runtime">
-<text x="36" y="626" font-size="14" font-weight="600">Runtime</text>
-<rect x="150" y="604" width="774" height="34" rx="8" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
-<text x="537" y="626" font-size="12.5" text-anchor="middle" fill="#59636e">ROCm ≥ 7.0  ·  HIP runtime  ·  rocSHMEM (optional, internode DeepEP)  ·  user-mode SDMA queues (ZeroEP)</text>
-</g>
 <g id="hardware">
-<text x="36" y="684" font-size="14" font-weight="600">Hardware</text>
-<rect x="150" y="650" width="248" height="58" rx="8" fill="#25292e"/>
-<text x="274" y="676" font-size="15" text-anchor="middle" font-weight="600" fill="#ffffff">MI300X  ·  MI325X</text>
-<text x="274" y="695" font-size="12.5" text-anchor="middle" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace">gfx942</text>
-<rect x="413" y="650" width="248" height="58" rx="8" fill="#25292e"/>
-<text x="537" y="676" font-size="15" text-anchor="middle" font-weight="600" fill="#ffffff">MI350X  ·  MI355X</text>
-<text x="537" y="695" font-size="12.5" text-anchor="middle" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace">gfx950</text>
-<rect x="676" y="650" width="248" height="58" rx="8" fill="#25292e"/>
-<text x="800" y="676" font-size="15" text-anchor="middle" font-weight="600" fill="#ffffff">MI455X</text>
-<text x="800" y="695" font-size="12.5" text-anchor="middle" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace">gfx1250</text>
+<text x="36" y="642" font-size="14" font-weight="600">Hardware</text>
+<rect x="150" y="608" width="248" height="58" rx="8" fill="#25292e"/>
+<text x="274" y="634" font-size="15" text-anchor="middle" font-weight="600" fill="#ffffff">MI300X  ·  MI325X</text>
+<text x="274" y="653" font-size="12.5" text-anchor="middle" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace">gfx942</text>
+<rect x="413" y="608" width="248" height="58" rx="8" fill="#25292e"/>
+<text x="537" y="634" font-size="15" text-anchor="middle" font-weight="600" fill="#ffffff">MI350X  ·  MI355X</text>
+<text x="537" y="653" font-size="12.5" text-anchor="middle" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace">gfx950</text>
+<rect x="676" y="608" width="248" height="58" rx="8" fill="#25292e"/>
+<text x="800" y="634" font-size="15" text-anchor="middle" font-weight="600" fill="#ffffff">MI455X</text>
+<text x="800" y="653" font-size="12.5" text-anchor="middle" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace">gfx1250</text>
 </g>
-<text x="480" y="742" font-size="12.5" text-anchor="middle" fill="#59636e">Per-GPU support and the backend behind each operator: docs/supported_ops.md</text>
+<text x="480" y="700" font-size="12.5" text-anchor="middle" fill="#59636e">Per-GPU support and the backend behind each operator: docs/supported_ops.md</text>
 </svg>
