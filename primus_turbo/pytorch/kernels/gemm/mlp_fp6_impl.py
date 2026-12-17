@@ -29,6 +29,12 @@ packers write every operand in the layout its GEMM reads. Because the plan is th
 The two ops take each linear's plan as one string, ``"fwd,dgrad,wgrad"``, because a custom op cannot take a list of
 strings.
 
+The backward op can send the weight gradients (fc1's and fc2's, and fc1's bias gradient) into caller-owned buffers
+instead of returning them: ``w1_main_grad`` / ``w2_main_grad`` / ``b1_main_grad`` (the gradient buffers a framework
+accumulates into, e.g. Megatron's ``main_grad``). Each is either stored with beta = 0 (``*_overwrite``, reported to
+``core.grad_ownership``; the buffer's previous contents are replaced) or added into (beta = 1, ``add_`` of the
+gradient, which the A6W6 GEMM has no epilogue for). A weight whose buffer is given comes back as an empty tensor.
+
 The bodies are plain functions (``_mlp_fp6_fwd`` / ``_mlp_fp6_bwd``) so that they are testable off-GPU with the
 packers and the GEMM stubbed; the custom ops are thin wrappers with fakes.
 """
@@ -37,11 +43,13 @@ from typing import NamedTuple, Optional, Tuple
 
 import torch
 
+from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import MXFP6_TILE_SIZE, ScalingGranularity
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     MXFP6_GEMM_LAYOUTS,
     Mxfp6Plan,
     gemm_fp6_impl,
+    gemm_fp6_out_impl,
     mxfp6_pack_role,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
@@ -173,6 +181,46 @@ def _mlp_fp6_fwd(
     return out, y1, x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s
 
 
+def _record_overwrite(main_grad: torch.Tensor) -> None:
+    """Report ``main_grad`` as fully replaced, as ``gemm_fp6_out_impl(record_ownership=True)`` does (and not under CUDA
+    graph capture: the record is a Python side effect a replay would not repeat)."""
+    if not torch.cuda.is_current_stream_capturing():
+        grad_ownership.record_overwrite(main_grad)
+
+
+def _wgrad(
+    g_col: torch.Tensor,
+    g_col_s: torch.Tensor,
+    a_col: torch.Tensor,
+    a_col_s: torch.Tensor,
+    n: int,
+    k: int,
+    m: int,
+    layout: str,
+    default_backend: Optional[int],
+    main_grad: Optional[torch.Tensor],
+    overwrite: bool,
+) -> torch.Tensor:
+    """A weight gradient ``[N, K] = g^T @ a`` from the packs contracting M. Without ``main_grad`` it is returned. With
+    one it is stored into it with beta = 0 (``overwrite``) or added into it, and an empty tensor is returned."""
+    out_dtype = torch.bfloat16
+    if main_grad is None:
+        return gemm_fp6_impl(
+            g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, _MX, None, layout, default_backend
+        )
+    if overwrite:
+        gemm_fp6_out_impl(
+            g_col, g_col_s, a_col, a_col_s, main_grad, n, k, m, _MX, None, True, layout, default_backend
+        )
+    else:
+        main_grad.add_(
+            gemm_fp6_impl(
+                g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, _MX, None, layout, default_backend
+            )
+        )
+    return _empty(g_col, out_dtype)
+
+
 def _mlp_fp6_bwd(
     grad_out: torch.Tensor,
     y1: torch.Tensor,
@@ -189,10 +237,16 @@ def _mlp_fp6_bwd(
     fc2_layouts: str,
     k: int,
     want_b1_grad: bool,
-    default_backend: Optional[int],
+    default_backend: Optional[int] = None,
+    w1_main_grad: Optional[torch.Tensor] = None,
+    w2_main_grad: Optional[torch.Tensor] = None,
+    b1_main_grad: Optional[torch.Tensor] = None,
+    w1_overwrite: bool = False,
+    w2_overwrite: bool = False,
+    b1_overwrite: bool = False,
 ):
     """Body of ``mlp_fp6_bwd_impl``; returns ``(grad_x, grad_w1, grad_b1, grad_w2)``, ``grad_b1`` empty unless
-    ``want_b1_grad``."""
+    ``want_b1_grad``, and a gradient whose ``*_main_grad`` buffer was given empty (it went into the buffer)."""
     m, f = y1.shape
     h = grad_out.shape[1]
     r1, r2 = _roles(fc1_layouts), _roles(fc2_layouts)
@@ -202,8 +256,8 @@ def _mlp_fp6_bwd(
     grad_act = gemm_fp6_impl(
         g2_row, g2_row_s, w2_col, w2_col_s, m, f, h, out_dtype, _MX, None, r2.layouts[1], default_backend
     )
-    grad_w2 = gemm_fp6_impl(
-        g2_col, g2_col_s, a_col, a_col_s, h, f, m, out_dtype, _MX, None, r2.layouts[2], default_backend
+    grad_w2 = _wgrad(
+        g2_col, g2_col_s, a_col, a_col_s, h, f, m, r2.layouts[2], default_backend, w2_main_grad, w2_overwrite
     )
     # gelu_tanh'(y1 + b1) * grad_act, packed without being assembled; the column sums are fc1's bias gradient
     g1_row, g1_row_s, g1_col, g1_col_s, b1_partials = quantize_mxfp6_fused_dual(
@@ -212,10 +266,20 @@ def _mlp_fp6_bwd(
     grad_x = gemm_fp6_impl(
         g1_row, g1_row_s, w1_col, w1_col_s, m, k, f, out_dtype, _MX, None, r1.layouts[1], default_backend
     )
-    grad_w1 = gemm_fp6_impl(
-        g1_col, g1_col_s, x_col, x_col_s, f, k, m, out_dtype, _MX, None, r1.layouts[2], default_backend
+    grad_w1 = _wgrad(
+        g1_col, g1_col_s, x_col, x_col_s, f, k, m, r1.layouts[2], default_backend, w1_main_grad, w1_overwrite
     )
-    grad_b1 = b1_partials.sum(0).to(out_dtype) if want_b1_grad else _empty(grad_out, out_dtype)
+    if not want_b1_grad:
+        grad_b1 = _empty(grad_out, out_dtype)
+    elif b1_main_grad is None:
+        grad_b1 = b1_partials.sum(0).to(out_dtype)
+    else:
+        if b1_overwrite:
+            b1_main_grad.copy_(b1_partials.sum(0).to(b1_main_grad.dtype))
+            _record_overwrite(b1_main_grad)
+        else:
+            b1_main_grad.add_(b1_partials.sum(0).to(out_dtype))
+        grad_b1 = _empty(grad_out, out_dtype)
     return grad_x, grad_w1, grad_b1, grad_w2
 
 
@@ -284,7 +348,11 @@ def _mlp_fp6_fwd_impl_fake(
     )
 
 
-@torch.library.custom_op("primus_turbo::mlp_fp6_bwd_impl", mutates_args=(), device_types="cuda")
+@torch.library.custom_op(
+    "primus_turbo::mlp_fp6_bwd_impl",
+    mutates_args=("w1_main_grad", "w2_main_grad", "b1_main_grad"),
+    device_types="cuda",
+)
 def mlp_fp6_bwd_impl(
     grad_out: torch.Tensor,
     y1: torch.Tensor,
@@ -302,12 +370,25 @@ def mlp_fp6_bwd_impl(
     k: int,
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
+    w1_main_grad: Optional[torch.Tensor] = None,
+    w2_main_grad: Optional[torch.Tensor] = None,
+    b1_main_grad: Optional[torch.Tensor] = None,
+    w1_overwrite: bool = False,
+    w2_overwrite: bool = False,
+    b1_overwrite: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Backward of ``mlp_fp6_fwd_impl`` from ``grad_out [M, H]`` (bf16, contiguous) and what the forward saved.
     Returns ``(grad_x [M, K], grad_w1 [F, K], grad_b1 [F], grad_w2 [H, F])``; ``grad_b1`` is empty unless
     ``want_b1_grad``, in which case it is the column sum of fc1's output gradient, from the fused packer's fp32
     partials (a different summation order than an eager reduction). ``k`` is the input width (the blobs carry no
-    shape)."""
+    shape).
+
+    ``w1_main_grad [F, K]``, ``w2_main_grad [H, F]`` and ``b1_main_grad [F]`` (each bf16 or fp32, optional) take that
+    gradient in place of the return value, which is then an empty tensor. The buffer is added into (``add_`` of the
+    bf16 gradient) or, with its ``*_overwrite`` flag, stored with beta = 0 and reported to ``core.grad_ownership``:
+    that replaces what the buffer held, so the caller sets it only for a bf16 buffer ``gemm_fp6_out_impl`` can write
+    (a contiguous one, 16-byte aligned off AITER's layout) that has no other contribution this step.
+    ``b1_main_grad`` is used only with ``want_b1_grad``."""
     return _mlp_fp6_bwd(
         grad_out,
         y1,
@@ -325,6 +406,12 @@ def mlp_fp6_bwd_impl(
         k,
         want_b1_grad,
         default_backend,
+        w1_main_grad,
+        w2_main_grad,
+        b1_main_grad,
+        w1_overwrite,
+        w2_overwrite,
+        b1_overwrite,
     )
 
 
@@ -346,12 +433,19 @@ def _mlp_fp6_bwd_impl_fake(
     k: int,
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
+    w1_main_grad: Optional[torch.Tensor] = None,
+    w2_main_grad: Optional[torch.Tensor] = None,
+    b1_main_grad: Optional[torch.Tensor] = None,
+    w1_overwrite: bool = False,
+    w2_overwrite: bool = False,
+    b1_overwrite: bool = False,
 ):
     m, f = y1.shape
     h = grad_out.shape[1]
+    # A gradient whose buffer was given is empty, as in the body.
     return (
         grad_out.new_empty((m, k)),
-        grad_out.new_empty((f, k)),
-        grad_out.new_empty((f,) if want_b1_grad else (0,)),
-        grad_out.new_empty((h, f)),
+        grad_out.new_empty((0,) if w1_main_grad is not None else (f, k)),
+        grad_out.new_empty((f,) if want_b1_grad and b1_main_grad is None else (0,)),
+        grad_out.new_empty((0,) if w2_main_grad is not None else (h, f)),
     )
