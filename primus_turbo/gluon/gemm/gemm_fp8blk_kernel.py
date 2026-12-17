@@ -1814,6 +1814,20 @@ def _fl_gemm(grid, skey, args, kwargs):
     _FL_GEMM[0](grid, skey, args, kwargs)
 
 
+_S4_CL_LOGGED = set()
+
+
+def _s4_cluster_note(cl):
+    """Scheme 4 draws one tile sign per program tile, so at cluster c > 1 the c x c 256x256 tiles of a cluster share
+    the sign of their top-left tile and the output bits differ from cluster 1 (the canonical 256x256 map, e.g.
+    PRIMUS_TURBO_GEMM_EVICT_SAFE=1). Same distribution, other bits: logged once per edge, not an error."""
+    if cl not in _S4_CL_LOGGED:
+        _S4_CL_LOGGED.add(cl)
+        print(f"[numbug] Scheme 4 on dsv4up at cluster {cl}: one tile sign per {256 * cl}x{256 * cl} cluster tile; "
+              "the bits differ from a cluster-1 run (PRIMUS_TURBO_GEMM_EVICT_SAFE=1 / PRIMUS_TURBO_DSV4UP_CLUSTER=1)",
+              flush=True)
+
+
 def dsv4up_gemm(a, b, a_packed, b_packed, out=None, out_dtype=torch.bfloat16, accumulate=False, cluster=None, group_m=4,
                 nb=None):
     """C[M,N] = A[M,K] . B[N,K]^T; a/b fp8 e4m3 K-contiguous; *_packed from gemm_fp8blk_utils (contiguous
@@ -1840,6 +1854,8 @@ def dsv4up_gemm(a, b, a_packed, b_packed, out=None, out_dtype=torch.bfloat16, ac
     try:  # reset even when the compile / launch raises: a stale 1 would C-negate the next plain compile
         if nb:  # sign-scheme fused signs (scheme2.dense_gemm): runtime keys / glob + constexpr flags; with
             # accumulate the epilogue unsigns the fp32 accumulator before the old C is added
+            if cl > 1 and nb.get("NB_TS"):
+                _s4_cluster_note(cl)
             if _FL.ENABLED:
                 # static key: every nb entry except the per-call runtime ints (all constexpr flags, e.g. NB_OPS)
                 skey = (id(kw), cn) + tuple(
@@ -1945,6 +1961,8 @@ def dsv4up_gemm_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=Fal
     grid, kw = p
     cn = int(_s2.CNEG_NOW)
     if cn or nb:
+        if nb and cl > 1 and nb.get("NB_TS"):
+            _s4_cluster_note(cl)
         _s2._CNEG_COMPILING = cn  # read by the LLVM-IR hook if this launch compiles
         try:  # reset even when the compile / launch raises (a stale 1 would C-negate the next plain compile)
             dsv4up_split_kernel[grid](a, b, out0, a_packed, b_packed, out1, NUMBUG_CNEG=cn, **(nb or {}), **kw)
