@@ -13,8 +13,11 @@ writes fc2's packed operands; backward reads it once more with the incoming grad
 writes fc1's packed output gradient and fc1's bias gradient. The GEMMs, the packers and their layouts are those of
 ``gemm_fp6`` (``mxfp6_linear_plan`` for each linear), so every ``Float6QuantConfig`` setting applies as it does to
 two ``gemm_fp6`` calls: the backward GEMMs' MXFP4 formats (``dgrad_format`` / ``wgrad_format``), ``operand_layout``,
-``default_backend``; the op takes the GEMM layouts from the plans alone. ``kernels/gemm/mlp_fp6_impl.py`` has the
-composition.
+``default_backend``; the op takes the GEMM layouts from the plans alone. FLYDSL_HYBRID, and the tilescale layout only
+it reads, are opt-in as for ``gemm_fp6``: the op runs them only where the MXFP6 setting names the hybrid
+(``default_backend=BackendType.FLYDSL_HYBRID``, a pin, or an MXFP6 autotune request ``fp6:autotune``). By default, and
+with ``PRIMUS_TURBO_AUTO_TUNE=1`` alone, every GEMM is the native FLYDSL kernel on AITER's layout.
+``kernels/gemm/mlp_fp6_impl.py`` has the composition.
 
 Where it differs from ``gemm_fp6(...)`` -> bias -> GELU -> ``gemm_fp6(...)``:
 
@@ -343,7 +346,9 @@ def mlp_fp6(
         b1: fc1 bias, ``[F]``, bf16, or ``None``.
         w2: fc2 weight, ``[H, F]``, bf16.
         b2: fc2 bias, ``[H]``, bf16, or ``None``; added to the result outside the fused kernels.
-        config: :class:`Float6QuantConfig` of both linears; ``None`` means the default.
+        config: :class:`Float6QuantConfig` of both linears; ``None`` means the default. Its ``default_backend`` set to
+            ``BackendType.FLYDSL_HYBRID`` runs the MXFP6 GEMMs on the hybrid backend, in the tilescale layout where it
+            reads one (an MXFP4 dgrad / wgrad GEMM is not an MXFP6 one: it has its own layout).
         fuse_bgrad_accum_pattern: ``"megatron"`` sends the gradients of ``w1``, ``w2`` and ``b1`` (each that requires
             one) to their ``main_grad`` (each must carry ``main_grad`` and ``grad_added_to_main_grad``) and returns a
             placeholder for it; see the module docstring for the accumulate and the overwrite modes. ``None`` (the
