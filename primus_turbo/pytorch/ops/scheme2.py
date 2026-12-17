@@ -206,6 +206,8 @@ def note(kind, *shapes):
 
 
 def next_call() -> int:
+    if _DPW[0]:
+        _dp_rank_check()
     c = _state["call"]
     _state["call"] = c + 1
     return c
@@ -224,6 +226,29 @@ DP_RANK = [int(os.environ.get("NUMBUG_DP_RANK", "0"))]  # data-parallel rank (se
 
 def set_dp_rank(r: int):
     DP_RANK[0] = int(r)
+    _DPW[0] = False
+
+
+# Scheme 2/3/4 fold the DP rank into the activation-side keys (DPKEY), so that data-parallel replicas draw independent
+# signs. In a multi-process run that never set it (set_dp_rank / NUMBUG_DP_RANK) every replica uses the rank-0 keys:
+# warn once at the first sign-scheme GEMM. Not an error: with tensor / expert parallelism only, the ranks share one DP
+# rank and the rank-free keys are right.
+_DPW = [SCHEME in ("s2", "s3", "s4") and DPKEY and "NUMBUG_DP_RANK" not in os.environ]
+
+
+def _dp_rank_check():
+    _DPW[0] = False
+    dist = getattr(torch, "distributed", None)
+    if dist is not None and dist.is_available() and dist.is_initialized():
+        ws = dist.get_world_size()
+    else:
+        ws = int(os.environ.get("WORLD_SIZE", "1") or 1)
+    if ws > 1:
+        import warnings
+
+        warnings.warn(f"numbug Scheme {SCHEME[1]}: world size {ws} but the DP rank was never set "
+                      "(scheme2.set_dp_rank / NUMBUG_DP_RANK); every data-parallel replica draws the same activation "
+                      "signs", stacklevel=3)
 
 
 _KC = {}  # memo of key() / wkey() (keyed by iteration too; cleared in set_iteration)
