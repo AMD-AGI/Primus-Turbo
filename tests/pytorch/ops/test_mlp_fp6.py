@@ -961,6 +961,106 @@ def test_wgrad_overwrite_refuses_bad_arguments(monkeypatch):
     mlp_fp6(x, w1, b1, w2, b2, wgrad_overwrite=(False, True, False), **megatron)
 
 
+# ── b1's gradient returned: bgrad_into_main_grad=False ─────────────────────────────────────────────────────
+
+
+def test_bgrad_into_main_grad_refuses_bad_arguments(monkeypatch):
+    """``bgrad_into_main_grad=False`` is a mode of the Megatron pattern, and a store of b1 contradicts it: refused
+    before anything runs, with a message. ``True`` is the default and needs nothing."""
+    _install(monkeypatch, real=False)
+    x, w1, b1, w2, b2 = (t.requires_grad_(True) for t in _good())
+    _with_main_grads((w1, b1, w2))
+    megatron = dict(config=AITER_CFG, fuse_bgrad_accum_pattern="megatron")
+
+    with pytest.raises(
+        ValueError, match="bgrad_into_main_grad=False.*needs fuse_bgrad_accum_pattern='megatron'"
+    ):
+        mlp_fp6(x, w1, b1, w2, b2, config=AITER_CFG, bgrad_into_main_grad=False)
+    with pytest.raises(ValueError, match="needs fuse_bgrad_accum_pattern='megatron'"):
+        with torch.no_grad():  # refused before the grad mode is looked at
+            mlp_fp6(x, w1, b1, w2, b2, config=AITER_CFG, bgrad_into_main_grad=False)
+    mlp_fp6(
+        x, w1, b1, w2, b2, config=AITER_CFG, bgrad_into_main_grad=True
+    )  # the default, without the pattern
+    for bad in (None, 0, 1, "no"):
+        with pytest.raises(ValueError, match="bgrad_into_main_grad must be a bool"):
+            mlp_fp6(x, w1, b1, w2, b2, bgrad_into_main_grad=bad, **megatron)
+
+    # b1 is not stored into main_grad, so a True for it in the tuple is a contradiction; False (nothing stored) is fine
+    with pytest.raises(
+        ValueError,
+        match=r"wgrad_overwrite\[1\] \(b1\) is True but bgrad_into_main_grad=False.*pass False for b1",
+    ):
+        mlp_fp6(
+            x, w1, b1, w2, b2, wgrad_overwrite=(False, True, False), bgrad_into_main_grad=False, **megatron
+        )
+    with pytest.raises(ValueError, match=r"wgrad_overwrite\[1\] \(b1\) is True"):
+        mlp_fp6(x, w1, b1, w2, b2, wgrad_overwrite=(True, True, True), bgrad_into_main_grad=False, **megatron)
+    for flags in ((True, False, True), (False, False, False), [True, False, False]):
+        mlp_fp6(x, w1, b1, w2, b2, wgrad_overwrite=flags, bgrad_into_main_grad=False, **megatron)
+    mlp_fp6(x, w1, b1, w2, b2, wgrad_overwrite=(True, True, True), bgrad_into_main_grad=True, **megatron)
+
+
+BGRAD_OFF_TUPLES = [
+    pytest.param(None, id="none"),
+    pytest.param((False, False, False), id="add"),
+    pytest.param((True, False, True), id="store"),
+    pytest.param((True, False, False), id="w1_stored"),
+    pytest.param((False, False, True), id="w2_stored"),
+]
+
+
+@pytest.mark.parametrize("switch", [False, True])
+@pytest.mark.parametrize("flags", BGRAD_OFF_TUPLES)
+def test_bgrad_into_main_grad_false_returns_b1s_gradient_as_usual(
+    monkeypatch, overwrite_switch, switch, flags
+):
+    """With ``bgrad_into_main_grad=False`` b1 needs no ``main_grad`` and no claim: its gradient comes back through
+    autograd exactly as the default path returns it, ``mlp_fp6_bgrad_into_`` is not called and nothing is reported for
+    it; w1 and w2 go to their ``main_grad`` as before (stored or added, by the tuple or the switch). With the default
+    the same call sends b1's gradient to ``main_grad`` through that op."""
+    _install(monkeypatch, real=True)
+    overwrite_switch(switch)
+    torch.manual_seed(19)
+    ops = _operands(256, 256, 512, 256)
+    grad_out = torch.randn(256, 256).to(BF16)
+    ref_ops = _clone(*ops)
+    mlp_fp6(*ref_ops, config=AITER_CFG).backward(grad_out)
+
+    calls = []
+    real_op = OPS_MLP.mlp_fp6_bgrad_into_
+    monkeypatch.setattr(OPS_MLP, "mlp_fp6_bgrad_into_", lambda *args: calls.append(args) or real_op(*args))
+    megatron = dict(config=AITER_CFG, fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=flags)
+
+    got_ops = _clone(*ops)
+    _with_main_grads((got_ops[1], got_ops[3]), poison=True)  # b1 has neither a main_grad nor a claim
+    mlp_fp6(*got_ops, bgrad_into_main_grad=False, **megatron).backward(grad_out)
+
+    assert calls == []
+    assert not hasattr(got_ops[2], "main_grad") and not hasattr(got_ops[2], "grad_added_to_main_grad")
+    assert torch.equal(got_ops[2].grad, ref_ops[2].grad) and got_ops[2].grad.dtype == BF16
+    assert torch.equal(got_ops[0].grad, ref_ops[0].grad) and torch.equal(got_ops[4].grad, ref_ops[4].grad)
+    stores = {1: flags[0] if flags else switch, 3: flags[2] if flags else switch}
+    for pos, name in ((1, "w1"), (3, "w2")):
+        got = got_ops[pos]
+        assert got.grad_added_to_main_grad, name
+        assert got.grad.shape == got.shape and got.grad.dtype == got.dtype, name  # the placeholder
+    # poisoned buffers: a store makes them finite and equal to the returned gradient, an add leaves the NaN prior
+    for pos in (1, 3):
+        stored = torch.isfinite(got_ops[pos].main_grad).all().item()
+        assert stored == stores[pos], pos
+        if stored:
+            assert torch.equal(got_ops[pos].main_grad, ref_ops[pos].grad), pos
+    assert grad_ownership.begin_step() == {_slice_of(got_ops[pos].main_grad) for pos in (1, 3) if stores[pos]}
+
+    # the default sends b1's gradient to main_grad through the op
+    calls.clear()
+    got_ops = _clone(*ops)
+    _with_main_grads(got_ops[1:4])
+    mlp_fp6(*got_ops, bgrad_into_main_grad=True, **{**megatron, "wgrad_overwrite": flags}).backward(grad_out)
+    assert len(calls) == 1 and got_ops[2].grad_added_to_main_grad
+
+
 @pytest.mark.parametrize("wgrad", ["aiter", "tilescale", "fp4"])
 def test_wgrad_overwrite_needs_an_aligned_buffer_off_aiters_layout(monkeypatch, wgrad):
     """The switch's rule, as an error for a caller that asked for the store: off AITER's layout a ``main_grad`` at an

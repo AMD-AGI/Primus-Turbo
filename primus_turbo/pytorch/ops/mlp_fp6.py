@@ -34,6 +34,13 @@ reported to ``core.grad_ownership`` as overwritten. That replaces whatever ``mai
 every optimizer step makes a single contribution to each weight's ``main_grad``. ``b2``'s gradient is not fused: it is
 the gradient of the ``out + b2`` add outside the function, which autograd returns as usual (Megatron's hook adds it).
 
+``bgrad_into_main_grad=False`` takes ``b1`` out of the pattern, for a framework that routes the small (bias) gradients
+to ``main_grad`` only when it is configured to (Megatron's small-grads option, whose setting the caller passes straight
+through): ``b1``'s gradient is then returned through autograd as its normal bf16 ``.grad`` (the column sum of fc1's output
+gradient, as the default path computes it), for the framework's hook to add. ``b1`` needs no ``main_grad`` and no claim,
+nothing is reported to ``core.grad_ownership`` for it, and ``w1`` and ``w2`` behave as before. The default (``True``)
+sends ``b1``'s gradient to ``main_grad`` with the weights'.
+
 A framework that picks the mode per weight on every forward (Megatron's: store into a bf16 contiguous buffer when the
 step has one microbatch, add otherwise) passes it as ``wgrad_overwrite=(w1, b1, w2)``: each ``True`` stores that
 gradient with beta = 0, each ``False`` adds it, whatever the switch says. The decision is the caller's, so the op does
@@ -42,7 +49,9 @@ layout). The ``grad_added_to_main_grad`` claim is the caller's to make: the op m
 marked yet, so a caller that compiles the call can mark the parameters before it and the op then only checks them.
 The op cannot see how often a weight is used in a step, so detecting a weight used twice in one step -- where a store
 would erase the first use's gradient -- is the caller's job too. The tuple is a compile-time constant:
-``torch.compile`` guards on it and compiles once per distinct value (at most eight).
+``torch.compile`` guards on it and compiles once per distinct value (at most eight). With
+``bgrad_into_main_grad=False`` its ``b1`` entry must be ``False``: b1 is not written to ``main_grad``, so a ``True`` is
+refused.
 """
 
 from typing import Optional, Tuple
@@ -84,7 +93,8 @@ class FP6MLPMXFunction(torch.autograd.Function):
     gradient nothing asks for still run).
 
     With ``fuse_bgrad_accum_pattern="megatron"`` the gradient of each of ``w1``, ``w2`` and ``b1`` that requires one
-    goes to its ``main_grad`` and autograd gets a placeholder for it (module docstring). The weights are then saved
+    goes to its ``main_grad`` and autograd gets a placeholder for it (module docstring); with
+    ``bgrad_into_main_grad=False`` ``b1``'s is returned as usual instead. The weights are then saved
     for backward to reach their ``main_grad``: that is a view of a shared gradient buffer, and saving the view itself
     would trip the version check when another view accumulates."""
 
@@ -100,12 +110,13 @@ class FP6MLPMXFunction(torch.autograd.Function):
         default_backend: Optional[int],
         fuse_bgrad_accum_pattern: Optional[str] = None,
         wgrad_overwrite: Optional[Tuple[bool, bool, bool]] = None,
+        bgrad_into_main_grad: bool = True,
     ):
         out, *saved = mlp_fp6_fwd_impl(x, w1, b1, w2, fc1_layouts, fc2_layouts, True, default_backend)
         fuse = fuse_bgrad_accum_pattern is not None
         ctx.fuse_w1 = fuse and w1.requires_grad
         ctx.fuse_w2 = fuse and w2.requires_grad
-        ctx.fuse_b1 = fuse and b1 is not None and b1.requires_grad
+        ctx.fuse_b1 = fuse and bgrad_into_main_grad and b1 is not None and b1.requires_grad
         ctx.save_for_backward(*saved, b1, w1 if ctx.fuse_w1 else None, w2 if ctx.fuse_w2 else None)
         ctx.layouts = (fc1_layouts, fc2_layouts)
         ctx.k = x.shape[1]  # the blobs carry no shape
@@ -184,13 +195,14 @@ class FP6MLPMXFunction(torch.autograd.Function):
             grad_w2 = _placeholder(w2)
         if b1_main_grad is not None:
             grad_b1 = _placeholder(b1)
-        return grad_x, grad_w1, grad_b1 if want_b1_grad else None, grad_w2, None, None, None, None, None
+        return grad_x, grad_w1, grad_b1 if want_b1_grad else None, grad_w2, None, None, None, None, None, None
 
 
-def _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern: Optional[str]) -> None:
+def _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern: Optional[str], claim_b1: bool = True) -> None:
     """For ``fuse_bgrad_accum_pattern="megatron"``: check that each of ``w1``, ``b1`` and ``w2`` that requires a
     gradient carries a ``main_grad`` of its own shape on its own device (``_setup_fused_grad_accum``, the check
-    ``gemm_fp6`` makes) and mark it ``grad_added_to_main_grad``, so the framework's hook does not add the placeholder.
+    ``gemm_fp6`` makes) and mark it ``grad_added_to_main_grad``, so the framework's hook does not add the placeholder
+    (``b1`` is left out with ``claim_b1=False``: its gradient is returned, not sent to ``main_grad``).
     A parameter the caller has already marked is checked the same way and not written again, so a caller that
     compiles the call can mark the parameters before it. A parameter that fails the check leaves none of the ones
     marked before it claimed."""
@@ -199,7 +211,7 @@ def _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern: Optional[str]) -> No
     marked = []
     try:
         for name, param in (("w1", w1), ("b1", b1), ("w2", w2)):
-            if param is None or not param.requires_grad:
+            if param is None or not param.requires_grad or (name == "b1" and not claim_b1):
                 continue
             if getattr(param, "grad_added_to_main_grad", False):
                 assert hasattr(param, "main_grad"), f"{name}.main_grad must be set up before the call."
@@ -219,9 +231,25 @@ def _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern: Optional[str]) -> No
         raise
 
 
-def _check_wgrad_overwrite(wgrad_overwrite, fuse_bgrad_accum_pattern: Optional[str]):
+def _check_bgrad_into_main_grad(bgrad_into_main_grad, fuse_bgrad_accum_pattern: Optional[str]) -> None:
+    """``bgrad_into_main_grad`` is a bool, and ``False`` (b1's gradient returned, not sent to ``main_grad``) is a mode of
+    the Megatron pattern: refused without it."""
+    if not isinstance(bgrad_into_main_grad, bool):
+        raise ValueError(f"mlp_fp6: bgrad_into_main_grad must be a bool, got {bgrad_into_main_grad!r}.")
+    if not bgrad_into_main_grad and fuse_bgrad_accum_pattern is None:
+        raise ValueError(
+            "mlp_fp6: bgrad_into_main_grad=False chooses how b1's gradient is handled by the Megatron pattern: it "
+            "needs fuse_bgrad_accum_pattern='megatron'."
+        )
+
+
+def _check_wgrad_overwrite(
+    wgrad_overwrite, fuse_bgrad_accum_pattern: Optional[str], bgrad_into_main_grad: bool = True
+):
     """``wgrad_overwrite`` as a tuple of three bools, or None; refused without the Megatron pattern or in any other
-    form. (What a ``True`` needs of the buffer is checked once the operands are known: ``_check_overwrite_buffers``.)"""
+    form, and with a ``True`` for b1 when b1's gradient is not sent to ``main_grad`` (``False`` is accepted: nothing is
+    stored). (What a ``True`` needs of the buffer is checked once the operands are known:
+    ``_check_overwrite_buffers``.)"""
     if wgrad_overwrite is None:
         return None
     if fuse_bgrad_accum_pattern is None:
@@ -233,6 +261,11 @@ def _check_wgrad_overwrite(wgrad_overwrite, fuse_bgrad_accum_pattern: Optional[s
     if flags is None or len(flags) != 3 or not all(isinstance(flag, bool) for flag in flags):
         raise ValueError(
             f"mlp_fp6: wgrad_overwrite must be a (w1, b1, w2) tuple of three bools, got {wgrad_overwrite!r}."
+        )
+    if flags[1] and not bgrad_into_main_grad:
+        raise ValueError(
+            "mlp_fp6: wgrad_overwrite[1] (b1) is True but bgrad_into_main_grad=False: b1's gradient is returned "
+            "through autograd, not stored into main_grad (pass False for b1)."
         )
     return flags
 
@@ -296,6 +329,7 @@ def mlp_fp6(
     config: Optional[Float6QuantConfig] = None,
     fuse_bgrad_accum_pattern: Optional[str] = None,
     wgrad_overwrite: Optional[Tuple[bool, bool, bool]] = None,
+    bgrad_into_main_grad: bool = True,
 ) -> torch.Tensor:
     """MLP ``gelu_tanh(x @ w1.T + b1) @ w2.T + b2`` with MXFP6 GEMMs, supporting autograd.
 
@@ -317,8 +351,15 @@ def mlp_fp6(
         wgrad_overwrite: ``(w1, b1, w2)``, only with ``fuse_bgrad_accum_pattern="megatron"``: per parameter, ``True``
             stores its gradient into ``main_grad`` with beta = 0 (a bf16 contiguous buffer, replaced), ``False`` adds
             it. ``None`` (the default) lets ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`` and the buffer decide, as for
-            ``gemm_fp6``. The caller sets ``grad_added_to_main_grad`` before the call when the op is compiled, and detects
-            a weight used twice in one step; each distinct tuple compiles once under ``torch.compile``.
+            ``gemm_fp6``. The caller may set ``grad_added_to_main_grad`` before the call (the op then only checks it), and
+            detects a weight used twice in one step; each distinct tuple compiles once under ``torch.compile``. With
+            ``bgrad_into_main_grad=False`` the ``b1`` entry must be ``False`` (a ``True`` is refused).
+        bgrad_into_main_grad: only with ``fuse_bgrad_accum_pattern="megatron"`` (``False`` is refused without it).
+            ``True`` (the default) sends ``b1``'s gradient to ``b1.main_grad`` with the weights'. ``False`` returns it
+            through autograd as ``b1``'s normal bf16 ``.grad``, for the framework's hook to add: ``b1`` then needs no
+            ``main_grad`` and no ``grad_added_to_main_grad``, nothing is reported to ``core.grad_ownership`` for it, and
+            ``w1`` and ``w2`` behave as before. A framework that routes small gradients to ``main_grad`` only when
+            configured to (Megatron's small-grads option) passes its setting straight through.
 
     M, K, F and H must each be a multiple of 256: each is an output dimension of one of the six GEMMs.
 
@@ -343,7 +384,8 @@ def mlp_fp6(
         raise ValueError(
             f"fuse_bgrad_accum_pattern must be None or 'megatron', got {fuse_bgrad_accum_pattern!r}."
         )
-    wgrad_overwrite = _check_wgrad_overwrite(wgrad_overwrite, fuse_bgrad_accum_pattern)
+    _check_bgrad_into_main_grad(bgrad_into_main_grad, fuse_bgrad_accum_pattern)
+    wgrad_overwrite = _check_wgrad_overwrite(wgrad_overwrite, fuse_bgrad_accum_pattern, bgrad_into_main_grad)
     _check_operands(x, w1, b1, w2, b2)
     supported, reason = check_mxfp6_support(x.device)
     if not supported:
@@ -357,7 +399,7 @@ def mlp_fp6(
     default_backend = None if config.default_backend is None else config.default_backend.value
 
     if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (x, w1, b1, w2)):
-        _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern)
+        _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern, bgrad_into_main_grad)
         if wgrad_overwrite is not None:
             _check_overwrite_buffers(wgrad_overwrite, w1, b1, w2, fc1_layouts, fc2_layouts)
         out = FP6MLPMXFunction.apply(
@@ -370,6 +412,7 @@ def mlp_fp6(
             default_backend,
             fuse_bgrad_accum_pattern,
             wgrad_overwrite,
+            bgrad_into_main_grad,
         )
     else:
         out = mlp_fp6_fwd_impl(x, w1, b1, w2, fc1_layouts, fc2_layouts, False, default_backend)[0]
