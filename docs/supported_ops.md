@@ -53,6 +53,7 @@ notes; the kernel backend behind each cell is in
 | `gemm_fp4` | MXFP4 | — | ✅ | — | See [MXFP4 training](./features/mxfp4.md) |
 | `gemm_fp6` | MXFP6 (E2M3) | — | ✅ | — | M, N, K multiples of 256 |
 | `mlp_fp4` | MXFP4 | — | ✅ | — | Dense GLU MLP with fused activation. See [MXFP4 training](./features/mxfp4.md) |
+| `adaln_gemm_fwd`, `adaln_gemm_dgrad`, `adaln_gemm_wgrad`, `adaln_gemm_wgrad_out` | BF16 | — | ✅ | — | fwd only (kernel-level ops; the caller wires the backward). A DiT's AdaLN modulation linear at a skinny micro-batch: M ≤ 64, K a multiple of 128, N a multiple of 256, within the measured bounds (`adaln_gemm_supported`); other shapes fall back to the caller's GEMM. `adaln_gemm_wgrad_out` overwrites `out` (e.g. a bf16 `main_grad`) |
 
 ### 2.2 Grouped GEMM (MoE experts)
 
