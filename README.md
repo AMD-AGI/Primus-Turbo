@@ -36,16 +36,19 @@ Every operator's precisions, per-GPU support and kernel backends are in **[Scope
 
 **Latest release · [v0.8.0](https://github.com/AMD-AGI/Primus-Turbo/releases/tag/v0.8.0) · December 8, 2026.** Adds [fused collective GEMM](./docs/features/fused_collective_gemm.md) and collective-fused attention on MI355X, MXFP8 training, Muse Spark attention and ZeroEP on MI455X, [flex attention](./docs/flex_attention.md), fused DiT block ops for FLUX and Wan, and grouped GEMM and DeepEP for JAX MaxText MoE training.
 
+**Since v0.8.0 (main)**
+
+- **Dec 17 · Fused AdaLN ops for DiT training on MI355X.** `ln_modulate` (LayerNorm + AdaLN modulate in the `[S, B, H]` layout, with a single-pass backward), FlyDSL GEMMs for the AdaLN modulation linear at micro-batch sizes (M ≤ 64), and `dit_qk_norm_rope(return_rstd=True)`. [PR #818](https://github.com/AMD-AGI/Primus-Turbo/pull/818) · [#817](https://github.com/AMD-AGI/Primus-Turbo/pull/817) · [#811](https://github.com/AMD-AGI/Primus-Turbo/pull/811)
+- **Dec 16 · Kimi K3.1 and MiniMax-M3 experts on [MegaMoE](./docs/features/mega_moe.md) on MI455X.** BF16 MegaMoE computes Kimi K3's SiTU expert activation and MXFP8 MegaMoE MiniMax-M3's swigluoai, forward and backward. [PR #830](https://github.com/AMD-AGI/Primus-Turbo/pull/830)
+- **Dec 11 · FlyDSL BF16 GEMM on MI455X.** A FlyDSL backend for the BF16 NT GEMM (a linear layer's forward), which auto-tune weighs against hipBLASLt and Triton. [PR #816](https://github.com/AMD-AGI/Primus-Turbo/pull/816)
+- **Dec 10 · MXFP6 training on MI355X.** `gemm_fp6` with `Float6QuantConfig` runs forward, dgrad and wgrad in MXFP6 (E2M3, E8M0 block scales), with MXFP6 packers, a native FlyDSL GEMM and an AITER fallback. [PR #749](https://github.com/AMD-AGI/Primus-Turbo/pull/749)
+- **Dec 9 · Architecture capability query.** `primus_turbo.capabilities.has(feature, arch)` tells a framework which architecture-specific features an installation has, without importing torch. [PR #796](https://github.com/AMD-AGI/Primus-Turbo/pull/796)
+
 **In v0.8.0**
 
 - **Dec 8 · Fused DiT block ops for Wan on MI355X.** QK RMSNorm across heads + RoPE, the FFN down-projection with its gated residual, and single-pass backwards for the `[B, S, H]` LayerNorm family. [PR #745](https://github.com/AMD-AGI/Primus-Turbo/pull/745)
 - **Dec 7 · DeepEP for JAX MaxText training.** Intra- and internode dispatch / combine with FP8 dispatch, MoE permute and remat-friendly handles. [PR #754](https://github.com/AMD-AGI/Primus-Turbo/pull/754)
 - **Dec 7 · ZeroEP on MI455X.** The SDMA engines move token rows between ranks, and dispatch writes straight into expert-contiguous buffers for the grouped GEMM. [PR #769](https://github.com/AMD-AGI/Primus-Turbo/pull/769)
-- **Dec 2 · [Flex attention](./docs/flex_attention.md) on MI300X and MI355X.** Custom score and mask functions fused into the kernels, forward and backward, without `torch.compile`. [PR #564](https://github.com/AMD-AGI/Primus-Turbo/pull/564)
-- **Dec 1 · Muse Spark attention on MI455X.** Head dim 64 and the causal sliding window on the FlyDSL attention kernels. [PR #738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)
-- **Dec 1 · MXFP8 training on MI455X.** FlyDSL kernels for dense GEMM, grouped GEMM, grouped MLP and staged [MegaMoE](./docs/features/mega_moe.md). [PR #738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)
-- **Nov 28 · Ulysses all-to-all fused into attention on MI355X.** `ulysses_mega_attn` runs the all-to-alls and causal attention as one kernel, forward and backward. [PR #708](https://github.com/AMD-AGI/Primus-Turbo/pull/708)
-- **Nov 28 · MLA attention on MI355X.** `flash_attn_func` runs the DeepSeek-V3 / Kimi-K2 MLA head dims (q / k 192, v 128) on FlyDSL kernels. [PR #707](https://github.com/AMD-AGI/Primus-Turbo/pull/707)
 
 [Release changelog](./CHANGELOG.md#v080--20261208) · [Full update history](./docs/history.md)
 
