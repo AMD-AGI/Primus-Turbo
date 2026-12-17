@@ -83,6 +83,7 @@ for it in range(start_step, end_step):
 | unsupported kernel flag combinations (beta = 1 with output signs, masked K tail, K block != 128, sign flags without the C-neg compile) | compile-time `static_assert` |
 | multi-process Scheme 2/3/4 run without a DP rank | one warning: every DP replica draws the same activation signs |
 | Scheme 4 at dsv4up cluster > 1 | one log line per edge: the bits differ from cluster 1 |
+| `EVICT_SAFE=1` lockstep finds an odd number of phase-shift barrier sites, or none in a plain / Scheme 1 kernel | Scheme 4 compile (odd count): `RuntimeError`; otherwise a warning |
 
 Kernel tests that pass `NB_TS` directly, without `NUMBUG_SCHEME=s4`, bypass the host-side Scheme 4 checks. The freshness counter is host-only: a captured graph counts once, at capture. A graph replayed for many steps without `set_iteration()` is not detected.
 
@@ -97,9 +98,11 @@ In these products, many small terms of one sign sit under one large term: the Gr
 
 ## Eviction safety (`PRIMUS_TURBO_GEMM_EVICT_SAFE=1`)
 
-`EVICT_SAFE=1` forces cluster 1, which is the canonical Scheme 4 tile map. It also installs a lockstep IR rewrite. Cluster-1 kernels have no phase-shift barriers for that rewrite to remove, so in practice `EVICT_SAFE=1` means "cluster 1".
+`EVICT_SAFE=1` means cluster 1 plus lockstep:
+- **Cluster 1** is also the canonical Scheme 4 tile map.
+- **Lockstep** is an LLVM-IR rewrite that removes the warp-pipeline phase-shift barriers, so all 8 warps pass the same barriers; the bits do not change. Plain and Scheme 1 dsv4up / split kernels have two such sites at cluster 1, and lockstep removes them. Scheme 4 kernels have none: their two loop copies run without the phase shift, so all warps already pass the same unconditional barrier sequence and there is nothing to remove.
 
-It is a mitigation that narrows the exposure to queue eviction (CWSR save / restore while TDM loads are in flight). It is not immunity: silent tile corruption is still possible at cluster 1. The fixes are:
+`EVICT_SAFE=1` is a mitigation that narrows the exposure to queue eviction (CWSR save / restore while TDM loads are in flight). Neither cluster 1 nor lockstep is immunity: silent tile corruption is still possible with both. The fixes are:
 - on the kernel side, a `v_nop` after every TDM (replay mode) and duplicated TDMs with doubled waits (drop mode);
 - a driver fix;
 - avoiding evictions, e.g. with NUMA balancing off.
@@ -127,6 +130,6 @@ The sign-scheme branches therefore refuse FNUZ operands.
 | `NUMBUG_S4_ALLOW_STALE_SEED` | `0` | `1`: a stale seed warns once instead of raising |
 | `NUMBUG_ALLOW_UNINSTRUMENTED` | empty | comma list of entries allowed to run unsigned under a scheme (`gemm_fp4`, `grouped_gemm_fp4`, `mlp_fp4`, `grouped_mlp_fp4`, `gemm_mxfp4_gfx1250`, `mlp_mxfp4_gfx1250`, `a6w4`, `grouped_mlp_fp8`, `flash_attn_fp8`, `flash_attn_fp8_usp`) |
 | `NUMBUG_TEST_MODE` | `0` | `1` allows the `NUMBUG_NEG_*` negative controls (unit tests only) |
-| `PRIMUS_TURBO_GEMM_EVICT_SAFE` | `0` | `1`: cluster 1 (canonical Scheme 4 tile map) |
+| `PRIMUS_TURBO_GEMM_EVICT_SAFE` | `0` | `1`: cluster 1 (canonical Scheme 4 tile map) plus lockstep |
 | `PRIMUS_TURBO_DSV4UP_CLUSTER` | `2` | preferred dsv4up cluster edge (part of the Scheme 4 contract) |
 | `PRIMUS_TURBO_DSV4UP_SMALLTILE` | see `envs.py` | GEMMs routed to dsv4s (part of the Scheme 4 contract) |
