@@ -838,6 +838,10 @@ def flash_attn_fp8_usp_func(
     ulysses_group=None,
     ring_group=None,
 ):
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("flash_attn_fp8_usp")
+
     # q/k/v are logically [b, s, h, d] in every layout; only their storage differs.
     # The A2A packing (combine_qkv_before_a2a) copies any storage into contiguous buffers.
     qkv_format = _infer_qkv_format(q, k, v)

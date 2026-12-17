@@ -512,6 +512,10 @@ def grouped_mlp_fp4(
     Returns:
         [total_m, K_out] in ``out_dtype``.
     """
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("grouped_mlp_fp4")
+
     if config is None:
         config = Float4QuantConfig()
 

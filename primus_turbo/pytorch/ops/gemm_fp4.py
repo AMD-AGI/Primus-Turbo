@@ -385,6 +385,10 @@ def gemm_fp4(
         >>> out = gemm_fp4(a, b, trans_b=True, config=config)
 
     """
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("gemm_fp4")
+
     if config is None:
         config = Float4QuantConfig()
 

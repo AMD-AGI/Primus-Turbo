@@ -672,6 +672,10 @@ def flash_attn_fp8_func(
     return_attn_probs=False,
     fp8_config: Optional[Float8QuantConfig] = None,
 ):
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("flash_attn_fp8")
+
     # q/k/v are logically [b, s, h, d] in every layout; only their storage differs.
     # block_scaling_node repacks any storage into the bshd-contiguous FP8 the kernel reads.
     qkv_format = _infer_qkv_format(q, k, v)

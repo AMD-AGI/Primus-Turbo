@@ -162,6 +162,10 @@ class MXFP4GemmGfx1250Function(torch.autograd.Function):
 
 
 def gemm_mxfp4_gfx1250(a, b, out_dtype, fuse_bgrad_accum_pattern=None):
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("gemm_mxfp4_gfx1250")
+
     return MXFP4GemmGfx1250Function.apply(a, b, out_dtype, fuse_bgrad_accum_pattern)
 
 
@@ -245,4 +249,8 @@ class MXFP4MlpGfx1250Function(torch.autograd.Function):
 
 def mlp_mxfp4_gfx1250(x, w1, w2, out_dtype, fuse_wgrad_accum_pattern=None):
     """fc2(silu(x W1[:I]^T) * (x W1[I:]^T)) for x [M, K], w1 [2I, K] (gate rows first), w2 [N, I]."""
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("mlp_mxfp4_gfx1250")
+
     return MXFP4MlpGfx1250Function.apply(x, w1, w2, out_dtype, fuse_wgrad_accum_pattern)

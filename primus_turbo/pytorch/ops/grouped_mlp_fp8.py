@@ -826,6 +826,10 @@ def grouped_mlp_fp8(
             clamp. With it the activation is ``f(min(gate, L)) * clamp(up, -L, L)``,
             whose backward is straight-through.
     """
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("grouped_mlp_fp8")
+
     if config is None:
         config = Float8QuantConfig()
 

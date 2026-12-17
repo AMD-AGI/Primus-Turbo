@@ -49,6 +49,10 @@ def a6w4_mm(a, b, bias=None):
 def a6w4_mm_prequant_w(a, wq, sb, n, bias=None):
     """a6w4_mm with the weight already quantized: wq / sb are quant_w_a6w4's bytes for an
     [n, K] weight, in any shape. This is how the MXFP4 all-gather hands the weight over."""
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("a6w4")
+
     from primus_turbo.flydsl.gemm.gemm_a6w4_kernel import M_ALIGN, gemm_a6w4
 
     quant_act_a6w4 = quantizers()[0]
@@ -100,6 +104,10 @@ def a6w4_mm_gelu_dual_prequant_w(a, wq, sb, n, bias=None, act_rounded=False):
     packs would cover the padding; both cases raise rather than return quietly wrong shapes,
     so the caller can keep the materialised path behind its own eligibility check.
     """
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("a6w4")
+
     from primus_turbo.flydsl.gemm.gemm_a6w4_kernel import M_ALIGN, gemm_a6w4
 
     quant_act_a6w4 = quantizers()[0]
@@ -116,6 +124,10 @@ def a6w4_mm_gelu_dual_prequant_w(a, wq, sb, n, bias=None, act_rounded=False):
 
 def a6w4_mm_gelu_dual_qa_prequant_w(aq, sa, wq, sb, n, bias=None, act_rounded=False):
     """`a6w4_mm_gelu_dual_prequant_w` with the activation already quantized."""
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("a6w4")
+
     from primus_turbo.flydsl.gemm.gemm_a6w4_kernel import M_ALIGN, gemm_a6w4
 
     m, k = aq.shape[0], wq.shape[1] * 2
@@ -150,6 +162,10 @@ def a6w4_mm_qa(aq, sa, b, bias=None):
 
 def a6w4_mm_qa_prequant_w(aq, sa, wq, sb, n, bias=None):
     """a6w4_mm with both operands already quantized."""
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("a6w4")
+
     from primus_turbo.flydsl.gemm.gemm_a6w4_kernel import M_ALIGN, gemm_a6w4
 
     m, k = aq.shape

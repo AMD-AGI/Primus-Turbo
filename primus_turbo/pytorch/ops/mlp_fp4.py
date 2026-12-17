@@ -372,6 +372,10 @@ def mlp_fp4(
     Returns:
         torch.Tensor: [M, K_out] output.
     """
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("mlp_fp4")
+
     if config is None:
         config = Float4QuantConfig()
     if activation is None:

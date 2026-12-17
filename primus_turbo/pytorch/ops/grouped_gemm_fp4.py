@@ -369,6 +369,10 @@ def grouped_gemm_fp4(
     Returns:
         Output [total_m, N].
     """
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("grouped_gemm_fp4")
+
     if config is None:
         config = Float4QuantConfig()
     if group_offs is None:

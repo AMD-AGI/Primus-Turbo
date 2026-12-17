@@ -481,6 +481,27 @@ def guard(name, always=False):
                               "kernels" if why else ""))
 
 
+_ALLOW_UNINST = frozenset(s.strip() for s in os.environ.get("NUMBUG_ALLOW_UNINSTRUMENTED", "").split(",") if s.strip())
+_ALLOW_LOGGED = set()
+
+
+def refuse(entry):
+    """Low-precision entry points that no sign scheme instruments (FP4 / FP6 GEMMs and MLPs, the fused-GLU grouped
+    FP8 MLP, FP8 attention): raise when a scheme is active, so a run cannot silently mix signed and unsigned GEMMs.
+    NUMBUG_ALLOW_UNINSTRUMENTED=entry[,entry...] lets the named entries run unsigned (logged once each). Plain runs:
+    one global check."""
+    if not ON:
+        return
+    if entry in _ALLOW_UNINST:
+        if entry not in _ALLOW_LOGGED:
+            _ALLOW_LOGGED.add(entry)
+            print(f"[numbug] scheme {SCHEME}: '{entry}' runs without signs (NUMBUG_ALLOW_UNINSTRUMENTED)", flush=True)
+        return
+    raise RuntimeError(f"numbug sign scheme {SCHEME}: '{entry}' is not instrumented (the schemes cover the FP8 / MXFP8 "
+                       "E4M3 GEMMs on dsv4up / dsv4s and the Triton grouped MXFP8 kernels only); use the FP8 GEMM "
+                       f"path, or set NUMBUG_ALLOW_UNINSTRUMENTED={entry} to run it unsigned on purpose")
+
+
 _type = {"t": None, "backend": None}
 
 
