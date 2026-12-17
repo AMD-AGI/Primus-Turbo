@@ -781,6 +781,148 @@ def test_megatron_pattern_refuses_bad_operands(monkeypatch):
         mlp_fp6(x, w1, b1, w2, b2, **pattern)
 
 
+OVERWRITE_MIXES = [
+    pytest.param((True, False, False), id="w1"),
+    pytest.param((False, True, True), id="b1_w2"),
+    pytest.param((True, True, True), id="all"),
+    pytest.param((False, False, False), id="none"),
+]
+
+
+@pytest.mark.parametrize("switch", [False, True])
+@pytest.mark.parametrize("flags", OVERWRITE_MIXES)
+def test_wgrad_overwrite_chooses_per_parameter_and_ignores_the_switch(
+    monkeypatch, overwrite_switch, switch, flags
+):
+    """``wgrad_overwrite=(w1, b1, w2)`` stores each ``True`` gradient into its (NaN-poisoned) ``main_grad`` and adds
+    each ``False`` one onto its prior contents, in one call, whichever way ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT``
+    is set; exactly the stored slices are reported as overwritten."""
+    _install(monkeypatch, real=True)
+    overwrite_switch(switch)
+    torch.manual_seed(16)
+    ops = _operands(256, 256, 512, 256)
+    grad_out = torch.randn(256, 256).to(BF16)
+    ref_ops = _clone(*ops)
+    mlp_fp6(*ref_ops, config=AITER_CFG).backward(grad_out)
+
+    got_ops = _clone(*ops)
+    _with_main_grads(got_ops[1:4])
+    positions = {"w1": 1, "w2": 3, "b1": 2}  # in ``ops``
+    stored = dict(zip(("w1", "b1", "w2"), flags))
+    priors = {name: got_ops[pos].main_grad.clone() for name, pos in positions.items()}
+    for name, pos in positions.items():
+        if stored[name]:
+            got_ops[pos].main_grad.fill_(float("nan"))
+    out = mlp_fp6(*got_ops, config=AITER_CFG, fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=flags)
+    out.backward(grad_out)
+
+    for name, pos in positions.items():
+        expected = ref_ops[pos].grad if stored[name] else priors[name].add_(ref_ops[pos].grad)
+        assert torch.equal(got_ops[pos].main_grad, expected), name
+        assert got_ops[pos].grad_added_to_main_grad, name
+    assert grad_ownership.begin_step() == {
+        _slice_of(got_ops[pos].main_grad) for name, pos in positions.items() if stored[name]
+    }
+
+
+def test_wgrad_overwrite_leaves_an_already_claimed_parameter_unwritten(monkeypatch, overwrite_switch):
+    """The caller may make the ``grad_added_to_main_grad`` claim (a compiled caller can mark the parameters before
+    the call): a parameter already marked is not written again, one that is not marked still gets the mark."""
+    _install(monkeypatch, real=True)
+    overwrite_switch(False)
+
+    class Logged(torch.nn.Parameter):
+        stores = []
+
+        def __setattr__(self, name, value):
+            Logged.stores.append(name)
+            super().__setattr__(name, value)
+
+    torch.manual_seed(17)
+    x, w1, b1, w2, b2 = _operands(256, 256, 512, 256)
+    w1, b1, w2 = (Logged(t.detach().clone()) for t in (w1, b1, w2))
+    claimed = {"w1": True, "b1": False, "w2": True}
+    for name, param in zip(("w1", "b1", "w2"), (w1, b1, w2)):
+        param.main_grad = torch.zeros(param.shape, dtype=BF16)
+        param.grad_added_to_main_grad = claimed[name]
+    Logged.stores.clear()
+    mlp_fp6(
+        x, w1, b1, w2, b2, config=AITER_CFG, fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=(True,) * 3
+    ).backward(torch.randn(256, 256).to(BF16))
+    assert Logged.stores == ["grad_added_to_main_grad"]  # b1's, the one parameter that was not marked
+    assert w1.grad_added_to_main_grad and b1.grad_added_to_main_grad and w2.grad_added_to_main_grad
+
+
+def test_wgrad_overwrite_refuses_bad_arguments(monkeypatch):
+    _install(monkeypatch, real=False)
+    x, w1, b1, w2, b2 = (t.requires_grad_(True) for t in _good())
+    _with_main_grads((w1, b1, w2))
+    megatron = dict(config=AITER_CFG, fuse_bgrad_accum_pattern="megatron")
+
+    with pytest.raises(ValueError, match="needs fuse_bgrad_accum_pattern='megatron'"):
+        mlp_fp6(x, w1, b1, w2, b2, config=AITER_CFG, wgrad_overwrite=(True, True, True))
+    with pytest.raises(ValueError, match="needs fuse_bgrad_accum_pattern='megatron'"):
+        with torch.no_grad():  # refused before the grad mode is looked at
+            mlp_fp6(x, w1, b1, w2, b2, config=AITER_CFG, wgrad_overwrite=(False, False, False))
+    for bad in [(True, True), (True,) * 4, (1, 0, 0), (True, None, False), True, "ttt", 3]:
+        with pytest.raises(
+            ValueError, match=r"wgrad_overwrite must be a \(w1, b1, w2\) tuple of three bools"
+        ):
+            mlp_fp6(x, w1, b1, w2, b2, wgrad_overwrite=bad, **megatron)
+    mlp_fp6(x, w1, b1, w2, b2, wgrad_overwrite=[True, False, False], **megatron)  # a list of three is as good
+
+    # a store needs a parameter that takes a gradient
+    with pytest.raises(
+        ValueError, match=r"wgrad_overwrite\[1\] is True but b1 has no gradient to store \(it is None\)"
+    ):
+        mlp_fp6(x, w1, None, w2, b2, wgrad_overwrite=(False, True, False), **megatron)
+    with pytest.raises(
+        ValueError, match=r"wgrad_overwrite\[1\] is True but b1 has no gradient to store \(it does not"
+    ):
+        mlp_fp6(x, w1, b1.detach(), w2, b2, wgrad_overwrite=(False, True, False), **megatron)
+    mlp_fp6(x, w1, None, w2, b2, wgrad_overwrite=(True, False, True), **megatron)
+
+    # ... into a bf16 contiguous buffer (accumulating into any other is fine)
+    w2.main_grad = w2.main_grad.float()
+    with pytest.raises(
+        ValueError, match=r"wgrad_overwrite\[2\] is True but w2.main_grad is a torch.float32 contig"
+    ):
+        mlp_fp6(x, w1, b1, w2, b2, wgrad_overwrite=(False, False, True), **megatron)
+    mlp_fp6(x, w1, b1, w2, b2, wgrad_overwrite=(True, True, False), **megatron)
+    w1.main_grad = torch.zeros(w1.shape[1], w1.shape[0], dtype=BF16).T  # right shape, strided
+    with pytest.raises(
+        ValueError, match=r"wgrad_overwrite\[0\] is True but w1.main_grad is a torch.bfloat16 non-contig"
+    ):
+        mlp_fp6(x, w1, b1, w2, b2, wgrad_overwrite=(True, False, False), **megatron)
+    mlp_fp6(x, w1, b1, w2, b2, wgrad_overwrite=(False, True, False), **megatron)
+
+
+@pytest.mark.parametrize("wgrad", ["aiter", "tilescale", "fp4"])
+def test_wgrad_overwrite_needs_an_aligned_buffer_off_aiters_layout(monkeypatch, wgrad):
+    """The switch's rule, as an error for a caller that asked for the store: off AITER's layout a ``main_grad`` at an
+    odd offset (a bf16 buffer without the distributed optimizer's padding) cannot be stored into; AITER's reads any."""
+    _install(monkeypatch, real=False)
+    plan = _plan("aiter", "aiter", wgrad)
+    monkeypatch.setattr(OPS_MLP, "mxfp6_linear_plan", lambda m, n, k, **kw: plan)
+    x, w1, b1, w2, _ = _operands(M, K, F_, H, b2=False)
+    base = torch.zeros(F_ * K + 8, dtype=BF16)
+    _with_main_grads((b1, w2))
+    w1.main_grad, w1.grad_added_to_main_grad = base[1 : 1 + F_ * K].view(F_, K), False  # 2 bytes off
+    assert w1.main_grad.data_ptr() % 16 != 0
+    call = lambda flags: mlp_fp6(  # noqa: E731
+        x, w1, b1, w2, config=AITER_CFG, fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=flags
+    )
+    call((False, True, True))  # accumulating, or storing into the aligned ones, is fine
+    if wgrad == "aiter":
+        call((True, True, True))
+    else:
+        with pytest.raises(
+            ValueError,
+            match=rf"wgrad_overwrite\[0\] is True but w1.main_grad is not 16-byte aligned.*{wgrad!r}",
+        ):
+            call((True, True, True))
+
+
 # ── kernels (gfx950) ───────────────────────────────────────────────────────────────────────────────────────────
 
 # (M, K, F, H): a small MLP, and a Flux double-block feed-forward at 8192 tokens
@@ -1040,14 +1182,16 @@ class _MegatronMLPReference(torch.autograd.Function):
 
 def _megatron_reference(x, w1, b1, w2, b2, config, mode):
     """The reference composition on the layouts ``config`` plans for fc1 and fc2 (``mode``: ``_RETURN``,
-    ``_ACCUMULATE`` or ``_OVERWRITE``, for the two weights and fc1's bias alike); fc2's bias is added by the caller."""
+    ``_ACCUMULATE`` or ``_OVERWRITE``, for the two weights and fc1's bias alike, or a ``(w1, b1, w2)`` tuple of them,
+    as Primus picks them per weight); fc2's bias is added by the caller."""
+    w1_mode, b1_mode, w2_mode = (mode,) * 3 if isinstance(mode, int) else mode
     m, k = x.shape
     f, h = w1.shape[0], w2.shape[0]
     fc1 = mxfp6_linear_plan(m, f, k, trans_a=False, trans_b=True, config=config, device=x.device)
     fc2 = mxfp6_linear_plan(m, h, f, trans_a=False, trans_b=True, config=config, device=x.device)
     backend = None if config.default_backend is None else config.default_backend.value
     out = _MegatronMLPReference.apply(
-        x, w1, b1, w2, tuple(fc1[:3]), tuple(fc2[:3]), mode, mode, mode, backend
+        x, w1, b1, w2, tuple(fc1[:3]), tuple(fc2[:3]), w1_mode, w2_mode, b1_mode, backend
     )
     return out if b2 is None else out + b2
 
@@ -1159,6 +1303,119 @@ def test_main_grad_is_bit_identical_to_the_megatron_function(
     finally:
         monkeypatch.delenv(SWITCH, raising=False)
         envs.reset_cache(SWITCH)
+
+
+# (w1, b1, w2): the mode of each, and the dtype of its main_grad; and the process-wide switch the tuple must outrank
+MIXED_MODES = [
+    pytest.param(
+        (_OVERWRITE, _ACCUMULATE, _ACCUMULATE), (BF16, BF16, torch.float32), True, id="w1_stored_switch_on"
+    ),
+    pytest.param(
+        (_ACCUMULATE, _OVERWRITE, _OVERWRITE),
+        (torch.float32, BF16, BF16),
+        False,
+        id="b1_w2_stored_switch_off",
+    ),
+]
+
+
+@requires_gfx950
+@pytest.mark.parametrize("modes, dtypes, switch", MIXED_MODES)
+@pytest.mark.parametrize("config_name", ["mxfp6_bwd", "recipe"])
+@pytest.mark.parametrize("shape", KERNEL_SHAPES)
+def test_wgrad_overwrite_mixed_modes_are_bit_identical_to_the_megatron_function(
+    shape, config_name, modes, dtypes, switch, overwrite_switch
+):
+    """A call that mixes the modes, as Megatron's per-weight choice does (a bf16 contiguous buffer is stored into, any
+    other is added to): some gradients are stored (a NaN-poisoned bf16 buffer), the others added (a non-zero prior, bf16
+    or fp32), whichever way the process-wide switch is set, and the output, ``x``'s gradient and all three
+    ``main_grad``s are bit-identical to the reference Function with the same modes; a second call adds onto all of them.
+    The stores are reported (the reference Function reports the weights'; fc1's bias is reported by the framework's
+    DDP hook, by the op here)."""
+    config = KERNEL_CONFIGS[config_name]
+    overwrite_switch(switch)
+    ops, grads = _gpu_operands(shape, seed=23)
+
+    def setup():
+        leaves = _clone(*ops)
+        for t, mode, dtype in zip((leaves[1], leaves[2], leaves[3]), modes, dtypes):  # w1, b1, w2
+            g = torch.Generator(device="cuda").manual_seed(7)  # the same prior in both copies
+            t.main_grad = (
+                torch.full(t.shape, float("nan"), dtype=dtype, device="cuda")
+                if mode == _OVERWRITE
+                else (torch.randn(t.shape, device="cuda", generator=g) * 0.1).to(dtype)
+            )
+            t.grad_added_to_main_grad = False
+        return leaves
+
+    ref_ops, got_ops = setup(), setup()
+    for step, g_out in enumerate(grads):
+        step_modes = modes if step == 0 else (_ACCUMULATE,) * 3
+        ref_out = _megatron_reference(*ref_ops, config, step_modes)
+        ref_out.backward(g_out)
+        ref_written = grad_ownership.begin_step()
+        got_out = mlp_fp6(
+            *got_ops,
+            config=config,
+            fuse_bgrad_accum_pattern="megatron",
+            wgrad_overwrite=tuple(mode == _OVERWRITE for mode in step_modes),
+        )
+        got_out.backward(g_out)
+        got_written = grad_ownership.begin_step()
+        torch.cuda.synchronize()
+
+        assert torch.equal(got_out, ref_out), f"output, microbatch {step}"
+        assert torch.equal(got_ops[0].grad, ref_ops[0].grad), f"x gradient, microbatch {step}"
+        assert torch.equal(got_ops[4].grad, ref_ops[4].grad), f"b2 gradient, microbatch {step}"
+        for name, pos in (("w1", 1), ("w2", 3), ("b1", 2)):
+            ref, got = ref_ops[pos], got_ops[pos]
+            assert torch.isfinite(got.main_grad.float()).all(), name
+            assert torch.equal(got.main_grad, ref.main_grad), f"{name}.main_grad, microbatch {step}"
+        stored = [
+            (name, pos)
+            for (name, pos), mode in zip((("w1", 1), ("b1", 2), ("w2", 3)), step_modes)
+            if mode == _OVERWRITE
+        ]
+        assert got_written == {_slice_of(got_ops[pos].main_grad) for _, pos in stored}
+        assert ref_written == {_slice_of(ref_ops[pos].main_grad) for name, pos in stored if name != "b1"}
+
+
+@requires_gfx950
+def test_torch_compile_per_block_with_wgrad_overwrite(overwrite_switch):
+    """A block-shaped region (the MLP and its residual add) compiled with ``fullgraph=True`` and the caller's claim
+    made outside it (as a compiled Megatron block may): every gradient is stored into its ``main_grad`` (bf16,
+    NaN-poisoned, bit-identical to the eager call), and the three stores, fc1's bias among them, are still reported to
+    ``grad_ownership`` at the buffers' own addresses."""
+    overwrite_switch(False)  # the tuple says store: the switch is not consulted
+    m, k, f, h = 512, 1024, 2048, 1024
+    torch.manual_seed(8)
+    ops = tuple((torch.randn(dims, device="cuda") * 0.1).to(BF16) for dims in ((m, k), (f, k), (f,), (h, f)))
+    grads = torch.randn(m, h, device="cuda").to(BF16)
+
+    def block(x, w1, b1, w2):
+        return x + mlp_fp6(
+            x, w1, b1, w2, fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=(True, True, True)
+        )
+
+    def run(fn):
+        x, w1, b1, w2 = (t.detach().clone().requires_grad_(True) for t in ops)
+        for p in (w1, b1, w2):
+            p.main_grad, p.grad_added_to_main_grad = (
+                torch.full_like(p, float("nan")),
+                True,
+            )  # claimed by the caller
+        fn(x, w1, b1, w2).backward(grads)
+        torch.cuda.synchronize()
+        written = grad_ownership.begin_step()
+        return [x.grad, w1.main_grad, b1.main_grad, w2.main_grad], written, (w1, b1, w2)
+
+    eager, eager_written, eager_params = run(block)
+    compiled, compiled_written, params = run(torch.compile(block, backend="inductor", fullgraph=True))
+    for name, e, c in zip(("x grad", "w1", "b1", "w2"), eager, compiled):
+        assert torch.isfinite(c.float()).all() and e.abs().max() > 0, name
+        assert torch.equal(e, c), name
+    assert eager_written == {_slice_of(p.main_grad) for p in eager_params}
+    assert compiled_written == {_slice_of(p.main_grad) for p in params}
 
 
 @requires_gfx950
