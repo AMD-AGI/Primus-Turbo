@@ -331,12 +331,23 @@ def dseed(device) -> torch.Tensor:
         d = torch.device(d.type, torch.cuda.current_device())
     t = _DSEED.get(d)
     if t is None:
+        _no_capture("creating the Scheme 4 device seed")
         t = _DSEED[d] = torch.full((1,), _state.get("dseed", dseed_value(0)), dtype=torch.int32, device=d)
     return t
 
 
+def _no_capture(what):
+    """Raise inside a CUDA graph capture: a captured seed fill would be replayed, resetting the seed of every replay
+    to the capture-time value (and a seed tensor created there would be initialized by the graph only)."""
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(f"numbug Scheme 4: {what} inside a CUDA graph capture; call scheme2.set_iteration(step) "
+                           "outside the captured region (once before the first capture, then before each replay)")
+
+
 def set_dseed(v: int):
     """Write the device seed v (int32 bits) on every device (stream-ordered fill, outside any captured graph)."""
+    if _DSEED:
+        _no_capture("writing the Scheme 4 device seed (set_iteration / set_dseed)")
     _state["dseed"] = i32(v)
     for t in _DSEED.values():
         t.fill_(_state["dseed"])
