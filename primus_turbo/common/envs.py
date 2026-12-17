@@ -67,6 +67,10 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_DEEPEP_CPU_TIMEOUT: int = 300
     PRIMUS_TURBO_DEEPEP_DISABLE_CHEAP_FENCE: bool = False
     PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD: str = "off"
+    PRIMUS_TURBO_ZERO_SDMA_LANES: str | None = None
+    PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES: int = 16
+    PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE: int = 4
+    PRIMUS_TURBO_ZERO_SDMA_WATCHDOG: int = 0
     PRIMUS_TURBO_ODC_GDA_BLOCK: int = 256
     PRIMUS_TURBO_ODC_GDA_PIPE: int = 1
     PRIMUS_TURBO_ODC_GDA_NUM_QP: int = 1
@@ -404,6 +408,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD": env_choice(
         "PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD", "off", ("off", "redo", "all")
     ),
+    # The gfx1250 SDMA queue registry of Zero (csrc/kernels/zero/common/sdma/registry.cuh), which
+    # reads these once per process and GPU, at the first Zero queue of the GPU. A value that is not
+    # a non-negative integer is an error (ValueError here, a RuntimeError from C++).
+    #
+    # Lanes of the registry, "name:queues,...": ZeroEP leases its queues on "ep", the collectives on
+    # "collective" if those exist, else on "main". Posts on one lane run in post order across
+    # streams (every rank must post in the same order), and one launch's queues fit its lane.
+    # Unset: "main:<PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES>".
+    "PRIMUS_TURBO_ZERO_SDMA_LANES": lambda: os.getenv("PRIMUS_TURBO_ZERO_SDMA_LANES") or None,
+    # The lanes' queues together at most, at most 16 (a 17th active queue of a process waits up to
+    # ~2.57 ms for an engine slot).
+    "PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES": lambda: min(
+        env_non_negative_int("PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES", 16)(), 16
+    ),
+    # Queues leased on one SDMA engine at most, at most 6 (what KFD gives a process).
+    "PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE": lambda: min(
+        env_non_negative_int("PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE", 4)(), 6
+    ),
+    # Seconds: report on stderr every leased queue whose engine has not moved that long, with the
+    # packet it stopped at. 0 (unset): off.
+    "PRIMUS_TURBO_ZERO_SDMA_WATCHDOG": env_non_negative_int("PRIMUS_TURBO_ZERO_SDMA_WATCHDOG", 0),
     # ODC (on-demand-comm) rocSHMEM GDA device-kernel knobs, consumed by
     # csrc/kernels/odc_rocshmem/odc_rocshmem_gda.cu for the multi-node reduce-scatter /
     # all-gather device kernels.

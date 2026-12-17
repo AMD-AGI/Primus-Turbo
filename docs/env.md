@@ -102,6 +102,15 @@ These getters mirror the C++ parsing so Python can report the effective value; C
 | `PRIMUS_TURBO_DEEPEP_DISABLE_CHEAP_FENCE` | `bool` | `False` | A non-zero integer makes the intranode dispatch/combine channels publish their tails with a full system-scope release/acquire instead of the cheap per-warp fence (gfx1250 always does). C++ caches it separately in the dispatch and combine launchers, each at its first call. |
 | `PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD` | `str` | `off` | The guards of DeepEP V2 (MI455X) for TDM operations lost while KFD evicts a queue. "off" (default): neither guard; "redo": move a row again when one pass takes more than 0.5 ms; "all": also compare 32 words of every TDM load with its source and reload stale data. |
 
+The gfx1250 SDMA queue registry of Zero (csrc/kernels/zero/common/sdma/registry.cuh), which reads these once per process and GPU, at the first Zero queue of the GPU. A value that is not a non-negative integer is an error (ValueError here, a RuntimeError from C++).
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `PRIMUS_TURBO_ZERO_SDMA_LANES` | `str \| None` | unset | Lanes of the registry, "name:queues,...": ZeroEP leases its queues on "ep", the collectives on "collective" if those exist, else on "main". Posts on one lane run in post order across streams (every rank must post in the same order), and one launch's queues fit its lane. Unset: "main:&lt;PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES&gt;". |
+| `PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES` | `int` | `16` | The lanes' queues together at most, at most 16 (a 17th active queue of a process waits up to ~2.57 ms for an engine slot). |
+| `PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE` | `int` | `4` | Queues leased on one SDMA engine at most, at most 6 (what KFD gives a process). |
+| `PRIMUS_TURBO_ZERO_SDMA_WATCHDOG` | `int` | `0` | Seconds: report on stderr every leased queue whose engine has not moved that long, with the packet it stopped at. 0 (unset): off. |
+
 ODC (on-demand-comm) rocSHMEM GDA device-kernel knobs, consumed by csrc/kernels/odc_rocshmem/odc_rocshmem_gda.cu for the multi-node reduce-scatter / all-gather device kernels.
 
 | Variable | Type | Default | Description |

@@ -389,25 +389,36 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("get_next_low_latency_combine_buffer",
              &deep_ep::Buffer::get_next_low_latency_combine_buffer);
 
-#ifdef PRIMUS_TURBO_GFX1250
+#ifdef BUILD_ZERO_BACKEND
     // ********* ZeroEP (SDMA expert-parallel dispatch) *********
     auto zero_ep_module =
         m.def_submodule("zero_ep", "ZeroEP: MoE dispatch over user-mode SDMA queues");
-    pybind11::class_<zero_ep::Dispatcher>(zero_ep_module, "Dispatcher")
+    pybind11::class_<zero_ep::Engine>(zero_ep_module, "Engine")
         .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                            const std::vector<int64_t> &, const std::vector<int64_t> &,
-                            const std::vector<int64_t> &, int64_t>())
-        .def("dispatch", &zero_ep::Dispatcher::dispatch)
-        .def("replay", &zero_ep::Dispatcher::replay)
-        .def("wait", &zero_ep::Dispatcher::wait)
-        .def("permuted_probs", &zero_ep::Dispatcher::permuted_probs)
-        .def("combine", &zero_ep::Dispatcher::combine)
-        .def("combine_post", &zero_ep::Dispatcher::combine_post)
-        .def("combine_final", &zero_ep::Dispatcher::combine_final)
-        .def("consumed", &zero_ep::Dispatcher::consumed)
-        .def("overflow_flag", &zero_ep::Dispatcher::overflow_flag)
-        .def("destroy", &zero_ep::Dispatcher::destroy)
-        .def_static("ctrl_bytes", &zero_ep::Dispatcher::ctrl_bytes);
+                            const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t,
+                            const std::vector<int64_t> &, const std::string &>())
+        .def("add_routing_buffers", &zero_ep::Engine::add_routing_buffers)
+        .def("add_staging_buffers", &zero_ep::Engine::add_staging_buffers)
+        .def("reset_staging_buffers", &zero_ep::Engine::reset_staging_buffers)
+        .def("num_routing_buffers", &zero_ep::Engine::num_routing_buffers)
+        .def("num_staging_buffers", &zero_ep::Engine::num_staging_buffers)
+        .def("dispatch", &zero_ep::Engine::dispatch)
+        .def("replay", &zero_ep::Engine::replay)
+        .def("wait", &zero_ep::Engine::wait)
+        .def("counts", &zero_ep::Engine::counts)
+        .def("permuted_probs", &zero_ep::Engine::permuted_probs)
+        .def("combine_post", &zero_ep::Engine::combine_post)
+        .def("combine_final", &zero_ep::Engine::combine_final)
+        .def("release", &zero_ep::Engine::release)
+        .def("overflow_flag", &zero_ep::Engine::overflow_flag)
+        .def("destroy", &zero_ep::Engine::destroy)
+        .def_static("routing_buffer_bytes", &zero_ep::Engine::routing_buffer_bytes)
+        .def_static("staging_signal_bytes", &zero_ep::Engine::staging_signal_bytes)
+        .def_static("combine_ctrl_bytes", &zero_ep::Engine::combine_ctrl_bytes)
+        .def_static("kfd_node", &zero_ep::Engine::kfd_node)
+        .def_static("arch", &zero_ep::Engine::arch)
+        .def_static("rows_uncached", &zero_ep::Engine::rows_uncached)
+        .def_static("lane_queues", &zero_ep::Engine::lane_queues);
 #endif
 
     // ********* Runtime *********
