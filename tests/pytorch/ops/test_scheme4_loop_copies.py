@@ -181,11 +181,20 @@ def _sign_asserts(fn):
 
 
 def _holds(fn, cfg):
+    """Messages of the sign-scheme static_asserts of fn that fail for the constexprs cfg. Like Triton's
+    execute_static_assert, a condition that is not an actual bool (e.g. ``not (1 or 0) or 1`` == 1: a
+    Python-style and/or returns an operand) is a compile error, whatever its truthiness: raises."""
     failed = []
     for cond, guards, msg in _sign_asserts(fn):
         env = _Env(cfg)
         if all(bool(eval(compile(ast.Expression(g), "<g>", "eval"), {}, env)) == want for g, want in guards):
-            if not eval(compile(ast.Expression(cond), "<c>", "eval"), {}, env):
+            r = eval(compile(ast.Expression(cond), "<c>", "eval"), {}, env)
+            if not isinstance(r, bool):
+                raise AssertionError(
+                    f"static_assert condition is {type(r).__name__} {r!r}, not bool, for {cfg}: "
+                    f"{ast.unparse(cond)} ({msg}); Triton fails the compile"
+                )
+            if not r:
                 failed.append(msg)
     return failed
 
