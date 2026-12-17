@@ -184,11 +184,13 @@ def set_iteration(it: int):
     for _k in PRE_STATS:
         PRE_STATS[_k] = 0
     _state["it"] = int(it)
+    _state["it_set"] = True
     _KC.clear()
     if TILE:
         if torch.cuda.is_available():  # create the seed tensor here, outside any CUDA graph capture: created inside
             dseed("cuda")              # one, the capture would record its initializing fill and replays would undo set_dseed
         set_dseed(dseed_value(int(it)))
+        _S4F["it"], _S4F["n"] = int(it), 0  # seed freshness: launches counted from here (_s4_launch)
     _state["call"] = 0
     _state["icall"] = 0
     counts.clear()
@@ -338,6 +340,54 @@ def set_dseed(v: int):
     _state["dseed"] = i32(v)
     for t in _DSEED.values():
         t.fill_(_state["dseed"])
+
+
+# Seed freshness (host counter, Scheme 4 only). Every Scheme 4 launch prepared on the host (dense_nb, fused_kernel_args)
+# counts one; set_iteration() records the step and resets the count. A launch before the first set_iteration() raises
+# (the device seed would be the import-time value of every run), and so does a launch after more than
+# NUMBUG_S4_MAX_LAUNCHES (default 100000) launches since the last set_iteration() (a training loop that stopped calling
+# it); NUMBUG_S4_ALLOW_STALE_SEED=1 turns the second check into one warning. No device access.
+# CUDA graphs: the host code runs once, at capture, so the capture is counted and replays are not; the graph reads
+# the seed through nb_seed_ptr, so set_iteration() before each replay still renews the signs. A graph replayed for
+# many steps without set_iteration() is not detected here.
+_S4F = {"it": None, "n": 0, "max": int(os.environ.get("NUMBUG_S4_MAX_LAUNCHES", "100000")),
+        "stale_ok": os.environ.get("NUMBUG_S4_ALLOW_STALE_SEED", "0") == "1", "warned": False}
+
+
+def set_s4_max_launches(n: int):
+    """Scheme 4 launches allowed between two set_iteration() calls before the stale-seed check fires."""
+    _S4F["max"] = int(n)
+
+
+def _s4_launch(what):
+    f = _S4F
+    if f["it"] is None:
+        raise RuntimeError(f"numbug Scheme 4: {what} launched before scheme2.set_iteration(step) was called; call it "
+                           "at the start of every training step (it renews the device seed of the tile signs)")
+    f["n"] += 1
+    if f["n"] > f["max"]:
+        msg = (f"numbug Scheme 4: {f['n']} launches since set_iteration({f['it']}) (limit {f['max']}, "
+               "NUMBUG_S4_MAX_LAUNCHES): the tile signs are not renewed; call set_iteration(step) every step")
+        if not f["stale_ok"]:
+            raise RuntimeError(msg + " (NUMBUG_S4_ALLOW_STALE_SEED=1 makes this a warning)")
+        if not f["warned"]:
+            import warnings
+
+            f["warned"] = True
+            warnings.warn(msg, stacklevel=3)
+
+
+def last_iteration():
+    """Step of the last set_iteration() call (None: never called in this process)."""
+    return _state["it"] if _state.get("it_set") else None
+
+
+def check_iteration(step):
+    """Trainer-side check (call after set_iteration, e.g. before the first GEMM of a step): raise unless the last
+    set_iteration() call was for `step`."""
+    if last_iteration() != step:
+        raise RuntimeError(f"numbug: scheme2.set_iteration({step}) was not called for this step (last: "
+                           f"{last_iteration()})")
 
 
 def _fmix_t(x):
@@ -765,6 +815,8 @@ def dense_nb(c, K, rows, alt, ts=False, dev=None):
         if not alt or rows:
             raise RuntimeError(f"numbug Scheme 4 = Scheme 1 + tile sign: needs alt and no row signs (alt={alt}, "
                                f"rows={rows})")
+        if TILE:
+            _s4_launch("dense GEMM")
         nb.update(NB_TS=1, NB_OPS=1, nb_seed_ptr=dseed(dev))
     return nb
 
@@ -1142,6 +1194,8 @@ def fused_kernel_args(name, K=None, beta_is_one=False):
     kw = dict(nb_key_a=f["ka"], nb_key_b=f["kb"], NB_ROWS=int(f["rows"]), NB_ALT=int(f["alt"]), NB_OUT=int(f["out"]),
               NB_OPS=int(f.get("ops", 1)))
     if f.get("ts"):  # Scheme 4: tile sign under key ^ device seed
+        if TILE:
+            _s4_launch(name)
         kw.update(NB_TS=1, nb_seed_ptr=dseed(torch.device("cuda", torch.cuda.current_device())))
     if name == "_grouped_mxfp8_persistent_gemm_kernel":
         kw["nb_glob"] = f["glob"]
