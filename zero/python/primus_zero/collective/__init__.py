@@ -5,7 +5,7 @@
 ###############################################################################
 
 """The Zero* collective layer: a group's workspace and SDMA pusher (shared with the collective GEMMs)
-and the standalone collectives (all-gather, reduce-scatter, all-to-all; gfx1250)."""
+and the standalone collectives (all-gather, reduce-scatter, all-reduce, all-to-all; gfx1250)."""
 
 from .collectives import *
 from .collectives import __all__ as _collectives_all

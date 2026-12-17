@@ -5,8 +5,8 @@
 ###############################################################################
 
 """Zero* standalone collectives (``primus_zero.collective``) on gfx1250: all-gather and all-to-all
-bitwise against the exact gathered data (and RCCL), reduce-scatter against an fp64 reference and
-bitwise against itself; every path (push, pull, symmetric one-hop, in-place), bf16 / fp32 / uint8,
+bitwise against the exact gathered data (and RCCL), reduce-scatter and all-reduce against an fp64
+reference and bitwise against themselves (all-reduce: the same bits on every rank); every path (push, pull, symmetric one-hop, in-place), bf16 / fp32 / uint8,
 odd sizes, chunk counts that do not divide, pieces above 64 MiB, segments past the bank cap, GiB
 messages; then back-to-back calls of all three mixed with ``zero_ag_gemm`` / ``zero_gemm_rs`` without a
 host sync, chunks and queue counts switching, banks poisoned.
@@ -31,6 +31,7 @@ from primus_zero.runtime import available as zero_collective_available
 from primus_zero.runtime import is_gfx1250
 
 MODES = ("push", "pull", "sym", "inplace")
+AR_MODES = ("new", "out", "sym", "inplace", "inplace_sym")
 
 
 def _data(shape, dtype, seed):
@@ -149,6 +150,57 @@ class Suite:
             torch.cuda.synchronize()
             if not torch.equal(y.view(torch.uint8), y2.view(torch.uint8)):
                 self.fail(f"{tag}: not bitwise reproducible")
+
+    def ar(self, numel, dtype, kind, seed, poison=False, **kw):
+        """all-reduce of ``numel`` elements: against an fp64 reference, the same bits on every rank and
+        again on a second call. ``kind``: ``"new"`` (out allocated), ``"out"`` (a given out), ``"sym"``
+        (out in a symmetric buffer), ``"inplace"`` (x is out), ``"inplace_sym"`` (x is out, symmetric)."""
+        import hashlib
+
+        from primus_zero.collective import zero_all_reduce
+
+        R = self.R
+        xs = [_data((numel,), dtype, seed + r) for r in range(R)]
+        ref = sum(x.double() for x in xs)
+        tag = f"ar {numel} {dtype} {kind} {kw}{' poison' if poison else ''}"
+
+        def run():
+            x = xs[self.rank]
+            out = None
+            if kind == "out":
+                out = torch.empty_like(x)
+            elif kind in ("sym", "inplace_sym"):
+                out = self.sym((numel,), dtype)
+            elif kind == "inplace":
+                out = x.clone()
+            if kind in ("inplace", "inplace_sym"):
+                out.copy_(x)
+                x = out
+            if poison:
+                _poison(self.group, (out,) if kind in ("out", "sym") else ())
+            y = zero_all_reduce(x, self.group, out=out, **kw)
+            torch.cuda.synchronize()
+            return y.clone()
+
+        y = run()
+        self.cases += 1
+        eps = 2.0**-8 if dtype == torch.bfloat16 else 2.0**-23
+        tol = eps * ref.abs() + R * 2.0**-23 * sum(x.double().abs() for x in xs) + 1e-30
+        err = (y.double() - ref).abs()
+        if not torch.isfinite(y).all() or (err > tol).any():
+            i = (err - tol).nan_to_num(float("inf")).argmax().item()
+            self.fail(
+                f"{tag}: {(~(err <= tol)).sum().item()} out of tolerance, worst at {i} got "
+                f"{y.flatten()[i].item()} expected {ref.flatten()[i].item()}"
+            )
+            return
+        digest = hashlib.sha256(y.view(torch.uint8).cpu().numpy().tobytes()).hexdigest()
+        digests = [None] * R
+        dist.all_gather_object(digests, digest, group=self.group)
+        if len(set(digests)) != 1:
+            self.fail(f"{tag}: ranks got different bits")
+        if not torch.equal(run().view(torch.uint8), y.view(torch.uint8)):
+            self.fail(f"{tag}: not bitwise reproducible")
 
     def back_to_back(self, calls=16, M=512, sym=True):
         """AG, RS, A2A, zero_ag_gemm, zero_gemm_rs alternating, no host sync, chunks and queue counts
@@ -392,6 +444,15 @@ def run_suite(quick, share_gpu):
         s.rs(1024, 2048, dt, nxt(), chunks=2, num_queues=1, poison=True)
         s.rs(2048, 1536, dt, nxt(), poison=True, num_cus=4)
         s.rs(4096, 4096, dt, nxt(), chunks=16, num_cus=64)
+    # all-reduce: only the padded tail, main part plus tail, every out kind, one-hop blocks (> 2 MiB)
+    for dt in (bf, f32):
+        for kind in AR_MODES:
+            s.ar(1, dt, kind, nxt())
+            s.ar(333, dt, kind, nxt(), chunks=4)
+            s.ar(1000 * 1000 + 3, dt, kind, nxt(), chunks=7, num_queues=3)
+            s.ar(1024 * 2048, dt, kind, nxt(), chunks=2, num_queues=1, poison=True)
+            s.ar(4096 * 4096 + 129, dt, kind, nxt(), num_cus=64, poison=True)
+        s.ar(2048 * 1536, dt, "out", nxt(), mode="pull")
     s.graph_capture()
     s.too_many_queues_rejected()
     s.back_to_back(sym=True)
@@ -403,6 +464,8 @@ def run_suite(quick, share_gpu):
         s.gather_like("a2a", 48 << 10, 1024, bf, "push", nxt(), chunks=1)
         s.gather_like("a2a", 48 << 10, 1024, bf, "sym", nxt(), chunks=1)
         s.rs(48 << 10, 1024, bf, nxt(), chunks=1)
+        s.ar(R * (48 << 20), bf, "out", nxt(), chunks=1)
+        s.ar(R * (48 << 20), bf, "inplace_sym", nxt(), chunks=1)
         # past the bank cap: 8 MiB banks, so 24 MiB per peer runs in segments
         os.environ["PRIMUS_TURBO_ZERO_BANK_MB"] = "8"
         try:
@@ -411,6 +474,8 @@ def run_suite(quick, share_gpu):
                 s.gather_like("a2a", 12 << 10, 1000, bf, mode, nxt(), poison=True)
             s.rs(12 << 10, 1000, bf, nxt(), poison=True)
             s.rs(3 << 10, 999, f32, nxt(), chunks=5)
+            s.ar(R * (12 << 20) + 5, bf, "out", nxt(), poison=True)
+            s.ar(R * (3 << 20) + 1, f32, "inplace", nxt(), chunks=5)
             s.back_to_back(sym=False, M=4096, calls=10)
         finally:
             del os.environ["PRIMUS_TURBO_ZERO_BANK_MB"]
@@ -419,6 +484,7 @@ def run_suite(quick, share_gpu):
         s.gather_like("ag", 1 << 19, 1024, bf, "sym", nxt(), check_rccl=False)
         s.gather_like("a2a", (1 << 19) // R, 1024, bf, "pull", nxt(), check_rccl=False)
         s.rs((1 << 19) // R, 1024, bf, nxt(), repeat=False)
+        s.ar(1 << 29, bf, "inplace_sym", nxt())
         s.back_to_back(sym=True, M=2048, calls=20)
 
     gathered = [None] * group.size()

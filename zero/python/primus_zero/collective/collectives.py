@@ -4,13 +4,15 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Zero* standalone collectives for gfx1250: all-gather, reduce-scatter and (even) all-to-all whose
-data only the SDMA copy engines move, with the packets written by a GPU kernel (``Poster.post_xfers``)
+"""Zero* standalone collectives for gfx1250: all-gather, reduce-scatter, all-reduce and (even) all-to-all
+whose data only the SDMA copy engines move, with the packets written by a GPU kernel (``Poster.post_xfers``)
 into user-mode queues. The reduce-scatter's sum runs on a few compute units and reads this GPU's memory
 only. See ``zero/docs/collectives/DESIGN.md``.
 
     ``zero_all_gather``      ``x [M, ...] -> [R * M, ...]``, rank-major (``all_gather_into_tensor``)
     ``zero_reduce_scatter``  ``x [R * M, ...] -> [M, ...]``, the sum (``reduce_scatter_tensor``)
+    ``zero_all_reduce``      ``x [...] -> [...]``, the sum (``all_reduce``): a reduce-scatter, then an
+                             all-gather of its result
     ``zero_all_to_all``      ``x [R * M, ...] -> [R * M, ...]``, block ``d`` to rank ``d``
                              (``all_to_all_single`` with even splits)
 
@@ -44,6 +46,7 @@ from .workspace import COLLECTIVES_FLAG_REGION, MAX_CHUNKS
 
 __all__ = [
     "zero_all_gather",
+    "zero_all_reduce",
     "zero_all_to_all",
     "zero_reduce_scatter",
     "zero_symmetric_empty",
@@ -356,6 +359,59 @@ def zero_reduce_scatter(
             **pusher.epoch_args(),
         )
         pusher.join()
+    return out
+
+
+def zero_all_reduce(
+    x: torch.Tensor,
+    group: dist.ProcessGroup,
+    *,
+    out: Optional[torch.Tensor] = None,
+    chunks: Optional[int] = None,
+    num_queues: Optional[int] = None,
+    num_cus: Optional[int] = None,
+    mode: Optional[str] = None,
+) -> torch.Tensor:
+    """``all_reduce`` (sum): ``x`` per rank -> the sum over the ranks, of ``x``'s shape; bf16 or fp32,
+    accumulated in fp32 in src order ``0 .. R - 1``, so every rank gets the same bits. ``out`` may be ``x``
+    (in place). A ``zero_reduce_scatter`` of the flattened ``x`` into this rank's block of ``out``, then a
+    ``zero_all_gather`` of that block in place: one hop when ``out`` lies in a ``zero_symmetric_empty``
+    buffer (at the same offset on every rank), else ``mode`` as in ``zero_all_gather``. The blocks are a
+    multiple of 256 bytes; the elements past the last whole block (fewer than R blocks of 256 bytes) go
+    the same way through a zero-padded copy. ``chunks``, ``num_queues`` go to both calls, ``num_cus`` to
+    the reduce."""
+    name = "zero_all_reduce"
+    _check_arch(name)
+    assert x.is_contiguous(), f"{name}: x must be contiguous"
+    assert x.dtype in (torch.bfloat16, torch.float32), f"{name}: bf16 or fp32, got {x.dtype}"
+    out = _out(out, x.shape, x, name)
+    n = x.numel()
+    if n == 0:
+        return out
+    R, rank = group.size(), group.rank()
+    if R == 1:
+        if out.data_ptr() != x.data_ptr():
+            out.copy_(x)
+        return out
+    xf, of = x.view(-1), out.view(-1)
+    align = PIECE_ALIGN // x.element_size()
+    B = n // R // align * align
+
+    def reduce_gather(src: torch.Tensor, dst: torch.Tensor, b: int) -> None:
+        own = dst[rank * b : (rank + 1) * b]
+        zero_reduce_scatter(src, group, out=own, chunks=chunks, num_queues=num_queues, num_cus=num_cus)
+        zero_all_gather(own, group, out=dst, chunks=chunks, num_queues=num_queues, mode=mode)
+
+    tail = n - R * B
+    if tail:
+        bt = -(-tail // R)
+        padded = torch.zeros(R * bt, dtype=x.dtype, device=x.device)
+        padded[:tail].copy_(xf[R * B :])
+    if B:
+        reduce_gather(xf[: R * B], of[: R * B], B)
+    if tail:
+        reduce_gather(padded, padded, bt)
+        of[R * B :].copy_(padded[:tail])
     return out
 
 

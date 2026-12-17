@@ -7,13 +7,15 @@
 """gfx1250 Zero* standalone collectives (SDMA only) against RCCL, same session.
 
 Sizes are the send buffer per rank (``m``): all-gather in ``m`` (out ``R m``), reduce-scatter in ``m``
-(out ``m / R``), all-to-all ``m``. algbw / busbw as nccl-tests: AG ``R m / t`` and ``(R - 1) m / t``, RS and
-A2A ``m / t`` and ``(R - 1) / R m / t``. Times in us, median of the iterations, max over the ranks (a
-barrier and a GPU sleep before every iteration so the ranks enter together and the launches are queued).
+(out ``m / R``), all-reduce and all-to-all ``m``. algbw / busbw as nccl-tests: AG ``R m / t`` and
+``(R - 1) m / t``, RS and A2A ``m / t`` and ``(R - 1) / R m / t``, AR ``m / t`` and ``2 (R - 1) / R m / t``.
+Times in us, median of the iterations, max over the ranks (a barrier and a GPU sleep before every
+iteration so the ranks enter together and the launches are queued).
 
 Paths: ``push`` / ``pull`` the general path (any ``out``, two hops through the Zero* bank), ``sym`` an
 ``out`` in a ``zero_symmetric_empty`` buffer (one hop), ``inplace`` AG with ``x`` its own block of a
-symmetric ``out`` (no own copy).
+symmetric ``out`` (no own copy), AR with ``x`` a symmetric ``out``. AR's all-gather half takes the path;
+its reduce-scatter half is the same for all of them.
 
     HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/benchmark/collective/bench_zero_collectives_gfx1250.py \
         [--suite sweep shapes concurrent reduce] [--sizes-mib 1 4 16 ...] [--json out.json]
@@ -27,6 +29,7 @@ import torch
 import torch.distributed as dist
 from primus_zero.collective import (
     zero_all_gather,
+    zero_all_reduce,
     zero_all_to_all,
     zero_reduce_scatter,
     zero_symmetric_empty,
@@ -35,6 +38,8 @@ from primus_zero.collective import (
 # TP4 sequence-parallel activations (hidden), FSDP buckets (MiB), Ulysses-4 attention (heads)
 SP_MODELS = {"llama3.1-70b": 8192, "qwen3-235b-a22b": 4096}
 FSDP_BUCKETS_MIB = (25, 100, 250, 500)
+# DDP gradient buckets (torch DDP's default 25 MiB, larger Megatron-style buckets)
+DDP_BUCKETS_MIB = (25, 80, 160, 500)
 ULYSSES_MODELS = {
     "llama3.1-70b": dict(hq=64, hkv=8, d=128),
     "qwen3-235b-a22b": dict(hq=64, hkv=4, d=128),
@@ -65,7 +70,7 @@ def timeit(fn, group, warmup=5, iters=20):
 def bw(op, m, R, t_us):
     """(algbw, busbw) in GB/s for send bytes per rank ``m``."""
     alg = (R * m if op == "ag" else m) / (t_us * 1e3)
-    bus = alg * (R - 1) / R
+    bus = alg * (R - 1) / R * (2 if op == "ar" else 1)
     return alg, bus
 
 
@@ -111,6 +116,18 @@ class Bench:
                     fns[p] = lambda p=p: zero_all_to_all(x, g, out=out, mode=p)
                 elif p == "sym":
                     fns[p] = lambda: zero_all_to_all(x, g, out=sym_out)
+        elif op == "ar":
+            # in place, as DDP reduces its buckets (the values grow over the iterations; timing only)
+            rx = x.clone()
+            fns["rccl"] = lambda: dist.all_reduce(rx, group=g)
+            for p in paths:
+                if p in ("push", "pull"):
+                    fns[p] = lambda p=p: zero_all_reduce(x, g, out=out, mode=p, num_cus=self.rs_cus)
+                elif p == "sym":
+                    fns[p] = lambda: zero_all_reduce(x, g, out=sym_out, num_cus=self.rs_cus)
+                elif p == "inplace":
+                    sym_out.copy_(x)
+                    fns[p] = lambda: zero_all_reduce(sym_out, g, out=sym_out, num_cus=self.rs_cus)
         else:
             fns["rccl"] = lambda: dist.reduce_scatter_tensor(out, x, group=g)
             fns["zero"] = lambda: zero_reduce_scatter(x, g, out=out, num_cus=self.rs_cus)
@@ -211,7 +228,7 @@ def main():
     p.add_argument(
         "--sizes-mib", nargs="+", type=float, default=[1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
     )
-    p.add_argument("--ops", nargs="+", default=["ag", "rs", "a2a"])
+    p.add_argument("--ops", nargs="+", default=["ag", "rs", "ar", "a2a"])
     p.add_argument("--paths", nargs="+", default=["push", "pull", "sym", "inplace"])
     p.add_argument("--rs-cus", type=int, help="zero_reduce_scatter num_cus (default: the op's)")
     p.add_argument("--json")
@@ -229,7 +246,7 @@ def main():
         for op in args.ops:
             for mib in args.sizes_mib:
                 m = int(mib * 2**20)
-                b.point("sweep", op, m, [q for q in args.paths if op == "ag" or q != "inplace"])
+                b.point("sweep", op, m, [q for q in args.paths if op in ("ag", "ar") or q != "inplace"])
     if "shapes" in args.suite:
         for name, H in SP_MODELS.items():
             for s in SEQS:
@@ -243,6 +260,9 @@ def main():
                 b.point(f"fsdp ag bucket {mib} MiB", "ag", B // R, args.paths)
             if "rs" in args.ops:
                 b.point(f"fsdp rs bucket {mib} MiB", "rs", B, [])
+        if "ar" in args.ops:
+            for mib in DDP_BUCKETS_MIB:
+                b.point(f"ddp ar bucket {mib} MiB", "ar", mib << 20, args.paths)
         if "a2a" in args.ops:
             for name, c in ULYSSES_MODELS.items():
                 for s in SEQS:
@@ -266,6 +286,7 @@ def main():
             ("ag", 64 << 20, "push"),
             ("ag", 64 << 20, "sym"),
             ("rs", 256 << 20, None),
+            ("ar", 256 << 20, "sym"),
             ("a2a", 64 << 20, "push"),
             ("a2a", 64 << 20, "sym"),
         ):
