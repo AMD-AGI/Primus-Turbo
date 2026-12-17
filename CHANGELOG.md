@@ -10,6 +10,17 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 ### New features
 
+- ZeroEP with DeepEP-style buffers: one staging pool per process and expert-parallel group
+  (`ZeroEPPool`), shared by every MoE layer, instead of worst-case receive regions per layer; the wait
+  copies the rows into a tensor of exactly the rows received, and the staging buffer is free again
+  after it. At T8192, H7168, EP4 the communication buffers are 4.4 GiB in total however many layers
+  (8.0 GiB more per layer before), and any number of dispatches may be in flight (pipeline
+  micro-batches). An overflowed dispatch is dropped on every rank and found by
+  `zero_ep_overflow_check()`; `zero_ep_grow_capacity()` grows the pools. ZeroEP also runs on MI355X
+  (gfx950), and its SDMA queue / packet / sync code is in `csrc/kernels/zero/common`. Breaking:
+  `ZeroEPDispatcher` is removed (`zero_ep_dispatch` / `zero_ep_combine` take a `ZeroEPPool`), and
+  `ZeroEPTokenDispatcher` takes `capacity_factor` (default 1.5) with `overflow_check_interval` 0 by
+  default. See [Zero](./docs/features/zero.md#zeroep).
 - `primus_turbo.capabilities`: `has(feature, arch)` and `features(arch)` tell a caller outside
   Primus-Turbo which architecture-specific features this installation has, without importing torch
   when `arch` is given; also `python -m primus_turbo.capabilities`. The answers come from the
