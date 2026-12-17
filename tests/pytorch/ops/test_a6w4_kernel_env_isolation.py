@@ -13,6 +13,12 @@ lost when their switches became arguments. The A6W4 GEMM, the A6W4 quantisers an
 implementation modules directly (``gemm_helper_stock``, ``mxfp4_h16_quant_kernel``); the Flux fork and the stock module
 are identical for every name they take (checked by comparing the syntax trees when the imports were redirected).
 
+Not covered: the backward GEMMs of the A6W4 route are the stock MXFP4 GEMM (``gemm_fp4_impl_stock``), whose own helper
+imports go through the ``gemm_helper`` and ``gemm_epilogue_helper`` selectors as they do for every MXFP4 GEMM caller on
+this branch. Comparing the syntax trees of the names that kernel imports, the Flux fork and the stock helper agree on all
+but ``_next_sr_seed`` (stochastic-rounding epilogues) and ``StoreCPerTensor`` (SwiGLU epilogues), which the plain NT GEMM
+does not use.
+
 Two checks. A static one: from the kernel modules, following the module-level imports, ``primus_turbo.common.flux`` is
 never reached, and the function-level imports that reach a selector are exactly the packed-scale path of the packers,
 which the A6W4 route does not call (it passes ``preshuffled=False``). A dynamic one, in fresh interpreters with and

@@ -44,6 +44,16 @@ MXFP4 GEMM (the reader of those directions) would tile the backward GEMM narrowe
 GEMM in MXFP6 instead, with a one-time warning (``gemm_fp6_impl._backward_precision``). An MXFP4 GEMM backend set
 explicitly to anything but FLYDSL (e.g. ``fp4:hipblaslt``) cannot read those directions: ``E2M1_X2`` then raises.
 
+``Float6QuantConfig(fprop_weight_format=Format.E2M1_X2, dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2)`` is the
+A6W4 recipe instead: an MXFP6 activation by an MXFP4 weight, both on the 16-point Hadamard along K, and an MXFP4 backward.
+``gemm_fp6`` runs it on its own two custom ops (``primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl``; the FlyDSL kernels
+load when the first call runs, importing this module loads none of them), not on ``gemm_fp6_impl``: it takes ``a`` ``[M, K]``
+and a ``[N, K]`` weight (``trans_a=False``, ``trans_b=True``) in bf16, N a multiple of 256 and K of 1024, and any M (padded to
+256 inside). ``fuse_bgrad_accum_pattern`` is refused (the weight gradient is returned), and so is every other config the
+recipe does not support (``mxfp6_fprop_is_a6w4``): each refusal names the argument or the config field and comes before
+anything is packed. It adds an ``A6W4`` row to ``dispatch_report()`` (``MXFP6PlanReport``) and has no layout plan:
+``mxfp6_linear_plan`` and the fused MLP ops refuse the recipe. The default (``fprop_weight_format=E2M3``) changes nothing.
+
 With ``fuse_bgrad_accum_pattern="megatron"`` the weight gradient goes to ``b.main_grad``
 instead of being returned. The A6W6 GEMM has no accumulate (beta=1) epilogue, so by default
 wgrad is computed and then added into ``main_grad``. With
@@ -63,10 +73,18 @@ from primus_turbo.pytorch.core.low_precision import (
     MXFP6_TILE_SIZE,
     Float6QuantConfig,
     ScalingGranularity,
+    mxfp6_fprop_is_a6w4,
+)
+from primus_turbo.pytorch.core.utils import is_gfx950_device
+from primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl import (
+    a6w4_shape_error,
+    gemm_fp6_a6w4_bwd_impl,
+    gemm_fp6_a6w4_fwd_impl,
 )
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     gemm_fp6_impl,
     gemm_fp6_out_impl,
+    mxfp6_a6w4_plan,
     mxfp6_linear_plan,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
@@ -232,6 +250,79 @@ class FP6GemmMXFunction(torch.autograd.Function):
         return grad_a, grad_b, None, None, None, None, None
 
 
+class A6W4GemmFunction(torch.autograd.Function):
+    """``out = x @ w.T (+ bias)``, A6W4 forward and MXFP4 backward, on ``gemm_fp6_a6w4_{fwd,bwd}_impl``. Each gradient is
+    computed only for an input that needs one (``ctx.needs_input_grad``): a frozen weight skips the wgrad GEMM and the
+    activation's column pack, an input that needs no gradient skips the dgrad GEMM and the weight's column pack.
+
+    Saved for the backward: the activation's column pack and the bf16 weight ``w`` (the A6W6 function saves its FP4 dgrad
+    pack of the weight instead). ``w`` is the caller's tensor, so it costs no memory when that is a live parameter or the
+    gathered bf16 weight; a caller that converts a float32 master to bf16 for this call keeps that copy until the backward."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w: torch.Tensor, bias: Optional[torch.Tensor], want_grad: bool):
+        # ``want_grad``: grad mode is on and an operand requires a gradient (``ctx.needs_input_grad`` ignores grad mode)
+        out, x_col, x_col_s = gemm_fp6_a6w4_fwd_impl(x, w, bias, want_grad and ctx.needs_input_grad[1])
+        if want_grad:
+            ctx.save_for_backward(x_col, x_col_s, w)
+            ctx.has_bias = bias is not None
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_col, x_col_s, w = ctx.saved_tensors
+        want_dgrad, want_wgrad = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        want_bias_grad = ctx.has_bias and ctx.needs_input_grad[2]
+        # the one conversion, here where its cost is visible: the incoming gradient may be an expanded or non-bf16 view
+        grad_out = grad_out.to(torch.bfloat16).contiguous()
+        grad_x, grad_w, grad_bias = gemm_fp6_a6w4_bwd_impl(
+            grad_out, w, x_col, x_col_s, want_bias_grad, want_dgrad, want_wgrad
+        )
+        return (
+            grad_x if want_dgrad else None,
+            grad_w if want_wgrad else None,
+            grad_bias if want_bias_grad else None,
+            None,
+        )
+
+
+def _gemm_fp6_a6w4(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    trans_a: bool,
+    trans_b: bool,
+    config: Float6QuantConfig,
+    fuse_bgrad_accum_pattern: Optional[str],
+) -> torch.Tensor:
+    """``gemm_fp6`` for ``fprop_weight_format=E2M1_X2``: ``a [M, K] @ b [N, K].T`` on the A6W4 ops. Every refusal names the
+    argument or the config field (``ValueError`` / ``TypeError`` / ``RuntimeError``), before anything is packed."""
+    if a.dtype != torch.bfloat16:
+        raise TypeError(
+            f"the A6W4 forward (Float6QuantConfig fprop_weight_format=E2M1_X2) takes bf16 operands, got {a.dtype}."
+        )
+    if trans_a or not trans_b:
+        raise ValueError(
+            "the A6W4 forward (Float6QuantConfig fprop_weight_format=E2M1_X2) takes a [M, K] by a [N, K] weight: "
+            f"needs trans_a=False and trans_b=True, got trans_a={trans_a}, trans_b={trans_b}."
+        )
+    if fuse_bgrad_accum_pattern is not None:
+        raise ValueError(
+            f"fuse_bgrad_accum_pattern={fuse_bgrad_accum_pattern!r} is not supported by the A6W4 forward "
+            "(Float6QuantConfig fprop_weight_format=E2M1_X2): its weight gradient is returned, not accumulated into main_grad."
+        )
+    # gfx950 only (the FlyDSL A6W4 GEMM and packers); the A6W6 packer and aiter's a6w6 are not needed.
+    if not is_gfx950_device(a.device):
+        raise RuntimeError(
+            f"the A6W4 forward requires a gfx950 device (the FlyDSL A6W4 kernels), got {a.device}."
+        )
+    err = a6w4_shape_error(a, b)
+    if err is not None:
+        raise ValueError(f"A6W4 forward (Float6QuantConfig fprop_weight_format=E2M1_X2): {err}")
+    mxfp6_a6w4_plan(a.shape[0], b.shape[0], a.shape[1], config=config)
+    want_grad = torch.is_grad_enabled() and (a.requires_grad or b.requires_grad)
+    return A6W4GemmFunction.apply(a, b, None, want_grad)
+
+
 def gemm_fp6(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -256,14 +347,16 @@ def gemm_fp6(
         trans_b: Whether ``b`` is stored transposed (``True`` for a ``torch.nn.Linear`` weight).
         out_dtype: Output dtype; bf16 only (the A6W6 GEMM writes bf16). ``None`` means bf16.
         config: :class:`Float6QuantConfig`; ``None`` means the default. Its ``dgrad_format`` / ``wgrad_format``
-            pick MXFP6 or MXFP4 per backward GEMM, its ``operand_layout`` the packs' layout (module docstring).
+            pick MXFP6 or MXFP4 per backward GEMM, its ``operand_layout`` the packs' layout, its
+            ``fprop_weight_format`` the A6W4 forward (module docstring).
         fuse_bgrad_accum_pattern: ``"megatron"`` sends the weight gradient to ``b.main_grad``
             (``b`` must carry ``main_grad`` and ``grad_added_to_main_grad``) and returns a dummy
             gradient for ``b``; see the module docstring for the overwrite mode. ``None`` (the
             default) returns the weight gradient normally.
 
     M, N and K must each be a multiple of 256: each of them is an output dimension of one of
-    the three GEMMs (dgrad writes ``[M, K]``, wgrad ``[N, K]``).
+    the three GEMMs (dgrad writes ``[M, K]``, wgrad ``[N, K]``). The A6W4 recipe needs N a multiple of 256 and K of
+    1024 instead, and takes any M.
 
     Returns:
         ``[M, N]`` tensor in bf16.
@@ -297,7 +390,12 @@ def gemm_fp6(
         raise ValueError(
             f"K mismatch: a is {tuple(a.shape)} (trans_a={trans_a}) and b is {tuple(b.shape)} (trans_b={trans_b})."
         )
-    misaligned = {name: dim for name, dim in (("M", m), ("N", n), ("K", k)) if dim % MXFP6_TILE_SIZE}
+    # The config is re-checked here (a field set after its construction is refused where it is used). The A6W4 forward has
+    # its own alignment rules (M is padded inside), checked with its shapes in ``_gemm_fp6_a6w4``.
+    a6w4 = mxfp6_fprop_is_a6w4(config)
+    misaligned = {
+        name: dim for name, dim in (("M", m), ("N", n), ("K", k)) if dim % MXFP6_TILE_SIZE and not a6w4
+    }
     if misaligned:
         raise ValueError(
             f"MXFP6 GEMM with autograd needs M, N and K to be multiples of {MXFP6_TILE_SIZE}, got "
@@ -314,4 +412,6 @@ def gemm_fp6(
     if out_dtype != torch.bfloat16:
         raise ValueError(f"MXFP6 GEMM only supports a bf16 output, got {out_dtype}.")
 
+    if a6w4:
+        return _gemm_fp6_a6w4(a, b, trans_a, trans_b, config, fuse_bgrad_accum_pattern)
     return FP6GemmMXFunction.apply(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)

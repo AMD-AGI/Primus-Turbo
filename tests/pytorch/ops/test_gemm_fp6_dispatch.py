@@ -332,6 +332,7 @@ def test_gemm_fp6_signatures_are_final():
         "wgrad_format",
         "operand_layout",
         "default_backend",
+        "fprop_weight_format",
     ]
     assert (
         Float6QuantConfig(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2).dgrad_format

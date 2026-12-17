@@ -555,11 +555,15 @@ def _record_dispatch(
     backend: BackendType,
     source: DispatchSource,
     kwargs: Union[dict, Callable[[], dict]],
+    *,
+    at_trace_time: bool = False,
 ) -> None:
     # ``kwargs`` may be a zero-argument callable: it is only called when the by-shape report is on, so a caller's own
     # fast path does not build a dict per call for a report nobody asked for.
-    # Same reason as _on_fallback: nothing host-side should be traced into the graph.
-    if torch.compiler.is_compiling():
+    # Same reason as _on_fallback: nothing host-side should be traced into the graph. ``at_trace_time``: the caller is
+    # a function dynamo runs eagerly while it traces (``assume_constant_result``), where ``is_compiling()`` is true
+    # although nothing is traced into the graph: it records the row of a plan made at trace time.
+    if torch.compiler.is_compiling() and not at_trace_time:
         return
     backend_name, source_name = backend._name_, source._value_
     counts_key = (dispatcher, backend_name, source_name)
