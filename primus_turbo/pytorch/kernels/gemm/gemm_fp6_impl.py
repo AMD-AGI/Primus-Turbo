@@ -91,6 +91,7 @@ epilogue, so a bias is added in a second pass.
 """
 
 import collections
+import enum
 import functools
 import inspect
 import operator
@@ -130,6 +131,7 @@ from primus_turbo.pytorch.core.backend import (
     KernelBackend,
     PrecisionType,
     TuneCache,
+    _record_dispatch,
 )
 from primus_turbo.pytorch.core.low_precision import (
     MXFP6_K_TILE_SIZE,
@@ -139,6 +141,7 @@ from primus_turbo.pytorch.core.low_precision import (
     Format,
     ScalingGranularity,
     float4_e2m1fn_x2,
+    mxfp6_fprop_is_a6w4,
 )
 from primus_turbo.pytorch.core.tilescale import ts_b_ilv
 from primus_turbo.pytorch.core.utils import is_gfx950_device
@@ -158,11 +161,14 @@ __all__ = [
     "GEMMFP6FlydslBackend",
     "GEMMFP6FlydslHybridBackend",
     "GEMMFP6KernelDispatcher",
+    "MXFP6PlanReport",
+    "MXFP6PlanRow",
     "MXFP6_GEMM_LAYOUTS",
     "Mxfp6Plan",
     "gemm_fp6_impl",
     "gemm_fp6_out_impl",
     "mxfp6_hybrid_reads_tilescale",
+    "mxfp6_a6w4_plan",
     "mxfp6_fp4_gemm_supported",
     "mxfp6_gemm_layout",
     "mxfp6_linear_plan",
@@ -607,6 +613,72 @@ class Mxfp6Plan(NamedTuple):
     packs: Dict[str, str]
 
 
+class MXFP6PlanReport:
+    """Not a dispatcher: the key of the plan-time rows of ``dispatch_report()`` (``dispatcher`` ``"MXFP6PlanReport"``).
+    ``mxfp6_a6w4_plan`` adds a row, with ``source`` ``default``, for each A6W4 forward it plans (the row's ``backend`` is
+    ``MXFP6PlanRow.A6W4``, its shape the plan's ``(m, n, k)``). The A6W6 default adds nothing, so a default run's report
+    is the one it always was. A row counts plans (one per trace under ``torch.compile``, one per call in eager mode), not
+    GEMM calls.
+
+    Why the A6W4 forward has a row at all: its GEMM is one fixed FlyDSL kernel inside the op, not a dispatched backend, so
+    no dispatcher records it (the A6W6 forwards are recorded by their dispatcher, the A6W4 backward GEMMs by
+    ``GEMMFP4KernelDispatcher``). The plan is the one host-side place that knows an A6W4 forward was set up, and a
+    report that cannot show the recipe a run used would let a run that fell back to A6W6 look the same as one that did
+    not. Under ``torch.compile`` the plan runs once per trace, in a function dynamo runs eagerly where
+    ``torch.compiler.is_compiling()`` is true, which is why ``_record_dispatch`` takes ``at_trace_time``."""
+
+    @classmethod
+    def make_key(cls, **kwargs):
+        return tuple(kwargs.values())
+
+
+class MXFP6PlanRow(enum.Enum):
+    """The ``backend`` column of the ``MXFP6PlanReport`` rows."""
+
+    A6W4 = "a6w4"  # Float6QuantConfig.fprop_weight_format=E2M1_X2
+
+
+@torch._dynamo.assume_constant_result
+def _record_plan_row(row: str, source: str, m: int, n: int, k: int) -> bool:
+    """Add a row to ``dispatch_report()`` (``MXFP6PlanReport``). Run eagerly even under ``torch.compile``
+    (``assume_constant_result``, as ``_plan_resolve_const``): the plan is made at trace time, where ``_record_dispatch``
+    records nothing unless it is told (``at_trace_time``) that this is such a function."""
+    _record_dispatch(
+        MXFP6PlanReport, MXFP6PlanRow[row], DispatchSource(source), dict(m=m, n=n, k=k), at_trace_time=True
+    )
+    return True
+
+
+def mxfp6_a6w4_plan(m: int, n: int, k: int, *, config: Float6QuantConfig) -> None:
+    """The plan of ``gemm_fp6``'s A6W4 forward (``config.fprop_weight_format == E2M1_X2``): there is no layout to plan
+    (the A6W4 GEMMs read the one layout their packers write, see ``gemm_fp6_a6w4_impl``), so this re-checks the config
+    (``mxfp6_fprop_is_a6w4``: a field set after the config was made is refused here, naming it) and adds the plan's row
+    to ``dispatch_report()`` (``MXFP6PlanReport``, ``A6W4``, ``default``, the shape ``(m, n, k)``). ``ValueError``
+    naming ``fprop_weight_format`` for a config of the A6W6 forward. An explicit MXFP6 backend setting other than FLYDSL
+    raises as well, naming the backend (the A6W4 forward has no MXFP6 backend to dispatch), and so does one for MXFP4
+    (``_check_fp4_backend``: the backward GEMMs run on FlyDSL only). Made once per call in eager mode, once per trace
+    under ``torch.compile``."""
+    if not mxfp6_fprop_is_a6w4(config):
+        raise ValueError(
+            "mxfp6_a6w4_plan plans the A6W4 forward, but the config's fprop_weight_format is "
+            f"{config.fprop_weight_format} (A6W4 is fprop_weight_format=E2M1_X2)"
+        )
+    # The forward runs the FlyDSL A6W4 GEMM, which no MXFP6 backend setting selects, and the backward GEMMs pin FLYDSL
+    # (``gemm_fp6_a6w4_impl._mxfp4_gemm``): an explicit setting that either would not honour is refused here, before
+    # anything is packed, not ignored or overridden.
+    fp6 = GlobalBackendManager.get_gemm_backend(PrecisionType.FP6)
+    if fp6 is not None and fp6.backend is not None and fp6.backend != BackendType.FLYDSL:
+        raise ValueError(
+            f"the MXFP6 GEMM backend is set to {fp6.backend.name} (PRIMUS_TURBO_GEMM_BACKEND or set_gemm_backend), but "
+            "the A6W4 forward (Float6QuantConfig fprop_weight_format=E2M1_X2) runs its own FlyDSL kernel and has no "
+            f"MXFP6 backend to dispatch, so {fp6.backend.name} would be ignored: set the MXFP6 backend to FLYDSL or "
+            "leave it unset"
+        )
+    _check_fp4_backend()
+    # operator.index: a symbolic dimension is specialised to its value, as ``_plan_resolve`` does
+    _record_plan_row("A6W4", "default", operator.index(m), operator.index(n), operator.index(k))
+
+
 def mxfp6_linear_plan(
     m: int,
     n: int,
@@ -622,7 +694,17 @@ def mxfp6_linear_plan(
     layout of each GEMM (``mxfp6_gemm_layout``, the bias on the forward only, ``config``'s ``dgrad_format`` /
     ``wgrad_format`` for the backward precision, ``_backward_precision``) and of each pack (its role in its GEMM).
     Made once in forward, so backward reads packs already in its layouts. Each GEMM's layout comes from the backend
-    the dispatcher resolves for it (``mxfp6_gemm_layout``): with ``config.default_backend`` as its default."""
+    the dispatcher resolves for it (``mxfp6_gemm_layout``): with ``config.default_backend`` as its default.
+
+    The config is re-checked here (``mxfp6_fprop_is_a6w4``: a field set after it was made is refused where it is used).
+    There is no A6W4 forward in this plan: ``fprop_weight_format=E2M1_X2`` raises, naming the field, because ``gemm_fp6``
+    routes it to its A6W4 ops before it plans (``mxfp6_a6w4_plan``) and nothing planned here can run it."""
+    if config is not None and mxfp6_fprop_is_a6w4(config):
+        raise ValueError(
+            "mxfp6_linear_plan has no A6W4 forward: Float6QuantConfig fprop_weight_format=E2M1_X2 is the A6W4 recipe, "
+            "which gemm_fp6 runs on its own ops (mxfp6_a6w4_plan) and which the GEMMs planned here (the fused MLP ops, "
+            "gemm_fp6_impl) cannot run; use fprop_weight_format=E2M3 there"
+        )
     policy = "auto" if config is None else config.operand_layout
     default_backend = None if config is None else config.default_backend
     plan_kw = dict(operand_layout=policy, default_backend=default_backend, device=device)
