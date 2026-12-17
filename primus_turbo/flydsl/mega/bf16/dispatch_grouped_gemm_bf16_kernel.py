@@ -59,7 +59,7 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     make_value_attrs,
     xcd_remap_pid,
 )
-from primus_turbo.flydsl.utils.prims import _readfirstlane_i32, cast, ceildiv, ld
+from primus_turbo.flydsl.utils.prims import _readfirstlane_i32, cast, ceildiv, l2_invalidate, ld
 
 
 @ASTRewriter.transform
@@ -67,6 +67,13 @@ def _wait_for_expert(thread_index, dispatch_flag_base, flag_idx, dispatch_expect
     """Block until every sender has pushed the expert at ``flag_idx`` and, by push order, all lower ones."""
     if thread_index == fx.Int32(0):
         spin_until_flag_reaches(dispatch_flag_base, flag_idx, dispatch_expected, "sys", rank, "dispatch")
+        # ACQUIRE for the peer-pushed pool rows. The gathered loads after the barrier carry no cache bits,
+        # so a line this CU cached before the push (an earlier read of the reused buffer, or the variable-K
+        # tile's look-ahead into the next expert's rows) would be served stale. `buffer_inv sc1` drops it;
+        # the CU's vector L1 and the XCD's L2 are shared by the workgroup, so one lane covers every wave,
+        # as in the mxfp8 dispatch GEMM role.
+        l2_invalidate()
+        fx.rocdl.s_waitcnt(fx.Int32(0))
     fx.gpu.barrier()
 
 

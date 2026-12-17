@@ -134,6 +134,12 @@ def memory_fence(order: Optional[str] = None, scope: Optional[str] = None) -> No
     llvm.fence(order_enum, syncscope=_unwrap_scope("agent" if scope is None else scope))
 
 
+def l2_invalidate() -> None:
+    # `buffer_inv sc1`: drop this CU's vector L1 lines (and NC lines of the XCD's L2), so loads after it
+    # see memory another CU or GPU wrote. The acquire after a flag poll; the same op as mega/fp8/prims.py.
+    llvm.inline_asm(fx.T.i32, [], "buffer_inv sc1", "=r,~{memory}", has_side_effects=True)
+
+
 def addr_buffer_resource(addr_i64: ArithValue, num_records_bytes: int) -> ArithValue:
     return create_buffer_resource_from_addr(addr_i64, num_records_bytes=num_records_bytes)
 
