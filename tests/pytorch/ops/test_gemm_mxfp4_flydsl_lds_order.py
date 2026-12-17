@@ -26,6 +26,10 @@ Mutation tests show the rules fire: a build with the old phase-barrier depth (``
 with the prologue's last barrier deleted. The P3 kernel's launch is built the same way, over its own variants (the
 scale layout, the epilogue twins, the output dtype, accumulate, bias, a padded or odd K, a half-width N tail, split-K).
 Its timed tuner, which once raced a deeper pipe, is checked without a build.
+
+The P3 builds are also pinned on the ``vmcnt`` side of the phase barrier, which the regex rules cannot see: the next
+phase reads the block this phase's LDS-DMA staged, so the barrier must wait for it (a full drain, or the deferred B
+drain of the stock kernel's #810, whose counts are checked against the loads the loop issues).
 """
 
 import json
@@ -324,6 +328,122 @@ def test_p3_coop_prologue_barrier_is_needed(isa_p3_of):
     del isa[i - 1]
     late = _late_reads(isa)
     assert [n for n, _ in late] == [32], late
+
+
+# The vmcnt side of the P3 phase barrier. The next phase ds_reads the block this phase's LDS-DMA staged, from chunks
+# other waves issued, so the barrier has to wait for those loads as well. ``vmcnt`` counts one wave's loads and they
+# retire in issue order, so ``vmcnt(n)`` leaves exactly the ``n`` youngest in flight; the regex rules above cannot see
+# this, since they do not tell the LDS buffers apart. Each phase issues 18 loads: 2 scale loads, 8 A g2s, 4 + 4 B g2s
+# (BL, BR).
+#
+# * The full-tile body defers its B drain, as the stock kernel does (``_MXFP4_DEFER_B_DRAIN``): the phase barrier waits
+#   ``vmcnt(8)`` (every A g2s has landed, the 8 B g2s stay in flight), and the next phase reads B last, behind its own
+#   ``vmcnt(18)`` + ``s_barrier`` (all 18 of its loads are younger than the previous phase's B g2s). The loop exit
+#   drains the last phase's B g2s once, with a barrier.
+# * The other bodies keep the full drain (``vmcnt(0)`` at the phase barrier): the coop twin, the half-width N tail body
+#   and the parity-split ring of an odd row pitch (the two padded-K builds with a 64 (mod 128) byte pitch).
+#
+# This pins the counts and the loads they are taken over. It does not place the ``vmcnt(18)`` wait against the
+# ``ds_read``s (that takes the LDS addresses): it is the ``_bwait`` of ``emit_inplace`` that puts it before the first B
+# refill.
+_P3_FULL_DRAIN = ("coop", "padded_k_odd_trips", "padded_k_even_trips_fp16")
+
+
+def _k_loop(lines, label):
+    """The K loop with the given label: its lines (label to back branch), the two lines after it, and the last vm
+    wait before it (the phase barrier of the peeled first phase)."""
+    begin = lines.index(f"{label}:")
+    end = next(
+        i
+        for i in range(begin, len(lines))
+        if lines[i].startswith("s_cbranch") and lines[i].endswith(f" {label}b")
+    )
+    head = next(ln for ln in reversed(lines[:begin]) if re.match(r"s_waitcnt\b.*\bvmcnt", ln))
+    return lines[begin:end], lines[end + 1 : end + 3], head
+
+
+def _phases(loop):
+    """The loop body's phases, each from the previous phase barrier to its own: the ``buffer_load`` lines and the vm
+    waits ``(vmcnt, ends the phase)``, in order. A phase barrier is the wait that carries ``lgkmcnt``."""
+    out, cur = [], []
+    for i, ln in enumerate(loop):
+        m = re.match(r"s_waitcnt vmcnt\((\d+)\)", ln)
+        if ln.startswith("buffer_load"):
+            cur.append(ln)
+        elif m:
+            assert loop[i + 1] == "s_barrier", f"{ln} is not followed by s_barrier"
+            cur.append((int(m.group(1)), "lgkmcnt" in ln))
+            if "lgkmcnt" in ln:
+                out.append(cur)
+                cur = []
+    assert not cur, cur
+    return out
+
+
+def _resource(load):
+    return re.search(r"s\[\d+:\d+\]", load).group(0)
+
+
+def _vm_violations(lines, kinds):
+    """What is wrong with the vm waits of the K loops in ``kinds`` ({label: "deferred" | "full"})."""
+    bad = []
+    for label, kind in kinds.items():
+        loop, after, head = _k_loop(lines, label)
+        phases = _phases(loop)
+        if len(phases) != 2:
+            bad.append(f"loop {label}: {len(phases)} phases")
+        # The wait before the loop is the peeled first phase's barrier, or the prologue's full drain.
+        want = (0,) if kind == "full" else (0, 8)
+        if int(re.search(r"vmcnt\((\d+)\)", head).group(1)) not in want:
+            bad.append(f"loop {label}: first phase barrier {head}")
+        for ph in phases:
+            loads = [x for x in ph if isinstance(x, str)]
+            waits = [x for x in ph if not isinstance(x, str)]
+            if kind == "full":
+                if waits != [(0, True)]:
+                    bad.append(f"loop {label}: waits {waits}")
+                continue
+            # The first wait counts the loads the phase issued before it, so it retires every older load (the previous
+            # phase's B g2s); the phase barrier leaves the 8 youngest in flight.
+            issued = [x for x in ph[: ph.index(waits[0])] if isinstance(x, str)] if waits else []
+            if len(loads) != 18 or waits != [(len(issued), False), (8, True)]:
+                bad.append(f"loop {label}: {len(loads)} loads, waits {waits} after {len(issued)} loads")
+            # The loads the phase barrier leaves in flight are one buffer resource's B g2s, not the A g2s before them.
+            elif len({_resource(x) for x in loads[-8:]}) != 1 or _resource(loads[-8]) == _resource(loads[-9]):
+                bad.append(f"loop {label}: the 8 youngest loads are not the B g2s")
+        if kind == "deferred" and not (after[0].startswith("s_waitcnt vmcnt(0)") and after[1] == "s_barrier"):
+            bad.append(f"loop {label}: exit {after}")
+    return bad
+
+
+def _p3_loops(name):
+    """The K loops of a build and how each drains: label 1 is the full-tile body, label 2 the half-width tail body."""
+    kinds = {"1": "full" if name in _P3_FULL_DRAIN else "deferred"}
+    if name == "half_n_tail":
+        kinds["2"] = "full"
+    return kinds
+
+
+@pytest.mark.parametrize("name", list(_CLEAN_P3))
+def test_p3_phase_barrier_waits_for_the_g2s_the_next_phase_reads(isa_p3_of, name):
+    assert _vm_violations(isa_p3_of(_CLEAN_P3[name]), _p3_loops(name)) == []
+
+
+def test_p3_phase_barrier_vmcnt_is_pinned(isa_p3_of):
+    """Mutations of the built ISA, each of which must be reported: the old depth ``vmcnt(10)`` (it leaves A g2s #7 and
+    #8 in flight past the barrier, and the next phase ds_reads them before any vm wait), a missing ``vmcnt(18)`` +
+    ``s_barrier`` before the first B refill (the next phase reads B behind no wait), and a missing exit drain."""
+    name = "prepacked-3072x3072x16384"
+    isa, kinds = isa_p3_of(_CLEAN_P3[name]), _p3_loops(name)
+    assert _vm_violations(isa, kinds) == []
+    depth10 = [ln.replace("vmcnt(8) lgkmcnt", "vmcnt(10) lgkmcnt") for ln in isa]
+    assert depth10 != isa and _vm_violations(depth10, kinds)
+    i = isa.index("s_waitcnt vmcnt(18)")
+    assert isa[i + 1] == "s_barrier"
+    assert _vm_violations(isa[:i] + isa[i + 2 :], kinds)
+    j = isa.index("s_cbranch_scc1 1b")
+    assert isa[j + 1].startswith("s_waitcnt vmcnt(0)") and isa[j + 2] == "s_barrier"
+    assert _vm_violations(isa[: j + 1] + isa[j + 3 :], kinds)
 
 
 @pytest.mark.parametrize("K", [3072, 16384])

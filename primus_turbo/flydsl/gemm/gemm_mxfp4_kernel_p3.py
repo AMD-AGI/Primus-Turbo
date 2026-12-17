@@ -490,7 +490,7 @@ class MfmaScaleFp4:
         self.packed = packed
         # tacc: swap MMA operands so the accumulator holds C^T (4 consecutive columns/lane) for a wide store.
         self.tacc = tacc
-        self.wlv = wlv
+        self.wlv = wlv  # only a cache key now: the K loop's phase barrier no longer takes a vmcnt depth
         self.elgk = elgk
         self.coop = coop
 
@@ -559,7 +559,6 @@ class MfmaScaleFp4:
         nbuf_b = len(bl_base)  # B pool size (= 2)
         _nscbuf = nbuf_b  # scale LDS pool (unused under VGPR-direct, but operand slots are reserved)
         NSET = 1
-        _WLV = self.wlv  # vmcnt kept in flight at the phase barrier (deep g2s pipeline)
         _ELGK = self.elgk  # lgkmcnt left at the phase barrier (late refills stay in flight)
         # Cooperative LDS scale staging (vs per-wave VGPR-direct): 4 waves co-load the 4 groups once.
         _COOP = self.coop
@@ -991,7 +990,9 @@ class MfmaScaleFp4:
                 def flush(self):
                     return self.emit(None, 1 << 30)
 
-            def emit_inplace(nxt_buf, g2sl, half=False, drop_s=False, refill=True, cstq=None, zero=False):
+            def emit_inplace(
+                nxt_buf, g2sl, half=False, drop_s=False, refill=True, cstq=None, zero=False, defer=None
+            ):
                 # NEXT-K in-place refill, blocked-diagonal (4 A-rows x 8 N-cols); GAVOID: g2s in no-refill slots.
                 bm, bn = 4, 8
                 ncol = 2 * ntb
@@ -1063,6 +1064,18 @@ class MfmaScaleFp4:
                     for _k, _fi in enumerate(_free):
                         if (_k % _fgap == 0) and len(_gset) < _n:
                             _gset[_fi] = len(_gset)
+                # Deferred B drain (_DEFB): the previous phase's barrier left its B g2s in flight. Every vmem
+                # this phase has issued before its first B refill is younger than them, so vmcnt(that count)
+                # retires them, and the barrier makes the other waves' ones visible too. The head phase
+                # (zero) follows the prologue's full drain and has nothing to wait for.
+                _bw = [defer is not None and _DEFB and refill and not half and not zero]
+
+                def _bwait(tt, ng):
+                    if not _bw[0] or tt < t_bl:
+                        return []
+                    _bw[0] = False
+                    return [f"s_waitcnt vmcnt({min(63, defer + ng)})", "s_barrier"]
+
                 out = []
                 gi = 0
                 refilled = set()
@@ -1071,6 +1084,7 @@ class MfmaScaleFp4:
                     if refill:
                         for rt in (at, bt, sat, sbt):
                             if rt in mid and last[rt] == mi and rt not in refilled:
+                                out += _bwait(rt, gi)
                                 out.append(ds_line(nxt_buf, rt))
                                 refilled.add(rt)
                     if g2sl and mi in _gset and gi < len(g2sl):
@@ -1089,13 +1103,31 @@ class MfmaScaleFp4:
                         if half and t_br <= tt < t_sc:
                             continue  # R half: the variant never reads these fragments
                         if tt not in refilled:
+                            out += _bwait(tt, gi)
                             out.append(ds_line(nxt_buf, tt))
                 if cstq is not None:
                     out += _CST_HAZ + cstq.flush()
                 return out
 
-            # Keeps the first post-barrier issue off the cycle every wave leaves the barrier on.
-            _ipend = f"s_waitcnt vmcnt({_WLV}) lgkmcnt({_ELGK})\ns_barrier\ns_nop 0"
+            # With two LDS slots the next phase ds_reads the block this phase's g2s staged, from chunks other
+            # waves issued, and nothing before those reads waits on vmcnt: drain them all.
+            # s_nop: keeps the first post-barrier issue off the cycle every wave leaves the barrier on.
+            _ipend = f"s_waitcnt vmcnt(0) lgkmcnt({_ELGK})\ns_barrier\ns_nop 0"
+
+            # Deferred B drain, the full-tile body only (as the stock dense kernel's _MXFP4_DEFER_B_DRAIN): its
+            # g2s list is (A, BL, BR) and the next phase reads B last, behind its own wait (emit_inplace's
+            # ``defer``). The phase barrier then drains only the A g2s and leaves the 2 * nsb B g2s in flight.
+            # Both waits are exact: every vmem this loop issues is a buffer load, and one wave's loads of a type
+            # retire in issue order (CDNA4 ISA 4.4), so vmcnt(N) leaves exactly the N youngest in flight. The
+            # split, rotating, coop and half bodies keep the full drain.
+            _DEFB = not _SPLIT and not _ROT and not _COOP
+            _ipend_d = f"s_waitcnt vmcnt({2 * nsb}) lgkmcnt({_ELGK})\ns_barrier\ns_nop 0"
+
+            def _ip(half):
+                return _ipend_d if (_DEFB and not half) else _ipend
+
+            def _nvm(lines):
+                return sum(ln.count("buffer_load") for ln in lines)
 
             # VGPR-direct scale prefetch: emit_sc_vgpr loads scale dwords to the pinned set (no LDS/ds_read).
             _pbsc = _PINBASE  # scale VGPRs pinned first (PINSC), at PINBASE
@@ -1224,7 +1256,7 @@ class MfmaScaleFp4:
                     _gA = emit_g2s(0, o_sa, o_sbl, o_sbr, half and half_g2s)
                     if _ROT:  # rotate first (phase A's own g2s dest is the new head)
                         _gA = emit_rot() + mix_g2s(_gA, emit_bases(0))
-                    return _scA + emit_inplace(1, _gA, half, zero=zero) + _scv_adv()
+                    return _scA + emit_inplace(1, _gA, half, zero=zero, defer=_nvm(_scA)) + _scv_adv()
 
                 def emit_bsoff():
                     # phase B's g2s soffsets (this pair's odd 256-K block)
@@ -1251,12 +1283,12 @@ class MfmaScaleFp4:
                     if half and _has_tail:
                         # The R half sits out this body but the shared tail still accumulates into it.
                         B += emit_acc_clear(nq, NT)
-                    return B + [_ipend] + emit_bsoff() + [f"s_branch {l_head}f"]
+                    return B + [_ip(half)] + emit_bsoff() + [f"s_branch {l_head}f"]
 
-                def emit_loop(lbl, half, l_head=7):
+                def emit_loop(lbl, half, l_head=7, drain=True):
                     B = [f"{lbl}:"]
                     B += emit_phase_a(half)
-                    B.append(_ipend)
+                    B.append(_ip(half))
                     B += emit_bsoff()
                     if _ZACC:
                         B.append(f"{l_head}:")  # loop entry for the peeled head phase A
@@ -1269,9 +1301,9 @@ class MfmaScaleFp4:
                     _gB = emit_g2s(1, o_ta, o_tbl, o_tbr, half and half_g2s)
                     if _ROT:
                         _gB = mix_g2s(_gB, emit_bases(1))
-                    B += _scB + emit_inplace(0, _gB, half)
+                    B += _scB + emit_inplace(0, _gB, half, defer=_nvm(_scB))
                     B += _scv_adv()
-                    B.append(_ipend)
+                    B.append(_ip(half))
                     for _so in (o_sa, o_sbl, o_sbr):
                         B.append(f"s_add_u32 ${_so}, ${_so}, ${i_kstep}")
                         B.append(f"s_add_u32 ${_so}, ${_so}, ${i_kstep}")
@@ -1279,7 +1311,10 @@ class MfmaScaleFp4:
                     _loop_bound = o_npv if _RTPEEL else (o_sct if _RUNTIME else i_nval)
                     B.append(f"s_cmp_lt_u32 ${o_cnt}, ${_loop_bound}")
                     B.append(f"s_cbranch_scc1 {lbl}b")
-                    return B
+                    # Loop exit (fall-through): the last phase's deferred B g2s retire here, so no tail or
+                    # code after the asm block sees a g2s in flight. ``drain`` is off where the peel that
+                    # follows opens with the same full drain and barrier.
+                    return B + (["s_waitcnt vmcnt(0)", "s_barrier"] if _DEFB and not half and drain else [])
 
                 def emit_peel(half):
                     # Peeled last iteration: keeps phase A's refill + scale prefetch, drops the g2s (past K's end).
@@ -1518,7 +1553,9 @@ class MfmaScaleFp4:
                 def emit_body(lbl, half):
                     if _RUNTIME:
                         return emit_runtime(half, lbl)
-                    B = (emit_head(half) if _ZACC else []) + emit_loop("2" if half else "1", half)
+                    B = (emit_head(half) if _ZACC else []) + emit_loop(
+                        "2" if half else "1", half, drain=not _KPEEL
+                    )
                     if _KPEEL:
                         B += _peel(half)
                     elif _OPEEL:
