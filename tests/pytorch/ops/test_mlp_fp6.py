@@ -433,10 +433,11 @@ def test_fakes_match_the_bodies(monkeypatch, plans, want_grad):
 @pytest.mark.parametrize(
     "fused", [(True, True, True), (True, False, False), (False, True, False), (False, False, True)]
 )
-@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize("overwrite", [False, True, None])
 def test_fakes_cover_the_main_grad_arguments(monkeypatch, overwrite_switch, plans, fused, overwrite):
-    """With a ``main_grad`` given for any of w1, w2 and b1 (stored or added into), the backward op's fake returns the
-    shapes and dtypes its body does: the gradient of a given buffer is empty, the others are what they were."""
+    """With a ``main_grad`` given for any of w1, w2 and b1 (stored, added into, or ``None``: the body decides from the
+    buffer), the backward op's fake returns the shapes and dtypes its body does: the gradient of a given buffer is
+    empty, the others are what they were."""
     _install(monkeypatch, real=False)
     p1, p2 = plans
     l1, l2 = impl.join_mlp_fp6_layouts(p1), impl.join_mlp_fp6_layouts(p2)
@@ -921,6 +922,29 @@ def test_wgrad_overwrite_needs_an_aligned_buffer_off_aiters_layout(monkeypatch, 
             match=rf"wgrad_overwrite\[0\] is True but w1.main_grad is not 16-byte aligned.*{wgrad!r}",
         ):
             call((True, True, True))
+
+
+def test_wgrad_overwrite_does_not_read_the_address_while_compiling(monkeypatch):
+    """``data_ptr()`` is not available on a traced tensor, so while compiling the forward leaves the alignment of a
+    store buffer to the GEMM (which raises at runtime) instead of reading it."""
+    _install(monkeypatch, real=False)
+    plan = _plan("aiter", "aiter", "tilescale")
+    monkeypatch.setattr(OPS_MLP, "mxfp6_linear_plan", lambda m, n, k, **kw: plan)
+    x, w1, b1, w2, _ = _operands(M, K, F_, H, b2=False)
+    base = torch.zeros(F_ * K + 8, dtype=BF16)
+    _with_main_grads((b1, w2))
+    w1.main_grad, w1.grad_added_to_main_grad = base[1 : 1 + F_ * K].view(F_, K), False  # 2 bytes off
+    assert w1.main_grad.data_ptr() % 16 != 0
+
+    def call():
+        mlp_fp6(
+            x, w1, b1, w2, config=AITER_CFG, fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=(True,) * 3
+        )
+
+    with pytest.raises(ValueError, match="not 16-byte aligned"):
+        call()
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    call()  # the address is not looked at
 
 
 # ── kernels (gfx950) ───────────────────────────────────────────────────────────────────────────────────────────
