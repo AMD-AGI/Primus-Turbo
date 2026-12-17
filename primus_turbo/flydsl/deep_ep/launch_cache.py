@@ -88,10 +88,17 @@ def _layout(t):
     return (t.dtype, t.device, tuple(t.shape), t.stride())
 
 
+def _dynamic_layout(t):
+    """A plain tensor argument compiles layout-dynamic: FlyDSL specializes on its dtype, rank and unit-stride axis
+    only (``TorchTensorJitArg.__cache_signature__``), so one compiled object serves every shape."""
+    strides = t.stride()
+    return (t.dtype, t.device, t.dim(), strides.index(1) if 1 in strides else None)
+
+
 def _cache_key(launcher, bound):
-    """What a compiled object is specialized on: compile-time (Constexpr / type parameter) and autotune-key values,
-    the layout of every tensor (a ``flyc.from_torch_tensor`` argument compiles its layout in), and only the type of
-    a runtime scalar."""
+    """What a compiled object is specialized on, as FlyDSL decides it: compile-time (Constexpr / type parameter) and
+    autotune-key values; a plain tensor's dtype, rank and unit-stride axis (its layout is dynamic); the whole layout
+    of a ``flyc.from_torch_tensor`` argument (compiled in); only the type of a runtime scalar."""
     key = [id(launcher)]
     tuned_on = set(getattr(launcher, "key", None) or ())
     for name, compiled_in in _sig(launcher)[1]:
@@ -99,7 +106,7 @@ def _cache_key(launcher, bound):
             continue
         v = bound[name]
         if isinstance(v, torch.Tensor):
-            key.append((name, _layout(v)))
+            key.append((name, _dynamic_layout(v)))
         elif isinstance(getattr(v, "torch_tensor", None), torch.Tensor):
             key.append((name, type(v), _layout(v.torch_tensor)))
         elif compiled_in or name in tuned_on:
@@ -115,6 +122,17 @@ def _positional(launcher, args, kwargs, tuned):
     return list(bound.arguments.values())
 
 
+def _resolve_config(tuner, args, kwargs):
+    """``tuner.resolve_config``; a first tune of Primus-Turbo's EP-safe autotuner without FlyDSL's per-config progress
+    prints, as its own ``__call__`` does."""
+    from primus_turbo.flydsl.mega import tune_utils
+
+    if isinstance(tuner, tune_utils.Autotuner) and tuner._make_key(args, kwargs) not in tuner.cache:
+        with tune_utils._suppress_stdout_stderr():
+            return tuner.resolve_config(*args, **kwargs)
+    return tuner.resolve_config(*args, **kwargs)
+
+
 def _run_cached(launcher, args, kwargs):
     if torch.cuda.is_current_stream_capturing():
         launcher(*args, **kwargs)
@@ -123,10 +141,9 @@ def _run_cached(launcher, args, kwargs):
     entry = _AUTOTUNED.get(key)
     if entry is None or entry[0] is not launcher:
         tuned, fn = {}, launcher
-        if hasattr(
-            launcher, "resolve_config"
-        ):  # an autotuner: its config for these arguments (tunes on a miss)
-            config = launcher.resolve_config(*args, **kwargs)
+        # an autotuner: its config for these arguments (tunes on a miss)
+        if hasattr(launcher, "resolve_config"):
+            config = _resolve_config(launcher, args, kwargs)
             if config.compiler_opts() or config.pre_hook or launcher.pre_hook or launcher.reset_to_zero:
                 _AUTOTUNED[key] = (launcher, None, None)
                 launcher(*args, **kwargs)

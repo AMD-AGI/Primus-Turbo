@@ -379,21 +379,14 @@ class FusedMegaMoEFp8Test(_StagedFp8Harness, MultiProcContinuousTest):
     @skip_if_lt_x_gpu(8)
     def test_repeated_step_launches_cached_compiled_objects(self):
         """FlyDSL 0.5 traces a @flyc.jit launcher on every direct call (the colwise requant, SwiGLU backward,
-        colwise quant and gate reduce launchers cost ~245 ms of host time per step here); run_jit compiles
-        them once per call signature, so a repeated stage1 + stage2 step launches none directly."""
+        colwise quant and gate reduce launchers cost ~240 ms of host time per step here); run_jit compiles them
+        once per call signature. A step with another routing (other row counts, so other tensor shapes) reuses
+        those compiled objects and still matches DeepEP."""
+        from primus_turbo.flydsl.deep_ep import launch_cache
+
         torch.cuda.set_device(self.device)
         group = dist.group.WORLD
         hidden, inter, num_experts, num_topk, num_tokens = 2048, 1024, 64, 4, 1024
-        x, l1_weight, l2_weight, topk_idx, topk_weight = generate_inputs(
-            self.rank,
-            self.world_size,
-            num_tokens=num_tokens,
-            hidden=hidden,
-            inter=inter,
-            num_experts=num_experts,
-            num_topk=num_topk,
-            device=self.device,
-        )
         padded_hidden, padded_inter = fp8_padded_dims(hidden, inter)
         symm = get_symm_buffer_for_mega_moe(
             group,
@@ -405,20 +398,62 @@ class FusedMegaMoEFp8Test(_StagedFp8Harness, MultiProcContinuousTest):
             use_mxfp8=True,
         )
         try:
-            leaves = [t.detach().requires_grad_(True) for t in (x, l1_weight, l2_weight, topk_weight)]
 
-            def step():
-                xm, l1m, l2m, twm = leaves
-                l1_out, dwib, handle, state = fused_mega_moe_fp8_stage1(xm, topk_idx, twm, l1m, group)
-                y = fused_mega_moe_fp8_stage2(l1_out, dwib, handle, state, topk_idx, twm, l2m, group)
-                torch.autograd.grad(y, leaves, torch.ones_like(y) * 1e-3)
+            def step(seed):
+                advance_weight_generation()  # new weights each step, as after an optimizer step
+                x, l1, l2, topk_idx, topk_weight = generate_inputs(
+                    self.rank,
+                    self.world_size,
+                    num_tokens=num_tokens,
+                    hidden=hidden,
+                    inter=inter,
+                    num_experts=num_experts,
+                    num_topk=num_topk,
+                    device=self.device,
+                    seed=seed,
+                )
+                leaves = [t.detach().requires_grad_(True) for t in (x, l1, l2, topk_weight)]
+                l1_out, dwib, handle, state = fused_mega_moe_fp8_stage1(
+                    leaves[0], topk_idx, leaves[3], leaves[1], group
+                )
+                y = fused_mega_moe_fp8_stage2(
+                    l1_out, dwib, handle, state, topk_idx, leaves[3], leaves[2], group
+                )
+                _gy = torch.randn(x.shape, device=x.device, dtype=torch.float32)
+                grad_y = (_gy / (_gy.norm() + 1e-12) * _GRAD_OUT_NORM).bfloat16()
+                return (x, l1, l2, topk_idx, topk_weight), grad_y, y, torch.autograd.grad(y, leaves, grad_y)
 
-            step()  # tunes and compiles
+            step(1234)  # tunes and compiles
+            n_compiled = len(launch_cache._AUTOTUNED)
             with direct_jit_launches() as names:
-                step()
+                (x, l1, l2, topk_idx, topk_weight), grad_y, y, grads = step(4321)
             torch.cuda.synchronize()
             group.barrier()
             self.assertEqual(names, [], "launched through a per-call trace")
+            self.assertEqual(len(launch_cache._AUTOTUNED), n_compiled, "another routing compiled again")
+
+            leaves_t = [t.detach().requires_grad_(True) for t in (x, l1, l2, topk_weight)]
+            y_t = baseline_reference(
+                group,
+                leaves_t[0],
+                topk_idx,
+                leaves_t[3],
+                leaves_t[1],
+                leaves_t[2],
+                num_experts=num_experts,
+                num_topk=num_topk,
+            )
+            grads_t = torch.autograd.grad(y_t, leaves_t, grad_y)
+            for tag, actual, ref in zip(
+                ("forward", "dx", "dl1_weight", "dl2_weight", "dtw"), (y, *grads), (y_t, *grads_t)
+            ):
+                snr, cos = self._metrics(actual, ref)
+                self.assertGreaterEqual(
+                    snr, _SNR_FLOOR_DB, f"[second routing {tag}] SNR {snr:.2f} dB < {_SNR_FLOOR_DB}"
+                )
+                self.assertGreaterEqual(
+                    cos, _COSINE_FLOOR, f"[second routing {tag}] cosine {cos:.5f} < {_COSINE_FLOOR}"
+                )
         finally:
             symm.destroy()
 
