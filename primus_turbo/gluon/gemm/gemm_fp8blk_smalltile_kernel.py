@@ -35,6 +35,33 @@ def _nb_hash_bit(idx, k):
 
 
 @gluon.jit
+def _nb_fmix(x):
+    """murmur3 fmix32 of a uint32 scalar."""
+    x = x ^ (x >> 16)
+    x = x * 0x85EBCA6B
+    x = x ^ (x >> 13)
+    x = x * 0xC2B2AE35
+    x = x ^ (x >> 16)
+    return x
+
+
+@gluon.jit
+def _nb_tile_bit(g, tm, tn, k):
+    """Scheme 4 tile sign (int32 0/1) of output tile (g, tm, tn) under key k (as dsv4up's; scheme2.tile_bits)."""
+    h = _nb_fmix(g.to(gl.uint32) ^ 0x9E3779B9)
+    h = _nb_fmix(h ^ tm.to(gl.uint32))
+    h = _nb_fmix(h ^ tn.to(gl.uint32))
+    x = _nb_fmix(k.to(gl.uint32, bitcast=True) ^ h)
+    return (x & 1).to(gl.int32)
+
+
+@gluon.jit
+def _nb_neg8(x):
+    """FP8 tensor x with every sign bit flipped (XOR 0x80; exact)."""
+    return (x.to(gl.uint8, bitcast=True) ^ 0x80).to(x.dtype, bitcast=True)
+
+
+@gluon.jit
 def _chiplet(pid, num_workgroups, num_xcds: gl.constexpr):
     xcd = pid % num_xcds
     pos_in_xcd = pid // num_xcds
@@ -148,19 +175,26 @@ def _step(
     BLOCK_N: gl.constexpr,
     BK: gl.constexpr,
     NS: gl.constexpr,
+    XA: gl.constexpr = 0,
 ):
-    # upstream _mxfp8_tiled_bk512_five, 1 CTA: consume slot (its K chunks in order), then refill it NS steps ahead
+    # upstream _mxfp8_tiled_bk512_five, 1 CTA: consume slot (its K chunks in order), then refill it NS steps ahead.
+    # XA (Scheme 4, in-kernel alternation on A; a step starts at a multiple of 256 = 2 K-blocks): 1 XOR the odd
+    # 128-K chunk (Scheme 1), 2 XOR the even chunk (Scheme 1 on -A).
     tdm.async_wait(3 * (NS - 1))
     with gl.amd.warp_pipeline_stage("s_stage0_load_k0", phase_gap=1):
         a0, as0, b0, bs0 = _chunk_load(
             a_buf, b_buf, as_buf, bs_buf, slot, 0, dot_a, dot_b, sa, sb, BLOCK_M, BLOCK_N, BK
         )
+        if XA == 2:
+            a0 = _nb_neg8(a0)
     with gl.amd.warp_pipeline_stage("s_stage1_compute_k0"):
         acc = gl.amd.cdna5.wmma_scaled(a0, as0, "e4m3", b0, bs0, "e4m3", acc)
     with gl.amd.warp_pipeline_stage("s_stage2_load_k1"):
         a1, as1, b1, bs1 = _chunk_load(
             a_buf, b_buf, as_buf, bs_buf, slot, 128, dot_a, dot_b, sa, sb, BLOCK_M, BLOCK_N, BK
         )
+        if XA == 1:
+            a1 = _nb_neg8(a1)
     with gl.amd.warp_pipeline_stage("s_stage3_compute_k1"):
         acc = gl.amd.cdna5.wmma_scaled(a1, as1, "e4m3", b1, bs1, "e4m3", acc)
     with gl.amd.warp_pipeline_stage("s_stage4_refill"):
@@ -185,12 +219,15 @@ def _tail(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     BK: gl.constexpr,
+    XA: gl.constexpr = 0,
 ):
     for k in gl.static_range(0, BK, 128):
         with gl.amd.warp_pipeline_stage("s_tail_load"):
             a, as_, b, bs = _chunk_load(
                 a_buf, b_buf, as_buf, bs_buf, slot, k, dot_a, dot_b, sa, sb, BLOCK_M, BLOCK_N, BK
             )
+            if (XA == 1 and (k // 128) % 2 == 1) or (XA == 2 and (k // 128) % 2 == 0):
+                a = _nb_neg8(a)
         with gl.amd.warp_pipeline_stage("s_tail_compute"):
             acc = gl.amd.cdna5.wmma_scaled(a, as_, "e4m3", b, bs, "e4m3", acc)
     return acc
@@ -218,6 +255,8 @@ def _epi(
     nb_glob=None,
     NB_ROWS: gl.constexpr = 0,
     NB_OUT: gl.constexpr = 0,
+    nb_sg=0,
+    NB_TS: gl.constexpr = 0,
 ):
     # one LDS tile, TDM store (beta = 1: TDM-load the old C tile, add in fp32, one rounding)
     # NB_OUT (sign scheme, as dsv4up's _store_half): output sign of row m / column n of the GEMM (gm0 / gn0: the
@@ -233,6 +272,9 @@ def _epi(
         if NB_ROWS:
             nb_r = _nb_hash_bit(nb_m, nb_key_a) ^ nb_glob
             nb_c = _nb_hash_bit(nb_n, nb_key_b)
+        elif NB_TS:
+            nb_r = nb_m * 0 + (nb_glob ^ nb_sg)  # Scheme 4: -S1(-A) on sigma = -1 tiles
+            nb_c = nb_n * 0
         else:
             nb_r = nb_m * 0 + nb_glob
             nb_c = nb_n * 0
@@ -264,6 +306,85 @@ def _epi(
         c_shared.store(out.to(c_ptr.type.element_ty))
     tdm.async_store(c_desc, [row0, col0], c_shared)
     tdm.async_wait(0)
+
+
+@gluon.jit
+def _nb_mainloop(
+    a_buf,
+    b_buf,
+    as_buf,
+    bs_buf,
+    a_desc,
+    b_desc,
+    as_desc,
+    bs_desc,
+    acc,
+    dot_a: gl.constexpr,
+    dot_b: gl.constexpr,
+    sa: gl.constexpr,
+    sb: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    K: gl.constexpr,
+    BK: gl.constexpr,
+    NS: gl.constexpr,
+    XA: gl.constexpr,
+):
+    # Scheme 4 (NB_TS): one copy of the kernel's main loop + drain per value of the tile sign (XA as in _step)
+    iter_max: gl.constexpr = K // BK
+    n_main: gl.constexpr = iter_max - NS
+    gl.static_assert(6 % NS == 0)
+    for _ in range(0, n_main // 6):
+        for inner in gl.static_range(6):
+            a_desc, b_desc, as_desc, bs_desc, acc = _step(
+                a_buf,
+                b_buf,
+                as_buf,
+                bs_buf,
+                inner % NS,
+                a_desc,
+                b_desc,
+                as_desc,
+                bs_desc,
+                acc,
+                dot_a,
+                dot_b,
+                sa,
+                sb,
+                BLOCK_M,
+                BLOCK_N,
+                BK,
+                NS,
+                XA,
+            )
+    for r in gl.static_range(n_main % 6):
+        a_desc, b_desc, as_desc, bs_desc, acc = _step(
+            a_buf,
+            b_buf,
+            as_buf,
+            bs_buf,
+            r % NS,
+            a_desc,
+            b_desc,
+            as_desc,
+            bs_desc,
+            acc,
+            dot_a,
+            dot_b,
+            sa,
+            sb,
+            BLOCK_M,
+            BLOCK_N,
+            BK,
+            NS,
+            XA,
+        )
+    for t in gl.static_range(NS):  # drain: the last NS K steps, no refill
+        tdm.async_wait(3 * (NS - 1 - t))
+        acc = _tail(
+            a_buf, b_buf, as_buf, bs_buf, (n_main + t) % NS, acc, dot_a, dot_b, sa, sb, BLOCK_M, BLOCK_N, BK, XA
+        )
+    return acc
 
 
 @gluon.jit(do_not_specialize=["nb_key_a", "nb_key_b", "nb_glob"])
@@ -303,6 +424,8 @@ def dsv4s_gemm_kernel(
     nb_glob=None,
     NB_ROWS: gl.constexpr = 0,
     NB_OUT: gl.constexpr = 0,
+    nb_seed_ptr=None,  # Scheme 4 (NB_TS): int32 device seed, XORed into nb_key_a
+    NB_TS: gl.constexpr = 0,  # Scheme 4: random sign per output tile, loop-versioned in-kernel Scheme 1 (A unsigned)
 ):
     # C[M,N] (+)= A[M,K] . B[N,K]^T; K-contiguous A/B, row-major C; M % BLOCK_M, N % BLOCK_N, K % BK == 0, K >= 3*BK
     # Every output's chain runs one WMMA per 128-wide K chunk in ascending K (as dsv4up), so the Scheme 1 C-neg compile
@@ -350,17 +473,52 @@ def dsv4s_gemm_kernel(
             a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, as_buf, bs_buf, s0, BK
         )
     acc = gl.zeros((BLOCK_M, BLOCK_N), dtype=gl.float32, layout=WMMA)
-    iter_max: gl.constexpr = K // BK
-    n_main: gl.constexpr = iter_max - NS
-    gl.static_assert(6 % NS == 0)
-    for _ in range(0, n_main // 6):
-        for inner in gl.static_range(6):
+    if NB_TS:
+        # Scheme 4 (as dsv4up): sigma per output tile from the canonical tile coordinates under nb_key_a ^ device seed;
+        # unsigned A, in-kernel alternation; sigma = -1 tiles run the copy that XORs the even 128-K chunks (S1(-A)),
+        # the epilogue sign is glob ^ sigma.
+        gl.static_assert(NB_TS == 1 and not NB_ROWS, "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
+        nb_sg = _nb_tile_bit(pid_m * 0, pid_m, pid_n, nb_key_a ^ gl.load(nb_seed_ptr))
+        if nb_sg != 0:
+            acc = _nb_mainloop(a_buf, b_buf, as_buf, bs_buf, a_desc, b_desc, as_desc, bs_desc, acc, dot_a, dot_b, sa,
+                               sb, BLOCK_M, BLOCK_N, K, BK, NS, 2)
+        else:
+            acc = _nb_mainloop(a_buf, b_buf, as_buf, bs_buf, a_desc, b_desc, as_desc, bs_desc, acc, dot_a, dot_b, sa,
+                               sb, BLOCK_M, BLOCK_N, K, BK, NS, 1)
+    else:
+        nb_sg = 0
+        iter_max: gl.constexpr = K // BK
+        n_main: gl.constexpr = iter_max - NS
+        gl.static_assert(6 % NS == 0)
+        for _ in range(0, n_main // 6):
+            for inner in gl.static_range(6):
+                a_desc, b_desc, as_desc, bs_desc, acc = _step(
+                    a_buf,
+                    b_buf,
+                    as_buf,
+                    bs_buf,
+                    inner % NS,
+                    a_desc,
+                    b_desc,
+                    as_desc,
+                    bs_desc,
+                    acc,
+                    dot_a,
+                    dot_b,
+                    sa,
+                    sb,
+                    BLOCK_M,
+                    BLOCK_N,
+                    BK,
+                    NS,
+                )
+        for r in gl.static_range(n_main % 6):
             a_desc, b_desc, as_desc, bs_desc, acc = _step(
                 a_buf,
                 b_buf,
                 as_buf,
                 bs_buf,
-                inner % NS,
+                r % NS,
                 a_desc,
                 b_desc,
                 as_desc,
@@ -375,32 +533,11 @@ def dsv4s_gemm_kernel(
                 BK,
                 NS,
             )
-    for r in gl.static_range(n_main % 6):
-        a_desc, b_desc, as_desc, bs_desc, acc = _step(
-            a_buf,
-            b_buf,
-            as_buf,
-            bs_buf,
-            r % NS,
-            a_desc,
-            b_desc,
-            as_desc,
-            bs_desc,
-            acc,
-            dot_a,
-            dot_b,
-            sa,
-            sb,
-            BLOCK_M,
-            BLOCK_N,
-            BK,
-            NS,
-        )
-    for t in gl.static_range(NS):  # drain: the last NS K steps, no refill
-        tdm.async_wait(3 * (NS - 1 - t))
-        acc = _tail(
-            a_buf, b_buf, as_buf, bs_buf, (n_main + t) % NS, acc, dot_a, dot_b, sa, sb, BLOCK_M, BLOCK_N, BK
-        )
+        for t in gl.static_range(NS):  # drain: the last NS K steps, no refill
+            tdm.async_wait(3 * (NS - 1 - t))
+            acc = _tail(
+                a_buf, b_buf, as_buf, bs_buf, (n_main + t) % NS, acc, dot_a, dot_b, sa, sb, BLOCK_M, BLOCK_N, BK
+            )
     a_buf._keep_alive()
     b_buf._keep_alive()
     as_buf._keep_alive()
@@ -432,6 +569,8 @@ def dsv4s_gemm_kernel(
             nb_glob,
             NB_ROWS,
             NB_OUT,
+            nb_sg,
+            NB_TS,
         )
     else:
         # split-output epilogue (same contract as dsv4up_gemm_split): C = [out0 | out1] along M (SPLIT_AXIS 1) or N
@@ -474,10 +613,12 @@ def dsv4s_gemm_kernel(
                 nb_glob,
                 NB_ROWS,
                 NB_OUT,
+                nb_sg,
+                NB_TS,
             )
         else:
             _epi(c1_ptr, M1, N1, stride_c1m, r1, c1, acc, c_shared, c_layout, WMMA, BLOCK_M, BLOCK_N, ACCUM,
-                 pid_m * BLOCK_M, pid_n * BLOCK_N, nb_key_a, nb_key_b, nb_glob, NB_ROWS, NB_OUT)
+                 pid_m * BLOCK_M, pid_n * BLOCK_N, nb_key_a, nb_key_b, nb_glob, NB_ROWS, NB_OUT, nb_sg, NB_TS)
 
 
 def shape_supported(M, N, K, tile="256x128s3"):
@@ -628,10 +769,14 @@ def _launch(grid, args, kw, nb, **extra):
         dsv4s_gemm_kernel[grid](*args, **extra, **kw)
         return
     nb = dict(nb or {})
-    assert int(nb.pop("NB_OPS", 1)) == 0 or not (nb.get("NB_ROWS") or nb.get("NB_ALT")), (
-        "dsv4s: operand signs must come from the producer (NB_OPS=0); in-kernel operand signs are dsv4up only"
-    )
-    nb.pop("NB_ALT", None)  # the alternation lives in the operands (producer) and the C-neg compile
+    ops = int(nb.pop("NB_OPS", 1))
+    if nb.get("NB_TS"):  # Scheme 4: A unsigned, alternation + tile sign in the (loop-versioned) main loop
+        assert ops == 1 and nb.get("NB_ALT") and not nb.get("NB_ROWS"), ("dsv4s: Scheme 4 needs NB_OPS=1, NB_ALT", nb)
+    else:
+        assert ops == 0 or not (nb.get("NB_ROWS") or nb.get("NB_ALT")), (
+            "dsv4s: operand signs must come from the producer (NB_OPS=0); in-kernel operand signs are dsv4up only"
+        )
+    nb.pop("NB_ALT", None)  # the alternation lives in the operands (producer) / the NB_TS main loop and the C-neg compile
     _s2._CNEG_COMPILING = cn  # read by the LLVM-IR hook if this launch compiles
     try:
         dsv4s_gemm_kernel[grid](*args, NUMBUG_CNEG=cn, **nb, **extra, **kw)

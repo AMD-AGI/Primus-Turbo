@@ -2157,6 +2157,29 @@ def _nb_hash_bit(idx, k):
 
 
 @triton.jit
+def _nb_fmix(x):
+    """murmur3 fmix32 of a uint32 scalar."""
+    x = x ^ (x >> 16)
+    x = x * 0x85EBCA6B
+    x = x ^ (x >> 13)
+    x = x * 0xC2B2AE35
+    x = x ^ (x >> 16)
+    return x
+
+
+@triton.jit
+def _nb_tile_bit(g, tm, tn, k):
+    """Scheme 4 tile sign (int32 0/1) of output tile (g, tm, tn) (group, tile row, tile column; never the program
+    id) under key k (int32 bits): bit 0 of fmix32(k ^ h), h = the coordinates packed by chained fmix32 rounds (no
+    additive key: calls never share shifted windows of one sign sequence); scheme2.tile_bits is the reference."""
+    h = _nb_fmix(g.to(tl.uint32) ^ 0x9E3779B9)
+    h = _nb_fmix(h ^ tm.to(tl.uint32))
+    h = _nb_fmix(h ^ tn.to(tl.uint32))
+    x = _nb_fmix(k.to(tl.uint32, bitcast=True) ^ h)
+    return (x & 1).to(tl.int32)
+
+
+@triton.jit
 def _nb_xor8(x, bit):
     """FP8 tensor x with its sign bit XORed by bit (int32 0/1, broadcastable)."""
     m = (bit * 0x80).to(tl.uint8)
@@ -2219,11 +2242,16 @@ def _grouped_mxfp8_persistent_gemm_kernel(
     NB_ALT: tl.constexpr = 0,  # sigma(k // 128) on A (BLOCK_SIZE_K == 128: one K-block per iteration)
     NB_OUT: tl.constexpr = 0,  # output sign (rows: hash(m) ^ hash(n)) ^ nb_glob
     NB_OPS: tl.constexpr = 1,  # 1: XOR the operand signs in-kernel; 0: operands arrive signed (producer-fused)
+    nb_seed_ptr=None,  # Scheme 4 (NB_TS): int32 device seed, XORed into nb_key_a (graph replays read the new value)
+    NB_TS: tl.constexpr = 0,  # Scheme 4: random sign sigma per output tile (group, tile m, tile n); in-kernel alternation
 ):
     pid = tl.program_id(0)
     if NUM_XCDS != 1:
         pid = _chiplet_transform_chunked(pid, NUM_SMS, NUM_XCDS, CHUNK_SIZE)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    if NB_TS:
+        tl.static_assert(NB_OPS and NB_ALT and not NB_ROWS, "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
+        nb_tk = nb_key_a ^ tl.load(nb_seed_ptr)
 
     total_tiles: tl.int32 = 0
     for _g in range(G):
@@ -2291,10 +2319,14 @@ def _grouped_mxfp8_persistent_gemm_kernel(
             nb_rb = _nb_hash_bit(rn, nb_key_b)
         else:
             nb_ra = tl.zeros((BLOCK_SIZE_M,), dtype=tl.int32)
+        if NB_TS:  # Scheme 4: sigma = -1 tiles compute -S1(-A): the alternation's phase flips (XOR the even blocks)
+            nb_sg = _nb_tile_bit(group_idx, pid_m, pid_n, nb_tk)
         for ki in range(0, loop_k):
             a = tl.load(tl.multiple_of(A_BASE, (1, 16)), cache_modifier=CACHE_MODIFIER)  # (BM, BK)
             b = tl.load(tl.multiple_of(B_BASE, (16, 1)), cache_modifier=CACHE_MODIFIER)  # (BK, BN)
-            if NB_OPS and NB_ALT:
+            if NB_TS:
+                a = _nb_xor8(a, (ki & 1) ^ nb_sg)
+            elif NB_OPS and NB_ALT:
                 a = _nb_xor8(a, (nb_ra ^ (ki & 1))[:, None])
             elif NB_OPS and NB_ROWS:
                 a = _nb_xor8(a, nb_ra[:, None])
@@ -2337,11 +2369,20 @@ def _grouped_mxfp8_persistent_gemm_kernel(
         if NB_OUT:
             if NB_ROWS:
                 nb_o = (_nb_hash_bit(m_out + rm_s, nb_key_a)[:, None] ^ _nb_hash_bit(rn_s, nb_key_b)[None, :]) ^ nb_glob
+            elif NB_TS:
+                nb_o = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.int32) + (nb_glob ^ nb_sg)
             else:
                 nb_o = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.int32) + nb_glob
             c = _nb_out_sign(c, nb_o)
         rn_s = tl.max_contiguous(tl.multiple_of(rn_s, BLOCK_SIZE_N), BLOCK_SIZE_N)
         c_mask = (rm_s[:, None] < M_g) & (rn_s[None, :] < N)
+        if NB_TS:
+            # The rows / columns of a partial last tile wrap (% M_g, % N) onto the group's first tile row / the first
+            # tile column: plain kernels write identical duplicates there, but those duplicates carry this tile's
+            # sign. Store only the tile's own rows / columns, so every output element has exactly one writer.
+            nb_um = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+            nb_un = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+            c_mask = (nb_um[:, None] < M_g) & (nb_un[None, :] < N)
         C_ = C + (m_out + rm_s[:, None]) * stride_cm + rn_s[None, :] * stride_cn
         tl.store(C_, c, c_mask)
 
@@ -2490,6 +2531,9 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
     NB_OUT: tl.constexpr = 0,  # output sign (rows: hash(m) ^ hash(n)) [^ NB_GGLOB parity of the group's last block]
     NB_GGLOB: tl.constexpr = 0,
     NB_OPS: tl.constexpr = 1,  # 1: XOR the operand signs in-kernel; 0: operands arrive signed (producer-fused)
+    nb_seed_ptr=None,  # Scheme 4 (NB_TS): int32 device seed, XORed into nb_key_a
+    NB_TS: tl.constexpr = 0,  # Scheme 4: random sign per output tile (group, tile m, tile n); in-kernel alternation
+    NB_XB: tl.constexpr = 0,  # in-kernel alternation / tile sign XORed into the RHS tile (BK x BN) instead of LHS
 ):
     """With ``BETA_IS_ONE=True`` the kernel computes ``C = C + LHS[g] @ RHS[g]^T``,
     folding a gradient accumulation into the epilogue."""
@@ -2500,6 +2544,12 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
     tiles_n = tl.cdiv(OUT_N, BLOCK_SIZE_N)
     tiles_per_group = tiles_m * tiles_n
     total_tiles = G * tiles_per_group
+    if NB_TS:
+        tl.static_assert(NB_OPS and NB_ALT and not NB_ROWS, "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
+        nb_tk = nb_key_a ^ tl.load(nb_seed_ptr)
+    # NB_XB: a sign shared by a whole 128-K block of the tile commutes between the operands (the WMMA sees the same
+    # products), so it can go on the smaller RHS tile: bit-identical, half the XORed bytes.
+    tl.static_assert(not NB_XB or (NB_OPS and NB_ALT and not NB_ROWS), "NB_XB: K-block signs only")
 
     tl.assume(stride_lm > 0)
     tl.assume(stride_rm > 0)
@@ -2549,10 +2599,18 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
         else:
             nb_ra = tl.zeros((BLOCK_SIZE_M,), dtype=tl.int32)
         nb_blk0 = (m_start // BLOCK_SIZE_K).to(tl.int32)  # global 128-block of this group's first token
+        if NB_TS:  # Scheme 4: sigma = -1 tiles compute -S1(-LHS) (alternation phase flipped)
+            nb_sg = _nb_tile_bit(group_idx, pid_m, pid_n, nb_tk)
         for _ki in range(loop_k):
             l = tl.load(tl.multiple_of(L_BASE, (1, 16)), cache_modifier=CACHE_MODIFIER)  # (BM, BK)
             r = tl.load(tl.multiple_of(R_BASE, (16, 1)), cache_modifier=CACHE_MODIFIER)  # (BK, BN)
-            if NB_OPS and NB_ALT:
+            if NB_TS and NB_XB:
+                r = _nb_xor8(r, ((nb_blk0 + _ki) & 1) ^ nb_sg)
+            elif NB_TS:
+                l = _nb_xor8(l, ((nb_blk0 + _ki) & 1) ^ nb_sg)
+            elif NB_XB:
+                r = _nb_xor8(r, (nb_blk0 + _ki) & 1)
+            elif NB_OPS and NB_ALT:
                 l = _nb_xor8(l, (nb_ra ^ ((nb_blk0 + _ki) & 1))[:, None])
             elif NB_OPS and NB_ROWS:
                 l = _nb_xor8(l, nb_ra[:, None])
@@ -2579,6 +2637,8 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
                 nb_o = nb_o ^ _nb_hash_bit(rm_s, nb_key_a)[:, None] ^ _nb_hash_bit(rn_s, nb_key_b)[None, :]
             if NB_GGLOB:  # (-1)^(nb - 1): parity of the group's last global 128-block (empty group: -1 & 1 = 1)
                 nb_o = nb_o ^ (((m_start + M_g) // BLOCK_SIZE_K - 1) & 1).to(tl.int32)
+            if NB_TS:
+                nb_o = nb_o ^ nb_sg
             c = _nb_out_sign(c, nb_o)
         tl.store(C_, c, cmask)
 

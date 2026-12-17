@@ -54,6 +54,30 @@ def _nb_xor8(x, m8):
 
 
 @gluon.jit
+def _nb_fmix(x):
+    """murmur3 fmix32 of a uint32 scalar / tensor."""
+    x = x ^ (x >> 16)
+    x = x * 0x85EBCA6B
+    x = x ^ (x >> 13)
+    x = x * 0xC2B2AE35
+    x = x ^ (x >> 16)
+    return x
+
+
+@gluon.jit
+def _nb_tile_bit(g, tm, tn, k):
+    """Scheme 4 tile sign (int32 0/1) of output tile (g, tm, tn) under the call key k (int32 bits, key ^ device seed):
+    bit 0 of fmix32(k ^ h), h = the tile coordinates packed by chained fmix32 rounds. The key enters by XOR after the
+    coordinates are fully mixed (not additively), so two calls never see shifted windows of one sign sequence.
+    scheme2.tile_bits is the reference."""
+    h = _nb_fmix(g.to(gl.uint32) ^ 0x9E3779B9)
+    h = _nb_fmix(h ^ tm.to(gl.uint32))
+    h = _nb_fmix(h ^ tn.to(gl.uint32))
+    x = _nb_fmix(k.to(gl.uint32, bitcast=True) ^ h)
+    return (x & 1).to(gl.int32)
+
+
+@gluon.jit
 def _chiplet_transform(pid, num_workgroups, num_xcds: gl.constexpr):
     xcd = pid % num_xcds
     pos_in_xcd = pid // num_xcds
@@ -208,6 +232,7 @@ def _consume_tail(
     nb_b_hi=0,
     NB_A: gl.constexpr = 0,
     NB_B: gl.constexpr = 0,
+    NB_XS: gl.constexpr = 0,
 ):
     with gl.amd.warp_pipeline_stage("b2_tail_load_low"):
         a0 = a_buf.index(data_slot).slice(0, BLOCK_M, 0).slice(0, 128, 1).load(layout=DOT_A)
@@ -226,12 +251,14 @@ def _consume_tail(
         )
         b0_lo = _mxfp8_load_b2_parent(b_buf, data_slot, 0, 0, B2_LOAD_LAYOUT, DOT_B)
         b0_hi = _mxfp8_load_b2_parent(b_buf, data_slot, 128, 0, B2_LOAD_LAYOUT, DOT_B)
-        if NB_A:
+        if NB_A and not NB_XS:
             a0 = _nb_xor8(a0, gl.expand_dims(nb_a0, 1))
         if NB_B:
             b0_lo = _nb_xor8(b0_lo, gl.expand_dims(nb_b_lo, 0))
             b0_hi = _nb_xor8(b0_hi, gl.expand_dims(nb_b_hi, 0))
     with gl.amd.warp_pipeline_stage("b2_tail_compute_low"):
+        if NB_A and NB_XS:  # compute-stage placement (perf comparison)
+            a0 = _nb_xor8(a0, gl.expand_dims(nb_a0, 1))
         acc0 = gl.amd.cdna5.wmma_scaled(a0, as0, "e4m3", b0_lo, bs0_lo, "e4m3", acc0)
         acc1 = gl.amd.cdna5.wmma_scaled(a0, as0, "e4m3", b0_hi, bs0_hi, "e4m3", acc1)
     with gl.amd.warp_pipeline_stage("b2_tail_load_high"):
@@ -251,12 +278,14 @@ def _consume_tail(
         )
         b1_lo = _mxfp8_load_b2_parent(b_buf, data_slot, 0, 128, B2_LOAD_LAYOUT, DOT_B)
         b1_hi = _mxfp8_load_b2_parent(b_buf, data_slot, 128, 128, B2_LOAD_LAYOUT, DOT_B)
-        if NB_A:
+        if NB_A and not NB_XS:
             a1 = _nb_xor8(a1, gl.expand_dims(nb_a1, 1))
         if NB_B:
             b1_lo = _nb_xor8(b1_lo, gl.expand_dims(nb_b_lo, 0))
             b1_hi = _nb_xor8(b1_hi, gl.expand_dims(nb_b_hi, 0))
     with gl.amd.warp_pipeline_stage("b2_tail_compute_high"):
+        if NB_A and NB_XS:  # compute-stage placement (perf comparison)
+            a1 = _nb_xor8(a1, gl.expand_dims(nb_a1, 1))
         acc0 = gl.amd.cdna5.wmma_scaled(a1, as1, "e4m3", b1_lo, bs1_lo, "e4m3", acc0)
         acc1 = gl.amd.cdna5.wmma_scaled(a1, as1, "e4m3", b1_hi, bs1_hi, "e4m3", acc1)
     return (acc0, acc1)
@@ -296,6 +325,7 @@ def _consume_and_refill(
     nb_b_hi=0,
     NB_A: gl.constexpr = 0,
     NB_B: gl.constexpr = 0,
+    NB_XS: gl.constexpr = 0,
 ):
     # upstream _mxfp8_bk256_b2_consume_and_refill; cluster arrive/wait only for a CTA cluster (CLUSTERED)
     tdm.async_wait(DATA_SCALE_WAITCNT)
@@ -320,12 +350,14 @@ def _consume_and_refill(
         a0 = a_buf.index(data_slot).slice(0, BLOCK_M, 0).slice(0, 128, 1).load(layout=DOT_A)
         b0_lo = _mxfp8_load_b2_parent(b_buf, data_slot, 0, 0, B2_LOAD_LAYOUT, DOT_B)
         b0_hi = _mxfp8_load_b2_parent(b_buf, data_slot, 128, 0, B2_LOAD_LAYOUT, DOT_B)
-        if NB_A:
+        if NB_A and not NB_XS:
             a0 = _nb_xor8(a0, gl.expand_dims(nb_a0, 1))
         if NB_B:
             b0_lo = _nb_xor8(b0_lo, gl.expand_dims(nb_b_lo, 0))
             b0_hi = _nb_xor8(b0_hi, gl.expand_dims(nb_b_hi, 0))
     with gl.amd.warp_pipeline_stage("mxfp8_stage1_compute_low"):
+        if NB_A and NB_XS:  # compute-stage placement (perf comparison)
+            a0 = _nb_xor8(a0, gl.expand_dims(nb_a0, 1))
         acc0 = gl.amd.cdna5.wmma_scaled(a0, as0, "e4m3", b0_lo, bs0_lo, "e4m3", acc0)
         acc1 = gl.amd.cdna5.wmma_scaled(a0, as0, "e4m3", b0_hi, bs0_hi, "e4m3", acc1)
     with gl.amd.warp_pipeline_stage("mxfp8_stage2_load_high_advance"):
@@ -345,7 +377,7 @@ def _consume_and_refill(
         )
         b1_lo = _mxfp8_load_b2_parent(b_buf, data_slot, 0, 128, B2_LOAD_LAYOUT, DOT_B)
         b1_hi = _mxfp8_load_b2_parent(b_buf, data_slot, 128, 128, B2_LOAD_LAYOUT, DOT_B)
-        if NB_A:
+        if NB_A and not NB_XS:
             a1 = _nb_xor8(a1, gl.expand_dims(nb_a1, 1))
         if NB_B:
             b1_lo = _nb_xor8(b1_lo, gl.expand_dims(nb_b_lo, 0))
@@ -358,6 +390,8 @@ def _consume_and_refill(
             next_as_desc = tdm.update_tensor_descriptor(as_desc, add_offsets=[0, 1024])
             next_bs_desc = tdm.update_tensor_descriptor(bs_desc, add_offsets=[0, 1024])
     with gl.amd.warp_pipeline_stage("mxfp8_stage3_compute_high"):
+        if NB_A and NB_XS:  # compute-stage placement (perf comparison)
+            a1 = _nb_xor8(a1, gl.expand_dims(nb_a1, 1))
         acc0 = gl.amd.cdna5.wmma_scaled(a1, as1, "e4m3", b1_lo, bs1_lo, "e4m3", acc0)
         acc1 = gl.amd.cdna5.wmma_scaled(a1, as1, "e4m3", b1_hi, bs1_hi, "e4m3", acc1)
     with gl.amd.warp_pipeline_stage("mxfp8_stage4_wait_refill"):
@@ -439,7 +473,7 @@ def _store_half(
 
 @gluon.jit
 def _nb_out_masks(pid_m, pid_n, nb_key_a, nb_key_b, nb_glob, WMMA_LAYOUT: gl.constexpr, BLOCK_M: gl.constexpr,
-                  BLOCK_N: gl.constexpr, NB_ROWS: gl.constexpr):
+                  BLOCK_N: gl.constexpr, NB_ROWS: gl.constexpr, nb_sg=0, NB_TS: gl.constexpr = 0):
     """Sign-scheme output sign masks of one (cluster) tile, as in the default epilogue: row bits (hash ^ glob) and
     the column bits of the low / high 128-column halves (int32 0/1, slices of the accumulator layout)."""
     nb_im = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, WMMA_LAYOUT))
@@ -449,6 +483,10 @@ def _nb_out_masks(pid_m, pid_n, nb_key_a, nb_key_b, nb_glob, WMMA_LAYOUT: gl.con
         nb_r = _nb_hash_bit(nb_im, nb_key_a) ^ nb_glob
         nb_c0 = _nb_hash_bit(nb_no, nb_key_b)
         nb_c1 = _nb_hash_bit(nb_no + 128, nb_key_b)
+    elif NB_TS:
+        nb_r = nb_im * 0 + (nb_glob ^ nb_sg)  # Scheme 4 tile sign
+        nb_c0 = nb_no * 0
+        nb_c1 = nb_c0
     else:
         nb_r = nb_im * 0 + nb_glob
         nb_c0 = nb_no * 0
@@ -535,6 +573,288 @@ def _store_split(
 
 
 @gluon.jit
+def _nb_mainloop(
+    a_buf,
+    b_buf,
+    as_buf,
+    bs_buf,
+    a_desc,
+    b_desc,
+    as_desc,
+    bs_desc,
+    acc0,
+    acc1,
+    dot_a: gl.constexpr,
+    dot_b: gl.constexpr,
+    B2_LOAD_LAYOUT: gl.constexpr,
+    scale_a_layout: gl.constexpr,
+    scale_b_layout: gl.constexpr,
+    scale_b_load: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    CTA_N: gl.constexpr,
+    CLUSTERED: gl.constexpr,
+    K: gl.constexpr,
+    nb_a0,
+    nb_a1,
+    nb_b_lo,
+    nb_b_hi,
+    NB_A: gl.constexpr,
+    NB_B: gl.constexpr,
+    NB_XS: gl.constexpr = 0,
+):
+    # Scheme 4 (NB_TS): one copy of _gemm_tile's main loop + tail (same code, same slots / waits / WMMA order) per
+    # value of the tile sign; the copies differ only in the constant A masks (nb_a0: even 128-K blocks, nb_a1: odd).
+    iter_max: gl.constexpr = K // 256
+    data_scale_waitcnt: gl.constexpr = 4
+    for _ in range(0, (iter_max - 4) // 6):
+        for inner in gl.static_range(6):
+            a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
+                a_buf,
+                b_buf,
+                as_buf,
+                bs_buf,
+                inner % 2,
+                inner % 3,
+                inner % 3,
+                a_desc,
+                b_desc,
+                as_desc,
+                bs_desc,
+                acc0,
+                acc1,
+                dot_a,
+                dot_b,
+                B2_LOAD_LAYOUT,
+                scale_a_layout,
+                scale_a_layout,
+                scale_b_layout,
+                scale_b_load,
+                BLOCK_M,
+                BLOCK_N,
+                CTA_N,
+                True,
+                data_scale_waitcnt,
+                CLUSTERED,
+                nb_a0,
+                nb_a1,
+                nb_b_lo,
+                nb_b_hi,
+                NB_A,
+                NB_B,
+                NB_XS,
+            )
+    # Cleanup (0-2 pairs) unrolled at trace time, as in the small-tile kernel: a scf.for here would sit between the
+    # flat warp-pipeline stages of a 1-trip main loop (canonicalized away) and the residual below, which the
+    # TritonAMDGPUWarpPipeline pass rejects ("loop op cannot appear inside a warp_pipeline_stage region"; iter_max 14,
+    # K = 3584). Same tiles, slots and WMMA order as the loop form.
+    for cleanup_pair in gl.static_range((iter_max - 4) % 6 // 2):
+        cleanup_tile = cleanup_pair * 2
+        s0 = cleanup_tile % 3
+        s1 = (cleanup_tile + 1) % 3
+        a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
+            a_buf,
+            b_buf,
+            as_buf,
+            bs_buf,
+            0,
+            s0,
+            s0,
+            a_desc,
+            b_desc,
+            as_desc,
+            bs_desc,
+            acc0,
+            acc1,
+            dot_a,
+            dot_b,
+            B2_LOAD_LAYOUT,
+            scale_a_layout,
+            scale_a_layout,
+            scale_b_layout,
+            scale_b_load,
+            BLOCK_M,
+            BLOCK_N,
+            CTA_N,
+            True,
+            data_scale_waitcnt,
+            CLUSTERED,
+            nb_a0,
+            nb_a1,
+            nb_b_lo,
+            nb_b_hi,
+            NB_A,
+            NB_B,
+            NB_XS,
+        )
+        a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
+            a_buf,
+            b_buf,
+            as_buf,
+            bs_buf,
+            1,
+            s1,
+            s1,
+            a_desc,
+            b_desc,
+            as_desc,
+            bs_desc,
+            acc0,
+            acc1,
+            dot_a,
+            dot_b,
+            B2_LOAD_LAYOUT,
+            scale_a_layout,
+            scale_a_layout,
+            scale_b_layout,
+            scale_b_load,
+            BLOCK_M,
+            BLOCK_N,
+            CTA_N,
+            True,
+            data_scale_waitcnt,
+            CLUSTERED,
+            nb_a0,
+            nb_a1,
+            nb_b_lo,
+            nb_b_hi,
+            NB_A,
+            NB_B,
+            NB_XS,
+        )
+    residual = iter_max - 4
+    s0 = residual % 3
+    s1 = (residual + 1) % 3
+    a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
+        a_buf,
+        b_buf,
+        as_buf,
+        bs_buf,
+        0,
+        s0,
+        s0,
+        a_desc,
+        b_desc,
+        as_desc,
+        bs_desc,
+        acc0,
+        acc1,
+        dot_a,
+        dot_b,
+        B2_LOAD_LAYOUT,
+        scale_a_layout,
+        scale_a_layout,
+        scale_b_layout,
+        scale_b_load,
+        BLOCK_M,
+        BLOCK_N,
+        CTA_N,
+        True,
+        data_scale_waitcnt,
+        CLUSTERED,
+        nb_a0,
+        nb_a1,
+        nb_b_lo,
+        nb_b_hi,
+        NB_A,
+        NB_B,
+        NB_XS,
+    )
+    a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
+        a_buf,
+        b_buf,
+        as_buf,
+        bs_buf,
+        1,
+        s1,
+        s1,
+        a_desc,
+        b_desc,
+        as_desc,
+        bs_desc,
+        acc0,
+        acc1,
+        dot_a,
+        dot_b,
+        B2_LOAD_LAYOUT,
+        scale_a_layout,
+        scale_a_layout,
+        scale_b_layout,
+        scale_b_load,
+        BLOCK_M,
+        BLOCK_N,
+        CTA_N,
+        False,
+        data_scale_waitcnt,
+        CLUSTERED,
+        nb_a0,
+        nb_a1,
+        nb_b_lo,
+        nb_b_hi,
+        NB_A,
+        NB_B,
+        NB_XS,
+    )
+    tdm.async_wait(3)
+    acc0, acc1 = _consume_tail(
+        a_buf,
+        b_buf,
+        as_buf,
+        bs_buf,
+        0,
+        (iter_max - 2) % 3,
+        acc0,
+        acc1,
+        dot_a,
+        dot_b,
+        B2_LOAD_LAYOUT,
+        scale_a_layout,
+        scale_a_layout,
+        scale_b_layout,
+        scale_b_load,
+        BLOCK_M,
+        BLOCK_N,
+        CTA_N,
+        nb_a0,
+        nb_a1,
+        nb_b_lo,
+        nb_b_hi,
+        NB_A,
+        NB_B,
+        NB_XS,
+    )
+    tdm.async_wait(0)
+    acc0, acc1 = _consume_tail(
+        a_buf,
+        b_buf,
+        as_buf,
+        bs_buf,
+        1,
+        (iter_max - 1) % 3,
+        acc0,
+        acc1,
+        dot_a,
+        dot_b,
+        B2_LOAD_LAYOUT,
+        scale_a_layout,
+        scale_a_layout,
+        scale_b_layout,
+        scale_b_load,
+        BLOCK_M,
+        BLOCK_N,
+        CTA_N,
+        nb_a0,
+        nb_a1,
+        nb_b_lo,
+        nb_b_hi,
+        NB_A,
+        NB_B,
+        NB_XS,
+    )
+    return acc0, acc1
+
+
+@gluon.jit
 def _gemm_tile(
     pid_m,
     pid_n,
@@ -575,6 +895,9 @@ def _gemm_tile(
     NB_ALT: gl.constexpr = 0,
     NB_OUT: gl.constexpr = 0,
     NB_OPS: gl.constexpr = 1,
+    nb_seed_ptr=None,
+    NB_TS: gl.constexpr = 0,
+    NB_XS: gl.constexpr = 0,
 ):
     # One 256x256 output tile (pid_m, pid_n) of C[M,N] = A[M,K] . B[N,K]^T, static shapes: K-contiguous A/B
     # (stride_ak = stride_bk = 1), row-major C (stride_cn = 1).
@@ -650,18 +973,97 @@ def _gemm_tile(
     nb_nb = pid_n * BLOCK_N + (nb_jb // 128) * 256 + nb_jb % 128
     nb_b_lo = (_nb_hash_bit(nb_nb, nb_key_b) * 0x80).to(gl.uint8)
     nb_b_hi = (_nb_hash_bit(nb_nb + 128, nb_key_b) * 0x80).to(gl.uint8)
-    iter_max: gl.constexpr = K // 256
-    data_scale_waitcnt: gl.constexpr = 4
-    for _ in range(0, (iter_max - 4) // 6):
-        for inner in gl.static_range(6):
+    if NB_TS:
+        # Scheme 4 = Scheme 1 + a random sign sigma per program tile, applied as -S1(-A) on sigma = -1 tiles: the
+        # alternation runs in the main loop on unsigned A (in-kernel Scheme 1 XORs the odd 128-K blocks; -A shifts
+        # its phase: XOR the even blocks), and the epilogue sign becomes glob ^ sigma. sigma = hash of the canonical
+        # tile coordinates (first 256-tile of this program tile) under nb_key_a ^ the device seed (graph replays
+        # pick up a new seed). One uniform scalar branch selects between two copies of the main loop (loop
+        # versioning: each copy has Scheme 1's XOR count).
+        # NB_TS 2 / 3 are perf controls (not Scheme 4): 2 = both copies run Scheme 1 (same code, same sigma branch;
+        # output = Scheme 1), 3 = one sigma for the whole grid (one copy live per launch, as a per-call sign).
+        gl.static_assert((NB_TS == 1 or NB_TS == 2 or NB_TS == 3) and NB_OPS and NB_ALT and not NB_ROWS,
+                         "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
+        if NB_TS == 3:
+            nb_sg = _nb_tile_bit(pid_m * 0, pid_m * 0, pid_n * 0, nb_key_a ^ gl.load(nb_seed_ptr))
+        else:
+            nb_sg = _nb_tile_bit(pid_m * 0, pid_m * CTA_M, pid_n * CTA_N, nb_key_a ^ gl.load(nb_seed_ptr))
+        nb_x = (nb_ia * 0 + 0x80).to(gl.uint8)
+        nb_z = (nb_ia * 0).to(gl.uint8)
+        if nb_sg != 0:  # sigma = -1: S1(-A) (XOR the even blocks)
+            if NB_TS == 2:
+                acc0, acc1 = _nb_mainloop(a_buf, b_buf, as_buf, bs_buf, a_desc, b_desc, as_desc, bs_desc, acc0, acc1,
+                                          dot_a, dot_b, B2_LOAD_LAYOUT, scale_a_layout, scale_b_layout, scale_b_load,
+                                          BLOCK_M, BLOCK_N, CTA_N, CLUSTERED, K, nb_z, nb_x, nb_b_lo, nb_b_hi, 1, 0,
+                                          NB_XS)
+            else:
+                acc0, acc1 = _nb_mainloop(a_buf, b_buf, as_buf, bs_buf, a_desc, b_desc, as_desc, bs_desc, acc0, acc1,
+                                          dot_a, dot_b, B2_LOAD_LAYOUT, scale_a_layout, scale_b_layout, scale_b_load,
+                                          BLOCK_M, BLOCK_N, CTA_N, CLUSTERED, K, nb_x, nb_z, nb_b_lo, nb_b_hi, 1, 0,
+                                          NB_XS)
+        else:  # sigma = +1: Scheme 1 (XOR the odd blocks)
+            acc0, acc1 = _nb_mainloop(a_buf, b_buf, as_buf, bs_buf, a_desc, b_desc, as_desc, bs_desc, acc0, acc1,
+                                      dot_a, dot_b, B2_LOAD_LAYOUT, scale_a_layout, scale_b_layout, scale_b_load,
+                                      BLOCK_M, BLOCK_N, CTA_N, CLUSTERED, K, nb_z, nb_x, nb_b_lo, nb_b_hi, 1, 0, NB_XS)
+        if NB_TS == 2:
+            nb_sg = 0  # perf control: Scheme 1 output
+    else:
+        nb_sg = 0
+        iter_max: gl.constexpr = K // 256
+        data_scale_waitcnt: gl.constexpr = 4
+        for _ in range(0, (iter_max - 4) // 6):
+            for inner in gl.static_range(6):
+                a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
+                    a_buf,
+                    b_buf,
+                    as_buf,
+                    bs_buf,
+                    inner % 2,
+                    inner % 3,
+                    inner % 3,
+                    a_desc,
+                    b_desc,
+                    as_desc,
+                    bs_desc,
+                    acc0,
+                    acc1,
+                    dot_a,
+                    dot_b,
+                    B2_LOAD_LAYOUT,
+                    scale_a_layout,
+                    scale_a_layout,
+                    scale_b_layout,
+                    scale_b_load,
+                    BLOCK_M,
+                    BLOCK_N,
+                    CTA_N,
+                    True,
+                    data_scale_waitcnt,
+                    CLUSTERED,
+                    nb_a0,
+                    nb_a1,
+                    nb_b_lo,
+                    nb_b_hi,
+                    NB_A,
+                    NB_B,
+                    NB_XS,
+                )
+        # Cleanup (0-2 pairs) unrolled at trace time, as in the small-tile kernel: a scf.for here would sit between the
+        # flat warp-pipeline stages of a 1-trip main loop (canonicalized away) and the residual below, which the
+        # TritonAMDGPUWarpPipeline pass rejects ("loop op cannot appear inside a warp_pipeline_stage region"; iter_max 14,
+        # K = 3584). Same tiles, slots and WMMA order as the loop form.
+        for cleanup_pair in gl.static_range((iter_max - 4) % 6 // 2):
+            cleanup_tile = cleanup_pair * 2
+            s0 = cleanup_tile % 3
+            s1 = (cleanup_tile + 1) % 3
             a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
                 a_buf,
                 b_buf,
                 as_buf,
                 bs_buf,
-                inner % 2,
-                inner % 3,
-                inner % 3,
+                0,
+                s0,
+                s0,
                 a_desc,
                 b_desc,
                 as_desc,
@@ -687,15 +1089,46 @@ def _gemm_tile(
                 nb_b_hi,
                 NB_A,
                 NB_B,
+                NB_XS,
             )
-    # Cleanup (0-2 pairs) unrolled at trace time, as in the small-tile kernel: a scf.for here would sit between the
-    # flat warp-pipeline stages of a 1-trip main loop (canonicalized away) and the residual below, which the
-    # TritonAMDGPUWarpPipeline pass rejects ("loop op cannot appear inside a warp_pipeline_stage region"; iter_max 14,
-    # K = 3584). Same tiles, slots and WMMA order as the loop form.
-    for cleanup_pair in gl.static_range((iter_max - 4) % 6 // 2):
-        cleanup_tile = cleanup_pair * 2
-        s0 = cleanup_tile % 3
-        s1 = (cleanup_tile + 1) % 3
+            a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
+                a_buf,
+                b_buf,
+                as_buf,
+                bs_buf,
+                1,
+                s1,
+                s1,
+                a_desc,
+                b_desc,
+                as_desc,
+                bs_desc,
+                acc0,
+                acc1,
+                dot_a,
+                dot_b,
+                B2_LOAD_LAYOUT,
+                scale_a_layout,
+                scale_a_layout,
+                scale_b_layout,
+                scale_b_load,
+                BLOCK_M,
+                BLOCK_N,
+                CTA_N,
+                True,
+                data_scale_waitcnt,
+                CLUSTERED,
+                nb_a0,
+                nb_a1,
+                nb_b_lo,
+                nb_b_hi,
+                NB_A,
+                NB_B,
+                NB_XS,
+            )
+        residual = iter_max - 4
+        s0 = residual % 3
+        s1 = (residual + 1) % 3
         a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
             a_buf,
             b_buf,
@@ -729,6 +1162,7 @@ def _gemm_tile(
             nb_b_hi,
             NB_A,
             NB_B,
+            NB_XS,
         )
         a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
             a_buf,
@@ -754,7 +1188,7 @@ def _gemm_tile(
             BLOCK_M,
             BLOCK_N,
             CTA_N,
-            True,
+            False,
             data_scale_waitcnt,
             CLUSTERED,
             nb_a0,
@@ -763,132 +1197,64 @@ def _gemm_tile(
             nb_b_hi,
             NB_A,
             NB_B,
+            NB_XS,
         )
-    residual = iter_max - 4
-    s0 = residual % 3
-    s1 = (residual + 1) % 3
-    a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
-        a_buf,
-        b_buf,
-        as_buf,
-        bs_buf,
-        0,
-        s0,
-        s0,
-        a_desc,
-        b_desc,
-        as_desc,
-        bs_desc,
-        acc0,
-        acc1,
-        dot_a,
-        dot_b,
-        B2_LOAD_LAYOUT,
-        scale_a_layout,
-        scale_a_layout,
-        scale_b_layout,
-        scale_b_load,
-        BLOCK_M,
-        BLOCK_N,
-        CTA_N,
-        True,
-        data_scale_waitcnt,
-        CLUSTERED,
-        nb_a0,
-        nb_a1,
-        nb_b_lo,
-        nb_b_hi,
-        NB_A,
-        NB_B,
-    )
-    a_desc, b_desc, as_desc, bs_desc, acc0, acc1 = _consume_and_refill(
-        a_buf,
-        b_buf,
-        as_buf,
-        bs_buf,
-        1,
-        s1,
-        s1,
-        a_desc,
-        b_desc,
-        as_desc,
-        bs_desc,
-        acc0,
-        acc1,
-        dot_a,
-        dot_b,
-        B2_LOAD_LAYOUT,
-        scale_a_layout,
-        scale_a_layout,
-        scale_b_layout,
-        scale_b_load,
-        BLOCK_M,
-        BLOCK_N,
-        CTA_N,
-        False,
-        data_scale_waitcnt,
-        CLUSTERED,
-        nb_a0,
-        nb_a1,
-        nb_b_lo,
-        nb_b_hi,
-        NB_A,
-        NB_B,
-    )
-    tdm.async_wait(3)
-    acc0, acc1 = _consume_tail(
-        a_buf,
-        b_buf,
-        as_buf,
-        bs_buf,
-        0,
-        (iter_max - 2) % 3,
-        acc0,
-        acc1,
-        dot_a,
-        dot_b,
-        B2_LOAD_LAYOUT,
-        scale_a_layout,
-        scale_a_layout,
-        scale_b_layout,
-        scale_b_load,
-        BLOCK_M,
-        BLOCK_N,
-        CTA_N,
-        nb_a0,
-        nb_a1,
-        nb_b_lo,
-        nb_b_hi,
-        NB_A,
-        NB_B,
-    )
-    tdm.async_wait(0)
-    acc0, acc1 = _consume_tail(
-        a_buf,
-        b_buf,
-        as_buf,
-        bs_buf,
-        1,
-        (iter_max - 1) % 3,
-        acc0,
-        acc1,
-        dot_a,
-        dot_b,
-        B2_LOAD_LAYOUT,
-        scale_a_layout,
-        scale_a_layout,
-        scale_b_layout,
-        scale_b_load,
-        BLOCK_M,
-        BLOCK_N,
-        CTA_N,
-        nb_a0,
-        nb_a1,
-        nb_b_lo,
-        nb_b_hi,
-        NB_A,
-        NB_B,
-    )
+        tdm.async_wait(3)
+        acc0, acc1 = _consume_tail(
+            a_buf,
+            b_buf,
+            as_buf,
+            bs_buf,
+            0,
+            (iter_max - 2) % 3,
+            acc0,
+            acc1,
+            dot_a,
+            dot_b,
+            B2_LOAD_LAYOUT,
+            scale_a_layout,
+            scale_a_layout,
+            scale_b_layout,
+            scale_b_load,
+            BLOCK_M,
+            BLOCK_N,
+            CTA_N,
+            nb_a0,
+            nb_a1,
+            nb_b_lo,
+            nb_b_hi,
+            NB_A,
+            NB_B,
+            NB_XS,
+        )
+        tdm.async_wait(0)
+        acc0, acc1 = _consume_tail(
+            a_buf,
+            b_buf,
+            as_buf,
+            bs_buf,
+            1,
+            (iter_max - 1) % 3,
+            acc0,
+            acc1,
+            dot_a,
+            dot_b,
+            B2_LOAD_LAYOUT,
+            scale_a_layout,
+            scale_a_layout,
+            scale_b_layout,
+            scale_b_load,
+            BLOCK_M,
+            BLOCK_N,
+            CTA_N,
+            nb_a0,
+            nb_a1,
+            nb_b_lo,
+            nb_b_hi,
+            NB_A,
+            NB_B,
+            NB_XS,
+        )
     if CLUSTERED:
         gl.amd.cdna5.cluster.arrive()
         gl.amd.cdna5.cluster.wait()
@@ -914,7 +1280,7 @@ def _gemm_tile(
         # Sign-scheme output sign (NB_OUT): the row / column keys index the unsplit GEMM (same masks as below).
         if NB_OUT:
             snb_r, snb_c0, snb_c1 = _nb_out_masks(pid_m, pid_n, nb_key_a, nb_key_b, nb_glob, WMMA_LAYOUT, BLOCK_M,
-                                                  BLOCK_N, NB_ROWS)
+                                                  BLOCK_N, NB_ROWS, nb_sg, NB_TS)
         else:
             snb_r = 0
             snb_c0 = 0
@@ -963,6 +1329,9 @@ def _gemm_tile(
             if NB_ROWS:
                 nb_r = _nb_hash_bit(nb_im, nb_key_a) ^ nb_glob
                 nb_c0 = _nb_hash_bit(nb_no, nb_key_b)
+            elif NB_TS:
+                nb_r = nb_im * 0 + (nb_glob ^ nb_sg)  # Scheme 4: -S1(-A) on sigma = -1 tiles
+                nb_c0 = nb_no * 0
             else:
                 nb_r = nb_im * 0 + nb_glob
                 nb_c0 = nb_no * 0
@@ -1019,6 +1388,9 @@ def dsv4up_gemm_kernel(
     NB_ALT: gl.constexpr = 0,
     NB_OUT: gl.constexpr = 0,
     NB_OPS: gl.constexpr = 1,  # 1: XOR the operand signs in-kernel; 0: operands arrive signed (producer-fused)
+    nb_seed_ptr=None,  # Scheme 4 (NB_TS): int32 device seed (XORed into nb_key_a; graph replays read the new value)
+    NB_TS: gl.constexpr = 0,  # Scheme 4: 1 = random sign per program tile, loop-versioned in-kernel Scheme 1
+    NB_XS: gl.constexpr = 0,  # A XOR site: 0 = load stage (default), 1 = compute stage (perf comparison)
 ):
     pid_m, pid_n = _get_xcd_swizzled_pids(M, N, BLOCK_M, BLOCK_N, GRID_MN, 8, GROUP_M)
     _gemm_tile(
@@ -1057,6 +1429,9 @@ def dsv4up_gemm_kernel(
         NB_ALT=NB_ALT,
         NB_OUT=NB_OUT,
         NB_OPS=NB_OPS,
+        nb_seed_ptr=nb_seed_ptr,
+        NB_TS=NB_TS,
+        NB_XS=NB_XS,
     )
 
 
@@ -1102,6 +1477,9 @@ def dsv4up_split_kernel(
     NB_ALT: gl.constexpr = 0,
     NB_OUT: gl.constexpr = 0,
     NB_OPS: gl.constexpr = 1,
+    nb_seed_ptr=None,
+    NB_TS: gl.constexpr = 0,
+    NB_XS: gl.constexpr = 0,  # A XOR site: 0 = load stage (default), 1 = compute stage (perf comparison)
 ):
     # dsv4up_gemm_kernel (same tile order and main loop) whose C is split into two outputs, see _store_split.
     pid_m, pid_n = _get_xcd_swizzled_pids(M, N, BLOCK_M, BLOCK_N, GRID_MN, 8, GROUP_M)
@@ -1145,6 +1523,9 @@ def dsv4up_split_kernel(
         NB_ALT=NB_ALT,
         NB_OUT=NB_OUT,
         NB_OPS=NB_OPS,
+        nb_seed_ptr=nb_seed_ptr,
+        NB_TS=NB_TS,
+        NB_XS=NB_XS,
     )
 
 
@@ -1429,7 +1810,7 @@ def dsv4up_gemm(a, b, a_packed, b_packed, out=None, out_dtype=torch.bfloat16, ac
         # the epilogue unsigns the fp32 accumulator before the old C is added
         if _FL.ENABLED:
             # static key: every nb entry except the per-call runtime ints (all constexpr flags, e.g. NB_OPS)
-            skey = (id(kw), cn) + tuple((k, v) for k, v in nb.items() if k not in _FL_GEMM_RUNTIME)
+            skey = (id(kw), cn) + tuple((k, v) for k, v in nb.items() if k not in _FL_GEMM_RUNTIME + ("nb_seed_ptr",))
             _fl_gemm(grid, skey, (a, b, out, a_packed, b_packed), dict(NUMBUG_CNEG=cn, **nb, **kw))
         else:
             dsv4up_gemm_kernel[grid](a, b, out, a_packed, b_packed, NUMBUG_CNEG=cn, **nb, **kw)
