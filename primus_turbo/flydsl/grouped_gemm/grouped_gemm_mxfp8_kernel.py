@@ -870,6 +870,12 @@ def _compile_grouped_mxfp8_nt_fused(K, G, N, bm, gm, xcd, gn, cbsz, blgp, out_fp
             value_attrs=make_value_attrs(wpe, 0, "512,512"),
         ).launch(grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
 
+    # Bypass RegAllocGreedy ForceGlobal corruption caused by uncompacted SlotIndexes
+    # in FlyDSL LLVM (pre-llvm/llvm-project#235806), which inflates K-loop SlotIndex spans
+    # ~4.3x and causes 25-29 VGPR spills inside kernel_grouped_mxfp8_nt.
+    launch_grouped_mxfp8_nt_fused.compile_hints["llvm_options"] = {
+        "greedy-reverse-local-assignment": True,
+    }
     return launch_grouped_mxfp8_nt_fused
 
 
@@ -1467,6 +1473,12 @@ def _compile_grouped_mxfp8_wgrad_fused(
             value_attrs=make_value_attrs(wpe, 0, "512,512"),
         ).launch(grid=(TOTAL, 1, 1), block=(512, 1, 1), stream=stream)
 
+    # Bypass RegAllocGreedy ForceGlobal corruption caused by uncompacted SlotIndexes
+    # in FlyDSL LLVM (pre-llvm/llvm-project#235806), which inflates K-loop SlotIndex spans
+    # ~4.3x and causes 21-44 VGPR spills inside kernel_grouped_mxfp8_wgrad.
+    launch_grouped_mxfp8_wgrad_fused.compile_hints["llvm_options"] = {
+        "greedy-reverse-local-assignment": True,
+    }
     return launch_grouped_mxfp8_wgrad_fused
 
 

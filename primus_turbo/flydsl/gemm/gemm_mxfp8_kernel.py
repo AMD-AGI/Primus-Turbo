@@ -760,6 +760,12 @@ def _compile_mxfp8_fused(
                 grid=(tail * (bm // _FOLD_ROWS), 1, 1), block=(_FOLD_BLK, 1, 1), stream=stream
             )
 
+    # Bypass RegAllocGreedy ForceGlobal corruption caused by uncompacted SlotIndexes
+    # in FlyDSL LLVM (pre-llvm/llvm-project#235806), which inflates K-loop SlotIndex spans
+    # ~4.3x and causes 19-32 VGPR spills inside kernel_mxfp8_nt.
+    launch_mxfp8_fused.compile_hints["llvm_options"] = {
+        "greedy-reverse-local-assignment": True,
+    }
     return launch_mxfp8_fused
 
 
