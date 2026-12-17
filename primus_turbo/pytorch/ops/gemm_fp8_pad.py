@@ -137,7 +137,7 @@ class PaddedFP8GemmFunction(torch.autograd.Function):
         w = b.detach().contiguous()
         fp8 = _get_fp8_dtype(config.format, True)
         _nbt = _nba = _nbw = None
-        if _s2.FUSED and (_s2.DENSE_ROWS or _s2.DENSE_ALT):  # sign-scheme fused S3: signs written by the quantizers
+        if _s2.producer() and (_s2.DENSE_ROWS or _s2.DENSE_ALT):  # sign-scheme fused S3: signs written by the quantizers
             _R, _A = _s2.DENSE_ROWS, _s2.DENSE_ALT
             _c = _s2.peek_call()
             _pr = _s2.bwd_calls(_c)

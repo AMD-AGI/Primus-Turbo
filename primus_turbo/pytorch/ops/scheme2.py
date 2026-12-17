@@ -9,6 +9,14 @@
 #   s1  Scheme 1: sigma(k) = (-1)^(k//128) XORed into A along K, the C-negate bit set on every 16x16x128 WMMA of the
 #       kernel (acc_b = A_b.B_b - acc_{b-1}), output sign (-1)^(nblocks-1) (per group for the variable-K wgrad).
 #   s3  Scheme 3 = s1 + s2.
+#   s4  Scheme 4 = s1 + a random sign sigma per output tile of the kernel (one value per program tile, dense; per
+#       (group, tile m, tile n), grouped): the tile computes sigma * S1(sigma * A, B). Applied in the GEMM main loop
+#       only (no operand presigning, the quantizers write unsigned operands): the kernel runs Scheme 1's alternation
+#       on A in registers, with its phase shifted on sigma = -1 tiles (XOR the even 128-K blocks instead of the odd
+#       ones = S1(-A)), and XORs glob ^ sigma into the output sign. Dense Gluon kernels: two copies of the main loop
+#       behind one uniform branch (loop versioning), each with Scheme 1's XOR count. sigma = hash of the canonical
+#       tile coordinates under key(call, "A") ^ a device-resident seed (dseed(); renewed by set_iteration), so a
+#       replayed CUDA graph draws new signs when the seed changes. Always fused (NUMBUG_S3_FUSED is implied).
 # Every FP8 GEMM of the model runs on a Triton / Gluon kernel with one 16x16x128 WMMA per K step and output chain
 # (dense: Gluon dsv4up; grouped MoE fwd / dgrad: Triton _grouped_mxfp8_persistent_gemm_kernel; grouped wgrad: Triton
 # _grouped_mxfp8_variable_k_gemm_kernel), so all three schemes apply to all of them.
@@ -33,10 +41,11 @@ import triton
 import triton.language as tl
 
 SCHEME = os.environ.get("NUMBUG_SCHEME", "s2" if os.environ.get("NUMBUG_S2", "0") == "1" else "")
-assert SCHEME in ("", "s1", "s2", "s3"), SCHEME
+assert SCHEME in ("", "s1", "s2", "s3", "s4"), SCHEME
 ON = SCHEME != ""
 DENSE_ROWS = SCHEME in ("s2", "s3")  # random row signs r_m, r_n
-DENSE_ALT = SCHEME in ("s1", "s3")   # sigma(k//128) on A + C-neg on every WMMA
+DENSE_ALT = SCHEME in ("s1", "s3", "s4")   # sigma(k//128) on A + C-neg on every WMMA
+TILE = SCHEME == "s4"                # Scheme 4: random sign per kernel output tile, in the GEMM main loop
 GROUPED_ROWS = DENSE_ROWS
 GROUPED_ALT = DENSE_ALT
 P = 128                              # alternation period = K of one v_wmma_scale_f32_16x16x128_f8f6f4
@@ -50,9 +59,16 @@ M32 = 0xFFFFFFFF
 # Production fused path (default): operand signs written by the producing quantizers (see "fused S3: producer-side
 # operand signs" below), kernels run with NB_OPS=0 (epilogue output sign only); NUMBUG_S3_INKERNEL=1 signs operands
 # that arrive unsigned inside the GEMM instead (slow: spills). Bit-identical to the unfused path; the unfused path stays the reference (NUMBUG_S3_FUSED unset).
-FUSED = os.environ.get("NUMBUG_S3_FUSED", "0") == "1"
+FUSED = os.environ.get("NUMBUG_S3_FUSED", "0") == "1" or TILE  # Scheme 4 exists only in the kernels
 INKERNEL = os.environ.get("NUMBUG_S3_INKERNEL", "0") == "1"  # fused: sign un-presigned operands inside the GEMM (slow)
-assert not FUSED or SCHEME in ("s1", "s2", "s3"), "NUMBUG_S3_FUSED needs NUMBUG_SCHEME=s1|s2|s3"
+assert not FUSED or SCHEME in ("s1", "s2", "s3", "s4"), "NUMBUG_S3_FUSED needs NUMBUG_SCHEME=s1|s2|s3|s4"
+
+
+def producer() -> bool:
+    """The quantizers write the operand signs (fused S1 / S2 / S3; Scheme 4: never, the kernels apply all signs).
+    Read at call time (tests switch FUSED at run time)."""
+    return FUSED and not TILE
+
 
 # ------------------------------------------------------------------ optional output perturbation for sensitivity tests (s3 only)
 # NUMBUG_INJECT=k (float, 0 = off): after the s3 output is unsigned, every FP8 GEMM output C (dense + grouped,
@@ -154,6 +170,10 @@ def set_iteration(it: int):
         PRE_STATS[_k] = 0
     _state["it"] = int(it)
     _KC.clear()
+    if TILE:
+        if torch.cuda.is_available():  # create the seed tensor here, outside any CUDA graph capture: created inside
+            dseed("cuda")              # one, the capture would record its initializing fill and replays would undo set_dseed
+        set_dseed(dseed_value(int(it)))
     _state["call"] = 0
     _state["icall"] = 0
     counts.clear()
@@ -277,6 +297,54 @@ def bits_k(n, k, device):
     return x & 1
 
 
+# ------------------------------------------------------------------ Scheme 4: tile signs, device seed
+_DSEED = {}  # device -> int32 [1] tensor read by the Scheme 4 kernels (nb_seed_ptr)
+
+
+def dseed_value(it: int) -> int:
+    """Device seed of iteration it (int32 bits)."""
+    return i32(zlib.crc32(f"{SEED}/{0 if FIXED_SIGNS else it}/dseed".encode()) * 0x9E3779B1)
+
+
+def dseed(device) -> torch.Tensor:
+    """The int32 [1] device seed tensor of `device` (created on first use with the current iteration's value). Its
+    value is rewritten in place (set_iteration / set_dseed), never reallocated: a captured graph keeps reading it."""
+    d = torch.device(device)
+    if d.index is None:
+        d = torch.device(d.type, torch.cuda.current_device())
+    t = _DSEED.get(d)
+    if t is None:
+        t = _DSEED[d] = torch.full((1,), _state.get("dseed", dseed_value(0)), dtype=torch.int32, device=d)
+    return t
+
+
+def set_dseed(v: int):
+    """Write the device seed v (int32 bits) on every device (stream-ordered fill, outside any captured graph)."""
+    _state["dseed"] = i32(v)
+    for t in _DSEED.values():
+        t.fill_(_state["dseed"])
+
+
+def _fmix_t(x):
+    x = x & M32
+    x = x ^ (x >> 16)
+    x = (x * 0x85EBCA6B) & M32
+    x = x ^ (x >> 13)
+    x = (x * 0xC2B2AE35) & M32
+    return x ^ (x >> 16)
+
+
+def tile_bits(g, tm, tn, k):
+    """Reference of the kernels' _nb_tile_bit: sigma bit (int64 0/1) of tiles (g, tm, tn) (broadcastable int64
+    tensors / ints) under key k (int32 / uint32 bits: key(call, "A") ^ device seed). sigma = bit 0 of
+    fmix32(k ^ h(g, tm, tn)), h = chained fmix32 of the coordinates: the key is mixed in by XOR after the coordinates
+    (an additive key, fmix32(k + i * phi), would make every call a shifted window of one fixed sign sequence)."""
+    h = _fmix_t(g ^ 0x9E3779B9)
+    h = _fmix_t(h ^ tm)
+    h = _fmix_t(h ^ tn)
+    return _fmix_t((k & M32) ^ h) & 1
+
+
 # ------------------------------------------------------------------ coverage guards
 _inside = [0]
 
@@ -385,6 +453,9 @@ def record(kind, gtype, backend, M, N, K, rows, alt, call=None, nA=None, nB=None
                  rows=bool(rows), alt=bool(alt), call=call, layer_pos=layer, gemm=gemm)
         if alt:
             r["kblocks"] = int(K) // P
+        if TILE and alt:  # Scheme 4: the tile-sign key (sigma = tile_bits(.., key ^ device seed)) of this call
+            r["tile"] = True
+            r["tile_key"] = key(call, "A")
         if rows:
             r["A"] = _vec_info(nA, key(call, "A"), dev)
             r["B"] = _vec_info(nB, key(call, "B"), dev)
@@ -439,6 +510,8 @@ def check_step(calls, n_layers):
     sch = {}
     for c in calls:
         lab = {(False, False): "plain", (True, False): "s2", (False, True): "s1", (True, True): "s3"}[(c["rows"], c["alt"])]
+        if c.get("tile"):
+            lab = "s4"
         sch[lab] = sch.get(lab, 0) + 1
         c["scheme"] = lab
     want = SCHEME or "plain"
@@ -617,15 +690,20 @@ def i32(k: int) -> int:
     return k - (1 << 32) if k >= (1 << 31) else k
 
 
-def dense_nb(c, K, rows, alt):
-    """Kernel arguments of the fused dense signs for call c (same keys / bits as dense_flip_a / _b / dense_unsign_)."""
+def dense_nb(c, K, rows, alt, ts=False, dev=None):
+    """Kernel arguments of the fused dense signs for call c (same keys / bits as dense_flip_a / _b / dense_unsign_).
+    ts: Scheme 4 tile sign (in-kernel alternation, NB_OPS=1; seed of device dev)."""
     glob = 0
     if alt:
         assert K % P == 0, K
         glob = 0 if NEG_NO_EPI_SIGN else (K // P - 1) & 1
-    out = (not NEG_NO_UNSIGN) and bool(rows or glob)
-    return dict(nb_key_a=i32(key(c, "A")), nb_key_b=i32(key(c, "B")), nb_glob=int(glob), NB_ROWS=int(bool(rows)),
-                NB_ALT=int(bool(alt)), NB_OUT=int(out))
+    out = (not NEG_NO_UNSIGN) and bool(rows or glob or ts)
+    nb = dict(nb_key_a=i32(key(c, "A")), nb_key_b=i32(key(c, "B")), nb_glob=int(glob), NB_ROWS=int(bool(rows)),
+              NB_ALT=int(bool(alt)), NB_OUT=int(out))
+    if ts:
+        assert alt and not rows, "Scheme 4: Scheme 1 + tile sign"
+        nb.update(NB_TS=1, NB_OPS=1, nb_seed_ptr=dseed(dev))
+    return nb
 
 
 def acc_mode(accumulate) -> int:
@@ -649,6 +727,9 @@ def acc_add_(out, prod, mode):
 def _fused_operands(a, b, c, rows, alt):
     """Fused path: kernel arguments of call c and the operands carrying the producer signs (exact re-sign when the
     producer's tags do not match, counted in PRE_STATS)."""
+    if TILE:  # Scheme 4: unsigned operands, every sign inside the kernel (no producer tags, no re-sign)
+        PRESIGNED[0] = None
+        return a, b, dense_nb(c, a.shape[1], rows, alt, ts=True, dev=a.device)
     nb = dense_nb(c, a.shape[1], rows, alt)
     pre = PRESIGNED[0]
     PRESIGNED[0] = None
@@ -683,6 +764,7 @@ def dense_gemm(raw_fn, a, b, ap, bp, out_dtype, c, rows=None, alt=None, out=None
         finally:
             CNEG_NOW = False
         return res
+    assert not TILE, "Scheme 4 runs in the GEMM main loop only (no unfused path)"
     CNEG_NOW = bool(alt)
     try:
         with raw():
@@ -718,6 +800,7 @@ def dense_gemm_split(raw_fn, a, b, ap, bp, out0, out1, axis, c, rows=None, alt=N
                 return raw_fn(a, b, ap, bp, out0, out1, axis, accumulate=accumulate, nb=nb)
         finally:
             CNEG_NOW = False
+    assert not TILE, "Scheme 4 runs in the GEMM main loop only (no unfused path)"
     s0 = out0.shape[1] if axis == "n" else out0.shape[0]
     CNEG_NOW = bool(alt)
     try:
@@ -763,13 +846,20 @@ def wgrad_gglob(offs_pad, G):
 FUSE_NOW = [None]  # fused-sign arguments for the next instrumented Triton grouped launch (set by grouped_launch)
 
 
-def grouped_nb(kc_a, kc_b, rows, alt, glob=0, gglob=False, ops=1):
+def grouped_nb(kc_a, kc_b, rows, alt, glob=0, gglob=False, ops=1, ts=None, xb=None):
     """Fused grouped-launch signs: keys of the call, scheme pieces, output global sign bit (fwd / dgrad: epi_glob) or
-    per-group sign (wgrad: gglob=True -> parity of each group's last 128-block, computed in-kernel)."""
+    per-group sign (wgrad: gglob=True -> parity of each group's last 128-block, computed in-kernel). ts (default:
+    TILE): Scheme 4 tile sign, alternation in-kernel (ops forced to 1). xb (default: ts): variable-K wgrad applies the
+    in-kernel K-block signs to its RHS tile instead of the LHS tile (bit-identical; the LHS placement spills)."""
+    ts = TILE if ts is None else bool(ts)
+    xb = ts if xb is None else bool(xb)
+    if ts:
+        assert alt and not rows, "Scheme 4: Scheme 1 + tile sign"
+        ops = 1
     gg = bool(gglob) and bool(alt) and not NEG_NO_EPI_SIGN
-    out = (not NEG_NO_UNSIGN) and bool(rows or glob or gg)
+    out = (not NEG_NO_UNSIGN) and bool(rows or glob or gg or ts)
     return dict(ka=i32(kc_a), kb=i32(kc_b), rows=bool(rows), alt=bool(alt), glob=int(glob), gglob=gg, out=out,
-                ops=int(ops))
+                ops=int(ops), ts=ts, xb=bool(xb))
 
 
 # ------------------------------------------------------------------ fused S3: producer-side operand signs
@@ -838,7 +928,10 @@ def dense_bwd_calls(c):
 
 
 def tag(k, rows, alt):
-    """Sign content of a stored operand: (row-hash key or None, sigma applied)."""
+    """Sign content of a stored operand: (row-hash key or None, sigma applied). Scheme 4: operands never carry signs
+    (the kernels apply them), so every wanted tag is the unsigned one and resign() is a no-op."""
+    if TILE:
+        return (None, False)
     return (k if rows else None, bool(alt))
 
 
@@ -865,7 +958,7 @@ def resign(x, have, want, row_dim=0, row_map=None, stat=None):
 # producer signs of its call on the first micro-batch of a step and keeps both fp8 copies; later micro-batches of the
 # same step (same iteration: weights only change in the optimizer step) re-sign that copy exactly to their own keys
 # (one XOR pass per copy) instead of quantizing again. Primus then skips its own quantized-weight cache (WSTASH_ON).
-WSTASH_ON = FUSED and os.environ.get("NUMBUG_S3_WSTASH", "1") == "1"
+WSTASH_ON = FUSED and not TILE and os.environ.get("NUMBUG_S3_WSTASH", "1") == "1"
 WSTASH_GA = [os.environ.get("NUMBUG_S3_WSTASH_GA", "0") == "1"]  # set by Primus when a step has > 1 micro-batch
 _WSTASH = {}
 
@@ -973,12 +1066,16 @@ def fused_kernel_args(name, K=None, beta_is_one=False):
         assert K % P == 0, K
     kw = dict(nb_key_a=f["ka"], nb_key_b=f["kb"], NB_ROWS=int(f["rows"]), NB_ALT=int(f["alt"]), NB_OUT=int(f["out"]),
               NB_OPS=int(f.get("ops", 1)))
+    if f.get("ts"):  # Scheme 4: tile sign under key ^ device seed
+        kw.update(NB_TS=1, nb_seed_ptr=dseed(torch.device("cuda", torch.cuda.current_device())))
     if name == "_grouped_mxfp8_persistent_gemm_kernel":
         kw["nb_glob"] = f["glob"]
     else:
         assert name == "_grouped_mxfp8_variable_k_gemm_kernel", name
         assert f["glob"] == 0
         kw["NB_GGLOB"] = int(f["gglob"])
+        if f.get("xb"):  # K-block signs on the RHS tile (bit-identical)
+            kw["NB_XB"] = 1
     return kw
 
 

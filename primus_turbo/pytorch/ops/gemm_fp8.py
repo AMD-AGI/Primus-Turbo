@@ -131,7 +131,7 @@ class FP8GemmTensorFunction(torch.autograd.Function):
             fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
             _s2.set_type("fwd", "dense_tw")
             _nba = _nbw = _nbt = None
-            if _s2.FUSED and (_s2.DENSE_ROWS or _s2.DENSE_ALT):  # sign-scheme fused S3: signs written by the quantizers
+            if _s2.producer() and (_s2.DENSE_ROWS or _s2.DENSE_ALT):  # sign-scheme fused S3: signs written by the quantizers
                 # (same keys / prediction as the dense MX path, ops/gemm_mxfp8_gfx1250.py)
                 _R, _A = _s2.DENSE_ROWS, _s2.DENSE_ALT
                 _s2.dense_mb_fwd()

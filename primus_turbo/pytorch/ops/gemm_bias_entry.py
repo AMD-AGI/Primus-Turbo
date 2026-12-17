@@ -20,6 +20,7 @@ Required environment (read at import time):
     PRIMUS_TURBO_FP8_BLOCK_KERNEL=dsv4up PRIMUS_TURBO_FP8_PAD=1 PRIMUS_TURBO_MXFP8_WGRAD_FUSE=0 NUMBUG_COUNT=1
     no sign scheme: NUMBUG_SCHEME unset
     Scheme 3:       NUMBUG_SCHEME=s3 NUMBUG_S3_FUSED=1   (NUMBUG_S3_FUSED unset: reference S3 path, same bits)
+    Scheme 4:       NUMBUG_SCHEME=s4                     (in the GEMM main loop only; tile signs, device seed)
 
 The caller must call ``scheme2.set_iteration(i)`` with a new ``i`` before every call, as a training loop does once per
 step: the sign keys are derived from it, so every call gets fresh signs.
@@ -83,7 +84,7 @@ def _check_calls(calls, M, N, K):
     if got != [("dense", t, "dense_pad/dsv4up", d) for t, d in want]:
         raise RuntimeError(f"gemm_bias_entry: expected padded dsv4up fwd/dgrad/wgrad GEMMs {want}, ran {got}")
     for c in calls:
-        lab = _LABEL[(bool(c["rows"]), bool(c["alt"]))]
+        lab = "s4" if c.get("tile") else _LABEL[(bool(c["rows"]), bool(c["alt"]))]
         if lab != SCHEME:
             raise RuntimeError(f"gemm_bias_entry: {c['type']} GEMM ran scheme {lab}, configured {SCHEME}")
     if _s2.DENSE_ROWS:

@@ -104,7 +104,7 @@ class MXFP8GemmGfx1250Function(torch.autograd.Function):
 
         _s2.set_type("fwd", "dense_mx")
         _nba = _nbw = _nbt = None
-        if _s2.FUSED and (_s2.DENSE_ROWS or _s2.DENSE_ALT):  # sign-scheme fused S3: signs written by the quantizers
+        if _s2.producer() and (_s2.DENSE_ROWS or _s2.DENSE_ALT):  # sign-scheme fused S3: signs written by the quantizers
             _R, _A = _s2.DENSE_ROWS, _s2.DENSE_ALT
             _s2.dense_mb_fwd()
             _c = _s2.peek_call()

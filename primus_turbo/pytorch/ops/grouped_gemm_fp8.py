@@ -666,7 +666,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         from primus_turbo.pytorch.ops import scheme2 as _s2
 
         _hs_a = _hs_b = None
-        if _s2.FUSED and (_s2.GROUPED_ROWS or _s2.GROUPED_ALT):  # sign-scheme fused S3: signs written by the quantizers
+        if _s2.producer() and (_s2.GROUPED_ROWS or _s2.GROUPED_ALT):  # sign-scheme fused S3: signs written by the quantizers
             _R, _A = _s2.GROUPED_ROWS, _s2.GROUPED_ALT
             _c0 = _s2.peek_call()
             _pr = _s2.bwd_calls(_c0)
@@ -863,7 +863,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
 
         _s2.note_backward()
         _hs_g = None
-        if _s2.FUSED and (_s2.GROUPED_ROWS or _s2.GROUPED_ALT):
+        if _s2.producer() and (_s2.GROUPED_ROWS or _s2.GROUPED_ALT):
             _R, _A = _s2.GROUPED_ROWS, _s2.GROUPED_ALT
             _cd0 = _s2.peek_call()
             _hs_g = _s2.hip_signs((_s2.key(_cd0, "A"), _R, _A), (_s2.key(_cd0 + 1, "A"), _R, _A))
