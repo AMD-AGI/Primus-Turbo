@@ -99,8 +99,20 @@ def _register_cpu_kernels():
         # the dispatcher passes the arguments positionally and may leave off trailing defaults (the body has them too)
         return impl._mlp_fp6_bwd(*args)
 
+    def wgrad_into(
+        g_col, g_col_s, a_col, a_col_s, main_grad, n, k, m, layout, default_backend=None, overwrite=False
+    ):
+        return impl._wgrad_into(
+            g_col, g_col_s, a_col, a_col_s, n, k, m, layout, default_backend, main_grad, overwrite
+        )
+
+    def bgrad_into(grad_b1, main_grad, overwrite=False):
+        return impl._bgrad_into(grad_b1, main_grad, overwrite)
+
     impl.mlp_fp6_fwd_impl.register_kernel("cpu")(fwd)
     impl.mlp_fp6_bwd_impl.register_kernel("cpu")(bwd)
+    impl.mlp_fp6_wgrad_into_.register_kernel("cpu")(wgrad_into)
+    impl.mlp_fp6_bgrad_into_.register_kernel("cpu")(bgrad_into)
     _cpu_kernels_registered = True
 
 
@@ -436,21 +448,17 @@ def test_fakes_match_the_bodies(monkeypatch, plans, want_grad):
 
 
 @pytest.mark.parametrize("plans", PLANS)
-@pytest.mark.parametrize(
-    "fused", [(True, True, True), (True, False, False), (False, True, False), (False, False, True)]
-)
-@pytest.mark.parametrize("overwrite", [False, True, None])
-def test_fakes_cover_the_main_grad_arguments(monkeypatch, overwrite_switch, plans, fused, overwrite):
-    """With a ``main_grad`` given for any of w1, w2 and b1 (stored, added into, or ``None``: the body decides from the
-    buffer), the backward op's fake returns the shapes and dtypes its body does: the gradient of a given buffer is
-    empty, the others are what they were."""
+@pytest.mark.parametrize("to_main_grad", [(True, True), (True, False), (False, True), (False, False)])
+def test_fake_of_the_backward_op_covers_the_weights_sent_to_main_grad(monkeypatch, plans, to_main_grad):
+    """With ``w1_to_main_grad`` / ``w2_to_main_grad`` the backward op's fake returns the shapes and dtypes its body
+    does: a gradient sent to a buffer is empty and the packs its wgrad GEMM reads come back, the packs of a weight
+    that is not are empty, and what the weights' ``wgrad_into_`` ops read is the size they expect."""
     _install(monkeypatch, real=False)
     p1, p2 = plans
     l1, l2 = impl.join_mlp_fp6_layouts(p1), impl.join_mlp_fp6_layouts(p2)
     x, w1, b1, w2, _ = _operands(M, K, F_, H, b2=False, requires_grad=False)
     real_fwd = torch.ops.primus_turbo.mlp_fp6_fwd_impl(x, w1, b1, w2, l1, l2, True, None)
-    buffers = [torch.zeros(t.shape, dtype=BF16) if on else None for t, on in zip((w1, w2, b1), fused)]
-    args = (torch.randn(M, H).to(BF16), *real_fwd[1:], b1, l1, l2, K, True, None, *buffers, *(overwrite,) * 3)
+    args = (torch.randn(M, H).to(BF16), *real_fwd[1:], b1, l1, l2, K, True, None, *to_main_grad)
 
     real_bwd = torch.ops.primus_turbo.mlp_fp6_bwd_impl(*args)
     with FakeTensorMode() as mode:
@@ -458,11 +466,47 @@ def test_fakes_cover_the_main_grad_arguments(monkeypatch, overwrite_switch, plan
             *(mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args)
         )
     assert [(t.shape, t.dtype) for t in fake_bwd] == [(t.shape, t.dtype) for t in real_bwd]
-    grad_x, grad_w1, grad_b1, grad_w2 = real_bwd
-    assert grad_x.shape == (M, K)
-    assert grad_w1.shape == ((0,) if fused[0] else (F_, K))
-    assert grad_w2.shape == ((0,) if fused[1] else (H, F_))
-    assert grad_b1.shape == ((0,) if fused[2] else (F_,))
+    grad_x, grad_w1, grad_b1, grad_w2, g1_col, g1_col_s, g2_col, g2_col_s = real_bwd
+    assert grad_x.shape == (M, K) and grad_b1.shape == (F_,)  # b1's gradient is always returned
+    assert grad_w1.shape == ((0,) if to_main_grad[0] else (F_, K))
+    assert grad_w2.shape == ((0,) if to_main_grad[1] else (H, F_))
+    for on, packs, (rows, layout) in zip(
+        to_main_grad, ((g1_col, g1_col_s), (g2_col, g2_col_s)), ((F_, p1.packs["g_m"]), (H, p2.packs["g_m"]))
+    ):
+        sizes = mxfp6_pack_sizes(rows, M, layout) if on else (0, 0)
+        assert tuple(t.numel() for t in packs) == tuple(sizes)
+
+
+def test_the_ops_write_the_buffers_they_are_given_and_nothing_else():
+    """The backward op mutates nothing; each ``*_into_`` op mutates its ``main_grad`` and only that, so the compiler
+    never has two buffers of one storage to reinplace in an op (impl module docstring). Read off the schemas."""
+
+    def written(op):
+        return [a.name for a in op._schema.arguments if a.alias_info is not None and a.alias_info.is_write]
+
+    assert written(torch.ops.primus_turbo.mlp_fp6_fwd_impl.default) == []
+    assert written(torch.ops.primus_turbo.mlp_fp6_bwd_impl.default) == []
+    assert written(torch.ops.primus_turbo.mlp_fp6_wgrad_into_.default) == ["main_grad"]
+    assert written(torch.ops.primus_turbo.mlp_fp6_bgrad_into_.default) == ["main_grad"]
+
+
+@pytest.mark.parametrize("overwrite", [False, True, None])
+def test_fakes_of_the_into_ops_write_nothing_and_return_nothing(monkeypatch, overwrite):
+    _install(monkeypatch, real=False)
+    layout = "aiter"
+    packed, scale = mxfp6_pack_sizes(H, M, layout)
+    packs = [torch.zeros(packed, dtype=torch.uint8), torch.zeros(scale, dtype=torch.uint8)]
+    apacked, ascale = mxfp6_pack_sizes(F_, M, layout)
+    packs += [torch.zeros(apacked, dtype=torch.uint8), torch.zeros(ascale, dtype=torch.uint8)]
+    with FakeTensorMode() as mode:
+        fakes = [mode.from_tensor(t) for t in packs]
+        main_grad = mode.from_tensor(torch.zeros(H, F_, dtype=BF16))
+        assert (
+            torch.ops.primus_turbo.mlp_fp6_wgrad_into_(*fakes, main_grad, H, F_, M, layout, None, overwrite)
+            is None
+        )
+        bias = mode.from_tensor(torch.zeros(F_, dtype=BF16))
+        assert torch.ops.primus_turbo.mlp_fp6_bgrad_into_(bias, bias.clone(), overwrite) is None
 
 
 # ── validation ────────────────────────────────────────────────────────────────────────────────────────────
@@ -1522,7 +1566,9 @@ def test_torch_compile_flux_config_with_main_grads_in_one_flat_buffer(overwrite_
 
 @requires_gfx950
 def test_main_grad_ops_fake_matches_real():
-    """The backward op's fake against its body on the GPU with all three buffers, accumulated and stored."""
+    """The backward op's fake against its body on the GPU with both weights sent to ``main_grad``, and the two
+    ``*_into_`` ops that write them, called for w1, w2 and b1 (accumulated and stored): the buffers come out
+    finite and non-zero, the fakes return nothing."""
     m, k, f, h = 512, 1024, 2048, 1024
     config = KERNEL_CONFIGS["mxfp6_bwd"]
     plan1 = mxfp6_linear_plan(m, f, k, trans_b=True, config=config, device=torch.device("cuda"))
@@ -1530,25 +1576,44 @@ def test_main_grad_ops_fake_matches_real():
     l1, l2 = impl.join_mlp_fp6_layouts(plan1), impl.join_mlp_fp6_layouts(plan2)
     x, w1, b1, w2 = (torch.randn(dims, device="cuda").to(BF16) for dims in ((m, k), (f, k), (f,), (h, f)))
     fwd = impl.mlp_fp6_fwd_impl(x, w1, b1, w2, l1, l2, True, None)
+    _, _, x_col, x_col_s, a_col, a_col_s, *_ = fwd
     grad_out = torch.randn(m, h, device="cuda").to(BF16)
+    args = (grad_out, *fwd[1:], b1, l1, l2, k, True, None, True, True)
+    real = impl.mlp_fp6_bwd_impl(*args)
+    with FakeTensorMode() as mode:
+        fake = impl.mlp_fp6_bwd_impl(
+            *(mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args)
+        )
+    assert [(t.shape, t.dtype) for t in fake] == [(t.shape, t.dtype) for t in real]
+    grad_x, grad_w1, grad_b1, grad_w2, g1_col, g1_col_s, g2_col, g2_col_s = real
+    assert grad_w1.numel() == 0 and grad_w2.numel() == 0 and grad_b1.shape == (f,)
+    assert all(t.numel() > 0 for t in (g1_col, g1_col_s, g2_col, g2_col_s))
+
     for overwrite in (False, True):
-        buffers = [torch.zeros(t.shape, dtype=BF16, device="cuda") for t in (w1, w2, b1)]
-        args = (grad_out, *fwd[1:], b1, l1, l2, k, True, None, *buffers, *(overwrite,) * 3)
-        real = impl.mlp_fp6_bwd_impl(*args)
+        w1_mg, w2_mg, b1_mg = (torch.zeros(t.shape, dtype=BF16, device="cuda") for t in (w1, w2, b1))
+        impl.mlp_fp6_wgrad_into_(
+            g2_col, g2_col_s, a_col, a_col_s, w2_mg, h, f, m, l2.split(",")[2], None, overwrite
+        )
+        impl.mlp_fp6_wgrad_into_(
+            g1_col, g1_col_s, x_col, x_col_s, w1_mg, f, k, m, l1.split(",")[2], None, overwrite
+        )
+        impl.mlp_fp6_bgrad_into_(grad_b1, b1_mg, overwrite)
+        assert all(torch.isfinite(b.float()).all() and b.abs().max() > 0 for b in (w1_mg, w2_mg, b1_mg))
+        assert torch.equal(b1_mg, grad_b1)
         with FakeTensorMode() as mode:
-            fake = impl.mlp_fp6_bwd_impl(
-                *(mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args)
+            fakes = [mode.from_tensor(t) for t in (g2_col, g2_col_s, a_col, a_col_s, w2_mg)]
+            assert impl.mlp_fp6_wgrad_into_(*fakes, h, f, m, l2.split(",")[2], None, overwrite) is None
+            assert (
+                impl.mlp_fp6_bgrad_into_(mode.from_tensor(grad_b1), mode.from_tensor(b1_mg), overwrite)
+                is None
             )
-        assert [(t.shape, t.dtype) for t in fake] == [(t.shape, t.dtype) for t in real]
-        assert [t.numel() for t in real[1:]] == [0, 0, 0]
-        assert all(torch.isfinite(b.float()).all() and b.abs().max() > 0 for b in buffers)
     grad_ownership.begin_step()
     grad_ownership.begin_step()
 
 
 @requires_gfx950
 def test_torch_compile_with_main_grad(monkeypatch):
-    """The op with the pattern traces (the backward's fake takes the buffers, the mutation is functionalised) and a
+    """The op with the pattern traces (the mutation of each buffer is functionalised) and a
     compiled step leaves the same output, input gradient and ``main_grad`` as the eager one, accumulated twice."""
     monkeypatch.setenv(SWITCH, "0")
     envs.reset_cache(SWITCH)

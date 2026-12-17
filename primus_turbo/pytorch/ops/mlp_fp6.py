@@ -57,9 +57,11 @@ from primus_turbo.pytorch.core.low_precision import (
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import mxfp6_linear_plan
 from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import (
     join_mlp_fp6_layouts,
+    mlp_fp6_bgrad_into_,
     mlp_fp6_bwd_impl,
     mlp_fp6_fwd_impl,
     mlp_fp6_shape_error,
+    mlp_fp6_wgrad_into_,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     check_mxfp6_support,
@@ -124,11 +126,13 @@ class FP6MLPMXFunction(torch.autograd.Function):
         b1_main_grad = b1.main_grad if ctx.fuse_b1 and want_b1_grad else None
         # No tuple: the switch decides, and with it on the op body asks each buffer (None) at runtime
         if ctx.wgrad_overwrite is None:
-            overwrite = (None if envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT else False,) * 3
-        else:  # the caller decided, in the operand order (mlp_fp6 checked it against the buffers)
+            w1_overwrite = b1_overwrite = w2_overwrite = (
+                None if envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT else False
+            )
+        else:  # the caller decided (mlp_fp6 checked it against the buffers)
             w1_overwrite, b1_overwrite, w2_overwrite = ctx.wgrad_overwrite
-            overwrite = (w1_overwrite, w2_overwrite, b1_overwrite)  # the op's order
-        grad_x, grad_w1, grad_b1, grad_w2 = mlp_fp6_bwd_impl(
+        y1, x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s = saved
+        grad_x, grad_w1, grad_b1, grad_w2, g1_col, g1_col_s, g2_col, g2_col_s = mlp_fp6_bwd_impl(
             grad_out.contiguous(),
             *saved,
             b1,
@@ -137,11 +141,42 @@ class FP6MLPMXFunction(torch.autograd.Function):
             ctx.k,
             want_b1_grad,
             ctx.default_backend,
-            w1_main_grad,
-            w2_main_grad,
-            b1_main_grad,
-            *overwrite,
+            w1_main_grad is not None,
+            w2_main_grad is not None,
         )
+        # One op per buffer: the buffers are views of one gradient buffer, and the compiler clones the storage of
+        # every mutated argument of an op after the first on a storage (impl module docstring)
+        m, f, h = grad_out.shape[0], saved[0].shape[1], grad_out.shape[1]
+        if w2_main_grad is not None:
+            mlp_fp6_wgrad_into_(
+                g2_col,
+                g2_col_s,
+                a_col,
+                a_col_s,
+                w2_main_grad,
+                h,
+                f,
+                m,
+                fc2_layouts.split(",")[2],
+                ctx.default_backend,
+                w2_overwrite,
+            )
+        if w1_main_grad is not None:
+            mlp_fp6_wgrad_into_(
+                g1_col,
+                g1_col_s,
+                x_col,
+                x_col_s,
+                w1_main_grad,
+                f,
+                ctx.k,
+                m,
+                fc1_layouts.split(",")[2],
+                ctx.default_backend,
+                w1_overwrite,
+            )
+        if b1_main_grad is not None:
+            mlp_fp6_bgrad_into_(grad_b1, b1_main_grad, b1_overwrite)
         # A parameter whose gradient went to main_grad still gets one, which Megatron's hook drops unread
         if w1_main_grad is not None:
             grad_w1 = _placeholder(w1)

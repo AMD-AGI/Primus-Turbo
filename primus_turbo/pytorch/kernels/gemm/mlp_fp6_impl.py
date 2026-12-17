@@ -29,12 +29,17 @@ packers write every operand in the layout its GEMM reads. Because the plan is th
 The two ops take each linear's plan as one string, ``"fwd,dgrad,wgrad"``, because a custom op cannot take a list of
 strings.
 
-The backward op can send the weight gradients (fc1's and fc2's, and fc1's bias gradient) into caller-owned buffers
-instead of returning them: ``w1_main_grad`` / ``w2_main_grad`` / ``b1_main_grad`` (the gradient buffers a framework
-accumulates into, e.g. Megatron's ``main_grad``). Each is either stored with beta = 0 (``*_overwrite``, reported to
-``core.grad_ownership``; the buffer's previous contents are replaced) or added into (beta = 1, ``add_`` of the
-gradient, which the A6W6 GEMM has no epilogue for). ``*_overwrite=None`` lets the body decide, at runtime, from the
-buffer (``_can_store``). A weight whose buffer is given comes back as an empty tensor.
+The weight gradients (fc1's and fc2's) and fc1's bias gradient can go into caller-owned buffers instead of being
+returned: the gradient buffers a framework accumulates into, e.g. Megatron's ``main_grad``. The backward op
+mutates nothing. For a weight whose gradient goes to a buffer (``w1_to_main_grad`` / ``w2_to_main_grad``) it skips the
+wgrad GEMM and returns the packs that GEMM reads; ``mlp_fp6_wgrad_into_`` then runs it into the buffer, and
+``mlp_fp6_bgrad_into_`` writes the bias gradient the backward op returns. Each buffer is stored with beta = 0
+(``overwrite``, reported to ``core.grad_ownership``; the buffer's previous contents are replaced) or added into
+(beta = 1, ``add_`` of the gradient, which the A6W6 GEMM has no epilogue for). ``overwrite=None`` lets the body
+decide, at runtime, from the buffer (``_can_store``). Each of those two ops mutates one buffer, and that is
+deliberate: Megatron's ``main_grad``s are views of one gradient buffer, and ``torch.compile`` reinplaces only one
+mutated argument per storage in an op, cloning the storage of the others up to the end of the view; with an op per
+buffer nothing is cloned and the ownership record is at the buffer's own address.
 
 The bodies are plain functions (``_mlp_fp6_fwd`` / ``_mlp_fp6_bwd``) so that they are testable off-GPU with the
 packers and the GEMM stubbed; the custom ops are thin wrappers with fakes.
@@ -63,9 +68,11 @@ from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
 
 __all__ = [
     "join_mlp_fp6_layouts",
+    "mlp_fp6_bgrad_into_",
     "mlp_fp6_bwd_impl",
     "mlp_fp6_fwd_impl",
     "mlp_fp6_shape_error",
+    "mlp_fp6_wgrad_into_",
 ]
 
 _MX = ScalingGranularity.MX_BLOCKWISE.value
@@ -202,7 +209,7 @@ def _can_store(main_grad: torch.Tensor, layout: str) -> bool:
     )
 
 
-def _wgrad(
+def _wgrad_into(
     g_col: torch.Tensor,
     g_col_s: torch.Tensor,
     a_col: torch.Tensor,
@@ -212,17 +219,11 @@ def _wgrad(
     m: int,
     layout: str,
     default_backend: Optional[int],
-    main_grad: Optional[torch.Tensor],
+    main_grad: torch.Tensor,
     overwrite: Optional[bool],
-) -> torch.Tensor:
-    """A weight gradient ``[N, K] = g^T @ a`` from the packs contracting M. Without ``main_grad`` it is returned. With
-    one it is stored into it with beta = 0 (``overwrite``; ``None``: when ``_can_store`` says it can) or added into it,
-    and an empty tensor is returned."""
-    out_dtype = torch.bfloat16
-    if main_grad is None:
-        return gemm_fp6_impl(
-            g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, _MX, None, layout, default_backend
-        )
+) -> None:
+    """Body of ``mlp_fp6_wgrad_into_``: a weight gradient ``[N, K] = g^T @ a`` from the packs contracting M, stored
+    into ``main_grad`` with beta = 0 (``overwrite``; ``None``: when ``_can_store`` says it can) or added into it."""
     if overwrite is None:
         overwrite = _can_store(main_grad, layout)
     if overwrite:
@@ -232,10 +233,21 @@ def _wgrad(
     else:
         main_grad.add_(
             gemm_fp6_impl(
-                g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, _MX, None, layout, default_backend
+                g_col, g_col_s, a_col, a_col_s, n, k, m, torch.bfloat16, _MX, None, layout, default_backend
             )
         )
-    return _empty(g_col, out_dtype)
+
+
+def _bgrad_into(grad_b1: torch.Tensor, main_grad: torch.Tensor, overwrite: Optional[bool]) -> None:
+    """Body of ``mlp_fp6_bgrad_into_``: fc1's bias gradient copied into ``main_grad`` (and reported as overwritten) or
+    added into it. ``overwrite=None``: a store when ``_can_store`` says the buffer allows it."""
+    if overwrite is None:
+        overwrite = _can_store(main_grad, "aiter")
+    if overwrite:
+        main_grad.copy_(grad_b1.to(main_grad.dtype))
+        _record_overwrite(main_grad)
+    else:
+        main_grad.add_(grad_b1)
 
 
 def _mlp_fp6_bwd(
@@ -255,27 +267,31 @@ def _mlp_fp6_bwd(
     k: int,
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
-    w1_main_grad: Optional[torch.Tensor] = None,
-    w2_main_grad: Optional[torch.Tensor] = None,
-    b1_main_grad: Optional[torch.Tensor] = None,
-    w1_overwrite: Optional[bool] = False,
-    w2_overwrite: Optional[bool] = False,
-    b1_overwrite: Optional[bool] = False,
+    w1_to_main_grad: bool = False,
+    w2_to_main_grad: bool = False,
 ):
-    """Body of ``mlp_fp6_bwd_impl``; returns ``(grad_x, grad_w1, grad_b1, grad_w2)``, ``grad_b1`` empty unless
-    ``want_b1_grad``, and a gradient whose ``*_main_grad`` buffer was given empty (it went into the buffer)."""
+    """Body of ``mlp_fp6_bwd_impl``; returns ``(grad_x, grad_w1, grad_b1, grad_w2, g1_col, g1_col_s, g2_col,
+    g2_col_s)``: a weight gradient whose ``*_to_main_grad`` is set is empty and the packs its wgrad GEMM reads
+    (``g1_*`` for w1, ``g2_*`` for w2) come back in its place; the packs of a weight that is not are empty."""
     m, f = y1.shape
     h = grad_out.shape[1]
     r1, r2 = _roles(fc1_layouts), _roles(fc2_layouts)
     out_dtype = torch.bfloat16
 
+    def wgrad(g_col, g_col_s, a_col, a_col_s, n, kk, layout, to_main_grad):
+        """The weight gradient and no packs, or (to a buffer) no gradient and the packs."""
+        if to_main_grad:
+            return _empty(grad_out, out_dtype), g_col, g_col_s
+        grad = gemm_fp6_impl(
+            g_col, g_col_s, a_col, a_col_s, n, kk, m, out_dtype, _MX, None, layout, default_backend
+        )
+        return grad, _empty(grad_out), _empty(grad_out)
+
     g2_row, g2_row_s, g2_col, g2_col_s = quantize_mxfp6_dual(grad_out, r2.g_n, r2.g_m)
     grad_act = gemm_fp6_impl(
         g2_row, g2_row_s, w2_col, w2_col_s, m, f, h, out_dtype, _MX, None, r2.layouts[1], default_backend
     )
-    grad_w2 = _wgrad(
-        g2_col, g2_col_s, a_col, a_col_s, h, f, m, r2.layouts[2], default_backend, w2_main_grad, w2_overwrite
-    )
+    grad_w2, g2_col, g2_col_s = wgrad(g2_col, g2_col_s, a_col, a_col_s, h, f, r2.layouts[2], w2_to_main_grad)
     # gelu_tanh'(y1 + b1) * grad_act, packed without being assembled; the column sums are fc1's bias gradient
     g1_row, g1_row_s, g1_col, g1_col_s, b1_partials = quantize_mxfp6_fused_dual(
         y1, grad_act, b1, MXFP6Prologue.BIAS_GELU_BACKWARD, want_b1_grad, r1.g_n, r1.g_m
@@ -283,23 +299,9 @@ def _mlp_fp6_bwd(
     grad_x = gemm_fp6_impl(
         g1_row, g1_row_s, w1_col, w1_col_s, m, k, f, out_dtype, _MX, None, r1.layouts[1], default_backend
     )
-    grad_w1 = _wgrad(
-        g1_col, g1_col_s, x_col, x_col_s, f, k, m, r1.layouts[2], default_backend, w1_main_grad, w1_overwrite
-    )
-    if not want_b1_grad:
-        grad_b1 = _empty(grad_out, out_dtype)
-    elif b1_main_grad is None:
-        grad_b1 = b1_partials.sum(0).to(out_dtype)
-    else:
-        if b1_overwrite is None:
-            b1_overwrite = _can_store(b1_main_grad, "aiter")
-        if b1_overwrite:
-            b1_main_grad.copy_(b1_partials.sum(0).to(b1_main_grad.dtype))
-            _record_overwrite(b1_main_grad)
-        else:
-            b1_main_grad.add_(b1_partials.sum(0).to(out_dtype))
-        grad_b1 = _empty(grad_out, out_dtype)
-    return grad_x, grad_w1, grad_b1, grad_w2
+    grad_w1, g1_col, g1_col_s = wgrad(g1_col, g1_col_s, x_col, x_col_s, f, k, r1.layouts[2], w1_to_main_grad)
+    grad_b1 = b1_partials.sum(0).to(out_dtype) if want_b1_grad else _empty(grad_out, out_dtype)
+    return grad_x, grad_w1, grad_b1, grad_w2, g1_col, g1_col_s, g2_col, g2_col_s
 
 
 @torch.library.custom_op("primus_turbo::mlp_fp6_fwd_impl", mutates_args=(), device_types="cuda")
@@ -367,11 +369,7 @@ def _mlp_fp6_fwd_impl_fake(
     )
 
 
-@torch.library.custom_op(
-    "primus_turbo::mlp_fp6_bwd_impl",
-    mutates_args=("w1_main_grad", "w2_main_grad", "b1_main_grad"),
-    device_types="cuda",
-)
+@torch.library.custom_op("primus_turbo::mlp_fp6_bwd_impl", mutates_args=(), device_types="cuda")
 def mlp_fp6_bwd_impl(
     grad_out: torch.Tensor,
     y1: torch.Tensor,
@@ -389,26 +387,29 @@ def mlp_fp6_bwd_impl(
     k: int,
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
-    w1_main_grad: Optional[torch.Tensor] = None,
-    w2_main_grad: Optional[torch.Tensor] = None,
-    b1_main_grad: Optional[torch.Tensor] = None,
-    w1_overwrite: Optional[bool] = False,
-    w2_overwrite: Optional[bool] = False,
-    b1_overwrite: Optional[bool] = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    w1_to_main_grad: bool = False,
+    w2_to_main_grad: bool = False,
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
     """Backward of ``mlp_fp6_fwd_impl`` from ``grad_out [M, H]`` (bf16, contiguous) and what the forward saved.
-    Returns ``(grad_x [M, K], grad_w1 [F, K], grad_b1 [F], grad_w2 [H, F])``; ``grad_b1`` is empty unless
-    ``want_b1_grad``, in which case it is the column sum of fc1's output gradient, from the fused packer's fp32
-    partials (a different summation order than an eager reduction). ``k`` is the input width (the blobs carry no
-    shape).
+    Returns ``(grad_x [M, K], grad_w1 [F, K], grad_b1 [F], grad_w2 [H, F], g1_col, g1_col_s, g2_col, g2_col_s)``;
+    ``grad_b1`` is empty unless ``want_b1_grad``, in which case it is the column sum of fc1's output gradient, from
+    the fused packer's fp32 partials (a different summation order than an eager reduction). ``k`` is the input width
+    (the blobs carry no shape).
 
-    ``w1_main_grad [F, K]``, ``w2_main_grad [H, F]`` and ``b1_main_grad [F]`` (each bf16 or fp32, optional) take that
-    gradient in place of the return value, which is then an empty tensor. The buffer is added into (``add_`` of the
-    bf16 gradient) or, with its ``*_overwrite`` flag, stored with beta = 0 and reported to ``core.grad_ownership``:
-    that replaces what the buffer held, so the caller sets it only for a bf16 buffer ``gemm_fp6_out_impl`` can write
-    (a contiguous one, 16-byte aligned off AITER's layout) that has no other contribution this step. ``None`` stores
-    when the buffer allows it (``_can_store``, asked here at runtime) and adds otherwise.
-    ``b1_main_grad`` is used only with ``want_b1_grad``."""
+    It mutates nothing. With ``w1_to_main_grad`` (``w2_to_main_grad``) the weight's gradient is not computed: its
+    return value is empty, and the packs of the output gradient that the wgrad GEMM reads (``g1_col, g1_col_s`` for
+    w1, ``g2_col, g2_col_s`` for w2; ``x_col`` / ``a_col`` and their scales are what the caller saved) are returned
+    for ``mlp_fp6_wgrad_into_``, which runs that GEMM into the weight's ``main_grad``. The packs of a weight that is
+    not sent there are empty."""
     return _mlp_fp6_bwd(
         grad_out,
         y1,
@@ -426,12 +427,8 @@ def mlp_fp6_bwd_impl(
         k,
         want_b1_grad,
         default_backend,
-        w1_main_grad,
-        w2_main_grad,
-        b1_main_grad,
-        w1_overwrite,
-        w2_overwrite,
-        b1_overwrite,
+        w1_to_main_grad,
+        w2_to_main_grad,
     )
 
 
@@ -453,19 +450,94 @@ def _mlp_fp6_bwd_impl_fake(
     k: int,
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
-    w1_main_grad: Optional[torch.Tensor] = None,
-    w2_main_grad: Optional[torch.Tensor] = None,
-    b1_main_grad: Optional[torch.Tensor] = None,
-    w1_overwrite: Optional[bool] = False,
-    w2_overwrite: Optional[bool] = False,
-    b1_overwrite: Optional[bool] = False,
+    w1_to_main_grad: bool = False,
+    w2_to_main_grad: bool = False,
 ):
     m, f = y1.shape
     h = grad_out.shape[1]
-    # A gradient whose buffer was given is empty, as in the body.
+    r1, r2 = _roles(fc1_layouts), _roles(fc2_layouts)
+
+    def packs(on: bool, rows: int, layout: str):
+        if not on:
+            return grad_out.new_empty((0,), dtype=torch.uint8), grad_out.new_empty((0,), dtype=torch.uint8)
+        packed, scale = mxfp6_pack_sizes(rows, m, layout)
+        return grad_out.new_empty((packed,), dtype=torch.uint8), grad_out.new_empty(
+            (scale,), dtype=torch.uint8
+        )
+
+    # A gradient sent to a buffer is empty and its packs are returned, as in the body.
     return (
         grad_out.new_empty((m, k)),
-        grad_out.new_empty((0,) if w1_main_grad is not None else (f, k)),
-        grad_out.new_empty((f,) if want_b1_grad and b1_main_grad is None else (0,)),
-        grad_out.new_empty((0,) if w2_main_grad is not None else (h, f)),
+        grad_out.new_empty((0,) if w1_to_main_grad else (f, k)),
+        grad_out.new_empty((f,) if want_b1_grad else (0,)),
+        grad_out.new_empty((0,) if w2_to_main_grad else (h, f)),
+        *packs(w1_to_main_grad, f, r1.g_m),
+        *packs(w2_to_main_grad, h, r2.g_m),
     )
+
+
+@torch.library.custom_op(
+    "primus_turbo::mlp_fp6_wgrad_into_", mutates_args=("main_grad",), device_types="cuda"
+)
+def mlp_fp6_wgrad_into_(
+    g_col: torch.Tensor,
+    g_col_s: torch.Tensor,
+    a_col: torch.Tensor,
+    a_col_s: torch.Tensor,
+    main_grad: torch.Tensor,
+    n: int,
+    k: int,
+    m: int,
+    layout: str,
+    default_backend: Optional[int] = None,
+    overwrite: Optional[bool] = False,
+) -> None:
+    """A weight gradient ``[N, K] = g^T @ a`` from the packs contracting M (``mlp_fp6_bwd_impl``'s ``g*_col`` and the
+    forward's ``x_col`` / ``a_col``), written into ``main_grad [N, K]``: with ``overwrite`` stored with beta = 0 and
+    reported to ``core.grad_ownership`` (what the buffer held is replaced, so the caller sets it only for a bf16 buffer
+    ``gemm_fp6_out_impl`` can write -- contiguous, 16-byte aligned off AITER's layout -- that has no other contribution
+    this step), otherwise added into it (``add_`` of the bf16 gradient). ``overwrite=None`` stores when the buffer
+    allows it (``_can_store``, asked here at runtime) and adds otherwise. ``layout``: the wgrad GEMM's, as for
+    ``gemm_fp6_impl``. It mutates this one buffer and nothing else (module docstring)."""
+    _wgrad_into(g_col, g_col_s, a_col, a_col_s, n, k, m, layout, default_backend, main_grad, overwrite)
+
+
+@mlp_fp6_wgrad_into_.register_fake
+def _mlp_fp6_wgrad_into_fake(
+    g_col: torch.Tensor,
+    g_col_s: torch.Tensor,
+    a_col: torch.Tensor,
+    a_col_s: torch.Tensor,
+    main_grad: torch.Tensor,
+    n: int,
+    k: int,
+    m: int,
+    layout: str,
+    default_backend: Optional[int] = None,
+    overwrite: Optional[bool] = False,
+) -> None:
+    return None
+
+
+@torch.library.custom_op(
+    "primus_turbo::mlp_fp6_bgrad_into_", mutates_args=("main_grad",), device_types="cuda"
+)
+def mlp_fp6_bgrad_into_(
+    grad_b1: torch.Tensor,
+    main_grad: torch.Tensor,
+    overwrite: Optional[bool] = False,
+) -> None:
+    """fc1's bias gradient ``grad_b1 [F]`` (``mlp_fp6_bwd_impl``'s third result) written into ``main_grad [F]``: with
+    ``overwrite`` copied in and reported to ``core.grad_ownership``, otherwise added into it. ``overwrite=None`` stores
+    when the buffer allows it (``_can_store``, asked here at runtime) and adds otherwise. It mutates this one buffer
+    and nothing else (module docstring)."""
+    _bgrad_into(grad_b1, main_grad, overwrite)
+
+
+@mlp_fp6_bgrad_into_.register_fake
+def _mlp_fp6_bgrad_into_fake(
+    grad_b1: torch.Tensor,
+    main_grad: torch.Tensor,
+    overwrite: Optional[bool] = False,
+) -> None:
+    return None
