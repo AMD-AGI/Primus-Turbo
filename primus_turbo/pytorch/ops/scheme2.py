@@ -483,7 +483,8 @@ def _hash_bit(idx, k):
 def _xor_kernel(x_ptr, y_ptr, R, C, stride_x, stride_y, nr, map_ptr, key_r, key_c, mask_val, alt_div, glob,
                 gglob_ptr, HAS_GGLOB: tl.constexpr,
                 HAS_ROW: tl.constexpr, HAS_COL: tl.constexpr, HAS_MAP: tl.constexpr, HAS_ALT: tl.constexpr,
-                BR: tl.constexpr, BC: tl.constexpr):
+                BR: tl.constexpr, BC: tl.constexpr, row0=0, col0=0):
+    # row0 / col0: hash index of the first row / column (a block of a larger GEMM output, e.g. one split output)
     pr = tl.program_id(0)
     pc = tl.program_id(1)
     rows = pr * BR + tl.arange(0, BR)
@@ -503,10 +504,10 @@ def _xor_kernel(x_ptr, y_ptr, R, C, stride_x, stride_y, nr, map_ptr, key_r, key_
             ri = tl.load(map_ptr + rows, mask=rm, other=-1)
             br = tl.where(ri >= 0, _hash_bit(tl.maximum(ri, 0), kr), 0)
         else:
-            br = _hash_bit(rows % nr, kr)
+            br = _hash_bit(rows % nr + row0, kr)
         flip = flip ^ br[:, None]
     if HAS_COL:
-        bc = _hash_bit(cols, kc)
+        bc = _hash_bit(cols + col0, kc)
         flip = flip ^ bc[None, :]
     m = rm[:, None] & cm[None, :]
     r64 = rows[:, None].to(tl.int64)
@@ -515,14 +516,16 @@ def _xor_kernel(x_ptr, y_ptr, R, C, stride_x, stride_y, nr, map_ptr, key_r, key_
     tl.store(y_ptr + r64 * stride_y + cols[None, :], v, mask=m)
 
 
-def _launch(x2, y2, nr, kr, kc, mask_val, has_row, has_col, row_map=None, alt_div=0, glob=0, gglob=None):
+def _launch(x2, y2, nr, kr, kc, mask_val, has_row, has_col, row_map=None, alt_div=0, glob=0, gglob=None, row0=0,
+            col0=0):
     R, C = x2.shape
     BR, BC = 32, 256
     grid = (triton.cdiv(R, BR), triton.cdiv(C, BC))
     _xor_kernel[grid](x2, y2, R, C, x2.stride(0), y2.stride(0), nr, row_map if row_map is not None else x2,
                       kr, kc, mask_val, max(alt_div, 1), int(glob), gglob if gglob is not None else x2,
                       HAS_GGLOB=gglob is not None, HAS_ROW=has_row, HAS_COL=has_col,
-                      HAS_MAP=row_map is not None, HAS_ALT=alt_div > 0, BR=BR, BC=BC, num_warps=4)
+                      HAS_MAP=row_map is not None, HAS_ALT=alt_div > 0, BR=BR, BC=BC, num_warps=4,
+                      row0=int(row0), col0=int(col0))
 
 
 def flip_rows(x8: torch.Tensor, k: int, row_dim: int, row_map=None, rows=True, alt=False) -> torch.Tensor:
@@ -543,9 +546,12 @@ def flip_rows(x8: torch.Tensor, k: int, row_dim: int, row_map=None, rows=True, a
     return y
 
 
-def unsign_(out: torch.Tensor, k_rows: int, k_cols: int, rows=True, glob=0, gglob=None) -> torch.Tensor:
+def unsign_(out: torch.Tensor, k_rows: int, k_cols: int, rows=True, glob=0, gglob=None, row0=0,
+            col0=0) -> torch.Tensor:
     """out[..., m, n] *= glob_sign * r_m r_n in place (sign-bit XOR, exact). out [M, N] (row stride arbitrary,
-    unit column stride) or contiguous [G, M, N] (same r_m / r_n for every g)."""
+    unit column stride) or contiguous [G, M, N] (same r_m / r_n for every g). row0 / col0 (2D only): out is the
+    block of a larger GEMM output starting at row row0, column col0 (hash indices m + row0, n + col0)."""
+    assert (row0 == 0 and col0 == 0) or out.dim() == 2, (row0, col0, out.shape)
     if NEG_NO_UNSIGN:
         return out
     assert out.element_size() in (2, 4) and out.stride(-1) == 1, (out.dtype, out.stride())
@@ -561,7 +567,7 @@ def unsign_(out: torch.Tensor, k_rows: int, k_cols: int, rows=True, glob=0, gglo
     if gglob is not None:
         assert out.dim() == 3 and gglob.numel() == out.shape[0] and gglob.dtype == torch.int32
     if o2.numel() and (rows or glob or gglob is not None):
-        _launch(o2, o2, nr, k_rows, k_cols, mv, rows, rows, glob=glob, gglob=gglob)
+        _launch(o2, o2, nr, k_rows, k_cols, mv, rows, rows, glob=glob, gglob=gglob, row0=row0, col0=col0)
     return out
 
 
@@ -595,14 +601,14 @@ def dense_flip_b(b, c, rows=None):
     return flip_rows(b, key(c, "B"), 0) if rows else b
 
 
-def dense_unsign_(res, c, K, rows=None, alt=None):
+def dense_unsign_(res, c, K, rows=None, alt=None, row0=0, col0=0):
     rows = DENSE_ROWS if rows is None else rows
     alt = DENSE_ALT if alt is None else alt
     glob = 0
     if alt:
         assert K % P == 0, K
         glob = 0 if NEG_NO_EPI_SIGN else (K // P - 1) & 1
-    return unsign_(res, key(c, "A"), key(c, "B"), rows=rows, glob=glob)
+    return unsign_(res, key(c, "A"), key(c, "B"), rows=rows, glob=glob, row0=row0, col0=col0)
 
 
 def i32(k: int) -> int:
@@ -622,39 +628,117 @@ def dense_nb(c, K, rows, alt):
                 NB_ALT=int(bool(alt)), NB_OUT=int(out))
 
 
-def dense_gemm(raw_fn, a, b, ap, bp, out_dtype, c, rows=None, alt=None, out=None, fused=None):
+def acc_mode(accumulate) -> int:
+    """beta-1 epilogue mode of a dense GEMM call: 0 = none, 1 = fp32 add + one rounding, 2 = product rounded to C's
+    dtype first (torch's add of two tensors of C's dtype)."""
+    return 2 if (not isinstance(accumulate, bool) and accumulate == 2) else int(bool(accumulate))
+
+
+def acc_add_(out, prod, mode):
+    """out <- out + prod with the rounding of the kernel's beta-1 epilogue (reference of the fused epilogue): mode 1:
+    prod fp32, out + prod in fp32, one rounding into out's dtype; mode 2: prod already rounded to out's dtype."""
+    if mode == 2 or out.dtype == torch.float32:
+        assert prod.dtype == (out.dtype if mode == 2 else torch.float32), (mode, out.dtype, prod.dtype)
+        out.add_(prod)
+    else:
+        assert mode == 1 and prod.dtype == torch.float32, (mode, prod.dtype)
+        out.copy_(out.float().add_(prod))
+    return out
+
+
+def _fused_operands(a, b, c, rows, alt):
+    """Fused path: kernel arguments of call c and the operands carrying the producer signs (exact re-sign when the
+    producer's tags do not match, counted in PRE_STATS)."""
+    nb = dense_nb(c, a.shape[1], rows, alt)
+    pre = PRESIGNED[0]
+    PRESIGNED[0] = None
+    if pre is not None or not INKERNEL:  # operands signed by the producer (or re-signed here), output sign in the epilogue
+        pa, pb = pre if pre is not None else (None, None)
+        a = resign(a, pa, tag(key(c, "A"), rows, alt))
+        b = resign(b, pb, tag(key(c, "B"), rows, False))
+        nb["NB_OPS"] = 0
+    return a, b, nb
+
+
+def dense_gemm(raw_fn, a, b, ap, bp, out_dtype, c, rows=None, alt=None, out=None, fused=None, accumulate=False):
     """One dense dsv4up GEMM with the given scheme pieces (default: the active scheme). fused (default FUSED): signs
-    inside the kernel (raw_fn must accept nb=)."""
+    inside the kernel (raw_fn must accept nb=). accumulate (1 / 2, see acc_mode): out += the unsigned product; fused:
+    the kernel unsigns its fp32 accumulator before the old C is added; unfused (reference): the product goes to a
+    fresh buffer (fp32 for mode 1), is unsigned and then added with acc_add_ (same bits)."""
     global CNEG_NOW
     alt = DENSE_ALT if alt is None else alt
     fused = FUSED if fused is None else fused
+    mode = acc_mode(accumulate)
+    assert not mode or out is not None, "accumulate needs out"
     if fused:
         rows = DENSE_ROWS if rows is None else rows
         if not (rows or alt):
             with raw():
-                return raw_fn(a, b, ap, bp, out_dtype, out=out)
-        nb = dense_nb(c, a.shape[1], rows, alt)
-        pre = PRESIGNED[0]
-        PRESIGNED[0] = None
-        if pre is not None or not INKERNEL:  # operands signed by the producer (or re-signed here), output sign in the epilogue
-            pa, pb = pre if pre is not None else (None, None)
-            a = resign(a, pa, tag(key(c, "A"), rows, alt))
-            b = resign(b, pb, tag(key(c, "B"), rows, False))
-            nb["NB_OPS"] = 0
+                return raw_fn(a, b, ap, bp, out_dtype, out=out, accumulate=accumulate)
+        a, b, nb = _fused_operands(a, b, c, rows, alt)
         CNEG_NOW = bool(alt)
         try:
             with raw():
-                res = raw_fn(a, b, ap, bp, out_dtype, out=out, nb=nb)
+                res = raw_fn(a, b, ap, bp, out_dtype, out=out, nb=nb, accumulate=accumulate)
         finally:
             CNEG_NOW = False
         return res
     CNEG_NOW = bool(alt)
     try:
         with raw():
-            res = raw_fn(dense_flip_a(a, c, rows, alt), dense_flip_b(b, c, rows), ap, bp, out_dtype, out=out)
+            fa, fb = dense_flip_a(a, c, rows, alt), dense_flip_b(b, c, rows)
+            if mode:
+                prod = raw_fn(fa, fb, ap, bp, torch.float32 if mode == 1 else out.dtype)
+            else:
+                res = raw_fn(fa, fb, ap, bp, out_dtype, out=out)
     finally:
         CNEG_NOW = False
+    if mode:
+        return acc_add_(out, dense_unsign_(prod, c, a.shape[1], rows, alt), mode)
     return dense_unsign_(res, c, a.shape[1], rows, alt)
+
+
+def dense_gemm_split(raw_fn, a, b, ap, bp, out0, out1, axis, c, rows=None, alt=None, fused=None, accumulate=False):
+    """dense_gemm for the split-output GEMM (raw_fn = gemm_nt_split's raw launcher): C = A . B^T stored as out0 /
+    out1 (axis "n": columns [0, s0) / [s0, N); "m": rows). The output sign is indexed by C's rows / columns, so the
+    unfused reference unsigns out1 with the offset s0."""
+    global CNEG_NOW
+    alt = DENSE_ALT if alt is None else alt
+    rows = DENSE_ROWS if rows is None else rows
+    fused = FUSED if fused is None else fused
+    mode = acc_mode(accumulate)
+    if fused:
+        if not (rows or alt):
+            with raw():
+                return raw_fn(a, b, ap, bp, out0, out1, axis, accumulate=accumulate)
+        a, b, nb = _fused_operands(a, b, c, rows, alt)
+        CNEG_NOW = bool(alt)
+        try:
+            with raw():
+                return raw_fn(a, b, ap, bp, out0, out1, axis, accumulate=accumulate, nb=nb)
+        finally:
+            CNEG_NOW = False
+    s0 = out0.shape[1] if axis == "n" else out0.shape[0]
+    CNEG_NOW = bool(alt)
+    try:
+        with raw():
+            fa, fb = dense_flip_a(a, c, rows, alt), dense_flip_b(b, c, rows)
+            if mode:
+                tdt = torch.float32 if mode == 1 else out0.dtype
+                t0 = torch.empty(out0.shape, dtype=tdt, device=out0.device)
+                t1 = torch.empty(out1.shape, dtype=tdt, device=out1.device)
+            else:
+                t0, t1 = out0, out1
+            raw_fn(fa, fb, ap, bp, t0, t1, axis)
+    finally:
+        CNEG_NOW = False
+    K = a.shape[1]
+    dense_unsign_(t0, c, K, rows, alt)
+    dense_unsign_(t1, c, K, rows, alt, row0=s0 if axis == "m" else 0, col0=s0 if axis == "n" else 0)
+    if mode:
+        acc_add_(out0, t0, mode)
+        acc_add_(out1, t1, mode)
+    return out0, out1
 
 
 # ------------------------------------------------------------------ grouped (Triton MX) launches
@@ -945,7 +1029,8 @@ _WMMA = _re.compile(r"(call <8 x float> @llvm\.amdgcn\.wmma\.(?:scale\.)?f32\.16
                     r"[^(]*\((?:i32 \d+, )?<16 x i32> [^,]+, (?:i32 \d+, )?<16 x i32> [^,]+, )i16 (\d+), ")
 CNEG_STATS = {"kernels": 0, "wmma": 0, "already": 0, "plain_kernels": 0, "plain_wmma": 0}
 ASM = {}  # variant (0 / 1) -> last amdgcn text of a dsv4up compile (for the ISA check)
-CNEG_KERNELS = ("dsv4up_gemm_kernel", "_grouped_mxfp8_persistent_gemm_kernel", "_grouped_mxfp8_variable_k_gemm_kernel")
+CNEG_KERNELS = ("dsv4up_gemm_kernel", "dsv4up_split_kernel", "dsv4s_gemm_kernel", "_grouped_mxfp8_persistent_gemm_kernel",
+                "_grouped_mxfp8_variable_k_gemm_kernel")
 
 
 def _cneg(ll: str) -> str:
@@ -1003,7 +1088,7 @@ if DENSE_ALT or os.environ.get("NUMBUG_CNEG_HOOK", "0") == "1":
     # shared with the other Turbo IR transforms (dsv4up lockstep): one Triton stages hook applies all of them
     from primus_turbo import triton_stage_hooks as _tsh
 
-    _tsh.register_llir("numbug_cneg_all_v3", _cneg)
+    _tsh.register_llir("numbug_cneg_all_v4", _cneg)  # v4: + dsv4up_split_kernel, dsv4s_gemm_kernel
     _tsh.register_amdgcn("numbug_asm_tap", _asm_tap)
 
 

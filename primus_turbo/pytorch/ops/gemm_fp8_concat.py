@@ -622,7 +622,12 @@ class FP8GemmBlockConcatNFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, config, fuse_patterns, *weights):
         from primus_turbo.pytorch.kernels.gemm import gemm_fp8_gluon_gfx1250_impl
+        from primus_turbo.pytorch.ops import scheme2 as _s2
         from primus_turbo.pytorch.ops.gemm_fp8 import _get_fp8_dtype
+
+        # Sign schemes / GEMM coverage counting: the block-FP8 (1x128 / 128x128) recipe is not instrumented (its
+        # quantizers write no producer signs and the ops declare no GEMM types), so this op refuses to run.
+        _s2.guard("gemm_fp8_block_concat_n", always=True)
 
         a_dtype = _get_fp8_dtype(config.format, True)
         assert a_dtype == torch.float8_e4m3fn
