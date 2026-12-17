@@ -3358,7 +3358,7 @@ def _mxfp4_swizzle_candidates(M, N, K):
 # drift, so it is what the timing can actually resolve between two swizzles.
 _MXFP4_SWZ_MARGIN = 1.005
 # The dense GEMM's phase barrier drains every LDS read (lgkmcnt(0)). A non-zero value leaves the phase's
-# last refill reads in flight past the barrier. The next phase's MFMAs read those registers about 9 MFMAs
+# last refill reads in flight past the barrier. The next phase's MFMAs read those registers 9 to 15 MFMAs
 # later with no wait, and the next phase's LDS-DMA rewrites the bytes they read, so only latency orders them.
 _MXFP4_DENSE_ELGK = 0
 _GEMM_MXFP4 = Op("gemm_mxfp4", compile=_ONCE)
@@ -3373,7 +3373,8 @@ def _pick_mxfp4(key, M, N, K, prepacked, launch_of, ops, out, beta_is_one):
     """The beta=0 Entry for this call, ``launch_of(cfg)`` building a config's launch. Its config
     (group_m, group_n, num_xcds, wlv, elgk, taccw, coop): a quick timed sweep over
     ``_mxfp4_swizzle_candidates`` on the real operands, then the epilogue twins
-    against its winner. Untuned it is the static heuristic at the default pipe depth, twins off.
+    against its winner. Untuned it is the static heuristic at pipe depth 10 with the full LDS drain
+    (``_MXFP4_DENSE_ELGK``), twins off.
 
     The swizzle only remaps which workgroup computes which output tile, so every candidate is
     bit-identical -- we are purely chasing L2 residency / tail balance. Prepacked scales skip the
