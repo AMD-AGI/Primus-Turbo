@@ -47,6 +47,15 @@ ON = SCHEME != ""
 DENSE_ROWS = SCHEME in ("s2", "s3")  # random row signs r_m, r_n
 DENSE_ALT = SCHEME in ("s1", "s3", "s4")   # sigma(k//128) on A + C-neg on every WMMA
 TILE = SCHEME == "s4"                # Scheme 4: random sign per kernel output tile, in the GEMM main loop
+# NUMBUG_S4_GRAN: granularity of the Scheme 4 sign sigma (main-loop method in every mode).
+#   tile (default): one sigma per program tile, keyed by the tile coordinates (NB_TS=1);
+#   call: one sigma per GEMM launch (the kernels' NB_TS=3: sigma from the launch key and the device seed only);
+#   step: one sigma per training step for every Scheme 4 GEMM (NB_TS=3 under the call-independent key ts_key(.)).
+# call / step: dense dsv4up / dsv4up_split / dsv4s only; the grouped kernels raise (tile only).
+GRAN = os.environ.get("NUMBUG_S4_GRAN", "tile")
+if GRAN not in ("tile", "call", "step"):
+    raise ValueError(f"NUMBUG_S4_GRAN={GRAN!r}: expected tile, call or step")
+TS_MODE = 1 if GRAN == "tile" else 3
 GROUPED_ROWS = DENSE_ROWS
 GROUPED_ALT = DENSE_ALT
 P = 128                              # alternation period = K of one v_wmma_scale_f32_16x16x128_f8f6f4
@@ -326,6 +335,13 @@ def key(call: int, side: str, weight=None) -> int:
     return k
 
 
+def ts_key(call: int) -> int:
+    """Scheme 4 sigma key of GEMM call `call` (XORed with the device seed in-kernel): key(call, "A"); in step mode
+    (NUMBUG_S4_GRAN=step) the call-independent key(-1, "A") (per step and DP rank), so every GEMM of a step draws
+    the same sigma."""
+    return key(-1 if GRAN == "step" else call, "A")
+
+
 def bits(n: int, call: int, side: str, device) -> torch.Tensor:
     """Reference (torch) version of the in-kernel hash: n bits (int64 0/1), 1 = negate."""
     return bits_k(n, key(call, side), device)
@@ -591,7 +607,8 @@ def record(kind, gtype, backend, M, N, K, rows, alt, call=None, nA=None, nB=None
             r["kblocks"] = int(K) // P
         if TILE and alt:  # Scheme 4: the tile-sign key (sigma = tile_bits(.., key ^ device seed)) of this call
             r["tile"] = True
-            r["tile_key"] = key(call, "A")
+            r["tile_key"] = ts_key(call)
+            r["gran"] = GRAN
         if rows:
             r["A"] = _vec_info(nA, key(call, "A"), dev)
             r["B"] = _vec_info(nB, key(call, "B"), dev)
@@ -874,7 +891,7 @@ def dense_nb(c, K, rows, alt, ts=False, dev=None):
                                f"rows={rows})")
         if TILE:
             _s4_launch("dense GEMM")
-        nb.update(NB_TS=1, NB_OPS=1, nb_seed_ptr=dseed(dev))
+        nb.update(NB_TS=TS_MODE, NB_OPS=1, nb_seed_ptr=dseed(dev), nb_key_a=i32(ts_key(c)))
     return nb
 
 
@@ -1251,6 +1268,8 @@ def fused_kernel_args(name, K=None, beta_is_one=False):
     kw = dict(nb_key_a=f["ka"], nb_key_b=f["kb"], NB_ROWS=int(f["rows"]), NB_ALT=int(f["alt"]), NB_OUT=int(f["out"]),
               NB_OPS=int(f.get("ops", 1)))
     if f.get("ts"):  # Scheme 4: tile sign under key ^ device seed
+        if GRAN != "tile":
+            raise RuntimeError(f"numbug: NUMBUG_S4_GRAN={GRAN}: the grouped Scheme 4 kernels support tile mode only")
         if TILE:
             _s4_launch(name)
         kw.update(NB_TS=1, nb_seed_ptr=dseed(torch.device("cuda", torch.cuda.current_device())))
@@ -1663,7 +1682,7 @@ def provenance() -> dict:
                     evict_safe=os.environ.get("PRIMUS_TURBO_GEMM_EVICT_SAFE", "0") == "1",
                     cluster_min_ctas=os.environ.get("PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS"),
                     smalltile=os.environ.get("PRIMUS_TURBO_DSV4UP_SMALLTILE"))
-    tile["s4_gran"] = os.environ.get("NUMBUG_S4_GRAN", "tile")
+    tile["s4_gran"] = GRAN
     return dict(scheme=SCHEME or "plain", seed=SEED, key_version=KEY_VERSION, iteration=last_iteration(),
                 call=_state["call"], dseed=_state.get("dseed"), fused=bool(FUSED),
                 wkey="step" if WKEY_STEP else "call", dpkey=bool(DPKEY), dp_rank=DP_RANK[0], tile=tile,
