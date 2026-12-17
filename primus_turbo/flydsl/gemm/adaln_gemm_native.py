@@ -60,7 +60,8 @@ lane group ``g = lane // 16`` the K values ``[8g, 8g + 8)`` of the step):
 Configuration rule (``CUS`` compute units; the defaults, a ``cfg`` prefix overrides them for sweeps):
 
 * fwd: ``BN`` = the smallest multiple of 32 that divides N and keeps the grid ``N / BN`` within one workgroup per
-  CU; ``NT = BN / 32`` (4 waves); ``STG = min(4, stages that fit in 160 KiB)`` of ``SK`` 128; the K blocks start
+  CU (when none does, as for N 18432 on 64 CUs: the largest one <= 256 that divides N, a grid of more workgroups
+  than CUs); ``NT = BN / 32`` (4 waves); ``STG = min(4, stages that fit in 160 KiB)`` of ``SK`` 128; the K blocks start
   rotated per workgroup (hipBLASLt's StaggerU 8, stagger tile = ``BN``) when K is a multiple of 256 and the grid
   covers at least 3/4 of the CUs.
 * dgrad: ``S`` slices, at most one workgroup per CU: ``min(CUS // (K / 128), N / 1024)`` (slices of at least 8 blocks
@@ -128,11 +129,23 @@ _DEEP, _SHALLOW = 8, 4  # the dgrad's minimum slice depths, in 128-row blocks of
 
 
 def _fwd_rule(M, N, K, cus=CUS):
-    """(the default forward config, the stagger tile: 0 = none) for (M, N, K) on ``cus`` CUs."""
+    """(the default forward config, the stagger tile: 0 = none) for (M, N, K) on ``cus`` CUs.
+
+    ``BN`` is the smallest multiple of 32 (<= 256) that divides N and keeps the grid within one workgroup per CU.
+    When no such ``BN`` exists (N / 256 > ``cus``, e.g. N 18432 on a 64-CU compute partition) it is the largest
+    multiple of 32 (<= 256) that divides N and fits two LDS stages: the grid then has more workgroups than CUs,
+    which the kernels allow (one workgroup per ``BN`` columns, no persistence or CU-count assumption)."""
+    mp = _mp(M)
+
+    def fits(b):  # N tiles by b, and at least 2 LDS stages fit
+        return N % b == 0 and _LDS_MAX // ((b + mp) * 2 * _SK) >= 2
+
     bn = next((b for b in range(32, 257, 32) if N % b == 0 and N // b <= cus), None)
     if bn is None:
+        bn = next((b for b in range(256, 31, -32) if fits(b)), None)
+    if bn is None:
         raise ValueError(f"adaln native fwd: no column block for N {N} on {cus} CUs")
-    stg = min(4, _LDS_MAX // ((bn + _mp(M)) * 2 * _SK))
+    stg = min(4, _LDS_MAX // ((bn + mp) * 2 * _SK))
     stagger = bn if K % 256 == 0 and 4 * (N // bn) >= 3 * cus else 0
     return (bn, bn // 32, 0, 0, 0, stg, _SK), stagger
 

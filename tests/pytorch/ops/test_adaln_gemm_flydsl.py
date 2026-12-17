@@ -140,6 +140,71 @@ def test_config_rule():
     assert NAT._fwd_rule(32, 18432, K, 128)[0][0] == 192
 
 
+def _legacy_fwd_rule(M, N, K, cus):
+    """The rule before the small-CU fallback (no fallback: a ValueError when the grid cannot fit the CUs)."""
+    from primus_turbo.flydsl.gemm import adaln_gemm_native as NAT
+
+    bn = next((b for b in range(32, 257, 32) if N % b == 0 and N // b <= cus), None)
+    if bn is None:
+        raise ValueError(f"adaln native fwd: no column block for N {N} on {cus} CUs")
+    stg = min(4, NAT._LDS_MAX // ((bn + NAT._mp(M)) * 2 * NAT._SK))
+    stagger = bn if K % 256 == 0 and 4 * (N // bn) >= 3 * cus else 0
+    return (bn, bn // 32, 0, 0, 0, stg, NAT._SK), stagger
+
+
+def test_fwd_rule_256_cus_unchanged():
+    """On 256 CUs the rule is the one the kernels were tuned with: every shape the family takes, M 8..64."""
+    from primus_turbo.flydsl.gemm import adaln_gemm_native as NAT
+
+    shapes = WORKLOADS + [(k, n) for k in (512, 5120) for n in (3072, 30720)]
+    for k, n in shapes:
+        for m in (8, 16, 32, 64):
+            assert NAT._fwd_rule(m, n, k, 256) == _legacy_fwd_rule(m, n, k, 256)
+
+
+@pytest.mark.parametrize("cus", [64, 128])
+def test_fwd_rule_fewer_cus(cus):
+    """A device with fewer CUs than the grid wants (a 64-CU compute partition): the rule never raises for a shape
+    ``adaln_gemm_supported`` takes, gives a ``BN`` that tiles N and a configuration ``_fwd_cfg`` accepts; the grid
+    stays within the CUs whenever some ``BN`` allows it, and otherwise ``BN`` is the largest one possible."""
+    from primus_turbo.flydsl.gemm import adaln_gemm_native as NAT
+
+    shapes = WORKLOADS + [(k, n) for k in (512, 5120) for n in (3072, 30720)] + [(3072, 18432 - 256)]
+    for k, n in shapes:
+        for m in (1, 8, 16, 32, 33, 64):
+            cfg, st = NAT._fwd_rule(m, n, k, cus)
+            assert NAT._fwd_cfg(m, n, k, None, cus) == cfg
+            bn, nt, _, _, _, stg, sk = cfg
+            assert 32 <= bn <= 256 and bn % 32 == 0 and n % bn == 0 and nt == bn // 32
+            assert 2 <= stg <= 4 and stg * (bn + NAT._mp(m)) * 2 * sk <= 160 * 1024
+            assert st in (0, bn) and (not st or k % 256 == 0)
+            if n // 256 <= cus:  # the grid can fit: the old rule applies unchanged
+                assert n // bn <= cus
+                assert (cfg, st) == _legacy_fwd_rule(m, n, k, cus)
+            else:  # it cannot: the largest block
+                assert bn == 256
+            if st:
+                assert 4 * (n // bn) >= 3 * cus  # the stagger only where the grid covers 3/4 of the CUs
+    if cus == 64:  # N 18432: 288 columns would be needed; 256 gives 72 workgroups
+        assert NAT._fwd_rule(32, 18432, K, 64) == ((256, 8, 0, 0, 0, 2, 128), 256)
+        assert NAT._fwd_rule(64, 18432, K, 64)[0][0] == 256
+
+
+def test_rules_agree_with_supported():
+    """Every shape ``adaln_gemm_supported`` accepts has a forward configuration and a dgrad split on small devices."""
+    from primus_turbo.flydsl.gemm import adaln_gemm_native as NAT
+
+    for cus in (64, 128, 256):
+        for k in range(512, 5121, 128):
+            for n in range(256, 30721 + 1, 256):
+                for m in (1, 32, 33, 64):
+                    if A.adaln_gemm_supported("fwd", m, n, k):
+                        assert NAT._fwd_cfg(m, n, k, None, cus)[0] <= 256
+                    if A.adaln_gemm_supported("dgrad", m, n, k):
+                        s = NAT._dgrad_splits(m, n, k, cus)
+                        assert 1 <= s and (k // 128) * s <= cus
+
+
 # ── gfx950 ────────────────────────────────────────────────────────────────────
 
 
@@ -448,3 +513,44 @@ def test_native_dgrad_graph_replay(N, fused):
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(out.view(torch.int16), eager.view(torch.int16))
+
+
+@gpu
+@pytest.mark.parametrize("M", [32, 64])
+@pytest.mark.parametrize("k", [2432, 3072])
+def test_fwd_small_cu_fallback_on_this_device(monkeypatch, k, M):
+    """The forward block the rule picks for a 64-CU partition (N 18432: BN 256, 72 workgroups, more than the CUs of
+    a 64-CU device) launches and is as accurate as torch's GEMM. Without the K-block stagger (K not a multiple of
+    256) BN does not change the summation order, so the output equals the default configuration's bit for bit;
+    with it the rotation is per BN-column tile, so only the accuracy is compared."""
+    from primus_turbo.flydsl.gemm import adaln_gemm_native as NAT
+
+    N = 18432
+    x, w, bias, dy = _operands(N, 5 * N + k + M, M, k)
+    default, gold = _run("fwd", N, x, w, bias, dy)
+    monkeypatch.setattr(NAT, "_cus", lambda device: 64)
+    cfg, st = NAT._fwd_rule(M, N, k, 64)
+    assert cfg[0] == 256 and bool(st) == (k % 256 == 0)
+    assert NAT._fwd_rule(M, N, k)[0][0] != 256  # the default (256 CUs) differs
+    out = A.adaln_fwd(x, w, bias, torch.empty_like(default))
+    torch.cuda.synchronize()
+    ref = torch.addmm(bias, x, w.T)
+    assert _rel_err(out, gold) <= 1.5 * _rel_err(ref, gold) + 1e-3
+    if not st:
+        assert torch.equal(out.view(torch.int16), default.view(torch.int16))
+    again = A.adaln_fwd(x, w, bias, torch.empty_like(default))
+    assert torch.equal(again.view(torch.int16), out.view(torch.int16))
+
+
+@gpu
+@pytest.mark.parametrize("N", [18432, 9216])
+def test_dgrad_small_cu_split_on_this_device(monkeypatch, N):
+    """The dgrad split for 64 CUs (smaller than on 256) launches and is as accurate as torch's GEMM."""
+    from primus_turbo.flydsl.gemm import adaln_gemm_native as NAT
+
+    x, w, bias, dy = _operands(N, 11 * N)
+    monkeypatch.setattr(NAT, "_cus", lambda device: 64)
+    assert NAT._dgrad_splits(32, N, K, 64) < NAT._dgrad_splits(32, N, K)
+    out, gold = _run("dgrad", N, x, w, bias, dy)
+    torch.cuda.synchronize()
+    assert _rel_err(out, gold) <= 1.5 * _rel_err(dy @ w, gold) + 1e-3
