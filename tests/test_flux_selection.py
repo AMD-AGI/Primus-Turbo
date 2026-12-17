@@ -58,8 +58,9 @@ for name, suffix in zip(modules, sys.argv[1:]):
     full = 'primus_turbo.flydsl.' + name
     m = importlib.import_module(full)
     assert m._implementation.__name__ == full + '_' + suffix, (name, suffix)
+    # The shims import the stock module as the fallback for names a fork lacks, so it may be loaded.
     assert not any(full + '_' + other in sys.modules
-                   for other in ('stock', 'flux', 'p3', 'pre_dual', 'v0', 'tuned')
+                   for other in ('flux', 'p3', 'pre_dual', 'v0', 'tuned')
                    if other != suffix), full
 importlib.import_module('primus_turbo.flydsl.attention.flash_attn_bwd')
 importlib.import_module('primus_turbo.flydsl.quantization.a6w4_quant')

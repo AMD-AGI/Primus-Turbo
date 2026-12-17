@@ -18,6 +18,7 @@ import torch
 
 pytest.importorskip("flydsl")
 
+from primus_turbo.common.flux import p3_enabled  # noqa: E402
 from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel_stock as G  # noqa: E402
 from primus_turbo.pytorch.core.low_precision import (  # noqa: E402
     Float4QuantConfig,
@@ -336,6 +337,10 @@ def test_gemm_fp4_contention_aware_config_same_bits(monkeypatch):
     ``allow_narrow_n_tile=False`` and changes no bit of the output or either gradient. The fwd
     shape is one the default launch narrows."""
     _require_gfx950()
+    if p3_enabled():
+        # The public op dispatches to the P3 fork's impl, which ignores allow_narrow_n_tile (its kernel has no
+        # narrow tile) and never reaches the stock impl this test spies on.
+        pytest.skip("the P3 fork's GEMM has no narrow-tile choice")
     from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager
     from primus_turbo.pytorch.ops.gemm_fp4 import gemm_fp4
 
