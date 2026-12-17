@@ -16,11 +16,15 @@ except ImportError as e:
     warnings.warn(f"Primus-Turbo can't support Async-TP - {e}")
 
 from .activation import *
+from .adaln_bsh import *
+from .adaln_gemm import *
 from .attention import *
 from .cross_entropy import cross_entropy
 from .deoscillation import *
+from .gated_residual import *
 from .gemm import *
 from .gemm_fp4 import *
+from .gemm_fp6 import *
 from .gemm_fp8 import *
 from .grouped_gemm import *
 from .grouped_gemm_fp4 import *

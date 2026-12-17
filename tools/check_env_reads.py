@@ -58,6 +58,7 @@ THIRD_PARTY_PREFIXES = (
 )
 THIRD_PARTY_NAMES = frozenset(
     {
+        "HSA_ENABLE_SDMA",  # ROCr: 0 makes its copies run as kernels instead of on the SDMA engines
         "RANK",  # set by torchrun and other launchers
         "ROCM_PATH",
         "WORLD_SIZE",

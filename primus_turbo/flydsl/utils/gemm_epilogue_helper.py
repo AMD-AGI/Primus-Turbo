@@ -89,6 +89,11 @@ BAND_ROWS = MB  # rows staged per pass; one col-wise micro-block
 BAND_COLS = 64  # a wave's column span (N_TILES_B * 16)
 BAND_WORDS = BAND_COLS // 2  # two bf16 per i32
 LDS_WORDS_PER_WAVE = BAND_ROWS * BAND_WORDS
+# glu col-out tile staging (MXFP4DualQuantStore co_tile): per wave, 4 bands x 64 features x
+# 4 words (+4 pad) of fp4 and 4 x 64 scale words.
+GLU_CO_BAND_W = BAND_COLS * 4 + 4
+GLU_CO_WAVE_W = 4 * GLU_CO_BAND_W + 4 * BAND_COLS
+GLU_CO_LDS_WORDS = 4 * GLU_CO_WAVE_W
 
 
 def wait_lgkmcnt(n):
@@ -254,6 +259,13 @@ def _quad_max_i32(v):
     return v
 
 
+def _quad_bcast_i32(v, k):
+    """Lane ``k`` of each DPP quad's ``v``, in all four lanes of the quad."""
+    raw = _raw(v)
+    ctrl = k | (k << 2) | (k << 4) | (k << 6)
+    return fx.Int32(_res_of(rocdl.update_dpp(raw.type, _raw(fx.Int32(0)), raw, ctrl, 0xF, 0xF, True)))
+
+
 def _cvt_8_to_word(vf8, scale_native_f32, seed=None):
     """Eight f32 -> one i32 of eight fp4 nibbles.
 
@@ -261,21 +273,32 @@ def _cvt_8_to_word(vf8, scale_native_f32, seed=None):
     a quarter of a micro-block and so produces exactly one of its four words.
     """
     acc = fx.Int32(0)
-    for pair in range_constexpr(4):
-        i = 2 * pair
-        if seed is None:
-            acc = rocdl.cvt_scalef32_pk_fp4_f32(T.i32, acc, vf8[i], vf8[i + 1], scale_native_f32, pair)
-        else:
-            # The SR converter's dst_sel chaining corrupts the middle bytes, so each
-            # pair lands in byte 0 and is shifted into place -- same as the standalone
-            # quantiser, including the seed's one-bit realignment.
+    if seed is not None:
+        # The SR converter's dst_sel chaining corrupts the middle bytes, so each pair
+        # lands in byte 0 of its own dword (old = 0, dst_sel = 0) -- same as the
+        # standalone quantiser, including the seed's one-bit realignment -- and two
+        # byte permutes gather the four byte-0s into one word.
+        bs = []
+        for pair in range_constexpr(4):
+            i = 2 * pair
             src = _raw(
                 Vec.from_elements([fx.Float32(_raw(vf8[i])), fx.Float32(_raw(vf8[i + 1]))], fx.Float32)
             )
-            b = rocdl.cvt_scalef32_sr_pk_fp4_f32(
-                T.i32, _raw(fx.Int32(0)), src, _raw(seed << 1), scale_native_f32, 0
+            bs.append(
+                _raw(
+                    fx.Int32(
+                        rocdl.cvt_scalef32_sr_pk_fp4_f32(
+                            T.i32, _raw(fx.Int32(0)), src, _raw(seed << 1), scale_native_f32, 0
+                        )
+                    )
+                )
             )
-            acc = acc | ((fx.Int32(b) & 0xFF) << (pair * 8))
+        lo = rocdl.perm_b32(bs[1], bs[0], _raw(fx.Int32(0x0C0C0400)))
+        hi = rocdl.perm_b32(bs[3], bs[2], _raw(fx.Int32(0x04000C0C)))
+        return fx.Int32(rocdl.perm_b32(_raw(fx.Int32(hi)), _raw(fx.Int32(lo)), _raw(fx.Int32(0x07060100))))
+    for pair in range_constexpr(4):
+        i = 2 * pair
+        acc = rocdl.cvt_scalef32_pk_fp4_f32(T.i32, acc, vf8[i], vf8[i + 1], scale_native_f32, pair)
     return acc
 
 
@@ -349,9 +372,20 @@ class MXFP4DualQuantStore:
         row_sr=False,
         col_sr=False,
         sr_seed=None,
+        co_tile=False,
+        co_lds=None,
     ):
         self.n_cols = n_cols
         self.scale_rounding_bias = fx.Int32(scale_rounding_bias)
+        # co_tile: hold the col-wise blocks of all four bands in LDS at ``co_lds`` (a
+        # region of its own, GLU_CO_LDS_WORDS words; the grouped kernel passes the dead A
+        # pool) and write them back once per tile, across all four waves -- see flush_tile.
+        self.co_tile = co_tile
+        self.wave_id = wave_id
+        self._band = 0
+        if co_tile:
+            self.co_lds = co_lds
+            self.co_base = wave_id * fx.Int32(GLU_CO_WAVE_W)
         self.row_sr = row_sr
         self.col_sr = col_sr
         self.sr_seed = fx.Int32(0) if sr_seed is None else sr_seed
@@ -470,6 +504,26 @@ class MXFP4DualQuantStore:
             gcol = base_col + fx.Int32(2) * cw + fx.Int32(cpar)
             ok = gcol < fx.Int32(self.n_cols)
             sc_off = gcol * fx.Int32(self.col_sc_w) + mblk
+            if const_expr(self.co_tile):
+                nf = arith.bitcast(T.f32, native)
+                seed = _sr_hash((self.sr_seed ^ _SR_COL_SALT) ^ sc_off) if self.col_sr else None
+                words = [_cvt_8_to_word(vf[8 * w : 8 * w + 8], nf, seed) for w in range_constexpr(2)]
+                local = fx.Int32(2) * cw + fx.Int32(cpar)
+                o = (
+                    self.co_base
+                    + fx.Int32(self._band * GLU_CO_BAND_W)
+                    + local * fx.Int32(4)
+                    + half * fx.Int32(2)
+                )
+                _lds_store1(self.co_lds, o, words[0])
+                _lds_store1(self.co_lds, o + fx.Int32(1), words[1])
+                # Both lanes of the pair hold the block's scale; the same byte twice.
+                _lds_store1(
+                    self.co_lds,
+                    self.co_base + fx.Int32(4 * GLU_CO_BAND_W + self._band * 64) + local,
+                    biased & 0xFF,
+                )
+                continue
             # The same micro-block id the standalone quantiser seeds from, salted so
             # the two operands do not draw the same sequence for a block they share.
             seed = _sr_hash((self.sr_seed ^ _SR_COL_SALT) ^ sc_off) if self.col_sr else None
@@ -534,6 +588,54 @@ class MXFP4DualQuantStore:
         self._stage(rows, grow0, row_limit)
         self._store_colwise(base_col, pad_row0)
         self._store_rowwise(base_col, grow0, row_limit)
+        self._band += 1
+
+    def flush_tile(self, pad_row_tile, base_col_tile):
+        """Write back the tile's col-wise blocks: per feature 8 bands = 128 B of fp4
+        and 8 E8M0 bytes, one store each, from all four waves' staging."""
+        assert self.co_tile and self._band == 4
+        wait_lgkmcnt(0)
+        rocdl.s_barrier()  # every wave's col-out staging is down
+        w = self.wave_id
+        band8 = self.lane_id % fx.Int32(8)
+        g = band8 // fx.Int32(4)
+        b = band8 - g * fx.Int32(4)
+        cl = self.lane_id // fx.Int32(8)
+        mblk0 = pad_row_tile // fx.Int32(MB)
+        src_n = w // fx.Int32(2)  # the wave_n whose 64 features this wave writes
+        loc0 = (w % fx.Int32(2)) * fx.Int32(32)
+        src = (g * fx.Int32(2) + src_n) * fx.Int32(GLU_CO_WAVE_W) + b * fx.Int32(GLU_CO_BAND_W)
+        for it in range_constexpr(4):
+            local = loc0 + fx.Int32(it * 8) + cl
+            gcol = base_col_tile + src_n * fx.Int32(64) + local
+            _buffer_ops.buffer_store(
+                _lds_load_vec4(self.co_lds, src + local * fx.Int32(4)),
+                self.col_out,
+                gcol * fx.Int32(self.col_out_w) + (mblk0 + band8) * fx.Int32(4),
+                mask=gcol < fx.Int32(self.n_cols),
+                cache_modifier=_GLU_COL_AUX,
+            )
+        local = loc0 + self.lane_id % fx.Int32(32)
+        gcol = base_col_tile + src_n * fx.Int32(64) + local
+        words = []
+        for gg in range_constexpr(2):
+            sb = (fx.Int32(gg * 2) + src_n) * fx.Int32(GLU_CO_WAVE_W) + fx.Int32(4 * GLU_CO_BAND_W)
+            v = [
+                _raw(fx.Int32(_lds_load1(self.co_lds, sb + fx.Int32(bb * 64) + local)))
+                for bb in range_constexpr(4)
+            ]
+            lo = rocdl.perm_b32(v[1], v[0], _raw(fx.Int32(0x0C0C0400)))
+            hi = rocdl.perm_b32(v[3], v[2], _raw(fx.Int32(0x04000C0C)))
+            words.append(
+                fx.Int32(rocdl.perm_b32(_raw(fx.Int32(hi)), _raw(fx.Int32(lo)), _raw(fx.Int32(0x07060100))))
+            )
+        _buffer_ops.buffer_store(
+            Vec.from_elements(words, fx.Int32),
+            self.col_sc,
+            gcol * fx.Int32(self.col_sc_w) + mblk0,
+            mask=(gcol < fx.Int32(self.n_cols)) & (self.lane_id < fx.Int32(32)),
+            offset_is_bytes=True,
+        )
 
 
 DGLU_HALF_ROWS = 16  # the epilogue's sub-tile: half a col-wise micro-block
@@ -543,15 +645,24 @@ DGLU_COL_BAND = 256  # dg || du for one accumulator quadrant, 128 columns each
 # Col-wise micro-blocks held back before one coalesced write-back. A lane's block is
 # 16 bytes and COL_OUT is feature-major, so a lane storing its own block touches a
 # 64B write request per lane and fills a quarter of it. Consecutive bands are
-# consecutive micro-blocks of the same feature, hence adjacent in memory: staging
-# them and re-dealing the lanes so that ``DGLU_CO_BANDS`` of them leave in one store
-# is what turns those quarter-line touches into whole ones. Four would fill the
-# request -- gfx950 counts write requests in 64 B, not 128 -- but four bands of
-# staging only fit by running into BR, which corrupts the col-wise operand; two is
-# what the pools ahead of BR hold, and it halves the request count.
-DGLU_CO_BANDS = 2
+# consecutive micro-blocks of the same feature, hence adjacent in memory. With staging
+# (``co_bands > 1``) the epilogue walks the bands quadrant-major -- all of one
+# accumulator quadrant's bands before the other's -- so a wave_m group stages its whole
+# 128-row (four-band) run of a feature for one quadrant at a time, in the LDS a
+# band-major walk would spend on two bands of both quadrants; once a quadrant is done,
+# flush_col_tile writes a feature's eight bands (both wave_m groups: 128 B of fp4 and
+# 8 B of E8M0) under one store each. Without staging (``co_bands == 1``, the dense
+# kernel) each lane stores its own blocks, band-major.
+DGLU_CO_BANDS = 4
+# Cache policy of the quantised operands' stores. They are written once and only read by a
+# later GEMM, so the whole-line fp4 runs go non-temporal (aux 2); the E8M0 bytes are
+# partial lines that L2 has to merge, and non-temporal there is much slower, so they stay
+# cached. _Q_*: dglu grad_l1 (col runs, row words, scales); _GLU_*: glu act.
+_Q_STORE_AUX = 2
+_Q_ROW_AUX = 2
+_GLU_COL_AUX = 2
 DGLU_CO_COLS = DGLU_COL_BAND // 2  # a quadrant's columns per wave_m group
-_DGLU_CO_QS = 4  # (quadrant, stream) pairs a band stages
+_DGLU_CO_QS = 2  # streams a quadrant's staged band holds (quadrant-major walk)
 # +4 words: one store's lanes read all the bands at once, and an exact multiple of
 # the bank count would start every band's run on the same bank.
 _DGLU_CO_BAND_W = DGLU_CO_COLS * 4 + 4
@@ -710,7 +821,29 @@ class MXFP4DualQuantStoreDglu:
             fx.inttoptr(self._wr2_ptr_t, self.lds_base + word * fx.Int32(4)), fx.make_layout(2, 1)
         ).store(vec)
 
-    def store_rowwise(self, vals8, grow, gcol, ok):
+    def row_seeds_quad(self, grow0, gcol0, n_rows, n_streams, row_sc_base=None):
+        """Row-wise SR seeds for ``n_rows x n_streams`` micro-blocks a quad shares.
+
+        All four lanes of a quad own a quarter of the same micro-blocks, so each would
+        hash the same ids. Instead lane ``q`` of the quad hashes block ``q`` and the
+        quad reads every block's seed back by DPP: one hash per lane, not four.
+        Returns the seeds in ``(row, stream)`` order, or None when SR is off.
+        """
+        if not self.row_sr:
+            return None
+        n = n_rows * n_streams
+        assert n == 4, "one block per quad lane"
+        q = self.lane_id % fx.Int32(4)
+        r = q // fx.Int32(n_streams)
+        st = q - r * fx.Int32(n_streams)
+        sblk = self.glu_i // MB
+        if row_sc_base is None:
+            row_sc_base = grow0 * fx.Int32(self.row_sc_w)
+        idx = row_sc_base + r * fx.Int32(self.row_sc_w) + gcol0 // fx.Int32(MB) + st * fx.Int32(sblk)
+        h = _sr_hash(self.sr_seed ^ idx)
+        return [_quad_bcast_i32(h, k) for k in range_constexpr(n)]
+
+    def store_rowwise(self, vals8, grow, gcol, ok, seed_in=None, row_sc_base=None):
         """One lane's eight columns: a quarter of a 32-column micro-block.
 
         The quad's four lanes share a row -- a row comes from ``lane_id // 16`` --
@@ -723,15 +856,26 @@ class MXFP4DualQuantStoreDglu:
         gblk = gcol // fx.Int32(MB)
         # The same micro-block id the standalone quantiser seeds from: its linear
         # index into the row-wise scale tensor.
-        seed = _sr_hash(self.sr_seed ^ (grow * fx.Int32(self.row_sc_w) + gblk)) if self.row_sr else None
+        if seed_in is not None:
+            seed = seed_in
+        else:
+            seed = _sr_hash(self.sr_seed ^ (grow * fx.Int32(self.row_sc_w) + gblk)) if self.row_sr else None
         word = _cvt_8_to_word(vals8, arith.bitcast(T.f32, native), seed)
+        if row_sc_base is None:
+            row_sc_base = grow * fx.Int32(self.row_sc_w)
+        # row_out_w == 4 * row_sc_w: one row's words and scale bytes share the row index.
+        assert self.row_out_w == 4 * self.row_sc_w
         _buffer_ops.buffer_store(
-            word, self.row_out, grow * fx.Int32(self.row_out_w) + gcol // fx.Int32(8), mask=ok
+            word,
+            self.row_out,
+            row_sc_base * fx.Int32(4) + gcol // fx.Int32(8),
+            mask=ok,
+            cache_modifier=_Q_ROW_AUX,
         )
         _buffer_ops.buffer_store(
             arith.trunci(T.i8, biased & 0xFF),
             self.row_sc,
-            grow * fx.Int32(self.row_sc_w) + gblk,
+            row_sc_base + gblk,
             mask=ok & (self.lane_id % fx.Int32(4) == fx.Int32(0)),
         )
 
@@ -791,7 +935,9 @@ class MXFP4DualQuantStoreDglu:
         )
 
     def _co_slot(self, qs, slot):
-        """(fp4, scale) LDS word bases for one (quadrant, stream) at band ``slot``."""
+        """(fp4, scale) LDS word bases of the col-out staging for stream ``qs`` at band
+        ``slot``. The quadrant-major walk stages one quadrant at a time, so ``qs`` is the
+        stream (0: dg, 1: du) and the slot is the band within the wave_m group."""
         idx = qs * self.co_bands + slot
         return (
             self.co_words + fx.Int32(idx * _DGLU_CO_BAND_W),
@@ -813,7 +959,7 @@ class MXFP4DualQuantStoreDglu:
         amax, which :func:`_lane_pair_max_i32` closes in one swap.
 
         Past a cadence of one the block is held in LDS instead of going straight
-        out, for :meth:`flush_col_blocks` to re-deal. Nothing about the value
+        out, for :meth:`flush_col_tile` to re-deal. Nothing about the value
         depends on which lane carries it: the stochastic-rounding seed is drawn
         from the block's own scale index, not from the lane.
         """
@@ -822,6 +968,16 @@ class MXFP4DualQuantStoreDglu:
         rp0 = half * fx.Int32(DGLU_HALF_ROWS // 4)
         mblk = pad_row0 // fx.Int32(MB)
         blocks = []
+        col_seeds = None
+        if const_expr(self.col_sr):
+            # Both lanes of a pair hash the same block id, and the pair's two halves
+            # want the two blocks ``g``: half ``h`` hashes block ``h`` and one lane
+            # swap hands every lane both.
+            local_h = self.wave_n * fx.Int32(64) + half * fx.Int32(_RHT_MFMA_ROWS) + lane32
+            sc_h = (base_col + local_h + fx.Int32(st * self.glu_i)) * fx.Int32(self.col_sc_w) + mblk
+            hh = _raw(_sr_hash((self.sr_seed ^ _SR_COL_SALT) ^ sc_h))
+            sw = rocdl.permlane32_swap(ir.Type.parse("!llvm.struct<(i32, i32)>"), hh, hh, False, True)
+            col_seeds = [fx.Int32(_llvm.extractvalue(T.i32, sw, [j])) for j in range_constexpr(2)]
         for g in range_constexpr(2):
             local = self.wave_n * fx.Int32(64) + fx.Int32(g * _RHT_MFMA_ROWS) + lane32
             bcol = fx.Int32(st * (DGLU_COL_BAND // 2)) + local
@@ -837,7 +993,10 @@ class MXFP4DualQuantStoreDglu:
             )
             gcol = base_col + local + fx.Int32(st * self.glu_i)
             sc_off = gcol * fx.Int32(self.col_sc_w) + mblk
-            seed = _sr_hash((self.sr_seed ^ _SR_COL_SALT) ^ sc_off) if self.col_sr else None
+            if col_seeds is not None:
+                seed = col_seeds[g]
+            else:
+                seed = _sr_hash((self.sr_seed ^ _SR_COL_SALT) ^ sc_off) if self.col_sr else None
             nf = arith.bitcast(T.f32, native)
             words = Vec.from_elements(
                 [_cvt_8_to_word(vf[8 * w : 8 * w + 8], nf, seed) for w in range_constexpr(2)], fx.Int32
@@ -869,52 +1028,68 @@ class MXFP4DualQuantStoreDglu:
                 mask=ok & (half == fx.Int32(0)),
             )
 
-    def flush_col_blocks(self, pair, pad_row_base, base_cols):
-        """Write back ``co_bands`` staged bands, a whole request per lane group.
+    def flush_col_tile(self, pad_row_tile, base_col, wave_m, wave_id):
+        """Quad-major write-back across both wave_m groups: a feature's whole 256-row
+        tile run (eight bands, 128 B of fp4 and 8 B of E8M0) leaves under one store.
 
-        A lane's own block is 16 bytes on a feature-major stream, so storing it where
-        it was produced touches a quarter of the 64-byte write request it raises.
-        But a wave_m group's bands are consecutive micro-blocks of the same feature,
-        hence adjacent runs, so re-dealing them puts a whole run under one store, and
-        the same re-deal makes a feature's E8M0 bytes consecutive too.
-
-        The deal gives each band a contiguous run of lanes rather than every
-        ``co_bands``-th one: the store coalesces by address either way, but this way
-        the read back is 16 bytes per lane across consecutive lanes, which is the
-        conflict-free ``ds_read_b128`` pattern.
-
-        Each wave takes back the features it staged itself, so the read needs only
-        its own LDS traffic drained, not a barrier.
+        Every wave reads both groups' staging, so the caller must fence the groups
+        (``lgkmcnt(0)`` + ``s_barrier``) before this; the next restaging is behind the
+        next band's own barrier.
         """
-        if const_expr(self.co_bands <= 1):
-            return
-        wait_lgkmcnt(0)
-        run = 64 // self.co_bands  # lanes dealt to one band
-        b = self.lane_id // fx.Int32(run)
-        c0 = self.lane_id % fx.Int32(run)
-        mblk = pad_row_base // fx.Int32(MB) + fx.Int32(pair * self.co_bands) + b
-        for quad in range_constexpr(2):
-            for st in range_constexpr(2):
-                out_w, sc_w = self._co_slot(quad * 2 + st, 0)
-                band_o = b * fx.Int32(_DGLU_CO_BAND_W)
-                band_s = b * fx.Int32(DGLU_CO_COLS)
-                for h in range_constexpr(self.co_bands):
-                    local = self.wave_n * fx.Int32(64) + fx.Int32(h * run) + c0
-                    col = base_cols[quad] + local
-                    ok = col < fx.Int32(self.glu_i)
-                    gcol = col + fx.Int32(st * self.glu_i)
-                    _buffer_ops.buffer_store(
-                        self._lds_read4(out_w + band_o + local * fx.Int32(4)),
-                        self.col_out,
-                        gcol * fx.Int32(self.col_out_w) + mblk * fx.Int32(4),
-                        mask=ok,
+        cwg = MXFP4DualQuantStoreDglu.co_words_per_group(self.co_bands)
+        co0 = self.co_words - wave_m * fx.Int32(cwg)
+        sc0 = co0 + fx.Int32(_DGLU_CO_QS * self.co_bands * _DGLU_CO_BAND_W)
+        nb = 2 * self.co_bands  # bands of the tile
+        cpi = 64 // nb  # features one store covers
+        band8 = self.lane_id % fx.Int32(nb)
+        g = band8 // fx.Int32(self.co_bands)
+        b = band8 - g * fx.Int32(self.co_bands)
+        cl = self.lane_id // fx.Int32(nb)
+        mblk0 = pad_row_tile // fx.Int32(MB)
+        cols_w = DGLU_CO_COLS // 4  # features per wave
+        for st in range_constexpr(2):
+            slot_w = co0 + g * fx.Int32(cwg) + (fx.Int32(st * self.co_bands) + b) * fx.Int32(_DGLU_CO_BAND_W)
+            for it in range_constexpr(cols_w // cpi):
+                local = wave_id * fx.Int32(cols_w) + fx.Int32(it * cpi) + cl
+                col = base_col + local
+                ok = col < fx.Int32(self.glu_i)
+                csc = (col + fx.Int32(st * self.glu_i)) * fx.Int32(self.col_sc_w) + mblk0 + band8
+                _buffer_ops.buffer_store(
+                    self._lds_read4(slot_w + local * fx.Int32(4)),
+                    self.col_out,
+                    csc * fx.Int32(4),
+                    mask=ok,
+                    cache_modifier=_Q_STORE_AUX,
+                )
+        # Scales: lane half = stream, 32 features per wave, eight bytes each.
+        st_l = self.lane_id // fx.Int32(32)
+        local = wave_id * fx.Int32(cols_w) + self.lane_id % fx.Int32(32)
+        col = base_col + local
+        ok = col < fx.Int32(self.glu_i)
+        words = []
+        for gg in range_constexpr(2):
+            w = [
+                _raw(
+                    fx.Int32(
+                        self._lds_read1(
+                            sc0
+                            + fx.Int32(gg * cwg)
+                            + (st_l * fx.Int32(self.co_bands) + fx.Int32(bb)) * fx.Int32(DGLU_CO_COLS)
+                            + local
+                        )
                     )
-                    _buffer_ops.buffer_store(
-                        arith.trunci(T.i8, _raw(fx.Int32(self._lds_read1(sc_w + band_s + local)))),
-                        self.col_sc,
-                        gcol * fx.Int32(self.col_sc_w) + mblk,
-                        mask=ok,
-                    )
+                )
+                for bb in range_constexpr(4)
+            ]
+            lo = rocdl.perm_b32(w[1], w[0], _raw(fx.Int32(0x0C0C0400)))
+            hi = rocdl.perm_b32(w[3], w[2], _raw(fx.Int32(0x04000C0C)))
+            words.append(
+                fx.Int32(rocdl.perm_b32(_raw(fx.Int32(hi)), _raw(fx.Int32(lo)), _raw(fx.Int32(0x07060100))))
+            )
+        csc = (col + st_l * fx.Int32(self.glu_i)) * fx.Int32(self.col_sc_w) + mblk0
+        _buffer_ops.buffer_store(
+            Vec.from_elements(words, fx.Int32), self.col_sc, csc, mask=ok, offset_is_bytes=True
+        )
 
 
 class _EpilogueAmax:
@@ -1909,9 +2084,11 @@ class StoreCdSwiGLUQuadQuant(StoreCdSwiGLUQuadCShuffle):
             f"the col-wise band is dg||du over {self.BAND_COLS} columns, got {DGLU_COL_BAND}"
         )
         self.q = quant_store
-        assert (self.n_tiles_a // 2) % self.q.co_bands == 0, (
-            f"the col-out write-back deals {self.q.co_bands} bands at a time, "
-            f"so the band count must be a multiple of it, got {self.n_tiles_a // 2}"
+        # flush_col_tile writes back a wave_m group's whole run of bands at once, so a
+        # staged write-back needs exactly co_bands bands per group.
+        assert self.q.co_bands == 1 or self.n_tiles_a // 2 == self.q.co_bands, (
+            f"the col-out write-back stages {self.q.co_bands} bands per wave_m group, "
+            f"so the band count must equal it, got {self.n_tiles_a // 2}"
         )
 
     def lds_bytes(self):
@@ -1940,12 +2117,14 @@ class StoreCdSwiGLUQuadQuant(StoreCdSwiGLUQuadCShuffle):
         # reads are issued a sub-tile ahead of their consumer. The parent keeps a
         # whole quadrant in flight; this keeps half of one, because the accumulator
         # holds every AGPR and anything over the arch VGPRs spills it to scratch.
-        seq = [
-            (band, quad, sub)
-            for band in range_constexpr(n_bands)
-            for quad in range_constexpr(2)
-            for sub in range_constexpr(2)
-        ]
+        # A staged write-back walks quadrant-major (see DGLU_CO_BANDS); direct stores
+        # (co_bands == 1, the dense kernel) keep the band-major walk.
+        quad_major = self.q.co_bands > 1
+        if quad_major:
+            order = [(band, quad) for quad in range(2) for band in range(n_bands)]
+        else:
+            order = [(band, quad) for band in range(n_bands) for quad in range(2)]
+        seq = [(band, quad, sub) for band, quad in order for sub in range(2)]
 
         def issue(idx):
             if idx >= len(seq):
@@ -1972,11 +2151,14 @@ class StoreCdSwiGLUQuadQuant(StoreCdSwiGLUQuadCShuffle):
                 ],
             )
 
+        rsb_lane = (base_row + rows_in[0]) * fx.Int32(self.q.row_sc_w)
         idx = 0
         pending = issue(0)
-        for band in range_constexpr(n_bands):
-            gp_acc = None
-            for quad in range_constexpr(2):
+        gp_keep = {}
+        for band, quad in order:
+            # One band of one quadrant: stage, dGLU, row-wise stores, col-wise transpose.
+            def walk_band(band, quad):
+                nonlocal idx, pending
                 frag = c_lo if quad == 0 else c_hi
                 gcol = (base_col_l if quad == 0 else base_col_r) - wave_n * self.Cc + col_in
                 valid = None if self.col_safe else (gcol + fx.Int32(self.VEC)) <= self.glu_i
@@ -2052,13 +2234,25 @@ class StoreCdSwiGLUQuadQuant(StoreCdSwiGLUQuadCShuffle):
                         keeps.append(keep)
 
                     streams = [self.q.pack_pair(rows[0][st], rows[1][st]) for st in range_constexpr(2)]
+                    # s["row0"] is base_row + a constant, so the row's scale index is too.
+                    rsb0 = rsb_lane + fx.Int32((band * 2 + sub) * 16 * self.q.row_sc_w)
+                    seeds = self.q.row_seeds_quad(
+                        s["row0"] + rows_in[0], gcol, self.NRUN, 2, row_sc_base=rsb0
+                    )
                     for c in range_constexpr(self.NRUN):
                         grow = s["row0"] + rows_in[c]  # global; c_rows is the group's end
                         ok = keeps[c] if valid is None else (keeps[c] & valid)
                         for st in range_constexpr(2):
                             # The row-wise operand is quantised from the values, not from
                             # the bf16 the col-wise staging rounds them to.
-                            self.q.store_rowwise(rows[c][st], grow, gcol + fx.Int32(st * self.glu_i), ok)
+                            self.q.store_rowwise(
+                                rows[c][st],
+                                grow,
+                                gcol + fx.Int32(st * self.glu_i),
+                                ok,
+                                seed_in=None if seeds is None else seeds[c * 2 + st],
+                                row_sc_base=rsb0 + fx.Int32(c * self.q.row_sc_w),
+                            )
                     # A transpose with a region of its own needs no fence here. One that
                     # shares the dact band is about to overwrite rows another lane may
                     # still owe a read of, so every lane has to be past them first.
@@ -2081,7 +2275,7 @@ class StoreCdSwiGLUQuadQuant(StoreCdSwiGLUQuadCShuffle):
                 a_lo, a_hi = self.q.rht_mfma_a()
                 for st in range_constexpr(2):
                     self.q.store_col_stream(
-                        quad * 2 + st,
+                        st if quad_major else quad * 2 + st,
                         st,
                         band % self.q.co_bands,
                         a_lo,
@@ -2094,21 +2288,30 @@ class StoreCdSwiGLUQuadQuant(StoreCdSwiGLUQuadCShuffle):
                     # not land before every lane has read the transpose back out of it.
                     S2RLoaderTr._wait_lgkmcnt(0)
                     rocdl.s_barrier()  # band consumed, safe to restage
-                # With a transpose region of its own there is no third rendezvous: since then
-                # the band leaves two cross-wave hazards behind, and the next band's
-                # own two barriers already stand between both: its dact write comes
-                # after this band's "transposed" barrier, and its transpose write
-                # after the next "band staged" one. What is left is the col-out
-                # staging, which a lane reads back only where it wrote it.
-                gp_acc = gp_run if gp_acc is None else [a + b for a, b in zip(gp_acc, gp_run)]
+                # With a transpose region of its own there is no third rendezvous: the
+                # next band's dact write comes after this band's "transposed" barrier,
+                # and its transpose write after the next "band staged" one. The col-out
+                # staging is read only by flush_col_tile, after the quadrant's last band
+                # and behind its own fence across both wave_m groups.
                 rocdl.sched_barrier(0)
+                return gp_run
 
-            if band % self.q.co_bands == self.q.co_bands - 1:
-                self.q.flush_col_blocks(
-                    band // self.q.co_bands,
-                    pad_row_base,
-                    [base_col_l - wave_n * self.Cc, base_col_r - wave_n * self.Cc],
+            gp_run = walk_band(band, quad)
+
+            if quad_major and band == n_bands - 1:
+                S2RLoaderTr._wait_lgkmcnt(0)
+                rocdl.s_barrier()  # both wave_m groups' col-out staging is down
+                self.q.flush_col_tile(
+                    pad_row_base - wave_m * fx.Int32(DGLU_BAND_ROWS * n_bands),
+                    (base_col_l if quad == 0 else base_col_r) - wave_n * self.Cc,
+                    wave_m,
+                    self.wave_id,
                 )
+            if quad == 0:
+                gp_keep[band] = gp_run
+                continue
+            # quad 0's partials first, as the band-major walk adds them.
+            gp_acc = [a + b for a, b in zip(gp_keep.pop(band), gp_run)]
 
             # The fold is linear, so it runs once both quadrants are in. A lane's two
             # rows are adjacent but the two sub-tiles' pairs are 16 apart, so the
@@ -2206,4 +2409,10 @@ class StoreCSwiGLUQuant(StoreCSwiGLU):
                 pad_row0=pad_row_base + off,
                 base_col=base_col,
                 row_limit=row_limit,
+            )
+        if const_expr(self.q.co_tile):
+            wid = self.q.wave_id
+            self.q.flush_tile(
+                pad_row_base - (wid // fx.Int32(2)) * fx.Int32(self.n_tiles_a * 16),
+                base_col - (wid % fx.Int32(2)) * fx.Int32(BAND_COLS),
             )

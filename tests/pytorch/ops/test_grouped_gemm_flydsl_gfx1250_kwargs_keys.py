@@ -23,9 +23,10 @@ Two groups:
   bit for bit against the same call with the key switched off -- every keyed value moves a schedule, never
   an address or an accumulation order -- and the forward at 64 experts, where the key declines.
 
-Listed in ``tests/conftest.py``'s ``_GFX1250_ENABLED_TESTS``, without which it never runs on gfx1250.
+It runs on gfx1250 because its name carries the ``gfx1250`` tag (``tests/conftest.py``); without it, it would be skipped there.
 """
 
+import collections
 import inspect
 import itertools
 import math
@@ -70,6 +71,8 @@ SHAPES = (
     ("vk", "wgrad_fc2", 6144, 3072),
 )
 _IDS = [name for _, name, *_ in SHAPES]
+# The forward / dgrad keys (kind, N, K, avg_m) that stay on the full-height grid.
+FULL_GRID_KEYS = {("nt", 6144, 3072, 2048)}
 # The tile every key was measured on (the variable-K keys then set BLOCK_K and num_buffers themselves).
 MEASURED_TILE = (256, 256, 128, 2, 2, 2)
 _ENTRY = {
@@ -136,10 +139,23 @@ def test_only_outputs_and_index_tables_pass_through():
     assert {kind: set(names) for kind, names in gg._KWARGS_PASSTHROUGH.items()} == PASSTHROUGH
 
 
-def test_kwargs_keys_and_stack_keys_never_compete():
-    """A shape is tuned one way or the other; both lookups on one key would make the result order-dependent."""
+def test_kwargs_rows_on_stack_keys_hold_no_group_member():
+    """A key of the `_STACK_KEYS` group may also have a `_KWARGS_KEYS` row, but only with knobs outside the group: the
+    group then resolves its own members as it does without the row, so the result cannot depend on which lookup
+    runs first."""
+    members = {"nt": gg._STACK_NT, "nn": gg._STACK_NT, "vk": gg._STACK_VK}
     for kind, rows in gg._KWARGS_KEYS.items():
-        assert not set(rows) & set(gg._STACK_KEYS.get(kind, {})), kind
+        for row in set(rows) & set(gg._STACK_KEYS.get(kind, {})):
+            assert not set(rows[row]) & set(members[kind]), (kind, row)
+
+
+@pytest.mark.parametrize("kind", ["nt", "nn"])
+def test_every_key_with_the_half_height_grid_sets_nt_c1(kind):
+    """The NT launcher refuses nt_half without nt_c1, under which the half-height wave grid writes wrong output on
+    skewed routing, so no forward or dgrad key may ask for that combination."""
+    for row, keyed in gg._KWARGS_KEYS[kind].items():
+        if keyed.get("nt_half"):
+            assert keyed.get("nt_c1", 0) > 0, row
 
 
 @pytest.mark.parametrize("kind, name, n, k", SHAPES, ids=_IDS)
@@ -158,13 +174,64 @@ def test_a_key_names_only_entry_point_arguments(kind, name, n, k):
 
 @pytest.mark.parametrize("kind, name, n, k", SHAPES, ids=_IDS)
 def test_the_minimax_m31_keys_widen_the_512_set(kind, name, n, k):
-    """1024 and 2048 rows: the 512 set with the multicast cluster widened to 4 rows on forward and dgrad, and
-    GROUP_M 8 on the forward at 2048; wgrad keeps the 512 set. Nothing else differs."""
+    """1024 and 2048 rows: the 512 set with the multicast cluster widened to 4 rows on forward and dgrad, GROUP_M 8
+    on the forward at 2048 and `skew_lpt` on the wgrad fc2 at 2048; wgrad otherwise keeps the 512 set. Nothing else
+    differs, except that the keys in FULL_GRID_KEYS drop the half-height grid."""
     base = gg._KWARGS_KEYS[kind][(n, k, 512)]
     widen = {} if kind == "vk" else {"mc_m": 4}
     assert gg._KWARGS_KEYS[kind][(n, k, 1024)] == dict(base, **widen)
     group_m = {"GROUP_M": 8} if kind == "nt" else {}
-    assert gg._KWARGS_KEYS[kind][(n, k, 2048)] == dict(base, **widen, **group_m)
+    lpt = {"skew_lpt": 1} if (kind, n, k) == ("vk", 6144, 3072) else {}
+    want = dict(base, **widen, **group_m, **lpt)
+    if (kind, n, k, 2048) in FULL_GRID_KEYS:
+        del want["nt_half"]
+    assert gg._KWARGS_KEYS[kind][(n, k, 2048)] == want
+
+
+@pytest.mark.parametrize("kind, name, n, k", SHAPES, ids=_IDS)
+def test_forward_and_dgrad_keys_run_the_half_height_grid(kind, name, n, k):
+    """The forward and dgrad sets run an expert's last m-tile of at most tile_m / 2 rows on the half-height wave grid
+    (`nt_half`), except the keys in FULL_GRID_KEYS, where it measured slower under heavily skewed routing. The
+    variable-K wgrad tiles the weight, which routing cannot pad, and has no such knob."""
+    for avg_m in KEYED_AVG_MS:
+        want = 0 if kind == "vk" or (kind, n, k, avg_m) in FULL_GRID_KEYS else 1
+        assert gg._KWARGS_KEYS[kind][(n, k, avg_m)].get("nt_half", 0) == want, avg_m
+
+
+_NT_HALF_ROWS = [
+    (kind, row)
+    for kind in ("nt", "nn")
+    for row, keyed in gg._KWARGS_KEYS[kind].items()
+    if keyed.get("nt_half")
+]
+
+
+@pytest.mark.parametrize(
+    "kind, row", _NT_HALF_ROWS, ids=[f"{kd}-{n}x{k}-{m}" for kd, (n, k, m) in _NT_HALF_ROWS]
+)
+def test_a_half_height_grid_key_meets_the_launcher_gate(kind, row):
+    """The NT launcher refuses nt_half without persist, nt_ovl, head_pipe and a one-chunk epilogue, and on a tile
+    whose waves hold an odd number of 16-row fragments or whose half-height grid reads as many fragments per
+    sub-step as it runs matrix ops. A key only fires on the tile `pick(*row)` gives (`_key_fits`), so every key that
+    sets nt_half meets all of them there.
+
+    A row on a `_STACK_KEYS` key holds no member of the group
+    (`test_kwargs_rows_on_stack_keys_hold_no_group_member`), so there persist, nt_ovl and head_pipe come from the
+    group's own resolution of that key, which fires only on the tile it was measured on."""
+    keyed = gg._KWARGS_KEYS[kind][row]
+    pick = gg._pick_config if kind == "nt" else gg._pick_config_nn
+    cfg = pick(*row)
+    group = gg._STACK_KEYS.get(kind, {}).get(row)
+    if group is not None:
+        assert cfg == group["cfg"], (cfg, group["cfg"])
+        keyed = {**{n: group.get(n, gg._STACK_OFF[n]) for n in gg._STACK_NT}, **keyed}
+    tile_m, tile_n, _tile_k, m_warp, n_warp, _nb = cfg
+    tile_m, tile_n = keyed.get("BLOCK_M") or tile_m, keyed.get("BLOCK_N") or tile_n
+    m_warp, n_warp = keyed.get("m_warp") or m_warp, keyed.get("n_warp") or n_warp
+    m_rep, n_rep = tile_m // m_warp // 16, tile_n // n_warp // 16
+    assert keyed.get("persist", 0) > 0 and keyed.get("nt_ovl") == 1 and keyed.get("head_pipe", 0) > 0
+    assert keyed.get("epi_chunk", gg._pick_epi_chunk(kind, *row)) == 1
+    assert m_rep % 2 == 0 and 2 * (m_rep // 2 + n_rep) < (m_rep // 2) * n_rep, (m_rep, n_rep)
 
 
 @pytest.mark.parametrize("kind, name, n, k", SHAPES, ids=_IDS)
@@ -372,6 +439,123 @@ def test_variable_k_key_needs_whole_persistent_rounds(kind, name, n, k):
             assert bool(gg._keyed_kwargs(kind, key, G, 0, {})) == fits, (avg_m, G)
 
 
+def _experts_per_cluster(n_blocks_n, n_blocks_k, G, persist, mc, num_xcd, xcd_band):
+    """The experts each cluster of the variable-K persistent walk visits: cluster c takes the cluster tiles
+    c, c + persist / mc, ... through `_xcd_band_remap`, and a cluster tile belongs to expert tile // (its tiles)."""
+    c_per = n_blocks_n * n_blocks_k // mc
+    c_total, c_step, band = G * c_per, persist // mc, xcd_band // mc
+    span = band * num_xcd
+    n_full = c_total // span * span if band > 0 else 0
+
+    def remap(raw):
+        if num_xcd <= 1 or n_full == 0 or raw >= n_full:
+            return raw
+        s, r = divmod(raw, span)
+        return s * span + (r % num_xcd) * band + r // num_xcd
+
+    return [len({remap(c + t * c_step) // c_per for t in range(c_total // c_step)}) for c in range(c_step)]
+
+
+@pytest.mark.parametrize(
+    "kind, name, n, k", [s for s in SHAPES if s[0] == "vk"], ids=["wgrad_fc1", "wgrad_fc2"]
+)
+def test_variable_k_keys_take_a_narrow_band_under_skew(kind, name, n, k):
+    """A variable-K tile runs one k-step per BLOCK_K rows of its expert, so under skewed routing a cluster's time
+    is the rows of the experts its walk visits, and the slowest cluster sets the kernel's. The keys keep the wide
+    XCD band, whose L2 locality wins at near-balanced routing, and name a skew band that the launcher switches to
+    when an expert holds more than 1.25x the mean rows: narrow enough that every cluster visits as many experts as
+    it has rounds, up to G, at every expert count the key serves."""
+    for avg_m in KEYED_AVG_MS:
+        keyed = gg._KWARGS_KEYS[kind][(n, k, avg_m)]
+        mc = keyed["mc_m"] * keyed["mc_n"]
+        skew, wide = keyed["xcd_band_skew"], keyed["xcd_band"]
+        assert skew < wide and skew % mc == 0 and keyed["num_xcd"] > 1, (avg_m, skew, wide)
+        n_blocks_n, n_blocks_k = n // 256, k // 256
+        for G in (8, 16, MEASURED_G, 64):
+            rounds = G * n_blocks_n * n_blocks_k // keyed["persist"]
+            reach = _experts_per_cluster(
+                n_blocks_n, n_blocks_k, G, keyed["persist"], mc, keyed["num_xcd"], skew
+            )
+            assert min(reach) == min(G, rounds), (avg_m, G, min(reach), rounds)
+
+
+def _skew_lpt_slots(rows, P, tile_k=64):
+    """The expert in each walk slot under ``skew_lpt``, dealt as the launcher deals them: experts by rows, descending
+    (ties by index), each to the class (slot % P) with the fewest k-tiles so far, then the fewest members, then the
+    lowest index, that is not full; member n of class q takes slot q + n * P."""
+    G = len(rows)
+    sums, members = [0] * P, [[] for _ in range(P)]
+    for g in sorted(range(G), key=lambda g: (-rows[g], g)):
+        open_ = [q for q in range(P) if len(members[q]) < G // P]
+        q = min(open_, key=lambda q: (sums[q], len(members[q]), q))
+        members[q].append(g)
+        sums[q] += -(-min(rows[g], 32767 * tile_k) // tile_k)
+    return [members[s % P][s // P] for s in range(G)]
+
+
+def _skew_lpt_routings(G):
+    """Skewed routings at 1024 rows per expert: lognormal (sigma 0.3 / 1.0 / 1.7), one hot expert, empty and short
+    experts, ties."""
+    gen = torch.Generator().manual_seed(1206)
+    out = []
+    for sigma in (0.3, 1.0, 1.7):
+        w = torch.exp(torch.randn(G, generator=gen, dtype=torch.float64) * sigma)
+        out.append([int(v) for v in (w / w.sum() * G * 1024).floor()])
+    out.append([G * 1024 - (G - 1) * 64] + [64] * (G - 1))
+    out.append([0, 0, 1, 255, 256, 257] + [(G * 1024 - 769) // (G - 6)] * (G - 6))
+    out.append([512 * (1 + g % 3) for g in range(G)])
+    return out
+
+
+def _check_skew_lpt(n_blocks_n, n_blocks_k, persist, mc, num_xcd, band, Gs):
+    """The walk under ``band`` keeps every cluster on one position per round, so the tiles past whole rounds of the
+    experts in slots s, s + P, ... land on the same clusters; the deal is a permutation the walk covers tile by tile
+    once, opens with the P heaviest experts, and leaves the clusters within one expert's k-tiles of each other."""
+    c_per, c_step, b = n_blocks_n * n_blocks_k // mc, persist // mc, band // mc
+    span = b * num_xcd
+    assert num_xcd > 1 and c_step % span == 0, (c_step, span)
+    P = c_step // math.gcd(c_step, c_per)
+    for G in Gs:
+        assert G % P == 0 and P <= 32 and G // P <= 32, (G, P)
+        c_total = G * c_per
+        walk = []
+        for c in range(c_step):
+            seq = []
+            for raw in range(c, c_total, c_step):
+                s, r = divmod(raw, span)
+                seq.append(divmod(s * span + (r % num_xcd) * b + r // num_xcd, c_per))
+            walk.append(seq)
+        for rows in _skew_lpt_routings(G):
+            slots = _skew_lpt_slots(rows, P)
+            assert sorted(slots) == list(range(G)), (G, rows)
+            assert slots[:P] == sorted(range(G), key=lambda g: (-rows[g], g))[:P], (G, rows)
+            taken = collections.Counter((slots[s], lc) for seq in walk for s, lc in seq)
+            assert len(taken) == c_total and set(taken.values()) == {1}, (G, rows)
+            k_tiles = [-(-r // 64) for r in rows]
+            loads = [sum(k_tiles[slots[s]] for s, _ in seq) for seq in walk]
+            assert max(loads) - min(loads) <= max(k_tiles), (G, rows, loads)
+
+
+def test_variable_k_keys_deal_experts_longest_first_under_skew():
+    """Under the skew band a cluster's k-tiles are a constant plus the k-tiles of one class of expert slots (its
+    tiles past whole rounds), so the slowest cluster is the one whose class holds the heaviest experts. The wgrad
+    fc2 key at 2048 rows sets ``skew_lpt``: under skewed routing the launcher deals the experts to the classes
+    longest first, at every expert count the key serves."""
+    kind, n, k = "vk", 6144, 3072
+    for avg_m in (2048,):
+        keyed = gg._KWARGS_KEYS[kind][(n, k, avg_m)]
+        assert keyed["skew_lpt"] == 1, avg_m
+        _check_skew_lpt(
+            n // 256,
+            k // 256,
+            keyed["persist"],
+            keyed["mc_m"] * keyed["mc_n"],
+            keyed["num_xcd"],
+            keyed["xcd_band_skew"],
+            (8, 16, MEASURED_G, 64),
+        )
+
+
 @pytest.mark.parametrize(
     "kind, name, n, k", [s for s in SHAPES if s[0] != "vk"], ids=[s[1] for s in SHAPES if s[0] != "vk"]
 )
@@ -462,6 +646,102 @@ def test_kimi_accumulate_keys_keep_their_k_loop_part_off_the_walk(n, k):
         if n == 6144
         else _k_loop_part(gg._KWARGS_KEYS["vk_accum"][(n, k, 585)])
     )
+
+
+# DeepSeek-V3's accumulating wgrads (its bf16 main_grad): fc1 OUT (4096, 7168), fc2 (7168, 2048); 32 experts a GPU at
+# EP4 and 1024 / 2048 / 4096 rows per expert at MBS 1 / 2 / 4.
+DSV3_VK_ACCUM = ((4096, 7168), (7168, 2048))
+DSV3_ACCUM_AVG_MS = (1024, 2048, 4096)
+
+
+@pytest.mark.parametrize("n, k", DSV3_VK_ACCUM, ids=["wgrad_fc1", "wgrad_fc2"])
+def test_dsv3_accumulate_keys_are_the_overwrite_keys_sets(n, k):
+    """Accumulating sets persist=0, which switches the `_STACK_KEYS` group off, so the DeepSeek-V3 overwrite keys never
+    reach an accumulating call. Its keys pass those keys' sets explicitly: the group, the tile, and what the entry point
+    gives the group on these shapes (lds_cosched level 2, the split barrier, wmma_b2b), without the chunked epilogue."""
+    rows = sorted(row[2] for row in gg._KWARGS_KEYS["vk_accum"] if row[:2] == (n, k))
+    assert rows == list(DSV3_ACCUM_AVG_MS)
+    for avg_m in rows:
+        key = (n, k, avg_m)
+        stack = gg._STACK_KEYS["vk"][key]
+        tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers = stack["cfg"]
+        # the parts of the tile a key does not name come from the picker, as for the overwrite
+        picked = gg._pick_variable_k_config(n, k, avg_m)
+        assert (tile_m, tile_n, m_warp, n_warp) == (picked[0], picked[1], picked[3], picked[4])
+        want = {m: v for m, v in stack.items() if m != "cfg"}
+        want.update(
+            BLOCK_K=tile_k,
+            num_buffers=num_buffers,
+            lds_cosched=gg._STACK_LDS_COSCHED["vk"][key],
+            split_bar=1,
+            wmma_b2b=gg._pick_wmma_b2b("vk", n, k, avg_m),
+        )
+        keyed = gg._KWARGS_KEYS["vk_accum"][key]
+        assert keyed == want
+        assert set(keyed) <= set(_tuning_args("vk")) and not set(keyed) & _NOT_ACCUM
+        assert all(isinstance(v, int) and not isinstance(v, bool) for v in keyed.values())
+
+
+@pytest.mark.parametrize("n, k", DSV3_VK_ACCUM, ids=["wgrad_fc1", "wgrad_fc2"])
+def test_dsv3_accumulate_keys_reach_accumulating_calls_only(n, k):
+    """An accumulating call into a bf16 out at EP4's 32 experts takes the key of the tier its overwrite takes (the
+    nearest of 1024 / 2048 / 4096 within a factor 4) whole; the overwrite keeps `_STACK_KEYS`, and a tuning argument
+    switches the key off."""
+    kw = {"out": BF16_OUT, "accumulate": 1}
+    for avg_m in (256, 700, 1024, 1448, 1449, 2048, 2896, 2897, 4096, 16384):
+        row = gg._kwargs_key("vk_accum", (n, k, avg_m))
+        assert row[2] == gg._dsv3_key_avg_m(n, k, avg_m), avg_m
+        assert gg._keyed_kwargs("vk_accum", (n, k, avg_m), 32, 0, kw) == gg._KWARGS_KEYS["vk_accum"][row]
+        assert gg._keyed_kwargs("vk_accum", (n, k, avg_m), 32, 0, {**kw, "group_m": 16}) == {}
+        assert gg._keyed_kwargs("vk", (n, k, avg_m), 32, 0, {}) == {}
+    for avg_m in (255, 16385):
+        assert gg._keyed_kwargs("vk_accum", (n, k, avg_m), 32, 0, kw) == {}
+
+
+@pytest.mark.parametrize("n, k", DSV3_VK_ACCUM, ids=["wgrad_fc1", "wgrad_fc2"])
+def test_dsv3_accumulate_keys_apply_only_where_the_walk_runs(n, k):
+    """The walk runs where its 256 workgroups cut the tiles into whole rounds of two or more (fc1 at G % 4 == 0, fc2 at
+    G % 8 == 0: EP2 / EP4 / EP8 / EP16 all walk) on a bf16 out through LDS. The overwrite group these sets come from runs
+    them only with the walk, so elsewhere -- an fp32 out, the register path, another expert count -- the key gives
+    nothing and the call keeps the untuned accumulate."""
+    assert gg._VK_ACCUM_WALK_ONLY == set(DSV3_VK_ACCUM)
+    tiles_per_expert = (n // 256) * (k // 256)
+    for avg_m in DSV3_ACCUM_AVG_MS:
+        keyed = gg._KWARGS_KEYS["vk_accum"][(n, k, avg_m)]
+        for G in (1, 2, 4, 8, 12, 16, 32, 64, 128):
+            tiles = G * tiles_per_expert
+            walk = tiles % keyed["persist"] == 0 and tiles >= 2 * keyed["persist"]
+            assert walk == (G % (4 if n == 4096 else 8) == 0), G
+            assert walk == gg._vk_stack_cluster_ok(keyed, n // 256, k // 256, tiles, 16), G
+            want = keyed if walk else {}
+            for kw, expect in (
+                ({"out": BF16_OUT}, want),
+                ({"out": BF16_OUT, "accum_impl": "tdm"}, want),
+                ({"out": BF16_OUT, "accum_impl": "reg"}, {}),
+                ({"out": FP32_OUT}, {}),
+            ):
+                got = gg._keyed_kwargs("vk_accum", (n, k, avg_m), G, 0, {**kw, "accumulate": 1})
+                assert got == expect, (G, avg_m, kw)
+
+
+@pytest.mark.parametrize("n, k", DSV3_VK_ACCUM, ids=["wgrad_fc1", "wgrad_fc2"])
+def test_dsv3_accumulate_keys_take_a_narrow_band_under_skew(n, k):
+    """A bf16 accumulate walks the overwrite's tiles, so under skew a cluster's time is the rows of the experts it visits.
+    fc2's wide band leaves a cluster on 16 of 32 experts and its key names the overwrite key's skew band; fc1's band
+    already reaches them all. Where the walk runs, every cluster visits min(G, rounds) experts under skew."""
+    for avg_m in DSV3_ACCUM_AVG_MS:
+        keyed = gg._KWARGS_KEYS["vk_accum"][(n, k, avg_m)]
+        mc = keyed["mc_m"] * keyed["mc_n"]
+        skew = keyed.get("xcd_band_skew")
+        assert skew == gg._STACK_KEYS["vk"][(n, k, avg_m)].get("xcd_band_skew")
+        if skew:
+            assert skew < keyed["xcd_band"] and skew % mc == 0 and keyed["num_xcd"] > 1
+        for G in (8, 16, 32, 64):
+            rounds = G * (n // 256) * (k // 256) // keyed["persist"]
+            reach = _experts_per_cluster(
+                n // 256, k // 256, G, keyed["persist"], mc, keyed["num_xcd"], skew or keyed["xcd_band"]
+            )
+            assert min(reach) == min(G, rounds), (avg_m, G, min(reach), rounds)
 
 
 def test_the_wrappers_keep_the_entry_point_signatures():

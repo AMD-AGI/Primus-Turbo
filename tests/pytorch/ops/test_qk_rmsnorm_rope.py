@@ -10,6 +10,9 @@ import torch
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.ops.rope import fused_qkv_rmsnorm_rope
 
+# fused_qkv_rmsnorm_rope runs on gfx1250 on its Triton backend (primus_turbo/triton/rope/qk_rmsnorm_rope_kernel.py).
+pytestmark = pytest.mark.gfx1250
+
 _D = 64
 _FLYDSL_ARCHS = ("gfx942", "gfx950")
 

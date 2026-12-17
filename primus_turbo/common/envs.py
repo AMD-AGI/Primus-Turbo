@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB: int = 5120
     PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND: str | None = None
     PRIMUS_TURBO_AUTO_TUNE: bool = False
+    PRIMUS_TURBO_FUSED_GEMM_CONFIG: str | None = None
     PRIMUS_TURBO_DISPATCH_REPORT: str | None = None
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
     PRIMUS_FLYDSL_NT: str = ""
     PRIMUS_FLYDSL_WG: str = ""
     PRIMUS_FP8_BWD: str = "all"
+    PRIMUS_FP8_ROW_QUANT: bool = True
     PRIMUS_TURBO_HB_GG_TUNE_MAX_ROWS: int = 131072
     PRIMUS_TURBO_HB_GG_HOST_ROWS: str | None = None
     PRIMUS_TURBO_HB_GG_PICK_NN: int = 0
@@ -220,7 +222,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_LOG_LEVEL": lambda: os.getenv("PRIMUS_TURBO_LOG_LEVEL", "WARNING").upper(),
     # ================== Backend selection ==================
     # GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a
-    # per-precision list: "FP4:HIPBLASLT,FP8:AITER", with "other:<backend>" for the rest. Any slot
+    # per-precision list: "FP4:HIPBLASLT,FP6:FLYDSL,FP8:AITER", with "other:<backend>" for the rest. Any slot
     # also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT".
     # Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no
     # code-level setting (``GlobalBackendManager.set_gemm_backend``); the five backend variables
@@ -230,8 +232,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_GROUPED_GEMM_BACKEND": backend_spec("PRIMUS_TURBO_GROUPED_GEMM_BACKEND"),
     # Flash-attention backend (dense and varlen share it). Same per-precision format as
     # PRIMUS_TURBO_GEMM_BACKEND. Unset auto-selects: FLYDSL when eligible, else the op's fallback.
-    # GLUON is explicit, never auto-selected, and its backward covers head dim 128 only (other
-    # inputs that need gradients are refused before launch); it is dense-only, so selecting it
+    # GLUON is explicit, never auto-selected, and its backward covers head dims 128 and 192/128
+    # only (other inputs that need gradients are refused before launch); it is dense-only, so selecting it
     # makes varlen dispatch fail before launch. Flash and sparse attention keep separate keys
     # because their backend sets differ (only flash has AITER, only sparse has TRITON).
     "PRIMUS_TURBO_ATTN_BACKEND": backend_spec("PRIMUS_TURBO_ATTN_BACKEND"),
@@ -245,7 +247,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Most dS scratch, in MiB, the FlyDSL gfx1250 MLA backward holds at once (5120 when unset). The backward stores dS
     # between its dK / dV and dQ kernels, about batch * heads * seqlen_q * seqlen_kv bytes in all (4.33 GB at b2 s4096
     # h128): all heads on one scratch when that is within this, else the heads in chunks, two in flight, that are
-    # (gfx1250_mla.bwd.ds_chunkings; a few percent slower); below two heads' scratch (0 included) it runs one head at
+    # (gfx1250.mla.bwd.ds_chunkings; a few percent slower); below two heads' scratch (0 included) it runs one head at
     # a time, on that one head's scratch even when it is over this (about batch * seqlen_q * seqlen_kv bytes: 16 GiB
     # at seqlen 131072; a device without that much free memory raises torch.OutOfMemoryError). Read at every MLA
     # backward (through the cache); a value that is not a non-negative integer raises ValueError.
@@ -260,6 +262,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel-level tuners with it. An explicit per-op backend still wins over it, and so does
     # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch.
     "PRIMUS_TURBO_AUTO_TUNE": lambda: os.getenv("PRIMUS_TURBO_AUTO_TUNE", "0") == "1",
+    # ================== Fused collective GEMMs ==================
+    # Path of a JSON file of launch-knob rules for the fused collective GEMMs (GemmA2A, A2AGemm,
+    # AgGemm, GemmRS) behind the Ulysses ops; format in
+    # ``primus_turbo/flydsl/fused_collective_gemm/launch_config.py``. Unset: the kernels' shape
+    # heuristics. Every rank of a group must read the same file: the ranks launch one kernel
+    # together, and ranks with different rules can hang. Read at the first fused launch.
+    "PRIMUS_TURBO_FUSED_GEMM_CONFIG": lambda: os.getenv("PRIMUS_TURBO_FUSED_GEMM_CONFIG") or None,
     # ================== Dispatch diagnostics ==================
     # A file path: record which backend every dispatcher picked for every input shape, and why
     # (user, autotune, default or fallback), log each new choice at INFO, and write the report
@@ -276,7 +285,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ``is_v3_atomic_fp32`` explicitly.
     "PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32": lambda: os.getenv("PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32", "1") != "0",
     # "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite ``out`` with beta=0 instead of
-    # accumulating into it, when the caller allows it and no CUDA graph is being captured.
+    # accumulating into it, when the caller allows it and no CUDA graph is being captured. The
+    # dense MXFP6 wgrad (``gemm_fp6`` with a fused ``main_grad``) follows the same switch for a
+    # bf16 ``main_grad``.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),
@@ -369,6 +380,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Backward of the FlyDSL FP8 grouped GEMM: "all" (FP8 dA and dW, the default), "dgrad" (FP8 dA,
     # bf16 dW) or "bf16" (bf16 for both). Read once, at import of grouped_gemm_flydsl_fp8.
     "PRIMUS_FP8_BWD": lambda: os.getenv("PRIMUS_FP8_BWD", "all"),
+    # Per-tensor FP8 quantization of the activation (forward) and output gradient (backward) of the
+    # FlyDSL FP8 grouped GEMM with the HIP kernel that reads only the rows below sum(group_lens), not
+    # the masked XLA reduction + convert over the whole buffer. Only "0" turns it off (bit-identical
+    # either way). Read once, at import of grouped_gemm_flydsl_fp8.
+    "PRIMUS_FP8_ROW_QUANT": lambda: os.getenv("PRIMUS_FP8_ROW_QUANT", "1") != "0",
     # ================== Read by the C++ extension ==================
     # These getters mirror the C++ parsing so Python can report the effective value; C++ reads
     # the variable itself and caches it once per process.

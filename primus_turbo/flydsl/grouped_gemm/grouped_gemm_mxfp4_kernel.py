@@ -53,6 +53,7 @@ from primus_turbo.flydsl.utils.prims import (
 from primus_turbo.flydsl.utils.gemm_epilogue_helper import (
     DGLU_BAND_ROWS,
     DGLU_CO_BANDS,
+    GLU_CO_LDS_WORDS,
     LDS_WORDS_PER_WAVE,
     MXFP4DualQuantStore,
     MXFP4DualQuantStoreDglu,
@@ -785,8 +786,12 @@ def _build_grouped_mxfp4_nt_kernel(
                     row_sr=epi_row_sr,
                     col_sr=epi_col_sr,
                     sr_seed=SR_SEED,
+                    co_tile=True,  # the tile's col-wise blocks leave as 128 B runs per feature
+                    # The col-out tile staging takes the dead A pool.
+                    co_lds=fx.recast_iter(fx.Int32, lds.A_e.ptr),
                 )
                 assert 4 * LDS_WORDS_PER_WAVE * 4 <= (NBB + _NOBUF) * _B_SLOT
+                assert GLU_CO_LDS_WORDS * 4 <= NABUF * _A_SLOT
                 store_c = StoreCSwiGLUQuant(*_glu_args, quant_store=_q, **_glu_kw)
                 pad_row_base = _lane_tbl_get(_pad0, group_idx) + bm * I32(BLOCK_M) + I32(wave_m_off)
             else:

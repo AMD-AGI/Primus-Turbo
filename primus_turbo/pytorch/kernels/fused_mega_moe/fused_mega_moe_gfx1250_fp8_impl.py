@@ -6,14 +6,15 @@
 
 """The Mega MoE stages in MXFP8 on gfx1250.
 
-The bf16 Mega's protocol (``fused_mega_moe_gfx1250_impl``: the dispatch prologue, the per-expert dispatch flags,
-the combine and reduce) with E4M3 rows + raw E8M0 scale rows on the wire, quantized once on the token's rank, and
-the stock gfx1250 MX kernels in between: the quantizers (``mxfp8_quant_gfx1250``) and the grouped / variable-K
-GEMMs (``gemm_mxfp8_kernel_gfx1250``) of the routed-expert grouped path. A dispatched row is gathered into pool
-order with its codes and scales kept and its column copy re-quantized (``grouped_gather_fp8_quant_mxfp8``). The
-pool's padding rows are zero, so one offsets table, the prologue's 256-aligned ``num_tokens_per_expert_prefix``,
-serves every grouped kernel, and a GEMM row comes out as the grouped path computes it from the same operands.
-The combine stays bf16. Dispatch and GEMM run one after the other: the transfer does not overlap the GEMM at EP > 1.
+The bf16 Mega's protocol (``fused_mega_moe_gfx1250_impl``: the dispatch prologue, the per-expert dispatch flags, the
+combine and reduce) with E4M3 rows + raw E8M0 scale rows on the wire, quantized once on the token's rank, and the
+stock gfx1250 MX kernels in between: the quantizers (``quantization/gfx1250/mxfp8_quant_kernel``) and the grouped /
+variable-K GEMMs (``gemm/gfx1250/gemm_mxfp8_kernel``) of the routed-expert grouped path. A dispatched row is
+gathered into pool order with its codes and scales kept and its column copy re-quantized
+(``grouped_gather_fp8_quant_mxfp8``). The pool's padding rows are zero, so one offsets table, the prologue's
+256-aligned ``num_tokens_per_expert_prefix``, serves every grouped kernel, and a GEMM row comes out as the grouped
+path computes it from the same operands. The combine stays bf16. Dispatch and GEMM run one after the other: the
+transfer does not overlap the GEMM at EP > 1.
 
 Forward: send x, gather + column copy (dW1's, saved), fc1, GLU with the routing weight + quant (fc2's rows, dW2's
 columns), fc2, combine. Backward: send dy, gather + column copy (dW2's), fc2 dgrad, GLU backward + quant + the
@@ -25,7 +26,7 @@ from typing import Optional
 
 import torch
 
-from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import (
+from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
     grouped_gemm_mxfp8_gfx1250,
     grouped_gemm_mxfp8_variable_k_gfx1250,
 )
@@ -40,13 +41,12 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
     align,
     check_combine_capacity,
 )
-from primus_turbo.flydsl.quantization import mxfp8_quant_gfx1250 as Q
+from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
 from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import _version_keyed_weight_prep
 
-# The quantizer's ``layout`` for a column copy: row-major codes as a wgrad's A operand (MX_A), 16x16 blocks as its
-# B operand (MX_B). Row copies are A operands.
-_COLS_A, _COLS_B = 0, Q.SHUF_COL
+# The quantizer's ``layout``: both copies in 16x16 blocks, the MX GEMM's operand layout (MX_A / MX_B).
+_LAYOUT = Q.SHUF_ROW | Q.SHUF_COL
 
 
 # local experts the dispatch-only launch's waiting workgroup has a lane for (``dispatch_gemm_kernel``)
@@ -72,19 +72,27 @@ def check(w1: torch.Tensor, *activation) -> None:
         glu_form(*activation)
 
 
-def glu_form(activation) -> tuple:
-    """``(activation, clamp_limit)`` of the quantizers' GLU for a Mega ``GLUActivation``: SiLU-SwiGLU, plain or with
-    Megatron's clamp (``GLUActivation.swiglu``). Any other spec raises -- the stages compute the model's activation
-    exactly or not at all -- and so does ``None``, the bf16 kernels' default (gate clamped on both sides)."""
+def glu_form(activation) -> dict:
+    """The quantizers' GLU keywords (``activation``, ``clamp_limit``, ``alpha``, ``glu_offset``) for a Mega
+    ``GLUActivation``: ``g * sigmoid(alpha * g) * (u + glu_offset)``, alpha > 0 and glu_offset >= 0, with
+    Megatron's clamp, the gate from above and up on both sides by one limit, or none. That is SiLU-SwiGLU
+    (``GLUActivation.swiglu``) and Megatron's
+    ``quick_geglu`` (``GLUActivation.swigluoai``, MiniMax-M3's activation). Any other spec raises -- the stages
+    compute the model's activation exactly or not at all -- and so does ``None``, the bf16 kernels' default (gate
+    clamped on both sides)."""
     a = GLUActivation() if activation is None else GLUActivation(*activation)
-    lo, hi, up = (None if v is None or math.isinf(v) else float(v) for v in a[2:])
-    if a.alpha == 1.0 and a.glu_offset == 0.0 and lo is None and hi == up:
+    lo, hi, up, g_tanh, u_tanh = (None if v is None or math.isinf(v) else float(v) for v in a[2:])
+    no_tanh = g_tanh is None and u_tanh is None
+    scaled = math.isfinite(a.alpha) and a.alpha > 0 and 0 <= a.glu_offset < math.inf
+    if lo is None and hi == up and no_tanh and scaled:
         if up is not None and up <= 0:
-            raise ValueError(f"MXFP8 MegaMoE on gfx1250: the SwiGLU clamp limit must be positive, got {up}")
-        return "silu", up
+            raise ValueError(f"MXFP8 MegaMoE on gfx1250: the GLU clamp limit must be positive, got {up}")
+        return dict(activation="silu", clamp_limit=up, alpha=float(a.alpha), glu_offset=float(a.glu_offset))
     raise NotImplementedError(
-        f"MXFP8 MegaMoE on gfx1250 computes SiLU-SwiGLU, plain or with Megatron's clamp "
-        f"(GLUActivation.swiglu(limit)); got {a}"
+        f"MXFP8 MegaMoE on gfx1250 computes the SiLU-SwiGLU forms g * sigmoid(alpha * g) * (u + glu_offset), "
+        f"alpha > 0 and glu_offset >= 0, with Megatron's clamp (the gate from above, up on both sides, one limit) "
+        f"or none, and without a tanh: GLUActivation.swiglu(limit) or "
+        f"GLUActivation.swigluoai(alpha, limit, glu_offset); got {a}"
     )
 
 
@@ -109,7 +117,7 @@ def _weights(w: torch.Tensor) -> tuple:
     return _version_keyed_weight_prep(w, "_mega_mx1250_prep", prep)
 
 
-def _send(t: torch.Tensor, handle: DispatchHandle, cols_layout: int, cols: bool = True) -> tuple:
+def _send(t: torch.Tensor, handle: DispatchHandle, cols: bool = True) -> tuple:
     """Quantize ``t [T, H]`` by rows, dispatch them to the experts' ranks and gather the rows that landed here
     into pool order: ``(rows, scales, columns, scales)`` (the columns None without ``cols``)."""
     q, s = Q.quant_mxfp8_rows(t.contiguous())
@@ -122,7 +130,7 @@ def _send(t: torch.Tensor, handle: DispatchHandle, cols_layout: int, cols: bool 
         handle.num_tokens_per_expert_prefix,
         total_m=handle.pool_row_to_route.numel(),
         cols=cols,
-        layout=cols_layout,
+        layout=_LAYOUT,
     )
     return out[:4]
 
@@ -157,7 +165,7 @@ def stage1_forward(x, w1, group, topk_idx, topk_weights, save_bwd: bool = True):
         )
     check_combine_capacity(x.shape[0], topk_idx.shape[-1], x.shape[1])
     handle, dispatch_weights = run_dispatch_prologue(x, w1, group, topk_idx, topk_weights)
-    xr, sxr, xc, sxc = _send(x, handle, _COLS_B, cols=save_bwd)
+    xr, sxr, xc, sxc = _send(x, handle, cols=save_bwd)
     W1, sW1, _, _ = _weights(w1)
     l1 = _grouped(xr, sxr, W1, sW1, handle)
     return l1, dispatch_weights, handle, ((xc, sxc) if save_bwd else None), None
@@ -166,17 +174,16 @@ def stage1_forward(x, w1, group, topk_idx, topk_weights, save_bwd: bool = True):
 def stage2_forward(l1, w2, handle, topk_idx, dispatch_weights, activation, save_bwd: bool = True):
     """GLU (routing weight inside) + quant, fc2, combine -> ``(y [T, H], act_col)``, ``act_col`` (the activation's
     column copy and its scales) dW2's operand, None (and not built) without ``save_bwd``."""
-    act, clamp = glu_form(activation)
+    glu = glu_form(activation)
     handle = DispatchHandle(*handle)
     ar, sar, ac, sac, *_ = Q.grouped_glu_quant_mxfp8(
         l1,
         dispatch_weights,
         handle.num_tokens_per_expert,
         handle.num_tokens_per_expert_prefix,
-        act,
-        clamp,
-        layout=_COLS_B,
+        layout=_LAYOUT,
         cols=save_bwd,
+        **glu,
     )
     W2, sW2, _, _ = _weights(w2)
     y = combine_only_gfx1250(_grouped(ar, sar, W2, sW2, handle), handle, topk_idx)
@@ -187,10 +194,10 @@ def stage2_backward(grad_y, l1, dispatch_weights, w2, handle, act_col, activatio
     """dy dispatch + fc2 dgrad + GLU backward + quant + dW2 -> ``(grad_l1 rows, grad_l1 columns, grad_gate [P],
     dW2)``, each copy with its scales; dW2 None when added into ``dw2_out``, or when ``act_col`` is None (the
     forward kept no column copy: w2 needs no gradient), and then no dy column copy is built either."""
-    act, clamp = glu_form(activation)
+    glu = glu_form(activation)
     handle = DispatchHandle(*handle)
     dw2 = act_col is not None
-    dr, sdr, dc, sdc = _send(grad_y.to(torch.bfloat16), handle, _COLS_A, cols=dw2)
+    dr, sdr, dc, sdc = _send(grad_y.to(torch.bfloat16), handle, cols=dw2)
     _, _, W2t, sW2t = _weights(w2)
     grad_gate, gr, sgr, gc, sgc, *_ = Q.grouped_dglu_quant_mxfp8(
         _grouped(dr, sdr, W2t, sW2t, handle),
@@ -198,9 +205,8 @@ def stage2_backward(grad_y, l1, dispatch_weights, w2, handle, act_col, activatio
         dispatch_weights,
         handle.num_tokens_per_expert,
         handle.num_tokens_per_expert_prefix,
-        act,
-        clamp,
-        layout=_COLS_A,
+        layout=_LAYOUT,
+        **glu,
     )
     return (gr, sgr), (gc, sgc), grad_gate, (_wgrad((dc, sdc), act_col, handle, dw2_out) if dw2 else None)
 

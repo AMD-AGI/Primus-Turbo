@@ -997,7 +997,7 @@ def test_no_launch_reads_a_mutable_global():
 # which is how the gfx1250 kernels came to read plain dicts unnoticed. So every flydsl module is
 # imported here and each of those launches is held to the same rule; in a fresh interpreter,
 # because some of these packages must not be imported into this one
-# (see test_attention_flydsl_gfx1250.py).
+# (see test_attention_flydsl_mha.py).
 _MODULE_LEVEL_SWEEP = """
 import gc
 import importlib
@@ -1025,6 +1025,7 @@ for line in sorted(
 """
 
 
+@pytest.mark.gfx1250  # host-only; the rest of this file stays skipped on gfx1250
 def test_no_module_level_launch_reads_a_mutable_global():
     import primus_turbo
 

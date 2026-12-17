@@ -13,7 +13,11 @@ fresh tokens and routing, so a GEMM that read the previous call's buffer or flag
 """
 
 import os
+import re
 import socket
+import subprocess
+import sys
+import textwrap
 
 import pytest
 import torch
@@ -208,6 +212,142 @@ def test_dispatch_gemm_scheduling_is_bit_identical(ep1_group, b_nn):
     outs = [dispatch_gemm_nt_gfx1250(x, w, handle, b_nn=b_nn, **opts)[rows] for opts in _SCHEDULES]
     for opts, out in zip(_SCHEDULES[1:], outs[1:]):
         assert torch.equal(out, outs[0]), f"{opts} changed the result"
+
+
+def test_dispatch_gemm_gathered_rows_over_many_calls_ep1(ep1_group):
+    """DeepSeek-V3 L1 at 8192 tokens, 16 calls with fresh tokens and routing: every pool row against fp32. The
+    gathered-A hazard (design note, gfx1250 section) shows in some runs only; the ISA test below checks the code."""
+    from primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel import (
+        dispatch_gemm_nt_gfx1250,
+    )
+    from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import (
+        run_dispatch_prologue,
+    )
+
+    num_tokens, hidden, inter, num_experts, num_topk = 8192, 7168, 2048, 32, 8
+    torch.manual_seed(0)
+    w1 = (torch.randn(num_experts, 2 * inter, hidden, device="cuda") / hidden**0.5).to(torch.bfloat16)
+    for call in range(16):
+        x = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.bfloat16)
+        topk_w, topk_idx = (
+            torch.randn(num_tokens, num_experts, device="cuda").softmax(-1).topk(num_topk, dim=-1)
+        )
+        handle, _ = run_dispatch_prologue(x, w1, ep1_group, topk_idx, topk_w)
+        out = dispatch_gemm_nt_gfx1250(x, w1, handle)
+        prefix = handle.num_tokens_per_expert_prefix.tolist()
+        counts = handle.num_tokens_per_expert.tolist()
+        token = handle.pool_row_to_recv_token.long()
+        xf = x.float()
+        for e in range(num_experts):
+            rows = slice(prefix[e], prefix[e] + counts[e])
+            ref = xf[token[rows]] @ w1[e].float().T
+            rel = (out[rows].float() - ref).norm(dim=-1) / ref.norm(dim=-1).clamp_min(1e-12)
+            bad = (rel > 0.02).nonzero().flatten() + prefix[e]
+            assert bad.numel() == 0, (
+                f"call {call}, expert {e}: {bad.numel()} wrong rows, from {bad[:8].tolist()}"
+            )
+
+
+_ISA_SCRIPT = textwrap.dedent(
+    """
+    import os, socket, sys, torch
+    import torch.distributed as dist
+    from primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel import dispatch_gemm_nt_gfx1250
+    from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import run_dispatch_prologue
+
+    hidden, inter, num_experts, num_topk, b_nn = (int(v) for v in sys.argv[1:6])
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(s.getsockname()[1]))
+    dist.init_process_group("nccl", rank=0, world_size=1, device_id=torch.device("cuda", 0))
+    torch.manual_seed(0)
+    x = torch.randn(1024, hidden, device="cuda", dtype=torch.bfloat16)
+    topk_w, topk_idx = torch.randn(1024, num_experts, device="cuda").softmax(-1).topk(num_topk, dim=-1)
+    w1 = torch.zeros(num_experts, 2 * inter, hidden, device="cuda", dtype=torch.bfloat16)  # only the code is read
+    w2 = torch.zeros(num_experts, hidden, inter, device="cuda", dtype=torch.bfloat16)
+    handle, _ = run_dispatch_prologue(x, w1, dist.group.WORLD, topk_idx, topk_w)
+    # the L1 forward (NT), or the L2 dgrad's dispatch of dy against w2 (NN)
+    dispatch_gemm_nt_gfx1250(x, w2 if b_nn else w1, handle, b_nn=bool(b_nn))
+    torch.cuda.synchronize()
+    dist.destroy_process_group()
+    """
+)
+
+_VMEM = re.compile(r"^(global_|buffer_|flat_|scratch_)")
+# the counter whose wait at 0 also ends an instruction's operand reads (first match)
+_COUNTER = [("global_load_async", "asynccnt"), ("global_store", "storecnt"), ("buffer_store", "storecnt"),
+            ("flat_store", "storecnt"), ("scratch_store", "storecnt"), ("global_atomic", "storecnt"),
+            ("buffer_atomic", "storecnt"), ("flat_atomic", "storecnt")]  # fmt: skip
+
+
+def _vgprs(line):
+    """The VGPR numbers an instruction names; from v256 on the assembly spells a VGPR by its low 8 bits and
+    gives its number in a comment."""
+    high = [int(r) for r in re.findall(r"/\*v\[?(\d+)", line)]
+    rest = re.sub(r"\S+\s*/\*v[^*]*\*/", "", line)
+    plain = [int(r) for r in re.findall(r"(?<![\w$.\[])v\[?(\d+)", rest)]
+    return high + plain
+
+
+def _msb_switches_before_operand_reads(lines):
+    """Each s_set_vgpr_msb behind a VMEM instruction with VGPR operands and no wait in between for its operand
+    reads (depctr_vm_vsrc(0), xcnt 0, or its counter at 0). A straight scan: a path through a branch is not
+    followed."""
+    pending, sites = [], []
+    for i, line in enumerate(lines):
+        op, args = (line.split(None, 1) + [""])[:2]
+        if _VMEM.match(op) and _vgprs(args):
+            pending.append((i, next((c for p, c in _COUNTER if op.startswith(p)), "loadcnt")))
+        elif (op == "s_wait_alu" and "depctr_vm_vsrc(0)" in args) or (
+            op == "s_wait_xcnt" and args in ("0", "0x0")
+        ):
+            pending.clear()
+        elif op in ("s_wait_loadcnt", "s_wait_storecnt", "s_wait_asynccnt") and args in ("0", "0x0"):
+            pending = [p for p in pending if p[1] != op[7:]]
+        elif op == "s_set_vgpr_msb" and pending:
+            sites.append(f"{lines[pending[-1][0]]} | {line}")
+        elif op == "s_endpgm":
+            pending.clear()
+    return sites
+
+
+def _check_no_msb_switch_before_operand_reads(path, b_nn):
+    what = f"{'NN' if b_nn else 'NT'} {path}"
+    code = path.read_text().split(".amdgpu_metadata")[0]
+    lines = [x for x in (ln.split(";")[0].split("//")[0].strip() for ln in code.splitlines()) if x]
+    lines = [x for x in lines if not x.startswith(".") and not x.endswith(":")]
+    assert any(x.startswith("ds_load_tr16") for x in lines) == bool(b_nn), (
+        f"{what}: the other layout's kernel"
+    )
+    # the scan only means something where the hazard can be: MSB switches, and gathered loads on high VGPRs
+    assert any(x.startswith("s_set_vgpr_msb") for x in lines), f"{what}: no s_set_vgpr_msb"
+    gathered = [x for x in lines if x.startswith("global_load_async_to_lds_b128")]
+    assert any(max(_vgprs(x.split(None, 1)[1]), default=0) >= 256 for x in gathered), (
+        f"{what}: no gathered load on a VGPR from v256 on, first {gathered[:2]}"
+    )
+    sites = _msb_switches_before_operand_reads(lines)
+    assert not sites, f"{what}: {len(sites)} MSB switches before operand reads, first {sites[:2]}"
+
+
+@pytest.mark.parametrize(
+    "hidden, inter, num_experts, num_topk",
+    [(7168, 2048, 32, 8), (3584, 3072, 224, 16)],
+    ids=["deepseek_v3", "kimi"],
+)
+def test_dispatch_gemm_isa_waits_for_operand_reads(tmp_path, hidden, inter, num_experts, num_topk):
+    """The gathered-A hazard (design note, gfx1250 section) in the compiled dispatch + GEMM kernels, NT and NN, at
+    EP1 and 1024 tokens: no s_set_vgpr_msb may follow a VMEM instruction before it has read its operands. Compiles
+    each in its own child process with the IR dump on: both are dumped under the same kernel name."""
+    for b_nn in (0, 1):
+        dump = tmp_path / ("nn" if b_nn else "nt")
+        env = dict(os.environ, FLYDSL_DUMP_IR="1", FLYDSL_DUMP_DIR=str(dump), FLYDSL_RUNTIME_ENABLE_CACHE="0")
+        args = [str(v) for v in (hidden, inter, num_experts, num_topk, b_nn)]
+        r = subprocess.run([sys.executable, "-c", _ISA_SCRIPT, *args], env=env, capture_output=True, text=True,
+                           timeout=900)  # fmt: skip
+        assert r.returncode == 0, r.stderr[-4000:]
+        isa = [p for p in dump.rglob("*final_isa.s") if "dispatch_gemm" in str(p.relative_to(dump))]
+        assert len(isa) == 1, f"dispatch_gemm ISA dumped under {dump}: {isa}"
+        _check_no_msb_switch_before_operand_reads(isa[0], b_nn)
 
 
 @pytest.mark.parametrize(

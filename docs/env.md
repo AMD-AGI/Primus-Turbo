@@ -24,12 +24,12 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PRIMUS_TURBO_GEMM_BACKEND` | `str \| None` | unset | GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a per-precision list: "FP4:HIPBLASLT,FP8:AITER", with "other:&lt;backend&gt;" for the rest. Any slot also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT". Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no code-level setting (`GlobalBackendManager.set_gemm_backend`); the five backend variables and PRIMUS_TURBO_AUTO_TUNE are read again after `GlobalBackendManager.reset()`. |
+| `PRIMUS_TURBO_GEMM_BACKEND` | `str \| None` | unset | GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a per-precision list: "FP4:HIPBLASLT,FP6:FLYDSL,FP8:AITER", with "other:&lt;backend&gt;" for the rest. Any slot also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT". Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no code-level setting (`GlobalBackendManager.set_gemm_backend`); the five backend variables and PRIMUS_TURBO_AUTO_TUNE are read again after `GlobalBackendManager.reset()`. |
 | `PRIMUS_TURBO_GROUPED_GEMM_BACKEND` | `str \| None` | unset | Grouped GEMM backend. Same format as PRIMUS_TURBO_GEMM_BACKEND. |
-| `PRIMUS_TURBO_ATTN_BACKEND` | `str \| None` | unset | Flash-attention backend (dense and varlen share it). Same per-precision format as PRIMUS_TURBO_GEMM_BACKEND. Unset auto-selects: FLYDSL when eligible, else the op's fallback. GLUON is explicit, never auto-selected, and its backward covers head dim 128 only (other inputs that need gradients are refused before launch); it is dense-only, so selecting it makes varlen dispatch fail before launch. Flash and sparse attention keep separate keys because their backend sets differ (only flash has AITER, only sparse has TRITON). |
+| `PRIMUS_TURBO_ATTN_BACKEND` | `str \| None` | unset | Flash-attention backend (dense and varlen share it). Same per-precision format as PRIMUS_TURBO_GEMM_BACKEND. Unset auto-selects: FLYDSL when eligible, else the op's fallback. GLUON is explicit, never auto-selected, and its backward covers head dims 128 and 192/128 only (other inputs that need gradients are refused before launch); it is dense-only, so selecting it makes varlen dispatch fail before launch. Flash and sparse attention keep separate keys because their backend sets differ (only flash has AITER, only sparse has TRITON). |
 | `PRIMUS_TURBO_SPARSE_ATTN_BACKEND` | `str \| None` | unset | Sparse-attention (DeepSeek-V4 sparse-MLA) backend, e.g. FLYDSL, TRITON, or "autotune". |
 | `PRIMUS_TURBO_MLA_BWD_IMPL` | `str` | `flydsl` | Kernels of the gfx1250 DeepSeek-V3 MLA attention backward (qk 192 / v 128) under the FLYDSL backend: "flydsl" (unset or blank) or "hk", the HipKittens kernels, which hand a call they cannot take to FlyDSL (e.g. seqlen_q % 384 not 0 or 256, see their README). Read at the first MLA backward (attention_flydsl_gfx1250_mla_impl.mla_bwd_impl); another value raises ValueError. |
-| `PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB` | `int` | `5120` | Most dS scratch, in MiB, the FlyDSL gfx1250 MLA backward holds at once (5120 when unset). The backward stores dS between its dK / dV and dQ kernels, about batch * heads * seqlen_q * seqlen_kv bytes in all (4.33 GB at b2 s4096 h128): all heads on one scratch when that is within this, else the heads in chunks, two in flight, that are (gfx1250_mla.bwd.ds_chunkings; a few percent slower); below two heads' scratch (0 included) it runs one head at a time, on that one head's scratch even when it is over this (about batch * seqlen_q * seqlen_kv bytes: 16 GiB at seqlen 131072; a device without that much free memory raises torch.OutOfMemoryError). Read at every MLA backward (through the cache); a value that is not a non-negative integer raises ValueError. |
+| `PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB` | `int` | `5120` | Most dS scratch, in MiB, the FlyDSL gfx1250 MLA backward holds at once (5120 when unset). The backward stores dS between its dK / dV and dQ kernels, about batch * heads * seqlen_q * seqlen_kv bytes in all (4.33 GB at b2 s4096 h128): all heads on one scratch when that is within this, else the heads in chunks, two in flight, that are (gfx1250.mla.bwd.ds_chunkings; a few percent slower); below two heads' scratch (0 included) it runs one head at a time, on that one head's scratch even when it is over this (about batch * seqlen_q * seqlen_kv bytes: 16 GiB at seqlen 131072; a device without that much free memory raises torch.OutOfMemoryError). Read at every MLA backward (through the cache); a value that is not a non-negative integer raises ValueError. |
 | `PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND` | `str \| None` | unset | MoE dispatch/combine EP backend: TURBO (the default when unset), DEEP_EP, or a custom EP name such as UCCL_EP. "autotune" is rejected with an AssertionError. |
 
 ### Auto-tune
@@ -37,6 +37,12 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `PRIMUS_TURBO_AUTO_TUNE` | `bool` | `False` | "1" turns auto-tuning across registered kernel backends on for every op, and the FlyDSL kernel-level tuners with it. An explicit per-op backend still wins over it, and so does `GlobalBackendManager.set_auto_tune`. Read at the first dispatch or FlyDSL launch. |
+
+### Fused collective GEMMs
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `PRIMUS_TURBO_FUSED_GEMM_CONFIG` | `str \| None` | unset | Path of a JSON file of launch-knob rules for the fused collective GEMMs (GemmA2A, A2AGemm, AgGemm, GemmRS) behind the Ulysses ops; format in `primus_turbo/flydsl/fused_collective_gemm/launch_config.py`. Unset: the kernels' shape heuristics. Every rank of a group must read the same file: the ranks launch one kernel together, and ranks with different rules can hang. Read at the first fused launch. |
 
 ### Dispatch diagnostics
 
@@ -50,7 +56,7 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32` | `bool` | `True` | Whether the attention V3 (CK) backward accumulates with FP32 atomics. Only "0" disables it; unset, "1" and any other value keep it on. Read at the first forward that does not pass `is_v3_atomic_fp32` explicitly. |
-| `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT` | `bool` | `False` | "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite `out` with beta=0 instead of accumulating into it, when the caller allows it and no CUDA graph is being captured. |
+| `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT` | `bool` | `False` | "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite `out` with beta=0 instead of accumulating into it, when the caller allows it and no CUDA graph is being captured. The dense MXFP6 wgrad (`gemm_fp6` with a fused `main_grad`) follows the same switch for a bf16 `main_grad`. |
 
 ### Expert parallel
 
@@ -84,6 +90,7 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 | `PRIMUS_FLYDSL_WG_MAX_G` | `int` | `64` | Largest group count the FlyDSL variable-K (wgrad) kernel is used for. It ranks groups with one 64-lane wave, so 64 is the correct value; larger values are for sensitivity tests only. Read once, at import of grouped_gemm_flydsl. |
 | `PRIMUS_FLYDSL_NN`<br>`PRIMUS_FLYDSL_NT`<br>`PRIMUS_FLYDSL_WG` | `str` | `` | FlyDSL grouped GEMM tile overrides for the forward (NN), input-gradient (NT) and weight-gradient (WG) kernels, e.g. "BM=128,GROUP_M=2"; they apply to every shape. |
 | `PRIMUS_FP8_BWD` | `str` | `all` | Backward of the FlyDSL FP8 grouped GEMM: "all" (FP8 dA and dW, the default), "dgrad" (FP8 dA, bf16 dW) or "bf16" (bf16 for both). Read once, at import of grouped_gemm_flydsl_fp8. |
+| `PRIMUS_FP8_ROW_QUANT` | `bool` | `True` | Per-tensor FP8 quantization of the activation (forward) and output gradient (backward) of the FlyDSL FP8 grouped GEMM with the HIP kernel that reads only the rows below sum(group_lens), not the masked XLA reduction + convert over the whole buffer. Only "0" turns it off (bit-identical either way). Read once, at import of grouped_gemm_flydsl_fp8. |
 
 ### Read by the C++ extension
 

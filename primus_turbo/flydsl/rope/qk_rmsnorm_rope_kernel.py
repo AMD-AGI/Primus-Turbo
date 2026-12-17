@@ -1049,6 +1049,15 @@ def _launch(compiled, key, kwargs_fn, args):
     state = _CALL_STATE_CACHE.get(key)
     if state is None:
         kwargs = kwargs_fn()
+        if getattr(compiled, "_call_state_cache", None) is None:
+            # FlyDSL >= 0.5: a plain ``compiled(**kwargs)`` traces and lowers the launcher on
+            # every call before its cache lookup (~50 ms of host time per call here), so
+            # compile once and reuse the CompiledFunction. Its call is positional and skips the
+            # Constexpr slots, which ``key`` already pins. ``flyc.compile`` runs this launch.
+            # Under FLYDSL COMPILE_ONLY it returns None: keep the plain path then.
+            fn = flyc.compile(compiled, **kwargs)
+            _CALL_STATE_CACHE[key] = (lambda a, _fn=fn: _fn(*a)) if fn is not None else False
+            return
         compiled(**kwargs)
         state = _flydsl_call_state(compiled, kwargs)
         _CALL_STATE_CACHE[key] = state if state is not None else False

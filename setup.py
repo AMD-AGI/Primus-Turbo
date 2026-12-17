@@ -108,10 +108,10 @@ def check_submodules():
 
 
 # -------- gfx1250 MLA attention backward HipKittens code objects --------
-# csrc/kernels/attention/hipkittens/gfx1250_mla/hsaco.py builds them into primus_turbo/lib/hk_gfx1250_mla with
+# csrc/kernels/attention/hipkittens/gfx1250/mla/hsaco.py builds them into primus_turbo/lib/hk_gfx1250_mla with
 # the flags its manifest.json pins (not the extension's); output that is not the pinned bytes is dropped, and
 # the backward stays on FlyDSL. PRIMUS_TURBO_BUILD_HK_MLA=0 (or false, off, empty) skips the step.
-HK_MLA_HSACO = PROJECT_ROOT / "csrc" / "kernels" / "attention" / "hipkittens" / "gfx1250_mla" / "hsaco.py"
+HK_MLA_HSACO = PROJECT_ROOT / "csrc" / "kernels" / "attention" / "hipkittens" / "gfx1250" / "mla" / "hsaco.py"
 
 
 def build_hk_mla_hsaco(offload_arch_list):
@@ -253,14 +253,14 @@ def get_offload_archs():
     if BUILD_JAX and "gfx1250" in arch_list:
         raise ValueError("The JAX backend is not supported on gfx1250.")
 
-    # Mixing gfx1250 with gfx942/gfx950 disables turbo/CK for the *entire* build,
-    # including the other archs. Warn so the degradation is not silent.
+    # CK is unsupported on gfx1250, so a mixed build disables CK for every target.
+    # Turbo remains enabled: its device kernels use per-device architecture guards.
     if "gfx1250" in arch_list and any(a in arch_list for a in ("gfx942", "gfx950")):
         warnings.warn(
             "Building for gfx1250 together with "
-            f"{sorted(set(arch_list) & {'gfx942', 'gfx950'})} disables the turbo (MFMA) and CK "
-            "backends for the whole build, including the non-gfx1250 archs. Build gfx1250 "
-            "separately from gfx942/gfx950 to keep turbo/CK enabled on those archs."
+            f"{sorted(set(arch_list) & {'gfx942', 'gfx950'})} disables the CK backend "
+            "for the whole build, including the non-gfx1250 archs. The Turbo backend "
+            "remains enabled with per-device architecture guards."
         )
 
     macro_arch_list = []
@@ -279,8 +279,7 @@ def ck_backend_enabled():
     """Whether the CK (ck_tile) GEMM backend is compiled into this build.
 
     CK is requested via PRIMUS_TURBO_BUILD_CK (enabled by default), but is force-disabled
-    on gfx1250 where the CK kernels are unsupported. Mirrors how the turbo backend is
-    skipped on gfx1250 (via the PRIMUS_TURBO_GFX1250 guard macro inside csrc).
+    on gfx1250 where the CK kernels are unsupported.
     """
     if not build_ck_backend():
         return False
@@ -386,6 +385,10 @@ def get_common_flags():
     if "--offload-arch=gfx950" in offload_arch_list:
         cxx_flags.append("-DBUILD_HIPKITTENS_BACKEND")
         nvcc_flags.append("-DBUILD_HIPKITTENS_BACKEND")
+        # Same for the MXFP6 packer (quantization_mxfp6_gfx950.cu): its body is guarded on
+        # __gfx950__, and its torch entry points need this to exist at all.
+        cxx_flags.append("-DBUILD_MXFP6_BACKEND")
+        nvcc_flags.append("-DBUILD_MXFP6_BACKEND")
 
     # Max Jobs
     max_jobs = int(os.getenv("MAX_JOBS", "64"))
@@ -402,6 +405,33 @@ def get_common_flags():
             "nvcc": nvcc_flags,
         },
     }
+
+
+def zero_ep_link_args():
+    """ZeroEP (csrc/kernels/moe/zero_ep) creates its queues through the KFD thunk.
+
+    The static libhsakmt is linked with its symbols hidden: ROCr carries its own copy, and an exported
+    one here would interpose on it.
+    """
+    from tools.build_utils import rocm_sdk_devel_library_home
+
+    candidates = [Path(_join_rocm_home("lib"))]
+    sdk = rocm_sdk_devel_library_home()
+    if sdk:
+        candidates.insert(0, Path(sdk) / "lib")
+    for lib in candidates:
+        if (lib / "libhsakmt.a").exists():
+            sysdeps = lib / "rocm_sysdeps" / "lib"
+            return [
+                str(lib / "libhsakmt.a"),
+                f"-L{sysdeps}",
+                f"-Wl,-rpath,{sysdeps}",
+                "-ldrm",
+                "-ldrm_amdgpu",
+                "-lnuma",
+                "-Wl,--exclude-libs,libhsakmt.a",
+            ]
+    raise RuntimeError(f"gfx1250 build needs libhsakmt.a (looked in {[str(c) for c in candidates]})")
 
 
 def build_kernels_extension():
@@ -430,6 +460,10 @@ def build_kernels_extension():
         Path(PROJECT_ROOT / "3rdparty" / "hipkittens" / "include"),
     ]
     library_dirs = []
+
+    offload_arch_list, _ = get_offload_archs()
+    if "--offload-arch=gfx1250" in offload_arch_list:
+        extra_flags["extra_link_args"] += zero_ep_link_args()
 
     if ROCSHMEM_LIBRARY is None:
         extra_flags["extra_compile_args"]["nvcc"].append("-DDISABLE_ROCSHMEM")
@@ -569,7 +603,7 @@ if __name__ == "__main__":
     # 0.4.* is excluded because the kernels here were never ported to or validated on
     # that line (0.2.4 -> 0.3.4.1 was #544; aiter itself skipped 0.4.2 -> 0.5.0).
     # NOTE: the gfx1250 attention kernels carry their own, tighter requirement in
-    # primus_turbo/flydsl/attention/gfx1250/flydsl_version.py and will decline (and
+    # primus_turbo/flydsl/attention/gfx1250/mha/flydsl_version.py and will decline (and
     # let the dispatcher fall back) on a flydsl this range admits but that one does
     # not. Widen FLYDSL_REQUIREMENT there only after re-validating on gfx1250 hardware.
     install_requires.append("flydsl>=0.3.4.1,!=0.4.*,<0.6")
@@ -597,7 +631,8 @@ if __name__ == "__main__":
         long_description=(PROJECT_ROOT / "README.md").read_text(encoding="utf-8"),
         long_description_content_type="text/markdown",
         packages=find_packages(exclude=["tests", "tests.*"]),
-        package_data={"primus_turbo": ["lib/*.so", *hk_mla_package_data]},
+        # jax/lax/*.cc: compiled with hipcc on first use from the installed package (grouped_gemm_flydsl.py).
+        package_data={"primus_turbo": ["lib/*.so", "jax/lax/*.cc", *hk_mla_package_data]},
         ext_modules=ext_modules,
         cmdclass={"build_ext": TurboBuildExt.with_options(use_ninja=True)},
         entry_points=entry_points,

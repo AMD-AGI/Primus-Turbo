@@ -425,6 +425,10 @@ def _launch_grouped_gemm_bf16_nt(
             f"nt_half={nt_half} must be 0 or 1 and needs persist, nt_ovl, head_pipe, epi_chunk=1, an even "
             f"wmma_m_rep and fewer fragment reads than matrix ops on the half-height wave grid"
         )
+    if nt_half and not nt_c1:
+        raise ValueError(
+            "nt_half needs nt_c1 > 0: without it the half-height wave grid writes wrong output under skewed routing"
+        )
     XCD_SPAN = (
         xcd_band * num_xcd if (num_xcd > 1 and xcd_band > 0 and TOTAL_TILES >= xcd_band * num_xcd) else 0
     )
