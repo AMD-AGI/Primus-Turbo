@@ -25,6 +25,16 @@ TILES = {
 
 
 @gluon.jit
+def _nb_hash_bit(idx, k):
+    """Sign scheme (ops/scheme2.py _hash_bit): counter-hash bit (int32 0/1) of index idx under key k (int32 bits)."""
+    x = idx.to(gl.uint32) + k.to(gl.uint32, bitcast=True)
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = (x >> 16) ^ x
+    return (x & 1).to(gl.int32)
+
+
+@gluon.jit
 def _chiplet(pid, num_workgroups, num_xcds: gl.constexpr):
     xcd = pid % num_xcds
     pos_in_xcd = pid // num_xcds
@@ -201,13 +211,36 @@ def _epi(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     ACCUM: gl.constexpr,
+    gm0=0,
+    gn0=0,
+    nb_key_a=None,
+    nb_key_b=None,
+    nb_glob=None,
+    NB_ROWS: gl.constexpr = 0,
+    NB_OUT: gl.constexpr = 0,
 ):
     # one LDS tile, TDM store (beta = 1: TDM-load the old C tile, add in fp32, one rounding)
+    # NB_OUT (sign scheme, as dsv4up's _store_half): output sign of row m / column n of the GEMM (gm0 / gn0: the
+    # tile's first row / column in the unsplit GEMM) = glob ^ hash(m, key_a) ^ hash(n, key_b); applied to the fp32
+    # accumulator before a beta-1 add, else to the sign bit of the rounded value.
     c_desc = tdm.make_tensor_descriptor(
         base=c_ptr, shape=(M, N), strides=(stride_cm, 1), block_shape=(BLOCK_M, BLOCK_N), layout=c_layout
     )
     out = acc
+    if NB_OUT:
+        nb_m = gm0 + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, WMMA))
+        nb_n = gn0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, WMMA))
+        if NB_ROWS:
+            nb_r = _nb_hash_bit(nb_m, nb_key_a) ^ nb_glob
+            nb_c = _nb_hash_bit(nb_n, nb_key_b)
+        else:
+            nb_r = nb_m * 0 + nb_glob
+            nb_c = nb_n * 0
     if ACCUM:
+        if NB_OUT:  # unsign the fp32 accumulator BEFORE the old C enters
+            out = (
+                (out.to(gl.int32, bitcast=True) ^ gl.expand_dims(nb_r << 31, 1)) ^ gl.expand_dims(nb_c << 31, 0)
+            ).to(gl.float32, bitcast=True)
         gl.barrier()
         tdm.async_load(c_desc, [row0, col0], c_shared)
         tdm.async_wait(0)
@@ -215,12 +248,25 @@ def _epi(
         old = c_shared.load(layout=WMMA)
         gl.barrier()
         out = out + old.to(gl.float32)
-    c_shared.store(out.to(c_ptr.type.element_ty))
+        c_shared.store(out.to(c_ptr.type.element_ty))
+    elif NB_OUT:
+        cv = out.to(c_ptr.type.element_ty)
+        if c_ptr.type.element_ty.primitive_bitwidth == 16:
+            mr = gl.expand_dims((nb_r << 15).to(gl.int16), 1)
+            mc = gl.expand_dims((nb_c << 15).to(gl.int16), 0)
+            cv = ((cv.to(gl.int16, bitcast=True) ^ mr) ^ mc).to(c_ptr.type.element_ty, bitcast=True)
+        else:
+            mr = gl.expand_dims(nb_r << 31, 1)
+            mc = gl.expand_dims(nb_c << 31, 0)
+            cv = ((cv.to(gl.int32, bitcast=True) ^ mr) ^ mc).to(c_ptr.type.element_ty, bitcast=True)
+        c_shared.store(cv)
+    else:
+        c_shared.store(out.to(c_ptr.type.element_ty))
     tdm.async_store(c_desc, [row0, col0], c_shared)
     tdm.async_wait(0)
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["nb_key_a", "nb_key_b", "nb_glob"])
 def dsv4s_gemm_kernel(
     a_ptr,
     b_ptr,
@@ -251,8 +297,16 @@ def dsv4s_gemm_kernel(
     stride_c1m: gl.constexpr = 0,
     SPLIT_AXIS: gl.constexpr = 0,
     SPLIT0: gl.constexpr = 0,
+    NUMBUG_CNEG: gl.constexpr = 0,  # sign scheme: selects the compile that gets C-neg on every WMMA (ops/scheme2.py)
+    nb_key_a=None,  # sign-scheme output sign (NUMBUG_S3_FUSED; operands arrive producer-signed): int32 key bits of
+    nb_key_b=None,  # scheme2.key(c, "A" / "B") and the Scheme 1 output sign bit; None = plain launch
+    nb_glob=None,
+    NB_ROWS: gl.constexpr = 0,
+    NB_OUT: gl.constexpr = 0,
 ):
     # C[M,N] (+)= A[M,K] . B[N,K]^T; K-contiguous A/B, row-major C; M % BLOCK_M, N % BLOCK_N, K % BK == 0, K >= 3*BK
+    # Every output's chain runs one WMMA per 128-wide K chunk in ascending K (as dsv4up), so the Scheme 1 C-neg compile
+    # and the output sign (-1)^(K/128 - 1) are the same as dsv4up's.
     pid_m, pid_n = _pids(M, N, BLOCK_M, BLOCK_N, GRID_MN, GROUP_M)
     dot_a: gl.constexpr = gl.DotOperandLayout(0, WMMA, 16)
     dot_b: gl.constexpr = gl.DotOperandLayout(1, WMMA, 16)
@@ -371,6 +425,13 @@ def dsv4s_gemm_kernel(
             BLOCK_M,
             BLOCK_N,
             ACCUM,
+            pid_m * BLOCK_M,
+            pid_n * BLOCK_N,
+            nb_key_a,
+            nb_key_b,
+            nb_glob,
+            NB_ROWS,
+            NB_OUT,
         )
     else:
         # split-output epilogue (same contract as dsv4up_gemm_split): C = [out0 | out1] along M (SPLIT_AXIS 1) or N
@@ -406,9 +467,17 @@ def dsv4s_gemm_kernel(
                 BLOCK_M,
                 BLOCK_N,
                 ACCUM,
+                pid_m * BLOCK_M,
+                pid_n * BLOCK_N,
+                nb_key_a,
+                nb_key_b,
+                nb_glob,
+                NB_ROWS,
+                NB_OUT,
             )
         else:
-            _epi(c1_ptr, M1, N1, stride_c1m, r1, c1, acc, c_shared, c_layout, WMMA, BLOCK_M, BLOCK_N, ACCUM)
+            _epi(c1_ptr, M1, N1, stride_c1m, r1, c1, acc, c_shared, c_layout, WMMA, BLOCK_M, BLOCK_N, ACCUM,
+                 pid_m * BLOCK_M, pid_n * BLOCK_N, nb_key_a, nb_key_b, nb_glob, NB_ROWS, NB_OUT)
 
 
 def shape_supported(M, N, K, tile="256x128s3"):
@@ -525,14 +594,17 @@ def dsv4s_gemm(
     accumulate=False,
     tile="256x128s3",
     group_m=4,
+    nb=None,
 ):
-    """Same contract as dsv4up_gemm, smaller output tiles (see TILES)."""
+    """Same contract as dsv4up_gemm, smaller output tiles (see TILES). nb: sign-scheme output-sign arguments
+    (scheme2.dense_nb with NB_OPS=0: the operands arrive producer-signed)."""
     M, K = a.shape
     N = b.shape[0]
     assert shape_supported(M, N, K, tile), (M, N, K, tile)
     assert b.shape[1] == K and a.stride(1) == 1 and b.stride(1) == 1
     assert a_packed.shape == (M // 128, K * 4) and b_packed.shape == (N // 128, K * 4)
     assert a_packed.is_contiguous() and b_packed.is_contiguous()
+    assert isinstance(accumulate, bool) or accumulate != 2, "dsv4s: no accumulate=2 epilogue (dsv4up_gemm has it)"
     if out is None:
         assert not accumulate
         out = torch.empty((M, N), dtype=out_dtype, device=a.device)
@@ -542,15 +614,37 @@ def dsv4s_gemm(
     grid, kw = _plan(
         M, N, K, a.stride(0), b.stride(0), out.stride(0), out.dtype, bool(accumulate), tile, group_m
     )
-    dsv4s_gemm_kernel[grid](a, b, out, a_packed, b_packed, **kw)
+    _launch(grid, (a, b, out, a_packed, b_packed), kw, nb)
     return out
 
 
+def _launch(grid, args, kw, nb, **extra):
+    """Plain launch, or the sign-scheme launch (C-neg compile when scheme2.CNEG_NOW, output-sign arguments nb)."""
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.guard("dsv4s_gemm")
+    cn = int(_s2.CNEG_NOW)
+    if not (cn or nb):
+        dsv4s_gemm_kernel[grid](*args, **extra, **kw)
+        return
+    nb = dict(nb or {})
+    assert int(nb.pop("NB_OPS", 1)) == 0 or not (nb.get("NB_ROWS") or nb.get("NB_ALT")), (
+        "dsv4s: operand signs must come from the producer (NB_OPS=0); in-kernel operand signs are dsv4up only"
+    )
+    nb.pop("NB_ALT", None)  # the alternation lives in the operands (producer) and the C-neg compile
+    _s2._CNEG_COMPILING = cn  # read by the LLVM-IR hook if this launch compiles
+    try:
+        dsv4s_gemm_kernel[grid](*args, NUMBUG_CNEG=cn, **nb, **extra, **kw)
+    finally:
+        _s2._CNEG_COMPILING = 0
+
+
 def dsv4s_gemm_split(
-    a, b, a_packed, b_packed, out0, out1, axis, accumulate=False, tile="256x128s3", group_m=4
+    a, b, a_packed, b_packed, out0, out1, axis, accumulate=False, tile="256x128s3", group_m=4, nb=None
 ):
     """dsv4up_gemm_split contract (two row-major outputs, split along "n" or "m" at a multiple of the tile edge) on
-    the smaller-tile kernel. Bit-identical to dsv4up_gemm_split / dsv4up_gemm restricted to each output."""
+    the smaller-tile kernel. Bit-identical to dsv4up_gemm_split / dsv4up_gemm restricted to each output. nb: as
+    dsv4s_gemm (output sign indexed by the unsplit GEMM's rows / columns)."""
     M, K = a.shape
     N = b.shape[0]
     bm, bn, _, _ = TILES[tile]
@@ -558,6 +652,7 @@ def dsv4s_gemm_split(
     assert b.shape[1] == K and a.stride(1) == 1 and b.stride(1) == 1
     assert a_packed.shape == (M // 128, K * 4) and b_packed.shape == (N // 128, K * 4)
     assert a_packed.is_contiguous() and b_packed.is_contiguous()
+    assert isinstance(accumulate, bool) or accumulate != 2, "dsv4s: no accumulate=2 epilogue (dsv4up_gemm_split has it)"
     assert out0.dtype == out1.dtype and out0.stride(1) == 1 and out1.stride(1) == 1
     if axis == "n":
         s0 = out0.shape[1]
@@ -593,5 +688,5 @@ def dsv4s_gemm_split(
         group_m,
         (out1.stride(0), ax, s0),
     )
-    dsv4s_gemm_kernel[grid](a, b, out0, a_packed, b_packed, c1_ptr=out1, **kw)
+    _launch(grid, (a, b, out0, a_packed, b_packed), kw, nb, c1_ptr=out1)
     return out0, out1

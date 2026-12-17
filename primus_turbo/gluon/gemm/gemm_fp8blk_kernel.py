@@ -402,6 +402,11 @@ def _store_half(
     half_n: gl.constexpr = 128
     out = acc.reshape((CTA_M, cta_m, CTA_N, half_n)).permute((0, 2, 1, 3))
     if ACCUM:  # beta = 1: C = old C + acc (fp32 add, one rounding into C's dtype)
+        if NB_OUT:  # sign scheme: unsign the fp32 accumulator BEFORE the old C enters (bit-31 XOR, exact)
+            ua = (
+                (acc.to(gl.int32, bitcast=True) ^ gl.expand_dims(nb_r << 31, 1)) ^ gl.expand_dims(nb_c << 31, 0)
+            ).to(gl.float32, bitcast=True)
+            out = ua.reshape((CTA_M, cta_m, CTA_N, half_n)).permute((0, 2, 1, 3))
         # old C half-tile: TDM global -> LDS (same buffer / descriptor as the store), LDS -> registers in the
         # accumulator's layout (mirror of the store path), add, then the normal store.
         gl.barrier()  # LDS buffer aliases the main-loop operand buffers / the previous half's store source
@@ -413,7 +418,8 @@ def _store_half(
         if ACCUM == 2:  # round the product to C's dtype first (= torch's bf16 add of two bf16 tensors)
             out = out.to(c_ptr.type.element_ty).to(gl.float32)
         out = out + old.to(gl.float32)
-    if NB_OUT:  # sign-scheme fused output sign: XOR of the sign bit of the rounded value (= scheme2.unsign_)
+        shared.store(out.to(c_ptr.type.element_ty))
+    elif NB_OUT:  # sign-scheme fused output sign: XOR of the sign bit of the rounded value (= scheme2.unsign_)
         # nb_r [rows] / nb_c [cols] (int32 0/1, slices of the accumulator layout): sign bit of row m XOR column n,
         # applied as two broadcast XORs of output-width masks (no per-element flip tensor)
         cv = acc.to(c_ptr.type.element_ty)
@@ -429,6 +435,25 @@ def _store_half(
     else:
         shared.store(out.to(c_ptr.type.element_ty))
     tdm.async_store(desc, [pid_m, pid_n, 0, half * half_n], shared)
+
+
+@gluon.jit
+def _nb_out_masks(pid_m, pid_n, nb_key_a, nb_key_b, nb_glob, WMMA_LAYOUT: gl.constexpr, BLOCK_M: gl.constexpr,
+                  BLOCK_N: gl.constexpr, NB_ROWS: gl.constexpr):
+    """Sign-scheme output sign masks of one (cluster) tile, as in the default epilogue: row bits (hash ^ glob) and
+    the column bits of the low / high 128-column halves (int32 0/1, slices of the accumulator layout)."""
+    nb_im = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, WMMA_LAYOUT))
+    nb_jo = gl.arange(0, BLOCK_N // 2, layout=gl.SliceLayout(0, WMMA_LAYOUT))
+    nb_no = pid_n * BLOCK_N + (nb_jo // 128) * 256 + nb_jo % 128
+    if NB_ROWS:
+        nb_r = _nb_hash_bit(nb_im, nb_key_a) ^ nb_glob
+        nb_c0 = _nb_hash_bit(nb_no, nb_key_b)
+        nb_c1 = _nb_hash_bit(nb_no + 128, nb_key_b)
+    else:
+        nb_r = nb_im * 0 + nb_glob
+        nb_c0 = nb_no * 0
+        nb_c1 = nb_c0
+    return nb_r, nb_c0, nb_c1
 
 
 @gluon.jit
@@ -451,8 +476,13 @@ def _store_split(
     ACCUM: gl.constexpr,
     CTA_M: gl.constexpr,
     CTA_N: gl.constexpr,
+    nb_r=0,
+    nb_c0=0,
+    nb_c1=0,
+    NB_OUT: gl.constexpr = 0,
 ):
     # Same two half-tile stores as the default epilogue, through the descriptor of the output owning the tile.
+    # NB_OUT: sign-scheme output sign of the tile's rows / columns in the GEMM's (unsplit) M x N index space.
     cta_m: gl.constexpr = 256
     cta_n: gl.constexpr = 256
     half_n: gl.constexpr = 128
@@ -476,9 +506,11 @@ def _store_split(
             block_shape=(CTA_M, CTA_N, cta_m, half_n),
             layout=shared_layout,
         )
-        _store_half(c_ptr, desc0, shared, pid_m, pid_n, 0, stride_cm, 1, acc0, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N)
+        _store_half(c_ptr, desc0, shared, pid_m, pid_n, 0, stride_cm, 1, acc0, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N,
+                    nb_r, nb_c0, NB_OUT)
         tdm.async_wait(0)
-        _store_half(c_ptr, desc0, shared, pid_m, pid_n, 1, stride_cm, 1, acc1, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N)
+        _store_half(c_ptr, desc0, shared, pid_m, pid_n, 1, stride_cm, 1, acc1, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N,
+                    nb_r, nb_c1, NB_OUT)
         tdm.async_wait(0)
     else:
         if SPLIT_AXIS == 1:
@@ -494,9 +526,11 @@ def _store_split(
             block_shape=(CTA_M, CTA_N, cta_m, half_n),
             layout=shared_layout,
         )
-        _store_half(c1_ptr, desc1, shared, pm1, pn1, 0, stride_c1m, 1, acc0, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N)
+        _store_half(c1_ptr, desc1, shared, pm1, pn1, 0, stride_c1m, 1, acc0, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N,
+                    nb_r, nb_c0, NB_OUT)
         tdm.async_wait(0)
-        _store_half(c1_ptr, desc1, shared, pm1, pn1, 1, stride_c1m, 1, acc1, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N)
+        _store_half(c1_ptr, desc1, shared, pm1, pn1, 1, stride_c1m, 1, acc1, WMMA_LAYOUT, ACCUM, CTA_M, CTA_N,
+                    nb_r, nb_c1, NB_OUT)
         tdm.async_wait(0)
 
 
@@ -877,6 +911,14 @@ def _gemm_tile(
         # row-major outputs along M (SPLIT_AXIS 1) or N (SPLIT_AXIS 2): rows / cols [0, SPLIT0) go to c_ptr
         # (stride_cm), the rest to c1_ptr (stride_c1m). SPLIT0 % 256 == 0, so a 256x256 tile lies in exactly one
         # output; only the store descriptor and the tile coordinate change, the accumulators are untouched.
+        # Sign-scheme output sign (NB_OUT): the row / column keys index the unsplit GEMM (same masks as below).
+        if NB_OUT:
+            snb_r, snb_c0, snb_c1 = _nb_out_masks(pid_m, pid_n, nb_key_a, nb_key_b, nb_glob, WMMA_LAYOUT, BLOCK_M,
+                                                  BLOCK_N, NB_ROWS)
+        else:
+            snb_r = 0
+            snb_c0 = 0
+            snb_c1 = 0
         _store_split(
             c_ptr,
             c1_ptr,
@@ -896,6 +938,10 @@ def _gemm_tile(
             ACCUM,
             CTA_M,
             CTA_N,
+            snb_r,
+            snb_c0,
+            snb_c1,
+            NB_OUT,
         )
     else:
         desc = tdm.make_tensor_descriptor(
@@ -911,7 +957,6 @@ def _gemm_tile(
             c_ptr.type.element_ty, [CTA_M, CTA_N, cta_m, half_n], shared_layout
         )
         if NB_OUT:
-            gl.static_assert(ACCUM == 0, "numbug fused output sign: no beta-1 epilogue")
             nb_im = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, WMMA_LAYOUT))
             nb_jo = gl.arange(0, BLOCK_N // 2, layout=gl.SliceLayout(0, WMMA_LAYOUT))
             nb_no = pid_n * BLOCK_N + (nb_jo // 128) * 256 + nb_jo % 128
@@ -1049,9 +1094,14 @@ def dsv4up_split_kernel(
     SPLIT_AXIS: gl.constexpr,
     SPLIT0: gl.constexpr,
     GROUP_M: gl.constexpr = 4,
-    nb_key_a=0,  # runtime int32 args as in dsv4up_gemm_kernel (0 in a plain launch): _gemm_tile's sign-scheme
-    nb_key_b=0,  # setup calls .to() on them, so they must not be Python constants
+    NUMBUG_CNEG: gl.constexpr = 0,  # sign scheme: selects the C-neg compile (ops/scheme2.py), as dsv4up_gemm_kernel
+    nb_key_a=0,  # sign-scheme fused signs (as dsv4up_gemm_kernel: runtime int32 args, 0 in a plain launch)
+    nb_key_b=0,
     nb_glob=0,
+    NB_ROWS: gl.constexpr = 0,
+    NB_ALT: gl.constexpr = 0,
+    NB_OUT: gl.constexpr = 0,
+    NB_OPS: gl.constexpr = 1,
 ):
     # dsv4up_gemm_kernel (same tile order and main loop) whose C is split into two outputs, see _store_split.
     pid_m, pid_n = _get_xcd_swizzled_pids(M, N, BLOCK_M, BLOCK_N, GRID_MN, 8, GROUP_M)
@@ -1091,6 +1141,10 @@ def dsv4up_split_kernel(
         nb_key_a=nb_key_a,
         nb_key_b=nb_key_b,
         nb_glob=nb_glob,
+        NB_ROWS=NB_ROWS,
+        NB_ALT=NB_ALT,
+        NB_OUT=NB_OUT,
+        NB_OPS=NB_OPS,
     )
 
 
@@ -1371,8 +1425,8 @@ def dsv4up_gemm(a, b, a_packed, b_packed, out=None, out_dtype=torch.bfloat16, ac
     _s2.guard("dsv4up_gemm")
     cn = int(_s2.CNEG_NOW)
     _s2._CNEG_COMPILING = cn  # read by the LLVM-IR hook if this launch compiles
-    if nb:  # sign-scheme fused signs (scheme2.dense_gemm_fused): runtime keys / glob + constexpr flags
-        assert not accumulate, "numbug fused signs: no beta-1 epilogue"
+    if nb:  # sign-scheme fused signs (scheme2.dense_gemm): runtime keys / glob + constexpr flags; with accumulate
+        # the epilogue unsigns the fp32 accumulator before the old C is added
         if _FL.ENABLED:
             # static key: every nb entry except the per-call runtime ints (all constexpr flags, e.g. NB_OPS)
             skey = (id(kw), cn) + tuple((k, v) for k, v in nb.items() if k not in _FL_GEMM_RUNTIME)
@@ -1390,15 +1444,16 @@ def dsv4up_gemm(a, b, a_packed, b_packed, out=None, out_dtype=torch.bfloat16, ac
 _SPLIT_PLANS = {}
 
 
-def dsv4up_gemm_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=False, cluster=None):
-    from primus_turbo.pytorch.ops import scheme2 as _s2
-
-    _s2.guard("dsv4up_gemm_split", always=True)
+def dsv4up_gemm_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=False, cluster=None, nb=None):
     """One dsv4up GEMM C[M,N] = A[M,K] . B[N,K]^T whose C is two separate row-major outputs (split-output
     epilogue): axis "n" -> out0 [M, N0], out1 [M, N - N0] (columns); axis "m" -> out0 [M0, N], out1 [M - M0, N]
     (rows). The split point (N0 / M0) is a multiple of 256, so every 256x256 tile is stored whole into one output; the
     tiles' accumulators are exactly dsv4up_gemm's (same main loop), so each output has the bits of the GEMM restricted
-    to its rows / columns. accumulate: beta 1 into both outputs (same dtype; 2: as dsv4up_gemm)."""
+    to its rows / columns. accumulate: beta 1 into both outputs (same dtype; 2: as dsv4up_gemm). nb: sign-scheme
+    fused signs (as dsv4up_gemm; the output sign is indexed by the unsplit GEMM's rows / columns)."""
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.guard("dsv4up_gemm_split")
     M, K = a.shape
     N = b.shape[0]
     assert shape_supported(M, N, K), (M, N, K)
@@ -1472,5 +1527,11 @@ def dsv4up_gemm_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=Fal
         )
         _SPLIT_PLANS[key] = p
     grid, kw = p
-    dsv4up_split_kernel[grid](a, b, out0, a_packed, b_packed, out1, **kw)
+    cn = int(_s2.CNEG_NOW)
+    if cn or nb:
+        _s2._CNEG_COMPILING = cn  # read by the LLVM-IR hook if this launch compiles
+        dsv4up_split_kernel[grid](a, b, out0, a_packed, b_packed, out1, NUMBUG_CNEG=cn, **(nb or {}), **kw)
+        _s2._CNEG_COMPILING = 0
+    else:
+        dsv4up_split_kernel[grid](a, b, out0, a_packed, b_packed, out1, **kw)
     return out0, out1
