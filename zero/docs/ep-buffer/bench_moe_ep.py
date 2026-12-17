@@ -114,10 +114,19 @@ def make_dispatcher(a, group, T):
     )
 
 
-def moe_layer(a, layer, disp, residual, stats):
+def moe_layer(a, layer, disp, residual, stats, side=None):
     h = F.rms_norm(residual, (residual.shape[-1],), layer.norm, 1e-6)
     probs, idx = router(h, layer.wg, layer.bias, a)
+    main = torch.cuda.current_stream()
+    if side is not None:
+        side.wait_stream(main)
     recv, tpe, pp = disp.token_dispatch(h, probs, indices=idx)
+    if side is not None:
+        # As Megatron's moe_shared_expert_overlap: shared FC1 beside the dispatch, FC2 beside the combine.
+        with torch.cuda.stream(side):
+            gate, up = (h @ layer.ws1.t()).chunk(2, dim=-1)
+            act_s = F.silu(gate) * up
+        main.wait_stream(side)
     lens = tpe.to(torch.int64)
     offs = F.pad(torch.cumsum(lens, 0), (1, 0))
     rows = recv.shape[0]
@@ -125,10 +134,19 @@ def moe_layer(a, layer, disp, residual, stats):
     fc1 = turbo.ops.grouped_gemm(recv, layer.w1, lens, offs, trans_b=True)
     act = swiglu_with_probs(fc1, pp.float().contiguous(), row_mask)
     y = turbo.ops.grouped_gemm(act, layer.w2, lens, offs, trans_b=True)
+    if side is not None:
+        side.wait_stream(main)
     out = disp.token_combine(y)
     if stats is not None:
         stats.append((offs[-1], rows))
-    if layer.ws1 is not None:
+    if side is not None:
+        with torch.cuda.stream(side):
+            shared = act_s @ layer.ws2.t()
+        main.wait_stream(side)
+        h.record_stream(side)
+        shared.record_stream(main)
+        out = out + shared
+    elif layer.ws1 is not None:
         gate, up = (h @ layer.ws1.t()).chunk(2, dim=-1)
         out = out + (F.silu(gate) * up) @ layer.ws2.t()
     return residual + out
@@ -157,6 +175,11 @@ def main():
     p.add_argument("--hot-bias", type=float, default=0.0, help="router selection bias of rank 0's experts")
     p.add_argument("--ffn", type=int, default=2048)
     p.add_argument("--shared-ffn", type=int, default=2048, help="0: no shared expert")
+    p.add_argument(
+        "--shared-overlap",
+        action="store_true",
+        help="shared expert on a side stream beside dispatch / combine",
+    )
     p.add_argument("--layers", type=int, default=4)
     p.add_argument("--iters", type=int, default=20)
     p.add_argument("--warmup", type=int, default=5)
@@ -185,10 +208,12 @@ def main():
 
     disps = [make_dispatcher(a, group, T) for _ in range(a.layers)]
 
+    side = torch.cuda.Stream() if a.shared_overlap and a.shared_ffn else None
+
     def step(stats=None):
         h = x
         for layer, disp in zip(layers, disps):
-            h = moe_layer(a, layer, disp, h, stats)
+            h = moe_layer(a, layer, disp, h, stats, side)
         return h
 
     skipped = 0
@@ -261,6 +286,8 @@ def main():
         label = f"zeroep cap{a.capacity_factor:g} q{a.queues or 'd'}"
     else:
         label = f"deepep cu{a.deepep_cu} stage{a.sync_free_stage}"
+    if side is not None:
+        label += " ovl"
     routing = a.routing + (f" hot{a.hot_bias:g}" if a.hot_bias else "")
     if rank == 0:
         d, outside, pk, r, n, c = mem.tolist()
