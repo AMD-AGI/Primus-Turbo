@@ -708,6 +708,16 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         return start.elapsed_time(end) / cls._profile_iters
 
     @classmethod
+    def _tune_candidates(cls, **kwargs) -> List[Type[KernelBackend]]:
+        """The backends ``tune`` times for these arguments: the registered ones with ``autotune`` on that can handle
+        them. A dispatcher overrides this where a backend joins the race only for some calls."""
+        return [
+            entry.impl
+            for entry in cls._backends.values()
+            if entry.autotune and entry.impl.can_handle(**kwargs)
+        ]
+
+    @classmethod
     def tune(cls, **kwargs) -> Optional[Type[KernelBackend]]:
         """Profile all compatible backends and cache the fastest one."""
         key = cls.make_key(**kwargs)
@@ -732,11 +742,7 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
             finally:
                 torch.cuda.synchronize()
 
-        cands = [
-            entry.impl
-            for entry in cls._backends.values()
-            if entry.autotune and entry.impl.can_handle(**kwargs)
-        ]
+        cands = cls._tune_candidates(**kwargs)
         if not cands:
             return None
 

@@ -226,7 +226,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT".
     # A single backend (no precision) and "other:<backend>" apply to every precision they cover, MXFP6 (FP6)
     # included: PRIMUS_TURBO_GEMM_BACKEND=hipblaslt or "...,other:hipblaslt" pins MXFP6 to a backend its dispatchers
-    # do not register, so every MXFP6 GEMM and plan then raises; name the precisions you pin
+    # do not register, so every MXFP6 GEMM then raises; name the precisions you pin
     # ("FP8:hipblaslt,FP6:FLYDSL") or leave FP6 unset.
     # Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no
     # code-level setting (``GlobalBackendManager.set_gemm_backend``); the five backend variables
@@ -264,7 +264,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Auto-tune ==================
     # "1" turns auto-tuning across registered kernel backends on for every op, and the FlyDSL
     # kernel-level tuners with it. An explicit per-op backend still wins over it, and so does
-    # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch.
+    # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch. The MXFP6 GEMM's
+    # opt-in FLYDSL_HYBRID backend is not tuned by this switch alone: name it for FP6 (a pin,
+    # ``Float6QuantConfig.default_backend``, or "fp6:autotune").
     "PRIMUS_TURBO_AUTO_TUNE": lambda: os.getenv("PRIMUS_TURBO_AUTO_TUNE", "0") == "1",
     # ================== Fused collective GEMMs ==================
     # Path of a JSON file of launch-knob rules for the fused collective GEMMs (GemmA2A, A2AGemm,

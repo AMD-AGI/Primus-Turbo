@@ -47,20 +47,24 @@ default, then a warned fallback; an error under ``PRIMUS_TURBO_STRICT_DISPATCH``
   tilescale layout the tilescale kernels where their table serves the shape and the same GEMM's ``kblk`` entry
   elsewhere, chosen by FlyDSL kernel-level autotune (``primus_turbo.flydsl.gemm.tilescale.ts_gemm_hybrid_op``). It compiles
   once per new (M, N, K) on AITER's layout and for ``kblk``, once per K class for the tilescale kernels: run each shape
-  once eagerly before capturing a CUDA graph. It runs when it is selected: pinned (``set_gemm_backend`` /
-  ``PRIMUS_TURBO_GEMM_BACKEND=fp6:flydsl_hybrid``), made the default of a config
+  once eagerly before capturing a CUDA graph. It runs only when the MXFP6 setting names it (``_fp6_hybrid_opted_in``):
+  pinned (``set_gemm_backend`` / ``PRIMUS_TURBO_GEMM_BACKEND=fp6:flydsl_hybrid``), made the default of a config
   (``Float6QuantConfig.default_backend``: soft, it falls back through the dispatcher where it cannot take a call) or
-  picked by autotune. There is no CI on gfx950 for it yet: it is not the default until it has run in training.
+  raced by an MXFP6 autotune request (``fp6:autotune``). ``PRIMUS_TURBO_AUTO_TUNE=1`` alone is not an opt-in: it tunes
+  the native FLYDSL kernel on AITER's layout. There is no CI on gfx950 for it yet: it is not the default until it
+  has run in training.
 - ``AITER``: AITER's ``gemm_a6w6`` / ``gemm_a6w6_asm``, AITER's layout only.
 
 Both FlyDSL backends on either layout return the same bits for the same codes and scales, and AITER the same bits
-without a bias. Autotune (``PRIMUS_TURBO_AUTO_TUNE=1`` or ``fp6:autotune``) races the two FlyDSL backends, which are
-bit-identical: on AITER's layout, where both read the operands, and, to plan the layout, FLYDSL_HYBRID on the tilescale
-layout (which only it reads) against the native kernel on AITER's layout, so each candidate is timed on the kernel
-that would run (``_hybrid_on_tilescale_wins``). AITER is registered with
-``autotune=False`` (as the MXFP4 GEMM does) and runs when it is chosen explicitly or as the warned fallback, so the
-tuned result has the bits of the untuned one with a bias too. ``Float6QuantConfig.default_backend`` makes
-``gemm_fp6`` try another backend first.
+without a bias. Autotune (``PRIMUS_TURBO_AUTO_TUNE=1`` or ``fp6:autotune``) times the native FLYDSL kernel, and, where
+the setting opted into the hybrid, races the two FlyDSL backends, which are bit-identical: on AITER's layout, where
+both read the operands, and, to plan the layout, FLYDSL_HYBRID on the tilescale layout (which only it reads) against
+the native kernel on AITER's layout, so each candidate is timed on the kernel that would run
+(``_hybrid_on_tilescale_wins``). FLYDSL_HYBRID and AITER are registered with ``autotune=False`` (as the MXFP4 GEMM
+registers AITER): AITER runs when it is chosen explicitly or as the warned fallback, so the tuned result has the bits
+of the untuned one with a bias too, and the hybrid joins a race only for an opted-in call
+(``GEMMFP6KernelDispatcher._tune_candidates``). ``Float6QuantConfig.default_backend`` makes ``gemm_fp6`` try another
+backend first.
 
 An optional ``bias[N]`` goes into the store epilogue: both FlyDSL backends' always, AITER's when the
 installed aiter has one (a ``bias`` parameter on ``gemm_a6w6`` / ``gemm_a6w6_asm``) and
@@ -248,6 +252,38 @@ def _auto_tilescale(m: int, n: int, k: int, bias: bool) -> bool:
     return _AUTO_TILESCALE_OFF_TABLE and kblk_takes(m, n, k)
 
 
+_HYBRID_VALUE = BackendType.FLYDSL_HYBRID.value
+
+
+def _fp6_hybrid_opted_in(default_backend=None) -> bool:
+    """Whether the MXFP6 setting in force names FLYDSL_HYBRID: the one rule of its opt-in. The hybrid is raced in an
+    autotune (the dispatcher's ``tune`` and the layout plan's race) and gets the tilescale layout planned for it only
+    for a call that opted in, that is when FLYDSL_HYBRID is pinned (``set_gemm_backend(BackendType.FLYDSL_HYBRID,
+    PrecisionType.FP6)``, ``PRIMUS_TURBO_GEMM_BACKEND=fp6:flydsl_hybrid``); or, with no pin (a pin to another backend
+    decides alone), the MXFP6 slot asks for autotune (``fp6:autotune``,
+    ``set_gemm_backend(auto_tune=True, precision=PrecisionType.FP6)``); or ``default_backend``
+    (``Float6QuantConfig.default_backend``: a ``BackendType`` or its value, None for none) is FLYDSL_HYBRID. The
+    process-wide ``PRIMUS_TURBO_AUTO_TUNE=1`` alone is not an opt-in: it leaves the native FLYDSL kernel on AITER's
+    layout, as it did before the hybrid existed.
+
+    Plain Python on the setting (the reads ``_plan_resolve`` makes), so ``torch.compile`` guards it."""
+    choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP6)
+    if choice is not None and choice.backend is not None:
+        return choice.backend.value == _HYBRID_VALUE
+    if choice is not None and choice.auto_tune:
+        return True
+    if default_backend is None:
+        return False
+    value = default_backend.value if isinstance(default_backend, BackendType) else int(default_backend)
+    return value == _HYBRID_VALUE
+
+
+def _opt_in_kwargs(opted_in: bool) -> dict:
+    """The dispatcher keyword of an opted-in call (``GEMMFP6KernelDispatcher._tune_candidates`` reads it): present only
+    when the call opted in, so the other calls' arguments, tune keys and messages are the ones they always had."""
+    return {"hybrid_opt_in": True} if opted_in else {}
+
+
 # ``resolve`` asks the dispatcher which backend a GEMM runs on, before the operands exist: the layout a pack is written
 # in decides which backends can read it, so asking after the packing only confirms a choice already made (the same
 # plan-time question ``resolve_fp4_backend`` asks for the MXFP4 GEMM). Cached per (shape, device, the backend setting,
@@ -363,7 +399,16 @@ def _hybrid_on_tilescale_wins(m: int, n: int, k: int, bias: bool, device: torch.
 
 @torch._dynamo.assume_constant_result
 def _plan_resolve_const(
-    m: int, n: int, k: int, bias: bool, default: int, user: int, tune: bool, auto_tune_on: bool, device
+    m: int,
+    n: int,
+    k: int,
+    bias: bool,
+    default: int,
+    user: int,
+    tune: bool,
+    auto_tune_on: bool,
+    hybrid_opt_in: bool,
+    device,
 ) -> Tuple[int, bool, str]:
     """``(backend value, takes_tilescale, backend name)`` of the plan: the backend ``GEMMFP6KernelDispatcher.resolve``
     picks for the GEMM on AITER's layout, which every backend reads (a user choice ``user``, then autotune -- the
@@ -373,16 +418,17 @@ def _plan_resolve_const(
 
     Under autotune (``tune``: the op's request, ``auto_tune_on``: the process-wide switch; neither applies while a
     CUDA graph is captured or when a backend is chosen explicitly) where the hybrid could take the GEMM on tilescale
-    operands, the layout is decided by one race, of what would run: FLYDSL_HYBRID on the tilescale layout against the
-    native FLYDSL kernel on AITER's layout (``_hybrid_on_tilescale_wins``). The hybrid wins: tilescale. It loses: AITER's
-    layout, where ``resolve``'s own race (native against the hybrid's aiter entry) names the backend the GEMM's
-    dispatch will pick again from the same timings.
+    operands, and only if the setting opted into the hybrid (``hybrid_opt_in``, ``_fp6_hybrid_opted_in``), the layout is
+    decided by one race, of what would run: FLYDSL_HYBRID on the tilescale layout against the native FLYDSL kernel on
+    AITER's layout (``_hybrid_on_tilescale_wins``). The hybrid wins: tilescale. It loses: AITER's layout, where
+    ``resolve``'s own race (native against the hybrid's aiter entry, the latter only for an opted-in call) names the
+    backend the GEMM's dispatch will pick again from the same timings. Without the opt-in neither race times the hybrid.
 
     Run eagerly even under ``torch.compile`` (``assume_constant_result``: the answer is a constant of the traced graph,
-    whose arguments carry the settings the caller read -- the backend choice, ``tune`` and ``auto_tune_on`` -- so a
-    changed setting recompiles). ``PRIMUS_TURBO_STRICT_DISPATCH`` is read inside (by the dispatcher's fallback): a
-    plan that succeeded is a plan with no fallback in it, so turning the variable on later at most keeps a valid plan,
-    and a plan that needed the fallback raised and was not cached."""
+    whose arguments carry the settings the caller read -- the backend choice, ``tune``, ``auto_tune_on`` and
+    ``hybrid_opt_in`` -- so a changed setting recompiles). ``PRIMUS_TURBO_STRICT_DISPATCH`` is read inside (by the
+    dispatcher's fallback): a plan that succeeded is a plan with no fallback in it, so turning the variable on later
+    at most keeps a valid plan, and a plan that needed the fallback raised and was not cached."""
     default_backend = BackendType(default) if default else _DEFAULT_BACKEND.backend
     user_backend = BackendType(user) if user else None
     device = _plan_device(device)
@@ -394,6 +440,7 @@ def _plan_resolve_const(
         return hit
     if (
         autotuned
+        and hybrid_opt_in
         and mxfp6_hybrid_reads_tilescale(m, n, k, bias)
         and _hybrid_on_tilescale_wins(m, n, k, bias, device)
     ):
@@ -403,6 +450,7 @@ def _plan_resolve_const(
         user_backend,
         auto_tune=tune,
         record=False,
+        **_opt_in_kwargs(hybrid_opt_in),
         **_plan_kwargs(m, n, k, bias, "aiter", device),
     )
     # Tilescale operands only where the hybrid is the resolved backend and nothing raced it on them: an autotuned
@@ -439,6 +487,7 @@ def _plan_resolve(m: int, n: int, k: int, bias: bool, default_backend, device) -
         user,
         tune,
         GlobalBackendManager.auto_tune_enabled(),
+        _fp6_hybrid_opted_in(default_backend),
         device,
     )
 
@@ -473,20 +522,22 @@ def mxfp6_gemm_layout(
        does: ``_AUTO_TILESCALE_OFF_TABLE``), else ``"aiter"``. ``"tilescale"`` raises where it cannot be that layout:
        no hybrid kernel reads the shape, or another backend is the resolved one.
 
-    By default (FLYDSL) every GEMM is therefore in AITER's layout: the hybrid is opt-in, through
-    ``set_gemm_backend(BackendType.FLYDSL_HYBRID, PrecisionType.FP6)`` /
+    FLYDSL_HYBRID is opt-in: it is planned for, and raced in an autotune, only where the MXFP6 setting names it
+    (``_fp6_hybrid_opted_in``): ``set_gemm_backend(BackendType.FLYDSL_HYBRID, PrecisionType.FP6)`` /
     ``PRIMUS_TURBO_GEMM_BACKEND=fp6:flydsl_hybrid`` (a pin), ``default_backend=BackendType.FLYDSL_HYBRID``
-    (``Float6QuantConfig.default_backend``, a default that falls back through the dispatcher), or autotune picking it.
+    (``Float6QuantConfig.default_backend``, a default that falls back through the dispatcher), or an autotune request
+    for MXFP6 (``fp6:autotune``); the process-wide ``PRIMUS_TURBO_AUTO_TUNE=1`` alone is not one. Without the opt-in the
+    layout of ``"auto"`` is AITER's, answered without a resolve: nothing is allocated and the plan cache gets no entry.
     A layout is planned for the call that will use it, so a GEMM the hybrid cannot take is never packed in the one
     layout only it reads.
 
-    Reads the backend setting and may allocate (uninitialised, then freed) the GEMM's operand sizes once per shape and
-    setting: about 30-40 MB per operand blob at Flux shapes, one set per layout, and under autotune the race adds one
-    ``M x N`` bf16 output (about 400 MB at 16384 x 12288) -- freed on return, but the caching allocator keeps the
-    blocks. The answers are kept in a bounded least-recently-used cache. Warm each shape up eagerly before capturing a
-    CUDA graph: the race is skipped under capture, and so is the allocation's cost. Under ``torch.compile`` the
-    resolution runs eagerly at trace time and its answer is a constant of the graph (the backend setting and the
-    autotune switch are read in the traced code and guarded, so changing them recompiles).
+    Where the opt-in resolves, this reads the backend setting and may allocate (uninitialised, then freed) the GEMM's
+    operand sizes once per shape and setting: about 30-40 MB per operand blob at Flux shapes, one set per layout, and
+    under autotune the race adds one ``M x N`` bf16 output (about 400 MB at 16384 x 12288) -- freed on return, but the
+    caching allocator keeps the blocks. The answers are kept in a bounded least-recently-used cache. Warm each shape
+    up eagerly before capturing a CUDA graph: the race is skipped under capture, and so is the allocation's cost.
+    Under ``torch.compile`` the resolution runs eagerly at trace time and its answer is a constant of the graph (the
+    backend setting and the autotune switch are read in the traced code and guarded, so changing them recompiles).
 
     The plan does not model ``out``: a GEMM planned as tilescale and written into a buffer that is not 16-byte aligned
     (e.g. a ``main_grad`` slice at an odd offset) is refused by FLYDSL_HYBRID's ``can_handle``, and no other backend
@@ -511,7 +562,11 @@ def mxfp6_gemm_layout(
             f"no MXFP6 kernel reads tilescale operands for the {m}x{n}x{k} GEMM: M, N and K must be multiples "
             f"of {MXFP6_TILE_SIZE} and the output and operands within the kernels' range"
         )
-    if operand_layout == "auto" and not _auto_tilescale(m, n, k, bool(bias)):
+    # Nothing opted into the hybrid, so the native FLYDSL kernel runs on AITER's layout whatever the dispatcher would
+    # resolve: answered here, before the resolve allocates operand blobs of the GEMM's size to ask ``can_handle``.
+    if operand_layout == "auto" and not (
+        _auto_tilescale(m, n, k, bool(bias)) and _fp6_hybrid_opted_in(default_backend)
+    ):
         return "aiter"
     _, takes_tilescale, backend_name = _plan_resolve(m, n, k, bool(bias), default_backend, device)
     if takes_tilescale:
@@ -1080,11 +1135,13 @@ class GEMMFP6FlydslBackend(KernelBackend):
 
 # The dict order is the fallback order: the default FLYDSL (native) leads, AITER is its warned fallback where it cannot
 # take a GEMM (as before the hybrid existed), and FLYDSL_HYBRID is last: opt-in, so a call that falls back reaches it
-# only when nothing else can read its operands (tilescale ones, which only it reads).
+# only when nothing else can read its operands (tilescale ones, which only it reads). ``autotune=False`` for the hybrid
+# too: the process-wide ``PRIMUS_TURBO_AUTO_TUNE=1`` tunes the native kernel only (as before the hybrid existed), and
+# an opted-in call adds the hybrid to the race (``GEMMFP6KernelDispatcher._tune_candidates``).
 _GEMM_FP6_BACKENDS = {
     BackendType.FLYDSL: BackendEntry(GEMMFP6FlydslBackend),
     BackendType.AITER: BackendEntry(GEMMFP6AITERBackend, autotune=False),
-    BackendType.FLYDSL_HYBRID: BackendEntry(GEMMFP6FlydslHybridBackend),
+    BackendType.FLYDSL_HYBRID: BackendEntry(GEMMFP6FlydslHybridBackend, autotune=False),
 }
 
 _DEFAULT_BACKEND = BackendChoice(backend=BackendType.FLYDSL)
@@ -1100,8 +1157,19 @@ class _Fp6TuneCache(TuneCache):
 
 
 class GEMMFP6KernelDispatcher(AutoKernelDispatcher):
+    """The MXFP6 GEMM dispatcher. A call that opted into FLYDSL_HYBRID (``_fp6_hybrid_opted_in``) passes
+    ``hybrid_opt_in=True``: the hybrid is then a candidate of the autotune race (it is registered with
+    ``autotune=False``), and the tune key tells such a call from one without."""
+
     _backends = _GEMM_FP6_BACKENDS
     _cache = _Fp6TuneCache(1024)
+
+    @classmethod
+    def _tune_candidates(cls, **kwargs):
+        candidates = super()._tune_candidates(**kwargs)
+        if kwargs.get("hybrid_opt_in") and GEMMFP6FlydslHybridBackend.can_handle(**kwargs):
+            candidates.append(GEMMFP6FlydslHybridBackend)  # last, as in the registered (fallback) order
+        return candidates
 
     @classmethod
     def make_key(
@@ -1118,14 +1186,17 @@ class GEMMFP6KernelDispatcher(AutoKernelDispatcher):
         a_scale=None,
         b=None,
         b_scale=None,
+        hybrid_opt_in=False,
         **kwargs,
     ):
         # The blobs carry no shape, so the key is the explicit M, N, K. A choice tuned for the allocating GEMM is not
         # reused for the out-variant or the bias epilogue, nor across layouts (only FLYDSL_HYBRID reads the tilescale
         # layout), nor for buffers of another alignment: a cache hit skips can_handle, and the FlyDSL backends need
-        # every buffer 16-byte aligned where AITER does not.
+        # every buffer 16-byte aligned where AITER does not. Nor is a choice tuned with the hybrid among the candidates
+        # reused for a call that did not opt into it.
         aligned = tuple(t.data_ptr() % 16 == 0 for t in (a, a_scale, b, b_scale, bias, out) if t is not None)
-        return (m, n, k, out_dtype, granularity, bias is not None, out is not None, layout, aligned)
+        flags = (bias is not None, out is not None)
+        return (m, n, k, out_dtype, granularity, *flags, layout, aligned, bool(hybrid_opt_in))
 
 
 def _dispatch_kwargs(a, a_scale, b, b_scale, m, n, k, bias, out, layout) -> dict:
@@ -1184,15 +1255,18 @@ _NO_COMPATIBLE_BACKEND = "No compatible backend"
 
 def _dispatch(default_backend=None, **kwargs) -> torch.Tensor:
     """Run on the configured MXFP6 backend: an explicit choice (env or code) must be able to take the GEMM and
-    raises otherwise; then autotune when on; then the default (FLYDSL, or ``default_backend``, a
-    ``BackendType`` value); then a warned fallback in the registered order (FLYDSL, then AITER; an error under strict
-    dispatch). Every pick is recorded in the dispatch report."""
+    raises otherwise; then autotune when on (FLYDSL_HYBRID is a candidate only where the setting opted into it,
+    ``_fp6_hybrid_opted_in``); then the default (FLYDSL, or ``default_backend``, a ``BackendType`` value); then a
+    warned fallback in the registered order (FLYDSL, AITER, then FLYDSL_HYBRID; an error under strict dispatch). Every
+    pick is recorded in the dispatch report."""
     choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP6)
     default = (
         _DEFAULT_BACKEND if default_backend is None else BackendChoice(backend=BackendType(default_backend))
     )
     try:
-        return GEMMFP6KernelDispatcher.dispatch(default, choice, **kwargs)
+        return GEMMFP6KernelDispatcher.dispatch(
+            default, choice, **_opt_in_kwargs(_fp6_hybrid_opted_in(default_backend)), **kwargs
+        )
     except ValueError as exc:
         if kwargs.get("layout") == "tilescale" and str(exc).startswith(_NO_COMPATIBLE_BACKEND):
             raise ValueError(

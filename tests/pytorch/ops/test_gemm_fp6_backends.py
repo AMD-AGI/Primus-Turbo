@@ -164,8 +164,9 @@ def test_flydsl_bias_matches_aiters_contract(m, n, k, into_out, backend):
 
 
 def test_autotune_race_gives_the_untuned_bits(monkeypatch):
-    """Autotune races the FlyDSL backends only (AITER is ``autotune=False``); with or without a bias the tuned
-    result equals the untuned one."""
+    """Autotune races the FlyDSL backends only (AITER is ``autotune=False``, and the hybrid joins the race where the
+    call opted into it, here by ``default_backend``); with or without a bias the tuned result equals the untuned one,
+    and so does the process-wide switch's alone, which tunes the native kernel."""
     _skip_if_unsupported()
     m, n, k = 2048, 3072, 3072
     blobs, bias = _blobs(m, n, k)
@@ -174,10 +175,11 @@ def test_autotune_race_gives_the_untuned_bits(monkeypatch):
         GlobalBackendManager.reset()
         GlobalBackendManager.set_auto_tune(True)
         try:
-            tuned = gemm_fp6_impl(*blobs, m, n, k, torch.bfloat16, MX, b)
+            for default_backend in (BackendType.FLYDSL_HYBRID.value, None):
+                tuned = gemm_fp6_impl(*blobs, m, n, k, torch.bfloat16, MX, b, "aiter", default_backend)
+                assert torch.equal(tuned.view(torch.int16), untuned.view(torch.int16))
         finally:
             GlobalBackendManager.set_auto_tune(False)
-        assert torch.equal(tuned.view(torch.int16), untuned.view(torch.int16))
 
 
 def test_packers_tag_their_blobs_and_the_tag_reaches_the_gemm_custom_op():

@@ -9,9 +9,9 @@
 Forward, dgrad and wgrad all run the A6W6 GEMM ``gemm_fp6_impl``, on the backend the MXFP6 dispatcher picks
 (the native FLYDSL GEMM by default; FLYDSL_HYBRID, whose hot loop is a generated asm block, and AITER's ``gemm_a6w6`` as
 the others; ``set_gemm_backend``, ``PRIMUS_TURBO_GEMM_BACKEND=fp6:...`` or ``Float6QuantConfig.default_backend`` choose,
-and autotune may pick the hybrid). Each operand is packed once per pass by the dual
-packer, which returns it packed along both of its axes; any operand layout is then a matter of
-which of the two packs each GEMM reads:
+and the hybrid joins an autotune only where one of those names it, or ``fp6:autotune`` asks for it). Each operand is
+packed once per pass by the dual packer, which returns it packed along both of its axes; any operand layout is then a
+matter of which of the two packs each GEMM reads:
 
     a: [M, K] (trans_a=False) or [K, M] (trans_a=True)
     b: [K, N] (trans_b=False) or [N, K] (trans_b=True)
@@ -32,8 +32,10 @@ backend is the resolved one and takes the GEMM (the tilescale kernels where thei
 GEMM's ``kblk`` entry elsewhere): when it is selected by ``set_gemm_backend(BackendType.FLYDSL_HYBRID,
 PrecisionType.FP6)`` / ``PRIMUS_TURBO_GEMM_BACKEND=fp6:flydsl_hybrid`` (a pin), by
 ``Float6QuantConfig(default_backend=BackendType.FLYDSL_HYBRID)`` (a default that falls back through the dispatcher), or
-by autotune. Same codes and scales either way, and every kernel computes the same fp32 sums, so the results do not
-depend on the choice. The packers tag each blob with its layout, which every backend checks in ``can_handle``.
+by an MXFP6 autotune request (``fp6:autotune``); ``PRIMUS_TURBO_AUTO_TUNE=1`` alone does not opt in, and a GEMM with no
+opt-in is planned in AITER's layout without resolving anything. Same codes and scales either way, and every kernel
+computes the same fp32 sums, so the results do not depend on the choice. The packers tag each blob with its layout,
+which every backend checks in ``can_handle``.
 
 ``Float6QuantConfig(dgrad_format=Format.E2M1_X2)`` / ``wgrad_format`` run that backward GEMM in MXFP4 (A4W4)
 instead: the dual packers write its operands' directions as MXFP4 (``"fp4_a"`` / ``"fp4_b"``) next to the MXFP6

@@ -211,9 +211,11 @@ def _stub_profile(monkeypatch, times, raced):
 
 
 def test_autotune_races_what_runs_hybrid_on_tilescale_against_native_on_aiters_layout(monkeypatch):
-    """Autotune on: the layout is planned by one race of the kernels that would run, FLYDSL_HYBRID on the tilescale
-    layout against FLYDSL on AITER's (bit-identical; AITER is ``autotune=False``): tilescale where the hybrid wins,
-    AITER's layout where it does not. The hybrid is never timed on its aiter entry to plan a tilescale GEMM."""
+    """Autotune on and the hybrid opted in (``default_backend``; the process-wide switch alone does not opt in, see
+    ``test_the_process_wide_autotune_alone_neither_plans_nor_races_the_hybrid``): the layout is planned by one race
+    of the kernels that would run, FLYDSL_HYBRID on the tilescale layout against FLYDSL on AITER's (bit-identical;
+    AITER is ``autotune=False``): tilescale where the hybrid wins, AITER's layout where it does not. The hybrid is
+    never timed on its aiter entry to plan a tilescale GEMM."""
     backend_module.reset_dispatch_report()
     raced, times = [], {}
     _stub_profile(monkeypatch, times, raced)
@@ -237,16 +239,16 @@ def test_autotune_races_what_runs_hybrid_on_tilescale_against_native_on_aiters_l
         raced.clear()
         impl._PLAN_BACKEND.clear()
         impl.GEMMFP6KernelDispatcher._cache.clear()
-        assert impl.mxfp6_gemm_layout(m, n, k) == layout, (ts_time, aiter_time, native_time)
+        assert impl.mxfp6_gemm_layout(m, n, k, **OPT_IN) == layout, (ts_time, aiter_time, native_time)
         # the first race is the plan's: what would run, each on its own layout; AITER is never raced
         assert set(raced[:4]) == {(hybrid, "tilescale"), (native, "aiter")}
         assert impl.GEMMFP6AITERBackend not in {b for b, _ in raced}
         # the plan's answer is the one race, not a second one on the same operands for the same shape
         raced.clear()
-        assert impl.mxfp6_gemm_layout(m, n, k) == layout and raced == []
+        assert impl.mxfp6_gemm_layout(m, n, k, **OPT_IN) == layout and raced == []
     # the plan is not a dispatch: it leaves nothing in the dispatch report
     assert [r for r in backend_module.dispatch_report() if r["dispatcher"] == "GEMMFP6KernelDispatcher"] == []
-    # a per-op autotune request (``fp6:autotune``) races as the global switch does
+    # a per-op autotune request (``fp6:autotune``) is an opt-in and races as the global switch does with the default
     GlobalBackendManager.reset()
     GlobalBackendManager.set_gemm_backend(None, PrecisionType.FP6, auto_tune=True)
     times.update({(hybrid, "tilescale"): 1.0, (hybrid, "aiter"): 9.0, (native, "aiter"): 2.0})
@@ -269,7 +271,7 @@ def test_a_candidate_that_raises_loses_the_plans_race(monkeypatch):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(impl.GEMMFP6KernelDispatcher, "_cache", impl.TuneCache(16))
     GlobalBackendManager.set_auto_tune(True)
-    assert impl.mxfp6_gemm_layout(8192, 3072, 3072) == "aiter"
+    assert impl.mxfp6_gemm_layout(8192, 3072, 3072, **OPT_IN) == "aiter"
 
 
 def test_the_plan_does_not_race_where_nothing_is_chosen_by_time(monkeypatch):
@@ -291,18 +293,212 @@ def test_the_plan_does_not_race_where_nothing_is_chosen_by_time(monkeypatch):
     assert raced == []
 
 
+def _forbid_the_hybrid(monkeypatch):
+    """The hybrid must not be raced or planned: its plan race, its ``can_handle`` and any timing fail the test."""
+
+    def fail(*a, **kw):
+        raise AssertionError("FLYDSL_HYBRID was raced or planned without an opt-in")
+
+    monkeypatch.setattr(impl, "_hybrid_on_tilescale_wins", fail)
+    monkeypatch.setattr(impl.GEMMFP6FlydslHybridBackend, "can_handle", staticmethod(fail))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    raced = []
+    monkeypatch.setattr(
+        impl.GEMMFP6KernelDispatcher,
+        "profile",
+        classmethod(lambda cls, backend, **kw: raced.append(backend) or 1.0),
+    )
+    return raced
+
+
+def test_the_process_wide_autotune_alone_neither_plans_nor_races_the_hybrid(monkeypatch):
+    """``PRIMUS_TURBO_AUTO_TUNE=1`` with nothing MXFP6-specific is no opt-in: the plan answers AITER's layout (the native
+    FLYDSL kernel's) for every shape, without the plan's race, without asking the hybrid anything, without a resolve."""
+    raced = _forbid_the_hybrid(monkeypatch)
+    GlobalBackendManager.set_auto_tune(True)
+    for m, n, k in ((8192, 3072, 3072), (16384, 3072, 12288), (8192, 3072, 1024), (768, 3072, 3072)):
+        assert impl.mxfp6_gemm_layout(m, n, k) == "aiter"
+        assert impl.mxfp6_gemm_layout(m, n, k, bias=True) == "aiter"
+    cfg = Float6QuantConfig()
+    assert impl.mxfp6_linear_plan(8192, 3072, 3072, config=cfg)[:3] == ("aiter",) * 3
+    assert impl._PLAN_BACKEND == collections.OrderedDict() and raced == []
+    # the answer the dispatcher gives, and the layout of an explicit request, are the native kernel's as well
+    assert impl.mxfp6_resolved_backend(8192, 3072, 3072) == NATIVE
+    with pytest.raises(ValueError, match="needs the FLYDSL_HYBRID backend.*resolves to FLYDSL"):
+        impl.mxfp6_gemm_layout(8192, 3072, 3072, operand_layout="tilescale")
+    assert set(raced) <= {impl.GEMMFP6FlydslBackend}  # only the native kernel was ever timed
+
+
+def test_the_default_plan_allocates_nothing_and_caches_nothing(monkeypatch):
+    """No opt-in (autotune off, default config, or a pin to another backend): ``"auto"`` answers AITER's layout before
+    resolving, so no operand blobs are allocated to ask ``can_handle`` and the plan cache gets no entry. An explicit
+    ``operand_layout="tilescale"`` still resolves."""
+    asked = []
+
+    def forbidden(*a, **kw):
+        asked.append(a[:4])
+        raise AssertionError("the plan allocated operand blobs without an opt-in")
+
+    monkeypatch.setattr(impl, "_plan_kwargs", forbidden)
+    huge = (8192, 12288, 131072)  # a K = 131072 wgrad: about 1.2 GB per operand blob if it were allocated
+    shapes = ((8192, 3072, 3072), (16384, 3072, 12288), (8192, 3072, 1024), (768, 3072, 3072), huge)
+    for setup in (None, NATIVE, BackendType.AITER):
+        GlobalBackendManager.reset()
+        if setup is not None:
+            GlobalBackendManager.set_gemm_backend(setup, PrecisionType.FP6)
+        for m, n, k in shapes:
+            assert impl.mxfp6_gemm_layout(m, n, k) == "aiter"
+            assert impl.mxfp6_gemm_layout(m, n, k, bias=True, default_backend=NATIVE) == "aiter"
+            assert impl.mxfp6_gemm_layout(m, n, k, default_backend=BackendType.AITER) == "aiter"
+        assert impl.mxfp6_linear_plan(*huge, config=Float6QuantConfig())[:3] == ("aiter",) * 3
+        assert len(impl._PLAN_BACKEND) == 0 and asked == []
+    GlobalBackendManager.reset()
+    with pytest.raises(AssertionError, match="allocated operand blobs"):  # the explicit request resolves
+        impl.mxfp6_gemm_layout(8192, 3072, 3072, operand_layout="tilescale")
+    assert len(asked) == 1
+    with pytest.raises(AssertionError, match="allocated operand blobs"):  # and so does an opt-in
+        impl.mxfp6_gemm_layout(8192, 3072, 3072, **OPT_IN)
+    assert len(asked) == 2
+
+
+def test_the_plan_cache_gets_an_entry_only_where_the_hybrid_is_opted_in():
+    m, n, k = 8192, 3072, 3072
+    impl.mxfp6_gemm_layout(m, n, k)
+    GlobalBackendManager.set_gemm_backend(NATIVE, PrecisionType.FP6)
+    impl.mxfp6_gemm_layout(m, n, k, **OPT_IN)  # a pin to another backend decides on its own: no opt-in
+    assert len(impl._PLAN_BACKEND) == 0
+    GlobalBackendManager.reset()
+    impl.mxfp6_gemm_layout(m, n, k, **OPT_IN)
+    assert len(impl._PLAN_BACKEND) == 1
+
+
+def _set_env(monkeypatch, key, value):
+    import primus_turbo.common.envs as envs
+
+    monkeypatch.setenv(key, value)
+    envs.reset_cache(key)
+    GlobalBackendManager._clear_env_cache()
+
+
+@pytest.mark.parametrize(
+    "setting,default,opted_in",
+    [
+        ("none", None, False),
+        ("none", NATIVE, False),
+        ("none", BackendType.AITER, False),
+        ("none", 0, False),
+        ("none", HYBRID, True),  # Float6QuantConfig.default_backend
+        ("none", HYBRID.value, True),  # the same, as the int the custom op carries
+        ("process_wide", None, False),  # PRIMUS_TURBO_AUTO_TUNE=1 / set_auto_tune(True) alone
+        ("process_wide", NATIVE, False),
+        ("process_wide", HYBRID, True),
+        ("pin_hybrid", None, True),
+        ("pin_hybrid", NATIVE, True),  # a pin beats the default
+        ("pin_native", None, False),
+        ("pin_native", HYBRID, False),  # a pin to another backend decides alone: the hybrid cannot run
+        ("pin_aiter", HYBRID, False),
+        ("fp6_autotune", None, True),  # fp6:autotune
+        ("fp6_autotune", NATIVE, True),
+        ("fp8_autotune", None, False),  # another precision's slot
+        ("fp8_autotune", HYBRID, True),
+        ("env_pin_hybrid", None, True),
+        ("env_fp6_autotune", None, True),
+        ("env_fp8_autotune", None, False),
+        ("env_process_wide", None, False),
+    ],
+)
+def test_the_opt_in_predicate(monkeypatch, setting, default, opted_in):
+    """One rule, read from the MXFP6 setting: the hybrid is pinned, or the FP6 slot asks for autotune, or
+    ``default_backend`` is the hybrid. The process-wide autotune switch is not part of it."""
+    set_backend = GlobalBackendManager.set_gemm_backend
+    pins = {"pin_hybrid": HYBRID, "pin_native": NATIVE, "pin_aiter": BackendType.AITER}
+    if setting == "process_wide":
+        GlobalBackendManager.set_auto_tune(True)
+    elif setting in pins:
+        set_backend(pins[setting], PrecisionType.FP6)
+    elif setting == "fp6_autotune":
+        set_backend(None, PrecisionType.FP6, auto_tune=True)
+    elif setting == "fp8_autotune":
+        set_backend(None, PrecisionType.FP8, auto_tune=True)
+    elif setting == "env_pin_hybrid":
+        _set_env(monkeypatch, "PRIMUS_TURBO_GEMM_BACKEND", "fp6:flydsl_hybrid")
+    elif setting == "env_fp6_autotune":
+        _set_env(monkeypatch, "PRIMUS_TURBO_GEMM_BACKEND", "fp6:autotune")
+    elif setting == "env_fp8_autotune":
+        _set_env(monkeypatch, "PRIMUS_TURBO_GEMM_BACKEND", "fp8:autotune,fp6:flydsl")
+    elif setting == "env_process_wide":
+        _set_env(monkeypatch, "PRIMUS_TURBO_AUTO_TUNE", "1")
+    assert impl._fp6_hybrid_opted_in(default) is opted_in
+
+
+@pytest.mark.parametrize("setting", ["default_backend", "pin", "fp6_autotune", "fp6_autotune+process_wide"])
+def test_an_opted_in_setting_plans_the_hybrid_as_before(monkeypatch, stubs, setting):
+    """Every way to opt in plans tilescale where the hybrid takes the shape, and the GEMM then dispatches to the hybrid
+    on the packs the plan asked for: the pick is FLYDSL_HYBRID by the setting that chose it (USER for a pin, DEFAULT for
+    the config's default, AUTOTUNE for an autotune request), with the hybrid (``autotune=False``) as the autotune's
+    candidate or the dispatcher's fallback where nothing else reads tilescale."""
+    m, n, k = 512, 768, 3072
+    default = None
+    if setting == "default_backend":
+        default = HYBRID
+    elif setting == "pin":
+        GlobalBackendManager.set_gemm_backend(HYBRID, PrecisionType.FP6)
+    else:
+        GlobalBackendManager.set_gemm_backend(None, PrecisionType.FP6, auto_tune=True)
+        GlobalBackendManager.set_auto_tune("process_wide" in setting)
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+        monkeypatch.setattr(  # the hybrid on tilescale is the fastest of everything timed
+            impl.GEMMFP6KernelDispatcher,
+            "profile",
+            classmethod(
+                lambda cls, backend, **kw: 1.0 if backend is impl.GEMMFP6FlydslHybridBackend else 2.0
+            ),
+        )
+    backend_module.reset_dispatch_report()
+    planned = impl.mxfp6_gemm_layout(m, n, k, default_backend=default)
+    assert planned == "tilescale" and _picks() == {}
+    blobs = _tagged(_ts_blobs(m, n, k), "ts_a", "ts_b")
+    impl._gemm_fp6(
+        *blobs, m, n, k, torch.bfloat16, MX.value, None, planned, None if default is None else default.value
+    )
+    source = {"default_backend": "default", "pin": "user"}.get(setting, "autotune")
+    assert _picks() == {("FLYDSL_HYBRID", source): 1} and stubs == [("flydsl_ts", m, n, k, 0)]
+
+
+def test_the_plan_compiles_and_the_opt_in_setting_is_guarded():
+    """The opt-in is plain Python on the MXFP6 setting (``_fp6_hybrid_opted_in``), so ``torch.compile`` traces the plan
+    without a graph break and recompiles when the setting changes: one compiled plan answers the setting in force."""
+    cfg = Float6QuantConfig()
+    torch._dynamo.reset()
+    plan = torch.compile(
+        lambda: impl.mxfp6_linear_plan(8192, 3072, 3072, config=cfg), backend="eager", fullgraph=True
+    )
+    try:
+        assert plan()[:3] == ("aiter",) * 3
+        GlobalBackendManager.set_auto_tune(True)  # the process-wide switch is not an opt-in
+        assert plan()[:3] == ("aiter",) * 3
+        GlobalBackendManager.set_gemm_backend(HYBRID, PrecisionType.FP6)
+        assert plan()[:3] == ("tilescale",) * 3
+        GlobalBackendManager.set_gemm_backend(NATIVE, PrecisionType.FP6)
+        assert plan()[:3] == ("aiter",) * 3
+        GlobalBackendManager.reset()
+        assert plan()[:3] == ("aiter",) * 3
+    finally:
+        torch._dynamo.reset()
+
+
 def test_the_plan_cache_is_a_bounded_lru(monkeypatch):
     monkeypatch.setattr(impl, "_PLAN_CACHE_SIZE", 3)
     shapes = [(256 * i, 3072, 3072) for i in range(1, 6)]
     for shape in shapes[:3]:
-        impl.mxfp6_gemm_layout(*shape)
+        impl.mxfp6_gemm_layout(*shape, **OPT_IN)
     assert len(impl._PLAN_BACKEND) == 3
-    impl.mxfp6_gemm_layout(*shapes[0])  # most recently used again
-    impl.mxfp6_gemm_layout(*shapes[3])  # evicts the least recently used: shapes[1]
+    impl.mxfp6_gemm_layout(*shapes[0], **OPT_IN)  # most recently used again
+    impl.mxfp6_gemm_layout(*shapes[3], **OPT_IN)  # evicts the least recently used: shapes[1]
     assert len(impl._PLAN_BACKEND) == 3
     kept = {key[:3] for key in impl._PLAN_BACKEND}
     assert kept == {shapes[0], shapes[2], shapes[3]}
-    impl.mxfp6_gemm_layout(*shapes[4])
+    impl.mxfp6_gemm_layout(*shapes[4], **OPT_IN)
     assert len(impl._PLAN_BACKEND) == 3
     impl.clear_mxfp6_plan_cache()
     assert len(impl._PLAN_BACKEND) == 0
@@ -311,7 +507,7 @@ def test_the_plan_cache_is_a_bounded_lru(monkeypatch):
 def test_clearing_the_dispatchers_caches_clears_the_plan():
     """``AutoKernelDispatcher.clear_all_caches()`` (what a re-tune calls) forgets the plan, whose race result would
     otherwise keep the old layout."""
-    impl.mxfp6_gemm_layout(256, 3072, 3072)
+    impl.mxfp6_gemm_layout(256, 3072, 3072, **OPT_IN)
     assert len(impl._PLAN_BACKEND) == 1
     backend_module.AutoKernelDispatcher.clear_all_caches()
     assert len(impl._PLAN_BACKEND) == 0
@@ -379,9 +575,16 @@ def test_the_plan_resolves_once_per_shape_and_setting(monkeypatch):
     for _ in range(3):
         impl.mxfp6_gemm_layout(8192, 3072, 3072, **OPT_IN)
     assert calls == [False]  # not recorded in the dispatch report
-    impl.mxfp6_gemm_layout(8192, 3072, 3072)  # another default: another answer
-    GlobalBackendManager.set_gemm_backend(NATIVE, PrecisionType.FP6)  # another setting
-    impl.mxfp6_gemm_layout(8192, 3072, 3072, **OPT_IN)
+    impl.mxfp6_gemm_layout(8192, 3072, 3072)  # no opt-in: AITER's layout, nothing resolved
+    assert calls == [False]
+    GlobalBackendManager.set_gemm_backend(None, PrecisionType.FP6, auto_tune=True)  # another opted-in setting
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(impl.GEMMFP6KernelDispatcher, "profile", classmethod(lambda cls, backend, **kw: 1.0))
+    impl.mxfp6_gemm_layout(8192, 3072, 3072)
+    assert calls == [False] * 2
+    GlobalBackendManager.set_gemm_backend(HYBRID, PrecisionType.FP6)  # another one: a pin
+    impl.mxfp6_gemm_layout(8192, 3072, 3072)
+    impl.mxfp6_gemm_layout(8192, 3072, 3072)
     assert calls == [False] * 3
 
 
@@ -414,13 +617,17 @@ def test_a_hybrid_default_that_cannot_take_the_shape_plans_aiters_layout_and_war
 
 
 def test_a_pinned_backend_that_cannot_take_the_gemm_raises_at_plan_time(monkeypatch):
+    """A pin to the hybrid (an opt-in) resolves, so a GEMM it cannot take raises in the plan; so does an explicit
+    ``operand_layout="tilescale"`` under any pin. A pin to another backend is no opt-in: ``"auto"`` plans AITER's layout
+    without resolving it (the GEMM's own dispatch raises for a backend that is not registered)."""
     GlobalBackendManager.set_gemm_backend(HYBRID, PrecisionType.FP6)
     monkeypatch.setattr(impl.GEMMFP6FlydslHybridBackend, "can_handle", staticmethod(lambda *a, **kw: False))
     with pytest.raises(ValueError, match="User specified backend FLYDSL_HYBRID cannot handle"):
         impl.mxfp6_gemm_layout(8192, 3072, 3072)
     GlobalBackendManager.set_gemm_backend(BackendType.HIPBLASLT, PrecisionType.FP6)
+    assert impl.mxfp6_gemm_layout(8192, 3072, 3072) == "aiter"
     with pytest.raises(ValueError, match="not registered"):
-        impl.mxfp6_gemm_layout(8192, 3072, 3072)
+        impl.mxfp6_gemm_layout(8192, 3072, 3072, operand_layout="tilescale")
 
 
 def test_the_plan_from_env(monkeypatch):
@@ -864,10 +1071,10 @@ def test_autotune_dispatch_report_has_the_autotune_source(stubs, monkeypatch):
     GlobalBackendManager.set_auto_tune(True)
     m, n, k = 512, 768, 3072
     backend_module.reset_dispatch_report()
-    planned = impl.mxfp6_gemm_layout(m, n, k)
+    planned = impl.mxfp6_gemm_layout(m, n, k, **OPT_IN)
     assert planned == "tilescale" and _picks() == {}
     blobs = _tagged(_ts_blobs(m, n, k), "ts_a", "ts_b")
-    impl._gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX.value, None, planned)
+    impl._gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX.value, None, planned, HYBRID.value)
     assert _picks() == {("FLYDSL_HYBRID", "autotune"): 1}
 
 
@@ -878,9 +1085,11 @@ def test_tune_key_carries_the_layout():
     assert key(**args) == key(layout="aiter", **args)
 
 
-def _race(stubs, monkeypatch, bias, epilogue, times, into_out=False):
+def _race(stubs, monkeypatch, bias, epilogue, times, into_out=False, setting="default_backend"):
     """Run one autotuned AITER-layout GEMM with the timings ``times`` per backend; returns the raced backends
-    and the winner's calls."""
+    and the winner's calls. ``setting``: what the MXFP6 setting says about the hybrid, on top of the process-wide
+    switch (on in every case but ``"slot"``): ``"none"``, ``"default_backend"`` (the config's default is the hybrid) or
+    ``"slot"`` (``fp6:autotune``, the per-op request)."""
     raced = []
 
     def profile(cls, backend, **kwargs):
@@ -890,24 +1099,29 @@ def _race(stubs, monkeypatch, bias, epilogue, times, into_out=False):
     monkeypatch.setattr(impl.GEMMFP6KernelDispatcher, "profile", classmethod(profile))
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(impl, "aiter_has_a6w6_bias_epilogue", lambda entry="gemm_a6w6": epilogue)
-    GlobalBackendManager.set_auto_tune(True)
+    GlobalBackendManager.reset()
+    GlobalBackendManager.set_auto_tune(setting != "slot")
+    if setting == "slot":
+        GlobalBackendManager.set_gemm_backend(None, PrecisionType.FP6, auto_tune=True)
+    default = HYBRID.value if setting == "default_backend" else None
     m, n, k = 256, 512, 512
     b = torch.zeros(n, dtype=torch.bfloat16) if bias else None
     out = torch.empty((m, n), dtype=torch.bfloat16) if into_out else None
     impl.GEMMFP6KernelDispatcher._cache.clear()
     stubs.clear()
     if into_out:
-        impl._gemm_fp6_out(*_aiter_blobs(m, n, k), out, m, n, k, MX.value, b, False)
+        impl._gemm_fp6_out(*_aiter_blobs(m, n, k), out, m, n, k, MX.value, b, False, "aiter", default)
     else:
-        impl._gemm_fp6(*_aiter_blobs(m, n, k), m, n, k, torch.bfloat16, MX.value, b)
+        impl._gemm_fp6(*_aiter_blobs(m, n, k), m, n, k, torch.bfloat16, MX.value, b, "aiter", default)
     return set(raced), [c[0] for c in stubs]
 
 
 @pytest.mark.parametrize("into_out", [False, True])
-def test_autotune_never_races_aiter(stubs, monkeypatch, into_out):
+@pytest.mark.parametrize("setting", ["default_backend", "slot"])
+def test_autotune_never_races_aiter(stubs, monkeypatch, into_out, setting):
     """AITER is registered with ``autotune=False`` (the MXFP4 GEMM's precedent): whatever the installed aiter does with a
-    bias, and however fast it is, autotune races the two FlyDSL backends only, so the tuned bits are the untuned
-    ones."""
+    bias, and however fast it is, autotune races the two FlyDSL backends only (where the setting opted into the
+    hybrid), so the tuned bits are the untuned ones."""
     aiter, hybrid, native = (
         impl.GEMMFP6AITERBackend,
         impl.GEMMFP6FlydslHybridBackend,
@@ -915,14 +1129,52 @@ def test_autotune_never_races_aiter(stubs, monkeypatch, into_out):
     )
     fast_aiter = {aiter: 1.0, hybrid: 2.0, native: 3.0}
     for bias, epilogue in ((False, False), (True, False), (True, True)):
-        raced, ran = _race(stubs, monkeypatch, bias, epilogue, fast_aiter, into_out)
+        raced, ran = _race(stubs, monkeypatch, bias, epilogue, fast_aiter, into_out, setting)
         assert raced == {hybrid, native} and ran[-1] == "hybrid", (bias, epilogue)
     # the two FlyDSL kernels give the same bits, so they are raced against each other freely
-    raced, ran = _race(stubs, monkeypatch, True, False, {hybrid: 3.0, native: 2.0, aiter: 1.0}, into_out)
+    raced, ran = _race(
+        stubs, monkeypatch, True, False, {hybrid: 3.0, native: 2.0, aiter: 1.0}, into_out, setting
+    )
     assert ran[-1] == "flydsl"
 
 
+@pytest.mark.parametrize("into_out", [False, True])
+def test_the_process_wide_autotune_alone_races_the_native_kernel_only(stubs, monkeypatch, into_out):
+    """``PRIMUS_TURBO_AUTO_TUNE=1`` with no MXFP6 setting is not an opt-in: FLYDSL_HYBRID is not a candidate, however
+    fast it is (as before it existed, AITER registered ``autotune=False`` made the native kernel the only one)."""
+    aiter, hybrid, native = (
+        impl.GEMMFP6AITERBackend,
+        impl.GEMMFP6FlydslHybridBackend,
+        impl.GEMMFP6FlydslBackend,
+    )
+    for bias in (False, True):
+        raced, ran = _race(
+            stubs, monkeypatch, bias, False, {aiter: 1.0, hybrid: 0.5, native: 3.0}, into_out, "none"
+        )
+        assert raced == {native} and ran[-1] == "flydsl", bias
+
+
+def test_a_tuned_choice_is_not_shared_between_calls_that_opted_in_and_calls_that_did_not(stubs, monkeypatch):
+    """The tune key carries the opt-in: the hybrid won the opted-in call's race, and the same shape without the opt-in
+    then runs the native kernel instead of replaying that winner from the cache."""
+    hybrid, native = impl.GEMMFP6FlydslHybridBackend, impl.GEMMFP6FlydslBackend
+    times = {hybrid: 1.0, native: 2.0, impl.GEMMFP6AITERBackend: 9.0}
+    raced, ran = _race(stubs, monkeypatch, False, False, times, setting="default_backend")
+    assert raced == {hybrid, native} and ran[-1] == "hybrid"
+    m, n, k = 256, 512, 512
+    for opt_in, expect in ((True, "hybrid"), (False, "flydsl")):
+        stubs.clear()
+        default = HYBRID.value if opt_in else None
+        impl._gemm_fp6(*_aiter_blobs(m, n, k), m, n, k, torch.bfloat16, MX.value, None, "aiter", default)
+        assert [c[0] for c in stubs] == [expect], opt_in
+    key = impl.GEMMFP6KernelDispatcher.make_key
+    args = dict(m=m, n=n, k=k, out_dtype=torch.bfloat16, granularity=MX)
+    assert key(hybrid_opt_in=True, **args) != key(**args) and key(hybrid_opt_in=False, **args) == key(**args)
+
+
 def test_tilescale_layout_races_nothing_but_flydsl(stubs, monkeypatch):
+    """Where the hybrid is opted in, a tilescale GEMM's autotune has the hybrid as its only candidate (only it reads
+    that layout): timed, and picked as the autotune choice."""
     raced = []
     monkeypatch.setattr(
         impl.GEMMFP6KernelDispatcher,
@@ -931,8 +1183,41 @@ def test_tilescale_layout_races_nothing_but_flydsl(stubs, monkeypatch):
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     GlobalBackendManager.set_auto_tune(True)
-    impl._gemm_fp6(*_ts_blobs(512, 768, 3072), 512, 768, 3072, torch.bfloat16, MX.value, None, "tilescale")
+    impl._gemm_fp6(
+        *_ts_blobs(512, 768, 3072), 512, 768, 3072, torch.bfloat16, MX.value, None, "tilescale", HYBRID.value
+    )
     assert set(raced) == {impl.GEMMFP6FlydslHybridBackend}
+
+
+def test_a_tilescale_gemm_without_the_opt_in_reaches_the_hybrid_as_the_warned_fallback(stubs, monkeypatch):
+    """Nothing timed (no autotune candidate reads tilescale operands without the opt-in), the native default cannot read
+    them, so the dispatcher's fallback runs the hybrid, the only reader: with a warning, as with autotune off, and an
+    error under strict dispatch."""
+    import primus_turbo.common.envs as envs
+
+    raced, warnings = [], []
+    monkeypatch.setattr(
+        impl.GEMMFP6KernelDispatcher,
+        "profile",
+        classmethod(lambda cls, backend, **kw: raced.append(backend) or 1.0),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(backend_module.logger, "warning", lambda msg, *a, **kw: warnings.append(msg))
+    GlobalBackendManager.set_auto_tune(True)
+    backend_module.reset_dispatch_report()
+    m, n, k = 512, 768, 3072
+    impl._gemm_fp6(*_ts_blobs(m, n, k), m, n, k, torch.bfloat16, MX.value, None, "tilescale")
+    assert raced == [] and stubs == [("flydsl_ts", m, n, k, 0)]
+    assert len(warnings) == 1 and "fallback backend FLYDSL_HYBRID" in warnings[0]
+    assert _picks() == {("FLYDSL_HYBRID", "fallback"): 1}
+    monkeypatch.setenv("PRIMUS_TURBO_STRICT_DISPATCH", "1")
+    envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
+    try:
+        with pytest.raises(RuntimeError, match="STRICT_DISPATCH"):
+            impl._gemm_fp6(*_ts_blobs(m, n, k), m, n, k, torch.bfloat16, MX.value, None, "tilescale")
+    finally:
+        monkeypatch.delenv("PRIMUS_TURBO_STRICT_DISPATCH")
+        envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
 
 
 # ── the kernel choice on tilescale packs ─────────────────────────────────────────────────────────────────────

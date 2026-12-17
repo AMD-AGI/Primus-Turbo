@@ -125,7 +125,9 @@ def test_backends_registered_in_fallback_order():
     assert entries[NATIVE].impl is GEMMFP6FlydslBackend
     assert entries[AITER].impl is GEMMFP6AITERBackend
     # AITER is only chosen explicitly or as the warned fallback, as in the MXFP4 GEMM: autotune races no AITER kernel.
-    assert entries[HYBRID].autotune and entries[NATIVE].autotune and not entries[AITER].autotune
+    # The hybrid is opt-in: the process-wide autotune tunes the native kernel alone, and an opted-in call adds the
+    # hybrid to its race (``_tune_candidates``).
+    assert entries[NATIVE].autotune and not entries[AITER].autotune and not entries[HYBRID].autotune
     # opt-in: the native kernel is the default, the hybrid last in the fallback order
     assert impl_module._DEFAULT_BACKEND.backend == NATIVE
 
@@ -275,22 +277,25 @@ def test_row_chunks_past_2gib_on_the_native_backend(stubs, monkeypatch):
 
 
 def test_autotune_candidates_never_include_aiter(stubs):
-    """With a bias or without, the dispatcher's autotune candidates are the FlyDSL backends only, so the tuned bits
-    are the untuned ones whatever the installed aiter does with a bias."""
+    """With a bias or without, the dispatcher's autotune candidates are the FlyDSL backends only (the native kernel, and
+    the hybrid for a call that opted into it), so the tuned bits are the untuned ones whatever the installed aiter does
+    with a bias."""
     bias = torch.zeros(N, dtype=torch.bfloat16)
+    a, a_s, b_, b_s = _blobs()
     for b in (None, bias):
         kwargs = dict(
-            m=M, n=N, k=K, out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE, bias=b
-        )
-        candidates = [
-            t
-            for t, entry in GEMMFP6KernelDispatcher._backends.items()
-            if entry.autotune and entry.impl.can_handle(*_blobs(), **kwargs)
+            a=a, a_scale=a_s, b=b_, b_scale=b_s, m=M, n=N, k=K, out_dtype=torch.bfloat16,
+            granularity=ScalingGranularity.MX_BLOCKWISE, bias=b,
+        )  # fmt: skip
+        tune_candidates = GEMMFP6KernelDispatcher._tune_candidates
+        # no opt-in (the process-wide switch alone): the native kernel; the hybrid only where the call opted in
+        assert tune_candidates(**kwargs) == [GEMMFP6FlydslBackend]
+        assert tune_candidates(hybrid_opt_in=True, **kwargs) == [
+            GEMMFP6FlydslBackend,
+            GEMMFP6FlydslHybridBackend,
         ]
-        assert candidates and AITER not in candidates, candidates
-        assert GEMMFP6AITERBackend.can_handle(
-            *_blobs(), **kwargs
-        )  # still runs when chosen or as the fallback
+        assert tune_candidates(hybrid_opt_in=False, **kwargs) == [GEMMFP6FlydslBackend]
+        assert GEMMFP6AITERBackend.can_handle(**kwargs)  # still runs when chosen or as the fallback
 
 
 def test_flydsl_hybrid_is_appended_to_backend_type():

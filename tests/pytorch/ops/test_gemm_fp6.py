@@ -794,13 +794,14 @@ def test_aiter_backend_splits_outputs_of_2gib_and_more(monkeypatch):
     assert not aiter.can_handle(a, a_s, b, b_s, **kwargs)
 
 
-def test_hybrid_backend_is_an_opt_in_autotune_candidate():
-    """The native FLYDSL is the default; FLYDSL_HYBRID is opt-in (a pin, ``Float6QuantConfig.default_backend`` or
-    autotune, where it races the native FLYDSL on AITER's layout) and last in the fallback order; AITER is the warned
-    fallback of the native default."""
+def test_hybrid_backend_is_opt_in_and_not_a_candidate_of_the_process_wide_autotune():
+    """The native FLYDSL is the default; FLYDSL_HYBRID is opt-in (a pin, ``Float6QuantConfig.default_backend`` or an
+    MXFP6 autotune request, where it races the native FLYDSL on AITER's layout: ``autotune=False`` in the table, added
+    to the race by ``GEMMFP6KernelDispatcher._tune_candidates`` for an opted-in call) and last in the fallback order;
+    AITER is the warned fallback of the native default."""
     BT = impl_module.BackendType
     entry = impl_module._GEMM_FP6_BACKENDS[BT.FLYDSL_HYBRID]
-    assert entry.impl is impl_module.GEMMFP6FlydslHybridBackend and entry.autotune is True
+    assert entry.impl is impl_module.GEMMFP6FlydslHybridBackend and entry.autotune is False
     assert impl_module._GEMM_FP6_BACKENDS[BT.FLYDSL].impl is impl_module.GEMMFP6FlydslBackend
     assert impl_module._DEFAULT_BACKEND.backend == BT.FLYDSL
     assert list(impl_module._GEMM_FP6_BACKENDS) == [BT.FLYDSL, BT.AITER, BT.FLYDSL_HYBRID]

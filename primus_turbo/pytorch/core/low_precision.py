@@ -350,8 +350,8 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     backend for each GEMM first (``resolve``: a pinned backend, autotune, ``default_backend``, the built-in default,
     the warned fallback) and plans the layout from it (``mxfp6_gemm_layout`` in ``gemm_fp6_impl``): tilescale where
     FLYDSL_HYBRID is the resolved backend and takes the shape, AITER's blob elsewhere, so by default (the native
-    FLYDSL backend) AITER's. The layout changes no bits: every kernel on either layout computes the same fp32 sums from
-    the same codes and scales.
+    FLYDSL backend) AITER's, planned without resolving anything. The layout changes no bits: every kernel on either
+    layout computes the same fp32 sums from the same codes and scales.
 
     ``default_backend`` (opt-in, ``None`` keeps the built-in default, the native FLYDSL backend): the backend
     ``gemm_fp6`` tries first for every GEMM it runs, forward and backward, as ``Float8QuantConfig.default_backend``
@@ -359,7 +359,9 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     layout). It is the soft way to choose a backend: a default, not a pin. A backend set with ``set_gemm_backend()`` /
     ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still takes precedence, and a shape the backend cannot run
     falls back to another one through the dispatcher (a warning, a FALLBACK row in ``dispatch_report()``, an error
-    under ``PRIMUS_TURBO_STRICT_DISPATCH=1``), where a pin raises.
+    under ``PRIMUS_TURBO_STRICT_DISPATCH=1``), where a pin raises. FLYDSL_HYBRID is raced in an autotune only where the
+    MXFP6 setting names it (a pin, this field, or ``fp6:autotune``): ``PRIMUS_TURBO_AUTO_TUNE=1`` alone tunes the native
+    FLYDSL kernel.
     """
 
     format: Format = Format.E2M3
