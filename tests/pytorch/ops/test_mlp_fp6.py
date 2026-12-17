@@ -788,6 +788,17 @@ def test_megatron_pattern_refuses_bad_operands(monkeypatch):
         mlp_fp6(x, w1, b1, w2, b2, **pattern)
 
 
+def test_megatron_pattern_claims_nothing_when_a_parameter_is_refused(monkeypatch):
+    """The claim is all or nothing: a parameter that fails the check leaves the ones before it unmarked."""
+    _install(monkeypatch, real=False)
+    x, w1, b1, w2, b2 = (t.requires_grad_(True) for t in _good())
+    _with_main_grads((w1, b1, w2))
+    del w2.main_grad  # w2, the last to be checked, is the one that fails
+    with pytest.raises(AssertionError, match="main_grad must be set up"):
+        mlp_fp6(x, w1, b1, w2, b2, config=AITER_CFG, fuse_bgrad_accum_pattern="megatron")
+    assert not any(t.grad_added_to_main_grad for t in (w1, b1, w2))
+
+
 OVERWRITE_MIXES = [
     pytest.param((True, False, False), id="w1"),
     pytest.param((False, True, True), id="b1_w2"),

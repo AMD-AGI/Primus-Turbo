@@ -150,23 +150,31 @@ def _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern: Optional[str]) -> No
     gradient carries a ``main_grad`` of its own shape on its own device (``_setup_fused_grad_accum``, the check
     ``gemm_fp6`` makes) and mark it ``grad_added_to_main_grad``, so the framework's hook does not add the placeholder.
     A parameter the caller has already marked is checked the same way and not written again, so a caller that
-    compiles the call can mark the parameters before it."""
+    compiles the call can mark the parameters before it. A parameter that fails the check leaves none of the ones
+    marked before it claimed."""
     if fuse_bgrad_accum_pattern is None:
         return
-    for name, param in (("w1", w1), ("b1", b1), ("w2", w2)):
-        if param is None or not param.requires_grad:
-            continue
-        if getattr(param, "grad_added_to_main_grad", False):
-            assert hasattr(param, "main_grad"), f"{name}.main_grad must be set up before the call."
-            assert isinstance(param.main_grad, torch.Tensor) and (param.main_grad.shape == param.shape), (
-                f"{name}.main_grad must be a tensor with the same shape as {name}"
-            )
-        else:
-            _setup_fused_grad_accum(param, fuse_bgrad_accum_pattern)
-        if param.main_grad.device != param.device:
-            raise ValueError(
-                f"mlp_fp6: {name}.main_grad must be on {name}'s device {param.device}, got {param.main_grad.device}."
-            )
+    marked = []
+    try:
+        for name, param in (("w1", w1), ("b1", b1), ("w2", w2)):
+            if param is None or not param.requires_grad:
+                continue
+            if getattr(param, "grad_added_to_main_grad", False):
+                assert hasattr(param, "main_grad"), f"{name}.main_grad must be set up before the call."
+                assert isinstance(param.main_grad, torch.Tensor) and (param.main_grad.shape == param.shape), (
+                    f"{name}.main_grad must be a tensor with the same shape as {name}"
+                )
+            else:
+                _setup_fused_grad_accum(param, fuse_bgrad_accum_pattern)
+                marked.append(param)
+            if param.main_grad.device != param.device:
+                raise ValueError(
+                    f"mlp_fp6: {name}.main_grad must be on {name}'s device {param.device}, got {param.main_grad.device}."
+                )
+    except Exception:
+        for param in marked:
+            param.grad_added_to_main_grad = False
+        raise
 
 
 def _check_wgrad_overwrite(wgrad_overwrite, fuse_bgrad_accum_pattern: Optional[str]):
