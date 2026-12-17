@@ -1381,7 +1381,8 @@ def test_autotune_on_and_off_give_the_same_bits(bias):
 @requires_gfx950
 @pytest.mark.parametrize("timing", ["tilescale_wins", "native_wins", "measured"])
 def test_the_plans_race_result_is_the_kernel_that_runs(monkeypatch, timing):
-    """Autotune on, real kernels: the plan's race names the layout, the packs are written in it, and the GEMM then runs
+    """Autotune on for MXFP6 (``fp6:autotune``, the opt-in; the process-wide switch alone would plan AITER's layout),
+    real kernels: the plan's race names the layout, the packs are written in it, and the GEMM then runs
     the kernel the race timed. Forced timings (the tilescale kernel fastest, then the native one) and the measured ones:
     a tilescale plan runs the tilescale kernel, an AITER-layout plan runs the native kernel or the hybrid's aiter entry
     (what ``resolve``'s own race picks there), and the bits are the reference's either way."""
@@ -1418,7 +1419,8 @@ def test_the_plans_race_result_is_the_kernel_that_runs(monkeypatch, timing):
         return t if fast is None else (1.0 if (backend, kwargs["layout"]) == fast else 2.0)
 
     monkeypatch.setattr(impl.GEMMFP6KernelDispatcher, "profile", classmethod(profile))
-    GlobalBackendManager.set_auto_tune(True)
+    # the MXFP6 autotune slot opts in (plan and dispatch); the autouse fixture resets it after the test
+    GlobalBackendManager.set_gemm_backend(None, PrecisionType.FP6, auto_tune=True)
     impl.GEMMFP6KernelDispatcher._cache.clear()
     layout = impl.mxfp6_gemm_layout(m, n, k)
     packs = {"aiter": blobs, "tilescale": ts}[layout]
