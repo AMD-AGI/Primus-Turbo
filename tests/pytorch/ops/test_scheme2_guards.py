@@ -198,6 +198,38 @@ class TestScheme2Guards(unittest.TestCase):
             raises(RuntimeError, s2.refuse, "flash_attn_fp8")
         """)
 
+    def test_refuse_is_first_statement(self):
+        """Every uninstrumented entry refuses before doing anything else: only the docstring and imports may precede
+        the scheme2 refuse() call, so no quantizer compile or launch runs ahead of the refusal (a6w4_mm and
+        a6w4_mm_qa used to quantize the weight first). Static check, no GPU."""
+        import ast
+
+        def is_refuse(st):
+            return (isinstance(st, ast.Expr) and isinstance(st.value, ast.Call)
+                    and isinstance(st.value.func, ast.Attribute) and st.value.func.attr == "refuse")
+
+        ops = os.path.join(_ROOT, "primus_turbo", "pytorch", "ops")
+        sites = []
+        for d, _, fs in os.walk(ops):
+            for f in fs:
+                if not f.endswith(".py") or f == "scheme2.py":
+                    continue
+                path = os.path.join(d, f)
+                for fn in ast.walk(ast.parse(open(path).read())):
+                    if not isinstance(fn, ast.FunctionDef) or not any(is_refuse(st) for st in fn.body):
+                        continue
+                    sites.append(fn.name)
+                    for st in fn.body:
+                        if is_refuse(st):
+                            break
+                        doc = isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant)
+                        self.assertTrue(doc or isinstance(st, (ast.Import, ast.ImportFrom)),
+                                        f"{os.path.relpath(path, _ROOT)}:{st.lineno} {fn.name}: "
+                                        f"'{ast.unparse(st)[:60]}' runs before refuse()")
+        for name in ("a6w4_mm", "a6w4_mm_qa", "a6w4_mm_prequant_w", "gemm_fp4", "grouped_gemm_fp4",
+                     "grouped_mlp_fp8", "flash_attn_fp8_func", "gemm_mxfp4_gfx1250"):
+            self.assertIn(name, sites)
+
     def test_beta1_variable_k_and_k128_raise(self):
         self.ok({"NUMBUG_SCHEME": "s1", "NUMBUG_S3_FUSED": "1"}, """
             s2.set_iteration(0)

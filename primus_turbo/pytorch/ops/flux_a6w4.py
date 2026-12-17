@@ -40,6 +40,9 @@ def quantizers():
 def a6w4_mm(a, b, bias=None):
     """a[M, K] bf16 @ b[N, K]^T bf16 (+ bias[N]) -> [M, N] bf16, through the A6W4 GEMM. The
     bias is added in the epilogue and rounds exactly like a separate `out + bias`."""
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("a6w4")  # before the weight quantizer runs: refuse ahead of any GPU work
     quant_w_a6w4 = quantizers()[1]
 
     wq, sb = quant_w_a6w4(b.to(torch.bfloat16).contiguous())
@@ -154,6 +157,9 @@ def a6w4_gelu_dual_eligible(m, n, k, a_pack=1):
 
 def a6w4_mm_qa(aq, sa, b, bias=None):
     """a6w4_mm with the activation already quantized (quant_act_a6w4's bytes, M % M_ALIGN == 0)."""
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    _s2.refuse("a6w4")  # before the weight quantizer runs: refuse ahead of any GPU work
     quant_w_a6w4 = quantizers()[1]
 
     wq, sb = quant_w_a6w4(b.to(torch.bfloat16).contiguous())
