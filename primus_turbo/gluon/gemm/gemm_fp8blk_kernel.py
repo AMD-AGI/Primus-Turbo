@@ -1592,12 +1592,41 @@ def _lockstep_llir(ll: str) -> str:
                 break
     LOCKSTEP_STATS["kernels"] += 1
     LOCKSTEP_STATS["sites"] += n
-    if n == 0 or n % 2:
-        import warnings
-
-        warnings.warn(f"dsv4up lockstep: found {n} warp-pipeline phase-shift barriers (expected a positive even count);"
-                      " the kernel may not be eviction-safe with this Triton")
+    _lockstep_check(ll, n)
     return "\n".join(lines)
+
+
+# Cluster barrier (gl.amd.cdna5.cluster.arrive / wait -> s_barrier_signal / s_barrier_wait -3) in the LLVM IR: only the
+# clustered (c > 1) compiles have it.
+_LS_CLUSTER_BAR = _re.compile(
+    r"@llvm\.amdgcn\.s\.barrier\.(?:signal|wait)[\w.]*\(i(?:16|32) -3\)|@llvm\.amdgcn\.[\w.]*cluster")
+_LS_LOGGED = set()
+
+
+def _lockstep_check(ll, n):
+    """Site count of _lockstep_llir. A cluster-1 kernel has no phase-shift barriers: lockstep has nothing to do there
+    (logged once at debug level), so PRIMUS_TURBO_GEMM_EVICT_SAFE=1, which forces cluster 1, comes down to cluster 1.
+    An odd count, or none in a clustered kernel, means this Triton lowers the warp pipeline differently: a Scheme 4
+    compile raises (its eviction behaviour would be unknown), other compiles keep the warning."""
+    clustered = bool(_LS_CLUSTER_BAR.search(ll))
+    if n % 2 == 0 and (n > 0 or not clustered):
+        if n == 0 and "c1" not in _LS_LOGGED:
+            import logging
+
+            _LS_LOGGED.add("c1")
+            logging.getLogger(__name__).debug("dsv4up lockstep: cluster-1 kernel, no warp-pipeline phase-shift "
+                                              "barriers to remove")
+        return
+    kind = "clustered" if clustered else "cluster-1"
+    msg = (f"dsv4up lockstep: found {n} warp-pipeline phase-shift barriers in a {kind} kernel (expected a positive "
+           "even count); the kernel may not be eviction-safe with this Triton")
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    if _s2.TILE and _s2._CNEG_COMPILING:
+        raise RuntimeError("numbug Scheme 4: " + msg)
+    import warnings
+
+    warnings.warn(msg)
 
 
 def _install_lockstep():
