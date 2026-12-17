@@ -14,7 +14,7 @@ Zero is a family of modules over one shared SDMA layer:
 | --- | --- | --- | --- | --- |
 | common | user-mode SDMA queues and packets, the gfx1250 queue registry, system-scope sync | yes | yes | available |
 | [ZeroEP](#zeroep) | MoE expert-parallel dispatch, replay and combine through a shared staging pool (`ZeroEPPool`) | yes | yes | available |
-| Zero collectives | standalone all-gather, reduce-scatter, all-to-all; the SDMA pusher and workspace the fused ops share | yes | pusher only | planned |
+| [Zero collectives](#zero-collectives) | standalone all-gather, reduce-scatter, all-reduce, all-to-all; the SDMA pusher and workspace the fused ops share | yes | pusher only | available |
 | Zero GEMM | the Zero GEMM tile (HipKittens-based, HIP) and its split-K weight gradient | yes | yes | planned |
 | Zero collective GEMMs | fused AG+GEMM, GEMM+RS, A2A+GEMM, GEMM+A2A and their group variants | yes | yes | planned |
 
@@ -34,6 +34,7 @@ csrc/kernels/zero/
                    gfx1250/packets.cuh, gfx950/packets.cuh) registry, packet encodings
             sync/sys_sync.cuh                               system-scope flag loads, stores, waits
   ep/       ZeroEP kernels (see ZeroEP below)
+  collective/  the collective poster and the reduce (see Zero collectives below)
   <module>/ one directory per module; what the two archs do differently is under <module>/<arch>/
 csrc/include/primus_turbo/zero_*.h                          C++ APIs
 csrc/pytorch/zero_*/                                        primus_turbo.pytorch._C.zero_* bindings
@@ -146,6 +147,115 @@ engines, but the wait and combine kernels occupy the GPU while they run.
 HSA_ENABLE_SDMA=0 pytest tests/pytorch/ops/test_zero_ep_dispatch.py \
     tests/pytorch/modules/test_zero_ep_token_dispatcher.py
 HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 4 benchmark/ops/training/bench_zero_ep_dispatch.py
+```
+
+## Zero collectives
+
+`zero_all_gather`, `zero_reduce_scatter`, `zero_all_reduce` and `zero_all_to_all` (even splits) have the
+semantics of `all_gather_into_tensor`, `reduce_scatter_tensor`, `all_reduce` and `all_to_all_single`, but
+only the SDMA copy engines move the data: a post kernel writes the packets of a call into the user-mode
+queues and rings their doorbells, and a join at the end of the call waits for the copies on the stream.
+The reduce of reduce-scatter and all-reduce runs on CUs (`num_cus` workgroups) and reads this GPU's memory only. gfx1250
+only; on gfx950 the module provides the pusher and workspace that the fused ops build on.
+
+Two paths per call:
+
+- **Two hops** (any `out`): the peers' rows go through this rank's bank of the Zero workspace (`push`:
+  the senders' engines write into the receiver's bank; `pull`: the receiver's engines read from the
+  sender's bank), and the receiver's engines copy them into `out`.
+- **One hop** (`out` in a buffer from `zero_symmetric_empty`, at the same offset on every rank, above
+  2 MiB per peer): the peers' engines write straight into `out`, after this rank's engines have told
+  them it entered the call.
+
+Reduce-scatter is one hop by nature: the peers push their partials into this rank's bank and the reduce
+adds them in fp32 in src order `0 .. R - 1`, so the result is bitwise reproducible. All-reduce is a
+reduce-scatter whose reduced pieces go on to every rank as they are reduced. A message larger than the
+bank (1 GiB, `PRIMUS_TURBO_ZERO_BANK_MB`) runs in segments.
+
+```
+csrc/kernels/zero/collective/zero_collective.cu         the poster: post kernels, CP / kernel join
+csrc/kernels/zero/collective/gfx1250/zero_reduce.cu     the reduce of reduce-scatter / all-reduce
+csrc/include/primus_turbo/zero_collective.h             the C++ API (Poster, Xfer posts, reduce)
+csrc/pytorch/zero_collective/                           primus_turbo.pytorch._C.zero_collective
+primus_turbo/pytorch/kernels/zero/workspace.py          ZeroWorkspace: the group's symmetric heap, flags, banks
+primus_turbo/pytorch/kernels/zero/pusher.py             ZeroPusher: the group's posters, epochs, join
+primus_turbo/pytorch/kernels/zero/plan.py               the static plan of a call, checked once per shape
+primus_turbo/pytorch/ops/zero_collective.py             the ops
+```
+
+### Use
+
+```python
+from primus_turbo.pytorch.ops.zero_collective import (
+    zero_all_gather, zero_all_reduce, zero_all_to_all, zero_reduce_scatter, zero_symmetric_empty)
+
+y = zero_all_gather(x, group)                          # [M, ...] -> [R * M, ...]
+y = zero_reduce_scatter(x, group)                      # [R * M, ...] -> [M, ...], bf16 / fp32
+out = zero_symmetric_empty((R * M, H), x.dtype, group)  # once: the one-hop path
+zero_all_to_all(x, group, out=out)
+```
+
+Every call queues its work on the current stream; once the stream passes it, `out` is complete and `x`
+may be reused. Issue the calls of one group in the same stream order on every rank. They share the
+workspace, pusher and epochs with the Zero collective GEMMs, so both may be mixed. A call can be captured
+into a CUDA graph after one eager call of the same shape (the first creates the SDMA queues and grows the
+workspace); from then on the epochs live on the device, so replays and eager calls may alternate.
+
+Options: `chunks` (pieces per peer, pipelining the copies with the reduce), `num_queues` (at most 8 for
+all-gather / all-to-all), `mode` (`"push"` or `"pull"` for the two-hop path) and `num_cus` (the reduce).
+Environment: `HSA_ENABLE_SDMA=0`; `PRIMUS_TURBO_ZERO_BANK_MB`, and ROCclr's `GPU_STREAMOPS_CP_WAIT=1`
+for a join on the CP with no wave resident while the copies run ([env.md](../env.md)).
+
+### Overlap with a GEMM
+
+What Zero collectives are for: overlapped with compute, they disturb it much less than RCCL, whose copy
+kernels take CUs from the GEMM beside them. 4x MI455X (gfx1250), `HSA_ENABLE_SDMA=0`;
+`benchmark/ops/training/bench_zero_collectives.py --suite concurrent`: the collective on one stream, a bf16
+GEMM 16384 x 7168 x 8192 (~895 µs alone) on another, started together.
+
+| Collective (message per rank) | RCCL: GEMM, slowdown | Zero: GEMM, slowdown | Both done, RCCL | Both done, Zero |
+| --- | --- | --- | ---: | ---: |
+| all-reduce 256 MiB (one hop) | 1232.9 µs, +36.8% | 965.0 µs, +7.1% | 1249.3 | 1019.7 |
+| all-gather 64 MiB (one hop) | 1081.4 µs, +20.7% | 984.5 µs, +9.9% | 1097.4 | 999.1 |
+| all-gather 64 MiB (two hops) | 1080.4 µs, +20.9% | 1063.9 µs, +19.1% | 1095.6 | 1081.0 |
+| reduce-scatter 256 MiB | 1075.1 µs, +20.7% | 1037.2 µs, +16.5% | 1092.5 | 1053.0 |
+| all-to-all 64 MiB (one hop) | 942.9 µs, +5.4% | 917.0 µs, +2.5% | 959.4 | 931.4 |
+
+Only the post and join kernels and, for reduce-scatter and all-reduce, the reduce (`num_cus` workgroups,
+default 192) run on CUs. What is left of the slowdown is the copies' memory traffic; the two-hop path
+moves the peers' rows through local memory twice, so its interference stays close to RCCL's. Use the
+one-hop path (`out` from `zero_symmetric_empty`) where a collective overlaps compute.
+
+### Standalone latency
+
+µs per call (median of the iterations, max over the ranks), the message is the send buffer per rank. Two
+hops: `mode="push"` into any `out`; one hop: `out` from `zero_symmetric_empty`.
+
+| Op | Message | RCCL | Zero, two hops | Zero, one hop |
+| --- | ---: | ---: | ---: | ---: |
+| all-gather | 4 MiB | 32.6 | 43.0 | 38.3 |
+| | 64 MiB | 210.2 | 325.2 | 184.1 |
+| | 1 GiB | 2278.9 | 4798.0 | 2485.8 |
+| reduce-scatter | 4 MiB | 23.3 | 30.8 | |
+| | 64 MiB | 60.9 | 66.7 | |
+| | 1 GiB | 614.8 | 622.5 | |
+| all-reduce | 4 MiB | 29.6 | 43.2 | 42.1 |
+| | 256 MiB | 358.5 | 443.7 | 297.7 |
+| | 1 GiB | 1140.2 | 1699.4 | 1069.1 |
+| all-to-all | 4 MiB | 24.1 | 31.5 | 30.8 |
+| | 64 MiB | 79.8 | 108.3 | 72.2 |
+| | 1 GiB | 638.1 | 1204.7 | 644.8 |
+
+A post and its join cost ~10-20 µs, so RCCL is faster below ~32 MiB; on the two-hop path the receiver's
+engines copy every row once more, and the engines' local writes top out at ~1.1 TB/s.
+
+### Tests and benchmarks
+
+```bash
+HSA_ENABLE_SDMA=0 pytest tests/pytorch/ops/test_zero_plan.py tests/pytorch/ops/test_zero_collective_poster.py \
+    tests/pytorch/ops/test_zero_collective_cp_join.py tests/pytorch/ops/test_zero_collective_push.py \
+    tests/pytorch/ops/test_zero_collectives.py tests/pytorch/ops/test_zero_sdma_registry.py
+HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 4 benchmark/ops/training/bench_zero_collectives.py
 ```
 
 ## Known limits

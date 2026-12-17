@@ -63,6 +63,8 @@ SOURCES = (
     "csrc/kernels/zero/common/arch/gfx1250",
     "csrc/kernels/zero/common/sdma/gfx1250",
     "csrc/kernels/zero/ep/gfx1250",
+    # The reduce of the Zero standalone reduce-scatter / all-reduce (primus_turbo.pytorch.ops.zero_collective)
+    "csrc/kernels/zero/collective/gfx1250",
 )
 
 # Names that still carry the tag where the layout wants a gfx1250/ directory: a file or directory name

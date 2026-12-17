@@ -71,6 +71,8 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES: int = 16
     PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE: int = 4
     PRIMUS_TURBO_ZERO_SDMA_WATCHDOG: int = 0
+    PRIMUS_TURBO_ZERO_BANK_MB: int | None = None
+    PRIMUS_TURBO_ZERO_SEQ_RESTART: int = 0
     PRIMUS_TURBO_ODC_GDA_BLOCK: int = 256
     PRIMUS_TURBO_ODC_GDA_PIPE: int = 1
     PRIMUS_TURBO_ODC_GDA_NUM_QP: int = 1
@@ -435,6 +437,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Seconds: report on stderr every leased queue whose engine has not moved that long, with the
     # packet it stopped at. 0 (unset): off.
     "PRIMUS_TURBO_ZERO_SDMA_WATCHDOG": env_non_negative_int("PRIMUS_TURBO_ZERO_SDMA_WATCHDOG", 0),
+    # The Zero standalone collectives (primus_turbo.pytorch.ops.zero_collective): MiB of the bank one
+    # segment of a call may use. Unset: 1 GiB.
+    "PRIMUS_TURBO_ZERO_BANK_MB": env_positive_int("PRIMUS_TURBO_ZERO_BANK_MB", None),
+    # With CP join (GPU_STREAMOPS_CP_WAIT=1, gfx1250), the post number at which a collective poster's
+    # numbering starts again, read by each poster when it is created (for tests). 0 (unset): 2^30.
+    "PRIMUS_TURBO_ZERO_SEQ_RESTART": env_non_negative_int("PRIMUS_TURBO_ZERO_SEQ_RESTART", 0),
     # ODC (on-demand-comm) rocSHMEM GDA device-kernel knobs, consumed by
     # csrc/kernels/odc_rocshmem/odc_rocshmem_gda.cu for the multi-node reduce-scatter /
     # all-gather device kernels.
