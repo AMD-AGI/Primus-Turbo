@@ -40,7 +40,7 @@ from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx950_mla_impl imp
     flydsl_gfx950_mla_unsupported_reason,
     mla_bshd_native,
 )
-from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_impl import (
+from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_mha_impl import (
     flash_attn_flydsl_gfx1250_forward_impl,
     flydsl_gfx1250_unsupported_reason,
 )
@@ -230,8 +230,8 @@ def _flydsl_gfx1250_ok(
     return_softmax,
 ) -> bool:
     """Eligibility for FlyDSL's gfx1250 kernels, two families told apart by head dims: the
-    DeepSeek-V3 MLA kernels (primus_turbo/flydsl/attention/gfx1250_mla, qk 192 / v 128) and the
-    head-dim-64/128 GQA kernels (primus_turbo/flydsl/attention/gfx1250).
+    DeepSeek-V3 MLA kernels (primus_turbo/flydsl/attention/gfx1250/mla, qk 192 / v 128) and the
+    head-dim-64/128 GQA kernels (primus_turbo/flydsl/attention/gfx1250/mha).
 
     Both take bf16 in any byte order (the tensors are [b, s, h, d]-shaped) and no dropout, bias,
     ALiBi, sink or returned softmax; the GQA kernels also take a causal sliding window
@@ -505,7 +505,10 @@ class DenseAttnFwdGluonBackend(KernelBackend):
             return False
         if q.dtype not in (torch.float16, torch.bfloat16) or q.dtype != k.dtype or q.dtype != v.dtype:
             return False
-        if k.shape != v.shape or q.shape[0] != k.shape[0] or q.shape[-1] != k.shape[-1]:
+        if q.shape[0] != k.shape[0] or q.shape[-1] != k.shape[-1]:
+            return False
+        # V may be narrower than Q/K (it rides zero-padded to their head dim), not wider.
+        if k.shape[:-1] != v.shape[:-1] or not 0 < v.shape[-1] <= k.shape[-1]:
             return False
 
         batch, seqlen_q, num_heads_q, head_dim = q.shape

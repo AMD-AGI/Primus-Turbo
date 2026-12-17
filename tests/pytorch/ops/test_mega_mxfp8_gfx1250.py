@@ -31,6 +31,7 @@ _reference, _snr = _bf16._reference, _bf16._snr
 ep1_group = _bf16.ep1_group  # the one-rank group fixture
 
 SWIGLU = GLUActivation.swiglu()  # DeepSeek-V3's activation: plain SiLU-SwiGLU
+SWIGLUOAI = GLUActivation.swigluoai()  # MiniMax-M3's: alpha 1.702, up + 1, clamp 7 (Megatron's quick_geglu)
 
 
 def _inputs(T, H, I, E, topk, seed, skew=False, local=None):
@@ -104,31 +105,33 @@ def _ref_cols(t, h):
     return out[2], R.pack_scales(out[3])
 
 
-def _cols(c, P, shuffled):
-    """A column copy's written part (the pool's ``P`` tokens): codes in row-major order, packed scales."""
-    codes = R.unpreshuffle_b16(c[0].cpu()) if shuffled else c[0].cpu()
+def _cols(c, P):
+    """A column copy's written part (the pool's ``P`` tokens): codes in row-major order (from the GEMM layout's
+    16x16 blocks), packed scales."""
+    codes = R.unpreshuffle_b16(c[0].cpu())
     return codes[:, :P], c[1].cpu()[:, : P // 128]
 
 
-def check_stages(group, T, H, I, E, topk, seed, skew=False):
+def check_stages(group, T, H, I, E, topk, seed, skew=False, activation=SWIGLU):
     """The MX stages on this rank bit for bit against the grouped path's kernels run in this rank's pool order on
     the same quantized operands: the delivered x rows, l1, the activation's column copy, the x / dy column copies,
     grad_gate, grad_l1's copies, dW1, dW2 (also into a filled bf16 main_grad). Each is per pool row (dW: per local
     expert), so it holds on every rank at any EP size; y, dx and d topk_w fold rows of several ranks and are
     checked bit for bit at EP1 only. ``E`` experts in all, ``E / group.size()`` per rank; a collective: the ranks
-    reduce their mismatch counts before any of them asserts (a rank failing alone would leave its peers waiting)."""
+    reduce their mismatch counts before any of them asserts (a rank failing alone would leave its peers waiting).
+    ``activation``: the stages' ``GLUActivation``, given to the grouped path's GLU kernels as their keywords."""
     mismatches = []
 
     def _eq(got, want, what):  # collects instead of asserting
         if (message := _diff(got, want, what)) is not None:
             mismatches.append(message)
 
-    from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import (
+    from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
         grouped_gemm_mxfp8_gfx1250,
         grouped_gemm_mxfp8_variable_k_gfx1250,
     )
     from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import DispatchHandle
-    from primus_turbo.flydsl.quantization import mxfp8_quant_gfx1250 as Q
+    from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
     from primus_turbo.pytorch.kernels.fused_mega_moe import advance_weight_generation
     from primus_turbo.pytorch.kernels.fused_mega_moe import fused_mega_moe_gfx1250_fp8_impl as MX
 
@@ -138,8 +141,10 @@ def check_stages(group, T, H, I, E, topk, seed, skew=False):
     world = group.size()
     x, topk_idx, topk_w, w1, w2, dy = _inputs(T, H, I, E, topk, seed + 101 * group.rank(), skew, E // world)
     l1, dw, handle, x_col, _ = MX.stage1_forward(x, w1, group, topk_idx, topk_w)
-    y, act_col = MX.stage2_forward(l1, w2, handle, topk_idx, dw, SWIGLU)
-    gl_row, gl_col, grad_gate, dW2 = MX.stage2_backward(dy, l1, dw, w2, handle, act_col, SWIGLU)
+    y, act_col = MX.stage2_forward(l1, w2, handle, topk_idx, dw, activation)
+    gl_row, gl_col, grad_gate, dW2 = MX.stage2_backward(dy, l1, dw, w2, handle, act_col, activation)
+    glu = dict(alpha=activation.alpha, glu_offset=activation.glu_offset)
+    clamp = activation.up_clamp
     dx, gtw, dW1 = MX.stage1_backward(gl_row, gl_col, grad_gate, x_col, w1, handle, topk_idx)
     h = DispatchHandle(*handle)
     P, lens, offs = h.pool_row_to_route.numel(), h.num_tokens_per_expert, h.num_tokens_per_expert_prefix
@@ -154,37 +159,37 @@ def check_stages(group, T, H, I, E, topk, seed, skew=False):
 
     W1, W1t = MX._weights(w1)[:2], MX._weights(w1)[2:]
     W2, W2t = MX._weights(w2)[:2], MX._weights(w2)[2:]
+    L = MX._LAYOUT  # both copies in 16x16 blocks, as the grouped path's recipes ask
     # forward: rows quantized from bf16 x by the grouped path's gather-quant
-    xr = Q.grouped_gather_quant_mxfp8(x_recv, rmap, lens, offs, total_m=P)
-    xr_mega = MX._send(x, h, 0, cols=False)  # the forward's rows once more: what the dispatch delivered
+    xr = Q.grouped_gather_quant_mxfp8(x_recv, rmap, lens, offs, total_m=P, layout=L)
+    xr_mega = MX._send(x, h, cols=False)  # the forward's rows once more: what the dispatch delivered
     _eq(xr_mega[0][:P], xr[0][:P], "x rows")
     _eq(xr_mega[1].view(-1)[: P * H // 32], xr[1].view(-1)[: P * H // 32], "x row scales")
     r_l1 = gemm(xr, W1)
     _eq(l1, r_l1, "l1")
-    act = Q.grouped_glu_quant_mxfp8(r_l1, dw, lens, offs, "silu", None, layout=Q.SHUF_COL)
-    for got, want, what in zip(_cols(act_col, P, True), _cols(act[2:4], P, True), ("act columns", "scales")):
+    act = Q.grouped_glu_quant_mxfp8(r_l1, dw, lens, offs, "silu", clamp, layout=L, **glu)
+    for got, want, what in zip(_cols(act_col, P), _cols(act[2:4], P), ("act columns", "scales")):
         _eq(got, want, what)
     # the column copy of x for dW1, from the dispatched fp8 rows
-    for got, want, what in zip(_cols(x_col, P, True), _ref_cols(x_recv, h), ("x columns", "x column scales")):
+    for got, want, what in zip(_cols(x_col, P), _ref_cols(x_recv, h), ("x columns", "x column scales")):
         _eq(got, want, what)
     # backward
-    dyr = Q.grouped_gather_quant_mxfp8(dy_recv, rmap, lens, offs, total_m=P)
-    gp, *g = Q.grouped_dglu_quant_mxfp8(gemm(dyr, W2t), r_l1, dw, lens, offs, "silu", None)
+    dyr = Q.grouped_gather_quant_mxfp8(dy_recv, rmap, lens, offs, total_m=P, layout=L)
+    gp, *g = Q.grouped_dglu_quant_mxfp8(gemm(dyr, W2t), r_l1, dw, lens, offs, "silu", clamp, layout=L, **glu)
     _eq(grad_gate, gp, "grad_gate")
     _eq(gl_row[0][:P], g[0][:P], "grad_l1 rows")
     _eq(gl_row[1].view(-1)[: P * 2 * I // 32], g[1].view(-1)[: P * 2 * I // 32], "grad_l1 row scales")
-    for got, want, what in zip(
-        _cols(gl_col, P, False), _cols(g[2:4], P, False), ("grad_l1 columns", "scales")
-    ):
+    for got, want, what in zip(_cols(gl_col, P), _cols(g[2:4], P), ("grad_l1 columns", "scales")):
         _eq(got, want, what)
     if world == 1:
         _eq(y, _fold(gemm(act, W2), h, T), "y")
         _eq(dx, _fold(gemm(g, W1t), h, T), "dx")
         _eq(gtw, _gate_scatter(gp, h, T, topk), "grad_topk_weights")
-    dy_col = MX._send(dy, h, MX._COLS_A)[2:]  # the backward's own dispatch of dy, again (same pool)
-    for got, want, what in zip(
-        _cols(dy_col, P, False), _ref_cols(dy_recv, h), ("dy columns", "dy column scales")
-    ):
+    # The dispatch writes into its peers' receive buffer without waiting for them to finish reading the last one;
+    # in a step a combine stands between two dispatches, here nothing does but this barrier.
+    torch.distributed.barrier(group=group)
+    dy_col = MX._send(dy, h)[2:]  # the backward's own dispatch of dy, again (same pool)
+    for got, want, what in zip(_cols(dy_col, P), _ref_cols(dy_recv, h), ("dy columns", "dy column scales")):
         _eq(got, want, what)
     _eq(dW2, wgrad(dy_col, (act[2], act[3])), "dW2")
     _eq(dW1, wgrad((g[2], g[3]), x_col), "dW1")
@@ -200,14 +205,17 @@ def check_stages(group, T, H, I, E, topk, seed, skew=False):
 
 
 @pytest.mark.parametrize(
-    "T, H, I, E, topk, skew",
+    "T, H, I, E, topk, skew, activation",
     [
-        (512, 1024, 512, 8, 4, False),
-        (1024, 7168, 2048, 32, 8, True),  # DeepSeek-V3's experts (EP1 slice), hot and empty experts
+        (512, 1024, 512, 8, 4, False, SWIGLU),
+        (1024, 7168, 2048, 32, 8, True, SWIGLU),  # DeepSeek-V3's experts (EP1 slice), hot and empty experts
+        (512, 1024, 512, 8, 4, False, SWIGLUOAI),
+        (1024, 6144, 3072, 32, 4, True, SWIGLUOAI),  # MiniMax-M3's experts (EP4 slice), hot and empty experts
     ],
+    ids=["small", "dsv3", "small-swigluoai", "m3-swigluoai"],
 )
-def test_stages_vs_grouped_path_bitwise_ep1(ep1_group, T, H, I, E, topk, skew):
-    check_stages(ep1_group, T, H, I, E, topk, T + H, skew)
+def test_stages_vs_grouped_path_bitwise_ep1(ep1_group, T, H, I, E, topk, skew, activation):
+    check_stages(ep1_group, T, H, I, E, topk, T + H, skew, activation)
 
 
 def _op_forward(group, x, topk_idx, topk_w, w1, w2, activation=SWIGLU, fuse=False):
@@ -282,14 +290,23 @@ def test_unaligned_main_grad_keeps_ordinary_wgrad_ep1(ep1_group):
         assert torch.equal(w.grad, ref), f"{name} differs from the run without the pattern"
 
 
+# the expert shapes and activations of DeepSeek-V3 and MiniMax-M3; the last is an unclamped alpha / offset
+STAGED_CASES = [
+    ((1024, 7168, 2048, 32, 8), SWIGLU),
+    ((1024, 6144, 3072, 32, 4), SWIGLUOAI),
+    ((512, 1024, 512, 8, 4), GLUActivation.swigluoai(alpha=0.5, limit=None, glu_offset=0.25)),
+]
+
+
 @pytest.mark.parametrize("fuse", [False, True])
-def test_staged_op_ep1(ep1_group, fuse):
+@pytest.mark.parametrize("shape, activation", STAGED_CASES, ids=["dsv3", "m3-swigluoai", "unclamped"])
+def test_staged_op_ep1(ep1_group, shape, activation, fuse):
     """``fused_mega_moe_fp8_stage1/2`` on gfx1250 against the fp32 reference (the grouped MLP's 20 dB gate), and the
     wgrads into a bf16 ``main_grad`` with ``fuse_wgrad_accum_pattern``."""
-    x, topk_idx, topk_w, w1, w2, dy = _inputs(1024, 7168, 2048, 32, 8, 11)
-    got = _op_step(ep1_group, x, topk_idx, topk_w, w1, w2, dy, fuse=fuse)
+    x, topk_idx, topk_w, w1, w2, dy = _inputs(*shape, 11)
+    got = _op_step(ep1_group, x, topk_idx, topk_w, w1, w2, dy, activation, fuse=fuse)
     refs = [t.detach().float().requires_grad_() for t in (x, topk_w, w1, w2)]
-    ref_y = _reference(refs[0], topk_idx, *refs[1:], SWIGLU)
+    ref_y = _reference(refs[0], topk_idx, *refs[1:], activation)
     ref_y.backward(dy.float())
     want = [ref_y.detach()] + [t.grad for t in refs]
     for name, g, w in zip(("y", "dx", "d topk_w", "dW1", "dW2"), got, want):
@@ -385,7 +402,8 @@ def test_padding_rows_zero_weight_ep1(ep1_group):
 def test_contract_rejected_ep1(ep1_group):
     """What the gfx1250 MX stages cannot compute raises before any cross-rank work: a shape off the grid (no
     padding fallback), more than 256 experts, a token count past the combine buffer's 32-bit offsets, the bf16
-    kernels' default activation (``None``), a non-positive clamp limit; and an expert bias in stage2."""
+    kernels' default activation (``None``) and any other clamp than Megatron's, a non-positive clamp limit or
+    alpha, a negative offset; and an expert bias in stage2."""
     from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8 import (
         fused_mega_moe_fp8_stage1,
         fused_mega_moe_fp8_stage2,
@@ -406,8 +424,16 @@ def test_contract_rejected_ep1(ep1_group):
         fused_mega_moe_fp8_stage1(many, routes, None, w1, ep1_group)
     with pytest.raises(ValueError, match="clamp limit must be positive"):
         fused_mega_moe_fp8_stage1(x, topk_idx, topk_w, w1, ep1_group, activation=GLUActivation.swiglu(0.0))
-    with pytest.raises(NotImplementedError, match="SiLU-SwiGLU"):
-        fused_mega_moe_fp8_stage1(x, topk_idx, topk_w, w1, ep1_group, activation=None)
+    unsupported = (
+        None,  # the bf16 kernels' default: the gate clamped on both sides
+        SWIGLUOAI._replace(up_clamp=6.0),  # two limits
+        SWIGLUOAI._replace(alpha=0.0),
+        SWIGLUOAI._replace(glu_offset=float("inf")),
+        SWIGLUOAI._replace(glu_offset=-1.0),
+    )
+    for activation in unsupported:
+        with pytest.raises(NotImplementedError, match="Megatron's clamp"):
+            fused_mega_moe_fp8_stage1(x, topk_idx, topk_w, w1, ep1_group, activation=activation)
     l1, dw, handle, state = fused_mega_moe_fp8_stage1(x, topk_idx, topk_w, w1, ep1_group, activation=SWIGLU)
     with pytest.raises(NotImplementedError, match="fc1 bias"):
         fused_mega_moe_fp8_stage2(
@@ -417,5 +443,5 @@ def test_contract_rejected_ep1(ep1_group):
         fused_mega_moe_fp8_stage2(
             l1, dw, handle, state, topk_idx, topk_w, w2, ep1_group, SWIGLU, fc2_bias=fc1_bias
         )
-    with pytest.raises(NotImplementedError, match="SiLU-SwiGLU"):
+    with pytest.raises(NotImplementedError, match="Megatron's clamp"):
         fused_mega_moe_fp8_stage2(l1, dw, handle, state, topk_idx, topk_w, w2, ep1_group, None)

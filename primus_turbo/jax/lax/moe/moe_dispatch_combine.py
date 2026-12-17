@@ -47,6 +47,11 @@ from typing import Optional, Sequence, Tuple, Union
 import jax
 import jax.core
 import jax.numpy as jnp
+from jax.ad_checkpoint import checkpoint_name
+
+# Remat name of the dispatch handle kept for the backward combine: a remat policy that saves it (e.g.
+# save_only_these_names(DISPATCH_HANDLE_NAME)) keeps the backward pass from re-running the dispatch to rebuild it.
+DISPATCH_HANDLE_NAME = "deepep_dispatch"
 
 import primus_turbo.common.envs as envs
 from primus_turbo.jax.deep_ep import runtime as deep_ep_runtime
@@ -75,6 +80,7 @@ __all__ = [
     "is_internode",
     "moe_combine",
     "moe_dispatch",
+    "moe_dispatch_fp8",
     "reset_runtime",
     "set_ep_group",
     "setup",
@@ -434,9 +440,11 @@ def get_combine_config() -> Config:
         2: Config(_default_num_sms, 10, 256, 6, 128),
         4: Config(_default_num_sms, 9, 256, 6, 128),
         8: Config(_default_num_sms, 4, 256, 6, 128),
-        16: Config(_default_num_sms, 4, 288, 12, 128),
+        # 16, 32: larger RDMA chunks. MI325X EP16 (2 nodes, 32 CUs, 8192 x 4096 tokens): combine 6.9 ms at the
+        # upstream (4, 12) -> 5.7 ms at (4, 32); 48 is correct too, 64 (= rdma_recv / 2) returns wrong sums
+        16: Config(_default_num_sms, 4, 288, 32, 128),
         24: Config(_default_num_sms, 1, 288, 8, 128),
-        32: Config(_default_num_sms, 1, 288, 8, 128),
+        32: Config(_default_num_sms, 4, 288, 32, 128),
         64: Config(_default_num_sms, 1, 288, 20, 128),
         128: Config(_default_num_sms, 1, 560, 12, 128),
         144: Config(_default_num_sms, 2, 720, 8, 128),
@@ -458,6 +466,7 @@ def moe_dispatch(
     num_experts: int,
     expert_alignment: int = 1,
     config: Optional[Config] = None,
+    num_worst_tokens: Optional[int] = None,
 ) -> Tuple[Union[Tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray], jnp.ndarray, jnp.ndarray, Tuple]:
     """
     Dispatch tokens to their selected experts in a Mixture of Experts (MoE) model.
@@ -492,10 +501,14 @@ def moe_dispatch(
         expert_alignment: An integer specifying the alignment for the number of tokens received by each local expert.
         config: An optional performance tuning configuration. If `None`, the default configuration from
             `get_dispatch_config()` is used.
+        num_worst_tokens: The row count of the receive buffers, in `(num_tokens, num_tokens * ep_size]`
+            (default: `num_tokens * ep_size`, the most any rank can receive). A smaller value saves memory and
+            the work on the padding rows, but the caller must guarantee that no rank receives more tokens
+            (e.g. by dropping routes before the dispatch). Rows past the received tokens are zero.
 
     Returns:
-        recv_x: The received tokens, matching the type and structure of the input `x`, but with the
-            token dimension updated to reflect the total number of received tokens.
+        recv_x: The received tokens, matching the type and structure of the input `x`, with `num_worst_tokens`
+            rows: the received tokens first (`rank_prefix_matrix[-1, rank]` of them), then zero rows.
         recv_topk_idx: The received expert indices with shape `[num_recv_tokens, num_topk]`, or `None`
             if `handle` was provided.
         recv_topk_weights: The received expert weights with shape `[num_recv_tokens, num_topk]`, or `None`
@@ -505,10 +518,10 @@ def moe_dispatch(
             `send_head`). This handle can be passed to subsequent calls to bypass layout recomputation,
             and must be passed to :func:`moe_combine` to undo this dispatch.
     """
-    return _moe_dispatch(x, topk_idx, topk_weights, num_experts, expert_alignment, config)
+    return _moe_dispatch(x, topk_idx, topk_weights, num_experts, expert_alignment, config, num_worst_tokens)
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5))
+@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6))
 def _moe_dispatch(
     x: Union[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray]],
     topk_idx: jnp.ndarray,
@@ -516,6 +529,7 @@ def _moe_dispatch(
     num_experts: int,
     expert_alignment: int = 1,
     config: Optional[Config] = None,
+    num_worst_tokens: Optional[int] = None,
 ) -> Tuple[Union[Tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray], jnp.ndarray, jnp.ndarray, Tuple]:
     return _moe_dispatch_impl(
         x,
@@ -524,6 +538,7 @@ def _moe_dispatch(
         expert_alignment=expert_alignment,
         num_experts=num_experts,
         config=config,
+        num_worst_tokens=num_worst_tokens,
     )
 
 
@@ -535,6 +550,7 @@ def _moe_dispatch_impl(
     expert_alignment: int = 1,
     num_experts: Optional[int] = None,
     config: Optional[Config] = None,
+    num_worst_tokens: Optional[int] = None,
 ) -> Tuple[
     Union[Tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray],
     Optional[jnp.ndarray],
@@ -557,7 +573,12 @@ def _moe_dispatch_impl(
     state = _require_frozen()
     ep_size = state.ep_size
     launch_mode = state.launch_mode
-    num_worst_tokens = num_tokens * ep_size
+    if num_worst_tokens is None or handle is not None:
+        num_worst_tokens = num_tokens * ep_size
+    elif not num_tokens < num_worst_tokens <= num_tokens * ep_size:
+        raise ValueError(
+            f"num_worst_tokens must be in ({num_tokens}, {num_tokens * ep_size}], got {num_worst_tokens}"
+        )
     config = get_dispatch_config() if config is None else config
 
     if state.is_internode:
@@ -778,6 +799,7 @@ def _moe_dispatch_fwd(
     num_experts: int,
     expert_alignment: int = 1,
     config: Optional[Config] = None,
+    num_worst_tokens: Optional[int] = None,
 ):
     recv_x, recv_topk_idx, recv_topk_weights, handle = _moe_dispatch_impl(
         x,
@@ -786,13 +808,14 @@ def _moe_dispatch_fwd(
         num_experts=num_experts,
         expert_alignment=expert_alignment,
         config=config,
+        num_worst_tokens=num_worst_tokens,
     )
 
-    ctx = (handle,)
+    ctx = (checkpoint_name(handle, DISPATCH_HANDLE_NAME),)
     return (recv_x, recv_topk_idx, recv_topk_weights, handle), ctx
 
 
-def _moe_dispatch_bwd(num_experts, expert_alignment, config, ctx, grad_output):
+def _moe_dispatch_bwd(num_experts, expert_alignment, config, num_worst_tokens, ctx, grad_output):
     (handle,) = ctx
     grad_x, _, grad_topk_weights, _ = grad_output
 
@@ -811,6 +834,94 @@ def _moe_dispatch_bwd(num_experts, expert_alignment, config, ctx, grad_output):
 
 
 _moe_dispatch.defvjp(_moe_dispatch_fwd, _moe_dispatch_bwd)
+
+
+# ---------------------------------------------------------------------------
+#  moe_dispatch_fp8
+# ---------------------------------------------------------------------------
+
+_FP8_BLOCK = 128
+
+
+def _quantize_fp8_1x128(x: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """``[n, h]`` -> (FP8 E4M3 ``[n, h]``, float32 scales ``[n, h // 128]``), one scale per 128-element block."""
+    from primus_turbo.jax.core.low_precision import float8_e4m3
+
+    n, h = x.shape
+    blocks = x.astype(jnp.float32).reshape(n, h // _FP8_BLOCK, _FP8_BLOCK)
+    amax = jnp.max(jnp.abs(blocks), axis=-1)
+    scales = jnp.maximum(amax / jnp.finfo(float8_e4m3).max.astype(jnp.float32), jnp.finfo(jnp.float32).tiny)
+    x_fp8 = (blocks / scales[..., None]).reshape(n, h).astype(float8_e4m3)
+    return x_fp8, scales
+
+
+def _dequantize_fp8_1x128(x_fp8: jnp.ndarray, scales: jnp.ndarray, dtype) -> jnp.ndarray:
+    n, h = x_fp8.shape
+    blocks = x_fp8.astype(jnp.float32).reshape(n, h // _FP8_BLOCK, _FP8_BLOCK)
+    return (blocks * scales[..., None]).reshape(n, h).astype(dtype)
+
+
+def moe_dispatch_fp8(
+    x: jnp.ndarray,
+    topk_idx: jnp.ndarray,
+    topk_weights: jnp.ndarray,
+    num_experts: int,
+    expert_alignment: int = 1,
+    config: Optional[Config] = None,
+    num_worst_tokens: Optional[int] = None,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, Tuple]:
+    """:func:`moe_dispatch` of bfloat16 tokens sent as FP8 E4M3 with per-token 1x128-block scales.
+
+    Halves the dispatch traffic. The received tokens come back dequantized to ``x.dtype``; the backward pass is
+    the regular bfloat16 combine of the gradient (the quantization is treated as the identity, straight-through),
+    so gradients keep full precision. ``hidden`` must be a multiple of 128.
+
+    Returns the same ``(recv_x, recv_topk_idx, recv_topk_weights, handle)`` as :func:`moe_dispatch`.
+    """
+    if x.shape[-1] % _FP8_BLOCK:
+        raise ValueError(f"moe_dispatch_fp8 needs hidden % {_FP8_BLOCK} == 0, got hidden={x.shape[-1]}.")
+    return _moe_dispatch_fp8(
+        x, topk_idx, topk_weights, num_experts, expert_alignment, config, num_worst_tokens
+    )
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6))
+def _moe_dispatch_fp8(
+    x, topk_idx, topk_weights, num_experts, expert_alignment=1, config=None, num_worst_tokens=None
+):
+    return _moe_dispatch_fp8_fwd(
+        x, topk_idx, topk_weights, num_experts, expert_alignment, config, num_worst_tokens
+    )[0]
+
+
+def _moe_dispatch_fp8_fwd(
+    x, topk_idx, topk_weights, num_experts, expert_alignment=1, config=None, num_worst_tokens=None
+):
+    (recv_q, recv_scales), recv_topk_idx, recv_topk_weights, handle = _moe_dispatch_impl(
+        _quantize_fp8_1x128(x),
+        topk_idx=topk_idx,
+        topk_weights=topk_weights,
+        num_experts=num_experts,
+        expert_alignment=expert_alignment,
+        config=config,
+        num_worst_tokens=num_worst_tokens,
+    )
+    recv_x = _dequantize_fp8_1x128(recv_q, recv_scales, x.dtype)
+    return (recv_x, recv_topk_idx, recv_topk_weights, handle), (
+        checkpoint_name(handle, DISPATCH_HANDLE_NAME),
+    )
+
+
+def _moe_dispatch_fp8_bwd(num_experts, expert_alignment, config, num_worst_tokens, ctx, grad_output):
+    (handle,) = ctx
+    grad_x, _, grad_topk_weights, _ = grad_output
+    grad_x, grad_topk_weights = _moe_combine_impl(
+        grad_x, handle, topk_weights=grad_topk_weights, config=config
+    )
+    return grad_x, None, grad_topk_weights
+
+
+_moe_dispatch_fp8.defvjp(_moe_dispatch_fp8_fwd, _moe_dispatch_fp8_bwd)
 
 
 # ---------------------------------------------------------------------------

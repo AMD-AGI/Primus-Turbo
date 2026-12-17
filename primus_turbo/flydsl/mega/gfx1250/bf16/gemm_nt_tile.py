@@ -238,6 +238,22 @@ def nt_gemm_tile(
     def _lv(ptr, shape, stride):
         return fx.Tensor(fx.make_view(ptr, fx.make_layout(shape, stride)))
 
+    def operands_read():
+        # Until this wave's VMEM instructions have read their VGPR operands: in a kernel above 256 VGPRs
+        # the compiler may switch the VGPR MSBs (s_set_vgpr_msb) right after them with no wait (it assumes
+        # s_set_vgpr_msb waits for them, which it does not on MI455X), and an instruction that reads its
+        # operands after the switch reads the wrong registers. Fenced so nothing that needs a switch moves
+        # above it.
+        rocdl.sched_barrier(0)
+        _llvm.inline_asm(
+            res=None,
+            operands_=[],
+            asm_string="s_wait_alu depctr_vm_vsrc(0)",
+            constraints="",
+            has_side_effects=True,
+        )
+        rocdl.sched_barrier(0)
+
     def _tdm(gt, outer, stride):
         return fx.rocdl.make_tdm_atom(
             gt,
@@ -282,10 +298,11 @@ def nt_gemm_tile(
         # One shared fallback row would put every padding row's loads on one address.
         first = rocdl.readfirstlane(T.i32, row_idx_table[row_idx_base])
         fallback = ((first >= zero32) & (first < a_rows)).select(first, zero32)
+        idxs = [row_idx_table[row_idx_base + fx.Int32(i * RPI) + rsub] for i in range_constexpr(N_LD)]
+        operands_read()
         a_off = []
         for i in range_constexpr(N_LD):
-            pos = fx.Int32(i * RPI) + rsub
-            idx = row_idx_table[row_idx_base + pos]
+            idx = idxs[i]
             ok = (idx >= zero32) & (idx < a_rows)
             row = ok.select(idx, fallback)
             if const_expr(i == 0):
@@ -307,7 +324,9 @@ def nt_gemm_tile(
             lds = _llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int32(_bidx(pa)) + a_lane_lds))
             koff32 = fx.Int32(kt) * fx.Int32(KB)
 
-            def _a_loads(cache_modifier=0):
+            def _a_loads(cache_modifier=0, wait_each=False):
+                # wait_each: the compiler also switches the MSBs between the loads of a group (seen in the
+                # prologue at tile_k 128), so there every load waits for its own operand reads
                 aux = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), cache_modifier)
                 for i in range_constexpr(N_LD):
                     g = std_arith.AddIOp(
@@ -318,12 +337,16 @@ def nt_gemm_tile(
                         _rocdl.global_load_async_to_lds_b128(gp, lds, i * RPI * LDS_ROW, aux=aux)
                     else:
                         _rocdl.global_load_async_to_lds_b128(gp, lds, i * RPI * LDS_ROW)
+                    if const_expr(wait_each):
+                        operands_read()
+                if const_expr(not wait_each):
+                    operands_read()
 
             if const_expr(prologue):
                 # a dead tile waits on no flag, so it reads no A at all (only the prologue runs
                 # for it); its LDS stays garbage and its store is dropped. The prologue is k-tile 0.
                 if live:
-                    _a_loads(edge_a_cache_modifier)
+                    _a_loads(edge_a_cache_modifier, wait_each=True)
             elif const_expr(edge_a_cache_modifier):
                 if fx.Int32(kt) == K_TILES - fx.Int32(1):
                     _a_loads(edge_a_cache_modifier)

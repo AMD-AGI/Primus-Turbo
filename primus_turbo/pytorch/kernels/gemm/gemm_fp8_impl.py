@@ -206,9 +206,17 @@ class GEMMFP8CKBackend(KernelBackend):
         # multiple of 32.
         if not trans_lhs:
             supported &= k % 32 == 0
-            # BLOCKWISE additionally requires k, n multiples of 128 and k >= 128.
+            # BLOCKWISE additionally requires k, n multiples of 128.
             if granularity == ScalingGranularity.BLOCKWISE:
-                supported &= (k % 128 == 0) and (n % 128 == 0) and (k >= 128)
+                supported &= (k % 128 == 0) and (n % 128 == 0)
+
+        # BLOCKWISE runs CK's ABQuant CompV3 pipeline built with its default
+        # HasHotLoop = true, TailNum = Full variant, which computes at least two
+        # K tiles (K_Tile = 128 in every BLOCKWISE tile config). With a single
+        # K tile (k <= 128) it adds a second, out-of-range tile: wrong results
+        # in the NT layout. Leave those shapes to another backend.
+        if granularity == ScalingGranularity.BLOCKWISE:
+            supported &= k > 128
 
         return supported
 
@@ -397,12 +405,13 @@ class GEMMFP8TurboBackend(KernelBackend):
 
 
 def mx1250_operands_ok(a, a_scale_inv, b, b_scale_inv, batch: tuple = ()) -> bool:
-    """Operands in gfx1250's MX GEMM layout, the one its FlyDSL MX GEMMs are given: E4M3 ``a [M, K]`` in
-    K-contiguous rows and ``b [*batch, N, K]`` in dense 16x16 blocks (K % 128 == 0 as the quantizers pad it,
-    N % 16 == 0), both 16-byte aligned, with packed E8M0 scales ``[.., ceil(rows / 32), K / 128, 32, 4]``."""
+    """Operands in gfx1250's MX GEMM layout, the one its FlyDSL MX GEMMs are given: E4M3 ``a [M, K]`` and
+    ``b [*batch, N, K]`` in dense 16x16 blocks (K % 128 == 0 as the quantizers pad it, N % 16 == 0; ``a``'s storage
+    holding its last 16-row block, as the quantizers allocate it), both 16-byte aligned, with packed E8M0 scales
+    ``[.., ceil(rows / 32), K / 128, 32, 4]``."""
     k = a.shape[-1]
     ok = b.shape[-1] == k and k % 128 == 0 and b.shape[-2] % 16 == 0 and b.is_contiguous()
-    ok = ok and a.stride(-1) == 1 and a.stride(-2) % 16 == 0
+    ok = ok and a.is_contiguous()
     for t, scale, lead in ((a, a_scale_inv, ()), (b, b_scale_inv, batch)):
         ok = ok and t.dtype == torch.float8_e4m3fn and t.data_ptr() % 16 == 0 and scale.is_contiguous()
         ok = ok and scale.shape == (*lead, -(-t.shape[-2] // 32), k // 128, 32, 4)
@@ -500,7 +509,7 @@ class GEMMFP8FlyDSLBackend(KernelBackend):
         **kwargs,
     ):
         if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-            from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import (
+            from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
                 gemm_mxfp8_gfx1250,
             )
 
@@ -579,7 +588,7 @@ def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None):
     accumulate = out is not None
     if not _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, accumulate, out):
         return None
-    from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import gemm_mxfp8_gfx1250
+    from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import gemm_mxfp8_gfx1250
 
     mx = ScalingGranularity.MX_BLOCKWISE
     key = dict(a=a, b=b, trans_a=False, trans_b=True, trans_c=False, out_dtype=out_dtype, granularity=mx)

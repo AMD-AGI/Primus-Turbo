@@ -2948,8 +2948,9 @@ def _backward(q, k, v, o, do, lse, causal):
 def flash_attn_gluon_backward_raw(q, k, v, o, do, lse, causal=False):
     """Return (dq, dk, dv) for [B, H, S, D]-shaped q/k/v/o/do and natural-log FP32 lse [B, HQ, S].
 
-    The tensors may be views of another storage order (for example the
-    transpose of BSHD storage); the gradients come back with the strides of
+    Head dims 128/128/128 run the kernel in this file; QK 192 with V 128 runs the kernels of
+    flash_attn_bwd_gfx950_qk192_v128.  The tensors may be views of another storage order (for
+    example the transpose of BSHD storage); the gradients come back with the strides of
     q, k and v.  Repeated calls with the same shapes, strides and dtype replay
     a cached launch plan instead of re-specializing every kernel launch.
     """
@@ -2957,8 +2958,12 @@ def flash_attn_gluon_backward_raw(q, k, v, o, do, lse, causal=False):
 
     tensors = (q, k, v, o, do, lse)
     causal = bool(causal)
+    if q.shape[-1] == 192 and v.shape[-1] == 128:
+        from .flash_attn_bwd_gfx950_qk192_v128 import attention_backward as run
+    else:
+        run = _backward
     return launch_plan.run(
         launch_plan.signature(tensors, (causal,)),
         tensors,
-        lambda ts: _backward(ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], causal),
+        lambda ts: run(ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], causal),
     )

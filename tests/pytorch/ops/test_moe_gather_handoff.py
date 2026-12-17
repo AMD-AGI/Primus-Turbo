@@ -12,7 +12,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import torch
+
+# Host-only: the same on every GPU, gfx1250 included.
+pytestmark = pytest.mark.gfx1250
 
 _RELPATH = Path("pytorch/ops/moe_gather.py")
 

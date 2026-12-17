@@ -600,7 +600,7 @@ class GroupedGEMMFP8FlyDSLBackend(KernelBackend):
         )
 
         if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-            from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import (
+            from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
                 grouped_gemm_mxfp8_gfx1250,
             )
 
@@ -909,7 +909,7 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
             lhs_scales, rhs_scales = a_scales, b_scales
 
         if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-            from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import (
+            from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
                 grouped_gemm_mxfp8_variable_k_gfx1250,
             )
 

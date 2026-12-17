@@ -19,6 +19,13 @@ from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
     clear_backend_instances,
     set_buffer_global_config,
 )
+from primus_turbo.pytorch.ops.moe.zero_ep_dispatch import (
+    ZeroEPDispatcher,
+    zero_ep_combine_final,
+    zero_ep_combine_post,
+    zero_ep_dispatch_post,
+    zero_ep_dispatch_wait,
+)
 
 
 class TokenDispatcher:
@@ -391,6 +398,131 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         self.dispatched_indices = None
         self.token_indices = None
         return hidden_states
+
+    def _post_combine(self, hidden_states):
+        return hidden_states.view(self.hidden_shape)
+
+
+class ZeroEPTokenDispatcher(TokenDispatcher):
+    """Dispatch tokens to experts over the SDMA copy engines (gfx1250; autograd combines gradients
+    on backward). See ``primus_turbo.pytorch.ops.moe.zero_ep_dispatch``.
+
+    The received rows are already expert-contiguous, so there is no permute: the dispatched input
+    is the receive region itself, [recv_rows, hidden] with rows past ``sum(tokens_per_expert)``
+    stale; ``tokens_per_expert`` (int64) stays on the device and ``permuted_probs`` is fp32
+    [recv_rows]. The experts must apply the probs and leave the trailing rows alone (as with
+    DeepEP's worst-case token counts). Expert-parallel only (no TP), bf16, and one dispatch in flight
+    per instance: its backward runs before the next forward (no pipeline schedule with several
+    micro-batches in flight).
+
+    Args:
+        hidden_size: row width of the dispatched tokens.
+        max_tokens: most tokens of one dispatch on any rank.
+        num_queues: SDMA queues (shared by every instance in the process).
+        recv_rows: rows of a receive region; None: the worst case. An overflow raises at the next
+            check (every ``overflow_check_interval`` dispatches, one host sync each).
+    """
+
+    def __init__(
+        self,
+        num_experts: int,
+        router_topk: int,
+        ep_group: dist.ProcessGroup,
+        hidden_size: int,
+        max_tokens: int,
+        num_queues: int = 16,
+        recv_rows: Optional[int] = None,
+        overflow_check_interval: int = 64,
+    ):
+        super().__init__(num_experts, router_topk, ep_group, None, None)
+        self.num_experts = num_experts
+        self.dispatcher = ZeroEPDispatcher(
+            ep_group,
+            num_experts,
+            router_topk,
+            hidden_size,
+            max_tokens,
+            num_queues=num_queues,
+            recv_rows=recv_rows,
+            combine=True,
+        )
+        self.overflow_check_interval = overflow_check_interval
+        self._dispatches = 0
+        self.handle = None
+
+    def _pre_dispatch(self, hidden_states, probs, routing_map=None, token_indices=None):
+        self.hidden_shape = hidden_states.shape
+        hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
+        num_tokens = hidden_states.shape[0]
+        assert probs.shape == (num_tokens, self.num_experts), (
+            f"probs must have shape [num_tokens={num_tokens}, num_experts={self.num_experts}], "
+            f"got {tuple(probs.shape)}"
+        )
+        if token_indices is not None:
+            token_probs = probs.gather(1, token_indices)
+        elif routing_map is not None:
+            # Stable descending sort puts True first; mask short rows with -1.
+            _, sorted_expert_ids = routing_map.to(torch.int8).sort(dim=-1, descending=True, stable=True)
+            token_indices = sorted_expert_ids[:, : self.router_topk]
+            valid = routing_map.gather(1, token_indices).to(torch.bool)
+            token_probs = probs.gather(1, token_indices).masked_fill(~valid, 0.0)
+            token_indices = token_indices.masked_fill(~valid, -1)
+        else:
+            token_probs, token_indices = torch.topk(probs, self.router_topk, dim=-1)
+        self.token_indices = token_indices.to(torch.int64).contiguous()
+        return hidden_states, token_probs
+
+    def _exec_dispatch(self, hidden_states, token_probs):
+        self._exec_dispatch_post(hidden_states, token_probs)
+        return self._exec_dispatch_wait()
+
+    def _exec_dispatch_post(self, hidden_states, token_probs):
+        """First half of ``_exec_dispatch``: queues the copies. Work issued before
+        ``_exec_dispatch_wait`` (e.g. a shared expert, in forward and in backward) runs on the CUs
+        while the tokens move; see ``zero_ep_dispatch_post``."""
+        self.handle = zero_ep_dispatch_post(
+            self.dispatcher,
+            hidden_states.contiguous(),
+            self.token_indices,
+            token_probs.float().contiguous(),
+        )
+        self.token_indices = None
+
+    def _exec_dispatch_wait(self):
+        """Second half of ``_exec_dispatch``: returns the received rows and their probs."""
+        recv_x, permuted_probs, self.tokens_per_expert, _ = zero_ep_dispatch_wait(self.handle)
+        self._dispatches += 1
+        if self.overflow_check_interval and self._dispatches % self.overflow_check_interval == 0:
+            if self.dispatcher.overflowed():
+                raise RuntimeError(
+                    f"ZeroEP: a dispatch needed more than recv_rows={self.dispatcher.recv_rows} rows "
+                    "on some rank; raise recv_rows"
+                )
+        return recv_x, permuted_probs
+
+    def _post_dispatch(self, hidden_states, probs):
+        tokens_per_expert, self.tokens_per_expert = self.tokens_per_expert, None
+        return hidden_states, tokens_per_expert, probs
+
+    def _pre_combine(self, hidden_states):
+        return hidden_states
+
+    def _exec_combine(self, hidden_states):
+        self._exec_combine_post(hidden_states)
+        return self._exec_combine_final()
+
+    def _exec_combine_post(self, hidden_states):
+        """First half of ``_exec_combine``: queues the copies. Work issued before
+        ``_exec_combine_final`` runs on the CUs while the partials move (in backward: while the
+        output gradient is replayed); see ``zero_ep_combine_post``."""
+        zero_ep_combine_post(hidden_states.contiguous(), self.handle)
+
+    def _exec_combine_final(self):
+        """Second half of ``_exec_combine``: returns the combined tokens."""
+        out = zero_ep_combine_final(self.handle)
+        # A second combine without re-dispatch must fail loudly.
+        self.handle = None
+        return out
 
     def _post_combine(self, hidden_states):
         return hidden_states.view(self.hidden_shape)

@@ -273,6 +273,114 @@ def _worker_dispatch_combine_bwd_bf16(rank, world_size):
     assert bwd_diff < 5e-6, f"Rank {rank}: backward diff={bwd_diff}"
 
 
+def _worker_dispatch_fp8_matches_bf16(rank, world_size):
+    """``moe_dispatch_fp8``: forward within FP8 error of ``moe_dispatch``, gradients (x, topk weights) equal.
+
+    The FP8 path only changes how the tokens travel (e4m3, 1x128-block scales); its backward is the same
+    bfloat16 combine, so the cotangents must match the bfloat16 dispatch exactly.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    _init_per_process()
+    _setup_deepep_for_worker()
+    from primus_turbo.jax.lax.moe import moe_combine, moe_dispatch, moe_dispatch_fp8
+
+    _, topk_idx, _, num_experts = _generate(rank, world_size)
+    kx, kw = jax.random.split(jax.random.PRNGKey(100 + rank))
+    x = jax.random.normal(kx, (_NUM_TOKENS, _HIDDEN), jnp.float32).astype(jnp.bfloat16)
+    topk_weights = jax.random.uniform(kw, (_NUM_TOKENS, _NUM_TOPK), jnp.float32)
+
+    def make(dispatch):
+        def fwd(x, w):
+            recv_x, _, recv_w, handle = dispatch(x, topk_idx, w, num_experts)
+            # scale each received token by its weight sum so the router weights get a gradient
+            y = (recv_x.astype(jnp.float32) * jnp.sum(recv_w, axis=1, keepdims=True)).astype(jnp.bfloat16)
+            return moe_combine(y, handle)
+
+        return fwd
+
+    out_bf16, vjp_bf16 = jax.vjp(make(moe_dispatch), x, topk_weights)
+    out_fp8, vjp_fp8 = jax.vjp(make(moe_dispatch_fp8), x, topk_weights)
+    fwd_diff = _calc_diff(out_fp8, out_bf16)
+    assert fwd_diff < 1e-3, f"Rank {rank}: fp8 forward diff={fwd_diff}"
+
+    cot = out_bf16
+    gx_bf16, gw_bf16 = vjp_bf16(cot)
+    gx_fp8, gw_fp8 = vjp_fp8(cot)
+    gx_diff = _calc_diff(gx_fp8, gx_bf16)
+    assert gx_diff < 5e-6, f"Rank {rank}: fp8 grad_x diff={gx_diff}"
+    # d(weights) uses the received fp8-rounded tokens, so it carries the forward's FP8 error
+    gw_diff = _calc_diff(gw_fp8, gw_bf16)
+    assert gw_diff < 1e-3, f"Rank {rank}: fp8 grad_topk_weights diff={gw_diff}"
+
+
+def _worker_recv_padding_rows_zero(rank, world_size):
+    """Receive-buffer rows past the received tokens are zero (dispatch, and the cached dispatch of combine's
+    backward), not uninitialized memory: XLA may read every element of a buffer. The allocator is first filled
+    with NaN, so stale bytes would show."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    _init_per_process()
+    _setup_deepep_for_worker()
+    from primus_turbo.jax.lax.moe import moe_combine, moe_dispatch
+
+    x, topk_idx, topk_weights, num_experts = _generate(rank, world_size)
+    for _ in range(2):
+        junk = jnp.full((256 * 2**20,), jnp.nan, jnp.bfloat16).block_until_ready()
+        del junk
+        recv_x, _, recv_w, handle = moe_dispatch(x, topk_idx, topk_weights, num_experts)
+        n = int(np.array(handle[0])[world_size - 1, rank])
+        assert n < recv_x.shape[0], f"Rank {rank}: no padding rows to check"
+        assert (np.array(recv_x)[n:].view(np.uint16) == 0).all(), f"Rank {rank}: recv_x padding rows not zero"
+        assert (np.array(recv_w)[n:] == 0).all(), f"Rank {rank}: recv_topk_weights padding rows not zero"
+
+        _, vjp_fn = jax.vjp(lambda y, h=handle: moe_combine(y, h), recv_x)
+        junk = jnp.full((256 * 2**20,), jnp.nan, jnp.bfloat16).block_until_ready()
+        del junk
+        (g,) = vjp_fn(jnp.ones((x.shape[0], x.shape[1]), x.dtype))
+        g = np.array(g)
+        assert (g[n:].view(np.uint16) == 0).all(), f"Rank {rank}: cached-dispatch padding rows not zero"
+        assert np.isfinite(g[:n].astype(np.float32)).all(), f"Rank {rank}: cached-dispatch rows not finite"
+
+
+def _worker_dispatch_num_worst_tokens(rank, world_size):
+    """``num_worst_tokens`` smaller than ``num_tokens * ep_size``: same received tokens, zero padding rows, and the
+    combine round trip (forward and backward) still works."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    _init_per_process()
+    _setup_deepep_for_worker()
+    from primus_turbo.jax.lax.moe import moe_combine, moe_dispatch
+
+    x, topk_idx, topk_weights, num_experts = _generate(rank, world_size)
+    x = x + jax.random.normal(jax.random.PRNGKey(7 + rank), x.shape, jnp.float32).astype(x.dtype)
+    full_x, _, full_w, handle = moe_dispatch(x, topk_idx, topk_weights, num_experts)
+    counts = np.array(handle[0])[world_size - 1]  # tokens received by every rank
+    cap = int(counts.max()) + 1
+    assert cap < _NUM_TOKENS * world_size, "routing too dense for a smaller buffer"
+    recv_x, _, recv_w, handle_c = moe_dispatch(x, topk_idx, topk_weights, num_experts, num_worst_tokens=cap)
+    n = int(counts[rank])
+    assert recv_x.shape[0] == cap
+    assert (np.array(recv_x)[:n] == np.array(full_x)[:n]).all(), f"Rank {rank}: received tokens differ"
+    assert (np.array(recv_w)[:n] == np.array(full_w)[:n]).all(), f"Rank {rank}: received weights differ"
+    assert (np.array(recv_x)[n:].view(np.uint16) == 0).all(), f"Rank {rank}: padding rows not zero"
+
+    def roundtrip(x):
+        rx, _, _, h = moe_dispatch(x, topk_idx, topk_weights, num_experts, num_worst_tokens=cap)
+        scale = jnp.expand_dims(h[4].sum(axis=1), axis=1)
+        return (moe_combine(rx, h).astype(jnp.float32) / scale).astype(x.dtype)
+
+    out, vjp_fn = jax.vjp(roundtrip, x)
+    (g,) = vjp_fn(out)
+    assert _calc_diff(out, x) < 5e-6, f"Rank {rank}: forward diff={_calc_diff(out, x)}"
+    assert _calc_diff(g, x) < 5e-6, f"Rank {rank}: backward diff={_calc_diff(g, x)}"
+
+
 def _worker_eval_shape_after_setup(rank, world_size):
     """Verify ``jax.eval_shape`` traces dispatch/combine without crashing.
 
@@ -339,6 +447,24 @@ class TestPerProcessDispatchCombine(JaxMultiProcessTestCase):
         """BF16 backward: jax.vjp round-trip gradient check."""
         self._skip_if_insufficient_gpus()
         self.run_multiprocess(_worker_dispatch_combine_bwd_bf16)
+
+    @pytest.mark.multigpu
+    def test_dispatch_fp8_matches_bf16(self):
+        """``moe_dispatch_fp8``: FP8 forward close to BF16, gradients equal to the BF16 dispatch."""
+        self._skip_if_insufficient_gpus()
+        self.run_multiprocess(_worker_dispatch_fp8_matches_bf16)
+
+    @pytest.mark.multigpu
+    def test_recv_padding_rows_zero(self):
+        """Rows past the received tokens of the dispatch / cached-dispatch outputs are zero."""
+        self._skip_if_insufficient_gpus()
+        self.run_multiprocess(_worker_recv_padding_rows_zero)
+
+    @pytest.mark.multigpu
+    def test_dispatch_num_worst_tokens(self):
+        """A receive buffer smaller than ``num_tokens * ep_size`` (``num_worst_tokens``)."""
+        self._skip_if_insufficient_gpus()
+        self.run_multiprocess(_worker_dispatch_num_worst_tokens)
 
     @pytest.mark.multigpu
     def test_eval_shape_after_setup(self):
