@@ -1639,6 +1639,11 @@ def _install_lockstep():
 _install_lockstep()
 
 
+# CWSR-safe TDM issue (v_nop after / duplicate of every TDM): primus_turbo.gluon.tdm_cwsr, an amdgcn-stage hook
+# registered on import (PRIMUS_TURBO_GEMM_TDM_VNOP / _DUP, default on).
+from primus_turbo.gluon import tdm_cwsr as _tdm_cwsr  # noqa: E402,F401
+
+
 def cluster_of(M, N, K, split_axis=0, s0=0, cluster=None):
     """CTA cluster edge c (1, 2 or 4) for a dsv4up launch: c x c CTAs of 256x256 share one (256c)x(256c) output tile
     and TDM-multicast A across a cluster row / B across a cluster column (less L2 traffic). Needs M, N (and a split

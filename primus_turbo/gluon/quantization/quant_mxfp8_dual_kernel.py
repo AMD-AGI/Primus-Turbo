@@ -33,6 +33,8 @@ import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 from triton.experimental.gluon.language.amd.cdna5 import tdm
 
+from primus_turbo.gluon import tdm_cwsr as _tdm_cwsr  # noqa: F401  (CWSR-safe TDM issue hook)
+
 from primus_turbo.gluon.quantization.quantization_fp8blk_dual_kernel import (
     _dense_plan,
     _e_g90,

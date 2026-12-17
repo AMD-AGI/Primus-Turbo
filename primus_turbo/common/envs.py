@@ -100,6 +100,9 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_FP8_WCACHE_FUSED_REFRESH: bool = True
     PRIMUS_TURBO_DSV4UP_CLUSTER: str = "2"
     PRIMUS_TURBO_GEMM_EVICT_SAFE: bool = False
+    PRIMUS_TURBO_GEMM_TDM_VNOP: bool = True
+    PRIMUS_TURBO_GEMM_TDM_DUP: str = "1"
+    PRIMUS_TURBO_GEMM_TDM_WAITCAP: int = 10
     PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS: int = 256
     PRIMUS_TURBO_DSV4UP_SMALLTILE: str = "4096x1024x32768:256x128s3,4096x1536x4096:256x128s3,1536x4096x4096:256x128s3,1536x4096x4096a:256x128s3,1536x4096x16384:256x128s3,1536x4096x16384a:256x128s3"
     PRIMUS_MB_QDUAL: str = "f1024:t2w8,f2048:t2w8,f4096:t2w8,f8192:t2w8,c4096:t2w8"
@@ -459,6 +462,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # or fault it (cluster > 1, multicast TDM). "1" forces cluster edge 1 and drops the one-barrier phase shift between
     # the two warp groups at compile time (gemm_fp8blk_kernel._lockstep_llir); bit-identical results, slower.
     "PRIMUS_TURBO_GEMM_EVICT_SAFE": lambda: os.getenv("PRIMUS_TURBO_GEMM_EVICT_SAFE", "0") == "1",
+    # CWSR-safe TDM issue (primus_turbo.gluon.tdm_cwsr, amdgcn-stage hook on every compile that contains a TDM):
+    # a queue eviction (CWSR save / restore) that lands on a TDM in flight can replay the instruction after it (fix:
+    # v_nop after each TDM, PRIMUS_TURBO_GEMM_TDM_VNOP) or drop the TDM (fix: issue it twice and double the
+    # s_wait_tensorcnt counts, capped at PRIMUS_TURBO_GEMM_TDM_WAITCAP; PRIMUS_TURBO_GEMM_TDM_DUP=1 loads and stores,
+    # "loads" loads only, 0 off). Bit-identical results; both on by default.
+    "PRIMUS_TURBO_GEMM_TDM_VNOP": lambda: os.getenv("PRIMUS_TURBO_GEMM_TDM_VNOP", "1") == "1",
+    "PRIMUS_TURBO_GEMM_TDM_DUP": lambda: os.getenv("PRIMUS_TURBO_GEMM_TDM_DUP", "1"),
+    "PRIMUS_TURBO_GEMM_TDM_WAITCAP": env_non_negative_int("PRIMUS_TURBO_GEMM_TDM_WAITCAP", 10),
     "PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS": env_non_negative_int("PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS", 256),
     # dsv4up GEMMs that run on the dsv4s smaller-output-tile kernel (bit-identical, more CUs busy):
     # comma-separated "MxNxK[a]:tile", the GEMM dims of the call, "a" for the beta-1 accumulate

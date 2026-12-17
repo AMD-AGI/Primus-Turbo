@@ -18,6 +18,8 @@ import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 from triton.experimental.gluon.language.amd.cdna5 import tdm
 
+from primus_turbo.gluon import tdm_cwsr as _tdm_cwsr  # noqa: F401  (CWSR-safe TDM issue hook)
+
 TILES = {
     "256x128s3": (256, 128, 256, 3),
     "128x256s3": (128, 256, 256, 3),
