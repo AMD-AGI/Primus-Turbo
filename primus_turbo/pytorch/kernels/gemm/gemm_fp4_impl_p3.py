@@ -8,8 +8,6 @@ from typing import Optional, Tuple
 
 import torch
 
-_torch_custom_op_wrapper = torch.library.custom_op
-
 from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import gemm_mxfp4_flydsl_kernel
 from primus_turbo.pytorch.core.backend import (
     AutoKernelDispatcher,
@@ -23,10 +21,7 @@ from primus_turbo.pytorch.core.backend import (
 )
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity, float4_e2m1fn_x2
 from primus_turbo.pytorch.core.utils import is_gfx942, is_gfx950
-from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl_stock import (
-    aiter_gemm_a4w4,
-    fp4_gemm_out_fits,
-)
+from primus_turbo.pytorch.kernels.gemm.gemm_fp4_op_registry import custom_op_once, register_fake_once
 
 
 def ceil_div(a, b):
@@ -417,7 +412,9 @@ class GEMMFP4KernelDispatcher(AutoKernelDispatcher):
         )
 
 
-@_torch_custom_op_wrapper("primus_turbo::gemm_fp4_impl", mutates_args=(), device_types="cuda")
+# Registered through gemm_fp4_op_registry: when the stock module's op is already there, its schema lacks this one's bias
+# and packed scales, so this definition stays a plain Python function instead of replacing it.
+@custom_op_once("primus_turbo::gemm_fp4_impl", mutates_args=(), device_types="cuda", on_duplicate="plain")
 def gemm_fp4_impl(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
@@ -458,7 +455,7 @@ def gemm_fp4_impl(
     return GEMMFP4KernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
 
 
-@gemm_fp4_impl.register_fake
+@register_fake_once(gemm_fp4_impl, "gemm_fp4_impl")
 def gemm_fp4_impl_meta(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
@@ -483,7 +480,7 @@ def gemm_fp4_impl_meta(
     return torch.empty(m, n, dtype=out_dtype, device=a.device)
 
 
-@_torch_custom_op_wrapper("primus_turbo::gemm_fp4_accum_impl", mutates_args={"out"}, device_types="cuda")
+@custom_op_once("primus_turbo::gemm_fp4_accum_impl", mutates_args={"out"}, device_types="cuda")
 def gemm_fp4_accum_impl(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
@@ -535,7 +532,7 @@ def gemm_fp4_accum_impl(
     GEMMFP4KernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
 
 
-@gemm_fp4_accum_impl.register_fake
+@register_fake_once(gemm_fp4_accum_impl, "gemm_fp4_accum_impl")
 def gemm_fp4_accum_impl_meta(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
@@ -664,3 +661,12 @@ if (
             a_scale_packed,
             b_scale_packed,
         )
+
+
+# Last in the module, after the ops above are defined: the stock module registers the primus_turbo::gemm_fp4_* ops when it
+# loads, so a module-level import at the top would define them before this module's (gemm_fp4_op_registry). The names stay
+# attributes of this module because execute and the can_handle methods above call them and the selector exposes them.
+from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl_stock import (  # noqa: E402
+    aiter_gemm_a4w4,
+    fp4_gemm_out_fits,
+)
