@@ -172,7 +172,9 @@ void post_xfers_pair(Poster *first, const XferPost &first_post, uint32_t first_f
 // (slot_bytes apart). Slot src's piece c (pieces of n * elem bytes as an Xfer of `chunks`) is read
 // once flags[src * kMaxChunks + c] >= epoch (0: no waiting), at system scope. dtype 0: bf16, 1:
 // fp32. num_blocks workgroups (0: a default). device_epoch.word set: the epoch is the call's
-// (DeviceEpoch) and `bank` bank 0's slots.
+// (DeviceEpoch) and `bank` bank 0's slots. done set (zero_all_reduce): once every tile of out's
+// piece c is visible at system scope, the epoch into done[c], for the copy engines that send the
+// piece on; tiles[c] (zero at the start, the call's join zeroes it again) counts the piece's tiles.
 struct ReduceArgs {
     const void     *own;
     const void     *bank;
@@ -183,6 +185,8 @@ struct ReduceArgs {
     uint64_t        n;
     uint64_t        slot_bytes;
     int             R, rank, chunks, dtype, num_blocks;
+    uint64_t       *done;
+    uint64_t       *tiles;
 };
 void reduce(const ReduceArgs &args, hipStream_t stream);
 

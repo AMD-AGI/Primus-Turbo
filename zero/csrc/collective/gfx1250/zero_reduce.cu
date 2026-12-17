@@ -97,6 +97,27 @@ __device__ __forceinline__ void wait_chunks(const ReduceArgs &a, uint64_t epoch,
     known = c1 + 1;
 }
 
+// zero_all_reduce: this workgroup's stores of out bytes [b0, b1) count towards the tiles of every
+// piece they overlap, once visible at system scope; a piece's last tile raises its done flag.
+template <int kTile>
+__device__ __forceinline__ void publish(const ReduceArgs &a, uint64_t epoch, uint64_t b0,
+                                        uint64_t b1, uint64_t bytes, uint64_t P) {
+    if (a.done == nullptr)
+        return;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+    wait_mem_all();
+    __syncthreads();
+    const uint64_t c = b0 / P + threadIdx.x;
+    if (c > (b1 - 1) / P)
+        return;
+    const uint64_t lo = c * P, hi = std::min(lo + P, bytes);
+    const uint64_t n = (hi - 1) / kTile - lo / kTile + 1;
+    const uint64_t before =
+        __hip_atomic_fetch_add(a.tiles + c, 1ull, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_SYSTEM);
+    if (before + 1 == n)
+        __hip_atomic_store(a.done + c, epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
 // T elements (uint16_t: bf16 bits), W bytes per lane access, R ranks, UN accesses per lane and
 // source per tile, kThreads * W apart (each access instruction of a wave is contiguous).
 template <class T, int W, int R>
@@ -140,6 +161,7 @@ __global__ void __launch_bounds__(kThreads) reduce_kernel(ReduceArgs a) {
                 add_word<T, W>(acc, v[r][u]);
             *(U *) (out + t0 + ((uint64_t) u * kThreads + threadIdx.x) * W) = pack_word<T, W>(acc);
         }
+        publish<kTile>(a, epoch, t0, t0 + kTile, bytes, P);
     }
     // the partial last tile, on the workgroup whose turn it is, element by element
     if (full < bytes && (int) ((full / kTile) % gridDim.x) == (int) blockIdx.x) {
@@ -151,6 +173,7 @@ __global__ void __launch_bounds__(kThreads) reduce_kernel(ReduceArgs a) {
                 f += to_f32<T>(*(const T *) (src[r] + b));
             *(T *) (out + b) = from_f32<T>(f);
         }
+        publish<kTile>(a, epoch, full, bytes, bytes, P);
     }
 }
 
@@ -186,6 +209,8 @@ void reduce(const ReduceArgs &a, hipStream_t stream) {
     PRIMUS_TURBO_CHECK(a.dtype == 0 || a.dtype == 1, "dtype ", a.dtype);
     PRIMUS_TURBO_CHECK(a.device_epoch.word || !((uint64_t) a.bank & kBanked),
                        "a banked address needs the device epoch");
+    PRIMUS_TURBO_CHECK(!a.done || (a.tiles && (a.epoch || a.device_epoch.word)),
+                       "done flags need tile counters and an epoch");
     if (a.n == 0)
         return;
     const int      eb    = a.dtype == 0 ? 2 : 4;

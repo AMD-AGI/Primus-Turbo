@@ -14,8 +14,8 @@ iteration so the ranks enter together and the launches are queued).
 
 Paths: ``push`` / ``pull`` the general path (any ``out``, two hops through the Zero* bank), ``sym`` an
 ``out`` in a ``zero_symmetric_empty`` buffer (one hop), ``inplace`` AG with ``x`` its own block of a
-symmetric ``out`` (no own copy), AR with ``x`` a symmetric ``out``. AR's all-gather half takes the path;
-its reduce-scatter half is the same for all of them.
+symmetric ``out`` (no own copy), AR with ``x`` a symmetric ``out``. AR's reduced pieces go on as the path
+says (``push``: through the peers' banks; no ``pull``); its reduce-scatter half is the same for all.
 
     HSA_ENABLE_SDMA=0 torchrun --nproc_per_node 4 zero/benchmark/collective/bench_zero_collectives_gfx1250.py \
         [--suite sweep shapes concurrent reduce] [--sizes-mib 1 4 16 ...] [--json out.json]
@@ -121,8 +121,8 @@ class Bench:
             rx = x.clone()
             fns["rccl"] = lambda: dist.all_reduce(rx, group=g)
             for p in paths:
-                if p in ("push", "pull"):
-                    fns[p] = lambda p=p: zero_all_reduce(x, g, out=out, mode=p, num_cus=self.rs_cus)
+                if p == "push":
+                    fns[p] = lambda: zero_all_reduce(x, g, out=out, num_cus=self.rs_cus)
                 elif p == "sym":
                     fns[p] = lambda: zero_all_reduce(x, g, out=sym_out, num_cus=self.rs_cus)
                 elif p == "inplace":

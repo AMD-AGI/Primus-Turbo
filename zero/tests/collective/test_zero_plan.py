@@ -93,6 +93,14 @@ def test_collectives_pass(R, blocks_in, own):
 
 
 @pytest.mark.parametrize("R", RANKS)
+@pytest.mark.parametrize("one_hop", [False, True])
+def test_all_reduce_pass(R, one_hop):
+    for b, chunks in [(256, 4), (5000, 3), (24 * MiB, 3), (3 * MiB, 64)]:
+        _check_op(C._ar_plan, R, 2 * b, b, chunks, one_hop)
+        _check_op(C._ar_plan, R, 2 * b, b, chunks, one_hop, num_queues=3)
+
+
+@pytest.mark.parametrize("R", RANKS)
 @pytest.mark.parametrize("arch", ["gfx1250", "gfx950"], indirect=True)
 @pytest.mark.parametrize("parts", ["all", "comm"])
 def test_collective_gemms_pass(R, arch, parts):

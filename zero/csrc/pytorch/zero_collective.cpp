@@ -190,7 +190,8 @@ void Poster::post_xfers(int64_t chunks, const std::vector<std::vector<int64_t>> 
 
 void reduce(int64_t own, int64_t bank, const at::Tensor &out, int64_t flags, int64_t epoch,
             int64_t slot_bytes, int64_t num_ranks, int64_t rank, int64_t chunks, int64_t num_blocks,
-            int64_t epoch_word, int64_t bank_bytes, int64_t epoch_floor) {
+            int64_t epoch_word, int64_t bank_bytes, int64_t epoch_floor, int64_t done,
+            int64_t tiles) {
     PRIMUS_TURBO_CHECK(out.is_cuda() && out.get_device() == at::cuda::current_device() &&
                            out.is_contiguous() &&
                            (out.scalar_type() == at::kBFloat16 || out.scalar_type() == at::kFloat),
@@ -211,6 +212,8 @@ void reduce(int64_t own, int64_t bank, const at::Tensor &out, int64_t flags, int
     a.chunks       = (int) chunks;
     a.dtype        = out.scalar_type() == at::kBFloat16 ? 0 : 1;
     a.num_blocks   = (int) num_blocks;
+    a.done         = reinterpret_cast<uint64_t *>(done);
+    a.tiles        = reinterpret_cast<uint64_t *>(tiles);
 #ifdef PRIMUS_TURBO_GFX1250
     zc::reduce(a, at::cuda::getCurrentCUDAStream());
 #else

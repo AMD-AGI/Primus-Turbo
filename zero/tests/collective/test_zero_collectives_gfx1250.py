@@ -452,7 +452,9 @@ def run_suite(quick, share_gpu):
             s.ar(1000 * 1000 + 3, dt, kind, nxt(), chunks=7, num_queues=3)
             s.ar(1024 * 2048, dt, kind, nxt(), chunks=2, num_queues=1, poison=True)
             s.ar(4096 * 4096 + 129, dt, kind, nxt(), num_cus=64, poison=True)
-        s.ar(2048 * 1536, dt, "out", nxt(), mode="pull")
+        # pieces (24 KiB per block) smaller than a reduce tile: tiles span pieces
+        s.ar(2048 * 1536, dt, "sym", nxt(), chunks=64)
+        s.ar(2048 * 1536, dt, "inplace", nxt(), chunks=64, poison=True)
     s.graph_capture()
     s.too_many_queues_rejected()
     s.back_to_back(sym=True)

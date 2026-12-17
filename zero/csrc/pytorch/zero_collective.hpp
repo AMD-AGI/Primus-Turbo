@@ -74,10 +74,12 @@ void join_call(const std::vector<Poster *> &posters, int64_t epoch_word, int64_t
 
 // zero_reduce_scatter's reduce on the current stream: out (bf16 or fp32, n elements) = the sum of
 // the own rows at `own` and the bank slots (see zero_collective::ReduceArgs; epoch_word,
-// bank_bytes, epoch_floor: its device_epoch, 0: none).
+// bank_bytes, epoch_floor: its device_epoch, 0: none; done, tiles: zero_all_reduce's piece flags
+// and tile counters, 0: none).
 void reduce(int64_t own, int64_t bank, const at::Tensor &out, int64_t flags, int64_t epoch,
             int64_t slot_bytes, int64_t num_ranks, int64_t rank, int64_t chunks, int64_t num_blocks,
-            int64_t epoch_word = 0, int64_t bank_bytes = 0, int64_t epoch_floor = 0);
+            int64_t epoch_word = 0, int64_t bank_bytes = 0, int64_t epoch_floor = 0,
+            int64_t done = 0, int64_t tiles = 0);
 
 // The architecture the extension is built for ("gfx1250" / "gfx950"), the most bytes one
 // COPY_LINEAR moves, the KFD node of a HIP device, the SDMA engine KFD recommends for the link

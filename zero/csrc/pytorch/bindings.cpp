@@ -88,7 +88,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("out"), pybind11::arg("flags"), pybind11::arg("epoch"),
         pybind11::arg("slot_bytes"), pybind11::arg("num_ranks"), pybind11::arg("rank"),
         pybind11::arg("chunks"), pybind11::arg("num_blocks"), pybind11::arg("epoch_word") = 0,
-        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0);
+        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0,
+        pybind11::arg("done") = 0, pybind11::arg("tiles") = 0);
     collective_module.def("join_call", &zero_collective::join_call, pybind11::arg("posters"),
                           pybind11::arg("epoch_word"), pybind11::arg("epoch_floor"),
                           pybind11::arg("counters"), pybind11::arg("counts"));
