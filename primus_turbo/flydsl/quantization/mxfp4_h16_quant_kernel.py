@@ -34,8 +34,6 @@ Numerics reproduce ``csrc/kernels/quantization/quantization_mxfp4.cu`` exactly:
     groups), bit-identical to the C++ distributed ds_swizzle version.
 """
 
-import os
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import arith, const_expr, math, range_constexpr, rocdl
@@ -43,9 +41,8 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
-import primus_turbo.common.envs as envs
 from primus_turbo.flydsl.utils import buffer_ops
-from primus_turbo.flydsl.utils.gemm_helper import xcd_remap_pid, xcd_remap_pid_blocked
+from primus_turbo.flydsl.utils.gemm_helper_stock import xcd_remap_pid, xcd_remap_pid_blocked
 from primus_turbo.flydsl.utils.prims import _DPP_QUAD_SWAP1, _dpp_add_f32, _row16_sum_f32, atomic_add
 
 _OOB = 0x7FFFFFFF  # word offset past any SRD -> buffer_load returns 0 / buffer_store dropped
@@ -2128,6 +2125,7 @@ def _emit_dual_bias_body(
     lmb2=1,
     y_ld_cm=0,
     GSTR=None,
+    dgate_atomic=True,
 ):
     """
     `_emit_dual_body`'s `(row_rht=True, col_rht=True, row_2d=False, col_2d=False, batched=False, padded=False, skip_row=False)` path -- exactly the `_H16_RECIPE` geometry `flydsl_quant_mxfp4_h16_dual` dispatches to -- verbatim, plus a per-(row-microblock, column) sum accumulated inside the col phase's 32-row load loop and stored to `BSUM` (`[R/32, C]` f32; one coalesced run of `C` contiguous f32 per row-microblock, so adjacent lanes' `c_col` stores land in the same cacheline).
@@ -2213,11 +2211,11 @@ def _emit_dual_bias_body(
         # loop already computes for X below, so dgate's partial sum rides the load the col phase's `acc`
         # already needs instead of a separate re-read. YBIAS is [xpad] bf16, one vector per tile like
         # GATE. DGS is [R/_TR, xpad] f32 (the SAME per-tile-column grain BSUM has under `tile_bsum=True`)
-        # normally, or a PERSISTENT [B, xpad] accumulator when `_DGATE_ACC_ATOMIC` -- either way re-based
+        # normally, or a PERSISTENT [B, xpad] accumulator when `dgate_atomic` -- either way re-based
         # by `c0i` the same way, only the row COUNT (and hence the SRD's valid range) differs.
         ysrc = _srd_at(Y, r0i * arith.index_cast(T.index, xstr >> 1), 4, _TR * (xstr >> 1) * 4)
         ybsrc = _srd_at(YBIAS, fx.Int32(0), 4, (xpad >> 1) * 4)
-        _dg_nrows = (R // (lmb2 * _TR)) if _DGATE_ACC_ATOMIC else (R >> 6)
+        _dg_nrows = (R // (lmb2 * _TR)) if dgate_atomic else (R >> 6)
         dgsrc = _srd_at(DGS, c0i, 4, _dg_nrows * xpad * 4)
     if const_expr(dgelu):
         prsrc = _srd_at(PR, r0i * arith.index_cast(T.index, PRSTR >> 1), 4, _TR * (PRSTR >> 1) * 4)
@@ -2429,7 +2427,7 @@ def _emit_dual_bias_body(
         )
 
     if dgate:
-        _fold_dgate_partials(lds, tid, _dacc, dgsrc, rblk, xpad, lmb2)
+        _fold_dgate_partials(lds, tid, _dacc, dgsrc, rblk, xpad, lmb2, dgate_atomic)
 
     if fold_nrblk is not None:
         _bias_fold_tail(lds, tid, bsrc, BIAS, CNT, c0i, _colbase, xpad, fold_nrblk)
@@ -2442,11 +2440,11 @@ _DGS_SCR = 4096  # LDS words for the dgate fold (optimize round 5 / P2);
 # offset.
 
 
-def _fold_dgate_partials(lds, tid, dacc, dgsrc, rblk, xpad, lmb2=1):
+def _fold_dgate_partials(lds, tid, dacc, dgsrc, rblk, xpad, lmb2=1, dgate_atomic=True):
     """
     Fold the `dgate` partial sums held by every lane into one fp32-per-column row of `DGS` (`[R/_TR, xpad]`, the exact grain `BSUM` has under `tile_bsum=True`). Each thread holds 8 fp32 partials -- its own 8 columns (`_wc0.._wc0+3` word-pairs), accumulated over all `_TR` tile rows by `dacc` in the load loop. The 8 threads that together cover one column's full set of row-groups are 32 lanes apart (`tid`, `tid+32`,..., `tid+224`: different waves), so the fold goes through LDS -- words `[_DGS_SCR, _DGS_SCR+2048)` REUSE the staged tile (dead by this point in program order: the col phase above has already issued every read of `buf` it will ever make, and the leading barrier below -- like `_store_packed_scales`'s own -- makes that visible to every wave before any thread overwrites those words), so this needs NO new LDS: the 5-workgroup/CU budget is untouched.
 
-    `lmb2` / `_DGATE_ACC_ATOMIC`: when the module flag is on, `DGS` is the PERSISTENT `[B, xpad]` accumulator (`_dgate_acc_plane`) and every one of the `lmb2` row-tile-blocks that share one batch sample `b = rblk // lmb2` must land on the SAME row, so the final write is `_buffer_atomic_add_f32` instead of an exclusive `buffer_store` -- correctness relies on nothing else (not even a different thread in THIS block) ever touching that row concurrently, which holds because every OTHER thread owns a disjoint column. Off, this reproduces the pre-P9 per-call `[R/_TR, xpad]` plane write byte-for-byte (`rblk` is already that plane's own row; `lmb2` is unused).
+    `lmb2` / `dgate_atomic`: when `dgate_atomic` is on (the default), `DGS` is the PERSISTENT `[B, xpad]` accumulator (`_dgate_acc_plane`) and every one of the `lmb2` row-tile-blocks that share one batch sample `b = rblk // lmb2` must land on the SAME row, so the final write is `_buffer_atomic_add_f32` instead of an exclusive `buffer_store` -- correctness relies on nothing else (not even a different thread in THIS block) ever touching that row concurrently, which holds because every OTHER thread owns a disjoint column. Off, this reproduces the pre-P9 per-call `[R/_TR, xpad]` plane write byte-for-byte (`rblk` is already that plane's own row; `lmb2` is unused).
     """
     fx.barrier()
     _dgo = _DGS_SCR + (tid // 32) * _TC + ((tid * 4) % _TCW) * 2
@@ -2466,7 +2464,7 @@ def _fold_dgate_partials(lds, tid, dacc, dgsrc, rblk, xpad, lmb2=1):
     _ds = fx.Float32(arith.bitcast(T.f32, _raw(_lds_load1(lds.buf.ptr, _DGS_SCR + tid))))
     for _w in range_constexpr(1, 8):
         _ds = _ds + fx.Float32(arith.bitcast(T.f32, _raw(_lds_load1(lds.buf.ptr, _DGS_SCR + _w * _TC + tid))))
-    if _DGATE_ACC_ATOMIC:
+    if dgate_atomic:
         _buffer_atomic_add_f32(dgsrc, (rblk // lmb2) * xpad + tid, _ds)
     else:
         buffer_ops.buffer_store(_ds, dgsrc, rblk * xpad + tid)
@@ -2808,8 +2806,10 @@ def get_dual_bias_legpack_cast(R, C, XPAD):
 _FOLD_TAIL_MIN_C = 8192
 
 
-def bias_fold_mode(R, XPAD):
-    if os.environ.get("PRIMUS_MXFP4_BIAS_FOLD", "1") != "1":
+def bias_fold_mode(R, XPAD, bias_fold=True):
+    """ "tail", "stage2" or None (the pre-fold kernels) for an ``[R, XPAD]`` bias gradient. ``bias_fold``
+    (default True) was read from the environment when this module was imported; False selects None."""
+    if not bias_fold:
         return None
     nrblk = R // _TR
     if XPAD >= _FOLD_TAIL_MIN_C and nrblk & (nrblk - 1) == 0 and nrblk % (4 * _FOLD_U) == 0:
@@ -3064,7 +3064,7 @@ def _bias_fold_counters(R, XPAD, device, stream):
 _H16_DUAL_BIAS_LEGS_PLAN = {}
 
 
-def _make_h16_dual_bias_legs_plan(R, leg_widths, fp4_dtype, scale_rounding_mode=0):
+def _make_h16_dual_bias_legs_plan(R, leg_widths, fp4_dtype, scale_rounding_mode=0, bias_fold=True):
     """Generative closure for `flydsl_quant_mxfp4_h16_dual_bias_legs`, same
     shape as `_make_h16_dual_legs_plan` plus the stage-2 bias fold -- called
     ONCE on the full `[R/32, XPAD]` BSUM buffer after every leg's kernel has
@@ -3074,7 +3074,7 @@ def _make_h16_dual_bias_legs_plan(R, leg_widths, fp4_dtype, scale_rounding_mode=
 
     C = sum(leg_widths)
     scale_rounding_bias = _mxfp4_scale_rounding_bias(scale_rounding_mode)
-    mode = bias_fold_mode(R, C)
+    mode = bias_fold_mode(R, C, bias_fold)
     if mode is not None:
         return _make_h16_dual_bias_tile_plan(R, leg_widths, fp4_dtype, scale_rounding_bias, mode)
     legs = []
@@ -3216,17 +3216,17 @@ _H16_DUAL_BIAS_PACKED_PLAN = {}
 _PACKED_API = "unset"
 _PACKED_GEMM_MOD = None
 
-# Upstream's packed-scale interface is OFF by default. The overlay interface is unaffected: it
-# is detected the same way it always was and needs none of this, because it takes the pack at
-# any shape and asks the layout nothing.
-_TURBO_PACKED = os.environ.get("FLUX_MXFP4_TURBO_PACKED", "0") == "1"
 
-
-def warm_packed_scale_api():
+# Upstream's packed-scale interface is OFF by default (`warm_packed_scale_api(turbo_packed=False)`).
+# The overlay interface is unaffected: it is detected the same way it always was and needs none of
+# this, because it takes the pack at any shape and asks the layout nothing.
+def warm_packed_scale_api(turbo_packed=False):
     """
     Resolve the packed-scale interface and warm what reading it would otherwise mutate.
 
     Called from `_init_turbo`, which is eager. Calling it once here leaves the list populated, after which every helper below is pure arithmetic.
+
+    ``turbo_packed`` (default False) allows the "turbo" interface when the overlay one is absent; it was read from the environment when this module was imported.
 
     "overlay" is the P3 copy's `a_scale_packed=`/`b_scale_packed=` kwargs; "turbo" is upstream's own equivalent, `scales_prepacked=True` reached through gemm_fp4_impl's `preshuffled=`. "turbo" additionally requires the three layout helpers `_turbo_packed_layout_agrees` asks: without them the layout cannot be checked, and an unchecked packed scale is silent corruption rather than an error.
     """
@@ -3236,7 +3236,7 @@ def warm_packed_scale_api():
     _PACKED_GEMM_MOD = g
     if hasattr(g, "mxfp4_packed_scale_offset"):
         _PACKED_API = "overlay"
-    elif _TURBO_PACKED and all(
+    elif turbo_packed and all(
         hasattr(g, n)
         for n in (
             "preshuffle_mxfp4_scales",
@@ -3281,9 +3281,9 @@ def _turbo_packed_layout_agrees(M, N, K):
     return ilv == getattr(g, "_MXFP4_PACK_ILV", 4)
 
 
-def dual_bias_packed_eligible(R, C, bdim):
+def dual_bias_packed_eligible(R, C, bdim, bias_fold=True):
     if not (
-        bias_fold_mode(R, C) is not None
+        bias_fold_mode(R, C, bias_fold) is not None
         and R % 256 == 0
         and C % 256 == 0
         and bdim % 256 == 0
@@ -3301,7 +3301,7 @@ def dual_bias_packed_eligible(R, C, bdim):
 
 
 def flydsl_quant_mxfp4_h16_dual_bias_packed(
-    x_bf16, leg_widths, fp4_dtype, bx_scale, bw_scale, scale_rounding_mode=0
+    x_bf16, leg_widths, fp4_dtype, bx_scale, bw_scale, scale_rounding_mode=0, bias_fold=True
 ):
     """`flydsl_quant_mxfp4_h16_dual_bias(_legs)` for a Linear backward, plus the scales of
     both backward GEMMs in the FP4 GEMM's packed layout (`gemm_mxfp4_flydsl_kernel`'s
@@ -3315,7 +3315,14 @@ def flydsl_quant_mxfp4_h16_dual_bias_packed(
     bdim = int(bx_scale.shape[0])
     assert sum(leg_widths) == C and tuple(bw_scale.shape) == (bdim, C // 32)
     assert tuple(bx_scale.shape) == (bdim, R // 32)
-    key = (int(R), tuple(int(w) for w in leg_widths), bdim, fp4_dtype, int(scale_rounding_mode))
+    key = (
+        int(R),
+        tuple(int(w) for w in leg_widths),
+        bdim,
+        fp4_dtype,
+        int(scale_rounding_mode),
+        bool(bias_fold),
+    )
     plan = _H16_DUAL_BIAS_PACKED_PLAN.get(key)
     if plan is None:
         plan = _make_h16_dual_bias_tile_plan(
@@ -3323,7 +3330,7 @@ def flydsl_quant_mxfp4_h16_dual_bias_packed(
             tuple(leg_widths),
             fp4_dtype,
             _mxfp4_scale_rounding_bias(scale_rounding_mode),
-            bias_fold_mode(R, C),
+            bias_fold_mode(R, C, bias_fold),
             bdim,
         )
         _H16_DUAL_BIAS_PACKED_PLAN[key] = plan
@@ -3398,13 +3405,14 @@ def _pick_gate_y_cm(R, C):
 # see `_build_merged_fold_launch`'s `_dgate_block`) is what keeps the plane zeroed for the NEXT
 # call with no per-call `zero_()`; two streams must never share a buffer. Zeroed once, at
 # allocation, for the very first call ever made at a given shape.
-# `dgate` is SNR-gated, not bit-exact (`task.yaml`'s own `dgate_snr_margin_db`), so this flag can
+# `dgate` is SNR-gated, not bit-exact (`task.yaml`'s own `dgate_snr_margin_db`), so `dgate_atomic` can
 # only ever change the SUMMATION ORDER of an already-non-bit-exact output across the `lmb2`
 # partials -- the identical non-determinism `_buffer_atomic_add_f32`'s own docstring already
 # accepts for the bias leg, at a per-address contention level this one is even lower than.
-_DGATE_ACC_ATOMIC = envs.PRIMUS_TURBO_DGATE_ACC_ATOMIC
-# False reproduces the pre-P9 per-call [R/_TR, C] plane byte-for-byte (every new branch below is
-# gated on this).
+# `dgate_atomic` (an argument of `flydsl_quant_mxfp4_h16_dual_bias_gate`, default True) selects the
+# persistent [B, C] accumulator; False reproduces the pre-P9 per-call [R/_TR, C] plane byte-for-byte
+# (every new branch below is gated on it). It was a module constant read from the environment at
+# import; it is an argument so the module reads no environment variable.
 _DGATE_ACC_PLANES = {}
 
 
@@ -3422,7 +3430,7 @@ def _dgate_acc_plane(B, C, device, stream):
     return buf
 
 
-def _build_gate_tile_launch(col_locality, xcd_remap, lmb2, y_nt):
+def _build_gate_tile_launch(col_locality, xcd_remap, lmb2, y_nt, dgate_atomic=True):
     _DualSS = _make_dual_struct(False)
 
     @flyc.kernel(known_block_size=[BLK, 1, 1])
@@ -3445,7 +3453,7 @@ def _build_gate_tile_launch(col_locality, xcd_remap, lmb2, y_nt):
         Y: fx.Tensor,  # bf16 [R, C] viewed i32, the GEMM output (dgate input)
         YBIAS: fx.Tensor,  # bf16 [C] viewed i32, Y's bias (dgate input)
         DGS: fx.Tensor,  # float32 dgate partial sums: [R/_TR, C] normally,
-        # a persistent [B, C] accumulator when `_DGATE_ACC_ATOMIC` (P9)
+        # a persistent [B, C] accumulator when `dgate_atomic` (P9)
         R: fx.Int32,
         C: fx.Int32,
         XPAD: fx.Int32,
@@ -3493,6 +3501,7 @@ def _build_gate_tile_launch(col_locality, xcd_remap, lmb2, y_nt):
                 lmb2=lmb2,
                 y_ld_cm=y_nt,
                 GSTR=GSTR,
+                dgate_atomic=dgate_atomic,
             )
 
         bid = rocdl.readfirstlane(T.i32, fx.block_idx.x)
@@ -3573,18 +3582,18 @@ _GATE_TILE_LAUNCH = {}
 _GATE_TILE_COMPILED = {}
 
 
-def get_gate_tile_cast(R, C, bdim, lmb2):
+def get_gate_tile_cast(R, C, bdim, lmb2, dgate_atomic=True):
     """
     (compiled_fn, grid_x) for the dual-bias-packed tile kernel with the gate multiply AND the dgate partial sum fused at the bf16 load, plus a per-shape cache-policy choice for the Y load. the P5 `y_nt` lookup is an independent oracle over the SAME `(R, C)` key, not a scheduling decision either.
     """
     col_locality, xcd_remap = _pick_block_order(R, C, True, True, False, False)
     y_nt = _pick_gate_y_cm(R, C)
-    lk = (col_locality, xcd_remap, lmb2, y_nt)
+    lk = (col_locality, xcd_remap, lmb2, y_nt, bool(dgate_atomic))
     raw = _GATE_TILE_LAUNCH.get(lk)
     if raw is None:
-        raw = _build_gate_tile_launch(col_locality, xcd_remap, lmb2, y_nt)
+        raw = _build_gate_tile_launch(col_locality, xcd_remap, lmb2, y_nt, bool(dgate_atomic))
         _GATE_TILE_LAUNCH[lk] = raw
-    key = (int(R), int(C), int(bdim), int(lmb2))
+    key = (int(R), int(C), int(bdim), int(lmb2), bool(dgate_atomic))
     ent = _GATE_TILE_COMPILED.get(key)
     if ent is None:
         import torch
@@ -3614,7 +3623,7 @@ def get_gate_tile_cast(R, C, bdim, lmb2):
         # the trial buffer's row count is cosmetic -- `_static_layout` only ever extracts a base pointer
         # for this family of kernels (see its own docstring), never a shape/stride -- but matching the
         # real allocation shape here keeps this call site honest to read.
-        _dg_rows = (R // (_TR * lmb2)) if _DGATE_ACC_ATOMIC else (R // _TR)
+        _dg_rows = (R // (_TR * lmb2)) if dgate_atomic else (R // _TR)
         dgs = z(_dg_rows, C, dtype=torch.float32)
         grid_x = (R // _TR) * (C // _TC)
         fn = flyc.compile(
@@ -3653,7 +3662,7 @@ _DG_FOLD_BLK = 256  # matches `_S2_BLK`; C % _DG_FOLD_BLK == 0 at every shape
 # own tile geometry, `_TC == 256`).
 
 
-def _build_merged_fold_launch(grp, ncb):
+def _build_merged_fold_launch(grp, ncb, dgate_atomic=True):
     """One compiled kernel, two block roles selected by `bid` vs the
     runtime `NDG` threshold: `bid < NDG` is a dgate-fold block (`grp = L /
     _TR` tile-rows per sample, `ncb = C // _DG_FOLD_BLK` column-blocks per
@@ -3677,7 +3686,7 @@ def _build_merged_fold_launch(grp, ncb):
 
         def _dgate_block():
             # Verbatim `_dgate_fold_kernel` body, extended with the P9 atomic-accumulator path: when
-            # `_DGATE_ACC_ATOMIC`, `DGS` is ALREADY `[B, C]` -- the tile kernel's atomics finished the whole
+            # `dgate_atomic`, `DGS` is ALREADY `[B, C]` -- the tile kernel's atomics finished the whole
             # reduction in HBM -- so this block reads the one complete sum instead of looping `grp` strided
             # reads, then clears that cell back to 0.0 so the PERSISTENT buffer is ready for the next call
             # (`_dgate_acc_plane`; launches on one stream are serialized, same invariant `_bias_fold_counters`
@@ -3689,7 +3698,7 @@ def _build_merged_fold_launch(grp, ncb):
             col = (bid % ncb) * _DG_FOLD_BLK + tid
             off = b * C + col
             osrc = _srd_at(DG, fx.Int32(0), 2, (P // grp) * C * 2)
-            if _DGATE_ACC_ATOMIC:
+            if dgate_atomic:
                 ssrc = _srd_at(DGS, fx.Int32(0), 4, (P // grp) * C * 4)
                 acc = fx.Float32(buffer_ops.buffer_load(ssrc, off, vec_width=1, dtype=T.f32))
                 buffer_ops.buffer_store(arith.bitcast(T.i16, arith.truncf(T.bf16, _raw(acc))), osrc, off)
@@ -3759,7 +3768,7 @@ _MERGED_FOLD_LAUNCH = {}
 _MERGED_FOLD_COMPILED = {}
 
 
-def get_merged_fold(P, C, grp):
+def get_merged_fold(P, C, grp, dgate_atomic=True):
     """Compile-and-cache the merged dgate+bias fold for this exact (P, C,
     grp); same shape-only key convention as `get_stage2_bias_reduce`. `P =
     R / _TR`, `grp = L / _TR`, so `P // grp == B` (checked by the caller's
@@ -3767,19 +3776,19 @@ def get_merged_fold(P, C, grp):
     grid_x, ndg)` -- the caller passes `ndg` straight back in as `NDG` on
     every call, so the kernel never has to recompute its own grid split."""
     ncb = C // _DG_FOLD_BLK
-    lk = (ncb, grp)
+    lk = (ncb, grp, bool(dgate_atomic))
     raw = _MERGED_FOLD_LAUNCH.get(lk)
     if raw is None:
-        raw = _build_merged_fold_launch(grp, ncb)
+        raw = _build_merged_fold_launch(grp, ncb, bool(dgate_atomic))
         _MERGED_FOLD_LAUNCH[lk] = raw
-    key = (int(P), int(C), int(grp))
+    key = (int(P), int(C), int(grp), bool(dgate_atomic))
     ent = _MERGED_FOLD_COMPILED.get(key)
     if ent is None:
         import torch
 
         # P9: cosmetic row count for the SAME reason as `get_gate_tile_
         # cast`'s own trial `dgs` above -- only the base pointer matters.
-        _dg_rows = (P // grp) if _DGATE_ACC_ATOMIC else P
+        _dg_rows = (P // grp) if dgate_atomic else P
         dgs = torch.zeros((_dg_rows, C), dtype=torch.float32, device="cuda")
         dg = torch.zeros((P // grp, C), dtype=torch.int16, device="cuda")
         bs = torch.zeros((P, C), dtype=torch.float32, device="cuda")
@@ -3821,10 +3830,11 @@ def _gate_dgate_reduce(dy, y, y_bias, b):
 
 
 _GATE_PLAN = {}
-GATE_ROW_STRIDE_OK = os.environ.get("FLUX_GATE_STRIDED", "0") == "1"
 
 
-def _make_gate_plan(R, C, B, bdim, fp4_dtype, scale_rounding_mode, scale_rounding_bias):
+def _make_gate_plan(
+    R, C, B, bdim, fp4_dtype, scale_rounding_mode, scale_rounding_bias, dgate_atomic=True, bias_fold=True
+):
     """
     Generative closure for `flydsl_quant_mxfp4_h16_dual_bias_gate`. The fused kernel path needs the WHOLE 64-row tile to belong to one batch sample (`rblk // lmb2` picks the gate row, see `_emit_dual_bias_body`); `task.yaml` only guarantees `L = R / B` is a multiple of 32, so this falls back to an unfused torch gate multiply feeding the existing production pack whenever L is not ALSO a multiple of `_TR` (64) -- correct at any L, just without the producer-kernel deletion P1 is after.
     """
@@ -3837,7 +3847,13 @@ def _make_gate_plan(R, C, B, bdim, fp4_dtype, scale_rounding_mode, scale_roundin
         def _plan_fallback(dy, gate, y, y_bias, bx_scale, bw_scale):
             g = (dy.view(B, L, C) * gate.view(B, 1, C)).view(R, C)
             out = flydsl_quant_mxfp4_h16_dual_bias_packed(
-                g, (C,), fp4_dtype, bx_scale, bw_scale, scale_rounding_mode=scale_rounding_mode
+                g,
+                (C,),
+                fp4_dtype,
+                bx_scale,
+                bw_scale,
+                scale_rounding_mode=scale_rounding_mode,
+                bias_fold=bias_fold,
             )
             dgate = _gate_dgate_reduce(dy, y, y_bias, B)
             return out + (dgate,)
@@ -3846,11 +3862,11 @@ def _make_gate_plan(R, C, B, bdim, fp4_dtype, scale_rounding_mode, scale_roundin
 
     lmb2 = L // _TR
     P = R // _TR
-    fn, grid_x = get_gate_tile_cast(R, C, bdim, lmb2)
+    fn, grid_x = get_gate_tile_cast(R, C, bdim, lmb2, dgate_atomic)
     nbx = -(-bdim * (R // 128) // (16 * BLK))
     nbw = -(-bdim * (C // 128) // (16 * BLK))
     # see `get_merged_fold` for the single-kernel body.
-    mg_fn, mg_gx, mg_ndg = get_merged_fold(P, C, lmb2)
+    mg_fn, mg_gx, mg_ndg = get_merged_fold(P, C, lmb2, dgate_atomic)
     i32, u8, e8m0 = torch.int32, torch.uint8, torch.float8_e8m0fnu
     raw_stream = torch._C._cuda_getCurrentRawStream
 
@@ -3869,7 +3885,7 @@ def _make_gate_plan(R, C, B, bdim, fp4_dtype, scale_rounding_mode, scale_roundin
         # every call -- see `_dgate_acc_plane`. The tile kernel below atomically adds into it; the merged
         # fold clears it back to 0.0 in the same pass that emits bf16 `dgate`, so there is no per-call
         # `zero_()` here.
-        if _DGATE_ACC_ATOMIC:
+        if dgate_atomic:
             dgs = _dgate_acc_plane(B, C, dy.device, stream)
         else:
             dgs = dy.new_empty((P, C), dtype=torch.float32)
@@ -3933,18 +3949,41 @@ def _make_gate_plan(R, C, B, bdim, fp4_dtype, scale_rounding_mode, scale_roundin
 
 
 def flydsl_quant_mxfp4_h16_dual_bias_gate(
-    dy, gate, y, y_bias, fp4_dtype, bx_scale, bw_scale, scale_rounding_mode=0
+    dy,
+    gate,
+    y,
+    y_bias,
+    fp4_dtype,
+    bx_scale,
+    bw_scale,
+    scale_rounding_mode=0,
+    dgate_atomic=True,
+    strided_gate=False,
+    bias_fold=True,
 ):
     """
     Fused `gate * dY` + MXFP4 dual-bias-packed pack, plus the gate gradient, for the gated Linears' backward: `bf16(gate * dY)` is produced at the tile's bf16 load, inside the pack, and never materialised on its own; First nine outputs are byte- identical to `flydsl_quant_mxfp4_h16_dual_bias_packed(bf16(gate * dy), (C,), fp4_dtype, bx_scale, bw_scale)`. `dgate` is `[B, C]` bf16, matching the compiled backward's own `dy, mm (unbiased), bias` reduction within `dgate_snr_margin_db`. Falls back to an unfused torch gate multiply plus an unfused (but still `torch.compile`'d) dgate reduction whenever `L = R / B` is not a multiple of 64 -- see `_make_gate_plan`.
+
+    ``dgate_atomic`` (default True) accumulates the gate gradient into a persistent ``[B, C]`` buffer with atomics; False sums per-tile partials without atomics, so the result does not depend on the order the blocks run in. ``strided_gate`` (default False) hands ``gate`` to the kernel with the row stride it has (the plan reads any gate whose row stride is even and whose columns are contiguous); False makes it contiguous first. ``bias_fold`` (default True) is the setting of the ``flydsl_quant_mxfp4_h16_dual_bias_packed`` call in the unfused fallback; the fused kernel path always folds the bias gradient.
     """
+    if not strided_gate:
+        gate = gate.contiguous()
     R, C = dy.shape
     B = gate.shape[0]
     bdim = int(bx_scale.shape[0])
     assert tuple(gate.shape) == (B, C), f"gate is {tuple(gate.shape)}, want ({B}, {C})"
     assert tuple(y.shape) == (R, C), f"y is {tuple(y.shape)}, want ({R}, {C})"
     assert tuple(y_bias.shape) == (C,), f"y_bias is {tuple(y_bias.shape)}, want ({C},)"
-    key = (int(R), int(C), int(B), bdim, fp4_dtype, int(scale_rounding_mode))
+    key = (
+        int(R),
+        int(C),
+        int(B),
+        bdim,
+        fp4_dtype,
+        int(scale_rounding_mode),
+        bool(dgate_atomic),
+        bool(bias_fold),
+    )
     plan = _GATE_PLAN.get(key)
     if plan is None:
         plan = _make_gate_plan(
@@ -3955,12 +3994,16 @@ def flydsl_quant_mxfp4_h16_dual_bias_gate(
             fp4_dtype,
             int(scale_rounding_mode),
             _mxfp4_scale_rounding_bias(scale_rounding_mode),
+            bool(dgate_atomic),
+            bool(bias_fold),
         )
         _GATE_PLAN[key] = plan
     return plan(dy, gate, y, y_bias, bx_scale, bw_scale)
 
 
-def flydsl_quant_mxfp4_h16_dual_bias_legs(x_bf16, leg_widths, fp4_dtype, scale_rounding_mode=0):
+def flydsl_quant_mxfp4_h16_dual_bias_legs(
+    x_bf16, leg_widths, fp4_dtype, scale_rounding_mode=0, bias_fold=True
+):
     """
     Two-(or-more)-leg column-slice variant of `flydsl_quant_mxfp4_h16_dual_bias`: each `x_bf16[:, off:off+w]` column slice gets its OWN dual-bias-kernel launch, writing directly into the matching slice of ONE shared `(row_data, row_scale, col_data, col_scale, BSUM)` set, then a SINGLE stage-2 reduce folds the complete `BSUM` into `bias` -- no concatenation kernel anywhere, no legpack-specific stage-2 code.
 
@@ -3970,10 +4013,10 @@ def flydsl_quant_mxfp4_h16_dual_bias_legs(x_bf16, leg_widths, fp4_dtype, scale_r
     """
     R, C = x_bf16.shape
     assert sum(leg_widths) == C, f"leg_widths {leg_widths} must sum to C={C}"
-    key = (int(R), tuple(int(w) for w in leg_widths), fp4_dtype, int(scale_rounding_mode))
+    key = (int(R), tuple(int(w) for w in leg_widths), fp4_dtype, int(scale_rounding_mode), bool(bias_fold))
     plan = _H16_DUAL_BIAS_LEGS_PLAN.get(key)
     if plan is None:
-        plan = _make_h16_dual_bias_legs_plan(R, leg_widths, fp4_dtype, scale_rounding_mode)
+        plan = _make_h16_dual_bias_legs_plan(R, leg_widths, fp4_dtype, scale_rounding_mode, bias_fold)
         _H16_DUAL_BIAS_LEGS_PLAN[key] = plan
     return plan(x_bf16)
 
@@ -4389,7 +4432,7 @@ def get_stage2_bias_reduce(P, C, bf16_out=False):
 _H16_DUAL_BIAS_PLAN = {}
 
 
-def _make_h16_dual_bias_plan(R, C, fp4_dtype, scale_rounding_mode=0):
+def _make_h16_dual_bias_plan(R, C, fp4_dtype, scale_rounding_mode=0, bias_fold=True):
     """Generative closure for `flydsl_quant_mxfp4_h16_dual_bias`, same shape
     as `_make_h16_dual_plan`: hoist the eligibility check and the fused-vs-
     fallback branch out of the per-call path.
@@ -4410,7 +4453,7 @@ def _make_h16_dual_bias_plan(R, C, fp4_dtype, scale_rounding_mode=0):
 
     import torch
 
-    mode = bias_fold_mode(R, C)
+    mode = bias_fold_mode(R, C, bias_fold)
     if mode is not None:
         return _make_h16_dual_bias_tile_plan(
             R, (C,), fp4_dtype, _mxfp4_scale_rounding_bias(scale_rounding_mode), mode
@@ -4454,7 +4497,7 @@ def _make_h16_dual_bias_plan(R, C, fp4_dtype, scale_rounding_mode=0):
     return _plan
 
 
-def flydsl_quant_mxfp4_h16_dual_bias(x_bf16, fp4_dtype, scale_rounding_mode=0):
+def flydsl_quant_mxfp4_h16_dual_bias(x_bf16, fp4_dtype, scale_rounding_mode=0, bias_fold=True):
     """
     `flydsl_quant_mxfp4_h16_dual` plus the bias-gradient column sum, fused into the SAME dual-kernel launch's col phase.
 
@@ -4463,10 +4506,10 @@ def flydsl_quant_mxfp4_h16_dual_bias(x_bf16, fp4_dtype, scale_rounding_mode=0):
     Falls back to two separate `flydsl_quant_mxfp4_h16` calls plus a plain `x_bf16.sum(0)` whenever `R % 128 != 0` or `C % 256 != 0` (the fused dual kernel's own alignment requirement -- see `dual_eligible`), exactly what a caller would do without this function.
     """
     R, C = x_bf16.shape
-    key = (int(R), int(C), fp4_dtype, int(scale_rounding_mode))
+    key = (int(R), int(C), fp4_dtype, int(scale_rounding_mode), bool(bias_fold))
     plan = _H16_DUAL_BIAS_PLAN.get(key)
     if plan is None:
-        plan = _make_h16_dual_bias_plan(R, C, fp4_dtype, scale_rounding_mode)
+        plan = _make_h16_dual_bias_plan(R, C, fp4_dtype, scale_rounding_mode, bias_fold)
         _H16_DUAL_BIAS_PLAN[key] = plan
     return plan(x_bf16)
 
@@ -6461,24 +6504,25 @@ def _pick_amax_grid(npart):
 _FP8_DUAL_DELAYED_PLAN = {}
 
 
-def _l3_amax_mode():
-    """
-    L3 reduction depth for the delayed path, from `FLUX_L3_AMAX_MODE`.
+_AMAX_MODES = ("thread", "wave", "block")
 
-    `wave` (default) pre-reduces each wave's amax with 6 DPP ops where the per-thread store used to be: AMAXP shrinks 64x, the stage-1 launch disappears, and the ISA adds 15 VALU with no extra barrier and no extra LDS. `thread` is the shipped AMAXP layout plus the two-stage reduce, which recovers the previous champion exactly. Env-selected so one file state can be benched in every mode with the kernel as the only variable, and so `flydsl_quant_fp8_mxfp4_dual` (which never passes `amax_mode`) keeps compiling a byte-identical kernel.
-    """
-    import os
 
-    m = os.environ.get("FLUX_L3_AMAX_MODE", "wave").strip().lower()
-    if m not in ("thread", "wave", "block"):
-        raise ValueError(f"FLUX_L3_AMAX_MODE must be thread|wave|block, got {m!r}")
+def _check_amax_mode(amax_mode):
+    """
+    L3 reduction depth for the delayed path: ``amax_mode`` (default "wave"; it was read from `FLUX_L3_AMAX_MODE` when this module was imported).
+
+    `wave` (default) pre-reduces each wave's amax with 6 DPP ops where the per-thread store used to be: AMAXP shrinks 64x, the stage-1 launch disappears, and the ISA adds 15 VALU with no extra barrier and no extra LDS. `thread` is the shipped AMAXP layout plus the two-stage reduce, which recovers the previous champion exactly. A caller picks it per call so one file state can be benched in every mode with the kernel as the only variable, and so `flydsl_quant_fp8_mxfp4_dual` (which never passes `amax_mode`) keeps compiling a byte-identical kernel.
+    """
+    m = str(amax_mode).strip().lower()
+    if m not in _AMAX_MODES:
+        raise ValueError(f"amax_mode must be thread|wave|block, got {amax_mode!r}")
     return m
 
 
-def _make_fp8_dual_delayed_plan(R, C, fp4_dtype, fp8_dtype, scale_rounding_mode=0):
+def _make_fp8_dual_delayed_plan(R, C, fp4_dtype, fp8_dtype, scale_rounding_mode=0, amax_mode="wave"):
     import torch
 
-    amax_mode = _l3_amax_mode()
+    amax_mode = _check_amax_mode(amax_mode)
     fn, grid_x = get_fp8_dual_cast(R, C, invert_scale=True, amax_mode=amax_mode)
     ro_shape = (R, C)
     co_shape = (C, R // 2)
@@ -6533,7 +6577,9 @@ def _make_fp8_dual_delayed_plan(R, C, fp4_dtype, fp8_dtype, scale_rounding_mode=
     return _plan
 
 
-def flydsl_quant_fp8_mxfp4_dual_delayed(x_bf16, fp4_dtype, fp8_dtype, prev_scale_inv, scale_rounding_mode=0):
+def flydsl_quant_fp8_mxfp4_dual_delayed(
+    x_bf16, fp4_dtype, fp8_dtype, prev_scale_inv, scale_rounding_mode=0, amax_mode="wave"
+):
     """`flydsl_quant_fp8_mxfp4_dual` with the delayed-scale arithmetic folded in.
 
     Takes the PREVIOUS scale_inv (``amax/448``) and returns the next one, so the caller
@@ -6543,10 +6589,10 @@ def flydsl_quant_fp8_mxfp4_dual_delayed(x_bf16, fp4_dtype, fp8_dtype, prev_scale
         next_inv = (amax_p.amax().float().clamp(min=1e-12) / 448.0).reshape(1)
     """
     R, C = x_bf16.shape
-    key = (int(R), int(C), fp4_dtype, fp8_dtype, int(scale_rounding_mode))
+    key = (int(R), int(C), fp4_dtype, fp8_dtype, int(scale_rounding_mode), _check_amax_mode(amax_mode))
     plan = _FP8_DUAL_DELAYED_PLAN.get(key)
     if plan is None:
-        plan = _make_fp8_dual_delayed_plan(R, C, fp4_dtype, fp8_dtype, scale_rounding_mode)
+        plan = _make_fp8_dual_delayed_plan(R, C, fp4_dtype, fp8_dtype, scale_rounding_mode, key[-1])
         _FP8_DUAL_DELAYED_PLAN[key] = plan
     return plan(x_bf16, prev_scale_inv)
 
@@ -6678,10 +6724,12 @@ def fp8_dual_legs_eligible(R, widths):
     return int(R) % 128 == 0 and all(int(w) % _TC == 0 for w in widths)
 
 
-def _make_fp8_dual_legs_plan(R, widths, strides, gelus, fp4_dtype, fp8_dtype, scale_rounding_mode):
+def _make_fp8_dual_legs_plan(
+    R, widths, strides, gelus, fp4_dtype, fp8_dtype, scale_rounding_mode, amax_mode="wave"
+):
     import torch
 
-    amax_mode = _l3_amax_mode()
+    amax_mode = _check_amax_mode(amax_mode)
     C = sum(widths)
     legs = []
     npart = 0
@@ -6735,7 +6783,7 @@ def _make_fp8_dual_legs_plan(R, widths, strides, gelus, fp4_dtype, fp8_dtype, sc
 
 
 def flydsl_quant_fp8_mxfp4_dual_legs_delayed(
-    xs, gelus, fp4_dtype, fp8_dtype, prev_scale_inv, scale_rounding_mode=0
+    xs, gelus, fp4_dtype, fp8_dtype, prev_scale_inv, scale_rounding_mode=0, amax_mode="wave"
 ):
     """`flydsl_quant_fp8_mxfp4_dual_delayed(cat([gelu(x) if g else x for x, g in zip(xs,
     gelus)], 1), ...)` without writing the cat or the GELU output. GELU is tanh-approximate,
@@ -6746,10 +6794,21 @@ def flydsl_quant_fp8_mxfp4_dual_legs_delayed(
     strides = tuple(int(x.stride(0)) for x in xs)
     for x in xs:
         assert x.shape[0] == R and x.stride(1) == 1 and x.dtype == xs[0].dtype
-    key = (R, widths, strides, tuple(bool(g) for g in gelus), fp4_dtype, fp8_dtype, int(scale_rounding_mode))
+    key = (
+        R,
+        widths,
+        strides,
+        tuple(bool(g) for g in gelus),
+        fp4_dtype,
+        fp8_dtype,
+        int(scale_rounding_mode),
+        _check_amax_mode(amax_mode),
+    )
     plan = _FP8_DUAL_LEGS_PLAN.get(key)
     if plan is None:
-        plan = _make_fp8_dual_legs_plan(R, widths, strides, key[3], fp4_dtype, fp8_dtype, scale_rounding_mode)
+        plan = _make_fp8_dual_legs_plan(
+            R, widths, strides, key[3], fp4_dtype, fp8_dtype, scale_rounding_mode, key[-1]
+        )
         _FP8_DUAL_LEGS_PLAN[key] = plan
     return plan(xs, prev_scale_inv)
 
