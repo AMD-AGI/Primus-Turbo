@@ -30,7 +30,7 @@
 zero_all_gather(x, group, *, out=None, chunks=None, num_queues=8, mode=None) -> Tensor      # [M, ...] -> [R*M, ...]
 zero_reduce_scatter(x, group, *, out=None, chunks=None, num_queues=8, num_cus=None) -> Tensor  # [R*M, ...] -> [M, ...]
 zero_all_to_all(x, group, *, out=None, chunks=None, num_queues=8, mode=None) -> Tensor      # [R*M, ...] -> [R*M, ...]
-zero_all_reduce(x, group, *, out=None, chunks=None, num_queues=None, num_cus=None, mode=None) -> Tensor  # 同形状，见 §9
+zero_all_reduce(x, group, *, out=None, chunks=None, num_queues=None, num_cus=None) -> Tensor  # 同形状，见 §9
 zero_symmetric_empty(shape, dtype, group) -> Tensor
 ```
 
@@ -98,7 +98,7 @@ void post_xfers_pair(Poster *, const XferPost &, uint32_t, Poster *, const XferP
 
 ## 5. Flag region
 
-- 不改 heap 布局：`NUM_FLAG_REGIONS` 保持 6，FlyDSL backend 用它算 bank 偏移。用空闲的 region 5（`COLLECTIVES_FLAG_REGION`），里面按 1024 个 int64 一段分成子区：AG 0、RS 1024、A2A 2048、READY 3072。piece `(src, c)` 在子区内的下标是 `src · 64 + c`（< 512）；READY 也按 `(src, c)` 编号：READY 那个 xfer 每片 c 的 FENCE 写 `READY(rank, c)`，peer 发给 rank 的第 c 片 POLL `READY(rank, c)`（POLL 步长 8）。如果 READY 只有一个 slot 而 FENCE 带片偏移，第 c 片会写到 rank + c 的 READY，提前放行别的 rank 的 out。
+- 不改 heap 布局：`NUM_FLAG_REGIONS` 保持 6，FlyDSL backend 用它算 bank 偏移。用空闲的 region 5（`COLLECTIVES_FLAG_REGION`），里面按 1024 个 int64 一段分成子区：AG 0、RS 1024、A2A 2048、READY 3072，以及 all-reduce 的 reduce 完成 flag（RD 4096，本 rank 的 piece c 在 `rank · 64 + c`，只有本 rank 的 reduce kernel 写、本 rank 的引擎 POLL）。piece `(src, c)` 在子区内的下标是 `src · 64 + c`（< 512）；READY 也按 `(src, c)` 编号：READY 那个 xfer 每片 c 的 FENCE 写 `READY(rank, c)`，peer 发给 rank 的第 c 片 POLL `READY(rank, c)`（POLL 步长 8）。如果 READY 只有一个 slot 而 FENCE 带片偏移，第 c 片会写到 rank + c 的 READY，提前放行别的 rank 的 out。
 - 为什么可以安全地复用（同一 slot 被不同 call 用作不同含义）：slot `(src, c)` 只有 src 写，值单调（epoch）。src 离开 call e 之前，它在 call e 发出的所有 FENCE 都已完成（join 等的 done FENCE 排在它们后面），所以本 rank 在 call e 里等 `>= e` 时，这个 slot 要么已经是 e，要么 src 还在 call e 里，不会被 src 更晚的 call 提前放行。分子区只是为了让诊断时各 op 的 flag 不混在一起。
 
 ## 6. bank 复用不变量与大消息
@@ -177,7 +177,8 @@ RCCL 的 AG / RS 是 256 个 workgroup × 256 线程、A2A 是 224 × 512，几�
 |---|---|
 | `zero/csrc/collective/zero_collective.h` | `Xfer` / `XferPost` / `xfer_piece`、`post_xfers`、`post_xfers_pair`、`ReduceArgs` / `reduce` 的声明 |
 | `zero/csrc/collective/zero_collective_gfx1250.cu` | Xfer post kernel（`xfer_block` / `xfer_kernel`）和两个 host 入口；融合算子用的 `post_block` 不变。第 7 轮：空队列由 post kernel 写 done |
-| `zero/csrc/pytorch/zero_collective.{hpp,cpp}`、`bindings.cpp` | `Poster.post_xfers`（单个或成对）、`reduce` 绑定 |
+| `zero/csrc/pytorch/zero_collective.{hpp,cpp}`、`bindings.cpp` | `Poster.post_xfers`（单个或成对）、`reduce` 绑定（all-reduce 加了 `done`、`tiles`，默认 0） |
+| `zero/csrc/collective/gfx1250/zero_reduce.cu`、`ReduceArgs` | all-reduce：`done` / `tiles` 非空时每个 tile 写完后计数，piece 的最后一个 tile 升起完成 flag（§9）；为空时和原来一样 |
 | `primus_turbo/zero/collective_gemm.py` | `ZeroPusher.xfers`、接收端 poster（`_recv_poster_get`）、`COLLECTIVES_FLAG_REGION = 5` |
 | `primus_turbo/zero/__init__.py` | 导出 `zero_all_gather`、`zero_reduce_scatter`、`zero_all_to_all`、`zero_symmetric_empty` |
 
@@ -196,37 +197,74 @@ RCCL 的 AG / RS 是 256 个 workgroup × 256 线程、A2A 是 224 × 512，几�
 
 语义同 `dist.all_reduce`（SUM），任意形状，contiguous，bf16 / fp32。`out` 可以是新分配的、给定的、`x` 本身（原地），也可以在 `zero_symmetric_empty` 的 buffer 里。fp32 累加，按 src `0..R−1` 的固定顺序相加，所以各 rank 结果逐位相同，重复调用逐位可复现。
 
-### AR-0：RS + 原地 AG 组合（当前实现，只改 Python）
+### 一次调用（AR-1）
 
-- 把 `x` 拉平，取每 rank 的块 `B = floor(n / R)`，向下对齐到 `PIECE_ALIGN`（256 B）。前 `R·B` 个元素先做 `zero_reduce_scatter`，结果直接写进 `out` 里本 rank 的块 `out[rank·B : (rank+1)·B]`；再用这块做 `zero_all_gather(own, out=out)`。这就是 §4 的原地 AG：`out` 在 symmetric buffer 里、每 peer 块 > 2 MiB 时走一跳，不需要本 rank 那份拷贝；否则走两跳通用路径（`mode` 只传给 AG）。
-- 尾部（`n − R·B` 个元素，不足 `R` 个对齐块）补零到 `R·ceil(tail / R)`，在一个临时 buffer 上原地做一次同样的 RS + AG，再拷回 `out`。尾部最多 `R · 128` 个 bf16 元素，只有 `n` 不是 `R · 128` 的整数倍时才有。
-- `x` 就是 `out`（原地）时也正确：RS 读完所有 rank 的 `x` 之后才结束（reduce 在 join 之前；peer 推给本 rank 的部分和在 RS 的 join 之前已经全部落地），之后 AG 才覆盖 `out` 的其余块。
-- 代价：两次 call 串行，各有一次 post + join 的固定延迟（~20 µs）；RS 的最后一片 reduce 完之前 AG 不能开始。
+把 `x` 拉平分成 R 块，每块 `B = floor(n / R)` 个元素向下对齐到 256 B；块 r 归 rank r 归约。每段（§6，bank 上限）是一次 call：
+
+| 步骤 | 内容 |
+|---|---|
+| post 1（send + recv 一次 launch） | send：每个 peer p：`x[p] → bank(p) + slot_p(rank)·S`，FENCE `F_RS(rank, c)@p`（和 RS 一样）。recv：对称 out：每个 peer p 的 nocopy POLL `F_AG(p, c)`；否则 POLL `F_AG(p, c)` 后 `bank + (R−1)·S + slot(p)·S → out[p]` |
+| post 2（send poster） | 每个 peer p：POLL `RD(rank, c) >= e`，`out[rank] → out@p[rank]`（对称 out，一跳）或 `→ bank(p) + (R−1)·S + slot_p(rank)·S`（两跳），FENCE `F_AG(rank, c)@p` |
+| reduce kernel | 同 RS（§3）：等 `F_RS(src, c)`，求和写 `out[rank]`。每个 tile 写完后 release（system scope）+ `wait_mem_all` + barrier，再给它覆盖的每个 piece 的计数器加 1；piece 的最后一个 tile 把 `RD(rank, c)` 写成 epoch |
+| join | 等 send / recv 两个 poster；`join_call` 顺带把 tile 计数器清零（`ZeroPusher.counters` 的一组，下次 call 从 0 开始） |
+
+- **不会死锁**：post 2 的项在每个 send 队列上都排在 post 1 的全部 RS 推送之后，RS 推送没有 POLL，总能完成；`RD(rank, c)` 只依赖各 peer 的 RS 推送；recv 的 POLL 在另一组引擎上。gfx1250 的 post 只等 ring 空间、不等上一个 post 完成，所以一次 call 里同一个 poster 可以 post 两次。静态计划（`_ar_plan`）把 reduce 写成 step（等 `F_RS`、写 `out[rank]` 的 piece、产生 `RD`），由 `plan.check` 检查（R = 2..8，一跳 / 两跳）。
+- **对称 out 不需要 READY**：rank r 发给 p 的 piece c 要等 r 的 reduce 做完 piece c，而这需要 p 在本次 call 的 RS 推送已经到达，也就是 p 已经进入本次 call（p 的 stream 上更早的 kernel 都结束了）。
+- **原地（`x` 就是 `out`）**：rank r 写进 p 的 `out[r]`（= p 的 `x[r]`）的 piece c，是在 p 把自己 `x[r]` 的 piece c 推给 r 之后（r 的 reduce 等过 p 的 FENCE）；两跳时 p 的接收端拷贝也排在这之后。本 rank 的块由 reduce 在同一个 tile 里先读后写。
+- 尾部（不足 R 个 256 B 块的元素）补零后在临时 buffer 上同样做一次（两跳），再拷回。
+- 单片 > 64 MiB 照常拆 COPY_LINEAR；bank 上限按 `(R−1)·S`（对称）或 `2(R−1)·S`（两跳）分段。
+
+### 默认 chunks（`default_ar_chunks`）
+
+每块 ≥ 32 MiB 时 `round(8 / (R−1))`，更小时最多 2。依据（对称 out，µs，每 rank 的 m）：
+
+| R | m | 1 | 2 | 3 | 4 | 6 |
+|---|---|---|---|---|---|---|
+| 4 | 1 MiB | 38.9 | 38.6 | 47.5 | 51.9 | 66.4 |
+| 4 | 64 MiB | 110.2 | 108.8 | 110.4 | 110.7 | 124.6 |
+| 4 | 256 MiB | 336.9 | 315.3 | **297.1** | 305.9 | 324.5 |
+| 4 | 1 GiB | 1215.5 | 1136.3 | **1062.2** | 1064.0 | 1123.7 |
+| 3 | 1 GiB | 1136.4 | 1048.2 | 1018.6 | 1006.7 | **972.9** |
+| 2 | 1 GiB | 903.2 | 807.0 | 770.6 | 755.3 | **737.3** |
+
+每个 piece 每个 peer 是 send 队列上一个带 POLL 的项，(R−1)·chunks 超过 8 个队列后同一队列上的项串行排空；小消息上每多一个 piece 多一条「推送 → reduce → 发送」链的延迟（R = 4、1 MiB 每片 +~5 µs）。16、32 片在所有尺寸上都差很多（R = 4、1 GiB 1384 / 1421 µs）。R = 8 没有测过（公式给 1）。
 
 ### 数据（4 × MI455X，R = 4，bf16，`benchmark/collective/bench_zero_collectives_gfx1250.py --ops ar`，2026-12-17）
 
-尺寸是每 rank 的 `x`（m 字节），busbw `2 (R−1)/R · m / t`。µs：各迭代中位数、各 rank 最大值，单进程一次。
+busbw `2 (R−1)/R · m / t`。µs：各迭代中位数、各 rank 最大值；AR-0（RS + 原地 AG 两次调用，提交 2962f853）和 AR-1 同一会话交替各跑两次，取每行最小值。
 
-| m | RCCL | push | pull | 对称 out | 原地（`x` 是对称 out） | RCCL / 最好 |
+| m | RCCL | AR-0 对称 | AR-1 通用 | AR-1 对称 | AR-1 原地 | RCCL / AR-1 最好 |
 |---|---|---|---|---|---|---|
-| 1 MiB | 26.5 | 44.8 | 50.1 | 45.3 | 44.2 | 0.60 |
-| 4 MiB | 29.3 | 49.8 | 54.7 | 49.8 | 50.3 | 0.59 |
-| 16 MiB | 45.9 | 72.9 | 71.6 | 67.1 | 67.1 | 0.68 |
-| 64 MiB | 107.9 | 156.6 | 151.6 | 120.9 | 123.2 | 0.89 |
-| 128 MiB | 193.0 | 266.3 | 254.7 | 196.2 | 197.4 | 0.98 |
-| 256 MiB | 357.4 | 470.0 | 461.9 | 339.5 | 346.0 | 1.05 |
-| 512 MiB | 621.0 | 879.4 | 857.1 | 616.5 | 618.4 | 1.01 |
-| 1 GiB | 1144.3 | 1678.8 | 1655.9 | 1150.2 | 1151.1 | 0.99 |
-| DDP bucket 25 MiB | 56.9 | 89.6 | 84.5 | 78.7 | 78.1 | 0.73 |
-| DDP bucket 160 MiB | 249.3 | 317.4 | 304.3 | 234.1 | 230.9 | 1.08 |
+| 1 MiB | 24.3 | 45.2 | 38.1 | 37.1 | 38.1 | 0.66 |
+| 4 MiB | 28.8 | 51.6 | 41.9 | 38.8 | 40.5 | 0.74 |
+| 16 MiB | 44.7 | 65.5 | 63.6 | 54.9 | 55.8 | 0.81 |
+| 32 MiB | 66.5 | 84.9 | 89.7 | 71.1 | 71.1 | 0.94 |
+| 64 MiB | 106.9 | 123.8 | 147.8 | 107.9 | 107.7 | 0.99 |
+| 128 MiB | 192.4 | 194.3 | 232.7 | 172.4 | 170.2 | 1.13 |
+| 256 MiB | 356.1 | 339.0 | 443.7 | 298.0 | 301.3 | 1.20 |
+| 512 MiB | 618.8 | 609.7 | 857.8 | 551.6 | 552.9 | 1.12 |
+| 1 GiB | 1142.9 | 1145.3 | 1687.6 | 1062.1 | 1079.0 | 1.08 |
+| DDP bucket 25 MiB | 56.7 | 75.7 | 78.8 | 65.4 | 65.1 | 0.87 |
+| DDP bucket 160 MiB | 249.1 | 228.2 | 286.3 | 203.4 | 204.6 | 1.22 |
+| DDP bucket 500 MiB | 599.1 | 599.7 | 834.7 | 540.7 | 540.3 | 1.11 |
 
-- ≥ 128 MiB 的对称 / 原地路径和 RCCL 持平（0.98–1.08，busbw ~1.2–1.4 TB/s）。通用路径慢 ~1.4×：AG 那一半是两跳，受引擎总字节数限制（§0）。
-- ≤ 16 MiB 只有 RCCL 的 0.53–0.68：两次 call 的固定延迟（~2 × 20 µs）加上 RS → AG 之间没有流水。
-- 并发（另一条 stream 上的 hipBLASLt 16384×7168×8192）：AR 256 MiB 对称 out，RCCL GEMM +37.8% / 总 1244 µs，Zero GEMM +24.0% / 总 1119 µs。
+- 几何平均 RCCL / 最好（对称、原地，表中 15 行）：AR-0 0.804，AR-1 0.934。≥ 64 MiB AR-1 都不慢于 RCCL（0.99–1.22）；1 GiB 的 1062 µs 对应 busbw ~1.5 TB/s。
+- ≤ 16 MiB 是 RCCL 的 0.65–0.81：一次 post + join 加一条「推送 → reduce → 发送」链，仍高于 RCCL 的 ~25 µs（AR-2 的对象）。
+- 通用路径（任意 out）比对称慢 1.2–1.6×：接收端要把 `(R−1)·B` 从 bank 拷进 `out`，和推送共用引擎总吞吐（§0）。
+- 和计算并发（另一条 stream 上的 hipBLASLt 16384×7168×8192，AR 256 MiB 对称 out）：
 
-验证：`tests/collective/test_zero_collectives_gfx1250.py`（`Suite.ar`：fp64 参考、各 rank 结果 sha256 相同、第二次调用逐位相同；5 种 `out` × bf16 / fp32 × 1 个元素到 1 GiB，非对齐尾部，chunks / num_queues / num_cus 变化，out 毒化，pull，超过 8 MiB bank 上限的分段）。n = 4 完整 260 例、n = 4 / 3 / 2 quick 208 例、`--share-gpu` 208 例全过。
+| | AR 单独 | GEMM 减速 | 总时间 |
+|---|---|---|---|
+| RCCL | 356 | +38% | 1245 |
+| AR-0 | 339 | +25% | 1127 |
+| AR-1 | 296–300 | +7.3% | 969–983 |
+
+  CU 侧两者一样（192 个 reduce workgroup），GEMM 减速差别的原因没有定位。
+
+验证：`tests/collective/test_zero_collectives_gfx1250.py`（`Suite.ar`：fp64 参考、各 rank 结果 sha256 相同、第二次调用逐位相同；5 种 `out` × bf16 / fp32 × 1 个元素到 1 GiB，非对齐尾部，chunks 1–64（64 片时 piece 小于 tile，一个 tile 跨多个 piece），num_queues / num_cus 变化，out 毒化，超过 8 MiB bank 上限的分段）；`test_zero_plan.py::test_all_reduce_pass`。n = 4 完整 262 例、n = 4 / 3 / 2 quick 210 例、`--share-gpu` 210 例、collective GEMM n = 4 quick 全过。
+
+训练步：本仓库的训练步基线（`bench_moe_ep.py`，EP4）不用 all-reduce，收益只在算子级；DDP / 数据并行的梯度 all-reduce 没有端到端脚本。
 
 ### 下一步
 
-- **AR-1 融合流水**：一次调用里 RS 的 reduce kernel 每做完一个 chunk 就发布完成 flag（按 chunk 计数，最后一个 workgroup 写 epoch flag 并清计数），AG 的 xfer item POLL 这个 flag 再把这片推出去：对称 out 一跳直接写 peer 的 `out`（RS 已经在所有 rank 间同步过，不需要 READY），非对称走 bank 的第二个区域（`(R−1)·S`）两跳。省掉一次 post + join，并让 AG 和 RS 的尾巴重叠。只改 gfx1250 的 reduce kernel。
-- **AR-2 小消息 one-shot**：每个 rank 把整个 `x` 推进所有 peer 的 bank，各自 reduce 全部 `n` 个元素（每 rank 读 `R·n`，固定延迟只有一次远端写 + FENCE），用于 ≤ 4–8 MiB。
+- **AR-2 小消息 one-shot**：每个 rank 把整个 `x` 推进所有 peer 的 bank，各自 reduce 全部 `n` 个元素（每 rank 读 `R·n`，只有一次远端写 + FENCE 的延迟），用于 ≤ 8–16 MiB。

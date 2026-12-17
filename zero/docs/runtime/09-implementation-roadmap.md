@@ -287,7 +287,7 @@
 
 ## collective 补全：SDMA AllReduce（2026-12-17）
 
-独立 collective 原来只有 AG、RS、A2A。`zero_all_reduce` 分三步：AR-0 用 RS + 原地 AG 组合（只改 Python，已完成，≥ 128 MiB 对称 / 原地路径与 RCCL 持平，≤ 16 MiB 0.53–0.68）；AR-1 在一次调用里把 reduce kernel 的分片完成和 AG 的推送接成流水；AR-2 给小消息的 one-shot 路径。设计与数据见 `docs/collectives/DESIGN.md` §9。
+独立 collective 原来只有 AG、RS、A2A。`zero_all_reduce` 分三步：AR-0 用 RS + 原地 AG 组合（只改 Python；≥ 128 MiB 与 RCCL 持平，≤ 16 MiB 0.54–0.68）；AR-1（已完成）一次调用，reduce kernel 每做完一个 piece 升起完成 flag，引擎 POLL 它把这片发给所有 peer（RCCL / Zero 几何平均 0.804 → 0.934，≥ 64 MiB 0.99–1.22；并发 GEMM 减速 +25% → +7.3%，RCCL +38%）；AR-2 给小消息的 one-shot 路径。设计与数据见 `docs/collectives/DESIGN.md` §9。
 
 ## 2026-12-14 起的安排（4×MI455X，3–4 天独占）
 
