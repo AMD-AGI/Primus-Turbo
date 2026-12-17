@@ -56,8 +56,9 @@ GRAN = os.environ.get("NUMBUG_S4_GRAN", "tile")
 if GRAN not in ("tile", "call", "step"):
     raise ValueError(f"NUMBUG_S4_GRAN={GRAN!r}: expected tile, call or step")
 TS_MODE = 1 if GRAN == "tile" else 3
-# NUMBUG_S4_XPOST=1: the grouped persistent Scheme 4 kernel leaves A unsigned at its global load (A keeps the
-# direct-to-LDS async copy) and a TTGIR hook XORs A's dot-operand fragment after the LDS read (bit-identical).
+# NUMBUG_S4_XPOST=1: the grouped Scheme 4 kernels (persistent fwd / dgrad, variable-K wgrad) leave the operands unsigned
+# at their global loads (direct-to-LDS async copies as in plain) and TTGIR / LLVM IR hooks XOR one dot-operand fragment
+# after its LDS read with the same K-block sign (nb_xpost.py; bit-identical).
 XPOST = os.environ.get("NUMBUG_S4_XPOST", "0").lower() in ("1", "a", "b")  # Scheme 4 (ts) launches only; b: on B
 GROUPED_ROWS = DENSE_ROWS
 GROUPED_ALT = DENSE_ALT
@@ -1276,10 +1277,10 @@ def fused_kernel_args(name, K=None, beta_is_one=False):
         if TILE:
             _s4_launch(name)
         kw.update(NB_TS=1, nb_seed_ptr=dseed(torch.device("cuda", torch.cuda.current_device())))
-        if XPOST and name == "_grouped_mxfp8_persistent_gemm_kernel":
+        if XPOST:  # both grouped kernels: the sign XOR after the LDS read (nb_xpost.py)
             from primus_turbo import triton_stage_hooks
 
-            assert any(k.startswith("nb_xpost_v1") for k in triton_stage_hooks._TTGIR), "NB_XPOST=1 needs the nb_xpost hook"
+            assert any(k.startswith("nb_xpost_v") for k in triton_stage_hooks._TTGIR), "NB_XPOST=1 needs the nb_xpost hook"
             kw["NB_XPOST"] = 1
     if name == "_grouped_mxfp8_persistent_gemm_kernel":
         kw["nb_glob"] = f["glob"]

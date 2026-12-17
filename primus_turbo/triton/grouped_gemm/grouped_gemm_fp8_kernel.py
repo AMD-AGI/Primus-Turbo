@@ -2547,6 +2547,7 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
     nb_seed_ptr=None,  # Scheme 4 (NB_TS): int32 device seed, XORed into nb_key_a
     NB_TS: tl.constexpr = 0,  # Scheme 4: random sign per output tile (group, tile m, tile n); in-kernel alternation
     NB_XB: tl.constexpr = 0,  # in-kernel alternation / tile sign XORed into the RHS tile (BK x BN) instead of LHS
+    NB_XPOST: tl.constexpr = 0,  # Scheme 4: the K-block sign XOR is inserted after the LDS read by a TTGIR hook (nb_xpost.py)
 ):
     """With ``BETA_IS_ONE=True`` the kernel computes ``C = C + LHS[g] @ RHS[g]^T``,
     folding a gradient accumulation into the epilogue."""
@@ -2626,7 +2627,9 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
         for _ki in range(loop_k):
             l = tl.load(tl.multiple_of(L_BASE, (1, 16)), cache_modifier=CACHE_MODIFIER)  # (BM, BK)
             r = tl.load(tl.multiple_of(R_BASE, (16, 1)), cache_modifier=CACHE_MODIFIER)  # (BK, BN)
-            if NB_TS and NB_XB:
+            if NB_TS and NB_XPOST:  # operands stay unsigned here (direct-to-LDS async copies); XOR after the LDS read
+                pass
+            elif NB_TS and NB_XB:
                 r = _nb_xor8(r, ((nb_blk0 + _ki) & 1) ^ nb_sg)
             elif NB_TS:
                 l = _nb_xor8(l, ((nb_blk0 + _ki) & 1) ^ nb_sg)

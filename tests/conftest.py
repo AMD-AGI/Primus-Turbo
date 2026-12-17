@@ -109,6 +109,8 @@ _GFX1250_ENABLED_TESTS = (
     # Sign-scheme (Scheme 1/3/4) guards: host-only (scheme2 in subprocesses) and source-only (kernel ASTs).
     "tests/pytorch/ops/test_scheme2_guards.py",
     "tests/pytorch/ops/test_scheme4_loop_copies.py",
+    # Scheme 4 grouped MXFP8 GEMMs, sign XOR after the LDS read: pipeline edge groups (1-block, odd starts, empty).
+    "tests/pytorch/ops/test_scheme4_xpost_grouped_gfx1250.py",
 )
 
 
