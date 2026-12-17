@@ -4,7 +4,9 @@ Every What's New entry, grouped by the release it first shipped in, newest first
 
 ## Unreleased (main)
 
-Nothing since v0.8.0 yet.
+- **[2026/12/16]** 🔥 **MegaMoE on MI455X for Kimi K3.1 and MiniMax-M3** — BF16 MegaMoE computes `GLUActivation.situ` (Kimi K3.1), forward and backward, and MXFP8 MegaMoE computes `GLUActivation.swigluoai` (MiniMax-M3). Kimi K3.1 training on 4× MI455X goes from 39,967 to 41,100 tokens/s/GPU. The same drop retunes grouped GEMMs for those recipes and for skewed routing ([#830](https://github.com/AMD-AGI/Primus-Turbo/pull/830), [MegaMoE](./features/mega_moe.md)).
+- **[2026/12/11]** 🔥 **FlyDSL BF16 GEMM on MI455X (gfx1250)** — `BackendType.FLYDSL` for the BF16 NT forward (`out = a @ b.T`). The default stays hipBLASLt; auto-tune weighs FlyDSL against hipBLASLt and Triton. The backward's NN / TN GEMMs are not taken. On the TP4 shapes of Llama 3 8B / 70B and Qwen2.5 32B it averages 2538 TFLOPS against hipBLASLt's 2302 ([#816](https://github.com/AMD-AGI/Primus-Turbo/pull/816)).
+- **[2026/12/10]** 🔥 **MXFP6 training on MI355X (gfx950)** — `gemm_fp6` adds MXFP6 (OCP E2M3, one E8M0 scale per 32 values) next to FP8, MXFP8 and MXFP4. Forward, dgrad and wgrad are A6W6. The dispatcher registers a native FlyDSL kernel first and AITER as the fallback; M, N and K must be multiples of 256 ([#749](https://github.com/AMD-AGI/Primus-Turbo/pull/749)).
 
 ## v0.8.0
 
