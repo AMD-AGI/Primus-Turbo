@@ -1181,12 +1181,63 @@ def unpack_scales(packed, R, K):
     return p.permute(0, 3, 2, 1, 4).reshape(R, K // 32)              # c, i, j | kc, s
 
 
+# ------------------------------------------------------------------ in-kernel sign XOR on i32 (Triton LLVM-IR hook)
+# The in-kernel sign flips of an FP8 operand fragment (Scheme 1 alternation, Scheme 4 tile sign: NB_OPS=1) reach the
+# LLVM IR as `xor <N x i8> %v, splat (i8 -128)` (or an i8 vector mask), one per dword or wider of the loaded fragment.
+# The AMDGPU backend turns `xor x, 0x80` into `add x, -128` and legalizes the illegal v4i8 add in 16-bit halves
+# (v_add_nc_u16 / v_and_b16 / v_bitop3_b16 / v_xor_b16): 8-10 VALU per dword instead of one v_xor_b32, several x the
+# main-loop code size, and enough extra live registers to spill in the 2 x 2 cluster dsv4up kernels. This rewrites each
+# such XOR as bitcast -> `xor <N/4 x i32>` (mask splat(i8 m) -> splat(i32 m * 0x01010101)) -> bitcast back: plain LLVM
+# xor, no inline asm, the same bits by construction. Only the sign-scheme compiles (NUMBUG_CNEG=1) of CNEG_KERNELS are
+# rewritten; plain compiles pass through unchanged. NUMBUG_I8XOR_I32=0 turns it off.
+I8XOR_STATS = {"kernels": 0, "xor": 0, "skipped": 0, "by_kernel": {}}
+_I8X = _re.compile(r"^(\s*)(%[\w.$-]+) = xor <(\d+) x i8> (%[\w.$-]+), (%[\w.$-]+|splat \(i8 (-?\d+)\))(.*)$")
+
+
+def _i8xor_i32(ll: str) -> str:
+    names = [n for n in CNEG_KERNELS if f"@{n}" in ll]
+    if not names or not _CNEG_COMPILING or " = xor <" not in ll:
+        return ll
+    out, n, skip = [], 0, 0
+    for line in ll.split("\n"):
+        m = _I8X.match(line)
+        if not m or int(m.group(3)) % 4:
+            skip += bool(m)
+            out.append(line)
+            continue
+        ind, r, w, a, b, cb, tail = m.groups()
+        w = int(w)
+        t = "%nbx." + r[1:]
+        vt = "i32" if w == 4 else f"<{w // 4} x i32>"
+        out.append(f"{ind}{t}.a = bitcast <{w} x i8> {a} to {vt}{tail}")
+        if cb is not None:
+            k = (int(cb) & 0xFF) * 0x01010101
+            k = k - (1 << 32) if k >= 1 << 31 else k
+            kk = f"{k}" if w == 4 else f"splat (i32 {k})"
+        else:
+            out.append(f"{ind}{t}.m = bitcast <{w} x i8> {b} to {vt}{tail}")
+            kk = f"{t}.m"
+        out.append(f"{ind}{t}.r = xor {vt} {t}.a, {kk}{tail}")
+        out.append(f"{ind}{r} = bitcast {vt} {t}.r to <{w} x i8>{tail}")
+        n += 1
+    if n or skip:
+        I8XOR_STATS["kernels"] += 1
+        I8XOR_STATS["xor"] += n
+        I8XOR_STATS["skipped"] += skip
+        I8XOR_STATS["by_kernel"][names[0]] = I8XOR_STATS["by_kernel"].get(names[0], 0) + n
+        print(f"[numbug] i8 XOR -> i32 hook: {names[0]}: {n} `xor <N x i8>` rewritten as i32 XOR"
+              + (f", {skip} left (width not a multiple of 4)" if skip else ""), flush=True)
+    return "\n".join(out)
+
+
 if DENSE_ALT or os.environ.get("NUMBUG_CNEG_HOOK", "0") == "1":
     # shared with the other Turbo IR transforms (dsv4up lockstep): one Triton stages hook applies all of them
     from primus_turbo import triton_stage_hooks as _tsh
 
     _tsh.register_llir("numbug_cneg_all_v4", _cneg)  # v4: + dsv4up_split_kernel, dsv4s_gemm_kernel
     _tsh.register_amdgcn("numbug_asm_tap", _asm_tap)
+    if os.environ.get("NUMBUG_I8XOR_I32", "1") == "1":
+        _tsh.register_llir("numbug_i8xor_i32_v1", _i8xor_i32)
 
 
 # ------------------------------------------------------------------ in-situ accuracy probe (live training tensors)
