@@ -125,12 +125,34 @@ class FP8GemmTensorFunction(torch.autograd.Function):
                 a, b, trans_a, trans_b, _get_fp8_dtype(config.format, True), _get_fp8_dtype(config.format, False)
             )
         ):
+            from primus_turbo.pytorch.ops import scheme2 as _s2
             from primus_turbo.triton.quantization.quant_tw_dsv4up import tw_quant_dual
 
             fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
-            a_q, a_t_q, pa, pat, _ = _tw.quant(a.contiguous(), b, "x")
-            b_q, b_t_q, pb, pbt, _ = tw_quant_dual(b.contiguous())
+            _s2.set_type("fwd", "dense_tw")
+            _nba = _nbw = _nbt = None
+            if _s2.FUSED and (_s2.DENSE_ROWS or _s2.DENSE_ALT):  # sign-scheme fused S3: signs written by the quantizers
+                # (same keys / prediction as the dense MX path, ops/gemm_mxfp8_gfx1250.py)
+                _R, _A = _s2.DENSE_ROWS, _s2.DENSE_ALT
+                _s2.dense_mb_fwd()
+                _c = _s2.peek_call()
+                _pr = _s2.dense_bwd_calls(_c)  # predicted (dgrad, wgrad) calls of this GEMM
+                _ka = _s2.key(_c, "A")
+                _kw = _s2.key(_pr[1], "B") if _pr else None  # a^T = wgrad B operand
+                _kb = _s2.fwd_bkeys(_c, _pr, _R)[0]  # W = fwd B operand
+                _kd = _s2.key(_pr[0], "B", weight=True) if _pr else None  # W^T = dgrad B operand
+                _th = bool(_R and _pr)
+                _nba = _s2.mxq_nb(_ka, _R, _A, _kw, _th, False)
+                _nbw = _s2.mxq_nb(_kb, _R, False, _kd, _th, False)
+                _nbt = ((_s2.tag(_ka, _R, _A), _s2.tag(_kb, _R, False)),
+                        (_s2.tag(_kw, _th, False), _s2.tag(_kd, _th, False)))
+            a_q, a_t_q, pa, pat, _ = _tw.quant(a.contiguous(), b, "x", nb=_nba)
+            b_q, b_t_q, pb, pbt, _ = tw_quant_dual(b.contiguous(), nb=_nbw)
+            if _nbt is not None:
+                _s2.PRESIGNED[0] = _nbt[0]
             out = _tw.gemm_nt(a_q, b_q, pa, pb, out_dtype)
+            assert _s2.PRESIGNED[0] is None, "numbug fused S3: fwd presigned operands not consumed"
+            ctx.nb_tags = _nbt[1] if _nbt is not None else None
             ctx.save_for_backward(a_t_q, pat, b_t_q, pbt)
             ctx.tw = True
             ctx.out_dtype = out_dtype
@@ -225,12 +247,28 @@ class FP8GemmTensorFunction(torch.autograd.Function):
             from primus_turbo.pytorch.kernels.gemm.gemm_fp8_flydsl_gfx1250_impl import accum_supported
             from primus_turbo.triton.quantization.quant_tw_dsv4up import tw_quant_dual
 
+            from primus_turbo.pytorch.ops import scheme2 as _s2
+
             a_t_q, pat, b_t_q, pbt = ctx.saved_tensors
-            g_q, g_t_q, pg, pgt, _ = _tw.quant(grad_out, ctx.tw_owner, "g")
+            _nbg = _pre_d = _pre_w = None
+            if getattr(ctx, "nb_tags", None) is not None:  # sign-scheme fused S3 (dgrad call cd, wgrad call cd + 1)
+                _R, _A = _s2.DENSE_ROWS, _s2.DENSE_ALT
+                _s2.dense_mb_bwd()
+                _cd = _s2.peek_call()
+                _kgd, _kgw = _s2.key(_cd, "A"), _s2.key(_cd + 1, "A")
+                _nbg = _s2.mxq_nb(_kgd, _R, _A, _kgw, _R, _A)
+                _pre_d = (_s2.tag(_kgd, _R, _A), ctx.nb_tags[1])
+                _pre_w = (_s2.tag(_kgw, _R, _A), ctx.nb_tags[0])
+            g_q, g_t_q, pg, pgt, _ = _tw.quant(grad_out, ctx.tw_owner, "g", nb=_nbg)
             ctx.tw_owner = None
             # dgrad dX[M,K] = dY[M,N] . (W^T)[K,N]^T
+            _s2.set_type("dgrad", "dense_tw")
+            _s2.PRESIGNED[0] = _pre_d
             grad_a = _tw.gemm_nt(g_q, b_t_q, pg, pbt, ctx.out_dtype)
+            assert _s2.PRESIGNED[0] is None, "numbug fused S3: dgrad presigned operands not consumed"
             # wgrad dW[N,K] = (dY^T)[N,M] . (X^T)[K,M]^T, straight into main_grad when fused
+            _s2.set_type("wgrad", "dense_tw")
+            _s2.PRESIGNED[0] = _pre_w  # consumed by the one wgrad GEMM below
             if ctx.fuse_bgrad_accum:
                 mg = ctx.main_grad
                 overwrite = main_grad_first_write(ctx.wparam)
@@ -243,6 +281,7 @@ class FP8GemmTensorFunction(torch.autograd.Function):
                 grad_b = _get_dummy_wgrad(list(mg.shape), ctx.out_dtype)
             else:
                 grad_b = _tw.gemm_nt(g_t_q, a_t_q, pgt, pat, ctx.out_dtype)
+            assert _s2.PRESIGNED[0] is None, "numbug fused S3: wgrad presigned operands not consumed"
             return grad_a, grad_b, None, None, None, None, None, None, None
 
         if ctx.use_nt_layout_gemm_in_bwd:

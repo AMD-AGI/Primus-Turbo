@@ -20,21 +20,22 @@ _ON = os.environ.get("PRIMUS_TURBO_TENSORWISE_DSV4UP", "1") != "0"
 _DELAYED = os.environ.get("PRIMUS_TURBO_TW_DELAYED", "0") == "1"
 
 
-def quant(x, owner=None, key=None, pad_to=None):
-    """tw_quant_dual of x, current scaling, or delayed (per (owner, key) amax history) under PRIMUS_TURBO_TW_DELAYED."""
+def quant(x, owner=None, key=None, pad_to=None, nb=None):
+    """tw_quant_dual of x, current scaling, or delayed (per (owner, key) amax history) under PRIMUS_TURBO_TW_DELAYED.
+    nb: sign-scheme producer signs (scheme2.mxq_nb), see tw_quant_dual."""
     from primus_turbo.triton.quantization.quant_tw_dsv4up import tw_amax, tw_quant_dual
 
     if not _DELAYED or owner is None:
-        return tw_quant_dual(x, pad_to=pad_to)
+        return tw_quant_dual(x, pad_to=pad_to, nb=nb)
     st = owner.__dict__.setdefault("_primus_tw_amax", {})
     bufs = st.get(key)
     if bufs is None:  # first use: current amax, then start the history
         prev = tw_amax(x)
         nxt = torch.empty(1, dtype=torch.float32, device=x.device)
-        res = tw_quant_dual(x, amax=prev, amax_out=nxt, pad_to=pad_to)
+        res = tw_quant_dual(x, amax=prev, amax_out=nxt, pad_to=pad_to, nb=nb)
     else:
         prev, nxt = bufs
-        res = tw_quant_dual(x, amax=prev, amax_out=nxt, pad_to=pad_to)
+        res = tw_quant_dual(x, amax=prev, amax_out=nxt, pad_to=pad_to, nb=nb)
     st[key] = (nxt, prev)
     return res
 

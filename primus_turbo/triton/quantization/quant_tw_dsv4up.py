@@ -12,6 +12,11 @@ tw_quant_dual(x [R, C] bf16, amax=None, amax_out=None) -> (q [R, C] e4m3, qT [C,
 plane_t [C/128, R*4] u8, scale_inv fp32 [1]).
   amax None: current scaling, one amax pass (atomic max) then the quant pass.
   amax given (e.g. the previous step's, delayed scaling): one pass; amax_out (zeroed) receives this tensor's amax.
+  nb (sign schemes, ops/scheme2.py mxq_nb, as the MX dual quant): producer-side operand signs, XORed into the FP8 sign
+  bit of each copy (exact: the quantization is symmetric, q(-x) = -q(x)): q row m (contraction index n = column)
+  gets hash(m, kr) if rs & 1, XOR sigma(n // 128) if rs & 2; qT row n (contraction index m) gets hash(n, kt) if
+  ts & 1, XOR sigma(m // 128) if ts & 2. Indices are those of the (padded) outputs, the bytes those of
+  scheme2.flip_rows on the unsigned outputs.
 """
 
 import os
@@ -55,9 +60,26 @@ def _e8m0_of_amax(amax):
 
 
 @triton.jit
+def _nb_hash_bit(idx, k):
+    """Sign scheme (ops/scheme2.py _hash_bit): counter-hash bit (int32 0/1) of index idx under key k (int32 bits)."""
+    x = idx.to(tl.uint32) + k.to(tl.uint32, bitcast=True)
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = ((x >> 16) ^ x) * 0x45D9F3B
+    x = (x >> 16) ^ x
+    return (x & 1).to(tl.int32)
+
+
+@triton.jit
+def _nb_sign8(q, f):
+    """FP8 tensor q with the sign bit flipped where the int32 0/1 tensor f (broadcastable) is 1."""
+    return (q.to(tl.uint8, bitcast=True) ^ (f << 7).to(tl.uint8)).to(q.dtype, bitcast=True)
+
+
+@triton.jit(do_not_specialize=["kr", "kt"])
 def _tw_quant_dual_kernel(
     x_ptr, q_ptr, qt_ptr, p_ptr, pt_ptr, amax_ptr, amax_out_ptr, sinv_ptr, R, C, RV, CV,
     BR: tl.constexpr, BC: tl.constexpr, PB: tl.constexpr, FUSE_AMAX: tl.constexpr, PAD: tl.constexpr,
+    kr=None, kt=None, RS: tl.constexpr = 0, TS: tl.constexpr = 0,
 ):
     pid_r = tl.program_id(0)
     pid_c = tl.program_id(1)
@@ -73,8 +95,26 @@ def _tw_quant_dual_kernel(
     if FUSE_AMAX:  # per-program partial max (no atomics: one address from thousands of programs serializes)
         tl.store(amax_out_ptr + pid_r * tl.num_programs(1) + pid_c, tl.max(tl.max(tl.abs(xr), axis=1), axis=0).to(tl.float32))
     q = tl.clamp(xr.to(tl.float32) * scale, -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
-    tl.store(q_ptr + offs_r.to(tl.int64)[:, None] * C + offs_c[None, :], q)
-    tl.store(qt_ptr + offs_c.to(tl.int64)[:, None] * R + offs_r[None, :], tl.trans(q))
+    if RS != 0:  # sign scheme, row copy: hash of row m XOR sigma(n // 128)
+        if RS & 1:
+            fr = _nb_hash_bit(offs_r, kr)[:, None]
+        else:
+            fr = tl.zeros([BR, 1], dtype=tl.int32)
+        if RS & 2:
+            fr = fr ^ ((offs_c // 128) & 1)[None, :]
+        tl.store(q_ptr + offs_r.to(tl.int64)[:, None] * C + offs_c[None, :], _nb_sign8(q, fr))
+    else:
+        tl.store(q_ptr + offs_r.to(tl.int64)[:, None] * C + offs_c[None, :], q)
+    if TS != 0:  # sign scheme, transposed copy (row n of qT): hash of n XOR sigma(m // 128)
+        if TS & 1:
+            ft = _nb_hash_bit(offs_c, kt)[None, :]
+        else:
+            ft = tl.zeros([1, BC], dtype=tl.int32)
+        if TS & 2:
+            ft = ft ^ ((offs_r // 128) & 1)[:, None]
+        tl.store(qt_ptr + offs_c.to(tl.int64)[:, None] * R + offs_r[None, :], tl.trans(_nb_sign8(q, ft)))
+    else:
+        tl.store(qt_ptr + offs_c.to(tl.int64)[:, None] * R + offs_r[None, :], tl.trans(q))
     # this program's share of both constant planes (PB bytes each, as int32 words)
     pid = pid_r * tl.num_programs(1) + pid_c
     po = pid.to(tl.int64) * (PB // 4) + tl.arange(0, PB // 4)
@@ -109,9 +149,10 @@ def tw_amax(x: torch.Tensor, amax: torch.Tensor = None) -> torch.Tensor:
 
 
 def tw_quant_dual(x: torch.Tensor, amax: torch.Tensor = None, amax_out: torch.Tensor = None,
-                  dtype=torch.float8_e4m3fn, pad_to=None):
+                  dtype=torch.float8_e4m3fn, pad_to=None, nb=None):
     """x [R, C] contiguous; R, C % 128 == 0. See the module docstring.
-    pad_to=(Rp, Cp): quantize x as if zero-padded to [Rp, Cp] (outputs have the padded shape; no padded copy)."""
+    pad_to=(Rp, Cp): quantize x as if zero-padded to [Rp, Cp] (outputs have the padded shape; no padded copy).
+    nb: sign-scheme producer signs dict(kr, kt, rs, ts) (scheme2.mxq_nb); None / rs = ts = 0: unsigned."""
     assert x.dim() == 2 and x.is_contiguous() and dtype == torch.float8_e4m3fn
     RV, CV = x.shape
     R, C = pad_to if pad_to is not None else x.shape
@@ -128,9 +169,10 @@ def tw_quant_dual(x: torch.Tensor, amax: torch.Tensor = None, amax_out: torch.Te
     PB = BR * BC // 32
     grid = (R // BR, C // BC)
     part = torch.empty(grid[0] * grid[1], dtype=torch.float32, device=x.device) if amax_out is not None else amax
+    sk = dict(kr=nb["kr"], kt=nb["kt"], RS=nb["rs"], TS=nb["ts"]) if nb and (nb["rs"] or nb["ts"]) else {}
     _tw_quant_dual_kernel[grid](
         x, q, qt, p, pt, amax, part, sinv, R, C, RV, CV,
-        BR=BR, BC=BC, PB=PB, FUSE_AMAX=amax_out is not None, PAD=(R, C) != (RV, CV), num_warps=NW,
+        BR=BR, BC=BC, PB=PB, FUSE_AMAX=amax_out is not None, PAD=(R, C) != (RV, CV), num_warps=NW, **sk,
     )
     if amax_out is not None:  # this tensor's amax (for the next step's delayed scale), no zeroing needed
         _max_reduce_kernel[(1,)](part, amax_out, part.numel(), BLOCK=4096, num_warps=8)
