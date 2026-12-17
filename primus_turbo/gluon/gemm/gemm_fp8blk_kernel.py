@@ -1392,6 +1392,7 @@ def dsv4up_gemm_kernel(
     NB_TS: gl.constexpr = 0,  # Scheme 4: 1 = random sign per program tile, loop-versioned in-kernel Scheme 1
     NB_XS: gl.constexpr = 0,  # A XOR site: 0 = load stage (default), 1 = compute stage (perf comparison)
 ):
+    gl.static_assert(not (NB_ALT or NB_TS) or NUMBUG_CNEG, "sign scheme: NB_ALT / NB_TS need the C-neg compile")
     pid_m, pid_n = _get_xcd_swizzled_pids(M, N, BLOCK_M, BLOCK_N, GRID_MN, 8, GROUP_M)
     _gemm_tile(
         pid_m,
@@ -1482,6 +1483,7 @@ def dsv4up_split_kernel(
     NB_XS: gl.constexpr = 0,  # A XOR site: 0 = load stage (default), 1 = compute stage (perf comparison)
 ):
     # dsv4up_gemm_kernel (same tile order and main loop) whose C is split into two outputs, see _store_split.
+    gl.static_assert(not (NB_ALT or NB_TS) or NUMBUG_CNEG, "sign scheme: NB_ALT / NB_TS need the C-neg compile")
     pid_m, pid_n = _get_xcd_swizzled_pids(M, N, BLOCK_M, BLOCK_N, GRID_MN, 8, GROUP_M)
     _gemm_tile(
         pid_m,
