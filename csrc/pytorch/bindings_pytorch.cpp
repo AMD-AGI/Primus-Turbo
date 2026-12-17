@@ -9,6 +9,7 @@
 #include "extensions.h"
 #include "zero_collective/zero_collective.hpp"
 #include "zero_ep/zero_ep.hpp"
+#include "zero_gemm/zero_gemm.hpp"
 
 namespace primus_turbo::pytorch {
 
@@ -468,6 +469,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     zero_collective_module.def("join_call", &zero_collective::join_call, pybind11::arg("posters"),
                                pybind11::arg("epoch_word"), pybind11::arg("epoch_floor"),
                                pybind11::arg("counters"), pybind11::arg("counts"));
+
+    // ********* Zero GEMM *********
+    auto zero_gemm_module =
+        m.def_submodule("zero_gemm", "Zero GEMM tile: plain and weight-gradient GEMMs");
+    zero_gemm_module.def("gemm_tiles", &zero_gemm::gemm_tiles);
+    zero_gemm_module.def("gemm", &zero_gemm::gemm, pybind11::arg("a"), pybind11::arg("b"),
+                         pybind11::arg("c"), pybind11::arg("tile"));
+    zero_gemm_module.def("gemm_wgrad", &zero_gemm::gemm_wgrad, pybind11::arg("a"),
+                         pybind11::arg("b"), pybind11::arg("dw"), pybind11::arg("split"),
+                         pybind11::arg("workspace"), pybind11::arg("counters"),
+                         pybind11::arg("segments") = std::vector<int64_t>{});
 #endif
 
     // ********* Runtime *********
