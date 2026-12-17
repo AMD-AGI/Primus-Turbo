@@ -802,6 +802,8 @@ def test_megatron_pattern_claims_nothing_when_a_parameter_is_refused(monkeypatch
 OVERWRITE_MIXES = [
     pytest.param((True, False, False), id="w1"),
     pytest.param((False, True, True), id="b1_w2"),
+    pytest.param((False, True, False), id="b1"),  # b1 and w2 alone: an order swap of the two is caught
+    pytest.param((False, False, True), id="w2"),
     pytest.param((True, True, True), id="all"),
     pytest.param((False, False, False), id="none"),
 ]
@@ -1353,11 +1355,9 @@ MIXED_MODES = [
         (_OVERWRITE, _ACCUMULATE, _ACCUMULATE), (BF16, BF16, torch.float32), True, id="w1_stored_switch_on"
     ),
     pytest.param(
-        (_ACCUMULATE, _OVERWRITE, _OVERWRITE),
-        (torch.float32, BF16, BF16),
-        False,
-        id="b1_w2_stored_switch_off",
+        (_ACCUMULATE, _OVERWRITE, _ACCUMULATE), (torch.float32, BF16, BF16), False, id="b1_stored_switch_off"
     ),
+    pytest.param((_ACCUMULATE, _ACCUMULATE, _OVERWRITE), (BF16, BF16, BF16), True, id="w2_stored_switch_on"),
 ]
 
 
