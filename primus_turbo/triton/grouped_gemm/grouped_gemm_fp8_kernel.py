@@ -2244,6 +2244,7 @@ def _grouped_mxfp8_persistent_gemm_kernel(
     NB_OPS: tl.constexpr = 1,  # 1: XOR the operand signs in-kernel; 0: operands arrive signed (producer-fused)
     nb_seed_ptr=None,  # Scheme 4 (NB_TS): int32 device seed, XORed into nb_key_a (graph replays read the new value)
     NB_TS: tl.constexpr = 0,  # Scheme 4: random sign sigma per output tile (group, tile m, tile n); in-kernel alternation
+    NB_XPOST: tl.constexpr = 0,  # Scheme 4: the A sign XOR is inserted after A's LDS read by a TTGIR hook (nb_xpost.py)
 ):
     pid = tl.program_id(0)
     if NUM_XCDS != 1:
@@ -2334,7 +2335,8 @@ def _grouped_mxfp8_persistent_gemm_kernel(
             a = tl.load(tl.multiple_of(A_BASE, (1, 16)), cache_modifier=CACHE_MODIFIER)  # (BM, BK)
             b = tl.load(tl.multiple_of(B_BASE, (16, 1)), cache_modifier=CACHE_MODIFIER)  # (BK, BN)
             if NB_TS:
-                a = _nb_xor8(a, (ki & 1) ^ nb_sg)
+                if not NB_XPOST:  # NB_XPOST: A stays unsigned here (direct-to-LDS async copy); the XOR follows the LDS read
+                    a = _nb_xor8(a, (ki & 1) ^ nb_sg)
             elif NB_OPS and NB_ALT:
                 a = _nb_xor8(a, (nb_ra ^ (ki & 1))[:, None])
             elif NB_OPS and NB_ROWS:

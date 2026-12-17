@@ -56,6 +56,9 @@ GRAN = os.environ.get("NUMBUG_S4_GRAN", "tile")
 if GRAN not in ("tile", "call", "step"):
     raise ValueError(f"NUMBUG_S4_GRAN={GRAN!r}: expected tile, call or step")
 TS_MODE = 1 if GRAN == "tile" else 3
+# NUMBUG_S4_XPOST=1: the grouped persistent Scheme 4 kernel leaves A unsigned at its global load (A keeps the
+# direct-to-LDS async copy) and a TTGIR hook XORs A's dot-operand fragment after the LDS read (bit-identical).
+XPOST = os.environ.get("NUMBUG_S4_XPOST", "0").lower() in ("1", "a", "b")  # Scheme 4 (ts) launches only; b: on B
 GROUPED_ROWS = DENSE_ROWS
 GROUPED_ALT = DENSE_ALT
 P = 128                              # alternation period = K of one v_wmma_scale_f32_16x16x128_f8f6f4
@@ -1273,6 +1276,11 @@ def fused_kernel_args(name, K=None, beta_is_one=False):
         if TILE:
             _s4_launch(name)
         kw.update(NB_TS=1, nb_seed_ptr=dseed(torch.device("cuda", torch.cuda.current_device())))
+        if XPOST and name == "_grouped_mxfp8_persistent_gemm_kernel":
+            from primus_turbo import triton_stage_hooks
+
+            assert any(k.startswith("nb_xpost_v1") for k in triton_stage_hooks._TTGIR), "NB_XPOST=1 needs the nb_xpost hook"
+            kw["NB_XPOST"] = 1
     if name == "_grouped_mxfp8_persistent_gemm_kernel":
         kw["nb_glob"] = f["glob"]
     else:
@@ -1480,6 +1488,11 @@ if DENSE_ALT or os.environ.get("NUMBUG_CNEG_HOOK", "0") == "1":
     _tsh.register_amdgcn("numbug_asm_tap", _asm_tap)
     if os.environ.get("NUMBUG_I8XOR_I32", "1") == "1":
         _tsh.register_llir("numbug_i8xor_i32_v1", _i8xor_i32)
+
+if XPOST:  # independent of the C-neg hook: an NB_XPOST=1 compile without this hook would leave A unsigned
+    from primus_turbo.triton.grouped_gemm import nb_xpost as _nb_xpost
+
+    _nb_xpost.install()
 
 
 # ------------------------------------------------------------------ in-situ accuracy probe (live training tensors)
