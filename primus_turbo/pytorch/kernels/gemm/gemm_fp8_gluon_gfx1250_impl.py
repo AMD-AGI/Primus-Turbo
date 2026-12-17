@@ -137,15 +137,16 @@ def gemm_nt(a, b, a_packed, b_packed, out_dtype=None, out=None, accumulate=False
         with _s2.raw():
             res = _gemm_nt_raw(a, b, a_packed, b_packed, out_dtype, out=out, accumulate=accumulate)
     else:
-        if small_tile_of(M, N, K, accumulate):
-            assert _s2.acc_mode(accumulate) != 2, "numbug schemes: dsv4s has no accumulate=2 epilogue"
+        if small_tile_of(M, N, K, accumulate) and _s2.acc_mode(accumulate) == 2:
+            raise ValueError("numbug sign schemes: dsv4s has no accumulate=2 epilogue")
         c = _s2.next_call()
         _pre = _s2.PRESIGNED[0]  # probe: signs a / b carry (fused S3 producer tags; consumed by dense_gemm)
         _s2.reg_call(c, t)  # weight-key policy (NUMBUG_S3_WKEY=step)
         _s2.record("dense", t, be, M, N, K, _s2.DENSE_ROWS, _s2.DENSE_ALT, c, M, N, a.device,
                    layer=layer, gemm=gname)
         if _s2.INJ != 0.0:  # optional output perturbation (sensitivity tests, s3 only), in fp32 before the output cast
-            assert not accumulate, "numbug NUMBUG_INJECT: no beta-1 accumulate (PRIMUS_TURBO_MXFP8_WGRAD_FUSE=0)"
+            if accumulate:
+                raise ValueError("numbug NUMBUG_INJECT: no beta-1 accumulate (PRIMUS_TURBO_MXFP8_WGRAD_FUSE=0)")
             res = _s2.dense_gemm_inj(_gemm_nt_raw, a, b, a_packed, b_packed, out_dtype, c, t, gname, out=out)
         else:
             res = _s2.dense_gemm(_gemm_nt_raw, a, b, a_packed, b_packed, out_dtype, c, out=out,
@@ -190,9 +191,10 @@ def gemm_nt_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=False):
         _s2.record("dense", t, be, M, N, K, False, False, layer=layer, gemm=gname)
         with _s2.raw():
             return _gemm_nt_split_raw(a, b, a_packed, b_packed, out0, out1, axis, accumulate=accumulate)
-    assert _s2.INJ == 0.0, "numbug NUMBUG_INJECT: split-output GEMMs not supported (unset PRIMUS_TURBO_FP8_PAD_SPLIT)"
-    if _split_tile(a, b, out0, axis, accumulate):
-        assert _s2.acc_mode(accumulate) != 2, "numbug schemes: dsv4s has no accumulate=2 epilogue"
+    if _s2.INJ != 0.0:
+        raise ValueError("numbug NUMBUG_INJECT: split-output GEMMs not supported (unset PRIMUS_TURBO_FP8_PAD_SPLIT)")
+    if _split_tile(a, b, out0, axis, accumulate) and _s2.acc_mode(accumulate) == 2:
+        raise ValueError("numbug sign schemes: dsv4s has no accumulate=2 epilogue")
     c = _s2.next_call()
     _s2.reg_call(c, t)
     _s2.record("dense", t, be, M, N, K, _s2.DENSE_ROWS, _s2.DENSE_ALT, c, M, N, a.device, layer=layer, gemm=gname)

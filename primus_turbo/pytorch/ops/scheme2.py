@@ -41,7 +41,8 @@ import triton
 import triton.language as tl
 
 SCHEME = os.environ.get("NUMBUG_SCHEME", "s2" if os.environ.get("NUMBUG_S2", "0") == "1" else "")
-assert SCHEME in ("", "s1", "s2", "s3", "s4"), SCHEME
+if SCHEME not in ("", "s1", "s2", "s3", "s4"):  # explicit raises (not assert) throughout: python -O keeps them
+    raise ValueError(f"NUMBUG_SCHEME={SCHEME!r}: expected s1, s2, s3 or s4 (lower case), or unset for plain")
 ON = SCHEME != ""
 DENSE_ROWS = SCHEME in ("s2", "s3")  # random row signs r_m, r_n
 DENSE_ALT = SCHEME in ("s1", "s3", "s4")   # sigma(k//128) on A + C-neg on every WMMA
@@ -61,7 +62,8 @@ M32 = 0xFFFFFFFF
 # that arrive unsigned inside the GEMM instead (slow: spills). Bit-identical to the unfused path; the unfused path stays the reference (NUMBUG_S3_FUSED unset).
 FUSED = os.environ.get("NUMBUG_S3_FUSED", "0") == "1" or TILE  # Scheme 4 exists only in the kernels
 INKERNEL = os.environ.get("NUMBUG_S3_INKERNEL", "0") == "1"  # fused: sign un-presigned operands inside the GEMM (slow)
-assert not FUSED or SCHEME in ("s1", "s2", "s3", "s4"), "NUMBUG_S3_FUSED needs NUMBUG_SCHEME=s1|s2|s3|s4"
+if FUSED and SCHEME not in ("s1", "s2", "s3", "s4"):
+    raise ValueError("NUMBUG_S3_FUSED=1 needs NUMBUG_SCHEME=s1|s2|s3|s4")
 
 
 def producer() -> bool:
@@ -86,19 +88,23 @@ GAMMA = {}
 if INJ != 0.0:
     import json as _json
 
-    assert SCHEME == "s3", f"NUMBUG_INJECT needs NUMBUG_SCHEME=s3 (got {SCHEME!r})"
+    if SCHEME != "s3":
+        raise ValueError(f"NUMBUG_INJECT needs NUMBUG_SCHEME=s3 (got {SCHEME!r})")
     with open(os.environ["NUMBUG_INJECT_GAMMA"]) as _f:
         GAMMA = {g: {p: float(v) for p, v in d.items()} for g, d in _json.load(_f).items() if g in ("qkv", "proj", "fc1", "fc2")}
     for _g in ("qkv", "proj", "fc1", "fc2"):
         for _p in ("fwd", "dgrad", "wgrad"):
-            assert _p in GAMMA.get(_g, {}), ("gamma missing", _g, _p)
+            if _p not in GAMMA.get(_g, {}):
+                raise ValueError(f"NUMBUG_INJECT_GAMMA: gamma missing for {_g} / {_p}")
     print(f"[numbug] INJECT k={INJ} gamma={GAMMA}", flush=True)
 INJ_STATS = {"calls": 0}
 
 
 def abs8(x8: torch.Tensor) -> torch.Tensor:
     """New tensor: FP8 x8 with every sign bit cleared (AND 0x7F per byte; exact |x|)."""
-    assert x8.element_size() == 1 and x8.is_contiguous(), (x8.dtype, x8.shape, x8.stride())
+    if not (x8.element_size() == 1 and x8.is_contiguous()):
+        raise RuntimeError(f"numbug abs8: needs a contiguous 1-byte tensor, got {x8.dtype} {tuple(x8.shape)} "
+                           f"{tuple(x8.stride())}")
     return (x8.view(torch.uint8) & 0x7F).view(x8.dtype)
 
 
@@ -123,7 +129,9 @@ def _inj_sr_kernel(out_ptr, abs_ptr, n, alpha, key, BLOCK: tl.constexpr):
 
 def inject_(out: torch.Tensor, ab: torch.Tensor, gname: str, gtype: str) -> torch.Tensor:
     """out (bf16) <- SR(out + perturbation(k, gamma, ab)), in place; ab in the same shape / dtype as out."""
-    assert out.dtype == torch.bfloat16 and ab.dtype == torch.bfloat16 and out.shape == ab.shape, (out.dtype, ab.dtype, out.shape, ab.shape)
+    if not (out.dtype == torch.bfloat16 and ab.dtype == torch.bfloat16 and out.shape == ab.shape):
+        raise RuntimeError(f"numbug inject_: needs two bf16 tensors of one shape, got {out.dtype} {tuple(out.shape)} / "
+                           f"{ab.dtype} {tuple(ab.shape)}")
     c = _state["icall"]
     _state["icall"] = c + 1
     k = (zlib.crc32(f"{SEED}/{_state['it']}/{c}/inject".encode()) * 0x9E3779B1) & M32
@@ -359,11 +367,25 @@ class raw:
         _inside[0] -= 1
 
 
+_GUARD_HINT = {  # why an entry is not instrumented (error message only)
+    "gemm_fp8_impl": "hipBLASLt / generic FP8 GEMM (dense E5M2 / HYBRID formats, shapes dsv4up does not take, "
+                     "block-FP8 g90)",
+    "gemm_fp8_accum_impl": "hipBLASLt / generic FP8 GEMM with accumulate (dense E5M2 / HYBRID formats, shapes "
+                           "dsv4up does not take, block-FP8 g90)",
+    "flydsl_gemm_nt": "FlyDSL dense FP8 GEMM",
+    "gemm_fp8_block_concat_n": "block-FP8 (1x128 / 128x128) concat GEMM",
+}
+
+
 def guard(name, always=False):
     """always=True: this entry point is never part of an instrumented path (raise whenever COUNT)."""
     if COUNT and (always or _inside[0] == 0):
+        why = _GUARD_HINT.get(name)
         raise RuntimeError(f"numbug: FP8 GEMM entry '{name}' reached outside the instrumented wrappers "
-                           f"(scheme {SCHEME or 'plain'})")
+                           f"(scheme {SCHEME or 'plain'})"
+                           + (f": {why} is not instrumented; under a sign scheme the dense FP8 GEMMs must run on "
+                              "dsv4up / dsv4s (E4M3, MXFP8 or tensorwise) and the grouped ones on the Triton MXFP8 "
+                              "kernels" if why else ""))
 
 
 _type = {"t": None, "backend": None}
@@ -439,12 +461,12 @@ def nanchk_quant(where, x, x8, sc):
 
 def record(kind, gtype, backend, M, N, K, rows, alt, call=None, nA=None, nB=None, dev=None, layer=None, gemm=None):
     """kind dense|grouped; rows / alt: scheme pieces applied; nA / nB: sign-vector lengths (must be M / N)."""
-    if rows:
-        assert nA == M and nB == N, ("sign vector length != M / N", kind, gtype, nA, nB, M, N, K)
+    if rows and not (nA == M and nB == N):
+        raise RuntimeError(f"numbug record: {kind} {gtype} sign vector lengths {nA} / {nB} != M / N = {M} / {N}")
     want_rows = DENSE_ROWS if kind == "dense" else GROUPED_ROWS
     want_alt = DENSE_ALT if kind == "dense" else GROUPED_ALT
     if alt:
-        assert int(K) % P == 0, ("alternation needs K % 128 == 0", kind, gtype, K)
+        need_k128(K, f"{kind} {gtype} GEMM")
     if COUNT and (bool(rows) != want_rows or bool(alt) != want_alt):
         raise RuntimeError(f"numbug: {kind} {gtype} GEMM ran with rows={rows} alt={alt}, scheme {SCHEME} wants "
                            f"rows={want_rows} alt={want_alt}")
@@ -605,10 +627,13 @@ def flip_rows(x8: torch.Tensor, k: int, row_dim: int, row_map=None, rows=True, a
     """New tensor: FP8 x8 ([R, C] with row_dim 0, or [G, N, C] with row_dim 1) with the sign bit flipped on every
     row whose hash bit is 1 (rows=True) XOR on every column in an odd 128-block (alt=True).
     row_map (int32 [R], optional, 2D only): hash index per row, -1 = no row flip."""
-    assert x8.element_size() == 1 and x8.is_contiguous(), (x8.dtype, x8.shape, x8.stride())
+    if not (x8.element_size() == 1 and x8.is_contiguous()):
+        raise RuntimeError(f"numbug flip_rows: needs a contiguous 1-byte tensor, got {x8.dtype} {tuple(x8.shape)} "
+                           f"{tuple(x8.stride())}")
     C = x8.shape[-1]
     nr = x8.shape[row_dim]
-    assert (x8.dim() == 2 and row_dim == 0) or (x8.dim() == 3 and row_dim == 1), (x8.shape, row_dim)
+    if not ((x8.dim() == 2 and row_dim == 0) or (x8.dim() == 3 and row_dim == 1)):
+        raise RuntimeError(f"numbug flip_rows: unsupported shape {tuple(x8.shape)} / row_dim {row_dim}")
     y = torch.empty_like(x8)
     if C % 4 == 0:
         xv, yv, mv, w = x8.view(torch.int32).view(-1, C // 4), y.view(torch.int32).view(-1, C // 4), -0x7F7F7F80, 4
@@ -624,21 +649,26 @@ def unsign_(out: torch.Tensor, k_rows: int, k_cols: int, rows=True, glob=0, gglo
     """out[..., m, n] *= glob_sign * r_m r_n in place (sign-bit XOR, exact). out [M, N] (row stride arbitrary,
     unit column stride) or contiguous [G, M, N] (same r_m / r_n for every g). row0 / col0 (2D only): out is the
     block of a larger GEMM output starting at row row0, column col0 (hash indices m + row0, n + col0)."""
-    assert (row0 == 0 and col0 == 0) or out.dim() == 2, (row0, col0, out.shape)
+    if not ((row0 == 0 and col0 == 0) or out.dim() == 2):
+        raise RuntimeError(f"numbug unsign_: row0 / col0 = {row0} / {col0} need a 2D output, got {tuple(out.shape)}")
     if NEG_NO_UNSIGN:
         return out
-    assert out.element_size() in (2, 4) and out.stride(-1) == 1, (out.dtype, out.stride())
+    if not (out.element_size() in (2, 4) and out.stride(-1) == 1):
+        raise RuntimeError(f"numbug unsign_: needs a 16 / 32-bit output with unit column stride, got {out.dtype} "
+                           f"{tuple(out.stride())}")
     it = torch.int16 if out.element_size() == 2 else torch.int32
     mv = -0x8000 if out.element_size() == 2 else -0x80000000
     if out.dim() == 3:
-        assert out.is_contiguous()
+        if not out.is_contiguous():
+            raise RuntimeError("numbug unsign_: a 3D output must be contiguous")
         o2 = out.view(it).view(-1, out.shape[-1])
         nr = out.shape[1]
     else:
         o2 = out.view(it)
         nr = out.shape[0]
-    if gglob is not None:
-        assert out.dim() == 3 and gglob.numel() == out.shape[0] and gglob.dtype == torch.int32
+    if gglob is not None and not (out.dim() == 3 and gglob.numel() == out.shape[0] and gglob.dtype == torch.int32):
+        raise RuntimeError(f"numbug unsign_: per-group signs need a 3D output and int32 [G], got {tuple(out.shape)} / "
+                           f"{gglob.dtype} {tuple(gglob.shape)}")
     if o2.numel() and (rows or glob or gglob is not None):
         _launch(o2, o2, nr, k_rows, k_cols, mv, rows, rows, glob=glob, gglob=gglob, row0=row0, col0=col0)
     return out
@@ -679,7 +709,7 @@ def dense_unsign_(res, c, K, rows=None, alt=None, row0=0, col0=0):
     alt = DENSE_ALT if alt is None else alt
     glob = 0
     if alt:
-        assert K % P == 0, K
+        need_k128(K, "dense output sign")
         glob = 0 if NEG_NO_EPI_SIGN else (K // P - 1) & 1
     return unsign_(res, key(c, "A"), key(c, "B"), rows=rows, glob=glob, row0=row0, col0=col0)
 
@@ -690,18 +720,26 @@ def i32(k: int) -> int:
     return k - (1 << 32) if k >= (1 << 31) else k
 
 
+def need_k128(K, what):
+    """Scheme 1 alternation / Scheme 4 tile sign run over whole 128-K blocks: raise unless K % 128 == 0."""
+    if int(K) % P:
+        raise ValueError(f"numbug sign scheme {SCHEME or '(kernel test)'}: {what} needs K % {P} == 0, got K = {K}")
+
+
 def dense_nb(c, K, rows, alt, ts=False, dev=None):
     """Kernel arguments of the fused dense signs for call c (same keys / bits as dense_flip_a / _b / dense_unsign_).
     ts: Scheme 4 tile sign (in-kernel alternation, NB_OPS=1; seed of device dev)."""
     glob = 0
     if alt:
-        assert K % P == 0, K
+        need_k128(K, "dense fused signs")
         glob = 0 if NEG_NO_EPI_SIGN else (K // P - 1) & 1
     out = (not NEG_NO_UNSIGN) and bool(rows or glob or ts)
     nb = dict(nb_key_a=i32(key(c, "A")), nb_key_b=i32(key(c, "B")), nb_glob=int(glob), NB_ROWS=int(bool(rows)),
               NB_ALT=int(bool(alt)), NB_OUT=int(out))
     if ts:
-        assert alt and not rows, "Scheme 4: Scheme 1 + tile sign"
+        if not alt or rows:
+            raise RuntimeError(f"numbug Scheme 4 = Scheme 1 + tile sign: needs alt and no row signs (alt={alt}, "
+                               f"rows={rows})")
         nb.update(NB_TS=1, NB_OPS=1, nb_seed_ptr=dseed(dev))
     return nb
 
@@ -716,10 +754,12 @@ def acc_add_(out, prod, mode):
     """out <- out + prod with the rounding of the kernel's beta-1 epilogue (reference of the fused epilogue): mode 1:
     prod fp32, out + prod in fp32, one rounding into out's dtype; mode 2: prod already rounded to out's dtype."""
     if mode == 2 or out.dtype == torch.float32:
-        assert prod.dtype == (out.dtype if mode == 2 else torch.float32), (mode, out.dtype, prod.dtype)
+        if prod.dtype != (out.dtype if mode == 2 else torch.float32):
+            raise RuntimeError(f"numbug acc_add_: mode {mode}, out {out.dtype}: product dtype {prod.dtype}")
         out.add_(prod)
     else:
-        assert mode == 1 and prod.dtype == torch.float32, (mode, prod.dtype)
+        if not (mode == 1 and prod.dtype == torch.float32):
+            raise RuntimeError(f"numbug acc_add_: mode {mode}, out {out.dtype}: product dtype {prod.dtype}")
         out.copy_(out.float().add_(prod))
     return out
 
@@ -750,7 +790,8 @@ def dense_gemm(raw_fn, a, b, ap, bp, out_dtype, c, rows=None, alt=None, out=None
     alt = DENSE_ALT if alt is None else alt
     fused = FUSED if fused is None else fused
     mode = acc_mode(accumulate)
-    assert not mode or out is not None, "accumulate needs out"
+    if mode and out is None:
+        raise ValueError("numbug dense_gemm: accumulate needs out")
     if fused:
         rows = DENSE_ROWS if rows is None else rows
         if not (rows or alt):
@@ -764,7 +805,9 @@ def dense_gemm(raw_fn, a, b, ap, bp, out_dtype, c, rows=None, alt=None, out=None
         finally:
             CNEG_NOW = False
         return res
-    assert not TILE, "Scheme 4 runs in the GEMM main loop only (no unfused path)"
+    if TILE:
+        raise RuntimeError("numbug: Scheme 4 has no unfused path (it runs in the GEMM main loop only); this call asked "
+                           "for fused=False")
     CNEG_NOW = bool(alt)
     try:
         with raw():
@@ -800,7 +843,9 @@ def dense_gemm_split(raw_fn, a, b, ap, bp, out0, out1, axis, c, rows=None, alt=N
                 return raw_fn(a, b, ap, bp, out0, out1, axis, accumulate=accumulate, nb=nb)
         finally:
             CNEG_NOW = False
-    assert not TILE, "Scheme 4 runs in the GEMM main loop only (no unfused path)"
+    if TILE:
+        raise RuntimeError("numbug: Scheme 4 has no unfused path (it runs in the GEMM main loop only); this call asked "
+                           "for fused=False")
     s0 = out0.shape[1] if axis == "n" else out0.shape[0]
     CNEG_NOW = bool(alt)
     try:
@@ -830,7 +875,7 @@ KERNEL_HIT = []  # names appended by the instrumented Triton grouped launchers
 
 def epi_glob(K):
     """Output sign bit of Scheme 1 for a chain of K // 128 WMMAs: (-1)^(nb - 1)."""
-    assert K % P == 0, K
+    need_k128(K, "grouped output sign")
     return 0 if NEG_NO_EPI_SIGN else (K // P - 1) & 1
 
 
@@ -854,7 +899,9 @@ def grouped_nb(kc_a, kc_b, rows, alt, glob=0, gglob=False, ops=1, ts=None, xb=No
     ts = TILE if ts is None else bool(ts)
     xb = ts if xb is None else bool(xb)
     if ts:
-        assert alt and not rows, "Scheme 4: Scheme 1 + tile sign"
+        if not alt or rows:
+            raise RuntimeError(f"numbug Scheme 4 = Scheme 1 + tile sign: needs alt and no row signs (alt={alt}, "
+                               f"rows={rows})")
         ops = 1
     gg = bool(gglob) and bool(alt) and not NEG_NO_EPI_SIGN
     out = (not NEG_NO_UNSIGN) and bool(rows or glob or gg or ts)
@@ -1061,9 +1108,12 @@ def fused_kernel_args(name, K=None, beta_is_one=False):
     if f is None:
         return {}
     FUSE_NOW[0] = None  # exactly one launch per wrapped call
-    assert not beta_is_one, "numbug fused signs: no beta-1 epilogue"
+    if beta_is_one:  # the variable-K kernel would add the old C before the output sign: P + sign * C_old
+        raise ValueError(f"numbug sign scheme {SCHEME or '(kernel test)'}: {name} with beta = 1 (accumulate into the "
+                         "output, e.g. fused MoE wgrad accumulation into main_grad) is not supported; turn the "
+                         "wgrad accumulation fusion off")
     if f["alt"] and K is not None:
-        assert K % P == 0, K
+        need_k128(K, name)
     kw = dict(nb_key_a=f["ka"], nb_key_b=f["kb"], NB_ROWS=int(f["rows"]), NB_ALT=int(f["alt"]), NB_OUT=int(f["out"]),
               NB_OPS=int(f.get("ops", 1)))
     if f.get("ts"):  # Scheme 4: tile sign under key ^ device seed
@@ -1071,8 +1121,10 @@ def fused_kernel_args(name, K=None, beta_is_one=False):
     if name == "_grouped_mxfp8_persistent_gemm_kernel":
         kw["nb_glob"] = f["glob"]
     else:
-        assert name == "_grouped_mxfp8_variable_k_gemm_kernel", name
-        assert f["glob"] == 0
+        if name != "_grouped_mxfp8_variable_k_gemm_kernel":
+            raise RuntimeError(f"numbug fused_kernel_args: unknown kernel {name!r}")
+        if f["glob"] != 0:
+            raise RuntimeError("numbug fused_kernel_args: the variable-K wgrad takes per-group signs, not glob")
         kw["NB_GGLOB"] = int(f["gglob"])
         if f.get("xb"):  # K-block signs on the RHS tile (bit-identical)
             kw["NB_XB"] = 1

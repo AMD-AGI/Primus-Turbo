@@ -164,7 +164,8 @@ class PaddedFP8GemmFunction(torch.autograd.Function):
             _s2.PRESIGNED[0] = _nbt[0]
         out_p = g.gemm_nt(a_row, wq, a_sc, w_sc, out_dtype)
         ctx.nb_wpos = _s2._state.get("last_wpos")  # forward position (weight-key policy)
-        assert _s2.PRESIGNED[0] is None
+        if _s2.PRESIGNED[0] is not None:
+            raise RuntimeError("numbug fused S3: fwd presigned operands not consumed")
         ctx.nb_tags = _nbt[1] if _nbt is not None else None
         ctx.save_for_backward(a_t, a_tsc, wt, wt_sc)
         ctx.mode, ctx.dims, ctx.out_dtype, ctx.config = mode, (M, N, K, Np, Kp), out_dtype, config
@@ -211,7 +212,8 @@ class PaddedFP8GemmFunction(torch.autograd.Function):
             grad_a = g.gemm_nt(*dg, ctx.out_dtype)
             if Kp != K:
                 grad_a = grad_a[:, :K] if (_VIEW and not ctx.split) else grad_a[:, :K].contiguous()
-        assert _s2.PRESIGNED[0] is None, "numbug fused S3: dgrad presigned operands not consumed"
+        if _s2.PRESIGNED[0] is not None:
+            raise RuntimeError("numbug fused S3: dgrad presigned operands not consumed")
         del dg  # the row-quantized grad (M x Np fp8) is dead before the wgrad GEMM
         padded_w = (Np, Kp) != (N, K)
         _s2.set_type("wgrad", "dense_pad")
@@ -236,7 +238,8 @@ class PaddedFP8GemmFunction(torch.autograd.Function):
             grad_b = g.gemm_nt(*wg, ctx.out_dtype)
             if padded_w:
                 grad_b = grad_b[:N, :K].contiguous()
-        assert _s2.PRESIGNED[0] is None, "numbug fused S3: wgrad presigned operands not consumed"
+        if _s2.PRESIGNED[0] is not None:
+            raise RuntimeError("numbug fused S3: wgrad presigned operands not consumed")
         return grad_a, grad_b, None, None, None, None
 
 

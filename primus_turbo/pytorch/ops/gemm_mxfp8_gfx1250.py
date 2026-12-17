@@ -123,7 +123,8 @@ class MXFP8GemmGfx1250Function(torch.autograd.Function):
         if _nbt is not None:
             _s2.PRESIGNED[0] = _nbt[0]
         out = g.gemm_nt(a_row, w, a_sc, w_sc, out_dtype)
-        assert _s2.PRESIGNED[0] is None, "numbug fused S3: fwd presigned operands not consumed"
+        if _s2.PRESIGNED[0] is not None:
+            raise RuntimeError("numbug fused S3: fwd presigned operands not consumed")
         ctx.nb_tags = _nbt[1] if _nbt is not None else None
         ctx.save_for_backward(a_t, a_tsc, wt, wt_sc)
         ctx.out_dtype, ctx.config = out_dtype, config
@@ -153,7 +154,8 @@ class MXFP8GemmGfx1250Function(torch.autograd.Function):
         _s2.set_type("dgrad", "dense_mx")
         _s2.PRESIGNED[0] = _pre_d
         grad_a = g.gemm_nt(g_row, wt, g_sc, wt_sc, ctx.out_dtype)
-        assert _s2.PRESIGNED[0] is None, "numbug fused S3: dgrad presigned operands not consumed"
+        if _s2.PRESIGNED[0] is not None:
+            raise RuntimeError("numbug fused S3: dgrad presigned operands not consumed")
         _s2.set_type("wgrad", "dense_mx")
         _s2.PRESIGNED[0] = _pre_w  # consumed by the one wgrad gemm_nt below
         if ctx.fuse_bgrad_accum:
@@ -168,5 +170,6 @@ class MXFP8GemmGfx1250Function(torch.autograd.Function):
             grad_b = _get_dummy_wgrad(list(mg.shape), ctx.out_dtype)
         else:
             grad_b = g.gemm_nt(g_t, a_t, g_tsc, a_tsc, ctx.out_dtype)
-        assert _s2.PRESIGNED[0] is None, "numbug fused S3: wgrad presigned operands not consumed"
+        if _s2.PRESIGNED[0] is not None:
+            raise RuntimeError("numbug fused S3: wgrad presigned operands not consumed")
         return grad_a, grad_b, None, None, None

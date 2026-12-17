@@ -113,7 +113,9 @@ def mxfp8_linear_fwd_bwd(x: torch.Tensor, w: torch.Tensor, g: torch.Tensor):
     _check_env()
     M, K = x.shape
     N = w.shape[0]
-    assert w.shape[1] == K and tuple(g.shape) == (M, N), (x.shape, w.shape, g.shape)
+    if not (w.shape[1] == K and tuple(g.shape) == (M, N)):
+        raise ValueError(f"gemm_bias_entry: shapes x {tuple(x.shape)}, w {tuple(w.shape)}, g {tuple(g.shape)} "
+                         "do not fit")
     n0 = len(_s2.LOG["calls"])
     _s2.LOG["on"] = True
     try:

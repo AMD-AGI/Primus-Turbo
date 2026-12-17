@@ -151,7 +151,8 @@ class FP8GemmTensorFunction(torch.autograd.Function):
             if _nbt is not None:
                 _s2.PRESIGNED[0] = _nbt[0]
             out = _tw.gemm_nt(a_q, b_q, pa, pb, out_dtype)
-            assert _s2.PRESIGNED[0] is None, "numbug fused S3: fwd presigned operands not consumed"
+            if _s2.PRESIGNED[0] is not None:
+                raise RuntimeError("numbug fused S3: fwd presigned operands not consumed")
             ctx.nb_tags = _nbt[1] if _nbt is not None else None
             ctx.save_for_backward(a_t_q, pat, b_t_q, pbt)
             ctx.tw = True
@@ -265,7 +266,8 @@ class FP8GemmTensorFunction(torch.autograd.Function):
             _s2.set_type("dgrad", "dense_tw")
             _s2.PRESIGNED[0] = _pre_d
             grad_a = _tw.gemm_nt(g_q, b_t_q, pg, pbt, ctx.out_dtype)
-            assert _s2.PRESIGNED[0] is None, "numbug fused S3: dgrad presigned operands not consumed"
+            if _s2.PRESIGNED[0] is not None:
+                raise RuntimeError("numbug fused S3: dgrad presigned operands not consumed")
             # wgrad dW[N,K] = (dY^T)[N,M] . (X^T)[K,M]^T, straight into main_grad when fused
             _s2.set_type("wgrad", "dense_tw")
             _s2.PRESIGNED[0] = _pre_w  # consumed by the one wgrad GEMM below
@@ -281,7 +283,8 @@ class FP8GemmTensorFunction(torch.autograd.Function):
                 grad_b = _get_dummy_wgrad(list(mg.shape), ctx.out_dtype)
             else:
                 grad_b = _tw.gemm_nt(g_t_q, a_t_q, pgt, pat, ctx.out_dtype)
-            assert _s2.PRESIGNED[0] is None, "numbug fused S3: wgrad presigned operands not consumed"
+            if _s2.PRESIGNED[0] is not None:
+                raise RuntimeError("numbug fused S3: wgrad presigned operands not consumed")
             return grad_a, grad_b, None, None, None, None, None, None, None
 
         if ctx.use_nt_layout_gemm_in_bwd:
@@ -874,9 +877,11 @@ class FP8GemmMXFunction(torch.autograd.Function):
         assert trans_a == False and trans_b == True, "trans_a has to be False and trans_b has to be True"
         # Sign schemes: on gfx1250 this generic path falls back to hipBLASLt MXFP8, which the sign schemes do not
         # instrument; the runs must take the dsv4up path (gemm_mxfp8_gfx1250 / gemm_fp8_pad) instead.
-        assert __import__("os").environ.get("NUMBUG_ALLOW_GENERIC_MX", "0") == "1", (
-            "numbug: generic dense MX path (hipBLASLt fallback on gfx1250) reached"
-        )
+        if __import__("os").environ.get("NUMBUG_ALLOW_GENERIC_MX", "0") != "1":
+            raise RuntimeError(
+                "numbug: generic dense MX path (hipBLASLt fallback on gfx1250) reached; the sign schemes need the "
+                "dsv4up path (gemm_mxfp8_gfx1250 / gemm_fp8_pad). NUMBUG_ALLOW_GENERIC_MX=1 allows it"
+            )
 
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 

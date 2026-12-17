@@ -774,9 +774,10 @@ def _launch(grid, args, kw, nb, **extra):
     nb = dict(nb or {})
     ops = int(nb.pop("NB_OPS", 1))
     if nb.get("NB_TS"):  # Scheme 4: A unsigned, alternation + tile sign in the (loop-versioned) main loop
-        assert ops == 1 and nb.get("NB_ALT") and not nb.get("NB_ROWS"), ("dsv4s: Scheme 4 needs NB_OPS=1, NB_ALT", nb)
-    else:
-        assert ops == 0 or not (nb.get("NB_ROWS") or nb.get("NB_ALT")), (
+        if not (ops == 1 and nb.get("NB_ALT") and not nb.get("NB_ROWS")):
+            raise ValueError(f"dsv4s: Scheme 4 needs NB_OPS=1, NB_ALT=1, NB_ROWS=0, got {nb} (NB_OPS={ops})")
+    elif ops != 0 and (nb.get("NB_ROWS") or nb.get("NB_ALT")):
+        raise ValueError(
             "dsv4s: operand signs must come from the producer (NB_OPS=0); in-kernel operand signs are dsv4up only"
         )
     nb.pop("NB_ALT", None)  # the alternation lives in the operands (producer) / the NB_TS main loop and the C-neg compile

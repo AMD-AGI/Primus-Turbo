@@ -775,7 +775,9 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         # (same signs for all experts). alt (S1): sigma(k // 128) on A along K + C-neg compile of the Triton kernel.
         _nb = None
         if _GR or _GA:
-            assert not b_row_k_blocked, "numbug schemes: k-blocked weight layout not supported"
+            if b_row_k_blocked:
+                raise ValueError(f"numbug sign scheme {_s2.SCHEME}: the k-blocked expert-weight layout is not "
+                                 "supported")
             _c = _s2.next_call()
             ctx.nb_wpos = _s2.reg_call(_c, "fwd")  # weight-key policy (NUMBUG_S3_WKEY=step)
             _bm, _bn = _s2.key(_c, "A"), _s2.key(_c, "B")
@@ -898,8 +900,13 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         # features, K = tokens (colwise-padded, each group a multiple of 128; sigma by global 128-block, per-group
         # output sign).
         if _GR or _GA:
-            assert not ctx.b_col_k_blocked, "numbug schemes: k-blocked weight layout not supported"
-            assert not ctx.fuse_bgrad_accum, "numbug schemes: fused wgrad accumulation not supported"
+            if ctx.b_col_k_blocked:
+                raise ValueError(f"numbug sign scheme {_s2.SCHEME}: the k-blocked expert-weight layout is not "
+                                 "supported")
+            if ctx.fuse_bgrad_accum:  # beta = 1 variable-K wgrad: the old main_grad would enter before the output sign
+                raise ValueError(f"numbug sign scheme {_s2.SCHEME}: grouped MoE wgrad with gradient-accumulation "
+                                 "fusion (beta = 1 into main_grad, fuse_bgrad_accum_pattern) is not supported; turn "
+                                 "the expert wgrad accumulation fusion off")
             _cd = _s2.next_call()
             _s2.reg_call(_cd, "dgrad", wpos=getattr(ctx, "nb_wpos", None))
             _dm, _dn = _s2.key(_cd, "A"), _s2.key(_cd, "B")
@@ -997,7 +1004,8 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             _s2.unsign_(grad_b, _wm, _wn, rows=_GR,
                         gglob=_s2.wgrad_gglob(group_offs_padded_colwise, grad_b.shape[0]) if _GA else None)
         if _s2.INJ != 0.0:  # output perturbation (name from the position counter, without consuming it)
-            assert not ctx.fuse_bgrad_accum
+            if ctx.fuse_bgrad_accum:
+                raise ValueError("numbug NUMBUG_INJECT: no fused expert wgrad accumulation")
             _gn_w = _s2.peek_gemm_id("grouped", "wgrad")[1]
             with _s2.grouped_launch(False, "_grouped_mxfp8_variable_k_gemm_kernel"):
                 _ab = _grouped_gemm_fp8_variable_k_impl_wrapper(
