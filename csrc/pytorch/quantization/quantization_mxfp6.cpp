@@ -197,8 +197,11 @@ std::vector<at::Tensor> quantize_mxfp6(const at::Tensor input, const int64_t axi
     at::Tensor scale                    = empty_blob(s_bytes, input);
     uint8_t   *p                        = packed.data_ptr<uint8_t>();
     uint8_t   *s                        = scale.data_ptr<uint8_t>();
+    // The direction that is not packed gets AITER's layout: its target is built but never written,
+    // and only a tilescale target checks its contraction extent.
     launch(input, is_row ? p : nullptr, is_row ? s : nullptr, is_row ? nullptr : p,
-           is_row ? nullptr : s, direction, lay, lay);
+           is_row ? nullptr : s, direction, is_row ? lay : MXFP6PackLayout::Aiter,
+           is_row ? MXFP6PackLayout::Aiter : lay);
     return {packed, scale};
 }
 

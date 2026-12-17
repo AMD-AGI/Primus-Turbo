@@ -45,6 +45,12 @@ ALIGNED_SHAPES = [(256, 256), (256, 512), (512, 256), (1024, 1024)]
 PADDED_SHAPES = [(288, 256), (256, 320), (288, 320), (32, 96)]
 LLM_SHAPES = [(4096, 14336)]
 
+# The layout argument of the C++ packers (MXFP6PackLayout): 0 is the AITER blob, the rest are tilescale.
+# The Python wrappers pack AITER blobs only, so the tilescale packs go through the ops.
+AITER_LAYOUT = 0
+TILESCALE_LAYOUTS = [1, 2, 3, 4]
+TILESCALE_LAYOUT_IDS = ["ts_a", "ts_b", "fp4_ts_a", "fp4_ts_b"]
+
 
 def _skip_if_unsupported():
     supported, reason = check_mxfp6_support()
@@ -112,6 +118,32 @@ def test_mxfp6_dual_matches_single_direction_packs(rows, cols):
     row_p, row_s, col_p, col_s = quantize_mxfp6_dual(x)
     _assert_pack_equal((row_p, row_s), quantize_mxfp6_row(x), rows, cols)
     _assert_pack_equal((col_p, col_s), quantize_mxfp6_col(x), cols, rows)
+
+
+@pytest.mark.parametrize("layout", TILESCALE_LAYOUTS, ids=TILESCALE_LAYOUT_IDS)
+@pytest.mark.parametrize("axis,shape", [(1, (288, 1024)), (0, (1024, 288))])
+def test_mxfp6_single_direction_tilescale_pack_ignores_the_other_extent(layout, axis, shape):
+    """A tilescale pack needs only the contracted extent (1024 here) to be a multiple of 256."""
+    _skip_if_unsupported()
+    ops = torch.ops.primus_turbo_cpp_extension
+    x = torch.randn(shape, dtype=torch.bfloat16, device="cuda") * 3
+    packed, scale = ops.quantize_mxfp6(x, axis, layout)
+    if axis == 1:
+        want_packed, want_scale = ops.quantize_mxfp6_dual(x, layout, AITER_LAYOUT)[:2]
+    else:
+        want_packed, want_scale = ops.quantize_mxfp6_dual(x, AITER_LAYOUT, layout)[2:]
+    assert torch.equal(packed, want_packed), "code bytes differ"
+    assert torch.equal(scale, want_scale), "E8M0 scales differ"
+
+
+@pytest.mark.parametrize("layout", TILESCALE_LAYOUTS, ids=TILESCALE_LAYOUT_IDS)
+@pytest.mark.parametrize("axis", [1, 0])
+def test_mxfp6_single_direction_tilescale_pack_rejects_its_own_extent(layout, axis):
+    _skip_if_unsupported()
+    shape = (1024, 288) if axis == 1 else (288, 1024)  # the contracted extent is 288
+    x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="multiple of 256"):
+        torch.ops.primus_turbo_cpp_extension.quantize_mxfp6(x, axis, layout)
 
 
 @pytest.mark.parametrize("rows,cols", [(256, 512), (1024, 1024)])
