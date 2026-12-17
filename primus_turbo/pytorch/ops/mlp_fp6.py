@@ -64,9 +64,16 @@ from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import (
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     check_mxfp6_support,
 )
-from primus_turbo.pytorch.ops.utils import _setup_fused_grad_accum
+from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
 __all__ = ["mlp_fp6"]
+
+
+def _placeholder(param: torch.Tensor) -> torch.Tensor:
+    """What autograd gets for a parameter whose gradient went to ``main_grad``: never read (Megatron's hook drops it
+    unread), so on a GPU the cached dummy ``gemm_fp6`` returns, not a new tensor the size of the weight on every
+    backward."""
+    return _get_dummy_wgrad(param.shape, param.dtype) if param.is_cuda else torch.empty_like(param)
 
 
 class FP6MLPMXFunction(torch.autograd.Function):
@@ -137,11 +144,11 @@ class FP6MLPMXFunction(torch.autograd.Function):
         )
         # A parameter whose gradient went to main_grad still gets one, which Megatron's hook drops unread
         if w1_main_grad is not None:
-            grad_w1 = torch.empty_like(w1)
+            grad_w1 = _placeholder(w1)
         if w2_main_grad is not None:
-            grad_w2 = torch.empty_like(w2)
+            grad_w2 = _placeholder(w2)
         if b1_main_grad is not None:
-            grad_b1 = torch.empty_like(b1)
+            grad_b1 = _placeholder(b1)
         return grad_x, grad_w1, grad_b1 if want_b1_grad else None, grad_w2, None, None, None, None, None
 
 

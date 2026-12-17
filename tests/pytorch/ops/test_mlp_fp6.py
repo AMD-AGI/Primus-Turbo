@@ -1337,6 +1337,7 @@ def test_main_grad_is_bit_identical_to_the_megatron_function(
                 assert torch.isfinite(got.main_grad.float()).all(), name
                 assert torch.equal(got.main_grad, ref.main_grad), f"{name}.main_grad, microbatch {step}"
                 assert got.grad_added_to_main_grad, name
+                assert got.grad.shape == got.shape and got.grad.dtype == got.dtype, name  # the placeholder
             owned = {_slice_of(t.main_grad) for t in got_ops[1:4]} if overwrite else set()
             assert got_written == owned
             # the reference Function records the weights' stores; fc1's bias is left to the framework's DDP hook
