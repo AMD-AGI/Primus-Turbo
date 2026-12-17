@@ -180,6 +180,7 @@ def _step(
     # upstream _mxfp8_tiled_bk512_five, 1 CTA: consume slot (its K chunks in order), then refill it NS steps ahead.
     # XA (Scheme 4, in-kernel alternation on A; a step starts at a multiple of 256 = 2 K-blocks): 1 XOR the odd
     # 128-K chunk (Scheme 1), 2 XOR the even chunk (Scheme 1 on -A).
+    gl.static_assert(XA == 0 or BK == 256, "sign scheme: the XA chunk parity of _step needs BK == 256")
     tdm.async_wait(3 * (NS - 1))
     with gl.amd.warp_pipeline_stage("s_stage0_load_k0", phase_gap=1):
         a0, as0, b0, bs0 = _chunk_load(
@@ -221,6 +222,7 @@ def _tail(
     BK: gl.constexpr,
     XA: gl.constexpr = 0,
 ):
+    gl.static_assert(XA == 0 or BK == 256, "sign scheme: the XA chunk parity of _tail needs BK == 256")
     for k in gl.static_range(0, BK, 128):
         with gl.amd.warp_pipeline_stage("s_tail_load"):
             a, as_, b, bs = _chunk_load(

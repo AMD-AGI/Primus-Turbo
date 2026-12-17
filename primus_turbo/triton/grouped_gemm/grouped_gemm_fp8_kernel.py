@@ -2255,6 +2255,8 @@ def _grouped_mxfp8_persistent_gemm_kernel(
     # Sign-scheme compile-time guards (no code emitted): the masked K tail below applies no K-block sign, so NB_ALT /
     # NB_TS need K % BLOCK_SIZE_K == 0; the K-block signs need the C-neg compile.
     tl.static_assert(not (NB_ALT or NB_TS) or EVEN_K, "sign scheme: NB_ALT / NB_TS need EVEN_K (K % 128 == 0)")
+    tl.static_assert(not (NB_ALT or NB_TS) or BLOCK_SIZE_K == 128,
+                     "sign scheme: the K-block sign (ki & 1) needs BLOCK_SIZE_K == 128")
     tl.static_assert(not (NB_ALT or NB_TS) or NUMBUG_CNEG, "sign scheme: NB_ALT / NB_TS need the C-neg compile")
 
     total_tiles: tl.int32 = 0
@@ -2558,6 +2560,8 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
     # output sign, which would give P + sign * C_old on sign -1 tiles / groups. K-block signs need the C-neg compile.
     tl.static_assert(not BETA_IS_ONE or not (NB_OUT or NB_ROWS or NB_ALT or NB_TS),
                      "sign scheme: BETA_IS_ONE (beta = 1 accumulate) with sign-scheme flags is not supported")
+    tl.static_assert(not (NB_ALT or NB_TS or NB_GGLOB) or BLOCK_SIZE_K == 128,
+                     "sign scheme: the K-block parities (nb_blk0 + _ki, NB_GGLOB) need BLOCK_SIZE_K == 128")
     tl.static_assert(not (NB_ALT or NB_TS) or NUMBUG_CNEG, "sign scheme: NB_ALT / NB_TS need the C-neg compile")
 
     tl.assume(stride_lm > 0)
