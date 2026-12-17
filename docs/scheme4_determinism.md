@@ -37,9 +37,9 @@ The same inputs, configuration and call order reproduce the output bit for bit, 
 - **`NUMBUG_S4_GRAN=call|step`:** one σ per GEMM launch (`call`) or one σ per step for every Scheme 4 GEMM (`step`), independent of the cluster edge. Dense dsv4up / dsv4up_split / dsv4s only; the grouped kernels refuse anything but `tile` (the default). `call` and `step` keep E[bias] at the Scheme 4 value, but the per-step variance is about T times that of `tile` (T tiles per GEMM).
 
 **Bit-identical code-generation options** (not part of the contract, recorded in `provenance()["hooks"]`):
-- **`NUMBUG_S4_XPOST=1`** (grouped kernels): the operands stay unsigned at the global load, so they are async-copied to LDS as in the plain kernel, and the `nb_xpost` TTGIR hook XORs one dot-operand fragment after its LDS read with the same K-block sign. The WMMA sees the same operand bits, so the output is bit-identical to the load-site XOR (`NUMBUG_S4_XPOST=0`, the default) and `KEY_VERSION` does not change. `NUMBUG_S4_XPOST=b` and `NUMBUG_S4_XPOST_VK=b` pick the other fragment, also bit-identical.
+- **`NUMBUG_S4_XPOST=1`** (grouped kernels): the operands stay unsigned at the global load, so they are async-copied to LDS as in the plain kernel, and the `nb_xpost` TTGIR hook XORs one dot-operand fragment after its LDS read with the same K-block sign. The WMMA sees the same operand bits, so the output is bit-identical to the load-site XOR (`NUMBUG_S4_XPOST=0`) and `KEY_VERSION` does not change. Default: `1` under `NUMBUG_SCHEME=s4` (the load-site XOR costs about 10% end to end on a MoE model), `0` otherwise. `NUMBUG_S4_XPOST=b` and `NUMBUG_S4_XPOST_VK=b` pick the other fragment, also bit-identical.
 - **`NUMBUG_I8XOR_I32`** (default `1`): the in-kernel i8 sign XORs are emitted as i32 XORs.
-- **`PRIMUS_TURBO_GEMM_TDM_VNOP` / `PRIMUS_TURBO_GEMM_TDM_DUP`** (both default `1`): the CWSR TDM workarounds; they change no arithmetic.
+- **`PRIMUS_TURBO_GEMM_TDM_VNOP` / `PRIMUS_TURBO_GEMM_TDM_DUP`** (defaults `1` / `0`): the CWSR TDM workarounds; they change no arithmetic. `TDM_DUP=1` (opt-in) costs about 1.6x GEMM time.
 
 `scheme2.provenance()` returns all of the above as a JSON-serializable dict. Log it once per run and store it with every checkpoint. A resumed run reproduces the original bits only if its provenance matches, except for `iteration`, `call`, `dseed` and `dp_rank`, which change by design.
 
@@ -138,7 +138,7 @@ The sign-scheme branches therefore refuse FNUZ operands.
 | `NUMBUG_S4_MAX_LAUNCHES` | `100000` | Scheme 4 launches allowed between two `set_iteration()` calls |
 | `NUMBUG_S4_ALLOW_STALE_SEED` | `0` | `1`: a stale seed warns once instead of raising |
 | `NUMBUG_S4_GRAN` | `tile` | Scheme 4 σ granularity: `tile`, `call` or `step` (dense kernels only; part of the contract) |
-| `NUMBUG_S4_XPOST` | `0` | `1` / `a`: grouped Scheme 4 sign XOR after the LDS read on the A fragment; `b`: on B (bit-identical) |
+| `NUMBUG_S4_XPOST` | `1` under `s4`, else `0` | `1` / `a`: grouped Scheme 4 sign XOR after the LDS read on the A fragment; `b`: on B; `0`: XOR at the load (all bit-identical) |
 | `NUMBUG_S4_XPOST_VK` | `a` | variable-K wgrad fragment under `NUMBUG_S4_XPOST`: `a` (LHS) or `b` (RHS) (bit-identical) |
 | `NUMBUG_ALLOW_UNINSTRUMENTED` | empty | comma list of entries allowed to run unsigned under a scheme (`gemm_fp4`, `grouped_gemm_fp4`, `mlp_fp4`, `grouped_mlp_fp4`, `gemm_mxfp4_gfx1250`, `mlp_mxfp4_gfx1250`, `a6w4`, `grouped_mlp_fp8`, `flash_attn_fp8`, `flash_attn_fp8_usp`) |
 | `NUMBUG_TEST_MODE` | `0` | `1` allows the `NUMBUG_NEG_*` negative controls (unit tests only) |

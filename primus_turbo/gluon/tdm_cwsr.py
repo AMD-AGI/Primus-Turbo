@@ -11,7 +11,8 @@ known on gfx1250:
    Fix ("dup"): issue every TDM twice, back to back, and double the ``s_wait_tensorcnt`` counts. A lost first copy is
    re-issued by the second (the restored PC), a lost second copy was preceded by the first.
 
-PRIMUS_TURBO_GEMM_TDM_VNOP=1 (default) appends the v_nop; PRIMUS_TURBO_GEMM_TDM_DUP=1 (default) duplicates the TDMs
+PRIMUS_TURBO_GEMM_TDM_VNOP=1 (default) appends the v_nop; PRIMUS_TURBO_GEMM_TDM_DUP=1 (opt-in, default 0; about 1.6x
+GEMM time) duplicates the TDMs
 (loads and stores; "loads" duplicates the loads only) and rewrites each ``s_wait_tensorcnt n`` to
 ``min(2 n, PRIMUS_TURBO_GEMM_TDM_WAITCAP)`` (default 10, the largest count the compiler emits; a smaller count only
 waits for more TDMs, so a capped count is still correct). With both: TDM, TDM copy, v_nop. Applied to every compile

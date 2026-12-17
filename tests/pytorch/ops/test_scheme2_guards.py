@@ -289,11 +289,23 @@ class TestScheme2Guards(unittest.TestCase):
         self.fails_at_import({"NUMBUG_SCHEME": "s4", "NUMBUG_S4_XPOST": "1", "NUMBUG_S4_XPOST_VK": "c"}, "ValueError",
                              "NUMBUG_S4_XPOST_VK")
         self.ok({"NUMBUG_SCHEME": "s4"}, """
-            assert s2.GRAN == "tile" and s2.TS_MODE == 1 and not s2.XPOST
+            assert s2.GRAN == "tile" and s2.TS_MODE == 1 and s2.XPOST and s2.XPOST_MODE == "1"
             p = s2.provenance()
-            assert p["tile"]["s4_gran"] == "tile" and p["hooks"]["s4_xpost"] == "0", p
+            assert p["tile"]["s4_gran"] == "tile" and p["hooks"]["s4_xpost"] == "1", p
+            assert p["hooks"]["tdm_vnop"] == os.environ.get("PRIMUS_TURBO_GEMM_TDM_VNOP", "1"), p
+            assert p["hooks"]["tdm_dup"] == os.environ.get("PRIMUS_TURBO_GEMM_TDM_DUP", "0"), p
             assert {"s4_xpost_vk", "i8xor_i32", "tdm_vnop", "tdm_dup", "tdm_waitcap", "stage_hooks"} <= set(p["hooks"])
             json.dumps(p)
+        """)
+        self.ok({"NUMBUG_SCHEME": "s4", "NUMBUG_S4_XPOST": "0"}, """
+            assert not s2.XPOST and s2.provenance()["hooks"]["s4_xpost"] == "0"
+        """)
+        for scheme in ("s1", "s3"):
+            self.ok({"NUMBUG_SCHEME": scheme}, """
+                assert not s2.XPOST and s2.XPOST_MODE == "0"
+            """)
+        self.ok({}, """
+            assert s2.SCHEME == "" and not s2.XPOST and s2.XPOST_MODE == "0"
         """)
 
     def test_s4_gran(self):

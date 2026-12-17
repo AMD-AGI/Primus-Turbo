@@ -101,7 +101,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_DSV4UP_CLUSTER: str = "2"
     PRIMUS_TURBO_GEMM_EVICT_SAFE: bool = False
     PRIMUS_TURBO_GEMM_TDM_VNOP: bool = True
-    PRIMUS_TURBO_GEMM_TDM_DUP: str = "1"
+    PRIMUS_TURBO_GEMM_TDM_DUP: str = "0"
     PRIMUS_TURBO_GEMM_TDM_WAITCAP: int = 10
     PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS: int = 256
     PRIMUS_TURBO_DSV4UP_SMALLTILE: str = "4096x1024x32768:256x128s3,4096x1536x4096:256x128s3,1536x4096x4096:256x128s3,1536x4096x4096a:256x128s3,1536x4096x16384:256x128s3,1536x4096x16384a:256x128s3"
@@ -466,9 +466,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # a queue eviction (CWSR save / restore) that lands on a TDM in flight can replay the instruction after it (fix:
     # v_nop after each TDM, PRIMUS_TURBO_GEMM_TDM_VNOP) or drop the TDM (fix: issue it twice and double the
     # s_wait_tensorcnt counts, capped at PRIMUS_TURBO_GEMM_TDM_WAITCAP; PRIMUS_TURBO_GEMM_TDM_DUP=1 loads and stores,
-    # "loads" loads only, 0 off). Bit-identical results; both on by default.
+    # "loads" loads only, 0 off). Bit-identical results; v_nop on by default, dup opt-in (about 1.6x GEMM time).
     "PRIMUS_TURBO_GEMM_TDM_VNOP": lambda: os.getenv("PRIMUS_TURBO_GEMM_TDM_VNOP", "1") == "1",
-    "PRIMUS_TURBO_GEMM_TDM_DUP": lambda: os.getenv("PRIMUS_TURBO_GEMM_TDM_DUP", "1"),
+    "PRIMUS_TURBO_GEMM_TDM_DUP": lambda: os.getenv("PRIMUS_TURBO_GEMM_TDM_DUP", "0"),
     "PRIMUS_TURBO_GEMM_TDM_WAITCAP": env_non_negative_int("PRIMUS_TURBO_GEMM_TDM_WAITCAP", 10),
     "PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS": env_non_negative_int("PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS", 256),
     # dsv4up GEMMs that run on the dsv4s smaller-output-tile kernel (bit-identical, more CUs busy):

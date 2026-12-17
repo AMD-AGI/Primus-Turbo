@@ -1640,7 +1640,7 @@ _install_lockstep()
 
 
 # CWSR-safe TDM issue (v_nop after / duplicate of every TDM): primus_turbo.gluon.tdm_cwsr, an amdgcn-stage hook
-# registered on import (PRIMUS_TURBO_GEMM_TDM_VNOP / _DUP, default on).
+# registered on import (PRIMUS_TURBO_GEMM_TDM_VNOP default on, _DUP opt-in).
 from primus_turbo.gluon import tdm_cwsr as _tdm_cwsr  # noqa: E402,F401
 
 

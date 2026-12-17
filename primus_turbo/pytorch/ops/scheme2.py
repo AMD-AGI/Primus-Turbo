@@ -60,7 +60,8 @@ TS_MODE = 1 if GRAN == "tile" else 3
 # at their global loads (direct-to-LDS async copies as in plain) and TTGIR / LLVM IR hooks XOR one dot-operand fragment
 # after its LDS read with the same K-block sign (nb_xpost.py; bit-identical).
 # NUMBUG_S4_XPOST=1|a (A fragment) | b (B fragment); NUMBUG_S4_XPOST_VK=a|b: variable-K LHS / RHS fragment.
-XPOST_MODE = os.environ.get("NUMBUG_S4_XPOST", "0").lower()
+# Default: on under NUMBUG_SCHEME=s4 (the load-site XOR costs ~10% end to end), off otherwise (no hook installed).
+XPOST_MODE = os.environ.get("NUMBUG_S4_XPOST", "1" if SCHEME == "s4" else "0").lower()
 if XPOST_MODE not in ("", "0", "1", "a", "b"):
     raise ValueError(f"NUMBUG_S4_XPOST={XPOST_MODE!r}: expected 0 (off), 1 / a (A fragment) or b (B fragment)")
 XPOST_VK = os.environ.get("NUMBUG_S4_XPOST_VK", "a").lower()
@@ -1721,7 +1722,7 @@ def provenance() -> dict:
     hooks = dict(s4_xpost=XPOST_MODE if XPOST else "0", s4_xpost_vk=XPOST_VK,
                  i8xor_i32=os.environ.get("NUMBUG_I8XOR_I32", "1") == "1",
                  tdm_vnop=os.environ.get("PRIMUS_TURBO_GEMM_TDM_VNOP", "1"),
-                 tdm_dup=os.environ.get("PRIMUS_TURBO_GEMM_TDM_DUP", "1"),
+                 tdm_dup=os.environ.get("PRIMUS_TURBO_GEMM_TDM_DUP", "0"),
                  tdm_waitcap=os.environ.get("PRIMUS_TURBO_GEMM_TDM_WAITCAP", "10"))
     try:
         from primus_turbo import triton_stage_hooks
