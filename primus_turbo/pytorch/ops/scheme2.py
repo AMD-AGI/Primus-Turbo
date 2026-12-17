@@ -52,7 +52,14 @@ GROUPED_ALT = DENSE_ALT
 P = 128                              # alternation period = K of one v_wmma_scale_f32_16x16x128_f8f6f4
 COUNT = os.environ.get("NUMBUG_COUNT", "0") == "1" or ON
 SEED = int(os.environ.get("NUMBUG_SEED", "0"))
-FIXED_SIGNS = os.environ.get("NUMBUG_NEG_FIXED_SIGNS", "0") == "1"  # negative control only (unit test)
+# Negative controls (NUMBUG_NEG_*) deliberately break the schemes (fixed signs, no output unsign, no epilogue sign) so
+# that the unit tests can show their checks catch it. Outside a test (NUMBUG_TEST_MODE=1) any of them is an error.
+TEST_MODE = os.environ.get("NUMBUG_TEST_MODE", "0") == "1"
+_NEG_SET = sorted(k for k, v in os.environ.items() if k.startswith("NUMBUG_NEG_") and v not in ("", "0"))
+if _NEG_SET and not TEST_MODE:
+    raise RuntimeError(f"numbug: negative-control flags {', '.join(_NEG_SET)} break the sign schemes on purpose and "
+                       "are for unit tests only; unset them, or set NUMBUG_TEST_MODE=1 in a test")
+FIXED_SIGNS =os.environ.get("NUMBUG_NEG_FIXED_SIGNS", "0") == "1"  # negative control only (unit test)
 M32 = 0xFFFFFFFF
 # NUMBUG_S3_FUSED=1: same scheme, same sign draws, but every sign is applied inside the GEMM kernels (A / B rows and
 # sigma(k // 128) XORed into the FP8 sign bits in registers after the load, the output sign XORed into the stored
