@@ -5,12 +5,14 @@
 ###############################################################################
 """Source-only checks of the Scheme 4 sign paths (no GPU, no torch, no Triton: ast only).
 
-1. Scheme 4 runs one of two copies of the GEMM main loop per tile (loop versioning). The copy is _nb_mainloop; the
-   plain path inlines the same loop under ``if NB_TS: ... else:``. Both must stay the same code (same slots, waits and
-   WMMA order), or Scheme 4 and the plain kernel would accumulate in a different order. Checked on the AST, with the
-   Scheme 4 mask / phase arguments (dsv4s: XA) taken out.
+1. dsv4s runs Scheme 4 as one of two copies of its main loop per tile (loop versioning); dsv4up / split run the
+   single plain loop with sigma folded into its A masks, and keep the two-copy form only as the perf controls
+   NB_TS 2 / 4 (whose bits must equal Scheme 4's). The copy is _nb_mainloop; the plain path inlines the same loop
+   (dsv4s: under ``if NB_TS: ... else:``; dsv4up: under ``if NB_TS == 2 or NB_TS == 4: ... else:``). Both must stay
+   the same code (same slots, waits and WMMA order), or the copies and the plain kernel would accumulate in a
+   different order. Checked on the AST, with the Scheme 4 mask / phase arguments (dsv4s: XA) taken out.
 2. The sigma = -1 and sigma = +1 calls of _nb_mainloop differ only in the A masks (dsv4up: nb_a0 / nb_a1 swapped;
-   dsv4s: XA 2 / 1).
+   dsv4s: XA 2 / 1). dsv4up: the one-loop A masks are the Scheme 1 masks with sigma XORed in.
 3. The compile-time guards of the sign paths ("sign scheme: ..." static asserts) hold for every supported
    configuration and fail for the unsupported ones (beta = 1 variable-K with output signs, masked K tail, K-block
    size, missing C-neg compile).
@@ -43,6 +45,14 @@ def _if_name(fn, name):
         if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == name:
             return node
     raise AssertionError(f"no 'if {name}:' in {fn.name}")
+
+
+def _if_test(fn, test):
+    """The first ``if <test>:`` statement in fn (test compared as source text)."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and ast.unparse(node.test) == test:
+            return node
+    raise AssertionError(f"no 'if {test}:' in {fn.name}")
 
 
 def _sigma_branch(ts_if):
@@ -94,10 +104,24 @@ class TestLoopCopies(unittest.TestCase):
         copy = fns["_nb_mainloop"].body
         self.assertIsInstance(copy[-1], ast.Return)
         copy = copy[:-1]
-        plain = _if_name(fns["_gemm_tile"], "NB_TS").orelse
-        self.assertEqual(ast.unparse(plain[0]), "nb_sg = 0")
-        plain = plain[1:]
+        plain = _if_test(fns["_gemm_tile"], "NB_TS == 2 or NB_TS == 4").orelse
         self.assertEqual(_dump(copy), _dump(plain), _first_diff(copy, plain))
+
+    def test_dsv4up_one_loop_masks(self):
+        """Scheme 4 (NB_TS 1 / 3) takes the one-loop branch with the Scheme 1 masks XOR sigma; sigma is the constexpr 0
+        unless NB_TS, so plain / Scheme 1 / Scheme 3 masks are unchanged."""
+        body = _functions(_DSV4UP)["_gemm_tile"].body
+        src = [ast.unparse(st) for st in body]
+        i_sg = src.index("nb_sg = 0")
+        i_ts = next(i for i, t in enumerate(src) if t.startswith("if NB_TS:\n"))
+        i_a0 = src.index("nb_a0 = ((nb_ra ^ nb_sg) * 128).to(gl.uint8)")
+        i_a1 = src.index("nb_a1 = ((nb_ra ^ NB_ALT ^ nb_sg) * 128).to(gl.uint8)")
+        i_ctl = src.index(next(t for t in src if t.startswith("if NB_TS == 2 or NB_TS == 4:")))
+        self.assertTrue(i_sg < i_ts < i_a0 < i_a1 < i_ctl, (i_sg, i_ts, i_a0, i_a1, i_ctl))
+        # no other assignment of the masks in _gemm_tile (the controls pass their own constant masks)
+        n = sum(1 for node in ast.walk(_functions(_DSV4UP)["_gemm_tile"]) if isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id in ("nb_a0", "nb_a1") for t in node.targets))
+        self.assertEqual(n, 2)
 
     def test_dsv4s_copies_identical(self):
         fns = _functions(_DSV4S)
@@ -122,7 +146,7 @@ class TestLoopCopies(unittest.TestCase):
 
     def test_dsv4up_sigma_calls_differ_in_masks_only(self):
         fns = _functions(_DSV4UP)
-        sg = _sigma_branch(_if_name(fns["_gemm_tile"], "NB_TS"))
+        sg = _sigma_branch(_if_test(fns["_gemm_tile"], "NB_TS == 2 or NB_TS == 4"))
         # sigma = -1 branch: `if NB_TS == 2:` (perf control: Scheme 1 copy) else the Scheme 4 copy
         ctl = sg.body[0]
         self.assertEqual(ast.unparse(ctl.test), "NB_TS == 2")

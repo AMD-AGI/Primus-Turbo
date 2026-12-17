@@ -111,6 +111,9 @@ _GFX1250_ENABLED_TESTS = (
     "tests/pytorch/ops/test_scheme4_loop_copies.py",
     # Scheme 4 grouped MXFP8 GEMMs, sign XOR after the LDS read: pipeline edge groups (1-block, odd starts, empty).
     "tests/pytorch/ops/test_scheme4_xpost_grouped_gfx1250.py",
+    # Scheme 4 dense dsv4up with one main loop (runtime sigma masks): bits vs the definition and the two-copy form,
+    # one sigma per launch, graph replay with a new seed, the compiled loop count.
+    "tests/pytorch/ops/test_scheme4_onecopy_dense_gfx1250.py",
 )
 
 

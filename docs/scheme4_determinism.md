@@ -4,7 +4,7 @@ Scheme 4 is a sign scheme for the gfx1250 FP8 / MXFP8 GEMMs. It is implemented i
 
 Scheme 4 is Scheme 1 plus one random sign σ per output tile:
 - **Scheme 1:** alternation of the A sign per 128-K block, with the C-negate bit set on every WMMA.
-- **The tile sign σ:** applied in the GEMM main loop as a phase shift of the Scheme 1 alternation. The kernel holds two copies of the main loop, selected by one uniform branch.
+- **The tile sign σ:** applied in the GEMM main loop as a phase shift of the Scheme 1 alternation. The dense dsv4up / split kernels and the grouped kernels run one main loop whose A sign mask of 128-K block k is parity(k) ^ σ, a wave-uniform runtime value. The small-tile dsv4s kernel holds two copies of its main loop, selected by one uniform branch.
 - **The epilogue:** undoes both signs exactly. It multiplies by σ and by the sign of the last 128-K block.
 
 Scheme 4 always runs fused. There is no unfused reference path, and the quantizers write unsigned operands.
@@ -109,7 +109,7 @@ In these products, many small terms of one sign sit under one large term: the Gr
 
 `EVICT_SAFE=1` means cluster 1 plus lockstep:
 - **Cluster 1** is also the canonical Scheme 4 tile map.
-- **Lockstep** is an LLVM-IR rewrite that removes the warp-pipeline phase-shift barriers, so all 8 warps pass the same barriers; the bits do not change. Plain and Scheme 1 dsv4up / split kernels have two such sites at cluster 1, and lockstep removes them. Scheme 4 kernels have none: their two loop copies run without the phase shift, so all warps already pass the same unconditional barrier sequence and there is nothing to remove.
+- **Lockstep** is an LLVM-IR rewrite that removes the warp-pipeline phase-shift barriers, so all 8 warps pass the same barriers; the bits do not change. Plain, Scheme 1 and Scheme 4 dsv4up / split kernels (one main loop) have two such sites at cluster 1, and lockstep removes them. The two-loop Scheme 4 perf controls (`NB_TS` 2 / 4, not used by `scheme2`) have none: their loop copies run without the phase shift, so all warps already pass the same unconditional barrier sequence and there is nothing to remove.
 
 `EVICT_SAFE=1` is a mitigation that narrows the exposure to queue eviction (CWSR save / restore while TDM loads are in flight). Neither cluster 1 nor lockstep is immunity: silent tile corruption is still possible with both. The fixes are:
 - on the kernel side, a `v_nop` after every TDM (replay mode) and duplicated TDMs with doubled waits (drop mode);

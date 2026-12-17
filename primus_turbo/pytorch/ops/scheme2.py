@@ -13,10 +13,11 @@
 #       (group, tile m, tile n), grouped): the tile computes sigma * S1(sigma * A, B). Applied in the GEMM main loop
 #       only (no operand presigning, the quantizers write unsigned operands): the kernel runs Scheme 1's alternation
 #       on A in registers, with its phase shifted on sigma = -1 tiles (XOR the even 128-K blocks instead of the odd
-#       ones = S1(-A)), and XORs glob ^ sigma into the output sign. Dense Gluon kernels: two copies of the main loop
-#       behind one uniform branch (loop versioning), each with Scheme 1's XOR count. sigma = hash of the canonical
-#       tile coordinates under key(call, "A") ^ a device-resident seed (dseed(); renewed by set_iteration), so a
-#       replayed CUDA graph draws new signs when the seed changes. Always fused (NUMBUG_S3_FUSED is implied).
+#       ones = S1(-A)), and XORs glob ^ sigma into the output sign. Dense dsv4up / split: one main loop whose A mask
+#       of 128-K block k is the wave-uniform parity(k) ^ sigma (dsv4s: two copies of its loop behind one uniform
+#       branch). sigma = hash of the canonical tile coordinates under key(call, "A") ^ a device-resident seed
+#       (dseed(); renewed by set_iteration), so a replayed CUDA graph draws new signs when the seed changes. Always
+#       fused (NUMBUG_S3_FUSED is implied).
 # Every FP8 GEMM of the model runs on a Triton / Gluon kernel with one 16x16x128 WMMA per K step and output chain
 # (dense: Gluon dsv4up; grouped MoE fwd / dgrad: Triton _grouped_mxfp8_persistent_gemm_kernel; grouped wgrad: Triton
 # _grouped_mxfp8_variable_k_gemm_kernel), so all three schemes apply to all of them.
@@ -1457,16 +1458,36 @@ def unpack_scales(packed, R, K):
 # such XOR as bitcast -> `xor <N/4 x i32>` (mask splat(i8 m) -> splat(i32 m * 0x01010101)) -> bitcast back: plain LLVM
 # xor, no inline asm, the same bits by construction. Only the sign-scheme compiles (NUMBUG_CNEG=1) of CNEG_KERNELS are
 # rewritten; plain compiles pass through unchanged. NUMBUG_I8XOR_I32=0 turns it off.
-I8XOR_STATS = {"kernels": 0, "xor": 0, "skipped": 0, "by_kernel": {}}
+# Runtime wave-uniform masks (one-copy Scheme 4 dsv4up: K-block mask = parity(k) ^ sigma) reach the IR as a splat
+# `shufflevector (insertelement <N x i8> poison, i8 %s, 0), zeroinitializer`. A bitcast of that vector as the i32 mask
+# lets the DAG combiner hoist the XOR back to v4i8 (both hands are bitcasts) and the 16-bit SWAR code returns, so for
+# the dsv4up kernels the i32 mask is built from the scalar instead: zext(%s) * 0x01010101 (an SGPR; v_xor_b32 v, s, v).
+I8XOR_STATS = {"kernels": 0, "xor": 0, "skipped": 0, "scalar_mask": 0, "by_kernel": {}}
 _I8X = _re.compile(r"^(\s*)(%[\w.$-]+) = xor <(\d+) x i8> (%[\w.$-]+), (%[\w.$-]+|splat \(i8 (-?\d+)\))(.*)$")
+_I8SPLAT = _re.compile(r"^\s*(%[\w.$-]+) = shufflevector <(\d+) x i8> (%[\w.$-]+), <\d+ x i8> (?:poison|undef), "
+                       r"<\d+ x i32> zeroinitializer")
+_I8INS0 = _re.compile(r"^\s*(%[\w.$-]+) = insertelement <\d+ x i8> (?:poison|undef), i8 (%[\w.$-]+), i(?:32|64) 0\b")
+SCALAR_MASK_KERNELS = ("dsv4up_gemm_kernel", "dsv4up_split_kernel")
 
 
 def _i8xor_i32(ll: str) -> str:
     names = [n for n in CNEG_KERNELS if f"@{n}" in ll]
     if not names or not _CNEG_COMPILING or " = xor <" not in ll:
         return ll
-    out, n, skip = [], 0, 0
-    for line in ll.split("\n"):
+    lines = ll.split("\n")
+    scalar_of = {}  # splat vector name -> its i8 scalar (dsv4up kernels only)
+    if names[0] in SCALAR_MASK_KERNELS:
+        ins0 = {}
+        for line in lines:
+            m = _I8INS0.match(line)
+            if m:
+                ins0[m.group(1)] = m.group(2)
+        for line in lines:
+            m = _I8SPLAT.match(line)
+            if m and m.group(3) in ins0:
+                scalar_of[m.group(1)] = ins0[m.group(3)]
+    out, n, skip, nsc = [], 0, 0, 0
+    for line in lines:
         m = _I8X.match(line)
         if not m or int(m.group(3)) % 4:
             skip += bool(m)
@@ -1481,6 +1502,17 @@ def _i8xor_i32(ll: str) -> str:
             k = (int(cb) & 0xFF) * 0x01010101
             k = k - (1 << 32) if k >= 1 << 31 else k
             kk = f"{k}" if w == 4 else f"splat (i32 {k})"
+        elif b in scalar_of:  # runtime splat mask: i32 mask from the scalar (no vector bitcast)
+            out.append(f"{ind}{t}.z = zext i8 {scalar_of[b]} to i32{tail}")
+            out.append(f"{ind}{t}.k = mul i32 {t}.z, 16843009{tail}")
+            if w == 4:
+                kk = f"{t}.k"
+            else:
+                out.append(f"{ind}{t}.v = insertelement <{w // 4} x i32> poison, i32 {t}.k, i64 0{tail}")
+                out.append(f"{ind}{t}.m = shufflevector <{w // 4} x i32> {t}.v, <{w // 4} x i32> poison, "
+                           f"<{w // 4} x i32> zeroinitializer{tail}")
+                kk = f"{t}.m"
+            nsc += 1
         else:
             out.append(f"{ind}{t}.m = bitcast <{w} x i8> {b} to {vt}{tail}")
             kk = f"{t}.m"
@@ -1491,8 +1523,10 @@ def _i8xor_i32(ll: str) -> str:
         I8XOR_STATS["kernels"] += 1
         I8XOR_STATS["xor"] += n
         I8XOR_STATS["skipped"] += skip
+        I8XOR_STATS["scalar_mask"] += nsc
         I8XOR_STATS["by_kernel"][names[0]] = I8XOR_STATS["by_kernel"].get(names[0], 0) + n
         print(f"[numbug] i8 XOR -> i32 hook: {names[0]}: {n} `xor <N x i8>` rewritten as i32 XOR"
+              + (f" ({nsc} with a scalar runtime mask)" if nsc else "")
               + (f", {skip} left (width not a multiple of 4)" if skip else ""), flush=True)
     return "\n".join(out)
 
@@ -1504,7 +1538,7 @@ if DENSE_ALT or os.environ.get("NUMBUG_CNEG_HOOK", "0") == "1":
     _tsh.register_llir("numbug_cneg_all_v4", _cneg)  # v4: + dsv4up_split_kernel, dsv4s_gemm_kernel
     _tsh.register_amdgcn("numbug_asm_tap", _asm_tap)
     if os.environ.get("NUMBUG_I8XOR_I32", "1") == "1":
-        _tsh.register_llir("numbug_i8xor_i32_v1", _i8xor_i32)
+        _tsh.register_llir("numbug_i8xor_i32_v2", _i8xor_i32)  # v2: scalar runtime masks (dsv4up)
 
 if XPOST:  # independent of the C-neg hook: an NB_XPOST=1 compile without this hook would leave A unsigned
     from primus_turbo.triton.grouped_gemm import nb_xpost as _nb_xpost

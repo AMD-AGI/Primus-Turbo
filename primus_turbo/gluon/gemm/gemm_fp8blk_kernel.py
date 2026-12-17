@@ -603,8 +603,9 @@ def _nb_mainloop(
     NB_B: gl.constexpr,
     NB_XS: gl.constexpr = 0,
 ):
-    # Scheme 4 (NB_TS): one copy of _gemm_tile's main loop + tail (same code, same slots / waits / WMMA order) per
-    # value of the tile sign; the copies differ only in the constant A masks (nb_a0: even 128-K blocks, nb_a1: odd).
+    # Two-loop perf controls only (NB_TS 2 / 4; production Scheme 4 runs _gemm_tile's single loop with runtime masks):
+    # one copy of _gemm_tile's main loop + tail (same code, same slots / waits / WMMA order) per value of the tile
+    # sign; the copies differ only in the constant A masks (nb_a0: even 128-K blocks, nb_a1: odd).
     iter_max: gl.constexpr = K // 256
     data_scale_waitcnt: gl.constexpr = 4
     for _ in range(0, (iter_max - 4) // 6):
@@ -967,27 +968,33 @@ def _gemm_tile(
         nb_ra = _nb_hash_bit(nb_ia, nb_key_a)
     else:
         nb_ra = nb_ia * 0
-    nb_a0 = (nb_ra * 0x80).to(gl.uint8)
-    nb_a1 = ((nb_ra ^ NB_ALT) * 0x80).to(gl.uint8)
-    nb_jb = gl.arange(0, BLOCK_N // 2, layout=gl.SliceLayout(0, dot_b))
-    nb_nb = pid_n * BLOCK_N + (nb_jb // 128) * 256 + nb_jb % 128
-    nb_b_lo = (_nb_hash_bit(nb_nb, nb_key_b) * 0x80).to(gl.uint8)
-    nb_b_hi = (_nb_hash_bit(nb_nb + 128, nb_key_b) * 0x80).to(gl.uint8)
+    nb_sg = 0  # constexpr 0 unless NB_TS: the masks below are then the plain / Scheme 1 masks
     if NB_TS:
         # Scheme 4 = Scheme 1 + a random sign sigma per program tile, applied as -S1(-A) on sigma = -1 tiles: the
         # alternation runs in the main loop on unsigned A (in-kernel Scheme 1 XORs the odd 128-K blocks; -A shifts
         # its phase: XOR the even blocks), and the epilogue sign becomes glob ^ sigma. sigma = hash of the canonical
         # tile coordinates (first 256-tile of this program tile) under nb_key_a ^ the device seed (graph replays
-        # pick up a new seed). One uniform scalar branch selects between two copies of the main loop (loop
-        # versioning: each copy has Scheme 1's XOR count).
-        # NB_TS 2 / 3 are perf controls (not Scheme 4): 2 = both copies run Scheme 1 (same code, same sigma branch;
-        # output = Scheme 1), 3 = one sigma for the whole grid (one copy live per launch, as a per-call sign).
-        gl.static_assert((NB_TS == 1 or NB_TS == 2 or NB_TS == 3) and NB_OPS == 1 and NB_ALT == 1 and NB_ROWS == 0,
+        # pick up a new seed). NB_TS 1 (tile) / 3 (one sigma per launch, NUMBUG_S4_GRAN=call / step): ONE main loop
+        # (the plain / Scheme 1 loop below) whose A masks are wave-uniform runtime values: K-block 2t gets
+        # 0x80 * sigma, 2t + 1 gets 0x80 * (1 - sigma), i.e. the mask of block k is parity(k) ^ sigma. The same bytes
+        # reach the same WMMAs in the same order as in the two-copy form (NB_TS 4), so the bits are identical.
+        # Perf controls (not production): 2 = two loop copies behind the sigma branch, both Scheme 1 (output =
+        # Scheme 1); 4 = the loop-versioned Scheme 4 (two copies with constant masks, one uniform branch).
+        gl.static_assert(NB_TS >= 1 and NB_TS <= 4 and NB_OPS == 1 and NB_ALT == 1 and NB_ROWS == 0,
                          "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
         if NB_TS == 3:
             nb_sg = _nb_tile_bit(pid_m * 0, pid_m * 0, pid_n * 0, nb_key_a ^ gl.load(nb_seed_ptr))
         else:
             nb_sg = _nb_tile_bit(pid_m * 0, pid_m * CTA_M, pid_n * CTA_N, nb_key_a ^ gl.load(nb_seed_ptr))
+    # A masks of the even / odd 128-K block of every 256-K step: Scheme 1 alternation (NB_ALT) on the row signs
+    # (NB_ROWS), XOR the Scheme 4 tile sign (one loop: the mask of block k is parity(k) ^ sigma).
+    nb_a0 = ((nb_ra ^ nb_sg) * 0x80).to(gl.uint8)
+    nb_a1 = ((nb_ra ^ NB_ALT ^ nb_sg) * 0x80).to(gl.uint8)
+    nb_jb = gl.arange(0, BLOCK_N // 2, layout=gl.SliceLayout(0, dot_b))
+    nb_nb = pid_n * BLOCK_N + (nb_jb // 128) * 256 + nb_jb % 128
+    nb_b_lo = (_nb_hash_bit(nb_nb, nb_key_b) * 0x80).to(gl.uint8)
+    nb_b_hi = (_nb_hash_bit(nb_nb + 128, nb_key_b) * 0x80).to(gl.uint8)
+    if NB_TS == 2 or NB_TS == 4:
         nb_x = (nb_ia * 0 + 0x80).to(gl.uint8)
         nb_z = (nb_ia * 0).to(gl.uint8)
         if nb_sg != 0:  # sigma = -1: S1(-A) (XOR the even blocks)
@@ -1007,8 +1014,7 @@ def _gemm_tile(
                                       BLOCK_M, BLOCK_N, CTA_N, CLUSTERED, K, nb_z, nb_x, nb_b_lo, nb_b_hi, 1, 0, NB_XS)
         if NB_TS == 2:
             nb_sg = 0  # perf control: Scheme 1 output
-    else:
-        nb_sg = 0
+    else:  # plain, Scheme 1 / 3 and Scheme 4 (NB_TS 1 / 3): one main loop
         iter_max: gl.constexpr = K // 256
         data_scale_waitcnt: gl.constexpr = 4
         for _ in range(0, (iter_max - 4) // 6):
@@ -1389,7 +1395,8 @@ def dsv4up_gemm_kernel(
     NB_OUT: gl.constexpr = 0,
     NB_OPS: gl.constexpr = 1,  # 1: XOR the operand signs in-kernel; 0: operands arrive signed (producer-fused)
     nb_seed_ptr=None,  # Scheme 4 (NB_TS): int32 device seed (XORed into nb_key_a; graph replays read the new value)
-    NB_TS: gl.constexpr = 0,  # Scheme 4: 1 = random sign per program tile, loop-versioned in-kernel Scheme 1
+    NB_TS: gl.constexpr = 0,  # Scheme 4: 1 = random sign per program tile (one main loop, runtime A masks); 3 = one
+    # sign per launch; 2 / 4 = two-loop perf controls (see _gemm_tile)
     NB_XS: gl.constexpr = 0,  # A XOR site: 0 = load stage (default), 1 = compute stage (perf comparison)
 ):
     gl.static_assert((NB_ALT == 0 and NB_TS == 0) or NUMBUG_CNEG == 1,
@@ -1602,11 +1609,11 @@ _LS_LOGGED = set()
 
 
 def _lockstep_check(n):
-    """Site count of _lockstep_llir. Plain and Scheme 1 dsv4up / split kernels have a positive even count (2 at
-    cluster 1); none or an odd count there means this Triton lowers the warp pipeline differently (warning). The
-    Scheme 4 kernels have none: their two loop copies run without the warp-pipeline phase shift, so all 8 warps already
-    pass the same unconditional barrier sequence (0 is logged once at debug level). An odd count in a Scheme 4 compile
-    raises."""
+    """Site count of _lockstep_llir. Plain, Scheme 1 and Scheme 4 (NB_TS 1 / 3: the same single main loop) dsv4up /
+    split kernels have a positive even count (2 at cluster 1); none or an odd count there means this Triton lowers the
+    warp pipeline differently (warning). The two-loop Scheme 4 perf controls (NB_TS 2 / 4) have none: their loop
+    copies run without the warp-pipeline phase shift, so all 8 warps already pass the same unconditional barrier
+    sequence (0 is logged once at debug level). An odd count in a Scheme 4 compile raises."""
     from primus_turbo.pytorch.ops import scheme2 as _s2
 
     s4 = bool(_s2.TILE and _s2._CNEG_COMPILING)
