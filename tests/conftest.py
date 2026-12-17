@@ -106,6 +106,9 @@ _GFX1250_ENABLED_TESTS = (
     "tests/pytorch/ops/test_gemm_fp8_block_gluon_gfx1250.py",
     "tests/pytorch/ops/test_gemm_fp8_concat_dy_prequant_gfx1250.py",
     "tests/pytorch/ops/test_gemm_fp8_block_gfx1250.py",
+    # Sign-scheme (Scheme 1/3/4) guards: host-only (scheme2 in subprocesses) and source-only (kernel ASTs).
+    "tests/pytorch/ops/test_scheme2_guards.py",
+    "tests/pytorch/ops/test_scheme4_loop_copies.py",
 )
 
 
