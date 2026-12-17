@@ -34,7 +34,12 @@ The same inputs, configuration and call order reproduce the output bit for bit, 
   - A Scheme 4 launch at cluster > 1 prints one log line per edge.
 - **dsv4s** (the GEMMs that `PRIMUS_TURBO_DSV4UP_SMALLTILE` routes to the small-tile kernel): one σ per dsv4s tile (256x128 or 128x256), indexed in dsv4s tile units. Changing the small-tile map changes the bits.
 - **Grouped (Triton):** one σ per (group, tile m, tile n) of the kernel's block tile.
-- **`NUMBUG_S4_GRAN=step|call`,** where the tree has it: one σ per grid, independent of the cluster edge.
+- **`NUMBUG_S4_GRAN=call|step`:** one σ per GEMM launch (`call`) or one σ per step for every Scheme 4 GEMM (`step`), independent of the cluster edge. Dense dsv4up / dsv4up_split / dsv4s only; the grouped kernels refuse anything but `tile` (the default). `call` and `step` keep E[bias] at the Scheme 4 value, but the per-step variance is about T times that of `tile` (T tiles per GEMM).
+
+**Bit-identical code-generation options** (not part of the contract, recorded in `provenance()["hooks"]`):
+- **`NUMBUG_S4_XPOST=1`** (grouped kernels): the operands stay unsigned at the global load, so they are async-copied to LDS as in the plain kernel, and the `nb_xpost` TTGIR hook XORs one dot-operand fragment after its LDS read with the same K-block sign. The WMMA sees the same operand bits, so the output is bit-identical to the load-site XOR (`NUMBUG_S4_XPOST=0`, the default) and `KEY_VERSION` does not change. `NUMBUG_S4_XPOST=b` and `NUMBUG_S4_XPOST_VK=b` pick the other fragment, also bit-identical.
+- **`NUMBUG_I8XOR_I32`** (default `1`): the in-kernel i8 sign XORs are emitted as i32 XORs.
+- **`PRIMUS_TURBO_GEMM_TDM_VNOP` / `PRIMUS_TURBO_GEMM_TDM_DUP`** (both default `1`): the CWSR TDM workarounds; they change no arithmetic.
 
 `scheme2.provenance()` returns all of the above as a JSON-serializable dict. Log it once per run and store it with every checkpoint. A resumed run reproduces the original bits only if its provenance matches, except for `iteration`, `call`, `dseed` and `dp_rank`, which change by design.
 
@@ -80,7 +85,11 @@ for it in range(start_step, end_step):
 | FP8 GEMM entry outside the instrumented wrappers (hipBLASLt / generic FP8, FlyDSL, block-FP8) | `RuntimeError` |
 | FP4 / FP6 GEMMs and MLPs, A6W4, `grouped_mlp_fp8` (fused GLU), FP8 attention | `RuntimeError`; `NUMBUG_ALLOW_UNINSTRUMENTED=entry[,entry]` runs the named entries unsigned on purpose |
 | a WMMA without the C-negate bit in a sign-scheme compile (LLVM IR or ISA), or no WMMA at all | `RuntimeError` at compile |
-| unsupported kernel flag combinations (beta = 1 with output signs, masked K tail, K block != 128, sign flags without the C-neg compile) | compile-time `static_assert` |
+| `NUMBUG_S4_GRAN`, `NUMBUG_S4_XPOST` or `NUMBUG_S4_XPOST_VK` with an unknown value | `ValueError` at import |
+| `NUMBUG_S4_GRAN=call` or `step` on a grouped Scheme 4 GEMM | `RuntimeError` |
+| an `NB_XPOST=1` launch without the `nb_xpost` hook registered, or a compile of that kernel the hook does not rewrite | `RuntimeError` (launch / compile) |
+| `NUMBUG_S4_XPOST=1` and the pipeliner output is not the shape the K-block formula assumes (loop bound, peeled-dot guards, K tile 128), or a sign-masked WMMA operand of an unexpected shape in the LLVM IR | `RuntimeError` at compile |
+| unsupported kernel flag combinations (beta = 1 with output signs, masked K tail, K block != 128, sign flags without the C-neg compile, `NB_XPOST` without `NB_TS`) | compile-time `static_assert` |
 | multi-process Scheme 2/3/4 run without a DP rank | one warning: every DP replica draws the same activation signs |
 | Scheme 4 at dsv4up cluster > 1 | one log line per edge: the bits differ from cluster 1 |
 | `EVICT_SAFE=1` lockstep finds an odd number of phase-shift barrier sites, or none in a plain / Scheme 1 kernel | Scheme 4 compile (odd count): `RuntimeError`; otherwise a warning |
@@ -128,6 +137,9 @@ The sign-scheme branches therefore refuse FNUZ operands.
 | `NUMBUG_S3_WKEY` | `step` | weight-side keys per (step, forward position, pass), rank-independent |
 | `NUMBUG_S4_MAX_LAUNCHES` | `100000` | Scheme 4 launches allowed between two `set_iteration()` calls |
 | `NUMBUG_S4_ALLOW_STALE_SEED` | `0` | `1`: a stale seed warns once instead of raising |
+| `NUMBUG_S4_GRAN` | `tile` | Scheme 4 σ granularity: `tile`, `call` or `step` (dense kernels only; part of the contract) |
+| `NUMBUG_S4_XPOST` | `0` | `1` / `a`: grouped Scheme 4 sign XOR after the LDS read on the A fragment; `b`: on B (bit-identical) |
+| `NUMBUG_S4_XPOST_VK` | `a` | variable-K wgrad fragment under `NUMBUG_S4_XPOST`: `a` (LHS) or `b` (RHS) (bit-identical) |
 | `NUMBUG_ALLOW_UNINSTRUMENTED` | empty | comma list of entries allowed to run unsigned under a scheme (`gemm_fp4`, `grouped_gemm_fp4`, `mlp_fp4`, `grouped_mlp_fp4`, `gemm_mxfp4_gfx1250`, `mlp_mxfp4_gfx1250`, `a6w4`, `grouped_mlp_fp8`, `flash_attn_fp8`, `flash_attn_fp8_usp`) |
 | `NUMBUG_TEST_MODE` | `0` | `1` allows the `NUMBUG_NEG_*` negative controls (unit tests only) |
 | `PRIMUS_TURBO_GEMM_EVICT_SAFE` | `0` | `1`: cluster 1 (canonical Scheme 4 tile map) plus lockstep |

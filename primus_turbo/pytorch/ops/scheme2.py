@@ -59,7 +59,18 @@ TS_MODE = 1 if GRAN == "tile" else 3
 # NUMBUG_S4_XPOST=1: the grouped Scheme 4 kernels (persistent fwd / dgrad, variable-K wgrad) leave the operands unsigned
 # at their global loads (direct-to-LDS async copies as in plain) and TTGIR / LLVM IR hooks XOR one dot-operand fragment
 # after its LDS read with the same K-block sign (nb_xpost.py; bit-identical).
-XPOST = os.environ.get("NUMBUG_S4_XPOST", "0").lower() in ("1", "a", "b")  # Scheme 4 (ts) launches only; b: on B
+# NUMBUG_S4_XPOST=1|a (A fragment) | b (B fragment); NUMBUG_S4_XPOST_VK=a|b: variable-K LHS / RHS fragment.
+XPOST_MODE = os.environ.get("NUMBUG_S4_XPOST", "0").lower()
+if XPOST_MODE not in ("", "0", "1", "a", "b"):
+    raise ValueError(f"NUMBUG_S4_XPOST={XPOST_MODE!r}: expected 0 (off), 1 / a (A fragment) or b (B fragment)")
+XPOST_VK = os.environ.get("NUMBUG_S4_XPOST_VK", "a").lower()
+if XPOST_VK not in ("a", "b"):
+    raise ValueError(f"NUMBUG_S4_XPOST_VK={XPOST_VK!r}: expected a (LHS fragment) or b (RHS fragment)")
+XPOST = XPOST_MODE not in ("", "0")  # Scheme 4 (ts) launches only
+# Kernel name of the NB_XPOST=1 grouped launch in flight (set by fused_kernel_args, cleared by launch_hit and the
+# launchers' finally): its TTGIR compile must be rewritten by the nb_xpost hook, else the compile fails (fail closed).
+# Under XPOST this is the nb_xpost.EXPECT list itself.
+XPOST_EXPECT = [None]
 GROUPED_ROWS = DENSE_ROWS
 GROUPED_ALT = DENSE_ALT
 P = 128                              # alternation period = K of one v_wmma_scale_f32_16x16x128_f8f6f4
@@ -1280,8 +1291,11 @@ def fused_kernel_args(name, K=None, beta_is_one=False):
         if XPOST:  # both grouped kernels: the sign XOR after the LDS read (nb_xpost.py)
             from primus_turbo import triton_stage_hooks
 
-            assert any(k.startswith("nb_xpost_v") for k in triton_stage_hooks._TTGIR), "NB_XPOST=1 needs the nb_xpost hook"
+            if not any(k.startswith("nb_xpost_v") for k in getattr(triton_stage_hooks, "_TTGIR", {})):
+                raise RuntimeError(f"numbug: {name} with NB_XPOST=1 needs the nb_xpost TTGIR hook (registered at "
+                                   "import when NUMBUG_S4_XPOST is set); without it the operand stays unsigned")
             kw["NB_XPOST"] = 1
+            XPOST_EXPECT[0] = name  # the hook must rewrite this compile (nb_xpost._hook raises otherwise)
     if name == "_grouped_mxfp8_persistent_gemm_kernel":
         kw["nb_glob"] = f["glob"]
     else:
@@ -1329,6 +1343,7 @@ def launch_hit(name):
     """Called by the instrumented Triton launchers; returns the NUMBUG_CNEG constexpr for this launch."""
     global _CNEG_COMPILING
     KERNEL_HIT.append(name)
+    XPOST_EXPECT[0] = None  # set again by fused_kernel_args for an NB_XPOST=1 launch
     _CNEG_COMPILING = int(CNEG_NOW)
     return int(CNEG_NOW)
 
@@ -1494,6 +1509,7 @@ if XPOST:  # independent of the C-neg hook: an NB_XPOST=1 compile without this h
     from primus_turbo.triton.grouped_gemm import nb_xpost as _nb_xpost
 
     _nb_xpost.install()
+    XPOST_EXPECT = _nb_xpost.EXPECT  # one list: fused_kernel_args sets it, the TTGIR hook checks it
 
 
 # ------------------------------------------------------------------ in-situ accuracy probe (live training tensors)
@@ -1665,7 +1681,9 @@ def probe_gwg(fn, got, ac, gs, as_, lens, offs, kw, grad_b, layer, name, R=256, 
 
 # ------------------------------------------------------------------ provenance (what a run's signs depend on)
 # Bump KEY_VERSION whenever the sign bits of a given (SEED, step, call) change: key() / wkey() / dseed_value(), the
-# hash (bits_k, the in-kernel row and tile hashes), the call order, or the Scheme 4 tile map.
+# hash (bits_k, the in-kernel row and tile hashes), the call order, or the Scheme 4 tile map. Code-generation hooks
+# that leave the bits unchanged (NUMBUG_S4_XPOST nb_xpost, the i8 -> i32 XOR rewrite, the CWSR TDM v_nop / dup) do not
+# bump it; provenance()["hooks"] records them.
 KEY_VERSION = "nbkeys-1: crc32(SEED/it/call/side[/dpR]), crc32(SEED/it/wPOS/pass/B), crc32(SEED/it/dseed); fmix32 tiles"
 
 
@@ -1683,6 +1701,9 @@ def provenance() -> dict:
       fused, wkey, dpkey, dp_rank   NUMBUG_S3_FUSED (implied by Scheme 4), NUMBUG_S3_WKEY, NUMBUG_S3_DPKEY, DP rank
       tile         dsv4up cluster setting, PRIMUS_TURBO_GEMM_EVICT_SAFE (forces cluster 1), the cluster minimum,
                    the dsv4s small-tile map and NUMBUG_S4_GRAN (tile / step / call)
+      hooks        code-generation hooks (bit-identical by construction, recorded for audit): NUMBUG_S4_XPOST /
+                   NUMBUG_S4_XPOST_VK, NUMBUG_I8XOR_I32, the CWSR TDM settings (PRIMUS_TURBO_GEMM_TDM_VNOP / _DUP /
+                   _WAITCAP) and the registered Triton stage-hook names (versioned; they enter the compile cache keys)
       negative_controls   NUMBUG_NEG_* flags set (test mode only; must be empty in a real run)
     Wiring this into a trainer is up to the trainer (e.g. log it once and store it with every checkpoint)."""
     try:
@@ -1697,7 +1718,18 @@ def provenance() -> dict:
                     cluster_min_ctas=os.environ.get("PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS"),
                     smalltile=os.environ.get("PRIMUS_TURBO_DSV4UP_SMALLTILE"))
     tile["s4_gran"] = GRAN
+    hooks = dict(s4_xpost=XPOST_MODE if XPOST else "0", s4_xpost_vk=XPOST_VK,
+                 i8xor_i32=os.environ.get("NUMBUG_I8XOR_I32", "1") == "1",
+                 tdm_vnop=os.environ.get("PRIMUS_TURBO_GEMM_TDM_VNOP", "1"),
+                 tdm_dup=os.environ.get("PRIMUS_TURBO_GEMM_TDM_DUP", "1"),
+                 tdm_waitcap=os.environ.get("PRIMUS_TURBO_GEMM_TDM_WAITCAP", "10"))
+    try:
+        from primus_turbo import triton_stage_hooks
+
+        hooks["stage_hooks"] = triton_stage_hooks._key()[1]
+    except Exception:  # informational only
+        hooks["stage_hooks"] = None
     return dict(scheme=SCHEME or "plain", seed=SEED, key_version=KEY_VERSION, iteration=last_iteration(),
                 call=_state["call"], dseed=_state.get("dseed"), fused=bool(FUSED),
-                wkey="step" if WKEY_STEP else "call", dpkey=bool(DPKEY), dp_rank=DP_RANK[0], tile=tile,
+                wkey="step" if WKEY_STEP else "call", dpkey=bool(DPKEY), dp_rank=DP_RANK[0], tile=tile, hooks=hooks,
                 negative_controls=list(_NEG_SET))

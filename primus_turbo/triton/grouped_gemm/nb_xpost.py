@@ -36,6 +36,10 @@ import re
 import tempfile
 
 XPOST_STATS = {"kernels": 0, "sites": 0}
+# Kernel name of the NB_XPOST=1 launch in flight (scheme2.fused_kernel_args sets it, scheme2.launch_hit and the grouped
+# launchers' finally clear it; scheme2.XPOST_EXPECT is this list). A TTGIR compile of that kernel that this hook leaves
+# unchanged (no %nb_sg, an i8 XOR still at the load, a renamed value) would run with an unsigned operand: _hook raises.
+EXPECT = [None]
 # NUMBUG_S4_XPOST=b: the sign goes on the B fragment instead (A (-B) has the same products as (-A) B, and B has half the
 # A operand registers per warp here); 1 / a: on A
 OP = 1 if os.environ.get("NUMBUG_S4_XPOST", "1").lower() == "b" else 0
@@ -331,6 +335,10 @@ def _hook(mod):
     t = mod.str()
     t2 = transform_text(t)
     if t2 is t:
+        exp = EXPECT[0]
+        if exp is not None and f"@{exp}(" in t:
+            raise RuntimeError(f"nb_xpost: NB_XPOST=1 compile of {exp} was not rewritten (no %nb_sg, or the operand "
+                               "XOR is still at the global load); its operand would stay unsigned: refusing to compile")
         return mod
     from triton._C.libtriton import ir
 

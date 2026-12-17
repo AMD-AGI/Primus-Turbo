@@ -2262,6 +2262,7 @@ def _grouped_mxfp8_persistent_gemm_kernel(
                      "sign scheme: the K-block sign (ki & 1) needs BLOCK_SIZE_K == 128")
     tl.static_assert((NB_ALT == 0 and NB_TS == 0) or NUMBUG_CNEG == 1,
                      "sign scheme: NB_ALT / NB_TS need the C-neg compile")
+    tl.static_assert(NB_XPOST == 0 or NB_TS == 1, "sign scheme: NB_XPOST (sign after the LDS read) is Scheme 4 only")
 
     total_tiles: tl.int32 = 0
     for _g in range(G):
@@ -2490,6 +2491,7 @@ def grouped_gemm_mxfp8_triton_kernel(
         )
     finally:
         _s2._CNEG_COMPILING = 0
+        _s2.XPOST_EXPECT[0] = None
     return c
 
 
@@ -2573,6 +2575,7 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
                      "sign scheme: the K-block parities (nb_blk0 + _ki, NB_GGLOB) need BLOCK_SIZE_K == 128")
     tl.static_assert((NB_ALT == 0 and NB_TS == 0) or NUMBUG_CNEG == 1,
                      "sign scheme: NB_ALT / NB_TS need the C-neg compile")
+    tl.static_assert(NB_XPOST == 0 or NB_TS == 1, "sign scheme: NB_XPOST (sign after the LDS read) is Scheme 4 only")
 
     tl.assume(stride_lm > 0)
     tl.assume(stride_rm > 0)
@@ -2753,4 +2756,5 @@ def grouped_gemm_mxfp8_variable_k_triton_kernel(
         )
     finally:
         _s2._CNEG_COMPILING = 0
+        _s2.XPOST_EXPECT[0] = None
     return c

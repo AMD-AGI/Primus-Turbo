@@ -61,8 +61,21 @@ except Exception:  # package not importable here (no torch, or no built extensio
     pt.__path__ = []
     hooks = types.ModuleType("primus_turbo.triton_stage_hooks")
     hooks.register_llir = hooks.register_amdgcn = lambda *a, **k: None
+    hooks._TTGIR = {}
+    hooks.register_ttgir = hooks._TTGIR.__setitem__
     pt.triton_stage_hooks = hooks
     sys.modules.update({"primus_turbo": pt, "primus_turbo.triton_stage_hooks": hooks})
+    for _pkg in ("primus_turbo.triton", "primus_turbo.triton.grouped_gemm"):  # nb_xpost (NUMBUG_S4_XPOST) by path
+        _m = types.ModuleType(_pkg)
+        _m.__path__ = []
+        sys.modules[_pkg] = _m
+    _spec = importlib.util.spec_from_file_location(
+        "primus_turbo.triton.grouped_gemm.nb_xpost",
+        os.path.join(ROOT, "primus_turbo", "triton", "grouped_gemm", "nb_xpost.py"))
+    _nbx = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_nbx)
+    sys.modules["primus_turbo.triton.grouped_gemm"].nb_xpost = _nbx
+    sys.modules[_spec.name] = _nbx
     spec = importlib.util.spec_from_file_location(
         "scheme2_under_test", os.path.join(ROOT, "primus_turbo", "pytorch", "ops", "scheme2.py"))
     s2 = importlib.util.module_from_spec(spec)
@@ -267,6 +280,85 @@ class TestScheme2Guards(unittest.TestCase):
             raises(RuntimeError, s2._no_capture, "x", match="CUDA graph capture")
             s2.torch.cuda.is_current_stream_capturing = lambda: False
             s2._no_capture("x")
+        """)
+
+    def test_s4_option_values(self):
+        """NUMBUG_S4_GRAN / NUMBUG_S4_XPOST / NUMBUG_S4_XPOST_VK are validated at import (explicit raises)."""
+        self.fails_at_import({"NUMBUG_SCHEME": "s4", "NUMBUG_S4_GRAN": "tiles"}, "ValueError", "NUMBUG_S4_GRAN")
+        self.fails_at_import({"NUMBUG_SCHEME": "s4", "NUMBUG_S4_XPOST": "2"}, "ValueError", "NUMBUG_S4_XPOST")
+        self.fails_at_import({"NUMBUG_SCHEME": "s4", "NUMBUG_S4_XPOST": "1", "NUMBUG_S4_XPOST_VK": "c"}, "ValueError",
+                             "NUMBUG_S4_XPOST_VK")
+        self.ok({"NUMBUG_SCHEME": "s4"}, """
+            assert s2.GRAN == "tile" and s2.TS_MODE == 1 and not s2.XPOST
+            p = s2.provenance()
+            assert p["tile"]["s4_gran"] == "tile" and p["hooks"]["s4_xpost"] == "0", p
+            assert {"s4_xpost_vk", "i8xor_i32", "tdm_vnop", "tdm_dup", "tdm_waitcap", "stage_hooks"} <= set(p["hooks"])
+            json.dumps(p)
+        """)
+
+    def test_s4_gran(self):
+        """call / step: one sigma per launch / per step (NB_TS=3) on the dense kernels; the grouped kernels refuse."""
+        code = """
+            s2.set_iteration(7)
+            nb = ts_launch()
+            assert nb["NB_TS"] == 3 and nb["nb_key_a"] == s2.i32(s2.key({c}, "A")), nb
+            s2.FUSE_NOW[0] = s2.grouped_nb(1, 0, False, True, glob=1, ts=True)
+            raises(RuntimeError, s2.fused_kernel_args, "_grouped_mxfp8_persistent_gemm_kernel", K=1024,
+                   match="tile mode only")
+            assert s2.provenance()["tile"]["s4_gran"] == "{g}"
+        """
+        self.ok({"NUMBUG_SCHEME": "s4", "NUMBUG_S4_GRAN": "call"}, code.format(c=0, g="call"))
+        self.ok({"NUMBUG_SCHEME": "s4", "NUMBUG_S4_GRAN": "step"}, code.format(c=-1, g="step"))
+        self.ok({"NUMBUG_SCHEME": "s4"}, """
+            s2.set_iteration(7)
+            nb = ts_launch()
+            assert nb["NB_TS"] == 1 and nb["nb_key_a"] == s2.i32(s2.key(0, "A")), nb  # tile: keys unchanged
+        """)
+
+    def test_s4_xpost_fail_closed(self):
+        """NUMBUG_S4_XPOST: grouped Scheme 4 launches get NB_XPOST=1 and name the kernel the TTGIR hook must rewrite;
+        a compile of that kernel the hook leaves unchanged raises instead of running with an unsigned operand."""
+        self.ok({"NUMBUG_SCHEME": "s4", "NUMBUG_S4_XPOST": "1"}, """
+            nbx = sys.modules["primus_turbo.triton.grouped_gemm.nb_xpost"]
+            assert s2.XPOST and s2.XPOST_EXPECT is nbx.EXPECT
+            assert s2.provenance()["hooks"]["s4_xpost"] == "1"
+            P, V = "_grouped_mxfp8_persistent_gemm_kernel", "_grouped_mxfp8_variable_k_gemm_kernel"
+            s2.set_iteration(3)
+            s2.launch_hit(P)
+            s2.FUSE_NOW[0] = s2.grouped_nb(5, 0, False, True, glob=1, ts=True)
+            kw = s2.fused_kernel_args(P, K=1024)
+            assert kw["NB_XPOST"] == 1 and kw["NB_TS"] == 1 and nbx.EXPECT[0] == P, (kw, nbx.EXPECT)
+
+            class Mod:
+                def __init__(self, t):
+                    self.t = t
+
+                def str(self):
+                    return self.t
+
+            plain = Mod(chr(10).join(["module {", "  tt.func public @%s(%%arg0: i32) {" % P, "    tt.return", "  }",
+                                      "}"]))
+            raises(RuntimeError, nbx._hook, plain, match="not rewritten")
+            other = Mod(plain.t.replace(P, V))
+            assert nbx._hook(other) is other  # not the kernel of this launch
+            s2.launch_hit(V)  # the next launch clears the expectation
+            assert nbx.EXPECT[0] is None and nbx._hook(plain) is plain
+            s2.FUSE_NOW[0] = s2.grouped_nb(5, 0, False, True, gglob=True, ts=True)
+            kw = s2.fused_kernel_args(V)
+            assert kw["NB_XPOST"] == 1 and nbx.EXPECT[0] == V, (kw, nbx.EXPECT)
+            nbx.EXPECT[0] = None
+            s2.FUSE_NOW[0] = s2.grouped_nb(5, 0, False, True, glob=1, ts=False)  # Scheme 1 launch: no NB_XPOST
+            kw = s2.fused_kernel_args(P, K=1024)
+            assert "NB_XPOST" not in kw and nbx.EXPECT[0] is None, kw
+            s2._CNEG_COMPILING = 0
+        """)
+        self.ok({"NUMBUG_SCHEME": "s4", "NUMBUG_S4_XPOST": "1"}, """
+            hooks = sys.modules["primus_turbo.triton_stage_hooks"]
+            hooks._TTGIR.clear()  # the hook not registered: refuse the launch
+            s2.set_iteration(3)
+            s2.FUSE_NOW[0] = s2.grouped_nb(5, 0, False, True, glob=1, ts=True)
+            raises(RuntimeError, s2.fused_kernel_args, "_grouped_mxfp8_persistent_gemm_kernel", K=1024,
+                   match="needs the nb_xpost TTGIR hook")
         """)
 
     def test_cneg_hooks_fail_closed(self):

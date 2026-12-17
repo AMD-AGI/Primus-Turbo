@@ -209,8 +209,8 @@ _S4 = dict(NB_ALT=1, NB_TS=1, NB_OUT=1, NB_OPS=1, EVEN_K=1, BLOCK_SIZE_K=128, NU
 class TestStaticAsserts(unittest.TestCase):
     def test_asserts_present(self):
         g = _functions(_GROUPED)
-        self.assertEqual(len(_sign_asserts(g["_grouped_mxfp8_persistent_gemm_kernel"])), 3)
-        self.assertEqual(len(_sign_asserts(g["_grouped_mxfp8_variable_k_gemm_kernel"])), 3)
+        self.assertEqual(len(_sign_asserts(g["_grouped_mxfp8_persistent_gemm_kernel"])), 4)
+        self.assertEqual(len(_sign_asserts(g["_grouped_mxfp8_variable_k_gemm_kernel"])), 4)
         d = _functions(_DSV4UP)
         self.assertEqual(len(_sign_asserts(d["dsv4up_gemm_kernel"])), 1)
         self.assertEqual(len(_sign_asserts(d["dsv4up_split_kernel"])), 1)
@@ -221,8 +221,10 @@ class TestStaticAsserts(unittest.TestCase):
 
     def test_grouped_persistent(self):
         fn = _functions(_GROUPED)["_grouped_mxfp8_persistent_gemm_kernel"]
-        for cfg in (_PLAIN, dict(_PLAIN, EVEN_K=1, BLOCK_SIZE_K=128), _S1, _S3, _S4, dict(NB_ROWS=1, NB_OUT=1)):
+        for cfg in (_PLAIN, dict(_PLAIN, EVEN_K=1, BLOCK_SIZE_K=128), _S1, _S3, _S4, dict(_S4, NB_XPOST=1),
+                    dict(NB_ROWS=1, NB_OUT=1)):
             self.assertEqual(_holds(fn, cfg), [], cfg)
+        self.assertTrue(_holds(fn, dict(_S1, NB_XPOST=1)))  # sign after the LDS read: Scheme 4 launches only
         self.assertTrue(_holds(fn, dict(_S4, EVEN_K=0)))  # masked K tail would skip the K-block sign
         self.assertTrue(_holds(fn, dict(_S1, EVEN_K=0)))
         self.assertTrue(_holds(fn, dict(_S4, BLOCK_SIZE_K=256)))  # sign is per 128-K block (ki & 1)
@@ -231,8 +233,10 @@ class TestStaticAsserts(unittest.TestCase):
     def test_grouped_variable_k(self):
         fn = _functions(_GROUPED)["_grouped_mxfp8_variable_k_gemm_kernel"]
         s4 = dict(_S4, NB_GGLOB=1, NB_XB=1)
-        for cfg in (_PLAIN, dict(_PLAIN, BETA_IS_ONE=1), dict(_S1, NB_GGLOB=1), s4):
+        for cfg in (_PLAIN, dict(_PLAIN, BETA_IS_ONE=1), dict(_S1, NB_GGLOB=1), s4, dict(s4, NB_XPOST=1)):
             self.assertEqual(_holds(fn, cfg), [], cfg)
+        self.assertTrue(_holds(fn, dict(_S1, NB_GGLOB=1, NB_XPOST=1)))
+        self.assertTrue(_holds(fn, dict(s4, NB_XPOST=1, BETA_IS_ONE=1)))
         self.assertTrue(_holds(fn, dict(s4, BETA_IS_ONE=1)))  # beta = 1 would add the old C before the sign
         self.assertTrue(_holds(fn, dict(NB_ROWS=1, NB_OUT=1, BETA_IS_ONE=1)))
         self.assertTrue(_holds(fn, dict(s4, BLOCK_SIZE_K=64)))
