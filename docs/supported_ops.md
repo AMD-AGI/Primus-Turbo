@@ -103,6 +103,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 | `adaln_modulate` | BF16 | — | ✅ | — | DiT adaLN: cat of two token segments + LayerNorm + `(1 + scale)` / `shift` modulation; C % 512, sequence lengths % 128. Eager PyTorch off gfx950 |
 | `gated_residual_adaln` | BF16 | — | ✅ | — | DiT gated residual `x + g * a` + adaLN, both streams of an MMDiT block in one call; C % 1536, sequence lengths % 32. Eager PyTorch off gfx950 |
 | `adaln_modulate_bsh`, `adaln_modulate_bsh_alias`, `ln_gated_residual_bsh` | BF16 activations / FP32 modulation | — | ✅ | — | Wan DiT LayerNorm family on `[B, S, H]`, H ≤ 8192: adaLN modulation (optionally aliasing the input for the residual path) and gated residual + affine LayerNorm (bias optional), each with a single-pass backward; forwards are plain torch ops for Inductor |
+| `ln_modulate` | BF16 / FP16 / FP32 | ✅ | ✅ | — | LayerNorm + `(1 + scale)` / `shift` modulation of one `[S, B, H]` tensor (Megatron layout) with `[B, H]` modulation vectors; scale and shift read in place from a modulation GEMM chunk, single-pass backward, `ln_modulate_backward2` for a two-term gradient. Triton on every arch; rows wider than 8192 take the eager formula |
 | `swiglu_with_probs`, `geglu_with_probs` | BF16 / FP16 | ✅ | ✅ | ✅ | GLU scaled by routing probability, optional row mask and clamp |
 | `linear_gelu` | BF16 | — | ✅ | — | Linear + bias + tanh GELU, optionally written after a prefix; bias gradient fused into the GELU backward. Unfused GELU off gfx950 and for untiled shapes |
 | `gelu_tanh_backward_bias` | BF16 | — | ✅ | — | tanh-GELU backward and the bias gradient of the preceding linear in one pass (`linear_gelu`'s backward kernel, for a separate linear) |
@@ -207,4 +208,5 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `ffn_down_gated_residual` | TRITON (elementwise and reduction kernels; the GEMMs are torch matmuls) |
 | `adaln_modulate`, `gated_residual_adaln` | FLYDSL (gfx950), eager PyTorch otherwise |
 | `adaln_modulate_bsh*`, `ln_gated_residual_bsh` | TRITON (backward) |
+| `ln_modulate` | TRITON |
 | Quantization | TURBO (HIP), TRITON (blockwise), FLYDSL (MXFP8 / MXFP4) |
