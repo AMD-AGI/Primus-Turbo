@@ -133,10 +133,27 @@ def test_probe_dump_layout(env, win, sch):
         assert ks["rms"] < 1e-3 and ps["rms"] < 1e-3, (p, ks, ps)
 
 
+def _megatron_qkv(mixed, H, HK):
+    """q / k / v as Megatron + PrimusTurboAttention hand them over: the fused QKV projection [S, B, HK, (G + 2) D]
+    (sbhd), q reshaped (a copy), K a fresh tensor (RoPE), V a view of the projection; bshd views. K and V then have
+    unequal strides, so fp8_attn_fwd quantizes them with current scales on every call (kv_init stays off)."""
+    S, B = mixed.shape[:2]
+    G = H // HK
+    q = mixed[..., : G * D].reshape(S, B, H, D)
+    k = mixed[..., G * D:(G + 1) * D] * 1.0
+    v = mixed[..., (G + 1) * D:]
+    return tuple(t.permute(1, 0, 2, 3) for t in (q, k, v))
+
+
+@pytest.mark.parametrize("layout", ["bshd", "megatron"])
 @pytest.mark.parametrize("win", [-1, 128])
 @pytest.mark.parametrize("sch", [0, 4])
-def test_probe_end_to_end(env, win, sch):
-    q, k, v, do, sink = _inputs(2, 4096, 16, 2, grad=True)
+def test_probe_end_to_end(env, win, sch, layout):
+    B, S, H, HK = 2, 4096, 16, 2
+    q, k, v, do, sink = _inputs(B, S, H, HK, grad=True)
+    if layout == "megatron":
+        mixed = torch.cat([q.detach().view(B, S, HK, H // HK * D), k.detach(), v.detach()], -1)
+        mixed = mixed.transpose(0, 1).contiguous().requires_grad_(True)
     if sch:
         fa.install_hooks()
     fa.SCH = sch
@@ -144,11 +161,13 @@ def test_probe_end_to_end(env, win, sch):
     st = fa.Fp8AttnState(layer=0)
 
     def call():
-        o = fa.gptoss_sink_attn_fp8(q, k, v, sink, None, (win, 0), state=st)
+        qkv = (q, k, v) if layout == "bshd" else _megatron_qkv(mixed, H, HK)
+        o = fa.gptoss_sink_attn_fp8(*qkv, sink, None, (win, 0), out_sbhd=layout == "megatron", state=st)
         o.backward(do)
         torch.cuda.synchronize()
 
     call()   # first call of the layer: current scales, not probed
+    assert st.kv_init == (layout == "bshd")   # Megatron's K / V: current scales on every call
     scheme2.PROBE.update(on=True, layers={0}, done=set(), out=[])
     call()
     recs = [r for r in scheme2.PROBE["out"] if r["kind"] == "attn"]

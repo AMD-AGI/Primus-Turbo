@@ -169,7 +169,8 @@ def begin(q, k, v, sink, sm_scale, window_size, st):
         return None
     if not torch.is_grad_enabled() or torch.cuda.is_current_stream_capturing():
         return None
-    if st.deq is None or not (st.q_init and st.kv_init and st.do_init):
+    kv_cur = not (fa.KV_DELAYED and _qstride(k) == _qstride(v))
+    if st.deq is None or not (st.q_init and st.do_init and (kv_cur or st.kv_init)):
         return None   # a layer's first call takes current scales from the whole tensors: probe a later call
     pr["done"].add(("attn", layer))
     b, s, h, d = q.shape
@@ -184,7 +185,43 @@ def begin(q, k, v, sink, sm_scale, window_size, st):
                 qk=bool(fa.QK_SIG and fa.SCH == 4), g=g, sp=sp, d=d,
                 q=_cp(q[0:1, :sp, 0:g]), k=_cp(k[0:1, :sp, 0:1]), v=_cp(v[0:1, :sp, 0:1]),
                 sink=_cp(sink[0:g]) if sink is not None else None,
-                deq=st.deq.clone(), ctr=st.seed.ctr.clone(), word=st.seed.word.clone())
+                deq=st.deq.clone(), ctr=st.seed.ctr.clone(), word=st.seed.word.clone(),
+                kv_amax=_kv_amax(k, v) if kv_cur else None)
+
+
+def _qstride(t):
+    """the strides of the tensor fp8_attn_fwd quantizes (t itself when dense, else its contiguous copy)."""
+    if fa._dense(t):
+        return tuple(t.stride())
+    st, acc = [], 1
+    for n in reversed(t.shape):
+        st.append(acc)
+        acc *= n
+    return tuple(reversed(st))
+
+
+def _kv_amax(k, v):
+    """K / V with unequal strides (Megatron: K a fresh RoPE output, V a view of the fused QKV projection) or
+    KV_DELAYED off: fp8_attn_fwd quantizes them with current scales from the whole tensors (quant_fp8_current) and the
+    layer's kv_init never turns on. The replay of the sub-problem needs those whole-tensor amaxes ([K, V] fp32, exact:
+    a max), computed here as quant_fp8_current does."""
+    am = torch.empty((2,), dtype=torch.float32, device=k.device)
+    for i, x in enumerate((k, v)):
+        fa._amax_into(x if fa._dense(x) else x.contiguous(), am[i:], 2)
+    return am
+
+
+def _quant_given(amax, xs, scale):
+    """quant_fp8_current with the training call's whole-tensor amaxes instead of the sub-problem's (same _quant_kernel:
+    the same e4m3 codes and dequant scales as the training call on the sub-problem's elements)."""
+    outs = []
+    for i, x in enumerate(xs):
+        n = x.numel()
+        y = torch.empty_strided(x.shape, x.stride(), dtype=fa.FP8, device=x.device)
+        fa._quant_kernel[(triton.cdiv(n, fa._QB * fa._QI),)](x, y, amax[i:], scale[i:], n, BLOCK=fa._QB, ITERS=fa._QI,
+                                                             num_warps=8)
+        outs.append(y)
+    return outs
 
 
 def run(nb, do, q8, k8, v8, o, lse, sc, dq, dk, dv):
@@ -242,7 +279,15 @@ def _replay(nb, do_s, sch, fs):
     st.deq = nb["deq"].clone()
     st.seed.ctr, st.seed.word = nb["ctr"].clone(), nb["word"].clone()
     st.q_init = st.kv_init = st.do_init = True
-    o, lse, q8, k8, v8, sc, _ = fa.fp8_attn_fwd(nb["q"], nb["k"], nb["v"], nb["sink"], nb["sm"], nb["ws"], st)
+    kva = nb.get("kv_amax")
+    sav = fa.KV_DELAYED, fa.quant_fp8_current
+    if kva is not None:   # the training call took the current K / V scales: same path, its whole-tensor amaxes
+        fa.KV_DELAYED = False
+        fa.quant_fp8_current = lambda xs, scale: _quant_given(kva, xs, scale)
+    try:
+        o, lse, q8, k8, v8, sc, _ = fa.fp8_attn_fwd(nb["q"], nb["k"], nb["v"], nb["sink"], nb["sm"], nb["ws"], st)
+    finally:
+        fa.KV_DELAYED, fa.quant_fp8_current = sav
     lf = dict(fa.LAST["fwd"])
     dq, dk, dv, _ = fa.fp8_attn_bwd(do_s, q8, k8, v8, o, lse, sc, nb["sink"], nb["sm"], nb["ws"], st)
     lb = dict(fa.LAST["bwd"])
