@@ -755,6 +755,100 @@ def test_grouped_gemm_variable_k_triton_accumulate_partial_n_tile(OUT_M, OUT_N, 
     torch.testing.assert_close(out, previous + wgrad, rtol=1e-4, atol=1e-3)
 
 
+# beta=1 on the whole GPU: into an fp32 out on gfx950 it runs its own tile, two CTAs per CU
+# (_get_gg_bf16_vk_accum_launch). An MoE wgrad shape with a partial last N tile and an empty group, into an
+# fp32 main_grad and a bf16 one.
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("work_steal", [False, True], ids=["static", "work_steal"])
+def test_grouped_gemm_variable_k_triton_accumulate_full_grid(out_dtype, work_steal):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+
+    torch.manual_seed(7)
+    device = "cuda"
+    OUT_M, OUT_N = 1536, 2880
+    group_lens = torch.tensor([700, 0, 1300, 381], dtype=torch.int64, device=device)
+    B = group_lens.numel()
+    group_offs = torch.zeros(B + 1, dtype=torch.int64, device=device)
+    group_offs[1:] = group_lens.cumsum(0)
+    total_m = int(group_offs[-1].item())
+
+    lhs = torch.randn((total_m, OUT_M), dtype=torch.bfloat16, device=device)
+    rhs = torch.randn((total_m, OUT_N), dtype=torch.bfloat16, device=device)
+    previous = torch.randn((B, OUT_M, OUT_N), dtype=torch.float32, device=device).to(out_dtype)
+    wgrad = torch.stack(
+        [
+            lhs[int(group_offs[g]) : int(group_offs[g + 1])].float().T
+            @ rhs[int(group_offs[g]) : int(group_offs[g + 1])].float()
+            for g in range(B)
+        ]
+    )
+
+    out = previous.clone()
+    grouped_gemm_variable_k_triton_kernel(lhs, rhs, group_offs, work_steal=work_steal, beta=1.0, out=out)
+    torch.cuda.synchronize()
+
+    expected = (previous.float() + wgrad).to(out_dtype)
+    torch.testing.assert_close(out, expected, **get_tolerances(out_dtype))
+    torch.testing.assert_close(out[1], previous[1], rtol=0, atol=0)  # the empty group is left as it was
+
+
+# The accumulating tile sums each output element's K terms in the order the overwrite tile does, so a
+# fused fp32 accumulation equals previous + the fp32 wgrad bit for bit, whatever tile either runs.
+@pytest.mark.parametrize("num_cu", [None, 64], ids=["two_ctas_per_cu", "num_cu_64"])
+def test_grouped_gemm_variable_k_triton_accumulate_matches_overwrite_bitwise(num_cu):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+
+    torch.manual_seed(11)
+    device = "cuda"
+    group_lens = torch.tensor([1078, 995, 1084, 1047], dtype=torch.int64, device=device)
+    B = group_lens.numel()
+    group_offs = torch.zeros(B + 1, dtype=torch.int64, device=device)
+    group_offs[1:] = group_lens.cumsum(0)
+    total_m = int(group_offs[-1].item())
+    lhs = torch.randn((total_m, 1024), dtype=torch.bfloat16, device=device)
+    rhs = torch.randn((total_m, 768), dtype=torch.bfloat16, device=device)
+    previous = torch.randn((B, 1024, 768), dtype=torch.float32, device=device)
+
+    wgrad = torch.empty_like(previous)
+    grouped_gemm_variable_k_triton_kernel(lhs, rhs, group_offs, num_cu=num_cu, out=wgrad)
+    out = previous.clone()
+    grouped_gemm_variable_k_triton_kernel(lhs, rhs, group_offs, num_cu=num_cu, beta=1.0, out=out)
+    torch.cuda.synchronize()
+
+    assert torch.equal(out, previous + wgrad)
+
+
+@pytest.fixture
+def vk_accum_launch(monkeypatch):
+    from primus_turbo.triton.grouped_gemm import grouped_gemm_kernel as gg_kernel
+
+    def launch(gfx950, num_sms, device_num_cus=256, out_dtype=torch.float32):
+        monkeypatch.setattr(gg_kernel, "is_gfx950", lambda: gfx950)
+        return gg_kernel._get_gg_bf16_vk_accum_launch(num_sms, device_num_cus, out_dtype)
+
+    return launch
+
+
+def test_variable_k_accumulate_launch_gfx950(vk_accum_launch):
+    # The whole GPU: 128x128x64 on 4 warps, waves_per_eu=2, two CTAs per CU.
+    assert vk_accum_launch(True, 256) == (128, 128, 64, 4, 2, 2, 512)
+    # A grid capped with num_cu keeps one CTA per CU, on the spill-free 256x128 tile.
+    assert vk_accum_launch(True, 64) == (256, 128, 64, 8, 2, 0, 64)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+def test_variable_k_accumulate_launch_16bit_out(vk_accum_launch, out_dtype):
+    # A 16-bit main_grad keeps the overwrite config.
+    assert vk_accum_launch(True, 256, out_dtype=out_dtype) is None
+
+
+def test_variable_k_accumulate_launch_other_archs(vk_accum_launch):
+    # Other archs keep the overwrite config for beta=1.
+    assert vk_accum_launch(False, 304, 304) is None
+
+
 # ---------------------------------------------------------------------------
 # Determinism (--deterministic-only): bit-exact across repeats on determinism_helper's harness.
 # ---------------------------------------------------------------------------
