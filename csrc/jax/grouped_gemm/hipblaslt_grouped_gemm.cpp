@@ -616,7 +616,8 @@ ffi::Error HipblasltGroupedGemmFFI(hipStream_t stream, ffi::AnyBuffer a, ffi::An
     d.c_rows = c_shape.back();
 
     // get_plan / launch report failures (e.g. "no algorithm supports arbitrary group sizes") by
-    // throwing; a C++ exception must not cross the XLA FFI C boundary, so return it as an ffi::Error.
+    // throwing; a C++ exception must not cross the XLA FFI C boundary, so return it as an
+    // ffi::Error.
     try {
         int device = 0;
         PRIMUS_TURBO_CHECK_HIP(hipStreamGetDevice(stream, &device));
@@ -624,7 +625,7 @@ ffi::Error HipblasltGroupedGemmFFI(hipStream_t stream, ffi::AnyBuffer a, ffi::An
                               c->untyped_data());
 
         std::lock_guard<std::mutex> lock(plan->mu);
-        auto *dev_args = static_cast<UserArgs *>(workspace->untyped_data());
+        auto                       *dev_args = static_cast<UserArgs *>(workspace->untyped_data());
         if (gl_type == ffi::S64)
             launch(plan, d, stream, dev_args,
                    static_cast<const int64_t *>(group_lens.untyped_data()), a.untyped_data(),
@@ -704,7 +705,7 @@ ffi::Error HipblasltGroupedGemmFp8FFI(hipStream_t stream, ffi::AnyBuffer a, ffi:
                               c->untyped_data());
 
         std::lock_guard<std::mutex> lock(plan->mu);
-        auto *dev_args = static_cast<UserArgs *>(workspace->untyped_data());
+        auto                       *dev_args = static_cast<UserArgs *>(workspace->untyped_data());
         if (gl_type == ffi::S64)
             launch(plan, d, stream, dev_args,
                    static_cast<const int64_t *>(group_lens.untyped_data()), a.untyped_data(),
