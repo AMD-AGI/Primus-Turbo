@@ -35,8 +35,13 @@ Replays: "kernel" = the arm's scheme, "plain" = SCH 0 on the same inputs (the po
 cancel, d = (e+ - e-) / 2 the sigma-carried part whose tile sums give the Scheme 4 noise (fs1 = Scheme 1 for the
 chained products). Statistics per product: bias = mean(e) / rms(ref); z_tile = mean(e) / cluster-robust standard
 error over the sigma tiles (the elements of one program tile share its sigma); z_iid; bias_total / z_tile_total
-of value - ref (rounding included) for reference. Pass bars (verdict): the arm's
-|z_tile| <= 3 (and |kappa z| <= 3), the plain replay's z_tile <= -5.
+of value - ref (rounding included) for reference. Pass bars (verdict):
+  * plain replay (positive control): z_tile <= -5 ("weak-control" otherwise);
+  * Scheme 4 with kappa: the bias Scheme 4 leaves in expectation over sigma, |kappa z| <= 3; the realized error of this
+    sigma draw is zero-mean noise of sd s4_sd, so its z_tile is held to the outlier bar |z_tile| <= 4.5 per record
+    (a run has ~30 records per probe step: a 3-sigma bar per record fails ~8% of null probe steps); the 3-sigma bar on
+    the realized error applies to the pooled z of a product over a run's records (Stouffer, analysis side);
+  * Scheme 1, or Scheme 4 without kappa (NUMBUG_ATTN_PROBE_KAPPA=0): |z_tile| <= 3.
 
 Repro gate (record "repro"): the kernel replay's e4m3 Q / K / V and scales equal the training call's sub-block bit for
 bit, and so do its outputs where the tile keys coincide: o / lse / dQ of all G heads (Scheme 4 full-causal forward:
@@ -61,7 +66,8 @@ from . import gptoss_sink_attn_fp8 as fa
 PROBE_S = int(os.environ.get("NUMBUG_ATTN_PROBE_S", "2048"))
 KAPPA = os.environ.get("NUMBUG_ATTN_PROBE_KAPPA", "1") == "1"
 STRICT = os.environ.get("NUMBUG_ATTN_PROBE_STRICT", "0") == "1"
-Z_ARM = 3.0     # the arm's |z_tile| (Scheme 1 / 4)
+Z_ARM = 3.0     # the arm's bias: |kappa z| (Scheme 4), |z_tile| (Scheme 1, Scheme 4 without kappa)
+Z_OUT = 4.5     # Scheme 4 with kappa: the realized error's |z_tile| per record (outlier bar)
 Z_CTRL = -5.0   # the plain replay's z_tile (positive control)
 M32 = 0xFFFFFFFF
 SWITCHES = ("SCH", "DBG", "DBG_OPS", "DBG_FS", "DBG_NODPS", "CAP")
@@ -401,20 +407,27 @@ def _stats(e, ref, tile):
 
 
 def _kstats(ep, em, ref, tile):
-    """forced sigma +1 / -1 errors (beyond correct rounding): kappa = (e+ + e-) / 2 (the residual bias), d = (e+ - e-) / 2 (the sigma-carried
-    part); s4_sd = the Scheme 4 noise of mean(e) from the tile sums of d; z = mean(kappa) / s4_sd."""
+    """forced sigma +1 / -1 errors (beyond correct rounding): kappa = (e+ + e-) / 2, the error Scheme 4 leaves in
+    expectation over sigma (its bias); d = (e+ - e-) / 2 the sigma-carried part. z = mean(kappa) / its cluster-robust
+    standard error over the sigma tiles (the bias test); s4_sd = the Scheme 4 noise of mean(e) (tile sums of d);
+    z_noise = mean(kappa) / s4_sd (the residual bias against one step's Scheme 4 noise)."""
     n = ep.numel()
     rr = float(ref.pow(2).mean().sqrt()) or 1.0
-    k = float(((ep + em) * 0.5).mean())
+    ke = (ep + em) * 0.5
+    k = float(ke.mean())
     sd4 = float(torch.bincount(tile, weights=(ep - em) * 0.5).pow(2).sum().sqrt()) / n
-    return dict(bias=k / rr, z=_z(k, sd4), s4_sd=sd4 / rr, plus_bias=float(ep.mean()) / rr,
-                minus_bias=float(em.mean()) / rr)
+    return dict(bias=k / rr, z=_z(k, _tile_se(ke, tile, k)[0]), z_noise=_z(k, sd4), s4_sd=sd4 / rr,
+                plus_bias=float(ep.mean()) / rr, minus_bias=float(em.mean()) / rr)
 
 
 def _verdict(sch, ks, ps, kap):
     if sch == 0:
         return "plain-arm"
-    if not (abs(ks["z_tile"]) <= Z_ARM and (kap is None or abs(kap["z"]) <= Z_ARM)):
+    if kap is not None:
+        ok = abs(kap["z"]) <= Z_ARM and abs(ks["z_tile"]) <= Z_OUT
+    else:
+        ok = abs(ks["z_tile"]) <= Z_ARM
+    if not ok:
         return "fail"
     return "pass" if ps["z_tile"] <= Z_CTRL else "weak-control"
 
