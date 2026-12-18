@@ -36,12 +36,13 @@ cancel, d = (e+ - e-) / 2 the sigma-carried part whose tile sums give the Scheme
 chained products). Statistics per product: bias = mean(e) / rms(ref); z_tile = mean(e) / cluster-robust standard
 error over the sigma tiles (the elements of one program tile share its sigma); z_iid; bias_total / z_tile_total
 of value - ref (rounding included) for reference. Pass bars (verdict):
-  * plain replay (positive control): z_tile <= -5 ("weak-control" otherwise);
-  * Scheme 4 with kappa: the bias Scheme 4 leaves in expectation over sigma, |kappa z| <= 3; the realized error of this
+  * plain replay (positive control): z_2way <= -5 ("weak-control" otherwise);
+  * Scheme 4 with kappa: the bias Scheme 4 leaves in expectation over sigma, |kappa z| <= 3 (two-way clustered: sigma
+    tiles x the operand index the tile does not cover, whose effects are common to all tiles); the realized error of this
     sigma draw is zero-mean noise of sd s4_sd, so its z_tile is held to the outlier bar |z_tile| <= 4.5 per record
     (a run has ~30 records per probe step: a 3-sigma bar per record fails ~8% of null probe steps); the 3-sigma bar on
     the realized error applies to the pooled z of a product over a run's records (Stouffer, analysis side);
-  * Scheme 1, or Scheme 4 without kappa (NUMBUG_ATTN_PROBE_KAPPA=0): |z_tile| <= 3.
+  * Scheme 1: |z_2way| <= 3; Scheme 4 without kappa (NUMBUG_ATTN_PROBE_KAPPA=0): |z_tile| <= 3.
 
 Repro gate (record "repro"): the kernel replay's e4m3 Q / K / V and scales equal the training call's sub-block bit for
 bit, and so do its outputs where the tile keys coincide: o / lse / dQ of all G heads (Scheme 4 full-causal forward:
@@ -284,14 +285,16 @@ def _rn(ref):
     return ref.float().double()
 
 
-def _ev(val, ref, tile):
-    """(error beyond correct rounding = value - RN_fp32(ref), fp64 reference, sigma tile), flattened."""
+def _ev(val, ref, tile, col=None):
+    """(error beyond correct rounding = value - RN_fp32(ref), fp64 reference, sigma tile, column), flattened; column:
+    the index of the operand the tile does not cover (shared by every tile: the second clustering of z_2way)."""
     ref = ref.reshape(-1)
-    return val.reshape(-1) - _rn(ref), ref, tile.reshape(-1).contiguous()
+    col = None if col is None else col.reshape(-1).contiguous()
+    return val.reshape(-1) - _rn(ref), ref, tile.reshape(-1).contiguous(), col
 
 
 def _chained(nb, r):
-    """{product: (error, fp64 reference, sigma tile)} of the chained products of one replay (flattened fp64)."""
+    """{product: (error, fp64 reference, sigma tile, column)} of the chained products of one replay (flattened)."""
     g, S, D = nb["g"], nb["sp"], nb["d"]
     R = g * S
     lf, lb, dbg, cap = r["lf"], r["lb"], r["dbg"], r["cap"]
@@ -310,7 +313,8 @@ def _chained(nb, r):
     w[:, :-1] = rc[:, 1:]
     pw = f[o1:o1 + R * S].view(R, S).double() * w.repeat_interleave(bn, dim=1)[:, :S]
     tf = _ftile(lf, g, S, dev)
-    out["PV"] = _ev(f[:R * D].view(R, D).double(), pw @ v8, tf[:, None].expand(R, D))
+    cd = torch.arange(D, device=dev)
+    out["PV"] = _ev(f[:R * D].view(R, D).double(), pw @ v8, tf[:, None].expand(R, D), cd[None, :].expand(R, D))
     if lf["lsum"] == 1:
         l0 = 256.0 if nb["sink"] is not None else 0.0
         out["Psum"] = _ev(f[R * D:o1].double(), rc[:, 0] * l0 + pw.sum(1), tf)
@@ -319,12 +323,14 @@ def _chained(nb, r):
     kd = dbg["dkdv"]
     o2 = 2 * S * D
     tk = (torch.arange(S, device=dev) // lb["dkdv"][1])[:, None].expand(S, D)
-    out["dV"] = _ev(kd[S * D:o2].view(S, D).double(), kd[o2:o2 + R * S].view(R, S).double().T @ do8, tk)
-    out["dK"] = _ev(kd[:S * D].view(S, D).double(), kd[o2 + R * S:o2 + 2 * R * S].view(R, S).double().T @ q8, tk)
+    ck = cd[None, :].expand(S, D)
+    out["dV"] = _ev(kd[S * D:o2].view(S, D).double(), kd[o2:o2 + R * S].view(R, S).double().T @ do8, tk, ck)
+    out["dK"] = _ev(kd[:S * D].view(S, D).double(), kd[o2 + R * S:o2 + 2 * R * S].view(R, S).double().T @ q8, tk, ck)
     # dQ dump: [dq R x D | dS8 R x S]
     qd = dbg["dq"]
     tq = ((torch.arange(R, device=dev) % S) // lb["dq"][0])[:, None].expand(R, D)
-    out["dQ"] = _ev(qd[:R * D].view(R, D).double(), qd[R * D:R * D + R * S].view(R, S).double() @ k8, tq)
+    out["dQ"] = _ev(qd[:R * D].view(R, D).double(), qd[R * D:R * D + R * S].view(R, S).double() @ k8, tq,
+                    cd[None, :].expand(R, D))
     return out
 
 
@@ -342,6 +348,9 @@ def _single(nb, r):
     tiles = dict(f=_ftile(lf, g, S, dev)[:, None].expand(R, S)[ok],
                  kv=(n // lb["dkdv"][1])[None, :].expand(R, S)[ok],
                  q=(qpos // lb["dq"][0])[:, None].expand(R, S)[ok])
+    # second clustering (z_2way): the operand index the tile does not cover (keys for query-row tiles, rows for key tiles)
+    kcol = n[None, :].expand(R, S)[ok]
+    cols = dict(f=kcol, kv=torch.arange(R, device=dev)[:, None].expand(R, S)[ok], q=kcol)
     s4 = nb["sch"] == 4
     sites = {"QK": (("QK", "QKF", "f", nb["qk"]), ("QK_dkdv", "QKB", "kv", nb["qk"]), ("QK_dq", "QKQ", "q", nb["qk"])),
              "dP": (("dP_dkdv", "DPB", "kv", s4), ("dP_dq", "DQ", "q", s4))}
@@ -357,8 +366,9 @@ def _single(nb, r):
         for name, salt, tk, sig in sites[op]:
             tile = tiles[tk]
             ek = torch.where(_sigma(r["word"], signs.SALTS[salt], tile) > 0, ep, em) if sig else ep
-            pt = _stats(ep, ref, tile)
-            out[name] = (_stats(ek, ref, tile) if sig else pt, pt, _kstats(ep, em, ref, tile) if s4 else None)
+            col = cols[tk]
+            pt = _stats(ep, ref, tile, col)
+            out[name] = (_stats(ek, ref, tile, col) if sig else pt, pt, _kstats(ep, em, ref, tile, col) if s4 else None)
         del ref, rn, ep, em
     return out
 
@@ -372,20 +382,40 @@ def _z(m, se):
     return 0.0 if m == 0 else math.copysign(1e9, m)
 
 
-def _tile_se(e, tile, m):
-    """cluster-robust standard error of mean(e) over the sigma tiles; the number of tiles."""
-    et = torch.bincount(tile, weights=e)
-    nt = torch.bincount(tile).to(e.dtype)
+def _cl_var(e, key, m):
+    """cluster-robust variance of mean(e), clusters = the values of key (small-sample factor G / (G - 1)); G."""
+    et = torch.bincount(key, weights=e)
+    nt = torch.bincount(key).to(e.dtype)
     keep = nt > 0
     et, nt = et[keep], nt[keep]
     t = int(keep.sum())
-    return float(((et - nt * m).pow(2).sum() * t / max(t - 1, 1)).sqrt()) / e.numel(), t
+    return float((et - nt * m).pow(2).sum()) * t / max(t - 1, 1) / e.numel() ** 2, t
 
 
-def _stats(e, ref, tile):
+def _tile_se(e, tile, m):
+    """cluster-robust standard error of mean(e) over the sigma tiles; the number of tiles."""
+    v, t = _cl_var(e, tile, m)
+    return math.sqrt(v), t
+
+
+def _se2(e, tile, col, m):
+    """two-way cluster-robust standard error (Cameron-Gelbach-Miller) of mean(e): sigma tiles x columns (the operand
+    index the tile does not cover: every tile shares it, so a column effect is common to all tiles). col None: tiles."""
+    vt, _ = _cl_var(e, tile, m)
+    if col is None:
+        return math.sqrt(vt)
+    vc, _ = _cl_var(e, col, m)
+    vi, _ = _cl_var(e, tile * (int(col.max()) + 1) + col, m)
+    v = vt + vc - vi
+    return math.sqrt(v if v > 0 else max(vt, vc))
+
+
+def _stats(e, ref, tile, col=None):
     """e = value - RN_fp32(fp64 reference) (flattened): the error beyond correct rounding, the pass metric (a correctly
     rounded product has e = 0; the rounding of the output itself is not the WMMA bias). tile: sigma tile per element
     (the clusters of z_tile: one Scheme 4 sigma per program tile, so elements of a tile are not independent).
+    z_2way: mean(e) / the two-way (tiles x columns) cluster-robust standard error: the bias test of an error without
+    a random sigma (plain, Scheme 1, kappa), where column effects shared by all tiles do not average out.
     *_total: the same for value - ref (rounding included); rn_bias: the bias of correct rounding alone."""
     n = e.numel()
     rr = float(ref.pow(2).mean().sqrt()) or 1.0
@@ -401,22 +431,22 @@ def _stats(e, ref, tile):
                 below=float((e[nz] < 0).double().mean()) if bool(nz.any()) else float("nan"),
                 rms=math.sqrt(es / n) / rr,
                 snr_db=10 * math.log10(float(ref.pow(2).sum()) / es) if es > 0 else 999.0,
-                n=int(n), tiles=t, z_iid=_z(m, sd / math.sqrt(n)), z_tile=_z(m, se),
+                n=int(n), tiles=t, z_iid=_z(m, sd / math.sqrt(n)), z_tile=_z(m, se), z_2way=_z(m, _se2(e, tile, col, m)),
                 frac_exact=1.0 - float(nz.double().mean()),
                 bias_total=mt / rr, z_tile_total=_z(mt, _tile_se(et, tile, mt)[0]), rn_bias=float(r.mean()) / rr)
 
 
-def _kstats(ep, em, ref, tile):
+def _kstats(ep, em, ref, tile, col=None):
     """forced sigma +1 / -1 errors (beyond correct rounding): kappa = (e+ + e-) / 2, the error Scheme 4 leaves in
-    expectation over sigma (its bias); d = (e+ - e-) / 2 the sigma-carried part. z = mean(kappa) / its cluster-robust
-    standard error over the sigma tiles (the bias test); s4_sd = the Scheme 4 noise of mean(e) (tile sums of d);
+    expectation over sigma (its bias); d = (e+ - e-) / 2 the sigma-carried part. z = mean(kappa) / its two-way
+    (tiles x columns) cluster-robust standard error (the bias test); s4_sd = the Scheme 4 noise of mean(e) (tile sums of d);
     z_noise = mean(kappa) / s4_sd (the residual bias against one step's Scheme 4 noise)."""
     n = ep.numel()
     rr = float(ref.pow(2).mean().sqrt()) or 1.0
     ke = (ep + em) * 0.5
     k = float(ke.mean())
     sd4 = float(torch.bincount(tile, weights=(ep - em) * 0.5).pow(2).sum().sqrt()) / n
-    return dict(bias=k / rr, z=_z(k, _tile_se(ke, tile, k)[0]), z_noise=_z(k, sd4), s4_sd=sd4 / rr,
+    return dict(bias=k / rr, z=_z(k, _se2(ke, tile, col, k)), z_noise=_z(k, sd4), s4_sd=sd4 / rr,
                 plus_bias=float(ep.mean()) / rr, minus_bias=float(em.mean()) / rr)
 
 
@@ -425,11 +455,13 @@ def _verdict(sch, ks, ps, kap):
         return "plain-arm"
     if kap is not None:
         ok = abs(kap["z"]) <= Z_ARM and abs(ks["z_tile"]) <= Z_OUT
-    else:
+    elif sch == 4:
         ok = abs(ks["z_tile"]) <= Z_ARM
+    else:   # Scheme 1: no random sigma, column effects do not average out
+        ok = abs(ks["z_2way"]) <= Z_ARM
     if not ok:
         return "fail"
-    return "pass" if ps["z_tile"] <= Z_CTRL else "weak-control"
+    return "pass" if ps["z_2way"] <= Z_CTRL else "weak-control"
 
 
 def _records(nb, ch, single, repro, geo, word):
@@ -450,8 +482,8 @@ def _records(nb, ch, single, repro, geo, word):
             ks, ps = _stats(*ch["kernel"][p]), _stats(*ch["plain"][p])
             kap = None
             if "fs1" in ch:
-                ep, ref, tile = ch["fs1"][p]
-                kap = _kstats(ep, ch["fs2"][p][0], ref, tile)
+                ep, ref, tile, col = ch["fs1"][p]
+                kap = _kstats(ep, ch["fs2"][p][0], ref, tile, col)
         else:
             continue
         rec = dict(common, type="fwd" if p in fwd else "bwd", gemm=p, K=kk[p], product_scheme=prod.get(p),

@@ -125,7 +125,7 @@ def test_probe_dump_layout(env, win, sch):
         fa.NB_QUIET[0] -= 1
     want = {"PV", "dV", "dK", "dQ"} | ({"Psum"} if win < 0 and fa.LSUM_FULL == 1 else set())
     assert set(ch) == want
-    for p, (e, ref, tile) in ch.items():
+    for p, (e, ref, tile, _) in ch.items():
         rel = float(e.pow(2).mean().sqrt() / ref.pow(2).mean().sqrt())
         assert rel < 1e-2, (p, rel)
     assert set(single) == {"QK", "QK_dkdv", "QK_dq", "dP_dkdv", "dP_dq"}
