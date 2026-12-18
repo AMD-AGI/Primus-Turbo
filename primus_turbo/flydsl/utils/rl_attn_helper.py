@@ -2267,12 +2267,14 @@ class DualwaveKernelContext:
         return fx.logical_divide(fx.make_view(buf_ptr, layout), fx.make_layout(1, 1))
 
     def _paged_tile_rsrc(self, tensor, tile_start):
-        """_paged_tile_div as a raw buffer descriptor."""
+        """_paged_tile_div as a raw buffer descriptor, in SGPRs: the tile's base and key count are
+        uniform per program, but derive from vector loads (the sequence length), and a descriptor
+        left in VGPRs wraps every DMA that uses it in a readfirstlane waterfall loop."""
         offset, keys, row_bytes = self._paged_tile_start(tile_start)
         base = fx.Int64(fx.ptrtoint(fx.get_iter(tensor))) + offset
-        return buffer_ops.create_buffer_resource_from_addr(
-            as_mlir_value(base), num_records_bytes=as_mlir_value(fx.Int32(fx.Index(keys) * row_bytes))
-        )
+        base = rocdl.readfirstlane(T.i64, as_mlir_value(base))
+        num_records = rocdl.readfirstlane(T.i32, as_mlir_value(fx.Int32(fx.Index(keys) * row_bytes)))
+        return buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=num_records)
 
     def _load_kv(self, tile_start, buf_id, dma_m0, div, num_dma):
         src_base = self.kv_gmem_elem_offset
