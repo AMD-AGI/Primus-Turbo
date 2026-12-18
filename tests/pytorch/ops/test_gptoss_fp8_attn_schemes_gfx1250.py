@@ -42,7 +42,7 @@ H, HK, D = 8, 1, 64
 def mod_state():
     """module settings a test changes (scheme, dS scale, debug hooks), restored afterwards."""
     keys = ("SCH", "DS_ROW", "QK_SIG", "LEGACY", "CAP", "DBG", "DBG_FS", "DBG_NODPS", "DBG_OPS", "DELTA_DO8",
-            "DO_CURRENT")
+            "DO_CURRENT", "LSUM_FULL")
     old = {k: getattr(fa, k) for k in keys}
     yield fa
     for k, v in old.items():
@@ -114,6 +114,7 @@ def _rel(x, y):
 def test_plain_equals_original_kernels(mod_state, win, dq8):
     q, k, v, do, sink = _inputs(512)
     fa.SCH, fa.DS_ROW, fa.DELTA_DO8 = 0, False, dq8
+    fa.LSUM_FULL = 1   # the original kernels' row sum: P8 x ones
     fa.LEGACY = True
     ref = _run(q, k, v, do, sink, win)
     fa.LEGACY = False
@@ -241,6 +242,41 @@ def test_delta_do8_diffuse_accuracy(mod_state, win):
         err[dq8] = {n: _rel(out[n], r64[n]) for n in ("dq", "dk", "dsink")}
     for n in ("dq", "dk", "dsink"):
         assert err[True][n] <= err[False][n] * 1.05 + 1e-4, (n, err)
+
+
+# ------------------------------------------------------------------ full-causal row sum (A4_LSUM_FULL)
+@pytest.mark.parametrize("env,want", [
+    (dict(), 2), (dict(A4_LSUM_FULL="dot"), 1), (dict(A4_LSUM_FULL="p"), 0), (dict(A4_LSUM_FULL="p8"), 2),
+    (dict(GPTOSS_FP8_ATTN_SUM_DOT="0"), 0),
+])
+def test_lsum_full_default(env, want):
+    """the exact p8 row sum by default; dot and p stay selectable."""
+    e = {k: v for k, v in os.environ.items() if k not in ("A4_LSUM_FULL", "GPTOSS_FP8_ATTN_SUM_DOT")}
+    e.update(env)
+    code = "from primus_turbo.triton.attention import gptoss_sink_attn_fp8 as f; print(f.LSUM_FULL)"
+    p = subprocess.run([sys.executable, "-c", code], env=e, capture_output=True, text=True, timeout=600)
+    assert p.returncode == 0, p.stderr
+    assert int(p.stdout.strip().splitlines()[-1]) == want
+
+
+@pytest.mark.parametrize("sch", [0, 4])
+def test_lsum_full_modes_accuracy(mod_state, sch):
+    """p8 / dot / p on a full-causal layer: same accuracy within 10% (fp64); the window layer does not read the knob."""
+    q, k, v, do, sink = _inputs(1024, seed=6)
+    r64 = _ref(q, k, v, do, sink, -1)
+    fa.install_hooks()
+    fa.SCH = sch
+    err, win = {}, {}
+    for m in (0, 1, 2):
+        fa.LSUM_FULL = m
+        out = _run(q, k, v, do, sink, -1)
+        err[m] = {n: _rel(out[n], r64[n]) for n in ("o", "dq", "dk", "dv")}
+        win[m] = _run(q, k, v, do, sink, 128)
+    for n in ("o", "dq", "dk", "dv"):
+        e = [err[m][n] for m in (0, 1, 2)]
+        assert max(e) <= 1.1 * min(e) + 1e-4, (n, err)
+    for n in NAMES:
+        assert _bad(win[1][n], win[2][n]) == 0 and _bad(win[0][n], win[2][n]) == 0, n
 
 
 # ------------------------------------------------------------------ current dO scale (A4_DO_CURRENT)

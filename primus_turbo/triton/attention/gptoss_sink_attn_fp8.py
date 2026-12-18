@@ -32,13 +32,14 @@ scales; a layer's first step takes current-scaling amax passes):
   Every e4m3 cast saturates (gfx1250's v_cvt_scalef32_pk8_fp8_f32 clamps to +-448: no min / max in the loops).
   O, dQ, dK, dV are written in bf16; the backward saves the FP8 Q / K / V (half the bf16 bytes).
 Per score element the loops spend one fma before the exp2 (raw dot, folded scale, -m or NL = 8 - log2(e) lse from
-the preprocess) and dS = P fma(dP, scale, ND) (ND = -ds_mul delta); the forward's row sums of P are one more WMMA
-(P8 x ones, GPTOSS_FP8_ATTN_SUM_DOT).
+the preprocess) and dS = P fma(dP, scale, ND) (ND = -ds_mul delta); the forward's row sums of P (full-causal layers,
+A4_LSUM_FULL) are the exact vector-unit sum of the e4m3 P8 the PV product takes (p8, default); dot = one more WMMA
+(P8 x ones, the original kernels'), p = the sum of the fp32 p.
 
 Sign schemes (fp8_attn_signs, A4_SCHEME = plain / s1 / s4; default: the GEMMs' NUMBUG_SCHEME): the Scheme 1 / Scheme 4
 launches are the _s4 kernels below (plain runs them at SCH 0, the same code as the original kernels). Per product:
-  forward   Q K^T: sigma only (single WMMA, K = 64; A4_QK=0: plain); P V and the row sum P8 x ones: P8 of key step j
-            carries tau_j = sigma (-1)^j, C-negate through the online-softmax alpha multiply.
+  forward   Q K^T: sigma only (single WMMA, K = 64; A4_QK=0: plain); P V and the row sum P8 x ones (dot): P8 of key
+            step j carries tau_j = sigma (-1)^j, C-negate through the online-softmax alpha multiply.
   dK / dV   K Q^T: as Q K^T; P^T dO (dV) and dS^T Q (dK): P^T8 / dS^T8 carry sigma_n (-1)^t, C-negate on the WMMA;
             V dO^T (dP): the V rows XOR'd once with their Scheme 4 sigma (single WMMA).
   dQ        Q K^T: as above; dO V^T (dP): the dO8 rows XOR'd once with sigma_i, which dS keeps; dS K (dQ): dS8 of step
@@ -133,9 +134,10 @@ _XBR_KERNEL = {"A4_XBR_FWD": ("_s4_fwd_kernel", None), "A4_XBR_WIN": ("_s4_swa_f
                "A4_XBR_DQ": ("_s4_bwd_dq_packed_kernel", 1), "A4_XBR_DKV": ("_s4_bwd_dkdv_packed_kernel", None)}
 XBR_MODES = {kn: (int(os.environ[e]) if e in os.environ else (d if TUNED_DEFAULTS and d is not None else XBR))
              for e, (kn, d) in _XBR_KERNEL.items()}
-# forward row sum l: dot = P8 x ones WMMA (full-causal default = GPTOSS_FP8_ATTN_SUM_DOT), p = VALU sum of the fp32 p
-# (window default), p8 = VALU sum of the e4m3 P8 (exact; the normalizer of exactly the P the PV product takes)
-LSUM_FULL = {"p": 0, "dot": 1, "p8": 2}[os.environ.get("A4_LSUM_FULL", "dot" if SUM_DOT else "p")]
+# forward row sum l: p8 = VALU sum of the e4m3 P8 (exact; the normalizer of exactly the P the PV product takes;
+# full-causal default), dot = P8 x ones WMMA (the original kernels'; under Scheme 4 a one-signed residual remains),
+# p = VALU sum of the fp32 p (window default; full-causal with GPTOSS_FP8_ATTN_SUM_DOT=0)
+LSUM_FULL = {"p": 0, "dot": 1, "p8": 2}[os.environ.get("A4_LSUM_FULL", "p8" if SUM_DOT else "p")]
 LSUM_WIN = {"p": 0, "p8": 2}[os.environ.get("A4_LSUM_WIN", "p")]
 # the 1ce5c8e4-era plain kernels for every launch (plain only; the default runs plain through the _s4 kernels at SCH 0,
 # which compile to the same code)

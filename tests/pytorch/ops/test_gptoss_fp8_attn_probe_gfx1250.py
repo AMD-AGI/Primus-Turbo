@@ -33,7 +33,7 @@ D = 64
 
 @pytest.fixture
 def env():
-    keys = ("SCH", "DS_ROW", "QK_SIG", "CAP", "DBG", "DBG_FS", "DBG_NODPS", "DBG_OPS")
+    keys = ("SCH", "DS_ROW", "QK_SIG", "CAP", "DBG", "DBG_FS", "DBG_NODPS", "DBG_OPS", "LSUM_FULL")
     old = {k: getattr(fa, k) for k in keys}
     s2 = dict(PROBE=dict(scheme2.PROBE), LOG=dict(scheme2.LOG), ATTN_EXPECT=dict(scheme2.ATTN_EXPECT))
     s2v = dict(SCHEME=scheme2.SCHEME, COUNT=scheme2.COUNT)
@@ -107,9 +107,13 @@ def test_probe_dump_leaves_outputs_unchanged(env, win, sch):
 
 @pytest.mark.parametrize("win", [-1, 128])
 @pytest.mark.parametrize("sch", [0, 1, 4])
-def test_probe_dump_layout(env, win, sch):
+@pytest.mark.parametrize("lsum", [2, 1])
+def test_probe_dump_layout(env, win, sch, lsum):
     """relative rms error of every product vs fp64 of its dumped operands: ~1e-5 .. 1e-3 (WMMA rounding; the plain
     arm's floor bias accumulates over the dK / dV query steps); a misplaced or mis-signed dump block gives O(1)."""
+    if win >= 0 and lsum != 2:
+        pytest.skip("the window layer does not read A4_LSUM_FULL")
+    fa.LSUM_FULL = lsum   # 2: p8 (default), 1: dot (the P8 x ones product, probed as Psum)
     q, k, v, do, sink = _inputs(1, 1024, 8, 1)
     st = _warm(q, k, v, do, sink, win, sch)
     scheme2.PROBE.update(on=True, layers={0}, done=set(), out=[])
@@ -148,7 +152,11 @@ def _megatron_qkv(mixed, H, HK):
 @pytest.mark.parametrize("layout", ["bshd", "megatron"])
 @pytest.mark.parametrize("win", [-1, 128])
 @pytest.mark.parametrize("sch", [0, 4])
-def test_probe_end_to_end(env, win, sch, layout):
+@pytest.mark.parametrize("lsum", [2, 1])
+def test_probe_end_to_end(env, win, sch, layout, lsum):
+    if win >= 0 and lsum != 2:
+        pytest.skip("the window layer does not read A4_LSUM_FULL")
+    fa.LSUM_FULL = lsum   # 2: p8 (default), 1: dot (the P8 x ones product, probed as Psum)
     B, S, H, HK = 2, 4096, 16, 2
     q, k, v, do, sink = _inputs(B, S, H, HK, grad=True)
     if layout == "megatron":
