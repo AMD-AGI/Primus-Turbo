@@ -165,7 +165,9 @@ def _quantize_row(x, recipe, dropped, config):
 def _gemm_nt(a, a_s, b, b_s, out_dtype, config, rank_a=None, rank_b=None):
     # GEMMFP4FlyDSLBackend.run forwards straight to this with these exact kwargs; going
     # direct is what lets the rank operands through without touching the dispatcher.
-    from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import gemm_mxfp4_flydsl_kernel
+    # The stock module, not the shim: rank_a / rank_b / scales_prepacked / k exist only in stock's kernel,
+    # not in the P3 fork the shim serves under FLUX_FP4_PASSES.
+    from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock import gemm_mxfp4_flydsl_kernel
 
     return gemm_mxfp4_flydsl_kernel(
         a,

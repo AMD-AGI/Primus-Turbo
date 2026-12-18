@@ -62,7 +62,10 @@ from primus_turbo.flydsl.utils.gemm_epilogue_helper import (
     StoreCSwiGLU,
     StoreCSwiGLUQuant,
 )
-from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import (
+
+# The stock module, not the shim: with FLUX_FP4_PASSES the shim serves the P3 fork, whose builders
+# lack the arguments (wm, store_aux, ...) the grouped kernels pass.
+from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock import (
     _MXFP4_PRESHUF_BLK,
     _MXFP4_PRESHUF_FO,
     MfmaScaleFp4,
