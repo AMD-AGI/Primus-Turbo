@@ -104,7 +104,7 @@ def rl_attention_fwd_impl(
     vis_hi: Optional[torch.Tensor],
     sinks: Optional[torch.Tensor],
     return_lse: bool,
-    mode: str,
+    split_mode: str,
     tile_size: int,
     segment_size: int,
     block_m: int,
@@ -136,7 +136,7 @@ def rl_attention_fwd_impl(
         vis_hi=vis_hi,
         sinks=sinks,
         return_lse=return_lse,
-        mode=mode,
+        mode=split_mode,
         tile_size=tile_size,
         segment_size=segment_size,
         block_m=block_m,
@@ -155,7 +155,7 @@ def rl_attention_fwd_impl(
 @rl_attention_fwd_impl.register_fake
 def _rl_attention_fwd_impl_meta(
     q, k, v, cu_seqlens_q, cu_seqlens_k, seq_lens, block_table, max_seqlen_q, max_seqlen_k,
-    softmax_scale, window_left, vis_lo, vis_hi, sinks, return_lse, mode, tile_size, segment_size,
+    softmax_scale, window_left, vis_lo, vis_hi, sinks, return_lse, split_mode, tile_size, segment_size,
     block_m, num_warps, num_stages, waves_per_eu, split_programs, pack, wave_rows, backend, score_scale="fp32", lse="fast",
 ):  # fmt: skip
     num_tokens, num_q_heads, _ = q.shape
@@ -163,7 +163,9 @@ def _rl_attention_fwd_impl_meta(
     return q.new_empty((num_tokens, num_q_heads, v.shape[-1])), q.new_empty(lse_shape, dtype=torch.float32)
 
 
-@torch.library.custom_op("primus_turbo::rl_attention_fwd_out_impl", mutates_args=("out",), device_types="cuda")
+@torch.library.custom_op(
+    "primus_turbo::rl_attention_fwd_out_impl", mutates_args=("out",), device_types="cuda"
+)
 def rl_attention_fwd_out_impl(
     out: torch.Tensor,
     q: torch.Tensor,
@@ -180,7 +182,7 @@ def rl_attention_fwd_out_impl(
     vis_lo: Optional[torch.Tensor],
     vis_hi: Optional[torch.Tensor],
     sinks: Optional[torch.Tensor],
-    mode: str,
+    split_mode: str,
     tile_size: int,
     segment_size: int,
     block_m: int,
@@ -211,7 +213,7 @@ def rl_attention_fwd_out_impl(
         vis_hi=vis_hi,
         sinks=sinks,
         return_lse=False,
-        mode=mode,
+        mode=split_mode,
         tile_size=tile_size,
         segment_size=segment_size,
         block_m=block_m,
@@ -230,7 +232,7 @@ def rl_attention_fwd_out_impl(
 @rl_attention_fwd_out_impl.register_fake
 def _rl_attention_fwd_out_impl_meta(
     out, q, k, v, cu_seqlens_q, cu_seqlens_k, seq_lens, block_table, max_seqlen_q, max_seqlen_k,
-    softmax_scale, window_left, vis_lo, vis_hi, sinks, mode, tile_size, segment_size,
+    softmax_scale, window_left, vis_lo, vis_hi, sinks, split_mode, tile_size, segment_size,
     block_m, num_warps, num_stages, waves_per_eu, split_programs, pack, wave_rows, backend, score_scale="fp32", lse="fast",
 ):  # fmt: skip
     return None

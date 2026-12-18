@@ -316,7 +316,9 @@ def test_model_shape_rollout_matches_training(dtype, shape, chunk):
                     block_table[: len(lens)], t1 - t0, max(lens), d**-0.5, window_left=window, sinks=sinks,
                     kernel_options={"MODE": mode},
                 )  # fmt: skip
-                assert _bits_equal(out[: t1 - t0], training[t0:t1]), f"tokens [{t0}, {t1}) other={with_other} {mode}"
+                assert _bits_equal(out[: t1 - t0], training[t0:t1]), (
+                    f"tokens [{t0}, {t1}) other={with_other} {mode}"
+                )
 
 
 # ----------------------------------------------------------------------------- visibility, sinks
@@ -428,7 +430,9 @@ def _graph_decode_check(
         q.copy_(torch.randn(batch, hq, d, generator=gen))
         seq_lens.copy_(torch.tensor(lens, dtype=torch.int32))
         rel_hi.copy_(seq_lens - 1)
-        rel_lo.copy_(torch.tensor([int(torch.randint(0, n, (1,), generator=gen)) for n in lens], dtype=torch.int32))
+        rel_lo.copy_(
+            torch.tensor([int(torch.randint(0, n, (1,), generator=gen)) for n in lens], dtype=torch.int32)
+        )
         graph.replay()
         assert _bits_equal(out, call(max(lens))), f"graph replay at lens {lens}"
 
@@ -474,13 +478,69 @@ def test_masked_paged_under_inference_mode(heads, small_segments):
         rel = create_block_mask(rlo, rhi, cu_seqlens_q=cu_q, seq_lens=seq_lens)
         glob = create_block_mask(rel.lo.clone(), rel.hi.clone())
         args = (q, k_cache, v_cache, cu_q, seq_lens, block_table, 1, max(lens), d**-0.5)
-        return [rl_paged_attention_func(*args, block_mask=m, window_left=w) for m in (rel, glob) for w in (-1, 50)]
+        return [
+            rl_paged_attention_func(*args, block_mask=m, window_left=w) for m in (rel, glob) for w in (-1, 50)
+        ]
 
     want = run(q, seq_lens, rlo, rhi)
     with torch.inference_mode():
         got = run(q.clone(), seq_lens.clone(), rlo.clone(), rhi.clone())
     for i, (g, w) in enumerate(zip(got, want)):
         assert _bits_equal(g, w), f"call {i} under inference_mode"
+
+
+def _compile_check(kernel_options, hq, hkv, d):
+    """torch.compile(fullgraph=True), as vLLM and compiled trainers run the model: paged decode into
+    a caller's out= buffer, paged decode with a sequence-position mask and window built in the graph,
+    and training forward + backward with sinks and one cu_seqlens tensor for queries and keys. Each
+    traces without a graph break and gives the eager bits."""
+    lens = [300, 7, 129]
+    _, k, v, cu_k = _varlen(lens, hq, hkv, d, torch.bfloat16, seed=28)
+    k_cache, v_cache, block_table, seq_lens = _paged(k, v, cu_k, 64, seed=28)
+    q = _varlen([1] * len(lens), hq, hkv, d, torch.bfloat16, seed=29)[0]
+    cu_q = _cu([1] * len(lens))
+    out = torch.zeros(len(lens) + 5, hq * d, dtype=torch.bfloat16, device=DEVICE)
+    rlo = torch.tensor([37, 0, 100], dtype=torch.int32, device=DEVICE)
+    rhi = seq_lens - 1
+    args = (q, k_cache, v_cache, cu_q, seq_lens, block_table, 1, max(lens))
+    sinks = _sinks(hq, 28)
+
+    def decode_out():
+        rl_paged_attention_func(*args, kernel_options=kernel_options, out=out)
+        return [out.clone()]
+
+    def decode_mask():
+        mask = create_block_mask(rlo, rhi, window_left=50, cu_seqlens_q=cu_q, seq_lens=seq_lens)
+        return [rl_paged_attention_func(*args, block_mask=mask, sinks=sinks, kernel_options=kernel_options)]
+
+    qt, kt, vt, cu = _varlen(LENS, hq, hkv, d, torch.bfloat16, seed=30)
+    qt, kt, vt = (t.requires_grad_() for t in (qt, kt, vt))
+    dout = torch.randn_like(qt)
+
+    def train_fwd():
+        return rl_flash_attn_varlen_func(
+            qt, kt, vt, cu, cu, max(LENS), max(LENS), sinks=sinks, kernel_options=kernel_options
+        )
+
+    def train(fwd):
+        o = fwd()
+        return [o.detach(), *torch.autograd.grad(o, (qt, kt, vt), dout)]
+
+    for name, eager, compiled in (
+        ("decode out=", decode_out, lambda: torch.compile(decode_out, fullgraph=True)()),
+        ("decode mask", decode_mask, lambda: torch.compile(decode_mask, fullgraph=True)()),
+        ("train", lambda: train(train_fwd), lambda: train(torch.compile(train_fwd, fullgraph=True))),
+    ):
+        torch._dynamo.reset()
+        want = eager()
+        got = compiled()
+        for i, (g, w) in enumerate(zip(got, want)):
+            assert _bits_equal(g, w), f"{name}: output {i} differs from eager under torch.compile"
+
+
+@pytest.mark.parametrize("heads", MODEL_HEADS, ids=MODEL_IDS)
+def test_torch_compile_fullgraph(heads):
+    _compile_check(None, *heads)
 
 
 def test_sequence_position_mask():
@@ -633,7 +693,9 @@ def test_causal_backward_with_sinks(heads, window):
     hq, hkv, d = heads
     q, k, v, cu = _varlen([33, 200, 129], hq, hkv, d, torch.bfloat16, seed=15)
     sinks = _sinks(hq, 15)
-    dout = torch.randn(q.shape[0], hq, d, generator=torch.Generator().manual_seed(16)).to(DEVICE, torch.bfloat16)
+    dout = torch.randn(q.shape[0], hq, d, generator=torch.Generator().manual_seed(16)).to(
+        DEVICE, torch.bfloat16
+    )
     for dsink in ("fast", "exact"):
         kw = dict(window_left=window, kernel_options={"DSINK": dsink})
         got = _grads(q, k, v, cu, 200, d**-0.5, dout, sinks, **kw)

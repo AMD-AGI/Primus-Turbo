@@ -288,7 +288,9 @@ def create_block_mask(
         tokens = torch.arange(mask.num_tokens, dtype=torch.int32, device=mask.lo.device)
         seq = torch.searchsorted(cu_seqlens_q[1:].to(torch.int32), tokens, right=True)
         base = starts.to(torch.int32)[seq]
-        return RLBlockMask((mask.lo + base).contiguous(), (mask.hi + base).contiguous()).with_window(window_left)
+        return RLBlockMask((mask.lo + base).contiguous(), (mask.hi + base).contiguous()).with_window(
+            window_left
+        )
     if cu_seqlens_k is not None or seq_lens is not None:
         raise ValueError("cu_seqlens_k / seq_lens convert sequence positions, which also need cu_seqlens_q")
     if hi is None:
@@ -398,6 +400,8 @@ class RLFlashAttnVarlenFunc(torch.autograd.Function):
         ctx, q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, window_left, vis_lo,
         vis_hi, sinks, opts,
     ):  # fmt: skip
+        if cu_seqlens_k is None:
+            cu_seqlens_k = cu_seqlens_q
         sinks32 = sinks.to(torch.float32).contiguous() if sinks is not None else None
         out, lse = rl_attention_impl.rl_attention_fwd_impl(
             q, k, v, cu_seqlens_q, cu_seqlens_k, None, None, max_seqlen_q, max_seqlen_k, softmax_scale,
@@ -448,8 +452,11 @@ def rl_flash_attn_varlen_func(
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** -0.5
     window_left, block_mask, _ = _prepare(q.shape[0], q.shape[1], window_left, block_mask, sinks)
+    # torch.compile cannot trace an autograd.Function given one tensor twice; self-attention
+    # usually passes the same cu_seqlens for queries and keys.
     out, lse = RLFlashAttnVarlenFunc.apply(
-        q, k, v, cu_seqlens_q, cu_seqlens_k, int(max_seqlen_q), int(max_seqlen_k), float(softmax_scale),
+        q, k, v, cu_seqlens_q, None if cu_seqlens_k is cu_seqlens_q else cu_seqlens_k,
+        int(max_seqlen_q), int(max_seqlen_k), float(softmax_scale),
         window_left, block_mask.lo if block_mask is not None else None,
         block_mask.hi if block_mask is not None else None, sinks, opts,
     )  # fmt: skip

@@ -22,6 +22,7 @@ from primus_turbo.pytorch.ops.attention.rl_attention import (
 from tests.pytorch.ops.test_rl_attention import (
     DEVICE,
     _bits_equal,
+    _compile_check,
     _cu,
     _graph_decode_check,
     _interleave_pages,
@@ -157,7 +158,9 @@ def test_strided_kv_layouts():
     kv_cache = torch.cat([k_cache, v_cache], dim=2)
     k_view, v_view = kv_cache[:, :, :hkv], kv_cache[:, :, hkv:]
     assert _row_stride(k_view, d) == _row_stride(v_view, d) == 2 * hkv * d
-    paged = rl_paged_attention_func(q, k_view, v_view, cu, seq_lens, block_table, 1024, 1024, kernel_options=FLY)
+    paged = rl_paged_attention_func(
+        q, k_view, v_view, cu, seq_lens, block_table, 1024, 1024, kernel_options=FLY
+    )
     assert _bits_equal(paged, want)
     k_t = k.transpose(1, 2).contiguous().transpose(1, 2)  # [T, Hkv, D] with head stride 1
     assert _row_stride(k_t, d) is None
@@ -228,7 +231,15 @@ def test_masked_decode_graph_replay(mode):
     """FlyDSL: a captured graph whose sequence-position mask and window are built inside the call
     from buffers updated in place follows the live bounds on every replay."""
     steps = [[1500, 3000, 200, 64], [1501, 8192, 1024, 1025], [65, 66, 67, 68]]
-    _graph_decode_check(32, 8, 128, 64, 8192, steps, {**FLY, "MODE": mode}, window_left=1000, seed=25, masked=True)
+    _graph_decode_check(
+        32, 8, 128, 64, 8192, steps, {**FLY, "MODE": mode}, window_left=1000, seed=25, masked=True
+    )
+
+
+@pytest.mark.parametrize("heads", HEADS[:2])
+def test_torch_compile_fullgraph(heads):
+    """FlyDSL under torch.compile(fullgraph=True): paged out=, in-graph mask, training fwd + bwd."""
+    _compile_check(FLY, *heads)
 
 
 def test_masked_paged_under_inference_mode():
@@ -271,7 +282,9 @@ def test_split_programs_bitwise():
     fused = rl_paged_attention_func(*args, kernel_options={**FLY, "MODE": "fused"})
     for programs in (1, 2, 3, 64):
         opts = {**FLY, "MODE": "split", "SPLIT_PROGRAMS": programs}
-        assert _bits_equal(rl_paged_attention_func(*args, kernel_options=opts), fused), f"SPLIT_PROGRAMS={programs}"
+        assert _bits_equal(rl_paged_attention_func(*args, kernel_options=opts), fused), (
+            f"SPLIT_PROGRAMS={programs}"
+        )
 
 
 @pytest.mark.parametrize("split", [False, True])
@@ -385,7 +398,9 @@ def test_bf16_score_scale(heads, window):
                 block_table[: len(lens)], t1 - t0, max(lens), window_left=window, sinks=sinks,
                 kernel_options={**opts, "MODE": mode},
             )  # fmt: skip
-            assert _bits_equal(out[: t1 - t0], training[t0:t1]), f"tokens [{t0}, {t1}) {mode} other={with_other}"
+            assert _bits_equal(out[: t1 - t0], training[t0:t1]), (
+                f"tokens [{t0}, {t1}) {mode} other={with_other}"
+            )
 
 
 @pytest.mark.parametrize("heads", HEADS[:2])
