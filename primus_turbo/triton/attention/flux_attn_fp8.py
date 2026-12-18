@@ -29,8 +29,11 @@ loops only:
     by the last step's sign. The C-negate is free: forward in the online-softmax rescale (-alpha), dK / dQ in the
     dS rescale (-ratio), dV through the WMMA C-negate modifier (fp8_attn_signs LLIR fold).
   * Scheme 4: Scheme 1 + one random sign sigma per program tile and product (Y = sigma S1(sigma A)); the
-    single-WMMA products dP (V dO^T, dO V^T: K = D = 128, one 16x16x128 WMMA) take sigma only (Y = sigma F(sigma A));
-    Q K^T stays plain (its floor bias only shifts the softmax rows). sigma as the GPT-OSS FP8 attention:
+    single-WMMA products dP (V dO^T, dO V^T: K = D = 128, one 16x16x128 WMMA) take sigma only (Y = sigma F(sigma A)).
+    Q K^T (one 16x16x128 WMMA) takes sigma only too (QK_SIG, default on): one sigma per 128-row query block and
+    (b, h), SALT_QKF, on the e4m3 Q (sign-bit XOR) and on the result; the backward's recomputations (K Q^T in dK / dV,
+    Q K^T in dQ) use the same sigma per element, so they recompute the forward's S bits. floor(-x) = -ceil(x): the
+    WMMA floor bias of S is zero in expectation over sigma. sigma as the GPT-OSS FP8 attention:
     bit 0 of fmix32(ps ^ fmix32(tile key)), ps = fmix32(fmix32(word) ^ product salt), tile key = (b H + h) n + tile,
     word = the call's seed word (fp8_attn_signs.CallSeed); the forward stores it for the backward of the call.
 """
@@ -41,7 +44,18 @@ import torch
 import triton
 import triton.language as tl
 
-from .fp8_attn_signs import SALT_DKV, SALT_DPB, SALT_DQ, SALT_PV, SCH, _pseed, _sig1, _xsign8, register_kernels
+from .fp8_attn_signs import (
+    SALT_DKV,
+    SALT_DPB,
+    SALT_DQ,
+    SALT_PV,
+    SALT_QKF,
+    SCH,
+    _pseed,
+    _sig1,
+    _xsign8,
+    register_kernels,
+)
 
 FP8 = torch.float8_e4m3fn
 FP8_MAX = 448.0
@@ -62,6 +76,10 @@ CFG = {
     "dq": _cfg("FLUX_FP8_ATTN_DQ", (64, 64, 4, 2)),
 }
 LSUM = int(os.environ.get("FLUX_FP8_ATTN_LSUM", "0"))
+# Scheme 4 sigma on Q K^T and its backward recomputations (FLUX_FP8_ATTN_QK_SIG=0: Q K^T plain, for A/B tests only).
+# One sigma per QKB query rows: the forward / dQ BLOCK_M and the dK / dV query step must divide QKB.
+QK_SIG = os.environ.get("FLUX_FP8_ATTN_QK_SIG", "1") == "1"
+QKB = 128
 
 CAP = None  # test hook (dict): the launchers store their FP8 operands, scales, lse / delta into it
 
@@ -177,11 +195,12 @@ def _flux_fp8_fwd_kernel(
     sqb, sqs, sqh, sob, sos, soh,
     S, H, sm_scale,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, LSUM: tl.constexpr, SCH: tl.constexpr,
-    FS: tl.constexpr = 0, DBGM: tl.constexpr = 0,
+    FS: tl.constexpr = 0, DBGM: tl.constexpr = 0, QKS: tl.constexpr = 0,
 ):
     """grid (S / BLOCK_M, B H). Q / K / V e4m3 [B, S, H, D] (same strides). SCH > 0: P8 of key step t carries
     tau_t = sigma (-1)^t (sigma = 1 for Scheme 1); PV (and P x ones) negate their accumulator on every step through
-    the alpha multiply; O and l are multiplied by the last tau."""
+    the alpha multiply; O and l are multiplied by the last tau. QKS (Scheme 4): S = sq (sq Q) K^T, sq the tile sign of
+    the 128-row query block (SALT_QKF). FS = a + 16 c: a forces the PV sign, c the Q K^T sign (as _tsig's FS)."""
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = (bh // H).to(tl.int64)
@@ -199,6 +218,9 @@ def _flux_fp8_fwd_kernel(
         sg = qk_scale * 0.0 + 1.0
     base = b * sqb + h * sqh
     q = tl.load(Q + base + offs_m[:, None] * sqs + offs_d[None, :])
+    if QKS:
+        sq = _tsig(SEED, SALT_QKF, bh * (S // 128) + (pid_m * BLOCK_M) // 128, (FS // 16) % 4)
+        q = _xsign8(q, sq)
     kt_base = K + base + offs_d[:, None] + offs_n[None, :] * sqs  # K^T [D, BN]
     v_base = V + base + offs_n[:, None] * sqs + offs_d[None, :]  # V [BN, D]
     m_i = tl.full([BLOCK_M], -1.0e30, dtype=tl.float32)
@@ -209,6 +231,8 @@ def _flux_fp8_fwd_kernel(
     for start_n in range(0, S, BLOCK_N):
         kt = tl.load(kt_base + start_n * sqs)
         s = tl.dot(q, kt)
+        if QKS:
+            s = s * sq
         m_new = tl.maximum(m_i, tl.max(s, 1) * qk_scale - 8.0)
         alpha = tl.math.exp2(m_i - m_new)
         p = tl.math.exp2(tl.fma(s, qk_scale, -m_new[:, None]))  # 2^8 P (row max of the step <= 256)
@@ -282,13 +306,15 @@ def _flux_fp8_dkdv_kernel(
     sqb, sqs, sqh, sdb, sds, sdh, sgb, sgs, sgh,
     S, H, sm_scale,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, SCH: tl.constexpr,
-    FS: tl.constexpr = 0, DBGM: tl.constexpr = 0,
+    FS: tl.constexpr = 0, DBGM: tl.constexpr = 0, QKS: tl.constexpr = 0,
 ):
-    """grid (S / BLOCK_N, B H): dK, dV of BLOCK_N key rows over all query blocks (FS = a + 4 b: a forces the P^T / dS^T
-    sign, b the dP^T sign, as _tsig's FS; SEED: the forward's stored word). Q / K / V e4m3 (same strides), dO
-    e4m3 (strides sd*); DK / DV bf16 (strides sg*). SCH > 0: P^T8 and dS^T8 carry tau_t = sigma (-1)^t (one sigma
-    per tile, SALT_DKV), dV / dK negate their accumulator every step (dV: WMMA C-negate via the LLIR fold, dK: the
-    -ratio rescale); Scheme 4: the dP^T product V dO^T takes its own tile sign (V XOR'd once, SALT_DPB)."""
+    """grid (S / BLOCK_N, B H): dK, dV of BLOCK_N key rows over all query blocks (FS = a + 4 b + 16 c: a forces the
+    P^T / dS^T sign, b the dP^T sign, c the K Q^T sign, as _tsig's FS; SEED: the forward's stored word). QKS: the
+    recomputed S^T of query step m is sq (K (sq Q^T)), sq = the forward's Q K^T sign of that query block.
+    Q / K / V e4m3 (same strides), dO e4m3 (strides sd*); DK / DV bf16 (strides sg*). SCH > 0: P^T8 and dS^T8 carry
+    tau_t = sigma (-1)^t (one sigma per tile, SALT_DKV), dV / dK negate their accumulator every step (dV: WMMA
+    C-negate via the LLIR fold, dK: the -ratio rescale); Scheme 4: the dP^T product V dO^T takes its own tile sign
+    (V XOR'd once, SALT_DPB)."""
     pid_n = tl.program_id(0)
     bh = tl.program_id(1)
     b = (bh // H).to(tl.int64)
@@ -309,7 +335,7 @@ def _flux_fp8_dkdv_kernel(
     if SCH == 4:
         tkey = bh * tl.num_programs(0) + pid_n
         sg = _tsig(SEED, SALT_DKV, tkey, FS % 4)
-        sv = _tsig(SEED, SALT_DPB, tkey, FS // 4)
+        sv = _tsig(SEED, SALT_DPB, tkey, (FS // 4) % 4)
         v = _xsign8(v, sv)
         dpr = dpr * sv
     else:
@@ -323,10 +349,17 @@ def _flux_fp8_dkdv_kernel(
     dv = tl.zeros([BLOCK_N, D], dtype=tl.float32)
     rmax = tl.full([BLOCK_N], 2.0 ** -60, dtype=tl.float32)
     sc = _p2scale(rmax)
+    if QKS:
+        psq = _pseed(SEED, SALT_QKF)
     for start_m in range(0, S, BLOCK_M):
         qt = tl.load(qt_base + start_m * sqs)
         nl = tl.load(NL + bh * S + start_m + offs_m)
-        pt = tl.math.exp2(tl.fma(tl.dot(k, qt), qk_scale, nl[None, :]))  # 2^8 P^T [BN, BM]
+        if QKS:
+            sq = _sig1(psq, bh * (S // 128) + start_m // 128, (FS // 16) % 4)
+            st = tl.dot(k, _xsign8(qt, sq)) * sq
+        else:
+            st = tl.dot(k, qt)
+        pt = tl.math.exp2(tl.fma(st, qk_scale, nl[None, :]))  # 2^8 P^T [BN, BM]
         do = tl.load(do_base + start_m * sds)
         if SCH == 0:
             pt8 = pt.to(DO.dtype.element_ty)
@@ -380,9 +413,10 @@ def _flux_fp8_dq_kernel(
     sqb, sqs, sqh, sdb, sds, sdh, sgb, sgs, sgh,
     S, H, sm_scale,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, SCH: tl.constexpr,
-    FS: tl.constexpr = 0, DBGM: tl.constexpr = 0,
+    FS: tl.constexpr = 0, DBGM: tl.constexpr = 0, QKS: tl.constexpr = 0,
 ):
-    """grid (S / BLOCK_M, B H): dQ of BLOCK_M query rows over all key blocks. SCH > 0: dS8 of step t carries
+    """grid (S / BLOCK_M, B H): dQ of BLOCK_M query rows over all key blocks (FS = a + 16 c: a forces the dO sign,
+    c the Q K^T sign; QKS: the recomputed S = sq (sq Q) K^T, as the forward). SCH > 0: dS8 of step t carries
     sd tau_t (tau_t = (-1)^t; Scheme 4: sd = the tile sign of dO8, SALT_DQ, which signs the dP product dO V^T and is
     kept in dS as the dQ chain's sigma; SEED: the forward's stored word); dQ negates its accumulator every step through the -ratio rescale."""
     pid_m = tl.program_id(0)
@@ -404,6 +438,9 @@ def _flux_fp8_dq_kernel(
     r = bh * S + offs_m
     nl = tl.load(NL + r)
     nd = tl.load(ND + r)
+    if QKS:
+        sq = _tsig(SEED, SALT_QKF, bh * (S // 128) + (pid_m * BLOCK_M) // 128, (FS // 16) % 4)
+        q = _xsign8(q, sq)
     if SCH == 4:
         sd = _tsig(SEED, SALT_DQ, bh * tl.num_programs(0) + pid_m, FS % 4)
         do = _xsign8(do, sd)
@@ -419,7 +456,10 @@ def _flux_fp8_dq_kernel(
     sc = _p2scale(rmax)
     for start_n in range(0, S, BLOCK_N):
         kt = tl.load(kt_base + start_n * sqs)
-        p = tl.math.exp2(tl.fma(tl.dot(q, kt), qk_scale, nl[:, None]))  # 2^8 P [BM, BN]
+        s = tl.dot(q, kt)
+        if QKS:
+            s = s * sq
+        p = tl.math.exp2(tl.fma(s, qk_scale, nl[:, None]))  # 2^8 P [BM, BN]
         vt = tl.load(vt_base + start_n * sqs)
         dp = tl.dot(do, vt)
         ds = p * tl.fma(dp, dp_scale, nd[:, None])  # 2^8 sd dS
@@ -474,10 +514,23 @@ def _scheme(scheme):
     return s
 
 
-def flux_attn_fp8_fwd(q, k, v, sm_scale, word=None, scheme=None, dbg=None, fs=0):
+def _qks(scheme, qk):
+    """the Q K^T sigma switch of a launch (Scheme 4 only; qk None = QK_SIG); checks the query-block alignment."""
+    on = scheme == 4 and (QK_SIG if qk is None else bool(qk))
+    if on:
+        for name in ("fwd", "dq"):
+            if QKB % CFG[name][0]:
+                raise ValueError(f"FLUX FP8 attention: {name} BLOCK_M {CFG[name][0]} must divide {QKB} (Q K^T sigma)")
+        if QKB % CFG["dkdv"][0]:
+            raise ValueError(f"FLUX FP8 attention: dkdv BLOCK_M {CFG['dkdv'][0]} must divide {QKB} (Q K^T sigma)")
+    return int(on)
+
+
+def flux_attn_fp8_fwd(q, k, v, sm_scale, word=None, scheme=None, dbg=None, fs=0, qk=None):
     """q, k, v [B, S, H, 128] bf16 -> (o bf16 [B, S, H, D], lse fp32 [B, H, S], ctx): ctx = (q8, k8, v8, sc, sds) for
     the backward. word: the call's seed word (int32 [1] device tensor, fp8_attn_signs.CallSeed.next(); Scheme 4), copied
-    into sds by the kernel; scheme: None = fp8_attn_signs.SCH."""
+    into sds by the kernel; scheme: None = fp8_attn_signs.SCH; qk: Scheme 4 sigma on Q K^T (None = QK_SIG; the backward
+    must use the same)."""
     scheme = _scheme(scheme)
     if scheme == 4 and word is None:
         raise ValueError("FLUX FP8 attention: Scheme 4 needs the call's seed word")
@@ -502,14 +555,15 @@ def flux_attn_fp8_fwd(q, k, v, sm_scale, word=None, scheme=None, dbg=None, fs=0)
         q8, k8, v8, o, lse, sc, word, sds, d1, d2,
         q8.stride(0), q8.stride(1), q8.stride(2), o.stride(0), o.stride(1), o.stride(2),
         S, H, sm_scale,
-        BLOCK_M=BM, BLOCK_N=BN, D=D, LSUM=LSUM, SCH=scheme, FS=fs, DBGM=dbgm, num_warps=nw, num_stages=ns,
+        BLOCK_M=BM, BLOCK_N=BN, D=D, LSUM=LSUM, SCH=scheme, FS=fs, DBGM=dbgm, QKS=_qks(scheme, qk), num_warps=nw,
+        num_stages=ns,
     )
     if CAP is not None:
         CAP.update(q8=q8, k8=k8, v8=v8, sc=sc, lse=lse)
     return o, lse, (q8, k8, v8, sc, sds)
 
 
-def flux_attn_fp8_bwd(do, o, lse, ctx, sm_scale, scheme=None, dbg=None, fs=0):
+def flux_attn_fp8_bwd(do, o, lse, ctx, sm_scale, scheme=None, dbg=None, fs=0, qk=None):
     """dO bf16, o / lse of the forward, ctx = (q8, k8, v8, sc, sds) -> dq, dk, dv bf16 [B, S, H, D] (Scheme 4 signs
     from the forward's seed word sds)."""
     scheme = _scheme(scheme)
@@ -546,14 +600,14 @@ def flux_attn_fp8_bwd(do, o, lse, ctx, sm_scale, scheme=None, dbg=None, fs=0):
         q8, k8, v8, do8, nl, nd, dk, dv, sc, sds, d1, d2,
         q8.stride(0), q8.stride(1), q8.stride(2), do8.stride(0), do8.stride(1), do8.stride(2),
         dk.stride(0), dk.stride(1), dk.stride(2), S, H, sm_scale,
-        BLOCK_M=BM, BLOCK_N=BN, D=D, SCH=scheme, FS=fs, DBGM=dbgm, num_warps=nw, num_stages=ns,
+        BLOCK_M=BM, BLOCK_N=BN, D=D, SCH=scheme, FS=fs, DBGM=dbgm, QKS=_qks(scheme, qk), num_warps=nw, num_stages=ns,
     )
     BM, BN, nw, ns = CFG["dq"]
     _flux_fp8_dq_kernel[(S // BM, B * H)](
         q8, k8, v8, do8, nl, nd, dq, sc, sds, d3, d4,
         q8.stride(0), q8.stride(1), q8.stride(2), do8.stride(0), do8.stride(1), do8.stride(2),
         dq.stride(0), dq.stride(1), dq.stride(2), S, H, sm_scale,
-        BLOCK_M=BM, BLOCK_N=BN, D=D, SCH=scheme, FS=fs, DBGM=dbgm, num_warps=nw, num_stages=ns,
+        BLOCK_M=BM, BLOCK_N=BN, D=D, SCH=scheme, FS=fs, DBGM=dbgm, QKS=_qks(scheme, qk), num_warps=nw, num_stages=ns,
     )
     if CAP is not None:
         CAP.update(do8=do8, sc_bwd=sc, nl=nl, nd=nd)
