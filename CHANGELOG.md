@@ -29,6 +29,12 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   the reduce runs in fp32 on CUs and is bitwise reproducible; the calls can be captured into a CUDA
   graph. Their workspace and SDMA pusher (`primus_turbo.pytorch.kernels.zero`) also build on gfx950.
   See [Zero](./docs/features/zero.md#zero-collectives).
+- Zero GEMM: `zero_gemm` (bf16 `a @ b.T`) in `primus_turbo.pytorch.ops`, on the HipKittens CDNA5
+  GEMM tile on gfx1250 (CDNA4 on gfx950), 1.25x hipBLASLt (geomean) on the GEMMs of tensor-parallel
+  AG / RS layers on MI455X, up to 2.8 PFLOPS; the tile the Zero collective GEMMs build on. On gfx950
+  also `zero_gemm_wgrad`, the weight gradient split over K and summed in a fixed order (bitwise
+  reproducible). `3rdparty/hipkittens` moves to aa66af16 (`udna1` renamed `cdna5`; the gfx950
+  HipKittens attention kernels build unchanged). See [Zero](./docs/features/zero.md#zero-gemm).
 - `primus_turbo.capabilities`: `has(feature, arch)` and `features(arch)` tell a caller outside
   Primus-Turbo which architecture-specific features this installation has, without importing torch
   when `arch` is given; also `python -m primus_turbo.capabilities`. The answers come from the

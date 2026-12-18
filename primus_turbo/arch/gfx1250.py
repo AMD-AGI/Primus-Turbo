@@ -65,6 +65,8 @@ SOURCES = (
     "csrc/kernels/zero/ep/gfx1250",
     # The reduce of the Zero standalone reduce-scatter / all-reduce (primus_turbo.pytorch.ops.zero_collective)
     "csrc/kernels/zero/collective/gfx1250",
+    # The Zero GEMM tile on HipKittens CDNA5 (primus_turbo.pytorch.ops.zero_gemm)
+    "csrc/kernels/zero/gemm/gfx1250",
 )
 
 # Names that still carry the tag where the layout wants a gfx1250/ directory: a file or directory name

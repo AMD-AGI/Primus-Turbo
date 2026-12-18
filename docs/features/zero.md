@@ -15,7 +15,7 @@ Zero is a family of modules over one shared SDMA layer:
 | common | user-mode SDMA queues and packets, the gfx1250 queue registry, system-scope sync | yes | yes | available |
 | [ZeroEP](#zeroep) | MoE expert-parallel dispatch, replay and combine through a shared staging pool (`ZeroEPPool`) | yes | yes | available |
 | [Zero collectives](#zero-collectives) | standalone all-gather, reduce-scatter, all-reduce, all-to-all; the SDMA pusher and workspace the fused ops share | yes | pusher only | available |
-| Zero GEMM | the Zero GEMM tile (HipKittens-based, HIP) and its split-K weight gradient | yes | yes | planned |
+| [Zero GEMM](#zero-gemm) | the Zero GEMM tile (HipKittens-based, HIP) and its split-K weight gradient | GEMM | GEMM, weight gradient | available |
 | Zero collective GEMMs | fused AG+GEMM, GEMM+RS, A2A+GEMM, GEMM+A2A and their group variants | yes | yes | planned |
 
 Modules depend on `common` and on each other only downward: collective GEMMs on collectives and the
@@ -35,6 +35,7 @@ csrc/kernels/zero/
             sync/sys_sync.cuh                               system-scope flag loads, stores, waits
   ep/       ZeroEP kernels (see ZeroEP below)
   collective/  the collective poster and the reduce (see Zero collectives below)
+  gemm/     the GEMM tile and the weight gradient (see Zero GEMM below)
   <module>/ one directory per module; what the two archs do differently is under <module>/<arch>/
 csrc/include/primus_turbo/zero_*.h                          C++ APIs
 csrc/pytorch/zero_*/                                        primus_turbo.pytorch._C.zero_* bindings
@@ -340,6 +341,72 @@ HSA_ENABLE_SDMA=0 pytest tests/pytorch/ops/test_zero_plan.py tests/pytorch/ops/t
     tests/pytorch/ops/test_zero_collective_cp_join.py tests/pytorch/ops/test_zero_collective_push.py \
     tests/pytorch/ops/test_zero_collectives.py tests/pytorch/ops/test_zero_sdma_registry.py
 HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 4 benchmark/ops/training/bench_zero_collectives.py
+```
+
+## Zero GEMM
+
+`zero_gemm(a, b)` is `a @ b.T` (bf16 in and out, fp32 accumulation) on one HIP tile, the tile the Zero
+collective GEMMs launch with their own schedules and epilogues; `zero_gemm_wgrad(a, b)` is the weight
+gradient `a.T @ b` with K split across workgroups (gfx950).
+
+- **gfx1250.** HipKittens' CDNA5 bf16 GEMM (rung 12 of its gfx1250 ladder): a 256 x 256 tile, 8 waves
+  (2 x 4), K steps of 128, operands moved into LDS by the Tensor Data Mover. Zero adds one primitive, a
+  TDM fill from a tile's own base address: a schedule hands each workgroup the address of its A rows,
+  which may lie in this rank's bank (where the peers' rows land) rather than in one global matrix;
+  that is what lets the collective GEMMs compute on rows as they arrive.
+- **gfx950.** HipKittens' CDNA4 bf16 GEMM: 256 x 256 tile, 8 waves (4 x 2), K steps of 64.
+- Launch order: GROUP_M super-tiles (`group_m`, default 16 m-blocks) for L2 reuse. Shapes: M a multiple
+  of 256, K of 8 (tails read as zero), N even (tails masked).
+- **Weight gradient** (gfx950): `dw [M, N] = a [K, M]^T @ b [K, N]`, K (the tokens) cut into `split_k`
+  slices, one workgroup per (tile, slice); the slices leave fp32 partials and the last one to arrive sums
+  them in a fixed order, so the result is bitwise reproducible. `default_wgrad_split` picks the split
+  from the waves of workgroups. `a` may be a list of segments (columns side by side, e.g. an exchanged
+  operand in several buffers).
+
+HipKittens comes from the `3rdparty/hipkittens` submodule (`cdna5/includes.cuh`, `cdna4/includes.cuh`
+included directly); `csrc/kernels/zero/gemm/<arch>/hk.cuh` only names the tile types Zero uses.
+
+| Code | What it does |
+| --- | --- |
+| `csrc/kernels/zero/gemm/<arch>/{hk,tile_config,mainloop,kernel}.cuh` | the HipKittens tile types, the tile geometry, the K loop, the kernel |
+| `csrc/kernels/zero/gemm/{schedule,epilogue,operand,launch}.cuh` | the plain GEMM's schedule and store epilogue, the tile registry and launch shared with the collective GEMMs |
+| `csrc/kernels/zero/gemm/gfx950/wgrad.cuh` | the split-K weight gradient |
+| `primus_turbo/pytorch/ops/zero_gemm.py` | `zero_gemm`, `zero_gemm_wgrad`, `gemm_tiles`, `default_wgrad_split` |
+
+### Use
+
+```python
+from primus_turbo.pytorch.ops import zero_gemm, zero_gemm_wgrad
+
+c = zero_gemm(a, w)  # a [M, K], w [N, K] -> [M, N]
+dw = zero_gemm_wgrad(x, dy)  # x [K, M], dy [K, N] -> [M, N] (gfx950)
+```
+
+### Performance
+
+4x MI455X (gfx1250), one GPU; `benchmark/ops/training/bench_zero_gemm.py`, µs (median, the launch queued
+behind a GPU sleep), the GEMMs of the tensor-parallel AG / RS layers at TP 4. FlyDSL is Turbo's grouped
+NT GEMM on one group.
+
+| Layer (M x N x K) | Zero GEMM | FlyDSL | hipBLASLt | Zero TFLOPS |
+| --- | ---: | ---: | ---: | ---: |
+| llama3-70b qkv (32768 x 2560 x 8192) | 495.1 | 523.7 | 632.0 | 2776 |
+| llama3-70b gate_up (32768 x 14336 x 8192) | 2715.6 | 2832.5 | 2812.0 | 2834 |
+| llama3-8b qkv (16384 x 1536 x 4096) | 102.5 | 108.5 | 90.9 | 2012 |
+| llama3-8b gate_up (32768 x 7168 x 4096) | 707.9 | 728.3 | 965.5 | 2718 |
+| llama3-70b o_proj (32768 x 8192 x 2048) | 443.3 | 452.1 | 764.8 | 2480 |
+| llama3-70b down (32768 x 8192 x 7168) | 1356.2 | 1428.0 | 1334.2 | 2837 |
+| qwen2.5-32b down (32768 x 5120 x 6912) | 830.5 | 864.8 | 1063.8 | 2793 |
+| geomean, 20 shapes | 440.8 | 457.6 | 550.2 | 2545 |
+
+The Zero GEMM is 1.25x hipBLASLt (geomean) and 4% ahead of FlyDSL on these shapes; hipBLASLt is
+faster on the smallest (llama3-8b qkv) and on par at the largest K.
+
+### Tests and benchmarks
+
+```bash
+pytest tests/pytorch/ops/test_zero_gemm.py tests/pytorch/ops/test_zero_gemm_wgrad.py
+python benchmark/ops/training/bench_zero_gemm.py [--tp 4] [--seq 16384 32768]
 ```
 
 ## Known limits
