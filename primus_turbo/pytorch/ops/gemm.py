@@ -9,6 +9,12 @@ from typing import Optional, Union
 import torch
 
 from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.kernels.gemm.gemm_fp32_batch_invariant_impl import (
+    PRECISIONS as BATCH_INVARIANT_PRECISIONS,
+)
+from primus_turbo.pytorch.kernels.gemm.gemm_fp32_batch_invariant_impl import (
+    gemm_fp32_batch_invariant_impl,
+)
 from primus_turbo.pytorch.kernels.gemm.gemm_impl import gemm_accum_impl, gemm_impl
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
@@ -109,6 +115,36 @@ class GemmFunction(torch.autograd.Function):
         return grad_a, grad_b, None, None, None, None
 
 
+class BatchInvariantFp32GemmFunction(torch.autograd.Function):
+    """Float32 GEMM whose forward and gradients all run the batch-invariant kernel."""
+
+    @staticmethod
+    def forward(ctx, a: torch.Tensor, b: torch.Tensor, trans_a: bool, trans_b: bool, precision: str):
+        out = gemm_fp32_batch_invariant_impl(a, trans_a, b, trans_b, precision)
+        if a.requires_grad or b.requires_grad:
+            ctx.save_for_backward(a, b)
+            ctx.trans_a, ctx.trans_b, ctx.precision = trans_a, trans_b, precision
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        a, b = ctx.saved_tensors
+        p = ctx.precision
+        # With A = op(a), B = op(b): dA = dC @ B^T and dB = A^T @ dC, written in a's and b's layouts.
+        grad_a = grad_b = None
+        if ctx.needs_input_grad[0]:
+            if ctx.trans_a:  # a is A^T: grad = B @ dC^T
+                grad_a = gemm_fp32_batch_invariant_impl(b, ctx.trans_b, grad_out, True, p)
+            else:
+                grad_a = gemm_fp32_batch_invariant_impl(grad_out, False, b, not ctx.trans_b, p)
+        if ctx.needs_input_grad[1]:
+            if ctx.trans_b:  # b is B^T: grad = dC^T @ A
+                grad_b = gemm_fp32_batch_invariant_impl(grad_out, True, a, ctx.trans_a, p)
+            else:
+                grad_b = gemm_fp32_batch_invariant_impl(a, not ctx.trans_a, grad_out, False, p)
+        return grad_a, grad_b, None, None, None
+
+
 def gemm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -116,8 +152,11 @@ def gemm(
     trans_b: bool = False,
     out_dtype: torch.dtype | None = None,
     fuse_bgrad_accum_pattern: Union[None, str] = None,
+    batch_invariant: bool = False,
+    precision: Optional[str] = None,
 ) -> torch.Tensor:
-    """General matrix multiplication (GEMM) for BF16/FP16, supporting autograd.
+    """General matrix multiplication (GEMM) for BF16/FP16, supporting autograd; and, with
+    ``batch_invariant=True``, a batch-invariant FP32 GEMM.
 
     Args:
         a: Input matrix A with shape (M, K), must be 2D tensor
@@ -130,11 +169,35 @@ def gemm(
             directly instead of returning a gradient the framework then adds.
             ``"megatron"`` is the only supported pattern; ``b`` must carry
             ``main_grad`` / ``grad_added_to_main_grad``. Defaults to None (no fusion).
+        batch_invariant: FP32 ``a`` and ``b`` only. Runs a Triton GEMM whose result rows do not
+            depend on the batch (M) and whose results are deterministic: one program per output
+            tile, a fixed K tile per precision, no split-K. The gradients use the same kernel.
+            For RL training where the sampler and the trainer must agree bit for bit (e.g. the
+            MoE router). The output is FP32.
+        precision: With ``batch_invariant=True``, how the products are formed (default ``"ieee"``):
+            ``"ieee"`` exact FP32 products; ``"bf16x6"`` each operand split into three BF16
+            parts, six BF16 products (FP32 accurate); ``"bf16x3"`` two parts, three products
+            (faster, below FP32 accuracy); ``"bf16"`` operands rounded to BF16. Every value is
+            batch invariant; the choice changes the bits, so the sampler and the trainer must use
+            the same one.
 
     Returns:
         torch.Tensor: Output matrix with shape (M, N)
     """
     assert a.ndim == 2 and b.ndim == 2, "Only 2D tensors are supported"
+    if batch_invariant:
+        if a.dtype != torch.float32 or b.dtype != torch.float32:
+            raise ValueError(f"batch_invariant=True needs float32 a and b, got {a.dtype} and {b.dtype}")
+        if out_dtype not in (None, torch.float32):
+            raise ValueError(f"batch_invariant=True writes a float32 output, got out_dtype={out_dtype}")
+        if fuse_bgrad_accum_pattern is not None:
+            raise ValueError("batch_invariant=True does not support fuse_bgrad_accum_pattern")
+        precision = "ieee" if precision is None else precision
+        if precision not in BATCH_INVARIANT_PRECISIONS:
+            raise ValueError(f"precision must be one of {BATCH_INVARIANT_PRECISIONS}, got {precision!r}")
+        return BatchInvariantFp32GemmFunction.apply(a, b, trans_a, trans_b, precision)
+    if precision is not None:
+        raise ValueError("precision applies only with batch_invariant=True")
     if out_dtype is None:
         out_dtype = torch.promote_types(a.dtype, b.dtype)
     return GemmFunction.apply(a, b, trans_a, trans_b, out_dtype, fuse_bgrad_accum_pattern)
