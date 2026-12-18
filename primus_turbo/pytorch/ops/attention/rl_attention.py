@@ -281,16 +281,16 @@ def create_block_mask(
         mask = create_block_mask(bounds, hi)
         if (cu_seqlens_k is None) == (seq_lens is None):
             raise ValueError("sequence positions need exactly one of cu_seqlens_k and seq_lens")
-        if seq_lens is not None:
-            starts = torch.nn.functional.pad(torch.cumsum(seq_lens, 0, dtype=torch.int32), (1, 0))
-        else:
-            starts = cu_seqlens_k
-        tokens = torch.arange(mask.num_tokens, dtype=torch.int32, device=mask.lo.device)
-        seq = torch.searchsorted(cu_seqlens_q[1:].to(torch.int32), tokens, right=True)
-        base = starts.to(torch.int32)[seq]
-        return RLBlockMask((mask.lo + base).contiguous(), (mask.hi + base).contiguous()).with_window(
-            window_left
+        keys = seq_lens if seq_lens is not None else cu_seqlens_k
+        lo, hi = rl_attention_impl.rl_block_mask_impl(
+            mask.lo,
+            mask.hi,
+            cu_seqlens_q.contiguous(),
+            keys.contiguous(),
+            seq_lens is not None,
+            -1 if window_left is None or window_left < 0 else int(window_left),
         )
+        return RLBlockMask(lo, hi)
     if cu_seqlens_k is not None or seq_lens is not None:
         raise ValueError("cu_seqlens_k / seq_lens convert sequence positions, which also need cu_seqlens_q")
     if hi is None:

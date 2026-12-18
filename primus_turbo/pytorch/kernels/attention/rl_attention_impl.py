@@ -21,6 +21,7 @@ keyword arguments (``tile_size``, ``segment_size``, ``block_m``, ``num_warps``, 
 from typing import Optional, Tuple
 
 import torch
+import triton
 
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.utils import is_gfx950
@@ -29,6 +30,7 @@ from primus_turbo.pytorch.kernels.attention.rl_attention_triton_impl import (
     rl_attention_bwd_triton,
     rl_attention_fwd_triton,
 )
+from primus_turbo.triton.attention.rl_attention_vis import rl_block_mask_kernel
 
 
 def _rl_attention_bwd(dsink_mode: str = "fast", **kwargs):
@@ -295,3 +297,33 @@ def _rl_attention_bwd_impl_meta(
         torch.empty_like(v),
         q.new_empty(dsink_shape, dtype=torch.float32),
     )
+
+
+@torch.library.custom_op("primus_turbo::rl_block_mask_impl", mutates_args=(), device_types="cuda")
+def rl_block_mask_impl(
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    keys: torch.Tensor,
+    keys_are_lens: bool,
+    window_left: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Sequence positions lo / hi [num_tokens] -> global key indices (int32), with the key starts
+    from cu_seqlens_k, or from the per-sequence key counts with ``keys_are_lens``, and a left
+    window when ``window_left`` >= 0 (see ``rl_block_mask_kernel``)."""
+    num_tokens = lo.numel()
+    num_seqs = cu_seqlens_q.numel() - 1
+    out_lo = torch.empty(num_tokens, dtype=torch.int32, device=lo.device)
+    out_hi = torch.empty_like(out_lo)
+    if num_tokens:
+        block = 32
+        rl_block_mask_kernel[(triton.cdiv(num_tokens, block),)](
+            lo, hi, cu_seqlens_q, keys, out_lo, out_hi, num_seqs, num_tokens, window_left,
+            KEYS_ARE_LENS=keys_are_lens, SEQ_BLOCK=triton.next_power_of_2(max(num_seqs, 1)), BLOCK=block,
+        )  # fmt: skip
+    return out_lo, out_hi
+
+
+@rl_block_mask_impl.register_fake
+def _rl_block_mask_impl_meta(lo, hi, cu_seqlens_q, keys, keys_are_lens, window_left):
+    return lo.new_empty(lo.shape, dtype=torch.int32), lo.new_empty(lo.shape, dtype=torch.int32)

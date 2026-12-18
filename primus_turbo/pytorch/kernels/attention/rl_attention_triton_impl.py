@@ -80,10 +80,15 @@ def _launch(
 ) -> _Launch:
     """Defaults tuned on MI355X (D=128, GQA 4, bf16), decode first; nonzero arguments override."""
     block_m = _block_m(queries_per_kv, mode, max_seqlen_q, block_m, head_size)
-    if block_m <= 16 and mode == "split" and split_programs > 512:
+    # Split decode, MI355X cold caches: with few programs a program's walk over its segment's
+    # dependent page loads sets the time, and deeper pipelining halves it at head size 128
+    # (B <= 16 at 4k keys 50 -> 25 us); with many programs head size 64 still gains (3-12%).
+    if block_m <= 16 and mode == "split" and split_programs > 512 and head_size > 64:
         launch = _Launch(block_m, num_warps=2, num_stages=1, waves_per_eu=2)
+    elif block_m <= 16 and mode == "split" and split_programs > 512:
+        launch = _Launch(block_m, num_warps=4, num_stages=3, waves_per_eu=4)
     elif block_m <= 16 and mode == "split":
-        launch = _Launch(block_m, num_warps=4, num_stages=2, waves_per_eu=4)
+        launch = _Launch(block_m, num_warps=4, num_stages=3, waves_per_eu=2)
     elif block_m <= 16:
         launch = _Launch(block_m, num_warps=2, num_stages=3, waves_per_eu=1)
     else:
@@ -202,14 +207,23 @@ def rl_attention_fwd_triton(
     if mode not in ("auto", "fused", "split"):
         raise ValueError(f"MODE must be auto, fused or split, got {mode!r}")
     if score_scale != "fp32":
-        raise ValueError(f"the TRITON RL backend scales scores in fp32 only (SCORE_SCALE=fp32), got {score_scale!r}")
+        raise ValueError(
+            f"the TRITON RL backend scales scores in fp32 only (SCORE_SCALE=fp32), got {score_scale!r}"
+        )
     num_segments = triton.cdiv(max(int(max_seqlen_k), 1), segment_size)
     if mode == "auto" and 0 <= window_left and window_left + int(max_seqlen_q) <= segment_size:
         mode = "fused"  # the window reads at most two segments; split programs would find no keys
     probe = _launch(queries_per_kv, "fused", int(max_seqlen_q), block_m=block_m, head_size=head_size)
     probe_blocks = num_tokens // (probe.block_m // queries_per_kv) + num_seqs
     mode = _choose_mode(
-        mode, probe_blocks, num_kv_heads, num_segments, int(max_seqlen_q), q.device, queries_per_kv, head_size,
+        mode,
+        probe_blocks,
+        num_kv_heads,
+        num_segments,
+        int(max_seqlen_q),
+        q.device,
+        queries_per_kv,
+        head_size,
         windowed=window_left is not None and window_left >= 0,
     )
     launch = _launch(

@@ -102,3 +102,40 @@ def rl_metadata_kernel(
             tl.store(base + 1, max_lo)
             tl.store(base + 2, min_hi)
             tl.store(base + 3, max_hi)
+
+
+@triton.jit
+def rl_block_mask_kernel(
+    lo_in_ptr,
+    hi_in_ptr,
+    cu_q_ptr,
+    keys_ptr,
+    lo_ptr,
+    hi_ptr,
+    num_seqs,
+    num_tokens,
+    window_left,
+    KEYS_ARE_LENS: tl.constexpr,
+    SEQ_BLOCK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Sequence positions -> global key indices for ``create_block_mask``, in one launch: token t of
+    sequence s (the number of cu_q[1:] entries <= t; num_seqs for rows past the queries) gets
+    lo + start[s], hi + start[s], with ``start`` cu_seqlens_k or, with KEYS_ARE_LENS, the exclusive
+    cumulative sum of the per-sequence key counts; then lo = max(lo, hi - window_left) when
+    window_left >= 0."""
+    tok = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = tok < num_tokens
+    offs_s = tl.arange(0, SEQ_BLOCK)
+    ends = tl.load(cu_q_ptr + 1 + offs_s, mask=offs_s < num_seqs, other=2147483647)
+    seq = tl.sum((ends[None, :] <= tok[:, None]).to(tl.int32), axis=1)
+    if KEYS_ARE_LENS:
+        lens = tl.load(keys_ptr + offs_s, mask=offs_s < num_seqs, other=0).to(tl.int32)
+        start = tl.sum(tl.where(offs_s[None, :] < seq[:, None], lens[None, :], 0), axis=1)
+    else:
+        start = tl.load(keys_ptr + seq, mask=valid, other=0).to(tl.int32)
+    lo = tl.load(lo_in_ptr + tok, mask=valid, other=0).to(tl.int32) + start
+    hi = tl.load(hi_in_ptr + tok, mask=valid, other=0).to(tl.int32) + start
+    lo = tl.where(window_left >= 0, tl.maximum(lo, hi - window_left), lo)
+    tl.store(lo_ptr + tok, lo, mask=valid)
+    tl.store(hi_ptr + tok, hi, mask=valid)

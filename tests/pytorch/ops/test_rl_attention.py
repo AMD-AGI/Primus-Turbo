@@ -489,6 +489,33 @@ def test_masked_paged_under_inference_mode(heads, small_segments):
         assert _bits_equal(g, w), f"call {i} under inference_mode"
 
 
+@pytest.mark.parametrize("q_lens", [[1, 1, 1], [5, 0, 300, 2], [1] * 257], ids=["decode", "mixed", "b257"])
+@pytest.mark.parametrize("keys", ["seq_lens", "cu_seqlens_k"])
+@pytest.mark.parametrize("window_left", [-1, 0, 50])
+def test_sequence_position_mask_kernel(q_lens, keys, window_left):
+    """create_block_mask's one-launch conversion of sequence positions gives the int32 bounds of
+    the plain torch formula, rows past the queries (a padded decode graph) included."""
+    g = torch.Generator().manual_seed(len(q_lens) + window_left)
+    k_lens = [q + int(torch.randint(0, 900, (1,), generator=g)) for q in q_lens]
+    pad = 3
+    num_tokens = sum(q_lens) + pad
+    cu_q = _cu(q_lens).long()
+    lo = torch.randint(0, 40, (num_tokens,), generator=g).to(DEVICE)
+    hi = lo + torch.randint(-5, 400, (num_tokens,), generator=g).to(DEVICE)
+    seq_lens = torch.tensor(k_lens, dtype=torch.int32, device=DEVICE)
+    starts = torch.nn.functional.pad(torch.cumsum(seq_lens, 0, dtype=torch.int32), (1, 0))
+    seq = torch.searchsorted(
+        cu_q[1:].int(), torch.arange(num_tokens, dtype=torch.int32, device=DEVICE), right=True
+    )
+    want_lo, want_hi = lo.int() + starts[seq], hi.int() + starts[seq]
+    if window_left >= 0:
+        want_lo = torch.maximum(want_lo, want_hi - window_left)
+    src = {"seq_lens": seq_lens} if keys == "seq_lens" else {"cu_seqlens_k": starts}
+    mask = create_block_mask(lo, hi, window_left=window_left, cu_seqlens_q=cu_q, **src)
+    assert mask.lo.dtype == torch.int32 and mask.hi.dtype == torch.int32
+    assert torch.equal(mask.lo, want_lo) and torch.equal(mask.hi, want_hi)
+
+
 def _compile_check(kernel_options, hq, hkv, d):
     """torch.compile(fullgraph=True), as vLLM and compiled trainers run the model: paged decode into
     a caller's out= buffer, paged decode with a sequence-position mask and window built in the graph,
