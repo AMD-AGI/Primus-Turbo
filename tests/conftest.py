@@ -117,6 +117,9 @@ _GFX1250_ENABLED_TESTS = (
     # GPT-OSS FP8 sink attention under the sign schemes: plain == the original kernels, Scheme 4 = sigma Scheme 1 per
     # tile, the per-row dS scale, the seed word, graph replay == eager, strictness.
     "tests/pytorch/ops/test_gptoss_fp8_attn_schemes_gfx1250.py",
+    # numbug instrumentation of the same attention: the in-situ bias probe (dump layout, outputs unchanged, the
+    # replay equals the training call) and the per-call census.
+    "tests/pytorch/ops/test_gptoss_fp8_attn_probe_gfx1250.py",
 )
 
 
