@@ -625,7 +625,8 @@ def _tdm_send_own_row(
 ):
     """``_tdm_send_row`` where the SDMA engines carry the rows to the peers: token ``t``'s row is loaded, a
     piece at a time, only when it goes to our own rank, and stored into the output; every peer the token is
-    ``routed`` to gets its metadata slot alone, behind the row's place in the heap slot."""
+    ``routed`` to gets its metadata slot alone, behind the row's place in the heap slot, from the lanes'
+    registers with system-scope stores, a word a lane, as the warp copy does."""
     lane_id = fx.thread_idx.x % fx.Int32(WARP_SIZE)
     to_own = routed[0] & is_own[0]
     for d in range_constexpr(1, len(rows)):
@@ -646,18 +647,12 @@ def _tdm_send_own_row(
                         piece,
                         cache_policy=SYS_STORE,
                     )
-    tdm_ops.tensor_wait(0)
-    for u in range_constexpr(len(meta_values)):
-        st_lds(row_lds, fx.Int32(u * WARP_SIZE) + lane_id, meta_values[u])
-    _wait_lds()
     for d in range_constexpr(len(rows)):
         if routed[d] & is_peer[d]:
-            _tdm_store(
-                row_lds,
-                _uniform_i64(_addr(dst_x[d], hidden_bytes, rows[d], slot_bytes)),
-                meta_bytes,
-                cache_policy=SYS_STORE,
-            )
+            meta = _addr(dst_x[d], hidden_bytes, rows[d], slot_bytes)
+            for u in range_constexpr(len(meta_values)):
+                # every lane stores: whole lines
+                _st_sys(meta, lane_id + fx.Int32(u * WARP_SIZE), meta_values[u])
 
 
 @ASTRewriter.transform
