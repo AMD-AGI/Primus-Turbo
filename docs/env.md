@@ -110,6 +110,8 @@ The gfx1250 SDMA queue registry of Zero (csrc/kernels/zero/common/sdma/registry.
 | `PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES` | `int` | `16` | The lanes' queues together at most, at most 16 (a 17th active queue of a process waits up to ~2.57 ms for an engine slot). |
 | `PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE` | `int` | `4` | Queues leased on one SDMA engine at most, at most 6 (what KFD gives a process). |
 | `PRIMUS_TURBO_ZERO_SDMA_WATCHDOG` | `int` | `0` | Seconds: report on stderr every leased queue whose engine has not moved that long, with the packet it stopped at. 0 (unset): off. |
+| `PRIMUS_TURBO_ZERO_BANK_MB` | `int \| None` | unset | The Zero standalone collectives (primus_turbo.pytorch.ops.zero_collective): MiB of the bank one segment of a call may use. Unset: 1 GiB. |
+| `PRIMUS_TURBO_ZERO_SEQ_RESTART` | `int` | `0` | With CP join (GPU_STREAMOPS_CP_WAIT=1, gfx1250), the post number at which a collective poster's numbering starts again, read by each poster when it is created (for tests). 0 (unset): 2^30. |
 
 ODC (on-demand-comm) rocSHMEM GDA device-kernel knobs, consumed by csrc/kernels/odc_rocshmem/odc_rocshmem_gda.cu for the multi-node reduce-scatter / all-gather device kernels.
 

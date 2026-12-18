@@ -140,6 +140,7 @@ These are fwd-only utilities; the `_with_trans` variants also emit the transpose
 | Fused collective GEMM kernels (`primus_turbo.flydsl.fused_collective_gemm`: GemmA2A, A2AGemm, AgGemm, GemmRS) | — | ✅ | — | BF16 GEMM + all-to-all / all-gather / reduce-scatter in one launch, one node; kernel-level entry points. See [Fused collective GEMM](./features/fused_collective_gemm.md) |
 | `primus_turbo.pytorch.ops.attention.ulysses_mega_attn.ulysses_mega_attn` | — | ✅ | — | Ulysses context parallelism: q / k / v all-to-all + causal attention + output all-to-all in one kernel, forward and backward; BF16, batch 1, one node; GQA (head dim 128) and MLA (q / k 192, v 128) |
 | `primus_turbo.pytorch.dist.FP8AllToAll` | ✅ | ✅ | — | All-to-all on FP8 payloads, with backward |
+| `turbo.ops.zero_all_gather`, `zero_reduce_scatter`, `zero_all_reduce`, `zero_all_to_all` (+ `zero_symmetric_empty`) | — | — | ✅ | Zero collectives: the data moves on the SDMA copy engines only, so overlapped with a GEMM they leave it the CUs (all-reduce 256 MiB: GEMM +7% vs +37% with RCCL); reduce in fp32 on CUs, bitwise reproducible; CUDA-graph capturable; one node, needs `HSA_ENABLE_SDMA=0`. See [Zero: collectives](./features/zero.md#zero-collectives) |
 | `primus_turbo.pytorch.deep_ep.Buffer` | ✅ | ✅ | ✅ | Intra-node EP buffers, and inter-node on gfx942 / gfx950 (needs rocSHMEM); gfx1250 covers one host. See [DeepEP](./features/deep_ep.md) |
 
 ## 3. Supported modules (PyTorch)

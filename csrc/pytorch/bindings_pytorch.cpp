@@ -7,6 +7,7 @@
 #include <torch/extension.h>
 
 #include "extensions.h"
+#include "zero_collective/zero_collective.hpp"
 #include "zero_ep/zero_ep.hpp"
 
 namespace primus_turbo::pytorch {
@@ -420,6 +421,53 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_static("arch", &zero_ep::Engine::arch)
         .def_static("rows_uncached", &zero_ep::Engine::rows_uncached)
         .def_static("lane_queues", &zero_ep::Engine::lane_queues);
+
+    // ********* Zero* SDMA collectives (device-issued SDMA pushes) *********
+    auto zero_collective_module =
+        m.def_submodule("zero_collective", "Zero* collectives: SDMA pushes posted by the GPU");
+    pybind11::class_<zero_collective::Poster>(zero_collective_module, "Poster")
+        .def(pybind11::init<const std::string &, int64_t, int64_t>(), pybind11::arg("owner"),
+             pybind11::arg("num_queues"), pybind11::arg("first_engine") = 0)
+        .def(pybind11::init<const std::string &, const std::vector<int64_t> &>(),
+             pybind11::arg("owner"), pybind11::arg("engines"))
+        .def("post", &zero_collective::Poster::post)
+        .def("post_pieces", &zero_collective::Poster::post_pieces, pybind11::arg("chunks"),
+             pybind11::arg("chunk_bytes"), pybind11::arg("srcs"), pybind11::arg("dsts"),
+             pybind11::arg("flags"), pybind11::arg("polls"), pybind11::arg("poll_ref"),
+             pybind11::arg("poll_ge"), pybind11::arg("flag_value"), pybind11::arg("blocks") = 0,
+             pybind11::arg("order_rot") = std::vector<int64_t>{}, pybind11::arg("defer") = false,
+             pybind11::arg("pair")  = static_cast<zero_collective::Poster *>(nullptr),
+             pybind11::arg("chain") = false, pybind11::arg("signal") = true,
+             pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+             pybind11::arg("epoch_floor") = 0)
+        .def("post_xfers", &zero_collective::Poster::post_xfers, pybind11::arg("chunks"),
+             pybind11::arg("xfers"), pybind11::arg("poll_ref"), pybind11::arg("poll_ge"),
+             pybind11::arg("flag_value"), pybind11::arg("defer") = false,
+             pybind11::arg("pair")       = static_cast<zero_collective::Poster *>(nullptr),
+             pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+             pybind11::arg("epoch_floor") = 0)
+        .def("join", &zero_collective::Poster::join)
+        .def("queue_state", &zero_collective::Poster::queue_state)
+        .def("num_queues", &zero_collective::Poster::num_queues)
+        .def("destroy", &zero_collective::Poster::destroy);
+    zero_collective_module.def("arch", &zero_collective::arch);
+    zero_collective_module.def("max_copy_bytes", &zero_collective::max_copy_bytes);
+    zero_collective_module.def("kfd_node", &zero_collective::kfd_node, pybind11::arg("device"));
+    zero_collective_module.def("link_engine", &zero_collective::link_engine, pybind11::arg("node"),
+                               pybind11::arg("peer"));
+    zero_collective_module.def("num_engines", &zero_collective::num_engines, pybind11::arg("node"));
+    zero_collective_module.def("lane_queues", &zero_collective::lane_queues,
+                               pybind11::arg("owner"));
+    zero_collective_module.def(
+        "reduce", &zero_collective::reduce, pybind11::arg("own"), pybind11::arg("bank"),
+        pybind11::arg("out"), pybind11::arg("flags"), pybind11::arg("epoch"),
+        pybind11::arg("slot_bytes"), pybind11::arg("num_ranks"), pybind11::arg("rank"),
+        pybind11::arg("chunks"), pybind11::arg("num_blocks"), pybind11::arg("epoch_word") = 0,
+        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0,
+        pybind11::arg("done") = 0, pybind11::arg("tiles") = 0);
+    zero_collective_module.def("join_call", &zero_collective::join_call, pybind11::arg("posters"),
+                               pybind11::arg("epoch_word"), pybind11::arg("epoch_floor"),
+                               pybind11::arg("counters"), pybind11::arg("counts"));
 #endif
 
     // ********* Runtime *********

@@ -21,6 +21,14 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   `ZeroEPDispatcher` is removed (`zero_ep_dispatch` / `zero_ep_combine` take a `ZeroEPPool`), and
   `ZeroEPTokenDispatcher` takes `capacity_factor` (default 1.5) with `overflow_check_interval` 0 by
   default. See [Zero](./docs/features/zero.md#zeroep).
+- Zero collectives on gfx1250: `zero_all_gather`, `zero_reduce_scatter`, `zero_all_reduce` and
+  `zero_all_to_all` (even splits) in `primus_turbo.pytorch.ops`, whose data only the SDMA copy engines
+  move, so a collective overlapped with a GEMM leaves it the CUs: next to a bf16 GEMM, an all-reduce of
+  256 MiB slows it by 7% instead of 37% with RCCL, an all-gather of 64 MiB by 10% instead of 21%. An
+  `out` from `zero_symmetric_empty` takes the one-hop path (the peers' engines write straight into it);
+  the reduce runs in fp32 on CUs and is bitwise reproducible; the calls can be captured into a CUDA
+  graph. Their workspace and SDMA pusher (`primus_turbo.pytorch.kernels.zero`) also build on gfx950.
+  See [Zero](./docs/features/zero.md#zero-collectives).
 - `primus_turbo.capabilities`: `has(feature, arch)` and `features(arch)` tell a caller outside
   Primus-Turbo which architecture-specific features this installation has, without importing torch
   when `arch` is given; also `python -m primus_turbo.capabilities`. The answers come from the
