@@ -13,14 +13,17 @@ forward Q K^T, P V; backward K Q^T, P^T dO, V dO^T, dS^T Q (dK / dV kernel) and 
 Precision contract (current scaling):
   * Q, K, V, dO: per-tensor current scaling (amax of this call's tensor, scale = amax / 448), saturating e4m3 casts.
   * Softmax in fp32 (online max / rescale); the row sum l is the fp32 sum of the unquantized P (LSUM=0, default),
-    or a P8 x ones WMMA (LSUM=1: the normalizer of exactly the e4m3 P the PV product takes).
+    a P8 x ones WMMA (LSUM=1), or the fp32 sum of the e4m3 P8 (LSUM=2). LSUM 1 / 2 normalize by exactly the e4m3 P the
+    PV product takes; LSUM=2 sums it in fp32 (no WMMA floor bias, no extra WMMA).
   * P: in [0, 1], computed pre-multiplied by 2^8 (folded into the exp2 offset) and cast to e4m3; 2^-8 is folded back
     in the fp32 epilogue.
   * dS: per-row power-of-2 scale, online: each dK / dQ program keeps the running max |dS| of every output row (key
     row for dK, query row for dQ); a step whose max grows lowers that row's scale and rescales the fp32 accumulator
     by the exact power-of-2 ratio. Every dS tile is cast with its row's scale at that step (max |dS| s in
     (224, 448]): no delayed state, no saturation, no per-tensor underflow.
-  * O, dQ, dK, dV are written in bf16; lse (natural log) and delta = rowsum(O dO) in fp32.
+  * O, dQ, dK, dV are written in bf16; lse (natural log) and delta = rowsum(O dO) in fp32. delta takes the bf16 dO
+    (FLUX_FP8_ATTN_DELTA_DO8=0, default) or the dequantized e4m3 dO8 that dP = dO8 V8 takes (DELTA_DO8=1: computed in
+    the dO quant pass, which then also reads O; dS = P (dP - delta) is then consistent in dO).
 
 WMMA floor-bias schemes (fp8_attn_signs: A4_SCHEME / NUMBUG_SCHEME; 0 plain, 1 Scheme 1, 4 Scheme 4), in the main
 loops only:
@@ -76,6 +79,10 @@ CFG = {
     "dq": _cfg("FLUX_FP8_ATTN_DQ", (64, 64, 4, 2)),
 }
 LSUM = int(os.environ.get("FLUX_FP8_ATTN_LSUM", "0"))
+if LSUM not in (0, 1, 2):
+    raise ValueError(f"FLUX_FP8_ATTN_LSUM={LSUM} (0 sum of P, 1 P8 x ones WMMA, 2 fp32 sum of P8)")
+# delta = rowsum(O deq(dO8)): the same dO as dP = dO8 V8 (1), or rowsum(O dO) of the bf16 dO (0, the original contract).
+DELTA_DO8 = os.environ.get("FLUX_FP8_ATTN_DELTA_DO8", "0") == "1"
 # Scheme 4 sigma on Q K^T and its backward recomputations (FLUX_FP8_ATTN_QK_SIG=0: Q K^T plain, for A/B tests only).
 # One sigma per QKB query rows: the forward / dQ BLOCK_M and the dK / dV query step must divide QKB.
 QK_SIG = os.environ.get("FLUX_FP8_ATTN_QK_SIG", "1") == "1"
@@ -110,6 +117,10 @@ if SCH > 0 and os.environ.get("A4_CNEG_FOLD", "1") == "1":
 # current scaling: amax partials -> dequant scales -> e4m3 copies
 # ----------------------------------------------------------------------------------------------
 _QB, _QI = 4096, 4
+_DBR, _DIT = 32, 4  # _flux_fp8_do8_kernel: rows per block, blocks per program
+# LSUM=2 forward: the P8 -> fp32 row sum takes the kernel from 249 to 258 VGPRs (occupancy 4 -> 3, +45% time);
+# waves_per_eu = 4 caps it at 256 with no spills and the same bits (+14%)
+_LSUM2_WPE = 4
 
 
 @triton.jit
@@ -243,12 +254,16 @@ def _flux_fp8_fwd_kernel(
             p8 = p.to(V.dtype.element_ty)
             if LSUM == 1:
                 lacc = tl.dot(p8, ones, lacc * alpha[:, None])
+            if LSUM == 2:
+                l_i = l_i * alpha + tl.sum(p8.to(tl.float32), 1)
             acc = tl.dot(p8, v, acc * alpha[:, None])
         else:
             p8 = (p * sg).to(V.dtype.element_ty)
             nal = -alpha  # C-negate folded into the rescale: C = -(alpha acc), exact
             if LSUM == 1:
                 lacc = tl.dot(p8, ones, lacc * nal[:, None])
+            if LSUM == 2:  # |p8| = e4m3(p) (RNE is sign-symmetric): sum(p8) sg is the sum of the e4m3 P, exactly
+                l_i = l_i * alpha + tl.sum(p8.to(tl.float32), 1) * sg
             acc = tl.dot(p8, v, acc * nal[:, None])
         if DBGM == 2:  # test: raw S and the (unsigned) P8 of this step [B H, S, S], alpha [B H, S, S / BLOCK_N] fp32
             o2 = (bh * S + offs_m[:, None]).to(tl.int64) * S + start_n + offs_n[None, :]
@@ -284,20 +299,46 @@ def _flux_fp8_fwd_kernel(
 
 @triton.jit
 def _flux_fp8_bwd_pre_kernel(O, DO, LSE, NL, ND, PART, sob, sos, soh, sdb, sds, sdh, S, H,
-                             BLOCK_M: tl.constexpr, D: tl.constexpr):
-    """grid (S / BLOCK_M, B H): ND = -rowsum(O dO) (fp32), NL = 8 - log2(e) lse, PART[pid] = amax |dO| of the tile."""
+                             BLOCK_M: tl.constexpr, D: tl.constexpr, ND8: tl.constexpr = 0):
+    """grid (S / BLOCK_M, B H): ND = -rowsum(O dO) (fp32; ND8 = 1: not here, _flux_fp8_do8_kernel writes it from dO8),
+    NL = 8 - log2(e) lse, PART[pid] = amax |dO| of the tile."""
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = (bh // H).to(tl.int64)
     h = bh % H
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, D)
-    o = tl.load(O + b * sob + h * soh + offs_m[:, None] * sos + offs_d[None, :]).to(tl.float32)
     do = tl.load(DO + b * sdb + h * sdh + offs_m[:, None] * sds + offs_d[None, :]).to(tl.float32)
     r = bh * S + offs_m
-    tl.store(ND + r, -tl.sum(o * do, 1))
+    if ND8 == 0:
+        o = tl.load(O + b * sob + h * soh + offs_m[:, None] * sos + offs_d[None, :]).to(tl.float32)
+        tl.store(ND + r, -tl.sum(o * do, 1))
     tl.store(NL + r, 8.0 - 1.4426950408889634 * tl.load(LSE + r))
     tl.store(PART + bh * tl.num_programs(0) + pid_m, tl.max(tl.max(tl.abs(do), 1), 0))
+
+
+@triton.jit
+def _flux_fp8_do8_kernel(DO, O, DO8, SC, ND, NROWS, S, H, BR: tl.constexpr, D: tl.constexpr, ITERS: tl.constexpr):
+    """dO8 = sat(dO / SC[0]) (e4m3, the arithmetic of _quant3_kernel) and ND = -SC[0] rowsum(O dO8) (fp32): delta from
+    exactly the dequantized dO that dP = dO8 V8 takes. dO, O dense [B, S, H, D] (flat row r = (b S + s) H + h, D
+    contiguous), ND [B, H, S]; ITERS blocks of BR rows per program."""
+    pid = tl.program_id(0)
+    sd = tl.load(SC)
+    mul = 1.0 / sd
+    offs_d = tl.arange(0, D)
+    for i in range(ITERS):
+        rows = (pid * ITERS + i) * BR + tl.arange(0, BR)
+        msk = rows < NROWS
+        offs = rows.to(tl.int64)[:, None] * D + offs_d[None, :]
+        x = tl.load(DO + offs, mask=msk[:, None], other=0.0).to(tl.float32) * mul
+        x = tl.minimum(tl.maximum(x, -448.0), 448.0)
+        x8 = x.to(DO8.dtype.element_ty)
+        tl.store(DO8 + offs, x8, mask=msk[:, None])
+        o = tl.load(O + offs, mask=msk[:, None], other=0.0).to(tl.float32)
+        hh = rows % H
+        bs = rows // H
+        nd = -(tl.sum(o * x8.to(tl.float32), 1) * sd)
+        tl.store(ND + ((bs // S) * H + hh).to(tl.int64) * S + bs % S, nd, mask=msk)
 
 
 @triton.jit
@@ -556,16 +597,17 @@ def flux_attn_fp8_fwd(q, k, v, sm_scale, word=None, scheme=None, dbg=None, fs=0,
         q8.stride(0), q8.stride(1), q8.stride(2), o.stride(0), o.stride(1), o.stride(2),
         S, H, sm_scale,
         BLOCK_M=BM, BLOCK_N=BN, D=D, LSUM=LSUM, SCH=scheme, FS=fs, DBGM=dbgm, QKS=_qks(scheme, qk), num_warps=nw,
-        num_stages=ns,
+        num_stages=ns, **({"waves_per_eu": _LSUM2_WPE} if LSUM == 2 else {}),
     )
     if CAP is not None:
         CAP.update(q8=q8, k8=k8, v8=v8, sc=sc, lse=lse)
     return o, lse, (q8, k8, v8, sc, sds)
 
 
-def flux_attn_fp8_bwd(do, o, lse, ctx, sm_scale, scheme=None, dbg=None, fs=0, qk=None):
+def flux_attn_fp8_bwd(do, o, lse, ctx, sm_scale, scheme=None, dbg=None, fs=0, qk=None, delta_do8=None):
     """dO bf16, o / lse of the forward, ctx = (q8, k8, v8, sc, sds) -> dq, dk, dv bf16 [B, S, H, D] (Scheme 4 signs
-    from the forward's seed word sds)."""
+    from the forward's seed word sds; delta_do8: delta from deq(dO8), None = DELTA_DO8)."""
+    nd8 = DELTA_DO8 if delta_do8 is None else bool(delta_do8)
     scheme = _scheme(scheme)
     q8, k8, v8, sc, sds = ctx
     do, o = _c(do), _c(o)
@@ -577,13 +619,18 @@ def flux_attn_fp8_bwd(do, o, lse, ctx, sm_scale, scheme=None, dbg=None, fs=0, qk
     part = torch.empty((B * H * (S // PBM),), dtype=torch.float32, device=dev)
     _flux_fp8_bwd_pre_kernel[(S // PBM, B * H)](o, do, lse, nl, nd, part, o.stride(0), o.stride(1), o.stride(2),
                                                 do.stride(0), do.stride(1), do.stride(2), S, H,
-                                                BLOCK_M=PBM, D=D, num_warps=4)
+                                                BLOCK_M=PBM, D=D, num_warps=4, **({"ND8": 1} if nd8 else {}))
     sc = sc.clone()
     _fin_kernel[(1,)](part, part.numel(), sc[3:], BLOCK=1024, num_warps=4)
     do8 = torch.empty_like(do, dtype=FP8)
     N = do.numel()
-    _quant3_kernel[(triton.cdiv(N, _QB * _QI),)](do, do, do, do8, do8, do8, sc[3:], N, BLOCK=_QB, ITERS=_QI, NT=1,
-                                                  num_warps=8)
+    if nd8:
+        R = B * S * H
+        _flux_fp8_do8_kernel[(triton.cdiv(R, _DBR * _DIT),)](do, o, do8, sc[3:], nd, R, S, H, BR=_DBR, D=D, ITERS=_DIT,
+                                                             num_warps=4)
+    else:
+        _quant3_kernel[(triton.cdiv(N, _QB * _QI),)](do, do, do, do8, do8, do8, sc[3:], N, BLOCK=_QB, ITERS=_QI, NT=1,
+                                                      num_warps=8)
     dq = torch.empty_like(do)
     dk = torch.empty_like(do)
     dv = torch.empty_like(do)
