@@ -15,7 +15,7 @@ scores = gemm(hidden, router_weight, trans_b=True, batch_invariant=True, precisi
 ## Guarantees
 
 - **Batch invariant.** A row of `a` gets the same bits whether it is computed alone (a decode step)
-  or among thousands of rows (a prefill or training batch). One Triton program computes each
+  or among thousands of rows (a prefill or training batch). One program computes each
   output tile with a K loop of fixed width and no split-K; the K tile width, the matrix instruction
   (16x16) and the kernel path are fixed by the precision and by N (the weight's shape), never by M.
 - **Deterministic.** The same inputs give the same bits on every call.
@@ -43,22 +43,30 @@ shapes (N > 512) both operands are split once; for routers (N <= 512, large K) o
 and the activations are split in registers inside the loop, where splitting them beforehand would
 cost about as much as the GEMM.
 
+On gfx950 with `flydsl>=0.5` installed, dense `bf16x6` runs a FlyDSL kernel instead
+(`primus_turbo/flydsl/gemm/gemm_fp32_bf16x6_kernel.py`): the three planes of each operand lie side by
+side along K, and the six products run as one BF16 reduction of length 6K, smallest products
+first, into one FP32 accumulator (256 x 256 tiles). It is as accurate as the Triton path but gives
+different bits, so the sampler and the trainer must also agree on whether `flydsl>=0.5` is
+installed. Elsewhere the Triton path runs.
+
 ## Performance
 
 MI355X, Triton 3.9, `benchmark/ops/training/bench_gemm_fp32_batch_invariant.py`, microseconds
-(hipBLASLt columns: `torch.mm`, not batch invariant, for scale):
+(hipBLASLt columns: `torch.mm`, not batch invariant, for scale; dense `bf16x6` with `flydsl` 0.5.5,
+operand split included):
 
 | Case (M x K x N) | `ieee` | `bf16x6` | `bf16x3` | `bf16` | hipBLASLt FP32 | hipBLASLt BF16 |
 |---|---|---|---|---|---|---|
-| Dense 8192 x 4096 x 8192 | 5551 | 3282 | 2877 | 1180 | 3719 | 372 |
-| Dense 4096 x 4096 x 4096 | 1399 | 855 | 718 | 333 | 918 | 96 |
+| Dense 8192 x 4096 x 8192 | 5551 | 2688 | 2877 | 1180 | 3719 | 372 |
+| Dense 4096 x 4096 x 4096 | 1399 | 700 | 718 | 333 | 918 | 96 |
 | DeepSeek-V3 router, 16 tokens (x 7168 x 256) | 90.8 | 61.0 | 48.5 | 34.5 | 13.5 | 18.9 |
 | DeepSeek-V3 router, 4096 tokens | 302.7 | 184.2 | 166.7 | 130.3 | 112.4 | 38.6 |
 | DeepSeek-V3 router, 16384 tokens | 937.1 | 487.4 | 485.1 | 344.6 | 408.9 | 105.1 |
 | Qwen3-235B-A22B router, 16384 tokens (x 4096 x 128) | 276.0 | 155.7 | 149.1 | 109.7 | 126.6 | 42.8 |
 | gpt-oss-120b router, 16384 tokens (x 2880 x 128) | 202.1 | 123.3 | 117.4 | 90.1 | 91.5 | 29.1 |
 
-Over the benchmark's 30 router and dense cases, `bf16x6` takes 0.92x hipBLASLt FP32's time on the
+Over the benchmark's 30 router and dense cases, `bf16x6` takes 0.75x hipBLASLt FP32's time on the
 dense cases, 0.91x of `ieee / 1.5` on routers from 4096 tokens, and 0.68x `ieee`'s time on smaller
 routers (geomeans), and is float32 accurate in every case. At decode sizes the fixed K loop of one
 program sets the time (no split-K), so hipBLASLt is faster there.
