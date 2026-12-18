@@ -8,6 +8,7 @@
 
 #include "extensions.h"
 #include "zero_collective/zero_collective.hpp"
+#include "zero_collective_gemm/zero_collective_gemm.hpp"
 #include "zero_ep/zero_ep.hpp"
 #include "zero_gemm/zero_gemm.hpp"
 
@@ -480,6 +481,36 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                          pybind11::arg("b"), pybind11::arg("dw"), pybind11::arg("split"),
                          pybind11::arg("workspace"), pybind11::arg("counters"),
                          pybind11::arg("segments") = std::vector<int64_t>{});
+
+    // ********* Zero collective GEMMs (GEMM tiles fused with the SDMA pushes) *********
+    auto zero_collective_gemm_module =
+        m.def_submodule("zero_collective_gemm", "Zero collective GEMMs: AG/RS/A2A fused with GEMM");
+    zero_collective_gemm_module.def(
+        "ag_gemm", &zero_collective_gemm::ag_gemm, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("epoch"),
+        pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
+        pybind11::arg("seg_swizzle"), pybind11::arg("tile"), pybind11::arg("epoch_word") = 0,
+        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0);
+    zero_collective_gemm_module.def(
+        "gemm_rs", &zero_collective_gemm::gemm_rs, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("stage"), pybind11::arg("bank"), pybind11::arg("flags"),
+        pybind11::arg("counters"), pybind11::arg("epoch"), pybind11::arg("num_ranks"),
+        pybind11::arg("rank"), pybind11::arg("chunks"), pybind11::arg("tile"),
+        pybind11::arg("first_tile") = 0, pybind11::arg("num_tiles") = 0,
+        pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+        pybind11::arg("epoch_floor") = 0);
+    zero_collective_gemm_module.def(
+        "a2a_gemm", &zero_collective_gemm::a2a_gemm, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("epoch"),
+        pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
+        pybind11::arg("stagger"), pybind11::arg("tile"), pybind11::arg("epoch_word") = 0,
+        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0);
+    zero_collective_gemm_module.def(
+        "gemm_a2a", &zero_collective_gemm::gemm_a2a, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("stage"), pybind11::arg("counters"),
+        pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
+        pybind11::arg("tile"), pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+        pybind11::arg("epoch_floor") = 0);
 #endif
 
     // ********* Runtime *********

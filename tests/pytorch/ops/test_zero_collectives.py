@@ -8,8 +8,8 @@
 bitwise against the exact gathered data (and RCCL), reduce-scatter and all-reduce against an fp64
 reference and bitwise against themselves (all-reduce: the same bits on every rank); every path (push, pull, symmetric one-hop, in-place), bf16 / fp32 / uint8,
 odd sizes, chunk counts that do not divide, pieces above 64 MiB, segments past the bank cap, GiB
-messages; then back-to-back calls of all three without a host sync, chunks and queue counts switching,
-banks poisoned.
+messages; then back-to-back calls of all three mixed with ``zero_ag_gemm`` / ``zero_gemm_rs`` without a
+host sync, chunks and queue counts switching, banks poisoned.
 
 Every rank derives every rank's input from a seed, so the references need no communication, which
 also lets two ranks share one GPU (``--share-gpu``, gloo host collectives).
@@ -208,20 +208,23 @@ class Suite:
             self.fail(f"{tag}: not bitwise reproducible")
 
     def back_to_back(self, calls=16, M=512, sym=True):
-        """AG, RS, A2A alternating, no host sync, chunks and queue counts switching, banks poisoned
-        first."""
+        """AG, RS, A2A, zero_ag_gemm, zero_gemm_rs alternating, no host sync, chunks and queue counts
+        switching, banks poisoned first."""
         from primus_turbo.pytorch.ops.zero_collective import (
             zero_all_gather,
             zero_all_to_all,
             zero_reduce_scatter,
         )
+        from primus_turbo.pytorch.ops.zero_collective_gemm import zero_ag_gemm, zero_gemm_rs
 
         R, rank, g = self.R, self.rank, self.group
+        N = K = 1024
+        bw = _data((N, K), torch.bfloat16, 77) / K**0.5
         _poison(g)
         work = []
         for it in range(calls):
             seed = 5000 + 100 * it
-            kind = it % 3
+            kind = it % 5
             chunks = (1, 3, 2, 8)[it % 4]
             nq = (8, 3, 8, 6)[(it // 3) % 4] if kind in (0, 2) else (8, 3, 5, 6)[(it // 3) % 4]
             mode = ("push", "pull", "sym")[it % 3] if sym else ("push", "pull")[it % 2]
@@ -237,7 +240,7 @@ class Suite:
                 y = zero_reduce_scatter(xs[rank], g, chunks=chunks, num_queues=nq)
                 ref = sum(x[rank * M : (rank + 1) * M].double() for x in xs)
                 work.append(("rs", ref, y, 1e-5))
-            else:
+            elif kind == 2:
                 xs = [_data((R * M, 384), torch.uint8, seed + r) for r in range(R)]
                 out = self.sym((R * M, 384), torch.uint8) if mode == "sym" else None
                 y = zero_all_to_all(
@@ -245,6 +248,16 @@ class Suite:
                 )
                 ref = torch.cat([xs[s][rank * M : (rank + 1) * M] for s in range(R)])
                 work.append(("a2a", ref, y.clone() if mode == "sym" else y, None))
+            elif kind == 3:
+                rows = [_data((M, K), torch.bfloat16, seed + r) for r in range(R)]
+                y = zero_ag_gemm(rows[rank], bw, g, chunks=2 if M % 512 == 0 else 1, num_queues=nq)
+                work.append(("ag_gemm", torch.cat(rows).float() @ bw.float().t(), y, 2e-2))
+            else:
+                a = [_data((R * M, K), torch.bfloat16, seed + 2 * r) for r in range(R)]
+                bs = [_data((N, K), torch.bfloat16, seed + 2 * r + 1) / K**0.5 for r in range(R)]
+                y = zero_gemm_rs(a[rank], bs[rank], g, num_queues=nq)
+                ref = sum(ar[rank * M : (rank + 1) * M].float() @ br.float().t() for ar, br in zip(a, bs))
+                work.append(("gemm_rs", ref, y, 3e-2))
         torch.cuda.synchronize()
         for it, (kind, ref, y, tol) in enumerate(work):
             self.cases += 1
@@ -260,7 +273,8 @@ class Suite:
                     self.fail(f"{tag}: rel err {e:.3g}")
 
     def graph_capture(self, replays=6):
-        """AG (push, one-hop), RS and A2A (pull) captured into one CUDA graph after an eager warm-up of the same calls, then replayed with new inputs
+        """AG (push, one-hop), RS, A2A (pull), zero_ag_gemm, zero_gemm_rs, zero_a2a_gemm and zero_gemm_a2a
+        captured into one CUDA graph after an eager warm-up of the same calls, then replayed with new inputs
         each time (the epochs move on the device): eager calls between two replays, and two replays without
         a host sync between them. Capturing a first call (no SDMA queues yet) is refused."""
         import warnings
@@ -276,14 +290,29 @@ class Suite:
             zero_all_to_all,
             zero_reduce_scatter,
         )
+        from primus_turbo.pytorch.ops.zero_collective_gemm import (
+            zero_a2a_gemm,
+            zero_ag_gemm,
+            zero_gemm_a2a,
+            zero_gemm_rs,
+        )
 
         R, rank, g = self.R, self.rank, self.group
         bf, f32, u8 = torch.bfloat16, torch.float32, torch.uint8
+        M, K, N, Nr = 1024, 512, 768, 384
         shapes = {  # name: (shape, dtype, the same on every rank)
             "ag": ((256, 768), bf, False),
             "sym": ((4096, 512), bf, False),  # 4 MiB per peer: the one-hop path
             "rs": ((R * 256, 640), f32, False),
             "a2a": ((R * 256, 384), u8, False),
+            "ag_a": ((M, K), bf, False),
+            "ag_b": ((N, K), bf, True),
+            "rs_a": ((R * M, K), bf, False),
+            "rs_b": ((N, K), bf, False),
+            "a2a_a": ((R * M, K), bf, False),
+            "a2a_b": ((N, R * K), bf, False),
+            "ga_a": ((M, K), bf, False),
+            "ga_b": ((R * Nr, K), bf, True),
         }
         x = {k: torch.empty(shape, dtype=dt, device="cuda") for k, (shape, dt, _) in shapes.items()}
         out_sym = self.sym((R * 4096, 512), bf)
@@ -305,18 +334,35 @@ class Suite:
                 zero_all_gather(x["sym"], g, out=out_sym),
                 zero_reduce_scatter(x["rs"], g),
                 zero_all_to_all(x["a2a"], g, mode="pull"),
+                zero_ag_gemm(x["ag_a"], x["ag_b"], g),
+                zero_gemm_rs(x["rs_a"], x["rs_b"], g),
+                zero_a2a_gemm(x["a2a_a"], x["a2a_b"], g),
+                zero_gemm_a2a(x["ga_a"], x["ga_b"], g),
             ]
 
         def check(outs, d, tag):
             torch.cuda.synchronize()
             rows = slice(rank * 256, (rank + 1) * 256)
+            mine = slice(rank * M, (rank + 1) * M)
             refs = [
                 (torch.cat(d["ag"]), None),
                 (torch.cat(d["sym"]), None),
                 (sum(t[rows].double() for t in d["rs"]), 1e-5),
                 (torch.cat([t[rows] for t in d["a2a"]]), None),
+                (torch.cat(d["ag_a"]).float() @ d["ag_b"][0].float().t(), 2e-2),
+                (sum(a[mine].float() @ b.float().t() for a, b in zip(d["rs_a"], d["rs_b"])), 3e-2),
+                (
+                    torch.cat([a[mine] for a in d["a2a_a"]], dim=1).float() @ d["a2a_b"][rank].float().t(),
+                    2e-2,
+                ),
+                (
+                    torch.cat(
+                        [a.float() @ d["ga_b"][0][rank * Nr : (rank + 1) * Nr].float().t() for a in d["ga_a"]]
+                    ),
+                    2e-2,
+                ),
             ]
-            names = ("ag", "ag one-hop", "rs", "a2a")
+            names = ("ag", "ag one-hop", "rs", "a2a", "ag_gemm", "gemm_rs", "a2a_gemm", "gemm_a2a")
             for name, y, (ref, tol) in zip(names, outs, refs):
                 self.cases += 1
                 if tol is None:
