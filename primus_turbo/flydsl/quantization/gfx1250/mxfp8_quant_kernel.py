@@ -746,11 +746,9 @@ _ESIZE = {torch.float8_e4m3fn: 1, _E8: 1, torch.uint8: 1, torch.int64: 8}
 _PLANS: dict = {}
 
 
-def _carve(specs, device):
-    """The tensors of ``specs`` (``(shape, dtype)`` each) carved from one ``torch.empty``: contiguous, 256-byte
-    aligned, each followed by ``GEMM_SLACK`` bytes of the allocation. The offsets are planned once per ``specs``.
-    (One allocation per copy, not per dual cast: a copy's codes and scales live and die together, while the row
-    and column copies of an activation do not -- the column copy is kept for the wgrad.)"""
+def _plan(specs):
+    """``_carve``'s plan of ``specs``: (bytes of the allocation, per tensor (dtype, shape, strides, offset in
+    elements)). Planned once per ``specs``."""
     plan = _PLANS.get(specs)
     if plan is None:
         off, parts = 0, []
@@ -763,7 +761,15 @@ def _carve(specs, device):
         if len(_PLANS) > 4096:  # many distinct shapes: start over rather than grow without bound
             _PLANS.clear()
         plan = _PLANS[specs] = (off, tuple(parts))
-    total, parts = plan
+    return plan
+
+
+def _carve(specs, device):
+    """The tensors of ``specs`` (``(shape, dtype)`` each) carved from one ``torch.empty``: contiguous, 256-byte
+    aligned, each followed by ``GEMM_SLACK`` bytes of the allocation (``_plan``).
+    (One allocation per copy, not per dual cast: a copy's codes and scales live and die together, while the row
+    and column copies of an activation do not -- the column copy is kept for the wgrad.)"""
+    total, parts = _plan(specs)
     buf = torch.empty(total, dtype=torch.uint8, device=device)
     views = {torch.uint8: buf}
     out = []
@@ -775,14 +781,19 @@ def _carve(specs, device):
     return out
 
 
-def _bufs(lead, rows, cols, shuf, like, raw=False):
-    """A copy's E4M3 codes [*lead, rows, cols] (16x16 blocks when ``shuf``) and E8M0 scales, packed [*lead,
-    ceil(rows/32), cols/128, 32, 4] or (``raw``) [*lead, rows, cols/32], in one allocation (``_carve``)."""
+def _spec(lead, rows, cols, shuf, raw=False):
+    """``_carve``'s specs of a copy: E4M3 codes [*lead, rows, cols] (16x16 blocks when ``shuf``) and E8M0 scales,
+    packed [*lead, ceil(rows/32), cols/128, 32, 4] or (``raw``) [*lead, rows, cols/32]."""
     if shuf and rows % 16:
         raise ValueError(f"mxfp8_quant_gfx1250: codes in 16x16 blocks need rows % 16 == 0, got {rows}")
     sshape = (rows, cols // 32) if raw else (-(-rows // 32), cols // BK, 32, 4)
     lead = tuple(lead)
-    return _carve(((lead + (rows, cols), torch.float8_e4m3fn), (lead + sshape, _E8)), like.device)
+    return ((lead + (rows, cols), torch.float8_e4m3fn), (lead + sshape, _E8))
+
+
+def _bufs(lead, rows, cols, shuf, like, raw=False):
+    """A copy's codes and scales (``_spec``) in one allocation (``_carve``)."""
+    return _carve(_spec(lead, rows, cols, shuf, raw), like.device)
 
 
 def _copies(rows, cols, layout):
@@ -796,27 +807,43 @@ def _copies(rows, cols, layout):
     return out, _PACK | (layout & ((SHUF_ROW if rows else 0) | (SHUF_COL if cols else 0)))
 
 
-def _reuse(into, want, x):
-    """``into``, the four tensors an earlier dense call returned, checked against the shapes this call writes
-    (``want``: (codes shape, scales shape) or None per copy): the kernel takes them as they are."""
-    if len(into) != 4:
+def _reuse(into, specs, m, x):
+    """``into``, the four tensors an earlier dense call returned, checked against the allocations this call would
+    make (``specs``: ``_spec`` of the row and of the column copy, None for a copy left out; ``m``: the rows of the
+    row copy's codes): each copy's codes and scales where ``_carve`` puts them in an allocation of that size. So
+    the kernel's writes (whole 16-row blocks of a 2-D row copy in blocks, past the [:m] view) and the GEMM's reads
+    past an operand stay inside it, and a tuple of another layout whose shapes happen to match is refused unless
+    its allocation is the same."""
+    if not isinstance(into, (tuple, list)) or len(into) != 4:
+        got = f"{len(into)} items" if isinstance(into, (tuple, list)) else type(into).__name__
         raise ValueError(
-            f"mxfp8_quant_gfx1250: into is the (q_row, s_row, q_col, s_col) of an earlier call, got {len(into)} items"
+            f"mxfp8_quant_gfx1250: into is the (q_row, s_row, q_col, s_col) tuple of an earlier call, got {got}"
         )
-    for (q, s), shapes, copy in zip((into[:2], into[2:]), want, ("row", "column")):
-        if shapes is None:
-            if q is not None or s is not None:
+    for pair, spec, copy in zip((into[:2], into[2:]), specs, ("row", "column")):
+        if spec is None:
+            if pair[0] is not None or pair[1] is not None:
                 raise ValueError(f"mxfp8_quant_gfx1250: into holds a {copy} copy this call does not write")
             continue
-        for t, shape, dtype, what in zip((q, s), shapes, (torch.float8_e4m3fn, _E8), ("codes", "scales")):
-            ok = t is not None and tuple(t.shape) == shape and t.dtype == dtype and t.device == x.device
-            if not (ok and t.is_contiguous() and _slack(t) >= GEMM_SLACK):
-                got = None if t is None else (tuple(t.shape), t.dtype, t.device)
+        total, parts = _plan(spec)
+        for t, (dtype, shape, strides, eoff), what in zip(pair, parts, ("codes", "scales")):
+            if copy == "row" and what == "codes":
+                shape = shape[:-2] + (m, shape[-1])  # (the first rows of a 2-D row copy's whole blocks)
+            if not (
+                isinstance(t, torch.Tensor)
+                and t.dtype == dtype
+                and t.device == x.device
+                and tuple(t.shape) == shape
+                and t.stride() == strides
+                and t.storage_offset() == eoff
+                and t.untyped_storage().nbytes() == total
+            ):
+                got = None if not isinstance(t, torch.Tensor) else (tuple(t.shape), t.dtype, t.device)
                 raise ValueError(
-                    f"mxfp8_quant_gfx1250: into's {copy} {what} must be the {shape} {dtype} tensor on {x.device} an "
-                    f"earlier call returned (contiguous, with the operands' storage slack), got {got}"
+                    f"mxfp8_quant_gfx1250: into's {copy} {what} must be the {shape} {dtype} tensor on {x.device} "
+                    f"that an earlier call with the same arguments returned (in that call's allocation, with the "
+                    f"operands' storage slack), got {got}"
                 )
-    return into
+    return tuple(into)
 
 
 def _dense(x, out_dtype, blk_2d, out, lay, into=None):
@@ -826,22 +853,15 @@ def _dense(x, out_dtype, blk_2d, out, lay, into=None):
     Mb = (
         -(-M // 16) * 16 if lay & SHUF_ROW and not b else M
     )  # (a 2-D row copy in blocks: whole 16-row blocks)
+    rspec = _spec(b, Mb, _ceil128(K), lay & SHUF_ROW, not lay & _PACK) if out & O_ROWS else None
+    cspec = _spec(b, K, Mc, lay & SHUF_COL) if out & O_COLS else None
     if into is not None:
-        # the shapes ``_bufs`` gives below (a 2-D row copy in blocks is the [:M] view of its whole blocks)
-        Kc, lead = _ceil128(K), tuple(b)
-        srow = (-(-Mb // 32), Kc // BK, 32, 4) if lay & _PACK else (Mb, Kc // 32)
-        want = (
-            (lead + (M, Kc), lead + srow) if out & O_ROWS else None,
-            (lead + (K, Mc), lead + (-(-K // 32), Mc // BK, 32, 4)) if out & O_COLS else None,
-        )
-        qr, sr, qc, sc = _reuse(tuple(into), want, x)
+        qr, sr, qc, sc = _reuse(into, (rspec, cspec), M, x)
     else:
-        qr, sr = (
-            _bufs(b, Mb, _ceil128(K), lay & SHUF_ROW, x, not lay & _PACK) if out & O_ROWS else (None, None)
-        )
+        qr, sr = _carve(rspec, x.device) if rspec else (None, None)
         if qr is not None and Mb != M:
             qr = qr[:M]
-        qc, sc = _bufs(b, K, Mc, lay & SHUF_COL, x) if out & O_COLS else (None, None)
+        qc, sc = _carve(cspec, x.device) if cspec else (None, None)
     _run(P_DENSE, out, lay, x, (qr, sr, qc, sc, None, None), M, Mc, K, int(blk_2d))
     return qr, sr, qc, sc
 

@@ -138,12 +138,14 @@ def test_single_copy(M, K, lay, blk_2d):
 @gpu
 def test_into():
     """``into``: an input of the same shape is quantized into the tensors an earlier call returned (the same
-    objects, the same storage), with the bytes of a call of its own; a tuple of another shape or copy set, or
-    tensors without the operands' storage slack, are refused."""
+    objects, the same storage), with the bytes of a call of its own; a tuple of another shape, copy set or
+    allocation (another layout's with the same shapes, tensors without the operands' storage slack), or no tuple
+    of four, are refused."""
     for kw, shape in (
         (dict(blk_2d=True, layout=OPND), (2, 64, 256)),
         (dict(), (48, 300)),
         (dict(cols=False), (40, 96)),
+        (dict(layout=OPND), (100, 336)),  # M % 16 != 0: the row copy is the first rows of its whole blocks
     ):
         a, b = _x(*shape, seed=5), _x(*shape, seed=6)
         first = Q.quant_mxfp8(a, **kw)
@@ -155,7 +157,7 @@ def test_into():
             if g is not None:
                 assert g.data_ptr() == ptr, f"{kw} {what}: moved"
                 _eq(g, w, f"{kw} {what}")
-    w = _x(2, 64, 256, seed=7)
+    w, odd = _x(2, 64, 256, seed=7), _x(100, 336, seed=9)
     kw = dict(blk_2d=True, layout=OPND)
     first = Q.quant_mxfp8(w, **kw)
     refused = {
@@ -164,6 +166,9 @@ def test_into():
         "a copy the tuple does not hold": lambda: Q.quant_mxfp8(w, **kw, into=(*first[:2], None, None)),
         "no storage slack": lambda: Q.quant_mxfp8(w, **kw, into=tuple(t.clone() for t in first)),
         "three tensors": lambda: Q.quant_mxfp8(w, **kw, into=first[:3]),
+        "not a tuple": lambda: Q.quant_mxfp8(w, **kw, into=first[0]),
+        # the same shapes, but row-major rows end at M: the blocks' last 16-row block would run into the scales
+        "another layout": lambda: Q.quant_mxfp8(odd, layout=OPND, into=Q.quant_mxfp8(odd)),
     }
     for what, call in refused.items():
         with pytest.raises(ValueError, match="into"):
