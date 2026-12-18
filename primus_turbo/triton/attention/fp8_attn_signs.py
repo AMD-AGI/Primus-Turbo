@@ -4,8 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Sign schemes for the gfx1250 FP8 (e4m3) attention kernels: shared Triton helpers, the per-call seed, and the compile
-hooks that keep the signs cheap.
+"""Sign schemes and dS scaling for the gfx1250 FP8 (e4m3) attention kernels: shared Triton helpers, the per-call seed,
+the per-row dS scale, and the compile hooks that keep the signs cheap.
 
 Schemes (the attention counterpart of ``primus_turbo/pytorch/ops/scheme2.py``), selected by ``A4_SCHEME``:
   plain  no signs.
@@ -15,7 +15,7 @@ Schemes (the attention counterpart of ``primus_turbo/pytorch/ops/scheme2.py``), 
          (backward) or into the online-softmax alpha multiply (forward).
   s4     Scheme 4: Scheme 1 plus one random sign sigma per program tile of every product, Y = sigma F(sigma A): the
          tile runs Scheme 1's alternation with its phase shifted on sigma = -1 tiles. The single-WMMA products
-         (Q K^T and dO V^T: K = head dim = 64) take sigma only; Q K^T stays plain unless A4_QK=1.
+         (Q K^T and dO V^T: K = head dim = 64, nothing to alternate) take sigma only (A4_QK=0: Q K^T plain).
   Default: the GEMM scheme (NUMBUG_SCHEME s1 -> s1, s4 -> s4, unset -> plain). Every FP8 product of the attention
   kernels runs the selected scheme; there is no per-product fallback.
 
@@ -28,6 +28,10 @@ The forward kernel stores the word with the call's scales, so the backward of th
 re-reads the device seed and advances the counter: new signs on every replay, bit-identical to an eager call from the
 same state.
 
+dS scale (GPTOSS_FP8_ATTN_DS_ROW, default 1): the dS operand of the dQ product is scaled per query row and the dS^T
+operand of the dK product per key row, by a power of two from the running row amax of the tiles seen so far (online,
+like the softmax max): the fp32 accumulator is rescaled by the exact power-of-two ratio when the scale drops. With
+the per-tensor scale alone, rows far below the tensor amax lose most of their dS entries to e4m3 underflow.
 """
 
 import itertools
@@ -66,9 +70,9 @@ def _select_scheme():
 
 SCHEME = _select_scheme()
 SCH = {"plain": 0, "s1": 1, "s4": 4}[SCHEME]
-# Q K^T (and the backward's recomputations of it) with Scheme 4 sigma on its rows (default off: its floor bias only
-# shifts lse; O / dQ / dK / dV move < 1e-6)
-QK_SIG = os.environ.get("A4_QK", "0") == "1"
+# Q K^T (and the backward's recomputations of it) with Scheme 4 sigma on its tiles (default on, so every FP8 product
+# runs the scheme; A4_QK=0 leaves Q K^T plain: its floor bias only shifts lse, O / dQ / dK / dV move < 1e-6)
+QK_SIG = os.environ.get("A4_QK", "1") == "1"
 # sigma granularity: tile = one sigma per program tile (default; the loop-carried sign stays one scalar), row = one per
 # row of A (same expectation, smaller per-call spread, more VALU work)
 SGRAN = {"row": 0, "tile": 1}[os.environ.get("A4_SGRAN", "tile")]
@@ -87,6 +91,8 @@ X32_HOOK = os.environ.get("A4_X32", "1") == "1"
 UNI = tl.constexpr(os.environ.get("A4_UNI", "1") == "1")
 # PSIGN neg: a full scheduling barrier between the two steps of an unrolled pair
 SB = tl.constexpr(os.environ.get("A4_SB", "1") == "1")
+# per-row dS scaling (see the module docstring); 0: the per-tensor scale only
+DS_ROW = os.environ.get("GPTOSS_FP8_ATTN_DS_ROW", "1") == "1"
 
 # per-product salts of the call seed (fmix32(fmix32(word) ^ salt) = the product's seed)
 SALTS = dict(QKF=0x2545F491, PV=0x6A09E667, QKB=0xBB67AE85, DPB=0x3C6EF372, DKV=0xA54FF53A, QKQ=0x510E527F, DQ=0x9B05688C)
@@ -292,6 +298,53 @@ class CallSeed:
         _seed_word_kernel[(1,)](scheme2.dseed(device), self.ctr, self.word, self._key, num_warps=1)
         return self.word
 
+
+# ----------------------------------------------------------------------------------------------
+# per-row dS scale
+# ----------------------------------------------------------------------------------------------
+# The row multiplier r is carried as its biased fp32 exponent eb (int32): r = 2^(eb - 127). The running row amax starts
+# at DS_ROW_FLOOR = 2^-100, so eb stays in [6, 235] for any amax (inf / NaN included) without a clamp, and every
+# ratio / reciprocal below is a normal power of two built from exponent bits (exact; no division).
+DS_ROW_FLOOR = tl.constexpr(2.0 ** -100)
+
+
+@triton.jit
+def _ds_row_eb(amax):
+    """biased exponent of the largest power of two r with r amax <= 448 (amax >= DS_ROW_FLOOR, fp32): r amax in
+    (224, 448]."""
+    bits = amax.to(tl.int32, bitcast=True)
+    big = ((bits & 0x7FFFFF) > 0x600000).to(tl.int32)   # mantissa > 1.75: 2^8 amax would exceed 448
+    return 262 - (bits >> 23) - big                     # r = 2^(135 - e - big), e the biased exponent of amax
+
+
+@triton.jit
+def _ds_row_pow2(eb):
+    """2^(eb - 127) for a biased exponent eb in [1, 254]."""
+    return (eb << 23).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _ds_row_init(zeros):
+    """(running row amax, multiplier exponent) at the start of a row block; zeros: fp32 [R] in the row layout."""
+    rmax = zeros + DS_ROW_FLOOR
+    return rmax, _ds_row_eb(rmax)
+
+
+@triton.jit
+def _ds_row_step(acc, rmax, reb, ds):
+    """one step of the online row scale. rmax: running row amax of ds [R, C] (fp32, per-tensor units); reb: the
+    exponent of the current row multipliers. Returns (acc rescaled by the power-of-two ratio of the new and the old
+    multiplier, rmax, the new exponent, ds times the new multiplier)."""
+    rmax = tl.maximum(rmax, tl.max(tl.abs(ds), 1))
+    eb = _ds_row_eb(rmax)
+    acc = acc * _ds_row_pow2(tl.maximum(eb - reb, -126) + 127)[:, None]
+    return acc, rmax, eb, ds * _ds_row_pow2(eb)[:, None]
+
+
+@triton.jit
+def _ds_row_unscale(acc, reb):
+    """acc divided by the final row multipliers: a multiply by 2^(127 - eb), exact."""
+    return acc * _ds_row_pow2(254 - reb)[:, None]
 
 
 # ----------------------------------------------------------------------------------------------

@@ -114,6 +114,9 @@ _GFX1250_ENABLED_TESTS = (
     # Scheme 4 dense dsv4up with one main loop (runtime sigma masks): bits vs the definition and the two-copy form,
     # one sigma per launch, graph replay with a new seed, the compiled loop count.
     "tests/pytorch/ops/test_scheme4_onecopy_dense_gfx1250.py",
+    # GPT-OSS FP8 sink attention under the sign schemes: plain == the original kernels, Scheme 4 = sigma Scheme 1 per
+    # tile, the per-row dS scale, the seed word, graph replay == eager, strictness.
+    "tests/pytorch/ops/test_gptoss_fp8_attn_schemes_gfx1250.py",
 )
 
 

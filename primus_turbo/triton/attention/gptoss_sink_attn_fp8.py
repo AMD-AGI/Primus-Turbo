@@ -19,7 +19,8 @@ scales; a layer's first step takes current-scaling amax passes):
   * P: in [0, 1]; computed pre-multiplied by 2^8 (folded into the exp2 offset: free) and cast to e4m3; 2^-8 is folded
     back in the fp32 epilogue.
   * dS: 2x headroom (GPTOSS_FP8_ATTN_DS_MARGIN), amax recorded by the dQ kernel. The first step uses the bound
-    |dS| <= 2 D amax(dO) amax(V).
+    |dS| <= 2 D amax(dO) amax(V). On top of it (GPTOSS_FP8_ATTN_DS_ROW=1, the default) the dQ kernel scales dS per
+    query row and the dK / dV kernel dS^T per key row by an online power of two (fp8_attn_signs: per-row dS scale).
   Every e4m3 cast saturates (gfx1250's v_cvt_scalef32_pk8_fp8_f32 clamps to +-448: no min / max in the loops).
   O, dQ, dK, dV are written in bf16; the backward saves the FP8 Q / K / V (half the bf16 bytes).
 Per score element the loops spend one fma before the exp2 (raw dot, folded scale, -m or NL = 8 - log2(e) lse from
@@ -28,7 +29,7 @@ the preprocess) and dS = P fma(dP, scale, ND) (ND = -ds_mul delta); the forward'
 
 Sign schemes (fp8_attn_signs, A4_SCHEME = plain / s1 / s4; default: the GEMMs' NUMBUG_SCHEME): the Scheme 1 / Scheme 4
 launches are the _s4 kernels below (plain runs them at SCH 0, the same code as the original kernels). Per product:
-  forward   Q K^T: sigma only with A4_QK=1 (single WMMA, K = 64); P V and the row sum P8 x ones: P8 of key step j
+  forward   Q K^T: sigma only (single WMMA, K = 64; A4_QK=0: plain); P V and the row sum P8 x ones: P8 of key step j
             carries tau_j = sigma (-1)^j, C-negate through the online-softmax alpha multiply.
   dK / dV   K Q^T: as Q K^T; P^T dO (dV) and dS^T Q (dK): P^T8 / dS^T8 carry sigma_n (-1)^t, C-negate on the WMMA;
             V dO^T (dP): the V rows XOR'd once with their Scheme 4 sigma (single WMMA).
@@ -45,8 +46,9 @@ import triton
 import triton.language as tl
 
 from .fp8_attn_signs import (
-    PSIGN, PSIGN_CODES, QK_SIG, SALT_DKV, SALT_DPB, SALT_DQ, SALT_PV, SALT_QKB, SALT_QKF, SALT_QKQ, SCH, SGRAN,
-    TUNED_DEFAULTS, CallSeed, _col, _cvt8, _pseed, _pseedw, _sb, _sig1, _sigk, _xsign8, register_kernels,
+    DS_ROW, DS_ROW_FLOOR, PSIGN, PSIGN_CODES, QK_SIG, SALT_DKV, SALT_DPB, SALT_DQ, SALT_PV, SALT_QKB, SALT_QKF,
+    SALT_QKQ, SCH, SGRAN, TUNED_DEFAULTS, CallSeed, _col, _cvt8, _ds_row_init, _ds_row_step, _ds_row_unscale, _pseed,
+    _pseedw, _sb, _sig1, _sigk, _xsign8, register_kernels,
 )
 from .gptoss_sink_attn import _empty_like_layout, _win
 from .gptoss_sink_attn import supported as _bf16_supported
@@ -1420,11 +1422,11 @@ def _s4_swa_fwd_packed_kernel(
 def _s4_dkdv_packed_step(dk, dv, sg, ts, k, v, Q, DO, LSE, DELTA, b, hm, H, S, sqb, sqs, sqh, sdb, sds, sdh, offs,
                          offs_n, offs_d, qk_scale, qkr, dpr, start_m, WIN: tl.constexpr, MASK: tl.constexpr,
                          G: tl.constexpr, SCH: tl.constexpr, QKS: tl.constexpr, PX: tl.constexpr, DBG=None, DOFF=0,
-                         DBGM: tl.constexpr = 0, NEG: tl.constexpr = -1):
+                         DBGM: tl.constexpr = 0, NEG: tl.constexpr = -1, cmx=None, cmu=None, DSR: tl.constexpr = 0):
     """one dK / dV step (BR query rows x G heads). SCH > 0: P^T8 and dS^T8 carry tau_t = sigma_n (-1)^t:
     PX 0: pt * sg before both casts (dS inherits it); 1: byte XOR of both casts; 2 (x32s): XOR of P^T8 with the
     scalar ts, dS^T through fma(dP, ts dpr, ts nd) (exact); NEG 0 / 1 (PSIGN neg): static sign folded into both casts.
-    Dynamic modes return the toggled sg / ts."""
+    Dynamic modes return the toggled sg / ts. DSR: dS^T8 rows scaled by cmu (cmx: their running amax)."""
     rows = start_m + offs // G
     qrow = Q + b * sqb + rows * sqs + hm * sqh
     dorow = DO + b * sdb + rows * sds + hm * sdh
@@ -1448,6 +1450,8 @@ def _s4_dkdv_packed_step(dk, dv, sg, ts, k, v, Q, DO, LSE, DELTA, b, hm, H, S, s
         dot_ = tl.load(dorow[None, :] + offs_d[:, None])
         qm = tl.load(qrow[:, None] + offs_d[None, :])
         d8 = pt * tl.fma(tl.dot(v, dot_), dpr, nd[None, :])
+        if DSR:   # per key row dS^T scale (online; dk rescaled by the power-of-two ratio)
+            dk, cmx, cmu, d8 = _ds_row_step(dk, cmx, cmu, d8)
         dk += tl.dot(d8.to(do.dtype), qm)
     else:
         nd = tl.load(DELTA + r)
@@ -1457,18 +1461,24 @@ def _s4_dkdv_packed_step(dk, dv, sg, ts, k, v, Q, DO, LSE, DELTA, b, hm, H, S, s
             pt8 = _cvt8(pt, do.dtype, NEG)
             dv = tl.dot(pt8, do, -dv)
             d8 = pt * tl.fma(tl.dot(v, dot_), dpr[:, None], nd[None, :])
+            if DSR:   # per key row dS^T scale (online; dk rescaled by the power-of-two ratio)
+                dk, cmx, cmu, d8 = _ds_row_step(dk, cmx, cmu, d8)
             ds8 = _cvt8(d8, do.dtype, NEG)
             dk = tl.dot(ds8, qm, -dk)
         elif PX == 2:
             pt8 = _xsign8(pt.to(do.dtype), ts)
             dv = tl.dot(pt8, do, -dv)
             d8 = pt * tl.fma(tl.dot(v, dot_), (dpr * ts)[:, None], (nd * ts)[None, :])
+            if DSR:   # per key row dS^T scale (online; dk rescaled by the power-of-two ratio)
+                dk, cmx, cmu, d8 = _ds_row_step(dk, cmx, cmu, d8)
             ds8 = d8.to(do.dtype)
             dk = tl.dot(ds8, qm, -dk)
         elif PX:
             pt8 = _xsign8(pt.to(do.dtype), sg[:, None])
             dv = tl.dot(pt8, do, -dv)
             d8 = pt * tl.fma(tl.dot(v, dot_), dpr[:, None], nd[None, :])
+            if DSR:   # per key row dS^T scale (online; dk rescaled by the power-of-two ratio)
+                dk, cmx, cmu, d8 = _ds_row_step(dk, cmx, cmu, d8)
             ds8 = _xsign8(d8.to(do.dtype), sg[:, None])
             dk = tl.dot(ds8, qm, -dk)
         else:
@@ -1476,6 +1486,8 @@ def _s4_dkdv_packed_step(dk, dv, sg, ts, k, v, Q, DO, LSE, DELTA, b, hm, H, S, s
             pt8 = pt.to(do.dtype)
             dv = tl.dot(pt8, do, -dv)
             d8 = pt * tl.fma(tl.dot(v, dot_), dpr[:, None], nd[None, :])
+            if DSR:   # per key row dS^T scale (online; dk rescaled by the power-of-two ratio)
+                dk, cmx, cmu, d8 = _ds_row_step(dk, cmx, cmu, d8)
             ds8 = d8.to(do.dtype)
             dk = tl.dot(ds8, qm, -dk)
         if DBGM == 2:   # test: the operands [q (packed rows r), key] of this step, unsigned by tau
@@ -1492,67 +1504,75 @@ def _s4_dkdv_packed_step(dk, dv, sg, ts, k, v, Q, DO, LSE, DELTA, b, hm, H, S, s
         if NEG < 0:
             sg = -sg
             ts = -ts
-    return dk, dv, sg, ts
+    return dk, dv, sg, ts, cmx, cmu
 
 
 @triton.jit
 def _s4_dkdv_packed_steps(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb, sds, sdh, offs, offs_n,
                           offs_d, qk_scale, qkr, dpr, lo, hi, WIN: tl.constexpr, MASK: tl.constexpr, G: tl.constexpr,
                           BR: tl.constexpr, SCH: tl.constexpr, QKS: tl.constexpr, PX: tl.constexpr,
-                          DBG=None, DOFF=0, DBGM: tl.constexpr = 0, ts=1.0):
+                          DBG=None, DOFF=0, DBGM: tl.constexpr = 0, ts=1.0, cmx=None, cmu=None,
+                          DSR: tl.constexpr = 0):
     """dK / dV steps [lo, hi) (dynamic sign modes); both products negate their accumulator on every step (C-negate,
     LLIR fold). qkr / dpr: per-key-row score / dP scales that unsign the row signs of K / V (QK / dP products)."""
     hm = hk * G + offs % G
     for start_m in range(lo, hi, BR):
-        dk, dv, sg, ts = _s4_dkdv_packed_step(dk, dv, sg, ts, k, v, Q, DO, LSE, DELTA, b, hm, H, S, sqb, sqs, sqh, sdb,
-                                              sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, start_m, WIN, MASK,
-                                              G, SCH, QKS, PX, DBG, DOFF, DBGM)
-    return dk, dv, sg, ts
+        dk, dv, sg, ts, cmx, cmu = _s4_dkdv_packed_step(dk, dv, sg, ts, k, v, Q, DO, LSE, DELTA, b, hm, H, S, sqb,
+                                                        sqs, sqh, sdb, sds, sdh, offs, offs_n, offs_d, qk_scale, qkr,
+                                                        dpr, start_m, WIN, MASK, G, SCH, QKS, PX, DBG, DOFF, DBGM,
+                                                        cmx=cmx, cmu=cmu, DSR=DSR)
+    return dk, dv, sg, ts, cmx, cmu
 
 
 @triton.jit
 def _s4_dkdv_packed_neg(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb, sds, sdh, offs, offs_n,
                         offs_d, qk_scale, qkr, dpr, lo, nst, WIN: tl.constexpr, MASK: tl.constexpr, G: tl.constexpr,
                         BR: tl.constexpr, SCH: tl.constexpr, QKS: tl.constexpr, PX: tl.constexpr, PH: tl.constexpr,
-                        DBG=None, DOFF=0, DBGM: tl.constexpr = 0):
+                        DBG=None, DOFF=0, DBGM: tl.constexpr = 0, cmx=None, cmu=None, DSR: tl.constexpr = 0):
     """PSIGN neg: nst steps from lo, unrolled by 2 with static signs (step t: NEG = PH ^ (t & 1)); an odd last step
     (t even) takes NEG = PH."""
     hm = hk * G + offs % G
     hi2 = lo + (nst // 2) * (2 * BR)
     for start_m in range(lo, hi2, 2 * BR):
-        dk, dv, sg, _ = _s4_dkdv_packed_step(dk, dv, sg, 1.0, k, v, Q, DO, LSE, DELTA, b, hm, H, S, sqb, sqs, sqh, sdb,
-                                             sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, start_m, WIN, MASK, G,
-                                             SCH, QKS, PX, DBG, DOFF, DBGM, PH)
+        dk, dv, sg, _, cmx, cmu = _s4_dkdv_packed_step(dk, dv, sg, 1.0, k, v, Q, DO, LSE, DELTA, b, hm, H, S, sqb, sqs,
+                                                       sqh, sdb, sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr,
+                                                       start_m, WIN, MASK, G, SCH, QKS, PX, DBG, DOFF, DBGM, PH,
+                                                       cmx=cmx, cmu=cmu, DSR=DSR)
         _sb(start_m)
-        dk, dv, sg, _ = _s4_dkdv_packed_step(dk, dv, sg, 1.0, k, v, Q, DO, LSE, DELTA, b, hm, H, S, sqb, sqs, sqh, sdb,
-                                             sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, start_m + BR, WIN,
-                                             MASK, G, SCH, QKS, PX, DBG, DOFF, DBGM, 1 - PH)
+        dk, dv, sg, _, cmx, cmu = _s4_dkdv_packed_step(dk, dv, sg, 1.0, k, v, Q, DO, LSE, DELTA, b, hm, H, S, sqb, sqs,
+                                                       sqh, sdb, sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr,
+                                                       start_m + BR, WIN, MASK, G, SCH, QKS, PX, DBG, DOFF, DBGM,
+                                                       1 - PH, cmx=cmx, cmu=cmu, DSR=DSR)
     if nst % 2 == 1:
-        dk, dv, sg, _ = _s4_dkdv_packed_step(dk, dv, sg, 1.0, k, v, Q, DO, LSE, DELTA, b, hm, H, S, sqb, sqs, sqh, sdb,
-                                             sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, hi2, WIN, MASK, G,
-                                             SCH, QKS, PX, DBG, DOFF, DBGM, PH)
-    return dk, dv
+        dk, dv, sg, _, cmx, cmu = _s4_dkdv_packed_step(dk, dv, sg, 1.0, k, v, Q, DO, LSE, DELTA, b, hm, H, S, sqb, sqs,
+                                                       sqh, sdb, sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr,
+                                                       hi2, WIN, MASK, G, SCH, QKS, PX, DBG, DOFF, DBGM, PH,
+                                                       cmx=cmx, cmu=cmu, DSR=DSR)
+    return dk, dv, cmx, cmu
 
 
 @triton.jit
 def _s4_dkdv_neg_all(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb, sds, sdh, offs, offs_n,
                      offs_d, qk_scale, qkr, dpr, lo, diag_end, hi, WIN: tl.constexpr, G: tl.constexpr,
                      BR: tl.constexpr, BLOCK_N: tl.constexpr, SCH: tl.constexpr, QKS: tl.constexpr,
-                     PX: tl.constexpr, PH: tl.constexpr, DBG=None, DOFF=0, DBGM: tl.constexpr = 0):
+                     PX: tl.constexpr, PH: tl.constexpr, DBG=None, DOFF=0, DBGM: tl.constexpr = 0, cmx=None,
+                     cmu=None, DSR: tl.constexpr = 0):
     """all dK / dV steps of a program at phase PH (window: [lo, hi) masked; full: [lo, diag_end) masked
     (BLOCK_N // BR steps), then [diag_end, S) unmasked at phase PH ^ (BLOCK_N // BR) % 2)."""
     if WIN >= 0:
-        dk, dv = _s4_dkdv_packed_neg(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb, sds, sdh,
-                                     offs, offs_n, offs_d, qk_scale, qkr, dpr, lo, (hi - lo) // BR, WIN, 1, G, BR, SCH,
-                                     QKS, PX, PH, DBG, DOFF, DBGM)
+        dk, dv, cmx, cmu = _s4_dkdv_packed_neg(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb,
+                                               sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, lo, (hi - lo) // BR,
+                                               WIN, 1, G, BR, SCH, QKS, PX, PH, DBG, DOFF, DBGM, cmx, cmu, DSR)
     else:
-        dk, dv = _s4_dkdv_packed_neg(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb, sds, sdh,
-                                     offs, offs_n, offs_d, qk_scale, qkr, dpr, lo, (diag_end - lo) // BR, WIN, 1, G,
-                                     BR, SCH, QKS, PX, PH, DBG, DOFF, DBGM)
-        dk, dv = _s4_dkdv_packed_neg(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb, sds, sdh,
-                                     offs, offs_n, offs_d, qk_scale, qkr, dpr, diag_end, (S - diag_end) // BR, WIN, 0,
-                                     G, BR, SCH, QKS, PX, PH ^ ((BLOCK_N // BR) % 2), DBG, DOFF, DBGM)
-    return dk, dv
+        dk, dv, cmx, cmu = _s4_dkdv_packed_neg(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb,
+                                               sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, lo,
+                                               (diag_end - lo) // BR, WIN, 1, G, BR, SCH, QKS, PX, PH, DBG, DOFF, DBGM,
+                                               cmx, cmu, DSR)
+        dk, dv, cmx, cmu = _s4_dkdv_packed_neg(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb,
+                                               sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, diag_end,
+                                               (S - diag_end) // BR, WIN, 0, G, BR, SCH, QKS, PX,
+                                               PH ^ ((BLOCK_N // BR) % 2), DBG, DOFF, DBGM, cmx, cmu, DSR)
+    return dk, dv, cmx, cmu
 
 
 @triton.jit
@@ -1563,7 +1583,7 @@ def _s4_bwd_dkdv_packed_kernel(
     S, H, sm_scale,
     WIN: tl.constexpr, G: tl.constexpr, BR: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr,
     SCH: tl.constexpr, QKS: tl.constexpr, PX: tl.constexpr, DBGM: tl.constexpr = 0, FS: tl.constexpr = 0,
-    NODPS: tl.constexpr = 0, SGRAN: tl.constexpr = 0,
+    NODPS: tl.constexpr = 0, SGRAN: tl.constexpr = 0, DSR: tl.constexpr = 0,
 ):
     """as _fp8_bwd_dkdv_packed_kernel (ONE_LOAD off, QKB off). Scheme 4 row signs (key row n): K (QK^T, if QKS) and
     V (V dO^T) XOR'd once per program, unsigned in the per-row scales; P^T / dS^T carry sigma_n (-1)^t."""
@@ -1611,6 +1631,7 @@ def _s4_bwd_dkdv_packed_kernel(
         qkr = sg
     dk = tl.zeros([BLOCK_N, D], dtype=tl.float32)
     dv = tl.zeros([BLOCK_N, D], dtype=tl.float32)
+    cmx, cmu = _ds_row_init(tl.zeros([BLOCK_N], dtype=tl.float32))   # DSR: running key-row amax of dS^T, exponent
     lo = (n_lo // BR) * BR
     diag_end = tl.minimum(((n_lo + BLOCK_N + BR - 1) // BR) * BR, S)
     if WIN >= 0:
@@ -1629,29 +1650,34 @@ def _s4_bwd_dkdv_packed_kernel(
     if PX == 3 and SCH > 0:   # PSIGN neg: sigma-versioned, unrolled by 2, static signs
         tl.static_assert(BLOCK_N % BR == 0)
         if SCH == 1:
-            dk, dv = _s4_dkdv_neg_all(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb, sds, sdh,
-                                      offs, offs_n, offs_d, qk_scale, qkr, dpr, lo, diag_end, hi, WIN, G, BR, BLOCK_N,
-                                      SCH, QKS, PX, 0, DBG, DOFF, DBGM)
+            dk, dv, cmx, cmu = _s4_dkdv_neg_all(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb,
+                                                sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, lo, diag_end, hi,
+                                                WIN, G, BR, BLOCK_N, SCH, QKS, PX, 0, DBG, DOFF, DBGM, cmx, cmu, DSR)
         elif ts > 0:
-            dk, dv = _s4_dkdv_neg_all(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb, sds, sdh,
-                                      offs, offs_n, offs_d, qk_scale, qkr, dpr, lo, diag_end, hi, WIN, G, BR, BLOCK_N,
-                                      SCH, QKS, PX, 0, DBG, DOFF, DBGM)
+            dk, dv, cmx, cmu = _s4_dkdv_neg_all(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb,
+                                                sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, lo, diag_end, hi,
+                                                WIN, G, BR, BLOCK_N, SCH, QKS, PX, 0, DBG, DOFF, DBGM, cmx, cmu, DSR)
         else:
-            dk, dv = _s4_dkdv_neg_all(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb, sds, sdh,
-                                      offs, offs_n, offs_d, qk_scale, qkr, dpr, lo, diag_end, hi, WIN, G, BR, BLOCK_N,
-                                      SCH, QKS, PX, 1, DBG, DOFF, DBGM)
+            dk, dv, cmx, cmu = _s4_dkdv_neg_all(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb,
+                                                sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, lo, diag_end, hi,
+                                                WIN, G, BR, BLOCK_N, SCH, QKS, PX, 1, DBG, DOFF, DBGM, cmx, cmu, DSR)
         sg = sg * (1.0 - 2.0 * (((hi - lo) // BR) % 2).to(tl.float32))   # = sigma (-1)^nsteps (the toggled sg)
     elif WIN >= 0:
-        dk, dv, sg, ts = _s4_dkdv_packed_steps(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb,
-                                               sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, lo, hi, WIN, 1, G,
-                                               BR, SCH, QKS, PX, DBG, DOFF, DBGM, ts)
+        dk, dv, sg, ts, cmx, cmu = _s4_dkdv_packed_steps(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs,
+                                                         sqh, sdb, sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr,
+                                                         lo, hi, WIN, 1, G, BR, SCH, QKS, PX, DBG, DOFF, DBGM, ts,
+                                                         cmx, cmu, DSR)
     else:
-        dk, dv, sg, ts = _s4_dkdv_packed_steps(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb,
-                                               sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, lo, diag_end, WIN, 1,
-                                               G, BR, SCH, QKS, PX, DBG, DOFF, DBGM, ts)
-        dk, dv, sg, ts = _s4_dkdv_packed_steps(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs, sqh, sdb,
-                                               sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr, diag_end, S, WIN, 0,
-                                               G, BR, SCH, QKS, PX, DBG, DOFF, DBGM, ts)
+        dk, dv, sg, ts, cmx, cmu = _s4_dkdv_packed_steps(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs,
+                                                         sqh, sdb, sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr,
+                                                         lo, diag_end, WIN, 1, G, BR, SCH, QKS, PX, DBG, DOFF, DBGM,
+                                                         ts, cmx, cmu, DSR)
+        dk, dv, sg, ts, cmx, cmu = _s4_dkdv_packed_steps(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs,
+                                                         sqh, sdb, sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr,
+                                                         diag_end, S, WIN, 0, G, BR, SCH, QKS, PX, DBG, DOFF, DBGM,
+                                                         ts, cmx, cmu, DSR)
+    if DSR:   # the dS^T row multipliers out of dk (exact: powers of two)
+        dk = _ds_row_unscale(dk, cmu)
     if DBGM:
         dst = (b * HK + hk) * S + offs_n
         if SCH == 0:
@@ -1675,7 +1701,7 @@ def _s4_bwd_dkdv_packed_kernel(
 def _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, svs, rows, offs_n, nl, nds, qkr,
                         dp_scale, lo, hi, WIN: tl.constexpr, MASK: tl.constexpr, BLOCK_N: tl.constexpr,
                         SCH: tl.constexpr, DBG=None, DOFF=0, rr=None, S=0, DBGM: tl.constexpr = 0,
-                        DQS: tl.constexpr = 0, ndn=None):
+                        DQS: tl.constexpr = 0, ndn=None, rmu=None, DSR: tl.constexpr = 0):
     """dQ steps. SCH > 0: dS8 of step t carries sigma_i tau_t (sigma_i from dO8's row XOR, so the dP product's own
     row sign, kept in dS; tau_t = (-1)^t); C-negate on every step (LLIR fold). qkr: score scale, scalar or per row
     (QK row sign). tau_t (all bit-identical): DQS 0 through the scalar dP scale and (nds tau_t)[:, None] (the
@@ -1683,7 +1709,8 @@ def _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, s
     step: ds_store + ds_load + a CTA barrier), 1: the plain fma and an i32 XOR of the dS8 cast (x32 hook),
     2: tl.where(tau_t > 0, nds, -nds) of two loop-invariant [M, 1] columns (ndn = -nds[:, None]), 3: the column
     broadcast to [M, BLOCK_N] before the tau_t multiply (the product lands in the dot layout; per-row CSE), 4: as 3
-    with a select of the broadcast +-nds, 5: tau_t multiplies p (the fma is the plain one: no per-step conversion)."""
+    with a select of the broadcast +-nds, 5: tau_t multiplies p (the fma is the plain one: no per-step conversion).
+    DSR: dS8 rows scaled by rmu (power of two from the running row amax dsmax; dq rescaled when it changes)."""
     for start_n in range(lo, hi, BLOCK_N):
         kt = tl.load(kt_base + start_n * sks)
         vt = tl.load(vt_base + start_n * svs)
@@ -1697,7 +1724,10 @@ def _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, s
             p = tl.where(ok, p, 0.0)
         if SCH == 0:   # the original order
             ds = p * tl.fma(tl.dot(do, vt), dp_scale, nds[:, None])
-            dsmax = tl.maximum(dsmax, tl.max(tl.abs(ds), 1))
+            if DSR:
+                dq, dsmax, rmu, ds = _ds_row_step(dq, dsmax, rmu, ds)
+            else:
+                dsmax = tl.maximum(dsmax, tl.max(tl.abs(ds), 1))
             kn = tl.load(kn_base + start_n * sks)
             dq += tl.dot(ds.to(kn.dtype), kn)
         else:
@@ -1714,7 +1744,10 @@ def _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, s
                 ds = (p * tsg) * tl.fma(tl.dot(do, vt), dp_scale, nds[:, None])
             else:
                 ds = p * tl.fma(tl.dot(do, vt), dp_scale * tsg, (nds * tsg)[:, None])
-            dsmax = tl.maximum(dsmax, tl.max(tl.abs(ds), 1))
+            if DSR:
+                dq, dsmax, rmu, ds = _ds_row_step(dq, dsmax, rmu, ds)
+            else:
+                dsmax = tl.maximum(dsmax, tl.max(tl.abs(ds), 1))
             kn = tl.load(kn_base + start_n * sks)
             if DQS == 1:
                 ds8 = _xsign8(ds.to(kn.dtype), tsg)
@@ -1724,7 +1757,7 @@ def _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, s
             if DBGM == 2:
                 tl.store(DBG + DOFF + rr[:, None] * S + start_n + offs_n[None, :], ds8.to(tl.float32) * tsg)
             tsg = -tsg
-    return dq, dsmax, tsg
+    return dq, dsmax, tsg, rmu
 
 
 @triton.jit
@@ -1734,7 +1767,7 @@ def _s4_bwd_dq_packed_kernel(
     S, H, sm_scale,
     WIN: tl.constexpr, G: tl.constexpr, BR: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr,
     SCH: tl.constexpr, QKS: tl.constexpr, DBGM: tl.constexpr = 0, FS: tl.constexpr = 0, SGRAN: tl.constexpr = 0,
-    DQS: tl.constexpr = 0,
+    DQS: tl.constexpr = 0, DSR: tl.constexpr = 0,
 ):
     """as _fp8_bwd_dq_packed_kernel (ONE_LOAD off, QKB off). Scheme 4: dO8 rows XOR'd once with sigma_i (the dP
     product's row sign, which dS keeps for the dQ product); -ds_mul delta multiplied by sigma_i once."""
@@ -1780,22 +1813,31 @@ def _s4_bwd_dq_packed_kernel(
     kn_base = K + b * skb + hk * skh + offs_n[:, None] * sks + offs_d[None, :]  # K [BN, D]
     dq = tl.zeros([G * BR, D], dtype=tl.float32)
     dsmax = tl.zeros([G * BR], dtype=tl.float32)
+    if DSR:   # running query-row amax of dS (from DS_ROW_FLOOR) and the exponent of its multiplier
+        dsmax, rmu = _ds_row_init(dsmax)
+    else:
+        rmu = tl.zeros([G * BR], dtype=tl.int32)
     tsg = dp_scale * 0.0 + 1.0
     ndn = -nd[:, None]
     diag_lo = (q_lo // BLOCK_N) * BLOCK_N
     if WIN >= 0:
         lo = (tl.maximum(q_lo - WIN, 0) // BLOCK_N) * BLOCK_N
-        dq, dsmax, tsg = _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, svs, rows, offs_n,
+        dq, dsmax, tsg, rmu = _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, svs, rows, offs_n,
                                              nl, nd, qkr, dp_scale, lo, q_lo + BR, WIN, 1, BLOCK_N, SCH, DBG, tl.num_programs(0) // nmb * G * BR * S * D // BR, r, S, DBGM,
-                                             DQS, ndn)
+                                             DQS, ndn, rmu, DSR)
     else:
-        dq, dsmax, tsg = _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, svs, rows, offs_n,
+        dq, dsmax, tsg, rmu = _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, svs, rows, offs_n,
                                              nl, nd, qkr, dp_scale, 0, diag_lo, WIN, 0, BLOCK_N, SCH, DBG, tl.num_programs(0) // nmb * G * BR * S * D // BR, r, S, DBGM,
-                                             DQS, ndn)
-        dq, dsmax, tsg = _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, svs, rows, offs_n,
+                                             DQS, ndn, rmu, DSR)
+        dq, dsmax, tsg, rmu = _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, svs, rows, offs_n,
                                              nl, nd, qkr, dp_scale, diag_lo, q_lo + BR, WIN, 1, BLOCK_N, SCH, DBG, tl.num_programs(0) // nmb * G * BR * S * D // BR, r, S, DBGM,
-                                             DQS, ndn)
-    tl.store(AMAX + pid, tl.max(dsmax, 0) / ds_mul)
+                                             DQS, ndn, rmu, DSR)
+    if DSR:   # the dS row multipliers out of dq (exact: powers of two); the floor is not an amax
+        amx = tl.max(dsmax, 0)
+        tl.store(AMAX + pid, tl.where(amx > DS_ROW_FLOOR, amx, 0.0) / ds_mul)
+        dq = _ds_row_unscale(dq, rmu)
+    else:
+        tl.store(AMAX + pid, tl.max(dsmax, 0) / ds_mul)
     if DBGM:
         if SCH == 0:
             _dbg_store(DBG, dq, None, r, offs_d, 0, D)
@@ -1846,6 +1888,20 @@ def supported(q, k, v, causal, window_size, dropout_p=0.0) -> Optional[str]:
         if r is not None:
             return f"Scheme {SCH} FP8 attention: {r}"
     return None
+
+
+_WARNED = set()
+
+
+def _legacy_bwd(what):
+    """a plain-only backward launch (the original kernels): no per-row dS scale there."""
+    _plain_only(what)
+    if DS_ROW and what not in _WARNED:
+        import warnings
+
+        _WARNED.add(what)
+        warnings.warn(f"FP8 attention: {what} runs the original kernel, with the per-tensor dS scale only "
+                      "(GPTOSS_FP8_ATTN_DS_ROW applies to the GQA-packed backward kernels)", stacklevel=3)
 
 
 def _plain_only(what):
@@ -2027,11 +2083,11 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
             v8.stride(0), v8.stride(1), v8.stride(2), do8.stride(0), do8.stride(1), do8.stride(2),
             dk.stride(0), dk.stride(1), dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2),
             s, h, sm_scale,
-            WIN=win, G=g, BR=br, BLOCK_N=bn, D=d, SCH=SCH, QKS=QK_SIG and SCH == 4, PX=_pxk(PX_DKV),
+            WIN=win, G=g, BR=br, BLOCK_N=bn, D=d, SCH=SCH, QKS=QK_SIG and SCH == 4, PX=_pxk(PX_DKV), DSR=int(DS_ROW),
             num_warps=nw, num_stages=ns, **_wpe('dkdv', win), **_dbg_kw(dbg, nodps=True),
         )
     elif packed_kv:
-        _plain_only("dK / dV with GPTOSS_FP8_ATTN_QK_BF16 / ONE_LOAD_DKDV")
+        _legacy_bwd("dK / dV with GPTOSS_FP8_ATTN_QK_BF16 / ONE_LOAD_DKDV")
         br, bn, nw, ns = pk
         _fp8_bwd_dkdv_packed_kernel[(s // bn * hk * b,)](
             q8, k8, v8, do8, nl, delta, dk, dv, sc, st.deq, q16, k16,
@@ -2042,7 +2098,7 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
             WIN=win, G=g, BR=br, BLOCK_N=bn, D=d, ONE_LOAD=ONE_LOAD_DKDV, QKB=qkb, num_warps=nw, num_stages=ns, **_wpe('dkdv', win),
         )
     else:
-      _plain_only("the per-head dK / dV kernel")
+      _legacy_bwd("the per-head dK / dV kernel")
       assert not qkb, "GPTOSS_FP8_ATTN_QK_BF16 needs the packed dK / dV kernel"
       bm, bn, nw, ns = CFG["dkdv_win" if win >= 0 else "dkdv_full"]
       _fp8_bwd_dkdv_kernel[(s // bn * hk * b,)](
@@ -2066,10 +2122,10 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
             dq.stride(0), dq.stride(1), dq.stride(2),
             s, h, sm_scale,
             WIN=win, G=g, BR=br, BLOCK_N=bn, D=d, SCH=SCH, QKS=QK_SIG and SCH == 4, DQS=DQ_SIGN if SCH > 0 else 0,
-            num_warps=nw, num_stages=ns, **_wpe('dq', win), **_dbg_kw(dbg),
+            DSR=int(DS_ROW), num_warps=nw, num_stages=ns, **_wpe('dq', win), **_dbg_kw(dbg),
         )
     elif packed_q:
-        _plain_only("dQ with GPTOSS_FP8_ATTN_QK_BF16 / ONE_LOAD_DQ")
+        _legacy_bwd("dQ with GPTOSS_FP8_ATTN_QK_BF16 / ONE_LOAD_DQ")
         br, bn, nw, ns = pq
         dspart = _part(s // br * hk * b, dev)
         _fp8_bwd_dq_packed_kernel[(s // br * hk * b,)](
@@ -2081,7 +2137,7 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
             WIN=win, G=g, BR=br, BLOCK_N=bn, D=d, ONE_LOAD=ONE_LOAD_DQ, QKB=qkb, num_warps=nw, num_stages=ns, **_wpe('dq', win),
         )
     else:
-      _plain_only("the per-head dQ kernel")
+      _legacy_bwd("the per-head dQ kernel")
       assert not qkb, "GPTOSS_FP8_ATTN_QK_BF16 needs the packed dQ kernel"
       bm, bn, nw, ns = CFG["dq_win" if win >= 0 else "dq_full"]
       dspart = _part(s // bm * h * b, dev)
