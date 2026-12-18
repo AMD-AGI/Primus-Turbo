@@ -57,8 +57,8 @@ _BUILD = textwrap.dedent(
     M, N, K = map(int, sys.argv[2:5])
     gm, gn, xcd = G._mxfp4_nt_config(M, N, K)
     launch = G._compile_mxfp4_fused(
-        K, gm, xcd, gn, 10, 9, prepacked=True, n_tail=N % 256, mn=G._mxfp4_mn_specialise(M, N, 256, 256),
-        block_n=256, block_m=256,
+        K, gm, xcd, gn, 10, G._MXFP4_DENSE_ELGK, prepacked=True, n_tail=N % 256,
+        mn=G._mxfp4_mn_specialise(M, N, 256, 256), block_n=256, block_m=256,
     )
     i8 = lambda *s: torch.zeros(*s, dtype=torch.int8)
     flyc.compile(
