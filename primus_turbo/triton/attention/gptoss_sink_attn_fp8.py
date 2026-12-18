@@ -16,6 +16,10 @@ scales; a layer's first step takes current-scaling amax passes):
   * Q: the forward kernel reads the bf16 Q, casts it and writes the FP8 copy the backward reads.
   * K, V: one quantize pass (_kv_quant_kernel; GPTOSS_FP8_ATTN_KV_DELAYED=0: current scaling, amax + quant passes).
   * dO: the backward preprocess (with delta = rowsum(O dO) from the bf16 O / dO, and the sink gradient).
+    A4_DELTA_DO8=1 (default off): dS's delta = rowsum(O deq(dO8)) of the dequantized dO8, the dO the dP = dO8 V8^T
+    products take, so dS = P (dP - delta) cancels consistently when one key dominates a row (with the bf16 dO, the dO
+    cast error is left in dP - delta, and dQ / dK of near one-hot rows become cast noise). The sink gradient
+    (-sum exp(sink - lse) delta: no dP term to cancel) keeps the bf16 delta.
   * P: in [0, 1]; computed pre-multiplied by 2^8 (folded into the exp2 offset: free) and cast to e4m3; 2^-8 is folded
     back in the fp32 epilogue.
   * dS: 2x headroom (GPTOSS_FP8_ATTN_DS_MARGIN), amax recorded by the dQ kernel. The first step uses the bound
@@ -96,6 +100,8 @@ def _wpe(kind, win):
 QK_BF16 = os.environ.get("GPTOSS_FP8_ATTN_QK_BF16", "0") == "1"
 SUM_DOT = os.environ.get("GPTOSS_FP8_ATTN_SUM_DOT", "1") == "1"
 KV_DELAYED = os.environ.get("GPTOSS_FP8_ATTN_KV_DELAYED", "1") == "1"
+# delta of the dequantized dO8 (the dP products' dO) instead of the bf16 dO (module doc: dO)
+DELTA_DO8 = os.environ.get("A4_DELTA_DO8", "0") == "1"
 ONE_LOAD_DKDV = os.environ.get("GPTOSS_FP8_ATTN_ONE_LOAD_DKDV", "0") == "1"
 ONE_LOAD_DQ = os.environ.get("GPTOSS_FP8_ATTN_ONE_LOAD_DQ", "0") == "1"
 PRE_BM = int(os.environ.get("GPTOSS_FP8_ATTN_PRE_BM", "128"))
@@ -547,10 +553,11 @@ def _fp8_bwd_pre_kernel(
     O, DO, DO8, LSE, DELTA, NL, SINK, DSP, SC, DEQ, AMAX,
     sob, sos, soh, sdb, sds, sdh, s8b, s8s, s8h,
     S, H,
-    HAS_SINK: tl.constexpr, BLOCK_M: tl.constexpr, D: tl.constexpr,
+    HAS_SINK: tl.constexpr, BLOCK_M: tl.constexpr, D: tl.constexpr, DQ8: tl.constexpr = 0,
 ):
-    """delta = rowsum(O dO) (bf16 inputs, fp32), the dsink partials, dO quantized with the delayed scale DEQ[1]
-    (saturating; SC[3] <- it) and dO's amax for the next step."""
+    """delta = rowsum(O dO) (bf16 inputs, fp32; DQ8, A4_DELTA_DO8: dS's delta of the dequantized dO8 instead, the sink
+    gradient's still of the bf16 dO), the dsink partials, dO quantized with the delayed scale DEQ[1] (saturating;
+    SC[3] <- it) and dO's amax for the next step."""
     pid_m = tl.program_id(0)
     h = tl.program_id(1)
     b = tl.program_id(2).to(tl.int64)
@@ -559,9 +566,14 @@ def _fp8_bwd_pre_kernel(
     o = tl.load(O + b * sob + h * soh + offs_m[:, None] * sos + offs_d[None, :]).to(tl.float32)
     do = tl.load(DO + b * sdb + h * sdh + offs_m[:, None] * sds + offs_d[None, :]).to(tl.float32)
     delta = tl.sum(o * do, 1)
+    if DQ8:   # dS's delta: of the dO8 this kernel stores below (same cast), dequantized; the sink keeps the bf16 one
+        dq8 = tl.minimum(tl.maximum(do * (1.0 / tl.load(DEQ + 1)), -448.0), 448.0).to(DO8.dtype.element_ty)
+        delta_ds = tl.sum(o * (dq8.to(tl.float32) * tl.load(DEQ + 1)), 1)
+    else:
+        delta_ds = delta
     row = (b * H + h) * S + offs_m
     # what the dK / dV / dQ kernels add in their fmas: ND = -ds_mul delta, NL = 8 - log2(e) lse (2^8 P)
-    tl.store(DELTA + row, -tl.load(DEQ + 2) * delta)
+    tl.store(DELTA + row, -tl.load(DEQ + 2) * delta_ds)
     lse = tl.load(LSE + row)
     tl.store(NL + row, 8.0 - lse * 1.4426950408889634)
     do_deq = tl.load(DEQ + 1)
@@ -2197,7 +2209,7 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
         o, do, do8, lse, delta, nl, sink if has_sink else lse, dsp, sc, st.deq, dopart,
         o.stride(0), o.stride(1), o.stride(2), do.stride(0), do.stride(1), do.stride(2),
         do8.stride(0), do8.stride(1), do8.stride(2),
-        s, h, HAS_SINK=has_sink, BLOCK_M=PRE_BM, D=d, num_warps=PRE_WARPS,
+        s, h, HAS_SINK=has_sink, BLOCK_M=PRE_BM, D=d, DQ8=int(DELTA_DO8), num_warps=PRE_WARPS,
     )
     dq = _empty_bf16_like(q8, o.dtype)
     dk = _empty_bf16_like(k8, o.dtype)

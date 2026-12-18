@@ -41,7 +41,7 @@ H, HK, D = 8, 1, 64
 @pytest.fixture
 def mod_state():
     """module settings a test changes (scheme, dS scale, debug hooks), restored afterwards."""
-    keys = ("SCH", "DS_ROW", "QK_SIG", "LEGACY", "CAP", "DBG", "DBG_FS", "DBG_NODPS", "DBG_OPS")
+    keys = ("SCH", "DS_ROW", "QK_SIG", "LEGACY", "CAP", "DBG", "DBG_FS", "DBG_NODPS", "DBG_OPS", "DELTA_DO8")
     old = {k: getattr(fa, k) for k in keys}
     yield fa
     for k, v in old.items():
@@ -156,6 +156,79 @@ def test_scheme_accuracy_vs_plain(mod_state, win, sch):
         assert _rel(s[n], r64[n]) <= _rel(p[n], r64[n]) * 1.1 + 1e-4, n
 
 
+# ------------------------------------------------------------------ delta of the dequantized dO8 (A4_DELTA_DO8)
+def _sharp_inputs(S, means, seed=0):
+    """one dominant key per 128-key window (spike logit 16 over N(0, 1) logits: max P ~ 0.998 in the window layer),
+    optionally V / dO channel means: dS = P (dP - delta) cancels to (1 - max P) |dO| |V|."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    q = torch.randn((1, S, H, D), device="cuda", generator=g)
+    k = torch.randn((1, S, HK, D), device="cuda", generator=g)
+    a = (16.0 * D ** 0.5) ** 0.5
+    q[..., 3] = a
+    k[..., 3] = a * (torch.arange(S, device="cuda") % 128 == 0).float()[None, :, None]
+    v = torch.randn((1, S, HK, D), device="cuda", generator=g)
+    do = torch.randn((1, S, H, D), device="cuda", generator=g)
+    if means:
+        v = v + 2.0 * torch.randn((1, 1, 1, D), device="cuda", generator=g)
+        do = do + 2.0 * torch.randn((1, 1, 1, D), device="cuda", generator=g)
+    sink = torch.randn((H,), device="cuda", generator=g)
+    return [x.bfloat16() for x in (q, k, v, do * 1e-3)] + [sink.float()]
+
+
+@pytest.mark.parametrize("win", [-1, 128])
+@pytest.mark.parametrize("sch", [0, 4])
+def test_delta_do8_scope(mod_state, win, sch):
+    """A4_DELTA_DO8 changes dS's delta only: O, lse, dV and the sink gradient (bf16 delta) are bit-equal, dQ / dK move."""
+    q, k, v, do, sink = _inputs(512, seed=3)
+    fa.install_hooks()
+    fa.SCH = sch
+    out = {}
+    for dq8 in (False, True):
+        fa.DELTA_DO8 = dq8
+        out[dq8] = _run(q, k, v, do, sink, win)
+    for n in ("o", "lse", "dv", "dsink"):
+        assert _bad(out[True][n], out[False][n]) == 0, n
+    for n in ("dq", "dk"):
+        assert _bad(out[True][n], out[False][n]) > 0, n
+
+
+@pytest.mark.parametrize("means", [False, True])
+@pytest.mark.parametrize("sch", [0, 4])
+def test_delta_do8_sharp_heads(mod_state, sch, means):
+    """near one-hot window rows (fp64 reference): with delta of the bf16 dO, dQ / dK carry the dO cast error that
+    dP - delta no longer cancels (error above the gradient); delta of dO8 removes it. With V / dO channel means dK keeps
+    a part that scales with the flushed non-top P8 mass (sum_rest P_j V_j missing from O): as small as the gradient."""
+    q, k, v, do, sink = _sharp_inputs(1024, means)
+    r64 = _ref(q, k, v, do, sink, 128)
+    fa.install_hooks()
+    fa.SCH = sch
+    err = {}
+    for dq8 in (False, True):
+        fa.DELTA_DO8 = dq8
+        out = _run(q, k, v, do, sink, 128)
+        err[dq8] = {n: _rel(out[n], r64[n]) for n in ("o", "dq", "dk", "dv")}
+    assert err[False]["dq"] > 1.0, err
+    assert err[True]["dq"] < 0.15 * err[False]["dq"], err
+    assert err[True]["dk"] < (0.9 if means else 0.2) * err[False]["dk"], err
+    assert err[True]["o"] == err[False]["o"] and err[True]["dv"] == err[False]["dv"], err
+
+
+@pytest.mark.parametrize("win", [-1, 128])
+def test_delta_do8_diffuse_accuracy(mod_state, win):
+    """diffuse heads (the default inputs): delta of dO8 is as accurate as of the bf16 dO (fp64 reference)."""
+    q, k, v, do, sink = _inputs(1024)
+    r64 = _ref(q, k, v, do, sink, win)
+    fa.install_hooks()
+    fa.SCH = 4
+    err = {}
+    for dq8 in (False, True):
+        fa.DELTA_DO8 = dq8
+        out = _run(q, k, v, do, sink, win)
+        err[dq8] = {n: _rel(out[n], r64[n]) for n in ("dq", "dk", "dsink")}
+    for n in ("dq", "dk", "dsink"):
+        assert err[True][n] <= err[False][n] * 1.05 + 1e-4, (n, err)
+
+
 # ------------------------------------------------------------------ Scheme 4 definition
 def _fmix(x):
     return scheme2._fmix_t(x)
@@ -259,10 +332,12 @@ def test_seed_word_derivation(mod_state):
 
 
 @pytest.mark.parametrize("win", [-1, 128])
-def test_graph_replay_matches_eager(mod_state, win):
+@pytest.mark.parametrize("dq8", [False, True])
+def test_graph_replay_matches_eager(mod_state, win, dq8):
     q, k, v, do, sink = _inputs(512, seed=2)
     fa.install_hooks()
     fa.SCH = 4
+    fa.DELTA_DO8 = dq8
     scheme2.set_dseed(11)
     st = fa.Fp8AttnState(layer=1)
     for _ in range(2):
