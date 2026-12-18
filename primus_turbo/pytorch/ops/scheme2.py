@@ -193,7 +193,7 @@ _state = {"it": 0, "call": 0, "icall": 0}
 counts = {}  # (kind, shapes) -> calls in the current iteration
 CNEG_NOW = False     # set around dsv4up launches that must use the C-neg compile
 _CNEG_COMPILING = 0
-LOG = {"on": False, "calls": []}
+LOG = {"on": False, "calls": [], "attn": []}
 PROBE = {"on": False, "done": set(), "out": []}
 
 
@@ -221,6 +221,7 @@ def set_iteration(it: int):
     _state["icall"] = 0
     counts.clear()
     LOG["calls"] = []
+    LOG["attn"] = []
     PROBE["done"] = set()
     _pos.clear()
 
@@ -689,10 +690,125 @@ def check_step(calls, n_layers):
         errs.append(f"per-call schemes {sch}, expected all {want}")
     if any(c["alt"] and c.get("kblocks") is None for c in calls):
         errs.append("alt call without kblocks")
+    aerrs, asumm = check_attn(LOG["attn"])   # the FP8 attention calls of the same step (record_attn)
+    errs += aerrs
     return errs, dict(counts={f"{k[0]}/{k[1]}": v for k, v in sorted(cnt.items())}, total=len(calls), per_call_scheme=sch,
                       backends=sorted({c["backend"] for c in calls}),
                       sign_vectors=len(hs), duplicate_hashes=dup, wkey=wk,
-                      frac_plus_min=min(fr) if fr else None, frac_plus_max=max(fr) if fr else None)
+                      frac_plus_min=min(fr) if fr else None, frac_plus_max=max(fr) if fr else None, attn=asumm)
+
+
+# ----------------------------------------------------------------------------------------------
+# FP8 attention census: one record per forward / backward call of an FP8 attention kernel (gptoss_sink_attn_fp8),
+# the attention twin of record() / check_step(). Per call, the scheme each product ran (the module's products():
+# single-WMMA products QK* / dP* "sigma" or "plain", chained products "plain" / "s1" / "s4") and a call label:
+#   plain: every product plain; s1: chained s1, single plain (Scheme 1 has no single-product treatment);
+#   s4: chained s4 and every single product sigma; s4-partial: chained s4, a single product plain (A4_QK=0); mixed.
+# The arm wants plain / s1 / s4 for NUMBUG_SCHEME unset / s1 / s4 (A4_SCHEME_MIXED=1: any one label).
+# ----------------------------------------------------------------------------------------------
+ATTN_EXPECT = {"layers": None}   # set by the trainer: {layer index: window (-1 = full)} of every layer whose core
+                                 # attention must run the FP8 kernels this step ({}: none); None = not set
+_ATTN_WANT = {"": "plain", "s1": "s1", "s4": "s4"}
+
+
+def attn_label(products):
+    single = {v for p, v in products.items() if p.startswith(("QK", "dP"))}
+    chain = {v for p, v in products.items() if not p.startswith(("QK", "dP"))}
+    if chain == {"plain"} and single <= {"plain"}:
+        return "plain"
+    if chain == {"s1"} and single <= {"plain"}:
+        return "s1"
+    if chain == {"s4"}:
+        return "s4" if single <= {"sigma"} else "s4-partial"
+    return "mixed"
+
+
+def _attn_want():
+    if os.environ.get("A4_SCHEME_MIXED", "0") == "1":
+        return None
+    return _ATTN_WANT.get(SCHEME)
+
+
+def record_attn(model, pas, layer, sch, qk_sig, kernels, shape, window, products, word_t=None):
+    """one FP8 attention call (pas fwd / bwd). COUNT: raises at once unless the call's label is the arm's (a plain or
+    partly signed attention call in a Scheme 1 / 4 arm stops the run); LOG on: the record for check_attn. word_t: the
+    call's Scheme 4 seed word (int32 device scalar; read at check time, no sync here)."""
+    lab = attn_label(products)
+    want = _attn_want()
+    if COUNT and want is not None and lab != want:
+        raise RuntimeError(f"numbug: FP8 attention {pas} call of layer {layer} ran {lab} ({products}), scheme "
+                           f"{SCHEME or 'plain'} wants {want} on every FP8 product")
+    if LOG["on"]:
+        LOG["attn"].append(dict(i=len(LOG["attn"]), model=model, pas=pas, layer=int(layer), label=lab, sch=int(sch),
+                                qk_sig=bool(qk_sig), kernels=list(kernels), shape=[int(x) for x in shape],
+                                window=int(window), products=dict(products),
+                                word=word_t.detach().clone() if word_t is not None else None))
+
+
+def check_attn(calls):
+    """Validate one logged step's FP8 attention calls against ATTN_EXPECT: per pass one call per expected layer and
+    micro-batch (totals as "attn/<pass>: N calls, expected L": a trainer with k micro-batches accepts k L), no call
+    missing / extra, forward = backward per layer, the expected window, every label the arm's; Scheme 4: unique
+    forward seed words, every backward word that of a forward call of its layer. Returns (errors, summary)."""
+    errs = []
+    idx = [i for i, c in enumerate(calls) if torch.is_tensor(c.get("word"))]
+    if idx:
+        for i, w in zip(idx, torch.stack([calls[i]["word"].reshape(()) for i in idx]).cpu().tolist()):
+            calls[i]["word"] = int(w) & M32
+    want = _attn_want()
+    exp = ATTN_EXPECT.get("layers")
+    cnt, labs = {}, {}
+    for c in calls:
+        cnt[(c["pas"], c["layer"])] = cnt.get((c["pas"], c["layer"]), 0) + 1
+        labs[c["label"]] = labs.get(c["label"], 0) + 1
+    per = {p: {l: n for (q, l), n in cnt.items() if q == p} for p in ("fwd", "bwd")}
+    if exp is None:
+        if calls:
+            errs.append(f"attn: {len(calls)} FP8 attention calls but no expected layer set (scheme2.ATTN_EXPECT)")
+    else:
+        exp = {int(k): int(v) for k, v in exp.items()}
+        for p in ("fwd", "bwd"):
+            got = per[p]
+            tot = sum(got.values())
+            if tot != len(exp):
+                errs.append(f"attn/{p}: {tot} calls, expected {len(exp)}")
+            miss, extra = sorted(set(exp) - set(got)), sorted(set(got) - set(exp))
+            if miss:
+                errs.append(f"attn/{p}: no FP8 attention call in layers {miss}")
+            if extra:
+                errs.append(f"attn/{p}: FP8 attention calls in unexpected layers {extra}")
+            if len(set(got.values())) > 1:
+                errs.append(f"attn/{p}: per-layer call counts differ: {sorted(set(got.values()))}")
+        badw = sorted({(c["layer"], c["window"]) for c in calls if c["layer"] in exp and c["window"] != exp[c["layer"]]})
+        if badw:
+            errs.append(f"attn: (layer, window) {badw[:8]} not the expected window")
+    if per["fwd"] != per["bwd"]:
+        errs.append(f"attn: forward / backward calls per layer differ: "
+                    f"{sorted((l, per['fwd'].get(l, 0), per['bwd'].get(l, 0)) for l in set(per['fwd']) | set(per['bwd']) if per['fwd'].get(l, 0) != per['bwd'].get(l, 0))[:8]}")
+    if calls and want is not None and set(labs) != {want}:
+        errs.append(f"attn: per-call schemes {labs}, expected all {want}")
+    if want is None and len(labs) > 1:
+        errs.append(f"attn: per-call schemes {labs} (one scheme expected)")
+    nw = None
+    if "s4" in labs or "s4-partial" in labs:
+        fw = [c["word"] for c in calls if c["pas"] == "fwd"]
+        if any(w is None for w in fw):
+            errs.append("attn: Scheme 4 forward call without a seed word")
+        nw = len(set(fw))
+        if nw != len(fw):
+            errs.append(f"attn: {len(fw) - nw} repeated Scheme 4 seed words among {len(fw)} forward calls")
+        fwl = {}
+        for c in calls:
+            if c["pas"] == "fwd":
+                fwl.setdefault(c["layer"], set()).add(c["word"])
+        orphan = [c["i"] for c in calls if c["pas"] == "bwd" and c["word"] not in fwl.get(c["layer"], ())]
+        if orphan:
+            errs.append(f"attn: {len(orphan)} backward calls whose seed word is no forward word of their layer")
+    return errs, dict(counts={p: sum(per[p].values()) for p in per}, layers=sorted(set(per["fwd"]) | set(per["bwd"])),
+                      expected_layers=None if exp is None else len(exp), per_call_scheme=labs, want=want,
+                      kernels=sorted({k for c in calls for k in c["kernels"]}),
+                      products=sorted({f"{p}:{v}" for c in calls for p, v in c["products"].items()}),
+                      unique_fwd_words=nw)
 
 
 def wkey_report(calls):

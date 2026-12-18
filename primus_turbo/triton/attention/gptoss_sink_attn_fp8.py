@@ -47,7 +47,8 @@ import triton.language as tl
 
 from .fp8_attn_signs import (
     DS_ROW, DS_ROW_FLOOR, PSIGN, PSIGN_CODES, QK_SIG, SALT_DKV, SALT_DPB, SALT_DQ, SALT_PV, SALT_QKB, SALT_QKF,
-    SALT_QKQ, SCH, SGRAN, TUNED_DEFAULTS, CallSeed, _col, _cvt8, _ds_row_init, _ds_row_step, _ds_row_unscale, _pseed,
+    SALT_QKQ, SCH, SGRAN, TUNED_DEFAULTS, CallSeed, _col, _cvt8, _ds_row_init, _ds_row_pow2, _ds_row_step,
+    _ds_row_unscale, _pseed,
     _pseedw, _sb, _sig1, _sigk, _xsign8, register_kernels,
 )
 from .gptoss_sink_attn import _empty_like_layout, _win
@@ -134,6 +135,9 @@ DBG = None   # test hook (dict): raw (sign-corrected, unscaled) fp32 accumulator
 DBG_FS = 0
 DBG_NODPS = 0
 DBG_OPS = 0   # also the bwd operands P^T8 / dS^T8 (dkdv) and dS8 (dq), unsigned by tau, [B H, S, S] fp32
+# DBG_OPS = 2 (DBGM 3, the in-situ bias probe fp8_attn_probe): every product's operands for any SCH, as the accumulated
+# product sees them: fwd also P8 [B H S, S] and alpha [B H S, key steps] (after [acc | l]); dS / dS^T with the per-row
+# dS multiplier divided out; operand blocks zero-filled first (steps a program skips read as 0).
 
 
 def _pxk(px):
@@ -928,12 +932,38 @@ def _dbg_store(DBG, x, l, row, offs_d, NROW, D: tl.constexpr):
 
 
 @triton.jit
+def _dbg_p8(DBG, DPO, DAO, drow, cols, pu, alpha, SD, NST, step):
+    """probe dump (DBGM 3): pu [R, BN] (the unsigned e4m3 P8 of one key step, fp32) at DBG[DPO + drow * SD + cols],
+    the step's softmax rescale alpha [R] at DBG[DAO + drow * NST + step]."""
+    tl.store(DBG + DPO + drow[:, None] * SD + cols[None, :], pu)
+    tl.store(DBG + DAO + drow * NST + step, alpha)
+
+
+@triton.jit
+def _dbg_ds(DBG, OFF, o2, du, rmu, DSR: tl.constexpr):
+    """probe dump (DBGM 3): du = an unsigned e4m3 dS tile [R, C] (fp32) whose rows carry the per-row multiplier
+    2^(rmu - 127) (DSR), stored at DBG[OFF + o2] with the multiplier divided out (exact: a power of two)."""
+    if DSR:
+        du = du * _ds_row_pow2(254 - rmu)[:, None]
+    tl.store(DBG + OFF + o2, du)
+
+
+@triton.jit
+def _dbg_ops(DBG, OFF, OFF2, o2, pu, du, cmu, DSR: tl.constexpr):
+    """probe dump (DBGM 3) of a dK / dV step: P^T8 at DBG[OFF + o2], dS^T8 (multiplier divided out) at DBG[OFF2 + o2]."""
+    tl.store(DBG + OFF + o2, pu)
+    _dbg_ds(DBG, OFF2, o2, du, cmu, DSR)
+
+
+@triton.jit
 def _s4_fwd_step(m_i, l_i, lacc, acc, sg, q, k_base, v_base, ones, start_n, sks, svs, offs_m, offs_n, qk_scale, qks,
                  WIN: tl.constexpr, MASK: tl.constexpr, LSUM: tl.constexpr, SCH: tl.constexpr, QKS: tl.constexpr,
-                 PX: tl.constexpr, SGT: tl.constexpr = 0, NEG: tl.constexpr = -1):
+                 PX: tl.constexpr, SGT: tl.constexpr = 0, NEG: tl.constexpr = -1, DBG=None, DPO=0, DAO=0, drow=None,
+                 SD=0, NST=0, BNS=1, DBGM: tl.constexpr = 0):
     """one BLOCK_N key step of the forward. MASK 0: none, 1: causal (+ window if WIN >= 0). sg [BLOCK_M]: this step's
     operand sign (Scheme 1 / 4); returns the next step's sign (-sg). NEG 0 / 1: the step's sign is static (+ / -;
-    PSIGN neg: folded into the P8 conversion), sg is passed through unchanged."""
+    PSIGN neg: folded into the P8 conversion), sg is passed through unchanged. DBGM 3 (probe dump, test only): the
+    step's P8 unsigned by its tau [rows drow, keys] at DBG + DPO and alpha [rows, key step] at DBG + DAO."""
     kt = tl.load(k_base + start_n * sks)
     s = tl.dot(q, kt)
     if QKS:   # q carries the row sign: unsign in the score scale (qks = sigma_q qk_scale), before the mask
@@ -979,6 +1009,8 @@ def _s4_fwd_step(m_i, l_i, lacc, acc, sg, q, k_base, v_base, ones, start_n, sks,
         else:
             l_i = l_i * alpha + tl.sum(p, 1)
         acc = acc * alpha[:, None] + tl.dot(p8, v)
+        if DBGM == 3:
+            _dbg_p8(DBG, DPO, DAO, drow, start_n + offs_n, p8.to(tl.float32), alpha, SD, NST, start_n // BNS)
     else:
         if NEG >= 0:
             p8 = _cvt8(p, v.dtype, NEG)
@@ -997,6 +1029,13 @@ def _s4_fwd_step(m_i, l_i, lacc, acc, sg, q, k_base, v_base, ones, start_n, sks,
         else:
             l_i = l_i * alpha + tl.sum(p, 1)
         acc = tl.dot(p8, v, acc * nal[:, None])
+        if DBGM == 3:
+            if NEG >= 0:
+                _dbg_p8(DBG, DPO, DAO, drow, start_n + offs_n, p8.to(tl.float32) * (1.0 - 2.0 * NEG), alpha, SD, NST,
+                        start_n // BNS)
+            else:
+                _dbg_p8(DBG, DPO, DAO, drow, start_n + offs_n, p8.to(tl.float32) * _col(sg, SGT), alpha, SD, NST,
+                        start_n // BNS)
         if NEG < 0:
             sg = -sg
     return m_new, l_i, lacc, acc, sg
@@ -1171,18 +1210,30 @@ def _s4_fwd_kernel(
                                                 q_lo + BLOCK_M, sks, svs, offs_m, offs_n, qk_scale, qks, WIN, 1, LSUM,
                                                 SCH, QKS, PX, SGRAN, 1, BLOCK_N)
         # an even number of steps: the last one carried -sigma (tlast = -sg below, as the dynamic path's toggled sg)
-    elif WIN >= 0:
-        lo = (tl.maximum(q_lo - WIN, 0) // BLOCK_N) * BLOCK_N
-        for start_n in range(lo, q_lo + BLOCK_M, BLOCK_N):
-            m_i, l_i, lacc, acc, sg = _s4_fwd_step(m_i, l_i, lacc, acc, sg, q, k_base, v_base, ones, start_n, sks, svs,
-                                                   offs_m, offs_n, qk_scale, qks, WIN, 1, LSUM, SCH, QKS, PX, SGRAN)
     else:
-        for start_n in range(0, q_lo, BLOCK_N):
-            m_i, l_i, lacc, acc, sg = _s4_fwd_step(m_i, l_i, lacc, acc, sg, q, k_base, v_base, ones, start_n, sks, svs,
-                                                   offs_m, offs_n, qk_scale, qks, WIN, 0, LSUM, SCH, QKS, PX, SGRAN)
-        for start_n in range(q_lo, q_lo + BLOCK_M, BLOCK_N):
-            m_i, l_i, lacc, acc, sg = _s4_fwd_step(m_i, l_i, lacc, acc, sg, q, k_base, v_base, ones, start_n, sks, svs,
-                                                   offs_m, offs_n, qk_scale, qks, WIN, 1, LSUM, SCH, QKS, PX, SGRAN)
+        # DBGM 3 (probe dump): P8 [B H S, S] and alpha [B H S, key steps] after the [acc | l] block of _dbg_store
+        dpo = 0
+        dao = 0
+        nst = 0
+        if DBGM == 3:
+            dpo = tl.num_programs(0) // nmb * S * (D + 1)
+            dao = dpo + tl.num_programs(0) // nmb * S * S
+            nst = tl.cdiv(S, BLOCK_N)
+        if WIN >= 0:
+            lo = (tl.maximum(q_lo - WIN, 0) // BLOCK_N) * BLOCK_N
+            for start_n in range(lo, q_lo + BLOCK_M, BLOCK_N):
+                m_i, l_i, lacc, acc, sg = _s4_fwd_step(m_i, l_i, lacc, acc, sg, q, k_base, v_base, ones, start_n, sks,
+                                                       svs, offs_m, offs_n, qk_scale, qks, WIN, 1, LSUM, SCH, QKS, PX,
+                                                       SGRAN, -1, DBG, dpo, dao, rkey, S, nst, BLOCK_N, DBGM)
+        else:
+            for start_n in range(0, q_lo, BLOCK_N):
+                m_i, l_i, lacc, acc, sg = _s4_fwd_step(m_i, l_i, lacc, acc, sg, q, k_base, v_base, ones, start_n, sks,
+                                                       svs, offs_m, offs_n, qk_scale, qks, WIN, 0, LSUM, SCH, QKS, PX,
+                                                       SGRAN, -1, DBG, dpo, dao, rkey, S, nst, BLOCK_N, DBGM)
+            for start_n in range(q_lo, q_lo + BLOCK_M, BLOCK_N):
+                m_i, l_i, lacc, acc, sg = _s4_fwd_step(m_i, l_i, lacc, acc, sg, q, k_base, v_base, ones, start_n, sks,
+                                                       svs, offs_m, offs_n, qk_scale, qks, WIN, 1, LSUM, SCH, QKS, PX,
+                                                       SGRAN, -1, DBG, dpo, dao, rkey, S, nst, BLOCK_N, DBGM)
 
     if SCH == 0:
         if LSUM == 1:
@@ -1204,8 +1255,10 @@ def _s4_fwd_kernel(
 @triton.jit
 def _s4_fwd_packed_step(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, offs_n, qk_scale, qks, start_n,
                         WIN: tl.constexpr, MASK: tl.constexpr, SCH: tl.constexpr, QKS: tl.constexpr,
-                        PX: tl.constexpr, LSUM: tl.constexpr, SGT: tl.constexpr = 0, NEG: tl.constexpr = -1):
-    """one key step of the GQA-packed forward (NEG 0 / 1: static sign, sg passed through; -1: sg, toggled)."""
+                        PX: tl.constexpr, LSUM: tl.constexpr, SGT: tl.constexpr = 0, NEG: tl.constexpr = -1,
+                        DBG=None, DPO=0, DAO=0, drow=None, SD=0, NST=0, BNS=1, DBGM: tl.constexpr = 0):
+    """one key step of the GQA-packed forward (NEG 0 / 1: static sign, sg passed through; -1: sg, toggled). DBGM 3:
+    probe dump of the unsigned P8 and alpha (as _s4_fwd_step)."""
     kt = tl.load(k_base + start_n * sks)
     s = tl.dot(q, kt)
     if QKS:
@@ -1249,6 +1302,8 @@ def _s4_fwd_packed_step(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, of
         if LSUM == 2:
             l_i = l_i * alpha + tl.sum(p8.to(tl.float32), 1)
         acc = acc * alpha[:, None] + tl.dot(p8, v)
+        if DBGM == 3:
+            _dbg_p8(DBG, DPO, DAO, drow, start_n + offs_n, p8.to(tl.float32), alpha, SD, NST, start_n // BNS)
     else:
         if NEG >= 0:
             p8 = _cvt8(p, v.dtype, NEG)
@@ -1262,6 +1317,13 @@ def _s4_fwd_packed_step(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, of
             else:
                 l_i = l_i * alpha + tl.sum(p8.to(tl.float32), 1) * sg
         acc = tl.dot(p8, v, acc * (-alpha)[:, None])
+        if DBGM == 3:
+            if NEG >= 0:
+                _dbg_p8(DBG, DPO, DAO, drow, start_n + offs_n, p8.to(tl.float32) * (1.0 - 2.0 * NEG), alpha, SD, NST,
+                        start_n // BNS)
+            else:
+                _dbg_p8(DBG, DPO, DAO, drow, start_n + offs_n, p8.to(tl.float32) * _col(sg, SGT), alpha, SD, NST,
+                        start_n // BNS)
         if NEG < 0:
             sg = -sg
     return m_new, l_i, acc, sg
@@ -1270,10 +1332,12 @@ def _s4_fwd_packed_step(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, of
 @triton.jit
 def _s4_fwd_packed_steps(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, offs_n, qk_scale, qks, lo, hi,
                          WIN: tl.constexpr, MASK: tl.constexpr, BLOCK_N: tl.constexpr, SCH: tl.constexpr,
-                         QKS: tl.constexpr, PX: tl.constexpr, LSUM: tl.constexpr, SGT: tl.constexpr = 0):
+                         QKS: tl.constexpr, PX: tl.constexpr, LSUM: tl.constexpr, SGT: tl.constexpr = 0,
+                         DBG=None, DPO=0, DAO=0, drow=None, SD=0, NST=0, DBGM: tl.constexpr = 0):
     for start_n in range(lo, hi, BLOCK_N):
         m_i, l_i, acc, sg = _s4_fwd_packed_step(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, offs_n, qk_scale,
-                                                qks, start_n, WIN, MASK, SCH, QKS, PX, LSUM, SGT)
+                                                qks, start_n, WIN, MASK, SCH, QKS, PX, LSUM, SGT, -1, DBG, DPO, DAO,
+                                                drow, SD, NST, BLOCK_N, DBGM)
     return m_i, l_i, acc, sg
 
 
@@ -1395,16 +1459,28 @@ def _s4_swa_fwd_packed_kernel(
             m_i, l_i, acc = _s4_fwd_packed_neg(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, offs_n, qk_scale,
                                                qks, lo, nst, WIN, 1, BLOCK_N, SCH, QKS, PX, LSUM, SGRAN, 1)
         sg = sg * (1.0 - 2.0 * (nst % 2).to(tl.float32))   # = sigma (-1)^nst, as the dynamic path's toggled sg
-    elif WIN >= 0:
-        lo = (tl.maximum(q_lo - WIN, 0) // BLOCK_N) * BLOCK_N
-        m_i, l_i, acc, sg = _s4_fwd_packed_steps(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, offs_n, qk_scale,
-                                                 qks, lo, q_lo + BR, WIN, 1, BLOCK_N, SCH, QKS, PX, LSUM, SGRAN)
     else:
-        diag_lo = (q_lo // BLOCK_N) * BLOCK_N
-        m_i, l_i, acc, sg = _s4_fwd_packed_steps(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, offs_n, qk_scale,
-                                                 qks, 0, diag_lo, WIN, 0, BLOCK_N, SCH, QKS, PX, LSUM, SGRAN)
-        m_i, l_i, acc, sg = _s4_fwd_packed_steps(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, offs_n, qk_scale,
-                                                 qks, diag_lo, q_lo + BR, WIN, 1, BLOCK_N, SCH, QKS, PX, LSUM, SGRAN)
+        # DBGM 3 (probe dump): P8 [B H S, S] and alpha [B H S, key steps] after the [acc | l] block of _dbg_store
+        dpo = 0
+        dao = 0
+        nsd = 0
+        if DBGM == 3:
+            dpo = tl.num_programs(2) * H * S * (D + 1)
+            dao = dpo + tl.num_programs(2) * H * S * S
+            nsd = tl.cdiv(S, BLOCK_N)
+        if WIN >= 0:
+            lo = (tl.maximum(q_lo - WIN, 0) // BLOCK_N) * BLOCK_N
+            m_i, l_i, acc, sg = _s4_fwd_packed_steps(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, offs_n,
+                                                     qk_scale, qks, lo, q_lo + BR, WIN, 1, BLOCK_N, SCH, QKS, PX, LSUM,
+                                                     SGRAN, DBG, dpo, dao, rkey, S, nsd, DBGM)
+        else:
+            diag_lo = (q_lo // BLOCK_N) * BLOCK_N
+            m_i, l_i, acc, sg = _s4_fwd_packed_steps(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, offs_n,
+                                                     qk_scale, qks, 0, diag_lo, WIN, 0, BLOCK_N, SCH, QKS, PX, LSUM,
+                                                     SGRAN, DBG, dpo, dao, rkey, S, nsd, DBGM)
+            m_i, l_i, acc, sg = _s4_fwd_packed_steps(m_i, l_i, acc, sg, q, k_base, v_base, sks, svs, rows, offs_n,
+                                                     qk_scale, qks, diag_lo, q_lo + BR, WIN, 1, BLOCK_N, SCH, QKS, PX,
+                                                     LSUM, SGRAN, DBG, dpo, dao, rkey, S, nsd, DBGM)
     if DBGM:
         if SCH == 0:
             _dbg_store(DBG, acc, l_i, rkey, offs_d, tl.num_programs(2) * H * S, D)
@@ -1422,11 +1498,14 @@ def _s4_swa_fwd_packed_kernel(
 def _s4_dkdv_packed_step(dk, dv, sg, ts, k, v, Q, DO, LSE, DELTA, b, hm, H, S, sqb, sqs, sqh, sdb, sds, sdh, offs,
                          offs_n, offs_d, qk_scale, qkr, dpr, start_m, WIN: tl.constexpr, MASK: tl.constexpr,
                          G: tl.constexpr, SCH: tl.constexpr, QKS: tl.constexpr, PX: tl.constexpr, DBG=None, DOFF=0,
-                         DBGM: tl.constexpr = 0, NEG: tl.constexpr = -1, cmx=None, cmu=None, DSR: tl.constexpr = 0):
+                         DBGM: tl.constexpr = 0, NEG: tl.constexpr = -1, cmx=None, cmu=None, DSR: tl.constexpr = 0,
+                         DOFF2=0):
     """one dK / dV step (BR query rows x G heads). SCH > 0: P^T8 and dS^T8 carry tau_t = sigma_n (-1)^t:
     PX 0: pt * sg before both casts (dS inherits it); 1: byte XOR of both casts; 2 (x32s): XOR of P^T8 with the
     scalar ts, dS^T through fma(dP, ts dpr, ts nd) (exact); NEG 0 / 1 (PSIGN neg): static sign folded into both casts.
-    Dynamic modes return the toggled sg / ts. DSR: dS^T8 rows scaled by cmu (cmx: their running amax)."""
+    Dynamic modes return the toggled sg / ts. DSR: dS^T8 rows scaled by cmu (cmx: their running amax).
+    DBGM 3 (probe dump, test only, any SCH): P^T8 at DBG + DOFF and dS^T8 at DBG + DOFF2, [q rows r, keys], unsigned
+    by tau and divided by the per-row dS multiplier (exact): the operands as the accumulated product sees them."""
     rows = start_m + offs // G
     qrow = Q + b * sqb + rows * sqs + hm * sqh
     dorow = DO + b * sdb + rows * sds + hm * sdh
@@ -1453,6 +1532,9 @@ def _s4_dkdv_packed_step(dk, dv, sg, ts, k, v, Q, DO, LSE, DELTA, b, hm, H, S, s
         if DSR:   # per key row dS^T scale (online; dk rescaled by the power-of-two ratio)
             dk, cmx, cmu, d8 = _ds_row_step(dk, cmx, cmu, d8)
         dk += tl.dot(d8.to(do.dtype), qm)
+        if DBGM == 3:
+            _dbg_ops(DBG, DOFF, DOFF2, r[None, :] * S + offs_n[:, None], pt.to(do.dtype).to(tl.float32),
+                     d8.to(do.dtype).to(tl.float32), cmu, DSR)
     else:
         nd = tl.load(DELTA + r)
         dot_ = tl.load(dorow[None, :] + offs_d[:, None])
@@ -1501,6 +1583,16 @@ def _s4_dkdv_packed_step(dk, dv, sg, ts, k, v, Q, DO, LSE, DELTA, b, hm, H, S, s
             else:
                 tl.store(DBG + DOFF + o2, pt8.to(tl.float32) * sg[:, None])
                 tl.store(DBG + DOFF + H * S * S + o2, ds8.to(tl.float32) * sg[:, None])
+        if DBGM == 3:   # probe: as DBGM 2, plus the dS multiplier divided out
+            o3 = r[None, :] * S + offs_n[:, None]
+            if NEG >= 0:
+                _dbg_ops(DBG, DOFF, DOFF2, o3, pt8.to(tl.float32) * (1.0 - 2.0 * NEG),
+                         ds8.to(tl.float32) * (1.0 - 2.0 * NEG), cmu, DSR)
+            elif PX == 2:
+                _dbg_ops(DBG, DOFF, DOFF2, o3, pt8.to(tl.float32) * ts, ds8.to(tl.float32) * ts, cmu, DSR)
+            else:
+                _dbg_ops(DBG, DOFF, DOFF2, o3, pt8.to(tl.float32) * sg[:, None], ds8.to(tl.float32) * sg[:, None], cmu,
+                         DSR)
         if NEG < 0:
             sg = -sg
             ts = -ts
@@ -1512,7 +1604,7 @@ def _s4_dkdv_packed_steps(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb,
                           offs_d, qk_scale, qkr, dpr, lo, hi, WIN: tl.constexpr, MASK: tl.constexpr, G: tl.constexpr,
                           BR: tl.constexpr, SCH: tl.constexpr, QKS: tl.constexpr, PX: tl.constexpr,
                           DBG=None, DOFF=0, DBGM: tl.constexpr = 0, ts=1.0, cmx=None, cmu=None,
-                          DSR: tl.constexpr = 0):
+                          DSR: tl.constexpr = 0, DOFF2=0):
     """dK / dV steps [lo, hi) (dynamic sign modes); both products negate their accumulator on every step (C-negate,
     LLIR fold). qkr / dpr: per-key-row score / dP scales that unsign the row signs of K / V (QK / dP products)."""
     hm = hk * G + offs % G
@@ -1520,7 +1612,7 @@ def _s4_dkdv_packed_steps(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb,
         dk, dv, sg, ts, cmx, cmu = _s4_dkdv_packed_step(dk, dv, sg, ts, k, v, Q, DO, LSE, DELTA, b, hm, H, S, sqb,
                                                         sqs, sqh, sdb, sds, sdh, offs, offs_n, offs_d, qk_scale, qkr,
                                                         dpr, start_m, WIN, MASK, G, SCH, QKS, PX, DBG, DOFF, DBGM,
-                                                        cmx=cmx, cmu=cmu, DSR=DSR)
+                                                        cmx=cmx, cmu=cmu, DSR=DSR, DOFF2=DOFF2)
     return dk, dv, sg, ts, cmx, cmu
 
 
@@ -1639,6 +1731,9 @@ def _s4_bwd_dkdv_packed_kernel(
     else:
         hi = S
     DOFF = 2 * tl.num_programs(0) // nnb * S * D
+    doff2 = 0
+    if DBGM == 3:   # probe dump: the dS^T8 block after the P^T8 block ([B H S, S] each)
+        doff2 = DOFF + tl.num_programs(0) // nnb * G * S * S
     if PX >= 2 and SCH > 0:   # x32s / neg: one scalar tile sign (the same hash as the tile splat above)
         tl.static_assert(SGRAN == 1 or SCH == 1)
         if SCH == 4:
@@ -1666,16 +1761,16 @@ def _s4_bwd_dkdv_packed_kernel(
         dk, dv, sg, ts, cmx, cmu = _s4_dkdv_packed_steps(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs,
                                                          sqh, sdb, sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr,
                                                          lo, hi, WIN, 1, G, BR, SCH, QKS, PX, DBG, DOFF, DBGM, ts,
-                                                         cmx, cmu, DSR)
+                                                         cmx, cmu, DSR, doff2)
     else:
         dk, dv, sg, ts, cmx, cmu = _s4_dkdv_packed_steps(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs,
                                                          sqh, sdb, sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr,
                                                          lo, diag_end, WIN, 1, G, BR, SCH, QKS, PX, DBG, DOFF, DBGM,
-                                                         ts, cmx, cmu, DSR)
+                                                         ts, cmx, cmu, DSR, doff2)
         dk, dv, sg, ts, cmx, cmu = _s4_dkdv_packed_steps(dk, dv, sg, k, v, Q, DO, LSE, DELTA, b, hk, H, S, sqb, sqs,
                                                          sqh, sdb, sds, sdh, offs, offs_n, offs_d, qk_scale, qkr, dpr,
                                                          diag_end, S, WIN, 0, G, BR, SCH, QKS, PX, DBG, DOFF, DBGM,
-                                                         ts, cmx, cmu, DSR)
+                                                         ts, cmx, cmu, DSR, doff2)
     if DSR:   # the dS^T row multipliers out of dk (exact: powers of two)
         dk = _ds_row_unscale(dk, cmu)
     if DBGM:
@@ -1701,7 +1796,7 @@ def _s4_bwd_dkdv_packed_kernel(
 def _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, svs, rows, offs_n, nl, nds, qkr,
                         dp_scale, lo, hi, WIN: tl.constexpr, MASK: tl.constexpr, BLOCK_N: tl.constexpr,
                         SCH: tl.constexpr, DBG=None, DOFF=0, rr=None, S=0, DBGM: tl.constexpr = 0,
-                        DQS: tl.constexpr = 0, ndn=None, rmu=None, DSR: tl.constexpr = 0):
+                        DQS: tl.constexpr = 0, ndn=None, rmu=None, DSR: tl.constexpr = 0, sdr=None):
     """dQ steps. SCH > 0: dS8 of step t carries sigma_i tau_t (sigma_i from dO8's row XOR, so the dP product's own
     row sign, kept in dS; tau_t = (-1)^t); C-negate on every step (LLIR fold). qkr: score scale, scalar or per row
     (QK row sign). tau_t (all bit-identical): DQS 0 through the scalar dP scale and (nds tau_t)[:, None] (the
@@ -1710,7 +1805,9 @@ def _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, s
     2: tl.where(tau_t > 0, nds, -nds) of two loop-invariant [M, 1] columns (ndn = -nds[:, None]), 3: the column
     broadcast to [M, BLOCK_N] before the tau_t multiply (the product lands in the dot layout; per-row CSE), 4: as 3
     with a select of the broadcast +-nds, 5: tau_t multiplies p (the fma is the plain one: no per-step conversion).
-    DSR: dS8 rows scaled by rmu (power of two from the running row amax dsmax; dq rescaled when it changes)."""
+    DSR: dS8 rows scaled by rmu (power of two from the running row amax dsmax; dq rescaled when it changes).
+    DBGM 3 (probe dump, test only, any SCH): dS8 [q rows rr, keys] at DBG + DOFF, unsigned by tau_t and by the dP
+    row sign sdr, divided by the row multiplier (exact): the operand as the accumulated product sees it."""
     for start_n in range(lo, hi, BLOCK_N):
         kt = tl.load(kt_base + start_n * sks)
         vt = tl.load(vt_base + start_n * svs)
@@ -1730,6 +1827,9 @@ def _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, s
                 dsmax = tl.maximum(dsmax, tl.max(tl.abs(ds), 1))
             kn = tl.load(kn_base + start_n * sks)
             dq += tl.dot(ds.to(kn.dtype), kn)
+            if DBGM == 3:
+                _dbg_ds(DBG, DOFF, rr[:, None] * S + start_n + offs_n[None, :], ds.to(kn.dtype).to(tl.float32), rmu,
+                        DSR)
         else:
             if DQS == 1:
                 ds = p * tl.fma(tl.dot(do, vt), dp_scale, nds[:, None])
@@ -1756,6 +1856,9 @@ def _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, s
             dq = tl.dot(ds8, kn, -dq)
             if DBGM == 2:
                 tl.store(DBG + DOFF + rr[:, None] * S + start_n + offs_n[None, :], ds8.to(tl.float32) * tsg)
+            if DBGM == 3:
+                _dbg_ds(DBG, DOFF, rr[:, None] * S + start_n + offs_n[None, :], ds8.to(tl.float32) * (tsg * sdr)[:, None],
+                        rmu, DSR)
             tsg = -tsg
     return dq, dsmax, tsg, rmu
 
@@ -1824,14 +1927,14 @@ def _s4_bwd_dq_packed_kernel(
         lo = (tl.maximum(q_lo - WIN, 0) // BLOCK_N) * BLOCK_N
         dq, dsmax, tsg, rmu = _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, svs, rows, offs_n,
                                              nl, nd, qkr, dp_scale, lo, q_lo + BR, WIN, 1, BLOCK_N, SCH, DBG, tl.num_programs(0) // nmb * G * BR * S * D // BR, r, S, DBGM,
-                                             DQS, ndn, rmu, DSR)
+                                             DQS, ndn, rmu, DSR, sd)
     else:
         dq, dsmax, tsg, rmu = _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, svs, rows, offs_n,
                                              nl, nd, qkr, dp_scale, 0, diag_lo, WIN, 0, BLOCK_N, SCH, DBG, tl.num_programs(0) // nmb * G * BR * S * D // BR, r, S, DBGM,
-                                             DQS, ndn, rmu, DSR)
+                                             DQS, ndn, rmu, DSR, sd)
         dq, dsmax, tsg, rmu = _s4_dq_packed_steps(dq, dsmax, tsg, q, do, kt_base, vt_base, kn_base, sks, svs, rows, offs_n,
                                              nl, nd, qkr, dp_scale, diag_lo, q_lo + BR, WIN, 1, BLOCK_N, SCH, DBG, tl.num_programs(0) // nmb * G * BR * S * D // BR, r, S, DBGM,
-                                             DQS, ndn, rmu, DSR)
+                                             DQS, ndn, rmu, DSR, sd)
     if DSR:   # the dS row multipliers out of dq (exact: powers of two); the floor is not an amax
         amx = tl.max(dsmax, 0)
         tl.store(AMAX + pid, tl.where(amx > DS_ROW_FLOOR, amx, 0.0) / ds_mul)
@@ -1931,10 +2034,24 @@ def _sgk():
     return kw
 
 
+def _dbg_ops_buf(kind, n_out, n_ops, dev, n_alpha=0):
+    """debug buffer: n_out NaN-filled output values, then (DBG_OPS 2) n_ops zeros (operand blocks) and n_alpha ones
+    (forward alphas: a step a row never visits rescales by 1)."""
+    if DBG is None:
+        return None
+    if DBG_OPS != 2:
+        return _dbg_buf(kind, n_out + (n_ops if DBG_OPS else 0), dev)
+    buf = torch.full((n_out + n_ops + n_alpha,), float("nan"), dtype=torch.float32, device=dev)
+    buf[n_out:n_out + n_ops].zero_()
+    buf[n_out + n_ops:].fill_(1.0)
+    DBG[kind] = buf
+    return buf
+
+
 def _dbg_kw(buf, nodps=False):
     if buf is None:
         return _sgk()
-    kw = dict(_sgk(), DBGM=2 if DBG_OPS else 1, FS=DBG_FS)
+    kw = dict(_sgk(), DBGM=3 if DBG_OPS == 2 else (2 if DBG_OPS else 1), FS=DBG_FS)
     if nodps:
         kw["NODPS"] = DBG_NODPS
     return kw
@@ -1982,7 +2099,11 @@ def fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd=False):
     word = st.seed.next(dev) if SCH == 4 else st.seed.word   # the call's seed word (stored to sds for the backward)
     if not LEGACY and (win < 0 or SWA_PACKED_FWD) and br > 0 and g & (g - 1) == 0 and s % br == 0 and s % bn_p == 0:
         part = _part(s // br * hk * b, dev)
-        dbg = _dbg_buf("fwd", b * h * s * (d + 1), dev)
+        dbg = _dbg_ops_buf("fwd", b * h * s * (d + 1), b * h * s * s if DBG_OPS == 2 else 0, dev,
+                           b * h * s * triton.cdiv(s, bn_p) if DBG_OPS == 2 else 0)
+        kn = ["_s4_swa_fwd_packed_kernel"]
+        lsum = LSUM_WIN if win >= 0 else (2 if LSUM_FULL == 2 else 0)
+        geo = (br, bn_p)
         _s4_swa_fwd_packed_kernel[(s // br, hk, b)](
             q, q8, k8, v8, o, lse, sink_t, sc, st.deq, part, word, sds, dbg if dbg is not None else sc,
             q.stride(0), q.stride(1), q.stride(2), q8.stride(0), q8.stride(1), q8.stride(2),
@@ -1996,7 +2117,11 @@ def fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd=False):
     elif not LEGACY and not QK_BF16:
         bm, bn, nw, ns = CFG["fwd_win" if win >= 0 else "fwd_full"]
         part = _part(s // bm * h * b, dev)
-        dbg = _dbg_buf("fwd", b * h * s * (d + 1), dev)
+        dbg = _dbg_ops_buf("fwd", b * h * s * (d + 1), b * h * s * s if DBG_OPS == 2 else 0, dev,
+                           b * h * s * triton.cdiv(s, bn) if DBG_OPS == 2 else 0)
+        kn = ["_s4_fwd_kernel"]
+        lsum = LSUM_FULL if win < 0 else (2 if LSUM_WIN == 2 else int(SUM_DOT))
+        geo = (bm, bn)
         _s4_fwd_kernel[(s // bm * h * b,)](
             q, q8, k8, v8, o, lse, sink_t, sc, st.deq, part, word, sds, dbg if dbg is not None else sc,
             q.stride(0), q.stride(1), q.stride(2), q8.stride(0), q8.stride(1), q8.stride(2),
@@ -2009,6 +2134,9 @@ def fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd=False):
         )
     elif (win < 0 or SWA_PACKED_FWD) and br > 0 and g & (g - 1) == 0 and s % br == 0 and s % bn_p == 0:
         _plain_only("the window forward")
+        kn = ["_fp8_swa_fwd_packed_kernel"]
+        lsum = 0
+        geo = (br, bn_p)
         part = _part(s // br * hk * b, dev)
         _fp8_swa_fwd_packed_kernel[(s // br, hk, b)](
             q, q8, k8, v8, o, lse, sink_t, sc, st.deq, part,
@@ -2020,7 +2148,10 @@ def fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd=False):
         )
     else:
         _plain_only("the forward")
+        kn = ["_fp8_fwd_kernel"]
+        lsum = int(SUM_DOT)
         bm, bn, nw, ns = CFG["fwd_win" if win >= 0 else "fwd_full"]
+        geo = (bm, bn)
         qkb = QK_BF16 and win < 0 and kvpart is not None and q.stride() == q8.stride()
         part = _part(s // bm * h * b, dev)
         _fp8_fwd_kernel[(s // bm * h * b,)](
@@ -2038,6 +2169,8 @@ def fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd=False):
         _scale(part, st.deq[0:], 0)  # the next step's Q scale
     if CAP is not None:   # test hook: this call's FP8 operands, scales, lse
         CAP.update(q8=q8, k8=k8, v8=v8, sc=sc, lse=lse)
+    LAST["fwd"] = dict(kernel=kn[0], rows=geo[0], bn=geo[1], lsum=lsum, win=win)
+    _census("fwd", st, kn, (b, s, h, hk, d), win, sc, psum=lsum == 1)
     return o, lse, q8, k8, v8, sc, (q, k) if qkb else None
 
 
@@ -2076,7 +2209,9 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
     packed_kv = _packed_ok(pk, s, g)
     if not LEGACY and packed_kv and not qkb and not ONE_LOAD_DKDV:
         br, bn, nw, ns = pk
-        dbg = _dbg_buf("dkdv", 2 * b * hk * s * d + (2 * b * h * s * s if DBG_OPS else 0), dev)
+        dbg = _dbg_ops_buf("dkdv", 2 * b * hk * s * d, 2 * b * h * s * s, dev)
+        kn = ["_s4_bwd_dkdv_packed_kernel"]
+        geo = [(br, bn)]
         _s4_bwd_dkdv_packed_kernel[(s // bn * hk * b,)](
             q8, k8, v8, do8, nl, delta, dk, dv, sc, st.deq, sds, dbg if dbg is not None else sc,
             q8.stride(0), q8.stride(1), q8.stride(2), k8.stride(0), k8.stride(1), k8.stride(2),
@@ -2088,7 +2223,9 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
         )
     elif packed_kv:
         _legacy_bwd("dK / dV with GPTOSS_FP8_ATTN_QK_BF16 / ONE_LOAD_DKDV")
+        kn = ["_fp8_bwd_dkdv_packed_kernel"]
         br, bn, nw, ns = pk
+        geo = [(br, bn)]
         _fp8_bwd_dkdv_packed_kernel[(s // bn * hk * b,)](
             q8, k8, v8, do8, nl, delta, dk, dv, sc, st.deq, q16, k16,
             q8.stride(0), q8.stride(1), q8.stride(2), k8.stride(0), k8.stride(1), k8.stride(2),
@@ -2099,8 +2236,10 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
         )
     else:
       _legacy_bwd("the per-head dK / dV kernel")
+      kn = ["_fp8_bwd_dkdv_kernel"]
       assert not qkb, "GPTOSS_FP8_ATTN_QK_BF16 needs the packed dK / dV kernel"
       bm, bn, nw, ns = CFG["dkdv_win" if win >= 0 else "dkdv_full"]
+      geo = [(bm, bn)]
       _fp8_bwd_dkdv_kernel[(s // bn * hk * b,)](
         q8, k8, v8, do8, nl, delta, dk, dv, sc, st.deq,
         q8.stride(0), q8.stride(1), q8.stride(2), k8.stride(0), k8.stride(1), k8.stride(2),
@@ -2114,7 +2253,9 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
     if not LEGACY and packed_q and not qkb and not ONE_LOAD_DQ:
         br, bn, nw, ns = pq
         dspart = _part(s // br * hk * b, dev)
-        dbg = _dbg_buf("dq", b * h * s * d + (b * h * s * s if DBG_OPS else 0), dev)
+        dbg = _dbg_ops_buf("dq", b * h * s * d, b * h * s * s, dev)
+        kn.append("_s4_bwd_dq_packed_kernel")
+        geo.append((br, bn))
         _s4_bwd_dq_packed_kernel[(s // br * hk * b,)](
             q8, k8, v8, do8, nl, delta, dq, sc, st.deq, dspart, sds, dbg if dbg is not None else sc,
             q8.stride(0), q8.stride(1), q8.stride(2), k8.stride(0), k8.stride(1), k8.stride(2),
@@ -2126,7 +2267,9 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
         )
     elif packed_q:
         _legacy_bwd("dQ with GPTOSS_FP8_ATTN_QK_BF16 / ONE_LOAD_DQ")
+        kn.append("_fp8_bwd_dq_packed_kernel")
         br, bn, nw, ns = pq
+        geo.append((br, bn))
         dspart = _part(s // br * hk * b, dev)
         _fp8_bwd_dq_packed_kernel[(s // br * hk * b,)](
             q8, k8, v8, do8, nl, delta, dq, sc, st.deq, dspart, q16, k16,
@@ -2138,8 +2281,10 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
         )
     else:
       _legacy_bwd("the per-head dQ kernel")
+      kn.append("_fp8_bwd_dq_kernel")
       assert not qkb, "GPTOSS_FP8_ATTN_QK_BF16 needs the packed dQ kernel"
       bm, bn, nw, ns = CFG["dq_win" if win >= 0 else "dq_full"]
+      geo.append((bm, bn))
       dspart = _part(s // bm * h * b, dev)
       _fp8_bwd_dq_kernel[(s // bm * h * b,)](
         q8, k8, v8, do8, nl, delta, dq, sc, st.deq, dspart,
@@ -2155,7 +2300,47 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
     _fin_kernel[(2,)](dopart, dopart.numel(), dspart, dspart.numel(), dspart, 0, st.deq, I0=1, I1=2, I2=7,
                       M0=0, M1=1, M2=0, margin=DS_MARGIN, BLOCK=1024, num_warps=4)
     dsink = dsp.sum(dim=(0, 2)).to(sink.dtype) if has_sink else None
+    LAST["bwd"] = dict(kernels=kn, dkdv=geo[0], dq=geo[1], win=win)
+    _census("bwd", st, kn, (b, s, h, hk, d), win, sc)
     return dq, dk, dv, dsink
+
+
+# ----------------------------------------------------------------------------------------------
+# numerics validation (numbug): per-call census and the in-situ bias probe (fp8_attn_probe); read-only on the
+# training math (host-side records; the probe replays a call on cloned state, see fp8_attn_probe)
+# ----------------------------------------------------------------------------------------------
+NB_QUIET = [0]   # > 0 inside the probe's replays: no census record, no nested probe
+LAST = {}        # launch geometry of the last forward / backward call (kernel names, (rows, BLOCK_N), row-sum mode)
+
+
+def products(pas, sch, qk_sig, psum):
+    """{product: scheme it runs} of one forward / backward call. Single-WMMA products (K = head dim): Scheme 4 sigma
+    ("sigma") or plain; chained products: plain / s1 / s4. Psum: the P x ones row-sum WMMA (forward LSUM 1 only)."""
+    ch = {0: "plain", 1: "s1", 4: "s4"}[sch]
+    qk = "sigma" if sch == 4 and qk_sig else "plain"
+    dp = "sigma" if sch == 4 else "plain"
+    if pas == "fwd":
+        r = {"QK": qk, "PV": ch}
+        if psum:
+            r["Psum"] = ch
+        return r
+    return {"QK_dkdv": qk, "dP_dkdv": dp, "dV": ch, "dK": ch, "QK_dq": qk, "dP_dq": dp, "dQ": ch}
+
+
+def _census(pas, st, kernels, shape, win, sc, psum=False):
+    """one census record per forward / backward call (scheme2.record_attn; counts in COUNT mode, the full record
+    only on call-log steps)."""
+    if NB_QUIET[0]:
+        return
+    from primus_turbo.pytorch.ops import scheme2
+
+    if not (scheme2.COUNT or scheme2.LOG["on"]):
+        return
+    qks = bool(QK_SIG and SCH == 4)
+    scheme2.record_attn(model="gptoss", pas=pas, layer=st.seed.layer if st.seed is not None else -1, sch=SCH,
+                        qk_sig=qks, kernels=kernels, shape=shape, window=win,
+                        products=products(pas, SCH, qks, psum),
+                        word_t=sc.view(torch.int32)[4] if SCH == 4 else None)
 
 
 _DEBUG = os.environ.get("GPTOSS_FP8_ATTN_DEBUG", "0") == "1"
@@ -2174,7 +2359,13 @@ class GptOssSinkAttnFp8Func(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, sink, sm_scale, window_size, out_sbhd, st):
         _dbg(f"fwd{window_size[0]}", q=q, k=k, v=v)
+        nbp = None
+        if not NB_QUIET[0]:   # numbug in-situ probe: this call's inputs and pre-call state, on probe steps only
+            from . import fp8_attn_probe
+
+            nbp = fp8_attn_probe.begin(q, k, v, sink, sm_scale, window_size, st)
         o, lse, q8, k8, v8, sc, qk16 = fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd)
+        ctx.nbp = nbp
         ctx.qkb = qk16 is not None
         ctx.save_for_backward(q8, k8, v8, o, lse, sc, sink, *(qk16 or ()))
         ctx.sm_scale = sm_scale
@@ -2188,6 +2379,11 @@ class GptOssSinkAttnFp8Func(torch.autograd.Function):
         _dbg(f"bwd{ctx.window_size[0]}", do=do, o=o)
         dq, dk, dv, dsink = fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, ctx.sm_scale, ctx.window_size, ctx.st,
                                          tuple(qk16) if ctx.qkb else None)
+        if getattr(ctx, "nbp", None) is not None:   # after the training backward: replay + per-product statistics
+            from . import fp8_attn_probe
+
+            nbp, ctx.nbp = ctx.nbp, None
+            fp8_attn_probe.run(nbp, do, q8, k8, v8, o, lse, sc, dq, dk, dv)
         return dq, dk, dv, dsink, None, None, None, None
 
 
