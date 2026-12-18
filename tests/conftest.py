@@ -122,6 +122,8 @@ _GFX1250_ENABLED_TESTS = (
     "tests/pytorch/ops/test_gptoss_fp8_attn_probe_gfx1250.py",
     # scheme2 GEMM probe statistics beyond correct rounding (host-only).
     "tests/pytorch/ops/test_scheme2_probe_rn.py",
+    # numbug in-situ bias check of the FLUX.1 FP8 attention products (the Primus census step calls it).
+    "tests/pytorch/ops/test_flux_fp8_attn_probe_gfx1250.py",
 )
 
 
