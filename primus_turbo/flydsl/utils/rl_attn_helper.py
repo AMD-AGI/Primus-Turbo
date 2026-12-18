@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Copyright (c) 2025 FlyDSL Project Contributors
+# Copyright (c) 2026 FlyDSL Project Contributors
 #
 # Adapted from FlyDSL (https://github.com/ROCm/FlyDSL)
 # Modified by the Primus-Turbo team.
@@ -507,6 +507,7 @@ class DualwaveSwpTraits:
             self.KV_CACHE_AUX,
             self.Q_PRESCALE,
             self.LSE_EXACT,
+            self.IMPLICIT_VIS,
         )
 
 
@@ -536,6 +537,7 @@ def _make_dualwave_swp_traits(
     rows_per_wave=32,
     seq_major=False,
     kv_cache_aux=0,
+    implicit_vis=False,
     q_prescale=False,
     lse_exact=False,
 ):
@@ -643,6 +645,9 @@ def _make_dualwave_swp_traits(
         # Second, fp32 row sum of the unrounded probabilities for the LSE (element 1 of the MFMA row-sum
         # accumulator, minus its bf16 row sum in element 0).
         LSE_EXACT=bool(lse_exact),
+        # Visibility of unmasked causal paged calls computed in the kernel (no metadata launch):
+        # CuSeqKv then holds the per-sequence key counts, and VisLo / VisHi / VisGroup are unused.
+        IMPLICIT_VIS=bool(implicit_vis),
         VARLEN=varlen,
         CROSS_SEQLEN=cross_seqlen,
         SBHD=bool(sbhd),
@@ -900,8 +905,12 @@ class DualwaveKernelContext:
 
             self.q_tok_base = _cu_load(_cuq_div, self.batch_idx, _cu_atom, _cu_v1i32)
             self.q_tok_end = _cu_load(_cuq_div, self.batch_idx + fx.Index(1), _cu_atom, _cu_v1i32)
-            self.kv_tok_base = _cu_load(_cuk_div, self.batch_idx, _cu_atom, _cu_v1i32)
-            self.kv_tok_end = _cu_load(_cuk_div, self.batch_idx + fx.Index(1), _cu_atom, _cu_v1i32)
+            if const_expr(traits.IMPLICIT_VIS):
+                self.kv_tok_base = fx.Index(0)
+                self.kv_tok_end = _cu_load(_cuk_div, self.batch_idx, _cu_atom, _cu_v1i32)
+            else:
+                self.kv_tok_base = _cu_load(_cuk_div, self.batch_idx, _cu_atom, _cu_v1i32)
+                self.kv_tok_end = _cu_load(_cuk_div, self.batch_idx + fx.Index(1), _cu_atom, _cu_v1i32)
             self.seqlen_q_v = self.q_tok_end - self.q_tok_base
             self.seqlen_kv_v = self.kv_tok_end - self.kv_tok_base
             self.seqlen_kv_i32 = fx.Int32(self.seqlen_kv_v)
@@ -1009,7 +1018,8 @@ class DualwaveKernelContext:
                 _a0 = _first.select(fx.Int32(_one_bits), fx.Int32(0))
                 _a1 = _first.select(fx.Int32(0), fx.Int32(_one_bits))
                 self.rowsum_ones_a16 = tuple(
-                    Vec.from_elements([d] * 4, fx.Int32).bitcast(self.elem_dtype).ir_value() for d in (_a0, _a1)
+                    Vec.from_elements([d] * 4, fx.Int32).bitcast(self.elem_dtype).ir_value()
+                    for d in (_a0, _a1)
                 )
         self.o_store_reg_128 = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
         self.o_store_reg_64 = fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32)
@@ -1162,11 +1172,29 @@ class DualwaveKernelContext:
         sequence-relative; an out-of-range group gives bounds no key satisfies. The entry sits at
         the group's first token."""
         tok0 = row0 // fx.Index(self._rows_per_token())
-        # Index a real entry even for an out-of-range group: the descriptor is not bounded.
-        tok = fx.Int32(ArithValue(tok0 < self.seqlen_q_v).select(self.q_tok_base + tok0, self.q_tok_base))
-        vals = Vec(
-            buffer_ops.buffer_load(rsrc, as_mlir_value(tok * fx.Int32(4)), vec_width=4, dtype=fx.Int32)
-        )
+        if const_expr(self.traits.IMPLICIT_VIS):
+            # Causal rows [0, delta + t]: what rl_metadata_kernel stores for the group's tokens
+            # t in [tok0, min(tok0 + TOKENS, seqlen_q)), sequence-relative.
+            tokens = fx.Index(self.traits.ROWS_PER_WAVE // self._rows_per_token())
+            last = tok0 + tokens
+            last = fx.Index(ArithValue(last < self.seqlen_q_v).select(last, self.seqlen_q_v)) - fx.Index(1)
+            hi0 = self.delta_i32 + fx.Int32(tok0)
+            hi_last = self.delta_i32 + fx.Int32(last)
+            any_seen = ArithValue(hi_last >= fx.Int32(0))
+            all_seen = ArithValue(hi0 >= fx.Int32(0))
+            zero, big, neg = fx.Int32(0), fx.Int32(VIS_EMPTY), fx.Int32(-1)
+            vals = [
+                any_seen.select(zero, big),
+                all_seen.select(zero, big),
+                all_seen.select(hi0, neg),
+                any_seen.select(hi_last, neg),
+            ]
+        else:
+            # Index a real entry even for an out-of-range group: the descriptor is not bounded.
+            tok = fx.Int32(ArithValue(tok0 < self.seqlen_q_v).select(self.q_tok_base + tok0, self.q_tok_base))
+            vals = Vec(
+                buffer_ops.buffer_load(rsrc, as_mlir_value(tok * fx.Int32(4)), vec_width=4, dtype=fx.Int32)
+            )
         valid = ArithValue(tok0 < self.seqlen_q_v)
         base = fx.Int32(self.kv_tok_base)
         big = fx.Int32(VIS_EMPTY)
@@ -1225,8 +1253,12 @@ class DualwaveKernelContext:
         tok = fx.Int32(
             ArithValue(self.q_row < self.seqlen_q_v).select(self.q_tok_base + self.q_row, self.q_tok_base)
         )
-        lo = fx.Int32(buffer_ops.buffer_load(lo_rsrc, as_mlir_value(tok), vec_width=1, dtype=fx.Int32))
-        hi = fx.Int32(buffer_ops.buffer_load(hi_rsrc, as_mlir_value(tok), vec_width=1, dtype=fx.Int32))
+        if const_expr(self.traits.IMPLICIT_VIS):
+            lo = fx.Int32(0)
+            hi = self.delta_i32 + self.q_row_i32
+        else:
+            lo = fx.Int32(buffer_ops.buffer_load(lo_rsrc, as_mlir_value(tok), vec_width=1, dtype=fx.Int32))
+            hi = fx.Int32(buffer_ops.buffer_load(hi_rsrc, as_mlir_value(tok), vec_width=1, dtype=fx.Int32))
         valid = ArithValue(self.q_row < self.seqlen_q_v)
         base = fx.Int32(self.kv_tok_base)
         self.vis_lo_row, self.vis_hi_row = self._clip_to_segment(
@@ -1434,7 +1466,9 @@ class DualwaveKernelContext:
         MFMA already produced it from the pre-scaled Q and the seeded accumulator)."""
         if const_expr(self.traits.Q_PRESCALE):
             return acc
-        scale = Vec.from_elements([as_mlir_value(self.c_sm_scale_log2e)], fx.Float32).broadcast_to(self.traits.ACC_W)
+        scale = Vec.from_elements([as_mlir_value(self.c_sm_scale_log2e)], fx.Float32).broadcast_to(
+            self.traits.ACC_W
+        )
         return fmath.fma(Vec(acc), scale, Vec(as_mlir_value(seed))).ir_value()
 
     def _finish_half16(self, tiles, seed):
@@ -1921,9 +1955,7 @@ class DualwaveKernelContext:
         first = self._first_split_segment()
         end = first + self.split_run
         end = fx.Index(ArithValue(end < self.seq_segments).select(end, self.seq_segments))
-        _for_index(
-            first, end, lambda seg: self.store_partial(self.c_neg_floor, self.c_zero_f, zeros, seg)
-        )
+        _for_index(first, end, lambda seg: self.store_partial(self.c_neg_floor, self.c_zero_f, zeros, seg))
 
     def store_last_split_segment(self, last_tile, m_row, l_row, v_o):
         self._store_split_segment(
@@ -2288,7 +2320,9 @@ class DualwaveKernelContext:
                     src_elem = src_base + n_in_tile * self.stride_kv_n_v + global_d
                     rocdl.raw_ptr_buffer_load_lds(
                         rsrc,
-                        buffer_ops.create_llvm_ptr(fx.Index(fx.Int32(dma_m0[buf_id][wr][d])), address_space=3),
+                        buffer_ops.create_llvm_ptr(
+                            fx.Index(fx.Int32(dma_m0[buf_id][wr][d])), address_space=3
+                        ),
                         fx.Int32(self.traits.DMA_BYTES),
                         fx.Int32(src_elem * fx.Index(self.traits.BF16_BYTES)),
                         fx.Int32(0),
@@ -2348,8 +2382,11 @@ class DualwaveKernelContext:
                 ks_off = (ks // 2) * self.traits.K_LDS_TO_REG_KSTEP_OUTER_STRIDE + (ks % 2) * 32
                 packs = [
                     _load_k_pack_aligned(
-                        self.traits, self.lds_kv_base_ptr, k_base + self.k16_read_base[t] + ks_off + hi,
-                        buf_id, self.kv_mfma_pack_type,
+                        self.traits,
+                        self.lds_kv_base_ptr,
+                        k_base + self.k16_read_base[t] + ks_off + hi,
+                        buf_id,
+                        self.kv_mfma_pack_type,
                     )  # fmt: skip
                     for hi in (0, self.traits.K_LDS_TO_REG_N_STRIP_STRIDE)
                     for t in range_constexpr(2)
@@ -2404,9 +2441,13 @@ class DualwaveKernelContext:
                     dc_off = (dc // 2) * self.traits.V_LDS_TO_REG_DCHUNK_PAIR_STRIDE + (
                         dc % 2
                     ) * self.traits.V_LDS_TO_REG_DCHUNK_IN_PAIR_STRIDE
-                    imm = ((step // 2) * 2 * self.traits.V_LDS_TO_REG_K_SUBSTEP_STRIDE + dc_off) * self.traits.BF16_BYTES
+                    imm = (
+                        (step // 2) * 2 * self.traits.V_LDS_TO_REG_K_SUBSTEP_STRIDE + dc_off
+                    ) * self.traits.BF16_BYTES
                     a = _ds_read_tr16_b64(self.traits, self.v_lds_read_vec4_type, ptrs[dt % 2], imm, buf_id)
-                    b = _ds_read_tr16_b64(self.traits, self.v_lds_read_vec4_type, ptrs[dt % 2], imm + pair_off, buf_id)
+                    b = _ds_read_tr16_b64(
+                        self.traits, self.v_lds_read_vec4_type, ptrs[dt % 2], imm + pair_off, buf_id
+                    )
                     packs[step][j] = Vec(a).shuffle(Vec(b), [0, 1, 2, 3, 4, 5, 6, 7]).ir_value()
             return packs
         lane_ptr = buffer_ops.get_element_ptr(
@@ -2456,7 +2497,9 @@ class DualwaveKernelContext:
         for dt in range_constexpr(len(tiles)):
             fx.memref_store_vec(tiles[dt], self.o_store_reg_64)
             fx.copy(
-                self.store_atom_64, self.o_store_reg_64, fx.slice(self.o_div, (None, fx.Int32(o_base + dt * 16)))
+                self.store_atom_64,
+                self.o_store_reg_64,
+                fx.slice(self.o_div, (None, fx.Int32(o_base + dt * 16))),
             )
 
     def _pack_o_64(self, v4):
@@ -2502,7 +2545,9 @@ class DualwaveKernelContext:
         if const_expr(self.traits.ROWS_PER_WAVE == 16):
             # Accumulator tiles 2 piece and 2 piece + 1.
             o_base = self._final_o_base(q_row) + fx.Index(piece) * fx.Index(32)
-            halves = [Vec(v_piece).shuffle(Vec(v_piece), [4 * h + i for i in range(4)]).ir_value() for h in (0, 1)]
+            halves = [
+                Vec(v_piece).shuffle(Vec(v_piece), [4 * h + i for i in range(4)]).ir_value() for h in (0, 1)
+            ]
             self._store_o_64(o_base, [self._pack_o_64(t) for t in halves])
             return
         dc = fx.Index(piece) // fx.Index(2)

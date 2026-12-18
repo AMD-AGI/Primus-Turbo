@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Copyright (c) 2025 FlyDSL Project Contributors
+# Copyright (c) 2026 FlyDSL Project Contributors
 #
 # Adapted from FlyDSL (https://github.com/ROCm/FlyDSL)
 # Modified by the Primus-Turbo team.
@@ -27,19 +27,17 @@ the left-windowed path keeps an odd span and pairs it with a two-tile epilogue d
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.compiler.kernel_function import CompilationContext
-from flydsl.expr import const_expr, range_constexpr
-from flydsl.runtime.device import get_rocm_arch as get_hip_arch
-
-from flydsl.expr import arith
+from flydsl.expr import arith, const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import ArithValue
 from flydsl.expr.utils.arith import _to_raw as as_mlir_value
+from flydsl.runtime.device import get_rocm_arch as get_hip_arch
 
 from primus_turbo.flydsl.utils.rl_attn_helper import (
     DualwaveKernelContext,
-    _fmul,
     _anchor_v_o,
     _dualwave_sync_barrier,
+    _fmul,
     _make_dualwave_swp_traits,
     _s_barrier,
     _s_nop,
@@ -84,6 +82,7 @@ def build_rl_flash_attn_module(
     kv_cache_aux=0,
     q_prescale=False,
     lse_exact=False,
+    implicit_vis=False,
 ):
     """Build a DUALWAVE_SWP flash_attn launcher for D=64/128 bf16/f16 on gfx950.
 
@@ -135,6 +134,7 @@ def build_rl_flash_attn_module(
         kv_cache_aux=kv_cache_aux,
         q_prescale=q_prescale,
         lse_exact=lse_exact,
+        implicit_vis=implicit_vis,
     )
     # The wrapper converts every call except plain causal training into visibility intervals before
     # launching the kernel, so every packed decode and every paged prefill has has_vis set.
@@ -315,7 +315,9 @@ def build_rl_flash_attn_module(
                     merged = ctx.merge_segment(state, m_seg, l_seg, [a_seg], width=8)
                     # A segment past the end is dropped, not merged as empty: select is exact.
                     valid = as_mlir_value(ArithValue(segs[k] < num_segments))
-                    state = [arith.select(valid, as_mlir_value(x), as_mlir_value(y)) for x, y in zip(merged, state)]
+                    state = [
+                        arith.select(valid, as_mlir_value(x), as_mlir_value(y)) for x, y in zip(merged, state)
+                    ]
                 merged_out = yield state
             m_row, l_row, a_out = merged_out[0], merged_out[1], merged_out[2]
             o_scale, m_lse, l_lse = ctx.finalize_o_scale(m_row, l_row)
@@ -547,11 +549,7 @@ def build_rl_flash_attn_module(
             n_carry = len(init_args)
             # SPLIT programs store each segment instead of merging, so they carry no outer state.
             outer = (
-                ctx.empty_outer()
-                if const_expr(
-                    traits.SEGMENT_TILES > 0 and traits.SPLIT_MODE != 1
-                )
-                else []
+                ctx.empty_outer() if const_expr(traits.SEGMENT_TILES > 0 and traits.SPLIT_MODE != 1) else []
             )
             init_args += outer
 
@@ -1113,7 +1111,9 @@ def build_rl_flash_attn_module(
                 "llvm.passthrough": passthrough_entries,
             },
         ).launch(
-            grid=(grid_z, num_q_blocks, grid_x) if const_expr(traits.SEQ_MAJOR) else (grid_x, num_q_blocks, grid_z),
+            grid=(grid_z, num_q_blocks, grid_x)
+            if const_expr(traits.SEQ_MAJOR)
+            else (grid_x, num_q_blocks, grid_z),
             block=(traits.BLOCK_SIZE, 1, 1),
             stream=stream,
         )
@@ -1183,10 +1183,13 @@ def build_rl_flash_attn_module(
             traits.DEFAULT_STRIDE_Q_N if stride_q_n is None else stride_q_n,
             traits.DEFAULT_STRIDE_KV_N if stride_kv_n is None else stride_kv_n,
             # O defaults to Q's token stride (the contiguous layout of both).
-            (traits.DEFAULT_STRIDE_Q_N if stride_q_n is None else stride_q_n) if stride_o_n is None else stride_o_n,
+            (traits.DEFAULT_STRIDE_Q_N if stride_q_n is None else stride_q_n)
+            if stride_o_n is None
+            else stride_o_n,
             # Pages of a paged cache default to page_size rows apart (a packed cache).
             (
-                max(traits.PAGE_SIZE, 1) * (traits.DEFAULT_STRIDE_KV_N if stride_kv_n is None else stride_kv_n)
+                max(traits.PAGE_SIZE, 1)
+                * (traits.DEFAULT_STRIDE_KV_N if stride_kv_n is None else stride_kv_n)
                 if stride_kv_page is None
                 else stride_kv_page
             ),

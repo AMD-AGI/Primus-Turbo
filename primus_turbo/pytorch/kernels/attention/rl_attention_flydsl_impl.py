@@ -84,7 +84,7 @@ def num_split_programs(base_programs: int, num_segments: int, device, forced: in
 def _module(
     num_q_heads, num_kv_heads, head_size, cross, vis, page_size, pack, sink, emit_lse, block_m, waves_per_eu,
     segment_tiles, split_mode, wave_rows=32, seq_major=False, kv_cache_aux=0, gqa_merge=None,
-    q_prescale=False, lse_exact=False,
+    q_prescale=False, lse_exact=False, implicit_vis=False,
 ):  # fmt: skip
     from primus_turbo.flydsl.attention.rl_attention_fwd import build_rl_flash_attn_module
 
@@ -113,6 +113,7 @@ def _module(
         gqa_merge=gqa_merge,
         q_prescale=q_prescale,
         lse_exact=lse_exact,
+        implicit_vis=implicit_vis,
     )
 
 
@@ -243,7 +244,9 @@ def rl_attention_fwd_flydsl(
     if out is None:
         out = torch.empty((num_tokens, num_q_heads, head_size), dtype=q.dtype, device=q.device)
     elif _row_stride(out, head_size) is None:
-        raise ValueError("the FlyDSL RL forward writes out rows of [Hq, D] with unit last stride, 16-byte aligned")
+        raise ValueError(
+            "the FlyDSL RL forward writes out rows of [Hq, D] with unit last stride, 16-byte aligned"
+        )
     stride_o = _row_stride(out, head_size)
     lse = torch.empty((num_tokens, num_q_heads) if return_lse else (0,), dtype=torch.float32, device=q.device)
     if num_tokens == 0:
@@ -263,7 +266,9 @@ def rl_attention_fwd_flydsl(
     else:
         pack = pack == "on"
     if block_m not in (0, 64, 128) and not (rows == 16 and block_m == 32):
-        raise ValueError(f"the FlyDSL RL forward supports BLOCK_M 64 or 128 (and 32 with WAVE_ROWS=16), got {block_m}")
+        raise ValueError(
+            f"the FlyDSL RL forward supports BLOCK_M 64 or 128 (and 32 with WAVE_ROWS=16), got {block_m}"
+        )
     segment = segment_size or DEFAULT_SEGMENT
     segment_tiles = segment // TILE if int(max_seqlen_k) > segment else 0
     if rows == 16:
@@ -307,11 +312,17 @@ def rl_attention_fwd_flydsl(
             sinks is not None, bool(return_lse), block_m, wpe, segment_tiles, split_mode, rows,
             SEQ_MAJOR and pack and split_mode != 2, KV_CACHE_AUX if pack else 0,
             gqa_merge=False if split_mode and not pack else None, q_prescale=score_scale == "bf16",
-            lse_exact=lse_exact and split_mode == 0,
+            lse_exact=lse_exact and split_mode == 0, implicit_vis=implicit_vis,
         )  # fmt: skip
 
+    # Unmasked causal paged calls (decode, chunked prefill) compute their intervals in the kernel
+    # from the key counts: no metadata launch.
+    implicit_vis = paged and vis_lo is None and window_left < 0
     kw = {}
-    if not builtin:
+    if implicit_vis:
+        cu_seqlens_k = seq_lens
+        kw.update(vis_lo=seq_lens, vis_hi=seq_lens, vis_group=seq_lens)
+    elif not builtin:
         tokens_per_group = rows // group if pack else rows
         cu_seqlens_k, vis_lo, vis_hi, vis_group = _metadata(
             cu_seqlens_q, cu_seqlens_k, seq_lens if paged else None, num_tokens, vis_lo, vis_hi, window_left,
@@ -336,7 +347,9 @@ def rl_attention_fwd_flydsl(
     )
     if split:
         num_segments = (int(max_seqlen_k) + segment - 1) // segment
-        programs = num_split_programs(num_seqs * split_heads * num_q_blocks, num_segments, q.device, split_programs)
+        programs = num_split_programs(
+            num_seqs * split_heads * num_q_blocks, num_segments, q.device, split_programs
+        )
         slots = num_segments + 1  # + the trash slot for stores outside a program's run
         per_thread = 2 + head_size * rows // 64
         threads = 64 * block_m // rows
@@ -382,7 +395,9 @@ def can_handle_bwd(
     )
 
 
-def _sink_grad(dout, q, k, v, out, lse, cu_seqlens, max_seqlen, softmax_scale, window_left, sinks, dsink_mode):
+def _sink_grad(
+    dout, q, k, v, out, lse, cu_seqlens, max_seqlen, softmax_scale, window_left, sinks, dsink_mode
+):
     """dsink [Hq] fp32: per-row terms (rl_attention_sink_grad.py) summed over tokens in fixed order."""
     from primus_turbo.triton.attention import rl_attention_sink_grad
 
