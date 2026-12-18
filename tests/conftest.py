@@ -126,6 +126,8 @@ _GFX1250_ENABLED_TESTS = (
     "tests/pytorch/ops/test_scheme2_probe_rn.py",
     # numbug in-situ bias check of the FLUX.1 FP8 attention products (the Primus census step calls it).
     "tests/pytorch/ops/test_flux_fp8_attn_probe_gfx1250.py",
+    # FLUX.1 FP8 attention knobs: dS's delta of the dequantized dO8, the fp32 sum of the e4m3 P8, their defaults.
+    "tests/pytorch/ops/test_flux_fp8_attn_knobs_gfx1250.py",
 )
 
 
