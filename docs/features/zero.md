@@ -369,8 +369,8 @@ buffer per rank; in place: `x` is the own block of a symmetric `out`.
 | | | 64 MiB | 373.7 | 462.7 / 453.8 | 308.3 | |
 | | | 1 GiB | 5431.1 | 5624.6 / 5242.5 | 4415.2 | |
 
-The one-hop path runs at the engines' rate, 10-23% ahead of RCCL from 16 MiB per peer up at 4 ranks and
-for the in-place all-gather and the large all-to-all at 8; the 8-rank all-gather into a separate `out`
+The one-hop path runs at the engines' rate: 11-23% ahead of RCCL at 4 ranks, and 5-15% ahead for the
+in-place all-gather and the all-to-all from 64 MiB at 8; the 8-rank all-gather into a separate `out`
 is 4-8% behind, its own copy sharing the one free engine with the waits. The two-hop path is up to 2x
 behind RCCL at 8 ranks (two copies of every byte on the same 7 link engines) and within 14% at 4.
 
