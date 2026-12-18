@@ -81,6 +81,14 @@ def _same(got, ref, lay, what):
         assert torch.equal(a, b), f"{what}: lens / offsets"
 
 
+def _row_blocks(q):
+    """The rows a dense call wrote of a 2-D row copy in 16x16 blocks, row-major, on the CPU. With M % 16 != 0 the
+    tensor is the first M rows of its whole 16-row blocks, so its own bytes are not the M rows: the blocks are read
+    from its storage, and their rows past M, which the kernel does not write, are left out."""
+    M, Kp = q.shape
+    return R.unpreshuffle_b16(torch.as_strided(q, (-(-M // 16) * 16, Kp), (Kp, 1)).cpu())[:M]
+
+
 # K: 1 / 33 / 300 (K % 8 != 0: the input gets storage past its end), 336 / 576 (K % 128 != 0: the last row's partial
 # k-tile by masked loads), 7168; M: 1, 100, 130, 160, 257, 300 (M % 128 / 32 / 16).
 @gpu
@@ -101,8 +109,7 @@ def test_dense(M, K, lay):
     x = _x(M, K, seed=M * 7 + K)
     got = list(Q.quant_mxfp8(x, layout=lay))
     if lay & 4:
-        q, Mb = got[0], -(-M // 16) * 16
-        got[0] = R.unpreshuffle_b16(torch.as_strided(q, (Mb, q.shape[1]), (q.shape[1], 1)).cpu())[:M]
+        got[0] = _row_blocks(got[0])
     for g, ref, what in zip(got, _dense_ref(x, lay & ~4), NAMES):
         _eq(g, ref, what)
 
@@ -148,15 +155,21 @@ def test_into():
         (dict(layout=OPND), (100, 336)),  # M % 16 != 0: the row copy is the first rows of its whole blocks
     ):
         a, b = _x(*shape, seed=5), _x(*shape, seed=6)
+        # a 2-D row copy in blocks: the M rows are a call's bytes, not the tensor's own (_row_blocks)
+        blocks = len(shape) == 2 and kw.get("layout", ROWS) & 4
         first = Q.quant_mxfp8(a, **kw)
         ptrs = [None if t is None else t.data_ptr() for t in first]
-        want = [None if t is None else t.clone() for t in Q.quant_mxfp8(b, **kw)]
+        fresh = Q.quant_mxfp8(b, **kw)
+        want = [
+            None if t is None else _row_blocks(t) if blocks and i == 0 else t.clone()
+            for i, t in enumerate(fresh)
+        ]
         got = Q.quant_mxfp8(b, **kw, into=first)
-        for g, f, w, ptr, what in zip(got, first, want, ptrs, NAMES):
+        for i, (g, f, w, ptr, what) in enumerate(zip(got, first, want, ptrs, NAMES)):
             assert g is f, f"{kw} {what}: not the tensor handed in"
             if g is not None:
                 assert g.data_ptr() == ptr, f"{kw} {what}: moved"
-                _eq(g, w, f"{kw} {what}")
+                _eq(_row_blocks(g) if blocks and i == 0 else g, w, f"{kw} {what}")
     w, odd = _x(2, 64, 256, seed=7), _x(100, 336, seed=9)
     kw = dict(blk_2d=True, layout=OPND)
     first = Q.quant_mxfp8(w, **kw)
