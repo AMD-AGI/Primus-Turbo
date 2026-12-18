@@ -71,7 +71,7 @@ Z_ARM = 3.0     # the arm's bias: |kappa z| (Scheme 4), |z_tile| (Scheme 1, Sche
 Z_OUT = 4.5     # Scheme 4 with kappa: the realized error's |z_tile| per record (outlier bar)
 Z_CTRL = -5.0   # the plain replay's z_tile (positive control)
 M32 = 0xFFFFFFFF
-SWITCHES = ("SCH", "DBG", "DBG_OPS", "DBG_FS", "DBG_NODPS", "CAP")
+SWITCHES = ("SCH", "DBG", "DBG_OPS", "DBG_FS", "DBG_NODPS", "CAP", "DO_CURRENT")
 ORDER = ("QK", "PV", "Psum", "QK_dkdv", "dP_dkdv", "dV", "dK", "QK_dq", "dP_dq", "dQ")
 
 
@@ -246,6 +246,8 @@ def run(nb, do, q8, k8, v8, o, lse, sc, dq, dk, dv):
 def _probe(nb, do, train):
     s2 = _s2()
     do_s = _cp(do[0:1, :nb["sp"], 0:nb["g"]])
+    # A4_DO_CURRENT: the training call's dO scale is the whole dO's amax (its sc[3]), not the sub-problem's
+    nb["do_scale"] = train[5][3:4].clone() if fa.DO_CURRENT else None
     sav = {k: getattr(fa, k) for k in SWITCHES}
     s4n = s2._S4F["n"]
     fa.NB_QUIET[0] += 1
@@ -279,6 +281,9 @@ def _replay(nb, do_s, sch, fs):
     st.deq = nb["deq"].clone()
     st.seed.ctr, st.seed.word = nb["ctr"].clone(), nb["word"].clone()
     st.q_init = st.kv_init = st.do_init = True
+    if nb.get("do_scale") is not None:   # the training call's current dO scale, as the delayed one (same dO8 codes)
+        st.deq[1:2].copy_(nb["do_scale"])
+        fa.DO_CURRENT = False
     kva = nb.get("kv_amax")
     sav = fa.KV_DELAYED, fa.quant_fp8_current
     if kva is not None:   # the training call took the current K / V scales: same path, its whole-tensor amaxes
