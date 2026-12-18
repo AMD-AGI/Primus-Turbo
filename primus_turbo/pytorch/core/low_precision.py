@@ -81,6 +81,21 @@ def check_mxfp8_support() -> Tuple[bool, str]:
     )
 
 
+def check_mxfp6_support(device: Optional[torch.device] = None) -> Tuple[bool, str]:
+    """Return whether ``gemm_fp6`` can run on ``device`` (default: the current device), and why not.
+
+    The same check ``gemm_fp6`` runs before each call, so it needs more than the gfx950 check of
+    ``check_mxfp4_support`` / ``check_mxfp8_support`` and takes the device an operand lives on.
+    Never raises.
+    """
+    # Imported when called: the MXFP6 module imports this one.
+    from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
+        check_mxfp6_support as _check_mxfp6_support,
+    )
+
+    return _check_mxfp6_support(device)
+
+
 ###################################################
 
 try:
