@@ -17,12 +17,41 @@ from primus_turbo.triton.gemm.gemm_fp32_batch_invariant_kernel import (
     gemm_fp32_batch_invariant_kernel,
     n_class,
     split_bf16x3_kernel,
+    split_bf16x3_rows_kernel,
 )
 
 __all__ = ["PRECISIONS", "gemm_fp32_batch_invariant_impl"]
 
 _SPLIT_BLOCK = 1024
 _LDS_BYTES = (160 - 16) * 1024  # gfx950 LDS, less room for the layout-conversion scratch
+_FLYDSL_MIN = (0, 5)
+# device index -> FlyDSL bf16x6 module, or None where it cannot run (another arch, older flydsl).
+_FLY_BF16X6 = {}
+
+
+def _fly_bf16x6(device: torch.device):
+    if device.index not in _FLY_BF16X6:
+        mod = None
+        if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx950":
+            try:
+                import flydsl
+
+                release = tuple(int(x) for x in flydsl.__version__.split("+")[0].split(".")[:2])
+                if release >= _FLYDSL_MIN:
+                    from primus_turbo.flydsl.gemm import gemm_fp32_bf16x6_kernel as mod
+            except (ImportError, ValueError, AttributeError):
+                mod = None
+        _FLY_BF16X6[device.index] = mod
+    return _FLY_BF16X6[device.index]
+
+
+def _split_bf16x3_rows(x: torch.Tensor, kp: int) -> torch.Tensor:
+    """x float32 [R, K] (any strides) -> bfloat16 [R, 3 * kp]: hi | mid | lo per row, zero padded."""
+    r, k = x.shape
+    out = torch.empty(r, 3 * kp, device=x.device, dtype=torch.bfloat16)
+    grid = (triton.cdiv(r, 64), triton.cdiv(kp, 64))
+    split_bf16x3_rows_kernel[grid](x, out, r, k, kp, *x.stride(), BLOCK_R=64, BLOCK_K=64)
+    return out
 
 
 def _split_bf16x3(x: torch.Tensor):
@@ -51,6 +80,12 @@ def _launch(a: torch.Tensor, b: torch.Tensor, precision: str) -> torch.Tensor:
         return c
     block_m, block_n, block_k, warps, stages, wpe = config_for(precision, m, n)
     grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
+    fly = _fly_bf16x6(a.device) if precision == "bf16x6" and n_class(n) == "dense" else None
+    if fly is not None:
+        # gfx950 with flydsl >= 0.5: one fixed tile, the six plane pairs as one bf16 reduction.
+        param = fly.make_param(group_m=8)
+        kp = triton.cdiv(k, param.block_k) * param.block_k
+        return fly.gemm_fp32_bf16x6(_split_bf16x3_rows(a, kp), _split_bf16x3_rows(b.t(), kp), c, param)
     if precision == "bf16x6" and n_class(n) == "dense":
         # Compute-bound shapes split each operand once into three bf16 planes; routers (large K,
         # small N) keep the in-loop split, where splitting A beforehand would cost about the GEMM.

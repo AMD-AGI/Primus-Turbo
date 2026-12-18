@@ -108,6 +108,31 @@ def split_bf16x3_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def split_bf16x3_rows_kernel(
+    x_ptr, out_ptr, R, K, KP, stride_r, stride_k,
+    BLOCK_R: tl.constexpr, BLOCK_K: tl.constexpr,
+):  # fmt: skip
+    """x (float32 [R, K], any strides) -> out (bfloat16 [R, 3 * KP], contiguous) holding the hi, mid
+    and lo planes of each row side by side at columns 0, KP and 2 * KP, zero over [K, KP)."""
+    offs_r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    offs_k = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
+    in_mask = (offs_r[:, None] < R) & (offs_k[None, :] < K)
+    x = tl.load(
+        x_ptr + offs_r[:, None].to(tl.int64) * stride_r + offs_k[None, :].to(tl.int64) * stride_k,
+        mask=in_mask, other=0.0,
+    )  # fmt: skip
+    hi = x.to(tl.bfloat16)
+    r = x - hi.to(tl.float32)
+    mid = r.to(tl.bfloat16)
+    lo = (r - mid.to(tl.float32)).to(tl.bfloat16)
+    out = out_ptr + offs_r[:, None].to(tl.int64) * (3 * KP) + offs_k[None, :]
+    out_mask = (offs_r[:, None] < R) & (offs_k[None, :] < KP)
+    tl.store(out, hi, mask=out_mask)
+    tl.store(out + KP, mid, mask=out_mask)
+    tl.store(out + 2 * KP, lo, mask=out_mask)
+
+
+@triton.jit
 def gemm_bf16x6_split_b_kernel(
     a_ptr, b_ptr, c_ptr, M, N, K, plane_b,
     stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
