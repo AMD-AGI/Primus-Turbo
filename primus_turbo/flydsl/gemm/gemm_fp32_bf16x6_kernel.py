@@ -22,7 +22,9 @@ result is stored straight from the MFMA registers.
 Every program computes one ``block_m x block_n`` tile over the whole K range in a fixed order, so
 a row's result never depends on M or on the other rows of the batch.
 
-The main loop follows the staged direct-to-LDS pipeline of FlyDSL's gfx950 a16w16 GEMM.
+The main loop is the half-tile interleaved pipeline of FlyDSL's gfx950 a16w16 GEMM: the tile is
+four half tiles sharing two-stage direct-to-LDS buffers, and the two halves of the workgroup run
+one barrier apart so one half's MFMAs overlap the other's LDS reads.
 """
 
 import flydsl.compiler as flyc
@@ -44,39 +46,38 @@ class Bf16x6Param:
     block_m: fx.Constexpr[int]
     block_n: fx.Constexpr[int]
     block_k: fx.Constexpr[int]
-    stages: fx.Constexpr[int]
     m_waves: fx.Constexpr[int]
     n_waves: fx.Constexpr[int]
     group_m: fx.Constexpr[int]
     block_threads: fx.Constexpr[int]
     ldg_x_threads: fx.Constexpr[int]
-    ldg_a_iters: fx.Constexpr[int]
-    ldg_b_iters: fx.Constexpr[int]
+    half_ldg_a_iters: fx.Constexpr[int]
+    half_ldg_b_iters: fx.Constexpr[int]
 
 
-def make_param(block_m=256, block_n=256, block_k=64, stages=2, m_waves=2, n_waves=4, group_m=0):
+def make_param(block_m=256, block_n=256, block_k=64, m_waves=2, n_waves=4, group_m=0):
     vec = DMA_BYTES // 2
     block_threads = m_waves * n_waves * WAVE_SIZE
     ldg_x_threads = block_k // vec
+    assert m_waves == 2 and n_waves >= 2 and block_k % 32 == 0
     assert ldg_x_threads * vec == block_k and block_threads % ldg_x_threads == 0
-    ldg_a_iters = block_m * block_k // (block_threads * vec)
-    ldg_b_iters = block_n * block_k // (block_threads * vec)
-    assert ldg_a_iters * block_threads * vec == block_m * block_k
-    assert ldg_b_iters * block_threads * vec == block_n * block_k
-    assert block_m % (m_waves * 16) == 0 and block_n % (n_waves * 16) == 0 and block_k % 32 == 0
-    assert stages >= 2 and stages * (block_m + block_n) * block_k * 2 <= 160 * 1024
+    half_a = block_m // 2 * block_k // (block_threads * vec)
+    half_b = block_n // 2 * block_k // (block_threads * vec)
+    assert half_a * block_threads * vec == block_m // 2 * block_k
+    assert half_b * block_threads * vec == block_n // 2 * block_k
+    assert (block_m // 2) % (m_waves * 16) == 0 and (block_n // 2) % (n_waves * 16) == 0
+    assert 2 * (block_m + block_n) * block_k * 2 <= 160 * 1024
     return Bf16x6Param(
         block_m=block_m,
         block_n=block_n,
         block_k=block_k,
-        stages=stages,
         m_waves=m_waves,
         n_waves=n_waves,
         group_m=group_m,
         block_threads=block_threads,
         ldg_x_threads=ldg_x_threads,
-        ldg_a_iters=ldg_a_iters,
-        ldg_b_iters=ldg_b_iters,
+        half_ldg_a_iters=half_a,
+        half_ldg_b_iters=half_b,
     )
 
 
@@ -124,13 +125,18 @@ def gemm_fp32_bf16x6_kernel(
     block_m = param.block_m
     block_n = param.block_n
     block_k = param.block_k
-    stages = param.stages
+    half_m = block_m // 2
+    half_n = block_n // 2
     block_threads = param.block_threads
+    n_waves = param.n_waves
+    half_a_iters = param.half_ldg_a_iters
+    half_b_iters = param.half_ldg_b_iters
     vec = DMA_BYTES // 2
     k_mma_iters = block_k // 32
     elem_dtype = fx.BFloat16
 
     tid = fx.thread_idx.x
+    wid = tid // WAVE_SIZE
     num_pid_m = (m + block_m - 1) // block_m
     num_pid_n = (n + block_n - 1) // block_n
     bid_m, bid_n = _block_swizzle(num_pid_m, num_pid_n, fx.block_idx.x, param.group_m)
@@ -140,8 +146,8 @@ def gemm_fp32_bf16x6_kernel(
 
     @fx.struct
     class SharedStorage:
-        a: fx.Array[elem_dtype, stages * block_m * block_k, 16]
-        b: fx.Array[elem_dtype, stages * block_n * block_k, 16]
+        a: fx.Array[elem_dtype, 2 * block_m * block_k, 16]
+        b: fx.Array[elem_dtype, 2 * block_n * block_k, 16]
 
     storage = fx.SharedAllocator().allocate(SharedStorage)
     smem_a = storage.a.peek().ptr
@@ -156,24 +162,25 @@ def gemm_fp32_bf16x6_kernel(
     g2s_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
     wave_offset = rocdl.readfirstlane(fx.Int64.ir_type, fx.Int64(tid // WAVE_SIZE * WAVE_SIZE * DMA_BYTES))
 
-    gC = fx.flat_divide(out_buf, (block_m, block_n))[None, None, bid_m, bid_n]
     thr_mma = tiled_mma.thr_slice(tid)
     thr_copy_A = fx.make_tiled_copy_A(tiled_atom, tiled_mma).get_slice(tid)
     thr_copy_B = fx.make_tiled_copy_B(tiled_atom, tiled_mma).get_slice(tid)
-    a_lds_layout = _lds_layout(block_m, block_k)
-    b_lds_layout = _lds_layout(block_n, block_k)
-    frag_A = thr_mma.make_fragment_A(fx.make_view(smem_a, a_lds_layout))
-    frag_B = thr_mma.make_fragment_B(fx.make_view(smem_b, b_lds_layout))
-    frag_C = thr_mma.make_fragment_C(gC)
-    frag_A_retile = thr_copy_A.retile(frag_A)
-    frag_B_retile = thr_copy_B.retile(frag_B)
-    row_coords = fx.make_view(0, fx.make_layout((block_m, block_n), (1, 0)))
-    col_coords = fx.make_view(0, fx.make_layout((block_m, block_n), (0, 1)))
-    thr_cRow = thr_mma.partition_C(row_coords)
-    thr_cCol = thr_mma.partition_C(col_coords)
-    frag_C.fill(0.0)
+    a_lds_layout = _lds_layout(half_m, block_k)
+    b_lds_layout = _lds_layout(half_n, block_k)
 
-    def load_to_lds(src_base, lds_base, lds_layout, outer_bound, outer_offset, stride, plane_k_tile, iters):
+    def half_a_base(stage, m_part):
+        return smem_a + (stage * block_m + m_part * half_m) * block_k
+
+    def half_b_base(stage, n_part):
+        return smem_b + (stage * block_n + n_part * half_n) * block_k
+
+    def plane_k_tile(k_tile, code):
+        # K tile of the 6 * Kp reduction -> K tile within [hi | mid | lo] of one operand.
+        pair = k_tile // kp_tiles
+        plane = (fx.Int32(code) >> (pair * 2)) & 3
+        return plane * kp_tiles + (k_tile - pair * kp_tiles)
+
+    def load_to_lds(src_base, lds_base, lds_layout, outer_bound, outer_offset, stride, k_tile, iters):
         lds_ptr = lds_base + fx.Int32(wave_offset) // 2
         g2s_layout = fx.make_layout(vec, 1)
         for i in range_constexpr(iters):
@@ -183,7 +190,7 @@ def gemm_fp32_bf16x6_kernel(
             k_swz = fx.get_scalar(fx.crd2idx((outer_local, k_local), lds_layout)) % block_k
             global_outer = outer_offset + outer_local
             safe_outer = (global_outer < outer_bound).select(global_outer, 0)
-            offset = safe_outer * stride + plane_k_tile * block_k + k_swz
+            offset = safe_outer * stride + k_tile * block_k + k_swz
             src = fx.make_view(src_base + offset, g2s_layout)
             dst = fx.make_view(lds_ptr, g2s_layout)
             rocdl.sched_barrier(0)
@@ -192,26 +199,47 @@ def gemm_fp32_bf16x6_kernel(
             if i < iters - 1:
                 lds_ptr = lds_ptr + block_threads * vec
 
-    def load_tile(k_tile, stage):
-        pair = k_tile // kp_tiles
-        kk = k_tile - pair * kp_tiles
-        a_plane = (fx.Int32(A_PLANE_CODE) >> (pair * 2)) & 3
-        b_plane = (fx.Int32(B_PLANE_CODE) >> (pair * 2)) & 3
+    def load_a(m_part, k_tile, stage):
         load_to_lds(
-            fx.get_iter(b_buf), smem_b + stage * block_n * block_k, b_lds_layout,
-            n, block_n_offset, b_stride, b_plane * kp_tiles + kk, param.ldg_b_iters,
-        )  # fmt: skip
-        load_to_lds(
-            fx.get_iter(a_buf), smem_a + stage * block_m * block_k, a_lds_layout,
-            m, block_m_offset, a_stride, a_plane * kp_tiles + kk, param.ldg_a_iters,
+            fx.get_iter(a_buf), half_a_base(stage, m_part), a_lds_layout, m, block_m_offset + m_part * half_m,
+            a_stride, plane_k_tile(k_tile, A_PLANE_CODE), half_a_iters,
         )  # fmt: skip
 
-    def compute_stage(read_stage):
-        thr_sA = thr_copy_A.partition_S(fx.make_view(smem_a + read_stage * block_m * block_k, a_lds_layout))
-        thr_sB = thr_copy_B.partition_S(fx.make_view(smem_b + read_stage * block_n * block_k, b_lds_layout))
+    def load_b(n_part, k_tile, stage):
+        load_to_lds(
+            fx.get_iter(b_buf), half_b_base(stage, n_part), b_lds_layout, n, block_n_offset + n_part * half_n,
+            b_stride, plane_k_tile(k_tile, B_PLANE_CODE), half_b_iters,
+        )  # fmt: skip
+
+    def make_gC(m_part, n_part):
+        return fx.flat_divide(out_buf, (half_m, half_n))[None, None, bid_m * 2 + m_part, bid_n * 2 + n_part]
+
+    row_coords = fx.make_view(0, fx.make_layout((half_m, half_n), (1, 0)))
+    col_coords = fx.make_view(0, fx.make_layout((half_m, half_n), (0, 1)))
+    thr_cRow = thr_mma.partition_C(row_coords)
+    thr_cCol = thr_mma.partition_C(col_coords)
+
+    def load_a_fragment(m_part, read_stage):
+        sA = fx.make_view(half_a_base(read_stage, m_part), a_lds_layout)
+        frag = thr_mma.make_fragment_A(sA)
+        retile = thr_copy_A.retile(frag)
+        src = thr_copy_A.partition_S(sA)
         for ki in range_constexpr(k_mma_iters):
-            fx.copy(s2r_atom, thr_sB[None, None, ki], frag_B_retile[None, None, ki])
-            fx.copy(s2r_atom, thr_sA[None, None, ki], frag_A_retile[None, None, ki])
+            fx.copy(s2r_atom, src[None, None, ki], retile[None, None, ki])
+        return frag
+
+    def load_b_fragment(n_part, read_stage):
+        sB = fx.make_view(half_b_base(read_stage, n_part), b_lds_layout)
+        frag = thr_mma.make_fragment_B(sB)
+        retile = thr_copy_B.retile(frag)
+        src = thr_copy_B.partition_S(sB)
+        for ki in range_constexpr(k_mma_iters):
+            fx.copy(s2r_atom, src[None, None, ki], retile[None, None, ki])
+        return frag
+
+    def consume(frag_C, frag_A, frag_B):
+        rocdl.sched_barrier(0)
+        for ki in range_constexpr(k_mma_iters):
             fx.gemm(
                 tiled_mma,
                 frag_C,
@@ -220,35 +248,134 @@ def gemm_fp32_bf16x6_kernel(
                 frag_C,
                 traversal_order=fx.GemmTraversalOrder.KNM,
             )
-
-    for stage in range_constexpr(stages - 1):
-        load_tile(fx.Int32(stage), stage)
-        rocdl.asyncmark()
-    rocdl.sched_barrier(0)
-
-    main_loop_end = k_tiles - (stages - 1)
-    for k_tile in range(0, main_loop_end, 1):
-        current_stage = k_tile % stages
-        write_stage = (current_stage + stages - 1) % stages
-        rocdl.wait_asyncmark(stages - 2)
-        rocdl.s_barrier()
-        load_tile(k_tile + (stages - 1), write_stage)
-        rocdl.asyncmark()
-        compute_stage(current_stage)
         rocdl.sched_barrier(0)
 
-    current_stage = main_loop_end % stages
-    for s in range_constexpr(0, stages - 1):
-        rocdl.wait_asyncmark(stages - 2 - s)
+    def wait_vmcnt_and_barrier(vmcnt):
+        rocdl.s_waitcnt(vmcnt=vmcnt)
         rocdl.s_barrier()
-        compute_stage(current_stage)
-        current_stage = (current_stage + 1) % stages
 
-    for i in range_constexpr(fx.size(frag_C.shape).unpack()):
-        row = fx.get_scalar(thr_cRow[i])
-        col = fx.get_scalar(thr_cCol[i])
-        if (block_m_offset + row < m) and (block_n_offset + col < n):
-            gC[row, col] = frag_C[i]
+    def store_half_tile(m_part, n_part, frag_C):
+        gC = make_gC(m_part, n_part)
+        for i in range_constexpr(fx.size(frag_C.shape).unpack()):
+            row = fx.get_scalar(thr_cRow[i])
+            col = fx.get_scalar(thr_cCol[i])
+            if (block_m_offset + m_part * half_m + row < m) and (block_n_offset + n_part * half_n + col < n):
+                gC[row, col] = frag_C[i]
+
+    c00 = thr_mma.make_fragment_C(make_gC(0, 0))
+    c01 = thr_mma.make_fragment_C(make_gC(0, 1))
+    c10 = thr_mma.make_fragment_C(make_gC(1, 0))
+    c11 = thr_mma.make_fragment_C(make_gC(1, 1))
+    c00.fill(0.0)
+    c01.fill(0.0)
+    c10.fill(0.0)
+    c11.fill(0.0)
+
+    load_b(0, 0, 0)
+    load_a(0, 0, 0)
+    load_b(1, 0, 0)
+    load_a(1, 0, 0)
+    rocdl.sched_barrier(0)
+    if wid // n_waves == 1:
+        rocdl.s_barrier()
+        # One barrier ahead, this group's next barrier releases the first group to read stage 0.
+        rocdl.s_waitcnt(vmcnt=0)
+    rocdl.sched_barrier(0)
+    rocdl.s_barrier()
+    rocdl.sched_barrier(0)
+    load_b(0, 1, 1)
+    load_a(0, 1, 1)
+    load_b(1, 1, 1)
+    rocdl.sched_barrier(0)
+    wait_vmcnt_and_barrier(half_b_iters + half_a_iters)
+
+    main_loop_end = k_tiles - 2
+    for k_tile in range(0, main_loop_end, 2):
+        next_k_tile = k_tile + 2
+        # stage 0
+        b0 = load_b_fragment(0, 0)
+        a0 = load_a_fragment(0, 0)
+        load_a(1, k_tile + 1, 1)
+        rocdl.s_barrier()
+        consume(c00, a0, b0)
+        rocdl.s_barrier()
+        b1 = load_b_fragment(1, 0)
+        load_b(0, next_k_tile, 0)
+        rocdl.s_barrier()
+        consume(c01, a0, b1)
+        rocdl.s_barrier()
+        a1 = load_a_fragment(1, 0)
+        load_a(0, next_k_tile, 0)
+        rocdl.s_barrier()
+        consume(c10, a1, b0)
+        rocdl.s_barrier()
+        b0 = load_b_fragment(0, 1)
+        load_b(1, next_k_tile, 0)
+        wait_vmcnt_and_barrier(2 * half_b_iters + half_a_iters)
+        consume(c11, a1, b1)
+        rocdl.s_barrier()
+        # stage 1
+        a0 = load_a_fragment(0, 1)
+        load_a(1, next_k_tile, 0)
+        rocdl.s_barrier()
+        consume(c00, a0, b0)
+        rocdl.s_barrier()
+        b1 = load_b_fragment(1, 1)
+        load_b(0, next_k_tile + 1, 1)
+        rocdl.s_barrier()
+        consume(c01, a0, b1)
+        rocdl.s_barrier()
+        a1 = load_a_fragment(1, 1)
+        load_a(0, next_k_tile + 1, 1)
+        rocdl.s_barrier()
+        consume(c10, a1, b0)
+        rocdl.s_barrier()
+        load_b(1, next_k_tile + 1, 1)
+        wait_vmcnt_and_barrier(half_b_iters + half_a_iters)
+        consume(c11, a1, b1)
+        rocdl.s_barrier()
+
+    k_tile = main_loop_end
+    # stage 0
+    b0 = load_b_fragment(0, 0)
+    a0 = load_a_fragment(0, 0)
+    load_a(1, k_tile + 1, 1)
+    rocdl.s_barrier()
+    consume(c00, a0, b0)
+    rocdl.s_barrier()
+    b1 = load_b_fragment(1, 0)
+    rocdl.s_barrier()
+    consume(c01, a0, b1)
+    rocdl.s_barrier()
+    a1 = load_a_fragment(1, 0)
+    rocdl.s_barrier()
+    consume(c10, a1, b0)
+    rocdl.s_barrier()
+    b0 = load_b_fragment(0, 1)
+    if wid // n_waves == 1:
+        # As in the prologue: the next barrier releases the first group to read stage 1's A half 0.
+        rocdl.s_waitcnt(vmcnt=half_b_iters + half_a_iters)
+    rocdl.s_barrier()
+    consume(c11, a1, b1)
+    wait_vmcnt_and_barrier(0)
+    # stage 1
+    a0 = load_a_fragment(0, 1)
+    rocdl.s_barrier()
+    consume(c00, a0, b0)
+    rocdl.s_barrier()
+    b1 = load_b_fragment(1, 1)
+    rocdl.s_barrier()
+    consume(c01, a0, b1)
+    rocdl.s_barrier()
+    a1 = load_a_fragment(1, 1)
+    rocdl.s_barrier()
+    consume(c10, a1, b0)
+    consume(c11, a1, b1)
+
+    store_half_tile(0, 0, c00)
+    store_half_tile(0, 1, c01)
+    store_half_tile(1, 0, c10)
+    store_half_tile(1, 1, c11)
 
 
 @flyc.jit
