@@ -252,6 +252,30 @@ D 128) unless noted.
 
 Large-batch decode and short-document training are at parity or faster.
 
+### Trade-off: SEGMENT_SIZE=512
+
+A rollout dominated by small decode batches can run `SEGMENT_SIZE=512` instead of the default 1024:
+each split program then walks 8 tiles instead of 16. The segment size changes the bits, so set the
+same value in rollout and training (e.g. `PRIMUS_TURBO_RL_ATTN_KERNEL_OPTIONS=SEGMENT_SIZE=512` in
+both processes). It pays in small-batch decode and costs in prefill. TRITON, MI355X, bf16, cold
+caches, 64-key pages, microseconds (training in milliseconds), 1024 -> 512:
+
+| Case | Llama-3 8B TP 4 (8 / 2 heads, D 128) | gpt-oss-120b full attention TP 8 (8 / 1 heads, D 64, sinks) |
+|---|---|---|
+| Decode B 1, 4096 keys | 25.7 -> 17.3 (-33%) | 19.2 -> 14.2 (-26%) |
+| Decode B 16, 4096 keys | 28.6 -> 22.8 (-20%) | 20.5 -> 15.4 (-25%) |
+| Decode B 64, 4096 keys | 56.2 -> 59.3 (+6%) | 27.2 -> 21.9 (-19%) |
+| Decode B 256, 4096 keys | 255 -> 271 (+6%) | 64.2 -> 61.6 (-4%) |
+| Decode B 16, 32768 keys | 115 -> 112 (-3%) | 38.3 -> 48.4 (+26%) |
+| Decode B 256, 32768 keys | 1995 -> 2118 (+6%) | 390 -> 417 (+7%) |
+| Prefill chunk 512 ending at 4096 keys, B 4 | 71.7 -> 91.0 (+27%) | 47.9 -> 59.9 (+25%) |
+| Prefill chunk 2048 ending at 16384 keys | 242 -> 347 (+43%) | 169 -> 219 (+30%) |
+| Training forward + backward, 2 x 16384 | 6.31 -> 6.58 ms (+4%) | 4.59 -> 4.69 ms (+2%) |
+
+FLYDSL follows the same pattern (decode B 1 at 4096 keys 40.9 -> 26.9 us; prefill chunk 2048 at
+16384 keys +34-40%; training forward + backward +1%). 256-key segments are faster still for B 1
+(14.4 us) but slower almost everywhere else.
+
 ### What the contract costs, and what is left
 
 Rollout and training must give the same bits per token, so the reduction order over the keys may
@@ -269,13 +293,10 @@ depend on nothing but the token's own keys. That rules out the main tricks of th
 
 The remaining gaps, and what each would take:
 
-- **Small-batch decode.** Each split program walks its segment's 16 tiles in order, and their
-  dependent page and K / V loads set the time (TRITON B 1 at 4096 keys: split kernel ~23 us, merge
-  ~2 us; FLYDSL ~41 us over two launches). A shorter `SEGMENT_SIZE` halves the walk, but changes the
-  bits (set it the same in rollout and training) and costs elsewhere; 512 vs 1024 on MI355X, cold:
-  decode B <= 16 at 4096 keys 25.7 -> 17.3 us (TRITON) and 40.9 -> 26.9 us (FLYDSL) at Llama-3 8B
-  TP 4, 19.2 -> 14.2 us (TRITON) at gpt-oss-120b TP 8; decode B 256 +4-7% (TRITON); prefill chunk
-  2048 at 16384 keys +30-43%; training forward + backward +1.5-4% (TRITON), +1% (FLYDSL).
+- **Small-batch decode.** Each split program walks its segment's 16 tiles in order, and the
+  per-tile chain sets the time, not memory (warm caches change it little; TRITON B 1 at 4096 keys:
+  split kernel ~23 us, merge ~2 us; FLYDSL ~41 us over two launches). A shorter segment halves the
+  walk; see [Trade-off: SEGMENT_SIZE=512](#trade-off-segment_size512).
 - **Prefill, per tile.** Short chunks are split across programs (below one fused program per CU, no
   window, at most 8 query heads). At full occupancy the TRITON loop is bound by softmax VALU work;
   closing it needs per-wave control Triton does not expose (a Gluon forward).
