@@ -50,6 +50,11 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 ### Performance
 
+- BF16 grouped GEMM on MI355X: the expert weight gradient added into an fp32 `main_grad` (beta=1, Megatron's
+  wgrad accumulation fusion) runs on a spill-free 128x128 tile with two CTAs per CU instead of the
+  overwrite tile, which spilled and ran its read-modify-write after the K loop: 0.67-0.79 of the bf16
+  wgrad plus `main_grad.add_` at Mistral Large 4's expert shapes (0.85-0.90 before), 0.90-0.99 at
+  GPT-OSS-120B's, with bitwise the same results.
 - MXFP8 GEMM on MI455X: the A operand is read in 16x16 blocks, like B. On the Muse Spark shapes the
   24 dense linears take 10.6% less time and the routed experts' forward / dgrad / wgrad 7.7% less
   under uniform and 10.3% less under skewed routing, with bitwise the same results

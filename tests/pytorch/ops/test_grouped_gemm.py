@@ -14,7 +14,11 @@ from primus_turbo.pytorch.core.backend import (
     GlobalBackendManager,
     PrecisionType,
 )
-from primus_turbo.pytorch.core.utils import get_device_compute_capability
+from primus_turbo.pytorch.core.utils import (
+    get_device_compute_capability,
+    get_num_cus,
+    is_gfx950,
+)
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
     grouped_gemm_variable_k_impl,
 )
@@ -755,9 +759,9 @@ def test_grouped_gemm_variable_k_triton_accumulate_partial_n_tile(OUT_M, OUT_N, 
     torch.testing.assert_close(out, previous + wgrad, rtol=1e-4, atol=1e-3)
 
 
-# beta=1 on the whole GPU: into an fp32 out on gfx950 it runs its own tile, two CTAs per CU
-# (_get_gg_bf16_vk_accum_launch). An MoE wgrad shape with a partial last N tile and an empty group, into an
-# fp32 main_grad and a bf16 one.
+# beta=1 on the whole GPU, static and work-stealing, at an MoE wgrad shape with a partial last N tile and an
+# empty group, into an fp32 main_grad and a bf16 one. On gfx950 the fp32 static case runs the two-CTA launch
+# (asserted below); the others, and every case on other archs, run the overwrite tile.
 @pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("work_steal", [False, True], ids=["static", "work_steal"])
 def test_grouped_gemm_variable_k_triton_accumulate_full_grid(out_dtype, work_steal):
@@ -783,6 +787,11 @@ def test_grouped_gemm_variable_k_triton_accumulate_full_grid(out_dtype, work_ste
             for g in range(B)
         ]
     )
+
+    cus = get_num_cus()
+    two_ctas = gg_kernel._get_gg_bf16_vk_accum_launch(cus, cus, out_dtype, work_steal)
+    if is_gfx950() and out_dtype == torch.float32 and not work_steal:
+        assert two_ctas is not None and two_ctas[-1] == 2 * cus
 
     out = previous.clone()
     grouped_gemm_variable_k_triton_kernel(lhs, rhs, group_offs, work_steal=work_steal, beta=1.0, out=out)
@@ -824,18 +833,22 @@ def test_grouped_gemm_variable_k_triton_accumulate_matches_overwrite_bitwise(num
 def vk_accum_launch(monkeypatch):
     from primus_turbo.triton.grouped_gemm import grouped_gemm_kernel as gg_kernel
 
-    def launch(gfx950, num_sms, device_num_cus=256, out_dtype=torch.float32):
+    def launch(gfx950, num_sms, device_num_cus=256, out_dtype=torch.float32, work_steal=False):
         monkeypatch.setattr(gg_kernel, "is_gfx950", lambda: gfx950)
-        return gg_kernel._get_gg_bf16_vk_accum_launch(num_sms, device_num_cus, out_dtype)
+        return gg_kernel._get_gg_bf16_vk_accum_launch(num_sms, device_num_cus, out_dtype, work_steal)
 
     return launch
 
 
 def test_variable_k_accumulate_launch_gfx950(vk_accum_launch):
-    # The whole GPU: 128x128x64 on 4 warps, waves_per_eu=2, two CTAs per CU.
-    assert vk_accum_launch(True, 256) == (128, 128, 64, 4, 2, 2, 512)
-    # A grid capped with num_cu keeps one CTA per CU, on the spill-free 256x128 tile.
-    assert vk_accum_launch(True, 64) == (256, 128, 64, 8, 2, 0, 64)
+    # The whole GPU: two CTAs per CU, on a tile that leaves room for them (at most 128x128 on 4 warps).
+    bm, bn, _, warps, _, waves_per_eu, grid = vk_accum_launch(True, 256)
+    assert grid == 512 and waves_per_eu == 2 and bm * bn <= 128 * 128 and warps <= 4
+    # Any cap below the device's CUs, even by one, keeps one CTA per CU: the grid stays within the cap.
+    for num_sms in (255, 64):
+        assert vk_accum_launch(True, num_sms)[-1] == num_sms
+    # A cap at or above the device's CUs is the whole GPU.
+    assert vk_accum_launch(True, 300)[-1] == 600
 
 
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
@@ -844,8 +857,9 @@ def test_variable_k_accumulate_launch_16bit_out(vk_accum_launch, out_dtype):
     assert vk_accum_launch(True, 256, out_dtype=out_dtype) is None
 
 
-def test_variable_k_accumulate_launch_other_archs(vk_accum_launch):
-    # Other archs keep the overwrite config for beta=1.
+def test_variable_k_accumulate_launch_keeps_work_stealing_and_other_archs(vk_accum_launch):
+    # The work-stealing schedule and other archs keep the overwrite config for beta=1.
+    assert vk_accum_launch(True, 256, work_steal=True) is None
     assert vk_accum_launch(False, 304, 304) is None
 
 
