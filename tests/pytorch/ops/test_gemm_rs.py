@@ -301,7 +301,9 @@ def test_gemm_rs(world_size):
         __file__,
         "--quick",
     ]
-    result = subprocess.run(cmd, cwd=repo_root, env={**os.environ, "PYTHONPATH": repo_root}, timeout=1800)
+    from tests.pytorch.test_utils import child_process_env
+
+    result = subprocess.run(cmd, cwd=repo_root, env=child_process_env(), timeout=1800)
     assert result.returncode == 0
 
 
