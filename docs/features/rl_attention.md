@@ -136,6 +136,14 @@ MI355X (Llama-3 8B heads, graph captured at `max_seqlen_k` = 128k vs at the real
 `bench_rl_attention.py --phase decode-graph`): FLYDSL within 1 %, TRITON within 16 % (empty
 programs) at 4k context.
 
+### torch.compile
+
+`rl_paged_attention_func` (with or without `out=` and a mask built in the graph),
+`rl_flash_attn_varlen_func` / `rl_flash_attn_func` (forward and backward) and `create_block_mask`
+trace under `torch.compile(fullgraph=True)` without graph breaks and give the eager bits, and the
+compiled decode captures in a HIP graph. The kernels are custom ops; a sequence-position mask is one
+Triton launch.
+
 ### Tuning the schedule
 
 The defaults are measured on MI355X for common model shapes. For other shapes, tune the schedule
@@ -234,7 +242,7 @@ D 128) unless noted.
 
 | Case | Reference | TRITON | FLYDSL |
 |---|---|---|---|
-| Decode B 1, 4096 keys, page 64 / 128 | aiter ~7 us | ~50 / ~25 us | ~42 / ~42 us |
+| Decode B 1, 4096 keys, page 64 / 128 | aiter ~7 us | ~26 / ~25 us | ~41 / ~41 us |
 | Decode B 24, 10000 keys | aiter 48 us | 57 us | 56 us |
 | Prefill chunk 2048 ending at 32768 keys | aiter 302 us | 515 us | 690 us |
 | Prefill chunk 8192 ending at 32768 keys | aiter 1020 us | 1498 us | 1629 us |
@@ -261,9 +269,13 @@ depend on nothing but the token's own keys. That rules out the main tricks of th
 
 The remaining gaps, and what each would take:
 
-- **Small-batch decode.** TRITON with 64-key pages is 2x its 128-key time, a compiled-schedule
-  effect (a different loop structure ran B 1 at 32 us instead of 50). FLYDSL's ~42 us is its two
-  launches. Below that: per-tile latency over 16 serial tiles.
+- **Small-batch decode.** Each split program walks its segment's 16 tiles in order, and their
+  dependent page and K / V loads set the time (TRITON B 1 at 4096 keys: split kernel ~23 us, merge
+  ~2 us; FLYDSL ~41 us over two launches). A shorter `SEGMENT_SIZE` halves the walk, but changes the
+  bits (set it the same in rollout and training) and costs elsewhere; 512 vs 1024 on MI355X, cold:
+  decode B <= 16 at 4096 keys 25.7 -> 17.3 us (TRITON) and 40.9 -> 26.9 us (FLYDSL) at Llama-3 8B
+  TP 4, 19.2 -> 14.2 us (TRITON) at gpt-oss-120b TP 8; decode B 256 +4-7% (TRITON); prefill chunk
+  2048 at 16384 keys +30-43%; training forward + backward +1.5-4% (TRITON), +1% (FLYDSL).
 - **Prefill, per tile.** Short chunks are split across programs (below one fused program per CU, no
   window, at most 8 query heads). At full occupancy the TRITON loop is bound by softmax VALU work;
   closing it needs per-wave control Triton does not expose (a Gluon forward).
