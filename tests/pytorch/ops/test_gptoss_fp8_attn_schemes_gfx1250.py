@@ -109,9 +109,10 @@ def _rel(x, y):
 
 # ------------------------------------------------------------------ plain
 @pytest.mark.parametrize("win", [-1, 128])
-def test_plain_equals_original_kernels(mod_state, win):
+@pytest.mark.parametrize("dq8", [False, True])
+def test_plain_equals_original_kernels(mod_state, win, dq8):
     q, k, v, do, sink = _inputs(512)
-    fa.SCH, fa.DS_ROW = 0, False
+    fa.SCH, fa.DS_ROW, fa.DELTA_DO8 = 0, False, dq8
     fa.LEGACY = True
     ref = _run(q, k, v, do, sink, win)
     fa.LEGACY = False
@@ -125,7 +126,7 @@ def test_ds_row_scale_accuracy(mod_state, win):
     every head and dK at least as accurate, and dQ of the small-dO heads (dS far below the tensor amax) much better."""
     q, k, v, do, sink = _inputs(1024, spread=True)
     r64 = _ref(q, k, v, do, sink, win)
-    fa.SCH = 0
+    fa.SCH, fa.DELTA_DO8 = 0, False   # the bars were set on the bf16 dO's delta
     err, dqh = {}, {}
     for ds_row in (False, True):
         fa.DS_ROW = ds_row
@@ -173,6 +174,18 @@ def _sharp_inputs(S, means, seed=0):
         do = do + 2.0 * torch.randn((1, 1, 1, D), device="cuda", generator=g)
     sink = torch.randn((H,), device="cuda", generator=g)
     return [x.bfloat16() for x in (q, k, v, do * 1e-3)] + [sink.float()]
+
+
+@pytest.mark.parametrize("env,want", [(None, True), ("1", True), ("0", False)])
+def test_delta_do8_default_on(env, want):
+    """dS's delta of dO8 is the default; A4_DELTA_DO8=0 restores the bf16 dO's delta."""
+    e = {k: v for k, v in os.environ.items() if k != "A4_DELTA_DO8"}
+    if env is not None:
+        e["A4_DELTA_DO8"] = env
+    code = "from primus_turbo.triton.attention import gptoss_sink_attn_fp8 as fa; print(fa.DELTA_DO8)"
+    p = subprocess.run([sys.executable, "-c", code], env=e, capture_output=True, text=True, timeout=600)
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.strip().splitlines()[-1] == str(want)
 
 
 @pytest.mark.parametrize("win", [-1, 128])

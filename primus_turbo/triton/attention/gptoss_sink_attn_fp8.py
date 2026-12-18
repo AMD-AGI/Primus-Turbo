@@ -16,10 +16,10 @@ scales; a layer's first step takes current-scaling amax passes):
   * Q: the forward kernel reads the bf16 Q, casts it and writes the FP8 copy the backward reads.
   * K, V: one quantize pass (_kv_quant_kernel; GPTOSS_FP8_ATTN_KV_DELAYED=0: current scaling, amax + quant passes).
   * dO: the backward preprocess (with delta = rowsum(O dO) from the bf16 O / dO, and the sink gradient).
-    A4_DELTA_DO8=1 (default off): dS's delta = rowsum(O deq(dO8)) of the dequantized dO8, the dO the dP = dO8 V8^T
-    products take, so dS = P (dP - delta) cancels consistently when one key dominates a row (with the bf16 dO, the dO
-    cast error is left in dP - delta, and dQ / dK of near one-hot rows become cast noise). The sink gradient
-    (-sum exp(sink - lse) delta: no dP term to cancel) keeps the bf16 delta.
+    dS's delta = rowsum(O deq(dO8)) of the dequantized dO8 (default; A4_DELTA_DO8=0: of the bf16 dO, as before), the
+    dO the dP = dO8 V8^T products take, so dS = P (dP - delta) cancels consistently when one key dominates a row (with
+    the bf16 dO, the dO cast error is left in dP - delta, and dQ / dK of near one-hot rows become cast noise). The sink
+    gradient (-sum exp(sink - lse) delta: no dP term to cancel) keeps the bf16 delta.
   * P: in [0, 1]; computed pre-multiplied by 2^8 (folded into the exp2 offset: free) and cast to e4m3; 2^-8 is folded
     back in the fp32 epilogue.
   * dS: 2x headroom (GPTOSS_FP8_ATTN_DS_MARGIN), amax recorded by the dQ kernel. The first step uses the bound
@@ -100,8 +100,8 @@ def _wpe(kind, win):
 QK_BF16 = os.environ.get("GPTOSS_FP8_ATTN_QK_BF16", "0") == "1"
 SUM_DOT = os.environ.get("GPTOSS_FP8_ATTN_SUM_DOT", "1") == "1"
 KV_DELAYED = os.environ.get("GPTOSS_FP8_ATTN_KV_DELAYED", "1") == "1"
-# delta of the dequantized dO8 (the dP products' dO) instead of the bf16 dO (module doc: dO)
-DELTA_DO8 = os.environ.get("A4_DELTA_DO8", "0") == "1"
+# dS's delta of the dequantized dO8 (the dP products' dO), default; A4_DELTA_DO8=0: of the bf16 dO (module doc: dO)
+DELTA_DO8 = os.environ.get("A4_DELTA_DO8", "1") != "0"
 ONE_LOAD_DKDV = os.environ.get("GPTOSS_FP8_ATTN_ONE_LOAD_DKDV", "0") == "1"
 ONE_LOAD_DQ = os.environ.get("GPTOSS_FP8_ATTN_ONE_LOAD_DQ", "0") == "1"
 PRE_BM = int(os.environ.get("GPTOSS_FP8_ATTN_PRE_BM", "128"))
