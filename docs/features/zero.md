@@ -111,12 +111,15 @@ active queues, queues per engine, watchdog) in [env.md](../env.md).
 
 ### Performance against DeepEP
 
-4x MI455X (gfx1250), EP4, hidden 7168, 256 experts, top-8, bf16, uniform routing,
-`HSA_ENABLE_SDMA=0`; `benchmark/ops/training/bench_zero_ep_dispatch.py`, µs per op, the rank max of the
-mean over 100 iterations. Both sides end at the expert-contiguous grouped-GEMM operand: ZeroEP is
-`dispatch` + `wait` (16 queues, the permute fused into the wait), DeepEP is
-`DeepEPTokenDispatcher.token_dispatch` with its defaults (dispatch + permute, a host sync for the
-counts).
+Hidden 7168, 256 experts, top-8, bf16, uniform routing, `HSA_ENABLE_SDMA=0`;
+`benchmark/ops/training/bench_zero_ep_dispatch.py`, µs per op, the rank max of the mean over 100
+iterations. Both sides end at the expert-contiguous grouped-GEMM operand: ZeroEP is `dispatch` + `wait`
+(the permute fused into the wait), DeepEP is `DeepEPTokenDispatcher.token_dispatch` with its defaults
+(dispatch + permute, a host sync for the counts).
+
+#### MI455X (gfx1250)
+
+4x MI455X, EP4, ZeroEP on 16 queues.
 
 | Tokens per rank | ZeroEP dispatch | DeepEP dispatch | Speedup |
 | ---: | ---: | ---: | ---: |
@@ -141,12 +144,75 @@ dispatch, not overlap. ZeroEP's dispatch + combine round trip is 168.9 / 236.4 /
 1024 / 2048 / 4096 / 8192 tokens (the benchmark has no DeepEP combine). The rows move on the copy
 engines, but the wait and combine kernels occupy the GPU while they run.
 
+#### MI355X (gfx950)
+
+8x MI355X in one xGMI hive, ZeroEP on one queue per peer link (the gfx950 default of `ZeroEPPool`;
+`--queues 1` in the benchmark). The queue of a link is on the SDMA engine KFD recommends for it, so the
+rows to one peer move on one engine; only the even engines are used (a doorbell rung from a kernel does
+not start a queue on an odd one).
+
+| Ranks | Tokens per rank | ZeroEP dispatch | DeepEP dispatch | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 1024 | 203.6 | 468.0 | 2.30x |
+| 8 | 2048 | 380.9 | 749.3 | 1.97x |
+| 8 | 4096 | 706.1 | 1359.0 | 1.92x |
+| 8 | 8192 | 1357.6 | 2489.5 | 1.83x |
+| 4 | 1024 | 252.7 | 550.1 | 2.18x |
+| 4 | 2048 | 479.1 | 848.5 | 1.77x |
+| 4 | 4096 | 924.9 | 1474.2 | 1.59x |
+| 4 | 8192 | 1812.5 | 2677.9 | 1.48x |
+
+Dispatch followed by the expert grouped GEMM on one stream, as above:
+
+| Ranks | Tokens per rank | GEMM alone | ZeroEP + GEMM | DeepEP + GEMM |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 1024 | 876 | 1054 | 1355 |
+| 8 | 2048 | 1262 | 1544 | 2044 |
+| 8 | 4096 | 2112 | 2588 | 3567 |
+| 8 | 8192 | 3768 | 4544 | 6580 |
+| 4 | 1024 | 1001 | 1142 | 1554 |
+| 4 | 2048 | 1439 | 1645 | 2282 |
+| 4 | 4096 | 2408 | 2805 | 3966 |
+| 4 | 8192 | 4130 | 4908 | 7098 |
+
+With one engine per link the dispatch time grows with the rows, so the lead over DeepEP narrows as the
+tokens grow, but beside the GEMM ZeroEP adds a quarter to a third of what DeepEP adds (776 against
+2812 µs at 8 ranks and 8192 tokens). More queues per link do not help: 2 or 4 make the dispatch alone
+20-30% slower and the step with the GEMM 1-2% faster.
+
+DeepEP's dispatch and combine against ZeroEP's round trip, measured outside the benchmark script (the
+same shapes, `token_dispatch` then `token_combine`, each step finished before the next) with DeepEP's
+CU count swept (`deepep_num_use_cu`: 16, 32, 64, 96, 128). At 8 ranks 128 CUs are best (10-15% over the
+default 32); at 4 ranks 32 and above are within 2% of each other. 192 and 256 CUs fault at 8 ranks. The
+table has DeepEP at 128 CUs for 8 ranks and at 64 for 4.
+
+| Ranks | Tokens per rank | ZeroEP dispatch | DeepEP dispatch | ZeroEP round trip | DeepEP round trip |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 1024 | 238.4 | 416.9 | 476.0 | 731.1 |
+| 8 | 2048 | 409.5 | 660.5 | 824.0 | 1239.8 |
+| 8 | 4096 | 742.7 | 1156.1 | 1509.1 | 2203.9 |
+| 8 | 8192 | 1401.7 | 2134.7 | 2858.9 | 4165.6 |
+| 4 | 1024 | 291.7 | 542.8 | 567.3 | 884.2 |
+| 4 | 2048 | 518.3 | 846.8 | 1025.2 | 1483.6 |
+| 4 | 4096 | 965.0 | 1444.9 | 1933.2 | 2662.4 |
+| 4 | 8192 | 1858.0 | 2653.2 | 3751.5 | 5015.5 |
+
+Against the tuned DeepEP, ZeroEP's dispatch is 1.4-1.9x and its round trip 1.3-1.6x faster.
+
+Memory: a pool for 8192 tokens holds 6296 MiB per rank at 8 ranks and 4492 MiB at 4, most of it from
+its creation on. On gfx950 DeepEP runs its v1 backend, whose channel buffers are small and grow with the
+CU count, not the tokens: after a round trip at 8192 tokens a rank's device memory has grown by 9072 MiB
+with ZeroEP and by 3972 MiB (32 CUs) or 5508 MiB (128 CUs) with DeepEP at 8 ranks, by 6796 MiB against
+2202 / 2970 MiB at 4. (On gfx1250 DeepEP's v2 backend reserves the whole batch, as ZeroEP does.)
+
 ### Tests and benchmarks
 
 ```bash
 HSA_ENABLE_SDMA=0 pytest tests/pytorch/ops/test_zero_ep_dispatch.py \
     tests/pytorch/modules/test_zero_ep_token_dispatcher.py
 HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 4 benchmark/ops/training/bench_zero_ep_dispatch.py
+# gfx950: queues are per peer link
+HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 8 benchmark/ops/training/bench_zero_ep_dispatch.py --queues 1
 ```
 
 ## Zero collectives
