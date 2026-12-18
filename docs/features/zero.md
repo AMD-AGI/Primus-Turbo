@@ -205,6 +205,24 @@ CU count, not the tokens: after a round trip at 8192 tokens a rank's device memo
 with ZeroEP and by 3972 MiB (32 CUs) or 5508 MiB (128 CUs) with DeepEP at 8 ranks, by 6796 MiB against
 2202 / 2970 MiB at 4. (On gfx1250 DeepEP's v2 backend reserves the whole batch, as ZeroEP does.)
 
+End to end, DeepSeek-V3 training in Primus (4 layers, EP8, sequence 4096 x micro-batch 2 = 8192 tokens
+per rank, bf16, Turbo grouped GEMM for the experts), ms per iteration, the median from iteration 11 of
+60. ZeroEP runs through Primus' `use_turbo_zero_ep` (branch `feature/xiaoming/zero-ep-e2e`, not in
+Primus main yet) with `--turbo_zero_ep_num_queues 1`; the loss and gradient norms of the variants agree.
+
+| Token dispatcher | No shared expert, forced uniform routing (two runs) | With the shared expert | The router's decisions |
+| --- | ---: | ---: | ---: |
+| all-to-all | 410.4 / 410.6 | 423.3 | |
+| DeepEP, 32 CUs | 385.6 / 384.2 | | |
+| DeepEP, 128 CUs | 378.8 / 380.0 | 391.9 | 387.8 |
+| ZeroEP | 370.2 / 372.6 | 386.4 | 380.6 |
+| ZeroEP, `--moe_shared_expert_overlap` | | 381.9 | |
+| MegaMoE | 346.8 / 332.9 | | |
+
+ZeroEP is about 2% faster than the tuned DeepEP and 10% faster than all-to-all: dispatch and combine are
+a small part of an iteration of this model. MegaMoE stays the fastest on MI355X. A rank holds 137.2 GB
+with ZeroEP, 134.2 GB with DeepEP at 128 CUs and 141.1 GB with all-to-all.
+
 ### Tests and benchmarks
 
 ```bash
