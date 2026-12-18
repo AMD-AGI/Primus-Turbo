@@ -21,6 +21,8 @@ ranks exchange tokens through is allocated and cached by the ops; the caller doe
 | BF16: `fused_mega_moe`, `fused_mega_moe_stage1` / `_stage2` | — | ✅ (tested at EP8) | ✅ (tested at EP1 / EP2 / EP4) |
 | MXFP8: `fused_mega_moe_fp8_stage1` / `_stage2` | — | ✅ (tested at EP8) | ✅ (tested at EP1) |
 | `fuse_wgrad_accum_pattern="megatron"` (staged ops) | — | ignored | ✅ (BF16 and MXFP8) |
+| Weight segments (BF16 staged ops, `w1` / `w2` as a list) | — | — | ✅ (tested at EP1 / EP4) |
+| In-kernel expert balance (BF16 `fused_mega_moe`, `balance=`) | — | — | ✅ (tested at EP2 / EP4) |
 
 Intranode EP only: the GPUs of one host. On MI455X, a Helios rack connects its 72 GPUs in one
 scale-up domain, so expert parallelism seldom has to leave the rack; MegaMoE covers only the GPUs of
@@ -103,6 +105,53 @@ Megatron DDP's hook skips its own add. A weight keeps the ordinary gradient when
 not a contiguous bf16 tensor of the weight's shape, or when the weight's shape is not a whole number
 of the wgrad's output tiles. The MXFP8 staged ops take the option the same way on MI455X. On MI355X
 the option is accepted and has no effect.
+
+### Weight segments
+
+On MI455X `fused_mega_moe_stage1` / `fused_mega_moe_stage2` also take `w1` / `w2` as a list of up to
+four tensors holding consecutive experts, for example this rank's own experts and the weight slots
+of the in-kernel expert balance: each rank then serves `sum(G_s)` experts, read in place, with no copy
+into one tensor. Every segment gets its own gradient; with `fuse_wgrad_accum_pattern="megatron"` the
+wgrad goes into each segment's own `main_grad` when every segment's can take it, otherwise all of
+them get ordinary gradients. The symmetric buffer is keyed on the expert count, so pass the same
+segments (an empty slot is fine) in every call of a layer. A wgrad added into the segments'
+`main_grad` runs the Mega variable-K kernel, not the shared grouped variable-K kernel.
+
+### In-kernel expert balance
+
+With skewed routing the busiest rank sets the layer's time. On MI455X `fused_mega_moe` takes
+`balance=BalanceConfig(layer, slots, max_lend=8, min_gain_permille=100)`: each rank keeps `slots`
+weight slots, and the busiest ranks lend up to `max_lend` of their hot experts to ranks with spare
+time, inside the Mega MoE launch (no extra all-to-all).
+
+```python
+from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import advance_weight_generation
+from primus_turbo.pytorch.ops.moe.fused_mega_moe import BalanceConfig, fused_mega_moe
+
+cfg = BalanceConfig(layer=layer_number, slots=4)        # layer: same on every rank, distinct per MoE layer
+for mb, (x, idx, w) in enumerate(micro_batches):
+    y = fused_mega_moe(group, x, idx, w, w1, w2, balance=cfg, gather=(mb == len(micro_batches) - 1))
+    y.backward(dy)
+optimizer.step()
+advance_weight_generation()                             # once per optimizer step: new weights, new plan
+```
+
+- `advance_weight_generation()` is the step hook the MXFP8 weight cache already uses; the balance
+  takes its generation number from it. `gather_balance_grads` is imported from the same module as
+  `fused_mega_moe`.
+- A device planner reads every rank's expert counts and plans once per weight generation, on the
+  first micro-batch after `advance_weight_generation()`; later micro-batches of the step split their
+  rows by that plan, so the lent weights are pushed once per step.
+- A plan is kept only if it lowers the busiest rank by at least `min_gain_permille` thousandths of
+  the mean rank load (default 100, i.e. 10%); otherwise the layer lends nothing and runs as without
+  balance. Lending costs a weight push, a slot wgrad and a gradient gather per layer, which a smaller
+  gain does not pay back. `min_gain_permille=0` lends whenever the busiest rank goes down at all.
+- The borrower computes a lent expert's wgrad into fp32 gradient slots; they go back into the owner's
+  `main_grad` (or `.grad`) on the device in the backward of the micro-batch passed `gather=True`, or
+  at `gather_balance_grads()` for callers that cannot mark the last micro-batch. Every layer must be
+  gathered before the next `advance_weight_generation()`.
+- The outputs and gradients match the unbalanced op within its own rounding (the wgrad of a lent
+  expert is summed in another order).
 
 ### Buffers
 
@@ -219,6 +268,14 @@ Source: [#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582), Primus-Turbo `
     raises `ValueError`.
 - MXFP8: staged ops only; `advance_weight_generation()` must be called once per
   optimizer step, and a forward can be backpropagated only once (no `retain_graph`).
+- Weight segments: BF16 staged ops on MI455X only, without expert biases; `fused_mega_moe` takes one
+  tensor per weight.
+- In-kernel expert balance: BF16 `fused_mega_moe` on MI455X only (not the staged or MXFP8 ops, no
+  expert biases, one tensor per weight); at most 8 ranks and 512 experts per EP group; the forward and
+  the backward of a micro-batch run in the same weight generation.
+- The expert wgrads are not bitwise reproducible across runs: a pool block's rows land in the order
+  the dispatch workgroups claim them, so the wgrad sums them in another order (a few elements a bf16
+  rounding apart). The outputs and the input gradients are.
 - `fuse_wgrad_accum_pattern="megatron"` follows Megatron DDP's `main_grad` contract, which clears
   `grad_added_to_main_grad` once per step. Do not use it under Megatron-FSDP, which clears the flag
   before every backward and may overwrite or swap `main_grad`.

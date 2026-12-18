@@ -25,6 +25,7 @@ Shared tile helpers and the dense / non-gather variable-K path stay in
 from __future__ import annotations
 
 import functools
+from collections.abc import Sequence
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -61,6 +62,12 @@ from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
     _xcd_band_remap,
     build_expert_table,
     check_prebuilt,
+)
+from primus_turbo.flydsl.mega.gfx1250.prims import _segments
+from primus_turbo.flydsl.utils.buffer_ops import (
+    buffer_load,
+    buffer_store,
+    create_buffer_resource_from_addr,
 )
 
 # ---------------------------------------------------------------------------
@@ -135,6 +142,14 @@ def _launch_grouped_bf16_variable_k(
     stream: fx.Stream,
     i32_n: fx.Int32,
     i32_k: fx.Int32,
+    # Output segments 1..3 (see `_segments`): first group, and the offset in C elements added to that
+    # group's span. Runtime so that a new segment address does not compile a new kernel.
+    seg_first1: fx.Int32,
+    seg_first2: fx.Int32,
+    seg_first3: fx.Int32,
+    seg_delta1: fx.Int64,
+    seg_delta2: fx.Int64,
+    seg_delta3: fx.Int64,
     G: Constexpr[int],
     N_BLOCKS_N: Constexpr[int],
     N_BLOCKS_K: Constexpr[int],
@@ -221,6 +236,13 @@ def _launch_grouped_bf16_variable_k(
     # accumulators to the operand dtype first and then add, which reproduces that separate path bit
     # for bit (the entry's `_round_first` test hook).
     accum: Constexpr[int] = 0,
+    # 1 = one output tensor; the segment arguments above are then never read.
+    n_segs: Constexpr[int] = 1,
+    # 1 = store the fp32 accumulators into an fp32 ``arg_c``. 0 (the default) does not trace that
+    # store, so the bf16 epilogue below is the shipped specialization.
+    c_fp32: Constexpr[int] = 0,
+    # With ``c_fp32``: 0 overwrites, 1 adds the old fp32 value. Ignored when ``c_fp32`` is 0.
+    c_beta: Constexpr[int] = 0,
 ):
     """``out[g][n, k] = sum_{m in g} A[m, n] * B[m, k]`` (``+=`` with ``accum``).
 
@@ -354,6 +376,12 @@ def _launch_grouped_bf16_variable_k(
         arg_ridx: fx.Pointer,
         i32_n: fx.Int32,
         i32_k: fx.Int32,
+        seg_first1: fx.Int32,
+        seg_first2: fx.Int32,
+        seg_first3: fx.Int32,
+        seg_delta1: fx.Int64,
+        seg_delta2: fx.Int64,
+        seg_delta3: fx.Int64,
     ):
         if const_expr(wmma_b2b):
             rocdl.disable_xdl_arb_stall()
@@ -367,6 +395,20 @@ def _launch_grouped_bf16_variable_k(
         # C's row stride normally IS OUT_N, which is also `b`'s. `out_ldc` separates
         # them; see the parameter comment for why and for the bounds obligation.
         ldc64 = fx.Int64(out_ldc) if const_expr(out_ldc) else fx.Int64(i32_k)
+
+        def _c_grp(g):
+            # Offset in C elements of expert g's output from `arg_c`. g is workgroup-uniform, so the
+            # segment pick stays scalar.
+            off = fx.Int64(g) * fx.Int64(C_GRP_ELEMS)
+            if const_expr(n_segs > 1):
+                gi = fx.Int32(g)
+                delta = (gi >= seg_first1).select(seg_delta1, fx.Int64(0))
+                if const_expr(n_segs > 2):
+                    delta = (gi >= seg_first2).select(seg_delta2, delta)
+                if const_expr(n_segs > 3):
+                    delta = (gi >= seg_first3).select(seg_delta3, delta)
+                off = off + delta
+            return off
 
         tid = fx.Int32(fx.thread_idx.x)
         wave = rocdl.readfirstlane(T.i32, tid // WAVE)
@@ -511,9 +553,7 @@ def _launch_grouped_bf16_variable_k(
                     """
                     if wave == num_waves - 1:
                         c_off_b = (
-                            fx.Int64(g_idx) * fx.Int64(C_GRP_ELEMS)
-                            + fx.Int64(blk_n + row0) * ldc64
-                            + fx.Int64(blk_k)
+                            _c_grp(g_idx) + fx.Int64(blk_n + row0) * ldc64 + fx.Int64(blk_k)
                         ) * fx.Int64(EB)
                         gt = _gv(gC8_base, c_off_b, (rows, tile_n * EB), (ldc_b, 1))
                         atom = _tdm(gt, fx.Int32(rows), fx.Int32(tile_n * EB), ldc_b, tile_n * EB)
@@ -975,78 +1015,109 @@ def _launch_grouped_bf16_variable_k(
                         rocdl.sched_barrier(0)
                     rocdl.s_wait_dscnt(0)
                     gpu.barrier()
+            # FP32 overwrite / accumulate. Traced only for c_fp32=1. A masked-off element is
+            # redirected past the buffer, and the descriptor stops at the end of this expert,
+            # so a partial tile cannot publish the next tile's columns or the next expert.
+            if const_expr(c_fp32):
+                origin = fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, arg_c))) + (
+                    _c_grp(g_idx) + fx.Int64(blk_n) * ldc64 + fx.Int64(blk_k)
+                ) * fx.Int64(4)
+                covered = n_valid * i32_k - blk_k
+                covered = (covered > fx.Int32(0)).select(covered, fx.Int32(0))
+                if const_expr(c_beta):
+                    # an empty group adds nothing: no old-value read, no store
+                    covered = (m_len > fx.Int32(0)).select(covered, fx.Int32(0))
+                c_res = create_buffer_resource_from_addr(origin, num_records_bytes=covered * fx.Int32(4))
+                for wm in range_constexpr(wmma_m_rep):
+                    row_rel = wmb + wm * WMMA_M + lane16
+                    in_row = row_rel < n_valid
+                    for wn in range_constexpr(wmma_n_rep):
+                        col_rel = wnb + wn * WMMA_N + kgrp * 8
+                        acc = accs[wm * wmma_n_rep + wn]
+                        for t in range_constexpr(8):
+                            col = col_rel + fx.Int32(t)
+                            mask = in_row.select(col < k_valid, in_row)
+                            off = row_rel * i32_k + col
+                            elem = ArithValue(_llvm.extractelement(acc.ir_value(), _raw(fx.Int32(t))))
+                            if const_expr(c_beta):
+                                elem = elem + buffer_load(
+                                    c_res, off, vec_width=1, dtype=fx.Float32, mask=mask
+                                )
+                            buffer_store(elem, c_res, off, mask=mask)
             # read the old C, add and stage in one pass: into the other buffer (early load), or in
-            # place over the old C (split load: each lane overwrites the 16 bytes it read)
-            ONE_PASS = C_EARLY or C_SPLIT
-            if const_expr(ONE_PASS):
-                # Reads of the old C run one fragment row ahead of the add + stage that consume them,
-                # so their LDS latency overlaps the previous row's ALU work and stores.
-                olds = _load_old_c(0)
-            for wm in range_constexpr(wmma_m_rep):
-                row_rel = wmb + wm * WMMA_M + lane16
+            # place over the old C (split load: each lane overwrites the 16 bytes it read).
+            # Not traced when c_fp32 is 1, so the shipped bf16 specialization is this block alone.
+            if const_expr(not c_fp32):
+                ONE_PASS = C_EARLY or C_SPLIT
                 if const_expr(ONE_PASS):
-                    nxt = _load_old_c(wm + 1) if const_expr(wm + 1 < wmma_m_rep) else None
-                for wn in range_constexpr(wmma_n_rep):
-                    col_rel = wnb + wn * WMMA_N + kgrp * 8
+                    # Reads of the old C run one fragment row ahead of the add + stage that consume them,
+                    # so their LDS latency overlaps the previous row's ALU work and stores.
+                    olds = _load_old_c(0)
+                for wm in range_constexpr(wmma_m_rep):
+                    row_rel = wmb + wm * WMMA_M + lane16
                     if const_expr(ONE_PASS):
-                        _add_old_c(wm * wmma_n_rep + wn, olds[wn])
-                        h = accs[wm * wmma_n_rep + wn].to(elem_cls)
-                        if const_expr(C_SPLIT):
-                            st_addr = c_base + row_rel * fx.Int32(C_LDS_ROW) + col_rel * fx.Int32(EB)
+                        nxt = _load_old_c(wm + 1) if const_expr(wm + 1 < wmma_m_rep) else None
+                    for wn in range_constexpr(wmma_n_rep):
+                        col_rel = wnb + wn * WMMA_N + kgrp * 8
+                        if const_expr(ONE_PASS):
+                            _add_old_c(wm * wmma_n_rep + wn, olds[wn])
+                            h = accs[wm * wmma_n_rep + wn].to(elem_cls)
+                            if const_expr(C_SPLIT):
+                                st_addr = c_base + row_rel * fx.Int32(C_LDS_ROW) + col_rel * fx.Int32(EB)
+                            else:
+                                st_addr = stage_base + (row_rel * tile_n + col_rel) * EB
+                            st_ptr = _llvm.inttoptr(_PTR3, _raw(st_addr))
+                            _llvm.store(h.ir_value(), st_ptr, alignment=16)
                         else:
-                            st_addr = stage_base + (row_rel * tile_n + col_rel) * EB
-                        st_ptr = _llvm.inttoptr(_PTR3, _raw(st_addr))
-                        _llvm.store(h.ir_value(), st_ptr, alignment=16)
-                    else:
-                        h = accs[wm * wmma_n_rep + wn].to(elem_cls)
-                        fx.ptr_store(h.bitcast(fx.Int8), base_ptr + (row_rel * tile_n + col_rel) * EB)
-                if const_expr(ONE_PASS):
-                    olds = nxt
-                    rocdl.sched_barrier(0)  # two fragment rows of old-C reads live at most
-            gpu.barrier()
-            if const_expr(C_SPLIT):
-                # Each half from where it was staged. A TDM store does not apply the LDS row padding
-                # (a cooperative store's slices come out right on their first row only), so the
-                # padded rows are stored as global rows of C_LDS_ROW bytes whose dim-1 extent stops at
-                # the tile's tile_n * EB: the pad bytes fall outside it and are dropped, as the
-                # store side bounds addressing on dim 1 too (see below).
-                for hh in range_constexpr(2):
-                    c_off_b = (
-                        fx.Int64(g_idx) * fx.Int64(C_GRP_ELEMS)
-                        + fx.Int64(blk_n + hh * C_HALF) * ldc64
-                        + fx.Int64(blk_k)
-                    ) * fx.Int64(EB)
-                    gt_h = _gv(gC8_base, c_off_b, (C_HALF, C_LDS_ROW), (ldc_b, 1))
-                    atom_h = fx.rocdl.make_tdm_atom(
-                        gt_h,
-                        [n_valid - fx.Int32(hh * C_HALF), fx.Int32(tile_n * EB)],
-                        strides=[ldc_b, None],
+                            h = accs[wm * wmma_n_rep + wn].to(elem_cls)
+                            fx.ptr_store(h.bitcast(fx.Int8), base_ptr + (row_rel * tile_n + col_rel) * EB)
+                    if const_expr(ONE_PASS):
+                        olds = nxt
+                        rocdl.sched_barrier(0)  # two fragment rows of old-C reads live at most
+                gpu.barrier()
+                if const_expr(C_SPLIT):
+                    # Each half from where it was staged. A TDM store does not apply the LDS row padding
+                    # (a cooperative store's slices come out right on their first row only), so the
+                    # padded rows are stored as global rows of C_LDS_ROW bytes whose dim-1 extent stops at
+                    # the tile's tile_n * EB: the pad bytes fall outside it and are dropped, as the
+                    # store side bounds addressing on dim 1 too (see below).
+                    for hh in range_constexpr(2):
+                        c_off_b = (
+                            _c_grp(g_idx) + fx.Int64(blk_n + hh * C_HALF) * ldc64 + fx.Int64(blk_k)
+                        ) * fx.Int64(EB)
+                        gt_h = _gv(gC8_base, c_off_b, (C_HALF, C_LDS_ROW), (ldc_b, 1))
+                        atom_h = fx.rocdl.make_tdm_atom(
+                            gt_h,
+                            [n_valid - fx.Int32(hh * C_HALF), fx.Int32(tile_n * EB)],
+                            strides=[ldc_b, None],
+                            num_warps=num_waves,
+                            cache_modifier=tdm_store_cache,
+                            early_timeout=False,
+                        )
+                        src = fx.add_offset(base_ptr, _slot(K_TILES + hh) * PITCH)
+                        fx.copy(atom_h, _lv(src, (C_HALF, C_LDS_ROW), (C_LDS_ROW, 1)), gt_h)
+                else:
+                    c_off = _c_grp(g_idx) + fx.Int64(blk_n) * ldc64 + fx.Int64(blk_k)
+                    gtC = _gv(gC_base, c_off, (tile_m, tile_n), (tile_n, 1))
+                    # Store side: dim-0 bounds addressing and dim-1 bounds a store's addressing
+                    # too (sentinel-verified), so the backed-off rows written above are dropped
+                    # here rather than reaching memory.
+                    atomC = fx.rocdl.make_tdm_atom(
+                        gtC,
+                        [n_valid, k_valid],
+                        strides=[ldc64, None],
                         num_warps=num_waves,
                         cache_modifier=tdm_store_cache,
                         early_timeout=False,
                     )
-                    src = fx.add_offset(base_ptr, _slot(K_TILES + hh) * PITCH)
-                    fx.copy(atom_h, _lv(src, (C_HALF, C_LDS_ROW), (C_LDS_ROW, 1)), gt_h)
-            else:
-                c_off = fx.Int64(g_idx) * fx.Int64(C_GRP_ELEMS) + fx.Int64(blk_n) * ldc64 + fx.Int64(blk_k)
-                gtC = _gv(gC_base, c_off, (tile_m, tile_n), (tile_n, 1))
-                # Store side: dim-0 bounds addressing and dim-1 bounds a store's addressing
-                # too (sentinel-verified), so the backed-off rows written above are dropped
-                # here rather than reaching memory.
-                atomC = fx.rocdl.make_tdm_atom(
-                    gtC,
-                    [n_valid, k_valid],
-                    strides=[ldc64, None],
-                    num_warps=num_waves,
-                    cache_modifier=tdm_store_cache,
-                    early_timeout=False,
-                )
-                if const_expr(C_EARLY):
-                    c_stage = fx.add_offset(fx.recast_iter(elem_cls, base_ptr), stage_slot * (PITCH // EB))
-                else:
-                    c_stage = fx.recast_iter(elem_cls, base_ptr)
-                fx.copy(atomC, _lv(c_stage, (tile_m, tile_n), (tile_n, 1)), gtC)
-            tdm_ops.tensor_wait(0)
+                    if const_expr(C_EARLY):
+                        c_stage = fx.add_offset(
+                            fx.recast_iter(elem_cls, base_ptr), stage_slot * (PITCH // EB)
+                        )
+                    else:
+                        c_stage = fx.recast_iter(elem_cls, base_ptr)
+                    fx.copy(atomC, _lv(c_stage, (tile_m, tile_n), (tile_n, 1)), gtC)
+                tdm_ops.tensor_wait(0)
             # ⛔⛔ THE SEAM BARRIER. Without it the persistent path is NOT REENTRANT,
             # and the cost of that is a device reset:
             #
@@ -1078,9 +1149,21 @@ def _launch_grouped_bf16_variable_k(
         else:
             _one_output_tile(pid)
 
-    kernel_grouped_variable_k(arg_c, arg_a, arg_b, arg_etab, arg_ridx, i32_n, i32_k).launch(
-        grid=(PERSIST, 1, 1), block=(block, 1, 1), stream=stream
-    )
+    kernel_grouped_variable_k(
+        arg_c,
+        arg_a,
+        arg_b,
+        arg_etab,
+        arg_ridx,
+        i32_n,
+        i32_k,
+        seg_first1,
+        seg_first2,
+        seg_first3,
+        seg_delta1,
+        seg_delta2,
+        seg_delta3,
+    ).launch(grid=(PERSIST, 1, 1), block=(block, 1, 1), stream=stream)
 
 
 # The LLVM-level gfx1250 expert scheduler, NOT triton's
@@ -1092,10 +1175,10 @@ _launch_grouped_bf16_variable_k.compile_hints["llvm_options"] = {
     "amdgpu-expert-scheduling-mode": True,
 }
 
-# Slots 0-7 (five pointers, the stream, i32_n, i32_k) are the only runtime
-# arguments; the constexpr tail starts here. See `_nt_launch` for why the tail is
-# the right cache key.
-_VK_CONSTEXPR0 = 8
+# Slots 0-13 (five pointers, the stream, i32_n, i32_k, the six output-segment arguments) are the
+# only runtime arguments; the constexpr tail starts here. See `_nt_launch` for why the tail is the
+# right cache key.
+_VK_CONSTEXPR0 = 14
 
 _VK_COMPILED: dict = {}
 
@@ -1262,7 +1345,8 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
     # back removes one of the two builds. Provenance-checked -- a table from a
     # different call raises rather than silently computing the wrong thing.
     expert_table: torch.Tensor | None = None,
-    out: torch.Tensor | None = None,
+    # Or up to ``MAX_SEGMENTS`` output segments (see ``_segments``), e.g. each weight segment's main_grad.
+    out: torch.Tensor | Sequence[torch.Tensor] | None = None,
     # gfx950 parameters accepted for signature compatibility; see below.
     trans_c: bool = False,
     cap_cu: int = 0,
@@ -1294,6 +1378,11 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
     # Test hook for ``accumulate``: round the accumulators to the operand dtype before adding the old
     # ``out``, which matches a separate ``out.add_(dW)`` bit for bit.
     _round_first: bool = False,
+    # 1 = write fp32 accumulators into a float32 ``out`` (overwrite, or ``+=`` when ``accumulate``
+    # is 1) with scalar buffer stores, so ``tdm_store_cache`` does not apply. 0 leaves the bf16
+    # epilogue unchanged. Partial output tiles are masked per element. The first groups in
+    # ``group_k_offsets`` are the first tiles (``g_idx = tile // tiles_per_expert``).
+    fp32_out: int = 0,
 ) -> torch.Tensor:
     """Variable-K grouped wgrad: ``out[g] = a[rows_g].T @ b[rows_g]`` (``+=`` with ``accumulate``).
 
@@ -1401,6 +1490,22 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
     if group_m == -1:
         group_m = _vk_group_m(OUT_M, OUT_N, (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers))
 
+    out_segs = None if out is None or isinstance(out, torch.Tensor) else list(out)
+    out_seg_args, out_n_segs = (0, 0, 0, 0, 0, 0), 1
+    if out_segs is not None:
+        who = "grouped_gemm_bf16_variable_k_flydsl_kernel"
+        if out_ldc:
+            raise ValueError(f"{who}: out_ldc is not taken with output segments")
+        out, out_g, out_seg_args, out_n_segs = _segments(out_segs, who, "output", unit=0)
+        if (
+            out_g != G
+            or tuple(out.shape[1:]) != (OUT_M, OUT_N)
+            or not all(s.is_contiguous() for s in out_segs)
+        ):
+            raise ValueError(
+                f"{who}: output segments must hold {G} groups of contiguous [{OUT_M}, {OUT_N}], got "
+                f"{[tuple(s.shape) for s in out_segs]}"
+            )
     # The store walks `g*OUT_M*ldc + blk_n*ldc + blk_k`, so the allocation has to be
     # OUT_M*ldc per expert, not OUT_M*OUT_N. Checked rather than assumed: this is the
     # one place in this entry where a mismatch is an out-of-bounds device write.
@@ -1421,14 +1526,34 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
     elif out is None:
         if accumulate:
             raise ValueError("accumulate needs out=, the tensor to add into")
-        out = torch.empty(G, OUT_M, OUT_N, device=a.device, dtype=out_dtype)
+        out = torch.empty(G, OUT_M, OUT_N, device=a.device, dtype=torch.float32 if fp32_out else out_dtype)
+    elif out_segs is not None:
+        if out.dtype != a.dtype:
+            raise ValueError(f"output segments must be {a.dtype}, got {out.dtype}")
+    elif fp32_out:
+        if out.dtype != torch.float32 or tuple(out.shape) != (G, OUT_M, OUT_N) or not out.is_contiguous():
+            raise ValueError(
+                f"fp32_out needs a contiguous float32 out of shape {(G, OUT_M, OUT_N)}, got "
+                f"{out.dtype} {tuple(out.shape)} contiguous={out.is_contiguous()}"
+            )
     elif out.dtype != a.dtype or tuple(out.shape) != (G, OUT_M, OUT_N) or not out.is_contiguous():
         # the kernel writes rows of OUT_N elements of the operand dtype, whatever `out` is
         raise ValueError(
             f"out must be a contiguous {a.dtype} tensor of shape {(G, OUT_M, OUT_N)}, got "
             f"{out.dtype} {tuple(out.shape)} contiguous={out.is_contiguous()}"
         )
-    if accumulate:
+    if fp32_out:
+        if fp32_out != 1:
+            raise ValueError(f"fp32_out must be 0 or 1, got {fp32_out}")
+        if out_segs is not None or out_ldc or persist or wpath_only:
+            raise ValueError("fp32_out needs one tensor and out_ldc == 0, persist == 0, wpath_only == 0")
+        if _round_first:
+            raise ValueError("fp32_out does not take _round_first")
+        if accumulate not in (0, 1):
+            raise ValueError(f"accumulate must be 0 or 1, got {accumulate}")
+        if out.data_ptr() % 4:
+            raise ValueError(f"fp32_out needs a 4-byte-aligned out, got data_ptr {out.data_ptr():#x}")
+    if accumulate and not fp32_out:
         # the old C is read through a whole-tile TDM window: a partial tile could read past the allocation
         if accumulate != 1:
             raise ValueError(f"accumulate must be 0 or 1, got {accumulate}")
@@ -1457,6 +1582,7 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
             torch.cuda.current_stream(),
             OUT_M,
             OUT_N,
+            *out_seg_args,
             G,
             (OUT_M + tile_m - 1) // tile_m,
             (OUT_N + tile_n - 1) // tile_n,
@@ -1484,8 +1610,13 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
             wpath_only,
             gather,
             gather_rows,
-            2 if _round_first else accumulate,
+            0 if fp32_out else (2 if _round_first else accumulate),
+            out_n_segs,
+            1 if fp32_out else 0,
+            accumulate if fp32_out else 0,
         )
     )
+    if out_segs is not None:
+        return out_segs
     # The caller asked for [G, OUT_M, OUT_N]; the padding is this function's business.
     return out[:, :, :OUT_N] if out_ldc else out

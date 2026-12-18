@@ -17,6 +17,7 @@ cache-policy encoding. The gfx9 kernels use ``primus_turbo.flydsl.utils.prims``.
 from typing import Optional, Tuple, Union
 
 import flydsl.expr as fx
+import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith as std_arith
 from flydsl._mlir.dialects import llvm
@@ -328,3 +329,50 @@ def _readfirstlane_i32(v):
     waterfall. Pinning the value collapses the SRD to scalar regs and drops the waterfall."""
     op = rocdl.readfirstlane(res=_raw(v).type, src=_raw(v))
     return ArithValue(op.result if hasattr(op, "result") else op)
+
+
+# The NT / NN weight, and the variable-K output, may come in up to this many segments (the launchers'
+# segment arguments): each segment is a [G_s, ...] tensor holding groups [sum(G_0..G_{s-1}),
+# sum(G_0..G_s)), e.g. an MoE layer's own experts and its replica slots (or their main_grads). Group g
+# is addressed from one segment's pointer plus a 64-bit offset written into the TDM descriptor or the
+# store address, so the segments may sit anywhere.
+MAX_SEGMENTS = 4
+
+
+def _segments(x, who: str, what: str, unit: int = 1):
+    """``(ref, G, seg_args, n_segs)`` for a 3D tensor or a sequence of segments that agree in every dim
+    but the first, in dtype, device and (if they hold groups) strides. ``ref`` is the first segment that
+    holds groups, whose address and strides the kernel takes: it reaches group g at ``ref.data_ptr() +
+    (g * group size + seg_delta(g)) * unit`` bytes. ``G`` is the total group count and ``seg_args`` the
+    launchers' ``seg_first1..3, seg_delta1..3``, the offsets in ``unit`` bytes (0: the element size)."""
+    if isinstance(x, torch.Tensor):
+        return x, x.shape[0], (0, 0, 0, 0, 0, 0), 1
+    segs = list(x)
+    if not 1 <= len(segs) <= MAX_SEGMENTS:
+        raise ValueError(f"{who}: 1 to {MAX_SEGMENTS} {what} segments, got {len(segs)}")
+    # An empty segment is never read, and its strides are whatever the allocator left.
+    ref = next((s for s in segs if s.dim() == 3 and s.shape[0] > 0), segs[0])
+    for s in segs:
+        if s.dim() != 3 or s.shape[1:] != ref.shape[1:] or (s.shape[0] and s.stride() != ref.stride()):
+            raise ValueError(
+                f"{who}: {what} segments must be 3D and agree in shape and strides but for the "
+                f"group count; got {tuple(s.shape)} / {tuple(s.stride())} against "
+                f"{tuple(ref.shape)} / {tuple(ref.stride())}"
+            )
+        if s.dtype != ref.dtype or s.device != ref.device:
+            raise ValueError(f"{who}: {what} segments differ in dtype or device")
+        if s.shape[0] and s.data_ptr() % 16:
+            raise ValueError(f"{who}: every {what} segment must be 16-byte aligned")
+    grp_bytes = ref.stride(0) * ref.element_size()
+    unit = unit or ref.element_size()
+    # The segments before `ref` are empty, so `ref` starts at group 0 and its own offset is 0.
+    base = ref.data_ptr()
+    firsts, deltas, G = [], [], segs[0].shape[0]
+    for s in segs[1:]:
+        firsts.append(G)
+        # Exact: every address and the group size are multiples of 16 bytes and unit divides 16.
+        deltas.append((s.data_ptr() - base - G * grp_bytes) // unit)
+        G += s.shape[0]
+    # Unused slots are never read (`n_segs` gates them at compile time).
+    pad = MAX_SEGMENTS - len(segs)
+    return ref, G, tuple(firsts + [0] * pad + deltas + [0] * pad), len(segs)

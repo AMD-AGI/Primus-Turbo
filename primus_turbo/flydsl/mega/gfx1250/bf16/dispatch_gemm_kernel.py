@@ -56,9 +56,18 @@ from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_nt_tile import (
 from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import DispatchHandle
 from primus_turbo.flydsl.mega.gfx1250.ep_intranode import (
     dispatch_bf16_tile,
+    push_slot_weights,
     spin_until_flag_reaches,
+    spin_until_ticket,
 )
-from primus_turbo.flydsl.mega.gfx1250.prims import CPOL_DEVICE, CPOL_SYSTEM, cast, ld, st
+from primus_turbo.flydsl.mega.gfx1250.prims import (
+    CPOL_DEVICE,
+    CPOL_SYSTEM,
+    _segments,
+    cast,
+    ld,
+    st,
+)
 from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
     BLOCK_M,
     EPOCH_SLOT_WORDS,
@@ -95,6 +104,28 @@ def _launch_dispatch_gemm_nt(
     sym_buffer,
     stream: fx.Stream,
     grid_size: fx.Int32,
+    # Weight segments 1..3 (see `_segments`): first expert, and the byte offset added to that
+    # expert's slab. Runtime so that a new segment address does not compile a new kernel.
+    seg_first1: fx.Int32,
+    seg_first2: fx.Int32,
+    seg_first3: fx.Int32,
+    seg_delta1: fx.Int64,
+    seg_delta2: fx.Int64,
+    seg_delta3: fx.Int64,
+    # Balance push. Runtime, so a new heap address does not compile a new kernel. Unused when
+    # BALANCE is false (the dispatch-only and backward launches).
+    arg_w2: fx.Pointer,
+    arg_is_first: fx.Int32,
+    arg_push_seq: fx.Int64,
+    arg_slot_expert: fx.Pointer,
+    arg_w1_slots: fx.Pointer,
+    arg_w2_slots: fx.Pointer,
+    arg_w1_ready: fx.Pointer,
+    arg_w2_ready: fx.Pointer,
+    arg_chunk_cnt: fx.Pointer,
+    arg_push_count: fx.Pointer,
+    arg_timeouts: fx.Pointer,
+    heap_sym,
     N: Constexpr[int],
     HIDDEN: Constexpr[int],
     N_BLOCKS_N: Constexpr[int],
@@ -119,6 +150,10 @@ def _launch_dispatch_gemm_nt(
     wmma_b2b: Constexpr[int],
     lds_cosched: Constexpr[int],
     MX: Constexpr[int],
+    # 1 = one weight tensor; the segment arguments above are then never read.
+    n_segs: Constexpr[int],
+    BALANCE: Constexpr[bool],
+    SLOTS: Constexpr[int],
 ):
     block = m_warp * n_warp * WAVE
     if MX and not DISPATCH_ONLY:
@@ -170,6 +205,24 @@ def _launch_dispatch_gemm_nt(
         arg_expected: fx.Pointer,
         arg_epoch: fx.Pointer,
         sym_buffer,
+        seg_first1: fx.Int32,
+        seg_first2: fx.Int32,
+        seg_first3: fx.Int32,
+        seg_delta1: fx.Int64,
+        seg_delta2: fx.Int64,
+        seg_delta3: fx.Int64,
+        arg_w2: fx.Pointer,
+        arg_is_first: fx.Int32,
+        arg_push_seq: fx.Int64,
+        arg_slot_expert: fx.Pointer,
+        arg_w1_slots: fx.Pointer,
+        arg_w2_slots: fx.Pointer,
+        arg_w1_ready: fx.Pointer,
+        arg_w2_ready: fx.Pointer,
+        arg_chunk_cnt: fx.Pointer,
+        arg_push_count: fx.Pointer,
+        arg_timeouts: fx.Pointer,
+        heap_sym,
     ):
         if const_expr(wmma_b2b):
             rocdl.disable_xdl_arb_stall()
@@ -217,6 +270,34 @@ def _launch_dispatch_gemm_nt(
                 experts_per_publish=EXPERTS_PER_PUBLISH,
                 scale_res=create_buffer_resource_from_addr(_addr(arg_x_scale)) if const_expr(MX) else None,
             )
+            if const_expr(BALANCE):
+                # The first micro-batch of a weight generation pushes. Later ones keep the slots.
+                if arg_is_first == fx.Int32(1):
+                    push_slot_weights(
+                        heap_sym,
+                        tid,
+                        bid % fx.Int32(NUM_RANKS),
+                        bid // fx.Int32(NUM_RANKS),
+                        RANK,
+                        NUM_CHUNKS,
+                        SLOTS,
+                        num_experts_per_rank - SLOTS,
+                        block,
+                        N,
+                        HIDDEN * EB,
+                        HIDDEN,
+                        (N // 2) * EB,
+                        _addr(arg_w),
+                        _addr(arg_w2),
+                        _addr(arg_slot_expert),
+                        _addr(arg_w1_slots),
+                        _addr(arg_w2_slots),
+                        _addr(arg_w1_ready),
+                        _addr(arg_w2_ready),
+                        _addr(arg_chunk_cnt),
+                        _addr(arg_push_count),
+                        arg_push_seq,
+                    )
 
         pid = bid - fx.Int32(NUM_DISPATCH_CU)
         if const_expr(DISPATCH_ONLY):
@@ -264,6 +345,20 @@ def _launch_dispatch_gemm_nt(
                 RANK,
                 "dispatch_gemm",
             )
+            if const_expr(BALANCE):
+                # A slot tile reads the replica after the tokens and the weight have both landed.
+                owned = num_experts_per_rank - SLOTS
+                is_slot = live & (expert >= fx.Int32(owned))
+                spin_until_ticket(
+                    _addr(arg_w1_ready),
+                    fx.arith.select(is_slot, expert - fx.Int32(owned), fx.Int32(0)),
+                    fx.arith.select(is_slot, arg_push_seq, fx.Int64(0)),
+                    "sys",
+                    RANK,
+                    "w1_ready",
+                    0,
+                    _addr(arg_timeouts),
+                )
         fx.gpu.barrier()
 
         blk_n = block_n * fx.Int32(tile_n)
@@ -271,6 +366,16 @@ def _launch_dispatch_gemm_nt(
         c_addr = _addr(fx.recast_iter(fx.Int8, arg_out)) + (
             fx.Int64(m_row) * fx.Int64(N) + fx.Int64(blk_n)
         ) * fx.Int64(EB)
+        # Byte offset of the expert's weight slab from `arg_w`; the expert is workgroup-uniform, so
+        # the segment pick stays scalar.
+        w_slab = fx.Int64(expert) * fx.Int64(N * HIDDEN * EB)
+        if const_expr(n_segs > 1):
+            delta = (expert >= seg_first1).select(seg_delta1, fx.Int64(0))
+            if const_expr(n_segs > 2):
+                delta = (expert >= seg_first2).select(seg_delta2, delta)
+            if const_expr(n_segs > 3):
+                delta = (expert >= seg_first3).select(seg_delta3, delta)
+            w_slab = w_slab + delta
         nt_gemm_tile(
             arena.base_ptr,
             gA_base=fx.recast_iter(fx.Int8, arg_token_buffer),
@@ -281,7 +386,7 @@ def _launch_dispatch_gemm_nt(
             row_idx_base=m_row,
             gB_base=fx.recast_iter(fx.Int8, arg_w),
             ldb=N if B_NN else HIDDEN,
-            b_slab=fx.Int64(expert) * fx.Int64(N * HIDDEN * EB),
+            b_slab=w_slab,
             blk_n=blk_n,
             c_addr=c_addr,
             ldc=N,
@@ -327,13 +432,31 @@ def _launch_dispatch_gemm_nt(
         arg_expected,
         arg_epoch,
         sym_buffer,
+        seg_first1,
+        seg_first2,
+        seg_first3,
+        seg_delta1,
+        seg_delta2,
+        seg_delta3,
+        arg_w2,
+        arg_is_first,
+        arg_push_seq,
+        arg_slot_expert,
+        arg_w1_slots,
+        arg_w2_slots,
+        arg_w1_ready,
+        arg_w2_ready,
+        arg_chunk_cnt,
+        arg_push_count,
+        arg_timeouts,
+        heap_sym,
     ).launch(grid=(grid_size, 1, 1), block=(block, 1, 1), stream=stream)
 
 
 _launch_dispatch_gemm_nt.compile_hints["llvm_options"] = {"amdgpu-expert-scheduling-mode": True}
 
 _COMPILED: dict = {}
-_CONSTEXPR0 = 19
+_CONSTEXPR0 = 37
 
 
 def dispatch_gemm_nt_gfx1250(
@@ -352,16 +475,20 @@ def dispatch_gemm_nt_gfx1250(
     issue_first: int = 1,
     wmma_b2b: int = 0,
     lds_cosched: int = -1,
+    balance=None,
 ) -> torch.Tensor:
     """Dispatch ``x`` by ``handle`` and return the L1 output over this rank's pool rows.
 
     ``handle`` comes from ``dispatch_prologue_flydsl_kernel`` on the active Mega symmetric
     buffer; the output is ``[pool rows, N]`` in pool order, padding rows undefined. ``w1`` is
-    ``[experts, N, hidden]``, or ``[experts, hidden, N]`` with ``b_nn`` (``out = x @ w1[e]``).
+    ``[experts, N, hidden]``, or ``[experts, hidden, N]`` with ``b_nn`` (``out = x @ w1[e]``), or a
+    sequence of up to ``MAX_SEGMENTS`` such tensors holding consecutive experts (``_segments``), e.g.
+    this rank's own experts and its replica slots.
     ``tile_k`` 0 is 128 when it divides hidden, else 64. ``issue_first`` issues each k-tile's prefetch
     at the top of the previous one, ``lds_cosched`` interleaves the fragment reads with the matrix ops
     (``nt_gemm_tile``; -1: wherever the tile and ``issue_first`` allow it) and ``wmma_b2b`` turns the
-    WMMA arbitration stall off."""
+    WMMA arbitration stall off. ``balance`` with ``b_nn`` is the backward launch: its ``is_first`` is
+    False and the slot tiles wait on W2's ticket instead of pushing."""
     return _run(
         x,
         w1,
@@ -378,6 +505,7 @@ def dispatch_gemm_nt_gfx1250(
         issue_first=issue_first,
         wmma_b2b=wmma_b2b,
         lds_cosched=resolve_lds_cosched(lds_cosched, issue_first, tile_m, tile_n, m_warp, n_warp),
+        balance=balance,
     )
 
 
@@ -441,10 +569,13 @@ def _run(
     issue_first,
     wmma_b2b,
     lds_cosched,
+    balance=None,
 ):
     _require_gfx1250(x.device)
     symm = get_symm_buffer_for_mega_moe()
-    G, N, K = w1.shape
+    segs = [w1] if isinstance(w1, torch.Tensor) else list(w1)
+    w1, G, seg_args, n_segs = _segments(w1, "dispatch_gemm_nt_gfx1250", "weight")
+    _, N, K = w1.shape
     if b_nn:
         K, N = N, K
         assert N >= tile_n, "an NN block backs its B read off into the row, so N >= tile_n"
@@ -468,7 +599,7 @@ def _run(
             )
     else:
         assert x.dtype == w1.dtype == torch.bfloat16
-    assert x.is_contiguous() and (dispatch_only or w1.is_contiguous())
+    assert x.is_contiguous() and (dispatch_only or all(s.is_contiguous() for s in segs))
     assert K == x.shape[1] == int(symm.hidden), "w1 K, x hidden and the symmetric buffer's hidden must agree"
     assert tile_m == BLOCK_M, "a GEMM tile is one Mega pool block"
     assert K % tile_k == 0 and K // tile_k >= NUM_BUFFERS, "K must be a whole number of >= 2 k-tiles"
@@ -480,6 +611,43 @@ def _run(
     check_gather_rows(a_rows, K, tile_m, tile_k)
     # the prologue marks padding rows with a_rows, out of range for the A gather
     idx_bits = 16 if a_rows < 0xFFFF else 32
+    if balance is not None and (dispatch_only or (b_nn and balance.is_first)):
+        raise ValueError("balance: only the forward NT launch pushes slot weights")
+    if balance is None:
+        bal_on, bal_slots, bal_first, bal_seq = False, 0, 0, 0
+        bal_w2 = bal_slot = bal_w1s = bal_w2s = x
+        bal_w1r = bal_w2r = bal_chunk = bal_count = bal_time = x
+        bal_sym = symm.get_sym_buffer()
+    else:
+        owned_w2 = balance.w2
+        if not b_nn:
+            if not isinstance(owned_w2, torch.Tensor) or owned_w2.dim() != 3 or not owned_w2.is_contiguous():
+                raise ValueError("balance: w2 must be this rank's own contiguous weight tensor")
+            if owned_w2.shape[0] != segs[0].shape[0]:
+                raise ValueError("balance: w2 must have this rank's own experts, not the slots")
+            row_w1 = K * w1.element_size()
+            row_w2 = owned_w2.shape[-1] * owned_w2.element_size()
+            if row_w1 % 16 or row_w2 % 16:
+                raise ValueError(
+                    f"balance: weight rows must be multiples of 16 bytes, got {row_w1} and {row_w2}"
+                )
+            if owned_w2.shape[1] != K or owned_w2.shape[-1] * w1.element_size() != N:
+                raise ValueError(
+                    f"balance: w2 {tuple(owned_w2.shape)} does not match w1 hidden {K} and intermediate {N // 2}"
+                )
+        if segs[0].shape[0] + int(balance.slots) != G:
+            raise ValueError("balance: replica slots must be the experts after this rank's own")
+        views = balance.heap.views()
+        bal_on, bal_slots = True, int(balance.slots)
+        bal_first, bal_seq = (1 if balance.is_first else 0), int(balance.push_seq)
+        bal_w2, bal_slot = (x if b_nn else owned_w2), views["slot_expert"]
+        bal_w1s, bal_w2s = views["w1_slots"], views["w2_slots"]
+        bal_w1r, bal_w2r = views["w1_ready"], views["w2_ready"]
+        if b_nn:
+            # the dgrad reads W2, so a slot tile waits on W2's ticket; no push runs (is_first is 0)
+            bal_w1r = bal_w2r
+        bal_chunk, bal_count, bal_time = views["chunk_cnt"], views["push_count"], views["timeouts"]
+        bal_sym = balance.heap.get_sym_buffer()
     out = x.new_empty((0, N) if dispatch_only else (handle.pool_row_to_route.numel(), N))
     n_blocks_n = (N + tile_n - 1) // tile_n
     args = (
@@ -504,6 +672,19 @@ def _run(
         # the comm workgroups, then the GEMM tiles of this call's pool (the prologue's
         # num_tile_blocks), or dispatch-only's one waiter: masked worst-case tiles would drain last
         num_dispatch_cu + (1 if dispatch_only else handle.pool_row_to_route.numel() // BLOCK_M * n_blocks_n),
+        *seg_args,
+        _as_ptr(bal_w2),
+        bal_first,
+        bal_seq,
+        _as_ptr(bal_slot),
+        _as_ptr(bal_w1s),
+        _as_ptr(bal_w2s),
+        _as_ptr(bal_w1r),
+        _as_ptr(bal_w2r),
+        _as_ptr(bal_chunk),
+        _as_ptr(bal_count),
+        _as_ptr(bal_time),
+        bal_sym,
         N,
         K,
         n_blocks_n,
@@ -530,6 +711,9 @@ def _run(
         wmma_b2b,
         lds_cosched,
         int(mx),
+        n_segs,
+        bal_on,
+        bal_slots,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)

@@ -10,6 +10,13 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 ### New features
 
+- BF16 MegaMoE on MI455X: in-kernel expert balance. `fused_mega_moe(..., balance=BalanceConfig(...))`
+  lends the busiest ranks' hot experts to weight slots on other ranks inside the Mega MoE launch: a
+  device planner runs once per weight generation, the lent weights are pushed once per step, and the
+  borrowers' fp32 weight gradients go back to the owners on the device (`gather=True` on the last
+  micro-batch, or `gather_balance_grads()`). A plan is kept only if it lowers the busiest rank by at
+  least 10% of the mean load (`min_gain_permille`). The staged BF16 ops take `w1` / `w2` as up to four
+  weight segments, and the Mega variable-K wgrad writes fp32 (overwrite or accumulate).
 - `primus_turbo.capabilities`: `has(feature, arch)` and `features(arch)` tell a caller outside
   Primus-Turbo which architecture-specific features this installation has, without importing torch
   when `arch` is given; also `python -m primus_turbo.capabilities`. The answers come from the

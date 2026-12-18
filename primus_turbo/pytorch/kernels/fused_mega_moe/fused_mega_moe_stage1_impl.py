@@ -35,6 +35,8 @@ def fused_mega_moe_stage1_forward_impl(
         )
 
         return gfx1250.stage1_forward(x, w1, group, topk_idx, topk_weights)
+    if not isinstance(w1, torch.Tensor):
+        raise NotImplementedError("w1 as weight segments needs the gfx1250 Mega MoE kernels")
     handle, dispatch_weights = run_dispatch_prologue(x, w1, group, topk_idx, topk_weights)
     l1_out, _, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(x, w1, group, handle=handle, layout="nt")
     return l1_out, dispatch_weights, handle
@@ -64,6 +66,8 @@ def fused_mega_moe_stage1_backward_impl(
         )
 
         return gfx1250.stage1_backward(grad_l1, saved_x, w1, handle, topk_idx, grad_gate, dw1_out=dw1_out)
+    if not isinstance(w1, torch.Tensor):
+        raise NotImplementedError("w1 as weight segments needs the gfx1250 Mega MoE kernels")
     topk_indices_flat = topk_idx.contiguous().view(-1)
 
     # L1 dgrad (grad_l1 @ w1, nn) + combine PUSH + dx reduce + grad_gate scatter

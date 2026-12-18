@@ -63,10 +63,12 @@ from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import DispatchHa
 from primus_turbo.flydsl.mega.gfx1250.ep_intranode import (
     combine_bf16_tile,
     spin_until_flag_reaches,
+    spin_until_ticket,
     topk_reduce_bf16_tile,
 )
 from primus_turbo.flydsl.mega.gfx1250.prims import (
     CPOL_DEVICE_STREAM,
+    _segments,
     atomic_add,
     cast,
     ld,
@@ -121,6 +123,19 @@ def _launch_gemm_combine_nt(
     sym_buffer,
     stream: fx.Stream,
     grid_size: fx.Int32,
+    # Weight segments 1..3 (see `_segments`): first expert, and the byte offset added to that
+    # expert's slab. Runtime so that a new segment address does not compile a new kernel.
+    seg_first1: fx.Int32,
+    seg_first2: fx.Int32,
+    seg_first3: fx.Int32,
+    seg_delta1: fx.Int64,
+    seg_delta2: fx.Int64,
+    seg_delta3: fx.Int64,
+    # Slot-weight ticket. Runtime so a new heap does not compile a new kernel. Unused when BALANCE
+    # is false.
+    arg_push_seq: fx.Int64,
+    arg_w2_ready: fx.Pointer,
+    arg_timeouts: fx.Pointer,
     N: Constexpr[int],
     K: Constexpr[int],
     MAX_TILES: Constexpr[int],
@@ -145,6 +160,10 @@ def _launch_gemm_combine_nt(
     wmma_b2b: Constexpr[int],
     lds_cosched: Constexpr[int],
     COMBINE_ONLY: Constexpr[bool],
+    # 1 = one weight tensor; the segment arguments above are then never read.
+    n_segs: Constexpr[int],
+    BALANCE: Constexpr[bool],
+    SLOTS: Constexpr[int],
 ):
     block = m_warp * n_warp * WAVE
     # COMBINE_ONLY: the L2 output comes in through ``arg_l2``, computed elsewhere (the MXFP8 Mega's grouped
@@ -214,6 +233,15 @@ def _launch_gemm_combine_nt(
         arg_bias: fx.Pointer,
         arg_bias_scale: fx.Pointer,
         sym_buffer,
+        seg_first1: fx.Int32,
+        seg_first2: fx.Int32,
+        seg_first3: fx.Int32,
+        seg_delta1: fx.Int64,
+        seg_delta2: fx.Int64,
+        seg_delta3: fx.Int64,
+        arg_push_seq: fx.Int64,
+        arg_w2_ready: fx.Pointer,
+        arg_timeouts: fx.Pointer,
     ):
         if const_expr(wmma_b2b):
             rocdl.disable_xdl_arb_stall()
@@ -278,6 +306,32 @@ def _launch_gemm_combine_nt(
         block_n = rocdl.readfirstlane(T.i32, gemm_block_idx % fx.Int32(N_BLOCKS_N))
         expert = rocdl.readfirstlane(T.i32, _i32_table(arg_tile_to_expert)[block_m])
         expert = live.select(expert, fx.Int32(0))
+        if const_expr(BALANCE):
+            # Slot tiles wait for this generation's W2. A masked tile, or a real expert, waits for 0.
+            owned = num_experts_per_rank - SLOTS
+            if fx.Int32(tid) == fx.Int32(0):
+                is_slot = live & (expert >= fx.Int32(owned))
+                spin_until_ticket(
+                    _addr(arg_w2_ready),
+                    fx.arith.select(is_slot, expert - fx.Int32(owned), fx.Int32(0)),
+                    fx.arith.select(is_slot, arg_push_seq, fx.Int64(0)),
+                    "sys",
+                    RANK,
+                    "w2_ready",
+                    1,
+                    _addr(arg_timeouts),
+                )
+            fx.gpu.barrier()
+        # Byte offset of the expert's weight slab from `arg_w`; the expert is workgroup-uniform, so
+        # the segment pick stays scalar.
+        w_slab = fx.Int64(expert) * fx.Int64(N * K * EB)
+        if const_expr(n_segs > 1):
+            delta = (expert >= seg_first1).select(seg_delta1, fx.Int64(0))
+            if const_expr(n_segs > 2):
+                delta = (expert >= seg_first2).select(seg_delta2, delta)
+            if const_expr(n_segs > 3):
+                delta = (expert >= seg_first3).select(seg_delta3, delta)
+            w_slab = w_slab + delta
         blk_n = block_n * fx.Int32(tile_n)
         m_row = block_m * fx.Int32(tile_m)
         if const_expr(not COMBINE_ONLY):
@@ -291,7 +345,7 @@ def _launch_gemm_combine_nt(
                 row_idx_base=fx.Int32(0),
                 gB_base=fx.recast_iter(fx.Int8, arg_w),
                 ldb=N if B_NN else K,
-                b_slab=fx.Int64(expert) * fx.Int64(N * K * EB),
+                b_slab=w_slab,
                 blk_n=blk_n,
                 c_addr=l2_base + (fx.Int64(m_row) * fx.Int64(N) + fx.Int64(blk_n)) * fx.Int64(EB),
                 ldc=N,
@@ -508,6 +562,15 @@ def _launch_gemm_combine_nt(
         arg_bias,
         arg_bias_scale,
         sym_buffer,
+        seg_first1,
+        seg_first2,
+        seg_first3,
+        seg_delta1,
+        seg_delta2,
+        seg_delta3,
+        arg_push_seq,
+        arg_w2_ready,
+        arg_timeouts,
     ).launch(grid=(grid_size, 1, 1), block=(block, 1, 1), stream=stream)
 
 
@@ -522,7 +585,7 @@ def _chunk_counter(device: torch.device) -> torch.Tensor:
     return torch.zeros(2, dtype=torch.int32, device=device)
 
 
-_CONSTEXPR0 = 26
+_CONSTEXPR0 = 35
 
 
 def gemm_combine_nt_gfx1250(
@@ -546,6 +609,7 @@ def gemm_combine_nt_gfx1250(
     issue_first: int = 1,
     wmma_b2b: int | None = None,
     lds_cosched: int = -1,
+    balance=None,
 ):
     """``act`` [pool rows, K] (pool order, as the L1 + activation left it) -> ``[tokens, N]`` combined,
     ``tokens = topk_idx.shape[0]``.
@@ -555,7 +619,9 @@ def gemm_combine_nt_gfx1250(
 
     ``out[t]`` is the sum of ``act[p] @ w2[e(p)].T`` over the pool rows ``p`` of every route of
     this rank's token ``t``, on whichever rank holds them. No routing weight is applied here.
-    ``w2`` is ``[experts, N, K]``, or ``[experts, K, N]`` with ``b_nn`` (``act[p] @ w2[e(p)]``).
+    ``w2`` is ``[experts, N, K]``, or ``[experts, K, N]`` with ``b_nn`` (``act[p] @ w2[e(p)]``), or a
+    sequence of up to ``MAX_SEGMENTS`` such tensors holding consecutive experts (``_segments``), e.g.
+    this rank's own experts and its replica slots; not with ``bias``.
     ``bias`` [experts, N] adds ``bias[e(p)] * bias_scale[p]`` to every pool row before the sum,
     ``bias_scale`` being the rows' f32 routing weight. ``tile_k`` 0 is 128 when it divides K, else 64.
     ``issue_first`` issues each k-tile's prefetch at the top of the previous one, ``lds_cosched``
@@ -576,14 +642,17 @@ def gemm_combine_nt_gfx1250(
         # only the GEMM's shape is read: an identity-shaped w2
         experts, hidden = int(symm.num_experts) // int(symm.num_ranks), act.shape[1]
         w2 = act.new_empty(hidden).as_strided((experts, hidden, hidden), (0, 0, 1))
-    G, N, K = w2.shape
+    segs = [w2] if isinstance(w2, torch.Tensor) else list(w2)
+    w2, G, seg_args, n_segs = _segments(w2, "gemm_combine_nt_gfx1250", "weight")
+    _, N, K = w2.shape
     if b_nn:
         K, N = N, K
         assert N >= tile_n, "an NN block backs its B read off into the row, so N >= tile_n"
     rows = act.shape[0]
     tile_k = tile_k or (128 if K % 128 == 0 else 64)
     assert act.dtype == w2.dtype == torch.bfloat16 and act.is_contiguous()
-    assert combine_only or w2.is_contiguous()
+    assert combine_only or all(s.is_contiguous() for s in segs)
+    assert n_segs == 1 or bias is None, "the bias is one [experts, N] tensor: no weight segments with it"
     assert act.shape[1] == K and N == int(symm.hidden), "w2's output dim is the model hidden"
     assert rows == handle.pool_row_to_route.numel(), "act holds the rows dispatched to this rank"
     assert tile_m == BLOCK_M, "a GEMM tile is one Mega pool block"
@@ -615,6 +684,16 @@ def gemm_combine_nt_gfx1250(
         bias, bias_scale = bias.contiguous(), bias_scale.contiguous()
     # local stage of the L2 output: only this rank's combine workgroups read it
     l2 = act if combine_only else torch.empty(rows, N, dtype=torch.bfloat16, device=act.device)
+    if balance is not None and combine_only:
+        raise ValueError("balance: a combine-only launch has no GEMM to wait on slot weights")
+    if balance is None:
+        bal_on, bal_slots, bal_seq = False, 0, 0
+        bal_ready = bal_time = out
+    else:
+        views = balance.heap.views()
+        bal_on, bal_slots, bal_seq = True, int(balance.slots), int(balance.push_seq)
+        # the NT forward reads W2, the NN dgrad reads W1
+        bal_ready, bal_time = views["w1_ready" if b_nn else "w2_ready"], views["timeouts"]
     args = (
         _as_ptr(out),
         _as_ptr(act),
@@ -647,6 +726,10 @@ def gemm_combine_nt_gfx1250(
         (0 if combine_only else rows // BLOCK_M * ((N + tile_n - 1) // tile_n))
         + num_lead_combine
         + num_tail_combine,
+        *seg_args,
+        bal_seq,
+        _as_ptr(bal_ready),
+        _as_ptr(bal_time),
         N,
         K,
         int(symm.num_max_pool_tokens) // BLOCK_M,
@@ -671,6 +754,9 @@ def gemm_combine_nt_gfx1250(
         wmma_b2b,
         lds_cosched,
         combine_only,
+        n_segs,
+        bal_on,
+        bal_slots,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)
