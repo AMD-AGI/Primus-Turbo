@@ -1717,6 +1717,22 @@ def _zr(m, v):
     return m / math.sqrt(v) if v > 0 else (0.0 if m == 0 else math.copysign(1e9, m))
 
 
+def _rn_cast(r, dt):
+    """correctly rounded (RNE) value of the fp64 tensor r in dtype dt, returned as fp64. A plain r.to(bfloat16 /
+    float16) converts through fp32 and can round twice (e.g. 1 + 2^-8 + 2^-40 -> 1.0, RNE gives 1 + 2^-7). Here the
+    fp32 step rounds to odd (truncate toward zero, set the last bit when inexact); fp32 keeps >= 2 more bits than
+    bf16 / fp16 at every exponent, so the final RNE step is exact."""
+    if dt == torch.float64:
+        return r
+    f = r.to(torch.float32)
+    if dt == torch.float32:
+        return f.to(torch.float64)
+    over = f.to(torch.float64).abs() > r.abs()
+    f = torch.where(over, torch.nextafter(f, torch.zeros_like(f)), f)
+    inexact = (f.to(torch.float64) != r).to(torch.int32)
+    return (f.view(torch.int32) | inexact).view(torch.float32).to(dt).to(torch.float64)
+
+
 def _rn_stats(out_dt, o, r, rr, mask, shape):
     """error beyond correct rounding: value - RN_out_dtype(fp64 ref) (the output's own rounding is not the WMMA bias;
     on a sign-skewed product RN alone shows a mean). z_rn_tile: cluster-robust over the Scheme 4 sigma tiles
@@ -1737,7 +1753,7 @@ def _rn_stats(out_dt, o, r, rr, mask, shape):
     tile = ((grp * ntm + row // tm) * ntn + col // tn)[mask]
     rows = (grp * rdim + row)[mask]
     cols = (grp * cdim + col)[mask]
-    rn = r.to(out_dt).to(torch.float64)
+    rn = _rn_cast(r, out_dt)
     e = o - rn
     m = float(e.mean())
     vt, nt = _cl_var(e, tile, m)
@@ -1757,7 +1773,7 @@ def _stats(out, ref):
     o, r = out[m], ref[m]
     e = o - r
     rr = r.pow(2).mean().sqrt()
-    eb = o - r.to(torch.bfloat16).to(torch.float64)
+    eb = o - _rn_cast(r, torch.bfloat16)
     nz = eb != 0
     st = dict(bias=float(e.mean() / rr), ci95=float(1.96 * e.std() / e.numel() ** 0.5 / rr),
               below=float((eb[nz] < 0).double().mean()) if nz.any() else float("nan"),
