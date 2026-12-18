@@ -49,7 +49,7 @@ def _launch(a: torch.Tensor, b: torch.Tensor, precision: str) -> torch.Tensor:
     c = torch.empty(m, n, device=a.device, dtype=torch.float32)
     if m == 0 or n == 0:
         return c
-    block_m, block_n, block_k, warps, stages = config_for(precision, m, n)
+    block_m, block_n, block_k, warps, stages, wpe = config_for(precision, m, n)
     grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
     if precision == "bf16x6" and n_class(n) == "dense":
         # Compute-bound shapes split each operand once into three bf16 planes; routers (large K,
@@ -63,7 +63,7 @@ def _launch(a: torch.Tensor, b: torch.Tensor, precision: str) -> torch.Tensor:
         gemm_bf16x6_split_kernel[grid](
             a_hi, b_hi, c, m, n, k, plane_a, plane_b, *a_hi.stride(), *b_hi.stride(), *c.stride(),
             BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
-            num_warps=warps, num_stages=stages, matrix_instr_nonkdim=16,
+            num_warps=warps, num_stages=stages, waves_per_eu=wpe, matrix_instr_nonkdim=16,
         )  # fmt: skip
         return c
     if precision == "bf16x6":
@@ -75,13 +75,13 @@ def _launch(a: torch.Tensor, b: torch.Tensor, precision: str) -> torch.Tensor:
         gemm_bf16x6_split_b_kernel[grid](
             a, b_hi, c, m, n, k, plane_b, *a.stride(), *b_hi.stride(), *c.stride(),
             BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
-            num_warps=warps, num_stages=stages, matrix_instr_nonkdim=16,
+            num_warps=warps, num_stages=stages, waves_per_eu=wpe, matrix_instr_nonkdim=16,
         )  # fmt: skip
         return c
     gemm_fp32_batch_invariant_kernel[grid](
         a, b, c, m, n, k, *a.stride(), *b.stride(), *c.stride(),
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8, PRECISION=precision,
-        num_warps=warps, num_stages=stages, matrix_instr_nonkdim=16,
+        num_warps=warps, num_stages=stages, waves_per_eu=wpe, matrix_instr_nonkdim=16,
     )  # fmt: skip
     return c
 

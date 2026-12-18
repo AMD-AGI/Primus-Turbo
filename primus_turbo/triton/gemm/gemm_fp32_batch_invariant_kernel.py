@@ -30,13 +30,13 @@ PRECISIONS = ("ieee", "bf16x6", "bf16x3", "bf16")
 #: regroups outputs), BLOCK_K and the matrix instruction may not.
 M_BUCKETS = (256, 2048, 8192)
 
-#: (precision, N class) -> BLOCK_K and, per M bucket, (BLOCK_M, BLOCK_N, num_warps, num_stages).
-#: "router": N <= 512 (MoE routers); "dense": larger N.
+#: (precision, N class) -> BLOCK_K and, per M bucket, (BLOCK_M, BLOCK_N, num_warps, num_stages[,
+#: waves_per_eu]). "router": N <= 512 (MoE routers); "dense": larger N.
 CONFIGS = {
     ("ieee", "router"): (128, ((16, 16, 2, 2), (32, 32, 4, 2), (32, 32, 4, 2), (64, 64, 4, 2))),
     ("ieee", "dense"): (32, ((256, 128, 8, 2),) * 4),
     ("bf16x6", "router"): (128, ((16, 16, 2, 3), (32, 32, 4, 3), (32, 64, 4, 3), (64, 64, 4, 2))),
-    ("bf16x6", "dense"): (64, ((128, 64, 4, 2),) * 4),
+    ("bf16x6", "dense"): (64, ((128, 64, 4, 1, 2),) * 4),
     ("bf16x3", "router"): (128, ((16, 16, 2, 3), (32, 32, 4, 3), (32, 64, 4, 3), (64, 64, 4, 2))),
     ("bf16x3", "dense"): (64, ((128, 128, 8, 2),) * 4),
     ("bf16", "router"): (128, ((16, 16, 2, 3), (32, 32, 4, 3), (32, 64, 4, 3), (64, 64, 4, 2))),
@@ -49,10 +49,10 @@ def n_class(n: int) -> str:
 
 
 def config_for(precision: str, m: int, n: int):
-    """(BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages) for a call."""
+    """(BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages, waves_per_eu) for a call."""
     block_k, tiles = CONFIGS[(precision, n_class(n))]
-    block_m, block_n, warps, stages = tiles[sum(m > limit for limit in M_BUCKETS)]
-    return block_m, block_n, block_k, warps, stages
+    block_m, block_n, warps, stages, *wpe = tiles[sum(m > limit for limit in M_BUCKETS)]
+    return block_m, block_n, block_k, warps, stages, (wpe[0] if wpe else 0)
 
 
 @triton.jit
