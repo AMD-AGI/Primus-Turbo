@@ -464,9 +464,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_GEMM_EVICT_SAFE": lambda: os.getenv("PRIMUS_TURBO_GEMM_EVICT_SAFE", "0") == "1",
     # CWSR-safe TDM issue (primus_turbo.gluon.tdm_cwsr, amdgcn-stage hook on every compile that contains a TDM):
     # a queue eviction (CWSR save / restore) that lands on a TDM in flight can replay the instruction after it (fix:
-    # v_nop after each TDM, PRIMUS_TURBO_GEMM_TDM_VNOP) or drop the TDM (fix: issue it twice and double the
-    # s_wait_tensorcnt counts, capped at PRIMUS_TURBO_GEMM_TDM_WAITCAP; PRIMUS_TURBO_GEMM_TDM_DUP=1 loads and stores,
-    # "loads" loads only, 0 off). Bit-identical results; v_nop on by default, dup opt-in (about 1.6x GEMM time).
+    # v_nop after each TDM, PRIMUS_TURBO_GEMM_TDM_VNOP) or drop the TDM (mitigation: issue it twice, the copies
+    # 4 x s_nop 0xf apart, and double the s_wait_tensorcnt counts, capped at PRIMUS_TURBO_GEMM_TDM_WAITCAP;
+    # PRIMUS_TURBO_GEMM_TDM_DUP=1 (= all / nop / dupnop) loads and stores, "loads" loads only, "b2b" / "b2b_loads" the
+    # copies back to back (the original dup), 0 off; other values are an error). Bit-identical results; v_nop on by
+    # default, dup opt-in.
     "PRIMUS_TURBO_GEMM_TDM_VNOP": lambda: os.getenv("PRIMUS_TURBO_GEMM_TDM_VNOP", "1") == "1",
     "PRIMUS_TURBO_GEMM_TDM_DUP": lambda: os.getenv("PRIMUS_TURBO_GEMM_TDM_DUP", "0"),
     "PRIMUS_TURBO_GEMM_TDM_WAITCAP": env_non_negative_int("PRIMUS_TURBO_GEMM_TDM_WAITCAP", 10),
