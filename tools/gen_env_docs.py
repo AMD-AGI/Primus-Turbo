@@ -66,6 +66,13 @@ BUILD_VARIABLES = (
         "or empty skip them, and the MLA backward stays on FlyDSL.",
     ),
     (
+        "PRIMUS_TURBO_HIPBLASLT_A2A_PREFIX",
+        "unset",
+        "Install prefix of a hipBLASLt with the experimental GEMM_A2A API (revision 3) whose library "
+        "is renamed `lib/libhipblaslt-a2a.so`. Set: also build `primus_turbo.pytorch._hipblaslt_a2a`, "
+        "the HIPBLASLT backend of the fused Ulysses projections. Unset: the build is unchanged.",
+    ),
+    (
         "PRIMUS_TURBO_HK_CXX",
         "`amdclang++` from `PATH`, `ROCM_PATH`, `ROCM_HOME` or `/opt/rocm`",
         "Compiler for the HipKittens gfx1250 MLA code objects.",
