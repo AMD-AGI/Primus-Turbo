@@ -615,19 +615,27 @@ ffi::Error HipblasltGroupedGemmFFI(hipStream_t stream, ffi::AnyBuffer a, ffi::An
     d.b_d2   = transA ? b_shape[1] : b_shape[2];
     d.c_rows = c_shape.back();
 
-    int device = 0;
-    PRIMUS_TURBO_CHECK_HIP(hipStreamGetDevice(stream, &device));
-    Plan *plan = get_plan(device, get_handle(device), d, a.untyped_data(), b.untyped_data(),
-                          c->untyped_data());
+    // get_plan / launch report failures (e.g. "no algorithm supports arbitrary group sizes") by
+    // throwing; a C++ exception must not cross the XLA FFI C boundary, so return it as an ffi::Error.
+    try {
+        int device = 0;
+        PRIMUS_TURBO_CHECK_HIP(hipStreamGetDevice(stream, &device));
+        Plan *plan = get_plan(device, get_handle(device), d, a.untyped_data(), b.untyped_data(),
+                              c->untyped_data());
 
-    std::lock_guard<std::mutex> lock(plan->mu);
-    auto                       *dev_args = static_cast<UserArgs *>(workspace->untyped_data());
-    if (gl_type == ffi::S64)
-        launch(plan, d, stream, dev_args, static_cast<const int64_t *>(group_lens.untyped_data()),
-               a.untyped_data(), b.untyped_data(), c->untyped_data());
-    else
-        launch(plan, d, stream, dev_args, static_cast<const int32_t *>(group_lens.untyped_data()),
-               a.untyped_data(), b.untyped_data(), c->untyped_data());
+        std::lock_guard<std::mutex> lock(plan->mu);
+        auto *dev_args = static_cast<UserArgs *>(workspace->untyped_data());
+        if (gl_type == ffi::S64)
+            launch(plan, d, stream, dev_args,
+                   static_cast<const int64_t *>(group_lens.untyped_data()), a.untyped_data(),
+                   b.untyped_data(), c->untyped_data());
+        else
+            launch(plan, d, stream, dev_args,
+                   static_cast<const int32_t *>(group_lens.untyped_data()), a.untyped_data(),
+                   b.untyped_data(), c->untyped_data());
+    } catch (const std::exception &e) {
+        return ffi::Error(ffi::ErrorCode::kInternal, e.what());
+    }
     return ffi::Error::Success();
 }
 
@@ -688,21 +696,28 @@ ffi::Error HipblasltGroupedGemmFp8FFI(hipStream_t stream, ffi::AnyBuffer a, ffi:
     d.b_d2   = transA ? b_shape[1] : b_shape[2];
     d.c_rows = c_shape.back();
 
-    int device = 0;
-    PRIMUS_TURBO_CHECK_HIP(hipStreamGetDevice(stream, &device));
-    Plan *plan = get_plan(device, get_handle(device), d, a.untyped_data(), b.untyped_data(),
-                          c->untyped_data());
+    // See HipblasltGroupedGemmFFI: exceptions must not cross the XLA FFI C boundary.
+    try {
+        int device = 0;
+        PRIMUS_TURBO_CHECK_HIP(hipStreamGetDevice(stream, &device));
+        Plan *plan = get_plan(device, get_handle(device), d, a.untyped_data(), b.untyped_data(),
+                              c->untyped_data());
 
-    std::lock_guard<std::mutex> lock(plan->mu);
-    auto                       *dev_args = static_cast<UserArgs *>(workspace->untyped_data());
-    if (gl_type == ffi::S64)
-        launch(plan, d, stream, dev_args, static_cast<const int64_t *>(group_lens.untyped_data()),
-               a.untyped_data(), b.untyped_data(), c->untyped_data(), a_scale.untyped_data(),
-               b_scale.untyped_data());
-    else
-        launch(plan, d, stream, dev_args, static_cast<const int32_t *>(group_lens.untyped_data()),
-               a.untyped_data(), b.untyped_data(), c->untyped_data(), a_scale.untyped_data(),
-               b_scale.untyped_data());
+        std::lock_guard<std::mutex> lock(plan->mu);
+        auto *dev_args = static_cast<UserArgs *>(workspace->untyped_data());
+        if (gl_type == ffi::S64)
+            launch(plan, d, stream, dev_args,
+                   static_cast<const int64_t *>(group_lens.untyped_data()), a.untyped_data(),
+                   b.untyped_data(), c->untyped_data(), a_scale.untyped_data(),
+                   b_scale.untyped_data());
+        else
+            launch(plan, d, stream, dev_args,
+                   static_cast<const int32_t *>(group_lens.untyped_data()), a.untyped_data(),
+                   b.untyped_data(), c->untyped_data(), a_scale.untyped_data(),
+                   b_scale.untyped_data());
+    } catch (const std::exception &e) {
+        return ffi::Error(ffi::ErrorCode::kInternal, e.what());
+    }
     return ffi::Error::Success();
 }
 
