@@ -10,9 +10,9 @@ Same semantics as gptoss_sink_attn (head dim 64, GQA, causal, optional left wind
 forward (Q K^T, P V) and of the backward (K Q^T, P^T dO, V dO^T, dS^T Q, Q K^T, dO V^T, dS K) runs on FP8 e4m3
 operands with fp32 accumulation.
 
-Scaling (per tensor; no block scales). Every scale is delayed per attention layer (Fp8AttnState: the amaxes this
-step's kernels record as per-program partials, reduced by one _fin_kernel launch per pass into the next step's
-scales; a layer's first step takes current-scaling amax passes):
+Scaling (per tensor; no block scales). Every scale but dO's (current by default, see dO) is delayed per attention
+layer (Fp8AttnState: the amaxes this step's kernels record as per-program partials, reduced by one _fin_kernel launch
+per pass into the next step's scales; a layer's first step takes current-scaling amax passes):
   * Q: the forward kernel reads the bf16 Q, casts it and writes the FP8 copy the backward reads.
   * K, V: one quantize pass (_kv_quant_kernel; GPTOSS_FP8_ATTN_KV_DELAYED=0: current scaling, amax + quant passes).
   * dO: the backward preprocess (with delta = rowsum(O dO) from the bf16 O / dO, and the sink gradient).
@@ -20,8 +20,8 @@ scales; a layer's first step takes current-scaling amax passes):
     dO the dP = dO8 V8^T products take, so dS = P (dP - delta) cancels consistently when one key dominates a row (with
     the bf16 dO, the dO cast error is left in dP - delta, and dQ / dK of near one-hot rows become cast noise). The sink
     gradient (-sum exp(sink - lse) delta: no dP term to cancel) keeps the bf16 delta.
-    A4_DO_CURRENT=1 (default off): dO takes a current scale (this call's amax, one more pass over dO) instead of the
-    delayed one. In a gradient burst (dO amax several x the previous call's) the delayed scale clamps the largest dO
+    dO takes a current scale (this call's amax, one more pass over dO; default; A4_DO_CURRENT=0: the delayed one, as
+    before). In a gradient burst (dO amax several x the previous call's) the delayed scale clamps the largest dO
     entries at 448: few entries, but most of dO's energy when the burst is heavy-tailed; dV = P^T dO8 loses it, and so
     do dQ / dK (with the bf16 delta, also inconsistently).
   * P: in [0, 1]; computed pre-multiplied by 2^8 (folded into the exp2 offset: free) and cast to e4m3; 2^-8 is folded
@@ -107,8 +107,8 @@ SUM_DOT = os.environ.get("GPTOSS_FP8_ATTN_SUM_DOT", "1") == "1"
 KV_DELAYED = os.environ.get("GPTOSS_FP8_ATTN_KV_DELAYED", "1") == "1"
 # dS's delta of the dequantized dO8 (the dP products' dO), default; A4_DELTA_DO8=0: of the bf16 dO (module doc: dO)
 DELTA_DO8 = os.environ.get("A4_DELTA_DO8", "1") != "0"
-# dO's scale from this call's amax (one amax pass) instead of the previous call's (module doc: dO)
-DO_CURRENT = os.environ.get("A4_DO_CURRENT", "0") == "1"
+# dO's scale from this call's amax (one amax pass), default; A4_DO_CURRENT=0: the previous call's (module doc: dO)
+DO_CURRENT = os.environ.get("A4_DO_CURRENT", "1") != "0"
 ONE_LOAD_DKDV = os.environ.get("GPTOSS_FP8_ATTN_ONE_LOAD_DKDV", "0") == "1"
 ONE_LOAD_DQ = os.environ.get("GPTOSS_FP8_ATTN_ONE_LOAD_DQ", "0") == "1"
 PRE_BM = int(os.environ.get("GPTOSS_FP8_ATTN_PRE_BM", "128"))
@@ -344,8 +344,9 @@ def quant_fp8_current(xs, scale):
 
 class Fp8AttnState:
     """Per attention layer: deq = [Q dequant scale, dO dequant scale, dS quant multiplier, -, K dequant scale,
-    V dequant scale, -, -] (fp32): the delayed scales, from the amaxes the previous step's kernels recorded; and the
-    Scheme 4 call seed (fp8_attn_signs.CallSeed; layer: the index in its key, default creation order)."""
+    V dequant scale, -, -] (fp32): the delayed scales, from the amaxes the previous step's kernels recorded (dO's is
+    replaced by this call's amax in the backward, A4_DO_CURRENT, default); and the Scheme 4 call seed
+    (fp8_attn_signs.CallSeed; layer: the index in its key, default creation order)."""
 
     def __init__(self, layer=None):
         self.deq = None
@@ -564,8 +565,9 @@ def _fp8_bwd_pre_kernel(
     HAS_SINK: tl.constexpr, BLOCK_M: tl.constexpr, D: tl.constexpr, DQ8: tl.constexpr = 0,
 ):
     """delta = rowsum(O dO) (bf16 inputs, fp32; DQ8, A4_DELTA_DO8: dS's delta of the dequantized dO8 instead, the sink
-    gradient's still of the bf16 dO), the dsink partials, dO quantized with the delayed scale DEQ[1] (saturating;
-    SC[3] <- it) and dO's amax for the next step."""
+    gradient's still of the bf16 dO), the dsink partials, dO quantized with the scale DEQ[1] (this call's amax,
+    A4_DO_CURRENT, default; the delayed one with A4_DO_CURRENT=0; saturating; SC[3] <- it) and dO's amax for the next
+    step."""
     pid_m = tl.program_id(0)
     h = tl.program_id(1)
     b = tl.program_id(2).to(tl.int64)
@@ -2408,7 +2410,7 @@ class GptOssSinkAttnFp8Func(torch.autograd.Function):
 
 def gptoss_sink_attn_fp8(q, k, v, sink=None, softmax_scale=None, window_size=(-1, 0), out_sbhd=False, state=None):
     """FP8 (e4m3, per-tensor scales) GPT-OSS sink attention. state: an Fp8AttnState per attention layer (the
-    delayed Q / dO / dS scales); a fresh one (current scaling for this call) if None."""
+    delayed Q / dS scales, and dO's with A4_DO_CURRENT=0); a fresh one (current scaling for this call) if None."""
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** -0.5
     st = state if state is not None else Fp8AttnState()
