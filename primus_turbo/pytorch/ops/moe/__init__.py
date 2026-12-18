@@ -10,3 +10,4 @@ from .moe_dispatch_combine import *
 from .moe_permute import *
 from .tokens_per_expert_to_mask import *
 from .zero_ep_dispatch import *
+from .zero_moe import *
