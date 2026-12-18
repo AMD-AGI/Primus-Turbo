@@ -14,7 +14,7 @@ Zero is a family of modules over one shared SDMA layer:
 | --- | --- | --- | --- | --- |
 | common | user-mode SDMA queues and packets, the gfx1250 queue registry, system-scope sync | yes | yes | available |
 | [ZeroEP](#zeroep) | MoE expert-parallel dispatch, replay and combine through a shared staging pool (`ZeroEPPool`) | yes | yes | available |
-| [Zero collectives](#zero-collectives) | standalone all-gather, reduce-scatter, all-reduce, all-to-all; the SDMA pusher and workspace the fused ops share | yes | pusher only | available |
+| [Zero collectives](#zero-collectives) | standalone all-gather, reduce-scatter, all-reduce, all-to-all; the SDMA pusher and workspace the fused ops share | yes | all-gather, all-to-all | available |
 | Zero GEMM | the Zero GEMM tile (HipKittens-based, HIP) and its split-K weight gradient | yes | yes | planned |
 | Zero collective GEMMs | fused AG+GEMM, GEMM+RS, A2A+GEMM, GEMM+A2A and their group variants | yes | yes | planned |
 
@@ -239,8 +239,11 @@ HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 8 benchmark/ops/training/bench_zero_
 semantics of `all_gather_into_tensor`, `reduce_scatter_tensor`, `all_reduce` and `all_to_all_single`, but
 only the SDMA copy engines move the data: a post kernel writes the packets of a call into the user-mode
 queues and rings their doorbells, and a join at the end of the call waits for the copies on the stream.
-The reduce of reduce-scatter and all-reduce runs on CUs (`num_cus` workgroups) and reads this GPU's memory only. gfx1250
-only; on gfx950 the module provides the pusher and workspace that the fused ops build on.
+The reduce of reduce-scatter and all-reduce runs on CUs (`num_cus` workgroups) and reads this GPU's memory only.
+
+gfx950 has `zero_all_gather`, `zero_all_to_all` and `zero_symmetric_empty`, and the pusher and workspace
+that the fused ops build on; reduce-scatter and all-reduce are gfx1250 only (gfx950 has no reduce kernel
+yet). See [gfx950](#gfx950-mi355x).
 
 Two paths per call:
 
@@ -286,7 +289,7 @@ into a CUDA graph after one eager call of the same shape (the first creates the 
 workspace); from then on the epochs live on the device, so replays and eager calls may alternate.
 
 Options: `chunks` (pieces per peer, pipelining the copies with the reduce), `num_queues` (at most 8 for
-all-gather / all-to-all), `mode` (`"push"` or `"pull"` for the two-hop path) and `num_cus` (the reduce).
+all-gather / all-to-all; gfx1250 only), `mode` (`"push"` or `"pull"` for the two-hop path) and `num_cus` (the reduce).
 Environment: `HSA_ENABLE_SDMA=0`; `PRIMUS_TURBO_ZERO_BANK_MB`, and ROCclr's `GPU_STREAMOPS_CP_WAIT=1`
 for a join on the CP with no wave resident while the copies run ([env.md](../env.md)).
 
@@ -333,6 +336,57 @@ hops: `mode="push"` into any `out`; one hop: `out` from `zero_symmetric_empty`.
 A post and its join cost ~10-20 µs, so RCCL is faster below ~32 MiB; on the two-hop path the receiver's
 engines copy every row once more, and the engines' local writes top out at ~1.1 TB/s.
 
+### gfx950 (MI355X)
+
+`zero_all_gather` and `zero_all_to_all` run on gfx950 with the same semantics and paths; what differs:
+
+- no reduce-scatter or all-reduce (no gfx950 reduce kernel yet), and no CUDA graph capture (the epochs
+  stay on the host);
+- `num_queues` is not used. A GPU has 8 SDMA engines a kernel can drive (the even ones), KFD recommends
+  one of them per link, and an engine serves its queues in turn at about 61 GB/s in total, whatever the
+  copies are. So every xfer of a call has a queue of its own (`ZeroPusher._xfer_engines`): the copies to
+  a peer on that link's engine, and what is not a copy to a peer (the own block, a block into the own
+  bank, the receive side's waits and its copies out of the bank) on the engines no link uses. Up to 4
+  ranks leave enough of those for all of it; 8 ranks leave one, which takes the own copy and, on one
+  queue, the waits of the one-hop path, while the two-hop path's receive copies share the link engines.
+
+8x MI355X in one xGMI hive, `HSA_ENABLE_SDMA=0`, RCCL on its default (kernel) path;
+`bench_zero_collectives.py --ops ag a2a --suite sweep concurrent`. µs per call, the message is the send
+buffer per rank; in place: `x` is the own block of a symmetric `out`.
+
+| Ranks | Op | Message | RCCL | Zero, two hops (push / pull) | Zero, one hop | Zero, one hop in place |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | all-gather | 4 MiB | 111.0 | 266.2 / 236.9 | 129.8 | 117.3 |
+| | | 64 MiB | 1312.0 | 2588.9 / 2078.6 | 1359.8 | 1146.2 |
+| | | 1 GiB | 19538.1 | 40420.2 / 31998.5 | 21077.6 | 17598.4 |
+| | all-to-all | 4 MiB | 39.9 | 50.5 / 54.0 | 50.3 (two hops) | |
+| | | 64 MiB | 223.0 | 472.2 / 565.0 | 199.0 | |
+| | | 1 GiB | 2858.0 | 4931.5 / 5947.8 | 2659.4 | |
+| 4 | all-gather | 4 MiB | 112.6 | 158.6 / 165.0 | 99.9 | 99.9 |
+| | | 64 MiB | 1267.9 | 1444.1 / 1343.8 | 1126.8 | 1126.7 |
+| | | 1 GiB | 19504.1 | 21735.5 / 20701.3 | 17581.2 | 17578.7 |
+| | all-to-all | 4 MiB | 49.5 | 57.6 / 58.3 | 57.2 (two hops) | |
+| | | 64 MiB | 373.7 | 462.7 / 453.8 | 308.3 | |
+| | | 1 GiB | 5431.1 | 5624.6 / 5242.5 | 4415.2 | |
+
+The one-hop path runs at the engines' rate, 10-23% ahead of RCCL from 16 MiB per peer up at 4 ranks and
+for the in-place all-gather and the large all-to-all at 8; the 8-rank all-gather into a separate `out`
+is 4-8% behind, its own copy sharing the one free engine with the waits. The two-hop path is up to 2x
+behind RCCL at 8 ranks (two copies of every byte on the same 7 link engines) and within 14% at 4.
+
+Overlapped with a bf16 GEMM 16384 x 7168 x 8192 (~1.42 ms alone), started together:
+
+| Ranks | Collective (message per rank) | RCCL: GEMM slowdown | Zero: GEMM slowdown | Both done, RCCL | Both done, Zero |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 8 | all-gather 64 MiB (one hop) | +42.7% | +9.5% | 2047.7 | 1579.9 |
+| | all-gather 64 MiB (two hops) | +41.8% | +9.3% | 2062.4 | 2599.7 |
+| | all-to-all 64 MiB (one hop) | +3.3% | +0.7% | 1500.8 | 1460.3 |
+| 4 | all-gather 64 MiB (one hop) | +19.3% | +6.3% | 1710.3 | 1526.9 |
+| | all-gather 64 MiB (two hops) | +19.2% | +7.1% | 1702.3 | 1534.6 |
+| | all-to-all 64 MiB (one hop) | +0.5% | +0.6% | 1437.1 | 1436.0 |
+
+Each point is one run (the median of 20 calls). RCCL's copy-engine path was not measured.
+
 ### Tests and benchmarks
 
 ```bash
@@ -340,6 +394,9 @@ HSA_ENABLE_SDMA=0 pytest tests/pytorch/ops/test_zero_plan.py tests/pytorch/ops/t
     tests/pytorch/ops/test_zero_collective_cp_join.py tests/pytorch/ops/test_zero_collective_push.py \
     tests/pytorch/ops/test_zero_collectives.py tests/pytorch/ops/test_zero_sdma_registry.py
 HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 4 benchmark/ops/training/bench_zero_collectives.py
+# gfx950: all-gather and all-to-all only
+HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 8 benchmark/ops/training/bench_zero_collectives.py \
+    --ops ag a2a --suite sweep shapes concurrent
 ```
 
 ## Known limits

@@ -4,10 +4,10 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Zero* standalone collectives for gfx1250: all-gather, reduce-scatter, all-reduce and (even) all-to-all
-whose data only the SDMA copy engines move, with the packets written by a GPU kernel (``Poster.post_xfers``)
-into user-mode queues. The reduce-scatter's sum runs on a few compute units and reads this GPU's memory
-only. See ``docs/features/zero.md``.
+"""Zero* standalone collectives for gfx1250 (all-gather and all-to-all: gfx950 too): all-gather,
+reduce-scatter, all-reduce and (even) all-to-all whose data only the SDMA copy engines move, with the
+packets written by a GPU kernel (``Poster.post_xfers``) into user-mode queues. The reduce-scatter's sum
+runs on a few compute units and reads this GPU's memory only. See ``docs/features/zero.md``.
 
     ``zero_all_gather``      ``x [M, ...] -> [R * M, ...]``, rank-major (``all_gather_into_tensor``)
     ``zero_reduce_scatter``  ``x [R * M, ...] -> [M, ...]``, the sum (``reduce_scatter_tensor``)
@@ -23,6 +23,11 @@ GEMMs, so both may be mixed. The calls can be captured into a CUDA graph (after 
 shape: the first creates the SDMA queues and grows the workspace); from the first captured call on the
 epochs live on the device (``ZeroPusher``), so replays and eager calls may follow each other on the
 stream. Set ``HSA_ENABLE_SDMA=0``.
+
+gfx950 (MI355X): all-gather and all-to-all only (no reduce kernel yet); the epochs stay on the host, so
+no CUDA graph capture; and ``num_queues`` is not used: every xfer has a queue of its own, the copies to
+a peer on that link's SDMA engine and everything else on the engines no link uses
+(``ZeroPusher._xfer_engines``).
 
 Paths: the general one moves the peers' data through this rank's bank of the Zero* workspace (two hops:
 ``push`` lands it there, ``pull`` reads it from the sender's bank; the receiver's engines copy it into
@@ -77,9 +82,31 @@ def _align(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
 
 
-def _check_arch(name: str) -> None:
-    if _arch() != "gfx1250":
-        raise RuntimeError(f"{name}: the Zero* standalone collectives run on gfx1250 only, not {_arch()}")
+def _check_arch(name: str, archs: tuple = ("gfx1250",)) -> None:
+    if _arch() not in archs:
+        raise RuntimeError(f"{name}: runs on {' and '.join(archs)} only, not {_arch()}")
+
+
+# all-gather and all-to-all only move bytes; reduce-scatter and all-reduce need the reduce kernel, which
+# gfx950 has none of
+GATHER_ARCHS = ("gfx1250", "gfx950")
+
+_ABSENT = [0, 0, 0, 0, 0, 1]  # an xfer of no bytes: no packets
+
+
+def _send(peers: Sequence, own=None, signal=None, local=None, spread: bool = False) -> list:
+    """The send list of an Xfer post: ``peers`` the xfers to the peers (one each, or none), ``own`` the copy
+    of the own block, ``signal`` an xfer that copies nothing, ``local`` a copy into the own bank. gfx950
+    gives each a queue by its place in the list (``ZeroPusher._xfer_engines``): xfer j to peer j, then
+    the copy that stays on this rank (``local``, else ``own``) and last the signal (with a ``local``: the
+    own copy), absent ones as empty xfers; not for a ``spread`` post (``ZeroPusher.xfers``)."""
+    if _arch() != "gfx950" or spread:
+        return (
+            [x for x in (signal, local) if x is not None] + list(peers) + ([own] if own is not None else [])
+        )
+    assert signal is None or local is None
+    first, second = (local, own) if local is not None else (own, signal)
+    return list(peers) + [_ABSENT if x is None else x for x in (first, second)]
 
 
 def _nbytes(t: torch.Tensor) -> int:
@@ -124,7 +151,7 @@ def zero_symmetric_empty(shape: Sequence[int], dtype: torch.dtype, group: dist.P
     """A buffer mapped on every rank of ``group`` (collective: every rank, same order, same shape). An
     ``out`` of ``zero_all_gather`` / ``zero_all_to_all`` inside it, at the same offset on every rank, takes
     the one-hop path.     Buffers live until the process exits."""
-    _check_arch("zero_symmetric_empty")
+    _check_arch("zero_symmetric_empty", GATHER_ARCHS)
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             "zero_symmetric_empty maps memory on every rank; call it before CUDA graph capture"
@@ -178,7 +205,7 @@ def _segments(total: int, per_slot_cap: int):
 def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
     """All-gather (``blocks_in`` False: every peer gets all of ``x``) and all-to-all (True: peer d gets
     block d of ``x``): both send one M-byte block per peer and receive one per peer into ``out``."""
-    _check_arch(name)
+    _check_arch(name, GATHER_ARCHS)
     assert x.is_contiguous(), f"{name}: x must be contiguous"
     assert mode in (None,) + MODES, f"{name}: mode {mode!r}"
     # num_queues at most half the lane's (8 by default): one launch posts the sends and the receives,
@@ -201,6 +228,13 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
     peer_out = _symmetric(group, out) if R > 1 and M > ONE_HOP_MIN_BYTES else None
     if M == 0:
         return out
+    if _arch() == "gfx950":
+        # the Xfer posts have queues of their own, a fixed one per xfer (ZeroPusher._xfer_engines)
+        num_queues = None
+        if R == 1:  # no SDMA queues without a peer
+            if own:
+                out.copy_(x)
+            return out
     if peer_out is not None:
         # nothing on the receiver consumes pieces early: one piece per peer, each on its own engine
         chunks = _chunks(chunks or 1, M)
@@ -229,9 +263,18 @@ def _gather_like(name, x, group, out, chunks, num_queues, mode, blocks_in):
             sub,
             blocks_in,
             own,
+            _spread(pusher, mode, blocks_in),
         )
         pusher.join()
     return out
+
+
+def _spread(pusher, mode: str, blocks_in: bool) -> bool:
+    """gfx950, the pull all-gather when the receive copies run on the link engines (too few free ones,
+    ``ZeroPusher._xfer_engines``): its sends are two copies that stay on this rank (``x`` into the bank,
+    the own block) and its links are idle until the bank fills, so the pieces of the two go round all
+    the link engines rather than one after the other on the one free engine."""
+    return _arch() == "gfx950" and mode == "pull" and not blocks_in and pusher.xfer_poll_queues > 0
 
 
 def _one_hop_plan(r: int, R: int, M: int, chunks: int, sub: int, blocks_in: bool, own: bool) -> Plan:
@@ -243,22 +286,30 @@ def _one_hop_plan(r: int, R: int, M: int, chunks: int, sub: int, blocks_in: bool
         return buf("x", r, d * M if blocks_in else 0)
 
     # READY: no copy, but one piece per chunk (empty pieces are skipped with their fences)
-    send = [[0, 0, chunks * PIECE_ALIGN, 0, 0, 1, *[_flag(p, READY_SUB, r) for p in plan.peers]]]
-    send += [
-        [x(p), buf("out", p, r * M), M, _flag(r, READY_SUB, p), 8, 0, _flag(p, sub, r)] for p in plan.peers
-    ]
-    if own:
-        send.append([x(r), buf("out", r, r * M), M, 0, 0, 0])
+    send = _send(
+        [[x(p), buf("out", p, r * M), M, _flag(r, READY_SUB, p), 8, 0, _flag(p, sub, r)] for p in plan.peers],
+        own=[x(r), buf("out", r, r * M), M, 0, 0, 0] if own else None,
+        signal=[0, 0, chunks * PIECE_ALIGN, 0, 0, 1, *[_flag(p, READY_SUB, r) for p in plan.peers]],
+    )
     recv = [[0, 0, M, _flag(r, sub, p), 8, 1] for p in plan.peers]
     plan.xfers(chunks, send, recv)
     return plan
 
 
 def _bank_plan(
-    r: int, R: int, M: int, b: int, chunks: int, mode: str, sub: int, blocks_in: bool, own: bool
+    r: int,
+    R: int,
+    M: int,
+    b: int,
+    chunks: int,
+    mode: str,
+    sub: int,
+    blocks_in: bool,
+    own: bool,
+    spread: bool = False,
 ) -> Plan:
     """One segment (``b`` bytes per block, buffers at the segment) of the two-hop all-gather / all-to-all
-    of rank ``r``."""
+    of rank ``r``. ``spread`` (gfx950, pull all-gather): see ``_spread``."""
     plan = Plan(r, R)
     S = _align(b, PIECE_ALIGN)
 
@@ -268,19 +319,20 @@ def _bank_plan(
     def out(d):
         return buf("out", r, d * M)
 
-    peers = plan.peers
+    peers, local = plan.peers, None
     if mode == "push":
         send = [[x(p), bank(p, _slot(p, r, R) * S), b, 0, 0, 0, _flag(p, sub, r)] for p in peers]
         recv = [[bank(r, _slot(r, p, R) * S), out(p), b, _flag(r, sub, p), 8, 0] for p in peers]
     elif not blocks_in:  # pull all-gather: x once into this rank's bank, every peer told
-        send = [[x(r), bank(r), b, 0, 0, 0, *[_flag(p, sub, r) for p in peers]]] if peers else []
+        send = [_ABSENT] * len(peers) if _arch() == "gfx950" and not spread else []
+        local = [x(r), bank(r), b, 0, 0, 0, *[_flag(p, sub, r) for p in peers]] if peers else None
         recv = [[bank(p), out(p), b, _flag(r, sub, p), 8, 0] for p in peers]
     else:  # pull all-to-all: block p into this rank's bank slot p, peer p told
         send = [[x(p), bank(r, _slot(r, p, R) * S), b, 0, 0, 0, _flag(p, sub, r)] for p in peers]
         recv = [[bank(p, _slot(p, r, R) * S), out(p), b, _flag(r, sub, p), 8, 0] for p in peers]
-    if own:
-        send.append([x(r), out(r), b, 0, 0, 0])
-    plan.xfers(chunks, send, recv)
+    spread = spread and mode == "pull" and not blocks_in
+    send = _send(send, own=[x(r), out(r), b, 0, 0, 0] if own else None, local=local, spread=spread)
+    plan.xfers(chunks, send, recv, spread)
     return plan
 
 

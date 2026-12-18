@@ -111,8 +111,11 @@ class Plan:
         self.posts: list = []
         self.steps: list = []
 
-    def xfers(self, chunks: int, send: Sequence, recv: Sequence) -> None:
-        self.posts.append(("xfers", dict(chunks=chunks, send=list(send), recv=list(recv))))
+    def xfers(self, chunks: int, send: Sequence, recv: Sequence, spread: bool = False) -> None:
+        kw = dict(chunks=chunks, send=list(send), recv=list(recv))
+        if spread:
+            kw["spread"] = True
+        self.posts.append(("xfers", kw))
 
     def push(self, **kw) -> None:
         self.posts.append(("push", kw))
@@ -286,11 +289,30 @@ def _piece_items(plan: Plan, method: str, kw: dict, Q: int):
         )
 
 
-def _expand(plan: Plan, method: str, kw: dict, num_queues: int, arch: str):
+def _expand(plan: Plan, method: str, kw: dict, num_queues: int, arch: str, poll_queues: int = 0):
     """(poster, queue, item) of a post."""
     if method == "xfers":
-        for role, xs in (("send", kw["send"]), ("recv", kw["recv"])):
-            for q, it in _xfer_items(kw["chunks"], xs, num_queues):
+        if arch == "gfx950" and not kw.get("spread"):
+            # ZeroPusher._xfers_gfx950: posters of their own, a queue per xfer
+            P = len(plan.peers)
+            if not P:
+                return
+            send, recv = kw["send"], kw["recv"]
+            if send and len(send) != P + 2:
+                raise PlanError(
+                    f"gfx950: {len(send)} send xfers, not one per peer, the own and the signal ({P + 2})"
+                )
+            posts = [("xfer send", send, P + 2)]
+            if poll_queues and all(x[5] for x in recv):
+                posts.append(("xfer poll", recv, poll_queues))
+            else:
+                if recv and len(recv) != P:
+                    raise PlanError(f"gfx950: {len(recv)} receive xfers, not one per peer ({P})")
+                posts.append(("xfer recv", recv, P))
+        else:
+            posts = [("send", kw["send"], num_queues), ("recv", kw["recv"], num_queues)]
+        for role, xs, Q in posts:
+            for q, it in _xfer_items(kw["chunks"], xs, Q):
                 yield role, q, it
         return
     if not plan.peers:
@@ -304,8 +326,11 @@ def _expand(plan: Plan, method: str, kw: dict, num_queues: int, arch: str):
 # ---- the checks ----
 
 
-def check(plans: Sequence[Plan], num_queues: int, arch: str, name: str = "plan") -> None:
-    """Check one call's plans of every rank (``plans[r]`` rank r's); raises ``PlanError``."""
+def check(
+    plans: Sequence[Plan], num_queues: int, arch: str, name: str = "plan", poll_queues: int = 0
+) -> None:
+    """Check one call's plans of every rank (``plans[r]`` rank r's); raises ``PlanError``. ``poll_queues``:
+    ``ZeroPusher.xfer_poll_queues``."""
     descs: list = []
     succ: list = []
     producers: dict = {}
@@ -329,7 +354,7 @@ def check(plans: Sequence[Plan], num_queues: int, arch: str, name: str = "plan")
     for r, plan in enumerate(plans):
         last: dict = {}
         for i, (method, kw) in enumerate(plan.posts):
-            for role, q, it in _expand(plan, method, kw, num_queues, arch):
+            for role, q, it in _expand(plan, method, kw, num_queues, arch, poll_queues):
                 n = node(
                     f"rank {r} post {i} ({method}) {role} queue {q}: {it.desc}",
                     it.polls,
@@ -413,10 +438,11 @@ def get_plan(pusher, describe: Callable[..., Plan], *args) -> Plan:
     """This rank's plan ``describe(rank, num_ranks, *args)`` on ``pusher``'s group: built for every rank and
     checked on the first call, then cached."""
     R = pusher.num_ranks
-    key = (describe, args, R, pusher.rank, pusher.num_queues)
+    poll_queues = getattr(pusher, "xfer_poll_queues", 0)
+    key = (describe, args, R, pusher.rank, pusher.num_queues, poll_queues)
     plan = _PLANS.get(key)
     if plan is None:
         plans = [describe(r, R, *args) for r in range(R)]
-        check(plans, pusher.num_queues, _arch(), describe.__name__.strip("_"))
+        check(plans, pusher.num_queues, _arch(), describe.__name__.strip("_"), poll_queues)
         plan = _PLANS[key] = plans[pusher.rank]
     return plan
