@@ -20,6 +20,10 @@ scales; a layer's first step takes current-scaling amax passes):
     dO the dP = dO8 V8^T products take, so dS = P (dP - delta) cancels consistently when one key dominates a row (with
     the bf16 dO, the dO cast error is left in dP - delta, and dQ / dK of near one-hot rows become cast noise). The sink
     gradient (-sum exp(sink - lse) delta: no dP term to cancel) keeps the bf16 delta.
+    A4_DO_CURRENT=1 (default off): dO takes a current scale (this call's amax, one more pass over dO) instead of the
+    delayed one. In a gradient burst (dO amax several x the previous call's) the delayed scale clamps the largest dO
+    entries at 448: few entries, but most of dO's energy when the burst is heavy-tailed; dV = P^T dO8 loses it, and so
+    do dQ / dK (with the bf16 delta, also inconsistently).
   * P: in [0, 1]; computed pre-multiplied by 2^8 (folded into the exp2 offset: free) and cast to e4m3; 2^-8 is folded
     back in the fp32 epilogue.
   * dS: 2x headroom (GPTOSS_FP8_ATTN_DS_MARGIN), amax recorded by the dQ kernel. The first step uses the bound
@@ -102,6 +106,8 @@ SUM_DOT = os.environ.get("GPTOSS_FP8_ATTN_SUM_DOT", "1") == "1"
 KV_DELAYED = os.environ.get("GPTOSS_FP8_ATTN_KV_DELAYED", "1") == "1"
 # dS's delta of the dequantized dO8 (the dP products' dO), default; A4_DELTA_DO8=0: of the bf16 dO (module doc: dO)
 DELTA_DO8 = os.environ.get("A4_DELTA_DO8", "1") != "0"
+# dO's scale from this call's amax (one amax pass) instead of the previous call's (module doc: dO)
+DO_CURRENT = os.environ.get("A4_DO_CURRENT", "0") == "1"
 ONE_LOAD_DKDV = os.environ.get("GPTOSS_FP8_ATTN_ONE_LOAD_DKDV", "0") == "1"
 ONE_LOAD_DQ = os.environ.get("GPTOSS_FP8_ATTN_ONE_LOAD_DQ", "0") == "1"
 PRE_BM = int(os.environ.get("GPTOSS_FP8_ATTN_PRE_BM", "128"))
@@ -2198,6 +2204,8 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
         _amax_into(do, st.deq[1:], 0)
         _init_ds_kernel[(1,)](st.deq, sc, D=d)
         st.do_init = True
+    elif DO_CURRENT:  # this call's dO amax (_fin_kernel's delayed DEQ[1] for the next call is overwritten again)
+        _amax_into(do, st.deq[1:], 0)
     do8 = torch.empty_strided(do.shape, do.stride(), dtype=FP8, device=dev)
     delta = torch.empty_like(lse)  # ND
     nl = torch.empty_like(lse)

@@ -41,7 +41,8 @@ H, HK, D = 8, 1, 64
 @pytest.fixture
 def mod_state():
     """module settings a test changes (scheme, dS scale, debug hooks), restored afterwards."""
-    keys = ("SCH", "DS_ROW", "QK_SIG", "LEGACY", "CAP", "DBG", "DBG_FS", "DBG_NODPS", "DBG_OPS", "DELTA_DO8")
+    keys = ("SCH", "DS_ROW", "QK_SIG", "LEGACY", "CAP", "DBG", "DBG_FS", "DBG_NODPS", "DBG_OPS", "DELTA_DO8",
+            "DO_CURRENT")
     old = {k: getattr(fa, k) for k in keys}
     yield fa
     for k, v in old.items():
@@ -242,6 +243,58 @@ def test_delta_do8_diffuse_accuracy(mod_state, win):
         assert err[True][n] <= err[False][n] * 1.05 + 1e-4, (n, err)
 
 
+# ------------------------------------------------------------------ current dO scale (A4_DO_CURRENT)
+def _burst_do(do, f=40.0, ntok=4, seed=7):
+    """a heavy-tailed gradient burst: ntok tokens' dO times f (most of dO's energy)."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    idx = torch.randperm(do.shape[1], device="cuda", generator=g)[:ntok]
+    out = do.float().clone()
+    out[:, idx] *= f
+    return out.bfloat16()
+
+
+@pytest.mark.parametrize("win", [-1, 128])
+@pytest.mark.parametrize("sch", [0, 4])
+def test_do_current_steady_bit_equal(mod_state, win, sch):
+    """A4_DO_CURRENT with the same inputs twice (dO amax unchanged): the current scale equals the delayed one, every
+    output is bit-equal to the knob off; the call's dO scale is its own amax / 448."""
+    q, k, v, do, sink = _inputs(512, seed=4)
+    fa.install_hooks()
+    fa.SCH = sch
+    out = {}
+    for cur in (False, True):
+        fa.DO_CURRENT = cur
+        out[cur] = _run(q, k, v, do, sink, win)
+    for n in NAMES:
+        assert _bad(out[True][n], out[False][n]) == 0, n
+    assert out[True]["sc"][3].item() == (do.float().abs().max() / 448.0).item()
+
+
+@pytest.mark.parametrize("win", [-1, 128])
+@pytest.mark.parametrize("sch", [0, 4])
+def test_do_current_burst_accuracy(mod_state, win, sch):
+    """a dO burst after a steady call (4 tokens x 40): the delayed dO scale clamps the burst at 448, so dV and, through
+    dS, dQ / dK lose most of the gradient; the current scale keeps them at the steady call's accuracy (fp64)."""
+    q, k, v, do, sink = _inputs(1024, seed=5)
+    dob = _burst_do(do)
+    r64, r64s = _ref(q, k, v, dob, sink, win), _ref(q, k, v, do, sink, win)
+    fa.install_hooks()
+    fa.SCH = sch
+    err = {}
+    for cur in (False, True):
+        fa.DO_CURRENT = cur
+        st = fa.Fp8AttnState(layer=0)
+        _step(q, k, v, do, sink, win, st)
+        out = _step(q, k, v, dob, sink, win, st)
+        torch.cuda.synchronize()
+        err[cur] = {n: _rel(out[n], r64[n]) for n in ("dq", "dk", "dv", "dsink")}
+    steady = {n: _rel(_run(q, k, v, do, sink, win)[n], r64s[n]) for n in ("dq", "dk", "dv")}
+    assert err[False]["dv"] > 0.3, err
+    for n in ("dq", "dk", "dv"):
+        assert err[True][n] <= 1.5 * steady[n] + 1e-3, (n, err, steady)
+    assert err[True]["dsink"] == err[False]["dsink"], err
+
+
 # ------------------------------------------------------------------ Scheme 4 definition
 def _fmix(x):
     return scheme2._fmix_t(x)
@@ -345,12 +398,13 @@ def test_seed_word_derivation(mod_state):
 
 
 @pytest.mark.parametrize("win", [-1, 128])
-@pytest.mark.parametrize("dq8", [False, True])
-def test_graph_replay_matches_eager(mod_state, win, dq8):
+@pytest.mark.parametrize("dq8,cur", [(False, False), (True, False), (True, True)])
+def test_graph_replay_matches_eager(mod_state, win, dq8, cur):
     q, k, v, do, sink = _inputs(512, seed=2)
     fa.install_hooks()
     fa.SCH = 4
     fa.DELTA_DO8 = dq8
+    fa.DO_CURRENT = cur
     scheme2.set_dseed(11)
     st = fa.Fp8AttnState(layer=1)
     for _ in range(2):
