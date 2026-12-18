@@ -15,14 +15,17 @@ import torch
 
 from primus_turbo.triton.normalization.rmsnorm_kernel import (
     rmsnorm_bwd_finalize_kernel,
+    rmsnorm_bwd_finalize_wide_kernel,
     rmsnorm_bwd_kernel_grid_stride,
     rmsnorm_bwd_kernel_multi_row,
     rmsnorm_bwd_residual_kernel_grid_stride,
     rmsnorm_bwd_residual_kernel_multi_row,
+    rmsnorm_bwd_residual_kernel_prefetch,
     rmsnorm_fwd_kernel,
     rmsnorm_fwd_kernel_multi_row,
     rmsnorm_fwd_residual_kernel,
     rmsnorm_fwd_residual_kernel_multi_row,
+    rmsnorm_fwd_residual_kernel_stream,
 )
 
 
@@ -114,6 +117,34 @@ def _finalize_dgamma(dg_partial: torch.Tensor, gamma_dtype: torch.dtype) -> torc
         BLOCK_H=BLOCK_H,
         BLOCK_N=BLOCK_N,
         num_warps=2,
+        num_stages=1,
+    )
+    return dg
+
+
+def _residual_stream_ok(H: int, *tensors: torch.Tensor) -> bool:
+    """The residual variant's streaming fwd / prefetch bwd: H in (4096, 8192], unit hidden strides."""
+    return 4096 < H <= 8192 and all(t.stride(1) == 1 for t in tensors)
+
+
+def _finalize_dgamma_wide(dg_partial: torch.Tensor, gamma_dtype: torch.dtype) -> torch.Tensor:
+    """Reduce (n_parts, H) fp32 partials to dgamma[H], one program per 32-wide column slab."""
+    n_parts, H = dg_partial.shape
+    if n_parts > _FINALIZE_TRITON_MAX_PARTS:
+        return dg_partial.sum(dim=0).to(gamma_dtype)
+    dg = torch.empty(H, device=dg_partial.device, dtype=gamma_dtype)
+    BLOCK_H = min(32, _next_pow2(H))
+    BLOCK_N = min(128, _next_pow2(max(n_parts, 1)))
+    grid = ((H + BLOCK_H - 1) // BLOCK_H,)
+    rmsnorm_bwd_finalize_wide_kernel[grid](
+        dg_partial,
+        dg,
+        n_parts,
+        dg_partial.stride(0),
+        H=H,
+        BLOCK_H=BLOCK_H,
+        BLOCK_N=BLOCK_N,
+        num_warps=4,
         num_stages=1,
     )
     return dg
@@ -267,6 +298,27 @@ def rmsnorm_fwd_residual_impl(
     y = torch.empty_like(x2)
     x_plus_r = torch.empty_like(x2)
     rstd = torch.empty(B, device=x.device, dtype=torch.float32)
+    if _residual_stream_ok(H, x2, r2, y, x_plus_r):
+        BLOCK_H, num_warps, num_stages = _next_pow2(H), 8, 2
+        rmsnorm_fwd_residual_kernel_stream[(B,)](
+            x2,
+            r2,
+            gamma,
+            y,
+            x_plus_r,
+            rstd,
+            x2.stride(0),
+            r2.stride(0),
+            y.stride(0),
+            x_plus_r.stride(0),
+            H=H,
+            eps=eps,
+            BLOCK_H=BLOCK_H,
+            SKIP_Y_STORE=skip_y_store,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        return y, x_plus_r, rstd, BLOCK_H, 1, num_warps, num_stages
     BLOCK_H, ROWS, num_warps, num_stages = _pick_config(H, B)
     if ROWS == 1:
         rmsnorm_fwd_residual_kernel[(B,)](
@@ -346,6 +398,32 @@ def rmsnorm_bwd_residual_impl(
     else:
         dxpr2 = _reshape_batch_hidden(dxpr, H)
     dx = torch.empty_like(x_plus_r)
+    if dxpr is not None and B >= 1 and _residual_stream_ok(H, x_plus_r, dy2, dxpr2, dx):
+        # Persistent, one program per CU; dgamma partials reduced by the wide finalize.
+        num_programs = min(_num_cus(x_plus_r.device.index), B)
+        dg_partial = torch.empty(num_programs, H, device=x_plus_r.device, dtype=torch.float32)
+        rmsnorm_bwd_residual_kernel_prefetch[(num_programs,)](
+            dy2,
+            dxpr2,
+            x_plus_r,
+            gamma,
+            rstd,
+            dx,
+            dg_partial,
+            x_plus_r.stride(0),
+            dy2.stride(0),
+            dxpr2.stride(0),
+            dx.stride(0),
+            dg_partial.stride(0),
+            B,
+            H=H,
+            BLOCK_H=_next_pow2(H),
+            ROWS=1,
+            NPROG=num_programs,
+            num_warps=8,
+            num_stages=1,
+        )
+        return dx, _finalize_dgamma_wide(dg_partial, gamma.dtype)
     mode, BLOCK_H, GR, num_warps, num_stages = _pick_bwd_config(H, B, residual=True)
     if mode == "multi":
         ROWS = GR
