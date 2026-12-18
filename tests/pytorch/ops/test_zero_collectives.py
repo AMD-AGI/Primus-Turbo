@@ -4,7 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Zero* standalone collectives (``primus_turbo.pytorch.ops.zero_collective``) on gfx1250: all-gather and all-to-all
+"""Zero* standalone collectives (``primus_turbo.pytorch.ops.zero_collective``) on gfx1250, and the all-gather and
+all-to-all cases on gfx950 (which has no reduce kernel and no CUDA graph capture): all-gather and all-to-all
 bitwise against the exact gathered data (and RCCL), reduce-scatter and all-reduce against an fp64
 reference and bitwise against themselves (all-reduce: the same bits on every rank); every path (push, pull, symmetric one-hop, in-place), bf16 / fp32 / uint8,
 odd sizes, chunk counts that do not divide, pieces above 64 MiB, segments past the bank cap, GiB
@@ -29,10 +30,10 @@ import torch
 import torch.distributed as dist
 
 from primus_turbo.common import envs
-from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 from primus_turbo.pytorch.kernels.zero.runtime import available as zero_collective_available
 
-# On gfx1250 (MI455X) only.
+# On gfx1250 (MI455X) and, the all-gather and all-to-all cases, gfx950 (MI355X).
 pytestmark = pytest.mark.gfx1250
 
 MODES = ("push", "pull", "sym", "inplace")
@@ -65,6 +66,8 @@ class Suite:
         self.group = group
         self.R, self.rank = group.size(), group.rank()
         self.share_gpu = share_gpu
+        # gfx950: all-gather and all-to-all only
+        self.gather_only = is_gfx950()
         self.failures = []
         self.cases = 0
         self._sym = {}
@@ -124,6 +127,8 @@ class Suite:
                 self.fail(f"{tag}: differs from RCCL")
 
     def rs(self, rows, cols, dtype, seed, poison=False, repeat=True, **kw):
+        if self.gather_only:
+            return
         from primus_turbo.pytorch.ops.zero_collective import zero_reduce_scatter
 
         R, rank = self.R, self.rank
@@ -157,6 +162,8 @@ class Suite:
                 self.fail(f"{tag}: not bitwise reproducible")
 
     def ar(self, numel, dtype, kind, seed, poison=False, **kw):
+        if self.gather_only:
+            return
         """all-reduce of ``numel`` elements: against an fp64 reference, the same bits on every rank and
         again on a second call. ``kind``: ``"new"`` (out allocated), ``"out"`` (a given out), ``"sym"``
         (out in a symmetric buffer), ``"inplace"`` (x is out), ``"inplace_sym"`` (x is out, symmetric)."""
@@ -222,6 +229,8 @@ class Suite:
         for it in range(calls):
             seed = 5000 + 100 * it
             kind = it % 3
+            if kind == 1 and self.gather_only:
+                continue
             chunks = (1, 3, 2, 8)[it % 4]
             nq = (8, 3, 8, 6)[(it // 3) % 4] if kind in (0, 2) else (8, 3, 5, 6)[(it // 3) % 4]
             mode = ("push", "pull", "sym")[it % 3] if sym else ("push", "pull")[it % 2]
@@ -248,7 +257,7 @@ class Suite:
         torch.cuda.synchronize()
         for it, (kind, ref, y, tol) in enumerate(work):
             self.cases += 1
-            tag = f"back-to-back call {it} ({kind}{', sym' if sym else ''})"
+            tag = f"back-to-back call {it} of those run ({kind}{', sym' if sym else ''})"
             if tol is None:
                 if not torch.equal(y.view(torch.uint8), ref.view(torch.uint8)):
                     self.fail(f"{tag}: data differs")
@@ -431,8 +440,9 @@ def run_suite(quick, share_gpu):
         # pieces (24 KiB per block) smaller than a reduce tile: tiles span pieces
         s.ar(2048 * 1536, dt, "sym", nxt(), chunks=64)
         s.ar(2048 * 1536, dt, "inplace", nxt(), chunks=64, poison=True)
-    s.graph_capture()
-    s.too_many_queues_rejected()
+    if not s.gather_only:  # gfx950: the epochs live on the host, and the Xfer posts take no queue count
+        s.graph_capture()
+        s.too_many_queues_rejected()
     s.back_to_back(sym=True)
     s.back_to_back(sym=False, M=1024)
     if not quick and not share_gpu:
@@ -510,8 +520,8 @@ def _torchrun(nproc, *extra):
 
 
 _needs_zero = pytest.mark.skipif(
-    not (torch.cuda.is_available() and is_gfx1250() and zero_collective_available()),
-    reason="the Zero* collectives need a build with Zero and a gfx1250 GPU",
+    not (torch.cuda.is_available() and (is_gfx1250() or is_gfx950()) and zero_collective_available()),
+    reason="the Zero* collectives need a build with Zero and a gfx1250 or gfx950 GPU",
 )
 
 

@@ -83,6 +83,11 @@ class ZeroPusher:
         # on engines that are no peer's link engine. Created on first use.
         self._local_poster = None
         self._local_posted = False
+        # gfx950: the posters of the Xfer posts (xfers), each item kind on engines of its own; see
+        # _xfer_engines. Created on first use.
+        self._xfer_send = self._xfer_recv = self._xfer_poll = None
+        self._xfer_posted: list = []
+        self._xfer_layout = None
         self._send_posted = False
         self._notify_deferred = False
         # (chunks, slot) -> [counters, total]: the int64 [chunks] tile counters a GEMM of that many chunks
@@ -127,6 +132,85 @@ class ZeroPusher:
         links, even, _ = self._engines()
         engines = [2 * ((links[i % P] // 2 + i // P) % even) for i in range(self.num_queues)]
         return module.Poster(owner, engines)
+
+    def _xfer_engines(self):
+        """gfx950: the engines of the Xfer posts' queues, (send, receive, polls), with P peers.
+
+        An engine serves its queues in turn, and a link carries no more than one engine moves (about
+        61 GB/s on MI355X), so what shares an engine with a peer's copy slows that copy down: a second
+        copy halves it, and a queue that only polls a flag of a peer still takes a quarter of it. The
+        engines that are no peer's link engine (``free``, at least one) take what is not a copy to a peer:
+
+        - send, P + 2 queues: queue j the copies to peer j, on its link engine; queue P this rank's own
+          copies (the own block, a block into the own bank), on a free engine; queue P + 1 the signals
+          that copy nothing (READY) and a second own copy, on the first link engine.
+        - receive, P queues: with P more free engines, on those: the receive side's polls and its copies
+          out of the banks stay off the link engines. With fewer (8 ranks have one free engine), on the
+          link engines, and
+        - polls, one queue on a free engine: the receive xfers of a post that copies nothing (the one-hop
+          path's waits for the peers' pieces), one after the other; None when ``receive`` is on free
+          engines."""
+        if self._xfer_layout is None:
+            P = len(self.peers)
+            links, _, free = self._engines()
+            own = free[0] if free else links[0]
+            spare = free[1 : 1 + P]
+            if len(spare) == P:
+                recv, poll = spare, None
+            else:
+                recv, poll = list(links), (free[1] if len(free) > 1 else own)
+            self._xfer_layout = (list(links) + [own, links[0]], recv, poll)
+        return self._xfer_layout
+
+    @property
+    def xfer_poll_queues(self) -> int:
+        """The queues of an Xfer post's receive side that copies nothing (``plan.check``): gfx950 with too
+        few free engines 1 (see ``_xfer_engines``), else 0 (the receive poster's)."""
+        if _arch() != "gfx950" or not self.peers:
+            return 0
+        return 0 if self._xfer_engines()[2] is None else 1
+
+    def _xfers_gfx950(self, chunks: int, send, recv) -> None:
+        P = len(self.peers)
+        e, kw = self.call_epoch(), self.epoch_args()
+        module, name = _require_module(), self.ws.group.group_name
+        send_engines, recv_engines, poll_engine = self._xfer_engines()
+        sp = rp = None
+        if send:
+            if len(send) != P + 2:
+                raise ValueError(
+                    f"gfx950: an Xfer post's send list has one xfer per peer, the own copy and the signal "
+                    f"({P + 2}; absent ones zero bytes), got {len(send)}"
+                )
+            if self._xfer_send is None:
+                _no_capture("their SDMA queues")
+                self._xfer_send = module.Poster(f"zero_collective_xfer/{name}", send_engines)
+            sp = self._xfer_send
+        if recv:
+            if poll_engine is not None and all(x[5] for x in recv):
+                if self._xfer_poll is None:
+                    _no_capture("their SDMA queues")
+                    self._xfer_poll = module.Poster(f"zero_collective_xfer_poll/{name}", [poll_engine])
+                rp = self._xfer_poll
+            else:
+                if len(recv) != P:
+                    raise ValueError(
+                        f"gfx950: an Xfer post's receive list has one xfer per peer ({P}), got {len(recv)}"
+                    )
+                if self._xfer_recv is None:
+                    _no_capture("their SDMA queues")
+                    self._xfer_recv = module.Poster(f"zero_collective_xfer_recv/{name}", recv_engines)
+                rp = self._xfer_recv
+        if sp is not None and rp is not None:
+            sp.post_xfers(chunks, list(send), e, True, e, defer=True, **kw)
+            rp.post_xfers(chunks, list(recv), e, True, e, pair=sp, **kw)
+        elif sp is not None:
+            sp.post_xfers(chunks, list(send), e, True, e, **kw)
+        elif rp is not None:
+            rp.post_xfers(chunks, list(recv), e, True, e, **kw)
+        for poster in (sp, rp):
+            if poster is not None and poster not in self._xfer_posted:
+                self._xfer_posted.append(poster)
 
     def bank_addr(self, rank: int, epoch: int) -> int:
         return self.ws.bank_addr(rank, epoch)
@@ -394,12 +478,29 @@ class ZeroPusher:
             )
         return self._recv_poster
 
-    def xfers(self, chunks: int, send: Sequence[Sequence[int]], recv: Sequence[Sequence[int]]) -> None:
+    def xfers(
+        self,
+        chunks: int,
+        send: Sequence[Sequence[int]],
+        recv: Sequence[Sequence[int]],
+        spread: bool = False,
+    ) -> None:
         """Post, on the current stream and in one launch, the ``send`` xfers on this pusher's engines and the
         ``recv`` xfers on the receive engines (``Poster.post_xfers``: ``[src, dst, bytes, poll,
         poll_stride, nocopy, fence...]``, ``chunks`` pieces each; bank addresses from ``call_bank``). Polls
-        wait until the polled flag has reached this call's epoch; fences raise flags to it."""
+        wait until the polled flag has reached this call's epoch; fences raise flags to it.
+
+        gfx950: on posters of their own, with a fixed place for each kind of xfer (``_xfer_engines``):
+        ``send`` is P + 2 xfers, xfer j to peer j, xfer P the own copy, xfer P + 1 the signal; ``recv`` P,
+        xfer j from peer j (any number when none of them copies). An absent one is zero bytes. ``spread``
+        posts as the other architectures do instead, on the pusher's own posters, item ``c X + x`` of the
+        X xfers on queue ``(c X + x) % num_queues``: the pieces of a few xfers that stay on this rank
+        then run on all the link engines, which beats one free engine when the links are idle meanwhile."""
         assert 1 <= chunks <= MAX_CHUNKS
+        if _arch() == "gfx950" and not spread:
+            if self.peers:
+                self._xfers_gfx950(chunks, send, recv)
+            return
         e, kw = self.call_epoch(), self.epoch_args()
         if recv:
             rp = self._recv_poster_get()
@@ -447,6 +548,9 @@ class ZeroPusher:
         if self._local_posted:
             self._local_poster.join()
             self._local_posted = False
+        for poster in self._xfer_posted:
+            poster.join()
+        self._xfer_posted.clear()
 
     def destroy(self) -> None:
         if self.poster is not None:
@@ -457,6 +561,9 @@ class ZeroPusher:
             self._gated_poster.destroy()
         if self._local_poster is not None:
             self._local_poster.destroy()
+        for poster in (self._xfer_send, self._xfer_recv, self._xfer_poll):
+            if poster is not None:
+                poster.destroy()
         self._destroyed = True
 
 

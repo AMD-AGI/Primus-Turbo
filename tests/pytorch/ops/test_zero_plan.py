@@ -64,6 +64,7 @@ def _bind(method, a, k):
 def arch(monkeypatch, request):
     name = getattr(request, "param", "gfx1250")
     monkeypatch.setattr(P, "_arch", lambda: name)
+    monkeypatch.setattr(C, "_arch", lambda: name)  # the ops lay their xfers out by architecture
     monkeypatch.setattr(P, "_PLANS", {})
     return name
 
@@ -93,6 +94,42 @@ def test_collectives_pass(R, blocks_in, own):
             _check_op(C._bank_plan, R, b, b, chunks, mode, sub, blocks_in, own, num_queues=3)
     for b, chunks in [(256, 4), (6 * MiB + 2, 5)]:
         _check_op(C._rs_plan, R, 2 * b, b, chunks)
+
+
+@pytest.mark.parametrize("R", RANKS)
+@pytest.mark.parametrize("blocks_in", [False, True])
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("poll_queues", [0, 1])
+def test_collectives_pass_gfx950(monkeypatch, R, blocks_in, own, poll_queues):
+    """gfx950: a queue per xfer (ZeroPusher._xfer_engines), the polls of a receive side that copies
+    nothing on one queue (poll_queues 1) or on the receive poster's."""
+    monkeypatch.setattr(C, "_arch", lambda: "gfx950")
+    sub = C.A2A_SUB if blocks_in else C.AG_SUB
+
+    def check(describe, *args):
+        plans = [describe(r, R, *args) for r in range(R)]
+        for plan in plans:
+            for _, kw in plan.posts:
+                assert len(kw["send"]) == R + 1 and len(kw["recv"]) == R - 1
+        P.check(plans, R - 1, "gfx950", "test", poll_queues)
+
+    for M, chunks in [(3 * MiB, 1), (3 * MiB + 512, 3), (40 * MiB, 8)]:
+        check(C._one_hop_plan, M, chunks, sub, blocks_in, own)
+    for mode in C.MODES:
+        for b, chunks in [(256, 4), (5000, 3), (64 * MiB, 8), (8 * MiB + 256, 64)]:
+            check(C._bank_plan, b, b, chunks, mode, sub, blocks_in, own)
+    # the pull all-gather spread over the pusher's own posters
+    for b, chunks in [(256, 4), (64 * MiB, 8)]:
+        plans = [C._bank_plan(r, R, b, b, chunks, "pull", sub, blocks_in, own, True) for r in range(R)]
+        assert all(kw.get("spread", False) is not blocks_in for p in plans for _, kw in p.posts)
+        P.check(plans, R - 1, "gfx950", "test", poll_queues)
+
+
+def test_gfx950_send_list_checked():
+    plan = P.Plan(0, 4)
+    plan.xfers(1, [[0, 0, 0, 0, 0, 1]], [])
+    with pytest.raises(P.PlanError, match="send xfers"):
+        P.check([plan] + [P.Plan(r, 4) for r in range(1, 4)], 3, "gfx950", "test")
 
 
 @pytest.mark.parametrize("R", RANKS)
@@ -212,7 +249,8 @@ def test_launch_resolves(device):
         ((method, kw),) = p.calls
         send = [[xp, p.call_bank(q) + C._slot(q, 1, R) * M, M, 0, 0, 0, flag(q, 1)] for q in p.peers]
         recv = [[p.call_bank(1) + C._slot(1, q, R) * M, op + q * M, M, flag(1, q), 8, 0] for q in p.peers]
-        assert method == "xfers" and kw == dict(chunks=2, send=send + [[xp, op + M, M, 0, 0, 0]], recv=recv)
+        want = dict(chunks=2, send=send + [[xp, op + M, M, 0, 0, 0]], recv=recv, spread=False)
+        assert method == "xfers" and kw == want
     assert len(p.plans) == 1 and len(P._PLANS) == 1
     p._epoch += 1  # the other bank (eager), the same (device)
     P.launch(p, {"x": 0, "out": 0}, C._bank_plan, *args)
