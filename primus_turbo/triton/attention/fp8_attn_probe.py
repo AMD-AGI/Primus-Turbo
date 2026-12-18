@@ -11,7 +11,8 @@ replayed after its training backward on a sub-problem from the call's exact inpu
 scales, Scheme 4 seed counter): batch 0, KV head 0 with its G query heads, the first S_p = NUMBUG_ATTN_PROBE_S (2048)
 positions (causal: those rows see the same keys as in the full call). The replay runs the _s4 kernels with the probe
 dump (DBG_OPS 2 = DBGM 3): each chained product's e4m3 operands as its accumulator takes them and its fp32 result.
-Per product, the signed error vs fp64 of the same e4m3 operands:
+Per product, the signed error beyond correct rounding, value - RN_fp32(ref), ref = fp64 of the same e4m3 operands
+(every probed value is an fp32 WMMA result or accumulator; the output's own rounding is not the WMMA bias):
 
   product   pass  accumulation              operands                          fp64 reference
   QK        fwd   one WMMA (K = D)          q8, k8                            q8 k8^T on the causal / window entries
@@ -33,7 +34,8 @@ Replays: "kernel" = the arm's scheme, "plain" = SCH 0 on the same inputs (the po
 "fs1" / "fs2" = every sigma forced to +1 / -1 (DBG_FS): kappa = (e+ + e-) / 2 is the residual bias Scheme 4 cannot
 cancel, d = (e+ - e-) / 2 the sigma-carried part whose tile sums give the Scheme 4 noise (fs1 = Scheme 1 for the
 chained products). Statistics per product: bias = mean(e) / rms(ref); z_tile = mean(e) / cluster-robust standard
-error over the sigma tiles (the elements of one program tile share its sigma); z_iid. Pass bars (verdict): the arm's
+error over the sigma tiles (the elements of one program tile share its sigma); z_iid; bias_total / z_tile_total
+of value - ref (rounding included) for reference. Pass bars (verdict): the arm's
 |z_tile| <= 3 (and |kappa z| <= 3), the plain replay's z_tile <= -5.
 
 Repro gate (record "repro"): the kernel replay's e4m3 Q / K / V and scales equal the training call's sub-block bit for
@@ -148,11 +150,12 @@ def _error(layer, win, why):
 
 
 # ----------------------------------------------------------------------------------------------
-# hooks (GptOssSinkAttnFp8Func)
+# hooks (gptoss_sink_attn_fp8 -> GptOssSinkAttnFp8Func)
 # ----------------------------------------------------------------------------------------------
 def begin(q, k, v, sink, sm_scale, window_size, st):
-    """forward, before the training call: on a probe step, the first call of a probed layer (grad mode, not in a graph
-    capture, every delayed scale initialized): its sub-problem inputs and pre-call state. None otherwise."""
+    """gptoss_sink_attn_fp8, before the training call (grad mode is off inside the Function's forward): on a probe
+    step, the first call of a probed layer (grad mode, not in a graph capture, every delayed scale initialized): its
+    sub-problem inputs and pre-call state. None otherwise."""
     pr = _s2().PROBE
     layer = st.seed.layer if st.seed is not None else None
     if not pr["on"] or layer not in pr.get("layers", ()) or ("attn", layer) in pr["done"]:
@@ -270,9 +273,15 @@ def _ftile(lf, g, s, dev):
     return (r // s) * (s // rows) + (r % s) // rows
 
 
+def _rn(ref):
+    """the correctly rounded fp32 value of the fp64 reference (every probed value is an fp32 WMMA / accumulator)."""
+    return ref.float().double()
+
+
 def _ev(val, ref, tile):
+    """(error beyond correct rounding = value - RN_fp32(ref), fp64 reference, sigma tile), flattened."""
     ref = ref.reshape(-1)
-    return val.reshape(-1) - ref, ref, tile.reshape(-1).contiguous()
+    return val.reshape(-1) - _rn(ref), ref, tile.reshape(-1).contiguous()
 
 
 def _chained(nb, r):
@@ -335,15 +344,16 @@ def _single(nb, r):
     out = {}
     for op, (a8, b8) in ops.items():
         ref = (_f64(a8) @ _f64(b8).T)[ok]
-        ep = _wmma(a8, b8, False)[ok].double() - ref
-        em = _wmma(a8, b8, True)[ok].double() - ref
+        rn = _rn(ref)
+        ep = _wmma(a8, b8, False)[ok].double() - rn
+        em = _wmma(a8, b8, True)[ok].double() - rn
         ps = None
         for name, salt, tk, sig in sites[op]:
             tile = tiles[tk]
             ek = torch.where(_sigma(r["word"], signs.SALTS[salt], tile) > 0, ep, em) if sig else ep
             pt = _stats(ep, ref, tile)
             out[name] = (_stats(ek, ref, tile) if sig else pt, pt, _kstats(ep, em, ref, tile) if s4 else None)
-        del ref, ep, em
+        del ref, rn, ep, em
     return out
 
 
@@ -356,29 +366,42 @@ def _z(m, se):
     return 0.0 if m == 0 else math.copysign(1e9, m)
 
 
-def _stats(e, ref, tile):
-    """e = value - fp64 reference (flattened); tile: sigma tile per element (the clusters of z_tile)."""
-    n = e.numel()
-    rr = float(ref.pow(2).mean().sqrt()) or 1.0
-    m = float(e.mean())
-    sd = float(e.std()) if n > 1 else 0.0
-    es = float(e.pow(2).sum())
+def _tile_se(e, tile, m):
+    """cluster-robust standard error of mean(e) over the sigma tiles; the number of tiles."""
     et = torch.bincount(tile, weights=e)
     nt = torch.bincount(tile).to(e.dtype)
     keep = nt > 0
     et, nt = et[keep], nt[keep]
     t = int(keep.sum())
-    se = float(((et - nt * m).pow(2).sum() * t / max(t - 1, 1)).sqrt()) / n
+    return float(((et - nt * m).pow(2).sum() * t / max(t - 1, 1)).sqrt()) / e.numel(), t
+
+
+def _stats(e, ref, tile):
+    """e = value - RN_fp32(fp64 reference) (flattened): the error beyond correct rounding, the pass metric (a correctly
+    rounded product has e = 0; the rounding of the output itself is not the WMMA bias). tile: sigma tile per element
+    (the clusters of z_tile: one Scheme 4 sigma per program tile, so elements of a tile are not independent).
+    *_total: the same for value - ref (rounding included); rn_bias: the bias of correct rounding alone."""
+    n = e.numel()
+    rr = float(ref.pow(2).mean().sqrt()) or 1.0
+    m = float(e.mean())
+    sd = float(e.std()) if n > 1 else 0.0
+    es = float(e.pow(2).sum())
+    se, t = _tile_se(e, tile, m)
+    r = _rn(ref) - ref
+    et = e + r
+    mt = float(et.mean())
     nz = e != 0
     return dict(bias=m / rr, ci95=1.96 * sd / math.sqrt(n) / rr,
                 below=float((e[nz] < 0).double().mean()) if bool(nz.any()) else float("nan"),
                 rms=math.sqrt(es / n) / rr,
                 snr_db=10 * math.log10(float(ref.pow(2).sum()) / es) if es > 0 else 999.0,
-                n=int(n), tiles=t, z_iid=_z(m, sd / math.sqrt(n)), z_tile=_z(m, se))
+                n=int(n), tiles=t, z_iid=_z(m, sd / math.sqrt(n)), z_tile=_z(m, se),
+                frac_exact=1.0 - float(nz.double().mean()),
+                bias_total=mt / rr, z_tile_total=_z(mt, _tile_se(et, tile, mt)[0]), rn_bias=float(r.mean()) / rr)
 
 
 def _kstats(ep, em, ref, tile):
-    """forced sigma +1 / -1 errors: kappa = (e+ + e-) / 2 (the residual bias), d = (e+ - e-) / 2 (the sigma-carried
+    """forced sigma +1 / -1 errors (beyond correct rounding): kappa = (e+ + e-) / 2 (the residual bias), d = (e+ - e-) / 2 (the sigma-carried
     part); s4_sd = the Scheme 4 noise of mean(e) from the tile sums of d; z = mean(kappa) / s4_sd."""
     n = ep.numel()
     rr = float(ref.pow(2).mean().sqrt()) or 1.0

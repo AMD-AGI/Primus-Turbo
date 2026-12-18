@@ -337,6 +337,7 @@ class Fp8AttnState:
         self.deq = None
         self.seed = CallSeed(layer)
         self.q_init = self.do_init = self.kv_init = False
+        self.nbp = None   # numbug probe: the inputs of the next call (gptoss_sink_attn_fp8 -> the Function's backward)
 
     def ensure(self, device):
         if self.deq is None:
@@ -2359,11 +2360,7 @@ class GptOssSinkAttnFp8Func(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, sink, sm_scale, window_size, out_sbhd, st):
         _dbg(f"fwd{window_size[0]}", q=q, k=k, v=v)
-        nbp = None
-        if not NB_QUIET[0]:   # numbug in-situ probe: this call's inputs and pre-call state, on probe steps only
-            from . import fp8_attn_probe
-
-            nbp = fp8_attn_probe.begin(q, k, v, sink, sm_scale, window_size, st)
+        nbp, st.nbp = getattr(st, "nbp", None), None   # numbug probe inputs (gptoss_sink_attn_fp8, probe steps only)
         o, lse, q8, k8, v8, sc, qk16 = fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd)
         ctx.nbp = nbp
         ctx.qkb = qk16 is not None
@@ -2392,7 +2389,13 @@ def gptoss_sink_attn_fp8(q, k, v, sink=None, softmax_scale=None, window_size=(-1
     delayed Q / dO / dS scales); a fresh one (current scaling for this call) if None."""
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** -0.5
-    return GptOssSinkAttnFp8Func.apply(
-        q, k, v, sink, float(softmax_scale), tuple(int(x) for x in window_size), bool(out_sbhd),
-        state if state is not None else Fp8AttnState(),
-    )
+    st = state if state is not None else Fp8AttnState()
+    ws = tuple(int(x) for x in window_size)
+    if not NB_QUIET[0] and torch.is_grad_enabled() and q.requires_grad:
+        # numbug in-situ probe (probe steps only): this call's inputs and pre-call state, taken here because grad mode
+        # is off inside the Function's forward (and a no-grad forward, e.g. before an activation recompute, has no
+        # backward); the forward hands them to its backward
+        from . import fp8_attn_probe
+
+        st.nbp = fp8_attn_probe.begin(q, k, v, sink, float(softmax_scale), ws, st)
+    return GptOssSinkAttnFp8Func.apply(q, k, v, sink, float(softmax_scale), ws, bool(out_sbhd), st)

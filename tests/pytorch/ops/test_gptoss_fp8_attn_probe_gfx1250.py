@@ -108,8 +108,8 @@ def test_probe_dump_leaves_outputs_unchanged(env, win, sch):
 @pytest.mark.parametrize("win", [-1, 128])
 @pytest.mark.parametrize("sch", [0, 1, 4])
 def test_probe_dump_layout(env, win, sch):
-    """relative rms error of every product vs fp64 of its dumped operands: ~1e-5 (WMMA rounding); a misplaced or
-    mis-signed dump block gives O(1)."""
+    """relative rms error of every product vs fp64 of its dumped operands: ~1e-5 .. 1e-3 (WMMA rounding; the plain
+    arm's floor bias accumulates over the dK / dV query steps); a misplaced or mis-signed dump block gives O(1)."""
     q, k, v, do, sink = _inputs(1, 1024, 8, 1)
     st = _warm(q, k, v, do, sink, win, sch)
     scheme2.PROBE.update(on=True, layers={0}, done=set(), out=[])
@@ -127,7 +127,7 @@ def test_probe_dump_layout(env, win, sch):
     assert set(ch) == want
     for p, (e, ref, tile) in ch.items():
         rel = float(e.pow(2).mean().sqrt() / ref.pow(2).mean().sqrt())
-        assert rel < 1e-3, (p, rel)
+        assert rel < 1e-2, (p, rel)
     assert set(single) == {"QK", "QK_dkdv", "QK_dq", "dP_dkdv", "dP_dq"}
     for p, (ks, ps, kap) in single.items():
         assert ks["rms"] < 1e-3 and ps["rms"] < 1e-3, (p, ks, ps)
