@@ -33,6 +33,7 @@
 #          and as the active scheme and compared with the FP64 exact product of the dequantized operands.
 ###############################################################################
 import hashlib
+import math
 import os
 import re as _re
 import zlib
@@ -1697,7 +1698,60 @@ def _want(layer):
     return PROBE["on"] and layer in PROBE.get("layers", ())
 
 
+# Scheme 4 sigma tile of the probe's error clustering (z_rn_tile): the program tile of the FP8 GEMM kernels (dsv4up /
+# grouped: one sigma per program tile, canonical 256 x 256); NUMBUG_PROBE_TILE="TM,TN".
+PROBE_TILE = tuple(int(x) for x in os.environ.get("NUMBUG_PROBE_TILE", "256,256").split(","))
+
+
+def _cl_var(e, key, m):
+    """cluster-robust variance of mean(e) (clusters = values of key, factor G / (G - 1)) and the number of clusters."""
+    es = torch.bincount(key, weights=e)
+    ns = torch.bincount(key).to(e.dtype)
+    keep = ns > 0
+    es, ns = es[keep], ns[keep]
+    g = int(keep.sum())
+    return float((es - ns * m).pow(2).sum()) * g / max(g - 1, 1) / e.numel() ** 2, g
+
+
+def _zr(m, v):
+    return m / math.sqrt(v) if v > 0 else (0.0 if m == 0 else math.copysign(1e9, m))
+
+
+def _rn_stats(out_dt, o, r, rr, mask, shape):
+    """error beyond correct rounding: value - RN_out_dtype(fp64 ref) (the output's own rounding is not the WMMA bias;
+    on a sign-skewed product RN alone shows a mean). z_rn_tile: cluster-robust over the Scheme 4 sigma tiles
+    (PROBE_TILE; the elements of one program tile share one sigma: anti-conservative if the tiles were smaller);
+    z_rn_2way: two-way (output rows x columns: operand rows / columns are shared by every tile) for a product without
+    a random sigma (plain, Scheme 1). n_tiles: with few tiles (dense / grouped sub-block 256 x 512: 2) the per-record
+    z_rn_tile is not informative; pool bias_rn over the records of a GEMM class (one record = one independent sigma
+    draw) instead."""
+    dev = o.device
+    idx = torch.arange(mask.numel(), device=dev).view(shape)
+    cdim, rdim = shape[-1], shape[-2]
+    col = idx % cdim
+    row = (idx // cdim) % rdim
+    grp = idx // (cdim * rdim)
+    tm, tn = PROBE_TILE
+    ntn = -(-cdim // tn)
+    ntm = -(-rdim // tm)
+    tile = ((grp * ntm + row // tm) * ntn + col // tn)[mask]
+    rows = (grp * rdim + row)[mask]
+    cols = (grp * cdim + col)[mask]
+    rn = r.to(out_dt).to(torch.float64)
+    e = o - rn
+    m = float(e.mean())
+    vt, nt = _cl_var(e, tile, m)
+    vr, _ = _cl_var(e, rows, m)
+    vc, _ = _cl_var(e, cols, m)
+    vi, _ = _cl_var(e, rows * (int(cols.max()) + 1) + cols, m)
+    v2 = vr + vc - vi
+    return dict(bias_rn=m / rr, z_rn_tile=_zr(m, vt), n_tiles=nt, z_rn_2way=_zr(m, v2 if v2 > 0 else max(vr, vc)),
+                frac_rn_exact=float((e == 0).double().mean()), rn_bias=float((rn - r).mean()) / rr,
+                out_dtype=str(out_dt).replace("torch.", ""))
+
+
 def _stats(out, ref):
+    dt = out.dtype
     out = out.to(torch.float64)
     m = ~((ref == 0) & (out == 0))  # drop exact-zero padding entries
     o, r = out[m], ref[m]
@@ -1705,10 +1759,12 @@ def _stats(out, ref):
     rr = r.pow(2).mean().sqrt()
     eb = o - r.to(torch.bfloat16).to(torch.float64)
     nz = eb != 0
-    return dict(bias=float(e.mean() / rr), ci95=float(1.96 * e.std() / e.numel() ** 0.5 / rr),
-                below=float((eb[nz] < 0).double().mean()) if nz.any() else float("nan"),
-                rms=float(e.pow(2).mean().sqrt() / rr), snr_db=float(10 * torch.log10(r.pow(2).sum() / e.pow(2).sum())),
-                n=int(e.numel()))
+    st = dict(bias=float(e.mean() / rr), ci95=float(1.96 * e.std() / e.numel() ** 0.5 / rr),
+              below=float((eb[nz] < 0).double().mean()) if nz.any() else float("nan"),
+              rms=float(e.pow(2).mean().sqrt() / rr), snr_db=float(10 * torch.log10(r.pow(2).sum() / e.pow(2).sum())),
+              n=int(e.numel()))
+    st.update(_rn_stats(dt, o, r, float(rr), m, tuple(out.shape)))
+    return st
 
 
 def _hbits_t(idx, k):

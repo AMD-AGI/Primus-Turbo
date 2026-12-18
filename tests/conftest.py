@@ -120,6 +120,8 @@ _GFX1250_ENABLED_TESTS = (
     # numbug instrumentation of the same attention: the in-situ bias probe (dump layout, outputs unchanged, the
     # replay equals the training call) and the per-call census.
     "tests/pytorch/ops/test_gptoss_fp8_attn_probe_gfx1250.py",
+    # scheme2 GEMM probe statistics beyond correct rounding (host-only).
+    "tests/pytorch/ops/test_scheme2_probe_rn.py",
 )
 
 
