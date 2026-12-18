@@ -315,10 +315,24 @@ def _chained(nb, r):
     tf = _ftile(lf, g, S, dev)
     cd = torch.arange(D, device=dev)
     out["PV"] = _ev(f[:R * D].view(R, D).double(), pw @ v8, tf[:, None].expand(R, D), cd[None, :].expand(R, D))
+    l0 = 256.0 if nb["sink"] is not None else 0.0
     if lf["lsum"] == 1:
-        l0 = 256.0 if nb["sink"] is not None else 0.0
         out["Psum"] = _ev(f[R * D:o1].double(), rc[:, 0] * l0 + pw.sum(1), tf)
-    del pw, w, rc, al
+    del pw, w, rc
+    # "@chain": the same products against the correctly rounded fp32 chain of the Scheme 4 step, acc <- RN(RN(alpha acc)
+    # + exact step product) (the rescale alpha acc is an fp32 multiply, not exact): the WMMA's own error per step
+    p8 = f[o1:o1 + R * S].view(R, S)
+    ch_pv = torch.zeros((R, D), dtype=torch.float32, device=dev)
+    ch_l = torch.full((R,), l0, dtype=torch.float32, device=dev)
+    for j in range(nst):
+        a = al[:, j].float()
+        blk = p8[:, j * bn:(j + 1) * bn].double()
+        ch_pv = ((ch_pv * a[:, None]).double() + blk @ v8[j * bn:(j + 1) * bn]).float()
+        ch_l = ((ch_l * a).double() + blk.sum(1)).float()
+    out["PV@chain"] = (f[:R * D].double() - ch_pv.double().reshape(-1),) + out["PV"][1:]
+    if lf["lsum"] == 1:
+        out["Psum@chain"] = (f[R * D:o1].double() - ch_l.double(),) + out["Psum"][1:]
+    del al, p8, ch_pv, ch_l
     # dK / dV dump: [dk S x D | dv S x D | P^T8 R x S | dS^T8 R x S] (operand rows h S + q, columns = keys)
     kd = dbg["dkdv"]
     o2 = 2 * S * D
@@ -490,5 +504,11 @@ def _records(nb, ch, single, repro, geo, word):
                    kernel=ks, plain_rerun=ps, verdict=_verdict(sch, ks, ps, kap))
         if kap is not None:
             rec["kappa"] = kap
+        pc = p + "@chain"
+        if pc in ch["kernel"]:   # diagnostics: vs the correctly rounded fp32 chain (not part of the verdict)
+            rec["chain"] = dict(kernel=_stats(*ch["kernel"][pc]))
+            if "fs1" in ch:
+                ep, ref, tile, col = ch["fs1"][pc]
+                rec["chain"]["kappa"] = _kstats(ep, ch["fs2"][pc][0], ref, tile, col)
         recs.append(rec)
     return recs

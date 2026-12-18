@@ -124,7 +124,7 @@ def test_probe_dump_layout(env, win, sch):
     finally:
         fa.NB_QUIET[0] -= 1
     want = {"PV", "dV", "dK", "dQ"} | ({"Psum"} if win < 0 and fa.LSUM_FULL == 1 else set())
-    assert set(ch) == want
+    assert {p for p in ch if "@" not in p} == want
     for p, (e, ref, tile, _) in ch.items():
         rel = float(e.pow(2).mean().sqrt() / ref.pow(2).mean().sqrt())
         assert rel < 1e-2, (p, rel)
