@@ -108,44 +108,47 @@ constexpr int SMEM_PADDING = 2; // Padding to avoid bank conflicts
  * Computes the E8M0 format scale factor for MXFP8 quantization.
  * E8M0 = 8-bit exponent only (no mantissa), representing powers of 2.
  *
+ * Rule = TransformerEngine MXFP8 (cast_mxfp8 + ptx::float_to_e8m0 / exp2f_rcp): the scale is
+ * amax / FP8_MAX rounded UP to a power of two, e = ceil(log2(amax / FP8_MAX)), so the block max
+ * never clips (|x| / 2^e <= FP8_MAX). With amax = (1 + f) * 2^(E - 127) and FP8_MAX = 1.75 * 2^P
+ * (P = 8 for E4M3, 15 for E5M2) that is e + 127 = E - P + (f > 0.75), evaluated on the exponent and
+ * mantissa bits (exact). It equals TE's round-up of the fp32 product amax * fl(1 / FP8_MAX) for every
+ * BF16 / FP16 amax (checked exhaustively) and every fp32 amax >= FP8_MAX * 2^-126 (below that TE's
+ * product is subnormal). The rounded-amax exponent used before (amax rounded to the FP8 mantissa width,
+ * then clamped to +-FP8_MAX * 2^e) clipped the block max by up to 9.7% when f in [0.75, 0.9375).
+ *   - biased 0 (amax <= FP8_MAX * 2^-127, incl. amax == 0): multiplier 1, as TE's exp2f_rcp(0).
+ *   - inf amax: 0xFE, NaN amax: 0xFF (TE's satfinite / NaN encodings); the multiplier is then 0
+ *     (a divide by +inf), as TE's exp2f_rcp(0xFE).
+ * r_scale_native = 2^e is the divisor of the scaled converter (exact power of two from the bits).
  */
 template <typename DType>
 __device__ __forceinline__ void compute_tile_scale(float r_amax, float &r_scale_native,
                                                    uint8_t &r_scale_e8m0) {
     using namespace primus_turbo::detail;
 
-    constexpr int hp_mbits    = FP32_MANTISSA_BITS;
-    constexpr int hp_ebits    = FP32_EXPONENT_BITS;
-    constexpr int hp_exp_bias = FP32_EXPONENT_EXP_BIAS;
-
-    constexpr int mbits =
-        std::is_same_v<DType, dtype::float8_e5m2> ? FP8E5M2_MANTISSA_BITS : FP8E4M3_MANTISSA_BITS;
+    constexpr int hp_mbits = FP32_MANTISSA_BITS;
     constexpr int target_max_pow2 = std::is_same_v<DType, dtype::float8_e5m2>
                                         ? FP8E5M2_TARGET_MAX_POW2
                                         : FP8E4M3_TARGET_MAX_POW2;
+    // FP8_MAX = 1.75 * 2^target_max_pow2 for both E4M3 (448) and E5M2 (57344): mantissa 0.75
+    constexpr uint32_t max_mant_bits = 0x600000u;
 
-    constexpr int e8m0_exponent_bias = E8M0_EXPONENT_BIAS;
+    const uint32_t amax_bits = float_as_uint(r_amax) & 0x7FFFFFFFu;
+    const int      exp_field = static_cast<int>(amax_bits >> hp_mbits);
+    const uint32_t mant      = amax_bits & ((1u << hp_mbits) - 1u);
 
-    uint32_t amax_bits = float_as_uint(r_amax);
+    int biased;
+    if (exp_field == 0xFF) {
+        biased = mant ? 0xFF : 0xFE; // NaN / inf amax
+    } else {
+        biased = exp_field - target_max_pow2 + (mant > max_mant_bits ? 1 : 0);
+        biased = biased > 0 ? biased : 0;
+    }
 
-    // round even (adaptive)
-    int val_to_add     = 1 << (hp_mbits - mbits - 1);
-    int hp_exp_mask    = (1 << (hp_ebits + 1)) - 1;
-    int extracted_pow2 = (((amax_bits + val_to_add) >> hp_mbits) & hp_exp_mask) - hp_exp_bias;
-    extracted_pow2     = extracted_pow2 - target_max_pow2;
-
-    // Clamp to exponents that can be represented in e8m0.
-    // Add 1 to upper bound to preserve NaN encoding behavior.
-    int scale_e8m0_unbiased = extracted_pow2;
-    scale_e8m0_unbiased =
-        scale_e8m0_unbiased > -e8m0_exponent_bias ? scale_e8m0_unbiased : -e8m0_exponent_bias;
-    scale_e8m0_unbiased   = scale_e8m0_unbiased < (e8m0_exponent_bias + 1) ? scale_e8m0_unbiased
-                                                                           : (e8m0_exponent_bias + 1);
-    int scale_e8m0_biased = scale_e8m0_unbiased + e8m0_exponent_bias;
-
-    // Store scale
-    r_scale_e8m0   = (uint8_t) scale_e8m0_biased;
-    r_scale_native = uint_as_float((uint32_t) scale_e8m0_biased << hp_mbits);
+    r_scale_e8m0   = static_cast<uint8_t>(biased);
+    r_scale_native = biased == 0     ? 1.0f
+                     : biased >= 0xFE ? __builtin_inff()
+                                      : uint_as_float(static_cast<uint32_t>(biased) << hp_mbits);
 }
 
 /*
