@@ -13,9 +13,18 @@
 
 """Select a packaged implementation once, without modifying installed sources."""
 
+from primus_turbo.common import envs
 from primus_turbo.common.flux import enabled
 
-if enabled("FLUX_ATTN_FLYDSL"):
+# PRIMUS_TURBO_ATTN_BWD_IMPL=mlperf: the MLPerf Llama2-70B LoRA backward lives in its own fork of
+# the #633 stock module, which hands every shape it was not tuned at to the current stock module.
+if envs.PRIMUS_TURBO_ATTN_BWD_IMPL == "mlperf":
+    if enabled("FLUX_ATTN_FLYDSL"):
+        raise ValueError(
+            "PRIMUS_TURBO_ATTN_BWD_IMPL=mlperf and FLUX_ATTN_FLYDSL=1 cannot be combined; set one of them"
+        )
+    from . import flash_attn_bwd_mlperf as _implementation
+elif enabled("FLUX_ATTN_FLYDSL"):
     from . import flash_attn_bwd_flux as _implementation
 else:
     from . import flash_attn_bwd_stock as _implementation
