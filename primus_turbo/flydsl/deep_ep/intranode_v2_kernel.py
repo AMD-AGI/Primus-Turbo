@@ -149,7 +149,7 @@ assert DISPATCH_LANDED_OFFSET + 8 * 4 <= SDMA_SENT_OFFSET
 assert SDMA_SENT_OFFSET + 2 * 8 * 4 <= COMBINE_FLAGS_OFFSET
 
 # a warp loads at most this much of a row before storing it, which bounds the VGPRs of a copy
-FANOUT_PIECE_BYTES = 8 * 1024
+FANOUT_PIECE_BYTES = TRAITS.v2_copy_piece_bytes
 # rows move global -> LDS -> global through the Tensor Data Mover: a warp copy of the row
 # through VGPRs caps how much each CU keeps in flight, and with it the bandwidth per CU
 USE_TDM = IS_GFX1250
