@@ -128,6 +128,8 @@ _GFX1250_ENABLED_TESTS = (
     "tests/pytorch/ops/test_flux_fp8_attn_probe_gfx1250.py",
     # FLUX.1 FP8 attention knobs: dS's delta of the dequantized dO8, the fp32 sum of the e4m3 P8, their defaults.
     "tests/pytorch/ops/test_flux_fp8_attn_knobs_gfx1250.py",
+    # MXFP8 experiment knobs (shrink fix, stochastic rounding, BF16 backward): torch references, CPU-only.
+    "tests/pytorch/ops/test_mxq_knobs.py",
 )
 
 

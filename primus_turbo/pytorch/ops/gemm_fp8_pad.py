@@ -128,6 +128,12 @@ class PaddedFP8GemmFunction(torch.autograd.Function):
         _s2.set_type("fwd", "dense_pad")
 
         mode = _mode(config)
+        from primus_turbo.pytorch.ops import mxq_knobs as _K
+
+        if _K.any_on():  # fail closed: the experiment knobs are wired on the unpadded MX path only
+            raise NotImplementedError(
+                f"PRIMUS_TURBO_MXQ_SHRINK_FIX / _MXQ_SR / _MXFP8_BWD_BF16 are not wired on the padded FP8 path "
+                f"({mode} {tuple(a.shape)} x {tuple(b.shape)}); unset them or use shapes the unpadded path takes")
         M, K = a.shape
         N = b.shape[0]
         Np, Kp = _rup(N), _rup(K)

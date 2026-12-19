@@ -72,6 +72,40 @@ def _nb_hash_bit(idx, k):
 
 
 @gluon.jit
+def _sr_fmix(x):
+    """murmur3 fmix32 of a uint32 tensor."""
+    x = x ^ (x >> 16)
+    x = x * 0x85EBCA6B
+    x = x ^ (x >> 13)
+    x = x * 0xC2B2AE35
+    x = x ^ (x >> 16)
+    return x
+
+
+@gluon.jit
+def _sr_bits(mi, ni, k):
+    """PRIMUS_TURBO_MXQ_SR dither bits (uint32 [128, 128]) of the elements (mi[:, None], ni[None, :]) of x under key k
+    (int32 bits): fmix32(fmix32(m ^ k) ^ n). Reference: ops/mxq_knobs.sr_bits_ref."""
+    rh = _sr_fmix(mi.to(gl.uint32) ^ k.to(gl.uint32, bitcast=True))
+    return _sr_fmix(rh[:, None] ^ ni.to(gl.uint32)[None, :])
+
+
+@gluon.jit
+def _sr_e4m3(q, h):
+    """Stochastic rounding of the scaled block values q (fp32, |q| <= FP8_MAX) onto the E4M3 grid with the uint32 bits
+    h: E[result] = q. Normal range: a uniform 20-bit dither added to the 20 fp32 mantissa bits below the E4M3 mantissa,
+    then truncated (a carry into the exponent lands on the next binade's first value); below 2^-6 (subnormal spacing
+    2^-9): floor(|q| * 2^9 + u) * 2^-9. 0 stays 0. The result is exact in E4M3, so the cast after it does not round.
+    Reference: ops/mxq_knobs.sr_round_ref."""
+    a = gl.abs(q)
+    r = (h >> 12).to(gl.int32)
+    nrm = ((a.to(gl.int32, bitcast=True) + r) & 0x7FF00000).to(gl.float32, bitcast=True)
+    sub = (a * 512.0 + r.to(gl.float32) * 9.5367431640625e-07).to(gl.int32).to(gl.float32) * 0.001953125
+    ar = gl.where(a < 0.015625, sub, nrm)
+    return gl.where(q < 0, -ar, ar)
+
+
+@gluon.jit
 def _store_word(S, r, kb, w, KB):
     """packed int32 word of row r, 128-chunk kb (4 E8M0 bytes, byte s = 32-block 4*kb + s)."""
     r64 = r.to(gl.int64)
@@ -82,7 +116,7 @@ def _store_word(S, r, kb, w, KB):
 @gluon.jit
 def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
              ROW: gl.constexpr, COL: gl.constexpr, CLAMP: gl.constexpr = True, kr=0, kt=0, RS: gl.constexpr = 0,
-             TS: gl.constexpr = 0, FLOOR: gl.constexpr = 0):
+             TS: gl.constexpr = 0, FLOOR: gl.constexpr = 0, SR: gl.constexpr = 0, ksr_r=0, ksr_t=0):
     LR: gl.constexpr = gl.DistributedLinearLayout(  # lane = half a row (64 contiguous columns)
         reg_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]],
         lane_bases=[[0, 64], [1, 0], [2, 0], [4, 0], [8, 0]],
@@ -129,8 +163,13 @@ def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: 
         q = x * gl.expand_dims(sc, 2)
         if CLAMP:
             q = gl.clamp(q, -FP8_MAX, FP8_MAX)
+        q = gl.reshape(q, (128, 128))
+        if SR:  # PRIMUS_TURBO_MXQ_SR: stochastic rounding, dither keyed by the element (m, n) of x
+            mi = tm * 128 + gl.arange(0, 128, layout=gl.SliceLayout(1, q.type.layout))
+            ni = tn * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, q.type.layout))
+            q = _sr_e4m3(q, _sr_bits(mi, ni, ksr_r))
         # regroup in-warp to 16 B x 8 lanes per row (storing the 64 B per lane of LR directly runs at ~5 TB/s)
-        q = gl.convert_layout(gl.reshape(q, (128, 128)).to(QR.dtype.element_ty), LSR)
+        q = gl.convert_layout(q.to(QR.dtype.element_ty), LSR)
         m_s = tm * 128 + gl.arange(0, 128, layout=gl.SliceLayout(1, LSR))
         n_s = tn * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, LSR))
         gl.store(QR + m_s[:, None].to(gl.int64) * N + n_s[None, :], q)
@@ -155,7 +194,12 @@ def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: 
         q = x * gl.expand_dims(sc, 1)
         if CLAMP:
             q = gl.clamp(q, -FP8_MAX, FP8_MAX)
-        q = gl.convert_layout(gl.reshape(q, (128, 128)).to(QT.dtype.element_ty), LSC)
+        q = gl.reshape(q, (128, 128))
+        if SR:  # rows of this [128, 128] tile are m (tokens), columns n: the same element coordinates as the row pass
+            mi = tm * 128 + gl.arange(0, 128, layout=gl.SliceLayout(1, q.type.layout))
+            ni = tn * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, q.type.layout))
+            q = _sr_e4m3(q, _sr_bits(mi, ni, ksr_t))
+        q = gl.convert_layout(q.to(QT.dtype.element_ty), LSC)
         m_s = tm * 128 + gl.arange(0, 128, layout=gl.SliceLayout(1, LSC))
         n_s = tn * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, LSC))
         gl.store(QT + n_s[None, :].to(gl.int64) * M + m_s[:, None], q)
@@ -165,11 +209,11 @@ def _mx_tile(src, tm, tn, QR, ER, QT, ET, M, N, FP8_MAX: gl.constexpr, MAX_EXP: 
         _store_word(ET, r, tm, w, M // 128)
 
 
-@gluon.jit(do_not_specialize=["kr", "kt"])
+@gluon.jit(do_not_specialize=["kr", "kt", "ksr_r", "ksr_t"])
 def _mx_dual_kernel(X, QR, ER, QT, ET, M, N, MV, NV, stride_x, FP8_MAX: gl.constexpr, MAX_EXP: gl.constexpr,
                     ROW: gl.constexpr, COL: gl.constexpr, NPROG: gl.constexpr, NS: gl.constexpr,
                     CLAMP: gl.constexpr = True, kr=0, kt=0, RS: gl.constexpr = 0, TS: gl.constexpr = 0,
-                    FLOOR: gl.constexpr = 0):
+                    FLOOR: gl.constexpr = 0, SR: gl.constexpr = 0, ksr_r=0, ksr_t=0):
     SH: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[128, 8]], [128, 128], [1, 0])
     pid = gl.program_id(0)
     nbm = M // 128
@@ -183,7 +227,8 @@ def _mx_dual_kernel(X, QR, ER, QT, ET, M, N, MV, NV, stride_x, FP8_MAX: gl.const
             tdm.async_load(xd, [(t % nbm) * 128, (t // nbm) * 128], bufs.index(0))
             tdm.async_wait(0)
             gl.barrier()
-            _mx_tile(bufs.index(0), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP, kr, kt, RS, TS, FLOOR)
+            _mx_tile(bufs.index(0), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP, kr, kt, RS, TS, FLOOR,
+                     SR, ksr_r, ksr_t)
             gl.barrier()
     else:
         for s in gl.static_range(NS - 1):
@@ -195,7 +240,8 @@ def _mx_dual_kernel(X, QR, ER, QT, ET, M, N, MV, NV, stride_x, FP8_MAX: gl.const
             tdm.async_wait(NS - 2)
             gl.barrier()
             tdm.async_load(xd, [(tl_ % nbm) * 128, (tl_ // nbm) * 128], bufs.index((it + NS - 1) % NS))
-            _mx_tile(bufs.index(it % NS), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP, kr, kt, RS, TS, FLOOR)
+            _mx_tile(bufs.index(it % NS), t % nbm, t // nbm, QR, ER, QT, ET, M, N, FP8_MAX, MAX_EXP, ROW, COL, CLAMP, kr, kt, RS, TS, FLOOR,
+                     SR, ksr_r, ksr_t)
             gl.barrier()
     tdm.async_wait(0)
 
@@ -222,12 +268,14 @@ _FLOOR = 1 if _FLOOR_ENV == "1e-4" else 0
 from primus_turbo import triton_fast_launch as _FL
 
 _FL_Q = []
+_FL_QSR = []
 
 
 def mx_quant_dual(x, dtype=torch.float8_e4m3fn, row=True, col=True, ns=None, wpc=None, nprog=None, clamp=None,
-                  pad_to=None, nb=None):
+                  pad_to=None, nb=None, sr=None):
     """x bf16 [M, N] -> (qr [M, N], er packed [M/128, N*4], qt [N, M], et packed [N/128, M*4]); a disabled
-    direction returns (None, None)."""
+    direction returns (None, None). sr=(row key, column key) int32 (ops/mxq_knobs.sr_keys): stochastic rounding of the
+    E4M3 cast (PRIMUS_TURBO_MXQ_SR); None (default): round to nearest."""
     assert x.dim() == 2 and x.stride(1) == 1 and x.dtype == torch.bfloat16
     assert (x.stride(0) * 2) % 16 == 0 and x.data_ptr() % 16 == 0
     MV, NV = x.shape
@@ -250,10 +298,18 @@ def mx_quant_dual(x, dtype=torch.float8_e4m3fn, row=True, col=True, ns=None, wpc
         if nb:
             kwq.update(kr=nb["kr"], kt=nb["kt"], RS=nb["rs"] if row else 0, TS=nb["ts"] if col else 0)
             skey = skey + (kwq["RS"], kwq["TS"])
-        if not _FL_Q:
-            _FL_Q.append(_FL.FastLaunch(_mx_dual_kernel, runtime=("kr", "kt")))
-        _FL_Q[0]((nprog,), skey, (x, qr if row else dummy_q, er if row else dummy_e, qt if col else dummy_q,
-                                  et if col else dummy_e, M, N, MV, NV, x.stride(0)), kwq)
+        if sr is not None:
+            kwq.update(SR=1, ksr_r=int(sr[0]), ksr_t=int(sr[1]))
+            skey = skey + ("sr",)
+            if not _FL_QSR:
+                _FL_QSR.append(_FL.FastLaunch(_mx_dual_kernel, runtime=("kr", "kt", "ksr_r", "ksr_t")))
+            fl = _FL_QSR[0]
+        else:
+            if not _FL_Q:
+                _FL_Q.append(_FL.FastLaunch(_mx_dual_kernel, runtime=("kr", "kt")))
+            fl = _FL_Q[0]
+        fl((nprog,), skey, (x, qr if row else dummy_q, er if row else dummy_e, qt if col else dummy_q,
+                            et if col else dummy_e, M, N, MV, NV, x.stride(0)), kwq)
         return qr, er, qt, et
     _mx_dual_kernel[(nprog,)](
         x,
@@ -276,6 +332,7 @@ def mx_quant_dual(x, dtype=torch.float8_e4m3fn, row=True, col=True, ns=None, wpc
         FLOOR=_FLOOR,
         num_warps=8,
         **(dict(kr=nb["kr"], kt=nb["kt"], RS=nb["rs"] if row else 0, TS=nb["ts"] if col else 0) if nb else {}),
+        **(dict(SR=1, ksr_r=int(sr[0]), ksr_t=int(sr[1])) if sr is not None else {}),
     )
     return qr, er, qt, et
 

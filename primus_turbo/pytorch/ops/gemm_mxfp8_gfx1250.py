@@ -20,6 +20,10 @@ weight's storage pointer and autograd version are unchanged (only safe if the op
 
 Enabled when PRIMUS_TURBO_MXFP8_GFX1250 != 0, the Gluon gate is open and the device is gfx1250; the MX_BLOCKWISE
 branch of gemm_fp8 routes here, everything else (block / tensorwise paths) is untouched.
+
+Experiment knobs (ops/mxq_knobs.py, all default off; unset = the code below without them, bit-identical):
+PRIMUS_TURBO_MXQ_SHRINK_FIX=1 (per-copy rescale c folded into each GEMM output), PRIMUS_TURBO_MXQ_SR=1 (stochastic
+rounding in the MX quant), PRIMUS_TURBO_MXFP8_BWD_BF16=1 (MXFP8 forward, BF16 dgrad / wgrad).
 """
 
 import os
@@ -27,6 +31,7 @@ from typing import Optional
 
 import torch
 
+from primus_turbo.pytorch.ops import mxq_knobs as _K
 from primus_turbo.pytorch.ops.utils import (
     _get_dummy_wgrad,
     _get_fp8_dtype,
@@ -72,10 +77,13 @@ def _wcache_on() -> bool:
     return os.environ.get("PRIMUS_TURBO_MXFP8_WCACHE", "0").strip().lower() in ("1", "true")
 
 
-def quant_weight(b: torch.Tensor, dtype, nb=None):
-    """(w [N,K], w_sc, wt [K,N], wt_sc) MX copies of weight b, cached per weight version (and sign arguments nb)."""
+def quant_weight(b: torch.Tensor, dtype, nb=None, sr=None, col=True):
+    """(w [N,K], w_sc, wt [K,N], wt_sc) MX copies of weight b, cached per weight version (and sign arguments nb).
+    sr (stochastic-rounding keys) / col=False (no W^T copy): experiment knobs, never cached."""
     from primus_turbo.gluon.quantization.quant_mxfp8_dual_kernel import mx_quant_dual
 
+    if sr is not None or not col:
+        return mx_quant_dual(b.detach(), dtype, col=col, nb=nb, sr=sr)
     key = (b.data_ptr(), tuple(b.shape), b._version, dtype, tuple(sorted(nb.items())) if nb else None)
     if _wcache_on():
         c = getattr(b, "_primus_mxfp8_cache", None)
@@ -118,6 +126,8 @@ class MXFP8GemmGfx1250Function(torch.autograd.Function):
             _nbw = _s2.mxq_nb(_kb, _R, False, _kd, _th, False)
             _nbt = ((_s2.tag(_ka, _R, _A), _s2.tag(_kb, _R, False)),
                     (_s2.tag(_kw, _th, False), _s2.tag(_kd, _th, False)))
+        if _K.any_on():
+            return _forward_knobs(ctx, a, b, out_dtype, config, fp8_dtype, _nba, _nbw, _nbt)
         a_row, a_sc, a_t, a_tsc = mx_quant_dual(a, fp8_dtype, nb=_nba)
         w, w_sc, wt, wt_sc = quant_weight(b, fp8_dtype, nb=_nbw)
         if _nbt is not None:
@@ -136,6 +146,8 @@ class MXFP8GemmGfx1250Function(torch.autograd.Function):
         from primus_turbo.pytorch.kernels.gemm import gemm_fp8_gluon_gfx1250_impl as g
         from primus_turbo.pytorch.kernels.gemm.gemm_fp8_flydsl_gfx1250_impl import accum_supported
 
+        if getattr(ctx, "knobs", None) is not None:
+            return _backward_knobs(ctx, grad_out)
         a_t, a_tsc, wt, wt_sc = ctx.saved_tensors
         g_dtype = _get_fp8_dtype(ctx.config.format, False)
         from primus_turbo.pytorch.ops import scheme2 as _s2
@@ -173,3 +185,78 @@ class MXFP8GemmGfx1250Function(torch.autograd.Function):
         if _s2.PRESIGNED[0] is not None:
             raise RuntimeError("numbug fused S3: wgrad presigned operands not consumed")
         return grad_a, grad_b, None, None, None
+
+
+# ------------------------------------------------------------------ experiment knobs (ops/mxq_knobs.py, default off)
+def _write_wgrad(ctx, gb):
+    """Hand the wgrad gb to autograd, or into main_grad when the fused accumulate is armed (gb already scaled)."""
+    if ctx.fuse_bgrad_accum:
+        mg = ctx.main_grad
+        overwrite = main_grad_first_write(ctx.wparam)
+        mg.copy_(gb) if overwrite else mg.add_(gb)
+        ctx.main_grad = ctx.wparam = None
+        return _get_dummy_wgrad(list(mg.shape), ctx.out_dtype)
+    return gb
+
+
+def _forward_knobs(ctx, a, b, out_dtype, config, fp8_dtype, nba, nbw, nbt):
+    """MXFP8GemmGfx1250Function.forward under PRIMUS_TURBO_MXQ_SHRINK_FIX / PRIMUS_TURBO_MXQ_SR /
+    PRIMUS_TURBO_MXFP8_BWD_BF16. Sign schemes: Scheme 4 / plain only (the fused S1-S3 producer signs are not wired)."""
+    from primus_turbo.gluon.quantization.quant_mxfp8_dual_kernel import mx_quant_dual
+    from primus_turbo.pytorch.kernels.gemm import gemm_fp8_gluon_gfx1250_impl as g
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    if nbt is not None:
+        raise NotImplementedError("PRIMUS_TURBO_MXQ_SHRINK_FIX / _MXQ_SR / _MXFP8_BWD_BF16: not wired for the fused "
+                                  "S1-S3 producer signs (NUMBUG_S3_FUSED); use plain or Scheme 4")
+    bf16_bwd, shrink = _K.BWD_BF16, _K.SHRINK_FIX
+    col = not bf16_bwd
+    sra = _K.sr_keys("a") if _K.SR else None
+    srw = _K.sr_keys("w") if _K.SR else None
+    a_row, a_sc, a_t, a_tsc = mx_quant_dual(a, fp8_dtype, col=col, nb=nba, sr=sra)
+    w, w_sc, wt, wt_sc = quant_weight(b, fp8_dtype, nb=nbw, sr=srw, col=col)
+    out = g.gemm_nt(a_row, w, a_sc, w_sc, torch.float32 if shrink else out_dtype)
+    if _s2.PRESIGNED[0] is not None:
+        raise RuntimeError("numbug fused S3: fwd presigned operands not consumed")
+    kn = {"bf16_bwd": bf16_bwd, "shrink": shrink}
+    if shrink:  # fp32 GEMM output, scaled, one rounding (c - 1 is below half a bf16 ulp)
+        out = _K.scale_to(out, _K.shrink_c_packed(a, a_row, a_sc) * _K.shrink_c_packed(b.detach(), w, w_sc), out_dtype)
+        if col:  # transposed copies: wgrad B operand (a^T) and dgrad B operand (W^T)
+            kn["c_at"] = _K.shrink_c_packed(a.t(), a_t, a_tsc)
+            kn["c_wt"] = _K.shrink_c_packed(b.detach().t(), wt, wt_sc)
+    ctx.knobs = kn
+    ctx.nb_tags = None
+    if bf16_bwd:
+        ctx.save_for_backward(a, b)
+    else:
+        ctx.save_for_backward(a_t, a_tsc, wt, wt_sc)
+    ctx.out_dtype, ctx.config = out_dtype, config
+    return out
+
+
+def _backward_knobs(ctx, grad_out):
+    from primus_turbo.gluon.quantization.quant_mxfp8_dual_kernel import mx_quant_dual
+    from primus_turbo.pytorch.kernels.gemm import gemm_fp8_gluon_gfx1250_impl as g
+
+    kn = ctx.knobs
+    grad_out = grad_out.contiguous()
+    if kn["bf16_bwd"]:  # BF16 dgrad / wgrad on the saved BF16 X and W (torch's linear backward calls)
+        a, w = ctx.saved_tensors
+        go = grad_out.to(a.dtype)
+        grad_a, gb = _K.bf16_backward(go, a, w)
+        return grad_a.to(ctx.out_dtype), _write_wgrad(ctx, gb.to(ctx.out_dtype)), None, None, None
+    a_t, a_tsc, wt, wt_sc = ctx.saved_tensors
+    g_dtype = _get_fp8_dtype(ctx.config.format, False)
+    srg = _K.sr_keys("g") if _K.SR else None
+    g_row, g_sc, g_t, g_tsc = mx_quant_dual(grad_out, g_dtype, sr=srg)
+    from primus_turbo.pytorch.ops import scheme2 as _s2
+
+    odt = torch.float32 if kn["shrink"] else ctx.out_dtype
+    _s2.set_type("dgrad", "dense_mx")
+    grad_a = g.gemm_nt(g_row, wt, g_sc, wt_sc, odt)
+    _s2.set_type("wgrad", "dense_mx")
+    gb = g.gemm_nt(g_t, a_t, g_tsc, a_tsc, odt)
+    if kn["shrink"]:
+        grad_a = _K.scale_to(grad_a, _K.shrink_c_packed(grad_out, g_row, g_sc) * kn["c_wt"], ctx.out_dtype)
+        gb = _K.scale_to(gb, _K.shrink_c_packed(grad_out.t(), g_t, g_tsc) * kn["c_at"], ctx.out_dtype)
+    return grad_a, _write_wgrad(ctx, gb), None, None, None
