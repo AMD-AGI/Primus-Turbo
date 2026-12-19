@@ -376,8 +376,17 @@ def test_function_plumbing_cpu(monkeypatch):
         from primus_turbo.pytorch.kernels.gemm import gemm_fp8_gluon_gfx1250_impl as g
         from primus_turbo.pytorch.ops import gemm_mxfp8_gfx1250 as mxg
 
+        from primus_turbo.pytorch.core.low_precision import (
+            Float8QuantConfig,
+            Format,
+            ScaleDtype,
+            ScalingGranularity,
+        )
+
         monkeypatch.setattr(mxq, "mx_quant_dual", _emu_quant)
         monkeypatch.setattr(g, "gemm_nt", _emu_gemm)
+        cfg = Float8QuantConfig(granularity=ScalingGranularity.MX_BLOCKWISE, format=Format.E4M3, block_size=32,
+                                scale_dtype=ScaleDtype.E8M0)
     except Exception:  # CPU host (the package needs a GPU at import): load the op by path against stub modules
         def stub(name, **attrs):
             m = sys.modules.get(name)
@@ -403,8 +412,8 @@ def test_function_plumbing_cpu(monkeypatch):
                                                       os.path.join(_OPS, "gemm_mxfp8_gfx1250.py"))
         mxg = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mxg)
+        cfg = types.SimpleNamespace(format=None)
     KK = mxg._K
-    cfg = types.SimpleNamespace(format=None)
     M, N, K = 256, 384, 3072
     a, w, gy = _x(M, K, 21), _x(N, K, 22) * 0.02, _x(M, N, 23) * 1e-3
 

@@ -124,11 +124,11 @@ def ref_run(old, a, w, gy):
     return y, da, dw
 
 
-SHAPES = [  # (M tokens, N out, K in): FLUX.1 block Linears at MBS 16 (M = 256 * 16) and the padded modulation Linear
+SHAPES = [  # (M tokens, N out, K in, real rows): FLUX.1 block Linears at MBS 16 (double: M = 256 * 16, single: 512 * 16)
     (4096, 9216, 3072, 0),  # double qkv
     (4096, 3072, 12288, 0),  # double mlp.2
-    (4096, 3072, 15360, 0),  # single linear2
-    (1024, 18432, 3072, 16),  # double modulation, 16 real rows padded to 1024
+    (8192, 3072, 15360, 0),  # single linear2
+    (1024, 18432, 3072, 16),  # double modulation (FLUX_MXFP8_MOD=pad), 16 real rows padded to 1024
 ]
 
 
@@ -189,7 +189,7 @@ def main():
             kr, kt = K_.sr_keys("a")
             qr, er, qt, et = mxq.mx_quant_dual(x, F8, sr=(kr, kt))
             q2 = mxq.mx_quant_dual(x, F8, sr=(kr, kt))
-            q3 = mxq.mx_quant_dual(x, F8, sr=(kr + 1, kt + 1))
+            q3 = mxq.mx_quant_dual(x, F8, sr=(K_._i32(kr + 1), K_._i32(kt + 1)))
             q0 = mxq.mx_quant_dual(x, F8)
             torch.cuda.synchronize()
             xc = x.cpu()
