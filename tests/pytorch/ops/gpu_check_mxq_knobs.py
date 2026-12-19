@@ -257,8 +257,10 @@ def main():
               all(abs(p - q) < 2e-6 for p, q in zip(cs["triton"], cs["torch"])),
               f"c-1 triton {[f'{v - 1:+.3e}' for v in cs['triton']]} torch {[f'{v - 1:+.3e}' for v in cs['torch']]}")
         step()
+        s2.set_type("fwd", "dense_mx")  # raw gemm_nt: declare the pass (NUMBUG_COUNT / sign schemes require it)
         y16 = g.gemm_nt(ar, wq, asc, wsc, torch.bfloat16)
         step()
+        s2.set_type("fwd", "dense_mx")
         y32 = g.gemm_nt(ar, wq, asc, wsc, torch.float32)
         torch.cuda.synchronize()
         check(f"3 fp32-output GEMM rounded = bf16-output GEMM  {M}x{N}x{K}", torch.equal(y32.to(torch.bfloat16), y16))
