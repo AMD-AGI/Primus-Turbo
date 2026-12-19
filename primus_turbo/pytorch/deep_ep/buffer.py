@@ -123,13 +123,13 @@ class Buffer:
             explicitly_destroy: If this flag is set to True, you need to explicitly call `destroy()` to release resources;
                 otherwise, the resources will be released by the destructor.
                 Note: Releasing resources in the destructor may cause Python's exception handling process to hang.
-            intranode_backend: for the tests only; users leave it unset. The DeepEP version of the intranode
-                path (`num_ranks <= 8`, no low-latency mode), `"v1"` (channel rings) or `"v2"` (direct slot
-                writes); unset, the one of this GPU's architecture (`get_rocm_arch()`): `"v1"` on gfx942 /
-                gfx950, `"v2"` on gfx1250; other architectures are not supported and raise. `"v1"` runs the
-                C++ kernels on gfx942 / gfx950 and their FlyDSL port on gfx1250, with interchangeable handles;
-                `"v2"` (not on gfx942 / gfx950) returns the same outputs with handles of its own, is not
-                capturable in a CUDA graph, and needs `num_nvl_bytes` that hold the whole batch of the rank
+            intranode_backend: the DeepEP version of the intranode path (`num_ranks <= 8`, no low-latency
+                mode), `"v1"` (channel rings) or `"v2"` (direct slot writes); unset, the one of this GPU's
+                architecture (`get_rocm_arch()`): `"v1"` on gfx942 / gfx950, `"v2"` on gfx1250; other
+                architectures are not supported and raise. `"v1"` runs the C++ kernels on gfx942 / gfx950 and
+                their FlyDSL port on gfx1250, with interchangeable handles; `"v2"` (experimental on gfx942 /
+                gfx950, with a warning) returns the same outputs with handles of its own, is not capturable in
+                a CUDA graph, and needs `num_nvl_bytes` that hold the whole batch of the rank
                 with the most tokens (`get_token_buffer_size_hint` with the same `num_max_tokens_per_rank` on
                 every rank; `moe_dispatch` sizes it itself). The internode and low-latency paths always use
                 the C++ `"v1"`. `buffer.intranode_backend` is the version a buffer runs.
@@ -368,9 +368,8 @@ class Buffer:
 
         Argument:
             num_ranks: the number of ranks.
-            backend: for the tests only; users leave it unset. The DeepEP version (`"v1"` or `"v2"`) the
-                config is for, else this GPU's default one (see `Buffer`). The versions share the dispatch
-                values so far.
+            backend: the DeepEP version (`"v1"` or `"v2"`) the config is for, else the one a `Buffer`
+                without `intranode_backend` runs. The versions share the dispatch values so far.
 
         Returns:
             config: the recommended config.
@@ -399,8 +398,8 @@ class Buffer:
 
         Argument:
             num_ranks: the number of ranks.
-            backend: for the tests only; users leave it unset. The DeepEP version (`"v1"` or `"v2"`) the
-                config is for, else this GPU's default one (see `Buffer`).
+            backend: the DeepEP version (`"v1"` or `"v2"`) the config is for, else the one a `Buffer`
+                without `intranode_backend` runs.
 
         Returns:
             config: the recommended config.
@@ -449,8 +448,7 @@ class Buffer:
             hidden_bytes: the bytes of a bf16 hidden row.
             num_ranks: the number of ranks.
             num_topk: the number of top-k experts per token.
-            backend: for the tests only; users leave it unset. The DeepEP version, else this GPU's
-                default one.
+            backend: the DeepEP version, else the one a `Buffer` without `intranode_backend` runs.
 
         Returns:
             size: the NVL buffer size in bytes, or 0.

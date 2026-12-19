@@ -386,17 +386,14 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
     def test_moe_ops_size_the_v2_buffer(self):
         """moe_dispatch / moe_combine on v2 through init_buffer: the buffer is sized from the
         dispatched tokens and grows for a larger dispatch."""
-        if not IS_GFX1250:
-            # the moe ops take this GPU's default version, v1 on gfx942 / gfx950
-            for module in (flydsl_intranode, deep_ep_buffer):
-                self.enterContext(mock.patch.object(module, "default_intranode_backend", return_value="v2"))
         torch.cuda.set_device(self.device)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(backend="nccl", world_size=self.world_size, rank=self.rank, store=store)
         group = dist.group.WORLD
         num_ranks = group.size()
         clear_backend_instances()
-        set_buffer_global_config(num_use_cu=24)
+        # v2 on every GPU: the default on gfx1250, selected by the argument on gfx942 / gfx950
+        set_buffer_global_config(num_use_cu=24, intranode_backend="v2")
         backend = _get_backend_instance(_resolve_backend_name())
         hidden, num_topk, num_experts = 4096, 4, 64
         torch.manual_seed(42 + self.rank)
@@ -414,7 +411,9 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
             assert torch.allclose(combined_x.float(), ref_x, rtol=2e-2, atol=2e-2)
             buffer = backend._buffer
             assert buffer.intranode_backend == "v2"
-            hint = pt.deep_ep.Buffer.get_token_buffer_size_hint(num_tokens, 2 * hidden, num_ranks, num_topk)
+            hint = pt.deep_ep.Buffer.get_token_buffer_size_hint(
+                num_tokens, 2 * hidden, num_ranks, num_topk, backend="v2"
+            )
             assert buffer.num_nvl_bytes >= hint, (buffer.num_nvl_bytes, hint)
             sizes.append(buffer.num_nvl_bytes)
         assert sizes[1] > sizes[0], sizes
@@ -424,17 +423,14 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
     def test_moe_ops_v2_buffer_with_uneven_tokens(self):
         """moe_dispatch / moe_combine on v2 with a different number of tokens on every rank: the
         buffers are sized from the group's largest dispatch, so later dispatches up to it do not grow them."""
-        if not IS_GFX1250:
-            # the moe ops take this GPU's default version, v1 on gfx942 / gfx950
-            for module in (flydsl_intranode, deep_ep_buffer):
-                self.enterContext(mock.patch.object(module, "default_intranode_backend", return_value="v2"))
         torch.cuda.set_device(self.device)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(backend="nccl", world_size=self.world_size, rank=self.rank, store=store)
         group = dist.group.WORLD
         num_ranks = group.size()
         clear_backend_instances()
-        set_buffer_global_config(num_use_cu=24)
+        # v2 on every GPU: the default on gfx1250, selected by the argument on gfx942 / gfx950
+        set_buffer_global_config(num_use_cu=24, intranode_backend="v2")
         backend = _get_backend_instance(_resolve_backend_name())
         hidden, num_topk, num_experts = 4096, 4, 64
         torch.manual_seed(42 + self.rank)
@@ -452,7 +448,9 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
             in_rank.scatter_(1, topk_idx // (num_experts // num_ranks), True)
             ref_x = x.float() * in_rank.sum(dim=1, keepdim=True)
             assert torch.allclose(combined_x.float(), ref_x, rtol=2e-2, atol=2e-2)
-            hint = pt.deep_ep.Buffer.get_token_buffer_size_hint(max_tokens, 2 * hidden, num_ranks, num_topk)
+            hint = pt.deep_ep.Buffer.get_token_buffer_size_hint(
+                max_tokens, 2 * hidden, num_ranks, num_topk, backend="v2"
+            )
             assert backend._buffer.num_nvl_bytes >= hint, (backend._buffer.num_nvl_bytes, hint)
             sizes.append(backend._buffer.num_nvl_bytes)
         assert sizes[0] == sizes[1], sizes

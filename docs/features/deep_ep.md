@@ -23,9 +23,11 @@ The intranode kernels implement the data transfer of the two versions of upstrea
 
 Both versions take the same `Buffer` API and give bit-identical outputs. Today Primus-Turbo runs V1
 on MI300X / MI325X / MI355X and V2 on MI455X; the version is picked by the GPU, not by the user,
-and `buffer.intranode_backend` reports it (`"v1"` or `"v2"`). V2 also runs on gfx942 / gfx950 for
-the tests and benchmarks, which select it through a test-only `Buffer` argument: rows move through
-VGPRs there instead of TDM, and V1 stays the default.
+and `buffer.intranode_backend` reports it (`"v1"` or `"v2"`). V2 also runs on gfx942 / gfx950,
+experimental, when selected with `Buffer(..., intranode_backend="v2")` (through `moe_dispatch`,
+`set_buffer_global_config(intranode_backend="v2")`; through `DeepEPTokenDispatcher`,
+`deepep_intranode_backend="v2"`): rows move through VGPRs there instead of TDM, and V1 stays the
+default.
 
 ## Support matrix
 

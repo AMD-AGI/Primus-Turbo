@@ -58,10 +58,10 @@ What differs on gfx1250, and how it is handled:
 
 - **Selection**: by architecture, from FlyDSL's `get_rocm_arch()` (`primus_turbo/flydsl/deep_ep/arch.py`):
   V1 on gfx942 / gfx950, V2 on gfx1250; other architectures are not supported: they log an error
-  pointing to the all-to-all (RCCL) token dispatcher and raise. Nothing a user sets picks the version;
-  a `Buffer` raises when `get_rocm_arch()` is not its GPU's `gcnArchName`. The tests can select
-  another version through a test-only `Buffer` argument (V1 on gfx1250); V2 on gfx942 / gfx950 runs
-  when selected that way, with a one-time warning that names the default: rows move through VGPRs
+  pointing to the all-to-all (RCCL) token dispatcher and raise. The `intranode_backend` argument
+  of `Buffer` selects the other version (V1 on gfx1250, V2 on gfx942 / gfx950); a `Buffer` raises when
+  `get_rocm_arch()` is not its GPU's `gcnArchName`. V2 on gfx942 / gfx950 runs when selected that
+  way, with a one-time warning that names the default: rows move through VGPRs
   (`ArchTraits.v2_copy_piece_bytes`) instead of TDM.
 - **No C++ `deep_ep`** (`primus_turbo/pytorch/deep_ep/_compat.py`): the C++ `Config` / `EventHandle`
   are used when the module can be imported, Python versions otherwise (`PyConfig` with

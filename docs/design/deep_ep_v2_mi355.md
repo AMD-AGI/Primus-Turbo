@@ -4,8 +4,9 @@
 
 DeepEP V2's intranode kernels ([DeepEP V2 on MI455X](deep_ep_v2_mi455.md)) also run on gfx942 / gfx950,
 where the GPU has no TDM: rows move through VGPRs. V1 stays the version these GPUs run; V2 is selected
-there only through the test-only `intranode_backend` argument of `Buffer`, for the tests and the
-benchmarks. It is tested on gfx950 only. This page covers what differs from gfx1250.
+there through the `intranode_backend` argument of `Buffer` (or `set_buffer_global_config` /
+`DeepEPTokenDispatcher`, see [DeepEP](../features/deep_ep.md#summary)). It is tested on gfx950 only.
+This page covers what differs from gfx1250.
 
 ### Key points
 
