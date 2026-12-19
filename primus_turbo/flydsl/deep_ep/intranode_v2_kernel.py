@@ -46,16 +46,16 @@ Ordering is the V1 cheap fence: the heap is uncached, payload stores carry SCOPE
 (``SYS_STORE``), and a warp waits for its own stores before it publishes a count or raises a flag;
 the readers load with ``SYS_LOAD``.
 
-SDMA (gfx1250; ``Buffer(v2_sdma=V2SdmaConfig(...))``, for the combine and optionally the dispatch). The
-rows that go to other ranks move with the SDMA engines instead (``sdma.py``), one queue per peer, which
-warp ``p`` of block 0 drives for the ``p``-th peer; our own rows and, in the dispatch, every row's
-metadata still go through the CUs. The dispatch copies each row to its slot and, every
-``sdma_chunk_rows`` rows and after the last, queues a fence that raises our landed count on the
-destination (DISPATCH_LANDED_OFFSET); a receiver copies a row once both the channel's count (its
-metadata) and the landed count cover it. The combine copies a block of ``sdma_chunk_rows`` consecutive
-rows and their weights at a time, then a fence raises the block's first flag, which the reducers wait
-for. A last fence per queue marks the call sent (SDMA_SENT_OFFSET) and the kernel waits for it before it
-ends, after which its inputs may be reused.
+SDMA (``Buffer(v2_sdma=V2SdmaConfig(...))``, for the combine and optionally the dispatch; gfx1250, and
+gfx950 where V2 itself is opt-in). The rows that go to other ranks move with the SDMA engines instead
+(``sdma.py``), one queue per peer, which warp ``p`` of block 0 drives for the ``p``-th peer; our own rows
+and, in the dispatch, every row's metadata still go through the CUs. The dispatch copies each row to its
+slot and, every ``sdma_chunk_rows`` rows and after the last, queues a fence that raises our landed count
+on the destination (DISPATCH_LANDED_OFFSET); a receiver copies a row once the landed count covers it and,
+with TDM, the channel's count (its metadata) does, without TDM its flag is up (ROW_FLAGS). The combine
+copies a block of ``sdma_chunk_rows`` consecutive rows and their weights at a time, then a fence raises
+the block's first flag, which the reducers wait for. A last fence per queue marks the call sent
+(SDMA_SENT_OFFSET) and the kernel waits for it before it ends, after which its inputs may be reused.
 
 Heap layout (byte offsets, the same on every rank): ``[0, META_BYTES)`` the notify's scratch, then
 the received channel offsets, the dispatch row counts and the combine's row flags, then from
@@ -1009,6 +1009,15 @@ def _claim_row(lds, counter_idx, slot_idx):
     return _readfirstlane_i32(ld_lds(lds, slot_idx))
 
 
+def _landed_rows(landed, source, epoch):
+    """How many of ``source``'s rows of this dispatch have landed (DISPATCH_LANDED_OFFSET); 0 before its
+    first fence of this epoch."""
+    value = _readfirstlane_i32(_ld_sys(landed, source))
+    return arith.select(
+        (value >> fx.Int32(TAIL_EPOCH_SHIFT)) == epoch, value & fx.Int32(TAIL_ROWS_MASK), fx.Int32(0)
+    )
+
+
 @ASTRewriter.transform
 def _drain_received(
     first_source,
@@ -1030,12 +1039,14 @@ def _drain_received(
     num_scales: int,
     idx_bytes: int,
     num_experts_per_rank: int,
+    landed=None,
 ):
     """The rows the other ranks send through this channel, copied from the heap into the outputs as
     their flags come up (ROW_FLAGS). Every warp of the block calls it once it is done sending and claims
     rows one at a time from per-source counters in LDS, starting with the ``first_source``-th other rank.
     A source's rows run from this channel's start offset to the next channel's (to its last row for the
-    last channel), which the senders publish before any row."""
+    last channel), which the senders publish before any row. With ``landed`` (the SDMA dispatch), a row
+    has to be covered by its source's landed count as well: the flag only says its metadata slot is in."""
     thread_id = fx.thread_idx.x
     lane_id = thread_id % fx.Int32(WARP_SIZE)
     warp_id = thread_id // fx.Int32(WARP_SIZE)
@@ -1067,35 +1078,85 @@ def _drain_received(
             buffer_store(offset, recv_channel_offset_res, idx)
         row = start + _claim_row(lds, fx.Int32(lds_claim) + s, slot_idx)
         spin_start = read_clock()
-        while row < end:
-            meta = _addr(local, layout["meta"], row, layout["stride"])
-            flag = _readfirstlane_i32(_ld_sys(flags, row))
-            if flag == epoch:
-                _copy_row(
-                    _addr(outputs["x"], 0, row, hidden_bytes),
-                    _addr(local, layout["x"], row, layout["stride"]),
-                    hidden_bytes,
-                    RECV_COPY_PIECE_BYTES,
-                    load_cache_modifier=SYS_LOAD,
-                )
-                _meta_to_outputs(
-                    meta, row, outputs, num_topk, num_scales, idx_bytes, expert_begin, num_experts_per_rank
-                )
-                if lane_id == fx.Int32(0):
-                    _st_sys(flags, row, fx.Int32(0))
-                row = start + _claim_row(lds, fx.Int32(lds_claim) + s, slot_idx)
-                spin_start = read_clock()
-            else:
-                if timed_out(spin_start):
-                    watchdog_report(
-                        "[DeepEP FlyDSL V2 dispatch] row timeout: rank={} channel={} row={} flag={} epoch={}\n",
-                        rank,
-                        channel,
-                        row,
-                        flag,
-                        epoch,
+        if fx.const_expr(landed is not None):
+            have = fx.Int32(0)
+            while row < end:
+                if row - src_begin >= have:
+                    have = _landed_rows(landed, s, epoch)
+                meta = _addr(local, layout["meta"], row, layout["stride"])
+                flag = _readfirstlane_i32(_ld_sys(flags, row))
+                if (row - src_begin < have) & (flag == epoch):
+                    _copy_row(
+                        _addr(outputs["x"], 0, row, hidden_bytes),
+                        _addr(local, layout["x"], row, layout["stride"]),
+                        hidden_bytes,
+                        RECV_COPY_PIECE_BYTES,
+                        load_cache_modifier=SYS_LOAD,
                     )
+                    _meta_to_outputs(
+                        meta,
+                        row,
+                        outputs,
+                        num_topk,
+                        num_scales,
+                        idx_bytes,
+                        expert_begin,
+                        num_experts_per_rank,
+                    )
+                    if lane_id == fx.Int32(0):
+                        _st_sys(flags, row, fx.Int32(0))
+                    row = start + _claim_row(lds, fx.Int32(lds_claim) + s, slot_idx)
                     spin_start = read_clock()
+                else:
+                    if timed_out(spin_start):
+                        watchdog_report(
+                            "[DeepEP FlyDSL V2 SDMA dispatch] row timeout: rank={} channel={} row={} "
+                            "source={} landed={} flag={}\n",
+                            rank,
+                            channel,
+                            row,
+                            s,
+                            have,
+                            flag,
+                        )
+                        spin_start = read_clock()
+        else:
+            while row < end:
+                meta = _addr(local, layout["meta"], row, layout["stride"])
+                flag = _readfirstlane_i32(_ld_sys(flags, row))
+                if flag == epoch:
+                    _copy_row(
+                        _addr(outputs["x"], 0, row, hidden_bytes),
+                        _addr(local, layout["x"], row, layout["stride"]),
+                        hidden_bytes,
+                        RECV_COPY_PIECE_BYTES,
+                        load_cache_modifier=SYS_LOAD,
+                    )
+                    _meta_to_outputs(
+                        meta,
+                        row,
+                        outputs,
+                        num_topk,
+                        num_scales,
+                        idx_bytes,
+                        expert_begin,
+                        num_experts_per_rank,
+                    )
+                    if lane_id == fx.Int32(0):
+                        _st_sys(flags, row, fx.Int32(0))
+                    row = start + _claim_row(lds, fx.Int32(lds_claim) + s, slot_idx)
+                    spin_start = read_clock()
+                else:
+                    if timed_out(spin_start):
+                        watchdog_report(
+                            "[DeepEP FlyDSL V2 dispatch] row timeout: rank={} channel={} row={} flag={} epoch={}\n",
+                            rank,
+                            channel,
+                            row,
+                            flag,
+                            epoch,
+                        )
+                        spin_start = read_clock()
         j = j + fx.Int32(1)
 
 
@@ -1114,11 +1175,9 @@ def _make_dispatch_v2(
     assert WARP_SIZE % NUM_WARPS == 0
     # SDMA (sdma_chunk_rows > 0): BUFFER_PTRS is the table of v2_sdma_table_words; warp p of block 0 drives
     # the queue to the p-th peer before the block starts its channel, and the blocks store only our own
-    # rows and send every row's metadata
+    # rows and send every row's metadata (without TDM, its metadata slot and flag)
     use_sdma = sdma_chunk_rows > 0
-    assert not use_sdma or (
-        USE_TDM and 1 < num_ranks <= SDMA_MAX_RANKS and hidden_bytes <= sdma.MAX_COPY_BYTES
-    )
+    assert not use_sdma or (1 < num_ranks <= SDMA_MAX_RANKS and hidden_bytes <= sdma.MAX_COPY_BYTES)
     num_experts_per_rank = num_experts // num_ranks if num_topk > 0 else 0
     layout, _ = dispatch_v2_layout(num_nvl_bytes, hidden_bytes, num_topk, topk_idx_bytes, num_scales)
     meta_bytes = dispatch_v2_meta_bytes(num_topk, topk_idx_bytes, num_scales)
@@ -1402,6 +1461,11 @@ def _make_dispatch_v2(
                         not use_sdma,
                     )
                 else:
+                    # the rows of x the CUs store: under SDMA the engines carry them to the peers, and the
+                    # CUs store only our own rows
+                    x_routed = routed
+                    if fx.const_expr(use_sdma):
+                        x_routed = [routed[d] & is_own[d] for d in range(num_ranks)]
                     dst_resources = [
                         create_buffer_resource_from_addr(
                             _uniform_i64(
@@ -1411,14 +1475,21 @@ def _make_dispatch_v2(
                                     _addr(dst_x[d], 0, rows[d], layout["stride"]),
                                 )
                             ),
-                            num_records_bytes=arith.select(routed[d], fx.Int32(hidden_bytes), fx.Int32(0)),
+                            num_records_bytes=arith.select(x_routed[d], fx.Int32(hidden_bytes), fx.Int32(0)),
                         )
                         for d in range(num_ranks)
                     ]
                     src_res = create_buffer_resource_from_addr(
                         _uniform_i64(_addr(x_base, 0, t, hidden_bytes)), num_records_bytes=hidden_bytes
                     )
-                    _fanout_row(dst_resources, src_res, hidden_bytes)
+                    if fx.const_expr(use_sdma):
+                        to_own = x_routed[0]
+                        for d in range_constexpr(1, num_ranks):
+                            to_own = to_own | x_routed[d]
+                        if to_own:
+                            _fanout_row(dst_resources, src_res, hidden_bytes)
+                    else:
+                        _fanout_row(dst_resources, src_res, hidden_bytes)
                     for d in range_constexpr(num_ranks):
                         if routed[d] & is_peer[d]:
                             meta = _addr(dst_x[d], hidden_bytes, rows[d], layout["stride"])
@@ -1483,7 +1554,31 @@ def _make_dispatch_v2(
 
         # one tile a channel: copy what the other ranks send here as it lands, every warp once done sending
         one_tile = (token_end - token_start) <= fx.Int32(tile)
-        if fx.const_expr(drain):
+        if fx.const_expr(use_sdma and drain):
+            # the rows land a chunk at a time, whatever the channel's tiles: no tails to wait for
+            _drain_received(
+                warp_id % fx.Int32(num_ranks - 1),
+                lds,
+                lds_claim,
+                lds_grab,
+                num_ranks,
+                num_channels,
+                local,
+                layout,
+                outputs,
+                rank_prefix_res,
+                recv_channel_offset_res,
+                rank,
+                epoch,
+                channel,
+                hidden_bytes,
+                num_topk,
+                num_scales,
+                topk_idx_bytes,
+                num_experts_per_rank,
+                local + fx.Int64(DISPATCH_LANDED_OFFSET),
+            )
+        elif fx.const_expr(drain):
             if one_tile:
                 _drain_received(
                     warp_id % fx.Int32(num_ranks - 1),
@@ -1520,7 +1615,12 @@ def _make_dispatch_v2(
 
         # ---- the rest of what this channel receives ----
         spin_start = read_clock()
-        remaining = arith.select(one_tile, fx.Int32(0), fx.Int32(1)) if drain else fx.Int32(1)
+        # one plain assignment: FlyDSL carries a variable through the loop only if it is assigned before it
+        remaining = (
+            fx.Int32(0)
+            if use_sdma and drain
+            else (arith.select(one_tile, fx.Int32(0), fx.Int32(1)) if drain else fx.Int32(1))
+        )
         while remaining > fx.Int32(0):
             _poll_tails(
                 lds,

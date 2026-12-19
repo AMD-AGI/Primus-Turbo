@@ -5,7 +5,8 @@
 ###############################################################################
 
 """Host side of the DeepEP V2 SDMA path (``primus_turbo.pytorch.deep_ep.v2_sdma``): the config, a build
-without the queues, and the one-stream rule. The queue pool is replaced by a stand-in, so no GPU runs."""
+without the queues, the one-stream rule, and the packet encoding of each architecture. The queue pool is
+replaced by a stand-in, so no GPU runs."""
 
 from types import SimpleNamespace
 
@@ -107,3 +108,10 @@ def test_one_stream(pools):
         queues.check_stream(SimpleNamespace(cuda_stream=0x20))
     # the stream belongs to the pool: another pool takes its own
     v2_sdma.v2_sdma_queues(0, [102]).check_stream(SimpleNamespace(cuda_stream=0x20))
+
+
+def test_architectures_name_a_known_packet_encoding():
+    from primus_turbo.flydsl.deep_ep import arch, sdma
+
+    named = {traits.sdma_packets for traits in arch._TRAITS.values() if traits.sdma_packets}
+    assert {"sdma4", "sdma7"} <= named and named <= set(sdma.ENCODINGS)

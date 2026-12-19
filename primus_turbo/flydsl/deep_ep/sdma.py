@@ -34,7 +34,9 @@ Packets up to a ring's worth past where the wave started always fit (see the cur
 ``wait_room`` reads the read pointer only beyond that: a producer reads neither the host-memory read
 pointer nor the realtime counter while its call stays within one ring.
 
-The packet layout belongs to the engine: ``TRAITS.sdma_packets`` names one of ``ENCODINGS``.
+The packet layout belongs to the engine: ``TRAITS.sdma_packets`` names one of ``ENCODINGS``. The engine
+reads memory, not the L2: what it copies has to be stored with system scope, and the packets are
+(``_st_sys``).
 """
 
 from typing import Callable, NamedTuple
@@ -113,7 +115,24 @@ def _sdma7_fence(addr, value):
     return [_SDMA7_OP_FENCE, lo32(addr), hi32(addr), value]
 
 
-ENCODINGS = {"sdma7": Encoding(7, 4, _sdma7_copy, _sdma7_fence)}
+# SDMA 4.x (gfx9): COPY_LINEAR without scope fields and a 4-dword FENCE, as the KFD SDMA queues of MI355X
+# run them
+_SDMA4_OP_COPY = 1
+_SDMA4_OP_FENCE = 5
+
+
+def _sdma4_copy(src, dst, num_bytes):
+    return [_SDMA4_OP_COPY, num_bytes - fx.Int32(1), 0, lo32(src), hi32(src), lo32(dst), hi32(dst)]
+
+
+def _sdma4_fence(addr, value):
+    return [_SDMA4_OP_FENCE, lo32(addr), hi32(addr), value]
+
+
+ENCODINGS = {
+    "sdma4": Encoding(7, 4, _sdma4_copy, _sdma4_fence),
+    "sdma7": Encoding(7, 4, _sdma7_copy, _sdma7_fence),
+}
 
 
 def encoding() -> Encoding:

@@ -43,11 +43,11 @@ def v2_sdma_available() -> bool:
 
 class V2SdmaConfig(NamedTuple):
     """``Buffer(v2_sdma=...)``: the DeepEP V2 kernels send their rows to the other ranks with the SDMA
-    engines instead of the CUs (gfx1250, experimental). The combine always does; the dispatch does when
-    ``dispatch_chunk_rows`` is set. Each is the number of rows per completion fence, the granularity at
-    which a receiver sees a peer's rows; 0 (the dispatch's default) leaves the dispatch on the CUs. The
-    default, the combine alone in 1024-row chunks, is the recommended setting. Every rank of the group
-    has to pass the same config."""
+    engines instead of the CUs (gfx1250 and gfx950, experimental). The combine always does; the dispatch
+    does when ``dispatch_chunk_rows`` is set. Each is the number of rows per completion fence, the
+    granularity at which a receiver sees a peer's rows; 0 (the dispatch's default) leaves the dispatch on
+    the CUs. The default, the combine alone in 1024-row chunks, is the recommended setting. Every rank of
+    the group has to pass the same config."""
 
     combine_chunk_rows: int = 1024
     dispatch_chunk_rows: int = 0

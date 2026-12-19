@@ -133,11 +133,11 @@ class Buffer:
                 with the most tokens (`get_token_buffer_size_hint` with the same `num_max_tokens_per_rank` on
                 every rank; `moe_dispatch` sizes it itself). The internode and low-latency paths always use
                 the C++ `"v1"`. `buffer.intranode_backend` is the version a buffer runs.
-            v2_sdma: `"v2"` only (gfx1250, experimental): a `V2SdmaConfig` makes the kernels send their
-                rows to the other ranks with the SDMA engines instead of the CUs; unset, they do not. Every
-                rank passes the same config (ranks whose configs differ raise; a config on only some ranks
-                hangs), and every DeepEP call of the process that uses the queues has to come from one
-                stream.
+            v2_sdma: `"v2"` only (gfx1250 and gfx950, experimental): a `V2SdmaConfig` makes the kernels
+                send their rows to the other ranks with the SDMA engines instead of the CUs; unset, they do
+                not. Every rank passes the same config (ranks whose configs differ raise; a config on only
+                some ranks hangs), and every DeepEP call of the process that uses the queues has to come
+                from one stream.
 
         Note:
             Controlled by ``PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM`` (default ``0``).

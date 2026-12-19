@@ -16,6 +16,9 @@ This page covers what differs from gfx1250.
   heap.
 - **Rows copied as they land** — without TDM a received row has its own flag, so a channel copies each
   row out as soon as it is there instead of after the whole stream.
+- **SDMA path (opt-in)** — with `Buffer(v2_sdma=V2SdmaConfig())` the rows of the combine to the other
+  ranks move with the GPU's SDMA engines instead of the CUs, with `dispatch_chunk_rows` set those of the
+  dispatch as well; off by default, and with it off the kernels are unchanged.
 - **On par with V1** — at EP8 on the DeepSeek-V3 shape, V2 combine is 9-16% faster than V1 at 32-128
   CUs; dispatch is within 3% of V1.
 
@@ -60,6 +63,33 @@ earlier call, which matches the epoch about once every 4096 rows.
 The metadata slot is whole 128-byte lines, written and read a word a lane. A wave64 pass covers 256
 bytes, so the passes round up (`_meta_steps`) and the stores of the last one stop at the slot's end.
 
+### 4. SDMA path
+
+The kernels write SDMA packets into user-mode queues and ring their doorbells themselves; the host only
+creates the queues.
+
+- **Queues**: one process-level pool per device and set of peers
+  (`csrc/kernels/deep_ep/v2_sdma_queues.cu`, built on Zero's `sdma::SdmaQueue`), queue `p` to the
+  `p`-th peer, each with a 4 MiB ring on the even SDMA engine KFD recommends for the link to that peer
+  (`RecSdmaEngIdMask`; a doorbell a kernel writes does not start the queues of an odd engine). The ring
+  is larger than the 2 MiB block ROCr suballocates from, so it is a GPU mapping of its own, as KFD
+  requires of a ring. A gfx950 build carries the pool together with Zero, which links the KFD thunk;
+  without it the build warns and leaves both out, after which `v2_sdma` raises.
+- **Packets**: SDMA 4.x `COPY_LINEAR` (7 dwords) and `FENCE` (4 dwords), written tightly packed with
+  system-scope stores (`sdma.py`, `ArchTraits.sdma_packets = "sdma4"`). Warp `p` of block 0 is the only
+  producer of queue `p`, so a queue needs no reservation, and every launch that uses the pool has to come
+  from one stream: the first fixes it and another one raises.
+- **Combine**: the rows for a peer and their slots there are consecutive, so a chunk of
+  `combine_chunk_rows` rows (1024) is one copy of the rows, one of their top-k weights
+  and a fence raising the chunk's first flag, which the reducers wait for. Every warp reduces.
+- **Dispatch**: the driving warp walks the tokens 64 at a time and writes one copy per routed row into its
+  slot on the peer; every `dispatch_chunk_rows` rows a fence raises our landed count there. The blocks
+  still write the metadata slots and raise the row flags, without the rows;
+  a receiver copies a row out once the landed count has passed it and its flag is up, whatever the
+  channel's tiles.
+- **Completion**: each push ends with a fence of a sent mark of our own, which the kernel waits for before
+  it ends, so its inputs may be reused.
+
 ## Performance
 
 ### Test Configuration
@@ -86,4 +116,7 @@ bytes, so the passes round up (`_meta_steps`) and the stores of the last one sto
 | Copy pieces (`v2_copy_piece_bytes`) | `primus_turbo/flydsl/deep_ep/arch.py` |
 | Row flags, `_drain_received`, `_meta_to_outputs`, `_meta_steps`, `DISPATCH_FLAGS_OFFSET` | `primus_turbo/flydsl/deep_ep/intranode_v2_kernel.py` |
 | The one-time warning when V2 runs on gfx942 / gfx950 | `primus_turbo/pytorch/deep_ep/flydsl_intranode.py` |
-| Tests (V1 and V2 on every GPU, channels of several tiles) | `tests/pytorch/deep_ep/test_intranode.py` |
+| SDMA queue pool, engine choice | `csrc/kernels/deep_ep/v2_sdma_queues.cu`, `primus_turbo/pytorch/deep_ep/v2_sdma.py` |
+| SDMA packets, ring cursor, `ArchTraits.sdma_packets` | `primus_turbo/flydsl/deep_ep/sdma.py`, `primus_turbo/flydsl/deep_ep/arch.py` |
+| KFD thunk link of a gfx950 build (with Zero) | `setup.py` (`zero_link_args`, `v2_sdma_queues_enabled`) |
+| Tests (V1 and V2 on every GPU, channels of several tiles, SDMA against the CU path) | `tests/pytorch/deep_ep/test_intranode.py` |

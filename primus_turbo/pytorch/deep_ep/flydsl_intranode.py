@@ -31,7 +31,7 @@ import torch.distributed as dist
 
 import primus_turbo.common.envs as envs
 from primus_turbo.common.logger import logger
-from primus_turbo.flydsl.deep_ep.arch import CPP_DEEPEP_ARCHS, default_intranode_backend
+from primus_turbo.flydsl.deep_ep.arch import CPP_DEEPEP_ARCHS, TRAITS, default_intranode_backend
 
 # FlyDSLIntranodeV1Runtime only
 from primus_turbo.flydsl.deep_ep.intranode_v1_kernel import (
@@ -872,6 +872,7 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         self.sdma = None
         self.kernel_ptrs = self.buffer_ptrs
         if self.sdma_config.enabled:
+            _check(TRAITS.sdma_packets, f"DeepEP v2 has no SDMA path on {TRAITS.name}")
             _check(
                 1 < self.num_ranks <= SDMA_MAX_RANKS,
                 f"DeepEP v2 SDMA takes 2 to {SDMA_MAX_RANKS} ranks (a warp of one block per peer), "

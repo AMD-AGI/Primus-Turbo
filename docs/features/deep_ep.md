@@ -104,7 +104,7 @@ See [Environment variables](../env.md):
 - `PRIMUS_TURBO_DEEPEP_DISABLE_CHEAP_FENCE`: use the full memory fence in the intranode channels.
 - `PRIMUS_TURBO_JAX_DEEPEP_MODE`: JAX launch mode.
 
-### V2 peer copies on the SDMA engines (experimental, MI455X)
+### V2 peer copies on the SDMA engines (experimental, MI455X and MI355X)
 
 Off by default. `Buffer(..., v2_sdma=V2SdmaConfig())` (`primus_turbo.pytorch.deep_ep.V2SdmaConfig`;
 through `moe_dispatch` / `moe_combine`, `set_buffer_global_config(v2_sdma=...)`; through the
@@ -117,8 +117,10 @@ is no host round trip.
   the CUs) are the rows per completion fence: a receiver sees a peer's rows a chunk at a time. Small
   chunks mean more fences and a slower kernel. The combine alone, at the default chunk, is the
   recommended setting.
-- gfx1250 builds only: the queues are created through the KFD thunk that these builds link for
-  ZeroEP. Elsewhere, or on a buffer that does not run `v2`, `v2_sdma` raises.
+- Builds that include gfx1250 or gfx950 only: the queues are created through the KFD thunk, which
+  those builds link for Zero (a gfx950 build without it leaves Zero and these queues out). On
+  MI355X `v2` itself is opt-in (`intranode_backend="v2"`). Elsewhere, or on a buffer that does not
+  run `v2`, `v2_sdma` raises.
 - Every rank passes the same config, and the calls that use the queues come from one stream; see
   [Known limitations](#known-limitations).
 

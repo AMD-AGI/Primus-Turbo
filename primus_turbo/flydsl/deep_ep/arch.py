@@ -123,7 +123,7 @@ _GFX12_SYS_STREAM = 0x1 | (0x3 << 3)
 
 _TRAITS = {
     "gfx942": ArchTraits(name="gfx942", **_GFX9),
-    "gfx950": ArchTraits(name="gfx950", **_GFX9),
+    "gfx950": ArchTraits(name="gfx950", sdma_packets="sdma4", **_GFX9),
     "gfx1250": ArchTraits(
         name="gfx1250",
         wave_size=32,
