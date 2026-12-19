@@ -379,6 +379,10 @@ def get_common_flags():
         cxx_flags.append("-DBUILD_CK_BACKEND")
         nvcc_flags.append("-DBUILD_CK_BACKEND")
 
+    if v2_sdma_queues_enabled():
+        cxx_flags.append("-DPRIMUS_TURBO_V2_SDMA_QUEUES")
+        nvcc_flags.append("-DPRIMUS_TURBO_V2_SDMA_QUEUES")
+
     # HipKittens selects its architecture family from this define, and its attention kernels
     # are written against CDNA4.
     cxx_flags.append("-DKITTENS_CDNA4")
@@ -474,6 +478,14 @@ def zero_arch():
         warnings.warn(f"Zero (csrc/kernels/zero) is left out of this gfx950 build: {link}")
         return None
     return arch
+
+
+def v2_sdma_queues_enabled():
+    """Whether the build carries the SDMA queue pool of the DeepEP V2 kernels
+    (csrc/kernels/deep_ep/v2_sdma_queues.cu, guard macro PRIMUS_TURBO_V2_SDMA_QUEUES). It creates its
+    queues through the KFD thunk, which gfx1250 builds link for Zero (zero_link_args)."""
+    offload_arch_list, _ = get_offload_archs()
+    return "--offload-arch=gfx1250" in offload_arch_list
 
 
 def build_kernels_extension():
