@@ -38,6 +38,7 @@ Environment variable: PRIMUS_TURBO_GROUPED_GEMM_BACKEND=TRITON activates these k
 from __future__ import annotations
 
 import functools
+import os
 
 import torch
 import triton
@@ -2222,6 +2223,59 @@ def _nb_content_key(k, pa, LA, psa, LSA, pb, LB, psb, LSB, ok):
 
 
 @triton.jit
+def _nb_key_words(pa, LA, psa, LSA, pb, LB, psb, LSB):
+    """The 16 words _nb_content_key folds (issued together; variable-K NB_TSH 2 loads them one tile ahead)."""
+    a0, a1, a2, a3 = _nb_words4(pa, LA)
+    sa0, sa1, sa2, sa3 = _nb_words4(psa, LSA)
+    b0, b1, b2, b3 = _nb_words4(pb, LB)
+    sb0, sb1, sb2, sb3 = _nb_words4(psb, LSB)
+    return a0, a1, a2, a3, sa0, sa1, sa2, sa3, b0, b1, b2, b3, sb0, sb1, sb2, sb3
+
+
+@triton.jit
+def _nb_key_fold(k, a0, a1, a2, a3, sa0, sa1, sa2, sa3, b0, b1, b2, b3, sb0, sb1, sb2, sb3, ok):
+    """_nb_content_key from words loaded earlier (_nb_key_words): the same bits."""
+    h = k.to(tl.uint32, bitcast=True)
+    h = _nb_fold4(h, a0, a1, a2, a3, ok)
+    h = _nb_fold4(h, sa0, sa1, sa2, sa3, ok)
+    h = _nb_fold4(h, b0, b1, b2, b3, ok)
+    h = _nb_fold4(h, sb0, sb1, sb2, sb3, ok)
+    return h.to(tl.int32, bitcast=True)
+
+
+@triton.jit
+def _nb_zeros16(x):
+    """16 int32 scalar zeros (the initial values of the one-tile-ahead key words)."""
+    z = x * 0
+    return z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z
+
+
+@triton.jit
+def _nb_vk_words(t, LHS, LHS_scale, RHS, RHS_scale, go_pad_ptr, tiles_m, tiles_n, stride_lm, stride_lk, stride_lsm,
+                 stride_lsk, stride_rm, stride_rk, stride_rsm, stride_rsk, BLOCK_SIZE_M: tl.constexpr,
+                 BLOCK_SIZE_N: tl.constexpr, GROUP_SIZE_M: tl.constexpr, VEC: tl.constexpr):
+    """the 16 content-key words of variable-K tile t (the variable-K kernel's tile map; an empty group reads the row
+    bases, its words fold as 0)."""
+    tiles_per_group = tiles_m * tiles_n
+    gi = t // tiles_per_group
+    local_tile = t - gi * tiles_per_group
+    num_pid_in_group = GROUP_SIZE_M * tiles_n
+    first_pid_m = (local_tile // num_pid_in_group) * GROUP_SIZE_M
+    group_size_m = min(tiles_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((local_tile % num_pid_in_group) % group_size_m)
+    pid_n = (local_tile % num_pid_in_group) // group_size_m
+    m0 = tl.load(go_pad_ptr + gi)  # (not named m_start: nb_xpost reads the tile's own m_start load)
+    M_g = (tl.load(go_pad_ptr + gi + 1) - m0).to(tl.int32)
+    ms = tl.where(M_g > 0, m0, 0)
+    s0 = (ms // VEC).to(tl.int32)
+    lr = (pid_m * BLOCK_SIZE_M).to(tl.int64)
+    rr = (pid_n * BLOCK_SIZE_N).to(tl.int64)
+    return _nb_key_words(LHS + lr * stride_lm + ms * stride_lk, M_g, LHS_scale + lr * stride_lsm + s0 * stride_lsk,
+                         M_g // VEC, RHS + rr * stride_rm + ms * stride_rk, M_g,
+                         RHS_scale + rr * stride_rsm + s0 * stride_rsk, M_g // VEC)
+
+
+@triton.jit
 def _nb_xor8(x, bit):
     """FP8 tensor x with its sign bit XORed by bit (int32 0/1, broadcastable)."""
     m = (bit * 0x80).to(tl.uint8)
@@ -2238,6 +2292,12 @@ def _nb_out_sign(c, bit):
 
 
 VEC_SIZE = 32
+# Scheme 4 content-key words of the variable-K wgrad tiles (PRIMUS_TURBO_S4_SIGN=hash; same bits either way): 1 (default)
+# = loaded one tile ahead, issued after the previous tile's K-loop (NB_TSH 2; their memory latency otherwise sits
+# ahead of every tile's K-loop: -3 to -4 % kernel time at the GPT-OSS MoE shapes); 0 = at the tile (NB_TSH 1). The
+# persistent kernel always loads them at the tile: at 511 VGPRs, words carried one tile ahead spill (11 VGPRs; up to
+# +3 % measured).
+HASH_PF = int(os.environ.get("PRIMUS_TURBO_S4_HASH_PF", "1"))
 
 
 @triton.jit(do_not_specialize=["nb_key_a", "nb_key_b", "nb_glob"])
@@ -2643,6 +2703,15 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
     tl.assume(stride_rm > 0)
     tl.assume(stride_cm > 0)
 
+    if NB_TSH == 2:  # content key one tile ahead: the first tile's words here, each next tile's after the K-loop
+        (nb_w0, nb_w1, nb_w2, nb_w3, nb_w4, nb_w5, nb_w6, nb_w7, nb_w8, nb_w9, nb_w10, nb_w11, nb_w12, nb_w13, nb_w14,
+         nb_w15) = _nb_zeros16(pid)
+        if pid < total_tiles:
+            (nb_w0, nb_w1, nb_w2, nb_w3, nb_w4, nb_w5, nb_w6, nb_w7, nb_w8, nb_w9, nb_w10, nb_w11, nb_w12, nb_w13,
+             nb_w14, nb_w15) = _nb_vk_words(pid, LHS, LHS_scale, RHS, RHS_scale, go_pad_ptr, tiles_m, tiles_n,
+                                            stride_lm, stride_lk, stride_lsm, stride_lsk, stride_rm, stride_rk,
+                                            stride_rsm, stride_rsk, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M, VEC)
+
     for global_tile in range(pid, total_tiles, NUM_SMS):
         # ── Map to (group, local_tile) ──
         group_idx = global_tile // tiles_per_group
@@ -2687,7 +2756,11 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
         else:
             nb_ra = tl.zeros((BLOCK_SIZE_M,), dtype=tl.int32)
         nb_blk0 = (m_start // BLOCK_SIZE_K).to(tl.int32)  # global 128-block of this group's first token
-        if NB_TSH:  # Scheme 4, content key: the tile's first LHS / RHS rows over the group's token range [m_start,
+        if NB_TSH == 2:  # the content key from the words loaded one tile ahead (same bits as NB_TSH 1)
+            nb_ck = _nb_key_fold(nb_key_a, nb_w0, nb_w1, nb_w2, nb_w3, nb_w4, nb_w5, nb_w6, nb_w7, nb_w8, nb_w9,
+                                 nb_w10, nb_w11, nb_w12, nb_w13, nb_w14, nb_w15, M_g > 0)
+            nb_sg = _nb_tile_bit(group_idx, pid_m, pid_n, nb_ck)
+        elif NB_TSH:  # Scheme 4, content key: the tile's first LHS / RHS rows over the group's token range [m_start,
             # m_start + M_g) and their scale rows; an empty group reads the row bases (valid) and folds zero words
             nb_ok = M_g > 0
             nb_lr = (pid_m * BLOCK_SIZE_M).to(tl.int64)
@@ -2726,6 +2799,13 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
             LS_BASE += (BLOCK_SIZE_K // VEC) * stride_lsk
             RS_BASE += (BLOCK_SIZE_K // VEC) * stride_rsk
 
+        if NB_TSH == 2:  # the next tile's key words, in flight during this tile's epilogue
+            if global_tile + NUM_SMS < total_tiles:
+                (nb_w0, nb_w1, nb_w2, nb_w3, nb_w4, nb_w5, nb_w6, nb_w7, nb_w8, nb_w9, nb_w10, nb_w11, nb_w12, nb_w13,
+                 nb_w14, nb_w15) = _nb_vk_words(global_tile + NUM_SMS, LHS, LHS_scale, RHS, RHS_scale, go_pad_ptr,
+                                                tiles_m, tiles_n, stride_lm, stride_lk, stride_lsm, stride_lsk,
+                                                stride_rm, stride_rk, stride_rsm, stride_rsk, BLOCK_SIZE_M,
+                                                BLOCK_SIZE_N, GROUP_SIZE_M, VEC)
         rm_s = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
         rn_s = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
         cmask = (rm_s[:, None] < OUT_M) & (rn_s[None, :] < OUT_N)
@@ -2790,6 +2870,8 @@ def grouped_gemm_mxfp8_variable_k_triton_kernel(
         _fk = _s2.fused_kernel_args("_grouped_mxfp8_variable_k_gemm_kernel", K=None, beta_is_one=(beta == 1.0))
         if _fk.get("NB_TSH"):  # content key: token-contiguous rows, word-aligned (scales (OUT, M/32))
             _s2.check_hash_operands("_grouped_mxfp8_variable_k_gemm_kernel", lhs, rhs, ls, rs)
+            if HASH_PF:
+                _fk = dict(_fk, NB_TSH=2)
         _grouped_mxfp8_variable_k_gemm_kernel[(num_sms,)](
             lhs,
             rhs,

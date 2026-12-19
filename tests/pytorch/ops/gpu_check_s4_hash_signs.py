@@ -10,6 +10,7 @@
   python3 gpu_check_s4_hash_signs.py --stage gate [--sets gptoss,flux,moe] [--det-only --order rev --warm 3]
   python3 gpu_check_s4_hash_signs.py --stage det                  (NUMBUG_SCHEME=s4, PRIMUS_TURBO_S4_SIGN=seed|hash,
       PRIMUS_TURBO_FP8_BLOCK_KERNEL=dsv4up PRIMUS_TURBO_FP8_PAD=1 PRIMUS_TURBO_MXFP8_WGRAD_FUSE=0 NUMBUG_COUNT=1)
+  python3 gpu_check_s4_hash_signs.py --stage pf                   (NUMBUG_SCHEME unset, NUMBUG_CNEG_HOOK=1)
 
   smoke  tiny shapes: dense dsv4up (1x1 and 2x2 cluster), dsv4s, grouped persistent fwd / dgrad and variable-K wgrad
          hash launches == the Scheme 4 definition where(sigma, -S1(-A), S1(A)) with sigma from the host reference
@@ -26,6 +27,8 @@
   det    training path (gemm_bias_entry dense fwd + dgrad + wgrad; grouped_gemm_fp8 fwd + backward) under the
          configured sign: the same inputs again in the same step (recompute), after unrelated GEMMs (call order), in
          another step, on another DP rank, from copies -> bitwise compare
+  pf     variable-K wgrad hash with the key words loaded one tile ahead (the default) == at the tile == the definition,
+         bit for bit, with more tiles than programs and empty groups; MoE perf also times the at-the-tile form (hash_pf0)
 Prints one `record {json}` per result and PASS / FAIL lines; exits 1 on any FAIL.
 """
 import argparse
@@ -38,6 +41,7 @@ import time
 import torch
 
 BF, F8 = torch.bfloat16, torch.float8_e4m3fn
+GK = None  # primus_turbo.triton.grouped_gemm.grouped_gemm_fp8_kernel (set by Grouped())
 M32 = 0xFFFFFFFF
 INTS = {1: torch.uint8, 2: torch.int16, 4: torch.int32}
 FAILS = []
@@ -219,6 +223,8 @@ class Grouped:
         from primus_turbo.pytorch.ops import scheme2 as s2
         from primus_turbo.pytorch.ops.quantization import grouped_quantize_fp8_with_trans, quantize_fp8_with_trans
         from primus_turbo.triton.grouped_gemm import nb_xpost  # noqa: F401  (registers the XPOST TTGIR hook)
+        global GK
+        from primus_turbo.triton.grouped_gemm import grouped_gemm_fp8_kernel as GK  # HASH_PF (stage pf, MoE perf)
 
         self.s2, self.R, self.BT = s2, R, BackendType
         self.MX = ScalingGranularity.MX_BLOCKWISE
@@ -459,6 +465,33 @@ def stage_smoke(quick):
     w3 = int(fs.content_word(q, k, v2).item())
     rec(stage="smoke", kernel="attn_content_word", w=w1, w_copies=w2, ref=wr, w_changed_v=w3)
     verdict("smoke attention content word", w1 == wr == w2 and w3 != w1)
+
+
+def stage_pf(quick):
+    """variable-K wgrad hash with the content-key words loaded one tile ahead (grouped_gemm_fp8_kernel.HASH_PF 1, the
+    default) and at the tile (HASH_PF 0): both equal to the definition, and to each other, bit for bit, on operands with
+    more tiles than programs (every program runs the in-loop prefetch) and empty groups (first, middle, last)."""
+    Gp = Grouped()
+    ncu = torch.cuda.get_device_properties(0).multi_processor_count
+    o = Gp.operands([0, 3000, 1, 2600, 0, 4100, 700, 0], 4096, 1024, 9)
+    A = o["gq"][2]
+    sp, sn = Gp.vark(o, A, Gp.nb("vark", False)), Gp.vark(o, neg8(A), Gp.nb("vark", False))
+    el, tiles = Gp.vark_sigma_ref(o)
+    ref = torch.where(el, negbits(sn), sp)
+    r = dict(stage="pf", gtype="wgrad", tiles=tiles.numel(), cus=ncu, neg=int(tiles.sum()))
+    outs = {}
+    for pf in (0, 1):
+        GK.HASH_PF = pf
+        try:
+            outs[pf] = Gp.run(o, "wgrad", "hash")
+            torch.cuda.synchronize()
+        finally:
+            GK.HASH_PF = 1
+        r[f"pf{pf}_vs_definition"] = ndiff(outs[pf], ref)
+    r["pf1_vs_pf0"] = ndiff(outs[1], outs[0])
+    rec(**r)
+    verdict(f"pf grouped variable-K wgrad ({r['tiles']} tiles, {ncu} CUs)",
+            r["pf0_vs_definition"] == 0 and r["pf1_vs_definition"] == 0 and r["pf1_vs_pf0"] == 0)
 
 
 def stage_det(quick):
@@ -812,15 +845,26 @@ def gate_moe(Gp, s2, label, N, K, draws, n_out, repeats, perf, det_only, si):
                     c = Gp.c
                 return Gp.run(o, gt, arm, c=c)
 
+            def callpf0(gt=gt):  # variable-K hash with the key words loaded at the tile (HASH_PF 0, as 9423566a)
+                GK.HASH_PF = 0
+                try:
+                    return Gp.run(o, gt, "hash")
+                finally:
+                    GK.HASH_PF = 1
+
             arms = ("plain", "seed", "hash")  # the in-kernel Scheme 1 control spills on variable-K (LHS-side signs)
-            p = perf_arms({arm: (lambda arm=arm: callp(arm)) for arm in arms}, PERF_ONLY[1], max(3, PERF_ONLY[2] // 2))
+            fns = {arm: (lambda arm=arm: callp(arm)) for arm in arms}
+            if gt == "wgrad":
+                fns["hash_pf0"] = callpf0
+            p = perf_arms(fns, PERF_ONLY[1], max(3, PERF_ONLY[2] // 2))
             kname = "variable_k" if gt == "wgrad" else "persistent"
             rec(stage="gate_perf", mode="perf_only", shape=f"{label} {gt}", kernel=kname, us=p,
                 hash_minus_seed_us=p["hash"] - p["seed"], hash_vs_seed_pct=100.0 * (p["hash"] / p["seed"] - 1),
                 seed_vs_plain_pct=100.0 * (p["seed"] / p["plain"] - 1),
                 hash_vs_plain_pct=100.0 * (p["hash"] / p["plain"] - 1))
             log(f"perf {label} {gt}: " + " ".join(f"{k} {v:.1f} us" for k, v in p.items()) +
-                f"  hash - seed {p['hash'] - p['seed']:+.1f} us ({100.0 * (p['hash'] / p['seed'] - 1):+.2f}%)")
+                f"  hash - seed {p['hash'] - p['seed']:+.1f} us ({100.0 * (p['hash'] / p['seed'] - 1):+.2f}%)" +
+                f"  hash vs plain {100.0 * (p['hash'] / p['plain'] - 1):+.2f}%")
         return
     for d in range(1 if det_only else draws):
         o = Gp.operands(lens, N, K, 7000 + 100 * si + d, wscale=0.02, outlier=d >= draws - n_out)
@@ -954,7 +998,7 @@ def stage_gate(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", required=True, choices=["smoke", "det", "gate"])
+    ap.add_argument("--stage", required=True, choices=["smoke", "det", "gate", "pf"])
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--sets", default="gptoss,flux,moe", help="gate: gptoss,flux,moe")
     ap.add_argument("--draws", type=int, default=12, help="gate: random operand draws per dense shape (MoE: half)")
@@ -976,7 +1020,7 @@ def main():
     if args.stage == "gate":
         stage_gate(args)
     else:
-        dict(smoke=stage_smoke, det=stage_det)[args.stage](args.quick)
+        dict(smoke=stage_smoke, det=stage_det, pf=stage_pf)[args.stage](args.quick)
     log(f"DONE stage {args.stage}: {'FAIL ' + str(FAILS) if FAILS else 'PASS'}")
     sys.exit(1 if FAILS else 0)
 
