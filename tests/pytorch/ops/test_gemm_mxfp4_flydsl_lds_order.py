@@ -183,7 +183,7 @@ def _isa(tmp_path_factory, shape, elgk="D", build=_BUILD):
         argv = (*shape[:4], elgk, shape[4]) if build is _BUILD else (*shape[:3], elgk, shape[3])
         subprocess.run([sys.executable, "-c", build, *map(str, argv)], env=env, check=True, cwd=out)
         found = sorted(
-            p for d, _, fs in os.walk(out) for f in fs if f == "22_final_isa.s" for p in [os.path.join(d, f)]
+            os.path.join(d, f) for d, _, fs in os.walk(out) for f in fs if f.endswith("_final_isa.s")
         )
         assert len(found) == 1, found
         with open(found[0]) as f:
