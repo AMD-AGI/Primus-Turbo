@@ -95,8 +95,9 @@ skip_unless_mxfp8 = unittest.skipUnless(
 class _StagedFp8Harness:
     """The staged mxfp8 op vs turbo DeepEP on one EP8 shape; shared by the test classes below."""
 
+    # newer torch's MultiProcContinuousTest passes the device type, older torch passes nothing
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device_type: str | None = None) -> str:
         return "nccl"
 
     @property
