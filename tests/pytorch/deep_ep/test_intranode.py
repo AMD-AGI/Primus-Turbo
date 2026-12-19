@@ -278,14 +278,17 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         self._check_round_trip(buffer)
         buffer.destroy()
 
-    @unittest.skipUnless(IS_GFX1250, "v2 runs on gfx1250 only")
     @skip_if_lt_x_gpu(2)
-    def test_v2_sdma_matches_tdm(self):
-        """``v2_sdma``, dispatch and combine in 8-row chunks, moves the bytes the TDM path moves, call
-        after call: past the wrap of the dispatch epoch and of every queue's ring."""
+    def test_v2_sdma_matches_the_cu_path(self):
+        """``v2_sdma``, dispatch and combine in 8-row chunks, moves the bytes the CUs move (TDM on gfx1250,
+        the register copy on gfx950), call after call: past the wrap of the dispatch epoch and of every
+        queue's ring, then once with channels of several tiles."""
+        traits = flydsl_arch.TRAITS
+        if not traits.sdma_packets:
+            self.skipTest(f"DeepEP V2 has no SDMA path on {traits.name}")
         if not v2_sdma.v2_sdma_available():
             self.skipTest("built without the DeepEP V2 SDMA queues")
-        tdm = self._init_process("v2", explicitly_destroy=True)
+        cus = self._init_process("v2", explicitly_destroy=True)
         sdma = pt.deep_ep.Buffer(
             dist.group.WORLD,
             int(1e9),
@@ -295,17 +298,14 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         )
         (pool,) = v2_sdma._POOLS.values()
         torch.manual_seed(42 + self.rank)
-        num_tokens, hidden, num_topk, num_experts = 512, 4096, 4, 64
-        min_calls = MAX_EPOCH + 3  # the dispatch epoch goes back to 1 at call MAX_EPOCH + 1
-        calls, wrapped = 0, False
-        while calls < min_calls or not wrapped:
-            if calls >= 8 * MAX_EPOCH:
-                self.fail(f"the rings did not wrap: cursors {_sdma_cursors(pool)}, ring {pool.ring_bytes}")
+        hidden, num_topk, num_experts = 4096, 4, 64
+
+        def compare(call, num_tokens):
             x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
             topk_idx = torch.topk(torch.rand((num_tokens, num_experts), device="cuda"), num_topk, dim=-1)[1]
             topk_weights = torch.rand((num_tokens, num_topk), dtype=torch.float32, device="cuda")
             outputs = []
-            for buffer in (tdm, sdma):
+            for buffer in (cus, sdma):
                 layout = buffer.get_dispatch_layout(topk_idx, num_experts)
                 num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank, _ = layout
                 recv_x, _, recv_topk_weights, _, handle, _ = buffer.dispatch(
@@ -322,14 +322,28 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
                 outputs.append((recv_x, recv_topk_weights, combined_x, combined_topk_weights))
             names = ("recv_x", "recv_topk_weights", "combined_x", "combined_topk_weights")
             for name, a, b in zip(names, *outputs):
-                self.assertTrue(torch.equal(a, b), f"call {calls}: SDMA {name} differs from TDM")
+                self.assertTrue(torch.equal(a, b), f"call {call}: SDMA {name} differs from the CU path")
+
+        min_calls = MAX_EPOCH + 3  # the dispatch epoch goes back to 1 at call MAX_EPOCH + 1
+        calls, wrapped = 0, False
+        while calls < min_calls or not wrapped:
+            if calls >= 8 * MAX_EPOCH:
+                self.fail(f"the rings did not wrap: cursors {_sdma_cursors(pool)}, ring {pool.ring_bytes}")
+            compare(calls, 512)
             calls += 1
             if calls >= min_calls:
                 # the calls are collective: every rank stops after the same one
                 wrapped = torch.tensor(int(min(_sdma_cursors(pool)) > pool.ring_bytes), device="cuda")
                 dist.all_reduce(wrapped, op=dist.ReduceOp.MIN)
                 wrapped = bool(wrapped.item())
-        for buffer in (tdm, sdma):
+        # 2048 tokens a channel, two tiles: without TDM the SDMA dispatch still copies each row as it lands
+        num_sms = pt.deep_ep.Buffer.num_sms
+        pt.deep_ep.Buffer.set_num_sms(2)
+        try:
+            compare(calls, 4096)
+        finally:
+            pt.deep_ep.Buffer.set_num_sms(num_sms)
+        for buffer in (cus, sdma):
             buffer.destroy()
 
     @skip_if_lt_x_gpu(2)
