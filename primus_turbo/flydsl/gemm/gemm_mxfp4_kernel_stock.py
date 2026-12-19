@@ -3358,9 +3358,10 @@ def _mxfp4_swizzle_candidates(M, N, K):
 # since the candidate *ordering* is stable well inside this band even while the absolute times
 # drift, so it is what the timing can actually resolve between two swizzles.
 _MXFP4_SWZ_MARGIN = 1.005
-# The dense GEMM's phase barrier drains every LDS read (lgkmcnt(0)). A non-zero value leaves the phase's
-# last refill reads in flight past the barrier. The next phase's MFMAs read those registers 9 to 15 MFMAs
-# later with no wait, and the next phase's LDS-DMA rewrites the bytes they read, so only latency orders them.
+# The dense GEMM's phase barrier drains every LDS read (lgkmcnt(0)); so does the dense GLU / dGLU entry's. A
+# non-zero value leaves the phase's last refill reads in flight past the barrier. The next phase's MFMAs read
+# those registers 9 to 15 MFMAs later with no wait, and the next phase's LDS-DMA rewrites the bytes they read,
+# so only latency orders them.
 _MXFP4_DENSE_ELGK = 0
 _GEMM_MXFP4 = Op("gemm_mxfp4", compile=_ONCE)
 # (taccw, coop) epilogue twins raced against the plain winner. Their wins are small but real and
@@ -4787,7 +4788,7 @@ def _glu_quant_entry(cfg, key, glu, tuned=True):
         xcd,
         gn,
         10,
-        9,
+        _MXFP4_DENSE_ELGK,
         taccw=False,
         coop=False,
         out_fp16=False,
