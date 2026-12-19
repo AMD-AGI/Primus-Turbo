@@ -354,6 +354,19 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         dist.barrier()
 
     @skip_if_lt_x_gpu(2)
+    def test_v2_channels_of_many_tiles(self):
+        """A channel of more tokens than one tile of the v2 dispatch waits for the tails before it copies
+        its received rows; a channel of one tile (the other tests) copies each row as it lands, without TDM."""
+        buffer = self._init_process("v2")
+        num_sms = pt.deep_ep.Buffer.num_sms
+        pt.deep_ep.Buffer.set_num_sms(2)
+        try:
+            self._check_round_trip(buffer, num_tokens=4096)
+        finally:
+            pt.deep_ep.Buffer.set_num_sms(num_sms)
+        dist.barrier()
+
+    @skip_if_lt_x_gpu(2)
     def test_v2_refuses_graph_capture(self):
         """A replay would rerun a call's host-side epochs: v2 dispatch and combine raise under
         capture before touching any state, and the buffer keeps working."""
