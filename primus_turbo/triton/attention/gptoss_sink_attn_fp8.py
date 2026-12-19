@@ -58,7 +58,8 @@ from .fp8_attn_signs import (
     DS_ROW, DS_ROW_FLOOR, PSIGN, PSIGN_CODES, QK_SIG, SALT_DKV, SALT_DPB, SALT_DQ, SALT_PV, SALT_QKB, SALT_QKF,
     SALT_QKQ, SCH, SGRAN, TUNED_DEFAULTS, CallSeed, _col, _cvt8, _ds_row_init, _ds_row_pow2, _ds_row_step,
     _ds_row_unscale, _pseed,
-    _pseedw, _sb, _sig1, _sigk, _xsign8, register_kernels, S4_HASH, content_word,
+    _pseedw, _pst, _sb, _sig1, _sigk, _tile_word, _xsign8, register_kernels, S4_HASH, S4_TILE, check_tile_operands,
+    content_word, tile_key_base,
 )
 from .gptoss_sink_attn import _empty_like_layout, _win
 from .gptoss_sink_attn import supported as _bf16_supported
@@ -1088,11 +1089,11 @@ def _s4_fwd_kernel(
     WIN: tl.constexpr, HAS_SINK: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, LSUM: tl.constexpr,
     SCH: tl.constexpr, QKS: tl.constexpr, PX: tl.constexpr, DBGM: tl.constexpr = 0, FS: tl.constexpr = 0,
-    SGRAN: tl.constexpr = 0, NP: tl.constexpr = 0, SLATE: tl.constexpr = 0,
+    SGRAN: tl.constexpr = 0, NP: tl.constexpr = 0, SLATE: tl.constexpr = 0, TW: tl.constexpr = 0,
 ):
     """per-head forward (as _fp8_fwd_kernel, QKB off). SCH > 0: P8 of key step j carries tau_j = sigma_m (-1)^j
     (sigma = 1 for Scheme 1); PV and P x ones negate their accumulator on every step through the alpha multiply; O and
-    l are multiplied by the last tau."""
+    l are multiplied by the last tau. TW: Scheme 4 per-tile content word (SEED = the base key)."""
     nmb = tl.cdiv(S, BLOCK_M)
     pid = tl.program_id(0)
     nhb = tl.num_programs(0) // (nmb * H)
@@ -1114,12 +1115,17 @@ def _s4_fwd_kernel(
     v_scale = tl.load(SC + 2)
     rkey = (b * H + h) * S + offs_m
     tkey = (b * H + h) * nmb + pid_m
+    tw = 0
+    if TW:   # rows q_lo of Q (head h; the bf16 Q this kernel quantizes), K8, V8 (kv head hk)
+        tl.static_assert(SLATE == 0)
+        tw = _tile_word(SEED, Q + b * sqb + h * sqh + q_lo * sqs, D * Q.dtype.element_ty.primitive_bitwidth // 8,
+                        K + b * skb + hk * skh + q_lo * sks, D, V + b * svb + hk * svh + q_lo * svs, D, Q, 0, 3)
     if SLATE == 0:
         if SCH == 4:
             if SGRAN:
-                sg = _sig1(_pseed(SEED, SALT_PV), tkey, FS)
+                sg = _sig1(_pst(SEED, tw, SALT_PV, TW), tkey, FS)
             else:
-                sg = _sigk(_pseed(SEED, SALT_PV), rkey, tkey, SGRAN, FS)
+                sg = _sigk(_pst(SEED, tw, SALT_PV, TW), rkey, tkey, SGRAN, FS)
         else:
             sg = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
     else:
@@ -1154,10 +1160,10 @@ def _s4_fwd_kernel(
                 tl.store(SDS, wseed)
     if QKS:
         if SGRAN:   # one scalar sigma_q per tile
-            sq = _sig1(_pseed(SEED, SALT_QKF), tkey, FS)
+            sq = _sig1(_pst(SEED, tw, SALT_QKF, TW), tkey, FS)
             q = (qf * (sq / q_deq)).to(Q8.dtype.element_ty)
         else:
-            sq = _sigk(_pseed(SEED, SALT_QKF), rkey, tkey, SGRAN, FS)
+            sq = _sigk(_pst(SEED, tw, SALT_QKF, TW), rkey, tkey, SGRAN, FS)
             q = (qf * (sq / q_deq)[:, None]).to(Q8.dtype.element_ty)
         qks = sq * qk_scale
     else:
@@ -1391,9 +1397,11 @@ def _s4_swa_fwd_packed_kernel(
     WIN: tl.constexpr, HAS_SINK: tl.constexpr, G: tl.constexpr, BR: tl.constexpr, BLOCK_N: tl.constexpr,
     D: tl.constexpr, SCH: tl.constexpr, QKS: tl.constexpr, PX: tl.constexpr, LSUM: tl.constexpr,
     DBGM: tl.constexpr = 0, FS: tl.constexpr = 0, SGRAN: tl.constexpr = 0, SLATE: tl.constexpr = 0,
+    TW: tl.constexpr = 0,
 ):
     """GQA-packed forward (as _fp8_swa_fwd_packed_kernel): row sum on the vector unit (no P x ones product); LSUM 0:
-    of the fp32 p (the original), 2: of the e4m3 P8 the PV product takes (exact)."""
+    of the fp32 p (the original), 2: of the e4m3 P8 the PV product takes (exact). TW: Scheme 4 per-tile content word
+    (SEED = the base key)."""
     pid_m = tl.program_id(0)
     hk = tl.program_id(1)
     b = tl.program_id(2).to(tl.int64)
@@ -1413,12 +1421,17 @@ def _s4_swa_fwd_packed_kernel(
     v_scale = tl.load(SC + 2)
     rkey = (b * H + h) * S + rows
     tkey = (b * tl.num_programs(1) + hk) * tl.num_programs(0) + pid_m
+    tw = 0
+    if TW:   # rows q_lo of Q (first head of the group, hk G; the bf16 Q this kernel quantizes), K8, V8 (kv head hk)
+        tl.static_assert(SLATE == 0)
+        tw = _tile_word(SEED, Q + b * sqb + (hk * G) * sqh + q_lo * sqs, D * Q.dtype.element_ty.primitive_bitwidth // 8,
+                        K + b * skb + hk * skh + q_lo * sks, D, V + b * svb + hk * svh + q_lo * svs, D, Q, 0, 3)
     if SLATE == 0:
         if SCH == 4:
             if SGRAN:
-                sg = _sig1(_pseed(SEED, SALT_PV), tkey, FS)
+                sg = _sig1(_pst(SEED, tw, SALT_PV, TW), tkey, FS)
             else:
-                sg = _sigk(_pseed(SEED, SALT_PV), rkey, tkey, SGRAN, FS)
+                sg = _sigk(_pst(SEED, tw, SALT_PV, TW), rkey, tkey, SGRAN, FS)
         else:
             sg = tl.full([G * BR], 1.0, dtype=tl.float32)
     else:
@@ -1451,10 +1464,10 @@ def _s4_swa_fwd_packed_kernel(
                 tl.store(SDS, wseed)
     if QKS:
         if SGRAN:
-            sq = _sig1(_pseed(SEED, SALT_QKF), tkey, FS)
+            sq = _sig1(_pst(SEED, tw, SALT_QKF, TW), tkey, FS)
             q = tl.minimum(tl.maximum(qf * (sq / q_deq), -448.0), 448.0).to(Q8.dtype.element_ty)
         else:
-            sq = _sigk(_pseed(SEED, SALT_QKF), rkey, tkey, SGRAN, FS)
+            sq = _sigk(_pst(SEED, tw, SALT_QKF, TW), rkey, tkey, SGRAN, FS)
             q = tl.minimum(tl.maximum(qf * (sq / q_deq)[:, None], -448.0), 448.0).to(Q8.dtype.element_ty)
         qks = sq * qk_scale
     else:
@@ -1698,10 +1711,11 @@ def _s4_bwd_dkdv_packed_kernel(
     S, H, sm_scale,
     WIN: tl.constexpr, G: tl.constexpr, BR: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr,
     SCH: tl.constexpr, QKS: tl.constexpr, PX: tl.constexpr, DBGM: tl.constexpr = 0, FS: tl.constexpr = 0,
-    NODPS: tl.constexpr = 0, SGRAN: tl.constexpr = 0, DSR: tl.constexpr = 0,
+    NODPS: tl.constexpr = 0, SGRAN: tl.constexpr = 0, DSR: tl.constexpr = 0, TW: tl.constexpr = 0,
 ):
     """as _fp8_bwd_dkdv_packed_kernel (ONE_LOAD off, QKB off). Scheme 4 row signs (key row n): K (QK^T, if QKS) and
-    V (V dO^T) XOR'd once per program, unsigned in the per-row scales; P^T / dS^T carry sigma_n (-1)^t."""
+    V (V dO^T) XOR'd once per program, unsigned in the per-row scales; P^T / dS^T carry sigma_n (-1)^t. TW: Scheme 4
+    per-tile content word (SDS = the base key)."""
     pid = tl.program_id(0)
     HK = H // G
     nnb = tl.cdiv(S, BLOCK_N)
@@ -1724,12 +1738,16 @@ def _s4_bwd_dkdv_packed_kernel(
     v = tl.load(V + b * svb + hk * svh + offs_n[:, None] * svs + offs_d[None, :])
     nkey = (b * HK + hk) * S + offs_n
     tkey = (b * HK + hk) * nnb + pid_n
+    tw = 0
+    if TW:   # rows n_lo of Q8, dO8 (first head of the group, hk G), K8, V8 (kv head hk)
+        tw = _tile_word(SDS, Q + b * sqb + (hk * G) * sqh + n_lo * sqs, D, K + b * skb + hk * skh + n_lo * sks, D,
+                        V + b * svb + hk * svh + n_lo * svs, D, DO + b * sdb + (hk * G) * sdh + n_lo * sds, D, 4)
     if SCH == 4:
-        sg = _sigk(_pseed(SDS, SALT_DKV), nkey, tkey, SGRAN, FS)
+        sg = _sigk(_pst(SDS, tw, SALT_DKV, TW), nkey, tkey, SGRAN, FS)
         if NODPS:   # test: the dP product without its row sign
             sv = tl.full([BLOCK_N], 1.0, dtype=tl.float32)
         else:
-            sv = _sigk(_pseed(SDS, SALT_DPB), nkey, tkey, SGRAN, FS)
+            sv = _sigk(_pst(SDS, tw, SALT_DPB, TW), nkey, tkey, SGRAN, FS)
         v = _xsign8(v, sv[:, None])
         dpr = sv * dp_scale
     else:
@@ -1739,7 +1757,7 @@ def _s4_bwd_dkdv_packed_kernel(
         else:
             dpr = sg * dp_scale
     if QKS:
-        sk = _sigk(_pseed(SDS, SALT_QKB), nkey, tkey, SGRAN, FS)
+        sk = _sigk(_pst(SDS, tw, SALT_QKB, TW), nkey, tkey, SGRAN, FS)
         k = _xsign8(k, sk[:, None])
         qkr = sk * qk_scale
     else:
@@ -1760,7 +1778,7 @@ def _s4_bwd_dkdv_packed_kernel(
     if PX >= 2 and SCH > 0:   # x32s / neg: one scalar tile sign (the same hash as the tile splat above)
         tl.static_assert(SGRAN == 1 or SCH == 1)
         if SCH == 4:
-            ts = _sig1(_pseed(SDS, SALT_DKV), tkey, FS)
+            ts = _sig1(_pst(SDS, tw, SALT_DKV, TW), tkey, FS)
         else:
             ts = dp_scale * 0.0 + 1.0
     else:
@@ -1893,10 +1911,11 @@ def _s4_bwd_dq_packed_kernel(
     S, H, sm_scale,
     WIN: tl.constexpr, G: tl.constexpr, BR: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr,
     SCH: tl.constexpr, QKS: tl.constexpr, DBGM: tl.constexpr = 0, FS: tl.constexpr = 0, SGRAN: tl.constexpr = 0,
-    DQS: tl.constexpr = 0, DSR: tl.constexpr = 0,
+    DQS: tl.constexpr = 0, DSR: tl.constexpr = 0, TW: tl.constexpr = 0,
 ):
     """as _fp8_bwd_dq_packed_kernel (ONE_LOAD off, QKB off). Scheme 4: dO8 rows XOR'd once with sigma_i (the dP
-    product's row sign, which dS keeps for the dQ product); -ds_mul delta multiplied by sigma_i once."""
+    product's row sign, which dS keeps for the dQ product); -ds_mul delta multiplied by sigma_i once. TW: Scheme 4
+    per-tile content word (SDS = the base key)."""
     nmb = tl.cdiv(S, BR)
     HK = H // G
     pid = tl.program_id(0)
@@ -1922,14 +1941,18 @@ def _s4_bwd_dq_packed_kernel(
     r = (b * H + h) * S + rows
     nl = tl.load(LSE + r)  # 8 - log2(e) lse
     nd = tl.load(DELTA + r)  # -ds_mul delta
+    tw = 0
+    if TW:   # rows q_lo of Q8, dO8 (first head of the group, hk G), K8, V8 (kv head hk)
+        tw = _tile_word(SDS, Q + b * sqb + (hk * G) * sqh + q_lo * sqs, D, K + b * skb + hk * skh + q_lo * sks, D,
+                        V + b * svb + hk * svh + q_lo * svs, D, DO + b * sdb + (hk * G) * sdh + q_lo * sds, D, 4)
     if SCH == 4:
-        sd = _sigk(_pseed(SDS, SALT_DQ), r, (b * HK + hk) * nmb + pid_m, SGRAN, FS)
+        sd = _sigk(_pst(SDS, tw, SALT_DQ, TW), r, (b * HK + hk) * nmb + pid_m, SGRAN, FS)
         do = _xsign8(do, sd[:, None])
         nd = nd * sd
     else:
         sd = tl.full([G * BR], 1.0, dtype=tl.float32)
     if QKS:
-        sq = _sigk(_pseed(SDS, SALT_QKQ), r, (b * HK + hk) * nmb + pid_m, SGRAN, FS)
+        sq = _sigk(_pst(SDS, tw, SALT_QKQ, TW), r, (b * HK + hk) * nmb + pid_m, SGRAN, FS)
         q = _xsign8(q, sq[:, None])
         qkr = (sq * qk_scale)[:, None]
     else:
@@ -2119,7 +2142,11 @@ def fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd=False):
     g = h // hk
     qkb = False
     br, bn_p, nw_p, ns_p = CFG["fwd_win_packed" if win >= 0 else "fwd_full_packed"]
-    if SCH == 4 and S4_HASH:  # PRIMUS_TURBO_S4_SIGN=hash: the word from the call's inputs (no counter, no step seed)
+    tw = int(SCH == 4 and S4_TILE)
+    if tw:  # PRIMUS_TURBO_S4_SIGN=hash, per-tile key: every program hashes its own rows (word = the base key)
+        check_tile_operands(q, k8, v8)
+        word = tile_key_base(dev)
+    elif SCH == 4 and S4_HASH:  # hash, per-call key: the word from the call's inputs (no counter, no step seed)
         word = content_word(q, k, v)
     else:
         word = st.seed.next(dev) if SCH == 4 else st.seed.word   # the call's seed word (stored to sds for the backward)
@@ -2137,8 +2164,8 @@ def fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd=False):
             o.stride(0), o.stride(1), o.stride(2),
             s, h, sm_scale,
             WIN=win, HAS_SINK=sink is not None, G=g, BR=br, BLOCK_N=bn_p, D=d, SCH=SCH, QKS=QK_SIG and SCH == 4,
-            PX=_pxk(PX_WIN), LSUM=LSUM_WIN if win >= 0 else (2 if LSUM_FULL == 2 else 0), SLATE=SEED_LATE,
-            num_warps=nw_p, num_stages=ns_p, **_wpe_s4win(win), **_dbg_kw(dbg),
+            PX=_pxk(PX_WIN), LSUM=LSUM_WIN if win >= 0 else (2 if LSUM_FULL == 2 else 0), SLATE=0 if tw else SEED_LATE,
+            TW=tw, num_warps=nw_p, num_stages=ns_p, **_wpe_s4win(win), **_dbg_kw(dbg),
         )
     elif not LEGACY and not QK_BF16:
         bm, bn, nw, ns = CFG["fwd_win" if win >= 0 else "fwd_full"]
@@ -2155,7 +2182,7 @@ def fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd=False):
             o.stride(0), o.stride(1), o.stride(2),
             s, h, h // hk, sm_scale,
             WIN=win, HAS_SINK=sink is not None, BLOCK_M=bm, BLOCK_N=bn, D=d, SCH=SCH,
-            LSUM=LSUM_FULL if win < 0 else (2 if LSUM_WIN == 2 else int(SUM_DOT)), QKS=QK_SIG and SCH == 4, PX=_pxk(PX_FWD), NP=NPEEL, SLATE=SEED_LATE, num_warps=nw, num_stages=ns, **_wpe('fwd', win),
+            LSUM=LSUM_FULL if win < 0 else (2 if LSUM_WIN == 2 else int(SUM_DOT)), QKS=QK_SIG and SCH == 4, PX=_pxk(PX_FWD), NP=NPEEL, SLATE=0 if tw else SEED_LATE, TW=tw, num_warps=nw, num_stages=ns, **_wpe('fwd', win),
             **_dbg_kw(dbg),
         )
     elif (win < 0 or SWA_PACKED_FWD) and br > 0 and g & (g - 1) == 0 and s % br == 0 and s % bn_p == 0:
@@ -2196,7 +2223,7 @@ def fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd=False):
     if CAP is not None:   # test hook: this call's FP8 operands, scales, lse
         CAP.update(q8=q8, k8=k8, v8=v8, sc=sc, lse=lse)
     LAST["fwd"] = dict(kernel=kn[0], rows=geo[0], bn=geo[1], lsum=lsum, win=win)
-    _census("fwd", st, kn, (b, s, h, hk, d), win, sc, psum=lsum == 1)
+    _census("fwd", st, kn, (b, s, h, hk, d), win, sc, psum=lsum == 1, tw=tw)
     return o, lse, q8, k8, v8, sc, (q, k) if qkb else None
 
 
@@ -2233,7 +2260,10 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
     q16, k16 = qk16 if qk16 is not None else (q8, k8)
     qkb = qk16 is not None
     pk = CFG["dkdv_packed_win" if win >= 0 else "dkdv_packed_full"]
-    sds = sc.view(torch.int32)[4:5]
+    sds = sc.view(torch.int32)[4:5]   # the forward's call word (per-tile key: the base key)
+    tw = int(SCH == 4 and S4_TILE)
+    if tw:
+        check_tile_operands(q8, k8, v8, do8)
     packed_kv = _packed_ok(pk, s, g)
     if not LEGACY and packed_kv and not qkb and not ONE_LOAD_DKDV:
         br, bn, nw, ns = pk
@@ -2247,7 +2277,7 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
             dk.stride(0), dk.stride(1), dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2),
             s, h, sm_scale,
             WIN=win, G=g, BR=br, BLOCK_N=bn, D=d, SCH=SCH, QKS=QK_SIG and SCH == 4, PX=_pxk(PX_DKV), DSR=int(DS_ROW),
-            num_warps=nw, num_stages=ns, **_wpe('dkdv', win), **_dbg_kw(dbg, nodps=True),
+            TW=tw, num_warps=nw, num_stages=ns, **_wpe('dkdv', win), **_dbg_kw(dbg, nodps=True),
         )
     elif packed_kv:
         _legacy_bwd("dK / dV with GPTOSS_FP8_ATTN_QK_BF16 / ONE_LOAD_DKDV")
@@ -2291,7 +2321,7 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
             dq.stride(0), dq.stride(1), dq.stride(2),
             s, h, sm_scale,
             WIN=win, G=g, BR=br, BLOCK_N=bn, D=d, SCH=SCH, QKS=QK_SIG and SCH == 4, DQS=DQ_SIGN if SCH > 0 else 0,
-            DSR=int(DS_ROW), num_warps=nw, num_stages=ns, **_wpe('dq', win), **_dbg_kw(dbg),
+            DSR=int(DS_ROW), TW=tw, num_warps=nw, num_stages=ns, **_wpe('dq', win), **_dbg_kw(dbg),
         )
     elif packed_q:
         _legacy_bwd("dQ with GPTOSS_FP8_ATTN_QK_BF16 / ONE_LOAD_DQ")
@@ -2329,7 +2359,7 @@ def fp8_attn_bwd(do, q8, k8, v8, o, lse, sc, sink, sm_scale, window_size, st, qk
                       M0=0, M1=1, M2=0, margin=DS_MARGIN, BLOCK=1024, num_warps=4)
     dsink = dsp.sum(dim=(0, 2)).to(sink.dtype) if has_sink else None
     LAST["bwd"] = dict(kernels=kn, dkdv=geo[0], dq=geo[1], win=win)
-    _census("bwd", st, kn, (b, s, h, hk, d), win, sc)
+    _census("bwd", st, kn, (b, s, h, hk, d), win, sc, tw=tw)
     return dq, dk, dv, dsink
 
 
@@ -2355,9 +2385,9 @@ def products(pas, sch, qk_sig, psum):
     return {"QK_dkdv": qk, "dP_dkdv": dp, "dV": ch, "dK": ch, "QK_dq": qk, "dP_dq": dp, "dQ": ch}
 
 
-def _census(pas, st, kernels, shape, win, sc, psum=False):
+def _census(pas, st, kernels, shape, win, sc, psum=False, tw=0):
     """one census record per forward / backward call (scheme2.record_attn; counts in COUNT mode, the full record
-    only on call-log steps)."""
+    only on call-log steps; tw: per-tile content words, the call's word is the base key)."""
     if NB_QUIET[0]:
         return
     from primus_turbo.pytorch.ops import scheme2
@@ -2368,7 +2398,7 @@ def _census(pas, st, kernels, shape, win, sc, psum=False):
     scheme2.record_attn(model="gptoss", pas=pas, layer=st.seed.layer if st.seed is not None else -1, sch=SCH,
                         qk_sig=qks, kernels=kernels, shape=shape, window=win,
                         products=products(pas, SCH, qks, psum),
-                        word_t=sc.view(torch.int32)[4] if SCH == 4 else None)
+                        word_t=sc.view(torch.int32)[4] if SCH == 4 else None, key="tile" if tw else "call")
 
 
 _DEBUG = os.environ.get("GPTOSS_FP8_ATTN_DEBUG", "0") == "1"

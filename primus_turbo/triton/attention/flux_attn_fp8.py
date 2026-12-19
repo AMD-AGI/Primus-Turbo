@@ -39,6 +39,9 @@ loops only:
     WMMA floor bias of S is zero in expectation over sigma. sigma as the GPT-OSS FP8 attention:
     bit 0 of fmix32(ps ^ fmix32(tile key)), ps = fmix32(fmix32(word) ^ product salt), tile key = (b H + h) n + tile,
     word = the call's seed word (fp8_attn_signs.CallSeed); the forward stores it for the backward of the call.
+    PRIMUS_TURBO_S4_SIGN=hash: a content word per program tile instead (fp8_attn_signs._tile_word: the tile's first
+    rows of Q8, K8, V8 and, backward, dO8); the Q K^T sigma of a 128-row query block takes the word of that block's
+    forward tile, which the forward stores (sds[1:]) so that the backward's recomputations use the same sigma.
 """
 
 import os
@@ -55,11 +58,16 @@ from .fp8_attn_signs import (
     SALT_QKF,
     SCH,
     _pseed,
+    _pseedw,
     _sig1,
+    _tile_word,
     _xsign8,
     register_kernels,
     S4_HASH,
+    S4_TILE,
+    check_tile_operands,
     content_word,
+    tile_key_base,
 )
 
 FP8 = torch.float8_e4m3fn
@@ -208,9 +216,11 @@ def _flux_fp8_fwd_kernel(
     sqb, sqs, sqh, sob, sos, soh,
     S, H, sm_scale,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, LSUM: tl.constexpr, SCH: tl.constexpr,
-    FS: tl.constexpr = 0, DBGM: tl.constexpr = 0, QKS: tl.constexpr = 0,
+    FS: tl.constexpr = 0, DBGM: tl.constexpr = 0, QKS: tl.constexpr = 0, TW: tl.constexpr = 0,
 ):
-    """grid (S / BLOCK_M, B H). Q / K / V e4m3 [B, S, H, D] (same strides). SCH > 0: P8 of key step t carries
+    """grid (S / BLOCK_M, B H). Q / K / V e4m3 [B, S, H, D] (same strides). TW: Scheme 4 per-tile content words
+    (SEED = the base key; the Q K^T word of each 128-row query block is stored to SDS[1 + bh S / 128 + block] for the
+    backward). SCH > 0: P8 of key step t carries
     tau_t = sigma (-1)^t (sigma = 1 for Scheme 1); PV (and P x ones) negate their accumulator on every step through
     the alpha multiply; O and l are multiplied by the last tau. QKS (Scheme 4): S = sq (sq Q) K^T, sq the tile sign of
     the 128-row query block (SALT_QKF). FS = a + 16 c: a forces the PV sign, c the Q K^T sign (as _tsig's FS)."""
@@ -223,16 +233,32 @@ def _flux_fp8_fwd_kernel(
     offs_d = tl.arange(0, D)
     qk_scale = sm_scale * 1.4426950408889634 * tl.load(SC) * tl.load(SC + 1)
     v_scale = tl.load(SC + 2)
+    base = b * sqb + h * sqh
+    q_lo = pid_m * BLOCK_M
     if SCH == 4:
-        sg = _tsig(SEED, SALT_PV, bh * tl.num_programs(0) + pid_m, FS % 4)
+        if TW:   # rows q_lo of Q8, K8, V8 (head h)
+            tw = _tile_word(SEED, Q + base + q_lo * sqs, D, K + base + q_lo * sqs, D, V + base + q_lo * sqs, D, Q, 0,
+                            3)
+            sg = _sig1(_pseedw(tw, SALT_PV), bh * tl.num_programs(0) + pid_m, FS % 4)
+        else:
+            sg = _tsig(SEED, SALT_PV, bh * tl.num_programs(0) + pid_m, FS % 4)
         if (pid_m == 0) & (bh == 0):
-            tl.store(SDS, tl.load(SEED))  # this call's seed word, for the backward
+            tl.store(SDS, tl.load(SEED))  # this call's seed word (per-tile key: the base key), for the backward
     else:
         sg = qk_scale * 0.0 + 1.0
-    base = b * sqb + h * sqh
     q = tl.load(Q + base + offs_m[:, None] * sqs + offs_d[None, :])
     if QKS:
-        sq = _tsig(SEED, SALT_QKF, bh * (S // 128) + (pid_m * BLOCK_M) // 128, (FS // 16) % 4)
+        if TW:   # the Q K^T word: the tile word of the 128-row query block (the backward reads it from SDS)
+            q0 = (q_lo // 128) * 128
+            if BLOCK_M == 128:
+                twq = tw
+            else:
+                twq = _tile_word(SEED, Q + base + q0 * sqs, D, K + base + q0 * sqs, D, V + base + q0 * sqs, D, Q, 0, 3)
+            if q_lo == q0:
+                tl.store(SDS + 1 + bh * (S // 128) + q0 // 128, twq)
+            sq = _sig1(_pseedw(twq, SALT_QKF), bh * (S // 128) + q0 // 128, (FS // 16) % 4)
+        else:
+            sq = _tsig(SEED, SALT_QKF, bh * (S // 128) + (pid_m * BLOCK_M) // 128, (FS // 16) % 4)
         q = _xsign8(q, sq)
     kt_base = K + base + offs_d[:, None] + offs_n[None, :] * sqs  # K^T [D, BN]
     v_base = V + base + offs_n[:, None] * sqs + offs_d[None, :]  # V [BN, D]
@@ -349,7 +375,7 @@ def _flux_fp8_dkdv_kernel(
     sqb, sqs, sqh, sdb, sds, sdh, sgb, sgs, sgh,
     S, H, sm_scale,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, SCH: tl.constexpr,
-    FS: tl.constexpr = 0, DBGM: tl.constexpr = 0, QKS: tl.constexpr = 0,
+    FS: tl.constexpr = 0, DBGM: tl.constexpr = 0, QKS: tl.constexpr = 0, TW: tl.constexpr = 0,
 ):
     """grid (S / BLOCK_N, B H): dK, dV of BLOCK_N key rows over all query blocks (FS = a + 4 b + 16 c: a forces the
     P^T / dS^T sign, b the dP^T sign, c the K Q^T sign, as _tsig's FS; SEED: the forward's stored word). QKS: the
@@ -357,7 +383,8 @@ def _flux_fp8_dkdv_kernel(
     Q / K / V e4m3 (same strides), dO e4m3 (strides sd*); DK / DV bf16 (strides sg*). SCH > 0: P^T8 and dS^T8 carry
     tau_t = sigma (-1)^t (one sigma per tile, SALT_DKV), dV / dK negate their accumulator every step (dV: WMMA
     C-negate via the LLIR fold, dK: the -ratio rescale); Scheme 4: the dP^T product V dO^T takes its own tile sign
-    (V XOR'd once, SALT_DPB)."""
+    (V XOR'd once, SALT_DPB). TW: Scheme 4 per-tile content words: this tile's from rows n_lo of Q8, K8, V8, dO8 with
+    the base key SEED[0], the Q K^T word of each query block from SEED[1 + bh S / 128 + block] (stored by the forward)."""
     pid_n = tl.program_id(0)
     bh = tl.program_id(1)
     b = (bh // H).to(tl.int64)
@@ -377,8 +404,15 @@ def _flux_fp8_dkdv_kernel(
     v = tl.load(V + base + offs_n[:, None] * sqs + offs_d[None, :])
     if SCH == 4:
         tkey = bh * tl.num_programs(0) + pid_n
-        sg = _tsig(SEED, SALT_DKV, tkey, FS % 4)
-        sv = _tsig(SEED, SALT_DPB, tkey, (FS // 4) % 4)
+        if TW:
+            n_lo = pid_n * BLOCK_N
+            tw = _tile_word(SEED, Q + base + n_lo * sqs, D, K + base + n_lo * sqs, D, V + base + n_lo * sqs, D,
+                            DO + dbase + n_lo * sds, D, 4)
+            sg = _sig1(_pseedw(tw, SALT_DKV), tkey, FS % 4)
+            sv = _sig1(_pseedw(tw, SALT_DPB), tkey, (FS // 4) % 4)
+        else:
+            sg = _tsig(SEED, SALT_DKV, tkey, FS % 4)
+            sv = _tsig(SEED, SALT_DPB, tkey, (FS // 4) % 4)
         v = _xsign8(v, sv)
         dpr = dpr * sv
     else:
@@ -393,11 +427,14 @@ def _flux_fp8_dkdv_kernel(
     rmax = tl.full([BLOCK_N], 2.0 ** -60, dtype=tl.float32)
     sc = _p2scale(rmax)
     if QKS:
-        psq = _pseed(SEED, SALT_QKF)
+        if not TW:
+            psq = _pseed(SEED, SALT_QKF)
     for start_m in range(0, S, BLOCK_M):
         qt = tl.load(qt_base + start_m * sqs)
         nl = tl.load(NL + bh * S + start_m + offs_m)
         if QKS:
+            if TW:   # the forward's Q K^T word of this query block
+                psq = _pseedw(tl.load(SEED + 1 + bh * (S // 128) + start_m // 128), SALT_QKF)
             sq = _sig1(psq, bh * (S // 128) + start_m // 128, (FS // 16) % 4)
             st = tl.dot(k, _xsign8(qt, sq)) * sq
         else:
@@ -456,12 +493,14 @@ def _flux_fp8_dq_kernel(
     sqb, sqs, sqh, sdb, sds, sdh, sgb, sgs, sgh,
     S, H, sm_scale,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, SCH: tl.constexpr,
-    FS: tl.constexpr = 0, DBGM: tl.constexpr = 0, QKS: tl.constexpr = 0,
+    FS: tl.constexpr = 0, DBGM: tl.constexpr = 0, QKS: tl.constexpr = 0, TW: tl.constexpr = 0,
 ):
     """grid (S / BLOCK_M, B H): dQ of BLOCK_M query rows over all key blocks (FS = a + 16 c: a forces the dO sign,
     c the Q K^T sign; QKS: the recomputed S = sq (sq Q) K^T, as the forward). SCH > 0: dS8 of step t carries
     sd tau_t (tau_t = (-1)^t; Scheme 4: sd = the tile sign of dO8, SALT_DQ, which signs the dP product dO V^T and is
-    kept in dS as the dQ chain's sigma; SEED: the forward's stored word); dQ negates its accumulator every step through the -ratio rescale."""
+    kept in dS as the dQ chain's sigma; SEED: the forward's stored word); dQ negates its accumulator every step through the -ratio rescale.
+    TW: Scheme 4 per-tile content words: this tile's from rows q_lo of Q8, K8, V8, dO8 with the base key SEED[0], the
+    Q K^T word of its query block from SEED[1 + bh S / 128 + block] (stored by the forward)."""
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = (bh // H).to(tl.int64)
@@ -482,10 +521,20 @@ def _flux_fp8_dq_kernel(
     nl = tl.load(NL + r)
     nd = tl.load(ND + r)
     if QKS:
-        sq = _tsig(SEED, SALT_QKF, bh * (S // 128) + (pid_m * BLOCK_M) // 128, (FS // 16) % 4)
+        if TW:
+            twq = tl.load(SEED + 1 + bh * (S // 128) + (pid_m * BLOCK_M) // 128)
+            sq = _sig1(_pseedw(twq, SALT_QKF), bh * (S // 128) + (pid_m * BLOCK_M) // 128, (FS // 16) % 4)
+        else:
+            sq = _tsig(SEED, SALT_QKF, bh * (S // 128) + (pid_m * BLOCK_M) // 128, (FS // 16) % 4)
         q = _xsign8(q, sq)
     if SCH == 4:
-        sd = _tsig(SEED, SALT_DQ, bh * tl.num_programs(0) + pid_m, FS % 4)
+        if TW:
+            q_lo = pid_m * BLOCK_M
+            tw = _tile_word(SEED, Q + base + q_lo * sqs, D, K + base + q_lo * sqs, D, V + base + q_lo * sqs, D,
+                            DO + b * sdb + h * sdh + q_lo * sds, D, 4)
+            sd = _sig1(_pseedw(tw, SALT_DQ), bh * tl.num_programs(0) + pid_m, FS % 4)
+        else:
+            sd = _tsig(SEED, SALT_DQ, bh * tl.num_programs(0) + pid_m, FS % 4)
         do = _xsign8(do, sd)
         nd = nd * sd
     else:
@@ -578,12 +627,18 @@ def flux_attn_fp8_fwd(q, k, v, sm_scale, word=None, scheme=None, dbg=None, fs=0,
     if scheme == 4 and word is None and not S4_HASH:
         raise ValueError("FLUX FP8 attention: Scheme 4 needs the call's seed word")
     q, k, v = _c(q), _c(k), _c(v)
-    if scheme == 4 and S4_HASH:  # PRIMUS_TURBO_S4_SIGN=hash: the word from the call's inputs (a passed word is unused)
+    tw = int(scheme == 4 and S4_TILE)
+    if tw:  # PRIMUS_TURBO_S4_SIGN=hash, per-tile key: each program hashes its own rows (word = the base key)
+        word = tile_key_base(q.device)
+    elif scheme == 4 and S4_HASH:  # hash, per-call key: the word from the call's inputs (a passed word is unused)
         word = content_word(q, k, v)
     B, S, H, D = q.shape
     sc = torch.ones((4,), dtype=torch.float32, device=q.device)
-    sds = torch.zeros((1,), dtype=torch.int32, device=q.device)
+    # [call word (per-tile key: the base key), per-tile key: the Q K^T word of each (b, h, 128-row query block)]
+    sds = torch.zeros((1 + (B * H * (S // 128) if tw else 0),), dtype=torch.int32, device=q.device)
     q8, k8, v8 = _quant_current([q, k, v], sc)
+    if tw:
+        check_tile_operands(q8, k8, v8)
     o = torch.empty_like(q)
     lse = torch.empty((B, H, S), dtype=torch.float32, device=q.device)
     BM, BN, nw, ns = CFG["fwd"]
@@ -600,8 +655,8 @@ def flux_attn_fp8_fwd(q, k, v, sm_scale, word=None, scheme=None, dbg=None, fs=0,
         q8, k8, v8, o, lse, sc, word, sds, d1, d2,
         q8.stride(0), q8.stride(1), q8.stride(2), o.stride(0), o.stride(1), o.stride(2),
         S, H, sm_scale,
-        BLOCK_M=BM, BLOCK_N=BN, D=D, LSUM=LSUM, SCH=scheme, FS=fs, DBGM=dbgm, QKS=_qks(scheme, qk), num_warps=nw,
-        num_stages=ns, **({"waves_per_eu": _LSUM2_WPE} if LSUM == 2 else {}),
+        BLOCK_M=BM, BLOCK_N=BN, D=D, LSUM=LSUM, SCH=scheme, FS=fs, DBGM=dbgm, QKS=_qks(scheme, qk), TW=tw,
+        num_warps=nw, num_stages=ns, **({"waves_per_eu": _LSUM2_WPE} if LSUM == 2 else {}),
     )
     if CAP is not None:
         CAP.update(q8=q8, k8=k8, v8=v8, sc=sc, lse=lse)
@@ -638,6 +693,11 @@ def flux_attn_fp8_bwd(do, o, lse, ctx, sm_scale, scheme=None, dbg=None, fs=0, qk
     dq = torch.empty_like(do)
     dk = torch.empty_like(do)
     dv = torch.empty_like(do)
+    tw = int(scheme == 4 and S4_TILE)
+    if tw:
+        if sds.numel() != 1 + B * H * (S // 128):
+            raise RuntimeError("FLUX FP8 attention: per-tile hash backward of a forward that ran another sign mode")
+        check_tile_operands(q8, k8, v8, do8)
     dbgm = 0 if dbg is None else (2 if "ops" in dbg else 1)
     d1 = d2 = d3 = d4 = sc
     if dbgm:
@@ -651,14 +711,16 @@ def flux_attn_fp8_bwd(do, o, lse, ctx, sm_scale, scheme=None, dbg=None, fs=0, qk
         q8, k8, v8, do8, nl, nd, dk, dv, sc, sds, d1, d2,
         q8.stride(0), q8.stride(1), q8.stride(2), do8.stride(0), do8.stride(1), do8.stride(2),
         dk.stride(0), dk.stride(1), dk.stride(2), S, H, sm_scale,
-        BLOCK_M=BM, BLOCK_N=BN, D=D, SCH=scheme, FS=fs, DBGM=dbgm, QKS=_qks(scheme, qk), num_warps=nw, num_stages=ns,
+        BLOCK_M=BM, BLOCK_N=BN, D=D, SCH=scheme, FS=fs, DBGM=dbgm, QKS=_qks(scheme, qk), TW=tw, num_warps=nw,
+        num_stages=ns,
     )
     BM, BN, nw, ns = CFG["dq"]
     _flux_fp8_dq_kernel[(S // BM, B * H)](
         q8, k8, v8, do8, nl, nd, dq, sc, sds, d3, d4,
         q8.stride(0), q8.stride(1), q8.stride(2), do8.stride(0), do8.stride(1), do8.stride(2),
         dq.stride(0), dq.stride(1), dq.stride(2), S, H, sm_scale,
-        BLOCK_M=BM, BLOCK_N=BN, D=D, SCH=scheme, FS=fs, DBGM=dbgm, QKS=_qks(scheme, qk), num_warps=nw, num_stages=ns,
+        BLOCK_M=BM, BLOCK_N=BN, D=D, SCH=scheme, FS=fs, DBGM=dbgm, QKS=_qks(scheme, qk), TW=tw, num_warps=nw,
+        num_stages=ns,
     )
     if CAP is not None:
         CAP.update(do8=do8, sc_bwd=sc, nl=nl, nd=nd)

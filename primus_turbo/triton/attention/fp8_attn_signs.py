@@ -20,9 +20,11 @@ Schemes (the attention counterpart of ``primus_turbo/pytorch/ops/scheme2.py``), 
   kernels runs the selected scheme; there is no per-product fallback.
 
 sigma of a tile = bit 0 of fmix32(ps ^ fmix32(tile key)), ps = fmix32(fmix32(word) ^ salt): one salt per product, and
-one 32-bit seed word per attention call. PRIMUS_TURBO_S4_SIGN=hash: the word is a hash of the call's inputs instead
-(content_word: 64 evenly spaced elements each of q, k and v), so a call's signs depend on its inputs only (same
-inputs, e.g. an activation recompute, give the same bits; no step seed, no call counter). Otherwise (seed, default)
+one 32-bit seed word per attention call. PRIMUS_TURBO_S4_SIGN=hash: the word is a hash of the inputs instead, per
+call (content_word: 64 evenly spaced elements each of q, k and v; PRIMUS_TURBO_S4_ATTN_KEY=call, default) or per
+program tile from the tile's own operand rows (tile word, PRIMUS_TURBO_S4_ATTN_KEY=tile; see _tile_word), so the signs
+depend on the inputs only (same inputs, e.g. an activation recompute, give the same bits; no step seed, no call
+counter). Otherwise (seed, default)
 the word is derived on the device from the GEMMs' Scheme 4 device seed (scheme2.dseed(), renewed by
 scheme2.set_iteration(step)), a per-layer key (NUMBUG_SEED, layer, data-parallel rank; the scheme2.key() derivation)
 and a per-layer call counter that advances in-stream once per forward call:
@@ -305,6 +307,117 @@ def content_word_ref(q, k, v) -> int:
         return h
 
     return _i32(scheme2._fmix_i(part(q, 0) ^ part(k, 1) ^ part(v, 2) ^ 0x2545F491))
+
+
+# Per-tile content words (PRIMUS_TURBO_S4_SIGN=hash with PRIMUS_TURBO_S4_ATTN_KEY=tile; =call, the default: one
+# content_word per call). Every program hashes its own operands, as the GEMM tiles do (scheme2.content_key_ref):
+#   tile word = the base key (NUMBUG_SEED only, tile_key_base) folded by chained fmix32 with 4 int32 words of one row
+#   of each operand: word i at byte offset 4 ((i L / 4) / 4) of a row of L bytes, i = 0..3, operands in the order
+#   Q, K, V (forward; GPT-OSS: the bf16 Q the kernel quantizes), Q8, K8, V8, dO8 (backward); the row is the tile's
+#   first row (query tiles: its first query row; key tiles: its first key row, the same index in the query-side
+#   tensors), at the tile's first query head and its kv head.
+# The word takes the place of the call word in sigma = bit0(fmix32(ps ^ fmix32(tile key))), ps = fmix32(fmix32(word)
+# ^ product salt). The kernels read the base key through their SEED / SDS pointer (the forward stores it for the
+# backward, as the call word). No extra launch; same inputs -> same signs, in every kernel and call.
+# Not the default: on gfx1250 the tile word costs +1.6% on the GPT-OSS window attention (backward +2.5%) and +1.7% on
+# FLUX vs the seed word, the per-call word +0.4%; the per-call word's coordinate mixing keeps the tile signs
+# independent (balance and lag correlations at the iid level), it only re-draws all tiles together.
+ATTN_KEY = os.environ.get("PRIMUS_TURBO_S4_ATTN_KEY", "call").lower()
+if ATTN_KEY not in ("tile", "call"):
+    raise ValueError(f"PRIMUS_TURBO_S4_ATTN_KEY={ATTN_KEY!r}: expected tile or call")
+S4_TILE = S4_HASH and ATTN_KEY == "tile"
+_TWK = {}
+
+
+def attn_base_key() -> int:
+    """Base key of the per-tile content words (int32 bits): NUMBUG_SEED only (constant over a run)."""
+    from primus_turbo.pytorch.ops import scheme2
+
+    return _i32(zlib.crc32(f"{scheme2.SEED}/s4hash/attn".encode()) * 0x9E3779B1)
+
+
+def tile_key_base(device) -> torch.Tensor:
+    """int32 [1] device tensor holding attn_base_key() (created once per device, never rewritten)."""
+    d = torch.device(device)
+    if d.index is None:
+        d = torch.device(d.type, torch.cuda.current_device())
+    t = _TWK.get(d)
+    if t is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("FP8 attention per-tile hash: create the base key outside a CUDA graph capture (one "
+                               "eager call first)")
+        t = _TWK[d] = torch.full((1,), attn_base_key(), dtype=torch.int32, device=d)
+    return t
+
+
+def check_tile_operands(*ts):
+    """the per-tile word reads int32 words of operand rows: every operand needs a 4-byte aligned base, rows of a
+    multiple of 16 bytes (the head dim contiguous) and 4-byte aligned row / head / batch strides."""
+    for t in ts:
+        es = t.element_size()
+        if (t.dim() != 4 or t.stride(3) != 1 or t.data_ptr() % 4 or (t.shape[3] * es) % 16
+                or any((t.stride(i) * es) % 4 for i in range(3))):
+            raise RuntimeError(f"FP8 attention per-tile hash: operand {tuple(t.shape)} {t.dtype} strides {t.stride()} "
+                               f"at {t.data_ptr() % 16} mod 16 is not word-aligned (set PRIMUS_TURBO_S4_ATTN_KEY=call)")
+
+
+@triton.jit
+def _tw4(p, L: tl.constexpr):
+    """4 int32 words of a row of L bytes at p (any element pointer): word i at byte offset 4 ((i L / 4) / 4)."""
+    p32 = p.to(tl.pointer_type(tl.int32))
+    return (tl.load(p32), tl.load(p32 + (L // 4) // 4), tl.load(p32 + (2 * L // 4) // 4),
+            tl.load(p32 + (3 * L // 4) // 4))
+
+
+@triton.jit
+def _twf(h, w0, w1, w2, w3):
+    """h (uint32) <- fmix32(h ^ w_i), i = 0..3."""
+    h = _fmix(h ^ w0.to(tl.uint32, bitcast=True))
+    h = _fmix(h ^ w1.to(tl.uint32, bitcast=True))
+    h = _fmix(h ^ w2.to(tl.uint32, bitcast=True))
+    return _fmix(h ^ w3.to(tl.uint32, bitcast=True))
+
+
+@triton.jit
+def _tile_word(KEY, p0, L0: tl.constexpr, p1, L1: tl.constexpr, p2, L2: tl.constexpr, p3, L3: tl.constexpr,
+               N: tl.constexpr):
+    """the per-tile content word (int32): base key KEY[0] folded with 4 words of each of the N (3 or 4) operand rows
+    p0..p3 (rows of L0..L3 bytes; p3 unread for N 3). All loads are issued before the fold."""
+    k = tl.load(KEY)
+    a0, a1, a2, a3 = _tw4(p0, L0)
+    b0, b1, b2, b3 = _tw4(p1, L1)
+    c0, c1, c2, c3 = _tw4(p2, L2)
+    if N == 4:
+        d0, d1, d2, d3 = _tw4(p3, L3)
+    h = _twf(k.to(tl.uint32, bitcast=True), a0, a1, a2, a3)
+    h = _twf(h, b0, b1, b2, b3)
+    h = _twf(h, c0, c1, c2, c3)
+    if N == 4:
+        h = _twf(h, d0, d1, d2, d3)
+    return h.to(tl.int32, bitcast=True)
+
+
+@triton.jit
+def _pst(SEED, tw, salt: tl.constexpr, TW: tl.constexpr):
+    """the product seed from the tile word tw (TW) or from the call word at SEED."""
+    if TW:
+        return _pseedw(tw, salt)
+    else:
+        return _pseed(SEED, salt)
+
+
+def tile_word_ref(key: int, rows) -> int:
+    """Host reference of _tile_word: rows = 1-D tensors (one operand row each, any dtype, in fold order)."""
+    from primus_turbo.pytorch.ops import scheme2
+
+    h = key & M32
+    for r in rows:
+        b = r.contiguous().view(torch.uint8).cpu()
+        L = b.numel()
+        w = b[: L - L % 4].view(torch.int32)
+        for i in range(4):
+            h = scheme2._fmix_i(h ^ (int(w[(i * L // 4) // 4]) & M32))
+    return _i32(h)
 
 
 

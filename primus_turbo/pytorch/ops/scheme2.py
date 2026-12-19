@@ -805,10 +805,11 @@ def _attn_want():
     return _ATTN_WANT.get(SCHEME)
 
 
-def record_attn(model, pas, layer, sch, qk_sig, kernels, shape, window, products, word_t=None):
+def record_attn(model, pas, layer, sch, qk_sig, kernels, shape, window, products, word_t=None, key="call"):
     """one FP8 attention call (pas fwd / bwd). COUNT: raises at once unless the call's label is the arm's (a plain or
     partly signed attention call in a Scheme 1 / 4 arm stops the run); LOG on: the record for check_attn. word_t: the
-    call's Scheme 4 seed word (int32 device scalar; read at check time, no sync here)."""
+    call's Scheme 4 seed word (int32 device scalar; read at check time, no sync here); key "tile": per-tile content
+    words (PRIMUS_TURBO_S4_ATTN_KEY=tile), word_t is the run's base key."""
     lab = attn_label(products)
     want = _attn_want()
     if COUNT and want is not None and lab != want:
@@ -817,7 +818,7 @@ def record_attn(model, pas, layer, sch, qk_sig, kernels, shape, window, products
     if LOG["on"]:
         LOG["attn"].append(dict(i=len(LOG["attn"]), model=model, pas=pas, layer=int(layer), label=lab, sch=int(sch),
                                 qk_sig=bool(qk_sig), kernels=list(kernels), shape=[int(x) for x in shape],
-                                window=int(window), products=dict(products),
+                                window=int(window), products=dict(products), key=key,
                                 word=word_t.detach().clone() if word_t is not None else None))
 
 
@@ -866,7 +867,16 @@ def check_attn(calls):
     if want is None and len(labs) > 1:
         errs.append(f"attn: per-call schemes {labs} (one scheme expected)")
     nw = None
-    if "s4" in labs or "s4-partial" in labs:
+    tkeys = {c.get("key", "call") for c in calls if c["sch"] == 4}
+    if len(tkeys) > 1:
+        errs.append(f"attn: Scheme 4 calls with both per-call and per-tile keys in one step ({sorted(tkeys)})")
+    if tkeys == {"tile"}:  # per-tile content words: every call carries the base key, the words live in the kernels
+        bk = {c["word"] for c in calls if c["sch"] == 4}
+        from primus_turbo.triton.attention.fp8_attn_signs import attn_base_key
+
+        if bk != {attn_base_key() & M32}:
+            errs.append(f"attn: per-tile Scheme 4 calls whose base key is not the run's: {sorted(bk)[:4]}")
+    elif "s4" in labs or "s4-partial" in labs:
         fw = [c["word"] for c in calls if c["pas"] == "fwd"]
         if any(w is None for w in fw):
             errs.append("attn: Scheme 4 forward call without a seed word")
