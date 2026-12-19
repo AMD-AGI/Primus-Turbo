@@ -34,6 +34,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 import primus_turbo.common.envs as envs
 import primus_turbo.pytorch.core.backend as backend_module
 import primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl as impl
+import primus_turbo.pytorch.kernels.gemm.gemm_mxfp4_h16_bwd_impl as h16_bwd
 from primus_turbo.pytorch.core.backend import (
     BackendEntry,
     BackendType,
@@ -538,7 +539,7 @@ class _Spy:
             ),
         )
         self.gemm_out = iter([_t(mp, k), _t(n, k)])
-        monkeypatch.setattr(impl, "_mxfp4_gemm", rec("gemm_fp4", lambda: next(self.gemm_out)))
+        monkeypatch.setattr(h16_bwd, "_mxfp4_gemm", rec("gemm_fp4", lambda: next(self.gemm_out)))
 
     def named(self, name):
         return [c for c in self.calls if c[0] == name]
@@ -719,9 +720,9 @@ def test_the_mxfp4_gemm_calls_the_stock_dispatcher_with_the_arguments_of_gemm_fp
         seen.update(default=default_choice, user=user_choice, kwargs=kwargs)
         return "out"
 
-    monkeypatch.setattr(impl.GEMMFP4KernelDispatcher, "dispatch", staticmethod(dispatch))
+    monkeypatch.setattr(h16_bwd.GEMMFP4KernelDispatcher, "dispatch", staticmethod(dispatch))
     a, a_s, b, b_s = _t(256, 128), _t(256, 8), _t(512, 128), _t(512, 8)
-    assert impl._mxfp4_gemm(a, a_s, b, b_s) == "out"
+    assert h16_bwd._mxfp4_gemm(a, a_s, b, b_s) == "out"
     for choice in (seen["default"], seen["user"]):
         assert choice.backend is BackendType.FLYDSL and not choice.auto_tune
     kw = seen["kwargs"]
@@ -761,13 +762,13 @@ def test_the_backward_gemms_run_flydsl_whatever_autotune_or_the_other_backends_s
         BackendType.AITER: BackendEntry(backend("aiter")),
         BackendType.FLYDSL: BackendEntry(backend("flydsl")),
     }
-    monkeypatch.setattr(impl.GEMMFP4KernelDispatcher, "_backends", entries)
+    monkeypatch.setattr(h16_bwd.GEMMFP4KernelDispatcher, "_backends", entries)
     monkeypatch.setattr(
-        impl.GEMMFP4KernelDispatcher, "tune", classmethod(lambda cls, **kw: pytest.fail("autotune ran"))
+        h16_bwd.GEMMFP4KernelDispatcher, "tune", classmethod(lambda cls, **kw: pytest.fail("autotune ran"))
     )
     monkeypatch.setattr(GlobalBackendManager, "_auto_tune", True)
     a, a_s, b, b_s = _t(256, 128), _t(256, 8), _t(512, 128), _t(512, 8)
-    assert impl._mxfp4_gemm(a, a_s, b, b_s) == "out"
+    assert h16_bwd._mxfp4_gemm(a, a_s, b, b_s) == "out"
     assert ran == ["flydsl"]
 
 
@@ -960,18 +961,20 @@ def test_no_public_gemm_a6w4_no_public_h16_quantizer_and_no_flux_name():
     assert [n for n in impl.__all__ if "flux" in n.lower()] == []
     registered = [
         n for n in dir(torch.ops.primus_turbo) if "a6w4" in n or "h16" in n
-    ]  # the A6W4 ops: gemm_fp6's two and the two that read its pre-quantized planes, mlp_fp6's two (test_mlp_fp6_a6w4.py), mlp_proj_fp6's two (test_mlp_proj_fp6_a6w4.py), the owner pack and the per-rank shard pack, and no other
+    ]  # the A6W4 ops: gemm_fp6's two and the two that read its pre-quantized planes, mlp_fp6's two (test_mlp_fp6_a6w4.py), mlp_proj_fp6's two (test_mlp_proj_fp6_a6w4.py), the owner pack and the per-rank shard pack, the two ops of the FP8 forward on the same H16 backward, and no other
     assert sorted(registered) == [
         "gemm_fp6_a6w4_bwd_impl",
         "gemm_fp6_a6w4_fwd_impl",
         "gemm_fp6_a6w4_planes_bwd_impl",
         "gemm_fp6_a6w4_planes_fwd_impl",
+        "gemm_mxfp4_h16_bwd_impl",
         "mlp_fp6_a6w4_bwd_impl",
         "mlp_fp6_a6w4_fwd_impl",
         "mlp_proj_fp6_a6w4_bwd_impl",
         "mlp_proj_fp6_a6w4_fwd_impl",
         "quantize_a6w4_weight_shard_impl",
         "quantize_a6w4h16_dual_out_impl",
+        "quantize_fp8_mxfp4_h16_dual_impl",
     ], registered
 
 

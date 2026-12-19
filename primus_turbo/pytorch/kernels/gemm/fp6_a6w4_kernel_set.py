@@ -24,7 +24,7 @@ kernel here)::
     pack_grad  plain           ``flydsl_quant_mxfp4_h16_dual``
                GELU'           ``flydsl_quant_mxfp4_h16_dual_bias_dgelu`` (gelu_tanh'(pre) * grad, packed without being
                                assembled; the column sums, f32 atomics, are the bias gradient)
-    dgrad, wgrad               ``gemm_fp6_a6w4_impl._mxfp4_gemm`` (the stock MXFP4 GEMM, FLYDSL pinned)
+    dgrad, wgrad               ``gemm_mxfp4_h16_bwd_impl._mxfp4_gemm`` (the stock MXFP4 GEMM, FLYDSL pinned)
 
 Numerics this set carries (the compositions do not): the bias is in the GEMM's epilogue, so ``Fprop.out`` is the biased
 pre-activation and ``Fprop.grad_bias`` is None (the dGELU pack takes no bias input). With the epilogue taken the GELU starts
@@ -52,7 +52,7 @@ from typing import Optional, Sequence, Tuple
 import torch
 
 from primus_turbo.pytorch.core.low_precision import float4_e2m1fn_x2
-from primus_turbo.pytorch.kernels.gemm import gemm_fp6_a6w4_impl as _a6w4
+from primus_turbo.pytorch.kernels.gemm import gemm_mxfp4_h16_bwd_impl as _h16_bwd
 from primus_turbo.pytorch.kernels.gemm.fp6_kernel_set import (
     ActKind,
     ActLeg,
@@ -209,10 +209,10 @@ class A6W4KernelSet:
 
     def dgrad(self, g_row: Packed, w_bwd: Packed) -> torch.Tensor:
         # A[rows, c] x B[cols, c]^T on MXFP4 packs, canonical scales (the module attribute: a test or a tap can replace it)
-        return _a6w4._mxfp4_gemm(g_row.q, g_row.s, w_bwd.q, w_bwd.s)
+        return _h16_bwd._mxfp4_gemm(g_row.q, g_row.s, w_bwd.q, w_bwd.s)
 
     def wgrad(self, g_col: Packed, a_col: Packed) -> torch.Tensor:
-        return _a6w4._mxfp4_gemm(g_col.q, g_col.s, a_col.q, a_col.s)
+        return _h16_bwd._mxfp4_gemm(g_col.q, g_col.s, a_col.q, a_col.s)
 
     def saved(self, op: Packed) -> Tuple[torch.Tensor, ...]:
         # the bytes: different producers type the same pack as fp4 / e8m0 / uint8

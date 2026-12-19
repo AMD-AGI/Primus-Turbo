@@ -28,7 +28,7 @@ The op is the dense-MLP composition of ``fp6_halves`` (``compose_mlp_fwd`` / ``c
 activation pending, and a consumer, fc2 over that one leg) run on the A6W4 kernel set (``fp6_a6w4_kernel_set``), which holds
 every kernel call: the forward GEMMs are ``gemm_a6w4_kernel_tuned.gemm_a6w4`` and the packers those of
 ``mxfp4_h16_quant_kernel`` and ``a6w4_quant``, called with every option an argument, so no environment variable selects a kernel
-on this path; the backward GEMMs are the ones ``gemm_fp6`` runs under the same recipe (``gemm_fp6_a6w4_impl._mxfp4_gemm``). The
+on this path; the backward GEMMs are the ones ``gemm_fp6`` runs under the same recipe (``gemm_mxfp4_h16_bwd_impl._mxfp4_gemm``). The
 kernel modules are imported by name when an op first runs, so importing this module loads no FlyDSL kernel. This module keeps
 what belongs to the op: the operand checks, the order the operands are packed in (both weights, then x), the two custom ops
 with their fakes, and the flat tuple of tensors the forward returns for the backward.

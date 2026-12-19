@@ -664,7 +664,7 @@ def mxfp6_a6w4_plan(m: int, n: int, k: int, *, config: Float6QuantConfig) -> Non
             f"{config.fprop_weight_format} (A6W4 is fprop_weight_format=E2M1_X2)"
         )
     # The forward runs the FlyDSL A6W4 GEMM, which no MXFP6 backend setting selects, and the backward GEMMs pin FLYDSL
-    # (``gemm_fp6_a6w4_impl._mxfp4_gemm``): an explicit setting that either would not honour is refused here, before
+    # (``gemm_mxfp4_h16_bwd_impl._mxfp4_gemm``): an explicit setting that either would not honour is refused here, before
     # anything is packed, not ignored or overridden.
     fp6 = GlobalBackendManager.get_gemm_backend(PrecisionType.FP6)
     if fp6 is not None and fp6.backend is not None and fp6.backend != BackendType.FLYDSL:

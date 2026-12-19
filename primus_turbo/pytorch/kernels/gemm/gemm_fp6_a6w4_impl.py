@@ -28,7 +28,8 @@ rest: the stock MXFP4 GEMM dispatcher (``GEMMFP4KernelDispatcher`` of ``gemm_fp4
 FLYDSL pinned, so neither the process-wide autotune nor an MXFP4 backend setting can send them to another backend (the
 dispatch report counts the pin as ``user``; an explicit setting other than FLYDSL raises in ``mxfp6_a6w4_plan``). They are
 called directly rather than through ``primus_turbo::gemm_fp4_impl``, whose registration depends on which FP4 module was
-imported first.
+imported first. The backward body (``_a6w4_bwd_core``) and its GEMM (``_mxfp4_gemm``) live in ``gemm_mxfp4_h16_bwd_impl``,
+shared with the other forwards that run the H16 MXFP4 backward.
 
 A weight that arrives pre-quantized (``gemm_fp6_a6w4_prequant_impl``: the planes of a flat bucket's gather) is not packed here:
 its packs are the bytes the two packers above write, held as views of the gathered planes, and ``gemm_fp6_a6w4_planes_fwd_impl`` /
@@ -46,13 +47,12 @@ from typing import Optional, Tuple
 
 import torch
 
-from primus_turbo.pytorch.core.backend import BackendChoice, BackendType
-from primus_turbo.pytorch.core.low_precision import (
-    ScalingGranularity,
-    float4_e2m1fn_x2,
-)
-from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl_stock import (
-    GEMMFP4KernelDispatcher,
+from primus_turbo.pytorch.core.low_precision import float4_e2m1fn_x2
+from primus_turbo.pytorch.kernels.gemm.gemm_mxfp4_h16_bwd_impl import (
+    MXFP4_H16_M_ALIGN,
+    _a6w4_bwd_core,
+    _pad_rows,
+    _padded_rows,
 )
 
 __all__ = [
@@ -72,10 +72,7 @@ A6W4_N_ALIGN = 256
 #: Input features must be a multiple of this (the forward operand packers' K chunk).
 A6W4_K_ALIGN = 1024
 #: Rows are zero-padded to a multiple of this (the GEMM's M tile); equal to ``gemm_a6w4_kernel_tuned.M_ALIGN``.
-A6W4_M_ALIGN = 256
-
-# The backend of the backward GEMMs, as a user choice: it outranks autotune and any other setting in the dispatcher.
-_FLYDSL_PIN = BackendChoice(backend=BackendType.FLYDSL)
+A6W4_M_ALIGN = MXFP4_H16_M_ALIGN
 
 
 def a6w4_shape_error(x: torch.Tensor, w: torch.Tensor, bias: Optional[torch.Tensor] = None) -> Optional[str]:
@@ -158,14 +155,6 @@ def _check_planes(
         raise ValueError(
             f"A6W4 forward on a pre-quantized weight (Float6QuantConfig fprop_weight_format=E2M1_X2): {err}"
         )
-
-
-def _padded_rows(m: int) -> int:
-    return -(-m // A6W4_M_ALIGN) * A6W4_M_ALIGN
-
-
-def _pad_rows(t: torch.Tensor, rows: int) -> torch.Tensor:
-    return t if t.shape[0] == rows else torch.nn.functional.pad(t, (0, 0, 0, rows - t.shape[0]))
 
 
 def _a6w4_fwd(
@@ -273,29 +262,6 @@ def _check_bwd_saved(
     return mp
 
 
-def _mxfp4_gemm(a: torch.Tensor, a_s: torch.Tensor, b: torch.Tensor, b_s: torch.Tensor) -> torch.Tensor:
-    """``out[rows, cols] = A[rows, c] @ B[cols, c]^T`` on MXFP4 packs with canonical scales, bf16 out: the stock MXFP4
-    GEMM dispatcher (the arguments ``primus_turbo::gemm_fp4_impl`` passes it for these operands) with FLYDSL pinned as
-    the user backend. A pin is the one setting the dispatcher ranks above autotune, so the process-wide autotune
-    (``PRIMUS_TURBO_AUTO_TUNE``) cannot race another backend here, and an MXFP4 backend setting cannot replace it (the
-    plan refuses one that is not FLYDSL). The dispatch report counts it as ``user``. A shape FLYDSL cannot take raises."""
-    return GEMMFP4KernelDispatcher.dispatch(
-        _FLYDSL_PIN,
-        _FLYDSL_PIN,
-        a=a,
-        b=b,
-        a_scale_inv=a_s,
-        b_scale_inv=b_s,
-        out_dtype=torch.bfloat16,
-        trans_a=False,
-        trans_b=True,
-        trans_c=False,
-        granularity=ScalingGranularity.MX_BLOCKWISE,
-        preshuffled=False,
-        allow_narrow_n_tile=True,
-    )
-
-
 def _a6w4_bwd(
     grad_out: torch.Tensor,
     w: torch.Tensor,
@@ -313,50 +279,6 @@ def _a6w4_bwd(
         return h16.flydsl_quant_mxfp4_h16_col(w, float4_e2m1fn_x2)
 
     return _a6w4_bwd_core(grad_out, x_col, x_col_s, want_bias_grad, mp, w_col_pack, want_dgrad, want_wgrad)
-
-
-def _a6w4_bwd_core(
-    grad_out: torch.Tensor,
-    x_col: torch.Tensor,
-    x_col_s: torch.Tensor,
-    want_bias_grad: bool,
-    mp: int,
-    w_col_pack,
-    want_dgrad: bool = True,
-    want_wgrad: bool = True,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The backward from the checked operands; ``w_col_pack()`` returns the weight's dgrad pack ``(w_col [K, N/2],
-    w_col_s [K, N/32])`` (``flydsl_quant_mxfp4_h16_col`` of the weight, or views of a pre-quantized weight's planes), called
-    after the pack of ``grad_out`` as the weight's pack always was, and only for ``want_dgrad``."""
-    if not (want_dgrad or want_wgrad):
-        # Only the bias gradient (a frozen weight and an input that needs none): the column sum of grad_out, which is all
-        # it is. No pack and no GEMM, and the saved packs are not read.
-        empty = grad_out.new_empty((0,), dtype=torch.bfloat16)
-        return empty, empty.clone(), grad_out.sum(dim=0, dtype=torch.float32).to(torch.bfloat16)
-    from primus_turbo.flydsl.quantization import mxfp4_h16_quant_kernel as h16
-
-    m = grad_out.shape[0]
-    g = _pad_rows(grad_out, mp)
-    fp4 = float4_e2m1fn_x2
-    # One read of g gives both packs (and the bias gradient), so a gradient that only one GEMM needs still packs both.
-    if want_bias_grad:
-        g_row, g_row_s, g_col, g_col_s, grad_bias = h16.flydsl_quant_mxfp4_h16_dual_bias(
-            g, fp4, bias_fold=True
-        )
-    else:
-        g_row, g_row_s, g_col, g_col_s = h16.flydsl_quant_mxfp4_h16_dual(g, fp4)
-        grad_bias = grad_out.new_empty((0,), dtype=torch.bfloat16)
-    # dgrad contracts N: [M, K] = g @ w; wgrad contracts M: [N, K] = g^T @ x. Both are A[rows, c] x B[cols, c]^T.
-    grad_x = grad_out.new_empty((0,), dtype=torch.bfloat16)
-    grad_w = grad_out.new_empty((0,), dtype=torch.bfloat16)
-    if want_dgrad:
-        w_col, w_col_s = w_col_pack()
-        grad_x = _mxfp4_gemm(g_row, g_row_s, w_col, w_col_s)
-        if mp != m:
-            grad_x = grad_x[:m]
-    if want_wgrad:
-        grad_w = _mxfp4_gemm(g_col, g_col_s, x_col.view(fp4), x_col_s.view(torch.float8_e8m0fnu))
-    return grad_x, grad_w, grad_bias
 
 
 @torch.library.custom_op("primus_turbo::gemm_fp6_a6w4_fwd_impl", mutates_args=(), device_types="cuda")

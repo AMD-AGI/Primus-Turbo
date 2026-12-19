@@ -27,7 +27,7 @@ from typing import Callable, Dict, Optional, Tuple
 import pytest
 import torch
 
-import primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl as t3_impl
+import primus_turbo.pytorch.kernels.gemm.gemm_mxfp4_h16_bwd_impl as h16_bwd
 from primus_turbo.pytorch.core.low_precision import Float6QuantConfig, Format
 from primus_turbo.pytorch.core.utils import is_gfx950_device
 
@@ -122,7 +122,7 @@ def count_kernels(monkeypatch) -> Counter:
         ("flydsl_quant_mxfp4_h16_dual_bias_dgelu", "dgelu"),
     ):
         wrap(h16, attr, name)
-    wrap(t3_impl, "_mxfp4_gemm", "fp4_gemm")
+    wrap(h16_bwd, "_mxfp4_gemm", "fp4_gemm")
     return counts
 
 
@@ -175,12 +175,12 @@ class MlpFp6A6W4:
         out = gemm.gemm_a6w4(aq2, wq2, sa2, sb2, h, f, None)
         g_row, g_row_s, g_col, g_col_s = h16.flydsl_quant_mxfp4_h16_dual(g, FP4)
         w2_col, w2_col_s = h16.flydsl_quant_mxfp4_h16_col(w2, FP4)
-        grad_act = t3_impl._mxfp4_gemm(g_row, g_row_s, w2_col, w2_col_s)
-        grad_w2 = t3_impl._mxfp4_gemm(g_col, g_col_s, a_col.view(FP4), a_col_s.view(E8M0))
+        grad_act = h16_bwd._mxfp4_gemm(g_row, g_row_s, w2_col, w2_col_s)
+        grad_w2 = h16_bwd._mxfp4_gemm(g_col, g_col_s, a_col.view(FP4), a_col_s.view(E8M0))
         r1, r1_s, c1, c1_s, grad_b1 = h16.flydsl_quant_mxfp4_h16_dual_bias_dgelu(grad_act, pre, FP4)
         w1_col, w1_col_s = h16.flydsl_quant_mxfp4_h16_col(w1, FP4)
-        grad_x = t3_impl._mxfp4_gemm(r1, r1_s, w1_col, w1_col_s)
-        grad_w1 = t3_impl._mxfp4_gemm(c1, c1_s, x_col.view(FP4), x_col_s.view(E8M0))
+        grad_x = h16_bwd._mxfp4_gemm(r1, r1_s, w1_col, w1_col_s)
+        grad_w1 = h16_bwd._mxfp4_gemm(c1, c1_s, x_col.view(FP4), x_col_s.view(E8M0))
         return out, grad_x, grad_w1, (grad_b1 if b1 is not None else None), grad_w2
 
     @staticmethod
@@ -262,13 +262,13 @@ class MlpProjFp6A6W4:
         out = gemm.gemm_a6w4(aq2, wqp, sa2, sbp, h, kp, None)
         g_row, g_row_s, g_col, g_col_s = h16.flydsl_quant_mxfp4_h16_dual(g, FP4)
         w_o_col, w_o_col_s = h16.flydsl_quant_mxfp4_h16_col(w_o, FP4)
-        grad_cat = t3_impl._mxfp4_gemm(g_row, g_row_s, w_o_col, w_o_col_s)
-        grad_w_o = t3_impl._mxfp4_gemm(g_col, g_col_s, cat_col.view(FP4), cat_col_s.view(E8M0))
+        grad_cat = h16_bwd._mxfp4_gemm(g_row, g_row_s, w_o_col, w_o_col_s)
+        grad_w_o = h16_bwd._mxfp4_gemm(g_col, g_col_s, cat_col.view(FP4), cat_col_s.view(E8M0))
         grad_o, grad_act = grad_cat[:, : kp - f], grad_cat[:, kp - f :]
         r1, r1_s, c1, c1_s, grad_b1 = h16.flydsl_quant_mxfp4_h16_dual_bias_dgelu(grad_act, pre, FP4)
         w1_col, w1_col_s = h16.flydsl_quant_mxfp4_h16_col(w1, FP4)
-        grad_x = t3_impl._mxfp4_gemm(r1, r1_s, w1_col, w1_col_s)
-        grad_w1 = t3_impl._mxfp4_gemm(c1, c1_s, x_col.view(FP4), x_col_s.view(E8M0))
+        grad_x = h16_bwd._mxfp4_gemm(r1, r1_s, w1_col, w1_col_s)
+        grad_w1 = h16_bwd._mxfp4_gemm(c1, c1_s, x_col.view(FP4), x_col_s.view(E8M0))
         return out, grad_x, grad_w1, (grad_b1 if b1 is not None else None), grad_o, grad_w_o
 
     @staticmethod
