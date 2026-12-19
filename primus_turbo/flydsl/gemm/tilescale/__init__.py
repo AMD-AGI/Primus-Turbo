@@ -13,6 +13,8 @@
 
 """Tilescale GEMMs (gfx950): FlyDSL kernels whose main loop is one Python-generated inline-asm block.
 
-``ts_gemm_hybrid_asm`` writes the block (plain Python); ``ts_gemm_hybrid_kernel`` wraps it in FlyDSL kernels and runs them;
-``ts_gemm_hybrid_op`` is the MXFP6 GEMM's entry over them (``gemm_fp6`` with ``operand_layout="tilescale"``).
+``ts_gemm_hybrid_asm`` writes the block (plain Python); ``ts_gemm_hybrid_kernel`` wraps it in FlyDSL kernels and runs
+them; ``ts_gemm_hybrid_op`` is the MXFP6 GEMM's entry over them (``gemm_fp6`` with ``operand_layout="tilescale"``). The
+two-segment GEMM runs only as the FLYDSL_HYBRID entry of ``gemm_fp6_cat_out_impl``
+(``primus_turbo.pytorch.kernels.gemm.gemm_fp6_cat_impl``).
 """
