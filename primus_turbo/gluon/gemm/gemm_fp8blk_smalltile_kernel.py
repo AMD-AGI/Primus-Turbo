@@ -19,6 +19,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon.language.amd.cdna5 import tdm
 
 from primus_turbo.gluon import tdm_cwsr as _tdm_cwsr  # noqa: F401  (CWSR-safe TDM issue hook)
+from primus_turbo.gluon.gemm.gemm_fp8blk_kernel import _nb_content_key  # Scheme 4 content key (dsv4up's)
 
 TILES = {
     "256x128s3": (256, 128, 256, 3),
@@ -430,6 +431,8 @@ def dsv4s_gemm_kernel(
     NB_OUT: gl.constexpr = 0,
     nb_seed_ptr=None,  # Scheme 4 (NB_TS): int32 device seed, XORed into nb_key_a
     NB_TS: gl.constexpr = 0,  # Scheme 4: random sign per output tile, loop-versioned in-kernel Scheme 1 (A unsigned)
+    NB_TSH: gl.constexpr = 0,  # Scheme 4 tile sign from the operand content (PRIMUS_TURBO_S4_SIGN=hash; as dsv4up):
+    # nb_key_a = the role key, nb_seed_ptr unused
 ):
     # C[M,N] (+)= A[M,K] . B[N,K]^T; K-contiguous A/B, row-major C; M % BLOCK_M, N % BLOCK_N, K % BK == 0, K >= 3*BK
     # Every output's chain runs one WMMA per 128-wide K chunk in ascending K (as dsv4up), so the Scheme 1 C-neg compile
@@ -485,7 +488,16 @@ def dsv4s_gemm_kernel(
         gl.static_assert((NB_TS == 1 or NB_TS == 3) and NB_ROWS == 0,
                          "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
         gl.static_assert(NUMBUG_CNEG == 1, "sign scheme: NB_TS needs the C-neg compile")
-        if NB_TS == 3:
+        gl.static_assert(NB_TSH == 0 or NB_TS == 1, "NB_TSH: content-hash tile sign needs NB_TS=1 (tile)")
+        if NB_TSH:  # content key of this tile (dsv4up's _nb_content_key): first A / B row and their scale rows
+            nb_m0 = pid_m.to(gl.int64) * BLOCK_M
+            nb_n0 = pid_n.to(gl.int64) * BLOCK_N
+            nb_ck = _nb_content_key(nb_key_a, a_ptr + nb_m0 * stride_am, K,
+                                    a_scale_ptr + (nb_m0 // 128) * stride_scale_a, K * 4,
+                                    b_ptr + nb_n0 * stride_bn, K,
+                                    b_scale_ptr + (nb_n0 // 128) * stride_scale_b, K * 4)
+            nb_sg = _nb_tile_bit(pid_m * 0, pid_m, pid_n, nb_ck)
+        elif NB_TS == 3:
             nb_sg = _nb_tile_bit(pid_m * 0, pid_m * 0, pid_n * 0, nb_key_a ^ gl.load(nb_seed_ptr))
         else:
             nb_sg = _nb_tile_bit(pid_m * 0, pid_m, pid_n, nb_key_a ^ gl.load(nb_seed_ptr))
@@ -783,6 +795,8 @@ def _launch(grid, args, kw, nb, **extra):
     if nb.get("NB_TS"):  # Scheme 4: A unsigned, alternation + tile sign in the (loop-versioned) main loop
         if not (ops == 1 and nb.get("NB_ALT") and not nb.get("NB_ROWS")):
             raise ValueError(f"dsv4s: Scheme 4 needs NB_OPS=1, NB_ALT=1, NB_ROWS=0, got {nb} (NB_OPS={ops})")
+        if nb.get("NB_TSH"):
+            _s2.check_hash_operands("dsv4s_gemm", args[0], args[1], args[3], args[4])
     elif ops != 0 and (nb.get("NB_ROWS") or nb.get("NB_ALT")):
         raise ValueError(
             "dsv4s: operand signs must come from the producer (NB_OPS=0); in-kernel operand signs are dsv4up only"

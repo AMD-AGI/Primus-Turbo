@@ -2180,6 +2180,48 @@ def _nb_tile_bit(g, tm, tn, k):
 
 
 @triton.jit
+def _nb_words4(p8, L):
+    """The 4 int32 words of one K-contiguous operand row read by the Scheme 4 content hash (PRIMUS_TURBO_S4_SIGN=hash;
+    the dense dsv4up _nb_fold4): word i at byte offset 4 * ((i * L // 4) // 4), i = 0..3; p8: the row's first byte, L:
+    its length in bytes (a multiple of 4). Unmasked loads of valid addresses: a masked scalar load becomes a predicated
+    block per load on AMD, which serializes the round trips (measured +6-12 % on the grouped GEMMs)."""
+    p = p8.to(tl.pointer_type(tl.int32))
+    w0 = tl.load(p)
+    w1 = tl.load(p + (L // 4) // 4)
+    w2 = tl.load(p + (2 * L // 4) // 4)
+    w3 = tl.load(p + (3 * L // 4) // 4)
+    return w0, w1, w2, w3
+
+
+@triton.jit
+def _nb_fold4(h, w0, w1, w2, w3, ok):
+    """h (uint32) <- fmix32(h ^ w_i), i = 0..3; ok False: the words fold as 0 (empty variable-K group)."""
+    h = _nb_fmix(h ^ tl.where(ok, w0, 0).to(tl.uint32, bitcast=True))
+    h = _nb_fmix(h ^ tl.where(ok, w1, 0).to(tl.uint32, bitcast=True))
+    h = _nb_fmix(h ^ tl.where(ok, w2, 0).to(tl.uint32, bitcast=True))
+    h = _nb_fmix(h ^ tl.where(ok, w3, 0).to(tl.uint32, bitcast=True))
+    return h
+
+
+@triton.jit
+def _nb_content_key(k, pa, LA, psa, LSA, pb, LB, psb, LSB, ok):
+    """Scheme 4 content key of an output tile (int32 bits): the role key k folded with 4 words each of the tile's first
+    A (LHS) row inside the tile's K range, the A scale row over the same range, the first B (RHS) row and its scale row
+    (same spec as the dense dsv4up _nb_content_key; scheme2.content_key_ref is the reference). All 16 loads are issued
+    before the fold. Every pointer must be valid even when ok is False (the caller then points at the row base)."""
+    a0, a1, a2, a3 = _nb_words4(pa, LA)
+    sa0, sa1, sa2, sa3 = _nb_words4(psa, LSA)
+    b0, b1, b2, b3 = _nb_words4(pb, LB)
+    sb0, sb1, sb2, sb3 = _nb_words4(psb, LSB)
+    h = k.to(tl.uint32, bitcast=True)
+    h = _nb_fold4(h, a0, a1, a2, a3, ok)
+    h = _nb_fold4(h, sa0, sa1, sa2, sa3, ok)
+    h = _nb_fold4(h, b0, b1, b2, b3, ok)
+    h = _nb_fold4(h, sb0, sb1, sb2, sb3, ok)
+    return h.to(tl.int32, bitcast=True)
+
+
+@triton.jit
 def _nb_xor8(x, bit):
     """FP8 tensor x with its sign bit XORed by bit (int32 0/1, broadcastable)."""
     m = (bit * 0x80).to(tl.uint8)
@@ -2245,15 +2287,19 @@ def _grouped_mxfp8_persistent_gemm_kernel(
     nb_seed_ptr=None,  # Scheme 4 (NB_TS): int32 device seed, XORed into nb_key_a (graph replays read the new value)
     NB_TS: tl.constexpr = 0,  # Scheme 4: random sign sigma per output tile (group, tile m, tile n); in-kernel alternation
     NB_XPOST: tl.constexpr = 0,  # Scheme 4: the A sign XOR is inserted after A's LDS read by a TTGIR hook (nb_xpost.py)
+    NB_TSH: tl.constexpr = 0,  # Scheme 4 tile sign from the operand content (PRIMUS_TURBO_S4_SIGN=hash): nb_key_a = the
+    # role key, folded with the tile's operand words (_nb_content_key); nb_seed_ptr unused
 ):
     pid = tl.program_id(0)
     if NUM_XCDS != 1:
         pid = _chiplet_transform_chunked(pid, NUM_SMS, NUM_XCDS, CHUNK_SIZE)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    tl.static_assert(NB_TSH == 0 or NB_TS == 1, "NB_TSH: content-hash tile sign needs NB_TS=1")
     if NB_TS:
         tl.static_assert(NB_OPS == 1 and NB_ALT == 1 and NB_ROWS == 0,
                          "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
-        nb_tk = nb_key_a ^ tl.load(nb_seed_ptr)
+        if not NB_TSH:
+            nb_tk = nb_key_a ^ tl.load(nb_seed_ptr)
     # Sign-scheme compile-time guards (no code emitted): the masked K tail below applies no K-block sign, so NB_ALT /
     # NB_TS need K % BLOCK_SIZE_K == 0; the K-block signs need the C-neg compile.
     tl.static_assert((NB_ALT == 0 and NB_TS == 0) or EVEN_K == 1,
@@ -2330,7 +2376,16 @@ def _grouped_mxfp8_persistent_gemm_kernel(
             nb_rb = _nb_hash_bit(rn, nb_key_b)
         else:
             nb_ra = tl.zeros((BLOCK_SIZE_M,), dtype=tl.int32)
-        if NB_TS:  # Scheme 4: sigma = -1 tiles compute -S1(-A): the alternation's phase flips (XOR the even blocks)
+        if NB_TSH:  # Scheme 4, content key: the tile's first token row of A (a real row: pid_m * BM < M_g), the
+            # expert's first B row of the tile, and their K-block scale rows (K-contiguous, checked on the host)
+            nb_r0 = m_rd + pid_m * BLOCK_SIZE_M
+            nb_g = group_idx.to(tl.int64)
+            nb_c0 = (pid_n * BLOCK_SIZE_N).to(tl.int64)
+            nb_ck = _nb_content_key(nb_key_a, A + nb_r0 * stride_am, K, A_scale + nb_r0 * stride_asm, K // VEC,
+                                    B + nb_g * stride_bg + nb_c0 * stride_bn, K,
+                                    B_scale + nb_g * stride_bsg + nb_c0 * stride_bsn, K // VEC, True)
+            nb_sg = _nb_tile_bit(group_idx, pid_m, pid_n, nb_ck)
+        elif NB_TS:  # Scheme 4: sigma = -1 tiles compute -S1(-A): the alternation's phase flips (XOR the even blocks)
             nb_sg = _nb_tile_bit(group_idx, pid_m, pid_n, nb_tk)
         for ki in range(0, loop_k):
             a = tl.load(tl.multiple_of(A_BASE, (1, 16)), cache_modifier=CACHE_MODIFIER)  # (BM, BK)
@@ -2446,6 +2501,9 @@ def grouped_gemm_mxfp8_triton_kernel(
 
     _cn = _s2.launch_hit("_grouped_mxfp8_persistent_gemm_kernel")
     try:  # reset even when the compile / launch raises (a stale 1 would C-negate the next plain compile)
+        _fk = _s2.fused_kernel_args("_grouped_mxfp8_persistent_gemm_kernel", K=K, beta_is_one=False)
+        if _fk.get("NB_TSH"):  # content key: K-contiguous rows, word-aligned (scales (M, K/32) / (G, N, K/32))
+            _s2.check_hash_operands("_grouped_mxfp8_persistent_gemm_kernel", a, b, a_s, b_s)
         _grouped_mxfp8_persistent_gemm_kernel[grid](
             a,
             b,
@@ -2487,7 +2545,7 @@ def grouped_gemm_mxfp8_triton_kernel(
             matrix_instr_nonkdim=16,
             kpack=1,
             NUMBUG_CNEG=_cn,
-            **_s2.fused_kernel_args("_grouped_mxfp8_persistent_gemm_kernel", K=K, beta_is_one=False),
+            **_fk,
         )
     finally:
         _s2._CNEG_COMPILING = 0
@@ -2550,6 +2608,8 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
     NB_TS: tl.constexpr = 0,  # Scheme 4: random sign per output tile (group, tile m, tile n); in-kernel alternation
     NB_XB: tl.constexpr = 0,  # in-kernel alternation / tile sign XORed into the RHS tile (BK x BN) instead of LHS
     NB_XPOST: tl.constexpr = 0,  # Scheme 4: the K-block sign XOR is inserted after the LDS read by a TTGIR hook (nb_xpost.py)
+    NB_TSH: tl.constexpr = 0,  # Scheme 4 tile sign from the operand content (PRIMUS_TURBO_S4_SIGN=hash; as the
+    # persistent kernel): nb_key_a = the role key, nb_seed_ptr unused
 ):
     """With ``BETA_IS_ONE=True`` the kernel computes ``C = C + LHS[g] @ RHS[g]^T``,
     folding a gradient accumulation into the epilogue."""
@@ -2560,10 +2620,12 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
     tiles_n = tl.cdiv(OUT_N, BLOCK_SIZE_N)
     tiles_per_group = tiles_m * tiles_n
     total_tiles = G * tiles_per_group
+    tl.static_assert(NB_TSH == 0 or NB_TS == 1, "NB_TSH: content-hash tile sign needs NB_TS=1")
     if NB_TS:
         tl.static_assert(NB_OPS == 1 and NB_ALT == 1 and NB_ROWS == 0,
                          "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
-        nb_tk = nb_key_a ^ tl.load(nb_seed_ptr)
+        if not NB_TSH:
+            nb_tk = nb_key_a ^ tl.load(nb_seed_ptr)
     # NB_XB: a sign shared by a whole 128-K block of the tile commutes between the operands (the WMMA sees the same
     # products), so it can go on the smaller RHS tile: bit-identical, half the XORed bytes.
     tl.static_assert(NB_XB == 0 or (NB_OPS == 1 and NB_ALT == 1 and NB_ROWS == 0), "NB_XB: K-block signs only")
@@ -2625,7 +2687,19 @@ def _grouped_mxfp8_variable_k_gemm_kernel(
         else:
             nb_ra = tl.zeros((BLOCK_SIZE_M,), dtype=tl.int32)
         nb_blk0 = (m_start // BLOCK_SIZE_K).to(tl.int32)  # global 128-block of this group's first token
-        if NB_TS:  # Scheme 4: sigma = -1 tiles compute -S1(-LHS) (alternation phase flipped)
+        if NB_TSH:  # Scheme 4, content key: the tile's first LHS / RHS rows over the group's token range [m_start,
+            # m_start + M_g) and their scale rows; an empty group reads the row bases (valid) and folds zero words
+            nb_ok = M_g > 0
+            nb_lr = (pid_m * BLOCK_SIZE_M).to(tl.int64)
+            nb_rr = (pid_n * BLOCK_SIZE_N).to(tl.int64)
+            nb_ms = tl.where(nb_ok, m_start, 0)
+            nb_s0 = tl.where(nb_ok, sk0, 0)
+            nb_ck = _nb_content_key(nb_key_a, LHS + nb_lr * stride_lm + nb_ms * stride_lk, M_g,
+                                    LHS_scale + nb_lr * stride_lsm + nb_s0 * stride_lsk, M_g // VEC,
+                                    RHS + nb_rr * stride_rm + nb_ms * stride_rk, M_g,
+                                    RHS_scale + nb_rr * stride_rsm + nb_s0 * stride_rsk, M_g // VEC, nb_ok)
+            nb_sg = _nb_tile_bit(group_idx, pid_m, pid_n, nb_ck)
+        elif NB_TS:  # Scheme 4: sigma = -1 tiles compute -S1(-LHS) (alternation phase flipped)
             nb_sg = _nb_tile_bit(group_idx, pid_m, pid_n, nb_tk)
         for _ki in range(loop_k):
             l = tl.load(tl.multiple_of(L_BASE, (1, 16)), cache_modifier=CACHE_MODIFIER)  # (BM, BK)
@@ -2713,6 +2787,9 @@ def grouped_gemm_mxfp8_variable_k_triton_kernel(
 
     _cn = _s2.launch_hit("_grouped_mxfp8_variable_k_gemm_kernel")
     try:  # reset even when the compile / launch raises (a stale 1 would C-negate the next plain compile)
+        _fk = _s2.fused_kernel_args("_grouped_mxfp8_variable_k_gemm_kernel", K=None, beta_is_one=(beta == 1.0))
+        if _fk.get("NB_TSH"):  # content key: token-contiguous rows, word-aligned (scales (OUT, M/32))
+            _s2.check_hash_operands("_grouped_mxfp8_variable_k_gemm_kernel", lhs, rhs, ls, rs)
         _grouped_mxfp8_variable_k_gemm_kernel[(num_sms,)](
             lhs,
             rhs,
@@ -2752,7 +2829,7 @@ def grouped_gemm_mxfp8_variable_k_triton_kernel(
             matrix_instr_nonkdim=16,
             kpack=1,
             NUMBUG_CNEG=_cn,
-            **_s2.fused_kernel_args("_grouped_mxfp8_variable_k_gemm_kernel", K=None, beta_is_one=(beta == 1.0)),
+            **_fk,
         )
     finally:
         _s2._CNEG_COMPILING = 0

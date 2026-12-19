@@ -58,7 +58,7 @@ from .fp8_attn_signs import (
     DS_ROW, DS_ROW_FLOOR, PSIGN, PSIGN_CODES, QK_SIG, SALT_DKV, SALT_DPB, SALT_DQ, SALT_PV, SALT_QKB, SALT_QKF,
     SALT_QKQ, SCH, SGRAN, TUNED_DEFAULTS, CallSeed, _col, _cvt8, _ds_row_init, _ds_row_pow2, _ds_row_step,
     _ds_row_unscale, _pseed,
-    _pseedw, _sb, _sig1, _sigk, _xsign8, register_kernels,
+    _pseedw, _sb, _sig1, _sigk, _xsign8, register_kernels, S4_HASH, content_word,
 )
 from .gptoss_sink_attn import _empty_like_layout, _win
 from .gptoss_sink_attn import supported as _bf16_supported
@@ -2119,7 +2119,10 @@ def fp8_attn_fwd(q, k, v, sink, sm_scale, window_size, st, out_sbhd=False):
     g = h // hk
     qkb = False
     br, bn_p, nw_p, ns_p = CFG["fwd_win_packed" if win >= 0 else "fwd_full_packed"]
-    word = st.seed.next(dev) if SCH == 4 else st.seed.word   # the call's seed word (stored to sds for the backward)
+    if SCH == 4 and S4_HASH:  # PRIMUS_TURBO_S4_SIGN=hash: the word from the call's inputs (no counter, no step seed)
+        word = content_word(q, k, v)
+    else:
+        word = st.seed.next(dev) if SCH == 4 else st.seed.word   # the call's seed word (stored to sds for the backward)
     if not LEGACY and (win < 0 or SWA_PACKED_FWD) and br > 0 and g & (g - 1) == 0 and s % br == 0 and s % bn_p == 0:
         part = _part(s // br * hk * b, dev)
         dbg = _dbg_ops_buf("fwd", b * h * s * (d + 1), b * h * s * s if DBG_OPS == 2 else 0, dev,

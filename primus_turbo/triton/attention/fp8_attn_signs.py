@@ -20,9 +20,12 @@ Schemes (the attention counterpart of ``primus_turbo/pytorch/ops/scheme2.py``), 
   kernels runs the selected scheme; there is no per-product fallback.
 
 sigma of a tile = bit 0 of fmix32(ps ^ fmix32(tile key)), ps = fmix32(fmix32(word) ^ salt): one salt per product, and
-one 32-bit seed word per attention call. The word is derived on the device from the GEMMs' Scheme 4 device seed
-(scheme2.dseed(), renewed by scheme2.set_iteration(step)), a per-layer key (NUMBUG_SEED, layer, data-parallel rank;
-the scheme2.key() derivation) and a per-layer call counter that advances in-stream once per forward call:
+one 32-bit seed word per attention call. PRIMUS_TURBO_S4_SIGN=hash: the word is a hash of the call's inputs instead
+(content_word: 64 evenly spaced elements each of q, k and v), so a call's signs depend on its inputs only (same
+inputs, e.g. an activation recompute, give the same bits; no step seed, no call counter). Otherwise (seed, default)
+the word is derived on the device from the GEMMs' Scheme 4 device seed (scheme2.dseed(), renewed by
+scheme2.set_iteration(step)), a per-layer key (NUMBUG_SEED, layer, data-parallel rank; the scheme2.key() derivation)
+and a per-layer call counter that advances in-stream once per forward call:
   word = dseed ^ fmix32(layer_key + counter).
 The forward kernel stores the word with the call's scales, so the backward of that call reuses it. A CUDA-graph replay
 re-reads the device seed and advances the counter: new signs on every replay, bit-identical to an eager call from the
@@ -233,6 +236,76 @@ def _cvt8(x, dt: tl.constexpr, NEG: tl.constexpr):
 # per-call seed word
 # ----------------------------------------------------------------------------------------------
 _LAYER_IDS = itertools.count()
+# PRIMUS_TURBO_S4_SIGN=hash (scheme2.S4_SIGN): Scheme 4 word from the call's inputs (content_word), not CallSeed
+S4_HASH = os.environ.get("PRIMUS_TURBO_S4_SIGN", "seed").lower() == "hash"
+CW_NS = 64  # elements sampled per input tensor
+
+
+@triton.jit
+def _xor2(a, b):
+    return a ^ b
+
+
+@triton.jit
+def _cw_part(X, n, d1, d2, d3, s0, s1, s2, s3, T: tl.constexpr, NS: tl.constexpr):
+    """XOR over NS evenly spaced logical elements p_i = i n // NS of the 4-D 16-bit tensor X (sizes [., d1, d2, d3],
+    strides s0..s3) of fmix32(bits(x[p_i]) ^ fmix32((T NS + i) ^ 0x9E3779B9))."""
+    i = tl.arange(0, NS)
+    p = (i.to(tl.int64) * n) // NS
+    i3 = p % d3
+    p = p // d3
+    i2 = p % d2
+    p = p // d2
+    i1 = p % d1
+    i0 = p // d1
+    x = tl.load(X + i0 * s0 + i1 * s1 + i2 * s2 + i3 * s3)
+    b = (x.to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF).to(tl.uint32)
+    e = _fmix(b ^ _fmix((i + T * NS).to(tl.uint32) ^ 0x9E3779B9))
+    return tl.reduce(e, 0, _xor2)
+
+
+@triton.jit
+def _content_word_kernel(Q, K, V, WORD,
+                         nq, q1, q2, q3, qs0, qs1, qs2, qs3,
+                         nk, k1, k2, k3, ks0, ks1, ks2, ks3,
+                         nv, v1, v2, v3, vs0, vs1, vs2, vs3, NS: tl.constexpr):
+    """WORD = fmix32(part(q) ^ part(k) ^ part(v) ^ 0x2545F491) (one program; _cw_part)."""
+    h = _cw_part(Q, nq, q1, q2, q3, qs0, qs1, qs2, qs3, 0, NS)
+    h = h ^ _cw_part(K, nk, k1, k2, k3, ks0, ks1, ks2, ks3, 1, NS)
+    h = h ^ _cw_part(V, nv, v1, v2, v3, vs0, vs1, vs2, vs3, 2, NS)
+    tl.store(WORD, _fmix(h ^ 0x2545F491).to(tl.int32, bitcast=True))
+
+
+def content_word(q, k, v, out=None):
+    """Scheme 4 seed word of one attention call from its inputs (PRIMUS_TURBO_S4_SIGN=hash): int32 [1] device tensor,
+    a deterministic function of 3 x CW_NS sampled elements of q, k, v (4-D, 16-bit, any strides) and their sizes. Same
+    inputs -> same word, so the forward and its recompute draw the same tile signs; the word changes with the data."""
+    word = torch.empty((1,), dtype=torch.int32, device=q.device) if out is None else out
+    args = []
+    for t in (q, k, v):
+        if t.dim() != 4 or t.element_size() != 2 or t.numel() == 0:
+            raise RuntimeError(f"FP8 attention content word: needs non-empty 4-D 16-bit inputs, got {tuple(t.shape)} "
+                               f"{t.dtype}")
+        args += [t.numel(), t.shape[1], t.shape[2], t.shape[3], *t.stride()]
+    _content_word_kernel[(1,)](q, k, v, word, *args, NS=CW_NS, num_warps=1)
+    return word
+
+
+def content_word_ref(q, k, v) -> int:
+    """Host reference of content_word (int32 bits)."""
+    from primus_turbo.pytorch.ops import scheme2
+
+    def part(t, T):
+        h = 0
+        n = t.numel()
+        flat = t.contiguous().view(torch.int16).reshape(-1).cpu()
+        for i in range(CW_NS):
+            b = int(flat[(i * n) // CW_NS]) & 0xFFFF
+            h ^= scheme2._fmix_i(b ^ scheme2._fmix_i(((T * CW_NS + i) & M32) ^ 0x9E3779B9))
+        return h
+
+    return _i32(scheme2._fmix_i(part(q, 0) ^ part(k, 1) ^ part(v, 2) ^ 0x2545F491))
+
 
 
 def next_layer_id() -> int:

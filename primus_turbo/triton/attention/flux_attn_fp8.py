@@ -58,6 +58,8 @@ from .fp8_attn_signs import (
     _sig1,
     _xsign8,
     register_kernels,
+    S4_HASH,
+    content_word,
 )
 
 FP8 = torch.float8_e4m3fn
@@ -573,9 +575,11 @@ def flux_attn_fp8_fwd(q, k, v, sm_scale, word=None, scheme=None, dbg=None, fs=0,
     into sds by the kernel; scheme: None = fp8_attn_signs.SCH; qk: Scheme 4 sigma on Q K^T (None = QK_SIG; the backward
     must use the same)."""
     scheme = _scheme(scheme)
-    if scheme == 4 and word is None:
+    if scheme == 4 and word is None and not S4_HASH:
         raise ValueError("FLUX FP8 attention: Scheme 4 needs the call's seed word")
     q, k, v = _c(q), _c(k), _c(v)
+    if scheme == 4 and S4_HASH:  # PRIMUS_TURBO_S4_SIGN=hash: the word from the call's inputs (a passed word is unused)
+        word = content_word(q, k, v)
     B, S, H, D = q.shape
     sc = torch.ones((4,), dtype=torch.float32, device=q.device)
     sds = torch.zeros((1,), dtype=torch.int32, device=q.device)

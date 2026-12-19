@@ -783,7 +783,8 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             ctx.nb_wpos = _s2.reg_call(_c, "fwd")  # weight-key policy (NUMBUG_S3_WKEY=step)
             _bm, _bn = _s2.key(_c, "A"), _s2.key(_c, "B")
             if _s2.FUSED:  # operands signed by the quantizers (re-signed here if not), output sign in the epilogue
-                _nb = _s2.grouped_nb(_bm, _bn, _GR, _GA, glob=_s2.epi_glob(a_fp8_row.shape[1]) if _GA else 0, ops=0)
+                _nb = _s2.grouped_nb(_bm, _bn, _GR, _GA, glob=_s2.epi_glob(a_fp8_row.shape[1]) if _GA else 0, ops=0,
+                                     role="fwd")
                 _wa = _s2.tag(_bm, _GR, _GA)
                 _ha = _s2.tag_of(_hs_a, "row")
                 _map = (_s2.pad_row_map(total_m, a_fp8_row.shape[0], group_offs_padded_rowwise, group_offs, group_lens)
@@ -916,8 +917,8 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             _wm, _wn = _s2.key(_cw, "A"), _s2.key(_cw, "B")
             if _s2.FUSED:  # operands signed by the quantizers (re-signed here if not), output signs in the epilogues
                 _nbd = _s2.grouped_nb(_dm, _dn, _GR, _GA, glob=_s2.epi_glob(grad_out_fp8_row.shape[1]) if _GA else 0,
-                                      ops=0)
-                _nbw = _s2.grouped_nb(_wm, _wn, _GR, _GA, gglob=True, ops=0)
+                                      ops=0, role="dgrad")
+                _nbw = _s2.grouped_nb(_wm, _wn, _GR, _GA, gglob=True, ops=0, role="wgrad")
                 _tg = ctx.nb_tags if getattr(ctx, "nb_tags", None) is not None else (None, None)
                 _wd = _s2.tag(_dm, _GR, _GA)
                 _hd = _s2.tag_of(_hs_g, "row")

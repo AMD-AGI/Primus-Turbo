@@ -78,6 +78,47 @@ def _nb_tile_bit(g, tm, tn, k):
 
 
 @gluon.jit
+def _nb_words4(p8, L):
+    """Scheme 4 content hash (PRIMUS_TURBO_S4_SIGN=hash): the 4 int32 words of one operand row, word i at byte offset
+    4 * ((i * L // 4) // 4) (i = 0..3); p8: the row's first byte, L: its length in bytes (a multiple of 16).
+    scheme2.content_key_ref is the reference."""
+    p = p8.to(gl.pointer_type(gl.int32))
+    w0 = gl.load(p)
+    w1 = gl.load(p + (L // 4) // 4)
+    w2 = gl.load(p + (2 * L // 4) // 4)
+    w3 = gl.load(p + (3 * L // 4) // 4)
+    return w0, w1, w2, w3
+
+
+@gluon.jit
+def _nb_fold4(h, w0, w1, w2, w3):
+    """h (uint32) <- fmix32(h ^ w_i), i = 0..3."""
+    h = _nb_fmix(h ^ w0.to(gl.uint32, bitcast=True))
+    h = _nb_fmix(h ^ w1.to(gl.uint32, bitcast=True))
+    h = _nb_fmix(h ^ w2.to(gl.uint32, bitcast=True))
+    h = _nb_fmix(h ^ w3.to(gl.uint32, bitcast=True))
+    return h
+
+
+@gluon.jit
+def _nb_content_key(k, pa, LA, psa, LSA, pb, LB, psb, LSB):
+    """Scheme 4 content key of a program tile (int32 bits): the role key k folded (_nb_fold4) with 4 words each of
+    the tile's first A row (data, LA bytes), the A scale row covering it (LSA bytes), the tile's first B row and its
+    B scale row; the 16 loads are issued before the fold. The tile sign is then _nb_tile_bit(g, tm, tn, key): a
+    function of the operand bytes, the role and the tile coordinates only (no step seed, no call counter)."""
+    a0, a1, a2, a3 = _nb_words4(pa, LA)
+    sa0, sa1, sa2, sa3 = _nb_words4(psa, LSA)
+    b0, b1, b2, b3 = _nb_words4(pb, LB)
+    sb0, sb1, sb2, sb3 = _nb_words4(psb, LSB)
+    h = k.to(gl.uint32, bitcast=True)
+    h = _nb_fold4(h, a0, a1, a2, a3)
+    h = _nb_fold4(h, sa0, sa1, sa2, sa3)
+    h = _nb_fold4(h, b0, b1, b2, b3)
+    h = _nb_fold4(h, sb0, sb1, sb2, sb3)
+    return h.to(gl.int32, bitcast=True)
+
+
+@gluon.jit
 def _chiplet_transform(pid, num_workgroups, num_xcds: gl.constexpr):
     xcd = pid % num_xcds
     pos_in_xcd = pid // num_xcds
@@ -899,6 +940,7 @@ def _gemm_tile(
     nb_seed_ptr=None,
     NB_TS: gl.constexpr = 0,
     NB_XS: gl.constexpr = 0,
+    NB_TSH: gl.constexpr = 0,
 ):
     # One 256x256 output tile (pid_m, pid_n) of C[M,N] = A[M,K] . B[N,K]^T, static shapes: K-contiguous A/B
     # (stride_ak = stride_bk = 1), row-major C (stride_cn = 1).
@@ -982,7 +1024,19 @@ def _gemm_tile(
         # Scheme 1); 4 = the loop-versioned Scheme 4 (two copies with constant masks, one uniform branch).
         gl.static_assert(NB_TS >= 1 and NB_TS <= 4 and NB_OPS == 1 and NB_ALT == 1 and NB_ROWS == 0,
                          "NB_TS: Scheme 4 (in-kernel Scheme 1 + tile sign)")
-        if NB_TS == 3:
+        gl.static_assert(NB_TSH == 0 or NB_TS == 1, "NB_TSH: content-hash tile sign needs NB_TS=1 (tile)")
+        if NB_TSH:
+            # PRIMUS_TURBO_S4_SIGN=hash: the key is the role key nb_key_a folded with operand words of this program
+            # tile (first A / B row and their scale rows; scalar loads, issued after the prologue TDM copies), not the
+            # device seed: same operands -> same sign, whatever the step, call order, rank or recompute.
+            nb_m0 = pid_m.to(gl.int64) * BLOCK_M
+            nb_n0 = pid_n.to(gl.int64) * BLOCK_N
+            nb_ck = _nb_content_key(nb_key_a, a_ptr + nb_m0 * stride_am, K,
+                                    a_scale_ptr + (nb_m0 // 128) * stride_scale_a, K * 4,
+                                    b_ptr + nb_n0 * stride_bn, K,
+                                    b_scale_ptr + (nb_n0 // 128) * stride_scale_b, K * 4)
+            nb_sg = _nb_tile_bit(pid_m * 0, pid_m * CTA_M, pid_n * CTA_N, nb_ck)
+        elif NB_TS == 3:
             nb_sg = _nb_tile_bit(pid_m * 0, pid_m * 0, pid_n * 0, nb_key_a ^ gl.load(nb_seed_ptr))
         else:
             nb_sg = _nb_tile_bit(pid_m * 0, pid_m * CTA_M, pid_n * CTA_N, nb_key_a ^ gl.load(nb_seed_ptr))
@@ -1398,6 +1452,8 @@ def dsv4up_gemm_kernel(
     NB_TS: gl.constexpr = 0,  # Scheme 4: 1 = random sign per program tile (one main loop, runtime A masks); 3 = one
     # sign per launch; 2 / 4 = two-loop perf controls (see _gemm_tile)
     NB_XS: gl.constexpr = 0,  # A XOR site: 0 = load stage (default), 1 = compute stage (perf comparison)
+    NB_TSH: gl.constexpr = 0,  # Scheme 4 (NB_TS=1) tile sign from the operand content (PRIMUS_TURBO_S4_SIGN=hash):
+    # nb_key_a = the role key, nb_seed_ptr unused (see _gemm_tile)
 ):
     gl.static_assert((NB_ALT == 0 and NB_TS == 0) or NUMBUG_CNEG == 1,
                      "sign scheme: NB_ALT / NB_TS need the C-neg compile")
@@ -1441,6 +1497,7 @@ def dsv4up_gemm_kernel(
         nb_seed_ptr=nb_seed_ptr,
         NB_TS=NB_TS,
         NB_XS=NB_XS,
+        NB_TSH=NB_TSH,
     )
 
 
@@ -1489,6 +1546,8 @@ def dsv4up_split_kernel(
     nb_seed_ptr=None,
     NB_TS: gl.constexpr = 0,
     NB_XS: gl.constexpr = 0,  # A XOR site: 0 = load stage (default), 1 = compute stage (perf comparison)
+    NB_TSH: gl.constexpr = 0,  # Scheme 4 (NB_TS=1) tile sign from the operand content (PRIMUS_TURBO_S4_SIGN=hash):
+    # nb_key_a = the role key, nb_seed_ptr unused (see _gemm_tile)
 ):
     # dsv4up_gemm_kernel (same tile order and main loop) whose C is split into two outputs, see _store_split.
     gl.static_assert((NB_ALT == 0 and NB_TS == 0) or NUMBUG_CNEG == 1,
@@ -1537,6 +1596,7 @@ def dsv4up_split_kernel(
         nb_seed_ptr=nb_seed_ptr,
         NB_TS=NB_TS,
         NB_XS=NB_XS,
+        NB_TSH=NB_TSH,
     )
 
 
@@ -1866,6 +1926,8 @@ def dsv4up_gemm(a, b, a_packed, b_packed, out=None, out_dtype=torch.bfloat16, ac
             # accumulate the epilogue unsigns the fp32 accumulator before the old C is added
             if cl > 1 and nb.get("NB_TS"):
                 _s4_cluster_note(cl)
+            if nb.get("NB_TSH"):
+                _s2.check_hash_operands("dsv4up_gemm", a, b, a_packed, b_packed)
             if _FL.ENABLED:
                 # static key: every nb entry except the per-call runtime ints (all constexpr flags, e.g. NB_OPS)
                 skey = (id(kw), cn) + tuple(
@@ -1973,6 +2035,8 @@ def dsv4up_gemm_split(a, b, a_packed, b_packed, out0, out1, axis, accumulate=Fal
     if cn or nb:
         if nb and cl > 1 and nb.get("NB_TS"):
             _s4_cluster_note(cl)
+        if nb and nb.get("NB_TSH"):
+            _s2.check_hash_operands("dsv4up_gemm_split", a, b, a_packed, b_packed)
         _s2._CNEG_COMPILING = cn  # read by the LLVM-IR hook if this launch compiles
         try:  # reset even when the compile / launch raises (a stale 1 would C-negate the next plain compile)
             dsv4up_split_kernel[grid](a, b, out0, a_packed, b_packed, out1, NUMBUG_CNEG=cn, **(nb or {}), **kw)

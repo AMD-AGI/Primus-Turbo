@@ -17,7 +17,8 @@
 #       of 128-K block k is the wave-uniform parity(k) ^ sigma (dsv4s: two copies of its loop behind one uniform
 #       branch). sigma = hash of the canonical tile coordinates under key(call, "A") ^ a device-resident seed
 #       (dseed(); renewed by set_iteration), so a replayed CUDA graph draws new signs when the seed changes. Always
-#       fused (NUMBUG_S3_FUSED is implied).
+#       fused (NUMBUG_S3_FUSED is implied). PRIMUS_TURBO_S4_SIGN=hash: sigma = hash of the tile coordinates under the
+#       tile's content key instead (operand words + GEMM role, no step / call / rank / device seed; see S4_SIGN).
 # Every FP8 GEMM of the model runs on a Triton / Gluon kernel with one 16x16x128 WMMA per K step and output chain
 # (dense: Gluon dsv4up; grouped MoE fwd / dgrad: Triton _grouped_mxfp8_persistent_gemm_kernel; grouped wgrad: Triton
 # _grouped_mxfp8_variable_k_gemm_kernel), so all three schemes apply to all of them.
@@ -58,6 +59,23 @@ GRAN = os.environ.get("NUMBUG_S4_GRAN", "tile")
 if GRAN not in ("tile", "call", "step"):
     raise ValueError(f"NUMBUG_S4_GRAN={GRAN!r}: expected tile, call or step")
 TS_MODE = 1 if GRAN == "tile" else 3
+# PRIMUS_TURBO_S4_SIGN: where the Scheme 4 tile sign sigma comes from (tile granularity in both modes).
+#   seed (default): bit 0 of fmix32(key(call, "A") ^ dseed(step) ^ h(g, tm, tn)): a function of NUMBUG_SEED, the step
+#         (set_iteration), the GEMM's call index in the step, the DP rank and the tile coordinates.
+#   hash: bit 0 of fmix32(content_key ^ h(g, tm, tn)); content_key = role_key(fwd / dgrad / wgrad) folded in-kernel by
+#         chained fmix32 with 16 int32 words of the tile's own operands: 4 each from its first A row, the A scale row
+#         over it, its first B row and that B scale row (content_key_ref). No step, call counter, rank or device seed:
+#         a GEMM output is a function of its operand bytes, its role and the tile map only, so the same inputs give the
+#         same bits in any call order, in an activation recompute, in a CUDA-graph replay, on any rank and after a
+#         resume. sigma still changes from step to step because every GEMM has an activation-side operand. set_iteration
+#         is not needed for the signs (it is still the step boundary for the logs). NUMBUG_S4_GRAN=tile only.
+S4_SIGN = os.environ.get("PRIMUS_TURBO_S4_SIGN", "seed").lower()
+if S4_SIGN not in ("seed", "hash"):
+    raise ValueError(f"PRIMUS_TURBO_S4_SIGN={S4_SIGN!r}: expected seed (step seed, default) or hash (content hash)")
+if S4_SIGN == "hash" and GRAN != "tile":
+    raise ValueError(f"PRIMUS_TURBO_S4_SIGN=hash needs NUMBUG_S4_GRAN=tile (got {GRAN})")
+HASH = TILE and S4_SIGN == "hash"
+ROLES = ("fwd", "dgrad", "wgrad")
 # NUMBUG_S4_XPOST=1: the grouped Scheme 4 kernels (persistent fwd / dgrad, variable-K wgrad) leave the operands unsigned
 # at their global loads (direct-to-LDS async copies as in plain) and TTGIR / LLVM IR hooks XOR one dot-operand fragment
 # after its LDS read with the same K-block sign (nb_xpost.py; bit-identical).
@@ -213,10 +231,11 @@ def set_iteration(it: int):
     _state["it"] = int(it)
     _state["it_set"] = True
     _KC.clear()
-    if TILE:
+    if TILE and not HASH:  # (hash signs: no device seed)
         if torch.cuda.is_available():  # create the seed tensor here, outside any CUDA graph capture: created inside
             dseed("cuda")              # one, the capture would record its initializing fill and replays would undo set_dseed
         set_dseed(dseed_value(int(it)))
+    if TILE:
         _S4F["it"], _S4F["n"] = int(it), 0  # seed freshness: launches counted from here (_s4_launch)
     _state["call"] = 0
     _state["icall"] = 0
@@ -431,6 +450,8 @@ def set_s4_max_launches(n: int):
 
 
 def _s4_launch(what):
+    if HASH:  # content-hash signs: no seed to keep fresh
+        return
     f = _S4F
     if f["it"] is None:
         raise RuntimeError(f"numbug Scheme 4: {what} launched before scheme2.set_iteration(step) was called; call it "
@@ -479,6 +500,59 @@ def tile_bits(g, tm, tn, k):
     h = _fmix_t(h ^ tm)
     h = _fmix_t(h ^ tn)
     return _fmix_t((k & M32) ^ h) & 1
+
+
+# ------------------------------------------------------------------ Scheme 4 content-hash signs (S4_SIGN=hash)
+def sign_mode(sign=None) -> str:
+    """"hash" or "seed": the given mode, default PRIMUS_TURBO_S4_SIGN."""
+    m = S4_SIGN if sign is None else str(sign).lower()
+    if m not in ("seed", "hash"):
+        raise ValueError(f"numbug Scheme 4 sign mode {sign!r}: expected seed or hash")
+    return m
+
+
+def role_key(role: str) -> int:
+    """Role key of the content-hash tile sign (int32 bits): NUMBUG_SEED and the GEMM role only (constant over a run)."""
+    if role not in ROLES:
+        raise RuntimeError(f"numbug Scheme 4 hash signs: GEMM role {role!r} is not one of {ROLES}")
+    return i32(zlib.crc32(f"{SEED}/s4hash/{role}".encode()) * 0x9E3779B1)
+
+
+def _fmix_i(x: int) -> int:
+    x &= M32
+    x ^= x >> 16
+    x = (x * 0x85EBCA6B) & M32
+    x ^= x >> 13
+    x = (x * 0xC2B2AE35) & M32
+    return x ^ (x >> 16)
+
+
+def content_key_ref(k: int, rows) -> int:
+    """Reference of the kernels' _nb_content_key (int32 bits): key k (role_key) folded with 4 words of each row of
+    rows = [A row, A scale row, B row, B scale row] (1-D uint8 tensors / bytes over the row's K range): h <-
+    fmix32(h ^ w_i), w_i the little-endian int32 at byte 4 * ((i * L // 4) // 4), L = len(row), i = 0..3. An empty row
+    (an empty variable-K group) folds four zero words."""
+    h = k & M32
+    for r in rows:
+        b = bytes(r.contiguous().view(torch.uint8).cpu().numpy().tobytes()) if torch.is_tensor(r) else bytes(r)
+        L = len(b)
+        for i in range(4):
+            o = 4 * ((i * L // 4) // 4)
+            w = int.from_bytes(b[o:o + 4], "little") if L else 0
+            h = _fmix_i(h ^ w)
+    return i32(h)
+
+
+def check_hash_operands(name, *ts):
+    """Content-hash launches read 4-byte words of operand rows: every operand / scale tensor must be 1-byte, on the
+    GPU, row-contiguous (last stride 1), 4-byte aligned, with every outer stride a multiple of 4 bytes."""
+    for i, t in enumerate(ts):
+        ok = (t.is_cuda and t.element_size() == 1 and t.stride(-1) == 1 and t.data_ptr() % 4 == 0
+              and all(st % 4 == 0 for st in t.stride()[:-1]))
+        if not ok:
+            raise RuntimeError(f"numbug Scheme 4 hash signs: {name} operand {i} {tuple(t.shape)} stride {t.stride()} "
+                               f"dtype {t.dtype} offset {t.data_ptr() % 16}: needs 1-byte, row-contiguous, 4-byte "
+                               "aligned rows")
 
 
 # ------------------------------------------------------------------ coverage guards
@@ -626,7 +700,8 @@ def record(kind, gtype, backend, M, N, K, rows, alt, call=None, nA=None, nB=None
             r["kblocks"] = int(K) // P
         if TILE and alt:  # Scheme 4: the tile-sign key (sigma = tile_bits(.., key ^ device seed)) of this call
             r["tile"] = True
-            r["tile_key"] = ts_key(call)
+            r["s4_sign"] = S4_SIGN
+            r["tile_key"] = role_key(gtype) if HASH and gtype in ROLES else ts_key(call)
             r["gran"] = GRAN
         if rows:
             r["A"] = _vec_info(nA, key(call, "A"), dev)
@@ -796,7 +871,11 @@ def check_attn(calls):
         if any(w is None for w in fw):
             errs.append("attn: Scheme 4 forward call without a seed word")
         nw = len(set(fw))
-        if nw != len(fw):
+        if HASH:  # content words: a recompute repeats its forward's word; distinct layers / inputs must not collide
+            nl = len({(c["layer"], c["word"]) for c in calls if c["pas"] == "fwd"})
+            if nl != nw:
+                errs.append(f"attn: {nl - nw} Scheme 4 content words shared by forward calls of different layers")
+        elif nw != len(fw):
             errs.append(f"attn: {len(fw) - nw} repeated Scheme 4 seed words among {len(fw)} forward calls")
         fwl = {}
         for c in calls:
@@ -1009,9 +1088,10 @@ def need_ocp_fp8(what, *xs, e4m3=False):
                              f"supported: {why}")
 
 
-def dense_nb(c, K, rows, alt, ts=False, dev=None):
+def dense_nb(c, K, rows, alt, ts=False, dev=None, sign=None, role=None):
     """Kernel arguments of the fused dense signs for call c (same keys / bits as dense_flip_a / _b / dense_unsign_).
-    ts: Scheme 4 tile sign (in-kernel alternation, NB_OPS=1; seed of device dev)."""
+    ts: Scheme 4 tile sign (in-kernel alternation, NB_OPS=1; seed of device dev). sign: seed / hash (default
+    PRIMUS_TURBO_S4_SIGN); hash: role (default: the type registered for call c) selects the role key."""
     glob = 0
     if alt:
         need_k128(K, "dense fused signs")
@@ -1023,6 +1103,11 @@ def dense_nb(c, K, rows, alt, ts=False, dev=None):
         if not alt or rows:
             raise RuntimeError(f"numbug Scheme 4 = Scheme 1 + tile sign: needs alt and no row signs (alt={alt}, "
                                f"rows={rows})")
+        if sign_mode(sign) == "hash":
+            if TS_MODE != 1:
+                raise RuntimeError("numbug Scheme 4 hash signs: tile granularity only (NUMBUG_S4_GRAN=tile)")
+            nb.update(NB_TS=1, NB_TSH=1, NB_OPS=1, nb_key_a=role_key(role or _CT.get(c)))
+            return nb
         if TILE:
             _s4_launch("dense GEMM")
         nb.update(NB_TS=TS_MODE, NB_OPS=1, nb_seed_ptr=dseed(dev), nb_key_a=i32(ts_key(c)))
@@ -1176,11 +1261,12 @@ def wgrad_gglob(offs_pad, G):
 FUSE_NOW = [None]  # fused-sign arguments for the next instrumented Triton grouped launch (set by grouped_launch)
 
 
-def grouped_nb(kc_a, kc_b, rows, alt, glob=0, gglob=False, ops=1, ts=None, xb=None):
+def grouped_nb(kc_a, kc_b, rows, alt, glob=0, gglob=False, ops=1, ts=None, xb=None, role=None, sign=None):
     """Fused grouped-launch signs: keys of the call, scheme pieces, output global sign bit (fwd / dgrad: epi_glob) or
     per-group sign (wgrad: gglob=True -> parity of each group's last 128-block, computed in-kernel). ts (default:
     TILE): Scheme 4 tile sign, alternation in-kernel (ops forced to 1). xb (default: ts): variable-K wgrad applies the
-    in-kernel K-block signs to its RHS tile instead of the LHS tile (bit-identical; the LHS placement spills)."""
+    in-kernel K-block signs to its RHS tile instead of the LHS tile (bit-identical; the LHS placement spills). role
+    (fwd / dgrad / wgrad) and sign (seed / hash, default PRIMUS_TURBO_S4_SIGN): the Scheme 4 sign source."""
     ts = TILE if ts is None else bool(ts)
     xb = ts if xb is None else bool(xb)
     if ts:
@@ -1191,7 +1277,7 @@ def grouped_nb(kc_a, kc_b, rows, alt, glob=0, gglob=False, ops=1, ts=None, xb=No
     gg = bool(gglob) and bool(alt) and not NEG_NO_EPI_SIGN
     out = (not NEG_NO_UNSIGN) and bool(rows or glob or gg or ts)
     return dict(ka=i32(kc_a), kb=i32(kc_b), rows=bool(rows), alt=bool(alt), glob=int(glob), gglob=gg, out=out,
-                ops=int(ops), ts=ts, xb=bool(xb))
+                ops=int(ops), ts=ts, xb=bool(xb), role=role, sign=sign_mode(sign))
 
 
 # ------------------------------------------------------------------ fused S3: producer-side operand signs
@@ -1401,12 +1487,19 @@ def fused_kernel_args(name, K=None, beta_is_one=False):
         need_k128(K, name)
     kw = dict(nb_key_a=f["ka"], nb_key_b=f["kb"], NB_ROWS=int(f["rows"]), NB_ALT=int(f["alt"]), NB_OUT=int(f["out"]),
               NB_OPS=int(f.get("ops", 1)))
-    if f.get("ts"):  # Scheme 4: tile sign under key ^ device seed
+    if f.get("ts"):  # Scheme 4: tile sign under key ^ device seed (seed) / the tile's content key (hash)
         if GRAN != "tile":
             raise RuntimeError(f"numbug: NUMBUG_S4_GRAN={GRAN}: the grouped Scheme 4 kernels support tile mode only")
-        if TILE:
-            _s4_launch(name)
-        kw.update(NB_TS=1, nb_seed_ptr=dseed(torch.device("cuda", torch.cuda.current_device())))
+        if f.get("sign") == "hash":
+            role = f.get("role") or ("wgrad" if name == "_grouped_mxfp8_variable_k_gemm_kernel" else None)
+            if role is None:
+                raise RuntimeError(f"numbug Scheme 4 hash signs: {name} launch without its GEMM role "
+                                   "(grouped_nb role=)")
+            kw.update(NB_TS=1, NB_TSH=1, nb_key_a=role_key(role))
+        else:
+            if TILE:
+                _s4_launch(name)
+            kw.update(NB_TS=1, nb_seed_ptr=dseed(torch.device("cuda", torch.cuda.current_device())))
         if XPOST:  # both grouped kernels: the sign XOR after the LDS read (nb_xpost.py)
             from primus_turbo import triton_stage_hooks
 
@@ -1908,6 +2001,8 @@ def probe_gwg(fn, got, ac, gs, as_, lens, offs, kw, grad_b, layer, name, R=256, 
 # that leave the bits unchanged (NUMBUG_S4_XPOST nb_xpost, the i8 -> i32 XOR rewrite, the CWSR TDM v_nop / dup) do not
 # bump it; provenance()["hooks"] records them.
 KEY_VERSION = "nbkeys-1: crc32(SEED/it/call/side[/dpR]), crc32(SEED/it/wPOS/pass/B), crc32(SEED/it/dseed); fmix32 tiles"
+KEY_VERSION_HASH = ("nbhash-1: Scheme 4 sigma = fmix32 tiles under fold16(crc32(SEED/s4hash/role), 4 words each of the "
+                    "tile's first A row, A scale row, first B row, B scale row at 4*((i*L/4)/4))")
 
 
 def provenance() -> dict:
@@ -1952,7 +2047,9 @@ def provenance() -> dict:
         hooks["stage_hooks"] = triton_stage_hooks._key()[1]
     except Exception:  # informational only
         hooks["stage_hooks"] = None
-    return dict(scheme=SCHEME or "plain", seed=SEED, key_version=KEY_VERSION, iteration=last_iteration(),
+    tile["s4_sign"] = S4_SIGN
+    return dict(scheme=SCHEME or "plain", seed=SEED, key_version=KEY_VERSION_HASH if HASH else KEY_VERSION,
+                iteration=last_iteration(),
                 call=_state["call"], dseed=_state.get("dseed"), fused=bool(FUSED),
                 wkey="step" if WKEY_STEP else "call", dpkey=bool(DPKEY), dp_rank=DP_RANK[0], tile=tile, hooks=hooks,
                 negative_controls=list(_NEG_SET))
