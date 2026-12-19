@@ -11,8 +11,9 @@ PRIMUS_TURBO_MXQ_SHRINK_FIX=1  per-tensor rescale of every MX copy. Round-to-nea
     q of x slightly short along x: sum(q * x) / sum(x * x) - 1 ~ -rel_rms^2 (about -7.4e-4 for E4M3 with 1x32 E8M0
     blocks). For each quantized copy (row copy and transposed copy separately) c = sum(x^2) / sum(q * x) (q
     dequantized, sums over the whole tensor, D = sum(x * (x - q)) accumulated directly so that the small difference
-    is not a cancellation); c_A * c_B multiplies the GEMM output (fwd, dgrad, wgrad). PyTorch-level (a few elementwise
-    passes per copy); c falls back to 1 for an all-zero / non-finite tensor. The GEMMs of a rescaled pass write fp32
+    is not a cancellation); c_A * c_B multiplies the GEMM output (fwd, dgrad, wgrad). The sums: one Triton pass per copy
+    (ops/mxq_shrink_kernel.py; PRIMUS_TURBO_MXQ_SHRINK_IMPL=torch: the eager torch expression below, the reference);
+    c falls back to 1 for an all-zero / non-finite tensor. The GEMMs of a rescaled pass write fp32
     and are rounded once after the multiply (scale_to): applied to the bf16 output, c would round away.
 PRIMUS_TURBO_MXQ_SR=1  stochastic rounding of the E4M3 cast in the MX dual quant kernel: E[q | x] = x. Per element:
     the 20 fp32 mantissa bits below the E4M3 mantissa get a uniform 20-bit dither and are truncated (normal range);
@@ -43,6 +44,11 @@ def _flag(name: str) -> bool:
 
 
 SHRINK_FIX = _flag("PRIMUS_TURBO_MXQ_SHRINK_FIX")
+# PRIMUS_TURBO_MXQ_SHRINK_IMPL: triton (default; one pass over x, the fp8 bytes and the scales, ops/mxq_shrink_kernel.py)
+# or torch (the eager expression of shrink_c, ~20x the memory traffic; the reference).
+SHRINK_IMPL = os.environ.get("PRIMUS_TURBO_MXQ_SHRINK_IMPL", "triton").strip().lower()
+if SHRINK_IMPL not in ("triton", "torch"):
+    raise ValueError(f"PRIMUS_TURBO_MXQ_SHRINK_IMPL={SHRINK_IMPL!r}: expected triton or torch")
 SR = _flag("PRIMUS_TURBO_MXQ_SR")
 BWD_BF16 = _flag("PRIMUS_TURBO_MXFP8_BWD_BF16")
 
@@ -161,10 +167,15 @@ def shrink_c(x, q8, e):
     xf = x.to(torch.float32)
     s = (xf * xf).sum()
     d = (xf * (xf - dequant(q8, e))).sum()  # sum x (x - q): the small difference, no cancellation
+    return c_from_sums(s, d)
+
+
+def c_from_sums(s, d):
+    """c = S / (S - D) as fp32, 1 for an all-zero / non-finite tensor (S = sum x^2, D = sum x (x - q))."""
     den = s - d
     c = s / den
     ok = torch.isfinite(c) & (s > 0) & (den > 0) & (c > 0.5) & (c < 2.0)
-    return torch.where(ok, c, torch.ones_like(c))
+    return torch.where(ok, c, torch.ones_like(c)).to(torch.float32)
 
 
 def scale_to(y32, c, dtype):
@@ -174,7 +185,12 @@ def scale_to(y32, c, dtype):
 
 
 def shrink_c_packed(x, q8, packed):
-    """shrink_c for a kernel MX copy with its dsv4up packed scale plane."""
+    """shrink_c for a kernel MX copy with its dsv4up packed scale plane (device tensors: the one-pass Triton sums unless
+    PRIMUS_TURBO_MXQ_SHRINK_IMPL=torch)."""
+    if SHRINK_IMPL == "triton" and q8.is_cuda:
+        from primus_turbo.pytorch.ops.mxq_shrink_kernel import shrink_sums
+
+        return c_from_sums(*shrink_sums(x, q8, packed))
     R, K = q8.shape
     return shrink_c(x, q8, unpack_scales(packed, R, K))
 

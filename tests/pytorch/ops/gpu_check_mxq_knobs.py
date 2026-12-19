@@ -68,8 +68,8 @@ def step(it=1):
     K_.sr_reset()
 
 
-def knobs(shrink=False, sr=False, bf16=False):
-    K_.SHRINK_FIX, K_.SR, K_.BWD_BF16 = shrink, sr, bf16
+def knobs(shrink=False, sr=False, bf16=False, impl="triton"):
+    K_.SHRINK_FIX, K_.SR, K_.BWD_BF16, K_.SHRINK_IMPL = shrink, sr, bf16, impl
 
 
 def rnd(R, C, seed, scale=1.0, heavy=False):
@@ -245,8 +245,17 @@ def main():
         check(f"3 shrink fix sum(YqY)/sum(YY)-1 {M}x{N}x{K} real={real or M}",
               all(r < -8e-4 for r in res[False])
               and all(abs(r1) < max(2.5e-4, 0.2 * abs(r0)) for r0, r1 in zip(res[False], res[True])), info)
-        ar, asc, _, _ = mxq.mx_quant_dual(a, F8, col=False)
+        ar, asc, at, atsc = mxq.mx_quant_dual(a, F8)
         wq, wsc, _, _ = mxq.mx_quant_dual(w, F8, col=False)
+        cs = {}
+        for impl in ("triton", "torch"):
+            knobs(impl=impl)
+            cs[impl] = (K_.shrink_c_packed(a, ar, asc).item(), K_.shrink_c_packed(a.t(), at, atsc).item(),
+                        K_.shrink_c_packed(w, wq, wsc).item())
+        knobs()
+        check(f"3 shrink c: one-pass Triton sums = torch expression  {M}x{N}x{K}",
+              all(abs(p - q) < 2e-6 for p, q in zip(cs["triton"], cs["torch"])),
+              f"c-1 triton {[f'{v - 1:+.3e}' for v in cs['triton']]} torch {[f'{v - 1:+.3e}' for v in cs['torch']]}")
         step()
         y16 = g.gemm_nt(ar, wq, asc, wsc, torch.bfloat16)
         step()
@@ -284,7 +293,8 @@ def main():
         knobs()
         check(f"5 all knobs finite  {M}x{N}x{K}", all(bool(torch.isfinite(t.float()).all()) for t in r + r2))
         ms = {}
-        for name, kk in (("off", {}), ("shrink", {"shrink": True}), ("sr", {"sr": True}), ("bf16bwd", {"bf16": True})):
+        for name, kk in (("off", {}), ("shrink", {"shrink": True}), ("shrink_torch", {"shrink": True, "impl": "torch"}),
+                         ("sr", {"sr": True}), ("bf16bwd", {"bf16": True})):
             knobs(**kk)
             for _ in range(2):
                 step()

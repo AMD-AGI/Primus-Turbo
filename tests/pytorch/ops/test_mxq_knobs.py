@@ -458,3 +458,44 @@ def test_function_plumbing_cpu(monkeypatch):
     torch.nn.functional.linear(al, wl).backward(gy)
     assert torch.equal(y3, y0) and torch.equal(dx3, al.grad) and torch.equal(dw3, wl.grad)
     KK.sr_reset()
+
+
+# ------------------------------------------------------------------ one-pass Triton sums (interpreter on CPU)
+_INTERP_CHECK = r"""
+import importlib.util, os, sys, types, torch
+ops = sys.argv[1]
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+sys.path.insert(0, os.path.join(ops, "..", "..", "..", "tests", "pytorch", "ops"))
+import test_mxq_knobs as T
+K_ = T.K_
+mk = load("mxq_shrink_kernel_interp", os.path.join(ops, "mxq_shrink_kernel.py"))
+mk._NPROG[torch.device("cpu")] = 6
+x = T._x(256, 384, 31, heavy=True)
+x[200:] = 0
+x[5, 7] = x[5, 6] * 1e-6  # an element far below its block maximum (E4M3 subnormal)
+for xv in (x, x.t()):
+    q8, e = K_.mx_quant_ref(xv.contiguous())
+    packed = T._pack((e + 127).to(torch.uint8))
+    s, d = mk.shrink_sums(xv, q8, packed)
+    xf = xv.double(); dq = K_.dequant(q8, e).double()
+    s_ref, d_ref = (xf * xf).sum().item(), (xf * (xf - dq)).sum().item()
+    assert abs(s.item() - s_ref) <= 1e-6 * s_ref and abs(d.item() - d_ref) <= 1e-5 * abs(d_ref), (s, s_ref, d, d_ref)
+    assert abs(K_.c_from_sums(s, d).item() - K_.shrink_c(xv, q8, e).item()) < 1e-6
+print("INTERP_OK")
+"""
+
+
+def test_shrink_sums_kernel_interpreter():
+    """mxq_shrink_kernel.shrink_sums under TRITON_INTERPRET=1 (CPU, own process) = the torch sums of shrink_c: row copy,
+    transposed copy (x.t() strides), zero rows, an element that falls to an E4M3 subnormal."""
+    import subprocess
+
+    pytest.importorskip("triton")
+    env = dict(os.environ, TRITON_INTERPRET="1")
+    r = subprocess.run([sys.executable, "-c", _INTERP_CHECK, os.path.abspath(_OPS)], env=env, capture_output=True,
+                       text=True, timeout=600)
+    if "INTERP_OK" not in r.stdout and "interpreter" in (r.stderr or "").lower() and "not" in r.stderr.lower():
+        pytest.skip(r.stderr[-500:])
+    assert "INTERP_OK" in r.stdout, (r.stdout[-2000:], r.stderr[-4000:])
