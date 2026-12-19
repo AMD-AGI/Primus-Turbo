@@ -147,6 +147,31 @@ def _get_gg_bf16_vk_config(OUT_M, OUT_N, avg_k, dtype_lhs, dtype_rhs, G, num_sms
     return BLOCK_M, BLOCK_N, BLOCK_K, group_m, cache_a, cache_b, num_stages_val, chunk_size
 
 
+# beta=1 (accumulating) variable-K wgrad into an fp32 out (main_grad) on gfx950, static schedule. The
+# overwrite tile (256x256, 8 warps) has no registers left for the read-modify-write of an fp32 output
+# tile: it spills (measured on Triton 3.9), and its epilogue runs after the K loop with nothing to hide
+# it. A 128x128 tile on 4 warps with waves_per_eu=2 fits two CTAs on a CU without spills, so one CTA's
+# epilogue overlaps the other's K loop. That grid is two CTAs per CU and needs the whole GPU: a grid
+# capped with num_cu (to leave CUs to other work) keeps one CTA per CU, on the spill-free 256x128 tile,
+# so the cap still bounds the CUs it uses. Each output element sums its K terms in the same order as on
+# the overwrite tile. GROUP_SIZE_M, the cache modifiers and CHUNK_SIZE keep the gfx950 values of
+# _get_gg_bf16_vk_config (fixed there: origami's tiles never have its BLOCK_K). The work-stealing
+# schedule, 16-bit outs and other archs keep the overwrite config.
+_VK_ACCUM_TWO_CTAS = (128, 128, 64, 4, 2, 2)  # BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages, waves_per_eu
+_VK_ACCUM_ONE_CTA = (256, 128, 64, 8, 2, 0)
+
+
+def _get_gg_bf16_vk_accum_launch(num_sms, device_num_cus, out_dtype, work_steal=False):
+    """(BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages, waves_per_eu, grid) of a beta=1 variable-K
+    launch into an ``out_dtype`` output, or None where the overwrite config is kept (other archs, 16-bit
+    outputs, the work-stealing schedule)."""
+    if not is_gfx950() or out_dtype != torch.float32 or work_steal:
+        return None
+    if num_sms >= device_num_cus:
+        return (*_VK_ACCUM_TWO_CTAS, 2 * num_sms)
+    return (*_VK_ACCUM_ONE_CTA, num_sms)
+
+
 # Cost model the variable-K kernel uses to pick between the two tile shapes on the device: a tile
 # takes about COST0 + K_g * COSTK (units of 0.5 ns; K_g is its group's row count). Fitted on
 # MI300X from two evenly distributed fc2 wgrad runs, then used unchanged.
@@ -1313,7 +1338,10 @@ def grouped_gemm_variable_k_triton_kernel(
         rhs: [M_total, OUT_N] BF16/FP16 (after trans_c swap, this is a).
         group_offs: [G+1] int64 prefix sum.
         num_cu: Cap the persistent-grid size at this many CUs (clamped to the
-            device's CU count). ``None`` uses every CU on the device.
+            device's CU count). ``None`` uses every CU on the device. On gfx950
+            a beta=1 call into an fp32 ``out`` on the static schedule runs two
+            CTAs per CU when no cap is below the device's CU count (a grid of
+            2 x CUs), and one CTA per CU on a 256x128 tile under such a cap.
         work_steal: When True, dispatch to the WS variant. See
             ``grouped_gemm_triton_kernel`` for the API contract.
         ws_mode: ``"auto"`` / ``"per-xcd"`` / ``"global"`` / ``"hierarchical"``.
@@ -1358,6 +1386,12 @@ def grouped_gemm_variable_k_triton_kernel(
     BLOCK_M, BLOCK_N, BLOCK_K, group_m, cache_a, cache_b, num_stages_val, chunk_size = _get_gg_bf16_vk_config(
         OUT_M, OUT_N, avg_m_g, lhs.dtype, rhs.dtype, G, num_sms
     )
+    num_warps, waves_per_eu, grid = 8, 0, num_sms
+    accum_launch = (
+        _get_gg_bf16_vk_accum_launch(num_sms, device_num_cus, out.dtype, work_steal) if beta == 1.0 else None
+    )
+    if accum_launch is not None:
+        BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages_val, waves_per_eu, grid = accum_launch
 
     if work_steal:
         from primus_turbo.triton.grouped_gemm.ws_triton_heuristic import (
@@ -1386,11 +1420,11 @@ def grouped_gemm_variable_k_triton_kernel(
         local_per_xcd = resolve_triton_ws_local_per_xcd(
             ws_mode,
             total_tiles,
-            num_sms,
+            grid,
             num_xcds=NUM_XCDS,
             kernel_kind="variable_k",
         )
-        _grouped_variable_k_gemm_kernel_ws[(num_sms,)](
+        _grouped_variable_k_gemm_kernel_ws[(grid,)](
             lhs,
             rhs,
             out,
@@ -1414,26 +1448,24 @@ def grouped_gemm_variable_k_triton_kernel(
             BLOCK_SIZE_N=BLOCK_N,
             BLOCK_SIZE_K=BLOCK_K,
             GROUP_SIZE_M=group_m,
-            NUM_SMS=num_sms,
+            NUM_SMS=grid,
             NUM_XCDS=NUM_XCDS,
             IS_FP8=False,
             CACHE_MODIFIER_A=cache_a,
             CACHE_MODIFIER_B=cache_b,
             COUNTER_STRIDE=COUNTER_STRIDE,
             BETA_IS_ONE=(beta == 1.0),
-            num_warps=8,
+            num_warps=num_warps,
             num_stages=num_stages_val,
-            waves_per_eu=0,
+            waves_per_eu=waves_per_eu,
             matrix_instr_nonkdim=16,
             kpack=1,
         )
         return out
 
-    alt_kwargs = _get_gg_bf16_vk_alt_kwargs(
-        OUT_M, OUT_N, G, num_sms, BLOCK_M, BLOCK_N, lhs.shape[0] / max(G, 1)
-    )
+    alt_kwargs = _get_gg_bf16_vk_alt_kwargs(OUT_M, OUT_N, G, grid, BLOCK_M, BLOCK_N, lhs.shape[0] / max(G, 1))
 
-    _grouped_variable_k_gemm_kernel[(num_sms,)](
+    _grouped_variable_k_gemm_kernel[(grid,)](
         lhs,
         rhs,
         out,
@@ -1454,7 +1486,7 @@ def grouped_gemm_variable_k_triton_kernel(
         BLOCK_SIZE_N=BLOCK_N,
         BLOCK_SIZE_K=BLOCK_K,
         GROUP_SIZE_M=group_m,
-        NUM_SMS=num_sms,
+        NUM_SMS=grid,
         NUM_XCDS=NUM_XCDS,
         CHUNK_SIZE=chunk_size,
         IS_FP8=False,
@@ -1462,9 +1494,9 @@ def grouped_gemm_variable_k_triton_kernel(
         CACHE_MODIFIER_B=cache_b,
         BETA_IS_ONE=(beta == 1.0),
         **alt_kwargs,
-        num_warps=8,
+        num_warps=num_warps,
         num_stages=num_stages_val,
-        waves_per_eu=0,
+        waves_per_eu=waves_per_eu,
         matrix_instr_nonkdim=16,
         kpack=1,
     )
