@@ -134,7 +134,8 @@ class GCase:
     needs: Optional[Callable] = None
     # shapes (K, N) the op accepts
     shapes: tuple = ((512, 384),)
-    # an expert without tokens has a defined (all +0) dW slice. The FP4 variable-K kernels do not promise it.
+    # an expert without tokens has a defined (all +0) dW slice. The FP4 variable-K kernels do not promise it;
+    # the FP4 cases below set True because it was measured.
     empty_defined: bool = True
     bf16_only: bool = False
     sr: bool = False  # stochastic rounding: the seed is reset before each call
@@ -189,7 +190,9 @@ GCASES = {
             ),
             needs=require_mxfp4,
             shapes=((512, 384), (704, 352)),
-            empty_defined=False,
+            # the kernel does not promise it; the tests assert an all-zero dW slice for an empty expert on the
+            # immediate and the deferred path, and compare the two bitwise
+            empty_defined=True,
         ),
     ]
 }
@@ -209,7 +212,9 @@ GSR_CASE = GCase(
     ),
     needs=require_mxfp4,
     shapes=((512, 384), (704, 352)),
-    empty_defined=False,
+    # the kernel does not promise it; the tests assert an all-zero dW slice for an empty expert on the
+    # immediate and the deferred path, and compare the two bitwise
+    empty_defined=True,
     sr=True,
 )
 # one representative per implementation (Function), for the cheaper tests
