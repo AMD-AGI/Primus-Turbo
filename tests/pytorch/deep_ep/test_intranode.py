@@ -347,6 +347,67 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
             buffer.destroy()
 
     @skip_if_lt_x_gpu(2)
+    def test_v2_sdma_push_longer_than_a_ring(self):
+        """A combine whose push to each peer is longer than the queue's ring: every token goes to every
+        rank and a fence follows every row (``combine_chunk_rows=1``, two copies and a fence, 72 bytes of
+        packets a row), so the producer reads the engine's read pointer to wait for room, and the bytes
+        still match the CU path. It runs the wait; it cannot show that the wait was needed, as the engine
+        may keep up with the producer."""
+        traits = flydsl_arch.TRAITS
+        if not traits.sdma_packets:
+            self.skipTest(f"DeepEP V2 has no SDMA path on {traits.name}")
+        if not v2_sdma.v2_sdma_available():
+            self.skipTest("built without the DeepEP V2 SDMA queues")
+        cus = self._init_process("v2", explicitly_destroy=True)
+        sdma = pt.deep_ep.Buffer(
+            dist.group.WORLD,
+            int(1e9),
+            intranode_backend="v2",
+            explicitly_destroy=True,
+            v2_sdma=pt.deep_ep.V2SdmaConfig(combine_chunk_rows=1),
+        )
+        (pool,) = v2_sdma._POOLS.values()
+        num_ranks = self.world_size
+        torch.manual_seed(42 + self.rank)
+        # a small row keeps the heap small; the packets do not depend on the row size
+        num_tokens, hidden, num_experts = 98304, 128, 8 * num_ranks
+        num_topk = num_ranks
+        x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+        # one expert of every rank: each token goes to every rank
+        topk_idx = torch.arange(num_ranks, device="cuda") * (num_experts // num_ranks) + torch.randint(
+            0, num_experts // num_ranks, (num_tokens, num_ranks), device="cuda"
+        )
+        topk_weights = torch.rand((num_tokens, num_topk), dtype=torch.float32, device="cuda")
+        outputs = []
+        before = _sdma_cursors(pool)
+        for buffer in (cus, sdma):
+            layout = buffer.get_dispatch_layout(topk_idx, num_experts)
+            num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank, _ = layout
+            recv_x, _, recv_topk_weights, _, handle, _ = buffer.dispatch(
+                x,
+                num_tokens_per_rank=num_tokens_per_rank,
+                is_token_in_rank=is_token_in_rank,
+                num_tokens_per_expert=num_tokens_per_expert,
+                topk_idx=topk_idx,
+                topk_weights=topk_weights,
+            )
+            combined_x, combined_topk_weights, _ = buffer.combine(
+                recv_x, handle, topk_weights=recv_topk_weights
+            )
+            outputs.append((recv_x, recv_topk_weights, combined_x, combined_topk_weights))
+        # only the SDMA buffer posts on the pool
+        pushed = [after - start for after, start in zip(_sdma_cursors(pool), before)]
+        self.assertTrue(
+            all(num_bytes > pool.ring_bytes for num_bytes in pushed),
+            f"the SDMA combine pushed {pushed} bytes a queue, not more than a ring of {pool.ring_bytes}",
+        )
+        names = ("recv_x", "recv_topk_weights", "combined_x", "combined_topk_weights")
+        for name, a, b in zip(names, *outputs):
+            self.assertTrue(torch.equal(a, b), f"SDMA {name} differs from the CU path")
+        for buffer in (cus, sdma):
+            buffer.destroy()
+
+    @skip_if_lt_x_gpu(2)
     def test_v2_sdma_needs_v2(self):
         """``v2_sdma`` on a buffer that does not run v2 raises instead of being ignored."""
         buffer = self._init_process(None)
