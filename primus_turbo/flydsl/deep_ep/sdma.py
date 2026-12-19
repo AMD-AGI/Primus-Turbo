@@ -17,7 +17,8 @@ queue's ring, moves the queue's write pointer and rings its doorbell, with no ho
 The queues are the process's V2 pool of the device (``primus_turbo.pytorch.deep_ep.v2_sdma``), an array
 of ``sdma::DeviceQueue`` (``csrc/kernels/zero/common/sdma/sdma_queue.cuh``) that also holds each queue's
 write cursor ``w`` (monotonic bytes). One producer at a time: one wave of a kernel drives a queue, and
-every kernel that posts on the pool runs on one stream, so the cursor needs no reservation. The wave
+the kernels that post on the pool run one after another (on one stream, or on streams the host orders
+behind each other), so the cursor needs no reservation. The wave
 reads it when it starts and writes it back when it is done. Every kernel that posts also waits, before it
 ends, for the fence that closes its packets, so when a wave starts on a queue the engine has read every
 packet before the cursor. A kernel stopped by the watchdog trap leaves the cursor behind the packets it

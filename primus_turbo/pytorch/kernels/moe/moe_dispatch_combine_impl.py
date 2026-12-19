@@ -56,10 +56,11 @@ class EPBufferConfig:
             Ranks may dispatch different numbers of tokens, but a growth
             waits for every rank to grow; for counts that change per step,
             set this to their maximum.
-        v2_sdma: DeepEP ``v2`` peer copies on the SDMA engines (gfx1250,
-            experimental): a ``primus_turbo.pytorch.deep_ep.V2SdmaConfig``,
+        v2_sdma: DeepEP ``v2`` peer copies on the SDMA engines (gfx1250 and
+            gfx950, experimental): a ``primus_turbo.pytorch.deep_ep.V2SdmaConfig``,
             passed to the in-tree backend's ``Buffer``; ``None`` (default)
-            keeps them on the CUs.
+            takes the architecture's default (combine and dispatch on SDMA
+            with gfx950, on the CUs with gfx1250).
         intranode_backend: the DeepEP version of the in-tree backend's
             ``Buffer`` (``"v1"`` or ``"v2"``, see ``Buffer``); ``None``
             (default) takes this GPU's one.

@@ -16,11 +16,13 @@ This page covers what differs from gfx1250.
   heap.
 - **Rows copied as they land** — without TDM a received row has its own flag, so a channel copies each
   row out as soon as it is there instead of after the whole stream.
-- **SDMA path (opt-in)** — with `Buffer(v2_sdma=V2SdmaConfig())` the rows of the combine to the other
-  ranks move with the GPU's SDMA engines instead of the CUs, with `dispatch_chunk_rows` set those of the
-  dispatch as well; off by default, and with it off the kernels are unchanged.
-- **On par with V1** — at EP8 on the DeepSeek-V3 shape, V2 combine is 9-16% faster than V1 at 32-128
-  CUs; dispatch is within 3% of V1.
+- **SDMA path (on by default with V2)** — the rows of the combine and of the dispatch to the other ranks
+  move with the GPU's SDMA engines instead of the CUs, each by its own switch of `V2SdmaConfig`; a V2
+  buffer on gfx950 without `v2_sdma` turns both on (`V2SdmaConfig(1024, 512)`), and falls back to the CUs
+  with a warning where the queues cannot be made. `V2SdmaConfig(0, 0)` turns both off, and then the
+  kernels are unchanged. V2 itself stays opt-in on gfx950 (`intranode_backend="v2"`; the default is `v1`).
+- **On par with V1** — on the CUs (`V2SdmaConfig(0, 0)`), at EP8 on the DeepSeek-V3 shape, V2 combine is
+  9-16% faster than V1 at 32-128 CUs; dispatch is within 3% of V1.
 
 ## Background
 
@@ -74,11 +76,12 @@ creates the queues.
   (`RecSdmaEngIdMask`; a doorbell a kernel writes does not start the queues of an odd engine). The ring
   is larger than the 2 MiB block ROCr suballocates from, so it is a GPU mapping of its own, as KFD
   requires of a ring. A gfx950 build carries the pool together with Zero, which links the KFD thunk;
-  without it the build warns and leaves both out, after which `v2_sdma` raises.
+  without it the build warns and leaves both out, after which a passed `v2_sdma` raises and the
+  default falls back to the CUs.
 - **Packets**: SDMA 4.x `COPY_LINEAR` (7 dwords) and `FENCE` (4 dwords), written tightly packed with
   system-scope stores (`sdma.py`, `ArchTraits.sdma_packets = "sdma4"`). Warp `p` of block 0 is the only
-  producer of queue `p`, so a queue needs no reservation, and every launch that uses the pool has to come
-  from one stream: the first fixes it and another one raises.
+  producer of queue `p` and one kernel at a time posts on a pool, so a queue needs no reservation: a launch
+  from another stream than the pool's last one first waits for that stream.
 - **Combine**: the rows for a peer and their slots there are consecutive, so a chunk of
   `combine_chunk_rows` rows (1024) is one copy of the rows, one of their top-k weights
   and a fence raising the chunk's first flag, which the reducers wait for. Every warp reduces.
@@ -108,6 +111,28 @@ creates the queues.
 |---|---|---|---|
 | V1 | 2139 / 1839 / 1801 | 2050 / 1780 / 1744 | 2165 / 1881 / 1818 |
 | V2 | 2126 / 1885 / 1775 | 2022 / 1790 / 1698 | 1905 / 1705 / 1536 |
+
+### V2 on the CUs and on SDMA
+
+Same shape and timing, another session; the mean of two runs of each, in ABBA order, µs at 32 / 64 /
+128 CUs, with the change against the CUs.
+
+| | dispatch | cached dispatch | combine |
+|---|---|---|---|
+| V2, CUs (`V2SdmaConfig(0, 0)`) | 2107 / 1888 / 1786 | 2007 / 1782 / 1695 | 1912 / 1706 / 1540 |
+| V2, combine on SDMA (`V2SdmaConfig(1024, 0)`) | 2105 / 1888 / 1785 | 2006 / 1781 / 1696 | 1467 / 1451 / 1461 (-23.2 / -14.9 / -5.2%) |
+| V2, both on SDMA (`V2SdmaConfig(1024, 512)`, the default) | 2082 / 1782 / 1640 (-1.2 / -5.6 / -8.2%) | 2006 / 1715 / 1577 (0.0 / -3.7 / -7.0%) | 1467 / 1451 / 1459 (-23.3 / -15.0 / -5.3%) |
+
+Other shapes, the default (`V2SdmaConfig(1024, 512)`) against the CUs (`V2SdmaConfig(0, 0)`), the same timing
+in ABBA order, change at 32 / 64 / 128 CUs:
+
+| shape | dispatch | cached dispatch | combine |
+|---|---|---|---|
+| EP8, 4096 tokens | -0.0 / -4.0 / -6.3% | +1.8 / -2.3 / -5.4% | -17.5 / -11.8 / -2.3% |
+| EP8, 8192 tokens | -1.4 / -5.6 / -8.2% | -0.1 / -3.6 / -6.9% | -23.2 / -15.0 / -5.5% |
+| EP8, 16384 tokens | -2.2 / -4.6 / -6.9% | -0.8 / -3.2 / -5.8% | -24.7 / -16.5 / -6.8% |
+| EP8, 8192 tokens, hidden 4096 | -1.6 / -3.6 / -5.6% | +2.6 / -0.9 / -3.4% | -23.4 / -13.9 / -3.3% |
+| EP4, 8192 tokens | -3.6 / -5.0 / -6.0% | -3.8 / -3.9 / -5.5% | -9.8 / -6.5 / -7.4% |
 
 ## Implementation Map
 

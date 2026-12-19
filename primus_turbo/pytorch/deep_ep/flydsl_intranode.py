@@ -68,7 +68,13 @@ from primus_turbo.flydsl.deep_ep.sdma import MAX_COPY_BYTES as SDMA_MAX_COPY_BYT
 from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
 
 from ._compat import NUM_MAX_NVL_PEERS, EventHandle
-from .v2_sdma import V2SdmaConfig, checked_v2_sdma_config, kfd_node, v2_sdma_queues
+from .v2_sdma import (
+    V2SdmaConfig,
+    checked_v2_sdma_config,
+    kfd_node,
+    pools_agreed,
+    v2_sdma_queues,
+)
 
 NUM_MAX_LOCAL_EXPERTS = 1024
 SUPPORTED_NUM_RANKS = (2, 4, 8)
@@ -828,10 +834,10 @@ def v2_heap_bytes(num_max_tokens_per_rank: int, num_ranks: int, hidden_bytes: in
 class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
     """``v2``: the V2 kernels of ``intranode_v2_kernel``, direct writes into fixed slots
     instead of channel rings. Its outputs match V1's; its handles are its own (``send_head`` holds
-    stream indices, and a channel is one block, ``num_sms`` of them). With ``sdma`` (``V2SdmaConfig``) the
-    combine's rows to the other ranks move with the SDMA engines (and the dispatch's, if it sets
-    ``dispatch_chunk_rows``), and every launch that uses them has to be on one stream
-    (``v2_sdma.V2SdmaQueues.check_stream``)."""
+    stream indices, and a channel is one block, ``num_sms`` of them). With ``sdma`` (``V2SdmaConfig``,
+    else the architecture's default) the rows of the combine and of the dispatch to the other ranks move
+    with the SDMA engines, each as its chunk rows say, and a launch from another stream than the last one
+    that used them first waits for that stream (``v2_sdma.V2SdmaQueues.order``)."""
 
     FULL_RANK_MATRIX = True
 
@@ -849,7 +855,8 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
                 f"this GPU's default is '{default_intranode_backend()}'",
                 once=True,
             )
-        self.sdma_config = checked_v2_sdma_config(sdma)
+        self.sdma_explicit = sdma is not None
+        self.sdma_config = checked_v2_sdma_config(sdma, TRAITS.name)
         super().__init__(group, num_nvl_bytes, comm_stream)
 
     def _init_state(self) -> None:
@@ -872,33 +879,54 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         self.sdma = None
         self.kernel_ptrs = self.buffer_ptrs
         if self.sdma_config.enabled:
+            self._init_sdma()
+
+    def _init_sdma(self) -> None:
+        # every rank has to run the same SDMA kernels, or a receiver waits for flags its peers raise
+        # elsewhere: the ranks agree on the config, and all of them use their queues or none does
+        # (v2_sdma.pools_agreed); an engine is chosen from the KFD nodes of both ends
+        device = torch.cuda.current_device()
+        node, error = None, None
+        try:
             _check(TRAITS.sdma_packets, f"DeepEP v2 has no SDMA path on {TRAITS.name}")
             _check(
                 1 < self.num_ranks <= SDMA_MAX_RANKS,
                 f"DeepEP v2 SDMA takes 2 to {SDMA_MAX_RANKS} ranks (a warp of one block per peer), "
                 f"got {self.num_ranks}",
             )
-            device = torch.cuda.current_device()
-            # an engine is chosen from the KFD nodes of both ends; and every rank has to run the same
-            # SDMA kernels, or a receiver waits for flags its peers raise elsewhere
-            mine = (kfd_node(device), tuple(self.sdma_config))
-            ranks = [None] * self.num_ranks
-            dist.all_gather_object(ranks, mine, group=self.group)
-            _check(
-                all(config == mine[1] for _, config in ranks),
-                "the DeepEP v2 SDMA settings (Buffer's v2_sdma, as (combine, dispatch) chunk rows) "
-                f"differ between ranks: {[config for _, config in ranks]}",
-            )
-            nodes = [node for node, _ in ranks]
-            # queue p serves the p-th peer: the ranks in order, without our own
-            self.sdma = v2_sdma_queues(
-                device, [nodes[p + (p >= self.rank)] for p in range(self.num_ranks - 1)]
-            )
-            queues = torch.tensor(
-                [self.sdma.device_queues], dtype=torch.int64, device=self.buffer_ptrs.device
-            )
-            self.kernel_ptrs = torch.cat([self.buffer_ptrs, queues])
-            assert self.kernel_ptrs.numel() == v2_sdma_table_words(self.num_ranks)
+            node = kfd_node(device)
+        except Exception as e:  # any failure travels in the gather, so no rank leaves the collective
+            error = str(e)
+        ranks = [None] * self.num_ranks
+        mine = (node, tuple(self.sdma_config), self.sdma_explicit, error)
+        dist.all_gather_object(ranks, mine, group=self.group)
+        _check(
+            all(config == ranks[0][1] for _, config, _, _ in ranks),
+            "the DeepEP v2 SDMA settings (Buffer's v2_sdma, as (combine, dispatch) chunk rows) "
+            f"differ between ranks: {[config for _, config, _, _ in ranks]}",
+        )
+        # a config passed on any rank is passed: every rank then raises on a failure, none falls back
+        explicit = any(passed for _, _, passed, _ in ranks)
+        sdma = None
+        if pools_agreed([error for _, _, _, error in ranks], explicit):
+            nodes = [node for node, _, _, _ in ranks]
+            try:
+                # queue p serves the p-th peer: the ranks in order, without our own
+                peers = [nodes[p + (p >= self.rank)] for p in range(self.num_ranks - 1)]
+                sdma = v2_sdma_queues(device, peers)
+            except Exception as e:
+                error = str(e)
+            errors = [None] * self.num_ranks
+            dist.all_gather_object(errors, error, group=self.group)
+            if not pools_agreed(errors, explicit):
+                sdma = None
+        if sdma is None:
+            self.sdma_config = V2SdmaConfig(0, 0)
+            return
+        self.sdma = sdma
+        queues = torch.tensor([sdma.device_queues], dtype=torch.int64, device=self.buffer_ptrs.device)
+        self.kernel_ptrs = torch.cat([self.buffer_ptrs, queues])
+        assert self.kernel_ptrs.numel() == v2_sdma_table_words(self.num_ranks)
 
     @staticmethod
     def _check_not_capturing() -> None:
@@ -931,7 +959,7 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             f"V2 dispatch takes fewer than {TAIL_DONE_BIT} tokens per channel",
         )
         if self.sdma_config.dispatch_chunk_rows:
-            self.sdma.check_stream(launch_stream)
+            self.sdma.order(launch_stream)
             # a landed count covers a source's whole stream to a rank
             _check(
                 args.num_tokens < TAIL_DONE_BIT, f"V2 SDMA dispatch takes fewer than {TAIL_DONE_BIT} tokens"
@@ -980,7 +1008,7 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         chunk_rows = self.sdma_config.combine_chunk_rows
         _, capacity = combine_v2_layout(self.num_nvl_bytes, args.hidden_bytes, args.num_topk, chunk_rows > 0)
         if chunk_rows:
-            self.sdma.check_stream(launch_stream)
+            self.sdma.order(launch_stream)
             # a chunk's rows are one copy of i32 bytes, cut into packets
             _check(
                 chunk_rows * args.hidden_bytes < 2**31 - SDMA_MAX_COPY_BYTES,

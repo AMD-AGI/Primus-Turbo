@@ -133,9 +133,9 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         deepep_use_comm_stream: when False, pin EP kernels to the current stream.
         deepep_num_worst_tokens: ``> 0`` enables worst-case allocation mode.
         deepep_use_cuda_num_tokens_per_expert: keep ``tokens_per_expert`` on device.
-        deepep_v2_sdma: DeepEP ``v2`` peer copies on the SDMA engines (gfx1250,
-            experimental); ``None`` (default) keeps them on the CUs. See
-            ``set_buffer_global_config``.
+        deepep_v2_sdma: DeepEP ``v2`` peer copies on the SDMA engines (gfx1250 and
+            gfx950, experimental); ``None`` (default) takes the architecture's
+            default. See ``set_buffer_global_config``.
         deepep_intranode_backend: the DeepEP version, ``"v1"`` or ``"v2"``; ``None``
             (default) takes this GPU's one. See ``set_buffer_global_config``.
         permute_backend: ``moe_permute`` / ``moe_unpermute`` backend. TURBO (default) is the

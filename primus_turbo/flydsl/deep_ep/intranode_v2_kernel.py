@@ -46,7 +46,7 @@ Ordering is the V1 cheap fence: the heap is uncached, payload stores carry SCOPE
 (``SYS_STORE``), and a warp waits for its own stores before it publishes a count or raises a flag;
 the readers load with ``SYS_LOAD``.
 
-SDMA (``Buffer(v2_sdma=V2SdmaConfig(...))``, for the combine and optionally the dispatch; gfx1250, and
+SDMA (``Buffer(v2_sdma=V2SdmaConfig(...))``, combine and dispatch each by its own switch; gfx1250, and
 gfx950 where V2 itself is opt-in). The rows that go to other ranks move with the SDMA engines instead
 (``sdma.py``), one queue per peer, which warp ``p`` of block 0 drives for the ``p``-th peer; our own rows
 and, in the dispatch, every row's metadata still go through the CUs. The dispatch copies each row to its
