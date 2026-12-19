@@ -18,6 +18,7 @@ from typing import Any, Optional, Tuple
 
 import torch
 
+import primus_turbo.common.envs as envs
 from primus_turbo.common.aiter_utils import (
     check_aiter_version_once,
     raise_aiter_missing,
@@ -476,6 +477,35 @@ def _gfx942_gqa_hd64_bf16_atomic_bwd(
     )
 
 
+def _gfx942_gqa_hd64_strided_call_fits(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    out: torch.Tensor,
+    dq: torch.Tensor,
+    dk: torch.Tensor,
+    dv: torch.Tensor,
+) -> bool:
+    """Whether ``fmha_v3_bwd`` can take q, out, dout and dq as they are (one shared layout with a unit
+    last stride) and dk, dv as they are (one shared layout with a unit last stride).
+
+    Megatron hands Primus-Turbo sbhd tensors as strided bshd views; q, out, dout and dq then share
+    one layout, and dk and dv share another. dq is zeroed before the kernel reads q, out and dout and
+    the gradients are written in place, so dq, dk and dv must own their memory: no zero stride
+    (an expanded tensor) and no storage shared with an input or with each other."""
+    if not (
+        q.stride(-1) == 1
+        and dk.stride(-1) == 1
+        and q.stride() == out.stride() == dout.stride() == dq.stride()
+        and dk.stride() == dv.stride()
+        and 0 not in dq.stride()
+        and 0 not in dk.stride()
+    ):
+        return False
+    storages = [t.untyped_storage().data_ptr() for t in (dq, dk, dv)]
+    inputs = {t.untyped_storage().data_ptr() for t in (q, out, dout)}
+    return len(set(storages)) == 3 and inputs.isdisjoint(storages)
+
+
 def _gfx942_gqa_hd64_bf16_atomic_backward(
     dout: torch.Tensor,
     q: torch.Tensor,
@@ -492,19 +522,38 @@ def _gfx942_gqa_hd64_bf16_atomic_backward(
     rng_state: Optional[torch.Tensor],
 ) -> None:
     """The backward of :func:`_gfx942_gqa_hd64_bf16_atomic_bwd`'s problems on ``fmha_v3_bwd``, written into dq/dk/dv.
-    The kernel reads and writes contiguous bshd; dq starts at zero, since it accumulates into it."""
+    dq starts at zero, since the kernel accumulates into it.
+
+    By default the kernel reads and writes contiguous bshd copies. With
+    ``PRIMUS_TURBO_ATTN_GFX942_GQA_BWD_STRIDED=1`` and strides that fit
+    (:func:`_gfx942_gqa_hd64_strided_call_fits`), it reads q, out and dout and writes dq, dk and dv in
+    place; only k and v are still made contiguous (an eighth of q's size with GPT-OSS's 64 query and 8
+    key/value heads). The same kernels run the same arithmetic: with the aiter this was measured
+    with, dk and dv are bitwise equal, and dq differs only in the order of its bf16 atomic adds, which
+    already varies from run to run (``test_attention_gfx942_gqa_hd64_bwd.py`` checks both on gfx942)."""
     from aiter.ops.mha import fmha_v3_bwd
 
-    qc, kc, vc, oc, doc = (t.contiguous() for t in (q, k, v, out, dout))
-    dq_c = torch.zeros_like(qc)
-    dk_c = dk if dk.is_contiguous() else torch.empty_like(kc)
-    dv_c = dv if dv.is_contiguous() else torch.empty_like(vc)
+    strided = envs.PRIMUS_TURBO_ATTN_GFX942_GQA_BWD_STRIDED and _gfx942_gqa_hd64_strided_call_fits(
+        dout, q, out, dq, dk, dv
+    )
+    # The tensors handed to the kernel, and the buffers it writes.
+    if strided:
+        q_in, out_in, dout_in = q, out, dout
+        # k and v stay contiguous: the layout the strided call was measured and checked with (only
+        # q, out, dout and the gradients were taken off their copies).
+        k_in, v_in = k.contiguous(), v.contiguous()
+        dq_buf, dk_buf, dv_buf = dq.zero_(), dk, dv
+    else:
+        q_in, k_in, v_in, out_in, dout_in = (t.contiguous() for t in (q, k, v, out, dout))
+        dq_buf = torch.zeros_like(q_in)
+        dk_buf = dk if dk.is_contiguous() else torch.empty_like(k_in)
+        dv_buf = dv if dv.is_contiguous() else torch.empty_like(v_in)
     fmha_v3_bwd(
-        doc,
-        qc,
-        kc,
-        vc,
-        oc,
+        dout_in,
+        q_in,
+        k_in,
+        v_in,
+        out_in,
         softmax_lse,
         0.0,
         softmax_scale,
@@ -514,18 +563,19 @@ def _gfx942_gqa_hd64_bf16_atomic_backward(
         False,
         False,
         how_v3_bf16_cvt,
-        dq_c,
-        dk_c,
-        dv_c,
+        dq_buf,
+        dk_buf,
+        dv_buf,
         None,
         rng_state,
         None,
     )
-    dq.copy_(dq_c)
-    if dk_c is not dk:
-        dk.copy_(dk_c)
-    if dv_c is not dv:
-        dv.copy_(dv_c)
+    if dq_buf is not dq:
+        dq.copy_(dq_buf)
+    if dk_buf is not dk:
+        dk.copy_(dk_buf)
+    if dv_buf is not dv:
+        dv.copy_(dv_buf)
 
 
 class AttnBwdAiterBackend(KernelBackend):
