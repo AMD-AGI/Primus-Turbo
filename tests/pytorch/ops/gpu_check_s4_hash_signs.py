@@ -11,11 +11,13 @@
   python3 gpu_check_s4_hash_signs.py --stage det                  (NUMBUG_SCHEME=s4, PRIMUS_TURBO_S4_SIGN=seed|hash,
       PRIMUS_TURBO_FP8_BLOCK_KERNEL=dsv4up PRIMUS_TURBO_FP8_PAD=1 PRIMUS_TURBO_MXFP8_WGRAD_FUSE=0 NUMBUG_COUNT=1)
   python3 gpu_check_s4_hash_signs.py --stage pf                   (NUMBUG_SCHEME unset, NUMBUG_CNEG_HOOK=1)
+  python3 gpu_check_s4_hash_signs.py --stage split [--split-tile 256x128s3]   (NUMBUG_SCHEME unset, NUMBUG_CNEG_HOOK=1)
 
   smoke  tiny shapes: dense dsv4up (1x1 and 2x2 cluster), dsv4s, grouped persistent fwd / dgrad and variable-K wgrad
          hash launches == the Scheme 4 definition where(sigma, -S1(-A), S1(A)) with sigma from the host reference
          (content key + tile hash); the FP8 attention content word == its host reference
-  gate   kernel level, real GPT-OSS / FLUX GEMM shapes (dense fwd / dgrad / wgrad, grouped expert GEMMs), arms plain,
+  gate   kernel level, real GPT-OSS / FLUX GEMM shapes (dense fwd / dgrad / wgrad, grouped expert GEMMs; --sets dsv4s:
+         production shapes on the smaller-tile kernel), arms plain,
          Scheme 1, Scheme 4 seed, Scheme 4 hash:
            determinism: repeat, side stream, input copies, digests compared across processes (--det-only run);
              fraction of tiles whose hash sign flips for a new batch / a perturbed batch / a weight update
@@ -27,6 +29,8 @@
   det    training path (gemm_bias_entry dense fwd + dgrad + wgrad; grouped_gemm_fp8 fwd + backward) under the
          configured sign: the same inputs again in the same step (recompute), after unrelated GEMMs (call order), in
          another step, on another DP rank, from copies -> bitwise compare
+  split  split-output epilogue (dsv4up / dsv4s split) and beta-1 accumulate epilogues under hash: == the unsplit GEMM
+         restricted to each output, == the unfused accumulate reference; repeat / side stream / copies; kernel time
   pf     variable-K wgrad hash with the key words loaded one tile ahead (the default) == at the tile == the definition,
          bit for bit, with more tiles than programs and empty groups; MoE perf also times the at-the-tile form (hash_pf0)
 Prints one `record {json}` per result and PASS / FAIL lines; exits 1 on any FAIL.
@@ -231,7 +235,11 @@ class Grouped:
         self.gq_, self.q_ = grouped_quantize_fp8_with_trans, quantize_fp8_with_trans
         self.gg = importlib.import_module("primus_turbo.pytorch.ops.grouped_gemm_fp8")
 
-    def operands(self, lens_l, N, K, seed, wscale=0.05, outlier=False):
+    def operands(self, lens_l, N, K, seed, wscale=0.05, outlier=False, real=None):
+        """x [T, K], dy [T, N], w [G, N, K] quantized as in grouped_gemm_fp8. real = (true N, true K) of a padded
+        expert GEMM (GPT-OSS: hidden / intermediate 2880 padded to 2944): x / dy / w zero beyond the true sizes and the
+        outputs restricted to them, as in training (fwd T x true N, dgrad T x true K, wgrad true N x true K: the weight
+        row / column copies and the colwise x / dy copies keep their true rows only)."""
         G, T = len(lens_l), sum(lens_l)
         lens = torch.tensor(lens_l, dtype=torch.int64, device="cuda")
         offs = torch.zeros(G + 1, dtype=torch.int64, device="cuda")
@@ -244,6 +252,12 @@ class Grouped:
             dy = dy * outlier_scale(T, gen, 256, 10.0)[:, None]
         x, dy = x.to(BF), dy.to(BF)
         w = (torch.randn(G, N, K, device="cuda", generator=gen) * wscale).to(BF)
+        rN, rK = real or (N, K)
+        if (rN, rK) != (N, K):
+            x[:, rK:] = 0
+            dy[:, rN:] = 0
+            w[:, rN:] = 0
+            w[:, :, rK:] = 0
         R = self.R
 
         def gq(t):
@@ -252,7 +266,13 @@ class Grouped:
         xq, gq2 = gq(x), gq(dy)
         wq = self.q_(w, F8, self.MX, block_size=32, scaling_recipe=R(use_2d_block=True),
                      scaling_recipe_for_trans=R(use_2d_block=True))
-        return dict(lens_l=lens_l, lens=lens, offs=offs, G=G, T=T, N=N, K=K, xq=xq, gq=gq2, wq=wq)
+        if (rN, rK) != (N, K):
+            xq, gq2 = list(xq), list(gq2)
+            xq[2], xq[3] = xq[2][:rK].contiguous(), xq[3][:rK].contiguous()  # colwise x [K, T'] (wgrad RHS)
+            gq2[2], gq2[3] = gq2[2][:rN].contiguous(), gq2[3][:rN].contiguous()  # colwise dy [N, T'] (wgrad LHS)
+            wq = (wq[0][:, :rN].contiguous(), wq[1][:, :rN].contiguous(), wq[2][:, :rK].contiguous(),
+                  wq[3][:, :rK].contiguous())
+        return dict(lens_l=lens_l, lens=lens, offs=offs, G=G, T=T, N=rN, K=rK, Np=N, Kp=K, xq=xq, gq=gq2, wq=wq)
 
     def launch(self, name, nb, fn, alt=True):
         with self.s2.grouped_launch(alt, name, nb):
@@ -518,8 +538,29 @@ def stage_det(quick):
     gw = (torch.randn(len(lens_l), Ng, Kg, device="cuda", generator=gen) * 0.02).to(BF)
     gg = (torch.randn(Tt, Ng, device="cuda", generator=gen) * 0.01).to(BF)
 
+    variant = os.environ.get("PRIMUS_TURBO_FP8_PAD_SPLIT") == "1" or "PRIMUS_TURBO_DSV4UP_SMALLTILE" in os.environ
+    backends = set()
+
     def dense(xx, ww, gg_):
-        return gbe.mxfp8_linear_fwd_bwd(xx, ww, gg_)
+        if not variant:
+            return gbe.mxfp8_linear_fwd_bwd(xx, ww, gg_)
+        # split epilogue / dsv4s: gemm_bias_entry's path (gemm_fp8 autograd, its config) without its check that every
+        # call ran on plain dsv4up; the backends hit are recorded and checked below
+        gbe._check_env()
+        n0 = len(s2.LOG["calls"])
+        s2.LOG["on"] = True
+        try:
+            xa = xx.detach().clone().requires_grad_(True)
+            wa = torch.nn.Parameter(ww.detach().clone())
+            y = gbe.gemm_fp8(xa, wa, trans_a=False, trans_b=True, out_dtype=None, config=gbe.CONFIG)
+            y.backward(gg_)
+        finally:
+            s2.LOG["on"] = False
+        calls = s2.LOG["calls"][n0:]
+        if [c["type"] for c in calls] != ["fwd", "dgrad", "wgrad"] or not all(c.get("tile") for c in calls):
+            raise RuntimeError(f"det: expected Scheme 4 fwd / dgrad / wgrad dense GEMMs, ran {calls}")
+        backends.update(c["backend"] for c in calls)
+        return y.detach(), xa.grad.detach(), wa.grad.detach()
 
     def grouped(xx, ww, gg_):
         xa = xx.detach().clone().requires_grad_(True)
@@ -577,19 +618,65 @@ def stage_det(quick):
         rec(stage="det", mode=mode, case=label, differing=d, numel=tot)
         verdict(f"det [{mode}] {label}: bitwise identical", all(v == 0 for v in d.values()),
                 "" if all(v == 0 for v in d.values()) else str(d))
+    if variant:
+        want = [w for w, on in (("_split", os.environ.get("PRIMUS_TURBO_FP8_PAD_SPLIT") == "1"),
+                                ("dsv4s", "PRIMUS_TURBO_DSV4UP_SMALLTILE" in os.environ)) if on]
+        rec(stage="det", mode=mode, dense_backends=sorted(backends))
+        verdict(f"det [{mode}] variant backends {sorted(backends)}", all(any(w in b for b in backends) for w in want))
 
 
 # ----------------------------------------------------------------------------------------------- kernel-level gate
-DENSE_SETS = {  # (label, M, N, K, role): GPT-OSS 20B dense GEMMs at MBS 3 x 8192 tokens on the padded path (hidden
-    # 2880 -> 3072), FLUX.1 GEMMs at 8192 tokens
+DENSE_SETS = {  # (label, M, N, K, role[, dsv4s tile]): GPT-OSS 20B dense GEMMs at MBS 3 x 8192 tokens on the padded
+    # path (hidden 2880 -> 3072); FLUX.1 MXFP8 dense GEMMs of one training step (the 18 distinct shapes of the step-1 call
+    # census: double-stream blocks at 4096 tokens per stream, single-stream blocks at 8192 tokens)
     "gptoss": [("gptoss qkv fwd", 24576, 5120, 3072, "fwd"), ("gptoss qkv dgrad", 24576, 3072, 5120, "dgrad"),
                ("gptoss qkv wgrad", 5120, 3072, 24576, "wgrad"), ("gptoss proj fwd", 24576, 3072, 4096, "fwd"),
                ("gptoss proj dgrad", 24576, 4096, 3072, "dgrad"), ("gptoss proj wgrad", 3072, 4096, 24576, "wgrad")],
-    "flux": [("flux lin1 fwd", 8192, 21504, 3072, "fwd"), ("flux lin1 dgrad", 8192, 3072, 21504, "dgrad"),
-             ("flux lin1 wgrad", 21504, 3072, 8192, "wgrad"), ("flux mlp0 fwd", 8192, 12288, 3072, "fwd"),
-             ("flux mlp2 fwd", 8192, 3072, 12288, "fwd")],
+    "flux": [("flux dbl qkv fwd", 4096, 9216, 3072, "fwd"), ("flux dbl proj fwd", 4096, 3072, 3072, "fwd"),
+             ("flux dbl mlp0 fwd", 4096, 12288, 3072, "fwd"), ("flux dbl mlp2 fwd", 4096, 3072, 12288, "fwd"),
+             ("flux sgl lin1 fwd", 8192, 21504, 3072, "fwd"), ("flux sgl lin2 fwd", 8192, 3072, 15360, "fwd"),
+             ("flux dbl qkv dgrad", 4096, 3072, 9216, "dgrad"), ("flux dbl proj dgrad", 4096, 3072, 3072, "dgrad"),
+             ("flux dbl mlp0 dgrad", 4096, 3072, 12288, "dgrad"), ("flux dbl mlp2 dgrad", 4096, 12288, 3072, "dgrad"),
+             ("flux sgl lin1 dgrad", 8192, 3072, 21504, "dgrad"), ("flux sgl lin2 dgrad", 8192, 15360, 3072, "dgrad"),
+             ("flux dbl qkv wgrad", 9216, 3072, 4096, "wgrad"), ("flux dbl proj wgrad", 3072, 3072, 4096, "wgrad"),
+             ("flux dbl mlp0 wgrad", 12288, 3072, 4096, "wgrad"), ("flux dbl mlp2 wgrad", 3072, 12288, 4096, "wgrad"),
+             ("flux sgl lin1 wgrad", 21504, 3072, 8192, "wgrad"), ("flux sgl lin2 wgrad", 3072, 15360, 8192, "wgrad")],
+    "flux5": [("flux lin1 fwd", 8192, 21504, 3072, "fwd"), ("flux lin1 dgrad", 8192, 3072, 21504, "dgrad"),
+              ("flux lin1 wgrad", 21504, 3072, 8192, "wgrad"), ("flux mlp0 fwd", 8192, 12288, 3072, "fwd"),
+              ("flux mlp2 fwd", 8192, 3072, 12288, "fwd")],  # the first gate's FLUX set (mlp0 / mlp2 at 8192 tokens)
+    # dsv4s (PRIMUS_TURBO_DSV4UP_SMALLTILE; not selected by the shipping GPT-OSS / FLUX configs): production shapes
+    # assigned to the smaller-tile kernel by this run only (run alone: --sets dsv4s)
+    "dsv4s": [("dsv4s gptoss qkv fwd", 24576, 5120, 3072, "fwd", "256x128s3"),
+              ("dsv4s gptoss qkv dgrad", 24576, 3072, 5120, "dgrad", "256x128s3"),
+              ("dsv4s gptoss qkv wgrad", 5120, 3072, 24576, "wgrad", "256x128s3"),
+              ("dsv4s gptoss proj fwd", 24576, 3072, 4096, "fwd", "128x256s3"),
+              ("dsv4s gptoss proj dgrad", 24576, 4096, 3072, "dgrad", "128x256s3"),
+              ("dsv4s gptoss proj wgrad", 3072, 4096, 24576, "wgrad", "128x256s3"),
+              ("dsv4s flux dbl proj fwd", 4096, 3072, 3072, "fwd", "256x128s3"),
+              ("dsv4s flux sgl lin1 fwd", 8192, 21504, 3072, "fwd", "128x256s3"),
+              ("dsv4s flux sgl lin2 dgrad", 8192, 15360, 3072, "dgrad", "256x128s3")],
 }
-MOE_SETS = [("gptoss moe fc1", 5760, 2944), ("gptoss moe fc2", 2944, 2944)]  # 32 experts, top-4 of 24576 tokens
+# split-output epilogue (gemm_nt_split; PRIMUS_TURBO_FP8_PAD_SPLIT=1 / lm_head_fp8, not on in the shipping configs):
+# the GPT-OSS padded GEMMs whose output padding lies along one dim, (label, M, N, K, role, axis, true size); columns /
+# rows [0, s0) (s0 = 2560, the largest multiple of 512 <= 2880) go to out0, the rest to out1. Zero padding as in
+# gemm_fp8_pad (B rows >= 2880 of the qkv GEMMs, A rows >= 2880 of the proj wgrad).
+SPLIT_SETS = [("gptoss qkv dgrad split", 24576, 3072, 5120, "dgrad", "n", 2880),
+              ("gptoss qkv wgrad split", 5120, 3072, 24576, "wgrad", "n", 2880),
+              ("gptoss proj wgrad split", 3072, 4096, 24576, "wgrad", "m", 2880)]
+
+
+def set_smalltile(spec):
+    """PRIMUS_TURBO_DSV4UP_SMALLTILE for this process (before the first dense launch; envs caches its first read)."""
+    import primus_turbo.common.envs as envs
+
+    os.environ["PRIMUS_TURBO_DSV4UP_SMALLTILE"] = spec
+    getattr(envs, "_cache", {}).pop("PRIMUS_TURBO_DSV4UP_SMALLTILE", None)
+    log(f"PRIMUS_TURBO_DSV4UP_SMALLTILE={spec}")
+# (label, padded N, padded K, (true N, true K)): GPT-OSS 20B expert GEMMs, 32 experts, top-4 of 24576 tokens; kernel
+# shapes of the step census (fc1 fwd T x 5760 K 2944, fc1 dgrad T x 2880 K 5760, fc2 fwd / dgrad T x 2880 K 2944, wgrad
+# 5760 x 2880 / 2880 x 2880). moe_pad: the first gate's form (random padding, 2944-wide outputs).
+MOE_SETS = {"moe": [("gptoss moe fc1", 5760, 2944, (5760, 2880)), ("gptoss moe fc2", 2944, 2944, (2880, 2880))],
+            "moe_pad": [("gptoss moe fc1", 5760, 2944, None), ("gptoss moe fc2", 2944, 2944, None)]}
 ARMS = ("plain", "s1", "seed", "hash")
 PERF_ONLY = [False, 7, 20]  # --perf-only, rounds, reps
 
@@ -689,8 +776,10 @@ def gate_dense(D, s2, label, M, N, K, role, draws, n_out, repeats, perf, det_onl
         bd = s2._deq(b_, s2.unpack_scales(pb, N, K))
         return ad @ bd.T
 
+    s1fn = D.s1 if kname.startswith("dsv4s") else D.s1k  # dsv4s: producer-signed Scheme 1 only (host pre-sign)
+
     def call(arm, a, pa, b_, pb, c=None):
-        return (D.plain(a, b_, pa, pb) if arm == "plain" else D.s1k(a, b_, pa, pb) if arm == "s1"
+        return (D.plain(a, b_, pa, pb) if arm == "plain" else s1fn(a, b_, pa, pb) if arm == "s1"
                 else D.s4(a, b_, pa, pb, arm, role=role, c=c))
 
     def tile_bias(out, ex):  # per program tile bias (sampled rows), / rms(exact)
@@ -804,7 +893,8 @@ def gate_dense(D, s2, label, M, N, K, role, draws, n_out, repeats, perf, det_onl
             p = perf_arms({arm: (lambda arm=arm: call(arm, a, pa, b_, pb)) for arm in ARMS})
             rec(stage="gate_perf", shape=label, kernel=kname, M=M, N=N, K=K, us=p,
                 hash_vs_seed_pct=100.0 * (p["hash"] / p["seed"] - 1), seed_vs_s1_pct=100.0 * (p["seed"] / p["s1"] - 1),
-                hash_vs_s1_pct=100.0 * (p["hash"] / p["s1"] - 1))
+                hash_vs_s1_pct=100.0 * (p["hash"] / p["s1"] - 1), hash_vs_plain_pct=100.0 * (p["hash"] / p["plain"] - 1),
+                seed_vs_plain_pct=100.0 * (p["seed"] / p["plain"] - 1))
         del outs, ex, a, b_, pa, pb, el
     bs = balance_stats(torch.cat(sgs), coords.repeat(len(sgs), 1), ("tm", "tn"))
     rec(stage="gate_bias", shape=label, kernel=kname, M=M, N=N, K=K, draws=draws, outlier_draws=n_out,
@@ -828,13 +918,13 @@ def moe_lens(seed, G=32, T=98304):
     return [int(x) for x in lens]
 
 
-def gate_moe(Gp, s2, label, N, K, draws, n_out, repeats, perf, det_only, si):
+def gate_moe(Gp, s2, label, N, K, real, draws, n_out, repeats, perf, det_only, si):
     lens = moe_lens(500 + si)
     b = {(gt, arm): [] for gt in ("fwd", "dgrad", "wgrad") for arm in ARMS}
     sgs = {gt: [] for gt in ("fwd", "dgrad", "wgrad")}
     coords = {}
     if PERF_ONLY[0]:
-        o = Gp.operands(lens, N, K, 7000 + 100 * si, wscale=0.02)
+        o = Gp.operands(lens, N, K, 7000 + 100 * si, wscale=0.02, real=real)
         s2.set_iteration(3000)
         s2.set_dseed(s2.dseed_value(3000))
         for gt in ("fwd", "dgrad", "wgrad"):
@@ -867,7 +957,7 @@ def gate_moe(Gp, s2, label, N, K, draws, n_out, repeats, perf, det_only, si):
                 f"  hash vs plain {100.0 * (p['hash'] / p['plain'] - 1):+.2f}%")
         return
     for d in range(1 if det_only else draws):
-        o = Gp.operands(lens, N, K, 7000 + 100 * si + d, wscale=0.02, outlier=d >= draws - n_out)
+        o = Gp.operands(lens, N, K, 7000 + 100 * si + d, wscale=0.02, outlier=d >= draws - n_out, real=real)
         s2.set_iteration(3000 + d)
         s2.set_dseed(s2.dseed_value(3000 + d))
         for gt in ("fwd", "dgrad", "wgrad"):
@@ -893,10 +983,13 @@ def gate_moe(Gp, s2, label, N, K, draws, n_out, repeats, perf, det_only, si):
                 Gp.c = getattr(Gp, "c", 7000) + 1
                 c0 = Gp.c
                 o_seed = call("seed", c=c0)
+                oc = {k: (tuple(t.clone() if torch.is_tensor(t) else t for t in v) if isinstance(v, (tuple, list))
+                          else v.clone() if torch.is_tensor(v) else v) for k, v in o.items()}  # copies, other addresses
                 r = dict(stage="gate_det", shape=f"{label} {gt}", kernel=kname, lens_minmax=[min(lens), max(lens)],
                          hash_vs_definition=ndiff(outs["hash"], torch.where(el, negbits(sn), outs["s1"])),
                          hash_repeat=ndiff(outs["hash"], call("hash")),
                          hash_side_stream=ndiff(outs["hash"], side_stream(lambda: call("hash"))),
+                         hash_copies=ndiff(outs["hash"], Gp.run(oc, gt, "hash")),
                          seed_repeat_next_call=ndiff(o_seed, call("seed")),
                          seed_same_call_same_step=ndiff(o_seed, call("seed", c=c0)),
                          numel=outs["hash"].numel(), digest_hash=digest(outs["hash"]), digest_s1=digest(outs["s1"]),
@@ -904,9 +997,9 @@ def gate_moe(Gp, s2, label, N, K, draws, n_out, repeats, perf, det_only, si):
                 torch.cuda.synchronize()
                 rec(**r)
                 ok = (r["hash_vs_definition"] == 0 and r["hash_repeat"] == 0 and r["hash_side_stream"] == 0
-                      and r["seed_same_call_same_step"] == 0)
+                      and r["hash_copies"] == 0 and r["seed_same_call_same_step"] == 0)
                 verdict(f"gate det {label} {gt} ({kname})", ok, "" if ok else json.dumps(r, default=float))
-                del sn, el, o_seed
+                del sn, el, o_seed, oc
                 if not det_only:
                     seed_calls = []
                     for rr in range(repeats):
@@ -958,10 +1051,131 @@ def moe_bias(out, gt, ex):
     return bias_of(out, idx, x)
 
 
+def stage_split(args):
+    """split-output epilogue (_gemm_nt_split_raw: dsv4up_gemm_split, or dsv4s_gemm_split with --split-tile) and the
+    beta-1 accumulate epilogues under the hash sign, on SPLIT_SETS: each output == the unsplit GEMM restricted to it
+    (plain, seed at the same call, hash), unsplit hash == the Scheme 4 definition, split hash repeat (the recompute
+    pattern) / side stream / input copies, accumulate mode 1 (and mode 2 on dsv4up) unsplit and split == the
+    unfused reference (product, then acc_add_), kernel time per arm."""
+    from primus_turbo.pytorch.ops import scheme2 as s2
+
+    assert s2.SCHEME == "" and s2.GRAN == "tile", (s2.SCHEME, s2.GRAN)
+    tile = args.split_tile
+    if tile:
+        set_smalltile(",".join(f"{x[1]}x{x[2]}x{x[3]}{acc}:{tile}" for x in SPLIT_SETS for acc in ("", "a")))
+    D = Dense()
+    g = D.g
+    gen = torch.Generator(device="cuda").manual_seed(2024)
+    for si, (label, M, N, K, role, axis, size) in enumerate(SPLIT_SETS):
+        log(f"split {label}")
+        s0 = size // 512 * 512
+        A = torch.randn(M, K, device="cuda", generator=gen)
+        B = torch.randn(N, K, device="cuda", generator=gen) * 0.02
+        if axis == "n":
+            B[size:] = 0
+        else:
+            A[size:] = 0
+        a, pa = D.quant(A.to(BF))
+        b_, pb = D.quant(B.to(BF))
+        del A, B
+        kname = dense_geom(D.gk, g, M, N, K)[3]
+        if tile and kname != "dsv4s_" + tile:
+            raise SystemExit(f"{label}: launches {kname}, expected dsv4s_{tile}")
+        s2.set_iteration(3000)
+        s2.set_dseed(s2.dseed_value(3000))
+
+        def nbf(arm, c):
+            return None if arm == "plain" else s2.dense_nb(c, K, 0, True, ts=True, dev=a.device, sign=arm, role=role)
+
+        def launch(fn, nb):
+            s2.CNEG_NOW = nb is not None
+            try:
+                with s2.raw():
+                    return fn(nb)
+            finally:
+                s2.CNEG_NOW = False
+
+        def full(arm, c=0, C=None, mode=1, odt=BF, ops=None):
+            a_, pa_, b2, pb2 = ops or (a, pa, b_, pb)
+            out = None if C is None else C.clone()
+            acc = False if C is None else (2 if mode == 2 else True)
+            return launch(lambda nb: g._gemm_nt_raw(a_, b2, pa_, pb2, odt, out=out, accumulate=acc, nb=nb), nbf(arm, c))
+
+        def parts(t):
+            return (t[:, :s0], t[:, s0:]) if axis == "n" else (t[:s0], t[s0:])
+
+        def split(arm, c=0, C=None, mode=1, ops=None):
+            """as gemm_fp8_pad._gemm_into: out0 = the first s0 columns / rows of the destination (row stride = the true
+            size), out1 = a separate tail buffer (the padded remainder)."""
+            a_, pa_, b2, pb2 = ops or (a, pa, b_, pb)
+            if axis == "n":
+                dst = torch.empty((M, size), dtype=BF, device="cuda") if C is None else C[:, :size].clone()
+                o0 = dst[:, :s0]
+                o1 = torch.empty((M, N - s0), dtype=BF, device="cuda") if C is None else C[:, s0:].clone()
+            else:
+                dst = torch.empty((size, N), dtype=BF, device="cuda") if C is None else C[:size].clone()
+                o0 = dst[:s0]
+                o1 = torch.empty((M - s0, N), dtype=BF, device="cuda") if C is None else C[s0:].clone()
+            acc = False if C is None else (2 if mode == 2 else True)
+            launch(lambda nb: g._gemm_nt_split_raw(a_, b2, pa_, pb2, o0, o1, axis, accumulate=acc, nb=nb), nbf(arm, c))
+            return o0, o1
+
+        def nd2(x, y):
+            d = [ndiff(x[0], y[0]), ndiff(x[1], y[1])]
+            return -1 if -1 in d else sum(d)
+
+        r = dict(stage="split", shape=label, kernel=kname + "_split", M=M, N=N, K=K, axis=axis, s0=s0, true_size=size)
+        f = {arm: full(arm, 9001) for arm in ("plain", "seed", "hash")}
+        for arm in ("plain", "seed", "hash"):
+            r[f"{arm}_split_vs_unsplit"] = nd2(split(arm, 9001), parts(f[arm]))
+        sp, sn = D.s1(a, b_, pa, pb), D.s1(neg8(a), b_, pa, pb)
+        sg, el, _ = dense_sigma_ref(s2, D.gk, g, a, b_, pa, pb, role)
+        r["hash_unsplit_vs_definition"] = ndiff(f["hash"], torch.where(el, negbits(sn), sp))
+        r["hash_tiles"], r["hash_neg_tiles"] = sg.numel(), int(sg.sum())
+        del sp, sn, el
+        hs = split("hash", 9002)
+        r["hash_split_repeat"] = nd2(split("hash", 9003), hs)
+        r["hash_split_side_stream"] = nd2(side_stream(lambda: split("hash", 9004)), hs)
+        r["hash_split_copies"] = nd2(split("hash", 9005, ops=(a.clone(), pa.clone(), b_.clone(), pb.clone())), hs)
+        r["seed_split_next_call"] = nd2(split("seed", 9006), split("seed", 9001))
+        C0 = (torch.randn(M, N, device="cuda", generator=gen) * 0.1).to(BF)
+        modes = (1,) if kname.startswith("dsv4s") else (1, 2)  # dsv4s has no accumulate=2 epilogue
+        for mode in modes:
+            try:
+                prod = full("hash", 9001, odt=torch.float32 if mode == 1 else BF)
+                ref = s2.acc_add_(C0.clone(), prod, mode)
+                r[f"acc{mode}_hash_unsplit_vs_reference"] = ndiff(full("hash", 9001, C=C0, mode=mode), ref)
+                r[f"acc{mode}_hash_split_vs_reference"] = nd2(split("hash", 9001, C=C0, mode=mode), parts(ref))
+                del prod, ref
+            except Exception as e:  # noqa: BLE001  (recorded as a FAIL, the other checks go on)
+                r[f"acc{mode}_error"] = f"{type(e).__name__}: {e}"[:300]
+        torch.cuda.synchronize()
+        if not args.no_perf:
+            p = perf_arms({"plain": lambda: split("plain"), "seed": lambda: split("seed", 9001),
+                           "hash": lambda: split("hash"), "hash_unsplit": lambda: full("hash")},
+                          args.perf_rounds, args.perf_reps)
+            r["us"] = p
+            r["hash_vs_seed_pct"] = 100.0 * (p["hash"] / p["seed"] - 1)
+            r["hash_vs_plain_pct"] = 100.0 * (p["hash"] / p["plain"] - 1)
+            r["seed_vs_plain_pct"] = 100.0 * (p["seed"] / p["plain"] - 1)
+        rec(**r)
+        keys = [k for k in r if k.endswith(("_vs_unsplit", "_vs_definition", "_repeat", "_side_stream", "_copies",
+                                             "_vs_reference"))]
+        ok = all(r[k] == 0 for k in keys) and not any(k.endswith("_error") for k in r) and r["seed_split_next_call"] > 0
+        verdict(f"split {label} ({kname}_split)", ok, "" if ok else json.dumps(r, default=float))
+        del a, b_, pa, pb, f, hs, C0
+        torch.cuda.empty_cache()
+
+
 def stage_gate(args):
     from primus_turbo.pytorch.ops import scheme2 as s2
 
     assert s2.SCHEME == "" and s2.GRAN == "tile", (s2.SCHEME, s2.GRAN)
+    sets = args.sets.split(",")
+    if "dsv4s" in sets:
+        if sets != ["dsv4s"]:
+            raise SystemExit("--sets dsv4s runs alone (it assigns production shapes to dsv4s for the whole process)")
+        set_smalltile(",".join(f"{x[1]}x{x[2]}x{x[3]}:{x[5]}" for x in DENSE_SETS["dsv4s"]))
     D = Dense()
     if args.warm:  # unrelated GEMMs first (cross-process check: other call counter, allocator state)
         for _ in range(args.warm):
@@ -969,13 +1183,12 @@ def stage_gate(args):
             D.s4(a, a, pa, pa, "seed")
             D.s4(a, a, pa, pa, "hash")
         del a, pa
-    sets = args.sets.split(",")
     jobs = []
     for nm in sets:
         if nm in DENSE_SETS:
             jobs += [("dense", x) for x in DENSE_SETS[nm]]
-        elif nm == "moe":
-            jobs += [("moe", x) for x in MOE_SETS]
+        elif nm in MOE_SETS:
+            jobs += [("moe", x) for x in MOE_SETS[nm]]
         else:
             raise SystemExit(f"unknown set {nm}")
     order = list(enumerate(jobs))
@@ -985,20 +1198,24 @@ def stage_gate(args):
     for si, (kind, x) in order:
         log(f"gate {kind} {x[0]}")
         if kind == "dense":
-            label, M, N, K, role = x
+            label, M, N, K, role = x[:5]
+            if len(x) > 5:
+                kn = dense_geom(D.gk, D.g, M, N, K)[3]
+                if kn != "dsv4s_" + x[5]:
+                    raise SystemExit(f"{label}: launches {kn}, expected dsv4s_{x[5]}")
             gate_dense(D, s2, label, M, N, K, role, args.draws, args.outlier_draws, args.repeats, not args.no_perf,
                        args.det_only, si)
         else:
             Gp = Gp or Grouped()
-            label, N, K = x
-            gate_moe(Gp, s2, label, N, K, max(2, args.draws // 2), max(1, args.outlier_draws // 2), args.repeats,
+            label, N, K, real = x
+            gate_moe(Gp, s2, label, N, K, real, max(2, args.draws // 2), max(1, args.outlier_draws // 2), args.repeats,
                      not args.no_perf, args.det_only, si)
         torch.cuda.empty_cache()
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", required=True, choices=["smoke", "det", "gate", "pf"])
+    ap.add_argument("--stage", required=True, choices=["smoke", "det", "gate", "pf", "split"])
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--sets", default="gptoss,flux,moe", help="gate: gptoss,flux,moe")
     ap.add_argument("--draws", type=int, default=12, help="gate: random operand draws per dense shape (MoE: half)")
@@ -1011,6 +1228,7 @@ def main():
     ap.add_argument("--perf-only", action="store_true", help="gate: kernel time per arm only (draw-0 operands)")
     ap.add_argument("--perf-rounds", type=int, default=7)
     ap.add_argument("--perf-reps", type=int, default=20)
+    ap.add_argument("--split-tile", default="", help="split: run SPLIT_SETS on this dsv4s tile (default dsv4up)")
     args = ap.parse_args()
     PERF_ONLY[:] = [args.perf_only, args.perf_rounds, args.perf_reps]
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -1019,6 +1237,8 @@ def main():
         f"args={vars(args)}")
     if args.stage == "gate":
         stage_gate(args)
+    elif args.stage == "split":
+        stage_split(args)
     else:
         dict(smoke=stage_smoke, det=stage_det, pf=stage_pf)[args.stage](args.quick)
     log(f"DONE stage {args.stage}: {'FAIL ' + str(FAILS) if FAILS else 'PASS'}")
