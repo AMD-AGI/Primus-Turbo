@@ -4,16 +4,13 @@
 # See LICENSE for license information.
 ###############################################################################
 
+from enum import Enum
 from functools import lru_cache
 from itertools import cycle
 from typing import Any, Callable, List, Optional, Tuple
 
 import torch
 import torch.distributed.distributed_c10d as c10d
-from torch.distributed._symmetric_memory import (
-    _check_and_verify_fp8_all_gather_scale_mode,
-    _ScaleMode,
-)
 
 from primus_turbo.pytorch.core.pyhip_runtime_wrapper import (
     HIPRuntimeLibrary,
@@ -23,6 +20,38 @@ from primus_turbo.pytorch.core.pyhip_runtime_wrapper import (
 from primus_turbo.pytorch.core.symm_mem import get_symm_mem_workspace
 
 from .common_ops import put_signal_rel_sys, wait_signal_acq_sys
+
+
+# How A's scale is laid out for the fp8 all-gather matmul, and how to tell from the shapes. Adapted from
+# PyTorch 2.10's private torch.distributed._symmetric_memory._ScaleMode and
+# _check_and_verify_fp8_all_gather_scale_mode (BSD-3-Clause): newer torch changed that helper's
+# signature (a required scaling_type), so Primus-Turbo keeps its own.
+class _ScaleMode(Enum):
+    UNSCALED = "unscaled"
+    TENSOR_WISE = "tensor-wise"
+    ROW_WISE_SHARDED = "row-wise-sharded"
+    ROW_WISE_REPLICATED = "row-wise-replicated"
+
+
+def _fp8_all_gather_scale_mode(
+    shard: torch.Tensor, scale: Optional[torch.Tensor], gather_dim: int, group_size: int
+) -> _ScaleMode:
+    full_shape = list(shard.shape)
+    full_shape[gather_dim] *= group_size
+
+    if scale is None:
+        return _ScaleMode.UNSCALED
+    elif scale.shape[:-1] == shard.shape[:-1] and scale.shape[-1] == 1:
+        # Row-wise scaling. When the last dim of both the shard and the scale is one, a replicated
+        # tensor-wise scale and a sharded row-wise one look alike: treated as row-wise, to be safe.
+        return _ScaleMode.ROW_WISE_SHARDED
+    elif scale.numel() == 1:
+        return _ScaleMode.TENSOR_WISE
+    elif list(scale.shape[:-1]) == full_shape[:-1]:
+        return _ScaleMode.ROW_WISE_REPLICATED
+    raise ValueError(
+        f"Invalid scale shape for fp8 all-gather (shard shape: {shard.shape}, scale shape: {scale.shape})"
+    )
 
 
 @lru_cache
@@ -363,7 +392,7 @@ def _fused_all_gather_matmul_impl(
             for B, out_dtype in zip(Bs, out_dtypes)
         ]
 
-    scale_mode = _check_and_verify_fp8_all_gather_scale_mode(
+    scale_mode = _fp8_all_gather_scale_mode(
         shard=A_shard, scale=A_scale, gather_dim=gather_dim, group_size=group.size()
     )
 
