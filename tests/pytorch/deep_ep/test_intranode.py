@@ -56,9 +56,12 @@ from tests.pytorch.ref.deep_ep_ref import (
 pytestmark = pytest.mark.gfx1250
 
 # gfx1250 runs v2 and, for the tests, the FlyDSL port of v1 (the C++ DeepEP is not loaded there);
-# every other GPU runs the C++ v1, and v2 when asked for (a VGPR copy instead of TDM)
+# every other GPU runs the C++ v1, and v2 when asked for (a VGPR copy instead of TDM). v2 is tested on
+# gfx950 and gfx1250 only, so its tests skip elsewhere (gfx942)
 GFX1250_VERSIONS = ["v1", "v2"]
-VERSIONS = GFX1250_VERSIONS if IS_GFX1250 else ["v1", "v2"]
+V2_TESTED = flydsl_arch.TRAITS.name in ("gfx950", "gfx1250")
+VERSIONS = ["v1", "v2"] if V2_TESTED else ["v1"]
+needs_v2 = unittest.skipUnless(V2_TESTED, "DeepEP v2 is tested on gfx950 and gfx1250 only")
 
 
 @functools.lru_cache(maxsize=None)
@@ -407,6 +410,7 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         for buffer in (cus, sdma):
             buffer.destroy()
 
+    @needs_v2
     @skip_if_lt_x_gpu(2)
     def test_v2_sdma_default_and_switches(self):
         """Without ``v2_sdma`` a V2 buffer takes its architecture's default (both operations on SDMA on
@@ -527,6 +531,7 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         self._check_round_trip(buffer)
         dist.barrier()
 
+    @needs_v2
     @skip_if_lt_x_gpu(2)
     def test_v2_channels_of_many_tiles(self):
         """A channel of more tokens than one tile of the v2 dispatch waits for the tails before it copies
@@ -540,6 +545,7 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
             pt.deep_ep.Buffer.set_num_sms(num_sms)
         dist.barrier()
 
+    @needs_v2
     @skip_if_lt_x_gpu(2)
     def test_v2_refuses_graph_capture(self):
         """A replay would rerun a call's host-side epochs: v2 dispatch and combine raise under
@@ -556,6 +562,7 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         self._check_round_trip(buffer)
         dist.barrier()
 
+    @needs_v2
     @skip_if_lt_x_gpu(2)
     def test_moe_ops_size_the_v2_buffer(self):
         """moe_dispatch / moe_combine on v2 through init_buffer: the buffer is sized from the
@@ -593,6 +600,7 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         assert sizes[1] > sizes[0], sizes
         dist.barrier()
 
+    @needs_v2
     @skip_if_lt_x_gpu(2)
     def test_moe_ops_v2_buffer_with_uneven_tokens(self):
         """moe_dispatch / moe_combine on v2 with a different number of tokens on every rank: the
