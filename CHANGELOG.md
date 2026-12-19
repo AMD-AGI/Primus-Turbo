@@ -103,6 +103,17 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   expert with no tokens) no longer shifts the weights of the groups after it. The forward and the
   input gradient of every later group used the previous group's weights; the weight gradient and
   the JAX hipBLASLt backend were not affected.
+- FlyDSL 0.5 launches through cached `flyc.compile` objects (`launch_cache.run_autotuned` / `run_jit`): the
+  QKV RoPE forward and backward, the pooled SwiGLU, the BF16 MegaMoE dispatch GEMM, dispatch prologue and
+  combine, and the MXFP8 MegaMoE colwise quant / requant, SwiGLU backward and gate reduce. FlyDSL 0.5 traces a
+  `@flyc.jit` launcher on every direct call (an autotuner's call included): on MI355X the RoPE took 9 / 18 ms
+  of host time per forward / backward call, which made the MLPerf Llama 2 70B LoRA and Llama 3.1 8B recipes
+  1.6-3.4x slower to train, and a BF16 / MXFP8 MegaMoE step (8 ranks, 4096 tokens) took 5.6 s / 250 ms of
+  host time; now 9.8 / 9.3 ms. Outputs are bitwise unchanged ([#847](https://github.com/AMD-AGI/Primus-Turbo/pull/847)).
+- BF16 MegaMoE on MI355X: with FlyDSL 0.5 the first call no longer fails with "'fly.inttoptr' op result #0
+  type from a different MLIRContext than this operation": the dispatch GEMM builds its row-index pointer type
+  in the trace's MLIR context, since its kernel builder is cached across traces and FlyDSL 0.5 traces every
+  launch and every tuning config in a fresh context ([#847](https://github.com/AMD-AGI/Primus-Turbo/pull/847)).
 
 ### Compatibility
 
