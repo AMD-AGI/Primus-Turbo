@@ -125,10 +125,10 @@ c = turbo.ops.gemm_fp8(a, b, trans_b=True, config=config)  # a [M, K], b [N, K]
 
 | Field | Default | Meaning |
 |---|---|---|
-| `dgrad_format`, `wgrad_format` | `None` | `None`: the backward runs in the forward's format. `Format.E2M1_X2`: MXFP4, with the recipe of the forward's granularity; only `MX_BLOCKWISE` has one for now. Both must be equal, and `format=HYBRID` is refused (its E5M2 gradients would be ignored). |
+| `dgrad_format`, `wgrad_format` | `None` | `None`: the backward runs in the forward's format. `Format.E2M1_X2`: MXFP4, with the recipe of the forward's granularity; `MX_BLOCKWISE` (this section) and `TENSORWISE` (an FP8 forward, backward on the 16-point Hadamard: see [supported ops](../supported_ops.md)) have one for now. Both must be equal, and `format=HYBRID` is refused (its E5M2 gradients would be ignored). |
 | `fp4_backward` | `None` | The `Float4QuantConfig` of the MXFP4 backward: gradient stochastic rounding, scale rounding, preshuffle and `default_backend`. Only with an `E2M1_X2` backward format. |
 
-The MXFP4 recipe follows the forward granularity, and only `MX_BLOCKWISE` has one for now. There the
+The MXFP4 recipe follows the forward granularity; this section is `MX_BLOCKWISE`. There the
 backward is `gemm_fp4`'s own: the same recipes (RHT on the activation's columns, 2-D weight blocks, the
 gradient's stochastic rounding) and the same kernels, so the gradients are `gemm_fp4`'s bytes. The forward
 quantizes each operand once into an MXFP8 row copy for the GEMM and an MXFP4 column copy, and only the
