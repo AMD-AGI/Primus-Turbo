@@ -130,8 +130,15 @@ def test_config_accepts_the_fp4_backward():
 @pytest.mark.parametrize(
     "kwargs, match",
     [
-        # E2M1_X2 only with MX_BLOCKWISE
-        (dict(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2), "MX_BLOCKWISE"),
+        # E2M1_X2 only with MX_BLOCKWISE or TENSORWISE (ROWWISE has no MXFP4 recipe)
+        (
+            dict(
+                granularity=ScalingGranularity.ROWWISE,
+                dgrad_format=Format.E2M1_X2,
+                wgrad_format=Format.E2M1_X2,
+            ),
+            "MX_BLOCKWISE",
+        ),
         # v1: dgrad_format == wgrad_format
         (dict(granularity=ScalingGranularity.MX_BLOCKWISE, dgrad_format=Format.E2M1_X2), "dgrad_format =="),
         (dict(granularity=ScalingGranularity.MX_BLOCKWISE, wgrad_format=Format.E2M1_X2), "dgrad_format =="),
