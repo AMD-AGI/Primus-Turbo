@@ -416,6 +416,30 @@ def test_grouped_mlp_first_write(first_write):
     assert {(g.data_ptr(), g.numel(), g.dtype) for g in got} <= grad_ownership.first_write_slices()
 
 
+@on_gfx1250
+def test_linear_first_write(first_write):
+    """The dense linear's fused wgrad follows the expert MLP's rule: the first one after ``begin_step`` replaces an
+    fp32 main_grad, the next one accumulates; without a consumer both accumulate."""
+    x, w, dy = _dense_data(512, 1536, 1024)
+
+    def two_microbatches(fill):
+        cached = _cached(w, torch.float32)
+        cached.data.main_grad.fill_(fill)
+        for _ in range(2):
+            out = gemm_fp8(x.clone().requires_grad_(), cached, trans_b=True, out_dtype=BF16, config=MX,
+                           fuse_bgrad_accum_pattern="megatron")  # fmt: skip
+            out.backward(dy)
+        return cached.data.main_grad
+
+    ref, kept = two_microbatches(0.0), two_microbatches(3.0)
+    assert not torch.equal(kept, ref), "no consumer: the old main_grad stays in the sum"
+    grad_ownership.begin_step()
+    got = two_microbatches(3.0)
+    assert torch.equal(got, ref)
+    grad_ownership.begin_step()
+    assert (got.data_ptr(), got.numel(), got.dtype) in grad_ownership.first_write_slices()
+
+
 def _combine(rows, order, k):
     """Each token's k permuted rows summed in a fixed order (fp32): a deterministic unpermute / permute backward."""
     return rows.float().index_select(0, order).view(-1, k, rows.shape[1]).sum(1).to(rows.dtype)
