@@ -227,13 +227,17 @@ def _band_span(n_bands, band_bytes, num_xcd):
 @functools.lru_cache(maxsize=None)
 def _bwd_plan(T, N, max_seqlen, Hq, Hkv, D, scale):
     """Static plan of the ragged backward (mirrors flydsl_varlen_backward's varlen branch)."""
+    import primus_turbo.common.envs as envs
     from primus_turbo.flydsl.attention import flash_attn_bwd as B
 
     B._assert_fusable(Hq, D)
+    f32 = envs.PRIMUS_FLYDSL_ATTN_DQ_F32  # fp32 dQ partials (see _get_bwd(wsq_f32=...))
+    dkv_f32 = envs.PRIMUS_FLYDSL_ATTN_DKV_F32  # fp32 dK/dV q-split slots
+    elem = 4 if f32 else 2
     block_kv = B._fuse_blockkv_for(max_seqlen, D, -1)
     q_split = B._fuse_qsplit_for(max_seqlen, T, Hkv, block_kv, -1)
     n_bands = (max_seqlen + block_kv - 1) // block_kv
-    band_bytes = T * Hq * D * 2
+    band_bytes = T * Hq * D * elem
     band_span = _band_span(n_bands, band_bytes, B._NUM_XCD)
     dkdv_l, odo_l = B._get_bwd(
         Hq,
@@ -249,12 +253,15 @@ def _bwd_plan(T, N, max_seqlen, Hq, Hkv, D, scale):
         square=False,
         wsq_ring=0,
         band_span=band_span,
+        wsq_f32=f32,
+        dkv_f32=dkv_f32,
+        g3k_raw=True,  # dQ's GEMM against raw K, sm applied in the fp32 reduce: no second rounding of K
     )
-    pad = (B._WSQ_BAND_PAD if D == 128 else 0) // 2  # elements
+    pad = (B._WSQ_BAND_PAD if D == 128 else 0) // elem  # workspace elements
     n_slots = band_span or n_bands
     slab = T * Hq * D
     ws_elems = n_slots * (slab + pad)
-    carry_elems = (T * Hq * D * 4 // 2) if band_span else 0  # fp32 carry, in bf16 elements
+    carry_elems = (T * Hq * D * 4 // elem) if band_span else 0  # fp32 carry, in workspace elements
     # static bound on live kv tiles (of one band group): every segment adds at most one partial tile
     n_tiles = -(-T // block_kv) + N
     return dict(
@@ -273,6 +280,10 @@ def _bwd_plan(T, N, max_seqlen, Hq, Hkv, D, scale):
         ws_elems=ws_elems,
         carry_elems=carry_elems,
         dq_scale=dkdv_l.dq_scale,
+        wsq_f32=f32,
+        dkv_dtype=jnp.float32 if dkv_f32 else jnp.bfloat16,
+        wsq_dtype=jnp.float32 if f32 else jnp.bfloat16,
+        wsq_elem=elem,
     )
 
 
@@ -309,11 +320,14 @@ def _dkdv_kernel(T, N, max_seqlen, Hq, Hkv, D, scale):
         do = _stand_in(torch, (T * Hq * D,), bf, dev)
         lsef = _stand_in(torch, (T * Hq,), torch.float32, dev)
         delta = _stand_in(torch, (T * Hq,), torch.float32, dev)
-        wk = _stand_in(torch, (qs * T * Hkv * D,), bf, dev)
-        wv = _stand_in(torch, (qs * T * Hkv * D,), bf, dev)
+        dkv = torch.float32 if plan["dkv_dtype"] == jnp.float32 else bf
+        wk = _stand_in(torch, (qs * T * Hkv * D,), dkv, dev)
+        wv = _stand_in(torch, (qs * T * Hkv * D,), dkv, dev)
         cu_q = torch.zeros(N + 1, dtype=torch.int32, device=f"cuda:{dev}")
         cu_k = torch.zeros(N + 2 if span else N + 1, dtype=torch.int32, device=f"cuda:{dev}")
-        wsq = _stand_in(torch, (Hq * D,), bf, dev)  # ws_dq[0, 0]: the kernel rebases it per band
+        wsq = _stand_in(
+            torch, (Hq * D,), torch.float32 if plan["wsq_f32"] else bf, dev
+        )  # ws_dq[0, 0]: rebased per band
         return (qf, k, v, do, lsef, delta, wk, wv, cu_q, cu_k, wsq, N, max_seqlen, seq_k, T, _stream(torch))
 
     # args: (Q, K, V, DO, LSE, DELTA, DK, DV, CuSeqQ, CuSeqKv, WSQ, batch_size, seq_len_q, seq_len_k, total_kv, stream)
@@ -344,11 +358,12 @@ def _dkdv_items_kernel(T, N, max_seqlen, Hq, Hkv, D, scale):
         do = _stand_in(torch, (T * Hq * D,), bf, dev)
         lsef = _stand_in(torch, (T * Hq,), torch.float32, dev)
         delta = _stand_in(torch, (T * Hq,), torch.float32, dev)
-        wk = _stand_in(torch, (qs * T * Hkv * D,), bf, dev)
-        wv = _stand_in(torch, (qs * T * Hkv * D,), bf, dev)
+        dkv = torch.float32 if plan["dkv_dtype"] == jnp.float32 else bf
+        wk = _stand_in(torch, (qs * T * Hkv * D,), dkv, dev)
+        wv = _stand_in(torch, (qs * T * Hkv * D,), dkv, dev)
         cu_q = torch.zeros(N + 1, dtype=torch.int32, device=f"cuda:{dev}")
         cu_k = torch.zeros(N + 2 if span else N + 1, dtype=torch.int32, device=f"cuda:{dev}")
-        wsq = _stand_in(torch, (Hq * D,), bf, dev)
+        wsq = _stand_in(torch, (Hq * D,), torch.float32 if plan["wsq_f32"] else bf, dev)
         items = torch.full((n_items,), -1, dtype=torch.int32, device=f"cuda:{dev}")
         return (
             qf,
@@ -439,11 +454,12 @@ def _dqred_kernel(T, N, max_seqlen, Hq, Hkv, D, scale):
         varlen=True,
         num_seg=num_seg,
         band_span=span,
+        wsq_f32=plan["wsq_f32"],
     )
 
     def make_args(dev):
         bf = torch.bfloat16
-        ws0 = _stand_in(torch, (T * Hq * D,), bf, dev)  # ws[0].reshape(-1): one band slab
+        ws0 = _stand_in(torch, (T * Hq * D,), torch.float32 if plan["wsq_f32"] else bf, dev)  # one band slab
         dq = _stand_in(torch, (T * Hq * D,), bf, dev)
         carry = _stand_in(torch, (T * Hq * D,), torch.float32, dev) if span else dq
         cu_q = torch.zeros(N + 1, dtype=torch.int32, device=f"cuda:{dev}")
@@ -505,12 +521,12 @@ def _backward(q, k, v, out, lse, do, cu, max_seqlen, scale):
     dkdv = _dkdv_items_kernel(*key) if use_items else _dkdv_kernel(*key)
     dqred = _dqred_kernel(*key)
     ws_shapes = [
-        jax.ShapeDtypeStruct((qs, T, Hkv, D), k.dtype),
-        jax.ShapeDtypeStruct((qs, T, Hkv, D), v.dtype),
-        jax.ShapeDtypeStruct((plan["ws_elems"] + plan["carry_elems"],), q.dtype),
+        jax.ShapeDtypeStruct((qs, T, Hkv, D), plan["dkv_dtype"]),
+        jax.ShapeDtypeStruct((qs, T, Hkv, D), plan["dkv_dtype"]),
+        jax.ShapeDtypeStruct((plan["ws_elems"] + plan["carry_elems"],), plan["wsq_dtype"]),
     ]
     dq_shape = jax.ShapeDtypeStruct(q.shape, q.dtype)
-    carry_off = plan["ws_elems"] * 2  # bytes into the workspace allocation
+    carry_off = plan["ws_elems"] * plan["wsq_elem"]  # bytes into the workspace allocation
     # The kv-side table: cu_seqlens itself, or (band groups) one row per group with its first band appended.
     rows = _band_rows(cu, plan["n_bands"], span) if span else cu
     row_bytes = (N + 2) * 4 if span else 0

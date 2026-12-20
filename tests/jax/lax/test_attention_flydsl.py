@@ -121,22 +121,42 @@ def test_varlen_matches_reference(hq, hkv, d, kind, scale):
         assert e < 1e-2, f"{name} relative error {e:.4f}"
 
 
+def _clear_bwd_caches():
+    # the backward plan reads its env settings once per shape
+    A._bwd_plan.cache_clear()
+    for f in (A._dkdv_kernel, A._dkdv_items_kernel, A._dqred_kernel, A._odo_kernel):
+        f.cache_clear()
+
+
 def test_band_groups(monkeypatch):
     """A workspace budget smaller than the band axis walks the bands in groups (fp32 carry between them)."""
     import primus_turbo.common.envs as envs
 
     monkeypatch.setitem(envs._cache, "PRIMUS_FLYDSL_ATTN_WSQ_BUDGET_GB", 0.5)
-    A._bwd_plan.cache_clear()
-    for f in (A._dkdv_kernel, A._dqred_kernel, A._odo_kernel):
-        f.cache_clear()
+    _clear_bwd_caches()
     plan = A._bwd_plan(2 * 4096, 2 * 20 + 4, 4096, 32, 8, 128, 1.0)
     assert plan["band_span"] and plan["n_groups"] > 1, plan
     err = _run(2, 4096, 32, 8, 128, "ragged", 1.0, seed=3)
-    A._bwd_plan.cache_clear()
-    for f in (A._dkdv_kernel, A._dqred_kernel, A._odo_kernel):
-        f.cache_clear()
+    _clear_bwd_caches()
     for name, e in err.items():
         assert e < 1e-2, f"{name} relative error {e:.4f}"
+
+
+def test_fp32_workspaces(monkeypatch):
+    """fp32 dQ partials and dK/dV slots round each gradient once: no worse than bf16 ones, and dK/dV clearly closer."""
+    import primus_turbo.common.envs as envs
+
+    err = {}
+    for f32 in (False, True):
+        monkeypatch.setitem(envs._cache, "PRIMUS_FLYDSL_ATTN_DQ_F32", f32)
+        monkeypatch.setitem(envs._cache, "PRIMUS_FLYDSL_ATTN_DKV_F32", f32)
+        _clear_bwd_caches()
+        err[f32] = _run(2, 4096, 32, 8, 128, "ragged", 1.0, seed=5)
+    _clear_bwd_caches()
+    assert err[True]["out"] == err[False]["out"]
+    assert err[True]["dq"] <= err[False]["dq"], err
+    for name in ("dk", "dv"):  # q_split > 1 here, so dK/dV have slots to sum
+        assert err[True][name] < 0.95 * err[False][name], (name, err)
 
 
 def test_unsupported():

@@ -631,6 +631,7 @@ def build_flash_attn_bwd_dqred_module(
     # unless the group holds the row's top band (see _band_span_for). The group's first band
     # arrives as a device scalar in the CuSeqKv slot.
     band_span=0,
+    wsq_f32=False,  # partials are fp32 (dkdv wsq_f32) instead of bf16
 ):
     """Fold the fused kernel's dQ split-K partials: DQ[b,q] = sm * Sum_b' WSQ[b',b,q].
 
@@ -740,10 +741,13 @@ def build_flash_attn_bwd_dqred_module(
     assert RPW == 1 or (SQ % RPW == 0 and causal_offset % RPW == 0), "row pairs need even Sq and offset"
     ILV = band_ilv
     RING = int(band_ring)
-    BAND_BYTES = batch_size * SQ * HD * 2 * ILV
+    WSQ_F32 = bool(wsq_f32)
+    WSQ_ELEM = 4 if WSQ_F32 else 2
+    BAND_BYTES = batch_size * SQ * HD * WSQ_ELEM * ILV
     BAND_STRIDE = BAND_BYTES + band_pad
     PAIR = int(band_pair)
-    PAIR_ROW_BYTES = ILV * block_kv * HD * 2 * ILV
+    PAIR_ROW_BYTES = ILV * block_kv * HD * WSQ_ELEM * ILV
+    assert not WSQ_F32 or VEC == 8, "fp32 partials are read as two 16 B halves of a VEC of 8"
     assert BAND_BYTES < (1 << 32), "band group must fit a 32-bit num_records"
     ROW0 = bat_lo * SQ
     NSEG = num_seg
@@ -963,19 +967,46 @@ def build_flash_attn_bwd_dqred_module(
                 base_byte_offset=_raw(_band_base),
             )
             _lane = (band % fx.Index(ILV)) * fx.Index(head_dim) if const_expr(ILV > 1) else None
-            parts = [
-                buffer_ops.buffer_load(
-                    band_rsrc,
-                    o if _lane is None else o + _lane,
-                    vec_width=VEC,
-                    dtype=elem_dtype,
-                    cache_modifier=2,
-                )
-                for o in iloffs
-            ]
-            acc = yield [
-                (Vec(inner[c]) + Vec(parts[c]).to(fx.Float32)).ir_value() for c in range_constexpr(UC)
-            ]
+            if const_expr(WSQ_F32):
+                # fp32 partials: the same element offsets, read as two 16 B halves (as the carry is)
+                parts = [
+                    Vec(
+                        buffer_ops.buffer_load(
+                            band_rsrc,
+                            (o if _lane is None else o + _lane),
+                            vec_width=4,
+                            dtype=fx.Float32,
+                            cache_modifier=2,
+                        )
+                    ).shuffle(
+                        Vec(
+                            buffer_ops.buffer_load(
+                                band_rsrc,
+                                (o if _lane is None else o + _lane) + fx.Index(4),
+                                vec_width=4,
+                                dtype=fx.Float32,
+                                cache_modifier=2,
+                            )
+                        ),
+                        list(range(VEC)),
+                    )
+                    for o in iloffs
+                ]
+            else:
+                parts = [
+                    Vec(
+                        buffer_ops.buffer_load(
+                            band_rsrc,
+                            o if _lane is None else o + _lane,
+                            vec_width=VEC,
+                            dtype=elem_dtype,
+                            cache_modifier=2,
+                        )
+                    ).to(fx.Float32)
+                    for o in iloffs
+                ]
+            # one yield at the loop body's top level (the rewriter only sees that one as the loop's)
+            acc = yield [(Vec(inner[c]) + Vec(parts[c])).ir_value() for c in range_constexpr(UC)]
         if const_expr(UC == 1):
             acc = [acc]  # a lone iter_arg comes back bare rather than as a 1-element list
 
@@ -1351,6 +1382,14 @@ def build_flash_attn_bwd_dkdv_module(
     # wsq_a16: atomics into a band-less bf16 image instead of split-K partials; the caller
     # owes the zeroing and the un-permute (see _dq_a16_for, FILL_IMG).
     wsq_a16=False,
+    # wsq_f32: dQ split-K partials in fp32 (twice the workspace bytes) instead of bf16, so dQ sees one bf16
+    # rounding (its own) instead of one per kv band; the reduce must be built with the same wsq_f32.
+    wsq_f32=False,
+    # dkv_f32 (ragged THD only): the per-q-split dK/dV slots in fp32, so their sum is rounded once.
+    dkv_f32=False,
+    # g3k_raw: GEMM3 (dQ) contracts against the raw K tile and the dQ reduce applies sm (dq_scale), instead
+    # of a K tile scaled by sm*log2e and rounded to bf16 (a second rounding of K that only dQ sees).
+    g3k_raw=False,
     # a16_imgs: band b adds into image b % a16_imgs of a [a16_imgs, B, ...] stack (see A16_IMGS).
     a16_imgs=1,
     # band_span: >0 = this launch owns ONE GROUP of that many kv bands (see _band_span_for).
@@ -1534,6 +1573,13 @@ def build_flash_attn_bwd_dkdv_module(
     WSQ_PAIR = int(wsq_pair)
     assert not WSQ_PAIR or (not WSQ_RING and window_left < 0 and WSQ_PAIR % 2 == 0)
     WSQ_A16 = bool(wsq_a16)
+    WSQ_F32 = bool(wsq_f32)
+    assert not (WSQ_F32 and WSQ_A16), "fp32 partials and the a16 atomic dQ image are alternatives"
+    WSQ_ELEM = 4 if WSQ_F32 else 2
+    DKV_F32 = bool(dkv_f32)
+    DKV_ELEM = 4 if DKV_F32 else 2
+    assert not DKV_F32 or (varlen and not sbhd), "fp32 dK/dV slots: ragged THD workspace only"
+    G3K_RAW = bool(g3k_raw)
     A16_NATIVE = WSQ_A16 and head_dim == 64
     # Each bf16 atomic rounds the running sum, so a dQ element's error grows with the bands
     # that add into it; spreading the bands over several images, summed in fp32 by the
@@ -2503,13 +2549,17 @@ def build_flash_attn_bwd_dkdv_module(
         elif const_expr(varlen):
             # Packed [q_split,total_kv,Hkv,D]: slot base = (split*total_kv + kv_tok_base); host sum(dim=0) -> packed dk/dv.
             _dkv_ws_byte_off = _raw(
-                (split_idx * fx.Index(total_kv) + kv_tok_base) * fx.Index(STRIDE_TOKEN_KV * 2)
+                (split_idx * fx.Index(total_kv) + kv_tok_base) * fx.Index(STRIDE_TOKEN_KV * DKV_ELEM)
             )
         else:
             _ws_slot = batch_idx * fx.Index(Q_SPLIT) + split_idx
             _dkv_ws_byte_off = _raw(_ws_slot * seq_len_k_v * fx.Index(STRIDE_TOKEN_KV * 2))
+        # The slots' own extent: the K/V reads' num_records in the slot element size (dkv_f32: 4 B).
+        _dkv_nrec_bytes = (
+            _raw(seq_len_k_v * fx.Index(RD_STRIDE_KV * DKV_ELEM)) if const_expr(DKV_F32) else _kv_nrec_bytes
+        )
         dk_rsrc = buffer_ops.create_buffer_resource(
-            DK, max_size=False, num_records_bytes=_kv_nrec_bytes, base_byte_offset=_dkv_ws_byte_off
+            DK, max_size=False, num_records_bytes=_dkv_nrec_bytes, base_byte_offset=_dkv_ws_byte_off
         )
         if const_expr(MLA and sbhd):
             # dV slot of the [q_split, Skv, B, Hkv, Dv] workspace.
@@ -2534,14 +2584,14 @@ def build_flash_attn_bwd_dkdv_module(
             )
         else:
             dv_rsrc = buffer_ops.create_buffer_resource(
-                DV, max_size=False, num_records_bytes=_kv_nrec_bytes, base_byte_offset=_dkv_ws_byte_off
+                DV, max_size=False, num_records_bytes=_dkv_nrec_bytes, base_byte_offset=_dkv_ws_byte_off
             )
         # This band's slot for THIS q slice, whose num_records also clips the store of
         # the tail q-block when the slice is not a whole number of BLOCK_Q.
         # Dense: a band holds one slab per batch. Ragged: rows are packed by q token, so
         # a band spans total_q rows and the segment enters at its own token base --
         # exactly the shift dk/dv take above, and the same one-writer-per-slot property.
-        _wsq_row = fx.Index(NUM_HEADS_Q * HEAD_DIM * 2 * WSQ_ILV)
+        _wsq_row = fx.Index(NUM_HEADS_Q * HEAD_DIM * WSQ_ELEM * WSQ_ILV)
         _wsq_slice = seq_len_q_v * _wsq_row
         if const_expr(varlen):
             _wsq_band = total_q_v * _wsq_row + fx.Index(WSQ_PAD)
@@ -2777,7 +2827,9 @@ def build_flash_attn_bwd_dkdv_module(
             # Native dQ cannot land here: it only builds at D=64, whose band never pairs.
             assert not A16_NATIVE, "native dQ needs a scaled LDS K tile, which GEMM1a cannot share"
             _g3ks_v8 = None
-        elif const_expr(K_LDS > 0 or K_PRE):
+        elif const_expr(K_LDS > 0 or K_PRE or G3K_RAW):
+            # K_PRE: the packs are already scaled; K_LDS / G3K_RAW: raw, the reduce applies sm.
+            assert not (G3K_RAW and (K_PRE or A16_NATIVE)), "g3k_raw needs the unscaled packs and the reduce"
             _g3ks_v8 = None
         elif const_expr(A16_NATIVE):
             # Native dQ wants k*sm, which it used to reach by scaling an ALREADY-rounded
@@ -3294,6 +3346,15 @@ def build_flash_attn_bwd_dkdv_module(
                     offset_is_bytes=True,
                 )
 
+            def _g3_store_f32(_g3p, i, j):
+                """WSQ_F32: the pair's 8 fp32 in the same permuted D order (tile i at p=0, tile i+1 at p=1), as two
+                16 B stores: 4 B elements, so a lane covers 32 B of the row and the 4 kg lanes 128 B."""
+                _b = _g3_elem(i, j) * fx.Index(4)
+                for _h in range_constexpr(2):
+                    buffer_ops.buffer_store(
+                        _raw(Vec(_g3p[_h])), wsq_rsrc, _b + fx.Index(16 * _h), offset_is_bytes=True
+                    )
+
             def _g3_a16(_g3p, i, j):
                 """The store's own 16 B, added in as four packed-bf16 atomics. A store's lanes
                 coalesce into one line write, but an atomic is a line RMW per lane group."""
@@ -3433,11 +3494,14 @@ def build_flash_attn_bwd_dkdv_module(
                             else:
                                 st_sink.append(lambda p=_tv, _i=_gd0, _j=j: _g3_nat(p, _i, _j))
                             continue
-                        _g3p = bf16_trunc_scored_v4(_g3[i][jj]).shuffle(
-                            bf16_trunc_scored_v4(_g3[i + 1][jj]), [0, 1, 2, 3]
-                        )
+                        if const_expr(WSQ_F32):
+                            _g3p = (_g3[i][jj], _g3[i + 1][jj])
+                        else:
+                            _g3p = bf16_trunc_scored_v4(_g3[i][jj]).shuffle(
+                                bf16_trunc_scored_v4(_g3[i + 1][jj]), [0, 1, 2, 3]
+                            )
                         # Bound as a default below so a deferred store keeps its own emitter.
-                        _st_fn = _g3_a16 if const_expr(WSQ_A16) else _g3_store
+                        _st_fn = _g3_a16 if const_expr(WSQ_A16) else (_g3_store_f32 if WSQ_F32 else _g3_store)
                         if const_expr(st_sink is None):
                             _st_fn(_g3p, _gd0, j)
                         else:
@@ -4902,15 +4966,19 @@ def build_flash_attn_bwd_dkdv_module(
                         v = Vec(accs[(h * _dt_n + dt) * NT + nt])
                         if const_expr(scale):
                             v = v * dk_fold_v4
-                        lo = rocdl.cvt_pk_bf16_f32(v[0], v[1])
-                        hi = rocdl.cvt_pk_bf16_f32(v[2], v[3])
-                        o_pack = Vec.from_elements([fx.Int32(_raw(lo)), fx.Int32(_raw(hi))], fx.Int32)
                         d_col = fx.Index(dt * D_TILE) + kg * fx.Index(4)
                         if const_expr(scale or not MLA):
                             g_idx = global_idx_kv(kv_row_of(nt, h), d_col)
                         else:
                             g_idx = global_idx_v(kv_row_of(nt, h), d_col)
-                        buffer_ops.buffer_store(o_pack, rsrc, g_idx * fx.Index(2), offset_is_bytes=True)
+                        if const_expr(DKV_F32):
+                            # the lane's 4 contiguous D values as fp32 (16 B)
+                            buffer_ops.buffer_store(_raw(v), rsrc, g_idx * fx.Index(4), offset_is_bytes=True)
+                        else:
+                            lo = rocdl.cvt_pk_bf16_f32(v[0], v[1])
+                            hi = rocdl.cvt_pk_bf16_f32(v[2], v[3])
+                            o_pack = Vec.from_elements([fx.Int32(_raw(lo)), fx.Int32(_raw(hi))], fx.Int32)
+                            buffer_ops.buffer_store(o_pack, rsrc, g_idx * fx.Index(2), offset_is_bytes=True)
 
         if const_expr(MFMA_TIE):
             # An inline-asm MFMA is invisible to GCNHazardRecognizer, so nothing else inserts these waits.
@@ -6106,6 +6174,9 @@ def _get_bwd(
     wsq_pair=0,
     band_span=0,
     a16=False,
+    wsq_f32=False,
+    dkv_f32=False,
+    g3k_raw=False,
 ):
     # batch_size stays in the key on every layout, because every body bakes it: SBHD into its
     # seq-step stride (RD_STRIDE_*), and THD into the fused dQ workspace -- the dense body's
@@ -6130,6 +6201,9 @@ def _get_bwd(
         wsq_pair,
         band_span,
         a16,
+        wsq_f32,
+        dkv_f32,
+        g3k_raw,
     )
     launchers = _BWD_CACHE.get(key)
     if launchers is None:
@@ -6240,6 +6314,9 @@ def _get_bwd(
             g1_ks_outer=None,
             agpr=_DKDV_AGPR,
             wsq_a16=a16,
+            wsq_f32=wsq_f32,
+            dkv_f32=dkv_f32,
+            g3k_raw=g3k_raw,
             **common,
         )
         dkdv_l = build_flash_attn_bwd_dkdv_module(**dkdv_kw)
@@ -6257,7 +6334,7 @@ def _get_bwd(
         # What the dQ partials still carry, published by the builder rather than assumed by
         # the reduce: a paired body shares its LDS K tile with the score GEMM, so that tile
         # stays raw and the sm fold lands here instead of being divided back out.
-        dkdv_l.dq_scale = scale if _pair else 1.0 / _LOG2E
+        dkdv_l.dq_scale = scale if (_pair or g3k_raw) else 1.0 / _LOG2E
         # DELTA has no other producer, so the standalone odo pass runs; ragged wants it
         # packed by token, the layout its LSE has.
         odo_kw = dict(
