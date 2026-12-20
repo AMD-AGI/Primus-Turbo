@@ -1098,20 +1098,6 @@ def _dualwave_swp_kernel_body(
         SINK=SINK,
         ScoreBound=ScoreBound,
     )
-    if const_expr(getattr(traits, "ITEMS", False)):
-        # One job per CTA from the work list (Sched), -1 = no work: the grid holds the live (head group, q block,
-        # segment) jobs of a ragged batch only, instead of every slot x the q blocks of the longest segment.
-        sched_base = as_mlir_value(fx.Int64(fx.ptrtoint(fx.get_iter(Sched))) + fx.Int64(fx.Int64(0)))
-        sched_rsrc = buffer_ops.create_buffer_resource_from_addr(sched_base)
-        job = fx.Int32(
-            buffer_ops.buffer_load(sched_rsrc, fx.Int32(gpu.block_idx.x), vec_width=1, is_scalar=True)
-        )
-        if job >= fx.Int32(0):
-            ctx._setup(shared_storage, block_ids=item_coords(job))
-            if ctx.active:
-                emit_dualwave_swp_body(ctx, traits)
-        return
-
     ctx._setup(shared_storage, bind_block=not traits.PERSISTENT)
 
     active = None if traits.PERSISTENT else ctx.active
@@ -1150,6 +1136,108 @@ def _dualwave_swp_kernel_body(
         emit_dualwave_swp_body(ctx, traits)
     elif active:
         emit_dualwave_swp_body(ctx, traits)
+
+
+@ASTRewriter.transform
+def _items_job(
+    traits,
+    shared_storage,
+    Q,
+    K,
+    V,
+    O,  # noqa: E741
+    DebugCounts,
+    CuSeqQ,
+    CuSeqKv,
+    BlockTable,
+    SINK,
+    ScoreBound,
+    seq_len,
+    seq_len_kv,
+    stride_q_n,
+    stride_kv_n,
+    head_dim_runtime,
+    block_table_stride,
+    job,
+):
+    """One work-list job: its context is built inside the caller's ``job >= 0`` branch, so nothing outside that
+    branch is rebound in it."""
+    ctx = DualwaveKernelContext(
+        traits,
+        Q,
+        K,
+        V,
+        O,
+        DebugCounts,
+        CuSeqQ,
+        CuSeqKv,
+        BlockTable,
+        seq_len,
+        seq_len_kv,
+        stride_q_n,
+        stride_kv_n,
+        head_dim_runtime,
+        block_table_stride,
+        SINK=SINK,
+        ScoreBound=ScoreBound,
+    )
+    ctx._setup(shared_storage, block_ids=item_coords(job))
+    active = ctx.active
+    if active:
+        emit_dualwave_swp_body(ctx, traits)
+
+
+@ASTRewriter.transform
+def _items_kernel_body(
+    traits,
+    shared_storage,
+    Q,
+    K,
+    V,
+    O,  # noqa: E741
+    DebugCounts,
+    CuSeqQ,
+    CuSeqKv,
+    BlockTable,
+    SINK,
+    ScoreBound,
+    seq_len,
+    seq_len_kv,
+    stride_q_n,
+    stride_kv_n,
+    head_dim_runtime,
+    block_table_stride,
+    Sched=None,
+    sched_stride=None,
+):
+    """traits.ITEMS: one job per CTA from the work list (Sched), -1 = no work. The grid holds the live
+    (head group, q block, segment) jobs of a ragged batch only, instead of every slot x the q blocks of the
+    longest segment."""
+    sched_base = as_mlir_value(fx.Int64(fx.ptrtoint(fx.get_iter(Sched))) + fx.Int64(fx.Int64(0)))
+    sched_rsrc = buffer_ops.create_buffer_resource_from_addr(sched_base)
+    job = fx.Int32(buffer_ops.buffer_load(sched_rsrc, fx.Int32(gpu.block_idx.x), vec_width=1, is_scalar=True))
+    if job >= fx.Int32(0):
+        _items_job(
+            traits,
+            shared_storage,
+            Q,
+            K,
+            V,
+            O,
+            DebugCounts,
+            CuSeqQ,
+            CuSeqKv,
+            BlockTable,
+            SINK,
+            ScoreBound,
+            seq_len,
+            seq_len_kv,
+            stride_q_n,
+            stride_kv_n,
+            head_dim_runtime,
+            block_table_stride,
+            job,
+        )
 
 
 def build_flash_attn_dualwave_swp_module(
@@ -1237,6 +1325,7 @@ def build_dualwave_swp_launcher(traits):
             o: fx.Array[_lds_elem_dtype, traits.LDS_O_STAGE_SIZE, 16]
 
     _sched = bool(traits.PERSISTENT or getattr(traits, "ITEMS", False))
+    _sched_body = _items_kernel_body if getattr(traits, "ITEMS", False) else _dualwave_swp_kernel_body
 
     if _sched:
 
@@ -1261,7 +1350,7 @@ def build_dualwave_swp_launcher(traits):
             block_table_stride: fx.Int32,
             sched_stride: fx.Int32,
         ):
-            _dualwave_swp_kernel_body(
+            _sched_body(
                 traits,
                 SharedStorage,
                 Q,

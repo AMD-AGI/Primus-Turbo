@@ -87,7 +87,7 @@ if TYPE_CHECKING:
     PRIMUS_FLYDSL_ALLOW_NOZERO: bool = False
     PRIMUS_FLYDSL_WG_MAX_G: int = 64
     PRIMUS_FLYDSL_ATTN_ITEMS: bool = True
-    PRIMUS_FLYDSL_ATTN_FWD_ITEMS: bool = False
+    PRIMUS_FLYDSL_ATTN_FWD_ITEMS: bool = True
     PRIMUS_FLYDSL_ATTN_WSQ_BUDGET_GB: float = 16.0
     PRIMUS_FLYDSL_NN: str = ""
     PRIMUS_FLYDSL_NT: str = ""
@@ -398,7 +398,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (segment, kv tile, q split) items ("1", default) or over the dense per-slot grid ("0").
     "PRIMUS_FLYDSL_ATTN_ITEMS": lambda: os.getenv("PRIMUS_FLYDSL_ATTN_ITEMS", "1") != "0",
     # The same for the forward: one CTA per live (head group, q block, segment) job ("1") or the dense grid.
-    "PRIMUS_FLYDSL_ATTN_FWD_ITEMS": lambda: os.getenv("PRIMUS_FLYDSL_ATTN_FWD_ITEMS", "0") == "1",
+    "PRIMUS_FLYDSL_ATTN_FWD_ITEMS": lambda: os.getenv("PRIMUS_FLYDSL_ATTN_FWD_ITEMS", "1") != "0",
     # JAX FlyDSL varlen attention backward: budget (GB) of the dQ split-K partial workspace; past it the band
     # axis is walked in groups (flash_attn_bwd._band_span_for; the PyTorch path uses 16).
     "PRIMUS_FLYDSL_ATTN_WSQ_BUDGET_GB": lambda: float(os.getenv("PRIMUS_FLYDSL_ATTN_WSQ_BUDGET_GB", "16")),
