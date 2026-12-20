@@ -58,9 +58,11 @@ What differs on gfx1250, and how it is handled:
 
 - **Selection**: by architecture, from FlyDSL's `get_rocm_arch()` (`primus_turbo/flydsl/deep_ep/arch.py`):
   V1 on gfx942 / gfx950, V2 on gfx1250; other architectures are not supported: they log an error
-  pointing to the all-to-all (RCCL) token dispatcher and raise. Nothing a user sets picks the version;
-  a `Buffer` raises when `get_rocm_arch()` is not its GPU's `gcnArchName`. The tests can select
-  another version through a test-only `Buffer` argument (V1 on gfx1250); V2 on gfx942 / gfx950 raises.
+  pointing to the all-to-all (RCCL) token dispatcher and raise. The `intranode_backend` argument
+  of `Buffer` selects the other version (V1 on gfx1250, V2 on gfx942 / gfx950); a `Buffer` raises when
+  `get_rocm_arch()` is not its GPU's `gcnArchName`. V2 on gfx942 / gfx950 runs when selected that
+  way, with a one-time warning that names the default: rows move through VGPRs
+  (`ArchTraits.v2_copy_piece_bytes`) instead of TDM.
 - **No C++ `deep_ep`** (`primus_turbo/pytorch/deep_ep/_compat.py`): the C++ `Config` / `EventHandle`
   are used when the module can be imported, Python versions otherwise (`PyConfig` with
   `get_nvl_buffer_size_hint`, `PyEventHandle` over `torch.cuda.Event`). On gfx1250 the C++ module is
@@ -213,7 +215,8 @@ on the host and rejects configs below it.
 ### 7. Peer copies on the SDMA engines (optional)
 
 With `Buffer(v2_sdma=V2SdmaConfig(...))` the rows that go to other ranks move with the SDMA engines
-instead of the CUs; how to turn it on: [DeepEP § Configuration](../features/deep_ep.md#configuration).
+instead of the CUs, for the combine and the dispatch each by its own switch; off by default on
+gfx1250; how to turn it on: [DeepEP § Configuration](../features/deep_ep.md#configuration).
 The kernels drive the engines themselves, with no host round trip:
 
 - Queues: each process has one pool per device and set of peers, one KFD SDMA user queue per peer
@@ -221,8 +224,8 @@ The kernels drive the engines themselves, with no host round trip:
   kept until the process ends. Every V2 runtime with those peers shares it.
 - Producer: warp `p` of block 0 drives the queue to the `p`-th peer. It writes copy and fence packets
   into the ring a dword at a time, moves the write pointer and rings the doorbell. A queue has one
-  producer, so the write cursor needs no reservation, and all the launches that post on a pool have
-  to come from one stream: the first launch fixes it, and another stream raises.
+  producer at a time, so the write cursor needs no reservation: a launch from another stream than
+  the pool's last one first waits for that stream.
 - Completion: the dispatch queues a fence every `dispatch_chunk_rows` rows and after the last, which
   raises a landed count on the destination; a receiver copies a row once both its metadata and the
   landed count cover it. The combine copies `combine_chunk_rows` consecutive rows and their weights
@@ -233,8 +236,8 @@ The kernels drive the engines themselves, with no host round trip:
   producer reads the engine's read pointer only beyond it. This matters on gfx1250: the realtime
   counter that the timeouts read (`s_sendmsg_rtn_b64`) is starved by many waves spinning on it, and
   a producer that read it before every chunk could stall until the watchdog trap.
-- Our own rows, and in the dispatch every row's metadata, still go through the CUs. With
-  `v2_sdma` unset the kernels are unchanged.
+- Our own rows, and in the dispatch every row's metadata, still go through the CUs. With both
+  switches off (the gfx1250 default) the kernels are unchanged.
 
 ## Performance
 

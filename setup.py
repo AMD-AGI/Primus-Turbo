@@ -483,9 +483,10 @@ def zero_arch():
 def v2_sdma_queues_enabled():
     """Whether the build carries the SDMA queue pool of the DeepEP V2 kernels
     (csrc/kernels/deep_ep/v2_sdma_queues.cu, guard macro PRIMUS_TURBO_V2_SDMA_QUEUES). It creates its
-    queues through the KFD thunk, which gfx1250 builds link for Zero (zero_link_args)."""
-    offload_arch_list, _ = get_offload_archs()
-    return "--offload-arch=gfx1250" in offload_arch_list
+    queues through the KFD thunk and builds on Zero's queue header, so it comes with Zero: for the arch of
+    zero_arch(), which links the thunk (zero_link_args); a gfx950 build without the thunk leaves both
+    out, with Zero's warning, and Buffer(v2_sdma=...) raises."""
+    return zero_arch() is not None
 
 
 def build_kernels_extension():

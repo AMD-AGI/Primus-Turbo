@@ -4,8 +4,10 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Host side of the DeepEP V2 SDMA path (``primus_turbo.pytorch.deep_ep.v2_sdma``): the config, a build
-without the queues, and the one-stream rule. The queue pool is replaced by a stand-in, so no GPU runs."""
+"""Host side of the DeepEP V2 SDMA path (``primus_turbo.pytorch.deep_ep.v2_sdma``): the config and each
+architecture's default, the ranks' agreement on using the queues, a build without the queues, the stream
+order, and the packet encoding of each architecture. The queue pool is replaced by a stand-in, so no GPU
+runs."""
 
 from types import SimpleNamespace
 
@@ -18,24 +20,35 @@ pytestmark = pytest.mark.gfx1250
 
 
 @pytest.mark.parametrize(
-    "config, expected",
+    "config, expected, enabled",
     [
-        (None, (0, 0)),
-        (v2_sdma.V2SdmaConfig(), (1024, 0)),
-        (v2_sdma.V2SdmaConfig(dispatch_chunk_rows=512), (1024, 512)),
-        (v2_sdma.V2SdmaConfig(256, 2048), (256, 2048)),
+        (v2_sdma.V2SdmaConfig(), (1024, 0), True),
+        (v2_sdma.V2SdmaConfig(dispatch_chunk_rows=512), (1024, 512), True),
+        (v2_sdma.V2SdmaConfig(256, 2048), (256, 2048), True),
+        (v2_sdma.V2SdmaConfig(0, 512), (0, 512), True),
+        (v2_sdma.V2SdmaConfig(0, 0), (0, 0), False),
     ],
 )
-def test_config(config, expected):
-    checked = v2_sdma.checked_v2_sdma_config(config)
-    assert tuple(checked) == expected
-    assert checked.enabled == (config is not None)
+def test_config(config, expected, enabled):
+    for arch in ("gfx950", "gfx1250"):
+        checked = v2_sdma.checked_v2_sdma_config(config, arch)
+        assert tuple(checked) == expected
+        assert checked.enabled == enabled
+
+
+@pytest.mark.parametrize(
+    "arch, expected",
+    [("gfx950", (1024, 512)), ("gfx1250", (0, 0)), ("gfx942", (0, 0))],
+)
+def test_default_config_of_each_architecture(arch, expected):
+    """No config: both operations on SDMA on gfx950, both on the CUs elsewhere."""
+    assert tuple(v2_sdma.default_v2_sdma_config(arch)) == expected
+    assert tuple(v2_sdma.checked_v2_sdma_config(None, arch)) == expected
 
 
 @pytest.mark.parametrize(
     "fields, name",
     [
-        ({"combine_chunk_rows": 0}, "combine_chunk_rows"),
         ({"combine_chunk_rows": -4}, "combine_chunk_rows"),
         ({"combine_chunk_rows": 64.0}, "combine_chunk_rows"),
         ({"dispatch_chunk_rows": -1}, "dispatch_chunk_rows"),
@@ -44,12 +57,21 @@ def test_config(config, expected):
 )
 def test_config_rejects_bad_chunk_rows(fields, name):
     with pytest.raises(ValueError, match=f"V2SdmaConfig.{name}"):
-        v2_sdma.checked_v2_sdma_config(v2_sdma.V2SdmaConfig(**fields))
+        v2_sdma.checked_v2_sdma_config(v2_sdma.V2SdmaConfig(**fields), "gfx950")
 
 
 def test_config_rejects_other_types():
     with pytest.raises(TypeError, match="V2SdmaConfig"):
-        v2_sdma.checked_v2_sdma_config((1024, 0))
+        v2_sdma.checked_v2_sdma_config((1024, 0), "gfx950")
+
+
+def test_pools_agreed():
+    """Every rank decides from the same list: all use their queues, or none does."""
+    assert v2_sdma.pools_agreed([None, None], explicit=True)
+    assert v2_sdma.pools_agreed([None, None], explicit=False)
+    with pytest.raises(RuntimeError, match="rank 1: no queue"):
+        v2_sdma.pools_agreed([None, "no queue"], explicit=True)
+    assert not v2_sdma.pools_agreed([None, "no queue"], explicit=False)
 
 
 class _Pools:
@@ -99,11 +121,38 @@ def test_pool_per_device_and_peers(pools):
     assert v2_sdma.kfd_node(3) == 103
 
 
-def test_one_stream(pools):
+class _Stream:
+    """Stands in for a ``torch.cuda.Stream``: records the events it waits for."""
+
+    def __init__(self, handle):
+        self.cuda_stream = handle
+        self.waited = []
+
+    def record_event(self):
+        return ("event", self.cuda_stream)
+
+    def wait_event(self, event):
+        self.waited.append(event)
+
+
+def test_order_waits_for_the_last_stream(pools):
     queues = v2_sdma.v2_sdma_queues(0, [101])
-    queues.check_stream(SimpleNamespace(cuda_stream=0x10))
-    queues.check_stream(SimpleNamespace(cuda_stream=0x10))
-    with pytest.raises(RuntimeError, match="one stream, first 0x10, now 0x20"):
-        queues.check_stream(SimpleNamespace(cuda_stream=0x20))
+    first, second = _Stream(0x10), _Stream(0x20)
+    queues.order(first)
+    queues.order(first)
+    assert first.waited == []
+    queues.order(second)
+    assert second.waited == [("event", 0x10)]
+    queues.order(first)
+    assert first.waited == [("event", 0x20)]
     # the stream belongs to the pool: another pool takes its own
-    v2_sdma.v2_sdma_queues(0, [102]).check_stream(SimpleNamespace(cuda_stream=0x20))
+    other = _Stream(0x30)
+    v2_sdma.v2_sdma_queues(0, [102]).order(other)
+    assert other.waited == []
+
+
+def test_architectures_name_a_known_packet_encoding():
+    from primus_turbo.flydsl.deep_ep import arch, sdma
+
+    named = {traits.sdma_packets for traits in arch._TRAITS.values() if traits.sdma_packets}
+    assert {"sdma4", "sdma7"} <= named and named <= set(sdma.ENCODINGS)
