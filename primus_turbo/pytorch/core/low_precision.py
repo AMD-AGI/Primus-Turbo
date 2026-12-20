@@ -181,6 +181,19 @@ class ScalingRecipe(_ScalingRecipeFields, metaclass=_OpaqueMeta):
         return _quant_config_fx_repr(self)
 
 
+def mxfp8_weight_scaling_recipe() -> ScalingRecipe:
+    """Scaling recipe of both copies of an MXFP8 weight (row-wise for the forward, column-wise for dgrad).
+
+    Default: 1x32 blocks along the GEMM's K, i.e. ``ScalingRecipe()`` as for activations and as in
+    Transformer Engine / the OCP MX format: the row-wise copy has blocks along the input features, the
+    column-wise copy along the output features, each with its own E8M0 scale.
+    PRIMUS_TURBO_MXFP8_WEIGHT_2D_BLOCK=1 restores one scale per 32x32 tile, shared by both copies.
+    """
+    import primus_turbo.common.envs as envs
+
+    return ScalingRecipe(use_2d_block=envs.PRIMUS_TURBO_MXFP8_WEIGHT_2D_BLOCK)
+
+
 def _quant_config_fx_repr(config) -> Tuple[str, dict]:
     """An evaluable repr plus its globals, for FX codegen of an opaque argument.
 

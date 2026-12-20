@@ -30,9 +30,9 @@ from primus_turbo.pytorch.core.low_precision import (
     Format,
     ScaleDtype,
     ScalingGranularity,
-    ScalingRecipe,
     check_mxfp8_support,
     float8_e4m3,
+    mxfp8_weight_scaling_recipe,
 )
 from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensor,
@@ -313,7 +313,7 @@ def _row_major_pair(w):
                 float8_e4m3,
                 ScalingGranularity.MX_BLOCKWISE,
                 block_size=MXFP8_BLOCK_SIZE,
-                scaling_recipe=ScalingRecipe(use_2d_block=True),
+                scaling_recipe=mxfp8_weight_scaling_recipe(),
                 axis=axis,
             )
             for axis in (-1, -2)

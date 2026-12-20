@@ -129,6 +129,12 @@ JAX hipBLASLt grouped GEMM (csrc/jax/grouped_gemm/hipblaslt_grouped_gemm.cpp).
 | `PRIMUS_TURBO_DSV4UP_SMALLTILE` | `str` | `4096x1024x32768:256x128s3,4096x1536x4096:256x128s3,1536x4096x4096:256x128s3,1536x4096x4096a:256x128s3` | dsv4up GEMMs that run on the dsv4s smaller-output-tile kernel (bit-identical, more CUs busy): comma-separated "MxNxK[a]:tile", the GEMM dims of the call, "a" for the beta-1 accumulate call, tile from `gemm_fp8blk_smalltile_kernel.TILES`. The default is the DSv4-Flash table; set it to the empty string to turn the table off. |
 | `PRIMUS_MB_QDUAL` | `str` | `f1024:t2w8,f2048:t2w8,f4096:t2w8,f8192:t2w8,c4096:t2w8` | Per-site kernel variant of the Triton dual quantization (non-Gluon fallback), comma-separated "&lt;f\|c&gt;&lt;K&gt;:t2w&lt;warps&gt;". The default is the DSv4-Flash table; the empty string turns it off. |
 
+### MXFP8 weights
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `PRIMUS_TURBO_MXFP8_WEIGHT_2D_BLOCK` | `bool` | `False` | "1" quantizes MXFP8 weights with one E8M0 scale per 32x32 tile, shared by the row-wise (forward) and column-wise (dgrad) copies: the previous default. Unset or "0": 1x32 blocks along the GEMM's K, as for activations and as in Transformer Engine / the OCP MX format -- a row-wise copy with blocks along the input features for the forward and a column-wise copy with blocks along the output features for dgrad. Read when a weight is quantized (grouped and dense MX GEMMs, the grouped MLP, `create_quantized_weight`); block-FP8 and MXFP4 weights do not read it. |
+
 ### Side-stream overlap (gfx1250 training step)
 
 | Variable | Type | Default | Description |

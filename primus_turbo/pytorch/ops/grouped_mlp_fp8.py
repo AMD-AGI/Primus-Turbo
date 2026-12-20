@@ -15,6 +15,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
     ScalingRecipe,
     check_mxfp8_support,
+    mxfp8_weight_scaling_recipe,
 )
 from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensor,
@@ -456,11 +457,13 @@ def _quantize_weight(
     """(row-wise, col-wise) MXFP8 operands for one 3D expert weight, then whether each
     half's data is K-blocked (see ``QuantizedTensor.k_blocked``).
 
-    Both halves take the per-32x32 tile scale, which is weight-only; sharing one amax
-    across the tile keeps the forward and dgrad operands consistent. A cached ``w_t``
-    is taken as given; only its absence forces the col-wise pass.
+    Both halves take ``mxfp8_weight_scaling_recipe()``: 1x32 blocks along K (the row-wise
+    half along the input features, the col-wise half along the output features), as in
+    Transformer Engine; PRIMUS_TURBO_MXFP8_WEIGHT_2D_BLOCK=1 restores one scale per 32x32
+    tile shared by both halves. A cached ``w_t`` is taken as given; only its absence
+    forces the col-wise pass.
     """
-    recipe = ScalingRecipe(use_2d_block=True)
+    recipe = mxfp8_weight_scaling_recipe()
     w_dtype = _get_fp8_dtype(config.format, True)
     if not isinstance(w, QuantizedTensor):
         return (

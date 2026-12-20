@@ -224,6 +224,7 @@ class Grouped:
         from primus_turbo.pytorch.core.backend import BackendType
         from primus_turbo.pytorch.core.low_precision import ScalingGranularity
         from primus_turbo.pytorch.core.low_precision import ScalingRecipe as R
+        from primus_turbo.pytorch.core.low_precision import mxfp8_weight_scaling_recipe
         from primus_turbo.pytorch.ops import scheme2 as s2
         from primus_turbo.pytorch.ops.quantization import grouped_quantize_fp8_with_trans, quantize_fp8_with_trans
         from primus_turbo.triton.grouped_gemm import nb_xpost  # noqa: F401  (registers the XPOST TTGIR hook)
@@ -231,6 +232,7 @@ class Grouped:
         from primus_turbo.triton.grouped_gemm import grouped_gemm_fp8_kernel as GK  # HASH_PF (stage pf, MoE perf)
 
         self.s2, self.R, self.BT = s2, R, BackendType
+        self.wr_ = mxfp8_weight_scaling_recipe()
         self.MX = ScalingGranularity.MX_BLOCKWISE
         self.gq_, self.q_ = grouped_quantize_fp8_with_trans, quantize_fp8_with_trans
         self.gg = importlib.import_module("primus_turbo.pytorch.ops.grouped_gemm_fp8")
@@ -264,8 +266,8 @@ class Grouped:
             return self.gq_(t, F8, self.MX, lens, offs, block_size=32, scaling_recipe=R(), scaling_recipe_for_trans=R())
 
         xq, gq2 = gq(x), gq(dy)
-        wq = self.q_(w, F8, self.MX, block_size=32, scaling_recipe=R(use_2d_block=True),
-                     scaling_recipe_for_trans=R(use_2d_block=True))
+        wr = self.wr_  # the production expert-weight recipe (1x32 by default)
+        wq = self.q_(w, F8, self.MX, block_size=32, scaling_recipe=wr, scaling_recipe_for_trans=wr)
         if (rN, rK) != (N, K):
             xq, gq2 = list(xq), list(gq2)
             xq[2], xq[3] = xq[2][:rK].contiguous(), xq[3][:rK].contiguous()  # colwise x [K, T'] (wgrad RHS)

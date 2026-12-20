@@ -17,6 +17,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
     ScalingRecipe,
     check_mxfp8_support,
+    mxfp8_weight_scaling_recipe,
 )
 from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensor,
@@ -723,7 +724,9 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
 
             group_offs_padded_rowwise = quantized_a.group_offs
 
-        b_scaling_recipe = ScalingRecipe(use_2d_block=True)
+        # Expert weights: 1x32 blocks along K in both copies (row-wise: fwd, column-wise: dgrad), as in TE;
+        # PRIMUS_TURBO_MXFP8_WEIGHT_2D_BLOCK=1 restores the shared 32x32 tile scale.
+        b_scaling_recipe = mxfp8_weight_scaling_recipe()
         if not isinstance(b, QuantizedTensor):
             # NOTE: If b is not a QuantizedTensor use quantize_fp8_with_trans to avoid call dequantize.
 
@@ -736,8 +739,8 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
                     b_dtype,
                     config.granularity,
                     block_size=config.block_size,
-                    scaling_recipe=ScalingRecipe(use_2d_block=True),
-                    scaling_recipe_for_trans=ScalingRecipe(use_2d_block=True),
+                    scaling_recipe=b_scaling_recipe,
+                    scaling_recipe_for_trans=b_scaling_recipe,
                 )
                 _s2.wstash_put(b, (b_fp8_row, b_scale_row, b_fp8_col, b_scale_col), _hs_b)
             b_row_k_blocked = b_col_k_blocked = False

@@ -24,6 +24,7 @@ from primus_turbo.pytorch.core.low_precision import (
     float4_e2m1fn_x2,
     float8_e4m3,
     float8_e5m2,
+    mxfp8_weight_scaling_recipe,
 )
 
 _SUPPORTED_QUANTIZED_DTYPES = [float8_e4m3, float8_e5m2, float4_e2m1fn_x2]
@@ -1004,8 +1005,11 @@ def create_quantized_weight(
             )
 
         if isinstance(quant_config, Float8QuantConfig):
-            if quant_config.granularity in [ScalingGranularity.BLOCKWISE, ScalingGranularity.MX_BLOCKWISE]:
+            if quant_config.granularity == ScalingGranularity.BLOCKWISE:
                 weight_scaling_recipe = ScalingRecipe(use_2d_block=True)
+            elif quant_config.granularity == ScalingGranularity.MX_BLOCKWISE:
+                # 1x32 (TE); PRIMUS_TURBO_MXFP8_WEIGHT_2D_BLOCK=1: 32x32 tiles
+                weight_scaling_recipe = mxfp8_weight_scaling_recipe()
             else:
                 weight_scaling_recipe = ScalingRecipe()
 
@@ -1016,9 +1020,10 @@ def create_quantized_weight(
             quant_mxfp8_raw_batched,
         )
 
+        two_d = _weight_scaling_recipe(quant_config).use_2d_block
         with torch.no_grad():
             row, row_scale, col, col_scale = quant_mxfp8_raw_batched(
-                weight.detach().contiguous(), dest_dtype, row_2d=True, col_2d=True, kblk=True
+                weight.detach().contiguous(), dest_dtype, row_2d=two_d, col_2d=two_d, kblk=True
             )
         meta = dict(
             shape=weight.size(),

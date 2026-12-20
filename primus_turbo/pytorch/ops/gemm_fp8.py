@@ -19,6 +19,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
     ScalingRecipe,
     check_mxfp8_support,
+    mxfp8_weight_scaling_recipe,
 )
 from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensor,
@@ -917,7 +918,8 @@ class FP8GemmMXFunction(torch.autograd.Function):
                 scaling_recipe_for_trans=a_scaling_recipe,
             )
 
-        b_scaling_recipe = ScalingRecipe(use_2d_block=True)
+        # 1x32 blocks along K in both copies (TE); PRIMUS_TURBO_MXFP8_WEIGHT_2D_BLOCK=1: shared 32x32 tiles.
+        b_scaling_recipe = mxfp8_weight_scaling_recipe()
         if isinstance(b, QuantizedTensor):
             check_quantized_tensor(b, config, axis=-1, scaling_recipe=b_scaling_recipe)
             b_row, b_row_scale = b.qdata, b.scale_inv

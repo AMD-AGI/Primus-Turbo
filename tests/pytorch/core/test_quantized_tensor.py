@@ -22,6 +22,7 @@ from primus_turbo.pytorch.core.low_precision import (
     float4_e2m1fn_x2,
     float8_e4m3,
     float8_e5m2,
+    mxfp8_weight_scaling_recipe,
 )
 from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensor,
@@ -662,8 +663,9 @@ class TestKBlockedExpertWeight:
         qw, qw_t = create_quantized_weight(
             w, dest_dtype, _mx_weight_config(), need_weight_transpose_cache=True
         )
-        ref = _make_quantized_tensor(w, dest_dtype=dest_dtype, use_2d_block=True)
-        ref_t = _make_quantized_tensor(w, dest_dtype=dest_dtype, axis=-2, use_2d_block=True)
+        two_d = mxfp8_weight_scaling_recipe().use_2d_block  # the recipe create_quantized_weight uses
+        ref = _make_quantized_tensor(w, dest_dtype=dest_dtype, use_2d_block=two_d)
+        ref_t = _make_quantized_tensor(w, dest_dtype=dest_dtype, axis=-2, use_2d_block=two_d)
 
         for q, r in ((qw, ref), (qw_t, ref_t)):
             assert q.k_blocked and not r.k_blocked

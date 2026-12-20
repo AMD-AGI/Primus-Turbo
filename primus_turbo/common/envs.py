@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_FP8_WCACHE: bool = True
     PRIMUS_TURBO_FP8_WCACHE_VERIFY: bool = False
     PRIMUS_TURBO_FP8_WCACHE_FUSED_REFRESH: bool = True
+    PRIMUS_TURBO_MXFP8_WEIGHT_2D_BLOCK: bool = False
     PRIMUS_TURBO_DSV4UP_CLUSTER: str = "2"
     PRIMUS_TURBO_GEMM_EVICT_SAFE: bool = False
     PRIMUS_TURBO_GEMM_TDM_VNOP: bool = True
@@ -453,6 +454,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (same bytes).
     "PRIMUS_TURBO_FP8_WCACHE_FUSED_REFRESH": lambda: os.getenv("PRIMUS_TURBO_FP8_WCACHE_FUSED_REFRESH", "1")
     != "0",
+    # ================== MXFP8 weights ==================
+    # "1" quantizes MXFP8 weights with one E8M0 scale per 32x32 tile, shared by the row-wise (forward)
+    # and column-wise (dgrad) copies: the previous default. Unset or "0": 1x32 blocks along the GEMM's
+    # K, as for activations and as in Transformer Engine / the OCP MX format -- a row-wise copy with
+    # blocks along the input features for the forward and a column-wise copy with blocks along the
+    # output features for dgrad. Read when a weight is quantized (grouped and dense MX GEMMs, the
+    # grouped MLP, ``create_quantized_weight``); block-FP8 and MXFP4 weights do not read it.
+    "PRIMUS_TURBO_MXFP8_WEIGHT_2D_BLOCK": lambda: (
+        os.getenv("PRIMUS_TURBO_MXFP8_WEIGHT_2D_BLOCK", "0").strip().lower() in ("1", "true")
+    ),
     # dsv4up CTA cluster edge (gemm_fp8blk_kernel.cluster_of): 2 (default) or 4 = c x c CTAs per 256c x 256c output tile with
     # TDM multicast of A / B (bit-identical to 1); 1 = one CTA per 256x256 tile. Shapes whose M / N are not multiples
     # of 256c or with fewer than PRIMUS_TURBO_DSV4UP_CLUSTER_MIN_CTAS 256x256 tiles use a smaller edge.

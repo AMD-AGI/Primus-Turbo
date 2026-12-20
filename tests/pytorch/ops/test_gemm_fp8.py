@@ -18,6 +18,7 @@ from primus_turbo.pytorch.core.low_precision import (
     check_mxfp8_support,
     float8_e4m3,
     float8_e5m2,
+    mxfp8_weight_scaling_recipe,
 )
 from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensor,
@@ -350,9 +351,12 @@ def _run_gemm_fp8_quantized_tensor_test(
     )
 
     b_kwargs = dict()
-    if granularity in (ScalingGranularity.MX_BLOCKWISE, ScalingGranularity.BLOCKWISE):
-        # MX / BLOCKWISE weights use a 2D block scale.
+    if granularity == ScalingGranularity.BLOCKWISE:
+        # BLOCKWISE weights use a 2D block scale.
         b_kwargs["scaling_recipe"] = ScalingRecipe(use_2d_block=True)
+    elif granularity == ScalingGranularity.MX_BLOCKWISE:
+        # MX weights: the recipe the MX GEMM expects (1x32 by default, PRIMUS_TURBO_MXFP8_WEIGHT_2D_BLOCK).
+        b_kwargs["scaling_recipe"] = mxfp8_weight_scaling_recipe()
 
     qt_b = QuantizedTensor.quantize(
         b,

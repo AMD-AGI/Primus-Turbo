@@ -18,6 +18,7 @@ from primus_turbo.pytorch.core.low_precision import (
     check_mxfp8_support,
     float8_e4m3,
     float8_e5m2,
+    mxfp8_weight_scaling_recipe,
 )
 from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensor,
@@ -373,7 +374,7 @@ def _run_grouped_gemm_fp8_quantized_tensor_test(
     if granularity == ScalingGranularity.MX_BLOCKWISE:
         block_size = MXFP8_BLOCK_SIZE
         a_scaling_recipe = ScalingRecipe()
-        b_scaling_recipe = ScalingRecipe(use_2d_block=True)
+        b_scaling_recipe = mxfp8_weight_scaling_recipe()
 
     qt_a = QuantizedTensor.quantize(
         a,
@@ -545,7 +546,7 @@ def test_grouped_gemm_fp8_mx_k_blocked_weight(B, M, N, K, ori_dtype, format):
 
     qb, qb_t = create_quantized_weight(b, fwd_dtype, config, need_weight_transpose_cache=True)
     assert qb.k_blocked and qb_t.k_blocked
-    recipe = ScalingRecipe(use_2d_block=True)
+    recipe = mxfp8_weight_scaling_recipe()
     ref_pair = QuantizedTensorPair(
         *(
             QuantizedTensor.quantize(
