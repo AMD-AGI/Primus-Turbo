@@ -5,7 +5,8 @@
 ###############################################################################
 
 """Several micro-batches' expert wgrads as one (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``): the merged operands of
-``ops/wgrad_merge.py`` and the holding of ``core.grad_ownership.merge_writes``. Host-only: plain tensors, no kernel."""
+``ops/wgrad_merge.py`` (on the host, and on the device where its copy kernel runs) and the holding of
+``core.grad_ownership.merge_writes``."""
 
 import pytest
 import torch
@@ -17,6 +18,11 @@ from tests.pytorch.ref.mxfp8_ref import pack_scales, preshuffle_b16, unpreshuffl
 pytestmark = pytest.mark.gfx1250  # on gfx1250 too: that is where the merged wgrad runs
 
 FP8 = torch.float8_e4m3fn
+# host tensors take the torch fallback, device tensors the copy kernel
+DEVICES = [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")),
+]
 
 
 @pytest.fixture
@@ -38,16 +44,18 @@ def _expert_major(sets, which, starts, lens):
     return torch.cat(runs, dim=-1)
 
 
-def test_merge_grouped_rows():
+@pytest.mark.parametrize("device", DEVICES)
+def test_merge_grouped_rows(device):
     """Three micro-batches' rows (empty experts included): each expert's rows next to each other, in micro-batch
-    order; a second operand pair over the same group lengths goes by the same plan."""
+    order; a second operand pair over the same group lengths goes by the same plan. Rows of 12 bytes are no whole
+    words: they take the fallback on the device too."""
     lens = ([3, 0, 5, 2], [1, 4, 0, 2], [0, 0, 6, 1])
     starts = [[sum(n[:e]) for e in range(4)] for n in lens]
-    group_lens = [torch.tensor(n) for n in lens]
-    for seed, widths in ((0, (8, 6)), (1, (6, 4))):
+    group_lens = [torch.tensor(n, device=device) for n in lens]
+    for seed, widths in ((0, (8, 12)), (1, (6, 4))):
         g = torch.Generator().manual_seed(seed)
         sets = [
-            tuple(torch.randn(sum(n), w, generator=g).bfloat16() for w in widths) + (group_len,)
+            tuple(torch.randn(sum(n), w, generator=g).bfloat16().to(device) for w in widths) + (group_len,)
             for n, group_len in zip(lens, group_lens)
         ]
         a, grad_out, merged_lens, merged_offs = merge_grouped_rows(sets)
@@ -59,7 +67,8 @@ def test_merge_grouped_rows():
     assert merge_grouped_rows(sets)[3].tolist() == [0, 4, 8, 19, 24]
 
 
-def test_merge_mx_columns():
+@pytest.mark.parametrize("device", DEVICES)
+def test_merge_mx_columns(device):
     """Two micro-batches' column copies in gfx1250's MX GEMM layout (the second with spare columns past its
     experts): each expert's 128-padded runs next to each other, codes and scales, with the storage slack the GEMM
     reads into."""
@@ -70,9 +79,11 @@ def test_merge_mx_columns():
     plain, sets, starts = [], [], []
     for n, extra in zip(pads, spare):
         T = sum(n) + extra
-        codes = [torch.randint(0, 255, (r, T), generator=g, dtype=torch.uint8) for r in rows]
-        scales = [torch.randint(0, 255, (r, T // 32), generator=g, dtype=torch.uint8) for r in rows]
-        offs = torch.tensor([0, *torch.tensor(n).cumsum(0).tolist()])
+        codes = [torch.randint(0, 255, (r, T), generator=g, dtype=torch.uint8).to(device) for r in rows]
+        scales = [
+            torch.randint(0, 255, (r, T // 32), generator=g, dtype=torch.uint8).to(device) for r in rows
+        ]
+        offs = torch.tensor([0, *torch.tensor(n).cumsum(0).tolist()], device=device)
         plain.append((codes[0], scales[0], codes[1], scales[1]))
         packed = [preshuffle_b16(c.view(FP8)) for c in codes]
         sets.append((packed[0], pack_scales(scales[0]), packed[1], pack_scales(scales[1]), offs))
