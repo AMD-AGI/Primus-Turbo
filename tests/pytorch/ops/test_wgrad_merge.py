@@ -39,27 +39,24 @@ def _expert_major(sets, which, starts, lens):
 
 
 def test_merge_grouped_rows():
-    """Three micro-batches' rows (empty experts; the second with padding between and behind its experts): each
-    expert's rows next to each other, in micro-batch order."""
+    """Three micro-batches' rows (empty experts included): each expert's rows next to each other, in micro-batch
+    order; a second operand pair over the same group lengths goes by the same plan."""
     lens = ([3, 0, 5, 2], [1, 4, 0, 2], [0, 0, 6, 1])
-    starts = ([0, 3, 3, 8], [0, 2, 8, 8], [0, 0, 0, 6])
-    sizes = (10, 12, 7)
-    g = torch.Generator().manual_seed(0)
-    sets = [
-        (
-            torch.randn(m, 8, generator=g).bfloat16(),
-            torch.randn(m, 6, generator=g).bfloat16(),
-            torch.tensor(n),
-            torch.tensor([*at, m]),
-        )
-        for n, at, m in zip(lens, starts, sizes)
-    ]
-    a, grad_out, merged_lens, merged_offs = merge_grouped_rows(sets)
-    assert merged_lens.tolist() == [4, 4, 11, 5] and merged_offs.tolist() == [0, 4, 8, 19, 24]
-    assert a.shape == (sum(sizes), 8) and grad_out.shape == (sum(sizes), 6)
-    by_column = [(s[0].t(), s[1].t()) for s in sets]  # (the helper cuts the last axis)
-    assert torch.equal(a[:24].t(), _expert_major(by_column, 0, starts, lens))
-    assert torch.equal(grad_out[:24].t(), _expert_major(by_column, 1, starts, lens))
+    starts = [[sum(n[:e]) for e in range(4)] for n in lens]
+    group_lens = [torch.tensor(n) for n in lens]
+    for seed, widths in ((0, (8, 6)), (1, (6, 4))):
+        g = torch.Generator().manual_seed(seed)
+        sets = [
+            tuple(torch.randn(sum(n), w, generator=g).bfloat16() for w in widths) + (group_len,)
+            for n, group_len in zip(lens, group_lens)
+        ]
+        a, grad_out, merged_lens, merged_offs = merge_grouped_rows(sets)
+        assert merged_lens.tolist() == [4, 4, 11, 5] and merged_offs.tolist() == [0, 4, 8, 19, 24]
+        by_column = [(s[0].t(), s[1].t()) for s in sets]  # (the helper cuts the last axis)
+        assert torch.equal(a.t(), _expert_major(by_column, 0, starts, lens))
+        assert torch.equal(grad_out.t(), _expert_major(by_column, 1, starts, lens))
+    group_lens[1][0] += 0  # an in-place write: the plan of these tensors is no longer trusted
+    assert merge_grouped_rows(sets)[3].tolist() == [0, 4, 8, 19, 24]
 
 
 def test_merge_mx_columns():

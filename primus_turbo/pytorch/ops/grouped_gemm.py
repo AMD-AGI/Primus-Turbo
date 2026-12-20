@@ -29,7 +29,7 @@ __all__ = ["grouped_gemm"]
 def _merged_bgrad(main_grad: torch.Tensor, held: list, wgrad: dict) -> None:
     """The wgrad of the held micro-batches ``(a, grad_out, group_lens, group_offs)`` as one GEMM over all their
     rows, added into ``main_grad`` (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``)."""
-    operands = held[0] if len(held) == 1 else merge_grouped_rows(held)
+    operands = held[0] if len(held) == 1 else merge_grouped_rows([h[:3] for h in held])
     grouped_gemm_variable_k_accum_impl(*operands, out=main_grad, **wgrad)
 
 
@@ -90,6 +90,7 @@ class GroupedGemmFunc(torch.autograd.Function):
         num_cu: int | None,
         schedule: str = "static",
         fuse_bgrad_accum_pattern: Union[None, str] = None,
+        tight_offs: bool = False,  # group_offs is the prefix sum of group_lens (grouped_gemm made it)
     ):
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
         if len(group_lens) == 1:
@@ -122,6 +123,7 @@ class GroupedGemmFunc(torch.autograd.Function):
         ctx.schedule = schedule
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
+        ctx.tight_offs = tight_offs
         return out
 
     @staticmethod
@@ -193,7 +195,7 @@ class GroupedGemmFunc(torch.autograd.Function):
                 default_backend=BackendType.TRITON.value,
                 schedule=ctx.schedule,
             )
-            merge = merge_group() if ctx.fuse_bgrad_accum else 1
+            merge = merge_group() if ctx.fuse_bgrad_accum and ctx.tight_offs else 1
             if merge > 1:
                 # Held (detached: no graph kept) until the step's last micro-batch or ``merge`` of them, then
                 # one GEMM over all their rows reads and writes main_grad once.
@@ -216,7 +218,7 @@ class GroupedGemmFunc(torch.autograd.Function):
                     inplace_add_to_out=ctx.fuse_bgrad_accum,
                     out=ctx.main_grad,
                 )
-        return grad_a, grad_b, None, None, None, None, None, None
+        return grad_a, grad_b, None, None, None, None, None, None, None
 
 
 def grouped_gemm(
@@ -280,7 +282,8 @@ def grouped_gemm(
             'every XCD. Pass num_cu=None, or use schedule="static".'
         )
 
-    if group_offs is None:
+    tight_offs = group_offs is None
+    if tight_offs:
         group_offs = group_offs_from_lens(group_lens)
 
     return GroupedGemmFunc.apply(
@@ -292,4 +295,5 @@ def grouped_gemm(
         num_cu,
         schedule,
         fuse_bgrad_accum_pattern,
+        tight_offs,
     )

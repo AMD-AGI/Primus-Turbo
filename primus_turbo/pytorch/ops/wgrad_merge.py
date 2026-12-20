@@ -13,13 +13,14 @@ next to each other: this module builds those operands (``PRIMUS_TURBO_WGRAD_ACCU
 ``core.grad_ownership.merge_writes``).
 
 Every operand is a run of units along one axis, each micro-batch's units grouped by expert in
-expert order: rows of a BF16 ``[M, K]`` activation or gradient, or 16-column blocks of gfx1250's
-MXFP8 column copies (128-column groups of their packed scales). The merged operand keeps expert
-order, and within an expert the micro-batch order. Everything is computed on the device: no
-length is read back, so merging never waits for the GPU.
+expert order without gaps: rows of a BF16 ``[M, K]`` activation or gradient, or 16-column blocks
+of gfx1250's MXFP8 column copies (128-column groups of their packed scales). The merged operand
+keeps expert order, and within an expert the micro-batch order. Everything is computed on the
+device: no length is read back, so merging never waits for the GPU. Where the units go is worked
+out once for the operands that share their group lengths (an expert MLP's two wgrads).
 """
 
-from typing import List, Sequence, Tuple
+from typing import Callable, List, Sequence, Tuple
 
 import torch
 
@@ -30,6 +31,20 @@ __all__ = ["merge_group", "merge_destinations", "merge_grouped_rows", "merge_mx_
 # gfx1250's MX GEMMs may read one K step past an operand whose K ends in a half step (see
 # ``_tail_safe`` in flydsl/gemm/gfx1250/gemm_mxfp8_kernel.py); its quantizers allocate the same.
 _MX_STORAGE_SLACK = 4096
+
+# The last plan (where every unit goes) and what it was made for: an expert MLP's wgrads are merged
+# one after the other over the same group lengths. The tensors are kept so that their addresses stay
+# theirs.
+_last_plan = None
+
+
+def _shared_plan(tensors: Sequence[torch.Tensor], sizes: Tuple[int, ...], build: Callable):
+    """``build()``, or the last plan when it was made for these length tensors and operand sizes."""
+    global _last_plan
+    key = (tuple((t.data_ptr(), t.numel(), t._version) for t in tensors), sizes)
+    if _last_plan is None or _last_plan[0] != key:
+        _last_plan = (key, tuple(tensors), build())
+    return _last_plan[2]
 
 
 def merge_group() -> int:
@@ -43,56 +58,63 @@ def merge_destinations(
     """Where each micro-batch's units go in the merged operand.
 
     ``lens`` / ``starts`` ``[k, G]``: every micro-batch's units per expert and where they start (the
-    experts follow each other; padding may sit between them and behind the last); ``sizes``: the
-    units each micro-batch's operand holds. Returns the destination of every unit of every
-    micro-batch (int64 ``[sizes[i]]``) and the merged offsets ``[G + 1]``. The units of no expert go
-    behind the merged experts.
+    experts follow each other without gaps); ``sizes``: the units each micro-batch's operand holds.
+    Returns the destination of every unit of every micro-batch (int64 ``[sizes[i]]``) and the merged
+    offsets ``[G + 1]``. Units behind a micro-batch's last expert go behind the merged experts.
     """
     k, groups = lens.shape
     merged_offs = lens.new_zeros(groups + 1)
     merged_offs[1:] = lens.sum(0).cumsum(0)
-    # unit u of expert g in micro-batch i goes to u + shifts[i, g]: behind g's units of the earlier ones
-    shifts = merged_offs[:-1] + (lens.cumsum(0) - lens) - starts
     ends = starts + lens
-    spare = merged_offs[groups:]  # [1]: where the next unit of no expert goes
+    # unit u of expert g in micro-batch i goes to u + shifts[i, g]: behind g's units of the earlier
+    # micro-batches; shifts[i, G] is for the units behind the last expert
+    shifts = lens.new_empty(k, groups + 1)
+    shifts[:, :groups] = merged_offs[:groups] + (lens.cumsum(0) - lens) - starts
+    spare = merged_offs[groups]
     dests = []
     for i in range(k):
+        shifts[i, groups] = spare - ends[i, -1]
+        spare = spare + (sizes[i] - ends[i, -1])
         unit = torch.arange(sizes[i], device=lens.device)
-        expert = torch.searchsorted(ends[i], unit, right=True).clamp_(max=groups - 1)
-        used = (unit >= starts[i][expert]) & (unit < ends[i][expert])
-        unused = ~used
-        dests.append(torch.where(used, unit + shifts[i][expert], spare + unused.cumsum(0) - 1))
-        spare = spare + unused.sum()
+        dests.append(unit + shifts[i][torch.searchsorted(ends[i], unit, right=True)])
     return dests, merged_offs
 
 
 def merge_grouped_rows(
-    sets: Sequence[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+    sets: Sequence[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``[(a [M_i, K], grad_out [M_i, N], group_lens [G], group_offs [G + 1]), ...]`` -> ``(a, grad_out,
-    group_lens, group_offs)`` of all the micro-batches' rows, each expert's next to each other."""
-    lens = torch.stack([s[2] for s in sets])
-    starts = torch.stack([s[3][: lens.shape[1]] for s in sets])
-    dests, offs = merge_destinations(lens, starts, [s[0].shape[0] for s in sets])
-    rows = sum(s[0].shape[0] for s in sets)
+    """``[(a [M_i, K], grad_out [M_i, N], group_lens [G]), ...]`` (each expert's rows behind the one
+    before) -> ``(a, grad_out, group_lens, group_offs)`` of all the micro-batches' rows, each expert's
+    next to each other."""
+    sizes = tuple(s[0].shape[0] for s in sets)
+
+    def plan():
+        lens = torch.stack([s[2] for s in sets])
+        return (*merge_destinations(lens, lens.cumsum(1) - lens, sizes), lens.sum(0))
+
+    dests, offs, lens = _shared_plan([s[2] for s in sets], sizes, plan)
     merged = []
     for which in (0, 1):
-        out = sets[0][which].new_empty(rows, sets[0][which].shape[1])
+        out = sets[0][which].new_empty(sum(sizes), sets[0][which].shape[1])
         for dest, operands in zip(dests, sets):
             out.index_copy_(0, dest, operands[which])
         merged.append(out)
-    return merged[0], merged[1], lens.sum(0), offs
+    return merged[0], merged[1], lens, offs
 
 
-def _merge_units(parts: Sequence[torch.Tensor], dests: Sequence[torch.Tensor], unit: int, slack: int):
-    """``parts[i] [R, U_i, unit bytes]`` (uint8 views) with unit u of part i at ``dests[i][u]`` of the result."""
-    total = sum(p.shape[1] for p in parts)
-    source = torch.empty(total, dtype=torch.int64, device=parts[0].device)
+def _sources(dests: Sequence[torch.Tensor]) -> torch.Tensor:
+    """The unit of the concatenated micro-batches that sits at each place of the merged operand."""
+    source = torch.empty(sum(d.numel() for d in dests), dtype=torch.int64, device=dests[0].device)
     base = 0
-    for part, dest in zip(parts, dests):
-        source[dest] = torch.arange(base, base + part.shape[1], device=source.device)
-        base += part.shape[1]
-    rows = parts[0].shape[0]
+    for dest in dests:
+        source[dest] = torch.arange(base, base + dest.numel(), device=source.device)
+        base += dest.numel()
+    return source
+
+
+def _merge_units(parts: Sequence[torch.Tensor], source: torch.Tensor, unit: int, slack: int) -> torch.Tensor:
+    """``parts[i] [R, U_i, unit bytes]`` (uint8 views) with the concatenated unit ``source[u]`` at ``u``."""
+    rows, total = parts[0].shape[0], source.numel()
     out = torch.empty(rows * total * unit + slack, dtype=torch.uint8, device=source.device)
     merged = out[: rows * total * unit].view(rows, total, unit)
     torch.index_select(torch.cat(tuple(parts), dim=1), 1, source, out=merged)
@@ -106,22 +128,29 @@ def merge_mx_columns(
     (16x16 blocks of codes, scales packed ``[rows / 32, T_i / 128, 32, 4]``, each expert's columns padded to
     128) -> ``(a, a_scale, b, b_scale, group_lens, group_offs)`` over all the micro-batches' columns, each
     expert's 128-padded runs next to each other."""
-    offs = torch.stack([s[4] for s in sets])
-    lens, offs = offs[:, 1:] - offs[:, :-1], offs[:, :-1]
+    sizes = tuple(s[0].shape[1] // 128 for s in sets)
+
+    def plan():
+        offs = torch.stack([s[4] for s in sets]) // 128
+        groups, merged_offs = merge_destinations(offs[:, 1:] - offs[:, :-1], offs[:, :-1], sizes)
+        # a 128-column group is 8 blocks of 16 columns
+        block = torch.arange(8, device=offs.device)
+        blocks = [(dest[:, None] * 8 + block).reshape(-1) for dest in groups]
+        merged_offs = merged_offs * 128
+        return _sources(blocks), _sources(groups), merged_offs[1:] - merged_offs[:-1], merged_offs
+
+    blocks, groups, group_lens, group_offs = _shared_plan([s[4] for s in sets], sizes, plan)
     merged = []
-    merged_offs = None
-    for which, step, unit in ((0, 16, 256), (1, 128, 128), (2, 16, 256), (3, 128, 128)):
+    for which in range(4):
         first = sets[0][which]
-        scale = which in (1, 3)
-        assert scale or first.shape[0] % 16 == 0, "MX codes come in whole 16-row blocks"
-        rows = first.shape[0] if scale else first.shape[0] // 16
-        parts = [s[which].view(torch.uint8).view(rows, -1, unit) for s in sets]
-        dests, o = merge_destinations(lens // step, offs // step, [p.shape[1] for p in parts])
-        out = _merge_units(parts, dests, unit, 0 if scale else _MX_STORAGE_SLACK)
-        if scale:
-            merged.append(out.view(rows, -1, 32, 4).view(first.dtype))
-        else:
+        if which in (1, 3):  # packed scales: 128 bytes per (32 rows, 128 columns)
+            parts = [s[which].view(torch.uint8).view(first.shape[0], -1, 128) for s in sets]
+            merged.append(
+                _merge_units(parts, groups, 128, 0).view(first.shape[0], -1, 32, 4).view(first.dtype)
+            )
+        else:  # codes: 256 bytes per 16 x 16 block
+            assert first.shape[0] % 16 == 0, "MX codes come in whole 16-row blocks"
+            parts = [s[which].view(torch.uint8).view(first.shape[0] // 16, -1, 256) for s in sets]
+            out = _merge_units(parts, blocks, 256, _MX_STORAGE_SLACK)
             merged.append(out.view(first.shape[0], -1).view(first.dtype))
-            merged_offs = o * step
-    group_lens = merged_offs[1:] - merged_offs[:-1]
-    return merged[0], merged[1], merged[2], merged[3], group_lens, merged_offs
+    return merged[0], merged[1], merged[2], merged[3], group_lens, group_offs
