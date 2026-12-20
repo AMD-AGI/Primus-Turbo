@@ -29,6 +29,11 @@ from primus_turbo.pytorch.core.quantized_tensor import (
 )
 from primus_turbo.pytorch.core.utils import is_gfx942, is_gfx950_device, is_gfx1250
 from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl import FP4_GEMM_MAX_OUT_BYTES
+from primus_turbo.pytorch.kernels.gemm.gemm_fp8_h16_prequant_impl import (
+    FP8H16PrequantizedWeight,
+    gemm_fp8_h16_prequant_w_fwd_impl,
+    gemm_mxfp4_h16_bwd_prequant_w_impl,
+)
 from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import (
     gemm_fp8_accum_impl,
     gemm_fp8_impl,
@@ -1012,6 +1017,11 @@ class FP8GemmTensorMXFP4BwdFunction(torch.autograd.Function):
     and this function write nothing they were given. M is zero-padded to 256 rows and the output sliced back.
 
     Saved for the backward: the two column packs, each only for the gradient that reads it (``ctx.needs_input_grad``).
+
+    A weight that is an ``FP8H16PrequantizedWeight`` (the gathered packs of an FSDP2 pre-quantized gather) is not packed: the forward GEMM reads
+    its FP8 rows and scale (``gemm_fp8_h16_prequant_w_fwd_impl``), the backward its column planes (``gemm_mxfp4_h16_bwd_prequant_w_impl``), and
+    ``weight_scale_inv`` / ``weight_ready`` are not read; the third output is empty. What is saved for it is the weight tensor (it holds the
+    planes) and the activation's column pack.
     """
 
     @staticmethod
@@ -1033,43 +1043,64 @@ class FP8GemmTensorMXFP4BwdFunction(torch.autograd.Function):
         x_fp8, x_si, x_col, x_col_s, x_next = quantize_fp8_mxfp4_h16_dual_impl(
             x, act_scale_inv, act_ready, delayed
         )
-        w_fp8, w_si, w_col, w_col_s, w_next = quantize_fp8_mxfp4_h16_dual_impl(
-            w.contiguous(), weight_scale_inv, weight_ready, delayed
-        )
-        out = gemm_fp8_impl(
-            x_fp8,
-            x_si,
-            False,
-            w_fp8,
-            w_si,
-            True,
-            torch.bfloat16,
-            False,
-            granularity=ScalingGranularity.TENSORWISE.value,
-            default_backend=_stage_backend(config, BackendType.FLYDSL),
-        )
+        backend = _stage_backend(config, BackendType.FLYDSL)
+        prequant = isinstance(w, FP8H16PrequantizedWeight)
+        ctx.prequant_w = prequant
+        if prequant:
+            # the weight arrived packed (the gathered FP8 rows and column planes): nothing to pack, no weight scale state to read
+            out = gemm_fp8_h16_prequant_w_fwd_impl(x_fp8, x_si, w, backend)
+            w_next = x_fp8.new_empty((0,), dtype=torch.float32)
+        else:
+            w_fp8, w_si, w_col, w_col_s, w_next = quantize_fp8_mxfp4_h16_dual_impl(
+                w.contiguous(), weight_scale_inv, weight_ready, delayed
+            )
+            out = gemm_fp8_impl(
+                x_fp8,
+                x_si,
+                False,
+                w_fp8,
+                w_si,
+                True,
+                torch.bfloat16,
+                False,
+                granularity=ScalingGranularity.TENSORWISE.value,
+                default_backend=backend,
+            )
         if mp != m:
             out = out[:m]
         if want_grad:
             empty = x_col.new_empty((0,), dtype=torch.uint8)
-            ctx.save_for_backward(
-                w_col if ctx.needs_input_grad[0] else empty,
-                w_col_s if ctx.needs_input_grad[0] else empty,
-                x_col if ctx.needs_input_grad[1] else empty,
-                x_col_s if ctx.needs_input_grad[1] else empty,
-            )
+            if prequant:
+                ctx.save_for_backward(
+                    w,
+                    x_col if ctx.needs_input_grad[1] else empty,
+                    x_col_s if ctx.needs_input_grad[1] else empty,
+                )
+            else:
+                ctx.save_for_backward(
+                    w_col if ctx.needs_input_grad[0] else empty,
+                    w_col_s if ctx.needs_input_grad[0] else empty,
+                    x_col if ctx.needs_input_grad[1] else empty,
+                    x_col_s if ctx.needs_input_grad[1] else empty,
+                )
         ctx.mark_non_differentiable(x_next, w_next)
         return out, x_next, w_next
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor, _grad_act_next, _grad_weight_next):
-        w_col, w_col_s, x_col, x_col_s = ctx.saved_tensors
         want_dgrad, want_wgrad = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         # the one conversion, here where its cost is visible: the incoming gradient may be an expanded or non-bf16 view
         grad_out = grad_out.to(torch.bfloat16).contiguous()
-        grad_x, grad_w = gemm_mxfp4_h16_bwd_impl(
-            grad_out, w_col, w_col_s, x_col, x_col_s, want_dgrad, want_wgrad
-        )
+        if ctx.prequant_w:
+            w, x_col, x_col_s = ctx.saved_tensors
+            grad_x, grad_w = gemm_mxfp4_h16_bwd_prequant_w_impl(
+                grad_out, w, x_col, x_col_s, want_dgrad, want_wgrad
+            )
+        else:
+            w_col, w_col_s, x_col, x_col_s = ctx.saved_tensors
+            grad_x, grad_w = gemm_mxfp4_h16_bwd_impl(
+                grad_out, w_col, w_col_s, x_col, x_col_s, want_dgrad, want_wgrad
+            )
         return (
             grad_x if want_dgrad else None,  # x
             grad_w if want_wgrad else None,  # w
@@ -1093,8 +1124,10 @@ def _gemm_fp8_mxfp4_backward(
     scaling_state: Optional[DelayedScalingStateOnUse],
 ) -> torch.Tensor:
     """``gemm_fp8`` for a config with an MXFP4 backward (``dgrad_format`` / ``wgrad_format`` = E2M1_X2): ``a [M, K] @ b [N, K].T``
-    on ``FP8GemmTensorMXFP4BwdFunction``. Every refusal names the argument or the config field (``ValueError`` /
-    ``TypeError`` / ``RuntimeError``), before anything is packed."""
+    on ``FP8GemmTensorMXFP4BwdFunction``. ``b`` may be an ``FP8H16PrequantizedWeight`` (the gathered packs of an FSDP2 pre-quantized gather,
+    ``quantization_fp8_h16_prequant``): it is read as it is and its scale is not a state of ``scaling_state``, whose weight slot and ready flag
+    are then neither read nor written. Every refusal names the argument or the config field (``ValueError`` / ``TypeError`` /
+    ``RuntimeError``), before anything is packed."""
     mxfp4_backward_recipe(config)  # a field set after construction is refused here, naming it
     delayed = config.strategy == ScalingStrategy.DELAYED
     if delayed != (scaling_state is not None):
@@ -1106,8 +1139,12 @@ def _gemm_fp8_mxfp4_backward(
         b, (QuantizedTensor, QuantizedTensorPair)
     ):
         raise ValueError(
-            "the MXFP4 backward (Float8QuantConfig dgrad_format / wgrad_format = E2M1_X2) takes plain bf16 tensors: "
-            "pre-quantized operands are not supported"
+            "the MXFP4 backward (Float8QuantConfig dgrad_format / wgrad_format = E2M1_X2) takes plain bf16 tensors, or an "
+            "FP8H16PrequantizedWeight as the weight: QuantizedTensor / QuantizedTensorPair pre-quantized operands are not supported"
+        )
+    if isinstance(a, FP8H16PrequantizedWeight):
+        raise ValueError(
+            "an FP8H16PrequantizedWeight is only the weight operand (b) of the MXFP4 backward, not the activation (a)"
         )
     if scaling_state is not None:
         if not isinstance(scaling_state, DelayedScalingStateOnUse):
@@ -1142,8 +1179,11 @@ def _gemm_fp8_mxfp4_backward(
         raise ValueError(f"FP8 forward with an MXFP4 backward (Float8QuantConfig E2M1_X2 backward): {err}")
 
     want_grad = torch.is_grad_enabled() and (a.requires_grad or b.requires_grad)
+    prequant = isinstance(b, FP8H16PrequantizedWeight)
     if delayed:
         act_scale_inv, weight_scale_inv, act_ready, weight_ready = scaling_state._on_use_cast_args()
+        if prequant:  # the weight's scale is the gathered one: the state's weight slot is not an argument
+            weight_scale_inv, weight_ready = None, False
     else:
         act_scale_inv, weight_scale_inv, act_ready, weight_ready = None, None, False, False
     out, act_next, weight_next = FP8GemmTensorMXFP4BwdFunction.apply(
@@ -1152,8 +1192,11 @@ def _gemm_fp8_mxfp4_backward(
     if delayed:
         # update on use: the next scales, which the pack read off the tensors it just cast
         scaling_state.scale_inv[0].copy_(act_next)
-        scaling_state.scale_inv[1].copy_(weight_next)
-        scaling_state._ready = (True, True, True)
+        if prequant:
+            scaling_state._ready = (True, scaling_state._ready[1], True)
+        else:
+            scaling_state.scale_inv[1].copy_(weight_next)
+            scaling_state._ready = (True, True, True)
     return out
 
 
@@ -1245,6 +1288,9 @@ def gemm_fp8(
     multiples of 256 and any M, no ``fuse_bgrad_accum_pattern``. The forward GEMM is FlyDSL unless the config's
     ``default_backend`` says otherwise; the backward GEMMs are FlyDSL kernels. A DELAYED strategy needs an MXFP4 backward:
     with an FP8 backward there is no recipe for its scales in this build. The path is traced like the tensorwise one.
+    ``b`` may also be an ``FP8H16PrequantizedWeight``, the gathered FP8 rows and MXFP4 column planes of an FSDP2 pre-quantized gather
+    (``primus_turbo.pytorch.ops.fp8_prequant``): the forward reads its FP8 rows and scale, the backward its column planes, nothing is packed, and a
+    ``scaling_state`` is then used for the activation only (its weight scale and ready flag are neither read nor written).
 
     Example::
 

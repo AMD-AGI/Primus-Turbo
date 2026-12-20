@@ -961,19 +961,22 @@ def test_no_public_gemm_a6w4_no_public_h16_quantizer_and_no_flux_name():
     assert [n for n in impl.__all__ if "flux" in n.lower()] == []
     registered = [
         n for n in dir(torch.ops.primus_turbo) if "a6w4" in n or "h16" in n
-    ]  # the A6W4 ops: gemm_fp6's two and the two that read its pre-quantized planes, mlp_fp6's two (test_mlp_fp6_a6w4.py), mlp_proj_fp6's two (test_mlp_proj_fp6_a6w4.py), the owner pack and the per-rank shard pack, the two ops of the FP8 forward on the same H16 backward, and no other
+    ]  # the A6W4 ops: gemm_fp6's two and the two that read its pre-quantized planes, mlp_fp6's two (test_mlp_fp6_a6w4.py), mlp_proj_fp6's two (test_mlp_proj_fp6_a6w4.py), the owner pack and the per-rank shard pack, the ops of the FP8 forward on the same H16 backward (the dual pack, the backward GEMM, the forward and the backward that read its pre-quantized weight, the weight shard pack), and no other
     assert sorted(registered) == [
         "gemm_fp6_a6w4_bwd_impl",
         "gemm_fp6_a6w4_fwd_impl",
         "gemm_fp6_a6w4_planes_bwd_impl",
         "gemm_fp6_a6w4_planes_fwd_impl",
+        "gemm_fp8_h16_prequant_w_fwd_impl",
         "gemm_mxfp4_h16_bwd_impl",
+        "gemm_mxfp4_h16_bwd_prequant_w_impl",
         "mlp_fp6_a6w4_bwd_impl",
         "mlp_fp6_a6w4_fwd_impl",
         "mlp_proj_fp6_a6w4_bwd_impl",
         "mlp_proj_fp6_a6w4_fwd_impl",
         "quantize_a6w4_weight_shard_impl",
         "quantize_a6w4h16_dual_out_impl",
+        "quantize_fp8_h16_weight_shard_impl",
         "quantize_fp8_mxfp4_h16_dual_impl",
     ], registered
 

@@ -94,7 +94,8 @@ class DelayedScalingStateOnUse:
 
     ``scale_inv`` is an ``(input, weight, output gradient)`` triple of 0-d float32 tensors (the last is unused),
     ``format`` is the config's FP8 format, which ``gemm_fp8`` checks. Each operand casts with a scale measured on the spot
-    until it has one from an earlier call; ``ready`` is true once the input and the weight have one.
+    until it has one from an earlier call; ``ready`` is true once the input and the weight have one. A state used only with a
+    pre-quantized gathered weight (``FP8H16PrequantizedWeight``) never fills its weight slot, so its ``ready`` stays False.
     """
 
     def __init__(self, config: Float8QuantConfig, device: Optional[torch.device] = None):
@@ -116,7 +117,8 @@ class DelayedScalingStateOnUse:
 
     @property
     def ready(self) -> bool:
-        """Whether every operand casts with a stored scale."""
+        """Whether every operand casts with a stored scale. False for good on a state used only with a pre-quantized gathered
+        weight (``FP8H16PrequantizedWeight``): that weight's scale travels with it, so the weight slot is never filled."""
         return all(self._ready)
 
     def _on_use_cast_args(self) -> tuple:
