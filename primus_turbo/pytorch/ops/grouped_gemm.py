@@ -30,7 +30,7 @@ def _merged_bgrad(main_grad: torch.Tensor, held: list, wgrad: dict) -> None:
     """The wgrad of the held micro-batches ``(a, grad_out, group_lens, group_offs)`` as one GEMM over all their
     rows, added into ``main_grad`` (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``)."""
     operands = held[0] if len(held) == 1 else merge_grouped_rows([h[:3] for h in held])
-    grouped_gemm_variable_k_accum_impl(*operands, out=main_grad, **wgrad)
+    grouped_gemm_variable_k_accum_impl(*operands, out=main_grad, allow_overwrite=True, **wgrad)
 
 
 def _bgrad_grouped_gemm_impl_wrapper(
@@ -73,7 +73,11 @@ def _bgrad_grouped_gemm_impl_wrapper(
     # beta=1 epilogue. Backends without it report `inplace_add_to_out` as unsupported,
     # which keeps an explicitly pinned backend or auto-tune from silently landing
     # somewhere that ignores `out`.
-    grouped_gemm_variable_k_accum_impl(*inputs, default_backend=default_backend, out=out, **options)
+    # allow_overwrite: a fused weight's main_grad has this wgrad as its only writer, so the
+    # first one of a step may replace it (PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT).
+    grouped_gemm_variable_k_accum_impl(
+        *inputs, default_backend=default_backend, out=out, allow_overwrite=True, **options
+    )
 
     return _get_dummy_wgrad(out.shape, b.dtype)
 

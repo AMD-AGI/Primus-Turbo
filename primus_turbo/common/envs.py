@@ -289,9 +289,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # accumulating into it, when the caller allows it and no CUDA graph is being captured. The
     # dense MXFP6 wgrad (``gemm_fp6`` with a fused ``main_grad``) follows the same switch for a
     # bf16 ``main_grad``. Both replace ``out`` on every write: one write per optimizer step only.
-    # On gfx1250 the fused MXFP8 expert wgrad (``grouped_mlp_fp8``) follows it too, for the first
-    # write of a step alone (``core.grad_ownership.first_write_due``), so several micro-batches
-    # per step still add up.
+    # On gfx1250 the fused MXFP8 expert wgrad (``grouped_mlp_fp8``) and the fused BF16
+    # ``grouped_gemm`` wgrad into an fp32 ``main_grad`` follow it too, for the first write of a
+    # step alone (``core.grad_ownership.first_write_due``), so several micro-batches per step
+    # still add up.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),
