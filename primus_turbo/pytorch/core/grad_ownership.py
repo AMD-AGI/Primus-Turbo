@@ -24,9 +24,16 @@ producer records its replacement with ``first_write=True``, which tells the cons
 that the slice may stay uncleared in a step of any number of micro-batches
 (:func:`first_write_slices`). Without a consumer that calls :func:`begin_step`, no
 write is ever due as a first write and the producer keeps accumulating.
+
+Such a producer can also run several micro-batches' wgrads as one: the contraction
+then runs over all their rows, and ``main_grad`` is read and written once instead of
+once per micro-batch. It hands every write to :func:`merge_writes`, which holds the
+operands until the step's last write of that slice (the consumer says how many a step
+has: ``begin_step(writes_per_step)``) or until enough are held, and the consumer calls
+:func:`flush_held` with the slices of a gradient buffer before it reads that buffer.
 """
 
-from typing import FrozenSet, Iterable, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 import torch
 
@@ -34,6 +41,8 @@ __all__ = [
     "record_overwrite",
     "first_write_due",
     "first_write_slices",
+    "merge_writes",
+    "flush_held",
     "note_skipped",
     "validate_overwritten",
     "begin_step",
@@ -51,6 +60,19 @@ _first_write: Set[Slice] = set()
 _previous_first_write: FrozenSet[Slice] = frozenset()
 _ever_recorded = False
 _step_begun = False
+# Writes each slice gets in the current step (the consumer's micro-batch count), and the
+# writes held back for a merged one.
+_writes_per_step = 1
+_held: Dict[Slice, "_HeldWrites"] = {}
+
+
+class _HeldWrites:
+    """The writes of one slice in the current step: how many arrived, and those not yet run."""
+
+    __slots__ = ("main_grad", "operands", "seen", "flush")
+
+    def __init__(self):
+        self.main_grad, self.operands, self.seen, self.flush = None, [], 0, None
 
 
 def _key(main_grad: torch.Tensor) -> Slice:
@@ -105,16 +127,81 @@ def validate_overwritten(slices: Iterable[Slice]) -> None:
     _raise_if_unwritten(relevant - _written)
 
 
-def begin_step() -> FrozenSet[Slice]:
-    """Rotate the producer log and return slices overwritten in the prior step."""
+def begin_step(writes_per_step: int = 1) -> FrozenSet[Slice]:
+    """Rotate the producer log and return slices overwritten in the prior step.
+
+    ``writes_per_step``: how many writes each slice gets before the consumer reads it (the
+    step's micro-batch count), for :func:`merge_writes`. Writes still held belong to a step
+    that never read its buffers and are dropped with it.
+    """
     global _written, _skipped, _previous, _first_write, _previous_first_write, _step_begun
+    global _writes_per_step
     _previous = frozenset(_written)
     _previous_first_write = frozenset(_first_write)
     _written = set()
     _skipped = set()
     _first_write = set()
     _step_begun = True
+    _held.clear()
+    _writes_per_step = max(int(writes_per_step), 1)
     return _previous
+
+
+def _storages(operands) -> Set[int]:
+    return {t.data_ptr() for t in operands if isinstance(t, torch.Tensor) and t.numel()}
+
+
+def merge_writes(
+    main_grad: torch.Tensor,
+    operands: Tuple[Any, ...],
+    flush: Callable[[torch.Tensor, List[Tuple[Any, ...]]], Any],
+    group: int,
+) -> Optional[List[Tuple[Any, ...]]]:
+    """Hand over one write of ``main_grad``; get back the writes to run now, or None.
+
+    ``operands`` is what the producer's merged write needs of this micro-batch (tensors it
+    may keep: detached, and not a buffer that is reused), ``flush(main_grad, [operands,
+    ...])`` runs the write of a list of them, and ``group`` is the most it merges.
+
+    Returns the held operands with these as the last when the write is due: this is the
+    step's last write of the slice, or ``group`` are held. Otherwise the operands are kept
+    and None is returned: the producer returns without writing, and whatever is still held
+    when the consumer needs the buffer runs in :func:`flush_held`. Nothing is held without a
+    consumer that announced more than one write per step.
+    """
+    key = _key(main_grad)
+    held = _held.get(key)
+    if group <= 1 or _writes_per_step <= 1:
+        if held is None or not held.operands:
+            return [operands]
+        due, held.operands = held.operands + [operands], []
+        return due
+    if held is None:
+        held = _held[key] = _HeldWrites()
+    if _storages(operands) & {ptr for kept in held.operands for ptr in _storages(kept)}:
+        raise RuntimeError(
+            "a wgrad operand arrived in the storage of one still held for a merged write: its "
+            "producer reuses that buffer, so the held values are gone. Turn the merged wgrad "
+            "off (PRIMUS_TURBO_WGRAD_ACCUM_MERGE=0)."
+        )
+    held.main_grad, held.flush = main_grad, flush
+    held.seen += 1
+    held.operands.append(operands)
+    if held.seen < _writes_per_step and len(held.operands) < group:
+        return None
+    due, held.operands = held.operands, []
+    return due
+
+
+def flush_held(slices: Optional[Iterable[Slice]] = None) -> None:
+    """Run the writes still held, of ``slices`` or of every slice: the consumer is about to
+    read those gradient buffers."""
+    keys = list(_held) if slices is None else [key for key in slices if key in _held]
+    for key in keys:
+        held = _held[key]
+        if held.operands:
+            due, held.operands = held.operands, []
+            held.flush(held.main_grad, due)
 
 
 def first_write_slices() -> FrozenSet[Slice]:

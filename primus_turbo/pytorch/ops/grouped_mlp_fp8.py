@@ -4,10 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
+from functools import partial
 from typing import Optional, Union
 
 import torch
 
+from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
     MXFP8_BLOCK_SIZE,
@@ -53,6 +55,7 @@ from primus_turbo.pytorch.ops.utils import (
     _setup_fused_grad_accum,
     mx1250_recipes,
 )
+from primus_turbo.pytorch.ops.wgrad_merge import merge_group, merge_mx_columns
 
 __all__ = [
     "CONSUMES_PERMUTE_SEAM_MXFP8",
@@ -68,6 +71,34 @@ CONSUMES_PERMUTE_SEAM_MXFP8 = True
 
 
 _SUPPORTED_ACTIVATIONS = ("silu", "gelu")
+
+
+def _merged_mx_wgrad(main_grad: torch.Tensor, held: list, wgrad: dict) -> None:
+    """gfx1250: the wgrad of the held micro-batches ``(a, a_scales, b, b_scales, group_lens, group_offs)`` (their
+    column copies) as one GEMM over all their columns, into ``main_grad``."""
+    a, a_scales, b, b_scales, group_lens, group_offs = (
+        held[0] if len(held) == 1 else merge_mx_columns([(h[0], h[1], h[2], h[3], h[5]) for h in held])
+    )
+    _grouped_gemm_fp8_variable_k_impl_wrapper(
+        a, b, a_scales, b_scales, group_lens, group_offs, inplace_add_to_out=True, out=main_grad, **wgrad
+    )
+
+
+def _mx_wgrad(fuse: bool, main_grad: Optional[torch.Tensor], operands: tuple, wgrad: dict, merge: int):
+    """One micro-batch's wgrad ``a @ b^T`` of the column copies ``(a, a_scales, b, b_scales, group_lens,
+    group_offs)``: returned, fused into ``main_grad``, or (``merge`` > 1) held for a GEMM over several
+    micro-batches' columns that reads and writes ``main_grad`` once."""
+    a, a_scales, b, b_scales, group_lens, group_offs = operands
+    if not (fuse and merge > 1):
+        return _grouped_gemm_fp8_variable_k_impl_wrapper(
+            a, b, a_scales, b_scales, group_lens, group_offs, inplace_add_to_out=fuse, out=main_grad, **wgrad
+        )
+    held = grad_ownership.merge_writes(
+        main_grad, tuple(t.detach() for t in operands), partial(_merged_mx_wgrad, wgrad=wgrad), merge
+    )
+    if held is not None:
+        _merged_mx_wgrad(main_grad, held, wgrad)
+    return _get_dummy_wgrad(main_grad.shape, wgrad["out_dtype"])
 
 
 def _check_activation(activation: str, clamp_limit: Union[None, float]) -> Union[None, float]:
@@ -740,15 +771,7 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
             **quant_kw,
         )
         default_backend = BackendType.FLYDSL.value
-
-        # grad_w2 = gradO_col @ act_col^T, contracting M.
-        grad_w2 = _grouped_gemm_fp8_variable_k_impl_wrapper(
-            go_col,
-            act_col,
-            go_col_scale,
-            act_col_scale,
-            go_lens_col,
-            go_offs_col,
+        wgrad = dict(
             trans_a=False,
             trans_b=False,
             trans_c=False,
@@ -756,8 +779,17 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
             granularity=ctx.config.granularity.value,
             num_cu=ctx.num_cu,
             default_backend=default_backend,
-            inplace_add_to_out=ctx.fuse_w2_accum,
-            out=ctx.w2_main_grad,
+        )
+        # gfx1250 can run several micro-batches' wgrads as one GEMM (PRIMUS_TURBO_WGRAD_ACCUM_MERGE)
+        merge = merge_group() if is_gfx1250() else 1
+
+        # grad_w2 = gradO_col @ act_col^T, contracting M.
+        grad_w2 = _mx_wgrad(
+            ctx.fuse_w2_accum,
+            ctx.w2_main_grad,
+            (go_col, go_col_scale, act_col, act_col_scale, go_lens_col, go_offs_col),
+            wgrad,
+            merge,
         )
 
         # dgrad against w2_col, contracting K_out; the epilogue turns it into the
@@ -802,22 +834,12 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
         )[:M]
 
         # grad_w1 = grad_l1_col @ x_col^T, contracting M.
-        grad_w1 = _grouped_gemm_fp8_variable_k_impl_wrapper(
-            gl_col,
-            x_col,
-            gl_col_scale,
-            x_col_scale,
-            go_lens_col,
-            go_offs_col,
-            trans_a=False,
-            trans_b=False,
-            trans_c=False,
-            out_dtype=ctx.out_dtype,
-            granularity=ctx.config.granularity.value,
-            num_cu=ctx.num_cu,
-            default_backend=default_backend,
-            inplace_add_to_out=ctx.fuse_w1_accum,
-            out=ctx.w1_main_grad,
+        grad_w1 = _mx_wgrad(
+            ctx.fuse_w1_accum,
+            ctx.w1_main_grad,
+            (gl_col, gl_col_scale, x_col, x_col_scale, go_lens_col, go_offs_col),
+            wgrad,
+            merge,
         )
 
         return (

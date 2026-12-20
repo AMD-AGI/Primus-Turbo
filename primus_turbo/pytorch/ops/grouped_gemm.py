@@ -4,10 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
+from functools import partial
 from typing import Optional, Union
 
 import torch
 
+from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.kernels.gemm.gemm_impl import gemm_accum_impl, gemm_impl
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
@@ -19,8 +21,16 @@ from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
     group_offs_from_lens,
 )
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
+from primus_turbo.pytorch.ops.wgrad_merge import merge_group, merge_grouped_rows
 
 __all__ = ["grouped_gemm"]
+
+
+def _merged_bgrad(main_grad: torch.Tensor, held: list, wgrad: dict) -> None:
+    """The wgrad of the held micro-batches ``(a, grad_out, group_lens, group_offs)`` as one GEMM over all their
+    rows, added into ``main_grad`` (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``)."""
+    operands = held[0] if len(held) == 1 else merge_grouped_rows(held)
+    grouped_gemm_variable_k_accum_impl(*operands, out=main_grad, **wgrad)
 
 
 def _bgrad_grouped_gemm_impl_wrapper(
@@ -175,20 +185,37 @@ class GroupedGemmFunc(torch.autograd.Function):
                 default_backend=BackendType.TRITON.value,
                 schedule=ctx.schedule,
             )
-            grad_b = _bgrad_grouped_gemm_impl_wrapper(
-                a,
-                grad_out,
-                group_lens,
-                group_offs,
+            wgrad = dict(
                 trans_a=not ctx.trans_a,
                 trans_b=False,
                 trans_c=ctx.trans_b,
                 num_cu=ctx.num_cu,
                 default_backend=BackendType.TRITON.value,
                 schedule=ctx.schedule,
-                inplace_add_to_out=ctx.fuse_bgrad_accum,
-                out=ctx.main_grad,
             )
+            merge = merge_group() if ctx.fuse_bgrad_accum else 1
+            if merge > 1:
+                # Held (detached: no graph kept) until the step's last micro-batch or ``merge`` of them, then
+                # one GEMM over all their rows reads and writes main_grad once.
+                held = grad_ownership.merge_writes(
+                    ctx.main_grad,
+                    (a.detach(), grad_out.detach(), group_lens, group_offs),
+                    partial(_merged_bgrad, wgrad=wgrad),
+                    merge,
+                )
+                if held is not None:
+                    _merged_bgrad(ctx.main_grad, held, wgrad)
+                grad_b = _get_dummy_wgrad(ctx.main_grad.shape, b.dtype)
+            else:
+                grad_b = _bgrad_grouped_gemm_impl_wrapper(
+                    a,
+                    grad_out,
+                    group_lens,
+                    group_offs,
+                    **wgrad,
+                    inplace_add_to_out=ctx.fuse_bgrad_accum,
+                    out=ctx.main_grad,
+                )
         return grad_a, grad_b, None, None, None, None, None, None
 
 

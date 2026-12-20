@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
+    PRIMUS_TURBO_WGRAD_ACCUM_MERGE: int = 0
     PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM: bool = False
     PRIMUS_TURBO_JAX_DEEPEP_MODE: str | None = None
     PT_MEGA_FP8_COMBINE_AUTOTUNE: bool = True
@@ -293,6 +294,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per step still add up.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
+    ),
+    # The most micro-batches whose fused expert wgrads run as one GEMM over all their rows, so
+    # that ``main_grad`` is read and written once for them instead of once per micro-batch (0 and
+    # 1: off). The BF16 ``grouped_gemm`` follows it, and on gfx1250 the fused MXFP8
+    # ``grouped_mlp_fp8``. It needs a consumer that gives ``core.grad_ownership.begin_step`` the
+    # step's micro-batch count and calls ``flush_held`` before it reads a gradient buffer (Primus's
+    # gradient-buffer ownership patch); without one nothing is merged. Every micro-batch that is
+    # held keeps its wgrad operands alive until the merged GEMM. A value that is not a
+    # non-negative integer raises ValueError.
+    "PRIMUS_TURBO_WGRAD_ACCUM_MERGE": env_non_negative_int(
+        "PRIMUS_TURBO_WGRAD_ACCUM_MERGE", 0, "expected a non-negative integer (micro-batches)"
     ),
     # ================== Expert parallel ==================
     # A non-zero integer runs the EP dispatch/combine kernels on the caller's current stream
