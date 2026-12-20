@@ -394,13 +394,15 @@ def _first_write_case(kind):
                            fuse_bgrad_accum_pattern="megatron")  # fmt: skip
             out.backward(dy)
 
-    def two_microbatches(fill):
+    def two_microbatches(fill, after_first=lambda main_grads: None):
         cached = [_cached(w, torch.float32) for w in weights]
-        for p in cached:
-            p.data.main_grad.fill_(fill)
-        for _ in range(2):
-            run(cached)
-        return [p.data.main_grad for p in cached]
+        main_grads = [p.data.main_grad for p in cached]
+        for main_grad in main_grads:
+            main_grad.fill_(fill)
+        run(cached)
+        after_first(main_grads)
+        run(cached)
+        return main_grads
 
     return two_microbatches
 
@@ -419,6 +421,23 @@ def test_fused_wgrad_first_write(first_write, kind):
     assert all(torch.equal(a, b) for a, b in zip(got, ref))
     first_write.begin_step()
     assert {(g.data_ptr(), g.numel(), g.dtype) for g in got} <= first_write.first_write_slices()
+
+
+@on_gfx1250
+def test_fused_wgrad_merged(first_write, monkeypatch):
+    """``PRIMUS_TURBO_WGRAD_ACCUM_MERGE=2`` under a consumer that announces two writes per step: the first
+    micro-batch's expert wgrads are held, the second runs both as one GEMM per weight, whose sums are those of the
+    two separate GEMMs up to the order of the fp32 additions."""
+    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_MERGE", "2")
+    two_microbatches = _first_write_case("mlp")
+    ref = two_microbatches(0.0)  # no consumer: nothing is held
+
+    def held(main_grads):
+        assert all((g == 3.0).all() for g in main_grads), "written before the step's last micro-batch"
+
+    first_write.begin_step(writes_per_step=2)
+    for got, want in zip(two_microbatches(3.0, held), ref):
+        assert snr_db(got, want) >= 100
 
 
 def _combine(rows, order, k):

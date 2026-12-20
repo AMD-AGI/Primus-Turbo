@@ -170,6 +170,29 @@ def test_muse_spark_expert_wgrads_into_bf16_main_grad(flydsl_grouped_gemm):
         assert (got.float() - ref).abs().sum() <= (sep.float() - ref).abs().sum() * 1.001
 
 
+def test_muse_spark_expert_wgrads_merged(flydsl_grouped_gemm, first_write, monkeypatch):
+    """``PRIMUS_TURBO_WGRAD_ACCUM_MERGE=2`` under a consumer that announces two writes per step: fc2's wgrad of
+    the first micro-batch is held, and one GEMM over both micro-batches' rows then stores their sum."""
+    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_MERGE", "2")
+    w = _expert_weights()[1]
+    w.main_grad.fill_(float("nan"))
+    ref = torch.zeros(w.shape, device="cuda")
+    first_write.begin_step(writes_per_step=MICRO_BATCHES)
+    for mb in range(MICRO_BATCHES):
+        assert w.main_grad.isnan().all(), "written before the step's last micro-batch"
+        g = torch.Generator(device="cuda").manual_seed(1000 + mb)
+        lens, offs = _routing(mb)
+        act = torch.randn(int(offs[-1]), FFN, device="cuda", generator=g).to(torch.bfloat16)
+        dy = torch.randn(int(offs[-1]), LATENT, device="cuda", generator=g).to(torch.bfloat16)
+        # without group_offs: the merged wgrad needs the offsets grouped_gemm derives from the lengths
+        y = pt.ops.grouped_gemm(
+            act.requires_grad_(), w, lens, trans_b=True, fuse_bgrad_accum_pattern="megatron"
+        )
+        y.backward(dy)
+        ref += _fp32_wgrad(dy, act.detach(), offs)
+    assert _max_rel_err(w.main_grad, ref) < 1e-5
+
+
 CASES = [
     # (OUT_M, OUT_N, rows per expert)
     pytest.param(2 * FFN, LATENT, None, id="muse_fc1"),  # None: the Muse Spark top-8 routing above
