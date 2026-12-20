@@ -8,7 +8,6 @@ from typing import Tuple
 
 import torch
 
-import primus_turbo.common.envs as envs
 from primus_turbo.pytorch.core import grad_ownership
 
 _torch_custom_op_wrapper = torch.library.custom_op
@@ -572,19 +571,6 @@ class GEMMFP8KernelDispatcher(AutoKernelDispatcher):
         return (m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity)
 
 
-def _first_write_stores(out: torch.Tensor, allow_overwrite: bool) -> bool:
-    """Whether this fused dense wgrad stores into an fp32 ``out`` instead of adding to it: the grouped MX wgrad's
-    rule (``grouped_gemm_fp8_impl._first_write_overwrites``). The store runs the accumulating kernel's config
-    without the read of ``out``, so the first write of a step leaves the bits of an add into a cleared ``out``."""
-    return bool(
-        allow_overwrite
-        and out.dtype == torch.float32
-        and envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT
-        and not GEMMFP8KernelDispatcher._is_graph_capturing()
-        and grad_ownership.first_write_due(out)
-    )
-
-
 def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, allow_overwrite=False):
     """gfx1250's MX GEMM (NT) called directly, as ``gemm_fp8_impl`` or, with ``out``, ``gemm_fp8_accum_impl`` (beta=1
     into ``out``) run it through their default backend (FlyDSL), without torch.library's per-call dispatch or the
@@ -611,7 +597,9 @@ def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, allo
     mx = ScalingGranularity.MX_BLOCKWISE
     key = dict(a=a, b=b, trans_a=False, trans_b=True, trans_c=False, out_dtype=out_dtype, granularity=mx)
     _record_dispatch(GEMMFP8KernelDispatcher, BackendType.FLYDSL, DispatchSource.DEFAULT, key)
-    overwrite = accumulate and _first_write_stores(out, allow_overwrite)
+    # The store runs the accumulating kernel's config without the read of ``out``: the first write of a step
+    # leaves the bits of an add into a cleared ``out``.
+    overwrite = accumulate and grad_ownership.first_write_stores(out, allow_overwrite)
     acc = dict(out_dtype=out.dtype, out=out, accumulate=not overwrite) if accumulate else {}
     res = gemm_mxfp8_gfx1250(a, a_scale_inv, b, b_scale_inv, **acc)
     if accumulate:

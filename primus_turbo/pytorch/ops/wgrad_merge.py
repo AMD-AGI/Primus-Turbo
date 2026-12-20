@@ -40,7 +40,7 @@ _last_plan = None
 
 def merge_group() -> int:
     """The most micro-batches merged into one wgrad (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``; 1: no merging)."""
-    return max(int(envs.PRIMUS_TURBO_WGRAD_ACCUM_MERGE), 1)
+    return max(envs.PRIMUS_TURBO_WGRAD_ACCUM_MERGE, 1)
 
 
 class _Plan:
@@ -117,7 +117,9 @@ def _merge_units(
     merged = out[: rows * total * unit].view(rows, total, unit)
     words = [_words(part, (rows, size)) for part, size in zip(parts, plan.sizes)]
     if unit % 8 == 0 and all(w is not None for w in words):
-        from primus_turbo.triton.grouped_gemm.wgrad_merge_kernel import merge_units
+        from primus_turbo.triton.grouped_gemm.grouped_gemm_wgrad_merge_kernel import (
+            merge_units,
+        )
 
         target = merged.view(torch.int64)
         for i, source in enumerate(words):

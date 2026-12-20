@@ -11,6 +11,7 @@ import torch
 
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.gemm.gemm_impl import gemm_accum_impl, gemm_impl
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
     grouped_gemm_impl,
@@ -199,7 +200,7 @@ class GroupedGemmFunc(torch.autograd.Function):
                 default_backend=BackendType.TRITON.value,
                 schedule=ctx.schedule,
             )
-            merge = merge_group() if ctx.fuse_bgrad_accum and ctx.tight_offs else 1
+            merge = merge_group() if ctx.fuse_bgrad_accum and ctx.tight_offs and is_gfx1250() else 1
             if merge > 1:
                 # Held (detached: no graph kept) until the step's last micro-batch or ``merge`` of them, then
                 # one GEMM over all their rows reads and writes main_grad once.

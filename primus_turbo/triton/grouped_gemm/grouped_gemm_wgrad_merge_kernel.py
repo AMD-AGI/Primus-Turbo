@@ -12,8 +12,8 @@ import triton.language as tl
 
 __all__ = ["merge_units"]
 
-# Units and words per program: 16 KiB of each operand, the fastest of the splits tried on gfx1250 for both
-# 256-byte MX blocks and 8 / 16 KiB BF16 rows.
+# Units and words per program: 16 KiB of each operand, whether the units are 256-byte MX blocks or 8 / 16 KiB
+# BF16 rows.
 _UNITS = 64
 _WORDS = 32
 

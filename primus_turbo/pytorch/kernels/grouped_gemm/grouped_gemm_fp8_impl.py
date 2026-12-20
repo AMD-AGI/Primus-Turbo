@@ -6,7 +6,6 @@
 
 import torch
 
-import primus_turbo.common.envs as envs
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
@@ -500,24 +499,6 @@ class GroupedGEMMFP8TritonBackend(KernelBackend):
         )
 
 
-def _first_write_overwrites(out: torch.Tensor, kwargs) -> bool:
-    """Whether this fused wgrad stores into an fp32 ``out`` (beta=0) instead of adding to it.
-
-    Needs the caller's ``allow_overwrite``, ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``, no
-    CUDA graph capture (the ownership record is a Python side effect a replay would not
-    repeat) and :func:`grad_ownership.first_write_due`: only the first write after the
-    consumer's ``begin_step`` replaces ``out``, so a step of several micro-batches still
-    sums them.
-    """
-    return bool(
-        kwargs.get("allow_overwrite", False)
-        and out.dtype == torch.float32
-        and envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT
-        and not GroupedGEMMFP8VariableKKernelDispatcher._is_graph_capturing()
-        and grad_ownership.first_write_due(out)
-    )
-
-
 def _scale_layout(a_scales, b_scales) -> tuple:
     """The scales' ranks, for the tune caches' keys: equal shapes and dtypes come in two MX layouts on gfx1250 (raw
     scales, and the packed rank-4 ones its FlyDSL kernels alone read), and a cached choice runs without
@@ -936,7 +917,9 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
             operands = (lhs, lhs_scales, rhs, rhs_scales, group_offs)
             # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's slice
             # becomes zero) without reading it back; the later ones accumulate.
-            overwrite = inplace_add_to_out and _first_write_overwrites(out, kwargs)
+            overwrite = inplace_add_to_out and grad_ownership.first_write_stores(
+                out, kwargs.get("allow_overwrite", False)
+            )
             acc = dict(out_dtype=out.dtype, out=out, accumulate=not overwrite) if inplace_add_to_out else {}
             acc.setdefault("out_dtype", out_dtype)
             result = grouped_gemm_mxfp8_variable_k_gfx1250(*operands, **acc)

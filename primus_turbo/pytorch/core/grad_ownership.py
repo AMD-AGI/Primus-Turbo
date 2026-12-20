@@ -37,9 +37,13 @@ from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set
 
 import torch
 
+import primus_turbo.common.envs as envs
+from primus_turbo.pytorch.core.backend import AutoKernelDispatcher
+
 __all__ = [
     "record_overwrite",
     "first_write_due",
+    "first_write_stores",
     "first_write_slices",
     "merge_writes",
     "flush_held",
@@ -102,6 +106,24 @@ def first_write_due(main_grad: torch.Tensor) -> bool:
     calls ``record_overwrite(main_grad, first_write=True)``; otherwise it accumulates.
     """
     return _step_begun and _key(main_grad) not in _written
+
+
+def first_write_stores(main_grad: torch.Tensor, allow_overwrite: bool) -> bool:
+    """Whether a fused wgrad stores into ``main_grad`` (beta=0) instead of adding to it.
+
+    Needs the caller's ``allow_overwrite``, an fp32 ``main_grad``,
+    ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``, no CUDA graph capture (the ownership
+    record is a Python side effect a replay would not repeat) and :func:`first_write_due`:
+    only the first write after the consumer's ``begin_step`` replaces ``main_grad``, so a
+    step of several micro-batches still sums them.
+    """
+    return bool(
+        allow_overwrite
+        and main_grad.dtype == torch.float32
+        and envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT
+        and not AutoKernelDispatcher._is_graph_capturing()
+        and first_write_due(main_grad)
+    )
 
 
 def note_skipped(slices: Iterable[Slice]) -> None:
@@ -170,15 +192,9 @@ def merge_writes(
     when the consumer needs the buffer runs in :func:`flush_held`. Nothing is held without a
     consumer that announced more than one write per step.
     """
-    key = _key(main_grad)
-    held = _held.get(key)
     if group <= 1 or _writes_per_step <= 1:
-        if held is None or not held.operands:
-            return [operands]
-        due, held.operands = held.operands + [operands], []
-        return due
-    if held is None:
-        held = _held[key] = _HeldWrites()
+        return [operands]
+    held = _held.setdefault(_key(main_grad), _HeldWrites())
     if _storages(operands) & {ptr for kept in held.operands for ptr in _storages(kept)}:
         raise RuntimeError(
             "a wgrad operand arrived in the storage of one still held for a merged write: its "

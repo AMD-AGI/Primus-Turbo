@@ -6,7 +6,6 @@
 
 import torch
 
-import primus_turbo.common.envs as envs
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
@@ -671,7 +670,7 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
             if inplace_add_to_out:
                 # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's
                 # slice becomes zero) without reading it back; the later ones accumulate.
-                overwrite = out.dtype == torch.float32 and _first_write_overwrites(out, kwargs)
+                overwrite = grad_ownership.first_write_stores(out, kwargs.get("allow_overwrite", False))
                 result = grouped_gemm_bf16_variable_k_flydsl_kernel(
                     lhs,
                     rhs,
@@ -717,23 +716,6 @@ _GROUPED_GEMM_VARIABLE_K_BACKENDS = {
     BackendType.TRITON: BackendEntry(GroupedGEMMVariableKTritonBackend),
     BackendType.FLYDSL: BackendEntry(GroupedGEMMVariableKFlyDSLBackend),
 }
-
-
-def _first_write_overwrites(out: torch.Tensor, kwargs) -> bool:
-    """Whether this fused wgrad stores into ``out`` (beta=0) instead of adding to it.
-
-    Needs the caller's ``allow_overwrite``, ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``, no
-    CUDA graph capture (the ownership record is a Python side effect a replay would not
-    repeat) and :func:`grad_ownership.first_write_due`: only the first write after the
-    consumer's ``begin_step`` replaces ``out``, so a step of several micro-batches still
-    sums them.
-    """
-    return bool(
-        kwargs.get("allow_overwrite", False)
-        and envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT
-        and not GroupedGEMMVariableKKernelDispatcher._is_graph_capturing()
-        and grad_ownership.first_write_due(out)
-    )
 
 
 class GroupedGEMMKernelDispatcher(BaseGroupedGEMMKernelDispatcher):
@@ -940,8 +922,8 @@ def grouped_gemm_variable_k_accum_impl(
 
     # The tuner launches each candidate repeatedly, so tuning on the caller's buffer would add
     # the wgrad once per warmup and timing launch. Whichever switch asks for auto-tune (per op
-    # or global), the first lookup of an accumulation key tunes against scratch instead; those
-    # launches accumulate, and never count as a write of ``out``.
+    # or global), the first lookup of an accumulation key tunes against scratch instead (its
+    # launches accumulate: ``allow_overwrite`` is off without a pinned backend).
     should_autotune = not user_selected_backend and (
         (user_backend_choice is not None and user_backend_choice.auto_tune)
         or default_backend_choice.auto_tune
@@ -951,7 +933,7 @@ def grouped_gemm_variable_k_accum_impl(
     if should_autotune and not GroupedGEMMVariableKKernelDispatcher._is_graph_capturing():
         key = GroupedGEMMVariableKKernelDispatcher.make_key(**kwargs)
         if key not in GroupedGEMMVariableKKernelDispatcher._cache:
-            tuning_kwargs = {**kwargs, "out": torch.zeros_like(out), "allow_overwrite": False}
+            tuning_kwargs = {**kwargs, "out": torch.zeros_like(out)}
 
     GroupedGEMMVariableKKernelDispatcher.dispatch(
         default_backend_choice,

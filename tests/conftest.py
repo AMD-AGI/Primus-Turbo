@@ -77,7 +77,8 @@ def grad_ownership_log(monkeypatch):
     from primus_turbo.pytorch.core import grad_ownership
 
     fresh = dict(_written=set(), _skipped=set(), _first_write=set(), _held={}, _writes_per_step=1)
-    fresh.update(_previous=frozenset(), _previous_first_write=frozenset(), _step_begun=False)
+    fresh.update(_previous=frozenset(), _previous_first_write=frozenset())
+    fresh.update(_step_begun=False, _ever_recorded=False)
     for name, value in fresh.items():
         monkeypatch.setattr(grad_ownership, name, value)
     return grad_ownership
