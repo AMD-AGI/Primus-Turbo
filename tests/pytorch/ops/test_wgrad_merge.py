@@ -11,7 +11,6 @@
 import pytest
 import torch
 
-from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.ops.wgrad_merge import merge_grouped_rows, merge_mx_columns
 from tests.pytorch.ref.mxfp8_ref import pack_scales, preshuffle_b16, unpreshuffle_b16
 
@@ -23,15 +22,6 @@ DEVICES = [
     "cpu",
     pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")),
 ]
-
-
-@pytest.fixture
-def ownership(monkeypatch):
-    """A fresh ``grad_ownership`` state that no consumer has begun a step on."""
-    fresh = dict(_written=set(), _skipped=set(), _first_write=set(), _held={}, _writes_per_step=1)
-    fresh.update(_previous=frozenset(), _previous_first_write=frozenset(), _step_begun=False)
-    for name, value in fresh.items():
-        monkeypatch.setattr(grad_ownership, name, value)
 
 
 def _expert_major(sets, which, starts, lens):
@@ -102,36 +92,34 @@ def test_merge_mx_columns(device):
         assert torch.equal(raw[:, : used // 32], _expert_major(plain, which + 1, *blocks))
 
 
-def test_merge_writes_holds_until_the_last_write_or_a_full_group(ownership):
-    main_grad, ran = torch.empty(4), []
+def test_merge_writes_holds_until_the_last_write_or_a_full_group(grad_ownership_log):
+    own, main_grad, ran = grad_ownership_log, torch.empty(4), []
 
     def flush(grad, held):
         ran.append((grad, held))
 
-    assert grad_ownership.merge_writes(main_grad, ("a",), flush, 4) == [
-        ("a",)
-    ]  # no consumer: nothing is held
-    grad_ownership.begin_step(writes_per_step=3)
-    assert grad_ownership.merge_writes(main_grad, ("a",), flush, 2) is None
-    assert grad_ownership.merge_writes(main_grad, ("b",), flush, 2) == [("a",), ("b",)]  # a full group
-    assert grad_ownership.merge_writes(main_grad, ("c",), flush, 2) == [("c",)]  # the step's last write
-    grad_ownership.begin_step(writes_per_step=3)
-    assert grad_ownership.merge_writes(main_grad, ("a",), flush, 4) is None
-    grad_ownership.flush_held([(0, 4, torch.float32)])  # the consumer reads another buffer
+    assert own.merge_writes(main_grad, ("a",), flush, 4) == [("a",)]  # no consumer: nothing is held
+    own.begin_step(writes_per_step=3)
+    assert own.merge_writes(main_grad, ("a",), flush, 2) is None
+    assert own.merge_writes(main_grad, ("b",), flush, 2) == [("a",), ("b",)]  # a full group
+    assert own.merge_writes(main_grad, ("c",), flush, 2) == [("c",)]  # the step's last write
+    own.begin_step(writes_per_step=3)
+    assert own.merge_writes(main_grad, ("a",), flush, 4) is None
+    own.flush_held([(0, 4, torch.float32)])  # the consumer reads another buffer
     assert ran == []
-    grad_ownership.flush_held([grad_ownership._key(main_grad)])  # this one, before the step's last write
+    own.flush_held([own._key(main_grad)])  # this one, before the step's last write
     assert ran == [(main_grad, [("a",)])]
-    grad_ownership.flush_held()
+    own.flush_held()
     assert len(ran) == 1
-    assert grad_ownership.merge_writes(main_grad, ("b",), flush, 4) is None
-    grad_ownership.begin_step(writes_per_step=3)  # a step that never read its buffers: dropped with it
-    grad_ownership.flush_held()
+    assert own.merge_writes(main_grad, ("b",), flush, 4) is None
+    own.begin_step(writes_per_step=3)  # a step that never read its buffers: dropped with it
+    own.flush_held()
     assert len(ran) == 1
 
 
-def test_merge_writes_refuses_a_reused_operand_buffer(ownership):
+def test_merge_writes_refuses_a_reused_operand_buffer(grad_ownership_log):
     main_grad, operand = torch.empty(4), torch.empty(8)
-    grad_ownership.begin_step(writes_per_step=2)
-    assert grad_ownership.merge_writes(main_grad, (operand,), None, 2) is None
+    grad_ownership_log.begin_step(writes_per_step=2)
+    assert grad_ownership_log.merge_writes(main_grad, (operand,), None, 2) is None
     with pytest.raises(RuntimeError, match="reuses that buffer"):
-        grad_ownership.merge_writes(main_grad, (operand,), None, 2)
+        grad_ownership_log.merge_writes(main_grad, (operand,), None, 2)

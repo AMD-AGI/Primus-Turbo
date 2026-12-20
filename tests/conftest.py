@@ -71,6 +71,25 @@ def _fresh_envs_cache():
     envs.reset_cache()
 
 
+@pytest.fixture
+def grad_ownership_log(monkeypatch):
+    """``core.grad_ownership`` with a fresh log that no consumer has begun a step on."""
+    from primus_turbo.pytorch.core import grad_ownership
+
+    fresh = dict(_written=set(), _skipped=set(), _first_write=set(), _held={}, _writes_per_step=1)
+    fresh.update(_previous=frozenset(), _previous_first_write=frozenset(), _step_begun=False)
+    for name, value in fresh.items():
+        monkeypatch.setattr(grad_ownership, name, value)
+    return grad_ownership
+
+
+@pytest.fixture
+def first_write(grad_ownership_log, monkeypatch):
+    """A fresh ownership log with ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``."""
+    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "1")
+    return grad_ownership_log
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--dist-only",

@@ -27,9 +27,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import primus_turbo.common.envs as envs
 import primus_turbo.pytorch as pt
-from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.pytorch.core.utils import is_gfx1250
 
@@ -271,18 +269,6 @@ def test_first_write_reads_nothing_of_out(out_m, out_n, counts, impl):
     assert torch.equal(stored, added)
 
 
-@pytest.fixture
-def first_write(monkeypatch):
-    """``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1`` on a fresh ownership log that no consumer has begun."""
-    for name, value in (("_step_begun", False), ("_written", set()), ("_first_write", set())):
-        monkeypatch.setattr(grad_ownership, name, value)
-    monkeypatch.setattr(grad_ownership, "_previous_first_write", frozenset())
-    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "1")
-    envs.reset_cache("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT")
-    yield
-    envs.reset_cache("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT")
-
-
 def test_backend_stores_the_first_write_of_a_step(first_write):
     """After the consumer's ``begin_step`` the first write a caller allows replaces an fp32 ``out``, whatever it
     held, and is logged as a first-write slice; the next one accumulates. Without a consumer, or without the
@@ -303,15 +289,15 @@ def test_backend_stores_the_first_write_of_a_step(first_write):
     write(twice)
     out = torch.full_like(once, float("nan"))
     write(out, allow_overwrite=True)  # no consumer: added to the NaNs
-    grad_ownership.begin_step()
+    first_write.begin_step()
     write(out)  # not allowed by the caller: added again
     assert out.isnan().all()
     write(out, allow_overwrite=True)
     assert torch.equal(out, once)
     write(out, allow_overwrite=True)
     assert torch.equal(out, twice)
-    grad_ownership.begin_step()
-    assert (out.data_ptr(), out.numel(), out.dtype) in grad_ownership.first_write_slices()
+    first_write.begin_step()
+    assert (out.data_ptr(), out.numel(), out.dtype) in first_write.first_write_slices()
 
 
 @pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])

@@ -17,12 +17,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import primus_turbo.common.envs as envs
 import primus_turbo.pytorch.core.quantized_tensor as qt_mod
 import primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl as gemm_impl
 import primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp8_impl as grouped_impl
 import primus_turbo.pytorch.ops.utils as ops_utils
-from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,
@@ -376,68 +374,51 @@ def test_grouped_mlp_cached(shape, main_grad_dtype):
         _check(name, inc, dw_bf.grad, 20)
 
 
-@pytest.fixture
-def first_write(monkeypatch):
-    """``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1`` on a fresh ownership log that no consumer has begun."""
-    for name, value in (("_step_begun", False), ("_written", set()), ("_first_write", set())):
-        monkeypatch.setattr(grad_ownership, name, value)
-    monkeypatch.setattr(grad_ownership, "_previous_first_write", frozenset())
-    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "1")
-    envs.reset_cache("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT")
-    yield
-    envs.reset_cache("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT")
+def _first_write_case(kind):
+    """``two_microbatches(fill)`` of the expert MLP or the dense linear: the fp32 main_grads, filled with ``fill``
+    first, after two fused wgrads."""
+    if kind == "mlp":
+        x, w1, w2, probs, dy, lens = _mlp_data(TOY)
+        weights = (w1, w2)
 
+        def run(cached):
+            xl, pl = _leaves(x, probs)
+            _mlp(xl, *cached, lens, pl, "megatron").backward(dy)
 
-@on_gfx1250
-def test_grouped_mlp_first_write(first_write):
-    """The first wgrad after the consumer's ``begin_step`` replaces an fp32 main_grad, whatever it held, and the next
-    one accumulates: bitwise two micro-batches accumulated into a zeroed main_grad, with the slices logged as
-    first-write ones. Without a consumer every wgrad accumulates."""
-    x, w1, w2, probs, dy, lens = _mlp_data(TOY)
+    else:
+        x, w, dy = _dense_data(512, 1536, 1024)
+        weights = (w,)
+
+        def run(cached):
+            out = gemm_fp8(x.clone().requires_grad_(), *cached, trans_b=True, out_dtype=BF16, config=MX,
+                           fuse_bgrad_accum_pattern="megatron")  # fmt: skip
+            out.backward(dy)
 
     def two_microbatches(fill):
-        cached = [_cached(w, torch.float32) for w in (w1, w2)]
+        cached = [_cached(w, torch.float32) for w in weights]
         for p in cached:
             p.data.main_grad.fill_(fill)
         for _ in range(2):
-            xl, pl = _leaves(x, probs)
-            _mlp(xl, *cached, lens, pl, "megatron").backward(dy)
+            run(cached)
         return [p.data.main_grad for p in cached]
 
-    ref, kept = two_microbatches(0.0), two_microbatches(3.0)
-    assert not any(torch.equal(a, b) for a, b in zip(kept, ref)), (
-        "no consumer: the old main_grad stays in the sum"
-    )
-    grad_ownership.begin_step()
-    got = two_microbatches(3.0)
-    for name, a, b in zip(("dw1", "dw2"), got, ref):
-        assert torch.equal(a, b), name
-    grad_ownership.begin_step()
-    assert {(g.data_ptr(), g.numel(), g.dtype) for g in got} <= grad_ownership.first_write_slices()
+    return two_microbatches
 
 
 @on_gfx1250
-def test_linear_first_write(first_write):
-    """The dense linear's fused wgrad follows the expert MLP's rule: the first one after ``begin_step`` replaces an
-    fp32 main_grad, the next one accumulates; without a consumer both accumulate."""
-    x, w, dy = _dense_data(512, 1536, 1024)
-
-    def two_microbatches(fill):
-        cached = _cached(w, torch.float32)
-        cached.data.main_grad.fill_(fill)
-        for _ in range(2):
-            out = gemm_fp8(x.clone().requires_grad_(), cached, trans_b=True, out_dtype=BF16, config=MX,
-                           fuse_bgrad_accum_pattern="megatron")  # fmt: skip
-            out.backward(dy)
-        return cached.data.main_grad
-
+@pytest.mark.parametrize("kind", ["mlp", "linear"])
+def test_fused_wgrad_first_write(first_write, kind):
+    """The first fused wgrad after the consumer's ``begin_step`` replaces an fp32 main_grad, whatever it held, and
+    the next one accumulates: bitwise two micro-batches accumulated into a zeroed main_grad, the slices logged as
+    first-write ones. Without a consumer every wgrad accumulates."""
+    two_microbatches = _first_write_case(kind)
     ref, kept = two_microbatches(0.0), two_microbatches(3.0)
-    assert not torch.equal(kept, ref), "no consumer: the old main_grad stays in the sum"
-    grad_ownership.begin_step()
+    assert not any(torch.equal(a, b) for a, b in zip(kept, ref)), "no consumer: the old sum stays"
+    first_write.begin_step()
     got = two_microbatches(3.0)
-    assert torch.equal(got, ref)
-    grad_ownership.begin_step()
-    assert (got.data_ptr(), got.numel(), got.dtype) in grad_ownership.first_write_slices()
+    assert all(torch.equal(a, b) for a, b in zip(got, ref))
+    first_write.begin_step()
+    assert {(g.data_ptr(), g.numel(), g.dtype) for g in got} <= first_write.first_write_slices()
 
 
 def _combine(rows, order, k):
@@ -623,7 +604,7 @@ def test_gfx1250_wgrad_first_write_rule(arch, first_write, monkeypatch, allow, b
     dispatcher = grouped_impl.GroupedGEMMFP8VariableKKernelDispatcher
     monkeypatch.setattr(dispatcher, "_is_graph_capturing", staticmethod(lambda: False))
     if begun:
-        grad_ownership.begin_step()
+        first_write.begin_step()
     out, operand = torch.empty(4, 64, 64), torch.empty(64, 512, dtype=float8_e4m3)
     for _ in range(2):
         grouped_impl.GroupedGEMMFP8VariableKFlyDSLBackend.execute(
@@ -632,8 +613,8 @@ def test_gfx1250_wgrad_first_write_rule(arch, first_write, monkeypatch, allow, b
         )  # fmt: skip
     first = allow and begun and env == "1"
     assert accumulate == [not first, True]
-    grad_ownership.begin_step()
-    assert ((out.data_ptr(), out.numel(), out.dtype) in grad_ownership.first_write_slices()) is first
+    first_write.begin_step()
+    assert ((out.data_ptr(), out.numel(), out.dtype) in first_write.first_write_slices()) is first
 
 
 def _param(*shape, main_grad_dtype=torch.float32, offset=0):
