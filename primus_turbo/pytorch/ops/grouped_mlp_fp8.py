@@ -139,7 +139,9 @@ def _grouped_gemm_fp8_variable_k_impl_wrapper(
         return grouped_gemm_fp8_variable_k_impl(*inputs, **options)
 
     assert out is not None, "out should not be None when inplace_add_to_out is True"
-    grouped_gemm_fp8_variable_k_accum_impl(*inputs, out=out, **options)
+    # allow_overwrite: an expert weight's main_grad has this wgrad as its only writer, so the
+    # first write of a step may replace it (PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT).
+    grouped_gemm_fp8_variable_k_accum_impl(*inputs, out=out, allow_overwrite=True, **options)
 
     return _get_dummy_wgrad(out.shape, out_dtype)
 

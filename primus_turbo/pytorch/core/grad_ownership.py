@@ -16,6 +16,14 @@ checked by :func:`validate_overwritten` before gradient communication, so a
 missing producer fails instead of silently reducing stale gradients. A reset
 that is abandoned without communication (for example, synthetic-warmup
 cleanup) is safely discarded by the next :func:`begin_step`.
+
+A producer that writes one ``main_grad`` several times per step (one wgrad per
+micro-batch) asks :func:`first_write_due` before each write. Only the first write
+after :func:`begin_step` replaces the slice; the later ones accumulate into it. Such a
+producer records its replacement with ``first_write=True``, which tells the consumer
+that the slice may stay uncleared in a step of any number of micro-batches
+(:func:`first_write_slices`). Without a consumer that calls :func:`begin_step`, no
+write is ever due as a first write and the producer keeps accumulating.
 """
 
 from typing import FrozenSet, Iterable, Set, Tuple
@@ -24,6 +32,8 @@ import torch
 
 __all__ = [
     "record_overwrite",
+    "first_write_due",
+    "first_write_slices",
     "note_skipped",
     "validate_overwritten",
     "begin_step",
@@ -35,14 +45,41 @@ Slice = Tuple[int, int, torch.dtype]
 _written: Set[Slice] = set()
 _skipped: Set[Slice] = set()
 _previous: FrozenSet[Slice] = frozenset()
+# The slices of ``_written`` / ``_previous`` whose producer replaces them on the first
+# write of a step only.
+_first_write: Set[Slice] = set()
+_previous_first_write: FrozenSet[Slice] = frozenset()
 _ever_recorded = False
+_step_begun = False
 
 
-def record_overwrite(main_grad: torch.Tensor) -> None:
-    """Log a slice fully replaced by a beta=0 wgrad epilogue."""
+def _key(main_grad: torch.Tensor) -> Slice:
+    return (main_grad.data_ptr(), main_grad.numel(), main_grad.dtype)
+
+
+def record_overwrite(main_grad: torch.Tensor, first_write: bool = False) -> None:
+    """Log a slice fully replaced by a beta=0 wgrad epilogue.
+
+    ``first_write``: the producer asked :func:`first_write_due` and accumulates into the
+    slice for the rest of the step.
+    """
     global _ever_recorded
     _ever_recorded = True
-    _written.add((main_grad.data_ptr(), main_grad.numel(), main_grad.dtype))
+    key = _key(main_grad)
+    _written.add(key)
+    if first_write:
+        _first_write.add(key)
+
+
+def first_write_due(main_grad: torch.Tensor) -> bool:
+    """Whether the next write of ``main_grad`` is the first one of the current step.
+
+    True between the consumer's :func:`begin_step`, which says that every gradient buffer
+    was cleared or left for its producer to replace, and the first replacement recorded
+    for this slice. A producer for which it is True may store its wgrad (beta=0) and then
+    calls ``record_overwrite(main_grad, first_write=True)``; otherwise it accumulates.
+    """
+    return _step_begun and _key(main_grad) not in _written
 
 
 def note_skipped(slices: Iterable[Slice]) -> None:
@@ -70,11 +107,24 @@ def validate_overwritten(slices: Iterable[Slice]) -> None:
 
 def begin_step() -> FrozenSet[Slice]:
     """Rotate the producer log and return slices overwritten in the prior step."""
-    global _written, _skipped, _previous
+    global _written, _skipped, _previous, _first_write, _previous_first_write, _step_begun
     _previous = frozenset(_written)
+    _previous_first_write = frozenset(_first_write)
     _written = set()
     _skipped = set()
+    _first_write = set()
+    _step_begun = True
     return _previous
+
+
+def first_write_slices() -> FrozenSet[Slice]:
+    """The slices of the prior step whose producer replaced them on its first write only.
+
+    Their producer accumulates every later write, so the consumer may leave them uncleared
+    in a step of several micro-batches too. The other slices :func:`begin_step` returned
+    are replaced by every write, which is only right with one write per step.
+    """
+    return _previous_first_write
 
 
 def was_enabled() -> bool:
