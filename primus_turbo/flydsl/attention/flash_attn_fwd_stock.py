@@ -73,6 +73,22 @@ JOB_BATCH_LIMIT = 1 << 7
 # list-schedule replay.
 JOB_FIXED_TILES = 8
 
+# Work-list (traits.ITEMS) jobs of a ragged launch, one per CTA: a static-shape caller packs a batch into a fixed
+# number of segment slots, so segments reach the thousands while a segment's q blocks stay in the hundreds.
+ITEM_HEAD_MASK = (1 << 8) - 1
+ITEM_QBLOCK_SHIFT = 8
+ITEM_QBLOCK_MASK = (1 << 11) - 1
+ITEM_SEG_SHIFT = 19
+
+
+def item_coords(job):
+    """(head group, q block, segment) of a work-list job."""
+    return (
+        fx.Index(job & ITEM_HEAD_MASK),
+        fx.Index((job >> ITEM_QBLOCK_SHIFT) & ITEM_QBLOCK_MASK),
+        fx.Index(job >> ITEM_SEG_SHIFT),
+    )
+
 
 def prefetch_k(ctx, job):
     """First two K tiles of a packed persistent job (split_t0 is 0 there) into buf0 / buf1."""
@@ -1082,6 +1098,20 @@ def _dualwave_swp_kernel_body(
         SINK=SINK,
         ScoreBound=ScoreBound,
     )
+    if const_expr(getattr(traits, "ITEMS", False)):
+        # One job per CTA from the work list (Sched), -1 = no work: the grid holds the live (head group, q block,
+        # segment) jobs of a ragged batch only, instead of every slot x the q blocks of the longest segment.
+        sched_base = as_mlir_value(fx.Int64(fx.ptrtoint(fx.get_iter(Sched))) + fx.Int64(fx.Int64(0)))
+        sched_rsrc = buffer_ops.create_buffer_resource_from_addr(sched_base)
+        job = fx.Int32(
+            buffer_ops.buffer_load(sched_rsrc, fx.Int32(gpu.block_idx.x), vec_width=1, is_scalar=True)
+        )
+        if job >= fx.Int32(0):
+            ctx._setup(shared_storage, block_ids=item_coords(job))
+            if ctx.active:
+                emit_dualwave_swp_body(ctx, traits)
+        return
+
     ctx._setup(shared_storage, bind_block=not traits.PERSISTENT)
 
     active = None if traits.PERSISTENT else ctx.active
@@ -1140,11 +1170,15 @@ def build_flash_attn_dualwave_swp_module(
     gqa_merge=None,
     sbhd=False,
     has_sink=False,
+    sm_scale=None,
+    items=False,
 ):
     """Build a DUALWAVE_SWP flash_attn launcher for D=64/128 bf16/f16 on gfx950.
 
     Supports dense (SBHD) and varlen packed QKV (THD) layouts. has_sink folds a learned
     per-q-head attention sink (SINK[Hq] fp32) into the online-softmax denominator.
+    sm_scale bakes a softmax scale into the kernel; None keeps 1/sqrt(head_dim). items (varlen only) launches
+    one CTA per entry of a device-side work list passed as ``sched=(jobs, n_jobs, 0)`` (see item_coords).
     """
     gpu_arch = get_hip_arch()
 
@@ -1180,6 +1214,11 @@ def build_flash_attn_dualwave_swp_module(
         sbhd=sbhd,
         has_sink=has_sink,
     )
+    if sm_scale is not None:
+        traits.SM_SCALE = float(sm_scale)
+    if items:
+        assert varlen and not traits.PERSISTENT, "work-list launches are ragged and one job per CTA"
+        traits.ITEMS = True
     return build_dualwave_swp_launcher(traits)
 
 
@@ -1197,7 +1236,9 @@ def build_dualwave_swp_launcher(traits):
         if traits.O_LDS_STAGE:
             o: fx.Array[_lds_elem_dtype, traits.LDS_O_STAGE_SIZE, 16]
 
-    if traits.PERSISTENT:
+    _sched = bool(traits.PERSISTENT or getattr(traits, "ITEMS", False))
+
+    if _sched:
 
         @flyc.kernel(name="flash_attn_dualwave_swp_gfx950_kernel", known_block_size=[traits.BLOCK_SIZE, 1, 1])
         def flash_attn_dualwave_swp_gfx950_kernel(
@@ -1316,7 +1357,7 @@ def build_dualwave_swp_launcher(traits):
         num_q_blocks = (sl_idx + traits.BLOCK_M - 1) // traits.BLOCK_M
         tensors = [Q, K, V, O, DebugCounts, CuSeqQ, CuSeqKv, BlockTable, SINK, ScoreBound]
         scalars = [seq_len, seq_len_kv, stride_q_n, stride_kv_n, head_dim_runtime, block_table_stride]
-        if const_expr(traits.PERSISTENT):
+        if const_expr(_sched):
             grid = (fx.Index(sched_ctas), 1, 1)
             tensors.append(Sched)
             scalars.append(sched_stride)
@@ -1375,7 +1416,7 @@ def build_dualwave_swp_launcher(traits):
         # launches / has_sink=False / one job per CTA; the kernel only reads them under
         # const_expr(traits.VARLEN / HAS_SINK / PERSISTENT). O fills those slots. Returns the
         # ordered 20-tuple the JIT entry expects.
-        assert (sched is not None) == bool(traits.PERSISTENT), "persistent launches need `schedule`"
+        assert (sched is not None) == _sched, "persistent and work-list launches need `sched`"
         sched_table, sched_ctas, sched_stride = (O, 0, 0) if sched is None else sched
         return (
             Q,
@@ -1538,7 +1579,58 @@ def build_dualwave_swp_launcher(traits):
         with CompilationContext.compile_hints(_dualwave_swp_compile_hints):
             return flyc.compile(launch_flash_attn_dualwave_swp, *args, fx.Stream(stream))
 
+    def _positional(*args, stream=None, **kwargs):
+        """The JIT entry's positional arguments (stream last) for `_launch(*args, **kwargs)`: what an
+        ahead-of-time caller (the JAX FFI trampoline) compiles `jit_fn` with and snapshots its ABI from."""
+        return _fill_defaults(*_launch_signature(*args, **kwargs)) + (fx.Stream(stream),)
+
+    def _launch_signature(
+        Q,
+        K,
+        V,
+        O,
+        batch_size,
+        seq_len,
+        stride_kv_n=None,
+        stride_q_n=None,  # noqa: E741
+        head_dim_runtime=None,
+        debug_counts=None,
+        *,
+        seq_len_kv=None,
+        cu_seqlens_q=None,
+        cu_seqlens_kv=None,
+        block_table=None,
+        block_table_stride=None,
+        sink=None,
+        score_bound=None,
+        sched=None,
+    ):
+        return (
+            Q,
+            K,
+            V,
+            O,
+            batch_size,
+            seq_len,
+            stride_kv_n,
+            stride_q_n,
+            head_dim_runtime,
+            debug_counts,
+            seq_len_kv,
+            cu_seqlens_q,
+            cu_seqlens_kv,
+            block_table,
+            block_table_stride,
+            sink,
+            score_bound,
+            sched,
+        )
+
     _launch.compile = _compile
     _launch.schedule = _schedule
+    _launch.positional = _positional
+    _launch.traits = traits
+    _launch.jit_fn = launch_flash_attn_dualwave_swp
+    _launch.hints = _dualwave_swp_compile_hints
 
     return _launch

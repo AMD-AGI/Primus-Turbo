@@ -498,8 +498,8 @@ def build_flash_attn_bwd_odo_module(
         args = (O, DO, DELTA, DELTA if img is None else img, batch_size, seq_len, stream)
         return _cached_launch(_compiled, launch_flash_attn_bwd_odo, None, args, {})
 
-    def _compile(*args):
-        return flyc.compile(launch_flash_attn_bwd_odo, *args)
+    def _compile(*args, compile_only=False):
+        return flyc.compile(launch_flash_attn_bwd_odo, *args, compile_only=compile_only)
 
     _launch.compile = _compile
     return _launch
@@ -586,8 +586,8 @@ def build_flash_attn_bwd_lset_module(B, Sq, Hq, scale, block=256):
     def _launch(*args, **kwargs):
         return _cached_launch(_compiled, launch_flash_attn_bwd_lset, None, args, kwargs)
 
-    def _compile(*args):
-        return flyc.compile(launch_flash_attn_bwd_lset, *args)
+    def _compile(*args, compile_only=False):
+        return flyc.compile(launch_flash_attn_bwd_lset, *args, compile_only=compile_only)
 
     _launch.compile = _compile
     return _launch
@@ -1088,8 +1088,8 @@ def build_flash_attn_bwd_dqred_module(
     def _launch(*args, **kwargs):
         return _cached_launch(_compiled, launch_flash_attn_bwd_dqred, None, args, kwargs)
 
-    def _compile(*args):
-        return flyc.compile(launch_flash_attn_bwd_dqred, *args)
+    def _compile(*args, compile_only=False):
+        return flyc.compile(launch_flash_attn_bwd_dqred, *args, compile_only=compile_only)
 
     _launch.compile = _compile
     return _launch
@@ -1181,8 +1181,8 @@ def build_flash_attn_bwd_slotred_module(
     def _launch(*args, **kwargs):
         return _cached_launch(_compiled, launch_flash_attn_bwd_slotred, None, args, kwargs)
 
-    def _compile(*args):
-        return flyc.compile(launch_flash_attn_bwd_slotred, *args)
+    def _compile(*args, compile_only=False):
+        return flyc.compile(launch_flash_attn_bwd_slotred, *args, compile_only=compile_only)
 
     _launch.compile = _compile
     return _launch
@@ -1297,8 +1297,8 @@ def build_flash_attn_bwd_dqa16_module(B, Sq, Hq, D, sm_scale, n_img=1, sbhd=True
     def _launch(*args, **kwargs):
         return _cached_launch(_compiled, launch_flash_attn_bwd_dqa16, None, args, kwargs)
 
-    def _compile(*args):
-        return flyc.compile(launch_flash_attn_bwd_dqa16, *args)
+    def _compile(*args, compile_only=False):
+        return flyc.compile(launch_flash_attn_bwd_dqa16, *args, compile_only=compile_only)
 
     _launch.compile = _compile
     return _launch
@@ -5032,9 +5032,11 @@ def build_flash_attn_bwd_dkdv_module(
     def _launch(*args, **kwargs):
         return _cached_launch(_compiled, launch_flash_attn_bwd_dkdv, _hints, args, kwargs)
 
-    def _compile(*args):
+    def _compile(*args, compile_only=False):
+        # compile_only: FlyDSL >= 0.5's flyc.compile otherwise also LAUNCHES the kernel once with the given
+        # arguments, which an ahead-of-time caller with stand-in tensors (JAX FFI) must not do.
         with CompilationContext.compile_hints(_hints):
-            return flyc.compile(launch_flash_attn_bwd_dkdv, *args)
+            return flyc.compile(launch_flash_attn_bwd_dkdv, *args, compile_only=compile_only)
 
     _launch.compile = _compile
     # what a persistent kernel running this body per work item needs: the body, its LDS allocator
@@ -5069,6 +5071,128 @@ def build_flash_attn_bwd_dkdv_module(
         g3_qcarry=G3_QCARRY,
         a16_imgs=A16_IMGS,
     )
+    return _launch
+
+
+# ---- ragged work list: the fused dK/dV body over live (segment, kv tile, q split) items only -----------
+# ITEMS[i] = seg << _ITEM_SEG_SHIFT | tile << _ITEM_TILE_SHIFT | split, -1 = no work.
+_ITEM_SPLIT_BITS = 2
+_ITEM_TILE_SHIFT = _ITEM_SPLIT_BITS
+_ITEM_TILE_BITS = 10
+_ITEM_SEG_SHIFT = _ITEM_TILE_SHIFT + _ITEM_TILE_BITS
+
+
+def build_flash_attn_bwd_dkdv_items_module(dkdv_l, num_heads_kv):
+    """The fused ragged dK/dV body (``dkdv_l``, a varlen build) run over a device-side work list instead of the
+    dense ``num_seg x ceil(max_seqlen/BLOCK_KV) x Hkv x q_split`` grid.
+
+    A static-shape caller (JAX) packs a batch into a fixed number of segment slots and can only bound every
+    segment by the row length, so the dense grid is mostly work-groups for empty slots and for kv tiles past a
+    segment's end, each of which still runs the body's prologue and epilogue. Here work-group ``b`` runs item
+    ``ITEMS[b // Hkv]`` for kv head ``b % Hkv`` (an item's heads are neighbours in dispatch order, so with
+    Hkv = #XCD every XCD keeps to one head's K/V and Q/dO) and returns at once on -1; the caller sizes the list
+    by an upper bound on live items and orders it longest-first. Items carry the segment's LOCAL tile index (a
+    band-group pass adds its first band, as on the dense grid) and the q split; dK/dV slots of splits that are
+    not listed must be zero (the caller zero-fills the slot workspace, as the dense path does).
+    """
+    emb = dkdv_l.embed
+    body, allocator, block = emb["body"], emb["allocator"], emb["block_size"]
+    hints, value_attrs = emb["hints"], emb["value_attrs"]
+    hkv = int(num_heads_kv)
+    assert emb["q_split"] <= (1 << _ITEM_SPLIT_BITS)
+
+    @ASTRewriter.transform
+    def _run(Q, K, V, DO, LSE, DELTA, DK, DV, CuSeqQ, CuSeqKv, WSQ, ITEMS, seq_len_q, seq_len_k, total_kv):
+        bid = fx.Index(gpu.block_idx.x)
+        head = bid % fx.Index(hkv)
+        rsrc = buffer_ops.create_buffer_resource(ITEMS, max_size=True)
+        item = fx.Int32(buffer_ops.buffer_load(rsrc, bid // fx.Index(hkv), vec_width=1, dtype=fx.Int32))
+        if item >= fx.Int32(0):
+            ids = (
+                fx.Index((item >> _ITEM_TILE_SHIFT) & ((1 << _ITEM_TILE_BITS) - 1)),
+                head,
+                fx.Index(item & ((1 << _ITEM_SPLIT_BITS) - 1)),
+                fx.Index(item >> _ITEM_SEG_SHIFT),
+            )
+            body(
+                Q, K, V, DO, LSE, DELTA, DK, DV, CuSeqQ, CuSeqKv, WSQ, seq_len_q, seq_len_k, total_kv, ids=ids
+            )
+
+    @flyc.kernel(name="flash_attn_bwd_dkdv_items_kernel", known_block_size=[block, 1, 1])
+    def flash_attn_bwd_dkdv_items_kernel(
+        Q: fx.Tensor,
+        K: fx.Tensor,
+        V: fx.Tensor,
+        DO: fx.Tensor,
+        LSE: fx.Tensor,
+        DELTA: fx.Tensor,
+        DK: fx.Tensor,
+        DV: fx.Tensor,
+        CuSeqQ: fx.Tensor,
+        CuSeqKv: fx.Tensor,
+        WSQ: fx.Tensor,
+        ITEMS: fx.Tensor,
+        seq_len_q: fx.Int32,
+        seq_len_k: fx.Int32,
+        total_kv: fx.Int32,
+    ):
+        _run(Q, K, V, DO, LSE, DELTA, DK, DV, CuSeqQ, CuSeqKv, WSQ, ITEMS, seq_len_q, seq_len_k, total_kv)
+
+    @flyc.jit
+    def launch_flash_attn_bwd_dkdv_items(
+        Q: fx.Tensor,
+        K: fx.Tensor,
+        V: fx.Tensor,
+        DO: fx.Tensor,
+        LSE: fx.Tensor,
+        DELTA: fx.Tensor,
+        DK: fx.Tensor,
+        DV: fx.Tensor,
+        CuSeqQ: fx.Tensor,
+        CuSeqKv: fx.Tensor,
+        WSQ: fx.Tensor,
+        ITEMS: fx.Tensor,
+        n_items: fx.Int32,
+        seq_len_q: fx.Int32,
+        seq_len_k: fx.Int32,
+        total_kv: fx.Int32,
+        stream: fx.Stream,
+    ):
+        # the body's LDS lives in its builder's allocator
+        allocator.finalized = False
+        with ir.InsertionPoint(CompilationContext.get_current().gpu_module_body):
+            allocator.finalize()
+        flash_attn_bwd_dkdv_items_kernel(
+            Q,
+            K,
+            V,
+            DO,
+            LSE,
+            DELTA,
+            DK,
+            DV,
+            CuSeqQ,
+            CuSeqKv,
+            WSQ,
+            ITEMS,
+            seq_len_q,
+            seq_len_k,
+            total_kv,
+            value_attrs=value_attrs,
+        ).launch(grid=(fx.Index(n_items) * fx.Index(hkv), 1, 1), block=(block, 1, 1), stream=stream)
+
+    _compiled: dict = {}
+
+    def _launch(*args, **kwargs):
+        return _cached_launch(_compiled, launch_flash_attn_bwd_dkdv_items, hints, args, kwargs)
+
+    def _compile(*args, compile_only=False):
+        with CompilationContext.compile_hints(hints):
+            return flyc.compile(launch_flash_attn_bwd_dkdv_items, *args, compile_only=compile_only)
+
+    _launch.compile = _compile
+    _launch.q_split = emb["q_split"]
+    _launch.block_kv = emb["block_kv"]
     return _launch
 
 

@@ -603,6 +603,7 @@ class DualwaveSwpTraits:
             self.ROWS_PER_WAVE,
             getattr(self, "FOLD_BARRIERS", None),
             getattr(self, "PERSISTENT", 0),
+            getattr(self, "ITEMS", False),
             getattr(self, "SM_SCALE", None),
             self.XCD_Q_ORDER,
         )

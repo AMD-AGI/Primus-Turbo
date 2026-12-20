@@ -79,6 +79,12 @@ def _snapshot(compiled, args, buf_arg_idx):
     from flydsl.compiler.jit_executor import build_abi_storage
 
     state = compiled._call_state
+    if state is None:
+        # compile_only=True defers the call state to the first call; build it here without launching.
+        from flydsl.compiler.jit_function import _call_state_from_spec
+
+        state = _call_state_from_spec(compiled._call_spec, compiled._keepalive, compiled._call_params)
+        compiled._call_state = state
     spec = state._spec
     storages, _packed = build_abi_storage([ct for _i, ct, _f in spec])
     first_slot = {}
@@ -115,7 +121,9 @@ class _Kernel:
         torch.cuda.set_device(0)
         launch = make_launch()
         args = make_args(0)
-        compiled = compile_fn(launch, args) if compile_fn else flyc.compile(launch, *args)
+        # compile_only: since FlyDSL 0.5 flyc.compile also launches the kernel once with the given arguments,
+        # which here are dummies.
+        compiled = compile_fn(launch, args) if compile_fn else flyc.compile(launch, *args, compile_only=True)
         torch.cuda.synchronize()
         _fn0, self.blob, self.offs, self.buf_slot, self.stream_slot = _snapshot(compiled, args, buf_arg_idx)
         del args
