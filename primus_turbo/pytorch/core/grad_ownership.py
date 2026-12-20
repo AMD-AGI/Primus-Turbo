@@ -161,7 +161,8 @@ def merge_writes(
 
     ``operands`` is what the producer's merged write needs of this micro-batch (tensors it
     may keep: detached, and not a buffer that is reused), ``flush(main_grad, [operands,
-    ...])`` runs the write of a list of them, and ``group`` is the most it merges.
+    ...])`` runs the write of a list of them, and ``group`` is the most it merges. The writes
+    of one slice must take the same ``flush``: the last one's runs all that are held.
 
     Returns the held operands with these as the last when the write is due: this is the
     step's last write of the slice, or ``group`` are held. Otherwise the operands are kept

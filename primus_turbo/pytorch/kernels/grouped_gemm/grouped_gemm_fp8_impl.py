@@ -501,7 +501,7 @@ class GroupedGEMMFP8TritonBackend(KernelBackend):
 
 
 def _first_write_overwrites(out: torch.Tensor, kwargs) -> bool:
-    """Whether this fused wgrad stores into ``out`` (beta=0) instead of adding to it.
+    """Whether this fused wgrad stores into an fp32 ``out`` (beta=0) instead of adding to it.
 
     Needs the caller's ``allow_overwrite``, ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``, no
     CUDA graph capture (the ownership record is a Python side effect a replay would not
@@ -511,6 +511,7 @@ def _first_write_overwrites(out: torch.Tensor, kwargs) -> bool:
     """
     return bool(
         kwargs.get("allow_overwrite", False)
+        and out.dtype == torch.float32
         and envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT
         and not GroupedGEMMFP8VariableKKernelDispatcher._is_graph_capturing()
         and grad_ownership.first_write_due(out)
@@ -933,7 +934,7 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
             )
 
             operands = (lhs, lhs_scales, rhs, rhs_scales, group_offs)
-            # The first fused write of a step stores the whole ``out`` (an empty expert's slice
+            # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's slice
             # becomes zero) without reading it back; the later ones accumulate.
             overwrite = inplace_add_to_out and _first_write_overwrites(out, kwargs)
             acc = dict(out_dtype=out.dtype, out=out, accumulate=not overwrite) if inplace_add_to_out else {}
@@ -1158,10 +1159,10 @@ def grouped_gemm_fp8_variable_k_accum_impl(
     epilogue (beta=1).
 
     When the expert-wgrad caller opts in (``allow_overwrite``) and
-    ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``, gfx1250's MXFP8 kernel replaces ``out``
-    (beta=0) on the first write of a step and accumulates on the later ones; that write is
-    recorded for Primus's selective gradient-buffer clear (``core.grad_ownership``). The
-    other backends keep beta=1.
+    ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``, gfx1250's MXFP8 kernel replaces an fp32
+    ``out`` (beta=0) on the first write of a step and accumulates on the later ones; that
+    write is recorded for Primus's selective gradient-buffer clear (``core.grad_ownership``).
+    The other backends keep beta=1, and none of them takes the operand layout of that kernel.
     """
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
     user_backend_choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)

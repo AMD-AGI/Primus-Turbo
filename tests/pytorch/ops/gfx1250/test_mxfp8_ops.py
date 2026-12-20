@@ -609,11 +609,13 @@ def test_gfx1250_recipes(arch, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "allow, begun, env", [(True, True, "1"), (False, True, "1"), (True, False, "1"), (True, True, "0")]
+    "allow, begun, env, dtype",
+    [(True, True, "1", torch.float32), (False, True, "1", torch.float32), (True, False, "1", torch.float32)]
+    + [(True, True, "0", torch.float32), (True, True, "1", BF16)],
 )
-def test_gfx1250_wgrad_first_write_rule(arch, first_write, monkeypatch, allow, begun, env):
-    """gfx1250's variable-K MX wgrad replaces ``out`` only on the first write after ``begin_step``, and only when
-    the caller and ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`` allow it; every other write accumulates."""
+def test_gfx1250_wgrad_first_write_rule(arch, first_write, monkeypatch, allow, begun, env, dtype):
+    """gfx1250's variable-K MX wgrad replaces an fp32 ``out`` only on the first write after ``begin_step``, and
+    only when the caller and ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`` allow it; every other write accumulates."""
     arch("gfx1250")
     monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", env)
     name, accumulate = "primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel", []
@@ -624,13 +626,13 @@ def test_gfx1250_wgrad_first_write_rule(arch, first_write, monkeypatch, allow, b
     monkeypatch.setattr(dispatcher, "_is_graph_capturing", staticmethod(lambda: False))
     if begun:
         first_write.begin_step()
-    out, operand = torch.empty(4, 64, 64), torch.empty(64, 512, dtype=float8_e4m3)
+    out, operand = torch.empty(4, 64, 64, dtype=dtype), torch.empty(64, 512, dtype=float8_e4m3)
     for _ in range(2):
         grouped_impl.GroupedGEMMFP8VariableKFlyDSLBackend.execute(
             operand, operand, None, None, None, None, False, False, False, BF16, MX.granularity, None,
             inplace_add_to_out=True, out=out, allow_overwrite=allow,
         )  # fmt: skip
-    first = allow and begun and env == "1"
+    first = allow and begun and env == "1" and dtype == torch.float32
     assert accumulate == [not first, True]
     first_write.begin_step()
     assert ((out.data_ptr(), out.numel(), out.dtype) in first_write.first_write_slices()) is first

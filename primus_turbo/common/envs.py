@@ -289,21 +289,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # accumulating into it, when the caller allows it and no CUDA graph is being captured. The
     # dense MXFP6 wgrad (``gemm_fp6`` with a fused ``main_grad``) follows the same switch for a
     # bf16 ``main_grad``. Both replace ``out`` on every write: one write per optimizer step only.
-    # On gfx1250 the fused MXFP8 expert wgrad (``grouped_mlp_fp8``), the fused dense MXFP8 wgrad
-    # (``gemm_fp8``) and the fused BF16 ``grouped_gemm`` wgrad into an fp32 ``main_grad`` follow
-    # it too, for the first write of a step alone (``core.grad_ownership.first_write_due``), so
-    # several micro-batches per step still add up.
+    # On gfx1250 three fused wgrads into an fp32 ``main_grad`` follow it too, for the first write of
+    # a step alone (``core.grad_ownership.first_write_due``), so several micro-batches per step
+    # still add up: the MXFP8 expert wgrad (``grouped_mlp_fp8``), the dense MXFP8 wgrad
+    # (``gemm_fp8``) and the BF16 ``grouped_gemm`` wgrad with its backend pinned
+    # (``PRIMUS_TURBO_GROUPED_GEMM_BACKEND``).
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),
     # The most micro-batches whose fused expert wgrads run as one GEMM over all their rows, so
     # that ``main_grad`` is read and written once for them instead of once per micro-batch (0 and
-    # 1: off). The BF16 ``grouped_gemm`` follows it, and on gfx1250 the fused MXFP8
-    # ``grouped_mlp_fp8``. It needs a consumer that gives ``core.grad_ownership.begin_step`` the
-    # step's micro-batch count and calls ``flush_held`` before it reads a gradient buffer (Primus's
-    # gradient-buffer ownership patch); without one nothing is merged. Every micro-batch that is
-    # held keeps its wgrad operands alive until the merged GEMM. A value that is not a
-    # non-negative integer raises ValueError.
+    # 1: off). The BF16 ``grouped_gemm`` follows it where it derives the group offsets itself
+    # (``group_offs=None``), and on gfx1250 the fused MXFP8 ``grouped_mlp_fp8``. It needs a
+    # consumer that gives ``core.grad_ownership.begin_step`` the step's micro-batch count and calls
+    # ``flush_held`` before it reads a gradient buffer (Primus's gradient-buffer ownership patch);
+    # without one nothing is merged. Every micro-batch that is held keeps its wgrad operands alive
+    # until the merged GEMM, and an operand that arrives in the storage of one still held raises.
+    # A value that is not a non-negative integer raises ValueError.
     "PRIMUS_TURBO_WGRAD_ACCUM_MERGE": env_non_negative_int(
         "PRIMUS_TURBO_WGRAD_ACCUM_MERGE", 0, "expected a non-negative integer (micro-batches)"
     ),

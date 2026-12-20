@@ -323,6 +323,24 @@ def test_backend_stores_the_first_write_of_a_step(first_write):
     assert (out.data_ptr(), out.numel(), out.dtype) in first_write.first_write_slices()
 
 
+def test_only_a_pinned_backend_may_store(flydsl_grouped_gemm, monkeypatch):
+    """The dispatcher's own choice (default, fallback or tuned) can change between the writes of one ``out``, and
+    the first-write rule does not see a write by a backend that only adds: the caller's ``allow_overwrite``
+    reaches a pinned backend alone."""
+    from primus_turbo.pytorch.kernels.grouped_gemm import grouped_gemm_impl as impl
+
+    allowed = []
+    stub = classmethod(lambda cls, *choices, **kw: allowed.append(kw["allow_overwrite"]))
+    monkeypatch.setattr(impl.GroupedGEMMVariableKKernelDispatcher, "dispatch", stub)
+    x, dy, lens, offs, _ = _problem(LATENT, LATENT, None)
+    out = torch.zeros(NUM_EXPERTS, LATENT, LATENT, device="cuda")
+    write = (x, dy, lens, offs, True, False, True, None, BackendType.TRITON.value, out)
+    impl.grouped_gemm_variable_k_accum_impl(*write, allow_overwrite=True)
+    monkeypatch.setattr(GlobalBackendManager, "_grouped_gemm_backend", {})  # nothing pinned
+    impl.grouped_gemm_variable_k_accum_impl(*write, allow_overwrite=True)
+    assert allowed == [True, False]
+
+
 @pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("impl", IMPLS)
 def test_backend_takes_accumulating_calls(impl, out_dtype, monkeypatch):

@@ -911,7 +911,7 @@ def grouped_gemm_variable_k_accum_impl(
     Computes ``out += A^T @ B`` per group, folding the accumulation into the GEMM
     epilogue (beta=1).
 
-    When the expert-wgrad caller opts in (``allow_overwrite``) and
+    When the expert-wgrad caller opts in (``allow_overwrite``), the backend is pinned and
     ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``, gfx1250's FlyDSL kernel replaces an fp32
     ``out`` (beta=0) on the first write of a step and accumulates on the later ones; that
     write is recorded for Primus's selective gradient-buffer clear (``core.grad_ownership``).
@@ -919,6 +919,7 @@ def grouped_gemm_variable_k_accum_impl(
     """
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
     user_backend_choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.BF16_FP16_FP32)
+    user_selected_backend = user_backend_choice is not None and user_backend_choice.backend is not None
     kwargs = dict(
         a=a,
         b=b,
@@ -932,14 +933,15 @@ def grouped_gemm_variable_k_accum_impl(
         schedule=schedule,
         inplace_add_to_out=True,
         out=out,
-        allow_overwrite=allow_overwrite,
+        # Only a pinned backend takes every write of ``out``: a tuned or a fallback choice can change between
+        # them, and the first-write rule does not see a write by a backend that only adds.
+        allow_overwrite=allow_overwrite and user_selected_backend,
     )
 
     # The tuner launches each candidate repeatedly, so tuning on the caller's buffer would add
     # the wgrad once per warmup and timing launch. Whichever switch asks for auto-tune (per op
     # or global), the first lookup of an accumulation key tunes against scratch instead; those
     # launches accumulate, and never count as a write of ``out``.
-    user_selected_backend = user_backend_choice is not None and user_backend_choice.backend is not None
     should_autotune = not user_selected_backend and (
         (user_backend_choice is not None and user_backend_choice.auto_tune)
         or default_backend_choice.auto_tune
