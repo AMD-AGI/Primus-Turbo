@@ -39,6 +39,15 @@ the backward.
 Each GEMM runs in the layout its plan gives it (``mxfp6_linear_plan`` for fc1, fc2 and the attention half, made by the
 caller). The three ops' plans travel as one string each, ``"fwd,dgrad,wgrad"``, as in ``mlp_fp6_impl``.
 
+The weight gradients (fc1's, fc2's and the attention half's) and fc1's bias gradient can go into caller-owned buffers
+instead of being returned: the gradient buffers a framework accumulates into, e.g. Megatron's ``main_grad``. The backward
+op mutates nothing. For a weight whose gradient goes to a buffer (``w1_to_main_grad`` / ``w_o_to_main_grad`` /
+``w_2_to_main_grad``) it skips the wgrad GEMM and returns the packs that GEMM reads; ``mxfp6_wgrad_into_`` (one call and
+one mutated buffer per weight, as in ``mlp_fp6_impl``) then runs it into the buffer, and ``mlp_fp6_bgrad_into_`` writes the
+bias gradient the backward op returns. When fc2 and the attention half read the output gradient in the same pack
+layouts the backward packs it once (``mlp_proj_fp6_shares_grad_pack``), and a custom op may not return one tensor twice,
+so then the one pack comes back in fc2's slot and serves both weights.
+
 The bodies are plain functions (``_mlp_proj_fp6_fwd`` / ``_mlp_proj_fp6_bwd``) so that they are testable off-GPU with the
 packers and the GEMM stubbed; the custom ops are thin wrappers with fakes.
 """
@@ -67,6 +76,7 @@ __all__ = [
     "mlp_proj_fp6_pack_x",
     "mlp_proj_fp6_pair_pack_error",
     "mlp_proj_fp6_shape_error",
+    "mlp_proj_fp6_shares_grad_pack",
 ]
 
 _MX = ScalingGranularity.MX_BLOCKWISE.value
@@ -139,6 +149,14 @@ def mlp_proj_fp6_pack_x(x: torch.Tensor, fc1_layouts: str, want_grad: bool):
     if want_grad:
         return quantize_mxfp6_dual(x, r1.a_k, r1.a_m)
     return (*quantize_mxfp6_row(x, r1.a_k), None, None)
+
+
+def mlp_proj_fp6_shares_grad_pack(fc2_layouts: str, proj_layouts: str) -> bool:
+    """Whether the backward packs ``grad_out`` once for fc2 and the attention half: both read it in the same pack
+    layouts (the plans of two linears with the same M and H do, in practice). The pack is then returned in fc2's slot
+    only (a custom op may not return one tensor twice) and the caller uses it for the attention half too."""
+    r2, rp = _roles(fc2_layouts), _roles(proj_layouts)
+    return (rp.g_n, rp.g_m) == (r2.g_n, r2.g_m)
 
 
 def _unsaved(like: torch.Tensor):
@@ -257,18 +275,38 @@ def _mlp_proj_fp6_bwd(
     want_b1_grad: bool,
     default_backend: Optional[int],
     triton_colsum: bool = False,
+    w1_to_main_grad: bool = False,
+    w_o_to_main_grad: bool = False,
+    w_2_to_main_grad: bool = False,
 ):
-    """Body of ``mlp_proj_fp6_bwd_impl``; returns ``(grad_x, grad_w1, grad_b1, grad_o, grad_wo, grad_w2)``, ``grad_b1``
-    empty unless ``want_b1_grad``. ``grad_out`` is the gradient of the sum of the two partial outputs, so it is both
-    halves' output gradient: it is packed once when fc2 and the attention half read it in the same pack layouts (the
-    plans of two linears with the same M and H do, in practice) and twice otherwise."""
+    """Body of ``mlp_proj_fp6_bwd_impl``; returns ``(grad_x, grad_w1, grad_b1, grad_o, grad_wo, grad_w2, g1_col,
+    g1_col_s, gp_col, gp_col_s, g2_col, g2_col_s)``, ``grad_b1`` empty unless ``want_b1_grad``. A weight gradient whose
+    ``*_to_main_grad`` is set is empty and the packs its wgrad GEMM reads come back in its place (``g1_*`` for w1,
+    ``gp_*`` for w_o, ``g2_*`` for w_2); the packs of a weight that is not sent there are empty, except that with a
+    shared output-gradient pack (``mlp_proj_fp6_shares_grad_pack``) w_o's pack is ``g2_*`` and ``gp_*`` stays empty.
+    ``grad_out`` is the gradient of the sum of the two partial outputs, so it is both halves' output gradient: it is
+    packed once when fc2 and the attention half read it in the same pack layouts and twice otherwise."""
     m, f = y1.shape
     h = grad_out.shape[1]
     r1, r2, rp = _roles(fc1_layouts), _roles(fc2_layouts), _roles(proj_layouts)
     out_dtype = torch.bfloat16
+    shared = mlp_proj_fp6_shares_grad_pack(fc2_layouts, proj_layouts)
+
+    def wgrad(g_col, g_col_s, b_col, b_col_s, n, kk, layout, to_main_grad, send_packs):
+        """The weight gradient (or, to a buffer, none), and the packs when they are to be returned (each call
+        its own empty tensors: a custom op may not return one tensor twice)."""
+        grad = (
+            _empty(grad_out, out_dtype)
+            if to_main_grad
+            else gemm_fp6_impl(
+                g_col, g_col_s, b_col, b_col_s, n, kk, m, out_dtype, _MX, None, layout, default_backend
+            )
+        )
+        packs = (g_col, g_col_s) if send_packs else (_empty(grad_out), _empty(grad_out))
+        return grad, *packs
 
     g2_row, g2_row_s, g2_col, g2_col_s = quantize_mxfp6_dual(grad_out, r2.g_n, r2.g_m)
-    if (rp.g_n, rp.g_m) == (r2.g_n, r2.g_m):
+    if shared:
         gp_row, gp_row_s, gp_col, gp_col_s = g2_row, g2_row_s, g2_col, g2_col_s
     else:
         gp_row, gp_row_s, gp_col, gp_col_s = quantize_mxfp6_dual(grad_out, rp.g_n, rp.g_m)
@@ -276,14 +314,30 @@ def _mlp_proj_fp6_bwd(
     grad_act = gemm_fp6_impl(
         g2_row, g2_row_s, w2_col, w2_col_s, m, f, h, out_dtype, _MX, None, r2.layouts[1], default_backend
     )
-    grad_w2 = gemm_fp6_impl(
-        g2_col, g2_col_s, a_col, a_col_s, h, f, m, out_dtype, _MX, None, r2.layouts[2], default_backend
+    grad_w2, g2_pack, g2_pack_s = wgrad(
+        g2_col,
+        g2_col_s,
+        a_col,
+        a_col_s,
+        h,
+        f,
+        r2.layouts[2],
+        w_2_to_main_grad,
+        w_2_to_main_grad or (w_o_to_main_grad and shared),
     )
     grad_o = gemm_fp6_impl(
         gp_row, gp_row_s, wo_col, wo_col_s, m, ko, h, out_dtype, _MX, None, rp.layouts[1], default_backend
     )
-    grad_wo = gemm_fp6_impl(
-        gp_col, gp_col_s, o_col, o_col_s, h, ko, m, out_dtype, _MX, None, rp.layouts[2], default_backend
+    grad_wo, gp_pack, gp_pack_s = wgrad(
+        gp_col,
+        gp_col_s,
+        o_col,
+        o_col_s,
+        h,
+        ko,
+        rp.layouts[2],
+        w_o_to_main_grad,
+        w_o_to_main_grad and not shared,
     )
     # gelu_tanh'(y1 + b1) * grad_act, packed without being assembled; the column sums are fc1's bias gradient
     g1_row, g1_row_s, g1_col, g1_col_s, b1_partials = quantize_mxfp6_fused_dual(
@@ -292,13 +346,26 @@ def _mlp_proj_fp6_bwd(
     grad_x = gemm_fp6_impl(
         g1_row, g1_row_s, w1_col, w1_col_s, m, k, f, out_dtype, _MX, None, r1.layouts[1], default_backend
     )
-    grad_w1 = gemm_fp6_impl(
-        g1_col, g1_col_s, x_col, x_col_s, f, k, m, out_dtype, _MX, None, r1.layouts[2], default_backend
+    grad_w1, g1_pack, g1_pack_s = wgrad(
+        g1_col, g1_col_s, x_col, x_col_s, f, k, r1.layouts[2], w1_to_main_grad, w1_to_main_grad
     )
     grad_b1 = (
         _fc1_bias_grad(b1_partials, out_dtype, triton_colsum) if want_b1_grad else _empty(grad_out, out_dtype)
     )
-    return grad_x, grad_w1, grad_b1, grad_o, grad_wo, grad_w2
+    return (
+        grad_x,
+        grad_w1,
+        grad_b1,
+        grad_o,
+        grad_wo,
+        grad_w2,
+        g1_pack,
+        g1_pack_s,
+        gp_pack,
+        gp_pack_s,
+        g2_pack,
+        g2_pack_s,
+    )
 
 
 @torch.library.custom_op("primus_turbo::mlp_proj_fp6_fwd_impl", mutates_args=(), device_types="cuda")
@@ -425,14 +492,37 @@ def mlp_proj_fp6_bwd_impl(
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
     triton_colsum: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    w1_to_main_grad: bool = False,
+    w_o_to_main_grad: bool = False,
+    w_2_to_main_grad: bool = False,
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
     """Backward of ``mlp_proj_fp6_fwd_impl`` from ``grad_out [M, H]`` (bf16, contiguous: the gradient of the sum of
     the two partial outputs) and what the forward saved. Returns ``(grad_x [M, K], grad_w1 [F, K], grad_b1 [F],
-    grad_o [M, Ko], grad_wo [H, Ko], grad_w2 [H, F])``; ``grad_b1`` is empty unless ``want_b1_grad``, in which case it
-    is the column sum of fc1's output gradient, from the fused packer's fp32 partials (a different summation order
-    than an eager reduction; ``triton_colsum`` finishes them with one Triton column sum instead of two eager
-    kernels). ``k`` and ``ko`` are the input widths of fc1 and of the attention half (the blobs carry
-    no shape)."""
+    grad_o [M, Ko], grad_wo [H, Ko], grad_w2 [H, F], g1_col, g1_col_s, gp_col, gp_col_s, g2_col, g2_col_s)``;
+    ``grad_b1`` is empty unless ``want_b1_grad``, in which case it is the column sum of fc1's output gradient, from the
+    fused packer's fp32 partials (a different summation order than an eager reduction; ``triton_colsum`` finishes
+    them with one Triton column sum instead of two eager kernels). ``k`` and ``ko`` are the input widths of fc1 and of
+    the attention half (the blobs carry no shape).
+
+    It mutates nothing. With ``w1_to_main_grad`` (``w_o_to_main_grad``, ``w_2_to_main_grad``) the weight's gradient is
+    not computed: its return value is empty, and the packs of the output gradient that the wgrad GEMM reads are
+    returned for ``mxfp6_wgrad_into_``, which runs that GEMM into the weight's ``main_grad`` (``g1_*`` for w1, ``gp_*``
+    for w_o, ``g2_*`` for w_2; ``x_col``, ``o_col``, ``a_col`` and their scales are what the caller saved). The packs
+    of a weight that is not sent there are empty; when fc2 and the attention half share the output-gradient pack
+    (``mlp_proj_fp6_shares_grad_pack``) w_o's is returned as ``g2_*`` (``gp_*`` empty)."""
     return _mlp_proj_fp6_bwd(
         grad_out,
         y1,
@@ -457,6 +547,9 @@ def mlp_proj_fp6_bwd_impl(
         want_b1_grad,
         default_backend,
         triton_colsum,
+        w1_to_main_grad,
+        w_o_to_main_grad,
+        w_2_to_main_grad,
     )
 
 
@@ -485,15 +578,33 @@ def _mlp_proj_fp6_bwd_impl_fake(
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
     triton_colsum: bool = False,
+    w1_to_main_grad: bool = False,
+    w_o_to_main_grad: bool = False,
+    w_2_to_main_grad: bool = False,
 ):
     m, f = y1.shape
     h = grad_out.shape[1]
-    bf16 = torch.bfloat16  # as in the body, whatever the dtype of grad_out
+    bf16 = torch.bfloat16  # the gradients are bf16 as in the body, whatever the dtype of grad_out
+    r1, r2, rp = _roles(fc1_layouts), _roles(fc2_layouts), _roles(proj_layouts)
+    shared = mlp_proj_fp6_shares_grad_pack(fc2_layouts, proj_layouts)
+
+    def packs(on: bool, rows: int, layout: str):
+        if not on:
+            return grad_out.new_empty((0,), dtype=torch.uint8), grad_out.new_empty((0,), dtype=torch.uint8)
+        packed, scale = mxfp6_pack_sizes(rows, m, layout)
+        return grad_out.new_empty((packed,), dtype=torch.uint8), grad_out.new_empty(
+            (scale,), dtype=torch.uint8
+        )
+
+    # A gradient sent to a buffer is empty and its packs are returned, as in the body.
     return (
         grad_out.new_empty((m, k), dtype=bf16),
-        grad_out.new_empty((f, k), dtype=bf16),
+        grad_out.new_empty((0,) if w1_to_main_grad else (f, k), dtype=bf16),
         grad_out.new_empty((f,) if want_b1_grad else (0,), dtype=bf16),
         grad_out.new_empty((m, ko), dtype=bf16),
-        grad_out.new_empty((h, ko), dtype=bf16),
-        grad_out.new_empty((h, f), dtype=bf16),
+        grad_out.new_empty((0,) if w_o_to_main_grad else (h, ko), dtype=bf16),
+        grad_out.new_empty((0,) if w_2_to_main_grad else (h, f), dtype=bf16),
+        *packs(w1_to_main_grad, f, r1.g_m),
+        *packs(w_o_to_main_grad and not shared, h, rp.g_m),
+        *packs(w_2_to_main_grad or (w_o_to_main_grad and shared), h, r2.g_m),
     )
