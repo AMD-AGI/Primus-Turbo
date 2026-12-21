@@ -770,3 +770,47 @@ def test_gpu_backward_op_fake_matches_real(config_name, flags):
             *(mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args)
         )
     assert [(t_.shape, t_.dtype) for t_ in fake] == [(t_.shape, t_.dtype) for t_ in real]
+
+
+@requires_gfx950
+@pytest.mark.parametrize(
+    "flags", [(True,) * 4, (False,) * 4, (True, False, False, True)], ids=["store", "add", "mixed"]
+)
+def test_gpu_prequantized_weights_take_the_new_arguments(flags):
+    """``MXFP6PrequantizedWeight`` parameters (the all-gathered packs of the three weights, no bf16 copy): their
+    gradients land in the views bit for bit as the returned path gives them for the bf16 weights."""
+    from tests.pytorch.ops.test_mxfp6_prequant import _bf16_weight, _config, _gather
+
+    config = _config()
+    k, f, ko, h, m = 3072, 12288, 3072, 3072, 1024
+    w1, w_o, w_2 = _bf16_weight(f, k, seed=1), _bf16_weight(h, ko, seed=2), _bf16_weight(h, f, seed=3)
+    b1 = _bf16_weight(1, f, seed=4).view(-1)
+    t = dict(x=_bf16_weight(m, k, seed=5), o=_bf16_weight(m, ko, seed=6), w1=w1, b1=b1, w_o=w_o, w_2=w_2)
+    t["grad"] = _bf16_weight(m, h, seed=7)
+    ref = _gpu_returned(t, config)
+    priors = _gpu_priors(t)
+    weights = {
+        "w1": _gather(w1, 8)[0],
+        "b1": b1.clone(),
+        "w_o": _gather(w_o, 8)[0],
+        "w_2": _gather(w_2, 8)[0],
+    }
+    fn = lambda x, p1, bb, o, po, p2, fl: mlp_proj_fp6(  # noqa: E731
+        x, p1, bb, o, po, p2, None, config, wgrad_overwrite=fl, **MEGATRON
+    )
+    # the gathered weight's gradient has the full weight's shape; its main_grad is a view of the shape of the weight
+    flat, views = flat_views([t[n].shape for n in NAMES], pad=1 << 16)
+    x, o = t["x"].clone().requires_grad_(True), t["o"].clone().requires_grad_(True)
+    params = {n: torch.nn.Parameter(weights[n]) for n in NAMES}
+    for n, view, prior, stored in zip(NAMES, views, priors, flags):
+        if not stored:
+            view.copy_(prior)
+        params[n].main_grad, params[n].grad_added_to_main_grad = view, True
+    fresh_ownership()
+    fn(x, params["w1"], params["b1"], o, params["w_o"], params["w_2"], flags).backward(t["grad"])
+    torch.cuda.synchronize()
+    for n, view, prior, stored in zip(NAMES, views, priors, flags):
+        assert torch.equal(view, ref[n] if stored else prior.clone().add_(ref[n])), n
+    assert torch.equal(x.grad, ref["x"]) and torch.equal(o.grad, ref["o"])
+    assert outside_views_untouched(flat, views)
+    assert records() == {slice_of(v) for v, stored in zip(views, flags) if stored}
