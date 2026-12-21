@@ -4,20 +4,21 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The A6W4 weight in the range-closed planes of a flat bucket: plane format ``a6w4h16``, its owner pack and the weight tensor
-that the A6W4 GEMMs read in place (``quantization_fp6_range``, ``gemm_fp6_a6w4_prequant_impl``,
-``gemm_fp6_a6w4_planes_{fwd,bwd}_impl``).
+"""The A6W4 weight in the range-closed planes of a flat bucket: plane format ``a6w4h16``, its owner pack, the dgrad
+re-layout and the weight tensor that the A6W4 GEMMs read in place (``quantization_fp6_range``,
+``gemm_fp6_a6w4_prequant_impl``, ``gemm_fp6_a6w4_planes_{fwd,bwd}_impl``).
 
 Host only (any machine): the plane table and its rules, the byte layout (a pure-torch model of the stores of
 ``a6w4_quant.quant_w_a6w4``: a 256-row range is the byte range of the full pack, so are 32-row ones, a 8-row one is not),
-the fakes, the operand checks, the weight tensor (no copy, the refill, the version counters, flatten and unflatten, what it
-refuses, among it a weight cut into several ranges), the routing of the two A6W4 ops to the plane-reading ones (stubbed), the
-plane-reading bodies with the packers stubbed, and the autograd of ``gemm_fp6`` on the weight.
+the re-layout of range-gathered dgrad packs against the full canonical pack, the fakes, the operand checks, the weight tensor
+(no copy, the refill, the version counters, flatten and unflatten, what it refuses), the routing of the two A6W4 ops to the
+plane-reading ones (stubbed), the plane-reading bodies with the packers stubbed, and the autograd of ``gemm_fp6`` on the weight.
 
 gfx950 (skipped elsewhere): the packers' own bytes. For every in-tree linear shape the pack of a 256-row range of a weight
 written into plane views equals, plane by plane and bit by bit, the same rows of the full pack of ``quant_w_a6w4``; the dgrad
-planes of one range are the full dgrad pack; an fp32 master range packs as its bf16 rounding; and ``gemm_fp6`` on a weight
-built from planes, as a parameter, in the seven (M, N, K) shapes of the in-tree Flux linears, is bitwise the bf16 weight's:
+packs of the ranges go back to ``flydsl_quant_mxfp4_h16_col`` of the full weight through the re-layout (and are it in one
+range); an fp32 master range packs as its bf16 rounding; and ``gemm_fp6`` on a weight built from planes, with one and with
+several ranges, as a parameter, in the seven (M, N, K) shapes of the in-tree Flux linears, is bitwise the bf16 weight's:
 output, ``grad_x`` and ``grad_w``, eager and under ``torch.compile``.
 """
 
@@ -42,6 +43,7 @@ from primus_turbo.pytorch.kernels.quantization.quantization_fp6_range import (
     RANGE_ROWS,
     MXFP6RangePacker,
     _check_a6w4h16_operands,
+    mxfp6_a6w4_dgrad_relayout,
     mxfp6_range_plane_bytes,
     mxfp6_range_plane_views,
     mxfp6_range_unsupported,
@@ -206,6 +208,86 @@ def test_model_the_packs_are_closed_at_16_and_32_rows_but_not_at_8():
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# the dgrad re-layout: a strided copy of column slabs
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def _gathered_dgrad(full_q, full_s, k, cuts):
+    """The range packs at their byte offsets: each range's ``[K, R/2]`` code block and ``[K, R/32]`` scale block."""
+    g_q = torch.cat([full_q[:, ra // 2 : rb // 2].contiguous().reshape(-1) for ra, rb in zip(cuts, cuts[1:])])
+    g_s = torch.cat(
+        [full_s[:, ra // 32 : rb // 32].contiguous().reshape(-1) for ra, rb in zip(cuts, cuts[1:])]
+    )
+    return g_q, g_s
+
+
+@pytest.mark.parametrize("cuts_name", ["one", "first_chunk", "mixed", "every256"])
+def test_relayout_of_range_packs_is_the_full_canonical_pack(cuts_name):
+    n, k = 2048, 1024
+    g = torch.Generator().manual_seed(2)
+    full_q = torch.randint(0, 256, (k, n // 2), dtype=torch.uint8, generator=g)
+    full_s = torch.randint(100, 140, (k, n // 32), dtype=torch.uint8, generator=g)
+    cuts = _cut_sets(n)[cuts_name]
+    g_q, g_s = _gathered_dgrad(full_q, full_s, k, cuts)
+    out_q, out_s = (
+        torch.full((n * k // 2,), 0x5A, dtype=torch.uint8),
+        torch.full((n * k // 32,), 0x5A, dtype=torch.uint8),
+    )
+    mxfp6_a6w4_dgrad_relayout(g_q, g_s, out_q, out_s, n, k, cuts)
+    assert torch.equal(out_q.view(k, n // 2), full_q) and torch.equal(out_s.view(k, n // 32), full_s)
+    # one range: the gathered planes are the full pack already
+    if cuts_name == "one":
+        assert torch.equal(g_q, full_q.reshape(-1)) and torch.equal(g_s, full_s.reshape(-1))
+
+
+@pytest.mark.parametrize(
+    "cuts,match",
+    [
+        ([0, 100, 2048], "multiples of 256"),
+        ([0, 1024], "must run from 0"),
+        ([256, 2048], "must run from 0"),
+        ([0, 1024, 512, 2048], "increase in multiples"),
+    ],
+)
+def test_relayout_cuts_are_checked(cuts, match):
+    n, k = 2048, 1024
+    with pytest.raises(ValueError, match=match):
+        mxfp6_a6w4_dgrad_relayout(
+            torch.zeros(n * k // 2, dtype=torch.uint8),
+            torch.zeros(n * k // 32, dtype=torch.uint8),
+            torch.zeros(n * k // 2, dtype=torch.uint8),
+            torch.zeros(n * k // 32, dtype=torch.uint8),
+            n,
+            k,
+            cuts,
+        )
+
+
+def test_relayout_refuses_what_the_pack_cannot_be():
+    n, k = 2048, 1024
+    u8 = lambda m: torch.zeros(m, dtype=torch.uint8)  # noqa: E731
+    with pytest.raises(ValueError, match="multiple of 1024"):
+        mxfp6_a6w4_dgrad_relayout(
+            u8(n * 1280 // 2), u8(n * 1280 // 32), u8(n * 1280 // 2), u8(n * 1280 // 32), n, 1280, [0, n]
+        )
+    with pytest.raises(ValueError, match="g_col_q must be"):
+        mxfp6_a6w4_dgrad_relayout(u8(10), u8(n * k // 32), u8(n * k // 2), u8(n * k // 32), n, k, [0, n])
+    shared = u8(n * k // 2)
+    with pytest.raises(ValueError, match="not in place"):
+        mxfp6_a6w4_dgrad_relayout(shared, u8(n * k // 32), shared, u8(n * k // 32), n, k, [0, n])
+    with pytest.raises(TypeError, match="must be uint8"):
+        mxfp6_a6w4_dgrad_relayout(
+            u8(n * k // 2),
+            u8(n * k // 32),
+            torch.zeros(n * k // 2, dtype=torch.int8),
+            u8(n * k // 32),
+            n,
+            k,
+            [0, n],
+        )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # fakes and operand checks of the owner pack
 # ---------------------------------------------------------------------------------------------------------------------
 
@@ -295,6 +377,16 @@ def _planes(n, k, seed=3):
     }
 
 
+def _full_dgrad(n, k, planes, cuts):
+    """The dgrad pack ``planes['cc'], planes['cs']`` (range blocks) as the full canonical pack: the oracle."""
+    q = torch.empty(k, n // 2, dtype=torch.uint8)
+    s = torch.empty(k, n // 32, dtype=torch.uint8)
+    for ra, rb in zip(cuts, cuts[1:]):
+        q[:, ra // 2 : rb // 2] = planes["cc"][ra * k // 2 : rb * k // 2].view(k, (rb - ra) // 2)
+        s[:, ra // 32 : rb // 32] = planes["cs"][ra * k // 32 : rb * k // 32].view(k, (rb - ra) // 32)
+    return q, s
+
+
 def _weight(n, k, cuts=None, **kwargs):
     planes = _planes(n, k)
     weight = MXFP6A6W4PrequantizedWeight.from_planes(
@@ -329,38 +421,59 @@ def test_from_planes_one_range_reads_the_planes_as_they_are():
     weight.refill_ranges()  # a no-op
 
 
-def test_from_planes_with_several_ranges_is_not_built():
+def test_from_planes_with_several_ranges_writes_the_full_dgrad_pack_and_refills_it():
     n, k = 2048, 1024
-    with pytest.raises(NotImplementedError, match="A6W4 flat gather not built"):
-        _weight(n, k, [0, 256, 1280, 2048])
-    # the cuts are checked first: a bad cut set is a ValueError, as before
-    with pytest.raises(ValueError, match="multiples of 256"):
-        _weight(n, k, [0, 100, 2048])
+    cuts = [0, 256, 1280, 2048]
+    weight, planes = _weight(n, k, cuts, requires_grad=True)
+    assert weight.requires_grad
+    want_q, want_s = _full_dgrad(n, k, planes, cuts)
+    wc, ws = weight._col_pack()
+    assert torch.equal(wc, want_q) and torch.equal(ws, want_s)
+    assert weight._col_q.data_ptr() != planes["cc"].data_ptr()  # a buffer of its own
+    assert weight._r4.data_ptr() == planes["r4"].data_ptr()  # the forward planes are read in place
+    assert len(weight.owned_buffers) == 2
+    # the planes are gathered again with other bytes: the refill rewrites the owned buffers, not their version counters
+    planes["cc"].copy_(torch.randint(0, 256, planes["cc"].shape, dtype=torch.uint8))
+    planes["cs"].copy_(torch.randint(0, 256, planes["cs"].shape, dtype=torch.uint8))
+    versions = [t._version for t in weight.owned_buffers]
+    weight.refill_ranges()
+    want_q, want_s = _full_dgrad(n, k, planes, cuts)
+    wc, ws = weight._col_pack()
+    assert torch.equal(wc, want_q) and torch.equal(ws, want_s)
+    assert [t._version for t in weight.owned_buffers] == versions
 
 
 def test_the_weight_survives_detach_parameter_and_flatten_with_its_planes():
     n, k = 2048, 1024
-    weight, planes = _weight(n, k, requires_grad=True)
+    weight, planes = _weight(n, k, [0, 512, 2048], requires_grad=True)
     param = torch.nn.Parameter(weight)  # a detach of the weight
     assert type(param.data) is MXFP6A6W4PrequantizedWeight or isinstance(param, MXFP6A6W4PrequantizedWeight)
     assert param.shape == (n, k) and param.requires_grad
     assert param._col_q is weight._col_q and param._r4 is weight._r4
-    param.refill_ranges()  # a no-op
+    param.refill_ranges()  # the rewrapped weight keeps the gathered pieces
     names, ctx = weight.__tensor_flatten__()
-    # (n, k, dtype) shape the graph; the last item says the weight owns its dgrad planes (a rank-major gather), which torch.compile's guard ignores
-    assert names == ["_r4", "_rs", "_col_q", "_col_s"] and ctx == (n, k, BF16, 0)
+    # (n, k, dtype) shape the graph; the last item is the range flag (several ranges), which torch.compile's guard ignores
+    assert names == ["_r4", "_rs", "_col_q", "_col_s"] and ctx[:3] == (n, k, BF16) and ctx[3] == 1
     rebuilt = MXFP6A6W4PrequantizedWeight.__tensor_unflatten__(
         {m: getattr(weight, m) for m in names}, ctx, (n, k), (k, 1)
     )
-    assert rebuilt.shape == (n, k) and rebuilt._r4 is weight._r4 and rebuilt.owned_buffers == ()
-    rebuilt.refill_ranges()
+    assert rebuilt.shape == (n, k) and rebuilt._r4 is weight._r4
+    with pytest.raises(RuntimeError, match="no longer holds the gathered range packs"):
+        rebuilt.refill_ranges()
+    # one range: nothing is lost on flatten
+    one, _ = _weight(n, k)
+    names, ctx = one.__tensor_flatten__()
+    assert ctx[3] == 0
+    MXFP6A6W4PrequantizedWeight.__tensor_unflatten__(
+        {m: getattr(one, m) for m in names}, ctx, (n, k), (k, 1)
+    ).refill_ranges()
 
 
-def test_the_compile_guard_ignores_the_owned_planes_flag_but_not_the_shape_or_the_dtype():
+def test_the_compile_guard_ignores_the_range_flag_but_not_the_shape_or_the_dtype():
     n, k = 2048, 1024
     one, _ = _weight(n, k)
-    one_ctx = one.__tensor_flatten__()[1]
-    cut_ctx = (n, k, BF16, 1)  # the flag a rank-major gather's weight carries: it owns its dgrad planes
+    cut, _ = _weight(n, k, [0, 512, 2048])
+    one_ctx, cut_ctx = one.__tensor_flatten__()[1], cut.__tensor_flatten__()[1]
     assert (
         one_ctx != cut_ctx
     )  # the flatten context still carries the flag (the rebuilt weight marks itself with it)
@@ -435,7 +548,9 @@ def test_from_planes_refuses_what_the_gemms_cannot_read():
 def test_from_format_planes_builds_the_weight_of_each_format():
     n, k = SMALL
     planes = _planes(n, k)
-    weight = MXFP6PrequantizedWeight.from_format_planes(FMT, planes, n, k, requires_grad=True)
+    weight = MXFP6PrequantizedWeight.from_format_planes(
+        FMT, planes, n, k, cuts=[0, 256, n], requires_grad=True
+    )
     assert (
         isinstance(weight, MXFP6A6W4PrequantizedWeight)
         and weight.plane_format == FMT
@@ -528,7 +643,7 @@ def test_gemm_fp6_on_the_weight_returns_the_weight_gradient_to_the_parameter(mon
     monkeypatch.setattr(fp6_ops, "is_gfx950_device", lambda device: True)
     m, n, k = 256, 1024, 1024
     spy = _PlaneOps(monkeypatch, m, n, k)
-    weight, _ = _weight(n, k, requires_grad=True)
+    weight, _ = _weight(n, k, [0, 256, n], requires_grad=True)
     param = torch.nn.Parameter(weight)
     x = _t(m, k).requires_grad_(True)
     out = fp6_ops.gemm_fp6(x, param, trans_b=True, config=A6W4)
@@ -551,7 +666,7 @@ def test_gemm_fp6_on_a_frozen_weight_wants_no_col_pack_and_no_weight_gradient(mo
     monkeypatch.setattr(fp6_ops, "is_gfx950_device", lambda device: True)
     m, n, k = 256, 1024, 1024
     spy = _PlaneOps(monkeypatch, m, n, k)
-    weight, _ = _weight(n, k, requires_grad=False)
+    weight, _ = _weight(n, k, [0, 256, n], requires_grad=False)
     x = _t(m, k).requires_grad_(True)
     out = fp6_ops.gemm_fp6(x, weight, trans_b=True, config=A6W4)
     assert spy.fwd[0][4] is False  # no weight gradient wanted: the forward packs no col pack
@@ -774,6 +889,20 @@ def test_gpu_one_range_dgrad_planes_are_the_full_dgrad_pack(n, k):
 
 
 @requires_gfx950
+@pytest.mark.parametrize("n,k", IN_TREE_SHAPES)
+def test_gpu_dgrad_relayout_of_range_packs_is_the_full_dgrad_pack(n, k):
+    """The re-layout: the dgrad packs of the ranges, at their byte offsets, go back to the full pack of the whole weight bit
+    for bit, for every cut set."""
+    w = _bf16_weight(n, k, seed=2)
+    _, _, col_q, col_s = _full_packs(w)
+    for name, cuts in _cut_sets(n).items():
+        planes = _pack_ranges(w, cuts)
+        out_q, out_s = torch.full_like(col_q, 0x5A), torch.full_like(col_s, 0x5A)
+        mxfp6_a6w4_dgrad_relayout(planes["cc"], planes["cs"], out_q, out_s, n, k, cuts)
+        assert torch.equal(out_q, col_q) and torch.equal(out_s, col_s), name
+
+
+@requires_gfx950
 @pytest.mark.parametrize("n,k", [(3072, 3072), (12288, 3072)])
 def test_gpu_owner_pack_of_an_fp32_master_range_is_the_pack_of_its_bf16_cast(n, k):
     w = _bf16_weight(n, k, seed=4)
@@ -824,16 +953,33 @@ def _weight_from_planes(w, cuts, **kwargs):
 
 
 @requires_gfx950
+@pytest.mark.parametrize("cuts_name", ["one", "mixed", "every256"])
 @pytest.mark.parametrize("n,k", [(3072, 3072), (9216, 3072), (3072, 12288)])
-def test_gpu_weight_from_planes_serves_the_packs_of_the_full_weight(n, k):
+def test_gpu_weight_from_planes_serves_the_packs_of_the_full_weight(n, k, cuts_name):
     w = _bf16_weight(n, k)
-    weight = _weight_from_planes(w, _cut_sets(n)["one"])
+    cuts = _cut_sets(n).get(cuts_name)
+    if cuts is None:
+        pytest.skip("shape has too few 256-row chunks")
+    weight = _weight_from_planes(w, cuts)
     wq, sb, col_q, col_s = _full_packs(w)
     got_wq, got_sb = weight._row_pack()
     assert torch.equal(got_wq.reshape(-1), wq) and torch.equal(got_sb, sb)
     got_cq, got_cs = weight._col_pack()
     assert torch.equal(got_cq.reshape(-1), col_q) and torch.equal(got_cs.reshape(-1), col_s)
-    assert weight._col_q.data_ptr() == weight._test_planes["cc"].data_ptr()  # no copy for one range
+    if (
+        len(cuts) > 2
+    ):  # a refill after the planes are gathered again rewrites the owned dgrad buffers in place
+        want = [t.clone() for t in weight.owned_buffers]
+        before = [t._version for t in weight.owned_buffers]
+        for t in weight.owned_buffers:
+            t.zero_()
+        zero_version = [t._version for t in weight.owned_buffers]
+        assert zero_version == [v + 1 for v in before]  # only the zero_ above
+        weight.refill_ranges()
+        assert all(torch.equal(g, r) for g, r in zip(weight.owned_buffers, want))
+        assert [t._version for t in weight.owned_buffers] == zero_version  # the refill moves no counter
+    else:
+        assert weight._col_q.data_ptr() == weight._test_planes["cc"].data_ptr()  # no copy for one range
 
 
 def _config():
@@ -854,11 +1000,12 @@ def _run_gemm(a, w_param, config, m=None):
 
 
 @requires_gfx950
+@pytest.mark.parametrize("cuts_name", ["one", "mixed"])
 @pytest.mark.parametrize("m,n,k", FLUX_GEMMS)
-def test_gpu_gemm_fp6_on_a_weight_from_planes_is_bitwise_the_bf16_weight(m, n, k):
-    """Forward, dgrad and the weight gradient of the A6W4 recipe, on a weight built from range-closed planes (one range; the
-    ``nn.Parameter`` a framework wraps it in): bitwise the bf16 weight's."""
-    cuts = _cut_sets(n)["one"]
+def test_gpu_gemm_fp6_on_a_weight_from_planes_is_bitwise_the_bf16_weight(m, n, k, cuts_name):
+    """Forward, dgrad and the weight gradient of the A6W4 recipe, on a weight built from range-closed planes (one range and
+    a weight cut by shard boundaries; the ``nn.Parameter`` a framework wraps it in): bitwise the bf16 weight's."""
+    cuts = _cut_sets(n).get(cuts_name)
     w = _bf16_weight(n, k)
     a = _bf16_weight(m, k, seed=9)
     ref = torch.nn.Parameter(w.clone())
@@ -887,7 +1034,7 @@ def test_gpu_gemm_fp6_on_a_weight_from_planes_under_torch_compile_is_the_eager_r
     m, n, k = 1024, 3072, 3072
     w = _bf16_weight(n, k)
     a = _bf16_weight(m, k, seed=9)
-    p = torch.nn.Parameter(_weight_from_planes(w, _cut_sets(n)["one"]))
+    p = torch.nn.Parameter(_weight_from_planes(w, _cut_sets(n)["mixed"]))
     eager_out, eager_da = _run_gemm(a, p, A6W4)
     eager_dw = p.grad.clone()
     p.grad = None
@@ -904,3 +1051,53 @@ def test_gpu_gemm_fp6_on_a_weight_from_planes_under_torch_compile_is_the_eager_r
     )
     torch.cuda.synchronize()
     assert torch.equal(out, eager_out) and torch.equal(a2.grad, eager_da) and torch.equal(p.grad, eager_dw)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("guard", [True, False])
+def test_gpu_a_cut_weight_reuses_the_graph_compiled_on_a_one_range_weight(backend, guard, monkeypatch):
+    """The range flag is not part of the compiled graph. With recompiles an error: a graph compiled on a one-range weight
+    serves a weight of the same shape cut by shard boundaries (and the other way round), and every call is bitwise the eager
+    result. ``guard=False`` removes ``__metadata_guard__`` and the same calls must then hit the recompile error: the test
+    sees what it is meant to see."""
+    from primus_turbo.pytorch.ops import gemm_fp6
+
+    m, n, k = 1024, 3072, 3072
+    w = _bf16_weight(n, k)
+    a = _bf16_weight(m, k, seed=9)
+    one = torch.nn.Parameter(_weight_from_planes(w, _cut_sets(n)["one"]))
+    cut = torch.nn.Parameter(_weight_from_planes(w, _cut_sets(n)["mixed"]))
+    assert one.__tensor_flatten__()[1] != cut.__tensor_flatten__()[1]
+
+    def f(a_, w_):
+        return gemm_fp6(a_, w_, trans_a=False, trans_b=True, config=A6W4)
+
+    def run(fn, p):
+        p.grad = None
+        a2 = a.detach().clone().requires_grad_(True)
+        out = fn(a2, p)
+        out.backward(
+            torch.arange(out.numel(), device=out.device, dtype=torch.float32).view_as(out).sin().to(out.dtype)
+            * 0.01
+        )
+        torch.cuda.synchronize()
+        return out.detach().clone(), a2.grad.clone(), p.grad.clone()
+
+    eager = {id(p): run(f, p) for p in (one, cut)}
+    if not guard:
+        monkeypatch.delattr(MXFP6A6W4PrequantizedWeight, "__metadata_guard__")
+    torch._dynamo.reset()
+    try:
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            compiled = torch.compile(f, backend=backend, fullgraph=True)
+            if not guard:
+                run(compiled, one)
+                with pytest.raises(torch._dynamo.exc.RecompileError):
+                    run(compiled, cut)
+                return
+            for p in (one, cut, one, cut):
+                got = run(compiled, p)
+                assert all(torch.equal(g, e) for g, e in zip(got, eager[id(p)]))
+    finally:
+        torch._dynamo.reset()

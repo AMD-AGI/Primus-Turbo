@@ -19,7 +19,9 @@ buffers and ``gemm_fp6`` takes it where it takes the bf16 weight:
 * anything else raises ``NotImplementedError`` naming the op: a quiet fallback would hide a path that needs the bf16 weight.
 
 The forward planes are the owners' packs as they arrive. The dgrad planes of a weight that one owner packed whole are the full
-pack, read in place. A weight cut into more than one range raises ``NotImplementedError`` ("A6W4 flat gather not built").
+pack, read in place; a weight cut by shard boundaries has the dgrad packs of its pieces at their byte offsets, and
+:meth:`refill_ranges` writes the full pack from them (one strided copy per piece and plane:
+``quantization_fp6_range.mxfp6_a6w4_dgrad_relayout``) after every gather.
 
 An FSDP2 gather of shard packs (``quantization_fp6_a6w4_prequant``) builds the same weight with :meth:`gather`: the forward planes arrive as the
 shards' planes concatenated, which is the full pack, and the dgrad planes either arrive K-major (``col_layout="k_major"``: the all-gather concatenated each
@@ -41,6 +43,7 @@ from primus_turbo.pytorch.kernels.quantization.quantization_fp6_a6w4_prequant im
     mxfp6_a6w4_shard_unsupported,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_range import (
+    mxfp6_a6w4_dgrad_relayout,
     mxfp6_range_unsupported,
 )
 from primus_turbo.triton.quantization.mxfp6_dgrad_relayout import check_cuts
@@ -93,8 +96,9 @@ class MXFP6A6W4PrequantizedWeight(torch.Tensor):
     def __init__(self, r4, rs, col_q, col_s, n: int, k: int, dtype: torch.dtype = torch.bfloat16):
         self._r4, self._rs, self._col_q, self._col_s = r4, rs, col_q, col_s
         self._n, self._k = n, k
-        # the world size of a rank-major FSDP2 gather: not a tensor of the flattened weight
-        self._ranges_lost, self._regroup = False, None
+        # the gathered dgrad pieces and their cuts (a weight in several ranges), or the world size of a rank-major FSDP2 gather: not tensors
+        # of the flattened weight
+        self._ranges, self._ranges_lost, self._regroup = None, False, None
 
     @classmethod
     def from_planes(
@@ -116,9 +120,10 @@ class MXFP6A6W4PrequantizedWeight(torch.Tensor):
         operands as they are: nothing is copied. ``col_q`` / ``col_s`` (``n*k/2``, ``n*k/32`` bytes) are the weight's slices
         of the gathered dgrad planes, packed range by range at the byte offsets ``row * k / 2`` and ``row * k / 32`` of the
         ranges ``[cuts[i], cuts[i+1])`` (``cuts``: row boundaries from 0 to ``n``, multiples of 256; ``None``: one range). One
-        range needs no re-layout and the weight reads the gathered dgrad planes; more raise ``NotImplementedError`` (the
-        re-layout of several ranges is not built). The gathered buffers must stay allocated while the weight is used.
-        ``requires_grad``: the weight takes part in autograd (``gemm_fp6`` computes a weight gradient only for a
+        range needs no re-layout and the weight reads the gathered dgrad planes; more allocate the full dgrad pack once
+        (:attr:`owned_buffers`) and write it with :meth:`refill_ranges`, which the caller launches after every gather (this
+        method does it once, so the weight is valid on return). The gathered buffers must stay allocated while the weight is
+        used. ``requires_grad``: the weight takes part in autograd (``gemm_fp6`` computes a weight gradient only for a
         parameter that requires one). ``main_grad`` is refused: the A6W4 forward returns the weight gradient."""
         if main_grad is not None:
             raise ValueError(
@@ -129,15 +134,11 @@ class MXFP6A6W4PrequantizedWeight(torch.Tensor):
         if reason is not None:
             raise ValueError(f"A6W4 pre-quantized planes: {reason}")
         cuts = (0, n) if cuts is None else check_cuts(n, cuts)
-        if len(cuts) != 2:
-            raise NotImplementedError(
-                "A6W4 flat gather not built: a weight cut into more than one range needs the dgrad re-layout "
-                f"(cuts={list(cuts)})"
-            )
+        col_q_align = 16 if len(cuts) == 2 else 4
         planes = {
             "r4": (r4, n * k // 2, 16),
             "rs": (rs, n * k // 32, 1),
-            "col_q": (col_q, n * k // 2, 16),
+            "col_q": (col_q, n * k // 2, col_q_align),
             "col_s": (col_s, n * k // 32, 1),
         }
         for name, (t, _, _) in planes.items():
@@ -154,7 +155,21 @@ class MXFP6A6W4PrequantizedWeight(torch.Tensor):
             if t.data_ptr() % align:
                 raise ValueError(f"{name} must be {align}-byte aligned")
         r4, rs, g_col_q, g_col_s = (t.view(torch.uint8) for t, _, _ in planes.values())
-        weight = cls(r4, rs, g_col_q, g_col_s, n, k, dtype)
+        if len(cuts) == 2:
+            weight = cls(r4, rs, g_col_q, g_col_s, n, k, dtype)
+        else:
+            dev = r4.device
+            weight = cls(
+                r4,
+                rs,
+                torch.empty(n * k // 2, dtype=torch.uint8, device=dev),
+                torch.empty(n * k // 32, dtype=torch.uint8, device=dev),
+                n,
+                k,
+                dtype,
+            )
+            weight._ranges = (cuts, g_col_q, g_col_s)
+            weight.refill_ranges()
         if requires_grad:
             weight.requires_grad_(True)
         return weight
@@ -253,43 +268,61 @@ class MXFP6A6W4PrequantizedWeight(torch.Tensor):
                     "this weight was rebuilt from its flattened tensors (torch.compile / FSDP2) and no longer knows its gathered "
                     "dgrad slabs: call refill on the weight gather returned"
                 )
+            if self._ranges is not None:
+                raise RuntimeError(
+                    "this weight was built from several ranges, whose gathered packs refill does not know: call refill_ranges"
+                )
             return
         with torch.no_grad(), _keep_version(self._col_q, self._col_s):
             mxfp6_a6w4_gather_regroup(g_col_q, g_col_s, self._col_q, self._col_s, self._n, self._k, world)
 
     def refill_ranges(self) -> None:
-        """A no-op: a weight is built in one range (the only kind built), and its gathered dgrad planes are the full pack."""
+        """Write the full dgrad pack again from the gathered range packs (the buffers the weight holds, in place): the call a
+        step makes after the gather of a weight that :meth:`from_planes` was given more than one range for; a no-op for one
+        range. Does not move the version counters of the buffers it writes."""
+        ranges = self._ranges
+        if ranges is None:
+            if self._ranges_lost:
+                raise RuntimeError(
+                    "this weight was rebuilt from its flattened tensors (torch.compile / FSDP2) and no longer holds the "
+                    "gathered range packs: call refill_ranges on the weight from_planes returned"
+                )
+            return
+        cuts, g_col_q, g_col_s = ranges
+        with torch.no_grad(), _keep_version(self._col_q, self._col_s):
+            mxfp6_a6w4_dgrad_relayout(g_col_q, g_col_s, self._col_q, self._col_s, self._n, self._k, cuts)
 
     @property
     def owned_buffers(self):
-        """The buffers :meth:`gather` allocated (the regrouped dgrad pack of a ``"rank_major"`` weight); the others are the gathered
-        planes, whose owner frees them."""
+        """The buffers :meth:`from_planes` allocated (the full dgrad pack of a weight in several ranges) or :meth:`gather` allocated (the
+        regrouped dgrad pack of a ``"rank_major"`` weight); the others are the gathered planes, whose owner frees them."""
         return (self._col_q, self._col_s) if self._owns_dgrad_planes() else ()
 
     def _owns_dgrad_planes(self) -> bool:
-        return self._ranges_lost or self._regroup is not None
+        return self._ranges is not None or self._ranges_lost or self._regroup is not None
 
     def _rewrap(self):
         weight = type(self)(self._r4, self._rs, self._col_q, self._col_s, self._n, self._k, self.dtype)
-        weight._ranges_lost, weight._regroup = self._ranges_lost, self._regroup
+        weight._ranges, weight._ranges_lost, weight._regroup = self._ranges, self._ranges_lost, self._regroup
         for name in ("main_grad", "grad_added_to_main_grad"):  # what a framework sets on a parameter
             if hasattr(self, name):
                 setattr(weight, name, getattr(self, name))
         return weight
 
     def __tensor_flatten__(self):
-        # 0: the dgrad planes are the gathered ones (one range, or a K-major gather), 1: the weight owns them (a rank-major gather:
-        # the gathered slabs are not tensors of the flattened weight, so the rebuilt weight cannot refill)
+        # 0: the dgrad planes are the gathered ones (one range, or a K-major gather), 1: the weight owns them (several ranges, or a
+        # rank-major gather: the gathered packs are not tensors of the flattened weight, so the rebuilt weight cannot refill)
         multi = 1 if self._owns_dgrad_planes() else 0
         return ["_r4", "_rs", "_col_q", "_col_s"], (self._n, self._k, self.dtype, multi)
 
     @classmethod
     def __metadata_guard__(cls, orig, other):
         """``torch.compile``'s guard on the flatten context of a weight it was given: ``(n, k, dtype)`` shape the graph (the
-        plane-reading ops and their fakes read the planes, ``n`` and ``k``); the flag does not: ``refill`` and ``owned_buffers`` run on the
-        host, on the weight :meth:`gather` made, and a rebuilt weight only refuses them (so neither the flag nor the layout of a gather is
-        guarded). Without this guard a K-major and a rank-major weight of one shape would be two compiled graphs (and two
-        entries of dynamo's per-class cache, which ``fullgraph=True`` turns into an error at its limit)."""
+        plane-reading ops and their fakes read the planes, ``n`` and ``k``); the range flag does not: ``refill_ranges`` / ``refill``
+        and ``owned_buffers`` run on the host, on the weight :meth:`from_planes` or :meth:`gather` made, and a rebuilt weight only refuses them
+        (so neither the range flag nor the layout of a gather is guarded). Without
+        this guard every distinct pattern of cut weights in a block class is one more compiled graph (and one more entry of
+        dynamo's per-class cache, which ``fullgraph=True`` turns into an error at its limit)."""
         return orig[:3] == other[:3]
 
     @staticmethod

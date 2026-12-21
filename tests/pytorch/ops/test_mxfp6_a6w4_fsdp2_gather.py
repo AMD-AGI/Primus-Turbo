@@ -307,6 +307,17 @@ def test_refill_of_a_k_major_weight_is_a_no_op():
     assert torch.equal(weight._col_q, before)
 
 
+@requires_gfx950
+def test_gpu_refill_of_a_weight_built_from_several_ranges_points_to_refill_ranges():
+    """``refill`` knows the slabs of a gather, not the range packs of ``from_planes``: on a several-range weight it raises instead of doing nothing."""
+    n, k = 3072, 3072
+    weight = _weight_from_planes(_bf16_weight(n, k), _cut_sets(n)["mixed"])
+    assert weight._ranges is not None
+    with pytest.raises(RuntimeError, match="several ranges.*refill_ranges"):
+        weight.refill(torch.zeros(1), torch.zeros(1))
+    weight.refill_ranges()  # the call it names works
+
+
 def test_a_rebuilt_weight_cannot_refill_but_a_k_major_one_has_nothing_to():
     n, k = 1024, 1024
     planes = _synthetic_planes(n, k)
@@ -642,10 +653,10 @@ def test_gpu_gemm_fp6_on_a_gathered_weight_is_bitwise_the_bf16_weight(m, n, k, c
 
 @requires_gfx950
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
-def test_gpu_a_graph_compiled_on_one_gather_layout_serves_the_other_and_the_flat_weight(backend):
+def test_gpu_a_graph_compiled_on_one_gather_layout_serves_the_other_and_the_flat_weights(backend):
     """The layout of a gather (K-major or regrouped, the world size, what the weight owns) is not part of the compiled graph. With recompiles an
-    error: one graph compiled on a K-major weight serves a rank-major one, a weight of another world size, and the weight of a flat bucket's planes (one range) of the
-    same shape, each bitwise its eager result."""
+    error: one graph compiled on a K-major weight serves a rank-major one, a weight of another world size, and the flat-bucket weights (one range
+    and cut) of the same shape, each bitwise its eager result."""
     from primus_turbo.pytorch.ops import gemm_fp6
 
     m, n, k = 1024, 3072, 3072
@@ -657,6 +668,7 @@ def test_gpu_a_graph_compiled_on_one_gather_layout_serves_the_other_and_the_flat
         "k_major_w8": _gathered_weight(w, 8, "k_major"),
         "rank_major_w4": _gathered_weight(w, 4, "rank_major"),
         "flat_one": _weight_from_planes(w, _cut_sets(n)["one"]),
+        "flat_cut": _weight_from_planes(w, _cut_sets(n)["mixed"]),
     }
     params = {name: torch.nn.Parameter(wt) for name, wt in weights.items()}
 
@@ -685,6 +697,7 @@ def test_gpu_a_graph_compiled_on_one_gather_layout_serves_the_other_and_the_flat
                 "k_major_w8",
                 "rank_major_w4",
                 "flat_one",
+                "flat_cut",
                 "k_major_w2",
             ):
                 got = run(compiled, params[name])

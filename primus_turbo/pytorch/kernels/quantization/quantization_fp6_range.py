@@ -47,9 +47,9 @@ packer writes (the ``ts_b`` row layout and the ``fp4_b`` dgrad layout).
 the 16-point Hadamard, in the layout ``gemm_a6w4`` reads: both are laid out with groups of 16 rows (codes) and 32 rows
 (scales) outermost, so a cut at a multiple of 32 rows is a byte range, as it is for ``a6w6``) and ``cc`` / ``cs`` those of
 ``flydsl_quant_mxfp4_h16_col`` (the dgrad operand, canonical ``[K, N/2]`` and ``[K, N/32]``: a range of ``R`` rows is a
-column slab ``[K, R/2]`` / ``[K, R/32]`` of the full pack, with no permutation of the scales). Every plane is the pack's
-bytes, which the A6W4 GEMMs read in place as views (``MXFP6A6W4PrequantizedWeight``,
-``gemm_fp6_a6w4_prequant_impl``). The owner pack writes them by running those two packers into
+column slab ``[K, R/2]`` / ``[K, R/32]`` of the full pack, so :func:`mxfp6_a6w4_dgrad_relayout` is a strided copy, with no
+permutation of the scales). Every plane is the pack's bytes, which the A6W4 GEMMs read in place as views (``MXFP6A6W4
+PrequantizedWeight``, ``gemm_fp6_a6w4_prequant_impl``). The owner pack writes them by running those two packers into
 temporaries and copying (:func:`quantize_a6w4h16_dual_out_impl`). It needs ``K`` a multiple of 1024 (the packers' tile).
 """
 
@@ -69,6 +69,7 @@ __all__ = [
     "MXFP6RangePacker",
     "PLANE_FORMATS",
     "RANGE_ROWS",
+    "mxfp6_a6w4_dgrad_relayout",
     "mxfp6_dgrad_relayout",
     "mxfp6_dgrad_relayout_reference",
     "mxfp6_range_plane_bytes",
@@ -306,7 +307,7 @@ def quantize_a6w4h16_dual_out_impl(
     weight. The packers allocate their outputs, so this runs them into temporaries and copies (a first version: the
     bytes are the contract, not the copies). ``R`` is a multiple of 256, ``K`` of 1024: at a 256-row cut the forward planes
     are the byte ranges of the same rows of the full weight's pack and ``cc`` / ``cs`` the range's column slab of its
-    dgrad pack."""
+    dgrad pack (:func:`mxfp6_a6w4_dgrad_relayout`)."""
     _check_a6w4h16_operands(x, r4, rs, cc, cs)
     if not is_gfx950_device(x.device):
         raise RuntimeError(f"the A6W4 packers are FlyDSL kernels of gfx950, got {x.device}")
@@ -409,8 +410,8 @@ class MXFP6RangePacker:
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def _check_relayout_operands(g_col_q, g_col_s, out_col_q, out_col_s, n: int, k: int) -> None:
-    reason = mxfp6_range_unsupported(n, k)
+def _check_relayout_operands(g_col_q, g_col_s, out_col_q, out_col_s, n: int, k: int, fmt="a6w6") -> None:
+    reason = mxfp6_range_unsupported(n, k, fmt)
     if reason is not None:
         raise ValueError(f"MXFP6 dgrad re-layout: {reason}")
     want = {
@@ -491,6 +492,35 @@ def mxfp6_dgrad_relayout(
     :func:`mxfp6_dgrad_relayout_impl`. A weight in one range (``cuts == [0, n]``) needs no call: its gathered dgrad
     planes are the full pack."""
     mxfp6_dgrad_relayout_impl(g_col_q, g_col_s, out_col_q, out_col_s, n, k, [int(c) for c in cuts])
+
+
+def mxfp6_a6w4_dgrad_relayout(
+    g_col_q: torch.Tensor,
+    g_col_s: torch.Tensor,
+    out_col_q: torch.Tensor,
+    out_col_s: torch.Tensor,
+    n: int,
+    k: int,
+    cuts: Sequence[int],
+) -> None:
+    """The full dgrad pack of an ``[n, k]`` weight in the ``a6w4h16`` format (``flydsl_quant_mxfp4_h16_col`` of the whole
+    weight: codes ``[k, n/2]``, scales ``[k, n/32]``, row-major, as the stock MXFP4 GEMM reads them) from the dgrad planes of
+    its row ranges ``[cuts[i], cuts[i+1])``, each packed alone by :func:`quantize_mxfp6_dual_out` and gathered at the byte
+    offsets ``cuts[i] * k / 2`` (``g_col_q``) and ``cuts[i] * k / 32`` (``g_col_s``). A range's block is ``[k, R/2]`` codes
+    and ``[k, R/32]`` scales, a column slab of the full pack, so each is one strided copy: no permutation, no kernel of its
+    own. ``cuts``: ``0 = cuts[0] < ... < cuts[-1] = n``, each a multiple of 256. A weight in one range (``cuts == [0, n]``)
+    needs no call: its gathered dgrad planes are the full pack. The outputs are buffers of their own (not the gathered
+    planes)."""
+    from primus_turbo.triton.quantization.mxfp6_dgrad_relayout import check_cuts
+
+    _check_relayout_operands(g_col_q, g_col_s, out_col_q, out_col_s, n, k, "a6w4h16")
+    cuts = check_cuts(n, cuts)
+    gq, gs = g_col_q.view(torch.uint8).reshape(-1), g_col_s.view(torch.uint8).reshape(-1)
+    full_q, full_s = out_col_q.view(k, n // 2), out_col_s.view(k, n // 32)
+    for ra, rb in zip(cuts, cuts[1:]):
+        r = rb - ra
+        full_q[:, ra // 2 : rb // 2].copy_(gq[ra * k // 2 : rb * k // 2].view(k, r // 2))
+        full_s[:, ra // 32 : rb // 32].copy_(gs[ra * k // 32 : rb * k // 32].view(k, r // 32))
 
 
 def mxfp6_dgrad_relayout_reference(
