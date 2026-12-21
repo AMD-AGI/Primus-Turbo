@@ -55,12 +55,13 @@
 // Post's block 0 also stores e << 32 | the rows this rank receives (0 after an overflow) into the
 // routing buffer's word in host-coherent memory once it has the count matrix: the host sizes the
 // wait's out from it (received_rows) without syncing the stream.
-// wait writes the caller's out ([rows][row], in the layout above): local_copy_kernel copies this
-// rank's rows to itself from x, and the blocks of wait_kernel after the first copy every row from
-// another rank, as it lands, from the staging buffer into all of the token's entries in out
-// (ep/<arch>/expand.cuh). wait spins until the staging buffer's word of every (source, queue)
-// holds sgen: one arrival per use, exact because generation sgen + 1 cannot post before every rank
-// released sgen. The staging buffer is released right after the wait.
+// wait writes the caller's out ([rows][row], in the layout above): the local copy (a kernel before
+// wait_kernel, or its last blocks: kFuseLocalCopyTokens) copies this rank's rows to itself from x,
+// and the expand blocks of wait_kernel (after the first) copy every row from another rank, as it
+// lands, from the staging buffer into all of the token's entries in out (ep/<arch>/expand.cuh).
+// wait spins until the staging buffer's word of every (source, queue) holds sgen: one arrival per
+// use, exact because generation sgen + 1 cannot post before every rank released sgen. The staging
+// buffer is released right after the wait.
 //
 // Route also stores (expert << 22 | position, prob) of every (token, k) in this rank's part of the
 // routing buffer's shared block (after the lists, so off the path to the first rows), the
@@ -283,11 +284,10 @@ public:
 
 namespace {
 
-void launch_local_copy(const Engine *engine, const Args &a, uint64_t max_rows, hipStream_t stream) {
+int local_copy_blocks(const Engine *engine, uint64_t max_rows) {
     const uint64_t grid = std::min<uint64_t>(local_copy_cus(engine->num_cus),
                                              (max_rows + kWaitWaves - 1) / kWaitWaves);
-    local_copy_kernel<<<std::max<uint64_t>(1, grid), kWaitThreads, 0, stream>>>(a);
-    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    return (int) std::max<uint64_t>(1, grid);
 }
 
 template <int R = 1>
@@ -428,13 +428,19 @@ void wait(Engine *engine, Buffer routing, Buffer staging, uint64_t epoch, uint64
     a.out    = (uint64_t) out;
     PRIMUS_TURBO_CHECK((x || rs.tokens == 0) && a.src % 16 == 0 && a.out % 16 == 0,
                        "wait needs x and out, 16-byte aligned");
-    launch_local_copy(engine, a, (uint64_t) rs.tokens * a.K, stream);
+    const int  nl   = local_copy_blocks(engine, (uint64_t) rs.tokens * a.K);
+    const bool fuse = kFuseLocalCopyTokens > 0 && rs.tokens <= kFuseLocalCopyTokens;
+    if (!fuse) {
+        local_copy_kernel<<<nl, kWaitThreads, 0, stream>>>(a);
+        PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    }
     // The expand blocks stay resident while rows land: on wait_expand_cus of the CUs (tuning).
     const int64_t items = (int64_t) (a.NR - 1) * a.Tmax;
     const int64_t cus   = wait_expand_cus(engine->num_cus);
     const int     nx =
         a.NR > 1 ? (int) std::min<int64_t>(cus, (items + kWaitWaves - 1) / kWaitWaves) : 0;
-    wait_kernel<<<1 + nx, kWaitThreads, 0, stream>>>(a, staging.gen, group_lens, group_offs);
+    wait_kernel<<<1 + nx + (fuse ? nl : 0), kWaitThreads, 0, stream>>>(a, staging.gen, group_lens,
+                                                                       group_offs, nx);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 

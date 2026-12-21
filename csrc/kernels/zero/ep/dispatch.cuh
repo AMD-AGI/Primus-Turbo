@@ -193,9 +193,9 @@ __global__ void __launch_bounds__(kThreads) replay_kernel(Args a) {
 
 // The wait's copy of this rank's rows to itself, from a.src into a.out, after the dispatch or
 // replay kernel: its post blocks saw the whole count matrix and the lists, so nothing here waits.
-// Wave w of block b copies rows b * kWaitWaves + w, + gridDim.x * kWaitWaves, ... of the local
+// Wave w of block b of nb copies rows b * kWaitWaves + w, + nb * kWaitWaves, ... of the local
 // experts in order.
-__global__ void __launch_bounds__(kWaitThreads) local_copy_kernel(Args a) {
+__device__ void local_copy(const Args &a, uint32_t b, uint32_t nb) {
     __shared__ uint32_t mine[kMaxExperts], mpre[kMaxExperts + 1], tot[kMaxExperts],
         toff[kMaxExperts + 1], below[kMaxExperts];
     if (*a.rovf) // overflow: post flagged it, nothing is copied
@@ -218,7 +218,7 @@ __global__ void __launch_bounds__(kWaitThreads) local_copy_kernel(Args a) {
     block_exclusive_scan(tot, toff, a.El);
     const uint32_t rows = mpre[a.El];
     const int      lane = lane_id(), vec = a.row / 16;
-    for (uint32_t j = blockIdx.x * kWaitWaves + wave_id(); j < rows; j += gridDim.x * kWaitWaves) {
+    for (uint32_t j = b * kWaitWaves + wave_id(); j < rows; j += nb * kWaitWaves) {
         int l = 0, h = a.El; // last local expert with mpre[l] <= j
         while (h - l > 1) {
             const int m = (l + h) / 2;
@@ -243,6 +243,10 @@ __global__ void __launch_bounds__(kWaitThreads) local_copy_kernel(Args a) {
                 d[min(c0 + u * kWave, vec - 1)] = v[u];
         }
     }
+}
+
+__global__ void __launch_bounds__(kWaitThreads) local_copy_kernel(Args a) {
+    local_copy(a, blockIdx.x, gridDim.x);
 }
 
 } // namespace
