@@ -324,6 +324,24 @@ enum class MXFP6PackLayout {
     Fp4TilescaleB,
 };
 
+// How a pack reads its input and where it writes its blobs. The default (all zero) is the plain
+// pack: input rows contiguous, the pack alone in its blobs.
+//   ld_input, ld_aux: elements between input (aux) rows, at least N and a multiple of 8 (16 bytes);
+//                     0 means N. A column slice of a wider matrix is read in place with the
+//                     slice's row stride.
+//   k_total != 0:     this pack is one leg of a joined operand whose contraction extent is
+//                     `k_total` (the row blob's K, the column blob's rows): its codes and scales
+//                     land at offset `k_off` of the joined blob, byte for byte where packing the
+//                     contiguous concatenation of the legs would have put them. Tilescale layouts
+//                     only; `k_off`, N and `k_total` multiples of 256, k_off + N <= k_total. The
+//                     other legs write the rest of the same blobs.
+struct MXFP6Placement {
+    int64_t ld_input = 0;
+    int64_t ld_aux   = 0;
+    int32_t k_off    = 0;
+    int32_t k_total  = 0;
+};
+
 // Writes (row_packed, row_scale) and/or (col_packed, col_scale) for a [M, N] input according
 // to `direction`. Pointers for a direction that is not requested are unused and may be null.
 // Each direction goes to its own layout; a tilescale direction needs its contraction extent (N
@@ -334,7 +352,8 @@ void quantize_mxfp6_impl(const DType *input, uint8_t *row_packed, uint8_t *row_s
                          uint8_t *col_packed, uint8_t *col_scale, const int M, const int N,
                          const MXFP6Direction direction, hipStream_t stream,
                          const MXFP6PackLayout row_layout = MXFP6PackLayout::Aiter,
-                         const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter);
+                         const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter,
+                         const MXFP6Placement &placement  = {});
 
 // The dual pack of a [M, N] input, with the forward direction's MXFP6 code planes and every
 // other output in buffers of the caller's, as slices of larger plane buffers: row_c0 (M * N / 2
@@ -455,7 +474,8 @@ void quantize_mxfp6_fused_impl(const DType *input, const DType *aux, const DType
                                uint8_t *col_scale, float *col_sum, const int M, const int N,
                                const MXFP6Prologue prologue, hipStream_t stream,
                                const MXFP6PackLayout row_layout = MXFP6PackLayout::Aiter,
-                               const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter);
+                               const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter,
+                               const MXFP6Placement &placement  = {});
 
 // Dual pack of d(mixed_qkv) as MXFP6Prologue::QkNormRopeBackward computes it while staging, for
 // an [M, N] mixed_qkv `input`; d(mixed_qkv) never reaches HBM. `col_sum` as for

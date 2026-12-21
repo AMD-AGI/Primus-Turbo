@@ -110,11 +110,11 @@ template <typename DType> __device__ __forceinline__ float to_dot_operand(const 
     }
 }
 
-// Coalesced 8-wide read of one row segment, zero-filling past N.
+// Coalesced 8-wide read of one row segment, zero-filling past N. `ld`: elements between rows.
 __device__ __forceinline__ void stage_vector(uint16_t (&dst)[kStageVec],
                                              const uint16_t *__restrict__ src, const int32_t row,
-                                             const int32_t col, const int32_t N) {
-    const int64_t offset = static_cast<int64_t>(row) * N + col;
+                                             const int32_t col, const int32_t N, const int32_t ld) {
+    const int64_t offset = static_cast<int64_t>(row) * ld + col;
     if (col + kStageVec <= N) {
         *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(&src[offset]);
     } else {
@@ -188,6 +188,11 @@ __device__ __forceinline__ int32_t clamp_scale(const int32_t s) {
 // primus_turbo/pytorch/core/tilescale.py.
 // `ts_ilv`: role B's scale interleave (0 or 4); `fp4`: the direction is MXFP4 (codes row-major
 // [rows, K/2]) rather than MXFP6.
+//
+// A pack that is one leg of a joined operand (MXFP6Placement::k_total) is written at an offset
+// into the joined blob: `grp_off` 32-wide groups along the contraction axis (the row direction,
+// whose contraction runs along the leg's columns), `row_off` rows (the column direction, whose
+// rows are the leg's columns). Both are zero for a pack that is the whole operand.
 struct PackTarget {
     int32_t nk_pad;
     int32_t ts_k;
@@ -195,6 +200,8 @@ struct PackTarget {
     int32_t ts_is_b;
     int32_t ts_ilv;
     int32_t fp4;
+    int32_t grp_off;
+    int32_t row_off;
     // An MXFP6 tilescale direction only: where the C1 plane starts. nullptr: right after C0 in the
     // codes buffer (the one-blob layout). A caller packing into plane buffers of its own (the
     // range-closed gather planes) passes the C1 plane's own buffer; its offsets are those of a
@@ -620,7 +627,7 @@ apply_prologue_tile(uint16_t (*s_tile)[TILE_N], const uint16_t (*s_aux)[TILE_N],
     float     bias_f[kStageVec];
     if (bias != nullptr) {
         uint16_t staged[kStageVec];
-        stage_vector(staged, bias, 0, tile_n + local_n, N);
+        stage_vector(staged, bias, 0, tile_n + local_n, N, N);
 #pragma unroll
         for (int i = 0; i < kStageVec; ++i)
             bias_f[i] = to_float<DType>(staged[i]);
@@ -674,20 +681,22 @@ apply_prologue_tile(uint16_t (*s_tile)[TILE_N], const uint16_t (*s_aux)[TILE_N],
 
 // Issue the direct-to-LDS loads of a whole TILE_M x TILE_N patch that lies inside the operand.
 // The buffer resource is based at the patch's first row, so every offset fits in 32 bits for
-// any N the host accepts (N < 2^24). The caller waits for them.
+// any row stride the host accepts (ld < 2^24). `ld` is the element stride between rows (N for a
+// contiguous input); the resource ends with the last row's N elements, which is the old extent
+// when ld == N. The caller waits for them.
 template <typename DType, int TILE_N>
 __device__ __forceinline__ void
 issue_full_tile(uint16_t (*s_tile)[TILE_N], const DType *__restrict__ input, const int32_t tile_m,
-                const int32_t tile_n, const int32_t N) {
+                const int32_t tile_n, const int32_t N, const int32_t ld) {
     constexpr int kVecsPerRow = TILE_N / kStageVec;
     constexpr int kStageRows  = THREADS_PER_BLOCK / kVecsPerRow; // rows per block-wide load
     constexpr int kStages     = TILE_M / kStageRows;
     constexpr int kWaveRows   = 64 / kVecsPerRow; // rows per wave-wide load
     static_assert(TILE_M % kStageRows == 0);
 
-    const DType    *base     = input + static_cast<int64_t>(tile_m) * N + tile_n;
-    const uint32_t  bytes    = static_cast<uint32_t>((static_cast<int64_t>(TILE_M) * N - tile_n) *
-                                                     static_cast<int64_t>(sizeof(DType)));
+    const DType   *base  = input + static_cast<int64_t>(tile_m) * ld + tile_n;
+    const uint32_t bytes = static_cast<uint32_t>(
+        (static_cast<int64_t>(TILE_M - 1) * ld + N - tile_n) * static_cast<int64_t>(sizeof(DType)));
     const int32x4_t resource = make_buffer_resource(base, bytes);
     const int       wave     = threadIdx.x / 64;
     const int       local_m  = threadIdx.x / kVecsPerRow;
@@ -695,7 +704,7 @@ issue_full_tile(uint16_t (*s_tile)[TILE_N], const DType *__restrict__ input, con
 #pragma unroll
     for (int stage = 0; stage < kStages; ++stage) {
         const int byte_offset =
-            ((stage * kStageRows + local_m) * N + local_n) * static_cast<int>(sizeof(DType));
+            ((stage * kStageRows + local_m) * ld + local_n) * static_cast<int>(sizeof(DType));
         const uintptr_t lds_base =
             reinterpret_cast<uintptr_t>(&s_tile[stage * kStageRows + wave * kWaveRows][0]);
         llvm_amdgcn_raw_buffer_load_lds(resource, reinterpret_cast<as3_uint32_ptr>(lds_base), 16,
@@ -712,7 +721,8 @@ template <typename DType, int TILE_N, MXFP6Prologue PROLOGUE>
 __device__ __forceinline__ void
 stage_partial_tile(uint16_t (*s_tile)[TILE_N], const DType *__restrict__ input,
                    const DType *__restrict__ aux, const DType *__restrict__ bias,
-                   const int32_t tile_m, const int32_t tile_n, const int32_t M, const int32_t N) {
+                   const int32_t tile_m, const int32_t tile_n, const int32_t M, const int32_t N,
+                   const int32_t ld_in, const int32_t ld_aux) {
     const auto *__restrict__ input_u16 = reinterpret_cast<const uint16_t *>(input);
 #pragma unroll
     for (int base = threadIdx.x * kStageVec; base < TILE_M * TILE_N;
@@ -723,16 +733,16 @@ stage_partial_tile(uint16_t (*s_tile)[TILE_N], const DType *__restrict__ input,
         const int global_n          = tile_n + local_n;
         uint16_t  staged[kStageVec] = {};
         if (global_m < M) {
-            stage_vector(staged, input_u16, global_m, global_n, N);
+            stage_vector(staged, input_u16, global_m, global_n, N, ld_in);
             if constexpr (PROLOGUE != MXFP6Prologue::Identity) {
                 uint16_t aux_staged[kStageVec]  = {};
                 uint16_t bias_staged[kStageVec] = {};
                 if constexpr (PROLOGUE == MXFP6Prologue::BiasGeluBackward)
                     stage_vector(aux_staged, reinterpret_cast<const uint16_t *>(aux), global_m,
-                                 global_n, N);
+                                 global_n, N, ld_aux);
                 if (bias != nullptr) {
                     stage_vector(bias_staged, reinterpret_cast<const uint16_t *>(bias), 0, global_n,
-                                 N);
+                                 N, N);
 #pragma unroll
                     for (int i = 0; i < kStageVec; ++i)
                         staged[i] = prologue_element<DType, PROLOGUE, true>(
@@ -788,7 +798,7 @@ __device__ __forceinline__ void apply_gate_mul_tile(uint16_t (*s_tile)[TILE_N],
     for (int base = threadIdx.x * kStageVec; base < TILE_M * TILE_N; base += kStep) {
         const int local_m = base / TILE_N;
         uint16_t  g16[kStageVec];
-        stage_vector(g16, gate, gate_row(args, tile_m + local_m), tile_n + local_n, N);
+        stage_vector(g16, gate, gate_row(args, tile_m + local_m), tile_n + local_n, N, N);
         const uint4     in = *reinterpret_cast<const uint4 *>(&s_tile[local_m][local_n]);
         const uint32_t *w  = reinterpret_cast<const uint32_t *>(&in);
         const uint32_t *gw = reinterpret_cast<const uint32_t *>(g16);
@@ -828,8 +838,8 @@ stage_partial_gate_mul_tile(uint16_t (*s_tile)[TILE_N], const DType *__restrict_
         uint16_t  staged[kStageVec] = {};
         if (global_m < M) {
             uint16_t g16[kStageVec];
-            stage_vector(staged, input_u16, global_m, global_n, N);
-            stage_vector(g16, gate, gate_row(args, global_m), global_n, N);
+            stage_vector(staged, input_u16, global_m, global_n, N, N);
+            stage_vector(g16, gate, gate_row(args, global_m), global_n, N, N);
 #pragma unroll
             for (int i = 0; i < kStageVec; ++i)
                 staged[i] = gate_mul_element<DType>(staged[i], g16[i]);
@@ -855,7 +865,7 @@ emit_row_group(const uint16_t (*s_tile)[TILE_N], const int gi, const int32_t til
     const int     k_block       = gi % kBlocksPerRow;
     const auto   *src           = &s_tile[local_m][k_block * kGroupSize];
     const int64_t out_row       = tile_m + local_m;
-    const int32_t group         = tile_n / kGroupSize + k_block;
+    const int32_t group         = tile_n / kGroupSize + k_block + target.grp_off;
     if constexpr (FP4) { // no redo path: one emit serves every group
         if constexpr (!CHECKED)
             mxfp4_emit_group<DType>(src, 1, out_row, group, target, packed, packed_scale);
@@ -877,7 +887,7 @@ emit_col_group(const uint16_t (*s_tile)[TILE_N], const int gi, const int32_t til
     const int     local_n       = gi / kBlocksPerCol;
     const int     k_block       = gi % kBlocksPerCol;
     const auto   *src           = &s_tile[k_block * kGroupSize][local_n];
-    const int64_t out_row       = tile_n + local_n;
+    const int64_t out_row       = tile_n + local_n + target.row_off;
     const int32_t group         = tile_m / kGroupSize + k_block;
     if constexpr (FP4) {
         if constexpr (!CHECKED)
@@ -971,14 +981,14 @@ stage_qk_norm_rope_backward(uint16_t (*s_tile)[D], float *s_dw, const DType *__r
 
         uint16_t staged[VEC] = {0, 0, 0, 0, 0, 0, 0, 0};
         if (live)
-            stage_vector(staged, grad_u16, global_m, head * D + local_n, gN);
+            stage_vector(staged, grad_u16, global_m, head * D + local_n, gN, gN);
 
         if (normed && live) {
             uint16_t x_staged[VEC], c_staged[VEC], s_staged[VEC], w_staged[VEC];
-            stage_vector(x_staged, input_u16, global_m, global_n, N);
-            stage_vector(c_staged, cos_u16, global_m, local_n, D);
-            stage_vector(s_staged, sin_u16, global_m, local_n, D);
-            stage_vector(w_staged, w_u16, 0, local_n, D);
+            stage_vector(x_staged, input_u16, global_m, global_n, N, N);
+            stage_vector(c_staged, cos_u16, global_m, local_n, D, D);
+            stage_vector(s_staged, sin_u16, global_m, local_n, D, D);
+            stage_vector(w_staged, w_u16, 0, local_n, D, D);
             const float rstd = rstd_p[static_cast<int64_t>(global_m) * args.num_heads + head];
 
             float dn[VEC], uh[VEC], wv[VEC];
@@ -1070,7 +1080,8 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK) void quantize_mxfp6_kernel(
     const DType *__restrict__ input, const DType *__restrict__ aux, const DType *__restrict__ bias,
     uint8_t *__restrict__ row_packed, uint8_t *__restrict__ row_scale,
     uint8_t *__restrict__ col_packed, uint8_t *__restrict__ col_scale, float *__restrict__ col_sum,
-    const int32_t M, const int32_t N, const PackTarget row_target, const PackTarget col_target,
+    const int32_t M, const int32_t N, const int32_t ld_in, const int32_t ld_aux,
+    const PackTarget row_target, const PackTarget col_target,
     const prologue_args_t<DType, PROLOGUE> pargs) {
     static_assert(TILE_N == 64 || TILE_N == 128, "the direct-to-LDS staging assumes these widths");
     static_assert(TILE_M == MXFP6_COL_SUM_TILE_M, "the column-sum buffer has one row per M tile");
@@ -1092,13 +1103,14 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK) void quantize_mxfp6_kernel(
     const int32_t tile_m = blockIdx.y * TILE_M;
     const int32_t tile_n = blockIdx.x * TILE_N;
     if constexpr (kQkr) {
-        // Stages d(mixed_qkv) (rows past M as zero; N has no padded tile) and writes dw.
+        // Stages d(mixed_qkv) (rows past M as zero; N has no padded tile) and writes dw. It reads
+        // its rows with stride N: launch() requires the default placement for this prologue.
         stage_qk_norm_rope_backward<DType, TILE_N, kQkrHalf>(s_tile, s_dw, input, pargs, tile_m, M,
                                                              N);
     } else if (tile_m + TILE_M <= M && tile_n + TILE_N <= N) {
-        issue_full_tile<DType, TILE_N>(s_tile, input, tile_m, tile_n, N);
+        issue_full_tile<DType, TILE_N>(s_tile, input, tile_m, tile_n, N, ld_in);
         if constexpr (kAux)
-            issue_full_tile<DType, TILE_N>(s_aux, aux, tile_m, tile_n, N);
+            issue_full_tile<DType, TILE_N>(s_aux, aux, tile_m, tile_n, N, ld_aux);
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
         if constexpr (kGate) {
             __syncthreads();
@@ -1111,7 +1123,8 @@ __global__ __launch_bounds__(THREADS_PER_BLOCK) void quantize_mxfp6_kernel(
     } else if constexpr (kGate) {
         stage_partial_gate_mul_tile<DType, TILE_N>(s_tile, input, pargs, tile_m, tile_n, M, N);
     } else if constexpr (!kQkr) {
-        stage_partial_tile<DType, TILE_N, PROLOGUE>(s_tile, input, aux, bias, tile_m, tile_n, M, N);
+        stage_partial_tile<DType, TILE_N, PROLOGUE>(s_tile, input, aux, bias, tile_m, tile_n, M, N,
+                                                    ld_in, ld_aux);
     }
     __syncthreads();
 
@@ -1226,7 +1239,7 @@ int ts_b_ilv(const int k) {
 PackTarget pack_target(const MXFP6PackLayout layout, const int rows, const int k,
                        const int nk_pad) {
     if (layout == MXFP6PackLayout::Aiter)
-        return {nk_pad, 0, 0, 0, 0, 0};
+        return {nk_pad, 0, 0, 0, 0, 0, 0, 0};
     PRIMUS_TURBO_CHECK(
         k % kTileRows == 0,
         "MXFP6 pack: the tilescale layout needs the contraction extent a multiple of ", kTileRows,
@@ -1240,29 +1253,67 @@ PackTarget pack_target(const MXFP6PackLayout layout, const int rows, const int k
             ceil_div(rows, kTileRows) * kTileRows,
             is_b ? 1 : 0,
             fp4 && is_b ? ts_b_ilv(k) : 0,
-            fp4 ? 1 : 0};
+            fp4 ? 1 : 0,
+            0,
+            0};
+}
+
+// The prologues whose stagers read their input rows with stride N (they take no ld_in) and
+// whose operand is a whole matrix: they need the default MXFP6Placement.
+constexpr bool prologue_needs_default_placement(const MXFP6Prologue prologue) {
+    return prologue == MXFP6Prologue::QkNormRopeBackward ||
+           prologue == MXFP6Prologue::QkNormRopeHalfBackward ||
+           prologue == MXFP6Prologue::GateMul || prologue == MXFP6Prologue::GateMulRows;
 }
 
 template <typename DType, bool DO_ROW, bool DO_COL, int TILE_N,
           MXFP6Prologue PROLOGUE = MXFP6Prologue::Identity, bool DO_COL_SUM = false>
 void launch(const DType *input, const DType *aux, const DType *bias, uint8_t *row_packed,
             uint8_t *row_scale, uint8_t *col_packed, uint8_t *col_scale, float *col_sum,
-            const int M, const int N, hipStream_t stream,
-            const MXFP6PackLayout row_layout = MXFP6PackLayout::Aiter,
-            const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter, uint8_t *row_c1 = nullptr,
-            const prologue_args_t<DType, PROLOGUE> pargs = {}) {
-    const auto       g          = geometry_for<TILE_N>(M, N);
-    PackTarget       row_target = pack_target(row_layout, M, N, g.row_nk_pad); // contracts N
-    const PackTarget col_target = pack_target(col_layout, N, M, g.col_nk_pad); // contracts M
-    row_target.c1               = row_c1;
+            const int M, const int N, hipStream_t stream, const MXFP6PackLayout row_layout,
+            const MXFP6PackLayout col_layout, const MXFP6Placement &placement,
+            uint8_t *row_c1 = nullptr, const prologue_args_t<DType, PROLOGUE> pargs = {}) {
+    const auto    g      = geometry_for<TILE_N>(M, N);
+    const int32_t ld_in  = placement.ld_input != 0 ? static_cast<int32_t>(placement.ld_input) : N;
+    const int32_t ld_aux = placement.ld_aux != 0 ? static_cast<int32_t>(placement.ld_aux) : N;
+    const bool    joined = placement.k_total != 0;
+    // The contraction extent of the row blob, and the rows of the column blob: this pack's N, or
+    // the joined operand's.
+    const int32_t k_joint = joined ? placement.k_total : N;
+    PRIMUS_TURBO_CHECK(ld_in >= N && ld_in % 8 == 0 && ld_aux >= N && ld_aux % 8 == 0 &&
+                           ld_in < (1 << 24) && ld_aux < (1 << 24),
+                       "MXFP6 pack: the input row stride must be at least N, a multiple of 8 "
+                       "elements and below 2^24");
+    PRIMUS_TURBO_CHECK(
+        !joined || (row_layout != MXFP6PackLayout::Aiter && col_layout != MXFP6PackLayout::Aiter &&
+                    placement.k_off % kTileRows == 0 && N % kTileRows == 0 &&
+                    placement.k_total % kTileRows == 0 && placement.k_off + N <= placement.k_total),
+        "MXFP6 pack: a leg of a joined operand needs tilescale layouts and its "
+        "offset, its width and the joined width multiples of ",
+        kTileRows, " (offset ", placement.k_off, ", width ", N, ", joined ", placement.k_total,
+        ")");
+    // The prologues below stage their rows with stride N (their stagers take no ld_in) and pack a
+    // whole operand: a strided input or a leg of a joined operand would be read wrongly.
+    if constexpr (prologue_needs_default_placement(PROLOGUE)) {
+        PRIMUS_TURBO_CHECK(ld_in == N && ld_aux == N && !joined,
+                           "MXFP6 pack: the QK-norm + RoPE and gate-mul prologues need the default "
+                           "placement (rows of stride N, not a leg of a joined operand)");
+    }
+    PackTarget row_target = pack_target(row_layout, M, k_joint, g.row_nk_pad); // contracts N
+    PackTarget col_target = pack_target(col_layout, k_joint, M, g.col_nk_pad); // contracts M
+    row_target.c1         = row_c1;
+    if (joined) {
+        row_target.grp_off = placement.k_off / kGroupSize;
+        col_target.row_off = placement.k_off;
+    }
     // Each direction's format is a template parameter: the MXFP4 emit's register use must not
     // weigh on the kernels that do not run it. A direction that is not packed takes the MXFP6 one.
     const auto run = [&](auto row_fp4, auto col_fp4) {
         quantize_mxfp6_kernel<DType, DO_ROW, DO_COL, TILE_N, PROLOGUE, DO_COL_SUM,
                               decltype(row_fp4)::value, decltype(col_fp4)::value>
             <<<g.grid, THREADS_PER_BLOCK, 0, stream>>>(input, aux, bias, row_packed, row_scale,
-                                                       col_packed, col_scale, col_sum, M, N,
-                                                       row_target, col_target, pargs);
+                                                       col_packed, col_scale, col_sum, M, N, ld_in,
+                                                       ld_aux, row_target, col_target, pargs);
     };
     const bool row_fp4 = DO_ROW && row_target.fp4;
     const bool col_fp4 = DO_COL && col_target.fp4;
@@ -1294,16 +1345,16 @@ template <typename DType, int TILE_N, MXFP6Prologue PROLOGUE>
 void launch_fused(const DType *input, const DType *aux, const DType *bias, uint8_t *row_packed,
                   uint8_t *row_scale, uint8_t *col_packed, uint8_t *col_scale, float *col_sum,
                   const int M, const int N, hipStream_t stream, const MXFP6PackLayout row_layout,
-                  const MXFP6PackLayout                  col_layout,
+                  const MXFP6PackLayout col_layout, const MXFP6Placement &placement,
                   const prologue_args_t<DType, PROLOGUE> pargs = {}) {
     if (col_sum != nullptr)
         launch<DType, true, true, TILE_N, PROLOGUE, true>(
             input, aux, bias, row_packed, row_scale, col_packed, col_scale, col_sum, M, N, stream,
-            row_layout, col_layout, nullptr, pargs);
+            row_layout, col_layout, placement, nullptr, pargs);
     else
         launch<DType, true, true, TILE_N, PROLOGUE, false>(
             input, aux, bias, row_packed, row_scale, col_packed, col_scale, nullptr, M, N, stream,
-            row_layout, col_layout, nullptr, pargs);
+            row_layout, col_layout, placement, nullptr, pargs);
 }
 
 void check_dims(const int M, const int N) {
@@ -1318,7 +1369,8 @@ template <typename DType>
 void quantize_mxfp6_impl(const DType *input, uint8_t *row_packed, uint8_t *row_scale,
                          uint8_t *col_packed, uint8_t *col_scale, const int M, const int N,
                          const MXFP6Direction direction, hipStream_t stream,
-                         const MXFP6PackLayout row_layout, const MXFP6PackLayout col_layout) {
+                         const MXFP6PackLayout row_layout, const MXFP6PackLayout col_layout,
+                         const MXFP6Placement &placement) {
     check_dims(M, N);
     // Tile widths as measured fastest: 128 in every direction. A block then reads 256 contiguous
     // bytes of each staged row and every thread emits one group per direction; at 64 a single
@@ -1327,15 +1379,18 @@ void quantize_mxfp6_impl(const DType *input, uint8_t *row_packed, uint8_t *row_s
     switch (direction) {
     case MXFP6Direction::Row:
         launch<DType, true, false, 128>(input, nullptr, nullptr, row_packed, row_scale, col_packed,
-                                        col_scale, nullptr, M, N, stream, row_layout, col_layout);
+                                        col_scale, nullptr, M, N, stream, row_layout, col_layout,
+                                        placement);
         break;
     case MXFP6Direction::Col:
         launch<DType, false, true, 128>(input, nullptr, nullptr, row_packed, row_scale, col_packed,
-                                        col_scale, nullptr, M, N, stream, row_layout, col_layout);
+                                        col_scale, nullptr, M, N, stream, row_layout, col_layout,
+                                        placement);
         break;
     case MXFP6Direction::Dual:
         launch<DType, true, true, 128>(input, nullptr, nullptr, row_packed, row_scale, col_packed,
-                                       col_scale, nullptr, M, N, stream, row_layout, col_layout);
+                                       col_scale, nullptr, M, N, stream, row_layout, col_layout,
+                                       placement);
         break;
     }
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
@@ -1354,7 +1409,7 @@ void quantize_mxfp6_planes_impl(const DType *input, uint8_t *row_c0, uint8_t *ro
     // The tile widths of the dual packer (see quantize_mxfp6_impl).
     launch<DType, true, true, 128>(input, nullptr, nullptr, row_c0, row_scale, col_packed,
                                    col_scale, nullptr, M, N, stream, row_layout, col_layout,
-                                   row_c1);
+                                   MXFP6Placement{}, row_c1);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
@@ -1363,7 +1418,8 @@ void quantize_mxfp6_fused_impl(const DType *input, const DType *aux, const DType
                                uint8_t *row_packed, uint8_t *row_scale, uint8_t *col_packed,
                                uint8_t *col_scale, float *col_sum, const int M, const int N,
                                const MXFP6Prologue prologue, hipStream_t stream,
-                               const MXFP6PackLayout row_layout, const MXFP6PackLayout col_layout) {
+                               const MXFP6PackLayout row_layout, const MXFP6PackLayout col_layout,
+                               const MXFP6Placement &placement) {
     check_dims(M, N);
     PRIMUS_TURBO_CHECK((prologue == MXFP6Prologue::BiasGeluBackward) == (aux != nullptr),
                        "MXFP6 fused pack: aux is required by the backward prologue only");
@@ -1371,19 +1427,19 @@ void quantize_mxfp6_fused_impl(const DType *input, const DType *aux, const DType
     // at the narrower width to keep LDS per block unchanged.
     switch (prologue) {
     case MXFP6Prologue::Identity:
-        launch_fused<DType, 128, MXFP6Prologue::Identity>(input, aux, bias, row_packed, row_scale,
-                                                          col_packed, col_scale, col_sum, M, N,
-                                                          stream, row_layout, col_layout);
+        launch_fused<DType, 128, MXFP6Prologue::Identity>(
+            input, aux, bias, row_packed, row_scale, col_packed, col_scale, col_sum, M, N, stream,
+            row_layout, col_layout, placement);
         break;
     case MXFP6Prologue::BiasGelu:
-        launch_fused<DType, 128, MXFP6Prologue::BiasGelu>(input, aux, bias, row_packed, row_scale,
-                                                          col_packed, col_scale, col_sum, M, N,
-                                                          stream, row_layout, col_layout);
+        launch_fused<DType, 128, MXFP6Prologue::BiasGelu>(
+            input, aux, bias, row_packed, row_scale, col_packed, col_scale, col_sum, M, N, stream,
+            row_layout, col_layout, placement);
         break;
     case MXFP6Prologue::BiasGeluBackward:
         launch_fused<DType, 64, MXFP6Prologue::BiasGeluBackward>(
             input, aux, bias, row_packed, row_scale, col_packed, col_scale, col_sum, M, N, stream,
-            row_layout, col_layout);
+            row_layout, col_layout, placement);
         break;
     default:
         // QkNormRopeBackward and GateMul included: their operands are not (aux, bias), see
@@ -1416,7 +1472,7 @@ void quantize_mxfp6_qk_norm_rope_bwd_impl(
     const auto run = [&](auto d, auto prologue) {
         launch_fused<DType, decltype(d)::value, decltype(prologue)::value>(
             input, nullptr, nullptr, row_packed, row_scale, col_packed, col_scale, col_sum, M, N,
-            stream, row_layout, col_layout, args);
+            stream, row_layout, col_layout, MXFP6Placement{}, args);
     };
     using Interleaved = std::integral_constant<MXFP6Prologue, MXFP6Prologue::QkNormRopeBackward>;
     using Half = std::integral_constant<MXFP6Prologue, MXFP6Prologue::QkNormRopeHalfBackward>;
@@ -1444,9 +1500,9 @@ void quantize_mxfp6_gate_mul_impl(const DType *input, const MXFP6GateMulArgs<DTy
     const int batch = args.batch_mask + 1;
     PRIMUS_TURBO_CHECK(batch > 0 && (batch & args.batch_mask) == 0,
                        "MXFP6 gate pack: the gate's row count must be a power of two, got ", batch);
-    launch_fused<DType, 128, MXFP6Prologue::GateMul>(input, nullptr, nullptr, row_packed, row_scale,
-                                                     col_packed, col_scale, col_sum, M, N, stream,
-                                                     row_layout, col_layout, args);
+    launch_fused<DType, 128, MXFP6Prologue::GateMul>(
+        input, nullptr, nullptr, row_packed, row_scale, col_packed, col_scale, col_sum, M, N,
+        stream, row_layout, col_layout, MXFP6Placement{}, args);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
@@ -1462,7 +1518,7 @@ void quantize_mxfp6_gate_mul_impl(const DType *input, const MXFP6GateRowsArgs<DT
                        args.divisor);
     launch_fused<DType, 128, MXFP6Prologue::GateMulRows>(
         input, nullptr, nullptr, row_packed, row_scale, col_packed, col_scale, col_sum, M, N,
-        stream, row_layout, col_layout, args);
+        stream, row_layout, col_layout, MXFP6Placement{}, args);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
@@ -1501,12 +1557,13 @@ template void quantize_mxfp6_fused_impl<bfloat16>(const bfloat16 *, const bfloat
                                                   const bfloat16 *, uint8_t *, uint8_t *, uint8_t *,
                                                   uint8_t *, float *, const int, const int,
                                                   const MXFP6Prologue, hipStream_t,
-                                                  const MXFP6PackLayout, const MXFP6PackLayout);
+                                                  const MXFP6PackLayout, const MXFP6PackLayout,
+                                                  const MXFP6Placement &);
 template void quantize_mxfp6_fused_impl<float16>(const float16 *, const float16 *, const float16 *,
                                                  uint8_t *, uint8_t *, uint8_t *, uint8_t *,
                                                  float *, const int, const int, const MXFP6Prologue,
                                                  hipStream_t, const MXFP6PackLayout,
-                                                 const MXFP6PackLayout);
+                                                 const MXFP6PackLayout, const MXFP6Placement &);
 
 template void quantize_mxfp6_planes_impl<bfloat16>(const bfloat16 *, uint8_t *, uint8_t *,
                                                    uint8_t *, uint8_t *, uint8_t *, const int,
@@ -1520,10 +1577,10 @@ template void quantize_mxfp6_planes_impl<float16>(const float16 *, uint8_t *, ui
 template void quantize_mxfp6_impl<bfloat16>(const bfloat16 *, uint8_t *, uint8_t *, uint8_t *,
                                             uint8_t *, const int, const int, const MXFP6Direction,
                                             hipStream_t, const MXFP6PackLayout,
-                                            const MXFP6PackLayout);
+                                            const MXFP6PackLayout, const MXFP6Placement &);
 template void quantize_mxfp6_impl<float16>(const float16 *, uint8_t *, uint8_t *, uint8_t *,
                                            uint8_t *, const int, const int, const MXFP6Direction,
                                            hipStream_t, const MXFP6PackLayout,
-                                           const MXFP6PackLayout);
+                                           const MXFP6PackLayout, const MXFP6Placement &);
 
 } // namespace primus_turbo
