@@ -70,7 +70,10 @@ the activation from its epilogue (``kernels/gemm/mlp_fp6_a6w4_impl.py`` has the 
   already finishes the sum;
 * ``fuse_bgrad_accum_pattern`` and ``wgrad_overwrite`` are refused: the A6W4 branch returns the weight gradients, as
   ``gemm_fp6`` does under this recipe;
-* ``M`` (a multiple of 256), ``K`` and ``F`` (multiples of 1024) and ``H`` (a multiple of 256) as the A6W4 linears need.
+* ``M`` (a multiple of 256), ``K`` and ``F`` (multiples of 1024) and ``H`` (a multiple of 256) as the A6W4 linears need;
+* ``w1`` and ``w2`` may be pre-quantized weights (``MXFP6A6W4PrequantizedWeight``: the packs of an FSDP2 gather or of the planes
+  of a flat bucket, ``ops/mxfp6_prequant.py``), both or neither: the op then packs no weight and returns the bytes it returns for the
+  bf16 weights the packs were made from (a mix of one pre-quantized and one bf16 weight raises ``NotImplementedError``).
 """
 
 from typing import Optional, Tuple

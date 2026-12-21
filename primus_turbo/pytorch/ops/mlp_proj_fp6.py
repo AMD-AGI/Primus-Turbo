@@ -56,7 +56,10 @@ differs from the A6W6 one:
 * ``merged_act_pack=True`` packs ``[o | activation]`` in one launch, ``False`` in one launch per leg (the same bytes);
 * ``fuse_bgrad_accum_pattern`` and ``wgrad_overwrite`` are refused: the A6W4 branch returns the weight gradients, as
   ``gemm_fp6`` does under this recipe;
-* M and H must be multiples of 256 and K, F and Ko multiples of 1024; no ``mxfp6_linear_plan`` is made for it.
+* M and H must be multiples of 256 and K, F and Ko multiples of 1024; no ``mxfp6_linear_plan`` is made for it;
+* ``w1`` and ``w_o`` may be pre-quantized weights (``MXFP6A6W4PrequantizedWeight``: the packs of an FSDP2 gather or of the planes
+  of a flat bucket, ``ops/mxfp6_prequant.py``), both or neither: the op then packs no weight and returns the bytes it returns for the
+  bf16 weights the packs were made from (a mix of one pre-quantized and one bf16 weight raises ``NotImplementedError``).
 """
 
 from typing import Optional, Tuple
