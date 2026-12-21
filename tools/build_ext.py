@@ -35,6 +35,11 @@ COMMON_HIPCC_FLAGS = [
     "-DHIP_ENABLE_WARP_SYNC_BUILTINS=1",
 ]
 
+# Directories whose kernel sources the extension being built compiles without -fgpu-rdc
+# (``no_gpu_rdc_dirs`` of the extension, set by TurboBuildExt.build_extension): their device code
+# is complete in each object and takes no part in the device link.
+_no_gpu_rdc_dirs: tuple = ()
+
 
 def is_ninja_available():
     """Return ``True`` if the `ninja <https://ninja-build.org/>`_ build system is available on the system, ``False`` otherwise."""
@@ -480,6 +485,12 @@ def _write_ninja_file(
             "cuda_compile_gfx942": cuda_post_cflags_gfx942,
             "cuda_compile_gfx950": cuda_post_cflags_gfx950,
         }
+        if _no_gpu_rdc_dirs:
+            for rule_name, rule_post_cflags in list(cuda_post_cflags_by_rule.items()):
+                no_rdc = [f for f in rule_post_cflags if f != "-fgpu-rdc"] + ["-fno-gpu-rdc"]
+                cuda_post_cflags_by_rule[f"{rule_name}_no_rdc"] = no_rdc
+                post_cflags_var = rule_name.replace("cuda_compile", "cuda_post_cflags")
+                flags.append(f"{post_cflags_var}_no_rdc = {' '.join(no_rdc)}")
         cuda_compile_rules = {}
         for rule_name, rule_post_cflags in cuda_post_cflags_by_rule.items():
             post_cflags_var = rule_name.replace("cuda_compile", "cuda_post_cflags")
@@ -507,6 +518,8 @@ def _write_ninja_file(
                 rule = "cuda_compile_gfx950"
             else:
                 rule = "cuda_compile"
+            if any(source_file.startswith(os.path.join(d, "")) for d in _no_gpu_rdc_dirs):
+                rule += "_no_rdc"
         else:
             rule = "compile"
         source_file = source_file.replace(" ", "$ ")
@@ -738,7 +751,12 @@ class TurboBuildExt(BaseBuildExtension):
         return filename
 
     def build_extension(self, ext):
-        super().build_extension(ext)
+        global _no_gpu_rdc_dirs
+        _no_gpu_rdc_dirs = tuple(os.path.abspath(d) for d in getattr(ext, "no_gpu_rdc_dirs", ()))
+        try:
+            super().build_extension(ext)
+        finally:
+            _no_gpu_rdc_dirs = ()
 
         if ext.name == self.KERNEL_EXT_NAME:
             built_path = Path(self.get_ext_fullpath(ext.name))

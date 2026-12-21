@@ -272,3 +272,44 @@ def test_kernel_object_rebuilt_when_a_header_changes(tmp_path, monkeypatch, head
     assert "no work to do" in ninja_plan()
     os.utime(tmp_path / header, ns=(obj.stat().st_mtime_ns + 10**9,) * 2)
     assert "k.o" in ninja_plan()
+
+
+# ------------------------------------------------------------------------------------------
+# sources compiled without -fgpu-rdc
+# ------------------------------------------------------------------------------------------
+@pytest.mark.skipif(not os.path.isfile(build_ext._join_rocm_home("bin", "hipcc")), reason="needs hipcc")
+def test_no_gpu_rdc_dirs_compile_without_gpu_rdc(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_ext, "_get_compiler_launcher", lambda: None)
+    no_rdc = tmp_path / "zero"
+    monkeypatch.setattr(build_ext, "_no_gpu_rdc_dirs", (str(no_rdc),))
+    sources = {
+        tmp_path / "a.hip": "cuda_compile",
+        # A directory whose name only starts with the no-rdc one is not in it.
+        tmp_path / "zero2" / "b.hip": "cuda_compile",
+        no_rdc / "c.hip": "cuda_compile_no_rdc",
+        no_rdc / "sub" / "d_gfx950.hip": "cuda_compile_gfx950_no_rdc",
+    }
+    build_ext._write_ninja_file(
+        path=str(tmp_path / "build.ninja"),
+        cflags=[],
+        post_cflags=[],
+        cuda_cflags=[],
+        cuda_post_cflags=["-O1", "-fgpu-rdc", "--offload-arch=gfx950"],
+        cuda_dlink_post_cflags=None,
+        sources=[str(s) for s in sources],
+        objects=[f"{s}.o" for s in sources],
+        ldflags=None,
+        library_target=None,
+        with_cuda=True,
+    )
+    lines = (tmp_path / "build.ninja").read_text().splitlines()
+
+    rules = {l.split()[3]: l.split()[2] for l in lines if l.startswith("build ")}
+    assert rules == {str(s): rule for s, rule in sources.items()}
+    flags = dict(l.split(" = ", 1) for l in lines if l.startswith("cuda_post_cflags"))
+    assert "-fgpu-rdc" in flags["cuda_post_cflags"].split()
+    for var in ("cuda_post_cflags_no_rdc", "cuda_post_cflags_gfx950_no_rdc"):
+        assert "-fgpu-rdc" not in flags[var].split()
+        assert "-fno-gpu-rdc" in flags[var].split()
+        rule = lines.index(f"rule {var.replace('cuda_post_cflags', 'cuda_compile')}")
+        assert f"${var}" in lines[rule + 1]
