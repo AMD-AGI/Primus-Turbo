@@ -49,6 +49,7 @@ packers and the GEMM stubbed; the custom ops are thin wrappers with fakes.
 from typing import NamedTuple, Optional, Tuple
 
 import torch
+import triton
 
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import MXFP6_TILE_SIZE, ScalingGranularity
@@ -66,6 +67,7 @@ from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     quantize_mxfp6_fused_dual,
     quantize_mxfp6_row,
 )
+from primus_turbo.triton.reduce.colsum_kernel import colsum_kernel
 
 __all__ = [
     "join_mlp_fp6_layouts",
@@ -190,6 +192,21 @@ def _mlp_fp6_fwd(
     return out, y1, x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s
 
 
+def _fc1_bias_grad(b1_partials: torch.Tensor, out_dtype: torch.dtype, triton_colsum: bool) -> torch.Tensor:
+    """fc1's bias gradient from the packer's fp32 column-sum partials ``[P, F]``: ``.sum(0).to(out_dtype)`` (two eager
+    kernels), or with ``triton_colsum`` one Triton column sum that writes ``out_dtype`` directly (same fp32 sums, a
+    different order within a column)."""
+    if not triton_colsum:
+        return b1_partials.sum(0).to(out_dtype)
+    parts = b1_partials.contiguous()
+    n_parts, n_cols = parts.shape
+    grad_b1 = torch.empty((n_cols,), dtype=out_dtype, device=parts.device)
+    colsum_kernel[(triton.cdiv(n_cols, 64),)](
+        parts, grad_b1, n_parts, n_cols, BLOCK_R=32, BLOCK_C=64, num_warps=4
+    )
+    return grad_b1
+
+
 def _record_overwrite(main_grad: torch.Tensor) -> None:
     """Report ``main_grad`` as fully replaced, as ``gemm_fp6_out_impl(record_ownership=True)`` does (and not under CUDA
     graph capture: the record is a Python side effect a replay would not repeat)."""
@@ -301,6 +318,7 @@ def _mlp_fp6_bwd(
     k: int,
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
+    triton_colsum: bool = False,
     w1_to_main_grad: bool = False,
     w2_to_main_grad: bool = False,
 ):
@@ -334,7 +352,9 @@ def _mlp_fp6_bwd(
         g1_row, g1_row_s, w1_col, w1_col_s, m, k, f, out_dtype, _MX, None, r1.layouts[1], default_backend
     )
     grad_w1, g1_col, g1_col_s = wgrad(g1_col, g1_col_s, x_col, x_col_s, f, k, r1.layouts[2], w1_to_main_grad)
-    grad_b1 = b1_partials.sum(0).to(out_dtype) if want_b1_grad else _empty(grad_out, out_dtype)
+    grad_b1 = (
+        _fc1_bias_grad(b1_partials, out_dtype, triton_colsum) if want_b1_grad else _empty(grad_out, out_dtype)
+    )
     return grad_x, grad_w1, grad_b1, grad_w2, g1_col, g1_col_s, g2_col, g2_col_s
 
 
@@ -421,6 +441,7 @@ def mlp_fp6_bwd_impl(
     k: int,
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
+    triton_colsum: bool = False,
     w1_to_main_grad: bool = False,
     w2_to_main_grad: bool = False,
 ) -> Tuple[
@@ -436,8 +457,9 @@ def mlp_fp6_bwd_impl(
     """Backward of ``mlp_fp6_fwd_impl`` from ``grad_out [M, H]`` (bf16, contiguous) and what the forward saved.
     Returns ``(grad_x [M, K], grad_w1 [F, K], grad_b1 [F], grad_w2 [H, F], g1_col, g1_col_s, g2_col, g2_col_s)``;
     ``grad_b1`` is empty unless ``want_b1_grad``, in which case it is the column sum of fc1's output gradient, from
-    the fused packer's fp32 partials (a different summation order than an eager reduction). ``k`` is the input width
-    (the blobs carry no shape).
+    the fused packer's fp32 partials (a different summation order than an eager reduction); ``triton_colsum``
+    finishes them with one Triton column sum instead of two eager kernels. ``k`` is the input width (the blobs carry
+    no shape).
 
     It mutates nothing. With ``w1_to_main_grad`` (``w2_to_main_grad``) the weight's gradient is not computed: its
     return value is empty, and the packs of the output gradient that the wgrad GEMM reads (``g1_col, g1_col_s`` for
@@ -461,6 +483,7 @@ def mlp_fp6_bwd_impl(
         k,
         want_b1_grad,
         default_backend,
+        triton_colsum,
         w1_to_main_grad,
         w2_to_main_grad,
     )
@@ -484,6 +507,7 @@ def _mlp_fp6_bwd_impl_fake(
     k: int,
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
+    triton_colsum: bool = False,
     w1_to_main_grad: bool = False,
     w2_to_main_grad: bool = False,
 ):
