@@ -107,6 +107,20 @@ def test_the_op_writes_main_grad_and_nothing_else():
         a.name for a in OP.default._schema.arguments if a.alias_info is not None and a.alias_info.is_write
     ]
     assert written == ["main_grad"]
+    # nothing else is written either: no argument carries a buffer the body writes without declaring it
+    assert [a.name for a in OP.default._schema.arguments] == [
+        "a",
+        "a_scale",
+        "b",
+        "b_scale",
+        "main_grad",
+        "n",
+        "k",
+        "m",
+        "layout",
+        "default_backend",
+        "overwrite",
+    ]
 
 
 @pytest.mark.parametrize("overwrite", [True, False, None], ids=["store", "add", "decide"])
@@ -206,6 +220,59 @@ def test_the_fake_returns_nothing_and_allocates_nothing(monkeypatch, overwrite):
         fakes = [mode.from_tensor(t) for t in packs]
         main_grad = mode.from_tensor(torch.zeros(n, k, dtype=BF16))
         assert OP(*fakes, main_grad, n, k, M, "aiter", None, overwrite) is None
+
+
+# ── the joined gradient of a fused linear: one declared buffer, read around the op by a compiled graph ─────────
+
+
+# A fused first linear (``linear_act_fp6``) writes ONE [N, K] gradient: the weight's ``main_grad``. Row ranges of that buffer (the QKV
+# rows and the MLP's input rows, say) may be read by a compiled graph before and after the op. (The first form of this API took a
+# second segment's buffer as an undeclared extra argument that the body wrote: the compiled graph returned the value of BEFORE the
+# op for a read after it.) This test reads such a row range before and after the op.
+SEG_K = 512
+JOINED_ROWS = 1536  # two members: 1024 rows, then 512 (the second is the one read around the op)
+FIRST_ROWS = 1024
+
+
+def _compile_region(fn):
+    torch._dynamo.reset()
+    return torch.compile(fn, backend="inductor", fullgraph=True)
+
+
+@pytest.mark.parametrize("overwrite", [True, False], ids=["store", "add"])
+@pytest.mark.parametrize("second_is", ["view_inside_graph", "aliased_input"])
+def test_a_compiled_graph_reading_a_member_row_range_around_the_op_sees_what_eager_sees(
+    monkeypatch, host_ownership, overwrite, second_is
+):
+    """One call on the joined ``main_grad``; a read of the second member's rows before and after it, in the same graph. The
+    member is a row view of the declared buffer made inside the graph, or a second input that aliases the joined buffer. Compiled
+    equals eager bit for bit: the value read before is the prior, the one read after is the written one (they differ), the flat buffer
+    holds the same bytes and the pad is untouched. A stale read (the reorder or CSE of a read across an undeclared write) shows as
+    ``after == before``."""
+    stubs = _install(monkeypatch, real=True)
+    packs, _ = _host_packs(stubs, JOINED_ROWS, SEG_K, seed=21)
+
+    def region(joined, second):
+        view = joined[FIRST_ROWS:] if second is None else second
+        before = view.clone()
+        OP(*packs, joined, JOINED_ROWS, SEG_K, M, "aiter", None, overwrite)
+        after = view.clone()
+        return before, after
+
+    def run(compiled):
+        flat, views = flat_views([(JOINED_ROWS, SEG_K), (256, SEG_K)], pad=4096, device="cpu", fill=0.25)
+        joined = views[0]
+        second = joined[FIRST_ROWS:] if second_is == "aliased_input" else None
+        fresh_ownership()
+        out = (_compile_region(region) if compiled else region)(joined, second)
+        return flat, views, out, records()
+
+    eager_flat, _, (eager_before, eager_after), eager_records = run(False)
+    flat, views, (before, after), compiled_records = run(True)
+    assert not torch.equal(eager_before, eager_after), "the op must change the rows the test reads"
+    assert torch.equal(before, eager_before) and torch.equal(after, eager_after)
+    assert torch.equal(flat, eager_flat) and outside_views_untouched(flat, views)
+    assert len(compiled_records) == len(eager_records) == (1 if overwrite else 0)
 
 
 # ── gfx950 ──────────────────────────────────────────────────────────────────────────────────────────────────

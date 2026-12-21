@@ -58,20 +58,20 @@ def _cpu(shape, strides=None, offset=0, dtype=BF16):
     return torch.as_strided(torch.zeros(extent + 64, dtype=dtype), shape, strides, offset)
 
 
-@pytest.mark.parametrize(
-    "shape, strides, offset, ok",
-    [
-        ((256, 256), None, 0, True),  # contiguous
-        ((256, 256), (512, 1), 0, True),  # the first columns of a wider matrix
-        ((256, 256), (512, 1), 256, True),  # a later column slice, 512 bytes in
-        ((256, 256), (512, 1), 8, True),  # 16 bytes in
-        ((256, 256), (512, 1), 4, False),  # 8 bytes in: not 16-byte aligned
-        ((256, 256), (260, 1), 0, False),  # row stride not a multiple of 8
-        ((256, 256), (128, 1), 0, False),  # rows overlap
-        ((256, 256), (1, 256), 0, False),  # transposed
-        ((256, 256), (512, 2), 0, False),  # strided columns
-    ],
-)
+_STRIDED_CASES = [
+    ((256, 256), None, 0, True),  # contiguous
+    ((256, 256), (512, 1), 0, True),  # the first columns of a wider matrix
+    ((256, 256), (512, 1), 256, True),  # a later column slice, 512 bytes in
+    ((256, 256), (512, 1), 8, True),  # 16 bytes in
+    ((256, 256), (512, 1), 4, False),  # 8 bytes in: not 16-byte aligned
+    ((256, 256), (260, 1), 0, False),  # row stride not a multiple of 8
+    ((256, 256), (128, 1), 0, False),  # rows overlap
+    ((256, 256), (1, 256), 0, False),  # transposed
+    ((256, 256), (512, 2), 0, False),  # strided columns
+]
+
+
+@pytest.mark.parametrize("shape, strides, offset, ok", _STRIDED_CASES)
 def test_row_strided_ok(shape, strides, offset, ok):
     t = _cpu(shape, strides, offset)
     assert _row_strided_ok(t) is ok
@@ -79,6 +79,28 @@ def test_row_strided_ok(shape, strides, offset, ok):
     assert (out is t) is ok
     if not ok:
         assert out.is_contiguous() and torch.equal(out, t)
+
+
+def test_row_strided_ok_of_a_fake_tensor_reads_no_address(monkeypatch):
+    """A plain body that runs under a trace (the composite ops' bodies, for a pre-quantized weight) asks this of fake tensors, whose
+    ``data_ptr()`` raises on a GPU build: the storage offset decides, and the answer is the real tensor's."""
+    from torch._subclasses.fake_tensor import FakeTensorMode, is_fake
+
+    real_data_ptr = torch.Tensor.data_ptr
+
+    def data_ptr(self):
+        if is_fake(self):
+            raise RuntimeError("Cannot access data pointer of Tensor (e.g. FakeTensor, FunctionalTensor)")
+        return real_data_ptr(self)
+
+    monkeypatch.setattr(torch.Tensor, "data_ptr", data_ptr)
+    mode = FakeTensorMode()
+    for shape, strides, offset, ok in _STRIDED_CASES:
+        fake = mode.from_tensor(_cpu(shape, strides, offset))
+        assert is_fake(fake) and fake.storage_offset() == offset
+        assert _row_strided_ok(fake) is ok, (shape, strides, offset)
+        with mode:
+            assert (_packer_operand(fake) is fake) is ok
 
 
 def test_row_strided_ok_refuses_a_row_stride_past_the_kernels_offsets():

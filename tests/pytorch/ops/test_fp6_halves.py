@@ -432,6 +432,41 @@ def test_produce_bwd_of_a_plain_leg_differentiates_nothing():
     assert leg.kind is NONE and leg.pre is None and db is None
 
 
+def test_produce_bwd_two_source_packs_the_head_and_the_activations_gradients_in_one_launch():
+    ks = _Stub(two_source_grad_pack=True)
+    out, x_col = _t(M, 3 * K + F), _p()
+    grad_head, grad_act, w = _t(M, 3 * K), _t(M, F), (_t(3 * K + F, K),)
+    dx, dw, db = halves.produce_bwd_two_source(
+        ks, grad_head, grad_act, halves.ProducerSaved(out, None, x_col), w, act=GELU, act_features=F
+    )
+    assert ks.names == [
+        "pack_grad",
+        "weight_bwd",
+        "dgrad",
+        "wgrad",
+        "finish_bias_grad",
+    ]  # one pack for both sources, one dgrad, one wgrad, then the bias gradient the pack made, finished
+    head_leg, act_leg = ks.args("pack_grad")["legs"]
+    assert head_leg.grad is grad_head and head_leg.kind is NONE and head_leg.pre is None
+    assert act_leg.grad is grad_act and act_leg.kind is GELU and act_leg.bias is None
+    assert (
+        act_leg.pre.shape == (M, F) and act_leg.pre.data_ptr() == out.data_ptr() + 3 * K * out.element_size()
+    )
+    assert ks.args("pack_grad")["want_bias_grad"] is True and ks.args("weight_bwd") == dict(saved=w)
+    assert ks.args("wgrad")["a_col"] is x_col
+    assert dx is ks.out[2] and dw is ks.out[3] and db is ks.out[0].bias_grads[0]
+
+
+def test_produce_bwd_two_source_refuses_a_set_without_the_flag_before_any_primitive_runs():
+    ks = _Stub()
+    with pytest.raises(NotImplementedError, match="STUB kernel set has no two_source_grad_pack"):
+        halves.produce_bwd_two_source(
+            ks, _t(M, 3 * K), _t(M, F), halves.ProducerSaved(_t(M, 3 * K + F), None, _p()), (_t(3 * K + F, K),),
+            act=GELU, act_features=F,
+        )  # fmt: skip
+    assert ks.calls == []
+
+
 # ── the dense MLP composed from them ─────────────────────────────────────────────────────────────────────────
 
 

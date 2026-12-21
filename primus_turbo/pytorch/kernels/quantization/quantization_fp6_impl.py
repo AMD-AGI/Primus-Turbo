@@ -44,6 +44,7 @@ from enum import IntEnum
 from typing import Optional, Tuple
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 
 from primus_turbo.common.aiter_utils import AITER_INSTALL_HINT, get_aiter
 from primus_turbo.pytorch.core.low_precision import (
@@ -255,6 +256,15 @@ _COPY_ADVICE = (
 )
 
 
+def _base_16_aligned(t: torch.Tensor) -> bool:
+    """Whether ``t``'s first element is on a 16-byte boundary. A fake tensor (a plain body that runs under a trace, as the
+    composite ops' bodies do for a pre-quantized weight) has no readable address, and the packer that reads the real tensor later
+    checks it again: its storage offset decides, a torch allocation being 512-byte aligned."""
+    if is_fake(t):
+        return t.storage_offset() * t.element_size() % 16 == 0
+    return t.data_ptr() % 16 == 0
+
+
 def _row_strided_ok(t: torch.Tensor) -> bool:
     """Whether the dual and fused packers can read ``t`` in place: a 2D view with unit column stride and a row stride
     that is at least its width, a multiple of 8 elements (the kernel reads 16-byte vectors) and below 2**24, based
@@ -266,15 +276,16 @@ def _row_strided_ok(t: torch.Tensor) -> bool:
         and t.stride(0) >= t.shape[1]
         and t.stride(0) % 8 == 0
         and t.stride(0) < (1 << 24)
-        and t.data_ptr() % 16 == 0
+        and _base_16_aligned(t)
     )
 
 
 def _aligned_contiguous(t: torch.Tensor) -> torch.Tensor:
     """``t`` as a contiguous tensor whose base is 16-byte aligned, which the packers read 16-byte vectors from. ``t.contiguous()``
-    returns an already contiguous tensor unchanged, also one that starts at an odd storage offset, so that case is copied here."""
+    returns an already contiguous tensor unchanged, also one that starts at an odd storage offset, so that case is copied here
+    (:func:`_base_16_aligned` asks a fake tensor's storage offset, as it has no address)."""
     t = t.contiguous()
-    return t if t.data_ptr() % 16 == 0 else t.clone(memory_format=torch.contiguous_format)
+    return t if _base_16_aligned(t) else t.clone(memory_format=torch.contiguous_format)
 
 
 def _packer_operand(t: torch.Tensor) -> torch.Tensor:

@@ -32,6 +32,10 @@ A kernel set is one linear's, or one recipe's for every linear (``A6W4KernelSet`
 (``A6W6KernelSet``: its own layouts and dimensions) is passed one set per linear: ``compose_mlp_*`` take the consumer's as
 ``consumer_ks``, and a consumer with a weight per leg takes a sequence of sets, one per leg.
 
+``produce_bwd_two_source`` is the backward of a producer that is its own head (a linear whose last columns are the pending
+activation and whose first columns go elsewhere, e.g. to attention): the head's gradient and the activation's gradient are
+two sources of one gradient pack.
+
 The bodies run inside custom ops (their own names, schemas and fakes stay with each recipe's op module), so everything here
 is plain Python over tensors.
 """
@@ -60,6 +64,7 @@ __all__ = [
     "consume_bwd",
     "consume_fwd",
     "produce_bwd",
+    "produce_bwd_two_source",
     "produce_fwd",
 ]
 
@@ -259,6 +264,50 @@ def produce_bwd(
         raise ValueError("produce_bwd needs the input's column operand: ProducerSaved.x_col is None")
     leg = GradLeg(grad, act, None if act is ActKind.NONE else saved.pre, saved.pre_bias)
     g = ks.pack_grad((leg,), want_bias_grad=want_bias_grad)
+    w_bwd = ks.weight_bwd(w)
+    dx = ks.dgrad(g.row, w_bwd)
+    dw = g.col if defer_wgrad else ks.wgrad(g.col, saved.x_col)
+    return dx, dw, ks.finish_bias_grad(g)
+
+
+def produce_bwd_two_source(
+    ks: KernelSet,
+    grad_head: torch.Tensor,
+    grad_act: torch.Tensor,
+    saved: ProducerSaved,
+    w: Sequence[torch.Tensor],
+    *,
+    act: ActKind,
+    act_features: int,
+    want_bias_grad: bool = True,
+    defer_wgrad: bool = False,
+) -> Tuple[torch.Tensor, Union[torch.Tensor, Packed], Optional[torch.Tensor]]:
+    """The backward of a producer whose last ``act_features`` output columns are a pending activation of kind ``act`` and the
+    others (the head) a plain output: ``grad_head [M, N - act_features]``, ``grad_act [M, act_features]`` (the consumer's
+    leg gradient, any row stride) and what ``save_weight`` returned for the whole weight ``[N, K]``: ``(grad_x, grad_w,
+    grad_bias)``, the weight gradient over all ``N`` rows and the bias gradient the pack made, finished by the set after the
+    GEMMs (None when the pack made none: the bias gradient of a set whose pack covers the activation's columns only is that
+    activation's, over ``act_features``). ``saved.pre`` is the producer's whole output ``[M, N]`` (the activation's
+    pre-activation is its last columns, read in place). The gradient is ONE operand: a pack of both sources that applies the
+    activation's derivative to the second, one dgrad over all ``N`` and one wgrad. With ``defer_wgrad`` the weight gradient
+    is not computed and the gradient's column operand comes back in its place (see ``consume_bwd``). A set without
+    ``Caps.two_source_grad_pack`` refuses, naming the flag."""
+    if not ks.caps.two_source_grad_pack:
+        refuse(
+            ks.name,
+            "two_source_grad_pack",
+            "the head and the activation's gradients are packed in one launch",
+        )
+    n = saved.pre.shape[1]
+    legs = (
+        GradLeg(grad_head, ActKind.NONE, None, None),
+        GradLeg(grad_act, act, saved.pre[:, n - act_features :], saved.pre_bias),
+    )
+    if saved.x_col is None:
+        raise ValueError(
+            "produce_bwd_two_source needs the input's column operand: ProducerSaved.x_col is None"
+        )
+    g = ks.pack_grad(legs, want_bias_grad=want_bias_grad)
     w_bwd = ks.weight_bwd(w)
     dx = ks.dgrad(g.row, w_bwd)
     dw = g.col if defer_wgrad else ks.wgrad(g.col, saved.x_col)

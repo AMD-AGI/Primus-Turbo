@@ -40,7 +40,10 @@ any weight's two packs; ``gemm_fp6``, ``mlp_fp6`` and ``mlp_proj_fp6`` call it) 
 decide, at runtime, from the buffer (``can_store``). Each of those two ops mutates one buffer, and that is
 deliberate: Megatron's ``main_grad``s are views of one gradient buffer, and ``torch.compile`` reinplaces only one
 mutated argument per storage in an op, cloning the storage of the others up to the end of the view; with an op per
-buffer nothing is cloned and the ownership record is at the buffer's own address.
+buffer nothing is cloned and the ownership record is at the buffer's own address. A fused first linear
+(``linear_act_fp6``) writes ONE ``[N, K]`` gradient: its weight is one parameter, whose ``main_grad`` is that ``[N, K]`` view, so
+the same one-buffer op serves it (an op that wrote several buffers while declaring only one mutated would leave a compiled
+graph free to read the others stale).
 
 The bodies are plain functions (``_mlp_fp6_fwd`` / ``_mlp_fp6_bwd``) so that they are testable off-GPU with the
 packers and the GEMM stubbed; the custom ops are thin wrappers with fakes.
@@ -483,7 +486,10 @@ def mxfp6_wgrad_into_(
     otherwise. ``layout``: the wgrad GEMM's, as for ``gemm_fp6_impl``; ``default_backend``: likewise.
 
     It mutates this one buffer and nothing else (module docstring): a framework whose ``main_grad``s are views of one
-    flat buffer calls it once per weight, so a compiler reinplaces each call without cloning the storage."""
+    flat buffer calls it once per weight, so a compiler reinplaces each call without cloning the storage. The weight gradient of a
+    fused first linear (``linear_act_fp6``) is ONE ``[N, K]`` buffer, the weight's ``main_grad``: it is
+    written by one call, as one declared buffer, and a graph that reads a row range of it before or after the call sees what
+    eager does (a buffer written by the body but not declared mutated is not ordered against such reads)."""
     _wgrad_into(a, a_scale, b, b_scale, n, k, m, layout, default_backend, main_grad, overwrite)
 
 
