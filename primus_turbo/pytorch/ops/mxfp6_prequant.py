@@ -25,11 +25,43 @@ A flat (ZeRO-1) bucket gathers range-closed planes instead (``kernels/quantizati
 byte of a weight depends on one 256-row range of it, so each owner rank packs its range straight into its slice of the
 planes (``quantize_mxfp6_dual_out``), the planes are all-gathered, and ``MXFP6PrequantizedWeight.from_planes`` reads the
 gathered bytes as they are (the dgrad codes through ``mxfp6_dgrad_relayout`` where a weight spans several ranges).
+``MXFP6PrequantizedWeight.from_format_planes(fmt, planes, n, k)`` builds the weight of either plane format: ``a6w6`` the
+tilescale weight above, ``a6w4h16`` (``MXFP6A6W4PrequantizedWeight``, ``gemm_fp6_a6w4_prequant_impl``) the weight of the A6W4
+recipe, whose planes are the packs ``gemm_fp6_a6w4_*_impl`` read, held as views, with the plane-reading ops
+``gemm_fp6_a6w4_planes_fwd_impl`` / ``gemm_fp6_a6w4_planes_bwd_impl`` behind it.
+
+An FSDP2 weight of the A6W4 recipe gathers shard packs the same way the A6W6 one does (``kernels/quantization/quantization_fp6_a6w4_prequant.py``):
+``A6W4ShardPacker(n, k, world, dtype, device)(shard)`` returns the four payloads a rank contributes (the forward planes 1-D, the dgrad slabs ``[K, ns/4]``
+and ``[K, ns/64]`` as bf16 views, so the all-gather can concatenate them along dim 1), and ``MXFP6A6W4PrequantizedWeight.gather(*gathered_payloads, n, k, world,
+col_layout=...)`` is the weight over the gathered bytes: the same ``a6w4h16`` planes as above, whatever the gather. ``mxfp6_a6w4_shard_unsupported(n, k,
+world, one_pass_copy_out=...)`` says whether a weight shape can be gathered this way.
+
+With ``A6W4ShardPacker(..., one_pass_copy_out=True)`` the payloads are uint8 (scale rows of ``ns / 32`` bytes) and a shard needs only 32 rows, which
+is every Flux A6W4 weight at 32 ranks (the bf16 payloads need 64); FSDP2's group must then copy out with ``A6W4CopyOut``, a one-pass function
+(``kernels/quantization/quantization_fp6_a6w4_copy_out.py``): ``install_a6w4_copy_out(model, is_a6w4_shard)`` installs it after ``fully_shard`` on the
+param groups that hold such weights and returns the route it used, and ``a6w4_copy_out_route()`` says before any model exists whether this torch has one
+(``"none"``: build the payloads with ``one_pass_copy_out=False``). On the first gather of each layout the function also runs torch's default function into
+scratch buffers and compares the bytes: a torch that changes the contract is warned about once and that layout keeps torch's function.
 """
 
+from primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_prequant_impl import (
+    MXFP6A6W4PrequantizedWeight,
+)
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_prequant_impl import (
     MXFP6PrequantizedWeight,
     gemm_fp6_planes_impl,
+)
+from primus_turbo.pytorch.kernels.quantization.quantization_fp6_a6w4_copy_out import (
+    A6W4CopyOut,
+    A6W4CopyOutInstall,
+    a6w4_copy_out_route,
+    install_a6w4_copy_out,
+)
+from primus_turbo.pytorch.kernels.quantization.quantization_fp6_a6w4_prequant import (
+    A6W4ShardPacker,
+    mxfp6_a6w4_gather_regroup,
+    mxfp6_a6w4_shard_unsupported,
+    quantize_a6w4_weight_shard,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_prequant import (
     MXFP6PrequantGeometry,
@@ -54,6 +86,10 @@ from primus_turbo.pytorch.kernels.quantization.quantization_fp6_range import (
 )
 
 __all__ = [
+    "A6W4CopyOut",
+    "A6W4CopyOutInstall",
+    "A6W4ShardPacker",
+    "MXFP6A6W4PrequantizedWeight",
     "MXFP6PlaneFormat",
     "MXFP6PrequantGeometry",
     "MXFP6PrequantizedWeight",
@@ -62,7 +98,11 @@ __all__ = [
     "MXFP6UnitShardPacker",
     "PLANE_FORMATS",
     "RANGE_ROWS",
+    "a6w4_copy_out_route",
     "gemm_fp6_planes_impl",
+    "install_a6w4_copy_out",
+    "mxfp6_a6w4_gather_regroup",
+    "mxfp6_a6w4_shard_unsupported",
     "mxfp6_dgrad_relayout",
     "mxfp6_prequant_fixup",
     "mxfp6_prequant_geometry",
@@ -71,6 +111,7 @@ __all__ = [
     "mxfp6_range_plane_bytes",
     "mxfp6_range_plane_views",
     "mxfp6_range_unsupported",
+    "quantize_a6w4_weight_shard",
     "quantize_mxfp6_dual_out",
     "quantize_mxfp6_weight_shard",
 ]
