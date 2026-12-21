@@ -7,8 +7,8 @@
 // The wait (included by ep/zero_ep.cu; the protocol is described there): block 0 of wait_kernel
 // reads the counts and spins until every (source, queue) arrived, the other blocks copy the rows
 // from the other ranks out of the staging buffer as they land (expand; how they find landed rows is
-// the architecture's, ep/<arch>/expand.cuh). Also counts_kernel and permuted_probs_kernel, which
-// read a dispatch's routing.
+// the architecture's, ep/<arch>/expand.cuh). Also permuted_probs_kernel, which reads a dispatch's
+// routing.
 #pragma once
 
 #include "kernels/zero/ep/common.cuh"
@@ -173,28 +173,6 @@ __global__ void __launch_bounds__(kWaitThreads)
     }
     if (got > expected)
         __builtin_trap();
-}
-
-// group_lens / offs as wait_kernel's block 0 writes them, after the dispatch kernel: its post
-// blocks saw the whole count matrix and set rovf, so nothing here waits.
-__global__ void __launch_bounds__(kThreads)
-    counts_kernel(Args a, int64_t *group_lens, int64_t *group_offs) {
-    __shared__ uint32_t lens[kMaxExperts], offs[kMaxExperts + 1];
-    const uint64_t     *mat = mat_of(a) + a.me * a.El;
-    for (int x = threadIdx.x; x < a.El; x += kThreads) {
-        uint32_t t = 0;
-        for (int s = 0; s < a.NR; s++)
-            t += (uint32_t) load_tagged(mat + (size_t) s * a.E + x, a.rtag);
-        lens[x] = t;
-    }
-    __syncthreads();
-    block_exclusive_scan(lens, offs, a.El);
-    const bool ovf = *a.rovf;
-    for (int x = threadIdx.x; x <= a.El; x += kThreads) {
-        if (x < a.El)
-            group_lens[x] = ovf ? 0 : lens[x];
-        group_offs[x] = ovf ? 0 : offs[x];
-    }
 }
 
 // The prob of every received row of a dispatch, grid (Tmax * K / kThreads, NR): thread j of

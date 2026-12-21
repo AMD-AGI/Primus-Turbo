@@ -44,18 +44,17 @@ public:
     void wait(int64_t epoch, int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t sbuf,
               int64_t sgen, at::Tensor &group_lens, at::Tensor &group_offs, at::Tensor &out,
               const at::Tensor &x);
-    void counts(int64_t route_epoch, int64_t rbuf, int64_t rgen, at::Tensor &group_lens,
-                at::Tensor &group_offs);
-    void permuted_probs(int64_t route_epoch, int64_t rbuf, int64_t rgen, at::Tensor &out);
-    void combine_post(const at::Tensor &y, int64_t route_epoch, int64_t rbuf, int64_t rgen,
-                      int64_t seq, bool weighted,
-                      const std::optional<at::Tensor> &grad_permuted_probs);
-    void combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t seq,
-                       at::Tensor &out, const std::optional<at::Tensor> &grad_probs);
-    void release(const std::vector<int64_t> &routing_buffers,
-                 const std::vector<int64_t> &routing_gens,
-                 const std::vector<int64_t> &staging_buffers,
-                 const std::vector<int64_t> &staging_gens);
+    int64_t    received_rows(int64_t route_epoch, int64_t rbuf, int64_t rgen);
+    void       permuted_probs(int64_t route_epoch, int64_t rbuf, int64_t rgen, at::Tensor &out);
+    void       combine_post(const at::Tensor &y, int64_t route_epoch, int64_t rbuf, int64_t rgen,
+                            int64_t seq, bool weighted,
+                            const std::optional<at::Tensor> &grad_permuted_probs);
+    void       combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t seq,
+                             at::Tensor &out, const std::optional<at::Tensor> &grad_probs);
+    void       release(const std::vector<int64_t> &routing_buffers,
+                       const std::vector<int64_t> &routing_gens,
+                       const std::vector<int64_t> &staging_buffers,
+                       const std::vector<int64_t> &staging_gens);
     at::Tensor overflow_flag() const;
     void       destroy();
 

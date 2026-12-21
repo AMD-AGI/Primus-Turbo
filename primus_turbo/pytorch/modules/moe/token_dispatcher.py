@@ -409,11 +409,12 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
 
     The received rows are already expert-contiguous, so there is no permute: the dispatched input
     is [sum(tokens_per_expert), hidden], copied out of a staging buffer of the group's shared
-    ``ZeroEPPool`` (one host sync per dispatch to size it); ``tokens_per_expert`` (int64) stays on
-    the device and ``permuted_probs`` is fp32 [sum(tokens_per_expert)]. The experts must apply the
-    probs. Expert-parallel only (no TP) and bf16. Every instance with the same shape on the group
-    shares one pool, and any number of dispatches may be in flight (layers, pipeline
-    micro-batches); each holds a small routing buffer until its backward.
+    ``ZeroEPPool`` (sized from a row count the dispatch kernel writes to host memory, no stream
+    sync); ``tokens_per_expert`` (int64) stays on the device and ``permuted_probs`` is fp32
+    [sum(tokens_per_expert)]. The experts must apply the probs. Expert-parallel only (no TP) and
+    bf16. Every instance with the same shape on the group shares one pool, and any number of
+    dispatches may be in flight (layers, pipeline micro-batches); each holds a small routing buffer
+    until its backward.
 
     Args:
         hidden_size: row width of the dispatched tokens.

@@ -115,7 +115,8 @@ namespace {
 
 // One block per SDMA queue: wait for the whole count matrix, place this rank's rows of each expert
 // in the receiver's layout (experts in order, sources stacked in rank order inside an expert), flag
-// an overflow, then post_rows.
+// an overflow (block 0 of a dispatch also tells the host the rows this rank receives), then
+// post_rows.
 __device__ void post(const Args &a, const int i) {
     __shared__ uint32_t tot[kMaxExperts], base[kMaxExperts + 1], over[kMaxRanks];
     __shared__ bool     ovf;
@@ -168,8 +169,11 @@ __device__ void post(const Args &a, const int i) {
         ovf = any;
         if (any)
             *a.overflow = 1;
-        if (i == 0 && !a.replay)
-            *a.rovf = any;
+        if (i == 0 && !a.replay) {
+            *a.rovf             = any;
+            const uint32_t rows = any ? 0 : base[(a.me + 1) * a.El] - base[a.me * a.El];
+            store_sys(a.rows_host, (a.epoch << 32) | rows);
+        }
     }
     __syncthreads();
     post_rows(a, i, base, below, mine, ovf);
