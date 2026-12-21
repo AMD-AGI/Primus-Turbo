@@ -17,7 +17,8 @@ kernel here)::
                                one joined output); with ``merged_legs`` ``flydsl_quant_a6w4_act_dual_legs_merged``
     pack_weight                ``a6w4_quant.quant_w_a6w4`` (forward operand only: ``bwd`` is None whatever is asked)
     weight_bwd                 ``flydsl_quant_mxfp4_h16_col`` on the weight ``save_weight`` handed over (the weight itself:
-                               the backward packs its operand after the gradient's, as ``gemm_fp6`` does under this recipe)
+                               the backward packs its operand after the gradient's, as ``gemm_fp6`` does under this recipe);
+                               for a weight that arrived pre-quantized (below) the dgrad pack it holds, no launch
     fprop      the GEMM        ``gemm_a6w4_kernel_tuned.gemm_a6w4`` (a bias in its epilogue); with an activation asked and
                alone           the GELU-dual epilogue (``gelu=True, keep_preact=True, act_rounded=False``) when the kernel
                                says it can host the store (``gelu_dual_eligible``)
@@ -40,6 +41,12 @@ bias-free ``y`` and adds the bias in f32 before its GELU. A call that ``gelu_dua
 attaches no packs raises ``RuntimeError``: the two are one function of the shape, so that is a kernel bug, and falling through
 would run the GEMM twice. The taken path hands back the pre-activation without its ``a6w4_dual`` attribute: the tensor is
 saved for the backward, and an attribute on it would keep the consumer's packs alive until then.
+
+A weight that arrives pre-quantized (``gemm_fp6_a6w4_prequant_impl``: the packs of an FSDP2 gather, or of the planes of a flat
+bucket) is packed by nobody here: its forward pack is the ``WeightOperand`` an op body builds from the bytes it holds
+(``Packed(wq, sb)``, the bytes ``quant_w_a6w4`` writes), and ``weight_bwd`` is handed the two bytes tensors of its dgrad pack
+instead of the weight and returns them typed as ``flydsl_quant_mxfp4_h16_col`` returns them. The kernels that run on them are
+the ones that run on packs this set made, so the results are the bytes of the same op on the bf16 weight.
 
 Not built (no caller yet): ``two_source_grad_pack`` (``dual_bias_legs_dgelu`` exists), ``segmented_legs``, a ``wgrad`` that
 writes into a caller's buffer, a plain gradient pack that also finishes a bias gradient (``gemm_fp6`` runs ``dual_bias``
@@ -227,6 +234,9 @@ class A6W4KernelSet:
         return (w,)
 
     def weight_bwd(self, saved: Sequence[torch.Tensor]) -> Packed:
+        if len(saved) == 2:
+            # a weight that arrived pre-quantized: the two uint8 tensors of its dgrad pack (as ``saved`` returns an operand's), no launch
+            return self.restore(saved)
         (w,) = saved
         w_col, w_col_s = self._h16().flydsl_quant_mxfp4_h16_col(w, float4_e2m1fn_x2)
         return Packed(w_col, w_col_s)

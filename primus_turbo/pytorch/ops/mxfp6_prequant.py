@@ -28,7 +28,9 @@ gathered bytes as they are (the dgrad codes through ``mxfp6_dgrad_relayout`` whe
 ``MXFP6PrequantizedWeight.from_format_planes(fmt, planes, n, k)`` builds the weight of either plane format: ``a6w6`` the
 tilescale weight above, ``a6w4h16`` (``MXFP6A6W4PrequantizedWeight``, ``gemm_fp6_a6w4_prequant_impl``) the weight of the A6W4
 recipe, whose planes are the packs ``gemm_fp6_a6w4_*_impl`` read, held as views, with the plane-reading ops
-``gemm_fp6_a6w4_planes_fwd_impl`` / ``gemm_fp6_a6w4_planes_bwd_impl`` behind it.
+``gemm_fp6_a6w4_planes_fwd_impl`` / ``gemm_fp6_a6w4_planes_bwd_impl`` behind it. The fused MLP ops of the A6W4 recipe, ``mlp_fp6`` and
+``mlp_proj_fp6``, take it as every one of their weights (``mlp_fp6_a6w4_planes_*_impl``, ``mlp_proj_fp6_a6w4_planes_*_impl``: no weight pack
+launches, the bytes of the same op on the bf16 weights).
 
 An FSDP2 weight of the A6W4 recipe gathers shard packs the same way the A6W6 one does (``kernels/quantization/quantization_fp6_a6w4_prequant.py``):
 ``A6W4ShardPacker(n, k, world, dtype, device)(shard)`` returns the four payloads a rank contributes (the forward planes 1-D, the dgrad slabs ``[K, ns/4]``

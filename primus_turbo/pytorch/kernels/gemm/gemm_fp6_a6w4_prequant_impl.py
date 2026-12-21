@@ -16,6 +16,10 @@ buffers and ``gemm_fp6`` takes it where it takes the bf16 weight:
 * ``gemm_fp6_a6w4_fwd_impl`` / ``gemm_fp6_a6w4_bwd_impl`` on it run ``gemm_fp6_a6w4_planes_fwd_impl`` /
   ``gemm_fp6_a6w4_planes_bwd_impl``: the same GEMMs on the packs as views of the buffers (``wq [N, K/2]`` and ``sb`` of the
   forward, ``w_col`` and ``w_col_s`` of the backward), nothing copied and nothing packed;
+* ``mlp_fp6_a6w4_{fwd,bwd}_impl`` and ``mlp_proj_fp6_a6w4_{fwd,bwd}_impl`` (the fused MLP ops of the A6W4 recipe) on it run
+  ``mlp_fp6_a6w4_planes_{fwd,bwd}_impl`` / ``mlp_proj_fp6_a6w4_planes_{fwd,bwd}_impl``: the same compositions with the weights' packs as plain
+  views of the buffers, so no weight is packed in the op, and the output is the bytes of the same op on the bf16 weight. Every weight of such a
+  call (``w1`` and ``w2``, or ``w1`` and ``w_o``) must be a pre-quantized A6W4 weight: a call that mixes one with a bf16 weight raises;
 * anything else raises ``NotImplementedError`` naming the op: a quiet fallback would hide a path that needs the bf16 weight.
 
 The forward planes are the owners' packs as they arrive. The dgrad planes of a weight that one owner packed whole are the full
@@ -34,7 +38,11 @@ from typing import Optional
 
 import torch
 
-from primus_turbo.pytorch.kernels.gemm import gemm_fp6_a6w4_impl
+from primus_turbo.pytorch.kernels.gemm import (
+    gemm_fp6_a6w4_impl,
+    mlp_fp6_a6w4_impl,
+    mlp_proj_fp6_a6w4_impl,
+)
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_prequant_impl import _bind
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_a6w4_prequant import (
     mxfp6_a6w4_gather_regroup,
@@ -57,6 +65,29 @@ _BWD_ARGS = (
     ("want_bias_grad",),
     ("want_dgrad", True),
     ("want_wgrad", True),
+)
+# the fused MLP ops of the A6W4 recipe: the arguments of the two custom ops each (mlp_fp6_a6w4_impl, mlp_proj_fp6_a6w4_impl)
+_MLP_FWD_ARGS = (("x",), ("w1",), ("b1",), ("w2",), ("want_grad",))
+_MLP_BWD_ARGS = (
+    ("grad_out",),
+    ("preact",),
+    ("x_col",),
+    ("x_col_s",),
+    ("a_col",),
+    ("a_col_s",),
+    ("w1",),
+    ("w2",),
+)
+_MLP_PROJ_FWD_ARGS = (("x",), ("w1",), ("b1",), ("o",), ("w_o",), ("merged_act_pack",), ("want_grad",))
+_MLP_PROJ_BWD_ARGS = (
+    ("grad_out",),
+    ("preact",),
+    ("x_col",),
+    ("x_col_s",),
+    ("cat_col",),
+    ("cat_col_s",),
+    ("w1",),
+    ("w_o",),
 )
 
 
@@ -355,9 +386,35 @@ class MXFP6A6W4PrequantizedWeight(torch.Tensor):
             return gemm_fp6_a6w4_impl.gemm_fp6_a6w4_planes_bwd_impl(
                 grad_out, w_col, w_col_s, x_col, x_col_s, want_bias_grad, want_dgrad, want_wgrad
             )
+        if func == ops.mlp_fp6_a6w4_fwd_impl.default:
+            x, w1, b1, w2, want_grad = _bind(args, kwargs, _MLP_FWD_ARGS)
+            _only_as_the_weights(func, (w1, w2), (x, b1))
+            return mlp_fp6_a6w4_impl.mlp_fp6_a6w4_planes_fwd_impl(
+                x, *w1._row_pack(), b1, *w2._row_pack(), want_grad
+            )
+        if func == ops.mlp_fp6_a6w4_bwd_impl.default:
+            grad_out, preact, x_col, x_col_s, a_col, a_col_s, w1, w2 = _bind(args, kwargs, _MLP_BWD_ARGS)
+            _only_as_the_weights(func, (w1, w2), (grad_out, preact, x_col, x_col_s, a_col, a_col_s))
+            return mlp_fp6_a6w4_impl.mlp_fp6_a6w4_planes_bwd_impl(
+                grad_out, preact, x_col, x_col_s, a_col, a_col_s, *w1._col_pack(), *w2._col_pack()
+            )
+        if func == ops.mlp_proj_fp6_a6w4_fwd_impl.default:
+            x, w1, b1, o, w_o, merged_act_pack, want_grad = _bind(args, kwargs, _MLP_PROJ_FWD_ARGS)
+            _only_as_the_weights(func, (w1, w_o), (x, b1, o))
+            return mlp_proj_fp6_a6w4_impl.mlp_proj_fp6_a6w4_planes_fwd_impl(
+                x, *w1._row_pack(), b1, o, *w_o._row_pack(), merged_act_pack, want_grad
+            )
+        if func == ops.mlp_proj_fp6_a6w4_bwd_impl.default:
+            grad_out, preact, x_col, x_col_s, cat_col, cat_col_s, w1, w_o = _bind(
+                args, kwargs, _MLP_PROJ_BWD_ARGS
+            )
+            _only_as_the_weights(func, (w1, w_o), (grad_out, preact, x_col, x_col_s, cat_col, cat_col_s))
+            return mlp_proj_fp6_a6w4_impl.mlp_proj_fp6_a6w4_planes_bwd_impl(
+                grad_out, preact, x_col, x_col_s, cat_col, cat_col_s, *w1._col_pack(), *w_o._col_pack()
+            )
         raise NotImplementedError(
-            f"{func} on a pre-quantized A6W4 weight: the weight has no bf16 copy, and only gemm_fp6 on the A6W4 recipe "
-            "is defined on it"
+            f"{func} on a pre-quantized A6W4 weight: the weight has no bf16 copy, and only gemm_fp6, mlp_fp6 and "
+            "mlp_proj_fp6 on the A6W4 recipe are defined on it"
         )
 
 
@@ -365,4 +422,19 @@ def _only_as_the_weight(func, activation: Optional[torch.Tensor], w) -> None:
     if not isinstance(w, MXFP6A6W4PrequantizedWeight) or isinstance(activation, MXFP6A6W4PrequantizedWeight):
         raise NotImplementedError(
             f"{func}: a pre-quantized A6W4 weight is only served as the weight operand of the A6W4 forward and backward"
+        )
+
+
+def _only_as_the_weights(func, weights, others) -> None:
+    """The fused MLP ops serve a pre-quantized A6W4 weight as every one of their weights (the packs are the bytes the op would
+    make, and the op packs none), never as an activation or a gradient and never next to a weight of another kind."""
+    if any(isinstance(t, MXFP6A6W4PrequantizedWeight) for t in others):
+        raise NotImplementedError(
+            f"{func}: a pre-quantized A6W4 weight is only served as a weight operand of the fused A6W4 MLP ops, not as "
+            "an activation or a gradient"
+        )
+    if not all(isinstance(w, MXFP6A6W4PrequantizedWeight) for w in weights):
+        raise NotImplementedError(
+            f"{func}: a pre-quantized A6W4 weight is only served when every weight of the call is one (the op packs "
+            f"none), got {', '.join(type(w).__name__ for w in weights)}"
         )
