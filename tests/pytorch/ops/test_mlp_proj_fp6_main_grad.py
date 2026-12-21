@@ -29,7 +29,7 @@ import primus_turbo.common.envs as envs
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import Float6QuantConfig
-from primus_turbo.pytorch.kernels.gemm import mlp_fp6_impl as mlp_impl
+from primus_turbo.pytorch.kernels.gemm import fp6_a6w6_kernel_set as a6w6set
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import mxfp6_linear_plan
 from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import join_mlp_fp6_layouts
 from primus_turbo.pytorch.kernels.gemm.mlp_proj_fp6_impl import (
@@ -119,9 +119,8 @@ class _Stubs(proj_tests._Stubs):
 def _install_host(monkeypatch, real: bool) -> _Stubs:
     monkeypatch.setattr(proj_tests, "_Stubs", _Stubs)
     stubs = proj_tests._install(monkeypatch, real)
-    # the main_grad ops live in mlp_fp6_impl
-    monkeypatch.setattr(mlp_impl, "gemm_fp6_impl", stubs.gemm)
-    monkeypatch.setattr(mlp_impl, "gemm_fp6_out_impl", stubs.out_gemm)
+    # the store path of the main_grad ops is the A6W6 kernel set's ``wgrad(into=)``
+    monkeypatch.setattr(a6w6set, "gemm_fp6_out_impl", stubs.out_gemm)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.delenv(SWITCH, raising=False)
     envs.reset_cache(SWITCH)

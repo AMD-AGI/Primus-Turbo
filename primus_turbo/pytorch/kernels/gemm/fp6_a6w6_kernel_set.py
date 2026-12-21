@@ -1,0 +1,373 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The A6W6 kernel set: MXFP6 (E2M3) activations x MXFP6 weights, the packers and GEMMs ``gemm_fp6`` runs, planned per linear
+(``Mxfp6Plan``, passed as its ``"fwd,dgrad,wgrad"`` string: a custom op cannot take a list of strings).
+
+What each role primitive runs (``quantization_fp6_impl`` packers and ``gemm_fp6_impl``, each in the layout the linear's plan
+gives that operand, so the packers write every operand in the layout its GEMM reads)::
+
+    pack_act   one plain leg   ``quantize_mxfp6_dual`` (row + wgrad column pack), or ``quantize_mxfp6_row`` without the column
+               one GELU leg    ``quantize_mxfp6_fused_dual(..., BIAS_GELU)``: bias and tanh GELU in the packer, the activation
+                               never written (no row-only mode: both directions are packed whether or not they are wanted)
+               two legs        with ``merged_act_pack``, one plain and one GELU leg: ``quantize_mxfp6_pair_dual``, ONE launch
+                               for both operands (the blobs of the two packers it replaces, byte for byte except the row-pack
+                               code bytes of a group that holds several infinities), one ``ActOperand`` per leg
+    pack_weight                ``quantize_mxfp6_dual`` (forward + dgrad operands in one launch) or ``quantize_mxfp6_row``
+    fprop      the GEMM        ``gemm_fp6_impl`` (FLYDSL, FLYDSL_HYBRID or AITER by the plan and ``default_backend``); no bias
+               with an         in the GEMM: the pre-activation is the bias-free output and the leg ``(y, GELU, bias)`` carries
+               activation      the bias, which the consumer's pack adds before its GELU (``Fprop.grad_bias`` is that bias)
+    pack_grad  plain           ``quantize_mxfp6_dual``
+               GELU'           ``quantize_mxfp6_fused_dual(..., BIAS_GELU_BACKWARD)``: gelu_tanh'(y + bias) * grad, packed without
+                               being assembled, and the bias gradient's fp32 column-sum partials
+    finish_bias_grad           ``partials.sum(0).to(bf16)`` or, with ``triton_colsum``, one Triton column sum (the same fp32 sums
+                               in another order)
+    dgrad, wgrad               ``gemm_fp6_impl`` with the plan's backward layouts; ``wgrad(..., into=)`` is ``gemm_fp6_out_impl``
+                               (beta = 0) or the GEMM and an ``add_``, as ``mxfp6_wgrad_into_`` always did
+
+The weights' column (dgrad) operands come out of the forward's one ``pack_weight`` launch and the op saves them (``save_weight``),
+so the backward packs no weight. ``saved`` / ``restore`` are the identity on the blobs.
+
+One set is one linear: it is bound to the linear's plan and ``(m, n, k)`` (the forward GEMM is ``[m, k] x [n, k]^T``; the dgrad
+and wgrad GEMMs follow from them), so the compositions do not pass dimensions. An op with several linears makes one set per
+linear, and a consumer with a weight per leg is handed one per leg (``fp6_halves``). The two options are part of the set, not
+of the compositions: ``triton_colsum`` (how ``finish_bias_grad`` sums) and ``merged_act_pack`` (``pack_act`` of two legs).
+
+This set changes no numerics and no kernel of the A6W6 ops that run on it; ``mlp_fp6_impl`` and ``mlp_proj_fp6_impl`` have the
+ops, their custom-op schemas, fakes and launch order.
+"""
+
+from typing import NamedTuple, Optional, Sequence, Tuple
+
+import torch
+import triton
+
+from primus_turbo.pytorch.core import grad_ownership
+from primus_turbo.pytorch.core.low_precision import ScalingGranularity
+from primus_turbo.pytorch.kernels.gemm.fp6_kernel_set import (
+    ActKind,
+    ActLeg,
+    ActOperand,
+    Caps,
+    Fprop,
+    GradLeg,
+    GradOperand,
+    Packed,
+    WeightOperand,
+    refuse,
+)
+from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
+    MXFP6_GEMM_LAYOUTS,
+    gemm_fp6_impl,
+    gemm_fp6_out_impl,
+    mxfp6_pack_role,
+)
+from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
+    MXFP6Prologue,
+    quantize_mxfp6_dual,
+    quantize_mxfp6_fused_dual,
+    quantize_mxfp6_pair_dual,
+    quantize_mxfp6_row,
+)
+from primus_turbo.triton.reduce.colsum_kernel import colsum_kernel
+
+__all__ = ["A6W6KernelSet"]
+
+_MX = ScalingGranularity.MX_BLOCKWISE.value
+_SEP = ","
+_BF16 = torch.bfloat16  # the A6W6 GEMM writes bf16
+
+
+class _Roles(NamedTuple):
+    """The pack layout of each of a linear's six packs, from its GEMM layouts (the plan's ``packs``, for the
+    ``trans_a=False, trans_b=True`` linear the fused ops run)."""
+
+    layouts: Tuple[str, str, str]
+    a_k: str  # activation, contracting K: the forward's A
+    b_k: str  # weight, contracting K: the forward's B
+    b_n: str  # weight, contracting N: the dgrad's B
+    g_n: str  # output gradient, contracting N: the dgrad's A
+    g_m: str  # output gradient, contracting M: the wgrad's A
+    a_m: str  # activation, contracting M: the wgrad's B
+
+
+def _roles(layouts: str) -> _Roles:
+    parts = layouts.split(_SEP)
+    if len(parts) != 3 or any(p not in MXFP6_GEMM_LAYOUTS for p in parts):
+        raise ValueError(
+            f"MXFP6 MLP layouts must be 'fwd,dgrad,wgrad' with each one of {sorted(MXFP6_GEMM_LAYOUTS)}, "
+            f"got {layouts!r}"
+        )
+    fwd, dgrad, wgrad = parts
+    return _Roles(
+        (fwd, dgrad, wgrad),
+        a_k=mxfp6_pack_role(fwd, True),
+        b_k=mxfp6_pack_role(fwd, False),
+        b_n=mxfp6_pack_role(dgrad, False),
+        g_n=mxfp6_pack_role(dgrad, True),
+        g_m=mxfp6_pack_role(wgrad, True),
+        a_m=mxfp6_pack_role(wgrad, False),
+    )
+
+
+def fc1_bias_grad(b1_partials: torch.Tensor, out_dtype: torch.dtype, triton_colsum: bool) -> torch.Tensor:
+    """fc1's bias gradient from the packer's fp32 column-sum partials ``[P, F]``: ``.sum(0).to(out_dtype)`` (two eager
+    kernels), or with ``triton_colsum`` one Triton column sum that writes ``out_dtype`` directly (same fp32 sums, a
+    different order within a column)."""
+    if not triton_colsum:
+        return b1_partials.sum(0).to(out_dtype)
+    parts = b1_partials.contiguous()
+    n_parts, n_cols = parts.shape
+    grad_b1 = torch.empty((n_cols,), dtype=out_dtype, device=parts.device)
+    colsum_kernel[(triton.cdiv(n_cols, 64),)](
+        parts, grad_b1, n_parts, n_cols, BLOCK_R=32, BLOCK_C=64, num_warps=4
+    )
+    return grad_b1
+
+
+def record_overwrite(main_grad: torch.Tensor) -> None:
+    """Report ``main_grad`` as fully replaced, as ``gemm_fp6_out_impl(record_ownership=True)`` does (and not under CUDA
+    graph capture: the record is a Python side effect a replay would not repeat)."""
+    if not torch.cuda.is_current_stream_capturing():
+        grad_ownership.record_overwrite(main_grad)
+
+
+def can_store(main_grad: torch.Tensor, layout: str) -> bool:
+    """Whether a beta = 0 store into ``main_grad`` is possible: what ``gemm_fp6``'s ``_wgrad_overwrite_enabled`` asks of
+    the buffer (the switch aside): bf16, contiguous, 16-byte aligned off AITER's layout (the readers there store with
+    16-byte accesses), and no CUDA graph capture. Asked in the op body: ``data_ptr()`` is not readable on a traced
+    tensor, so a caller that is compiled cannot ask it."""
+    return (
+        main_grad.dtype == torch.bfloat16
+        and main_grad.is_contiguous()
+        and (layout == "aiter" or main_grad.data_ptr() % 16 == 0)
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+class A6W6KernelSet:
+    """The kernel set of ONE linear ``[m, k] x [n, k]^T`` of an A6W6 fused op (module docstring).
+
+    ``layouts``: the linear's plan, ``"fwd,dgrad,wgrad"`` (``join_mlp_fp6_layouts``); ``default_backend``: the
+    ``BackendType`` value every GEMM tries first (``Float6QuantConfig.default_backend``), as ``gemm_fp6_impl`` takes it.
+    Options: ``triton_colsum`` finishes fc1's bias gradient with one Triton column sum instead of two eager kernels;
+    ``merged_act_pack`` lets ``pack_act`` pack two legs (one plain, one GELU) in one launch (the pair packer writes one pair of
+    layouts, so both linears must read their activation operand in it: the op checks that before it packs anything)."""
+
+    name = "A6W6"
+    caps = Caps(
+        act_in_pack=frozenset({ActKind.GELU_TANH}),
+        act_grad_in_pack=frozenset({ActKind.GELU_TANH}),
+        joined_legs=False,
+        segmented_legs=True,
+        two_source_grad_pack=False,
+        epilogue_act=False,
+        wgrad_into=True,
+    )
+
+    def __init__(
+        self,
+        layouts: str,
+        *,
+        m: int,
+        n: int,
+        k: int,
+        default_backend: Optional[int] = None,
+        triton_colsum: bool = False,
+        merged_act_pack: bool = False,
+    ):
+        self.roles = _roles(layouts)
+        self.m, self.n, self.k = m, n, k
+        self.default_backend = default_backend
+        self.triton_colsum = triton_colsum
+        self.merged_act_pack = merged_act_pack
+
+    def _check_linear(self, n: int, k: int) -> None:
+        if (n, k) != (self.n, self.k):
+            raise ValueError(
+                f"A6W6 kernel set of the linear [{self.n}, {self.k}] was asked for one of [{n}, {k}]"
+            )
+
+    def pack_act(self, legs: Sequence[ActLeg], *, joined: bool, want_col: bool) -> Tuple[ActOperand, ...]:
+        if joined:
+            refuse(self.name, "joined_legs", "the legs of one consumer are packed as one operand each")
+        for leg in legs:
+            if leg.kind is not ActKind.NONE and leg.kind not in self.caps.act_in_pack:
+                refuse(self.name, "act_in_pack", f"the activation {leg.kind.name} is not applied in the pack")
+        r = self.roles
+        if len(legs) == 2:
+            return self._pack_pair(legs, want_col)
+        if len(legs) != 1:
+            refuse(
+                self.name,
+                "segmented_legs",
+                f"{len(legs)} legs: pack one leg per call, or a pair (merged_act_pack)",
+            )
+        leg = legs[0]
+        if leg.kind is ActKind.NONE:
+            if leg.bias is not None:
+                refuse(
+                    self.name,
+                    "leg_bias",
+                    "a plain leg carries no bias: the packer adds one only before a GELU",
+                )
+            if want_col:
+                row, row_s, col, col_s = quantize_mxfp6_dual(leg.t, r.a_k, r.a_m)
+                return (ActOperand(Packed(row, row_s), Packed(col, col_s)),)
+            row, row_s = quantize_mxfp6_row(leg.t, r.a_k)
+            return (ActOperand(Packed(row, row_s), None),)
+        # bias + tanh GELU in the packer; it has no row-only mode, so both directions are packed
+        a_row, a_row_s, a_col, a_col_s, _ = quantize_mxfp6_fused_dual(
+            leg.t, None, leg.bias, MXFP6Prologue.BIAS_GELU, False, r.a_k, r.a_m
+        )
+        return (ActOperand(Packed(a_row, a_row_s), Packed(a_col, a_col_s)),)
+
+    def _pack_pair(self, legs: Sequence[ActLeg], want_col: bool) -> Tuple[ActOperand, ...]:
+        """One plain and one GELU leg in one launch (``quantize_mxfp6_pair_dual``), one operand per leg in leg order."""
+        if not self.merged_act_pack:
+            refuse(
+                self.name, "merged_act_pack", "two legs are packed in one launch only with merged_act_pack"
+            )
+        plain = [i for i, leg in enumerate(legs) if leg.kind is ActKind.NONE]
+        gelu = [i for i, leg in enumerate(legs) if leg.kind is ActKind.GELU_TANH]
+        if len(plain) != 1 or len(gelu) != 1 or legs[plain[0]].bias is not None:
+            refuse(self.name, "merged_act_pack", "the pair pack packs one plain leg and one GELU leg")
+        if not want_col:
+            refuse(self.name, "merged_act_pack", "the pair pack has no row-only mode")
+        o, act = legs[plain[0]], legs[gelu[0]]
+        r = self.roles
+        o_row, o_row_s, o_col, o_col_s, a_row, a_row_s, a_col, a_col_s = quantize_mxfp6_pair_dual(
+            o.t, act.t, act.bias, r.a_k, r.a_m
+        )
+        ops = [None, None]
+        ops[plain[0]] = ActOperand(Packed(o_row, o_row_s), Packed(o_col, o_col_s))
+        ops[gelu[0]] = ActOperand(Packed(a_row, a_row_s), Packed(a_col, a_col_s))
+        return tuple(ops)
+
+    def pack_weight(self, w: torch.Tensor, *, want_bwd: bool) -> WeightOperand:
+        r = self.roles
+        if want_bwd:
+            row, row_s, col, col_s = quantize_mxfp6_dual(w, r.b_k, r.b_n)
+            return WeightOperand(Packed(row, row_s), Packed(col, col_s))
+        row, row_s = quantize_mxfp6_row(w, r.b_k)
+        return WeightOperand(Packed(row, row_s), None)
+
+    def fprop(
+        self,
+        a: Packed,
+        w: Packed,
+        *,
+        n: int,
+        k: int,
+        bias: Optional[torch.Tensor],
+        act: ActKind = ActKind.NONE,
+        alone: bool = False,
+    ) -> Fprop:
+        self._check_linear(n, k)
+        if act is ActKind.NONE:
+            return Fprop(self._gemm(a, w, self.m, n, k, 0, bias), None, None)
+        if act not in self.caps.act_in_pack:
+            refuse(self.name, "act_in_pack", f"the activation {act.name} is not applied in the pack")
+        # no bias in the GEMM: the leg's pack adds it (in the packer's prologue), and so does the gradient pack
+        y = self._gemm(a, w, self.m, n, k, 0, None)
+        return Fprop(y, ActLeg(y, act, bias), bias)
+
+    def _gemm(self, a: Packed, b: Packed, m: int, n: int, k: int, which: int, bias) -> torch.Tensor:
+        """``gemm_fp6_impl`` of the plan's GEMM ``which`` (0 forward, 1 dgrad, 2 wgrad)."""
+        return gemm_fp6_impl(
+            a.q, a.s, b.q, b.s, m, n, k, _BF16, _MX, bias, self.roles.layouts[which], self.default_backend
+        )
+
+    def pack_grad(self, legs: Sequence[GradLeg], *, want_bias_grad: bool) -> GradOperand:
+        if len(legs) != 1:
+            refuse(self.name, "two_source_grad_pack", "the gradient is packed from one source")
+        leg = legs[0]
+        r = self.roles
+        if leg.kind is ActKind.NONE:
+            if want_bias_grad:
+                refuse(
+                    self.name,
+                    "plain gradient pack with a bias gradient",
+                    "only the GELU-derivative pack makes the partials of one",
+                )
+            g_row, g_row_s, g_col, g_col_s = quantize_mxfp6_dual(leg.grad, r.g_n, r.g_m)
+            return GradOperand(Packed(g_row, g_row_s), Packed(g_col, g_col_s), ())
+        if leg.kind not in self.caps.act_grad_in_pack:
+            refuse(
+                self.name, "act_grad_in_pack", f"the derivative of {leg.kind.name} is not applied in the pack"
+            )
+        if leg.pre is None:
+            raise ValueError("A6W6 gradient pack: the GELU-derivative pack needs the saved pre-activation")
+        # gelu_tanh'(pre + bias) * grad, packed without being assembled; the column sums (when wanted) are the bias gradient
+        g_row, g_row_s, g_col, g_col_s, partials = quantize_mxfp6_fused_dual(
+            leg.pre, leg.grad, leg.bias, MXFP6Prologue.BIAS_GELU_BACKWARD, want_bias_grad, r.g_n, r.g_m
+        )
+        return GradOperand(
+            Packed(g_row, g_row_s), Packed(g_col, g_col_s), (partials,) if want_bias_grad else ()
+        )
+
+    def finish_bias_grad(self, g: GradOperand) -> Optional[torch.Tensor]:
+        # the pack made fp32 partials; the sum runs after the GEMMs that follow the pack, where the op always ran it
+        if not g.bias_grads:
+            return None
+        return fc1_bias_grad(g.bias_grads[0], _BF16, self.triton_colsum)
+
+    def dgrad(self, g_row: Packed, w_bwd: Packed) -> torch.Tensor:
+        return self._gemm(g_row, w_bwd, self.m, self.k, self.n, 1, None)
+
+    def wgrad(
+        self,
+        g_col: Packed,
+        a_col: Packed,
+        *,
+        into: Optional[torch.Tensor] = None,
+        overwrite: Optional[bool] = None,
+    ) -> Optional[torch.Tensor]:
+        layout = self.roles.layouts[2]
+        if into is None:
+            return self._gemm(g_col, a_col, self.n, self.k, self.m, 2, None)
+        # ``into`` [N, K] from the two packs contracting M, stored with beta = 0 (``overwrite``; None: when ``can_store`` says
+        # it can) or added into it. The caller's claims on the buffer (grad_added_to_main_grad, grad_ownership) are its own.
+        if overwrite is None:
+            overwrite = can_store(into, layout)
+        if overwrite:
+            gemm_fp6_out_impl(
+                g_col.q,
+                g_col.s,
+                a_col.q,
+                a_col.s,
+                into,
+                self.n,
+                self.k,
+                self.m,
+                _MX,
+                None,
+                True,
+                layout,
+                self.default_backend,
+            )
+        else:
+            into.add_(self._gemm(g_col, a_col, self.n, self.k, self.m, 2, None))
+        return None
+
+    def saved(self, op: Packed) -> Tuple[torch.Tensor, ...]:
+        return op.q, op.s
+
+    def restore(self, tensors: Sequence[torch.Tensor]) -> Packed:
+        q, s = tensors
+        return Packed(q, s)
+
+    def save_weight(self, w: torch.Tensor, op: WeightOperand) -> Tuple[torch.Tensor, ...]:
+        # the column half of the forward's one ``pack_weight`` launch: the backward packs no weight
+        if op.bwd is None:
+            raise ValueError(
+                "A6W6 save_weight: the weight was packed without its backward operand (want_bwd=False)"
+            )
+        return op.bwd.q, op.bwd.s
+
+    def weight_bwd(self, saved: Sequence[torch.Tensor]) -> Packed:
+        q, s = saved
+        return Packed(q, s)

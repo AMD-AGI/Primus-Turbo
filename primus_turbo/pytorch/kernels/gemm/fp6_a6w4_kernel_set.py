@@ -41,8 +41,8 @@ attaches no packs raises ``RuntimeError``: the two are one function of the shape
 would run the GEMM twice. The taken path hands back the pre-activation without its ``a6w4_dual`` attribute: the tensor is
 saved for the backward, and an attribute on it would keep the consumer's packs alive until then.
 
-Not built (no caller yet): ``two_source_grad_pack`` (``dual_bias_legs_dgelu`` exists), ``segmented_legs``, a ``wgrad`` that
-writes into a caller's buffer, a plain gradient pack that also finishes a bias gradient (``gemm_fp6`` runs ``dual_bias``
+Not built (no caller yet): ``two_source_grad_pack`` (``dual_bias_legs_dgelu`` exists), ``segmented_legs``, ``wgrad_into`` (a
+``wgrad`` that writes into a caller's buffer), a plain gradient pack that also finishes a bias gradient (``gemm_fp6`` runs ``dual_bias``
 itself); each is a flag that is False here (or no argument) and a refusal in the primitive that would need it. The bias gradient of the dGELU pack comes from f32 atomics, so it is not run-to-run
 deterministic; no Turbo op has a deterministic-mode switch for it.
 """
@@ -83,6 +83,7 @@ class A6W4KernelSet:
         segmented_legs=False,
         two_source_grad_pack=False,
         epilogue_act=True,
+        wgrad_into=False,
     )
 
     def __init__(self, *, merged_legs: bool = False):
@@ -211,8 +212,21 @@ class A6W4KernelSet:
         # A[rows, c] x B[cols, c]^T on MXFP4 packs, canonical scales (the module attribute: a test or a tap can replace it)
         return _a6w4._mxfp4_gemm(g_row.q, g_row.s, w_bwd.q, w_bwd.s)
 
-    def wgrad(self, g_col: Packed, a_col: Packed) -> torch.Tensor:
+    def wgrad(
+        self,
+        g_col: Packed,
+        a_col: Packed,
+        *,
+        into: Optional[torch.Tensor] = None,
+        overwrite: Optional[bool] = None,
+    ) -> Optional[torch.Tensor]:
+        if into is not None:
+            refuse(self.name, "wgrad_into", "its weight gradients are returned, not written into a buffer")
         return _a6w4._mxfp4_gemm(g_col.q, g_col.s, a_col.q, a_col.s)
+
+    def finish_bias_grad(self, g: GradOperand) -> Optional[torch.Tensor]:
+        # the dGELU pack finished it (f32 atomics): nothing is left to do after the GEMMs
+        return g.bias_grads[0] if g.bias_grads else None
 
     def saved(self, op: Packed) -> Tuple[torch.Tensor, ...]:
         # the bytes: different producers type the same pack as fp4 / e8m0 / uint8

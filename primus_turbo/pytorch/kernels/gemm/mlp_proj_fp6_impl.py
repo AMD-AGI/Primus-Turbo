@@ -50,23 +50,36 @@ so then the one pack comes back in fc2's slot and serves both weights.
 
 The bodies are plain functions (``_mlp_proj_fp6_fwd`` / ``_mlp_proj_fp6_bwd``) so that they are testable off-GPU with the
 packers and the GEMM stubbed; the custom ops are thin wrappers with fakes.
+
+The bodies are the halves of ``fp6_halves`` run on the A6W6 kernel set (``fp6_a6w6_kernel_set``, one set per linear: fc1, fc2
+and the attention half): fc1 is the producer, its GELU pending, and the consumer has two legs, the activation and ``o``, each
+with its own weight and its own GEMM (the segmented consumer: two partial outputs, summed by the caller). What stays here is
+what belongs to the op: the checks, the order the operands are packed in (both weights, ``o``, ``wo``; with
+``merged_act_pack`` ``o`` goes in the activation's launch), which of the two legs' output-gradient packs is shared, the custom
+ops with their fakes, and the flat tuples of tensors the forward saves and the backward hands back.
 """
 
 from typing import Optional, Tuple
 
 import torch
 
-from primus_turbo.pytorch.core.low_precision import MXFP6_TILE_SIZE, ScalingGranularity
-from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import gemm_fp6_impl
-from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import _empty, _fc1_bias_grad, _roles
+from primus_turbo.pytorch.core.low_precision import MXFP6_TILE_SIZE
+from primus_turbo.pytorch.kernels.gemm.fp6_a6w6_kernel_set import A6W6KernelSet, _roles
+from primus_turbo.pytorch.kernels.gemm.fp6_halves import (
+    ConsumerSaved,
+    ProducerSaved,
+    consume_bwd,
+    consume_fwd,
+    produce_bwd,
+    produce_fwd,
+)
+from primus_turbo.pytorch.kernels.gemm.fp6_kernel_set import ActKind, ActLeg, ActOperand, Packed
+from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import _empty
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     MXFP6_PAIR_LAYOUTS,
-    MXFP6Prologue,
     mxfp6_pack_sizes,
     mxfp6_pair_pack_error,
     quantize_mxfp6_dual,
-    quantize_mxfp6_fused_dual,
-    quantize_mxfp6_pair_dual,
     quantize_mxfp6_row,
 )
 
@@ -78,8 +91,6 @@ __all__ = [
     "mlp_proj_fp6_shape_error",
     "mlp_proj_fp6_shares_grad_pack",
 ]
-
-_MX = ScalingGranularity.MX_BLOCKWISE.value
 
 # what the forward returns after its two outputs when the backward is not wanted / what it saves: y1 (bf16), then the
 # column packs of the activation, o, w1, w2 and wo as (packed, scale) pairs (uint8); x's column pack is the caller's
@@ -195,59 +206,48 @@ def _mlp_proj_fp6_fwd(
     the two packs stay two (``o`` is packed in one direction)."""
     m, k = o.shape[0], w1.shape[1]
     f, h, ko = w1.shape[0], w2.shape[0], o.shape[1]
-    r1, r2, rp = _roles(fc1_layouts), _roles(fc2_layouts), _roles(proj_layouts)
-    out_dtype = torch.bfloat16  # the A6W6 GEMM writes bf16
     merged = merged_act_pack and want_grad
+    ks1 = A6W6KernelSet(fc1_layouts, m=m, n=f, k=k, default_backend=default_backend)
+    ks2 = A6W6KernelSet(fc2_layouts, m=m, n=h, k=f, default_backend=default_backend, merged_act_pack=merged)
+    ksp = A6W6KernelSet(proj_layouts, m=m, n=h, k=ko, default_backend=default_backend)
     if merged:
         problem = mlp_proj_fp6_pair_pack_error(m, f, ko, fc2_layouts, proj_layouts)
         if problem is not None:
             raise ValueError(f"mlp_proj_fp6: merged_act_pack is not available: {problem}")
 
-    if want_grad:
-        w1_row, w1_row_s, w1_col, w1_col_s = quantize_mxfp6_dual(w1, r1.b_k, r1.b_n)
-        w2_row, w2_row_s, w2_col, w2_col_s = quantize_mxfp6_dual(w2, r2.b_k, r2.b_n)
-        if not merged:
-            o_row, o_row_s, o_col, o_col_s = quantize_mxfp6_dual(o, rp.a_k, rp.a_m)
-        wo_row, wo_row_s, wo_col, wo_col_s = quantize_mxfp6_dual(wo, rp.b_k, rp.b_n)
-    else:
-        w1_row, w1_row_s = quantize_mxfp6_row(w1, r1.b_k)
-        w2_row, w2_row_s = quantize_mxfp6_row(w2, r2.b_k)
-        o_row, o_row_s = quantize_mxfp6_row(o, rp.a_k)
-        wo_row, wo_row_s = quantize_mxfp6_row(wo, rp.b_k)
+    # This recipe's launch order: both weights, then o (in its own launch, unless merged), then wo; x is packed by the caller.
+    x_op = ActOperand(Packed(x_row, x_row_s), None)
+    w1_op = ks1.pack_weight(w1, want_bwd=want_grad)
+    w2_op = ks2.pack_weight(w2, want_bwd=want_grad)
+    o_leg = ActLeg(o, ActKind.NONE, None)
+    if not merged:
+        (o_op,) = ksp.pack_act((o_leg,), joined=False, want_col=want_grad)
+        o_leg = o_leg._replace(ready=o_op)
+    wo_op = ksp.pack_weight(wo, want_bwd=want_grad)
 
-    y1 = gemm_fp6_impl(
-        x_row, x_row_s, w1_row, w1_row_s, m, f, k, out_dtype, _MX, None, r1.layouts[0], default_backend
+    act_leg, produced = produce_fwd(
+        ks1, x_op, w1_op, b1, act=ActKind.GELU_TANH, alone=True, n=f, k=k, want_grad=want_grad
     )
     if merged:
-        o_row, o_row_s, o_col, o_col_s, a_row, a_row_s, a_col, a_col_s = quantize_mxfp6_pair_dual(
-            o, y1, b1, r2.a_k, r2.a_m
-        )
-    else:
-        a_row, a_row_s, a_col, a_col_s, _ = quantize_mxfp6_fused_dual(
-            y1, None, b1, MXFP6Prologue.BIAS_GELU, False, r2.a_k, r2.a_m
-        )
-    out_m = gemm_fp6_impl(
-        a_row, a_row_s, w2_row, w2_row_s, m, h, f, out_dtype, _MX, None, r2.layouts[0], default_backend
+        # o and the activation in one launch (the pair packer), after fc1; one operand per leg
+        o_op, act_op = ks2.pack_act((o_leg, act_leg), joined=False, want_col=True)
+        o_leg, act_leg = o_leg._replace(ready=o_op), act_leg._replace(ready=act_op)
+    # the consumer's two legs, the activation first: fc2's GEMM, then the attention half's; the caller sums the two outputs
+    (out_m, out_o), consumed = consume_fwd(
+        (ks2, ksp), (act_leg, o_leg), (w2_op, wo_op), n=h, want_grad=want_grad
     )
-    out_o = gemm_fp6_impl(
-        o_row, o_row_s, wo_row, wo_row_s, m, h, ko, out_dtype, _MX, None, rp.layouts[0], default_backend
-    )
-    if not want_grad:
+    if consumed is None:
         return out_m, out_o, *_unsaved(o)
+    a_col, o_col = consumed.a_col
     return (
         out_m,
         out_o,
-        y1,
-        a_col,
-        a_col_s,
-        o_col,
-        o_col_s,
-        w1_col,
-        w1_col_s,
-        w2_col,
-        w2_col_s,
-        wo_col,
-        wo_col_s,
+        produced.pre,
+        *ks2.saved(a_col),
+        *ksp.saved(o_col),
+        *ks1.save_weight(w1, w1_op),
+        *ks2.save_weight(w2, w2_op),
+        *ksp.save_weight(wo, wo_op),
     )
 
 
@@ -288,70 +288,51 @@ def _mlp_proj_fp6_bwd(
     packed once when fc2 and the attention half read it in the same pack layouts and twice otherwise."""
     m, f = y1.shape
     h = grad_out.shape[1]
-    r1, r2, rp = _roles(fc1_layouts), _roles(fc2_layouts), _roles(proj_layouts)
     out_dtype = torch.bfloat16
+    ks1 = A6W6KernelSet(
+        fc1_layouts, m=m, n=f, k=k, default_backend=default_backend, triton_colsum=triton_colsum
+    )
+    ks2 = A6W6KernelSet(fc2_layouts, m=m, n=h, k=f, default_backend=default_backend)
+    ksp = A6W6KernelSet(proj_layouts, m=m, n=h, k=ko, default_backend=default_backend)
     shared = mlp_proj_fp6_shares_grad_pack(fc2_layouts, proj_layouts)
 
-    def wgrad(g_col, g_col_s, b_col, b_col_s, n, kk, layout, to_main_grad, send_packs):
-        """The weight gradient (or, to a buffer, none), and the packs when they are to be returned (each call
-        its own empty tensors: a custom op may not return one tensor twice)."""
-        grad = (
-            _empty(grad_out, out_dtype)
-            if to_main_grad
-            else gemm_fp6_impl(
-                g_col, g_col_s, b_col, b_col_s, n, kk, m, out_dtype, _MX, None, layout, default_backend
-            )
-        )
-        packs = (g_col, g_col_s) if send_packs else (_empty(grad_out), _empty(grad_out))
-        return grad, *packs
-
-    g2_row, g2_row_s, g2_col, g2_col_s = quantize_mxfp6_dual(grad_out, r2.g_n, r2.g_m)
-    if shared:
-        gp_row, gp_row_s, gp_col, gp_col_s = g2_row, g2_row_s, g2_col, g2_col_s
-    else:
-        gp_row, gp_row_s, gp_col, gp_col_s = quantize_mxfp6_dual(grad_out, rp.g_n, rp.g_m)
-
-    grad_act = gemm_fp6_impl(
-        g2_row, g2_row_s, w2_col, w2_col_s, m, f, h, out_dtype, _MX, None, r2.layouts[1], default_backend
-    )
-    grad_w2, g2_pack, g2_pack_s = wgrad(
-        g2_col,
-        g2_col_s,
-        a_col,
-        a_col_s,
-        h,
-        f,
-        r2.layouts[2],
-        w_2_to_main_grad,
-        w_2_to_main_grad or (w_o_to_main_grad and shared),
-    )
-    grad_o = gemm_fp6_impl(
-        gp_row, gp_row_s, wo_col, wo_col_s, m, ko, h, out_dtype, _MX, None, rp.layouts[1], default_backend
-    )
-    grad_wo, gp_pack, gp_pack_s = wgrad(
-        gp_col,
-        gp_col_s,
-        o_col,
-        o_col_s,
-        h,
-        ko,
-        rp.layouts[2],
-        w_o_to_main_grad,
-        w_o_to_main_grad and not shared,
+    # fc2 and the attention half: one pack of grad_out each (one for both when shared), then, per leg, the dgrad and the wgrad
+    (grad_act, grad_o), (grad_w2, grad_wo) = consume_bwd(
+        (ks2, ksp),
+        grad_out,
+        ConsumerSaved((ks2.restore((a_col, a_col_s)), ksp.restore((o_col, o_col_s)))),
+        ((w2_col, w2_col_s), (wo_col, wo_col_s)),
+        widths=(f, ko),
+        defer_wgrad=(w_2_to_main_grad, w_o_to_main_grad),
+        share_grad_pack=shared,
     )
     # gelu_tanh'(y1 + b1) * grad_act, packed without being assembled; the column sums are fc1's bias gradient
-    g1_row, g1_row_s, g1_col, g1_col_s, b1_partials = quantize_mxfp6_fused_dual(
-        y1, grad_act, b1, MXFP6Prologue.BIAS_GELU_BACKWARD, want_b1_grad, r1.g_n, r1.g_m
+    grad_x, grad_w1, grad_b1 = produce_bwd(
+        ks1,
+        grad_act,
+        ProducerSaved(y1, b1, ks1.restore((x_col, x_col_s))),
+        (w1_col, w1_col_s),
+        act=ActKind.GELU_TANH,
+        want_bias_grad=want_b1_grad,
+        defer_wgrad=w1_to_main_grad,
     )
-    grad_x = gemm_fp6_impl(
-        g1_row, g1_row_s, w1_col, w1_col_s, m, k, f, out_dtype, _MX, None, r1.layouts[1], default_backend
-    )
-    grad_w1, g1_pack, g1_pack_s = wgrad(
-        g1_col, g1_col_s, x_col, x_col_s, f, k, r1.layouts[2], w1_to_main_grad, w1_to_main_grad
-    )
-    grad_b1 = (
-        _fc1_bias_grad(b1_partials, out_dtype, triton_colsum) if want_b1_grad else _empty(grad_out, out_dtype)
-    )
+
+    def returned(grad, to_main_grad, packs):
+        """The weight gradient (or, to a buffer, none) and the packs its GEMM reads when they are to be returned (each call
+        its own empty tensors: a custom op may not return one tensor twice)."""
+        out = _empty(grad_out, out_dtype) if to_main_grad else grad
+        q, s = packs if packs is not None else (_empty(grad_out), _empty(grad_out))
+        return out, q, s
+
+    # A weight sent to a buffer comes back as the pack its GEMM reads. Shared: w_o's pack is w_2's, returned in fc2's slot (so
+    # the caller's w_o GEMM reads it from there); else each weight's own.
+    g2_packs = grad_w2 if w_2_to_main_grad else (grad_wo if w_o_to_main_grad and shared else None)
+    gp_packs = grad_wo if w_o_to_main_grad and not shared else None
+    g1_packs = grad_w1 if w1_to_main_grad else None
+    grad_w2, g2_pack, g2_pack_s = returned(grad_w2, w_2_to_main_grad, g2_packs)
+    grad_wo, gp_pack, gp_pack_s = returned(grad_wo, w_o_to_main_grad, gp_packs)
+    grad_w1, g1_pack, g1_pack_s = returned(grad_w1, w1_to_main_grad, g1_packs)
+    grad_b1 = grad_b1 if want_b1_grad else _empty(grad_out, out_dtype)
     return (
         grad_x,
         grad_w1,

@@ -43,6 +43,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
 )
 from primus_turbo.pytorch.core.utils import is_gfx950
+from primus_turbo.pytorch.kernels.gemm import fp6_a6w6_kernel_set as a6w6set
 from primus_turbo.pytorch.kernels.gemm import mlp_fp6_impl as impl
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     Mxfp6Plan,
@@ -234,7 +235,7 @@ def _install(monkeypatch, real: bool) -> _Stubs:
     stubs = _Stubs(real)
     for module, names in (
         (
-            impl,
+            a6w6set,
             (
                 "quantize_mxfp6_dual",
                 "quantize_mxfp6_row",
@@ -415,7 +416,7 @@ def test_helper_plan_is_the_linear_plan():
 def test_roles_reject_malformed_layouts():
     for bad in ("aiter", "aiter,aiter", "aiter,aiter,aiter,aiter", "aiter,aiter,nope", ""):
         with pytest.raises(ValueError, match="fwd,dgrad,wgrad"):
-            impl._roles(bad)
+            a6w6set._roles(bad)
     assert impl.join_mlp_fp6_layouts(_plan("aiter", "fp4", "tilescale")) == "aiter,fp4,tilescale"
 
 
@@ -1322,7 +1323,7 @@ def strict_dispatch(monkeypatch):
 def _spy_the_gemms(monkeypatch):
     """Call-through spies on the two GEMM entries the op calls: ``(entry, (m, n, k), layout, default_backend)``."""
     log = []
-    real, real_out = impl.gemm_fp6_impl, impl.gemm_fp6_out_impl
+    real, real_out = a6w6set.gemm_fp6_impl, a6w6set.gemm_fp6_out_impl
 
     def gemm(
         a, a_s, b, b_s, m, n, k, out_dtype, granularity, bias=None, layout="aiter", default_backend=None
@@ -1350,8 +1351,8 @@ def _spy_the_gemms(monkeypatch):
             a, a_s, b, b_s, out, m, n, k, granularity, bias, record_ownership, layout, default_backend
         )
 
-    monkeypatch.setattr(impl, "gemm_fp6_impl", gemm)
-    monkeypatch.setattr(impl, "gemm_fp6_out_impl", out_gemm)
+    monkeypatch.setattr(a6w6set, "gemm_fp6_impl", gemm)
+    monkeypatch.setattr(a6w6set, "gemm_fp6_out_impl", out_gemm)
     return log
 
 

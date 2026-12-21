@@ -71,6 +71,7 @@ class _Stub:
             segmented_legs=False,
             two_source_grad_pack=False,
             epilogue_act=True,
+            wgrad_into=False,
         )
         flags.update(caps)
         self.caps = Caps(**flags)
@@ -109,7 +110,9 @@ class _Stub:
         return self._rec("fprop", ret, a=a, w=w, n=n, k=k, bias=bias, act=act, alone=alone)
 
     def pack_grad(self, legs, *, want_bias_grad):
-        finished = tuple(_t(leg.grad.shape[1]) for leg in legs if leg.kind is not NONE)
+        finished = (
+            tuple(_t(leg.grad.shape[1]) for leg in legs if leg.kind is not NONE) if want_bias_grad else ()
+        )
         return self._rec(
             "pack_grad", GradOperand(_p(), _p(), finished), legs=tuple(legs), want_bias_grad=want_bias_grad
         )
@@ -117,8 +120,12 @@ class _Stub:
     def dgrad(self, g_row, w_bwd):
         return self._rec("dgrad", _t(M, 3 * K), g_row=g_row, w_bwd=w_bwd)
 
-    def wgrad(self, g_col, a_col):
-        return self._rec("wgrad", _t(F, K), g_col=g_col, a_col=a_col)
+    def wgrad(self, g_col, a_col, *, into=None, overwrite=None):
+        extra = {} if into is None else dict(into=into, overwrite=overwrite)
+        return self._rec("wgrad", None if into is not None else _t(F, K), g_col=g_col, a_col=a_col, **extra)
+
+    def finish_bias_grad(self, g):
+        return self._rec("finish_bias_grad", g.bias_grads[0] if g.bias_grads else None, g=g)
 
     def saved(self, op):
         return (op.q, op.s)
@@ -153,10 +160,17 @@ def test_produce_fwd_runs_the_gemm_on_the_packed_operands_and_hands_back_the_ker
         assert saved is None
 
 
-def test_produce_fwd_needs_the_column_operand_of_x_for_a_gradient():
+def test_produce_fwd_takes_an_input_whose_column_operand_the_caller_keeps_and_the_backward_needs_it():
+    """An op whose input is packed outside of it (the caller owns the column operand) hands ``produce_bwd`` the operand itself:
+    the forward does not need it, the backward refuses to run without one before any primitive does."""
+    ks = _Stub()
+    _, saved = halves.produce_fwd(
+        ks, _x(col=False), _w(F), None, act=GELU, alone=True, n=F, k=K, want_grad=True
+    )
+    assert saved.x_col is None
     ks = _Stub()
     with pytest.raises(ValueError, match="column operand"):
-        halves.produce_fwd(ks, _x(col=False), _w(F), None, act=GELU, alone=True, n=F, k=K, want_grad=True)
+        halves.produce_bwd(ks, _t(M, F), saved, (_t(F, K),), act=GELU)
     assert ks.calls == []
 
 
@@ -263,6 +277,111 @@ def test_consume_bwd_of_one_leg_returns_the_input_gradient_itself():
     assert g_leg is ks.out[2]
 
 
+def test_consume_bwd_of_one_leg_can_defer_the_weight_gradient():
+    ks = _Stub()
+    (g_leg,), dw = halves.consume_bwd(
+        ks, _t(M, H), halves.ConsumerSaved(_p()), (_t(H, F),), widths=(F,), defer_wgrad=True
+    )
+    assert ks.names == ["pack_grad", "weight_bwd", "dgrad"] and dw is ks.out[0].col and g_leg is ks.out[2]
+
+
+# ── a consumer with a weight per leg (segmented) ─────────────────────────────────────────────────────────────
+
+
+def test_consume_fwd_with_a_weight_per_leg_is_one_operand_and_one_gemm_per_leg_and_one_output_each():
+    plain, gelu = _Stub(joined_legs=False, segmented_legs=True), _Stub(joined_legs=False, segmented_legs=True)
+    o, act = ActLeg(_t(M, K), NONE, None), ActLeg(_t(M, F), GELU, _t(F))
+    w_o, w_m = _w(H), _w(H)
+    outs, saved = halves.consume_fwd((gelu, plain), (act, o), (w_m, w_o), n=H, want_grad=True)
+    # each leg is packed by its own set, in leg order, then one GEMM per leg in leg order, each on its own weight
+    assert gelu.names == ["pack_act", "fprop"] and plain.names == ["pack_act", "fprop"]
+    assert gelu.args("pack_act")["legs"] == (act,) and plain.args("pack_act")["legs"] == (o,)
+    assert gelu.args("pack_act")["joined"] is False and gelu.args("pack_act")["want_col"] is True
+    assert (gelu.args("fprop")["k"], plain.args("fprop")["k"]) == (F, K)
+    assert gelu.args("fprop")["w"] is w_m.fwd and plain.args("fprop")["w"] is w_o.fwd
+    assert gelu.args("fprop")["bias"] is None and plain.args("fprop")["bias"] is None
+    assert outs == (gelu.out[1].out, plain.out[1].out)
+    assert saved.a_col == (gelu.out[0][0].col, plain.out[0][0].col)
+
+
+def test_consume_fwd_with_a_weight_per_leg_packs_the_legs_that_are_not_ready_before_the_first_gemm():
+    first, second = (
+        _Stub(joined_legs=False, segmented_legs=True),
+        _Stub(joined_legs=False, segmented_legs=True),
+    )
+    ready = ActOperand(_p(), _p())
+    legs = (ActLeg(_t(M, F), GELU, None), ActLeg(_t(M, K), NONE, None, ready))
+    outs, saved = halves.consume_fwd((first, second), legs, (_w(H), _w(H)), n=H, want_grad=False)
+    assert first.names == ["pack_act", "fprop"] and second.names == [
+        "fprop"
+    ]  # the ready leg is used as it is
+    assert second.args("fprop")["a"] is ready.row and saved is None and len(outs) == 2
+
+
+def test_consume_fwd_with_a_weight_per_leg_checks_before_any_primitive_runs():
+    ks = _Stub(joined_legs=False, segmented_legs=False)
+    legs = (ActLeg(_t(M, F), GELU, None), ActLeg(_t(M, K), NONE, None))
+    with pytest.raises(NotImplementedError, match="STUB kernel set has no segmented_legs"):
+        halves.consume_fwd(ks, legs, (_w(H), _w(H)), n=H, want_grad=True)
+    ks = _Stub(segmented_legs=True)
+    with pytest.raises(ValueError, match="needs 2 weights"):
+        halves.consume_fwd(ks, legs, (_w(H),), n=H, want_grad=True)
+    with pytest.raises(ValueError, match="bias to their sum"):
+        halves.consume_fwd(ks, legs, (_w(H), _w(H)), n=H, bias=_t(H), want_grad=True)
+    with pytest.raises(ValueError, match="one kernel set or 2"):
+        halves.consume_fwd((ks,), legs, (_w(H), _w(H)), n=H, want_grad=True)
+    assert ks.calls == []
+
+
+@pytest.mark.parametrize("share", [False, True])
+def test_consume_bwd_of_segmented_legs_is_one_pack_dgrad_and_wgrad_per_leg(share):
+    first, second = _Stub(segmented_legs=True), _Stub(segmented_legs=True)
+    g = _t(M, H)
+    saved = halves.ConsumerSaved((_p(), _p()))
+    ws = ((_t(H, F),), (_t(H, K),))
+    (g_act, g_o), (dw_act, dw_o) = halves.consume_bwd(
+        (first, second), g, saved, ws, widths=(F, K), share_grad_pack=share
+    )
+    assert first.names == ["pack_grad", "weight_bwd", "dgrad", "wgrad"]
+    # shared: the second leg uses the first leg's pack of the gradient (it reads it in the same layouts)
+    assert second.names == (
+        ["weight_bwd", "dgrad", "wgrad"] if share else ["pack_grad", "weight_bwd", "dgrad", "wgrad"]
+    )
+    pack = first.out[0]
+    g2 = pack if share else second.out[0]
+    assert first.args("wgrad") == dict(g_col=pack.col, a_col=saved.a_col[0])
+    assert second.args("wgrad")["g_col"] is g2.col and second.args("wgrad")["a_col"] is saved.a_col[1]
+    assert first.args("weight_bwd") == dict(saved=ws[0]) and second.args("weight_bwd") == dict(saved=ws[1])
+    assert second.args("dgrad")["g_row"] is g2.row
+    assert (
+        g_act is first.out[2] and g_o is second.out[1 if share else 2]
+    )  # one gradient per leg, not views of one
+    assert dw_act is first.out[3] and dw_o is second.out[2 if share else 3]
+
+
+def test_consume_bwd_of_segmented_legs_defers_the_weight_gradients_it_is_told_to():
+    first, second = _Stub(segmented_legs=True), _Stub(segmented_legs=True)
+    _, (dw_act, dw_o) = halves.consume_bwd(
+        (first, second),
+        _t(M, H),
+        halves.ConsumerSaved((_p(), _p())),
+        ((_t(H, F),), (_t(H, K),)),
+        widths=(F, K),
+        defer_wgrad=(True, False),
+    )
+    assert first.names == ["pack_grad", "weight_bwd", "dgrad"] and dw_act is first.out[0].col
+    assert second.names[-1] == "wgrad" and dw_o is second.out[3]
+    with pytest.raises(ValueError, match="one flag per leg"):
+        halves.consume_bwd(
+            (first, second),
+            _t(M, H),
+            halves.ConsumerSaved((_p(), _p())),
+            ((_t(H, F),), (_t(H, K),)),
+            widths=(F, K),
+            defer_wgrad=(True,),
+        )
+
+
 # ── the producer's backward ──────────────────────────────────────────────────────────────────────────────────
 
 
@@ -271,13 +390,37 @@ def test_produce_bwd_applies_the_derivative_in_the_pack_of_what_the_forward_save
     pre, pre_bias, x_col = _t(M, F), _t(F), _p()
     grad_act, w = _t(M, F), (_t(F, K),)
     dx, dw, db = halves.produce_bwd(ks, grad_act, halves.ProducerSaved(pre, pre_bias, x_col), w, act=GELU)
-    assert ks.names == ["pack_grad", "weight_bwd", "dgrad", "wgrad"]
+    # the bias gradient is finished after the GEMMs: the sum the packer's partials need runs where the op always ran it
+    assert ks.names == ["pack_grad", "weight_bwd", "dgrad", "wgrad", "finish_bias_grad"]
     leg = ks.args("pack_grad")["legs"][0]
     assert leg.grad is grad_act and leg.kind is GELU and leg.pre is pre and leg.bias is pre_bias
     assert ks.args("pack_grad")["want_bias_grad"] is True
     assert ks.args("weight_bwd") == dict(saved=w)
     assert ks.args("wgrad")["a_col"] is x_col
+    assert ks.args("finish_bias_grad") == dict(g=ks.out[0])
     assert dx is ks.out[2] and dw is ks.out[3] and db is ks.out[0].bias_grads[0]
+
+
+def test_produce_bwd_can_leave_the_bias_gradient_out_and_defer_the_weight_gradient():
+    ks = _Stub()
+    x_col = _p()
+    dx, dw, db = halves.produce_bwd(
+        ks,
+        _t(M, F),
+        halves.ProducerSaved(_t(M, F), _t(F), x_col),
+        (_t(F, K),),
+        act=GELU,
+        want_bias_grad=False,
+        defer_wgrad=True,
+    )
+    assert ks.names == [
+        "pack_grad",
+        "weight_bwd",
+        "dgrad",
+        "finish_bias_grad",
+    ]  # no wgrad: the caller runs it
+    assert ks.args("pack_grad")["want_bias_grad"] is False
+    assert dw is ks.out[0].col and db is None
 
 
 def test_produce_bwd_of_a_plain_leg_differentiates_nothing():
@@ -342,12 +485,36 @@ def test_the_mlp_backward_runs_fc2_then_the_activation_and_fc1():
     saved = halves.MlpSaved(halves.ProducerSaved(_t(M, F), None, _p()), halves.ConsumerSaved(_p()))
     g = _t(M, H)
     dx, dw1, db1, dw2 = halves.compose_mlp_bwd(ks, g, saved, w1, w2)
-    assert ks.names == ["pack_grad", "weight_bwd", "dgrad", "wgrad"] * 2
+    assert ks.names == ["pack_grad", "weight_bwd", "dgrad", "wgrad"] * 2 + ["finish_bias_grad"]
     first, second = (c[1] for c in ks.calls if c[0] == "pack_grad")
     assert first["legs"][0].grad is g and first["legs"][0].kind is NONE
     assert second["legs"][0].kind is GELU and second["legs"][0].grad is ks.out[2]  # fc2's input gradient
     assert [c[1]["saved"] for c in ks.calls if c[0] == "weight_bwd"] == [w2, w1]
     assert dw2 is ks.out[3] and dx is ks.out[6] and dw1 is ks.out[7] and db1 is ks.out[4].bias_grads[0]
+
+
+def test_the_mlp_composition_runs_fc2_on_the_consumers_kernel_set():
+    """A recipe whose sets are per linear hands the producer's set to fc1 and the consumer's to fc2, forward and backward."""
+    fc1, fc2 = _Stub(), _Stub()
+    out, saved = halves.compose_mlp_fwd(
+        fc1, _x(), _w(F), _w(H), _t(F), k=K, f=F, h=H, want_grad=True, consumer_ks=fc2
+    )
+    assert fc1.names == ["fprop"] and fc2.names == ["pack_act", "fprop"]
+    assert fc2.args("pack_act")["legs"] == (fc1.out[0].leg,)
+    g = _t(M, H)
+    halves.compose_mlp_bwd(
+        fc1,
+        g,
+        saved,
+        (_t(F, K),),
+        (_t(H, F),),
+        consumer_ks=fc2,
+        want_bias_grad=False,
+        defer_wgrad=(False, True),
+    )
+    assert fc2.names[2:] == ["pack_grad", "weight_bwd", "dgrad"]  # fc2's wgrad is the caller's
+    assert fc1.names[1:] == ["pack_grad", "weight_bwd", "dgrad", "wgrad", "finish_bias_grad"]
+    assert fc1.args("pack_grad")["want_bias_grad"] is False
 
 
 # ── the interface ────────────────────────────────────────────────────────────────────────────────────────────
@@ -375,7 +542,7 @@ def test_the_halves_and_the_interface_name_no_recipe():
                 assert not any(word in name.lower() for word in words), (module.__name__, node.lineno, name)
 
 
-def test_the_interface_has_the_six_role_primitives_and_the_two_boundary_pairs():
+def test_the_interface_has_the_role_primitives_and_the_boundary_pairs():
     primitives = {
         "pack_act",
         "pack_weight",
@@ -387,6 +554,7 @@ def test_the_interface_has_the_six_role_primitives_and_the_two_boundary_pairs():
         "restore",
         "save_weight",
         "weight_bwd",
+        "finish_bias_grad",
     }
     assert primitives <= {n for n, _ in inspect.getmembers(interface.KernelSet) if not n.startswith("_")}
     assert {f.name for f in dataclasses.fields(Caps)} == {
@@ -396,6 +564,7 @@ def test_the_interface_has_the_six_role_primitives_and_the_two_boundary_pairs():
         "segmented_legs",
         "two_source_grad_pack",
         "epilogue_act",
+        "wgrad_into",
     }
 
 

@@ -775,7 +775,7 @@ def test_gpu_mlp_proj_fp6_merged_act_pack_and_colsum_on_the_gathered_weights(mon
     """``merged_act_pack`` and ``triton_colsum`` reach ``mlp_proj_fp6`` through the weight tensor's dispatch: the pair packer
     runs (once per call) on the gathered weights, and the output and the gradients are bitwise those of the bf16 weights with
     the same two options."""
-    from primus_turbo.pytorch.kernels.gemm import mlp_proj_fp6_impl as proj_impl
+    from primus_turbo.pytorch.kernels.gemm import fp6_a6w6_kernel_set as a6w6set
     from primus_turbo.pytorch.ops import mlp_proj_fp6
 
     config = _config()
@@ -784,9 +784,9 @@ def test_gpu_mlp_proj_fp6_merged_act_pack_and_colsum_on_the_gathered_weights(mon
     b1 = _bf16_weight(1, f, seed=4).view(-1)
     x, o = _bf16_weight(4096, k, seed=5), _bf16_weight(4096, ko, seed=6)
     pair_calls = []
-    real_pair = proj_impl.quantize_mxfp6_pair_dual
+    real_pair = a6w6set.quantize_mxfp6_pair_dual
     monkeypatch.setattr(
-        proj_impl, "quantize_mxfp6_pair_dual", lambda *a, **kw: pair_calls.append(1) or real_pair(*a, **kw)
+        a6w6set, "quantize_mxfp6_pair_dual", lambda *a, **kw: pair_calls.append(1) or real_pair(*a, **kw)
     )
     results = []
     for gathered in (False, True):
