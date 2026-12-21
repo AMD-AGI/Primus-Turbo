@@ -993,10 +993,18 @@ def test_no_public_gemm_a6w4_no_public_h16_quantizer_and_no_flux_name():
     assert not hasattr(torch.ops.primus_turbo, "gemm_a6w4_fwd_impl")
     assert not hasattr(torch.ops.primus_turbo, "quantize_mxfp4_h16_impl")
     assert [n for n in impl.__all__ if "flux" in n.lower()] == []
-    # the A6W4 ops this change adds, and no other; the H16 ops of other branches (the tensorwise FP8 + MXFP4 ones) have no
-    # "a6w4" in their names and are not this test's to list, so a registered H16 quantizer is guarded by name above
+    # the A6W4 ops: gemm_fp6's two, mlp_fp6's two (test_mlp_fp6_a6w4.py) and mlp_proj_fp6's two (test_mlp_proj_fp6_a6w4.py), and no
+    # other; the H16 ops of other branches (the tensorwise FP8 + MXFP4 ones) have no "a6w4" in their names and are not this test's to
+    # list, so a registered H16 quantizer is guarded by name above
     registered = [n for n in dir(torch.ops.primus_turbo) if "a6w4" in n]
-    assert sorted(registered) == ["gemm_fp6_a6w4_bwd_impl", "gemm_fp6_a6w4_fwd_impl"], registered
+    assert sorted(registered) == [
+        "gemm_fp6_a6w4_bwd_impl",
+        "gemm_fp6_a6w4_fwd_impl",
+        "mlp_fp6_a6w4_bwd_impl",
+        "mlp_fp6_a6w4_fwd_impl",
+        "mlp_proj_fp6_a6w4_bwd_impl",
+        "mlp_proj_fp6_a6w4_fwd_impl",
+    ], registered
 
 
 # ── GPU (gfx950) ─────────────────────────────────────────────────────────────────────────────────────────────
