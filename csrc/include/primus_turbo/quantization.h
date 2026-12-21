@@ -336,6 +336,19 @@ void quantize_mxfp6_impl(const DType *input, uint8_t *row_packed, uint8_t *row_s
                          const MXFP6PackLayout row_layout = MXFP6PackLayout::Aiter,
                          const MXFP6PackLayout col_layout = MXFP6PackLayout::Aiter);
 
+// The dual pack of a [M, N] input, with the forward direction's MXFP6 code planes and every
+// other output in buffers of the caller's, as slices of larger plane buffers: row_c0 (M * N / 2
+// bytes of the C0 plane of an [M, N] role-B operand) and row_c1 (M * N / 4 bytes of its C1
+// plane) rather than one [C0, C1] blob. row_layout is the MXFP6 role-B layout (TilescaleB). Bytes
+// are those of quantize_mxfp6_impl(Dual) on the same input and layouts, where M is a multiple of
+// 256 (no padded rows), which makes the bytes of rows [r0, r1) of a weight at a 256-row cut those
+// of the same rows packed alone (the planes of the range-closed pre-quantized gather).
+template <typename DType>
+void quantize_mxfp6_planes_impl(const DType *input, uint8_t *row_c0, uint8_t *row_c1,
+                                uint8_t *row_scale, uint8_t *col_packed, uint8_t *col_scale,
+                                const int M, const int N, hipStream_t stream,
+                                const MXFP6PackLayout row_layout, const MXFP6PackLayout col_layout);
+
 // Elementwise function applied to the input while the packer stages it, so the tensor it
 // produces never reaches HBM. The result is rounded to the input dtype before packing.
 enum class MXFP6Prologue {
