@@ -358,6 +358,15 @@ class A6W4GemmFunction(torch.autograd.Function):
         )
 
 
+def _refuse_a6w4_main_grad(fuse_bgrad_accum_pattern: Optional[str]) -> None:
+    """The A6W4 forward returns its weight gradient; it has no main_grad accumulation."""
+    if fuse_bgrad_accum_pattern is not None:
+        raise ValueError(
+            f"fuse_bgrad_accum_pattern={fuse_bgrad_accum_pattern!r} is not supported by the A6W4 forward "
+            "(Float6QuantConfig fprop_weight_format=E2M1_X2): its weight gradient is returned, not accumulated into main_grad."
+        )
+
+
 def _gemm_fp6_a6w4(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -377,11 +386,7 @@ def _gemm_fp6_a6w4(
             "the A6W4 forward (Float6QuantConfig fprop_weight_format=E2M1_X2) takes a [M, K] by a [N, K] weight: "
             f"needs trans_a=False and trans_b=True, got trans_a={trans_a}, trans_b={trans_b}."
         )
-    if fuse_bgrad_accum_pattern is not None:
-        raise ValueError(
-            f"fuse_bgrad_accum_pattern={fuse_bgrad_accum_pattern!r} is not supported by the A6W4 forward "
-            "(Float6QuantConfig fprop_weight_format=E2M1_X2): its weight gradient is returned, not accumulated into main_grad."
-        )
+    _refuse_a6w4_main_grad(fuse_bgrad_accum_pattern)
     # gfx950 only (the FlyDSL A6W4 GEMM and packers); the A6W6 packer and aiter's a6w6 are not needed.
     if not is_gfx950_device(a.device):
         raise RuntimeError(
@@ -491,6 +496,8 @@ def gemm_fp6(
         out_dtype = torch.bfloat16
     if out_dtype != torch.bfloat16:
         raise ValueError(f"MXFP6 GEMM only supports a bf16 output, got {out_dtype}.")
+    if a6w4:  # before main_grad is claimed: the refusal names the A6W4 forward, not a main_grad error
+        _refuse_a6w4_main_grad(fuse_bgrad_accum_pattern)
     claimed = []
     if wgrad_overwrite is not None:
         if not isinstance(wgrad_overwrite, bool):
