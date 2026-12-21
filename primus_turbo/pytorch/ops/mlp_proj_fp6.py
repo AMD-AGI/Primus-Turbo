@@ -29,27 +29,48 @@ Where it differs from ``gemm_fp6`` -> bias -> GELU -> cat -> ``gemm_fp6``:
   gradient, bit for bit), so neither a copy of a weight half nor a concatenation of gradients is needed;
 * ``b_out`` is added to the result outside the autograd function (as ``gemm_fp6``'s callers add a linear's bias), so
   a compiler keeps fusing it with the consumer of the output.
+
+Gradient accumulation into ``main_grad``: with ``fuse_bgrad_accum_pattern="megatron"`` the gradients of ``w1``,
+``w_o``, ``w_2`` and ``b1`` (each that requires one) are written into the parameter's ``main_grad`` -- the buffer a
+framework such as Megatron accumulates into, usually a view of one flat gradient buffer -- instead of being returned, and
+autograd gets a placeholder for each. This is ``mlp_fp6``'s path (``ops/mlp_fp6.py`` has the full account: the
+accumulate and overwrite modes, ``wgrad_overwrite``, ``bgrad_into_main_grad``, the claim) with the attention half's
+weight added; ``wgrad_overwrite`` is ``(w1, b1, w_o, w_2)``. ``x``'s and ``o``'s gradients are returned as usual, and
+so is ``b_out``'s (the gradient of the add outside the function). The backward op returns the packs the wgrad GEMMs
+read instead of the weight gradients, and one ``mxfp6_wgrad_into_`` call per weight writes each (one mutated
+buffer per op, so that a compiler reinplaces each without cloning the flat buffer), ``mlp_fp6_bgrad_into_`` writes ``b1``'s.
 """
 
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 
+from primus_turbo.common import envs
 from primus_turbo.pytorch.core.low_precision import (
     Float6QuantConfig,
     ScalingGranularity,
 )
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import mxfp6_linear_plan
-from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import join_mlp_fp6_layouts
+from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import (
+    join_mlp_fp6_layouts,
+    mlp_fp6_bgrad_into_,
+    mxfp6_wgrad_into_,
+)
 from primus_turbo.pytorch.kernels.gemm.mlp_proj_fp6_impl import (
     mlp_proj_fp6_bwd_impl,
     mlp_proj_fp6_fwd_impl,
     mlp_proj_fp6_pack_x,
     mlp_proj_fp6_pair_pack_error,
     mlp_proj_fp6_shape_error,
+    mlp_proj_fp6_shares_grad_pack,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     check_mxfp6_support,
+)
+from primus_turbo.pytorch.ops.utils import (
+    _main_grad_placeholder,
+    _release_main_grad_claims,
+    _setup_fused_grad_accum,
 )
 
 __all__ = ["mlp_proj_fp6"]
@@ -60,7 +81,13 @@ class FP6MLPProjMXFunction(torch.autograd.Function):
     sum is the function's one output, so its gradient is both halves' output gradient. ``x`` is packed here, not inside
     the op (``mlp_proj_fp6_pack_x``), so that a compiler can share the pack with another linear of ``x``. Saves ``y1``
     (fc1's output, no bias) and the packs the backward GEMMs read; backward returns all of ``x``, ``w1``, ``b1``, ``o``,
-    ``w_o`` and ``w_2``'s gradients (the GEMMs for a gradient nothing asks for still run)."""
+    ``w_o`` and ``w_2``'s gradients (the GEMMs for a gradient nothing asks for still run).
+
+    With ``fuse_bgrad_accum_pattern="megatron"`` the gradient of each of ``w1``, ``w_o``, ``w_2`` and ``b1`` that
+    requires one goes to its ``main_grad`` and autograd gets a placeholder for it (module docstring); with
+    ``bgrad_into_main_grad=False`` ``b1``'s is returned as usual instead. The weights are then saved for backward to
+    reach their ``main_grad``: that is a view of a shared gradient buffer, and saving the view itself would trip the
+    version check when another view accumulates."""
 
     @staticmethod
     def forward(
@@ -77,6 +104,9 @@ class FP6MLPProjMXFunction(torch.autograd.Function):
         default_backend: Optional[int],
         merged_act_pack: bool,
         triton_colsum: bool = False,
+        fuse_bgrad_accum_pattern: Optional[str] = None,
+        wgrad_overwrite: Optional[Tuple[bool, bool, bool, bool]] = None,
+        bgrad_into_main_grad: bool = True,
     ):
         x_row, x_row_s, x_col, x_col_s = mlp_proj_fp6_pack_x(x, fc1_layouts, True)
         out_m, out_o, y1, *saved = mlp_proj_fp6_fwd_impl(
@@ -94,21 +124,62 @@ class FP6MLPProjMXFunction(torch.autograd.Function):
             default_backend,
             merged_act_pack,
         )
-        ctx.save_for_backward(y1, x_col, x_col_s, *saved, b1)
+        fuse = fuse_bgrad_accum_pattern is not None
+        ctx.fuse_w1 = fuse and w1.requires_grad
+        ctx.fuse_w_o = fuse and w_o.requires_grad
+        ctx.fuse_w_2 = fuse and w_2.requires_grad
+        ctx.fuse_b1 = fuse and bgrad_into_main_grad and b1 is not None and b1.requires_grad
+        ctx.save_for_backward(
+            y1,
+            x_col,
+            x_col_s,
+            *saved,
+            b1,
+            w1 if ctx.fuse_w1 else None,
+            w_o if ctx.fuse_w_o else None,
+            w_2 if ctx.fuse_w_2 else None,
+        )
         ctx.layouts = (fc1_layouts, fc2_layouts, proj_layouts)
         ctx.k, ctx.ko = x.shape[1], o.shape[1]  # the blobs carry no shape
         ctx.default_backend = default_backend
         ctx.triton_colsum = triton_colsum
+        ctx.wgrad_overwrite = wgrad_overwrite
         return out_m + out_o
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        y1, x_col, x_col_s, *saved, b1 = ctx.saved_tensors
+        y1, x_col, x_col_s, *saved, b1, w1, w_o, w_2 = ctx.saved_tensors
         fc1_layouts, fc2_layouts, proj_layouts = ctx.layouts
         if grad_out.dtype != torch.bfloat16:
             grad_out = grad_out.to(torch.bfloat16)
         want_b1_grad = b1 is not None and ctx.needs_input_grad[2]
-        grad_x, grad_w1, grad_b1, grad_o, grad_w_o, grad_w_2 = mlp_proj_fp6_bwd_impl(
+        # The buffers the gradients go to (None: returned), and per buffer whether the store replaces it (beta = 0)
+        w1_main_grad = w1.main_grad if ctx.fuse_w1 else None
+        w_o_main_grad = w_o.main_grad if ctx.fuse_w_o else None
+        w_2_main_grad = w_2.main_grad if ctx.fuse_w_2 else None
+        b1_main_grad = b1.main_grad if ctx.fuse_b1 and want_b1_grad else None
+        # No tuple: the switch decides, and with it on the op body asks each buffer (None) at runtime
+        if ctx.wgrad_overwrite is None:
+            w1_overwrite = b1_overwrite = w_o_overwrite = w_2_overwrite = (
+                None if envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT else False
+            )
+        else:  # the caller decided (mlp_proj_fp6 checked it against the buffers)
+            w1_overwrite, b1_overwrite, w_o_overwrite, w_2_overwrite = ctx.wgrad_overwrite
+        a_col, a_col_s, o_col, o_col_s = saved[:4]
+        (
+            grad_x,
+            grad_w1,
+            grad_b1,
+            grad_o,
+            grad_w_o,
+            grad_w_2,
+            g1_col,
+            g1_col_s,
+            gp_col,
+            gp_col_s,
+            g2_col,
+            g2_col_s,
+        ) = mlp_proj_fp6_bwd_impl(
             grad_out.contiguous(),
             y1,
             x_col,
@@ -123,7 +194,68 @@ class FP6MLPProjMXFunction(torch.autograd.Function):
             want_b1_grad,
             ctx.default_backend,
             ctx.triton_colsum,
+            w1_main_grad is not None,
+            w_o_main_grad is not None,
+            w_2_main_grad is not None,
         )
+        if mlp_proj_fp6_shares_grad_pack(fc2_layouts, proj_layouts):
+            gp_col, gp_col_s = g2_col, g2_col_s  # one pack of grad_out, returned in fc2's slot
+        # One op per buffer: the buffers are views of one gradient buffer, and the compiler clones the storage of
+        # every mutated argument of an op after the first on a storage (mlp_fp6_impl module docstring)
+        m, f, h = grad_out.shape[0], y1.shape[1], grad_out.shape[1]
+        if w_2_main_grad is not None:
+            mxfp6_wgrad_into_(
+                g2_col,
+                g2_col_s,
+                a_col,
+                a_col_s,
+                w_2_main_grad,
+                h,
+                f,
+                m,
+                fc2_layouts.split(",")[2],
+                ctx.default_backend,
+                w_2_overwrite,
+            )
+        if w_o_main_grad is not None:
+            mxfp6_wgrad_into_(
+                gp_col,
+                gp_col_s,
+                o_col,
+                o_col_s,
+                w_o_main_grad,
+                h,
+                ctx.ko,
+                m,
+                proj_layouts.split(",")[2],
+                ctx.default_backend,
+                w_o_overwrite,
+            )
+        if w1_main_grad is not None:
+            mxfp6_wgrad_into_(
+                g1_col,
+                g1_col_s,
+                x_col,
+                x_col_s,
+                w1_main_grad,
+                f,
+                ctx.k,
+                m,
+                fc1_layouts.split(",")[2],
+                ctx.default_backend,
+                w1_overwrite,
+            )
+        if b1_main_grad is not None:
+            mlp_fp6_bgrad_into_(grad_b1, b1_main_grad, b1_overwrite)
+        # A parameter whose gradient went to main_grad still gets one, which Megatron's hook drops unread
+        if w1_main_grad is not None:
+            grad_w1 = _main_grad_placeholder(w1)
+        if w_o_main_grad is not None:
+            grad_w_o = _main_grad_placeholder(w_o)
+        if w_2_main_grad is not None:
+            grad_w_2 = _main_grad_placeholder(w_2)
+        if b1_main_grad is not None:
+            grad_b1 = _main_grad_placeholder(b1)
         return (
             grad_x,
             grad_w1,
@@ -137,7 +269,125 @@ class FP6MLPProjMXFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            None,
+            None,
         )
+
+
+def _claim_main_grads(
+    w1, b1, w_o, w_2, fuse_bgrad_accum_pattern: Optional[str], claim_b1: bool = True
+) -> list:
+    """For ``fuse_bgrad_accum_pattern="megatron"``: check that each of ``w1``, ``b1``, ``w_o`` and ``w_2`` that requires
+    a gradient carries a ``main_grad`` of its own shape on its own device (``_setup_fused_grad_accum``, the check
+    ``gemm_fp6`` makes) and mark it ``grad_added_to_main_grad``, so the framework's hook does not add the placeholder
+    (``b1`` is left out with ``claim_b1=False``: its gradient is returned, not sent to ``main_grad``).
+    A parameter the caller has already marked is checked the same way and not written again, so a caller that
+    compiles the call can mark the parameters before it. A parameter that fails the check leaves none of the ones
+    marked before it claimed. Returns the parameters this call marked, for the caller to release
+    (``_release_main_grad_claims``) if a later check or the forward raises."""
+    if fuse_bgrad_accum_pattern is None:
+        return []
+    marked = []
+    try:
+        for name, param in (("w1", w1), ("b1", b1), ("w_o", w_o), ("w_2", w_2)):
+            if param is None or not param.requires_grad or (name == "b1" and not claim_b1):
+                continue
+            if getattr(param, "grad_added_to_main_grad", False):
+                assert hasattr(param, "main_grad"), f"{name}.main_grad must be set up before the call."
+                assert isinstance(param.main_grad, torch.Tensor) and (param.main_grad.shape == param.shape), (
+                    f"{name}.main_grad must be a tensor with the same shape as {name}"
+                )
+            else:
+                _setup_fused_grad_accum(param, fuse_bgrad_accum_pattern)
+                marked.append(param)
+            if param.main_grad.device != param.device:
+                raise ValueError(
+                    f"mlp_proj_fp6: {name}.main_grad must be on {name}'s device {param.device}, got {param.main_grad.device}."
+                )
+    except Exception:
+        _release_main_grad_claims(marked)
+        raise
+    return marked
+
+
+def _check_bgrad_into_main_grad(bgrad_into_main_grad, fuse_bgrad_accum_pattern: Optional[str]) -> None:
+    """``bgrad_into_main_grad`` is a bool, and ``False`` (b1's gradient returned, not sent to ``main_grad``) is a mode of
+    the Megatron pattern: refused without it."""
+    if not isinstance(bgrad_into_main_grad, bool):
+        raise ValueError(f"mlp_proj_fp6: bgrad_into_main_grad must be a bool, got {bgrad_into_main_grad!r}.")
+    if not bgrad_into_main_grad and fuse_bgrad_accum_pattern is None:
+        raise ValueError(
+            "mlp_proj_fp6: bgrad_into_main_grad=False chooses how b1's gradient is handled by the Megatron pattern: "
+            "it needs fuse_bgrad_accum_pattern='megatron'."
+        )
+
+
+def _check_wgrad_overwrite(
+    wgrad_overwrite, fuse_bgrad_accum_pattern: Optional[str], bgrad_into_main_grad: bool = True
+):
+    """``wgrad_overwrite`` as a tuple of four bools ``(w1, b1, w_o, w_2)``, or None; refused without the Megatron
+    pattern or in any other form, and with a ``True`` for b1 when b1's gradient is not sent to ``main_grad`` (``False``
+    is accepted: nothing is stored). (What a ``True`` needs of the buffer is checked once the operands are known:
+    ``_check_overwrite_buffers``.)"""
+    if wgrad_overwrite is None:
+        return None
+    if fuse_bgrad_accum_pattern is None:
+        raise ValueError(
+            "mlp_proj_fp6: wgrad_overwrite chooses, per parameter, how the gradients go to main_grad: it needs "
+            "fuse_bgrad_accum_pattern='megatron'."
+        )
+    flags = tuple(wgrad_overwrite) if isinstance(wgrad_overwrite, (tuple, list)) else None
+    if flags is None or len(flags) != 4 or not all(isinstance(flag, bool) for flag in flags):
+        raise ValueError(
+            "mlp_proj_fp6: wgrad_overwrite must be a (w1, b1, w_o, w_2) tuple of four bools, got "
+            f"{wgrad_overwrite!r}."
+        )
+    if flags[1] and not bgrad_into_main_grad:
+        raise ValueError(
+            "mlp_proj_fp6: wgrad_overwrite[1] (b1) is True but bgrad_into_main_grad=False: b1's gradient is returned "
+            "through autograd, not stored into main_grad (pass False for b1)."
+        )
+    return flags
+
+
+def _check_overwrite_buffers(
+    flags, w1, b1, w_o, w_2, fc1_layouts: str, fc2_layouts: str, proj_layouts: str
+) -> None:
+    """Each ``True`` of ``wgrad_overwrite`` stores into the ``main_grad`` of a parameter whose gradient goes there: a
+    bf16 contiguous buffer (``gemm_fp6_out_impl`` writes bf16 only), 16-byte aligned for a weight whose wgrad GEMM is
+    planned off AITER's layout (the readers there store with 16-byte accesses; the switch's path adds instead). The
+    address is not read while compiling (``data_ptr()`` is not available on a traced tensor); the GEMM raises at runtime."""
+    wgrad_layouts = (
+        fc1_layouts.split(",")[2],
+        "aiter",
+        proj_layouts.split(",")[2],
+        fc2_layouts.split(",")[2],
+    )
+    for index, (name, param) in enumerate((("w1", w1), ("b1", b1), ("w_o", w_o), ("w_2", w_2))):
+        if not flags[index]:
+            continue
+        if param is None or not param.requires_grad:
+            raise ValueError(
+                f"mlp_proj_fp6: wgrad_overwrite[{index}] is True but {name} has no gradient to store "
+                f"({'it is None' if param is None else 'it does not require one'})."
+            )
+        main_grad = param.main_grad
+        if main_grad.dtype != torch.bfloat16 or not main_grad.is_contiguous():
+            raise ValueError(
+                f"mlp_proj_fp6: wgrad_overwrite[{index}] is True but {name}.main_grad is a {main_grad.dtype} "
+                f"{'contiguous' if main_grad.is_contiguous() else 'non-contiguous'} buffer: a store needs a bf16 "
+                "contiguous one (accumulate into any other)."
+            )
+        if (
+            wgrad_layouts[index] != "aiter"
+            and not torch.compiler.is_compiling()
+            and main_grad.data_ptr() % 16
+        ):
+            raise ValueError(
+                f"mlp_proj_fp6: wgrad_overwrite[{index}] is True but {name}.main_grad is not 16-byte aligned, which the "
+                f"{wgrad_layouts[index]!r} wgrad layout needs for a store (accumulate into it instead)."
+            )
 
 
 def _check_operands(x, w1, b1, o, w_o, w_2, b_out) -> None:
@@ -178,6 +428,9 @@ def mlp_proj_fp6(
     *,
     merged_act_pack: bool = False,
     triton_colsum: bool = False,
+    fuse_bgrad_accum_pattern: Optional[str] = None,
+    wgrad_overwrite: Optional[Tuple[bool, bool, bool, bool]] = None,
+    bgrad_into_main_grad: bool = True,
 ) -> torch.Tensor:
     """``o @ w_o.T + gelu_tanh(x @ w1.T + b1) @ w_2.T + b_out`` with MXFP6 GEMMs, supporting autograd: the linear of
     ``cat([o, gelu_tanh(x @ w1.T + b1)], dim=1)`` over ``cat([w_o, w_2], dim=1)``, without either concatenation.
@@ -208,6 +461,20 @@ def mlp_proj_fp6(
             error otherwise.
         triton_colsum: finish fc1's bias gradient with one Triton column sum of the packer's partials instead of
             ``.sum(0).to(bf16)`` (two eager kernels); the same fp32 sums in another order.
+        fuse_bgrad_accum_pattern: ``"megatron"`` sends the gradients of ``w1``, ``w_o``, ``w_2`` and ``b1`` (each that
+            requires one) to their ``main_grad`` (each must carry ``main_grad`` and ``grad_added_to_main_grad``) and
+            returns a placeholder for it; see the module docstring and ``mlp_fp6`` for the accumulate and the overwrite
+            modes. ``None`` (the default) returns the gradients normally.
+        wgrad_overwrite: ``(w1, b1, w_o, w_2)``, only with ``fuse_bgrad_accum_pattern="megatron"``: per parameter,
+            ``True`` stores its gradient into ``main_grad`` with beta = 0 (a bf16 contiguous buffer, replaced),
+            ``False`` adds it. ``None`` (the default) lets ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`` and the buffer
+            decide, as for ``gemm_fp6``. The caller may set ``grad_added_to_main_grad`` before the call (the op then
+            only checks it), and detects a weight used twice in one step; each distinct tuple compiles once under
+            ``torch.compile``. With ``bgrad_into_main_grad=False`` the ``b1`` entry must be ``False``.
+        bgrad_into_main_grad: only with ``fuse_bgrad_accum_pattern="megatron"`` (``False`` is refused without it).
+            ``True`` (the default) sends ``b1``'s gradient to ``b1.main_grad`` with the weights'. ``False`` returns it
+            through autograd as ``b1``'s normal bf16 ``.grad``, for the framework's hook to add (``b1`` then needs no
+            ``main_grad`` and no ``grad_added_to_main_grad``).
 
     Every option after ``config`` is keyword-only. M, K, F, H and Ko must each be a multiple of 256: each is an output
     dimension of one of the GEMMs.
@@ -231,6 +498,12 @@ def mlp_proj_fp6(
         raise TypeError(f"config must be a Float6QuantConfig, got {type(config).__name__}")
     if config.granularity != ScalingGranularity.MX_BLOCKWISE:
         raise ValueError(f"Unsupported MXFP6 ScalingGranularity: {config.granularity}")
+    if fuse_bgrad_accum_pattern not in (None, "megatron"):
+        raise ValueError(
+            f"fuse_bgrad_accum_pattern must be None or 'megatron', got {fuse_bgrad_accum_pattern!r}."
+        )
+    _check_bgrad_into_main_grad(bgrad_into_main_grad, fuse_bgrad_accum_pattern)
+    wgrad_overwrite = _check_wgrad_overwrite(wgrad_overwrite, fuse_bgrad_accum_pattern, bgrad_into_main_grad)
     _check_operands(x, w1, b1, o, w_o, w_2, b_out)
     supported, reason = check_mxfp6_support(x.device)
     if not supported:
@@ -249,20 +522,33 @@ def mlp_proj_fp6(
             problem = mlp_proj_fp6_pair_pack_error(m, f, ko, fc2_layouts, proj_layouts)
             if problem is not None:
                 raise ValueError(f"mlp_proj_fp6: merged_act_pack is not available: {problem}.")
-        out = FP6MLPProjMXFunction.apply(
-            x,
-            w1,
-            b1,
-            o,
-            w_o,
-            w_2,
-            fc1_layouts,
-            fc2_layouts,
-            proj_layouts,
-            default_backend,
-            merged_act_pack,
-            triton_colsum,
-        )
+        claimed = _claim_main_grads(w1, b1, w_o, w_2, fuse_bgrad_accum_pattern, bgrad_into_main_grad)
+        try:
+            if wgrad_overwrite is not None:
+                _check_overwrite_buffers(
+                    wgrad_overwrite, w1, b1, w_o, w_2, fc1_layouts, fc2_layouts, proj_layouts
+                )
+            out = FP6MLPProjMXFunction.apply(
+                x,
+                w1,
+                b1,
+                o,
+                w_o,
+                w_2,
+                fc1_layouts,
+                fc2_layouts,
+                proj_layouts,
+                default_backend,
+                merged_act_pack,
+                triton_colsum,
+                fuse_bgrad_accum_pattern,
+                wgrad_overwrite,
+                bgrad_into_main_grad,
+            )
+        except Exception:
+            # a refused call leaves nothing marked: the caller may fall back to another path with these parameters
+            _release_main_grad_claims(claimed)
+            raise
     else:
         x_row, x_row_s, _, _ = mlp_proj_fp6_pack_x(x, fc1_layouts, False)
         out_m, out_o = mlp_proj_fp6_fwd_impl(

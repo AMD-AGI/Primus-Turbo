@@ -71,7 +71,7 @@ def _register_cpu_kernels():
     global _cpu_kernels_registered
     if _cpu_kernels_registered:
         return
-    n_fwd, n_bwd = 13, 22
+    n_fwd, n_bwd = 13, 25
 
     def fwd(*args):
         # the dispatcher passes the arguments positionally and may leave off a trailing default (default_backend, ...)
@@ -794,13 +794,16 @@ def test_fakes_match_the_bodies(monkeypatch, plans, n_g_packs, want_grad):
             )
         assert [(t.shape, t.dtype) for t in fake_bwd] == [(t.shape, t.dtype) for t in real_bwd]
         assert real_bwd[2].shape == ((F_,) if want_b1_grad else (0,))
-        assert [t.shape for t in real_bwd[:2] + real_bwd[3:]] == [
+        assert [t.shape for t in real_bwd[:2] + real_bwd[3:6]] == [
             (M, K),
             (F_, K),
             (M, KO),
             (H, KO),
             (H, F_),
         ]
+        assert len(real_bwd) == 12 and all(
+            t.numel() == 0 for t in real_bwd[6:]
+        )  # no weight to a buffer: no packs
 
 
 @pytest.mark.parametrize("operand_dtype", [torch.float16, torch.float32])
