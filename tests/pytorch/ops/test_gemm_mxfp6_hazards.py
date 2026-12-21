@@ -19,6 +19,7 @@ The text is the generator's own (``$n`` operands, their register kinds from the 
 the consumer, the register, the wait states it gets and the ones the rule needs.
 """
 
+import functools
 import re
 
 import pytest
@@ -52,29 +53,46 @@ def _violations(text: str, constraints: str) -> list:
 _ENTRY_NB = (2, 4, 6, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 60, 96, 128)
 
 
-def _entry_blocks():
+def _entry_keys():
     """Every (layout, bias, NB) the generator serves. A combination it serves must generate (no skipping on an
     error, which could silently drop a K size); one it does not serve is not listed."""
-    for layout in ("aiter", "kblk"):
-        for bias in (False, True):
-            for nb in _ENTRY_NB:
-                if not M.k_supported(nb):
-                    continue
-                blk = M.mxfp6_hybrid_asm(nb, nb * 64, nb * 32, 3072 * 2, bias, layout)
-                yield f"{layout} bias={int(bias)} NB={nb}", blk.text, blk.constraints
+    return [
+        (layout, bias, nb)
+        for layout in ("aiter", "kblk")
+        for bias in (False, True)
+        for nb in _ENTRY_NB
+        if M.k_supported(nb)
+    ]
 
 
-@pytest.mark.parametrize(
-    "name,text,cons", list(_entry_blocks()), ids=lambda v: v if isinstance(v, str) and " " in v else ""
-)
-def test_aiter_entry_block_has_no_hazard(name, text, cons):
-    assert _violations(text, cons) == []
+def _name(key):
+    kind, a, b = key
+    if kind == "tilescale":
+        return f"tilescale generic kcls={a} bias={int(b)}"
+    return f"{kind} bias={int(a)} NB={b}"
+
+
+@functools.lru_cache(maxsize=None)
+def _block(key):
+    """(text, constraints) of the block of an entry key ``(layout, bias, NB)`` or a tilescale key
+    ``("tilescale", kcls, bias)``, generated when a test first asks for it."""
+    kind, a, b = key
+    if kind == "tilescale":
+        blk = T.ts_gemm_asm(T.generic_ref_nb(a), bias=b)
+    else:
+        blk = M.mxfp6_hybrid_asm(b, b * 64, b * 32, 3072 * 2, a, kind)
+    return blk.text, blk.constraints
+
+
+@pytest.mark.parametrize("key", _entry_keys(), ids=_name)
+def test_aiter_entry_block_has_no_hazard(key):
+    assert _violations(*_block(key)) == []
 
 
 def test_aiter_entry_blocks_are_checked():
     """The parametrisation above is not empty: both layouts, both epilogues and the short-K and deep-K sizes are all
     in it."""
-    names = [n for n, _, _ in _entry_blocks()]
+    names = [_name(k) for k in _entry_keys()]
     assert len(names) == 4 * len(_ENTRY_NB)
     assert {n.split()[0] for n in names} == {"aiter", "kblk"}
     assert {n.split()[1] for n in names} == {"bias=0", "bias=1"}
@@ -94,20 +112,16 @@ def _dma_m0_gaps(text):
     return lines, out
 
 
-def _m0_texts():
-    for layout in ("aiter", "kblk"):
-        blk = M.mxfp6_hybrid_asm(24, 24 * 64, 24 * 32, 3072 * 2, False, layout)
-        yield f"entry {layout}", (blk.text, blk.constraints)
-    for kcls in (0, 4, 8):
-        blk = T.ts_gemm_asm(T.generic_ref_nb(kcls))
-        yield f"tilescale kcls={kcls}", (blk.text, blk.constraints)
+_M0_KEYS = [(layout, False, 24) for layout in ("aiter", "kblk")] + [
+    ("tilescale", kcls, False) for kcls in (0, 4, 8)
+]
 
 
-@pytest.mark.parametrize("name,block", list(_m0_texts()), ids=lambda v: v if isinstance(v, str) else "")
-def test_only_the_prologue_dma_is_padded_for_m0(name, block):
+@pytest.mark.parametrize("key", _M0_KEYS, ids=_name)
+def test_only_the_prologue_dma_is_padded_for_m0(key):
     """The M0 write of a loop DMA is a slot ahead of its load (the generator's schedule, not padding); the 36
     prologue DMAs (3 stages x 12), whose writes are back to back with their loads, get the model's ``s_nop 0``."""
-    lines, gaps = _dma_m0_gaps(block[0])
+    lines, gaps = _dma_m0_gaps(_block(key)[0])
     first_barrier = next(i for i, ln in enumerate(lines) if ln.startswith("s_barrier"))
     assert len(gaps) > 36 and all(g >= 1 for _, g in gaps)
     padded = [i for i, _ in gaps if lines[i - 1] == "s_nop 0"]
@@ -115,10 +129,10 @@ def test_only_the_prologue_dma_is_padded_for_m0(name, block):
     assert not any(lines[i - 1] == "s_nop 0" for i, _ in gaps if i > first_barrier)
 
 
-@pytest.mark.parametrize("name,block", list(_m0_texts()), ids=lambda v: v if isinstance(v, str) else "")
-def test_the_m0_check_sees_a_missing_wait_state(name, block):
+@pytest.mark.parametrize("key", _M0_KEYS, ids=_name)
+def test_the_m0_check_sees_a_missing_wait_state(key):
     """Not vacuous: moving a loop DMA's M0 write to right before its load is the violation the rule is about."""
-    text, cons = block
+    text, cons = _block(key)
     lines, gaps = _dma_m0_gaps(text)
     first_barrier = next(k for k, ln in enumerate(lines) if ln.startswith("s_barrier"))
     i = next(i for i, _ in gaps if i > first_barrier)
@@ -128,18 +142,13 @@ def test_the_m0_check_sees_a_missing_wait_state(name, block):
     assert [f[0] for f in found] == ["salu_m0_read"]
 
 
-def _tilescale_blocks():
-    for kcls in (0, 4, 8):
-        for bias in (False, True):
-            b = T.ts_gemm_asm(T.generic_ref_nb(kcls), bias=bias)
-            yield f"tilescale generic kcls={kcls} bias={int(bias)}", b.text, b.constraints
+def _tilescale_keys():
+    return [("tilescale", kcls, bias) for kcls in (0, 4, 8) for bias in (False, True)]
 
 
-@pytest.mark.parametrize(
-    "name,text,cons", list(_tilescale_blocks()), ids=lambda v: v if isinstance(v, str) and " " in v else ""
-)
-def test_tilescale_block_has_no_hazard(name, text, cons):
-    assert _violations(text, cons) == []
+@pytest.mark.parametrize("key", _tilescale_keys(), ids=_name)
+def test_tilescale_block_has_no_hazard(key):
+    assert _violations(*_block(key)) == []
 
 
 def _bare(text):
@@ -147,22 +156,21 @@ def _bare(text):
     return [ln for ln in _lines(text) if not ln.startswith("s_nop")]
 
 
-def _all_blocks():
-    yield from _entry_blocks()
-    yield from _tilescale_blocks()
+def _all_keys():
+    return _entry_keys() + _tilescale_keys()
 
 
 # The rules the padding is for: the first three accumulator reads of a no-bias aiter / kblk epilogue (an MFMA result
 # read 5 / 6 / 7 wait states after a 4-pass MFMA where 8 are needed: ``_STORE_AGE`` MFMAs of slack), each
 # v_permlane16_swap (2 wait states after the VALU that wrote its operand: 64 per block, 32 store units x 2 swaps)
 # and the prologue DMAs (M0 written back to back). Nothing else fires: no DPP, store-data or readlane rule.
-@pytest.mark.parametrize(
-    "name,text,cons", list(_all_blocks()), ids=lambda v: v if isinstance(v, str) and " " in v else ""
-)
-def test_every_s_nop_is_the_models(name, text, cons):
+@pytest.mark.parametrize("key", _all_keys(), ids=_name)
+def test_every_s_nop_is_the_models(key):
     """The generators place no wait state by hand: stripping every ``s_nop`` from a block and padding it with the
     model (``asm_block.fill_hazards``) gives the block back, the padding is needed (the bare block violates exactly
     the rules named above) and there is no ``s_nop`` the rules do not ask for."""
+    name = _name(key)
+    text, cons = _block(key)
     lines = _lines(text)
     bare = _bare(text)
     kinds = AB.operand_kinds(cons)
@@ -186,11 +194,9 @@ def test_every_s_nop_is_the_models(name, text, cons):
 # runs at build time for a block built with ``drain_after=False``).
 
 
-@pytest.mark.parametrize(
-    "name,text,cons", list(_all_blocks()), ids=lambda v: v if isinstance(v, str) and " " in v else ""
-)
-def test_every_block_exits_drained(name, text, cons):
-    lines = AC.block_lines(text)
+@pytest.mark.parametrize("key", _all_keys(), ids=_name)
+def test_every_block_exits_drained(key):
+    lines = AC.block_lines(_block(key)[0])
     assert AC.loads_in_flight_at_exit(lines) == {}
     assert lines[-1].startswith("s_waitcnt")  # the exit wait is the block's last instruction
     # not vacuous: the rule sees a register-writing load of either counter left in flight at the end of this block
@@ -211,23 +217,21 @@ def _loops(lines):
     return out
 
 
-@pytest.mark.parametrize(
-    "name,text,cons", list(_all_blocks()), ids=lambda v: v if isinstance(v, str) and " " in v else ""
-)
-def test_no_s_nop_inside_the_k_loop(name, text, cons):
+@pytest.mark.parametrize("key", _all_keys(), ids=_name)
+def test_no_s_nop_inside_the_k_loop(key):
     """The padding is outside the hardware K loop in every block: a schedule change that makes the model pad the loop
     (where a pad is paid once per trip) fails here instead of slowing the kernel down silently."""
-    lines = _lines(text)
+    lines = _lines(_block(key)[0])
     for lo, hi in _loops(lines):
-        assert [ln for ln in lines[lo : hi + 1] if ln.startswith("s_nop")] == [], (name, lo, hi)
+        assert [ln for ln in lines[lo : hi + 1] if ln.startswith("s_nop")] == [], (_name(key), lo, hi)
 
 
 def test_the_k_loop_check_is_not_vacuous():
     """The tilescale blocks have a hardware loop, the check finds it, and a pad planted inside it is seen."""
-    for name, text, _cons in _tilescale_blocks():
-        lines = _lines(text)
+    for key in _tilescale_keys():
+        lines = _lines(_block(key)[0])
         loops = _loops(lines)
-        assert loops, name
+        assert loops, _name(key)
         lo, hi = loops[0]
         planted = lines[: lo + 1] + ["s_nop 0"] + lines[lo + 1 :]
         assert any(ln.startswith("s_nop") for ln in planted[lo : hi + 2])
@@ -244,16 +248,15 @@ def _operands(cons):
     return ins, outs
 
 
-@pytest.mark.parametrize(
-    "name,text,cons", list(_all_blocks()), ids=lambda v: v if isinstance(v, str) and " " in v else ""
-)
-def test_block_entry_and_exit_need_no_padding_from_the_neighbours(name, text, cons):
+@pytest.mark.parametrize("key", _all_keys(), ids=_name)
+def test_block_entry_and_exit_need_no_padding_from_the_neighbours(key):
     """``fill_hazards`` does not look at code outside the block, so the block must not need any: an input that a VALU
     wrote right before the block (what LLVM's code does) is not read too early inside it, and an output the block wrote
     last is not read too early by the code after it."""
+    text, cons = _block(key)
     ins, outs = _operands(cons)
     pads = AB.required_pads(_lines(text), ins, outs, AB.GFX950, AB.operand_kinds(cons))
-    assert pads == (0, 0), (name, pads)
+    assert pads == (0, 0), (_name(key), pads)
 
 
 # The rules the helper does not model (see ``asm_block.WaitStates``) cannot fire in these blocks; each is a check.
@@ -288,11 +291,9 @@ def _unmodeled_rule_offenders(lines):
     return bad
 
 
-@pytest.mark.parametrize(
-    "name,text,cons", list(_all_blocks()), ids=lambda v: v if isinstance(v, str) and " " in v else ""
-)
-def test_blocks_hold_no_instruction_of_a_rule_the_model_lacks(name, text, cons):
-    assert _unmodeled_rule_offenders(_lines(text)) == []
+@pytest.mark.parametrize("key", _all_keys(), ids=_name)
+def test_blocks_hold_no_instruction_of_a_rule_the_model_lacks(key):
+    assert _unmodeled_rule_offenders(_lines(_block(key)[0])) == []
 
 
 def test_the_guard_of_the_unmodeled_rules_sees_each_planted_instruction():
