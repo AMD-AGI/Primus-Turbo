@@ -52,6 +52,12 @@ same contract -- and a bf16 ``main_grad``, wgrad is instead stored straight into
 (beta=0, no separate add) and the slice is reported to ``core.grad_ownership`` as overwritten.
 That replaces whatever ``main_grad`` held, so enable it only when every optimizer step makes a
 single contribution to each weight's ``main_grad``.
+
+A framework that compiles the call, or that knows per weight whether a step makes one contribution, passes
+``wgrad_overwrite=True`` (store) or ``False`` (add) instead: the caller decides, nothing reads the switch or the buffer's
+address, and the gradient goes through ``mxfp6_wgrad_into_`` -- one op on this one buffer, so the weights' ``main_grad``s
+may be views of one flat gradient buffer under ``torch.compile`` without a clone of it. ``wgrad_overwrite=None`` (the
+default) is the behaviour described above, unchanged.
 """
 
 from typing import Optional
@@ -69,11 +75,17 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     gemm_fp6_out_impl,
     mxfp6_linear_plan,
 )
+from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import mxfp6_wgrad_into_
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     check_mxfp6_support,
     quantize_mxfp6_dual,
 )
-from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
+from primus_turbo.pytorch.ops.utils import (
+    _get_dummy_wgrad,
+    _main_grad_placeholder,
+    _release_main_grad_claims,
+    _setup_fused_grad_accum,
+)
 
 __all__ = ["gemm_fp6"]
 
@@ -100,6 +112,36 @@ def _wgrad_overwrite_enabled(main_grad: torch.Tensor, layout: str = "aiter") -> 
     )
 
 
+def _claim_main_grad(b: torch.Tensor, wgrad_overwrite: bool) -> list:
+    """For ``fuse_bgrad_accum_pattern="megatron"`` with an explicit ``wgrad_overwrite``: check that ``b`` carries a
+    ``main_grad`` of its own shape on its own device (``_setup_fused_grad_accum``'s checks, plus a bf16 contiguous
+    buffer for a store: ``gemm_fp6_out_impl`` writes bf16 only) and mark it ``grad_added_to_main_grad``, so the
+    framework's hook does not add the placeholder. A parameter the caller has already marked is checked the same way and
+    not written again, so a caller that compiles the call can mark it before it; one that fails a check is left
+    unmarked. Shapes, dtypes and strides only: the buffer's address is not read here (the op body checks the
+    alignment a store needs). Returns ``[b]`` if this call marked it and ``[]`` if the caller had, for the call to
+    release (``_release_main_grad_claims``) if a later check or the forward raises."""
+    marked = getattr(b, "grad_added_to_main_grad", None)
+    assert marked is not None, "b.grad_added_to_main_grad must be set up before the call."
+    assert hasattr(b, "main_grad"), "b.main_grad must be set up before the call."
+    main_grad = b.main_grad
+    assert isinstance(main_grad, torch.Tensor) and main_grad.shape == b.shape, (
+        "b.main_grad must be a tensor with the same shape as b"
+    )
+    if main_grad.device != b.device:
+        raise ValueError(f"gemm_fp6: b.main_grad must be on b's device {b.device}, got {main_grad.device}.")
+    if wgrad_overwrite and (main_grad.dtype != torch.bfloat16 or not main_grad.is_contiguous()):
+        raise ValueError(
+            f"gemm_fp6: wgrad_overwrite=True but b.main_grad is a {main_grad.dtype} "
+            f"{'contiguous' if main_grad.is_contiguous() else 'non-contiguous'} buffer: a store needs a bf16 "
+            "contiguous one (accumulate into any other with wgrad_overwrite=False)."
+        )
+    if marked:
+        return []
+    b.grad_added_to_main_grad = True
+    return [b]
+
+
 class FP6GemmMXFunction(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -111,6 +153,7 @@ class FP6GemmMXFunction(torch.autograd.Function):
         out_dtype: torch.dtype,
         config: Float6QuantConfig,
         fuse_bgrad_accum_pattern: Optional[str],
+        wgrad_overwrite: Optional[bool] = None,
     ):
         supported, reason = check_mxfp6_support(a.device)
         if not supported:
@@ -138,7 +181,21 @@ class FP6GemmMXFunction(torch.autograd.Function):
             *a_k, *b_k, m, n, k, out_dtype, granularity, layout=fwd, default_backend=default_backend
         )
 
-        ctx.save_for_backward(*a_m, *b_n)
+        # The caller's choice per parameter (``wgrad_overwrite``): claimed by ``gemm_fp6``, which hands this function no pattern
+        # for it, so nothing is written to the weight here (a compiler can trace this) and backward reads the buffer off the
+        # saved parameter.
+        to_main_grad = wgrad_overwrite is not None
+
+        if to_main_grad and not torch.compiler.is_compiling() and wgrad_overwrite and wgrad != "aiter":
+            if b.main_grad.data_ptr() % 16:
+                raise ValueError(
+                    f"gemm_fp6: wgrad_overwrite=True but b.main_grad is not 16-byte aligned, which the {wgrad!r} "
+                    "wgrad layout needs for a store (accumulate into it with wgrad_overwrite=False)."
+                )
+        # The weight itself is saved, not its main_grad: that is a view of a shared gradient buffer, and saving the view
+        # would trip the version check when another view accumulates.
+        ctx.save_for_backward(*a_m, *b_n, b if to_main_grad else None)
+        ctx.to_main_grad, ctx.wgrad_overwrite = to_main_grad, wgrad_overwrite
         ctx.layouts = (dgrad, wgrad, packs["g_n"], packs["g_m"])
         ctx.mnk = (m, n, k)  # the blobs carry no shape
         ctx.trans_a = trans_a
@@ -153,7 +210,7 @@ class FP6GemmMXFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        a_m, a_m_s, b_n, b_n_s = ctx.saved_tensors
+        a_m, a_m_s, b_n, b_n_s, b_param = ctx.saved_tensors
         m, n, k = ctx.mnk
         out_dtype, granularity, default_backend = ctx.out_dtype, ctx.granularity, ctx.default_backend
         dgrad, wgrad, g_n_layout, g_m_layout = ctx.layouts
@@ -197,7 +254,20 @@ class FP6GemmMXFunction(torch.autograd.Function):
         # wgrad contracts M: [N, K] = g^T @ A, or [K, N] by swapping operands. Either way the
         # result has b's own shape.
         wgrad_operands = (g_m, g_m_s, a_m, a_m_s, n, k) if ctx.trans_b else (a_m, a_m_s, g_m, g_m_s, k, n)
-        if not ctx.fuse_bgrad_accum:
+        if ctx.to_main_grad:
+            # One op on this one buffer (a view of the framework's flat gradient buffer): stored with beta = 0 or
+            # added, as the caller chose. Autograd gets the cached dummy, which the framework's hook drops unread.
+            mxfp6_wgrad_into_(
+                *wgrad_operands[:4],
+                b_param.main_grad,
+                *wgrad_operands[4:],
+                m,
+                wgrad,
+                default_backend,
+                ctx.wgrad_overwrite,
+            )
+            grad_b = _main_grad_placeholder(b_param)
+        elif not ctx.fuse_bgrad_accum:
             grad_b = gemm_fp6_impl(
                 *wgrad_operands, m, out_dtype, granularity, layout=wgrad, default_backend=default_backend
             )
@@ -229,7 +299,7 @@ class FP6GemmMXFunction(torch.autograd.Function):
             # contents are never read.
             grad_b = _get_dummy_wgrad(ctx.b_shape, ctx.b_dtype)
 
-        return grad_a, grad_b, None, None, None, None, None
+        return grad_a, grad_b, None, None, None, None, None, None
 
 
 def gemm_fp6(
@@ -240,6 +310,7 @@ def gemm_fp6(
     out_dtype: Optional[torch.dtype] = None,
     config: Optional[Float6QuantConfig] = None,
     fuse_bgrad_accum_pattern: Optional[str] = None,
+    wgrad_overwrite: Optional[bool] = None,
 ) -> torch.Tensor:
     """GEMM with MXFP6 (E2M3) quantization of both operands, supporting autograd.
 
@@ -261,6 +332,14 @@ def gemm_fp6(
             (``b`` must carry ``main_grad`` and ``grad_added_to_main_grad``) and returns a dummy
             gradient for ``b``; see the module docstring for the overwrite mode. ``None`` (the
             default) returns the weight gradient normally.
+        wgrad_overwrite: only with ``fuse_bgrad_accum_pattern="megatron"``. ``None`` (the default): the switch
+            ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`` and the buffer decide, as described above. ``True`` stores the
+            gradient into ``b.main_grad`` with beta = 0 (a bf16 contiguous buffer, replaced; reported to
+            ``core.grad_ownership``), ``False`` adds it, whatever the switch says; neither reads the environment or a
+            buffer address while compiling. The caller makes the choice per weight, detects a weight used twice in a
+            step (a store would erase the first use's gradient) and may set ``b.grad_added_to_main_grad`` before the call
+            (the call then only checks it, as a compiled caller must); each distinct value compiles once under
+            ``torch.compile``. The weight gradient is written by ``mxfp6_wgrad_into_``, one op on this one buffer.
 
     M, N and K must each be a multiple of 256: each of them is an output dimension of one of
     the three GEMMs (dgrad writes ``[M, K]``, wgrad ``[N, K]``).
@@ -308,10 +387,37 @@ def gemm_fp6(
         raise ValueError(
             f"fuse_bgrad_accum_pattern must be None or 'megatron', got {fuse_bgrad_accum_pattern!r}."
         )
-
     if out_dtype is None:
         out_dtype = torch.bfloat16
     if out_dtype != torch.bfloat16:
         raise ValueError(f"MXFP6 GEMM only supports a bf16 output, got {out_dtype}.")
+    claimed = []
+    if wgrad_overwrite is not None:
+        if not isinstance(wgrad_overwrite, bool):
+            raise ValueError(f"gemm_fp6: wgrad_overwrite must be None or a bool, got {wgrad_overwrite!r}.")
+        if fuse_bgrad_accum_pattern is None:
+            raise ValueError(
+                "gemm_fp6: wgrad_overwrite chooses how the weight gradient goes to main_grad: it needs "
+                "fuse_bgrad_accum_pattern='megatron'."
+            )
+        if torch.is_grad_enabled() and b.requires_grad:
+            # the last check: the mark it makes is released if the forward refuses the call
+            claimed = _claim_main_grad(b, wgrad_overwrite)
+        else:  # no gradient of b will be computed: nothing goes to main_grad, and b needs none
+            fuse_bgrad_accum_pattern, wgrad_overwrite = None, None
 
-    return FP6GemmMXFunction.apply(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
+    try:
+        return FP6GemmMXFunction.apply(
+            a,
+            b,
+            trans_a,
+            trans_b,
+            out_dtype,
+            config,
+            fuse_bgrad_accum_pattern if wgrad_overwrite is None else None,
+            wgrad_overwrite,
+        )
+    except Exception:
+        # a refused call leaves ``b`` unmarked: the caller may fall back to another path with this parameter
+        _release_main_grad_claims(claimed)
+        raise

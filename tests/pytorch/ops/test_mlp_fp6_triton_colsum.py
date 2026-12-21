@@ -90,10 +90,18 @@ def test_triton_colsum_reaches_the_backward_op(monkeypatch, which):
         monkeypatch.setattr(mod, "mlp_proj_fp6_pack_x", lambda x, layouts, want_grad: (x, x, x, x))
 
         def fwd(*a):
-            return (torch.zeros(m, h), torch.zeros(m, h), torch.zeros(1), *(torch.zeros(1) for _ in range(8)))
+            return (
+                torch.zeros(m, h),
+                torch.zeros(m, h),
+                torch.zeros(m, f),
+                *(torch.zeros(1) for _ in range(10)),
+            )
 
         def bwd(grad_out, *rest):
-            seen["flag"] = rest[-1]
+            seen["flag"] = rest[
+                -4
+            ]  # triton_colsum, then w1_to_main_grad, w_o_to_main_grad and w_2_to_main_grad
+            empty = torch.zeros(0, dtype=torch.uint8)
             return (
                 torch.zeros(m, k),
                 torch.zeros(f, k),
@@ -101,6 +109,7 @@ def test_triton_colsum_reaches_the_backward_op(monkeypatch, which):
                 torch.zeros(m, 8),
                 torch.zeros(h, 8),
                 torch.zeros(h, f),
+                *(empty.clone() for _ in range(6)),
             )
 
         monkeypatch.setattr(mod, "mlp_proj_fp6_fwd_impl", fwd)
@@ -108,11 +117,14 @@ def test_triton_colsum_reaches_the_backward_op(monkeypatch, which):
         ins = [torch.randn(m, k, requires_grad=True), torch.randn(f, k, requires_grad=True)]
         ins += [torch.zeros(f, dtype=BF16, requires_grad=True), torch.randn(m, 8, requires_grad=True)]
         ins += [torch.randn(h, 8, requires_grad=True), torch.randn(h, f, requires_grad=True)]
+        layouts = (
+            "aiter,aiter,aiter"  # the backward reads the layouts' packs to decide what the two halves share
+        )
         args = (
             *ins,
-            "a",
-            "b",
-            "c",
+            layouts,
+            layouts,
+            layouts,
             None,
             False,
         )  # ..., default_backend, merged_act_pack; triton_colsum is the next one
