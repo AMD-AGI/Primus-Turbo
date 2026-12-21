@@ -51,8 +51,9 @@ def pack(t: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
 
 def unpack(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     """The values of a pack, float32 ``[R, C]``."""
-    q, s = q.view(torch.uint8), s.view(torch.uint8)
+    q = q.view(torch.uint8)
     rows = q.shape[0]
+    s = s.view(torch.uint8).reshape(rows, -1)  # a pre-quantized weight's scales arrive flat
     code = torch.stack([q & 0xF, q >> 4], -1).reshape(rows, -1)
     mag = _GRID[(code & 7).long()]
     val = torch.where((code & 8) != 0, -mag, mag)
@@ -162,6 +163,10 @@ def _register_cpu_kernels() -> None:
         (linear_impl.linear_act_fp6_a6w4_bwd_impl, linear_impl._linear_act_fp6_a6w4_bwd),
         (proj_impl.mlp_proj_fp6_a6w4_act_fwd_impl, proj_impl._mlp_proj_fp6_a6w4_act_fwd),
         (proj_impl.mlp_proj_fp6_a6w4_act_bwd_impl, proj_impl._mlp_proj_fp6_a6w4_act_bwd),
+        (linear_impl.linear_act_fp6_a6w4_planes_fwd_impl, linear_impl._linear_act_fp6_a6w4_fwd_planes),
+        (linear_impl.linear_act_fp6_a6w4_planes_bwd_impl, linear_impl._linear_act_fp6_a6w4_bwd_planes),
+        (proj_impl.mlp_proj_fp6_a6w4_act_planes_fwd_impl, proj_impl._mlp_proj_fp6_a6w4_act_fwd_planes),
+        (proj_impl.mlp_proj_fp6_a6w4_act_planes_bwd_impl, proj_impl._mlp_proj_fp6_a6w4_act_bwd_planes),
     ):
         op.register_kernel("cpu")(body)
     _CPU_REGISTERED.append(True)

@@ -20,6 +20,9 @@ buffers and ``gemm_fp6`` takes it where it takes the bf16 weight:
   ``mlp_fp6_a6w4_planes_{fwd,bwd}_impl`` / ``mlp_proj_fp6_a6w4_planes_{fwd,bwd}_impl``: the same compositions with the weights' packs as plain
   views of the buffers, so no weight is packed in the op, and the output is the bytes of the same op on the bf16 weight. Every weight of such a
   call (``w1`` and ``w2``, or ``w1`` and ``w_o``) must be a pre-quantized A6W4 weight: a call that mixes one with a bf16 weight raises;
+* ``linear_act_fp6_a6w4_{fwd,bwd}_impl`` (``linear_act_fp6``'s ops: ONE weight ``[N, K]``) and ``mlp_proj_fp6_a6w4_act_{fwd,bwd}_impl`` (``mlp_proj_fp6``'s
+  consumer of a pending activation: the out-projection's ``w_o``) run ``linear_act_fp6_a6w4_planes_{fwd,bwd}_impl`` /
+  ``mlp_proj_fp6_a6w4_act_planes_{fwd,bwd}_impl`` the same way: the weight's packs as plain views of the buffers, no weight pack in the op;
 * anything else raises ``NotImplementedError`` naming the op: a quiet fallback would hide a path that needs the bf16 weight.
 
 The forward planes are the owners' packs as they arrive. The dgrad planes of a weight that one owner packed whole are the full
@@ -40,6 +43,7 @@ import torch
 
 from primus_turbo.pytorch.kernels.gemm import (
     gemm_fp6_a6w4_impl,
+    linear_act_fp6_a6w4_impl,
     mlp_fp6_a6w4_impl,
     mlp_proj_fp6_a6w4_impl,
 )
@@ -78,6 +82,19 @@ _MLP_BWD_ARGS = (
     ("w1",),
     ("w2",),
 )
+# linear_act_fp6's two ops (linear_act_fp6_a6w4_impl) and mlp_proj_fp6's two for a pending activation (mlp_proj_fp6_a6w4_impl)
+_LINEAR_ACT_FWD_ARGS = (("x",), ("w",), ("bias",), ("want_grad",))
+_LINEAR_ACT_BWD_ARGS = (
+    ("grad_head",),
+    ("grad_act",),
+    ("out",),
+    ("x_col",),
+    ("x_col_s",),
+    ("w",),
+    ("act_features",),
+)
+_MLP_PROJ_ACT_FWD_ARGS = (("o",), ("act",), ("w_o",), ("merged_act_pack",), ("want_grad",))
+_MLP_PROJ_ACT_BWD_ARGS = (("grad_out",), ("cat_col",), ("cat_col_s",), ("w_o",))
 _MLP_PROJ_FWD_ARGS = (("x",), ("w1",), ("b1",), ("o",), ("w_o",), ("merged_act_pack",), ("want_grad",))
 _MLP_PROJ_BWD_ARGS = (
     ("grad_out",),
@@ -412,9 +429,35 @@ class MXFP6A6W4PrequantizedWeight(torch.Tensor):
             return mlp_proj_fp6_a6w4_impl.mlp_proj_fp6_a6w4_planes_bwd_impl(
                 grad_out, preact, x_col, x_col_s, cat_col, cat_col_s, *w1._col_pack(), *w_o._col_pack()
             )
+        if func == ops.linear_act_fp6_a6w4_fwd_impl.default:
+            x, w, bias, want_grad = _bind(args, kwargs, _LINEAR_ACT_FWD_ARGS)
+            _only_as_the_weights(func, (w,), (x, bias))
+            return linear_act_fp6_a6w4_impl.linear_act_fp6_a6w4_planes_fwd_impl(
+                x, *w._row_pack(), bias, want_grad
+            )
+        if func == ops.linear_act_fp6_a6w4_bwd_impl.default:
+            grad_head, grad_act, out, x_col, x_col_s, w, act_features = _bind(
+                args, kwargs, _LINEAR_ACT_BWD_ARGS
+            )
+            _only_as_the_weights(func, (w,), (grad_head, grad_act, out, x_col, x_col_s))
+            return linear_act_fp6_a6w4_impl.linear_act_fp6_a6w4_planes_bwd_impl(
+                grad_head, grad_act, out, x_col, x_col_s, *w._col_pack(), act_features
+            )
+        if func == ops.mlp_proj_fp6_a6w4_act_fwd_impl.default:
+            o, act, w_o, merged_act_pack, want_grad = _bind(args, kwargs, _MLP_PROJ_ACT_FWD_ARGS)
+            _only_as_the_weights(func, (w_o,), (o, act))
+            return mlp_proj_fp6_a6w4_impl.mlp_proj_fp6_a6w4_act_planes_fwd_impl(
+                o, act, *w_o._row_pack(), merged_act_pack, want_grad
+            )
+        if func == ops.mlp_proj_fp6_a6w4_act_bwd_impl.default:
+            grad_out, cat_col, cat_col_s, w_o = _bind(args, kwargs, _MLP_PROJ_ACT_BWD_ARGS)
+            _only_as_the_weights(func, (w_o,), (grad_out, cat_col, cat_col_s))
+            return mlp_proj_fp6_a6w4_impl.mlp_proj_fp6_a6w4_act_planes_bwd_impl(
+                grad_out, cat_col, cat_col_s, *w_o._col_pack()
+            )
         raise NotImplementedError(
-            f"{func} on a pre-quantized A6W4 weight: the weight has no bf16 copy, and only gemm_fp6, mlp_fp6 and "
-            "mlp_proj_fp6 on the A6W4 recipe are defined on it"
+            f"{func} on a pre-quantized A6W4 weight: the weight has no bf16 copy, and only gemm_fp6, mlp_fp6, mlp_proj_fp6 and "
+            "linear_act_fp6 on the A6W4 recipe are defined on it"
         )
 
 

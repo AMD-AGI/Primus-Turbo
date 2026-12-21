@@ -15,8 +15,8 @@ activation reaches this op, whose gradient pack applies the activation's derivat
 linears that produce the head and the pre-activation (one input pack, one GEMM; one gradient pack, one dgrad over the whole width).
 
 ``weight`` is ONE ``[N, K]`` weight, in every recipe and every form: a bf16 ``[N, K]`` tensor (a ``torch.nn.Linear`` weight, or a
-gathered copy of one), or a pre-quantized weight (``MXFP6PrequantizedWeight``: the packs a framework gathered instead of the
-bf16 weight). A framework that keeps a block's QKV rows and its MLP's input
+gathered copy of one), or a pre-quantized weight (``MXFP6PrequantizedWeight`` under A6W6, ``MXFP6A6W4PrequantizedWeight`` under
+A6W4: the packs a framework gathered instead of the bf16 weight). A framework that keeps a block's QKV rows and its MLP's input
 rows as separate parameters holds them as one ``[N, K]`` parameter for this op (a transformer single block's ``linear1``); the
 activation is the last ``act_features`` of the ``N`` outputs. The gradient comes back as one ``[N, K]`` tensor.
 
@@ -546,8 +546,8 @@ def linear_act_fp6(
     Args:
         x: Input, ``[M, K]``, bf16.
         weight: ONE weight ``[N, K]`` (a ``torch.nn.Linear`` weight), bf16, or a pre-quantized weight
-            (``MXFP6PrequantizedWeight``, A6W6 recipe) built for that ``[N, K]``. The activation is the last ``act_features``
-            outputs. The gradient comes back as one ``[N, K]`` tensor.
+            (``MXFP6PrequantizedWeight`` under the A6W6 recipe, ``MXFP6A6W4PrequantizedWeight`` under A6W4) built for that
+            ``[N, K]``. The activation is the last ``act_features`` outputs. The gradient comes back as one ``[N, K]`` tensor.
         bias: ``None``, or the activation's ``[act_features]`` bias, bf16, in both recipes; the head takes no bias (add the head's
             bias outside the op). Under the A6W4 recipe it is added in the GEMM's epilogue (the head's columns get zeros); under the
             A6W6 recipe (no bias epilogue in its GEMM) it rides in the ``PendingActivation`` for the consumer's pack.
