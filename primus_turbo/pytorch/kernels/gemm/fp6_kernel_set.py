@@ -36,15 +36,19 @@ A set is bound to what its GEMMs need to know. A set whose GEMM layouts differ p
 per linear) is made once per linear, and a consumer with one weight per leg (``Caps.segmented_legs``) is handed one set per
 leg.
 
+``ActKind`` is defined with ``PendingActivation`` (``core/pending_activation.py``, the type a producer hands a consumer across
+ops) and re-exported here.
+
 ``Caps`` says what a set implements, not what its kernels could do: a flag that is False makes the composition refuse (the
 refusal names the flag), and the one place a flag is set True is the set's own class, next to the code behind it.
 """
 
 import dataclasses
-import enum
 from typing import FrozenSet, NamedTuple, NoReturn, Optional, Protocol, Sequence, Tuple
 
 import torch
+
+from primus_turbo.pytorch.core.pending_activation import ActKind
 
 __all__ = [
     "ActKind",
@@ -59,13 +63,6 @@ __all__ = [
     "WeightOperand",
     "refuse",
 ]
-
-
-class ActKind(enum.Enum):
-    """The activation a leg carries. The kind fixes the shapes (a GELU leg is as wide as its pre-activation)."""
-
-    NONE = 0
-    GELU_TANH = 1
 
 
 class Packed(NamedTuple):
@@ -114,10 +111,10 @@ class GradOperand(NamedTuple):
 
     row: Packed  # dgrad's A (contract the output features)
     col: Packed  # wgrad's A (contract the rows)
-    bias_grads: Tuple[
-        torch.Tensor, ...
-    ]  # what the pack made of the bias gradients, in leg order (empty: none); the set's
-    # ``finish_bias_grad`` turns it into the gradient (it is the gradient itself for a set whose pack finishes it)
+    # what the pack made of the bias gradients, in leg order (empty: none): one tensor over the joined output features of all the
+    # legs, or the partials of the activation's leg; the set's ``finish_bias_grad`` turns it into the gradient (it is the
+    # gradient itself for a set whose pack finishes it)
+    bias_grads: Tuple[torch.Tensor, ...]
 
 
 class Fprop(NamedTuple):
@@ -184,7 +181,9 @@ class KernelSet(Protocol):
         ...
 
     def pack_grad(self, legs: Sequence[GradLeg], *, want_bias_grad: bool) -> GradOperand:
-        """The row and column packs of the gradient ``legs`` (the activation's derivative applied by the pack)."""
+        """The row and column packs of the gradient ``legs`` (the activation's derivative applied by the pack): the legs
+        are the column blocks of one gradient ``[M, sum of the legs' widths]``, packed in one launch
+        (``Caps.two_source_grad_pack`` for more than one), and a bias gradient the pack finishes is over all of them."""
         ...
 
     def dgrad(self, g_row: Packed, w_bwd: Packed) -> torch.Tensor:

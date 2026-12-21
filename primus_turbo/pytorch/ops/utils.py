@@ -10,6 +10,7 @@ from typing import Optional, Union
 
 import torch
 
+from primus_turbo.common import envs
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -162,6 +163,12 @@ def _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern: Optional[str]):
     return True, b.main_grad
 
 
+def _default_wgrad_overwrite() -> Optional[bool]:
+    """The ``overwrite`` of a MXFP6 weight gradient that goes to ``main_grad`` when the caller did not say: ``None`` (store
+    with beta = 0 whenever the buffer allows it) with ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``, ``False`` (add) otherwise."""
+    return None if envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT else False
+
+
 _dummy_wgrads = {}
 
 
@@ -208,8 +215,8 @@ def _main_grad_placeholder(param: torch.Tensor) -> torch.Tensor:
     """What autograd gets for a parameter whose gradient went to ``main_grad``: never read (Megatron's hook drops it
     unread), so on a GPU the cached dummy the other fused-wgrad ops return (one per shape, dtype and device), not a
     new tensor the size of the weight on every backward."""
-    if not param.is_cuda:
-        return torch.empty_like(param)
+    if not param.is_cuda:  # not empty_like: a pre-quantized weight has no bf16 copy to take the layout of
+        return torch.empty(param.shape, dtype=param.dtype, device=param.device)
     return _get_dummy_wgrad(param.shape, param.dtype, device=param.device)
 
 

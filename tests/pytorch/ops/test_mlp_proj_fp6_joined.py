@@ -46,7 +46,12 @@ def _register_cpu_kernels():
         return impl._mlp_proj_fp6_joined_fwd(*args, *(None,) * (10 - len(args)))
 
     def bwd(*args):
-        defaults = (None, False)  # default_backend, triton_colsum
+        defaults = (
+            None,
+            False,
+            False,
+            False,
+        )  # default_backend, triton_colsum, w1_to_main_grad, w_o_to_main_grad
         return impl._mlp_proj_fp6_joined_bwd(*args, *defaults[len(args) - 16 :])
 
     impl.mlp_proj_fp6_joined_fwd_impl.register_kernel("cpu")(fwd)
@@ -365,9 +370,26 @@ def test_grad_act_is_read_in_place_and_grad_o_is_the_other_column_view(monkeypat
         x_row, x_row_s, w1, b1, o, w_o, layouts, layouts, True, None
     )
     kernels.log.clear()
-    grad_x, grad_w1, grad_b1, grad_o, grad_wo = torch.ops.primus_turbo.mlp_proj_fp6_joined_bwd_impl(
-        torch.randn(M, H).to(BF16), y1, x_col, x_col_s, *saved, b1, layouts, layouts, K, KO, True, None, False
+    grad_x, grad_w1, grad_b1, grad_o, grad_wo, g1_col, gj_col, *_ = (
+        torch.ops.primus_turbo.mlp_proj_fp6_joined_bwd_impl(
+            torch.randn(M, H).to(BF16),
+            y1,
+            x_col,
+            x_col_s,
+            *saved,
+            b1,
+            layouts,
+            layouts,
+            K,
+            KO,
+            True,
+            None,
+            False,
+        )
     )
+    assert (
+        g1_col.numel() == 0 and gj_col.numel() == 0
+    )  # nothing is sent to main_grad: the gradients are returned
     (fused,) = [e for e in kernels.log if e[0] == "fused"]
     assert fused[1:3] == (int(MXFP6Prologue.BIAS_GELU_BACKWARD), (M, F_))
     shape, stride, aux = fused[3]
@@ -421,9 +443,12 @@ def test_the_forward_fake_matches_the_body(monkeypatch, plan, want_grad):
     assert [(t.shape, t.dtype) for t in fake] == [(t.shape, t.dtype) for t in real]
 
 
+@pytest.mark.parametrize(
+    "w1_to_main, w_o_to_main", [(False, False), (True, False), (False, True), (True, True)]
+)
 @pytest.mark.parametrize("want_b1_grad", [True, False])
 @pytest.mark.parametrize("plan", [PAIR_PLAN, TS_PLAN], ids=["pair_layouts", "tilescale_layouts"])
-def test_the_backward_fake_matches_the_body(monkeypatch, plan, want_b1_grad):
+def test_the_backward_fake_matches_the_body(monkeypatch, plan, want_b1_grad, w1_to_main, w_o_to_main):
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     _install(monkeypatch)
@@ -434,7 +459,7 @@ def test_the_backward_fake_matches_the_body(monkeypatch, plan, want_b1_grad):
         x_row, x_row_s, w1, b1, o, w_o, layouts, layouts, True, None
     )
     args = (torch.randn(M, H).to(BF16), y1, x_col, x_col_s, *saved, b1)
-    tail = (layouts, layouts, K, KO, want_b1_grad, None, False)
+    tail = (layouts, layouts, K, KO, want_b1_grad, None, False, w1_to_main, w_o_to_main)
     real = torch.ops.primus_turbo.mlp_proj_fp6_joined_bwd_impl(*args, *tail)
     with FakeTensorMode() as mode:
         fake = torch.ops.primus_turbo.mlp_proj_fp6_joined_bwd_impl(
@@ -470,7 +495,9 @@ def test_the_ops_refuse_blobs_of_the_wrong_size_in_the_real_body_and_the_fake(mo
         b1,
     )
     with pytest.raises(ValueError, match="cat_col has"):
-        torch.ops.primus_turbo.mlp_proj_fp6_joined_bwd_impl(*args, layouts, layouts, K, KO, True, None, False)
+        torch.ops.primus_turbo.mlp_proj_fp6_joined_bwd_impl(
+            *args, layouts, layouts, K, KO, True, None, False, False, False
+        )
     with FakeTensorMode() as mode, pytest.raises(ValueError, match="cat_col has"):
         torch.ops.primus_turbo.mlp_proj_fp6_joined_bwd_impl(
             *(None if t is None else mode.from_tensor(t) for t in args),
@@ -481,23 +508,12 @@ def test_the_ops_refuse_blobs_of_the_wrong_size_in_the_real_body_and_the_fake(mo
             True,
             None,
             False,
+            False,
+            False,
         )
 
 
 # ── what the op refuses ──────────────────────────────────────────────────────────────────────────────────────
-
-
-def test_main_grad_arguments_are_refused_for_the_unsplit_form_before_anything_runs(monkeypatch):
-    kernels = _install(monkeypatch)
-    _use_plan(monkeypatch, PAIR_PLAN)
-    ops = _operands()
-    with pytest.raises(
-        ValueError, match="fuse_bgrad_accum_pattern='megatron' is not supported with w_2=None"
-    ):
-        _call(ops, fuse_bgrad_accum_pattern="megatron")
-    with pytest.raises(ValueError, match="wgrad_overwrite is not supported with w_2=None"):
-        _call(ops, wgrad_overwrite=(False, False, False, False))
-    assert kernels.log == []
 
 
 def test_the_aiter_layout_has_no_joined_pack_and_says_so_before_any_pack(monkeypatch):
@@ -520,24 +536,4 @@ def test_shapes_and_operands_are_checked_before_any_pack(monkeypatch):
         _call((x, w1, b1[:-1], o, w_o, b_out))
     with pytest.raises(TypeError, match="bf16"):
         _call((x, w1, b1, o, w_o.float(), b_out))
-    assert kernels.log == []
-
-
-def test_a_prequantized_weight_is_refused_by_name(monkeypatch):
-    """The packs of a pre-quantized weight are of the two column blocks, not of the whole ``[H, Ko + F]`` weight: refused before
-    anything is packed (a stand-in subclass here: building a real one needs gathered packs)."""
-
-    class _Pre(torch.Tensor):
-        pass
-
-    kernels = _install(monkeypatch)
-    _use_plan(monkeypatch, PAIR_PLAN)
-    monkeypatch.setattr(OPS_PROJ, "MXFP6PrequantizedWeight", _Pre)
-    x, w1, b1, o, w_o, b_out = _operands(requires_grad=False)
-    for name, ops in (
-        ("w_o", (x, w1, b1, o, w_o.as_subclass(_Pre), b_out)),
-        ("w1", (x, w1.as_subclass(_Pre), b1, o, w_o, b_out)),
-    ):
-        with pytest.raises(ValueError, match=f"{name} is a pre-quantized weight"):
-            _call(ops)
     assert kernels.log == []

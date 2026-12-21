@@ -495,17 +495,14 @@ def test_bwd_body_composition(monkeypatch):
 
 def test_the_capabilities_are_what_the_set_implements():
     caps = A6W4KernelSet.caps
-    assert (
-        caps
-        == interface.Caps(
-            act_in_pack=frozenset({ActKind.GELU_TANH}),
-            act_grad_in_pack=frozenset({ActKind.GELU_TANH}),
-            joined_legs=True,
-            segmented_legs=False,
-            two_source_grad_pack=False,  # the dGELU legs pack exists in the kernel module; the set does not call it
-            epilogue_act=True,
-            wgrad_into=False,
-        )
+    assert caps == interface.Caps(
+        act_in_pack=frozenset({ActKind.GELU_TANH}),
+        act_grad_in_pack=frozenset({ActKind.GELU_TANH}),
+        joined_legs=True,
+        segmented_legs=False,
+        two_source_grad_pack=True,  # the dGELU legs pack: (head, activation) in one launch
+        epilogue_act=True,
+        wgrad_into=False,
     )
     with pytest.raises(
         dataclasses.FrozenInstanceError

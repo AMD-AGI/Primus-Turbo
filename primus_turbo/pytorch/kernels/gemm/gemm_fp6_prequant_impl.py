@@ -16,7 +16,8 @@ byte buffers the GEMMs read. Every op Turbo's MXFP6 linears run on a weight is s
 * the forward pack is returned as a :class:`_PlanePair` (the C0 and C1 planes, still apart), which ``gemm_fp6_impl`` serves
   with :func:`gemm_fp6_planes_impl`, the tilescale kernels on two plane pointers: the one-buffer ``[C0, C1]`` blob a plain
   GEMM reads would cost a copy of the whole forward pack;
-* the composite ops ``mlp_fp6_fwd_impl`` / ``mlp_proj_fp6_fwd_impl`` run their plain-Python bodies, which call the above.
+* the composite ops ``mlp_fp6_fwd_impl`` / ``mlp_proj_fp6_fwd_impl`` (and the A6W6 joined ones: ``mlp_proj_fp6_joined_fwd_impl``,
+  ``mlp_proj_fp6_joined_act_fwd_impl``, ``linear_act_fp6_a6w6_fwd_impl``) run their plain-Python bodies, which call the above.
 
 Anything else raises ``NotImplementedError`` naming the op: a quiet fallback would hide a path that needs the bf16 weight.
 
@@ -194,6 +195,38 @@ _MLP_PROJ_FP6_ARGS = tuple(
 ) + (
     ("merged_act_pack", False),
 )  # the single block's merged activation pack (mlp_proj_fp6(..., merged_act_pack=True))
+
+
+# the A6W6 joined / pending-activation ops' schemas (``mlp_proj_fp6_joined_impl``, ``linear_act_fp6_a6w6_impl``)
+_MLP_PROJ_FP6_JOINED_ARGS = (
+    ("x_row",),
+    ("x_row_s",),
+    ("w1",),
+    ("b1",),
+    ("o",),
+    ("w_o",),
+    ("fc1_layouts",),
+    ("proj_layouts",),
+    ("want_grad",),
+    ("default_backend", None),
+)
+_MLP_PROJ_FP6_JOINED_ACT_ARGS = (
+    ("o",),
+    ("act",),
+    ("bias",),
+    ("w_o",),
+    ("proj_layouts",),
+    ("want_grad",),
+    ("default_backend", None),
+)
+_LINEAR_ACT_FP6_A6W6_ARGS = (("x",), ("w",), ("layouts",), ("want_grad",), ("default_backend", None))
+
+
+def _registered_op(name: str):
+    """``torch.ops.primus_turbo.<name>.default`` if the op is registered (its module imported), else None: a dispatch that
+    reaches the ops of a module nothing imported raises ``NotImplementedError`` below, not ``AttributeError``."""
+    packet = getattr(torch.ops.primus_turbo, name, None)
+    return None if packet is None else packet.default
 
 
 def _bind(args, kwargs, schema) -> list:
@@ -572,6 +605,24 @@ class MXFP6PrequantizedWeight(torch.Tensor):
             )
 
             return _mlp_proj_fp6_fwd(*_bind(args, kwargs, _MLP_PROJ_FP6_ARGS))
+        if func == _registered_op("mlp_proj_fp6_joined_fwd_impl"):
+            from primus_turbo.pytorch.kernels.gemm.mlp_proj_fp6_joined_impl import (
+                _mlp_proj_fp6_joined_fwd,
+            )
+
+            return _mlp_proj_fp6_joined_fwd(*_bind(args, kwargs, _MLP_PROJ_FP6_JOINED_ARGS))
+        if func == _registered_op("mlp_proj_fp6_joined_act_fwd_impl"):
+            from primus_turbo.pytorch.kernels.gemm.mlp_proj_fp6_joined_impl import (
+                _mlp_proj_fp6_joined_act_fwd,
+            )
+
+            return _mlp_proj_fp6_joined_act_fwd(*_bind(args, kwargs, _MLP_PROJ_FP6_JOINED_ACT_ARGS))
+        if func == _registered_op("linear_act_fp6_a6w6_fwd_impl"):
+            from primus_turbo.pytorch.kernels.gemm.linear_act_fp6_a6w6_impl import (
+                _linear_act_fp6_a6w6_fwd,
+            )
+
+            return _linear_act_fp6_a6w6_fwd(*_bind(args, kwargs, _LINEAR_ACT_FP6_A6W6_ARGS))
         raise NotImplementedError(
             f"{func} on a pre-quantized MXFP6 weight: the weight has no bf16 copy, and only the MXFP6 linear ops "
             "(gemm_fp6, mlp_fp6, mlp_proj_fp6) are defined on it"

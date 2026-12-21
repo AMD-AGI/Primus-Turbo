@@ -69,13 +69,29 @@ A6W6 form differs from the split one:
   sums to bf16 and adds them; nothing else of the forward differs (the same quantization of every operand);
 * the weight gradient is one ``[H, Ko + F]`` tensor (its first ``Ko`` columns are the attention half's) and ``grad_o`` is a
   column view of the projection's input gradient, as in the A6W4 branch;
-* ``fuse_bgrad_accum_pattern`` and ``wgrad_overwrite`` are refused, and so is a pre-quantized weight (``MXFP6PrequantizedWeight``);
+* ``fuse_bgrad_accum_pattern`` / ``wgrad_overwrite`` / ``bgrad_into_main_grad`` work as for the split form (``wgrad_overwrite`` is
+  ``(w1, b1, w_o, w_2)`` with ``False`` for the ``w_2`` that does not exist): the gradients of ``w1``, ``w_o`` and ``b1`` go to their
+  ``main_grad``; a pre-quantized weight (``MXFP6PrequantizedWeight``) is taken for ``w1`` (``[F, K]`` planes) and for ``w_o`` (the
+  whole ``[H, Ko + F]`` planes);
 * the projection's plan must have tilescale layouts and M, K, F, H and Ko multiples of 256 (a ``ValueError`` names the layout
   or the shape otherwise: the aiter layout has no joined pack); ``merged_act_pack`` has no effect (the joined pack is the one
   launch).
+
+**``x`` as a ``PendingActivation``** (``linear_act_fp6``'s ``act``): ``linear_act_fp6`` returns ``(head, act)`` with the first linear's
+pre-activation pending, and ``mlp_proj_fp6(act, None, None, o, w_o, None)`` is the projection over ``cat([o, gelu_tanh(act)])``
+with the producer somewhere else: ``w1`` and ``b1`` must be ``None`` (the producer applied them), ``w_2`` is ``None`` and
+``w_o`` is the whole ``[H, Ko + F]`` weight. The activation is applied inside this op's input pack, so it is never written,
+and the gradient this op returns for ``act`` (a column view of its input gradient, wrapped as the activation's gradient
+carrier) goes to the producer, whose gradient pack applies the GELU's derivative. Under the A6W4 recipe the ops of this branch are
+the consumer half of the one above (``mlp_proj_fp6_a6w4_act_{fwd,bwd}_impl``); every refusal of the A6W4 branch applies. Under
+the A6W6 recipe it is the joined consumer (``mlp_proj_fp6_joined_act_{fwd,bwd}_impl``): the producer's GEMM adds no bias, so the
+``PendingActivation`` carries ``b1`` and this op's joined pack adds it with the GELU (the call's ``b1`` stays ``None``), the
+pre-activation is read in place from the producer's output at its row stride, and ``fuse_bgrad_accum_pattern`` /
+``wgrad_overwrite`` (``w_o`` only) and a pre-quantized ``w_o`` work as in the unsplit form. A pending activation of another recipe,
+of another kind or with a bias the recipe does not take is refused (``core/pending_activation.py``).
 """
 
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import torch
 
@@ -85,14 +101,16 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
     mxfp6_fprop_is_a6w4,
 )
+from primus_turbo.pytorch.core.pending_activation import PendingActivation
 from primus_turbo.pytorch.core.utils import is_gfx950_device
-from primus_turbo.pytorch.kernels.gemm.fp6_a6w6_kernel_set import joined_pack_error
+from primus_turbo.pytorch.kernels.gemm.fp6_a6w4_kernel_set import A6W4KernelSet
+from primus_turbo.pytorch.kernels.gemm.fp6_a6w6_kernel_set import (
+    A6W6KernelSet,
+    joined_pack_error,
+)
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     mxfp6_a6w4_plan,
     mxfp6_linear_plan,
-)
-from primus_turbo.pytorch.kernels.gemm.gemm_fp6_prequant_impl import (
-    MXFP6PrequantizedWeight,
 )
 from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import (
     join_mlp_fp6_layouts,
@@ -100,6 +118,9 @@ from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import (
     mxfp6_wgrad_into_,
 )
 from primus_turbo.pytorch.kernels.gemm.mlp_proj_fp6_a6w4_impl import (
+    mlp_proj_fp6_a6w4_act_bwd_impl,
+    mlp_proj_fp6_a6w4_act_fwd_impl,
+    mlp_proj_fp6_a6w4_act_shape_error,
     mlp_proj_fp6_a6w4_bwd_impl,
     mlp_proj_fp6_a6w4_fwd_impl,
     mlp_proj_fp6_a6w4_shape_error,
@@ -113,6 +134,9 @@ from primus_turbo.pytorch.kernels.gemm.mlp_proj_fp6_impl import (
     mlp_proj_fp6_shares_grad_pack,
 )
 from primus_turbo.pytorch.kernels.gemm.mlp_proj_fp6_joined_impl import (
+    mlp_proj_fp6_joined_act_bwd_impl,
+    mlp_proj_fp6_joined_act_fwd_impl,
+    mlp_proj_fp6_joined_act_shape_error,
     mlp_proj_fp6_joined_bwd_impl,
     mlp_proj_fp6_joined_fwd_impl,
     mlp_proj_fp6_joined_shape_error,
@@ -362,6 +386,36 @@ class A6W4MLPProjFunction(torch.autograd.Function):
         return grad_x, grad_w1, grad_b1 if ctx.needs_input_grad[2] else None, grad_o, grad_w_o, None
 
 
+class A6W4MLPProjActFunction(torch.autograd.Function):
+    """``cat([o, gelu_tanh(act)], 1) @ w_o.T`` in the A6W4 recipe for a pending activation ``act`` (a ``PendingActivation``,
+    or its pre-activation as a plain tensor), on ``mlp_proj_fp6_a6w4_act_{fwd,bwd}_impl``, with ``w_o`` the whole ``[H, Ko + F]``
+    out-projection weight. Saves the column pack of ``[o | activation]`` and the weight itself (the caller's tensor: no copy);
+    backward returns the gradients of ``o`` and ``w_o``, and for ``act`` the gradient carrier of its column view of the input
+    gradient (``PendingActivation.carrier``: the type of the output it is the gradient of, which ``torch.compile`` needs)."""
+
+    @staticmethod
+    def forward(ctx, o: torch.Tensor, act: torch.Tensor, w_o: torch.Tensor, merged_act_pack: bool, tag: str):
+        out, cat_col, cat_col_s = mlp_proj_fp6_a6w4_act_fwd_impl(o, act, w_o, merged_act_pack, True)
+        ctx.save_for_backward(cat_col, cat_col_s, w_o)
+        ctx.ko, ctx.tag = o.shape[1], tag
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        cat_col, cat_col_s, w_o = ctx.saved_tensors
+        # the one conversion, here where its cost is visible: the incoming gradient may be an expanded or non-bf16 view
+        grad_out = grad_out.to(torch.bfloat16).contiguous()
+        grad_cat, grad_w_o = mlp_proj_fp6_a6w4_act_bwd_impl(grad_out, cat_col, cat_col_s, w_o)
+        ko = ctx.ko
+        return (
+            grad_cat[:, :ko],
+            PendingActivation.carrier(grad_cat[:, ko:], ctx.tag),
+            grad_w_o,
+            None,
+            None,
+        )
+
+
 def _refuse_a6w4_main_grad_arguments(fuse_bgrad_accum_pattern: Optional[str], wgrad_overwrite) -> None:
     """``fuse_bgrad_accum_pattern`` and ``wgrad_overwrite`` send the weight gradients to ``main_grad``; the A6W4 branch
     returns them, so a caller that passes either gets an error naming it, before anything is checked or claimed."""
@@ -404,6 +458,51 @@ def _check_a6w4_operands(x, w1, b1, o, w_o, w_2, b_out) -> None:
         raise ValueError(f"mlp_proj_fp6: b_out must have shape ({w_o.shape[0]},), got {tuple(b_out.shape)}.")
 
 
+def _check_a6w4_pending_operands(act, w1, b1, o, w_o, w_2, b_out) -> None:
+    """The A6W4 consumer of a pending activation's operand rules, before anything is packed or planned: ``w1``, ``b1`` and
+    ``w_2`` are ``None`` (the producer applied the first linear; ``w_o`` is the whole ``[H, Ko + F]`` weight), every operand
+    bf16 on ``o``'s device, the shapes of ``mlp_proj_fp6_a6w4_act_shape_error``. The activation's kind, recipe and bias are
+    checked where the consumer op takes it (``PendingActivation``'s dispatch)."""
+    for name, value in (("w1", w1), ("b1", b1), ("w_2", w_2)):
+        if value is not None:
+            raise ValueError(
+                f"mlp_proj_fp6: x is a PendingActivation, so the first linear is the producer's and {name} must be None "
+                f"(got a tensor of shape {tuple(value.shape)}); w_o is the whole [H, Ko + F] weight."
+            )
+    for name, tensor in (("x", act), ("o", o), ("w_o", w_o), ("b_out", b_out)):
+        if tensor is None:
+            continue
+        if tensor.dtype != torch.bfloat16:
+            raise TypeError(f"mlp_proj_fp6 operands must be bf16, got {name}={tensor.dtype}.")
+        if tensor.device != o.device:
+            raise ValueError(
+                f"mlp_proj_fp6 operands must share one device, got o on {o.device} and {name} on {tensor.device}."
+            )
+    problem = mlp_proj_fp6_a6w4_act_shape_error(o, act, w_o)
+    if problem is not None:
+        raise ValueError(
+            f"mlp_proj_fp6: A6W4 (Float6QuantConfig fprop_weight_format=E2M1_X2) pending activation: {problem}."
+        )
+    if b_out is not None and tuple(b_out.shape) != (w_o.shape[0],):
+        raise ValueError(f"mlp_proj_fp6: b_out must have shape ({w_o.shape[0]},), got {tuple(b_out.shape)}.")
+
+
+def _mlp_proj_fp6_a6w4_pending(act, o, w_o, b_out, config: Float6QuantConfig, merged_act_pack: bool):
+    """``mlp_proj_fp6`` for ``fprop_weight_format=E2M1_X2`` over a pending activation. Every refusal names the operand or the
+    config field, before anything is packed or planned."""
+    if not is_gfx950_device(o.device):
+        raise RuntimeError(
+            f"the A6W4 MLP with out-projection requires a gfx950 device (the FlyDSL A6W4 kernels), got {o.device}."
+        )
+    m, kp, h = o.shape[0], w_o.shape[1], w_o.shape[0]
+    mxfp6_a6w4_plan(m, h, kp, config=config)  # the out-projection's GEMM (the first linear is the producer's)
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (act, o, w_o)):
+        out = A6W4MLPProjActFunction.apply(o, act, w_o, merged_act_pack, A6W4KernelSet.name)
+    else:
+        out = mlp_proj_fp6_a6w4_act_fwd_impl(o, act, w_o, merged_act_pack, False)[0]
+    return out if b_out is None else out + b_out
+
+
 def _mlp_proj_fp6_a6w4(x, w1, b1, o, w_o, w_2, b_out, config: Float6QuantConfig, merged_act_pack: bool):
     """``mlp_proj_fp6`` for ``fprop_weight_format=E2M1_X2``. Every refusal names the operand or the config field, before
     anything is packed or planned."""
@@ -431,7 +530,12 @@ class FP6MLPProjJoinedMXFunction(torch.autograd.Function):
     projection is ONE GEMM over Ko + F, on ``mlp_proj_fp6_joined_{fwd,bwd}_impl``. ``x`` is packed here, as for the split form.
     Saves ``y1`` (fc1's output, no bias), the column packs the backward GEMMs read and ``b1``; backward returns the gradients
     of ``x``, ``w1``, ``b1``, ``o`` and ``w_o`` (the GEMMs for a gradient nothing asks for still run; ``grad_o`` is a column
-    view of the projection's input gradient)."""
+    view of the projection's input gradient).
+
+    With ``fuse_bgrad_accum_pattern="megatron"`` the gradient of each of ``w1``, ``w_o`` and ``b1`` that requires one goes to
+    its ``main_grad`` and autograd gets a placeholder for it, as for ``FP6MLPProjMXFunction`` (module docstring): the backward op
+    returns the packs the wgrad GEMMs read and one ``mxfp6_wgrad_into_`` call per weight writes each. The weights are then saved
+    to reach their ``main_grad``."""
 
     @staticmethod
     def forward(
@@ -445,63 +549,218 @@ class FP6MLPProjJoinedMXFunction(torch.autograd.Function):
         proj_layouts: str,
         default_backend: Optional[int],
         triton_colsum: bool,
+        fuse_bgrad_accum_pattern: Optional[str] = None,
+        wgrad_overwrite: Optional[Tuple[bool, bool, bool, bool]] = None,
+        bgrad_into_main_grad: bool = True,
     ):
         x_row, x_row_s, x_col, x_col_s = mlp_proj_fp6_pack_x(x, fc1_layouts, True)
         out, y1, *saved = mlp_proj_fp6_joined_fwd_impl(
             x_row, x_row_s, w1, b1, o, w_o, fc1_layouts, proj_layouts, True, default_backend
         )
-        ctx.save_for_backward(y1, x_col, x_col_s, *saved, b1)
-        ctx.layouts = (fc1_layouts, proj_layouts)
-        ctx.k, ctx.ko = x.shape[1], o.shape[1]  # the blobs carry no shape
-        ctx.default_backend = default_backend
-        ctx.triton_colsum = triton_colsum
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        y1, x_col, x_col_s, *saved, b1 = ctx.saved_tensors
-        fc1_layouts, proj_layouts = ctx.layouts
-        # the one conversion, here where its cost is visible: the incoming gradient may be an expanded or non-bf16 view
-        grad_out = grad_out.to(torch.bfloat16).contiguous()
-        want_b1_grad = b1 is not None and ctx.needs_input_grad[2]
-        grad_x, grad_w1, grad_b1, grad_o, grad_w_o = mlp_proj_fp6_joined_bwd_impl(
-            grad_out,
+        fuse = fuse_bgrad_accum_pattern is not None
+        ctx.fuse_w1 = fuse and w1.requires_grad
+        ctx.fuse_w_o = fuse and w_o.requires_grad
+        ctx.fuse_b1 = fuse and bgrad_into_main_grad and b1 is not None and b1.requires_grad
+        ctx.save_for_backward(
             y1,
             x_col,
             x_col_s,
             *saved,
             b1,
-            fc1_layouts,
+            w1 if ctx.fuse_w1 else None,
+            w_o if ctx.fuse_w_o else None,
+        )
+        ctx.layouts = (fc1_layouts, proj_layouts)
+        ctx.k, ctx.ko = x.shape[1], o.shape[1]  # the blobs carry no shape
+        ctx.default_backend = default_backend
+        ctx.triton_colsum = triton_colsum
+        ctx.wgrad_overwrite = wgrad_overwrite
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        y1, x_col, x_col_s, *saved, b1, w1, w_o = ctx.saved_tensors
+        fc1_layouts, proj_layouts = ctx.layouts
+        # the one conversion, here where its cost is visible: the incoming gradient may be an expanded or non-bf16 view
+        grad_out = grad_out.to(torch.bfloat16).contiguous()
+        want_b1_grad = b1 is not None and ctx.needs_input_grad[2]
+        # The buffers the gradients go to (None: returned), and per buffer whether the store replaces it (beta = 0)
+        w1_main_grad = w1.main_grad if ctx.fuse_w1 else None
+        w_o_main_grad = w_o.main_grad if ctx.fuse_w_o else None
+        b1_main_grad = b1.main_grad if ctx.fuse_b1 and want_b1_grad else None
+        if (
+            ctx.wgrad_overwrite is None
+        ):  # no tuple: the switch decides, and the op body asks each buffer (None) at runtime
+            w1_overwrite = b1_overwrite = w_o_overwrite = (
+                None if envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT else False
+            )
+        else:  # the caller decided (mlp_proj_fp6 checked it against the buffers)
+            w1_overwrite, b1_overwrite, w_o_overwrite, _ = ctx.wgrad_overwrite
+        cat_col, cat_col_s = saved[0], saved[1]
+        grad_x, grad_w1, grad_b1, grad_o, grad_w_o, g1_col, g1_col_s, gj_col, gj_col_s = (
+            mlp_proj_fp6_joined_bwd_impl(
+                grad_out,
+                y1,
+                x_col,
+                x_col_s,
+                *saved,
+                b1,
+                fc1_layouts,
+                proj_layouts,
+                ctx.k,
+                ctx.ko,
+                want_b1_grad,
+                ctx.default_backend,
+                ctx.triton_colsum,
+                w1_main_grad is not None,
+                w_o_main_grad is not None,
+            )
+        )
+        # One op per buffer: the buffers are views of one gradient buffer, and the compiler clones the storage of every
+        # mutated argument of an op after the first on a storage (mlp_fp6_impl module docstring)
+        m, f, h = grad_out.shape[0], y1.shape[1], grad_out.shape[1]
+        if w_o_main_grad is not None:
+            mxfp6_wgrad_into_(
+                gj_col,
+                gj_col_s,
+                cat_col,
+                cat_col_s,
+                w_o_main_grad,
+                h,
+                ctx.ko + f,
+                m,
+                proj_layouts.split(",")[2],
+                ctx.default_backend,
+                w_o_overwrite,
+            )
+        if w1_main_grad is not None:
+            mxfp6_wgrad_into_(
+                g1_col,
+                g1_col_s,
+                x_col,
+                x_col_s,
+                w1_main_grad,
+                f,
+                ctx.k,
+                m,
+                fc1_layouts.split(",")[2],
+                ctx.default_backend,
+                w1_overwrite,
+            )
+        if b1_main_grad is not None:
+            mlp_fp6_bgrad_into_(grad_b1, b1_main_grad, b1_overwrite)
+        # A parameter whose gradient went to main_grad still gets one, which Megatron's hook drops unread
+        if w1_main_grad is not None:
+            grad_w1 = _main_grad_placeholder(w1)
+        if w_o_main_grad is not None:
+            grad_w_o = _main_grad_placeholder(w_o)
+        if b1_main_grad is not None:
+            grad_b1 = _main_grad_placeholder(b1)
+        return (
+            grad_x,
+            grad_w1,
+            grad_b1 if want_b1_grad else None,
+            grad_o,
+            grad_w_o,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+class A6W6MLPProjActFunction(torch.autograd.Function):
+    """``cat([o, gelu_tanh(act + b1)], 1) @ w_o.T`` in the A6W6 recipe for a pending activation ``act`` (a ``PendingActivation`` of
+    ``linear_act_fp6``, which carries ``b1``), on ``mlp_proj_fp6_joined_act_{fwd,bwd}_impl``, with ``w_o`` the whole ``[H, Ko + F]``
+    out-projection weight. Saves the column packs of ``[o | activation]`` and of ``w_o``; backward returns the gradients of ``o``
+    and ``w_o``, and for ``act`` the gradient carrier of its column view of the input gradient (``PendingActivation.carrier``: the
+    type of the output it is the gradient of, which ``torch.compile`` needs). With ``fuse_bgrad_accum_pattern="megatron"`` the
+    weight gradient goes to ``w_o.main_grad`` (``mxfp6_wgrad_into_``) and autograd gets a placeholder; ``w_o`` is then saved to
+    reach it."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        o: torch.Tensor,
+        act: torch.Tensor,
+        w_o: torch.Tensor,
+        proj_layouts: str,
+        default_backend: Optional[int],
+        fuse_bgrad_accum_pattern: Optional[str],
+        wgrad_overwrite: Optional[bool],
+        tag: str,
+    ):
+        out, cat_col, cat_col_s, wo_col, wo_col_s = mlp_proj_fp6_joined_act_fwd_impl(
+            o, act, None, w_o, proj_layouts, True, default_backend
+        )
+        ctx.fuse_w_o = fuse_bgrad_accum_pattern is not None and w_o.requires_grad
+        ctx.save_for_backward(cat_col, cat_col_s, wo_col, wo_col_s, w_o if ctx.fuse_w_o else None)
+        ctx.proj_layouts, ctx.default_backend, ctx.wgrad_overwrite, ctx.tag = (
             proj_layouts,
-            ctx.k,
-            ctx.ko,
-            want_b1_grad,
+            default_backend,
+            wgrad_overwrite,
+            tag,
+        )
+        ctx.ko, ctx.f = o.shape[1], act.shape[1]
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        cat_col, cat_col_s, wo_col, wo_col_s, w_o = ctx.saved_tensors
+        # the one conversion, here where its cost is visible: the incoming gradient may be an expanded or non-bf16 view
+        grad_out = grad_out.to(torch.bfloat16).contiguous()
+        w_o_main_grad = w_o.main_grad if ctx.fuse_w_o else None
+        if ctx.wgrad_overwrite is None:
+            w_o_overwrite = None if envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT else False
+        else:
+            w_o_overwrite = ctx.wgrad_overwrite
+        ko, f = ctx.ko, ctx.f
+        grad_cat, grad_w_o, g_col, g_col_s = mlp_proj_fp6_joined_act_bwd_impl(
+            grad_out,
+            cat_col,
+            cat_col_s,
+            wo_col,
+            wo_col_s,
+            ctx.proj_layouts,
+            ko,
+            f,
             ctx.default_backend,
-            ctx.triton_colsum,
+            w_o_main_grad is not None,
         )
-        return grad_x, grad_w1, grad_b1 if want_b1_grad else None, grad_o, grad_w_o, None, None, None, None
-
-
-def _refuse_joined_main_grad_arguments(fuse_bgrad_accum_pattern: Optional[str], wgrad_overwrite) -> None:
-    """The unsplit A6W6 form returns its weight gradients, as the A6W4 branch does: ``fuse_bgrad_accum_pattern`` and
-    ``wgrad_overwrite`` send them to ``main_grad`` per weight, so a caller that passes either gets an error naming it, before
-    anything is checked or claimed."""
-    if wgrad_overwrite is not None:
-        raise ValueError(
-            "mlp_proj_fp6: wgrad_overwrite is not supported with w_2=None (the unsplit out-projection weight): it "
-            "chooses how a weight gradient goes to main_grad, and the unsplit form returns its weight gradients."
-        )
-    if fuse_bgrad_accum_pattern is not None:
-        raise ValueError(
-            f"mlp_proj_fp6: fuse_bgrad_accum_pattern={fuse_bgrad_accum_pattern!r} is not supported with w_2=None (the "
-            "unsplit out-projection weight): its weight gradients are returned, not accumulated into main_grad."
+        if w_o_main_grad is not None:
+            mxfp6_wgrad_into_(
+                g_col,
+                g_col_s,
+                cat_col,
+                cat_col_s,
+                w_o_main_grad,
+                grad_out.shape[1],
+                ko + f,
+                grad_out.shape[0],
+                ctx.proj_layouts.split(",")[2],
+                ctx.default_backend,
+                w_o_overwrite,
+            )
+            grad_w_o = _main_grad_placeholder(w_o)
+        return (
+            grad_cat[:, :ko],
+            PendingActivation.carrier(grad_cat[:, ko:], ctx.tag),
+            grad_w_o,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
 
 
 def _check_joined_operands(x, w1, b1, o, w_o, b_out) -> None:
-    """The unsplit A6W6 form's operand rules, before anything is packed or planned: every operand bf16 on ``x``'s device, the
-    shapes of ``mlp_proj_fp6_joined_shape_error``, and no pre-quantized weight (its packs are of the two column blocks, not of
-    the whole weight)."""
+    """The unsplit A6W6 form's operand rules, before anything is packed or planned: every operand bf16 on ``x``'s device and
+    the shapes of ``mlp_proj_fp6_joined_shape_error``. ``w1`` and ``w_o`` may be pre-quantized weights
+    (``MXFP6PrequantizedWeight``: ``w1`` of ``[F, K]`` and ``w_o`` of ``[H, Ko + F]`` planes, the whole weight each)."""
     for name, tensor in (("x", x), ("w1", w1), ("o", o), ("w_o", w_o), ("b1", b1), ("b_out", b_out)):
         if tensor is None:
             continue
@@ -511,12 +770,6 @@ def _check_joined_operands(x, w1, b1, o, w_o, b_out) -> None:
             raise ValueError(
                 f"mlp_proj_fp6 operands must share one device, got x on {x.device} and {name} on {tensor.device}."
             )
-    for name, weight in (("w1", w1), ("w_o", w_o)):
-        if isinstance(weight, MXFP6PrequantizedWeight):
-            raise ValueError(
-                f"mlp_proj_fp6: {name} is a pre-quantized weight, which the unsplit form (w_2=None) does not read; "
-                "pass the two column blocks (w_o and w_2) for pre-quantized weights."
-            )
     problem = mlp_proj_fp6_joined_shape_error(x.shape, w1.shape, o.shape, w_o.shape)
     if problem is not None:
         raise ValueError(f"mlp_proj_fp6: {problem}.")
@@ -525,7 +778,19 @@ def _check_joined_operands(x, w1, b1, o, w_o, b_out) -> None:
             raise ValueError(f"mlp_proj_fp6: {name} must have shape ({width},), got {tuple(bias.shape)}.")
 
 
-def _mlp_proj_fp6_joined(x, w1, b1, o, w_o, b_out, config: Float6QuantConfig, triton_colsum: bool):
+def _mlp_proj_fp6_joined(
+    x,
+    w1,
+    b1,
+    o,
+    w_o,
+    b_out,
+    config: Float6QuantConfig,
+    triton_colsum: bool,
+    fuse_bgrad_accum_pattern: Optional[str] = None,
+    wgrad_overwrite=None,
+    bgrad_into_main_grad: bool = True,
+):
     """``mlp_proj_fp6`` for ``w_2=None`` in the A6W6 recipe: the out-projection as one GEMM over Ko + F. Every refusal
     names the operand or the layout, before anything is packed."""
     _check_joined_operands(x, w1, b1, o, w_o, b_out)
@@ -544,14 +809,111 @@ def _mlp_proj_fp6_joined(x, w1, b1, o, w_o, b_out, config: Float6QuantConfig, tr
             f"mlp_proj_fp6: w_2=None (one GEMM over Ko + F) is not available for this config and shape: {problem}."
         )
     if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (x, w1, b1, o, w_o)):
-        out = FP6MLPProjJoinedMXFunction.apply(
-            x, w1, b1, o, w_o, fc1_layouts, proj_layouts, default_backend, triton_colsum
-        )
+        claimed = _claim_main_grads(w1, b1, w_o, None, fuse_bgrad_accum_pattern, bgrad_into_main_grad)
+        try:
+            if wgrad_overwrite is not None:
+                _check_overwrite_buffers(
+                    wgrad_overwrite, w1, b1, w_o, None, fc1_layouts, proj_layouts, proj_layouts
+                )
+            out = FP6MLPProjJoinedMXFunction.apply(
+                x,
+                w1,
+                b1,
+                o,
+                w_o,
+                fc1_layouts,
+                proj_layouts,
+                default_backend,
+                triton_colsum,
+                fuse_bgrad_accum_pattern,
+                wgrad_overwrite,
+                bgrad_into_main_grad,
+            )
+        except Exception:
+            # a refused call leaves nothing marked: the caller may fall back to another path with these parameters
+            _release_main_grad_claims(claimed)
+            raise
     else:
         x_row, x_row_s, _, _ = mlp_proj_fp6_pack_x(x, fc1_layouts, False)
         out = mlp_proj_fp6_joined_fwd_impl(
             x_row, x_row_s, w1, b1, o, w_o, fc1_layouts, proj_layouts, False, default_backend
         )[0]
+    return out if b_out is None else out + b_out
+
+
+def _check_a6w6_pending_operands(act, w1, b1, o, w_o, w_2, b_out) -> None:
+    """The A6W6 consumer of a pending activation's operand rules, before anything is packed or planned: ``w1``, ``b1`` and ``w_2``
+    are ``None`` (the producer applied the first linear and carries ``b1``; ``w_o`` is the whole ``[H, Ko + F]`` weight), every
+    operand bf16 on ``o``'s device, the shapes of ``mlp_proj_fp6_joined_act_shape_error``. The activation's kind, recipe and bias
+    are checked where the consumer op takes it (``PendingActivation``'s dispatch)."""
+    for name, value in (("w1", w1), ("b1", b1), ("w_2", w_2)):
+        if value is not None:
+            raise ValueError(
+                f"mlp_proj_fp6: x is a PendingActivation, so the first linear is the producer's and {name} must be None "
+                f"(got a tensor of shape {tuple(value.shape)}); w_o is the whole [H, Ko + F] weight."
+            )
+    for name, tensor in (("x", act), ("o", o), ("w_o", w_o), ("b_out", b_out)):
+        if tensor is None:
+            continue
+        if tensor.dtype != torch.bfloat16:
+            raise TypeError(f"mlp_proj_fp6 operands must be bf16, got {name}={tensor.dtype}.")
+        if tensor.device != o.device:
+            raise ValueError(
+                f"mlp_proj_fp6 operands must share one device, got o on {o.device} and {name} on {tensor.device}."
+            )
+    problem = mlp_proj_fp6_joined_act_shape_error(o.shape, act.shape, w_o.shape)
+    if problem is not None:
+        raise ValueError(f"mlp_proj_fp6: A6W6 pending activation: {problem}.")
+    if b_out is not None and tuple(b_out.shape) != (w_o.shape[0],):
+        raise ValueError(f"mlp_proj_fp6: b_out must have shape ({w_o.shape[0]},), got {tuple(b_out.shape)}.")
+
+
+def _mlp_proj_fp6_joined_pending(
+    act,
+    o,
+    w_o,
+    b_out,
+    config: Float6QuantConfig,
+    fuse_bgrad_accum_pattern: Optional[str],
+    wgrad_overwrite,
+):
+    """``mlp_proj_fp6`` for the A6W6 recipe over a pending activation: the out-projection of ``cat([o, gelu_tanh(act + b1)])`` as
+    one GEMM over Ko + F (the first linear is the producer's). Every refusal names the operand or the layout, before anything is
+    packed or planned."""
+    supported, reason = check_mxfp6_support(o.device)
+    if not supported:
+        raise RuntimeError(reason)
+    m, ko, f, h = o.shape[0], o.shape[1], act.shape[1], w_o.shape[0]
+    proj = mxfp6_linear_plan(m, h, ko + f, trans_a=False, trans_b=True, config=config, device=o.device)
+    proj_layouts = join_mlp_fp6_layouts(proj)
+    default_backend = None if config.default_backend is None else config.default_backend.value
+    problem = joined_pack_error(proj_layouts, m, ko, f)
+    if problem is not None:
+        raise ValueError(
+            f"mlp_proj_fp6: a pending activation (one GEMM over Ko + F) is not available for this config and shape: {problem}."
+        )
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (act, o, w_o)):
+        claimed = _claim_main_grads(None, None, w_o, None, fuse_bgrad_accum_pattern, False)
+        try:
+            if wgrad_overwrite is not None:
+                _check_overwrite_buffers(
+                    wgrad_overwrite, None, None, w_o, None, proj_layouts, proj_layouts, proj_layouts
+                )
+            out = A6W6MLPProjActFunction.apply(
+                o,
+                act,
+                w_o,
+                proj_layouts,
+                default_backend,
+                fuse_bgrad_accum_pattern,
+                None if wgrad_overwrite is None else wgrad_overwrite[2],
+                A6W6KernelSet.name,
+            )
+        except Exception:
+            _release_main_grad_claims(claimed)
+            raise
+    else:
+        out = mlp_proj_fp6_joined_act_fwd_impl(o, act, None, w_o, proj_layouts, False, default_backend)[0]
     return out if b_out is None else out + b_out
 
 
@@ -697,8 +1059,8 @@ def _check_operands(x, w1, b1, o, w_o, w_2, b_out) -> None:
 
 
 def mlp_proj_fp6(
-    x: torch.Tensor,
-    w1: torch.Tensor,
+    x: Union[torch.Tensor, PendingActivation],
+    w1: Optional[torch.Tensor],
     b1: Optional[torch.Tensor],
     o: torch.Tensor,
     w_o: torch.Tensor,
@@ -720,8 +1082,10 @@ def mlp_proj_fp6(
     tanh GELU applied inside the packer that writes the activation's operand (module docstring). gfx950 only.
 
     Args:
-        x: Input of the MLP, ``[M, K]``, bf16.
-        w1: fc1 weight, ``[F, K]`` (a ``torch.nn.Linear`` weight), bf16.
+        x: Input of the MLP, ``[M, K]``, bf16. Or the :class:`PendingActivation` that
+            ``linear_act_fp6`` returned (the pre-activation of the first linear, ``[M, F]``): the projection is then over
+            ``cat([o, gelu_tanh(x)])`` and ``w1``, ``b1`` and ``w_2`` must be ``None`` (module docstring).
+        w1: fc1 weight, ``[F, K]`` (a ``torch.nn.Linear`` weight), bf16; ``None`` when ``x`` is a pending activation.
         b1: fc1 bias, ``[F]``, bf16, or ``None``.
         o: The second input of the projection (a single block's attention output), ``[M, Ko]``, bf16.
         w_o: The out-projection's weight over ``o``, ``[H, Ko]``, bf16 (the first ``Ko`` columns of a ``torch.nn.Linear``
@@ -793,16 +1157,39 @@ def mlp_proj_fp6(
             f"fuse_bgrad_accum_pattern must be None or 'megatron', got {fuse_bgrad_accum_pattern!r}."
         )
     a6w4 = mxfp6_fprop_is_a6w4(config)
+    pending = isinstance(x, PendingActivation)
+    if not pending and w1 is None:
+        raise ValueError(
+            "mlp_proj_fp6: w1 is None, which only a PendingActivation x allows (the first linear is then the producer's)."
+        )
     if a6w4:
         _refuse_a6w4_main_grad_arguments(fuse_bgrad_accum_pattern, wgrad_overwrite)
-    elif w_2 is None:
-        _refuse_joined_main_grad_arguments(fuse_bgrad_accum_pattern, wgrad_overwrite)
     _check_bgrad_into_main_grad(bgrad_into_main_grad, fuse_bgrad_accum_pattern)
     wgrad_overwrite = _check_wgrad_overwrite(wgrad_overwrite, fuse_bgrad_accum_pattern, bgrad_into_main_grad)
+    if pending:
+        if a6w4:
+            _check_a6w4_pending_operands(x, w1, b1, o, w_o, w_2, b_out)
+            return _mlp_proj_fp6_a6w4_pending(x, o, w_o, b_out, config, merged_act_pack)
+        _check_a6w6_pending_operands(x, w1, b1, o, w_o, w_2, b_out)
+        return _mlp_proj_fp6_joined_pending(
+            x, o, w_o, b_out, config, fuse_bgrad_accum_pattern, wgrad_overwrite
+        )
     if a6w4:
         return _mlp_proj_fp6_a6w4(x, w1, b1, o, w_o, w_2, b_out, config, merged_act_pack)
     if w_2 is None:
-        return _mlp_proj_fp6_joined(x, w1, b1, o, w_o, b_out, config, triton_colsum)
+        return _mlp_proj_fp6_joined(
+            x,
+            w1,
+            b1,
+            o,
+            w_o,
+            b_out,
+            config,
+            triton_colsum,
+            fuse_bgrad_accum_pattern,
+            wgrad_overwrite,
+            bgrad_into_main_grad,
+        )
     _check_operands(x, w1, b1, o, w_o, w_2, b_out)
     supported, reason = check_mxfp6_support(x.device)
     if not supported:

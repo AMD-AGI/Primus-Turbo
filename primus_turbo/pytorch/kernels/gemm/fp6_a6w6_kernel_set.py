@@ -22,13 +22,19 @@ gives that operand, so the packers write every operand in the layout its GEMM re
                                layouts); the blobs of ``quantize_mxfp6_dual`` of ``[o | gelu(y + bias)]``, never assembled
                                (the FlyDSL pair kernel differs from the HIP packers only in the row-pack code bytes of a group
                                that holds several infinities)
-    pack_weight                ``quantize_mxfp6_dual`` (forward + dgrad operands in one launch) or ``quantize_mxfp6_row``
+    pack_weight                ``quantize_mxfp6_dual`` (forward + dgrad operands in one launch) or ``quantize_mxfp6_row``; a pre-quantized
+                               weight (``MXFP6PrequantizedWeight``) answers both with the packs it holds
     fprop      the GEMM        ``gemm_fp6_impl`` (FLYDSL, FLYDSL_HYBRID or AITER by the plan and ``default_backend``); no bias
                with an         in the GEMM: the pre-activation is the bias-free output and the leg ``(y, GELU, bias)`` carries
                activation      the bias, which the consumer's pack adds before its GELU (``Fprop.grad_bias`` is that bias)
     pack_grad  plain           ``quantize_mxfp6_dual``
                GELU'           ``quantize_mxfp6_fused_dual(..., BIAS_GELU_BACKWARD)``: gelu_tanh'(y + bias) * grad, packed without
                                being assembled, and the bias gradient's fp32 column-sum partials
+               plain + GELU'   with ``two_source_grad_pack``, ``[plain | gelu_tanh'(y + bias) * grad]`` as ONE gradient operand:
+                               ``quantize_mxfp6_joined_dual(x0=plain, x1=y, aux1=grad, bias1=bias, BIAS_GELU_BACKWARD)``, two
+                               launches, any tilescale layouts, every source read in place at its own row stride (a producer
+                               whose last columns are the activation: the head's gradient and the activation's are the column
+                               blocks of one ``[M, N]``); the partials are the activation's columns' only
     finish_bias_grad           ``partials.sum(0).to(bf16)`` or, with ``triton_colsum``, one Triton column sum (the same fp32 sums
                                in another order)
     dgrad, wgrad               ``gemm_fp6_impl`` with the plan's backward layouts; ``wgrad(..., into=)`` is ``gemm_fp6_out_impl``
@@ -41,11 +47,14 @@ One set is one linear: it is bound to the linear's plan and ``(m, n, k)`` (the f
 and wgrad GEMMs follow from them), so the compositions do not pass dimensions. An op with several linears makes one set per
 linear, and a consumer with a weight per leg is handed one per leg (``fp6_halves``). The options are part of the set, not of
 the compositions: ``triton_colsum`` (how ``finish_bias_grad`` sums), ``merged_act_pack`` (``pack_act`` of two legs, one
-operand each) and ``merged_legs`` (``pack_act`` of two legs as one operand: a consumer with ONE weight and one GEMM over the
-legs' whole width, ``Caps.joined_legs``; the one option that changes numerics, ``mlp_proj_fp6_joined_impl``).
+operand each), ``merged_legs`` (``pack_act`` of two legs as one operand: a consumer with ONE weight and one GEMM over the
+legs' whole width, ``Caps.joined_legs``; the one option that changes numerics, ``mlp_proj_fp6_joined_impl``) and
+``two_source_grad_pack`` (``pack_grad`` of two sources as one operand: a producer whose output ``[M, N]`` is the head and the
+pending activation, one dgrad over all ``N``; ``Caps.two_source_grad_pack``, ``linear_act_fp6_a6w6_impl``; the dgrad over
+``N`` is one accumulation where the two linears' dgrads were summed in bf16, so it is not today's numerics either).
 
-With ``merged_legs`` off this set changes no numerics and no kernel of the A6W6 ops that run on it; ``mlp_fp6_impl`` and
-``mlp_proj_fp6_impl`` have the ops, their custom-op schemas, fakes and launch order.
+With ``merged_legs`` and ``two_source_grad_pack`` off this set changes no numerics and no kernel of the A6W6 ops that run on it;
+``mlp_fp6_impl`` and ``mlp_proj_fp6_impl`` have the ops, their custom-op schemas, fakes and launch order.
 """
 
 import dataclasses
@@ -87,7 +96,7 @@ from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
 )
 from primus_turbo.triton.reduce.colsum_kernel import colsum_kernel
 
-__all__ = ["A6W6KernelSet", "joined_pack_error"]
+__all__ = ["A6W6KernelSet", "grad_joined_pack_error", "joined_pack_error"]
 
 _MX = ScalingGranularity.MX_BLOCKWISE.value
 _SEP = ","
@@ -180,6 +189,17 @@ def joined_pack_error(layouts: str, m: int, w0: int, w1: int) -> Optional[str]:
     return f"{why} (the joined pack needs the tilescale layouts; this linear's are {_roles(layouts).layouts})"
 
 
+def grad_joined_pack_error(layouts: str, m: int, w0: int, w1: int) -> Optional[str]:
+    """Why ``pack_grad`` of two sources (``two_source_grad_pack``) cannot pack ``[m, w0] | [m, w1]`` as the one gradient
+    ``[m, w0 + w1]`` of the linear whose plan is ``layouts``, or None: the joined packer writes tilescale layouts only, and the
+    gradient is packed in the dgrad GEMM's A layout and the wgrad GEMM's A layout. Pure arithmetic."""
+    roles = _roles(layouts)
+    why = mxfp6_joined_pack_error(m, w0, w1, roles.g_n, roles.g_m)
+    if not why:
+        return None
+    return f"{why} (the joined gradient pack needs the tilescale layouts; this linear's are {roles.layouts})"
+
+
 class A6W6KernelSet:
     """The kernel set of ONE linear ``[m, k] x [n, k]^T`` of an A6W6 fused op (module docstring).
 
@@ -191,7 +211,10 @@ class A6W6KernelSet:
     ``merged_legs`` (default off) sets ``Caps.joined_legs`` and lets ``pack_act(..., joined=True)`` pack ``[plain | GELU]`` as
     ONE operand for one GEMM over both legs' width, the linear this set is bound to (``k`` = the legs' widths summed): one launch
     when the layouts are ``MXFP6_PAIR_LAYOUTS`` and ``mxfp6_pair_pack_error`` allows the shape, else the joined packer's two
-    (any tilescale layouts, 256-multiples); ``joined_pack_error`` is the op's check before it packs anything."""
+    (any tilescale layouts, 256-multiples); ``joined_pack_error`` is the op's check before it packs anything;
+    ``two_source_grad_pack`` (default off) sets ``Caps.two_source_grad_pack`` and lets ``pack_grad`` take two sources, a plain
+    gradient and a GELU one, as ONE gradient operand (``[m, n]`` = the two column blocks side by side; ``n`` is the linear's own,
+    the producer's): the joined packer's two launches, any tilescale layouts; ``grad_joined_pack_error`` is the op's check."""
 
     name = "A6W6"
     caps = Caps(
@@ -215,6 +238,7 @@ class A6W6KernelSet:
         triton_colsum: bool = False,
         merged_act_pack: bool = False,
         merged_legs: bool = False,
+        two_source_grad_pack: bool = False,
     ):
         self.roles = _roles(layouts)
         self.m, self.n, self.k = m, n, k
@@ -222,7 +246,10 @@ class A6W6KernelSet:
         self.triton_colsum = triton_colsum
         self.merged_act_pack = merged_act_pack
         self.merged_legs = merged_legs
-        self.caps = dataclasses.replace(type(self).caps, joined_legs=merged_legs)
+        self.two_source_grad_pack = two_source_grad_pack
+        self.caps = dataclasses.replace(
+            type(self).caps, joined_legs=merged_legs, two_source_grad_pack=two_source_grad_pack
+        )
 
     def _check_linear(self, n: int, k: int) -> None:
         if (n, k) != (self.n, self.k):
@@ -357,6 +384,8 @@ class A6W6KernelSet:
         )
 
     def pack_grad(self, legs: Sequence[GradLeg], *, want_bias_grad: bool) -> GradOperand:
+        if len(legs) == 2:
+            return self._pack_grad_two_sources(legs[0], legs[1], want_bias_grad)
         if len(legs) != 1:
             refuse(self.name, "two_source_grad_pack", "the gradient is packed from one source")
         leg = legs[0]
@@ -379,6 +408,62 @@ class A6W6KernelSet:
         # gelu_tanh'(pre + bias) * grad, packed without being assembled; the column sums (when wanted) are the bias gradient
         g_row, g_row_s, g_col, g_col_s, partials = quantize_mxfp6_fused_dual(
             leg.pre, leg.grad, leg.bias, MXFP6Prologue.BIAS_GELU_BACKWARD, want_bias_grad, r.g_n, r.g_m
+        )
+        return GradOperand(
+            Packed(g_row, g_row_s), Packed(g_col, g_col_s), (partials,) if want_bias_grad else ()
+        )
+
+    def _pack_grad_two_sources(self, head: GradLeg, act: GradLeg, want_bias_grad: bool) -> GradOperand:
+        """``[head.grad | gelu_tanh'(act.pre + act.bias) * act.grad]`` as ONE gradient ``[m, n]``, the plain source first: the
+        bytes of ``quantize_mxfp6_dual`` of that matrix, never assembled (the GELU-derivative leg is the BIAS_GELU_BACKWARD
+        prologue of the joined packer's second leg). Every source is read in place at its own row stride (the activation's
+        gradient is a column block of the consumer's input gradient, its pre-activation a column block of the producer's
+        output). The partials, when asked for, are the activation's columns' (the plain source's bias gradient is not this
+        pack's)."""
+        if not self.two_source_grad_pack:
+            refuse(
+                self.name,
+                "two_source_grad_pack",
+                "the gradient is packed from one source (two_source_grad_pack is off)",
+            )
+        if head.kind is not ActKind.NONE or act.kind is not ActKind.GELU_TANH:
+            refuse(
+                self.name,
+                "two_source_grad_pack of these legs",
+                f"the two-source pack takes (NONE, GELU_TANH), got ({head.kind.name}, {act.kind.name})",
+            )
+        if act.kind not in self.caps.act_grad_in_pack:
+            refuse(
+                self.name, "act_grad_in_pack", f"the derivative of {act.kind.name} is not applied in the pack"
+            )
+        if head.pre is not None or head.bias is not None:
+            raise ValueError("A6W6 gradient pack: the plain source takes no pre-activation and no bias")
+        if act.pre is None:
+            raise ValueError("A6W6 gradient pack: the GELU-derivative source needs the saved pre-activation")
+        w0, w1 = head.grad.shape[1], act.grad.shape[1]
+        if (
+            head.grad.shape[0] != self.m
+            or act.grad.shape[0] != self.m
+            or tuple(act.pre.shape) != tuple(act.grad.shape)
+            or w0 + w1 != self.n
+        ):
+            raise ValueError(
+                f"A6W6 gradient pack: the sources {tuple(head.grad.shape)} and {tuple(act.grad.shape)} (pre-activation "
+                f"{tuple(act.pre.shape)}) are not the column blocks of the [m, n] = [{self.m}, {self.n}] gradient"
+            )
+        r = self.roles
+        why = grad_joined_pack_error(_SEP.join(r.layouts), self.m, w0, w1)
+        if why is not None:
+            raise ValueError(f"A6W6 gradient pack: {why}")
+        g_row, g_row_s, g_col, g_col_s, partials = quantize_mxfp6_joined_dual(
+            head.grad,
+            act.pre,
+            act.grad,
+            act.bias,
+            MXFP6Prologue.BIAS_GELU_BACKWARD,
+            want_bias_grad,
+            r.g_n,
+            r.g_m,
         )
         return GradOperand(
             Packed(g_row, g_row_s), Packed(g_col, g_col_s), (partials,) if want_bias_grad else ()

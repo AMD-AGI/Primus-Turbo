@@ -122,10 +122,14 @@ def test_the_capabilities_are_what_the_set_implements():
         epilogue_act=False,
         wgrad_into=True,
     )
-    # merged_legs is the one capability an instance turns on, and only it
+    # merged_legs and two_source_grad_pack are the capabilities an instance turns on, each only itself
     assert _set().caps == A6W6KernelSet.caps
     assert _set(merged_legs=True).caps == dataclasses.replace(A6W6KernelSet.caps, joined_legs=True)
+    assert _set(two_source_grad_pack=True).caps == dataclasses.replace(
+        A6W6KernelSet.caps, two_source_grad_pack=True
+    )
     assert not A6W6KernelSet.caps.joined_legs  # the class (the default recipe) is unchanged
+    assert not A6W6KernelSet.caps.two_source_grad_pack
 
 
 @pytest.mark.parametrize("bad", ["aiter,aiter", "aiter,aiter,aiter,aiter", "aiter,fp8,aiter"])
@@ -444,3 +448,86 @@ def test_joined_pack_error_says_whether_the_linear_can_pack_its_legs_joined(monk
     assert a6w6set.joined_pack_error(TS_LAYOUTS, M, KO, F_) is None
     assert "tilescale layout" in a6w6set.joined_pack_error("aiter,aiter,aiter", M, KO, F_)
     assert "multiples of 256" in a6w6set.joined_pack_error(TS_LAYOUTS, M, 100, F_)
+
+
+# ── the two-source gradient pack (two_source_grad_pack): [head grad | dGELU(act grad)] as ONE operand ───────────────────────
+
+GRAD_LAYOUTS = "tilescale,fp4,fp4"  # tilescale-family layouts: what the joined packer writes
+W0, W1 = 256, 512  # the head's width and the activation's: W0 + W1 = N
+
+
+def _two_source(monkeypatch, **kw):
+    return A6W6KernelSet(GRAD_LAYOUTS, m=M, n=N, k=K, two_source_grad_pack=True, **kw), _Spy(monkeypatch)
+
+
+@pytest.mark.parametrize("want_bias_grad", [True, False])
+def test_two_source_pack_grad_is_one_joined_launch_with_the_dgelu_prologue_on_the_second_source(
+    monkeypatch, want_bias_grad
+):
+    ks, spy = _two_source(monkeypatch)
+    head, pre, grad_act, b1 = _t(M, W0), _t(M, W1), _t(M, W1), _t(W1)
+    out = ks.pack_grad(
+        (GradLeg(head, NONE, None, None), GradLeg(grad_act, GELU, pre, b1)), want_bias_grad=want_bias_grad
+    )
+    (call,) = spy.calls  # one launch of the packer (itself two kernels), nothing else
+    name, args, _ = call
+    r = ks.roles
+    # x0 = the head's gradient, x1 = the saved pre-activation, aux1 = the activation's gradient, then the bias, the prologue
+    assert name == "joined_dual"
+    assert all(a is b for a, b in zip(args[:4], (head, pre, grad_act, b1)))
+    assert args[4:] == (MXFP6Prologue.BIAS_GELU_BACKWARD, want_bias_grad, r.g_n, r.g_m)
+    assert (
+        isinstance(out, GradOperand)
+        and out.row.q.tolist() == [10, 10, 10, 10]
+        and out.col.q.tolist()[0] == 12
+    )
+    assert len(out.bias_grads) == int(want_bias_grad)
+
+
+def test_two_source_pack_grad_refuses_before_any_kernel_runs(monkeypatch):
+    ks, spy = _two_source(monkeypatch)
+    plain = GradLeg(_t(M, W0), NONE, None, None)
+    act = GradLeg(_t(M, W1), GELU, _t(M, W1), None)
+    with pytest.raises(NotImplementedError, match="two_source_grad_pack of these legs"):
+        ks.pack_grad((act, plain), want_bias_grad=False)
+    with pytest.raises(NotImplementedError, match="two_source_grad_pack of these legs"):
+        ks.pack_grad((plain, plain), want_bias_grad=False)
+    with pytest.raises(ValueError, match="takes no pre-activation and no bias"):
+        ks.pack_grad((GradLeg(_t(M, W0), NONE, None, _t(W0)), act), want_bias_grad=False)
+    with pytest.raises(ValueError, match="needs the saved pre-activation"):
+        ks.pack_grad((plain, GradLeg(_t(M, W1), GELU, None, None)), want_bias_grad=False)
+    with pytest.raises(ValueError, match="column blocks of the"):  # widths that do not add up to N
+        ks.pack_grad((GradLeg(_t(M, W0 * 2), NONE, None, None), act), want_bias_grad=False)
+    with pytest.raises(ValueError, match="column blocks of the"):  # pre-activation of another shape
+        ks.pack_grad((plain, GradLeg(_t(M, W1), GELU, _t(M, W1 + 256), None)), want_bias_grad=False)
+    off = A6W6KernelSet(GRAD_LAYOUTS, m=M, n=N, k=K)  # the option is off
+    with pytest.raises(NotImplementedError, match="no two_source_grad_pack.*is off"):
+        off.pack_grad((plain, act), want_bias_grad=False)
+    assert spy.calls == []
+
+
+@pytest.mark.parametrize(
+    "layouts, m, w0, w1, want",
+    [
+        ("tilescale,fp4,fp4", 256, 256, 512, None),
+        ("tilescale,tilescale,tilescale", 512, 768, 1024, None),
+        ("tilescale,fp4,fp4", 256, 256, 500, "multiples of 256"),
+        ("tilescale,fp4,fp4", 200, 256, 512, "multiples of 256"),
+        ("tilescale,fp4,aiter", 256, 256, 512, "tilescale layouts"),
+        ("aiter,aiter,aiter", 256, 256, 512, "tilescale layouts"),
+    ],
+)
+def test_grad_joined_pack_error_is_arithmetic_on_the_plan_and_the_shape(layouts, m, w0, w1, want):
+    why = a6w6set.grad_joined_pack_error(layouts, m, w0, w1)
+    assert (why is None) if want is None else (want in why)
+
+
+def test_a_two_source_pack_of_the_aiter_layout_is_refused(monkeypatch):
+    ks = A6W6KernelSet("tilescale,fp4,aiter", m=M, n=N, k=K, two_source_grad_pack=True)
+    spy = _Spy(monkeypatch)
+    with pytest.raises(ValueError, match="tilescale layouts"):
+        ks.pack_grad(
+            (GradLeg(_t(M, W0), NONE, None, None), GradLeg(_t(M, W1), GELU, _t(M, W1), None)),
+            want_bias_grad=False,
+        )
+    assert spy.calls == []

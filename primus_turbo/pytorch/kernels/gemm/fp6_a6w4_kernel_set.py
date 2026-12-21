@@ -24,6 +24,10 @@ kernel here)::
     pack_grad  plain           ``flydsl_quant_mxfp4_h16_dual``
                GELU'           ``flydsl_quant_mxfp4_h16_dual_bias_dgelu`` (gelu_tanh'(pre) * grad, packed without being
                                assembled; the column sums, f32 atomics, are the bias gradient)
+               plain + GELU'   ``flydsl_quant_mxfp4_h16_dual_bias_legs_dgelu``: the gradient is the two column blocks
+                               ``[plain | gelu_tanh'(pre) * grad]`` of one ``[M, N]`` (a producer whose last columns are
+                               an activation), packed in one launch without the concatenation or the derivative
+                               written; each source and ``pre`` may have any row stride; one column-sum vector over ``N``
     dgrad, wgrad               ``gemm_fp6_a6w4_impl._mxfp4_gemm`` (the stock MXFP4 GEMM, FLYDSL pinned)
 
 Numerics this set carries (the compositions do not): the bias is in the GEMM's epilogue, so ``Fprop.out`` is the biased
@@ -41,10 +45,11 @@ attaches no packs raises ``RuntimeError``: the two are one function of the shape
 would run the GEMM twice. The taken path hands back the pre-activation without its ``a6w4_dual`` attribute: the tensor is
 saved for the backward, and an attribute on it would keep the consumer's packs alive until then.
 
-Not built (no caller yet): ``two_source_grad_pack`` (``dual_bias_legs_dgelu`` exists), ``segmented_legs``, ``wgrad_into`` (a
-``wgrad`` that writes into a caller's buffer), a plain gradient pack that also finishes a bias gradient (``gemm_fp6`` runs ``dual_bias``
-itself); each is a flag that is False here (or no argument) and a refusal in the primitive that would need it. The bias gradient of the dGELU pack comes from f32 atomics, so it is not run-to-run
-deterministic; no Turbo op has a deterministic-mode switch for it.
+Not built (no caller yet): ``segmented_legs``, a ``wgrad`` that writes into a caller's buffer, a plain gradient pack that
+also finishes a bias gradient (``gemm_fp6`` runs ``dual_bias`` itself), a two-source pack of any other pair than
+``(plain, GELU')``; each is a flag that is False here (or no argument) and a refusal in the primitive that would need it. The
+bias gradient of the dGELU packs comes from f32 atomics, so it is not run-to-run deterministic; no Turbo op has a
+deterministic-mode switch for it.
 """
 
 from typing import Optional, Sequence, Tuple
@@ -81,7 +86,7 @@ class A6W4KernelSet:
         act_grad_in_pack=frozenset({ActKind.GELU_TANH}),
         joined_legs=True,
         segmented_legs=False,
-        two_source_grad_pack=False,
+        two_source_grad_pack=True,
         epilogue_act=True,
         wgrad_into=False,
     )
@@ -179,8 +184,10 @@ class A6W4KernelSet:
         return Fprop(pre, ActLeg(y, act, bias), None)
 
     def pack_grad(self, legs: Sequence[GradLeg], *, want_bias_grad: bool) -> GradOperand:
+        if len(legs) == 2:
+            return self._pack_grad_two_sources(legs[0], legs[1])
         if len(legs) != 1:
-            refuse(self.name, "two_source_grad_pack", "the gradient is packed from one source")
+            refuse(self.name, "two_source_grad_pack", "the gradient is packed from one or two sources")
         leg = legs[0]
         if leg.kind is ActKind.NONE:
             if want_bias_grad:
@@ -207,6 +214,31 @@ class A6W4KernelSet:
             leg.grad, leg.pre, float4_e2m1fn_x2
         )
         return GradOperand(Packed(r1, r1_s), Packed(c1, c1_s), (grad_bias,))
+
+    def _pack_grad_two_sources(self, head: GradLeg, act: GradLeg) -> GradOperand:
+        """``[head.grad | gelu_tanh'(act.pre) * act.grad]`` in one launch: the plain source first, the GELU one last."""
+        if head.kind is not ActKind.NONE or act.kind is not ActKind.GELU_TANH:
+            refuse(
+                self.name,
+                "two_source_grad_pack of these legs",
+                f"the two-source pack takes (NONE, GELU_TANH), got ({head.kind.name}, {act.kind.name})",
+            )
+        if act.kind not in self.caps.act_grad_in_pack:
+            refuse(
+                self.name, "act_grad_in_pack", f"the derivative of {act.kind.name} is not applied in the pack"
+            )
+        if head.pre is not None or head.bias is not None:
+            raise ValueError("A6W4 gradient pack: the plain source takes no pre-activation and no bias")
+        if act.pre is None or act.bias is not None:
+            raise ValueError(
+                "A6W4 gradient pack: the dGELU pack differentiates the saved biased pre-activation and takes no bias "
+                f"input (pre given: {act.pre is not None}, bias given: {act.bias is not None})"
+            )
+        # The column sums come out of the pack (f32 atomics), whether or not the caller wants them.
+        r, r_s, c, c_s, grad_bias = self._h16().flydsl_quant_mxfp4_h16_dual_bias_legs_dgelu(
+            head.grad, act.grad, act.pre, float4_e2m1fn_x2
+        )
+        return GradOperand(Packed(r, r_s), Packed(c, c_s), (grad_bias,))
 
     def dgrad(self, g_row: Packed, w_bwd: Packed) -> torch.Tensor:
         # A[rows, c] x B[cols, c]^T on MXFP4 packs, canonical scales (the module attribute: a test or a tap can replace it)
