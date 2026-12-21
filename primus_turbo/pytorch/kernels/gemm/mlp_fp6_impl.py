@@ -32,7 +32,8 @@ strings.
 The weight gradients (fc1's and fc2's) and fc1's bias gradient can go into caller-owned buffers instead of being
 returned: the gradient buffers a framework accumulates into, e.g. Megatron's ``main_grad``. The backward op
 mutates nothing. For a weight whose gradient goes to a buffer (``w1_to_main_grad`` / ``w2_to_main_grad``) it skips the
-wgrad GEMM and returns the packs that GEMM reads; ``mlp_fp6_wgrad_into_`` then runs it into the buffer, and
+wgrad GEMM and returns the packs that GEMM reads; ``mxfp6_wgrad_into_`` (a generic op: any
+weight gradient from its two packs, which ``gemm_fp6`` and ``mlp_proj_fp6`` use as well) then runs it into the buffer, and
 ``mlp_fp6_bgrad_into_`` writes the bias gradient the backward op returns. Each buffer is stored with beta = 0
 (``overwrite``, reported to ``core.grad_ownership``; the buffer's previous contents are replaced) or added into
 (beta = 1, ``add_`` of the gradient, which the A6W6 GEMM has no epilogue for). ``overwrite=None`` lets the body
@@ -72,7 +73,7 @@ __all__ = [
     "mlp_fp6_bwd_impl",
     "mlp_fp6_fwd_impl",
     "mlp_fp6_shape_error",
-    "mlp_fp6_wgrad_into_",
+    "mxfp6_wgrad_into_",
 ]
 
 _MX = ScalingGranularity.MX_BLOCKWISE.value
@@ -209,6 +210,36 @@ def _can_store(main_grad: torch.Tensor, layout: str) -> bool:
     )
 
 
+def _check_wgrad_into(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    main_grad: torch.Tensor,
+    n: int,
+    k: int,
+    layout: str,
+) -> None:
+    """The checks of ``mxfp6_wgrad_into_`` that its fake makes as well (metadata only, no address: ``data_ptr()`` is
+    not readable on a traced tensor): the layout is one the MXFP6 GEMMs know, ``main_grad`` is a floating-point
+    ``[N, K]`` buffer on the operands' device. The blobs are checked by the GEMM."""
+    if layout not in MXFP6_GEMM_LAYOUTS:
+        raise ValueError(
+            f"mxfp6_wgrad_into_: layout must be one of {sorted(MXFP6_GEMM_LAYOUTS)}, got {layout!r}."
+        )
+    if main_grad.ndim != 2 or tuple(main_grad.shape) != (n, k):
+        raise ValueError(
+            f"mxfp6_wgrad_into_: main_grad must be a [{n}, {k}] buffer, got {tuple(main_grad.shape)}."
+        )
+    if not main_grad.is_floating_point():
+        raise TypeError(
+            f"mxfp6_wgrad_into_: main_grad must be a floating-point buffer, got {main_grad.dtype}."
+        )
+    if a.device != b.device or main_grad.device != a.device:
+        raise ValueError(
+            f"mxfp6_wgrad_into_: the operands and main_grad must share one device, got {a.device}, {b.device} "
+            f"and {main_grad.device}."
+        )
+
+
 def _wgrad_into(
     g_col: torch.Tensor,
     g_col_s: torch.Tensor,
@@ -222,8 +253,11 @@ def _wgrad_into(
     main_grad: torch.Tensor,
     overwrite: Optional[bool],
 ) -> None:
-    """Body of ``mlp_fp6_wgrad_into_``: a weight gradient ``[N, K] = g^T @ a`` from the packs contracting M, stored
-    into ``main_grad`` with beta = 0 (``overwrite``; ``None``: when ``_can_store`` says it can) or added into it."""
+    """Body of ``mxfp6_wgrad_into_``: ``main_grad [N, K]`` from the two packs contracting M, stored with beta = 0
+    (``overwrite``; ``None``: when ``_can_store`` says it can) or added into it. The first pack is the GEMM's A (``N``
+    rows), the second its B (``K`` rows): a weight gradient ``g^T @ a`` is (``g_col``, ``a_col``), and the gradient of
+    a ``[K, N]``-stored weight ``a^T @ g`` the other way round with ``n`` and ``k`` swapped."""
+    _check_wgrad_into(g_col, a_col, main_grad, n, k, layout)
     if overwrite is None:
         overwrite = _can_store(main_grad, layout)
     if overwrite:
@@ -408,7 +442,7 @@ def mlp_fp6_bwd_impl(
     It mutates nothing. With ``w1_to_main_grad`` (``w2_to_main_grad``) the weight's gradient is not computed: its
     return value is empty, and the packs of the output gradient that the wgrad GEMM reads (``g1_col, g1_col_s`` for
     w1, ``g2_col, g2_col_s`` for w2; ``x_col`` / ``a_col`` and their scales are what the caller saved) are returned
-    for ``mlp_fp6_wgrad_into_``, which runs that GEMM into the weight's ``main_grad``. The packs of a weight that is
+    for ``mxfp6_wgrad_into_``, which runs that GEMM into the weight's ``main_grad``. The packs of a weight that is
     not sent there are empty."""
     return _mlp_fp6_bwd(
         grad_out,
@@ -476,14 +510,12 @@ def _mlp_fp6_bwd_impl_fake(
     )
 
 
-@torch.library.custom_op(
-    "primus_turbo::mlp_fp6_wgrad_into_", mutates_args=("main_grad",), device_types="cuda"
-)
-def mlp_fp6_wgrad_into_(
-    g_col: torch.Tensor,
-    g_col_s: torch.Tensor,
-    a_col: torch.Tensor,
-    a_col_s: torch.Tensor,
+@torch.library.custom_op("primus_turbo::mxfp6_wgrad_into_", mutates_args=("main_grad",), device_types="cuda")
+def mxfp6_wgrad_into_(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
     main_grad: torch.Tensor,
     n: int,
     k: int,
@@ -492,22 +524,26 @@ def mlp_fp6_wgrad_into_(
     default_backend: Optional[int] = None,
     overwrite: Optional[bool] = False,
 ) -> None:
-    """A weight gradient ``[N, K] = g^T @ a`` from the packs contracting M (``mlp_fp6_bwd_impl``'s ``g*_col`` and the
-    forward's ``x_col`` / ``a_col``), written into ``main_grad [N, K]``: with ``overwrite`` stored with beta = 0 and
-    reported to ``core.grad_ownership`` (what the buffer held is replaced, so the caller sets it only for a bf16 buffer
-    ``gemm_fp6_out_impl`` can write -- contiguous, 16-byte aligned off AITER's layout -- that has no other contribution
-    this step), otherwise added into it (``add_`` of the bf16 gradient). ``overwrite=None`` stores when the buffer
-    allows it (``_can_store``, asked here at runtime) and adds otherwise. ``layout``: the wgrad GEMM's, as for
-    ``gemm_fp6_impl``. It mutates this one buffer and nothing else (module docstring)."""
-    _wgrad_into(g_col, g_col_s, a_col, a_col_s, n, k, m, layout, default_backend, main_grad, overwrite)
+    """``main_grad[N, K] = A[N, M] @ B[K, M].T`` from the two packs contracting M (A the first operand of the weight's
+    wgrad GEMM, B the second: ``mlp_fp6_bwd_impl`` / ``mlp_proj_fp6_bwd_impl`` return the output-gradient packs and
+    the forward saved the activation's), written into a caller-owned gradient buffer: with ``overwrite`` stored with
+    beta = 0 and reported to ``core.grad_ownership`` at ``main_grad``'s own address (what the buffer held is replaced,
+    so the caller sets it only for a bf16 buffer ``gemm_fp6_out_impl`` can write -- contiguous, 16-byte aligned off
+    AITER's layout -- that has no other contribution this step), otherwise added into it (``add_`` of the bf16
+    gradient). ``overwrite=None`` stores when the buffer allows it (``_can_store``, asked here at runtime) and adds
+    otherwise. ``layout``: the wgrad GEMM's, as for ``gemm_fp6_impl``; ``default_backend``: likewise.
+
+    It mutates this one buffer and nothing else (module docstring): a framework whose ``main_grad``s are views of one
+    flat buffer calls it once per weight, so a compiler reinplaces each call without cloning the storage."""
+    _wgrad_into(a, a_scale, b, b_scale, n, k, m, layout, default_backend, main_grad, overwrite)
 
 
-@mlp_fp6_wgrad_into_.register_fake
-def _mlp_fp6_wgrad_into_fake(
-    g_col: torch.Tensor,
-    g_col_s: torch.Tensor,
-    a_col: torch.Tensor,
-    a_col_s: torch.Tensor,
+@mxfp6_wgrad_into_.register_fake
+def _mxfp6_wgrad_into_fake(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
     main_grad: torch.Tensor,
     n: int,
     k: int,
@@ -516,6 +552,7 @@ def _mlp_fp6_wgrad_into_fake(
     default_backend: Optional[int] = None,
     overwrite: Optional[bool] = False,
 ) -> None:
+    _check_wgrad_into(a, b, main_grad, n, k, layout)
     return None
 
 

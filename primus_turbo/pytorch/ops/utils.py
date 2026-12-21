@@ -202,3 +202,21 @@ def _get_dummy_wgrad(
     if zero:
         _dummy_wgrads[key].fill_(0)
     return _dummy_wgrads[key].detach()
+
+
+def _main_grad_placeholder(param: torch.Tensor) -> torch.Tensor:
+    """What autograd gets for a parameter whose gradient went to ``main_grad``: never read (Megatron's hook drops it
+    unread), so on a GPU the cached dummy the other fused-wgrad ops return (one per shape, dtype and device), not a
+    new tensor the size of the weight on every backward."""
+    if not param.is_cuda:
+        return torch.empty_like(param)
+    return _get_dummy_wgrad(param.shape, param.dtype, device=param.device)
+
+
+def _release_main_grad_claims(claimed) -> None:
+    """Undo the ``grad_added_to_main_grad`` marks a call made (``claimed``: the parameters it marked, not the ones the
+    caller had marked before it). An op that marks its parameters before the call that can still raise (a refused
+    buffer, a kernel's own operand check) calls this on the way out, so that a caller that catches the error and falls
+    back to another path does not lose the gradients: the framework's hook skips a marked parameter."""
+    for param in claimed:
+        param.grad_added_to_main_grad = False

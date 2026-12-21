@@ -117,7 +117,7 @@ def _register_cpu_kernels():
 
     impl.mlp_fp6_fwd_impl.register_kernel("cpu")(fwd)
     impl.mlp_fp6_bwd_impl.register_kernel("cpu")(bwd)
-    impl.mlp_fp6_wgrad_into_.register_kernel("cpu")(wgrad_into)
+    impl.mxfp6_wgrad_into_.register_kernel("cpu")(wgrad_into)
     impl.mlp_fp6_bgrad_into_.register_kernel("cpu")(bgrad_into)
     _cpu_kernels_registered = True
 
@@ -492,7 +492,7 @@ def test_the_ops_write_the_buffers_they_are_given_and_nothing_else():
 
     assert written(torch.ops.primus_turbo.mlp_fp6_fwd_impl.default) == []
     assert written(torch.ops.primus_turbo.mlp_fp6_bwd_impl.default) == []
-    assert written(torch.ops.primus_turbo.mlp_fp6_wgrad_into_.default) == ["main_grad"]
+    assert written(torch.ops.primus_turbo.mxfp6_wgrad_into_.default) == ["main_grad"]
     assert written(torch.ops.primus_turbo.mlp_fp6_bgrad_into_.default) == ["main_grad"]
 
 
@@ -508,7 +508,7 @@ def test_fakes_of_the_into_ops_write_nothing_and_return_nothing(monkeypatch, ove
         fakes = [mode.from_tensor(t) for t in packs]
         main_grad = mode.from_tensor(torch.zeros(H, F_, dtype=BF16))
         assert (
-            torch.ops.primus_turbo.mlp_fp6_wgrad_into_(*fakes, main_grad, H, F_, M, layout, None, overwrite)
+            torch.ops.primus_turbo.mxfp6_wgrad_into_(*fakes, main_grad, H, F_, M, layout, None, overwrite)
             is None
         )
         bias = mode.from_tensor(torch.zeros(F_, dtype=BF16))
@@ -847,6 +847,40 @@ def test_megatron_pattern_claims_nothing_when_a_parameter_is_refused(monkeypatch
     with pytest.raises(AssertionError, match="main_grad must be set up"):
         mlp_fp6(x, w1, b1, w2, b2, config=AITER_CFG, fuse_bgrad_accum_pattern="megatron")
     assert not any(t.grad_added_to_main_grad for t in (w1, b1, w2))
+
+
+def test_a_call_refused_after_the_claim_leaves_the_parameters_unmarked(monkeypatch):
+    """A caller that catches the error and falls back to another path must not lose the gradients: the framework's hook
+    skips a parameter marked ``grad_added_to_main_grad``. The buffer check of ``wgrad_overwrite`` and an error of the
+    forward both come after the claim, and both release it; a parameter the caller had marked stays marked."""
+    _install(monkeypatch, real=False)
+    megatron = dict(config=AITER_CFG, fuse_bgrad_accum_pattern="megatron")
+    x, w1, b1, w2, b2 = (t.requires_grad_(True) for t in _good())
+    _with_main_grads((w1, b1, w2))
+    w2.main_grad = w2.main_grad.float()  # a store into it is refused
+    with pytest.raises(ValueError, match=r"wgrad_overwrite\[2\] is True but w2.main_grad is a torch.float32"):
+        mlp_fp6(x, w1, b1, w2, b2, wgrad_overwrite=(False, False, True), **megatron)
+    assert not any(t.grad_added_to_main_grad for t in (w1, b1, w2))
+
+    w1.grad_added_to_main_grad = True  # marked by the caller before the call: not ours to release
+    with pytest.raises(ValueError, match=r"wgrad_overwrite\[2\] is True"):
+        mlp_fp6(x, w1, b1, w2, b2, wgrad_overwrite=(False, False, True), **megatron)
+    assert w1.grad_added_to_main_grad and not b1.grad_added_to_main_grad and not w2.grad_added_to_main_grad
+    w1.grad_added_to_main_grad = False
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("the forward refuses")
+
+    monkeypatch.setattr(OPS_MLP.FP6MLPMXFunction, "apply", refuse)
+    with pytest.raises(RuntimeError, match="the forward refuses"):
+        mlp_fp6(x, w1, b1, w2, b2, **megatron)
+    assert not any(t.grad_added_to_main_grad for t in (w1, b1, w2))
+
+
+def test_the_options_after_config_are_keyword_only():
+    x, w1, b1, w2, b2 = _good()
+    with pytest.raises(TypeError, match="positional"):
+        mlp_fp6(x, w1, b1, w2, b2, AITER_CFG, "megatron")
 
 
 OVERWRITE_MIXES = [
@@ -2060,10 +2094,10 @@ def test_main_grad_ops_fake_matches_real():
 
     for overwrite in (False, True):
         w1_mg, w2_mg, b1_mg = (torch.zeros(t.shape, dtype=BF16, device="cuda") for t in (w1, w2, b1))
-        impl.mlp_fp6_wgrad_into_(
+        impl.mxfp6_wgrad_into_(
             g2_col, g2_col_s, a_col, a_col_s, w2_mg, h, f, m, l2.split(",")[2], None, overwrite
         )
-        impl.mlp_fp6_wgrad_into_(
+        impl.mxfp6_wgrad_into_(
             g1_col, g1_col_s, x_col, x_col_s, w1_mg, f, k, m, l1.split(",")[2], None, overwrite
         )
         impl.mlp_fp6_bgrad_into_(grad_b1, b1_mg, overwrite)
@@ -2071,7 +2105,7 @@ def test_main_grad_ops_fake_matches_real():
         assert torch.equal(b1_mg, grad_b1)
         with FakeTensorMode() as mode:
             fakes = [mode.from_tensor(t) for t in (g2_col, g2_col_s, a_col, a_col_s, w2_mg)]
-            assert impl.mlp_fp6_wgrad_into_(*fakes, h, f, m, l2.split(",")[2], None, overwrite) is None
+            assert impl.mxfp6_wgrad_into_(*fakes, h, f, m, l2.split(",")[2], None, overwrite) is None
             assert (
                 impl.mlp_fp6_bgrad_into_(mode.from_tensor(grad_b1), mode.from_tensor(b1_mg), overwrite)
                 is None
