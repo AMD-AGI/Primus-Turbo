@@ -73,21 +73,18 @@ from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import (
     mlp_fp6_bwd_impl,
     mlp_fp6_fwd_impl,
     mlp_fp6_shape_error,
-    mlp_fp6_wgrad_into_,
+    mxfp6_wgrad_into_,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     check_mxfp6_support,
 )
-from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
+from primus_turbo.pytorch.ops.utils import (
+    _main_grad_placeholder,
+    _release_main_grad_claims,
+    _setup_fused_grad_accum,
+)
 
 __all__ = ["mlp_fp6"]
-
-
-def _placeholder(param: torch.Tensor) -> torch.Tensor:
-    """What autograd gets for a parameter whose gradient went to ``main_grad``: never read (Megatron's hook drops it
-    unread), so on a GPU the cached dummy ``gemm_fp6`` returns, not a new tensor the size of the weight on every
-    backward."""
-    return _get_dummy_wgrad(param.shape, param.dtype) if param.is_cuda else torch.empty_like(param)
 
 
 class FP6MLPMXFunction(torch.autograd.Function):
@@ -162,7 +159,7 @@ class FP6MLPMXFunction(torch.autograd.Function):
         # every mutated argument of an op after the first on a storage (impl module docstring)
         m, f, h = grad_out.shape[0], saved[0].shape[1], grad_out.shape[1]
         if w2_main_grad is not None:
-            mlp_fp6_wgrad_into_(
+            mxfp6_wgrad_into_(
                 g2_col,
                 g2_col_s,
                 a_col,
@@ -176,7 +173,7 @@ class FP6MLPMXFunction(torch.autograd.Function):
                 w2_overwrite,
             )
         if w1_main_grad is not None:
-            mlp_fp6_wgrad_into_(
+            mxfp6_wgrad_into_(
                 g1_col,
                 g1_col_s,
                 x_col,
@@ -193,24 +190,25 @@ class FP6MLPMXFunction(torch.autograd.Function):
             mlp_fp6_bgrad_into_(grad_b1, b1_main_grad, b1_overwrite)
         # A parameter whose gradient went to main_grad still gets one, which Megatron's hook drops unread
         if w1_main_grad is not None:
-            grad_w1 = _placeholder(w1)
+            grad_w1 = _main_grad_placeholder(w1)
         if w2_main_grad is not None:
-            grad_w2 = _placeholder(w2)
+            grad_w2 = _main_grad_placeholder(w2)
         if b1_main_grad is not None:
-            grad_b1 = _placeholder(b1)
+            grad_b1 = _main_grad_placeholder(b1)
         return grad_x, grad_w1, grad_b1 if want_b1_grad else None, grad_w2, None, None, None, None, None, None
 
 
-def _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern: Optional[str], claim_b1: bool = True) -> None:
+def _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern: Optional[str], claim_b1: bool = True) -> list:
     """For ``fuse_bgrad_accum_pattern="megatron"``: check that each of ``w1``, ``b1`` and ``w2`` that requires a
     gradient carries a ``main_grad`` of its own shape on its own device (``_setup_fused_grad_accum``, the check
     ``gemm_fp6`` makes) and mark it ``grad_added_to_main_grad``, so the framework's hook does not add the placeholder
     (``b1`` is left out with ``claim_b1=False``: its gradient is returned, not sent to ``main_grad``).
     A parameter the caller has already marked is checked the same way and not written again, so a caller that
     compiles the call can mark the parameters before it. A parameter that fails the check leaves none of the ones
-    marked before it claimed."""
+    marked before it claimed. Returns the parameters this call marked, for the caller to release
+    (``_release_main_grad_claims``) if a later check or the forward raises."""
     if fuse_bgrad_accum_pattern is None:
-        return
+        return []
     marked = []
     try:
         for name, param in (("w1", w1), ("b1", b1), ("w2", w2)):
@@ -229,9 +227,9 @@ def _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern: Optional[str], claim
                     f"mlp_fp6: {name}.main_grad must be on {name}'s device {param.device}, got {param.main_grad.device}."
                 )
     except Exception:
-        for param in marked:
-            param.grad_added_to_main_grad = False
+        _release_main_grad_claims(marked)
         raise
+    return marked
 
 
 def _check_bgrad_into_main_grad(bgrad_into_main_grad, fuse_bgrad_accum_pattern: Optional[str]) -> None:
@@ -330,6 +328,7 @@ def mlp_fp6(
     w2: torch.Tensor,
     b2: Optional[torch.Tensor] = None,
     config: Optional[Float6QuantConfig] = None,
+    *,
     fuse_bgrad_accum_pattern: Optional[str] = None,
     wgrad_overwrite: Optional[Tuple[bool, bool, bool]] = None,
     bgrad_into_main_grad: bool = True,
@@ -339,6 +338,8 @@ def mlp_fp6(
     Both linears run as ``gemm_fp6`` does (MXFP6 E2M3 operands, per-1x32 E8M0 scales, a 32-point Hadamard rotation
     along each GEMM's contraction axis; the backward GEMMs in the formats ``config`` gives them), with the bias and
     the tanh GELU between them applied inside the packer that writes fc2's operand (module docstring). gfx950 only.
+
+    Every option after ``config`` is keyword-only, so an option added later cannot rebind a positional caller.
 
     Args:
         x: Input, ``[M, K]``, bf16.
@@ -404,21 +405,26 @@ def mlp_fp6(
     default_backend = None if config.default_backend is None else config.default_backend.value
 
     if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (x, w1, b1, w2)):
-        _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern, bgrad_into_main_grad)
-        if wgrad_overwrite is not None:
-            _check_overwrite_buffers(wgrad_overwrite, w1, b1, w2, fc1_layouts, fc2_layouts)
-        out = FP6MLPMXFunction.apply(
-            x,
-            w1,
-            b1,
-            w2,
-            fc1_layouts,
-            fc2_layouts,
-            default_backend,
-            fuse_bgrad_accum_pattern,
-            wgrad_overwrite,
-            bgrad_into_main_grad,
-        )
+        claimed = _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern, bgrad_into_main_grad)
+        try:
+            if wgrad_overwrite is not None:
+                _check_overwrite_buffers(wgrad_overwrite, w1, b1, w2, fc1_layouts, fc2_layouts)
+            out = FP6MLPMXFunction.apply(
+                x,
+                w1,
+                b1,
+                w2,
+                fc1_layouts,
+                fc2_layouts,
+                default_backend,
+                fuse_bgrad_accum_pattern,
+                wgrad_overwrite,
+                bgrad_into_main_grad,
+            )
+        except Exception:
+            # a refused call leaves nothing marked: the caller may fall back to another path with these parameters
+            _release_main_grad_claims(claimed)
+            raise
     else:
         out = mlp_fp6_fwd_impl(x, w1, b1, w2, fc1_layouts, fc2_layouts, False, default_backend)[0]
     return out if b2 is None else out + b2
