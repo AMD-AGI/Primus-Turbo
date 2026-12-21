@@ -106,6 +106,8 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
     m.def("quantize_mxfp6_dual_out(Tensor input, Tensor(a!) row_c0, Tensor(b!) row_c1, "
           "Tensor(c!) row_scale, Tensor(d!) col_packed, Tensor(e!) col_scale, int row_layout, "
           "int col_layout) -> ()");
+    m.def("quantize_mxfp6_joined_dual(Tensor x0, Tensor x1, Tensor? aux1, Tensor? bias1, "
+          "int prologue1, bool want_col_sum1, int row_layout, int col_layout) -> Tensor[]");
 #endif // BUILD_MXFP6_BACKEND
 
     // ********* MXFP8 Quantization *********
@@ -249,6 +251,7 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, CUDA, m) {
     m.impl("quantize_mxfp6_qk_norm_rope_bwd", quantize_mxfp6_qk_norm_rope_bwd);
     m.impl("quantize_mxfp6_gate_mul", quantize_mxfp6_gate_mul);
     m.impl("quantize_mxfp6_dual_out", quantize_mxfp6_dual_out);
+    m.impl("quantize_mxfp6_joined_dual", quantize_mxfp6_joined_dual);
 #endif // BUILD_MXFP6_BACKEND
 
     // ********* MXFP8 Quantization *********
@@ -326,6 +329,7 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, Meta, m) {
     m.impl("quantize_mxfp6_qk_norm_rope_bwd", quantize_mxfp6_qk_norm_rope_bwd_meta);
     m.impl("quantize_mxfp6_gate_mul", quantize_mxfp6_gate_mul_meta);
     m.impl("quantize_mxfp6_dual_out", quantize_mxfp6_dual_out_meta);
+    m.impl("quantize_mxfp6_joined_dual", quantize_mxfp6_joined_dual_meta);
 #endif // BUILD_MXFP6_BACKEND
 
     // ********* MXFP8 Quantization *********
