@@ -55,8 +55,9 @@ from tests.pytorch.ops.test_mega_bf16_gfx1250_fused_moe import (  # noqa: E402
 class FusedMegaMoEGfx1250EPTest(MultiProcContinuousTest):
     timeout = timedelta(seconds=600)
 
+    # newer torch's MultiProcContinuousTest passes the device type, older torch passes nothing
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device_type: str | None = None) -> str:
         return "nccl"
 
     @property

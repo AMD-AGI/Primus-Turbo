@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
     PRIMUS_TURBO_WGRAD_ACCUM_MERGE: int = 0
+    PRIMUS_TURBO_ATTN_BWD_IMPL: str = "stock"
     PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM: bool = False
     PRIMUS_TURBO_JAX_DEEPEP_MODE: str | None = None
     PT_MEGA_FP8_COMBINE_AUTOTUNE: bool = True
@@ -68,6 +69,12 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_DEEPEP_CPU_TIMEOUT: int = 300
     PRIMUS_TURBO_DEEPEP_DISABLE_CHEAP_FENCE: bool = False
     PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD: str = "off"
+    PRIMUS_TURBO_ZERO_SDMA_LANES: str | None = None
+    PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES: int = 16
+    PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE: int = 4
+    PRIMUS_TURBO_ZERO_SDMA_WATCHDOG: int = 0
+    PRIMUS_TURBO_ZERO_BANK_MB: int | None = None
+    PRIMUS_TURBO_ZERO_SEQ_RESTART: int = 0
     PRIMUS_TURBO_ODC_GDA_BLOCK: int = 256
     PRIMUS_TURBO_ODC_GDA_PIPE: int = 1
     PRIMUS_TURBO_ODC_GDA_NUM_QP: int = 1
@@ -223,8 +230,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_LOG_LEVEL": lambda: os.getenv("PRIMUS_TURBO_LOG_LEVEL", "WARNING").upper(),
     # ================== Backend selection ==================
     # GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a
-    # per-precision list: "FP4:HIPBLASLT,FP6:FLYDSL,FP8:AITER", with "other:<backend>" for the rest. Any slot
+    # per-precision list: "FP4:HIPBLASLT,FP6:FLYDSL_HYBRID,FP8:AITER", with "other:<backend>" for the rest. Any slot
     # also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT".
+    # A single backend (no precision) and "other:<backend>" apply to every precision they cover, MXFP6 (FP6)
+    # included: PRIMUS_TURBO_GEMM_BACKEND=hipblaslt or "...,other:hipblaslt" pins MXFP6 to a backend its dispatchers
+    # do not register, so every MXFP6 GEMM then raises; name the precisions you pin
+    # ("FP8:hipblaslt,FP6:FLYDSL") or leave FP6 unset.
     # Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no
     # code-level setting (``GlobalBackendManager.set_gemm_backend``); the five backend variables
     # and PRIMUS_TURBO_AUTO_TUNE are read again after ``GlobalBackendManager.reset()``.
@@ -261,7 +272,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Auto-tune ==================
     # "1" turns auto-tuning across registered kernel backends on for every op, and the FlyDSL
     # kernel-level tuners with it. An explicit per-op backend still wins over it, and so does
-    # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch.
+    # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch. The MXFP6 GEMM's
+    # opt-in FLYDSL_HYBRID backend is not tuned by this switch alone: name it for FP6 (a pin,
+    # ``Float6QuantConfig.default_backend``, or "fp6:autotune").
     "PRIMUS_TURBO_AUTO_TUNE": lambda: os.getenv("PRIMUS_TURBO_AUTO_TUNE", "0") == "1",
     # ================== Fused collective GEMMs ==================
     # Path of a JSON file of launch-knob rules for the fused collective GEMMs (GemmA2A, A2AGemm,
@@ -309,6 +322,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_WGRAD_ACCUM_MERGE": env_non_negative_int(
         "PRIMUS_TURBO_WGRAD_ACCUM_MERGE", 0, "expected a non-negative integer (micro-batches)"
     ),
+    # Implementation behind primus_turbo.flydsl.attention.flash_attn_bwd: "stock" (unset or empty;
+    # the FLUX fork when FLUX_ATTN_FLYDSL=1) or "mlperf", the fork carrying the MLPerf
+    # Llama2-70B LoRA backward (bf16, D 128, dense causal SBHD, a16 dQ);
+    # other shapes still run the stock module. Read once, at import of that module; another
+    # value, or "mlperf" together with FLUX_ATTN_FLYDSL=1, raises ValueError.
+    "PRIMUS_TURBO_ATTN_BWD_IMPL": env_choice("PRIMUS_TURBO_ATTN_BWD_IMPL", "stock", ("stock", "mlperf")),
     # ================== Expert parallel ==================
     # A non-zero integer runs the EP dispatch/combine kernels on the caller's current stream
     # instead of the Buffer's comm stream. Parsed as C++ does (``is_ep_force_current_stream`` in
@@ -422,6 +441,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD": env_choice(
         "PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD", "off", ("off", "redo", "all")
     ),
+    # The gfx1250 SDMA queue registry of Zero (csrc/kernels/zero/common/sdma/registry.cuh), which
+    # reads these once per process and GPU, at the first Zero queue of the GPU. A value that is not
+    # a non-negative integer is an error (ValueError here, a RuntimeError from C++).
+    #
+    # Lanes of the registry, "name:queues,...": ZeroEP leases its queues on "ep", the collectives on
+    # "collective" if those exist, else on "main". Posts on one lane run in post order across
+    # streams (every rank must post in the same order), and one launch's queues fit its lane.
+    # Unset: "main:<PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES>".
+    "PRIMUS_TURBO_ZERO_SDMA_LANES": lambda: os.getenv("PRIMUS_TURBO_ZERO_SDMA_LANES") or None,
+    # The lanes' queues together at most, at most 16 (a 17th active queue of a process waits up to
+    # ~2.57 ms for an engine slot).
+    "PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES": lambda: min(
+        env_non_negative_int("PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES", 16)(), 16
+    ),
+    # Queues leased on one SDMA engine at most, at most 6 (what KFD gives a process).
+    "PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE": lambda: min(
+        env_non_negative_int("PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE", 4)(), 6
+    ),
+    # Seconds: report on stderr every leased queue whose engine has not moved that long, with the
+    # packet it stopped at. 0 (unset): off.
+    "PRIMUS_TURBO_ZERO_SDMA_WATCHDOG": env_non_negative_int("PRIMUS_TURBO_ZERO_SDMA_WATCHDOG", 0),
+    # The Zero standalone collectives (primus_turbo.pytorch.ops.zero_collective): MiB of the bank one
+    # segment of a call may use. Unset: 1 GiB.
+    "PRIMUS_TURBO_ZERO_BANK_MB": env_positive_int("PRIMUS_TURBO_ZERO_BANK_MB", None),
+    # With CP join (GPU_STREAMOPS_CP_WAIT=1, gfx1250), the post number at which a collective poster's
+    # numbering starts again, read by each poster when it is created (for tests). 0 (unset): 2^30.
+    "PRIMUS_TURBO_ZERO_SEQ_RESTART": env_non_negative_int("PRIMUS_TURBO_ZERO_SEQ_RESTART", 0),
     # ODC (on-demand-comm) rocSHMEM GDA device-kernel knobs, consumed by
     # csrc/kernels/odc_rocshmem/odc_rocshmem_gda.cu for the multi-node reduce-scatter /
     # all-gather device kernels.

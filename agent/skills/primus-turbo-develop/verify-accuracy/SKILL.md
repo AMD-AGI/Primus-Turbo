@@ -41,7 +41,7 @@ The SNR thresholds (25 / 20 / 10) are **not** returned by `get_tolerances`; they
 
 ## FP8 / FP4: state the encoding
 
-Encoding is arch-dependent and chosen in `core/low_precision.py`: `gfx942` → **FNUZ**, `gfx950` → **OCP** (MXFP8/MXFP4 require gfx950). Build the config with `Float8QuantConfig` / `Float4QuantConfig`; gate with `check_fp8_support()` / `check_mxfp8_support()` / `check_mxfp4_support()` before running. Separate conversion errors from scale errors from kernel-math errors — never label a failure only as "fp8".
+Encoding is arch-dependent and chosen in `core/low_precision.py`: `gfx942` → **FNUZ**, `gfx950` → **OCP** (MXFP8/MXFP4 require gfx950). Build the config with `Float8QuantConfig` / `Float4QuantConfig`; gate with `check_fp8_support()` / `check_mxfp8_support()` / `check_mxfp4_support()` before running (MXFP6: `check_mxfp6_support(device)`, the check `gemm_fp6` runs itself). Separate conversion errors from scale errors from kernel-math errors — never label a failure only as "fp8".
 
 ## Running tests
 

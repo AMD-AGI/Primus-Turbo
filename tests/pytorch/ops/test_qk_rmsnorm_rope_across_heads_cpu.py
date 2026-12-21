@@ -62,10 +62,14 @@ def test_fake_implementations_have_the_registered_shapes():
         assert q.shape == k.shape == (8, N) and q.dtype == torch.bfloat16
         assert rq.shape == rk.shape == (8,) and rq.dtype == torch.float32
         d = torch.empty(8, N, dtype=torch.bfloat16)
-        dqkv, dgq, dgk = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(
+        dqkv, dgq, dgk, db = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(
             d, d, d, qkv, g, g, cos, cos, rq, rk
         )
-        assert dqkv.shape == qkv.shape and dgq.shape == dgk.shape == (N,)
+        assert dqkv.shape == qkv.shape and dgq.shape == dgk.shape == (N,) and db.shape == (0,)
+        *_, db = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(
+            d, d, d, qkv, g, g, cos, cos, rq, rk, True
+        )
+        assert db.shape == (3 * N,) and db.dtype == torch.float32
 
 
 def test_fake_implementations_follow_the_channel_count():

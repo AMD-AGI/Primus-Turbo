@@ -988,6 +988,59 @@ def test_grouped_gemm_fp8_padded_tail_zeroed(ori_dtype, trans_b, backend):
     GlobalBackendManager.reset()
 
 
+@pytest.mark.parametrize(
+    "group_lens_list",
+    [[512, 0, 512, 512], [0, 512, 512, 512], [384, 0, 128, 0, 0, 256, 0, 640]],
+)
+@pytest.mark.parametrize("trans_b", TRANS_B_VALUES)
+@pytest.mark.parametrize("backend", [BackendType.HIPBLASLT, BackendType.TRITON])
+def test_grouped_gemm_fp8_empty_groups_match_reference(group_lens_list, trans_b, backend):
+    """Tensorwise FP8: every non-empty group's forward and gradients against a per-group reference,
+    with empty groups before non-empty ones (a backend that skips an empty group must still step
+    past its weight slice)."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    device, ori_dtype = "cuda:0", torch.bfloat16
+    G, K, N = len(group_lens_list), 1024, 1024
+    group_lens = torch.tensor(group_lens_list, dtype=torch.int64, device=device)
+    M = sum(group_lens_list)
+
+    torch.manual_seed(0)
+    b_shape = (G, N, K) if trans_b else (G, K, N)
+    a = torch.randn((M, K), dtype=ori_dtype, device=device, requires_grad=True)
+    b = torch.randn(b_shape, dtype=ori_dtype, device=device, requires_grad=True)
+    a_ref = a.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(True)
+    config = Float8QuantConfig(format=Format.E4M3, granularity=ScalingGranularity.TENSORWISE)
+
+    GlobalBackendManager.set_grouped_gemm_backend(backend)
+    try:
+        out = grouped_gemm_fp8(a, b, group_lens, trans_b=trans_b, config=config)
+        grad_out = torch.randn_like(out)
+        out.backward(grad_out)
+    finally:
+        GlobalBackendManager.reset()
+    out_ref = grouped_gemm_ref(a_ref, b_ref, group_lens, trans_b)
+    out_ref.backward(grad_out)
+
+    snr_threshold = 25  # E4M3, as in the other tensorwise tests; wrong weights give ~0 dB
+    start = 0
+    for g, n in enumerate(group_lens_list):
+        msg = f"{backend.name} group {g} of group_lens={group_lens_list}, trans_b={trans_b}"
+        if n == 0:
+            assert not b.grad[g].any(), f"b.grad of an empty group must be zero: {msg}"
+            continue
+        rows = slice(start, start + n)
+        for name, got, ref in (
+            ("out", out[rows], out_ref[rows]),
+            ("a.grad", a.grad[rows], a_ref.grad[rows]),
+            ("b.grad", b.grad[g], b_ref.grad[g]),
+        ):
+            snr = compute_snr(ref, got)
+            assert snr > snr_threshold, f"{name} SNR {snr:.1f} dB: {msg}"
+        start += n
+
+
 def _run_grouped_gemm_fp8_fused_grad_accum_test(
     B, M, N, K, ori_dtype, granularity, trans_b, backend, main_grad_dtype=torch.float32
 ):

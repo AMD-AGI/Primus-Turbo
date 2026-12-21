@@ -134,22 +134,29 @@ std::vector<at::Tensor> quantize_mxfp4_dual_meta(
 // uint8 blobs for one direction (axis 1/-1 contracts columns, 0/-2 rows), or all four for the
 // dual form (row packed, row scale, col packed, col scale). The logical shape is not
 // recoverable from a blob and stays the caller's to carry.
-std::vector<at::Tensor> quantize_mxfp6(const at::Tensor input, const int64_t axis);
-std::vector<at::Tensor> quantize_mxfp6_meta(const at::Tensor input, const int64_t axis);
-std::vector<at::Tensor> quantize_mxfp6_dual(const at::Tensor input);
-std::vector<at::Tensor> quantize_mxfp6_dual_meta(const at::Tensor input);
+std::vector<at::Tensor> quantize_mxfp6(const at::Tensor input, const int64_t axis,
+                                       const int64_t layout);
+std::vector<at::Tensor> quantize_mxfp6_meta(const at::Tensor input, const int64_t axis,
+                                            const int64_t layout);
+std::vector<at::Tensor> quantize_mxfp6_dual(const at::Tensor input, const int64_t row_layout,
+                                            const int64_t col_layout);
+std::vector<at::Tensor> quantize_mxfp6_dual_meta(const at::Tensor input, const int64_t row_layout,
+                                                 const int64_t col_layout);
 // Dual pack of prologue(input), prologue 0 identity, 1 bias + GELU, 2 bias + GELU backward (the
-// only one reading aux, the incoming gradient). Returns the four blobs and the column-sum
-// partials ([mxfp6_col_sum_rows(M), N] fp32, empty unless want_col_sum).
+// only one reading aux, the incoming gradient). Returns the four blobs, each direction in its
+// layout as for quantize_mxfp6_dual, and the column-sum partials ([mxfp6_col_sum_rows(M), N]
+// fp32, empty unless want_col_sum).
 std::vector<at::Tensor> quantize_mxfp6_fused_dual(const at::Tensor                input,
                                                   const c10::optional<at::Tensor> aux,
                                                   const c10::optional<at::Tensor> bias,
-                                                  const int64_t prologue, const bool want_col_sum);
-std::vector<at::Tensor> quantize_mxfp6_fused_dual_meta(const at::Tensor                input,
-                                                       const c10::optional<at::Tensor> aux,
-                                                       const c10::optional<at::Tensor> bias,
-                                                       const int64_t                   prologue,
-                                                       const bool want_col_sum);
+                                                  const int64_t prologue, const bool want_col_sum,
+                                                  const int64_t row_layout,
+                                                  const int64_t col_layout);
+std::vector<at::Tensor>
+quantize_mxfp6_fused_dual_meta(const at::Tensor input, const c10::optional<at::Tensor> aux,
+                               const c10::optional<at::Tensor> bias, const int64_t prologue,
+                               const bool want_col_sum, const int64_t row_layout,
+                               const int64_t col_layout);
 #endif // BUILD_MXFP6_BACKEND
 
 std::vector<at::Tensor> quantize_mxfp4(const at::Tensor input, const at::ScalarType dest_dtype,

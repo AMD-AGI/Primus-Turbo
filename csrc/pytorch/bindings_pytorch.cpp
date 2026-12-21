@@ -7,7 +7,10 @@
 #include <torch/extension.h>
 
 #include "extensions.h"
+#include "zero_collective/zero_collective.hpp"
+#include "zero_collective_gemm/zero_collective_gemm.hpp"
 #include "zero_ep/zero_ep.hpp"
+#include "zero_gemm/zero_gemm.hpp"
 
 namespace primus_turbo::pytorch {
 
@@ -79,12 +82,13 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
     // ********* MXFP6 Quantization (gfx950) *********
     // Registered only where the *_gfx950.cu packer was built, i.e. where gfx950 is among the
     // offload archs; check_mxfp6_support reports their absence. The outputs are AITER's packed
-    // A6W6 operand and scale blobs (1-D uint8).
+    // A6W6 operand and scale blobs (1-D uint8), or tilescale packs per direction (layout 1: GEMM
+    // role A, 2: role B) from the allocating packers.
 #ifdef BUILD_MXFP6_BACKEND
-    m.def("quantize_mxfp6(Tensor input, int axis) -> Tensor[]");
-    m.def("quantize_mxfp6_dual(Tensor input) -> Tensor[]");
+    m.def("quantize_mxfp6(Tensor input, int axis, int layout=0) -> Tensor[]");
+    m.def("quantize_mxfp6_dual(Tensor input, int row_layout=0, int col_layout=0) -> Tensor[]");
     m.def("quantize_mxfp6_fused_dual(Tensor input, Tensor? aux, Tensor? bias, int prologue, "
-          "bool want_col_sum) -> Tensor[]");
+          "bool want_col_sum, int row_layout=0, int col_layout=0) -> Tensor[]");
 #endif // BUILD_MXFP6_BACKEND
 
     // ********* MXFP8 Quantization *********
@@ -389,25 +393,124 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("get_next_low_latency_combine_buffer",
              &deep_ep::Buffer::get_next_low_latency_combine_buffer);
 
-#ifdef PRIMUS_TURBO_GFX1250
+#ifdef BUILD_ZERO_BACKEND
     // ********* ZeroEP (SDMA expert-parallel dispatch) *********
     auto zero_ep_module =
         m.def_submodule("zero_ep", "ZeroEP: MoE dispatch over user-mode SDMA queues");
-    pybind11::class_<zero_ep::Dispatcher>(zero_ep_module, "Dispatcher")
+    pybind11::class_<zero_ep::Engine>(zero_ep_module, "Engine")
         .def(pybind11::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                            const std::vector<int64_t> &, const std::vector<int64_t> &,
-                            const std::vector<int64_t> &, int64_t>())
-        .def("dispatch", &zero_ep::Dispatcher::dispatch)
-        .def("replay", &zero_ep::Dispatcher::replay)
-        .def("wait", &zero_ep::Dispatcher::wait)
-        .def("permuted_probs", &zero_ep::Dispatcher::permuted_probs)
-        .def("combine", &zero_ep::Dispatcher::combine)
-        .def("combine_post", &zero_ep::Dispatcher::combine_post)
-        .def("combine_final", &zero_ep::Dispatcher::combine_final)
-        .def("consumed", &zero_ep::Dispatcher::consumed)
-        .def("overflow_flag", &zero_ep::Dispatcher::overflow_flag)
-        .def("destroy", &zero_ep::Dispatcher::destroy)
-        .def_static("ctrl_bytes", &zero_ep::Dispatcher::ctrl_bytes);
+                            const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t,
+                            const std::vector<int64_t> &, const std::string &>())
+        .def("add_routing_buffers", &zero_ep::Engine::add_routing_buffers)
+        .def("add_staging_buffers", &zero_ep::Engine::add_staging_buffers)
+        .def("reset_staging_buffers", &zero_ep::Engine::reset_staging_buffers)
+        .def("num_routing_buffers", &zero_ep::Engine::num_routing_buffers)
+        .def("num_staging_buffers", &zero_ep::Engine::num_staging_buffers)
+        .def("dispatch", &zero_ep::Engine::dispatch)
+        .def("replay", &zero_ep::Engine::replay)
+        .def("wait", &zero_ep::Engine::wait)
+        .def("counts", &zero_ep::Engine::counts)
+        .def("permuted_probs", &zero_ep::Engine::permuted_probs)
+        .def("combine_post", &zero_ep::Engine::combine_post)
+        .def("combine_final", &zero_ep::Engine::combine_final)
+        .def("release", &zero_ep::Engine::release)
+        .def("overflow_flag", &zero_ep::Engine::overflow_flag)
+        .def("destroy", &zero_ep::Engine::destroy)
+        .def_static("routing_buffer_bytes", &zero_ep::Engine::routing_buffer_bytes)
+        .def_static("staging_signal_bytes", &zero_ep::Engine::staging_signal_bytes)
+        .def_static("combine_ctrl_bytes", &zero_ep::Engine::combine_ctrl_bytes)
+        .def_static("kfd_node", &zero_ep::Engine::kfd_node)
+        .def_static("arch", &zero_ep::Engine::arch)
+        .def_static("rows_uncached", &zero_ep::Engine::rows_uncached)
+        .def_static("lane_queues", &zero_ep::Engine::lane_queues);
+
+    // ********* Zero* SDMA collectives (device-issued SDMA pushes) *********
+    auto zero_collective_module =
+        m.def_submodule("zero_collective", "Zero* collectives: SDMA pushes posted by the GPU");
+    pybind11::class_<zero_collective::Poster>(zero_collective_module, "Poster")
+        .def(pybind11::init<const std::string &, int64_t, int64_t>(), pybind11::arg("owner"),
+             pybind11::arg("num_queues"), pybind11::arg("first_engine") = 0)
+        .def(pybind11::init<const std::string &, const std::vector<int64_t> &>(),
+             pybind11::arg("owner"), pybind11::arg("engines"))
+        .def("post", &zero_collective::Poster::post)
+        .def("post_pieces", &zero_collective::Poster::post_pieces, pybind11::arg("chunks"),
+             pybind11::arg("chunk_bytes"), pybind11::arg("srcs"), pybind11::arg("dsts"),
+             pybind11::arg("flags"), pybind11::arg("polls"), pybind11::arg("poll_ref"),
+             pybind11::arg("poll_ge"), pybind11::arg("flag_value"), pybind11::arg("blocks") = 0,
+             pybind11::arg("order_rot") = std::vector<int64_t>{}, pybind11::arg("defer") = false,
+             pybind11::arg("pair")  = static_cast<zero_collective::Poster *>(nullptr),
+             pybind11::arg("chain") = false, pybind11::arg("signal") = true,
+             pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+             pybind11::arg("epoch_floor") = 0)
+        .def("post_xfers", &zero_collective::Poster::post_xfers, pybind11::arg("chunks"),
+             pybind11::arg("xfers"), pybind11::arg("poll_ref"), pybind11::arg("poll_ge"),
+             pybind11::arg("flag_value"), pybind11::arg("defer") = false,
+             pybind11::arg("pair")       = static_cast<zero_collective::Poster *>(nullptr),
+             pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+             pybind11::arg("epoch_floor") = 0)
+        .def("join", &zero_collective::Poster::join)
+        .def("queue_state", &zero_collective::Poster::queue_state)
+        .def("num_queues", &zero_collective::Poster::num_queues)
+        .def("destroy", &zero_collective::Poster::destroy);
+    zero_collective_module.def("arch", &zero_collective::arch);
+    zero_collective_module.def("max_copy_bytes", &zero_collective::max_copy_bytes);
+    zero_collective_module.def("kfd_node", &zero_collective::kfd_node, pybind11::arg("device"));
+    zero_collective_module.def("link_engine", &zero_collective::link_engine, pybind11::arg("node"),
+                               pybind11::arg("peer"));
+    zero_collective_module.def("num_engines", &zero_collective::num_engines, pybind11::arg("node"));
+    zero_collective_module.def("lane_queues", &zero_collective::lane_queues,
+                               pybind11::arg("owner"));
+    zero_collective_module.def(
+        "reduce", &zero_collective::reduce, pybind11::arg("own"), pybind11::arg("bank"),
+        pybind11::arg("out"), pybind11::arg("flags"), pybind11::arg("epoch"),
+        pybind11::arg("slot_bytes"), pybind11::arg("num_ranks"), pybind11::arg("rank"),
+        pybind11::arg("chunks"), pybind11::arg("num_blocks"), pybind11::arg("epoch_word") = 0,
+        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0,
+        pybind11::arg("done") = 0, pybind11::arg("tiles") = 0);
+    zero_collective_module.def("join_call", &zero_collective::join_call, pybind11::arg("posters"),
+                               pybind11::arg("epoch_word"), pybind11::arg("epoch_floor"),
+                               pybind11::arg("counters"), pybind11::arg("counts"));
+
+    // ********* Zero GEMM *********
+    auto zero_gemm_module =
+        m.def_submodule("zero_gemm", "Zero GEMM tile: plain and weight-gradient GEMMs");
+    zero_gemm_module.def("gemm_tiles", &zero_gemm::gemm_tiles);
+    zero_gemm_module.def("gemm", &zero_gemm::gemm, pybind11::arg("a"), pybind11::arg("b"),
+                         pybind11::arg("c"), pybind11::arg("tile"));
+    zero_gemm_module.def("gemm_wgrad", &zero_gemm::gemm_wgrad, pybind11::arg("a"),
+                         pybind11::arg("b"), pybind11::arg("dw"), pybind11::arg("split"),
+                         pybind11::arg("workspace"), pybind11::arg("counters"),
+                         pybind11::arg("segments") = std::vector<int64_t>{});
+
+    // ********* Zero collective GEMMs (GEMM tiles fused with the SDMA pushes) *********
+    auto zero_collective_gemm_module =
+        m.def_submodule("zero_collective_gemm", "Zero collective GEMMs: AG/RS/A2A fused with GEMM");
+    zero_collective_gemm_module.def(
+        "ag_gemm", &zero_collective_gemm::ag_gemm, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("epoch"),
+        pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
+        pybind11::arg("seg_swizzle"), pybind11::arg("tile"), pybind11::arg("epoch_word") = 0,
+        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0);
+    zero_collective_gemm_module.def(
+        "gemm_rs", &zero_collective_gemm::gemm_rs, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("stage"), pybind11::arg("bank"), pybind11::arg("flags"),
+        pybind11::arg("counters"), pybind11::arg("epoch"), pybind11::arg("num_ranks"),
+        pybind11::arg("rank"), pybind11::arg("chunks"), pybind11::arg("tile"),
+        pybind11::arg("first_tile") = 0, pybind11::arg("num_tiles") = 0,
+        pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+        pybind11::arg("epoch_floor") = 0);
+    zero_collective_gemm_module.def(
+        "a2a_gemm", &zero_collective_gemm::a2a_gemm, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("epoch"),
+        pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
+        pybind11::arg("stagger"), pybind11::arg("tile"), pybind11::arg("epoch_word") = 0,
+        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0);
+    zero_collective_gemm_module.def(
+        "gemm_a2a", &zero_collective_gemm::gemm_a2a, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("stage"), pybind11::arg("counters"),
+        pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
+        pybind11::arg("tile"), pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+        pybind11::arg("epoch_floor") = 0);
 #endif
 
     // ********* Runtime *********

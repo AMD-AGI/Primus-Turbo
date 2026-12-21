@@ -268,9 +268,10 @@ def _test_forward_backward_impl(
 class FusedMegaMoETestBase(MultiProcContinuousTest):
     """EP8 accuracy tests vs turbo DeepEP; base spawns workers + inits PG once per class."""
 
-    # PG backend picked by the base class at spawn time.
+    # PG backend picked by the base class at spawn time. Newer torch's MultiProcContinuousTest
+    # passes the device type, older torch passes nothing.
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device_type: str | None = None) -> str:
         return "nccl"
 
     @property

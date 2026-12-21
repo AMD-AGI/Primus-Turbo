@@ -18,6 +18,7 @@ import torch
 
 pytest.importorskip("flydsl")
 
+from primus_turbo.common.flux import p3_enabled  # noqa: E402
 from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel_stock as G  # noqa: E402
 from primus_turbo.pytorch.core.low_precision import (  # noqa: E402
     Float4QuantConfig,
@@ -174,6 +175,21 @@ def test_flydsl_backend_forwards_the_option_and_the_key_carries_it(monkeypatch):
     assert key(**kw) != key(**kw, allow_narrow_n_tile=False)
 
 
+def test_lora_gemm_calls_the_stock_kernel(monkeypatch):
+    """The frozen-base LoRA path passes rank_a / rank_b / scales_prepacked, which only the stock kernel takes; it
+    must not go through the shim, which serves the P3 fork under FLUX_FP4_PASSES. Host-side: the stock kernel is
+    replaced by a capture, so under P3 a call that reached the fork would raise instead."""
+    from primus_turbo.flydsl.gemm import lora_fp4_frozen as L
+
+    got = []
+    monkeypatch.setattr(G, "gemm_mxfp4_flydsl_kernel", lambda *a, **k: got.append(k))
+    a = torch.empty((256, 128), dtype=torch.uint8)
+    s = torch.empty((256, 8), dtype=torch.uint8)
+    ra, rb = torch.empty((256, 16)), torch.empty((256, 16))
+    L._gemm_nt(a, s, a, s, torch.bfloat16, None, rank_a=ra, rank_b=rb)
+    assert got[0]["rank_a"] is ra and got[0]["rank_b"] is rb
+
+
 def test_config_field_is_opt_in():
     assert Float4QuantConfig().use_contention_aware_launch is False
     on = Float4QuantConfig(use_contention_aware_launch=True)
@@ -321,6 +337,10 @@ def test_gemm_fp4_contention_aware_config_same_bits(monkeypatch):
     ``allow_narrow_n_tile=False`` and changes no bit of the output or either gradient. The fwd
     shape is one the default launch narrows."""
     _require_gfx950()
+    if p3_enabled():
+        # The public op dispatches to the P3 fork's impl, which ignores allow_narrow_n_tile (its kernel has no
+        # narrow tile) and never reaches the stock impl this test spies on.
+        pytest.skip("the P3 fork's GEMM has no narrow-tile choice")
     from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager
     from primus_turbo.pytorch.ops.gemm_fp4 import gemm_fp4
 
