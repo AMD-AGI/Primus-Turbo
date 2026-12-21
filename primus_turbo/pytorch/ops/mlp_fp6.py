@@ -108,6 +108,7 @@ class FP6MLPMXFunction(torch.autograd.Function):
         fc1_layouts: str,
         fc2_layouts: str,
         default_backend: Optional[int],
+        triton_colsum: bool = False,
         fuse_bgrad_accum_pattern: Optional[str] = None,
         wgrad_overwrite: Optional[Tuple[bool, bool, bool]] = None,
         bgrad_into_main_grad: bool = True,
@@ -121,6 +122,7 @@ class FP6MLPMXFunction(torch.autograd.Function):
         ctx.layouts = (fc1_layouts, fc2_layouts)
         ctx.k = x.shape[1]  # the blobs carry no shape
         ctx.default_backend = default_backend
+        ctx.triton_colsum = triton_colsum
         ctx.wgrad_overwrite = wgrad_overwrite
         return out
 
@@ -152,6 +154,7 @@ class FP6MLPMXFunction(torch.autograd.Function):
             ctx.k,
             want_b1_grad,
             ctx.default_backend,
+            ctx.triton_colsum,
             w1_main_grad is not None,
             w2_main_grad is not None,
         )
@@ -195,7 +198,19 @@ class FP6MLPMXFunction(torch.autograd.Function):
             grad_w2 = _main_grad_placeholder(w2)
         if b1_main_grad is not None:
             grad_b1 = _main_grad_placeholder(b1)
-        return grad_x, grad_w1, grad_b1 if want_b1_grad else None, grad_w2, None, None, None, None, None, None
+        return (
+            grad_x,
+            grad_w1,
+            grad_b1 if want_b1_grad else None,
+            grad_w2,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern: Optional[str], claim_b1: bool = True) -> list:
@@ -329,6 +344,7 @@ def mlp_fp6(
     b2: Optional[torch.Tensor] = None,
     config: Optional[Float6QuantConfig] = None,
     *,
+    triton_colsum: bool = False,
     fuse_bgrad_accum_pattern: Optional[str] = None,
     wgrad_overwrite: Optional[Tuple[bool, bool, bool]] = None,
     bgrad_into_main_grad: bool = True,
@@ -350,6 +366,8 @@ def mlp_fp6(
         config: :class:`Float6QuantConfig` of both linears; ``None`` means the default. Its ``default_backend`` set to
             ``BackendType.FLYDSL_HYBRID`` runs the MXFP6 GEMMs on the hybrid backend, in the tilescale layout where it
             reads one (an MXFP4 dgrad / wgrad GEMM is not an MXFP6 one: it has its own layout).
+        triton_colsum: finish fc1's bias gradient with one Triton column sum of the packer's partials instead of
+            ``.sum(0).to(bf16)`` (two eager kernels); the same fp32 sums in another order.
         fuse_bgrad_accum_pattern: ``"megatron"`` sends the gradients of ``w1``, ``w2`` and ``b1`` (each that requires
             one) to their ``main_grad`` (each must carry ``main_grad`` and ``grad_added_to_main_grad``) and returns a
             placeholder for it; see the module docstring for the accumulate and the overwrite modes. ``None`` (the
@@ -417,6 +435,7 @@ def mlp_fp6(
                 fc1_layouts,
                 fc2_layouts,
                 default_backend,
+                triton_colsum,
                 fuse_bgrad_accum_pattern,
                 wgrad_overwrite,
                 bgrad_into_main_grad,
