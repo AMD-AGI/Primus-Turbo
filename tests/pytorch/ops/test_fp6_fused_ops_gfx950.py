@@ -334,6 +334,24 @@ PREQUANT_ROWS = (
         merged=False,
         prequant_kind="planes",
     ),
+    # linear_act_fp6 -> mlp_proj_fp6 (the single block's fused first linear): the ONE weight [N, K] in one range, with the activation's
+    # bias and the merged pack, and without a bias and with the legs pack per leg
+    Row(
+        "a6w4",
+        "linear_act_mlp_proj",
+        (16384, 3072, 9216, 12288, 3072, 3072),
+        bias=True,
+        merged=True,
+        prequant_kind="planes",
+    ),
+    Row(
+        "a6w4",
+        "linear_act_mlp_proj",
+        (16384, 3072, 9216, 12288, 3072, 3072),
+        bias=False,
+        merged=False,
+        prequant_kind="planes",
+    ),
 )
 
 
@@ -987,6 +1005,7 @@ class LinearActMlpProjA6W4:
 
     names = ("out", "grad_x", "grad_w", "grad_b", "grad_w_o")
     bias_grads = ("grad_b",)
+    weight_slots = (1, 3)  # the leaves that are weights: w, w_o
 
     @staticmethod
     def bias_bound(row: Row) -> Optional[float]:

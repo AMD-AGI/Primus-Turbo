@@ -86,7 +86,9 @@ with the producer somewhere else: ``w1`` and ``b1`` must be ``None`` (the produc
 ``w_o`` is the whole ``[H, Ko + F]`` weight. The activation is applied inside this op's input pack, so it is never written,
 and the gradient this op returns for ``act`` (a column view of its input gradient, wrapped as the activation's gradient
 carrier) goes to the producer, whose gradient pack applies the GELU's derivative. Under the A6W4 recipe the ops of this branch are
-the consumer half of the one above (``mlp_proj_fp6_a6w4_act_{fwd,bwd}_impl``); every refusal of the A6W4 branch applies. Under
+the consumer half of the one above (``mlp_proj_fp6_a6w4_act_{fwd,bwd}_impl``); every refusal of the A6W4 branch applies, and ``w_o`` may be a
+pre-quantized weight (``MXFP6A6W4PrequantizedWeight``: the op then packs no weight and returns the bytes it returns for the bf16 weight the
+packs were made from; ``mlp_proj_fp6_a6w4_act_planes_{fwd,bwd}_impl``). Under
 the A6W6 recipe it is the joined consumer (``mlp_proj_fp6_joined_act_{fwd,bwd}_impl``): the producer's GEMM adds no bias, so the
 ``PendingActivation`` carries ``b1`` and this op's joined pack adds it with the GELU (the call's ``b1`` stays ``None``), the
 pre-activation is read in place from the producer's output at its row stride, and ``fuse_bgrad_accum_pattern`` /

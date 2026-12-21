@@ -704,5 +704,5 @@ def test_a_frozen_pre_quantized_weight_still_returns_its_gradient_and_the_input_
 
 def test_the_weight_still_refuses_what_no_op_serves_and_names_the_fused_ops():
     (w1, _), _ = fc_weights()
-    with pytest.raises(NotImplementedError, match="mlp_fp6 and mlp_proj_fp6 on the A6W4 recipe"):
+    with pytest.raises(NotImplementedError, match="linear_act_fp6 on the A6W4 recipe"):
         w1 + 1

@@ -961,7 +961,8 @@ def test_no_public_gemm_a6w4_no_public_h16_quantizer_and_no_flux_name():
     # the A6W4 ops: gemm_fp6's route ops and the two that read the flat-sharded planes, mlp_fp6's and mlp_proj_fp6's route ops
     # (test_mlp_fp6_a6w4.py, test_mlp_proj_fp6_a6w4.py) and the two each that read pre-quantized weights
     # (test_mxfp6_a6w4_fused_prequant.py), the two mlp_proj_fp6 has for a pending activation and linear_act_fp6's two
-    # (test_linear_act_fp6.py), the owner pack, the per-rank shard pack, and no other
+    # (test_linear_act_fp6.py) with the two each that read pre-quantized weights (test_linear_act_fp6_a6w4_prequant.py), the owner
+    # pack, the per-rank shard pack, and no other
     registered = [n for n in dir(torch.ops.primus_turbo) if "a6w4" in n or "h16" in n]
     assert sorted(registered) == [
         "gemm_fp6_a6w4_bwd_impl",
@@ -970,12 +971,16 @@ def test_no_public_gemm_a6w4_no_public_h16_quantizer_and_no_flux_name():
         "gemm_fp6_a6w4_planes_fwd_impl",
         "linear_act_fp6_a6w4_bwd_impl",
         "linear_act_fp6_a6w4_fwd_impl",
+        "linear_act_fp6_a6w4_planes_bwd_impl",
+        "linear_act_fp6_a6w4_planes_fwd_impl",
         "mlp_fp6_a6w4_bwd_impl",
         "mlp_fp6_a6w4_fwd_impl",
         "mlp_fp6_a6w4_planes_bwd_impl",
         "mlp_fp6_a6w4_planes_fwd_impl",
         "mlp_proj_fp6_a6w4_act_bwd_impl",
         "mlp_proj_fp6_a6w4_act_fwd_impl",
+        "mlp_proj_fp6_a6w4_act_planes_bwd_impl",
+        "mlp_proj_fp6_a6w4_act_planes_fwd_impl",
         "mlp_proj_fp6_a6w4_bwd_impl",
         "mlp_proj_fp6_a6w4_fwd_impl",
         "mlp_proj_fp6_a6w4_planes_bwd_impl",
