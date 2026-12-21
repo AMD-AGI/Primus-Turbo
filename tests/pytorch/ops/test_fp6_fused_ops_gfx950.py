@@ -16,6 +16,11 @@ Every row is checked three ways, on the public op (forward and backward):
   store) cannot pass as fused: a row declares whether the store is taken, and the counts and the kernel's own eligibility
   must agree with it.
 
+The A6W6 rows (the MXFP6 forward with the MXFP4 backward and the all-MXFP6 default, on the ops' ``triton_colsum`` and
+``merged_act_pack`` options) are the same three checks against the A6W6 composition by hand: every output and gradient byte
+for byte, fc1's bias gradient too (its column sums have a fixed order), except with ``triton_colsum`` (another order of the
+same fp32 sums: within one bf16 place).
+
 A later stage adds rows (and, for a new op, one driver); it adds no per-stage GPU kit. The module skips as a whole off gfx950.
 """
 
@@ -28,8 +33,20 @@ import pytest
 import torch
 
 import primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl as t3_impl
-from primus_turbo.pytorch.core.low_precision import Float6QuantConfig, Format
+from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.low_precision import Float6QuantConfig, Format, ScalingGranularity
 from primus_turbo.pytorch.core.utils import is_gfx950_device
+from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
+    gemm_fp6_impl,
+    mxfp6_linear_plan,
+    mxfp6_pack_role,
+)
+from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
+    MXFP6Prologue,
+    quantize_mxfp6_dual,
+    quantize_mxfp6_fused_dual,
+    quantize_mxfp6_pair_dual,
+)
 
 GPU = torch.cuda.is_available() and is_gfx950_device(torch.device("cuda"))
 pytestmark = pytest.mark.skipif(not GPU, reason="needs a gfx950 GPU")
@@ -39,6 +56,12 @@ FP4 = torch.float4_e2m1fn_x2
 E8M0 = torch.float8_e8m0fnu
 F4 = Format.E2M1_X2
 A6W4 = Float6QuantConfig(fprop_weight_format=F4, dgrad_format=F4, wgrad_format=F4)
+# the A6W6 plans: MXFP6 forward on tilescale GEMMs with the MXFP4 backward (the recipe), and the all-MXFP6 default
+A6W6_CONFIGS = {
+    "recipe": Float6QuantConfig(default_backend=BackendType.FLYDSL_HYBRID, dgrad_format=F4, wgrad_format=F4),
+    "default": Float6QuantConfig(),
+}
+GRAN = ScalingGranularity.MX_BLOCKWISE.value
 
 # the modules, not the functions the package re-exports under the same names
 OPS = {
@@ -55,7 +78,7 @@ BIAS_GRAD_BOUND = 2.0**-8
 
 @dataclasses.dataclass(frozen=True)
 class Row:
-    recipe: str  # "a6w4"
+    recipe: str  # "a6w4" or "a6w6"
     op: str  # the public op: "mlp_fp6" or "mlp_proj_fp6"
     shape: Tuple[int, ...]  # mlp_fp6: (M, K, F, H); mlp_proj_fp6: (M, K, F, Ko, H), w_o is [H, Ko + F]
     bias: bool = True
@@ -63,12 +86,19 @@ class Row:
     store: Optional[bool] = None
     # mlp_proj_fp6: merged_act_pack, the [o | activation] pack in one launch
     merged: Optional[bool] = None
+    # A6W6: which of A6W6_CONFIGS the op plans with, and its triton_colsum option
+    cfg: str = ""
+    colsum: bool = False
 
     @property
     def id(self) -> str:
         parts = [self.recipe, self.op, "x".join(map(str, self.shape)), "bias" if self.bias else "nobias"]
         if self.merged is not None:
             parts.append("merged" if self.merged else "perleg")
+        if self.cfg:
+            parts.append(self.cfg)
+        if self.colsum:
+            parts.append("colsum")
         return "-".join(parts)
 
 
@@ -83,6 +113,24 @@ ROWS = (
     Row("a6w4", "mlp_proj_fp6", (16384, 3072, 12288, 3072, 3072), bias=True, merged=True),
     Row("a6w4", "mlp_proj_fp6", (16384, 3072, 12288, 3072, 3072), bias=True, merged=False),
     Row("a6w4", "mlp_proj_fp6", (16384, 3072, 12288, 3072, 3072), bias=False, merged=True),
+    # A6W6 mlp_fp6: the double-block stream on the recipe's plans (and with the Triton column sum), a small shape on the
+    # default plans without fc1's bias. mlp_proj_fp6 (w_2 given: the two column blocks of the out-projection): the
+    # single block with the [o | activation] pack per leg and merged, and a small shape on the default plans
+    Row("a6w6", "mlp_fp6", (8192, 3072, 12288, 3072), bias=True, cfg="recipe"),
+    Row("a6w6", "mlp_fp6", (8192, 3072, 12288, 3072), bias=True, cfg="recipe", colsum=True),
+    Row("a6w6", "mlp_fp6", (1024, 2048, 2048, 1024), bias=False, cfg="default"),
+    Row("a6w6", "mlp_proj_fp6", (16384, 3072, 12288, 3072, 3072), bias=True, merged=False, cfg="recipe"),
+    Row("a6w6", "mlp_proj_fp6", (16384, 3072, 12288, 3072, 3072), bias=True, merged=True, cfg="recipe"),
+    Row(
+        "a6w6",
+        "mlp_proj_fp6",
+        (16384, 3072, 12288, 3072, 3072),
+        bias=True,
+        merged=False,
+        cfg="recipe",
+        colsum=True,
+    ),
+    Row("a6w6", "mlp_proj_fp6", (1024, 1024, 2048, 1024, 1024), bias=True, merged=False, cfg="default"),
 )
 
 
@@ -126,6 +174,54 @@ def count_kernels(monkeypatch) -> Counter:
     return counts
 
 
+def count_a6w6_kernels(monkeypatch, row: Row) -> Counter:
+    """Count the packers and GEMMs the A6W6 ops call, by name, in the modules that call them (the kernel set, and the op's own
+    module for the pack of ``x``). A GEMM over the out-projection's whole width is counted apart (``gemm_joined``)."""
+    counts: Counter = Counter()
+    set_mod = importlib.import_module("primus_turbo.pytorch.kernels.gemm.fp6_a6w6_kernel_set")
+    proj_mod = importlib.import_module("primus_turbo.pytorch.kernels.gemm.mlp_proj_fp6_impl")
+    joined_k = row.shape[3] + row.shape[2] if row.op == "mlp_proj_fp6" else None
+
+    def wrap(module, attr: str, name: str):
+        real = getattr(module, attr)
+
+        def counted(*args, **kwargs):
+            key = "pair_joined" if (name == "pair" and kwargs.get("joined")) else name
+            counts[key] += 1
+            if name == "gemm" and args[6] == joined_k:
+                counts["gemm_joined"] += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, attr, counted)
+
+    for module in (set_mod, proj_mod):
+        wrap(module, "quantize_mxfp6_dual", "dual")
+        wrap(module, "quantize_mxfp6_row", "row")
+    wrap(set_mod, "quantize_mxfp6_fused_dual", "fused")
+    wrap(set_mod, "quantize_mxfp6_pair_dual", "pair")
+    wrap(set_mod, "gemm_fp6_impl", "gemm")
+    return counts
+
+
+def a6w6_plans(row: Row, device):
+    """Each linear's ``(fwd, dgrad, wgrad)`` GEMM layouts, as the op plans them."""
+    cfg = A6W6_CONFIGS[row.cfg]
+    m = row.shape[0]
+    # (N, K) of the linears; one list per op: a dict of both would index shape[4] of an mlp_fp6 row's 4-tuple
+    if row.op == "mlp_fp6":  # shape (M, K, F, H)
+        dims = [(row.shape[2], row.shape[1]), (row.shape[3], row.shape[2])]
+    else:  # mlp_proj_fp6, shape (M, K, F, Ko, H)
+        dims = [
+            (row.shape[2], row.shape[1]),
+            (row.shape[4], row.shape[2]),
+            (row.shape[4], row.shape[3]),
+        ]
+    return [
+        tuple(mxfp6_linear_plan(m, n, k, trans_a=False, trans_b=True, config=cfg, device=device)[:3])
+        for n, k in dims
+    ]
+
+
 # ── drivers: one per op ──────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -134,6 +230,14 @@ class MlpFp6A6W4:
 
     names = ("out", "grad_x", "grad_w1", "grad_b1", "grad_w2")
     bias_grad = "grad_b1"
+
+    @staticmethod
+    def bias_bound(row: Row) -> Optional[float]:
+        return BIAS_GRAD_BOUND
+
+    @staticmethod
+    def counter(monkeypatch, row: Row) -> Counter:
+        return count_kernels(monkeypatch)
 
     @staticmethod
     def inputs(row: Row, seed: int = 0):
@@ -222,6 +326,14 @@ class MlpProjFp6A6W4:
     bias_grad = "grad_b1"
 
     @staticmethod
+    def bias_bound(row: Row) -> Optional[float]:
+        return BIAS_GRAD_BOUND
+
+    @staticmethod
+    def counter(monkeypatch, row: Row) -> Counter:
+        return count_kernels(monkeypatch)
+
+    @staticmethod
     def inputs(row: Row, seed: int = 0):
         m, k, f, ko, h = row.shape
         torch.manual_seed(seed)
@@ -295,7 +407,193 @@ class MlpProjFp6A6W4:
         assert row.merged is not None, f"row {row.id}: mlp_proj_fp6 rows say whether the legs pack is merged"
 
 
-DRIVERS = {("a6w4", "mlp_fp6"): MlpFp6A6W4, ("a6w4", "mlp_proj_fp6"): MlpProjFp6A6W4}
+class MlpFp6A6W6:
+    """``mlp_fp6`` under the A6W6 recipe: ``gelu_tanh(x @ w1.T + b1) @ w2.T``. Leaves: ``x, w1, b1, w2``."""
+
+    names = ("out", "grad_x", "grad_w1", "grad_b1", "grad_w2")
+    bias_grad = "grad_b1"
+
+    @staticmethod
+    def bias_bound(row: Row) -> Optional[float]:
+        return (
+            BIAS_GRAD_BOUND if row.colsum else None
+        )  # the packer's column sums have a fixed order; Triton's is another
+
+    @staticmethod
+    def counter(monkeypatch, row: Row) -> Counter:
+        return count_a6w6_kernels(monkeypatch, row)
+
+    inputs = MlpFp6A6W4.inputs
+
+    @staticmethod
+    def op(row: Row) -> Callable:
+        cfg = A6W6_CONFIGS[row.cfg]
+        return lambda x, w1, b1, w2: OPS["mlp_fp6"].mlp_fp6(
+            x, w1, b1, w2, None, cfg, triton_colsum=row.colsum
+        )
+
+    @staticmethod
+    def reference(row: Row, leaves, g):
+        """The op's kernels in the op's order, composed by hand (the shape of the code before it was split into a kernel set and
+        halves): x, both weights, fc1, the BIAS_GELU pack, fc2; then the dual pack of ``g``, fc2's two GEMMs, the dGELU pack,
+        fc1's two GEMMs, the bias gradient's sum."""
+        x, w1, b1, w2 = leaves
+        (m, k), f, h = x.shape, w1.shape[0], w2.shape[0]
+        (f1, d1, g1), (f2, d2, g2) = a6w6_plans(row, x.device)
+        be = A6W6_CONFIGS[row.cfg].default_backend
+        be = None if be is None else be.value
+        role = mxfp6_pack_role
+
+        def gem(a, a_s, b, b_s, mm, nn, kk, layout):
+            return gemm_fp6_impl(
+                a, a_s, b, b_s, mm, nn, kk, BF16, GRAN, None, layout=layout, default_backend=be
+            )
+
+        x_row, x_row_s, x_col, x_col_s = quantize_mxfp6_dual(x, role(f1, True), role(g1, False))
+        w1_row, w1_row_s, w1_col, w1_col_s = quantize_mxfp6_dual(w1, role(f1, False), role(d1, False))
+        w2_row, w2_row_s, w2_col, w2_col_s = quantize_mxfp6_dual(w2, role(f2, False), role(d2, False))
+        y1 = gem(x_row, x_row_s, w1_row, w1_row_s, m, f, k, f1)
+        a_row, a_row_s, a_col, a_col_s, _ = quantize_mxfp6_fused_dual(
+            y1, None, b1, MXFP6Prologue.BIAS_GELU, False, role(f2, True), role(g2, False)
+        )
+        out = gem(a_row, a_row_s, w2_row, w2_row_s, m, h, f, f2)
+        g2_row, g2_row_s, g2_col, g2_col_s = quantize_mxfp6_dual(g, role(d2, True), role(g2, True))
+        grad_act = gem(g2_row, g2_row_s, w2_col, w2_col_s, m, f, h, d2)
+        grad_w2 = gem(g2_col, g2_col_s, a_col, a_col_s, h, f, m, g2)
+        g1_row, g1_row_s, g1_col, g1_col_s, parts = quantize_mxfp6_fused_dual(
+            y1, grad_act, b1, MXFP6Prologue.BIAS_GELU_BACKWARD, b1 is not None, role(d1, True), role(g1, True)
+        )
+        grad_x = gem(g1_row, g1_row_s, w1_col, w1_col_s, m, k, f, d1)
+        grad_w1 = gem(g1_col, g1_col_s, x_col, x_col_s, f, k, m, g1)
+        return out, grad_x, grad_w1, (parts.sum(0).to(BF16) if b1 is not None else None), grad_w2
+
+    @staticmethod
+    def expected_counts(row: Row) -> Dict[str, int]:
+        """Kernel calls of one eager forward + backward: the packs of x, both weights and ``g`` (one dual each), the two
+        fused packs, six GEMMs."""
+        return dict(dual=4, row=0, fused=2, pair=0, pair_joined=0, gemm=6, gemm_joined=0)
+
+    @staticmethod
+    def check_row(row: Row) -> None:
+        assert row.cfg in A6W6_CONFIGS, f"row {row.id}: an A6W6 row names its plans"
+
+
+class MlpProjFp6A6W6(MlpFp6A6W6):
+    """``mlp_proj_fp6`` under the A6W6 recipe, ``w_2`` given: ``o @ w_o.T + gelu_tanh(x @ w1.T + b1) @ w_2.T`` (the two
+    column blocks of the out-projection, two GEMMs summed). Leaves: ``x, w1, b1, o, w_o, w_2``."""
+
+    names = ("out", "grad_x", "grad_w1", "grad_b1", "grad_o", "grad_w_o", "grad_w_2")
+
+    @staticmethod
+    def inputs(row: Row, seed: int = 0):
+        m, k, f, ko, h = row.shape
+        torch.manual_seed(seed)
+        x = torch.randn(m, k, device="cuda", dtype=BF16)
+        w1 = torch.randn(f, k, device="cuda", dtype=BF16) * 0.05
+        b1 = torch.randn(f, device="cuda", dtype=BF16) * 0.5 if row.bias else None
+        o = torch.randn(m, ko, device="cuda", dtype=BF16)
+        w_o = torch.randn(h, ko, device="cuda", dtype=BF16) * 0.05
+        w_2 = torch.randn(h, f, device="cuda", dtype=BF16) * 0.05
+        return (x, w1, b1, o, w_o, w_2), torch.randn(m, h, device="cuda", dtype=BF16)
+
+    @staticmethod
+    def op(row: Row) -> Callable:
+        cfg = A6W6_CONFIGS[row.cfg]
+        return lambda x, w1, b1, o, w_o, w_2: OPS["mlp_proj_fp6"].mlp_proj_fp6(
+            x, w1, b1, o, w_o, w_2, None, cfg, merged_act_pack=row.merged, triton_colsum=row.colsum
+        )
+
+    @staticmethod
+    def reference(row: Row, leaves, g):
+        """The op's kernels in the op's order, composed by hand: x (the caller's pack), both weights, ``o`` (not merged), ``w_o``,
+        fc1, the BIAS_GELU pack (merged: the pair pack of ``o`` and the activation, after fc1), the two output GEMMs, summed;
+        then the pack of ``g`` (once when fc2 and the attention half read it in the same layouts), fc2's two GEMMs, the
+        attention half's two, the dGELU pack, fc1's two."""
+        x, w1, b1, o, w_o, w_2 = leaves
+        (m, k), f, h, ko = x.shape, w1.shape[0], w_2.shape[0], o.shape[1]
+        (f1, d1, g1), (f2, d2, g2), (fp, dp, gp) = a6w6_plans(row, x.device)
+        be = A6W6_CONFIGS[row.cfg].default_backend
+        be = None if be is None else be.value
+        role = mxfp6_pack_role
+
+        def gem(a, a_s, b, b_s, mm, nn, kk, layout):
+            return gemm_fp6_impl(
+                a, a_s, b, b_s, mm, nn, kk, BF16, GRAN, None, layout=layout, default_backend=be
+            )
+
+        x_row, x_row_s, x_col, x_col_s = quantize_mxfp6_dual(x, role(f1, True), role(g1, False))
+        w1_row, w1_row_s, w1_col, w1_col_s = quantize_mxfp6_dual(w1, role(f1, False), role(d1, False))
+        w2_row, w2_row_s, w2_col, w2_col_s = quantize_mxfp6_dual(w_2, role(f2, False), role(d2, False))
+        if not row.merged:
+            o_row, o_row_s, o_col, o_col_s = quantize_mxfp6_dual(o, role(fp, True), role(gp, False))
+        wo_row, wo_row_s, wo_col, wo_col_s = quantize_mxfp6_dual(w_o, role(fp, False), role(dp, False))
+        y1 = gem(x_row, x_row_s, w1_row, w1_row_s, m, f, k, f1)
+        if row.merged:
+            o_row, o_row_s, o_col, o_col_s, a_row, a_row_s, a_col, a_col_s = quantize_mxfp6_pair_dual(
+                o, y1, b1, role(f2, True), role(g2, False)
+            )
+        else:
+            a_row, a_row_s, a_col, a_col_s, _ = quantize_mxfp6_fused_dual(
+                y1, None, b1, MXFP6Prologue.BIAS_GELU, False, role(f2, True), role(g2, False)
+            )
+        out = gem(a_row, a_row_s, w2_row, w2_row_s, m, h, f, f2) + gem(
+            o_row, o_row_s, wo_row, wo_row_s, m, h, ko, fp
+        )
+        g2_row, g2_row_s, g2_col, g2_col_s = quantize_mxfp6_dual(g, role(d2, True), role(g2, True))
+        if (role(dp, True), role(gp, True)) == (role(d2, True), role(g2, True)):
+            gp_row, gp_row_s, gp_col, gp_col_s = g2_row, g2_row_s, g2_col, g2_col_s
+        else:
+            gp_row, gp_row_s, gp_col, gp_col_s = quantize_mxfp6_dual(g, role(dp, True), role(gp, True))
+        grad_act = gem(g2_row, g2_row_s, w2_col, w2_col_s, m, f, h, d2)
+        grad_w2 = gem(g2_col, g2_col_s, a_col, a_col_s, h, f, m, g2)
+        grad_o = gem(gp_row, gp_row_s, wo_col, wo_col_s, m, ko, h, dp)
+        grad_wo = gem(gp_col, gp_col_s, o_col, o_col_s, h, ko, m, gp)
+        g1_row, g1_row_s, g1_col, g1_col_s, parts = quantize_mxfp6_fused_dual(
+            y1, grad_act, b1, MXFP6Prologue.BIAS_GELU_BACKWARD, b1 is not None, role(d1, True), role(g1, True)
+        )
+        grad_x = gem(g1_row, g1_row_s, w1_col, w1_col_s, m, k, f, d1)
+        grad_w1 = gem(g1_col, g1_col_s, x_col, x_col_s, f, k, m, g1)
+        return (
+            out,
+            grad_x,
+            grad_w1,
+            (parts.sum(0).to(BF16) if b1 is not None else None),
+            grad_o,
+            grad_wo,
+            grad_w2,
+        )
+
+    @staticmethod
+    def expected_counts(row: Row) -> Dict[str, int]:
+        """Kernel calls of one eager forward + backward: the packs of x, w1, w_2, w_o, ``o`` (not when merged: the pair pack)
+        and ``g`` (twice when fc2 and the attention half read it in different layouts), the fused pack of the dGELU (and the
+        activation's, not when merged), nine GEMMs."""
+        _, (_, d2, g2), (_, dp, gp) = a6w6_plans(row, torch.device("cuda"))
+        role = mxfp6_pack_role
+        shared = (role(dp, True), role(gp, True)) == (role(d2, True), role(g2, True))
+        merged = bool(row.merged)
+        return dict(
+            dual=4 + (0 if merged else 1) + (1 if shared else 2),
+            row=0,
+            fused=1 if merged else 2,
+            pair=int(merged),
+            pair_joined=0,
+            gemm=9,
+            gemm_joined=0,
+        )
+
+    @staticmethod
+    def check_row(row: Row) -> None:
+        MlpFp6A6W6.check_row(row)
+        assert row.merged is not None, f"row {row.id}: mlp_proj_fp6 rows say whether the legs pack is merged"
+
+
+DRIVERS = {
+    ("a6w4", "mlp_fp6"): MlpFp6A6W4,
+    ("a6w4", "mlp_proj_fp6"): MlpProjFp6A6W4,
+    ("a6w6", "mlp_fp6"): MlpFp6A6W6,
+    ("a6w6", "mlp_proj_fp6"): MlpProjFp6A6W6,
+}
 
 
 # ── runs and comparisons ─────────────────────────────────────────────────────────────────────────────────────
@@ -314,16 +612,17 @@ def rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
 
 
-def assert_same(driver, got, want, what: str) -> None:
-    """Every output byte for byte, but the bias gradient: it is None on both sides or within ``BIAS_GRAD_BOUND``."""
+def assert_same(driver, row: Row, got, want, what: str) -> None:
+    """Every output byte for byte, but the bias gradient where the row says its sum is another order: it is None on both sides or
+    within the row's bound."""
     assert len(got) == len(want) == len(driver.names)
+    bound = driver.bias_bound(row)
     for name, a, b in zip(driver.names, got, want):
-        if name == driver.bias_grad:
-            assert (a is None) == (b is None), f"{what}: {name} present on one side only"
-            if a is not None:
-                assert rel_l2(a, b) <= BIAS_GRAD_BOUND, f"{what}: {name} rel L2 {rel_l2(a, b):.3e}"
+        if a is None or b is None:
+            assert a is None and b is None, f"{what}: {name} present on one side only"
+        elif name == driver.bias_grad and bound is not None:
+            assert rel_l2(a, b) <= bound, f"{what}: {name} rel L2 {rel_l2(a, b):.3e}"
         else:
-            assert a is not None and b is not None, f"{what}: {name} missing"
             assert a.shape == b.shape and a.dtype == b.dtype, f"{what}: {name} shape or dtype"
             assert torch.equal(a, b), f"{what}: {name} differs from the reference composition"
 
@@ -341,7 +640,7 @@ def test_the_op_is_bitwise_the_reference_composition(row_and_driver):
     leaves, g = driver.inputs(row)
     got = run(driver.op(row), leaves, g)
     want = driver.reference(row, tuple(t.clone() if t is not None else None for t in leaves), g)
-    assert_same(driver, got, want, row.id)
+    assert_same(driver, row, got, want, row.id)
 
 
 def test_compiled_equals_eager(row_and_driver):
@@ -353,13 +652,13 @@ def test_compiled_equals_eager(row_and_driver):
         compiled = run(torch.compile(driver.op(row), fullgraph=True), leaves, g)
     finally:
         torch._dynamo.reset()
-    assert_same(driver, compiled, eager, row.id + " compiled vs eager")
+    assert_same(driver, row, compiled, eager, row.id + " compiled vs eager")
 
 
 def test_the_kernels_the_op_runs(row_and_driver, monkeypatch):
     row, driver = row_and_driver
     leaves, g = driver.inputs(row)
-    counts = count_kernels(monkeypatch)
+    counts = driver.counter(monkeypatch, row)
     run(driver.op(row), leaves, g)
     want = driver.expected_counts(row)
     assert {name: counts[name] for name in want} == want, f"{row.id}: kernel calls"

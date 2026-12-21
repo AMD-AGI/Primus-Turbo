@@ -504,6 +504,7 @@ def test_the_capabilities_are_what_the_set_implements():
             segmented_legs=False,
             two_source_grad_pack=False,  # the dGELU legs pack exists in the kernel module; the set does not call it
             epilogue_act=True,
+            wgrad_into=False,
         )
     )
     with pytest.raises(
@@ -643,6 +644,9 @@ def test_the_set_refuses_what_it_does_not_implement_before_any_kernel_runs(monke
     g = GradLeg(_t(M, H), ActKind.NONE, None, None)
     with pytest.raises(NotImplementedError, match="A6W4 kernel set has no two_source_grad_pack"):
         ks.pack_grad((g, g), want_bias_grad=False)
+    mxfp4 = Packed(_u8(H, M // 2), _u8(H, M // 32))
+    with pytest.raises(NotImplementedError, match="A6W4 kernel set has no wgrad_into"):
+        ks.wgrad(mxfp4, mxfp4, into=_t(H, H))
     with pytest.raises(NotImplementedError, match="plain gradient pack with a bias gradient"):
         ks.pack_grad((g,), want_bias_grad=True)
     pre = _t(M, F)

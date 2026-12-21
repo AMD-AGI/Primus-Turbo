@@ -25,6 +25,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import Float6QuantConfig, Format
 from primus_turbo.pytorch.core.utils import is_gfx950
+from primus_turbo.pytorch.kernels.gemm import fp6_a6w6_kernel_set as a6w6set
 from primus_turbo.pytorch.kernels.gemm import mlp_proj_fp6_impl as impl
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     Mxfp6Plan,
@@ -186,8 +187,10 @@ class _Stubs:
 def _install(monkeypatch, real: bool) -> _Stubs:
     stubs = _Stubs(real)
     for module, names in (
+        # the packs of x run in the op's own module (``mlp_proj_fp6_pack_x``), everything else in the A6W6 kernel set
+        (impl, ("quantize_mxfp6_dual", "quantize_mxfp6_row")),
         (
-            impl,
+            a6w6set,
             (
                 "quantize_mxfp6_dual",
                 "quantize_mxfp6_row",
@@ -713,10 +716,8 @@ def test_merged_act_pack_and_triton_colsum_compose(monkeypatch):
     partials."""
     _install(monkeypatch, real=True)
     _any_layouts_pair(monkeypatch)
-    from primus_turbo.pytorch.kernels.gemm import mlp_fp6_impl as mlp_impl
-
     stand_in = _TorchColsum()
-    monkeypatch.setattr(mlp_impl, "colsum_kernel", stand_in)
+    monkeypatch.setattr(a6w6set, "colsum_kernel", stand_in)
     torch.manual_seed(5)
     m, k, f, h, ko = 256, 256, 512, 256, 256
     ops = _operands(m, k, f, h, ko, b1=True, b_out=False)

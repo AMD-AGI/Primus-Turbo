@@ -22,13 +22,19 @@ codes and their E8M0 scales, in whatever layout the set's own GEMM reads)::
     fprop       row operand x weight's forward operand -> the linear's output (+ the activation's leg, when an activation is asked)
     pack_grad   one or more ``GradLeg`` -> the gradient's row operand (dgrad A) and column operand (wgrad A), + bias gradients
     dgrad       gradient row operand x weight's backward operand -> the input gradient
-    wgrad       gradient column operand x the forward's column operand -> the weight gradient
+    wgrad       gradient column operand x the forward's column operand -> the weight gradient (or, with ``into``, written there)
 
-and the two pairs a custom op needs at its boundary. ``saved`` / ``restore``: the tensors an activation's column operand is
-returned as, and the operand made from them. ``save_weight`` / ``weight_bwd``: the tensors the backward is handed for a weight
-(the backward operand the forward already packed, or the weight itself when the set packs it in the backward) and the
-backward operand made from them. The ops that use a set keep their own names, schemas and fakes, and their own launch order:
-the forward halves take operands that are already packed (``fp6_halves``), so the op body packs them in its recipe's order.
+and the three small pairs a custom op needs at its boundary. ``saved`` / ``restore``: the tensors an activation's column
+operand is returned as, and the operand made from them. ``save_weight`` / ``weight_bwd``: the tensors the backward is handed
+for a weight (the backward operand the forward already packed, or the weight itself when the set packs it in the backward) and
+the backward operand made from them. ``finish_bias_grad``: the bias gradient of a ``pack_grad`` (a set that finishes it in the
+pack hands it back as it is; a set that returns partials sums them here, after the GEMMs that follow the pack). The ops that
+use a set keep their own names, schemas and fakes, and their own launch order: the forward halves take operands that are
+already packed (``fp6_halves``), so the op body packs them in its recipe's order.
+
+A set is bound to what its GEMMs need to know. A set whose GEMM layouts differ per linear (``fp6_a6w6_kernel_set``: one plan
+per linear) is made once per linear, and a consumer with one weight per leg (``Caps.segmented_legs``) is handed one set per
+leg.
 
 ``Caps`` says what a set implements, not what its kernels could do: a flag that is False makes the composition refuse (the
 refusal names the flag), and the one place a flag is set True is the set's own class, next to the code behind it.
@@ -89,7 +95,9 @@ class ActLeg(NamedTuple):
     t: torch.Tensor  # [R, C], any row stride; the pre-activation when kind is not NONE
     kind: ActKind
     bias: Optional[torch.Tensor]  # added in the pack before the activation; None when it is already in ``t``
-    ready: Optional[ActOperand] = None  # the operand a producer's GEMM epilogue already built from ``t``
+    ready: Optional[ActOperand] = (
+        None  # the operand already built from ``t`` (a producer's GEMM epilogue, or an op body)
+    )
 
 
 class GradLeg(NamedTuple):
@@ -106,7 +114,10 @@ class GradOperand(NamedTuple):
 
     row: Packed  # dgrad's A (contract the output features)
     col: Packed  # wgrad's A (contract the rows)
-    bias_grads: Tuple[torch.Tensor, ...]  # the bias gradients the pack finished, in leg order (empty: none)
+    bias_grads: Tuple[
+        torch.Tensor, ...
+    ]  # what the pack made of the bias gradients, in leg order (empty: none); the set's
+    # ``finish_bias_grad`` turns it into the gradient (it is the gradient itself for a set whose pack finishes it)
 
 
 class Fprop(NamedTuple):
@@ -131,6 +142,7 @@ class Caps:
     segmented_legs: bool  # several legs as one operand each, one GEMM each, summed (a weight per leg)
     two_source_grad_pack: bool  # ``pack_grad`` takes more than one ``GradLeg`` in one launch
     epilogue_act: bool  # ``fprop(..., alone=True)`` may build the activation's packs in the GEMM's epilogue
+    wgrad_into: bool  # ``wgrad(..., into=buffer)`` writes the weight gradient into a caller's buffer
 
 
 def refuse(set_name: str, flag: str, what: str) -> NoReturn:
@@ -179,8 +191,21 @@ class KernelSet(Protocol):
         """The input gradient: the gradient's row operand x the weight's backward operand."""
         ...
 
-    def wgrad(self, g_col: Packed, a_col: Packed) -> torch.Tensor:
-        """The weight gradient: the gradient's column operand x the forward input's column operand."""
+    def wgrad(
+        self,
+        g_col: Packed,
+        a_col: Packed,
+        *,
+        into: Optional[torch.Tensor] = None,
+        overwrite: Optional[bool] = None,
+    ) -> Optional[torch.Tensor]:
+        """The weight gradient: the gradient's column operand x the forward input's column operand. With ``into`` (needs
+        ``Caps.wgrad_into``) it is written there instead and None is returned: stored (beta = 0) when ``overwrite``, added
+        into the buffer when not, the set's own say when ``overwrite`` is None. The caller owns the buffer's claims."""
+        ...
+
+    def finish_bias_grad(self, g: GradOperand) -> Optional[torch.Tensor]:
+        """The (first) bias gradient of the gradient pack ``g``, finished (None: the pack made none)."""
         ...
 
     def saved(self, op: Packed) -> Tuple[torch.Tensor, ...]:

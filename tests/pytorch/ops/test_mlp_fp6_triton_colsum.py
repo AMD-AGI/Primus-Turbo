@@ -35,14 +35,14 @@ class _TorchColsum:
 
 
 def test_fc1_bias_grad_matches_the_eager_sum(monkeypatch):
-    from primus_turbo.pytorch.kernels.gemm import mlp_fp6_impl as mlp_impl
+    from primus_turbo.pytorch.kernels.gemm import fp6_a6w6_kernel_set as a6w6set
 
     stand_in = _TorchColsum()
-    monkeypatch.setattr(mlp_impl, "colsum_kernel", stand_in)
+    monkeypatch.setattr(a6w6set, "colsum_kernel", stand_in)
     parts = torch.randn(256, 192)
-    eager = mlp_impl._fc1_bias_grad(parts, BF16, False)
+    eager = a6w6set.fc1_bias_grad(parts, BF16, False)
     assert not stand_in.calls  # the default path never touches the Triton kernel
-    fused = mlp_impl._fc1_bias_grad(parts, BF16, True)
+    fused = a6w6set.fc1_bias_grad(parts, BF16, True)
     assert fused.dtype == BF16 and fused.shape == (192,)
     torch.testing.assert_close(fused, eager, rtol=0, atol=0)
     ((grid, src_shape, out_dtype, kw),) = stand_in.calls
@@ -145,11 +145,11 @@ def test_default_of_the_op_schemas_is_off():
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and is_gfx950()), reason="needs a gfx950 GPU")
 def test_fc1_bias_grad_triton_colsum_matches_the_eager_sum_on_the_gpu():
-    from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import _fc1_bias_grad
+    from primus_turbo.pytorch.kernels.gemm.fp6_a6w6_kernel_set import fc1_bias_grad
 
     parts = torch.randn(256, 12288, device="cuda")
-    eager = _fc1_bias_grad(parts, BF16, False)
-    fused = _fc1_bias_grad(parts, BF16, True)
+    eager = fc1_bias_grad(parts, BF16, False)
+    fused = fc1_bias_grad(parts, BF16, True)
     assert fused.dtype == BF16 and fused.shape == eager.shape
     # the same fp32 sums in another order, rounded once to bf16: at most one bf16 step apart
     ref = parts.double().sum(0)

@@ -37,37 +37,42 @@ any weight's two packs; ``gemm_fp6``, ``mlp_fp6`` and ``mlp_proj_fp6`` call it) 
 ``mlp_fp6_bgrad_into_`` writes the bias gradient the backward op returns. Each buffer is stored with beta = 0
 (``overwrite``, reported to ``core.grad_ownership``; the buffer's previous contents are replaced) or added into
 (beta = 1, ``add_`` of the gradient, which the A6W6 GEMM has no epilogue for). ``overwrite=None`` lets the body
-decide, at runtime, from the buffer (``_can_store``). Each of those two ops mutates one buffer, and that is
+decide, at runtime, from the buffer (``can_store``). Each of those two ops mutates one buffer, and that is
 deliberate: Megatron's ``main_grad``s are views of one gradient buffer, and ``torch.compile`` reinplaces only one
 mutated argument per storage in an op, cloning the storage of the others up to the end of the view; with an op per
 buffer nothing is cloned and the ownership record is at the buffer's own address.
 
 The bodies are plain functions (``_mlp_fp6_fwd`` / ``_mlp_fp6_bwd``) so that they are testable off-GPU with the
 packers and the GEMM stubbed; the custom ops are thin wrappers with fakes.
+
+The bodies are the dense-MLP composition of ``fp6_halves`` (``compose_mlp_fwd`` / ``compose_mlp_bwd``: fc1 as the producer,
+its GELU pending, and fc2 as the consumer) run on the A6W6 kernel set (``fp6_a6w6_kernel_set``, one set per linear, which
+holds every packer and GEMM call). What stays here is what belongs to the op: the order the operands are packed in (x, then both
+weights), the layout strings, the flat tuple of tensors the forward returns for the backward and the backward's hand-back
+of the output-gradient packs for ``mxfp6_wgrad_into_``, the two custom ops with their fakes, and the ``main_grad`` writers.
 """
 
-from typing import NamedTuple, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
-import triton
 
-from primus_turbo.pytorch.core import grad_ownership
-from primus_turbo.pytorch.core.low_precision import MXFP6_TILE_SIZE, ScalingGranularity
-from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
-    MXFP6_GEMM_LAYOUTS,
-    Mxfp6Plan,
-    gemm_fp6_impl,
-    gemm_fp6_out_impl,
-    mxfp6_pack_role,
+from primus_turbo.pytorch.core.low_precision import MXFP6_TILE_SIZE
+from primus_turbo.pytorch.kernels.gemm.fp6_a6w6_kernel_set import (
+    A6W6KernelSet,
+    _roles,
+    can_store,
+    record_overwrite,
 )
-from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
-    MXFP6Prologue,
-    mxfp6_pack_sizes,
-    quantize_mxfp6_dual,
-    quantize_mxfp6_fused_dual,
-    quantize_mxfp6_row,
+from primus_turbo.pytorch.kernels.gemm.fp6_halves import (
+    ConsumerSaved,
+    MlpSaved,
+    ProducerSaved,
+    compose_mlp_bwd,
+    compose_mlp_fwd,
 )
-from primus_turbo.triton.reduce.colsum_kernel import colsum_kernel
+from primus_turbo.pytorch.kernels.gemm.fp6_kernel_set import ActKind, ActLeg, Packed
+from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import MXFP6_GEMM_LAYOUTS, Mxfp6Plan
+from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import mxfp6_pack_sizes
 
 __all__ = [
     "join_mlp_fp6_layouts",
@@ -78,45 +83,12 @@ __all__ = [
     "mxfp6_wgrad_into_",
 ]
 
-_MX = ScalingGranularity.MX_BLOCKWISE.value
 _SEP = ","
 
 
 def join_mlp_fp6_layouts(plan: Mxfp6Plan) -> str:
     """One linear's plan as the string the ops take: ``"fwd,dgrad,wgrad"`` (its three GEMM layouts)."""
     return _SEP.join((plan.fwd, plan.dgrad, plan.wgrad))
-
-
-class _Roles(NamedTuple):
-    """The pack layout of each of a linear's six packs, from its GEMM layouts (the plan's ``packs``, for the
-    ``trans_a=False, trans_b=True`` linear this op runs)."""
-
-    layouts: Tuple[str, str, str]
-    a_k: str  # activation, contracting K: the forward's A
-    b_k: str  # weight, contracting K: the forward's B
-    b_n: str  # weight, contracting N: the dgrad's B
-    g_n: str  # output gradient, contracting N: the dgrad's A
-    g_m: str  # output gradient, contracting M: the wgrad's A
-    a_m: str  # activation, contracting M: the wgrad's B
-
-
-def _roles(layouts: str) -> _Roles:
-    parts = layouts.split(_SEP)
-    if len(parts) != 3 or any(p not in MXFP6_GEMM_LAYOUTS for p in parts):
-        raise ValueError(
-            f"MXFP6 MLP layouts must be 'fwd,dgrad,wgrad' with each one of {sorted(MXFP6_GEMM_LAYOUTS)}, "
-            f"got {layouts!r}"
-        )
-    fwd, dgrad, wgrad = parts
-    return _Roles(
-        (fwd, dgrad, wgrad),
-        a_k=mxfp6_pack_role(fwd, True),
-        b_k=mxfp6_pack_role(fwd, False),
-        b_n=mxfp6_pack_role(dgrad, False),
-        g_n=mxfp6_pack_role(dgrad, True),
-        g_m=mxfp6_pack_role(wgrad, True),
-        a_m=mxfp6_pack_role(wgrad, False),
-    )
 
 
 def mlp_fp6_shape_error(x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor) -> Optional[str]:
@@ -166,64 +138,25 @@ def _mlp_fp6_fwd(
     row-only mode, so it still packs both directions."""
     m, k = x.shape
     f, h = w1.shape[0], w2.shape[0]
-    r1, r2 = _roles(fc1_layouts), _roles(fc2_layouts)
-    out_dtype = torch.bfloat16  # the A6W6 GEMM writes bf16
-
-    if want_grad:
-        x_row, x_row_s, x_col, x_col_s = quantize_mxfp6_dual(x, r1.a_k, r1.a_m)
-        w1_row, w1_row_s, w1_col, w1_col_s = quantize_mxfp6_dual(w1, r1.b_k, r1.b_n)
-        w2_row, w2_row_s, w2_col, w2_col_s = quantize_mxfp6_dual(w2, r2.b_k, r2.b_n)
-    else:
-        x_row, x_row_s = quantize_mxfp6_row(x, r1.a_k)
-        w1_row, w1_row_s = quantize_mxfp6_row(w1, r1.b_k)
-        w2_row, w2_row_s = quantize_mxfp6_row(w2, r2.b_k)
-
-    y1 = gemm_fp6_impl(
-        x_row, x_row_s, w1_row, w1_row_s, m, f, k, out_dtype, _MX, None, r1.layouts[0], default_backend
+    ks1 = A6W6KernelSet(fc1_layouts, m=m, n=f, k=k, default_backend=default_backend)
+    ks2 = A6W6KernelSet(fc2_layouts, m=m, n=h, k=f, default_backend=default_backend)
+    # This recipe's launch order: x, then both weights (the halves take packed operands and fix no order). A weight's column
+    # pack comes out of the same launch as its row pack and is what the backward is handed (``save_weight``).
+    (x_op,) = ks1.pack_act((ActLeg(x, ActKind.NONE, None),), joined=False, want_col=want_grad)
+    w1_op = ks1.pack_weight(w1, want_bwd=want_grad)
+    w2_op = ks2.pack_weight(w2, want_bwd=want_grad)
+    out, saved = compose_mlp_fwd(
+        ks1, x_op, w1_op, w2_op, b1, k=k, f=f, h=h, want_grad=want_grad, consumer_ks=ks2
     )
-    a_row, a_row_s, a_col, a_col_s, _ = quantize_mxfp6_fused_dual(
-        y1, None, b1, MXFP6Prologue.BIAS_GELU, False, r2.a_k, r2.a_m
-    )
-    out = gemm_fp6_impl(
-        a_row, a_row_s, w2_row, w2_row_s, m, h, f, out_dtype, _MX, None, r2.layouts[0], default_backend
-    )
-    if not want_grad:
+    if saved is None:
         return out, *_unsaved(x)
-    return out, y1, x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s
-
-
-def _fc1_bias_grad(b1_partials: torch.Tensor, out_dtype: torch.dtype, triton_colsum: bool) -> torch.Tensor:
-    """fc1's bias gradient from the packer's fp32 column-sum partials ``[P, F]``: ``.sum(0).to(out_dtype)`` (two eager
-    kernels), or with ``triton_colsum`` one Triton column sum that writes ``out_dtype`` directly (same fp32 sums, a
-    different order within a column)."""
-    if not triton_colsum:
-        return b1_partials.sum(0).to(out_dtype)
-    parts = b1_partials.contiguous()
-    n_parts, n_cols = parts.shape
-    grad_b1 = torch.empty((n_cols,), dtype=out_dtype, device=parts.device)
-    colsum_kernel[(triton.cdiv(n_cols, 64),)](
-        parts, grad_b1, n_parts, n_cols, BLOCK_R=32, BLOCK_C=64, num_warps=4
-    )
-    return grad_b1
-
-
-def _record_overwrite(main_grad: torch.Tensor) -> None:
-    """Report ``main_grad`` as fully replaced, as ``gemm_fp6_out_impl(record_ownership=True)`` does (and not under CUDA
-    graph capture: the record is a Python side effect a replay would not repeat)."""
-    if not torch.cuda.is_current_stream_capturing():
-        grad_ownership.record_overwrite(main_grad)
-
-
-def _can_store(main_grad: torch.Tensor, layout: str) -> bool:
-    """Whether a beta = 0 store into ``main_grad`` is possible: what ``gemm_fp6``'s ``_wgrad_overwrite_enabled`` asks of
-    the buffer (the switch aside): bf16, contiguous, 16-byte aligned off AITER's layout (the readers there store with
-    16-byte accesses), and no CUDA graph capture. Asked in the op body: ``data_ptr()`` is not readable on a traced
-    tensor, so a caller that is compiled cannot ask it."""
     return (
-        main_grad.dtype == torch.bfloat16
-        and main_grad.is_contiguous()
-        and (layout == "aiter" or main_grad.data_ptr() % 16 == 0)
-        and not torch.cuda.is_current_stream_capturing()
+        out,
+        saved.producer.pre,
+        *ks1.saved(saved.producer.x_col),
+        *ks2.saved(saved.consumer.a_col),
+        *ks1.save_weight(w1, w1_op),
+        *ks2.save_weight(w2, w2_op),
     )
 
 
@@ -271,32 +204,23 @@ def _wgrad_into(
     overwrite: Optional[bool],
 ) -> None:
     """Body of ``mxfp6_wgrad_into_``: ``main_grad [N, K]`` from the two packs contracting M, stored with beta = 0
-    (``overwrite``; ``None``: when ``_can_store`` says it can) or added into it. The first pack is the GEMM's A (``N``
+    (``overwrite``; ``None``: when ``can_store`` says it can) or added into it. The first pack is the GEMM's A (``N``
     rows), the second its B (``K`` rows): a weight gradient ``g^T @ a`` is (``g_col``, ``a_col``), and the gradient of
-    a ``[K, N]``-stored weight ``a^T @ g`` the other way round with ``n`` and ``k`` swapped."""
+    a ``[K, N]``-stored weight ``a^T @ g`` the other way round with ``n`` and ``k`` swapped. The GEMM is the A6W6 kernel
+    set's ``wgrad(into=)``; only the wgrad layout is read, so the set is made with it for all three."""
     _check_wgrad_into(g_col, a_col, main_grad, n, k, layout)
-    if overwrite is None:
-        overwrite = _can_store(main_grad, layout)
-    if overwrite:
-        gemm_fp6_out_impl(
-            g_col, g_col_s, a_col, a_col_s, main_grad, n, k, m, _MX, None, True, layout, default_backend
-        )
-    else:
-        main_grad.add_(
-            gemm_fp6_impl(
-                g_col, g_col_s, a_col, a_col_s, n, k, m, torch.bfloat16, _MX, None, layout, default_backend
-            )
-        )
+    ks = A6W6KernelSet(_SEP.join((layout,) * 3), m=m, n=n, k=k, default_backend=default_backend)
+    ks.wgrad(Packed(g_col, g_col_s), Packed(a_col, a_col_s), into=main_grad, overwrite=overwrite)
 
 
 def _bgrad_into(grad_b1: torch.Tensor, main_grad: torch.Tensor, overwrite: Optional[bool]) -> None:
     """Body of ``mlp_fp6_bgrad_into_``: fc1's bias gradient copied into ``main_grad`` (and reported as overwritten) or
-    added into it. ``overwrite=None``: a store when ``_can_store`` says the buffer allows it."""
+    added into it. ``overwrite=None``: a store when ``can_store`` says the buffer allows it."""
     if overwrite is None:
-        overwrite = _can_store(main_grad, "aiter")
+        overwrite = can_store(main_grad, "aiter")
     if overwrite:
         main_grad.copy_(grad_b1.to(main_grad.dtype))
-        _record_overwrite(main_grad)
+        record_overwrite(main_grad)
     else:
         main_grad.add_(grad_b1)
 
@@ -327,34 +251,35 @@ def _mlp_fp6_bwd(
     (``g1_*`` for w1, ``g2_*`` for w2) come back in its place; the packs of a weight that is not are empty."""
     m, f = y1.shape
     h = grad_out.shape[1]
-    r1, r2 = _roles(fc1_layouts), _roles(fc2_layouts)
     out_dtype = torch.bfloat16
+    ks1 = A6W6KernelSet(
+        fc1_layouts, m=m, n=f, k=k, default_backend=default_backend, triton_colsum=triton_colsum
+    )
+    ks2 = A6W6KernelSet(fc2_layouts, m=m, n=h, k=f, default_backend=default_backend)
+    # y1 is bias-free: the pack of the GELU derivative adds b1 (the producer's ``pre_bias``) before differentiating
+    saved = MlpSaved(
+        ProducerSaved(y1, b1, ks1.restore((x_col, x_col_s))), ConsumerSaved(ks2.restore((a_col, a_col_s)))
+    )
+    grad_x, grad_w1, grad_b1, grad_w2 = compose_mlp_bwd(
+        ks1,
+        grad_out,
+        saved,
+        (w1_col, w1_col_s),
+        (w2_col, w2_col_s),
+        consumer_ks=ks2,
+        want_bias_grad=want_b1_grad,
+        defer_wgrad=(w1_to_main_grad, w2_to_main_grad),
+    )
 
-    def wgrad(g_col, g_col_s, a_col, a_col_s, n, kk, layout, to_main_grad):
+    def returned(grad, to_main_grad):
         """The weight gradient and no packs, or (to a buffer) no gradient and the packs."""
         if to_main_grad:
-            return _empty(grad_out, out_dtype), g_col, g_col_s
-        grad = gemm_fp6_impl(
-            g_col, g_col_s, a_col, a_col_s, n, kk, m, out_dtype, _MX, None, layout, default_backend
-        )
+            return _empty(grad_out, out_dtype), grad.q, grad.s
         return grad, _empty(grad_out), _empty(grad_out)
 
-    g2_row, g2_row_s, g2_col, g2_col_s = quantize_mxfp6_dual(grad_out, r2.g_n, r2.g_m)
-    grad_act = gemm_fp6_impl(
-        g2_row, g2_row_s, w2_col, w2_col_s, m, f, h, out_dtype, _MX, None, r2.layouts[1], default_backend
-    )
-    grad_w2, g2_col, g2_col_s = wgrad(g2_col, g2_col_s, a_col, a_col_s, h, f, r2.layouts[2], w2_to_main_grad)
-    # gelu_tanh'(y1 + b1) * grad_act, packed without being assembled; the column sums are fc1's bias gradient
-    g1_row, g1_row_s, g1_col, g1_col_s, b1_partials = quantize_mxfp6_fused_dual(
-        y1, grad_act, b1, MXFP6Prologue.BIAS_GELU_BACKWARD, want_b1_grad, r1.g_n, r1.g_m
-    )
-    grad_x = gemm_fp6_impl(
-        g1_row, g1_row_s, w1_col, w1_col_s, m, k, f, out_dtype, _MX, None, r1.layouts[1], default_backend
-    )
-    grad_w1, g1_col, g1_col_s = wgrad(g1_col, g1_col_s, x_col, x_col_s, f, k, r1.layouts[2], w1_to_main_grad)
-    grad_b1 = (
-        _fc1_bias_grad(b1_partials, out_dtype, triton_colsum) if want_b1_grad else _empty(grad_out, out_dtype)
-    )
+    grad_w2, g2_col, g2_col_s = returned(grad_w2, w2_to_main_grad)
+    grad_w1, g1_col, g1_col_s = returned(grad_w1, w1_to_main_grad)
+    grad_b1 = grad_b1 if want_b1_grad else _empty(grad_out, out_dtype)
     return grad_x, grad_w1, grad_b1, grad_w2, g1_col, g1_col_s, g2_col, g2_col_s
 
 
@@ -554,7 +479,7 @@ def mxfp6_wgrad_into_(
     beta = 0 and reported to ``core.grad_ownership`` at ``main_grad``'s own address (what the buffer held is replaced,
     so the caller sets it only for a bf16 buffer ``gemm_fp6_out_impl`` can write -- contiguous, 16-byte aligned off
     AITER's layout -- that has no other contribution this step), otherwise added into it (``add_`` of the bf16
-    gradient). ``overwrite=None`` stores when the buffer allows it (``_can_store``, asked here at runtime) and adds
+    gradient). ``overwrite=None`` stores when the buffer allows it (``can_store``, asked here at runtime) and adds
     otherwise. ``layout``: the wgrad GEMM's, as for ``gemm_fp6_impl``; ``default_backend``: likewise.
 
     It mutates this one buffer and nothing else (module docstring): a framework whose ``main_grad``s are views of one
@@ -590,7 +515,7 @@ def mlp_fp6_bgrad_into_(
 ) -> None:
     """fc1's bias gradient ``grad_b1 [F]`` (``mlp_fp6_bwd_impl``'s third result) written into ``main_grad [F]``: with
     ``overwrite`` copied in and reported to ``core.grad_ownership``, otherwise added into it. ``overwrite=None`` stores
-    when the buffer allows it (``_can_store``, asked here at runtime) and adds otherwise. It mutates this one buffer
+    when the buffer allows it (``can_store``, asked here at runtime) and adds otherwise. It mutates this one buffer
     and nothing else (module docstring)."""
     _bgrad_into(grad_b1, main_grad, overwrite)
 
