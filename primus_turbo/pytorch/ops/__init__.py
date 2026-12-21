@@ -35,6 +35,7 @@ from .mlp_fp4 import mlp_fp4
 from .mlp_fp6 import mlp_fp6
 from .mlp_proj_fp6 import mlp_proj_fp6
 from .moe import *
+from .mxfp6_prequant import MXFP6PrequantizedWeight, mxfp6_prequant_payloads, mxfp6_prequant_unsupported
 from .normalization import *
 from .quantization import *
 from .rope import *

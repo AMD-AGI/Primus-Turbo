@@ -142,6 +142,15 @@ std::vector<at::Tensor> quantize_mxfp6_dual(const at::Tensor input, const int64_
                                             const int64_t col_layout);
 std::vector<at::Tensor> quantize_mxfp6_dual_meta(const at::Tensor input, const int64_t row_layout,
                                                  const int64_t col_layout);
+// Dual pack into caller-provided plane buffers: the C0 and C1 planes of the MXFP6 role-B forward
+// codes, the forward scale slab, and the MXFP4 role-B dgrad codes and scale slab, for a [M, N]
+// input of whole 256-row tiles.
+void quantize_mxfp6_dual_out(const at::Tensor input, at::Tensor row_c0, at::Tensor row_c1,
+                             at::Tensor row_scale, at::Tensor col_packed, at::Tensor col_scale,
+                             const int64_t row_layout, const int64_t col_layout);
+void quantize_mxfp6_dual_out_meta(const at::Tensor input, at::Tensor row_c0, at::Tensor row_c1,
+                                  at::Tensor row_scale, at::Tensor col_packed, at::Tensor col_scale,
+                                  const int64_t row_layout, const int64_t col_layout);
 // Dual pack of prologue(input), prologue 0 identity, 1 bias + GELU, 2 bias + GELU backward (the
 // only one reading aux, the incoming gradient). Returns the four blobs, each direction in its
 // layout as for quantize_mxfp6_dual, and the column-sum partials ([mxfp6_col_sum_rows(M), N]
