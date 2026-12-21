@@ -37,4 +37,5 @@ from .quantization import *
 from .rope import *
 from .utils import mx_wgrad_accum_supported
 from .zero_collective import *
+from .zero_collective_gemm import *
 from .zero_gemm import *

@@ -19,9 +19,10 @@ from typing import Optional, Tuple, Union
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith as std_arith
-from flydsl._mlir.dialects import llvm
+from flydsl._mlir.dialects import llvm, vector
 from flydsl.expr import arith, range_constexpr, rocdl
 from flydsl.expr.arith import _to_raw as _raw
+from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.utils.arith import ArithValue
 
 from primus_turbo.flydsl.utils.buffer_ops import (
@@ -299,6 +300,44 @@ def copy_warp(
     ]
     for o, v in zip(offs, vals):
         buffer_store(v, dst, dst_off + o, cache_modifier=store_cache_modifier)
+
+
+def tdm_move_bytes(store: bool, lds_addr, global_addr, num_bytes: int, cache_policy: int = 0) -> None:
+    """One Tensor Data Mover op of the calling wave: ``num_bytes`` (a multiple of 8) between LDS byte address
+    ``lds_addr`` (i32) and global ``global_addr`` (i64), both wave-uniform, as a 1 x n tile of 8-byte
+    elements; ``store`` moves LDS -> global. Completion is ``tdm_ops.tensor_wait``. The op is followed by an
+    ``s_wait_xcnt 0`` until it has read its descriptor: the compiler emits none and may rewrite the
+    descriptor's SGPRs right after the op."""
+    elems = num_bytes // 8
+    assert num_bytes % 8 == 0 and 0 < elems < (1 << 15)
+    i32 = fx.T.i32
+    addr = fx.arith.ArithValue(fx.as_ir_value(global_addr), signed=False)
+    lo = fx.arith.trunci(i32, fx.as_ir_value(addr))
+    hi = fx.arith.ArithValue(fx.arith.trunci(i32, fx.as_ir_value(addr >> fx.Int64(32))), signed=False)
+    hi = hi | fx.Int32(-(1 << 31))  # descriptor type 2 in [31:30]
+    group0 = vector.from_elements(
+        fx.T.vec(4, i32), [fx.as_ir_value(v) for v in (fx.Int32(1), lds_addr, lo, hi)]
+    )
+    words = (
+        3 << 16,  # 8-byte elements
+        elems << 16,  # tensor dim0 [15:0]
+        1 << 16,  # tensor dim0 [31:16] = 0, tensor dim1 = 1
+        elems << 16,  # tile dim0
+        1,  # tile dim1
+        elems,  # dim0 stride
+        0,
+        0,
+    )
+    group1 = vector.from_elements(fx.T.vec(8, i32), [fx.as_ir_value(fx.Int32(w)) for w in words])
+    desc = tdm_ops.TDMDescriptor2D(dgroup0=group0, dgroup1=group1)
+    (tdm_ops.tensor_store_2d if store else tdm_ops.tensor_load_2d)(desc, cache_policy=cache_policy)
+    llvm.inline_asm(
+        res=None,
+        operands_=[fx.as_ir_value(desc.dgroup0), fx.as_ir_value(desc.dgroup1)],
+        asm_string="s_wait_xcnt 0x0",
+        constraints="s,s,~{memory}",
+        has_side_effects=True,
+    )
 
 
 def wave_match_rank(key: ArithValue):

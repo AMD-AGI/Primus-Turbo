@@ -144,6 +144,7 @@ These are fwd-only utilities; the `_with_trans` variants also emit the transpose
 | `primus_turbo.pytorch.ops.attention.ulysses_mega_attn.ulysses_mega_attn` | — | ✅ | — | Ulysses context parallelism: q / k / v all-to-all + causal attention + output all-to-all in one kernel, forward and backward; BF16, batch 1, one node; GQA (head dim 128) and MLA (q / k 192, v 128) |
 | `primus_turbo.pytorch.dist.FP8AllToAll` | ✅ | ✅ | — | All-to-all on FP8 payloads, with backward |
 | `turbo.ops.zero_all_gather`, `zero_reduce_scatter`, `zero_all_reduce`, `zero_all_to_all` (+ `zero_symmetric_empty`) | — | — | ✅ | Zero collectives: the data moves on the SDMA copy engines only, so overlapped with a GEMM they leave it the CUs (all-reduce 256 MiB: GEMM +7% vs +37% with RCCL); reduce in fp32 on CUs, bitwise reproducible; CUDA-graph capturable; one node, needs `HSA_ENABLE_SDMA=0`. See [Zero: collectives](./features/zero.md#zero-collectives) |
+| `turbo.ops.zero_ag_gemm`, `zero_gemm_rs`, `zero_a2a_gemm`, `zero_gemm_a2a` (+ `zero_ag_gemm_group`, `zero_gemm_rs_group`) | — | ✅ | ✅ | Zero collective GEMMs: the collective on the SDMA engines (posted by the GPU) overlapped with the Zero GEMM in one op, synchronized per row chunk; vs RCCL then hipBLASLt on MI455X: AG+GEMM 1.37x, GEMM+RS 1.33x, A2A+GEMM 1.68x, GEMM+A2A 1.79x (geomean); BF16, one node, needs `HSA_ENABLE_SDMA=0`; on gfx950 the layer's weight gradient can run inside the op (`wgrad=`). See [Zero: collective GEMMs](./features/zero.md#zero-collective-gemms) |
 | `primus_turbo.pytorch.deep_ep.Buffer` | ✅ | ✅ | ✅ | Intra-node EP buffers, and inter-node on gfx942 / gfx950 (needs rocSHMEM); gfx1250 covers one host. See [DeepEP](./features/deep_ep.md) |
 
 ## 3. Supported modules (PyTorch)
@@ -202,6 +203,7 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `moe_permute`, `moe_unpermute` | TRITON, TURBO |
 | `moe_dispatch`, `moe_combine` | TURBO, DEEP_EP |
 | `zero_ep_dispatch`, `zero_ep_combine` | TURBO (HIP, gfx1250, gfx950) |
+| `zero_ag_gemm`, `zero_gemm_rs`, `zero_a2a_gemm`, `zero_gemm_a2a` | TURBO (HIP GEMM, gfx1250, gfx950); FLYDSL GEMM over the same protocol (`fused_collective_gemm.gfx1250.zero_collective_gemm`, gfx1250) |
 | MegaMoE (`fused_mega_moe*`) | FLYDSL |
 | `rmsnorm*`, `swiglu_with_probs`, `geglu_with_probs`, `cross_entropy`, router | TRITON (`rmsnorm_residual_fp4`: FLYDSL) |
 | `fused_qkv_rope` | FLYDSL |
