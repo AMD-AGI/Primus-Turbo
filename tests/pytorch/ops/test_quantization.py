@@ -1498,20 +1498,25 @@ mxfp8_dual_gpu = pytest.mark.skipif(not _MXFP8_DUAL_GPU, reason=_MXFP8_DUAL_WHY)
 @pytest.mark.parametrize("shape", _MXFP8_DUAL_SHAPES, ids=lambda s: "x".join(map(str, s)))
 @pytest.mark.parametrize("row_2d, col_2d", [(False, False), (True, True)], ids=["1d", "2d"])
 def test_quantize_mxfp8_dual_flydsl_fake_shapes(shape, row_2d, col_2d):
-    """No GPU needed (meta tensors): the fake's shapes follow the documented layout."""
-    from primus_turbo.pytorch.core.low_precision import MXFP8_BLOCK_SIZE, float8_e4m3
+    """No GPU needed (meta tensors): the fake's shapes follow the documented layout.
+
+    MX formats use the OCP FP8 types, so this names ``torch.float8_e4m3fn`` rather than the device's
+    ``float8_e4m3`` (FNUZ on gfx942)."""
+    from primus_turbo.pytorch.core.low_precision import MXFP8_BLOCK_SIZE
+
+    e4m3 = torch.float8_e4m3fn
 
     *lead, m, k = shape
     mp, kp = -(-m // 128) * 128, -(-k // 128) * 128
     x = torch.empty(shape, dtype=torch.bfloat16, device="meta")
-    out = torch.ops.primus_turbo.quantize_mxfp8_dual_flydsl_impl(x, float8_e4m3, row_2d, col_2d)
+    out = torch.ops.primus_turbo.quantize_mxfp8_dual_flydsl_impl(x, e4m3, row_2d, col_2d)
     assert [tuple(t.shape) for t in out] == [
         (*lead, m, kp),
         (*lead, m, kp // MXFP8_BLOCK_SIZE),
         (*lead, k, mp),
         (*lead, k, mp // MXFP8_BLOCK_SIZE),
     ]
-    assert out[0].dtype == out[2].dtype == float8_e4m3
+    assert out[0].dtype == out[2].dtype == e4m3
     assert out[1].dtype == out[3].dtype == torch.float8_e8m0fnu
 
 
