@@ -542,20 +542,23 @@ def test_the_route_refuses_the_main_grad_arguments_before_any_work(host_gfx950, 
     assert not ran and _plan_rows() == {} and not hasattr(w1, "grad_added_to_main_grad")
 
 
-def test_the_route_refuses_the_split_weights_under_a6w4_and_the_unsplit_form_under_a6w6(
+def test_the_route_refuses_the_split_weights_under_a6w4_and_the_unsplit_form_under_a6w6_off_tilescale(
     host_gfx950, monkeypatch
 ):
+    # the unsplit A6W6 route checks the device before it plans (the CPU host has no GPU)
+    monkeypatch.setattr(OPS, "check_mxfp6_support", lambda device: (True, ""))
     x, w1, b1, o, w_o = _operands()
     # the recipe takes the whole [H, Ko + F] weight: the two column blocks of the A6W6 form are refused, naming w_2=None
     with pytest.raises(ValueError, match="pass w_2=None and w_o as the whole"):
         OPS.mlp_proj_fp6(x, w1, b1, o, _t(H, KO), _t(H, F), None, A6W4)
-    # the A6W6 recipe does not take the unsplit form
+    # the A6W6 recipe takes the unsplit form (one GEMM over Ko + F) only where its packs can be joined: these configs plan the aiter
+    # layout, which has no joined pack, and the route says so before anything is packed
     for cfg in (
         None,
         Float6QuantConfig(),
         Float6QuantConfig(fprop_weight_format=Format.E2M3, dgrad_format=F4),
     ):
-        with pytest.raises(NotImplementedError, match="only implemented for the A6W4 recipe"):
+        with pytest.raises(ValueError, match=r"w_2=None .* is not available .* tilescale layout"):
             OPS.mlp_proj_fp6(x, w1, b1, o, w_o, None, None, cfg)
     assert _plan_rows() == {}
 

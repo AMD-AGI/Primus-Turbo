@@ -21,6 +21,12 @@ The A6W6 rows (the MXFP6 forward with the MXFP4 backward and the all-MXFP6 defau
 for byte, fc1's bias gradient too (its column sums have a fixed order), except with ``triton_colsum`` (another order of the
 same fp32 sums: within one bf16 place).
 
+The joined A6W6 rows (``w_2=None``: the out-projection as ONE GEMM over Ko + F, ``A6W6KernelSet(merged_legs=True)``) have the
+same three checks against their own composition by hand (one joined pack, one projection GEMM with K = Ko + F, one weight
+gradient) and a fourth: finite, and within a bound of the split op (``w_2`` given) fed the two column blocks of the same
+weight, since the joined op is not bitwise the split one (one fp32 accumulation over Ko + F rounded once, where the split
+op rounds its two halves to bf16 and adds them).
+
 A later stage adds rows (and, for a new op, one driver); it adds no per-stage GPU kit. The module skips as a whole off gfx950.
 """
 
@@ -42,9 +48,12 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     mxfp6_pack_role,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
+    MXFP6_PAIR_LAYOUTS,
     MXFP6Prologue,
+    mxfp6_pair_pack_error,
     quantize_mxfp6_dual,
     quantize_mxfp6_fused_dual,
+    quantize_mxfp6_joined_dual,
     quantize_mxfp6_pair_dual,
 )
 
@@ -57,9 +66,11 @@ E8M0 = torch.float8_e8m0fnu
 F4 = Format.E2M1_X2
 A6W4 = Float6QuantConfig(fprop_weight_format=F4, dgrad_format=F4, wgrad_format=F4)
 # the A6W6 plans: MXFP6 forward on tilescale GEMMs with the MXFP4 backward (the recipe), and the all-MXFP6 default
+# (and the hybrid backend with the MXFP6 backward: tilescale layouts both ways, the joined packer's)
 A6W6_CONFIGS = {
     "recipe": Float6QuantConfig(default_backend=BackendType.FLYDSL_HYBRID, dgrad_format=F4, wgrad_format=F4),
     "default": Float6QuantConfig(),
+    "hybrid": Float6QuantConfig(default_backend=BackendType.FLYDSL_HYBRID),
 }
 GRAN = ScalingGranularity.MX_BLOCKWISE.value
 
@@ -71,6 +82,13 @@ OPS = {
 
 # one bf16 place: what the f32 atomics of the dGELU pack move fc1's bias gradient by
 BIAS_GRAD_BOUND = 2.0**-8
+# joined vs split A6W6 (relative L2). The packs are the same bytes in both (every block is the same 32 elements), so the forward
+# differs by the split op's bf16 roundings of its two halves and of their sum against the joined op's one: three roundings of
+# at most 2^-9 each against one, 2^-7 is twice the expected 2^-8-ish and far below a misplaced K block (order 1). The
+# gradients' GEMMs contract H or M with the same operands and differ at most by the tile order of another N (an fp32
+# accumulation order, an ulp of a bf16 element now and then, and a flip of an MXFP4 code downstream of it).
+JOINED_OUT_BOUND = 2.0**-7
+JOINED_GRAD_BOUND = 2.0**-6
 
 
 # ── rows ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -89,12 +107,16 @@ class Row:
     # A6W6: which of A6W6_CONFIGS the op plans with, and its triton_colsum option
     cfg: str = ""
     colsum: bool = False
+    # A6W6 mlp_proj_fp6 with w_2=None: the out-projection as one GEMM over Ko + F (the joined consumer)
+    joined: bool = False
 
     @property
     def id(self) -> str:
         parts = [self.recipe, self.op, "x".join(map(str, self.shape)), "bias" if self.bias else "nobias"]
         if self.merged is not None:
             parts.append("merged" if self.merged else "perleg")
+        if self.joined:
+            parts.append("joined")
         if self.cfg:
             parts.append(self.cfg)
         if self.colsum:
@@ -131,6 +153,22 @@ ROWS = (
         colsum=True,
     ),
     Row("a6w6", "mlp_proj_fp6", (1024, 1024, 2048, 1024, 1024), bias=True, merged=False, cfg="default"),
+    # A6W6 mlp_proj_fp6, w_2=None (one [H, Ko + F] weight, one GEMM over K = 15360 at the single block): the recipe's pair layouts
+    # (one pair-pack launch), with fc1's bias, without it and with the Triton column sum; and the hybrid backend with the
+    # MXFP6 backward (tilescale both ways: the joined packer) at a small shape, with and without fc1's bias
+    Row("a6w6", "mlp_proj_fp6", (16384, 3072, 12288, 3072, 3072), bias=True, cfg="recipe", joined=True),
+    Row("a6w6", "mlp_proj_fp6", (16384, 3072, 12288, 3072, 3072), bias=False, cfg="recipe", joined=True),
+    Row(
+        "a6w6",
+        "mlp_proj_fp6",
+        (16384, 3072, 12288, 3072, 3072),
+        bias=True,
+        cfg="recipe",
+        colsum=True,
+        joined=True,
+    ),
+    Row("a6w6", "mlp_proj_fp6", (4096, 1024, 2048, 1024, 1024), bias=True, cfg="hybrid", joined=True),
+    Row("a6w6", "mlp_proj_fp6", (4096, 1024, 2048, 1024, 1024), bias=False, cfg="hybrid", joined=True),
 )
 
 
@@ -199,6 +237,7 @@ def count_a6w6_kernels(monkeypatch, row: Row) -> Counter:
         wrap(module, "quantize_mxfp6_row", "row")
     wrap(set_mod, "quantize_mxfp6_fused_dual", "fused")
     wrap(set_mod, "quantize_mxfp6_pair_dual", "pair")
+    wrap(set_mod, "quantize_mxfp6_joined_dual", "joined_dual")
     wrap(set_mod, "gemm_fp6_impl", "gemm")
     return counts
 
@@ -216,6 +255,8 @@ def a6w6_plans(row: Row, device):
             (row.shape[4], row.shape[2]),
             (row.shape[4], row.shape[3]),
         ]
+    if row.joined:  # fc1 and the one projection over Ko + F
+        dims = [(row.shape[2], row.shape[1]), (row.shape[4], row.shape[3] + row.shape[2])]
     return [
         tuple(mxfp6_linear_plan(m, n, k, trans_a=False, trans_b=True, config=cfg, device=device)[:3])
         for n, k in dims
@@ -471,7 +512,7 @@ class MlpFp6A6W6:
     def expected_counts(row: Row) -> Dict[str, int]:
         """Kernel calls of one eager forward + backward: the packs of x, both weights and ``g`` (one dual each), the two
         fused packs, six GEMMs."""
-        return dict(dual=4, row=0, fused=2, pair=0, pair_joined=0, gemm=6, gemm_joined=0)
+        return dict(dual=4, row=0, fused=2, pair=0, pair_joined=0, joined_dual=0, gemm=6, gemm_joined=0)
 
     @staticmethod
     def check_row(row: Row) -> None:
@@ -578,6 +619,7 @@ class MlpProjFp6A6W6(MlpFp6A6W6):
             fused=1 if merged else 2,
             pair=int(merged),
             pair_joined=0,
+            joined_dual=0,
             gemm=9,
             gemm_joined=0,
         )
@@ -588,12 +630,136 @@ class MlpProjFp6A6W6(MlpFp6A6W6):
         assert row.merged is not None, f"row {row.id}: mlp_proj_fp6 rows say whether the legs pack is merged"
 
 
+class MlpProjFp6A6W6Joined(MlpProjFp6A6W6):
+    """``mlp_proj_fp6`` under the A6W6 recipe, ``w_2=None``: ``cat([o, gelu_tanh(x @ w1.T + b1)], 1) @ w_o.T`` with ``w_o`` the
+    whole ``[H, Ko + F]`` weight, one GEMM over Ko + F. Leaves: ``x, w1, b1, o, w_o``."""
+
+    names = ("out", "grad_x", "grad_w1", "grad_b1", "grad_o", "grad_w_o")
+
+    @staticmethod
+    def inputs(row: Row, seed: int = 0):
+        m, k, f, ko, h = row.shape
+        torch.manual_seed(seed)
+        x = torch.randn(m, k, device="cuda", dtype=BF16)
+        w1 = torch.randn(f, k, device="cuda", dtype=BF16) * 0.05
+        b1 = torch.randn(f, device="cuda", dtype=BF16) * 0.5 if row.bias else None
+        o = torch.randn(m, ko, device="cuda", dtype=BF16)
+        w_o = torch.randn(h, ko + f, device="cuda", dtype=BF16) * 0.05
+        return (x, w1, b1, o, w_o), torch.randn(m, h, device="cuda", dtype=BF16)
+
+    @staticmethod
+    def op(row: Row) -> Callable:
+        cfg = A6W6_CONFIGS[row.cfg]
+        return lambda x, w1, b1, o, w_o: OPS["mlp_proj_fp6"].mlp_proj_fp6(
+            x, w1, b1, o, w_o, None, None, cfg, triton_colsum=row.colsum
+        )
+
+    @staticmethod
+    def pair_packed(row: Row) -> bool:
+        """Whether the joined pack is the pair packer's one launch (the projection reads its activation in the pair layouts and
+        the packer's shape contract holds), else the joined packer's."""
+        m, _, f, ko, _ = row.shape
+        _, (fp, _, gp) = a6w6_plans(row, torch.device("cuda"))
+        role = mxfp6_pack_role
+        return (role(fp, True), role(gp, False)) == MXFP6_PAIR_LAYOUTS and mxfp6_pair_pack_error(
+            m, ko, f, joined=True
+        ) is None
+
+    @staticmethod
+    def reference(row: Row, leaves, g):
+        """The op's kernels in the op's order, composed by hand: x (the caller's pack), w1 and the whole ``w_o`` (one dual pack
+        each), fc1, the one pack of ``[o | gelu(y1 + b1)]`` (the pair packer's joined form, or the joined packer), ONE GEMM over
+        Ko + F; then the pack of ``g``, ONE input-gradient GEMM whose columns are ``[grad_o | grad_act]``, the weight-gradient
+        GEMM, the dGELU pack of the ``grad_act`` columns read in place, fc1's two."""
+        x, w1, b1, o, w_o = leaves
+        (m, k), f, h, ko = x.shape, w1.shape[0], w_o.shape[0], o.shape[1]
+        (f1, d1, g1), (fp, dp, gp) = a6w6_plans(row, x.device)
+        be = A6W6_CONFIGS[row.cfg].default_backend
+        be = None if be is None else be.value
+        role = mxfp6_pack_role
+
+        def gem(a, a_s, b, b_s, mm, nn, kk, layout):
+            return gemm_fp6_impl(
+                a, a_s, b, b_s, mm, nn, kk, BF16, GRAN, None, layout=layout, default_backend=be
+            )
+
+        x_row, x_row_s, x_col, x_col_s = quantize_mxfp6_dual(x, role(f1, True), role(g1, False))
+        w1_row, w1_row_s, w1_col, w1_col_s = quantize_mxfp6_dual(w1, role(f1, False), role(d1, False))
+        wo_row, wo_row_s, wo_col, wo_col_s = quantize_mxfp6_dual(w_o, role(fp, False), role(dp, False))
+        y1 = gem(x_row, x_row_s, w1_row, w1_row_s, m, f, k, f1)
+        if MlpProjFp6A6W6Joined.pair_packed(row):
+            c_row, c_row_s, c_col, c_col_s = quantize_mxfp6_pair_dual(
+                o, y1, b1, role(fp, True), role(gp, False), joined=True
+            )
+        else:
+            c_row, c_row_s, c_col, c_col_s, _ = quantize_mxfp6_joined_dual(
+                o, y1, None, b1, MXFP6Prologue.BIAS_GELU, False, role(fp, True), role(gp, False)
+            )
+        out = gem(c_row, c_row_s, wo_row, wo_row_s, m, h, ko + f, fp)
+        g_row, g_row_s, g_col, g_col_s = quantize_mxfp6_dual(g, role(dp, True), role(gp, True))
+        grad_cat = gem(g_row, g_row_s, wo_col, wo_col_s, m, ko + f, h, dp)
+        grad_wo = gem(g_col, g_col_s, c_col, c_col_s, h, ko + f, m, gp)
+        grad_o, grad_act = grad_cat[:, :ko], grad_cat[:, ko:]
+        g1_row, g1_row_s, g1_col, g1_col_s, parts = quantize_mxfp6_fused_dual(
+            y1, grad_act, b1, MXFP6Prologue.BIAS_GELU_BACKWARD, b1 is not None, role(d1, True), role(g1, True)
+        )
+        grad_x = gem(g1_row, g1_row_s, w1_col, w1_col_s, m, k, f, d1)
+        grad_w1 = gem(g1_col, g1_col_s, x_col, x_col_s, f, k, m, g1)
+        return out, grad_x, grad_w1, (parts.sum(0).to(BF16) if b1 is not None else None), grad_o, grad_wo
+
+    @staticmethod
+    def expected_counts(row: Row) -> Dict[str, int]:
+        """Kernel calls of one eager forward + backward: the packs of x, w1, w_o and ``g`` (one dual each), ONE joined pack of
+        ``[o | activation]`` (one pair-packer launch, or the joined packer's) and no pack of ``o`` or of the activation of their
+        own, the dGELU pack, six GEMMs of which one has K = Ko + F (the projection's forward)."""
+        pair = MlpProjFp6A6W6Joined.pair_packed(row)
+        return dict(
+            dual=4,
+            row=0,
+            fused=1,
+            pair=0,
+            pair_joined=int(pair),
+            joined_dual=int(not pair),
+            gemm=6,
+            gemm_joined=1,
+        )
+
+    @staticmethod
+    def check_row(row: Row) -> None:
+        MlpFp6A6W6.check_row(row)
+        assert row.merged is None, (
+            f"row {row.id}: a joined row packs [o | activation] once; merged_act_pack has no say"
+        )
+
+    @staticmethod
+    def split_run(row: Row, leaves, g):
+        """The split op (``w_2`` given, the two column blocks of ``w_o``) on the same operands: ``(out, grad_x, grad_w1, grad_b1,
+        grad_o, grad_w_o)`` with the weight gradient's two blocks joined side by side, as the joined op returns it."""
+        cfg = A6W6_CONFIGS[row.cfg]
+        x, w1, b1, o, w_o = leaves
+        ko = o.shape[1]
+        blocks = (x, w1, b1, o, w_o[:, :ko].contiguous(), w_o[:, ko:].contiguous())
+        out, grad_x, grad_w1, grad_b1, grad_o, grad_wo, grad_w2 = run(
+            lambda x, w1, b1, o, wo, w2: OPS["mlp_proj_fp6"].mlp_proj_fp6(
+                x, w1, b1, o, wo, w2, None, cfg, triton_colsum=row.colsum
+            ),
+            blocks,
+            g,
+        )
+        return out, grad_x, grad_w1, grad_b1, grad_o, torch.cat([grad_wo, grad_w2], dim=1)
+
+
 DRIVERS = {
     ("a6w4", "mlp_fp6"): MlpFp6A6W4,
     ("a6w4", "mlp_proj_fp6"): MlpProjFp6A6W4,
     ("a6w6", "mlp_fp6"): MlpFp6A6W6,
     ("a6w6", "mlp_proj_fp6"): MlpProjFp6A6W6,
+    ("a6w6", "mlp_proj_fp6_joined"): MlpProjFp6A6W6Joined,
 }
+
+
+def driver_of(row: Row):
+    return DRIVERS[(row.recipe, row.op + ("_joined" if row.joined else ""))]
 
 
 # ── runs and comparisons ─────────────────────────────────────────────────────────────────────────────────────
@@ -630,7 +796,7 @@ def assert_same(driver, row: Row, got, want, what: str) -> None:
 @pytest.fixture(params=ROWS, ids=lambda row: row.id)
 def row_and_driver(request):
     row = request.param
-    driver = DRIVERS[(row.recipe, row.op)]
+    driver = driver_of(row)
     driver.check_row(row)
     return row, driver
 
@@ -665,3 +831,25 @@ def test_the_kernels_the_op_runs(row_and_driver, monkeypatch):
     assert set(counts) <= set(want), (
         f"{row.id}: kernels outside the row's list ran: {set(counts) - set(want)}"
     )
+
+
+@pytest.mark.parametrize("row", [r for r in ROWS if r.joined], ids=lambda row: row.id)
+def test_the_joined_op_is_finite_and_within_a_bound_of_the_split_op(row):
+    """The one A6W6 option that changes numerics: the out-projection as one GEMM over Ko + F. Every output and gradient is
+    finite and within the bound of the split op on the same operands (bounds and reasons at ``JOINED_OUT_BOUND``)."""
+    driver = driver_of(row)
+    driver.check_row(row)
+    leaves, g = driver.inputs(row)
+    got = run(driver.op(row), leaves, g)
+    split = driver.split_run(row, leaves, g)
+    assert len(got) == len(split) == len(driver.names)
+    for name, a, b in zip(driver.names, got, split):
+        if a is None or b is None:
+            assert a is None and b is None, f"{row.id}: {name} present on one side only"
+            continue
+        assert a.shape == b.shape and a.dtype == b.dtype, f"{row.id}: {name} shape or dtype"
+        assert torch.isfinite(a).all() and torch.isfinite(b).all(), f"{row.id}: {name} not finite"
+        bound = JOINED_OUT_BOUND if name == "out" else JOINED_GRAD_BOUND
+        assert rel_l2(a, b) <= bound, (
+            f"{row.id}: {name} rel L2 {rel_l2(a, b):.3e} against the split op (bound {bound:.1e})"
+        )

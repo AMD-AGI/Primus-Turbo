@@ -11,6 +11,8 @@ before any kernel runs. The halves over a stub set are in ``test_fp6_halves.py``
 ``test_fp6_fused_ops_gfx950.py``.
 """
 
+import dataclasses
+
 import pytest
 import torch
 
@@ -54,6 +56,7 @@ class _Spy:
             "quantize_mxfp6_row",
             "quantize_mxfp6_fused_dual",
             "quantize_mxfp6_pair_dual",
+            "quantize_mxfp6_joined_dual",
             "gemm_fp6_impl",
             "gemm_fp6_out_impl",
         ):
@@ -82,7 +85,13 @@ class _Spy:
         return (*self._blobs(n, 4), torch.full((2, a[0].shape[1]), float(n)))
 
     def _q_pair_dual(self, *a, **k):
+        if k.get("joined"):  # one operand: row, row scale, column, column scale
+            return self._blobs(self._log("pair_dual_joined", a, k), 4)
         return self._blobs(self._log("pair_dual", a, k), 8)
+
+    def _q_joined_dual(self, *a, **k):
+        n = self._log("joined_dual", a, k)
+        return (*self._blobs(n, 4), torch.zeros((0, 0)))
 
     def _gemm_fp6_impl(self, *a, **k):
         self._log("gemm", a, k)
@@ -113,6 +122,10 @@ def test_the_capabilities_are_what_the_set_implements():
         epilogue_act=False,
         wgrad_into=True,
     )
+    # merged_legs is the one capability an instance turns on, and only it
+    assert _set().caps == A6W6KernelSet.caps
+    assert _set(merged_legs=True).caps == dataclasses.replace(A6W6KernelSet.caps, joined_legs=True)
+    assert not A6W6KernelSet.caps.joined_legs  # the class (the default recipe) is unchanged
 
 
 @pytest.mark.parametrize("bad", ["aiter,aiter", "aiter,aiter,aiter,aiter", "aiter,fp8,aiter"])
@@ -168,7 +181,7 @@ def test_pack_act_of_a_plain_leg_and_a_gelu_leg_is_one_pair_pack_with_merged_act
 def test_pack_act_refuses_what_the_set_does_not_implement_before_any_kernel_runs(monkeypatch):
     ks, spy = _set(), _Spy(monkeypatch)
     plain, gelu = ActLeg(_t(M, K), NONE, None), ActLeg(_t(M, K), GELU, _t(K))
-    with pytest.raises(NotImplementedError, match="A6W6 kernel set has no joined_legs"):
+    with pytest.raises(NotImplementedError, match="A6W6 kernel set has no joined_legs.*merged_legs is off"):
         ks.pack_act((plain, gelu), joined=True, want_col=True)
     with pytest.raises(NotImplementedError, match="no merged_act_pack"):
         ks.pack_act((plain, gelu), joined=False, want_col=True)
@@ -332,3 +345,102 @@ def test_saved_returns_the_blobs_restore_types_them_back_and_the_weights_backwar
     assert ks.save_weight(w, both) == (both.bwd.q, both.bwd.s) and ks.weight_bwd((col.q, col.s)) == col
     with pytest.raises(ValueError, match="packed without its backward operand"):
         ks.save_weight(w, WeightOperand(_p(1), None))
+
+
+# ── merged_legs: the legs as ONE operand ─────────────────────────────────────────────────────────────────────
+
+PAIR_LAYOUTS = "tilescale,fp4,fp4"  # the activation is packed in ("ts_a", "fp4_b"): the pair packer's layouts
+TS_LAYOUTS = "tilescale,tilescale,tilescale"  # ("ts_a", "ts_b"): the joined packer's
+KO, F_ = 256, 512
+
+
+def _joined_set(layouts=PAIR_LAYOUTS, pair_error=None, **kw):
+    return A6W6KernelSet(layouts, m=M, n=N, k=KO + F_, merged_legs=True, **kw)
+
+
+@pytest.fixture
+def pair_contract(monkeypatch):
+    """FlyDSL is not importable on the host: the pair packer's shape contract is stubbed (met)."""
+    monkeypatch.setattr(a6w6set, "mxfp6_pair_pack_error", lambda m, w0, w1, joined=False: None)
+
+
+def _legs():
+    return ActLeg(_t(M, KO), NONE, None), ActLeg(_t(M, F_), GELU, _t(F_))
+
+
+@pytest.mark.parametrize("want_col", [True, False])
+def test_joined_legs_are_one_pair_pack_into_one_operand_in_the_pair_layouts(
+    monkeypatch, pair_contract, want_col
+):
+    ks, spy = _joined_set(), _Spy(monkeypatch)
+    o, act = _legs()
+    ops = ks.pack_act((o, act), joined=True, want_col=want_col)
+    # ONE launch of the joined pair packer, the legs as they are (no concatenation, no copy), the bias of the GELU leg
+    assert spy.calls == [("pair_dual_joined", (o.t, act.t, act.bias, "ts_a", "fp4_b"), {"joined": True})]
+    (op,) = ops
+    assert op.row.q.tolist() == [10] * 4 and op.row.s.tolist() == [11] * 2
+    # the packer has no row-only mode: the column operand comes along and is dropped without want_col
+    assert (op.col is not None) == want_col
+    if want_col:
+        assert op.col.q.tolist() == [12] * 4 and op.col.s.tolist() == [13] * 2
+
+
+def test_joined_legs_fall_back_to_the_joined_packer_off_the_pair_layouts(monkeypatch):
+    ks, spy = _joined_set(TS_LAYOUTS), _Spy(monkeypatch)
+    o, act = _legs()
+    (op,) = ks.pack_act((o, act), joined=True, want_col=True)
+    # BIAS_GELU on the second leg only, no aux input, no column sum, the plan's layouts (two launches inside the packer)
+    assert spy.calls == [
+        ("joined_dual", (o.t, act.t, None, act.bias, MXFP6Prologue.BIAS_GELU, False, "ts_a", "ts_b"), {})
+    ]
+    assert op.col is not None
+
+
+def test_joined_legs_fall_back_to_the_joined_packer_when_the_pair_packer_refuses_the_shape(monkeypatch):
+    monkeypatch.setattr(a6w6set, "mxfp6_pair_pack_error", lambda m, w0, w1, joined=False: "M / 256 is odd")
+    ks, spy = _joined_set(), _Spy(monkeypatch)
+    o, act = _legs()
+    ks.pack_act((o, act), joined=True, want_col=True)
+    assert [c[0] for c in spy.calls] == ["joined_dual"] and spy.calls[0][1][-2:] == ("ts_a", "fp4_b")
+
+
+def test_the_joined_operand_is_read_by_one_gemm_over_the_widths_sum(monkeypatch, pair_contract):
+    ks, spy = _joined_set(), _Spy(monkeypatch)
+    o, act = _legs()
+    (op,) = ks.pack_act((o, act), joined=True, want_col=True)
+    w = ks.pack_weight(_t(N, KO + F_), want_bwd=True)
+    spy.calls.clear()
+    f = ks.fprop(op.row, w.fwd, n=N, k=KO + F_, bias=None)
+    ((name, args, _),) = spy.calls
+    assert name == "gemm" and args[4:7] == (M, N, KO + F_) and args[10] == "tilescale" and f.leg is None
+
+
+def test_joined_legs_refuse_what_they_do_not_pack_before_any_kernel_runs(monkeypatch, pair_contract):
+    ks, spy = _joined_set(), _Spy(monkeypatch)
+    o, act = _legs()
+    with pytest.raises(NotImplementedError, match="one plain leg followed by one GELU leg"):
+        ks.pack_act((act, o), joined=True, want_col=True)
+    with pytest.raises(NotImplementedError, match="one plain leg followed by one GELU leg"):
+        ks.pack_act((o, o), joined=True, want_col=True)
+    with pytest.raises(NotImplementedError, match="one plain leg followed by one GELU leg"):
+        ks.pack_act((o,), joined=True, want_col=True)
+    with pytest.raises(NotImplementedError, match="one plain leg followed by one GELU leg"):
+        ks.pack_act((ActLeg(o.t, NONE, _t(KO)), act), joined=True, want_col=True)
+    with pytest.raises(ValueError, match="side by side"):  # the widths are not the linear's K
+        A6W6KernelSet(PAIR_LAYOUTS, m=M, n=N, k=2 * (KO + F_), merged_legs=True).pack_act(
+            (o, act), joined=True, want_col=True
+        )
+    with pytest.raises(ValueError, match="tilescale layout"):  # no joined pack in the aiter layout
+        _joined_set("aiter,aiter,aiter").pack_act((o, act), joined=True, want_col=True)
+    with pytest.raises(ValueError, match="multiples of 256"):
+        A6W6KernelSet(TS_LAYOUTS, m=M, n=N, k=100 + F_, merged_legs=True).pack_act(
+            (ActLeg(_t(M, 100), NONE, None), act), joined=True, want_col=True
+        )
+    assert spy.calls == []
+
+
+def test_joined_pack_error_says_whether_the_linear_can_pack_its_legs_joined(monkeypatch, pair_contract):
+    assert a6w6set.joined_pack_error(PAIR_LAYOUTS, M, KO, F_) is None
+    assert a6w6set.joined_pack_error(TS_LAYOUTS, M, KO, F_) is None
+    assert "tilescale layout" in a6w6set.joined_pack_error("aiter,aiter,aiter", M, KO, F_)
+    assert "multiples of 256" in a6w6set.joined_pack_error(TS_LAYOUTS, M, 100, F_)

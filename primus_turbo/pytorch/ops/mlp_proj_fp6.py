@@ -43,7 +43,7 @@ buffer per op, so that a compiler reinplaces each without cloning the flat buffe
 ``w_2=None`` is the unsplit form: ``w_o`` is then the out-projection's whole weight ``[H, Ko + F]``, ``cat([w_o, w_2], 1)``
 itself, and the projection is one GEMM over Ko + F instead of two over Ko and F. The A6W4 recipe
 (``Float6QuantConfig(fprop_weight_format=Format.E2M1_X2, dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2)``) takes
-only this form, and the A6W6 recipe only the split one (``w_2=None`` raises ``NotImplementedError`` there).
+only this form; the A6W6 recipe takes both, the split one by default and this one as the opt-in joined form (below).
 ``kernels/gemm/mlp_proj_fp6_a6w4_impl.py`` has the A6W4 composition, its numerics and its operand rules. Where its branch
 differs from the A6W6 one:
 
@@ -57,6 +57,22 @@ differs from the A6W6 one:
 * ``fuse_bgrad_accum_pattern`` and ``wgrad_overwrite`` are refused: the A6W4 branch returns the weight gradients, as
   ``gemm_fp6`` does under this recipe;
 * M and H must be multiples of 256 and K, F and Ko multiples of 1024; no ``mxfp6_linear_plan`` is made for it.
+
+The A6W6 recipe's unsplit form (``w_2=None``, ``kernels/gemm/mlp_proj_fp6_joined_impl.py``: composition, numerics, operand
+rules) is the joined consumer of the A6W6 kernel set (``A6W6KernelSet(merged_legs=True)``): ``[o | gelu_tanh(y1 + b1)]`` is
+packed as ONE operand (one launch of ``quantize_mxfp6_pair_dual(joined=True)`` when the projection's plan reads its activation
+in ``MXFP6_PAIR_LAYOUTS`` and the shape fits that packer, else the joined packer's two launches, tilescale layouts) and the
+projection is one GEMM over K = Ko + F. The split form (``w_2`` given) is unchanged and stays the default. Where the unsplit
+A6W6 form differs from the split one:
+
+* the forward output is one fp32 accumulation over Ko + F rounded once to bf16, where the split form rounds its two partial
+  sums to bf16 and adds them; nothing else of the forward differs (the same quantization of every operand);
+* the weight gradient is one ``[H, Ko + F]`` tensor (its first ``Ko`` columns are the attention half's) and ``grad_o`` is a
+  column view of the projection's input gradient, as in the A6W4 branch;
+* ``fuse_bgrad_accum_pattern`` and ``wgrad_overwrite`` are refused, and so is a pre-quantized weight (``MXFP6PrequantizedWeight``);
+* the projection's plan must have tilescale layouts and M, K, F, H and Ko multiples of 256 (a ``ValueError`` names the layout
+  or the shape otherwise: the aiter layout has no joined pack); ``merged_act_pack`` has no effect (the joined pack is the one
+  launch).
 """
 
 from typing import Optional, Tuple
@@ -70,9 +86,13 @@ from primus_turbo.pytorch.core.low_precision import (
     mxfp6_fprop_is_a6w4,
 )
 from primus_turbo.pytorch.core.utils import is_gfx950_device
+from primus_turbo.pytorch.kernels.gemm.fp6_a6w6_kernel_set import joined_pack_error
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     mxfp6_a6w4_plan,
     mxfp6_linear_plan,
+)
+from primus_turbo.pytorch.kernels.gemm.gemm_fp6_prequant_impl import (
+    MXFP6PrequantizedWeight,
 )
 from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import (
     join_mlp_fp6_layouts,
@@ -91,6 +111,11 @@ from primus_turbo.pytorch.kernels.gemm.mlp_proj_fp6_impl import (
     mlp_proj_fp6_pair_pack_error,
     mlp_proj_fp6_shape_error,
     mlp_proj_fp6_shares_grad_pack,
+)
+from primus_turbo.pytorch.kernels.gemm.mlp_proj_fp6_joined_impl import (
+    mlp_proj_fp6_joined_bwd_impl,
+    mlp_proj_fp6_joined_fwd_impl,
+    mlp_proj_fp6_joined_shape_error,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     check_mxfp6_support,
@@ -401,6 +426,135 @@ def _mlp_proj_fp6_a6w4(x, w1, b1, o, w_o, w_2, b_out, config: Float6QuantConfig,
     return out if b_out is None else out + b_out
 
 
+class FP6MLPProjJoinedMXFunction(torch.autograd.Function):
+    """``cat([o, gelu_tanh(x @ w1.T + b1)], 1) @ w_o.T`` in the A6W6 recipe with ``w_o`` the whole ``[H, Ko + F]`` weight: the
+    projection is ONE GEMM over Ko + F, on ``mlp_proj_fp6_joined_{fwd,bwd}_impl``. ``x`` is packed here, as for the split form.
+    Saves ``y1`` (fc1's output, no bias), the column packs the backward GEMMs read and ``b1``; backward returns the gradients
+    of ``x``, ``w1``, ``b1``, ``o`` and ``w_o`` (the GEMMs for a gradient nothing asks for still run; ``grad_o`` is a column
+    view of the projection's input gradient)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w1: torch.Tensor,
+        b1: Optional[torch.Tensor],
+        o: torch.Tensor,
+        w_o: torch.Tensor,
+        fc1_layouts: str,
+        proj_layouts: str,
+        default_backend: Optional[int],
+        triton_colsum: bool,
+    ):
+        x_row, x_row_s, x_col, x_col_s = mlp_proj_fp6_pack_x(x, fc1_layouts, True)
+        out, y1, *saved = mlp_proj_fp6_joined_fwd_impl(
+            x_row, x_row_s, w1, b1, o, w_o, fc1_layouts, proj_layouts, True, default_backend
+        )
+        ctx.save_for_backward(y1, x_col, x_col_s, *saved, b1)
+        ctx.layouts = (fc1_layouts, proj_layouts)
+        ctx.k, ctx.ko = x.shape[1], o.shape[1]  # the blobs carry no shape
+        ctx.default_backend = default_backend
+        ctx.triton_colsum = triton_colsum
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        y1, x_col, x_col_s, *saved, b1 = ctx.saved_tensors
+        fc1_layouts, proj_layouts = ctx.layouts
+        # the one conversion, here where its cost is visible: the incoming gradient may be an expanded or non-bf16 view
+        grad_out = grad_out.to(torch.bfloat16).contiguous()
+        want_b1_grad = b1 is not None and ctx.needs_input_grad[2]
+        grad_x, grad_w1, grad_b1, grad_o, grad_w_o = mlp_proj_fp6_joined_bwd_impl(
+            grad_out,
+            y1,
+            x_col,
+            x_col_s,
+            *saved,
+            b1,
+            fc1_layouts,
+            proj_layouts,
+            ctx.k,
+            ctx.ko,
+            want_b1_grad,
+            ctx.default_backend,
+            ctx.triton_colsum,
+        )
+        return grad_x, grad_w1, grad_b1 if want_b1_grad else None, grad_o, grad_w_o, None, None, None, None
+
+
+def _refuse_joined_main_grad_arguments(fuse_bgrad_accum_pattern: Optional[str], wgrad_overwrite) -> None:
+    """The unsplit A6W6 form returns its weight gradients, as the A6W4 branch does: ``fuse_bgrad_accum_pattern`` and
+    ``wgrad_overwrite`` send them to ``main_grad`` per weight, so a caller that passes either gets an error naming it, before
+    anything is checked or claimed."""
+    if wgrad_overwrite is not None:
+        raise ValueError(
+            "mlp_proj_fp6: wgrad_overwrite is not supported with w_2=None (the unsplit out-projection weight): it "
+            "chooses how a weight gradient goes to main_grad, and the unsplit form returns its weight gradients."
+        )
+    if fuse_bgrad_accum_pattern is not None:
+        raise ValueError(
+            f"mlp_proj_fp6: fuse_bgrad_accum_pattern={fuse_bgrad_accum_pattern!r} is not supported with w_2=None (the "
+            "unsplit out-projection weight): its weight gradients are returned, not accumulated into main_grad."
+        )
+
+
+def _check_joined_operands(x, w1, b1, o, w_o, b_out) -> None:
+    """The unsplit A6W6 form's operand rules, before anything is packed or planned: every operand bf16 on ``x``'s device, the
+    shapes of ``mlp_proj_fp6_joined_shape_error``, and no pre-quantized weight (its packs are of the two column blocks, not of
+    the whole weight)."""
+    for name, tensor in (("x", x), ("w1", w1), ("o", o), ("w_o", w_o), ("b1", b1), ("b_out", b_out)):
+        if tensor is None:
+            continue
+        if tensor.dtype != torch.bfloat16:
+            raise TypeError(f"mlp_proj_fp6 operands must be bf16, got {name}={tensor.dtype}.")
+        if tensor.device != x.device:
+            raise ValueError(
+                f"mlp_proj_fp6 operands must share one device, got x on {x.device} and {name} on {tensor.device}."
+            )
+    for name, weight in (("w1", w1), ("w_o", w_o)):
+        if isinstance(weight, MXFP6PrequantizedWeight):
+            raise ValueError(
+                f"mlp_proj_fp6: {name} is a pre-quantized weight, which the unsplit form (w_2=None) does not read; "
+                "pass the two column blocks (w_o and w_2) for pre-quantized weights."
+            )
+    problem = mlp_proj_fp6_joined_shape_error(x.shape, w1.shape, o.shape, w_o.shape)
+    if problem is not None:
+        raise ValueError(f"mlp_proj_fp6: {problem}.")
+    for name, bias, width in (("b1", b1, w1.shape[0]), ("b_out", b_out, w_o.shape[0])):
+        if bias is not None and tuple(bias.shape) != (width,):
+            raise ValueError(f"mlp_proj_fp6: {name} must have shape ({width},), got {tuple(bias.shape)}.")
+
+
+def _mlp_proj_fp6_joined(x, w1, b1, o, w_o, b_out, config: Float6QuantConfig, triton_colsum: bool):
+    """``mlp_proj_fp6`` for ``w_2=None`` in the A6W6 recipe: the out-projection as one GEMM over Ko + F. Every refusal
+    names the operand or the layout, before anything is packed."""
+    _check_joined_operands(x, w1, b1, o, w_o, b_out)
+    supported, reason = check_mxfp6_support(x.device)
+    if not supported:
+        raise RuntimeError(reason)
+    m, k = x.shape
+    f, h, ko = w1.shape[0], w_o.shape[0], o.shape[1]
+    fc1 = mxfp6_linear_plan(m, f, k, trans_a=False, trans_b=True, config=config, device=x.device)
+    proj = mxfp6_linear_plan(m, h, ko + f, trans_a=False, trans_b=True, config=config, device=x.device)
+    fc1_layouts, proj_layouts = join_mlp_fp6_layouts(fc1), join_mlp_fp6_layouts(proj)
+    default_backend = None if config.default_backend is None else config.default_backend.value
+    problem = joined_pack_error(proj_layouts, m, ko, f)
+    if problem is not None:
+        raise ValueError(
+            f"mlp_proj_fp6: w_2=None (one GEMM over Ko + F) is not available for this config and shape: {problem}."
+        )
+    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (x, w1, b1, o, w_o)):
+        out = FP6MLPProjJoinedMXFunction.apply(
+            x, w1, b1, o, w_o, fc1_layouts, proj_layouts, default_backend, triton_colsum
+        )
+    else:
+        x_row, x_row_s, _, _ = mlp_proj_fp6_pack_x(x, fc1_layouts, False)
+        out = mlp_proj_fp6_joined_fwd_impl(
+            x_row, x_row_s, w1, b1, o, w_o, fc1_layouts, proj_layouts, False, default_backend
+        )[0]
+    return out if b_out is None else out + b_out
+
+
 def _claim_main_grads(
     w1, b1, w_o, w_2, fuse_bgrad_accum_pattern: Optional[str], claim_b1: bool = True
 ) -> list:
@@ -575,8 +729,8 @@ def mlp_proj_fp6(
         w_2: The out-projection's weight over the MLP's activation, ``[H, F]``, bf16 (its last ``F`` columns). Both
             weights are read in place, so hold them as two parameters: no copy of either is made. ``None`` is the
             unsplit form: ``w_o`` is the whole ``[H, Ko + F]`` weight and the projection is one GEMM over Ko + F; the
-            A6W4 recipe takes only this form and the A6W6 recipe only the split one (it raises ``NotImplementedError``
-            for ``None``).
+            A6W4 recipe takes only this form, the A6W6 recipe both (the unsplit A6W6 form is the opt-in joined one:
+            module docstring).
         b_out: Out-projection bias, ``[H]``, bf16, or ``None``; added to the result outside the fused kernels.
         config: :class:`Float6QuantConfig` of all three linears; ``None`` means the default. Its
             ``fprop_weight_format=Format.E2M1_X2`` (with ``dgrad_format`` and ``wgrad_format`` ``E2M1_X2``) runs the A6W4
@@ -590,7 +744,8 @@ def mlp_proj_fp6(
             operand in the layouts that packer writes (an MXFP6 tilescale forward with an MXFP4 backward, the
             ``flydsl_hybrid`` plan with ``Format.MXFP4`` backward) and M / 256 even and at least 4; refused with an
             error otherwise. Under the A6W4 recipe it picks the launch of the ``[o | activation]`` pack for every forward:
-            one launch for both legs (``True``) or one per leg (``False``), the same bytes; never refused.
+            one launch for both legs (``True``) or one per leg (``False``), the same bytes; never refused. With ``w_2=None``
+            under the A6W6 recipe it has no effect.
         triton_colsum: finish fc1's bias gradient with one Triton column sum of the packer's partials instead of
             ``.sum(0).to(bf16)`` (two eager kernels); the same fp32 sums in another order. The A6W4 branch accepts it
             and changes nothing: its dGELU pack already finishes the bias gradient.
@@ -641,15 +796,13 @@ def mlp_proj_fp6(
     if a6w4:
         _refuse_a6w4_main_grad_arguments(fuse_bgrad_accum_pattern, wgrad_overwrite)
     elif w_2 is None:
-        raise NotImplementedError(
-            "mlp_proj_fp6: w_2=None (the out-projection as one [H, Ko + F] weight in w_o) is only implemented for the "
-            "A6W4 recipe (Float6QuantConfig fprop_weight_format=E2M1_X2); the A6W6 recipe takes the two column blocks "
-            "w_o [H, Ko] and w_2 [H, F]."
-        )
+        _refuse_joined_main_grad_arguments(fuse_bgrad_accum_pattern, wgrad_overwrite)
     _check_bgrad_into_main_grad(bgrad_into_main_grad, fuse_bgrad_accum_pattern)
     wgrad_overwrite = _check_wgrad_overwrite(wgrad_overwrite, fuse_bgrad_accum_pattern, bgrad_into_main_grad)
     if a6w4:
         return _mlp_proj_fp6_a6w4(x, w1, b1, o, w_o, w_2, b_out, config, merged_act_pack)
+    if w_2 is None:
+        return _mlp_proj_fp6_joined(x, w1, b1, o, w_o, b_out, config, triton_colsum)
     _check_operands(x, w1, b1, o, w_o, w_2, b_out)
     supported, reason = check_mxfp6_support(x.device)
     if not supported:

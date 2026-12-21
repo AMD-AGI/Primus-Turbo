@@ -16,6 +16,12 @@ gives that operand, so the packers write every operand in the layout its GEMM re
                two legs        with ``merged_act_pack``, one plain and one GELU leg: ``quantize_mxfp6_pair_dual``, ONE launch
                                for both operands (the blobs of the two packers it replaces, byte for byte except the row-pack
                                code bytes of a group that holds several infinities), one ``ActOperand`` per leg
+               joined legs     with ``merged_legs``, ``[plain | GELU]`` as ONE operand (``joined=True``, one accumulation over
+                               the legs' whole width): ``quantize_mxfp6_pair_dual(joined=True)``, ONE launch, when the layouts
+                               are ``MXFP6_PAIR_LAYOUTS``, else ``quantize_mxfp6_joined_dual`` (two launches, any tilescale
+                               layouts); the blobs of ``quantize_mxfp6_dual`` of ``[o | gelu(y + bias)]``, never assembled
+                               (the FlyDSL pair kernel differs from the HIP packers only in the row-pack code bytes of a group
+                               that holds several infinities)
     pack_weight                ``quantize_mxfp6_dual`` (forward + dgrad operands in one launch) or ``quantize_mxfp6_row``
     fprop      the GEMM        ``gemm_fp6_impl`` (FLYDSL, FLYDSL_HYBRID or AITER by the plan and ``default_backend``); no bias
                with an         in the GEMM: the pre-activation is the bias-free output and the leg ``(y, GELU, bias)`` carries
@@ -33,13 +39,16 @@ so the backward packs no weight. ``saved`` / ``restore`` are the identity on the
 
 One set is one linear: it is bound to the linear's plan and ``(m, n, k)`` (the forward GEMM is ``[m, k] x [n, k]^T``; the dgrad
 and wgrad GEMMs follow from them), so the compositions do not pass dimensions. An op with several linears makes one set per
-linear, and a consumer with a weight per leg is handed one per leg (``fp6_halves``). The two options are part of the set, not
-of the compositions: ``triton_colsum`` (how ``finish_bias_grad`` sums) and ``merged_act_pack`` (``pack_act`` of two legs).
+linear, and a consumer with a weight per leg is handed one per leg (``fp6_halves``). The options are part of the set, not of
+the compositions: ``triton_colsum`` (how ``finish_bias_grad`` sums), ``merged_act_pack`` (``pack_act`` of two legs, one
+operand each) and ``merged_legs`` (``pack_act`` of two legs as one operand: a consumer with ONE weight and one GEMM over the
+legs' whole width, ``Caps.joined_legs``; the one option that changes numerics, ``mlp_proj_fp6_joined_impl``).
 
-This set changes no numerics and no kernel of the A6W6 ops that run on it; ``mlp_fp6_impl`` and ``mlp_proj_fp6_impl`` have the
-ops, their custom-op schemas, fakes and launch order.
+With ``merged_legs`` off this set changes no numerics and no kernel of the A6W6 ops that run on it; ``mlp_fp6_impl`` and
+``mlp_proj_fp6_impl`` have the ops, their custom-op schemas, fakes and launch order.
 """
 
+import dataclasses
 from typing import NamedTuple, Optional, Sequence, Tuple
 
 import torch
@@ -66,15 +75,19 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     mxfp6_pack_role,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
+    MXFP6_PAIR_LAYOUTS,
     MXFP6Prologue,
+    mxfp6_joined_pack_error,
+    mxfp6_pair_pack_error,
     quantize_mxfp6_dual,
     quantize_mxfp6_fused_dual,
+    quantize_mxfp6_joined_dual,
     quantize_mxfp6_pair_dual,
     quantize_mxfp6_row,
 )
 from primus_turbo.triton.reduce.colsum_kernel import colsum_kernel
 
-__all__ = ["A6W6KernelSet"]
+__all__ = ["A6W6KernelSet", "joined_pack_error"]
 
 _MX = ScalingGranularity.MX_BLOCKWISE.value
 _SEP = ","
@@ -148,6 +161,25 @@ def can_store(main_grad: torch.Tensor, layout: str) -> bool:
     )
 
 
+def _joined_packer(roles: _Roles, m: int, w0: int, w1: int) -> Tuple[Optional[str], str]:
+    """The packer of the joined operand ``[m, w0] | [m, w1]`` in the activation layouts of ``roles``: ``("pair", "")`` for the
+    one-launch pair packer (``MXFP6_PAIR_LAYOUTS`` and its shape contract), ``("joined", "")`` for the joined packer (any
+    tilescale layouts, 256-multiples), or ``(None, why)``."""
+    if (roles.a_k, roles.a_m) == MXFP6_PAIR_LAYOUTS and mxfp6_pair_pack_error(m, w0, w1, joined=True) is None:
+        return "pair", ""
+    why = mxfp6_joined_pack_error(m, w0, w1, roles.a_k, roles.a_m)
+    return (None, why) if why else ("joined", "")
+
+
+def joined_pack_error(layouts: str, m: int, w0: int, w1: int) -> Optional[str]:
+    """Why ``pack_act(..., joined=True)`` cannot pack ``[m, w0] | [m, w1]`` for the linear whose plan is ``layouts`` (the one
+    ``[m, w0 + w1]`` operand of its forward GEMM), or None. Pure arithmetic: a caller checks before it packs anything."""
+    packer, why = _joined_packer(_roles(layouts), m, w0, w1)
+    if packer is not None:
+        return None
+    return f"{why} (the joined pack needs the tilescale layouts; this linear's are {_roles(layouts).layouts})"
+
+
 class A6W6KernelSet:
     """The kernel set of ONE linear ``[m, k] x [n, k]^T`` of an A6W6 fused op (module docstring).
 
@@ -155,7 +187,11 @@ class A6W6KernelSet:
     ``BackendType`` value every GEMM tries first (``Float6QuantConfig.default_backend``), as ``gemm_fp6_impl`` takes it.
     Options: ``triton_colsum`` finishes fc1's bias gradient with one Triton column sum instead of two eager kernels;
     ``merged_act_pack`` lets ``pack_act`` pack two legs (one plain, one GELU) in one launch (the pair packer writes one pair of
-    layouts, so both linears must read their activation operand in it: the op checks that before it packs anything)."""
+    layouts, so both linears must read their activation operand in it: the op checks that before it packs anything);
+    ``merged_legs`` (default off) sets ``Caps.joined_legs`` and lets ``pack_act(..., joined=True)`` pack ``[plain | GELU]`` as
+    ONE operand for one GEMM over both legs' width, the linear this set is bound to (``k`` = the legs' widths summed): one launch
+    when the layouts are ``MXFP6_PAIR_LAYOUTS`` and ``mxfp6_pair_pack_error`` allows the shape, else the joined packer's two
+    (any tilescale layouts, 256-multiples); ``joined_pack_error`` is the op's check before it packs anything."""
 
     name = "A6W6"
     caps = Caps(
@@ -178,12 +214,15 @@ class A6W6KernelSet:
         default_backend: Optional[int] = None,
         triton_colsum: bool = False,
         merged_act_pack: bool = False,
+        merged_legs: bool = False,
     ):
         self.roles = _roles(layouts)
         self.m, self.n, self.k = m, n, k
         self.default_backend = default_backend
         self.triton_colsum = triton_colsum
         self.merged_act_pack = merged_act_pack
+        self.merged_legs = merged_legs
+        self.caps = dataclasses.replace(type(self).caps, joined_legs=merged_legs)
 
     def _check_linear(self, n: int, k: int) -> None:
         if (n, k) != (self.n, self.k):
@@ -193,7 +232,7 @@ class A6W6KernelSet:
 
     def pack_act(self, legs: Sequence[ActLeg], *, joined: bool, want_col: bool) -> Tuple[ActOperand, ...]:
         if joined:
-            refuse(self.name, "joined_legs", "the legs of one consumer are packed as one operand each")
+            return self._pack_joined(legs, want_col)
         for leg in legs:
             if leg.kind is not ActKind.NONE and leg.kind not in self.caps.act_in_pack:
                 refuse(self.name, "act_in_pack", f"the activation {leg.kind.name} is not applied in the pack")
@@ -246,6 +285,42 @@ class A6W6KernelSet:
         ops[plain[0]] = ActOperand(Packed(o_row, o_row_s), Packed(o_col, o_col_s))
         ops[gelu[0]] = ActOperand(Packed(a_row, a_row_s), Packed(a_col, a_col_s))
         return tuple(ops)
+
+    def _pack_joined(self, legs: Sequence[ActLeg], want_col: bool) -> Tuple[ActOperand]:
+        """``[plain | GELU]`` as ONE operand over the widths' sum, never assembled: the blobs of ``quantize_mxfp6_dual`` of
+        ``[o | gelu_tanh(y + bias)]`` (the FlyDSL pair kernel differs from the HIP packers only in the row-pack code bytes
+        of a group that holds several infinities). The packer has no row-only mode: the column operand is made either way,
+        and dropped without ``want_col``."""
+        if not self.merged_legs:
+            refuse(
+                self.name,
+                "joined_legs",
+                "the legs of one consumer are packed as one operand each (merged_legs is off)",
+            )
+        if (
+            len(legs) != 2
+            or legs[0].kind is not ActKind.NONE
+            or legs[0].bias is not None
+            or legs[1].kind is not ActKind.GELU_TANH
+        ):
+            refuse(self.name, "joined_legs", "the joined pack packs one plain leg followed by one GELU leg")
+        o, act = legs
+        if any(leg.t.shape[0] != self.m for leg in legs) or o.t.shape[1] + act.t.shape[1] != self.k:
+            raise ValueError(
+                f"A6W6 joined pack: the legs {tuple(o.t.shape)} and {tuple(act.t.shape)} are not [m, k] = "
+                f"[{self.m}, {self.k}] side by side"
+            )
+        r = self.roles
+        packer, why = _joined_packer(r, self.m, o.t.shape[1], act.t.shape[1])
+        if packer is None:
+            raise ValueError(f"A6W6 joined pack: {why}")
+        if packer == "pair":
+            row, row_s, col, col_s = quantize_mxfp6_pair_dual(o.t, act.t, act.bias, r.a_k, r.a_m, joined=True)
+        else:
+            row, row_s, col, col_s, _ = quantize_mxfp6_joined_dual(
+                o.t, act.t, None, act.bias, MXFP6Prologue.BIAS_GELU, False, r.a_k, r.a_m
+            )
+        return (ActOperand(Packed(row, row_s), Packed(col, col_s) if want_col else None),)
 
     def pack_weight(self, w: torch.Tensor, *, want_bwd: bool) -> WeightOperand:
         r = self.roles
