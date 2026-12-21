@@ -270,6 +270,8 @@ class MXFP6PrequantizedWeight(torch.Tensor):
     of a flat bucket (``quantization_fp6_range``)."""
 
     __torch_function__ = torch._C._disabled_torch_function_impl
+    #: the plane format of ``quantization_fp6_range.PLANE_FORMATS`` whose planes :meth:`from_planes` reads
+    plane_format = "a6w6"
 
     @staticmethod
     def __new__(
@@ -425,6 +427,32 @@ class MXFP6PrequantizedWeight(torch.Tensor):
             weight.main_grad = main_grad
             weight.grad_added_to_main_grad = False
         return weight
+
+    @classmethod
+    def from_format_planes(cls, fmt, planes, n: int, k: int, **kwargs):
+        """The weight of the range-closed planes of a flat bucket in plane format ``fmt`` (``planes``: plane name -> the
+        weight's 1-D slice of that plane, the names of ``PLANE_FORMATS[fmt].planes``; ``kwargs``: those of
+        :meth:`from_planes`): ``a6w6`` builds this class's weight from its five planes, ``a6w4h16`` the A6W4 weight
+        (:class:`MXFP6A6W4PrequantizedWeight`: no C1 plane, the A6W4 GEMMs' operands). Either has ``plane_format``,
+        ``refill_ranges`` and ``owned_buffers``. A format that has no weight tensor raises ``NotImplementedError``."""
+        fmt = getattr(fmt, "name", fmt)
+        want = {
+            "a6w6": ("c0", "c1", "rs", "cc", "cs"),
+            "a6w4h16": ("r4", "rs", "cc", "cs"),
+        }
+        if fmt not in want:
+            raise NotImplementedError(
+                f"no pre-quantized weight tensor reads the planes of format {fmt!r} (built: {', '.join(want)})"
+            )
+        if sorted(planes) != sorted(want[fmt]):
+            raise ValueError(f"the planes of format {fmt!r} are {list(want[fmt])}; got {sorted(planes)}")
+        if fmt == "a6w6":
+            return cls.from_planes(*(planes[p] for p in want[fmt]), n, k, **kwargs)
+        from primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_prequant_impl import (
+            MXFP6A6W4PrequantizedWeight,
+        )
+
+        return MXFP6A6W4PrequantizedWeight.from_planes(*(planes[p] for p in want[fmt]), n, k, **kwargs)
 
     def refill_ranges(self) -> None:
         """Write the full dgrad pack again from the gathered range packs (the buffers the weight holds, in place): the
