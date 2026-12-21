@@ -253,12 +253,13 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
     ``fp4_backward.default_backend``.
 
     ``dgrad_format`` / ``wgrad_format`` (``None`` keeps the backward in the forward's format; the
-    mirror of :class:`Float6QuantConfig`'s fields): ``Format.E2M1_X2`` runs ``gemm_fp8``'s MX
-    backward GEMMs in MXFP4 while the forward stays MXFP8. Only with ``MX_BLOCKWISE``, only on
-    gfx950, and both fields must be equal for now. The MXFP4 backward is ``gemm_fp4``'s own (same
-    recipes, same kernels), configured by ``fp4_backward``: the :class:`Float4QuantConfig` a user
-    passes to ``gemm_fp4`` (gradient stochastic rounding, scale rounding, preshuffle,
-    ``default_backend``). ``None`` means ``Float4QuantConfig()``; it is accepted only together
+    mirror of :class:`Float6QuantConfig`'s fields): ``Format.E2M1_X2`` runs ``gemm_fp8``'s backward
+    GEMMs in MXFP4 while the forward keeps its own format. Only on gfx950, and both fields must be
+    equal for now. The MXFP4 recipe follows the forward granularity: with ``MX_BLOCKWISE`` (an
+    MXFP8 forward) it is ``gemm_fp4``'s own backward (same recipes, same kernels); other
+    granularities have no MXFP4 recipe yet and raise ``ValueError``. ``fp4_backward`` configures
+    it: the :class:`Float4QuantConfig` a user passes to ``gemm_fp4`` (gradient stochastic rounding,
+    scale rounding, preshuffle, ``default_backend``). ``None`` means ``Float4QuantConfig()``; it is accepted only together
     with an ``E2M1_X2`` backward format. ``format=Format.HYBRID`` (E5M2 gradients) is refused with
     an MXFP4 backward: the gradients are MXFP4, so the E5M2 part would be silently ignored.
     The MXFP4 backward is read by the dense ``gemm_fp8`` only: ``grouped_gemm_fp8`` and
@@ -300,7 +301,8 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
         if self.mxfp4_backward():
             if self.granularity != ScalingGranularity.MX_BLOCKWISE:
                 raise ValueError(
-                    "an E2M1_X2 dgrad_format / wgrad_format needs granularity MX_BLOCKWISE, got "
+                    "an E2M1_X2 dgrad_format / wgrad_format takes its MXFP4 recipe from the forward "
+                    "granularity, and only MX_BLOCKWISE (gemm_fp4's recipe) has one for now, got "
                     f"{self.granularity!r}"
                 )
             if self.format == Format.HYBRID:

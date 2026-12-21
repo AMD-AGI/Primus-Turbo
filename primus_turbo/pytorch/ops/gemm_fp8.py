@@ -981,8 +981,9 @@ def gemm_fp8(
         - E4M3
         - E5M2
 
-    MXFP4 backward (``config.dgrad_format == config.wgrad_format == Format.E2M1_X2``, MX_BLOCKWISE,
-    gfx950): the forward stays MXFP8, and dgrad / wgrad run as ``gemm_fp4``'s MXFP4 GEMMs with its recipes
+    MXFP4 backward (``config.dgrad_format == config.wgrad_format == Format.E2M1_X2``, gfx950): the
+    MXFP4 recipe follows the forward granularity, and only MX_BLOCKWISE has one for now. There the forward
+    stays MXFP8, and dgrad / wgrad run as ``gemm_fp4``'s MXFP4 GEMMs with its recipes
     (16-point RHT on the wgrad columns, 2-D weight blocks, optional gradient stochastic rounding),
     configured by ``config.fp4_backward``. Only the MXFP4 column copies are saved for backward.
     Constraints of this mode: operands are plain, contiguous bfloat16 / float16 tensors (not ``QuantizedTensor``,
