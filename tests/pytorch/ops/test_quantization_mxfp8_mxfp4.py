@@ -34,6 +34,9 @@ from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fi
 from tests.pytorch.ref.quantization_ref import quantize_fp8_with_fp4_trans_ref
 
 MX = ScalingGranularity.MX_BLOCKWISE
+# MX formats use the OCP FP8 types. ``float8_e4m3`` is the device's type (FNUZ on gfx942), so the tests
+# that need no gfx950 (CPU, meta and fake tensors) name the MX type directly.
+MX_E4M3 = torch.float8_e4m3fn
 
 
 def _require_gfx950():
@@ -462,26 +465,26 @@ def test_validation_arguments():
     ok = dict(block_size=32)
     x = _cpu()
     with pytest.raises(NotImplementedError):
-        quantize_fp8_with_fp4_trans(x, float8_e4m3, ScalingGranularity.TENSORWISE, **ok)
+        quantize_fp8_with_fp4_trans(x, MX_E4M3, ScalingGranularity.TENSORWISE, **ok)
     with pytest.raises(ValueError, match="block size"):
-        quantize_fp8_with_fp4_trans(x, float8_e4m3, MX, block_size=16)
+        quantize_fp8_with_fp4_trans(x, MX_E4M3, MX, block_size=16)
     with pytest.raises(ValueError, match="block size"):
-        quantize_fp8_with_fp4_trans(x, float8_e4m3, MX)
+        quantize_fp8_with_fp4_trans(x, MX_E4M3, MX)
     for bad in (ScalingRecipe(use_rht=True), ScalingRecipe(use_sr=True)):
         with pytest.raises(ValueError, match="use_rht nor use_sr"):
-            quantize_fp8_with_fp4_trans(x, float8_e4m3, MX, scaling_recipe=bad, **ok)
+            quantize_fp8_with_fp4_trans(x, MX_E4M3, MX, scaling_recipe=bad, **ok)
     with pytest.raises(ValueError, match="bfloat16 or float16"):
-        quantize_fp8_with_fp4_trans(_cpu(dtype=torch.float32), float8_e4m3, MX, **ok)
+        quantize_fp8_with_fp4_trans(_cpu(dtype=torch.float32), MX_E4M3, MX, **ok)
     with pytest.raises(ValueError, match="2D"):
-        quantize_fp8_with_fp4_trans(torch.zeros(2, 64, 64, dtype=torch.bfloat16), float8_e4m3, MX, **ok)
+        quantize_fp8_with_fp4_trans(torch.zeros(2, 64, 64, dtype=torch.bfloat16), MX_E4M3, MX, **ok)
     with pytest.raises(ValueError, match="contiguous"):
-        quantize_fp8_with_fp4_trans(torch.zeros(64, 64, dtype=torch.bfloat16).t(), float8_e4m3, MX, **ok)
+        quantize_fp8_with_fp4_trans(torch.zeros(64, 64, dtype=torch.bfloat16).t(), MX_E4M3, MX, **ok)
     with pytest.raises(ValueError, match="divisible by 32"):
-        quantize_fp8_with_fp4_trans(_cpu((64, 48)), float8_e4m3, MX, **ok)
+        quantize_fp8_with_fp4_trans(_cpu((64, 48)), MX_E4M3, MX, **ok)
     with pytest.raises(ValueError, match="scale_rounding_mode"):
-        quantize_fp8_with_fp4_trans(x, float8_e4m3, MX, scale_rounding_mode=3, **ok)
+        quantize_fp8_with_fp4_trans(x, MX_E4M3, MX, scale_rounding_mode=3, **ok)
     with pytest.raises(ValueError, match="CUDA tensor"):  # valid in every other respect
-        quantize_fp8_with_fp4_trans(x, float8_e4m3, MX, **ok)
+        quantize_fp8_with_fp4_trans(x, MX_E4M3, MX, **ok)
     for bad_dt in (torch.float16, torch.float8_e4m3fnuz, torch.int8):
         with pytest.raises(ValueError, match="out_dtype"):
             quantize_fp8_with_fp4_trans(x, bad_dt, MX, **ok)
@@ -490,7 +493,7 @@ def test_validation_arguments():
 def test_meta_tensor_shapes():
     """t13b: a plain meta-device tensor takes the registered op (fake kernel), not the eager launch."""
     x = torch.empty((192, 320), dtype=torch.bfloat16, device="meta")
-    q8, s8, q4, s4 = quantize_fp8_with_fp4_trans(x, float8_e4m3, MX, block_size=32)
+    q8, s8, q4, s4 = quantize_fp8_with_fp4_trans(x, MX_E4M3, MX, block_size=32)
     assert all(o.device.type == "meta" for o in (q8, s8, q4, s4))
     assert tuple(q8.shape) == (192, 384) and tuple(q4.shape) == (320, 128)
 
@@ -514,7 +517,7 @@ def test_fake_shapes(shape, r8, r4):
     with FakeTensorMode():
         x = torch.empty(shape, dtype=torch.bfloat16, device="cuda" if torch.cuda.is_available() else "cpu")
         outs = quantize_fp8_with_fp4_trans(
-            x, float8_e4m3, MX, block_size=32, scaling_recipe=r8, scaling_recipe_for_trans=r4
+            x, MX_E4M3, MX, block_size=32, scaling_recipe=r8, scaling_recipe_for_trans=r4
         )
     cp, rp = -(-cols // 128) * 128, -(-rows // 128) * 128
     q8, s8, q4, s4 = (tuple(o.shape) for o in outs)
@@ -522,7 +525,7 @@ def test_fake_shapes(shape, r8, r4):
     assert s8 == ((-(-rows // 256) * 256, -(-(cp // 32) // 8) * 8) if r8.shuffle_scale else (rows, cp // 32))
     assert s4 == ((-(-cols // 256) * 256, -(-(rp // 32) // 8) * 8) if r4.shuffle_scale else (cols, rp // 32))
     assert [o.dtype for o in outs] == [
-        float8_e4m3,
+        MX_E4M3,
         torch.float8_e8m0fnu,
         torch.float4_e2m1fn_x2,
         torch.float8_e8m0fnu,
