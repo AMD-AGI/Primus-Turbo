@@ -55,6 +55,22 @@ would erase the first use's gradient -- is the caller's job too. The tuple is a 
 ``torch.compile`` guards on it and compiles once per distinct value (at most eight). With
 ``bgrad_into_main_grad=False`` its ``b1`` entry must be ``False``: b1 is not written to ``main_grad``, so a ``True`` is
 refused.
+
+``Float6QuantConfig(fprop_weight_format=Format.E2M1_X2, dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2)`` runs
+the A6W4 recipe instead (MXFP6 activations by MXFP4 weights, both on the 16-point Hadamard along K, MXFP4 backward; the
+one config field that ``gemm_fp6`` reads for it). The two linears run the A6W4 GEMMs, and fc1's GEMM writes the packs of
+the activation from its epilogue (``kernels/gemm/mlp_fp6_a6w4_impl.py`` has the composition and its numerics); no
+``mxfp6_linear_plan`` is made for it. Where that differs from the A6W6 branch:
+
+* the pre-activation saved for backward is the biased one, ``bf16(bf16(x @ w1.T) + b1)``, not ``y1``: the dGELU pack that
+  makes fc1's output gradient takes no bias input. The GELU starts from the f32 sum before that rounding, so the activation
+  can differ from ``gemm_fp6`` -> bias -> GELU -> ``gemm_fp6`` in the last bf16 place (one rounding);
+* fc1's bias gradient is the dGELU pack's column sum, accumulated with f32 atomics: not deterministic run to run (a few
+  elements differ in the last bf16 place between two calls); ``triton_colsum`` is accepted and changes nothing, the pack
+  already finishes the sum;
+* ``fuse_bgrad_accum_pattern`` and ``wgrad_overwrite`` are refused: the A6W4 branch returns the weight gradients, as
+  ``gemm_fp6`` does under this recipe;
+* ``M`` (a multiple of 256), ``K`` and ``F`` (multiples of 1024) and ``H`` (a multiple of 256) as the A6W4 linears need.
 """
 
 from typing import Optional, Tuple
@@ -65,8 +81,18 @@ from primus_turbo.common import envs
 from primus_turbo.pytorch.core.low_precision import (
     Float6QuantConfig,
     ScalingGranularity,
+    mxfp6_fprop_is_a6w4,
 )
-from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import mxfp6_linear_plan
+from primus_turbo.pytorch.core.utils import is_gfx950_device
+from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
+    mxfp6_a6w4_plan,
+    mxfp6_linear_plan,
+)
+from primus_turbo.pytorch.kernels.gemm.mlp_fp6_a6w4_impl import (
+    mlp_fp6_a6w4_bwd_impl,
+    mlp_fp6_a6w4_fwd_impl,
+    mlp_fp6_a6w4_shape_error,
+)
 from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import (
     join_mlp_fp6_layouts,
     mlp_fp6_bgrad_into_,
@@ -211,6 +237,71 @@ class FP6MLPMXFunction(torch.autograd.Function):
             None,
             None,
         )
+
+
+class A6W4MLPFunction(torch.autograd.Function):
+    """``gelu_tanh(x @ w1.T + b1) @ w2.T`` in the A6W4 recipe, on ``mlp_fp6_a6w4_{fwd,bwd}_impl``. Saves fc1's biased
+    pre-activation, the column packs of ``x`` and of the activation, and the weights themselves (the caller's tensors:
+    no copy for a live parameter or a gathered bf16 weight); backward returns the gradients of ``x``, ``w1``, ``b1``
+    and ``w2`` (the GEMM of a gradient nothing asks for still runs, as in the A6W6 branch)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w1: torch.Tensor, b1: Optional[torch.Tensor], w2: torch.Tensor):
+        out, preact, x_col, x_col_s, a_col, a_col_s = mlp_fp6_a6w4_fwd_impl(x, w1, b1, w2, True)
+        ctx.save_for_backward(preact, x_col, x_col_s, a_col, a_col_s, w1, w2)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        preact, x_col, x_col_s, a_col, a_col_s, w1, w2 = ctx.saved_tensors
+        # the one conversion, here where its cost is visible: the incoming gradient may be an expanded or non-bf16 view
+        grad_out = grad_out.to(torch.bfloat16).contiguous()
+        grad_x, grad_w1, grad_b1, grad_w2 = mlp_fp6_a6w4_bwd_impl(
+            grad_out, preact, x_col, x_col_s, a_col, a_col_s, w1, w2
+        )
+        return grad_x, grad_w1, grad_b1 if ctx.needs_input_grad[2] else None, grad_w2
+
+
+def _refuse_a6w4_main_grad_arguments(fuse_bgrad_accum_pattern: Optional[str], wgrad_overwrite) -> None:
+    """``fuse_bgrad_accum_pattern`` and ``wgrad_overwrite`` send the weight gradients to ``main_grad``; the A6W4 branch
+    returns them, so a caller that passes either gets an error naming it, before anything is checked or claimed."""
+    if wgrad_overwrite is not None:
+        raise ValueError(
+            "mlp_fp6: wgrad_overwrite is not supported by the A6W4 recipe (Float6QuantConfig "
+            "fprop_weight_format=E2M1_X2): it chooses how a weight gradient goes to main_grad, and the A6W4 branch "
+            "returns its weight gradients."
+        )
+    if fuse_bgrad_accum_pattern is not None:
+        raise ValueError(
+            f"mlp_fp6: fuse_bgrad_accum_pattern={fuse_bgrad_accum_pattern!r} is not supported by the A6W4 recipe "
+            "(Float6QuantConfig fprop_weight_format=E2M1_X2): its weight gradients are returned, not accumulated "
+            "into main_grad."
+        )
+
+
+def _mlp_fp6_a6w4(x, w1, b1, w2, b2, config: Float6QuantConfig) -> torch.Tensor:
+    """``mlp_fp6`` for ``fprop_weight_format=E2M1_X2``. Every refusal names the operand or the config field, before anything
+    is packed or planned."""
+    _check_operands(x, w1, b1, w2, b2)
+    # gfx950 only (the FlyDSL A6W4 GEMM and packers); the A6W6 packers and aiter's a6w6 are not needed.
+    if not is_gfx950_device(x.device):
+        raise RuntimeError(
+            f"the A6W4 MLP requires a gfx950 device (the FlyDSL A6W4 kernels), got {x.device}."
+        )
+    err = mlp_fp6_a6w4_shape_error(x, w1, b1, w2)
+    if err is not None:
+        raise ValueError(f"mlp_fp6: A6W4 (Float6QuantConfig fprop_weight_format=E2M1_X2): {err}.")
+    m, k = x.shape
+    f, h = w1.shape[0], w2.shape[0]
+    # no layout to plan (the A6W4 GEMMs read the one layout their packers write): the plan checks the config and
+    # backend settings and records one dispatch-report row per linear
+    mxfp6_a6w4_plan(m, f, k, config=config)
+    mxfp6_a6w4_plan(m, h, f, config=config)
+    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (x, w1, b1, w2)):
+        out = A6W4MLPFunction.apply(x, w1, b1, w2)
+    else:
+        out = mlp_fp6_a6w4_fwd_impl(x, w1, b1, w2, False)[0]
+    return out if b2 is None else out + b2
 
 
 def _claim_main_grads(w1, b1, w2, fuse_bgrad_accum_pattern: Optional[str], claim_b1: bool = True) -> list:
@@ -365,13 +456,16 @@ def mlp_fp6(
         b2: fc2 bias, ``[H]``, bf16, or ``None``; added to the result outside the fused kernels.
         config: :class:`Float6QuantConfig` of both linears; ``None`` means the default. Its ``default_backend`` set to
             ``BackendType.FLYDSL_HYBRID`` runs the MXFP6 GEMMs on the hybrid backend, in the tilescale layout where it
-            reads one (an MXFP4 dgrad / wgrad GEMM is not an MXFP6 one: it has its own layout).
+            reads one (an MXFP4 dgrad / wgrad GEMM is not an MXFP6 one: it has its own layout). Its
+            ``fprop_weight_format=Format.E2M1_X2`` (with ``dgrad_format`` and ``wgrad_format`` ``E2M1_X2``) runs the
+            A6W4 recipe (module docstring); the options below that name ``main_grad`` are refused for it.
         triton_colsum: finish fc1's bias gradient with one Triton column sum of the packer's partials instead of
-            ``.sum(0).to(bf16)`` (two eager kernels); the same fp32 sums in another order.
+            ``.sum(0).to(bf16)`` (two eager kernels); the same fp32 sums in another order. The A6W4 branch accepts it
+            and changes nothing: its dGELU pack already finishes the bias gradient.
         fuse_bgrad_accum_pattern: ``"megatron"`` sends the gradients of ``w1``, ``w2`` and ``b1`` (each that requires
             one) to their ``main_grad`` (each must carry ``main_grad`` and ``grad_added_to_main_grad``) and returns a
             placeholder for it; see the module docstring for the accumulate and the overwrite modes. ``None`` (the
-            default) returns the gradients normally.
+            default) returns the gradients normally. Refused under the A6W4 recipe.
         wgrad_overwrite: ``(w1, b1, w2)``, only with ``fuse_bgrad_accum_pattern="megatron"``: per parameter, ``True``
             stores its gradient into ``main_grad`` with beta = 0 (a bf16 contiguous buffer, replaced), ``False`` adds
             it. ``None`` (the default) lets ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`` and the buffer decide, as for
@@ -385,7 +479,8 @@ def mlp_fp6(
             ``w1`` and ``w2`` behave as before. A framework that routes small gradients to ``main_grad`` only when
             configured to (Megatron's small-grads option) passes its setting straight through.
 
-    M, K, F and H must each be a multiple of 256: each is an output dimension of one of the six GEMMs.
+    M, K, F and H must each be a multiple of 256: each is an output dimension of one of the six GEMMs. The A6W4
+    recipe needs M, F and H multiples of 256 and K and F multiples of 1024, contiguous operands, and does not pad M.
 
     Returns:
         ``[M, H]`` tensor in bf16.
@@ -408,8 +503,13 @@ def mlp_fp6(
         raise ValueError(
             f"fuse_bgrad_accum_pattern must be None or 'megatron', got {fuse_bgrad_accum_pattern!r}."
         )
+    a6w4 = mxfp6_fprop_is_a6w4(config)
+    if a6w4:
+        _refuse_a6w4_main_grad_arguments(fuse_bgrad_accum_pattern, wgrad_overwrite)
     _check_bgrad_into_main_grad(bgrad_into_main_grad, fuse_bgrad_accum_pattern)
     wgrad_overwrite = _check_wgrad_overwrite(wgrad_overwrite, fuse_bgrad_accum_pattern, bgrad_into_main_grad)
+    if a6w4:
+        return _mlp_fp6_a6w4(x, w1, b1, w2, b2, config)
     _check_operands(x, w1, b1, w2, b2)
     supported, reason = check_mxfp6_support(x.device)
     if not supported:

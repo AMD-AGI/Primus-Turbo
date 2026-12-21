@@ -913,8 +913,15 @@ def test_no_public_gemm_a6w4_no_public_h16_quantizer_and_no_flux_name():
     assert [n for n in impl.__all__ if "flux" in n.lower()] == []
     registered = [
         n for n in dir(torch.ops.primus_turbo) if "a6w4" in n or "h16" in n
-    ]  # the ops this change adds, and no other
-    assert sorted(registered) == ["gemm_fp6_a6w4_bwd_impl", "gemm_fp6_a6w4_fwd_impl"], registered
+    ]  # the A6W4 ops: gemm_fp6's two, mlp_fp6's two (test_mlp_fp6_a6w4.py) and mlp_proj_fp6's two (test_mlp_proj_fp6_a6w4.py), and no other
+    assert sorted(registered) == [
+        "gemm_fp6_a6w4_bwd_impl",
+        "gemm_fp6_a6w4_fwd_impl",
+        "mlp_fp6_a6w4_bwd_impl",
+        "mlp_fp6_a6w4_fwd_impl",
+        "mlp_proj_fp6_a6w4_bwd_impl",
+        "mlp_proj_fp6_a6w4_fwd_impl",
+    ], registered
 
 
 # ── GPU (gfx950) ─────────────────────────────────────────────────────────────────────────────────────────────

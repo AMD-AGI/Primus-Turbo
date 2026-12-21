@@ -697,13 +697,14 @@ def mxfp6_linear_plan(
     the dispatcher resolves for it (``mxfp6_gemm_layout``): with ``config.default_backend`` as its default.
 
     The config is re-checked here (``mxfp6_fprop_is_a6w4``: a field set after it was made is refused where it is used).
-    There is no A6W4 forward in this plan: ``fprop_weight_format=E2M1_X2`` raises, naming the field, because ``gemm_fp6``
-    routes it to its A6W4 ops before it plans (``mxfp6_a6w4_plan``) and nothing planned here can run it."""
+    There is no A6W4 forward in this plan: ``fprop_weight_format=E2M1_X2`` raises, naming the field, because ``gemm_fp6``,
+    ``mlp_fp6`` and ``mlp_proj_fp6`` route it to their A6W4 ops before they plan (``mxfp6_a6w4_plan``) and nothing planned
+    here can run it."""
     if config is not None and mxfp6_fprop_is_a6w4(config):
         raise ValueError(
             "mxfp6_linear_plan has no A6W4 forward: Float6QuantConfig fprop_weight_format=E2M1_X2 is the A6W4 recipe, "
-            "which gemm_fp6 runs on its own ops (mxfp6_a6w4_plan) and which the GEMMs planned here (the fused MLP ops, "
-            "gemm_fp6_impl) cannot run; use fprop_weight_format=E2M3 there"
+            "which gemm_fp6, mlp_fp6 and mlp_proj_fp6 run on their own ops (mxfp6_a6w4_plan) and which the GEMMs planned "
+            "here (gemm_fp6_impl) cannot run; use fprop_weight_format=E2M3 there"
         )
     policy = "auto" if config is None else config.operand_layout
     default_backend = None if config is None else config.default_backend

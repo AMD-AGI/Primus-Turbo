@@ -407,7 +407,9 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     custom ops (``primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl``), for ``a [M, K]`` by a ``[N, K]`` weight
     (``trans_a=False``, ``trans_b=True``) in bf16 on gfx950 with N a multiple of 256, K of 1024 and any M. The default
     changes nothing: the A6W6 path, its ops, plans and dispatch report are the ones of a config without the field.
-    ``mxfp6_linear_plan`` (the fused MLP ops) has no A6W4 forward and raises naming the field. The backward GEMMs of
+    ``mlp_fp6`` and ``mlp_proj_fp6`` run it too (their own ops: fc1's GEMM writing the activation's packs from its epilogue,
+    and the out-projection as one GEMM over its whole input width); ``mxfp6_linear_plan`` has no A6W4 forward and raises
+    naming the field, which the ops that run the recipe never reach (they plan with ``mxfp6_a6w4_plan``). The backward GEMMs of
     A6W4 are FlyDSL kernels, as its forward is: they pin FLYDSL, so the process-wide autotune does not apply to them and
     an explicit MXFP4 GEMM backend setting for another backend raises in the plan. ``fprop_weight_format`` is
     experimental: the A6W4 forward serves one training recipe so far (Flux, selected from Primus YAML), and the field
