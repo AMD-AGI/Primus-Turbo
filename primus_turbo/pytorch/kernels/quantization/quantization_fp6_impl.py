@@ -737,20 +737,26 @@ def quantize_mxfp6_gate_mul(
 MXFP6_PAIR_LAYOUTS = ("ts_a", "fp4_b")
 
 
-def mxfp6_pair_pack_error(m: int, w0: int, w1: int) -> Optional[str]:
+def mxfp6_pair_pack_error(m: int, w0: int, w1: int, joined: bool = False) -> Optional[str]:
     """Why :func:`quantize_mxfp6_pair_dual` cannot pack ``[m, w0]`` next to ``[m, w1]``, or ``None``: the packer's shape
-    contract (M and both widths multiples of 256, M / 256 even and at least 4, each row pack below 2 GiB) and FlyDSL, which
-    runs it, being installed. Pure integer arithmetic, so it is also a check for a caller that has not allocated anything."""
+    contract (M and both widths multiples of 256, M / 256 even and at least 4, each row pack below 2 GiB; with
+    ``joined`` the one ``[m, w0 + w1]`` row pack below 2 GiB) and FlyDSL, which runs it, being installed. Pure integer
+    arithmetic, so it is also a check for a caller that has not allocated anything."""
     try:
         from primus_turbo.flydsl.quantization.mxfp6_pair_dual import pair_dual_supported
     except ImportError as exc:
         return f"the pair packer is a FlyDSL kernel and FlyDSL is not importable ({exc})"
-    ok, why = pair_dual_supported(m, w0, w1)
+    ok, why = pair_dual_supported(m, w0, w1, joined)
     return None if ok else why
 
 
 def _check_pair_operands(
-    x: torch.Tensor, y: torch.Tensor, bias: Optional[torch.Tensor], row_layout: str, col_layout: str
+    x: torch.Tensor,
+    y: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    row_layout: str,
+    col_layout: str,
+    joined: bool = False,
 ) -> None:
     if (row_layout, col_layout) != MXFP6_PAIR_LAYOUTS:
         raise ValueError(
@@ -776,9 +782,18 @@ def _check_pair_operands(
             raise ValueError(
                 f"MXFP6 pair pack: bias must have shape {(y.shape[1],)}, got {tuple(bias.shape)}"
             )
-    problem = mxfp6_pair_pack_error(x.shape[0], x.shape[1], y.shape[1])
+    m, w0, w1 = x.shape[0], x.shape[1], y.shape[1]
+    problem = mxfp6_pair_pack_error(m, w0, w1, joined=True) if joined else mxfp6_pair_pack_error(m, w0, w1)
     if problem is not None:
         raise ValueError(f"MXFP6 pair pack: {problem}")
+    if joined:
+        # a joined pack reads its inputs in place (no copy): refuse a layout the kernel cannot read
+        from primus_turbo.flydsl.quantization.mxfp6_pair_dual import input_stride_error
+
+        for name, t in (("x", x), ("y", y)):
+            why = input_stride_error(t.shape[1], t.stride(0), t.stride(1))
+            if why:
+                raise ValueError(f"MXFP6 joined pair pack: {name} {why} (copy it with .contiguous() first)")
 
 
 def _pair_blob_sizes(m: int, w: int, row_layout: str, col_layout: str) -> Tuple[int, int, int, int]:
@@ -856,12 +871,60 @@ def _quantize_mxfp6_pair_dual_impl_fake(
     return tuple(x.new_empty((n,), dtype=torch.uint8) for n in sizes)
 
 
+@torch.library.custom_op(
+    "primus_turbo::quantize_mxfp6_pair_dual_joined_impl", mutates_args=(), device_types="cuda"
+)
+def quantize_mxfp6_pair_dual_joined_impl(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    row_layout: str = "ts_a",
+    col_layout: str = "fp4_b",
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The dual pack of ``[x | gelu_tanh(y + bias)]`` from one launch, the two activations read in place; see
+    :func:`quantize_mxfp6_pair_dual` with ``joined=True``."""
+    _check_pair_operands(x, y, bias, row_layout, col_layout, joined=True)
+    _require_supported(x.device)
+    from primus_turbo.flydsl.quantization.mxfp6_pair_dual import quant_mxfp6_pair_dual
+
+    m, w0 = x.shape
+    w1 = y.shape[1]
+    bias = None if bias is None else bias.contiguous()
+    for name, t in (("x", x), ("y", y), ("bias", bias)):
+        if t is not None and t.data_ptr() % 16:
+            raise ValueError(f"MXFP6 pair pack: {name} must be 16-byte aligned")
+    with torch.cuda.device(x.device):
+        outs = tuple(
+            torch.empty((n,), dtype=torch.uint8, device=x.device)
+            for n in _pair_blob_sizes(m, w0 + w1, row_layout, col_layout)
+        )
+        quant_mxfp6_pair_dual(x, y, bias, outs, joined=True)
+    return outs
+
+
+@quantize_mxfp6_pair_dual_joined_impl.register_fake
+def _quantize_mxfp6_pair_dual_joined_impl_fake(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    row_layout: str = "ts_a",
+    col_layout: str = "fp4_b",
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, w0 = x.shape
+    w1 = y.shape[1]
+    return tuple(
+        x.new_empty((n,), dtype=torch.uint8) for n in _pair_blob_sizes(m, w0 + w1, row_layout, col_layout)
+    )
+
+
 def quantize_mxfp6_pair_dual(
     x: torch.Tensor,
     y: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
     row_layout: str = "ts_a",
     col_layout: str = "fp4_b",
+    *,
+    joined: bool = False,
 ) -> Tuple[torch.Tensor, ...]:
     """Dual packs of two activations of one block's rows, ``x [M, W0]`` as it is and ``gelu_tanh(y [M, W1] + bias)``,
     from one launch that reads each once.
@@ -874,7 +937,22 @@ def quantize_mxfp6_pair_dual(
     them; the scales and the column pack are equal); the eight blobs are tagged with their layouts. For a Flux single block these are the attention output
     and the MLP's pre-activation. FlyDSL kernel, gfx950 only; the layouts must be ``("ts_a", "fp4_b")``
     (``MXFP6_PAIR_LAYOUTS``): MXFP6 rows for the forward GEMM, MXFP4 columns for the backward's wgrad. ``bias`` is
-    ``[W1]`` or ``None``; M and both widths must be multiples of 256 with M / 256 even and at least 4, bf16 only."""
+    ``[W1]`` or ``None``; M and both widths must be multiples of 256 with M / 256 even and at least 4, bf16 only.
+
+    ``joined=True`` packs the one operand ``[x | gelu_tanh(y + bias)]`` instead (``[M, W0 + W1]``, the first leg's
+    columns first), from the same launch, and returns its four blobs ``(row, row_s, col, col_s)``: the bytes of
+    ``quantize_mxfp6_dual`` of that matrix in ``(row_layout, col_layout)`` (byte for byte except the row-pack code
+    bytes of a group that holds several infinities, as above), its second leg being the activation the
+    packer's ``BIAS_GELU`` prologue computes (as above, not ATen's), tagged with their layouts; the row pack contracts
+    ``W0 + W1`` (the K of ONE tilescale forward GEMM over both legs) and the column pack has ``W0 + W1`` rows (the
+    wgrad's operand). ``x`` and ``y`` are read in
+    place, so either may be a column slice of a wider matrix: columns adjacent, rows 16-byte aligned (a row stride that
+    is a multiple of 8 elements); a layout the kernel cannot read is refused, never copied."""
+    if joined:
+        out = quantize_mxfp6_pair_dual_joined_impl(x, y, bias, row_layout, col_layout)
+        tag_mxfp6_pack(row_layout, out[0], out[1])
+        tag_mxfp6_pack(col_layout, out[2], out[3])
+        return out
     out = quantize_mxfp6_pair_dual_impl(x, y, bias, row_layout, col_layout)
     for leg in (out[:4], out[4:]):
         tag_mxfp6_pack(row_layout, leg[0], leg[1])
