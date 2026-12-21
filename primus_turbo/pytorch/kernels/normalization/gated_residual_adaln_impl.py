@@ -9,6 +9,10 @@
 
 Both passes are FlyDSL kernels (gfx950); a Triton kernel adds the backward's per-workgroup partial
 sums of the shift, scale and gate gradients per sample.
+
+With the out-projections' biases (``bias_img`` / ``bias_txt``, BF16 ``[C]``) the attention outputs ``a``
+are taken without their bias: the forward adds it (rounded to BF16 as a separate add rounds it) and the
+backward returns the biases' gradients ``sum(da)`` over each stream's rows as a sixth output.
 """
 
 from typing import Optional, Tuple
@@ -33,7 +37,7 @@ def _require_gfx950():
 
 
 def gated_residual_adaln_shape_error(
-    x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt
+    x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, bias_img=None, bias_txt=None
 ) -> Optional[str]:
     """Why ``gated_residual_adaln`` cannot take these operands, or None.
 
@@ -41,8 +45,8 @@ def gated_residual_adaln_shape_error(
     rejected the same way everywhere: BF16 CUDA ``[B, S_*, C]`` streams with the same B and C, each
     sequence length a multiple of 32 (a backward workgroup's 32 rows lie in one sample), C a multiple of
     1536 (three waves of 64 lanes x 8 values per row), and ``[B, C]`` modulation vectors with unit column
-    stride and one row stride (chunks of one modulation GEMM output). A caller with other shapes keeps its
-    unfused path.
+    stride and one row stride (chunks of one modulation GEMM output). With biases (both or neither) each is
+    a BF16 ``[C]`` CUDA vector. A caller with other shapes keeps its unfused path.
     """
     vectors = (g_img, s_img, h_img, g_txt, s_txt, h_txt)
     for name, a, x in (("a_img", a_img, x_img), ("a_txt", a_txt, x_txt)):
@@ -55,6 +59,13 @@ def gated_residual_adaln_shape_error(
             f"got x_img {x_img.dtype} {tuple(x_img.shape)}, x_txt {x_txt.dtype} {tuple(x_txt.shape)}, vectors "
             + ", ".join(f"{tuple(v.shape)}/{v.stride()}" for v in vectors)
         )
+    if (bias_img is None) != (bias_txt is None):
+        return "bias_img and bias_txt must be given together"
+    if bias_img is not None:
+        c = x_img.shape[-1]
+        for name, b in (("bias_img", bias_img), ("bias_txt", bias_txt)):
+            if b.dtype != x_img.dtype or b.device != x_img.device or b.shape != (c,):
+                return f"{name} must be a {x_img.dtype} [C] vector on the streams' device, got {b.dtype} {tuple(b.shape)}"
     return None
 
 
@@ -71,13 +82,15 @@ def gated_residual_adaln_fwd_impl(
     s_txt: torch.Tensor,
     h_txt: torch.Tensor,
     eps: float,
+    bias_img: Optional[torch.Tensor] = None,
+    bias_txt: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Per stream ``x1 = x + g[:, None] * a`` and ``layer_norm(x1) * (1 + s[:, None]) + h[:, None]``, as
     ``(x1_img, y_img, x1_txt, y_txt, FP32 [rows, 2] row mean and rstd)``; the statistics are for the
-    backward."""
+    backward. With the biases ``a`` stands for ``a + bias``, rounded to BF16."""
     _require_gfx950()
     return flydsl_gated_residual_adaln_fwd(
-        x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, eps
+        x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, eps, bias_img, bias_txt
     )
 
 
@@ -94,6 +107,8 @@ def _gated_residual_adaln_fwd_impl_fake(
     s_txt: torch.Tensor,
     h_txt: torch.Tensor,
     eps: float,
+    bias_img: Optional[torch.Tensor] = None,
+    bias_txt: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     n_rows = x_img.shape[0] * (x_img.shape[1] + x_txt.shape[1])
     return (
@@ -120,12 +135,30 @@ def gated_residual_adaln_bwd_impl(
     g_txt: torch.Tensor,
     s_txt: torch.Tensor,
     stats: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``(gradients of x_img, a_img, x_txt, a_txt, and [2B, 3, C] shift, scale and gate gradients, image
-    samples first)`` for the gradients ``gy`` of the LayerNorm outputs and ``gx`` of ``x1``."""
+    bias_img: Optional[torch.Tensor] = None,
+    bias_txt: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(gradients of x_img, a_img, x_txt, a_txt, [2B, 3, C] shift, scale and gate gradients, image
+    samples first, and the biases' gradients [2, C], image first, ``[0, C]`` without biases)`` for the
+    gradients ``gy`` of the LayerNorm outputs and ``gx`` of ``x1``. With the biases ``a`` is the
+    forward's, without them."""
     _require_gfx950()
-    dx_img, da_img, dx_txt, da_txt, part = flydsl_gated_residual_adaln_bwd(
-        gy_img, gx_img, x_img, a_img, g_img, s_img, gy_txt, gx_txt, x_txt, a_txt, g_txt, s_txt, stats
+    dx_img, da_img, dx_txt, da_txt, part, pbias = flydsl_gated_residual_adaln_bwd(
+        gy_img,
+        gx_img,
+        x_img,
+        a_img,
+        g_img,
+        s_img,
+        gy_txt,
+        gx_txt,
+        x_txt,
+        a_txt,
+        g_txt,
+        s_txt,
+        stats,
+        bias_img,
+        bias_txt,
     )
     batch, n_img, c = x_img.shape
     n_txt = x_txt.shape[1]
@@ -144,7 +177,25 @@ def gated_residual_adaln_bwd_impl(
         sample_colsum_kernel[(n_samples, triton.cdiv(n_cols, 256))](
             src, out, parts_per_sample, n_cols, BLOCK_P=8, BLOCK_C=256, num_warps=4
         )
-    return dx_img, da_img, dx_txt, da_txt, vec
+    dbias = x_img.new_empty((0, c))
+    if pbias is not None:
+        # The bias gradient is the column sum over all of a stream's workgroup partials: a "sample" of its own.
+        dbias = bias_img.new_empty((2, c))
+        n_img_parts = batch * n_img // BWD_ROWS
+        n_txt_parts = batch * n_txt // BWD_ROWS
+        bias_launches = (
+            ((pbias, dbias, 2, n_img_parts),)
+            if n_img_parts == n_txt_parts
+            else (
+                (pbias[:n_img_parts], dbias[:1], 1, n_img_parts),
+                (pbias[n_img_parts:], dbias[1:], 1, n_txt_parts),
+            )
+        )
+        for src, out, n_streams, parts in bias_launches:
+            sample_colsum_kernel[(n_streams, triton.cdiv(c, 64))](
+                src, out, parts, c, BLOCK_P=16, BLOCK_C=64, num_warps=2
+            )
+    return dx_img, da_img, dx_txt, da_txt, vec, dbias
 
 
 @gated_residual_adaln_bwd_impl.register_fake
@@ -162,11 +213,14 @@ def _gated_residual_adaln_bwd_impl_fake(
     g_txt: torch.Tensor,
     s_txt: torch.Tensor,
     stats: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    bias_img: Optional[torch.Tensor] = None,
+    bias_txt: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
         x_img.new_empty(x_img.shape),
         x_img.new_empty(x_img.shape),
         x_txt.new_empty(x_txt.shape),
         x_txt.new_empty(x_txt.shape),
         g_img.new_empty((2 * x_img.shape[0], N_SUMS, x_img.shape[2])),
+        x_img.new_empty((0 if bias_img is None else 2, x_img.shape[2])),
     )

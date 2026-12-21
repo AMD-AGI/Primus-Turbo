@@ -14,13 +14,13 @@ Public API:
     - ``rmsnorm_residual_fp4(...) -> (y, x_plus_r, QuantizedTensorPair)``
     - ``adaln_modulate(x_txt, x_img, scale, shift, eps) -> (r_txt, r_img, y)``
     - ``ln_modulate(x, scale, shift, eps=1e-6, *, strided_mod=True, single_pass_bwd=True, transparent=False) -> y``
-    - ``gated_residual_adaln(x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, eps)
-      -> (x1_img, y_img, x1_txt, y_txt)``
+    - ``gated_residual_adaln(x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, eps,
+      bias_img=None, bias_txt=None) -> (x1_img, y_img, x1_txt, y_txt)``
 """
 
 from __future__ import annotations
 
-from typing import Tuple, Union
+from typing import Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -400,18 +400,34 @@ def adaln_modulate(
 
 class _GatedResidualAdaLNFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, eps):
+    def forward(
+        ctx, x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, eps, bias_img, bias_txt
+    ):
         x1_img, y_img, x1_txt, y_txt, stats = gated_residual_adaln_fwd_impl(
-            x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, eps
+            x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, eps, bias_img, bias_txt
         )
-        ctx.save_for_backward(x_img, a_img, g_img, s_img, x_txt, a_txt, g_txt, s_txt, stats)
+        biases = () if bias_img is None else (bias_img, bias_txt)
+        ctx.save_for_backward(x_img, a_img, g_img, s_img, x_txt, a_txt, g_txt, s_txt, stats, *biases)
         return x1_img, y_img, x1_txt, y_txt
 
     @staticmethod
     def backward(ctx, gx_img, gy_img, gx_txt, gy_txt):
-        x_img, a_img, g_img, s_img, x_txt, a_txt, g_txt, s_txt, stats = ctx.saved_tensors
-        dx_img, da_img, dx_txt, da_txt, vec = gated_residual_adaln_bwd_impl(
-            gy_img, gx_img, x_img, a_img, g_img, s_img, gy_txt, gx_txt, x_txt, a_txt, g_txt, s_txt, stats
+        x_img, a_img, g_img, s_img, x_txt, a_txt, g_txt, s_txt, stats, *biases = ctx.saved_tensors
+        dx_img, da_img, dx_txt, da_txt, vec, dbias = gated_residual_adaln_bwd_impl(
+            gy_img,
+            gx_img,
+            x_img,
+            a_img,
+            g_img,
+            s_img,
+            gy_txt,
+            gx_txt,
+            x_txt,
+            a_txt,
+            g_txt,
+            s_txt,
+            stats,
+            *biases,
         )
         batch = x_img.shape[0]
         vi, vt = vec[:batch], vec[batch:]
@@ -427,10 +443,13 @@ class _GatedResidualAdaLNFunction(torch.autograd.Function):
             vt[:, 1],
             vt[:, 0],
             None,
+            *((dbias[0], dbias[1]) if biases else (None, None)),
         )
 
 
-def _gated_residual_adaln_eager(x, a, g, s, h, eps):
+def _gated_residual_adaln_eager(x, a, g, s, h, eps, bias=None):
+    if bias is not None:
+        a = (a.float() + bias.float()).to(a.dtype)
     x1 = x.float() + g.float()[:, None] * a.float()
     y = F.layer_norm(x1, (x1.shape[-1],), eps=eps) * (1 + s.float()[:, None]) + h.float()[:, None]
     return x1.to(x.dtype), y.to(x.dtype)
@@ -448,6 +467,8 @@ def gated_residual_adaln(
     s_txt: torch.Tensor,
     h_txt: torch.Tensor,
     eps: float,
+    bias_img: Optional[torch.Tensor] = None,
+    bias_txt: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """DiT gated residual followed by adaLN modulation, for the two streams of an MMDiT block in one
     call: ``x1 = x + g[:, None] * a`` and ``y = LN(x1) * (1 + s[:, None]) + h[:, None]``, as
@@ -459,22 +480,30 @@ def gated_residual_adaln(
     statistics combined exactly instead of by Welford's update; ``x1`` is returned in BF16. FlyDSL
     kernels on gfx950, eager PyTorch elsewhere.
 
+    With ``bias_img`` and ``bias_txt`` (BF16 ``[C]``, both or neither) ``a`` is an out-projection's
+    output *without* its bias and the op adds it, rounded to BF16 like a separate bias add: the results
+    are those of the call on ``a + bias`` and the backward also returns the biases' gradients (the column
+    sums of the gradients of ``a + bias``, rounded to BF16), saving the add and the column-sum passes.
+    ``a`` is a BF16 tensor, so it is rounded before the bias is added: two roundings, where an ``nn.Linear(bias=True)``
+    whose GEMM epilogue adds the bias rounds once. A caller that moves such a layer onto this op sees ulp-level
+    differences in ``x1`` and ``y``.
+
     Takes BF16 CUDA tensors with both sequence lengths multiples of 32 (they may differ), C a multiple
     of 1536, and modulation vectors with unit column stride and one row stride, on every arch; anything
     else raises ``ValueError``. ``gated_residual_adaln_shape_error`` in
     ``primus_turbo.pytorch.kernels.normalization.gated_residual_adaln_impl`` lets a caller check first.
     """
     why = gated_residual_adaln_shape_error(
-        x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt
+        x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, bias_img, bias_txt
     )
     if why is not None:
         raise ValueError(f"gated_residual_adaln: unsupported input ({why})")
     if not is_gfx950():
         return _gated_residual_adaln_eager(
-            x_img, a_img, g_img, s_img, h_img, float(eps)
-        ) + _gated_residual_adaln_eager(x_txt, a_txt, g_txt, s_txt, h_txt, float(eps))
+            x_img, a_img, g_img, s_img, h_img, float(eps), bias_img
+        ) + _gated_residual_adaln_eager(x_txt, a_txt, g_txt, s_txt, h_txt, float(eps), bias_txt)
     return _GatedResidualAdaLNFunction.apply(
-        x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, float(eps)
+        x_img, a_img, g_img, s_img, h_img, x_txt, a_txt, g_txt, s_txt, h_txt, float(eps), bias_img, bias_txt
     )
 
 
