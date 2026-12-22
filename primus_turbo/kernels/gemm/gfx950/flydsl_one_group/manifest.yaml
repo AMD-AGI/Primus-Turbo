@@ -23,13 +23,32 @@ owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
 legacy_deps:
-  # A production kernel module, not a helper: a transitional exception. This Cell is only a
-  # launcher; the device code (the grouped NT kernel and the bf16 GEMM tile) stays where
-  # production keeps it until it is extracted into a common component.
-  - primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel
+  # Low-level primitives that have not been moved to common/ yet: buffer resources and loads and
+  # stores, pointers, atomics, barriers, integer helpers. The algorithm is in src/.
+  - primus_turbo.flydsl.utils.buffer_ops
+  - primus_turbo.flydsl.utils.prims
 description: >-
   Dense NT GEMM as the FlyDSL grouped NT forward kernel with one group: 256 x 256 tiles,
-  double-buffered LDS, MFMA 16x16x32, one workgroup per tile. Production has no dense FlyDSL bf16
-  GEMM on gfx950; this Cell makes the grouped kernel's tile measurable as one. Needs flydsl.
+  double-buffered LDS, MFMA 16x16x32, one workgroup per tile. A complete copy: the kernel, the
+  GEMM tile with its software pipeline, and the loaders, MFMA and store helpers are files of this
+  Cell. Production has no dense FlyDSL bf16 GEMM on gfx950; the grouped GEMM, MegaMoE and fused
+  collective kernels keep using their own tile in the existing tree, unchanged. Needs flydsl.
 provenance:
-  kind: new
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 87f8386f084dcd227eb1ddcdb01633381432ffd3
+  upstream_paths:
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel.py
+    - primus_turbo/flydsl/gemm/gemm_bf16_kernel.py
+    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+  changes: >-
+    src/kernel.py is grouped_gemm_bf16_kernel.py reduced to the NT forward (the variable-K, wgrad
+    and NN kernels and the launch wrappers removed); src/tile_gemm.py is gemm_bf16_kernel.py and
+    src/gemm_helper.py is gemm_helper_stock.py, both unchanged except for imports; the
+    environment-selected gemm_helper (stock or flux) is replaced by the stock variant;
+    src/entry.py is new
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team

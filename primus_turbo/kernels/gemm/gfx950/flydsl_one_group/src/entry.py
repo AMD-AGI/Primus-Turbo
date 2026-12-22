@@ -6,10 +6,9 @@
 
 """Dense NT GEMM on the FlyDSL grouped GEMM kernel, launched with a single group.
 
-The device code is not in this Cell: it is the production grouped NT forward kernel
-(``primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel.py``) and the bf16 GEMM tile it is
-built from, imported as declared ``legacy_deps``. This file is the launcher: it checks the
-operands, describes them as one group of ``m`` rows, and writes into the caller's ``out``.
+The entry: it checks the operands, describes them as one group of ``m`` rows, and writes into the
+caller's ``out``. The kernel (``kernel.py``), the GEMM tile (``tile_gemm.py``) and the loaders,
+MFMA and store helpers they are built from (``gemm_helper.py``) are this Cell's own copies.
 """
 
 from collections import OrderedDict
@@ -17,7 +16,7 @@ from collections import OrderedDict
 import flydsl.compiler as flyc
 import torch
 
-from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel import (
+from .kernel import (
     _ab_ty,
     _compile_grouped_bf16_nt,
     _ptr_only_view,
