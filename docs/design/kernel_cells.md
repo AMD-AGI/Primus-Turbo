@@ -85,8 +85,10 @@ are added (`check-kernel-cells`, `test-kernel-cells`); CI's lint job runs them w
 
 `primus_turbo/kernels/gemm/gfx950/triton_persistent/` is the first real Cell and the worked
 example: the persistent Triton GEMM that production uses for `BackendType.TRITON`, with its gfx950
-launch configuration, reduced to the NT layout, for bf16 and fp16. The device kernel is unchanged;
-the production file is untouched and remains what `turbo.ops.gemm` runs.
+launch configuration, reduced to the NT layout, for bf16 and fp16. It is a complete copy: the
+device kernel (unchanged), the launch configuration, the origami tile selection and the compiler
+knob helper are all files of the Cell, and it imports nothing from the rest of `primus_turbo`. The
+production files are untouched and remain what `turbo.ops.gemm` runs.
 
 ```bash
 pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/triton_persistent       # one gfx950 GPU
@@ -212,10 +214,9 @@ any toolchain exists:
   benchmark.
 - The pilot Cell is a copy. Until it is migrated in a planned phase, a change to the production
   Triton GEMM does not reach it, and the reverse.
-- The pilot's helpers (`primus_turbo.triton.utils.origami`, `triton_knobs_helper`) can only be
-  imported after `primus_turbo.pytorch`, because of an import cycle in the existing tree, so the
-  Cell lists the frontend package in `legacy_deps`. Extracting those helpers into a common
-  component removes that.
+- In the existing tree, `primus_turbo.triton.utils.origami` and `triton_knobs_helper` can only be
+  imported after `primus_turbo.pytorch` (an import cycle). The pilot does not depend on them: tile
+  selection and compiler knobs are algorithm, so it carries its own copies.
 - `legacy_deps` is checked for implementation imports of Python modules. Native includes of the
   existing trees are not covered.
 - PyYAML is needed to read manifests. It is a development requirement (`requirements.txt`), not an

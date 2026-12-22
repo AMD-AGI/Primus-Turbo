@@ -11,7 +11,8 @@
 
 """Persistent Triton GEMM for bf16 and fp16, NT layout, with the launch configuration for gfx950.
 
-Copied from ``primus_turbo/triton/gemm/gemm_kernel.py`` (see ``provenance`` in the manifest). The
+Copied from ``primus_turbo/triton/gemm/gemm_kernel.py`` (see ``provenance`` in the manifest); the
+tile selection and compiler knob helpers it uses are copies in this Cell too. The
 device kernel ``_bf16_persistent_gemm_kernel`` is unchanged. ``launch_nt`` is the gfx950 branch of
 ``gemm_triton_kernel`` for ``trans_a=False, trans_b=True, trans_c=False, beta=0`` with a given
 ``out``; the other layouts, the accumulate mode and the gfx942 configuration are not part of this
@@ -24,15 +25,12 @@ import torch
 import triton
 import triton.language as tl
 
-# The two helper modules below import primus_turbo.pytorch.core.utils, and primus_turbo.pytorch
-# imports them back while it initializes: they can only be imported after the frontend package.
-import primus_turbo.pytorch  # noqa: F401  isort: skip
-from primus_turbo.triton.utils.origami import (
+from .knobs import scoped_amd_knobs
+from .origami_select import (
     origama_compute_sk_grid,
     origama_hardware_info,
     origama_select_params,
 )
-from primus_turbo.triton.utils.triton_knobs_helper import scoped_amd_knobs
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Hardware constants & chiplet transform

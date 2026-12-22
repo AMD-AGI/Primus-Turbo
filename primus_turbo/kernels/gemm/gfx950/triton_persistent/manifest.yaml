@@ -21,25 +21,26 @@ entry: src/entry.py:gemm_nt
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
-legacy_deps:
-  - primus_turbo.pytorch   # only so that the two helpers below can be imported (a cycle in the existing tree)
-  - primus_turbo.triton.utils.origami
-  - primus_turbo.triton.utils.triton_knobs_helper
 description: >-
   Pilot Cell: the persistent Triton GEMM that production uses for BackendType.TRITON, with its
-  gfx950 launch configuration and origami tile selection, reduced to the NT layout. A copy; the
-  production path is unchanged and nothing dispatches to this Cell. Needs triton; uses origami
-  when it is installed.
+  gfx950 launch configuration and origami tile selection, reduced to the NT layout. A complete
+  copy: kernel, launch configuration, tile selection and compiler knobs are files of this Cell,
+  and it imports nothing from the rest of primus_turbo. The production path is unchanged and
+  nothing dispatches to this Cell. Needs triton; uses origami when it is installed.
 provenance:
   kind: migrated
   upstream: Primus-Turbo
   upstream_revision: 87f8386f084dcd227eb1ddcdb01633381432ffd3
   upstream_paths:
     - primus_turbo/triton/gemm/gemm_kernel.py
+    - primus_turbo/triton/utils/origami.py
+    - primus_turbo/triton/utils/triton_knobs_helper.py
   changes: >-
     device kernel unchanged; the launcher reduced to trans_a=False, trans_b=True, trans_c=False,
     beta=0 with a given out and to the gfx950 configuration; operand checks moved to entry.py and
-    raise ValueError instead of asserting
+    raise ValueError instead of asserting; origami.py and triton_knobs_helper.py copied as
+    src/origami_select.py and src/knobs.py with is_gfx950 taken from src/arch.py and the package
+    logger replaced by warnings
   license: MIT
   acknowledgement: >-
     upstream header: persistent kernels adapted from tritonBLAS (https://github.com/ROCm/tritonBLAS)
