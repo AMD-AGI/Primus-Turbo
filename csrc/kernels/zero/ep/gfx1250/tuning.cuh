@@ -30,6 +30,12 @@ inline int wait_expand_cus(int num_cus) {
 inline int local_copy_cus(int num_cus) {
     return num_cus * 5 / 8;
 }
+// For a dispatch of at most kFuseLocalCopyTokens tokens the local copy runs as blocks of
+// wait_kernel after the expand blocks instead of a kernel before it: when the rows have landed (a
+// pipelined wait) the two latency-bound copies overlap (ZeroEP + GEMM 1-2% faster at 1024 / 2048
+// tokens). From 4096 tokens on, with one skewed routing held fixed, the fused wait was 70-100 us
+// slower.
+constexpr int kFuseLocalCopyTokens = 2048;
 // Threads of combine_final's blocks: a wave per token.
 constexpr int kFinalThreads = kThreads;
 // combine_final: one block per kFinalThreads / kWave tokens (kFinalLoops false), or at most
