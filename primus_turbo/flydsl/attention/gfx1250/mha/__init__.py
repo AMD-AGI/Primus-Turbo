@@ -16,6 +16,6 @@ causal with an optional sliding window, or full.
 
 Import only on gfx1250; the kernels are wave32 WMMA code. The entry points live in
 ``interface``. The kernels need a flydsl that satisfies ``flydsl_version.FLYDSL_REQUIREMENT``
-(``>=0.3.4.1,<0.3.5``): their modules raise ImportError under any other flydsl. This package
+(``>=0.3.4.1,!=0.4.*,<0.6``): their modules raise ImportError under any other flydsl. This package
 module imports nothing, so ``flydsl_version`` can be asked first.
 """
