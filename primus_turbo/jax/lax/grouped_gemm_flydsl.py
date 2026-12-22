@@ -74,11 +74,29 @@ def _flydsl():
     return flyc, torch, K
 
 
+@functools.lru_cache(maxsize=None)
+def flydsl_compile_only_supported():
+    """Whether flyc.compile takes compile_only=True (FlyDSL >= 0.5.1): compile without the launch that flyc.compile
+    otherwise makes once with the compile arguments. 0.3.4.1 and 0.5.0 have no such keyword."""
+    import inspect
+
+    import flydsl.compiler as flyc
+
+    return "compile_only" in inspect.signature(type(flyc.compile).__call__).parameters
+
+
 def _snapshot(compiled, args, buf_arg_idx):
     """Return (fn_ptr, template_bytes, slot_off, buf_slot, stream_slot) for a flyc CompiledFunction."""
     from flydsl.compiler.jit_executor import build_abi_storage
 
     state = compiled._call_state
+    if state is None:
+        # compile_only=True (FlyDSL >= 0.5.1) defers the call state to the first call; build it here without
+        # launching, the way that first call does (CompiledFunction.__call__, FlyDSL 0.5.1 - 0.5.5).
+        from flydsl.compiler.jit_function import _call_state_from_spec
+
+        state = _call_state_from_spec(compiled._call_spec, compiled._keepalive, compiled._call_params)
+        compiled._call_state = state
     spec = state._spec
     storages, _packed = build_abi_storage([ct for _i, ct, _f in spec])
     first_slot = {}
@@ -115,7 +133,14 @@ class _Kernel:
         torch.cuda.set_device(0)
         launch = make_launch()
         args = make_args(0)
-        compiled = compile_fn(launch, args) if compile_fn else flyc.compile(launch, *args)
+        if compile_fn:
+            compiled = compile_fn(launch, args)
+        elif flydsl_compile_only_supported():
+            # flyc.compile would otherwise also launch the kernel once with the arguments, which here are dummies
+            compiled = flyc.compile(launch, *args, compile_only=True)
+        else:
+            # older FlyDSL: compiles and runs once on the (full-size) dummies
+            compiled = flyc.compile(launch, *args)
         torch.cuda.synchronize()
         _fn0, self.blob, self.offs, self.buf_slot, self.stream_slot = _snapshot(compiled, args, buf_arg_idx)
         del args
