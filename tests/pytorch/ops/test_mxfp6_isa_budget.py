@@ -107,7 +107,7 @@ def _compile(tmp_path, builder):
     subprocess.run(
         [sys.executable, "-c", _BUILD, json.dumps(list(builder))], env=env, check=True, cwd=tmp_path
     )
-    found = [os.path.join(d, f) for d, _, fs in os.walk(tmp_path) for f in fs if f == "22_final_isa.s"]
+    found = [os.path.join(d, f) for d, _, fs in os.walk(tmp_path) for f in fs if f.endswith("_final_isa.s")]
     assert len(found) == 1, found
     with open(found[0]) as f:
         return f.read()
