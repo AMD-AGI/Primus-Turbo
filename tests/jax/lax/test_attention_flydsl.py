@@ -159,6 +159,43 @@ def test_fp32_workspaces(monkeypatch):
         assert err[True][name] < 0.95 * err[False][name], (name, err)
 
 
+def test_work_list_limits():
+    """The int32 work-list encodings bound segments / q blocks / kv tiles; past them the dense grids run."""
+    from primus_turbo.flydsl.attention import flash_attn_bwd as B
+    from primus_turbo.flydsl.attention import flash_attn_fwd as F
+
+    assert A._fwd_items_fit(F.ITEM_SEG_LIMIT, 8192, 32, 128)
+    assert not A._fwd_items_fit(F.ITEM_SEG_LIMIT + 1, 8192, 32, 128)
+    assert A._fwd_items_fit(8, 64 * F.ITEM_QBLOCK_LIMIT, 32, 64)  # d64: BLOCK_M 64
+    assert not A._fwd_items_fit(8, 64 * F.ITEM_QBLOCK_LIMIT + 1, 32, 64)
+    assert not A._fwd_items_fit(8, 8192, F.ITEM_HEAD_LIMIT + 1, 128)
+    plan = dict(B=B, band_span=0, n_bands=1 << B._ITEM_TILE_BITS, q_split=1 << B._ITEM_SPLIT_BITS)
+    assert A._bwd_items_fit(plan, B._ITEM_SEG_LIMIT)
+    assert not A._bwd_items_fit(plan, B._ITEM_SEG_LIMIT + 1)
+    assert not A._bwd_items_fit(dict(plan, n_bands=plan["n_bands"] + 1), 8)
+    # kv tiles count per band group
+    assert A._bwd_items_fit(dict(plan, n_bands=plan["n_bands"] + 1, band_span=64), 8)
+    assert not A._bwd_items_fit(dict(plan, q_split=2 * plan["q_split"]), 8)
+
+
+def test_many_segment_slots():
+    """More segment slots than the forward work list encodes: the forward takes the dense grid, same results."""
+    from primus_turbo.flydsl.attention import flash_attn_fwd as F
+
+    extra = F.ITEM_SEG_LIMIT + 8
+    assert not A._fwd_items_fit(extra, 2048, 32, 128)
+    err = _run(2, 2048, 32, 8, 128, "ragged", 1.0, slots_extra=extra, seed=7)
+    for name, e in err.items():
+        assert e < 1e-2, f"{name} relative error {e:.4f}"
+
+
+def test_needs_compile_only(monkeypatch):
+    """Older FlyDSL (no flyc.compile(..., compile_only=True)) would launch on the compile stand-ins: declined."""
+    monkeypatch.setattr(A, "flydsl_compile_only_supported", lambda: False)
+    reason = A.unsupported_reason((8, 32, 128), (8, 8, 128), jnp.bfloat16)
+    assert reason is not None and "0.5.1" in reason
+
+
 def test_unsupported():
     assert A.unsupported_reason((8, 40, 128), (8, 8, 128), jnp.bfloat16) is not None  # GQA group 5
     assert A.unsupported_reason((8, 8, 256), (8, 8, 256), jnp.bfloat16) is not None

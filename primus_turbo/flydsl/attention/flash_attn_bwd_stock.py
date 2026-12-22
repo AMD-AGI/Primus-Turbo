@@ -5148,6 +5148,9 @@ _ITEM_SPLIT_BITS = 2
 _ITEM_TILE_SHIFT = _ITEM_SPLIT_BITS
 _ITEM_TILE_BITS = 10
 _ITEM_SEG_SHIFT = _ITEM_TILE_SHIFT + _ITEM_TILE_BITS
+# An item is a non-negative int32: at most this many segments (and 2**_ITEM_TILE_BITS kv tiles per segment and
+# band group, 2**_ITEM_SPLIT_BITS q splits); a caller with more has to take the dense grid.
+_ITEM_SEG_LIMIT = 1 << (31 - _ITEM_SEG_SHIFT)
 
 
 def build_flash_attn_bwd_dkdv_items_module(dkdv_l, num_heads_kv):

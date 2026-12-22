@@ -79,6 +79,11 @@ ITEM_HEAD_MASK = (1 << 8) - 1
 ITEM_QBLOCK_SHIFT = 8
 ITEM_QBLOCK_MASK = (1 << 11) - 1
 ITEM_SEG_SHIFT = 19
+# A job is a non-negative int32 (-1 = no work), so a work list covers at most these head groups, q blocks per
+# segment and segments; a caller with more has to take the dense grid.
+ITEM_HEAD_LIMIT = ITEM_HEAD_MASK + 1
+ITEM_QBLOCK_LIMIT = ITEM_QBLOCK_MASK + 1
+ITEM_SEG_LIMIT = 1 << (31 - ITEM_SEG_SHIFT)
 
 
 def item_coords(job):

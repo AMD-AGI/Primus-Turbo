@@ -29,7 +29,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from primus_turbo.jax.lax.grouped_gemm_flydsl import _Kernel
+from primus_turbo.jax.lax.grouped_gemm_flydsl import _Kernel, flydsl_compile_only_supported
 
 _LOG2E = math.log2(math.e)
 
@@ -52,6 +52,13 @@ def unsupported_reason(q_shape, k_shape, dtype):
         return f"GQA group {g} must be a power of two <= 256"
     if (hq * d) % 128:
         return f"Hq*D={hq * d} must be a multiple of 128"
+    try:
+        compile_only = flydsl_compile_only_supported()
+    except ImportError as e:
+        return f"flydsl not importable ({e})"
+    if not compile_only:
+        # the kernels are compiled against stand-in tensors, which an older flyc.compile would also launch on
+        return "needs flydsl >= 0.5.1 (flyc.compile(..., compile_only=True))"
     return None
 
 
@@ -114,6 +121,10 @@ def _k_sq_norm_max(k, n_chunks=_SCORE_BOUND_CHUNKS):
     return jnp.max(sq.reshape(n_chunks, rows, G), axis=1).T.reshape(-1)
 
 
+def _fwd_block_m(D):
+    return 64 if D == 64 else 128
+
+
 @functools.lru_cache(maxsize=None)
 def _fwd_kernel(T, N, max_seqlen, Hq, Hkv, D, scale, items=False):
     """Varlen forward: XLA buffers q, k, v, cu_q, cu_kv[, score_bound][, jobs] | out, lse. ``items``: one CTA per
@@ -137,7 +148,7 @@ def _fwd_kernel(T, N, max_seqlen, Hq, Hkv, D, scale, items=False):
         sm_scale=scale,
         waves_per_eu=2,
         dualwave_swp_enable_stagger=False,
-        block_m=64 if D == 64 else 128,
+        block_m=_fwd_block_m(D),
         items=items,
     )
     n_jobs = _fwd_n_jobs(launcher.traits, T, N) if items else 0
@@ -183,6 +194,18 @@ def _fwd_kernel(T, N, max_seqlen, Hq, Hkv, D, scale, items=False):
     kern = _kernel(lambda: launcher, make_args, bufs, compile_fn)
     kern.traits, kern.n_jobs = launcher.traits, n_jobs
     return kern
+
+
+def _fwd_items_fit(N, max_seqlen, Hq, D):
+    """Whether every forward job fits the work list's int32 encoding (flash_attn_fwd ITEM_*): head groups (at most
+    Hq), q blocks of the longest segment (max_seqlen bounds it) and segment slots; otherwise the dense grid."""
+    from primus_turbo.flydsl.attention import flash_attn_fwd as F
+
+    return (
+        Hq <= F.ITEM_HEAD_LIMIT
+        and -(-max_seqlen // _fwd_block_m(D)) <= F.ITEM_QBLOCK_LIMIT
+        and N <= F.ITEM_SEG_LIMIT
+    )
 
 
 def _fwd_n_jobs(traits, T, N):
@@ -394,6 +417,17 @@ def _dkdv_items_kernel(T, N, max_seqlen, Hq, Hkv, D, scale):
     )
 
 
+def _bwd_items_fit(plan, N):
+    """Whether every backward item fits the work list's int32 encoding (flash_attn_bwd _ITEM_*): segment slots, kv
+    tiles of the longest segment within one band group, q splits; otherwise the dense grid."""
+    B = plan["B"]
+    return (
+        N <= B._ITEM_SEG_LIMIT
+        and (plan["band_span"] or plan["n_bands"]) <= 1 << B._ITEM_TILE_BITS
+        and plan["q_split"] <= 1 << B._ITEM_SPLIT_BITS
+    )
+
+
 def _work_items(cu, plan, band_lo):
     """Live (segment, local kv tile, q split) items of one band group (band_lo: its first band; span 0 = all),
     longest causal walk first, padded with -1 to the static plan["n_items"]: int32 [n_items]."""
@@ -484,8 +518,8 @@ def _forward(q, k, v, cu, max_seqlen, scale):
     import primus_turbo.common.envs as envs
 
     key = _static(q, k, cu, max_seqlen, scale)
-    T, _, _, Hq, _, _, _ = key
-    items = envs.PRIMUS_FLYDSL_ATTN_FWD_ITEMS
+    T, N, _, Hq, _, D, _ = key
+    items = envs.PRIMUS_FLYDSL_ATTN_FWD_ITEMS and _fwd_items_fit(N, int(max_seqlen), Hq, D)
     kern = _fwd_kernel(*key, items=items)
     extra = (_k_sq_norm_max(k),) if _score_bound(q.shape[-1]) else ()
     if items:
@@ -517,7 +551,7 @@ def _backward(q, k, v, out, lse, do, cu, max_seqlen, scale):
     (delta,) = _odo_kernel(*key).call((out, do), [jax.ShapeDtypeStruct((T, Hq), jnp.float32)])
     lsef = lse * (-_LOG2E)
 
-    use_items = envs.PRIMUS_FLYDSL_ATTN_ITEMS
+    use_items = envs.PRIMUS_FLYDSL_ATTN_ITEMS and _bwd_items_fit(plan, N)
     dkdv = _dkdv_items_kernel(*key) if use_items else _dkdv_kernel(*key)
     dqred = _dqred_kernel(*key)
     ws_shapes = [
