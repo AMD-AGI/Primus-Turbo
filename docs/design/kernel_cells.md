@@ -78,7 +78,7 @@ are added (`check-kernel-cells`, `test-kernel-cells`); CI's lint job runs them w
 |---|---|
 | Fixing or tuning an existing kernel | Work in its current location, as before. Do not move it. |
 | Adding a kernel for a new shape, format or architecture | Prefer a new Cell over a new branch in an existing kernel, once the pilot (issue #879, phase 3) has landed. Until dispatch integration (phase 4) a Cell is reached only through its own tests and benchmark, so a kernel that must serve the public operators now still goes in the existing trees. |
-| Sharing a helper between kernels | Keep it in the Cell until a second Cell needs it; then propose a component in its own PR. Do not move existing helpers. |
+| Sharing a helper between kernels | Keep it in the Cell. Only a stable low-level primitive becomes a component, in a PR of its own; how many kernels use a piece of code does not decide it. |
 | Changing a public operator, a dispatcher or the build | Out of scope for Cells; the existing process applies. |
 
 ## The pilot Cell
@@ -113,8 +113,11 @@ harness and the records with real code.
    it.
 4. `python -m primus_turbo.kernels check`, then open a PR that touches only that directory.
 
-The [kernel-develop skill](../../agent/skills/kernel-develop/SKILL.md) is the full procedure; PRs
-are reviewed with the [kernel-review skill](../../agent/skills/kernel-review/SKILL.md).
+The [kernel-develop skill](../../agent/skills/kernel-develop/SKILL.md) guides the work and the
+[kernel-review skill](../../agent/skills/kernel-review/SKILL.md) the review. Both are short guides
+to the order of work and the judgment calls; the rules themselves are in
+[`primus_turbo/kernels/README.md`](../../primus_turbo/kernels/README.md) and
+[`primus_turbo/common/README.md`](../../primus_turbo/common/README.md), in one place only.
 
 ## How existing concepts map
 
