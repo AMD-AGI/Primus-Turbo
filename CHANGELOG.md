@@ -77,6 +77,9 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   TFLOPS against hipBLASLt's 2302 (geomean of 20 shapes; slower only at 8B / 70B qkv, seq 16384).
   Auto-tune weighs it against hipBLASLt and Triton; the default stays hipBLASLt, and the backward's
   NN / TN GEMMs are not taken.
+- `grouped_gemm_variable_k` in `primus_turbo.pytorch.ops`: the weight-gradient GEMM of `grouped_gemm`'s
+  backward, `out[g] = a[rows of g].T @ b[rows of g]` for every group (BF16 / FP16), as a public op for
+  code that writes its own MoE backward. Not differentiable.
 - MXFP8 MegaMoE on MI455X computes `GLUActivation.swigluoai` (Megatron's `quick_geglu`, MiniMax-M3's
   expert activation) ([#787](https://github.com/AMD-AGI/Primus-Turbo/pull/787)).
 - BF16 MegaMoE on MI455X computes `GLUActivation.situ(beta, linear_beta)`, Kimi K3's expert
