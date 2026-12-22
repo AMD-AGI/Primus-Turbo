@@ -34,7 +34,7 @@ measurements.
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
 | Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/gemm.py` (GEMM, PyTorch, bf16 and fp16) | implemented; called by a Cell's tests and benchmark |
 | Records (`results.jsonl`) | `primus_turbo/ops/records.py`; required keys checked | implemented |
-| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | one pilot: `gemm/gfx950/triton_persistent`, a copy of the production Triton GEMM that nothing dispatches to |
+| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | two pilots that nothing dispatches to: `gemm/gfx950/triton_persistent` (a copy of the production Triton GEMM) and `gemm/gfx950/flydsl_one_group` (a launcher on the production FlyDSL grouped GEMM kernel) |
 
 Not changed: every public API of PyTorch and JAX, the dispatchers and `BackendType`, the default
 execution path, the build (`setup.py`, `csrc/`), packaging, the CI workflows, the DeepEP, ZeroEP
@@ -68,6 +68,22 @@ Its `results.jsonl` holds the recorded runs: the Cell matches the production Tri
 copies, and the production hipBLASLt backend is faster on every measured shape. The Cell is
 therefore not a candidate to replace the default path; it is here to exercise the contract, the
 harness and the records with real code.
+
+### A second Cell of the same operator
+
+`primus_turbo/kernels/gemm/gfx950/flydsl_one_group/` implements the same GEMM contract with FlyDSL:
+the production grouped NT forward kernel launched with one group, which makes the bf16 GEMM tile
+that the grouped, MegaMoE and fused collective GEMMs share measurable as a dense GEMM. Its
+benchmark times it against the Triton Cell and hipBLASLt in one run.
+
+It is a launcher only, and it is an **exception to the dependency rule**: its `legacy_deps` names
+a production kernel module (`primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel`), not a
+helper, and it calls that module's private functions. The alternatives were copying about 5000
+lines of tile and helper code, or moving the tile out of the production tree, which edits the
+grouped GEMM, MegaMoE and fused collective kernels. The exception ends when the tile and its
+helpers become a common component in a planned migration; the Cell then replaces `legacy_deps`
+by `common_deps`. Until then a change to the production grouped kernel changes this Cell, and its
+records are only valid for the revision they name.
 
 ## Adding a Cell
 
@@ -177,8 +193,11 @@ any toolchain exists:
 - Only GEMM has a harness. Cells of another operator are only known to be comparable as far as
   their shape fields: `contract` is free text, and each such Cell is judged by its own tests and
   benchmark.
-- The pilot Cell is a copy. Until it is migrated in a planned phase, a change to the production
+- The Triton pilot is a copy. Until it is migrated in a planned phase, a change to the production
   Triton GEMM does not reach it, and the reverse.
+- The FlyDSL pilot depends on a production kernel module and on private names in it. A record's
+  source hash covers the Cell's own files only, not the legacy code or components it uses, so a
+  change there is not visible in the hash; the record's commit is what identifies that code.
 - The pilot's helpers (`primus_turbo.triton.utils.origami`, `triton_knobs_helper`) can only be
   imported after `primus_turbo.pytorch`, because of an import cycle in the existing tree, so the
   Cell lists the frontend package in `legacy_deps`. Extracting those helpers into a common

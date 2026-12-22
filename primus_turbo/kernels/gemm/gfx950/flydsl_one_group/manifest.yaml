@@ -1,0 +1,35 @@
+operator: gemm
+arch: gfx950
+backend: flydsl
+precision: [bf16, fp16]
+frameworks: [pytorch]
+abi: python
+layout: NT
+shapes:
+  - {m: [1, 16384], n: [1, 16384], k: [128, 16384]}
+contract: >-
+  gemm_nt(a, b, out) -> None, the GEMM kernel signature of primus_turbo/ops/gemm.py: 2-D torch
+  tensors on one GPU, a [m, k], b [n, k], out [m, n] preallocated, all three bfloat16 or all three
+  float16, all three contiguous; out = a @ b.T, accumulated in fp32, every element of out
+  overwritten; out overlaps neither operand. k is a multiple of 64 and at least 128. Enqueued on torch's current
+  stream of that GPU, not synchronized. The first call for a new (number of 256-row tiles of m, n,
+  k, dtype, device) compiles with FlyDSL, which takes seconds; up to 64 compiled launches are
+  kept. Raises ValueError, writing nothing, for other dtypes or mixed ones, other ranks, shapes
+  that do not agree, operands that are not contiguous, on different devices or not on a GPU, k
+  that is not a multiple of 64, m or n outside [1, 16384] and k outside [128, 16384]. Written and validated for
+  gfx950; on another architecture it is outside its claim.
+entry: src/entry.py:gemm_nt
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+legacy_deps:
+  # A production kernel module, not a helper: a transitional exception. This Cell is only a
+  # launcher; the device code (the grouped NT kernel and the bf16 GEMM tile) stays where
+  # production keeps it until it is extracted into a common component.
+  - primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel
+description: >-
+  Dense NT GEMM as the FlyDSL grouped NT forward kernel with one group: 256 x 256 tiles,
+  double-buffered LDS, MFMA 16x16x32, one workgroup per tile. Production has no dense FlyDSL bf16
+  GEMM on gfx950; this Cell makes the grouped kernel's tile measurable as one. Needs flydsl.
+provenance:
+  kind: new

@@ -27,9 +27,12 @@ technologies (HIP, FlyDSL, Triton, a library adapter, ...). A Cell for a single 
 legitimate as a general one: write a new specialized Cell rather than another shape branch in an
 existing kernel.
 
-This is the foundation and a pilot (tracking issue #879): one Cell,
-[`gemm/gfx950/triton_persistent`](gemm/gfx950/triton_persistent/manifest.yaml), a copy of the
-production Triton GEMM judged by the GEMM [operator harness](../ops/README.md). No public operator
+This is the foundation and a pilot (tracking issue #879): two Cells judged by the GEMM
+[operator harness](../ops/README.md),
+[`gemm/gfx950/triton_persistent`](gemm/gfx950/triton_persistent/manifest.yaml) (a copy of the
+production Triton GEMM) and
+[`gemm/gfx950/flydsl_one_group`](gemm/gfx950/flydsl_one_group/manifest.yaml) (a launcher on the
+production FlyDSL grouped GEMM kernel). No public operator
 dispatches to a Cell yet, nothing here builds or loads one, and the existing trees (`primus_turbo/flydsl/`, `triton/`,
 `pytorch/kernels/`, `jax/`, `csrc/`) are unchanged and remain where existing kernels live. See the
 [migration guide](../../docs/design/kernel_cells.md).
