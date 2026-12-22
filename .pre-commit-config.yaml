@@ -26,6 +26,22 @@ repos:
         language: system
         files: ^(primus_turbo/|csrc/|tools/check_arch_layout\.py)
         pass_filenames: false
+      # Kernel Cells (primus_turbo/kernels/README.md). Both hooks are host-only: they need PyYAML and
+      # pytest, which pre-commit installs for them, and neither torch, JAX, a built extension nor a GPU.
+      - id: check-kernel-cells
+        name: Kernel Cells and common components follow their contract
+        entry: python -m primus_turbo.kernels check
+        language: python
+        additional_dependencies: [pyyaml]
+        files: ^primus_turbo/(kernels|common)/
+        pass_filenames: false
+      - id: test-kernel-cells
+        name: Tests of the Kernel Cell checker
+        entry: python -m pytest --noconftest -q -p no:cacheprovider tests/pytorch/core/test_kernel_cell.py
+        language: python
+        additional_dependencies: [pyyaml, pytest]
+        files: ^(primus_turbo/kernels/[^/]+\.py|tests/pytorch/core/test_kernel_cell\.py)$
+        pass_filenames: false
       - id: check-env-docs
         name: Keep docs/env.md in sync with primus_turbo/common/envs.py
         entry: python tools/gen_env_docs.py --check

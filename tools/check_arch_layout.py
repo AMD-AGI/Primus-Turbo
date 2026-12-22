@@ -30,7 +30,10 @@ For every architecture that has a manifest:
 
 So a new architecture-specific file is registered in the pull request that adds it, and the
 manifest stays the complete answer to "where is this architecture's code". Tests and benchmarks
-are not listed: a test opts in by its name or by a marker (``tests/conftest.py``).
+are not listed: a test opts in by its name or by a marker (``tests/conftest.py``). Kernel Cells
+(``primus_turbo/kernels/<operator>/<arch>/<cell>/``) are not listed either: a Cell names its
+architecture in its own ``manifest.yaml``, which ``python -m primus_turbo.kernels check`` holds
+to its directory, so adding one edits no shared file.
 
 ``--list`` prints what each manifest claims. Exits 1 if anything is reported, 2 when it is not run
 in a source tree (next to an installed package there is no ``csrc/`` to check). Imports nothing of
@@ -52,6 +55,7 @@ PKG = "primus_turbo"
 CHECKED_TREES = ("primus_turbo/", "csrc/")
 FLYDSL_TREE = "primus_turbo/flydsl/"  # here no file name carries the tag either: <op>/<arch>/...
 BUILD_PRODUCTS = ("primus_turbo/lib/",)
+CELL_TREE = "primus_turbo/kernels/"  # Kernel Cells: checked by primus_turbo.kernels, not listed here
 # Not source when the tree is walked instead of read from git: caches at any depth, build output
 # and vendored code at the top only (primus_turbo/pytorch/dist/ is a source directory).
 SKIP_PARTS = {"__pycache__", ".git"}
@@ -224,7 +228,7 @@ def glued_tag(path: str, arch: str) -> bool:
 
 def check() -> tuple[list[str], dict]:
     listing = {}
-    paths = [p for p in tracked_paths() if p.startswith(CHECKED_TREES)]
+    paths = [p for p in tracked_paths() if p.startswith(CHECKED_TREES) and not p.startswith(CELL_TREE)]
     manifests, errors = load_manifests()
     known = known_archs()
     for arch, manifest in manifests.items():
